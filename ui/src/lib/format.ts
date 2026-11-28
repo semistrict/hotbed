@@ -70,16 +70,6 @@ export function compactDuration(seconds: number): string {
   return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
 }
 
-/** The two units of duration() separately, for a hero figure: ["41", "h", "12", "m"]. */
-export function durationParts(seconds: number): [string, string][] {
-  const h = Math.floor(seconds / 3600);
-  const m = Math.floor((seconds % 3600) / 60);
-  const s = Math.floor(seconds % 60);
-  if (h > 0) return [[String(h), "h"], [String(m).padStart(2, "0"), "m"]];
-  if (m > 0) return [[String(m), "m"], [String(s).padStart(2, "0"), "s"]];
-  return [[String(s), "s"]];
-}
-
 /** 0.4123 → "41%". */
 export function percent(f: number, digits = 0): string {
   if (!Number.isFinite(f)) return "—";

@@ -47,53 +47,6 @@ export function savings(h: FinishedCommand[]) {
   return { builds: c.length, spent, cold, saved: Math.max(0, cold - spent), ratio: spent > 0 ? cold / spent : 0 };
 }
 
-export interface Bucket {
-  label: string;
-  count: number;
-}
-
-/** Cold time over actual, in buckets a person reads at a glance. */
-export function speedupBuckets(h: FinishedCommand[]): Bucket[] {
-  const edges: [number, string][] = [
-    [2, "<2×"],
-    [5, "2–5×"],
-    [10, "5–10×"],
-    [20, "10–20×"],
-    [50, "20–50×"],
-    [100, "50–100×"],
-    [Infinity, "100×+"],
-  ];
-  const out = edges.map(([, label]) => ({ label, count: 0 }));
-  for (const c of compiled(h)) {
-    const x = c.coldSeconds / Math.max(0.1, c.seconds);
-    const i = edges.findIndex(([edge]) => x < edge);
-    const b = out[i];
-    if (b) b.count += 1;
-  }
-  return out;
-}
-
-/** How many units each build recompiled: the size of the change it carried. */
-export function rebuiltBuckets(h: FinishedCommand[]): Bucket[] {
-  const edges: [number, string][] = [
-    [1, "0"],
-    [2, "1"],
-    [4, "2–3"],
-    [8, "4–7"],
-    [16, "8–15"],
-    [32, "16–31"],
-    [Infinity, "32+"],
-  ];
-  const out = edges.map(([, label]) => ({ label, count: 0 }));
-  for (const c of h) {
-    if (c.rebuilt === undefined) continue;
-    const i = edges.findIndex(([edge]) => (c.rebuilt ?? 0) < edge);
-    const b = out[i];
-    if (b) b.count += 1;
-  }
-  return out;
-}
-
 /** Live workspaces' size if each were a full copy, against the blocks they really take. */
 export function storage(s: Snapshot) {
   const live = s.workspaces.filter((w) => w.state !== WorkspaceState.RELEASED);
