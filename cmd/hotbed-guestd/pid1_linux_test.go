@@ -222,6 +222,37 @@ func TestSyncGuestClock(t *testing.T) {
 	}
 }
 
+func TestCheckGuestCPUs(t *testing.T) {
+	online := filepath.Join(t.TempDir(), "online")
+	write := func(cpulist string) {
+		t.Helper()
+		if err := os.WriteFile(online, []byte(cpulist+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Every vCPU up.
+	write("0-7")
+	if err := checkGuestCPUs("8", online); err != nil {
+		t.Fatalf("8 of 8 online: %v", err)
+	}
+	// No count from the host: nothing to check.
+	write("0")
+	if err := checkGuestCPUs("", online); err != nil {
+		t.Fatalf("no HOTBED_VCPUS: %v", err)
+	}
+	// Issue 38: the boot vCPU alone came up of the 8 asked.
+	err := checkGuestCPUs("8", online)
+	want := "1 of its 8 vCPUs are online (0): the VMM failed to start the rest; the kernel's smp and psci lines say how"
+	if err == nil || err.Error() != want {
+		t.Fatalf("1 of 8 online: err = %v, want %q", err, want)
+	}
+	// A count that is none.
+	if err := checkGuestCPUs("eight", online); err == nil || err.Error() != `HOTBED_VCPUS="eight" is not a count of vCPUs` {
+		t.Fatalf("bad HOTBED_VCPUS: err = %v", err)
+	}
+}
+
 func TestConfigureGuestMGLRU(t *testing.T) {
 	sysRoot := t.TempDir()
 	lruDir := filepath.Join(sysRoot, "kernel", "mm", "lru_gen")

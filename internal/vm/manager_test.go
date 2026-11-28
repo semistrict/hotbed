@@ -203,6 +203,10 @@ func TestBuildFirecrackerConfig(t *testing.T) {
 	if strings.Contains(fc.BootSource.BootArgs, "HOTBED_NOFILE=") {
 		t.Fatalf("boot_args should omit HOTBED_NOFILE when unset: %q", fc.BootSource.BootArgs)
 	}
+	// Its guest checks it has every vCPU it booted with (issue 38).
+	if !strings.Contains(fc.BootSource.BootArgs, " HOTBED_VCPUS=4 ") || fc.MachineConfig.VCPUCount != 4 {
+		t.Fatalf("boot_args for %d vCPUs = %q, want HOTBED_VCPUS=4", fc.MachineConfig.VCPUCount, fc.BootSource.BootArgs)
+	}
 	nofileMgr, err := NewManager(Config{
 		RunDir:         t.TempDir(),
 		KernelPath:     "/var/lib/cladefs/vmlinux",

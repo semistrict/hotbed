@@ -258,10 +258,7 @@ func firecrackerConfig(cfg Config, spec LaunchSpec, cid uint32, vsockUDS string,
 	if ipArg := netAlloc.KernelIPArg(); ipArg != "" {
 		bootParts = append(bootParts, ipArg)
 	}
-	if cfg.Nofile > 0 {
-		bootParts = append(bootParts, fmt.Sprintf("HOTBED_NOFILE=%d", cfg.Nofile))
-	}
-	bootParts = append(bootParts, fmt.Sprintf("HOTBED_NOW=%d", time.Now().Unix()))
+	bootParts = append(bootParts, guestdBootParams(cfg, vcpus)...)
 	if extra := strings.TrimSpace(spec.ExtraBootArgs); extra != "" {
 		bootParts = append(bootParts, extra)
 	}

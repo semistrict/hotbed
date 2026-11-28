@@ -118,6 +118,12 @@ func TestLiveMachinedEndToEnd(t *testing.T) {
 		t.Fatalf("command output:\n%s\nwant KVM_OK: /dev/kvm in the guest", out)
 	}
 
+	// Its every vCPU is up at EL2 too (issue 38: PSCI over HVC never left
+	// the guest's EL2, so only the boot vCPU came up).
+	if out = run(rt, "live-cpus", "nproc"); strings.TrimSpace(out) != "2" {
+		t.Fatalf("nproc = %q, want 2: the VM's DefaultVCPUs", out)
+	}
+
 	// The guest's clock is the host's (the board's RTC), not 1970's: TLS and
 	// signed package indexes need it.
 	out = run(rt, "live-clock", "date +%s")

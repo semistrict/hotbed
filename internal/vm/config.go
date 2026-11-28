@@ -153,6 +153,18 @@ func (c Config) size(spec LaunchSpec) (vcpus, memMiB int) {
 	return vcpus, memMiB
 }
 
+// guestdBootParams is what hotbed-guestd's PID 1 takes from the kernel
+// command line of a VM of vcpus vCPUs under cfg, whichever VMM boots it: the
+// vCPUs it must find online (HOTBED_VCPUS, which it stops the VM without:
+// issue 38's VMM brought up only one), its RLIMIT_NOFILE, the host's clock.
+func guestdBootParams(cfg Config, vcpus int) []string {
+	params := []string{fmt.Sprintf("HOTBED_VCPUS=%d", vcpus)}
+	if cfg.Nofile > 0 {
+		params = append(params, fmt.Sprintf("HOTBED_NOFILE=%d", cfg.Nofile))
+	}
+	return append(params, fmt.Sprintf("HOTBED_NOW=%d", time.Now().Unix()))
+}
+
 // ExitReason returns a human-readable explanation for a Firecracker exit code.
 func ExitReason(code int) string {
 	switch code {

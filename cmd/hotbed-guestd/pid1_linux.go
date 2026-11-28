@@ -18,6 +18,8 @@ import (
 	"syscall"
 	"time"
 	"unsafe"
+
+	"github.com/semistrict/hotbed/internal/bench"
 )
 
 type pid1Mount struct {
@@ -553,6 +555,18 @@ func runPID1Supervisor(log *slog.Logger, nofile uint64) bool {
 			}
 		}
 	}
+	// A VM short of the vCPUs it booted with ends here, saying so on its
+	// console, which its boot's failure quotes: else it would run on,
+	// everything in it slower than asked, with nothing to say why (issue 38).
+	if err := checkGuestCPUs(os.Getenv("HOTBED_VCPUS"), "/sys/devices/system/cpu/online"); err != nil {
+		log.Error("pid1: stopping the VM: it lacks vCPUs it booted with", "err", err)
+		syscall.Sync()
+		if os.Getpid() == 1 {
+			_ = syscall.Reboot(syscall.LINUX_REBOOT_CMD_RESTART)
+		}
+		return true
+	}
+	_ = os.Unsetenv("HOTBED_VCPUS")
 	prepareGuestTmpDirs(log, "/", true)
 	ensureBootRuntimeDirs(log, "/etc/passwd", "/run")
 
@@ -622,6 +636,33 @@ func runPID1Supervisor(log *slog.Logger, nofile uint64) bool {
 			return true
 		}
 	}
+}
+
+// checkGuestCPUs is an error unless every one of the want vCPUs the host
+// booted the VM with (HOTBED_VCPUS) is online, as the cpulist at onlinePath
+// says: a VMM that fails to power some on (PSCI's CPU_ON refused) leaves the
+// kernel running on the rest. No HOTBED_VCPUS, nothing to check.
+func checkGuestCPUs(want, onlinePath string) error {
+	want = strings.TrimSpace(want)
+	if want == "" {
+		return nil
+	}
+	n, err := strconv.Atoi(want)
+	if err != nil || n <= 0 {
+		return fmt.Errorf("HOTBED_VCPUS=%q is not a count of vCPUs", want)
+	}
+	raw, err := os.ReadFile(onlinePath)
+	if err != nil {
+		return fmt.Errorf("read the online CPUs: %w", err)
+	}
+	online, err := bench.ParseCPUs(string(raw))
+	if err != nil {
+		return fmt.Errorf("%s: %w", onlinePath, err)
+	}
+	if len(online) < n {
+		return fmt.Errorf("%d of its %d vCPUs are online (%s): the VMM failed to start the rest; the kernel's smp and psci lines say how", len(online), n, online)
+	}
+	return nil
 }
 
 // syncGuestClock steps the guest's CLOCK_REALTIME to the host's HOTBED_NOW
