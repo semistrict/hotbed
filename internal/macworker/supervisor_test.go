@@ -127,55 +127,10 @@ func TestSupervisorRunsMachinedAndTheWorker(t *testing.T) {
 // until machined has no active VMs before restarting, and a full shutdown
 // stops the adopted processes cleanly.
 func TestSupervisorHandoffPreservesMachinedAndWorker(t *testing.T) {
-	base, err := os.MkdirTemp("/tmp", "hbmw")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(base) })
-	p := NewPaths(base)
-	bin := filepath.Join(base, "bin")
-	if err := os.MkdirAll(bin, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	machined, hotbed := filepath.Join(bin, "machined"), filepath.Join(bin, "hotbed")
-	for path, script := range map[string]string{machined: fakeMachined, hotbed: fakeHotbed} {
-		if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := statedir.Prepare(p.Worker); err != nil {
-		t.Fatal(err)
-	}
-	if err := statedir.Commit(p.Worker, statedir.Config{Worker: &statedir.WorkerConfig{ClusterID: "c", VM: p.VMConfig()}}); err != nil {
-		t.Fatal(err)
-	}
+	p, machined, hotbed := handoffFixture(t)
 
 	// 1. Daemon #1 exits for an upgrade handoff: machined and worker stay alive.
-	seen1 := make(states, 64)
-	sup1 := &Supervisor{
-		Paths: p, Release: Release{Tag: "cladefs-v1"}, Exe: hotbed, Machined: machined,
-		Poll: 20 * time.Millisecond, MachinedStop: 5 * time.Second, WorkerStop: 5 * time.Second,
-		PreserveOnExit: func() bool { return true },
-		OnState:        func(st State) { seen1 <- st },
-	}
-	ctx1, cancel1 := context.WithCancel(t.Context())
-	done1 := make(chan struct{})
-	go func() { sup1.Run(ctx1); close(done1) }()
-
-	first := seen1.await(t, running, "running on daemon 1")
-	t.Cleanup(func() {
-		_ = syscall.Kill(first.WorkerPID, syscall.SIGKILL)
-		_ = syscall.Kill(first.MachinedPID, syscall.SIGKILL)
-	})
-	cancel1()
-	<-done1
-	if !alive(first.MachinedPID) || !alive(first.WorkerPID) {
-		t.Fatalf("handoff killed machined (%d alive=%v) or worker (%d alive=%v)",
-			first.MachinedPID, alive(first.MachinedPID), first.WorkerPID, alive(first.WorkerPID))
-	}
-	if got := p.ReadState(); got.State != "running" {
-		t.Fatalf("ReadState after handoff = %+v, want running", got)
-	}
+	first := handOff(t, p, machined, hotbed)
 
 	// 2. Daemon #2 starts on the same release and adopts both PIDs untouched.
 	seen2 := make(states, 64)
@@ -237,4 +192,107 @@ func TestSupervisorHandoffPreservesMachinedAndWorker(t *testing.T) {
 	if alive(upgraded.MachinedPID) || alive(upgraded.WorkerPID) {
 		t.Fatalf("full shutdown left machined (%d) or worker (%d) running", upgraded.MachinedPID, upgraded.WorkerPID)
 	}
+}
+
+// A newly pinned machined release that its VMs never let idle stops them
+// once it has waited MachinedMaxDefer, not before: else a busy Mac keeps
+// the old machined for good (issue 38).
+func TestSupervisorUpgradesMachinedPastItsDeferralCap(t *testing.T) {
+	p, machined, hotbed := handoffFixture(t)
+	first := handOff(t, p, machined, hotbed)
+
+	const maxDefer = 500 * time.Millisecond
+	seen := make(states, 64)
+	sup := &Supervisor{
+		Paths: p, Release: Release{Tag: "cladefs-v2"}, Exe: hotbed, Machined: machined,
+		Poll: 20 * time.Millisecond, MachinedStop: 5 * time.Second, WorkerStop: 5 * time.Second,
+		MachinedIdle:     func(context.Context) (bool, error) { return false, nil },
+		MachinedMaxDefer: maxDefer,
+		OnState:          func(st State) { seen <- st },
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { sup.Run(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+
+	adopted := seen.await(t, running, "adopted before the machined upgrade")
+	began := time.Now()
+	if adopted.MachinedPID != first.MachinedPID || adopted.Release != "cladefs-v1" {
+		t.Fatalf("initial state = %+v, want adopted pid %d release cladefs-v1", adopted, first.MachinedPID)
+	}
+	upgraded := seen.await(t, func(st State) bool {
+		return running(st) && st.MachinedPID != first.MachinedPID && st.Release == "cladefs-v2"
+	}, "upgraded to cladefs-v2 past its deferral cap")
+	if waited := time.Since(began); waited < maxDefer-100*time.Millisecond {
+		t.Fatalf("upgraded %s after adopting, before its %s cap", waited, maxDefer)
+	}
+	t.Cleanup(func() {
+		_ = syscall.Kill(upgraded.WorkerPID, syscall.SIGKILL)
+		_ = syscall.Kill(upgraded.MachinedPID, syscall.SIGKILL)
+	})
+	if alive(first.MachinedPID) || alive(first.WorkerPID) {
+		t.Fatalf("old machined (%d) or worker (%d) survived the machined upgrade", first.MachinedPID, first.WorkerPID)
+	}
+}
+
+// handoffFixture is a Mac worker's paths, configured, and fake machined and
+// hotbed binaries.
+func handoffFixture(t *testing.T) (p Paths, machined, hotbed string) {
+	t.Helper()
+	base, err := os.MkdirTemp("/tmp", "hbmw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(base) })
+	p = NewPaths(base)
+	bin := filepath.Join(base, "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	machined, hotbed = filepath.Join(bin, "machined"), filepath.Join(bin, "hotbed")
+	for path, script := range map[string]string{machined: fakeMachined, hotbed: fakeHotbed} {
+		if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := statedir.Prepare(p.Worker); err != nil {
+		t.Fatal(err)
+	}
+	if err := statedir.Commit(p.Worker, statedir.Config{Worker: &statedir.WorkerConfig{ClusterID: "c", VM: p.VMConfig()}}); err != nil {
+		t.Fatal(err)
+	}
+	return p, machined, hotbed
+}
+
+// handOff runs a daemon on machined release cladefs-v1 until machined and
+// the worker run, then exits it for an upgrade handoff, leaving both running
+// for the next daemon to adopt; it returns how they ran.
+func handOff(t *testing.T, p Paths, machined, hotbed string) State {
+	t.Helper()
+	seen := make(states, 64)
+	sup := &Supervisor{
+		Paths: p, Release: Release{Tag: "cladefs-v1"}, Exe: hotbed, Machined: machined,
+		Poll: 20 * time.Millisecond, MachinedStop: 5 * time.Second, WorkerStop: 5 * time.Second,
+		PreserveOnExit: func() bool { return true },
+		OnState:        func(st State) { seen <- st },
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { sup.Run(ctx); close(done) }()
+
+	first := seen.await(t, running, "running on the first daemon")
+	t.Cleanup(func() {
+		_ = syscall.Kill(first.WorkerPID, syscall.SIGKILL)
+		_ = syscall.Kill(first.MachinedPID, syscall.SIGKILL)
+	})
+	cancel()
+	<-done
+	if !alive(first.MachinedPID) || !alive(first.WorkerPID) {
+		t.Fatalf("handoff killed machined (%d alive=%v) or worker (%d alive=%v)",
+			first.MachinedPID, alive(first.MachinedPID), first.WorkerPID, alive(first.WorkerPID))
+	}
+	if got := p.ReadState(); got.State != "running" {
+		t.Fatalf("ReadState after handoff = %+v, want running", got)
+	}
+	return first
 }

@@ -57,7 +57,20 @@ type Supervisor struct {
 	// restarted to move to a newly pinned Release. Defaults to querying
 	// machined's ListMachines RPC on Paths.Socket.
 	MachinedIdle func(context.Context) (bool, error)
+	// MachinedMaxDefer is how long a newly pinned Release waits for
+	// machined's VMs to end before it stops them: DefaultMachinedMaxDefer
+	// if 0.
+	MachinedMaxDefer time.Duration
 }
+
+// DefaultMachinedMaxDefer caps how long a newly pinned machined waits for
+// the VMs of the one running to end. A Mac whose workspaces never all idle
+// together would otherwise keep the old one for good: issue 38's fix, a
+// machined that gives a VM all its vCPUs, reached one Mac at once and never
+// the other, whose new VMs then failed hotbed-guestd's vCPU check. Stopping
+// machined stops its VMs and the commands in them, as the worker's own
+// upgrade cap stops its work (hotbed question 630).
+const DefaultMachinedMaxDefer = 10 * time.Minute
 
 // child is a process the Supervisor started or adopted from a prior daemon.
 type child struct {
@@ -86,15 +99,17 @@ func (s *Supervisor) Run(ctx context.Context) {
 	defer tick.Stop()
 
 	var (
-		mach, work      *child
-		machAdopted     bool
-		deferredUpgrade bool
-		backoff         time.Duration
-		retryAt         time.Time
-		last            State
-		detail          string // why the last start failed or a process ended
-		release         string
-		since           time.Time // when the worker last started
+		mach, work  *child
+		machAdopted bool
+		// When the running machined first waited for its VMs to end to
+		// move to the pinned release; zero while it does not wait.
+		deferredSince time.Time
+		backoff       time.Duration
+		retryAt       time.Time
+		last          State
+		detail        string // why the last start failed or a process ended
+		release       string
+		since         time.Time // when the worker last started
 	)
 	// watchCtx bounds poll goroutines monitoring adopted processes; cancelled
 	// AFTER the shutdown/handoff defer runs (LIFO) so stopAll can still wait on
@@ -145,7 +160,7 @@ func (s *Supervisor) Run(ctx context.Context) {
 			s.stop(mach, cmpOr(s.MachinedStop, 90*time.Second))
 			mach = nil
 			machAdopted = false
-			deferredUpgrade = false
+			deferredSince = time.Time{}
 		}
 	}
 	defer func() {
@@ -230,29 +245,15 @@ func (s *Supervisor) Run(ctx context.Context) {
 				backoff = 0
 			}
 			report("running")
-			if want := s.wantRelease(); want != "" && release != want {
-				idle, err := s.isMachinedIdle(ctx)
-				if err != nil {
-					if !deferredUpgrade {
-						s.Log.Warn("macworker: check machined idle before upgrade", "was", release, "want", want, "err", err)
-						deferredUpgrade = true
+			if want := s.wantRelease(); want != "" && release != want && s.machinedUpgradeDue(ctx, &deferredSince, release, want) {
+				if s.Machined == "" {
+					if _, err := s.Release.Ensure(ctx, s.Paths, s.HTTP); err != nil {
+						s.Log.Warn("macworker: prefetch new machined release before upgrade", "want", want, "err", err)
+						break
 					}
-				} else if !idle {
-					if !deferredUpgrade {
-						s.Log.Info("macworker: deferring machined upgrade while VMs run", "was", release, "want", want)
-						deferredUpgrade = true
-					}
-				} else {
-					if s.Machined == "" {
-						if _, err := s.Release.Ensure(ctx, s.Paths, s.HTTP); err != nil {
-							s.Log.Warn("macworker: prefetch new machined release before upgrade", "want", want, "err", err)
-							break
-						}
-					}
-					s.Log.Info("macworker: upgrading machined while no VMs run", "was", release, "want", want)
-					stopAll()
-					continue
 				}
+				stopAll()
+				continue
 			}
 		}
 
@@ -345,6 +346,35 @@ func (s *Supervisor) wantRelease() string {
 		return "local"
 	}
 	return s.Release.Tag
+}
+
+// machinedUpgradeDue says whether machined, of release, is to stop now for
+// want: once none of its VMs runs, or once it has waited MachinedMaxDefer for
+// them since *deferredSince, which the first wait sets.
+func (s *Supervisor) machinedUpgradeDue(ctx context.Context, deferredSince *time.Time, release, want string) bool {
+	idle, err := s.isMachinedIdle(ctx)
+	if err == nil && idle {
+		s.Log.Info("macworker: upgrading machined while no VMs run", "was", release, "want", want)
+		return true
+	}
+	first := deferredSince.IsZero()
+	if first {
+		*deferredSince = time.Now()
+	}
+	maxDefer := cmpOr(s.MachinedMaxDefer, DefaultMachinedMaxDefer)
+	if waited := time.Since(*deferredSince); waited >= maxDefer {
+		s.Log.Warn("macworker: machined upgrade deferral cap reached; stopping its VMs to upgrade",
+			"was", release, "want", want, "deferred_for", waited, "idle_err", err)
+		return true
+	}
+	if first {
+		if err != nil {
+			s.Log.Warn("macworker: check machined idle before upgrade", "was", release, "want", want, "err", err)
+		} else {
+			s.Log.Info("macworker: deferring machined upgrade while VMs run", "was", release, "want", want, "max", maxDefer)
+		}
+	}
+	return false
 }
 
 func (s *Supervisor) isMachinedIdle(ctx context.Context) (bool, error) {
