@@ -32,6 +32,8 @@ export interface CallerIdentity {
 		| "cf-access"
 		| "workos-jwt"
 		| "workos-cookie";
+	/** The org join token (jt_...) a join-token caller authenticated with. */
+	joinTokenId?: string;
 }
 
 /**
@@ -578,6 +580,7 @@ export async function authenticateRequest(
 						orgId: expectedOrgId,
 						orgRole: "worker",
 						authMethod: "join-token",
+						joinTokenId: jt.id,
 					};
 				}
 			}

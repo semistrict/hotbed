@@ -22,6 +22,8 @@ export const ErrorCode = {
 	WorkerUnreachable: "WORKER_UNREACHABLE",
 	NodesBusy: "NODES_BUSY",
 	CommandStopped: "COMMAND_STOPPED",
+	/** A cloud provider (Vultr) refused or failed a call: out of stock, a bad key, its API down. */
+	ProviderFailed: "PROVIDER_FAILED",
 	Internal: "INTERNAL",
 } as const;
 
@@ -87,6 +89,7 @@ export function connectCodeFor(code: HotbedErrorCode): Code {
 		case ErrorCode.WorkerUnreachable:
 		case ErrorCode.NodesBusy:
 		case ErrorCode.ControllerUnreachable:
+		case ErrorCode.ProviderFailed:
 			return Code.Unavailable;
 		case ErrorCode.PlatformNotSupported:
 			return Code.Unimplemented;

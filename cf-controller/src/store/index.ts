@@ -6,6 +6,7 @@
 import type { DrizzleSqliteDODatabase } from "drizzle-orm/durable-sqlite";
 import type * as dbSchema from "../db/schema.ts";
 import { CladefsStore } from "./cladefs.ts";
+import { CloudStore } from "./cloud.ts";
 import { CommandStore } from "./commands.ts";
 import { DaemonLogStore } from "./daemon-logs.ts";
 import { FleetStore } from "./fleet.ts";
@@ -42,6 +43,7 @@ export class ControllerStore {
 	readonly workerConfigs: WorkerConfigStore;
 	readonly gitCredentials: GitCredentialStore;
 	readonly issues: IssueStore;
+	readonly cloud: CloudStore;
 	readonly cladefs: CladefsStore;
 	readonly projects: ProjectStore;
 	readonly workspaces: WorkspaceStore;
@@ -65,6 +67,7 @@ export class ControllerStore {
 		this.workerConfigs = new WorkerConfigStore(sql);
 		this.gitCredentials = new GitCredentialStore(sql);
 		this.issues = new IssueStore(sql);
+		this.cloud = new CloudStore(sql);
 		this.cladefs = new CladefsStore(sql, this.meta);
 		this.projects = new ProjectStore(sql);
 		this.workspaces = new WorkspaceStore(sql);

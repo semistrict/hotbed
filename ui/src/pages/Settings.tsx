@@ -21,6 +21,7 @@ import { Textarea } from "@/components/ui/textarea";
 import type { WorkerConfig } from "../api";
 import { ArtifactEditor, ConfigFields, ConfigSection, type ConfigForm } from "../components/ConfigSection";
 import { CopyButton } from "../components/CopyButton";
+import { CloudSecretsSettings } from "../components/CloudSecretsSettings";
 import { GitAuthSettings } from "../components/GitAuthSettings";
 import { Card } from "../components/Panel";
 import { SystemUpgradePanel } from "../components/SystemUpgradePanel";
@@ -57,7 +58,7 @@ import {
 } from "../lib/settingsFields";
 import { PageTitle } from "../components/PageTitle";
 
-export type SettingsTab = "freshen" | "runtime" | "vm" | "fuse" | "system" | "git" | "json";
+export type SettingsTab = "freshen" | "runtime" | "vm" | "fuse" | "system" | "git" | "cloud" | "json";
 
 export interface SettingsSearch {
   scope?: string;
@@ -71,6 +72,7 @@ const TABS: readonly { value: SettingsTab; label: string }[] = [
   { value: "fuse", label: "CladeFS FUSE" },
   { value: "system", label: "System & Upgrades" },
   { value: "git", label: "Git Auth" },
+  { value: "cloud", label: "Cloud" },
   { value: "json", label: "Raw JSON & CLI" },
 ];
 
@@ -87,8 +89,8 @@ export function SettingsPage() {
   const scope = (search.scope ?? "").trim();
   const isOrgDefaults = scope === "";
   const activeTab: SettingsTab = TABS.some((t) => t.value === search.tab) ? (search.tab as SettingsTab) : "freshen";
-  // Git credentials belong to the organization, so their tab has no node scope or config save bar.
-  const configTab = activeTab !== "git";
+  // Git credentials and cloud secrets belong to the organization, so their tabs have no node scope or config save bar.
+  const configTab = activeTab !== "git" && activeTab !== "cloud";
 
   const activeOrg = auth?.organization ?? null;
   const canEdit = isOrgAdmin(auth);
@@ -645,6 +647,10 @@ export function SettingsPage() {
 
           <TabsContent value="git" className="space-y-5">
             <GitAuthSettings orgLabel={orgLabel} canEdit={canEdit} now={nowMs} />
+          </TabsContent>
+
+          <TabsContent value="cloud" className="space-y-5">
+            <CloudSecretsSettings orgLabel={orgLabel} canEdit={canEdit} now={nowMs} />
           </TabsContent>
 
           <TabsContent value="json" className="space-y-5">

@@ -7653,6 +7653,258 @@ message ImportBoardResponse {
   map<string, int64> id_map = 7;
 }
 
+// Cloud nodes: workers on bare metal rented by the hour (Vultr), made and
+// deleted from the controller, so a node costs only while it exists. The
+// controller launches the server with a first-boot script that installs
+// cladefsd, Firecracker and hotbed with the cloud secrets and joins it as a
+// worker; it deletes the server when asked, or once the node has had no work
+// for its idle_destroy_after.
+service CloudService {
+  // Bare-metal plans the provider has in stock, by region, with their
+  // hourly prices.
+  rpc ListCloudOffers(ListCloudOffersRequest) returns (ListCloudOffersResponse) {
+    option idempotency_level = IDEMPOTENT;
+    option (command) = {
+      name: "cloud offers"
+      read_only: true
+      format: "{{range .offers}}{{pad 22 .plan}}  {{pad 14 .cpuModel}}  {{.cores}}c/{{.threads}}t  {{pad 6 (printf \"%.0fG\" .ramGib)}}  {{pad 18 .disks}}  ${{printf \"%.3f\" .hourlyUsd}}/h  {{join \",\" .regions}}{{if .isDefault}}  (default){{end}}\n{{else}}(nothing in stock)\n{{end}}"
+    };
+  }
+  // Rent a bare-metal server and make it a worker. It takes some 10 to 20
+  // minutes: the provider installs the server, then its first boot sets it
+  // up and joins it (hotbed cloud ls shows how far it got). It is deleted
+  // once it has had no work for --idle-destroy-after, or by hotbed cloud
+  // destroy. Needs the cloud secrets (hotbed cloud secrets).
+  rpc CreateCloudNode(CreateCloudNodeRequest) returns (CloudNode) {
+    option (command) = {
+      name: "cloud create"
+      session: true
+      format: "{{.hostname}}  {{state .state}}  {{.plan}} in {{.region}}  ${{printf \"%.3f\" .hourlyUsd}}/h{{with .detail}}  ({{.}}){{end}}"
+    };
+  }
+  // Cloud nodes: those that exist (being made, up, or being deleted), and
+  // with all, the deleted and failed ones of the last days.
+  rpc ListCloudNodes(ListCloudNodesRequest) returns (ListCloudNodesResponse) {
+    option idempotency_level = IDEMPOTENT;
+    option (command) = {
+      name: "cloud ls"
+      read_only: true
+      format: "{{range .nodes}}{{pad 18 .hostname}}  {{pad 10 (state .state)}}  {{pad 16 .plan}}  {{pad 4 .region}}  ${{printf \"%.3f\" .hourlyUsd}}/h  ${{printf \"%.2f\" .costUsd}} so far{{with .detail}}  {{.}}{{end}}\n{{else}}(no cloud nodes)\n{{end}}"
+    };
+  }
+  // Delete a cloud node's server, which stops what it costs, and retire the
+  // node. Its running commands are lost.
+  rpc DestroyCloudNode(DestroyCloudNodeRequest) returns (CloudNode) {
+    option (command) = {
+      name: "cloud destroy"
+      session: true
+      destructive: true
+      format: "{{.hostname}}  {{state .state}}{{with .detail}}  ({{.}}){{end}}"
+    };
+  }
+  // Set a secret cloud nodes are made with: vultr (the Vultr API key),
+  // cladefsd-env (cladefsd's environment file: CLADEFSD_BUCKET,
+  // CLADEFSD_TOKEN and the bucket's AWS_* credentials) or
+  // cladefs-master-key (the cladefs master key file). Stored write-only on
+  // the controller: no call returns it.
+  rpc PutCloudSecret(PutCloudSecretRequest) returns (CloudSecret) {
+    option (command) = {
+      name: "cloud set-secret"
+      format: "{{.name}}  set"
+    };
+  }
+  // The cloud secrets, and which are set (never their values).
+  rpc ListCloudSecrets(ListCloudSecretsRequest) returns (ListCloudSecretsResponse) {
+    option idempotency_level = IDEMPOTENT;
+    option (command) = {
+      name: "cloud secrets"
+      read_only: true
+      format: "{{range .secrets}}{{pad 20 .name}}  {{if .set}}set {{ts .updatedAt}}{{with .updatedBy}} by {{.}}{{end}}{{else}}not set{{end}}\n{{end}}"
+    };
+  }
+  // Remove a cloud secret.
+  rpc DeleteCloudSecret(DeleteCloudSecretRequest) returns (CloudSecret) {
+    option (command) = {
+      name: "cloud rm-secret"
+      destructive: true
+      format: "{{.name}}  removed"
+    };
+  }
+  // ReportCloudBoot is how a cloud node's first-boot script says how far it
+  // got, authenticated with the node's join token: each step, and the error
+  // that stopped it.
+  rpc ReportCloudBoot(ReportCloudBootRequest) returns (ReportCloudBootResponse);
+}
+
+enum CloudNodeState {
+  CLOUD_NODE_STATE_UNSPECIFIED = 0;
+  // The provider is installing the server.
+  CLOUD_NODE_STATE_CREATING = 1;
+  // The server runs its first-boot script, which joins it as a worker.
+  CLOUD_NODE_STATE_BOOTING = 2;
+  // It joined: a node like any other.
+  CLOUD_NODE_STATE_READY = 3;
+  // Its server is being deleted.
+  CLOUD_NODE_STATE_DESTROYING = 4;
+  // Its server is gone: it costs nothing more.
+  CLOUD_NODE_STATE_DESTROYED = 5;
+  // It never came up (detail says why). Its server is kept for a look until
+  // its idle_destroy_after passes, then deleted.
+  CLOUD_NODE_STATE_FAILED = 6;
+}
+
+// A worker on a rented server.
+message CloudNode {
+  // Its host name, which is its node's: vultr-ewr-3f2a.
+  string hostname = 1;
+  string provider = 2;
+  string plan = 3;
+  string region = 4;
+  CloudNodeState state = 5;
+  // What it is doing or why it failed or was deleted: the provider's
+  // status, the first-boot script's step, its error.
+  string detail = 6;
+  // The provider's ID for its server.
+  string instance_id = 7;
+  // Its server's public IPv4 address.
+  string ip = 8;
+  // Its node once it joined.
+  string node_id = 9;
+  double hourly_usd = 10;
+  // What it has cost so far, by the hour started (an estimate).
+  double cost_usd = 11;
+  // How long it may have no work before its server is deleted, such as
+  // 30m; 0 never.
+  string idle_destroy_after = 12;
+  // When it last had work (or became ready or failed); unset before.
+  optional int64 last_work_at = 13;
+  Stamp created = 14;
+  optional int64 ready_at = 15;
+  // Who or what deleted it, when, and why.
+  Stamp destroyed = 16;
+}
+
+message CloudOffer {
+  string plan = 1;
+  string cpu_model = 2;
+  int32 cores = 3;
+  int32 threads = 4;
+  double ram_gib = 5;
+  // Such as 2x960GB NVMe.
+  string disks = 6;
+  double hourly_usd = 7;
+  // The regions it is in stock in now.
+  repeated string regions = 8;
+  // The plan cloud create takes when none is named, in the region asked
+  // about (or the default region).
+  bool is_default = 9;
+}
+
+message ListCloudOffersRequest {
+  // Only plans in stock in this region, such as ewr (New Jersey).
+  string region = 1;
+}
+
+message ListCloudOffersResponse {
+  // Cheapest first.
+  repeated CloudOffer offers = 1;
+  // The region cloud create takes when none is named.
+  string default_region = 2;
+  // Each region's city, by its code: ewr is New Jersey.
+  map<string, string> region_names = 3;
+  // The plan cloud create takes in each region when none is named: the
+  // first of its preferred plans in stock there.
+  map<string, string> default_plans = 4;
+}
+
+message CreateCloudNodeRequest {
+  // A plan of hotbed cloud offers (default: vbm-8c-132gb-v2 if in stock in
+  // the region, else vbm-6c-32gb-amd).
+  string plan = 1;
+  // Its region (default ewr, New Jersey).
+  string region = 2;
+  // How long it may have no work before it is deleted, such as 30m or 2h;
+  // 0 never (default 30m).
+  string idle_destroy_after = 3 [(param) = {name: "idle-destroy-after"}];
+  // The session making it; empty for a person.
+  string session_id = 4 [(param) = {
+    hidden: true
+    default: "named_session"
+  }];
+}
+
+message ListCloudNodesRequest {
+  // Deleted and failed ones too.
+  bool all = 1;
+}
+
+message ListCloudNodesResponse {
+  // Newest first.
+  repeated CloudNode nodes = 1;
+}
+
+message DestroyCloudNodeRequest {
+  // Its host name.
+  string hostname = 1 [(param) = {
+    positional: true
+    required: true
+  }];
+  // The session deleting it; empty for a person.
+  string session_id = 2 [(param) = {
+    hidden: true
+    default: "named_session"
+  }];
+}
+
+// A secret cloud nodes are made with; its value is never returned.
+message CloudSecret {
+  string name = 1;
+  bool set = 2;
+  int64 updated_at = 3;
+  string updated_by = 4;
+  // What it is for.
+  string help = 5;
+}
+
+message PutCloudSecretRequest {
+  // vultr, cladefsd-env or cladefs-master-key.
+  string name = 1 [(param) = {
+    positional: true
+    required: true
+  }];
+  // Its value (prefer --file - to read it from stdin, which keeps it out of
+  // the command line).
+  string value = 2 [(param) = {file_flag: "file"}];
+}
+
+message ListCloudSecretsRequest {}
+
+message ListCloudSecretsResponse {
+  repeated CloudSecret secrets = 1;
+}
+
+message DeleteCloudSecretRequest {
+  string name = 1 [(param) = {
+    positional: true
+    required: true
+  }];
+}
+
+message ReportCloudBootRequest {
+  // The cloud node's host name.
+  string hostname = 1;
+  // The step it is at, such as "installing cladefsd".
+  string step = 2;
+  // What stopped it; empty while it goes on.
+  string error = 3;
+  // The cell root its cladefsd keeps cells under (one directory a disk,
+  // colon-separated), once its disks are set up: the controller makes it
+  // the node's VM config before the worker first asks for one.
+  string cell_root = 4;
+}
+
+message ReportCloudBootResponse {}
+
 // ---- commands and tools -----------------------------------------------------
 //
 // An RPC that names a command is a command of the CLI (hotbed question ls)

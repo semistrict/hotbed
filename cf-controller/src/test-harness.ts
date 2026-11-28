@@ -19,6 +19,7 @@ import {
 } from "./gen/hotbed/v1/hotbed_pb.ts";
 import type { QuestionBridgeHub } from "./question-bridge.ts";
 import type { BoardServiceBundle } from "./services/board.ts";
+import type { CloudServiceBundle } from "./services/cloud.ts";
 import type { ScheduleRunner } from "./services/schedules.ts";
 import type { ControllerStore } from "./store/index.ts";
 import type { WorkerTunnelHub } from "./tunnel.ts";
@@ -37,6 +38,8 @@ export class TestOverrides {
 	 * a test that moves the clock never races the real-time DO alarm.
 	 */
 	maintenancePaused = false;
+	/** Where cloud nodes' Vultr calls go: a test's fake Vultr. */
+	vultrApiBase?: string;
 }
 
 /** ControllerDO's parts as of now: restart() replaces the runtime ones. */
@@ -50,6 +53,7 @@ export interface TestHarnessHost {
 		builds: BuildDistributor;
 		scheduleRunner: ScheduleRunner;
 		boardSvc: BoardServiceBundle;
+		cloudSvc: CloudServiceBundle;
 	};
 	restart(): void;
 }
@@ -90,6 +94,10 @@ export async function handleTestHarness(
 		host.runtime().boardSvc.tickBoard();
 		return Response.json({ ok: true });
 	}
+	if (sub === "tick-cloud" && post) {
+		await host.runtime().cloudSvc.reconcile();
+		return Response.json({ ok: true });
+	}
 	if (sub === "restart" && post) {
 		host.restart();
 		return Response.json({ ok: true, clusterId: host.runtime().ctrl.clusterId });
@@ -122,6 +130,8 @@ interface ConfigBody {
 	/** How long a call waits for a disconnected worker (WorkerTunnelHub.reconnectWaitMs). */
 	reconnectWaitMs?: number;
 	allowLocalRepos?: boolean;
+	/** Where cloud nodes' Vultr calls go (TestOverrides.vultrApiBase). */
+	vultrApiBase?: string;
 	/** false pauses the DO alarm's maintenance (TestOverrides.maintenancePaused). */
 	maintenanceAlarm?: boolean;
 	updatesRepo?: string;
@@ -154,6 +164,10 @@ async function configure(host: TestHarnessHost, b: ConfigBody) {
 	}
 	if (typeof b.reconnectWaitMs === "number") {
 		host.tunnel.reconnectWaitMs = b.reconnectWaitMs;
+	}
+	if (typeof b.vultrApiBase === "string") {
+		o.vultrApiBase = b.vultrApiBase;
+		host.restart();
 	}
 	if (typeof b.maintenanceAlarm === "boolean") {
 		o.maintenancePaused = !b.maintenanceAlarm;

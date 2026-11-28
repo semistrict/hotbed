@@ -366,6 +366,34 @@ export const issues = sqliteTable(
 	(t) => [index("issues_state").on(t.state, t.votes)],
 );
 
+// Workers on rented servers (CloudService): doc is the CloudNode as protobuf
+// JSON; its state, its node once joined and the join token its first boot
+// authenticates with are copied out to find it by.
+export const cloudNodes = sqliteTable(
+	"cloud_nodes",
+	{
+		hostname: text("hostname").primaryKey(),
+		state: text("state").notNull(),
+		joinTokenId: text("join_token_id").notNull(),
+		nodeId: text("node_id").notNull().default(""),
+		createdAt: integer("created_at").notNull(),
+		doc: text("doc").notNull(),
+	},
+	(t) => [
+		index("cloud_nodes_state").on(t.state),
+		index("cloud_nodes_join_token").on(t.joinTokenId),
+	],
+);
+
+// The secrets cloud nodes are made with (CloudService.PutCloudSecret), by
+// name; never returned by any call.
+export const cloudSecrets = sqliteTable("cloud_secrets", {
+	name: text("name").primaryKey(),
+	value: text("value").notNull(),
+	updatedAt: integer("updated_at").notNull(),
+	updatedBy: text("updated_by").notNull(),
+});
+
 export const reviews = sqliteTable(
 	"reviews",
 	{

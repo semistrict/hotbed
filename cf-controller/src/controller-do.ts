@@ -30,6 +30,7 @@ import { decodePathSegment } from "./encoding.ts";
 import { connectErrorResponse, ErrorCode, fromUnknownError, HotbedError } from "./errors.ts";
 import {
 	BoardService,
+	CloudService,
 	ClusterService,
 	DaemonLogLevel,
 	GitAuthService,
@@ -49,6 +50,8 @@ import {
 	serveBoardAttachment,
 	type BoardServiceBundle,
 } from "./services/board.ts";
+import { VULTR_API_BASE, VultrProvider } from "./cloud/vultr.ts";
+import { createCloudService, type CloudServiceBundle } from "./services/cloud.ts";
 import { createClusterService } from "./services/cluster.ts";
 import { createGitAuthService } from "./services/gitauth.ts";
 import { createIssueService } from "./services/issues.ts";
@@ -78,6 +81,8 @@ export interface ControllerEnv extends AuthEnv, BuildsEnv {
 	GC_WORKER?: Fetcher;
 	GC_WORKER_URL?: string;
 	GC_TOKEN?: string;
+	/** Vultr's API, which cloud nodes are rented through (default https://api.vultr.com). */
+	VULTR_API_BASE?: string;
 }
 
 export interface ControllerHealth {
@@ -119,6 +124,12 @@ export type ApiTokenCheckResult =
 			error: { code: string; message: string; suggestion?: string; retryable?: boolean };
 	  };
 
+/** The calls a join token (hbj_...) may make: joining, and a cloud node's first boot reporting. */
+const JOIN_TOKEN_PATHS = new Set([
+	"/hotbed.v1.ClusterService/Join",
+	"/hotbed.v1.CloudService/ReportCloudBoot",
+]);
+
 const ACTIVE_ALARM_MS = 15_000;
 const IDLE_ALARM_MS = 60_000;
 const CLUSTER_ID_META_KEY = "cluster_id";
@@ -136,6 +147,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 	private ctrl!: ControllerContext;
 	private scheduleRunner!: ScheduleRunner;
 	private boardSvc!: BoardServiceBundle;
+	private cloudSvc!: CloudServiceBundle;
 	private dispatcher!: ConnectFetchDispatcher;
 	/** What /__test/* set: kept across initRuntime. */
 	private readonly test = new TestOverrides();
@@ -208,6 +220,13 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 		this.scheduleRunner = schedSvc.runner;
 		this.boardSvc = createBoardService(this.ctrl, this.ctx.storage);
 		this.ctrl.boardCountsFn = () => this.boardSvc.store.projectBoardCounts(this.ctrl.now());
+		this.cloudSvc = createCloudService(this.ctrl, {
+			provider: (apiKey) =>
+				new VultrProvider(
+					apiKey,
+					this.test.vultrApiBase ?? ((this.env.VULTR_API_BASE ?? "").trim() || VULTR_API_BASE),
+				),
+		});
 		const services = {
 			cluster: createClusterService(this.ctrl, schedSvc.runner),
 			session: createSessionService(this.ctrl),
@@ -227,6 +246,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			router.service(SkillService, services.skill);
 			router.service(ReviewService, services.review);
 			router.service(IssueService, services.issue);
+			router.service(CloudService, this.cloudSvc.impl);
 			router.service(ScheduleService, schedSvc.impl);
 			router.service(GitAuthService, services.gitAuth);
 			router.service(BoardService, this.boardSvc.impl);
@@ -239,7 +259,8 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 		const hasActiveWork =
 			this.store.schedules.list("").some((s) => !s.paused) ||
 			this.store.sessions.liveByProject().size > 0 ||
-			this.boardSvc.store.hasPendingWork(this.ctrl.now());
+			this.boardSvc.store.hasPendingWork(this.ctrl.now()) ||
+			this.store.cloud.hasLive();
 		if (hasActiveWork) return ACTIVE_ALARM_MS;
 		const hasIdleWork = this.store.fleet.list().length > 0 || this.builds.needsBackgroundRefresh();
 		return hasIdleWork ? IDLE_ALARM_MS : null;
@@ -266,6 +287,11 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 				fn: () => this.scheduleRunner.tickSchedules(),
 			},
 			{ name: "tick board", level: DaemonLogLevel.ERROR, fn: () => this.boardSvc.tickBoard() },
+			{
+				name: "reconcile cloud nodes",
+				level: DaemonLogLevel.ERROR,
+				fn: () => this.cloudSvc.reconcile(),
+			},
 			{
 				name: "settle scheduled runs",
 				level: DaemonLogLevel.ERROR,
@@ -866,6 +892,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 						builds: this.builds,
 						scheduleRunner: this.scheduleRunner,
 						boardSvc: this.boardSvc,
+						cloudSvc: this.cloudSvc,
 					}),
 					restart: () => this.initRuntime(),
 				},
@@ -941,7 +968,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			let caller: CallerIdentity;
 			try {
 				caller = await this.authRequest(request, {
-					allowJoinToken: pathname === "/hotbed.v1.ClusterService/Join",
+					allowJoinToken: JOIN_TOKEN_PATHS.has(pathname),
 				});
 			} catch (err) {
 				return connectErrorResponse(err, {

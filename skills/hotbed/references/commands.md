@@ -1250,3 +1250,77 @@ Move an approved memory in the user's startup priority order.
 | `--before` |  | Just before this approved memory. |
 | `--first` |  | First. |
 | `--last` |  | Last. |
+
+## `cloud`
+
+Cloud nodes: workers on bare metal rented by the hour (Vultr), made and deleted from the controller, so a node costs only while it exists.
+
+### `hotbed cloud offers`
+
+Bare-metal plans the provider has in stock, by region, with their hourly prices.
+
+*MCP tool: `cloud_offers`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `--region` |  | Only plans in stock in this region, such as ewr (New Jersey). |
+
+### `hotbed cloud create`
+
+Rent a bare-metal server and make it a worker. It takes some 10 to 20 minutes: the provider installs the server, then its first boot sets it up and joins it (hotbed cloud ls shows how far it got). It is deleted once it has had no work for --idle-destroy-after, or by hotbed cloud destroy. Needs the cloud secrets (hotbed cloud secrets).
+
+*MCP tool: `cloud_create` · uses `-s/--session`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `--plan` |  | A plan of hotbed cloud offers (default: vbm-8c-132gb-v2 if in stock in the region, else vbm-6c-32gb-amd). |
+| `--region` |  | Its region (default ewr, New Jersey). |
+| `--idle-destroy-after` |  | How long it may have no work before it is deleted, such as 30m or 2h; 0 never (default 30m). |
+
+### `hotbed cloud ls`
+
+Cloud nodes: those that exist (being made, up, or being deleted), and with all, the deleted and failed ones of the last days.
+
+*MCP tool: `cloud_ls`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `--all` |  | Deleted and failed ones too. |
+
+### `hotbed cloud destroy HOSTNAME`
+
+Delete a cloud node's server, which stops what it costs, and retire the node. Its running commands are lost.
+
+*MCP tool: `cloud_destroy` · uses `-s/--session`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `HOSTNAME` |  | Its host name. |
+
+### `hotbed cloud set-secret NAME`
+
+Set a secret cloud nodes are made with: vultr (the Vultr API key), cladefsd-env (cladefsd's environment file: CLADEFSD_BUCKET, CLADEFSD_TOKEN and the bucket's AWS_* credentials) or cladefs-master-key (the cladefs master key file). Stored write-only on the controller: no call returns it.
+
+*MCP tool: `cloud_set-secret`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `NAME` |  | vultr, cladefsd-env or cladefs-master-key. |
+| `--value` |  | Its value (prefer --file - to read it from stdin, which keeps it out of the command line). |
+| `--file` |  | Read `--value` from this file (`-` for stdin). |
+
+### `hotbed cloud secrets`
+
+The cloud secrets, and which are set (never their values).
+
+*MCP tool: `cloud_secrets`*
+
+### `hotbed cloud rm-secret NAME`
+
+Remove a cloud secret.
+
+*MCP tool: `cloud_rm-secret`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `NAME` |  |  |

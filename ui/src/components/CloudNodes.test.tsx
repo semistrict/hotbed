@@ -1,0 +1,110 @@
+import { create } from "@bufbuild/protobuf";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type { ReactNode } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it, vi } from "vitest";
+import { CloudNodeSchema, CloudNodeState, CloudOfferSchema, ListCloudOffersResponseSchema, StampSchema } from "../api";
+
+vi.mock("@tanstack/react-router", () => ({
+  Link: ({ children }: { children?: ReactNode }) => <a>{children}</a>,
+}));
+vi.mock("@/components/ui/dialog", () => ({
+  Dialog: ({ open, children }: { open?: boolean; children?: ReactNode }) => (open ? <div data-open="true">{children}</div> : null),
+  DialogContent: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  DialogHeader: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  DialogTitle: ({ children }: { children?: ReactNode }) => <h2>{children}</h2>,
+  DialogDescription: ({ children }: { children?: ReactNode }) => <p>{children}</p>,
+  DialogFooter: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+}));
+vi.mock("@/components/ui/select", () => ({
+  Select: ({ value, children }: { value?: string; children?: ReactNode }) => <div data-select-value={value}>{children}</div>,
+  SelectTrigger: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  SelectValue: () => null,
+  SelectContent: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  SelectItem: ({ value, children }: { value: string; children?: ReactNode }) => <div data-item={value}>{children}</div>,
+}));
+
+import { CloudNodesCard, CreateCloudNodeDialog } from "./CloudNodes";
+
+const NOW = 1_795_900_000_000;
+
+function render(qc: QueryClient, node: ReactNode) {
+  return renderToStaticMarkup(<QueryClientProvider client={qc}>{node}</QueryClientProvider>);
+}
+
+describe("CloudNodesCard", () => {
+  const nodes = [
+    create(CloudNodeSchema, {
+      hostname: "vultr-ewr-3f2a",
+      plan: "vbm-6c-32gb-amd",
+      region: "ewr",
+      state: CloudNodeState.READY,
+      nodeId: "w1",
+      hourlyUsd: 0.41,
+      costUsd: 0.41,
+      idleDestroyAfter: "30m",
+      created: create(StampSchema, { at: BigInt(NOW - 20 * 60_000) }),
+    }),
+    create(CloudNodeSchema, {
+      hostname: "vultr-ewr-9c01",
+      plan: "vbm-6c-32gb-amd",
+      region: "ewr",
+      state: CloudNodeState.DESTROYING,
+      detail: "no work for 30m",
+      hourlyUsd: 0.41,
+      costUsd: 0.82,
+      idleDestroyAfter: "30m",
+    }),
+  ];
+
+  it("lists each cloud node with its state, price, cost so far and why, and offers Destroy only on one still up", () => {
+    const qc = new QueryClient();
+    qc.setQueryData(["cloud-nodes"], nodes);
+    const html = render(qc, <CloudNodesCard canEdit now={NOW} />);
+    expect(html).toContain("1 rented · $0.410/h while they run");
+    expect(html).toContain("vbm-6c-32gb-amd · ewr · $0.410/h · $0.41 so far · ordered 20m ago · deleted after 30m idle");
+    expect(html).toContain(">ready<");
+    expect(html).toContain(">destroying<");
+    expect(html).toContain("no work for 30m");
+    expect(html).toContain('aria-label="Destroy vultr-ewr-3f2a"');
+    expect(html).not.toContain('aria-label="Destroy vultr-ewr-9c01"');
+    expect(html).toContain("Add cloud node");
+  });
+
+  it("gives a member who is no admin neither Add nor Destroy", () => {
+    const qc = new QueryClient();
+    qc.setQueryData(["cloud-nodes"], nodes);
+    const html = render(qc, <CloudNodesCard canEdit={false} now={NOW} />);
+    expect(html).not.toContain("Add cloud node");
+    expect(html).not.toContain("Destroy vultr-ewr-3f2a");
+  });
+});
+
+describe("CreateCloudNodeDialog", () => {
+  it("opens on the default region and plan, with only what that region has in stock", () => {
+    const qc = new QueryClient();
+    qc.setQueryData(
+      ["cloud-offers", ""],
+      create(ListCloudOffersResponseSchema, {
+        defaultRegion: "ewr",
+        regionNames: { ewr: "New Jersey", ams: "Amsterdam" },
+        defaultPlans: { ewr: "vbm-6c-32gb-amd", ams: "vbm-8c-132gb-v2" },
+        offers: [
+          create(CloudOfferSchema, { plan: "vbm-6c-32gb", cpuModel: "E-2286G", cores: 6, threads: 12, ramGib: 32, disks: "2x960GB SSD", hourlyUsd: 0.253, regions: ["ewr"] }),
+          create(CloudOfferSchema, { plan: "vbm-6c-32gb-amd", cpuModel: "EPYC 4245P", cores: 6, threads: 12, ramGib: 32, disks: "2x960GB NVMe", hourlyUsd: 0.41, regions: ["ewr", "ams"] }),
+          create(CloudOfferSchema, { plan: "vbm-8c-132gb-v2", cpuModel: "E-2388G", cores: 8, threads: 16, ramGib: 128, disks: "2x1920GB NVMe", hourlyUsd: 0.479, regions: ["ams"] }),
+        ],
+      }),
+    );
+    const html = render(qc, <CreateCloudNodeDialog open onOpenChange={vi.fn()} />);
+    expect(html).toContain('data-select-value="ewr"');
+    expect(html).toContain("New Jersey (ewr)");
+    expect(html).toContain("Amsterdam (ams)");
+    expect(html).toMatch(/aria-checked="true"[^>]*>.*?vbm-6c-32gb-amd/);
+    expect(html).toContain("EPYC 4245P · 6c/12t · 32 GB · 2x960GB NVMe");
+    expect(html).toContain("vbm-6c-32gb<");
+    expect(html).not.toContain("vbm-8c-132gb-v2");
+    expect(html).toContain("Rent for $0.410/h");
+    expect(html).toContain('data-select-value="30m"');
+  });
+});

@@ -136,7 +136,7 @@ const adminAgent = createRoute({
   },
 });
 const organization = createRoute({ getParentRoute: () => root, path: "/org", component: OrganizationPage });
-const SETTINGS_TABS: readonly SettingsTab[] = ["freshen", "runtime", "vm", "fuse", "system", "git", "json"];
+const SETTINGS_TABS: readonly SettingsTab[] = ["freshen", "runtime", "vm", "fuse", "system", "git", "cloud", "json"];
 const settings = createRoute({
   getParentRoute: () => root,
   path: "/settings",

@@ -7,6 +7,7 @@ import { BaseState, CommandState, nodeAdmission, WorkspaceState, type Node, type
 import { AdmissionBadge, PlacementList } from "../components/Admission";
 import { Meter, SegmentedBar, Sparkline } from "../components/charts/Bars";
 import { Heatmap } from "../components/charts/Heatmap";
+import { CloudNodesCard } from "../components/CloudNodes";
 import { DeleteNodeDialog } from "../components/DeleteNodeDialog";
 import { EventFeed } from "../components/EventFeed";
 import { nodeCacheHit } from "../components/ObjectStorePanel";
@@ -14,7 +15,7 @@ import { Card } from "../components/Panel";
 import { PageTitle } from "../components/PageTitle";
 import { ArchBadge, BuildingBadge, OnlineBadge, StateBadge } from "../components/StateBadges";
 import { Steady } from "../components/Steady";
-import { isReadOnlyViewer, useAuthMe } from "../lib/auth";
+import { isOrgAdmin, isReadOnlyViewer, useAuthMe } from "../lib/auth";
 import { useNodeColors, useSnapshot } from "../lib/data";
 import { ago, bytes, compact, percent } from "../lib/format";
 
@@ -36,6 +37,7 @@ export function NodesPage() {
           <NodeCard key={n.id} n={n} s={data} color={colors.get(n.id) ?? "var(--faint)"} now={nowMs} delay={i * 50} onDelete={onDelete} />
         ))}
       </div>
+      <CloudNodesCard canEdit={isOrgAdmin(auth)} now={nowMs} delay={200} />
       <Admission s={data} now={nowMs} />
       <Card title="All nodes" sub="Every figure on this page as a table" delay={400}>
         <NodeTable s={data} onDelete={onDelete} />

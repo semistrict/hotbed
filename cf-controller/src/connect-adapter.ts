@@ -20,6 +20,11 @@ export const CALLER_KEY = createContextKey<CallerIdentity | undefined>(undefined
 	description: "Authenticated hotbed caller identity",
 });
 
+/** The origin (https://host) the request came to: where its caller reaches the controller. */
+export const ORIGIN_KEY = createContextKey<string>("", {
+	description: "The controller origin the request came to",
+});
+
 export function getCaller(ctx: ContextValues): CallerIdentity {
 	const c = ctx.get(CALLER_KEY);
 	if (!c) {
@@ -61,6 +66,8 @@ const WORKER_ALLOWED_PROCEDURES = new Set([
 	// whose cached config enables no runtime asks for it before it can serve.
 	"/hotbed.v1.ClusterService/GetWorkerConfig",
 	"/hotbed.v1.GitAuthService/MintGitToken",
+	// A cloud node's first boot, with its join token (the service checks it is that node's).
+	"/hotbed.v1.CloudService/ReportCloudBoot",
 ]);
 
 export const VIEWER_ALLOWED_PROCEDURES = new Set([
@@ -188,7 +195,9 @@ export function createConnectFetchDispatcher(
 				return new Response("Not Found", { status: 404 });
 			}
 			const uReq = universalServerRequestFromFetch(req, { httpVersion: "2.0" });
-			uReq.contextValues = createContextValues().set(CALLER_KEY, caller);
+			uReq.contextValues = createContextValues()
+				.set(CALLER_KEY, caller)
+				.set(ORIGIN_KEY, url.origin);
 			const uRes = await handler(uReq);
 			const res = universalServerResponseToFetch(uRes);
 			const headers = new Headers(res.headers);

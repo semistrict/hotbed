@@ -60,6 +60,30 @@ the next base. So a freshen is incremental. Only a project's first base builds f
 and that can take a while. `hotbed project rebuild PROJECT` makes the next base build from
 nothing again, for when incremental state has gone bad.
 
+## Cloud nodes
+
+A cloud node is a worker on a Vultr bare-metal server rented by the hour (ordinary cloud VMs have
+no nested virtualization, so no `/dev/kvm` for Firecracker). The cockpit's Nodes page adds one
+("Add cloud node") and destroys it; `hotbed cloud` does the same from the CLI. The controller orders
+the server with a first-boot script that installs cladefsd, Firecracker and hotbed, guards the
+public interface (nothing listens), joins it with a join token of its own and reports each step
+(`hotbed cloud ls`, its log `/var/log/hotbed-bootstrap.log` on the server). Its server is deleted
+once the node has had no work (commands, workspaces in use, bases building) for its idle time, 30
+minutes by default, and a node that never came up is deleted after the same time, kept for a look.
+
+Once per organization (an admin):
+
+```sh
+hotbed cloud set-secret vultr --file -              # my.vultr.com → Account → API; allow any IP
+ssh HOST sudo cat /etc/cladefs/cladefsd.env | hotbed cloud set-secret cladefsd-env --file -
+ssh HOST sudo cat /etc/cladefs/master-key   | hotbed cloud set-secret cladefs-master-key --file -
+hotbed config show                                  # system.cladefsd and system.firecracker name amd64 builds
+hotbed cloud offers --region ewr                    # what is in stock, and its price
+hotbed cloud create                                 # the default plan in New Jersey
+```
+
+Cloud nodes join no cladefs peer mesh: they read bases from the bucket.
+
 ## Measurements
 
 A worker takes measurements (`hotbed run --bench`) once its config, `hotbed.json` in its state

@@ -332,6 +332,20 @@ export class ControllerContext {
 		);
 	}
 
+	/**
+	 * Retires a node gone for good: it leaves the fleet and placement, its
+	 * history stays, and cladefs forgets its daemon's incarnation.
+	 */
+	async retireNode(r: NodeRow): Promise<void> {
+		const nowMs = this.now();
+		this.store.fleet.retire(r.node.id, nowMs);
+		await this.workers.markRetired(r.node.id, nowMs);
+		const inc = r.hb?.cladefsIncarnation ?? 0n;
+		if (inc > 0n) {
+			this.store.cladefs.recordRetiredIncarnation(inc, r.node.id, r.node.hostname, nowMs);
+		}
+	}
+
 	findNodeByHost(host: string): NodeRow {
 		for (const r of this.store.fleet.list()) {
 			if (r.node.hostname === host) return r;

@@ -32,7 +32,10 @@ const (
 	// --ready-port) ends when its command ended first, or did not get ready
 	// in time and runs on.
 	CodeNotReady Code = "NOT_READY"
-	CodeInternal Code = "INTERNAL"
+	// CodeProviderFailed is a cloud provider (Vultr) refusing or failing a
+	// call cloud nodes make: a plan out of stock, a bad API key, its API down.
+	CodeProviderFailed Code = "PROVIDER_FAILED"
+	CodeInternal       Code = "INTERNAL"
 )
 
 // Error is a failure with a code, a hint for what to do next, and whether

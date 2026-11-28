@@ -52,6 +52,11 @@
 | `hotbed nodes` | The cluster's machines, and the build each runs |
 | `hotbed node show HOST` | Whether the node starts new work or holds it, and why: each signal (CPU pressure, memory pressure, memory reserved, disk free) against its limit, the work it held or made wait, and the placements that weighed it |
 | `hotbed node retire HOST` | Retire a node gone for good (its machine or VM deleted): it leaves `hotbed nodes`, the cockpit and placement; its history stays. Refused while it is online |
+| `hotbed cloud offers [--region R]` | Vultr bare-metal plans in stock, by region, with their hourly prices (the default plan marked) |
+| `hotbed cloud create [--plan P] [--region R] [--idle-destroy-after 30m]` | Rent a bare-metal server that sets itself up and joins as a worker in some 10-20 minutes (default region New Jersey, `ewr`; default plan the E-2388G `vbm-8c-132gb-v2` when in stock there, else the EPYC 4245P `vbm-6c-32gb-amd`); deleted once it has had no work for `--idle-destroy-after` (`0` never). Needs `hotbed cloud secrets` set and `system.cladefsd`/`system.firecracker` for amd64 in `hotbed config show` |
+| `hotbed cloud ls [--all]` | Cloud nodes, with their state (creating, booting, ready, destroying, failed), how far their first boot got or why it failed, price and cost so far; `--all` adds the deleted ones |
+| `hotbed cloud destroy HOST` | Delete a cloud node's server now, which stops what it costs, and retire its node; its running commands are lost |
+| `hotbed cloud set-secret NAME --file -` / `cloud secrets` / `cloud rm-secret NAME` | The secrets cloud nodes are made with, write-only on the controller: `vultr` (API key), `cladefsd-env` and `cladefs-master-key` (a host's `/etc/cladefs/cladefsd.env` and `master-key`) |
 | `hotbed config show [HOST]` | Show controller-managed cluster default and per-node worker/VM configuration (plus merged effective config when `HOST` is given) |
 | `hotbed config set [HOST] [--replace] [--if-revision N]` | Merge (or replace) controller-managed cluster defaults or per-node worker/VM configuration (VM tuning, managed guest kernels, `hotbed-guestd`, FUSE settings) from JSON on stdin or `--file` |
 | `hotbed config rm HOST \| --defaults` | Remove controller-managed per-node overrides for `HOST`, or clear cluster-wide defaults with `--defaults` |

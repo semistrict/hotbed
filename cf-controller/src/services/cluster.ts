@@ -70,6 +70,7 @@ import { isSupportedPlatform } from "../builds.ts";
 import { isOrgAdminCaller, sha256Hex } from "../auth.ts";
 import { getCaller } from "../connect-adapter.ts";
 import { formatOrgToken } from "../workos.ts";
+import { linkCloudNode } from "./cloud.ts";
 import { ensureRepoProject, hostingFor, projectsWithCounts, repoById } from "../project-scope.ts";
 import { PROJECT_NAME_RE, REPO_ID_RE, STEP_NAME_RE, type ControllerContext } from "../context.ts";
 import { setupStepsReminder } from "../reminders.ts";
@@ -548,6 +549,7 @@ export function createClusterService(
 			const caller = getCaller(ctx.values);
 			const nowMs = ctrl.now();
 			const node = ctrl.store.fleet.join(caller.nodeId, caller.hostname, caller.login, nowMs);
+			if (caller.joinTokenId) linkCloudNode(ctrl, caller.joinTokenId, node.id);
 			let workerToken = "";
 			if (caller.authMethod !== "worker-token") {
 				const orgId = ctrl.orgId || caller.orgId;
@@ -1491,13 +1493,7 @@ export function createClusterService(
 					`${n.hostname} is online: only a node gone for good is retired`,
 				).withSuggestion("stop its worker first: hotbed worker stop (or destroy) on its machine");
 			}
-			const nowMs = ctrl.now();
-			ctrl.store.fleet.retire(n.id, nowMs);
-			await ctrl.workers.markRetired(n.id, nowMs);
-			const inc = r.hb?.cladefsIncarnation ?? 0n;
-			if (inc > 0n) {
-				ctrl.store.cladefs.recordRetiredIncarnation(inc, n.id, n.hostname, nowMs);
-			}
+			await ctrl.retireNode(r);
 			return n;
 		},
 

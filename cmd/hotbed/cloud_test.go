@@ -1,0 +1,435 @@
+package main
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/semistrict/hotbed/internal/api"
+	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
+	"github.com/semistrict/hotbed/internal/gen/hotbed/v1/hotbedv1connect"
+)
+
+const fakeVultrKey = "vultr-test-key"
+
+// fakeVultr is Vultr's API as cloud nodes use it: bare-metal plans, their
+// stock in each region, and servers made, read and deleted.
+type fakeVultr struct {
+	t   *testing.T
+	srv *httptest.Server
+
+	mu      sync.Mutex
+	created []map[string]any  // each POST /v2/bare-metals body
+	servers map[string]string // status by ID; deleted ones are gone
+	deletes []string
+}
+
+func newFakeVultr(t *testing.T) *fakeVultr {
+	t.Helper()
+	f := &fakeVultr{t: t, servers: map[string]string{}}
+	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+func (f *fakeVultr) serve(w http.ResponseWriter, r *http.Request) {
+	reply := func(code int, v any) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(code)
+		if v != nil {
+			_ = json.NewEncoder(w).Encode(v)
+		}
+	}
+	if r.Header.Get("Authorization") != "Bearer "+fakeVultrKey {
+		reply(http.StatusUnauthorized, map[string]any{"error": "Invalid API token.", "status": 401})
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	server := func(id string) map[string]any {
+		return map[string]any{"id": id, "status": f.servers[id], "power_status": "running", "main_ip": "203.0.113.7"}
+	}
+	switch p := r.URL.Path; {
+	case r.Method == http.MethodGet && p == "/v2/regions":
+		reply(http.StatusOK, map[string]any{"regions": []map[string]any{{"id": "ewr", "city": "New Jersey"}, {"id": "ams", "city": "Amsterdam"}}})
+	case r.Method == http.MethodGet && p == "/v2/plans-metal":
+		reply(http.StatusOK, map[string]any{"plans_metal": []map[string]any{
+			{"id": "vbm-6c-32gb-amd", "cpu_model": "EPYC 4245P", "cpu_cores": 6, "cpu_threads": 12, "ram": 32768, "disk": 960, "disk_count": 2, "type": "NVMe", "hourly_cost": 0.41, "locations": []string{"ewr", "ams"}, "deploy_ondemand": true},
+			{"id": "vbm-8c-132gb-v2", "cpu_model": "E-2388G", "cpu_cores": 8, "cpu_threads": 16, "ram": 131072, "disk": 1920, "disk_count": 2, "type": "NVMe", "hourly_cost": 0.479, "locations": []string{"ewr", "ams"}, "deploy_ondemand": true},
+		}})
+	case r.Method == http.MethodGet && strings.HasPrefix(p, "/v2/regions/") && strings.HasSuffix(p, "/availability"):
+		stock := map[string][]string{"ewr": {"vbm-6c-32gb-amd"}, "ams": {"vbm-6c-32gb-amd", "vbm-8c-132gb-v2"}}
+		region := strings.TrimSuffix(strings.TrimPrefix(p, "/v2/regions/"), "/availability")
+		reply(http.StatusOK, map[string]any{"available_plans": stock[region]})
+	case r.Method == http.MethodPost && p == "/v2/bare-metals":
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			reply(http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		f.created = append(f.created, body)
+		id := fmt.Sprintf("bm-%d", len(f.created))
+		f.servers[id] = "pending"
+		reply(http.StatusAccepted, map[string]any{"bare_metal": server(id)})
+	case strings.HasPrefix(p, "/v2/bare-metals/"):
+		id := strings.TrimPrefix(p, "/v2/bare-metals/")
+		_, ok := f.servers[id]
+		switch {
+		case !ok:
+			reply(http.StatusNotFound, map[string]any{"error": "Bare Metal not found."})
+		case r.Method == http.MethodGet:
+			reply(http.StatusOK, map[string]any{"bare_metal": server(id)})
+		case r.Method == http.MethodDelete:
+			delete(f.servers, id)
+			f.deletes = append(f.deletes, id)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			reply(http.StatusMethodNotAllowed, nil)
+		}
+	default:
+		reply(http.StatusNotFound, map[string]any{"error": "no route " + r.Method + " " + p})
+	}
+	_, _ = io.Copy(io.Discard, r.Body)
+}
+
+// activate has the provider finish installing a server.
+func (f *fakeVultr) activate(id string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.servers[id] = "active"
+}
+
+func (f *fakeVultr) lastCreated() map[string]any {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.created) == 0 {
+		f.t.Fatal("no server was made")
+	}
+	return f.created[len(f.created)-1]
+}
+
+func (f *fakeVultr) deleted() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.deletes...)
+}
+
+// bootScript is the first-boot script of the server last made, checked to be
+// valid bash.
+func (f *fakeVultr) bootScript() string {
+	f.t.Helper()
+	raw, err := base64.StdEncoding.DecodeString(f.lastCreated()["user_data"].(string))
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	file := filepath.Join(f.t.TempDir(), "boot.sh")
+	if err := os.WriteFile(file, raw, 0o600); err != nil {
+		f.t.Fatal(err)
+	}
+	if out, err := exec.Command("bash", "-n", file).CombinedOutput(); err != nil {
+		f.t.Fatalf("the first-boot script is not valid bash: %v: %s", err, out)
+	}
+	return string(raw)
+}
+
+// bootScriptValue is a base64 variable of the first-boot script: NAME=$(d '...').
+func bootScriptValue(t *testing.T, script, name string) string {
+	t.Helper()
+	m := regexp.MustCompile(`(?m)^` + name + `=\$\(d '([A-Za-z0-9+/=]*)'\)$`).FindStringSubmatch(script)
+	if m == nil {
+		t.Fatalf("the first-boot script sets no %s", name)
+	}
+	v, err := base64.StdEncoding.DecodeString(m[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(v)
+}
+
+func (c *cluster) tickCloud() {
+	c.t.Helper()
+	if err := c.harness.DoJSON(c.t.Context(), c.doName, http.MethodPost, "/__test/tick-cloud", map[string]any{}, nil); err != nil {
+		c.t.Fatal(err)
+	}
+}
+
+// cloudBoot is a cloud node's first boot as the controller sees it: its
+// reports, and its worker joining with its join token.
+type cloudBoot struct {
+	c        *cluster
+	hostname string
+	token    string
+}
+
+func (b cloudBoot) report(step, errText, cellRoot string) error {
+	conn, err := api.Dial(strings.TrimPrefix(b.c.ctrlSrv.URL, "http://"), api.DefaultPort, http.DefaultClient, api.AuthInterceptor(b.token, "wfirstboot", b.hostname))
+	if err != nil {
+		return err
+	}
+	_, err = hotbedv1connect.NewCloudServiceClient(conn).ReportCloudBoot(b.c.t.Context(), &pb.ReportCloudBootRequest{Hostname: b.hostname, Step: step, Error: errText, CellRoot: cellRoot})
+	return err
+}
+
+// join joins as its worker and beats once, so it is online.
+func (b cloudBoot) join() {
+	b.c.t.Helper()
+	const nodeID = "wcloudnode1"
+	addr := strings.TrimPrefix(b.c.ctrlSrv.URL, "http://")
+	joiner, _, err := api.Controller(addr, http.DefaultClient, api.AuthInterceptor(b.token, nodeID, b.hostname))
+	if err != nil {
+		b.c.t.Fatal(err)
+	}
+	joined, err := joiner.Join(b.c.t.Context(), &pb.JoinRequest{})
+	if err != nil {
+		b.c.t.Fatal(err)
+	}
+	as, _, err := api.Controller(addr, http.DefaultClient, api.AuthInterceptor(joined.WorkerToken, nodeID, b.hostname))
+	if err != nil {
+		b.c.t.Fatal(err)
+	}
+	if _, err := as.Heartbeat(b.c.t.Context(), &pb.HeartbeatRequest{
+		ClusterId: joined.ClusterId,
+		Resources: &pb.Resources{Arch: "amd64", Cpus: 12, MemoryBytes: 32 << 30, Os: "linux"},
+	}); err != nil {
+		b.c.t.Fatal(err)
+	}
+}
+
+const cloudEnvSecret = "CLADEFSD_BUCKET=s3://cells/prod\nCLADEFSD_TOKEN=1\nAWS_SECRET_ACCESS_KEY=bucket-secret\n"
+
+// setCloudSecrets sets the three secrets cloud nodes are made with.
+func (c *cluster) setCloudSecrets() {
+	c.t.Helper()
+	c.okIn(fakeVultrKey+"\n", nil, "cloud", "set-secret", "vultr", "--file", "-")
+	c.okIn(cloudEnvSecret, nil, "cloud", "set-secret", "cladefsd-env", "--file", "-")
+	c.okIn("master-key-bytes", nil, "cloud", "set-secret", "cladefs-master-key", "--file", "-")
+}
+
+const cloudSystemConfig = `{"system":{
+	"cladefsd":{"amd64":{"url":"https://releases.example/cladefsd-linux-amd64","sha256":"1111111111111111111111111111111111111111111111111111111111111111"}},
+	"firecracker":{"amd64":{"url":"https://releases.example/firecracker-linux-amd64","sha256":"2222222222222222222222222222222222222222222222222222222222222222"}}}}`
+
+func newCloudCluster(t *testing.T) (*cluster, *fakeVultr) {
+	t.Helper()
+	vultr := newFakeVultr(t)
+	cache, _ := publishBuild(t, 7)
+	c := newClusterWith(t, clusterOpts{server: func(s *testServerConfig) { s.Builds, s.Build = cache, 7 }})
+	if err := c.harness.DoJSON(t.Context(), c.doName, http.MethodPost, "/__test/config", map[string]any{"vultrApiBase": vultr.srv.URL}, nil); err != nil {
+		t.Fatal(err)
+	}
+	return c, vultr
+}
+
+// A cloud node from create to its server's deletion: the secrets it needs,
+// what is in stock, the server ordered with its first-boot script, the
+// boot's reports and VM config, the worker joining with the node's own join
+// token, and its deletion once it had no work for its idle_destroy_after,
+// which retires its node.
+func TestCloudNodeLifecycle(t *testing.T) {
+	c, vultr := newCloudCluster(t)
+
+	if code, out, stderr := c.hotbed("cloud", "secrets"); code != 0 || out != "vultr                 not set\ncladefsd-env          not set\ncladefs-master-key    not set\n" {
+		t.Fatalf("cloud secrets: exit %d, stdout %q, stderr %q", code, out, stderr)
+	}
+	if _, e := c.fails("cloud", "create"); e == nil || e.Code != api.CodeNotInitialized || e.Message != "cloud nodes need the secrets vultr, cladefsd-env, cladefs-master-key" {
+		t.Fatalf("cloud create with no secrets = %+v, want NOT_INITIALIZED naming all three", e)
+	}
+	if _, e := c.failsIn("wrong-key\n", "cloud", "set-secret", "vultr", "--file", "-"); e == nil || e.Code != api.CodeNotAuthorized {
+		t.Fatalf("set-secret vultr with a key Vultr refuses = %+v, want NOT_AUTHORIZED", e)
+	}
+	if _, e := c.failsIn("CLADEFSD_BUCKET=s3://cells\n", "cloud", "set-secret", "cladefsd-env", "--file", "-"); e == nil || e.Code != api.CodeInvalidArgs || e.Message != "cladefsd-env sets no CLADEFSD_TOKEN: it is cladefsd's environment file, KEY=VALUE lines" {
+		t.Fatalf("set-secret cladefsd-env without CLADEFSD_TOKEN = %+v, want INVALID_ARGS", e)
+	}
+	if _, e := c.fails("cloud", "set-secret", "aws", "--value", "x"); e == nil || e.Code != api.CodeInvalidArgs || e.Message != "no cloud secret is called aws" {
+		t.Fatalf("set-secret aws = %+v, want INVALID_ARGS", e)
+	}
+	c.setCloudSecrets()
+	var secrets pb.ListCloudSecretsResponse
+	c.ok(&secrets, "cloud", "secrets")
+	for _, s := range secrets.Secrets {
+		if !s.Set {
+			t.Fatalf("secret %s is not set after set-secret", s.Name)
+		}
+	}
+	if raw, err := json.Marshal(&secrets); err != nil || strings.Contains(string(raw), "bucket-secret") || strings.Contains(string(raw), fakeVultrKey) {
+		t.Fatalf("cloud secrets returned a secret's value: %s (%v)", raw, err)
+	}
+
+	var offers pb.ListCloudOffersResponse
+	c.ok(&offers, "cloud", "offers")
+	if offers.DefaultRegion != "ewr" || offers.RegionNames["ewr"] != "New Jersey" || offers.DefaultPlans["ewr"] != "vbm-6c-32gb-amd" || offers.DefaultPlans["ams"] != "vbm-8c-132gb-v2" || len(offers.Offers) != 2 || offers.Offers[1].Plan != "vbm-8c-132gb-v2" || strings.Join(offers.Offers[1].Regions, ",") != "ams" {
+		t.Fatalf("cloud offers: %+v", &offers)
+	}
+	if code, out, stderr := c.hotbed("cloud", "offers", "--region", "ewr"); code != 0 || out != "vbm-6c-32gb-amd         EPYC 4245P      6c/12t  32G     2x960GB NVMe        $0.410/h  ewr  (default)\n" {
+		t.Fatalf("cloud offers --region ewr: exit %d, stdout %q, stderr %q", code, out, stderr)
+	}
+	if _, e := c.fails("cloud", "create"); e == nil || e.Code != api.CodeNotInitialized || e.Message != "the organization's worker config names no cladefsd for amd64: a cloud node installs the one it names" {
+		t.Fatalf("cloud create with no cladefsd configured = %+v, want NOT_INITIALIZED", e)
+	}
+	c.okIn(cloudSystemConfig, nil, "config", "set")
+	if _, e := c.fails("cloud", "create", "--plan", "vbm-8c-132gb-v2"); e == nil || e.Code != api.CodeProviderFailed || e.Message != "vultr has no vbm-8c-132gb-v2 in stock in ewr" {
+		t.Fatalf("cloud create of a plan out of stock in ewr = %+v, want PROVIDER_FAILED", e)
+	}
+
+	var made pb.CloudNode
+	c.ok(&made, "cloud", "create")
+	if !regexp.MustCompile(`^vultr-ewr-[0-9a-f]{4}$`).MatchString(made.Hostname) || made.State != pb.CloudNodeState_CLOUD_NODE_STATE_CREATING ||
+		made.Plan != "vbm-6c-32gb-amd" || made.Region != "ewr" || made.HourlyUsd != 0.41 || made.IdleDestroyAfter != "30m" || made.Detail != "vultr: pending" {
+		t.Fatalf("cloud create made %+v", &made)
+	}
+	host := made.Hostname
+	order := vultr.lastCreated()
+	for k, want := range map[string]any{"plan": "vbm-6c-32gb-amd", "region": "ewr", "os_id": float64(2760), "hostname": host, "mdisk_mode": "none"} {
+		if order[k] != want {
+			t.Errorf("the server's order has %s = %v, want %v", k, order[k], want)
+		}
+	}
+	script := vultr.bootScript()
+	if got := bootScriptValue(t, script, "HOST"); got != host {
+		t.Errorf("the first-boot script's HOST is %q, want %q", got, host)
+	}
+	if got := bootScriptValue(t, script, "HOTBED_PATH"); got != "/builds/7/hotbed-linux-amd64" {
+		t.Errorf("the first-boot script installs hotbed from %q, want the controller's build 7", got)
+	}
+	if got := bootScriptValue(t, script, "CLADEFSD_URL"); got != "https://releases.example/cladefsd-linux-amd64" {
+		t.Errorf("the first-boot script installs cladefsd from %q", got)
+	}
+	if !strings.Contains(script, base64.StdEncoding.EncodeToString([]byte(cloudEnvSecret))) {
+		t.Error("the first-boot script does not write the cladefsd-env secret")
+	}
+	boot := cloudBoot{c: c, hostname: host, token: bootScriptValue(t, script, "TOKEN")}
+	if !strings.HasPrefix(boot.token, "hbj_") {
+		t.Fatalf("the first-boot script's token is %q, want a join token", boot.token)
+	}
+
+	// The provider installs it; its first boot reports as it goes.
+	vultr.activate("bm-1")
+	c.tickCloud()
+	if code, out, stderr := c.hotbed("cloud", "ls"); code != 0 || out != host+"      booting     vbm-6c-32gb-amd   ewr   $0.410/h  $0.41 so far  first boot\n" {
+		t.Fatalf("cloud ls once installed: exit %d, stdout %q, stderr %q", code, out, stderr)
+	}
+	if err := boot.report("installing packages", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := (cloudBoot{c: c, hostname: "vultr-ewr-0000", token: boot.token}).report("installing packages", "", ""); err == nil || api.FromConnect(err).Code != api.CodeNotAuthorized {
+		t.Fatalf("a report on another node with this node's token = %v, want NOT_AUTHORIZED", err)
+	}
+	if err := boot.report("configuring the worker", "", "/var/lib/cladefsd/cells/hotbed:/mnt/cladefs0/cladefsd/cells/hotbed"); err != nil {
+		t.Fatal(err)
+	}
+	var cfg pb.GetWorkerConfigResponse
+	c.ok(&cfg, "config", "show", host)
+	if vm := cfg.GetEffective().GetVm(); !vm.GetEnabled() || vm.GetCellRoot() != "/var/lib/cladefsd/cells/hotbed:/mnt/cladefs0/cladefsd/cells/hotbed" || vm.GetCladefsControlSock() != "/run/cladefsd/control.sock" {
+		t.Fatalf("the cloud node's effective VM config is %+v, want its boot's cell root and cladefsd", vm)
+	}
+
+	// Its worker joins with its join token, which then is revoked.
+	boot.join()
+	c.tickCloud()
+	var ls pb.ListCloudNodesResponse
+	c.ok(&ls, "cloud", "ls")
+	if len(ls.Nodes) != 1 || ls.Nodes[0].State != pb.CloudNodeState_CLOUD_NODE_STATE_READY || ls.Nodes[0].NodeId != "wcloudnode1" {
+		t.Fatalf("cloud ls once its worker joined: %+v", ls.Nodes)
+	}
+	addr := strings.TrimPrefix(c.ctrlSrv.URL, "http://")
+	again, _, err := api.Controller(addr, http.DefaultClient, api.AuthInterceptor(boot.token, "wother", "other"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := again.Join(t.Context(), &pb.JoinRequest{}); err == nil || api.FromConnect(err).Code != api.CodeNotAuthorized {
+		t.Fatalf("joining again with a ready cloud node's join token = %v, want NOT_AUTHORIZED", err)
+	}
+
+	// 31 minutes with no work: its server is deleted, and once gone its node retired.
+	c.clock.advance(31 * time.Minute)
+	c.tickCloud()
+	if got := vultr.deleted(); len(got) != 1 || got[0] != "bm-1" {
+		t.Fatalf("the provider deleted %v, want bm-1", got)
+	}
+	c.ok(&ls, "cloud", "ls")
+	if len(ls.Nodes) != 1 || ls.Nodes[0].State != pb.CloudNodeState_CLOUD_NODE_STATE_DESTROYING || ls.Nodes[0].Detail != "no work for 30m" {
+		t.Fatalf("cloud ls once idle 31m: %+v", ls.Nodes)
+	}
+	c.tickCloud()
+	if code, out, stderr := c.hotbed("cloud", "ls"); code != 0 || out != "(no cloud nodes)\n" {
+		t.Fatalf("cloud ls once its server is gone: exit %d, stdout %q, stderr %q", code, out, stderr)
+	}
+	c.ok(&ls, "cloud", "ls", "--all")
+	if len(ls.Nodes) != 1 || ls.Nodes[0].State != pb.CloudNodeState_CLOUD_NODE_STATE_DESTROYED || ls.Nodes[0].CostUsd != 0.41 {
+		t.Fatalf("cloud ls --all once destroyed: %+v", ls.Nodes)
+	}
+	var nodes pb.ListNodesResponse
+	c.ok(&nodes, "nodes")
+	for _, n := range nodes.Nodes {
+		if n.Hostname == host {
+			t.Fatalf("hotbed nodes still lists %s once its server is gone", host)
+		}
+	}
+	c.ok(&cfg, "config", "show", host)
+	if len(cfg.Nodes) != 0 {
+		t.Fatalf("config show %s once its server is gone still has its VM config: %+v", host, cfg.Nodes)
+	}
+}
+
+// Destroy deletes a cloud node's server at once, whatever it is doing; a
+// first boot that fails says why and keeps its server for a look until its
+// idle_destroy_after passes.
+func TestCloudNodeDestroyAndFailedBoot(t *testing.T) {
+	c, vultr := newCloudCluster(t)
+	c.setCloudSecrets()
+	c.okIn(cloudSystemConfig, nil, "config", "set")
+
+	var first pb.CloudNode
+	c.ok(&first, "cloud", "create")
+	if code, out, stderr := c.hotbed("cloud", "destroy", first.Hostname); code != 0 || !strings.HasPrefix(out, first.Hostname+"  destroying  (deleted by ") {
+		t.Fatalf("cloud destroy: exit %d, stdout %q, stderr %q", code, out, stderr)
+	}
+	if got := vultr.deleted(); len(got) != 1 || got[0] != "bm-1" {
+		t.Fatalf("the provider deleted %v, want bm-1", got)
+	}
+	c.tickCloud()
+	var ls pb.ListCloudNodesResponse
+	c.ok(&ls, "cloud", "ls", "--all")
+	if len(ls.Nodes) != 1 || ls.Nodes[0].State != pb.CloudNodeState_CLOUD_NODE_STATE_DESTROYED {
+		t.Fatalf("cloud ls --all after destroy: %+v", ls.Nodes)
+	}
+
+	var second pb.CloudNode
+	c.ok(&second, "cloud", "create", "--region", "ams", "--plan", "vbm-8c-132gb-v2", "--idle-destroy-after", "2h")
+	boot := cloudBoot{c: c, hostname: second.Hostname, token: bootScriptValue(t, vultr.bootScript(), "TOKEN")}
+	if err := boot.report("installing cladefsd and firecracker", "exit 1: sha256sum: WARNING: 1 computed checksum did NOT match", ""); err != nil {
+		t.Fatal(err)
+	}
+	c.ok(&ls, "cloud", "ls")
+	if len(ls.Nodes) != 1 || ls.Nodes[0].State != pb.CloudNodeState_CLOUD_NODE_STATE_FAILED ||
+		ls.Nodes[0].Detail != "installing cladefsd and firecracker: exit 1: sha256sum: WARNING: 1 computed checksum did NOT match" {
+		t.Fatalf("cloud ls after a failed first boot: %+v", ls.Nodes)
+	}
+	c.clock.advance(time.Hour)
+	c.tickCloud()
+	if got := vultr.deleted(); len(got) != 1 {
+		t.Fatalf("a failed node's server was deleted within its 2h: %v", got)
+	}
+	c.clock.advance(61 * time.Minute)
+	c.tickCloud()
+	if got := vultr.deleted(); len(got) != 2 || got[1] != "bm-2" {
+		t.Fatalf("the provider deleted %v, want bm-2 too once failed for 2h", got)
+	}
+	if _, e := c.fails("cloud", "rm-secret", "nope"); e == nil || e.Code != api.CodeNotFound {
+		t.Fatalf("rm-secret of a secret not set = %+v, want NOT_FOUND", e)
+	}
+	if code, out, stderr := c.hotbed("cloud", "rm-secret", "vultr"); code != 0 || out != "vultr  removed\n" {
+		t.Fatalf("cloud rm-secret vultr: exit %d, stdout %q, stderr %q", code, out, stderr)
+	}
+}

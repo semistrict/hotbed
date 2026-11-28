@@ -39,6 +39,8 @@ const (
 	SkillServiceName = "hotbed.v1.SkillService"
 	// BoardServiceName is the fully-qualified name of the BoardService service.
 	BoardServiceName = "hotbed.v1.BoardService"
+	// CloudServiceName is the fully-qualified name of the CloudService service.
+	CloudServiceName = "hotbed.v1.CloudService"
 )
 
 // These constants are the procedure names of the RPCs defined in this package. They're exposed at
@@ -474,6 +476,30 @@ const (
 	BoardServiceCancelBoardTaskProcedure = "/hotbed.v1.BoardService/CancelBoardTask"
 	// BoardServiceImportBoardProcedure is the procedure name of the BoardService's ImportBoard RPC.
 	BoardServiceImportBoardProcedure = "/hotbed.v1.BoardService/ImportBoard"
+	// CloudServiceListCloudOffersProcedure is the procedure name of the CloudService's ListCloudOffers
+	// RPC.
+	CloudServiceListCloudOffersProcedure = "/hotbed.v1.CloudService/ListCloudOffers"
+	// CloudServiceCreateCloudNodeProcedure is the procedure name of the CloudService's CreateCloudNode
+	// RPC.
+	CloudServiceCreateCloudNodeProcedure = "/hotbed.v1.CloudService/CreateCloudNode"
+	// CloudServiceListCloudNodesProcedure is the procedure name of the CloudService's ListCloudNodes
+	// RPC.
+	CloudServiceListCloudNodesProcedure = "/hotbed.v1.CloudService/ListCloudNodes"
+	// CloudServiceDestroyCloudNodeProcedure is the procedure name of the CloudService's
+	// DestroyCloudNode RPC.
+	CloudServiceDestroyCloudNodeProcedure = "/hotbed.v1.CloudService/DestroyCloudNode"
+	// CloudServicePutCloudSecretProcedure is the procedure name of the CloudService's PutCloudSecret
+	// RPC.
+	CloudServicePutCloudSecretProcedure = "/hotbed.v1.CloudService/PutCloudSecret"
+	// CloudServiceListCloudSecretsProcedure is the procedure name of the CloudService's
+	// ListCloudSecrets RPC.
+	CloudServiceListCloudSecretsProcedure = "/hotbed.v1.CloudService/ListCloudSecrets"
+	// CloudServiceDeleteCloudSecretProcedure is the procedure name of the CloudService's
+	// DeleteCloudSecret RPC.
+	CloudServiceDeleteCloudSecretProcedure = "/hotbed.v1.CloudService/DeleteCloudSecret"
+	// CloudServiceReportCloudBootProcedure is the procedure name of the CloudService's ReportCloudBoot
+	// RPC.
+	CloudServiceReportCloudBootProcedure = "/hotbed.v1.CloudService/ReportCloudBoot"
 )
 
 var (
@@ -7281,6 +7307,356 @@ func (h boardServiceHandler) importBoard(ctx context.Context, _ connect.Spec, st
 		return err
 	}
 	res, err := h.svc.ImportBoard(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+var (
+	cloudServiceListCloudOffersSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType:       connect.StreamTypeUnary,
+			Schema:           v1.File_hotbed_v1_hotbed_proto.Services().ByName("CloudService").Methods().ByName("ListCloudOffers"),
+			Procedure:        CloudServiceListCloudOffersProcedure,
+			IdempotencyLevel: connect.IdempotencyIdempotent,
+		}
+	})
+	cloudServiceCreateCloudNodeSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("CloudService").Methods().ByName("CreateCloudNode"),
+			Procedure:  CloudServiceCreateCloudNodeProcedure,
+		}
+	})
+	cloudServiceListCloudNodesSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType:       connect.StreamTypeUnary,
+			Schema:           v1.File_hotbed_v1_hotbed_proto.Services().ByName("CloudService").Methods().ByName("ListCloudNodes"),
+			Procedure:        CloudServiceListCloudNodesProcedure,
+			IdempotencyLevel: connect.IdempotencyIdempotent,
+		}
+	})
+	cloudServiceDestroyCloudNodeSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("CloudService").Methods().ByName("DestroyCloudNode"),
+			Procedure:  CloudServiceDestroyCloudNodeProcedure,
+		}
+	})
+	cloudServicePutCloudSecretSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("CloudService").Methods().ByName("PutCloudSecret"),
+			Procedure:  CloudServicePutCloudSecretProcedure,
+		}
+	})
+	cloudServiceListCloudSecretsSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType:       connect.StreamTypeUnary,
+			Schema:           v1.File_hotbed_v1_hotbed_proto.Services().ByName("CloudService").Methods().ByName("ListCloudSecrets"),
+			Procedure:        CloudServiceListCloudSecretsProcedure,
+			IdempotencyLevel: connect.IdempotencyIdempotent,
+		}
+	})
+	cloudServiceDeleteCloudSecretSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("CloudService").Methods().ByName("DeleteCloudSecret"),
+			Procedure:  CloudServiceDeleteCloudSecretProcedure,
+		}
+	})
+	cloudServiceReportCloudBootSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("CloudService").Methods().ByName("ReportCloudBoot"),
+			Procedure:  CloudServiceReportCloudBootProcedure,
+		}
+	})
+)
+
+// CloudServiceClient is a client for the hotbed.v1.CloudService service.
+type CloudServiceClient interface {
+	// Bare-metal plans the provider has in stock, by region, with their
+	// hourly prices.
+	ListCloudOffers(context.Context, *v1.ListCloudOffersRequest) (*v1.ListCloudOffersResponse, error)
+	// Rent a bare-metal server and make it a worker. It takes some 10 to 20
+	// minutes: the provider installs the server, then its first boot sets it
+	// up and joins it (hotbed cloud ls shows how far it got). It is deleted
+	// once it has had no work for --idle-destroy-after, or by hotbed cloud
+	// destroy. Needs the cloud secrets (hotbed cloud secrets).
+	CreateCloudNode(context.Context, *v1.CreateCloudNodeRequest) (*v1.CloudNode, error)
+	// Cloud nodes: those that exist (being made, up, or being deleted), and
+	// with all, the deleted and failed ones of the last days.
+	ListCloudNodes(context.Context, *v1.ListCloudNodesRequest) (*v1.ListCloudNodesResponse, error)
+	// Delete a cloud node's server, which stops what it costs, and retire the
+	// node. Its running commands are lost.
+	DestroyCloudNode(context.Context, *v1.DestroyCloudNodeRequest) (*v1.CloudNode, error)
+	// Set a secret cloud nodes are made with: vultr (the Vultr API key),
+	// cladefsd-env (cladefsd's environment file: CLADEFSD_BUCKET,
+	// CLADEFSD_TOKEN and the bucket's AWS_* credentials) or
+	// cladefs-master-key (the cladefs master key file). Stored write-only on
+	// the controller: no call returns it.
+	PutCloudSecret(context.Context, *v1.PutCloudSecretRequest) (*v1.CloudSecret, error)
+	// The cloud secrets, and which are set (never their values).
+	ListCloudSecrets(context.Context, *v1.ListCloudSecretsRequest) (*v1.ListCloudSecretsResponse, error)
+	// Remove a cloud secret.
+	DeleteCloudSecret(context.Context, *v1.DeleteCloudSecretRequest) (*v1.CloudSecret, error)
+	// ReportCloudBoot is how a cloud node's first-boot script says how far it
+	// got, authenticated with the node's join token: each step, and the error
+	// that stopped it.
+	ReportCloudBoot(context.Context, *v1.ReportCloudBootRequest) (*v1.ReportCloudBootResponse, error)
+}
+
+// NewCloudServiceClient constructs a client for the hotbed.v1.CloudService service. Multiple
+// service clients may share a single connect.Client.
+func NewCloudServiceClient(client *connect.Client) CloudServiceClient {
+	return &cloudServiceClient{client: client}
+}
+
+// CloudServiceHandler is an implementation of the hotbed.v1.CloudService service.
+type CloudServiceHandler interface {
+	// Bare-metal plans the provider has in stock, by region, with their
+	// hourly prices.
+	ListCloudOffers(context.Context, *v1.ListCloudOffersRequest) (*v1.ListCloudOffersResponse, error)
+	// Rent a bare-metal server and make it a worker. It takes some 10 to 20
+	// minutes: the provider installs the server, then its first boot sets it
+	// up and joins it (hotbed cloud ls shows how far it got). It is deleted
+	// once it has had no work for --idle-destroy-after, or by hotbed cloud
+	// destroy. Needs the cloud secrets (hotbed cloud secrets).
+	CreateCloudNode(context.Context, *v1.CreateCloudNodeRequest) (*v1.CloudNode, error)
+	// Cloud nodes: those that exist (being made, up, or being deleted), and
+	// with all, the deleted and failed ones of the last days.
+	ListCloudNodes(context.Context, *v1.ListCloudNodesRequest) (*v1.ListCloudNodesResponse, error)
+	// Delete a cloud node's server, which stops what it costs, and retire the
+	// node. Its running commands are lost.
+	DestroyCloudNode(context.Context, *v1.DestroyCloudNodeRequest) (*v1.CloudNode, error)
+	// Set a secret cloud nodes are made with: vultr (the Vultr API key),
+	// cladefsd-env (cladefsd's environment file: CLADEFSD_BUCKET,
+	// CLADEFSD_TOKEN and the bucket's AWS_* credentials) or
+	// cladefs-master-key (the cladefs master key file). Stored write-only on
+	// the controller: no call returns it.
+	PutCloudSecret(context.Context, *v1.PutCloudSecretRequest) (*v1.CloudSecret, error)
+	// The cloud secrets, and which are set (never their values).
+	ListCloudSecrets(context.Context, *v1.ListCloudSecretsRequest) (*v1.ListCloudSecretsResponse, error)
+	// Remove a cloud secret.
+	DeleteCloudSecret(context.Context, *v1.DeleteCloudSecretRequest) (*v1.CloudSecret, error)
+	// ReportCloudBoot is how a cloud node's first-boot script says how far it
+	// got, authenticated with the node's join token: each step, and the error
+	// that stopped it.
+	ReportCloudBoot(context.Context, *v1.ReportCloudBootRequest) (*v1.ReportCloudBootResponse, error)
+}
+
+// RegisterCloudServiceHandler registers svc as the hotbed.v1.CloudService implementation on server.
+func RegisterCloudServiceHandler(server *connect.Server, svc CloudServiceHandler) {
+	adapter := cloudServiceHandler{svc: svc}
+	server.Register(
+		connect.Method{Spec: cloudServiceListCloudOffersSpec(), Handler: adapter.listCloudOffers},
+		connect.Method{Spec: cloudServiceCreateCloudNodeSpec(), Handler: adapter.createCloudNode},
+		connect.Method{Spec: cloudServiceListCloudNodesSpec(), Handler: adapter.listCloudNodes},
+		connect.Method{Spec: cloudServiceDestroyCloudNodeSpec(), Handler: adapter.destroyCloudNode},
+		connect.Method{Spec: cloudServicePutCloudSecretSpec(), Handler: adapter.putCloudSecret},
+		connect.Method{Spec: cloudServiceListCloudSecretsSpec(), Handler: adapter.listCloudSecrets},
+		connect.Method{Spec: cloudServiceDeleteCloudSecretSpec(), Handler: adapter.deleteCloudSecret},
+		connect.Method{Spec: cloudServiceReportCloudBootSpec(), Handler: adapter.reportCloudBoot},
+	)
+}
+
+// UnimplementedCloudServiceHandler returns CodeUnimplemented from all methods.
+type UnimplementedCloudServiceHandler struct{}
+
+func (UnimplementedCloudServiceHandler) ListCloudOffers(context.Context, *v1.ListCloudOffersRequest) (*v1.ListCloudOffersResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CloudService.ListCloudOffers is not implemented")
+}
+
+func (UnimplementedCloudServiceHandler) CreateCloudNode(context.Context, *v1.CreateCloudNodeRequest) (*v1.CloudNode, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CloudService.CreateCloudNode is not implemented")
+}
+
+func (UnimplementedCloudServiceHandler) ListCloudNodes(context.Context, *v1.ListCloudNodesRequest) (*v1.ListCloudNodesResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CloudService.ListCloudNodes is not implemented")
+}
+
+func (UnimplementedCloudServiceHandler) DestroyCloudNode(context.Context, *v1.DestroyCloudNodeRequest) (*v1.CloudNode, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CloudService.DestroyCloudNode is not implemented")
+}
+
+func (UnimplementedCloudServiceHandler) PutCloudSecret(context.Context, *v1.PutCloudSecretRequest) (*v1.CloudSecret, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CloudService.PutCloudSecret is not implemented")
+}
+
+func (UnimplementedCloudServiceHandler) ListCloudSecrets(context.Context, *v1.ListCloudSecretsRequest) (*v1.ListCloudSecretsResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CloudService.ListCloudSecrets is not implemented")
+}
+
+func (UnimplementedCloudServiceHandler) DeleteCloudSecret(context.Context, *v1.DeleteCloudSecretRequest) (*v1.CloudSecret, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CloudService.DeleteCloudSecret is not implemented")
+}
+
+func (UnimplementedCloudServiceHandler) ReportCloudBoot(context.Context, *v1.ReportCloudBootRequest) (*v1.ReportCloudBootResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CloudService.ReportCloudBoot is not implemented")
+}
+
+type cloudServiceClient struct {
+	client *connect.Client
+}
+
+func (c *cloudServiceClient) ListCloudOffers(ctx context.Context, req *v1.ListCloudOffersRequest) (*v1.ListCloudOffersResponse, error) {
+	var res v1.ListCloudOffersResponse
+	if err := c.client.CallUnary(ctx, cloudServiceListCloudOffersSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *cloudServiceClient) CreateCloudNode(ctx context.Context, req *v1.CreateCloudNodeRequest) (*v1.CloudNode, error) {
+	var res v1.CloudNode
+	if err := c.client.CallUnary(ctx, cloudServiceCreateCloudNodeSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *cloudServiceClient) ListCloudNodes(ctx context.Context, req *v1.ListCloudNodesRequest) (*v1.ListCloudNodesResponse, error) {
+	var res v1.ListCloudNodesResponse
+	if err := c.client.CallUnary(ctx, cloudServiceListCloudNodesSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *cloudServiceClient) DestroyCloudNode(ctx context.Context, req *v1.DestroyCloudNodeRequest) (*v1.CloudNode, error) {
+	var res v1.CloudNode
+	if err := c.client.CallUnary(ctx, cloudServiceDestroyCloudNodeSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *cloudServiceClient) PutCloudSecret(ctx context.Context, req *v1.PutCloudSecretRequest) (*v1.CloudSecret, error) {
+	var res v1.CloudSecret
+	if err := c.client.CallUnary(ctx, cloudServicePutCloudSecretSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *cloudServiceClient) ListCloudSecrets(ctx context.Context, req *v1.ListCloudSecretsRequest) (*v1.ListCloudSecretsResponse, error) {
+	var res v1.ListCloudSecretsResponse
+	if err := c.client.CallUnary(ctx, cloudServiceListCloudSecretsSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *cloudServiceClient) DeleteCloudSecret(ctx context.Context, req *v1.DeleteCloudSecretRequest) (*v1.CloudSecret, error) {
+	var res v1.CloudSecret
+	if err := c.client.CallUnary(ctx, cloudServiceDeleteCloudSecretSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *cloudServiceClient) ReportCloudBoot(ctx context.Context, req *v1.ReportCloudBootRequest) (*v1.ReportCloudBootResponse, error) {
+	var res v1.ReportCloudBootResponse
+	if err := c.client.CallUnary(ctx, cloudServiceReportCloudBootSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+type cloudServiceHandler struct{ svc CloudServiceHandler }
+
+func (h cloudServiceHandler) listCloudOffers(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.ListCloudOffersRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.ListCloudOffers(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h cloudServiceHandler) createCloudNode(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.CreateCloudNodeRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.CreateCloudNode(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h cloudServiceHandler) listCloudNodes(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.ListCloudNodesRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.ListCloudNodes(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h cloudServiceHandler) destroyCloudNode(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.DestroyCloudNodeRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.DestroyCloudNode(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h cloudServiceHandler) putCloudSecret(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.PutCloudSecretRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.PutCloudSecret(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h cloudServiceHandler) listCloudSecrets(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.ListCloudSecretsRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.ListCloudSecrets(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h cloudServiceHandler) deleteCloudSecret(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.DeleteCloudSecretRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.DeleteCloudSecret(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h cloudServiceHandler) reportCloudBoot(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.ReportCloudBootRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.ReportCloudBoot(ctx, &req)
 	if err != nil {
 		return err
 	}

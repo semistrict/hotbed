@@ -255,7 +255,7 @@ func connectCode(c Code) connect.Code {
 		return connect.CodeAlreadyExists
 	case CodeNotJoined, CodeClusterMismatch, CodeSyncRefused, CodeNotInitialized:
 		return connect.CodeFailedPrecondition
-	case CodeRepoUnreachable, CodeWorkerUnreachable, CodeControllerUnreachable:
+	case CodeRepoUnreachable, CodeWorkerUnreachable, CodeControllerUnreachable, CodeProviderFailed:
 		return connect.CodeUnavailable
 	case CodePlatformNotSupported:
 		return connect.CodeUnimplemented
