@@ -11,6 +11,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -24,23 +26,44 @@ import (
 const fakeVultrKey = "vultr-test-key"
 
 // fakeVultr is Vultr's API as cloud nodes use it: bare-metal plans, their
-// stock in each region, and servers made, read and deleted.
+// stock in each region, and servers made, listed and deleted; it fails
+// orders and deletes when told to.
 type fakeVultr struct {
 	t   *testing.T
 	srv *httptest.Server
 
 	mu      sync.Mutex
-	created []map[string]any  // each POST /v2/bare-metals body
-	servers map[string]string // status by ID; deleted ones are gone
+	created []map[string]any            // each POST /v2/bare-metals body
+	servers map[string]*fakeVultrServer // by ID; deleted ones are gone
+	seq     int
 	deletes []string
+	// lostAnswer: the next order makes its server but answers 500.
+	lostAnswer bool
+	// refuseDeletes: deletes answer 500 and delete nothing.
+	refuseDeletes bool
+}
+
+type fakeVultrServer struct {
+	status, label string
+	tags          []string
 }
 
 func newFakeVultr(t *testing.T) *fakeVultr {
 	t.Helper()
-	f := &fakeVultr{t: t, servers: map[string]string{}}
+	f := &fakeVultr{t: t, servers: map[string]*fakeVultrServer{}}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.srv.Close)
 	return f
+}
+
+// add makes a server as if ordered outside the controller's records.
+func (f *fakeVultr) add(label string, tags ...string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.seq++
+	id := fmt.Sprintf("bm-%d", f.seq)
+	f.servers[id] = &fakeVultrServer{status: "active", label: label, tags: tags}
+	return id
 }
 
 func (f *fakeVultr) serve(w http.ResponseWriter, r *http.Request) {
@@ -51,6 +74,7 @@ func (f *fakeVultr) serve(w http.ResponseWriter, r *http.Request) {
 			_ = json.NewEncoder(w).Encode(v)
 		}
 	}
+	defer func() { _, _ = io.Copy(io.Discard, r.Body) }()
 	if r.Header.Get("Authorization") != "Bearer "+fakeVultrKey {
 		reply(http.StatusUnauthorized, map[string]any{"error": "Invalid API token.", "status": 401})
 		return
@@ -58,7 +82,8 @@ func (f *fakeVultr) serve(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	server := func(id string) map[string]any {
-		return map[string]any{"id": id, "status": f.servers[id], "power_status": "running", "main_ip": "203.0.113.7"}
+		s := f.servers[id]
+		return map[string]any{"id": id, "status": s.status, "power_status": "running", "main_ip": "203.0.113.7", "label": s.label, "tags": s.tags}
 	}
 	switch p := r.URL.Path; {
 	case r.Method == http.MethodGet && p == "/v2/regions":
@@ -72,6 +97,25 @@ func (f *fakeVultr) serve(w http.ResponseWriter, r *http.Request) {
 		stock := map[string][]string{"ewr": {"vbm-6c-32gb-amd"}, "ams": {"vbm-6c-32gb-amd", "vbm-8c-132gb-v2"}}
 		region := strings.TrimSuffix(strings.TrimPrefix(p, "/v2/regions/"), "/availability")
 		reply(http.StatusOK, map[string]any{"available_plans": stock[region]})
+	case r.Method == http.MethodGet && p == "/v2/bare-metals":
+		// One server a page, as Vultr's cursor pages them.
+		ids := make([]string, 0, len(f.servers))
+		for id := range f.servers {
+			ids = append(ids, id)
+		}
+		slices.Sort(ids)
+		at := 0
+		if c := r.URL.Query().Get("cursor"); c != "" {
+			at, _ = strconv.Atoi(c)
+		}
+		page, next := []map[string]any{}, ""
+		if at < len(ids) {
+			page = append(page, server(ids[at]))
+			if at+1 < len(ids) {
+				next = strconv.Itoa(at + 1)
+			}
+		}
+		reply(http.StatusOK, map[string]any{"bare_metals": page, "meta": map[string]any{"total": len(ids), "links": map[string]any{"next": next, "prev": ""}}})
 	case r.Method == http.MethodPost && p == "/v2/bare-metals":
 		var body map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -79,8 +123,18 @@ func (f *fakeVultr) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		f.created = append(f.created, body)
-		id := fmt.Sprintf("bm-%d", len(f.created))
-		f.servers[id] = "pending"
+		f.seq++
+		id := fmt.Sprintf("bm-%d", f.seq)
+		var tags []string
+		for _, t := range body["tags"].([]any) {
+			tags = append(tags, t.(string))
+		}
+		f.servers[id] = &fakeVultrServer{status: "pending", label: body["label"].(string), tags: tags}
+		if f.lostAnswer {
+			f.lostAnswer = false
+			reply(http.StatusInternalServerError, map[string]any{"error": "Internal error."})
+			return
+		}
 		reply(http.StatusAccepted, map[string]any{"bare_metal": server(id)})
 	case strings.HasPrefix(p, "/v2/bare-metals/"):
 		id := strings.TrimPrefix(p, "/v2/bare-metals/")
@@ -88,8 +142,8 @@ func (f *fakeVultr) serve(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case !ok:
 			reply(http.StatusNotFound, map[string]any{"error": "Bare Metal not found."})
-		case r.Method == http.MethodGet:
-			reply(http.StatusOK, map[string]any{"bare_metal": server(id)})
+		case r.Method == http.MethodDelete && f.refuseDeletes:
+			reply(http.StatusInternalServerError, map[string]any{"error": "Internal error."})
 		case r.Method == http.MethodDelete:
 			delete(f.servers, id)
 			f.deletes = append(f.deletes, id)
@@ -100,14 +154,19 @@ func (f *fakeVultr) serve(w http.ResponseWriter, r *http.Request) {
 	default:
 		reply(http.StatusNotFound, map[string]any{"error": "no route " + r.Method + " " + p})
 	}
-	_, _ = io.Copy(io.Discard, r.Body)
 }
 
 // activate has the provider finish installing a server.
 func (f *fakeVultr) activate(id string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.servers[id] = "active"
+	f.servers[id].status = "active"
+}
+
+func (f *fakeVultr) set(fn func(f *fakeVultr)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fn(f)
 }
 
 func (f *fakeVultr) lastCreated() map[string]any {
@@ -179,6 +238,14 @@ func (b cloudBoot) report(step, errText, cellRoot string) error {
 	}
 	_, err = hotbedv1connect.NewCloudServiceClient(conn).ReportCloudBoot(b.c.t.Context(), &pb.ReportCloudBootRequest{Hostname: b.hostname, Step: step, Error: errText, CellRoot: cellRoot})
 	return err
+}
+
+func (b cloudBoot) takeSecrets() (*pb.CloudBootSecrets, error) {
+	conn, err := api.Dial(strings.TrimPrefix(b.c.ctrlSrv.URL, "http://"), api.DefaultPort, http.DefaultClient, api.AuthInterceptor(b.token, "wfirstboot", b.hostname))
+	if err != nil {
+		return nil, err
+	}
+	return hotbedv1connect.NewCloudServiceClient(conn).TakeCloudBootSecrets(b.c.t.Context(), &pb.TakeCloudBootSecretsRequest{Hostname: b.hostname})
 }
 
 // join joins as its worker and beats once, so it is online.
@@ -290,7 +357,7 @@ func TestCloudNodeLifecycle(t *testing.T) {
 	}
 	host := made.Hostname
 	order := vultr.lastCreated()
-	for k, want := range map[string]any{"plan": "vbm-6c-32gb-amd", "region": "ewr", "os_id": float64(2760), "hostname": host, "mdisk_mode": "none"} {
+	for k, want := range map[string]any{"plan": "vbm-6c-32gb-amd", "region": "ewr", "os_id": float64(2760), "hostname": host, "mdisk_mode": "none", "label": "hotbed " + host} {
 		if order[k] != want {
 			t.Errorf("the server's order has %s = %v, want %v", k, order[k], want)
 		}
@@ -305,8 +372,17 @@ func TestCloudNodeLifecycle(t *testing.T) {
 	if got := bootScriptValue(t, script, "CLADEFSD_URL"); got != "https://releases.example/cladefsd-linux-amd64" {
 		t.Errorf("the first-boot script installs cladefsd from %q", got)
 	}
-	if !strings.Contains(script, base64.StdEncoding.EncodeToString([]byte(cloudEnvSecret))) {
-		t.Error("the first-boot script does not write the cladefsd-env secret")
+	if tags, _ := order["tags"].([]any); len(tags) != 1 || tags[0] != "hotbed-"+c.id {
+		t.Errorf("the server's order is tagged %v, want [hotbed-%s]", order["tags"], c.id)
+	}
+	// The user data, which the metadata service serves, holds no secret but the join token.
+	for _, secret := range []string{cloudEnvSecret, "master-key-bytes", "bucket-secret"} {
+		if strings.Contains(script, secret) || strings.Contains(script, base64.StdEncoding.EncodeToString([]byte(secret))) {
+			t.Errorf("the first-boot script holds the secret %q", secret)
+		}
+	}
+	if !strings.Contains(script, "TakeCloudBootSecrets") || !strings.Contains(script, "ip daddr 169.254.169.254 drop") {
+		t.Error("the first-boot script neither takes its secrets from the controller nor shuts VMs off from the metadata service")
 	}
 	boot := cloudBoot{c: c, hostname: host, token: bootScriptValue(t, script, "TOKEN")}
 	if !strings.HasPrefix(boot.token, "hbj_") {
@@ -334,8 +410,19 @@ func TestCloudNodeLifecycle(t *testing.T) {
 		t.Fatalf("the cloud node's effective VM config is %+v, want its boot's cell root and cladefsd", vm)
 	}
 
+	taken, err := boot.takeSecrets()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if taken.CladefsdEnv != strings.TrimSpace(cloudEnvSecret) || taken.MasterKey != "master-key-bytes" {
+		t.Fatalf("the first boot took %+v", taken)
+	}
+
 	// Its worker joins with its join token, which then is revoked.
 	boot.join()
+	if _, err := boot.takeSecrets(); err == nil || api.FromConnect(err).Code != api.CodeNotAuthorized {
+		t.Fatalf("taking the secrets once its worker joined = %v, want NOT_AUTHORIZED", err)
+	}
 	c.tickCloud()
 	var ls pb.ListCloudNodesResponse
 	c.ok(&ls, "cloud", "ls")
@@ -358,7 +445,7 @@ func TestCloudNodeLifecycle(t *testing.T) {
 		t.Fatalf("the provider deleted %v, want bm-1", got)
 	}
 	c.ok(&ls, "cloud", "ls")
-	if len(ls.Nodes) != 1 || ls.Nodes[0].State != pb.CloudNodeState_CLOUD_NODE_STATE_DESTROYING || ls.Nodes[0].Detail != "no work for 30m" {
+	if len(ls.Nodes) != 1 || ls.Nodes[0].State != pb.CloudNodeState_CLOUD_NODE_STATE_DESTROYING || ls.Nodes[0].Detail != "offline, no work for 30m" {
 		t.Fatalf("cloud ls once idle 31m: %+v", ls.Nodes)
 	}
 	c.tickCloud()
@@ -426,10 +513,74 @@ func TestCloudNodeDestroyAndFailedBoot(t *testing.T) {
 	if got := vultr.deleted(); len(got) != 2 || got[1] != "bm-2" {
 		t.Fatalf("the provider deleted %v, want bm-2 too once failed for 2h", got)
 	}
+	c.tickCloud() // its server gone, it is destroyed: no cloud node is up
 	if _, e := c.fails("cloud", "rm-secret", "nope"); e == nil || e.Code != api.CodeNotFound {
 		t.Fatalf("rm-secret of a secret not set = %+v, want NOT_FOUND", e)
 	}
 	if code, out, stderr := c.hotbed("cloud", "rm-secret", "vultr"); code != 0 || out != "vultr  removed\n" {
 		t.Fatalf("cloud rm-secret vultr: exit %d, stdout %q, stderr %q", code, out, stderr)
 	}
+}
+
+// No server is left running and forgotten: an order whose answer was lost is
+// found by its label, a server of the cluster's no cloud node owns is
+// deleted (another cluster's is not), a delete that fails is asked again
+// until the server is gone, and the Vultr key cannot change while servers
+// it made run.
+func TestCloudServersNeverLeftRunning(t *testing.T) {
+	c, vultr := newCloudCluster(t)
+	c.setCloudSecrets()
+	c.okIn(cloudSystemConfig, nil, "config", "set")
+
+	vultr.set(func(f *fakeVultr) { f.lostAnswer = true })
+	if _, e := c.fails("cloud", "create"); e == nil || e.Code != api.CodeProviderFailed || !strings.HasPrefix(e.Message, "vultr did not confirm the order: vultr POST /v2/bare-metals: 500") {
+		t.Fatalf("cloud create whose answer is lost = %+v, want PROVIDER_FAILED", e)
+	}
+	var ls pb.ListCloudNodesResponse
+	c.ok(&ls, "cloud", "ls")
+	if len(ls.Nodes) != 1 || ls.Nodes[0].State != pb.CloudNodeState_CLOUD_NODE_STATE_CREATING || ls.Nodes[0].InstanceId != "" || !strings.HasPrefix(ls.Nodes[0].Detail, "order unconfirmed") {
+		t.Fatalf("cloud ls after a lost answer: %+v", ls.Nodes)
+	}
+	host := ls.Nodes[0].Hostname
+	c.tickCloud()
+	c.ok(&ls, "cloud", "ls")
+	if len(ls.Nodes) != 1 || ls.Nodes[0].InstanceId != "bm-1" || ls.Nodes[0].Detail != "vultr: pending" {
+		t.Fatalf("cloud ls once the reconciler looked for its server: %+v", ls.Nodes)
+	}
+
+	// A server of this cluster's that no cloud node owns is deleted; another cluster's is not.
+	stray := vultr.add("hotbed vultr-ewr-dead", "hotbed-"+c.id)
+	foreign := vultr.add("hotbed vultr-ewr-0ther", "hotbed-othercluster")
+	c.tickCloud()
+	if got := vultr.deleted(); !slices.Equal(got, []string{stray}) {
+		t.Fatalf("the sweep deleted %v, want just the stray %s (not %s)", got, stray, foreign)
+	}
+
+	if _, e := c.failsIn(fakeVultrKey, "cloud", "set-secret", "vultr", "--file", "-"); e == nil || e.Code != api.CodeConflict {
+		t.Fatalf("replacing the Vultr key while a cloud node is up = %+v, want CONFLICT", e)
+	}
+	if _, e := c.fails("cloud", "rm-secret", "vultr"); e == nil || e.Code != api.CodeConflict {
+		t.Fatalf("removing the Vultr key while a cloud node is up = %+v, want CONFLICT", e)
+	}
+
+	// Vultr refuses the delete: it is recorded, and asked again until it is gone.
+	vultr.set(func(f *fakeVultr) { f.refuseDeletes = true })
+	var n pb.CloudNode
+	c.ok(&n, "cloud", "destroy", host)
+	if n.State != pb.CloudNodeState_CLOUD_NODE_STATE_DESTROYING || !strings.Contains(n.Detail, "asking again") {
+		t.Fatalf("cloud destroy when Vultr refuses the delete: %+v", &n)
+	}
+	if err := c.harness.DoJSON(t.Context(), c.doName, http.MethodPost, "/__test/tick-cloud", map[string]any{}, nil); err == nil {
+		t.Fatal("a reconcile whose delete Vultr refused reported no error")
+	}
+	vultr.set(func(f *fakeVultr) { f.refuseDeletes = false })
+	c.tickCloud()
+	if got := vultr.deleted(); !slices.Equal(got, []string{stray, "bm-1"}) {
+		t.Fatalf("the provider deleted %v, want %s then bm-1", got, stray)
+	}
+	c.tickCloud()
+	if code, out, stderr := c.hotbed("cloud", "ls"); code != 0 || out != "(no cloud nodes)\n" {
+		t.Fatalf("cloud ls once its server is gone: exit %d, stdout %q, stderr %q", code, out, stderr)
+	}
+	c.okIn(fakeVultrKey, nil, "cloud", "set-secret", "vultr", "--file", "-")
 }

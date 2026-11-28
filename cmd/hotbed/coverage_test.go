@@ -33,6 +33,7 @@ var nodeProtocol = []string{
 	"/hotbed.v1.ClusterService/PushDaemonLogs",
 	// A cloud node's first-boot script (cf-controller/src/cloud/bootstrap.ts) reports its steps.
 	"/hotbed.v1.CloudService/ReportCloudBoot",
+	"/hotbed.v1.CloudService/TakeCloudBootSecrets",
 	// Controller-to-worker RPC invoked over the worker tunnel by ClusterService.UpgradeSystem.
 	"/hotbed.v1.WorkspaceService/UpgradeSystem",
 }

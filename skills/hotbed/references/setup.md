@@ -66,10 +66,14 @@ A cloud node is a worker on a Vultr bare-metal server rented by the hour (ordina
 no nested virtualization, so no `/dev/kvm` for Firecracker). The cockpit's Nodes page adds one
 ("Add cloud node") and destroys it; `hotbed cloud` does the same from the CLI. The controller orders
 the server with a first-boot script that installs cladefsd, Firecracker and hotbed, guards the
-public interface (nothing listens), joins it with a join token of its own and reports each step
-(`hotbed cloud ls`, its log `/var/log/hotbed-bootstrap.log` on the server). Its server is deleted
-once the node has had no work (commands, workspaces in use, bases building) for its idle time, 30
-minutes by default, and a node that never came up is deleted after the same time, kept for a look.
+public interface (nothing listens) and the metadata service (root only), takes the cladefs secrets
+from the controller with a join token of its own (never in the server's user data), joins and
+reports each step (`hotbed cloud ls`, its log `/var/log/hotbed-bootstrap.log` on the server). Its
+server is deleted once the node has had no work (commands, workspaces in use, bases building) while
+online for its idle time, 30 minutes by default; a node that never came up is deleted after the
+same time (30 minutes when it is 0), kept for a look. Every server carries the tag
+`hotbed-CLUSTER_ID`: one no cloud node owns is deleted, and the Vultr key cannot change while cloud
+nodes are up.
 
 Once per organization (an admin):
 

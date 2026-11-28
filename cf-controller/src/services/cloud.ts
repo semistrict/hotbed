@@ -7,12 +7,14 @@
 import type { ServiceImpl } from "@connectrpc/connect";
 import { create } from "@bufbuild/protobuf";
 import {
+	CloudBootSecretsSchema,
 	CloudNodeSchema,
 	CloudNodeState,
 	CloudOfferSchema,
 	CloudSecretSchema,
 	CloudService,
 	CommandState,
+	DaemonLogLevel,
 	ListCloudNodesResponseSchema,
 	ListCloudOffersResponseSchema,
 	ListCloudSecretsResponseSchema,
@@ -28,11 +30,11 @@ import {
 } from "../gen/hotbed/v1/hotbed_pb.ts";
 import { isOrgAdminCaller, sha256Hex, type CallerIdentity } from "../auth.ts";
 import { renderBootstrap, type BootArtifact } from "../cloud/bootstrap.ts";
-import type { CloudProvider } from "../cloud/vultr.ts";
+import type { CloudInstance, CloudProvider } from "../cloud/vultr.ts";
 import { ORIGIN_KEY, getCaller } from "../connect-adapter.ts";
 import type { ControllerContext } from "../context.ts";
 import { parseDurationMs } from "../durations.ts";
-import { ErrorCode, hotbedError } from "../errors.ts";
+import { ErrorCode, HotbedError, fromUnknownError, hotbedError } from "../errors.ts";
 import { randomHex } from "../ids.ts";
 import { LIVE_CLOUD_STATES } from "../store/cloud.ts";
 import { formatOrgToken } from "../workos.ts";
@@ -55,6 +57,12 @@ export const DEFAULT_IDLE_DESTROY_AFTER = "30m";
 
 /** How long a server may take, from its order, to join as a worker before it is failed. */
 export const CLOUD_BOOT_TIMEOUT_MS = 60 * 60_000;
+/** How long a failed server is kept for a look when its idle time is 0 (never). */
+const DEFAULT_IDLE_DESTROY_MS = 30 * 60_000;
+/** How long an order whose answer was lost is looked for before it is given up. */
+const ORDER_UNCONFIRMED_MS = 15 * 60_000;
+/** How often the provider is swept for strays while no cloud node is up. */
+const SWEEP_EVERY_MS = 10 * 60_000;
 /** How long a deleted cloud node stays in cloud ls --all. */
 const KEEP_DESTROYED_MS = 7 * 24 * 3_600_000;
 /** How long the join token a server's first boot uses lives. */
@@ -97,7 +105,7 @@ function artifact(what: string, a: ManagedArtifact | undefined): BootArtifact {
 	return { url: a.url, path: a.path, sha256: a.sha256 };
 }
 
-/** The cloud node work keeps: commands, workspaces in use or being made, bases building, sessions. */
+/** What keeps a cloud node's server: commands, workspaces in use or being made, bases building. */
 function hasWork(ctrl: ControllerContext, nodeId: string): boolean {
 	const v = ctrl.store.nodeState.view(nodeId);
 	const live = [
@@ -114,9 +122,7 @@ function hasWork(ctrl: ControllerContext, nodeId: string): boolean {
 	) {
 		return true;
 	}
-	if (v.bases.some((b) => b.state === BaseState.BUILDING)) return true;
-	const row = ctrl.store.fleet.list().find((r) => r.node.id === nodeId);
-	return (row?.hb?.activeSessions.length ?? 0) > 0;
+	return v.bases.some((b) => b.state === BaseState.BUILDING);
 }
 
 /** The plan cloud create takes in a region with these in stock, if any. */
@@ -147,6 +153,9 @@ export interface CloudServiceBundle {
 
 export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): CloudServiceBundle {
 	const secret = (name: string): string => ctrl.store.cloud.secret(name)?.value ?? "";
+	/** Every server of this cluster's carries it: the sweep deletes one no cloud node owns. */
+	const tag = `hotbed-${ctrl.clusterId}`;
+	const labelOf = (hostname: string) => `hotbed ${hostname}`;
 
 	const provider = (): CloudProvider => {
 		const key = secret("vultr");
@@ -166,53 +175,98 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 	const stamp = (caller: CallerIdentity, sessionId: string, reason: string): Stamp =>
 		ctrl.userStamp(caller, sessionId, reason).by;
 
-	/** Deletes its server (the reconciler sees it gone and retires its node). */
-	const destroy = async (n: CloudNode, by: Stamp): Promise<CloudNode> => {
-		if (n.instanceId) await provider().destroy(n.instanceId);
-		const jt = ctrl.store.cloud.joinTokenOf(n.hostname);
-		if (jt) ctrl.store.tokens.revokeJoinToken(jt, ctrl.now());
-		n.state = n.instanceId ? CloudNodeState.DESTROYING : CloudNodeState.DESTROYED;
-		n.destroyed = by;
-		n.detail = by.reason;
-		ctrl.store.cloud.save(n);
-		return n;
-	};
-
 	const systemStamp = (reason: string): Stamp =>
 		create(StampSchema, { at: BigInt(ctrl.now()), host: "controller", reason });
 
-	/** Its server is gone: its node goes too, with its VM config. */
-	const finish = async (n: CloudNode): Promise<boolean> => {
-		if (n.nodeId) {
-			const row = ctrl.store.fleet.list().find((r) => r.node.id === n.nodeId);
-			if (row) {
-				if (ctrl.withOnline(row.node).online) return false; // its last heartbeat is still fresh
-				await ctrl.retireNode(row);
-			}
-		}
-		ctrl.store.workerConfigs.delete(n.hostname);
-		n.state = CloudNodeState.DESTROYED;
-		n.detail = n.destroyed?.reason || "its server is gone";
-		ctrl.store.cloud.save(n);
-		return true;
+	const revokeJoinToken = (hostname: string) => {
+		const jt = ctrl.store.cloud.joinTokenOf(hostname);
+		if (jt) ctrl.store.tokens.revokeJoinToken(jt, ctrl.now());
 	};
 
-	const reconcileOne = async (n: CloudNode, p: CloudProvider): Promise<void> => {
+	/**
+	 * Records that its server is to be deleted, before any call to the
+	 * provider: a delete that fails is asked again by every reconcile until
+	 * the server is gone.
+	 */
+	const markDestroying = (n: CloudNode, by: Stamp): void => {
+		revokeJoinToken(n.hostname);
+		n.state = CloudNodeState.DESTROYING;
+		n.destroyed = by;
+		n.detail = by.reason;
+		ctrl.store.cloud.save(n);
+	};
+
+	/** The node a cloud node joined as, and whether it is online. */
+	const joinedRow = (n: CloudNode) => {
+		const row = n.nodeId ? ctrl.store.fleet.list().find((r) => r.node.id === n.nodeId) : undefined;
+		return { row, online: row ? ctrl.withOnline(row.node).online : false };
+	};
+
+	/** Its server is gone: it is destroyed, once its node (if any) is offline and retired. */
+	const finish = async (hostname: string): Promise<void> => {
+		const { row, online } = joinedRow(ctrl.store.cloud.get(hostname));
+		if (online) return; // its last heartbeat is still fresh: the next pass retires it
+		if (row) await ctrl.retireNode(row);
+		const n = ctrl.store.cloud.get(hostname);
+		if (n.state === CloudNodeState.DESTROYED) return;
+		ctrl.store.workerConfigs.delete(n.hostname);
+		if (!n.destroyed) n.destroyed = systemStamp("its server was deleted outside hotbed");
+		n.state = CloudNodeState.DESTROYED;
+		n.detail = n.destroyed.reason || "its server is gone";
+		ctrl.store.cloud.save(n);
+	};
+
+	/**
+	 * One cloud node's next state, given the provider's servers: decided and
+	 * saved at once, with nothing awaited between reading it and saving it.
+	 * Returns what to do then: delete its server, or finish it.
+	 */
+	const step = (
+		n: CloudNode,
+		byId: Map<string, CloudInstance>,
+		byLabel: Map<string, CloudInstance>,
+		p: CloudProvider,
+	): { remove?: string; finish?: boolean } => {
 		const nowMs = ctrl.now();
 		const createdAt = Number(n.created?.at ?? 0n);
+		if (!n.instanceId) {
+			// Its order's answer was lost: the server, if made, carries its label.
+			const found = byLabel.get(labelOf(n.hostname));
+			if (found) {
+				n.instanceId = found.id;
+			} else if (nowMs - createdAt > ORDER_UNCONFIRMED_MS) {
+				if (!n.destroyed) n.destroyed = systemStamp(`${p.name} made no server for its order`);
+				ctrl.store.cloud.save(n);
+				return { finish: true };
+			} else {
+				return {};
+			}
+		}
+		const inst = byId.get(n.instanceId);
+		if (n.state === CloudNodeState.DESTROYING) {
+			return inst ? { remove: inst.id } : { finish: true };
+		}
+		if (!inst) {
+			if (!n.destroyed) n.destroyed = systemStamp("its server was deleted outside hotbed");
+			ctrl.store.cloud.save(n);
+			return { finish: true };
+		}
+		n.ip = inst.mainIp;
+		const { row, online } = joinedRow(n);
 		switch (n.state) {
 			case CloudNodeState.CREATING:
-			case CloudNodeState.BOOTING: {
+			case CloudNodeState.BOOTING:
+			case CloudNodeState.FAILED: {
+				if (online && row) {
+					// It came up (late, for one failed at the boot timeout): a node like any other.
+					n.state = CloudNodeState.READY;
+					n.readyAt = BigInt(nowMs);
+					n.lastWorkAt = BigInt(nowMs);
+					n.detail = "";
+					revokeJoinToken(n.hostname);
+					break;
+				}
 				if (n.state === CloudNodeState.CREATING) {
-					const inst = await p.get(n.instanceId);
-					if (!inst) {
-						n.state = CloudNodeState.DESTROYED;
-						n.destroyed = systemStamp("its server was deleted outside hotbed");
-						n.detail = n.destroyed.reason;
-						ctrl.store.cloud.save(n);
-						return;
-					}
-					n.ip = inst.mainIp;
 					if (inst.status === "active") {
 						n.state = CloudNodeState.BOOTING;
 						n.detail = "first boot";
@@ -220,70 +274,140 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 						n.detail = `${p.name}: ${inst.status}`;
 					}
 				}
-				const row = n.nodeId
-					? ctrl.store.fleet.list().find((r) => r.node.id === n.nodeId)
-					: undefined;
-				if (row && ctrl.withOnline(row.node).online) {
-					n.state = CloudNodeState.READY;
-					n.readyAt = BigInt(nowMs);
-					n.lastWorkAt = BigInt(nowMs);
-					n.detail = "";
-					const jt = ctrl.store.cloud.joinTokenOf(n.hostname);
-					if (jt) ctrl.store.tokens.revokeJoinToken(jt, nowMs);
-				} else if (nowMs - createdAt > CLOUD_BOOT_TIMEOUT_MS) {
+				if (n.state !== CloudNodeState.FAILED && nowMs - createdAt > CLOUD_BOOT_TIMEOUT_MS) {
 					n.state = CloudNodeState.FAILED;
 					n.lastWorkAt = BigInt(nowMs);
 					n.detail = `not a worker ${CLOUD_BOOT_TIMEOUT_MS / 60_000}m after its order (last: ${n.detail || "nothing"})`;
 				}
-				ctrl.store.cloud.save(n);
-				return;
+				if (n.state === CloudNodeState.FAILED) {
+					// A failed server is kept for a look, never for good.
+					const keep = idleDestroyMs(n.idleDestroyAfter) || DEFAULT_IDLE_DESTROY_MS;
+					if (nowMs - Number(n.lastWorkAt ?? BigInt(createdAt)) >= keep) {
+						markDestroying(
+							n,
+							systemStamp(`failed (${n.detail}); deleted after ${keep / 60_000}m kept for a look`),
+						);
+						return { remove: inst.id };
+					}
+				}
+				break;
 			}
-			case CloudNodeState.READY:
-			case CloudNodeState.FAILED: {
-				if (n.state === CloudNodeState.READY && n.nodeId && hasWork(ctrl, n.nodeId)) {
+			case CloudNodeState.READY: {
+				// Only a worker online works: a dead one's last commands never end.
+				if (online && n.nodeId && hasWork(ctrl, n.nodeId)) {
 					n.lastWorkAt = BigInt(nowMs);
-					ctrl.store.cloud.save(n);
-					return;
+					break;
 				}
 				const idle = idleDestroyMs(n.idleDestroyAfter);
 				const since = Number(n.lastWorkAt ?? n.readyAt ?? BigInt(createdAt));
 				if (idle > 0 && nowMs - since >= idle) {
-					const why =
-						n.state === CloudNodeState.FAILED
-							? `failed (${n.detail}); deleted after ${n.idleDestroyAfter} kept for a look`
-							: `no work for ${n.idleDestroyAfter}`;
-					await destroy(n, systemStamp(why));
+					markDestroying(
+						n,
+						systemStamp(
+							online
+								? `no work for ${n.idleDestroyAfter}`
+								: `offline, no work for ${n.idleDestroyAfter}`,
+						),
+					);
+					return { remove: inst.id };
 				}
-				return;
-			}
-			case CloudNodeState.DESTROYING: {
-				const inst = await p.get(n.instanceId);
-				if (inst) {
-					await p.destroy(n.instanceId);
-					n.detail = `${n.destroyed?.reason ?? ""} (${p.name}: deleting)`.trim();
-					ctrl.store.cloud.save(n);
-					return;
-				}
-				await finish(n);
-				return;
+				break;
 			}
 		}
+		ctrl.store.cloud.save(n);
+		return {};
 	};
 
+	let lastSweepAt = 0;
+
 	const reconcile = async (): Promise<void> => {
-		ctrl.store.cloud.pruneDestroyed(ctrl.now() - KEEP_DESTROYED_MS);
-		const nodes = ctrl.store.cloud.list(LIVE_CLOUD_STATES);
-		if (nodes.length === 0) return;
+		const nowMs = ctrl.now();
+		ctrl.store.cloud.pruneDestroyed(nowMs - KEEP_DESTROYED_MS);
+		const live = ctrl.store.cloud.hasLive();
+		if (!secret("vultr")) {
+			if (live) {
+				throw hotbedError(
+					ErrorCode.NotInitialized,
+					"cloud nodes are up but no Vultr API key is set: none can be deleted",
+				);
+			}
+			return;
+		}
+		// With no cloud node, only the sweep for strays has anything to do.
+		if (!live && nowMs - lastSweepAt < SWEEP_EVERY_MS) return;
 		const p = provider();
+		const servers = await p.list(tag);
+		lastSweepAt = nowMs;
+		const byId = new Map(servers.map((s) => [s.id, s]));
+		const byLabel = new Map(servers.map((s) => [s.label, s]));
+
+		const removals = new Set<string>();
+		const finishing: string[] = [];
+		for (const n of ctrl.store.cloud.list(LIVE_CLOUD_STATES)) {
+			const next = step(n, byId, byLabel, p);
+			if (next.remove) removals.add(next.remove);
+			if (next.finish) finishing.push(n.hostname);
+		}
+		// A server of this cluster's no cloud node owns (one whose order's
+		// answer was lost and gave up on, one left by a restore): deleted.
+		const owned = new Set(
+			ctrl.store.cloud
+				.list(LIVE_CLOUD_STATES)
+				.flatMap((n) => [
+					n.instanceId,
+					n.instanceId ? "" : (byLabel.get(labelOf(n.hostname))?.id ?? ""),
+				])
+				.filter(Boolean),
+		);
+		const strays = servers.filter((s) => !owned.has(s.id) && !removals.has(s.id));
+		for (const s of strays) {
+			removals.add(s.id);
+			ctrl.store.daemonLogs.log(
+				DaemonLogLevel.WARN,
+				"deleting a cloud server no cloud node owns",
+				{ id: s.id, label: s.label },
+				nowMs,
+			);
+		}
+
 		const errors: string[] = [];
-		for (const n of nodes) {
+		for (const id of removals) {
 			try {
-				await reconcileOne(n, p);
+				await p.destroy(id);
 			} catch (err) {
-				errors.push(`${n.hostname}: ${err instanceof Error ? err.message : String(err)}`);
+				errors.push(`delete ${id}: ${err instanceof Error ? err.message : String(err)}`);
+			}
+		}
+		for (const hostname of finishing) {
+			try {
+				await finish(hostname);
+			} catch (err) {
+				errors.push(`${hostname}: ${err instanceof Error ? err.message : String(err)}`);
 			}
 		}
 		if (errors.length > 0) throw new Error(errors.join("; "));
+	};
+
+	/** A Vultr key may not change while servers it made run: no other key can delete them. */
+	const refuseKeyChangeWhileLive = (what: string) => {
+		if (ctrl.store.cloud.hasLive()) {
+			throw hotbedError(
+				ErrorCode.Conflict,
+				`cloud nodes are up: ${what} the Vultr API key would leave their servers with no key that can delete them`,
+			).withSuggestion("hotbed cloud ls; destroy them first (hotbed cloud destroy HOST)");
+		}
+	};
+
+	/** The cloud node whose first boot this caller is, by its own join token. */
+	const bootingNode = (caller: CallerIdentity, hostname: string): CloudNode => {
+		const n = caller.joinTokenId ? ctrl.store.cloud.byJoinToken(caller.joinTokenId) : null;
+		if (!n || n.hostname !== hostname) {
+			throw hotbedError(
+				ErrorCode.NotAuthorized,
+				"only a cloud node's first boot calls this, with its own join token",
+			);
+		}
+		return n;
 	};
 
 	const impl: ServiceImpl<typeof CloudService> = {
@@ -386,37 +510,59 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 				hotbed: { url: build.downloadUrl, path: build.path, sha256: build.sha256 },
 				cladefsd,
 				firecracker,
-				cladefsdEnv: secret("cladefsd-env"),
-				masterKey: secret("cladefs-master-key"),
 			});
-			let inst;
+			// Recorded before it is ordered: an order whose answer is lost is
+			// found by its label, and a server no node owns is swept.
+			ctrl.store.cloud.add(
+				create(CloudNodeSchema, {
+					hostname,
+					provider: p.name,
+					plan,
+					region,
+					state: CloudNodeState.CREATING,
+					detail: `ordering from ${p.name}`,
+					hourlyUsd: stocked.hourlyUsd,
+					idleDestroyAfter: idle,
+					created: stamp(caller, req.sessionId, ""),
+				}),
+				joinTokenId,
+			);
+			let inst: CloudInstance;
 			try {
 				inst = await p.create({
 					plan,
 					region,
 					hostname,
-					label: `hotbed ${hostname}`,
+					label: labelOf(hostname),
 					userData,
-					tags: ["hotbed"],
+					tags: [tag],
 				});
 			} catch (err) {
-				ctrl.store.tokens.revokeJoinToken(joinTokenId, ctrl.now());
+				const he = fromUnknownError(err);
+				const n = ctrl.store.cloud.get(hostname);
+				if (he.retryable || !(err instanceof HotbedError)) {
+					// It may have made one: the reconciler looks for it by its label.
+					n.detail = `order unconfirmed (${he.message}): looking for its server`;
+					ctrl.store.cloud.save(n);
+					throw hotbedError(
+						ErrorCode.ProviderFailed,
+						`${p.name} did not confirm the order: ${he.message}`,
+					).withSuggestion(
+						`hotbed cloud ls shows whether ${hostname} came up; do not order again until it says`,
+					);
+				}
+				revokeJoinToken(hostname);
+				n.state = CloudNodeState.DESTROYED;
+				n.destroyed = systemStamp(`${p.name} refused the order: ${he.message}`);
+				n.detail = n.destroyed.reason;
+				ctrl.store.cloud.save(n);
 				throw err;
 			}
-			const n = create(CloudNodeSchema, {
-				hostname,
-				provider: p.name,
-				plan,
-				region,
-				state: CloudNodeState.CREATING,
-				detail: `${p.name}: ${inst.status}`,
-				instanceId: inst.id,
-				ip: inst.mainIp,
-				hourlyUsd: stocked.hourlyUsd,
-				idleDestroyAfter: idle,
-				created: stamp(caller, req.sessionId, ""),
-			});
-			ctrl.store.cloud.add(n, joinTokenId);
+			const n = ctrl.store.cloud.get(hostname);
+			n.instanceId = inst.id;
+			n.ip = inst.mainIp;
+			if (n.state === CloudNodeState.CREATING) n.detail = `${p.name}: ${inst.status}`;
+			ctrl.store.cloud.save(n);
 			return withCost(n);
 		},
 
@@ -433,7 +579,19 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 				return withCost(n);
 			}
 			const who = caller.login || caller.hostname || "someone";
-			return withCost(await destroy(n, stamp(caller, req.sessionId, `deleted by ${who}`)));
+			markDestroying(n, stamp(caller, req.sessionId, `deleted by ${who}`));
+			if (n.instanceId) {
+				try {
+					await provider().destroy(n.instanceId);
+				} catch (err) {
+					// Recorded as destroying: the reconciler asks again until it is gone.
+					const cur = ctrl.store.cloud.get(n.hostname);
+					cur.detail = `${cur.detail} (${fromUnknownError(err).message}; asking again)`;
+					ctrl.store.cloud.save(cur);
+					return withCost(cur);
+				}
+			}
+			return withCost(ctrl.store.cloud.get(n.hostname));
 		},
 
 		async putCloudSecret(req, ctx) {
@@ -468,6 +626,7 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 				}
 			}
 			if (name === "vultr") {
+				refuseKeyChangeWhileLive("replacing");
 				// A key that does not work is refused now, not at the first create.
 				await deps.provider(value).offers(DEFAULT_CLOUD_REGION);
 			}
@@ -501,6 +660,7 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 		deleteCloudSecret(req, ctx) {
 			requireAdmin(getCaller(ctx.values), "remove cloud secrets");
 			const name = req.name.trim();
+			if (name === "vultr") refuseKeyChangeWhileLive("removing");
 			if (!ctrl.store.cloud.deleteSecret(name)) {
 				throw hotbedError(ErrorCode.NotFound, `no cloud secret ${name} is set`).withSuggestion(
 					"hotbed cloud secrets lists them",
@@ -509,15 +669,24 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 			return create(CloudSecretSchema, { name, set: false, help: CLOUD_SECRETS[name] ?? "" });
 		},
 
-		reportCloudBoot(req, ctx) {
-			const caller = getCaller(ctx.values);
-			const n = caller.joinTokenId ? ctrl.store.cloud.byJoinToken(caller.joinTokenId) : null;
-			if (!n || n.hostname !== req.hostname) {
+		takeCloudBootSecrets(req, ctx) {
+			const n = bootingNode(getCaller(ctx.values), req.hostname);
+			// Until its worker joins: no workspace VM, which could read the
+			// join token from the metadata service, has run on it yet.
+			if (n.nodeId || (n.state !== CloudNodeState.CREATING && n.state !== CloudNodeState.BOOTING)) {
 				throw hotbedError(
 					ErrorCode.NotAuthorized,
-					"only a cloud node's first boot reports on it, with its own join token",
+					`${n.hostname} is past its first boot: its secrets are given only before its worker joins`,
 				);
 			}
+			return create(CloudBootSecretsSchema, {
+				cladefsdEnv: secret("cladefsd-env"),
+				masterKey: secret("cladefs-master-key"),
+			});
+		},
+
+		reportCloudBoot(req, ctx) {
+			const n = bootingNode(getCaller(ctx.values), req.hostname);
 			if (n.state === CloudNodeState.DESTROYING || n.state === CloudNodeState.DESTROYED) {
 				return create(ReportCloudBootResponseSchema);
 			}

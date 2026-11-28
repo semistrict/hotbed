@@ -4,7 +4,11 @@
 // Firecracker, hotbed's worker), reporting each step to the controller
 // (CloudService.ReportCloudBoot) and the error that stops it.
 //
-// Every value goes in base64, so no secret or URL can break out of the
+// It holds no secret but its join token: the provider's metadata service
+// serves it as user data. The cladefs secrets it asks the controller for
+// (TakeCloudBootSecrets), which gives them only until the worker joins, and
+// it shuts the metadata service off from workspace VMs and from every user
+// but root. Every value goes in base64, so none can break out of the
 // script's quoting.
 
 /** A binary the script downloads: from url, or from the controller's path with the join token. */
@@ -23,9 +27,6 @@ export interface BootstrapSpec {
 	hotbed: BootArtifact;
 	cladefsd: BootArtifact;
 	firecracker: BootArtifact;
-	/** cladefsd's environment file: CLADEFSD_BUCKET, CLADEFSD_TOKEN, AWS_*. */
-	cladefsdEnv: string;
-	masterKey: string;
 }
 
 /** The unprivileged user its commands run as. */
@@ -64,11 +65,14 @@ CMD_USER=${CLOUD_COMMAND_USER}
 STEP=starting
 
 json() { python3 -Ic 'import json, sys; print(json.dumps(sys.argv[1]))' "$1"; }
+# call METHOD JSON: one of CloudService's calls, with the join token.
+call() {
+  curl -fsS -m 30 --retry 5 --retry-all-errors -X POST "$CTRL/hotbed.v1.CloudService/$1" \\
+    -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' --data-binary "$2"
+}
 # report STEP [ERROR [CELL_ROOT]]: tells the controller how far it got.
 report() {
-  curl -fsS -m 30 --retry 5 --retry-all-errors -X POST "$CTRL/hotbed.v1.CloudService/ReportCloudBoot" \\
-    -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \\
-    --data-binary "{\\"hostname\\":$(json "$HOST"),\\"step\\":$(json "$1"),\\"error\\":$(json "\${2:-}"),\\"cellRoot\\":$(json "\${3:-}")}" >/dev/null
+  call ReportCloudBoot "{\\"hostname\\":$(json "$HOST"),\\"step\\":$(json "$1"),\\"error\\":$(json "\${2:-}"),\\"cellRoot\\":$(json "\${3:-}")}" >/dev/null
 }
 step() { STEP=$1; echo "== $(date -Is) $1"; report "$1" || true; }
 trap 'rc=$?; report "$STEP" "exit $rc: $(tail -n 12 /var/log/hotbed-bootstrap.log | tr -d "\\r")" || true' ERR
@@ -89,12 +93,15 @@ fetch() {
 
 step "installing packages"
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq
-apt-get install -y -qq git xfsprogs nftables ca-certificates curl python3
+# cloud-init's and unattended-upgrades' apt runs may hold the lock a while.
+apt-get -o DPkg::Lock::Timeout=900 update -qq
+apt-get -o DPkg::Lock::Timeout=900 install -y -qq git xfsprogs nftables ca-certificates curl python3
 
 step "guarding the public network"
 # Workers listen on nothing: drop what comes in on the public interface but
-# replies. Forwarding (the VMs' NAT) is left alone.
+# replies. The metadata service, which serves the join token as user data,
+# is for root alone: neither a workspace VM (forwarded) nor another user may
+# reach it. The VMs' NAT to anywhere else is left alone.
 PUB=$(ip -o route get 1.1.1.1 | awk '{for (i = 1; i < NF; i++) if ($i == "dev") print $(i + 1)}')
 cat > /etc/nftables-hotbed.conf <<EOF
 table inet hotbed_guard {
@@ -103,13 +110,25 @@ table inet hotbed_guard {
     iifname "$PUB" ct state established,related accept
     iifname "$PUB" drop
   }
+  chain forward {
+    type filter hook forward priority 0; policy accept;
+    ip daddr 169.254.169.254 drop
+  }
+  chain output {
+    type filter hook output priority 0; policy accept;
+    ip daddr 169.254.169.254 meta skuid != 0 drop
+  }
 }
 EOF
 cat > /etc/systemd/system/hotbed-guard.service <<'EOF'
 [Unit]
-Description=Drop inbound connections on the public interface (hotbed cloud node)
-Before=network-pre.target
+Description=Guard a hotbed cloud node's network: no inbound connections, metadata for root alone
+# Early, as nftables.service is: before the network comes up, with none of
+# the default dependencies that would order it after units needing the network.
+DefaultDependencies=no
+Before=network-pre.target shutdown.target
 Wants=network-pre.target
+Conflicts=shutdown.target
 
 [Service]
 Type=oneshot
@@ -159,9 +178,19 @@ fetch "$FIRECRACKER_URL" "$FIRECRACKER_PATH" "$FIRECRACKER_SHA" /usr/local/bin/f
 step "configuring cladefsd"
 install -d -m 0750 -o root -g cladefsd /etc/cladefs
 install -m 0600 /dev/null /etc/cladefs/cladefsd.env
-d '${b64(s.cladefsdEnv.endsWith("\n") ? s.cladefsdEnv : `${s.cladefsdEnv}\n`)}' > /etc/cladefs/cladefsd.env
 install -m 0600 /dev/null /etc/cladefs/master-key
-d '${b64(s.masterKey)}' > /etc/cladefs/master-key
+# The secrets go from the controller's answer to their files, never to the log.
+call TakeCloudBootSecrets "{\\"hostname\\":$(json "$HOST")}" | python3 -Ic '
+import json, sys
+s = json.load(sys.stdin)
+env, key = s.get("cladefsdEnv", ""), s.get("masterKey", "")
+if not env or not key:
+    sys.exit("the controller gave no cladefs secrets")
+with open("/etc/cladefs/cladefsd.env", "w") as f:
+    f.write(env if env.endswith("\\n") else env + "\\n")
+with open("/etc/cladefs/master-key", "w") as f:
+    f.write(key)
+'
 cat > /etc/systemd/system/cladefs.slice <<'EOF'
 [Unit]
 Description=cladefs (cladefsd's memory protection)

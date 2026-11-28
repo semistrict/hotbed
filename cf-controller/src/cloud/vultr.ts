@@ -1,6 +1,6 @@
 // Vultr's API (https://www.vultr.com/api/), the part cloud nodes use: bare
-// metal plans and their stock by region, and making, reading and deleting a
-// bare-metal server. Ordinary Vultr VMs have no nested virtualization, so no
+// metal plans and their stock by region, and making, listing and deleting
+// bare-metal servers. Ordinary Vultr VMs have no nested virtualization, so no
 // /dev/kvm for Firecracker: cloud nodes are bare metal.
 import { ErrorCode, hotbedError } from "../errors.ts";
 
@@ -27,6 +27,8 @@ export interface CloudInstance {
 	status: string;
 	powerStatus: string;
 	mainIp: string;
+	label: string;
+	tags: string[];
 }
 
 export interface CreateInstanceSpec {
@@ -47,8 +49,8 @@ export interface CloudProvider {
 	/** Each region's city, by its code. */
 	regionNames(): Promise<Record<string, string>>;
 	create(spec: CreateInstanceSpec): Promise<CloudInstance>;
-	/** The server, or null once it is gone. */
-	get(id: string): Promise<CloudInstance | null>;
+	/** Every server tagged tag: the controller's, made or being made. */
+	list(tag: string): Promise<CloudInstance[]>;
 	/** Deletes the server; one already gone is fine. */
 	destroy(id: string): Promise<void>;
 }
@@ -75,6 +77,8 @@ interface VultrBareMetal {
 	status: string;
 	power_status: string;
 	main_ip: string;
+	label?: string;
+	tags?: string[];
 }
 
 export class VultrProvider implements CloudProvider {
@@ -176,17 +180,35 @@ export class VultrProvider implements CloudProvider {
 			enable_ipv6: false,
 		});
 		if (!r?.bare_metal?.id) {
-			throw hotbedError(ErrorCode.ProviderFailed, "vultr made a server but named none");
+			// Whether it made one is unknown: the reconciler looks for it by its label.
+			throw hotbedError(ErrorCode.ProviderFailed, "vultr took the order but named no server", {
+				retryable: true,
+			});
 		}
 		return toInstance(r.bare_metal);
 	}
 
-	async get(id: string): Promise<CloudInstance | null> {
-		const r = await this.call<{ bare_metal: VultrBareMetal }>(
-			"GET",
-			`/v2/bare-metals/${encodeURIComponent(id)}`,
+	async list(tag: string): Promise<CloudInstance[]> {
+		const out: CloudInstance[] = [];
+		let cursor = "";
+		for (let page = 0; page < 100; page++) {
+			const r = await this.call<{
+				bare_metals: VultrBareMetal[];
+				meta?: { links?: { next?: string } };
+			}>(
+				"GET",
+				`/v2/bare-metals?per_page=500${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`,
+			);
+			for (const b of r?.bare_metals ?? []) {
+				if (b.tags?.includes(tag)) out.push(toInstance(b));
+			}
+			cursor = r?.meta?.links?.next ?? "";
+			if (!cursor) return out;
+		}
+		throw hotbedError(
+			ErrorCode.ProviderFailed,
+			"vultr lists more than 100 pages of bare-metal servers",
 		);
-		return r?.bare_metal ? toInstance(r.bare_metal) : null;
 	}
 
 	async destroy(id: string): Promise<void> {
@@ -195,5 +217,12 @@ export class VultrProvider implements CloudProvider {
 }
 
 function toInstance(b: VultrBareMetal): CloudInstance {
-	return { id: b.id, status: b.status, powerStatus: b.power_status, mainIp: b.main_ip };
+	return {
+		id: b.id,
+		status: b.status,
+		powerStatus: b.power_status,
+		mainIp: b.main_ip,
+		label: b.label ?? "",
+		tags: b.tags ?? [],
+	};
 }

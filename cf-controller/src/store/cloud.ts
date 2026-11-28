@@ -111,13 +111,13 @@ export class CloudStore {
 		);
 	}
 
-	/** Forgets destroyed cloud nodes deleted before cutoffMs. */
+	/** Forgets destroyed cloud nodes deleted (not ordered) before cutoffMs. */
 	pruneDestroyed(cutoffMs: number): void {
-		this.sql.exec(
-			"DELETE FROM cloud_nodes WHERE state = ? AND created_at < ?",
-			stateName(CloudNodeState.DESTROYED),
-			cutoffMs,
-		);
+		for (const n of this.list([CloudNodeState.DESTROYED])) {
+			if (Number(n.destroyed?.at ?? n.created?.at ?? 0n) < cutoffMs) {
+				this.sql.exec("DELETE FROM cloud_nodes WHERE hostname = ?", n.hostname);
+			}
+		}
 	}
 
 	// ---- secrets ----------------------------------------------------------

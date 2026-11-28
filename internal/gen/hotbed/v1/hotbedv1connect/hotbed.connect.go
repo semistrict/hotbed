@@ -500,6 +500,9 @@ const (
 	// CloudServiceReportCloudBootProcedure is the procedure name of the CloudService's ReportCloudBoot
 	// RPC.
 	CloudServiceReportCloudBootProcedure = "/hotbed.v1.CloudService/ReportCloudBoot"
+	// CloudServiceTakeCloudBootSecretsProcedure is the procedure name of the CloudService's
+	// TakeCloudBootSecrets RPC.
+	CloudServiceTakeCloudBootSecretsProcedure = "/hotbed.v1.CloudService/TakeCloudBootSecrets"
 )
 
 var (
@@ -7373,6 +7376,13 @@ var (
 			Procedure:  CloudServiceReportCloudBootProcedure,
 		}
 	})
+	cloudServiceTakeCloudBootSecretsSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("CloudService").Methods().ByName("TakeCloudBootSecrets"),
+			Procedure:  CloudServiceTakeCloudBootSecretsProcedure,
+		}
+	})
 )
 
 // CloudServiceClient is a client for the hotbed.v1.CloudService service.
@@ -7406,6 +7416,10 @@ type CloudServiceClient interface {
 	// got, authenticated with the node's join token: each step, and the error
 	// that stopped it.
 	ReportCloudBoot(context.Context, *v1.ReportCloudBootRequest) (*v1.ReportCloudBootResponse, error)
+	// TakeCloudBootSecrets is how a cloud node's first boot gets the cladefs
+	// secrets, with its join token, until its worker joins: they never go in
+	// the server's user data, which the provider's metadata service serves.
+	TakeCloudBootSecrets(context.Context, *v1.TakeCloudBootSecretsRequest) (*v1.CloudBootSecrets, error)
 }
 
 // NewCloudServiceClient constructs a client for the hotbed.v1.CloudService service. Multiple
@@ -7445,6 +7459,10 @@ type CloudServiceHandler interface {
 	// got, authenticated with the node's join token: each step, and the error
 	// that stopped it.
 	ReportCloudBoot(context.Context, *v1.ReportCloudBootRequest) (*v1.ReportCloudBootResponse, error)
+	// TakeCloudBootSecrets is how a cloud node's first boot gets the cladefs
+	// secrets, with its join token, until its worker joins: they never go in
+	// the server's user data, which the provider's metadata service serves.
+	TakeCloudBootSecrets(context.Context, *v1.TakeCloudBootSecretsRequest) (*v1.CloudBootSecrets, error)
 }
 
 // RegisterCloudServiceHandler registers svc as the hotbed.v1.CloudService implementation on server.
@@ -7459,6 +7477,7 @@ func RegisterCloudServiceHandler(server *connect.Server, svc CloudServiceHandler
 		connect.Method{Spec: cloudServiceListCloudSecretsSpec(), Handler: adapter.listCloudSecrets},
 		connect.Method{Spec: cloudServiceDeleteCloudSecretSpec(), Handler: adapter.deleteCloudSecret},
 		connect.Method{Spec: cloudServiceReportCloudBootSpec(), Handler: adapter.reportCloudBoot},
+		connect.Method{Spec: cloudServiceTakeCloudBootSecretsSpec(), Handler: adapter.takeCloudBootSecrets},
 	)
 }
 
@@ -7495,6 +7514,10 @@ func (UnimplementedCloudServiceHandler) DeleteCloudSecret(context.Context, *v1.D
 
 func (UnimplementedCloudServiceHandler) ReportCloudBoot(context.Context, *v1.ReportCloudBootRequest) (*v1.ReportCloudBootResponse, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CloudService.ReportCloudBoot is not implemented")
+}
+
+func (UnimplementedCloudServiceHandler) TakeCloudBootSecrets(context.Context, *v1.TakeCloudBootSecretsRequest) (*v1.CloudBootSecrets, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CloudService.TakeCloudBootSecrets is not implemented")
 }
 
 type cloudServiceClient struct {
@@ -7560,6 +7583,14 @@ func (c *cloudServiceClient) DeleteCloudSecret(ctx context.Context, req *v1.Dele
 func (c *cloudServiceClient) ReportCloudBoot(ctx context.Context, req *v1.ReportCloudBootRequest) (*v1.ReportCloudBootResponse, error) {
 	var res v1.ReportCloudBootResponse
 	if err := c.client.CallUnary(ctx, cloudServiceReportCloudBootSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *cloudServiceClient) TakeCloudBootSecrets(ctx context.Context, req *v1.TakeCloudBootSecretsRequest) (*v1.CloudBootSecrets, error) {
+	var res v1.CloudBootSecrets
+	if err := c.client.CallUnary(ctx, cloudServiceTakeCloudBootSecretsSpec(), req, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil
@@ -7657,6 +7688,18 @@ func (h cloudServiceHandler) reportCloudBoot(ctx context.Context, _ connect.Spec
 		return err
 	}
 	res, err := h.svc.ReportCloudBoot(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h cloudServiceHandler) takeCloudBootSecrets(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.TakeCloudBootSecretsRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.TakeCloudBootSecrets(ctx, &req)
 	if err != nil {
 		return err
 	}

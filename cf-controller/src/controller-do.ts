@@ -128,6 +128,7 @@ export type ApiTokenCheckResult =
 const JOIN_TOKEN_PATHS = new Set([
 	"/hotbed.v1.ClusterService/Join",
 	"/hotbed.v1.CloudService/ReportCloudBoot",
+	"/hotbed.v1.CloudService/TakeCloudBootSecrets",
 ]);
 
 const ACTIVE_ALARM_MS = 15_000;

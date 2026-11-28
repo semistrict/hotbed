@@ -7734,6 +7734,10 @@ service CloudService {
   // got, authenticated with the node's join token: each step, and the error
   // that stopped it.
   rpc ReportCloudBoot(ReportCloudBootRequest) returns (ReportCloudBootResponse);
+  // TakeCloudBootSecrets is how a cloud node's first boot gets the cladefs
+  // secrets, with its join token, until its worker joins: they never go in
+  // the server's user data, which the provider's metadata service serves.
+  rpc TakeCloudBootSecrets(TakeCloudBootSecretsRequest) returns (CloudBootSecrets);
 }
 
 enum CloudNodeState {
@@ -7749,7 +7753,7 @@ enum CloudNodeState {
   // Its server is gone: it costs nothing more.
   CLOUD_NODE_STATE_DESTROYED = 5;
   // It never came up (detail says why). Its server is kept for a look until
-  // its idle_destroy_after passes, then deleted.
+  // its idle_destroy_after passes (30m when that is 0), then deleted.
   CLOUD_NODE_STATE_FAILED = 6;
 }
 
@@ -7904,6 +7908,18 @@ message ReportCloudBootRequest {
 }
 
 message ReportCloudBootResponse {}
+
+message TakeCloudBootSecretsRequest {
+  // The cloud node's host name.
+  string hostname = 1;
+}
+
+message CloudBootSecrets {
+  // cladefsd's environment file.
+  string cladefsd_env = 1;
+  // The cladefs master key file.
+  string master_key = 2;
+}
 
 // ---- commands and tools -----------------------------------------------------
 //

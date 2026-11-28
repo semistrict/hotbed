@@ -68,6 +68,7 @@ const WORKER_ALLOWED_PROCEDURES = new Set([
 	"/hotbed.v1.GitAuthService/MintGitToken",
 	// A cloud node's first boot, with its join token (the service checks it is that node's).
 	"/hotbed.v1.CloudService/ReportCloudBoot",
+	"/hotbed.v1.CloudService/TakeCloudBootSecrets",
 ]);
 
 export const VIEWER_ALLOWED_PROCEDURES = new Set([
