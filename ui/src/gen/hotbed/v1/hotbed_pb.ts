@@ -20895,7 +20895,8 @@ export const CloudOfferSchema: GenMessage<CloudOffer> = /*@__PURE__*/
  */
 export type ListCloudOffersRequest = Message<"hotbed.v1.ListCloudOffersRequest"> & {
   /**
-   * Only plans in stock in this region, such as ewr (New Jersey).
+   * Only plans in stock in this region, such as ewr (New Jersey); every
+   * region's when empty.
    *
    * @generated from field: string region = 1;
    */

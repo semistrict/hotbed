@@ -39686,7 +39686,8 @@ func (x *CloudOffer) GetIsDefault() bool {
 
 type ListCloudOffersRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Only plans in stock in this region, such as ewr (New Jersey).
+	// Only plans in stock in this region, such as ewr (New Jersey); every
+	// region's when empty.
 	Region        string `protobuf:"bytes,1,opt,name=region,proto3" json:"region,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

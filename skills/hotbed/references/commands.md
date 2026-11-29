@@ -1240,7 +1240,7 @@ Bare-metal plans the provider has in stock, by region, with their hourly prices.
 
 | Argument / Flag | Env | Help |
 | --- | --- | --- |
-| `--region` |  | Only plans in stock in this region, such as ewr (New Jersey). |
+| `--region` |  | Only plans in stock in this region, such as ewr (New Jersey); every region's when empty. |
 
 ### `hotbed cloud create`
 

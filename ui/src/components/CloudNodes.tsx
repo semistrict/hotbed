@@ -16,7 +16,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { CloudNodeState, ErrorInfoSchema, type CloudNode, type CloudOffer } from "../api";
+import { CloudNodeState, ErrorInfoSchema, type CloudNode, type CloudOffer, type ListCloudOffersResponse } from "../api";
 import { cloudStateLabel, useCloudNodes, useCloudOffers, useCreateCloudNode, useDestroyCloudNode, usd } from "../lib/cloud";
 import { ago } from "../lib/format";
 import { Card, Empty } from "./Panel";
@@ -59,6 +59,9 @@ export function CloudStateTag({ state }: { state: CloudNodeState }) {
     </span>
   );
 }
+
+/** The region choice that lists every region's plans: no region code is "*". */
+export const ALL_REGIONS = "*";
 
 const IDLE_CHOICES = [
   { value: "30m", label: "after 30 minutes idle" },
@@ -162,24 +165,46 @@ function offerLine(o: CloudOffer): string {
   return `${o.cpuModel} · ${o.cores}c/${o.threads}t · ${Math.round(o.ramGib)} GB · ${o.disks}`;
 }
 
+/** A plan in a region: what cloud create takes. */
+export interface CloudChoice {
+  key: string;
+  offer: CloudOffer;
+  region: string;
+}
+
+/**
+ * The plans offered in region, or with ALL_REGIONS a row for each plan in each region it is in
+ * stock in, cheapest first; and the key of the one cloud create takes by default there.
+ */
+export function cloudChoices(data: ListCloudOffersResponse | undefined, region: string): { choices: CloudChoice[]; defaultKey: string } {
+  const all = region === ALL_REGIONS;
+  const city = (r: string) => data?.regionNames[r] ?? r;
+  const choices = (data?.offers ?? []).flatMap((o) =>
+    (all ? o.regions : o.regions.filter((r) => r === region)).map((r) => ({ key: `${o.plan}@${r}`, offer: o, region: r })),
+  );
+  if (all) choices.sort((a, b) => a.offer.hourlyUsd - b.offer.hourlyUsd || city(a.region).localeCompare(city(b.region)));
+  const defaultIn = all ? (data?.defaultRegion ?? "") : region;
+  return { choices, defaultKey: `${data?.defaultPlans[defaultIn] ?? ""}@${defaultIn}` };
+}
+
 export function CreateCloudNodeDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
   const offers = useCloudOffers("", open);
   const create = useCreateCloudNode();
   const [region, setRegion] = useState("");
-  const [plan, setPlan] = useState("");
+  const [pick, setPick] = useState("");
   const [idle, setIdle] = useState("30m");
 
   const regionNames = offers.data?.regionNames ?? {};
-  const chosenRegion = region || offers.data?.defaultRegion || "";
+  const cityOf = (r: string) => regionNames[r] ?? r;
+  const defaultRegion = offers.data?.defaultRegion ?? "";
+  const chosenRegion = region || defaultRegion;
   const regions = useMemo(() => {
     const set = new Set((offers.data?.offers ?? []).flatMap((o) => o.regions));
     if (offers.data?.defaultRegion) set.add(offers.data.defaultRegion);
     return [...set].sort((a, b) => (regionNames[a] ?? a).localeCompare(regionNames[b] ?? b));
   }, [offers.data, regionNames]);
-  const inRegion = (offers.data?.offers ?? []).filter((o) => o.regions.includes(chosenRegion));
-  const defaultPlan = offers.data?.defaultPlans[chosenRegion] ?? "";
-  const chosenPlan = inRegion.some((o) => o.plan === plan) ? plan : (inRegion.find((o) => o.plan === defaultPlan) ?? inRegion[0])?.plan ?? "";
-  const chosen = inRegion.find((o) => o.plan === chosenPlan);
+  const { choices, defaultKey } = cloudChoices(offers.data, chosenRegion);
+  const chosen = choices.find((c) => c.key === pick) ?? choices.find((c) => c.key === defaultKey) ?? choices[0];
 
   function close(next: boolean) {
     if (!next && create.isPending) return;
@@ -188,8 +213,8 @@ export function CreateCloudNodeDialog({ open, onOpenChange }: { open: boolean; o
   }
 
   function submit() {
-    if (!chosenPlan || create.isPending) return;
-    create.mutate({ plan: chosenPlan, region: chosenRegion, idleDestroyAfter: idle }, { onSuccess: () => onOpenChange(false) });
+    if (!chosen || create.isPending) return;
+    create.mutate({ plan: chosen.offer.plan, region: chosen.region, idleDestroyAfter: idle }, { onSuccess: () => onOpenChange(false) });
   }
 
   return (
@@ -215,7 +240,7 @@ export function CreateCloudNodeDialog({ open, onOpenChange }: { open: boolean; o
             <label className="block space-y-1.5">
               <span className="eyebrow">region</span>
               <Select
-                items={regions.map((r) => ({ value: r, label: `${regionNames[r] ?? r} (${r})` }))}
+                items={[{ value: ALL_REGIONS, label: "All regions" }, ...regions.map((r) => ({ value: r, label: `${cityOf(r)} (${r})` }))]}
                 value={chosenRegion}
                 onValueChange={(v) => v !== null && setRegion(v)}
               >
@@ -223,6 +248,7 @@ export function CreateCloudNodeDialog({ open, onOpenChange }: { open: boolean; o
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent className="font-mono text-[12px]">
+                  <SelectItem value={ALL_REGIONS}>All regions</SelectItem>
                   {regions.map((r) => (
                     <SelectItem key={r} value={r}>
                       {regionNames[r] ?? r} ({r})
@@ -233,26 +259,29 @@ export function CreateCloudNodeDialog({ open, onOpenChange }: { open: boolean; o
             </label>
             <fieldset className="space-y-1.5">
               <legend className="eyebrow mb-1.5">plan</legend>
-              {inRegion.length === 0 ? (
-                <Empty>Nothing in stock in {regionNames[chosenRegion] ?? chosenRegion} right now.</Empty>
+              {choices.length === 0 ? (
+                <Empty>Nothing in stock {chosenRegion === ALL_REGIONS ? "anywhere" : `in ${cityOf(chosenRegion)}`} right now.</Empty>
               ) : (
-                <div className="space-y-1.5" role="radiogroup" aria-label="Plan">
-                  {inRegion.map((o) => (
+                <div className="max-h-80 space-y-1.5 overflow-y-auto" role="radiogroup" aria-label="Plan">
+                  {choices.map((c) => (
                     <button
-                      key={o.plan}
+                      key={c.key}
                       type="button"
                       role="radio"
-                      aria-checked={o.plan === chosenPlan}
-                      onClick={() => setPlan(o.plan)}
+                      aria-checked={c.key === chosen?.key}
+                      onClick={() => setPick(c.key)}
                       className={`flex w-full items-center justify-between gap-3 rounded-lg border px-3 py-2 text-left transition-colors ${
-                        o.plan === chosenPlan ? "border-primary bg-primary/5" : "border-border hover:border-border-strong"
+                        c.key === chosen?.key ? "border-primary bg-primary/5" : "border-border hover:border-border-strong"
                       }`}
                     >
                       <span className="min-w-0">
-                        <span className="block font-mono text-[12px] text-foreground">{o.plan}</span>
-                        <span className="block font-mono text-[10.5px] text-muted-foreground">{offerLine(o)}</span>
+                        <span className="block font-mono text-[12px] text-foreground">
+                          {c.offer.plan}
+                          {chosenRegion === ALL_REGIONS && <span className="text-muted-foreground"> · {cityOf(c.region)} ({c.region})</span>}
+                        </span>
+                        <span className="block font-mono text-[10.5px] text-muted-foreground">{offerLine(c.offer)}</span>
                       </span>
-                      <span className="shrink-0 font-mono text-[12px] text-foreground">{usd(o.hourlyUsd, 3)}/h</span>
+                      <span className="shrink-0 font-mono text-[12px] text-foreground">{usd(c.offer.hourlyUsd, 3)}/h</span>
                     </button>
                   ))}
                 </div>
@@ -281,7 +310,7 @@ export function CreateCloudNodeDialog({ open, onOpenChange }: { open: boolean; o
             Cancel
           </Button>
           <Button type="button" onClick={submit} disabled={!chosen || create.isPending}>
-            {create.isPending ? "Ordering…" : chosen ? `Rent for ${usd(chosen.hourlyUsd, 3)}/h` : "Rent"}
+            {create.isPending ? "Ordering…" : chosen ? `Rent for ${usd(chosen.offer.hourlyUsd, 3)}/h` : "Rent"}
           </Button>
         </DialogFooter>
       </DialogContent>

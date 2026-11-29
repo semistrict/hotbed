@@ -24,7 +24,7 @@ vi.mock("@/components/ui/select", () => ({
   SelectItem: ({ value, children }: { value: string; children?: ReactNode }) => <div data-item={value}>{children}</div>,
 }));
 
-import { CloudNodesCard, CreateCloudNodeDialog } from "./CloudNodes";
+import { ALL_REGIONS, CloudNodesCard, cloudChoices, CreateCloudNodeDialog } from "./CloudNodes";
 
 const NOW = 1_795_900_000_000;
 
@@ -106,5 +106,36 @@ describe("CreateCloudNodeDialog", () => {
     expect(html).not.toContain("vbm-24c-256gb-amd");
     expect(html).toContain("Rent for $0.410/h");
     expect(html).toContain('data-select-value="30m"');
+  });
+});
+
+describe("cloudChoices", () => {
+  const offers = create(ListCloudOffersResponseSchema, {
+    defaultRegion: "ewr",
+    regionNames: { ewr: "New Jersey", ams: "Amsterdam", lax: "Los Angeles" },
+    defaultPlans: { ewr: "vbm-6c-32gb-amd", ams: "vbm-6c-32gb-amd", lax: "vbm-24c-256gb-amd" },
+    offers: [
+      create(CloudOfferSchema, { plan: "vbm-6c-32gb-amd", cpuModel: "EPYC 4245P", hourlyUsd: 0.41, regions: ["ewr", "ams"] }),
+      create(CloudOfferSchema, { plan: "vbm-24c-256gb-amd", cpuModel: "EPYC 7443P", hourlyUsd: 1.023, regions: ["lax", "ams"] }),
+    ],
+  });
+
+  it("lists one region's plans, its default plan the default", () => {
+    const { choices, defaultKey } = cloudChoices(offers, "lax");
+    expect(choices.map((c) => c.key)).toEqual(["vbm-24c-256gb-amd@lax"]);
+    expect(defaultKey).toBe("vbm-24c-256gb-amd@lax");
+  });
+
+  it("lists every plan in every region it is in stock in, cheapest first and then by city, with the default region's default plan the default", () => {
+    const { choices, defaultKey } = cloudChoices(offers, ALL_REGIONS);
+    expect(choices.map((c) => c.key)).toEqual(["vbm-6c-32gb-amd@ams", "vbm-6c-32gb-amd@ewr", "vbm-24c-256gb-amd@ams", "vbm-24c-256gb-amd@lax"]);
+    expect(defaultKey).toBe("vbm-6c-32gb-amd@ewr");
+  });
+
+  it("offers All regions in the dialog's region picker", () => {
+    const qc = new QueryClient();
+    qc.setQueryData(["cloud-offers", ""], offers);
+    const html = render(qc, <CreateCloudNodeDialog open onOpenChange={vi.fn()} />);
+    expect(html).toContain('<div data-item="*">All regions</div>');
   });
 });

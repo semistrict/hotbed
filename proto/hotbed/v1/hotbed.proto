@@ -7890,7 +7890,8 @@ message CloudOffer {
 }
 
 message ListCloudOffersRequest {
-  // Only plans in stock in this region, such as ewr (New Jersey).
+  // Only plans in stock in this region, such as ewr (New Jersey); every
+  // region's when empty.
   string region = 1;
 }
 
