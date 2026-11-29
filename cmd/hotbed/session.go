@@ -765,6 +765,35 @@ type placementFlags struct {
 
 // warnPinned reminds callers on stderr that pinning a specific node by name is
 // discouraged when they explicitly pass --node.
+// workspaceNode is the node of session's workspace id, which -w runs in:
+// one of its own, live, not a throwaway (which is gone once its command ends).
+func (c *runCmd) workspaceNode(ctx context.Context, d deps, session, id string) (string, error) {
+	cl, err := c.clients(d.http)
+	if err != nil {
+		return "", err
+	}
+	list, err := cl.workspaces.ListWorkspaces(ctx, &pb.ListWorkspacesRequest{SessionId: session})
+	if err != nil {
+		return "", err
+	}
+	for _, ws := range ownWorkspaces(list.Workspaces) {
+		if ws.Id != id {
+			continue
+		}
+		switch {
+		case ws.Throwaway:
+			return "", api.Errorf(api.CodeInvalidArgs, "workspace %s is a throwaway (--fork): it goes once its command ends", id).
+				WithSuggestion("run in the session's workspace instead: drop --fork from the first run, then -w its workspace")
+		case ws.State == pb.WorkspaceState_WORKSPACE_STATE_RELEASED || ws.State == pb.WorkspaceState_WORKSPACE_STATE_FAILED:
+			return "", api.Errorf(api.CodeNotFound, "workspace %s is %s: %s", id, strings.ToLower(strings.TrimPrefix(ws.State.String(), "WORKSPACE_STATE_")), ws.Reason).
+				WithSuggestion("run again without -w for a new workspace")
+		}
+		return ws.Node, nil
+	}
+	return "", api.Errorf(api.CodeNotFound, "session %s has no workspace %s", session, id).
+		WithSuggestion("hotbed session status lists the session's workspaces")
+}
+
 func (p placementFlags) warnPinned(stderr io.Writer) {
 	if p.Node != "" {
 		fmt.Fprintf(stderr, "hotbed: warning: pinning --node %s is discouraged; prefer requirements (--arch, --runtime, --bench, --mem-low, --vm-cpus, --vm-mem) so the controller can balance load\n", p.Node)
@@ -906,7 +935,8 @@ type runCmd struct {
 	NoCapture   bool     `name:"no-capture" xor:"capture" help:"Do not auto-capture this run's disk state as the project's shared warm base."`
 	CaptureBase bool     `name:"capture-base" xor:"capture" help:"Start a capture-enabled workspace and upload its disk as the project's shared warm base once this run succeeds."`
 	Fresh       bool     `help:"Ignore the project's cached warm base and start from the bare OS base image."`
-	Fork        bool     `help:"Run in a throwaway workspace of its own: a new one, forked from the project's base with this checkout synced in, and deleted, with whatever the command left in it, once the command ends. It neither waits for the session's workspace nor changes it."`
+	Workspace   string   `name:"workspace" short:"w" xor:"where" help:"Run in this workspace of the session's (its ID, as hotbed run printed it): for a series of runs that must share one workspace's files, such as a test run then a fetch of its results, which placement might otherwise send to the session's workspace on another node."`
+	Fork        bool     `xor:"where" help:"Run in a throwaway workspace of its own: a new one, forked from the project's base with this checkout synced in, and deleted, with whatever the command left in it, once the command ends. It neither waits for the session's workspace nor changes it."`
 	Detach      bool     `help:"Return once the command is queued; it runs until it ends, hotbed stop, or a time limit given. For dev servers and long jobs: it needs --mem (unless an earlier run of the same command says), and runs in a terminal in a VM; read it with hotbed output."`
 	Port        int      `help:"Port a dev server listens on, for its URL."`
 	Wait        string   `help:"How long to wait on the command before leaving it running, detached (exit 125): it runs on, its output kept whole for hotbed output to read. Such as 10m; 0 to wait until it ends (default: 2m; with --soft-limit, until that pauses it)."`
@@ -982,6 +1012,19 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 	}
 	pl := c.placement(req)
 	pl.MemoryEstimateBytes = memEst
+	if c.Workspace != "" {
+		// A session has one workspace per node (throwaways aside): pinned to
+		// its node, the run gets that workspace, which is checked below.
+		node, err := c.workspaceNode(ctx, d, session, c.Workspace)
+		if err != nil {
+			return 0, false, err
+		}
+		if c.Node != "" && c.Node != node {
+			return 0, false, api.Errorf(api.CodeInvalidArgs, "workspace %s is on %s, not --node %s", c.Workspace, node, c.Node).
+				WithSuggestion("drop --node: -w says where it runs")
+		}
+		pl.Node = node
+	}
 	noCapture := c.NoCapture || c.Bench
 	req.NoCapture = noCapture
 	ws, w, err := c.workspaceFor(ctx, d, &pb.CreateWorkspaceRequest{
@@ -999,6 +1042,10 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 	})
 	if err != nil {
 		return 0, false, err
+	}
+	if c.Workspace != "" && ws.Id != c.Workspace {
+		return 0, false, api.Errorf(api.CodeConflict, "%s gave workspace %s, not %s", ws.Node, ws.Id, c.Workspace).
+			WithSuggestion("hotbed session status lists the session's workspaces")
 	}
 	c.warnPinned(d.stderr)
 	req.Placement = ws.Placement

@@ -129,6 +129,32 @@ func TestRunsArePlacedByLoad(t *testing.T) {
 		t.Errorf("--node nowhere: %+v", e)
 	}
 
+	// -w keeps a run in one of the session's workspaces, as a run that
+	// fetches what an earlier one wrote needs: here mini's, though mini is
+	// saturated and placement alone sends runs to asahimbp (a cladefs test
+	// run's results fetch once went to the session's workspace on another
+	// node, finding nothing).
+	if node, _ := c.ranOn(S, "moved\n", "--", "cat", "src/lib.txt"); node != "asahimbp" {
+		t.Fatalf("with mini saturated a run went to %s, want asahimbp (else -w proves nothing)", node)
+	}
+	var miniWS string
+	for _, w := range ls.Workspaces {
+		if w.Node == "mini" {
+			miniWS = w.Id
+		}
+	}
+	if node, stderr := c.ranOn(S, "moved\n", "-w", miniWS, "--", "cat", "src/lib.txt"); node != "mini" {
+		t.Errorf("-w %s ran on %s, want mini", miniWS, node)
+	} else if strings.Contains(stderr, "discouraged") {
+		t.Errorf("-w warned as --node does: %q", stderr)
+	}
+	if _, e := c.fails("run", "-s", S, "-r", "app", "-w", "nope", "--", "true"); e.Code != api.CodeNotFound || e.Message != "session keen-gnu has no workspace nope" {
+		t.Errorf("-w nope: %+v", e)
+	}
+	if _, e := c.fails("run", "-s", S, "-r", "app", "-w", miniWS, "--node", "asahimbp", "--", "true"); e.Code != api.CodeInvalidArgs {
+		t.Errorf("-w on mini with --node asahimbp: %+v", e)
+	}
+
 	// The checkout goes to every workspace the session has.
 	write(t, filepath.Join(agent, "src/lib.txt"), "everywhere\n")
 	synced := syncResult{}

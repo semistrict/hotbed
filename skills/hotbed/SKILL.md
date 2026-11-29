@@ -63,13 +63,17 @@ when it applies, and auto-binds the session so `-s` is not needed. Read a skill 
   set yet).
 - **The controller places every run.** Each `hotbed run` goes to the node it picks by load: it
   keeps a session where it already has a workspace of the repo unless that node is clearly busier
-  than another, and otherwise prefers a node with a warm base. Leave the choice to it, so work
+  than another, and otherwise takes the least loaded node; a node without the project's base forks
+  the one another node of its arch has, from the shared bucket. Leave the choice to it, so work
   spreads over the cluster. Narrow it with requirements only when the run needs something:
   `--arch amd64|arm64` for an architecture, `--runtime vm|cladefs` for a runtime, or `--bench`,
   `--mem-low`, `--vm-cpus`, and `--vm-mem` for resource requirements. `--node HOST` exists as a
   discouraged escape hatch for pinning a single machine (e.g. debugging a host-specific issue or
   comparing measurements on the exact same hardware): avoid it otherwise, since it defeats load
   balancing and fails if that node is offline or busy. stderr says where it ran.
+  Runs that must share one workspace's files (a test run, then a fetch of its results) pass
+  `-w ID`, the workspace the first one printed: a session with workspaces on several nodes
+  otherwise may send the next run to another.
 - **A workspace per node, of the whole project, made as needed (auto-captured bases).** A workspace
   holds every repo of the session's project, each checked out at `/work/REPO`, side by side. The
   first run of a session on a node forks the project's newest warm base immediately without waiting
