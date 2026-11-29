@@ -1,3 +1,9 @@
+//go:build linux && systemdtest
+
+// A root test (CI's test-linux-root), as it needs /dev/kvm: go test -tags
+// systemdtest -run TestCheckGuestAddressSpace ./internal/vm, as root or in
+// the kvm group.
+
 package vm
 
 import (

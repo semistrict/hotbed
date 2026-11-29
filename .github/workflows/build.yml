@@ -116,7 +116,7 @@ jobs:
           set -euo pipefail
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
-          for pkg in unit worker; do
+          for pkg in unit worker vm; do
             CGO_ENABLED=0 go test -tags systemdtest -c -o "$tmp/hotbed-${pkg}.test" "./internal/${pkg}"
             sudo install -m 0755 "$tmp/hotbed-${pkg}.test" "/usr/local/bin/hotbed-${pkg}.test"
           done
@@ -126,6 +126,9 @@ jobs:
       - name: Test worker (root)
         working-directory: internal/worker
         run: sudo env TMPDIR=/tmp HOTBED_TEST_USER="$USER" /usr/local/bin/hotbed-worker.test -test.v -test.count=1
+      - name: Test vm (root)
+        working-directory: internal/vm
+        run: sudo env TMPDIR=/tmp /usr/local/bin/hotbed-vm.test -test.v -test.count=1 -test.run TestCheckGuestAddressSpace
       - name: Cleanup root test binaries
         if: always()
         run: sudo rm -f /usr/local/bin/hotbed-*.test
