@@ -101,6 +101,9 @@ type child struct {
 	// digest is, for machined, its cladefs secrets' digest
 	// (cladefsconf.Digest), "" if the daemon cannot tell.
 	digest string
+	// kernel is, for machined started from Release, the paired guest kernel
+	// path under p.Images; "" for an adopted machined or custom binary.
+	kernel string
 }
 
 // maxLogBytes is how large a log grows before a start begins it anew.
@@ -275,7 +278,7 @@ func (s *Supervisor) Run(ctx context.Context) {
 				prepared = &cl
 				continue
 			}
-			if err := s.Paths.ensureConfig(mach.bucket); err != nil {
+			if err := s.Paths.ensureConfig(mach.bucket, mach.kernel); err != nil {
 				failed("configure the worker", err)
 				report("error")
 				break
@@ -299,7 +302,7 @@ func (s *Supervisor) Run(ctx context.Context) {
 			// itself in place, was started on a config an older daemon wrote:
 			// it reads this one as it next starts (its next build).
 			if configured != mach {
-				if err := s.Paths.ensureConfig(mach.bucket); err != nil {
+				if err := s.Paths.ensureConfig(mach.bucket, mach.kernel); err != nil {
 					s.Log.Warn("macworker: configure the running worker's next start", "err", err)
 				} else {
 					configured = mach
@@ -365,13 +368,14 @@ func (s *Supervisor) Run(ctx context.Context) {
 // not there yet, on cl, or on a cladefs configuration it makes if cl is nil,
 // and returns once it serves its socket.
 func (s *Supervisor) startMachined(ctx context.Context, cl *cladefsDaemon) (*child, string, error) {
-	bin, release := s.Machined, s.wantRelease()
+	bin, release, kernel := s.Machined, s.wantRelease(), ""
 	if bin == "" {
 		var err error
 		if bin, err = s.Release.Ensure(ctx, s.Paths, s.HTTP); err != nil {
 			return nil, "", err
 		}
 		release = s.Release.Tag
+		kernel = s.Release.KernelPath(s.Paths)
 	}
 	for _, d := range []string{s.Paths.Machined, s.Paths.Images} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
@@ -397,7 +401,7 @@ func (s *Supervisor) startMachined(ctx context.Context, cl *cladefsDaemon) (*chi
 	if err != nil {
 		return nil, "", err
 	}
-	c.bucket, c.digest = cl.bucket, cl.digest
+	c.bucket, c.digest, c.kernel = cl.bucket, cl.digest, kernel
 	// No deadline: machined serves only once its cladefs daemon has opened
 	// its part cache, which reads every cached part on a filesystem whose
 	// holes it can't find (APFS), minutes for a Mac's hundreds of GiB. A

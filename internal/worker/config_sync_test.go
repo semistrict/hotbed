@@ -460,3 +460,74 @@ func TestConfigSyncerDefersKernelPinUntilInstalledSystemMatches(t *testing.T) {
 		t.Fatalf("kernel after system upgrade = %q (%q, %v), want k2", vmb.CurrentKernelPath(), got, err)
 	}
 }
+
+// board 15023 (machined half): a macOS machined worker pins its own paired
+// arm64 guest kernel in local VM.KernelPath. Cluster vm.kernels[arm64] updates
+// must not overwrite it during startup (ApplyCachedArtifacts) or heartbeats
+// (ConfigSyncer.Reconcile).
+func TestConfigSyncerKeepsMachinedPairedKernelPath(t *testing.T) {
+	remoteKernel := []byte("cluster-arm64-kernel-v2")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(remoteKernel)
+	}))
+	defer srv.Close()
+
+	workerDir := t.TempDir()
+	pairedKernel := filepath.Join(workerDir, "artifacts", "machined-kernels", "cladefs-v1", "Image")
+	if err := os.MkdirAll(filepath.Dir(pairedKernel), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pairedKernel, []byte("paired-v1-kernel"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	local := statedir.WorkerConfig{
+		ClusterID: "c1",
+		User:      "ramon",
+		VM: &statedir.VMConfig{
+			Enabled:        true,
+			Default:        true,
+			MachinedSock:   filepath.Join(workerDir, "machined.sock"),
+			MachinedImages: filepath.Join(workerDir, "artifacts"),
+			KernelPath:     pairedKernel,
+		},
+	}
+	remote := &pb.WorkerConfig{
+		Revision: 3,
+		Vm: &pb.WorkerVMConfig{
+			Kernels: map[string]*pb.ManagedArtifact{
+				"arm64": {Url: srv.URL + "/Image", Sha256: sha256Hex(remoteKernel), Version: "v2"},
+			},
+		},
+	}
+	artifacts := &ArtifactStore{WorkerDir: workerDir, DownloadClient: srv.Client()}
+	if _, err := artifacts.Ensure(context.Background(), artifactKernel, "arm64", remote.Vm.Kernels["arm64"]); err != nil {
+		t.Fatal(err)
+	}
+
+	// Startup cached artifact application keeps the paired kernel.
+	startupCfg := ApplyCachedArtifacts(artifacts, "arm64", MergeWorkerConfig(local, remote), remote)
+	if startupCfg.VM.KernelPath != pairedKernel {
+		t.Fatalf("ApplyCachedArtifacts overwrote machined paired kernel: got %q, want %q", startupCfg.VM.KernelPath, pairedKernel)
+	}
+
+	// Heartbeat reconciliation keeps the paired kernel.
+	vmb := newVMBackend(workerDir, *local.VM)
+	eng := &Engine{cfg: EngineConfig{VM: vmb}, freshenBudget: newFreshenBudget(nil, nil)}
+	syncer := NewConfigSyncer(workerDir, local, nil, local, artifacts)
+	syncer.Arch = "arm64"
+	syncer.Reconcile(context.Background(), eng, &pb.HeartbeatResponse{WorkerConfig: remote})
+	if got := vmb.CurrentKernelPath(); got != pairedKernel {
+		t.Fatalf("ConfigSyncer.Reconcile overwrote machined paired kernel: got %q, want %q", got, pairedKernel)
+	}
+
+	// Legacy machined worker without a local paired kernel still uses cluster vm.kernels.
+	legacyLocal := local
+	legacyVM := *local.VM
+	legacyVM.KernelPath = ""
+	legacyLocal.VM = &legacyVM
+	legacyStartup := ApplyCachedArtifacts(artifacts, "arm64", MergeWorkerConfig(legacyLocal, remote), remote)
+	if legacyStartup.VM.KernelPath == "" || legacyStartup.VM.KernelPath == pairedKernel {
+		t.Fatalf("legacy machined startup KernelPath = %q, want cached cluster kernel", legacyStartup.VM.KernelPath)
+	}
+}

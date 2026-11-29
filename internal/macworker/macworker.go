@@ -113,10 +113,10 @@ func (p Paths) VMConfig(bucket string) *statedir.VMConfig {
 }
 
 // ensureConfig gives the worker's config what a Mac's worker runs with
-// (VMConfig's machined, on bucket, its Unix socket), as hotbed worker init
-// writes it: a worker joined by an older build gets them as the daemon starts
-// it.
-func (p Paths) ensureConfig(bucket string) error {
+// (VMConfig's machined, on bucket, its Unix socket, and machined's paired
+// guest kernel when known), as hotbed worker init writes it: a worker joined
+// by an older build gets them as the daemon starts it.
+func (p Paths) ensureConfig(bucket, kernelPath string) error {
 	cfg, err := statedir.Load(p.Worker)
 	if err != nil {
 		return err
@@ -126,14 +126,22 @@ func (p Paths) ensureConfig(bucket string) error {
 		return fmt.Errorf("%s holds no worker", p.Worker)
 	}
 	want := p.VMConfig(bucket)
+	if kernelPath != "" {
+		want.KernelPath = kernelPath
+	}
 	changed := w.Socket != p.WorkerSocket
 	w.Socket = p.WorkerSocket
 	if w.VM == nil {
 		w.VM, changed = want, true
-	} else if w.VM.MachinedSock != want.MachinedSock || w.VM.MachinedImages != want.MachinedImages || w.VM.MachinedBucket != want.MachinedBucket ||
-		!reflect.DeepEqual(w.VM.MachinedSecrets, want.MachinedSecrets) || !w.VM.Enabled {
-		w.VM.Enabled, w.VM.MachinedSock, w.VM.MachinedImages, w.VM.MachinedBucket, w.VM.MachinedSecrets, changed =
-			true, want.MachinedSock, want.MachinedImages, want.MachinedBucket, want.MachinedSecrets, true
+	} else {
+		if w.VM.MachinedSock != want.MachinedSock || w.VM.MachinedImages != want.MachinedImages || w.VM.MachinedBucket != want.MachinedBucket ||
+			!reflect.DeepEqual(w.VM.MachinedSecrets, want.MachinedSecrets) || !w.VM.Enabled {
+			w.VM.Enabled, w.VM.MachinedSock, w.VM.MachinedImages, w.VM.MachinedBucket, w.VM.MachinedSecrets, changed =
+				true, want.MachinedSock, want.MachinedImages, want.MachinedBucket, want.MachinedSecrets, true
+		}
+		if kernelPath != "" && w.VM.KernelPath != kernelPath {
+			w.VM.KernelPath, changed = kernelPath, true
+		}
 	}
 	if !changed {
 		return nil

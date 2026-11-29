@@ -339,7 +339,9 @@ func ApplyCachedArtifacts(store *ArtifactStore, arch string, cfg statedir.Worker
 		return cfg
 	}
 	if art := remote.GetVm().GetKernels()[arch]; art != nil {
-		if installedSystemMatches(arch, cfg, remote) {
+		if cfg.VM.MachinedSock != "" && cfg.VM.KernelPath != "" {
+			// macworker pins machined's paired guest kernel in local config.
+		} else if installedSystemMatches(arch, cfg, remote) {
 			if p, ok := store.CachedPath(artifactKernel, arch, art); ok {
 				cfg.VM.KernelPath = p
 			}
@@ -431,7 +433,11 @@ func (c *ConfigSyncer) Reconcile(ctx context.Context, eng *Engine, reply *pb.Hea
 		// keep the active kernel until `hotbed system upgrade` rolls them together
 		// (board 15023).
 		if kArt := remote.GetVm().GetKernels()[arch]; kArt != nil && kArt.GetSha256() != "" {
-			if installedSystemMatches(arch, desired, remote) {
+			if desired.VM.MachinedSock != "" && c.Local.VM != nil && c.Local.VM.KernelPath != "" {
+				// macworker pins machined's paired guest kernel; don't overwrite with
+				// Linux's vm.kernels pin (board 15023).
+				desired.VM.KernelPath = c.Local.VM.KernelPath
+			} else if installedSystemMatches(arch, desired, remote) {
 				if p, err := c.Artifacts.Ensure(ctx, artifactKernel, arch, kArt); err != nil {
 					slog.Warn("sync managed VM kernel failed", "arch", arch, "version", kArt.GetVersion(), "err", err)
 				} else {
