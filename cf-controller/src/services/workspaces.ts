@@ -1464,7 +1464,7 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 				for (let r = await it.next(); !r.done; r = await it.next()) yield r.value;
 			}
 			try {
-				return await ctrl.tunnel.callClientStream(
+				const res = await ctrl.tunnel.callClientStream(
 					row.node,
 					host,
 					"/hotbed.v1.WorkspaceService/Sync",
@@ -1474,6 +1474,13 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 					SYNC_RPC_TIMEOUT_MS,
 					ctx.signal,
 				);
+				if (res.setupCommand) {
+					// Register the worker-started setup command immediately so callers
+					// (e.g. `hotbed step add` or `hotbed logs`) can attach to it right
+					// after Sync returns without racing asynchronous PushEvents delivery.
+					ctrl.store.commands.add(res.setupCommand, row.session, row.node, row.id, ctrl.now());
+				}
+				return res;
 			} catch (err) {
 				throw fromWorkerError(host, err);
 			}

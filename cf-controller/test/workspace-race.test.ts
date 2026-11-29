@@ -12,6 +12,9 @@ import {
 	RepoSchema,
 	ResourcesSchema,
 	SessionSchema,
+	SyncHeaderSchema,
+	SyncRequestSchema,
+	SyncResponseSchema,
 	WorkspaceSchema,
 	type Workspace,
 } from "../src/gen/hotbed/v1/hotbed_pb.ts";
@@ -166,5 +169,77 @@ describe("createWhenFree max queue wait", () => {
 				}),
 			),
 		).rejects.toThrow(/nothing can queue for more than 15m/);
+	});
+});
+
+describe("sync setupCommand registration", () => {
+	it("registers a worker-started setupCommand immediately before PushEvents arrives", async () => {
+		const added: Array<{
+			id: string;
+			session: string;
+			node: string;
+			workspace: string;
+			at: number;
+		}> = [];
+		let setupCommand = "pwgehxoajv";
+		const node = create(NodeSchema, { id: "node-1", hostname: "ubu1", online: true });
+		const ctrl = {
+			now: () => 42_000,
+			withOnline: (n: typeof node) => n,
+			tunnel: {
+				callClientStream: async (
+					_node: string,
+					_host: string,
+					_proc: string,
+					_reqSchema: unknown,
+					reqs: AsyncIterable<unknown>,
+				) => {
+					for await (const _ of reqs) {
+						// drain request stream
+					}
+					return create(SyncResponseSchema, { workspaceId: "ws-1", setupCommand });
+				},
+			},
+			store: {
+				fleet: {
+					get: () => ({ node }),
+				},
+				workspaces: {
+					get: (id: string) => ({ id, session: "keen-elk", node: "node-1", released: false }),
+				},
+				sessions: {
+					live: (id: string) => create(SessionSchema, { id, project: "app", agent: "agent" }),
+				},
+				commands: {
+					add: (id: string, session: string, nodeId: string, workspace: string, at: number) => {
+						added.push({ id, session, node: nodeId, workspace, at });
+					},
+				},
+			},
+		} as unknown as ControllerContext;
+
+		const { impl } = createWorkspaceService(ctrl);
+		const syncOnce = () =>
+			impl.sync(
+				(async function* () {
+					yield create(SyncRequestSchema, {
+						msg: {
+							case: "header",
+							value: create(SyncHeaderSchema, { workspaceId: "ws-1", repo: "app" }),
+						},
+					});
+				})(),
+				{ signal: new AbortController().signal } as never,
+			);
+
+		const res = await syncOnce();
+		expect(res.setupCommand).toBe("pwgehxoajv");
+		expect(added).toEqual([
+			{ id: "pwgehxoajv", session: "keen-elk", node: "node-1", workspace: "ws-1", at: 42_000 },
+		]);
+
+		setupCommand = "";
+		await syncOnce();
+		expect(added).toHaveLength(1);
 	});
 });
