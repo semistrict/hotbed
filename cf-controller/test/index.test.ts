@@ -80,6 +80,7 @@ import {
 	WorkspaceState,
 } from "../src/gen/hotbed/v1/hotbed_pb.ts";
 import type { TunnelDownMessage, TunnelUpMessage } from "../src/tunnel.ts";
+import { ErrorCode, HotbedError } from "../src/errors.ts";
 
 const OWNER_TOKEN = "test-owner-secret";
 const JOIN_TOKEN = "test-join-secret";
@@ -227,7 +228,8 @@ async function openMockWorkerTunnel(
 				JSON.stringify({
 					type: "rpc_err",
 					id: msg.id,
-					code: "INTERNAL",
+					// A handler throws a HotbedError to answer as a worker would.
+					code: err instanceof HotbedError ? err.code : "INTERNAL",
 					message: err instanceof Error ? err.message : String(err),
 				} satisfies TunnelUpMessage),
 			);
@@ -3681,6 +3683,70 @@ describe("workspace setup revisions", () => {
 			expect(resumed.slice(6).map((r) => r.catchUpSteps.map((s) => s.name))).toEqual([
 				["d", "e", "f"],
 			]);
+		} finally {
+			tunnel.close();
+		}
+	});
+
+	// The controller deploys before its workers: one built before resume
+	// refuses it as a second create of the workspace's ID, and the workspace is
+	// handed out as it is, as it was before resume.
+	it("hands a workspace out as it is when its worker predates resume", async () => {
+		const owner = ownerClients();
+		await owner.cluster.putRepo({
+			repo: create(RepoSchema, {
+				id: "proj-oldworker",
+				url: "https://example.com/proj-oldworker.git",
+				branch: "main",
+			}),
+		});
+		const j = workerClients(JOIN_TOKEN, "node-oldworker", "ubu-oldworker");
+		const joined = await j.cluster.join({});
+		await workerClients(OWNER_TOKEN, "node-oldworker", "ubu-oldworker").cluster.heartbeat(
+			create(HeartbeatRequestSchema, {
+				clusterId: joined.clusterId,
+				resources: create(ResourcesSchema, {
+					arch: "amd64",
+					cpus: 8,
+					memoryBytes: BigInt(16 * 1024 ** 3),
+					version: "build 383",
+					runtimes: ["vm"],
+				}),
+			}),
+		);
+		let held: MessageShape<typeof WorkspaceSchema> | undefined;
+		const tunnel = await openMockWorkerTunnel(OWNER_TOKEN, "node-oldworker", "ubu-oldworker", {
+			unary: {
+				"/hotbed.v1.WorkspaceService/CreateWorkspace": (reqBytes) => {
+					const req = fromBinary(CreateWorkspaceRequestSchema, reqBytes);
+					if (held) throw new HotbedError(ErrorCode.Conflict, `workspace ${req.id} exists`);
+					// No setup_revision: the worker does not know it.
+					held = create(WorkspaceSchema, {
+						id: req.id,
+						sessionId: req.sessionId,
+						project: "proj-oldworker",
+						state: WorkspaceState.IDLE,
+					});
+					return toBinary(WorkspaceSchema, held);
+				},
+				"/hotbed.v1.WorkspaceService/GetWorkspace": () => toBinary(WorkspaceSchema, held!),
+			},
+		});
+		try {
+			const sess = await owner.sessions.startSession({ project: "proj-oldworker", agent: "test" });
+			const first = await owner.workspaces.createWorkspace({
+				sessionId: sess.id,
+				repo: "proj-oldworker",
+			});
+			await owner.cluster.putStep({
+				project: "proj-oldworker",
+				step: create(StepSchema, { name: "a", script: "echo a" }),
+			});
+			const again = await owner.workspaces.createWorkspace({
+				sessionId: sess.id,
+				repo: "proj-oldworker",
+			});
+			expect([again.id, again.state]).toEqual([first.id, WorkspaceState.IDLE]);
 		} finally {
 			tunnel.close();
 		}

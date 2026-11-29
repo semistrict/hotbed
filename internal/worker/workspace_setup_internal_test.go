@@ -79,3 +79,28 @@ func TestReconcileLoadedKeepsOrEndsAWorkspacesSetup(t *testing.T) {
 			ws.State, gone.rec.SetupCommand, ws.SetupRevision, ws.Reason)
 	}
 }
+
+// A setup command that ends after its workspace was released, or failed,
+// leaves that workspace as it is: only a workspace preparing for it is
+// readied.
+func TestSetupEndLeavesAReleasedOrFailedWorkspace(t *testing.T) {
+	now := time.Unix(1795300000, 0)
+	e := limited(t, &now)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, st := range []pb.WorkspaceState{released, failedWS} {
+		w := &workspace{rec: &pb.WorkspaceRecord{
+			Workspace:    &pb.Workspace{Id: "ws-gone", Project: "app", State: st, Reason: "gone", SetupRevision: proto.Int64(1)},
+			SetupCommand: "setup-1",
+		}}
+		c := e.newCommand(&pb.CommandRecord{
+			Command:       &pb.Command{Id: "setup-1", WorkspaceId: "ws-gone", Kind: "setup", State: cancelled},
+			SetupRevision: 2,
+		})
+		e.setupEndedLocked(w, c, succeeded)
+		if ws := w.ws(); ws.State != st || ws.Reason != "gone" || ws.GetSetupRevision() != 1 || w.rec.SetupCommand != "" {
+			t.Errorf("%v workspace after its setup ended: %v %q at revision %v, setup command %q; want it as it was, setup command cleared",
+				st, ws.State, ws.Reason, ws.SetupRevision, w.rec.SetupCommand)
+		}
+	}
+}

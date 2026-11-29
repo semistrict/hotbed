@@ -515,6 +515,11 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 			// As getWorkspaceInternal does: an unreachable node's workspace is
 			// handed out as last seen, and the run fails reaching it.
 			if (isUnreachable(werr)) return ws;
+			// The controller deploys before its workers, and a worker built
+			// before resume reads this as a second CreateWorkspace of an ID it
+			// has, which it refuses with CONFLICT: hand the workspace out as
+			// it is, as before resume, until its node runs a build that knows it.
+			if (codeOf(werr) === ErrorCode.Conflict) return ws;
 			throw werr;
 		}
 	}

@@ -203,33 +203,3 @@ func TestResumeRefusesAnotherSessionsWorkspace(t *testing.T) {
 		t.Fatalf("resuming a workspace the node lacks: %v, want NOT_FOUND", err)
 	}
 }
-
-// A workspace released while it runs its setup steps stays released.
-func TestReleaseDuringSetupStaysReleased(t *testing.T) {
-	eng := engine(t, t.TempDir())
-	ctx := t.Context()
-	url := origin(t)
-	if _, err := eng.CreateWorkspace(ctx, &pb.CreateWorkspaceRequest{Id: "ws1", Repo: "app", SessionId: "s1", Agent: "a", Project: setupProject(t, url, 1)}); err != nil {
-		t.Fatal(err)
-	}
-	waitIdle(t, eng, "ws1")
-	stuck := &pb.Step{Name: "stuck", Script: "mkfifo hold && cat hold"} // blocks: the fifo has no writer
-	resume(t, eng, setupProject(t, url, 2, stuck), stuck)
-	eventually(t, "the setup command to run", func() bool {
-		s := setupCommands(eng, "ws1")
-		return len(s) == 1 && s[0].State == pb.CommandState_COMMAND_STATE_RUNNING
-	})
-	if err := eng.ReleaseWorkspace(ctx, "ws1"); err != nil {
-		t.Fatal(err)
-	}
-	ws, err := eng.Workspace("ws1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ws.State != pb.WorkspaceState_WORKSPACE_STATE_RELEASED {
-		t.Fatalf("workspace released during its setup: %v %q, want released", ws.State, ws.Reason)
-	}
-	if s := setupCommands(eng, "ws1"); len(s) != 1 || s[0].State != pb.CommandState_COMMAND_STATE_CANCELLED {
-		t.Fatalf("setup commands after release = %v, want one cancelled", s)
-	}
-}
