@@ -246,6 +246,7 @@ describe("CommandTable runtime column", () => {
         repo: "cladefs",
         kind: "build",
         runtime: "cladefs",
+        description: "Build cladefs daemon",
         argv: "cargo build --release",
         state: CommandState.RUNNING,
         queuedAt: 191_000n,
@@ -256,6 +257,7 @@ describe("CommandTable runtime column", () => {
     expect(liveHtml).toContain(">id<");
     expect(liveHtml).toContain("cmd-live-1");
     expect(liveHtml).toContain("cmd-live-2");
+    expect(liveHtml).toContain("Build cladefs daemon");
     expect(liveHtml).toContain("Filter commands…");
 
     const wsMap = new Map(s.workspaces.map((w) => [w.id, w]));
@@ -266,6 +268,7 @@ describe("CommandTable runtime column", () => {
     expect(filterLive("swift-fox")).toEqual(["cmd-live-1"]);
     expect(filterLive("CPU pressure")).toEqual(["cmd-live-1"]);
     expect(filterLive("cargo build")).toEqual(["cmd-live-2"]);
+    expect(filterLive("Build cladefs daemon")).toEqual(["cmd-live-2"]);
     expect(filterLive("firecracker")).toEqual(["cmd-live-1"]);
     expect(filterLive("queued")).toEqual(["cmd-live-1"]);
 
@@ -276,6 +279,7 @@ describe("CommandTable runtime column", () => {
         workspaceId: "ws-alpha",
         sessionId: "swift-fox",
         repoId: "hotbed",
+        description: "Run hotbed Go tests",
         argv: "go test ./...",
         kind: "test",
         runtime: "vm",
@@ -302,12 +306,14 @@ describe("CommandTable runtime column", () => {
     const histHtml = renderToStaticMarkup(<HistoryTable s={s} rows={history} />);
     expect(histHtml).toContain(">id<");
     expect(histHtml).toContain("cmd-hist-1");
+    expect(histHtml).toContain("Run hotbed Go tests");
     expect(histHtml).toContain("nothing can queue for more than 15m");
     expect(histHtml).toContain("Filter commands…");
 
     const filterHist = (q: string) =>
       filterTableRows(history, q, (c) => finishedCommandSearchValues(s, c, wsMap)).map((c) => c.id);
     expect(filterHist("cmd-hist-1")).toEqual(["cmd-hist-1"]);
+    expect(filterHist("Run hotbed Go tests")).toEqual(["cmd-hist-1"]);
     expect(filterHist("more than 15m")).toEqual(["cmd-hist-1"]);
     expect(filterHist("OOM killed")).toEqual(["cmd-hist-2"]);
     expect(filterHist("ws-beta")).toEqual(["cmd-hist-2"]);

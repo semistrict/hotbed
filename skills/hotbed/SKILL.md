@@ -30,7 +30,7 @@ the rest; a session start lists them, and `hotbed skills get NAME` reads one:
 hotbed session start                             # lists skills and memories (one line each) & binds to T3CODE_THREAD_ID / worktree
 hotbed run -- go vet ./...                       # quick work: placed on a node, syncs your edits there, runs, prints output, exits with its status
                                                  # (125 if still running after 2 min: left running, detached; see run)
-hotbed run --detach --mem 8G -- cargo nextest run  # long work: say what it needs; prints the command's ID and returns
+hotbed run --detach -d "cargo nextest suite" --mem 8G -- cargo nextest run  # long work: describe it & say what it needs; prints its slug ID and returns
 hotbed poll                                      # what happened since the last poll: commands ended, answers, reviews (up to 2 min)
 hotbed output CMD --grep 'FAIL|panicked' -C 3    # read its output, kept whole: never filter a run's output as it runs
 hotbed session end                               # ends session and reminds you to save any lessons learned
@@ -199,7 +199,9 @@ workers keep running meanwhile, and what happened reaches `poll` once the contro
   when it fails. An attached run is admitted ahead of detached work and charged little memory
   (512 MiB, or what it holds): the fast lane.
 - `--detach` is for **long** work and dev servers: it prints the command (with its ID) as an
-  envelope and returns at once. Say what it needs: `--mem 8G` (the memory it holds at its peak,
+  envelope and returns at once. It requires `--description` (`-d`, a short single-line description
+  of what it does, displayed in `ps`, `poll`, and the cockpit and used to generate the command's
+  slug ID such as `cargo-nextest-suite-k4m9x2`; optional on attached runs too). Say what it needs: `--mem 8G` (the memory it holds at its peak,
   reserved for it) and `--expect 20m` (how long it should take); its end sets both beside what it
   took. Without `--mem`, the newest earlier run of the same command line in the project gives it;
   with neither, the run is refused. In a VM its output goes **to a terminal**: tools draw progress
@@ -330,7 +332,7 @@ A command that hangs (a deadlocked test) must not hold you, or the node, for hou
   are exempt; `--keep-idle` keeps one that rightly holds much memory while idle.
 - An attached run waits only `--wait` (2m) before leaving its command running, detached, which
   drops its soft limit: a soft limit pauses a command only while you wait on it. A long build or
-  test suite you expect to take 25 minutes: `--detach --mem 8G --expect 25m`, then
+  test suite you expect to take 25 minutes: `--detach -d "full test suite" --mem 8G --expect 25m`, then
   `hotbed output CMD --wait --timeout 600` or `hotbed poll`; or wait on it attached with
   `--wait 30m`.
 

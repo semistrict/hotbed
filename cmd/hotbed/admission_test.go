@@ -45,7 +45,7 @@ func TestNodeShowsWhyItHoldsWork(t *testing.T) {
 	}
 
 	var cmd pb.Command
-	c.ok(&cmd, "run", "-s", "busy-owl", "-r", "app", "--detach", "--mem", "1G", "--", "sleep", "60")
+	c.ok(&cmd, "run", "-s", "busy-owl", "-r", "app", "--detach", "-d", "test job", "--mem", "1G", "--", "sleep", "60")
 	c.eventually("the command to wait for the CPUs", func() bool {
 		var ls pb.ListCommandsResponse
 		c.ok(&ls, "ps", "-s", "busy-owl")
@@ -160,7 +160,7 @@ func TestStartRunsAHeldCommandNow(t *testing.T) {
 	n.engine.Sample()
 
 	var cmd pb.Command
-	c.ok(&cmd, "run", "-s", "eager-elk", "-r", "app", "--detach", "--mem", "1G", "--", "sh", "-c", "echo started")
+	c.ok(&cmd, "run", "-s", "eager-elk", "-r", "app", "--detach", "-d", "test job", "--mem", "1G", "--", "sh", "-c", "echo started")
 	c.eventually("the command to wait for the CPUs", func() bool {
 		return strings.HasPrefix(c.commandOf("eager-elk", cmd.Id).Reason, "waiting: CPU pressure 75%")
 	})

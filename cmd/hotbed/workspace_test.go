@@ -27,7 +27,7 @@ func TestWorkspaceCommands(t *testing.T) {
 	write(t, filepath.Join(agent, "src/lib.txt"), "edited\n")
 	write(t, filepath.Join(agent, "src/new.txt"), "new\n")
 	c.chdir(agent)
-	c.ok(nil, "run", "-s", S, "-r", "app", "--detach", "--mem", "1G", "--", "true")
+	c.ok(nil, "run", "-s", S, "-r", "app", "--detach", "-d", "test job", "--mem", "1G", "--", "true")
 	ws := &pb.Workspace{}
 	c.ok(ws, "workspace", "show", "-s", S)
 
@@ -85,7 +85,7 @@ func TestWorkspaceCommands(t *testing.T) {
 
 	// logs --tail prints a command's last lines.
 	cmd := &pb.Command{}
-	c.ok(cmd, "run", "-s", S, "-r", "app", "--detach", "--mem", "1G", "--", "sh", "-c", "echo one; echo two; echo three")
+	c.ok(cmd, "run", "-s", S, "-r", "app", "--detach", "-d", "test job", "--mem", "1G", "--", "sh", "-c", "echo one; echo two; echo three")
 	c.eventually("the command to end", func() bool { return c.ended(S, cmd.Id) })
 	if code, out, errOut := c.hotbed("logs", "-s", S, "--tail", "2", cmd.Id); code != 0 || out != "two\nthree\n" {
 		t.Errorf("logs --tail 2: exit %d, stdout %q, stderr %q", code, out, errOut)
@@ -93,7 +93,7 @@ func TestWorkspaceCommands(t *testing.T) {
 	// Lines past the response's 1 MiB are left out, and stderr says so. Two
 	// lines of 600 KiB fit only the last; binary output arrives as UTF-8.
 	big := &pb.Command{}
-	c.ok(big, "run", "-s", S, "-r", "app", "--detach", "--mem", "1G", "--", "sh", "-c",
+	c.ok(big, "run", "-s", S, "-r", "app", "--detach", "-d", "test job", "--mem", "1G", "--", "sh", "-c",
 		`printf 'first\n'; head -c 614400 /dev/zero | tr '\0' a; echo; head -c 614400 /dev/zero | tr '\0' b; printf '\377\n'`)
 	c.eventually("the big command to end", func() bool { return c.ended(S, big.Id) })
 	code, out, errOut := c.hotbed("logs", "-s", S, "--tail", "3", big.Id)
@@ -174,8 +174,8 @@ func TestWorkspaceAndCommandProjectFiltering(t *testing.T) {
 
 	cmdA := &pb.Command{}
 	cmdB := &pb.Command{}
-	c.ok(cmdA, "run", "-s", "alpha-fox", "-r", "app", "--detach", "--mem", "1G", "--", "sh", "-c", "sleep 30")
-	c.ok(cmdB, "run", "-s", "beta-owl", "-r", "app", "--detach", "--mem", "1G", "--", "sh", "-c", "sleep 30")
+	c.ok(cmdA, "run", "-s", "alpha-fox", "-r", "app", "--detach", "-d", "test job", "--mem", "1G", "--", "sh", "-c", "sleep 30")
+	c.ok(cmdB, "run", "-s", "beta-owl", "-r", "app", "--detach", "-d", "test job", "--mem", "1G", "--", "sh", "-c", "sleep 30")
 	t.Cleanup(func() {
 		c.hotbed("stop", "-s", "alpha-fox", cmdA.Id)
 		c.hotbed("stop", "-s", "beta-owl", cmdB.Id)

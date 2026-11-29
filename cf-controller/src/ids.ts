@@ -18,21 +18,74 @@ const BASE32_ALPHA = "abcdefghijklmnopqrstuvwxyz234567";
 
 /** Eight random lowercase base32 characters (matching Go's newID()). */
 export function newId(): string {
-	const b = new Uint8Array(5);
+	return randomBase32(8);
+}
+
+function randomBase32(chars: number): string {
+	const byteLen = Math.ceil((chars * 5) / 8);
+	const b = new Uint8Array(byteLen);
 	crypto.getRandomValues(b);
-	// 5 bytes = 40 bits = 8 base32 chars
 	let bits = 0;
 	let bitCount = 0;
 	let out = "";
-	for (let i = 0; i < b.length; i++) {
+	for (let i = 0; i < b.length && out.length < chars; i++) {
 		bits = (bits << 8) | b[i];
 		bitCount += 8;
-		while (bitCount >= 5) {
+		while (bitCount >= 5 && out.length < chars) {
 			bitCount -= 5;
 			out += BASE32_ALPHA[(bits >>> bitCount) & 31];
 		}
 	}
 	return out;
+}
+
+export const MAX_COMMAND_DESCRIPTION_LEN = 120;
+const MAX_COMMAND_SLUG_LEN = 40;
+const COMMAND_SLUG_MIN_WORD_CUT = 16;
+const COMMAND_SLUG_SUFFIX_LEN = 6;
+
+/**
+ * Convert a command description into a lowercase ASCII hyphenated slug
+ * suitable as a command ID prefix (matching Go's worker.CommandSlug).
+ */
+export function commandSlug(desc: string): string {
+	let out = "";
+	let prevDash = true;
+	for (const ch of desc) {
+		const code = ch.charCodeAt(0);
+		if (code >= 65 && code <= 90) {
+			out += String.fromCharCode(code + 32);
+			prevDash = false;
+		} else if ((code >= 97 && code <= 122) || (code >= 48 && code <= 57)) {
+			out += ch;
+			prevDash = false;
+		} else if (!prevDash) {
+			out += "-";
+			prevDash = true;
+		}
+	}
+	let slug = out.replace(/^-+|-+$/g, "");
+	if (slug.length > MAX_COMMAND_SLUG_LEN) {
+		let cut = slug.slice(0, MAX_COMMAND_SLUG_LEN);
+		const idx = cut.lastIndexOf("-");
+		if (idx >= COMMAND_SLUG_MIN_WORD_CUT) {
+			cut = cut.slice(0, idx);
+		}
+		slug = cut.replace(/-+$/g, "");
+	}
+	return slug;
+}
+
+/**
+ * Generate a unique command ID. When desc produces a non-empty slug, returns
+ * "<slug>-<6 random base32 chars>"; otherwise falls back to newId().
+ */
+export function newCommandId(desc?: string): string {
+	const slug = desc ? commandSlug(desc) : "";
+	if (slug) {
+		return `${slug}-${randomBase32(COMMAND_SLUG_SUFFIX_LEN)}`;
+	}
+	return newId();
 }
 
 /** A step script's content hash: the first 12 hex digits of its SHA-256. */

@@ -10454,7 +10454,10 @@ type Command struct {
 	TtyInput bool `protobuf:"varint,36,opt,name=tty_input,json=ttyInput,proto3" json:"tty_input,omitempty"`
 	// Why this command was placed on its node, including what it asked for and
 	// every candidate node weighed.
-	Placement     *PlacementDecision `protobuf:"bytes,37,opt,name=placement,proto3" json:"placement,omitempty"`
+	Placement *PlacementDecision `protobuf:"bytes,37,opt,name=placement,proto3" json:"placement,omitempty"`
+	// Short text description of what this command does (required for detached /
+	// long-running commands; also used to generate a readable command ID slug).
+	Description   string `protobuf:"bytes,38,opt,name=description,proto3" json:"description,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -10741,6 +10744,13 @@ func (x *Command) GetPlacement() *PlacementDecision {
 	return nil
 }
 
+func (x *Command) GetDescription() string {
+	if x != nil {
+		return x.Description
+	}
+	return ""
+}
+
 // A command that ended, as history keeps it.
 type FinishedCommand struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -10786,7 +10796,9 @@ type FinishedCommand struct {
 	Estimate *CommandEstimate `protobuf:"bytes,27,opt,name=estimate,proto3" json:"estimate,omitempty"`
 	// Why this command was placed on its node, including what it asked for and
 	// every candidate node weighed.
-	Placement     *PlacementDecision `protobuf:"bytes,28,opt,name=placement,proto3" json:"placement,omitempty"`
+	Placement *PlacementDecision `protobuf:"bytes,28,opt,name=placement,proto3" json:"placement,omitempty"`
+	// Short text description of what this command did.
+	Description   string `protobuf:"bytes,29,opt,name=description,proto3" json:"description,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -11017,6 +11029,13 @@ func (x *FinishedCommand) GetPlacement() *PlacementDecision {
 	return nil
 }
 
+func (x *FinishedCommand) GetDescription() string {
+	if x != nil {
+		return x.Description
+	}
+	return ""
+}
+
 type RunCommandRequest struct {
 	state       protoimpl.MessageState `protogen:"open.v1"`
 	WorkspaceId string                 `protobuf:"bytes,1,opt,name=workspace_id,json=workspaceId,proto3" json:"workspace_id,omitempty"`
@@ -11057,7 +11076,10 @@ type RunCommandRequest struct {
 	Placement *PlacementDecision `protobuf:"bytes,15,opt,name=placement,proto3" json:"placement,omitempty"`
 	// Opt this command out of triggering an auto-capture of its workspace as the
 	// project's shared base.
-	NoCapture     bool `protobuf:"varint,16,opt,name=no_capture,json=noCapture,proto3" json:"no_capture,omitempty"`
+	NoCapture bool `protobuf:"varint,16,opt,name=no_capture,json=noCapture,proto3" json:"no_capture,omitempty"`
+	// Short text description of what this command does (required for detached /
+	// long-running commands; also used to generate a readable command ID slug).
+	Description   string `protobuf:"bytes,17,opt,name=description,proto3" json:"description,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -11202,6 +11224,13 @@ func (x *RunCommandRequest) GetNoCapture() bool {
 		return x.NoCapture
 	}
 	return false
+}
+
+func (x *RunCommandRequest) GetDescription() string {
+	if x != nil {
+		return x.Description
+	}
+	return ""
 }
 
 // What a long command is expected to need.
@@ -15940,6 +15969,7 @@ type CommandUpdate struct {
 	WorkspaceId   string                 `protobuf:"bytes,4,opt,name=workspace_id,json=workspaceId,proto3" json:"workspace_id,omitempty"`
 	State         CommandState           `protobuf:"varint,5,opt,name=state,proto3,enum=hotbed.v1.CommandState" json:"state,omitempty"`
 	ExitCode      *int32                 `protobuf:"varint,6,opt,name=exit_code,json=exitCode,proto3,oneof" json:"exit_code,omitempty"`
+	Description   string                 `protobuf:"bytes,7,opt,name=description,proto3" json:"description,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -16014,6 +16044,13 @@ func (x *CommandUpdate) GetExitCode() int32 {
 		return *x.ExitCode
 	}
 	return 0
+}
+
+func (x *CommandUpdate) GetDescription() string {
+	if x != nil {
+		return x.Description
+	}
+	return ""
 }
 
 // A workspace of the session is ready, or failed.
@@ -42171,7 +42208,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\fCommandEvent\x12\x0e\n" +
 	"\x02at\x18\x01 \x01(\x03R\x02at\x12\x12\n" +
 	"\x04what\x18\x02 \x01(\tR\x04what\x12\x16\n" +
-	"\x06detail\x18\x03 \x01(\tR\x06detail\"\x85\n" +
+	"\x06detail\x18\x03 \x01(\tR\x06detail\"\xa7\n" +
 	"\n" +
 	"\aCommand\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12!\n" +
@@ -42214,12 +42251,13 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x03tty\x18\" \x01(\bR\x03tty\x126\n" +
 	"\bestimate\x18# \x01(\v2\x1a.hotbed.v1.CommandEstimateR\bestimate\x12\x1b\n" +
 	"\ttty_input\x18$ \x01(\bR\bttyInput\x12:\n" +
-	"\tplacement\x18% \x01(\v2\x1c.hotbed.v1.PlacementDecisionR\tplacementB\r\n" +
+	"\tplacement\x18% \x01(\v2\x1c.hotbed.v1.PlacementDecisionR\tplacement\x12 \n" +
+	"\vdescription\x18& \x01(\tR\vdescriptionB\r\n" +
 	"\v_started_atB\v\n" +
 	"\t_ended_atB\f\n" +
 	"\n" +
 	"_exit_codeB\x0f\n" +
-	"\r_cold_secondsJ\x04\b\x18\x10\x19R\tnode_addr\"\xc1\a\n" +
+	"\r_cold_secondsJ\x04\b\x18\x10\x19R\tnode_addr\"\xe3\a\n" +
 	"\x0fFinishedCommand\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x17\n" +
 	"\arepo_id\x18\x02 \x01(\tR\x06repoId\x12\x17\n" +
@@ -42251,13 +42289,14 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\aruntime\x18\x19 \x01(\tR\aruntime\x12\x18\n" +
 	"\asamples\x18\x1a \x01(\x05R\asamples\x126\n" +
 	"\bestimate\x18\x1b \x01(\v2\x1a.hotbed.v1.CommandEstimateR\bestimate\x12:\n" +
-	"\tplacement\x18\x1c \x01(\v2\x1c.hotbed.v1.PlacementDecisionR\tplacementB\f\n" +
+	"\tplacement\x18\x1c \x01(\v2\x1c.hotbed.v1.PlacementDecisionR\tplacement\x12 \n" +
+	"\vdescription\x18\x1d \x01(\tR\vdescriptionB\f\n" +
 	"\n" +
 	"_exit_codeB\x0f\n" +
 	"\r_cold_secondsB\n" +
 	"\n" +
 	"\b_rebuiltB\x05\n" +
-	"\x03_of\"\xbe\x04\n" +
+	"\x03_of\"\xf6\x04\n" +
 	"\x11RunCommandRequest\x12!\n" +
 	"\fworkspace_id\x18\x01 \x01(\tR\vworkspaceId\x12\x1c\n" +
 	"\x04args\x18\x02 \x03(\tB\b\x82\xb5\x18\x04\x18\x01x\x01R\x04args\x12\x10\n" +
@@ -42279,7 +42318,9 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\n" +
 	"no_capture\x18\x10 \x01(\bB\x10\x82\xb5\x18\f\n" +
 	"\n" +
-	"no-captureR\tnoCapture\"f\n" +
+	"no-captureR\tnoCapture\x126\n" +
+	"\vdescription\x18\x11 \x01(\tB\x14\x82\xb5\x18\x10\n" +
+	"\vdescription\x12\x01dR\vdescription\"f\n" +
 	"\x0fCommandEstimate\x12!\n" +
 	"\fmemory_bytes\x18\x01 \x01(\x03R\vmemoryBytes\x12\x18\n" +
 	"\aseconds\x18\x02 \x01(\x03R\aseconds\x12\x16\n" +
@@ -42759,7 +42800,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x06review\x18\a \x01(\v2\x17.hotbed.v1.ReviewUpdateH\x00R\x06review\x121\n" +
 	"\x06memory\x18\t \x01(\v2\x17.hotbed.v1.MemoryUpdateH\x00R\x06memory\x12\x16\n" +
 	"\x06detail\x18\b \x01(\tR\x06detailB\a\n" +
-	"\x05event\"\xac\x03\n" +
+	"\x05event\"\xce\x03\n" +
 	"\rCommandUpdate\x121\n" +
 	"\x04what\x18\x01 \x01(\x0e2\x1d.hotbed.v1.CommandUpdate.WhatR\x04what\x12\x1d\n" +
 	"\n" +
@@ -42767,7 +42808,8 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x04argv\x18\x03 \x01(\tR\x04argv\x12!\n" +
 	"\fworkspace_id\x18\x04 \x01(\tR\vworkspaceId\x12-\n" +
 	"\x05state\x18\x05 \x01(\x0e2\x17.hotbed.v1.CommandStateR\x05state\x12 \n" +
-	"\texit_code\x18\x06 \x01(\x05H\x00R\bexitCode\x88\x01\x01\"\xb2\x01\n" +
+	"\texit_code\x18\x06 \x01(\x05H\x00R\bexitCode\x88\x01\x01\x12 \n" +
+	"\vdescription\x18\a \x01(\tR\vdescription\"\xb2\x01\n" +
 	"\x04What\x12\x14\n" +
 	"\x10WHAT_UNSPECIFIED\x10\x00\x12\x11\n" +
 	"\rWHAT_ADMITTED\x10\x01\x12\x0f\n" +
@@ -45629,7 +45671,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x04node\x12AInspect or retire individual cluster worker nodes (show, retire).\x82\xb5\x18Y\n" +
 	"\x06config\x12OCentrally managed cluster and per-node worker/VM configuration (show, set, rm).\x82\xb5\x18w\n" +
 	"\x06system\x12mExplicit host system runtime operations such as upgrading cladefsd, firecracker, and guest kernels (upgrade).\x82\xb5\x18o\n" +
-	"\afreshen\x12dInspect active and historical base freshens, phase/step timings, and latency bottlenecks (ls, show).2\xa1\t\n" +
+	"\afreshen\x12dInspect active and historical base freshens, phase/step timings, and latency bottlenecks (ls, show).2\xe9\t\n" +
 	"\x0eSessionService\x12B\n" +
 	"\fStartSession\x12\x1e.hotbed.v1.StartSessionRequest\x1a\x12.hotbed.v1.Session\x12N\n" +
 	"\n" +
@@ -45638,13 +45680,13 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x0eSearchSessions\x12 .hotbed.v1.SearchSessionsRequest\x1a!.hotbed.v1.SearchSessionsResponse\"\x03\x90\x02\x02\x12>\n" +
 	"\n" +
 	"EndSession\x12\x1c.hotbed.v1.EndSessionRequest\x1a\x12.hotbed.v1.Session\x12O\n" +
-	"\fWatchSession\x12\x1e.hotbed.v1.WatchSessionRequest\x1a\x18.hotbed.v1.SessionEvents\"\x03\x90\x02\x020\x01\x12\xb7\x05\n" +
-	"\x04Poll\x12\x16.hotbed.v1.PollRequest\x1a\x18.hotbed.v1.SessionEvents\"\xfc\x04\x82\xb5\x18\xf4\x04\n" +
-	"\x04poll\x18\x01B\x0eSavePollCursorH\x01P\x01b\xd5\x04{{range .events}}{{template \"event\" .}}\n" +
+	"\fWatchSession\x12\x1e.hotbed.v1.WatchSessionRequest\x1a\x18.hotbed.v1.SessionEvents\"\x03\x90\x02\x020\x01\x12\xff\x05\n" +
+	"\x04Poll\x12\x16.hotbed.v1.PollRequest\x1a\x18.hotbed.v1.SessionEvents\"\xc4\x05\x82\xb5\x18\xbc\x05\n" +
+	"\x04poll\x18\x01B\x0eSavePollCursorH\x01P\x01b\x9d\x05{{range .events}}{{template \"event\" .}}\n" +
 	"{{else}}{{if not .ended}}nothing yet ({{.live}} live)\n" +
 	"{{end}}{{end}}{{if .ended}}session ended: {{.endReason}}\n" +
 	"{{end}}{{with .reminder}}{{.}}\n" +
-	"{{end}}{{define \"event\"}}{{time .at}}  {{with .command}}{{.commandId}}  {{pad 14 (what .what)}}  {{short 60 .argv}}{{end}}{{with .workspace}}{{.workspaceId}}  workspace {{what .what}}{{end}}{{with .question}}question #{{.question.id}}  {{what .what}}{{end}}{{with .review}}review #{{.reviewId}}  {{what .what}}{{end}}{{with .memory}}memory #{{.memory.id}}  {{what .what}}{{end}}{{with .detail}}  {{.}}{{end}}{{end}}\x90\x02\x022\xa9\x19\n" +
+	"{{end}}{{define \"event\"}}{{time .at}}  {{with .command}}{{.commandId}}  {{pad 14 (what .what)}}  {{if .description}}{{.description}} · {{short 40 .argv}}{{else}}{{short 60 .argv}}{{end}}{{end}}{{with .workspace}}{{.workspaceId}}  workspace {{what .what}}{{end}}{{with .question}}question #{{.question.id}}  {{what .what}}{{end}}{{with .review}}review #{{.reviewId}}  {{what .what}}{{end}}{{with .memory}}memory #{{.memory.id}}  {{what .what}}{{end}}{{with .detail}}  {{.}}{{end}}{{end}}\x90\x02\x022\xf1\x19\n" +
 	"\x10WorkspaceService\x12J\n" +
 	"\x0fCreateWorkspace\x12!.hotbed.v1.CreateWorkspaceRequest\x1a\x14.hotbed.v1.Workspace\x12I\n" +
 	"\fGetWorkspace\x12\x1e.hotbed.v1.GetWorkspaceRequest\x1a\x14.hotbed.v1.Workspace\"\x03\x90\x02\x02\x12O\n" +
@@ -45659,9 +45701,9 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"RunCommand\x12\x1c.hotbed.v1.RunCommandRequest\x1a\x12.hotbed.v1.Command\x12F\n" +
 	"\tOpenShell\x12\x1b.hotbed.v1.OpenShellRequest\x1a\x1c.hotbed.v1.OpenShellResponse\x12C\n" +
 	"\n" +
-	"GetCommand\x12\x1c.hotbed.v1.GetCommandRequest\x1a\x12.hotbed.v1.Command\"\x03\x90\x02\x02\x12\xa4\x02\n" +
-	"\fListCommands\x12\x1e.hotbed.v1.ListCommandsRequest\x1a\x1f.hotbed.v1.ListCommandsResponse\"\xd2\x01\x82\xb5\x18\xca\x01\n" +
-	"\x02ps\x18\x01P\x01b\xbf\x01{{range .commands}}{{pad 12 .id}}  {{pad 10 (state .state)}}  {{pad 16 .sessionId}}  {{short 60 .argv}}\n" +
+	"GetCommand\x12\x1c.hotbed.v1.GetCommandRequest\x1a\x12.hotbed.v1.Command\"\x03\x90\x02\x02\x12\xec\x02\n" +
+	"\fListCommands\x12\x1e.hotbed.v1.ListCommandsRequest\x1a\x1f.hotbed.v1.ListCommandsResponse\"\x9a\x02\x82\xb5\x18\x92\x02\n" +
+	"\x02ps\x18\x01P\x01b\x87\x02{{range .commands}}{{pad 12 .id}}  {{pad 10 (state .state)}}  {{pad 16 .sessionId}}  {{if .description}}{{.description}} · {{short 40 .argv}}{{else}}{{short 60 .argv}}{{end}}\n" +
 	"{{end}}{{if .more}}(+{{.more}} older ended, not shown: --limit 0 for every one)\n" +
 	"{{end}}\x90\x02\x02\x12@\n" +
 	"\vStopCommand\x12\x1d.hotbed.v1.StopCommandRequest\x1a\x12.hotbed.v1.Command\x12B\n" +

@@ -22,6 +22,7 @@ export interface SessionCommand {
   id: string;
   state: CommandState;
   kind: string;
+  description: string;
   argv: string;
   args?: string[];
   repoId: string;
@@ -54,6 +55,7 @@ export function sessionCommands(s: Snapshot, sessionId: string): SessionCommand[
     id: f.id,
     state: f.state,
     kind: f.kind,
+    description: f.description,
     argv: f.argv,
     repoId: f.repoId,
     nodeId: f.nodeId,
@@ -87,6 +89,7 @@ function fromCommand(c: Command, now: number): SessionCommand {
     id: c.id,
     state: c.state,
     kind: c.kind,
+    description: c.description,
     argv: c.argv,
     args: c.args,
     repoId: c.repo,

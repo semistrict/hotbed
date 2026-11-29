@@ -102,11 +102,15 @@ func (e *Engine) Exec(_ context.Context, req *pb.RunCommandRequest) (*pb.Command
 		}
 		dir += "/" + req.Repo
 	}
+	desc, err := ValidateDescription(req.Description)
+	if err != nil {
+		return nil, err
+	}
 	// The controller names the commands it forwards; a client calling this
 	// worker directly leaves that to the worker.
 	id := req.Id
 	if id == "" {
-		id = newID()
+		id = NewCommandID(desc)
 	}
 	if _, dup := e.commands[id]; dup {
 		return nil, api.Errorf(api.CodeConflict, "command ID %q is taken", id)
@@ -150,7 +154,8 @@ func (e *Engine) Exec(_ context.Context, req *pb.RunCommandRequest) (*pb.Command
 		Command: &pb.Command{
 			Id: id, WorkspaceId: req.WorkspaceId, NodeId: e.cfg.NodeID,
 			Argv: shell.Join(req.Args), Args: req.Args, Kind: kind,
-			State: queued, QueuedAt: now, Limits: limits, Attached: req.Attached,
+			Description: desc,
+			State:       queued, QueuedAt: now, Limits: limits, Attached: req.Attached,
 			SessionId: w.ws().SessionId, Bench: req.Bench, Repo: req.Repo,
 			VmCpus: req.VmCpus, VmMemoryBytes: req.VmMemoryBytes,
 			Tty: tty, TtyInput: ttyInput, Estimate: estimate,
@@ -2309,6 +2314,7 @@ func (e *Engine) endBy(c *command, state pb.CommandState, code *int32, why strin
 		ColdSeconds: cmd.ColdSeconds, PeakMemoryBytes: c.rec.PeakMemoryBytes, Parks: c.rec.Parks,
 		SessionId: cmd.SessionId, Reason: why, Bench: cmd.Bench, Runtime: e.commandRuntime(c),
 		Samples: cmd.Samples, Estimate: clone(cmd.Estimate), Placement: clone(cmd.Placement),
+		Description: cmd.Description,
 	}
 	if len(cmd.Interventions) > 0 {
 		f.Interventions = make([]*pb.CommandIntervention, len(cmd.Interventions))

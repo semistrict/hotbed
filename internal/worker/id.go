@@ -1,9 +1,28 @@
 package worker
 
 import (
+	"crypto/rand"
+	"encoding/base32"
 	"regexp"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/semistrict/hotbed/internal/api"
+)
+
+const (
+	// MaxCommandDescriptionLen is the maximum rune length of a command's short
+	// text description.
+	MaxCommandDescriptionLen = 120
+	// MaxCommandSlugLen is the maximum length of the slug prefix derived from a
+	// command's description before the random suffix.
+	MaxCommandSlugLen = 40
+	// commandSlugMinWordCut is the earliest position where a slug longer than
+	// MaxCommandSlugLen will prefer cutting at a hyphen word boundary.
+	commandSlugMinWordCut = 16
+	// commandSlugSuffixLen is the number of random lowercase base32 characters
+	// appended to a slugified command ID (30 bits of entropy).
+	commandSlugSuffixLen = 6
 )
 
 // validIDRe permits safe single-component identifiers for workspaces and
@@ -17,4 +36,74 @@ func validateID(id string) error {
 		return api.Errorf(api.CodeInvalidArgs, "invalid ID %q: must start with an ASCII letter or digit and contain only letters, digits, '-' or '_'", id)
 	}
 	return nil
+}
+
+// ValidateDescription trims and validates a command's optional short text
+// description. Empty (or whitespace-only) input returns ("", nil); callers that
+// require a description (such as detached/long-running commands) reject empty
+// strings themselves.
+func ValidateDescription(raw string) (string, error) {
+	desc := strings.TrimSpace(raw)
+	if desc == "" {
+		return "", nil
+	}
+	if strings.ContainsAny(desc, "\r\n") {
+		return "", api.Errorf(api.CodeInvalidArgs, "--description must be a single line")
+	}
+	if n := utf8.RuneCountInString(desc); n > MaxCommandDescriptionLen {
+		return "", api.Errorf(api.CodeInvalidArgs, "--description is %d characters (max %d): keep it short", n, MaxCommandDescriptionLen)
+	}
+	if CommandSlug(desc) == "" {
+		return "", api.Errorf(api.CodeInvalidArgs, "--description %q has no letters or digits to build a command ID slug from", desc)
+	}
+	return desc, nil
+}
+
+// CommandSlug converts a command description into a lowercase ASCII hyphenated
+// slug suitable for use as a command ID prefix (at most MaxCommandSlugLen chars).
+func CommandSlug(desc string) string {
+	var b strings.Builder
+	b.Grow(len(desc))
+	prevDash := true
+	for _, r := range desc {
+		switch {
+		case r >= 'A' && r <= 'Z':
+			b.WriteByte(byte(r + ('a' - 'A')))
+			prevDash = false
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'):
+			b.WriteByte(byte(r))
+			prevDash = false
+		default:
+			if !prevDash {
+				b.WriteByte('-')
+				prevDash = true
+			}
+		}
+	}
+	slug := strings.Trim(b.String(), "-")
+	if len(slug) > MaxCommandSlugLen {
+		cut := slug[:MaxCommandSlugLen]
+		if idx := strings.LastIndexByte(cut, '-'); idx >= commandSlugMinWordCut {
+			cut = cut[:idx]
+		}
+		slug = strings.TrimRight(cut, "-")
+	}
+	return slug
+}
+
+func randomBase32(n int) string {
+	// 5 bits per base32 char; allocate enough bytes for n chars.
+	b := make([]byte, (n*5+7)/8)
+	_, _ = rand.Read(b)
+	return strings.ToLower(base32.StdEncoding.EncodeToString(b))[:n]
+}
+
+// NewCommandID generates a unique command ID. When desc produces a non-empty
+// slug, the ID is "<slug>-<6 random base32 chars>"; otherwise it falls back to
+// 10 random lowercase base32 characters.
+func NewCommandID(desc string) string {
+	if slug := CommandSlug(desc); slug != "" {
+		return slug + "-" + randomBase32(commandSlugSuffixLen)
+	}
+	return newID()
 }

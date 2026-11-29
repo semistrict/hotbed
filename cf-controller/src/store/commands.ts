@@ -141,12 +141,13 @@ export class CommandStore {
 	): { items: FinishedCommand[]; total: number } {
 		const where = `WHERE (? = '' OR p.name = ?)
 			   AND (? = '' OR h.session_id = ?)
-			   AND (? = '' OR instr(json_extract(h.doc, '$.argv'), ?) > 0)`;
+			   AND (? = '' OR instr(COALESCE(json_extract(h.doc, '$.argv'), ''), ?) > 0 OR instr(COALESCE(json_extract(h.doc, '$.description'), ''), ?) > 0)`;
 		const args = [
 			filter.project,
 			filter.project,
 			filter.session,
 			filter.session,
+			filter.match,
 			filter.match,
 			filter.match,
 		];

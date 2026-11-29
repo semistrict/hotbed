@@ -106,6 +106,7 @@ function CommandView({
 
   const now = Number(s.now);
   const argv = live?.argv ?? done?.argv ?? "";
+  const description = live?.description || done?.description || "";
   const state = live?.state ?? done?.state ?? CommandState.SUCCEEDED;
   const workspaceId = live?.workspaceId ?? done?.workspaceId ?? "";
   const sessionId = live?.sessionId ?? done?.sessionId ?? "";
@@ -235,6 +236,7 @@ function CommandView({
           )}
         </div>
         {live && activeAct && <ByHandForm key={`${id}-${activeAct}`} command={live} act={activeAct} onDone={() => setAct(null)} />}
+        {description && <h1 className="mt-2 font-sans text-lg font-semibold text-foreground">{description}</h1>}
         <CommandBlock key={id} argv={argv} args={live?.args} />
         <p className="mt-2 text-[13px] text-muted-foreground">
           {sessionId && (

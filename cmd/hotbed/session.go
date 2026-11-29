@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"crypto/rand"
-	"encoding/base32"
 	"errors"
 	"fmt"
 	"io"
@@ -235,6 +233,7 @@ type sessionCommandStatus struct {
 	ID          string `json:"id"`
 	WorkspaceID string `json:"workspaceId"`
 	Node        string `json:"node,omitempty"`
+	Description string `json:"description,omitempty"`
 	Argv        string `json:"argv"`
 	Kind        string `json:"kind,omitempty"`
 	State       string `json:"state"`
@@ -365,6 +364,7 @@ func (c *sessionStatusCmd) Exec(ctx context.Context, d deps) (any, error) {
 			ID:          cmd.Id,
 			WorkspaceID: cmd.WorkspaceId,
 			Node:        res.NodeHosts[cmd.NodeId],
+			Description: cmd.Description,
 			Argv:        cmd.Argv,
 			Kind:        cmd.Kind,
 			State:       enumWord(cmd.State),
@@ -803,8 +803,9 @@ type commandFlags struct {
 	SoftLimit string   `help:"Pause the command (freeze it, its memory to swap) once it has run this long without ending, such as 10m: counted from its start and again each time you wait on it (attached run, hotbed logs -f), which resumes it. 0 for none (default: 10m attached, none detached, scheduled or --bench)."`
 	HardLimit string   `help:"Stop the command this long after it started, paused or not, such as 2h; 0 for none, unless it has a soft limit (default: 2h attached or with a soft limit, else none)."`
 	KeepIdle  bool     `help:"Keep the command running while it holds over a quarter of the node's memory for work and keeps under half a core busy, which otherwise stops it as idle after 5 minutes: for one that rightly holds much memory while idle."`
-	VMCPUs    int      `name:"vm-cpus" help:"vCPUs its VM's guest sees (default: the node's). It sizes the VM only: admission goes by what commands are measured to use. vm runtime only."`
-	VMMem     string   `name:"vm-mem" default:"0" help:"Memory its VM's guest sees, such as 16G (default: the node's). It sizes the VM only, as --vm-cpus does. vm runtime only."`
+	VMCPUs      int      `name:"vm-cpus" help:"vCPUs its VM's guest sees (default: the node's). It sizes the VM only: admission goes by what commands are measured to use. vm runtime only."`
+	VMMem       string   `name:"vm-mem" default:"0" help:"Memory its VM's guest sees, such as 16G (default: the node's). It sizes the VM only, as --vm-cpus does. vm runtime only."`
+	Description string   `name:"description" short:"d" help:"Short text description of what this command does (required for --detach / long-running commands; displayed in ps/poll/cockpit and used to generate the command's ID slug)."`
 }
 
 // The time limits of an attached hotbed run, unless it says otherwise: the
@@ -886,6 +887,14 @@ func (f commandFlags) request(args []string, example string, attached bool) (*pb
 	if err := worker.ValidateEnv(f.Env); err != nil {
 		return nil, err
 	}
+	desc, err := worker.ValidateDescription(f.Description)
+	if err != nil {
+		return nil, err
+	}
+	if !attached && desc == "" {
+		return nil, api.Errorf(api.CodeInvalidArgs, "a detached (long-running) command needs --description (-d): a short text description of what it does").
+			WithSuggestion(`pass -d "short description" (e.g. -d "run integration tests" or -d "vite dev server")`)
+	}
 	low, err := parseSize(f.MemLow)
 	if err != nil {
 		return nil, err
@@ -933,7 +942,8 @@ func (f commandFlags) request(args []string, example string, attached bool) (*pb
 	}
 	return &pb.RunCommandRequest{
 		Args: args, Env: f.Env, Kind: f.Kind, Bench: f.Bench,
-		VmCpus: int32(f.VMCPUs), VmMemoryBytes: vmMem,
+		Description: desc,
+		VmCpus:      int32(f.VMCPUs), VmMemoryBytes: vmMem,
 		Limits: &pb.CommandLimits{
 			CpuWeight: int32(f.CPUWeight), MemoryLowBytes: low, MemoryHighBytes: high,
 			SoftLimitSeconds: int64(soft / time.Second), HardLimitSeconds: int64(hard / time.Second),
@@ -1158,7 +1168,11 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 	if ws.Throwaway {
 		where = "throwaway workspace " + ws.Id
 	}
-	fmt.Fprintf(d.stderr, "hotbed: %s running in %s on %s (hotbed stop -s %s %s)\n", cmd.Id, where, ws.Node, session, cmd.Id)
+	if cmd.Description != "" {
+		fmt.Fprintf(d.stderr, "hotbed: %s (%s) running in %s on %s (hotbed stop -s %s %s)\n", cmd.Id, cmd.Description, where, ws.Node, session, cmd.Id)
+	} else {
+		fmt.Fprintf(d.stderr, "hotbed: %s running in %s on %s (hotbed stop -s %s %s)\n", cmd.Id, where, ws.Node, session, cmd.Id)
+	}
 	out := &outputBudget{w: d.stdout, stderr: d.stderr, cmdID: cmd.Id, limit: maxOutput}
 	code, detached, err := attachFor(ctx, w, cmd.Id, session, wait, out, d.stderr)
 	if out.held > 0 && (err == nil || detached) {
@@ -1198,15 +1212,6 @@ func (c *runCmd) start(ctx context.Context, d deps, w workerClients, ws *pb.Work
 	return runCommandWithRetry(ctx, d, w, req)
 }
 
-// newClientCommandID generates a command ID matching the worker's format
-// (10 lowercase base32 characters) so RunCommand can safely retry across a
-// wedged HTTP/2 connection without starting a duplicate command.
-func newClientCommandID() string {
-	b := make([]byte, 10)
-	_, _ = rand.Read(b)
-	return strings.ToLower(base32.StdEncoding.EncodeToString(b))[:10]
-}
-
 // runCommandWithRetry calls RunCommand with a client-generated ID and recovers
 // from transient transport failures (such as http2: timeout awaiting response
 // headers on an idle connection after waitReady/syncTo) by recycling the HTTP
@@ -1214,7 +1219,7 @@ func newClientCommandID() string {
 // before retrying RunCommand with the same ID.
 func runCommandWithRetry(ctx context.Context, d deps, w workerClients, req *pb.RunCommandRequest) (*pb.Command, error) {
 	if req.Id == "" {
-		req.Id = newClientCommandID()
+		req.Id = worker.NewCommandID(req.Description)
 	}
 	var since time.Time
 	var noticed bool

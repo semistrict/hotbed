@@ -119,6 +119,7 @@ function commandUpdateEvent(what: CommandUpdate_What, c: Command, detail: string
 				what,
 				commandId: c.id,
 				argv: c.argv,
+				description: c.description,
 				workspaceId: c.workspaceId,
 				state: c.state,
 				exitCode: c.exitCode,

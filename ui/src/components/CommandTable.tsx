@@ -63,6 +63,7 @@ export function liveCommandSearchValues(
   return [
     c.id,
     commandStateLabel(c.state),
+    c.description,
     c.argv,
     c.args.join(" "),
     c.kind,
@@ -92,6 +93,7 @@ export function finishedCommandSearchValues(
   return [
     c.id,
     commandStateLabel(c.state),
+    c.description,
     c.argv,
     c.kind,
     c.bench ? "bench" : "",
@@ -223,7 +225,8 @@ export function LiveCommandTable({
                   </div>
 
                   <Link to="/commands/$id" params={{ id: c.id }} className="mt-2 block text-[12px] text-foreground hover:text-primary">
-                    <CommandInline argv={c.argv} args={c.args} />
+                    {c.description && <div className="mb-0.5 font-sans text-[12.5px] font-medium text-foreground">{c.description}</div>}
+                    <CommandInline argv={c.argv} args={c.args} className={c.description ? "text-[11px] text-muted-foreground" : undefined} />
                   </Link>
 
                   <div className="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[10.5px] text-muted-foreground">
@@ -300,7 +303,8 @@ export function LiveCommandTable({
                       </TableCell>
                       <TableCell className="max-w-[320px] px-2 py-2.5 whitespace-normal">
                         <Link to="/commands/$id" params={{ id: c.id }} className="block font-mono text-[11.5px] text-foreground hover:text-primary">
-                          <CommandInline argv={c.argv} args={c.args} />
+                          {c.description && <div className="mb-0.5 font-sans text-[12px] font-medium text-foreground">{c.description}</div>}
+                          <CommandInline argv={c.argv} args={c.args} className={c.description ? "text-[11px] text-muted-foreground" : undefined} />
                         </Link>
                         <div className="mt-0.5 flex flex-wrap items-center gap-2">
                           <KindTag kind={c.kind} />
@@ -431,7 +435,8 @@ export function HistoryTable({
                   </div>
 
                   <Link to="/commands/$id" params={{ id: c.id }} className="mt-1.5 block text-[11.5px] text-foreground hover:text-primary">
-                    <CommandInline argv={c.argv} />
+                    {c.description && <div className="mb-0.5 font-sans text-[12px] font-medium text-foreground">{c.description}</div>}
+                    <CommandInline argv={c.argv} className={c.description ? "text-[10.5px] text-muted-foreground" : undefined} />
                   </Link>
 
                   <div className="num mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[10.5px] text-muted-foreground">
@@ -481,7 +486,8 @@ export function HistoryTable({
                     </TableCell>
                     <TableCell className="max-w-[300px] px-2 py-2 whitespace-normal">
                       <Link to="/commands/$id" params={{ id: c.id }} className="block text-foreground hover:text-primary">
-                        <CommandInline argv={c.argv} />
+                        {c.description && <div className="mb-0.5 font-sans text-[12px] font-medium text-foreground">{c.description}</div>}
+                        <CommandInline argv={c.argv} className={c.description ? "text-[10.5px] text-muted-foreground" : undefined} />
                       </Link>
                       {c.bench && <BenchTag />}
                     </TableCell>

@@ -375,7 +375,7 @@ service SessionService {
       waits: true
       read_only: true
       after: ["SavePollCursor"]
-      format: "{{range .events}}{{template \"event\" .}}\n{{else}}{{if not .ended}}nothing yet ({{.live}} live)\n{{end}}{{end}}{{if .ended}}session ended: {{.endReason}}\n{{end}}{{with .reminder}}{{.}}\n{{end}}{{define \"event\"}}{{time .at}}  {{with .command}}{{.commandId}}  {{pad 14 (what .what)}}  {{short 60 .argv}}{{end}}{{with .workspace}}{{.workspaceId}}  workspace {{what .what}}{{end}}{{with .question}}question #{{.question.id}}  {{what .what}}{{end}}{{with .review}}review #{{.reviewId}}  {{what .what}}{{end}}{{with .memory}}memory #{{.memory.id}}  {{what .what}}{{end}}{{with .detail}}  {{.}}{{end}}{{end}}"
+      format: "{{range .events}}{{template \"event\" .}}\n{{else}}{{if not .ended}}nothing yet ({{.live}} live)\n{{end}}{{end}}{{if .ended}}session ended: {{.endReason}}\n{{end}}{{with .reminder}}{{.}}\n{{end}}{{define \"event\"}}{{time .at}}  {{with .command}}{{.commandId}}  {{pad 14 (what .what)}}  {{if .description}}{{.description}} · {{short 40 .argv}}{{else}}{{short 60 .argv}}{{end}}{{end}}{{with .workspace}}{{.workspaceId}}  workspace {{what .what}}{{end}}{{with .question}}question #{{.question.id}}  {{what .what}}{{end}}{{with .review}}review #{{.reviewId}}  {{what .what}}{{end}}{{with .memory}}memory #{{.memory.id}}  {{what .what}}{{end}}{{with .detail}}  {{.}}{{end}}{{end}}"
     };
   }
 }
@@ -431,7 +431,7 @@ service WorkspaceService {
       name: "ps"
       session: true
       read_only: true
-      format: "{{range .commands}}{{pad 12 .id}}  {{pad 10 (state .state)}}  {{pad 16 .sessionId}}  {{short 60 .argv}}\n{{end}}{{if .more}}(+{{.more}} older ended, not shown: --limit 0 for every one)\n{{end}}"
+      format: "{{range .commands}}{{pad 12 .id}}  {{pad 10 (state .state)}}  {{pad 16 .sessionId}}  {{if .description}}{{.description}} · {{short 40 .argv}}{{else}}{{short 60 .argv}}{{end}}\n{{end}}{{if .more}}(+{{.more}} older ended, not shown: --limit 0 for every one)\n{{end}}"
     };
   }
   // StopCommand ends a command: a queued one never starts, a started one is
@@ -2067,6 +2067,9 @@ message Command {
   // Why this command was placed on its node, including what it asked for and
   // every candidate node weighed.
   PlacementDecision placement = 37;
+  // Short text description of what this command does (required for detached /
+  // long-running commands; also used to generate a readable command ID slug).
+  string description = 38;
 }
 
 // A command that ended, as history keeps it.
@@ -2114,6 +2117,8 @@ message FinishedCommand {
   // Why this command was placed on its node, including what it asked for and
   // every candidate node weighed.
   PlacementDecision placement = 28;
+  // Short text description of what this command did.
+  string description = 29;
 }
 
 message RunCommandRequest {
@@ -2162,6 +2167,12 @@ message RunCommandRequest {
   // Opt this command out of triggering an auto-capture of its workspace as the
   // project's shared base.
   bool no_capture = 16 [(param) = {name: "no-capture"}];
+  // Short text description of what this command does (required for detached /
+  // long-running commands; also used to generate a readable command ID slug).
+  string description = 17 [(param) = {
+    name: "description"
+    short: "d"
+  }];
 }
 
 // Whether a command runs in a terminal (a pseudo-terminal), as in a
@@ -2998,6 +3009,7 @@ message CommandUpdate {
   string workspace_id = 4;
   CommandState state = 5;
   optional int32 exit_code = 6;
+  string description = 7;
 }
 
 // A workspace of the session is ready, or failed.

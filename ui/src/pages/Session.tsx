@@ -85,6 +85,7 @@ function SessionView({ s, session, rows, commands }: { s: Snapshot; session: Ses
       hhmmss(r.at),
       commandStateLabel(r.state),
       r.id,
+      r.description,
       r.argv,
       r.args?.join(" "),
       r.kind,
@@ -277,7 +278,8 @@ function SessionView({ s, session, rows, commands }: { s: Snapshot; session: Ses
                           <span className="num ml-auto text-[10.5px] text-faint">{hhmmss(r.at)}</span>
                         </div>
                         <Link to="/commands/$id" params={{ id: r.id }} className="mt-1.5 block text-[12px] text-foreground hover:text-primary">
-                          <CommandInline argv={r.argv} args={r.args} />
+                          {r.description && <div className="mb-0.5 font-sans text-[12.5px] font-medium text-foreground">{r.description}</div>}
+                          <CommandInline argv={r.argv} args={r.args} className={r.description ? "text-[11px] text-muted-foreground" : undefined} />
                         </Link>
                         <div className="num mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10.5px] text-muted-foreground">
                           {r.repoId && <span>{repoName(s, r.repoId)}</span>}
@@ -326,7 +328,8 @@ function SessionView({ s, session, rows, commands }: { s: Snapshot; session: Ses
                           </TableCell>
                           <TableCell className="max-w-[420px] px-2 py-2 whitespace-normal">
                             <Link to="/commands/$id" params={{ id: r.id }} className="block text-foreground hover:text-primary">
-                              <CommandInline argv={r.argv} args={r.args} />
+                              {r.description && <div className="mb-0.5 font-sans text-[12px] font-medium text-foreground">{r.description}</div>}
+                              <CommandInline argv={r.argv} args={r.args} className={r.description ? "text-[11px] text-muted-foreground" : undefined} />
                             </Link>
                             <div className="mt-0.5 flex gap-2">
                               <KindTag kind={r.kind} />

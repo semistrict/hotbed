@@ -183,6 +183,7 @@ export function createScheduleService(
 			cmdReq.port = 0;
 			cmdReq.repo = sc.repo;
 			cmdReq.placement = w.placement;
+			if (!cmdReq.description) cmdReq.description = sc.name;
 			const cmd = await ws.runCommandInternal(cmdReq);
 
 			if (sr?.stopWhy) {

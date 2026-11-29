@@ -78,7 +78,7 @@ import { WORKER_RPC_TIMEOUT_MS, type ControllerContext } from "../context.ts";
 import { parseDurationMs } from "../durations.ts";
 import { waitAtMost } from "../waits.ts";
 import { ErrorCode, codeOf, fromWorkerError, hotbedError } from "../errors.ts";
-import { newId } from "../ids.ts";
+import { commandSlug, MAX_COMMAND_DESCRIPTION_LEN, newCommandId, newId } from "../ids.ts";
 import {
 	buildCandidates,
 	buildPlacementDecision,
@@ -190,6 +190,7 @@ function commandOfHistory(f: FinishedCommand): Command {
 		workspaceId: f.workspaceId,
 		nodeId: f.nodeId,
 		argv: f.argv,
+		description: f.description,
 		kind: f.kind,
 		state: f.state,
 		queuedAt,
@@ -1248,7 +1249,27 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 	async function runCommandInternal(req: RunCommandRequest): Promise<Command> {
 		const { host, row, project } = workspaceOf(req.workspaceId);
 		const fwd = clone(RunCommandRequestSchema, req);
-		if (!fwd.id) fwd.id = newId();
+		const desc = fwd.description.trim();
+		if (desc) {
+			if (desc.includes("\n") || desc.includes("\r")) {
+				throw hotbedError(ErrorCode.InvalidArgs, "--description must be a single line");
+			}
+			const runeLen = Array.from(desc).length;
+			if (runeLen > MAX_COMMAND_DESCRIPTION_LEN) {
+				throw hotbedError(
+					ErrorCode.InvalidArgs,
+					`--description is ${runeLen} characters (max ${MAX_COMMAND_DESCRIPTION_LEN}): keep it short`,
+				);
+			}
+			if (!commandSlug(desc)) {
+				throw hotbedError(
+					ErrorCode.InvalidArgs,
+					`--description ${JSON.stringify(desc)} has no letters or digits to build a command ID slug from`,
+				);
+			}
+		}
+		fwd.description = desc;
+		if (!fwd.id) fwd.id = newCommandId(desc);
 		ctrl.store.commands.add(fwd.id, row.session, row.node, row.id, ctrl.now());
 		try {
 			const cmd = await ctrl.tunnel.callUnary(
@@ -1640,7 +1661,8 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 				for (const c of cmds) {
 					if (req.sessionId && c.sessionId !== req.sessionId) continue;
 					if (req.project && c.project !== req.project) continue;
-					if (req.match && !c.argv.includes(req.match)) continue;
+					if (req.match && !c.argv.includes(req.match) && !c.description.includes(req.match))
+						continue;
 					if (c.endedAt === undefined) running.push(c);
 					else endedView.push(c);
 				}

@@ -19,7 +19,7 @@ import (
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 )
 
-var runningID = regexp.MustCompile(`hotbed: (\w+) running in `)
+var runningID = regexp.MustCompile(`hotbed: ([A-Za-z0-9_-]+)(?: \([^)]*\))? running in `)
 
 // A run that outlasts its --wait is left running, detached: its output
 // past --max-output stops printing as it runs, and its last lines print
@@ -142,13 +142,13 @@ func TestDetachedRunsNeedAnEstimate(t *testing.T) {
 	c.ok(nil, "session", "start", "wise-elk")
 	c.workspace("wise-elk", nil)
 
-	code, e := c.fails("run", "-s", "wise-elk", "-r", "app", "--detach", "--", "sleep", "60")
+	code, e := c.fails("run", "-s", "wise-elk", "-r", "app", "--detach", "-d", "sleep job", "--", "sleep", "60")
 	if code != exitError || e.Code != api.CodeInvalidArgs || !strings.Contains(e.Message, "a detached run needs --mem") {
 		t.Fatalf("detached run with no estimate: exit %d, %+v; want INVALID_ARGS asking for --mem", code, e)
 	}
 
 	var first pb.Command
-	c.ok(&first, "run", "-s", "wise-elk", "-r", "app", "--detach", "--mem", "2G", "--expect", "10m", "--", "sleep", "60")
+	c.ok(&first, "run", "-s", "wise-elk", "-r", "app", "--detach", "-d", "sleep job", "--mem", "2G", "--expect", "10m", "--", "sleep", "60")
 	if est := first.Estimate; est.GetMemoryBytes() != 2<<30 || est.GetSeconds() != 600 || est.GetSource() != "given" {
 		t.Fatalf("estimate = %v, want 2 GiB, 600s, given", est)
 	}
@@ -168,11 +168,75 @@ func TestDetachedRunsNeedAnEstimate(t *testing.T) {
 	})
 
 	var second pb.Command
-	c.ok(&second, "run", "-s", "wise-elk", "-r", "app", "--detach", "--", "sleep", "60")
+	c.ok(&second, "run", "-s", "wise-elk", "-r", "app", "--detach", "-d", "sleep job", "--", "sleep", "60")
 	if est := second.Estimate; est.GetMemoryBytes() != 3<<30 || est.GetSource() != "history" {
 		t.Fatalf("estimate from history = %v, want the earlier run's 3 GiB peak", est)
 	}
 	c.ok(nil, "stop", "-s", "wise-elk", second.Id)
+}
+
+// Detached (long-running) commands require a short text description (-d /
+// --description), which is displayed in ps/poll/history and used to generate
+// the command's slug ID. Attached commands may also pass -d optionally.
+func TestDetachedRunsRequireDescriptionAndUseSlugID(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t)
+	c.addRepo(upstream(t))
+	c.ok(nil, "session", "start", "desc-elk")
+	c.workspace("desc-elk", nil)
+
+	// Missing description on --detach is refused with INVALID_ARGS.
+	code, e := c.fails("run", "-s", "desc-elk", "-r", "app", "--detach", "--mem", "1G", "--", "true")
+	if code != exitError || e.Code != api.CodeInvalidArgs || !strings.Contains(e.Message, "--description") {
+		t.Fatalf("detached run without description: exit %d, %+v; want INVALID_ARGS asking for --description", code, e)
+	}
+
+	// Invalid descriptions (multiline, punctuation-only, over 120 chars) are refused.
+	for _, bad := range []string{"line1\nline2", "!!!", strings.Repeat("a", 121)} {
+		code, e := c.fails("run", "-s", "desc-elk", "-r", "app", "--detach", "-d", bad, "--mem", "1G", "--", "true")
+		if code != exitError || e.Code != api.CodeInvalidArgs {
+			t.Fatalf("bad description %q: exit %d, %+v; want INVALID_ARGS", bad, code, e)
+		}
+	}
+
+	// Valid description generates a slug-<6chars> command ID and is stored & displayed.
+	var cmd pb.Command
+	c.ok(&cmd, "run", "-s", "desc-elk", "-r", "app", "--detach", "-d", "Run Integration Tests!", "--mem", "1G", "--", "sh", "-c", "echo ok; sleep 60")
+	slugIDRe := regexp.MustCompile(`^run-integration-tests-[a-z2-7]{6}$`)
+	if !slugIDRe.MatchString(cmd.Id) {
+		t.Fatalf("command id = %q, want match %s", cmd.Id, slugIDRe)
+	}
+	if cmd.Description != "Run Integration Tests!" {
+		t.Fatalf("command description = %q, want %q", cmd.Description, "Run Integration Tests!")
+	}
+
+	// Plain-text ps displays the description alongside the command.
+	psCode, psOut, psErr := c.hotbed("ps", "-s", "desc-elk")
+	if psCode != exitOK || !strings.Contains(psOut, cmd.Id) || !strings.Contains(psOut, "Run Integration Tests!") {
+		t.Fatalf("ps plain output: exit %d out=%q err=%q, want id and description", psCode, psOut, psErr)
+	}
+
+	c.ok(nil, "stop", "-s", "desc-elk", cmd.Id)
+	c.eventually("history has description", func() bool {
+		fin, ok, err := c.store.Finished(t.Context(), cmd.Id)
+		return err == nil && ok && fin.Description == "Run Integration Tests!"
+	})
+
+	// Poll displays the description too.
+	pollCode, pollOut, pollErr := c.hotbed("poll", "-s", "desc-elk", "--after", "0", "--timeout", "0")
+	if pollCode != exitOK || !strings.Contains(pollOut, "Run Integration Tests!") {
+		t.Fatalf("poll plain output: exit %d out=%q err=%q, want description", pollCode, pollOut, pollErr)
+	}
+
+	// Attached run with optional -d also uses slug ID and prints description.
+	attCode, _, attErr := c.hotbed("run", "-s", "desc-elk", "-r", "app", "-d", "Quick Check", "--", "true")
+	if attCode != exitOK {
+		t.Fatalf("attached run with -d: exit %d stderr=%q", attCode, attErr)
+	}
+	attRe := regexp.MustCompile(`hotbed: (quick-check-[a-z2-7]{6}) \(Quick Check\) running in `)
+	if !attRe.MatchString(attErr) {
+		t.Fatalf("attached run stderr = %q, want match %s", attErr, attRe)
+	}
 }
 
 // A detached run with --ready returns once its output says it is ready,
@@ -183,14 +247,14 @@ func TestDetachedRunWaitsUntilReady(t *testing.T) {
 	c.addRepo(upstream(t))
 	c.ok(nil, "session", "start", "keen-bat")
 	c.workspace("keen-bat", nil)
-	code, out, stderr := c.hotbed("run", "-s", "keen-bat", "-r", "app", "--detach", "--mem", "1G", "--ready", "^listening", "--",
+	code, out, stderr := c.hotbed("run", "-s", "keen-bat", "-r", "app", "--detach", "-d", "dev server", "--mem", "1G", "--ready", "^listening", "--",
 		"sh", "-c", "echo booting; sleep 1; echo listening on 3000; sleep 60")
-	m := regexp.MustCompile(`(\w+) is ready: its output says so`).FindStringSubmatch(stderr)
+	m := regexp.MustCompile(`([A-Za-z0-9_-]+) is ready: its output says so`).FindStringSubmatch(stderr)
 	if code != exitOK || m == nil {
 		t.Fatalf("run --ready: exit %d, stdout %q, stderr %q; want it ready", code, out, stderr)
 	}
 	c.ok(nil, "stop", "-s", "keen-bat", m[1])
-	code, e := c.fails("run", "-s", "keen-bat", "-r", "app", "--detach", "--mem", "1G", "--ready", "^listening", "--", "sh", "-c", "echo no port; exit 1")
+	code, e := c.fails("run", "-s", "keen-bat", "-r", "app", "--detach", "-d", "failing server", "--mem", "1G", "--ready", "^listening", "--", "sh", "-c", "echo no port; exit 1")
 	if code != exitError || e.Code != api.CodeNotReady || !strings.Contains(e.Message, "ended before writing a line matching") {
 		t.Fatalf("run --ready of one that exits: exit %d, %+v; want NOT_READY saying it ended", code, e)
 	}
@@ -260,7 +324,7 @@ func TestOutputWaitRecoversFromWedgedHTTPStream(t *testing.T) {
 	c.workspace("keen-owl", nil)
 
 	var cmd pb.Command
-	c.ok(&cmd, "run", "-s", "keen-owl", "-r", "app", "--detach", "--mem", "256M", "--", "sh", "-c", "echo line1; echo line2")
+	c.ok(&cmd, "run", "-s", "keen-owl", "-r", "app", "--detach", "-d", "wedged output job", "--mem", "256M", "--", "sh", "-c", "echo line1; echo line2")
 	c.eventually("command finishes", func() bool {
 		got, ok := c.engine().Command(cmd.Id)
 		return ok && got.State == pb.CommandState_COMMAND_STATE_SUCCEEDED
@@ -333,7 +397,7 @@ func TestOutputBoundedRetriesServerDeadlineAndPlainWorkerUnreachable(t *testing.
 	c.workspace("swift-elk", nil)
 
 	var cmd pb.Command
-	c.ok(&cmd, "run", "-s", "swift-elk", "-r", "app", "--detach", "--mem", "256M", "--", "sh", "-c", "echo first; echo second")
+	c.ok(&cmd, "run", "-s", "swift-elk", "-r", "app", "--detach", "-d", "deadline output job", "--mem", "256M", "--", "sh", "-c", "echo first; echo second")
 	c.eventually("command finishes", func() bool {
 		got, ok := c.engine().Command(cmd.Id)
 		return ok && got.State == pb.CommandState_COMMAND_STATE_SUCCEEDED

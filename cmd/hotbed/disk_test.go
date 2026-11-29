@@ -64,7 +64,7 @@ func TestForksGoWhereTheirWorkspaceHasDisk(t *testing.T) {
 	c.load(map[string]float64{"asahimbp": 0.9})
 
 	var first, second pb.Command
-	c.ok(&first, "run", "-s", S, "-r", "app", "--fork", "--detach", "--mem", "1G", "--", "sleep", "60")
+	c.ok(&first, "run", "-s", S, "-r", "app", "--fork", "--detach", "-d", "test job", "--mem", "1G", "--", "sleep", "60")
 	if got := first.GetPlacement().GetRequest().GetDiskEstimateBytes(); got != peak {
 		t.Errorf("the first fork's placement expects its workspace to need %d bytes, want %d", got, peak)
 	}
@@ -72,7 +72,7 @@ func TestForksGoWhereTheirWorkspaceHasDisk(t *testing.T) {
 		t.Fatalf("the first fork went to %s, want mini: %v", first.GetPlacement().GetHostname(), first.GetPlacement())
 	}
 	c.heartbeat()
-	c.ok(&second, "run", "-s", S, "-r", "app", "--fork", "--detach", "--mem", "1G", "--", "sleep", "60")
+	c.ok(&second, "run", "-s", S, "-r", "app", "--fork", "--detach", "-d", "test job", "--mem", "1G", "--", "sleep", "60")
 	d := second.GetPlacement()
 	if d.GetHostname() != "asahimbp" {
 		t.Fatalf("the second fork went to %s, want asahimbp, mini having kept its room for the first: %v", d.GetHostname(), d)
@@ -111,7 +111,7 @@ func TestANodeShortOfDiskPassesAForkOn(t *testing.T) {
 	mini.tunnelHook.Store(&hook)
 
 	var cmd pb.Command
-	c.ok(&cmd, "run", "-s", S, "-r", "app", "--fork", "--detach", "--mem", "1G", "--", "sleep", "60")
+	c.ok(&cmd, "run", "-s", S, "-r", "app", "--fork", "--detach", "-d", "test job", "--mem", "1G", "--", "sleep", "60")
 	if got := cmd.GetPlacement().GetHostname(); got != "asahimbp" {
 		t.Fatalf("the fork went to %s, want asahimbp: mini had no disk for it", got)
 	}
@@ -154,7 +154,7 @@ func TestAForkEveryNodeRefusedWaitsForRoom(t *testing.T) {
 	}
 	done := make(chan result, 1)
 	go func() {
-		code, out, stderr := c.hotbed("--json", "run", "-s", S, "-r", "app", "--fork", "--detach", "--mem", "1G", "--", "sleep", "60")
+		code, out, stderr := c.hotbed("--json", "run", "-s", S, "-r", "app", "--fork", "--detach", "-d", "test job", "--mem", "1G", "--", "sleep", "60")
 		done <- result{code, out, stderr}
 	}()
 	asked.Wait()
