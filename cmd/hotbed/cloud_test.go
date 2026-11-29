@@ -94,9 +94,10 @@ func (f *fakeVultr) serve(w http.ResponseWriter, r *http.Request) {
 		reply(http.StatusOK, map[string]any{"plans_metal": []map[string]any{
 			{"id": "vbm-6c-32gb-amd", "cpu_model": "EPYC 4245P", "cpu_cores": 6, "cpu_threads": 12, "ram": 32768, "disk": 960, "disk_count": 2, "type": "NVMe", "hourly_cost": 0.41, "locations": []string{"ewr", "ams"}, "deploy_ondemand": true},
 			{"id": "vbm-8c-132gb-v2", "cpu_model": "E-2388G", "cpu_cores": 8, "cpu_threads": 16, "ram": 131072, "disk": 1920, "disk_count": 2, "type": "NVMe", "hourly_cost": 0.479, "locations": []string{"ewr", "ams"}, "deploy_ondemand": true},
+			{"id": "vbm-24c-256gb-amd", "cpu_model": "EPYC 7443P", "cpu_cores": 24, "cpu_threads": 48, "ram": 262144, "disk": 960, "disk_count": 2, "type": "NVMe", "hourly_cost": 1.023, "locations": []string{"ewr", "ams"}, "deploy_ondemand": true},
 		}})
 	case r.Method == http.MethodGet && strings.HasPrefix(p, "/v2/regions/") && strings.HasSuffix(p, "/availability"):
-		stock := map[string][]string{"ewr": {"vbm-6c-32gb-amd"}, "ams": {"vbm-6c-32gb-amd", "vbm-8c-132gb-v2"}}
+		stock := map[string][]string{"ewr": {"vbm-6c-32gb-amd", "vbm-8c-132gb-v2"}, "ams": {"vbm-6c-32gb-amd", "vbm-24c-256gb-amd"}}
 		region := strings.TrimSuffix(strings.TrimPrefix(p, "/v2/regions/"), "/availability")
 		reply(http.StatusOK, map[string]any{"available_plans": stock[region]})
 	case r.Method == http.MethodGet && p == "/v2/bare-metals":
@@ -343,7 +344,7 @@ func TestCloudNodeLifecycle(t *testing.T) {
 
 	var offers pb.ListCloudOffersResponse
 	c.ok(&offers, "cloud", "offers")
-	if offers.DefaultRegion != "ewr" || offers.RegionNames["ewr"] != "New Jersey" || offers.DefaultPlans["ewr"] != "vbm-6c-32gb-amd" || offers.DefaultPlans["ams"] != "vbm-8c-132gb-v2" || len(offers.Offers) != 2 || offers.Offers[1].Plan != "vbm-8c-132gb-v2" || strings.Join(offers.Offers[1].Regions, ",") != "ams" {
+	if offers.DefaultRegion != "ewr" || offers.RegionNames["ewr"] != "New Jersey" || offers.DefaultPlans["ewr"] != "vbm-6c-32gb-amd" || offers.DefaultPlans["ams"] != "vbm-6c-32gb-amd" || len(offers.Offers) != 2 || offers.Offers[1].Plan != "vbm-24c-256gb-amd" || strings.Join(offers.Offers[1].Regions, ",") != "ams" {
 		t.Fatalf("cloud offers: %+v", &offers)
 	}
 	if code, out, stderr := c.hotbed("cloud", "offers", "--region", "ewr"); code != 0 || out != "vbm-6c-32gb-amd         EPYC 4245P      6c/12t  32G     2x960GB NVMe        $0.410/h  ewr  (default)\n" {
@@ -357,8 +358,12 @@ func TestCloudNodeLifecycle(t *testing.T) {
 		t.Fatalf("set-secret ssh-authorized-keys with no public key = %+v, want INVALID_ARGS", e)
 	}
 	c.okIn("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample ramon@mac\n", nil, "cloud", "set-secret", "ssh-authorized-keys", "--file", "-")
-	if _, e := c.fails("cloud", "create", "--plan", "vbm-8c-132gb-v2"); e == nil || e.Code != api.CodeProviderFailed || e.Message != "vultr has no vbm-8c-132gb-v2 in stock in ewr" {
+	if _, e := c.fails("cloud", "create", "--plan", "vbm-24c-256gb-amd"); e == nil || e.Code != api.CodeProviderFailed || e.Message != "vultr has no vbm-24c-256gb-amd in stock in ewr" {
 		t.Fatalf("cloud create of a plan out of stock in ewr = %+v, want PROVIDER_FAILED", e)
+	}
+	// In stock, but its CPU boots no Firecracker VM: never offered, and refused.
+	if _, e := c.fails("cloud", "create", "--plan", "vbm-8c-132gb-v2"); e == nil || e.Code != api.CodeInvalidArgs || e.Message != "vbm-8c-132gb-v2 can't run a cloud node: its E-2388G has 39 physical address bits; Firecracker's VMs need 40" {
+		t.Fatalf("cloud create of a plan whose CPU can't run VMs = %+v, want INVALID_ARGS", e)
 	}
 
 	var made pb.CloudNode
@@ -547,7 +552,7 @@ func TestCloudNodeDestroyAndFailedBoot(t *testing.T) {
 	}
 
 	var second pb.CloudNode
-	c.ok(&second, "cloud", "create", "--region", "ams", "--plan", "vbm-8c-132gb-v2", "--idle-destroy-after", "2h")
+	c.ok(&second, "cloud", "create", "--region", "ams", "--plan", "vbm-24c-256gb-amd", "--idle-destroy-after", "2h")
 	boot := cloudBoot{c: c, hostname: second.Hostname, token: bootScriptValue(t, vultr.bootScript(), "TOKEN")}
 	if err := boot.report("installing cladefsd and firecracker", "exit 1: sha256sum: WARNING: 1 computed checksum did NOT match", ""); err != nil {
 		t.Fatal(err)

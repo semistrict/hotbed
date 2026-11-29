@@ -39505,8 +39505,8 @@ func (x *ListCloudOffersResponse) GetDefaultPlans() map[string]string {
 
 type CreateCloudNodeRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// A plan of hotbed cloud offers (default: vbm-8c-132gb-v2 if in stock in
-	// the region, else vbm-6c-32gb-amd).
+	// A plan of hotbed cloud offers (default: vbm-6c-32gb-amd, the EPYC
+	// 4245P).
 	Plan string `protobuf:"bytes,1,opt,name=plan,proto3" json:"plan,omitempty"`
 	// Its region (default ewr, New Jersey).
 	Region string `protobuf:"bytes,2,opt,name=region,proto3" json:"region,omitempty"`

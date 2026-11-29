@@ -1250,7 +1250,7 @@ Rent a bare-metal server and make it a worker. It takes some 10 to 20 minutes: t
 
 | Argument / Flag | Env | Help |
 | --- | --- | --- |
-| `--plan` |  | A plan of hotbed cloud offers (default: vbm-8c-132gb-v2 if in stock in the region, else vbm-6c-32gb-amd). |
+| `--plan` |  | A plan of hotbed cloud offers (default: vbm-6c-32gb-amd, the EPYC 4245P). |
 | `--region` |  | Its region (default ewr, New Jersey). |
 | `--idle-destroy-after` |  | How long it may have no work before it is deleted, such as 30m or 2h; 0 never (default 30m). |
 

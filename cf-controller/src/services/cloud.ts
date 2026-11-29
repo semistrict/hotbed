@@ -56,9 +56,10 @@ const REQUIRED_CLOUD_SECRETS = ["vultr", "cladefsd-env", "cladefs-master-key"];
 
 /**
  * What cloud create takes when not told: the first of these in stock in its
- * region (the user's picks: the E-2388G, else the EPYC 4245P).
+ * region. The user picked the E-2388G (vbm-8c-132gb-v2) first, but its CPU
+ * boots no VM (vultr.ts, unfitCpu).
  */
-export const PREFERRED_CLOUD_PLANS = ["vbm-8c-132gb-v2", "vbm-6c-32gb-amd"];
+export const PREFERRED_CLOUD_PLANS = ["vbm-6c-32gb-amd"];
 export const DEFAULT_CLOUD_REGION = "ewr";
 export const DEFAULT_IDLE_DESTROY_AFTER = "30m";
 
@@ -466,7 +467,8 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 		async listCloudOffers(req) {
 			const p = provider();
 			const region = req.region.trim();
-			const [plans, regionNames] = await Promise.all([p.offers(region), p.regionNames()]);
+			const [offered, regionNames] = await Promise.all([p.offers(region), p.regionNames()]);
+			const plans = offered.filter((o) => !o.unfit);
 			const defaultPlans: Record<string, string> = {};
 			for (const r of new Set(plans.flatMap((o) => o.regions))) {
 				const plan = defaultCloudPlan(plans.filter((o) => o.regions.includes(r)).map((o) => o.id));
@@ -529,6 +531,12 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 				defaultCloudPlan(inStock.map((o) => o.id)) ||
 				PREFERRED_CLOUD_PLANS[PREFERRED_CLOUD_PLANS.length - 1];
 			const stocked = inStock.find((o) => o.id === plan);
+			if (stocked?.unfit) {
+				throw hotbedError(
+					ErrorCode.InvalidArgs,
+					`${plan} can't run a cloud node: ${stocked.unfit}`,
+				).withSuggestion(`hotbed cloud offers --region ${region} lists the plans that can`);
+			}
 			if (!stocked) {
 				throw hotbedError(
 					ErrorCode.ProviderFailed,

@@ -21233,8 +21233,8 @@ export const ListCloudOffersResponseSchema: GenMessage<ListCloudOffersResponse> 
  */
 export type CreateCloudNodeRequest = Message<"hotbed.v1.CreateCloudNodeRequest"> & {
 	/**
-	 * A plan of hotbed cloud offers (default: vbm-8c-132gb-v2 if in stock in
-	 * the region, else vbm-6c-32gb-amd).
+	 * A plan of hotbed cloud offers (default: vbm-6c-32gb-amd, the EPYC
+	 * 4245P).
 	 *
 	 * @generated from field: string plan = 1;
 	 */

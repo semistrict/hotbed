@@ -30,6 +30,8 @@ export interface CloudPlan {
 	hourlyUsd: number;
 	/** The regions it is in stock in now. */
 	regions: string[];
+	/** Why it can't run a cloud node's VMs, or "" if it can. */
+	unfit: string;
 }
 
 /** A server as the provider has it. */
@@ -73,6 +75,18 @@ export interface CloudProvider {
  * Its kernel (6.8) has the cachestat and MGLRU cladefsd needs.
  */
 const UBUNTU_2404_OS_ID = 2284;
+
+/**
+ * Why a CPU can't run Firecracker's VMs, or "". Firecracker puts device memory
+ * at 512 GiB guest-physical, which KVM refuses on a CPU of under 40 physical
+ * address bits (internal/vm/kvm_linux.go): Xeon E-2100/2200/2300s, client dies,
+ * have 39 (Vultr's vbm-8c-132gb-v2, an E-2388G, booted no VM, 2026-11-29).
+ */
+export function unfitCpu(cpuModel: string): string {
+	return /^(Intel )?(Xeon )?E-2\d{3}/.test(cpuModel)
+		? `its ${cpuModel} has 39 physical address bits; Firecracker's VMs need 40`
+		: "";
+}
 
 interface VultrMetalPlan {
 	id: string;
@@ -170,6 +184,7 @@ export class VultrProvider implements CloudProvider {
 				disks: `${p.disk_count}x${p.disk}GB ${p.type}`,
 				hourlyUsd: p.hourly_cost,
 				regions: inStock,
+				unfit: unfitCpu(p.cpu_model),
 			});
 		}
 		return out.sort((a, b) => a.hourlyUsd - b.hourlyUsd || a.id.localeCompare(b.id));

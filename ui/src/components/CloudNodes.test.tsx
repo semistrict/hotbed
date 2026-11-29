@@ -88,11 +88,11 @@ describe("CreateCloudNodeDialog", () => {
       create(ListCloudOffersResponseSchema, {
         defaultRegion: "ewr",
         regionNames: { ewr: "New Jersey", ams: "Amsterdam" },
-        defaultPlans: { ewr: "vbm-6c-32gb-amd", ams: "vbm-8c-132gb-v2" },
+        defaultPlans: { ewr: "vbm-6c-32gb-amd", ams: "vbm-24c-256gb-amd" },
         offers: [
           create(CloudOfferSchema, { plan: "vbm-6c-32gb", cpuModel: "E-2286G", cores: 6, threads: 12, ramGib: 32, disks: "2x960GB SSD", hourlyUsd: 0.253, regions: ["ewr"] }),
           create(CloudOfferSchema, { plan: "vbm-6c-32gb-amd", cpuModel: "EPYC 4245P", cores: 6, threads: 12, ramGib: 32, disks: "2x960GB NVMe", hourlyUsd: 0.41, regions: ["ewr", "ams"] }),
-          create(CloudOfferSchema, { plan: "vbm-8c-132gb-v2", cpuModel: "E-2388G", cores: 8, threads: 16, ramGib: 128, disks: "2x1920GB NVMe", hourlyUsd: 0.479, regions: ["ams"] }),
+          create(CloudOfferSchema, { plan: "vbm-24c-256gb-amd", cpuModel: "EPYC 7443P", cores: 24, threads: 48, ramGib: 256, disks: "2x960GB NVMe", hourlyUsd: 1.023, regions: ["ams"] }),
         ],
       }),
     );
@@ -103,7 +103,7 @@ describe("CreateCloudNodeDialog", () => {
     expect(html).toMatch(/aria-checked="true"[^>]*>.*?vbm-6c-32gb-amd/);
     expect(html).toContain("EPYC 4245P · 6c/12t · 32 GB · 2x960GB NVMe");
     expect(html).toContain("vbm-6c-32gb<");
-    expect(html).not.toContain("vbm-8c-132gb-v2");
+    expect(html).not.toContain("vbm-24c-256gb-amd");
     expect(html).toContain("Rent for $0.410/h");
     expect(html).toContain('data-select-value="30m"');
   });
