@@ -305,6 +305,8 @@ const (
 	ReviewServiceFinishReviewProcedure = "/hotbed.v1.ReviewService/FinishReview"
 	// ReviewServiceCancelReviewProcedure is the procedure name of the ReviewService's CancelReview RPC.
 	ReviewServiceCancelReviewProcedure = "/hotbed.v1.ReviewService/CancelReview"
+	// ReviewServiceCloseReviewProcedure is the procedure name of the ReviewService's CloseReview RPC.
+	ReviewServiceCloseReviewProcedure = "/hotbed.v1.ReviewService/CloseReview"
 	// ReviewServiceDecideFindingsProcedure is the procedure name of the ReviewService's DecideFindings
 	// RPC.
 	ReviewServiceDecideFindingsProcedure = "/hotbed.v1.ReviewService/DecideFindings"
@@ -4446,6 +4448,13 @@ var (
 			Procedure:  ReviewServiceCancelReviewProcedure,
 		}
 	})
+	reviewServiceCloseReviewSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("ReviewService").Methods().ByName("CloseReview"),
+			Procedure:  ReviewServiceCloseReviewProcedure,
+		}
+	})
 	reviewServiceDecideFindingsSpec = sync.OnceValue(func() connect.Spec {
 		return connect.Spec{
 			StreamType: connect.StreamTypeUnary,
@@ -4504,9 +4513,15 @@ type ReviewServiceClient interface {
 	FinishReview(context.Context, *v1.FinishReviewRequest) (*v1.Review, error)
 	// Withdraw a review that has not ended.
 	CancelReview(context.Context, *v1.CancelReviewRequest) (*v1.Review, error)
-	// DecideFindings accepts or dismisses findings, marks them won't fix,
-	// fixed (with the commit) or invalid (with evidence), or opens them
-	// again. A fixed finding is handled: it takes no more responses.
+	// Close a finished review after every finding has been decided. Any
+	// deferred findings (such as pre-existing / out-of-diff issues acknowledged
+	// by the implementer) are submitted as normal board issues in the review's
+	// project and linked back to each finding.
+	CloseReview(context.Context, *v1.CloseReviewRequest) (*v1.Review, error)
+	// DecideFindings accepts or dismisses findings, defers them for board issue
+	// filing on close, marks them won't fix, fixed (with the commit) or invalid
+	// (with evidence), or opens them again. A fixed finding (or a deferred
+	// finding once filed) is handled: it takes no more responses.
 	DecideFindings(context.Context, *v1.DecideFindingsRequest) (*v1.DecideFindingsResponse, error)
 	// Respond to a finding, or the review as a whole: a quick response, a
 	// comment, or both. Stamped as your bound agent session by default; pass
@@ -4557,9 +4572,15 @@ type ReviewServiceHandler interface {
 	FinishReview(context.Context, *v1.FinishReviewRequest) (*v1.Review, error)
 	// Withdraw a review that has not ended.
 	CancelReview(context.Context, *v1.CancelReviewRequest) (*v1.Review, error)
-	// DecideFindings accepts or dismisses findings, marks them won't fix,
-	// fixed (with the commit) or invalid (with evidence), or opens them
-	// again. A fixed finding is handled: it takes no more responses.
+	// Close a finished review after every finding has been decided. Any
+	// deferred findings (such as pre-existing / out-of-diff issues acknowledged
+	// by the implementer) are submitted as normal board issues in the review's
+	// project and linked back to each finding.
+	CloseReview(context.Context, *v1.CloseReviewRequest) (*v1.Review, error)
+	// DecideFindings accepts or dismisses findings, defers them for board issue
+	// filing on close, marks them won't fix, fixed (with the commit) or invalid
+	// (with evidence), or opens them again. A fixed finding (or a deferred
+	// finding once filed) is handled: it takes no more responses.
 	DecideFindings(context.Context, *v1.DecideFindingsRequest) (*v1.DecideFindingsResponse, error)
 	// Respond to a finding, or the review as a whole: a quick response, a
 	// comment, or both. Stamped as your bound agent session by default; pass
@@ -4582,6 +4603,7 @@ func RegisterReviewServiceHandler(server *connect.Server, svc ReviewServiceHandl
 		connect.Method{Spec: reviewServiceAddFindingsSpec(), Handler: adapter.addFindings},
 		connect.Method{Spec: reviewServiceFinishReviewSpec(), Handler: adapter.finishReview},
 		connect.Method{Spec: reviewServiceCancelReviewSpec(), Handler: adapter.cancelReview},
+		connect.Method{Spec: reviewServiceCloseReviewSpec(), Handler: adapter.closeReview},
 		connect.Method{Spec: reviewServiceDecideFindingsSpec(), Handler: adapter.decideFindings},
 		connect.Method{Spec: reviewServiceRespondSpec(), Handler: adapter.respond},
 		connect.Method{Spec: reviewServiceListResponsesSpec(), Handler: adapter.listResponses},
@@ -4617,6 +4639,10 @@ func (UnimplementedReviewServiceHandler) FinishReview(context.Context, *v1.Finis
 
 func (UnimplementedReviewServiceHandler) CancelReview(context.Context, *v1.CancelReviewRequest) (*v1.Review, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.ReviewService.CancelReview is not implemented")
+}
+
+func (UnimplementedReviewServiceHandler) CloseReview(context.Context, *v1.CloseReviewRequest) (*v1.Review, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.ReviewService.CloseReview is not implemented")
 }
 
 func (UnimplementedReviewServiceHandler) DecideFindings(context.Context, *v1.DecideFindingsRequest) (*v1.DecideFindingsResponse, error) {
@@ -4686,6 +4712,14 @@ func (c *reviewServiceClient) FinishReview(ctx context.Context, req *v1.FinishRe
 func (c *reviewServiceClient) CancelReview(ctx context.Context, req *v1.CancelReviewRequest) (*v1.Review, error) {
 	var res v1.Review
 	if err := c.client.CallUnary(ctx, reviewServiceCancelReviewSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *reviewServiceClient) CloseReview(ctx context.Context, req *v1.CloseReviewRequest) (*v1.Review, error) {
+	var res v1.Review
+	if err := c.client.CallUnary(ctx, reviewServiceCloseReviewSpec(), req, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil
@@ -4795,6 +4829,18 @@ func (h reviewServiceHandler) cancelReview(ctx context.Context, _ connect.Spec, 
 		return err
 	}
 	res, err := h.svc.CancelReview(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h reviewServiceHandler) closeReview(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.CloseReviewRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.CloseReview(ctx, &req)
 	if err != nil {
 		return err
 	}

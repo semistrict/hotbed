@@ -236,7 +236,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			question: createQuestionService(this.ctrl),
 			memory: createMemoryService(this.ctrl),
 			skill: createSkillService(this.ctrl),
-			review: createReviewService(this.ctrl),
+			review: createReviewService(this.ctrl, this.boardSvc),
 			issue: createIssueService(this.ctrl),
 			gitAuth: createGitAuthService(this.ctrl),
 		};

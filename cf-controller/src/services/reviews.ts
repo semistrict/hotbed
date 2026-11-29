@@ -40,6 +40,8 @@ import { MEMORY_FEEDBACK_REMINDER, MEMORY_FIX_REMINDER } from "../reminders.ts";
 import { ErrorCode, hotbedError } from "../errors.ts";
 import { canonicalRemote } from "../gitops.ts";
 import { firstLine } from "../encoding.ts";
+import { LABEL_VALUE_MAX, MESSAGE_TEXT_MAX } from "../board/store.ts";
+import { resolveBoardIdentity, type BoardServiceBundle } from "./board.ts";
 
 const MAX_TITLE = 60;
 const COMMIT_RE = /^[0-9a-f]{7,64}$/;
@@ -50,7 +52,12 @@ const FENCE_CLOSE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
 const REPORT_EXAMPLE = `end the report with\n\`\`\`${FINDINGS_INFO}\n{"findings": [{"summary": "...", "failure_scenario": "...", "severity": "important", "short_summary": "...", "file": "a.go", "line": 12}]}\n\`\`\`\n({"findings": []} when none survive)`;
 
 function isReviewEnded(st: ReviewState): boolean {
-	return st === ReviewState.DONE || st === ReviewState.FAILED || st === ReviewState.CANCELLED;
+	return (
+		st === ReviewState.DONE ||
+		st === ReviewState.FAILED ||
+		st === ReviewState.CANCELLED ||
+		st === ReviewState.CLOSED
+	);
 }
 
 function decisionWord(d: FindingDecision): string {
@@ -84,6 +91,12 @@ function resolveActiveReviewer(
 ): Reviewer {
 	if (r.state === ReviewState.CANCELLED) {
 		throw hotbedError(ErrorCode.Conflict, `review ${r.id} is cancelled, ${stamped(r.ended)}`);
+	}
+	if (r.state === ReviewState.CLOSED) {
+		throw hotbedError(
+			ErrorCode.Conflict,
+			`review ${r.id} is closed, ${stamped(r.closed ?? r.ended)}`,
+		);
 	}
 	if (r.reviewers.length === 0) {
 		throw hotbedError(
@@ -357,7 +370,95 @@ function checkDecision(req: DecideFindingsRequest): void {
 	}
 }
 
-export function createReviewService(ctrl: ControllerContext): ServiceImpl<typeof ReviewService> {
+function formatLocationRef(l: { path: string; startLine: number; endLine: number }): string {
+	if (l.startLine === 0) return l.path;
+	return l.endLine > l.startLine
+		? `${l.path}:${l.startLine}-${l.endLine}`
+		: `${l.path}:${l.startLine}`;
+}
+
+function safeCodeFence(content: string): string {
+	let maxRun = 0;
+	for (const m of content.matchAll(/`+/g)) {
+		if (m[0].length > maxRun) maxRun = m[0].length;
+	}
+	return "`".repeat(Math.max(3, maxRun + 1));
+}
+
+function actorDescription(st?: Stamp): string {
+	if (!st) return "unknown";
+	if (st.actorKind === ActorKind.USER || (!st.session && st.actorKind === ActorKind.UNSPECIFIED)) {
+		return "user";
+	}
+	const parts: string[] = [];
+	if (st.model) parts.push(st.model);
+	if (st.subagent) parts.push(`(${st.subagent})`);
+	if (st.session) parts.push(st.session);
+	return parts.join(" ") || "agent";
+}
+
+function sanitizeBoardText(raw: string): string {
+	const cleaned = raw.replaceAll("\u0000", "").toWellFormed();
+	if (cleaned.length <= MESSAGE_TEXT_MAX) return cleaned;
+	return `${cleaned.slice(0, MESSAGE_TEXT_MAX - 1).toWellFormed()}…`;
+}
+
+function formatDeferredFindingTaskText(r: Review, f: Finding): string {
+	const sections: string[] = [`# ${f.title}`, f.summary.trim()];
+	if (f.failureScenario.trim()) {
+		sections.push(`## Failure scenario\n\n${f.failureScenario.trim()}`);
+	}
+	if (f.locations.length > 0) {
+		const locs = f.locations.map((l) => {
+			const header = `- \`${formatLocationRef(l)}\``;
+			const excerpt = l.excerpt.replace(/\n$/, "");
+			if (!excerpt) return header;
+			const fence = safeCodeFence(excerpt);
+			return `${header}\n\n${fence}\n${excerpt}\n${fence}`;
+		});
+		sections.push(`## Locations\n\n${locs.join("\n\n")}`);
+	}
+	if (f.decided?.reason.trim()) {
+		sections.push(`## Triage note\n\n${f.decided.reason.trim()}`);
+	}
+	const kind =
+		f.severity === FindingSeverity.PRE_EXISTING ? "Flagged as pre-existing in" : "Deferred from";
+	const headRef = r.head ? ` at \`${r.head.slice(0, 8)}\`` : "";
+	const metaParts = [
+		`${kind} review #${r.id} (${r.title})${headRef} by ${actorDescription(f.found)}.`,
+	];
+	if (f.decided) {
+		metaParts.push(`Deferred by ${actorDescription(f.decided)}.`);
+	}
+	sections.push(`---\n${metaParts.join(" ")}`);
+	return sanitizeBoardText(sections.join("\n\n"));
+}
+
+function deferredFindingLabels(r: Review, f: Finding): Record<string, string> {
+	const labels: Record<string, string> = {
+		review: String(r.id),
+		finding: String(f.id),
+	};
+	if (f.severity === FindingSeverity.PRE_EXISTING) {
+		labels["pre-existing"] = "yes";
+	}
+	const category = f.category.trim();
+	if (
+		category &&
+		category.length <= LABEL_VALUE_MAX &&
+		!category.includes("\u0000") &&
+		category.isWellFormed() &&
+		!/\p{Cc}/u.test(category)
+	) {
+		labels.category = category;
+	}
+	return labels;
+}
+
+export function createReviewService(
+	ctrl: ControllerContext,
+	board: Pick<BoardServiceBundle, "store" | "wakeProjects">,
+): ServiceImpl<typeof ReviewService> {
 	return {
 		requestReview(req, ctx) {
 			if (!COMMIT_RE.test(req.head)) {
@@ -468,7 +569,7 @@ export function createReviewService(ctrl: ControllerContext): ServiceImpl<typeof
 			if (!req.newReviewer) {
 				try {
 					const existing = ctrl.store.reviews.get(req.id, false);
-					if (existing.state !== ReviewState.CANCELLED) {
+					if (existing.state !== ReviewState.CANCELLED && existing.state !== ReviewState.CLOSED) {
 						const same = existing.reviewers.find(
 							(rv) =>
 								rv.state === ReviewerState.IN_PROGRESS &&
@@ -491,6 +592,12 @@ export function createReviewService(ctrl: ControllerContext): ServiceImpl<typeof
 					throw hotbedError(
 						ErrorCode.Conflict,
 						`review ${r.id} is cancelled, ${stamped(r.ended)}; a cancelled review cannot be started`,
+					);
+				}
+				if (r.state === ReviewState.CLOSED) {
+					throw hotbedError(
+						ErrorCode.Conflict,
+						`review ${r.id} is closed, ${stamped(r.closed ?? r.ended)}; a closed review cannot be started`,
 					);
 				}
 				const nextId = r.reviewers.reduce((max, x) => Math.max(max, x.id), 0) + 1;
@@ -633,7 +740,7 @@ export function createReviewService(ctrl: ControllerContext): ServiceImpl<typeof
 				if (isReviewEnded(r.state)) {
 					throw hotbedError(
 						ErrorCode.Conflict,
-						`review ${r.id} is ${enumWord(ReviewStateSchema, r.state)} already, ${stamped(r.ended)}`,
+						`review ${r.id} is ${enumWord(ReviewStateSchema, r.state)} already, ${stamped(r.closed ?? r.ended)}`,
 					);
 				}
 				const stamp = enrichImplementerStamp(r, by);
@@ -645,6 +752,108 @@ export function createReviewService(ctrl: ControllerContext): ServiceImpl<typeof
 			return ctrl.store.reviews.get(req.id, true);
 		},
 
+		closeReview(req, ctx) {
+			const caller = getCaller(ctx.values);
+			const isUser = req.actorKind === ActorKind.USER;
+			const { by, project } = isUser
+				? ctrl.makeStamp(caller, {
+						sessionId: req.sessionId,
+						actorKind: ActorKind.USER,
+						reason: req.reason,
+					})
+				: ctrl.agentStamp(caller, req.sessionId, req.reason, {
+						model: req.model,
+						subagent: req.subagent,
+						t3codeThreadId: req.t3codeThreadId,
+					});
+			const { identity: boardIdentity } = resolveBoardIdentity(ctrl, caller, {
+				sessionId: isUser ? "" : req.sessionId,
+				model: req.model,
+				t3codeThreadId: req.t3codeThreadId,
+			});
+
+			let filedProject = "";
+			ctrl.store.reviews.close(req.id, by, (r, findings, saveFinding) => {
+				inProject("review", r.id, r.project, project, by);
+				if (r.state === ReviewState.CLOSED) {
+					throw hotbedError(
+						ErrorCode.Conflict,
+						`review ${r.id} is closed already, ${stamped(r.closed ?? r.ended)}`,
+					);
+				}
+				if (r.state === ReviewState.REQUESTED || r.state === ReviewState.IN_PROGRESS) {
+					throw hotbedError(
+						ErrorCode.Conflict,
+						`review ${r.id} is ${enumWord(ReviewStateSchema, r.state)}: wait for reviewers to finish before closing`,
+					);
+				}
+				if (r.state !== ReviewState.DONE) {
+					throw hotbedError(
+						ErrorCode.Conflict,
+						`review ${r.id} is ${enumWord(ReviewStateSchema, r.state)}, ${stamped(r.ended)}: only a done review can be closed`,
+					);
+				}
+				const openIds = findings
+					.filter(
+						(f) =>
+							f.decision === FindingDecision.OPEN || f.decision === FindingDecision.UNSPECIFIED,
+					)
+					.map((f) => f.id);
+				if (openIds.length > 0) {
+					throw hotbedError(
+						ErrorCode.Conflict,
+						`review ${r.id} has undecided findings (${openIds.map((id) => `#${id}`).join(", ")}): decide every finding before closing`,
+					).withSuggestion(
+						`hotbed review show ${r.id}; mark each finding fixed, defer (to file as a board issue on close), wont-fix, invalid, or dismiss`,
+					);
+				}
+				const acceptedIds = findings
+					.filter((f) => f.decision === FindingDecision.ACCEPTED)
+					.map((f) => f.id);
+				if (acceptedIds.length > 0) {
+					throw hotbedError(
+						ErrorCode.Conflict,
+						`review ${r.id} has accepted findings not yet resolved (${acceptedIds.map((id) => `#${id}`).join(", ")}): resolve every finding before closing`,
+					).withSuggestion(
+						`hotbed review fixed ${r.id} ${acceptedIds[0]} --commit HEAD (or review defer / wont-fix / invalid / dismiss)`,
+					);
+				}
+
+				const stamp = enrichImplementerStamp(r, by);
+				if (!boardIdentity.author.model && stamp.model) {
+					boardIdentity.author.model = stamp.model;
+				}
+				for (const f of findings) {
+					if (f.decision === FindingDecision.DEFERRED && f.boardTaskId === 0n) {
+						const created = board.store.createTask({
+							project: r.project,
+							re: 0,
+							text: formatDeferredFindingTaskText(r, f),
+							labels: deferredFindingLabels(r, f),
+							attachmentIds: [],
+							idempotencyKey: `review-finding:${r.id}:${f.id}`,
+							needs: [],
+							forActor: "",
+							claim: false,
+							leaseSeconds: 0,
+							identity: boardIdentity,
+							nowMs: Number(stamp.at),
+						});
+						f.boardTaskId = created.task.id;
+						saveFinding(f, "filed", stamp, `board #${created.task.id}`);
+						filedProject = created.project;
+					}
+				}
+				r.state = ReviewState.CLOSED;
+				r.closed = stamp;
+				return { stamp };
+			});
+			if (filedProject) {
+				board.wakeProjects([filedProject]);
+			}
+			return ctrl.store.reviews.get(req.id, true);
+		},
+
 		decideFindings(req, ctx) {
 			const whatMap: Partial<Record<FindingDecision, string>> = {
 				[FindingDecision.ACCEPTED]: "accepted",
@@ -652,13 +861,14 @@ export function createReviewService(ctrl: ControllerContext): ServiceImpl<typeof
 				[FindingDecision.WONT_FIX]: "wont_fix",
 				[FindingDecision.FIXED]: "fixed",
 				[FindingDecision.INVALID]: "invalid",
+				[FindingDecision.DEFERRED]: "deferred",
 				[FindingDecision.OPEN]: "reopened",
 			};
 			const what = whatMap[req.decision];
 			if (!what) {
 				throw hotbedError(
 					ErrorCode.InvalidArgs,
-					"decide a finding accepted, dismissed, wont_fix, fixed, invalid or open",
+					"decide a finding accepted, dismissed, wont_fix, deferred, fixed, invalid or open",
 				);
 			}
 			if (req.findingIds.length === 0) {
@@ -687,6 +897,12 @@ export function createReviewService(ctrl: ControllerContext): ServiceImpl<typeof
 				by,
 				(r, f) => {
 					inProject("review", r.id, r.project, project, by);
+					if (r.state === ReviewState.CLOSED) {
+						throw hotbedError(
+							ErrorCode.Conflict,
+							`review ${r.id} is closed, ${stamped(r.closed ?? r.ended)}: findings cannot be changed after a review is closed`,
+						);
+					}
 					const stamp = enrichImplementerStamp(r, by);
 					if (f.decision === req.decision) {
 						throw hotbedError(
@@ -706,7 +922,8 @@ export function createReviewService(ctrl: ControllerContext): ServiceImpl<typeof
 						req.decision === FindingDecision.FIXED &&
 						(f.decision === FindingDecision.DISMISSED ||
 							f.decision === FindingDecision.INVALID ||
-							f.decision === FindingDecision.WONT_FIX)
+							f.decision === FindingDecision.WONT_FIX ||
+							f.decision === FindingDecision.DEFERRED)
 					) {
 						throw hotbedError(
 							ErrorCode.Conflict,
@@ -760,6 +977,12 @@ export function createReviewService(ctrl: ControllerContext): ServiceImpl<typeof
 					).withSuggestion(
 						`hotbed review reopen ${r.id} ${f.id}, if the fix did not hold; or respond to the review as a whole`,
 					);
+				}
+				if (f?.decision === FindingDecision.DEFERRED && f.boardTaskId > 0n) {
+					throw hotbedError(
+						ErrorCode.Conflict,
+						`finding ${f.id} was filed as board issue #${f.boardTaskId}: comment on the board issue instead`,
+					).withSuggestion(`hotbed board reply ${f.boardTaskId} "..."`);
 				}
 				ev.by = enrichImplementerStamp(r, by);
 			});

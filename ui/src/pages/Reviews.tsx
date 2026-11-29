@@ -65,6 +65,7 @@ export const REVIEW_STATE: Record<ReviewState, { text: string; className: string
   [ReviewState.DONE]: { text: "✓ done", className: "text-good-ink" },
   [ReviewState.FAILED]: { text: "✕ failed", className: "text-critical" },
   [ReviewState.CANCELLED]: { text: "⊘ cancelled", className: "text-faint" },
+  [ReviewState.CLOSED]: { text: "✓ closed", className: "text-muted-foreground" },
 };
 
 function ReviewTable({ reviews, now, showProject }: { reviews: Review[]; now: number; showProject: boolean }) {
@@ -211,7 +212,9 @@ function ReviewTable({ reviews, now, showProject }: { reviews: Review[]; now: nu
 
 export function SeverityCounts({ r, stacked = false }: { r: Review; stacked?: boolean }) {
   const { important, preExisting, nits } = r;
-  if (important + preExisting + nits === 0) return <span className="text-faint">{r.state === ReviewState.DONE ? "none" : "—"}</span>;
+  if (important + preExisting + nits === 0) {
+    return <span className="text-faint">{r.state === ReviewState.DONE || r.state === ReviewState.CLOSED ? "none" : "—"}</span>;
+  }
   return (
     <span className={stacked ? "flex flex-col" : "flex gap-2 font-mono text-[11px]"}>
       {important > 0 && <span className="text-critical">{important} important</span>}

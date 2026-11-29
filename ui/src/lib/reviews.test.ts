@@ -1,7 +1,7 @@
 import { create } from "@bufbuild/protobuf";
 import { describe, expect, it } from "vitest";
-import { ActorKind, ReviewSchema, ReviewerSchema, StampSchema } from "../api";
-import { commitUrl, reviewerModels } from "./reviews";
+import { ActorKind, FindingDecision, FindingSchema, QuickResponse, ReviewSchema, ReviewState, ReviewerSchema, StampSchema } from "../api";
+import { commitUrl, ended, handled, quickLabel, reviewerModels } from "./reviews";
 import { actorSummary, isUserActor } from "./stamps";
 
 describe("commitUrl", () => {
@@ -41,5 +41,13 @@ describe("actor attribution and reviewer models", () => {
       ],
     });
     expect(reviewerModels(r)).toEqual(["claude-opus-4-6", "gpt-5.5-codex"]);
+  });
+
+  it("treats closed reviews as ended and filed deferred findings as handled", () => {
+    expect(ended(ReviewState.CLOSED)).toBe(true);
+    expect(ended(ReviewState.IN_PROGRESS)).toBe(false);
+    expect(handled(create(FindingSchema, { decision: FindingDecision.DEFERRED, boardTaskId: 0n }))).toBe(false);
+    expect(handled(create(FindingSchema, { decision: FindingDecision.DEFERRED, boardTaskId: 42n }))).toBe(true);
+    expect(quickLabel(QuickResponse.FILE_ISSUE)).toBe("File issue");
   });
 });

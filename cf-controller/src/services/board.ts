@@ -63,6 +63,101 @@ export interface BoardServiceBundle {
 	impl: ServiceImpl<typeof BoardService>;
 	store: BoardStore;
 	tickBoard: () => void;
+	wakeProjects: (projects: string[]) => void;
+}
+
+export function resolveBoardIdentity(
+	ctrl: ControllerContext,
+	caller: CallerIdentity,
+	opts: {
+		sessionId?: string;
+		asProfile?: string;
+		model?: string;
+		t3codeThreadId?: string;
+	},
+): { identity: BoardIdentity; sessionProject: string } {
+	const isAdmin =
+		caller.role === "owner" &&
+		(caller.orgRole === "admin" || caller.orgRole === "owner" || !caller.userId);
+	const profile = validateProfileName(opts.asProfile ?? "");
+	const sessionId = (opts.sessionId ?? "").trim();
+
+	const baseLogin = (caller.login || caller.userId || caller.hostname || "owner").trim();
+	const baseHandle = sanitizeHandlePart(baseLogin);
+	const principalId = `user:${baseLogin}`;
+
+	if (sessionId) {
+		const sess = ctrl.store.sessions.live(sessionId, ctrl.now());
+		const effProfile = profile || sess.id;
+		const actorId = `${principalId}+${effProfile}`;
+		const handle = `${baseHandle}/${effProfile}`;
+		const model = (opts.model ?? "").trim() || sess.model || "";
+		const t3Thread = (opts.t3codeThreadId ?? "").trim() || sess.t3codeThreadId || "";
+		return {
+			sessionProject: sess.project,
+			identity: {
+				isAdmin,
+				author: create(BoardAuthorSchema, {
+					actor: actorId,
+					principal: principalId,
+					profile: effProfile,
+					sessionId: sess.id,
+					model,
+					t3codeThreadId: t3Thread,
+				}),
+				actor: create(BoardActorSchema, {
+					id: actorId,
+					kind: BoardActorKind.AGENT,
+					handle,
+					name: effProfile,
+					viaName: baseHandle,
+					sessionId: sess.id,
+					verified: true,
+				}),
+			},
+		};
+	}
+
+	if (profile) {
+		const actorId = `${principalId}+${profile}`;
+		return {
+			sessionProject: "",
+			identity: {
+				isAdmin,
+				author: create(BoardAuthorSchema, {
+					actor: actorId,
+					principal: principalId,
+					profile,
+				}),
+				actor: create(BoardActorSchema, {
+					id: actorId,
+					kind: BoardActorKind.AGENT,
+					handle: `${baseHandle}/${profile}`,
+					name: profile,
+					viaName: baseHandle,
+					verified: true,
+				}),
+			},
+		};
+	}
+
+	return {
+		sessionProject: "",
+		identity: {
+			isAdmin,
+			author: create(BoardAuthorSchema, {
+				actor: principalId,
+				principal: principalId,
+			}),
+			actor: create(BoardActorSchema, {
+				id: principalId,
+				kind: BoardActorKind.PERSON,
+				handle: baseHandle,
+				name: baseHandle,
+				verified: true,
+			}),
+		},
+	};
 }
 
 /**
@@ -126,88 +221,7 @@ export function createBoardService(
 			t3codeThreadId?: string;
 		},
 	): { identity: BoardIdentity; sessionProject: string } {
-		const isAdmin =
-			caller.role === "owner" &&
-			(caller.orgRole === "admin" || caller.orgRole === "owner" || !caller.userId);
-		const profile = validateProfileName(opts.asProfile ?? "");
-		const sessionId = (opts.sessionId ?? "").trim();
-
-		const baseLogin = (caller.login || caller.userId || caller.hostname || "owner").trim();
-		const baseHandle = sanitizeHandlePart(baseLogin);
-		const principalId = `user:${baseLogin}`;
-
-		if (sessionId) {
-			const sess = ctrl.store.sessions.live(sessionId, ctrl.now());
-			const effProfile = profile || sess.id;
-			const actorId = `${principalId}+${effProfile}`;
-			const handle = `${baseHandle}/${effProfile}`;
-			const model = (opts.model ?? "").trim() || sess.model || "";
-			const t3Thread = (opts.t3codeThreadId ?? "").trim() || sess.t3codeThreadId || "";
-			return {
-				sessionProject: sess.project,
-				identity: {
-					isAdmin,
-					author: create(BoardAuthorSchema, {
-						actor: actorId,
-						principal: principalId,
-						profile: effProfile,
-						sessionId: sess.id,
-						model,
-						t3codeThreadId: t3Thread,
-					}),
-					actor: create(BoardActorSchema, {
-						id: actorId,
-						kind: BoardActorKind.AGENT,
-						handle,
-						name: effProfile,
-						viaName: baseHandle,
-						sessionId: sess.id,
-						verified: true,
-					}),
-				},
-			};
-		}
-
-		if (profile) {
-			const actorId = `${principalId}+${profile}`;
-			return {
-				sessionProject: "",
-				identity: {
-					isAdmin,
-					author: create(BoardAuthorSchema, {
-						actor: actorId,
-						principal: principalId,
-						profile,
-					}),
-					actor: create(BoardActorSchema, {
-						id: actorId,
-						kind: BoardActorKind.AGENT,
-						handle: `${baseHandle}/${profile}`,
-						name: profile,
-						viaName: baseHandle,
-						verified: true,
-					}),
-				},
-			};
-		}
-
-		return {
-			sessionProject: "",
-			identity: {
-				isAdmin,
-				author: create(BoardAuthorSchema, {
-					actor: principalId,
-					principal: principalId,
-				}),
-				actor: create(BoardActorSchema, {
-					id: principalId,
-					kind: BoardActorKind.PERSON,
-					handle: baseHandle,
-					name: baseHandle,
-					verified: true,
-				}),
-			},
-		};
+		return resolveBoardIdentity(ctrl, caller, opts);
 	}
 
 	function resolveWriteProject(
@@ -903,5 +917,5 @@ export function createBoardService(
 		},
 	};
 
-	return { impl, store, tickBoard };
+	return { impl, store, tickBoard, wakeProjects };
 }

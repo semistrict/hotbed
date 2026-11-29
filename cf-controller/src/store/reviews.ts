@@ -47,7 +47,9 @@ function reviewResponseOn(about: string, e: ReviewEvent): string {
 				? "verify"
 				: e.quick === QuickResponse.FIX_IF_VERIFIED
 					? "fix if verified"
-					: "won't fix";
+					: e.quick === QuickResponse.FILE_ISSUE
+						? "file issue"
+						: "won't fix";
 		parts.push(word);
 	}
 	if (e.text) parts.push(JSON.stringify(firstLine(e.text)));
@@ -101,7 +103,7 @@ export class ReviewStore {
 	private normalizeLegacy(r: Review): void {
 		if (r.reviewers.length === 0 && r.started) {
 			const state =
-				r.state === ReviewState.DONE
+				r.state === ReviewState.DONE || r.state === ReviewState.CLOSED
 					? ReviewerState.DONE
 					: r.state === ReviewState.FAILED
 						? ReviewerState.FAILED
@@ -317,6 +319,28 @@ export class ReviewStore {
 		});
 	}
 
+	close(
+		id: number,
+		by: Stamp,
+		edit: (
+			r: Review,
+			findings: Finding[],
+			saveFinding: (f: Finding, what: string, stamp: Stamp, eventText?: string) => void,
+		) => { stamp?: Stamp } | void,
+	): Review {
+		return this.sql.tx(() => {
+			const r = this.get(id, true);
+			const res =
+				edit(r, r.findings, (f, what, stamp, eventText) => {
+					this.saveFinding(f, what, stamp, 0, eventText);
+				}) ?? {};
+			const stamp = res.stamp ?? by;
+			r.updatedAt = stamp.at;
+			this.save(r, "closed", stamp);
+			return r;
+		});
+	}
+
 	addResponse(
 		e: ReviewEvent,
 		afterSeq: bigint,
@@ -501,7 +525,13 @@ export class ReviewStore {
 		);
 	}
 
-	private saveFinding(f: Finding, what: string, by: Stamp, reviewerId = 0): void {
+	private saveFinding(
+		f: Finding,
+		what: string,
+		by: Stamp,
+		reviewerId = 0,
+		eventText?: string,
+	): void {
 		const stored = clone(FindingSchema, f);
 		stored.responses = 0;
 		stored.quickBy = undefined;
@@ -513,7 +543,7 @@ export class ReviewStore {
 				findingId: f.id,
 				what,
 				by,
-				text: by.reason,
+				text: eventText ?? by.reason,
 				reviewerId,
 			}),
 			doc,

@@ -13,7 +13,7 @@ import { shortSha } from "./format";
 
 export const SEVERITIES: { severity: FindingSeverity; label: string; hint: string }[] = [
   { severity: FindingSeverity.IMPORTANT, label: "Important", hint: "bugs the change adds or makes worse" },
-  { severity: FindingSeverity.PRE_EXISTING, label: "Pre-existing", hint: "bugs that were there before" },
+  { severity: FindingSeverity.PRE_EXISTING, label: "Pre-existing", hint: "bugs outside the diff that were already there" },
   { severity: FindingSeverity.NIT, label: "Nits", hint: "minor issues" },
 ];
 
@@ -57,9 +57,9 @@ export function commitUrl(repo: string | null | undefined, commit: string): stri
   return repo?.startsWith("github.com/") ? `https://${repo}/commit/${commit}` : null;
 }
 
-/** Whether a finding is handled: fixed, so it takes no more responses. */
+/** Whether a finding is handled: fixed, or deferred and already filed as a board issue. */
 export function handled(f: Finding): boolean {
-  return f.decision === FindingDecision.FIXED;
+  return f.decision === FindingDecision.FIXED || (f.decision === FindingDecision.DEFERRED && f.boardTaskId > 0n);
 }
 
 /** The version reviewed in a line: 8d708783..6cb0ca1f, or 6cb0ca1f for the whole tree. */
@@ -68,12 +68,13 @@ export function versionLine(r: Review): string {
 }
 
 export function ended(st: ReviewState): boolean {
-  return st === ReviewState.DONE || st === ReviewState.FAILED || st === ReviewState.CANCELLED;
+  return st === ReviewState.DONE || st === ReviewState.FAILED || st === ReviewState.CANCELLED || st === ReviewState.CLOSED;
 }
 
 export const QUICKS: { quick: QuickResponse; label: string; hint: string }[] = [
   { quick: QuickResponse.VERIFY, label: "Verify", hint: "Check that it is real" },
   { quick: QuickResponse.FIX_IF_VERIFIED, label: "Fix if verified", hint: "Check it, and fix it if it is real" },
+  { quick: QuickResponse.FILE_ISSUE, label: "File issue", hint: "Defer and submit as a board issue when the review closes" },
   { quick: QuickResponse.WONT_FIX, label: "Won't fix", hint: "Leave it" },
 ];
 

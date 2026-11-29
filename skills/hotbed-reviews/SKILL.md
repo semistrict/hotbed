@@ -19,13 +19,18 @@ hotbed review request --model gemini-4-neon --title "Retry on lost leases" --ins
 hotbed poll                      # each reviewer's end arrives as an event; keep working meanwhile
 hotbed review show 7             # implementer, reviewers, findings (with locations, decisions, quick_by and responses)
 hotbed review accept 7 1 3 --reason "fixing"
-hotbed review dismiss 7 2 --reason "pre-existing; not this change"   # alias: reject
+hotbed review defer 7 2 --reason "pre-existing outside this diff; track separately"
+                                 # real pre-existing / out-of-diff issue: queued to be submitted as a
+                                 # normal board issue when the review is closed
+hotbed review dismiss 7 5 --reason "not actionable"                # alias: reject
 hotbed review wont-fix 7 4 --reason "intentional tradeoff; documented"
 hotbed review fixed 7 1 --commit HEAD --where lease.go:80-95 --notes "renew holds the lock"
                                  # handled: the commit in full, the files and notes optional;
                                  # the user can respond to it no more (reopen if the fix fails)
 hotbed review invalid 7 3 --evidence "expiry checks the clock under the lock (lease.go:41)"
                                  # not a real defect, with Markdown evidence; the user may dispute it
+hotbed review close 7            # once every finding is decided (none open or accepted), close the
+                                 # review and submit every deferred finding as a normal board issue
 hotbed review link 7             # the review's page in the cockpit: send it to the user
 hotbed review responses 7        # the responses since you last read them (poll says when one comes)
 ```
@@ -50,8 +55,12 @@ hotbed review finish 7 [--reviewer 1] --summary "One race, one nit."   # or: hot
   `findings`, `finish` and `fail` so each finding and report is attributed to the right reviewer.
 - A finding is ReportFindings' JSON (severity `important`, `pre_existing` or `nit`; verdict
   `CONFIRMED`, `PLAUSIBLE` or none), with any number of `locations` besides, or none. Put the
-  lines in `excerpt`: the cockpit shows them without the code. Found nothing? Report
-  `{"findings": []}`: the review's events say so.
+  lines in `excerpt`: the cockpit shows them without the code. Flag real **pre-existing**
+  (out-of-diff) issues noticed in surrounding code with `severity: "pre_existing"` — after the
+  implementer triages them (marking real out-of-scope ones `hotbed review defer`, false positives
+  `invalid`, etc.), closing the review (`hotbed review close ID`) automatically submits every
+  deferred finding as a normal board issue (ready task) in the project and links it back to the
+  finding. Found nothing? Report `{"findings": []}`: the review's events say so.
 - A reviewer that cannot reach hotbed (in a network-isolated sandbox, such as `codex exec
   --sandbox read-only`) ends its report with its findings in a fenced block whose info string is
   `json hotbed-findings`, holding that same `{"findings": [...]}` (`[]` when none survive). Its

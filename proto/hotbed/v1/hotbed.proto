@@ -5007,9 +5007,20 @@ service ReviewService {
       session: true
     };
   }
-  // DecideFindings accepts or dismisses findings, marks them won't fix,
-  // fixed (with the commit) or invalid (with evidence), or opens them
-  // again. A fixed finding is handled: it takes no more responses.
+  // Close a finished review after every finding has been decided. Any
+  // deferred findings (such as pre-existing / out-of-diff issues acknowledged
+  // by the implementer) are submitted as normal board issues in the review's
+  // project and linked back to each finding.
+  rpc CloseReview(CloseReviewRequest) returns (Review) {
+    option (command) = {
+      name: "review close"
+      session: true
+    };
+  }
+  // DecideFindings accepts or dismisses findings, defers them for board issue
+  // filing on close, marks them won't fix, fixed (with the commit) or invalid
+  // (with evidence), or opens them again. A fixed finding (or a deferred
+  // finding once filed) is handled: it takes no more responses.
   rpc DecideFindings(DecideFindingsRequest) returns (DecideFindingsResponse) {
     option (command) = {
       name: "review accept"
@@ -5093,8 +5104,26 @@ service ReviewService {
       omit: ["reason", "fix"]
     };
     option (command) = {
+      name: "review defer"
+      help: "Defer findings (e.g. pre-existing / out-of-diff issues) to be submitted as normal board issues when the review is closed."
+      session: true
+      fixed: [
+        {
+          field: "decision"
+          value: "FindingDecision.FINDING_DECISION_DEFERRED"
+        }
+      ]
+      omit: ["fix", "evidence"]
+      params: [
+        {
+          field: "reason"
+          help: "Optional context or note to include in the filed board issue."
+        }
+      ]
+    };
+    option (command) = {
       name: "review reopen"
-      help: "Make decided findings (accepted, dismissed, won't fix, fixed or invalid) undecided again."
+      help: "Make decided findings (accepted, dismissed, won't fix, deferred, fixed or invalid) undecided again."
       session: true
       fixed: [
         {
@@ -5132,12 +5161,14 @@ enum ReviewState {
   REVIEW_STATE_REQUESTED = 1;
   // A reviewer has claimed it and reports findings.
   REVIEW_STATE_IN_PROGRESS = 2;
-  // The reviewer finished it.
+  // The reviewer finished it; waiting for the implementer to triage findings and close.
   REVIEW_STATE_DONE = 3;
   // The reviewer could not finish it.
   REVIEW_STATE_FAILED = 4;
   // Withdrawn before it ended.
   REVIEW_STATE_CANCELLED = 5;
+  // Closed after every finding was decided; deferred findings were submitted as board issues.
+  REVIEW_STATE_CLOSED = 6;
 }
 
 // How much a finding matters, as ReportFindings grades it.
@@ -5145,7 +5176,8 @@ enum FindingSeverity {
   FINDING_SEVERITY_UNSPECIFIED = 0;
   // A bug the change adds or makes worse.
   FINDING_SEVERITY_IMPORTANT = 1;
-  // A bug that was there before the change.
+  // A pre-existing / out-of-diff bug noticed outside the change under review
+  // (already there before this change).
   FINDING_SEVERITY_PRE_EXISTING = 2;
   // A minor issue.
   FINDING_SEVERITY_NIT = 3;
@@ -5164,7 +5196,7 @@ enum FindingDecision {
   FINDING_DECISION_UNSPECIFIED = 0;
   // Not decided yet.
   FINDING_DECISION_OPEN = 1;
-  // To act on.
+  // To act on in this change.
   FINDING_DECISION_ACCEPTED = 2;
   // Rejected / not to act on.
   FINDING_DECISION_DISMISSED = 3;
@@ -5177,6 +5209,10 @@ enum FindingDecision {
   // Real or noted issue, intentionally left unfixed with a reason. The user
   // may still respond to dispute it.
   FINDING_DECISION_WONT_FIX = 6;
+  // Real issue outside this change's scope (e.g. pre-existing / out-of-diff):
+  // acknowledged by the implementer and queued to be submitted as a normal
+  // board issue when the review is closed.
+  FINDING_DECISION_DEFERRED = 7;
 }
 
 // The life of one reviewer pass on a review.
@@ -5220,6 +5256,8 @@ enum QuickResponse {
   QUICK_RESPONSE_FIX_IF_VERIFIED = 2;
   // Leave it.
   QUICK_RESPONSE_WONT_FIX = 3;
+  // Defer and submit as a board issue when the review is closed.
+  QUICK_RESPONSE_FILE_ISSUE = 4;
 }
 
 // A place in the reviewed version a finding is about.
@@ -5284,6 +5322,9 @@ message Finding {
   Stamp quick_by = 17;
   // 1-based Reviewer.id within this review that reported this finding (0 for legacy).
   int32 reviewer_id = 18;
+  // Board issue (task) ID submitted from this finding when the review was
+  // closed; 0 if none has been filed.
+  int64 board_task_id = 19;
 }
 
 // How a finding was fixed.
@@ -5356,6 +5397,9 @@ message Review {
   // Its page in the cockpit. The CLI and its MCP tools fill it from the
   // controller they call (cmd/hotbed/cockpit.go); the API leaves it empty.
   string cockpit_url = 28;
+  // Closed by the implementer or user after every finding was decided; unset
+  // until closed.
+  Stamp closed = 29;
 }
 
 // Something that happened to a review: a change, or a response.
@@ -5366,7 +5410,8 @@ message ReviewEvent {
   // The finding it is about; 0 for the review as a whole.
   int32 finding_id = 3;
   // requested, started, found, found none, reported, finished, failed,
-  // cancelled, accepted, dismissed, wont_fix, fixed, invalid, reopened, responded
+  // cancelled, accepted, dismissed, wont_fix, deferred, fixed, invalid,
+  // reopened, filed, closed, responded
   string what = 4;
   Stamp by = 5;
   // A response's quick response, if it gave one.
@@ -5557,6 +5602,35 @@ message CancelReviewRequest {
   string t3code_thread_id = 6 [(param) = {
     hidden: true
     default: "env:T3CODE_THREAD_ID"
+  }];
+}
+
+message CloseReviewRequest {
+  // The review's number.
+  int32 id = 1 [(param) = {positional: true}];
+  // Optional closing note.
+  string reason = 2;
+  // The closing agent's session; empty when the user closes from the cockpit
+  // or with --as-user.
+  string session_id = 3 [(param) = {
+    hidden: true
+    default: "session"
+    unless: "actor_kind"
+  }];
+  // Exact model ID of the closing agent (falls back to session/implementer model).
+  string model = 4 [(param) = {default: "env:HOTBED_MODEL"}];
+  // Optional sub-agent label/role of the closing agent.
+  string subagent = 5;
+  // T3 Code thread ID of the closing agent, if any.
+  string t3code_thread_id = 6 [(param) = {
+    hidden: true
+    default: "env:T3CODE_THREAD_ID"
+  }];
+  // Explicitly mark USER vs AGENT when closing from cockpit or CLI --as-user,
+  // which records the close as the human user's rather than an agent session's.
+  ActorKind actor_kind = 7 [(param) = {
+    name: "as-user"
+    switch_value: "ACTOR_KIND_USER"
   }];
 }
 

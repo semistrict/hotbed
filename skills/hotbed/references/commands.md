@@ -783,6 +783,20 @@ Withdraw a review that has not ended.
 | `--model` | `HOTBED_MODEL` | Exact model cancelling the review (defaults to the session's or implementer's model). |
 | `--subagent` |  | Optional sub-agent label. |
 
+### `hotbed review close ID`
+
+Close a finished review after every finding has been decided. Any deferred findings (such as pre-existing / out-of-diff issues acknowledged by the implementer) are submitted as normal board issues in the review's project and linked back to each finding.
+
+*MCP tool: `review_close` · uses `-s/--session`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `ID` |  | The review's number. |
+| `--reason` |  | Optional closing note. |
+| `--model` | `HOTBED_MODEL` | Exact model ID of the closing agent (falls back to session/implementer model). |
+| `--subagent` |  | Optional sub-agent label/role of the closing agent. |
+| `--as-user` |  | Explicitly mark USER vs AGENT when closing from cockpit or CLI --as-user, which records the close as the human user's rather than an agent session's. |
+
 ### `hotbed review accept ID FINDING...`
 
 Accept findings: you will act on them.
@@ -862,9 +876,24 @@ Mark findings invalid: not real defects, with the evidence (Markdown, citing com
 | `--subagent` |  | Optional sub-agent label/role of the deciding agent. |
 | `--as-user` |  | Explicitly mark USER vs AGENT when deciding from cockpit or CLI --as-user, which records the decision as the human user's rather than an agent session's. |
 
+### `hotbed review defer ID FINDING...`
+
+Defer findings (e.g. pre-existing / out-of-diff issues) to be submitted as normal board issues when the review is closed.
+
+*MCP tool: `review_defer` · uses `-s/--session`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `ID` |  | The review's number. |
+| `FINDING` |  | The findings' numbers. |
+| `--reason` |  | Optional context or note to include in the filed board issue. |
+| `--model` | `HOTBED_MODEL` | Exact model ID of the deciding agent (falls back to session/implementer model). |
+| `--subagent` |  | Optional sub-agent label/role of the deciding agent. |
+| `--as-user` |  | Explicitly mark USER vs AGENT when deciding from cockpit or CLI --as-user, which records the decision as the human user's rather than an agent session's. |
+
 ### `hotbed review reopen ID FINDING...`
 
-Make decided findings (accepted, dismissed, won't fix, fixed or invalid) undecided again.
+Make decided findings (accepted, dismissed, won't fix, deferred, fixed or invalid) undecided again.
 
 *MCP tool: `review_reopen` · uses `-s/--session`*
 

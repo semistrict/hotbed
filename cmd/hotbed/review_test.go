@@ -720,3 +720,106 @@ func TestReviewRespondsAsTheUserWithoutASession(t *testing.T) {
 		t.Errorf("--as-user naming calm-heron = %v, want the user's", ev)
 	}
 }
+
+// Pre-existing / out-of-diff findings flagged by a reviewer stay on the review
+// until the implementer triages every finding (deferring real out-of-scope ones)
+// and closes the review, at which point deferred findings become normal board
+// issues linked back to the finding.
+func TestReviewPreExistingDeferredToBoardOnClose(t *testing.T) {
+	t.Parallel()
+	c, _, repo := reviewCluster(t)
+
+	c.ok(nil, "review", "request", "-s", "brave-otter", "--model", "gemini-4-neon", "--title", "Tighten lease renewal")
+	c.ok(nil, "review", "start", "1", "-s", "calm-heron", "--model", "claude-opus-5-5")
+
+	findingsJSON := `{
+		"findings": [
+			{
+				"short_summary": "Renewal ignores context cancel",
+				"summary": "The new loop does not check ctx.Done().",
+				"severity": "important",
+				"category": "correctness",
+				"verdict": "CONFIRMED",
+				"file": "a.go",
+				"line": 3
+			},
+			{
+				"short_summary": "Unrelated cache never evicts",
+				"summary": "cache.go holds every entry forever (pre-existing outside this diff).",
+				"failure_scenario": "Memory grows linearly with unique keys.",
+				"severity": "pre_existing",
+				"category": "efficiency",
+				"verdict": "CONFIRMED",
+				"locations": [{"path": "cache.go", "start_line": 14, "end_line": 18, "excerpt": "c.m[k] = v\n"}]
+			},
+			{
+				"short_summary": "Old helper may nil-deref",
+				"summary": "Possible nil in old.go.",
+				"severity": "pre_existing",
+				"file": "old.go",
+				"line": 7
+			}
+		]
+	}`
+	c.okIn(findingsJSON, nil, "review", "findings", "1", "-s", "calm-heron")
+	c.ok(nil, "review", "finish", "1", "-s", "calm-heron", "--summary", "1 in-diff, 2 pre-existing")
+
+	// Closing before the implementer has triaged findings is refused.
+	if _, e := c.fails("review", "close", "1", "-s", "brave-otter"); e.Code != api.CodeConflict || !strings.Contains(e.Message, "undecided") {
+		t.Fatalf("close with open findings = %v, want CONFLICT mentioning undecided", e)
+	}
+
+	// Fix the in-diff finding, defer the real pre-existing finding, mark the other invalid.
+	c.ok(nil, "review", "fixed", "1", "1", "-s", "brave-otter", "--commit", repo.head, "--notes", "check ctx.Done")
+	dec := &pb.DecideFindingsResponse{}
+	c.ok(dec, "review", "defer", "1", "2", "-s", "brave-otter", "--reason", "real pre-existing issue; track separately")
+	if dec.Findings[0].Decision != pb.FindingDecision_FINDING_DECISION_DEFERRED || dec.Findings[0].BoardTaskId != 0 {
+		t.Fatalf("deferred finding before close = %v", dec.Findings[0])
+	}
+	c.ok(nil, "review", "invalid", "1", "3", "-s", "brave-otter", "--evidence", "old.go:2 guards nil")
+
+	// Before closing, no board task exists yet.
+	tasksBefore := &pb.ListBoardTasksResponse{}
+	c.ok(tasksBefore, "board", "task", "ls", "-s", "brave-otter")
+	if len(tasksBefore.Tasks) != 0 {
+		t.Fatalf("board tasks before close = %d, want 0", len(tasksBefore.Tasks))
+	}
+
+	// Closing submits the deferred finding as a normal board issue and links it back.
+	closed := &pb.Review{}
+	c.ok(closed, "review", "close", "1", "-s", "brave-otter", "--reason", "triaged all findings")
+	if closed.State != pb.ReviewState_REVIEW_STATE_CLOSED || closed.Closed.GetSession() != "brave-otter" {
+		t.Fatalf("closed review = %v", closed)
+	}
+	if closed.Findings[0].BoardTaskId != 0 || closed.Findings[2].BoardTaskId != 0 {
+		t.Fatalf("non-deferred findings should not have board_task_id: f1=%d f3=%d", closed.Findings[0].BoardTaskId, closed.Findings[2].BoardTaskId)
+	}
+	taskID := closed.Findings[1].BoardTaskId
+	if taskID <= 0 {
+		t.Fatalf("deferred finding should have board_task_id > 0, got %d", taskID)
+	}
+
+	// The created issue is a normal ready board task readable via `hotbed board read`.
+	tasksAfter := &pb.ListBoardTasksResponse{}
+	c.ok(tasksAfter, "board", "task", "ls", "-s", "brave-otter")
+	if len(tasksAfter.Tasks) != 1 || tasksAfter.Tasks[0].Message.Id != taskID ||
+		tasksAfter.Tasks[0].Message.Task.State != pb.BoardTaskState_BOARD_TASK_STATE_READY {
+		t.Fatalf("board tasks after close = %v", tasksAfter.Tasks)
+	}
+	thread := &pb.GetBoardThreadResponse{}
+	c.ok(thread, "board", "read", fmt.Sprint(taskID))
+	if !strings.Contains(thread.Message.Text, "# Unrelated cache never evicts") ||
+		!strings.Contains(thread.Message.Text, "cache.go:14-18") ||
+		!strings.Contains(thread.Message.Text, "real pre-existing issue; track separately") ||
+		thread.Message.Labels["review"] != "1" || thread.Message.Labels["pre-existing"] != "yes" {
+		t.Fatalf("filed board thread = %+v", thread.Message)
+	}
+
+	// Post-close: cannot defer/reopen or close again.
+	if _, e := c.fails("review", "reopen", "1", "2", "-s", "brave-otter"); e.Code != api.CodeConflict {
+		t.Errorf("reopen after close = %v, want CONFLICT", e)
+	}
+	if _, e := c.fails("review", "close", "1", "-s", "brave-otter"); e.Code != api.CodeConflict {
+		t.Errorf("close twice = %v, want CONFLICT", e)
+	}
+}

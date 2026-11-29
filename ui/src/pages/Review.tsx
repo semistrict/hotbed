@@ -123,10 +123,17 @@ function ReviewView({ s, r }: { s: Snapshot; r: Review }) {
               <StampLine actor st={r.requested} now={now} />
             </Fact>
           )}
-          <Fact label={r.state === ReviewState.DONE ? "finished" : r.state === ReviewState.FAILED ? "failed" : r.state === ReviewState.CANCELLED ? "cancelled" : "ended"}>
+          <Fact label={r.state === ReviewState.DONE || r.state === ReviewState.CLOSED ? "finished" : r.state === ReviewState.FAILED ? "failed" : r.state === ReviewState.CANCELLED ? "cancelled" : "ended"}>
             {r.ended ? <StampLine actor st={r.ended} now={now} /> : <span className="text-faint">not yet</span>}
           </Fact>
+          {r.closed && (
+            <Fact label="closed">
+              <StampLine actor st={r.closed} now={now} />
+            </Fact>
+          )}
         </dl>
+
+        {r.state === ReviewState.DONE && <CloseReviewBar r={r} />}
 
         <div className="mt-4 border-t border-border pt-3">
           <div className="eyebrow">reviewers ({r.reviewers.length})</div>
@@ -159,7 +166,13 @@ function ReviewView({ s, r }: { s: Snapshot; r: Review }) {
 
       {r.findings.length === 0 ? (
         <Card>
-          <Empty>{r.state === ReviewState.DONE ? "The reviewer found nothing." : ended(r.state) ? "No findings." : "No findings yet; the page follows the review as it goes."}</Empty>
+          <Empty>
+            {r.state === ReviewState.DONE || r.state === ReviewState.CLOSED
+              ? "The reviewer found nothing."
+              : ended(r.state)
+                ? "No findings."
+                : "No findings yet; the page follows the review as it goes."}
+          </Empty>
         </Card>
       ) : (
         groups.map((g) => {
@@ -268,9 +281,52 @@ const DECISION: Record<FindingDecision, { text: string; className: string }> = {
   [FindingDecision.ACCEPTED]: { text: "✓ accepted", className: "text-good-ink border-good/40" },
   [FindingDecision.DISMISSED]: { text: "⊘ dismissed", className: "text-faint border-border" },
   [FindingDecision.WONT_FIX]: { text: "⊘ won't fix", className: "text-warning-ink border-warning/40" },
+  [FindingDecision.DEFERRED]: { text: "↗ deferred", className: "text-frost border-frost/40 bg-frost/10" },
   [FindingDecision.FIXED]: { text: "✓ fixed", className: "text-good-ink border-good/40 bg-good/10" },
   [FindingDecision.INVALID]: { text: "✗ invalid", className: "text-faint border-border" },
 };
+
+function CloseReviewBar({ r }: { r: Review }) {
+  const qc = useQueryClient();
+  const unresolved = r.findings.filter(
+    (f) => f.decision === FindingDecision.OPEN || f.decision === FindingDecision.UNSPECIFIED || f.decision === FindingDecision.ACCEPTED,
+  );
+  const deferredCount = r.findings.filter((f) => f.decision === FindingDecision.DEFERRED).length;
+  const close = useMutation({
+    mutationFn: () => clients.reviews.closeReview({ id: r.id, actorKind: ActorKind.USER }),
+    onSettled: () =>
+      Promise.all([
+        qc.invalidateQueries({ queryKey: ["review", r.id] }),
+        qc.invalidateQueries({ queryKey: ["reviews"] }),
+        qc.invalidateQueries({ queryKey: ["board"] }),
+        qc.invalidateQueries({ queryKey: ["snapshot"] }),
+      ]),
+  });
+  return (
+    <div className="mt-4 flex flex-wrap items-center gap-3 border-t border-border pt-3">
+      <Button
+        type="button"
+        size="sm"
+        variant={unresolved.length === 0 ? "default" : "outline"}
+        disabled={unresolved.length > 0 || close.isPending}
+        onClick={() => close.mutate()}
+        className="text-[12px]"
+      >
+        {close.isPending
+          ? "Closing…"
+          : deferredCount > 0
+            ? `Close review & file ${deferredCount} board issue${deferredCount === 1 ? "" : "s"}`
+            : "Close review"}
+      </Button>
+      {unresolved.length > 0 && (
+        <span className="font-mono text-[11px] text-muted-foreground">
+          {unresolved.length} finding{unresolved.length === 1 ? "" : "s"} still undecided or accepted
+        </span>
+      )}
+      {close.error && <span className="font-mono text-[11px] text-critical">{String(close.error)}</span>}
+    </div>
+  );
+}
 
 function FindingCard({ r, f, now, delay }: { r: Review; f: Finding; now: number; delay: number }) {
   const decision = DECISION[f.decision] ?? DECISION[FindingDecision.OPEN];
@@ -330,6 +386,7 @@ function FindingCard({ r, f, now, delay }: { r: Review; f: Finding; now: number;
         ))}
         {f.fix && <FixNote r={r} f={f} now={now} />}
         {f.evidence && <Evidence f={f} now={now} />}
+        {(f.decision === FindingDecision.DEFERRED || f.boardTaskId > 0n) && <DeferredNote f={f} />}
         {f.quick !== QuickResponse.UNSPECIFIED && (
           <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border/70 bg-muted/30 px-2.5 py-1.5 text-[11.5px]">
             <span className="rounded-md bg-ember-wash px-1.5 py-0.5 font-mono text-[10.5px] text-primary">{quickLabel(f.quick)}</span>
@@ -395,6 +452,26 @@ function Evidence({ f, now }: { f: Finding; now: number }) {
         )}
       </div>
       <Markdown className="text-[12.5px] leading-relaxed text-foreground">{f.evidence}</Markdown>
+    </div>
+  );
+}
+
+/** A finding deferred out of this diff: queued until close, then linked to its normal board issue. */
+function DeferredNote({ f }: { f: Finding }) {
+  if (f.boardTaskId > 0n) {
+    return (
+      <div className="flex flex-wrap items-baseline gap-x-2 rounded-lg border border-frost/40 bg-frost/5 px-3 py-2 text-[12.5px]">
+        <span className="eyebrow">board issue</span>
+        <Link to="/board/$id" params={{ id: String(f.boardTaskId) }} className="font-mono font-medium text-frost hover:underline">
+          #{String(f.boardTaskId)}
+        </Link>
+        <span className="text-muted-foreground">submitted when this review closed</span>
+      </div>
+    );
+  }
+  return (
+    <div className="rounded-lg border border-border/70 bg-muted/30 px-3 py-2 text-[12px] text-muted-foreground">
+      Deferred — will be submitted as a normal board issue when this review is closed.
     </div>
   );
 }
