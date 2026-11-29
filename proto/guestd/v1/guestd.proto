@@ -86,6 +86,12 @@ service GuestService {
     option idempotency_level = NO_SIDE_EFFECTS;
   }
 
+  // DownloadFiles streams a tar archive of files and directories of the
+  // guest (hotbed.v1.WorkspaceService.DownloadFiles).
+  rpc DownloadFiles(DownloadFilesRequest) returns (stream hotbed.v1.FileArchiveChunk) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
   // Shutdown flushes filesystems and optionally stops commands and powers off the VM.
   rpc Shutdown(ShutdownRequest) returns (ShutdownResponse) {
     option idempotency_level = IDEMPOTENT;
@@ -256,6 +262,11 @@ message GetFileRequest {
   string repo = 1;
   string base_commit = 2;
   string rel_path = 3;
+}
+
+message DownloadFilesRequest {
+  // Absolute paths in the guest, each archived under its last element.
+  repeated string paths = 1;
 }
 
 message ShutdownRequest {

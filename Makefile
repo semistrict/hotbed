@@ -16,6 +16,8 @@ sqlc:
 
 proto:
 	go tool buf generate
+	# vp check refuses the controller's generated code unformatted.
+	pnpm -C cf-controller exec vp fmt src/gen
 
 skills:
 	go generate ./skills

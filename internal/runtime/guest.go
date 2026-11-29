@@ -300,6 +300,14 @@ func (g *GuestRuntime) GetFile(ctx context.Context, wsID, repo, baseCommit, relP
 	return c.GetFile(ctx, repo, baseCommit, relPath)
 }
 
+func (g *GuestRuntime) DownloadFiles(ctx context.Context, wsID string, paths []string, send func(*pb.FileArchiveChunk) error) error {
+	c, err := g.client(ctx, wsID)
+	if err != nil {
+		return err
+	}
+	return c.DownloadFiles(ctx, paths, send)
+}
+
 func (g *GuestRuntime) DialPort(ctx context.Context, wsID string, port uint16) (net.Conn, error) {
 	c, err := g.vms.ClientFor(wsID)
 	if err != nil {

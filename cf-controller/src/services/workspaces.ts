@@ -16,6 +16,8 @@ import {
 	GetDaemonLogsRequestSchema,
 	GetDaemonLogsResponseSchema,
 	GetFileRequestSchema,
+	DownloadFilesRequestSchema,
+	FileArchiveChunkSchema,
 	GetLogLinesRequestSchema,
 	GetProfileRequestSchema,
 	GetWorkspaceRequestSchema,
@@ -1487,6 +1489,25 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 					req,
 					FileContentSchema,
 					WORKER_RPC_TIMEOUT_MS,
+				);
+			} catch (err) {
+				throw fromWorkerError(host, err);
+			}
+		},
+
+		async *downloadFiles(req, ctx) {
+			// Relayed as the caller reads it (the tunnel's window): an
+			// archive of any size passes through, never kept whole.
+			const { host, row } = workspaceOf(req.workspaceId);
+			try {
+				yield* ctrl.tunnel.callServerStream(
+					row.node,
+					host,
+					"/hotbed.v1.WorkspaceService/DownloadFiles",
+					DownloadFilesRequestSchema,
+					req,
+					FileArchiveChunkSchema,
+					ctx.signal,
 				);
 			} catch (err) {
 				throw fromWorkerError(host, err);

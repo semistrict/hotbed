@@ -272,6 +272,21 @@ says what it left out and how to get it; it ends with the command's state and th
 `--no-newline`). The cockpit's command page shows the output as lines and, for one in a
 terminal, the terminal itself.
 
+## Getting files out: workspace download
+
+`hotbed workspace download PATH... [-o DIR]` copies files and directories out of the session's
+workspace (`-w ID` for another, `--node` when it has several) into `DIR` (default `.`, made if
+missing): a path below `/work` starts with its repo (`app/target/release/app`), or give it
+absolute (`/var/log/app.log`). Each lands under its last element, a directory with all it holds,
+replacing what is there by that name. It streams, so any size works (gigabytes), byte for byte,
+with permission bits, modification times and symlinks (copied as links, never followed); special
+files (sockets, devices, FIFOs) are left out and named. It prints what it wrote (`--json`: files,
+dirs, symlinks, bytes). A command's `/tmp` is its own and gone once it ends: write what you want
+to keep below `/work`.
+
+**Never** fetch files by printing them from a run (`hotbed run -- bash -c 'tar c DIR | base64' |
+base64 -d | tar x`): a run's output is for reading, and is cut at `--max-output`.
+
 ## Time limits
 
 A command that hangs (a deadlocked test) must not hold you, or the node, for hours:

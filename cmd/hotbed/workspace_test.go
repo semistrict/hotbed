@@ -1,8 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
+	"math/rand/v2"
+	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -198,5 +202,98 @@ func TestWorkspaceAndCommandProjectFiltering(t *testing.T) {
 	c.ok(ps, "ps", "--all")
 	if got := cmdIDs(ps); len(got) != 2 || !slices.Contains(got, cmdA.Id) || !slices.Contains(got, cmdB.Id) {
 		t.Errorf("ps --all = %v, want both commands", got)
+	}
+}
+
+// download copies files and directories out of a workspace, through the
+// controller, byte for byte: a binary file past 1 MiB (past one chunk of
+// the stream and one tunnel message), a directory tree with an executable
+// and a symlink, and what a command made there.
+func TestWorkspaceDownload(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t)
+	origin := upstream(t)
+	c.addRepo(origin)
+	const S = "deft-otter"
+	c.ok(nil, "session", "start", S)
+	agent := filepath.Join(t.TempDir(), "agent")
+	gitIn(t, filepath.Dir(agent), "clone", "--quiet", origin, agent)
+
+	data := make([]byte, 1<<20+333_333)
+	r := rand.New(rand.NewPCG(7, 11))
+	for i := range data {
+		data[i] = byte(r.UintN(256))
+	}
+	if err := os.MkdirAll(filepath.Join(agent, "out/sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agent, "out/data.bin"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agent, "out/tool.sh"), []byte("#!/bin/sh\necho hi\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(agent, "out/sub/notes.txt"), "notes\n")
+	if err := os.Symlink("sub/notes.txt", filepath.Join(agent, "out/link")); err != nil {
+		t.Fatal(err)
+	}
+	c.chdir(agent)
+	// A command makes a file of its own, 2 MiB of a pattern, beside them.
+	if code, out, errOut := c.hotbed("run", "-s", S, "-r", "app", "--mem", "1G", "--", "sh", "-c",
+		`awk 'BEGIN { for (i = 0; i < 131072; i++) printf "%015d\n", i }' > made.txt`); code != 0 {
+		t.Fatalf("run: exit %d, stdout %q, stderr %q", code, out, errOut)
+	}
+	ws := &pb.Workspace{}
+	c.ok(ws, "workspace", "show", "-s", S)
+
+	dst := t.TempDir()
+	got := downloadResult{}
+	c.ok(&got, "workspace", "download", "-s", S, "-o", dst, "app/out", "app/made.txt")
+	if want := (downloadResult{Workspace: ws.Id, Dir: dst, Files: 4, Dirs: 2, Symlinks: 1, Bytes: int64(len(data)) + 18 + 6 + 131072*16}); !reflect.DeepEqual(got, want) {
+		t.Errorf("workspace download = %+v, want %+v", got, want)
+	}
+	var made strings.Builder
+	for i := range 131072 {
+		fmt.Fprintf(&made, "%015d\n", i)
+	}
+	for _, f := range []struct {
+		rel  string
+		data []byte
+		mode os.FileMode
+	}{
+		{"out/data.bin", data, 0o644},
+		{"out/tool.sh", []byte("#!/bin/sh\necho hi\n"), 0o755},
+		{"out/sub/notes.txt", []byte("notes\n"), 0o644},
+		{"made.txt", []byte(made.String()), 0o644},
+	} {
+		p := filepath.Join(dst, f.rel)
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Error(err)
+			continue
+		}
+		if !bytes.Equal(b, f.data) {
+			t.Errorf("%s: %d bytes that differ from the %d in the workspace", f.rel, len(b), len(f.data))
+		}
+		if fi, err := os.Lstat(p); err != nil || fi.Mode() != f.mode {
+			t.Errorf("%s: mode %v, %v; want %v", f.rel, fi.Mode(), err, f.mode)
+		}
+	}
+	if target, err := os.Readlink(filepath.Join(dst, "out/link")); err != nil || target != "sub/notes.txt" {
+		t.Errorf("out/link -> %q, %v; want -> sub/notes.txt", target, err)
+	}
+
+	// The same by the workspace's ID, by an absolute path, into a directory
+	// made for it, relative to where it is run.
+	c.ok(nil, "workspace", "download", "-w", ws.Id, "-o", "fetched", "/work/app/out/sub")
+	if b, err := os.ReadFile(filepath.Join(agent, "fetched/sub/notes.txt")); err != nil || string(b) != "notes\n" {
+		t.Errorf("download -w into fetched: %q, %v", b, err)
+	}
+
+	if _, e := c.fails("workspace", "download", "-s", S, "-o", dst, "app/missing"); e.Code != api.CodeNotFound || e.Message != "/work/app/missing: no such file or directory in the workspace" {
+		t.Errorf("download of a missing path: %+v", e)
+	}
+	if _, e := c.fails("workspace", "download", "-s", S, "-o", dst, "app/out/sub/notes.txt", "/tmp/notes.txt"); e.Code != api.CodeInvalidArgs {
+		t.Errorf("download of two paths of one name: %+v", e)
 	}
 }

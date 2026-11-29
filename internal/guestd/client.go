@@ -484,6 +484,33 @@ func (c *Client) GetFile(ctx context.Context, repo, baseCommit, relPath string) 
 	})
 }
 
+// DownloadFiles streams a tar archive of the guest's absolute paths to send,
+// one FileArchiveChunk at a time.
+func (c *Client) DownloadFiles(ctx context.Context, paths []string, send func(*pb.FileArchiveChunk) error) error {
+	stream, err := retryUnary(ctx, func() (guestdv1connect.GuestServiceDownloadFilesClientStream, error) {
+		return c.rpc.DownloadFiles(ctx, &guestdv1.DownloadFilesRequest{Paths: paths})
+	})
+	if err != nil {
+		return decodeGuestError(err, "downloading files")
+	}
+	defer stream.Close()
+	for {
+		ch, err := stream.Receive()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return decodeGuestError(err, "downloading files")
+		}
+		if err := send(ch); err != nil {
+			return err
+		}
+	}
+}
+
 // Shutdown asks the guest agent to flush filesystems and optionally stop
 // commands / power off the VM.
 func (c *Client) Shutdown(ctx context.Context, req *guestdv1.ShutdownRequest) error {

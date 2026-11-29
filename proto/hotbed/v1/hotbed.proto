@@ -408,6 +408,13 @@ service WorkspaceService {
   rpc GetFile(GetFileRequest) returns (FileContent) {
     option idempotency_level = IDEMPOTENT;
   }
+  // DownloadFiles streams a tar archive of files and directories of a
+  // workspace, of any size: hotbed workspace download unpacks it. The
+  // controller relays it from the workspace's worker, at the pace its caller
+  // reads it.
+  rpc DownloadFiles(DownloadFilesRequest) returns (stream FileArchiveChunk) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
   rpc RunCommand(RunCommandRequest) returns (Command);
   // OpenShell issues a single-use, short-lived SSH ticket for an interactive
   // shell (or command) in a workspace on this worker.
@@ -1695,6 +1702,26 @@ message FileContent {
   string text = 2;
   // Line numbers (1-based) the workspace changed against its base.
   repeated int32 changed_lines = 3;
+}
+
+message DownloadFilesRequest {
+  string workspace_id = 1;
+  // Files or directories of the workspace: below /work (hotbed/go.mod, its
+  // repo first), or absolute (/work/hotbed/bin, /var/log/x). Each is
+  // archived under its last element, a directory with all it holds; no two
+  // may share one. A command's /tmp is its own, gone when it ends.
+  repeated string paths = 2;
+}
+
+// FileArchiveChunk is the next bytes of a tar archive (USTAR, PAX where a
+// name or size needs it) of the files a DownloadFiles named: regular files,
+// directories and symlinks, with their permission bits and modification
+// times, no owners. Special files (sockets, devices, FIFOs) are left out,
+// and named in skipped.
+message FileArchiveChunk {
+  bytes data = 1;
+  // Paths in the archive of special files left out of it.
+  repeated string skipped = 2;
 }
 
 // ---- commands -----------------------------------------------------------

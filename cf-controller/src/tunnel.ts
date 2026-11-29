@@ -35,7 +35,9 @@ export interface WorkerSocketAttachment {
  * Wire protocol over the worker <-> controller WebSocket tunnel (/ws/worker).
  *
  * Controller -> Worker:
- *   { type: "rpc_req", id, procedure, body (base64 proto), stream: boolean, clientStream?: boolean }
+ *   { type: "rpc_req", id, procedure, body (base64 proto), stream: boolean, clientStream?: boolean, window? }
+ *                                                    window: a server stream's bytes the worker may send unacknowledged
+ *   { type: "rpc_ack", id, bytes }                   bytes more of a server stream's messages passed on to its caller
  *   { type: "rpc_send", id, body (base64 proto) }   one request message of a clientStream call
  *   { type: "rpc_close_send", id }                   its request messages end
  *   { type: "rpc_cancel", id }
@@ -59,6 +61,12 @@ export type TunnelDownMessage =
 			body: string;
 			stream: boolean;
 			clientStream?: boolean;
+			window?: number;
+	  }
+	| {
+			type: "rpc_ack";
+			id: string;
+			bytes: number;
 	  }
 	| {
 			type: "rpc_send";
@@ -148,6 +156,8 @@ export interface PipeEnd {
 interface PendingUnary {
 	kind: "unary";
 	nodeId: string;
+	host: string;
+	procedure: string;
 	ws: WebSocket;
 	resolve: (bytes: Uint8Array) => void;
 	reject: (err: Error) => void;
@@ -158,6 +168,8 @@ interface PendingUnary {
 interface PendingStream {
 	kind: "stream";
 	nodeId: string;
+	host: string;
+	procedure: string;
 	ws: WebSocket;
 	queue: Uint8Array[];
 	queuedBytes: number;
@@ -168,9 +180,53 @@ interface PendingStream {
 }
 
 const MAX_STREAM_QUEUE_BYTES = 16 * 1024 * 1024;
+/**
+ * How many bytes of a server stream's messages a worker sends before the
+ * controller acknowledges them (rpc_ack), as it passes them on at the pace
+ * its caller reads them: well inside MAX_STREAM_QUEUE_BYTES, so a stream of
+ * any size (a DownloadFiles of gigabytes) never outruns it. A worker from
+ * before windows ignores it, and the limit stands alone.
+ */
+export const STREAM_WINDOW_BYTES = 8 * 1024 * 1024;
+/** Acknowledge a stream's bytes in batches of this many, not per message. */
+const STREAM_ACK_BYTES = 1024 * 1024;
 const DEFAULT_RECONNECT_WAIT_MS = 5_000;
 
 type PendingCall = PendingUnary | PendingStream;
+
+/**
+ * A worker's rpc_err as the error its caller gets. The controller deploys
+ * before its workers, so a new procedure meets workers built before it,
+ * which have no handler for it: they refuse it as unimplemented
+ * ('procedure "X" not registered'), or, before the tunnel's streams said
+ * HTTP/2, a stream as INTERNAL "HTTP Version Not Supported" (Connect's 505
+ * for a stream of unknown type over HTTP/1.1). Say what that means.
+ */
+function workerRpcError(
+	msg: Extract<TunnelUpMessage, { type: "rpc_err" }>,
+	call: { host: string; procedure: string },
+): HotbedError {
+	const code = (msg.code as HotbedError["code"]) || ErrorCode.Internal;
+	const message = msg.message ?? "";
+	const unknown =
+		(code === ErrorCode.PlatformNotSupported &&
+			message === `procedure "${call.procedure}" not registered`) ||
+		(code === ErrorCode.Internal && message === "HTTP Version Not Supported");
+	if (unknown) {
+		return hotbedError(
+			ErrorCode.PlatformNotSupported,
+			`${call.host}'s worker does not serve ${call.procedure}: its build predates the controller's`,
+			{
+				suggestion:
+					"it serves it once it upgrades to the controller's build: hotbed nodes shows each worker's",
+			},
+		);
+	}
+	return new HotbedError(code, message || "worker RPC failed", {
+		suggestion: msg.suggestion ?? "",
+		retryable: Boolean(msg.retryable),
+	});
+}
 
 function encodeBase64(bytes: Uint8Array): string {
 	let bin = "";
@@ -434,11 +490,7 @@ export class WorkerTunnelHub {
 		}
 
 		if (msg.type === "rpc_err") {
-			const err = new HotbedError(
-				(msg.code as HotbedError["code"]) || ErrorCode.Internal,
-				msg.message || "worker RPC failed",
-				{ suggestion: msg.suggestion ?? "", retryable: Boolean(msg.retryable) },
-			);
+			const err = workerRpcError(msg, call);
 			if (call.kind === "unary") {
 				clearTimeout(call.timer);
 				call.cleanup?.();
@@ -584,6 +636,8 @@ export class WorkerTunnelHub {
 					this.pending.set(id, {
 						kind: "unary",
 						nodeId,
+						host,
+						procedure,
 						ws: curSock.ws,
 						resolve,
 						reject,
@@ -661,11 +715,14 @@ export class WorkerTunnelHub {
 			procedure,
 			body,
 			stream: true,
+			window: STREAM_WINDOW_BYTES,
 		};
 		const frameJSON = JSON.stringify(frame);
 		const state: PendingStream = {
 			kind: "stream",
 			nodeId,
+			host,
+			procedure,
 			ws: sock.ws,
 			queue: [],
 			queuedBytes: 0,
@@ -725,12 +782,26 @@ export class WorkerTunnelHub {
 			);
 		}
 
+		// Bytes passed on to the caller the worker has not been told of.
+		let unacked = 0;
 		try {
 			while (true) {
 				while (state.queue.length > 0) {
 					const bytes = state.queue.shift()!;
 					state.queuedBytes = Math.max(0, state.queuedBytes - bytes.byteLength);
 					yield fromBinary(resSchema, bytes);
+					// The caller asked for the next: it has this one.
+					unacked += bytes.byteLength;
+					if (unacked >= STREAM_ACK_BYTES && !state.done) {
+						try {
+							state.ws.send(
+								JSON.stringify({ type: "rpc_ack", id, bytes: unacked } satisfies TunnelDownMessage),
+							);
+						} catch {
+							// The socket is gone; its close fails the call.
+						}
+						unacked = 0;
+					}
 				}
 				if (state.error) throw state.error;
 				if (state.done) return;
@@ -814,6 +885,8 @@ export class WorkerTunnelHub {
 			this.pending.set(id, {
 				kind: "unary",
 				nodeId,
+				host,
+				procedure,
 				ws: sock.ws,
 				resolve,
 				reject,

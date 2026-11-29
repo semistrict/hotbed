@@ -182,6 +182,9 @@ const (
 	WorkspaceServiceListFilesProcedure = "/hotbed.v1.WorkspaceService/ListFiles"
 	// WorkspaceServiceGetFileProcedure is the procedure name of the WorkspaceService's GetFile RPC.
 	WorkspaceServiceGetFileProcedure = "/hotbed.v1.WorkspaceService/GetFile"
+	// WorkspaceServiceDownloadFilesProcedure is the procedure name of the WorkspaceService's
+	// DownloadFiles RPC.
+	WorkspaceServiceDownloadFilesProcedure = "/hotbed.v1.WorkspaceService/DownloadFiles"
 	// WorkspaceServiceRunCommandProcedure is the procedure name of the WorkspaceService's RunCommand
 	// RPC.
 	WorkspaceServiceRunCommandProcedure = "/hotbed.v1.WorkspaceService/RunCommand"
@@ -2408,6 +2411,14 @@ var (
 			IdempotencyLevel: connect.IdempotencyIdempotent,
 		}
 	})
+	workspaceServiceDownloadFilesSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType:       connect.StreamTypeServer,
+			Schema:           v1.File_hotbed_v1_hotbed_proto.Services().ByName("WorkspaceService").Methods().ByName("DownloadFiles"),
+			Procedure:        WorkspaceServiceDownloadFilesProcedure,
+			IdempotencyLevel: connect.IdempotencyNoSideEffects,
+		}
+	})
 	workspaceServiceRunCommandSpec = sync.OnceValue(func() connect.Spec {
 		return connect.Spec{
 			StreamType: connect.StreamTypeUnary,
@@ -2574,6 +2585,11 @@ type WorkspaceServiceClient interface {
 	Sync(context.Context) (WorkspaceServiceSyncClientStream, error)
 	ListFiles(context.Context, *v1.ListFilesRequest) (*v1.ListFilesResponse, error)
 	GetFile(context.Context, *v1.GetFileRequest) (*v1.FileContent, error)
+	// DownloadFiles streams a tar archive of files and directories of a
+	// workspace, of any size: hotbed workspace download unpacks it. The
+	// controller relays it from the workspace's worker, at the pace its caller
+	// reads it.
+	DownloadFiles(context.Context, *v1.DownloadFilesRequest) (WorkspaceServiceDownloadFilesClientStream, error)
 	RunCommand(context.Context, *v1.RunCommandRequest) (*v1.Command, error)
 	// OpenShell issues a single-use, short-lived SSH ticket for an interactive
 	// shell (or command) in a workspace on this worker.
@@ -2717,6 +2733,27 @@ func (s WorkspaceServiceSyncClientStream) CloseAndReceive() (*v1.SyncResponse, e
 	return &res, nil
 }
 
+// WorkspaceServiceDownloadFilesClientStream is the client stream for the WorkspaceService's
+// DownloadFiles RPC.
+type WorkspaceServiceDownloadFilesClientStream struct {
+	stream connect.ClientStream
+}
+
+// Receive returns the next response message from the server.
+func (s WorkspaceServiceDownloadFilesClientStream) Receive() (*v1.FileArchiveChunk, error) {
+	var res v1.FileArchiveChunk
+	if err := s.stream.Receive(&res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+// Close releases the stream's resources. It is idempotent and is typically deferred to clean up a
+// stream abandoned before io.EOF.
+func (s WorkspaceServiceDownloadFilesClientStream) Close() error {
+	return s.stream.Close()
+}
+
 // WorkspaceServiceFollowLogClientStream is the client stream for the WorkspaceService's FollowLog
 // RPC.
 type WorkspaceServiceFollowLogClientStream struct {
@@ -2796,6 +2833,11 @@ type WorkspaceServiceHandler interface {
 	Sync(context.Context, WorkspaceServiceSyncServerStream) (*v1.SyncResponse, error)
 	ListFiles(context.Context, *v1.ListFilesRequest) (*v1.ListFilesResponse, error)
 	GetFile(context.Context, *v1.GetFileRequest) (*v1.FileContent, error)
+	// DownloadFiles streams a tar archive of files and directories of a
+	// workspace, of any size: hotbed workspace download unpacks it. The
+	// controller relays it from the workspace's worker, at the pace its caller
+	// reads it.
+	DownloadFiles(context.Context, *v1.DownloadFilesRequest, WorkspaceServiceDownloadFilesServerStream) error
 	RunCommand(context.Context, *v1.RunCommandRequest) (*v1.Command, error)
 	// OpenShell issues a single-use, short-lived SSH ticket for an interactive
 	// shell (or command) in a workspace on this worker.
@@ -2896,6 +2938,7 @@ func RegisterWorkspaceServiceHandler(server *connect.Server, svc WorkspaceServic
 		connect.Method{Spec: workspaceServiceSyncSpec(), Handler: adapter.sync},
 		connect.Method{Spec: workspaceServiceListFilesSpec(), Handler: adapter.listFiles},
 		connect.Method{Spec: workspaceServiceGetFileSpec(), Handler: adapter.getFile},
+		connect.Method{Spec: workspaceServiceDownloadFilesSpec(), Handler: adapter.downloadFiles},
 		connect.Method{Spec: workspaceServiceRunCommandSpec(), Handler: adapter.runCommand},
 		connect.Method{Spec: workspaceServiceOpenShellSpec(), Handler: adapter.openShell},
 		connect.Method{Spec: workspaceServiceGetCommandSpec(), Handler: adapter.getCommand},
@@ -2947,6 +2990,22 @@ func (s WorkspaceServiceSyncServerStream) Receive() (*v1.SyncRequest, error) {
 		return nil, err
 	}
 	return &req, nil
+}
+
+// WorkspaceServiceDownloadFilesServerStream is the server stream for the WorkspaceService's
+// DownloadFiles RPC.
+type WorkspaceServiceDownloadFilesServerStream struct {
+	stream connect.ServerStream
+}
+
+// SendHeaders flushes the response headers without a message. The first Send does this implicitly.
+func (s WorkspaceServiceDownloadFilesServerStream) SendHeaders() error {
+	return s.stream.SendHeaders()
+}
+
+// Send sends a response message to the client.
+func (s WorkspaceServiceDownloadFilesServerStream) Send(res *v1.FileArchiveChunk) error {
+	return s.stream.Send(res)
 }
 
 // WorkspaceServiceFollowLogServerStream is the server stream for the WorkspaceService's FollowLog
@@ -3030,6 +3089,10 @@ func (UnimplementedWorkspaceServiceHandler) ListFiles(context.Context, *v1.ListF
 
 func (UnimplementedWorkspaceServiceHandler) GetFile(context.Context, *v1.GetFileRequest) (*v1.FileContent, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.WorkspaceService.GetFile is not implemented")
+}
+
+func (UnimplementedWorkspaceServiceHandler) DownloadFiles(context.Context, *v1.DownloadFilesRequest, WorkspaceServiceDownloadFilesServerStream) error {
+	return connect.NewError(connect.CodeUnimplemented, "hotbed.v1.WorkspaceService.DownloadFiles is not implemented")
 }
 
 func (UnimplementedWorkspaceServiceHandler) RunCommand(context.Context, *v1.RunCommandRequest) (*v1.Command, error) {
@@ -3178,6 +3241,14 @@ func (c *workspaceServiceClient) GetFile(ctx context.Context, req *v1.GetFileReq
 		return nil, err
 	}
 	return &res, nil
+}
+
+func (c *workspaceServiceClient) DownloadFiles(ctx context.Context, req *v1.DownloadFilesRequest) (WorkspaceServiceDownloadFilesClientStream, error) {
+	stream, err := c.client.CallServerStream(ctx, workspaceServiceDownloadFilesSpec(), req)
+	if err != nil {
+		return WorkspaceServiceDownloadFilesClientStream{}, err
+	}
+	return WorkspaceServiceDownloadFilesClientStream{stream: stream}, nil
 }
 
 func (c *workspaceServiceClient) RunCommand(ctx context.Context, req *v1.RunCommandRequest) (*v1.Command, error) {
@@ -3428,6 +3499,14 @@ func (h workspaceServiceHandler) getFile(ctx context.Context, _ connect.Spec, st
 		return err
 	}
 	return stream.Send(res)
+}
+
+func (h workspaceServiceHandler) downloadFiles(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.DownloadFilesRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	return h.svc.DownloadFiles(ctx, &req, WorkspaceServiceDownloadFilesServerStream{stream: stream})
 }
 
 func (h workspaceServiceHandler) runCommand(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {

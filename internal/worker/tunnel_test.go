@@ -7,7 +7,11 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"slices"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"connectrpc.com/connect/v2/connecthttp"
@@ -355,12 +359,161 @@ func TestTunnelEndingConnectionSendsNothingMore(t *testing.T) {
 		dispatchTunnelRPC(callCtx, handler, tunnelDownMessage{
 			Type: "rpc_req", ID: "s1", Procedure: hotbedv1connect.WorkspaceServiceFollowLogProcedure,
 			Body: base64.StdEncoding.EncodeToString(body), Stream: true,
-		}, whileLive(connCtx, func(m tunnelUpMessage) { sent = append(sent, m) }))
+		}, nil, whileLive(connCtx, func(m tunnelUpMessage) { sent = append(sent, m) }))
 	}()
 	<-svc.started
 	endConn()
 	<-done
 	if len(sent) != 0 {
 		t.Errorf("the worker sent %+v about the canceled call, want nothing", sent)
+	}
+}
+
+// chunky serves DownloadFiles as n chunks of size bytes each.
+type chunky struct {
+	hotbedv1connect.UnimplementedWorkspaceServiceHandler
+	n, size int
+}
+
+func (c chunky) DownloadFiles(_ context.Context, _ *pb.DownloadFilesRequest, stream hotbedv1connect.WorkspaceServiceDownloadFilesServerStream) error {
+	for range c.n {
+		if err := stream.Send(&pb.FileArchiveChunk{Data: make([]byte, c.size)}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func chunkyHandler(n, size int) http.Handler {
+	srv := httpx.NewServer()
+	hotbedv1connect.RegisterWorkspaceServiceHandler(srv, chunky{n: n, size: size})
+	mux := http.NewServeMux()
+	connecthttp.Mount(mux, srv)
+	return httpx.WithStaticPeer(httpx.Peer{NodeID: "cf:cluster-1", Hostname: "controller"}, mux)
+}
+
+func downloadReq(window int64) tunnelDownMessage {
+	body, _ := proto.Marshal(&pb.DownloadFilesRequest{WorkspaceId: "w-1", Paths: []string{"x"}})
+	return tunnelDownMessage{
+		Type: "rpc_req", ID: "d1", Procedure: hotbedv1connect.WorkspaceServiceDownloadFilesProcedure,
+		Body: base64.StdEncoding.EncodeToString(body), Stream: true, Window: window,
+	}
+}
+
+// A server-streaming call the controller gave a window sends no more of
+// its messages than the window holds until the controller acknowledges
+// those before: the controller keeps a stream's unread messages, and a
+// download of gigabytes outran its buffer.
+func TestTunnelStreamWindowHoldsMessagesUntilAcked(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var mu sync.Mutex
+		var msgs []int
+		ended := false
+		send := func(m tunnelUpMessage) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch m.Type {
+			case "rpc_msg":
+				b, _ := base64.StdEncoding.DecodeString(m.Body)
+				msgs = append(msgs, len(b))
+			case "rpc_end":
+				ended = true
+			default:
+				t.Errorf("unexpected %+v", m)
+			}
+		}
+		sent := func() (int, int64, bool) {
+			mu.Lock()
+			defer mu.Unlock()
+			var total int64
+			for _, n := range msgs {
+				total += int64(n)
+			}
+			return len(msgs), total, ended
+		}
+		win := newStreamWindow(250 << 10)
+		go dispatchTunnelRPC(t.Context(), chunkyHandler(6, 100<<10), downloadReq(250<<10), win, send)
+
+		synctest.Wait()
+		n, bytes, done := sent()
+		if n != 2 || done {
+			t.Fatalf("before any ack: %d messages (%d bytes) sent, ended %v; want the 2 that fit 250 KiB", n, bytes, done)
+		}
+		win.ack(bytes)
+		synctest.Wait()
+		if n, _, done = sent(); n != 4 || done {
+			t.Fatalf("after acking the first 2: %d messages sent, ended %v; want 4", n, done)
+		}
+		win.ack(1 << 30)
+		synctest.Wait()
+		if n, _, done = sent(); n != 6 || !done {
+			t.Fatalf("after acking all: %d messages sent, ended %v; want 6 and the end", n, done)
+		}
+	})
+}
+
+// A message larger than the window goes alone, once nothing is
+// unacknowledged, rather than never.
+func TestTunnelStreamWindowPassesAMessageLargerThanIt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var mu sync.Mutex
+		var types []string
+		win := newStreamWindow(10 << 10)
+		go dispatchTunnelRPC(t.Context(), chunkyHandler(2, 100<<10), downloadReq(10<<10), win, func(m tunnelUpMessage) {
+			mu.Lock()
+			types = append(types, m.Type)
+			mu.Unlock()
+		})
+		synctest.Wait()
+		mu.Lock()
+		got := slices.Clone(types)
+		mu.Unlock()
+		if !slices.Equal(got, []string{"rpc_msg"}) {
+			t.Fatalf("before any ack: sent %q, want one rpc_msg", got)
+		}
+		win.ack(1 << 30)
+		synctest.Wait()
+		mu.Lock()
+		got = slices.Clone(types)
+		mu.Unlock()
+		if !slices.Equal(got, []string{"rpc_msg", "rpc_msg", "rpc_end"}) {
+			t.Fatalf("after the ack: sent %q", got)
+		}
+	})
+}
+
+// A call whose caller goes while its window is full ends, its handler
+// told so, rather than waiting for an ack that never comes.
+func TestTunnelStreamWindowEndsWithItsCall(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			dispatchTunnelRPC(ctx, chunkyHandler(100, 100<<10), downloadReq(150<<10), newStreamWindow(150<<10), func(tunnelUpMessage) {})
+		}()
+		synctest.Wait()
+		cancel()
+		<-done
+	})
+}
+
+// A worker refuses a procedure it has no handler for (one newer than its
+// build) as unimplemented, unary or streaming: cf-controller's
+// workerRpcError knows a worker older than the controller by it, as the
+// controller deploys first and calls new procedures on old workers. (Before
+// asHTTP2 a stream got INTERNAL "HTTP Version Not Supported".)
+func TestTunnelUnknownProcedureIsUnimplemented(t *testing.T) {
+	handler := Handler(httpx.Peer{NodeID: "cf:cluster-1", Hostname: "controller"}, nil)
+	for _, stream := range []bool{false, true} {
+		var got []tunnelUpMessage
+		dispatchTunnelRPC(t.Context(), handler, tunnelDownMessage{
+			Type: "rpc_req", ID: "x1", Procedure: "/hotbed.v1.WorkspaceService/NoSuchProcedure", Stream: stream,
+		}, nil, func(m tunnelUpMessage) { got = append(got, m) })
+		want := []tunnelUpMessage{{Type: "rpc_err", ID: "x1", Code: string(api.CodePlatformNotSupported),
+			Message: `procedure "/hotbed.v1.WorkspaceService/NoSuchProcedure" not registered`}}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("stream %v: sent %+v, want %+v", stream, got, want)
+		}
 	}
 }

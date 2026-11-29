@@ -7,7 +7,7 @@ import {
 	type DescMessage,
 	type MessageShape,
 } from "@bufbuild/protobuf";
-import { createClient, type Interceptor } from "@connectrpc/connect";
+import { Code, createClient, type Interceptor } from "@connectrpc/connect";
 import { createFetchClient } from "@connectrpc/connect/protocol";
 import { createTransport } from "@connectrpc/connect/protocol-connect";
 import { describe, expect, it, vi } from "vite-plus/test";
@@ -34,7 +34,9 @@ import {
 	CommandState,
 	CommandUsageSchema,
 	CreateWorkspaceRequestSchema,
+	DownloadFilesRequestSchema,
 	EventSchema,
+	FileArchiveChunkSchema,
 	FindingDecision,
 	FindingSeverity,
 	FindingVerdict,
@@ -154,8 +156,21 @@ async function openMockWorkerTunnel(
 	handlers: {
 		unary?: Record<string, (reqBytes: Uint8Array) => Uint8Array>;
 		stream?: Record<string, (reqBytes: Uint8Array) => Uint8Array[]>;
+		/**
+		 * Streams sent as a worker does under the call's window: no more
+		 * unacknowledged bytes than it, the rest as rpc_acks come.
+		 */
+		windowed?: Record<string, (reqBytes: Uint8Array) => Uint8Array[]>;
+		/** Procedures answered as a worker built before them does. */
+		unknown?: string[];
 	},
-): Promise<{ ws: WebSocket; calls: string[]; close: () => void }> {
+): Promise<{
+	ws: WebSocket;
+	calls: string[];
+	windows: number[];
+	acks: number[];
+	close: () => void;
+}> {
 	const res = await SELF.fetch("https://controller.test/ws/worker", {
 		headers: {
 			Upgrade: "websocket",
@@ -170,13 +185,74 @@ async function openMockWorkerTunnel(
 	ws.accept();
 
 	const calls: string[] = [];
+	const windows: number[] = [];
+	const acks: number[] = [];
+	// Windowed streams under way, by ID: send what fits.
+	const windowed = new Map<string, { left: Uint8Array[]; unacked: number; window: number }>();
+	const pump = (id: string) => {
+		const st = windowed.get(id)!;
+		while (
+			st.left.length > 0 &&
+			(st.unacked === 0 || st.unacked + st.left[0].byteLength <= st.window)
+		) {
+			const chunk = st.left.shift()!;
+			st.unacked += chunk.byteLength;
+			ws.send(
+				JSON.stringify({
+					type: "rpc_msg",
+					id,
+					body: encodeBase64(chunk),
+				} satisfies TunnelUpMessage),
+			);
+		}
+		if (st.left.length === 0) {
+			windowed.delete(id);
+			ws.send(JSON.stringify({ type: "rpc_end", id } satisfies TunnelUpMessage));
+		}
+	};
 	ws.addEventListener("message", (ev) => {
 		const raw = typeof ev.data === "string" ? ev.data : new TextDecoder().decode(ev.data);
 		if (raw === "pong") return;
 		const msg = JSON.parse(raw) as TunnelDownMessage;
+		if (msg.type === "rpc_ack") {
+			acks.push(msg.bytes);
+			const st = windowed.get(msg.id);
+			if (st) {
+				st.unacked = Math.max(0, st.unacked - msg.bytes);
+				pump(msg.id);
+			}
+			return;
+		}
 		if (msg.type !== "rpc_req") return;
 		calls.push(msg.procedure);
 		const reqBytes = decodeBase64(msg.body);
+		if (handlers.unknown?.includes(msg.procedure)) {
+			ws.send(
+				JSON.stringify(
+					msg.stream
+						? {
+								type: "rpc_err",
+								id: msg.id,
+								code: "INTERNAL",
+								message: "HTTP Version Not Supported",
+							}
+						: {
+								type: "rpc_err",
+								id: msg.id,
+								code: "PLATFORM_NOT_SUPPORTED",
+								message: `procedure "${msg.procedure}" not registered`,
+							},
+				),
+			);
+			return;
+		}
+		const win = handlers.windowed?.[msg.procedure];
+		if (msg.stream && win) {
+			windows.push(msg.window ?? 0);
+			windowed.set(msg.id, { left: win(reqBytes), unacked: 0, window: msg.window ?? 0 });
+			pump(msg.id);
+			return;
+		}
 		try {
 			if (msg.stream) {
 				const fn = handlers.stream?.[msg.procedure];
@@ -239,6 +315,8 @@ async function openMockWorkerTunnel(
 	return {
 		ws,
 		calls,
+		windows,
+		acks,
 		close: () => {
 			try {
 				ws.close(1000, "test done");
@@ -490,6 +568,24 @@ describe("Cloudflare Workers single-DO hotbed controller", () => {
 				"/hotbed.v1.WorkspaceService/ReleaseWorkspace": () =>
 					encodeProto(ReleaseWorkspaceResponseSchema, create(ReleaseWorkspaceResponseSchema, {})),
 			},
+			windowed: {
+				// 24 MiB, past the controller's 16 MiB stream buffer: it gets
+				// through only as the controller acknowledges what it passed on.
+				"/hotbed.v1.WorkspaceService/DownloadFiles": (reqBytes) => {
+					const req = fromBinary(DownloadFilesRequestSchema, reqBytes);
+					expect(req.paths).toEqual(["app/out"]);
+					return Array.from({ length: 48 }, (_, i) =>
+						encodeProto(
+							FileArchiveChunkSchema,
+							create(FileArchiveChunkSchema, { data: new Uint8Array(512 * 1024).fill(i) }),
+						),
+					);
+				},
+			},
+			unknown: [
+				"/hotbed.v1.WorkspaceService/SampleCommand",
+				"/hotbed.v1.WorkspaceService/OpenShell",
+			],
 			stream: {
 				"/hotbed.v1.WorkspaceService/TraceCommand": () => [
 					encodeProto(
@@ -562,6 +658,48 @@ describe("Cloudflare Workers single-DO hotbed controller", () => {
 				'openat(AT_FDCWD, "foo", O_RDONLY) = 3',
 				'read(3, "bar", 3) = 3',
 			]);
+
+			// DownloadFiles relays a stream larger than the controller keeps
+			// at once, under the window, acknowledging as it passes it on.
+			let got = 0;
+			let chunks = 0;
+			for await (const chunk of owner.workspaces.downloadFiles({
+				workspaceId: ws.id,
+				paths: ["app/out"],
+			})) {
+				expect(chunk.data[0]).toBe(chunks);
+				got += chunk.data.byteLength;
+				chunks++;
+			}
+			expect(got).toBe(48 * 512 * 1024);
+			expect(tunnel.windows).toEqual([8 * 1024 * 1024]);
+			// Acks of two messages (1 MiB of data and their framing) each,
+			// covering at least the 32 messages past the first window (how
+			// many more depends on when the stream's end arrives).
+			const message = encodeProto(
+				FileArchiveChunkSchema,
+				create(FileArchiveChunkSchema, { data: new Uint8Array(512 * 1024) }),
+			).byteLength;
+			expect(new Set(tunnel.acks)).toEqual(new Set([2 * message]));
+			expect(tunnel.acks.length * 2).toBeGreaterThanOrEqual(48 - 16);
+
+			// A worker built before a procedure says so, streaming or unary.
+			const tooOld = {
+				code: Code.Unimplemented,
+				rawMessage:
+					"ws1's worker does not serve /hotbed.v1.WorkspaceService/SampleCommand: its build predates the controller's",
+			};
+			await expect(
+				(async () => {
+					for await (const _ of owner.workspaces.sampleCommand({ id: "cmd-trace-1" })) {
+						// nothing comes
+					}
+				})(),
+			).rejects.toMatchObject(tooOld);
+			await expect(owner.workspaces.openShell({ workspaceId: ws.id })).rejects.toMatchObject({
+				...tooOld,
+				rawMessage: tooOld.rawMessage.replace("SampleCommand", "OpenShell"),
+			});
 
 			// EndSession releases workspace via tunnel
 			const ended = await owner.sessions.endSession({ id: sess.id });

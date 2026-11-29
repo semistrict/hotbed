@@ -14,6 +14,7 @@ import (
 
 	"connectrpc.com/connect/v2"
 
+	"github.com/semistrict/hotbed/internal/filearchive"
 	guestdv1 "github.com/semistrict/hotbed/internal/gen/guestd/v1"
 	"github.com/semistrict/hotbed/internal/gen/guestd/v1/guestdv1connect"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
@@ -263,4 +264,27 @@ func (s *Server) GetFile(ctx context.Context, req *guestdv1.GetFileRequest) (*pb
 		Text:         string(data),
 		ChangedLines: changed,
 	}, nil
+}
+
+// DownloadFiles streams a tar archive of guest paths, each absolute ("/work"
+// the checkouts' directory however it is mapped here).
+func (s *Server) DownloadFiles(ctx context.Context, req *guestdv1.DownloadFilesRequest, stream guestdv1connect.GuestServiceDownloadFilesServerStream) error {
+	for _, p := range req.GetPaths() {
+		if !filepath.IsAbs(p) {
+			return connect.NewError(connect.CodeInvalidArgument, fmt.Sprintf("guest path %q is not absolute", p))
+		}
+	}
+	srcs, err := filearchive.Sources(req.GetPaths())
+	if err != nil {
+		return err
+	}
+	for i := range srcs {
+		srcs[i].Path = filearchive.RootRelative(s.resolveWorkDir(srcs[i].Path))
+	}
+	root, err := os.OpenRoot("/")
+	if err != nil {
+		return connect.NewError(connect.CodeInternal, "open /: "+err.Error())
+	}
+	defer root.Close()
+	return filearchive.Stream(ctx, root, srcs, stream.Send)
 }

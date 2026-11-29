@@ -123,7 +123,7 @@ type cli struct {
 	Sample    sampleCmd    `cmd:"" help:"Activity Monitor-style Linux sample of a running command: user & kernel stacks, syscalls, open files/sockets/locks, cgroup/PSI deltas, and perf hardware counters."`
 	Trace     traceCmd     `cmd:"" help:"Opt-in active Linux tracing of a running command (strace, perf, stat, stacks, bpf)."`
 	Profile   profileCmd   `cmd:"" help:"Query the always-on OpenTelemetry eBPF continuous profile for a command (live or finished) or a node (--node HOST)."`
-	Workspace workspaceCmd `cmd:"" help:"A session's workspaces (ls, show, files, file, release); hotbed run gives it one on each node it runs on."`
+	Workspace workspaceCmd `cmd:"" help:"A session's workspaces (ls, show, files, file, download, release); hotbed run gives it one on each node it runs on."`
 	Step      stepCmd      `cmd:"" help:"A repo's setup steps: what brings its bases up to date (add, set, ls, show, rm)."`
 	Board     boardCmd     `cmd:"" help:"Project-scoped message board & task queue (read, post, reply, edit, delete, react, label, wait, tail, upload, download, actors, schema, schedule, task, import)."`
 	UI        uiCmd        `cmd:"" help:"Open the controller's cockpit UI in the default browser."`

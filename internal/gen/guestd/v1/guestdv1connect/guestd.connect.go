@@ -63,6 +63,8 @@ const (
 	GuestServiceListFilesProcedure = "/guestd.v1.GuestService/ListFiles"
 	// GuestServiceGetFileProcedure is the procedure name of the GuestService's GetFile RPC.
 	GuestServiceGetFileProcedure = "/guestd.v1.GuestService/GetFile"
+	// GuestServiceDownloadFilesProcedure is the procedure name of the GuestService's DownloadFiles RPC.
+	GuestServiceDownloadFilesProcedure = "/guestd.v1.GuestService/DownloadFiles"
 	// GuestServiceShutdownProcedure is the procedure name of the GuestService's Shutdown RPC.
 	GuestServiceShutdownProcedure = "/guestd.v1.GuestService/Shutdown"
 )
@@ -199,6 +201,14 @@ var (
 			IdempotencyLevel: connect.IdempotencyNoSideEffects,
 		}
 	})
+	guestServiceDownloadFilesSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType:       connect.StreamTypeServer,
+			Schema:           v1.File_guestd_v1_guestd_proto.Services().ByName("GuestService").Methods().ByName("DownloadFiles"),
+			Procedure:        GuestServiceDownloadFilesProcedure,
+			IdempotencyLevel: connect.IdempotencyNoSideEffects,
+		}
+	})
 	guestServiceShutdownSpec = sync.OnceValue(func() connect.Spec {
 		return connect.Spec{
 			StreamType:       connect.StreamTypeUnary,
@@ -247,6 +257,9 @@ type GuestServiceClient interface {
 	ListFiles(context.Context, *v1.ListFilesRequest) (*v1.ListFilesResponse, error)
 	// GetFile reads one regular file and its diff-changed lines against base_commit.
 	GetFile(context.Context, *v1.GetFileRequest) (*v11.FileContent, error)
+	// DownloadFiles streams a tar archive of files and directories of the
+	// guest (hotbed.v1.WorkspaceService.DownloadFiles).
+	DownloadFiles(context.Context, *v1.DownloadFilesRequest) (GuestServiceDownloadFilesClientStream, error)
 	// Shutdown flushes filesystems and optionally stops commands and powers off the VM.
 	Shutdown(context.Context, *v1.ShutdownRequest) (*v1.ShutdownResponse, error)
 }
@@ -348,6 +361,27 @@ func (s GuestServiceSyncClientStream) CloseAndReceive() (*v1.SyncResponse, error
 	return &res, nil
 }
 
+// GuestServiceDownloadFilesClientStream is the client stream for the GuestService's DownloadFiles
+// RPC.
+type GuestServiceDownloadFilesClientStream struct {
+	stream connect.ClientStream
+}
+
+// Receive returns the next response message from the server.
+func (s GuestServiceDownloadFilesClientStream) Receive() (*v11.FileArchiveChunk, error) {
+	var res v11.FileArchiveChunk
+	if err := s.stream.Receive(&res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+// Close releases the stream's resources. It is idempotent and is typically deferred to clean up a
+// stream abandoned before io.EOF.
+func (s GuestServiceDownloadFilesClientStream) Close() error {
+	return s.stream.Close()
+}
+
 // GuestServiceHandler is an implementation of the guestd.v1.GuestService service.
 type GuestServiceHandler interface {
 	// Health returns guest kernel, architecture, and runtime metadata.
@@ -386,6 +420,9 @@ type GuestServiceHandler interface {
 	ListFiles(context.Context, *v1.ListFilesRequest) (*v1.ListFilesResponse, error)
 	// GetFile reads one regular file and its diff-changed lines against base_commit.
 	GetFile(context.Context, *v1.GetFileRequest) (*v11.FileContent, error)
+	// DownloadFiles streams a tar archive of files and directories of the
+	// guest (hotbed.v1.WorkspaceService.DownloadFiles).
+	DownloadFiles(context.Context, *v1.DownloadFilesRequest, GuestServiceDownloadFilesServerStream) error
 	// Shutdown flushes filesystems and optionally stops commands and powers off the VM.
 	Shutdown(context.Context, *v1.ShutdownRequest) (*v1.ShutdownResponse, error)
 }
@@ -411,6 +448,7 @@ func RegisterGuestServiceHandler(server *connect.Server, svc GuestServiceHandler
 		connect.Method{Spec: guestServiceSyncSpec(), Handler: adapter.sync},
 		connect.Method{Spec: guestServiceListFilesSpec(), Handler: adapter.listFiles},
 		connect.Method{Spec: guestServiceGetFileSpec(), Handler: adapter.getFile},
+		connect.Method{Spec: guestServiceDownloadFilesSpec(), Handler: adapter.downloadFiles},
 		connect.Method{Spec: guestServiceShutdownSpec(), Handler: adapter.shutdown},
 	)
 }
@@ -474,6 +512,22 @@ func (s GuestServiceSyncServerStream) Receive() (*v1.SyncRequest, error) {
 		return nil, err
 	}
 	return &req, nil
+}
+
+// GuestServiceDownloadFilesServerStream is the server stream for the GuestService's DownloadFiles
+// RPC.
+type GuestServiceDownloadFilesServerStream struct {
+	stream connect.ServerStream
+}
+
+// SendHeaders flushes the response headers without a message. The first Send does this implicitly.
+func (s GuestServiceDownloadFilesServerStream) SendHeaders() error {
+	return s.stream.SendHeaders()
+}
+
+// Send sends a response message to the client.
+func (s GuestServiceDownloadFilesServerStream) Send(res *v11.FileArchiveChunk) error {
+	return s.stream.Send(res)
 }
 
 // UnimplementedGuestServiceHandler returns CodeUnimplemented from all methods.
@@ -545,6 +599,10 @@ func (UnimplementedGuestServiceHandler) ListFiles(context.Context, *v1.ListFiles
 
 func (UnimplementedGuestServiceHandler) GetFile(context.Context, *v1.GetFileRequest) (*v11.FileContent, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "guestd.v1.GuestService.GetFile is not implemented")
+}
+
+func (UnimplementedGuestServiceHandler) DownloadFiles(context.Context, *v1.DownloadFilesRequest, GuestServiceDownloadFilesServerStream) error {
+	return connect.NewError(connect.CodeUnimplemented, "guestd.v1.GuestService.DownloadFiles is not implemented")
 }
 
 func (UnimplementedGuestServiceHandler) Shutdown(context.Context, *v1.ShutdownRequest) (*v1.ShutdownResponse, error) {
@@ -689,6 +747,14 @@ func (c *guestServiceClient) GetFile(ctx context.Context, req *v1.GetFileRequest
 		return nil, err
 	}
 	return &res, nil
+}
+
+func (c *guestServiceClient) DownloadFiles(ctx context.Context, req *v1.DownloadFilesRequest) (GuestServiceDownloadFilesClientStream, error) {
+	stream, err := c.client.CallServerStream(ctx, guestServiceDownloadFilesSpec(), req)
+	if err != nil {
+		return GuestServiceDownloadFilesClientStream{}, err
+	}
+	return GuestServiceDownloadFilesClientStream{stream: stream}, nil
 }
 
 func (c *guestServiceClient) Shutdown(ctx context.Context, req *v1.ShutdownRequest) (*v1.ShutdownResponse, error) {
@@ -887,6 +953,14 @@ func (h guestServiceHandler) getFile(ctx context.Context, _ connect.Spec, stream
 		return err
 	}
 	return stream.Send(res)
+}
+
+func (h guestServiceHandler) downloadFiles(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.DownloadFilesRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	return h.svc.DownloadFiles(ctx, &req, GuestServiceDownloadFilesServerStream{stream: stream})
 }
 
 func (h guestServiceHandler) shutdown(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {

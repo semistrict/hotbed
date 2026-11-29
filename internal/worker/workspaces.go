@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/semistrict/hotbed/internal/api"
+	"github.com/semistrict/hotbed/internal/filearchive"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/gitops"
 	"github.com/semistrict/hotbed/internal/runtime"
@@ -1276,6 +1277,38 @@ func (e *Engine) File(ctx context.Context, id, path string) (*pb.FileContent, er
 		return nil, err
 	}
 	return &pb.FileContent{Path: path, Text: string(data), ChangedLines: changed}, nil
+}
+
+// DownloadFiles streams a tar archive of files and directories of the
+// workspace, as filearchive.Sources names them, to send: from its VM's
+// guest, or its volume, the root its commands see.
+func (e *Engine) DownloadFiles(ctx context.Context, id string, paths []string, send func(*pb.FileArchiveChunk) error) error {
+	volPath, _, err := e.checkouts(id)
+	if err != nil {
+		return err
+	}
+	srcs, err := filearchive.Sources(paths)
+	if err != nil {
+		return err
+	}
+	if e.usesRuntime(id) {
+		defer e.useVM(id)()
+		e.touchWorkspaceActive(id)
+		abs := make([]string, len(srcs))
+		for i, s := range srcs {
+			abs[i] = s.Path
+		}
+		return e.cfg.Runtime.DownloadFiles(ctx, id, abs, send)
+	}
+	root, err := os.OpenRoot(volPath)
+	if err != nil {
+		return fmt.Errorf("open workspace %s's volume: %w", id, err)
+	}
+	defer root.Close()
+	for i := range srcs {
+		srcs[i].Path = filearchive.RootRelative(srcs[i].Path)
+	}
+	return filearchive.Stream(ctx, root, srcs, send)
 }
 
 // repoPath splits path, below /work, into the repo of repos it is in and

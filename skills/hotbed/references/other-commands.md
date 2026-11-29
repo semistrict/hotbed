@@ -33,9 +33,10 @@
 | `hotbed trace [strace\|perf\|stat\|stacks\|bpf] CMD` | Opt-in active Linux tracing (`strace`, `perf`, thread stacks, `bpftrace`) of a live command |
 | `hotbed profile CMD \| --node HOST [--last 5m] [--query Q] [--format json\|folded\|top]` | Query the always-on OpenTelemetry eBPF continuous profile of a command (live or finished) or host-wide across a node. Its JSON lists each frame once, in `frames`; stacks, functions and buckets name frames by index there (`folded` and `top` print them by name) |
 | `hotbed workspace ls [-p PROJECT \| --all]` | The session's workspaces (`-p`: a project's, `--all`: every session's) |
-| `hotbed workspace show` | The session's workspace, as its worker has it now (`--node` when it has several) |
+| `hotbed workspace show` | The session's workspace, as its worker has it now (`--node` when it has several, `-w ID` for any by its ID) |
 | `hotbed workspace files` | Every repo's files, below `/work` (`REPO/path`), each `added`/`modified` against the base or unchanged |
 | `hotbed workspace file REPO/PATH` | A file's text and the lines it changed against the base |
+| `hotbed workspace download PATH... [-o DIR] [-w ID]` | Copies files and directories out of the workspace into `DIR` (default `.`), any size, with modes and symlinks: `REPO/path` below `/work`, or absolute |
 | `hotbed workspace release` | Gives the workspace up; the session goes on, and its next run gets a new one |
 | `hotbed repo add ID URL [-p PROJECT]` | Registers a repo, attaching it to `PROJECT` (or auto-creating a project for it) |
 | `hotbed repo ls [-p PROJECT]` | Repos: where each project's code comes from (`-p`: only a project's repos) |

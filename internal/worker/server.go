@@ -146,6 +146,14 @@ func (s *Service) GetFile(ctx context.Context, req *pb.GetFileRequest) (*pb.File
 	return s.E.File(ctx, req.WorkspaceId, req.Path)
 }
 
+func (s *Service) DownloadFiles(ctx context.Context, req *pb.DownloadFilesRequest, stream hotbedv1connect.WorkspaceServiceDownloadFilesServerStream) error {
+	if err := validateID(req.WorkspaceId); err != nil {
+		return err
+	}
+	s.E.usedWorkspace(req.WorkspaceId)
+	return s.E.DownloadFiles(ctx, req.WorkspaceId, req.Paths, stream.Send)
+}
+
 func (s *Service) RunCommand(ctx context.Context, req *pb.RunCommandRequest) (*pb.Command, error) {
 	if err := validateID(req.WorkspaceId); err != nil {
 		return nil, err

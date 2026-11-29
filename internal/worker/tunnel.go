@@ -37,6 +37,13 @@ type tunnelDownMessage struct {
 	// ClientStream: the call's request is a stream (Sync), its messages
 	// following in rpc_send frames, rpc_close_send ending them.
 	ClientStream bool `json:"clientStream,omitempty"`
+	// Window, on a server-streaming rpc_req: send at most this many bytes
+	// of its messages the controller has not acknowledged (rpc_ack's
+	// Bytes) yet. 0 (a controller from before it) is no limit.
+	Window int64 `json:"window,omitempty"`
+	// Bytes is an rpc_ack's: how many bytes of the call's messages the
+	// controller has passed on to its caller since its last.
+	Bytes int64 `json:"bytes,omitempty"`
 	// Kind, Workspace and Port are a pipe_open's: a byte stream between a
 	// client and, on this worker, its shell server ("ssh") or a port a
 	// command of Workspace's serves on ("port").
@@ -284,6 +291,8 @@ func serveTunnelOnceWithTimeouts(
 
 	var inflightMu sync.Mutex
 	inflight := map[string]context.CancelFunc{}
+	// The windows of server-streaming calls under way, by ID.
+	windows := map[string]*streamWindow{}
 	// The request streams of client-streaming calls under way, by ID: the
 	// read loop's alone.
 	sending := map[string]chan []byte{}
@@ -334,6 +343,13 @@ func serveTunnelOnceWithTimeouts(
 			if ch, ok := sending[req.ID]; ok {
 				close(ch)
 				delete(sending, req.ID)
+			}
+		case "rpc_ack":
+			inflightMu.Lock()
+			win := windows[req.ID]
+			inflightMu.Unlock()
+			if win != nil {
+				win.ack(req.Bytes)
 			}
 		case "rpc_send", "rpc_close_send":
 			ch, ok := sending[req.ID]
@@ -389,8 +405,15 @@ func serveTunnelOnceWithTimeouts(
 			in <- b
 		case "rpc_req":
 			callCtx, callCancel := context.WithCancel(connCtx)
+			var win *streamWindow
+			if req.Stream && req.Window > 0 {
+				win = newStreamWindow(req.Window)
+			}
 			inflightMu.Lock()
 			inflight[req.ID] = callCancel
+			if win != nil {
+				windows[req.ID] = win
+			}
 			inflightMu.Unlock()
 			var reqs chan []byte
 			if req.ClientStream {
@@ -405,13 +428,14 @@ func serveTunnelOnceWithTimeouts(
 					callCancel()
 					inflightMu.Lock()
 					delete(inflight, r.ID)
+					delete(windows, r.ID)
 					inflightMu.Unlock()
 				}()
 				if reqs != nil {
 					dispatchTunnelClientStream(callCtx, handler, r.ID, r.Procedure, reqs, callSend)
 					return
 				}
-				dispatchTunnelRPC(callCtx, handler, r, callSend)
+				dispatchTunnelRPC(callCtx, handler, r, win, callSend)
 			}(req)
 		}
 	}
@@ -432,10 +456,13 @@ func whileLive(ctx context.Context, send func(tunnelUpMessage)) func(tunnelUpMes
 	}
 }
 
+// dispatchTunnelRPC serves a call whose request is one message; win, for a
+// server-streaming one, holds its messages back (nil: never).
 func dispatchTunnelRPC(
 	ctx context.Context,
 	handler http.Handler,
 	req tunnelDownMessage,
+	win *streamWindow,
 	send func(tunnelUpMessage),
 ) {
 	bodyBytes, err := base64.StdEncoding.DecodeString(req.Body)
@@ -449,7 +476,7 @@ func dispatchTunnelRPC(
 		return
 	}
 	if req.Stream {
-		dispatchTunnelStream(ctx, handler, req.ID, req.Procedure, bodyBytes, send)
+		dispatchTunnelStream(ctx, handler, req.ID, req.Procedure, bodyBytes, win, send)
 		return
 	}
 	dispatchTunnelUnary(ctx, handler, req.ID, req.Procedure, bodyBytes, send)
@@ -493,6 +520,7 @@ func dispatchTunnelStream(
 	handler http.Handler,
 	id, procedure string,
 	bodyBytes []byte,
+	win *streamWindow,
 	send func(tunnelUpMessage),
 ) {
 	// Wrap the single unary request message in a Connect 5-byte envelope frame.
@@ -508,14 +536,27 @@ func dispatchTunnelStream(
 	}
 	httpReq.Header.Set("Content-Type", "application/connect+proto")
 	httpReq.Header.Set("Connect-Protocol-Version", "1")
+	asHTTP2(httpReq)
 
 	w := &tunnelStreamWriter{
+		ctx:    ctx,
 		header: make(http.Header),
 		id:     id,
 		send:   send,
+		window: win,
 	}
 	handler.ServeHTTP(w, httpReq)
 	w.finish()
+}
+
+// asHTTP2 has a tunneled streaming call's request say HTTP/2, which a
+// tunnel stream is as much as a request can be: a streaming procedure this
+// worker has no handler for (one newer than its build) is then refused as
+// unimplemented, which the controller explains, not with the 505 Connect
+// gives a stream of unknown type over HTTP/1.1, which said nothing
+// (cf-controller workerRpcError still reads that from older workers).
+func asHTTP2(r *http.Request) {
+	r.Proto, r.ProtoMajor, r.ProtoMinor = "HTTP/2.0", 2, 0
 }
 
 // servePipe opens the worker's end of pipe r and copies bytes both ways
@@ -613,13 +654,15 @@ func dispatchTunnelClientStream(
 	}
 	httpReq.Header.Set("Content-Type", "application/connect+proto")
 	httpReq.Header.Set("Connect-Protocol-Version", "1")
-	w := &tunnelStreamWriter{header: make(http.Header), id: id, send: send}
+	asHTTP2(httpReq)
+	w := &tunnelStreamWriter{ctx: ctx, header: make(http.Header), id: id, send: send}
 	handler.ServeHTTP(w, httpReq)
 	body.Close()
 	w.finish()
 }
 
 type tunnelStreamWriter struct {
+	ctx      context.Context
 	header   http.Header
 	status   int
 	id       string
@@ -629,6 +672,9 @@ type tunnelStreamWriter struct {
 	errBytes bytes.Buffer
 	// sentAny: a message went, with the headers.
 	sentAny bool
+	// window, when the controller gave one, holds Write back until the
+	// controller has passed on enough of what went before.
+	window *streamWindow
 }
 
 func (w *tunnelStreamWriter) Header() http.Header { return w.header }
@@ -649,17 +695,21 @@ func (w *tunnelStreamWriter) Write(p []byte) (int, error) {
 		return w.errBytes.Write(p)
 	}
 	n, _ := w.buf.Write(p)
-	w.drainFrames()
+	if err := w.drainFrames(); err != nil {
+		return 0, err
+	}
 	return n, nil
 }
 
-func (w *tunnelStreamWriter) drainFrames() {
+// drainFrames sends each whole message buffered, waiting for the window to
+// take it; it fails only when the call's context ends while it waits.
+func (w *tunnelStreamWriter) drainFrames() error {
 	for w.buf.Len() >= 5 {
 		b := w.buf.Bytes()
 		flags := b[0]
 		length := int(binary.BigEndian.Uint32(b[1:5]))
 		if w.buf.Len() < 5+length {
-			return
+			return nil
 		}
 		w.buf.Next(5)
 		payload := make([]byte, length)
@@ -676,7 +726,12 @@ func (w *tunnelStreamWriter) drainFrames() {
 			} else {
 				w.send(tunnelUpMessage{Type: "rpc_end", ID: w.id})
 			}
-			return
+			return nil
+		}
+		if w.window != nil {
+			if err := w.window.take(w.ctx, int64(length)); err != nil {
+				return err
+			}
 		}
 		msg := tunnelUpMessage{
 			Type: "rpc_msg",
@@ -689,6 +744,7 @@ func (w *tunnelStreamWriter) drainFrames() {
 		}
 		w.send(msg)
 	}
+	return nil
 }
 
 func (w *tunnelStreamWriter) finish() {
@@ -699,9 +755,59 @@ func (w *tunnelStreamWriter) finish() {
 		w.send(connectJSONToTunnelErr(w.id, w.errBytes.Bytes(), http.StatusText(w.status)))
 		return
 	}
-	w.drainFrames()
+	if err := w.drainFrames(); err != nil {
+		// The call ended (its caller gone, or the connection) with
+		// messages the window held back: nobody hears more of it.
+		return
+	}
 	if !w.ended {
 		w.send(tunnelUpMessage{Type: "rpc_end", ID: w.id})
+	}
+}
+
+// streamWindow holds a server-streaming call's messages back once size
+// bytes of them are unacknowledged: the controller relays a stream at the
+// pace its caller reads it, and keeps no more of it than that meanwhile
+// (a download of gigabytes passes through it).
+type streamWindow struct {
+	size    int64
+	mu      sync.Mutex
+	unacked int64
+	// wake tells the call's one writer an ack came.
+	wake chan struct{}
+}
+
+func newStreamWindow(size int64) *streamWindow {
+	return &streamWindow{size: size, wake: make(chan struct{}, 1)}
+}
+
+// take waits until n more bytes fit in the window (a message larger than
+// it goes alone), or ctx ends.
+func (w *streamWindow) take(ctx context.Context, n int64) error {
+	for {
+		w.mu.Lock()
+		if w.unacked == 0 || w.unacked+n <= w.size {
+			w.unacked += n
+			w.mu.Unlock()
+			return nil
+		}
+		w.mu.Unlock()
+		select {
+		case <-w.wake:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+// ack frees n bytes of the window.
+func (w *streamWindow) ack(n int64) {
+	w.mu.Lock()
+	w.unacked = max(0, w.unacked-n)
+	w.mu.Unlock()
+	select {
+	case w.wake <- struct{}{}:
+	default:
 	}
 }
 

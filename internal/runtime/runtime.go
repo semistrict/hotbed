@@ -129,6 +129,9 @@ type WorkspaceRuntime interface {
 	StartShell(ctx context.Context, wsID string, spec ShellSpec, sio unit.ShellIO) (unit.ShellHandle, error)
 	ListFiles(ctx context.Context, wsID string, repos []RepoRef) ([]*pb.FileEntry, error)
 	GetFile(ctx context.Context, wsID, repo, baseCommit, relPath string) (*pb.FileContent, error)
+	// DownloadFiles streams a tar archive of the workspace's absolute paths
+	// (filearchive.Stream's) to send.
+	DownloadFiles(ctx context.Context, wsID string, paths []string, send func(*pb.FileArchiveChunk) error) error
 
 	// DialPort connects to a TCP port served inside the workspace (--port).
 	DialPort(ctx context.Context, wsID string, port uint16) (net.Conn, error)

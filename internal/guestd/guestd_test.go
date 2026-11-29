@@ -23,6 +23,7 @@ import (
 
 	"github.com/semistrict/hotbed/internal/api"
 	"github.com/semistrict/hotbed/internal/fake"
+	"github.com/semistrict/hotbed/internal/filearchive"
 	guestdv1 "github.com/semistrict/hotbed/internal/gen/guestd/v1"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/gitops"
@@ -1034,5 +1035,67 @@ func TestSendInputRacesExitSafely(t *testing.T) {
 	}
 	if err := client.SendInput(ctx, "typed", []byte("late\n")); connect.CodeOf(err) != connect.CodeFailedPrecondition {
 		t.Fatalf("input after exit: %v, want FAILED_PRECONDITION", err)
+	}
+}
+
+// DownloadFiles archives guest paths, "/work" being the checkouts however
+// they are mapped (here a temporary directory), binary-safe and in chunks,
+// with modes and symlinks, and refuses a missing one with NotFound before
+// sending anything.
+func TestDownloadFiles(t *testing.T) {
+	workDir := t.TempDir()
+	client, _ := startTestGuestd(t, workDir)
+	ctx := t.Context()
+
+	data := make([]byte, 3*filearchive.ChunkSize+99)
+	for i := range data {
+		data[i] = byte(i * 7)
+	}
+	if err := os.MkdirAll(filepath.Join(workDir, "demo/out"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "demo/out/blob"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "demo/out/run.sh"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("blob", filepath.Join(workDir, "demo/out/latest")); err != nil {
+		t.Fatal(err)
+	}
+
+	var archive bytes.Buffer
+	chunks := 0
+	if err := client.DownloadFiles(ctx, []string{"/work/demo/out"}, func(c *pb.FileArchiveChunk) error {
+		chunks++
+		archive.Write(c.Data)
+		return nil
+	}); err != nil {
+		t.Fatalf("DownloadFiles: %v", err)
+	}
+	if chunks < 4 {
+		t.Errorf("%d chunks for %d bytes of archive, want them in chunks of %d", chunks, archive.Len(), filearchive.ChunkSize)
+	}
+	dst := t.TempDir()
+	if _, err := filearchive.Unpack(&archive, dst); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(filepath.Join(dst, "out/blob")); err != nil || !bytes.Equal(b, data) {
+		t.Errorf("out/blob: %d bytes, %v; want the %d written", len(b), err, len(data))
+	}
+	if fi, err := os.Stat(filepath.Join(dst, "out/run.sh")); err != nil || fi.Mode().Perm() != 0o755 {
+		t.Errorf("out/run.sh: %v, %v; want rwxr-xr-x", fi.Mode(), err)
+	}
+	if target, err := os.Readlink(filepath.Join(dst, "out/latest")); err != nil || target != "blob" {
+		t.Errorf("out/latest -> %q, %v", target, err)
+	}
+
+	sent := 0
+	err := client.DownloadFiles(ctx, []string{"/work/demo/nope"}, func(*pb.FileArchiveChunk) error { sent++; return nil })
+	if api.CodeOf(err) != api.CodeNotFound || sent != 0 {
+		t.Errorf("DownloadFiles of a missing path: %v after %d chunks, want NotFound before any", err, sent)
+	}
+	if err := client.DownloadFiles(ctx, []string{"demo/out"}, func(*pb.FileArchiveChunk) error { return nil }); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Errorf("DownloadFiles of a relative guest path: %v, want InvalidArgument", err)
 	}
 }

@@ -104,6 +104,7 @@ export const VIEWER_ALLOWED_PROCEDURES = new Set([
 	"/hotbed.v1.WorkspaceService/ListWorkspaces",
 	"/hotbed.v1.WorkspaceService/ListFiles",
 	"/hotbed.v1.WorkspaceService/GetFile",
+	"/hotbed.v1.WorkspaceService/DownloadFiles",
 	"/hotbed.v1.WorkspaceService/GetCommand",
 	"/hotbed.v1.WorkspaceService/ListCommands",
 	"/hotbed.v1.WorkspaceService/FollowLog",
