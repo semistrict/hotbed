@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"maps"
 	"sort"
+	"time"
 
 	"github.com/semistrict/hotbed/internal/api"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
@@ -91,7 +92,9 @@ func (e *Engine) resumeBaseBuildLocked(b *pb.Base) bool {
 	if !ok {
 		return false
 	}
-	cell, running, err := backend.reopenBaseBuild(rec)
+	ctx, cancel := context.WithTimeout(e.bgCtx, 30*time.Second)
+	cell, running, err := backend.reopenBaseBuild(ctx, rec)
+	cancel()
 	if err != nil {
 		slog.Warn("cannot carry on a base build across the worker's restart", "base", b.Id, "err", err)
 		return false
@@ -203,6 +206,29 @@ func (e *Engine) startResumedPrepares(ctx context.Context) {
 	}
 }
 
+// resumedBuildContext is what project's resumed build rec runs in, under
+// ctx: an optional one is a background freshen, which a build the project
+// needs cancels (cancelBgFreshen), as it would have before the restart.
+// done ends it.
+func (e *Engine) resumedBuildContext(ctx context.Context, project string, rec *pb.BaseBuildRecord) (context.Context, func()) {
+	if rec.GetRequired() {
+		return ctx, func() {}
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	handle := &bgFreshenHandle{cancel: cancel}
+	e.mu.Lock()
+	e.bgFreshenCancels[project] = handle
+	e.mu.Unlock()
+	return runCtx, func() {
+		cancel()
+		e.mu.Lock()
+		if e.bgFreshenCancels[project] == handle {
+			delete(e.bgFreshenCancels, project)
+		}
+		e.mu.Unlock()
+	}
+}
+
 // startResumedBaseBuilds finishes the base builds resumeBaseBuildLocked
 // took up, each project's in turn, holding the project's lock from now on
 // until they settle.
@@ -233,10 +259,12 @@ func (e *Engine) startResumedBaseBuilds() {
 		started := e.startBgLocked(func(ctx context.Context) {
 			defer lock.Unlock()
 			for _, rb := range builds {
-				_, err := backend.resumeProjectBase(ctx, rb.rec, rb.build, ensureBaseOpts{
+				runCtx, done := e.resumedBuildContext(ctx, name, rb.rec)
+				_, err := backend.resumeProjectBase(runCtx, rb.rec, rb.build, ensureBaseOpts{
 					Budget: e.freshenBudget, Now: e.now, Background: true,
 				})
-				if err != nil && !workerStopping(ctx) {
+				done()
+				if err != nil && !workerStopping(runCtx) {
 					slog.Warn("a base build carried on across the worker's restart failed",
 						"project", name, "base", rb.rec.GetBaseId(), "err", err)
 				}

@@ -515,8 +515,9 @@ func (b *VMBackend) openBaseBuild(ctx context.Context, fork cladefs.CellRef, t b
 
 // reopenBaseBuild takes up the build rec records again, which the worker
 // ran when it last stopped: its cell, and its VM, running if it ran on
-// through the restart (vm.Manager.Reconnect adopted it).
-func (b *VMBackend) reopenBaseBuild(rec *pb.BaseBuildRecord) (baseBuildCell, bool, error) {
+// through the restart (vm.Manager.Reconnect adopted it). A VM Reconnect
+// could not adopt that may run still keeps the cell from being discarded.
+func (b *VMBackend) reopenBaseBuild(ctx context.Context, rec *pb.BaseBuildRecord) (baseBuildCell, bool, error) {
 	c := rec.GetCell()
 	if c.GetCell() == 0 || rec.GetVmId() == "" {
 		return nil, false, fmt.Errorf("base build %s records no cell or VM", rec.GetBaseId())
@@ -529,6 +530,9 @@ func (b *VMBackend) reopenBaseBuild(rec *pb.BaseBuildRecord) (baseBuildCell, boo
 		untrack: b.trackBuild(rec.GetVmId()),
 	}
 	running := b.mgr != nil && b.mgr.Get(v.vmID) != nil
+	if !running && b.mgr != nil {
+		v.stopErr = b.mgr.EnsureNotRunning(ctx, v.vmID)
+	}
 	v.started.Store(running)
 	return v, running, nil
 }

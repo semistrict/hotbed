@@ -590,6 +590,13 @@ func (h *heldBases) ensureOnce(ctx context.Context, r baseRequest) (ensureBaseRe
 	lock := h.lock(name)
 	lock.Lock()
 	defer lock.Unlock()
+	// The lock's last holder may have let it go because ctx ended (the
+	// worker stopping leaves its build for the next worker): nothing is to
+	// be planned on a context that ended, least of all a build of the base
+	// that build makes, which would take its record over.
+	if ctx.Err() != nil {
+		return ensureBaseResult{}, context.Cause(ctx)
+	}
 
 	fallback := pick()
 	if fallback.usable() && fallback.Recipe == r.recipe {

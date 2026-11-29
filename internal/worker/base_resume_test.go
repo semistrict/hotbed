@@ -17,6 +17,7 @@ import (
 	cladefsdv1 "github.com/semistrict/cladefs/go/cladefsd/v1"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/semistrict/hotbed/internal/baseimage"
 	"github.com/semistrict/hotbed/internal/cladefs"
 	"github.com/semistrict/hotbed/internal/fake"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
@@ -188,6 +189,11 @@ func (r *restartRig) start() {
 		t.Fatalf("Reconnect: %v", err)
 	}
 	r.vmb.loadCachedBases()
+	// The node has its base image before the engine is up: NewEngine starts
+	// the preparations a restart left behind.
+	r.vmb.imagesMu.Lock()
+	r.vmb.baseImages[r.vmb.baseKeyFor(baseimage.Spec{})] = cladefs.CellRef{Tenant: r.vmb.tenantID(), Cell: 5, Version: 1}
+	r.vmb.imagesMu.Unlock()
 	eng, err := NewEngine(t.Context(), EngineConfig{
 		Dir:     r.dir,
 		NodeID:  "node-1",
@@ -202,9 +208,9 @@ func (r *restartRig) start() {
 		t.Fatalf("NewEngine: %v", err)
 	}
 	r.eng = eng
-	r.vmb.imagesMu.Lock()
-	r.vmb.baseImages[r.vmb.baseKeyFor(eng.cfg.BaseSpec)] = cladefs.CellRef{Tenant: r.vmb.tenantID(), Cell: 5, Version: 1}
-	r.vmb.imagesMu.Unlock()
+	if eng.cfg.BaseSpec != (baseimage.Spec{}) {
+		t.Fatalf("engine base spec %+v, want the zero one the base image was seeded for", eng.cfg.BaseSpec)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	r.stopRun, r.runDone = cancel, make(chan struct{})
 	go func() {
@@ -588,30 +594,59 @@ func TestAWorkspaceWaitingForItsBaseRidesOutARestart(t *testing.T) {
 	})
 }
 
-// A workspace the worker stopped while it forked prepares again, from the
-// start, once the worker is back.
-func TestAWorkspaceRestartedWhileItForksPreparesAgain(t *testing.T) {
-	r := newRestartRig(t)
-	forking := make(chan struct{})
+// blockForks makes cladefsd's next fork wait for its caller to give up,
+// and returns what closes when it starts.
+func (r *restartRig) blockForks() <-chan struct{} {
+	started := make(chan struct{})
 	var hold atomic.Bool
 	hold.Store(true)
 	r.api.mu.Lock()
 	r.api.forkHook = func(ctx context.Context, _ *cladefsdv1.ForkCellRequest) error {
-		if !hold.Load() {
+		if !hold.CompareAndSwap(true, false) {
 			return nil
 		}
-		close(forking)
+		close(started)
 		<-ctx.Done()
 		return ctx.Err()
 	}
 	r.api.mu.Unlock()
-	p := &pb.HostedProject{Name: "plain"}
-	r.createVMWorkspace("ws2", p, "/local/plain")
+	return started
+}
+
+// A workspace the worker stopped while it forked prepares again, from the
+// start, once the worker is back.
+func TestAWorkspaceRestartedWhileItForksPreparesAgain(t *testing.T) {
+	r := newRestartRig(t)
+	forking := r.blockForks()
+	if _, err := r.eng.CreateWorkspace(t.Context(), &pb.CreateWorkspaceRequest{
+		Id: "ws2", SessionId: "sess", Agent: "agent", Runtime: runtime.KindVM, Project: &pb.HostedProject{Name: "plain"}, Fresh: true,
+	}); err != nil {
+		t.Fatalf("CreateWorkspace ws2: %v", err)
+	}
 	<-forking
 
-	hold.Store(false)
 	r.restart()
 	r.wantReady("ws2", "baseimage-"+r.vmb.baseKeyFor(r.eng.cfg.BaseSpec))
+}
+
+// A run whose base build the worker stopped while it prepared (forking
+// what it builds on), which does not outlive the worker, gets its base
+// built again once the worker is back: the build is marked unbuilt, not
+// failed, and the workspace prepares again.
+func TestAWorkspaceWhoseBaseWasPreparingGetsItBuiltAfterARestart(t *testing.T) {
+	r := newRestartRig(t)
+	forking := r.blockForks()
+	p := stepProject()
+	r.createVMWorkspace("ws4", p, "")
+	<-forking
+
+	r.restart()
+	baseID, freshen := r.freshening(p)
+	cell := r.buildCell(baseID)
+	r.guests.write(freshen, "::hotbed:: step 1/1 build\n::hotbed:: step-done build 1000\n")
+	r.guests.end(freshen, 0)
+	r.wantBuilt(p, baseID, cell)
+	r.wantReady("ws4", baseID)
 }
 
 // A base build still preparing (forking what it builds on) does not
@@ -655,4 +690,99 @@ func (r *restartRig) baseChange(id, what string) *pb.BaseChange {
 		}
 	}
 	return last
+}
+
+// A request for a project's base that takes the project's lock after the
+// worker began stopping plans nothing: the lock's holder let it go to leave
+// its build for the next worker, and a build of the same base would take
+// that build's record over, so the next worker would drop it.
+func TestAWaiterForAProjectsLockAsTheWorkerStopsPlansNothing(t *testing.T) {
+	var h heldBases
+	p := stepProject()
+	ctx, stop := context.WithCancelCause(context.Background())
+	built := make(chan struct{}, 1)
+	lock := h.lock(p.Name)
+	lock.Lock()
+	out := make(chan error, 1)
+	go func() {
+		_, err := h.ensure(ctx, baseRequest{
+			project: p, runtime: runtime.KindVM, recipe: "r1", baseID: "demo-vm-r1",
+			build: func(context.Context, basePlan) (builtBase, error) {
+				built <- struct{}{}
+				return builtBase{}, nil
+			},
+		})
+		out <- err
+	}()
+	stop(errWorkerStopping)
+	lock.Unlock()
+	if err := <-out; !errors.Is(err, errWorkerStopping) {
+		t.Fatalf("ensure that took the lock as the worker stopped = %v, want errWorkerStopping", err)
+	}
+	select {
+	case <-built:
+		t.Fatal("ensure that took the lock as the worker stopped built the base")
+	default:
+	}
+}
+
+// Two runs waiting for the same base both ride out a restart: the second
+// waits for the build the first's restart left running.
+func TestTwoWorkspacesWaitingForOneBaseRideOutARestart(t *testing.T) {
+	r := newRestartRig(t)
+	p := stepProject()
+	r.createVMWorkspace("wsa", p, "")
+	baseID, freshen := r.freshening(p)
+	cell := r.buildCell(baseID)
+	r.createVMWorkspace("wsb", p, "")
+
+	r.restart()
+	r.guests.write(freshen, "::hotbed:: step 1/1 build\n::hotbed:: step-done build 1000\n")
+	r.guests.end(freshen, 0)
+	r.wantBuilt(p, baseID, cell)
+	r.wantReady("wsa", baseID)
+	r.wantReady("wsb", baseID)
+}
+
+// A resumed build the project does not need (optional) is a background
+// freshen still: a build the project needs cancels it, as before the
+// restart, rather than wait behind it.
+func TestAResumedOptionalBuildIsCancelledByARequiredOne(t *testing.T) {
+	now := time.Unix(1795300000, 0)
+	e := limited(t, &now)
+	ctx, done := e.resumedBuildContext(t.Context(), "demo", &pb.BaseBuildRecord{BaseId: "demo-vm-1", Required: false})
+	defer done()
+	e.cancelBgFreshen("demo")
+	if ctx.Err() == nil {
+		t.Fatal("a required build did not cancel the resumed optional one")
+	}
+	required, doneRequired := e.resumedBuildContext(t.Context(), "demo", &pb.BaseBuildRecord{BaseId: "demo-vm-2", Required: true})
+	defer doneRequired()
+	e.cancelBgFreshen("demo")
+	if required.Err() != nil {
+		t.Fatal("cancelBgFreshen cancelled a resumed build the project needs")
+	}
+}
+
+// A build VM that Reconnect could not adopt, which may still run on the
+// build's cell, keeps the cell from being deleted when the build is given
+// up.
+func TestAnUnadoptedBuildVMThatMayRunKeepsItsCell(t *testing.T) {
+	api := newStrictVMCladefsClient()
+	fl := newFakeVMLauncher()
+	b, _ := newTestVMBackend(t, api, fl)
+	api.cells[42] = true
+	fl.running["hotbed-vm-base-demo-vm-1"] = true
+	cell, running, err := b.reopenBaseBuild(t.Context(), &pb.BaseBuildRecord{
+		BaseId: "demo-vm-1", VmId: "base-demo-vm-1", Cell: &pb.CladefsCell{Tenant: 0, Cell: 42},
+	})
+	if err != nil || running {
+		t.Fatalf("reopenBaseBuild = running %v, %v; want not running (not adopted), no error", running, err)
+	}
+	cell.discard(t.Context())
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	if slices.Contains(api.deleted, 42) || !api.cells[42] {
+		t.Fatalf("discard deleted cell 42 (deleted %v) while an unadopted VM may run on it", api.deleted)
+	}
 }

@@ -77,7 +77,7 @@ type cladefsBackend interface {
 	resumeProjectBase(ctx context.Context, rec *pb.BaseBuildRecord, b *baseBuild, opts ensureBaseOpts) (ensureBaseResult, error)
 	// reopenBaseBuild takes up the build rec records again after a worker
 	// restart (cladefsPeer.reopenBaseBuild).
-	reopenBaseBuild(rec *pb.BaseBuildRecord) (cell baseBuildCell, running bool, err error)
+	reopenBaseBuild(ctx context.Context, rec *pb.BaseBuildRecord) (cell baseBuildCell, running bool, err error)
 
 	// PrepareWorkspace forks baseRef into the cell wsID runs on. When
 	// captureBase is true, it opens a bucket-backed cell with
@@ -178,7 +178,7 @@ type cladefsPeer interface {
 	openBaseBuild(ctx context.Context, fork cladefs.CellRef, b baseBuildTarget) (baseBuildCell, error)
 	// reopenBaseBuild takes up the build rec records again after a worker
 	// restart, saying whether what ran its freshen is running still.
-	reopenBaseBuild(rec *pb.BaseBuildRecord) (cell baseBuildCell, running bool, err error)
+	reopenBaseBuild(ctx context.Context, rec *pb.BaseBuildRecord) (cell baseBuildCell, running bool, err error)
 }
 
 type cladefsSettings struct {
