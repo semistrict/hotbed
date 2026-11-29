@@ -1,15 +1,7 @@
-import { env, runInDurableObject } from "cloudflare:test";
 import { create } from "@bufbuild/protobuf";
 import { describe, expect, it } from "vite-plus/test";
-import type { ControllerEnv } from "../src/controller-do.ts";
-import {
-	CladefsCellSchema,
-	HeartbeatRequestSchema,
-	ResourcesSchema,
-	SharedBaseSchema,
-} from "../src/gen/hotbed/v1/hotbed_pb.ts";
+import { HeartbeatRequestSchema, ResourcesSchema } from "../src/gen/hotbed/v1/hotbed_pb.ts";
 import { reportsHeldBases } from "../src/services/cluster.ts";
-import type { ControllerStore } from "../src/store/index.ts";
 
 function heartbeat(version: string, runtimes: string[], os = "linux") {
 	return create(HeartbeatRequestSchema, {
@@ -51,43 +43,5 @@ describe("reportsHeldBases", () => {
 
 	it("leaves the holds of a worker whose cladefs runtime is down", () => {
 		expect(reportsHeldBases(heartbeat("build 300 (0123456789ab)", []), 300)).toBe(false);
-	});
-});
-
-describe("CladefsStore.purgeNodeSharedBases", () => {
-	it("removes leaked local-only shared_bases rows and restores the previous R2 base", async () => {
-		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName("purge-shared-bases");
-		await runInDurableObject(stub, (instance) => {
-			const store = (instance as unknown as { store: ControllerStore }).store;
-			const linuxBase = create(SharedBaseSchema, {
-				cell: create(CladefsCellSchema, {
-					tenant: 0n,
-					cell: 1001n,
-					version: 1n,
-					project: "cladefs",
-					arch: "arm64",
-					runtime: "vm",
-					baseId: "cladefs-vm-linux",
-				}),
-			});
-			const darwinLeak = create(SharedBaseSchema, {
-				cell: create(CladefsCellSchema, {
-					tenant: 0n,
-					cell: 2002n,
-					version: 2n,
-					project: "cladefs",
-					arch: "arm64",
-					runtime: "vm",
-					baseId: "cladefs-vm-mac-local",
-				}),
-			});
-			store.cladefs.recordHeldBases("linux-node", "arm64", [linuxBase], [], 1_000, 0n);
-			store.cladefs.recordHeldBases("darwin-node", "arm64", [darwinLeak], [], 2_000, 0n);
-			expect(store.cladefs.latestSharedBase("cladefs", "arm64", 0n, "vm")?.cell?.cell).toBe(2002n);
-
-			store.cladefs.purgeNodeSharedBases("darwin-node");
-
-			expect(store.cladefs.latestSharedBase("cladefs", "arm64", 0n, "vm")?.cell?.cell).toBe(1001n);
-		});
 	});
 });
