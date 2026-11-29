@@ -439,22 +439,17 @@ func TestSetupStepsReminder(t *testing.T) {
 	c.setenv("HOTBED_SESSION", "")
 	c.setenv("T3CODE_THREAD_ID", "")
 
-	checkReminder := func(t *testing.T, label, text, project string, hasSteps bool) {
+	// The controller never reads a repo's .hotbed/steps, so the reminder
+	// is the same whatever steps the project has.
+	checkReminder := func(t *testing.T, label, text, project string) {
 		t.Helper()
-		for _, want := range []string{"Reminder:", "setup steps", "toolchain", "without downloading or compiling anything"} {
+		for _, want := range []string{"Reminder:", "setup steps in .hotbed/steps", "hotbed step add NAME", "toolchain", "without downloading or compiling anything"} {
 			if !strings.Contains(text, want) {
 				t.Errorf("%s: missing %q in %q", label, want, text)
 			}
 		}
-		if project != "" && !strings.Contains(text, project) {
+		if project != "" && !strings.Contains(text, "project "+project+"'s repos") {
 			t.Errorf("%s: missing project %q in %q", label, project, text)
-		}
-		noSteps := strings.Contains(text, "has no setup steps yet")
-		if hasSteps && noSteps {
-			t.Errorf("%s: says no setup steps yet even though project %q has steps: %q", label, project, text)
-		}
-		if !hasSteps && project != "" && !noSteps {
-			t.Errorf("%s: want no-setup-steps wording for %q, got %q", label, project, text)
 		}
 	}
 
@@ -466,17 +461,17 @@ func TestSetupStepsReminder(t *testing.T) {
 	if strings.Contains(stdout, `\n`) {
 		t.Errorf("project add (plain) contains literal \\n: %q", stdout)
 	}
-	checkReminder(t, "project add (plain)", stdout, "suite", false)
+	checkReminder(t, "project add (plain)", stdout, "suite")
 
 	// Adding a repo to an existing project (JSON), before and after adding a step.
 	proj := &pb.Project{}
 	c.ok(proj, "project", "add", "suite", "--repo", "https://github.com/o/api.git")
-	checkReminder(t, "project add repo (json, no steps)", proj.GetReminder(), "suite", false)
+	checkReminder(t, "project add repo (json, no steps)", proj.GetReminder(), "suite")
 
 	c.ok(nil, "step", "set", "-p", "suite", "build", "--every-pull", "--", "true")
 	proj = &pb.Project{}
 	c.ok(proj, "project", "add", "suite", "--repo", "https://github.com/o/web.git")
-	checkReminder(t, "project add repo (json, with steps)", proj.GetReminder(), "suite", true)
+	checkReminder(t, "project add repo (json, with steps)", proj.GetReminder(), "suite")
 
 	// project show / ls do not carry a reminder.
 	shown := &pb.Project{}
@@ -500,11 +495,11 @@ func TestSetupStepsReminder(t *testing.T) {
 	if strings.Contains(stdout, `\n`) {
 		t.Errorf("repo add (plain) contains literal \\n: %q", stdout)
 	}
-	checkReminder(t, "repo add auto-project (plain)", stdout, "fresh", false)
+	checkReminder(t, "repo add auto-project (plain)", stdout, "fresh")
 
 	repo := &pb.Repo{}
 	c.ok(repo, "repo", "add", "extra", "https://github.com/o/extra.git", "-p", "suite")
-	checkReminder(t, "repo add -p suite (json)", repo.GetReminder(), "suite", true)
+	checkReminder(t, "repo add -p suite (json)", repo.GetReminder(), "suite")
 
 	// repo ls does not carry a persisted reminder.
 	lsRepos := &pb.ListReposResponse{}
@@ -525,16 +520,16 @@ func TestSetupStepsReminder(t *testing.T) {
 	if strings.Contains(stdout, `\n`) {
 		t.Errorf("session start (plain) contains literal \\n: %q", stdout)
 	}
-	checkReminder(t, "session start auto-project (plain)", stdout, "brandnew", false)
+	checkReminder(t, "session start auto-project (plain)", stdout, "brandnew")
 
 	sess := &pb.Session{}
 	c.ok(sess, "session", "start", "warm-owl", "-p", "suite", "--replace")
-	checkReminder(t, "session start existing project with steps (json)", sess.GetReminder(), "suite", true)
+	checkReminder(t, "session start existing project with steps (json)", sess.GetReminder(), "suite")
 
 	c.ok(nil, "session", "end", "-s", "warm-owl")
 	resumed := &pb.Session{}
 	c.ok(resumed, "session", "start", "warm-owl", "--resume")
-	checkReminder(t, "session start --resume (json)", resumed.GetReminder(), "suite", true)
+	checkReminder(t, "session start --resume (json)", resumed.GetReminder(), "suite")
 
 	// session end carries the wrap-up memory reminder (not a setup-steps reminder);
 	// session ls carries no reminder.
@@ -561,7 +556,7 @@ func TestSetupStepsReminder(t *testing.T) {
 	c.ok(nil, "project", "rm-repo", "fresh", "--repo", "https://github.com/o/fresh.git")
 	sched = &pb.ScheduledCommand{}
 	c.ok(sched, "schedule", "add", "nightly-fresh-reattach", "-r", "fresh", "--cron", "0 3 * * *", "--", "true")
-	checkReminder(t, "schedule add re-attaching repo to project (json)", sched.GetReminder(), "fresh", false)
+	checkReminder(t, "schedule add re-attaching repo to project (json)", sched.GetReminder(), "fresh")
 	shownSched := &pb.ScheduledCommand{}
 	c.ok(shownSched, "schedule", "show", "nightly-fresh-reattach")
 	if shownSched.Reminder != nil {

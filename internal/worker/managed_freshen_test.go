@@ -669,3 +669,30 @@ func TestPreparedBaseCancelledIsUnbuiltNotFailed(t *testing.T) {
 		t.Fatalf("its reason %q, want %q", b.FailureReason, want)
 	}
 }
+
+// An adopted base records the steps it ran, as its metadata says: those of
+// the project it lists in the project's order, then the others (a repo's,
+// which the unresolved project does not list), never one it did not run.
+func TestAdoptedBaseRecordsTheStepsItRan(t *testing.T) {
+	now := time.Unix(1795300000, 0)
+	e := limited(t, &now)
+	proj := &pb.HostedProject{
+		Name:  "app",
+		Repos: []*pb.Repo{{Id: "app", Url: "https://example.invalid/app.git"}},
+		Steps: []*pb.Step{{Name: "deps", Hash: "h1"}, {Name: "lint", Hash: "h3"}},
+	}
+	e.recordWarmCladefsBase(proj, &projectBase{
+		BaseID: "app-vm-12345678", Ref: cladefs.CellRef{Tenant: 1, Cell: 2, Version: 3},
+		StepHashes: map[string]string{"app/20-b": "hb", "deps": "h1", "app/10-a": "ha"},
+	}, "amd64")
+	e.mu.Lock()
+	b := clone(e.bases["app-vm-12345678"])
+	e.mu.Unlock()
+	var got []string
+	for _, s := range b.Steps {
+		got = append(got, s.Name+"="+s.Hash)
+	}
+	if want := []string{"deps=h1", "app/10-a=ha", "app/20-b=hb"}; !slices.Equal(got, want) {
+		t.Fatalf("adopted base's steps = %v, want %v", got, want)
+	}
+}

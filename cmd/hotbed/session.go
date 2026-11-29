@@ -20,6 +20,7 @@ import (
 	"github.com/semistrict/hotbed/internal/api"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/gitops"
+	"github.com/semistrict/hotbed/internal/reposteps"
 	"github.com/semistrict/hotbed/internal/worker"
 )
 
@@ -570,7 +571,7 @@ func waitReady(ctx context.Context, w workerClients, ws *pb.Workspace, stderr io
 	if ws.State == pb.WorkspaceState_WORKSPACE_STATE_FAILED {
 		suggestion := ws.Suggestion
 		if suggestion == "" {
-			suggestion = "fix the failing step (hotbed step ls, then hotbed step add), then run again"
+			suggestion = reposteps.FixFailed
 		}
 		return nil, api.Errorf(api.CodeWorkspaceFailed, "workspace %s failed: %s", ws.Id, ws.Reason).WithSuggestion(suggestion)
 	}
@@ -670,7 +671,8 @@ func (c *syncCmd) Exec(ctx context.Context, d deps) (any, error) {
 const syncChunk = 256 << 10
 
 // syncTo sends the state of dir, a checkout of repo, to the workspace's
-// checkout of it, unless that already has exactly this tree.
+// checkout of it, with the setup steps it carries, unless that already has
+// exactly this tree.
 func syncTo(ctx context.Context, w workerClients, ws *pb.Workspace, repo, dir string) (*pb.SyncResponse, error) {
 	i := slices.IndexFunc(ws.Repos, func(r *pb.WorkspaceRepo) bool { return r.Repo == repo })
 	if i < 0 {
@@ -684,6 +686,15 @@ func syncTo(ctx context.Context, w workerClients, ws *pb.Workspace, repo, dir st
 	}
 	if snap.Tree == r.Tree {
 		return &pb.SyncResponse{WorkspaceId: ws.Id, Head: r.Head, Tree: r.Tree, FilesChanged: r.FilesChanged, Skipped: true}, nil
+	}
+	// The steps the tree carries go with it: the workspace runs those it lacks.
+	files, err := reposteps.FromTree(ctx, gitops.Git{Dir: snap.Root}, snap.Tree)
+	if err != nil {
+		return nil, err
+	}
+	steps, err := reposteps.Steps(repo, files)
+	if err != nil {
+		return nil, err
 	}
 	var bundle bytes.Buffer
 	anchorCommit, anchorTime := gitops.AnchorCommit(ctx, dir)
@@ -700,6 +711,7 @@ func syncTo(ctx context.Context, w workerClients, ws *pb.Workspace, repo, dir st
 		AnchorCommit:     anchorCommit,
 		AnchorCommitTime: anchorTime,
 		HasAnchor:        br.HasAnchor,
+		Steps:            steps,
 	}
 	// The submodules' bundles go first, each its size long, then the repo's.
 	var payload [][]byte

@@ -1096,7 +1096,7 @@ func TestSetupCatchUpRunsInAVMWorkspaceWhoseVMWasUsed(t *testing.T) {
 
 	eng.mu.Lock()
 	setup := eng.commands[w.rec.SetupCommand]
-	rev, state, hashes := w.ws().GetSetupRevision(), w.ws().State, w.baseStepHashes
+	rev, state, hashes := w.ws().GetSetupRevision(), w.ws().State, w.rec.StepHashes
 	eng.mu.Unlock()
 	if hashes["tool"] != "h-tool" {
 		t.Errorf("step hashes a capture records after the catch-up = %v, want tool's", hashes)

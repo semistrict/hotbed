@@ -885,54 +885,97 @@ func TestStepsRunLikeMigrations(t *testing.T) {
 }
 
 // step add gives the agent's workspace what the step installs at once, and
-// saves only a step that works twice.
-func TestStepAddTriesItTwice(t *testing.T) {
+// writes to .hotbed/steps of the checkout only a step that works twice.
+// Committed and pushed, the next base runs it.
+func TestStepAddTriesItTwiceAndWritesItToTheCheckout(t *testing.T) {
 	t.Parallel()
 	c := newCluster(t)
-	c.addRepo(upstream(t))
+	origin := upstream(t)
+	c.addRepo(origin)
 	c.ok(nil, "session", "start", "keen-elk")
-	c.workspace("keen-elk", nil)
+	agent := filepath.Join(t.TempDir(), "agent")
+	gitIn(t, filepath.Dir(agent), "clone", "--quiet", origin, agent)
+	c.chdir(agent)
 
-	project := &pb.Project{}
-	c.ok(project, "step", "add", "-s", "keen-elk", "tool", "--", `mkdir -p "$HOTBED_BIN" && printf '#!/bin/sh\necho tool works\n' > "$HOTBED_BIN/tool" && chmod +x "$HOTBED_BIN/tool"`)
-	if len(project.Steps) != 2 || project.Steps[1].Name != "tool" || len(project.Steps[1].Hash) != 12 || project.Steps[1].UpdatedBy != "laptop" {
-		t.Fatalf("steps after add = %v", project.Steps)
+	tool := `mkdir -p "$HOTBED_BIN" && printf '#!/bin/sh\necho tool works\n' > "$HOTBED_BIN/tool" && chmod +x "$HOTBED_BIN/tool"`
+	step := &pb.Step{}
+	c.ok(step, "step", "add", "-s", "keen-elk", "20-tool", "--", tool)
+	if step.Name != "app/20-tool" || step.Script != "cd 'app'\n"+tool+"\n" || step.EveryPull || step.Hash != api.StepHash(step.Script) {
+		t.Fatalf("step add = %v", step)
 	}
-	// The workspace it was tried in has it: it moves to the new setup
-	// revision rather than run it a third time.
-	if ws := c.workspace("keen-elk", nil); ws.GetSetupRevision() != project.SetupRevision {
-		t.Errorf("workspace step add tried the step in: setup revision %v, want the project's, %d", ws.SetupRevision, project.SetupRevision)
+	if b, err := os.ReadFile(filepath.Join(agent, ".hotbed/steps/20-tool.sh")); err != nil || string(b) != tool+"\n" {
+		t.Fatalf("step file = %q, %v; want the script", b, err)
 	}
 	if code, out, _ := c.hotbed("run", "-s", "keen-elk", "-r", "app", "--", "tool"); code != 0 || out != "tool works\n" {
 		t.Errorf("the tool in the agent's workspace: exit %d, %q", code, out)
 	}
-	if setups := c.commandsOfKind("keen-elk", "setup"); len(setups) != 0 {
-		t.Errorf("setup commands after step add = %v, want none", setups)
-	}
 
-	code, e := c.fails("step", "add", "-s", "keen-elk", "once", "--", `mkdir -p "$XDG_DATA_HOME" && mkdir "$XDG_DATA_HOME/once-only"`)
+	code, e := c.fails("step", "add", "-s", "keen-elk", "30-once", "--", `mkdir -p "$XDG_DATA_HOME" && mkdir "$XDG_DATA_HOME/once-only"`)
 	if code != exitError || e.Code != api.CodeStepNotIdempotent {
 		t.Errorf("a step that fails when repeated: exit %d, %+v", code, e)
 	}
-	code, e = c.fails("step", "add", "-s", "keen-elk", "broken", "--", "exit 4")
+	code, e = c.fails("step", "add", "-s", "keen-elk", "40-broken", "--", "exit 4")
 	if code != exitError || e.Code != api.CodeStepFailed || !strings.Contains(e.Message, "exited 4") {
 		t.Errorf("a failing step: exit %d, %+v", code, e)
 	}
+	code, e = c.fails("step", "add", "-s", "keen-elk", "Tool", "--", "true")
+	if code != exitError || e.Code != api.CodeInvalidArgs {
+		t.Errorf("a step name no file can have: exit %d, %+v", code, e)
+	}
+	entries, err := os.ReadDir(filepath.Join(agent, ".hotbed/steps"))
+	if err != nil || len(entries) != 1 {
+		t.Errorf("step files after the failed adds = %v, %v; want 20-tool.sh alone", entries, err)
+	}
+
+	// step ls has the project's own step, then the checkout's.
 	ls := &pb.ListStepsResponse{}
-	c.ok(ls, "step", "ls", "-p", "app")
+	c.ok(ls, "step", "ls", "-s", "keen-elk")
 	var names []string
 	for _, s := range ls.Steps {
 		names = append(names, s.Step.Name)
 	}
-	if !slices.Equal(names, []string{"build", "tool"}) {
-		t.Errorf("saved steps = %v, want only build and tool", names)
+	if !slices.Equal(names, []string{"build", "app/20-tool"}) {
+		t.Errorf("step ls = %v, want build, then app/20-tool", names)
+	}
+	if code, out, _ := c.hotbed("step", "show", "-s", "keen-elk", "20-tool"); code != 0 || out != tool+"\n" {
+		t.Errorf("step show: exit %d, %q; want the file", code, out)
 	}
 
-	// A new workspace's base ran the step, so it has the tool too.
+	// Pushed, a new workspace's base ran it, so it has the tool too.
+	gitIn(t, agent, "add", "-A")
+	gitIn(t, agent, "commit", "--quiet", "-m", "tool step")
+	gitIn(t, origin, "pull", "--quiet", "--ff-only", agent, "HEAD") // as a push would
 	c.ok(nil, "session", "start", "next-fox")
+	c.chdir(t.TempDir())
 	ws := c.workspace("next-fox", nil)
 	if code, out, _ := c.hotbed("run", "-s", "next-fox", "-r", "app", "--", "tool"); ws.BaseId != "app-g2" || code != 0 || out != "tool works\n" {
 		t.Errorf("the tool in a new workspace on %s: exit %d, %q", ws.BaseId, code, out)
+	}
+}
+
+// A branch's new or changed step runs in its session's workspace, once,
+// before the run its sync came with.
+func TestRunSyncsAndRunsTheStepsItsCheckoutAdds(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t)
+	origin := upstream(t)
+	c.addRepo(origin)
+	c.ok(nil, "session", "start", "keen-elk")
+	agent := filepath.Join(t.TempDir(), "agent")
+	gitIn(t, filepath.Dir(agent), "clone", "--quiet", origin, agent)
+	c.chdir(agent)
+
+	write(t, filepath.Join(agent, ".hotbed/steps/10-count.sh"), `mkdir -p "$XDG_DATA_HOME" && echo ran >> "$XDG_DATA_HOME/count"`+"\n")
+	code, out, stderr := c.hotbed("run", "-s", "keen-elk", "--", "sh", "-c", `cat "$XDG_DATA_HOME/count"`)
+	if code != 0 || out != "ran\n" {
+		t.Fatalf("run with a new step: exit %d, %q (stderr %q); want the step run first", code, out, stderr)
+	}
+	write(t, filepath.Join(agent, "src/lib.txt"), "edited\n")
+	if code, out, _ := c.hotbed("run", "-s", "keen-elk", "--", "sh", "-c", `cat "$XDG_DATA_HOME/count"`); code != 0 || out != "ran\n" {
+		t.Errorf("run with the step unchanged: exit %d, %q; want it not run again", code, out)
+	}
+	if setups := c.commandsOfKind("keen-elk", "setup"); len(setups) != 1 || setups[0].Argv != "setup app/10-count" {
+		t.Errorf("setup commands = %v, want one running app/10-count", setups)
 	}
 }
 

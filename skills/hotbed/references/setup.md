@@ -43,16 +43,20 @@ hotbed auth login
 # gh auth token | hotbed auth set github --token-file -
 hotbed repo add ratel https://github.com/you/ratel     # makes project ratel holding it
 hotbed repo add lnx https://github.com/you/lnx -p ratel  # a second repo of the same project
-hotbed step set -p ratel build --every-pull -- '(cd lnx && cargo build) && (cd ratel && cargo build --all-targets)'
+# Each repo's setup steps are committed in it, in .hotbed/steps (see the hotbed-setup-steps skill), e.g.
+# ratel/.hotbed/steps/30-build.sh:  # hotbed: every-pull
+#                                    (cd ../lnx && cargo build) && cargo build --all-targets
 hotbed repo ls
 hotbed nodes
 ```
 
-A project's workspaces hold each of its repos at `/work/REPO`, side by side. Its steps are what
-brings those checkouts up to date, in order, run in `/work`. They work like database migrations:
-a base runs a step once and again only when its script changes. `--every-pull` steps also run
+A project's workspaces hold each of its repos at `/work/REPO`, side by side. Each repo's setup
+steps, the scripts in its `.hotbed/steps` run in its checkout in file name order, are what
+brings those checkouts up to date. They work like database migrations: a base runs a step once
+and again only when its script changes. Steps with a `# hotbed: every-pull` line also run
 whenever any repo moved; use that for builds and lockfile installs. Agents add their own steps
-with `hotbed step add` when they find something missing (see the hotbed skill).
+with `hotbed step add` when they find something missing, and commit them (see the
+hotbed-setup-steps skill).
 
 Nothing builds when a repo is added. A worker freshens a new base of a project when a workspace
 is asked for and a repo's branch has moved or a step changed. The worker is one of those named

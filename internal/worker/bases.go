@@ -18,6 +18,7 @@ import (
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/gitauth"
 	"github.com/semistrict/hotbed/internal/gitops"
+	"github.com/semistrict/hotbed/internal/reposteps"
 	hotbedruntime "github.com/semistrict/hotbed/internal/runtime"
 	"github.com/semistrict/hotbed/internal/shell"
 	"github.com/semistrict/hotbed/internal/storage"
@@ -81,7 +82,7 @@ func (e *Engine) baseFor(ctx context.Context, p *pb.HostedProject) (b *pb.Base, 
 }
 
 func (e *Engine) baseForWithOpts(ctx context.Context, p *pb.HostedProject, allowBackground, background bool) (b *pb.Base, note string, deferBG bool, err error) {
-	h, err := e.remoteHeads(ctx, p)
+	p, h, err := e.projectAt(ctx, p)
 	if err != nil {
 		return nil, "", false, err
 	}
@@ -138,7 +139,7 @@ func (e *Engine) baseForWithOpts(ctx context.Context, p *pb.HostedProject, allow
 		why := baseFailure(newest)
 		if newestWarm == nil {
 			return nil, "", false, api.Errorf(api.CodeWorkspaceFailed, "%s", why).
-				WithSuggestion("fix the step with hotbed step add (hotbed step ls shows them), then run again")
+				WithSuggestion(reposteps.FixFailed)
 		}
 		return clone(newestWarm), fmt.Sprintf("on %s, not up to date: %s", newestWarm.Id, why), false, nil
 	}

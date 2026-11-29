@@ -6,28 +6,29 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/semistrict/hotbed/internal/api"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
+	"github.com/semistrict/hotbed/internal/reposteps"
 	"github.com/semistrict/hotbed/internal/shell"
 )
 
 type stepCmd struct {
-	Add  stepAddCmd  `cmd:"" help:"Try a step in /work of a session's workspace, twice to check it is idempotent, then save it to the session's project; new bases run it."`
-	Set  stepSetCmd  `cmd:"" help:"Save a step without trying it, such as a project's build when setting it up."`
-	Ls   stepLsCmd   `cmd:"" help:"A project's steps, and whether each node's newest base has run them."`
+	Add  stepAddCmd  `cmd:"" help:"Try a step in a session's workspace, twice to check it is idempotent, then write it to .hotbed/steps of this checkout: commit it, and bases run it."`
+	Set  stepSetCmd  `cmd:"" help:"Save a step on the project itself, in no repo, without trying it. Prefer a step file in a repo (hotbed step add)."`
+	Ls   stepLsCmd   `cmd:"" help:"A project's steps (its own, then this checkout's .hotbed/steps), and whether each node's newest base has run them."`
 	Show stepShowCmd `cmd:"" help:"Print a step's script."`
-	Rm   stepRmCmd   `cmd:"" help:"Remove a step; bases keep what it did."`
+	Rm   stepRmCmd   `cmd:"" help:"Remove one of the project's own steps; bases keep what it did. A repo's step goes when its file does."`
 }
 
-// stepScript is how a step's script is given, on both add and set.
+// stepScript is how a step's script is given.
 type stepScript struct {
-	EveryPull  bool     `help:"Run it after every pull too, not only when its script changes: builds, and installs from a lockfile."`
-	Before     string   `help:"Put it before this step (default: where it was, or last)."`
-	IfRevision int64    `name:"if-revision" help:"Refuse with CONFLICT unless the project's setup revision matches."`
-	File       string   `type:"existingfile" help:"Read the script from this file instead of the words after --."`
-	Args       []string `arg:"" optional:"" passthrough:"" help:"The script, after --: one word is a bash script; several are a command."`
+	EveryPull bool     `help:"Run it after every pull too, not only when its script changes: builds, and installs from a lockfile."`
+	File      string   `type:"existingfile" help:"Read the script from this file instead of the words after --."`
+	Args      []string `arg:"" optional:"" passthrough:"" help:"The script, after --: one word is a bash script; several are a command."`
 }
 
 func (s stepScript) script() (string, error) {
@@ -47,22 +48,15 @@ func (s stepScript) script() (string, error) {
 		return shell.Join(args), nil
 	default:
 		return "", api.Errorf(api.CodeInvalidArgs, "no script").
-			WithSuggestion("hotbed step add NAME -- 'pnpm exec playwright install chromium'")
+			WithSuggestion("hotbed step add 20-playwright -- 'pnpm exec playwright install chromium'")
 	}
-}
-
-// put saves the step to project; triedIn is the workspace it was tried in, if it was.
-func (s stepScript) put(ctx context.Context, cl clients, project, name, script, triedIn string) (*pb.Project, error) {
-	return cl.cluster.PutStep(ctx, &pb.PutStepRequest{
-		Project: project, Before: s.Before, IfRevision: s.IfRevision, Step: &pb.Step{Name: name, Script: script, EveryPull: s.EveryPull},
-		TriedIn: triedIn,
-	})
 }
 
 type stepAddCmd struct {
 	controllerClient
 	sessionFlag
-	Name string `arg:"" help:"The step's name, such as playwright-browsers; a step of that name is replaced."`
+	repoFlag
+	Name string `arg:"" help:"The step's name: its file in .hotbed/steps, without .sh, such as 20-playwright. Steps run in name order; a step of that name is replaced."`
 	stepScript
 }
 
@@ -71,24 +65,48 @@ func (c *stepAddCmd) SetDashArgs(args []string) (before []string) {
 	return before
 }
 
-// Exec runs the step in /work of the session's workspace, as bases run it,
-// so the agent has what it installs at once, then again, because bases run
-// a step on top of what they already have; only a step that passes both is
-// saved, to the session's project.
+// Exec runs the step in the session's workspace, in its checkout of the
+// repo, as bases run it, so the agent has what it installs at once, then
+// again, because bases run a step on top of what they already have; only a
+// step that passes both is written, to .hotbed/steps of this checkout. It
+// returns the step as bases run it.
 func (c *stepAddCmd) Exec(ctx context.Context, d deps) (any, error) {
 	script, err := c.script()
 	if err != nil {
 		return nil, err
 	}
+	file, err := reposteps.FileName(c.Name)
+	if err != nil {
+		return nil, err
+	}
+	if c.EveryPull && !slices.Contains(strings.Split(script, "\n"), reposteps.EveryPull) {
+		script = reposteps.EveryPull + "\n" + script
+	}
+	if !strings.HasSuffix(script, "\n") {
+		script += "\n"
+	}
 	session, err := c.sessionFlag.resolve(ctx, d)
 	if err != nil {
 		return nil, err
 	}
-	cl, err := c.clients(d.http)
+	repo, err := c.resolveRepo(ctx, d, session, c.Repo, "")
 	if err != nil {
 		return nil, err
 	}
-	ws, w, err := c.workspaceFor(ctx, d, &pb.CreateWorkspaceRequest{SessionId: session, Placement: &pb.Placement{}})
+	root, err := c.checkoutOf(ctx, d, session, c.Repo, repo)
+	if err != nil {
+		return nil, err
+	}
+	if root == "" {
+		return nil, api.Errorf(api.CodeInvalidArgs, "this is no checkout of %s: step add writes the step into one", repo).
+			WithSuggestion("run it in a checkout of the repo the step sets up")
+	}
+	steps, err := reposteps.Steps(repo, []reposteps.File{{Name: file, Script: script}})
+	if err != nil {
+		return nil, err
+	}
+	step := steps[0]
+	ws, w, err := c.workspaceFor(ctx, d, &pb.CreateWorkspaceRequest{SessionId: session, Repo: repo, Placement: &pb.Placement{}})
 	if err != nil {
 		return nil, err
 	}
@@ -96,14 +114,15 @@ func (c *stepAddCmd) Exec(ctx context.Context, d deps) (any, error) {
 		return nil, err
 	}
 	for try := 1; try <= 2; try++ {
+		// In /work, as a base runs it: its script cds into the repo.
 		cmd, err := w.calls.RunCommand(ctx, &pb.RunCommandRequest{
-			WorkspaceId: ws.Id, Args: []string{"bash", "-eo", "pipefail", "-c", script}, Kind: "shell", Attached: true,
+			WorkspaceId: ws.Id, Args: []string{"bash", "-eo", "pipefail", "-c", step.Script}, Kind: "shell", Attached: true,
 			Limits: &pb.CommandLimits{CpuWeight: 100},
 		})
 		if err != nil {
 			return nil, err
 		}
-		fmt.Fprintf(d.stderr, "hotbed: trying step %s in %s, run %d of 2 (%s)\n", c.Name, ws.Id, try, cmd.Id)
+		fmt.Fprintf(d.stderr, "hotbed: trying step %s in %s, run %d of 2 (%s)\n", step.Name, ws.Id, try, cmd.Id)
 		// The step's output goes to stderr: stdout is the envelope.
 		code, err := attach(ctx, w, cmd.Id, d.stderr, d.stderr)
 		if err != nil {
@@ -111,21 +130,32 @@ func (c *stepAddCmd) Exec(ctx context.Context, d deps) (any, error) {
 		}
 		switch {
 		case code != 0 && try == 1:
-			return nil, api.Errorf(api.CodeStepFailed, "step %s exited %d in %s; it was not saved", c.Name, code, ws.Id).
+			return nil, api.Errorf(api.CodeStepFailed, "step %s exited %d in %s; it was not written", step.Name, code, ws.Id).
 				WithSuggestion(fmt.Sprintf("read its output (hotbed logs -s %s %s), fix the script and add it again", session, cmd.Id))
 		case code != 0:
-			return nil, api.Errorf(api.CodeStepNotIdempotent, "step %s worked once but exited %d run again in %s; it was not saved", c.Name, code, ws.Id).
+			return nil, api.Errorf(api.CodeStepNotIdempotent, "step %s worked once but exited %d run again in %s; it was not written", step.Name, code, ws.Id).
 				WithSuggestion("bases run steps over what they already have: make the script safe to repeat (check before installing, mkdir -p, --force), then add it again")
 		}
 	}
-	return c.put(ctx, cl, ws.Project, c.Name, script, ws.Id)
+	rel := filepath.Join(reposteps.Dir, file)
+	path := filepath.Join(root, rel)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(path, []byte(script), 0o644); err != nil {
+		return nil, err
+	}
+	fmt.Fprintf(d.stderr, "hotbed: wrote %s: commit it. Bases run the steps %s's default branch has, and each sync runs those its workspace lacks.\n", path, repo)
+	return step, nil
 }
 
 type stepSetCmd struct {
 	controllerClient
 	sessionFlag
 	projectFlag
-	Name string `arg:"" help:"The step's name; a step of that name is replaced."`
+	Name       string `arg:"" help:"The step's name; a step of that name is replaced."`
+	Before     string `help:"Put it before this step (default: where it was, or last)."`
+	IfRevision int64  `name:"if-revision" help:"Refuse with CONFLICT unless the project's setup revision matches."`
 	stepScript
 }
 
@@ -147,13 +177,42 @@ func (c *stepSetCmd) Exec(ctx context.Context, d deps) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return c.put(ctx, cl, project, c.Name, script, "")
+	return cl.cluster.PutStep(ctx, &pb.PutStepRequest{
+		Project: project, Before: c.Before, IfRevision: c.IfRevision, Step: &pb.Step{Name: c.Name, Script: script, EveryPull: c.EveryPull},
+	})
 }
 
 type stepLsCmd struct {
 	controllerClient
 	sessionFlag
 	projectFlag
+	repoFlag
+}
+
+// checkoutSteps are the steps the checkout this is run in carries, as it is
+// now, when it is a checkout of a repo of the cluster; none otherwise.
+func (c controllerClient) checkoutSteps(ctx context.Context, d deps, session, explicit string) ([]*pb.Step, error) {
+	if explicit == "" {
+		if in, err := d.inCheckout(ctx); err != nil || !in {
+			return nil, err
+		}
+	}
+	repo, err := c.resolveRepo(ctx, d, session, explicit, "")
+	if api.CodeOf(err) == api.CodeInvalidArgs {
+		return nil, nil // a checkout of no repo the cluster has
+	}
+	if err != nil {
+		return nil, err
+	}
+	root, err := c.checkoutOf(ctx, d, session, explicit, repo)
+	if err != nil || root == "" {
+		return nil, err
+	}
+	files, err := reposteps.FromDir(root)
+	if err != nil {
+		return nil, err
+	}
+	return reposteps.Steps(repo, files)
 }
 
 func (c *stepLsCmd) Exec(ctx context.Context, d deps) (any, error) {
@@ -161,22 +220,41 @@ func (c *stepLsCmd) Exec(ctx context.Context, d deps) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	session, _ := c.sessionFlag.resolve(ctx, d) // none is fine: repos are inferred without one
+	steps, err := c.checkoutSteps(ctx, d, session, c.Repo)
+	if err != nil {
+		return nil, err
+	}
 	cl, err := c.clients(d.http)
 	if err != nil {
 		return nil, err
 	}
-	return cl.cluster.ListSteps(ctx, &pb.ListStepsRequest{Project: project})
+	return cl.cluster.ListSteps(ctx, &pb.ListStepsRequest{Project: project, Steps: steps})
 }
 
 type stepShowCmd struct {
 	controllerClient
 	sessionFlag
 	projectFlag
-	Name string `arg:"" help:"The step."`
+	repoFlag
+	Name string `arg:"" help:"The step: one of the project's own, or of this checkout's .hotbed/steps (its file's name without .sh, or REPO/NAME)."`
 }
 
-// Raw prints the script as is, to read or to edit and add again.
+// Raw prints the script as is, to read or to edit and add again: a step
+// file of this checkout as it is on disk.
 func (c *stepShowCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
+	session, _ := c.sessionFlag.resolve(ctx, d)
+	steps, err := c.checkoutSteps(ctx, d, session, c.Repo)
+	if err != nil {
+		return 0, false, err
+	}
+	for _, s := range steps {
+		if repo, name, _ := strings.Cut(s.Name, "/"); c.Name == name || c.Name == s.Name {
+			// The file, without the cd into its repo that bases add.
+			_, err := io.WriteString(d.stdout, strings.TrimPrefix(s.Script, "cd "+shell.Quote(repo)+"\n"))
+			return exitOK, true, err
+		}
+	}
 	project, err := c.projectFlag.resolve(ctx, d, c.controllerClient, c.sessionFlag)
 	if err != nil {
 		return 0, false, err
@@ -199,7 +277,7 @@ func (c *stepShowCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 			return exitOK, true, err
 		}
 	}
-	return 0, false, api.Errorf(api.CodeNotFound, "project %s has no step %s", project, c.Name).WithSuggestion("hotbed step ls -p " + project)
+	return 0, false, api.Errorf(api.CodeNotFound, "project %s has no step %s, nor has this checkout", project, c.Name).WithSuggestion("hotbed step ls -p " + project)
 }
 
 func (c *stepShowCmd) Exec(context.Context, deps) (any, error) {

@@ -1209,12 +1209,13 @@ func (e *Engine) createCladefsWorkspace(ctx context.Context, req *pb.CreateWorks
 			}
 		}
 		if !fastPath {
-			heads, herr := e.remoteHeads(forkCtx, p)
+			// at is p with the steps its repos carry at their heads.
+			at, heads, herr := e.projectAt(forkCtx, p)
 			err = herr
 			var baseRes ensureBaseResult
 			if err == nil {
 				baseRes, err = b.ensureProjectBase(
-					forkCtx, p, heads, req.GetSharedBase(), baseSpec, prov, e.sandboxEnv(),
+					forkCtx, at, heads, req.GetSharedBase(), baseSpec, prov, e.sandboxEnv(),
 					func(id string) { e.setPreparingWorkspaceBase(req.Id, id) },
 					e.startManagedFreshen,
 					ensureBaseOpts{
@@ -1234,7 +1235,7 @@ func (e *Engine) createCladefsWorkspace(ctx context.Context, req *pb.CreateWorks
 				baseStepHashes = maps.Clone(projBase.StepHashes)
 				baseSetupRevision = clonePtr(projBase.SetupRevision)
 				note = baseRes.Note
-				e.recordWarmCladefsBase(p, projBase, goruntime.GOARCH)
+				e.recordWarmCladefsBase(at, projBase, goruntime.GOARCH)
 				cell, err = e.prepareCladefsCell(forkCtx, w, b, req.Id, projBase.Ref, req.GetFencingToken(), false)
 				if cladefs.IsGone(err) {
 					b.heldBases().forget(p.Name, projBase.Ref)
@@ -1270,8 +1271,8 @@ func (e *Engine) createCladefsWorkspace(ctx context.Context, req *pb.CreateWorks
 		w.rec.CaptureBase = captureBase
 		w.rec.BaseKey = baseKey
 		w.rec.ScratchEpoch = p.GetScratchEpoch()
-		w.baseSetupHash = baseSetupHash
-		w.baseStepHashes = baseStepHashes
+		w.rec.SetupHash = baseSetupHash
+		w.rec.StepHashes = baseStepHashes
 		w.baseRequiresSteps = hasSteps
 		w.ws().SetupRevision = forkedSetupRevision(p, baseSetupRevision, baseStepHashes)
 		if projBase != nil {
@@ -1394,7 +1395,7 @@ func (e *Engine) runWorkspaceCapture(ctx context.Context, w *workspace, b cladef
 		e.mu.Unlock()
 		return
 	}
-	if w.baseRequiresSteps && len(w.baseStepHashes) == 0 {
+	if w.baseRequiresSteps && len(w.rec.StepHashes) == 0 {
 		w.capturePending = false
 		w.rec.CaptureBase = false
 		w.ws().CaptureBase = false
@@ -1416,10 +1417,10 @@ func (e *Engine) runWorkspaceCapture(ctx context.Context, w *workspace, b cladef
 	}
 	meta := &projectBase{
 		BaseKey:        w.rec.BaseKey,
-		SetupHash:      w.baseSetupHash,
+		SetupHash:      w.rec.SetupHash,
 		ScratchEpoch:   w.rec.ScratchEpoch,
 		Repos:          repos,
-		StepHashes:     maps.Clone(w.baseStepHashes),
+		StepHashes:     maps.Clone(w.rec.StepHashes),
 		SetupRevision:  clonePtr(ws.SetupRevision),
 		BaseCommitTime: maxCommitTime,
 		CapturedAt:     e.nowMs(),

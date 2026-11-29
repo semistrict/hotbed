@@ -86,6 +86,20 @@ func (g Git) Run(ctx context.Context, args ...string) (string, error) {
 	return strings.TrimSpace(out.String()), nil
 }
 
+// Raw runs git and returns its stdout exactly as written, such as a blob's
+// bytes.
+func (g Git) Raw(ctx context.Context, args ...string) (string, error) {
+	out := newCappedBuffer(maxOutput)
+	err := g.run(ctx, nil, out, args...)
+	if out.over {
+		return "", fmt.Errorf("git %s wrote over %d bytes", strings.Join(args, " "), maxOutput)
+	}
+	if err != nil {
+		return "", err
+	}
+	return out.String(), nil
+}
+
 // Lines runs git and returns its stdout's lines, as written: leading
 // spaces, which say something in git status --porcelain, are kept.
 func (g Git) Lines(ctx context.Context, args ...string) ([]string, error) {

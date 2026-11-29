@@ -920,7 +920,9 @@ export function createClusterService(
 				}
 				nodes.push({ node: nv.node.hostname, base: newest });
 			}
-			const steps = proj.steps.map((step) =>
+			// The project's own steps, then the ones a checkout of its repos
+			// carries (hotbed step ls sends them), as bases run them.
+			const steps = [...proj.steps, ...req.steps].map((step) =>
 				create(StepStatusSchema, {
 					step,
 					nodes: nodes.map((n) => {

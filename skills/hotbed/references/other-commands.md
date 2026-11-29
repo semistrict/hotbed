@@ -47,7 +47,7 @@
 | `hotbed auth rm NAME` | Remove a centralized git credential from the controller |
 | `hotbed auth token REPO_URL` | Mint a short-lived git access token from the controller (auto-refreshing expiring OAuth tokens) |
 | `hotbed auth api PATH [-X METHOD] [--body JSON]` | Proxy a GitHub REST or GraphQL API call through the controller's credentials |
-| `hotbed step add\|set\|ls\|show\|rm [-p PROJECT]` | The project's setup steps (default: the session's project), and which each node's newest base ran |
+| `hotbed step add\|ls\|show [-p PROJECT]` | Setup steps: `add` tries one and writes it to this checkout's `.hotbed/steps`; `ls` lists the project's (default: the session's) and this checkout's, and which each node's newest base ran. `set`/`rm` edit the project's own steps |
 | `hotbed project rebuild PROJECT` | Every node builds the project's next base from nothing |
 | `hotbed project hosts PROJECT [HOST...]` | The nodes that keep the project's bases (none: every worker) |
 | `hotbed nodes` | The cluster's machines, and the build each runs |

@@ -482,7 +482,7 @@ func TestQueuedBehindItsWorkspaceSetupIsNotCancelledAt15Minutes(t *testing.T) {
 	e.mu.Lock()
 	w := &workspace{rec: &pb.WorkspaceRecord{Workspace: &pb.Workspace{Id: "w2", Project: "app", Repos: []*pb.WorkspaceRepo{{Repo: "app"}}, State: idle}, Volume: "v2"}}
 	e.workspaces["w2"] = w
-	e.startSetupLocked(w, &pb.HostedProject{Name: "app", SetupRevision: 2}, []*pb.Step{{Name: "guest-kernel", Script: "sleep 3600"}})
+	e.startSetupLocked(w, []*pb.Step{{Name: "guest-kernel", Script: "sleep 3600"}}, 2, "")
 	setupID := w.rec.SetupCommand
 	e.mu.Unlock()
 	if hard := e.commands[setupID].cmd().GetLimits().GetHardLimitSeconds(); hard <= 0 {

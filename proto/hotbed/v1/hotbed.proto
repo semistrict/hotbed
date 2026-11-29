@@ -77,7 +77,7 @@ service ClusterService {
     };
   }
   // Add or update a repo; its project's workspaces check it out at /work/<name>.
-  // Give the project setup steps with hotbed step set.
+  // Give it setup steps in its .hotbed/steps (hotbed step add).
   rpc PutRepo(PutRepoRequest) returns (Repo) {
     option (command) = {
       name: "repo add"
@@ -109,8 +109,8 @@ service ClusterService {
   // name. The project's next workspace gets a base that has run it.
   rpc PutStep(PutStepRequest) returns (Project);
   rpc DeleteStep(DeleteStepRequest) returns (Project);
-  // ListSteps is a project's steps and, for each, whether each node's
-  // newest base has run it.
+  // ListSteps is a project's own steps, then the ones asked about, and, for
+  // each, whether each node's newest base has run it.
   rpc ListSteps(ListStepsRequest) returns (ListStepsResponse) {
     option idempotency_level = IDEMPOTENT;
   }
@@ -1251,6 +1251,10 @@ message DeleteStepRequest {
 
 message ListStepsRequest {
   string project = 1;
+  // Steps to report on after the project's own: those a checkout of one of
+  // its repos carries (hotbed step ls sends its checkout's), which bases
+  // run after the project's.
+  repeated Step steps = 2;
 }
 
 message ListStepsResponse {
@@ -1701,6 +1705,10 @@ message SyncHeader {
   // True when the synced bundle preserves anchor_commit in the checkout's git
   // history (false for parentless tree-only bundles).
   bool has_anchor = 9;
+  // The setup steps the synced tree carries in .hotbed/steps, as bases name
+  // and run them (<repo>/<name>, in the repo): once synced, the workspace
+  // runs those it lacks, preparing, before its next command.
+  repeated Step steps = 10;
 }
 
 // SyncSubmodule is a submodule snapshot a sync carries, as a git bundle.

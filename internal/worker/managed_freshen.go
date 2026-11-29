@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -255,9 +256,21 @@ func (e *Engine) recordWarmCladefsBase(p *pb.HostedProject, pbBase *projectBase,
 	for _, r := range p.GetRepos() {
 		b.Repos = append(b.Repos, &pb.BaseRepo{Repo: r.GetId(), Commit: pbBase.Repos[r.GetId()]})
 	}
+	// The steps it ran, as it recorded them: p's in p's order, then any
+	// others (a repo's that p, unresolved here, does not list).
+	ran := maps.Clone(pbBase.StepHashes)
+	add := func(name string) {
+		b.Baked = append(b.Baked, name)
+		b.Steps = append(b.Steps, &pb.AppliedStep{Name: name, Hash: ran[name], Ok: true})
+		delete(ran, name)
+	}
 	for _, s := range p.GetSteps() {
-		b.Baked = append(b.Baked, s.GetName())
-		b.Steps = append(b.Steps, &pb.AppliedStep{Name: s.GetName(), Hash: s.GetHash(), Ok: true})
+		if _, ok := ran[s.GetName()]; ok {
+			add(s.GetName())
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(ran)) {
+		add(name)
 	}
 	e.bases[b.Id] = b
 	e.markSupersededCladefsBasesLocked(b)

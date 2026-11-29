@@ -73,7 +73,7 @@ export function SetupSteps({
         <div className="space-y-3 border-t border-border/60 px-3 pt-3 pb-3.5 sm:px-4 sm:pb-4">
           {project.steps.length === 0 ? (
             <p className="font-mono text-[11.5px] text-faint">
-              No setup steps: workspaces start with the checkouts alone. hotbed step add -p {project.name} NAME -- SCRIPT tries one in a workspace and saves it.
+              No steps of the project's own. Each repo keeps its steps in .hotbed/steps, which bases run after these: hotbed step add NAME -- SCRIPT tries one in a workspace and writes it there, to commit.
             </p>
           ) : (
             <ol className="space-y-4">

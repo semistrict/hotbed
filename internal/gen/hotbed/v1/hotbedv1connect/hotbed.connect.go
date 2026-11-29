@@ -813,7 +813,7 @@ type ClusterServiceClient interface {
 	// List repos registered with the cluster.
 	ListRepos(context.Context, *v1.ListReposRequest) (*v1.ListReposResponse, error)
 	// Add or update a repo; its project's workspaces check it out at /work/<name>.
-	// Give the project setup steps with hotbed step set.
+	// Give it setup steps in its .hotbed/steps (hotbed step add).
 	PutRepo(context.Context, *v1.PutRepoRequest) (*v1.Repo, error)
 	// Remove a repo; workers delete its bases once no workspace uses them.
 	DeleteRepo(context.Context, *v1.DeleteRepoRequest) (*v1.DeleteRepoResponse, error)
@@ -827,8 +827,8 @@ type ClusterServiceClient interface {
 	// name. The project's next workspace gets a base that has run it.
 	PutStep(context.Context, *v1.PutStepRequest) (*v1.Project, error)
 	DeleteStep(context.Context, *v1.DeleteStepRequest) (*v1.Project, error)
-	// ListSteps is a project's steps and, for each, whether each node's
-	// newest base has run it.
+	// ListSteps is a project's own steps, then the ones asked about, and, for
+	// each, whether each node's newest base has run it.
 	ListSteps(context.Context, *v1.ListStepsRequest) (*v1.ListStepsResponse, error)
 	// Make a project, or add repos to one. Its workspaces check each repo out
 	// at /work/<repo>. A repo no project holds is a project of its own name,
@@ -945,7 +945,7 @@ type ClusterServiceHandler interface {
 	// List repos registered with the cluster.
 	ListRepos(context.Context, *v1.ListReposRequest) (*v1.ListReposResponse, error)
 	// Add or update a repo; its project's workspaces check it out at /work/<name>.
-	// Give the project setup steps with hotbed step set.
+	// Give it setup steps in its .hotbed/steps (hotbed step add).
 	PutRepo(context.Context, *v1.PutRepoRequest) (*v1.Repo, error)
 	// Remove a repo; workers delete its bases once no workspace uses them.
 	DeleteRepo(context.Context, *v1.DeleteRepoRequest) (*v1.DeleteRepoResponse, error)
@@ -959,8 +959,8 @@ type ClusterServiceHandler interface {
 	// name. The project's next workspace gets a base that has run it.
 	PutStep(context.Context, *v1.PutStepRequest) (*v1.Project, error)
 	DeleteStep(context.Context, *v1.DeleteStepRequest) (*v1.Project, error)
-	// ListSteps is a project's steps and, for each, whether each node's
-	// newest base has run it.
+	// ListSteps is a project's own steps, then the ones asked about, and, for
+	// each, whether each node's newest base has run it.
 	ListSteps(context.Context, *v1.ListStepsRequest) (*v1.ListStepsResponse, error)
 	// Make a project, or add repos to one. Its workspaces check each repo out
 	// at /work/<repo>. A repo no project holds is a project of its own name,

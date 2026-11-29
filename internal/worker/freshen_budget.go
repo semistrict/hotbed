@@ -15,6 +15,7 @@ import (
 
 	"github.com/semistrict/hotbed/internal/api"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
+	"github.com/semistrict/hotbed/internal/reposteps"
 	"github.com/semistrict/hotbed/internal/statedir"
 )
 
@@ -333,7 +334,7 @@ func (b *freshenBudget) decide(
 					action:   freshenActionSkip,
 					required: required,
 					err: api.Errorf(api.CodeWorkspaceFailed, "%s", why).
-						WithSuggestion("fix the step with hotbed step add (hotbed step ls shows them), then run again"),
+						WithSuggestion(reposteps.FixFailed),
 				}
 			}
 			if inFailureBackoff {
@@ -911,13 +912,14 @@ func (e *Engine) runBackgroundOptionalFreshen(ctx context.Context, pf *pendingOp
 	}
 	e.mu.Unlock()
 
-	heads, err := e.remoteHeads(ctx, p)
+	at, heads, err := e.projectAt(ctx, p)
 	if err != nil {
 		if ctx.Err() == nil {
-			slog.Warn("background optional freshen remoteHeads failed", "project", p.GetName(), "err", err)
+			slog.Warn("background optional freshen could not read the project's heads", "project", p.GetName(), "err", err)
 		}
 		return
 	}
+	p = at
 	opts := ensureBaseOpts{
 		BeginBase:  e.beginManagedBase,
 		Budget:     e.freshenBudget,

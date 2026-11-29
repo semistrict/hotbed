@@ -192,14 +192,27 @@ state directory works on any host filesystem (`internal/storage.NewDir`).
 
 A repo (`hotbed repo add NAME URL`) is where code comes from: a URL and the branch bases follow.
 Each project's bases and workspaces check out every repo it holds at `/work/<repo>`, side by
-side. A project has **setup steps**: idempotent bash scripts, in order, run in `/work`, that
-bring the checkouts up to date the way a person would after pulling: install a toolchain, `pnpm
-install`, `cargo build --all-targets`. They live on the controller (the project's `setup`, with
-the hosts that keep its bases and its scratch epoch), and agents edit them whenever they find
-something missing (`hotbed step add`, which tries the script twice in `/work` of the agent's own
-workspace before saving it). Steps work like database migrations. Each base records the hash of
-every step it ran or inherited. A generation runs a step only when its script changed since the
-base it forks (or it is new), and `--every-pull` steps also run whenever any repo moved.
+side. **Setup steps** bring the checkouts up to date the way a person would after pulling:
+install a toolchain, `pnpm install`, `cargo build --all-targets`. They are idempotent bash
+scripts, committed in each repo's `.hotbed/steps` (one `<name>.sh` each, run in its checkout in
+file name order, named `<repo>/<name>` in the project; `internal/reposteps`), so they follow the
+code they set up: reviewed, branched and merged with it. Agents add them whenever they find
+something missing (`hotbed step add`, which tries the script twice in the agent's own workspace
+before writing it into the checkout, to commit). A project may also have steps of its own, from
+before steps lived in repos, kept on the controller (the project's `setup`, with the hosts that
+keep its bases and its scratch epoch); a base runs those first, in `/work`. Steps work like
+database migrations. Each base records the hash of every step it ran or inherited. A generation
+runs a step only when its script changed since the base it forks (or it is new), and every-pull
+steps (`# hotbed: every-pull` in the file) also run whenever any repo moved.
+
+A base reads its repos' steps at the commits it checks out, before it is planned: the node keeps
+a bare cache repo per repo under its state directory, fetches just the head commit into it
+(depth 1, no blobs but the step files'), and adds the steps it finds to the project's own, so
+everything after (which steps to run, the recipe, whether a change needs a new base before
+workspaces get one) treats them alike. A session's workspace follows its checkout instead: each
+sync carries the steps of the tree it syncs, and once synced the workspace runs those it lacks,
+preparing, before its next command (a script that failed in it is not run there again until it
+changes). So a branch that adds or changes a step has it run in its own workspace.
 
 A project's bases are kept only by its hosts (`hotbed project hosts`; none means every worker),
 and only while every remote it holds is a repo of the cluster: a workspace of it could not be

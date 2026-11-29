@@ -3,18 +3,10 @@ import type { Project } from "./gen/hotbed/v1/hotbed_pb.ts";
 import { ISSUE_PROJECT } from "./services/issues.ts";
 
 export function setupStepsReminder(p?: Project | null): string {
-	const standard =
-		"By default, after all setup steps have run, common dev commands (build, test, check, lint, etc.) should run without downloading or compiling anything.";
-	if (!p || !p.name) {
-		return (
-			"Reminder: add setup steps (`hotbed step ls -p PROJECT`, `hotbed step add NAME -- ...`, `hotbed step set -p PROJECT NAME -- ...`; use `--every-pull` for dependency installs and builds) for common things like toolchain installs, dependencies, and pre-builds. " +
-			standard
-		);
-	}
-	if (p.steps.length === 0) {
-		return `Reminder: project ${p.name} has no setup steps yet. Add setup steps (\`hotbed step add NAME -- ...\` or \`hotbed step set -p ${p.name} NAME -- ...\`; use \`--every-pull\` for dependency installs and builds) for common things like toolchain installs, dependencies, and pre-builds. ${standard}`;
-	}
-	return `Reminder: make sure project ${p.name} has setup steps (\`hotbed step ls -p ${p.name}\`, \`hotbed step add\`, \`hotbed step set\`; use \`--every-pull\` for dependency installs and builds) for common things like toolchain installs, dependencies, and pre-builds. ${standard}`;
+	// A repo's steps live in its .hotbed/steps, which the controller never
+	// reads, so the reminder is the same whatever the project has.
+	const whose = p?.name ? `project ${p.name}'s repos have` : "each repo has";
+	return `Reminder: make sure ${whose} setup steps in .hotbed/steps (\`hotbed step ls\`; \`hotbed step add NAME -- ...\` tries one in your workspace and writes it there, to commit; a \`# hotbed: every-pull\` line for dependency installs and builds) for common things like toolchain installs, dependencies, and pre-builds. By default, after all setup steps have run, common dev commands (build, test, check, lint, etc.) should run without downloading or compiling anything.`;
 }
 
 // Where a lesson goes. Every memory's summary costs every session's context,

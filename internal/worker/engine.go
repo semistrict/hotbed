@@ -237,6 +237,8 @@ type Engine struct {
 	home           string
 	gitAuth        gitAuthHelpers
 	containersConf string
+	// repoSteps is the steps each repo carries, by commit (repo_steps.go).
+	repoSteps repoStepsCache
 	// host runs commands on the host; guest, when the node has a
 	// WorkspaceRuntime, runs them in VMs (executorFor).
 	host          unitExecutor
@@ -461,11 +463,9 @@ type workspace struct {
 	// this workspace's cladefs cell; captureDone closes when it finishes.
 	capturing   bool
 	captureDone chan struct{}
-	// baseSetupHash / baseStepHashes record the setup steps applied to the base
-	// this workspace forked from so auto-capture preserves step metadata and
-	// refuses to capture an unstepped bare OS image when the project has steps.
-	baseSetupHash     string
-	baseStepHashes    map[string]string
+	// baseRequiresSteps says its project had setup steps when it forked, so
+	// auto-capture refuses it while it has none of them (rec.StepHashes): an
+	// unstepped bare OS image is never a project base.
 	baseRequiresSteps bool
 }
 

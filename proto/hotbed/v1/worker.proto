@@ -38,6 +38,15 @@ message WorkspaceRecord {
   // (CreateWorkspaceRequest.disk_reserve_bytes): what it holds counts
   // against it.
   int64 disk_reserve_bytes = 12;
+  // The setup steps it has, by name: the script hash its base ran or
+  // inherited, or that ran in it since. A base captured from it records them.
+  map<string, string> step_hashes = 13;
+  // Its base's setup hash (projectSetupHash), which a base captured from it
+  // records.
+  string setup_hash = 14;
+  // The repo steps (SyncHeader.steps) whose script failed in it, by name: it
+  // does not run that script again, only a changed one.
+  map<string, string> failed_step_hashes = 15;
 }
 
 message CommandRecord {
@@ -77,8 +86,10 @@ message CommandRecord {
   // True when this command opted out of triggering workspace base capture.
   bool no_capture = 18;
   // Of a command running the steps its workspace lacks: the setup_revision
-  // it brings the workspace to when it succeeds, and that revision's step
-  // hashes and setup hash, which a base captured from the workspace records.
+  // it brings the workspace to when it succeeds (0 for the steps a sync
+  // brought, which move no revision), the hashes of the steps it runs, which
+  // the workspace has once they ran, and the setup hash the workspace then
+  // has (empty: it keeps its own).
   int64 setup_revision = 19;
   map<string, string> setup_step_hashes = 20;
   string setup_hash = 21;

@@ -212,6 +212,15 @@ func (o *output) freshenStep() (step, steps int, name string, allDone bool) {
 	return o.found.step, o.found.steps, o.found.stepName, o.found.allDone
 }
 
+// stepDone says whether the step called name ran to its end, as its
+// step-done marker says.
+func (o *output) stepDone(name string) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	_, ok := o.found.done[name]
+	return ok || o.found.allDone
+}
+
 // freshenLive reports live step progress, step start timestamp, and git phase
 // duration parsed from the freshen log so far.
 func (o *output) freshenLive() (step, steps int, name string, startMs int64, allDone bool, gitSec float64, gitDone bool) {

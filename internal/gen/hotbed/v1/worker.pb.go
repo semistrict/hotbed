@@ -55,6 +55,15 @@ type WorkspaceRecord struct {
 	// (CreateWorkspaceRequest.disk_reserve_bytes): what it holds counts
 	// against it.
 	DiskReserveBytes int64 `protobuf:"varint,12,opt,name=disk_reserve_bytes,json=diskReserveBytes,proto3" json:"disk_reserve_bytes,omitempty"`
+	// The setup steps it has, by name: the script hash its base ran or
+	// inherited, or that ran in it since. A base captured from it records them.
+	StepHashes map[string]string `protobuf:"bytes,13,rep,name=step_hashes,json=stepHashes,proto3" json:"step_hashes,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// Its base's setup hash (projectSetupHash), which a base captured from it
+	// records.
+	SetupHash string `protobuf:"bytes,14,opt,name=setup_hash,json=setupHash,proto3" json:"setup_hash,omitempty"`
+	// The repo steps (SyncHeader.steps) whose script failed in it, by name: it
+	// does not run that script again, only a changed one.
+	FailedStepHashes map[string]string `protobuf:"bytes,15,rep,name=failed_step_hashes,json=failedStepHashes,proto3" json:"failed_step_hashes,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache
 }
@@ -173,6 +182,27 @@ func (x *WorkspaceRecord) GetDiskReserveBytes() int64 {
 	return 0
 }
 
+func (x *WorkspaceRecord) GetStepHashes() map[string]string {
+	if x != nil {
+		return x.StepHashes
+	}
+	return nil
+}
+
+func (x *WorkspaceRecord) GetSetupHash() string {
+	if x != nil {
+		return x.SetupHash
+	}
+	return ""
+}
+
+func (x *WorkspaceRecord) GetFailedStepHashes() map[string]string {
+	if x != nil {
+		return x.FailedStepHashes
+	}
+	return nil
+}
+
 type CommandRecord struct {
 	state   protoimpl.MessageState `protogen:"open.v1"`
 	Command *Command               `protobuf:"bytes,1,opt,name=command,proto3" json:"command,omitempty"`
@@ -211,8 +241,10 @@ type CommandRecord struct {
 	// True when this command opted out of triggering workspace base capture.
 	NoCapture bool `protobuf:"varint,18,opt,name=no_capture,json=noCapture,proto3" json:"no_capture,omitempty"`
 	// Of a command running the steps its workspace lacks: the setup_revision
-	// it brings the workspace to when it succeeds, and that revision's step
-	// hashes and setup hash, which a base captured from the workspace records.
+	// it brings the workspace to when it succeeds (0 for the steps a sync
+	// brought, which move no revision), the hashes of the steps it runs, which
+	// the workspace has once they ran, and the setup hash the workspace then
+	// has (empty: it keeps its own).
 	SetupRevision   int64             `protobuf:"varint,19,opt,name=setup_revision,json=setupRevision,proto3" json:"setup_revision,omitempty"`
 	SetupStepHashes map[string]string `protobuf:"bytes,20,rep,name=setup_step_hashes,json=setupStepHashes,proto3" json:"setup_step_hashes,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	SetupHash       string            `protobuf:"bytes,21,opt,name=setup_hash,json=setupHash,proto3" json:"setup_hash,omitempty"`
@@ -596,7 +628,7 @@ var File_hotbed_v1_worker_proto protoreflect.FileDescriptor
 
 const file_hotbed_v1_worker_proto_rawDesc = "" +
 	"\n" +
-	"\x16hotbed/v1/worker.proto\x12\thotbed.v1\x1a\x16hotbed/v1/hotbed.proto\"\xcc\x03\n" +
+	"\x16hotbed/v1/worker.proto\x12\thotbed.v1\x1a\x16hotbed/v1/hotbed.proto\"\x9c\x06\n" +
 	"\x0fWorkspaceRecord\x122\n" +
 	"\tworkspace\x18\x01 \x01(\v2\x14.hotbed.v1.WorkspaceR\tworkspace\x12\x16\n" +
 	"\x06volume\x18\x02 \x01(\tR\x06volume\x12#\n" +
@@ -611,7 +643,18 @@ const file_hotbed_v1_worker_proto_rawDesc = "" +
 	"\rsetup_command\x18\n" +
 	" \x01(\tR\fsetupCommand\x122\n" +
 	"\x15setup_failed_revision\x18\v \x01(\x03R\x13setupFailedRevision\x12,\n" +
-	"\x12disk_reserve_bytes\x18\f \x01(\x03R\x10diskReserveBytes\"\x9b\a\n" +
+	"\x12disk_reserve_bytes\x18\f \x01(\x03R\x10diskReserveBytes\x12K\n" +
+	"\vstep_hashes\x18\r \x03(\v2*.hotbed.v1.WorkspaceRecord.StepHashesEntryR\n" +
+	"stepHashes\x12\x1d\n" +
+	"\n" +
+	"setup_hash\x18\x0e \x01(\tR\tsetupHash\x12^\n" +
+	"\x12failed_step_hashes\x18\x0f \x03(\v20.hotbed.v1.WorkspaceRecord.FailedStepHashesEntryR\x10failedStepHashes\x1a=\n" +
+	"\x0fStepHashesEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1aC\n" +
+	"\x15FailedStepHashesEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x9b\a\n" +
 	"\rCommandRecord\x12,\n" +
 	"\acommand\x18\x01 \x01(\v2\x12.hotbed.v1.CommandR\acommand\x12\x17\n" +
 	"\arepo_id\x18\x02 \x01(\tR\x06repoId\x12\x18\n" +
@@ -678,30 +721,34 @@ func file_hotbed_v1_worker_proto_rawDescGZIP() []byte {
 	return file_hotbed_v1_worker_proto_rawDescData
 }
 
-var file_hotbed_v1_worker_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
+var file_hotbed_v1_worker_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
 var file_hotbed_v1_worker_proto_goTypes = []any{
 	(*WorkspaceRecord)(nil), // 0: hotbed.v1.WorkspaceRecord
 	(*CommandRecord)(nil),   // 1: hotbed.v1.CommandRecord
 	(*BaseBuildRecord)(nil), // 2: hotbed.v1.BaseBuildRecord
-	nil,                     // 3: hotbed.v1.CommandRecord.SetupStepHashesEntry
-	nil,                     // 4: hotbed.v1.BaseBuildRecord.HeadsEntry
-	(*Workspace)(nil),       // 5: hotbed.v1.Workspace
-	(*Command)(nil),         // 6: hotbed.v1.Command
-	(*HostedProject)(nil),   // 7: hotbed.v1.HostedProject
-	(*CladefsCell)(nil),     // 8: hotbed.v1.CladefsCell
+	nil,                     // 3: hotbed.v1.WorkspaceRecord.StepHashesEntry
+	nil,                     // 4: hotbed.v1.WorkspaceRecord.FailedStepHashesEntry
+	nil,                     // 5: hotbed.v1.CommandRecord.SetupStepHashesEntry
+	nil,                     // 6: hotbed.v1.BaseBuildRecord.HeadsEntry
+	(*Workspace)(nil),       // 7: hotbed.v1.Workspace
+	(*Command)(nil),         // 8: hotbed.v1.Command
+	(*HostedProject)(nil),   // 9: hotbed.v1.HostedProject
+	(*CladefsCell)(nil),     // 10: hotbed.v1.CladefsCell
 }
 var file_hotbed_v1_worker_proto_depIdxs = []int32{
-	5, // 0: hotbed.v1.WorkspaceRecord.workspace:type_name -> hotbed.v1.Workspace
-	6, // 1: hotbed.v1.CommandRecord.command:type_name -> hotbed.v1.Command
-	3, // 2: hotbed.v1.CommandRecord.setup_step_hashes:type_name -> hotbed.v1.CommandRecord.SetupStepHashesEntry
-	7, // 3: hotbed.v1.BaseBuildRecord.project:type_name -> hotbed.v1.HostedProject
-	4, // 4: hotbed.v1.BaseBuildRecord.heads:type_name -> hotbed.v1.BaseBuildRecord.HeadsEntry
-	8, // 5: hotbed.v1.BaseBuildRecord.cell:type_name -> hotbed.v1.CladefsCell
-	6, // [6:6] is the sub-list for method output_type
-	6, // [6:6] is the sub-list for method input_type
-	6, // [6:6] is the sub-list for extension type_name
-	6, // [6:6] is the sub-list for extension extendee
-	0, // [0:6] is the sub-list for field type_name
+	7,  // 0: hotbed.v1.WorkspaceRecord.workspace:type_name -> hotbed.v1.Workspace
+	3,  // 1: hotbed.v1.WorkspaceRecord.step_hashes:type_name -> hotbed.v1.WorkspaceRecord.StepHashesEntry
+	4,  // 2: hotbed.v1.WorkspaceRecord.failed_step_hashes:type_name -> hotbed.v1.WorkspaceRecord.FailedStepHashesEntry
+	8,  // 3: hotbed.v1.CommandRecord.command:type_name -> hotbed.v1.Command
+	5,  // 4: hotbed.v1.CommandRecord.setup_step_hashes:type_name -> hotbed.v1.CommandRecord.SetupStepHashesEntry
+	9,  // 5: hotbed.v1.BaseBuildRecord.project:type_name -> hotbed.v1.HostedProject
+	6,  // 6: hotbed.v1.BaseBuildRecord.heads:type_name -> hotbed.v1.BaseBuildRecord.HeadsEntry
+	10, // 7: hotbed.v1.BaseBuildRecord.cell:type_name -> hotbed.v1.CladefsCell
+	8,  // [8:8] is the sub-list for method output_type
+	8,  // [8:8] is the sub-list for method input_type
+	8,  // [8:8] is the sub-list for extension type_name
+	8,  // [8:8] is the sub-list for extension extendee
+	0,  // [0:8] is the sub-list for field type_name
 }
 
 func init() { file_hotbed_v1_worker_proto_init() }
@@ -716,7 +763,7 @@ func file_hotbed_v1_worker_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_hotbed_v1_worker_proto_rawDesc), len(file_hotbed_v1_worker_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   5,
+			NumMessages:   7,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

@@ -209,6 +209,7 @@ func (e *Engine) finishFork(w *workspace, snap, note string, forkMs int64, err e
 		// The base it forked, which may be an older one than it waited for
 		// when that one failed (baseFailed).
 		ws.SetupRevision = clonePtr(b.SetupRevision)
+		w.rec.StepHashes = applied(b)
 	}
 	ws.LastActiveAt = e.nowMs()
 	e.saveWorkspace(w, change{
@@ -847,6 +848,11 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 		if n > maxBytes {
 			return nil, api.Errorf(api.CodeInvalidArgs, "sync bundle exceeds maximum size of %d bytes", maxBytes)
 		}
+		e.mu.Lock()
+		if w.ws().State != released && !w.releasing {
+			e.syncedStepsLocked(w, h.Steps)
+		}
+		e.mu.Unlock()
 		return &pb.SyncResponse{WorkspaceId: ws.Id, Head: r.Head, Tree: r.Tree, FilesChanged: r.FilesChanged, Skipped: true}, nil
 	}
 	// Reject a sync whose tree differs while a non-server, non-shell command
@@ -987,6 +993,7 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 	if w.releasing {
 		return nil, api.Errorf(api.CodeNotFound, "no workspace %s on this node", h.WorkspaceId)
 	}
+	e.syncedStepsLocked(w, h.Steps)
 	return &pb.SyncResponse{WorkspaceId: ws.Id, Head: commit, Tree: h.Tree, FilesChanged: int32(changed), BundleBytes: total}, nil
 }
 

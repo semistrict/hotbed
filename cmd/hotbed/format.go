@@ -45,6 +45,7 @@ var defaultFormatSpecs = map[string]formatSpec{
 	"stop":               {&pb.Command{}, `{{.id}}  {{state .state}}{{if .reason}}  {{.reason}}{{end}}`},
 	"pause":              {&pb.Command{}, `{{.id}}  {{state .state}}{{if .reason}}  {{.reason}}{{end}}`},
 	"resume":             {&pb.Command{}, `{{.id}}  {{state .state}}{{if .reason}}  {{.reason}}{{end}}`},
+	"step add":           {&pb.Step{}, `{{.name}}  {{if .everyPull}}every-pull{{else}}once{{end}}  {{.hash}}`},
 	"step ls":            {&pb.ListStepsResponse{}, "{{range .steps}}{{with .step}}{{pad 20 .name}}  {{if .everyPull}}every-pull{{else}}once      {{end}}  {{short 50 .script}}{{end}}\n{{end}}"},
 	"skills get":         {skillsGetResult{}, `{{.content}}`},
 	"skills install":     {map[string]any{"dir": "", "files": []string{}}, `installed {{len .files}} files in {{.dir}}`},

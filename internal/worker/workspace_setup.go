@@ -10,11 +10,17 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// A workspace has its project's setup as of a revision
-// (Workspace.setup_revision): its base's when it forks. The controller keeps
-// every revision's steps, so when it hands a session's workspace out again
-// after the setup moved on, it sends the steps added or changed since, and
-// the workspace runs them, preparing, before it is ready again.
+// A workspace has the setup steps its base ran (WorkspaceRecord.step_hashes)
+// and gets the ones it lacks two ways, running them, preparing, before it is
+// ready again:
+//
+//   - The steps its repos carry (.hotbed/steps) come with each sync, read from
+//     the synced tree (SyncHeader.steps): a branch that adds or changes one
+//     has it run in its session's workspace before its next command.
+//   - The project's own steps are as of a revision (Workspace.setup_revision):
+//     its base's when it forks. The controller keeps every revision's steps,
+//     so when it hands a session's workspace out again after the setup moved
+//     on, it sends the steps added or changed since.
 
 // forkedSetupRevision is the setup revision a workspace of p forked from a
 // base has: p's own when the base has every one of p's steps as p has it
@@ -62,23 +68,31 @@ func (e *Engine) resumeWorkspace(req *pb.CreateWorkspaceRequest) (*pb.Workspace,
 	case ws.State != idle || e.workspaceBusy(ws.Id) || e.shellOpenLocked(ws.Id):
 	case w.rec.SetupFailedRevision == target:
 	default:
-		e.startSetupLocked(w, p, req.CatchUpSteps)
+		e.startSetupLocked(w, req.CatchUpSteps, target, projectSetupHash(p))
 	}
 	e.mu.Unlock()
 	return e.Workspace(req.Id)
 }
 
 // startSetupLocked queues a command that runs steps in w, which prepares
-// until it ends. Call with e.mu held.
-func (e *Engine) startSetupLocked(w *workspace, p *pb.HostedProject, steps []*pb.Step) {
+// until it ends, bringing w to setup revision revision (0: the steps a sync
+// brought, which move no revision) with setup hash setupHash (empty: w keeps
+// its own). Call with e.mu held.
+func (e *Engine) startSetupLocked(w *workspace, steps []*pb.Step, revision int64, setupHash string) {
 	ws := w.ws()
 	names := make([]string, len(steps))
+	hashes := make(map[string]string, len(steps))
 	for i, s := range steps {
 		names[i] = s.GetName()
+		hashes[s.GetName()] = s.GetHash()
 	}
 	id := newID()
 	now := e.nowMs()
 	why := fmt.Sprintf("running the setup steps it lacks (%s) as command %s", strings.Join(names, ", "), id)
+	detail := "to run the steps its sync brought"
+	if revision > 0 {
+		detail = fmt.Sprintf("to bring %s to setup revision %d", ws.Id, revision)
+	}
 	c := e.newCommand(&pb.CommandRecord{
 		Command: &pb.Command{
 			Id: id, WorkspaceId: ws.Id, NodeId: e.cfg.NodeID,
@@ -87,14 +101,35 @@ func (e *Engine) startSetupLocked(w *workspace, p *pb.HostedProject, steps []*pb
 			// commands that wait for it (uncountedWait).
 			State: queued, QueuedAt: now, Limits: &pb.CommandLimits{CpuWeight: 100, HardLimitSeconds: e.freshenBudget.hardLimitSeconds(false)},
 			SessionId: ws.SessionId, Runtime: e.workspaceRuntime(w),
-			Timeline: []*pb.CommandEvent{{At: now, What: "queued", Detail: fmt.Sprintf("to bring %s to setup revision %d", ws.Id, p.GetSetupRevision())}},
+			Timeline: []*pb.CommandEvent{{At: now, What: "queued", Detail: detail}},
 		},
 		Project: ws.Project, Agent: ws.Agent, Volume: w.rec.Volume, Dir: WorkPath,
-		SetupRevision: p.GetSetupRevision(), SetupStepHashes: projectStepHashes(p), SetupHash: projectSetupHash(p),
+		SetupRevision: revision, SetupStepHashes: hashes, SetupHash: setupHash,
 	})
 	ws.State, ws.Reason = preparing, why
 	w.rec.SetupCommand = id
 	e.queueLocked(w, c, change{what: "preparing", detail: why})
+}
+
+// syncedStepsLocked runs, in w just synced, the steps its tree carries
+// (SyncHeader.steps) that w lacks: those whose script it has not run, and
+// has not failed either. While steps already run in it, the next sync looks
+// again. Call with e.mu held.
+func (e *Engine) syncedStepsLocked(w *workspace, steps []*pb.Step) {
+	ws := w.ws()
+	if w.rec.SetupCommand != "" || (ws.State != idle && ws.State != activeWS) {
+		return
+	}
+	var lack []*pb.Step
+	for _, s := range steps {
+		if h := s.GetHash(); w.rec.StepHashes[s.GetName()] != h && w.rec.FailedStepHashes[s.GetName()] != h {
+			lack = append(lack, s)
+		}
+	}
+	if len(lack) == 0 {
+		return
+	}
+	e.startSetupLocked(w, lack, 0, "")
 }
 
 // setupScript runs steps as a base does, stopping at the first that fails,
@@ -115,20 +150,49 @@ func (e *Engine) setupEndedLocked(w *workspace, c *command, state pb.CommandStat
 	if ws.State != preparing || w.releasing {
 		return
 	}
+	ran := maps.Clone(c.rec.SetupStepHashes)
 	switch state {
 	case succeeded:
-		ws.SetupRevision = proto.Int64(target)
+		if target > 0 {
+			ws.SetupRevision = proto.Int64(target)
+		}
+		if c.rec.SetupHash != "" {
+			w.rec.SetupHash = c.rec.SetupHash
+		}
 		ws.Reason = ""
-		w.baseStepHashes, w.baseSetupHash = maps.Clone(c.rec.SetupStepHashes), c.rec.SetupHash
 	case failed:
-		w.rec.SetupFailedRevision = target
 		_, _, step, done := c.out.freshenStep()
 		if step == "" || done {
 			step = "?"
 		}
-		ws.Reason = fmt.Sprintf("setup step %s failed in it (command %s), so it lacks the steps from there on; they run again once the project's steps change", step, id)
+		// The steps before the one that failed ran; it and those after did not.
+		for name := range ran {
+			if !c.out.stepDone(name) {
+				delete(ran, name)
+			}
+		}
+		if target > 0 {
+			w.rec.SetupFailedRevision = target
+			ws.Reason = fmt.Sprintf("setup step %s failed in it (command %s), so it lacks the steps from there on; they run again once the project's steps change", step, id)
+		} else {
+			if h, ok := c.rec.SetupStepHashes[step]; ok {
+				if w.rec.FailedStepHashes == nil {
+					w.rec.FailedStepHashes = map[string]string{}
+				}
+				w.rec.FailedStepHashes[step] = h
+			}
+			ws.Reason = fmt.Sprintf("setup step %s failed in it (command %s), so it lacks the steps from there on; they run again once its script changes", step, id)
+		}
 	default:
+		ran = nil
 		ws.Reason = fmt.Sprintf("its setup steps did not finish (command %s: %s); they run when it is next handed out", id, c.cmd().Reason)
+	}
+	for name, h := range ran {
+		if w.rec.StepHashes == nil {
+			w.rec.StepHashes = map[string]string{}
+		}
+		w.rec.StepHashes[name] = h
+		delete(w.rec.FailedStepHashes, name)
 	}
 	ws.State = idle
 	if e.workspaceBusy(ws.Id) {

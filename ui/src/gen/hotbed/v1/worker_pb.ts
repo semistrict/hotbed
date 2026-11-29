@@ -15,7 +15,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file hotbed/v1/worker.proto.
  */
 export const file_hotbed_v1_worker: GenFile = /*@__PURE__*/
-  fileDesc("ChZob3RiZWQvdjEvd29ya2VyLnByb3RvEglob3RiZWQudjEirwIKD1dvcmtzcGFjZVJlY29yZBInCgl3b3Jrc3BhY2UYASABKAsyFC5ob3RiZWQudjEuV29ya3NwYWNlEg4KBnZvbHVtZRgCIAEoCRIVCg1iYXNlX3NuYXBzaG90GAMgASgJEgwKBG5vdGUYBCABKAkSGQoRdGhyb3dhd2F5X2NvbW1hbmQYBSABKAkSFAoMY2FwdHVyZV9iYXNlGAYgASgIEhIKCm5vX2NhcHR1cmUYByABKAgSEAoIYmFzZV9rZXkYCCABKAkSFQoNc2NyYXRjaF9lcG9jaBgJIAEoAxIVCg1zZXR1cF9jb21tYW5kGAogASgJEh0KFXNldHVwX2ZhaWxlZF9yZXZpc2lvbhgLIAEoAxIaChJkaXNrX3Jlc2VydmVfYnl0ZXMYDCABKAMi+AQKDUNvbW1hbmRSZWNvcmQSIwoHY29tbWFuZBgBIAEoCzISLmhvdGJlZC52MS5Db21tYW5kEg8KB3JlcG9faWQYAiABKAkSDwoHcHJvamVjdBgOIAEoCRINCgVhZ2VudBgDIAEoCRIOCgZ2b2x1bWUYBCABKAkSCwoDZGlyGAUgASgJEgsKA2VudhgGIAMoCRIPCgdiYXNlX2lkGAcgASgJEg0KBXBhcmtzGAggASgFEhEKCXBhcmtlZF9hdBgJIAEoAxIZChFwZWFrX21lbW9yeV9ieXRlcxgKIAEoAxIOCgZjZ3JvdXAYCyABKAkSFgoOaXNvbGF0aW9uX2xvc3QYDCABKAkSEQoJd2FpdGVkX2F0GA0gASgDEhAKCGhlbGRfZm9yGA8gASgJEhcKD3BlYWtfaGVsZF9ieXRlcxgQIAEoAxIYChBzeW5jZWRfYXRfb2Zmc2V0GBEgASgDEhIKCm5vX2NhcHR1cmUYEiABKAgSFgoOc2V0dXBfcmV2aXNpb24YEyABKAMSSAoRc2V0dXBfc3RlcF9oYXNoZXMYFCADKAsyLS5ob3RiZWQudjEuQ29tbWFuZFJlY29yZC5TZXR1cFN0ZXBIYXNoZXNFbnRyeRISCgpzZXR1cF9oYXNoGBUgASgJEhkKEXVuY291bnRlZF93YWl0X21zGBYgASgDEhwKFHVuY291bnRlZF93YWl0X3NpbmNlGBcgASgDEh4KFndhaXRlZF9vdXRfbWVhc3VyZW1lbnQYGCABKAkaNgoUU2V0dXBTdGVwSGFzaGVzRW50cnkSCwoDa2V5GAEgASgJEg0KBXZhbHVlGAIgASgJOgI4ASKPAwoPQmFzZUJ1aWxkUmVjb3JkEg8KB2Jhc2VfaWQYASABKAkSKQoHcHJvamVjdBgCIAEoCzIYLmhvdGJlZC52MS5Ib3N0ZWRQcm9qZWN0EjQKBWhlYWRzGAMgAygLMiUuaG90YmVkLnYxLkJhc2VCdWlsZFJlY29yZC5IZWFkc0VudHJ5Eg4KBnJlY2lwZRgEIAEoCRIQCghiYXNlX2tleRgFIAEoCRIQCghyZXF1aXJlZBgGIAEoCBIUCgxmcm9tX2Jhc2VfaWQYByABKAkSJAoEY2VsbBgIIAEoCzIWLmhvdGJlZC52MS5DbGFkZWZzQ2VsbBINCgV2bV9pZBgJIAEoCRIMCgRob21lGAogASgJEhIKCmNvbW1hbmRfaWQYCyABKAkSFAoMcHJlcF9zZWNvbmRzGAwgASgBEg0KBXN0ZXBzGA0gASgFEhYKDnN5bmNlZF92ZXJzaW9uGA4gASgEGiwKCkhlYWRzRW50cnkSCwoDa2V5GAEgASgJEg0KBXZhbHVlGAIgASgJOgI4AUI+WjxnaXRodWIuY29tL3NlbWlzdHJpY3QvaG90YmVkL2ludGVybmFsL2dlbi9ob3RiZWQvdjE7aG90YmVkdjFiBnByb3RvMw", [file_hotbed_v1_hotbed]);
+  fileDesc("ChZob3RiZWQvdjEvd29ya2VyLnByb3RvEglob3RiZWQudjEivgQKD1dvcmtzcGFjZVJlY29yZBInCgl3b3Jrc3BhY2UYASABKAsyFC5ob3RiZWQudjEuV29ya3NwYWNlEg4KBnZvbHVtZRgCIAEoCRIVCg1iYXNlX3NuYXBzaG90GAMgASgJEgwKBG5vdGUYBCABKAkSGQoRdGhyb3dhd2F5X2NvbW1hbmQYBSABKAkSFAoMY2FwdHVyZV9iYXNlGAYgASgIEhIKCm5vX2NhcHR1cmUYByABKAgSEAoIYmFzZV9rZXkYCCABKAkSFQoNc2NyYXRjaF9lcG9jaBgJIAEoAxIVCg1zZXR1cF9jb21tYW5kGAogASgJEh0KFXNldHVwX2ZhaWxlZF9yZXZpc2lvbhgLIAEoAxIaChJkaXNrX3Jlc2VydmVfYnl0ZXMYDCABKAMSPwoLc3RlcF9oYXNoZXMYDSADKAsyKi5ob3RiZWQudjEuV29ya3NwYWNlUmVjb3JkLlN0ZXBIYXNoZXNFbnRyeRISCgpzZXR1cF9oYXNoGA4gASgJEkwKEmZhaWxlZF9zdGVwX2hhc2hlcxgPIAMoCzIwLmhvdGJlZC52MS5Xb3Jrc3BhY2VSZWNvcmQuRmFpbGVkU3RlcEhhc2hlc0VudHJ5GjEKD1N0ZXBIYXNoZXNFbnRyeRILCgNrZXkYASABKAkSDQoFdmFsdWUYAiABKAk6AjgBGjcKFUZhaWxlZFN0ZXBIYXNoZXNFbnRyeRILCgNrZXkYASABKAkSDQoFdmFsdWUYAiABKAk6AjgBIvgECg1Db21tYW5kUmVjb3JkEiMKB2NvbW1hbmQYASABKAsyEi5ob3RiZWQudjEuQ29tbWFuZBIPCgdyZXBvX2lkGAIgASgJEg8KB3Byb2plY3QYDiABKAkSDQoFYWdlbnQYAyABKAkSDgoGdm9sdW1lGAQgASgJEgsKA2RpchgFIAEoCRILCgNlbnYYBiADKAkSDwoHYmFzZV9pZBgHIAEoCRINCgVwYXJrcxgIIAEoBRIRCglwYXJrZWRfYXQYCSABKAMSGQoRcGVha19tZW1vcnlfYnl0ZXMYCiABKAMSDgoGY2dyb3VwGAsgASgJEhYKDmlzb2xhdGlvbl9sb3N0GAwgASgJEhEKCXdhaXRlZF9hdBgNIAEoAxIQCghoZWxkX2ZvchgPIAEoCRIXCg9wZWFrX2hlbGRfYnl0ZXMYECABKAMSGAoQc3luY2VkX2F0X29mZnNldBgRIAEoAxISCgpub19jYXB0dXJlGBIgASgIEhYKDnNldHVwX3JldmlzaW9uGBMgASgDEkgKEXNldHVwX3N0ZXBfaGFzaGVzGBQgAygLMi0uaG90YmVkLnYxLkNvbW1hbmRSZWNvcmQuU2V0dXBTdGVwSGFzaGVzRW50cnkSEgoKc2V0dXBfaGFzaBgVIAEoCRIZChF1bmNvdW50ZWRfd2FpdF9tcxgWIAEoAxIcChR1bmNvdW50ZWRfd2FpdF9zaW5jZRgXIAEoAxIeChZ3YWl0ZWRfb3V0X21lYXN1cmVtZW50GBggASgJGjYKFFNldHVwU3RlcEhhc2hlc0VudHJ5EgsKA2tleRgBIAEoCRINCgV2YWx1ZRgCIAEoCToCOAEijwMKD0Jhc2VCdWlsZFJlY29yZBIPCgdiYXNlX2lkGAEgASgJEikKB3Byb2plY3QYAiABKAsyGC5ob3RiZWQudjEuSG9zdGVkUHJvamVjdBI0CgVoZWFkcxgDIAMoCzIlLmhvdGJlZC52MS5CYXNlQnVpbGRSZWNvcmQuSGVhZHNFbnRyeRIOCgZyZWNpcGUYBCABKAkSEAoIYmFzZV9rZXkYBSABKAkSEAoIcmVxdWlyZWQYBiABKAgSFAoMZnJvbV9iYXNlX2lkGAcgASgJEiQKBGNlbGwYCCABKAsyFi5ob3RiZWQudjEuQ2xhZGVmc0NlbGwSDQoFdm1faWQYCSABKAkSDAoEaG9tZRgKIAEoCRISCgpjb21tYW5kX2lkGAsgASgJEhQKDHByZXBfc2Vjb25kcxgMIAEoARINCgVzdGVwcxgNIAEoBRIWCg5zeW5jZWRfdmVyc2lvbhgOIAEoBBosCgpIZWFkc0VudHJ5EgsKA2tleRgBIAEoCRINCgV2YWx1ZRgCIAEoCToCOAFCPlo8Z2l0aHViLmNvbS9zZW1pc3RyaWN0L2hvdGJlZC9pbnRlcm5hbC9nZW4vaG90YmVkL3YxO2hvdGJlZHYxYgZwcm90bzM", [file_hotbed_v1_hotbed]);
 
 /**
  * @generated from message hotbed.v1.WorkspaceRecord
@@ -106,6 +106,30 @@ export type WorkspaceRecord = Message<"hotbed.v1.WorkspaceRecord"> & {
    * @generated from field: int64 disk_reserve_bytes = 12;
    */
   diskReserveBytes: bigint;
+
+  /**
+   * The setup steps it has, by name: the script hash its base ran or
+   * inherited, or that ran in it since. A base captured from it records them.
+   *
+   * @generated from field: map<string, string> step_hashes = 13;
+   */
+  stepHashes: { [key: string]: string };
+
+  /**
+   * Its base's setup hash (projectSetupHash), which a base captured from it
+   * records.
+   *
+   * @generated from field: string setup_hash = 14;
+   */
+  setupHash: string;
+
+  /**
+   * The repo steps (SyncHeader.steps) whose script failed in it, by name: it
+   * does not run that script again, only a changed one.
+   *
+   * @generated from field: map<string, string> failed_step_hashes = 15;
+   */
+  failedStepHashes: { [key: string]: string };
 };
 
 /**
@@ -238,8 +262,10 @@ export type CommandRecord = Message<"hotbed.v1.CommandRecord"> & {
 
   /**
    * Of a command running the steps its workspace lacks: the setup_revision
-   * it brings the workspace to when it succeeds, and that revision's step
-   * hashes and setup hash, which a base captured from the workspace records.
+   * it brings the workspace to when it succeeds (0 for the steps a sync
+   * brought, which move no revision), the hashes of the steps it runs, which
+   * the workspace has once they ran, and the setup hash the workspace then
+   * has (empty: it keeps its own).
    *
    * @generated from field: int64 setup_revision = 19;
    */

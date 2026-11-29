@@ -14,7 +14,7 @@ import (
 // did not come back), else to fix the failing step.
 func TestWaitReadyFailedWorkspaceSuggestion(t *testing.T) {
 	for _, tc := range []struct{ suggestion, want string }{
-		{"", "fix the failing step (hotbed step ls, then hotbed step add), then run again"},
+		{"", "fix the failing step (hotbed step ls shows them; a repo's are the files in its .hotbed/steps, to commit), then run again"},
 		{"cladefsd on ubu1 does not answer: check it (systemctl status cladefsd, journalctl -u cladefsd), then run again", "cladefsd on ubu1 does not answer: check it (systemctl status cladefsd, journalctl -u cladefsd), then run again"},
 	} {
 		ws := &pb.Workspace{Id: "ws1", State: pb.WorkspaceState_WORKSPACE_STATE_FAILED, Reason: "could not start Firecracker VM: ...", Suggestion: tc.suggestion}

@@ -29,7 +29,7 @@ List repos registered with the cluster.
 
 ### `hotbed repo add ID URL`
 
-Add or update a repo; its project's workspaces check it out at /work/<name>. Give the project setup steps with hotbed step set.
+Add or update a repo; its project's workspaces check it out at /work/<name>. Give it setup steps in its .hotbed/steps (hotbed step add).
 
 *MCP tool: `repo_add`*
 
