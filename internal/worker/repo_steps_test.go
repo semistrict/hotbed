@@ -272,7 +272,11 @@ func TestStepsOnlySyncRunsStepsThatDidNotFinish(t *testing.T) {
 	}
 	eventually(t, "step 20-hold to start", func() bool {
 		f, err := eng.File(ctx, "ws1", "app/steps.log")
-		return err == nil && f.Text == "a\n"
+		if err != nil || f.Text != "a\n" {
+			return false
+		}
+		_, err = eng.File(ctx, "ws1", "app/done")
+		return err == nil
 	})
 	if _, err := eng.Stop(ctx, res.SetupCommand, "test"); err != nil {
 		t.Fatal(err)
