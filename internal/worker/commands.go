@@ -1083,7 +1083,7 @@ func (e *Engine) admit(ctx context.Context) {
 		if w, ok := e.workspaces[c.runtimeTarget()]; ok && inGuest {
 			w.vmUsed = true
 			w.vmMeasured = w.vmMeasured || isBench
-			w.vmSized = w.vmSized || c.cmd().VmCpus > 0 || c.cmd().VmMemoryBytes > 0
+			w.vmBoot = l.guest.VM
 		}
 		var beforeStart func(context.Context) error
 		var onStartFail func()

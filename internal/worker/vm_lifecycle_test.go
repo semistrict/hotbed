@@ -1248,18 +1248,47 @@ func TestWarmVMReusedAcrossCommandsWhenRAMPlentifulAndEvictedUnderPressure(t *te
 		t.Fatalf("after host RAM tightened: stops=%d, want 2 (immediate eviction)", stops)
 	}
 
-	// Even with plentiful RAM again, a custom-sized command (--vm-cpus) stops its VM on exit.
+	// With plentiful RAM again, consecutive commands with identical custom
+	// --vm-cpus stay warm and reuse the same VM; a different size reboots cleanly.
 	eng.cfg.System.(*fake.System).Mem = sysinfo.Mem{Total: hostRAM, Available: hostRAM - (32 << 30)}
 	eng.Sample()
 	c4, err := eng.Exec(ctx, &pb.RunCommandRequest{
-		Id: "cmd-4", WorkspaceId: "ws-warm", VmCpus: 16, Args: []string{"/bin/sh", "-c", "echo SIZED"},
+		Id: "cmd-4", WorkspaceId: "ws-warm", VmCpus: 16, Args: []string{"/bin/sh", "-c", "echo SIZED1"},
 	})
 	if err != nil {
 		t.Fatalf("Exec c4: %v", err)
 	}
 	waitForCommandState(t, eng, c4.Id, succeeded)
 	eng.step(ctx)
-	if stops, boots := counts(); stops != 3 || boots != 2 {
-		t.Fatalf("after custom-sized cmd-4: stops=%d boots=%d, want 3/2 (custom VM stops)", stops, boots)
+	if stops, boots := counts(); stops != 2 || boots != 2 {
+		t.Fatalf("after custom-sized cmd-4: stops=%d boots=%d, want 2/2 (stays warm)", stops, boots)
+	}
+
+	*now = now.Add(5 * time.Second)
+	c5, err := eng.Exec(ctx, &pb.RunCommandRequest{
+		Id: "cmd-5", WorkspaceId: "ws-warm", VmCpus: 16, Args: []string{"/bin/sh", "-c", "echo SIZED2"},
+	})
+	if err != nil {
+		t.Fatalf("Exec c5: %v", err)
+	}
+	waitForCommandState(t, eng, c5.Id, succeeded)
+	eng.step(ctx)
+	if stops, boots := counts(); stops != 2 || boots != 2 {
+		t.Fatalf("after same-size cmd-5: stops=%d boots=%d, want 2/2 (reused warm custom VM)", stops, boots)
+	}
+
+	// Switching back to default size triggers a clean stop + reboot.
+	*now = now.Add(5 * time.Second)
+	c6, err := eng.Exec(ctx, &pb.RunCommandRequest{
+		Id: "cmd-6", WorkspaceId: "ws-warm", Args: []string{"/bin/sh", "-c", "echo DEFAULT"},
+	})
+	if err != nil {
+		t.Fatalf("Exec c6: %v", err)
+	}
+	eng.step(ctx)
+	waitForCommandState(t, eng, c6.Id, succeeded)
+	eng.step(ctx)
+	if stops, boots := counts(); stops != 3 || boots != 3 {
+		t.Fatalf("after size change cmd-6: stops=%d boots=%d, want 3/3 (rebooted for default size)", stops, boots)
 	}
 }

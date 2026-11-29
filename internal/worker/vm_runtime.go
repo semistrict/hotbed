@@ -111,7 +111,7 @@ func (e *Engine) vmBlockerLocked(c *command, w *workspace) string {
 		}
 		return ""
 	}
-	if e.canKeepWarmLocked(w) && e.vmBoot(c) == (unit.VMBoot{}) {
+	if e.canKeepWarmLocked(w) && !c.cmd().Bench && e.vmBoot(c) == w.vmBoot {
 		return ""
 	}
 	if e.shellOpenLocked(w.ws().Id) {
@@ -168,17 +168,17 @@ func (e *Engine) keepWarmVMsLocked() bool {
 }
 
 // canKeepWarmLocked reports whether workspace w's VM may remain booted and be
-// reused for the next default-sized command. Call with e.mu held.
+// reused for consecutive commands with the same VM size. Call with e.mu held.
 func (e *Engine) canKeepWarmLocked(w *workspace) bool {
 	ws := w.ws()
-	if !e.keepWarmVMsLocked() || w.vmMeasured || w.vmSized || w.capturePending || w.capturing || ws.Throwaway {
+	if !e.keepWarmVMsLocked() || w.vmMeasured || w.capturePending || w.capturing || ws.Throwaway {
 		return false
 	}
 	if ws.LastActiveAt <= 0 || e.now().Sub(time.UnixMilli(ws.LastActiveAt)) >= warmVMIdleTTL {
 		return false
 	}
 	for _, c := range e.commands {
-		if c.cmd().State == queued && c.runtimeTarget() == ws.Id && e.vmBoot(c) != (unit.VMBoot{}) {
+		if c.cmd().State == queued && c.runtimeTarget() == ws.Id && (c.cmd().Bench || e.vmBoot(c) != w.vmBoot) {
 			return false
 		}
 	}
@@ -251,7 +251,7 @@ func (e *Engine) retireVMs(ctx context.Context) {
 		wsID := w.ws().Id
 		if !vmUp(wsID) {
 			e.mu.Lock()
-			w.vmUsed, w.vmMeasured, w.vmSized = false, false, false // it is gone already: the next VM is new
+			w.vmUsed, w.vmMeasured, w.vmBoot = false, false, unit.VMBoot{} // it is gone already: the next VM is new
 			e.mu.Unlock()
 			continue
 		}
@@ -286,7 +286,7 @@ func (e *Engine) retireVMs(ctx context.Context) {
 		}
 		e.guest.forgetVMCgroup(wsID)
 		e.mu.Lock()
-		w.vmUsed, w.vmMeasured, w.vmSized = false, false, false
+		w.vmUsed, w.vmMeasured, w.vmBoot = false, false, unit.VMBoot{}
 		w.vmRetryAt = time.Time{}
 		e.maybeStartCaptureLocked(w)
 		e.mu.Unlock()

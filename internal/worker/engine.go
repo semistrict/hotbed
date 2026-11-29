@@ -461,10 +461,11 @@ type workspace struct {
 	// measurement CPUs: it stops once nothing runs in it, a shell open in
 	// it or not, and no measurement starts until it has. Guarded by e.mu.
 	vmMeasured bool
-	// vmSized says the workspace's current VM booted with custom --vm-cpus or
-	// --vm-mem, so it stops once its command ends rather than being reused by
-	// a default-sized command. Guarded by e.mu.
-	vmSized bool
+	// vmBoot records the unit.VMBoot (custom vCPUs/memory) the workspace's
+	// current VM booted with, so consecutive commands requesting the same VM
+	// size reuse the warm VM while a different size triggers a clean reboot.
+	// Guarded by e.mu.
+	vmBoot unit.VMBoot
 	// vmRetryAt is when to try again to stop its VM after stopping failed.
 	// Guarded by e.mu.
 	vmRetryAt time.Time
