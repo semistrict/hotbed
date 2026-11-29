@@ -61,6 +61,15 @@ func StartedByHand(c *hotbedv1.Command) bool {
 		LastIntervention(c, hotbedv1.InterventionKind_INTERVENTION_KIND_START) != nil
 }
 
+// WorkspaceFailedPrefix begins the reason of a command that ended because
+// its workspace failed (WorkspaceFailedReason), which the CLI reports as
+// the workspace's failure, not the command's: a new run gets a new one.
+const WorkspaceFailedPrefix = "its workspace failed: "
+
+// WorkspaceFailedReason is the reason of a command that ended because its
+// workspace failed for why.
+func WorkspaceFailedReason(why string) string { return WorkspaceFailedPrefix + why }
+
 // StoppedByHand reports whether c ended as cancelled because of a manual stop
 // intervention.
 func StoppedByHand(c *hotbedv1.Command) bool {

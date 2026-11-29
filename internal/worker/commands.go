@@ -1179,6 +1179,16 @@ func (e *Engine) admit(ctx context.Context) {
 			stopping := c.stopping
 			alreadyEnded := !api.Live(c.cmd().State)
 			if !alreadyEnded && !stopping {
+				wsID := c.cmd().WorkspaceId
+				if w, ok := e.workspaces[wsID]; ok && errors.Is(err, errNoWorkspaceCell) && w.ws().State != released {
+					// Nothing boots it again: it fails, and c with the rest
+					// queued in it, so the session's next run gets a new
+					// workspace in its place.
+					e.failWorkspaceLocked(w, fmt.Sprintf("this node lost the cladefs cell of workspace %s, so nothing can run in it again", wsID))
+					finishAdmit()
+					e.mu.Unlock()
+					continue
+				}
 				e.end(c, failed, nil, "could not start: "+err.Error())
 				finishAdmit()
 				e.mu.Unlock()
@@ -1299,7 +1309,7 @@ func (e *Engine) terminalWorkspaceForCommand(c *command) (pb.CommandState, strin
 	}
 	switch w.ws().State {
 	case failedWS:
-		return failed, "its workspace failed: " + w.ws().Reason, true
+		return failed, api.WorkspaceFailedReason(w.ws().Reason), true
 	case released:
 		return cancelled, "workspace released", true
 	default:
@@ -1394,7 +1404,7 @@ func (e *Engine) admissionBlockerFor(c, ahead, holder *command, mem sysinfo.Mem,
 		}
 		switch w.ws().State {
 		case failedWS:
-			return "workspace-failed", "its workspace failed: " + w.ws().Reason, false
+			return "workspace-failed", api.WorkspaceFailedReason(w.ws().Reason), false
 		case released:
 			return "workspace-released", "workspace released", false
 		case preparing:

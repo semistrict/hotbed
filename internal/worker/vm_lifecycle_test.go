@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/semistrict/hotbed/internal/api"
 	"github.com/semistrict/hotbed/internal/fake"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/guestd"
@@ -35,6 +36,9 @@ type lifecycleTestResolver struct {
 	onStop func(wsID string)
 	// sizes is the size each VM was last asked for.
 	sizes map[string]unit.VMBoot
+	// cellLost names workspaces whose cell this node no longer knows, which
+	// EnsureVM refuses as VMBackend's does.
+	cellLost map[string]bool
 }
 
 func newLifecycleTestResolver() *lifecycleTestResolver {
@@ -44,6 +48,7 @@ func newLifecycleTestResolver() *lifecycleTestResolver {
 		bootCount: map[string]int{},
 		stopCount: map[string]int{},
 		sizes:     map[string]unit.VMBoot{},
+		cellLost:  map[string]bool{},
 	}
 }
 
@@ -51,6 +56,9 @@ func (r *lifecycleTestResolver) EnsureVM(_ context.Context, wsID string, size un
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.sizes[wsID] = size
+	if r.cellLost[wsID] {
+		return nil, fmt.Errorf("vm %s: %w", wsID, errNoWorkspaceCell)
+	}
 	if r.stopped[wsID] {
 		delete(r.stopped, wsID)
 		r.bootCount[wsID]++
@@ -1101,5 +1109,48 @@ func TestSetupCatchUpRunsInAVMWorkspaceWhoseVMWasUsed(t *testing.T) {
 			}
 		}
 		t.Fatalf("after the run: setup command still pending %v, revision %d, state %v (%q), setups %v; want none, 2, idle", setup != nil, rev, state, w.ws().Reason, setups)
+	}
+}
+
+// A VM workspace whose cell this node lost (issue 53: a restart forgot it)
+// can never boot again: the command that finds that out fails saying so,
+// with the commands queued behind it, and the workspace fails, so the
+// controller hands the session a new one rather than every later run failing
+// to start in it.
+func TestLostWorkspaceCellFailsTheWorkspace(t *testing.T) {
+	eng, resolver, _, now := newLifecycleTestEngine(t)
+	seedTestVMWorkspace(t, eng, resolver, "ws-lost", *now)
+	resolver.mu.Lock()
+	resolver.cellLost["ws-lost"] = true
+	resolver.mu.Unlock()
+	ctx := t.Context()
+
+	run, err := eng.Exec(ctx, &pb.RunCommandRequest{Id: "cmd-lost", WorkspaceId: "ws-lost", Args: []string{"/bin/sh", "-c", "true"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	queuedBehind, err := eng.Exec(ctx, &pb.RunCommandRequest{Id: "cmd-behind", WorkspaceId: "ws-lost", Args: []string{"/bin/sh", "-c", "true"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForCommandState(t, eng, run.Id, failed)
+	waitForCommandState(t, eng, queuedBehind.Id, failed)
+
+	why := "this node lost the cladefs cell of workspace ws-lost, so nothing can run in it again"
+	for _, id := range []string{run.Id, queuedBehind.Id} {
+		c, ok := eng.Command(id)
+		if !ok {
+			t.Fatalf("no command %s", id)
+		}
+		if want := api.WorkspaceFailedReason(why); c.Reason != want {
+			t.Errorf("%s ended %q, want %q", id, c.Reason, want)
+		}
+	}
+	ws, err := eng.Workspace("ws-lost")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ws.State != failedWS || ws.Reason != why {
+		t.Fatalf("workspace = %v (%q), want failed (%q)", ws.State, ws.Reason, why)
 	}
 }

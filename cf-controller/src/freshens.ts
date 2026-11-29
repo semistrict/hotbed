@@ -208,6 +208,15 @@ export function mergeBaseIntoFreshen(
 		} else if (detail.startsWith("from ") && detail !== "from nothing" && !f.fromBaseId) {
 			f.fromBaseId = detail.slice("from ".length);
 		}
+	} else if (what === "preparing") {
+		// Readying its build before its command queues (provisioning the base
+		// image, forking the base it builds on): detail says which.
+		if (f.state === FreshenState.UNSPECIFIED) {
+			f.state = FreshenState.QUEUED;
+		}
+		if (!isTerminalState(f.state)) {
+			f.currentPhase = `prep:${detail}`;
+		}
 	} else if (what === "progress") {
 		if (!isTerminalState(f.state) && f.state !== FreshenState.FINALIZING) {
 			f.state = FreshenState.RUNNING;

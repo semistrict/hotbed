@@ -237,6 +237,15 @@ func TestAttachFollowStatusNeverExitsZeroForLiveOrFailedCommand(t *testing.T) {
 	if code != 0 || !errors.As(err, &ae) || ae.Code != api.CodeWorkspaceFailed || !ae.Retryable || ae.Message != "c1 failed: its VM was killed by signal 9" {
 		t.Errorf("FAILED(its VM was killed by signal 9) = (%d, %#v), want (0, retryable %s)", code, err, api.CodeWorkspaceFailed)
 	}
+	// One whose workspace failed under it is that workspace's failure, not
+	// INTERNAL (issue 53): the session's next run gets a new workspace.
+	why := api.WorkspaceFailedReason("this node lost the cladefs cell of workspace w1, so nothing can run in it again")
+	code, err = followStatus("c1", &pb.Command{Id: "c1", State: pb.CommandState_COMMAND_STATE_FAILED, Reason: why}, &stderr)
+	ae = nil
+	if code != 0 || !errors.As(err, &ae) || ae.Code != api.CodeWorkspaceFailed || !ae.Retryable || ae.Message != "c1 failed: "+why ||
+		ae.Suggestion != "its workspace failed, not the command: run it again for a new workspace" {
+		t.Errorf("FAILED(%s) = (%d, %#v), want (0, retryable %s)", why, code, err, api.CodeWorkspaceFailed)
+	}
 }
 
 type fakeWorkspaceService struct {

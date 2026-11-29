@@ -260,6 +260,9 @@ type Engine struct {
 	// being finalized outside e.mu so collectBases does not delete them
 	// mid-snapshot.
 	finalizingBases map[string]bool
+	// preparingBases is what each base being prepared (preparingBase) is
+	// doing now, by base ID, until its freshen command is queued.
+	preparingBases map[string]string
 	// baseImages is the shared base image each base this worker built was
 	// cloned from, by base ID: the worker's own word, so GC and freshness
 	// checks need not trust project-controlled volume markers. It has a lock
@@ -604,6 +607,7 @@ func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 		bgFreshenCancels: map[string]*bgFreshenHandle{},
 		bases:            map[string]*pb.Base{},
 		finalizingBases:  map[string]bool{},
+		preparingBases:   map[string]string{},
 		baseImages:       map[string]string{},
 		workspaces:       map[string]*workspace{},
 		commands:         map[string]*command{},
@@ -709,7 +713,11 @@ func (e *Engine) load() error {
 			vmMeasured: e.cfg.VM != nil && e.cfg.VM.MeasuredVM(r.Workspace.Id)}
 		if r.Workspace.Runtime == runtime.KindVM {
 			e.vmWorkspaces.Store(r.Workspace.Id, struct{}{})
-			if b := e.cladefs(); b != nil && wsHasVolume(r.Workspace.State) && !moved {
+			// Every workspace not released keeps the cell its record names,
+			// whatever its state: one preparing while it catches up on its
+			// setup boots on it again (issue 53), and one failed deletes it
+			// on release.
+			if b := e.cladefs(); b != nil && r.Workspace.State != released && !moved {
 				b.RestoreWorkspaceCell(r.Workspace.Id, r.Workspace.GetCladefsCell(), r.GetCaptureBase())
 			}
 		}
@@ -1083,7 +1091,7 @@ func (e *Engine) measureDisk(ctx context.Context) {
 		vols["b:"+b.Id] = baseVolume(b.Project, b.Generation)
 	}
 	for _, w := range e.workspaces {
-		if wsHasVolume(w.ws().State) && w.ws().Runtime != runtime.KindVM && w.ws().Runtime != runtime.KindCladefs {
+		if wsHasVolume(w.rec) && w.ws().Runtime != runtime.KindVM && w.ws().Runtime != runtime.KindCladefs {
 			vols["w:"+w.ws().Id] = w.rec.Volume
 		}
 	}
@@ -1123,7 +1131,7 @@ func (e *Engine) measureDisk(ctx context.Context) {
 			ws.ExclusiveBytes = u.Exclusive
 			ws.SharedBytes = max(0, u.Referenced-u.Exclusive)
 		}
-		if wsHasVolume(ws.State) {
+		if wsHasVolume(w.rec) {
 			forks += ws.ExclusiveBytes
 		}
 	}
@@ -1131,8 +1139,17 @@ func (e *Engine) measureDisk(ctx context.Context) {
 	e.disk = &pb.DiskUsage{BasesBytes: bases, ForksExclusiveBytes: forks, OtherBytes: max(0, sp.Size-sp.Free-bases-forks), FreeBytes: sp.Free}
 }
 
-func wsHasVolume(st pb.WorkspaceState) bool {
-	return st == pb.WorkspaceState_WORKSPACE_STATE_ACTIVE || st == pb.WorkspaceState_WORKSPACE_STATE_IDLE
+// wsHasVolume says whether workspace record r's volume is there: it is
+// active or idle, or preparing while it catches up on its setup, which runs
+// in that volume.
+func wsHasVolume(r *pb.WorkspaceRecord) bool {
+	switch r.GetWorkspace().GetState() {
+	case activeWS, idle:
+		return true
+	case preparing:
+		return r.GetSetupCommand() != ""
+	}
+	return false
 }
 
 // volumeExpected says whether the base or workspace named by measureDisk key k
@@ -1148,7 +1165,7 @@ func (e *Engine) volumeExpected(k string) bool {
 	}
 	if id, ok := k[2:], len(k) > 2 && k[:2] == "w:"; ok {
 		w, exists := e.workspaces[id]
-		return exists && wsHasVolume(w.ws().State)
+		return exists && wsHasVolume(w.rec)
 	}
 	return false
 }

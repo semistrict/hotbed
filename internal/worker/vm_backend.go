@@ -813,6 +813,10 @@ func (b *VMBackend) DeleteWorkspace(ctx context.Context, wsID string) error {
 	return b.currentStore().DeleteCell(ctx, ref.Tenant, ref.Cell)
 }
 
+// errNoWorkspaceCell is EnsureVM's error for a workspace this node knows no
+// cell of: nothing can boot it again, and it fails for a new one.
+var errNoWorkspaceCell = errors.New("no cladefs cell recorded for workspace")
+
 // EnsureVM implements runtime.GuestResolver.
 func (b *VMBackend) EnsureVM(ctx context.Context, wsID string, want unit.VMBoot) (*guestd.Client, error) {
 	boot, _ := b.boots.LoadOrStore(wsID, &sync.Mutex{})
@@ -849,7 +853,7 @@ func (b *VMBackend) EnsureVM(ctx context.Context, wsID string, want unit.VMBoot)
 		}
 	}
 	if cellPath == "" {
-		return nil, fmt.Errorf("vm %s: no cladefs cell recorded for workspace", wsID)
+		return nil, fmt.Errorf("vm %s: %w", wsID, errNoWorkspaceCell)
 	}
 	inst, err := b.mgr.Start(ctx, vm.LaunchSpec{
 		ID:            wsID,

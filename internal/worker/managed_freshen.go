@@ -54,8 +54,11 @@ type managedFreshen struct {
 // managedFreshenSpec describes a VM or cladefs-FUSE project base build to be
 // tracked in e.bases + e.commands and scheduled through Engine admission control.
 type managedFreshenSpec struct {
-	Project     *pb.HostedProject
-	BaseID      string
+	Project *pb.HostedProject
+	BaseID  string
+	// CommandID is the freshen command's ID: the one beginManagedBase gave
+	// the base while it prepared, or "" for a new one.
+	CommandID   string
 	Recipe      string
 	Arch        string
 	Runtime     string
@@ -244,6 +247,144 @@ func (e *Engine) markSupersededCladefsBasesLocked(b *pb.Base) {
 	}
 }
 
+func newFreshenCommandID(baseID string) string {
+	return fmt.Sprintf("f-%s-%s", baseID, randomHex(3))
+}
+
+// preparingBase is a VM or cladefs-FUSE base build this node has begun but
+// not yet queued the freshen command of, while it prepares (provisions the
+// base image, forks the base it builds on, readies the fork): a base the
+// node has, building, under the ID its command will have, so freshen ls
+// lists it and a workspace never waits on a base the node knows nothing of
+// (issue 47). A nil one, as tests without an engine have, tracks nothing.
+type preparingBase struct {
+	e      *Engine
+	baseID string
+	cmdID  string
+}
+
+// beginManagedBase registers spec's base as building on this node, before
+// its build prepares.
+func (e *Engine) beginManagedBase(spec managedFreshenSpec) *preparingBase {
+	now := e.nowMs()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	rtKind := cmp.Or(spec.Runtime, cladefsBaseRuntimeKind(spec.BaseID))
+	b := &pb.Base{
+		Id:            spec.BaseID,
+		Project:       spec.Project.GetName(),
+		NodeId:        e.cfg.NodeID,
+		Generation:    e.nextCladefsBaseGenLocked(spec.Project.GetName()),
+		Runtime:       rtKind,
+		State:         building,
+		Cold:          spec.Cold,
+		ColdReason:    spec.ColdReason,
+		FromBaseId:    spec.FromBaseID,
+		CreatedAt:     cmp.Or(spec.CreatedAt, now),
+		Command:       newFreshenCommandID(spec.BaseID),
+		ScratchEpoch:  spec.Project.GetScratchEpoch(),
+		SetupRevision: proto.Int64(spec.Project.GetSetupRevision()),
+		Recipe:        spec.Recipe,
+		CladefsCell: &pb.CladefsCell{
+			BaseId: spec.BaseID, Project: spec.Project.GetName(), Arch: spec.Arch, Recipe: spec.Recipe, Runtime: rtKind,
+		},
+	}
+	for _, r := range spec.Project.GetRepos() {
+		b.Repos = append(b.Repos, &pb.BaseRepo{Repo: r.GetId(), Commit: spec.Heads[r.GetId()]})
+	}
+	e.bases[b.Id] = b
+	e.saveBase(b, change{what: "building", detail: "preparing"})
+	return &preparingBase{e: e, baseID: b.Id, cmdID: b.Command}
+}
+
+// commandID is the ID the base's freshen command is to have; "" for a nil p.
+func (p *preparingBase) commandID() string {
+	if p == nil {
+		return ""
+	}
+	return p.cmdID
+}
+
+// baseLocked is the base while it is p's and still preparing (its command
+// not yet queued); nil once it is not. Call with p.e.mu held.
+func (p *preparingBase) baseLocked() *pb.Base {
+	b, ok := p.e.bases[p.baseID]
+	if !ok || b.Command != p.cmdID || b.State != building {
+		return nil
+	}
+	if _, queued := p.e.commands[p.cmdID]; queued {
+		return nil
+	}
+	return b
+}
+
+// recordLocked runs f on the base while it is p's and still preparing (its
+// command not yet queued), and saves it as ch says. Call with p.e.mu held.
+func (p *preparingBase) recordLocked(f func(*pb.Base), ch change) {
+	b := p.baseLocked()
+	if b == nil {
+		return
+	}
+	f(b)
+	p.e.saveBase(b, ch)
+	p.e.notify()
+}
+
+// phase records that the base's preparation is doing phase name now.
+func (p *preparingBase) phase(name string) {
+	if p == nil {
+		return
+	}
+	p.e.mu.Lock()
+	defer p.e.mu.Unlock()
+	p.recordLocked(func(*pb.Base) { p.e.preparingBases[p.baseID] = name }, change{what: "preparing", detail: name})
+}
+
+// done records phase ph of the base's preparation as ended.
+func (p *preparingBase) done(ph *pb.FreshenPhase) {
+	if p == nil {
+		return
+	}
+	p.e.mu.Lock()
+	defer p.e.mu.Unlock()
+	p.recordLocked(func(b *pb.Base) { b.Phases = append(b.Phases, ph) }, change{what: "preparing", detail: ph.Name + " done"})
+}
+
+// fail records that the base's preparation failed for why, before its
+// freshen command was queued (once queued, the command's end says).
+func (p *preparingBase) fail(why string) {
+	if p == nil {
+		return
+	}
+	p.e.mu.Lock()
+	defer p.e.mu.Unlock()
+	now := p.e.nowMs()
+	p.recordLocked(func(b *pb.Base) {
+		delete(p.e.preparingBases, p.baseID)
+		b.State = broken
+		b.BuiltAt = &now
+		b.FailureReason = why
+	}, change{what: "failed", detail: why, feed: feed(feedFail, why, nil)})
+}
+
+// interrupt records that the base's preparation was stopped before it
+// finished, through no fault of its own (its build was cancelled): it is
+// unbuilt, not failed (baseInterruptedLocked).
+func (p *preparingBase) interrupt(why string) {
+	if p == nil {
+		return
+	}
+	p.e.mu.Lock()
+	defer p.e.mu.Unlock()
+	b := p.baseLocked()
+	if b == nil {
+		return
+	}
+	delete(p.e.preparingBases, p.baseID)
+	p.e.baseInterruptedLocked(b, why)
+	p.e.notify()
+}
+
 // startManagedFreshen registers a VM or cladefs-FUSE project base build in
 // e.bases and queues its freshen command in e.commands so it passes through
 // normal admission control, parking/thawing, live logging, and telemetry.
@@ -251,7 +392,10 @@ func (e *Engine) startManagedFreshen(_ context.Context, spec managedFreshenSpec)
 	if spec.Project == nil || spec.BaseID == "" {
 		return nil, fmt.Errorf("managed freshen missing project or base ID")
 	}
-	cmdID := fmt.Sprintf("f-%s-%s", spec.BaseID, randomHex(3))
+	cmdID := spec.CommandID
+	if cmdID == "" {
+		cmdID = newFreshenCommandID(spec.BaseID)
+	}
 	if err := validateID(cmdID); err != nil {
 		return nil, err
 	}
@@ -267,6 +411,10 @@ func (e *Engine) startManagedFreshen(_ context.Context, spec managedFreshenSpec)
 	createdAt := spec.CreatedAt
 	if createdAt <= 0 {
 		createdAt = now
+	}
+	if prep, ok := e.bases[spec.BaseID]; ok && spec.CommandID != "" && prep.Command == spec.CommandID {
+		// The record beginManagedBase made while the build prepared.
+		gen = prep.Generation
 	}
 	rtKind := cmp.Or(spec.Runtime, cladefsBaseRuntimeKind(spec.BaseID))
 	fromBaseID := spec.FromBaseID
@@ -351,6 +499,7 @@ func (e *Engine) startManagedFreshen(_ context.Context, spec managedFreshenSpec)
 		from = "from " + spec.PrevBase.BaseID
 	}
 	e.bases[b.Id] = b
+	delete(e.preparingBases, b.Id)
 	e.saveBase(b, change{
 		what:   "building",
 		detail: from,

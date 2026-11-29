@@ -51,7 +51,7 @@ func (e *Engine) leaveCladefsStore() error {
 			continue
 		}
 		ws.CladefsCell = nil
-		if wsHasVolume(ws.State) || ws.State == preparing {
+		if wsHasVolume(w.rec) || ws.State == preparing {
 			ws.State = failedWS
 			ws.Reason = "its cell was in the cladefs bucket this node's daemon left; a new workspace forks the cluster's base"
 			ws.LastActiveAt = e.nowMs()

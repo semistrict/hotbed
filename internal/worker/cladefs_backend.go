@@ -563,7 +563,7 @@ func (c *cladefsCore) ensureProjectBase(
 		onBaseTarget: onBaseTarget,
 		opts:         opts,
 		build: func(ctx context.Context, plan basePlan) (builtBase, error) {
-			return c.buildProjectBase(ctx, p, heads, spec, prov, baseKey, sandboxEnv, runFreshen, plan)
+			return c.buildProjectBase(ctx, p, heads, spec, prov, baseKey, sandboxEnv, runFreshen, opts.BeginBase, plan)
 		},
 	})
 }
@@ -580,38 +580,66 @@ func (c *cladefsCore) buildProjectBase(
 	baseKey string,
 	sandboxEnv []string,
 	runFreshen managedFreshenRunner,
+	begin func(managedFreshenSpec) *preparingBase,
 	plan basePlan,
 ) (builtBase, error) {
 	baseID, prevBase := plan.baseID, plan.prev
+	fromLabel, fromBaseID := baseKey, ""
+	if prevBase != nil {
+		fromLabel, fromBaseID = prevBase.BaseID, prevBase.BaseID
+	}
+	createdAt := time.Now().UnixMilli()
+	// The base is the node's, building, from here on: what prepares it
+	// (provisioning the base image can take many minutes on a new node) is
+	// part of its freshen, which workspaces wait on (issue 47).
+	var prep *preparingBase
+	if begin != nil {
+		prep = begin(managedFreshenSpec{
+			Project: p, BaseID: baseID, Recipe: plan.recipe, Arch: goruntime.GOARCH, Runtime: c.kind,
+			Cold: prevBase == nil, ColdReason: plan.coldReason, FromBaseID: fromBaseID, CreatedAt: createdAt, Heads: heads,
+		})
+	}
 	fail := func(cmdID, summary string, stepFailed bool, active time.Duration, err error) (builtBase, error) {
 		return builtBase{}, &baseBuildError{cmdID: cmdID, summary: summary, stepFailed: stepFailed, active: active, err: err}
 	}
 	failPrep := func(active time.Duration, err error) (builtBase, error) {
-		return fail("", fmt.Sprintf("base %s failed: %v", baseID, err), false, active, err)
+		summary := fmt.Sprintf("base %s failed: %v", baseID, err)
+		if ctx.Err() != nil {
+			prep.interrupt(err.Error())
+		} else {
+			prep.fail(summary)
+		}
+		return fail("", summary, false, active, err)
 	}
 	if runFreshen == nil {
 		return failPrep(0, fmt.Errorf("freshen %s project base %s: no freshen runner configured", c.label, baseID))
 	}
+	prepStart := time.Now()
+	var prepPhases []*pb.FreshenPhase
+	// start says the preparation is doing doing now, and when it began.
+	start := func(doing string) time.Time {
+		prep.phase(doing)
+		return time.Now()
+	}
+	phase := func(name string, start time.Time, detail string) {
+		end := time.Now()
+		endMs := end.UnixMilli()
+		ph := &pb.FreshenPhase{
+			Name: name, StartedAt: start.UnixMilli(), EndedAt: &endMs, Seconds: end.Sub(start).Seconds(), Detail: detail,
+		}
+		prepPhases = append(prepPhases, ph)
+		prep.done(clone(ph))
+	}
+	start("making room for its build")
 	if err := c.peer.prepareBaseBuild(ctx, baseID); err != nil {
 		return failPrep(0, fmt.Errorf("prepare %s project base %s: %w", c.label, baseID, err))
 	}
 
-	createdAt := time.Now().UnixMilli()
-	prepStart := time.Now()
-	var prepPhases []*pb.FreshenPhase
-	phase := func(name string, start time.Time, detail string) {
-		end := time.Now()
-		endMs := end.UnixMilli()
-		prepPhases = append(prepPhases, &pb.FreshenPhase{
-			Name: name, StartedAt: start.UnixMilli(), EndedAt: &endMs, Seconds: end.Sub(start).Seconds(), Detail: detail,
-		})
-	}
-
-	from, fromLabel, fromBaseID := cladefs.CellRef{}, baseKey, ""
+	from := cladefs.CellRef{}
 	if prevBase != nil {
-		from, fromLabel, fromBaseID = prevBase.Ref, prevBase.BaseID, prevBase.BaseID
+		from = prevBase.Ref
 	} else {
-		imgStart := time.Now()
+		imgStart := start(fmt.Sprintf("provisioning the base image %s it builds from", baseKey))
 		ref, err := c.EnsureProvisionedBaseImage(ctx, spec, prov)
 		if err != nil {
 			return failPrep(time.Since(prepStart), err)
@@ -620,15 +648,18 @@ func (c *cladefsCore) buildProjectBase(
 		from = ref
 	}
 
-	forkStart := time.Now()
+	forkStart := start("forking " + fromLabel)
 	fork, err := c.currentStore().ForkVersion(ctx, from, false)
 	if err != nil {
 		if prevBase == nil {
 			return failPrep(time.Since(prepStart), fmt.Errorf("fork %s project base %s: %w", c.label, baseID, err))
 		}
 		if ctx.Err() != nil {
+			prep.interrupt(err.Error())
 			return fail("", fmt.Sprintf("base %s cancelled: %v", baseID, err), false, time.Since(prepStart), err)
 		}
+		// ensure builds it again on another base.
+		prep.fail(fmt.Sprintf("base %s could not fork %s to build on: %v", baseID, fromLabel, err))
 		return builtBase{}, &incrementalForkError{err: err}
 	}
 	phase("fork", forkStart, "from "+fromLabel)
@@ -636,7 +667,7 @@ func (c *cladefsCore) buildProjectBase(
 	// The backend re-opens the fork with baseBuildUploadInterval so cladefsd
 	// coalesces segment uploads while the build writes; MakeVersionAndSync
 	// flushes everything at the end (question 534).
-	openStart := time.Now()
+	openStart := start("readying its fork")
 	cell, err := c.peer.openBaseBuild(ctx, fork, baseBuildTarget{project: p.GetName(), baseID: baseID, spec: spec})
 	if err != nil {
 		return failPrep(time.Since(prepStart), fmt.Errorf("ready %s project base %s: %w", c.label, baseID, err))
@@ -648,6 +679,7 @@ func (c *cladefsCore) buildProjectBase(
 	fspec := managedFreshenSpec{
 		Project:     p,
 		BaseID:      baseID,
+		CommandID:   prep.commandID(),
 		Recipe:      plan.recipe,
 		Arch:        goruntime.GOARCH,
 		Runtime:     c.kind,
@@ -952,6 +984,7 @@ func (e *Engine) createCladefsWorkspace(ctx context.Context, req *pb.CreateWorks
 					func(id string) { e.setPreparingWorkspaceBase(req.Id, id) },
 					e.startManagedFreshen,
 					ensureBaseOpts{
+						BeginBase:       e.beginManagedBase,
 						Budget:          e.freshenBudget,
 						Now:             e.now,
 						AllowBackground: false,
@@ -988,14 +1021,7 @@ func (e *Engine) createCladefsWorkspace(ctx context.Context, req *pb.CreateWorks
 			return
 		}
 		if err != nil {
-			w.ws().State = failedWS
-			w.ws().Reason = l.failed + ": " + err.Error()
-			e.saveWorkspace(w, change{what: "failed", detail: w.ws().Reason})
-			for _, c := range e.commands {
-				if c.cmd().WorkspaceId == w.ws().Id && c.cmd().State == queued {
-					e.end(c, failed, nil, "its workspace failed: "+w.ws().Reason)
-				}
-			}
+			e.failWorkspaceLocked(w, l.failed+": "+err.Error())
 			e.mu.Unlock()
 			return
 		}

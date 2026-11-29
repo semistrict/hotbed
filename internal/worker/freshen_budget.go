@@ -582,6 +582,9 @@ func freshenFallbackNote(prevBaseID, why string) string {
 // ensureBaseOpts configures budget enforcement and background deferral for
 // VMBackend and CladefsFUSEBackend EnsureProjectBase calls.
 type ensureBaseOpts struct {
+	// BeginBase, when set, registers a base this node is to build before
+	// its build prepares (Engine.beginManagedBase).
+	BeginBase       func(managedFreshenSpec) *preparingBase
 	Budget          *freshenBudget
 	Now             func() time.Time
 	AllowBackground bool
@@ -892,6 +895,7 @@ func (e *Engine) runBackgroundOptionalFreshen(ctx context.Context, pf *pendingOp
 		return
 	}
 	opts := ensureBaseOpts{
+		BeginBase:  e.beginManagedBase,
 		Budget:     e.freshenBudget,
 		Now:        e.now,
 		Background: true,

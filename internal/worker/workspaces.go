@@ -190,13 +190,7 @@ func (e *Engine) fork(ctx context.Context, w *workspace) error {
 func (e *Engine) finishFork(w *workspace, snap, note string, forkMs int64, err error) {
 	ws := w.ws()
 	if err != nil {
-		ws.State, ws.Reason = failedWS, "could not fork its base: "+err.Error()
-		e.saveWorkspace(w, change{what: "failed", detail: ws.Reason})
-		for _, c := range e.commands {
-			if c.cmd().WorkspaceId == ws.Id && c.cmd().State == queued {
-				e.end(c, failed, nil, "its workspace failed: "+ws.Reason)
-			}
-		}
+		e.failWorkspaceLocked(w, "could not fork its base: "+err.Error())
 		return
 	}
 	ws.State = idle
@@ -267,13 +261,7 @@ func (e *Engine) baseFailed(b *pb.Base, why string) {
 			})
 			continue
 		}
-		ws.State, ws.Reason = failedWS, why
-		e.saveWorkspace(w, change{what: "failed", detail: why})
-		for _, c := range e.commands {
-			if c.cmd().WorkspaceId == ws.Id && c.cmd().State == queued {
-				e.end(c, failed, nil, "its workspace failed: "+why)
-			}
-		}
+		e.failWorkspaceLocked(w, why)
 	}
 }
 
@@ -284,6 +272,9 @@ func (e *Engine) workspaceView(w *workspace) *pb.Workspace {
 	ws := clone(w.ws())
 	c, setup := e.preparingCommandLocked(w)
 	if c == nil {
+		if doing := e.preparingBases[ws.BaseId]; ws.State == preparing && doing != "" {
+			ws.Reason = fmt.Sprintf("preparing base %s to freshen: %s", ws.BaseId, doing)
+		}
 		return ws
 	}
 	what := "base " + ws.BaseId
@@ -999,6 +990,22 @@ func (e *Engine) restoreUnmutatedSync(w *workspace, repo, prevTree, prevReason s
 // tree is never skipped. When rollback failed, the checkout is left
 // inconsistent so the workspace is marked failed (blocking commands, shells,
 // and further syncs until replaced).
+// failWorkspaceLocked fails w for why, and the commands queued in it with
+// it: the controller hands the session a new workspace in its place. Call
+// with e.mu held.
+func (e *Engine) failWorkspaceLocked(w *workspace, why string) {
+	ws := w.ws()
+	ws.State = failedWS
+	ws.Reason = why
+	ws.LastActiveAt = e.nowMs()
+	e.saveWorkspace(w, change{what: "failed", detail: why})
+	for _, c := range e.commands {
+		if c.cmd().WorkspaceId == ws.Id && c.cmd().State == queued {
+			e.end(c, failed, nil, api.WorkspaceFailedReason(why))
+		}
+	}
+}
+
 func (e *Engine) recordFailedSync(w *workspace, repo, prevReason string, applyErr *gitops.ApplyError) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -1015,14 +1022,7 @@ func (e *Engine) recordFailedSync(w *workspace, repo, prevReason string, applyEr
 	}
 	ws.LastActiveAt = e.nowMs()
 	if applyErr.Inconsistent() {
-		ws.State = failedWS
-		ws.Reason = fmt.Sprintf("sync of %s failed and left checkout inconsistent: %v", repo, applyErr)
-		e.saveWorkspace(w, change{what: "failed", detail: ws.Reason})
-		for _, c := range e.commands {
-			if c.cmd().WorkspaceId == ws.Id && c.cmd().State == queued {
-				e.end(c, failed, nil, "its workspace failed: "+ws.Reason)
-			}
-		}
+		e.failWorkspaceLocked(w, fmt.Sprintf("sync of %s failed and left checkout inconsistent: %v", repo, applyErr))
 		return
 	}
 	ws.Reason = prevReason

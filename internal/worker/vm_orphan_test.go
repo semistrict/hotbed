@@ -481,9 +481,11 @@ func TestVMBackendEnsureVMBootsOnceForConcurrentCallers(t *testing.T) {
 	}
 }
 
-// A worker that restarts boots an idle VM workspace again on the cell its
-// saved record names: the in-memory cell map starts empty, and the record
-// is what lasts.
+// A worker that restarts boots a VM workspace again on the cell its saved
+// record names, whatever state the workspace is in: the in-memory cell map
+// starts empty, and the record is what lasts. Issue 53: one preparing while
+// it caught up on its setup (aea6da49) was left without its cell, and every
+// command after the catch-up failed to start in it.
 func TestEngineRestartBootsSavedVMWorkspaceOnItsCell(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()
@@ -498,20 +500,30 @@ func TestEngineRestartBootsSavedVMWorkspaceOnItsCell(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Each state a workspace record with a cell can be saved in, but released.
+	kept := map[string]*pb.WorkspaceRecord{
+		"ws-idle":   {Workspace: &pb.Workspace{State: idle}},
+		"ws-active": {Workspace: &pb.Workspace{State: activeWS}},
+		"ws-setup":  {Workspace: &pb.Workspace{State: preparing}, SetupCommand: "cmd-setup"},
+		"ws-failed": {Workspace: &pb.Workspace{State: failedWS}},
+	}
+	cells := map[string]uint64{}
 	e1.mu.Lock()
-	for _, w := range []*workspace{
-		{rec: &pb.WorkspaceRecord{
-			Workspace: &pb.Workspace{Id: "ws-idle", Project: "hotbed", State: idle, Runtime: runtime.KindVM,
-				CladefsCell: &pb.CladefsCell{Tenant: 1, Cell: 42, Version: 7}},
-			Volume: "ws/ws-idle",
-		}},
-		{rec: &pb.WorkspaceRecord{
-			Workspace: &pb.Workspace{Id: "ws-released", Project: "hotbed", State: released, Runtime: runtime.KindVM,
-				CladefsCell: &pb.CladefsCell{Tenant: 1, Cell: 43, Version: 7}},
-			Volume: "ws/ws-released",
-		}},
-	} {
-		e1.workspaces[w.ws().Id] = w
+	saved := map[string]*pb.WorkspaceRecord{
+		"ws-released": {Workspace: &pb.Workspace{State: released}},
+	}
+	for id, r := range kept {
+		saved[id] = r
+	}
+	next := uint64(42)
+	for id, r := range saved {
+		r.Workspace.Id, r.Workspace.Project, r.Workspace.Runtime = id, "hotbed", runtime.KindVM
+		r.Workspace.CladefsCell = &pb.CladefsCell{Tenant: 1, Cell: next, Version: 7}
+		r.Volume = "ws/" + id
+		cells[id] = next
+		next++
+		w := &workspace{rec: r}
+		e1.workspaces[id] = w
 		e1.saveWorkspace(w, change{what: "ready"})
 	}
 	e1.mu.Unlock()
@@ -520,7 +532,9 @@ func TestEngineRestartBootsSavedVMWorkspaceOnItsCell(t *testing.T) {
 	}
 
 	api := newStrictVMCladefsClient()
-	api.cells[42] = true
+	for _, c := range cells {
+		api.cells[c] = true
+	}
 	fl := newFakeVMLauncher()
 	vmb, _ := newTestVMBackend(t, api, fl)
 	e2, err := NewEngine(ctx, EngineConfig{
@@ -532,19 +546,21 @@ func TestEngineRestartBootsSavedVMWorkspaceOnItsCell(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { e2.Close() })
-	t.Cleanup(func() { _ = vmb.mgr.Stop(context.Background(), "ws-idle", true) })
 
-	if _, err := vmb.EnsureVM(ctx, "ws-idle", unit.VMBoot{}); err != nil {
-		t.Fatalf("EnsureVM after restart: %v", err)
+	for id := range kept {
+		t.Cleanup(func() { _ = vmb.mgr.Stop(context.Background(), id, true) })
+		if _, err := vmb.EnsureVM(ctx, id, unit.VMBoot{}); err != nil {
+			t.Errorf("EnsureVM %s after restart: %v", id, err)
+			continue
+		}
+		if got, want := vmb.mgr.Get(id).CellPath, cladefs.FormatCellID(1, cells[id]); got != want {
+			t.Errorf("%s booted on cell %q, want the saved %q", id, got, want)
+		}
+		if !api.cells[cells[id]] {
+			t.Errorf("restart deleted %s's cell", id)
+		}
 	}
-	if got, want := vmb.mgr.Get("ws-idle").CellPath, cladefs.FormatCellID(1, 42); got != want {
-		t.Fatalf("VM booted on cell %q, want the saved %q", got, want)
-	}
-	if !api.cells[42] {
-		t.Fatal("restart deleted the idle workspace's cell")
-	}
-	if _, err := vmb.EnsureVM(ctx, "ws-released", unit.VMBoot{}); err == nil ||
-		err.Error() != "vm ws-released: no cladefs cell recorded for workspace" {
-		t.Fatalf("EnsureVM on a released workspace = %v, want no cell", err)
+	if _, err := vmb.EnsureVM(ctx, "ws-released", unit.VMBoot{}); !errors.Is(err, errNoWorkspaceCell) {
+		t.Fatalf("EnsureVM on a released workspace = %v, want %v", err, errNoWorkspaceCell)
 	}
 }

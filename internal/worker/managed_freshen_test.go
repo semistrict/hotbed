@@ -614,3 +614,58 @@ func TestGuestExecutorCloseEndsEveryLogPump(t *testing.T) {
 		t.Fatal("a log pump started after Close")
 	}
 }
+
+// The freshen command a prepared base queues is the base's beginManagedBase
+// named, of the same generation: the cluster sees one freshen from its
+// preparation to its end, and the preparation tracks it no more once it has
+// queued (issue 47).
+func TestManagedFreshenKeepsThePreparedBasesCommandAndGeneration(t *testing.T) {
+	e, _, _, _ := newLifecycleTestEngine(t)
+	proj := &pb.HostedProject{Name: "demo", Repos: []*pb.Repo{{Id: "app"}}}
+	spec := managedFreshenSpec{Project: proj, BaseID: "demo-vm-12345678", Recipe: "12345678abcdef", Runtime: runtime.KindVM, Cold: true}
+	prep := e.beginManagedBase(spec)
+	prep.phase("forking it")
+	e.mu.Lock()
+	gen, doing := e.bases[spec.BaseID].Generation, e.preparingBases[spec.BaseID]
+	e.mu.Unlock()
+	if prep.commandID() == "" || doing != "forking it" {
+		t.Fatalf("prepared base: command %q, doing %q; want a command and %q", prep.commandID(), doing, "forking it")
+	}
+
+	spec.CommandID, spec.Script, spec.VMID = prep.commandID(), "true", "base-"+spec.BaseID
+	h, err := e.startManagedFreshen(t.Context(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prep.phase("too late")
+	prep.fail("too late")
+	e.mu.Lock()
+	b := e.bases[spec.BaseID]
+	_, stillDoing := e.preparingBases[spec.BaseID]
+	e.mu.Unlock()
+	if h.CommandID() != prep.commandID() || b.Command != prep.commandID() || b.Generation != gen || b.State != building || stillDoing {
+		t.Fatalf("queued: command %q (base's %q), generation %d, %v, still preparing %v; want %q, %d, building, not preparing",
+			h.CommandID(), b.Command, b.Generation, b.State, stillDoing, prep.commandID(), gen)
+	}
+}
+
+// A base whose build is cancelled while it prepares is unbuilt, not failed,
+// as one stopped while its command ran is (issue 49): nothing holds it
+// against the project's steps.
+func TestPreparedBaseCancelledIsUnbuiltNotFailed(t *testing.T) {
+	e, _, _, _ := newLifecycleTestEngine(t)
+	spec := managedFreshenSpec{Project: &pb.HostedProject{Name: "demo"}, BaseID: "demo-vm-87654321", Runtime: runtime.KindVM}
+	prep := e.beginManagedBase(spec)
+	prep.phase("provisioning the base image k")
+	prep.interrupt("context canceled")
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	b := e.bases[spec.BaseID]
+	_, stillDoing := e.preparingBases[spec.BaseID]
+	if !unbuilt(b) || b.State != stale || stillDoing {
+		t.Fatalf("cancelled while preparing: %v, unbuilt %v, still preparing %v; want stale, unbuilt, not preparing", b.State, unbuilt(b), stillDoing)
+	}
+	if want := "stopped before it finished (context canceled); the next run freshens it again"; b.FailureReason != want {
+		t.Fatalf("its reason %q, want %q", b.FailureReason, want)
+	}
+}

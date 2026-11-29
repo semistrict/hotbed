@@ -176,3 +176,78 @@ func TestPrepareCladefsCellRetriesOnResourceExhausted(t *testing.T) {
 		t.Fatalf("workspace reason = %q, want waiting message for cladefsd memory headroom", w.ws().Reason)
 	}
 }
+
+// A base this node builds is the node's, building, from the moment its build
+// begins to prepare, before its freshen command queues: a workspace waiting
+// for it waits on a base the node lists, under the ID its command then has,
+// and says which part of the preparation runs (issue 47: a new node spent
+// 15 minutes provisioning its base image while its workspace said it waited
+// for a freshen no freshen ls listed). A preparation that fails fails the
+// base, saying why.
+func TestProjectBaseIsTheNodesWhileItPrepares(t *testing.T) {
+	for _, kind := range []string{runtime.KindVM, runtime.KindCladefs} {
+		t.Run(kind, func(t *testing.T) {
+			eng, _, _, now := newLifecycleTestEngine(t)
+			eng.mu.Lock()
+			eng.workspaces["ws-wait"] = &workspace{rec: &pb.WorkspaceRecord{Workspace: &pb.Workspace{
+				Id: "ws-wait", Project: "demo", State: preparing, Runtime: kind, LastActiveAt: now.UnixMilli(),
+			}}}
+			eng.mu.Unlock()
+			api := &fakeRetireCladefsClient{nextCell: 700, nextVersion: 10}
+			core := newTestCladefsCore(t, kind, t.TempDir(), api)
+			spec := baseimage.Spec{Image: "debian:trixie-slim", Arch: goruntime.GOARCH}.Normalized()
+			core.baseImages[core.peer.baseKey(spec)] = cladefs.CellRef{Cell: 600, Version: 1}
+			proj := &pb.HostedProject{Name: "demo", Repos: []*pb.Repo{{Id: "app", Url: "https://example.invalid/app.git", Branch: "main"}}}
+			opts := ensureBaseOpts{BeginBase: eng.beginManagedBase}
+			onTarget := func(id string) { eng.setPreparingWorkspaceBase("ws-wait", id) }
+
+			var queued bool
+			runFreshen := func(ctx context.Context, s managedFreshenSpec) (*managedFreshenHandle, error) {
+				queued = true
+				eng.mu.Lock()
+				b, ok := eng.bases[s.BaseID]
+				var phases []string
+				for _, ph := range b.GetPhases() {
+					phases = append(phases, ph.Name)
+				}
+				ws := eng.workspaceView(eng.workspaces["ws-wait"])
+				eng.mu.Unlock()
+				if !ok || b.State != building || s.CommandID == "" || b.Command != s.CommandID {
+					t.Errorf("as its command queues, base %s = %v (command %q), want building under command %q", s.BaseID, b, b.GetCommand(), s.CommandID)
+				}
+				if want := []string{"base_image", "fork", core.openPhase}; strings.Join(phases, ",") != strings.Join(want, ",") {
+					t.Errorf("phases recorded as it prepared = %v, want %v", phases, want)
+				}
+				if want := fmt.Sprintf("preparing base %s to freshen: readying its fork", s.BaseID); ws.BaseId != s.BaseID || ws.Reason != want {
+					t.Errorf("waiting workspace on %q says %q, want %q", ws.BaseId, ws.Reason, want)
+				}
+				return succeedingFreshen(ctx, s)
+			}
+			if _, err := core.ensureProjectBase(t.Context(), proj, map[string]string{"app": "abc123"}, nil, spec, nil, nil, onTarget, runFreshen, opts); err != nil {
+				t.Fatalf("ensureProjectBase: %v", err)
+			}
+			if !queued {
+				t.Fatal("its freshen never queued")
+			}
+
+			// The next build's preparation fails, on the base built before and
+			// then from the base image: its base fails, saying why.
+			api.forkErr = func(*cladefsdv1.ForkCellRequest) error { return status.Error(codes.Unavailable, "cladefsd is gone") }
+			res, err := core.ensureProjectBase(t.Context(), proj, map[string]string{"app": "def456"}, nil, spec, nil, nil, onTarget, runFreshen, opts)
+			if err == nil || !strings.Contains(err.Error(), "cladefsd is gone") {
+				t.Fatalf("after a failed preparation: %+v, %v; want its fork's error", res, err)
+			}
+			eng.mu.Lock()
+			defer eng.mu.Unlock()
+			var broke []string
+			for _, b := range eng.bases {
+				if b.State == broken {
+					broke = append(broke, b.Id+": "+b.FailureReason)
+				}
+			}
+			if len(broke) != 1 || !strings.Contains(broke[0], "cladefsd is gone") {
+				t.Fatalf("bases broken = %v, want the one whose fork failed, saying why", broke)
+			}
+		})
+	}
+}
