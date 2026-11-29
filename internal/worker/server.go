@@ -352,6 +352,9 @@ func (s *Service) FollowLog(ctx context.Context, req *pb.FollowLogRequest, strea
 				}
 			}
 		}
+		// held says bytes read wait for their timestamp, which lands in
+		// the log's timestamp file, not the log the watcher watches.
+		held := false
 		if f != nil {
 			for {
 				data, next, err := cmdlog.ReadChunk(f, path, offset, buf)
@@ -364,6 +367,21 @@ func (s *Service) FollowLog(ctx context.Context, req *pb.FollowLogRequest, strea
 				if req.Timestamps && next == offset+int64(len(data)) {
 					if tsIdx == nil || next > tsIdx.MaxOffset() {
 						tsIdx, _ = cmdlog.ReadTimestamps(path)
+					}
+					if follow {
+						// Every recorder writes a byte before its
+						// timestamp: while the command goes on, bytes
+						// past the index wait for theirs, as a follower
+						// prints a chunk's timestamp for good. Once it
+						// ended (follow is off for the last read), its
+						// output was read to the end and stamped
+						// (finishOutput), so what is left goes as it is.
+						covered := min(int64(len(data)), max(0, tsIdx.MaxOffset()-offset))
+						held = covered < int64(len(data))
+						if covered == 0 {
+							break
+						}
+						data, next = data[:covered], offset+covered
 					}
 					if err := tsIdx.SplitChunks(offset, data, func(chunkOff int64, chunk []byte, ts int64) error {
 						return send(&pb.LogChunk{
@@ -406,7 +424,9 @@ func (s *Service) FollowLog(ctx context.Context, req *pb.FollowLogRequest, strea
 		var watchCh <-chan struct{}
 		if watcher != nil {
 			watchCh = watcher.Events()
-			wait = 2 * time.Second
+			if !held {
+				wait = 2 * time.Second
+			}
 		}
 		wait = min(wait, keepalive)
 		if timer == nil {

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/semistrict/hotbed/internal/api"
+	"github.com/semistrict/hotbed/internal/cmdlog"
 	"github.com/semistrict/hotbed/internal/fake"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/httpx"
@@ -806,6 +807,91 @@ func TestFollowLogStreamsGrowingLogAndDrainsOnExit(t *testing.T) {
 	want := "line 1\nline 2\nline 3\n"
 	if got := received.String(); got != want {
 		t.Errorf("FollowLog received %q, want %q", got, want)
+	}
+}
+
+// Following with timestamps, a live command's bytes written but not yet
+// stamped (a recorder writes the byte before its timestamp) wait for their
+// timestamp rather than go out stamped 0, which a follower prints as "-"
+// for good (TestLogsTimestampsOption, board 14863; the output pusher's
+// TestOutputPusherHoldsBytesUntilStamped). Once the command ended, what is
+// left goes as it is.
+func TestFollowLogWithTimestampsHoldsBytesUntilStamped(t *testing.T) {
+	eng, _ := outputEngine(t, DefaultLogLimit)
+	eng.mu.Lock()
+	c := eng.newCommand(&pb.CommandRecord{
+		Command: &pb.Command{Id: "follow-ts", WorkspaceId: "w", State: running},
+	})
+	eng.commands["follow-ts"] = c
+	eng.mu.Unlock()
+	logPath, err := eng.logPath("follow-ts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// "first\n" stamped, "second\n" written but not yet stamped.
+	const ts1, ts2 = int64(1_700_000_010_000), int64(1_700_000_020_000)
+	if err := os.WriteFile(logPath, []byte("first\nsecond\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmdlog.RecordTimestamp(logPath, 6, ts1); err != nil {
+		t.Fatal(err)
+	}
+
+	client := clientAs(t, httpx.Peer{NodeID: "nClient", Hostname: "laptop", Login: "ramon@"}, eng)
+	stream, err := client.FollowLog(t.Context(), &pb.FollowLogRequest{Id: "follow-ts", Follow: true, Timestamps: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	type got struct {
+		data string
+		ts   int64
+	}
+	next := func() got {
+		t.Helper()
+		for {
+			chunk, err := stream.Receive()
+			if err != nil {
+				t.Fatalf("receive: %v", err)
+			}
+			if len(chunk.Data) > 0 {
+				return got{string(chunk.Data), chunk.ReceivedAt}
+			}
+		}
+	}
+	if g := next(); g != (got{"first\n", ts1}) {
+		t.Fatalf("first chunk = %+v, want first line stamped %d", g, ts1)
+	}
+	// Its timestamp comes: the line goes, stamped.
+	if err := cmdlog.RecordTimestamp(logPath, 13, ts2); err != nil {
+		t.Fatal(err)
+	}
+	eng.mu.Lock()
+	eng.notify()
+	eng.mu.Unlock()
+	if g := next(); g != (got{"second\n", ts2}) {
+		t.Fatalf("second chunk = %+v, want second line stamped %d once stamped", g, ts2)
+	}
+	// It ends with a line never stamped: that goes too, unstamped.
+	f, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString("tail\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	eng.mu.Lock()
+	c.cmd().State = succeeded
+	eng.notify()
+	eng.mu.Unlock()
+	if g := next(); g != (got{"tail\n", 0}) {
+		t.Fatalf("last chunk = %+v, want the unstamped tail once it ended", g)
 	}
 }
 
