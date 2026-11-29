@@ -463,16 +463,57 @@ func TestManagerStartFailsFastOnExit158(t *testing.T) {
 	}
 }
 
-type exitingLauncher struct{ exitCode int }
+type exitingLauncher struct {
+	exitCode int
+	unloaded bool
+}
 
 func (e *exitingLauncher) Start(_ context.Context, s ProcessSpec) error {
 	return os.WriteFile(s.ConsoleLog, []byte("boom cladefsd lost\n"), 0o644)
 }
 func (e *exitingLauncher) Stop(context.Context, string) error { return nil }
 func (e *exitingLauncher) Status(context.Context, string) (ProcessStatus, error) {
+	if e.unloaded {
+		return ProcessStatus{}, nil
+	}
 	return ProcessStatus{Loaded: true, Exited: true, ExitCode: e.exitCode}, nil
 }
 func (e *exitingLauncher) List(context.Context, string) ([]string, error) { return nil, nil }
+
+// When guest PID 1 fails early and reboots, Firecracker exits cleanly with
+// exit code 0 and systemd unloads the RemainAfterExit=no transient unit
+// (Loaded=false). waitHealthy must fail fast with the console tail rather than
+// polling for the full BootTimeout.
+func TestManagerStartFailsFastWhenCleanExitUnloadsUnit(t *testing.T) {
+	fl := &exitingLauncher{unloaded: true}
+	mgr, err := NewManager(Config{
+		RunDir:         t.TempDir(),
+		DisableNetwork: true,
+		BootTimeout:    5 * time.Second,
+	}, WithLauncher(fl), fakeToolsDiskOpt(t))
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	start := time.Now()
+	_, err = mgr.Start(context.Background(), LaunchSpec{
+		ID:            "ws-unloaded",
+		CellHostPath:  "/mnt/cells/ws-unloaded",
+		CladefsVMSock: "/run/cladefsd/vm.sock",
+	})
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected boot failure when VM unit unloaded, got nil")
+	}
+	if elapsed >= 2*time.Second {
+		t.Fatalf("Start took %s, expected fail-fast well before 5s BootTimeout (err: %v)", elapsed, err)
+	}
+	if strings.Contains(err.Error(), "timed out waiting for hotbed-guestd") {
+		t.Fatalf("expected unloaded-unit fail-fast error, not timeout: %v", err)
+	}
+	if !strings.Contains(err.Error(), "boom cladefsd lost") {
+		t.Fatalf("expected console tail in error, got: %v", err)
+	}
+}
 
 func TestWriteGuestTar(t *testing.T) {
 	var baseBuf bytes.Buffer

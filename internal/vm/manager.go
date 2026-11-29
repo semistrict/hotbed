@@ -516,9 +516,15 @@ func (m *Manager) waitHealthy(ctx context.Context, unitName, consoleLog, fcLog s
 		lastErr = err
 
 		// Fail fast if the VM already exited (e.g. Firecracker's exit
-		// 158/159 or a bad config).
-		if st, serr := m.vmm.Status(ctx, unitName); serr == nil && st.Loaded && st.Exited {
-			return checks, formatBootFailure(st.Why(), consoleLog, fcLog)
+		// 158/159, a bad config, or a clean guest exit/reboot whose
+		// RemainAfterExit=no transient systemd unit has already unloaded).
+		if st, serr := m.vmm.Status(ctx, unitName); serr == nil {
+			if st.Loaded && st.Exited {
+				return checks, formatBootFailure(st.Why(), consoleLog, fcLog)
+			}
+			if !st.Loaded {
+				return checks, formatBootFailure("VM exited before hotbed-guestd became ready (unit unloaded)", consoleLog, fcLog)
+			}
 		}
 
 		now := time.Now()

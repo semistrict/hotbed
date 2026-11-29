@@ -467,7 +467,14 @@ func (e *Engine) scheduleGuestCacheReclaimLocked(now time.Time, mem sysinfo.Mem,
 			cancel()
 			if err != nil {
 				if bgCtx.Err() == nil {
-					slog.Warn("proactive guest page-cache reclaim failed", "workspace", wsID, "reason", reason, "err", err)
+					e.mu.Lock()
+					stillRunning := e.commandInVMLocked(wsID, nil) != nil
+					e.mu.Unlock()
+					if errors.Is(err, os.ErrNotExist) || !stillRunning {
+						slog.Debug("skipped guest page-cache reclaim: VM stopped", "workspace", wsID, "reason", reason, "err", err)
+					} else {
+						slog.Warn("proactive guest page-cache reclaim failed", "workspace", wsID, "reason", reason, "err", err)
+					}
 				}
 				return
 			}
