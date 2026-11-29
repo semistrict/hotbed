@@ -479,6 +479,8 @@ describe("BoardService", () => {
 		);
 		expect(uploadRes.status).toBe(200);
 		const attId = uploadRes.data.id;
+		// An ID the CLI takes as an argument: never one beginning with "-".
+		expect(attId).toMatch(/^[0-9a-f]{32}$/);
 		expect(uploadRes.data.size).toBe(String(payload.length));
 
 		// HTTP download returns exact bytes with sandbox CSP + nosniff

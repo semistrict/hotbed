@@ -266,12 +266,13 @@ function sha256HexSync(input: string): string {
 	return [h0, h1, h2, h3, h4, h5, h6, h7].map((x) => x.toString(16).padStart(8, "0")).join("");
 }
 
-function randomBase64Url(bytes = 16): string {
-	const arr = new Uint8Array(bytes);
+// newAttachmentId is a fresh attachment's ID: 16 random bytes in hex. Never
+// base64url: one in 64 of those began with "-", which `hotbed board download
+// ID` then read as a flag.
+function newAttachmentId(): string {
+	const arr = new Uint8Array(16);
 	crypto.getRandomValues(arr);
-	let bin = "";
-	for (let i = 0; i < arr.length; i++) bin += String.fromCharCode(arr[i]);
-	return btoa(bin).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+	return Array.from(arr, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 function normalizeLeaseSeconds(seconds: number): number {
@@ -853,7 +854,7 @@ export class BoardStore {
 		}
 		const cleanName = (name.trim().replace(/[\p{Cc}/\\]/gu, "") || "file").slice(0, 255);
 		const cleanType = (contentType.trim() || "application/octet-stream").slice(0, 255);
-		const id = randomBase64Url(16);
+		const id = newAttachmentId();
 		return this.tx(() => {
 			this.sql.exec(
 				`INSERT INTO board_attachments (id, name, content_type, size, uploader, created_at)
