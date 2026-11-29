@@ -111,7 +111,7 @@ func TestFreshenBudgetFailureBackoffAndSetupChangeClear(t *testing.T) {
 	b := newFreshenBudget(nil, nil)
 
 	// Failure 1 on warm project: suppresses exact recipe AND enforces 15m backoff even on new commits.
-	b.recordFailure(now, "cladefs", runtime.KindVM, "bad-r1", "setup-1", 0, "cladefs-vm-bad1", "f-1", "base cladefs-vm-bad1 failed: oom", false, true, false, 2*time.Minute)
+	b.recordFailure(now, "cladefs", runtime.KindVM, "bad-r1", "setup-1", 0, "cladefs-vm-bad1", "f-1", "base cladefs-vm-bad1 failed: oom", false, true, 2*time.Minute)
 
 	// Same recipe after 1h -> STILL suppressed (exact failed recipe never loops).
 	dSame := b.decide(now.Add(time.Hour), "cladefs", runtime.KindVM, "bad-r1", "setup-1", 0, "cladefs-vm-good", true, false, false, false)
@@ -132,7 +132,7 @@ func TestFreshenBudgetFailureBackoffAndSetupChangeClear(t *testing.T) {
 	}
 
 	// Exponential backoff on cold project (no warm base): starts at 2m -> 4m -> 8m.
-	b.recordFailure(now, "coldproj", runtime.KindCladefs, "cold-r1", "cs1", 0, "coldproj-fuse-1", "f-c1", "base coldproj-fuse-1 failed: oom", false, false, false, 3*time.Minute)
+	b.recordFailure(now, "coldproj", runtime.KindCladefs, "cold-r1", "cs1", 0, "coldproj-fuse-1", "f-c1", "base coldproj-fuse-1 failed: oom", false, false, 3*time.Minute)
 	dCold1 := b.decide(now.Add(time.Minute), "coldproj", runtime.KindCladefs, "cold-r1", "cs1", 0, "", false, true, false, false)
 	if dCold1.action != freshenActionSkip || dCold1.err == nil || !api.FromConnect(dCold1.err).Retryable {
 		t.Fatalf("cold non-step failure at +1m = %+v, want retryable error during 2m backoff", dCold1)
@@ -144,15 +144,15 @@ func TestFreshenBudgetFailureBackoffAndSetupChangeClear(t *testing.T) {
 	}
 
 	// Cold deterministic step failure fails fast without waiting on retry window.
-	b.recordFailure(now, "stepfail", runtime.KindCladefs, "sf-r1", "sfs1", 0, "stepfail-fuse-1", "f-s1", "base stepfail-fuse-1 failed at step build", true, false, false, time.Minute)
+	b.recordFailure(now, "stepfail", runtime.KindCladefs, "sf-r1", "sfs1", 0, "stepfail-fuse-1", "f-s1", "base stepfail-fuse-1 failed at step build", true, false, time.Minute)
 	dStep := b.decide(now.Add(10*time.Hour), "stepfail", runtime.KindCladefs, "sf-r1", "sfs1", 0, "", false, true, false, false)
 	if dStep.action != freshenActionSkip || dStep.err == nil || api.CodeOf(dStep.err) != api.CodeWorkspaceFailed {
 		t.Fatalf("cold step failure = %+v, want WORKSPACE_FAILED fast-fail", dStep)
 	}
 
-	// Shutdown cancellation charges active time (duty cycle) WITHOUT incrementing failure streak.
+	// An interruption (shutdown, a stop) charges active time (duty cycle) WITHOUT incrementing failure streak.
 	tShut := now.Add(20 * time.Hour)
-	b.recordFailure(tShut, "shutproj", runtime.KindVM, "shut-r1", "sh1", 0, "shut-1", "f-sh1", "context canceled", false, true, true, 5*time.Minute)
+	b.recordInterrupted(tShut, "shutproj", runtime.KindVM, 5*time.Minute)
 	// Required build on shut-r1 is NOT suppressed after shutdown.
 	dShutReq := b.decide(tShut.Add(time.Second), "shutproj", runtime.KindVM, "shut-r1", "sh1", 0, "shut-prev", true, true, false, false)
 	if dShutReq.action != freshenActionRunForeground {
@@ -190,7 +190,7 @@ func TestFreshenBudgetPersistsAcrossWorkerRestart(t *testing.T) {
 
 	e1 := open()
 	e1.freshenBudget.recordSuccess(now, "cladefs", runtime.KindVM, 10*time.Minute)
-	e1.freshenBudget.recordFailure(now, "hotbed", runtime.KindVM, "bad-rec", "sh1", 0, "hotbed-vm-bad", "f-bad", "base hotbed-vm-bad failed: boom", false, true, false, time.Minute)
+	e1.freshenBudget.recordFailure(now, "hotbed", runtime.KindVM, "bad-rec", "sh1", 0, "hotbed-vm-bad", "f-bad", "base hotbed-vm-bad failed: boom", false, true, time.Minute)
 	if err := e1.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -209,11 +209,13 @@ func TestFreshenBudgetPersistsAcrossWorkerRestart(t *testing.T) {
 	}
 }
 
-func TestVMBackendFreshenCapFallbackAndDedupe(t *testing.T) {
-	ctx := context.Background()
+// stubbedVMBackend is a VMBackend on a fake cladefs API whose VMs never
+// boot, holding base image cell imageCell for spec, which it returns: for
+// tests that run its freshens with stubs.
+func stubbedVMBackend(t *testing.T, apiClient *fakeRetireCladefsClient, imageCell uint64) (*VMBackend, baseimage.Spec) {
+	t.Helper()
 	tmp := t.TempDir()
-	apiClient := &fakeRetireCladefsClient{nextCell: 1000, nextVersion: 10}
-	cstore, err := cladefs.NewStore(ctx, cladefs.Config{CellRoot: filepath.Join(tmp, "cells")}, apiClient, nil, nil)
+	cstore, err := cladefs.NewStore(t.Context(), cladefs.Config{CellRoot: filepath.Join(tmp, "cells")}, apiClient, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -231,8 +233,13 @@ func TestVMBackendFreshenCapFallbackAndDedupe(t *testing.T) {
 	b.activeBuilds = map[string]struct{}{}
 	b.store.Store(cstore)
 	spec := baseimage.Spec{Image: "debian:trixie-slim", Arch: "amd64"}.Normalized()
-	baseKey := b.baseKey(spec)
-	b.baseImages[baseKey] = cladefs.CellRef{Tenant: 0, Cell: 900, Version: 1}
+	b.baseImages[b.baseKey(spec)] = cladefs.CellRef{Tenant: 0, Cell: imageCell, Version: 1}
+	return b, spec
+}
+
+func TestVMBackendFreshenCapFallbackAndDedupe(t *testing.T) {
+	ctx := context.Background()
+	b, spec := stubbedVMBackend(t, &fakeRetireCladefsClient{nextCell: 1000, nextVersion: 10}, 900)
 
 	now := time.Unix(1795600000, 0)
 	budget := newFreshenBudget(nil, nil)

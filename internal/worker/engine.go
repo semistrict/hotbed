@@ -468,6 +468,9 @@ type command struct {
 	stopping bool
 	stopWhy  string
 	stopBy   *byHand
+	// timedOut is set as its hard time limit stops it: a stop that is its
+	// own doing, as a failure is, unlike others (interrupted).
+	timedOut bool
 	// failure is the kind of failure its unit's end showed ("oom", "vm"),
 	// which its output cannot: set as it ends, it wins over what the output
 	// suggests.
@@ -522,6 +525,17 @@ func (e *Engine) newCommand(rec *pb.CommandRecord) *command {
 }
 
 func (c *command) cmd() *pb.Command { return c.rec.Command }
+
+// interrupted says whether c, ended, was stopped before it finished through
+// no fault of its own: by hand, by the node (idle on much memory, queued too
+// long, its base superseded), by its caller going away, or by the worker
+// restarting. One stopped by its hard time limit ran too long, which it
+// would again; one that ended failed (its exit, a signal, OOM, its VM
+// ending) failed. A base's freshen interrupted is no failure of the base's
+// steps: the next run builds it again (issue 49). Call with e.mu held.
+func (c *command) interrupted() bool {
+	return c.cmd().State == cancelled && !c.timedOut
+}
 func (c *command) unitName() string { return "hotbed-" + c.cmd().Id }
 
 // runtimeTarget returns the WorkspaceRuntime target ID for c: its temporary

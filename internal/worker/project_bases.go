@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/semistrict/hotbed/internal/api"
 	"github.com/semistrict/hotbed/internal/cladefs"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"google.golang.org/protobuf/proto"
@@ -438,8 +439,11 @@ type baseBuildError struct {
 	cmdID      string
 	summary    string
 	stepFailed bool
-	active     time.Duration
-	err        error
+	// interrupted is a freshen stopped before it finished through no fault
+	// of its own: no failure, which the next run tries again (issue 49).
+	interrupted bool
+	active      time.Duration
+	err         error
 }
 
 func (e *baseBuildError) Error() string { return e.err.Error() }
@@ -560,13 +564,21 @@ func (h *heldBases) ensure(ctx context.Context, r baseRequest) (ensureBaseResult
 		if !errors.As(err, &be) {
 			be = &baseBuildError{summary: fmt.Sprintf("base %s failed: %v", r.baseID, err), err: err}
 		}
-		shutdown := ctx.Err() != nil
-		opts.Budget.recordFailure(now(), name, r.runtime, r.recipe, setupHash,
-			p.GetScratchEpoch(), r.baseID, be.cmdID, be.summary, be.stepFailed, fallback != nil, shutdown, be.active)
-		if fallback != nil && !opts.Background && !shutdown {
+		gone := ctx.Err() != nil
+		if gone || be.interrupted {
+			opts.Budget.recordInterrupted(now(), name, r.runtime, be.active)
+		} else {
+			opts.Budget.recordFailure(now(), name, r.runtime, r.recipe, setupHash,
+				p.GetScratchEpoch(), r.baseID, be.cmdID, be.summary, be.stepFailed, fallback != nil, be.active)
+		}
+		if fallback != nil && !opts.Background && !gone {
 			slog.Warn("project base freshen failed; falling back to the warm base",
 				"project", name, "runtime", r.runtime, "failedBase", r.baseID, "fallbackBase", fallback.BaseID, "err", be.err)
 			return handOut(fallback, freshenFallbackNote(fallback.BaseID, be.summary), false)
+		}
+		if be.interrupted && !gone {
+			return ensureBaseResult{}, (&api.Error{Code: api.CodeWorkspaceFailed, Message: be.summary, Retryable: true}).
+				WithSuggestion("run again: the next run freshens the base again")
 		}
 		return ensureBaseResult{}, be.err
 	}

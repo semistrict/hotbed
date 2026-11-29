@@ -54,7 +54,9 @@ runs lack what the change adds.
   incremental state has gone bad; `hotbed project hosts PROJECT HOST...` limits which nodes keep
   its bases.
 - If a step breaks a later base, new workspaces still get the last good base, with a warning
-  (`reason`) that names the failed step. Fix the step and the next run retries.
+  (`reason`) that names the failed step. Fix the step and the next run retries. A base build
+  stopped part way (by hand, by the node, its run gone) is no failed step: the base is left stale
+  and unbuilt, and the next run builds it again.
 - Steps run chrooted as the build user with passwordless `sudo` to root: a step installs OS
   packages with `sudo apt-get install -y PKG`, and they are in every base after it. Commands and
   shells have the same `sudo`.

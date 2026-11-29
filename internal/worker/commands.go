@@ -1808,6 +1808,7 @@ func (e *Engine) limit(ctx context.Context) {
 			continue
 		}
 		if hard := cmd.Limits.GetHardLimitSeconds(); hard > 0 && now-cmd.GetStartedAt() >= hard*1000 {
+			c.timedOut = true
 			stop = append(stop, c)
 			continue
 		}

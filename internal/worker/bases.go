@@ -183,8 +183,33 @@ func (e *Engine) baseForWithOpts(ctx context.Context, p *pb.HostedProject, allow
 	return b, "", false, err
 }
 
-// baseFailure says why a broken base broke.
+// baseInterruptedLocked settles b, whose freshen was stopped before it
+// finished through no fault of its own (why, as its command's reason says):
+// it is not failed but stale, unbuilt, so nothing holds it against the
+// project's steps and the next run freshens again (issue 49). Its steps are
+// kept, the one it was stopped in not ok, to show how far it got. Call with
+// e.mu held.
+func (e *Engine) baseInterruptedLocked(b *pb.Base, why string) {
+	b.State = stale
+	b.BuiltAt = nil
+	b.CurrentStep, b.CurrentStepIndex, b.CurrentStepStartedAt = "", 0, 0
+	b.FailureReason = fmt.Sprintf("stopped before it finished (%s); the next run freshens it again", cmp.Or(why, "cancelled"))
+	why = baseFailure(b)
+	e.saveBase(b, change{what: "stale", detail: why, feed: feed(feedBase, why, ref("command", b.Command))})
+}
+
+// unbuilt says whether b's freshen ended without building it: failed, or
+// stopped part way (stale with no build time). Workspaces waiting on it
+// must give up on it (baseFailed).
+func unbuilt(b *pb.Base) bool {
+	return b.State == broken || b.State == stale && b.GetBuiltAt() == 0
+}
+
+// baseFailure says why an unbuilt base was not built.
 func baseFailure(b *pb.Base) string {
+	if b.State == stale {
+		return fmt.Sprintf("base %s was not built: %s (its log is command %s)", b.Id, b.FailureReason, b.Command)
+	}
 	if s := failedStep(b); s != "" {
 		return fmt.Sprintf("base %s failed at step %s (its log is command %s)", b.Id, s, b.Command)
 	}
@@ -554,6 +579,14 @@ func (e *Engine) freshened(ctx context.Context, c *command, ok bool, seconds flo
 			setupHash = projectSetupHash(proj)
 		}
 	}
+	if !ok && (e.closing || c.interrupted()) {
+		activeDur := time.Duration((b.PrepSeconds + activeRunSecs) * float64(time.Second))
+		e.freshenBudget.recordInterrupted(e.now(), b.Project, hotbedruntime.KindCladefs, activeDur)
+		e.baseInterruptedLocked(b, c.cmd().Reason)
+		e.baseFailed(b, baseFailure(b))
+		e.mu.Unlock()
+		return
+	}
 	if !ok {
 		now := e.nowMs()
 		b.State = broken
@@ -566,11 +599,10 @@ func (e *Engine) freshened(ctx context.Context, c *command, ok bool, seconds flo
 		b.FailureReason = cmp.Or(c.cmd().Reason, why)
 		stepFailed := failedStep(b) != ""
 		activeDur := time.Duration((b.PrepSeconds + activeRunSecs) * float64(time.Second))
-		shutdown := e.closing || (c.cmd().State == cancelled && c.cmd().Reason == "interrupted by worker restart")
 		e.freshenBudget.recordFailure(
 			e.now(), b.Project, hotbedruntime.KindCladefs, b.Recipe, setupHash,
 			b.ScratchEpoch, b.Id, c.cmd().Id, why,
-			stepFailed, hasWarmLocal, shutdown, activeDur,
+			stepFailed, hasWarmLocal, activeDur,
 		)
 		e.saveBase(b, change{what: "failed", detail: why, feed: feed(feedFail, why, ref("command", c.cmd().Id))})
 		e.baseFailed(b, why)
@@ -659,7 +691,7 @@ func (e *Engine) freshened(ctx context.Context, c *command, ok bool, seconds flo
 		e.freshenBudget.recordFailure(
 			e.now(), b.Project, hotbedruntime.KindCladefs, b.Recipe, setupHash,
 			b.ScratchEpoch, b.Id, c.cmd().Id, why,
-			false, hasWarmLocal, e.closing, activeDur,
+			false, hasWarmLocal, activeDur,
 		)
 		e.saveBase(b, change{what: "failed", detail: why, feed: feed(feedFail, why, nil)})
 		e.baseFailed(b, why)

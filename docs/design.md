@@ -241,7 +241,10 @@ A workspace is *preparing* while its base freshens; commands run in it wait for 
 `hotbed run` (a detached run that syncs nothing is queued in it instead). A freshen that fails does not stop work. The
 waiting workspaces fork the newest warm base instead, with a reason naming the step that failed.
 The same recipe is not tried again until a commit or a step changes. A workspace *fails* only
-when there is no warm base to fall back to. Because each generation
+when there is no warm base to fall back to. A freshen stopped part way through no fault of its
+own (by hand, by the node, its caller gone, the worker restarting) has not failed: its base is
+left stale and unbuilt, nothing is held against its steps, and the next run freshens again. One
+stopped by its hard time limit has failed. Because each generation
 starts from the previous one, a freshen is a pull and an incremental build. Only
 `hotbed project rebuild NAME` makes the next generation start empty, for when incremental state has
 gone bad. An older base is deleted once no workspace uses it.

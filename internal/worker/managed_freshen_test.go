@@ -367,8 +367,10 @@ func TestReconcileLoadedEndsInterruptedCladefsBasesAndWorkspaces(t *testing.T) {
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.bases[b.Id].State != broken {
-		t.Fatalf("interrupted cladefs base state = %v, want FAILED", e.bases[b.Id].State)
+	// Stopped part way by the restart, it is unbuilt, not failed (issue 49).
+	if got := e.bases[b.Id]; got.State != stale || got.GetBuiltAt() != 0 ||
+		got.FailureReason != "stopped before it finished (interrupted by worker restart); the next run freshens it again" {
+		t.Fatalf("interrupted cladefs base = (%v, built at %d, %q), want stale and unbuilt, stopped by the restart", got.State, got.GetBuiltAt(), got.FailureReason)
 	}
 	if e.commands[b.Command].cmd().State != cancelled {
 		t.Fatalf("interrupted cladefs freshen command state = %v, want CANCELLED", e.commands[b.Command].cmd().State)

@@ -91,10 +91,13 @@ type managedFreshenResult struct {
 	ActiveRunSeconds float64
 	Started          bool
 	StepFailed       bool
-	GitSeconds       float64
-	FinalizeSeconds  float64
-	State            pb.CommandState
-	Reason           string
+	// Interrupted is a freshen stopped before it finished through no fault
+	// of its own (command.interrupted): no step failed, whatever it was in.
+	Interrupted     bool
+	GitSeconds      float64
+	FinalizeSeconds float64
+	State           pb.CommandState
+	Reason          string
 }
 
 type managedFreshenRunner func(ctx context.Context, spec managedFreshenSpec) (*managedFreshenHandle, error)
@@ -407,6 +410,7 @@ func (h *managedFreshenHandle) collectResult() managedFreshenResult {
 	cmd := c.cmd()
 	res.State = cmd.State
 	res.Reason = cmd.Reason
+	res.Interrupted = c.interrupted()
 	res.PeakMemory = c.rec.PeakHeldBytes
 	startedAt := cmd.QueuedAt
 	if cmd.StartedAt != nil {
@@ -429,7 +433,7 @@ func (h *managedFreshenHandle) collectResult() managedFreshenResult {
 		for _, s := range res.Steps {
 			if s.Ok {
 				res.Baked = append(res.Baked, s.Name)
-			} else if s.Ran {
+			} else if s.Ran && !res.Interrupted {
 				res.StepFailed = true
 			}
 		}
@@ -504,6 +508,10 @@ func (h *managedFreshenHandle) Finish(ok bool, res managedFreshenResult, cell cl
 		b.Steps = res.Steps
 	}
 	b.Baked = res.Baked
+	if !ok && res.Interrupted {
+		h.e.baseInterruptedLocked(b, cmp.Or(res.Reason, failDetail))
+		return
+	}
 	if !ok {
 		b.State = broken
 		b.BuiltAt = &now

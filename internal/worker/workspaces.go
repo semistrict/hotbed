@@ -106,7 +106,7 @@ func (e *Engine) CreateWorkspace(ctx context.Context, req *pb.CreateWorkspaceReq
 	if b, ok := e.bases[base.Id]; ok {
 		state = b.State
 	}
-	if b, ok := e.bases[base.Id]; ok && state == broken {
+	if b, ok := e.bases[base.Id]; ok && unbuilt(b) {
 		e.baseFailed(b, baseFailure(b))
 	}
 	e.mu.Unlock()
@@ -238,8 +238,8 @@ func (e *Engine) forkPrepared(ctx context.Context, base string) {
 	}
 }
 
-// baseFailed deals with the workspaces that waited for base b, which failed
-// to freshen: they fork the project's newest warm base instead, with a note
+// baseFailed deals with the workspaces that waited for base b, which was not
+// built (unbuilt: it failed to freshen, or was stopped part way): they fork the project's newest warm base instead, with a note
 // saying why it is not up to date, or fail when there is none. One broken
 // step does not stop agents from working. Call with e.mu held.
 func (e *Engine) baseFailed(b *pb.Base, why string) {
@@ -499,10 +499,10 @@ func (e *Engine) ReleaseWorkspace(ctx context.Context, id string) (retErr error)
 				}
 			} else if w.ws().State == preparing && !w.forking {
 				if b, ok := e.bases[w.ws().BaseId]; ok {
-					switch b.State {
-					case warm:
+					switch {
+					case b.State == warm:
 						refork = true
-					case broken:
+					case unbuilt(b):
 						e.baseFailed(b, baseFailure(b))
 					}
 				}
@@ -656,12 +656,9 @@ func (e *Engine) reconcileLoaded() {
 			continue
 		}
 		// Managed VM / cladefs-FUSE base builds finalize inside an in-memory
-		// EnsureProjectBase goroutine that does not survive a worker restart.
-		now := e.nowMs()
-		b.State = broken
-		b.BuiltAt = &now
-		why := fmt.Sprintf("base %s build interrupted by worker restart", b.Id)
-		e.saveBase(b, change{what: "failed", detail: why})
+		// EnsureProjectBase goroutine that does not survive a worker restart:
+		// stopped part way, which is no failure of the base's.
+		e.baseInterruptedLocked(b, "interrupted by worker restart")
 		if b.Command != "" {
 			if c, ok := e.commands[b.Command]; ok && api.Live(c.cmd().State) {
 				e.end(c, cancelled, nil, "interrupted by worker restart")

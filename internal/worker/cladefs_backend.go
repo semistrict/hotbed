@@ -687,7 +687,8 @@ func (c *cladefsCore) buildProjectBase(
 		cell.discard(ctx)
 		handle.Finish(false, freshenRes, cladefs.CellRef{}, detail)
 		summary := managedFreshenFailureSummary(baseID, handle.CommandID(), freshenRes, detail)
-		return fail(handle.CommandID(), summary, stepFailed, activeDuration(), err)
+		return builtBase{}, &baseBuildError{cmdID: handle.CommandID(), summary: summary, stepFailed: stepFailed,
+			interrupted: freshenRes.Interrupted, active: activeDuration(), err: err}
 	}
 	switch {
 	case waitErr != nil:

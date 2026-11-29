@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -444,7 +445,7 @@ func (b *freshenBudget) recordFailure(
 	project, rt, recipe, setupHash string,
 	scratchEpoch int64,
 	baseID, cmdID, reason string,
-	stepFailed, hasWarmBase, shutdown bool,
+	stepFailed, hasWarmBase bool,
 	activeDur time.Duration,
 ) {
 	if b == nil {
@@ -453,34 +454,45 @@ func (b *freshenBudget) recordFailure(
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	ps := b.projectLocked(rt, project)
-	if activeDur > 0 || !shutdown {
-		b.chargeActiveLocked(now, ps, activeDur)
-	}
-	if !shutdown {
-		ps.FailureStreak++
-		ps.FailedRecipe = recipe
-		ps.FailedSetupHash = setupHash
-		ps.FailedScratchEpoch = scratchEpoch
-		ps.FailedBaseID = baseID
-		ps.FailedCommandID = cmdID
-		ps.FailedReason = reason
-		ps.FailedStep = stepFailed
-		if b.policy.FailureCooldown > 0 {
-			baseBackoff := b.policy.FailureCooldown
-			if !hasWarmBase && baseBackoff > defaultFreshenColdFailureCooldown {
-				baseBackoff = defaultFreshenColdFailureCooldown
-			}
-			shift := min(ps.FailureStreak-1, 6)
-			backoff := baseBackoff << shift
-			if backoff > b.policy.MaxCooldown {
-				backoff = b.policy.MaxCooldown
-			}
-			retryAt := now.Add(backoff).UnixMilli()
-			if retryAt > ps.RetryAfterMs {
-				ps.RetryAfterMs = retryAt
-			}
+	b.chargeActiveLocked(now, ps, activeDur)
+	ps.FailureStreak++
+	ps.FailedRecipe = recipe
+	ps.FailedSetupHash = setupHash
+	ps.FailedScratchEpoch = scratchEpoch
+	ps.FailedBaseID = baseID
+	ps.FailedCommandID = cmdID
+	ps.FailedReason = reason
+	ps.FailedStep = stepFailed
+	if b.policy.FailureCooldown > 0 {
+		baseBackoff := b.policy.FailureCooldown
+		if !hasWarmBase && baseBackoff > defaultFreshenColdFailureCooldown {
+			baseBackoff = defaultFreshenColdFailureCooldown
+		}
+		shift := min(ps.FailureStreak-1, 6)
+		backoff := baseBackoff << shift
+		if backoff > b.policy.MaxCooldown {
+			backoff = b.policy.MaxCooldown
+		}
+		retryAt := now.Add(backoff).UnixMilli()
+		if retryAt > ps.RetryAfterMs {
+			ps.RetryAfterMs = retryAt
 		}
 	}
+	b.saveLocked()
+}
+
+// recordInterrupted records a freshen stopped before it finished through no
+// fault of its own (the worker shutting down, its caller gone, a stop by
+// hand or by the node): the time it ran counts against the duty cycle, but
+// it is no failure, so nothing is suppressed or backed off and the next run
+// freshens again (issue 49).
+func (b *freshenBudget) recordInterrupted(now time.Time, project, rt string, activeDur time.Duration) {
+	if b == nil || activeDur <= 0 {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.chargeActiveLocked(now, b.projectLocked(rt, project), activeDur)
 	b.saveLocked()
 }
 
@@ -578,6 +590,10 @@ type ensureBaseOpts struct {
 }
 
 func managedFreshenFailureSummary(baseID, cmdID string, res managedFreshenResult, detail string) string {
+	if res.Interrupted {
+		return fmt.Sprintf("base %s was not built: stopped before it finished (%s); the next run freshens it again (its log is command %s)",
+			baseID, cmp.Or(res.Reason, detail, "cancelled"), cmdID)
+	}
 	for _, s := range res.Steps {
 		if s.Ran && !s.Ok {
 			if cmdID != "" {
