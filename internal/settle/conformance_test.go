@@ -1,6 +1,7 @@
 package settle
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -68,9 +69,22 @@ func (w *wantLine) UnmarshalJSON(data []byte) error {
 }
 
 type conformanceCase struct {
-	Name  string     `json:"name"`
-	Input text       `json:"input"`
-	Want  []wantLine `json:"want"`
+	Name        string     `json:"name"`
+	Input       text       `json:"input"`
+	InputBase64 string     `json:"inputBase64"`
+	Want        []wantLine `json:"want"`
+}
+
+func (c conformanceCase) inputBytes(t *testing.T) []byte {
+	t.Helper()
+	if c.InputBase64 != "" {
+		b, err := base64.StdEncoding.DecodeString(c.InputBase64)
+		if err != nil {
+			t.Fatalf("decode inputBase64: %v", err)
+		}
+		return b
+	}
+	return []byte(c.Input)
 }
 
 func (c conformanceCase) want() []string {
@@ -103,7 +117,7 @@ func TestConformance(t *testing.T) {
 	}
 	for _, tc := range fixture.Cases {
 		t.Run(tc.Name, func(t *testing.T) {
-			in, want := []byte(tc.Input), tc.want()
+			in, want := tc.inputBytes(t), tc.want()
 			if got := Lines(in); !slices.Equal(got, want) {
 				t.Fatalf("Lines(%s) = %s, want %s", abbreviate("%q", string(in)), abbreviate("%q", got), abbreviate("%q", want))
 			}

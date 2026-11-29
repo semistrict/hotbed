@@ -11,7 +11,7 @@ import {
 	type CommandProfile,
 } from "../src/gen/hotbed/v1/hotbed_pb.ts";
 import { frameLabel, queryProfile } from "../src/profile-query.ts";
-import { Screen } from "../src/settle.ts";
+import { GoUtf8Decoder, Screen } from "../src/settle.ts";
 import gitopsFixture from "../../testdata/conformance/gitops.json";
 import profileQueryFixture from "../../testdata/conformance/profile_query.json";
 import settleFixture from "../../testdata/conformance/settle.json";
@@ -24,9 +24,20 @@ describe("settle conformance, as internal/settle", () => {
 	type WantLine = Text | { line: Text; times: number };
 	interface SettleCase {
 		name: string;
-		input: Text;
+		input?: Text;
+		inputBase64?: string;
 		want: WantLine[];
 	}
+
+	const inputBytes = (c: SettleCase): Uint8Array => {
+		if (c.inputBase64) {
+			const bin = atob(c.inputBase64);
+			const out = new Uint8Array(bin.length);
+			for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+			return out;
+		}
+		return new TextEncoder().encode(text(c.input ?? ""));
+	};
 
 	const text = (t: Text): string =>
 		typeof t === "string"
@@ -45,8 +56,8 @@ describe("settle conformance, as internal/settle", () => {
 	function settle(...parts: Uint8Array[]): string[] {
 		const out: string[] = [];
 		const screen = new Screen((line) => out.push(line));
-		const decoder = new TextDecoder("utf-8");
-		for (const p of parts) screen.write(decoder.decode(p, { stream: true }));
+		const decoder = new GoUtf8Decoder();
+		for (const p of parts) screen.write(decoder.decode(p));
 		screen.flush();
 		return out;
 	}
@@ -61,7 +72,7 @@ describe("settle conformance, as internal/settle", () => {
 	});
 
 	it.each(cases)("$name", (c) => {
-		const bytes = new TextEncoder().encode(text(c.input));
+		const bytes = inputBytes(c);
 		const want = wantLines(c.want);
 		expect(settle(bytes)).toEqual(want);
 		if (bytes.length >= SPLIT_WRITE_LIMIT) return;

@@ -108,6 +108,21 @@
       "name": "a status line drawn with save and restore leaves the log lines",
       "input": "one\ntwo\n\u001b7\u001b[50;1H\u001b[Kbuilding 3/9\u001b8three\n\u001b[s\u001b[50;1H\u001b[K\u001b[u",
       "want": ["one", "two", "three"]
+    },
+    {
+      "name": "truncated multi-byte UTF-8 before ASCII emits one U+FFFD per invalid byte (board 14484)",
+      "inputBase64": "4pxBCg==",
+      "want": ["\ufffd\ufffdA"]
+    },
+    {
+      "name": "overlong, surrogate, and out-of-range UTF-8 emit one U+FFFD per invalid byte",
+      "inputBase64": "wK8g7aCAIPSQgIAK",
+      "want": ["\ufffd\ufffd \ufffd\ufffd\ufffd \ufffd\ufffd\ufffd\ufffd"]
+    },
+    {
+      "name": "valid and invalid UTF-8 survive carriage-return redraw across splits",
+      "inputBase64": "4pyTIOKcQQ1YCg==",
+      "want": ["X \ufffd\ufffdA"]
     }
   ]
 }

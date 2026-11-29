@@ -388,6 +388,130 @@ function chunksNeedSettle(chunks: TimedOutputChunk[]): boolean {
 }
 
 /**
+ * Streaming UTF-8 decoder matching Go's utf8.FullRune + utf8.DecodeRune
+ * (board 14484): emits one U+FFFD per invalid byte rather than WHATWG
+ * TextDecoder's one U+FFFD per maximal subpart, so stored controller output
+ * settles identically to live worker output on binary/truncated UTF-8.
+ */
+export class GoUtf8Decoder {
+	private partial: Uint8Array | null = null;
+
+	decode(input: Uint8Array): string {
+		let buf = input;
+		if (this.partial && this.partial.length > 0) {
+			const combined = new Uint8Array(this.partial.length + input.length);
+			combined.set(this.partial, 0);
+			combined.set(input, this.partial.length);
+			buf = combined;
+			this.partial = null;
+		}
+		let out = "";
+		let i = 0;
+		const len = buf.length;
+		while (i < len) {
+			const b0 = buf[i]!;
+			if (b0 < 0x80) {
+				out += String.fromCharCode(b0);
+				i++;
+				continue;
+			}
+			if (b0 < 0xc2 || b0 > 0xf4) {
+				out += "\ufffd";
+				i++;
+				continue;
+			}
+			if (b0 <= 0xdf) {
+				if (len - i < 2) {
+					this.partial = buf.slice(i);
+					break;
+				}
+				const b1 = buf[i + 1]!;
+				if ((b1 & 0xc0) !== 0x80) {
+					out += "\ufffd";
+					i++;
+					continue;
+				}
+				out += String.fromCharCode(((b0 & 0x1f) << 6) | (b1 & 0x3f));
+				i += 2;
+				continue;
+			}
+			if (b0 <= 0xef) {
+				if (len - i < 2) {
+					this.partial = buf.slice(i);
+					break;
+				}
+				const b1 = buf[i + 1]!;
+				const lo = b0 === 0xe0 ? 0xa0 : 0x80;
+				const hi = b0 === 0xed ? 0x9f : 0xbf;
+				if (b1 < lo || b1 > hi) {
+					out += "\ufffd";
+					i++;
+					continue;
+				}
+				if (len - i < 3) {
+					this.partial = buf.slice(i);
+					break;
+				}
+				const b2 = buf[i + 2]!;
+				if ((b2 & 0xc0) !== 0x80) {
+					out += "\ufffd";
+					i++;
+					continue;
+				}
+				out += String.fromCharCode(((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f));
+				i += 3;
+				continue;
+			}
+			// 4-byte sequence (0xF0..0xF4)
+			if (len - i < 2) {
+				this.partial = buf.slice(i);
+				break;
+			}
+			const b1 = buf[i + 1]!;
+			const lo = b0 === 0xf0 ? 0x90 : 0x80;
+			const hi = b0 === 0xf4 ? 0x8f : 0xbf;
+			if (b1 < lo || b1 > hi) {
+				out += "\ufffd";
+				i++;
+				continue;
+			}
+			if (len - i < 3) {
+				this.partial = buf.slice(i);
+				break;
+			}
+			const b2 = buf[i + 2]!;
+			if ((b2 & 0xc0) !== 0x80) {
+				out += "\ufffd";
+				i++;
+				continue;
+			}
+			if (len - i < 4) {
+				this.partial = buf.slice(i);
+				break;
+			}
+			const b3 = buf[i + 3]!;
+			if ((b3 & 0xc0) !== 0x80) {
+				out += "\ufffd";
+				i++;
+				continue;
+			}
+			const cp = ((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f);
+			out += String.fromCodePoint(cp);
+			i += 4;
+		}
+		return out;
+	}
+
+	/** Emits one U+FFFD per trailing incomplete byte and clears the buffer. */
+	flush(): string {
+		if (!this.partial || this.partial.length === 0) return "";
+		const n = this.partial.length;
+		this.partial = null;
+		return "\ufffd".repeat(n);
+	}
+}
+
+/**
  * The settled lines of ordered output chunks, each with the receive time of
  * the chunk that last wrote it, keeping at most the last `tail` lines and
  * `maxBytes` bytes of them.
@@ -404,7 +528,7 @@ export function extractLogLines(
 ): ExtractedLogLines {
 	const rawLines: string[] = [];
 	const rawTimestamps: number[] = [];
-	const decoder = new TextDecoder("utf-8");
+	const decoder = new GoUtf8Decoder();
 	if (chunksNeedSettle(chunks)) {
 		const screen = new Screen((line, ts) => {
 			rawLines.push(line);
@@ -413,7 +537,7 @@ export function extractLogLines(
 		// Streaming throughout: a rune split across chunks joins up, and one
 		// left incomplete at the end is dropped, as Go's Screen drops it.
 		for (const c of chunks) {
-			screen.write(decoder.decode(c.data, { stream: true }), c.receivedAt);
+			screen.write(decoder.decode(c.data), c.receivedAt);
 		}
 		screen.flush();
 	} else {
@@ -438,9 +562,9 @@ export function extractLogLines(
 			}
 		};
 		for (const c of chunks) {
-			feedPlain(decoder.decode(c.data, { stream: true }), c.receivedAt);
+			feedPlain(decoder.decode(c.data), c.receivedAt);
 		}
-		const tailText = decoder.decode();
+		const tailText = decoder.flush();
 		if (tailText) feedPlain(tailText, 0);
 		if (cur.length > 0) {
 			rawLines.push(cur);
