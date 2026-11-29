@@ -476,14 +476,24 @@ func TestABaseBuildWhoseVMDidNotOutliveTheRestartIsInterrupted(t *testing.T) {
 	delete(r.fl.running, "hotbed-vm-"+buildVMID(baseID))
 	r.fl.mu.Unlock()
 	r.start()
+	// The base as it went stale, from the worker's events: the collector
+	// may delete the record of a stale base nothing uses as soon as it is.
+	var b *pb.Base
 	eventuallyTrue(t, "base "+baseID+" interrupted", func() bool {
+		evs, err := r.eng.Events(0, 10000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, ev := range evs {
+			if c := ev.GetBase(); c.GetWhat() == "stale" && c.GetBase().GetId() == baseID {
+				b = c.GetBase()
+			}
+		}
 		r.eng.mu.Lock()
 		defer r.eng.mu.Unlock()
-		b := r.eng.bases[baseID]
-		return b.State == stale && len(r.eng.baseBuilds) == 0
+		return b != nil && len(r.eng.baseBuilds) == 0
 	})
 	r.eng.mu.Lock()
-	b := proto.Clone(r.eng.bases[baseID]).(*pb.Base)
 	state := r.eng.commands[b.Command].cmd().State
 	r.eng.mu.Unlock()
 	if b.GetBuiltAt() != 0 || !strings.Contains(b.FailureReason, "did not outlive the worker's restart") || state != cancelled {
