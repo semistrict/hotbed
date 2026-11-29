@@ -24,8 +24,8 @@ type Paths struct {
 	// Worker is the worker's state directory (hotbed serve's).
 	Worker string
 	// Machined holds machined: its binaries (bin/<release>/), its API
-	// socket, its state (its machines' vsock sockets and its cladefs
-	// daemon's disk) and its log.
+	// socket, its state (its machines' vsock sockets), its cladefs daemon
+	// (Cladefs) and its log.
 	Machined string
 	// Socket is machined's API socket: Machined, and Cladefsd.
 	Socket string
@@ -79,6 +79,11 @@ func (p Paths) cladefsMasterKey() string { return filepath.Join(p.cladefsSecrets
 func (p Paths) cladefsDisk() string      { return filepath.Join(p.Cladefs, "disk") }
 func (p Paths) cladefsEphemeral() string { return filepath.Join(p.Cladefs, "ephemeral") }
 func (p Paths) cladefsTenants() string   { return filepath.Join(p.Cladefs, "tenants") }
+
+// ownBucket is where a machined started without --cladefs-config, as an
+// older daemon started it, keeps its cladefs daemon's disk and bucket of
+// its own (machined's Config::default_cladefs: <state>/cladefs).
+func (p Paths) ownBucket() string { return filepath.Join(p.State, "cladefs") }
 
 // Configured reports whether p holds a worker's state: hotbed worker init
 // made it.

@@ -2,6 +2,8 @@ package macworker
 
 import (
 	"context"
+	"errors"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -177,7 +179,10 @@ func TestSupervisorHandoffPreservesMachinedAndWorker(t *testing.T) {
 	// 1. Daemon #1 exits for an upgrade handoff: machined and worker stay alive.
 	first := handOff(t, p, machined, hotbed)
 
-	// 2. Daemon #2 starts on the same release and adopts both PIDs untouched.
+	// 2. Daemon #2 starts on the same release and adopts both PIDs untouched,
+	// removing what an older daemon's machined left of its own bucket: the
+	// machined it adopts is on the cluster's.
+	makeOwnBucket(t, p)
 	seen2 := make(states, 64)
 	sup2 := &Supervisor{
 		Paths: p, Release: Release{Tag: "cladefs-v1"}, Exe: hotbed, Machined: machined,
@@ -193,6 +198,9 @@ func TestSupervisorHandoffPreservesMachinedAndWorker(t *testing.T) {
 	if second.MachinedPID != first.MachinedPID || second.WorkerPID != first.WorkerPID {
 		t.Fatalf("daemon 2 did not adopt running processes: got (%d, %d), want (%d, %d)",
 			second.MachinedPID, second.WorkerPID, first.MachinedPID, first.WorkerPID)
+	}
+	if ownBucketThere(t, p) {
+		t.Fatalf("%s outlived daemon 2's adopting a machined on the cluster's bucket", p.ownBucket())
 	}
 	cancel2()
 	<-done2
@@ -470,6 +478,7 @@ func TestSupervisorStartsMachinedOnTheSecretsGivenLast(t *testing.T) {
 func TestSupervisorMovesAnOlderDaemonsMachinedOntoTheClustersBucket(t *testing.T) {
 	p, machined, hotbed := handoffFixture(t)
 	oldMachined := startLegacyMachined(t, p, machined)
+	makeOwnBucket(t, p)
 	oldWorker := startProcess(t, hotbed, filepath.Join(p.Base, "worker.pid"), "serve", p.Worker)
 
 	var idle atomic.Bool
@@ -493,15 +502,20 @@ func TestSupervisorMovesAnOlderDaemonsMachinedOntoTheClustersBucket(t *testing.T
 	if !alive(oldMachined) {
 		t.Fatal("the older daemon's machined was stopped while its VMs ran")
 	}
+	if !ownBucketThere(t, p) {
+		t.Fatal("the older daemon's machined's bucket of its own was removed while it ran on it")
+	}
 	idle.Store(true)
-	moved := seen.await(t, func(st State) bool { return running(st) && st.MachinedPID != oldMachined }, "moved onto the cluster's bucket")
+	seen.await(t, func(st State) bool { return running(st) && st.MachinedPID != oldMachined }, "moved onto the cluster's bucket")
 	if alive(oldMachined) || alive(oldWorker) {
 		t.Fatalf("the older daemon's machined (%d) or worker (%d) survived the move", oldMachined, oldWorker)
 	}
 	if args := readFile(t, p.Socket+".args"); !strings.Contains(args, "--cladefs-config "+p.cladefsConfig()) {
 		t.Fatalf("the new machined runs without the cluster's bucket: %q", args)
 	}
-	_ = moved
+	if ownBucketThere(t, p) {
+		t.Fatalf("%s outlived its machined's move onto the cluster's bucket", p.ownBucket())
+	}
 }
 
 // An older daemon's machined whose worker is gone serves no worker (a new
@@ -510,6 +524,7 @@ func TestSupervisorMovesAnOlderDaemonsMachinedOntoTheClustersBucket(t *testing.T
 func TestSupervisorRestartsAnOlderDaemonsMachinedWithNoWorker(t *testing.T) {
 	p, machined, hotbed := handoffFixture(t)
 	oldMachined := startLegacyMachined(t, p, machined)
+	makeOwnBucket(t, p)
 
 	seen := make(states, 64)
 	sup := &Supervisor{
@@ -529,6 +544,9 @@ func TestSupervisorRestartsAnOlderDaemonsMachinedWithNoWorker(t *testing.T) {
 	}
 	if args := readFile(t, p.Socket+".args"); !strings.Contains(args, "--cladefs-config "+p.cladefsConfig()) {
 		t.Fatalf("the new machined runs without the cluster's bucket: %q", args)
+	}
+	if ownBucketThere(t, p) {
+		t.Fatalf("%s outlived its machined's move onto the cluster's bucket", p.ownBucket())
 	}
 }
 
@@ -585,6 +603,30 @@ func joinAgain(t *testing.T, p Paths, url string) {
 	if err := statedir.Rewrite(p.Worker, cfg); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// makeOwnBucket makes in p what a machined an older daemon started keeps
+// its cells in: a bucket of its own and its disk (Paths.ownBucket).
+func makeOwnBucket(t *testing.T, p Paths) {
+	t.Helper()
+	for _, d := range []string{"bucket/v1", "disk/parts"} {
+		dir := filepath.Join(p.ownBucket(), d)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "a331800001"), []byte("cell"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func ownBucketThere(t *testing.T, p Paths) bool {
+	t.Helper()
+	_, err := os.Lstat(p.ownBucket())
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		t.Fatal(err)
+	}
+	return err == nil
 }
 
 func readFile(t *testing.T, path string) string {

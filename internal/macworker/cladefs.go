@@ -97,6 +97,26 @@ func (s *Supervisor) prepareCladefs(ctx context.Context) (cladefsDaemon, error) 
 	return d, nil
 }
 
+// removeOwnBucket removes the bucket of its own, and its disk, a machined an
+// older daemon started kept its cells in (Paths.ownBucket), once machined
+// serves on the cluster's: nothing reads it then. The worker forgot every
+// cell in it as its daemon left it (internal/worker/cladefs_store.go), and
+// none of them is in the cluster's bucket to collect. It is a Mac's
+// hundreds of GiB, removed once; one that fails is tried again as machined
+// next starts.
+func (s *Supervisor) removeOwnBucket() {
+	dir := s.Paths.ownBucket()
+	if _, err := os.Lstat(dir); errors.Is(err, fs.ErrNotExist) {
+		return
+	}
+	start := time.Now()
+	if err := os.RemoveAll(dir); err != nil {
+		s.Log.Warn("macworker: remove the cladefs bucket of its own an older daemon's machined kept its cells in", "dir", dir, "err", err)
+		return
+	}
+	s.Log.Info("macworker: removed the cladefs bucket of its own an older daemon's machined kept its cells in", "dir", dir, "took", time.Since(start))
+}
+
 // unanswered reports whether err says the controller could not be asked, or
 // failed answering, rather than what it answered.
 func unanswered(err error) bool {

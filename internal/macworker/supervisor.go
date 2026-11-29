@@ -222,6 +222,9 @@ func (s *Supervisor) Run(ctx context.Context) {
 				}
 				mach, release, machAdopted = m, rel, false
 			}
+			if mach.bucket != "" {
+				s.removeOwnBucket()
+			}
 			fallthrough
 		case work == nil:
 			if machAdopted {
