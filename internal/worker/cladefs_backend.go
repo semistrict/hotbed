@@ -93,9 +93,12 @@ type cladefsBackend interface {
 	CaptureWorkspaceBase(ctx context.Context, wsID, project string, meta *projectBase) (*projectBase, *pb.CladefsCell, error)
 	// DeleteWorkspace deletes the cell wsID ran on, once nothing runs on it.
 	DeleteWorkspace(ctx context.Context, wsID string) error
-	// CellOwnBytes is the disk cell holds of its own: the extents its branch
-	// wrote, not those it shares with the base it was forked from.
-	CellOwnBytes(ctx context.Context, cell *pb.CladefsCell) (int64, error)
+	// CellDiskBytes is the disk cell takes of the node's: what cladefsd
+	// charges it against its disk allowance (what it took, reserve for what
+	// its writes may still add, and writes admitted but not landed), the
+	// figure a write past the allowance is refused by; from a daemon that
+	// predates reporting that, the extents its branch wrote of its own.
+	CellDiskBytes(ctx context.Context, cell *pb.CladefsCell) (int64, error)
 	// GovernedDisk is the disk its daemon's governor allows the cells, summed
 	// over the disks that take writes.
 	GovernedDisk(ctx context.Context) (governedDisk, error)
@@ -254,7 +257,7 @@ func (c *cladefsCore) tenantID() uint64 {
 	return c.peer.settings().tenant
 }
 
-func (c *cladefsCore) CellOwnBytes(ctx context.Context, cell *pb.CladefsCell) (int64, error) {
+func (c *cladefsCore) CellDiskBytes(ctx context.Context, cell *pb.CladefsCell) (int64, error) {
 	st := c.currentStore()
 	if st == nil {
 		return 0, errors.New("no cladefsd connection")
@@ -263,14 +266,25 @@ func (c *cladefsCore) CellOwnBytes(ctx context.Context, cell *pb.CladefsCell) (i
 	if err != nil {
 		return 0, err
 	}
-	return int64(res.GetOwn()), nil
+	return cellDiskBytes(res), nil
+}
+
+// cellDiskBytes is what res says cladefsd charges its cell against its disk
+// allowance (StatCellResponse.disk_charged_bytes, cladefs 78575ddaf on), or
+// the extents it holds of its own from a daemon older than that, which
+// reports no charge: a cell holding anything is charged something.
+func cellDiskBytes(res *cladefsdv1.StatCellResponse) int64 {
+	if charged := res.GetDiskChargedBytes(); charged > 0 {
+		return int64(charged)
+	}
+	return int64(res.GetOwn())
 }
 
 // governedDisk is the disk cladefsd's governor allows its cells (allowance:
 // the disks' free space and what the daemon holds, less their headroom) and
 // what they commit of it: what their files take, and reserve for what their
-// own work may still add, three times what they hold unframed or in open
-// extents. A write past the allowance is refused, ENOSPC to the VM's guest,
+// own work may still add (a multiple of what they hold unframed or in open
+// extents). A write past the allowance is refused, ENOSPC to the VM's guest,
 // however much the disk has free.
 type governedDisk struct {
 	allowance, committed int64

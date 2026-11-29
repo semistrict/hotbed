@@ -1219,9 +1219,9 @@ func (e *Engine) setSpaceLocked(sp storage.Space, bases, forks int64) {
 // all of them at once: MeasureDisk runs in the engine's loop.
 const cellMeasureWait = 5 * time.Second
 
-// measureCells asks cladefsd what each workspace's cell holds of its own,
-// by workspace ID; one it cannot measure is left out, and the first failure
-// logged, with how many failed.
+// measureCells asks cladefsd what each workspace's cell takes of the disk
+// (CellDiskBytes), by workspace ID; one it cannot measure is left out, and
+// the first failure logged, with how many failed.
 func (e *Engine) measureCells(ctx context.Context, cells map[string]*pb.CladefsCell) map[string]int64 {
 	b := e.cladefs()
 	if b == nil || len(cells) == 0 {
@@ -1233,7 +1233,7 @@ func (e *Engine) measureCells(ctx context.Context, cells map[string]*pb.CladefsC
 	var failed int
 	var first error
 	for id, cell := range cells {
-		own, err := b.CellOwnBytes(cctx, cell)
+		own, err := b.CellDiskBytes(cctx, cell)
 		if err != nil {
 			failed++
 			first = cmp.Or(first, fmt.Errorf("workspace %s's cell %d/%d: %w", id, cell.GetTenant(), cell.GetCell(), err))
