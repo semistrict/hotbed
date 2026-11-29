@@ -3,6 +3,7 @@ import { clone, create, toBinary } from "@bufbuild/protobuf";
 import {
 	BaseState,
 	ClusterService,
+	CladefsSecretsSchema,
 	CommandDiagnosticsSchema,
 	CommandState,
 	DaemonLogLevel,
@@ -104,12 +105,11 @@ const DEFAULT_FRESHEN_LIMIT = 30;
 const SHARED_BASE_RETIRE_GRACE_MS = 15 * 60_000;
 
 // Whether a heartbeat says which shared-bucket bases its worker holds: one
-// whose cladefs backend is up (it offers vm or cladefs), shares the R2 bucket
-// (macOS/darwin uses local-only machined), and is on the controller's build
-// (an older one may not know held_bases). Others keep the holds they last
-// reported.
+// whose cladefs backend is up (it offers vm or cladefs) and is on the
+// controller's build (an older one may not know held_bases, and an older
+// Mac's machined kept its cells in a bucket of its own). Others keep the
+// holds they last reported.
 export function reportsHeldBases(req: HeartbeatRequest, wantBuild: number): boolean {
-	if (req.resources?.os === "darwin") return false;
 	if (!(req.resources?.runtimes ?? []).some((r) => r === "vm" || r === "cladefs")) return false;
 	return wantBuild === 0 || parseBuildNumber(req.resources?.version ?? "") >= wantBuild;
 }
@@ -629,12 +629,7 @@ export function createClusterService(
 			const sample = ctrl.store.fleet.beat(caller.nodeId, req, nowMs);
 			await ctrl.workers.recordSample(caller.nodeId, caller.hostname, sample);
 			const holdsBases = reportsHeldBases(req, ctrl.follows(req.resources));
-			if (req.resources?.os === "darwin") {
-				// macOS workers run machined with strictly local cells; purge any
-				// local-only bases recorded by older builds so no other worker tries
-				// to fork them from R2.
-				ctrl.store.cladefs.purgeNodeSharedBases(caller.nodeId);
-			} else if (holdsBases) {
+			if (holdsBases) {
 				const recorded = ctrl.store.cladefs.recordHeldBases(
 					caller.nodeId,
 					req.resources?.arch ?? "",
@@ -1431,6 +1426,33 @@ export function createClusterService(
 				ctrl.now(),
 			);
 			return create(PushDaemonLogsResponseSchema, { ackedSeq: BigInt(ackedSeq) });
+		},
+
+		getCladefsSecrets(req, ctx) {
+			const caller = getCaller(ctx.values);
+			// A worker's own token alone: not a join token (a cloud node's first
+			// boot takes them with TakeCloudBootSecrets), nor a person's.
+			if (caller.authMethod !== "worker-token") {
+				throw hotbedError(
+					ErrorCode.NotAuthorized,
+					"the cladefs secrets are a worker's: only a joined worker's token may read them",
+				);
+			}
+			checkClusterId(caller.hostname, req.clusterId);
+			if (!ctrl.store.fleet.has(caller.nodeId)) {
+				throw hotbedError(ErrorCode.NotJoined, `${caller.hostname} has not joined this cluster`);
+			}
+			const env = ctrl.store.cloud.secret("cladefsd-env")?.value ?? "";
+			const masterKey = ctrl.store.cloud.secret("cladefs-master-key")?.value ?? "";
+			if (!env || !masterKey) {
+				throw hotbedError(
+					ErrorCode.NotInitialized,
+					"this cluster has no cladefs secrets for its nodes' cladefs daemons",
+				).withSuggestion(
+					"hotbed cloud set-secret cladefsd-env --file ENV and hotbed cloud set-secret cladefs-master-key --file KEY",
+				);
+			}
+			return create(CladefsSecretsSchema, { cladefsdEnv: env, masterKey });
 		},
 
 		async listCommandSamples(req) {

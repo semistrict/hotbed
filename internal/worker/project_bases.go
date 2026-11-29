@@ -307,6 +307,15 @@ func (h *heldBases) forget(project string, ref cladefs.CellRef) {
 	slog.Warn("forgot project base whose cell is gone", "project", project, "tenant", ref.Tenant, "cell", ref.Cell)
 }
 
+// forgetAll drops every base held and every retired cell not yet reported:
+// cells of a bucket the node's daemon no longer keeps its cells in. Their
+// cache files go with the cache directory (cladefsCore.forgetStore).
+func (h *heldBases) forgetAll() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.bases, h.fresh, h.retired = nil, nil, nil
+}
+
 func (h *heldBases) saveLocked(project string, b *projectBase) {
 	if h.dir == "" {
 		return

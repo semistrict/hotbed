@@ -2,23 +2,73 @@ package macworker
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	"connectrpc.com/connect/v2"
+	"connectrpc.com/connect/v2/connecthttp"
+
+	"github.com/semistrict/hotbed/internal/api"
+	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
+	"github.com/semistrict/hotbed/internal/gen/hotbed/v1/hotbedv1connect"
 	"github.com/semistrict/hotbed/internal/statedir"
 )
 
-// fakeMachined serves its --socket (an empty file) until SIGTERM.
+// fakeMachined serves its --socket (an empty file) until SIGTERM, having
+// written its arguments to <socket>.args and its environment to
+// <socket>.env.
 const fakeMachined = `#!/bin/sh
+args="$*"
 while [ $# -gt 0 ]; do case $1 in --socket) sock=$2; shift;; esac; shift; done
+printf '%s\n' "$args" > "$sock.args"
+env > "$sock.env"
 trap 'rm -f "$sock"; exit 0' TERM
 : > "$sock"
 while :; do sleep 0.05; done
 `
+
+// testCladefsEnv is the cladefsd-env the fake controller gives.
+const testCladefsEnv = "CLADEFSD_BUCKET=s3://cells/v1\nCLADEFSD_TOKEN=7\n# the bucket's credentials\nAWS_ACCESS_KEY_ID=\"AKID\"\nAWS_SECRET_ACCESS_KEY=secret\n"
+
+// fakeCluster is a controller giving its workers the cladefs secrets, to
+// the worker token "tok" alone, or refusing them all with refuse.
+type fakeCluster struct {
+	hotbedv1connect.UnimplementedClusterServiceHandler
+	refuse *api.Error
+	asked  atomic.Int32
+}
+
+func (f *fakeCluster) GetCladefsSecrets(ctx context.Context, req *pb.GetCladefsSecretsRequest) (*pb.CladefsSecrets, error) {
+	f.asked.Add(1)
+	if f.refuse != nil {
+		return nil, api.ToConnect(f.refuse)
+	}
+	if info, ok := connect.CallInfoForServerContext(ctx); !ok || info.RequestHeader().Get("Authorization") != "Bearer tok" || req.GetClusterId() != "c" {
+		return nil, api.ToConnect(api.Errorf(api.CodeNotAuthorized, "not the worker's token, or cluster"))
+	}
+	return &pb.CladefsSecrets{CladefsdEnv: testCladefsEnv, MasterKey: "0123abcd\n"}, nil
+}
+
+// serveCluster serves f as the controller, at the URL it returns.
+func serveCluster(t *testing.T, f *fakeCluster) string {
+	t.Helper()
+	srv := connect.NewServer()
+	hotbedv1connect.RegisterClusterServiceHandler(srv, f)
+	mux := http.NewServeMux()
+	connecthttp.Mount(mux, srv)
+	ts := httptest.NewServer(mux)
+	t.Cleanup(ts.Close)
+	return ts.URL
+}
 
 // fakeHotbed is hotbed serve: it runs until SIGTERM.
 const fakeHotbed = `#!/bin/sh
@@ -68,12 +118,7 @@ func TestSupervisorRunsMachinedAndTheWorker(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := statedir.Prepare(p.Worker); err != nil {
-		t.Fatal(err)
-	}
-	if err := statedir.Commit(p.Worker, statedir.Config{Worker: &statedir.WorkerConfig{ClusterID: "c", VM: p.VMConfig()}}); err != nil {
-		t.Fatal(err)
-	}
+	joinWorker(t, p, serveCluster(t, &fakeCluster{}))
 
 	seen := make(states, 64)
 	sup := &Supervisor{
@@ -255,13 +300,21 @@ func handoffFixture(t *testing.T) (p Paths, machined, hotbed string) {
 			t.Fatal(err)
 		}
 	}
+	joinWorker(t, p, serveCluster(t, &fakeCluster{}))
+	return p, machined, hotbed
+}
+
+// joinWorker makes p's worker state, as hotbed worker init does, joined to
+// the controller at url.
+func joinWorker(t *testing.T, p Paths, url string) {
+	t.Helper()
 	if err := statedir.Prepare(p.Worker); err != nil {
 		t.Fatal(err)
 	}
-	if err := statedir.Commit(p.Worker, statedir.Config{Worker: &statedir.WorkerConfig{ClusterID: "c", VM: p.VMConfig()}}); err != nil {
+	w := &statedir.WorkerConfig{ClusterID: "c", Controller: url, Token: "tok", NodeID: "n1", Host: "mac", VM: p.VMConfig("")}
+	if err := statedir.Commit(p.Worker, statedir.Config{Worker: w}); err != nil {
 		t.Fatal(err)
 	}
-	return p, machined, hotbed
 }
 
 // handOff runs a daemon on machined release cladefs-v1 until machined and
@@ -295,4 +348,250 @@ func handOff(t *testing.T, p Paths, machined, hotbed string) State {
 		t.Fatalf("ReadState after handoff = %+v, want running", got)
 	}
 	return first
+}
+
+// machined runs on the cluster's cladefs bucket: the daemon asks the
+// controller for the cladefs secrets as the worker, keeps them for its owner
+// alone, starts machined on the configuration they make, the bucket's
+// credentials in its environment, and tells the worker the bucket.
+func TestSupervisorStartsMachinedOnTheClustersBucket(t *testing.T) {
+	p, machined, hotbed := handoffFixture(t)
+	seen := make(states, 64)
+	sup := &Supervisor{
+		Paths: p, Exe: hotbed, Machined: machined, Poll: 20 * time.Millisecond,
+		MachinedStop: 5 * time.Second, WorkerStop: 5 * time.Second,
+		OnState: func(st State) { seen <- st },
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { sup.Run(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+	seen.await(t, running, "running")
+
+	args := readFile(t, p.Socket+".args")
+	if want := "--socket " + p.Socket + " --images " + p.Images + " --state " + p.State + " --cladefs-config " + p.cladefsConfig() + "\n"; args != want {
+		t.Fatalf("machined's arguments = %q, want %q", args, want)
+	}
+	env := readFile(t, p.Socket+".env")
+	for _, kv := range []string{"CLADEFSD_BUCKET=s3://cells/v1\n", "CLADEFSD_TOKEN=7\n", "AWS_ACCESS_KEY_ID=AKID\n", "AWS_SECRET_ACCESS_KEY=secret\n"} {
+		if !strings.Contains(env, kv) {
+			t.Fatalf("machined's environment lacks %q:\n%s", kv, env)
+		}
+	}
+	for path, want := range map[string]string{p.cladefsEnv(): testCladefsEnv, p.cladefsMasterKey(): "0123abcd\n"} {
+		if got := readFile(t, path); got != want {
+			t.Fatalf("%s = %q, want %q", path, got, want)
+		}
+		if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("%s's mode = %v (%v), want 0600", path, info.Mode(), err)
+		}
+	}
+	vars, err := parseEnvFile(testCladefsEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	size := diskSize(t, p.cladefsDisk())
+	wantTOML, err := cladefsTOML(p, vars, size)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := readFile(t, p.cladefsConfig()); got != wantTOML {
+		t.Fatalf("cladefsd.toml =\n%s\nwant\n%s", got, wantTOML)
+	}
+	cfg, err := statedir.Load(p.Worker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Worker.VM.MachinedBucket; got != "s3://cells/v1" {
+		t.Fatalf("the worker's vm.machinedBucket = %q, want s3://cells/v1", got)
+	}
+}
+
+// A controller that has no cladefs secrets leaves machined unstarted, the
+// worker in error saying why: never on a bucket of its own.
+func TestSupervisorStartsNoMachinedWithoutTheCladefsSecrets(t *testing.T) {
+	p, machined, hotbed := handoffFixture(t)
+	f := &fakeCluster{refuse: api.Errorf(api.CodeNotInitialized, "this cluster has no cladefs secrets for its nodes' cladefs daemons")}
+	joinAgain(t, p, serveCluster(t, f))
+	seen := make(states, 64)
+	sup := &Supervisor{
+		Paths: p, Exe: hotbed, Machined: machined, Poll: 20 * time.Millisecond,
+		MachinedStop: 5 * time.Second, WorkerStop: 5 * time.Second,
+		OnState: func(st State) { seen <- st },
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { sup.Run(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+
+	st := seen.await(t, func(st State) bool { return st.State == "error" }, "error")
+	if want := "start machined: the cladefs secrets machined runs with: NOT_INITIALIZED: this cluster has no cladefs secrets for its nodes' cladefs daemons"; st.Detail != want {
+		t.Fatalf("detail = %q, want %q", st.Detail, want)
+	}
+	if _, err := os.Stat(p.Socket + ".args"); err == nil {
+		t.Fatal("machined started without the cladefs secrets")
+	}
+}
+
+// A controller out of reach leaves machined to start on the secrets it gave
+// last; one never reached before starts none.
+func TestSupervisorStartsMachinedOnTheSecretsGivenLast(t *testing.T) {
+	p, machined, hotbed := handoffFixture(t)
+	first := handOff(t, p, machined, hotbed)
+	_ = syscall.Kill(first.WorkerPID, syscall.SIGKILL)
+	_ = syscall.Kill(first.MachinedPID, syscall.SIGKILL)
+	gone := httptest.NewServer(http.NotFoundHandler())
+	gone.Close()
+	joinAgain(t, p, gone.URL)
+
+	seen := make(states, 64)
+	sup := &Supervisor{
+		Paths: p, Release: Release{Tag: "cladefs-v1"}, Exe: hotbed, Machined: machined, Poll: 20 * time.Millisecond,
+		MachinedStop: 5 * time.Second, WorkerStop: 5 * time.Second,
+		OnState: func(st State) { seen <- st },
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { sup.Run(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+	st := seen.await(t, func(st State) bool { return running(st) && st.MachinedPID != first.MachinedPID }, "running on the secrets given last")
+	t.Cleanup(func() {
+		_ = syscall.Kill(st.WorkerPID, syscall.SIGKILL)
+		_ = syscall.Kill(st.MachinedPID, syscall.SIGKILL)
+	})
+	if env := readFile(t, p.Socket+".env"); !strings.Contains(env, "AWS_ACCESS_KEY_ID=AKID\n") {
+		t.Fatalf("machined's environment lacks the bucket's credentials given last:\n%s", env)
+	}
+}
+
+// A machined an older daemon started keeps its cells in a bucket of its own:
+// the daemon adopting it moves it onto the cluster's once its VMs end, as it
+// would a machined of an older release.
+func TestSupervisorMovesAnOlderDaemonsMachinedOntoTheClustersBucket(t *testing.T) {
+	p, machined, hotbed := handoffFixture(t)
+	oldMachined := startLegacyMachined(t, p, machined)
+	oldWorker := startProcess(t, hotbed, filepath.Join(p.Base, "worker.pid"), "serve", p.Worker)
+
+	var idle atomic.Bool
+	seen := make(states, 64)
+	sup := &Supervisor{
+		Paths: p, Release: Release{Tag: "cladefs-v1"}, Exe: hotbed, Machined: machined,
+		Poll: 20 * time.Millisecond, MachinedStop: 5 * time.Second, WorkerStop: 5 * time.Second,
+		MachinedIdle: func(context.Context) (bool, error) { return idle.Load(), nil },
+		OnState:      func(st State) { seen <- st },
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { sup.Run(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+
+	adopted := seen.await(t, running, "adopted")
+	if adopted.MachinedPID != oldMachined || adopted.WorkerPID != oldWorker {
+		t.Fatalf("adopted (%d, %d), want the running (%d, %d)", adopted.MachinedPID, adopted.WorkerPID, oldMachined, oldWorker)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if !alive(oldMachined) {
+		t.Fatal("the older daemon's machined was stopped while its VMs ran")
+	}
+	idle.Store(true)
+	moved := seen.await(t, func(st State) bool { return running(st) && st.MachinedPID != oldMachined }, "moved onto the cluster's bucket")
+	if alive(oldMachined) || alive(oldWorker) {
+		t.Fatalf("the older daemon's machined (%d) or worker (%d) survived the move", oldMachined, oldWorker)
+	}
+	if args := readFile(t, p.Socket+".args"); !strings.Contains(args, "--cladefs-config "+p.cladefsConfig()) {
+		t.Fatalf("the new machined runs without the cluster's bucket: %q", args)
+	}
+	_ = moved
+}
+
+// An older daemon's machined whose worker is gone serves no worker (a new
+// worker refuses a machined off the cluster's bucket), so it starts again on
+// the cluster's at once, its VMs or not.
+func TestSupervisorRestartsAnOlderDaemonsMachinedWithNoWorker(t *testing.T) {
+	p, machined, hotbed := handoffFixture(t)
+	oldMachined := startLegacyMachined(t, p, machined)
+
+	seen := make(states, 64)
+	sup := &Supervisor{
+		Paths: p, Release: Release{Tag: "cladefs-v1"}, Exe: hotbed, Machined: machined,
+		Poll: 20 * time.Millisecond, MachinedStop: 5 * time.Second, WorkerStop: 5 * time.Second,
+		MachinedIdle: func(context.Context) (bool, error) { return false, nil },
+		OnState:      func(st State) { seen <- st },
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { sup.Run(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+
+	seen.await(t, func(st State) bool { return running(st) && st.MachinedPID != oldMachined }, "running on a new machined")
+	if alive(oldMachined) {
+		t.Fatalf("the older daemon's machined %d still runs", oldMachined)
+	}
+	if args := readFile(t, p.Socket+".args"); !strings.Contains(args, "--cladefs-config "+p.cladefsConfig()) {
+		t.Fatalf("the new machined runs without the cluster's bucket: %q", args)
+	}
+}
+
+// startLegacyMachined starts machined as a daemon before the cluster's
+// cladefs bucket did, with no --cladefs-config, on release cladefs-v1, and
+// waits for it to serve; it returns its pid.
+func startLegacyMachined(t *testing.T, p Paths, machined string) int {
+	t.Helper()
+	for _, d := range []string{p.Machined, p.Images} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pid := startProcess(t, machined, filepath.Join(p.Machined, "machined.pid"), "--socket", p.Socket, "--images", p.Images, "--state", p.State)
+	if err := os.WriteFile(filepath.Join(p.Machined, "machined.release"), []byte("cladefs-v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if _, err := os.Stat(p.Socket); err == nil {
+			return pid
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the legacy machined never served")
+		}
+	}
+}
+
+// startProcess starts bin with args in a process group of its own, its pid
+// in pidFile, as a daemon that is gone left it; it is killed as the test ends.
+func startProcess(t *testing.T, bin, pidFile string, args ...string) int {
+	t.Helper()
+	cmd := exec.Command(bin, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pid := cmd.Process.Pid
+	go func() { _ = cmd.Wait() }()
+	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+	if err := os.WriteFile(pidFile, []byte(strconv.Itoa(pid)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return pid
+}
+
+// joinAgain points p's worker at the controller at url.
+func joinAgain(t *testing.T, p Paths, url string) {
+	t.Helper()
+	cfg, err := statedir.Load(p.Worker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Worker.Controller = url
+	if err := statedir.Rewrite(p.Worker, cfg); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func readFile(t *testing.T, path string) string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
 }

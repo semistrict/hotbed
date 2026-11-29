@@ -60,7 +60,6 @@ const (
 	// that turns out to hold more is charged what it held; one that outlasts
 	// its run's wait is detached, and charged as a long one from then on.
 	quickReservation int64 = 512 << 20
-	minFreeDisk            = 0.05 // keep this share of the disk free before admitting
 	// maxQueueWait caps how long anything may stay queued before it is cancelled.
 	maxQueueWait = 15 * time.Minute
 	orphanAfter  = 30 * time.Second
@@ -678,6 +677,10 @@ func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 }
 
 func (e *Engine) load() error {
+	moved, err := e.cladefsStoreMoved()
+	if err != nil {
+		return fmt.Errorf("read the cladefs bucket recorded: %w", err)
+	}
 	if err := e.db.all("base", func() proto.Message { return &pb.Base{} }, func(m proto.Message) {
 		b := m.(*pb.Base)
 		e.bases[b.Id] = b
@@ -692,7 +695,7 @@ func (e *Engine) load() error {
 			vmMeasured: e.cfg.VM != nil && e.cfg.VM.MeasuredVM(r.Workspace.Id)}
 		if r.Workspace.Runtime == runtime.KindVM {
 			e.vmWorkspaces.Store(r.Workspace.Id, struct{}{})
-			if b := e.cladefs(); b != nil && wsHasVolume(r.Workspace.State) {
+			if b := e.cladefs(); b != nil && wsHasVolume(r.Workspace.State) && !moved {
 				b.RestoreWorkspaceCell(r.Workspace.Id, r.Workspace.GetCladefsCell(), r.GetCaptureBase())
 			}
 		}
@@ -706,6 +709,11 @@ func (e *Engine) load() error {
 		e.commands[r.Command.Id] = e.newCommand(r)
 	}); err != nil {
 		return err
+	}
+	if moved {
+		if err := e.leaveCladefsStore(); err != nil {
+			return fmt.Errorf("forget the cells of the cladefs bucket left: %w", err)
+		}
 	}
 	if raw, err := e.db.loadFreshenBudget(); err != nil {
 		slog.Warn("load persisted freshen budget", "err", err)

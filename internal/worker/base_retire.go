@@ -58,6 +58,15 @@ func (r *baseRetirer) gracePeriodLocked() time.Duration {
 	return defaultBaseRetireGrace
 }
 
+// forgetAll drops every base cell waiting to retire: cells of a bucket the
+// node's daemon no longer keeps its cells in, which deleting would delete
+// another cell there, or none.
+func (r *baseRetirer) forgetAll() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.pending = nil
+}
+
 func (r *baseRetirer) load(cacheDir string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

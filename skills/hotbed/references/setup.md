@@ -19,10 +19,12 @@ hotbed login https://CONTROLLER
 sudo hotbed worker init https://CONTROLLER --token hbj_...
 # - macOS (Apple silicon): the worker runs natively, as you, in ~/.hotbed/worker, every
 #   workspace a VM of machined's (cladefs's VMM on Hypervisor.framework), one per workspace,
-#   booted from a cell of the cladefs daemon machined embeds; free page reporting gives an
-#   idle VM's memory back to macOS. hotbed's daemon runs machined and the worker (macworker),
-#   restarting them if they end: `hotbed worker init` installs it (`hotbed daemon install`,
-#   `hotbed daemon status`).
+#   booted from a cell of the cladefs daemon machined embeds, which keeps its cells in the
+#   bucket every node's are (the cloud secrets cladefsd-env and cladefs-master-key, which the
+#   controller gives the worker), its part cache capped at 10% of the disk and keeping 5% of it
+#   free, as the worker's disk hold does; free page reporting gives an idle VM's memory back to
+#   macOS. hotbed's daemon runs machined and the worker (macworker), restarting them if they
+#   end: `hotbed worker init` installs it (`hotbed daemon install`, `hotbed daemon status`).
 hotbed worker init https://CONTROLLER --token hbj_...
 #   hotbed worker status | start | stop | destroy
 

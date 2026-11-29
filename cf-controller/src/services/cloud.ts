@@ -7,7 +7,7 @@
 import type { ServiceImpl } from "@connectrpc/connect";
 import { create } from "@bufbuild/protobuf";
 import {
-	CloudBootSecretsSchema,
+	CladefsSecretsSchema,
 	CloudNodeSchema,
 	CloudNodeState,
 	CloudOfferSchema,
@@ -741,7 +741,7 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 					`${n.hostname} is past its first boot: its secrets are given only before its worker joins`,
 				);
 			}
-			return create(CloudBootSecretsSchema, {
+			return create(CladefsSecretsSchema, {
 				cladefsdEnv: secret("cladefsd-env"),
 				masterKey: secret("cladefs-master-key"),
 			});

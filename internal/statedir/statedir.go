@@ -131,6 +131,12 @@ type VMConfig struct {
 	// KernelPath must be in; the initramfses guestd boots from are made in
 	// it.
 	MachinedImages string `json:"machinedImages,omitempty"`
+	// MachinedBucket is the bucket the cladefs daemon machined embeds keeps
+	// its cells in (its CLADEFSD_BUCKET), as hotbed's daemon configured it:
+	// the one every node's cells are in. A worker on machined refuses to run
+	// without it, as a machined started without it keeps its cells in a
+	// bucket of its own, which no other node reads and no collector sweeps.
+	MachinedBucket string `json:"machinedBucket,omitempty"`
 }
 
 func (c Config) validate() error {

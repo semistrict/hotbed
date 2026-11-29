@@ -57,6 +57,9 @@ const (
 	ClusterServicePushEventsProcedure = "/hotbed.v1.ClusterService/PushEvents"
 	// ClusterServiceHeartbeatProcedure is the procedure name of the ClusterService's Heartbeat RPC.
 	ClusterServiceHeartbeatProcedure = "/hotbed.v1.ClusterService/Heartbeat"
+	// ClusterServiceGetCladefsSecretsProcedure is the procedure name of the ClusterService's
+	// GetCladefsSecrets RPC.
+	ClusterServiceGetCladefsSecretsProcedure = "/hotbed.v1.ClusterService/GetCladefsSecrets"
 	// ClusterServiceListNodesProcedure is the procedure name of the ClusterService's ListNodes RPC.
 	ClusterServiceListNodesProcedure = "/hotbed.v1.ClusterService/ListNodes"
 	// ClusterServiceGetBuildProcedure is the procedure name of the ClusterService's GetBuild RPC.
@@ -532,6 +535,13 @@ var (
 			Procedure:  ClusterServiceHeartbeatProcedure,
 		}
 	})
+	clusterServiceGetCladefsSecretsSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("ClusterService").Methods().ByName("GetCladefsSecrets"),
+			Procedure:  ClusterServiceGetCladefsSecretsProcedure,
+		}
+	})
 	clusterServiceListNodesSpec = sync.OnceValue(func() connect.Spec {
 		return connect.Spec{
 			StreamType:       connect.StreamTypeUnary,
@@ -795,6 +805,12 @@ type ClusterServiceClient interface {
 	// Heartbeat is a worker's live usage, lossy: the latest wins. It keeps
 	// the node online, and its reply is what the worker should host.
 	Heartbeat(context.Context, *v1.HeartbeatRequest) (*v1.HeartbeatResponse, error)
+	// GetCladefsSecrets is how a joined worker whose cladefs daemon hotbed
+	// configures itself (a Mac's machined, which hotbed's daemon starts) gets
+	// the secrets every node's daemon runs with, the cloud secrets
+	// cladefsd-env and cladefs-master-key: its cells then live in the bucket
+	// every other node's do.
+	GetCladefsSecrets(context.Context, *v1.GetCladefsSecretsRequest) (*v1.CladefsSecrets, error)
 	// List the cluster's workers.
 	ListNodes(context.Context, *v1.ListNodesRequest) (*v1.ListNodesResponse, error)
 	// GetBuild is the build the controller runs, for a platform: what a node
@@ -920,6 +936,12 @@ type ClusterServiceHandler interface {
 	// Heartbeat is a worker's live usage, lossy: the latest wins. It keeps
 	// the node online, and its reply is what the worker should host.
 	Heartbeat(context.Context, *v1.HeartbeatRequest) (*v1.HeartbeatResponse, error)
+	// GetCladefsSecrets is how a joined worker whose cladefs daemon hotbed
+	// configures itself (a Mac's machined, which hotbed's daemon starts) gets
+	// the secrets every node's daemon runs with, the cloud secrets
+	// cladefsd-env and cladefs-master-key: its cells then live in the bucket
+	// every other node's do.
+	GetCladefsSecrets(context.Context, *v1.GetCladefsSecretsRequest) (*v1.CladefsSecrets, error)
 	// List the cluster's workers.
 	ListNodes(context.Context, *v1.ListNodesRequest) (*v1.ListNodesResponse, error)
 	// GetBuild is the build the controller runs, for a platform: what a node
@@ -1036,6 +1058,7 @@ func RegisterClusterServiceHandler(server *connect.Server, svc ClusterServiceHan
 		connect.Method{Spec: clusterServiceJoinSpec(), Handler: adapter.join},
 		connect.Method{Spec: clusterServicePushEventsSpec(), Handler: adapter.pushEvents},
 		connect.Method{Spec: clusterServiceHeartbeatSpec(), Handler: adapter.heartbeat},
+		connect.Method{Spec: clusterServiceGetCladefsSecretsSpec(), Handler: adapter.getCladefsSecrets},
 		connect.Method{Spec: clusterServiceListNodesSpec(), Handler: adapter.listNodes},
 		connect.Method{Spec: clusterServiceGetBuildSpec(), Handler: adapter.getBuild},
 		connect.Method{Spec: clusterServiceListReposSpec(), Handler: adapter.listRepos},
@@ -1085,6 +1108,10 @@ func (UnimplementedClusterServiceHandler) PushEvents(context.Context, *v1.PushEv
 
 func (UnimplementedClusterServiceHandler) Heartbeat(context.Context, *v1.HeartbeatRequest) (*v1.HeartbeatResponse, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.ClusterService.Heartbeat is not implemented")
+}
+
+func (UnimplementedClusterServiceHandler) GetCladefsSecrets(context.Context, *v1.GetCladefsSecretsRequest) (*v1.CladefsSecrets, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.ClusterService.GetCladefsSecrets is not implemented")
 }
 
 func (UnimplementedClusterServiceHandler) ListNodes(context.Context, *v1.ListNodesRequest) (*v1.ListNodesResponse, error) {
@@ -1242,6 +1269,14 @@ func (c *clusterServiceClient) PushEvents(ctx context.Context, req *v1.PushEvent
 func (c *clusterServiceClient) Heartbeat(ctx context.Context, req *v1.HeartbeatRequest) (*v1.HeartbeatResponse, error) {
 	var res v1.HeartbeatResponse
 	if err := c.client.CallUnary(ctx, clusterServiceHeartbeatSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *clusterServiceClient) GetCladefsSecrets(ctx context.Context, req *v1.GetCladefsSecretsRequest) (*v1.CladefsSecrets, error) {
+	var res v1.CladefsSecrets
+	if err := c.client.CallUnary(ctx, clusterServiceGetCladefsSecretsSpec(), req, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil
@@ -1543,6 +1578,18 @@ func (h clusterServiceHandler) heartbeat(ctx context.Context, _ connect.Spec, st
 		return err
 	}
 	res, err := h.svc.Heartbeat(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h clusterServiceHandler) getCladefsSecrets(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.GetCladefsSecretsRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.GetCladefsSecrets(ctx, &req)
 	if err != nil {
 		return err
 	}
@@ -7513,7 +7560,7 @@ type CloudServiceClient interface {
 	// TakeCloudBootSecrets is how a cloud node's first boot gets the cladefs
 	// secrets, with its join token, until its worker joins: they never go in
 	// the server's user data, which the provider's metadata service serves.
-	TakeCloudBootSecrets(context.Context, *v1.TakeCloudBootSecretsRequest) (*v1.CloudBootSecrets, error)
+	TakeCloudBootSecrets(context.Context, *v1.TakeCloudBootSecretsRequest) (*v1.CladefsSecrets, error)
 }
 
 // NewCloudServiceClient constructs a client for the hotbed.v1.CloudService service. Multiple
@@ -7557,7 +7604,7 @@ type CloudServiceHandler interface {
 	// TakeCloudBootSecrets is how a cloud node's first boot gets the cladefs
 	// secrets, with its join token, until its worker joins: they never go in
 	// the server's user data, which the provider's metadata service serves.
-	TakeCloudBootSecrets(context.Context, *v1.TakeCloudBootSecretsRequest) (*v1.CloudBootSecrets, error)
+	TakeCloudBootSecrets(context.Context, *v1.TakeCloudBootSecretsRequest) (*v1.CladefsSecrets, error)
 }
 
 // RegisterCloudServiceHandler registers svc as the hotbed.v1.CloudService implementation on server.
@@ -7611,7 +7658,7 @@ func (UnimplementedCloudServiceHandler) ReportCloudBoot(context.Context, *v1.Rep
 	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CloudService.ReportCloudBoot is not implemented")
 }
 
-func (UnimplementedCloudServiceHandler) TakeCloudBootSecrets(context.Context, *v1.TakeCloudBootSecretsRequest) (*v1.CloudBootSecrets, error) {
+func (UnimplementedCloudServiceHandler) TakeCloudBootSecrets(context.Context, *v1.TakeCloudBootSecretsRequest) (*v1.CladefsSecrets, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CloudService.TakeCloudBootSecrets is not implemented")
 }
 
@@ -7683,8 +7730,8 @@ func (c *cloudServiceClient) ReportCloudBoot(ctx context.Context, req *v1.Report
 	return &res, nil
 }
 
-func (c *cloudServiceClient) TakeCloudBootSecrets(ctx context.Context, req *v1.TakeCloudBootSecretsRequest) (*v1.CloudBootSecrets, error) {
-	var res v1.CloudBootSecrets
+func (c *cloudServiceClient) TakeCloudBootSecrets(ctx context.Context, req *v1.TakeCloudBootSecretsRequest) (*v1.CladefsSecrets, error) {
+	var res v1.CladefsSecrets
 	if err := c.client.CallUnary(ctx, cloudServiceTakeCloudBootSecretsSpec(), req, &res); err != nil {
 		return nil, err
 	}

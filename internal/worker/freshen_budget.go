@@ -687,9 +687,7 @@ func (e *Engine) scheduleOptionalFreshen(p *pb.HostedProject, rt string, shared 
 	}
 	var sb *pb.SharedBase
 	if shared != nil {
-		if b := e.cladefs(); b == nil || !b.IsLocalOnly() {
-			sb = clone(shared)
-		}
+		sb = clone(shared)
 	}
 	reqAt := now
 	if existing, ok := e.pendingFreshens[key]; ok {

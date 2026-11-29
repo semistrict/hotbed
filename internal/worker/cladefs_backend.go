@@ -49,9 +49,14 @@ type cladefsBackend interface {
 	labels() cladefsLabels
 	baseKeyFor(spec baseimage.Spec) string
 	tenantID() uint64
-	// IsLocalOnly reports whether this backend's cells live strictly on local
-	// disk (never uploaded to R2, e.g. machined on macOS).
-	IsLocalOnly() bool
+	// StoreBucket is the bucket its daemon keeps the cells in, when the
+	// worker is told it (a Mac's machined, which hotbed's daemon
+	// configures); "" when it is not.
+	StoreBucket() string
+	// forgetStore forgets every cell it recorded (base images, held project
+	// bases, base cells retiring) for a daemon now on another bucket, where
+	// their IDs name nothing, or another node's cells.
+	forgetStore()
 
 	EnsureProvisionedBaseImage(ctx context.Context, spec baseimage.Spec, prov baseimage.Provisioner) (cladefs.CellRef, error)
 	ensureProjectBase(ctx context.Context, p *pb.HostedProject, heads map[string]string, shared *pb.SharedBase,
@@ -59,14 +64,14 @@ type cladefsBackend interface {
 		runFreshen managedFreshenRunner, opts ensureBaseOpts) (ensureBaseResult, error)
 
 	// PrepareWorkspace forks baseRef into the cell wsID runs on. When
-	// captureBase is true on an R2-backed daemon, it opens a bucket-backed cell
-	// with captureUploadInterval so writes stay local until CaptureWorkspaceBase
+	// captureBase is true, it opens a bucket-backed cell with
+	// captureUploadInterval so writes stay local until CaptureWorkspaceBase
 	// flushes them; otherwise it opens a local-only ephemeral cell (0 R2 bytes).
 	PrepareWorkspace(ctx context.Context, wsID string, baseRef cladefs.CellRef, fencingToken uint64, captureBase bool) (*pb.CladefsCell, error)
 	// CaptureWorkspaceBase snapshots wsID's stopped/quiescent cell as the
-	// project's new warm base, holds it for future forks, and (on R2-backed
-	// daemons) drops the bucket cell and replaces wsID's backing cell with an
-	// ephemeral fork of the new version so subsequent commands stay local-only.
+	// project's new warm base, holds it for future forks, drops the bucket
+	// cell's local copy and replaces wsID's backing cell with an ephemeral
+	// fork of the new version so subsequent commands stay local-only.
 	// meta says what the base is built for and from; its Ref and BaseID are
 	// the capture's to set.
 	CaptureWorkspaceBase(ctx context.Context, wsID, project string, meta *projectBase) (*projectBase, *pb.CladefsCell, error)
@@ -210,7 +215,6 @@ func (c *cladefsCore) Runtimes() []string             { return []string{c.kind} 
 func (c *cladefsCore) RuntimesForHeartbeat() []string { return c.Runtimes() }
 func (c *cladefsCore) heldBases() *heldBases          { return &c.held }
 func (c *cladefsCore) labels() cladefsLabels          { return c.ws }
-func (c *cladefsCore) IsLocalOnly() bool              { return false }
 func (c *cladefsCore) baseKeyFor(spec baseimage.Spec) string {
 	return c.peer.baseKey(spec.Normalized())
 }
@@ -298,6 +302,24 @@ func (c *cladefsCore) loadCachedBases() {
 				c.baseImages = map[string]cladefs.CellRef{}
 			}
 			c.baseImages[strings.TrimSuffix(key, ".json")] = ref
+		}
+	}
+}
+
+// StoreBucket is "": the backend is not told its daemon's bucket.
+func (c *cladefsCore) StoreBucket() string { return "" }
+
+// forgetStore forgets every cell the backend recorded, with the cache
+// directory recording them: its daemon now keeps its cells in another bucket.
+func (c *cladefsCore) forgetStore() {
+	c.held.forgetAll()
+	c.retirer.forgetAll()
+	c.imagesMu.Lock()
+	c.baseImages = map[string]cladefs.CellRef{}
+	c.imagesMu.Unlock()
+	if dir := c.cacheDir(); dir != "" {
+		if err := os.RemoveAll(dir); err != nil {
+			slog.Error("remove the cache of cells in a bucket the daemon left", "dir", dir, "err", err)
 		}
 	}
 }
@@ -832,11 +854,7 @@ func (e *Engine) createCladefsWorkspace(ctx context.Context, req *pb.CreateWorks
 		baseSpec, prov := e.cfg.BaseSpec, e.baseProvisioner()
 		baseKey := b.baseKeyFor(baseSpec)
 		held, heldFresh := b.heldBases().get(p.Name)
-		var reqShared *pb.SharedBase
-		if !b.IsLocalOnly() {
-			reqShared = req.GetSharedBase()
-		}
-		shared := sharedProjectBase(reqShared, b.tenantID())
+		shared := sharedProjectBase(req.GetSharedBase(), b.tenantID())
 		projBase := pickAutoCaptureBase(held, shared, req.GetFresh(), heldFresh, p, baseKey)
 
 		var (
@@ -876,14 +894,7 @@ func (e *Engine) createCladefsWorkspace(ctx context.Context, req *pb.CreateWorks
 			// Never auto-capture a workspace that started from the bare OS
 			// image when the project defines setup steps.
 			if !noCapture && (!req.GetThrowaway() || req.GetCaptureBase()) && (!hasSteps || projBase != nil) {
-				if b.IsLocalOnly() {
-					const localCaptureIntervalMs = int64(30 * time.Minute / time.Millisecond)
-					captureBase = req.GetCaptureBase() || projBase == nil ||
-						(e.nowMs()-projBase.CapturedAt >= localCaptureIntervalMs) ||
-						(req.GetBaseCommitTime() > 0 && req.GetBaseCommitTime() > projBase.BaseCommitTime)
-				} else {
-					captureBase = req.GetCaptureBase()
-				}
+				captureBase = req.GetCaptureBase()
 			}
 			if err == nil {
 				cell, err = e.prepareCladefsCell(forkCtx, w, b, req.Id, fromRef, req.GetFencingToken(), captureBase)
@@ -923,7 +934,7 @@ func (e *Engine) createCladefsWorkspace(ctx context.Context, req *pb.CreateWorks
 			var baseRes ensureBaseResult
 			if err == nil {
 				baseRes, err = b.ensureProjectBase(
-					forkCtx, p, heads, reqShared, baseSpec, prov, e.sandboxEnv(),
+					forkCtx, p, heads, req.GetSharedBase(), baseSpec, prov, e.sandboxEnv(),
 					func(id string) { e.setPreparingWorkspaceBase(req.Id, id) },
 					e.startManagedFreshen,
 					ensureBaseOpts{

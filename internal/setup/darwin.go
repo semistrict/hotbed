@@ -54,7 +54,7 @@ func Setup(ctx context.Context, o Options, hc *http.Client, check worker.Check) 
 	if err != nil {
 		return Result{}, err
 	}
-	cfg.Worker.VM = p.VMConfig()
+	cfg.Worker.VM = p.VMConfig("")
 	cfg.Worker.Socket = p.WorkerSocket
 	if err := statedir.Rewrite(p.Worker, cfg); err != nil {
 		return Result{}, err

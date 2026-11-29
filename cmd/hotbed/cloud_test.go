@@ -21,6 +21,7 @@ import (
 	"github.com/semistrict/hotbed/internal/api"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/gen/hotbed/v1/hotbedv1connect"
+	"github.com/semistrict/hotbed/internal/httpx"
 	"github.com/semistrict/hotbed/internal/worker"
 )
 
@@ -241,7 +242,7 @@ func (b cloudBoot) report(step, errText, cellRoot string) error {
 	return err
 }
 
-func (b cloudBoot) takeSecrets() (*pb.CloudBootSecrets, error) {
+func (b cloudBoot) takeSecrets() (*pb.CladefsSecrets, error) {
 	conn, err := api.Dial(strings.TrimPrefix(b.c.ctrlSrv.URL, "http://"), api.DefaultPort, http.DefaultClient, api.AuthInterceptor(b.token, "wfirstboot", b.hostname))
 	if err != nil {
 		return nil, err
@@ -649,5 +650,52 @@ func TestCloudNeedsAWorkerToReachVultr(t *testing.T) {
 	c.clock.advance(api.OnlineWindow + time.Second)
 	if _, e := c.fails("cloud", "offers"); e == nil || e.Code != api.CodeProviderFailed || e.Message != "no worker is online to reach Vultr through: Vultr refuses the controller's own network (Cloudflare)" {
 		t.Fatalf("cloud offers with no worker online = %+v, want PROVIDER_FAILED", e)
+	}
+}
+
+// A joined worker gets the cladefs secrets every node's daemon runs with (a
+// Mac's daemon asks for them before starting machined): its own cluster's,
+// and once they are set; no one else gets them.
+func TestJoinedWorkerGetsTheCladefsSecrets(t *testing.T) {
+	c, _ := newCloudCluster(t)
+	ctx := t.Context()
+	addr := strings.TrimPrefix(c.ctrlSrv.URL, "http://")
+	peer := httpx.Peer{NodeID: "wmac1", Hostname: "mac"}
+	joiner, _, err := api.Controller(addr, peerClient(peer))
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined, err := joiner.Join(ctx, &pb.JoinRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mac, _, err := api.Controller(addr, http.DefaultClient, api.AuthInterceptor(joined.WorkerToken, peer.NodeID, peer.Hostname))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mac.GetCladefsSecrets(ctx, &pb.GetCladefsSecretsRequest{ClusterId: c.id}); api.CodeOf(err) != api.CodeNotInitialized ||
+		api.FromConnect(err).Message != "this cluster has no cladefs secrets for its nodes' cladefs daemons" {
+		t.Fatalf("GetCladefsSecrets before they are set = %v, want NOT_INITIALIZED", err)
+	}
+	c.setCloudSecrets()
+	got, err := mac.GetCladefsSecrets(ctx, &pb.GetCladefsSecretsRequest{ClusterId: c.id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.CladefsdEnv != strings.TrimSpace(cloudEnvSecret) || got.MasterKey != "master-key-bytes" {
+		t.Fatalf("GetCladefsSecrets = %+v, want the cloud secrets cladefsd-env and cladefs-master-key", got)
+	}
+	if _, err := mac.GetCladefsSecrets(ctx, &pb.GetCladefsSecretsRequest{ClusterId: "another"}); api.CodeOf(err) != api.CodeClusterMismatch {
+		t.Fatalf("GetCladefsSecrets for another cluster = %v, want CLUSTER_MISMATCH", err)
+	}
+	owner, _, err := api.Controller(addr, http.DefaultClient, api.AuthInterceptor(c.harness.Token(), "", ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.GetCladefsSecrets(ctx, &pb.GetCladefsSecretsRequest{ClusterId: c.id}); api.CodeOf(err) != api.CodeNotAuthorized {
+		t.Fatalf("GetCladefsSecrets as the cluster's owner = %v, want NOT_AUTHORIZED: they are a worker's", err)
+	}
+	if _, err := c.asWorker.GetCladefsSecrets(ctx, &pb.GetCladefsSecretsRequest{ClusterId: c.id}); api.CodeOf(err) != api.CodeNotAuthorized {
+		t.Fatalf("GetCladefsSecrets named a node's by its headers alone = %v, want NOT_AUTHORIZED: it takes a worker's token", err)
 	}
 }

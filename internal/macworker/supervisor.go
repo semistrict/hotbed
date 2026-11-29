@@ -81,6 +81,10 @@ type child struct {
 	done    chan struct{}
 	err     error // how it ended, once done is closed
 	log     string
+	// bucket is, for machined, the bucket its cladefs daemon keeps its cells
+	// in: "" for one an older daemon started without the cluster's, which
+	// keeps them in a bucket of its own (Config::default_cladefs).
+	bucket string
 }
 
 // maxLogBytes is how large a log grows before a start begins it anew.
@@ -225,13 +229,22 @@ func (s *Supervisor) Run(ctx context.Context) {
 					break
 				}
 			}
-			if err := s.Paths.ensureConfig(); err != nil {
+			if mach.bucket == "" {
+				// An older daemon's machined, on a bucket of its own, with no
+				// worker of its: no worker runs on it (OpenVMBackend refuses
+				// one), so it starts again on the cluster's, its machines
+				// ending, as no worker serves them.
+				s.Log.Warn("macworker: restarting machined, which an older daemon started on a cladefs bucket of its own, on the cluster's", "pid", mach.pidNum)
+				stopAll()
+				continue
+			}
+			if err := s.Paths.ensureConfig(mach.bucket); err != nil {
 				failed("configure the worker", err)
 				report("error")
 				break
 			}
 			w, err := s.start(ctx, "worker", filepath.Join(s.Paths.Logs, "worker.log"),
-				filepath.Join(s.Paths.Base, "worker.pid"), s.Exe, "serve", s.Paths.Worker)
+				filepath.Join(s.Paths.Base, "worker.pid"), s.Exe, nil, "serve", s.Paths.Worker)
 			if err != nil {
 				failed("start the worker", err)
 				report("error")
@@ -245,10 +258,10 @@ func (s *Supervisor) Run(ctx context.Context) {
 				backoff = 0
 			}
 			report("running")
-			if want := s.wantRelease(); want != "" && release != want && s.machinedUpgradeDue(ctx, &deferredSince, release, want) {
+			if why := machinedOutdated(mach, release, s.wantRelease()); why != "" && s.machinedUpgradeDue(ctx, &deferredSince, why) {
 				if s.Machined == "" {
 					if _, err := s.Release.Ensure(ctx, s.Paths, s.HTTP); err != nil {
-						s.Log.Warn("macworker: prefetch new machined release before upgrade", "want", want, "err", err)
+						s.Log.Warn("macworker: prefetch new machined release before upgrade", "want", s.Release.Tag, "err", err)
 						break
 					}
 				}
@@ -300,17 +313,23 @@ func (s *Supervisor) startMachined(ctx context.Context) (*child, string, error) 
 			return nil, "", err
 		}
 	}
+	cl, err := s.prepareCladefs(ctx)
+	if err != nil {
+		return nil, "", err
+	}
 	// machined refuses a socket that is there: one a machined left that is
 	// not running (stopStale stopped any that was).
 	if err := os.Remove(s.Paths.Socket); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, "", err
 	}
 	c, err := s.start(ctx, "machined", filepath.Join(s.Paths.Logs, "machined.log"),
-		filepath.Join(s.Paths.Machined, "machined.pid"), bin,
-		"--socket", s.Paths.Socket, "--images", s.Paths.Images, "--state", s.Paths.State)
+		filepath.Join(s.Paths.Machined, "machined.pid"), bin, cl.env,
+		"--socket", s.Paths.Socket, "--images", s.Paths.Images, "--state", s.Paths.State,
+		"--cladefs-config", cl.config)
 	if err != nil {
 		return nil, "", err
 	}
+	c.bucket = cl.bucket
 	// No deadline: machined serves only once its cladefs daemon has opened
 	// its part cache, which reads every cached part on a filesystem whose
 	// holes it can't find (APFS), minutes for a Mac's hundreds of GiB. A
@@ -348,13 +367,13 @@ func (s *Supervisor) wantRelease() string {
 	return s.Release.Tag
 }
 
-// machinedUpgradeDue says whether machined, of release, is to stop now for
-// want: once none of its VMs runs, or once it has waited MachinedMaxDefer for
+// machinedUpgradeDue says whether machined, outdated as why says, is to stop
+// now: once none of its VMs runs, or once it has waited MachinedMaxDefer for
 // them since *deferredSince, which the first wait sets.
-func (s *Supervisor) machinedUpgradeDue(ctx context.Context, deferredSince *time.Time, release, want string) bool {
+func (s *Supervisor) machinedUpgradeDue(ctx context.Context, deferredSince *time.Time, why string) bool {
 	idle, err := s.isMachinedIdle(ctx)
 	if err == nil && idle {
-		s.Log.Info("macworker: upgrading machined while no VMs run", "was", release, "want", want)
+		s.Log.Info("macworker: upgrading machined while no VMs run", "why", why)
 		return true
 	}
 	first := deferredSince.IsZero()
@@ -364,14 +383,14 @@ func (s *Supervisor) machinedUpgradeDue(ctx context.Context, deferredSince *time
 	maxDefer := cmpOr(s.MachinedMaxDefer, DefaultMachinedMaxDefer)
 	if waited := time.Since(*deferredSince); waited >= maxDefer {
 		s.Log.Warn("macworker: machined upgrade deferral cap reached; stopping its VMs to upgrade",
-			"was", release, "want", want, "deferred_for", waited, "idle_err", err)
+			"why", why, "deferred_for", waited, "idle_err", err)
 		return true
 	}
 	if first {
 		if err != nil {
-			s.Log.Warn("macworker: check machined idle before upgrade", "was", release, "want", want, "err", err)
+			s.Log.Warn("macworker: check machined idle before upgrade", "why", why, "err", err)
 		} else {
-			s.Log.Info("macworker: deferring machined upgrade while VMs run", "was", release, "want", want, "max", maxDefer)
+			s.Log.Info("macworker: deferring machined upgrade while VMs run", "why", why, "max", maxDefer)
 		}
 	}
 	return false
@@ -426,7 +445,43 @@ func (s *Supervisor) adoptMachined(watchCtx context.Context, poll time.Duration)
 		return nil, ""
 	}
 	rel := s.adoptedMachinedRelease(args)
-	return watchAdopted(watchCtx, "machined", pid, pidPath, filepath.Join(s.Paths.Logs, "machined.log"), poll), rel
+	c := watchAdopted(watchCtx, "machined", pid, pidPath, filepath.Join(s.Paths.Logs, "machined.log"), poll)
+	c.bucket = s.adoptedMachinedBucket(args)
+	return c, rel
+}
+
+// adoptedMachinedBucket is the bucket the machined running args keeps its
+// cells in: the one its cladefs configuration's secrets name, which the
+// daemon that started it wrote then, or "" for one started without the
+// cluster's (by a daemon before cladefs.go).
+func (s *Supervisor) adoptedMachinedBucket(args string) string {
+	if !strings.Contains(args, "--cladefs-config "+s.Paths.cladefsConfig()) {
+		return ""
+	}
+	raw, err := os.ReadFile(s.Paths.cladefsEnv())
+	if err != nil {
+		s.Log.Warn("macworker: read the cladefs secrets the running machined was started with", "err", err)
+		return ""
+	}
+	env, err := parseEnvFile(string(raw))
+	if err != nil {
+		s.Log.Warn("macworker: read the cladefs secrets the running machined was started with", "err", err)
+		return ""
+	}
+	return env.get("CLADEFSD_BUCKET")
+}
+
+// machinedOutdated says why mach, of release, is to make way for another:
+// one of want, or, off the cluster's cladefs bucket, one on it; "" if it is
+// not.
+func machinedOutdated(mach *child, release, want string) string {
+	switch {
+	case want != "" && release != want:
+		return fmt.Sprintf("it runs release %s, not %s", release, want)
+	case mach.bucket == "":
+		return "it keeps its cells in a cladefs bucket of its own, not the cluster's"
+	}
+	return ""
 }
 
 func (s *Supervisor) adoptedMachinedRelease(args string) string {
@@ -505,7 +560,7 @@ func watchAdopted(watchCtx context.Context, name string, pid int, pidPath, logPa
 // start starts name's process, its output appended to logPath and its pid
 // recorded in pidPath, after stopping any process of its a daemon that died
 // left running.
-func (s *Supervisor) start(_ context.Context, name, logPath, pidPath, bin string, args ...string) (*child, error) {
+func (s *Supervisor) start(_ context.Context, name, logPath, pidPath, bin string, env []string, args ...string) (*child, error) {
 	stopStale(pidPath, filepath.Base(bin), s.Log)
 	if err := os.MkdirAll(filepath.Dir(logPath), 0o700); err != nil {
 		return nil, err
@@ -521,6 +576,9 @@ func (s *Supervisor) start(_ context.Context, name, logPath, pidPath, bin string
 	// Not the daemon's context: the Supervisor stops it, with SIGTERM
 	// first, as the daemon stops.
 	cmd := exec.Command(bin, args...)
+	if env != nil {
+		cmd.Env = append(os.Environ(), env...)
+	}
 	cmd.Stdout, cmd.Stderr = log, log
 	// Its own process group: a signal to the daemon's (a terminal's ^C)
 	// leaves it to the Supervisor to stop.

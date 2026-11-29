@@ -275,7 +275,8 @@ func RequiresConfigRestart(cur, next statedir.WorkerConfig) bool {
 			cur.VM.BridgeName != next.VM.BridgeName ||
 			cur.VM.BridgeCIDR != next.VM.BridgeCIDR ||
 			cur.VM.MachinedSock != next.VM.MachinedSock ||
-			cur.VM.MachinedImages != next.VM.MachinedImages {
+			cur.VM.MachinedImages != next.VM.MachinedImages ||
+			cur.VM.MachinedBucket != next.VM.MachinedBucket {
 			return true
 		}
 	}
@@ -463,6 +464,7 @@ func workerConfigEqual(a, b statedir.WorkerConfig) bool {
 			av.Nofile != bv.Nofile ||
 			av.MachinedSock != bv.MachinedSock ||
 			av.MachinedImages != bv.MachinedImages ||
+			av.MachinedBucket != bv.MachinedBucket ||
 			!slices.Equal(av.DNSServers, bv.DNSServers) {
 			return false
 		}

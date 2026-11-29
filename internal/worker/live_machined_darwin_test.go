@@ -19,7 +19,8 @@ import (
 // TestLiveMachinedVMBackend runs a macOS worker's VM backend on a real
 // machined: it provisions a base image in a VM of its own, versions it in
 // machined's embedded cladefs daemon, forks a workspace from it, runs a
-// command in the workspace's VM, and stops and deletes it.
+// command in the workspace's VM, and stops and deletes it; then captures a
+// workspace's cell as a base and forks a workspace from that.
 func TestLiveMachinedVMBackend(t *testing.T) {
 	m := machinedtest.Start(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
@@ -29,6 +30,7 @@ func TestLiveMachinedVMBackend(t *testing.T) {
 		Enabled:        true,
 		MachinedSock:   m.Socket,
 		MachinedImages: m.Images,
+		MachinedBucket: m.Bucket,
 		KernelPath:     m.Kernel,
 		GuestdBin:      m.GuestdBin,
 		VCPUs:          2,
@@ -70,4 +72,48 @@ func TestLiveMachinedVMBackend(t *testing.T) {
 	if err := b.DeleteWorkspace(ctx, "ws-live"); err != nil {
 		t.Fatalf("DeleteWorkspace: %v", err)
 	}
+
+	// A workspace that may be captured runs on a bucket-backed fork; its
+	// capture is a base in the bucket, which a new workspace forks.
+	if _, err := b.PrepareWorkspace(ctx, "ws-cap", base, 0, true); err != nil {
+		t.Fatalf("PrepareWorkspace to capture: %v", err)
+	}
+	runLive(ctx, t, b, "ws-cap", "echo captured-on-machined > /work/mark && sync")
+	if err := b.StopVM(ctx, "ws-cap"); err != nil {
+		t.Fatalf("StopVM: %v", err)
+	}
+	captured, _, err := b.CaptureWorkspaceBase(ctx, "ws-cap", "live", &projectBase{BaseKey: "live"})
+	if err != nil {
+		t.Fatalf("CaptureWorkspaceBase: %v", err)
+	}
+	if err := b.DeleteWorkspace(ctx, "ws-cap"); err != nil {
+		t.Fatalf("DeleteWorkspace of the captured workspace: %v", err)
+	}
+	if _, err := b.PrepareWorkspace(ctx, "ws-from-cap", captured.Ref, 0, false); err != nil {
+		t.Fatalf("PrepareWorkspace from the captured base: %v", err)
+	}
+	if got := runLive(ctx, t, b, "ws-from-cap", "cat /work/mark"); !strings.Contains(got, "captured-on-machined") {
+		t.Fatalf("a workspace forked from the captured base reads %q, want its mark", got)
+	}
+	if err := b.StopVM(ctx, "ws-from-cap"); err != nil {
+		t.Fatalf("StopVM: %v", err)
+	}
+	if err := b.DeleteWorkspace(ctx, "ws-from-cap"); err != nil {
+		t.Fatalf("DeleteWorkspace: %v", err)
+	}
+}
+
+// runLive runs script in workspace ws's VM and returns its output.
+func runLive(ctx context.Context, t *testing.T, b *VMBackend, ws, script string) string {
+	t.Helper()
+	rt := b.Runtime()
+	id := "cmd-" + ws
+	if err := rt.StartCommand(ctx, ws, runtime.CommandSpec{ID: id, Argv: []string{"/bin/sh", "-c", script}, Dir: "/work"}); err != nil {
+		t.Fatalf("StartCommand in %s: %v", ws, err)
+	}
+	var out bytes.Buffer
+	if _, err := rt.StreamLogs(ctx, ws, id, 0, true, &out); err != nil {
+		t.Fatalf("StreamLogs in %s: %v", ws, err)
+	}
+	return out.String()
 }

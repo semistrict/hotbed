@@ -295,20 +295,28 @@ func TestEngineAutoCapturesAfterSuccessAndSwapsToEphemeral(t *testing.T) {
 	}
 }
 
-func TestVMBackendOnMachinedCaptureForksChildAndPreservesBaseOnDelete(t *testing.T) {
+// On machined, as on every node, a captured base is in the bucket every
+// node's cells are: the workspace that may be captured runs on a
+// bucket-backed fork, capture drops its local copy and moves the workspace
+// onto an ephemeral child, and releasing it deletes the child alone.
+func TestVMBackendOnMachinedCapturesIntoTheBucket(t *testing.T) {
 	ctx := t.Context()
 	api := newStrictVMCladefsClient()
 	fl := newFakeVMLauncher()
 	b, _ := newTestVMBackend(t, api, fl)
-	// Simulate local-only machined (macOS): no R2 bucket, so the local cell IS
-	// the base and must NOT be dropped on capture or deleted when ws is released.
-	b.machined = &grpc.ClientConn{}
+	onMachined(b)
 
 	baseRef := cladefs.CellRef{Tenant: 0, Cell: 100, Version: 5}
 	capCell, err := b.PrepareWorkspace(ctx, "ws-mac-cap", baseRef, 1, true)
 	if err != nil {
 		t.Fatalf("PrepareWorkspace machined capture: %v", err)
 	}
+	api.mu.Lock()
+	if first := api.forkReqs[0]; first.GetEphemeral() {
+		api.mu.Unlock()
+		t.Fatalf("a workspace that may be captured forked an ephemeral cell: %+v", first)
+	}
+	api.mu.Unlock()
 	if err := b.StopVM(ctx, "ws-mac-cap"); err != nil {
 		t.Fatalf("StopVM: %v", err)
 	}
@@ -327,28 +335,36 @@ func TestVMBackendOnMachinedCaptureForksChildAndPreservesBaseOnDelete(t *testing
 		t.Fatalf("machined workspace must fork onto a distinct child cell after capture, got %+v (base %d)", newWsCell, capCell.GetCell())
 	}
 	api.mu.Lock()
-	if len(api.dropped) != 0 {
-		t.Fatalf("machined capture must not DropCell local base, dropped=%+v", api.dropped)
+	// Dropped twice: the fork's local copy, synced, before it is taken again
+	// with its upload interval; and the captured base's, once it is versioned.
+	if len(api.dropped) != 2 || api.dropped[0] != captured.Ref.Cell || api.dropped[1] != captured.Ref.Cell {
+		t.Fatalf("dropped %v, want the captured cell %d's local copy twice", api.dropped, captured.Ref.Cell)
 	}
 	lastFork := api.forkReqs[len(api.forkReqs)-1]
-	if lastFork.GetEphemeral() || lastFork.GetCell() != captured.Ref.Cell || lastFork.GetVersion() != captured.Ref.Version {
-		t.Fatalf("machined post-capture fork must be non-ephemeral from captured version, got %+v", lastFork)
+	if !lastFork.GetEphemeral() || lastFork.GetCell() != captured.Ref.Cell || lastFork.GetVersion() != captured.Ref.Version {
+		t.Fatalf("machined post-capture fork must be ephemeral from captured version, got %+v", lastFork)
 	}
 	api.mu.Unlock()
 
 	// Releasing the original workspace must delete only its child cell and
-	// preserve the locally held base cell.
+	// preserve the held base cell.
 	if err := b.DeleteWorkspace(ctx, "ws-mac-cap"); err != nil {
 		t.Fatalf("DeleteWorkspace: %v", err)
 	}
 	api.mu.Lock()
 	defer api.mu.Unlock()
-	if !api.cells[captured.Ref.Cell] {
-		t.Fatalf("releasing captured workspace deleted machined local base cell %d (deleted=%+v)", captured.Ref.Cell, api.deleted)
+	if len(api.deleted) != 1 || api.deleted[0] != newWsCell.GetCell() {
+		t.Fatalf("releasing the workspace deleted %v, want its child cell %d alone, never the held base %d", api.deleted, newWsCell.GetCell(), captured.Ref.Cell)
 	}
-	if api.cells[newWsCell.GetCell()] {
-		t.Fatalf("expected child cell %d to be deleted on release", newWsCell.GetCell())
-	}
+}
+
+// onMachined makes b a backend on machined, whose daemon keeps its cells in
+// the cluster's bucket.
+func onMachined(b *VMBackend) {
+	b.machined = &grpc.ClientConn{}
+	b.mu.Lock()
+	b.cfg.MachinedBucket = "s3://cells"
+	b.mu.Unlock()
 }
 
 // Issue #23: a project with setup steps preserves StepHashes/SetupHash across
@@ -496,31 +512,24 @@ func TestSteppedProjectPreservesStepsOnCaptureAndRefusesBareOSCapture(t *testing
 	}
 }
 
-// Local-only machined (macOS) workers keep every cell strictly on local disk
-// with no R2 bucket: they must never publish held bases in HeartbeatMeta and
-// must never adopt or fork a controller-supplied SharedBase from another node.
-func TestVMBackendOnMachinedNeverReportsOrAdoptsSharedBases(t *testing.T) {
+// A Mac's machined keeps its cells in the bucket every node's are: its
+// worker reports the bases it holds, as every node's does, and forks the
+// one the controller hands it from another node.
+func TestVMBackendOnMachinedReportsAndAdoptsSharedBases(t *testing.T) {
 	ctx := t.Context()
 	api := newStrictVMCladefsClient()
 	fl := newFakeVMLauncher()
 	vmb, baseKey := newTestVMBackend(t, api, fl)
-	vmb.machined = &grpc.ClientConn{}
+	onMachined(vmb)
 
-	// Seed a local OS base image so a cold synced workspace can fork locally
-	// without contacting R2 or provisioning from OCI.
-	vmb.imagesMu.Lock()
-	vmb.baseImages[baseKey] = cladefs.CellRef{Tenant: vmb.tenantID(), Cell: 99, Version: 1}
-	vmb.imagesMu.Unlock()
-
-	// Record a locally captured base and confirm HeartbeatMeta hides it.
 	vmb.heldBases().hold("localproj", &projectBase{
 		Ref:          cladefs.CellRef{Tenant: 0, Cell: 100, Version: 5},
 		BaseID:       "localproj-vm-cap-1",
 		BaseKey:      baseKey,
 		AutoCaptured: true,
 	}, true, true)
-	if peer, inc, held, retired := vmb.HeartbeatMeta(); peer != "" || inc != 0 || len(held) != 0 || len(retired) != 0 {
-		t.Fatalf("machined HeartbeatMeta = (%q, %d, %d held, %d retired), want all empty", peer, inc, len(held), len(retired))
+	if _, _, held, _ := vmb.HeartbeatMeta(); len(held) != 1 || held[0].GetCell().GetCell() != 100 {
+		t.Fatalf("machined HeartbeatMeta held = %+v, want the base on cell 100", held)
 	}
 
 	dir := t.TempDir()
@@ -539,11 +548,8 @@ func TestVMBackendOnMachinedNeverReportsOrAdoptsSharedBases(t *testing.T) {
 	}
 	t.Cleanup(func() { eng.Close() })
 	baseKey = vmb.baseKeyFor(eng.cfg.BaseSpec)
-	vmb.imagesMu.Lock()
-	vmb.baseImages[baseKey] = cladefs.CellRef{Tenant: vmb.tenantID(), Cell: 99, Version: 1}
-	vmb.imagesMu.Unlock()
 
-	// Controller hands down another node's SharedBase (cell 777, not on this Mac).
+	// The controller hands down another node's SharedBase (cell 777).
 	remoteShared := &pb.SharedBase{
 		Cell: &pb.CladefsCell{
 			Tenant:  0,
@@ -557,6 +563,9 @@ func TestVMBackendOnMachinedNeverReportsOrAdoptsSharedBases(t *testing.T) {
 		BaseKey:      baseKey,
 		AutoCaptured: true,
 	}
+	api.mu.Lock()
+	api.cells[777] = true
+	api.mu.Unlock()
 	proj := &pb.HostedProject{
 		Name:  "cladefs",
 		Repos: []*pb.Repo{{Id: "cladefs", Url: "https://example.invalid/cladefs.git", Branch: "main"}},
@@ -576,18 +585,17 @@ func TestVMBackendOnMachinedNeverReportsOrAdoptsSharedBases(t *testing.T) {
 		t.Fatalf("CreateWorkspace on machined: %v", err)
 	}
 	if ws.State != pb.WorkspaceState_WORKSPACE_STATE_IDLE {
-		t.Fatalf("fast local fork returned state %v, want IDLE", ws.State)
+		t.Fatalf("fork of the shared base returned state %v, want IDLE", ws.State)
 	}
 	api.mu.Lock()
-	for _, fr := range api.forkReqs {
-		if fr.GetCell() == 777 {
-			api.mu.Unlock()
-			t.Fatalf("machined forked controller-supplied remote SharedBase cell 777: %+v", fr)
-		}
-	}
+	forked := len(api.forkReqs) == 1 && api.forkReqs[0].GetCell() == 777 && api.forkReqs[0].GetVersion() == 12 && api.forkReqs[0].GetEphemeral()
+	reqs := api.forkReqs
 	api.mu.Unlock()
-	if held, _ := vmb.heldBases().get("cladefs"); held != nil && held.Ref.Cell == 777 {
-		t.Fatalf("machined poisoned heldBases with remote SharedBase cell 777: %+v", held)
+	if !forked {
+		t.Fatalf("machined forks = %+v, want one ephemeral fork of the shared base, cell 777 version 12", reqs)
+	}
+	if held, _ := vmb.heldBases().get("cladefs"); held == nil || held.Ref.Cell != 777 {
+		t.Fatalf("machined holds %+v for cladefs, want the shared base on cell 777", held)
 	}
 }
 

@@ -31,11 +31,17 @@ describe("reportsHeldBases", () => {
 		expect(reportsHeldBases(heartbeat("dev (0123456789ab)", ["vm"]), 0)).toBe(true);
 	});
 
-	it("rejects darwin/machined workers whose cells are strictly local-only", () => {
+	it("trusts a Mac's worker as any other: its machined keeps its cells in the cluster's bucket", () => {
 		expect(reportsHeldBases(heartbeat("build 300 (0123456789ab)", ["vm"], "darwin"), 300)).toBe(
+			true,
+		);
+		expect(reportsHeldBases(heartbeat("dev (0123456789ab)", ["vm"], "darwin"), 0)).toBe(true);
+	});
+
+	it("leaves the holds of a Mac's worker on an older build, whose machined kept a bucket of its own", () => {
+		expect(reportsHeldBases(heartbeat("build 299 (0123456789ab)", ["vm"], "darwin"), 300)).toBe(
 			false,
 		);
-		expect(reportsHeldBases(heartbeat("dev (0123456789ab)", ["vm"], "darwin"), 0)).toBe(false);
 	});
 
 	it("leaves the holds of a worker on an older build, which may not know held_bases", () => {

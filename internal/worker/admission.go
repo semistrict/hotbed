@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/semistrict/hotbed/internal/diskhold"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/sysinfo"
 )
@@ -143,7 +144,7 @@ func (e *Engine) nodeHold() (kind, reason string) {
 	return "", ""
 }
 
-func (e *Engine) minFreeBytes() int64 { return int64(float64(e.diskBytes) * minFreeDisk) }
+func (e *Engine) minFreeBytes() int64 { return int64(float64(e.diskBytes) * diskhold.Share) }
 
 func (e *Engine) diskLow() bool {
 	return e.diskBytes > 0 && e.disk.GetFreeBytes() < e.minFreeBytes()

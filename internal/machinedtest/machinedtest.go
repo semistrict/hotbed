@@ -5,6 +5,9 @@ package machinedtest
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,6 +28,11 @@ type Machined struct {
 	// Dir is the test's own directory, short enough for Unix sockets below
 	// it, removed when the test ends.
 	Dir string
+	// Bucket is the bucket its cladefs daemon keeps its cells in, a
+	// directory's (file://) in Dir, configured as hotbed's daemon configures
+	// a Mac's (cladefsd's TOML, with an ephemeral cells' journal): the
+	// worker's vm.machinedBucket.
+	Bucket string
 }
 
 // Start starts machined for t, or skips t unless HOTBED_LIVE_MACHINED names a
@@ -62,7 +70,11 @@ func Start(t *testing.T) *Machined {
 		t.Fatalf("build hotbed-guestd: %v\n%s", err, out)
 	}
 
-	daemon := exec.Command(bin, "--socket", m.Socket, "--images", m.Images, "--state", filepath.Join(dir, "state"))
+	config, err := cladefsConfig(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	daemon := exec.Command(bin, "--socket", m.Socket, "--images", m.Images, "--state", filepath.Join(dir, "state"), "--cladefs-config", config)
 	var log bytes.Buffer
 	daemon.Stdout, daemon.Stderr = &log, &log
 	if err := daemon.Start(); err != nil {
@@ -92,4 +104,41 @@ func Start(t *testing.T) *Machined {
 		case <-tick.C:
 		}
 	}
+}
+
+// cladefsConfig writes m's cladefs daemon's configuration in m.Dir, on a
+// bucket of files there, and sets m.Bucket.
+func cladefsConfig(m *Machined) (string, error) {
+	c := filepath.Join(m.Dir, "cladefs")
+	for _, d := range []string{"bucket", "disk", "ephemeral", "tenants"} {
+		if err := os.MkdirAll(filepath.Join(c, d), 0o700); err != nil {
+			return "", err
+		}
+	}
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(filepath.Join(c, "master-key"), []byte(hex.EncodeToString(key)+"\n"), 0o600); err != nil {
+		return "", err
+	}
+	m.Bucket = "file://" + filepath.Join(c, "bucket")
+	toml := fmt.Sprintf(`[daemon]
+token = 1
+tenants_dir = %q
+
+[bucket]
+url = %q
+
+[kms]
+master_key_file = %q
+
+[disk]
+ephemeral_journal = %q
+
+[[disks]]
+path = %q
+`, filepath.Join(c, "tenants"), m.Bucket, filepath.Join(c, "master-key"), filepath.Join(c, "ephemeral"), filepath.Join(c, "disk"))
+	path := filepath.Join(c, "cladefsd.toml")
+	return path, os.WriteFile(path, []byte(toml), 0o600)
 }

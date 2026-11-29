@@ -62,6 +62,8 @@ const WORKER_ALLOWED_PROCEDURES = new Set([
 	"/hotbed.v1.ClusterService/SaveCommandSample",
 	"/hotbed.v1.ClusterService/PushCommandOutput",
 	"/hotbed.v1.ClusterService/PushDaemonLogs",
+	// The cladefs secrets, for a worker whose cladefs daemon hotbed configures (a Mac's machined).
+	"/hotbed.v1.ClusterService/GetCladefsSecrets",
 	// Its own config only (getWorkerConfig refuses any other scope): a worker
 	// whose cached config enables no runtime asks for it before it can serve.
 	"/hotbed.v1.ClusterService/GetWorkerConfig",

@@ -122,6 +122,10 @@ func OpenVMBackend(ctx context.Context, workerDir string, cfg statedir.VMConfig,
 		if cfg.MachinedImages == "" {
 			return nil, api.Errorf(api.CodeInvalidArgs, "vm.machinedSock is set without vm.machinedImages, machined's --images")
 		}
+		if cfg.MachinedBucket == "" {
+			return nil, api.Errorf(api.CodeNotInitialized, "machined runs without the bucket every node keeps its cells in (vm.machinedBucket): its cells would be in a bucket of its own, which no other node reads and no collector sweeps").
+				WithSuggestion("hotbed's daemon starts machined on the cluster's bucket, and the worker beside it: upgrade hotbed (hotbed upgrade), or restart the daemon")
+		}
 		conn, err := vm.DialMachined(cfg.MachinedSock)
 		if err != nil {
 			return nil, err
@@ -129,14 +133,15 @@ func OpenVMBackend(ctx context.Context, workerDir string, cfg statedir.VMConfig,
 		machined = conn
 		// The image tars ImportImage reads are written in the worker's own
 		// directory: machined runs as the worker's user, on its machine.
+		cfg = machinedVMConfig(cfg)
 		cladefsCfg = cladefs.Config{
 			ControlSock: cfg.MachinedSock,
 			VMSock:      cfg.MachinedSock,
 			CellRoot:    filepath.Join(workerDir, "cells"),
+			TenantID:    cfg.TenantID,
 			DefaultCap:  cfg.DiskBytes,
 		}
 		vmmOpts = append(vmmOpts, vm.WithVMM(vm.NewMachined(machinedv1.NewMachinedClient(conn), cfg.MachinedImages)))
-		cfg = machinedVMConfig(cfg)
 	} else {
 		if goruntime.GOOS != "linux" {
 			return nil, api.Errorf(api.CodePlatformNotSupported, "Firecracker VMs need Linux: on %s, set vm.machinedSock to run them on machined", goruntime.GOOS)
@@ -204,12 +209,10 @@ func OpenVMBackend(ctx context.Context, workerDir string, cfg statedir.VMConfig,
 
 // machinedVMConfig is cfg as it holds on machined, whatever the cluster's
 // config says for Firecracker nodes: machined answers its guests' DNS on
-// their gateway, and its embedded daemon's cells are the default tenant's.
-// Its machines have no DAX window until a fault in one stops hanging the
-// guest on Hypervisor.framework (cladefs board 14210).
+// their gateway. Its machines have no DAX window until a fault in one stops
+// hanging the guest on Hypervisor.framework (cladefs board 14210).
 func machinedVMConfig(cfg statedir.VMConfig) statedir.VMConfig {
 	cfg.DNSServers = []string{vm.MachinedGateway}
-	cfg.TenantID = 0
 	cfg.DisableDAX = true
 	return cfg
 }
@@ -286,32 +289,14 @@ func (b *VMBackend) Close() error {
 // it embeds holds their cells.
 func (b *VMBackend) OnMachined() bool { return b.machined != nil }
 
-// IsLocalOnly reports whether this VMBackend keeps all cells strictly on local
-// disk without uploading to R2 (machined).
-func (b *VMBackend) IsLocalOnly() bool { return b.OnMachined() }
-
-// HeartbeatMeta omits cladefs peer and shared-base metadata on machined:
-// machined keeps every cell strictly on local disk with no R2 bucket, so
-// reporting held bases to the controller would hand local-only cell IDs to
-// other arm64 workers (which then stall trying to fetch them from a remote
-// bucket that does not exist).
-func (b *VMBackend) HeartbeatMeta() (peerAddr string, incarnation uint64, held []*pb.SharedBase, retired []*pb.CladefsCell) {
-	if b.IsLocalOnly() {
-		return "", 0, nil, nil
+// StoreBucket is the bucket machined's daemon keeps the cells in, as hotbed's
+// daemon configured it; "" under Firecracker, whose cladefsd's bucket the
+// worker is not told.
+func (b *VMBackend) StoreBucket() string {
+	if !b.OnMachined() {
+		return ""
 	}
-	return b.cladefsCore.HeartbeatMeta()
-}
-
-// ApplyHeartbeat skips shared peer-mesh and shared-bucket retirement on
-// machined, keeping only local base retirement sweeps.
-func (b *VMBackend) ApplyHeartbeat(ctx context.Context, peers []string, decommission []uint64, retire []*pb.CladefsCell) {
-	if b.IsLocalOnly() {
-		if st := b.currentStore(); st != nil {
-			b.retirer.sweep(ctx, st, time.Now())
-		}
-		return
-	}
-	b.cladefsCore.ApplyHeartbeat(ctx, peers, decommission, retire)
+	return b.configSnapshot().MachinedBucket
 }
 
 // Runtime returns the GuestRuntime implementing runtime.WorkspaceRuntime.
@@ -602,11 +587,11 @@ func (v *vmBaseBuild) discard(ctx context.Context) {
 }
 
 // PrepareWorkspace forks a workspace cell from baseRef and boots its microVM.
-// Unless captureBase is true (on an R2-backed daemon), the fork is ephemeral:
-// reads come from R2 through the local SSD CLADEFSD_PART_CACHE while writes
-// stay strictly local-only (0 R2 bytes). When captureBase is true on cladefsd,
-// the fork is bucket-backed with captureUploadInterval (24h) so writes remain
-// local during execution and only flush to R2 if CaptureWorkspaceBase promotes it.
+// Unless captureBase is true, the fork is ephemeral: reads come from the
+// bucket through the local part cache while writes stay strictly local (0
+// bucket bytes). When captureBase is true, the fork is bucket-backed with
+// captureUploadInterval (24h) so writes remain local during execution and only
+// flush to the bucket if CaptureWorkspaceBase promotes it.
 func (b *VMBackend) PrepareWorkspace(ctx context.Context, wsID string, baseRef cladefs.CellRef, fencingToken uint64, captureBase bool) (*pb.CladefsCell, error) {
 	if b.mgr != nil {
 		if err := b.mgr.EnsureNotRunning(ctx, wsID); err != nil {
@@ -625,17 +610,14 @@ func (b *VMBackend) PrepareWorkspace(ctx context.Context, wsID string, baseRef c
 			return nil, fmt.Errorf("clear stale cladefs workspace cell %s: %w", wsID, err)
 		}
 	}
-	// An ephemeral cell is one cladefsd never uploads to the bucket, kept
-	// in its ephemeral cell directory. machined's embedded daemon keeps
-	// every cell on its local disk, uploading none, and has no such
-	// directory: a plain fork is the same there.
-	bucketBacked := captureBase && !b.OnMachined()
-	ephemeral := !b.OnMachined() && !bucketBacked
-	wsRef, err := b.currentStore().ForkVersion(ctx, baseRef, ephemeral)
+	// An ephemeral cell is one the daemon never uploads to the bucket, kept
+	// in its ephemeral cell directory; a workspace that may be captured runs
+	// on a bucket-backed one.
+	wsRef, err := b.currentStore().ForkVersion(ctx, baseRef, !captureBase)
 	if err != nil {
 		return nil, fmt.Errorf("fork cladefs workspace %s: %w", wsID, err)
 	}
-	if bucketBacked {
+	if captureBase {
 		if err := b.currentStore().SyncCell(ctx, wsRef.Tenant, wsRef.Cell); err != nil {
 			b.cleanupCell(ctx, wsRef.Tenant, wsRef.Cell)
 			return nil, fmt.Errorf("sync capture workspace cell %s: %w", wsID, err)
@@ -653,7 +635,7 @@ func (b *VMBackend) PrepareWorkspace(ctx context.Context, wsID string, baseRef c
 		b.wsCapture = map[string]bool{}
 	}
 	b.wsCells[wsID] = wsRef
-	if bucketBacked {
+	if captureBase {
 		b.wsCapture[wsID] = true
 	}
 	b.mu.Unlock()
@@ -676,9 +658,9 @@ func (b *VMBackend) PrepareWorkspace(ctx context.Context, wsID string, baseRef c
 }
 
 // CaptureWorkspaceBase versions wsID's stopped VM cell as project's new warm
-// base, holds it on this node, and (on R2-backed cladefsd) drops the local
-// bucket-backed copy and swaps wsID onto an ephemeral fork of the new version
-// so subsequent commands in wsID incur zero R2 traffic.
+// base, holds it on this node, drops the local bucket-backed copy and swaps
+// wsID onto an ephemeral fork of the new version so subsequent commands in
+// wsID incur zero bucket traffic.
 func (b *VMBackend) CaptureWorkspaceBase(ctx context.Context, wsID, project string, meta *projectBase) (*projectBase, *pb.CladefsCell, error) {
 	b.mu.Lock()
 	cellRef, ok := b.wsCells[wsID]
@@ -697,17 +679,14 @@ func (b *VMBackend) CaptureWorkspaceBase(ctx context.Context, wsID, project stri
 	capt.Ref, capt.BaseID, capt.AutoCaptured = baseRef, baseID, true
 	held := b.heldBases().hold(project, capt, true, true)
 
-	// On R2-backed cladefsd, free the local bucket-backed copy now that its
-	// version is durable in R2; on machined (local-only), the local cell IS
-	// the base so keep it intact. In both cases, fork wsID onto its own child
-	// cell so subsequent commands in wsID upload nothing to R2 and releasing
-	// wsID later deletes only its child cell, never the held base cell.
-	if !b.OnMachined() {
-		if err := b.currentStore().DropCell(ctx, baseRef.Tenant, baseRef.Cell); err != nil {
-			slog.Warn("drop local copy of captured workspace base", "workspace", wsID, "cell", baseRef.Cell, "err", err)
-		}
+	// Free the local bucket-backed copy now that its version is durable in
+	// the bucket, and fork wsID onto an ephemeral child cell so subsequent
+	// commands in wsID upload nothing and releasing wsID later deletes only
+	// its child cell, never the held base cell.
+	if err := b.currentStore().DropCell(ctx, baseRef.Tenant, baseRef.Cell); err != nil {
+		slog.Warn("drop local copy of captured workspace base", "workspace", wsID, "cell", baseRef.Cell, "err", err)
 	}
-	ephemRef, err := b.currentStore().ForkVersion(ctx, baseRef, !b.OnMachined())
+	ephemRef, err := b.currentStore().ForkVersion(ctx, baseRef, true)
 	if err != nil {
 		b.mu.Lock()
 		delete(b.wsCapture, wsID)
@@ -744,7 +723,7 @@ func (b *VMBackend) RestoreWorkspaceCell(wsID string, cell *pb.CladefsCell, capt
 		Cell:     cell.GetCell(),
 		Version:  cell.GetVersion(),
 	}
-	if captureBase && !b.OnMachined() {
+	if captureBase {
 		if b.wsCapture == nil {
 			b.wsCapture = map[string]bool{}
 		}

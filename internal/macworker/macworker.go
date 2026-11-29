@@ -29,6 +29,11 @@ type Paths struct {
 	Machined string
 	// Socket is machined's API socket: Machined, and Cladefsd.
 	Socket string
+	// Cladefs is the cladefs daemon machined embeds: its configuration
+	// (cladefsd.toml), the cluster's cladefs secrets it runs with
+	// (secrets/), its disk (its cells and part cache), its ephemeral cells'
+	// journal and its tenants' sockets (cladefs.go).
+	Cladefs string
 	// WorkerSocket is where the worker serves its API for clients on this
 	// Mac (statedir.WorkerConfig.Socket).
 	WorkerSocket string
@@ -57,6 +62,7 @@ func NewPaths(base string) Paths {
 		Worker:       w,
 		Machined:     m,
 		Socket:       filepath.Join(m, "machined.sock"),
+		Cladefs:      filepath.Join(m, "cladefs"),
 		WorkerSocket: filepath.Join(w, "worker.sock"),
 		State:        filepath.Join(m, "state"),
 		Images:       filepath.Join(w, "artifacts"),
@@ -66,6 +72,14 @@ func NewPaths(base string) Paths {
 	}
 }
 
+func (p Paths) cladefsConfig() string    { return filepath.Join(p.Cladefs, "cladefsd.toml") }
+func (p Paths) cladefsSecrets() string   { return filepath.Join(p.Cladefs, "secrets") }
+func (p Paths) cladefsEnv() string       { return filepath.Join(p.cladefsSecrets(), "cladefsd.env") }
+func (p Paths) cladefsMasterKey() string { return filepath.Join(p.cladefsSecrets(), "master-key") }
+func (p Paths) cladefsDisk() string      { return filepath.Join(p.Cladefs, "disk") }
+func (p Paths) cladefsEphemeral() string { return filepath.Join(p.Cladefs, "ephemeral") }
+func (p Paths) cladefsTenants() string   { return filepath.Join(p.Cladefs, "tenants") }
+
 // Configured reports whether p holds a worker's state: hotbed worker init
 // made it.
 func (p Paths) Configured() bool {
@@ -73,15 +87,18 @@ func (p Paths) Configured() bool {
 	return err == nil && cfg.Worker != nil
 }
 
-// VMConfig is the worker's VM config: every workspace a VM of machined's.
-func (p Paths) VMConfig() *statedir.VMConfig {
-	return &statedir.VMConfig{Enabled: true, Default: true, MachinedSock: p.Socket, MachinedImages: p.Images}
+// VMConfig is the worker's VM config: every workspace a VM of machined's,
+// whose cladefs daemon keeps its cells in bucket ("" before machined first
+// started: the daemon gives it as it starts the worker).
+func (p Paths) VMConfig(bucket string) *statedir.VMConfig {
+	return &statedir.VMConfig{Enabled: true, Default: true, MachinedSock: p.Socket, MachinedImages: p.Images, MachinedBucket: bucket}
 }
 
 // ensureConfig gives the worker's config what a Mac's worker runs with
-// (VMConfig's machined, its Unix socket), as hotbed worker init writes it: a
-// worker joined by an older build gets them as the daemon starts it.
-func (p Paths) ensureConfig() error {
+// (VMConfig's machined, on bucket, its Unix socket), as hotbed worker init
+// writes it: a worker joined by an older build gets them as the daemon starts
+// it.
+func (p Paths) ensureConfig(bucket string) error {
 	cfg, err := statedir.Load(p.Worker)
 	if err != nil {
 		return err
@@ -90,13 +107,13 @@ func (p Paths) ensureConfig() error {
 	if w == nil {
 		return fmt.Errorf("%s holds no worker", p.Worker)
 	}
-	want := p.VMConfig()
+	want := p.VMConfig(bucket)
 	changed := w.Socket != p.WorkerSocket
 	w.Socket = p.WorkerSocket
 	if w.VM == nil {
 		w.VM, changed = want, true
-	} else if w.VM.MachinedSock != want.MachinedSock || w.VM.MachinedImages != want.MachinedImages || !w.VM.Enabled {
-		w.VM.Enabled, w.VM.MachinedSock, w.VM.MachinedImages, changed = true, want.MachinedSock, want.MachinedImages, true
+	} else if w.VM.MachinedSock != want.MachinedSock || w.VM.MachinedImages != want.MachinedImages || w.VM.MachinedBucket != want.MachinedBucket || !w.VM.Enabled {
+		w.VM.Enabled, w.VM.MachinedSock, w.VM.MachinedImages, w.VM.MachinedBucket, changed = true, want.MachinedSock, want.MachinedImages, want.MachinedBucket, true
 	}
 	if !changed {
 		return nil

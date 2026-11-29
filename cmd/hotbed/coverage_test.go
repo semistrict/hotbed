@@ -31,6 +31,8 @@ var nodeProtocol = []string{
 	"/hotbed.v1.ClusterService/SaveCommandSample",
 	"/hotbed.v1.ClusterService/PushCommandOutput",
 	"/hotbed.v1.ClusterService/PushDaemonLogs",
+	// A Mac's daemon asks for them, as its worker, before starting machined (internal/macworker/cladefs.go).
+	"/hotbed.v1.ClusterService/GetCladefsSecrets",
 	// A cloud node's first-boot script (cf-controller/src/cloud/bootstrap.ts) reports its steps.
 	"/hotbed.v1.CloudService/ReportCloudBoot",
 	"/hotbed.v1.CloudService/TakeCloudBootSecrets",
