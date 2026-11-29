@@ -30,7 +30,7 @@ Whatever the API (`proto/hotbed/v1/hotbed.proto`) can do, the `hotbed` CLI can d
 
 ## Commit only what compiled and passed its tests
 
-Commit changes once they have compiled and their tests have passed (`go test -race ./...` via hotbed on Linux as well as local macOS tests for darwin code, plus `pnpm -C ui test && pnpm -C ui typecheck` when touching `ui/`): never commit a change that has not been compiled and tested.
+Commit changes once they have compiled and their tests have passed: never commit a change that has not been compiled and tested. Run every test through hotbed, never in your own machine's shell (which is the user's): `hotbed run --kind test --wait 0 -- go test -race ./...`, plus `pnpm -C cf-controller test`, `pnpm -C cf-controller run check` and `pnpm -C ui test && pnpm -C ui typecheck` in a hotbed workspace when touching `cf-controller/` or `ui/`. A quick local `go build` or `go vet` to see that it compiles is fine. Code that only runs on macOS cannot be tested in a hotbed workspace: ask the user before running its tests locally.
 
 ## Work lands on main: no long-lived branches
 
