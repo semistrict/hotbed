@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -237,7 +238,13 @@ func newFleetWith(t *testing.T, n int, opts clusterOpts) *cluster {
 	if err != nil {
 		t.Fatal(err)
 	}
+	proxyTr := http.DefaultTransport.(*http.Transport).Clone()
+	proxyTr.MaxIdleConnsPerHost = 16
+	// Registered before c.ctrlSrv.Close so LIFO cleanup drains in-flight
+	// proxy requests first, then closes this cluster's idle upstream sockets.
+	t.Cleanup(proxyTr.CloseIdleConnections)
 	proxy := httputil.NewSingleHostReverseProxy(target)
+	proxy.Transport = &loggingProxyTransport{base: proxyTr, t: t}
 	proxy.FlushInterval = -1
 	origDirector := proxy.Director
 	proxy.Director = func(r *http.Request) {
@@ -393,6 +400,53 @@ func (p partition) RoundTrip(r *http.Request) (*http.Response, error) {
 		return nil, errors.New("network is unreachable")
 	}
 	return p.next.RoundTrip(r)
+}
+
+// loggingProxyTransport isolates each cluster's upstream Miniflare transport
+// from http.DefaultTransport and logs the RPC path, HTTP status, encoding, and
+// request context state if an upstream body read fails mid-response (boards
+// 14501, 15007).
+type loggingProxyTransport struct {
+	base http.RoundTripper
+	t    *testing.T
+}
+
+func (l *loggingProxyTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := l.base.RoundTrip(r)
+	if err != nil || resp == nil || resp.Body == nil || resp.StatusCode == http.StatusSwitchingProtocols {
+		return resp, err
+	}
+	resp.Body = &loggingProxyBody{
+		ReadCloser: resp.Body,
+		t:          l.t,
+		method:     r.Method,
+		path:       r.URL.Path,
+		status:     resp.StatusCode,
+		encoding:   resp.Header.Get("Content-Encoding"),
+		ctx:        r.Context(),
+	}
+	return resp, nil
+}
+
+type loggingProxyBody struct {
+	io.ReadCloser
+	t        *testing.T
+	method   string
+	path     string
+	status   int
+	encoding string
+	ctx      context.Context
+	logged   bool
+}
+
+func (b *loggingProxyBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) && !(errors.Is(err, context.Canceled) && b.ctx.Err() != nil) && !b.logged {
+		b.logged = true
+		b.t.Logf("fleet proxy upstream body read error: %s %s status=%d encoding=%q ctxErr=%v err=%v",
+			b.method, b.path, b.status, b.encoding, b.ctx.Err(), err)
+	}
+	return n, err
 }
 
 // restart rebuilds the controller DO's in-memory runtime from its SQLite
