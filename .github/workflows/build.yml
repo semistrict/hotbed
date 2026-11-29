@@ -302,14 +302,27 @@ jobs:
             echo "skip=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          LIVE_VID=$(cf workers deployments list --worker hotbed-controller | jq -r '.deployments[0].versions[0].version_id')
-          test -n "$LIVE_VID" && test "$LIVE_VID" != "null"
-          LIVE_MSG=$(curl -fsS -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
-            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/workers/scripts/hotbed-controller/versions/${LIVE_VID}" \
-            | jq -r '.result.annotations["workers/message"] // ""')
-          LIVE_SHA=$(printf '%s' "$LIVE_MSG" | grep -oE '[0-9a-f]{40}' | head -n1 || true)
+          # The live code's commit is in the message of the version CI deployed.
+          # Changing a Worker secret makes a version of its own with the same
+          # code and no message (annotation workers/triggered_by: secret), so
+          # those are skipped back to the deployment whose version carried the
+          # code; any other version without a commit fails closed.
+          LIVE_VID="" LIVE_MSG="" LIVE_SHA=""
+          for VID in $(cf workers deployments list --worker hotbed-controller | jq -r '.deployments[].versions[0].version_id'); do
+            ANN=$(curl -fsS -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+              "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/workers/scripts/hotbed-controller/versions/${VID}" \
+              | jq -c '.result.annotations // {}')
+            if [ "$(printf '%s' "$ANN" | jq -r '.["workers/triggered_by"] // ""')" = "secret" ]; then
+              echo "Live version ${VID} is a secret change: its code is an earlier deployment's"
+              continue
+            fi
+            LIVE_VID="$VID"
+            LIVE_MSG=$(printf '%s' "$ANN" | jq -r '.["workers/message"] // ""')
+            LIVE_SHA=$(printf '%s' "$LIVE_MSG" | grep -oE '[0-9a-f]{40}' | head -n1 || true)
+            break
+          done
           if [ -z "$LIVE_SHA" ]; then
-            echo "Could not determine live commit SHA from active deployment ${LIVE_VID} (message: ${LIVE_MSG}); failing closed" >&2
+            echo "Could not determine live commit SHA from active deployment ${LIVE_VID:-none} (message: ${LIVE_MSG}); failing closed" >&2
             exit 1
           fi
           if [ "$LIVE_SHA" != "${{ github.sha }}" ]; then
