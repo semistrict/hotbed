@@ -398,6 +398,11 @@ func TestCloudNodeLifecycle(t *testing.T) {
 	if !strings.Contains(script, "PasswordAuthentication no") || strings.Index(script, `step "opening ssh to its keys"`) > strings.Index(script, `step "installing packages"`) {
 		t.Error("the first-boot script does not open ssh, keys only, before its first package")
 	}
+	// Its worker's state where Firecracker, run as cladefsd, can reach it:
+	// not root's home, which is closed to other users.
+	if !strings.Contains(script, "worker init \"$CTRL\" --dir /var/lib/hotbed ") || !strings.Contains(script, "worker start --dir /var/lib/hotbed") {
+		t.Error("the first-boot script keeps the worker's state in root's home, where Firecracker (as cladefsd) cannot open its files")
+	}
 	if !strings.Contains(script, "/hotbed.v1.ClusterService/GetBuild") {
 		t.Error("the first-boot script does not ask the controller for the build it runs")
 	}

@@ -297,7 +297,10 @@ step "joining"
 STEP="sending its VM config"
 report "configuring the worker" "" "$(under cells/hotbed)"
 STEP=joining
-HOTBED_TOKEN=$TOKEN /usr/local/bin/hotbed worker init "$CTRL" --user "$CMD_USER" --no-start
+# Its state under /var/lib, as the fleet's hosts keep it: Firecracker runs as
+# cladefsd and opens its VMs' files there, which root's home (0700) would
+# shut it out of.
+HOTBED_TOKEN=$TOKEN /usr/local/bin/hotbed worker init "$CTRL" --dir /var/lib/hotbed --user "$CMD_USER" --no-start
 
 step "starting cladefsd"
 systemctl enable --now cladefsd.service
@@ -305,7 +308,7 @@ for _ in $(seq 120); do [[ -S /run/cladefsd/control.sock ]] && break; sleep 1; d
 [[ -S /run/cladefsd/control.sock ]] || { systemctl status --no-pager cladefsd || true; journalctl -u cladefsd --no-pager -n 30 || true; false; }
 
 step "starting the worker"
-/usr/local/bin/hotbed worker start
+/usr/local/bin/hotbed worker start --dir /var/lib/hotbed
 step "worker started"
 `;
 }
