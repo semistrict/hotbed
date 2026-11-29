@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"sort"
 	"time"
 
 	"github.com/semistrict/hotbed/internal/api"
@@ -89,12 +90,13 @@ func (e *Engine) commandInVMLocked(wsID string, except *command) *command {
 }
 
 // vmBlockerLocked says why command c cannot start in its workspace's VM yet,
-// or "": every command runs in a VM of its own, booted for it on the
-// workspace's disk, and two VMs cannot share a disk, so c waits while another
-// command holds the VM, and until the VM an earlier command ran in has
-// stopped. A VM no command has run in yet (booted to prepare the workspace,
-// sync a checkout or open a shell) is fresh, and c may start in it. Call with
-// e.mu held.
+// or "": two VMs cannot share a workspace's disk, so c waits while another
+// command holds the VM. When host RAM is plentiful (canKeepWarmLocked), a
+// normal command reuses the workspace's warm idle VM directly without waiting
+// for teardown/reboot; otherwise c waits until the previous command's VM stops.
+// A VM no command has run in yet (booted to prepare the workspace, sync a
+// checkout or open a shell) is fresh, and c may start in it. Call with e.mu
+// held.
 func (e *Engine) vmBlockerLocked(c *command, w *workspace) string {
 	if w.capturing {
 		return "waiting for its workspace: capturing project base"
@@ -107,6 +109,9 @@ func (e *Engine) vmBlockerLocked(c *command, w *workspace) string {
 			// Booting it as c asks would take the shell's VM from under it.
 			return "waiting for its workspace: a shell is open in its VM, and it asks a VM of its own (its size, or a measurement's)"
 		}
+		return ""
+	}
+	if e.canKeepWarmLocked(w) && e.vmBoot(c) == (unit.VMBoot{}) {
 		return ""
 	}
 	if e.shellOpenLocked(w.ws().Id) {
@@ -122,10 +127,69 @@ func (e *Engine) vmBlockerLocked(c *command, w *workspace) string {
 // boots its own VM once admitted rather than keep this one idle meanwhile.
 const freshVMGrace = 30 * time.Second
 
+// warmVMIdleTTL is how long a workspace VM that ran a normal command stays
+// warm between consecutive commands while the host has plentiful RAM headroom.
+const warmVMIdleTTL = 10 * time.Minute
+
+// warmVMMinHeadroom and warmVMMaxUsedPercent gate warm VM retention so
+// memory-constrained hosts (e.g. 18 GiB ubu1/mac) keep stopping VMs right away
+// while memory-rich hosts (e.g. 188 GiB vultr-ams-9926) keep active VMs warm
+// and evict them LRU-first as soon as headroom shrinks or work waits for RAM.
+const (
+	warmVMMinHeadroom    int64 = 24 << 30
+	warmVMMaxUsedPercent       = 65
+)
+
+// keepWarmVMsLocked reports whether this host currently has plentiful free
+// memory headroom to keep idle workspace VMs warm across consecutive commands.
+// Call with e.mu held.
+func (e *Engine) keepWarmVMsLocked() bool {
+	limit := e.admitLimit()
+	if limit <= 0 || e.lastMem.Total <= 0 {
+		return false
+	}
+	if e.held.kind != "" || e.systemUpgrading || e.memPressureHolding {
+		return false
+	}
+	if e.usage.GetMemoryPressure() >= guestCacheReclaimPressure {
+		return false
+	}
+	if e.objectStore != nil && (e.objectStore.GetMemoryFull() || e.objectStore.GetMemoryPressure()) {
+		return false
+	}
+	for _, c := range e.commands {
+		if c.cmd().State == queued && (c.waiting == "memory" || c.waiting == "pressure" || c.waiting == "cladefs-memory") {
+			return false
+		}
+	}
+	used := max(e.reportedMemUsedLocked(e.lastMem), e.reserved())
+	headroom := limit - used
+	return headroom >= warmVMMinHeadroom && used*100 < limit*warmVMMaxUsedPercent
+}
+
+// canKeepWarmLocked reports whether workspace w's VM may remain booted and be
+// reused for the next default-sized command. Call with e.mu held.
+func (e *Engine) canKeepWarmLocked(w *workspace) bool {
+	ws := w.ws()
+	if !e.keepWarmVMsLocked() || w.vmMeasured || w.vmSized || w.capturePending || w.capturing || ws.Throwaway {
+		return false
+	}
+	if ws.LastActiveAt <= 0 || e.now().Sub(time.UnixMilli(ws.LastActiveAt)) >= warmVMIdleTTL {
+		return false
+	}
+	for _, c := range e.commands {
+		if c.cmd().State == queued && c.runtimeTarget() == ws.Id && e.vmBoot(c) != (unit.VMBoot{}) {
+			return false
+		}
+	}
+	return true
+}
+
 // retireReasonLocked says why w's VM should stop now, or "" if it should not:
-// at once when a command has run in it and nothing holds it any more (a VM
-// is never reused for another command), or its workspace failed, and after
-// freshVMGrace unused when no command has run in it. Call with e.mu held.
+// at once when a workspace failed, ran a measurement or custom-sized command,
+// needs base capture, is throwaway, or when host RAM is not plentiful; after
+// warmVMIdleTTL idle when host RAM is plentiful; and after freshVMGrace unused
+// when no command has run in it. Call with e.mu held.
 func (e *Engine) retireReasonLocked(w *workspace) string {
 	ws := w.ws()
 	if !e.usesRuntime(ws.Id) || (!vmWorkspaceSettled(w) && ws.State != failedWS) || w.releasing || w.forking {
@@ -146,6 +210,9 @@ func (e *Engine) retireReasonLocked(w *workspace) string {
 		return "the measurement that ran in it ended"
 	}
 	if w.vmUsed {
+		if e.canKeepWarmLocked(w) {
+			return ""
+		}
 		return "the command that ran in it ended"
 	}
 	if ws.LastActiveAt > 0 && e.now().Sub(time.UnixMilli(ws.LastActiveAt)) < freshVMGrace {
@@ -173,6 +240,9 @@ func (e *Engine) retireVMs(ctx context.Context) {
 			cands = append(cands, w)
 		}
 	}
+	sort.Slice(cands, func(i, j int) bool {
+		return cands[i].ws().LastActiveAt < cands[j].ws().LastActiveAt
+	})
 	e.mu.Unlock()
 	for _, w := range cands {
 		if ctx.Err() != nil {
@@ -181,7 +251,7 @@ func (e *Engine) retireVMs(ctx context.Context) {
 		wsID := w.ws().Id
 		if !vmUp(wsID) {
 			e.mu.Lock()
-			w.vmUsed, w.vmMeasured = false, false // it is gone already: the next VM is new
+			w.vmUsed, w.vmMeasured, w.vmSized = false, false, false // it is gone already: the next VM is new
 			e.mu.Unlock()
 			continue
 		}
@@ -216,7 +286,7 @@ func (e *Engine) retireVMs(ctx context.Context) {
 		}
 		e.guest.forgetVMCgroup(wsID)
 		e.mu.Lock()
-		w.vmUsed, w.vmMeasured = false, false
+		w.vmUsed, w.vmMeasured, w.vmSized = false, false, false
 		w.vmRetryAt = time.Time{}
 		e.maybeStartCaptureLocked(w)
 		e.mu.Unlock()

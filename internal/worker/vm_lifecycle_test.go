@@ -1171,3 +1171,95 @@ func TestRunAskingFirecrackerForTooManyVCPUsIsRefused(t *testing.T) {
 		t.Fatalf("--vm-cpus 32: %v", err)
 	}
 }
+
+// On a memory-abundant host (e.g. 188 GiB vultr-ams-9926), a normal workspace
+// VM stays warm across consecutive commands instead of tearing down and
+// rebooting every time, then retires after warmVMIdleTTL or immediately if
+// host memory headroom tightens or a custom-sized/throwaway command runs.
+func TestWarmVMReusedAcrossCommandsWhenRAMPlentifulAndEvictedUnderPressure(t *testing.T) {
+	const hostRAM int64 = 192 << 30
+	eng, resolver, _, now := newLifecycleTestEngineWith(t, func(c *EngineConfig) {
+		sys := c.System.(*fake.System)
+		sys.CPUs = 48
+		sys.Mem = sysinfo.Mem{Total: hostRAM, Available: hostRAM - (32 << 30)}
+	})
+	eng.Sample()
+	seedTestVMWorkspace(t, eng, resolver, "ws-warm", *now)
+	ctx := t.Context()
+
+	counts := func() (stops, boots int) {
+		resolver.mu.Lock()
+		defer resolver.mu.Unlock()
+		return resolver.stopCount["ws-warm"], resolver.bootCount["ws-warm"]
+	}
+
+	// Command 1 runs and succeeds: VM stays warm (0 stops).
+	c1, err := eng.Exec(ctx, &pb.RunCommandRequest{
+		Id: "cmd-1", WorkspaceId: "ws-warm", Args: []string{"/bin/sh", "-c", "echo FIRST"},
+	})
+	if err != nil {
+		t.Fatalf("Exec c1: %v", err)
+	}
+	waitForCommandState(t, eng, c1.Id, succeeded)
+	eng.step(ctx)
+	if stops, boots := counts(); stops != 0 || boots != 0 {
+		t.Fatalf("after cmd-1 on abundant-RAM host: stops=%d boots=%d, want 0/0 (stay warm)", stops, boots)
+	}
+
+	// Command 2 reuses the warm VM directly: still 0 stops, 0 reboots.
+	*now = now.Add(30 * time.Second)
+	c2, err := eng.Exec(ctx, &pb.RunCommandRequest{
+		Id: "cmd-2", WorkspaceId: "ws-warm", Args: []string{"/bin/sh", "-c", "echo SECOND"},
+	})
+	if err != nil {
+		t.Fatalf("Exec c2: %v", err)
+	}
+	waitForCommandState(t, eng, c2.Id, succeeded)
+	eng.step(ctx)
+	if stops, boots := counts(); stops != 0 || boots != 0 {
+		t.Fatalf("after cmd-2 reusing warm VM: stops=%d boots=%d, want 0/0", stops, boots)
+	}
+
+	// Past warmVMIdleTTL idle -> VM retires cleanly.
+	*now = now.Add(warmVMIdleTTL + time.Second)
+	eng.step(ctx)
+	if stops, _ := counts(); stops != 1 {
+		t.Fatalf("after warmVMIdleTTL idle: stops=%d, want 1", stops)
+	}
+
+	// Command 3 boots a new VM and stays warm until host RAM tightens.
+	c3, err := eng.Exec(ctx, &pb.RunCommandRequest{
+		Id: "cmd-3", WorkspaceId: "ws-warm", Args: []string{"/bin/sh", "-c", "echo THIRD"},
+	})
+	if err != nil {
+		t.Fatalf("Exec c3: %v", err)
+	}
+	waitForCommandState(t, eng, c3.Id, succeeded)
+	eng.step(ctx)
+	if stops, boots := counts(); stops != 1 || boots != 1 {
+		t.Fatalf("after cmd-3: stops=%d boots=%d, want 1/1", stops, boots)
+	}
+
+	// Host RAM tightens (80% used) -> warm VM evicted immediately.
+	eng.cfg.System.(*fake.System).Mem = sysinfo.Mem{Total: hostRAM, Available: hostRAM / 5}
+	eng.Sample()
+	eng.step(ctx)
+	if stops, _ := counts(); stops != 2 {
+		t.Fatalf("after host RAM tightened: stops=%d, want 2 (immediate eviction)", stops)
+	}
+
+	// Even with plentiful RAM again, a custom-sized command (--vm-cpus) stops its VM on exit.
+	eng.cfg.System.(*fake.System).Mem = sysinfo.Mem{Total: hostRAM, Available: hostRAM - (32 << 30)}
+	eng.Sample()
+	c4, err := eng.Exec(ctx, &pb.RunCommandRequest{
+		Id: "cmd-4", WorkspaceId: "ws-warm", VmCpus: 16, Args: []string{"/bin/sh", "-c", "echo SIZED"},
+	})
+	if err != nil {
+		t.Fatalf("Exec c4: %v", err)
+	}
+	waitForCommandState(t, eng, c4.Id, succeeded)
+	eng.step(ctx)
+	if stops, boots := counts(); stops != 3 || boots != 2 {
+		t.Fatalf("after custom-sized cmd-4: stops=%d boots=%d, want 3/2 (custom VM stops)", stops, boots)
+	}
+}

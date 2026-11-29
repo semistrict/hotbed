@@ -486,6 +486,10 @@ func (e *Engine) readStates(ctx context.Context, active []*command) (states []*u
 // where quantized counters or scheduling jitter would distort the rate.
 const minCPUSampleWindow = 100 * time.Millisecond
 
+// cmdCPUWindow is the sliding window over which a running command's CpuCores
+// is averaged, so brief lulls between build/test steps don't drop it to 0.
+const cmdCPUWindow = 20 * time.Second
+
 // step moves every command along: reads running units, admits queued
 // commands, holds them to their time limits, stops those that keep much of
 // the node's memory while idle, stops orphaned attached commands.
@@ -834,11 +838,17 @@ func (e *Engine) observe(ctx context.Context, c *command, st unit.State, sampled
 	if st.Cgroup != "" {
 		c.rec.Cgroup = st.Cgroup
 	}
-	if c.cpuAt.IsZero() || st.CPUNanos < c.cpuNanos {
-		c.cpuNanos, c.cpuAt = st.CPUNanos, sampledAt
-	} else if dt := sampledAt.Sub(c.cpuAt); dt >= minCPUSampleWindow {
-		cmd.CpuCores = float64(st.CPUNanos-c.cpuNanos) / 1e9 / dt.Seconds()
-		c.cpuNanos, c.cpuAt = st.CPUNanos, sampledAt
+	if n := len(c.cpuSamples); n == 0 || st.CPUNanos < c.cpuSamples[n-1].nanos {
+		c.cpuSamples = append(c.cpuSamples[:0], cpuSample{at: sampledAt, nanos: st.CPUNanos})
+	} else if sampledAt.Sub(c.cpuSamples[n-1].at) >= minCPUSampleWindow {
+		c.cpuSamples = append(c.cpuSamples, cpuSample{at: sampledAt, nanos: st.CPUNanos})
+		for len(c.cpuSamples) > 2 && sampledAt.Sub(c.cpuSamples[1].at) >= cmdCPUWindow {
+			c.cpuSamples = c.cpuSamples[1:]
+		}
+		oldest := c.cpuSamples[0]
+		if dt := sampledAt.Sub(oldest.at); dt >= minCPUSampleWindow {
+			cmd.CpuCores = float64(st.CPUNanos-oldest.nanos) / 1e9 / dt.Seconds()
+		}
 	}
 	if st.Memory > 0 {
 		cmd.MemoryBytes = st.Memory
@@ -1071,8 +1081,9 @@ func (e *Engine) admit(ctx context.Context) {
 		isTTY := c.cmd().Tty
 		logPath, _ := e.logPath(cmdID)
 		if w, ok := e.workspaces[c.runtimeTarget()]; ok && inGuest {
-			w.vmUsed = true // the next command needs a VM of its own
+			w.vmUsed = true
 			w.vmMeasured = w.vmMeasured || isBench
+			w.vmSized = w.vmSized || c.cmd().VmCpus > 0 || c.cmd().VmMemoryBytes > 0
 		}
 		var beforeStart func(context.Context) error
 		var onStartFail func()
@@ -1983,6 +1994,7 @@ func (e *Engine) pause(ctx context.Context, c *command) {
 		limit := time.Duration(cmd.Limits.GetSoftLimitSeconds()) * time.Second
 		cmd.State = paused
 		cmd.CpuCores = 0
+		c.cpuSamples = nil
 		cmd.Reason = fmt.Sprintf("paused: it ran %s, its soft time limit, without ending; waiting on it again (%s) resumes it",
 			limit, sessionScopedCmd("logs -f", cmd.SessionId, cmd.Id))
 		cmd.Timeline = append(cmd.Timeline, &pb.CommandEvent{At: e.nowMs(), What: "paused", Detail: "after its soft time limit of " + limit.String()})
@@ -2262,6 +2274,7 @@ func (e *Engine) endBy(c *command, state pb.CommandState, code *int32, why strin
 	cmd.EndedAt = &now
 	cmd.ExitCode = code
 	cmd.CpuCores = 0
+	c.cpuSamples = nil
 	// An ended command's memory is its peak, as history keeps it.
 	if c.rec.PeakMemoryBytes > 0 {
 		cmd.MemoryBytes = c.rec.PeakMemoryBytes

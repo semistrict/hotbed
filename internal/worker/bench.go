@@ -359,6 +359,7 @@ func (e *Engine) holdOneLoud(ctx context.Context, c *command, benchID string, w 
 	rate := w.Rate / 1e6
 	cmd.State = parked
 	cmd.CpuCores = 0
+	c.cpuSamples = nil
 	cmd.Reason = fmt.Sprintf("held: its volume wrote %.1f MB/s to %s beside measurement %s, past its bound; thawed once it ends", rate, w.To, benchID)
 	cmd.Timeline = append(cmd.Timeline, &pb.CommandEvent{At: e.nowMs(), What: "held", Detail: cmd.Reason})
 	c.rec.HeldFor = benchID

@@ -148,6 +148,7 @@ func (e *Engine) Pause(ctx context.Context, id string, in Intervention) (*pb.Com
 		h.byHand.record(cmd)
 		cmd.State = paused
 		cmd.CpuCores = 0
+		c.cpuSamples = nil
 		cmd.Reason = note
 		c.rec.HeldFor = ""
 		cmd.Timeline = append(cmd.Timeline, &pb.CommandEvent{At: e.nowMs(), What: "paused", Detail: tlNote})
@@ -212,6 +213,7 @@ func (e *Engine) Resume(ctx context.Context, id string, in Intervention) (*pb.Co
 		h.c.rec.WaitedAt = now
 		cmd.State = parked
 		cmd.CpuCores = 0
+		h.c.cpuSamples = nil
 		h.c.rec.ParkedAt = now
 		h.c.rec.HeldFor = heldFor
 		cmd.Reason = fmt.Sprintf("resumed; held: %s", blockReason)

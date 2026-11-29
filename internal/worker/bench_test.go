@@ -486,6 +486,48 @@ func TestObserveUsesSampleTimestampAndIgnoresMicroIntervals(t *testing.T) {
 	}
 }
 
+// CpuCores is averaged over a ~20s sliding window so brief pauses between build
+// or test steps do not flash 0 cores, while older bursts slide out after 20s.
+func TestObserveAveragesCPUCoresOver20sWindow(t *testing.T) {
+	now := time.Unix(1795300000, 0)
+	e := benchEngine(t, fake.NewIsolation("4-7", 4))
+	e.cfg.Now = func() time.Time { return now }
+	c := e.newCommand(&pb.CommandRecord{
+		Command: &pb.Command{Id: "c-avg", State: running},
+		Volume:  "ws/w",
+	})
+	e.commands[c.cmd().Id] = c
+
+	t0 := now
+	var nanos uint64
+	e.observe(t.Context(), c, unit.State{Loaded: true, Running: true, CPUNanos: nanos}, t0)
+
+	// Burn 10 cores for 10 seconds -> 10.0 cores.
+	for i := 1; i <= 10; i++ {
+		nanos += 10 * uint64(time.Second)
+		e.observe(t.Context(), c, unit.State{Loaded: true, Running: true, CPUNanos: nanos}, t0.Add(time.Duration(i)*time.Second))
+	}
+	if got := c.cmd().CpuCores; got < 9.99 || got > 10.01 {
+		t.Fatalf("CpuCores after 10s at 10 cores = %.4f, want 10.0", got)
+	}
+
+	// Brief 2-second lull (0 CPU burned): average stays ~8.33 cores instead of dropping to 0.
+	e.observe(t.Context(), c, unit.State{Loaded: true, Running: true, CPUNanos: nanos}, t0.Add(12*time.Second))
+	if got := c.cmd().CpuCores; got < 8.30 || got > 8.36 {
+		t.Fatalf("CpuCores after 2s lull = %.4f, want ~8.33 (must not drop to 0)", got)
+	}
+
+	// Burn 2 cores/sec for the next 20s (t=13..32): old 10-core burst slides out,
+	// leaving the 20s rolling average at 2.0 cores.
+	for i := 13; i <= 32; i++ {
+		nanos += 2 * uint64(time.Second)
+		e.observe(t.Context(), c, unit.State{Loaded: true, Running: true, CPUNanos: nanos}, t0.Add(time.Duration(i)*time.Second))
+	}
+	if got := c.cmd().CpuCores; got < 1.99 || got > 2.01 {
+		t.Fatalf("CpuCores after 20s at 2 cores = %.4f, want 2.0", got)
+	}
+}
+
 // Back-to-back measurements take turns with the work they hold back (issue
 // 40): work that waits out one, queued beside it or parked, goes before the
 // next, which waits for it to end; and time queued waiting on a measurement

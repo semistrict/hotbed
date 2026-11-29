@@ -452,14 +452,18 @@ type workspace struct {
 	releaseQueued bool          // guarded by e.mu: background release goroutine is queued
 	releaseDone   chan struct{} // guarded by e.mu: closed when in-flight ReleaseWorkspace finishes
 	releaseErr    error         // guarded by e.mu: error from the last ReleaseWorkspace attempt
-	// vmUsed says a command has started in the workspace's current VM, so
-	// the next command needs a new one. Guarded by e.mu.
+	// vmUsed says a command has started in the workspace's current VM.
+	// Guarded by e.mu.
 	vmUsed bool
 	// vmMeasured says a measurement started in the workspace's current VM,
 	// which runs in the measurement's slice, its vCPUs pinned to the
 	// measurement CPUs: it stops once nothing runs in it, a shell open in
 	// it or not, and no measurement starts until it has. Guarded by e.mu.
 	vmMeasured bool
+	// vmSized says the workspace's current VM booted with custom --vm-cpus or
+	// --vm-mem, so it stops once its command ends rather than being reused by
+	// a default-sized command. Guarded by e.mu.
+	vmSized bool
 	// vmRetryAt is when to try again to stop its VM after stopping failed.
 	// Guarded by e.mu.
 	vmRetryAt time.Time
@@ -482,12 +486,17 @@ type workspace struct {
 
 func (w *workspace) ws() *pb.Workspace { return w.rec.Workspace }
 
+// cpuSample is one cumulative CPU-nanosecond reading for a running command.
+type cpuSample struct {
+	at    time.Time
+	nanos uint64
+}
+
 // command is a command and what only the worker needs about it.
 type command struct {
 	rec *pb.CommandRecord
 
-	cpuNanos uint64
-	cpuAt    time.Time
+	cpuSamples []cpuSample
 	// idle is what is seen of it while it holds much of the node's memory,
 	// to stop it should it sit idle on it (stopIdleHogs). Guarded by e.mu.
 	idle       idleWatch
@@ -904,6 +913,9 @@ func (e *Engine) Run(ctx context.Context) {
 	e.mu.Unlock()
 	e.thawStrays(ctx)
 	e.settleBench(ctx)
+	// Poll surviving commands right away so heartbeats report live memory/CPU
+	// without waiting for the first 1s tick after a worker self-upgrade.
+	e.step(ctx)
 	// Volumes left busy before a restart go now, not two minutes on.
 	e.collectSoon()
 	for {
