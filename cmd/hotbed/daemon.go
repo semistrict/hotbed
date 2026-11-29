@@ -92,6 +92,8 @@ func (c *daemonRunCmd) Exec(ctx context.Context, d deps) (any, error) {
 		DisableT3Bridge: c.NoT3Bridge,
 		DisableWorker:   c.NoWorker,
 		Exe:             exe,
+		SelfUpgrade:     c.ExitOnUpgrade && d.build > 0,
+		Build:           d.build,
 		DisableMenubar:  c.NoMenubar,
 		Logger:          slog.Default(),
 		OpenURL:         opener,

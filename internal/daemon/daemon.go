@@ -44,6 +44,14 @@ type Config struct {
 	// Release is the machined a Mac's worker runs on; macworker.Pinned if
 	// zero.
 	Release macworker.Release
+	// SelfUpgrade lets the daemon follow the controller's build itself when
+	// its worker is not running (e.g. a Mac whose machined/worker cannot start
+	// on a bad supervisor build, board 14918). Only active when Build > 0 and
+	// Exe != "".
+	SelfUpgrade     bool
+	Build           int64
+	UpgradeInterval time.Duration
+	DownloadClient  *http.Client
 }
 
 // Daemon runs all local host background services under one process:
@@ -245,6 +253,15 @@ func (d *Daemon) Run(ctx context.Context) error {
 		go func() {
 			defer wg.Done()
 			d.runMenubar(runCtx)
+		}()
+	}
+
+	// 4. Fallback self-upgrade when the worker is not running (board 14918).
+	if d.cfg.SelfUpgrade && d.cfg.Build > 0 && d.cfg.Exe != "" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			d.runSelfUpgradeLoop(runCtx)
 		}()
 	}
 
