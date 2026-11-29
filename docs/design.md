@@ -409,7 +409,7 @@ for a VM command that includes what its VM keeps from the host after its guest i
 while keeping less than a core busy for each 6 GiB of it, on average over the last five minutes, is
 stopped (cancelled) as the node's own intervention, its diagnostics taken first. A thrashing or hung
 command is caught too. Dev servers, interactive (`--tty`) commands, measurements, frozen (paused or
-held) commands, and runs with `--keep-idle` are exempt; base builds are not.
+held) commands, base builds (bounded by their own time limit) and runs with `--keep-idle` are exempt.
 Beneath all that, the work slice itself is bounded (`MemoryHigh=`, `MemoryMax=`, and `MemorySwapMax=`
 on zram hosts at its start), leaving the host an eighth of its RAM (at least 1 GiB) for OS headroom,
 an eighth (or `cladefsd`'s floor if larger) for `cladefsd`'s protected DAX cache, and a 3:1

@@ -97,11 +97,15 @@ func (w *idleWatch) wasteful() (over time.Duration, cores float64, reserved int6
 // frozen, held or paused, uses no CPU by design), not being stopped, paused
 // or resumed already, not asked to be kept, and not a dev server, an
 // interactive command or a measurement, which may rightly sit on what they
-// reserve while idle. Call with e.mu held.
+// reserve while idle, nor a base's freshen. A freshen is the node's own work,
+// which no one launched and no one can rerun with --keep-idle; its hard time
+// limit bounds one that hangs, and a freshen stopped part way is lost work
+// that the next run only starts over (issue 49: stopped on every attempt, no
+// cladefs base could be built). Call with e.mu held.
 func idleHogWatched(c *command) bool {
 	cmd := c.cmd()
 	return cmd.State == running && !c.stopping && !c.intervening && !c.deactivating &&
-		!cmd.Limits.GetKeepIdle() && cmd.Kind != "server" && !cmd.TtyInput && !cmd.Bench
+		!cmd.Limits.GetKeepIdle() && cmd.Kind != "server" && cmd.Kind != "freshen" && !cmd.TtyInput && !cmd.Bench
 }
 
 // watchIdle records in c's idle watch its sample st, taken at at, after

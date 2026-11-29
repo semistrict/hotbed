@@ -137,7 +137,8 @@ func TestACommandThatStopsComputingIsStoppedOnceItsAverageFalls(t *testing.T) {
 
 // Reserving a quarter of the node or less does not count; nor does sitting
 // idle frozen, as a dev server, an interactive command or a measurement,
-// which may rightly wait on what they hold, or when its run asked to be kept.
+// which may rightly wait on what they hold, as a base's freshen, the node's
+// own work (issue 49), or when its run asked to be kept.
 func TestUsingLittleCPUForMuchMemoryExemptions(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -150,6 +151,7 @@ func TestUsingLittleCPUForMuchMemoryExemptions(t *testing.T) {
 		{"a dev server", func(_ *fake.Units, c *command) { c.cmd().Kind = "server" }, running},
 		{"an interactive command", func(_ *fake.Units, c *command) { c.cmd().TtyInput = true }, running},
 		{"a measurement", func(_ *fake.Units, c *command) { c.cmd().Bench = true }, running},
+		{"a base's freshen", func(_ *fake.Units, c *command) { c.cmd().Kind = "freshen" }, running},
 		{"run with --keep-idle", func(_ *fake.Units, c *command) { c.cmd().Limits.KeepIdle = true }, running},
 		{"paused by its soft time limit", func(_ *fake.Units, c *command) { c.cmd().Limits.SoftLimitSeconds = 60 }, paused},
 	} {
