@@ -252,8 +252,9 @@ func (b cloudBoot) takeSecrets() (*pb.CladefsSecrets, error) {
 	return hotbedv1connect.NewCloudServiceClient(conn).TakeCloudBootSecrets(b.c.t.Context(), &pb.TakeCloudBootSecretsRequest{Hostname: b.hostname})
 }
 
-// join joins as its worker and beats once, so it is online.
-func (b cloudBoot) join() {
+// join joins as its worker and beats once, so it is online, and returns a
+// heartbeat as that worker reporting activity in flight.
+func (b cloudBoot) join() (beat func(*pb.NodeActivity)) {
 	b.c.t.Helper()
 	const nodeID = "wcloudnode1"
 	addr := strings.TrimPrefix(b.c.ctrlSrv.URL, "http://")
@@ -269,12 +270,18 @@ func (b cloudBoot) join() {
 	if err != nil {
 		b.c.t.Fatal(err)
 	}
-	if _, err := as.Heartbeat(b.c.t.Context(), &pb.HeartbeatRequest{
-		ClusterId: joined.ClusterId,
-		Resources: &pb.Resources{Arch: "amd64", Cpus: 12, MemoryBytes: 32 << 30, Os: "linux"},
-	}); err != nil {
-		b.c.t.Fatal(err)
+	beat = func(a *pb.NodeActivity) {
+		b.c.t.Helper()
+		if _, err := as.Heartbeat(b.c.t.Context(), &pb.HeartbeatRequest{
+			ClusterId: joined.ClusterId,
+			Resources: &pb.Resources{Arch: "amd64", Cpus: 12, MemoryBytes: 32 << 30, Os: "linux"},
+			Activity:  a,
+		}); err != nil {
+			b.c.t.Fatal(err)
+		}
 	}
+	beat(nil)
+	return beat
 }
 
 const cloudEnvSecret = "CLADEFSD_BUCKET=s3://cells/prod\nCLADEFSD_TOKEN=1\nAWS_SECRET_ACCESS_KEY=bucket-secret\n"
@@ -526,6 +533,64 @@ func TestCloudNodeLifecycle(t *testing.T) {
 	c.ok(&cfg, "config", "show", host)
 	if len(cfg.Nodes) != 0 {
 		t.Fatalf("config show %s once its server is gone still has its VM config: %+v", host, cfg.Nodes)
+	}
+}
+
+// A cloud node's server stays as long as anything runs there, however long
+// past its idle_destroy_after, its idle time restarting on every pass, not
+// only when new work comes: here a fork and then a background freshen the
+// worker reports in flight, which no list of the controller's shows (a node
+// once went for "no work for 30m" while it spent 15m provisioning a base
+// image). Once nothing runs there, it goes after idle_destroy_after.
+func TestCloudNodeStaysWhileWorkRunsOnIt(t *testing.T) {
+	c, vultr := newCloudCluster(t)
+	c.setCloudSecrets()
+	c.okIn(cloudSystemConfig, nil, "config", "set")
+	var n pb.CloudNode
+	c.ok(&n, "cloud", "create")
+	boot := cloudBoot{c: c, hostname: n.Hostname, token: bootScriptValue(t, vultr.bootScript(), "TOKEN")}
+	vultr.activate("bm-1")
+	c.tickCloud()
+	if err := boot.report("configuring the worker", "", "/var/lib/cladefsd/cells/hotbed"); err != nil {
+		t.Fatal(err)
+	}
+	beat := boot.join()
+	c.tickCloud()
+	var ls pb.ListCloudNodesResponse
+	c.ok(&ls, "cloud", "ls")
+	if len(ls.Nodes) != 1 || ls.Nodes[0].State != pb.CloudNodeState_CLOUD_NODE_STATE_READY {
+		t.Fatalf("cloud ls once joined: %+v", ls.Nodes)
+	}
+	pass := func(a *pb.NodeActivity) {
+		t.Helper()
+		c.heartbeat() // the worker Vultr is reached through stays online
+		beat(a)
+		c.tickCloud()
+	}
+	for i := range 24 { // 2h, four times its 30m
+		c.clock.advance(5 * time.Minute)
+		a := &pb.NodeActivity{Forks: 1}
+		if i >= 12 {
+			a = &pb.NodeActivity{Freshens: 1}
+		}
+		pass(a)
+		if got := vultr.deleted(); len(got) != 0 {
+			t.Fatalf("its server was deleted %s in, with %v in flight", time.Duration(i+1)*5*time.Minute, a)
+		}
+	}
+	c.clock.advance(29 * time.Minute)
+	pass(nil)
+	if got := vultr.deleted(); len(got) != 0 {
+		t.Fatalf("its server was deleted 29m after its work ended: %v", got)
+	}
+	c.clock.advance(2 * time.Minute)
+	pass(nil)
+	if got := vultr.deleted(); len(got) != 1 || got[0] != "bm-1" {
+		t.Fatalf("the provider deleted %v, want bm-1 once idle 31m", got)
+	}
+	c.ok(&ls, "cloud", "ls")
+	if len(ls.Nodes) != 1 || ls.Nodes[0].Detail != "no work for 30m" {
+		t.Fatalf("cloud ls once idle 31m: %+v", ls.Nodes)
 	}
 }
 

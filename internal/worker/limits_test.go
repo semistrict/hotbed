@@ -519,3 +519,24 @@ func TestQueuedBehindItsWorkspaceSetupIsNotCancelledAt15Minutes(t *testing.T) {
 		t.Fatalf("c-fork after 15m preparing with no setup: %v (%s), want cancelled", got.State, got.Reason)
 	}
 }
+
+// A heartbeat counts the work in flight on the node (what keeps a cloud
+// node's server): what a restart would cut short, a base capture too, and
+// besides it dev servers and paused commands, which a restart keeps.
+func TestHeartbeatCountsTheWorkInFlight(t *testing.T) {
+	now := time.Unix(1795300000, 0)
+	e := limited(t, &now) // c-1 runs in w
+	if a := e.Heartbeat("cl").GetActivity(); a.GetCommands() != 1 || a.GetCaptures() != 0 {
+		t.Fatalf("activity with c-1 running = %v, want 1 command", a)
+	}
+	e.mu.Lock()
+	e.commands["c-1"].cmd().Kind = "server"
+	e.workspaces["w"].capturing = true
+	e.mu.Unlock()
+	if h := e.restartHold(); h.commands != 0 || h.captures != 1 {
+		t.Fatalf("restart hold with a dev server and a capture = %+v, want the capture alone", h)
+	}
+	if a := e.Heartbeat("cl").GetActivity(); a.GetCommands() != 1 || a.GetCaptures() != 1 {
+		t.Fatalf("activity with a dev server and a capture = %v, want both counted", a)
+	}
+}

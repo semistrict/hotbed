@@ -1252,7 +1252,7 @@ Rent a bare-metal server and make it a worker. It takes some 10 to 20 minutes: t
 | --- | --- | --- |
 | `--plan` |  | A plan of hotbed cloud offers (default: vbm-6c-32gb-amd, the EPYC 4245P). |
 | `--region` |  | Its region (default ewr, New Jersey). |
-| `--idle-destroy-after` |  | How long it may have no work before it is deleted, such as 30m or 2h; 0 never (default 30m). |
+| `--idle-destroy-after` |  | How long it may have no work before it is deleted, such as 30m or 2h; 0 never (default 30m). Anything running on it counts as work, and its idle time starts only once all of it has ended: commands, dev servers, shells, base builds and freshens, forks and captures. |
 
 ### `hotbed cloud ls`
 

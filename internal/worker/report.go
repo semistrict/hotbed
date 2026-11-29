@@ -49,6 +49,7 @@ func (e *Engine) Heartbeat(clusterID string) *pb.HeartbeatRequest {
 		h.DaemonLogs = e.cfg.DaemonLogs.Summary(host, "worker", host)
 	}
 	h.Admission = e.admission()
+	h.Activity = e.activityLocked().proto()
 	h.ReservedMemoryBytes = e.reserved()
 	if room, _, ok := e.diskRoom(); ok {
 		h.DiskRoomBytes = &room

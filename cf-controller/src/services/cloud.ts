@@ -27,6 +27,7 @@ import {
 	WorkspaceState,
 	BaseState,
 	type CloudNode,
+	type HeartbeatRequest,
 	type ManagedArtifact,
 	type Stamp,
 } from "../gen/hotbed/v1/hotbed_pb.ts";
@@ -116,8 +117,18 @@ function artifact(what: string, a: ManagedArtifact | undefined): BootArtifact {
 	return { url: a.url, path: a.path, sha256: a.sha256 };
 }
 
-/** What keeps a cloud node's server: commands, workspaces in use or being made, bases building. */
-function hasWork(ctrl: ControllerContext, nodeId: string): boolean {
+/**
+ * What keeps a cloud node's server: anything in flight there, as its last
+ * heartbeat counts it (activity: commands, shells, base builds, freshens,
+ * forks, captures), or as the controller knows of it (commands, workspaces in
+ * use or being made, bases building). Checked on every pass, so its idle
+ * time restarts for as long as anything runs there, not only when new work
+ * comes: a node once went for "no work for 30m" while it spent 15m
+ * provisioning a base image no list showed.
+ */
+export function hasWork(ctrl: ControllerContext, nodeId: string, hb?: HeartbeatRequest): boolean {
+	const a = hb?.activity;
+	if (a && a.commands + a.shells + a.bases + a.freshens + a.forks + a.captures > 0) return true;
 	const v = ctrl.store.nodeState.view(nodeId);
 	const live = [
 		CommandState.QUEUED,
@@ -348,7 +359,7 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 			}
 			case CloudNodeState.READY: {
 				// Only a worker online works: a dead one's last commands never end.
-				if (online && n.nodeId && hasWork(ctrl, n.nodeId)) {
+				if (online && n.nodeId && hasWork(ctrl, n.nodeId, row?.hb)) {
 					n.lastWorkAt = BigInt(nowMs);
 					break;
 				}

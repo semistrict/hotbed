@@ -26,41 +26,68 @@ type restartHold struct {
 	forks    int // workspaces being forked
 	commands int // commands queued, being started, running or parked
 	shells   int // interactive shells
+	captures int // workspaces being captured as a project's base
 }
 
 func (h restartHold) none() bool {
-	return h.bases == 0 && h.freshens == 0 && h.forks == 0 && h.commands == 0 && h.shells == 0
+	return h.bases == 0 && h.freshens == 0 && h.forks == 0 && h.commands == 0 && h.shells == 0 && h.captures == 0
 }
 
 func (h restartHold) attrs() []any {
-	return []any{"bases", h.bases, "freshens", h.freshens, "forks", h.forks, "commands", h.commands, "shells", h.shells}
+	return []any{"bases", h.bases, "freshens", h.freshens, "forks", h.forks, "commands", h.commands, "shells", h.shells, "captures", h.captures}
 }
 
-// restartHold is the work a restart would disrupt now. Paused commands and
-// server commands (which run on for good) hold none.
+// restartHold is the work a restart would disrupt now (activityLocked).
 func (e *Engine) restartHold() restartHold {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	var h restartHold
+	return e.activityLocked().restartHold
+}
+
+// activity is the work in flight on the node: what a restart would disrupt
+// (restartHold) and, besides it, what runs on through one: paused and server
+// commands, which a restart keeps. A cloud node's server stays while any of
+// it is there (HeartbeatRequest.activity).
+type activity struct {
+	restartHold
+	lasting int // paused and server commands
+}
+
+func (a activity) proto() *pb.NodeActivity {
+	return &pb.NodeActivity{
+		Commands: int32(a.commands + a.lasting), Shells: int32(a.shells), Bases: int32(a.bases),
+		Freshens: int32(a.freshens), Forks: int32(a.forks), Captures: int32(a.captures),
+	}
+}
+
+// activityLocked counts the work in flight now. Call with e.mu held.
+func (e *Engine) activityLocked() activity {
+	var a activity
 	for _, c := range e.commands {
 		cmd := c.cmd()
-		if c.admitting || (api.Live(cmd.State) && cmd.State != paused && cmd.Kind != "server") {
-			h.commands++
+		switch {
+		case c.admitting || (api.Live(cmd.State) && cmd.State != paused && cmd.Kind != "server"):
+			a.commands++
+		case api.Live(cmd.State):
+			a.lasting++
 		}
 	}
-	h.shells = len(e.shells)
+	a.shells = len(e.shells)
 	for _, b := range e.bases {
 		if b.State == building || e.finalizingBases[b.Id] {
-			h.bases++
+			a.bases++
 		}
 	}
-	h.freshens = len(e.bgFreshenCancels)
+	a.freshens = len(e.bgFreshenCancels)
 	for _, w := range e.workspaces {
 		if w.forking {
-			h.forks++
+			a.forks++
+		}
+		if w.capturing {
+			a.captures++
 		}
 	}
-	return h
+	return a
 }
 
 // restartReady says whether a restart waits and eng is idle now, so the

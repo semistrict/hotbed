@@ -3233,6 +3233,28 @@ message HeartbeatRequest {
   // The bucket its cladefs daemon keeps its cells in, and the secrets it
   // runs with; unset when it runs none.
   CladefsStore cladefs_store = 24;
+  // The work in flight on it now, as the worker sees it: what keeps a cloud
+  // node's server, beside the commands, workspaces and bases the controller
+  // knows of. Unset from a worker built before it.
+  NodeActivity activity = 25;
+}
+
+// Work in flight on a node, by kind: anything above zero is work running
+// there.
+message NodeActivity {
+  // Commands queued, being started, running, parked or paused, dev servers
+  // too.
+  int32 commands = 1;
+  // Interactive shells open.
+  int32 shells = 2;
+  // Bases being built or finalized.
+  int32 bases = 3;
+  // Background base freshens.
+  int32 freshens = 4;
+  // Workspaces being forked.
+  int32 forks = 5;
+  // Workspaces being captured as a project's base.
+  int32 captures = 6;
 }
 
 message HeartbeatResponse {
@@ -7914,7 +7936,9 @@ message CreateCloudNodeRequest {
   // Its region (default ewr, New Jersey).
   string region = 2;
   // How long it may have no work before it is deleted, such as 30m or 2h;
-  // 0 never (default 30m).
+  // 0 never (default 30m). Anything running on it counts as work, and its
+  // idle time starts only once all of it has ended: commands, dev servers,
+  // shells, base builds and freshens, forks and captures.
   string idle_destroy_after = 3 [(param) = {name: "idle-destroy-after"}];
   // The session making it; empty for a person.
   string session_id = 4 [(param) = {
