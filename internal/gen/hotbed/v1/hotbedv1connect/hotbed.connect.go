@@ -233,6 +233,9 @@ const (
 	// WorkspaceServiceUpgradeSystemProcedure is the procedure name of the WorkspaceService's
 	// UpgradeSystem RPC.
 	WorkspaceServiceUpgradeSystemProcedure = "/hotbed.v1.WorkspaceService/UpgradeSystem"
+	// WorkspaceServiceRelayCloudRequestProcedure is the procedure name of the WorkspaceService's
+	// RelayCloudRequest RPC.
+	WorkspaceServiceRelayCloudRequestProcedure = "/hotbed.v1.WorkspaceService/RelayCloudRequest"
 	// ScheduleServicePutScheduleProcedure is the procedure name of the ScheduleService's PutSchedule
 	// RPC.
 	ScheduleServicePutScheduleProcedure = "/hotbed.v1.ScheduleService/PutSchedule"
@@ -2507,6 +2510,13 @@ var (
 			Procedure:  WorkspaceServiceUpgradeSystemProcedure,
 		}
 	})
+	workspaceServiceRelayCloudRequestSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("WorkspaceService").Methods().ByName("RelayCloudRequest"),
+			Procedure:  WorkspaceServiceRelayCloudRequestProcedure,
+		}
+	})
 )
 
 // WorkspaceServiceClient is a client for the hotbed.v1.WorkspaceService service.
@@ -2604,6 +2614,12 @@ type WorkspaceServiceClient interface {
 	// UpgradeSystem executes an explicit disruptive host cladefs/system upgrade
 	// on this worker. Called only by the controller on behalf of ClusterService.UpgradeSystem.
 	UpgradeSystem(context.Context, *v1.WorkerUpgradeSystemRequest) (*v1.NodeSystemUpgrade, error)
+	// RelayCloudRequest makes one of the controller's calls to a cloud
+	// provider's API from this worker, whose network the provider accepts:
+	// Vultr refuses every request from Cloudflare Workers. Only to the
+	// providers' API hosts (EngineConfig.RelayHosts). Called only by the
+	// controller (CloudService).
+	RelayCloudRequest(context.Context, *v1.RelayCloudRequestRequest) (*v1.RelayCloudRequestResponse, error)
 }
 
 // NewWorkspaceServiceClient constructs a client for the hotbed.v1.WorkspaceService service.
@@ -2820,6 +2836,12 @@ type WorkspaceServiceHandler interface {
 	// UpgradeSystem executes an explicit disruptive host cladefs/system upgrade
 	// on this worker. Called only by the controller on behalf of ClusterService.UpgradeSystem.
 	UpgradeSystem(context.Context, *v1.WorkerUpgradeSystemRequest) (*v1.NodeSystemUpgrade, error)
+	// RelayCloudRequest makes one of the controller's calls to a cloud
+	// provider's API from this worker, whose network the provider accepts:
+	// Vultr refuses every request from Cloudflare Workers. Only to the
+	// providers' API hosts (EngineConfig.RelayHosts). Called only by the
+	// controller (CloudService).
+	RelayCloudRequest(context.Context, *v1.RelayCloudRequestRequest) (*v1.RelayCloudRequestResponse, error)
 }
 
 // RegisterWorkspaceServiceHandler registers svc as the hotbed.v1.WorkspaceService implementation on
@@ -2854,6 +2876,7 @@ func RegisterWorkspaceServiceHandler(server *connect.Server, svc WorkspaceServic
 		connect.Method{Spec: workspaceServiceGetProfileSpec(), Handler: adapter.getProfile},
 		connect.Method{Spec: workspaceServiceGetDaemonLogsSpec(), Handler: adapter.getDaemonLogs},
 		connect.Method{Spec: workspaceServiceUpgradeSystemSpec(), Handler: adapter.upgradeSystem},
+		connect.Method{Spec: workspaceServiceRelayCloudRequestSpec(), Handler: adapter.relayCloudRequest},
 	)
 }
 
@@ -3044,6 +3067,10 @@ func (UnimplementedWorkspaceServiceHandler) GetDaemonLogs(context.Context, *v1.G
 
 func (UnimplementedWorkspaceServiceHandler) UpgradeSystem(context.Context, *v1.WorkerUpgradeSystemRequest) (*v1.NodeSystemUpgrade, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.WorkspaceService.UpgradeSystem is not implemented")
+}
+
+func (UnimplementedWorkspaceServiceHandler) RelayCloudRequest(context.Context, *v1.RelayCloudRequestRequest) (*v1.RelayCloudRequestResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.WorkspaceService.RelayCloudRequest is not implemented")
 }
 
 type workspaceServiceClient struct {
@@ -3261,6 +3288,14 @@ func (c *workspaceServiceClient) GetDaemonLogs(ctx context.Context, req *v1.GetD
 func (c *workspaceServiceClient) UpgradeSystem(ctx context.Context, req *v1.WorkerUpgradeSystemRequest) (*v1.NodeSystemUpgrade, error) {
 	var res v1.NodeSystemUpgrade
 	if err := c.client.CallUnary(ctx, workspaceServiceUpgradeSystemSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *workspaceServiceClient) RelayCloudRequest(ctx context.Context, req *v1.RelayCloudRequestRequest) (*v1.RelayCloudRequestResponse, error) {
+	var res v1.RelayCloudRequestResponse
+	if err := c.client.CallUnary(ctx, workspaceServiceRelayCloudRequestSpec(), req, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil
@@ -3566,6 +3601,18 @@ func (h workspaceServiceHandler) upgradeSystem(ctx context.Context, _ connect.Sp
 		return err
 	}
 	res, err := h.svc.UpgradeSystem(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h workspaceServiceHandler) relayCloudRequest(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.RelayCloudRequestRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.RelayCloudRequest(ctx, &req)
 	if err != nil {
 		return err
 	}

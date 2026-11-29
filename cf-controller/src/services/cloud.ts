@@ -18,6 +18,8 @@ import {
 	ListCloudNodesResponseSchema,
 	ListCloudOffersResponseSchema,
 	ListCloudSecretsResponseSchema,
+	RelayCloudRequestRequestSchema,
+	RelayCloudRequestResponseSchema,
 	ReportCloudBootResponseSchema,
 	StampSchema,
 	WorkerConfigSchema,
@@ -30,7 +32,7 @@ import {
 } from "../gen/hotbed/v1/hotbed_pb.ts";
 import { isOrgAdminCaller, sha256Hex, type CallerIdentity } from "../auth.ts";
 import { renderBootstrap, type BootArtifact } from "../cloud/bootstrap.ts";
-import type { CloudInstance, CloudProvider } from "../cloud/vultr.ts";
+import type { CloudFetch, CloudInstance, CloudProvider } from "../cloud/vultr.ts";
 import { ORIGIN_KEY, getCaller } from "../connect-adapter.ts";
 import type { ControllerContext } from "../context.ts";
 import { parseDurationMs } from "../durations.ts";
@@ -63,6 +65,8 @@ const DEFAULT_IDLE_DESTROY_MS = 30 * 60_000;
 const ORDER_UNCONFIRMED_MS = 15 * 60_000;
 /** How often the provider is swept for strays while no cloud node is up. */
 const SWEEP_EVERY_MS = 10 * 60_000;
+/** How long a call relayed through a worker may take (the worker's own limit is 60s). */
+const RELAY_TIMEOUT_MS = 90_000;
 /** How long a deleted cloud node stays in cloud ls --all. */
 const KEEP_DESTROYED_MS = 7 * 24 * 3_600_000;
 /** How long the join token a server's first boot uses lives. */
@@ -134,6 +138,49 @@ export function defaultCloudPlan(inStock: readonly string[]): string {
 export function idleDestroyMs(raw: string): number {
 	const s = raw.trim();
 	return s === "0" ? 0 : parseDurationMs(s, "--idle-destroy-after", "30m, 2h, or 0 for never");
+}
+
+/**
+ * A CloudFetch through an online worker that is no cloud node: Vultr
+ * refuses the controller's own network (Cloudflare's). The worker sees the
+ * call, the API key in it too, so a rented cloud node never relays one.
+ */
+export function workerRelay(ctrl: ControllerContext): CloudFetch {
+	return async (method, url, headers, body) => {
+		const cloudNodeIds = new Set(
+			ctrl.store.cloud
+				.list()
+				.map((n) => n.nodeId)
+				.filter(Boolean),
+		);
+		const relay = ctrl.store.fleet
+			.list()
+			.map((r) => ctrl.withOnline(r.node))
+			.filter((n) => n.online && !cloudNodeIds.has(n.id) && ctrl.tunnel.isConnected(n.id))
+			.sort((a, b) => a.hostname.localeCompare(b.hostname))[0];
+		if (!relay) {
+			throw hotbedError(
+				ErrorCode.ProviderFailed,
+				"no worker is online to reach Vultr through: Vultr refuses the controller's own network (Cloudflare)",
+				{ retryable: true },
+			).withSuggestion("start a worker that is no cloud node (hotbed nodes), then try again");
+		}
+		const res = await ctrl.tunnel.callUnary(
+			relay.id,
+			relay.hostname,
+			"/hotbed.v1.WorkspaceService/RelayCloudRequest",
+			RelayCloudRequestRequestSchema,
+			create(RelayCloudRequestRequestSchema, {
+				method,
+				url,
+				headers,
+				body: body === undefined ? new Uint8Array() : new TextEncoder().encode(body),
+			}),
+			RelayCloudRequestResponseSchema,
+			RELAY_TIMEOUT_MS,
+		);
+		return { status: res.status, text: new TextDecoder().decode(res.body) };
+	};
 }
 
 /** Links the cloud node whose first boot authenticated with joinTokenId to the node it joined as. */

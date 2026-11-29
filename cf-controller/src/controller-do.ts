@@ -51,7 +51,7 @@ import {
 	type BoardServiceBundle,
 } from "./services/board.ts";
 import { VULTR_API_BASE, VultrProvider } from "./cloud/vultr.ts";
-import { createCloudService, type CloudServiceBundle } from "./services/cloud.ts";
+import { createCloudService, workerRelay, type CloudServiceBundle } from "./services/cloud.ts";
 import { createClusterService } from "./services/cluster.ts";
 import { createGitAuthService } from "./services/gitauth.ts";
 import { createIssueService } from "./services/issues.ts";
@@ -221,10 +221,12 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 		this.scheduleRunner = schedSvc.runner;
 		this.boardSvc = createBoardService(this.ctrl, this.ctx.storage);
 		this.ctrl.boardCountsFn = () => this.boardSvc.store.projectBoardCounts(this.ctrl.now());
+		const relay = workerRelay(this.ctrl);
 		this.cloudSvc = createCloudService(this.ctrl, {
 			provider: (apiKey) =>
 				new VultrProvider(
 					apiKey,
+					relay,
 					this.test.vultrApiBase ?? ((this.env.VULTR_API_BASE ?? "").trim() || VULTR_API_BASE),
 				),
 		});

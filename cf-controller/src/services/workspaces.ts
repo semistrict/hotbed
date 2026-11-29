@@ -2256,6 +2256,13 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 				"WorkspaceService.UpgradeSystem is an internal controller-to-worker RPC",
 			).withSuggestion("run `hotbed system upgrade` instead");
 		},
+
+		relayCloudRequest() {
+			throw hotbedError(
+				ErrorCode.NotAuthorized,
+				"WorkspaceService.RelayCloudRequest is an internal controller-to-worker RPC",
+			).withSuggestion("use hotbed cloud, which relays its Vultr calls through a worker");
+		},
 	};
 
 	return {

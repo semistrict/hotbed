@@ -138,6 +138,9 @@ type EngineConfig struct {
 	// ScratchDisk is where measurements keep their stores (the bench
 	// config's disk): chrooted commands see it at the same path.
 	ScratchDisk string
+	// RelayHosts are the hosts RelayCloudRequest reaches for the
+	// controller (host or host:port); empty for DefaultRelayHosts.
+	RelayHosts []string
 	// BaseSpec is the shared rootfs every workspace starts from, whichever
 	// runtime makes it: the image, user and IDs cladefsd builds base cells
 	// from. NewEngine sets it to BaseImage's Spec when BaseImage is set.

@@ -86,7 +86,11 @@ hotbed cloud offers --region ewr                    # what is in stock, and its 
 hotbed cloud create                                 # the default plan in New Jersey
 ```
 
-Cloud nodes join no cladefs peer mesh: they read bases from the bucket.
+Vultr refuses every request from Cloudflare Workers (an nginx 403 at its edge, whatever the key),
+so the controller makes its Vultr calls through an online worker that is no cloud node
+(`RelayCloudRequest` over the worker's tunnel; the worker sees the API key in each call). With no
+such worker online, nothing can be created or deleted until one is. The key's access control on
+Vultr must allow any IP. Cloud nodes join no cladefs peer mesh: they read bases from the bucket.
 
 ## Measurements
 

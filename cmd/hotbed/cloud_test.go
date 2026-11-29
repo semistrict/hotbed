@@ -21,6 +21,7 @@ import (
 	"github.com/semistrict/hotbed/internal/api"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/gen/hotbed/v1/hotbedv1connect"
+	"github.com/semistrict/hotbed/internal/worker"
 )
 
 const fakeVultrKey = "vultr-test-key"
@@ -291,7 +292,13 @@ func newCloudCluster(t *testing.T) (*cluster, *fakeVultr) {
 	t.Helper()
 	vultr := newFakeVultr(t)
 	cache, _ := publishBuild(t, 7)
-	c := newClusterWith(t, clusterOpts{server: func(s *testServerConfig) { s.Builds, s.Build = cache, 7 }})
+	// The controller reaches Vultr only through a worker (Vultr refuses
+	// Cloudflare's network): this one relays to the fake.
+	fakeHost := strings.TrimPrefix(vultr.srv.URL, "http://")
+	c := newClusterWith(t, clusterOpts{
+		server: func(s *testServerConfig) { s.Builds, s.Build = cache, 7 },
+		engine: []func(*worker.EngineConfig){func(cfg *worker.EngineConfig) { cfg.RelayHosts = []string{fakeHost} }},
+	})
 	if err := c.harness.DoJSON(t.Context(), c.doName, http.MethodPost, "/__test/config", map[string]any{"vultrApiBase": vultr.srv.URL}, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -440,6 +447,7 @@ func TestCloudNodeLifecycle(t *testing.T) {
 
 	// 31 minutes with no work: its server is deleted, and once gone its node retired.
 	c.clock.advance(31 * time.Minute)
+	c.heartbeat() // the worker Vultr is reached through stays online
 	c.tickCloud()
 	if got := vultr.deleted(); len(got) != 1 || got[0] != "bm-1" {
 		t.Fatalf("the provider deleted %v, want bm-1", got)
@@ -504,11 +512,13 @@ func TestCloudNodeDestroyAndFailedBoot(t *testing.T) {
 		t.Fatalf("cloud ls after a failed first boot: %+v", ls.Nodes)
 	}
 	c.clock.advance(time.Hour)
+	c.heartbeat() // the worker Vultr is reached through stays online
 	c.tickCloud()
 	if got := vultr.deleted(); len(got) != 1 {
 		t.Fatalf("a failed node's server was deleted within its 2h: %v", got)
 	}
 	c.clock.advance(61 * time.Minute)
+	c.heartbeat() // the worker Vultr is reached through stays online
 	c.tickCloud()
 	if got := vultr.deleted(); len(got) != 2 || got[1] != "bm-2" {
 		t.Fatalf("the provider deleted %v, want bm-2 too once failed for 2h", got)
@@ -583,4 +593,16 @@ func TestCloudServersNeverLeftRunning(t *testing.T) {
 		t.Fatalf("cloud ls once its server is gone: exit %d, stdout %q, stderr %q", code, out, stderr)
 	}
 	c.okIn(fakeVultrKey, nil, "cloud", "set-secret", "vultr", "--file", "-")
+}
+
+// Vultr refuses the controller's own network, so every call to it goes
+// through a worker; with none online, cloud commands say so.
+func TestCloudNeedsAWorkerToReachVultr(t *testing.T) {
+	c, _ := newCloudCluster(t)
+	c.setCloudSecrets()
+	c.nodes[0].halt()
+	c.clock.advance(api.OnlineWindow + time.Second)
+	if _, e := c.fails("cloud", "offers"); e == nil || e.Code != api.CodeProviderFailed || e.Message != "no worker is online to reach Vultr through: Vultr refuses the controller's own network (Cloudflare)" {
+		t.Fatalf("cloud offers with no worker online = %+v, want PROVIDER_FAILED", e)
+	}
 }

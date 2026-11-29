@@ -526,6 +526,26 @@ service WorkspaceService {
   // UpgradeSystem executes an explicit disruptive host cladefs/system upgrade
   // on this worker. Called only by the controller on behalf of ClusterService.UpgradeSystem.
   rpc UpgradeSystem(WorkerUpgradeSystemRequest) returns (NodeSystemUpgrade);
+  // RelayCloudRequest makes one of the controller's calls to a cloud
+  // provider's API from this worker, whose network the provider accepts:
+  // Vultr refuses every request from Cloudflare Workers. Only to the
+  // providers' API hosts (EngineConfig.RelayHosts). Called only by the
+  // controller (CloudService).
+  rpc RelayCloudRequest(RelayCloudRequestRequest) returns (RelayCloudRequestResponse);
+}
+
+message RelayCloudRequestRequest {
+  // GET, POST or DELETE.
+  string method = 1;
+  // The provider's API URL, such as https://api.vultr.com/v2/regions.
+  string url = 2;
+  map<string, string> headers = 3;
+  bytes body = 4;
+}
+
+message RelayCloudRequestResponse {
+  int32 status = 1;
+  bytes body = 2;
 }
 
 // ErrorInfo rides on every error as a detail: a code programs act on, what

@@ -36,6 +36,8 @@ var nodeProtocol = []string{
 	"/hotbed.v1.CloudService/TakeCloudBootSecrets",
 	// Controller-to-worker RPC invoked over the worker tunnel by ClusterService.UpgradeSystem.
 	"/hotbed.v1.WorkspaceService/UpgradeSystem",
+	// Controller-to-worker RPC: CloudService's Vultr calls, made from a worker's network.
+	"/hotbed.v1.WorkspaceService/RelayCloudRequest",
 }
 
 var cliCalls sync.Map // procedure -> struct{}

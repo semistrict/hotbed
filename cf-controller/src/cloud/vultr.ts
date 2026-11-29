@@ -6,6 +6,18 @@ import { ErrorCode, hotbedError } from "../errors.ts";
 
 export const VULTR_API_BASE = "https://api.vultr.com";
 
+/**
+ * Makes one HTTP call to the provider's API. Vultr refuses every request
+ * from Cloudflare Workers (an nginx 403 at its edge, whatever the key), so
+ * the controller's go through a worker (services/cloud.ts, workerRelay).
+ */
+export type CloudFetch = (
+	method: string,
+	url: string,
+	headers: Record<string, string>,
+	body?: string,
+) => Promise<{ status: number; text: string }>;
+
 /** A plan in stock: what cloud offers lists. */
 export interface CloudPlan {
 	id: string;
@@ -86,21 +98,23 @@ export class VultrProvider implements CloudProvider {
 
 	constructor(
 		private readonly apiKey: string,
+		private readonly fetchVia: CloudFetch,
 		private readonly base = VULTR_API_BASE,
 	) {}
 
 	private async call<T>(method: string, path: string, body?: unknown): Promise<T | null> {
-		const res = await fetch(`${this.base}${path}`, {
+		const res = await this.fetchVia(
 			method,
-			headers: {
+			`${this.base}${path}`,
+			{
 				Authorization: `Bearer ${this.apiKey}`,
 				...(body === undefined ? {} : { "Content-Type": "application/json" }),
 			},
-			body: body === undefined ? undefined : JSON.stringify(body),
-		});
+			body === undefined ? undefined : JSON.stringify(body),
+		);
+		const text = res.text;
 		if (res.status === 404 && method !== "POST") return null;
-		const text = await res.text();
-		if (!res.ok) {
+		if (res.status < 200 || res.status >= 300) {
 			let msg = text.trim();
 			try {
 				msg = (JSON.parse(text) as { error?: string }).error || msg;
