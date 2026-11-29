@@ -234,8 +234,26 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "build-${{ github.run_number }}" out/* --target "${{ github.sha }}" \
-            --title "build ${{ github.run_number }}" --notes "${{ github.sha }}" --latest
+          # GitHub now and then refuses the job's own token at once with
+          # 'HTTP 403: Resource not accessible by integration' (builds 390 and
+          # 391 on 2026-11-29, and before 942b7442), and a run minutes later
+          # publishes fine with the same token; a refused publish also skips
+          # this commit's controller deploy (issue 57). So it is asked again,
+          # a half-made release cleared first, and fails once every try did.
+          tag="build-${{ github.run_number }}"
+          for try in 1 2 3 4 5; do
+            if gh release create "$tag" out/* --target "${{ github.sha }}" \
+                --title "build ${{ github.run_number }}" --notes "${{ github.sha }}" --latest; then
+              break
+            fi
+            if [ "$try" = 5 ]; then
+              echo "::error::gh release create $tag failed 5 times" >&2
+              exit 1
+            fi
+            gh release delete "$tag" --cleanup-tag --yes 2>/dev/null || true
+            echo "::warning::gh release create $tag failed (try $try); trying again in $((try * 20))s" >&2
+            sleep $((try * 20))
+          done
           # The newest 20 builds are kept.
           gh release list --limit 200 --json tagName --jq '.[20:][].tagName' |
             xargs -r -n1 gh release delete --cleanup-tag --yes
