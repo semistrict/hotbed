@@ -459,10 +459,13 @@ func (nd *node) start() {
 	ctx, cancel := context.WithCancel(t.Context())
 	var wg sync.WaitGroup
 	wg.Add(3)
+	// Read here, not in the goroutine: the controller's restart rewrites it
+	// from the test's goroutine.
+	clusterID := nd.c.id
 	go func() { defer wg.Done(); eng.Run(ctx) }()
 	go func() {
 		defer wg.Done()
-		err := worker.Connect(ctx, eng, nd.cluster, nd.c.id, nd.follow)
+		err := worker.Connect(ctx, eng, nd.cluster, clusterID, nd.follow)
 		select {
 		case nd.reported <- err:
 		default: // an earlier end not read yet
