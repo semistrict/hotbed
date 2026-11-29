@@ -6,12 +6,14 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -240,11 +242,20 @@ func newFleetWith(t *testing.T, n int, opts clusterOpts) *cluster {
 	}
 	proxyTr := http.DefaultTransport.(*http.Transport).Clone()
 	proxyTr.MaxIdleConnsPerHost = 16
+	tracker := &proxyConnTracker{closes: map[string][]uintptr{}}
+	baseDial := proxyTr.DialContext
+	proxyTr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := baseDial(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return &trackedProxyConn{Conn: conn, tracker: tracker}, nil
+	}
 	// Registered before c.ctrlSrv.Close so LIFO cleanup drains in-flight
 	// proxy requests first, then closes this cluster's idle upstream sockets.
 	t.Cleanup(proxyTr.CloseIdleConnections)
 	proxy := httputil.NewSingleHostReverseProxy(target)
-	proxy.Transport = &loggingProxyTransport{base: proxyTr, t: t}
+	proxy.Transport = &loggingProxyTransport{base: proxyTr, t: t, tracker: tracker}
 	proxy.FlushInterval = -1
 	origDirector := proxy.Director
 	proxy.Director = func(r *http.Request) {
@@ -406,9 +417,67 @@ func (p partition) RoundTrip(r *http.Request) (*http.Response, error) {
 // from http.DefaultTransport and logs the RPC path, HTTP status, encoding, and
 // request context state if an upstream body read fails mid-response (boards
 // 14501, 15007).
+type proxyConnTracker struct {
+	mu     sync.Mutex
+	closes map[string][]uintptr
+}
+
+func (p *proxyConnTracker) recordClose(localAddr string) {
+	var pcs [12]uintptr
+	n := goruntime.Callers(3, pcs[:])
+	stack := append([]uintptr(nil), pcs[:n]...)
+	p.mu.Lock()
+	p.closes[localAddr] = stack
+	p.mu.Unlock()
+}
+
+func (p *proxyConnTracker) closeStackFor(errStr string) string {
+	p.mu.Lock()
+	var matched []uintptr
+	for addr, pcs := range p.closes {
+		if strings.Contains(errStr, addr) {
+			matched = pcs
+			break
+		}
+	}
+	p.mu.Unlock()
+	if len(matched) == 0 {
+		return ""
+	}
+	frames := goruntime.CallersFrames(matched)
+	var b strings.Builder
+	for {
+		fr, more := frames.Next()
+		if b.Len() > 0 {
+			b.WriteString(" <- ")
+		}
+		fmt.Fprintf(&b, "%s:%d", fr.Function, fr.Line)
+		if !more {
+			break
+		}
+	}
+	return b.String()
+}
+
+type trackedProxyConn struct {
+	net.Conn
+	tracker *proxyConnTracker
+	once    sync.Once
+}
+
+func (c *trackedProxyConn) Close() error {
+	c.once.Do(func() {
+		if c.tracker != nil && c.LocalAddr() != nil {
+			c.tracker.recordClose(c.LocalAddr().String())
+		}
+	})
+	return c.Conn.Close()
+}
+
 type loggingProxyTransport struct {
-	base http.RoundTripper
-	t    *testing.T
+	base    http.RoundTripper
+	t       *testing.T
+	tracker *proxyConnTracker
 }
 
 func (l *loggingProxyTransport) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -419,6 +488,7 @@ func (l *loggingProxyTransport) RoundTrip(r *http.Request) (*http.Response, erro
 	resp.Body = &loggingProxyBody{
 		ReadCloser: resp.Body,
 		t:          l.t,
+		tracker:    l.tracker,
 		method:     r.Method,
 		path:       r.URL.Path,
 		status:     resp.StatusCode,
@@ -431,6 +501,7 @@ func (l *loggingProxyTransport) RoundTrip(r *http.Request) (*http.Response, erro
 type loggingProxyBody struct {
 	io.ReadCloser
 	t        *testing.T
+	tracker  *proxyConnTracker
 	method   string
 	path     string
 	status   int
@@ -443,8 +514,12 @@ func (b *loggingProxyBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
 	if err != nil && !errors.Is(err, io.EOF) && !(errors.Is(err, context.Canceled) && b.ctx.Err() != nil) && !b.logged {
 		b.logged = true
-		b.t.Logf("fleet proxy upstream body read error: %s %s status=%d encoding=%q ctxErr=%v err=%v",
-			b.method, b.path, b.status, b.encoding, b.ctx.Err(), err)
+		var closeStack string
+		if b.tracker != nil {
+			closeStack = b.tracker.closeStackFor(err.Error())
+		}
+		b.t.Logf("fleet proxy upstream body read error: %s %s status=%d encoding=%q ctxErr=%v err=%v closeStack=%q",
+			b.method, b.path, b.status, b.encoding, b.ctx.Err(), err, closeStack)
 	}
 	return n, err
 }
