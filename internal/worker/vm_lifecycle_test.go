@@ -1154,3 +1154,20 @@ func TestLostWorkspaceCellFailsTheWorkspace(t *testing.T) {
 		t.Fatalf("workspace = %v (%q), want failed (%q)", ws.State, ws.Reason, why)
 	}
 }
+
+// A run asking a Firecracker VM for more vCPUs than Firecracker takes (32) is
+// refused when it is run, saying so, not queued to fail at boot with
+// "TooManyVcpus { requested: 40, max: 32 }" (a 48-CPU cloud node).
+func TestRunAskingFirecrackerForTooManyVCPUsIsRefused(t *testing.T) {
+	eng, resolver, _, now := newLifecycleTestEngineWith(t, func(c *EngineConfig) {
+		c.System.(*fake.System).CPUs = 48 // vultr-ams-9926's
+	})
+	seedTestVMWorkspace(t, eng, resolver, "ws-big", *now)
+	_, err := eng.Exec(t.Context(), &pb.RunCommandRequest{WorkspaceId: "ws-big", VmCpus: 40, Args: []string{"nproc"}})
+	if want := "INVALID_ARGS: --vm-cpus 40: a Firecracker VM takes at most 32 vCPUs"; err == nil || err.Error() != want {
+		t.Fatalf("--vm-cpus 40: err = %v, want %q", err, want)
+	}
+	if _, err := eng.Exec(t.Context(), &pb.RunCommandRequest{WorkspaceId: "ws-big", VmCpus: 32, Args: []string{"nproc"}}); err != nil {
+		t.Fatalf("--vm-cpus 32: %v", err)
+	}
+}

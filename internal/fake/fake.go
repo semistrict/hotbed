@@ -791,6 +791,8 @@ type System struct {
 	CPUPsi float64
 	// CPUShare is how its CPU time is spent.
 	CPUShare sysinfo.CPUShare
+	// CPUs is how many CPUs it has; 0 is 8.
+	CPUs int32
 }
 
 func NewSystem() *System {
@@ -800,7 +802,7 @@ func NewSystem() *System {
 func (s *System) Resources() (*pb.Resources, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return &pb.Resources{Os: runtime.GOOS, Arch: s.Arch, Cpus: 8, MemoryBytes: s.Mem.Total, SwapBytes: s.Mem.SwapTotal, Kernel: "fake", Machine: "Test Machine"}, nil
+	return &pb.Resources{Os: runtime.GOOS, Arch: s.Arch, Cpus: cmp.Or(s.CPUs, 8), MemoryBytes: s.Mem.Total, SwapBytes: s.Mem.SwapTotal, Kernel: "fake", Machine: "Test Machine"}, nil
 }
 
 func (s *System) Meminfo() (sysinfo.Mem, error) {

@@ -155,6 +155,11 @@ func (f *firecrackerVMM) Sweep(ctx context.Context, live map[string]bool) {
 	}
 }
 
+// MaxFirecrackerVCPUs is the most vCPUs a Firecracker VM takes
+// (MAX_SUPPORTED_KVM_VCPUS): one asking for more never boots, failing
+// "TooManyVcpus { requested: 40, max: 32 }" on a 48-CPU node.
+const MaxFirecrackerVCPUs = 32
+
 // FirecrackerConfig matches Firecracker's --config-file JSON schema (including
 // cladefs's virtio-extent "cladefs" device array).
 type FirecrackerConfig struct {

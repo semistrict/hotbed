@@ -223,6 +223,10 @@ func (e *Engine) checkVMRequestLocked(req *pb.RunCommandRequest) error {
 		return api.Errorf(api.CodeInvalidArgs, "--vm-cpus %d: %s has %d CPUs", req.VmCpus, e.cfg.Host, cpus).
 			WithSuggestion(fmt.Sprintf("ask for 1 to %d, or omit --vm-cpus (hotbed nodes lists each node's CPUs)", cpus))
 	}
+	if req.VmCpus > vm.MaxFirecrackerVCPUs && !e.onMachined() {
+		return api.Errorf(api.CodeInvalidArgs, "--vm-cpus %d: a Firecracker VM takes at most %d vCPUs", req.VmCpus, vm.MaxFirecrackerVCPUs).
+			WithSuggestion(fmt.Sprintf("ask for 1 to %d, or omit --vm-cpus", vm.MaxFirecrackerVCPUs))
+	}
 	if mem := e.resources.GetMemoryBytes(); req.VmMemoryBytes != 0 && (req.VmMemoryBytes < minVMMemory || req.VmMemoryBytes > mem) {
 		return api.Errorf(api.CodeInvalidArgs, "--vm-mem %s: a VM on %s takes %s to %s", gib(req.VmMemoryBytes), e.cfg.Host, gib(minVMMemory), gib(mem)).
 			WithSuggestion("ask for memory in that range, or omit --vm-mem (hotbed nodes lists each node's memory)")
