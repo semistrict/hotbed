@@ -40,9 +40,9 @@ function randomBase32(chars: number): string {
 }
 
 export const MAX_COMMAND_DESCRIPTION_LEN = 120;
-const MAX_COMMAND_SLUG_LEN = 40;
-const COMMAND_SLUG_MIN_WORD_CUT = 16;
-const COMMAND_SLUG_SUFFIX_LEN = 6;
+const MAX_COMMAND_SLUG_LEN = 16;
+const COMMAND_SLUG_MIN_WORD_CUT = 8;
+const COMMAND_SLUG_SUFFIX_LEN = 4;
 
 /**
  * Convert a command description into a lowercase ASCII hyphenated slug
@@ -78,7 +78,7 @@ export function commandSlug(desc: string): string {
 
 /**
  * Generate a unique command ID. When desc produces a non-empty slug, returns
- * "<slug>-<6 random base32 chars>"; otherwise falls back to newId().
+ * "<slug>-<4 random base32 chars>"; otherwise falls back to newId().
  */
 export function newCommandId(desc?: string): string {
 	const slug = desc ? commandSlug(desc) : "";

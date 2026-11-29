@@ -201,7 +201,7 @@ workers keep running meanwhile, and what happened reaches `poll` once the contro
 - `--detach` is for **long** work and dev servers: it prints the command (with its ID) as an
   envelope and returns at once. It requires `--description` (`-d`, a short single-line description
   of what it does, displayed in `ps`, `poll`, and the cockpit and used to generate the command's
-  slug ID such as `cargo-nextest-suite-k4m9x2`; optional on attached runs too). Say what it needs: `--mem 8G` (the memory it holds at its peak,
+  slug ID such as `cargo-nextest-k4m9`; optional on attached runs too). Say what it needs: `--mem 8G` (the memory it holds at its peak,
   reserved for it) and `--expect 20m` (how long it should take); its end sets both beside what it
   took. Without `--mem`, the newest earlier run of the same command line in the project gives it;
   with neither, the run is refused. In a VM its output goes **to a terminal**: tools draw progress

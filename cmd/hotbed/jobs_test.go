@@ -199,10 +199,10 @@ func TestDetachedRunsRequireDescriptionAndUseSlugID(t *testing.T) {
 		}
 	}
 
-	// Valid description generates a slug-<6chars> command ID and is stored & displayed.
+	// Valid description generates a slug-<4chars> command ID and is stored & displayed.
 	var cmd pb.Command
 	c.ok(&cmd, "run", "-s", "desc-elk", "-r", "app", "--detach", "-d", "Run Integration Tests!", "--mem", "1G", "--", "sh", "-c", "echo ok; sleep 60")
-	slugIDRe := regexp.MustCompile(`^run-integration-tests-[a-z2-7]{6}$`)
+	slugIDRe := regexp.MustCompile(`^run-integration-[a-z2-7]{4}$`)
 	if !slugIDRe.MatchString(cmd.Id) {
 		t.Fatalf("command id = %q, want match %s", cmd.Id, slugIDRe)
 	}
@@ -233,7 +233,7 @@ func TestDetachedRunsRequireDescriptionAndUseSlugID(t *testing.T) {
 	if attCode != exitOK {
 		t.Fatalf("attached run with -d: exit %d stderr=%q", attCode, attErr)
 	}
-	attRe := regexp.MustCompile(`hotbed: (quick-check-[a-z2-7]{6}) \(Quick Check\) running in `)
+	attRe := regexp.MustCompile(`hotbed: (quick-check-[a-z2-7]{4}) \(Quick Check\) running in `)
 	if !attRe.MatchString(attErr) {
 		t.Fatalf("attached run stderr = %q, want match %s", attErr, attRe)
 	}

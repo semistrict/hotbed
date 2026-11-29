@@ -16,13 +16,13 @@ const (
 	MaxCommandDescriptionLen = 120
 	// MaxCommandSlugLen is the maximum length of the slug prefix derived from a
 	// command's description before the random suffix.
-	MaxCommandSlugLen = 40
+	MaxCommandSlugLen = 16
 	// commandSlugMinWordCut is the earliest position where a slug longer than
 	// MaxCommandSlugLen will prefer cutting at a hyphen word boundary.
-	commandSlugMinWordCut = 16
+	commandSlugMinWordCut = 8
 	// commandSlugSuffixLen is the number of random lowercase base32 characters
-	// appended to a slugified command ID (30 bits of entropy).
-	commandSlugSuffixLen = 6
+	// appended to a slugified command ID (20 bits of entropy).
+	commandSlugSuffixLen = 4
 )
 
 // validIDRe permits safe single-component identifiers for workspaces and
@@ -99,7 +99,7 @@ func randomBase32(n int) string {
 }
 
 // NewCommandID generates a unique command ID. When desc produces a non-empty
-// slug, the ID is "<slug>-<6 random base32 chars>"; otherwise it falls back to
+// slug, the ID is "<slug>-<4 random base32 chars>"; otherwise it falls back to
 // 10 random lowercase base32 characters.
 func NewCommandID(desc string) string {
 	if slug := CommandSlug(desc); slug != "" {

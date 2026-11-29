@@ -14,15 +14,16 @@ func TestCommandSlug(t *testing.T) {
 		{"", ""},
 		{"   ", ""},
 		{"!!!", ""},
-		{"Run Integration Tests!", "run-integration-tests"},
-		{"  Vite   Dev   Server (port 5173)  ", "vite-dev-server-port-5173"},
-		{"cargo_nextest/full", "cargo-nextest-full"},
-		// Long description cuts at word boundary <= 40 chars.
+		{"Run Tests!", "run-tests"},
+		{"Run Integration Tests!", "run-integration"},
+		{"  Vite   Dev   Server (port 5173)  ", "vite-dev-server"},
+		{"cargo_nextest/full", "cargo-nextest"},
+		// Long description cuts at word boundary <= 16 chars.
 		{
 			"run full end-to-end integration test suite across all packages",
-			"run-full-end-to-end-integration-test",
+			"run-full-end-to",
 		},
-		// Single very long token hard-cuts at 40 chars.
+		// Single very long token hard-cuts at 16 chars.
 		{
 			strings.Repeat("a", 60),
 			strings.Repeat("a", MaxCommandSlugLen),
@@ -51,7 +52,7 @@ func TestValidateDescription(t *testing.T) {
 }
 
 func TestNewCommandID(t *testing.T) {
-	slugRe := regexp.MustCompile(`^vite-dev-server-[a-z2-7]{6}$`)
+	slugRe := regexp.MustCompile(`^vite-dev-server-[a-z2-7]{4}$`)
 	id := NewCommandID("Vite Dev Server")
 	if !slugRe.MatchString(id) {
 		t.Fatalf("NewCommandID(desc) = %q, want match %s", id, slugRe)
