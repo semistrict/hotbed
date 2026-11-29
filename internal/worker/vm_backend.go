@@ -513,6 +513,26 @@ func (b *VMBackend) openBaseBuild(ctx context.Context, fork cladefs.CellRef, t b
 	return &vmBaseBuild{b: b, cell: taken, vmID: vmID, home: t.spec.Home, untrack: b.trackBuild(vmID)}, nil
 }
 
+// reopenBaseBuild takes up the build rec records again, which the worker
+// ran when it last stopped: its cell, and its VM, running if it ran on
+// through the restart (vm.Manager.Reconnect adopted it).
+func (b *VMBackend) reopenBaseBuild(rec *pb.BaseBuildRecord) (baseBuildCell, bool, error) {
+	c := rec.GetCell()
+	if c.GetCell() == 0 || rec.GetVmId() == "" {
+		return nil, false, fmt.Errorf("base build %s records no cell or VM", rec.GetBaseId())
+	}
+	v := &vmBaseBuild{
+		b:       b,
+		cell:    cladefs.CellRef{HostPath: cladefs.FormatCellID(c.GetTenant(), c.GetCell()), Tenant: c.GetTenant(), Cell: c.GetCell()},
+		vmID:    rec.GetVmId(),
+		home:    rec.GetHome(),
+		untrack: b.trackBuild(rec.GetVmId()),
+	}
+	running := b.mgr != nil && b.mgr.Get(v.vmID) != nil
+	v.started.Store(running)
+	return v, running, nil
+}
+
 // vmBaseBuild is a project base build in a VM booted on its cell when its
 // freshen is admitted.
 type vmBaseBuild struct {
@@ -541,7 +561,7 @@ func (v *vmBaseBuild) freshen(spec *managedFreshenSpec) {
 		"HOME="+v.home,
 		"HOTBED_GIT_CRED_SOCK="+gitauth.ChrootDir+"/git-cred.sock",
 	)
-	spec.VMID = v.vmID
+	spec.VMID, spec.Home = v.vmID, v.home
 	spec.BeforeStart = func(ctx context.Context) error {
 		t0 := time.Now()
 		if err := v.b.startBuildVM(ctx, v.vmID, v.cell); err != nil {

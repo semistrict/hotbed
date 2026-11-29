@@ -839,7 +839,7 @@ func TestManagerStopSyncFSWaitsBeyondShutdownTimeoutAndFailsOnSyncError(t *testi
 	}
 }
 
-func TestManagerReconnectReapsEphemeralBuildVMs(t *testing.T) {
+func TestManagerReconnectAdoptsBaseBuildVMsAndReapsProvisioningVMs(t *testing.T) {
 	ctx := context.Background()
 	runDir := shortSockDir(t)
 	fl := newFakeLauncher()
@@ -865,7 +865,8 @@ func TestManagerReconnectReapsEphemeralBuildVMs(t *testing.T) {
 		}
 	}
 
-	// Worker restarts: Reconnect must adopt ws-keep and reap base-* and prov-*.
+	// Worker restarts: Reconnect must adopt ws-keep and base-* (a project
+	// base build carries on across it, issue 58) and reap prov-*.
 	mgr2, err := NewManager(Config{
 		RunDir:          runDir,
 		DisableNetwork:  true,
@@ -876,22 +877,23 @@ func TestManagerReconnectReapsEphemeralBuildVMs(t *testing.T) {
 		t.Fatalf("NewManager 2: %v", err)
 	}
 	n, err := mgr2.Reconnect(ctx)
-	if err != nil || n != 1 {
-		t.Fatalf("Reconnect = (%d, %v), want (1, nil)", n, err)
+	if err != nil || n != 2 {
+		t.Fatalf("Reconnect = (%d, %v), want (2, nil)", n, err)
 	}
-	if mgr2.Get("ws-keep") == nil {
-		t.Fatal("expected ws-keep reconnected")
+	for _, id := range []string{"ws-keep", "base-proj-vm-11111111"} {
+		if mgr2.Get(id) == nil {
+			t.Fatalf("expected %s reconnected", id)
+		}
 	}
-	for _, id := range []string{"base-proj-vm-11111111", "prov-baseimg-22222222"} {
-		if mgr2.Get(id) != nil {
-			t.Fatalf("ephemeral build VM %s must not be reconnected", id)
-		}
-		if st, _ := fl.Status(ctx, "hotbed-vm-"+id); st.Alive() {
-			t.Fatalf("ephemeral build VM %s must be stopped during Reconnect", id)
-		}
-		if _, err := os.Stat(filepath.Join(runDir, id)); !os.IsNotExist(err) {
-			t.Fatalf("expected dir for %s removed", id)
-		}
+	id := "prov-baseimg-22222222"
+	if mgr2.Get(id) != nil {
+		t.Fatalf("provisioning VM %s must not be reconnected", id)
+	}
+	if st, _ := fl.Status(ctx, "hotbed-vm-"+id); st.Alive() {
+		t.Fatalf("provisioning VM %s must be stopped during Reconnect", id)
+	}
+	if _, err := os.Stat(filepath.Join(runDir, id)); !os.IsNotExist(err) {
+		t.Fatalf("expected dir for %s removed", id)
 	}
 }
 

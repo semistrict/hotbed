@@ -446,6 +446,18 @@ type basePlan struct {
 	prev       *projectBase
 	coldReason string
 	required   bool
+	// fromID is the ID of the base it builds on when prev is not known
+	// (a build a restart left running); "" for none.
+	fromID string
+}
+
+// fromBaseID is the ID of the base p builds on; "" for one built from the
+// base image.
+func (p basePlan) fromBaseID() string {
+	if p.prev != nil {
+		return p.prev.BaseID
+	}
+	return p.fromID
 }
 
 // builtBase is what building a base made.
@@ -454,6 +466,9 @@ type builtBase struct {
 	repoHeads map[string]string
 	steps     int
 	active    time.Duration // time the build ran, for the freshen budget
+	// commit, when set, marks the base built on this node once it is held
+	// (managedFreshenHandle.Finish): until then a restart finishes it again.
+	commit func()
 }
 
 // baseBuildError is a failed build, as the freshen budget and a fallback note tell it.
@@ -545,11 +560,7 @@ func (h *heldBases) ensureOnce(ctx context.Context, r baseRequest) (ensureBaseRe
 		return pickBase(held, shared, fresh, p, r.baseKey, r.recipe)
 	}
 	handOut := func(b *projectBase, note string, deferBackground bool) (ensureBaseResult, error) {
-		if held, _ := h.get(name); b.Recipe == r.recipe && (held == nil || held.Ref != b.Ref) {
-			opts.Budget.recordAdopted(name, r.runtime)
-		}
-		b = h.hold(name, b, false, b.Recipe == r.recipe)
-		return ensureBaseResult{Base: b, Note: note, DeferBackground: deferBackground}, nil
+		return h.handOut(r, b, note, deferBackground), nil
 	}
 
 	// A first look without the project's lock: hand out an up-to-date base,
@@ -632,6 +643,35 @@ func (h *heldBases) ensureOnce(ctx context.Context, r baseRequest) (ensureBaseRe
 		}
 		built, err = r.build(ctx, plan)
 	}
+	return h.settle(ctx, r, plan, fallback, built, err)
+}
+
+// handOut hands b out for r and holds it from now on.
+func (h *heldBases) handOut(r baseRequest, b *projectBase, note string, deferBackground bool) ensureBaseResult {
+	name := r.project.GetName()
+	if held, _ := h.get(name); b.Recipe == r.recipe && (held == nil || held.Ref != b.Ref) {
+		r.opts.Budget.recordAdopted(name, r.runtime)
+	}
+	b = h.hold(name, b, false, b.Recipe == r.recipe)
+	return ensureBaseResult{Base: b, Note: note, DeferBackground: deferBackground}
+}
+
+// settle ends r's build of plan's base, which made built or failed with
+// err: it holds the base built, or accounts for the failure and falls back
+// on fallback, if there is one to hand out. Call with r.project's lock held.
+func (h *heldBases) settle(ctx context.Context, r baseRequest, plan basePlan, fallback *projectBase, built builtBase, err error) (ensureBaseResult, error) {
+	opts := r.opts
+	now := time.Now
+	if opts.Now != nil {
+		now = opts.Now
+	}
+	p := r.project
+	name := p.GetName()
+	setupHash := projectSetupHash(p)
+	if errors.Is(err, errWorkerStopping) {
+		// The build carries on once the worker is back (resumeBaseBuild).
+		return ensureBaseResult{}, err
+	}
 	if err != nil {
 		be := (*baseBuildError)(nil)
 		if !errors.As(err, &be) {
@@ -647,7 +687,7 @@ func (h *heldBases) ensureOnce(ctx context.Context, r baseRequest) (ensureBaseRe
 		if fallback != nil && !opts.Background && !gone {
 			slog.Warn("project base freshen failed; falling back to the warm base",
 				"project", name, "runtime", r.runtime, "failedBase", r.baseID, "fallbackBase", fallback.BaseID, "err", be.err)
-			return handOut(fallback, freshenFallbackNote(fallback.BaseID, be.summary), false)
+			return h.handOut(r, fallback, freshenFallbackNote(fallback.BaseID, be.summary), false), nil
 		}
 		if be.interrupted && !gone {
 			return ensureBaseResult{}, (&api.Error{Code: api.CodeWorkspaceFailed, Message: be.summary, Retryable: true}).
@@ -675,14 +715,22 @@ func (h *heldBases) ensureOnce(ctx context.Context, r baseRequest) (ensureBaseRe
 		StepHashes:    projectStepHashes(p),
 		SetupRevision: proto.Int64(p.GetSetupRevision()),
 	}, true, true)
-	fromBaseID := ""
-	if plan.prev != nil {
-		fromBaseID = plan.prev.BaseID
+	if built.commit != nil {
+		built.commit()
 	}
 	slog.Info("project base built and uploaded to the shared bucket",
-		"project", name, "runtime", r.runtime, "baseId", r.baseID, "from", fromBaseID,
+		"project", name, "runtime", r.runtime, "baseId", r.baseID, "from", plan.fromBaseID(),
 		"optional", !plan.required, "steps", built.steps, "cell", built.ref.Cell, "version", built.ref.Version)
 	return ensureBaseResult{Base: res}, nil
+}
+
+// resume carries on r's build of plan's base, which a restart left
+// running, with run, and settles it as ensure would have: with nothing to
+// fall back on, since no caller waits on it now (a workspace that waited
+// asks again). Call with r.project's lock held.
+func (h *heldBases) resume(ctx context.Context, r baseRequest, plan basePlan, run func(context.Context) (builtBase, error)) (ensureBaseResult, error) {
+	built, err := run(ctx)
+	return h.settle(ctx, r, plan, nil, built, err)
 }
 
 func logThrottled(project, rt, warmBase string, dec freshenDecision) {

@@ -107,6 +107,20 @@ func (d *db) commit(kind, id string, rec proto.Message, ev *pb.Event) error {
 	return tx.Commit()
 }
 
+// keep writes a record of the worker's own, which no event tells the
+// controller of (or deletes it, when rec is nil).
+func (d *db) keep(kind, id string, rec proto.Message) error {
+	ctx := context.Background()
+	if rec == nil {
+		return d.q.DeleteRecord(ctx, workerdb.DeleteRecordParams{Kind: kind, ID: id})
+	}
+	doc, err := protojson.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	return d.q.UpsertRecord(ctx, workerdb.UpsertRecordParams{Kind: kind, ID: id, Doc: string(doc)})
+}
+
 // outbox is what a command's change hands the controller beside its event,
 // each delivered by a call of its own the controller acknowledges, so a
 // bulky payload never holds up the event stream: the diagnostics taken

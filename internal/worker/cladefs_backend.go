@@ -71,6 +71,13 @@ type cladefsBackend interface {
 	ensureProjectBase(ctx context.Context, p *pb.HostedProject, heads map[string]string, shared *pb.SharedBase,
 		spec baseimage.Spec, prov baseimage.Provisioner, sandboxEnv []string, onBaseTarget func(baseID string),
 		runFreshen managedFreshenRunner, opts ensureBaseOpts) (ensureBaseResult, error)
+	// resumeProjectBase finishes b, the build rec records, which a restart
+	// left running (Engine.resumeBaseBuildLocked). Call with its project's
+	// lock (heldBases.lock) held.
+	resumeProjectBase(ctx context.Context, rec *pb.BaseBuildRecord, b *baseBuild, opts ensureBaseOpts) (ensureBaseResult, error)
+	// reopenBaseBuild takes up the build rec records again after a worker
+	// restart (cladefsPeer.reopenBaseBuild).
+	reopenBaseBuild(rec *pb.BaseBuildRecord) (cell baseBuildCell, running bool, err error)
 
 	// PrepareWorkspace forks baseRef into the cell wsID runs on. When
 	// captureBase is true, it opens a bucket-backed cell with
@@ -169,6 +176,9 @@ type cladefsPeer interface {
 	// openBaseBuild readies fork, a fresh fork in the bucket, to build b on,
 	// cleaning it up itself should it fail.
 	openBaseBuild(ctx context.Context, fork cladefs.CellRef, b baseBuildTarget) (baseBuildCell, error)
+	// reopenBaseBuild takes up the build rec records again after a worker
+	// restart, saying whether what ran its freshen is running still.
+	reopenBaseBuild(rec *pb.BaseBuildRecord) (cell baseBuildCell, running bool, err error)
 }
 
 type cladefsSettings struct {
@@ -640,6 +650,27 @@ func (c *cladefsCore) ensureProjectBase(
 	})
 }
 
+func (c *cladefsCore) resumeProjectBase(ctx context.Context, rec *pb.BaseBuildRecord, b *baseBuild, opts ensureBaseOpts) (ensureBaseResult, error) {
+	tenant := c.peer.settings().tenant
+	if st := c.currentStore(); st != nil {
+		tenant = st.TenantID()
+	}
+	r := baseRequest{
+		project: rec.GetProject(),
+		heads:   rec.GetHeads(),
+		runtime: c.kind,
+		tenant:  tenant,
+		baseKey: rec.GetBaseKey(),
+		recipe:  rec.GetRecipe(),
+		baseID:  rec.GetBaseId(),
+		opts:    opts,
+	}
+	plan := basePlan{baseID: rec.GetBaseId(), recipe: rec.GetRecipe(), required: rec.GetRequired(), fromID: rec.GetFromBaseId()}
+	return c.held.resume(ctx, r, plan, func(ctx context.Context) (builtBase, error) {
+		return c.completeBaseBuild(ctx, b)
+	})
+}
+
 // buildProjectBase builds plan's base: it forks the base to build on (or the
 // provisioned base image), readies the fork the backend's way, freshens the
 // repos and runs the steps that need to run on it, and uploads the result.
@@ -760,6 +791,7 @@ func (c *cladefsCore) buildProjectBase(
 		BaseID:      baseID,
 		CommandID:   prep.commandID(),
 		Recipe:      plan.recipe,
+		BaseKey:     baseKey,
 		Arch:        goruntime.GOARCH,
 		Runtime:     c.kind,
 		Cold:        prevBase == nil,
@@ -774,26 +806,57 @@ func (c *cladefsCore) buildProjectBase(
 		Heads:       heads,
 		Script:      freshenScript(p.GetRepos(), heads, prevBase.repoIDs(), stepsToRun),
 		Env:         slices.Clone(sandboxEnv),
+		Cell:        cell.ref(),
 	}
 	cell.freshen(&fspec)
+	handle, err := runFreshen(ctx, fspec)
+	if err != nil {
+		cell.discard(ctx)
+		return failPrep(time.Since(prepStart), fmt.Errorf("queue %s project base %s: %w", c.label, baseID, err))
+	}
+	return c.completeBaseBuild(ctx, &baseBuild{
+		baseID: baseID, cell: cell, handle: handle, prepSeconds: prepSeconds, steps: len(stepsToRun),
+	})
+}
 
+// baseBuild is a project base build whose freshen command is queued, as
+// finishing it needs it: one this worker queued, or one a restart left
+// running that it carries on (resumeBaseBuild).
+type baseBuild struct {
+	baseID      string
+	cell        baseBuildCell
+	handle      *managedFreshenHandle
+	prepSeconds float64
+	steps       int
+	// syncedVersion is the version its cell was synced to the bucket at
+	// before the worker restarted, finishing it; 0 if it was not.
+	syncedVersion uint64
+}
+
+// completeBaseBuild waits for b's freshen to end, finishes what ran it,
+// versions its cell and uploads it to the shared bucket. A worker stopping
+// leaves a build that outlives it as it is, for the next to carry on
+// (errWorkerStopping).
+func (c *cladefsCore) completeBaseBuild(ctx context.Context, b *baseBuild) (builtBase, error) {
+	baseID, cell, handle := b.baseID, b.cell, b.handle
 	var (
 		freshenRes      managedFreshenResult
 		finalizeSeconds float64
 	)
 	activeDuration := func() time.Duration {
-		return time.Duration(max(prepSeconds+freshenRes.ActiveRunSeconds+finalizeSeconds, 0) * float64(time.Second))
-	}
-	handle, err := runFreshen(ctx, fspec)
-	if err != nil {
-		cell.discard(ctx)
-		return failPrep(activeDuration(), fmt.Errorf("queue %s project base %s: %w", c.label, baseID, err))
+		return time.Duration(max(b.prepSeconds+freshenRes.ActiveRunSeconds+finalizeSeconds, 0) * float64(time.Second))
 	}
 	freshenRes, waitErr := handle.Wait(ctx)
+	if handle.stopping(ctx) {
+		return builtBase{}, errWorkerStopping
+	}
 	ran := waitErr == nil && freshenRes.State == succeeded
 	finishSeconds, finishErr := cell.finish(ctx, handle, ran)
 	finalizeSeconds += finishSeconds
 	freshenRes.FinalizeSeconds = finalizeSeconds
+	if handle.stopping(ctx) {
+		return builtBase{}, errWorkerStopping
+	}
 	failRun := func(detail string, stepFailed bool, err error) (builtBase, error) {
 		cell.discard(ctx)
 		handle.Finish(false, freshenRes, cladefs.CellRef{}, detail)
@@ -814,28 +877,43 @@ func (c *cladefsCore) buildProjectBase(
 	}
 
 	ref := cell.ref()
-	handle.SetFinalizing("r2_sync")
-	syncStart := time.Now()
-	ver, err := c.versionAndSync(ctx, ref)
-	syncSecs := time.Since(syncStart).Seconds()
-	finalizeSeconds += syncSecs
-	handle.RecordPhase("r2_sync", syncStart.UnixMilli(), time.Now().UnixMilli(), syncSecs, "")
-	freshenRes.FinalizeSeconds = finalizeSeconds
-	if err != nil {
-		c.cleanupCell(ctx, ref.Tenant, ref.Cell)
-		detail := fmt.Sprintf("sync to R2: %v", err)
-		handle.Finish(false, freshenRes, cladefs.CellRef{}, detail)
-		summary := managedFreshenFailureSummary(baseID, handle.CommandID(), freshenRes, detail)
-		return fail(handle.CommandID(), summary, false, activeDuration(), fmt.Errorf("sync %s project base %s to R2: %w", c.label, baseID, err))
+	ver := b.syncedVersion
+	if ver == 0 {
+		handle.SetFinalizing("r2_sync")
+		syncStart := time.Now()
+		var err error
+		ver, err = c.versionAndSync(ctx, ref)
+		syncSecs := time.Since(syncStart).Seconds()
+		finalizeSeconds += syncSecs
+		freshenRes.FinalizeSeconds = finalizeSeconds
+		if err != nil && handle.stopping(ctx) {
+			return builtBase{}, errWorkerStopping
+		}
+		handle.RecordPhase("r2_sync", syncStart.UnixMilli(), time.Now().UnixMilli(), syncSecs, "")
+		if err != nil {
+			c.cleanupCell(ctx, ref.Tenant, ref.Cell)
+			detail := fmt.Sprintf("sync to R2: %v", err)
+			handle.Finish(false, freshenRes, cladefs.CellRef{}, detail)
+			summary := managedFreshenFailureSummary(baseID, handle.CommandID(), freshenRes, detail)
+			return builtBase{}, &baseBuildError{cmdID: handle.CommandID(), summary: summary, active: activeDuration(),
+				err: fmt.Errorf("sync %s project base %s to R2: %w", c.label, baseID, err)}
+		}
+		handle.Synced(ver)
 	}
 	// The local cell directory goes now that the base is durable in R2: local
-	// SSD stays a cache (CLADEFSD_PART_CACHE) and active workspaces.
+	// SSD stays a cache (CLADEFSD_PART_CACHE) and active workspaces. One a
+	// restart finishing it already dropped is gone.
 	if err := c.currentStore().DropCell(ctx, ref.Tenant, ref.Cell); err != nil {
+		if handle.stopping(ctx) {
+			return builtBase{}, errWorkerStopping
+		}
 		slog.Warn("drop the local copy of a project base synced to R2", "baseId", baseID, "cell", ref.Cell, "err", err)
 	}
 	ref.Version = ver
-	handle.Finish(true, freshenRes, ref, "")
-	return builtBase{ref: ref, repoHeads: freshenRes.RepoHeads, steps: len(stepsToRun), active: activeDuration()}, nil
+	return builtBase{
+		ref: ref, repoHeads: freshenRes.RepoHeads, steps: b.steps, active: activeDuration(),
+		commit: func() { handle.Finish(true, freshenRes, ref, "") },
+	}, nil
 }
 
 // tenantCellRoot returns the cell root directory (or colon-separated JBOD list)

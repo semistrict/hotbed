@@ -39,6 +39,10 @@ type strictVMCladefsClient struct {
 	nextCellID  uint64
 	nextVersion uint64
 	forkHook    func(context.Context, *cladefsdv1.ForkCellRequest) error
+	// versionHook and dropHook, when set, run before MakeVersion and
+	// DropCell; an error they return is the call's.
+	versionHook func(context.Context, *cladefsdv1.MakeVersionRequest) error
+	dropHook    func(context.Context, *cladefsdv1.DropCellRequest) error
 }
 
 func newStrictVMCladefsClient() *strictVMCladefsClient {
@@ -82,7 +86,15 @@ func (c *strictVMCladefsClient) SyncCell(_ context.Context, _ *cladefsdv1.SyncCe
 	return &cladefsdv1.SyncCellResponse{}, nil
 }
 
-func (c *strictVMCladefsClient) MakeVersion(_ context.Context, _ *cladefsdv1.MakeVersionRequest, _ ...grpc.CallOption) (*cladefsdv1.MakeVersionResponse, error) {
+func (c *strictVMCladefsClient) MakeVersion(ctx context.Context, req *cladefsdv1.MakeVersionRequest, _ ...grpc.CallOption) (*cladefsdv1.MakeVersionResponse, error) {
+	c.mu.Lock()
+	hook := c.versionHook
+	c.mu.Unlock()
+	if hook != nil {
+		if err := hook(ctx, req); err != nil {
+			return nil, err
+		}
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.nextVersion++
@@ -97,7 +109,15 @@ func (c *strictVMCladefsClient) DeleteCell(_ context.Context, req *cladefsdv1.De
 	return &cladefsdv1.DeleteCellResponse{}, nil
 }
 
-func (c *strictVMCladefsClient) DropCell(_ context.Context, req *cladefsdv1.DropCellRequest, _ ...grpc.CallOption) (*cladefsdv1.DropCellResponse, error) {
+func (c *strictVMCladefsClient) DropCell(ctx context.Context, req *cladefsdv1.DropCellRequest, _ ...grpc.CallOption) (*cladefsdv1.DropCellResponse, error) {
+	c.mu.Lock()
+	hook := c.dropHook
+	c.mu.Unlock()
+	if hook != nil {
+		if err := hook(ctx, req); err != nil {
+			return nil, err
+		}
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.dropped = append(c.dropped, req.GetCell())
@@ -237,9 +257,22 @@ func startFakeGuestdDialer(t *testing.T) func(string) guestd.DialFunc {
 
 func newTestVMBackend(t *testing.T, api *strictVMCladefsClient, fl *fakeVMLauncher) (*VMBackend, string) {
 	t.Helper()
-	ctx := context.Background()
 	tmp := t.TempDir()
-	cellRoot := filepath.Join(tmp, "cells")
+	runDir, err := os.MkdirTemp("/tmp", "hb-vmrun-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(runDir) })
+	return newTestVMBackendAt(t, api, fl, tmp, runDir, startFakeGuestdDialer(t)), filepath.Join(tmp, "cells")
+}
+
+// newTestVMBackendAt is a VM backend whose worker directory is workerDir and
+// whose VMs' run directory is runDir, reaching guestd through dialer: a
+// second one made on the same is the first's worker restarted.
+func newTestVMBackendAt(t *testing.T, api *strictVMCladefsClient, fl *fakeVMLauncher, workerDir, runDir string, dialer func(string) guestd.DialFunc) *VMBackend {
+	t.Helper()
+	ctx := context.Background()
+	cellRoot := filepath.Join(workerDir, "cells")
 	if err := os.MkdirAll(cellRoot, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -250,28 +283,23 @@ func newTestVMBackend(t *testing.T, api *strictVMCladefsClient, fl *fakeVMLaunch
 	if err != nil {
 		t.Fatalf("cladefs.NewStore: %v", err)
 	}
-	runDir, err := os.MkdirTemp("/tmp", "hb-vmrun-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(runDir) })
 	mgr, err := vm.NewManager(vm.Config{
 		RunDir:          runDir,
 		DisableNetwork:  true,
 		BootTimeout:     5 * time.Second,
 		ShutdownTimeout: 200 * time.Millisecond,
-	}, vm.WithLauncher(fl), vm.WithDialerFactory(startFakeGuestdDialer(t)), vm.WithToolsDiskBuilder(func(cacheDir, _ string) (string, error) {
+	}, vm.WithLauncher(fl), vm.WithDialerFactory(dialer), vm.WithToolsDiskBuilder(func(cacheDir, _ string) (string, error) {
 		return filepath.Join(cacheDir, "guestd-test.ext4"), nil
 	}))
 	if err != nil {
 		t.Fatalf("vm.NewManager: %v", err)
 	}
-	b := newVMBackend(tmp, statedir.VMConfig{})
+	b := newVMBackend(workerDir, statedir.VMConfig{})
 	b.mgr = mgr
 	b.activeBuilds = map[string]struct{}{}
 	b.store.Store(store)
 	b.rt = runtime.NewGuestRuntime(b)
-	return b, cellRoot
+	return b
 }
 
 func TestVMBackendPrepareWorkspaceIdempotentAndGuardsLiveVM(t *testing.T) {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
 	"strings"
 	"time"
 
@@ -60,6 +61,7 @@ type managedFreshenSpec struct {
 	// the base while it prepared, or "" for a new one.
 	CommandID   string
 	Recipe      string
+	BaseKey     string
 	Arch        string
 	Runtime     string
 	Cold        bool
@@ -74,11 +76,40 @@ type managedFreshenSpec struct {
 	Heads       map[string]string
 	Script      string
 	Env         []string
-	// Exactly one of RootDir (cladefs-FUSE chroot) or VMID (Firecracker VM) is set.
+	// Cell is the cell it builds, unversioned.
+	Cell cladefs.CellRef
+	// Exactly one of RootDir (cladefs-FUSE chroot) or VMID (Firecracker VM)
+	// is set. A VM's build carries on across a worker restart (its VM and
+	// freshen command run on): the worker keeps a BaseBuildRecord of it,
+	// with Home, its user's home in the VM.
 	RootDir     string
 	VMID        string
+	Home        string
 	BeforeStart func(ctx context.Context) error
 	OnStartFail func()
+}
+
+// record is what a restart needs to carry on spec's build, whose freshen
+// is command cmdID; nil for one that cannot be (its freshen not in a VM).
+func (spec *managedFreshenSpec) record(cmdID string) *pb.BaseBuildRecord {
+	if spec.VMID == "" {
+		return nil
+	}
+	return &pb.BaseBuildRecord{
+		BaseId:      spec.BaseID,
+		Project:     clone(spec.Project),
+		Heads:       maps.Clone(spec.Heads),
+		Recipe:      spec.Recipe,
+		BaseKey:     spec.BaseKey,
+		Required:    !spec.Optional,
+		FromBaseId:  spec.FromBaseID,
+		Cell:        &pb.CladefsCell{Tenant: spec.Cell.Tenant, Cell: spec.Cell.Cell, BaseId: spec.BaseID, Project: spec.Project.GetName(), Arch: spec.Arch, Recipe: spec.Recipe, Runtime: spec.Runtime},
+		VmId:        spec.VMID,
+		Home:        spec.Home,
+		CommandId:   cmdID,
+		PrepSeconds: spec.PrepSeconds,
+		Steps:       int32(len(spec.StepsToRun)),
+	}
 }
 
 // managedFreshenResult summarizes the completed managed freshen command.
@@ -106,11 +137,14 @@ type managedFreshenResult struct {
 type managedFreshenRunner func(ctx context.Context, spec managedFreshenSpec) (*managedFreshenHandle, error)
 
 type managedFreshenHandle struct {
-	e          *Engine
-	baseID     string
-	cmdID      string
-	vmID       string
-	done       chan struct{}
+	e      *Engine
+	baseID string
+	cmdID  string
+	vmID   string
+	done   chan struct{}
+	// resumed is a handle on a freshen a restart left running: its output
+	// is read from its log afresh once it ends.
+	resumed    bool
 	stubResult *managedFreshenResult
 }
 
@@ -507,6 +541,9 @@ func (e *Engine) startManagedFreshen(_ context.Context, spec managedFreshenSpec)
 	})
 	e.commands[cmdID] = c
 	e.saveCommand(c, change{what: "queued", detail: "base " + b.Id})
+	if rec := spec.record(cmdID); rec != nil {
+		e.keepBaseBuildLocked(rec)
+	}
 	e.stepSoon()
 	e.mu.Unlock()
 
@@ -519,8 +556,21 @@ func (e *Engine) startManagedFreshen(_ context.Context, spec managedFreshenSpec)
 	}, nil
 }
 
+// outlivesWorker says whether h's freshen runs on through a worker restart
+// (in a VM of its own), for the next worker to finish its build.
+func (h *managedFreshenHandle) outlivesWorker() bool {
+	return h != nil && h.vmID != ""
+}
+
+// stopping says whether ctx ended because the worker is stopping, and h's
+// build is to be left as it is then, for the next worker to finish.
+func (h *managedFreshenHandle) stopping(ctx context.Context) bool {
+	return h.outlivesWorker() && workerStopping(ctx)
+}
+
 // Wait blocks until the managed freshen command finishes (including tmp cleanup
-// for host-chroot FUSE builds) or ctx is cancelled.
+// for host-chroot FUSE builds) or ctx is cancelled, which stops it, unless
+// the worker is stopping and the freshen outlives it (errWorkerStopping).
 func (h *managedFreshenHandle) Wait(ctx context.Context) (managedFreshenResult, error) {
 	if h.e == nil && h.stubResult != nil {
 		return *h.stubResult, nil
@@ -528,6 +578,9 @@ func (h *managedFreshenHandle) Wait(ctx context.Context) (managedFreshenResult, 
 	select {
 	case <-h.done:
 	case <-ctx.Done():
+		if h.stopping(ctx) {
+			return managedFreshenResult{BaseID: h.baseID, CommandID: h.cmdID}, errWorkerStopping
+		}
 		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		if _, err := h.e.Stop(stopCtx, h.cmdID, "base build cancelled"); err != nil && api.CodeOf(err) != api.CodeNotFound {
 			slog.Warn("stop cancelled managed freshen command", "command", h.cmdID, "base", h.baseID, "err", err)
@@ -539,7 +592,29 @@ func (h *managedFreshenHandle) Wait(ctx context.Context) (managedFreshenResult, 
 		}
 		return h.collectResult(), ctx.Err()
 	}
+	if h.resumed {
+		h.e.mu.Lock()
+		c := h.e.commands[h.cmdID]
+		h.e.mu.Unlock()
+		if c != nil {
+			c.out.finish()
+		}
+	}
 	return h.collectResult(), nil
+}
+
+// Synced records that the build's cell is synced to the bucket at version
+// ver, so a restart finishing it does not version it again.
+func (h *managedFreshenHandle) Synced(ver uint64) {
+	if h == nil || h.e == nil {
+		return
+	}
+	h.e.mu.Lock()
+	defer h.e.mu.Unlock()
+	if rec := h.e.baseBuilds[h.baseID]; rec != nil && rec.CommandId == h.cmdID {
+		rec.SyncedVersion = ver
+		h.e.keepBaseBuildLocked(rec)
+	}
 }
 
 func (h *managedFreshenHandle) collectResult() managedFreshenResult {
@@ -642,6 +717,9 @@ func (h *managedFreshenHandle) Finish(ok bool, res managedFreshenResult, cell cl
 	}
 	h.e.mu.Lock()
 	defer h.e.mu.Unlock()
+	if rec := h.e.baseBuilds[h.baseID]; rec != nil && rec.CommandId == h.cmdID {
+		h.e.forgetBaseBuildLocked(h.baseID)
+	}
 	b, found := h.e.bases[h.baseID]
 	if !found || b.Command != h.cmdID {
 		return

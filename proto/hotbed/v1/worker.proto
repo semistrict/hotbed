@@ -93,3 +93,36 @@ message CommandRecord {
   // turns with the work they hold back. Empty if it waited out none.
   string waited_out_measurement = 24;
 }
+
+// BaseBuildRecord is a project base build whose freshen runs in a VM of its
+// own (base-<base_id>), kept from when its freshen command is queued until
+// the base is built and held, or given up: a worker that restarts carries the
+// build on from it (issue 58), its freshen command and VM having run on
+// through the restart. The base's own record (Base) says how it stands.
+message BaseBuildRecord {
+  string base_id = 1;
+  // The project and repo heads it builds, as when it was planned.
+  HostedProject project = 2;
+  map<string, string> heads = 3;
+  string recipe = 4;
+  // The OS base image key it builds for.
+  string base_key = 5;
+  // Whether the project needs it (a structural change): one that is not may
+  // be given up while a warm base serves.
+  bool required = 6;
+  // The base it builds on; empty for one built from the base image.
+  string from_base_id = 7;
+  // The cell it builds, unversioned.
+  CladefsCell cell = 8;
+  // The VM its freshen runs in, and its user's home there.
+  string vm_id = 9;
+  string home = 10;
+  string command_id = 11;
+  // Seconds spent preparing it (forking, readying its cell) before its
+  // freshen was queued, and how many steps its freshen runs.
+  double prep_seconds = 12;
+  int32 steps = 13;
+  // The version of the cell synced to the bucket once it is (finishing);
+  // 0 before.
+  uint64 synced_version = 14;
+}

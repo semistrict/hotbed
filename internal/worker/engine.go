@@ -275,6 +275,13 @@ type Engine struct {
 	// preparingBases is what each base being prepared (preparingBase) is
 	// doing now, by base ID, until its freshen command is queued.
 	preparingBases map[string]string
+	// baseBuilds is what a restart needs to carry on each base build whose
+	// freshen runs in a VM of its own, by base ID, from when its freshen is
+	// queued until it is built or given up; kept in worker.db too.
+	baseBuilds map[string]*pb.BaseBuildRecord
+	// resumed is the base builds the last restart left running, which
+	// NewEngine carries on once the engine is up.
+	resumed []resumedBaseBuild
 	// baseImages is the shared base image each base this worker built was
 	// cloned from, by base ID: the worker's own word, so GC and freshness
 	// checks need not trust project-controlled volume markers. It has a lock
@@ -351,11 +358,11 @@ type Engine struct {
 	// guestd Reclaim calls.
 	vmCacheReclaim map[string]vmCacheReclaimState
 
-	// bgCtx is cancelled and closing set under e.mu when Close begins; bg
-	// tracks every Engine-owned background goroutine so Close waits for them
-	// before closing e.db.
+	// bgCtx is cancelled (its cause errWorkerStopping) and closing set
+	// under e.mu when Close begins; bg tracks every Engine-owned background
+	// goroutine so Close waits for them before closing e.db.
 	bgCtx    context.Context
-	bgCancel context.CancelFunc
+	bgCancel context.CancelCauseFunc
 	bg       sync.WaitGroup
 	closing  bool
 	// idleStops tracks the stops stopIdleHogs has under way (in bg too),
@@ -619,7 +626,7 @@ func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 		d.close()
 		return nil, err
 	}
-	bgCtx, bgCancel := context.WithCancel(context.Background())
+	bgCtx, bgCancel := context.WithCancelCause(context.Background())
 	e := &Engine{
 		cfg: cfg, db: d, cred: cred, home: home,
 		containersConf:   containersConf,
@@ -629,6 +636,7 @@ func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 		bases:            map[string]*pb.Base{},
 		finalizingBases:  map[string]bool{},
 		preparingBases:   map[string]string{},
+		baseBuilds:       map[string]*pb.BaseBuildRecord{},
 		baseImages:       map[string]string{},
 		workspaces:       map[string]*workspace{},
 		commands:         map[string]*command{},
@@ -656,7 +664,7 @@ func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 		return nil, nil
 	}
 	if e.resources, err = cfg.System.Resources(); err != nil {
-		bgCancel()
+		bgCancel(nil)
 		d.close()
 		return nil, err
 	}
@@ -692,7 +700,7 @@ func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 		e.guest.isVMQuiescent = e.isVMQuiescent
 	}
 	if err := e.load(); err != nil {
-		bgCancel()
+		bgCancel(nil)
 		d.close()
 		return nil, fmt.Errorf("load worker state: %w", err)
 	}
@@ -706,10 +714,11 @@ func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 		}
 	}
 	e.sweepOrphans(ctx)
+	e.startResumedBaseBuilds()
 	if cfg.GitAuth != nil {
 		ga, err := gitauth.Start(cfg.Dir, cred, cfg.GitAuth)
 		if err != nil {
-			bgCancel()
+			bgCancel(nil)
 			d.close()
 			return nil, fmt.Errorf("start git-auth helper: %w", err)
 		}
@@ -767,6 +776,9 @@ func (e *Engine) load() error {
 		if err := e.leaveCladefsStore(); err != nil {
 			return fmt.Errorf("forget the cells of the cladefs bucket left: %w", err)
 		}
+	}
+	if err := e.loadBaseBuilds(); err != nil {
+		return err
 	}
 	if raw, err := e.db.loadFreshenBudget(); err != nil {
 		slog.Warn("load persisted freshen budget", "err", err)
@@ -827,7 +839,7 @@ func (e *Engine) Close() error {
 	e.DrainStreams()
 	e.mu.Lock()
 	e.closing = true
-	e.bgCancel()
+	e.bgCancel(errWorkerStopping)
 	var active []*activeShell
 	for _, sh := range e.shells {
 		active = append(active, sh)

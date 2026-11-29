@@ -199,6 +199,12 @@ func (e *Engine) reconcileVMOrphans(ctx context.Context, startup bool) {
 			liveWorkspaces[id] = true
 		}
 	}
+	// A base build the worker keeps a record of owns its VM, which may run
+	// on after its freshen ended, until the build stops it, its guest's
+	// filesystem synced.
+	for _, rec := range e.baseBuilds {
+		liveWorkspaces[rec.GetVmId()] = true
+	}
 	e.mu.Unlock()
 	e.cfg.VM.ReconcileOrphans(ctx, liveWorkspaces, startup)
 }

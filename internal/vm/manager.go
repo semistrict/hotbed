@@ -23,10 +23,20 @@ import (
 // (e.g. preparing or deleting its backing cell) while the VM is still alive.
 var ErrVMRunning = errors.New("vm is still running")
 
-// IsEphemeralBuildID reports whether id belongs to a single-incarnation base
-// image or project base build VM (never adopted across worker restarts).
+// IsEphemeralBuildID reports whether id belongs to a base image provisioning
+// or project base build VM, which runs on a cell of its own rather than a
+// workspace's.
 func IsEphemeralBuildID(id string) bool {
-	return strings.HasPrefix(id, "base-") || strings.HasPrefix(id, "prov-")
+	return strings.HasPrefix(id, "base-") || IsProvisioningID(id)
+}
+
+// IsProvisioningID reports whether id belongs to a base image provisioning
+// VM: the worker runs its provisioning itself, so one never outlives the
+// worker that started it, and Reconnect stops it. A project base build's VM
+// is adopted as a workspace's is: its build carries on across the restart,
+// and the worker's orphan sweep stops one whose build does not.
+func IsProvisioningID(id string) bool {
+	return strings.HasPrefix(id, "prov-")
 }
 
 // Instance represents one live VM backing a workspace.
@@ -564,8 +574,8 @@ func formatBootFailure(base, consoleLog, fcLog string) error {
 
 // Reconnect scans cfg.RunDir for VMs that survived a hotbed-worker
 // restart, re-attaches their git-auth vsock bridges and guestd clients, stops
-// any ephemeral base/prov build VMs from a prior worker incarnation, and cleans
-// up stale directories whose VMs are verified dead.
+// any provisioning VMs from a prior worker incarnation, and cleans up stale
+// directories whose VMs are verified dead.
 func (m *Manager) Reconnect(ctx context.Context) (int, error) {
 	entries, err := os.ReadDir(m.cfg.RunDir)
 	if err != nil {
@@ -595,9 +605,8 @@ func (m *Manager) Reconnect(ctx context.Context) (int, error) {
 		}
 		mach, booted := meta.machine(vmDir), meta.booted()
 		st, err := m.vmm.Status(ctx, meta.UnitName)
-		if IsEphemeralBuildID(meta.ID) {
-			// Ephemeral base-build / provisioning VMs belong to a single worker
-			// incarnation; never adopt them across restarts.
+		if IsProvisioningID(meta.ID) {
+			// A provisioning VM belongs to a single worker incarnation.
 			if err != nil || st.Alive() {
 				stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), m.stopTimeout())
 				stopErr := m.forceStopUnit(stopCtx, meta.UnitName)
@@ -610,7 +619,7 @@ func (m *Manager) Reconnect(ctx context.Context) (int, error) {
 			}
 			m.vmm.Free(ctx, mach, booted)
 			_ = os.RemoveAll(vmDir)
-			slog.Info("vm reconnect: reaped leftover build VM", "vm", meta.ID, "unit", meta.UnitName)
+			slog.Info("vm reconnect: reaped leftover provisioning VM", "vm", meta.ID, "unit", meta.UnitName)
 			continue
 		}
 		if err != nil {

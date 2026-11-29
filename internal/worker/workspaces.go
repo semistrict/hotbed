@@ -660,14 +660,25 @@ func (e *Engine) reconcileLoaded() {
 		if !isCladefsBase(b) || b.State != building {
 			continue
 		}
-		// Managed VM / cladefs-FUSE base builds finalize inside an in-memory
-		// EnsureProjectBase goroutine that does not survive a worker restart:
-		// stopped part way, which is no failure of the base's.
+		// A build whose freshen runs in a VM of its own carries on
+		// (base_resume.go).
+		if e.resumeBaseBuildLocked(b) {
+			continue
+		}
+		// Any other managed VM / cladefs-FUSE base build finalizes inside an
+		// in-memory EnsureProjectBase goroutine that does not survive a
+		// worker restart: stopped part way, which is no failure of the base's.
 		e.baseInterruptedLocked(b, "interrupted by worker restart")
 		if b.Command != "" {
 			if c, ok := e.commands[b.Command]; ok && api.Live(c.cmd().State) {
 				e.end(c, cancelled, nil, "interrupted by worker restart")
 			}
+		}
+	}
+	// A record of a build no longer under way is left over.
+	for id := range e.baseBuilds {
+		if b := e.bases[id]; b == nil || b.State != building || !e.resumingBaseLocked(id) {
+			e.forgetBaseBuildLocked(id)
 		}
 	}
 	wsIDs := make([]string, 0, len(e.workspaces))

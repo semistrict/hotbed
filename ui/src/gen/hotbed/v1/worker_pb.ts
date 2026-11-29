@@ -7,7 +7,7 @@
 
 import type { GenFile, GenMessage } from "@bufbuild/protobuf/codegenv2";
 import { fileDesc, messageDesc } from "@bufbuild/protobuf/codegenv2";
-import type { Command, Workspace } from "./hotbed_pb";
+import type { CladefsCell, Command, HostedProject, Workspace } from "./hotbed_pb";
 import { file_hotbed_v1_hotbed } from "./hotbed_pb";
 import type { Message } from "@bufbuild/protobuf";
 
@@ -15,7 +15,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file hotbed/v1/worker.proto.
  */
 export const file_hotbed_v1_worker: GenFile = /*@__PURE__*/
-  fileDesc("ChZob3RiZWQvdjEvd29ya2VyLnByb3RvEglob3RiZWQudjEirwIKD1dvcmtzcGFjZVJlY29yZBInCgl3b3Jrc3BhY2UYASABKAsyFC5ob3RiZWQudjEuV29ya3NwYWNlEg4KBnZvbHVtZRgCIAEoCRIVCg1iYXNlX3NuYXBzaG90GAMgASgJEgwKBG5vdGUYBCABKAkSGQoRdGhyb3dhd2F5X2NvbW1hbmQYBSABKAkSFAoMY2FwdHVyZV9iYXNlGAYgASgIEhIKCm5vX2NhcHR1cmUYByABKAgSEAoIYmFzZV9rZXkYCCABKAkSFQoNc2NyYXRjaF9lcG9jaBgJIAEoAxIVCg1zZXR1cF9jb21tYW5kGAogASgJEh0KFXNldHVwX2ZhaWxlZF9yZXZpc2lvbhgLIAEoAxIaChJkaXNrX3Jlc2VydmVfYnl0ZXMYDCABKAMi+AQKDUNvbW1hbmRSZWNvcmQSIwoHY29tbWFuZBgBIAEoCzISLmhvdGJlZC52MS5Db21tYW5kEg8KB3JlcG9faWQYAiABKAkSDwoHcHJvamVjdBgOIAEoCRINCgVhZ2VudBgDIAEoCRIOCgZ2b2x1bWUYBCABKAkSCwoDZGlyGAUgASgJEgsKA2VudhgGIAMoCRIPCgdiYXNlX2lkGAcgASgJEg0KBXBhcmtzGAggASgFEhEKCXBhcmtlZF9hdBgJIAEoAxIZChFwZWFrX21lbW9yeV9ieXRlcxgKIAEoAxIOCgZjZ3JvdXAYCyABKAkSFgoOaXNvbGF0aW9uX2xvc3QYDCABKAkSEQoJd2FpdGVkX2F0GA0gASgDEhAKCGhlbGRfZm9yGA8gASgJEhcKD3BlYWtfaGVsZF9ieXRlcxgQIAEoAxIYChBzeW5jZWRfYXRfb2Zmc2V0GBEgASgDEhIKCm5vX2NhcHR1cmUYEiABKAgSFgoOc2V0dXBfcmV2aXNpb24YEyABKAMSSAoRc2V0dXBfc3RlcF9oYXNoZXMYFCADKAsyLS5ob3RiZWQudjEuQ29tbWFuZFJlY29yZC5TZXR1cFN0ZXBIYXNoZXNFbnRyeRISCgpzZXR1cF9oYXNoGBUgASgJEhkKEXVuY291bnRlZF93YWl0X21zGBYgASgDEhwKFHVuY291bnRlZF93YWl0X3NpbmNlGBcgASgDEh4KFndhaXRlZF9vdXRfbWVhc3VyZW1lbnQYGCABKAkaNgoUU2V0dXBTdGVwSGFzaGVzRW50cnkSCwoDa2V5GAEgASgJEg0KBXZhbHVlGAIgASgJOgI4AUI+WjxnaXRodWIuY29tL3NlbWlzdHJpY3QvaG90YmVkL2ludGVybmFsL2dlbi9ob3RiZWQvdjE7aG90YmVkdjFiBnByb3RvMw", [file_hotbed_v1_hotbed]);
+  fileDesc("ChZob3RiZWQvdjEvd29ya2VyLnByb3RvEglob3RiZWQudjEirwIKD1dvcmtzcGFjZVJlY29yZBInCgl3b3Jrc3BhY2UYASABKAsyFC5ob3RiZWQudjEuV29ya3NwYWNlEg4KBnZvbHVtZRgCIAEoCRIVCg1iYXNlX3NuYXBzaG90GAMgASgJEgwKBG5vdGUYBCABKAkSGQoRdGhyb3dhd2F5X2NvbW1hbmQYBSABKAkSFAoMY2FwdHVyZV9iYXNlGAYgASgIEhIKCm5vX2NhcHR1cmUYByABKAgSEAoIYmFzZV9rZXkYCCABKAkSFQoNc2NyYXRjaF9lcG9jaBgJIAEoAxIVCg1zZXR1cF9jb21tYW5kGAogASgJEh0KFXNldHVwX2ZhaWxlZF9yZXZpc2lvbhgLIAEoAxIaChJkaXNrX3Jlc2VydmVfYnl0ZXMYDCABKAMi+AQKDUNvbW1hbmRSZWNvcmQSIwoHY29tbWFuZBgBIAEoCzISLmhvdGJlZC52MS5Db21tYW5kEg8KB3JlcG9faWQYAiABKAkSDwoHcHJvamVjdBgOIAEoCRINCgVhZ2VudBgDIAEoCRIOCgZ2b2x1bWUYBCABKAkSCwoDZGlyGAUgASgJEgsKA2VudhgGIAMoCRIPCgdiYXNlX2lkGAcgASgJEg0KBXBhcmtzGAggASgFEhEKCXBhcmtlZF9hdBgJIAEoAxIZChFwZWFrX21lbW9yeV9ieXRlcxgKIAEoAxIOCgZjZ3JvdXAYCyABKAkSFgoOaXNvbGF0aW9uX2xvc3QYDCABKAkSEQoJd2FpdGVkX2F0GA0gASgDEhAKCGhlbGRfZm9yGA8gASgJEhcKD3BlYWtfaGVsZF9ieXRlcxgQIAEoAxIYChBzeW5jZWRfYXRfb2Zmc2V0GBEgASgDEhIKCm5vX2NhcHR1cmUYEiABKAgSFgoOc2V0dXBfcmV2aXNpb24YEyABKAMSSAoRc2V0dXBfc3RlcF9oYXNoZXMYFCADKAsyLS5ob3RiZWQudjEuQ29tbWFuZFJlY29yZC5TZXR1cFN0ZXBIYXNoZXNFbnRyeRISCgpzZXR1cF9oYXNoGBUgASgJEhkKEXVuY291bnRlZF93YWl0X21zGBYgASgDEhwKFHVuY291bnRlZF93YWl0X3NpbmNlGBcgASgDEh4KFndhaXRlZF9vdXRfbWVhc3VyZW1lbnQYGCABKAkaNgoUU2V0dXBTdGVwSGFzaGVzRW50cnkSCwoDa2V5GAEgASgJEg0KBXZhbHVlGAIgASgJOgI4ASKPAwoPQmFzZUJ1aWxkUmVjb3JkEg8KB2Jhc2VfaWQYASABKAkSKQoHcHJvamVjdBgCIAEoCzIYLmhvdGJlZC52MS5Ib3N0ZWRQcm9qZWN0EjQKBWhlYWRzGAMgAygLMiUuaG90YmVkLnYxLkJhc2VCdWlsZFJlY29yZC5IZWFkc0VudHJ5Eg4KBnJlY2lwZRgEIAEoCRIQCghiYXNlX2tleRgFIAEoCRIQCghyZXF1aXJlZBgGIAEoCBIUCgxmcm9tX2Jhc2VfaWQYByABKAkSJAoEY2VsbBgIIAEoCzIWLmhvdGJlZC52MS5DbGFkZWZzQ2VsbBINCgV2bV9pZBgJIAEoCRIMCgRob21lGAogASgJEhIKCmNvbW1hbmRfaWQYCyABKAkSFAoMcHJlcF9zZWNvbmRzGAwgASgBEg0KBXN0ZXBzGA0gASgFEhYKDnN5bmNlZF92ZXJzaW9uGA4gASgEGiwKCkhlYWRzRW50cnkSCwoDa2V5GAEgASgJEg0KBXZhbHVlGAIgASgJOgI4AUI+WjxnaXRodWIuY29tL3NlbWlzdHJpY3QvaG90YmVkL2ludGVybmFsL2dlbi9ob3RiZWQvdjE7aG90YmVkdjFiBnByb3RvMw", [file_hotbed_v1_hotbed]);
 
 /**
  * @generated from message hotbed.v1.WorkspaceRecord
@@ -286,4 +286,111 @@ export type CommandRecord = Message<"hotbed.v1.CommandRecord"> & {
  */
 export const CommandRecordSchema: GenMessage<CommandRecord> = /*@__PURE__*/
   messageDesc(file_hotbed_v1_worker, 1);
+
+/**
+ * BaseBuildRecord is a project base build whose freshen runs in a VM of its
+ * own (base-<base_id>), kept from when its freshen command is queued until
+ * the base is built and held, or given up: a worker that restarts carries the
+ * build on from it (issue 58), its freshen command and VM having run on
+ * through the restart. The base's own record (Base) says how it stands.
+ *
+ * @generated from message hotbed.v1.BaseBuildRecord
+ */
+export type BaseBuildRecord = Message<"hotbed.v1.BaseBuildRecord"> & {
+  /**
+   * @generated from field: string base_id = 1;
+   */
+  baseId: string;
+
+  /**
+   * The project and repo heads it builds, as when it was planned.
+   *
+   * @generated from field: hotbed.v1.HostedProject project = 2;
+   */
+  project?: HostedProject | undefined;
+
+  /**
+   * @generated from field: map<string, string> heads = 3;
+   */
+  heads: { [key: string]: string };
+
+  /**
+   * @generated from field: string recipe = 4;
+   */
+  recipe: string;
+
+  /**
+   * The OS base image key it builds for.
+   *
+   * @generated from field: string base_key = 5;
+   */
+  baseKey: string;
+
+  /**
+   * Whether the project needs it (a structural change): one that is not may
+   * be given up while a warm base serves.
+   *
+   * @generated from field: bool required = 6;
+   */
+  required: boolean;
+
+  /**
+   * The base it builds on; empty for one built from the base image.
+   *
+   * @generated from field: string from_base_id = 7;
+   */
+  fromBaseId: string;
+
+  /**
+   * The cell it builds, unversioned.
+   *
+   * @generated from field: hotbed.v1.CladefsCell cell = 8;
+   */
+  cell?: CladefsCell | undefined;
+
+  /**
+   * The VM its freshen runs in, and its user's home there.
+   *
+   * @generated from field: string vm_id = 9;
+   */
+  vmId: string;
+
+  /**
+   * @generated from field: string home = 10;
+   */
+  home: string;
+
+  /**
+   * @generated from field: string command_id = 11;
+   */
+  commandId: string;
+
+  /**
+   * Seconds spent preparing it (forking, readying its cell) before its
+   * freshen was queued, and how many steps its freshen runs.
+   *
+   * @generated from field: double prep_seconds = 12;
+   */
+  prepSeconds: number;
+
+  /**
+   * @generated from field: int32 steps = 13;
+   */
+  steps: number;
+
+  /**
+   * The version of the cell synced to the bucket once it is (finishing);
+   * 0 before.
+   *
+   * @generated from field: uint64 synced_version = 14;
+   */
+  syncedVersion: bigint;
+};
+
+/**
+ * Describes the message hotbed.v1.BaseBuildRecord.
+ * Use `create(BaseBuildRecordSchema)` to create a new message.
+ */
+export const BaseBuildRecordSchema: GenMessage<BaseBuildRecord> = /*@__PURE__*/
+  messageDesc(file_hotbed_v1_worker, 2);
 

@@ -428,6 +428,170 @@ func (x *CommandRecord) GetWaitedOutMeasurement() string {
 	return ""
 }
 
+// BaseBuildRecord is a project base build whose freshen runs in a VM of its
+// own (base-<base_id>), kept from when its freshen command is queued until
+// the base is built and held, or given up: a worker that restarts carries the
+// build on from it (issue 58), its freshen command and VM having run on
+// through the restart. The base's own record (Base) says how it stands.
+type BaseBuildRecord struct {
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	BaseId string                 `protobuf:"bytes,1,opt,name=base_id,json=baseId,proto3" json:"base_id,omitempty"`
+	// The project and repo heads it builds, as when it was planned.
+	Project *HostedProject    `protobuf:"bytes,2,opt,name=project,proto3" json:"project,omitempty"`
+	Heads   map[string]string `protobuf:"bytes,3,rep,name=heads,proto3" json:"heads,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	Recipe  string            `protobuf:"bytes,4,opt,name=recipe,proto3" json:"recipe,omitempty"`
+	// The OS base image key it builds for.
+	BaseKey string `protobuf:"bytes,5,opt,name=base_key,json=baseKey,proto3" json:"base_key,omitempty"`
+	// Whether the project needs it (a structural change): one that is not may
+	// be given up while a warm base serves.
+	Required bool `protobuf:"varint,6,opt,name=required,proto3" json:"required,omitempty"`
+	// The base it builds on; empty for one built from the base image.
+	FromBaseId string `protobuf:"bytes,7,opt,name=from_base_id,json=fromBaseId,proto3" json:"from_base_id,omitempty"`
+	// The cell it builds, unversioned.
+	Cell *CladefsCell `protobuf:"bytes,8,opt,name=cell,proto3" json:"cell,omitempty"`
+	// The VM its freshen runs in, and its user's home there.
+	VmId      string `protobuf:"bytes,9,opt,name=vm_id,json=vmId,proto3" json:"vm_id,omitempty"`
+	Home      string `protobuf:"bytes,10,opt,name=home,proto3" json:"home,omitempty"`
+	CommandId string `protobuf:"bytes,11,opt,name=command_id,json=commandId,proto3" json:"command_id,omitempty"`
+	// Seconds spent preparing it (forking, readying its cell) before its
+	// freshen was queued, and how many steps its freshen runs.
+	PrepSeconds float64 `protobuf:"fixed64,12,opt,name=prep_seconds,json=prepSeconds,proto3" json:"prep_seconds,omitempty"`
+	Steps       int32   `protobuf:"varint,13,opt,name=steps,proto3" json:"steps,omitempty"`
+	// The version of the cell synced to the bucket once it is (finishing);
+	// 0 before.
+	SyncedVersion uint64 `protobuf:"varint,14,opt,name=synced_version,json=syncedVersion,proto3" json:"synced_version,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *BaseBuildRecord) Reset() {
+	*x = BaseBuildRecord{}
+	mi := &file_hotbed_v1_worker_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *BaseBuildRecord) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*BaseBuildRecord) ProtoMessage() {}
+
+func (x *BaseBuildRecord) ProtoReflect() protoreflect.Message {
+	mi := &file_hotbed_v1_worker_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use BaseBuildRecord.ProtoReflect.Descriptor instead.
+func (*BaseBuildRecord) Descriptor() ([]byte, []int) {
+	return file_hotbed_v1_worker_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *BaseBuildRecord) GetBaseId() string {
+	if x != nil {
+		return x.BaseId
+	}
+	return ""
+}
+
+func (x *BaseBuildRecord) GetProject() *HostedProject {
+	if x != nil {
+		return x.Project
+	}
+	return nil
+}
+
+func (x *BaseBuildRecord) GetHeads() map[string]string {
+	if x != nil {
+		return x.Heads
+	}
+	return nil
+}
+
+func (x *BaseBuildRecord) GetRecipe() string {
+	if x != nil {
+		return x.Recipe
+	}
+	return ""
+}
+
+func (x *BaseBuildRecord) GetBaseKey() string {
+	if x != nil {
+		return x.BaseKey
+	}
+	return ""
+}
+
+func (x *BaseBuildRecord) GetRequired() bool {
+	if x != nil {
+		return x.Required
+	}
+	return false
+}
+
+func (x *BaseBuildRecord) GetFromBaseId() string {
+	if x != nil {
+		return x.FromBaseId
+	}
+	return ""
+}
+
+func (x *BaseBuildRecord) GetCell() *CladefsCell {
+	if x != nil {
+		return x.Cell
+	}
+	return nil
+}
+
+func (x *BaseBuildRecord) GetVmId() string {
+	if x != nil {
+		return x.VmId
+	}
+	return ""
+}
+
+func (x *BaseBuildRecord) GetHome() string {
+	if x != nil {
+		return x.Home
+	}
+	return ""
+}
+
+func (x *BaseBuildRecord) GetCommandId() string {
+	if x != nil {
+		return x.CommandId
+	}
+	return ""
+}
+
+func (x *BaseBuildRecord) GetPrepSeconds() float64 {
+	if x != nil {
+		return x.PrepSeconds
+	}
+	return 0
+}
+
+func (x *BaseBuildRecord) GetSteps() int32 {
+	if x != nil {
+		return x.Steps
+	}
+	return 0
+}
+
+func (x *BaseBuildRecord) GetSyncedVersion() uint64 {
+	if x != nil {
+		return x.SyncedVersion
+	}
+	return 0
+}
+
 var File_hotbed_v1_worker_proto protoreflect.FileDescriptor
 
 const file_hotbed_v1_worker_proto_rawDesc = "" +
@@ -478,6 +642,28 @@ const file_hotbed_v1_worker_proto_rawDesc = "" +
 	"\x16waited_out_measurement\x18\x18 \x01(\tR\x14waitedOutMeasurement\x1aB\n" +
 	"\x14SetupStepHashesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x9a\x04\n" +
+	"\x0fBaseBuildRecord\x12\x17\n" +
+	"\abase_id\x18\x01 \x01(\tR\x06baseId\x122\n" +
+	"\aproject\x18\x02 \x01(\v2\x18.hotbed.v1.HostedProjectR\aproject\x12;\n" +
+	"\x05heads\x18\x03 \x03(\v2%.hotbed.v1.BaseBuildRecord.HeadsEntryR\x05heads\x12\x16\n" +
+	"\x06recipe\x18\x04 \x01(\tR\x06recipe\x12\x19\n" +
+	"\bbase_key\x18\x05 \x01(\tR\abaseKey\x12\x1a\n" +
+	"\brequired\x18\x06 \x01(\bR\brequired\x12 \n" +
+	"\ffrom_base_id\x18\a \x01(\tR\n" +
+	"fromBaseId\x12*\n" +
+	"\x04cell\x18\b \x01(\v2\x16.hotbed.v1.CladefsCellR\x04cell\x12\x13\n" +
+	"\x05vm_id\x18\t \x01(\tR\x04vmId\x12\x12\n" +
+	"\x04home\x18\n" +
+	" \x01(\tR\x04home\x12\x1d\n" +
+	"\n" +
+	"command_id\x18\v \x01(\tR\tcommandId\x12!\n" +
+	"\fprep_seconds\x18\f \x01(\x01R\vprepSeconds\x12\x14\n" +
+	"\x05steps\x18\r \x01(\x05R\x05steps\x12%\n" +
+	"\x0esynced_version\x18\x0e \x01(\x04R\rsyncedVersion\x1a8\n" +
+	"\n" +
+	"HeadsEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B>Z<github.com/semistrict/hotbed/internal/gen/hotbed/v1;hotbedv1b\x06proto3"
 
 var (
@@ -492,23 +678,30 @@ func file_hotbed_v1_worker_proto_rawDescGZIP() []byte {
 	return file_hotbed_v1_worker_proto_rawDescData
 }
 
-var file_hotbed_v1_worker_proto_msgTypes = make([]protoimpl.MessageInfo, 3)
+var file_hotbed_v1_worker_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
 var file_hotbed_v1_worker_proto_goTypes = []any{
 	(*WorkspaceRecord)(nil), // 0: hotbed.v1.WorkspaceRecord
 	(*CommandRecord)(nil),   // 1: hotbed.v1.CommandRecord
-	nil,                     // 2: hotbed.v1.CommandRecord.SetupStepHashesEntry
-	(*Workspace)(nil),       // 3: hotbed.v1.Workspace
-	(*Command)(nil),         // 4: hotbed.v1.Command
+	(*BaseBuildRecord)(nil), // 2: hotbed.v1.BaseBuildRecord
+	nil,                     // 3: hotbed.v1.CommandRecord.SetupStepHashesEntry
+	nil,                     // 4: hotbed.v1.BaseBuildRecord.HeadsEntry
+	(*Workspace)(nil),       // 5: hotbed.v1.Workspace
+	(*Command)(nil),         // 6: hotbed.v1.Command
+	(*HostedProject)(nil),   // 7: hotbed.v1.HostedProject
+	(*CladefsCell)(nil),     // 8: hotbed.v1.CladefsCell
 }
 var file_hotbed_v1_worker_proto_depIdxs = []int32{
-	3, // 0: hotbed.v1.WorkspaceRecord.workspace:type_name -> hotbed.v1.Workspace
-	4, // 1: hotbed.v1.CommandRecord.command:type_name -> hotbed.v1.Command
-	2, // 2: hotbed.v1.CommandRecord.setup_step_hashes:type_name -> hotbed.v1.CommandRecord.SetupStepHashesEntry
-	3, // [3:3] is the sub-list for method output_type
-	3, // [3:3] is the sub-list for method input_type
-	3, // [3:3] is the sub-list for extension type_name
-	3, // [3:3] is the sub-list for extension extendee
-	0, // [0:3] is the sub-list for field type_name
+	5, // 0: hotbed.v1.WorkspaceRecord.workspace:type_name -> hotbed.v1.Workspace
+	6, // 1: hotbed.v1.CommandRecord.command:type_name -> hotbed.v1.Command
+	3, // 2: hotbed.v1.CommandRecord.setup_step_hashes:type_name -> hotbed.v1.CommandRecord.SetupStepHashesEntry
+	7, // 3: hotbed.v1.BaseBuildRecord.project:type_name -> hotbed.v1.HostedProject
+	4, // 4: hotbed.v1.BaseBuildRecord.heads:type_name -> hotbed.v1.BaseBuildRecord.HeadsEntry
+	8, // 5: hotbed.v1.BaseBuildRecord.cell:type_name -> hotbed.v1.CladefsCell
+	6, // [6:6] is the sub-list for method output_type
+	6, // [6:6] is the sub-list for method input_type
+	6, // [6:6] is the sub-list for extension type_name
+	6, // [6:6] is the sub-list for extension extendee
+	0, // [0:6] is the sub-list for field type_name
 }
 
 func init() { file_hotbed_v1_worker_proto_init() }
@@ -523,7 +716,7 @@ func file_hotbed_v1_worker_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_hotbed_v1_worker_proto_rawDesc), len(file_hotbed_v1_worker_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   3,
+			NumMessages:   5,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

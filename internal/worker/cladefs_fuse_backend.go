@@ -501,6 +501,12 @@ func (b *CladefsFUSEBackend) prepareBaseBuild(ctx context.Context, _ string) err
 	return nil
 }
 
+// reopenBaseBuild refuses: a FUSE build's freshen runs in the worker's own
+// mount, which no restart outlives, so no record of one is kept.
+func (b *CladefsFUSEBackend) reopenBaseBuild(rec *pb.BaseBuildRecord) (baseBuildCell, bool, error) {
+	return nil, false, fmt.Errorf("a cladefs FUSE base build (%s) does not outlive the worker", rec.GetBaseId())
+}
+
 // openBaseBuild syncs fork's head so Kind::Fxfs is visible to Mount.Attach,
 // drops the local copy, and mounts it inside cladefsd's host FUSE mount
 // with baseBuildUploadInterval.
