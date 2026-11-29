@@ -33,6 +33,29 @@ type SystemUpgradeOps struct {
 	// ServiceStartedAt is when systemd last started a service (cladefsd's,
 	// which reads its secrets files as it starts).
 	ServiceStartedAt func(ctx context.Context, service string) (time.Time, error)
+	// CladefsdBin overrides defaultCladefsdBin for Sample's stale-binary check
+	// in tests.
+	CladefsdBin string
+}
+
+// cladefsdBinaryNewerThanService reports whether binPath on disk was written
+// after systemd last started service — e.g. an interrupted upgrade installed
+// the new binary and never restarted cladefsd.service.
+func (e *Engine) cladefsdBinaryNewerThanService(ctx context.Context, binPath, service string) bool {
+	startedAt := cladefsdStartedAt
+	if e.cfg.SystemUpgradeOps != nil && e.cfg.SystemUpgradeOps.ServiceStartedAt != nil {
+		startedAt = e.cfg.SystemUpgradeOps.ServiceStartedAt
+	}
+	started, err := startedAt(ctx, service)
+	if err != nil {
+		return false
+	}
+	fi, err := os.Stat(binPath)
+	if err != nil {
+		return false
+	}
+	// systemd's start time is in whole seconds.
+	return fi.ModTime().Truncate(time.Second).After(started)
 }
 
 func (e *Engine) setSystemUpgrading(v bool) {
@@ -158,8 +181,9 @@ func (e *Engine) UpgradeSystem(ctx context.Context, req *pb.WorkerUpgradeSystemR
 		kernelChanged = !ok || curKernel != stagedKernel
 	}
 
+	cladefsdStale := !cladefsdChanged && stagedCladefsd != "" && e.cladefsdBinaryNewerThanService(ctx, cladefsdBin, cladefsdService)
 	backend := e.cladefs()
-	needRestart := (cladefsdChanged || req.GetForce()) && (backend != nil || (e.cfg.SystemUpgradeOps != nil && e.cfg.SystemUpgradeOps.RestartService != nil))
+	needRestart := (cladefsdChanged || cladefsdStale || req.GetForce()) && (backend != nil || (e.cfg.SystemUpgradeOps != nil && e.cfg.SystemUpgradeOps.RestartService != nil))
 	needAnyChange := cladefsdChanged || fcChanged || kernelChanged || needRestart
 
 	if !needAnyChange {
@@ -204,12 +228,24 @@ func (e *Engine) UpgradeSystem(ctx context.Context, req *pb.WorkerUpgradeSystemR
 		}
 		if kernelChanged && e.cfg.VM != nil {
 			e.cfg.VM.SetKernelPath(stagedKernel)
+			_ = artifacts.SaveActiveKernel(arch, stagedKernel)
 			res.KernelUpdated = true
 		}
 		return nil
 	})
 	if err != nil {
 		return nil, err
+	}
+
+	if res.RestartedCladefsd || res.FirecrackerUpdated {
+		e.mu.Lock()
+		now := e.now()
+		e.cladefsd.clearWireMismatch(now)
+		if res.RestartedCladefsd {
+			e.cladefsd.weighBinaryStale(now, false, "")
+		}
+		e.weighHold(now)
+		e.mu.Unlock()
 	}
 
 	res.Status = "upgraded"

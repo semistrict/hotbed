@@ -418,3 +418,70 @@ func TestASystemUpgradeHoldsTheWorkersRestart(t *testing.T) {
 		t.Fatalf("restart hold after the upgrade = %+v, want none", h)
 	}
 }
+
+// board 15041: if a prior upgrade wrote /usr/local/bin/cladefsd on disk and
+// exited before restarting cladefsd.service, a subsequent UpgradeSystem without
+// --force must detect the stale running daemon and restart it rather than
+// reporting "up-to-date".
+func TestUpgradeSystemRestartsStaleRunningCladefsdWithoutForce(t *testing.T) {
+	dir := t.TempDir()
+	store := &fake.Store{Root: filepath.Join(dir, "volumes")}
+	payload := []byte("cladefsd-v2")
+	sum := sha256HexBytes(payload)
+	binPath := filepath.Join(dir, "cladefsd")
+	if err := os.WriteFile(binPath, payload, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	binTime := time.Unix(1795300000, 0)
+	if err := os.Chtimes(binPath, binTime, binTime); err != nil {
+		t.Fatal(err)
+	}
+	srv := newTestUpgradeServer(t, map[string][]byte{"/cladefsd": payload})
+
+	serviceStarted := binTime.Add(-time.Hour)
+	var restarts atomic.Int32
+	eng, err := NewEngine(t.Context(), EngineConfig{
+		Dir: dir, NodeID: "n1", Host: "ubu1",
+		Store: store, BaseImage: fake.BaseImage(store), Units: &fake.Units{}, System: fake.NewSystem(),
+		Artifacts: &ArtifactStore{WorkerDir: dir, DownloadClient: srv.Client()},
+		SystemUpgradeOps: &SystemUpgradeOps{
+			ServiceStartedAt: func(context.Context, string) (time.Time, error) {
+				return serviceStarted, nil
+			},
+			RestartService: func(context.Context, string) error {
+				restarts.Add(1)
+				serviceStarted = binTime.Add(5 * time.Second)
+				return nil
+			},
+			Reconnect: func(context.Context) (uint64, error) { return 9, nil },
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { eng.Close() })
+
+	// Without --force: binary SHA matches on disk, but running cladefsd is older -> must restart.
+	res, err := eng.UpgradeSystem(t.Context(), &pb.WorkerUpgradeSystemRequest{
+		Cladefsd:    &pb.ManagedArtifact{Url: srv.URL + "/cladefsd", Sha256: sum, Version: "v2"},
+		CladefsdBin: binPath,
+	})
+	if err != nil {
+		t.Fatalf("UpgradeSystem stale running cladefsd: %v", err)
+	}
+	if res.Status != "upgraded" || !res.RestartedCladefsd || res.CladefsIncarnation != 9 || restarts.Load() != 1 {
+		t.Fatalf("stale result = %+v (restarts=%d), want upgraded+restarted", res, restarts.Load())
+	}
+
+	// Second call after restart: running cladefsd is now newer than binary -> up-to-date.
+	res, err = eng.UpgradeSystem(t.Context(), &pb.WorkerUpgradeSystemRequest{
+		Cladefsd:    &pb.ManagedArtifact{Url: srv.URL + "/cladefsd", Sha256: sum, Version: "v2"},
+		CladefsdBin: binPath,
+	})
+	if err != nil {
+		t.Fatalf("UpgradeSystem second call: %v", err)
+	}
+	if res.Status != "up-to-date" || res.RestartedCladefsd || restarts.Load() != 1 {
+		t.Fatalf("second result = %+v (restarts=%d), want up-to-date with no extra restart", res, restarts.Load())
+	}
+}

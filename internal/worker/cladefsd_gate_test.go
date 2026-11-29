@@ -3,6 +3,8 @@ package worker
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -216,5 +218,70 @@ func TestCladefsdGate(t *testing.T) {
 				t.Errorf("reason %q while holding=%v", r, g.holding)
 			}
 		})
+	}
+}
+
+// board 15041 / 15042: an interrupted system upgrade replaced /usr/local/bin/cladefsd
+// without restarting cladefsd.service, so ubu1 kept accepting placements and failing
+// every VM with EPROTONOSUPPORT. Either a binary newer than cladefsd.service or a
+// wire-version refusal holds the cladefsd admission signal immediately until cladefsd
+// restarts.
+func TestCladefsdStaleBinaryAndWireMismatchHoldNewWork(t *testing.T) {
+	now := time.Unix(1795300000, 0)
+	binPath := filepath.Join(t.TempDir(), "cladefsd")
+	if err := os.WriteFile(binPath, []byte("cladefsd-v2"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	binTime := now.Add(-10 * time.Second)
+	if err := os.Chtimes(binPath, binTime, binTime); err != nil {
+		t.Fatal(err)
+	}
+	serviceStarted := binTime.Add(-time.Hour)
+
+	e := limited(t, &now)
+	e.cfg.SystemUpgradeOps = &SystemUpgradeOps{
+		CladefsdBin: binPath,
+		ServiceStartedAt: func(context.Context, string) (time.Time, error) {
+			return serviceStarted, nil
+		},
+	}
+	d := &fakeCladefsd{requests: 100, moved: 1 << 20}
+	e.sampleObjectStore = d.sample
+
+	// Binary on disk is newer than cladefsd.service -> immediate hold.
+	e.Sample()
+	a := e.Heartbeat("c").Admission
+	sig := signal(a, "cladefsd")
+	if !a.Holding || sig == nil || !sig.Holding || !strings.Contains(a.Reason, "newer than running") {
+		t.Fatalf("admission with stale cladefsd binary = %+v (signal %+v), want immediate cladefsd hold", a, sig)
+	}
+
+	// Once cladefsd.service restarts after binTime -> unholds immediately.
+	serviceStarted = binTime.Add(5 * time.Second)
+	now = now.Add(5 * time.Second)
+	e.Sample()
+	if a := e.Heartbeat("c").Admission; a.Holding || signal(a, "cladefsd").Holding {
+		t.Fatalf("admission after cladefsd restart = %+v, want unheld", a)
+	}
+
+	// A wire-version mismatch (EPROTONOSUPPORT) also holds immediately, even if
+	// binary mtime wasn't newer (e.g. only Firecracker changed).
+	now = now.Add(5 * time.Second)
+	e.mu.Lock()
+	e.cladefsd.noteWireMismatch(now, errors.New("the extent daemon refused this VM process's wire version 21: EPROTONOSUPPORT (errno 93)"))
+	e.weighHold(now)
+	e.mu.Unlock()
+	a = e.Heartbeat("c").Admission
+	sig = signal(a, "cladefsd")
+	if !a.Holding || sig == nil || !sig.Holding || !strings.Contains(a.Reason, "EPROTONOSUPPORT") {
+		t.Fatalf("admission after wire mismatch = %+v (signal %+v), want immediate cladefsd hold", a, sig)
+	}
+
+	// Restarting cladefsd (counters reset) clears the wire-mismatch hold.
+	d.requests, d.failures, d.moved = 1, 0, 0
+	now = now.Add(5 * time.Second)
+	e.Sample()
+	if a := e.Heartbeat("c").Admission; a.Holding || signal(a, "cladefsd").Holding {
+		t.Fatalf("admission after cladefsd counters reset = %+v, want unheld", a)
 	}
 }

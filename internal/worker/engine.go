@@ -1087,6 +1087,19 @@ func (e *Engine) Sample() {
 	oom, err := e.cfg.System.OOMKills()
 	warn("oom kills", err)
 	objStore, objErr := e.sampleObjectStore(context.Background())
+	var checkBinaryStale, binaryStale bool
+	var binaryStaleDetail string
+	if (e.cladefs() != nil && !e.onMachined()) || (e.cfg.SystemUpgradeOps != nil && e.cfg.SystemUpgradeOps.CladefsdBin != "") {
+		checkBinaryStale = true
+		binPath := defaultCladefsdBin
+		if e.cfg.SystemUpgradeOps != nil && e.cfg.SystemUpgradeOps.CladefsdBin != "" {
+			binPath = e.cfg.SystemUpgradeOps.CladefsdBin
+		}
+		if e.cladefsdBinaryNewerThanService(context.Background(), binPath, defaultCladefsdService) {
+			binaryStale = true
+			binaryStaleDetail = fmt.Sprintf("%s on disk is newer than running %s; run `hotbed system upgrade` to restart cladefsd", binPath, defaultCladefsdService)
+		}
+	}
 	// The disk's free space is a statfs, read each sample: the disk hold
 	// lets work go as soon as space is freed, and the free space reported is
 	// df's of now (issue 43), not of the last volume walk (MeasureDisk).
@@ -1115,6 +1128,9 @@ func (e *Engine) Sample() {
 	e.weighMemPressure(memP)
 	if objStore != nil || objErr != nil {
 		e.cladefsd.weigh(now, objStore, objErr)
+	}
+	if checkBinaryStale {
+		e.cladefsd.weighBinaryStale(now, binaryStale, binaryStaleDetail)
 	}
 	wasHeld := e.held.kind != ""
 	e.weighHold(now)

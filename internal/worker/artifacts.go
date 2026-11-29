@@ -162,6 +162,68 @@ func (s *ArtifactStore) targetPath(kind artifactKind, arch, sha string) string {
 	return filepath.Join(s.WorkerDir, "artifacts", kind.dir, arch, sha[:16], kind.filename)
 }
 
+func (s *ArtifactStore) activeKernelMarker(arch string) string {
+	return filepath.Join(s.WorkerDir, "artifacts", artifactKernel.dir, arch, "active-path")
+}
+
+// ActiveKernel returns the last activated managed kernel path for arch if it
+// still exists on disk, or "". Used at startup when the controller pins a new
+// cladefs release whose kernel must wait for `hotbed system upgrade` (board 15023).
+func (s *ArtifactStore) ActiveKernel(arch string) string {
+	if s == nil || s.WorkerDir == "" || arch == "" {
+		return ""
+	}
+	b, err := os.ReadFile(s.activeKernelMarker(arch))
+	if err != nil {
+		return ""
+	}
+	p := strings.TrimSpace(string(b))
+	if p == "" {
+		return ""
+	}
+	if _, err := os.Stat(p); err != nil {
+		return ""
+	}
+	return p
+}
+
+// SaveActiveKernel persists path as the currently active managed kernel for arch.
+func (s *ArtifactStore) SaveActiveKernel(arch, path string) error {
+	if s == nil || s.WorkerDir == "" || arch == "" || path == "" {
+		return nil
+	}
+	dst := s.activeKernelMarker(arch)
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(dst), ".active-path.tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.WriteString(path + "\n"); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpPath, 0o644); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, dst); err != nil {
+		return err
+	}
+	ok = true
+	return nil
+}
+
 func (s *ArtifactStore) resolveSource(art *pb.ManagedArtifact) (string, *http.Client, error) {
 	if raw := strings.TrimSpace(art.GetUrl()); raw != "" {
 		u, err := url.Parse(raw)

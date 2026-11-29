@@ -2,6 +2,7 @@ package worker
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
@@ -71,6 +72,70 @@ type cladefsdGate struct {
 	// last did, zero while it answers; unanswered is why it did not.
 	unansweredSince time.Time
 	unanswered      error
+	// binaryStaleSince is when the installed cladefsd binary on disk was first
+	// seen newer than the running cladefsd.service (e.g. after an interrupted
+	// system upgrade); zero when the running daemon matches disk.
+	binaryStaleSince  time.Time
+	binaryStaleDetail string
+	// wireMismatchSince is when a Firecracker VM first failed with a wire
+	// version refusal (EPROTONOSUPPORT) from cladefsd; cleared when cladefsd
+	// restarts, a system upgrade finishes, or a VM boots cleanly.
+	wireMismatchSince  time.Time
+	wireMismatchDetail string
+}
+
+// isWireVersionMismatch reports whether err is a cladefsd/Firecracker wire
+// version refusal (EPROTONOSUPPORT), which will fail every new VM on this node
+// until cladefsd and Firecracker are aligned by a system upgrade.
+func isWireVersionMismatch(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "EPROTONOSUPPORT") || strings.Contains(msg, "refused this VM process's wire version")
+}
+
+func (g *cladefsdGate) recomputeHolding(now time.Time) bool {
+	g.holding = !g.binaryStaleSince.IsZero() ||
+		!g.wireMismatchSince.IsZero() ||
+		g.bucketHolds() ||
+		(!g.unansweredSince.IsZero() && now.Sub(g.unansweredSince) >= cladefsdWindow)
+	return g.holding
+}
+
+// weighBinaryStale records whether cladefsd's on-disk binary is newer than the
+// running cladefsd.service, holding new work immediately until it restarts.
+func (g *cladefsdGate) weighBinaryStale(now time.Time, stale bool, detail string) bool {
+	if stale {
+		if g.binaryStaleSince.IsZero() {
+			g.binaryStaleSince = now
+		}
+		g.binaryStaleDetail = detail
+	} else {
+		g.binaryStaleSince = time.Time{}
+		g.binaryStaleDetail = ""
+	}
+	return g.recomputeHolding(now)
+}
+
+// noteWireMismatch holds new work immediately after cladefsd refuses a VM's
+// Firecracker wire version so placement stops sending runs to a broken node.
+func (g *cladefsdGate) noteWireMismatch(now time.Time, err error) bool {
+	if g.wireMismatchSince.IsZero() {
+		g.wireMismatchSince = now
+	}
+	if err != nil {
+		g.wireMismatchDetail = err.Error()
+	}
+	return g.recomputeHolding(now)
+}
+
+// clearWireMismatch clears any wire-mismatch hold (e.g. after a system upgrade
+// restarts cladefsd or a fresh VM boots cleanly).
+func (g *cladefsdGate) clearWireMismatch(now time.Time) bool {
+	g.wireMismatchSince = time.Time{}
+	g.wireMismatchDetail = ""
+	return g.recomputeHolding(now)
 }
 
 // bucketCounts is what cladefsd counts of its bucket, from its start.
@@ -94,8 +159,7 @@ func (g *cladefsdGate) weigh(now time.Time, s *pb.ObjectStoreStats, err error) b
 			g.unansweredSince = now
 		}
 		g.unanswered = err
-		g.holding = g.bucketHolds() || now.Sub(g.unansweredSince) >= cladefsdWindow
-		return g.holding
+		return g.recomputeHolding(now)
 	}
 	g.unansweredSince, g.unanswered = time.Time{}, nil
 	c := bucketCountsOf(s)
@@ -105,6 +169,10 @@ func (g *cladefsdGate) weigh(now time.Time, s *pb.ObjectStoreStats, err error) b
 	case !had || c.requests < prev.requests || c.failures < prev.failures || c.moved < prev.moved:
 		// A first sample, or a cladefsd started again: nothing to compare.
 		g.failingSince = time.Time{}
+		if had {
+			// cladefsd restarted; any prior wire mismatch may now be resolved.
+			g.wireMismatchSince, g.wireMismatchDetail = time.Time{}, ""
+		}
 	case c.moved > prev.moved:
 		// The bucket answered.
 		g.failingSince = time.Time{}
@@ -117,8 +185,7 @@ func (g *cladefsdGate) weigh(now time.Time, s *pb.ObjectStoreStats, err error) b
 		// Nothing failed for the window: nothing says it fails any more.
 		g.failingSince = time.Time{}
 	}
-	g.holding = g.bucketHolds()
-	return g.holding
+	return g.recomputeHolding(now)
 }
 
 // bucketHolds says whether the bucket's failures, as last sampled, hold new
@@ -134,7 +201,9 @@ func (g *cladefsdGate) bucketHolds() bool {
 }
 
 // sampled says whether the gate has weighed any sample of cladefsd.
-func (g *cladefsdGate) sampled() bool { return g.have || !g.unansweredSince.IsZero() }
+func (g *cladefsdGate) sampled() bool {
+	return g.have || !g.unansweredSince.IsZero() || !g.binaryStaleSince.IsZero() || !g.wireMismatchSince.IsZero()
+}
 
 // failing is how long the sign that holds, or comes nearest to holding, has
 // lasted.
@@ -146,6 +215,12 @@ func (g *cladefsdGate) failing(now time.Time) time.Duration {
 	if !g.failingSince.IsZero() {
 		d = max(d, now.Sub(g.failingSince))
 	}
+	if !g.binaryStaleSince.IsZero() {
+		d = max(d, now.Sub(g.binaryStaleSince))
+	}
+	if !g.wireMismatchSince.IsZero() {
+		d = max(d, now.Sub(g.wireMismatchSince))
+	}
 	return d
 }
 
@@ -154,6 +229,10 @@ func (g *cladefsdGate) reason(now time.Time) string {
 	switch {
 	case !g.holding:
 		return ""
+	case !g.wireMismatchSince.IsZero():
+		return "cladefsd refused Firecracker's wire version (EPROTONOSUPPORT); run `hotbed system upgrade` to align cladefsd and Firecracker"
+	case !g.binaryStaleSince.IsZero():
+		return g.binaryStaleDetail
 	case !g.unansweredSince.IsZero() && now.Sub(g.unansweredSince) >= cladefsdWindow:
 		return fmt.Sprintf("cladefsd has not answered for %s (%v); new work starts again once it does", now.Sub(g.unansweredSince).Round(time.Second), g.unanswered)
 	}
@@ -165,6 +244,10 @@ func (g *cladefsdGate) reason(now time.Time) string {
 func (g *cladefsdGate) signal(now time.Time, waiting int32) *pb.AdmissionSignal {
 	detail := "answering, its bucket too"
 	switch {
+	case !g.wireMismatchSince.IsZero():
+		detail = "refused Firecracker's wire version (EPROTONOSUPPORT); run hotbed system upgrade"
+	case !g.binaryStaleSince.IsZero():
+		detail = g.binaryStaleDetail
 	case !g.unansweredSince.IsZero():
 		detail = fmt.Sprintf("not answering since %s: %v", now.Sub(g.unansweredSince).Round(time.Second), g.unanswered)
 	case !g.failingSince.IsZero():

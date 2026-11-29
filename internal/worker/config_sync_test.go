@@ -347,3 +347,116 @@ func TestConfigSyncerHotReloadsManagedArtifactsAndRestartsOnStructuralChange(t *
 		t.Fatalf("restartWhenSafe = %v, want update.ErrRestart", err)
 	}
 }
+
+// board 15023: moving vm.kernels alongside system.cladefsd/firecracker in
+// cluster config must NOT switch a Firecracker worker's kernel until
+// `hotbed system upgrade` installs the matching cladefsd and Firecracker.
+func TestConfigSyncerDefersKernelPinUntilInstalledSystemMatches(t *testing.T) {
+	k1 := []byte("vmlinux-v1")
+	k2 := []byte("vmlinux-v2")
+	cladefsdV1 := []byte("cladefsd-v1")
+	cladefsdV2 := []byte("cladefsd-v2")
+	fcV1 := []byte("firecracker-v1")
+	fcV2 := []byte("firecracker-v2")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/k1":
+			_, _ = w.Write(k1)
+		case "/k2":
+			_, _ = w.Write(k2)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	workerDir := t.TempDir()
+	cladefsdBin := filepath.Join(workerDir, "cladefsd")
+	fcBin := filepath.Join(workerDir, "firecracker")
+	if err := os.WriteFile(cladefsdBin, cladefsdV1, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fcBin, fcV1, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	local := statedir.WorkerConfig{
+		ClusterID: "c1",
+		User:      "ramon",
+		VM: &statedir.VMConfig{
+			Enabled:        true,
+			Default:        true,
+			KernelPath:     "/var/lib/cladefs/vmlinux",
+			FirecrackerBin: fcBin,
+		},
+	}
+	vmb := newVMBackend(workerDir, *local.VM)
+	eng := &Engine{cfg: EngineConfig{VM: vmb}, freshenBudget: newFreshenBudget(nil, nil)}
+	artifacts := &ArtifactStore{WorkerDir: workerDir, DownloadClient: srv.Client()}
+	syncer := NewConfigSyncer(workerDir, local, nil, local, artifacts)
+	syncer.Arch = "amd64"
+
+	// 1. Config matches installed v1 -> kernel k1 activates and is persisted.
+	cfgV1 := &pb.WorkerConfig{
+		Revision: 1,
+		Vm: &pb.WorkerVMConfig{
+			Kernels: map[string]*pb.ManagedArtifact{
+				"amd64": {Url: srv.URL + "/k1", Sha256: sha256Hex(k1), Version: "v1"},
+			},
+		},
+		System: &pb.WorkerSystemConfig{
+			CladefsdBin:    proto.String(cladefsdBin),
+			FirecrackerBin: proto.String(fcBin),
+			Cladefsd:       map[string]*pb.ManagedArtifact{"amd64": {Sha256: sha256Hex(cladefsdV1), Version: "v1"}},
+			Firecracker:    map[string]*pb.ManagedArtifact{"amd64": {Sha256: sha256Hex(fcV1), Version: "v1"}},
+		},
+	}
+	syncer.Reconcile(context.Background(), eng, &pb.HeartbeatResponse{WorkerConfig: cfgV1})
+	k1Path := vmb.CurrentKernelPath()
+	if got, err := os.ReadFile(k1Path); err != nil || string(got) != string(k1) {
+		t.Fatalf("initial kernel = %q (%q, %v), want k1", k1Path, got, err)
+	}
+
+	// 2. Cluster config moves to v2 while node still runs v1 -> kernel MUST stay k1.
+	cfgV2 := &pb.WorkerConfig{
+		Revision: 2,
+		Vm: &pb.WorkerVMConfig{
+			Kernels: map[string]*pb.ManagedArtifact{
+				"amd64": {Url: srv.URL + "/k2", Sha256: sha256Hex(k2), Version: "v2"},
+			},
+		},
+		System: &pb.WorkerSystemConfig{
+			CladefsdBin:    proto.String(cladefsdBin),
+			FirecrackerBin: proto.String(fcBin),
+			Cladefsd:       map[string]*pb.ManagedArtifact{"amd64": {Sha256: sha256Hex(cladefsdV2), Version: "v2"}},
+			Firecracker:    map[string]*pb.ManagedArtifact{"amd64": {Sha256: sha256Hex(fcV2), Version: "v2"}},
+		},
+	}
+	syncer.Reconcile(context.Background(), eng, &pb.HeartbeatResponse{WorkerConfig: cfgV2})
+	if got := vmb.CurrentKernelPath(); got != k1Path {
+		t.Fatalf("kernel changed to %q before cladefsd/firecracker upgraded, want %q", got, k1Path)
+	}
+
+	// 3. Even if k2 is cached and the worker restarts before system upgrade,
+	// ApplyCachedArtifacts keeps k1 (via ActiveKernel) rather than activating k2.
+	if _, err := artifacts.Ensure(context.Background(), artifactKernel, "amd64", cfgV2.Vm.Kernels["amd64"]); err != nil {
+		t.Fatal(err)
+	}
+	startupCfg := ApplyCachedArtifacts(artifacts, "amd64", MergeWorkerConfig(local, cfgV2), cfgV2)
+	if startupCfg.VM.KernelPath != k1Path {
+		t.Fatalf("startup KernelPath = %q before system upgrade, want %q", startupCfg.VM.KernelPath, k1Path)
+	}
+
+	// 4. Once cladefsd and Firecracker on disk are upgraded to v2 -> kernel k2 activates.
+	if err := os.WriteFile(cladefsdBin, cladefsdV2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fcBin, fcV2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	syncer.Reconcile(context.Background(), eng, &pb.HeartbeatResponse{WorkerConfig: cfgV2})
+	if got, err := os.ReadFile(vmb.CurrentKernelPath()); err != nil || string(got) != string(k2) {
+		t.Fatalf("kernel after system upgrade = %q (%q, %v), want k2", vmb.CurrentKernelPath(), got, err)
+	}
+}

@@ -1348,7 +1348,12 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 	}
 	w.rec.Prepare, w.rec.PrepareHeads = nil, nil
 	if err != nil {
-		if cladefs.IsUnavailable(err) {
+		if isWireVersionMismatch(err) {
+			now := e.now()
+			e.cladefsd.noteWireMismatch(now, err)
+			e.weighHold(now)
+			w.ws().Suggestion = fmt.Sprintf("cladefsd and Firecracker on %s speak different wire versions: run `hotbed system upgrade %s` to restart cladefsd", e.cfg.Host, e.cfg.Host)
+		} else if cladefs.IsUnavailable(err) {
 			w.ws().Suggestion = fmt.Sprintf("cladefsd on %s does not answer: check it (systemctl status cladefsd, journalctl -u cladefsd), then run again", e.cfg.Host)
 		}
 		e.failWorkspaceLocked(w, l.failed+": "+err.Error())
@@ -1387,6 +1392,11 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 	w.ws().ForkMillis = forkMs
 	w.ws().CladefsCell = cell
 	w.ws().LastActiveAt = e.nowMs()
+	if !e.cladefsd.wireMismatchSince.IsZero() {
+		now := e.now()
+		e.cladefsd.clearWireMismatch(now)
+		e.weighHold(now)
+	}
 	e.saveWorkspace(w, change{
 		what:   "ready",
 		detail: fmt.Sprintf("%s ready in %d ms (cell %d/%d)", l.ready, forkMs, cell.Tenant, cell.Cell),

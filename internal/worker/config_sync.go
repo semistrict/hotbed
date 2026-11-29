@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"io/fs"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	goruntime "runtime"
 	"slices"
+	"strings"
 	"sync"
 
 	"google.golang.org/protobuf/encoding/protojson"
@@ -297,6 +299,39 @@ func RequiresConfigRestart(cur, next statedir.WorkerConfig) bool {
 	return false
 }
 
+// installedSystemMatches reports whether the host's installed cladefsd and
+// Firecracker binaries already match what remote.System pins for arch.
+// A guest kernel pin that moves with system.cladefsd/firecracker must not
+// take effect until `hotbed system upgrade` installs its matching pair
+// (board 15023). Returns true when remote.System pins neither binary for arch,
+// or on machined nodes (which have no host cladefsd/Firecracker binaries).
+func installedSystemMatches(arch string, cfg statedir.WorkerConfig, remote *pb.WorkerConfig) bool {
+	if cfg.VM != nil && cfg.VM.MachinedSock != "" {
+		return true
+	}
+	sys := remote.GetSystem()
+	if sys == nil {
+		return true
+	}
+	if art := sys.GetCladefsd()[arch]; art != nil && strings.TrimSpace(art.GetSha256()) != "" {
+		bin := cmp.Or(strings.TrimSpace(sys.GetCladefsdBin()), defaultCladefsdBin)
+		if ok, _ := fileMatchesSHA256(bin, art.GetSha256()); !ok {
+			return false
+		}
+	}
+	if art := sys.GetFirecracker()[arch]; art != nil && strings.TrimSpace(art.GetSha256()) != "" {
+		vmFC := ""
+		if cfg.VM != nil {
+			vmFC = cfg.VM.FirecrackerBin
+		}
+		bin := cmp.Or(strings.TrimSpace(sys.GetFirecrackerBin()), vmFC, defaultFirecrackerBin)
+		if ok, _ := fileMatchesSHA256(bin, art.GetSha256()); !ok {
+			return false
+		}
+	}
+	return true
+}
+
 // ApplyCachedArtifacts overlays any already-cached managed kernel/guestd paths
 // from remote onto cfg at worker startup (without blocking on network I/O).
 func ApplyCachedArtifacts(store *ArtifactStore, arch string, cfg statedir.WorkerConfig, remote *pb.WorkerConfig) statedir.WorkerConfig {
@@ -304,8 +339,12 @@ func ApplyCachedArtifacts(store *ArtifactStore, arch string, cfg statedir.Worker
 		return cfg
 	}
 	if art := remote.GetVm().GetKernels()[arch]; art != nil {
-		if p, ok := store.CachedPath(artifactKernel, arch, art); ok {
-			cfg.VM.KernelPath = p
+		if installedSystemMatches(arch, cfg, remote) {
+			if p, ok := store.CachedPath(artifactKernel, arch, art); ok {
+				cfg.VM.KernelPath = p
+			}
+		} else if prev := store.ActiveKernel(arch); prev != "" {
+			cfg.VM.KernelPath = prev
 		}
 	}
 	if art := remote.GetVm().GetGuestd()[arch]; art != nil {
@@ -387,11 +426,28 @@ func (c *ConfigSyncer) Reconcile(ctx context.Context, eng *Engine, reply *pb.Hea
 	// (or about to become active).
 	if desired.VM != nil && desired.VM.Enabled && c.Artifacts != nil {
 		// 1. Managed guest kernel for this arch (from WorkerConfig.vm.kernels[arch]).
+		// Only activate a new kernel when the host's installed cladefsd/Firecracker
+		// already match remote.System (or remote.System pins neither); otherwise
+		// keep the active kernel until `hotbed system upgrade` rolls them together
+		// (board 15023).
 		if kArt := remote.GetVm().GetKernels()[arch]; kArt != nil && kArt.GetSha256() != "" {
-			if p, err := c.Artifacts.Ensure(ctx, artifactKernel, arch, kArt); err != nil {
-				slog.Warn("sync managed VM kernel failed", "arch", arch, "version", kArt.GetVersion(), "err", err)
+			if installedSystemMatches(arch, desired, remote) {
+				if p, err := c.Artifacts.Ensure(ctx, artifactKernel, arch, kArt); err != nil {
+					slog.Warn("sync managed VM kernel failed", "arch", arch, "version", kArt.GetVersion(), "err", err)
+				} else {
+					desired.VM.KernelPath = p
+					_ = c.Artifacts.SaveActiveKernel(arch, p)
+				}
 			} else {
-				desired.VM.KernelPath = p
+				if curApplied.VM != nil && curApplied.VM.KernelPath != "" {
+					desired.VM.KernelPath = curApplied.VM.KernelPath
+				} else if prev := c.Artifacts.ActiveKernel(arch); prev != "" {
+					desired.VM.KernelPath = prev
+				}
+				if remoteChanged {
+					slog.Info("deferring managed VM kernel until hotbed system upgrade installs matching cladefsd/firecracker",
+						"arch", arch, "version", kArt.GetVersion())
+				}
 			}
 		}
 
