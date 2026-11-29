@@ -8,6 +8,7 @@ import (
 
 	cladefsdv1 "github.com/semistrict/cladefs/go/cladefsd/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/semistrict/hotbed/internal/cladefs"
 	"github.com/semistrict/hotbed/internal/fake"
@@ -67,12 +68,15 @@ func TestVMBackendTwoTierR2CaptureAndEphemeralSwap(t *testing.T) {
 	// drops the bucket cell, and swaps ws-cap onto a local-only ephemeral fork.
 	repos := map[string]string{"hotbed": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"}
 	steps := map[string]string{"go-toolchain": "h-go", "node": "h-node"}
-	captured, newWsCell, err := b.CaptureWorkspaceBase(ctx, "ws-cap", "hotbed", "base-key-1", "setup-h1", steps, 3, repos, 1700000000, 1700000500000)
+	captured, newWsCell, err := b.CaptureWorkspaceBase(ctx, "ws-cap", "hotbed", &projectBase{
+		BaseKey: "base-key-1", SetupHash: "setup-h1", StepHashes: steps, SetupRevision: proto.Int64(7),
+		ScratchEpoch: 3, Repos: repos, BaseCommitTime: 1700000000, CapturedAt: 1700000500000,
+	})
 	if err != nil {
 		t.Fatalf("CaptureWorkspaceBase: %v", err)
 	}
-	if captured.SetupHash != "setup-h1" || captured.StepHashes["go-toolchain"] != "h-go" || captured.StepHashes["node"] != "h-node" {
-		t.Fatalf("CaptureWorkspaceBase dropped step metadata: setup=%q steps=%v", captured.SetupHash, captured.StepHashes)
+	if captured.SetupHash != "setup-h1" || captured.StepHashes["go-toolchain"] != "h-go" || captured.StepHashes["node"] != "h-node" || captured.SetupRevision == nil || *captured.SetupRevision != 7 {
+		t.Fatalf("CaptureWorkspaceBase dropped step metadata: setup=%q steps=%v revision=%v", captured.SetupHash, captured.StepHashes, captured.SetupRevision)
 	}
 	if !captured.AutoCaptured || captured.BaseCommitTime != 1700000000 || captured.CapturedAt != 1700000500000 {
 		t.Fatalf("captured metadata mismatch: %+v", captured)
@@ -309,7 +313,10 @@ func TestVMBackendOnMachinedCaptureForksChildAndPreservesBaseOnDelete(t *testing
 		t.Fatalf("StopVM: %v", err)
 	}
 
-	captured, newWsCell, err := b.CaptureWorkspaceBase(ctx, "ws-mac-cap", "hotbed", "base-key-mac", "setup-mac", map[string]string{"go": "h1"}, 1, map[string]string{"hotbed": "aaaa"}, 1700000000, 1700000500000)
+	captured, newWsCell, err := b.CaptureWorkspaceBase(ctx, "ws-mac-cap", "hotbed", &projectBase{
+		BaseKey: "base-key-mac", SetupHash: "setup-mac", StepHashes: map[string]string{"go": "h1"},
+		ScratchEpoch: 1, Repos: map[string]string{"hotbed": "aaaa"}, BaseCommitTime: 1700000000, CapturedAt: 1700000500000,
+	})
 	if err != nil {
 		t.Fatalf("CaptureWorkspaceBase machined: %v", err)
 	}
@@ -372,9 +379,10 @@ func TestSteppedProjectPreservesStepsOnCaptureAndRefusesBareOSCapture(t *testing
 
 	baseKey := vmb.baseKeyFor(eng.cfg.BaseSpec)
 	proj := &pb.HostedProject{
-		Name:         "hotbed",
-		ScratchEpoch: 1,
-		Repos:        []*pb.Repo{{Id: "hotbed"}},
+		Name:          "hotbed",
+		ScratchEpoch:  1,
+		SetupRevision: 6,
+		Repos:         []*pb.Repo{{Id: "hotbed"}},
 		Steps: []*pb.Step{
 			{Name: "go-toolchain", Hash: "h-go"},
 			{Name: "node", Hash: "h-node"},
@@ -396,6 +404,8 @@ func TestSteppedProjectPreservesStepsOnCaptureAndRefusesBareOSCapture(t *testing
 		Repos:        map[string]string{"hotbed": "1111111111111111111111111111111111111111"},
 		StepHashes:   wantSteps,
 		CapturedAt:   1000,
+		// Built at an older revision (hosts changed since), with every step.
+		SetupRevision: proto.Int64(4),
 	}
 
 	// 1. Fork from a valid stepped base and auto-capture: the captured base
@@ -421,6 +431,9 @@ func TestSteppedProjectPreservesStepsOnCaptureAndRefusesBareOSCapture(t *testing
 		got, err := eng.Workspace(ws.Id)
 		return err == nil && got.State == pb.WorkspaceState_WORKSPACE_STATE_IDLE
 	})
+	if got, _ := eng.Workspace(ws.Id); got.SetupRevision == nil || *got.SetupRevision != 6 {
+		t.Fatalf("workspace forked from a base with every step: setup revision %v, want the project's, 6", got.SetupRevision)
+	}
 	cmd, err := eng.Exec(ctx, &pb.RunCommandRequest{
 		WorkspaceId: ws.Id,
 		Args:        []string{"sh", "-c", "true"},
@@ -439,7 +452,8 @@ func TestSteppedProjectPreservesStepsOnCaptureAndRefusesBareOSCapture(t *testing
 		return fresh && held != nil && held.AutoCaptured
 	})
 	held, _ := vmb.heldBases().get("hotbed")
-	if held.SetupHash != "setup-hash-1" || held.StepHashes["go-toolchain"] != "h-go" || held.StepHashes["node"] != "h-node" {
+	if held.SetupHash != "setup-hash-1" || held.StepHashes["go-toolchain"] != "h-go" || held.StepHashes["node"] != "h-node" ||
+		held.SetupRevision == nil || *held.SetupRevision != 6 {
 		t.Fatalf("captured stepped base lost step metadata: %+v", held)
 	}
 	if picked := pickAutoCaptureBase(held, nil, false, true, proj, baseKey); picked == nil || picked.BaseID != held.BaseID {
@@ -473,6 +487,9 @@ func TestSteppedProjectPreservesStepsOnCaptureAndRefusesBareOSCapture(t *testing
 	gotFresh, err := eng.Workspace(freshWS.Id)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if gotFresh.SetupRevision == nil || *gotFresh.SetupRevision != 0 {
+		t.Fatalf("--fresh workspace from the bare OS image: setup revision %v, want 0 (none of the steps)", gotFresh.SetupRevision)
 	}
 	if gotFresh.CaptureBase {
 		t.Fatalf("--fresh workspace on stepped project must not be capture-eligible (would poison warm base)")

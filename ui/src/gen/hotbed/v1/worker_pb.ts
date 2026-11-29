@@ -15,7 +15,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file hotbed/v1/worker.proto.
  */
 export const file_hotbed_v1_worker: GenFile = /*@__PURE__*/
-  fileDesc("ChZob3RiZWQvdjEvd29ya2VyLnByb3RvEglob3RiZWQudjEi3QEKD1dvcmtzcGFjZVJlY29yZBInCgl3b3Jrc3BhY2UYASABKAsyFC5ob3RiZWQudjEuV29ya3NwYWNlEg4KBnZvbHVtZRgCIAEoCRIVCg1iYXNlX3NuYXBzaG90GAMgASgJEgwKBG5vdGUYBCABKAkSGQoRdGhyb3dhd2F5X2NvbW1hbmQYBSABKAkSFAoMY2FwdHVyZV9iYXNlGAYgASgIEhIKCm5vX2NhcHR1cmUYByABKAgSEAoIYmFzZV9rZXkYCCABKAkSFQoNc2NyYXRjaF9lcG9jaBgJIAEoAyLxAgoNQ29tbWFuZFJlY29yZBIjCgdjb21tYW5kGAEgASgLMhIuaG90YmVkLnYxLkNvbW1hbmQSDwoHcmVwb19pZBgCIAEoCRIPCgdwcm9qZWN0GA4gASgJEg0KBWFnZW50GAMgASgJEg4KBnZvbHVtZRgEIAEoCRILCgNkaXIYBSABKAkSCwoDZW52GAYgAygJEg8KB2Jhc2VfaWQYByABKAkSDQoFcGFya3MYCCABKAUSEQoJcGFya2VkX2F0GAkgASgDEhkKEXBlYWtfbWVtb3J5X2J5dGVzGAogASgDEg4KBmNncm91cBgLIAEoCRIWCg5pc29sYXRpb25fbG9zdBgMIAEoCRIRCgl3YWl0ZWRfYXQYDSABKAMSEAoIaGVsZF9mb3IYDyABKAkSFwoPcGVha19oZWxkX2J5dGVzGBAgASgDEhgKEHN5bmNlZF9hdF9vZmZzZXQYESABKAMSEgoKbm9fY2FwdHVyZRgSIAEoCEI+WjxnaXRodWIuY29tL3NlbWlzdHJpY3QvaG90YmVkL2ludGVybmFsL2dlbi9ob3RiZWQvdjE7aG90YmVkdjFiBnByb3RvMw", [file_hotbed_v1_hotbed]);
+  fileDesc("ChZob3RiZWQvdjEvd29ya2VyLnByb3RvEglob3RiZWQudjEikwIKD1dvcmtzcGFjZVJlY29yZBInCgl3b3Jrc3BhY2UYASABKAsyFC5ob3RiZWQudjEuV29ya3NwYWNlEg4KBnZvbHVtZRgCIAEoCRIVCg1iYXNlX3NuYXBzaG90GAMgASgJEgwKBG5vdGUYBCABKAkSGQoRdGhyb3dhd2F5X2NvbW1hbmQYBSABKAkSFAoMY2FwdHVyZV9iYXNlGAYgASgIEhIKCm5vX2NhcHR1cmUYByABKAgSEAoIYmFzZV9rZXkYCCABKAkSFQoNc2NyYXRjaF9lcG9jaBgJIAEoAxIVCg1zZXR1cF9jb21tYW5kGAogASgJEh0KFXNldHVwX2ZhaWxlZF9yZXZpc2lvbhgLIAEoAyKfBAoNQ29tbWFuZFJlY29yZBIjCgdjb21tYW5kGAEgASgLMhIuaG90YmVkLnYxLkNvbW1hbmQSDwoHcmVwb19pZBgCIAEoCRIPCgdwcm9qZWN0GA4gASgJEg0KBWFnZW50GAMgASgJEg4KBnZvbHVtZRgEIAEoCRILCgNkaXIYBSABKAkSCwoDZW52GAYgAygJEg8KB2Jhc2VfaWQYByABKAkSDQoFcGFya3MYCCABKAUSEQoJcGFya2VkX2F0GAkgASgDEhkKEXBlYWtfbWVtb3J5X2J5dGVzGAogASgDEg4KBmNncm91cBgLIAEoCRIWCg5pc29sYXRpb25fbG9zdBgMIAEoCRIRCgl3YWl0ZWRfYXQYDSABKAMSEAoIaGVsZF9mb3IYDyABKAkSFwoPcGVha19oZWxkX2J5dGVzGBAgASgDEhgKEHN5bmNlZF9hdF9vZmZzZXQYESABKAMSEgoKbm9fY2FwdHVyZRgSIAEoCBIWCg5zZXR1cF9yZXZpc2lvbhgTIAEoAxJIChFzZXR1cF9zdGVwX2hhc2hlcxgUIAMoCzItLmhvdGJlZC52MS5Db21tYW5kUmVjb3JkLlNldHVwU3RlcEhhc2hlc0VudHJ5EhIKCnNldHVwX2hhc2gYFSABKAkaNgoUU2V0dXBTdGVwSGFzaGVzRW50cnkSCwoDa2V5GAEgASgJEg0KBXZhbHVlGAIgASgJOgI4AUI+WjxnaXRodWIuY29tL3NlbWlzdHJpY3QvaG90YmVkL2ludGVybmFsL2dlbi9ob3RiZWQvdjE7aG90YmVkdjFiBnByb3RvMw", [file_hotbed_v1_hotbed]);
 
 /**
  * @generated from message hotbed.v1.WorkspaceRecord
@@ -81,6 +81,22 @@ export type WorkspaceRecord = Message<"hotbed.v1.WorkspaceRecord"> & {
    * @generated from field: int64 scratch_epoch = 9;
    */
   scratchEpoch: bigint;
+
+  /**
+   * The command running the steps it lacks (CreateWorkspaceRequest.catch_up_steps)
+   * while it prepares for them; empty otherwise.
+   *
+   * @generated from field: string setup_command = 10;
+   */
+  setupCommand: string;
+
+  /**
+   * The setup_revision whose steps last failed in it: it does not run them
+   * again until the project's setup moves past it.
+   *
+   * @generated from field: int64 setup_failed_revision = 11;
+   */
+  setupFailedRevision: bigint;
 };
 
 /**
@@ -210,6 +226,25 @@ export type CommandRecord = Message<"hotbed.v1.CommandRecord"> & {
    * @generated from field: bool no_capture = 18;
    */
   noCapture: boolean;
+
+  /**
+   * Of a command running the steps its workspace lacks: the setup_revision
+   * it brings the workspace to when it succeeds, and that revision's step
+   * hashes and setup hash, which a base captured from the workspace records.
+   *
+   * @generated from field: int64 setup_revision = 19;
+   */
+  setupRevision: bigint;
+
+  /**
+   * @generated from field: map<string, string> setup_step_hashes = 20;
+   */
+  setupStepHashes: { [key: string]: string };
+
+  /**
+   * @generated from field: string setup_hash = 21;
+   */
+  setupHash: string;
 };
 
 /**

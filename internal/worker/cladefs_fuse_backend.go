@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"maps"
 	"os"
 	"path/filepath"
 	goruntime "runtime"
@@ -681,14 +680,7 @@ func (b *CladefsFUSEBackend) PrepareWorkspace(ctx context.Context, wsID string, 
 // CaptureWorkspaceBase detaches wsID's FUSE mount, versions and uploads the
 // cell as project's new shared base, drops the local bucket copy, and re-mounts
 // an ephemeral fork of the new version for subsequent commands in wsID.
-func (b *CladefsFUSEBackend) CaptureWorkspaceBase(
-	ctx context.Context,
-	wsID, project, baseKey, setupHash string,
-	stepHashes map[string]string,
-	scratchEpoch int64,
-	repos map[string]string,
-	baseCommitTime, capturedAt int64,
-) (*projectBase, *pb.CladefsCell, error) {
+func (b *CladefsFUSEBackend) CaptureWorkspaceBase(ctx context.Context, wsID, project string, meta *projectBase) (*projectBase, *pb.CladefsCell, error) {
 	b.mu.Lock()
 	m, ok := b.wsMounts[wsID]
 	b.mu.Unlock()
@@ -708,18 +700,9 @@ func (b *CladefsFUSEBackend) CaptureWorkspaceBase(
 	baseRef := cellRef
 	baseRef.Version = ver
 	baseID := fmt.Sprintf("%s-%s-cap-%s", project, b.baseIDTag, wsID)
-	held := b.heldBases().hold(project, &projectBase{
-		Ref:            baseRef,
-		BaseID:         baseID,
-		BaseKey:        baseKey,
-		SetupHash:      setupHash,
-		ScratchEpoch:   scratchEpoch,
-		Repos:          maps.Clone(repos),
-		StepHashes:     maps.Clone(stepHashes),
-		BaseCommitTime: baseCommitTime,
-		CapturedAt:     capturedAt,
-		AutoCaptured:   true,
-	}, true, true)
+	capt := meta.clone()
+	capt.Ref, capt.BaseID, capt.AutoCaptured = baseRef, baseID, true
+	held := b.heldBases().hold(project, capt, true, true)
 	if err := b.currentStore().DropCell(ctx, baseRef.Tenant, baseRef.Cell); err != nil {
 		slog.Warn("drop local copy of captured FUSE workspace base", "workspace", wsID, "cell", baseRef.Cell, "err", err)
 	}

@@ -44,9 +44,15 @@ type WorkspaceRecord struct {
 	// OS base image key this workspace started from (recorded in SharedBase on capture).
 	BaseKey string `protobuf:"bytes,8,opt,name=base_key,json=baseKey,proto3" json:"base_key,omitempty"`
 	// Project scratch_epoch this workspace started from (recorded in SharedBase on capture).
-	ScratchEpoch  int64 `protobuf:"varint,9,opt,name=scratch_epoch,json=scratchEpoch,proto3" json:"scratch_epoch,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	ScratchEpoch int64 `protobuf:"varint,9,opt,name=scratch_epoch,json=scratchEpoch,proto3" json:"scratch_epoch,omitempty"`
+	// The command running the steps it lacks (CreateWorkspaceRequest.catch_up_steps)
+	// while it prepares for them; empty otherwise.
+	SetupCommand string `protobuf:"bytes,10,opt,name=setup_command,json=setupCommand,proto3" json:"setup_command,omitempty"`
+	// The setup_revision whose steps last failed in it: it does not run them
+	// again until the project's setup moves past it.
+	SetupFailedRevision int64 `protobuf:"varint,11,opt,name=setup_failed_revision,json=setupFailedRevision,proto3" json:"setup_failed_revision,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *WorkspaceRecord) Reset() {
@@ -142,6 +148,20 @@ func (x *WorkspaceRecord) GetScratchEpoch() int64 {
 	return 0
 }
 
+func (x *WorkspaceRecord) GetSetupCommand() string {
+	if x != nil {
+		return x.SetupCommand
+	}
+	return ""
+}
+
+func (x *WorkspaceRecord) GetSetupFailedRevision() int64 {
+	if x != nil {
+		return x.SetupFailedRevision
+	}
+	return 0
+}
+
 type CommandRecord struct {
 	state   protoimpl.MessageState `protogen:"open.v1"`
 	Command *Command               `protobuf:"bytes,1,opt,name=command,proto3" json:"command,omitempty"`
@@ -178,9 +198,15 @@ type CommandRecord struct {
 	// output since the agent's change).
 	SyncedAtOffset int64 `protobuf:"varint,17,opt,name=synced_at_offset,json=syncedAtOffset,proto3" json:"synced_at_offset,omitempty"`
 	// True when this command opted out of triggering workspace base capture.
-	NoCapture     bool `protobuf:"varint,18,opt,name=no_capture,json=noCapture,proto3" json:"no_capture,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	NoCapture bool `protobuf:"varint,18,opt,name=no_capture,json=noCapture,proto3" json:"no_capture,omitempty"`
+	// Of a command running the steps its workspace lacks: the setup_revision
+	// it brings the workspace to when it succeeds, and that revision's step
+	// hashes and setup hash, which a base captured from the workspace records.
+	SetupRevision   int64             `protobuf:"varint,19,opt,name=setup_revision,json=setupRevision,proto3" json:"setup_revision,omitempty"`
+	SetupStepHashes map[string]string `protobuf:"bytes,20,rep,name=setup_step_hashes,json=setupStepHashes,proto3" json:"setup_step_hashes,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	SetupHash       string            `protobuf:"bytes,21,opt,name=setup_hash,json=setupHash,proto3" json:"setup_hash,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *CommandRecord) Reset() {
@@ -339,11 +365,32 @@ func (x *CommandRecord) GetNoCapture() bool {
 	return false
 }
 
+func (x *CommandRecord) GetSetupRevision() int64 {
+	if x != nil {
+		return x.SetupRevision
+	}
+	return 0
+}
+
+func (x *CommandRecord) GetSetupStepHashes() map[string]string {
+	if x != nil {
+		return x.SetupStepHashes
+	}
+	return nil
+}
+
+func (x *CommandRecord) GetSetupHash() string {
+	if x != nil {
+		return x.SetupHash
+	}
+	return ""
+}
+
 var File_hotbed_v1_worker_proto protoreflect.FileDescriptor
 
 const file_hotbed_v1_worker_proto_rawDesc = "" +
 	"\n" +
-	"\x16hotbed/v1/worker.proto\x12\thotbed.v1\x1a\x16hotbed/v1/hotbed.proto\"\xc5\x02\n" +
+	"\x16hotbed/v1/worker.proto\x12\thotbed.v1\x1a\x16hotbed/v1/hotbed.proto\"\x9e\x03\n" +
 	"\x0fWorkspaceRecord\x122\n" +
 	"\tworkspace\x18\x01 \x01(\v2\x14.hotbed.v1.WorkspaceR\tworkspace\x12\x16\n" +
 	"\x06volume\x18\x02 \x01(\tR\x06volume\x12#\n" +
@@ -354,7 +401,10 @@ const file_hotbed_v1_worker_proto_rawDesc = "" +
 	"\n" +
 	"no_capture\x18\a \x01(\bR\tnoCapture\x12\x19\n" +
 	"\bbase_key\x18\b \x01(\tR\abaseKey\x12#\n" +
-	"\rscratch_epoch\x18\t \x01(\x03R\fscratchEpoch\"\xa2\x04\n" +
+	"\rscratch_epoch\x18\t \x01(\x03R\fscratchEpoch\x12#\n" +
+	"\rsetup_command\x18\n" +
+	" \x01(\tR\fsetupCommand\x122\n" +
+	"\x15setup_failed_revision\x18\v \x01(\x03R\x13setupFailedRevision\"\x87\x06\n" +
 	"\rCommandRecord\x12,\n" +
 	"\acommand\x18\x01 \x01(\v2\x12.hotbed.v1.CommandR\acommand\x12\x17\n" +
 	"\arepo_id\x18\x02 \x01(\tR\x06repoId\x12\x18\n" +
@@ -375,7 +425,14 @@ const file_hotbed_v1_worker_proto_rawDesc = "" +
 	"\x0fpeak_held_bytes\x18\x10 \x01(\x03R\rpeakHeldBytes\x12(\n" +
 	"\x10synced_at_offset\x18\x11 \x01(\x03R\x0esyncedAtOffset\x12\x1d\n" +
 	"\n" +
-	"no_capture\x18\x12 \x01(\bR\tnoCaptureB>Z<github.com/semistrict/hotbed/internal/gen/hotbed/v1;hotbedv1b\x06proto3"
+	"no_capture\x18\x12 \x01(\bR\tnoCapture\x12%\n" +
+	"\x0esetup_revision\x18\x13 \x01(\x03R\rsetupRevision\x12Y\n" +
+	"\x11setup_step_hashes\x18\x14 \x03(\v2-.hotbed.v1.CommandRecord.SetupStepHashesEntryR\x0fsetupStepHashes\x12\x1d\n" +
+	"\n" +
+	"setup_hash\x18\x15 \x01(\tR\tsetupHash\x1aB\n" +
+	"\x14SetupStepHashesEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B>Z<github.com/semistrict/hotbed/internal/gen/hotbed/v1;hotbedv1b\x06proto3"
 
 var (
 	file_hotbed_v1_worker_proto_rawDescOnce sync.Once
@@ -389,21 +446,23 @@ func file_hotbed_v1_worker_proto_rawDescGZIP() []byte {
 	return file_hotbed_v1_worker_proto_rawDescData
 }
 
-var file_hotbed_v1_worker_proto_msgTypes = make([]protoimpl.MessageInfo, 2)
+var file_hotbed_v1_worker_proto_msgTypes = make([]protoimpl.MessageInfo, 3)
 var file_hotbed_v1_worker_proto_goTypes = []any{
 	(*WorkspaceRecord)(nil), // 0: hotbed.v1.WorkspaceRecord
 	(*CommandRecord)(nil),   // 1: hotbed.v1.CommandRecord
-	(*Workspace)(nil),       // 2: hotbed.v1.Workspace
-	(*Command)(nil),         // 3: hotbed.v1.Command
+	nil,                     // 2: hotbed.v1.CommandRecord.SetupStepHashesEntry
+	(*Workspace)(nil),       // 3: hotbed.v1.Workspace
+	(*Command)(nil),         // 4: hotbed.v1.Command
 }
 var file_hotbed_v1_worker_proto_depIdxs = []int32{
-	2, // 0: hotbed.v1.WorkspaceRecord.workspace:type_name -> hotbed.v1.Workspace
-	3, // 1: hotbed.v1.CommandRecord.command:type_name -> hotbed.v1.Command
-	2, // [2:2] is the sub-list for method output_type
-	2, // [2:2] is the sub-list for method input_type
-	2, // [2:2] is the sub-list for extension type_name
-	2, // [2:2] is the sub-list for extension extendee
-	0, // [0:2] is the sub-list for field type_name
+	3, // 0: hotbed.v1.WorkspaceRecord.workspace:type_name -> hotbed.v1.Workspace
+	4, // 1: hotbed.v1.CommandRecord.command:type_name -> hotbed.v1.Command
+	2, // 2: hotbed.v1.CommandRecord.setup_step_hashes:type_name -> hotbed.v1.CommandRecord.SetupStepHashesEntry
+	3, // [3:3] is the sub-list for method output_type
+	3, // [3:3] is the sub-list for method input_type
+	3, // [3:3] is the sub-list for extension type_name
+	3, // [3:3] is the sub-list for extension extendee
+	0, // [0:3] is the sub-list for field type_name
 }
 
 func init() { file_hotbed_v1_worker_proto_init() }
@@ -418,7 +477,7 @@ func file_hotbed_v1_worker_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_hotbed_v1_worker_proto_rawDesc), len(file_hotbed_v1_worker_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   2,
+			NumMessages:   3,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

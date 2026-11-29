@@ -49,6 +49,7 @@ export function hostedOf(p: Project, repos: Repo[]): { hosted: HostedProject; mi
 		name: p.name,
 		steps: p.steps,
 		scratchEpoch: p.scratchEpoch,
+		setupRevision: p.setupRevision,
 	});
 	const missing: string[] = [];
 	for (const remote of p.repos) {

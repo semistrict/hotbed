@@ -45,6 +45,9 @@ func (e *Engine) CreateWorkspace(ctx context.Context, req *pb.CreateWorkspaceReq
 	if err := validateID(req.Id); err != nil {
 		return nil, err
 	}
+	if req.Resume {
+		return e.resumeWorkspace(req)
+	}
 	p := req.Project
 	if p == nil {
 		return nil, api.Errorf(api.CodeInvalidArgs, "workspace %s names no project", req.Id)
@@ -203,6 +206,9 @@ func (e *Engine) finishFork(w *workspace, snap, note string, forkMs int64, err e
 	ws.Reason, ws.ForkMillis = note, forkMs
 	if b, ok := e.bases[snap]; ok {
 		ws.SharedBytes = b.SizeBytes
+		// The base it forked, which may be an older one than it waited for
+		// when that one failed (baseFailed).
+		ws.SetupRevision = clonePtr(b.SetupRevision)
 	}
 	ws.LastActiveAt = e.nowMs()
 	e.saveWorkspace(w, change{
@@ -271,51 +277,68 @@ func (e *Engine) baseFailed(b *pb.Base, why string) {
 	}
 }
 
-// workspaceView returns a clone of w's workspace enriched with live freshen
-// step / queue status while it is preparing. Call with e.mu held.
+// workspaceView returns a clone of w's workspace enriched with live status
+// of what it waits on while it is preparing: its setup steps, or its base's
+// freshen. Call with e.mu held.
 func (e *Engine) workspaceView(w *workspace) *pb.Workspace {
 	ws := clone(w.ws())
-	if ws.State != preparing {
+	c, setup := e.preparingCommandLocked(w)
+	if c == nil {
 		return ws
 	}
-	b, ok := e.bases[ws.BaseId]
-	if !ok || b.Command == "" {
-		return ws
-	}
-	c, ok := e.commands[b.Command]
-	if !ok {
-		return ws
+	what := "base " + ws.BaseId
+	if setup {
+		what = "its setup steps (command " + c.cmd().Id + ")"
 	}
 	switch cmd := c.cmd(); {
 	case cmd.State == queued && cmd.Reason != "":
-		ws.Reason = fmt.Sprintf("base %s queued: %s", ws.BaseId, cmd.Reason)
+		ws.Reason = fmt.Sprintf("%s queued: %s", what, cmd.Reason)
 	case cmd.State == parked && cmd.Reason != "":
-		ws.Reason = fmt.Sprintf("base %s parked: %s", ws.BaseId, cmd.Reason)
+		ws.Reason = fmt.Sprintf("%s parked: %s", what, cmd.Reason)
 	default:
-		if step, steps, name, allDone := c.out.freshenStep(); allDone {
-			if isCladefsBase(b) {
-				ws.Reason = fmt.Sprintf("syncing base %s to R2", ws.BaseId)
-			} else {
-				ws.Reason = fmt.Sprintf("snapshotting base %s", ws.BaseId)
-			}
-		} else if step > 0 {
+		step, steps, name, allDone := c.out.freshenStep()
+		switch {
+		case setup && step > 0 && !allDone:
+			ws.Reason = fmt.Sprintf("running setup step %d/%d %s (command %s)", step, steps, name, cmd.Id)
+		case setup:
+		case allDone && isCladefsBase(e.bases[ws.BaseId]):
+			ws.Reason = fmt.Sprintf("syncing base %s to R2", ws.BaseId)
+		case allDone:
+			ws.Reason = fmt.Sprintf("snapshotting base %s", ws.BaseId)
+		case step > 0:
 			ws.Reason = fmt.Sprintf("freshening base %s: step %d/%d %s", ws.BaseId, step, steps, name)
 		}
 	}
 	return ws
 }
 
-// WorkspaceFreshenCommand returns the ID of the freshen command building a
-// preparing workspace's base, or "" if the workspace is not waiting on one.
-func (e *Engine) WorkspaceFreshenCommand(id string) string {
+// preparingCommandLocked is the command preparing workspace w waits on, and
+// whether that is its setup command rather than its base's freshen; nil when
+// it is not preparing or waits on no command. Call with e.mu held.
+func (e *Engine) preparingCommandLocked(w *workspace) (c *command, setup bool) {
+	if w.ws().State != preparing {
+		return nil, false
+	}
+	if id := w.rec.SetupCommand; id != "" {
+		return e.commands[id], true
+	}
+	if b, ok := e.bases[w.ws().BaseId]; ok && b.Command != "" {
+		return e.commands[b.Command], false
+	}
+	return nil, false
+}
+
+// PreparingCommand returns the ID of the command a preparing workspace waits
+// on (its setup steps, or its base's freshen), or "" if it waits on none.
+func (e *Engine) PreparingCommand(id string) string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	w, ok := e.workspaces[id]
-	if !ok || w.ws().State != preparing {
+	if !ok {
 		return ""
 	}
-	if b, ok := e.bases[w.ws().BaseId]; ok {
-		return b.Command
+	if c, _ := e.preparingCommandLocked(w); c != nil {
+		return c.cmd().Id
 	}
 	return ""
 }
@@ -653,6 +676,17 @@ func (e *Engine) reconcileLoaded() {
 	for _, id := range wsIDs {
 		w := e.workspaces[id]
 		ws := w.ws()
+		if ws.State == preparing && w.rec.SetupCommand != "" {
+			// Catching up on its setup: it is ready once that command ends.
+			if c, ok := e.commands[w.rec.SetupCommand]; ok && api.Live(c.cmd().State) {
+				continue
+			}
+			w.rec.SetupCommand = ""
+			ws.State = idle
+			ws.Reason = "its setup steps were interrupted by a worker restart; they run when it is next handed out"
+			e.saveWorkspace(w, change{what: "idle", detail: ws.Reason})
+			continue
+		}
 		if ws.State == preparing && (ws.Runtime == runtime.KindVM || ws.Runtime == runtime.KindCladefs) {
 			// VM / cladefs-FUSE workspace preparation runs in a background
 			// goroutine that died with the previous worker process.

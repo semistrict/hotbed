@@ -149,6 +149,22 @@ export const projectChanges = sqliteTable(
 	(t) => [index("project_changes_project").on(t.projectId, t.seq)],
 );
 
+// Every version of each project's setup (its steps, hosts and scratch epoch),
+// kept for good: a workspace records the revision it has, and the steps it
+// lacks are those of the current revision that its revision's do not hold.
+export const projectSetups = sqliteTable(
+	"project_setups",
+	{
+		projectId: integer("project_id")
+			.notNull()
+			.references(() => projects.id),
+		revision: integer("revision").notNull(),
+		setup: text("setup").notNull(),
+		at: integer("at").notNull(),
+	},
+	(t) => [primaryKey({ columns: [t.projectId, t.revision] })],
+);
+
 export const sessions = sqliteTable(
 	"sessions",
 	{

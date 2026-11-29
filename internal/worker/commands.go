@@ -169,21 +169,27 @@ func (e *Engine) Exec(_ context.Context, req *pb.RunCommandRequest) (*pb.Command
 			c.cmd().Rebuilt = &pb.Rebuilt{Of: int32(units)}
 		}
 	}
-	if kind != "server" {
-		e.recordUserActivityLocked(e.now())
-	}
-	w.ws().LastActiveAt = now
-	if w.ws().State != preparing {
-		w.ws().State = activeWS
-	}
 	if w.ws().Throwaway {
 		w.rec.ThrowawayCommand = id
 	}
-	e.saveWorkspace(w, change{what: "active", detail: "running " + id})
-	e.commands[id] = c
+	e.queueLocked(w, c, change{what: "active", detail: "running " + id})
+	return clone(c.cmd()), nil
+}
+
+// queueLocked queues c in its workspace w, which is active from now unless
+// it prepares, and saves w with ch. Call with e.mu held.
+func (e *Engine) queueLocked(w *workspace, c *command, ch change) {
+	if c.cmd().Kind != "server" {
+		e.recordUserActivityLocked(e.now())
+	}
+	w.ws().LastActiveAt = c.cmd().QueuedAt
+	if w.ws().State != preparing {
+		w.ws().State = activeWS
+	}
+	e.saveWorkspace(w, ch)
+	e.commands[c.cmd().Id] = c
 	e.saveCommand(c, change{what: "queued", detail: "by " + w.ws().Agent})
 	e.stepSoon()
-	return clone(c.cmd()), nil
 }
 
 // minVMMemory is the least memory a command may ask its VM's guest to see:
@@ -1388,7 +1394,10 @@ func (e *Engine) admissionBlockerFor(c, ahead, holder *command, mem sysinfo.Mem,
 		case released:
 			return "workspace-released", "workspace released", false
 		case preparing:
-			return "preparing", w.ws().Reason, false
+			// Its setup command is what it prepares for.
+			if w.rec.SetupCommand != c.cmd().Id {
+				return "preparing", w.ws().Reason, false
+			}
 		}
 		if w.releasing {
 			return "releasing", "workspace is being released", false
@@ -2287,6 +2296,9 @@ func (e *Engine) endBy(c *command, state pb.CommandState, code *int32, why strin
 		}
 	}
 	if w, ok := e.workspaces[cmd.WorkspaceId]; ok {
+		if w.rec.SetupCommand == cmd.Id {
+			e.setupEndedLocked(w, c, state)
+		}
 		w.ws().LastActiveAt = now
 		if cmd.Kind != "server" {
 			e.recordUserActivityLocked(e.now())

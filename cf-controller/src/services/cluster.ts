@@ -84,6 +84,7 @@ import { isCommandLive } from "../wakeups.ts";
 import { KEEP_EVENTS, KEEP_PLACEMENTS_MS, type ForkRow, type SampleRow } from "../store/index.ts";
 import { applyOrgCladefsTenant, assertNoTenantOverride } from "../worker-config.ts";
 import type { ScheduleRunner } from "./schedules.ts";
+import type { WorkspaceHelpers } from "./workspaces.ts";
 
 const LIVE_WINDOW_MS = 15 * 60_000;
 const SAMPLE_SECONDS = 5;
@@ -467,6 +468,7 @@ function buildTotals(
 export function createClusterService(
 	ctrl: ControllerContext,
 	schedules: ScheduleRunner,
+	workspaces: WorkspaceHelpers,
 ): ServiceImpl<typeof ClusterService> {
 	function checkClusterId(callerHost: string, clusterId: string): void {
 		if (clusterId !== ctrl.clusterId) {
@@ -780,14 +782,14 @@ export function createClusterService(
 		},
 
 		rebuildProject(req) {
-			return ctrl.store.projects.editSetup(req.name, (p) => {
+			return ctrl.store.projects.editSetup(req.name, ctrl.now(), (p) => {
 				p.scratchEpoch += 1n;
 			});
 		},
 
 		setProjectHosts(req) {
 			const hosts = [...new Set(req.hosts)].sort();
-			return ctrl.store.projects.editSetup(req.name, (p) => {
+			return ctrl.store.projects.editSetup(req.name, ctrl.now(), (p) => {
 				p.hosts = hosts;
 			});
 		},
@@ -813,13 +815,15 @@ export function createClusterService(
 				updatedAt: BigInt(ctrl.now()),
 				updatedBy: caller.hostname,
 			});
-			return ctrl.store.projects.editSetup(req.project, (p) => {
+			let before = 0n;
+			const proj = ctrl.store.projects.editSetup(req.project, ctrl.now(), (p) => {
 				if (req.ifRevision > 0n && p.setupRevision !== req.ifRevision) {
 					throw hotbedError(
 						ErrorCode.Conflict,
 						`project ${p.name} setup is at revision ${p.setupRevision}, not ${req.ifRevision}`,
 					).withSuggestion(`hotbed step ls -p ${p.name}`);
 				}
+				before = p.setupRevision;
 				const at = p.steps.findIndex((o) => o.name === step.name);
 				if (req.before === step.name) {
 					throw hotbedError(ErrorCode.InvalidArgs, `step ${step.name} cannot go before itself`);
@@ -840,10 +844,22 @@ export function createClusterService(
 					p.steps.push(step);
 				}
 			});
+			if (req.triedIn) {
+				// The step is saved either way; a workspace left behind runs it
+				// again when next handed out.
+				try {
+					await workspaces.adoptSetup(req.triedIn, before, proj);
+				} catch (err) {
+					console.error(
+						`step ${step.name}: workspace ${req.triedIn} tried it, but could not move to setup revision ${proj.setupRevision}: ${err instanceof Error ? err.message : String(err)}`,
+					);
+				}
+			}
+			return proj;
 		},
 
 		deleteStep(req) {
-			return ctrl.store.projects.editSetup(req.project, (p) => {
+			return ctrl.store.projects.editSetup(req.project, ctrl.now(), (p) => {
 				if (req.ifRevision > 0n && p.setupRevision !== req.ifRevision) {
 					throw hotbedError(
 						ErrorCode.Conflict,

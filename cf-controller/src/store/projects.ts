@@ -7,6 +7,7 @@ import {
 	type ProjectChange,
 	type Repo,
 	type Stamp,
+	type Step,
 } from "../gen/hotbed/v1/hotbed_pb.ts";
 import { big, num, str } from "../sql-values.ts";
 import { ErrorCode, hotbedError } from "../errors.ts";
@@ -110,25 +111,55 @@ export class ProjectStore {
 		});
 	}
 
-	editSetup(name: string, edit: (p: Project) => void): Project {
+	/** Changes name's setup as edit does, as its next revision, kept beside every earlier one. */
+	editSetup(name: string, at: number, edit: (p: Project) => void): Project {
 		return this.sql.tx(() => {
 			const p = this.get(name);
 			edit(p);
 			p.setupRevision += 1n;
-			const setupOnly = create(ProjectSchema, {
-				steps: p.steps,
-				hosts: p.hosts,
-				scratchEpoch: p.scratchEpoch,
-				setupRevision: p.setupRevision,
-			});
+			const setupOnly = marshal(
+				ProjectSchema,
+				create(ProjectSchema, {
+					steps: p.steps,
+					hosts: p.hosts,
+					scratchEpoch: p.scratchEpoch,
+					setupRevision: p.setupRevision,
+				}),
+			);
 			const pid = this.idByName(name);
+			this.sql.exec("UPDATE projects SET setup = ? WHERE id = ?", setupOnly, pid);
 			this.sql.exec(
-				"UPDATE projects SET setup = ? WHERE id = ?",
-				marshal(ProjectSchema, setupOnly),
+				"INSERT INTO project_setups (project_id, revision, setup, at) VALUES (?, ?, ?, ?)",
 				pid,
+				p.setupRevision,
+				setupOnly,
+				at,
 			);
 			return p;
 		});
+	}
+
+	/**
+	 * The steps of p's current setup that its revision `since` did not have
+	 * (by name and script hash): what a workspace set up at that revision
+	 * lacks. Revision 0, the setup every project starts with, has no steps.
+	 * Undefined when that revision was never kept (before revisions were),
+	 * so what it had is unknown.
+	 */
+	stepsSince(p: Project, since: bigint): Step[] | undefined {
+		if (since === 0n) return p.steps;
+		const rows = this.sql
+			.exec(
+				"SELECT setup FROM project_setups WHERE project_id = ? AND revision = ?",
+				this.idByName(p.name),
+				since,
+			)
+			.toArray();
+		if (rows.length === 0) return undefined;
+		const had = new Set(
+			unmarshal(ProjectSchema, str(rows[0].setup)).steps.map((s) => `${s.name}\0${s.hash}`),
+		);
+		return p.steps.filter((s) => !had.has(`${s.name}\0${s.hash}`));
 	}
 
 	get(name: string): Project {

@@ -463,7 +463,7 @@ func (s *Service) WatchWorkspace(ctx context.Context, req *pb.WatchWorkspaceRequ
 			return err
 		}
 		if sent == nil && ws.State == pb.WorkspaceState_WORKSPACE_STATE_PREPARING {
-			if cmdID := s.E.WorkspaceFreshenCommand(req.Id); cmdID != "" {
+			if cmdID := s.E.PreparingCommand(req.Id); cmdID != "" {
 				api.SetProgress(ctx, "/commands/"+cmdID)
 			} else {
 				api.SetProgress(ctx, "/workspaces/"+req.Id)

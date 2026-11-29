@@ -17,23 +17,27 @@ import (
 
 	"github.com/semistrict/hotbed/internal/cladefs"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
+	"google.golang.org/protobuf/proto"
 )
 
 // projectBase is a warm project base: a version of a cell in the shared
 // bucket, which any node of its arch and runtime can fork, with what a freshen
 // or auto-capture on top of it needs to know of it.
 type projectBase struct {
-	Ref            cladefs.CellRef   `json:"ref"`
-	BaseID         string            `json:"baseId"`
-	Recipe         string            `json:"recipe"`
-	BaseKey        string            `json:"baseKey,omitempty"`
-	SetupHash      string            `json:"setupHash,omitempty"`
-	ScratchEpoch   int64             `json:"scratchEpoch,omitempty"`
-	Repos          map[string]string `json:"repos"`                // repoID -> checked-out HEAD / anchor commit
-	StepHashes     map[string]string `json:"stepHashes,omitempty"` // step name -> last executed script hash
-	BaseCommitTime int64             `json:"baseCommitTime,omitempty"`
-	CapturedAt     int64             `json:"capturedAt,omitempty"`
-	AutoCaptured   bool              `json:"autoCaptured,omitempty"`
+	Ref          cladefs.CellRef   `json:"ref"`
+	BaseID       string            `json:"baseId"`
+	Recipe       string            `json:"recipe"`
+	BaseKey      string            `json:"baseKey,omitempty"`
+	SetupHash    string            `json:"setupHash,omitempty"`
+	ScratchEpoch int64             `json:"scratchEpoch,omitempty"`
+	Repos        map[string]string `json:"repos"`                // repoID -> checked-out HEAD / anchor commit
+	StepHashes   map[string]string `json:"stepHashes,omitempty"` // step name -> last executed script hash
+	// The project's setup revision it was built for; nil for one built
+	// before bases recorded it.
+	SetupRevision  *int64 `json:"setupRevision,omitempty"`
+	BaseCommitTime int64  `json:"baseCommitTime,omitempty"`
+	CapturedAt     int64  `json:"capturedAt,omitempty"`
+	AutoCaptured   bool   `json:"autoCaptured,omitempty"`
 }
 
 func (b *projectBase) usable() bool {
@@ -55,6 +59,7 @@ func (b *projectBase) clone() *projectBase {
 	c := *b
 	c.Repos = maps.Clone(b.Repos)
 	c.StepHashes = maps.Clone(b.StepHashes)
+	c.SetupRevision = clonePtr(b.SetupRevision)
 	return &c
 }
 
@@ -74,6 +79,7 @@ func sharedProjectBase(sb *pb.SharedBase, tenant uint64) *projectBase {
 		ScratchEpoch:   sb.GetScratchEpoch(),
 		Repos:          maps.Clone(sb.GetRepos()),
 		StepHashes:     maps.Clone(sb.GetStepHashes()),
+		SetupRevision:  clonePtr(sb.SetupRevision),
 		BaseCommitTime: sb.GetBaseCommitTime(),
 		CapturedAt:     sb.GetCapturedAt(),
 		AutoCaptured:   sb.GetAutoCaptured(),
@@ -98,6 +104,7 @@ func (b *projectBase) shared(project, rt string) *pb.SharedBase {
 		ScratchEpoch:   b.ScratchEpoch,
 		Repos:          maps.Clone(b.Repos),
 		StepHashes:     maps.Clone(b.StepHashes),
+		SetupRevision:  clonePtr(b.SetupRevision),
 		BaseCommitTime: b.BaseCommitTime,
 		CapturedAt:     b.CapturedAt,
 		AutoCaptured:   b.AutoCaptured,
@@ -561,14 +568,15 @@ func (h *heldBases) ensure(ctx context.Context, r baseRequest) (ensureBaseResult
 		repos = maps.Clone(r.heads)
 	}
 	res := h.hold(name, &projectBase{
-		Ref:          built.ref,
-		BaseID:       r.baseID,
-		Recipe:       r.recipe,
-		BaseKey:      r.baseKey,
-		SetupHash:    setupHash,
-		ScratchEpoch: p.GetScratchEpoch(),
-		Repos:        repos,
-		StepHashes:   projectStepHashes(p),
+		Ref:           built.ref,
+		BaseID:        r.baseID,
+		Recipe:        r.recipe,
+		BaseKey:       r.baseKey,
+		SetupHash:     setupHash,
+		ScratchEpoch:  p.GetScratchEpoch(),
+		Repos:         repos,
+		StepHashes:    projectStepHashes(p),
+		SetupRevision: proto.Int64(p.GetSetupRevision()),
 	}, true, true)
 	fromBaseID := ""
 	if plan.prev != nil {

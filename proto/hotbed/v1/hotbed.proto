@@ -621,6 +621,8 @@ message SharedBase {
   // True when captured automatically from a real workspace run rather than a
   // freshen job.
   bool auto_captured = 9;
+  // Its project's setup_revision as it was built for (Base.setup_revision).
+  optional int64 setup_revision = 10;
 }
 
 message NodeUsage {
@@ -1189,6 +1191,10 @@ message PutStepRequest {
   // Root steps are gone: a step runs sudo in its sandbox (board 8145).
   reserved 5;
   reserved "root";
+  // The workspace hotbed step add tried the step in: it has the step, so
+  // when it was at the setup revision before this one it moves to this one
+  // without running it again (Workspace.setup_revision).
+  string tried_in = 6;
 }
 
 message DeleteStepRequest {
@@ -1294,6 +1300,10 @@ message HostedProject {
   int64 scratch_epoch = 4;
   reserved 5;
   reserved "root_steps";
+  // The project's setup_revision these steps are: a base or workspace set up
+  // for it records it, and the controller diffs the steps of the revision a
+  // workspace has against these to know what it lacks.
+  int64 setup_revision = 6;
 }
 
 enum BaseState {
@@ -1369,6 +1379,10 @@ message Base {
   repeated FreshenPhase phases = 35;
   // Failure, cancel, or drop reason recorded when the freshen did not warm.
   string failure_reason = 36;
+  // The project's setup_revision this generation was built for: what a
+  // workspace forked from it has. Unset on a generation built before bases
+  // recorded it.
+  optional int64 setup_revision = 37;
 }
 
 // One timed phase of a base freshen (prep, base_image, fork, queue, vm_boot,
@@ -1452,6 +1466,12 @@ message Workspace {
   // the project's shared warm base after its next successful command (and then
   // switch to a local-only ephemeral cell for all subsequent commands).
   bool capture_base = 31;
+  // The project's setup_revision whose steps it has: its base's, until it
+  // runs the steps added or changed since, which it does before a session
+  // gets it again (CreateWorkspaceRequest.catch_up_steps). Unset when
+  // unknown: its base did not record one and lacked some of the project's
+  // steps.
+  optional int64 setup_revision = 32;
 }
 
 // One repo of a workspace, at /work/<repo>.
@@ -1529,6 +1549,15 @@ message CreateWorkspaceRequest {
   string base_commit = 21;
   // Unix seconds of base_commit.
   int64 base_commit_time = 22;
+  // Set by the controller: id names the session's workspace the node has
+  // already, which it hands out again rather than make: the node brings it
+  // up to project.setup_revision by running catch_up_steps in it, preparing
+  // until they end, and returns it.
+  bool resume = 23;
+  // Set by the controller with resume: the project's steps added or changed
+  // since the setup_revision the workspace has (Workspace.setup_revision).
+  // Empty when none are, or when that revision's steps are unknown.
+  repeated Step catch_up_steps = 24;
 }
 
 // Placement narrows where a run may go. The controller picks among the nodes

@@ -12,6 +12,7 @@ import (
 	"github.com/semistrict/hotbed/internal/cladefs"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/runtime"
+	"google.golang.org/protobuf/proto"
 )
 
 // isCladefsBase reports whether b is an R2-backed cladefs base (Firecracker VM
@@ -188,17 +189,18 @@ func (e *Engine) recordWarmCladefsBase(p *pb.HostedProject, pbBase *projectBase,
 	now := e.nowMs()
 	gen := e.nextCladefsBaseGenLocked(p.Name)
 	b := &pb.Base{
-		Id:           pbBase.BaseID,
-		Project:      p.Name,
-		NodeId:       e.cfg.NodeID,
-		Generation:   gen,
-		Runtime:      cladefsBaseRuntimeKind(pbBase.BaseID),
-		State:        warm,
-		Progress:     1,
-		BuiltAt:      &now,
-		CreatedAt:    now,
-		ScratchEpoch: pbBase.ScratchEpoch,
-		Recipe:       pbBase.Recipe,
+		Id:            pbBase.BaseID,
+		Project:       p.Name,
+		NodeId:        e.cfg.NodeID,
+		Generation:    gen,
+		Runtime:       cladefsBaseRuntimeKind(pbBase.BaseID),
+		State:         warm,
+		Progress:      1,
+		BuiltAt:       &now,
+		CreatedAt:     now,
+		ScratchEpoch:  pbBase.ScratchEpoch,
+		SetupRevision: clonePtr(pbBase.SetupRevision),
+		Recipe:        pbBase.Recipe,
 		CladefsCell: &pb.CladefsCell{
 			Tenant:  pbBase.Ref.Tenant,
 			Cell:    pbBase.Ref.Cell,
@@ -269,23 +271,24 @@ func (e *Engine) startManagedFreshen(_ context.Context, spec managedFreshenSpec)
 		fromBaseID = spec.PrevBase.BaseID
 	}
 	b := &pb.Base{
-		Id:           spec.BaseID,
-		Project:      spec.Project.Name,
-		NodeId:       e.cfg.NodeID,
-		Generation:   gen,
-		Runtime:      rtKind,
-		State:        building,
-		Cold:         spec.Cold,
-		ColdReason:   spec.ColdReason,
-		FromBaseId:   fromBaseID,
-		CreatedAt:    createdAt,
-		PrepSeconds:  spec.PrepSeconds,
-		TotalSteps:   int32(len(spec.StepsToRun)),
-		Phases:       spec.PrepPhases,
-		Command:      cmdID,
-		ScratchEpoch: spec.Project.ScratchEpoch,
-		Steps:        plannedManagedSteps(spec.Project, spec.PrevBase, spec.StepsToRun),
-		Recipe:       spec.Recipe,
+		Id:            spec.BaseID,
+		Project:       spec.Project.Name,
+		NodeId:        e.cfg.NodeID,
+		Generation:    gen,
+		Runtime:       rtKind,
+		State:         building,
+		Cold:          spec.Cold,
+		ColdReason:    spec.ColdReason,
+		FromBaseId:    fromBaseID,
+		CreatedAt:     createdAt,
+		PrepSeconds:   spec.PrepSeconds,
+		TotalSteps:    int32(len(spec.StepsToRun)),
+		Phases:        spec.PrepPhases,
+		Command:       cmdID,
+		ScratchEpoch:  spec.Project.ScratchEpoch,
+		SetupRevision: proto.Int64(spec.Project.GetSetupRevision()),
+		Steps:         plannedManagedSteps(spec.Project, spec.PrevBase, spec.StepsToRun),
+		Recipe:        spec.Recipe,
 		CladefsCell: &pb.CladefsCell{
 			BaseId:  spec.BaseID,
 			Project: spec.Project.Name,

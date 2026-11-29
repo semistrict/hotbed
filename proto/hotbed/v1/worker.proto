@@ -28,6 +28,12 @@ message WorkspaceRecord {
   string base_key = 8;
   // Project scratch_epoch this workspace started from (recorded in SharedBase on capture).
   int64 scratch_epoch = 9;
+  // The command running the steps it lacks (CreateWorkspaceRequest.catch_up_steps)
+  // while it prepares for them; empty otherwise.
+  string setup_command = 10;
+  // The setup_revision whose steps last failed in it: it does not run them
+  // again until the project's setup moves past it.
+  int64 setup_failed_revision = 11;
 }
 
 message CommandRecord {
@@ -66,4 +72,10 @@ message CommandRecord {
   int64 synced_at_offset = 17;
   // True when this command opted out of triggering workspace base capture.
   bool no_capture = 18;
+  // Of a command running the steps its workspace lacks: the setup_revision
+  // it brings the workspace to when it succeeds, and that revision's step
+  // hashes and setup hash, which a base captured from the workspace records.
+  int64 setup_revision = 19;
+  map<string, string> setup_step_hashes = 20;
+  string setup_hash = 21;
 }

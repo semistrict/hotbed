@@ -42,7 +42,7 @@ func TestManagedFreshenAdmissionHoldProgressAndCompletion(t *testing.T) {
 		},
 	}
 
-	// Register a preparing cladefs workspace so we verify workspaceView + WorkspaceFreshenCommand.
+	// Register a preparing cladefs workspace so we verify workspaceView + PreparingCommand.
 	e.mu.Lock()
 	e.workspaces["ws-fuse-1"] = &workspace{rec: &pb.WorkspaceRecord{
 		Workspace: &pb.Workspace{
@@ -109,8 +109,8 @@ echo "::hotbed:: steps done"
 	if st := e.state(cmdID); st != queued {
 		t.Fatalf("state while held = %v, want QUEUED", st)
 	}
-	if got := e.WorkspaceFreshenCommand("ws-fuse-1"); got != cmdID {
-		t.Fatalf("WorkspaceFreshenCommand = %q, want %q", got, cmdID)
+	if got := e.PreparingCommand("ws-fuse-1"); got != cmdID {
+		t.Fatalf("PreparingCommand = %q, want %q", got, cmdID)
 	}
 	ws, err := e.Workspace("ws-fuse-1")
 	if err != nil {

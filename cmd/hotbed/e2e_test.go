@@ -259,6 +259,20 @@ func (c *cluster) workspace(session string, p *pb.Placement) *pb.Workspace {
 	return ws
 }
 
+// commandsOfKind is session's commands of kind, ended ones too.
+func (c *cluster) commandsOfKind(session, kind string) []*pb.Command {
+	c.t.Helper()
+	var ls pb.ListCommandsResponse
+	c.ok(&ls, "ps", "-s", session, "-e")
+	var out []*pb.Command
+	for _, cmd := range ls.Commands {
+		if cmd.Kind == kind {
+			out = append(out, cmd)
+		}
+	}
+	return out
+}
+
 // tryWorkspace is workspace, failing with the API error it gets.
 func (c *cluster) tryWorkspace(session string, p *pb.Placement) (*pb.Workspace, *api.Error) {
 	c.t.Helper()
@@ -884,8 +898,16 @@ func TestStepAddTriesItTwice(t *testing.T) {
 	if len(project.Steps) != 2 || project.Steps[1].Name != "tool" || len(project.Steps[1].Hash) != 12 || project.Steps[1].UpdatedBy != "laptop" {
 		t.Fatalf("steps after add = %v", project.Steps)
 	}
+	// The workspace it was tried in has it: it moves to the new setup
+	// revision rather than run it a third time.
+	if ws := c.workspace("keen-elk", nil); ws.GetSetupRevision() != project.SetupRevision {
+		t.Errorf("workspace step add tried the step in: setup revision %v, want the project's, %d", ws.SetupRevision, project.SetupRevision)
+	}
 	if code, out, _ := c.hotbed("run", "-s", "keen-elk", "-r", "app", "--", "tool"); code != 0 || out != "tool works\n" {
 		t.Errorf("the tool in the agent's workspace: exit %d, %q", code, out)
+	}
+	if setups := c.commandsOfKind("keen-elk", "setup"); len(setups) != 0 {
+		t.Errorf("setup commands after step add = %v, want none", setups)
 	}
 
 	code, e := c.fails("step", "add", "-s", "keen-elk", "once", "--", `mkdir -p "$XDG_DATA_HOME" && mkdir "$XDG_DATA_HOME/once-only"`)
@@ -911,6 +933,34 @@ func TestStepAddTriesItTwice(t *testing.T) {
 	ws := c.workspace("next-fox", nil)
 	if code, out, _ := c.hotbed("run", "-s", "next-fox", "-r", "app", "--", "tool"); ws.BaseId != "app-g2" || code != 0 || out != "tool works\n" {
 		t.Errorf("the tool in a new workspace on %s: exit %d, %q", ws.BaseId, code, out)
+	}
+}
+
+// A step saved without trying it (step set) reaches a session's existing
+// workspace too: the workspace runs it before its next run, and keeps
+// everything else it had.
+func TestExistingWorkspaceRunsANewStepBeforeItsNextRun(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t)
+	c.addRepo(upstream(t))
+	c.ok(nil, "session", "start", "keen-elk")
+	before := c.workspace("keen-elk", nil)
+	if code, _, _ := c.hotbed("run", "-s", "keen-elk", "-r", "app", "--", "sh", "-c", "echo mine > kept.txt"); code != 0 {
+		t.Fatalf("writing into the workspace: exit %d", code)
+	}
+
+	project := &pb.Project{}
+	c.ok(project, "step", "set", "-p", "app", "tool", "--", `mkdir -p "$HOTBED_BIN" && printf '#!/bin/sh\necho tool works\n' > "$HOTBED_BIN/tool" && chmod +x "$HOTBED_BIN/tool"`)
+	if code, out, _ := c.hotbed("run", "-s", "keen-elk", "-r", "app", "--", "sh", "-c", "tool && cat kept.txt"); code != 0 || out != "tool works\nmine\n" {
+		t.Errorf("run after a new step: exit %d, %q; want the tool and the workspace's own file", code, out)
+	}
+	after := c.workspace("keen-elk", nil)
+	if after.Id != before.Id || after.GetSetupRevision() != project.SetupRevision {
+		t.Errorf("workspace after the new step: %s at setup revision %v, want %s, still, at %d", after.Id, after.SetupRevision, before.Id, project.SetupRevision)
+	}
+	setups := c.commandsOfKind("keen-elk", "setup")
+	if len(setups) != 1 || setups[0].Argv != "setup tool" || setups[0].State != pb.CommandState_COMMAND_STATE_SUCCEEDED {
+		t.Errorf("setup commands = %v, want one that ran tool", setups)
 	}
 }
 

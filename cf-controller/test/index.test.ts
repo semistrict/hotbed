@@ -1,5 +1,6 @@
 import { env, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
 import {
+	clone,
 	create,
 	fromBinary,
 	toBinary,
@@ -3540,5 +3541,148 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 		});
 		expect(closedClean.state).toBe(ReviewState.CLOSED);
 		expect(closedClean.closed?.actorKind).toBe(ActorKind.USER);
+	});
+});
+
+describe("workspace setup revisions", () => {
+	// Every setup revision is kept; a session's workspace handed out again
+	// runs, first, the steps of the current revision its own revision lacked.
+	it("hands a session's workspace out again only after its node runs the steps added or changed since its revision", async () => {
+		const owner = ownerClients();
+		await owner.cluster.putRepo({
+			repo: create(RepoSchema, {
+				id: "proj-catchup",
+				url: "https://example.com/proj-catchup.git",
+				branch: "main",
+			}),
+		});
+		const putStep = (name: string, script: string) =>
+			owner.cluster.putStep({
+				project: "proj-catchup",
+				step: create(StepSchema, { name, script }),
+			});
+		expect((await putStep("a", "echo a")).setupRevision).toBe(1n);
+
+		const j = workerClients(JOIN_TOKEN, "node-catchup", "ubu-catchup");
+		const joined = await j.cluster.join({});
+		await workerClients(OWNER_TOKEN, "node-catchup", "ubu-catchup").cluster.heartbeat(
+			create(HeartbeatRequestSchema, {
+				clusterId: joined.clusterId,
+				resources: create(ResourcesSchema, {
+					arch: "amd64",
+					cpus: 8,
+					memoryBytes: BigInt(16 * 1024 ** 3),
+					version: "build 195",
+					runtimes: ["vm"],
+				}),
+			}),
+		);
+
+		// The worker: one workspace, at the setup revision it was made or
+		// resumed for.
+		let held: MessageShape<typeof WorkspaceSchema> | undefined;
+		const created: Array<MessageShape<typeof CreateWorkspaceRequestSchema>> = [];
+		const resumed: Array<MessageShape<typeof CreateWorkspaceRequestSchema>> = [];
+		const tunnel = await openMockWorkerTunnel(OWNER_TOKEN, "node-catchup", "ubu-catchup", {
+			unary: {
+				"/hotbed.v1.WorkspaceService/CreateWorkspace": (reqBytes) => {
+					const req = fromBinary(CreateWorkspaceRequestSchema, reqBytes);
+					if (req.resume) {
+						resumed.push(req);
+						held!.setupRevision = req.project!.setupRevision;
+						const view = clone(WorkspaceSchema, held!);
+						if (req.catchUpSteps.length > 0) view.state = WorkspaceState.PREPARING;
+						return toBinary(WorkspaceSchema, view);
+					}
+					created.push(req);
+					held = create(WorkspaceSchema, {
+						id: req.id,
+						sessionId: req.sessionId,
+						project: "proj-catchup",
+						state: WorkspaceState.IDLE,
+						setupRevision: req.project!.setupRevision,
+					});
+					return toBinary(WorkspaceSchema, held);
+				},
+				"/hotbed.v1.WorkspaceService/GetWorkspace": () => toBinary(WorkspaceSchema, held!),
+			},
+		});
+		try {
+			const sess = await owner.sessions.startSession({ project: "proj-catchup", agent: "test" });
+			const handOut = () =>
+				owner.workspaces.createWorkspace({ sessionId: sess.id, repo: "proj-catchup" });
+
+			await handOut();
+			expect(created.map((r) => r.project?.setupRevision)).toEqual([1n]);
+			await handOut();
+			expect(resumed).toEqual([]);
+
+			// A step added and a step changed: both, and only they, run.
+			await putStep("b", "echo b");
+			await putStep("a", "echo a again");
+			const ws = await handOut();
+			expect(ws.state).toBe(WorkspaceState.PREPARING);
+			expect(created.length).toBe(1);
+			expect(
+				resumed.map((r) => [r.id, r.project?.setupRevision, r.catchUpSteps.map((s) => s.script)]),
+			).toEqual([[held!.id, 3n, ["echo a again", "echo b"]]]);
+
+			// A revision that changed no step: nothing to run, but it moves on.
+			await owner.cluster.rebuildProject({ name: "proj-catchup" });
+			await handOut();
+			expect(
+				resumed.slice(1).map((r) => [r.project?.setupRevision, r.catchUpSteps.length]),
+			).toEqual([[4n, 0]]);
+
+			// A step removed runs nothing either.
+			await owner.cluster.deleteStep({ project: "proj-catchup", name: "b" });
+			await handOut();
+			expect(
+				resumed.slice(2).map((r) => [r.project?.setupRevision, r.catchUpSteps.length]),
+			).toEqual([[5n, 0]]);
+
+			// A workspace whose revision is unknown runs every step.
+			held!.setupRevision = undefined;
+			await putStep("c", "echo c");
+			await handOut();
+			expect(
+				resumed.slice(3).map((r) => [r.project?.setupRevision, r.catchUpSteps.map((s) => s.name)]),
+			).toEqual([[6n, ["a", "c"]]]);
+
+			// One at revision 0, a project's first, lacks every step.
+			held!.setupRevision = 0n;
+			await putStep("d", "echo d");
+			await handOut();
+			expect(resumed.slice(4).map((r) => r.catchUpSteps.map((s) => s.name))).toEqual([
+				["a", "c", "d"],
+			]);
+
+			// hotbed step add tried the step in the workspace, at the revision
+			// before: it moves on, running nothing.
+			expect(held!.setupRevision).toBe(7n);
+			const tried = await owner.cluster.putStep({
+				project: "proj-catchup",
+				step: create(StepSchema, { name: "e", script: "echo e" }),
+				triedIn: held!.id,
+			});
+			expect(tried.setupRevision).toBe(8n);
+			expect(
+				resumed.slice(5).map((r) => [r.project?.setupRevision, r.catchUpSteps.length]),
+			).toEqual([[8n, 0]]);
+			// Tried in one a revision behind that: it still lacks what came between.
+			held!.setupRevision = 6n;
+			await owner.cluster.putStep({
+				project: "proj-catchup",
+				step: create(StepSchema, { name: "f", script: "echo f" }),
+				triedIn: held!.id,
+			});
+			expect(resumed.length).toBe(6);
+			await handOut();
+			expect(resumed.slice(6).map((r) => r.catchUpSteps.map((s) => s.name))).toEqual([
+				["d", "e", "f"],
+			]);
+		} finally {
+			tunnel.close();
+		}
 	});
 });

@@ -404,11 +404,11 @@ type workspace struct {
 	forking       bool               // guarded by e.mu: Store.Clone or cladefs prepare is in flight
 	forkDone      chan struct{}      // guarded by e.mu: closed when in-flight fork finishes
 	forkCancel    context.CancelFunc // guarded by e.mu: cancels in-flight cladefs prepare on release
-	pendingFork   *forkOutcome  // guarded by e.mu: fork outcome deferred while releasing
-	releasing     bool          // guarded by e.mu: ReleaseWorkspace is in progress
-	releaseQueued bool          // guarded by e.mu: background release goroutine is queued
-	releaseDone   chan struct{} // guarded by e.mu: closed when in-flight ReleaseWorkspace finishes
-	releaseErr    error         // guarded by e.mu: error from the last ReleaseWorkspace attempt
+	pendingFork   *forkOutcome       // guarded by e.mu: fork outcome deferred while releasing
+	releasing     bool               // guarded by e.mu: ReleaseWorkspace is in progress
+	releaseQueued bool               // guarded by e.mu: background release goroutine is queued
+	releaseDone   chan struct{}      // guarded by e.mu: closed when in-flight ReleaseWorkspace finishes
+	releaseErr    error              // guarded by e.mu: error from the last ReleaseWorkspace attempt
 	// vmUsed says a command has started in the workspace's current VM, so
 	// the next command needs a new one. Guarded by e.mu.
 	vmUsed bool

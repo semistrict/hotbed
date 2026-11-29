@@ -21,6 +21,7 @@ import (
 	hotbedruntime "github.com/semistrict/hotbed/internal/runtime"
 	"github.com/semistrict/hotbed/internal/shell"
 	"github.com/semistrict/hotbed/internal/storage"
+	"google.golang.org/protobuf/proto"
 )
 
 // errNoLocalBaseImage is a chroot base asked of a worker whose workspaces
@@ -381,6 +382,7 @@ func (e *Engine) startFreshenWithOpts(ctx context.Context, p *pb.HostedProject, 
 		Runtime: hotbedruntime.KindCladefs, CreatedAt: createdAt, PrepSeconds: prepSeconds,
 		TotalSteps: int32(len(run)), Phases: phases,
 		Command: id, ScratchEpoch: p.ScratchEpoch, Steps: plannedSteps(p, prev, run), Recipe: recipe,
+		SetupRevision: proto.Int64(p.SetupRevision),
 	}
 	for _, r := range p.Repos {
 		b.Repos = append(b.Repos, &pb.BaseRepo{Repo: r.Id, Commit: h[r.Id]})

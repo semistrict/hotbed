@@ -17,6 +17,7 @@ import (
 	"github.com/semistrict/hotbed/internal/runtime"
 	"github.com/semistrict/hotbed/internal/sysinfo"
 	"github.com/semistrict/hotbed/internal/unit"
+	"google.golang.org/protobuf/proto"
 )
 
 type lifecycleTestResolver struct {
@@ -1051,5 +1052,54 @@ func TestReleaseWorkspaceWaitsForInFlightRetireVM(t *testing.T) {
 	mu.Unlock()
 	if gotOverlap {
 		t.Fatal("ReleaseWorkspace overlapped StopVM with retireVMs")
+	}
+}
+
+// A VM workspace whose VM an earlier command ran in (or one a restart cannot
+// vouch for) catches up on its setup all the same: that VM stops, the setup
+// command boots one of its own, and the run queued behind it follows.
+func TestSetupCatchUpRunsInAVMWorkspaceWhoseVMWasUsed(t *testing.T) {
+	eng, resolver, _, now := newLifecycleTestEngine(t)
+	seedTestVMWorkspace(t, eng, resolver, "ws-setup", *now)
+	eng.mu.Lock()
+	w := eng.workspaces["ws-setup"]
+	w.ws().SessionId = "s1"
+	w.ws().SetupRevision = proto.Int64(1)
+	w.vmUsed = true
+	eng.mu.Unlock()
+	ctx := t.Context()
+
+	step := &pb.Step{Name: "tool", Script: "echo SETUP_RAN", Hash: "h-tool"}
+	ws, err := eng.CreateWorkspace(ctx, &pb.CreateWorkspaceRequest{
+		Id: "ws-setup", SessionId: "s1", Resume: true, CatchUpSteps: []*pb.Step{step},
+		Project: &pb.HostedProject{Name: "demo", SetupRevision: 2, Steps: []*pb.Step{step}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ws.State != preparing {
+		t.Fatalf("resumed VM workspace = %v (%q), want preparing", ws.State, ws.Reason)
+	}
+	run, err := eng.Exec(ctx, &pb.RunCommandRequest{Id: "cmd-after", WorkspaceId: "ws-setup", Args: []string{"/bin/sh", "-c", "echo AFTER"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForCommandState(t, eng, run.Id, succeeded)
+
+	eng.mu.Lock()
+	setup := eng.commands[w.rec.SetupCommand]
+	rev, state, hashes := w.ws().GetSetupRevision(), w.ws().State, w.baseStepHashes
+	eng.mu.Unlock()
+	if hashes["tool"] != "h-tool" {
+		t.Errorf("step hashes a capture records after the catch-up = %v, want tool's", hashes)
+	}
+	if setup != nil || rev != 2 || state != idle {
+		var setups []string
+		for _, c := range eng.Commands() {
+			if c.Kind == "setup" {
+				setups = append(setups, fmt.Sprintf("%s %v %q", c.Id, c.State, c.Reason))
+			}
+		}
+		t.Fatalf("after the run: setup command still pending %v, revision %d, state %v (%q), setups %v; want none, 2, idle", setup != nil, rev, state, w.ws().Reason, setups)
 	}
 }

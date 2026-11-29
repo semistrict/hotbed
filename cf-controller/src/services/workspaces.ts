@@ -61,8 +61,10 @@ import {
 	type FinishedCommand,
 	type Node,
 	type PlacementDecision,
+	type Project,
 	type RunCommandRequest,
 	type Session,
+	type Step,
 	type StopCommandRequest,
 	type Workspace,
 	type HostedProject,
@@ -205,6 +207,11 @@ export interface WorkspaceHelpers {
 	createWhenFree(req: CreateWorkspaceRequest, signal?: AbortSignal): Promise<Workspace>;
 	runCommandInternal(req: RunCommandRequest): Promise<Command>;
 	stopCommandInternal(req: StopCommandRequest): Promise<Command>;
+	/**
+	 * Workspace id has project p's current setup already, if it had revision
+	 * `before`: it moves to p's without running anything.
+	 */
+	adoptSetup(id: string, before: bigint, p: Project): Promise<void>;
 }
 
 /**
@@ -438,6 +445,77 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 		} catch (err) {
 			if (isUnreachable(err)) return viewWorkspace(id);
 			throw err;
+		}
+	}
+
+	/**
+	 * The session's workspace ws, handed out again: when the project's setup
+	 * has moved past the revision ws has, its node runs the steps added or
+	 * changed since in it first, and it is preparing until they end (callers
+	 * wait for a workspace to be ready). One whose revision is unknown, or
+	 * whose revision's steps were never kept, runs every step: steps are
+	 * safe to repeat.
+	 */
+	async function catchUpSetup(sess: Session, ws: Workspace): Promise<Workspace> {
+		if (ws.state !== WorkspaceState.IDLE && ws.state !== WorkspaceState.ACTIVE) return ws;
+		const p = ctrl.store.projects.get(sess.project);
+		if (ws.setupRevision !== undefined && ws.setupRevision >= p.setupRevision) return ws;
+		const since = ws.setupRevision;
+		const steps =
+			since === undefined ? p.steps : (ctrl.store.projects.stepsSince(p, since) ?? p.steps);
+		return resumeWorkspace(sess, ws, p, steps);
+	}
+
+	/**
+	 * Workspace id has p's current setup already, if it had the revision
+	 * before (hotbed step add ran the one step that changed in it): it moves
+	 * on without running anything. Anything else is left for its next hand-out.
+	 */
+	async function adoptSetup(id: string, before: bigint, p: Project): Promise<void> {
+		const ws = await getWorkspaceInternal(id);
+		if (ws.setupRevision !== before) return;
+		await resumeWorkspace(
+			ctrl.store.sessions.live(ctrl.store.workspaces.get(id).session, ctrl.now()),
+			ws,
+			p,
+			[],
+		);
+	}
+
+	/** Has ws's node bring it to p's setup revision by running steps in it. */
+	async function resumeWorkspace(
+		sess: Session,
+		ws: Workspace,
+		p: Project,
+		steps: Step[],
+	): Promise<Workspace> {
+		const fwd = create(CreateWorkspaceRequestSchema, {
+			id: ws.id,
+			sessionId: sess.id,
+			project: hostedProject(ctrl, p),
+			resume: true,
+			catchUpSteps: steps,
+		});
+		const { host, row } = workspaceOf(ws.id);
+		try {
+			const caught = await ctrl.tunnel.callUnary(
+				row.node,
+				host,
+				"/hotbed.v1.WorkspaceService/CreateWorkspace",
+				CreateWorkspaceRequestSchema,
+				fwd,
+				WorkspaceSchema,
+				WORKER_RPC_TIMEOUT_MS,
+			);
+			caught.node = ws.node;
+			caught.project = ws.project;
+			return caught;
+		} catch (err) {
+			const werr = fromWorkerError(host, err);
+			// As getWorkspaceInternal does: an unreachable node's workspace is
+			// handed out as last seen, and the run fails reaching it.
+			if (isUnreachable(werr)) return ws;
+			throw werr;
 		}
 	}
 
@@ -878,8 +956,9 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 						ctrl.store.workspaces.release(ws.id, ctrl.now());
 						continue;
 					}
-					ws.placement = claimed.decision;
-					return ws;
+					const ready = await catchUpSetup(sess, ws);
+					ready.placement = claimed.decision;
+					return ready;
 				} catch (err) {
 					if (codeOf(err) === ErrorCode.NotFound && !ctrl.creatingWS.has(node.mine)) {
 						ctrl.store.workspaces.reconcileMissing(node.mine, ctrl.now());
@@ -2272,6 +2351,7 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 			createWhenFree,
 			runCommandInternal,
 			stopCommandInternal,
+			adoptSetup,
 		},
 	};
 }

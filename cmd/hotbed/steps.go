@@ -51,9 +51,11 @@ func (s stepScript) script() (string, error) {
 	}
 }
 
-func (s stepScript) put(ctx context.Context, cl clients, project, name, script string) (*pb.Project, error) {
+// put saves the step to project; triedIn is the workspace it was tried in, if it was.
+func (s stepScript) put(ctx context.Context, cl clients, project, name, script, triedIn string) (*pb.Project, error) {
 	return cl.cluster.PutStep(ctx, &pb.PutStepRequest{
 		Project: project, Before: s.Before, IfRevision: s.IfRevision, Step: &pb.Step{Name: name, Script: script, EveryPull: s.EveryPull},
+		TriedIn: triedIn,
 	})
 }
 
@@ -116,7 +118,7 @@ func (c *stepAddCmd) Exec(ctx context.Context, d deps) (any, error) {
 				WithSuggestion("bases run steps over what they already have: make the script safe to repeat (check before installing, mkdir -p, --force), then add it again")
 		}
 	}
-	return c.put(ctx, cl, ws.Project, c.Name, script)
+	return c.put(ctx, cl, ws.Project, c.Name, script, ws.Id)
 }
 
 type stepSetCmd struct {
@@ -145,7 +147,7 @@ func (c *stepSetCmd) Exec(ctx context.Context, d deps) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return c.put(ctx, cl, project, c.Name, script)
+	return c.put(ctx, cl, project, c.Name, script, "")
 }
 
 type stepLsCmd struct {

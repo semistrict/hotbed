@@ -53,11 +53,14 @@ func (e *Engine) isVMQuiescent(wsID string) bool {
 }
 
 // vmWorkspaceSettled reports whether w is in a state its VM may be stopped or
-// reclaimed in: not preparing, forking, syncing, failed or being released
-// (release stops the VM itself). Call with e.mu held.
+// reclaimed in: not preparing its disk, forking, syncing, failed or being
+// released (release stops the VM itself). One preparing for its setup
+// command (rec.setup_command) has its disk, and its VMs come and go as any
+// command's do. Call with e.mu held.
 func vmWorkspaceSettled(w *workspace) bool {
 	ws := w.ws()
-	return !w.releasing && !w.forking && !w.capturing && ws.State != preparing && ws.State != failedWS && ws.State != released && !isSyncInProgress(ws.Reason)
+	preparingDisk := ws.State == preparing && w.rec.SetupCommand == ""
+	return !w.releasing && !w.forking && !w.capturing && !preparingDisk && ws.State != failedWS && ws.State != released && !isSyncInProgress(ws.Reason)
 }
 
 // shellOpenLocked reports whether an interactive shell is open in wsID.

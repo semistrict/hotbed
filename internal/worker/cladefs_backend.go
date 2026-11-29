@@ -25,6 +25,7 @@ import (
 	"github.com/semistrict/hotbed/internal/runtime"
 	"github.com/semistrict/hotbed/internal/statedir"
 	"github.com/semistrict/hotbed/internal/storage"
+	"google.golang.org/protobuf/proto"
 )
 
 // cladefsBackend is a node's cladefs runtime: workspaces on cells forked
@@ -66,8 +67,9 @@ type cladefsBackend interface {
 	// project's new warm base, holds it for future forks, and (on R2-backed
 	// daemons) drops the bucket cell and replaces wsID's backing cell with an
 	// ephemeral fork of the new version so subsequent commands stay local-only.
-	CaptureWorkspaceBase(ctx context.Context, wsID, project, baseKey, setupHash string, stepHashes map[string]string,
-		scratchEpoch int64, repos map[string]string, baseCommitTime, capturedAt int64) (*projectBase, *pb.CladefsCell, error)
+	// meta says what the base is built for and from; its Ref and BaseID are
+	// the capture's to set.
+	CaptureWorkspaceBase(ctx context.Context, wsID, project string, meta *projectBase) (*projectBase, *pb.CladefsCell, error)
 	// DeleteWorkspace deletes the cell wsID ran on, once nothing runs on it.
 	DeleteWorkspace(ctx context.Context, wsID string) error
 	// RestoreWorkspaceCell notes the cell a saved workspace record names,
@@ -842,10 +844,13 @@ func (e *Engine) createCladefsWorkspace(ctx context.Context, req *pb.CreateWorks
 			baseID         string
 			baseSetupHash  string
 			baseStepHashes map[string]string
-			note           string
-			captureBase    bool
-			cell           *pb.CladefsCell
-			err            error
+			// The base's setup revision; 0 for the bare OS image, which has
+			// none of the project's steps.
+			baseSetupRevision *int64
+			note              string
+			captureBase       bool
+			cell              *pb.CladefsCell
+			err               error
 		)
 		hasSteps := len(p.GetSteps()) > 0
 		// Fast path: fork directly without polling git remotes or running
@@ -862,9 +867,11 @@ func (e *Engine) createCladefsWorkspace(ctx context.Context, req *pb.CreateWorks
 				baseID = projBase.BaseID
 				baseSetupHash = projBase.SetupHash
 				baseStepHashes = maps.Clone(projBase.StepHashes)
+				baseSetupRevision = clonePtr(projBase.SetupRevision)
 			} else {
 				fromRef, err = b.EnsureProvisionedBaseImage(forkCtx, baseSpec, prov)
 				baseID = "baseimage-" + baseKey
+				baseSetupRevision = proto.Int64(0)
 			}
 			// Never auto-capture a workspace that started from the bare OS
 			// image when the project defines setup steps.
@@ -891,6 +898,7 @@ func (e *Engine) createCladefsWorkspace(ctx context.Context, req *pb.CreateWorks
 					projBase = nil
 					baseSetupHash = ""
 					baseStepHashes = nil
+					baseSetupRevision = proto.Int64(0)
 					if !hasSteps {
 						baseID = "baseimage-" + baseKey
 						if imgRef, ierr := b.EnsureProvisionedBaseImage(forkCtx, baseSpec, prov); ierr == nil {
@@ -931,6 +939,7 @@ func (e *Engine) createCladefsWorkspace(ctx context.Context, req *pb.CreateWorks
 				baseID = projBase.BaseID
 				baseSetupHash = projBase.SetupHash
 				baseStepHashes = maps.Clone(projBase.StepHashes)
+				baseSetupRevision = clonePtr(projBase.SetupRevision)
 				note = baseRes.Note
 				e.recordWarmCladefsBase(p, projBase, goruntime.GOARCH)
 				cell, err = e.prepareCladefsCell(forkCtx, w, b, req.Id, projBase.Ref, req.GetFencingToken(), false)
@@ -975,6 +984,7 @@ func (e *Engine) createCladefsWorkspace(ctx context.Context, req *pb.CreateWorks
 		w.baseSetupHash = baseSetupHash
 		w.baseStepHashes = baseStepHashes
 		w.baseRequiresSteps = hasSteps
+		w.ws().SetupRevision = forkedSetupRevision(p, baseSetupRevision, baseStepHashes)
 		if projBase != nil {
 			for _, r := range w.ws().Repos {
 				if head, ok := projBase.Repos[r.Repo]; ok && head != "" {
@@ -1104,10 +1114,6 @@ func (e *Engine) runWorkspaceCapture(ctx context.Context, w *workspace, b cladef
 	}
 	wsID := ws.Id
 	project := ws.Project
-	baseKey := w.rec.BaseKey
-	setupHash := w.baseSetupHash
-	stepHashes := maps.Clone(w.baseStepHashes)
-	scratchEpoch := w.rec.ScratchEpoch
 	repos := make(map[string]string, len(ws.Repos))
 	var maxCommitTime int64
 	for _, r := range ws.Repos {
@@ -1119,10 +1125,19 @@ func (e *Engine) runWorkspaceCapture(ctx context.Context, w *workspace, b cladef
 			maxCommitTime = r.BaseCommitTime
 		}
 	}
-	capturedAt := e.nowMs()
+	meta := &projectBase{
+		BaseKey:        w.rec.BaseKey,
+		SetupHash:      w.baseSetupHash,
+		ScratchEpoch:   w.rec.ScratchEpoch,
+		Repos:          repos,
+		StepHashes:     maps.Clone(w.baseStepHashes),
+		SetupRevision:  clonePtr(ws.SetupRevision),
+		BaseCommitTime: maxCommitTime,
+		CapturedAt:     e.nowMs(),
+	}
 	e.mu.Unlock()
 
-	captured, newCell, err := b.CaptureWorkspaceBase(ctx, wsID, project, baseKey, setupHash, stepHashes, scratchEpoch, repos, maxCommitTime, capturedAt)
+	captured, newCell, err := b.CaptureWorkspaceBase(ctx, wsID, project, meta)
 	if err != nil {
 		slog.Warn("auto-capture workspace base failed (keeping previous project base)",
 			"workspace", wsID, "project", project, "err", err)
@@ -1139,7 +1154,7 @@ func (e *Engine) runWorkspaceCapture(ctx context.Context, w *workspace, b cladef
 		}
 		e.mu.Unlock()
 		if captured != nil {
-			e.recordWarmCladefsBase(&pb.HostedProject{Name: project, ScratchEpoch: scratchEpoch}, captured, goruntime.GOARCH)
+			e.recordWarmCladefsBase(&pb.HostedProject{Name: project, ScratchEpoch: meta.ScratchEpoch}, captured, goruntime.GOARCH)
 		}
 		return
 	}
@@ -1159,7 +1174,7 @@ func (e *Engine) runWorkspaceCapture(ctx context.Context, w *workspace, b cladef
 		feed:   feed(feedBase, fmt.Sprintf("captured %s ← %s", captured.BaseID, wsID), ref("workspace", wsID)),
 	})
 	e.mu.Unlock()
-	e.recordWarmCladefsBase(&pb.HostedProject{Name: project, ScratchEpoch: scratchEpoch}, captured, goruntime.GOARCH)
+	e.recordWarmCladefsBase(&pb.HostedProject{Name: project, ScratchEpoch: meta.ScratchEpoch}, captured, goruntime.GOARCH)
 	slog.Info("auto-captured workspace as project base",
 		"workspace", wsID, "project", project, "baseId", captured.BaseID,
 		"cell", captured.Ref.Cell, "version", captured.Ref.Version, "repos", maps.Clone(repos))

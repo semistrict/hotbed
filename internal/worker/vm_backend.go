@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"maps"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -680,14 +679,7 @@ func (b *VMBackend) PrepareWorkspace(ctx context.Context, wsID string, baseRef c
 // base, holds it on this node, and (on R2-backed cladefsd) drops the local
 // bucket-backed copy and swaps wsID onto an ephemeral fork of the new version
 // so subsequent commands in wsID incur zero R2 traffic.
-func (b *VMBackend) CaptureWorkspaceBase(
-	ctx context.Context,
-	wsID, project, baseKey, setupHash string,
-	stepHashes map[string]string,
-	scratchEpoch int64,
-	repos map[string]string,
-	baseCommitTime, capturedAt int64,
-) (*projectBase, *pb.CladefsCell, error) {
+func (b *VMBackend) CaptureWorkspaceBase(ctx context.Context, wsID, project string, meta *projectBase) (*projectBase, *pb.CladefsCell, error) {
 	b.mu.Lock()
 	cellRef, ok := b.wsCells[wsID]
 	b.mu.Unlock()
@@ -701,18 +693,9 @@ func (b *VMBackend) CaptureWorkspaceBase(
 	baseRef := cellRef
 	baseRef.Version = ver
 	baseID := fmt.Sprintf("%s-%s-cap-%s", project, b.baseIDTag, wsID)
-	held := b.heldBases().hold(project, &projectBase{
-		Ref:            baseRef,
-		BaseID:         baseID,
-		BaseKey:        baseKey,
-		SetupHash:      setupHash,
-		ScratchEpoch:   scratchEpoch,
-		Repos:          maps.Clone(repos),
-		StepHashes:     maps.Clone(stepHashes),
-		BaseCommitTime: baseCommitTime,
-		CapturedAt:     capturedAt,
-		AutoCaptured:   true,
-	}, true, true)
+	capt := meta.clone()
+	capt.Ref, capt.BaseID, capt.AutoCaptured = baseRef, baseID, true
+	held := b.heldBases().hold(project, capt, true, true)
 
 	// On R2-backed cladefsd, free the local bucket-backed copy now that its
 	// version is durable in R2; on machined (local-only), the local cell IS

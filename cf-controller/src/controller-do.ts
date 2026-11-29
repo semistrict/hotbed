@@ -235,7 +235,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 				),
 		});
 		const services = {
-			cluster: createClusterService(this.ctrl, schedSvc.runner),
+			cluster: createClusterService(this.ctrl, schedSvc.runner, wsSvc.helpers),
 			session: createSessionService(this.ctrl),
 			question: createQuestionService(this.ctrl),
 			memory: createMemoryService(this.ctrl),
