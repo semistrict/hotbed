@@ -155,6 +155,9 @@ func (s *Service) RunCommand(ctx context.Context, req *pb.RunCommandRequest) (*p
 			return nil, err
 		}
 	}
+	if err := ValidateEnv(req.Env); err != nil {
+		return nil, err
+	}
 	s.E.usedWorkspace(req.WorkspaceId)
 	return s.E.Exec(ctx, req)
 }

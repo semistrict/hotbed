@@ -144,10 +144,8 @@ func (e *Engine) OpenShell(ctx context.Context, req *pb.OpenShellRequest) (*pb.O
 	if err != nil {
 		return nil, api.Errorf(api.CodeInvalidArgs, "invalid SSH public_key: %v", err)
 	}
-	for _, kv := range req.Env {
-		if !strings.Contains(kv, "=") {
-			return nil, api.Errorf(api.CodeInvalidArgs, "invalid env entry %q: want KEY=VALUE", kv)
-		}
+	if err := ValidateEnv(req.Env); err != nil {
+		return nil, err
 	}
 
 	e.mu.Lock()

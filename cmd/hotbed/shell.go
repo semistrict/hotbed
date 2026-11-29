@@ -21,6 +21,7 @@ import (
 
 	"github.com/semistrict/hotbed/internal/api"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
+	"github.com/semistrict/hotbed/internal/worker"
 )
 
 type shellCmd struct {
@@ -53,10 +54,8 @@ func (c *shellCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 	if len(args) > 0 && args[0] == "--" {
 		args = args[1:]
 	}
-	for _, kv := range c.Env {
-		if !strings.Contains(kv, "=") {
-			return 0, false, api.Errorf(api.CodeInvalidArgs, "invalid --env %q: want KEY=VALUE", kv)
-		}
+	if err := worker.ValidateEnv(c.Env); err != nil {
+		return 0, false, err
 	}
 
 	session, err := c.sessionFlag.resolve(ctx, d)

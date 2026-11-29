@@ -111,6 +111,26 @@ func TestRunWithinItsWaitPrintsItAll(t *testing.T) {
 	}
 }
 
+// A repeatable flag takes each value whole: --env with commas in its value
+// gives the command that value, not the part before the first comma and
+// stray entries (issue 36). An entry with no KEY= is refused, not run.
+func TestRunEnvValuesAreTakenWhole(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t)
+	c.addRepo(upstream(t))
+	c.ok(nil, "session", "start", "comma-owl")
+	c.workspace("comma-owl", nil)
+	code, out, stderr := c.hotbed("run", "-s", "comma-owl", "-r", "app",
+		"--env", "GROUPS=io,metadata,build", "--env", "ONE=1", "--", "sh", "-c", `echo "$GROUPS|$ONE"`)
+	if code != 0 || out != "io,metadata,build|1\n" {
+		t.Fatalf("run --env with commas: exit %d, stdout %q (stderr %q), want io,metadata,build|1", code, out, stderr)
+	}
+	code, e := c.fails("run", "-s", "comma-owl", "-r", "app", "--env", "metadata", "--", "true")
+	if code != exitError || e.Code != api.CodeInvalidArgs || !strings.Contains(e.Message, `invalid --env "metadata"`) {
+		t.Fatalf("run --env with no KEY=: exit %d, %+v; want INVALID_ARGS naming the entry", code, e)
+	}
+}
+
 // A detached run says what it needs: --mem, or an earlier run of the same
 // command's peak. Its estimate stays with it.
 func TestDetachedRunsNeedAnEstimate(t *testing.T) {

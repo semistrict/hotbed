@@ -20,6 +20,7 @@ import (
 	"github.com/semistrict/hotbed/internal/api"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/gitops"
+	"github.com/semistrict/hotbed/internal/worker"
 )
 
 type sessionCmd struct {
@@ -779,6 +780,9 @@ func (f commandFlags) request(args []string, example string, attached bool) (*pb
 	}
 	if len(args) == 0 {
 		return nil, api.Errorf(api.CodeInvalidArgs, "no command to run").WithSuggestion(example)
+	}
+	if err := worker.ValidateEnv(f.Env); err != nil {
+		return nil, err
 	}
 	low, err := parseSize(f.MemLow)
 	if err != nil {

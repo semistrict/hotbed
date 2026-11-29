@@ -187,6 +187,7 @@ func parseOnce(args []string, stdout io.Writer, getenv func(string) string) (cmd
 		kong.Writers(stdout, stdout),
 		kong.Exit(func(code int) { panic(exited{code}) }),
 		kong.ValueFormatter(func(v *kong.Value) string { return envs.helpValue(v) }),
+		kong.PostBuild(wholeListValues),
 	}, generated.Options()...)...)
 	if err != nil {
 		return nil, "", outputOpts{}, nil, err
@@ -211,6 +212,32 @@ func parseOnce(args []string, stdout io.Writer, getenv func(string) string) (cmd
 	}
 	cmd, name, err = selected(generated, kctx, perr)
 	return cmd, name, opts, nil, err
+}
+
+// wholeListValues takes each value of a repeatable flag or argument whole:
+// kong otherwise splits one at its commas, so --env GROUPS=io,build gave a
+// command GROUPS=io and a stray "build" (issue 36). Each is repeated
+// instead, one value a time. An empty default, split, was no values; whole,
+// it would be one empty value, so it is dropped.
+func wholeListValues(k *kong.Kong) error {
+	whole := func(v *kong.Value) {
+		if !v.IsSlice() {
+			return
+		}
+		v.Tag.Sep = -1
+		if v.HasDefault && v.Default == "" {
+			v.HasDefault = false
+		}
+	}
+	return kong.Visit(k.Model, func(node kong.Visitable, next kong.Next) error {
+		switch n := node.(type) {
+		case *kong.Flag:
+			whole(n.Value)
+		case *kong.Value:
+			whole(n)
+		}
+		return next(nil)
+	})
 }
 
 func selected(generated *apicmd.Kong, kctx *kong.Context, err error) (command, string, error) {
