@@ -19,6 +19,7 @@ import (
 
 	"github.com/semistrict/hotbed/internal/api"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
+	"github.com/semistrict/hotbed/internal/sysinfo"
 )
 
 func TestLinuxInspectSelfProcess(t *testing.T) {
@@ -238,11 +239,11 @@ func TestCgroupPIDsWalksSubCgroups(t *testing.T) {
 }
 
 func TestHasDStateThread(t *testing.T) {
-	if !hasDStateThread(procSnap{procBase: procBase{stat: ProcStat{State: "D"}}}) {
+	if !hasDStateThread(procSnap{procBase: procBase{stat: sysinfo.ProcStat{State: "D"}}}) {
 		t.Fatal("expected leader D-state to return true")
 	}
 	if !hasDStateThread(procSnap{
-		procBase: procBase{stat: ProcStat{State: "S"}},
+		procBase: procBase{stat: sysinfo.ProcStat{State: "S"}},
 		threads: map[int32]threadSnap{
 			100: {tid: 100, state: "S"},
 			101: {tid: 101, state: "D"},
@@ -251,7 +252,7 @@ func TestHasDStateThread(t *testing.T) {
 		t.Fatal("expected worker thread D-state with sleeping leader to return true")
 	}
 	if hasDStateThread(procSnap{
-		procBase: procBase{stat: ProcStat{State: "S"}},
+		procBase: procBase{stat: sysinfo.ProcStat{State: "S"}},
 		threads: map[int32]threadSnap{
 			100: {tid: 100, state: "S"},
 			101: {tid: 101, state: "R"},

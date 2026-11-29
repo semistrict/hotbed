@@ -11,6 +11,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/url"
 	"os"
 	"os/exec"
@@ -351,6 +353,7 @@ func (u *Units) Spec(name string) (unit.Spec, bool) {
 type proc struct {
 	cmd       *exec.Cmd
 	group     *unit.ProcGroup // its process group, signalled only until reaped
+	output    *os.File        // the read end of its stdout and stderr
 	started   time.Time
 	exited    chan struct{} // closed once done
 	done      bool
@@ -408,20 +411,45 @@ func (u *Units) Start(_ context.Context, s unit.Spec) error {
 		return strings.Join(out, ":")
 	}
 	cmd.Env = append(cmd.Env, "HOTBED_PATH="+paths(s.PathPrefix))
-	cmd.Stdout, cmd.Stderr = tw, tw
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := cmd.Start(); err != nil {
+	// Its output is a pipe of its own rather than exec's, whose Wait reaps
+	// the process before it waits for the pipe to close.
+	output, w, err := os.Pipe()
+	if err != nil {
 		_ = tw.Close()
 		log.Close()
 		return err
 	}
-	p := &proc{cmd: cmd, group: unit.NewProcGroup(cmd), started: time.Now(), exited: make(chan struct{})}
+	cmd.Stdout, cmd.Stderr = w, w
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	err = cmd.Start()
+	w.Close()
+	if err != nil {
+		output.Close()
+		_ = tw.Close()
+		log.Close()
+		return err
+	}
+	drained := make(chan struct{})
+	go func() {
+		defer close(drained)
+		// Until nothing holds the pipe's write end, or kill closes it.
+		_, _ = io.Copy(tw, output)
+	}()
+	p := &proc{cmd: cmd, group: unit.NewProcGroup(cmd), output: output, started: time.Now(), exited: make(chan struct{})}
 	u.units[s.Name] = p
 	u.specs[s.Name] = s
 	u.wg.Add(1)
 	go func() {
 		defer u.wg.Done()
-		err := p.group.Wait(false)
+		// Like a systemd unit, which is not done while a process it left
+		// runs in its cgroup, it is done once what it left holding its
+		// output has gone too. Its leader stays unreaped till then, so its
+		// process group stays its own for Stop to kill.
+		_ = p.group.WaitExited()
+		<-drained
+		// Reaped, its group can no longer be killed: kill what is left.
+		err := p.group.Reap(true)
+		output.Close()
 		_ = tw.Close()
 		log.Close()
 		u.mu.Lock()
@@ -674,17 +702,48 @@ func (u *Units) Stop(_ context.Context, name string) error {
 	if !ok {
 		return nil
 	}
-	select {
-	case <-p.exited:
-	default:
-		_ = p.group.Signal(syscall.SIGCONT)
-		_ = p.group.Signal(syscall.SIGKILL)
-		<-p.exited // Start's goroutine reaps it
-	}
+	err := p.kill()
 	u.mu.Lock()
 	delete(u.units, name)
 	u.mu.Unlock()
+	if err != nil {
+		return fmt.Errorf("stop unit %s: %w", name, err)
+	}
 	return nil
+}
+
+// outputGrace is how long a unit's output may stay open once its process
+// group is dead before kill closes it.
+const outputGrace = 5 * time.Second
+
+// kill kills every process in p's group, continued so none stays stopped,
+// and returns once Start's goroutine has reaped it. A process that left
+// the group (its own session or group) still holding p's output would keep
+// p from ending: kill closes the output after outputGrace and says so, as
+// systemd, killing the unit's whole cgroup, would leave no such process.
+func (p *proc) kill() error {
+	select {
+	case <-p.exited:
+		return nil
+	default:
+	}
+	var errs []error
+	if err := p.group.Signal(syscall.SIGCONT); err != nil {
+		errs = append(errs, err)
+	}
+	if err := p.group.Signal(syscall.SIGKILL); err != nil {
+		errs = append(errs, err)
+	}
+	grace := time.NewTimer(outputGrace)
+	defer grace.Stop()
+	select {
+	case <-p.exited:
+	case <-grace.C:
+		p.output.Close()
+		<-p.exited
+		errs = append(errs, fmt.Errorf("a process outside its process group still held its output %v after the group was killed; closed it", outputGrace))
+	}
+	return errors.Join(errs...)
 }
 
 // Close kills every unit still running (including its process group), prevents
@@ -700,12 +759,8 @@ func (u *Units) Close() {
 	u.units = nil
 	u.mu.Unlock()
 	for _, p := range procs {
-		select {
-		case <-p.exited:
-		default:
-			_ = p.group.Signal(syscall.SIGCONT)
-			_ = p.group.Signal(syscall.SIGKILL)
-			<-p.exited
+		if err := p.kill(); err != nil {
+			slog.Error("kill a unit on close", "pid", p.cmd.Process.Pid, "err", err)
 		}
 	}
 	u.wg.Wait()

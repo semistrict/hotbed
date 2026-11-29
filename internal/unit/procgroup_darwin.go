@@ -42,3 +42,27 @@ func waitExited(pid int) error {
 		return nil
 	}
 }
+
+// A kinfo_proc's p_stat for a zombie, and its p_flag bit for one exiting
+// (<sys/proc.h>): kqueue's NOTE_EXIT fires while the process exits, before
+// it is a zombie.
+const (
+	sZomb  = 5
+	pWExit = 0x00002000
+)
+
+// groupMembers lists the live (neither exiting nor zombie) processes in
+// process group pgid.
+func groupMembers(pgid int) ([]int, error) {
+	procs, err := unix.SysctlKinfoProcSlice("kern.proc.pgrp", pgid)
+	if err != nil {
+		return nil, err
+	}
+	var live []int
+	for _, p := range procs {
+		if p.Proc.P_stat != sZomb && p.Proc.P_flag&pWExit == 0 {
+			live = append(live, int(p.Proc.P_pid))
+		}
+	}
+	return live, nil
+}

@@ -23,6 +23,7 @@ import (
 
 	"github.com/semistrict/hotbed/internal/api"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
+	"github.com/semistrict/hotbed/internal/sysinfo"
 )
 
 // Linux implements Inspector using /proc, /sys/fs/cgroup, and Linux tracing
@@ -286,7 +287,7 @@ func readProcComm(pid int) string {
 }
 
 type procBase struct {
-	stat    ProcStat
+	stat    sysinfo.ProcStat
 	status  ProcStatus
 	ioRead  int64
 	ioWrite int64
@@ -303,7 +304,7 @@ func readProcBase(pid int) (procBase, bool) {
 	if err != nil {
 		return procBase{}, false
 	}
-	st, err := ParseProcStat(string(statBytes))
+	st, err := sysinfo.ParseProcStat(string(statBytes))
 	if err != nil {
 		return procBase{}, false
 	}
@@ -382,9 +383,9 @@ func readProcThreads(pid int, opts threadReadOpts) []threadSnap {
 			}
 			kstack = ParseKernelStack(string(stackBytes))
 		}
-		var st ProcStat
+		var st sysinfo.ProcStat
 		if statBytes, err := os.ReadFile(tbase + "/stat"); err == nil {
-			st, err = ParseProcStat(string(statBytes))
+			st, err = sysinfo.ParseProcStat(string(statBytes))
 			if err != nil && !opts.requireKStack {
 				continue
 			}
