@@ -67,8 +67,12 @@ export interface CloudProvider {
 	destroy(id: string): Promise<void>;
 }
 
-/** Vultr's Ubuntu 26.04 LTS x64 (GET /v2/os). */
-const UBUNTU_2604_OS_ID = 2760;
+/**
+ * Vultr's Ubuntu 24.04 LTS x64 (GET /v2/os): its bare metal refuses 26.04
+ * ("This OS currently cannot be used with the selected plan", 2026-11-28).
+ * Its kernel (6.8) has the cachestat and MGLRU cladefsd needs.
+ */
+const UBUNTU_2404_OS_ID = 2284;
 
 interface VultrMetalPlan {
 	id: string;
@@ -183,7 +187,7 @@ export class VultrProvider implements CloudProvider {
 		const r = await this.call<{ bare_metal: VultrBareMetal }>("POST", "/v2/bare-metals", {
 			region: spec.region,
 			plan: spec.plan,
-			os_id: UBUNTU_2604_OS_ID,
+			os_id: UBUNTU_2404_OS_ID,
 			hostname: spec.hostname,
 			label: spec.label,
 			tags: spec.tags,

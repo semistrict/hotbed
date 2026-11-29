@@ -364,7 +364,7 @@ func TestCloudNodeLifecycle(t *testing.T) {
 	}
 	host := made.Hostname
 	order := vultr.lastCreated()
-	for k, want := range map[string]any{"plan": "vbm-6c-32gb-amd", "region": "ewr", "os_id": float64(2760), "hostname": host, "mdisk_mode": "none", "label": "hotbed " + host} {
+	for k, want := range map[string]any{"plan": "vbm-6c-32gb-amd", "region": "ewr", "os_id": float64(2284), "hostname": host, "mdisk_mode": "none", "label": "hotbed " + host} {
 		if order[k] != want {
 			t.Errorf("the server's order has %s = %v, want %v", k, order[k], want)
 		}
