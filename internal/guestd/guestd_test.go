@@ -985,6 +985,81 @@ func TestShutdownPowerOffRequiresAllowPowerOff(t *testing.T) {
 	}
 }
 
+// A command in a terminal that writes and exits at once has all it wrote in
+// its log: the terminal's output still queued when the command's last hold
+// on the terminal closes reaches the log before the command reads as ended.
+// Many at once, so some exit before the log's pump first reads.
+func TestTerminalOutputOfACommandThatExitsAtOnceReachesItsLog(t *testing.T) {
+	workDir := t.TempDir()
+	client, _ := startTestGuestd(t, workDir)
+	ctx := t.Context()
+	const n = 64
+	for i := range n {
+		if _, err := client.StartCommand(ctx, &guestdv1.StartCommandRequest{
+			Id:   fmt.Sprintf("quick-%d", i),
+			Argv: []string{"/bin/sh", "-c", fmt.Sprintf("echo LINE-%d", i)},
+			Dir:  workDir,
+			Tty:  true,
+		}); err != nil {
+			t.Fatalf("StartCommand %d: %v", i, err)
+		}
+	}
+	for i := range n {
+		var buf bytes.Buffer
+		if _, err := client.StreamLogs(ctx, fmt.Sprintf("quick-%d", i), 0, true, &buf); err != nil {
+			t.Fatalf("StreamLogs %d: %v", i, err)
+		}
+		if want := fmt.Sprintf("LINE-%d\r\n", i); buf.String() != want {
+			t.Errorf("log of quick-%d = %q, want %q", i, buf.String(), want)
+		}
+	}
+}
+
+// A shell in a terminal that writes and exits at once sends all it wrote
+// before its exit, as a command's log keeps it (above).
+func TestTerminalOutputOfAShellThatExitsAtOnceReachesItsClient(t *testing.T) {
+	workDir := t.TempDir()
+	client, _ := startTestGuestd(t, workDir)
+	ctx := t.Context()
+	const n = 32
+	outs := make([]bytes.Buffer, n)
+	errs := make(chan error, n)
+	for i := range n {
+		go func() {
+			h, err := client.StartShell(ctx, guestd.ShellOpenRequest{
+				Argv: []string{"/bin/sh", "-c", fmt.Sprintf("echo SHELL-%d", i)},
+				Dir:  workDir,
+			}, unit.ShellIO{PTY: true, Cols: 80, Rows: 24, Term: "xterm-256color"})
+			if err != nil {
+				errs <- fmt.Errorf("StartShell %d: %w", i, err)
+				return
+			}
+			defer h.Close()
+			copied := make(chan struct{})
+			go func() {
+				defer close(copied)
+				_, _ = io.Copy(&outs[i], h.PTY())
+			}()
+			if code := h.Wait(); code != 0 {
+				errs <- fmt.Errorf("shell %d exited %d", i, code)
+				return
+			}
+			<-copied
+			errs <- nil
+		}()
+	}
+	for range n {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range n {
+		if want := fmt.Sprintf("SHELL-%d\r\n", i); outs[i].String() != want {
+			t.Errorf("output of shell %d = %q, want %q", i, outs[i].String(), want)
+		}
+	}
+}
+
 // Input typed into a command's terminal while it exits either reaches the
 // terminal or is refused as sent to an exited command: the terminal's close
 // never races a write to it (run with -race).

@@ -107,7 +107,6 @@ func (s *Server) handleShellConn(ctx context.Context, conn net.Conn) {
 			_ = send(frameError, []byte("start shell: "+err.Error()))
 			return
 		}
-		_ = slave.Close()
 		group := unit.NewProcGroup(cmd)
 
 		// Pump PTY master -> host.
@@ -155,9 +154,13 @@ func (s *Server) handleShellConn(ctx context.Context, conn net.Conn) {
 		}()
 
 		waitErr := group.Wait(false)
-		// Drain buffered PTY output before closing master: once the child
-		// closes the slave fd, master.Read returns the remaining bytes and
-		// then EIO/EOF. Bound the wait in case a grandchild kept the slave open.
+		// What it wrote last is still in its terminal: the pump reads it
+		// before guestd lets go, then reads on to EIO/EOF once nothing
+		// holds the terminal. Bound the wait in case a grandchild kept the
+		// slave open.
+		if unread := releaseTerminal(slave, outDone); unread > 0 {
+			s.log.Warn("a shell's terminal output went unread after it exited", "unreadBytes", unread)
+		}
 		select {
 		case <-outDone:
 		case <-time.After(250 * time.Millisecond):

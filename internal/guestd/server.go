@@ -122,8 +122,11 @@ type managedCmd struct {
 	errMsg       string
 	done         chan struct{}
 	// master is its terminal, when it runs in one (tty); pumped is closed
-	// once all it wrote there is in its log.
+	// once all it wrote there is in its log. slave is guestd's own hold on
+	// the terminal's other end, kept until the command has exited
+	// (releaseTerminal).
 	master   *os.File
+	slave    *os.File
 	pumped   chan struct{}
 	ttyInput bool
 	// input serializes writes to master (SendInput) with its close
@@ -404,12 +407,10 @@ func (s *Server) StartCommand(_ context.Context, req *guestdv1.StartCommandReque
 	usedCgroupFD, closeCgroupFD := attachCgroupAttr(attr, cg)
 	err = cmd.Start()
 	closeCgroupFD()
-	if slave != nil {
-		_ = slave.Close()
-	}
 	if err != nil {
 		_ = logFile.Close()
 		if master != nil {
+			_ = slave.Close()
 			_ = master.Close()
 		}
 		if cg != nil {
@@ -436,7 +437,7 @@ func (s *Server) StartCommand(_ context.Context, req *guestdv1.StartCommandReque
 		done:    make(chan struct{}),
 	}
 	if master != nil {
-		mc.master, mc.pumped, mc.ttyInput = master, make(chan struct{}), req.GetTtyInput()
+		mc.master, mc.slave, mc.pumped, mc.ttyInput = master, slave, make(chan struct{}), req.GetTtyInput()
 		go func() {
 			// Ends with EIO once every holder of the terminal has exited.
 			_, _ = io.Copy(logFile, master)
@@ -476,9 +477,13 @@ func (s *Server) waitCommand(mc *managedCmd) {
 		mc.errMsg = err.Error()
 	}
 	if mc.master != nil {
-		// What it wrote last is still in its terminal: let it reach the log.
-		// Everything holding the terminal is killed with its cgroup, so the
-		// pump ends; one outside any cgroup is given a moment.
+		// What it wrote last is still in its terminal: the pump reads it
+		// before guestd lets go.
+		if unread := releaseTerminal(mc.slave, mc.pumped); unread > 0 {
+			s.log.Warn("a command's terminal output went unread after it exited", "id", mc.id, "unreadBytes", unread)
+		}
+		// Everything else holding the terminal is killed with its cgroup,
+		// so the pump ends; one outside any cgroup is given a moment.
 		select {
 		case <-mc.pumped:
 		case <-time.After(2 * time.Second):
