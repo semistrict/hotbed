@@ -12,6 +12,7 @@ import (
 
 	"github.com/semistrict/hotbed/internal/api"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
+	"github.com/semistrict/hotbed/internal/gitops"
 	"github.com/semistrict/hotbed/internal/reposteps"
 	"github.com/semistrict/hotbed/internal/shell"
 )
@@ -236,9 +237,10 @@ type stepLsCmd struct {
 }
 
 // checkoutSteps are the steps the checkout this is run in carries, as it is
-// now, when it is a checkout of a repo of the cluster; none otherwise.
-func (c controllerClient) checkoutSteps(ctx context.Context, d deps, session, explicit string) ([]*pb.Step, error) {
-	if explicit == "" {
+// now, when it is a checkout of a repo in project; none otherwise.
+func (c controllerClient) checkoutSteps(ctx context.Context, d deps, project, session, explicit string) ([]*pb.Step, error) {
+	explicitFlag := explicit != "" && explicit != d.env("HOTBED_REPO")
+	if !explicitFlag {
 		if in, err := d.inCheckout(ctx); err != nil || !in {
 			return nil, err
 		}
@@ -249,6 +251,16 @@ func (c controllerClient) checkoutSteps(ctx context.Context, d deps, session, ex
 	}
 	if err != nil {
 		return nil, err
+	}
+	inProject, err := c.repoInProject(ctx, d, repo, project)
+	if err != nil {
+		return nil, err
+	}
+	if !inProject {
+		if explicitFlag {
+			return nil, api.Errorf(api.CodeInvalidArgs, "repo %s is not in project %s", repo, project)
+		}
+		return nil, nil
 	}
 	root, err := c.checkoutOf(ctx, d, session, explicit, repo)
 	if err != nil || root == "" {
@@ -261,13 +273,42 @@ func (c controllerClient) checkoutSteps(ctx context.Context, d deps, session, ex
 	return reposteps.Steps(repo, files)
 }
 
+// repoInProject reports whether repo belongs to project.
+func (c controllerClient) repoInProject(ctx context.Context, d deps, repo, project string) (bool, error) {
+	cl, err := c.clients(d.http)
+	if err != nil {
+		return false, err
+	}
+	proj, err := cl.cluster.GetProject(ctx, &pb.GetProjectRequest{Name: project})
+	if err != nil {
+		return false, err
+	}
+	repos, err := cl.cluster.ListRepos(ctx, &pb.ListReposRequest{})
+	if err != nil {
+		return false, err
+	}
+	for _, r := range repos.Repos {
+		if r.Id != repo {
+			continue
+		}
+		remote := gitops.CanonicalRemote(r.Url)
+		if remote == "" {
+			return false, nil
+		}
+		return slices.ContainsFunc(proj.Repos, func(p string) bool {
+			return gitops.CanonicalRemote(p) == remote
+		}), nil
+	}
+	return false, nil
+}
+
 func (c *stepLsCmd) Exec(ctx context.Context, d deps) (any, error) {
 	project, err := c.projectFlag.resolve(ctx, d, c.controllerClient, c.sessionFlag)
 	if err != nil {
 		return nil, err
 	}
 	session, _ := c.sessionFlag.resolve(ctx, d) // none is fine: repos are inferred without one
-	steps, err := c.checkoutSteps(ctx, d, session, c.Repo)
+	steps, err := c.checkoutSteps(ctx, d, project, session, c.Repo)
 	if err != nil {
 		return nil, err
 	}
@@ -289,8 +330,12 @@ type stepShowCmd struct {
 // Raw prints the script as is, to read or to edit and add again: a step
 // file of this checkout as it is on disk.
 func (c *stepShowCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
+	project, err := c.projectFlag.resolve(ctx, d, c.controllerClient, c.sessionFlag)
+	if err != nil {
+		return 0, false, err
+	}
 	session, _ := c.sessionFlag.resolve(ctx, d)
-	steps, err := c.checkoutSteps(ctx, d, session, c.Repo)
+	steps, err := c.checkoutSteps(ctx, d, project, session, c.Repo)
 	if err != nil {
 		return 0, false, err
 	}
@@ -300,10 +345,6 @@ func (c *stepShowCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 			_, err := io.WriteString(d.stdout, strings.TrimPrefix(s.Script, "cd "+shell.Quote(repo)+"\n"))
 			return exitOK, true, err
 		}
-	}
-	project, err := c.projectFlag.resolve(ctx, d, c.controllerClient, c.sessionFlag)
-	if err != nil {
-		return 0, false, err
 	}
 	cl, err := c.clients(d.http)
 	if err != nil {
