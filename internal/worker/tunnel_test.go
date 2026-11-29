@@ -1,14 +1,18 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -515,5 +519,521 @@ func TestTunnelUnknownProcedureIsUnimplemented(t *testing.T) {
 		if !reflect.DeepEqual(got, want) {
 			t.Errorf("stream %v: sent %+v, want %+v", stream, got, want)
 		}
+	}
+}
+
+type stalledSyncService struct {
+	stubTunnelService
+	started chan struct{}
+	release chan struct{}
+	mu      sync.Mutex
+	chunks  [][]byte
+}
+
+func (s *stalledSyncService) Sync(ctx context.Context, stream hotbedv1connect.WorkspaceServiceSyncServerStream) (*pb.SyncResponse, error) {
+	first, err := stream.Receive()
+	if err != nil {
+		return nil, err
+	}
+	close(s.started)
+	select {
+	case <-s.release:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	for {
+		msg, err := stream.Receive()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		s.mu.Lock()
+		s.chunks = append(s.chunks, slices.Clone(msg.GetChunk()))
+		s.mu.Unlock()
+	}
+	return &pb.SyncResponse{WorkspaceId: first.GetHeader().GetWorkspaceId()}, nil
+}
+
+// A client-streaming RPC (Sync) whose handler pauses before reading the rest of
+// its request stream must not stall the tunnel's read loop or delay unrelated
+// unary RPCs (like QueryOutput / GetWorkspace), even when more than 64 frames
+// arrive while it is stalled (board 14591).
+func TestTunnelStalledClientStreamDoesNotBlockUnaryRPC(t *testing.T) {
+	svc := &stalledSyncService{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	srv := httpx.NewServer()
+	hotbedv1connect.RegisterWorkspaceServiceHandler(srv, svc)
+	mux := http.NewServeMux()
+	connecthttp.Mount(mux, srv)
+	handler := httpx.WithStaticPeer(httpx.Peer{NodeID: "cf:cluster-1", Hostname: "controller"}, mux)
+
+	const numChunks = 100
+	done := make(chan error, 1)
+	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			done <- err
+			return
+		}
+		defer c.CloseNow()
+
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		defer cancel()
+
+		send := func(msg tunnelDownMessage) {
+			b, _ := json.Marshal(msg)
+			if err := c.Write(ctx, websocket.MessageText, b); err != nil {
+				t.Errorf("write %s %s: %v", msg.Type, msg.ID, err)
+			}
+		}
+		readUp := func() tunnelUpMessage {
+			for {
+				_, data, err := c.Read(ctx)
+				if err != nil {
+					t.Fatalf("read: %v", err)
+				}
+				if string(data) == "ping" {
+					_ = c.Write(ctx, websocket.MessageText, []byte("pong"))
+					continue
+				}
+				var m tunnelUpMessage
+				if err := json.Unmarshal(data, &m); err != nil {
+					t.Fatalf("unmarshal %q: %v", data, err)
+				}
+				return m
+			}
+		}
+
+		// Start Sync and send its header so the handler enters its stalled wait.
+		send(tunnelDownMessage{
+			Type:         "rpc_req",
+			ID:           "sync-1",
+			Procedure:    hotbedv1connect.WorkspaceServiceSyncProcedure,
+			ClientStream: true,
+		})
+		hdrBytes, _ := proto.Marshal(&pb.SyncRequest{
+			Msg: &pb.SyncRequest_Header{Header: &pb.SyncHeader{WorkspaceId: "ws-sync"}},
+		})
+		send(tunnelDownMessage{
+			Type: "rpc_send",
+			ID:   "sync-1",
+			Body: base64.StdEncoding.EncodeToString(hdrBytes),
+		})
+		<-svc.started
+
+		// Flood >64 rpc_send frames while Sync is stalled.
+		for i := range numChunks {
+			chunkBytes, _ := proto.Marshal(&pb.SyncRequest{
+				Msg: &pb.SyncRequest_Chunk{Chunk: []byte{byte(i), byte(i >> 8)}},
+			})
+			send(tunnelDownMessage{
+				Type: "rpc_send",
+				ID:   "sync-1",
+				Body: base64.StdEncoding.EncodeToString(chunkBytes),
+			})
+		}
+
+		// Now send an unrelated unary RPC; it must be answered promptly even
+		// though sync-1 is still stalled with 100 unread frames queued.
+		reqBytes, _ := proto.Marshal(&pb.GetWorkspaceRequest{Id: "ws-fast"})
+		send(tunnelDownMessage{
+			Type:      "rpc_req",
+			ID:        "unary-1",
+			Procedure: hotbedv1connect.WorkspaceServiceGetWorkspaceProcedure,
+			Body:      base64.StdEncoding.EncodeToString(reqBytes),
+		})
+		up := readUp()
+		if up.ID != "unary-1" || up.Type != "rpc_msg" {
+			t.Fatalf("while sync stalled: got %+v, want unary-1 rpc_msg", up)
+		}
+
+		// Unblock Sync and finish its stream; all 100 chunks must arrive in order.
+		close(svc.release)
+		send(tunnelDownMessage{Type: "rpc_close_send", ID: "sync-1"})
+		var gotSyncMsg bool
+		for {
+			m := readUp()
+			if m.ID != "sync-1" {
+				t.Fatalf("unexpected frame %+v", m)
+			}
+			if m.Type == "rpc_msg" {
+				gotSyncMsg = true
+			} else if m.Type == "rpc_end" {
+				break
+			} else {
+				t.Fatalf("unexpected sync frame %+v", m)
+			}
+		}
+		if !gotSyncMsg {
+			t.Fatal("sync-1 ended without rpc_msg")
+		}
+		done <- nil
+		_ = c.Close(websocket.StatusNormalClosure, "done")
+	}))
+	defer wsSrv.Close()
+
+	wsURL, err := tunnelWSURL(wsSrv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	served := make(chan error, 1)
+	go func() {
+		served <- serveTunnelOnce(t.Context(), handler, nil, wsURL, "tok", httpx.Peer{NodeID: "node-1", Hostname: "mac"}, wsSrv.Client())
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out: stalled client-stream blocked unrelated unary RPC")
+	}
+	select {
+	case <-served:
+	case <-time.After(5 * time.Second):
+		t.Fatal("serveTunnelOnce did not return")
+	}
+
+	svc.mu.Lock()
+	defer svc.mu.Unlock()
+	if len(svc.chunks) != numChunks {
+		t.Fatalf("Sync received %d chunks, want %d", len(svc.chunks), numChunks)
+	}
+	for i, ch := range svc.chunks {
+		want := []byte{byte(i), byte(i >> 8)}
+		if !bytes.Equal(ch, want) {
+			t.Fatalf("chunk %d = %x, want %x", i, ch, want)
+		}
+	}
+}
+
+// A pipe whose far end never reads (so servePipe blocks inside conn.Write) must
+// neither block unrelated unary RPCs when >64 pipe_data frames arrive nor
+// deadlock tunnel teardown when the connection closes (board 14591).
+func TestTunnelStalledPipeDoesNotBlockUnaryRPC(t *testing.T) {
+	srv := httpx.NewServer()
+	hotbedv1connect.RegisterWorkspaceServiceHandler(srv, stubTunnelService{})
+	mux := http.NewServeMux()
+	connecthttp.Mount(mux, srv)
+	handler := httpx.WithStaticPeer(httpx.Peer{NodeID: "cf:cluster-1", Hostname: "controller"}, mux)
+
+	done := make(chan error, 1)
+	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			done <- err
+			return
+		}
+		defer c.CloseNow()
+
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		defer cancel()
+
+		send := func(msg tunnelDownMessage) {
+			b, _ := json.Marshal(msg)
+			if err := c.Write(ctx, websocket.MessageText, b); err != nil {
+				t.Errorf("write %s %s: %v", msg.Type, msg.ID, err)
+			}
+		}
+		readUp := func() tunnelUpMessage {
+			for {
+				_, data, err := c.Read(ctx)
+				if err != nil {
+					t.Fatalf("read: %v", err)
+				}
+				if string(data) == "ping" {
+					_ = c.Write(ctx, websocket.MessageText, []byte("pong"))
+					continue
+				}
+				var m tunnelUpMessage
+				if err := json.Unmarshal(data, &m); err != nil {
+					t.Fatalf("unmarshal %q: %v", data, err)
+				}
+				return m
+			}
+		}
+
+		send(tunnelDownMessage{Type: "pipe_open", ID: "p1", Kind: "ssh", Workspace: "w1"})
+		if up := readUp(); up.Type != "pipe_opened" || up.ID != "p1" {
+			t.Fatalf("got %+v, want pipe_opened", up)
+		}
+
+		// net.Pipe has zero buffer, so the first frame blocks conn.Write in
+		// servePipe; flooding 100 more frames must not stall the read loop.
+		payload := base64.StdEncoding.EncodeToString([]byte("hello"))
+		for range 100 {
+			send(tunnelDownMessage{Type: "pipe_data", ID: "p1", Body: payload})
+		}
+
+		reqBytes, _ := proto.Marshal(&pb.GetWorkspaceRequest{Id: "ws-fast"})
+		send(tunnelDownMessage{
+			Type:      "rpc_req",
+			ID:        "unary-1",
+			Procedure: hotbedv1connect.WorkspaceServiceGetWorkspaceProcedure,
+			Body:      base64.StdEncoding.EncodeToString(reqBytes),
+		})
+		if up := readUp(); up.ID != "unary-1" || up.Type != "rpc_msg" {
+			t.Fatalf("while pipe stalled: got %+v, want unary-1 rpc_msg", up)
+		}
+
+		done <- nil
+		// Close the WebSocket while servePipe is still stuck in conn.Write.
+		_ = c.Close(websocket.StatusGoingAway, "done")
+	}))
+	defer wsSrv.Close()
+
+	wsURL, err := tunnelWSURL(wsSrv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pipes := heldPipes{far: make(chan net.Conn, 1)}
+	served := make(chan error, 1)
+	go func() {
+		served <- serveTunnelOnce(t.Context(), handler, pipes, wsURL, "tok", httpx.Peer{NodeID: "node-1", Hostname: "mac"}, wsSrv.Client())
+	}()
+
+	far := <-pipes.far
+	defer far.Close()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out: stalled pipe blocked unrelated unary RPC")
+	}
+	select {
+	case <-served:
+	case <-time.After(5 * time.Second):
+		t.Fatal("serveTunnelOnce deadlocked on teardown while pipe conn.Write was blocked")
+	}
+}
+
+// When a stalled client-streaming RPC exceeds its receive buffer cap, only that
+// call is aborted with a retryable WORKER_UNREACHABLE error; the shared tunnel
+// stays alive for unrelated RPCs.
+func TestTunnelOverflowingClientStreamAbortsOnlyThatCall(t *testing.T) {
+	svc := &stalledSyncService{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	srv := httpx.NewServer()
+	hotbedv1connect.RegisterWorkspaceServiceHandler(srv, svc)
+	mux := http.NewServeMux()
+	connecthttp.Mount(mux, srv)
+	handler := httpx.WithStaticPeer(httpx.Peer{NodeID: "cf:cluster-1", Hostname: "controller"}, mux)
+
+	done := make(chan error, 1)
+	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			done <- err
+			return
+		}
+		defer c.CloseNow()
+
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		defer cancel()
+
+		send := func(msg tunnelDownMessage) {
+			b, _ := json.Marshal(msg)
+			if err := c.Write(ctx, websocket.MessageText, b); err != nil {
+				t.Errorf("write %s %s: %v", msg.Type, msg.ID, err)
+			}
+		}
+		readUp := func() tunnelUpMessage {
+			for {
+				_, data, err := c.Read(ctx)
+				if err != nil {
+					t.Fatalf("read: %v", err)
+				}
+				if string(data) == "ping" {
+					_ = c.Write(ctx, websocket.MessageText, []byte("pong"))
+					continue
+				}
+				var m tunnelUpMessage
+				if err := json.Unmarshal(data, &m); err != nil {
+					t.Fatalf("unmarshal %q: %v", data, err)
+				}
+				return m
+			}
+		}
+
+		send(tunnelDownMessage{
+			Type:         "rpc_req",
+			ID:           "sync-big",
+			Procedure:    hotbedv1connect.WorkspaceServiceSyncProcedure,
+			ClientStream: true,
+		})
+		hdrBytes, _ := proto.Marshal(&pb.SyncRequest{
+			Msg: &pb.SyncRequest_Header{Header: &pb.SyncHeader{WorkspaceId: "ws-big"}},
+		})
+		send(tunnelDownMessage{Type: "rpc_send", ID: "sync-big", Body: base64.StdEncoding.EncodeToString(hdrBytes)})
+		<-svc.started
+
+		// Exceed the 4 KiB queue cap.
+		chunkBytes, _ := proto.Marshal(&pb.SyncRequest{
+			Msg: &pb.SyncRequest_Chunk{Chunk: make([]byte, 1024)},
+		})
+		encoded := base64.StdEncoding.EncodeToString(chunkBytes)
+		for range 10 {
+			send(tunnelDownMessage{Type: "rpc_send", ID: "sync-big", Body: encoded})
+		}
+
+		up := readUp()
+		if up.ID != "sync-big" || up.Type != "rpc_err" || up.Code != string(api.CodeWorkerUnreachable) || !up.Retryable || !strings.Contains(up.Message, "buffer full") {
+			t.Fatalf("overflow reply = %+v, want retryable WORKER_UNREACHABLE buffer full", up)
+		}
+
+		// The tunnel itself must remain healthy for subsequent RPCs.
+		reqBytes, _ := proto.Marshal(&pb.GetWorkspaceRequest{Id: "ws-after"})
+		send(tunnelDownMessage{
+			Type:      "rpc_req",
+			ID:        "unary-after",
+			Procedure: hotbedv1connect.WorkspaceServiceGetWorkspaceProcedure,
+			Body:      base64.StdEncoding.EncodeToString(reqBytes),
+		})
+		if up := readUp(); up.ID != "unary-after" || up.Type != "rpc_msg" {
+			t.Fatalf("after overflow: got %+v, want unary-after rpc_msg", up)
+		}
+		done <- nil
+		_ = c.Close(websocket.StatusNormalClosure, "done")
+	}))
+	defer wsSrv.Close()
+
+	wsURL, err := tunnelWSURL(wsSrv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := defaultTunnelOptions()
+	opts.clientStreamQueueSize = 4 << 10
+	served := make(chan error, 1)
+	go func() {
+		served <- serveTunnelOnceWithOptions(t.Context(), handler, nil, wsURL, "tok", httpx.Peer{NodeID: "node-1", Hostname: "mac"}, wsSrv.Client(), opts)
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for overflow client-stream test")
+	}
+	select {
+	case <-served:
+	case <-time.After(5 * time.Second):
+		t.Fatal("serveTunnelOnceWithOptions did not return")
+	}
+}
+
+// When a stalled pipe exceeds its receive buffer cap, only that pipe closes
+// with a clear error while the tunnel stays alive for unrelated RPCs.
+func TestTunnelOverflowingPipeClosesOnlyThatPipe(t *testing.T) {
+	srv := httpx.NewServer()
+	hotbedv1connect.RegisterWorkspaceServiceHandler(srv, stubTunnelService{})
+	mux := http.NewServeMux()
+	connecthttp.Mount(mux, srv)
+	handler := httpx.WithStaticPeer(httpx.Peer{NodeID: "cf:cluster-1", Hostname: "controller"}, mux)
+
+	done := make(chan error, 1)
+	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			done <- err
+			return
+		}
+		defer c.CloseNow()
+
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		defer cancel()
+
+		send := func(msg tunnelDownMessage) {
+			b, _ := json.Marshal(msg)
+			if err := c.Write(ctx, websocket.MessageText, b); err != nil {
+				t.Errorf("write %s %s: %v", msg.Type, msg.ID, err)
+			}
+		}
+		readUp := func() tunnelUpMessage {
+			for {
+				_, data, err := c.Read(ctx)
+				if err != nil {
+					t.Fatalf("read: %v", err)
+				}
+				if string(data) == "ping" {
+					_ = c.Write(ctx, websocket.MessageText, []byte("pong"))
+					continue
+				}
+				var m tunnelUpMessage
+				if err := json.Unmarshal(data, &m); err != nil {
+					t.Fatalf("unmarshal %q: %v", data, err)
+				}
+				return m
+			}
+		}
+
+		send(tunnelDownMessage{Type: "pipe_open", ID: "p-big", Kind: "ssh", Workspace: "w1"})
+		if up := readUp(); up.Type != "pipe_opened" || up.ID != "p-big" {
+			t.Fatalf("got %+v, want pipe_opened", up)
+		}
+
+		payload := base64.StdEncoding.EncodeToString(make([]byte, 1024))
+		for range 10 {
+			send(tunnelDownMessage{Type: "pipe_data", ID: "p-big", Body: payload})
+		}
+
+		up := readUp()
+		if up.ID != "p-big" || up.Type != "pipe_close" || !strings.Contains(up.Message, "buffer full") {
+			t.Fatalf("overflow pipe reply = %+v, want pipe_close with buffer full", up)
+		}
+
+		reqBytes, _ := proto.Marshal(&pb.GetWorkspaceRequest{Id: "ws-after"})
+		send(tunnelDownMessage{
+			Type:      "rpc_req",
+			ID:        "unary-after",
+			Procedure: hotbedv1connect.WorkspaceServiceGetWorkspaceProcedure,
+			Body:      base64.StdEncoding.EncodeToString(reqBytes),
+		})
+		if up := readUp(); up.ID != "unary-after" || up.Type != "rpc_msg" {
+			t.Fatalf("after pipe overflow: got %+v, want unary-after rpc_msg", up)
+		}
+		done <- nil
+		_ = c.Close(websocket.StatusNormalClosure, "done")
+	}))
+	defer wsSrv.Close()
+
+	wsURL, err := tunnelWSURL(wsSrv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := defaultTunnelOptions()
+	opts.pipeQueueSize = 4 << 10
+	pipes := heldPipes{far: make(chan net.Conn, 1)}
+	served := make(chan error, 1)
+	go func() {
+		served <- serveTunnelOnceWithOptions(t.Context(), handler, pipes, wsURL, "tok", httpx.Peer{NodeID: "node-1", Hostname: "mac"}, wsSrv.Client(), opts)
+	}()
+
+	far := <-pipes.far
+	defer far.Close()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for overflow pipe test")
+	}
+	select {
+	case <-served:
+	case <-time.After(5 * time.Second):
+		t.Fatal("serveTunnelOnceWithOptions did not return")
 	}
 }

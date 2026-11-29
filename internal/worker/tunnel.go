@@ -192,10 +192,34 @@ func runTunnelLoop(
 // defaultTunnelReadTimeout (25s < controller WORKER_RPC_TIMEOUT_MS 30s), the
 // socket is treated as half-open (e.g. after a Wi-Fi AP roam or NAT drop) and
 // closed so runTunnelLoop reconnects before in-flight 30s RPCs time out.
+//
+// defaultClientStreamQueueBytes and defaultPipeQueueBytes cap how many unread
+// bytes a single client-streaming RPC (Sync) or byte pipe may buffer while its
+// consumer lags. The tunnel read loop never blocks on a single stream (doing so
+// would head-of-line block every other RPC, rpc_cancel, rpc_ack, and ping/pong
+// on the shared WebSocket); instead, only an overflowing stream is aborted.
 const (
-	defaultTunnelPingInterval = 10 * time.Second
-	defaultTunnelReadTimeout  = 25 * time.Second
+	defaultTunnelPingInterval     = 10 * time.Second
+	defaultTunnelReadTimeout      = 25 * time.Second
+	defaultClientStreamQueueBytes = 64 << 20
+	defaultPipeQueueBytes         = 16 << 20
 )
+
+type tunnelOptions struct {
+	pingInterval          time.Duration
+	readTimeout           time.Duration
+	clientStreamQueueSize int64
+	pipeQueueSize         int64
+}
+
+func defaultTunnelOptions() tunnelOptions {
+	return tunnelOptions{
+		pingInterval:          defaultTunnelPingInterval,
+		readTimeout:           defaultTunnelReadTimeout,
+		clientStreamQueueSize: defaultClientStreamQueueBytes,
+		pipeQueueSize:         defaultPipeQueueBytes,
+	}
+}
 
 func serveTunnelOnce(
 	ctx context.Context,
@@ -206,7 +230,7 @@ func serveTunnelOnce(
 	self httpx.Peer,
 	hc *http.Client,
 ) error {
-	return serveTunnelOnceWithTimeouts(ctx, handler, pipes, wsURL, token, self, hc, defaultTunnelPingInterval, defaultTunnelReadTimeout)
+	return serveTunnelOnceWithOptions(ctx, handler, pipes, wsURL, token, self, hc, defaultTunnelOptions())
 }
 
 func serveTunnelOnceWithTimeouts(
@@ -220,6 +244,38 @@ func serveTunnelOnceWithTimeouts(
 	pingInterval time.Duration,
 	readTimeout time.Duration,
 ) error {
+	opts := defaultTunnelOptions()
+	opts.pingInterval = pingInterval
+	opts.readTimeout = readTimeout
+	return serveTunnelOnceWithOptions(ctx, handler, pipes, wsURL, token, self, hc, opts)
+}
+
+func serveTunnelOnceWithOptions(
+	ctx context.Context,
+	handler http.Handler,
+	pipes pipeOpener,
+	wsURL string,
+	token string,
+	self httpx.Peer,
+	hc *http.Client,
+	tOpts tunnelOptions,
+) error {
+	pingInterval := tOpts.pingInterval
+	if pingInterval <= 0 {
+		pingInterval = defaultTunnelPingInterval
+	}
+	readTimeout := tOpts.readTimeout
+	if readTimeout <= 0 {
+		readTimeout = defaultTunnelReadTimeout
+	}
+	clientStreamQueueSize := tOpts.clientStreamQueueSize
+	if clientStreamQueueSize <= 0 {
+		clientStreamQueueSize = defaultClientStreamQueueBytes
+	}
+	pipeQueueSize := tOpts.pipeQueueSize
+	if pipeQueueSize <= 0 {
+		pipeQueueSize = defaultPipeQueueBytes
+	}
 	headers := http.Header{}
 	if token != "" {
 		headers.Set("Authorization", "Bearer "+token)
@@ -289,28 +345,31 @@ func serveTunnelOnceWithTimeouts(
 		}
 	}()
 
+	type activePipe struct {
+		q      *tunnelQueue
+		cancel context.CancelCauseFunc
+	}
 	var inflightMu sync.Mutex
-	inflight := map[string]context.CancelFunc{}
+	inflight := map[string]context.CancelCauseFunc{}
 	// The windows of server-streaming calls under way, by ID.
 	windows := map[string]*streamWindow{}
-	// The request streams of client-streaming calls under way, by ID: the
-	// read loop's alone.
-	sending := map[string]chan []byte{}
-	// The pipes open, by ID: what the client sends each, in order. The read
-	// loop's alone.
-	piping := map[string]chan []byte{}
+	// The request streams of client-streaming calls under way, by ID.
+	sending := map[string]*tunnelQueue{}
+	// The pipes open, by ID: what the client sends each, in order.
+	piping := map[string]activePipe{}
 	var wg sync.WaitGroup
-	// As the connection ends, the calls and pipes it served drain what the
-	// read loop fed them until it is closed: close it before waiting for
-	// them, or they wait for each other forever.
+	// As the connection ends, cancel every in-flight call and pipe and close
+	// their queues so their goroutines exit promptly before wg.Wait returns.
 	defer func() {
 		connCancel()
-		for _, ch := range sending {
-			close(ch)
+		inflightMu.Lock()
+		for _, q := range sending {
+			q.closeEOF()
 		}
-		for _, ch := range piping {
-			close(ch)
+		for _, p := range piping {
+			p.q.closeEOF()
 		}
+		inflightMu.Unlock()
 		wg.Wait()
 	}()
 
@@ -335,14 +394,16 @@ func serveTunnelOnceWithTimeouts(
 		switch req.Type {
 		case "rpc_cancel":
 			inflightMu.Lock()
-			if cancel, ok := inflight[req.ID]; ok {
-				cancel()
-				delete(inflight, req.ID)
-			}
+			cancel := inflight[req.ID]
+			delete(inflight, req.ID)
+			q := sending[req.ID]
+			delete(sending, req.ID)
 			inflightMu.Unlock()
-			if ch, ok := sending[req.ID]; ok {
-				close(ch)
-				delete(sending, req.ID)
+			if cancel != nil {
+				cancel(context.Canceled)
+			}
+			if q != nil {
+				q.abort(context.Canceled)
 			}
 		case "rpc_ack":
 			inflightMu.Lock()
@@ -352,13 +413,17 @@ func serveTunnelOnceWithTimeouts(
 				win.ack(req.Bytes)
 			}
 		case "rpc_send", "rpc_close_send":
-			ch, ok := sending[req.ID]
+			inflightMu.Lock()
+			q, ok := sending[req.ID]
+			if ok && req.Type == "rpc_close_send" {
+				delete(sending, req.ID)
+			}
+			inflightMu.Unlock()
 			if !ok {
 				continue
 			}
 			if req.Type == "rpc_close_send" {
-				close(ch)
-				delete(sending, req.ID)
+				q.closeEOF()
 				continue
 			}
 			msg, err := base64.StdEncoding.DecodeString(req.Body)
@@ -366,69 +431,102 @@ func serveTunnelOnceWithTimeouts(
 				slog.Warn("ignore a controller tunnel request message that is not base64", "id", req.ID, "err", err)
 				continue
 			}
-			inflightMu.Lock()
-			_, live := inflight[req.ID]
-			inflightMu.Unlock()
-			if live {
-				// Its handler reads them in order; a full queue holds the
-				// tunnel's reads back until it does.
-				ch <- msg
+			if _, overflow := q.push(msg); overflow {
+				slog.Warn("aborting client-stream RPC after receive buffer overflow", "id", req.ID, "limit", clientStreamQueueSize)
+				inflightMu.Lock()
+				cancel := inflight[req.ID]
+				delete(inflight, req.ID)
+				delete(sending, req.ID)
+				inflightMu.Unlock()
+				if cancel != nil {
+					cancel(errTunnelQueueOverflow)
+				}
 			}
 		case "pipe_open":
 			if pipes == nil {
-				sendMsg(tunnelUpMessage{Type: "pipe_close", ID: req.ID, Message: "this worker opens no pipes"})
+				pipeSend := whileLive(connCtx, sendMsg)
+				wg.Add(1)
+				go func(id string) {
+					defer wg.Done()
+					pipeSend(tunnelUpMessage{Type: "pipe_close", ID: id, Message: "this worker opens no pipes"})
+				}(req.ID)
 				continue
 			}
-			in := make(chan []byte, 64)
-			piping[req.ID] = in
+			in := newTunnelQueue(pipeQueueSize)
+			pipeCtx, pipeCancel := context.WithCancelCause(connCtx)
+			inflightMu.Lock()
+			piping[req.ID] = activePipe{q: in, cancel: pipeCancel}
+			inflightMu.Unlock()
+			pipeSend := whileLive(connCtx, sendMsg)
 			wg.Add(1)
 			go func(r tunnelDownMessage) {
 				defer wg.Done()
-				servePipe(connCtx, pipes, r, in, sendMsg)
+				defer func() {
+					pipeCancel(nil)
+					inflightMu.Lock()
+					delete(piping, r.ID)
+					inflightMu.Unlock()
+				}()
+				servePipe(pipeCtx, pipes, r, in, pipeSend)
 			}(req)
 		case "pipe_data", "pipe_close":
-			in, ok := piping[req.ID]
+			inflightMu.Lock()
+			p, ok := piping[req.ID]
+			if ok && req.Type == "pipe_close" {
+				delete(piping, req.ID)
+			}
+			inflightMu.Unlock()
 			if !ok {
 				continue
 			}
 			if req.Type == "pipe_close" {
-				close(in)
-				delete(piping, req.ID)
+				p.q.closeEOF()
 				continue
 			}
 			b, err := base64.StdEncoding.DecodeString(req.Body)
 			if err != nil {
-				close(in)
+				inflightMu.Lock()
 				delete(piping, req.ID)
+				inflightMu.Unlock()
+				p.q.closeEOF()
 				continue
 			}
-			in <- b
+			if _, overflow := p.q.push(b); overflow {
+				slog.Warn("closing pipe after receive buffer overflow", "id", req.ID, "limit", pipeQueueSize)
+				inflightMu.Lock()
+				delete(piping, req.ID)
+				inflightMu.Unlock()
+				p.cancel(errTunnelQueueOverflow)
+			}
 		case "rpc_req":
-			callCtx, callCancel := context.WithCancel(connCtx)
+			callCtx, callCancel := context.WithCancelCause(connCtx)
 			var win *streamWindow
 			if req.Stream && req.Window > 0 {
 				win = newStreamWindow(req.Window)
+			}
+			var reqs *tunnelQueue
+			if req.ClientStream {
+				reqs = newTunnelQueue(clientStreamQueueSize)
 			}
 			inflightMu.Lock()
 			inflight[req.ID] = callCancel
 			if win != nil {
 				windows[req.ID] = win
 			}
-			inflightMu.Unlock()
-			var reqs chan []byte
-			if req.ClientStream {
-				reqs = make(chan []byte, 64)
+			if reqs != nil {
 				sending[req.ID] = reqs
 			}
+			inflightMu.Unlock()
 			callSend := whileLive(connCtx, sendMsg)
 			wg.Add(1)
 			go func(r tunnelDownMessage) {
 				defer wg.Done()
 				defer func() {
-					callCancel()
+					callCancel(nil)
 					inflightMu.Lock()
 					delete(inflight, r.ID)
 					delete(windows, r.ID)
+					delete(sending, r.ID)
 					inflightMu.Unlock()
 				}()
 				if reqs != nil {
@@ -559,22 +657,153 @@ func asHTTP2(r *http.Request) {
 	r.Proto, r.ProtoMajor, r.ProtoMinor = "HTTP/2.0", 2, 0
 }
 
-// servePipe opens the worker's end of pipe r and copies bytes both ways
-// until either end closes: in is what the client sends, in order (closed
-// when it closes); what the worker's end writes goes back in pipe_data
-// frames, pipe_close last, with why if it failed.
-func servePipe(ctx context.Context, pipes pipeOpener, r tunnelDownMessage, in <-chan []byte, send func(tunnelUpMessage)) {
-	conn, err := pipes.OpenPipe(ctx, r.Kind, r.Workspace, r.Port)
-	if err != nil {
-		send(tunnelUpMessage{Type: "pipe_close", ID: r.ID, Message: err.Error()})
-		for range in {
+var errTunnelQueueOverflow = errors.New("tunnel stream receive buffer full")
+
+// tunnelQueue is a non-blocking, byte-bounded FIFO queue fed by the tunnel's
+// single WebSocket read loop and drained by one client-streaming RPC or byte
+// pipe. push never blocks the read loop; if a slow consumer lets unread frames
+// exceed maxBytes, push aborts only this queue and drops its buffered bytes so
+// unrelated RPCs, rpc_cancel, rpc_ack, and keepalive pings keep flowing.
+type tunnelQueue struct {
+	mu       sync.Mutex
+	maxBytes int64
+	queued   int64
+	items    [][]byte
+	head     int
+	eof      bool
+	aborted  bool
+	abortErr error
+	wake     chan struct{}
+}
+
+func newTunnelQueue(maxBytes int64) *tunnelQueue {
+	return &tunnelQueue{
+		maxBytes: maxBytes,
+		wake:     make(chan struct{}, 1),
+	}
+}
+
+func (q *tunnelQueue) signalLocked() {
+	select {
+	case q.wake <- struct{}{}:
+	default:
+	}
+}
+
+func tunnelFrameCost(b []byte) int64 {
+	// Charge at least 64 bytes per frame so many empty frames still hit maxBytes.
+	return max(int64(len(b)), 64)
+}
+
+func (q *tunnelQueue) push(b []byte) (accepted bool, overflow bool) {
+	cost := tunnelFrameCost(b)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.eof || q.aborted {
+		return false, false
+	}
+	if q.maxBytes > 0 && q.queued+cost > q.maxBytes {
+		q.aborted = true
+		q.abortErr = errTunnelQueueOverflow
+		q.items = nil
+		q.head = 0
+		q.queued = 0
+		q.signalLocked()
+		return false, true
+	}
+	q.items = append(q.items, b)
+	q.queued += cost
+	q.signalLocked()
+	return true, false
+}
+
+func (q *tunnelQueue) closeEOF() {
+	q.mu.Lock()
+	q.eof = true
+	q.signalLocked()
+	q.mu.Unlock()
+}
+
+func (q *tunnelQueue) abort(err error) {
+	q.mu.Lock()
+	if !q.aborted {
+		q.aborted = true
+		q.abortErr = err
+	}
+	q.items = nil
+	q.head = 0
+	q.queued = 0
+	q.signalLocked()
+	q.mu.Unlock()
+}
+
+func (q *tunnelQueue) pop(ctx context.Context) ([]byte, bool, error) {
+	for {
+		q.mu.Lock()
+		if q.aborted {
+			err := q.abortErr
+			q.mu.Unlock()
+			return nil, false, err
 		}
+		if q.head < len(q.items) {
+			b := q.items[q.head]
+			q.items[q.head] = nil
+			q.head++
+			q.queued -= tunnelFrameCost(b)
+			if q.head == len(q.items) {
+				q.items = nil
+				q.head = 0
+			} else if q.head >= 64 && q.head*2 >= len(q.items) {
+				q.items = append([][]byte(nil), q.items[q.head:]...)
+				q.head = 0
+			}
+			q.mu.Unlock()
+			return b, true, nil
+		}
+		if q.eof {
+			q.mu.Unlock()
+			return nil, false, nil
+		}
+		q.mu.Unlock()
+		select {
+		case <-q.wake:
+		case <-ctx.Done():
+			return nil, false, ctx.Err()
+		}
+	}
+}
+
+// servePipe opens the worker's end of pipe r and copies bytes both ways
+// until either end closes: in is what the client sends, in order; what the
+// worker's end writes goes back in pipe_data frames, pipe_close last, with why
+// if it failed.
+func servePipe(ctx context.Context, pipes pipeOpener, r tunnelDownMessage, in *tunnelQueue, send func(tunnelUpMessage)) {
+	pipeCtx, pipeCancel := context.WithCancel(ctx)
+	defer pipeCancel()
+	defer in.abort(io.ErrClosedPipe)
+
+	conn, err := pipes.OpenPipe(pipeCtx, r.Kind, r.Workspace, r.Port)
+	if err != nil {
+		msg := err.Error()
+		if errors.Is(context.Cause(ctx), errTunnelQueueOverflow) {
+			msg = "pipe receive buffer full: consumer too slow"
+		}
+		send(tunnelUpMessage{Type: "pipe_close", ID: r.ID, Message: msg})
 		return
 	}
+	// Close conn as soon as pipeCtx ends so a blocked conn.Write or conn.Read
+	// unblocks promptly instead of stalling tunnel teardown.
+	stopClose := context.AfterFunc(pipeCtx, func() { _ = conn.Close() })
+	defer func() {
+		stopClose()
+		_ = conn.Close()
+	}()
+
 	send(tunnelUpMessage{Type: "pipe_opened", ID: r.ID})
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		defer pipeCancel()
 		buf := make([]byte, 64<<10)
 		for {
 			n, err := conn.Read(buf)
@@ -586,69 +815,68 @@ func servePipe(ctx context.Context, pipes pipeOpener, r tunnelDownMessage, in <-
 			}
 		}
 	}()
-	writing := true
-	for writing {
-		select {
-		case b, ok := <-in:
-			if !ok {
-				writing = false
-				break
+	var closeReason string
+	for {
+		b, ok, err := in.pop(pipeCtx)
+		if err != nil {
+			if errors.Is(err, errTunnelQueueOverflow) {
+				closeReason = "pipe receive buffer full: consumer too slow"
 			}
-			if _, err := conn.Write(b); err != nil {
-				writing = false
-			}
-		case <-done:
-			writing = false
-		case <-ctx.Done():
-			writing = false
+			break
+		}
+		if !ok {
+			break
+		}
+		if _, err := conn.Write(b); err != nil {
+			break
 		}
 	}
-	conn.Close()
+	pipeCancel()
+	_ = conn.Close()
 	<-done
-	send(tunnelUpMessage{Type: "pipe_close", ID: r.ID})
-	for range in {
+	if closeReason == "" && errors.Is(context.Cause(ctx), errTunnelQueueOverflow) {
+		closeReason = "pipe receive buffer full: consumer too slow"
 	}
+	send(tunnelUpMessage{Type: "pipe_close", ID: r.ID, Message: closeReason})
 }
 
 // dispatchTunnelClientStream serves a client-streaming call (Sync), its
-// request messages arriving on reqs until it is closed, and sends its one
-// response message, or its error.
+// request messages arriving on reqs until EOF, and sends its one response
+// message, or its error.
 func dispatchTunnelClientStream(
 	ctx context.Context,
 	handler http.Handler,
 	id, procedure string,
-	reqs <-chan []byte,
+	reqs *tunnelQueue,
 	send func(tunnelUpMessage),
 ) {
 	body, feed := io.Pipe()
+	feedDone := make(chan struct{})
 	go func() {
+		defer close(feedDone)
 		for {
-			select {
-			case msg, ok := <-reqs:
-				if !ok {
-					feed.Close()
-					return
-				}
-				env := make([]byte, 5+len(msg))
-				binary.BigEndian.PutUint32(env[1:5], uint32(len(msg)))
-				copy(env[5:], msg)
-				if _, err := feed.Write(env); err != nil {
-					// The handler stopped reading: drain what still comes.
-					for range reqs {
-					}
-					return
-				}
-			case <-ctx.Done():
-				feed.CloseWithError(ctx.Err())
-				for range reqs {
-				}
+			msg, ok, err := reqs.pop(ctx)
+			if err != nil {
+				_ = feed.CloseWithError(err)
+				return
+			}
+			if !ok {
+				_ = feed.Close()
+				return
+			}
+			env := make([]byte, 5+len(msg))
+			binary.BigEndian.PutUint32(env[1:5], uint32(len(msg)))
+			copy(env[5:], msg)
+			if _, err := feed.Write(env); err != nil {
 				return
 			}
 		}
 	}()
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://tunnel.local"+procedure, body)
 	if err != nil {
-		body.CloseWithError(err)
+		_ = body.CloseWithError(err)
+		reqs.abort(err)
+		<-feedDone
 		send(tunnelUpMessage{Type: "rpc_err", ID: id, Code: string(api.CodeInternal), Message: err.Error()})
 		return
 	}
@@ -657,7 +885,9 @@ func dispatchTunnelClientStream(
 	asHTTP2(httpReq)
 	w := &tunnelStreamWriter{ctx: ctx, header: make(http.Header), id: id, send: send}
 	handler.ServeHTTP(w, httpReq)
-	body.Close()
+	_ = body.Close()
+	reqs.abort(io.ErrClosedPipe)
+	<-feedDone
 	w.finish()
 }
 
@@ -722,7 +952,13 @@ func (w *tunnelStreamWriter) drainFrames() error {
 				Error json.RawMessage `json:"error"`
 			}
 			if json.Unmarshal(payload, &endEnv) == nil && len(endEnv.Error) > 0 && string(endEnv.Error) != "null" {
-				w.send(connectJSONToTunnelErr(w.id, endEnv.Error, "stream error"))
+				if errors.Is(context.Cause(w.ctx), errTunnelQueueOverflow) {
+					w.send(tunnelQueueOverflowMsg(w.id))
+				} else {
+					w.send(connectJSONToTunnelErr(w.id, endEnv.Error, "stream error"))
+				}
+			} else if errors.Is(context.Cause(w.ctx), errTunnelQueueOverflow) && !w.sentAny {
+				w.send(tunnelQueueOverflowMsg(w.id))
 			} else {
 				w.send(tunnelUpMessage{Type: "rpc_end", ID: w.id})
 			}
@@ -747,11 +983,25 @@ func (w *tunnelStreamWriter) drainFrames() error {
 	return nil
 }
 
+func tunnelQueueOverflowMsg(id string) tunnelUpMessage {
+	return tunnelUpMessage{
+		Type:      "rpc_err",
+		ID:        id,
+		Code:      string(api.CodeWorkerUnreachable),
+		Message:   "request stream receive buffer full: handler stalled",
+		Retryable: true,
+	}
+}
+
 func (w *tunnelStreamWriter) finish() {
 	if w.ended {
 		return
 	}
 	if w.status != 0 && w.status != http.StatusOK {
+		if errors.Is(context.Cause(w.ctx), errTunnelQueueOverflow) {
+			w.send(tunnelQueueOverflowMsg(w.id))
+			return
+		}
 		w.send(connectJSONToTunnelErr(w.id, w.errBytes.Bytes(), http.StatusText(w.status)))
 		return
 	}
@@ -761,6 +1011,10 @@ func (w *tunnelStreamWriter) finish() {
 		return
 	}
 	if !w.ended {
+		if errors.Is(context.Cause(w.ctx), errTunnelQueueOverflow) && !w.sentAny {
+			w.send(tunnelQueueOverflowMsg(w.id))
+			return
+		}
 		w.send(tunnelUpMessage{Type: "rpc_end", ID: w.id})
 	}
 }
