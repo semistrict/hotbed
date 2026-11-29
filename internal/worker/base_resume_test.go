@@ -5,7 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -159,6 +162,7 @@ type restartRig struct {
 	workerDir string // the VM backend's
 	runDir    string
 	dialer    func(string) guestd.DialFunc
+	gitAuth   GitAuthClient
 
 	vmb     *VMBackend
 	eng     *Engine
@@ -203,6 +207,7 @@ func (r *restartRig) start() {
 		System:  fake.NewSystem(),
 		VM:      r.vmb,
 		Runtime: &guestRuntime{WorkspaceRuntime: r.vmb.Runtime(), g: r.guests},
+		GitAuth: r.gitAuth,
 	})
 	if err != nil {
 		t.Fatalf("NewEngine: %v", err)
@@ -647,6 +652,118 @@ func TestAWorkspaceWhoseBaseWasPreparingGetsItBuiltAfterARestart(t *testing.T) {
 	r.guests.end(freshen, 0)
 	r.wantBuilt(p, baseID, cell)
 	r.wantReady("ws4", baseID)
+}
+
+type restartGitAuthClient struct {
+	mu      sync.Mutex
+	minted  int
+	user    string
+	token   string
+}
+
+func (c *restartGitAuthClient) MintGitToken(_ context.Context, _ *pb.MintGitTokenRequest) (*pb.GitToken, error) {
+	c.mu.Lock()
+	c.minted++
+	u, tok := c.user, c.token
+	c.mu.Unlock()
+	return &pb.GitToken{Username: u, Token: tok}, nil
+}
+
+func (c *restartGitAuthClient) ListGitCredentials(_ context.Context, _ *pb.ListGitCredentialsRequest) (*pb.ListGitCredentialsResponse, error) {
+	return &pb.ListGitCredentialsResponse{}, nil
+}
+
+func (c *restartGitAuthClient) ProxyGitHubAPI(_ context.Context, _ *pb.ProxyGitHubAPIRequest) (*pb.ProxyGitHubAPIResponse, error) {
+	return &pb.ProxyGitHubAPIResponse{}, nil
+}
+
+// board 15083: a workspace prepare resumed across a worker restart must see an
+// initialized gitAuth helper (and VM git-auth socket), so git ls-remote on a
+// private config repo (e.g. semistrict/.hotbed) authenticates instead of
+// failing with "could not read Username ... terminal prompts disabled" or
+// racing on Engine.gitAuth.
+func TestResumedPrepareStartsGitAuthBeforeResuming(t *testing.T) {
+	src := initTestOriginRepo(t)
+	bare := filepath.Join(t.TempDir(), "config.git")
+	if out, err := exec.Command("git", "clone", "--bare", "--quiet", src, bare).CombinedOutput(); err != nil {
+		t.Fatalf("git clone --bare: %v: %s", err, out)
+	}
+	const wantUser, wantPass = "x-access-token", "secret-config-tok"
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u, p, ok := r.BasicAuth()
+		if !ok || u != wantUser || p != wantPass {
+			w.Header().Set("WWW-Authenticate", `Basic realm="git"`)
+			http.Error(w, "authentication required", http.StatusUnauthorized)
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/semistrict/.hotbed/info/refs" && r.URL.Query().Get("service") == "git-upload-pack" {
+			cmd := exec.CommandContext(r.Context(), "git", "upload-pack", "--stateless-rpc", "--advertise-refs", bare)
+			out, err := cmd.Output()
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/x-git-upload-pack-advertisement")
+			hdr := "# service=git-upload-pack\n"
+			fmt.Fprintf(w, "%04x%s0000", len(hdr)+4, hdr)
+			_, _ = w.Write(out)
+			return
+		}
+		if r.Method == http.MethodPost && r.URL.Path == "/semistrict/.hotbed/git-upload-pack" {
+			cmd := exec.CommandContext(r.Context(), "git", "upload-pack", "--stateless-rpc", bare)
+			cmd.Stdin = r.Body
+			cmd.Stdout = w
+			w.Header().Set("Content-Type", "application/x-git-upload-pack-result")
+			_ = cmd.Run()
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(ts.Close)
+
+	auth := &restartGitAuthClient{user: wantUser, token: wantPass}
+	runDir, err := os.MkdirTemp("/tmp", "hb-vmrun-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(runDir) })
+	r := &restartRig{
+		t: t, api: newStrictVMCladefsClient(), fl: newFakeVMLauncher(), guests: newGuestTable(),
+		dir: t.TempDir(), workerDir: t.TempDir(), runDir: runDir, dialer: startFakeGuestdDialer(t),
+		gitAuth: auth,
+	}
+	r.start()
+	t.Cleanup(r.stop)
+
+	forking := r.blockForks()
+	p := &pb.HostedProject{
+		Name:       "cladefs",
+		ConfigRepo: &pb.Repo{Id: ".hotbed", Url: ts.URL + "/semistrict/.hotbed"},
+		Steps:      []*pb.Step{{Name: "build", Script: "true", Hash: "h1"}},
+	}
+	r.createVMWorkspace("ws-auth", p, "")
+	<-forking
+
+	// Reset auth counter and restart: startResumedPrepares must authenticate
+	// against the private config repo using the restarted engine's gitAuth.
+	auth.mu.Lock()
+	auth.minted = 0
+	auth.mu.Unlock()
+
+	r.restart()
+	baseID, freshen := r.freshening(p)
+	cell := r.buildCell(baseID)
+	r.guests.write(freshen, "::hotbed:: step 1/1 build\n::hotbed:: step-done build 1000\n")
+	r.guests.end(freshen, 0)
+	r.wantBuilt(p, baseID, cell)
+	r.wantReady("ws-auth", baseID)
+
+	auth.mu.Lock()
+	minted := auth.minted
+	auth.mu.Unlock()
+	if minted == 0 {
+		t.Fatal("expected resumed workspace prepare to mint git auth token for private config repo")
+	}
 }
 
 // A base build still preparing (forking what it builds on) does not

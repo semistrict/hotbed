@@ -737,9 +737,9 @@ func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 			}
 		}
 	}
-	e.sweepOrphans(ctx)
-	e.startResumedBaseBuilds()
-	e.startResumedPrepares(ctx)
+	// Start centralized git auth (and wire its socket into the VM backend)
+	// before spawning resumed base builds or workspace prepares, which run
+	// `git ls-remote` / boot VMs immediately (board 15083).
 	if cfg.GitAuth != nil {
 		ga, err := gitauth.Start(cfg.Dir, cred, cfg.GitAuth)
 		if err != nil {
@@ -752,6 +752,9 @@ func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 			e.cfg.VM.SetGitAuthHostSock(ga.SockPath())
 		}
 	}
+	e.sweepOrphans(ctx)
+	e.startResumedBaseBuilds()
+	e.startResumedPrepares(ctx)
 	return e, nil
 }
 
