@@ -1321,7 +1321,10 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 			baseSetupRevision = clonePtr(projBase.SetupRevision)
 			note = baseRes.Note
 			e.recordWarmCladefsBase(setup.project, projBase, goruntime.GOARCH)
-			cell, err = e.prepareCladefsCell(forkCtx, w, b, req.Id, projBase.Ref, req.GetFencingToken(), false)
+			if !noCapture && (!req.GetThrowaway() || req.GetCaptureBase()) {
+				captureBase = req.GetCaptureBase()
+			}
+			cell, err = e.prepareCladefsCell(forkCtx, w, b, req.Id, projBase.Ref, req.GetFencingToken(), captureBase)
 			if cladefs.IsGone(err) {
 				b.heldBases().forget(p.Name, projBase.Ref)
 			}

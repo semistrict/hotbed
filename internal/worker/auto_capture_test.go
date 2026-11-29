@@ -790,3 +790,113 @@ func TestFastPathForksABaseThatHasWhatTheNodeKnows(t *testing.T) {
 		return err == nil && got.State == pb.WorkspaceState_WORKSPACE_STATE_IDLE && got.BaseId == "hotbed-vm-seed"
 	})
 }
+
+// board 15057: when a stepped project takes the slow path (no warm base yet or
+// warm base lacks newer setup steps, so ensureProjectBase runs first),
+// CaptureBase=true (--capture-base or controller auto-capture) MUST still be
+// honored on the resulting workspace fork rather than silently creating an
+// ephemeral cell that can never capture.
+func TestCaptureBaseHonoredOnSlowPathAfterEnsureProjectBase(t *testing.T) {
+	ctx := t.Context()
+	api := newStrictVMCladefsClient()
+	fl := newFakeVMLauncher()
+	vmb, _ := newTestVMBackend(t, api, fl)
+
+	dir := t.TempDir()
+	eng, err := NewEngine(ctx, EngineConfig{
+		Dir:             dir,
+		NodeID:          "node-1",
+		Host:            "node-1",
+		Store:           &fake.Store{Root: filepath.Join(dir, "volumes")},
+		Units:           &fake.Units{},
+		System:          fake.NewSystem(),
+		VM:              vmb,
+		Runtime:         vmb.Runtime(),
+		AllowLocalRepos: true,
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	t.Cleanup(func() { eng.Close() })
+	go eng.Run(ctx)
+
+	baseKey := vmb.baseKeyFor(eng.cfg.BaseSpec)
+	vmb.imagesMu.Lock()
+	vmb.baseImages[baseKey] = cladefs.CellRef{Tenant: vmb.tenantID(), Cell: 99, Version: 1}
+	vmb.imagesMu.Unlock()
+
+	originURL := initTestOriginRepo(t)
+	proj := &pb.HostedProject{
+		Name:          "unkernel",
+		ScratchEpoch:  1,
+		SetupRevision: 3,
+		Repos:         []*pb.Repo{{Id: "unkernel", Url: originURL}},
+		Steps: []*pb.Step{
+			{Name: "apt-deps", Hash: "h-apt", Script: "true"},
+			{Name: "wasi-sdk", Hash: "h-wasi", Script: "true"},
+		},
+	}
+
+	// Seed a stale warm base lacking "wasi-sdk" so pickAutoCaptureBase returns
+	// nil and CreateWorkspace enters the !fastPath -> ensureProjectBase branch.
+	vmb.heldBases().hold("unkernel", &projectBase{
+		Ref:           cladefs.CellRef{Tenant: vmb.tenantID(), Cell: 150, Version: 1},
+		BaseID:        "unkernel-vm-cap-stale",
+		BaseKey:       baseKey,
+		ScratchEpoch:  1,
+		StepHashes:    map[string]string{"apt-deps": "h-apt"},
+		SetupRevision: proto.Int64(1),
+		AutoCaptured:  true,
+		CapturedAt:    1000,
+	}, false, true)
+
+	ws, err := eng.CreateWorkspace(ctx, &pb.CreateWorkspaceRequest{
+		Id:          "slowcap1",
+		SessionId:   "mild-lemur",
+		Agent:       "test",
+		Repo:        "unkernel",
+		SyncDir:     "/local/unkernel",
+		SyncHost:    "laptop",
+		Runtime:     "vm",
+		Project:     proj,
+		CaptureBase: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateWorkspace slow path: %v", err)
+	}
+	eventuallyTrue(t, "slow-path capture workspace ready", func() bool {
+		got, err := eng.Workspace(ws.Id)
+		return err == nil && got.State == pb.WorkspaceState_WORKSPACE_STATE_IDLE
+	})
+	gotWS, err := eng.Workspace(ws.Id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !gotWS.CaptureBase {
+		t.Fatalf("slow-path workspace CaptureBase = false, want true (baseId=%s)", gotWS.BaseId)
+	}
+
+	// Run a build command that exits 0, retire the VM, and verify the workspace
+	// is captured as the project's new warm base.
+	cmd, err := eng.Exec(ctx, &pb.RunCommandRequest{
+		WorkspaceId: ws.Id,
+		Args:        []string{"sh", "-c", "true"},
+		Kind:        "build",
+	})
+	if err != nil {
+		t.Fatalf("Exec: %v", err)
+	}
+	eventuallyTrue(t, "build command succeeded", func() bool {
+		c, ok := eng.Command(cmd.Id)
+		return ok && c.State == pb.CommandState_COMMAND_STATE_SUCCEEDED
+	})
+	eng.retireVMs(ctx)
+	eventuallyTrue(t, "slow-path workspace auto-captured", func() bool {
+		held, fresh := vmb.heldBases().get("unkernel")
+		return fresh && held != nil && held.AutoCaptured && held.BaseID == "unkernel-vm-cap-slowcap1"
+	})
+	held, _ := vmb.heldBases().get("unkernel")
+	if held.StepHashes["apt-deps"] != "h-apt" || held.StepHashes["wasi-sdk"] != "h-wasi" {
+		t.Fatalf("captured base missing step hashes: %+v", held.StepHashes)
+	}
+}
