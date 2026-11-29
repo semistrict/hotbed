@@ -406,12 +406,13 @@ held of its own (anonymous and swapped, not file cache), as a build needs again 
 did. A base build is guaranteed what the project's last base build on the node held, so work
 admitted beside it leaves it that room from its first step. Admitted commands run until they end,
 swapping to zstd zram or disk if they must; nothing is frozen or killed for memory pressure by the
-worker. The one exception is a command that keeps much memory for little work: one that reserves
-over a quarter of the work slice's budget (its reservation, as above: what makes other work queue;
-for a VM command that includes what its VM keeps from the host after its guest is done with it)
-while keeping less than a core busy for each 6 GiB of it, on average over the last five minutes, is
-stopped (cancelled) as the node's own intervention, its diagnostics taken first. A thrashing or hung
-command is caught too. Dev servers, interactive (`--tty`) commands, measurements, frozen (paused or
+worker. The one exception is a command idle on much memory: one that holds over a quarter of the
+work slice's budget of its own (anonymous and swapped now, not its reservation: a reservation says
+what it may need, not what it keeps from other work; for a VM command, its share of what its VM keeps
+from the host) while keeping under half a core busy, on average over the last five minutes, is
+stopped (cancelled) as the node's own intervention, its diagnostics taken first. Idle is judged on CPU
+alone, never weighed against memory: work keeps at least one core busy (a link, a single-threaded
+codegen unit, a serial test), while a hung, sleeping or swap-stalled command uses next to none. Dev servers, interactive (`--tty`) commands, measurements, frozen (paused or
 held) commands, base builds (bounded by their own time limit) and runs with `--keep-idle` are exempt.
 Beneath all that, the work slice itself is bounded (`MemoryHigh=`, `MemoryMax=`, and `MemorySwapMax=`
 on zram hosts at its start), leaving the host an eighth of its RAM (at least 1 GiB) for OS headroom,

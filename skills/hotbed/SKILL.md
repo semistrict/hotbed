@@ -281,12 +281,12 @@ A command that hangs (a deadlocked test) must not hold you, or the node, for hou
   a measurement (`--bench`) is never paused, so takes only `--hard-limit`.
 - A paused command gives back its guaranteed memory (`--mem-low`); resumed, it runs at once,
   swapping back in what it must.
-- **Little CPU for much memory**: a running command that reserves over a quarter of the node's
-  memory (its `--mem`, its estimate, or the most it has held, whichever is most: what makes other
-  work queue) while keeping less than a core busy for each 6 GiB of it, averaged over 5 minutes, is
-  stopped (cancelled), whatever its time limits, its diagnostics taken first (`hotbed diagnostics
-  CMD`); its reason says so. Dev servers (`--port`), interactive (`--tty`) commands and
-  measurements are exempt; `--keep-idle` keeps one that rightly holds much memory for little CPU.
+- **Idle on much memory**: a running command that holds over a quarter of the node's memory
+  (what it holds now, not its `--mem`) while keeping under half a core busy, averaged over 5
+  minutes, is stopped (cancelled), whatever its time limits, its diagnostics taken first (`hotbed
+  diagnostics CMD`); its reason says so. Steady single-threaded work (a link, a serial test) is
+  never idle. Dev servers (`--port`), interactive (`--tty`) commands, measurements and base builds
+  are exempt; `--keep-idle` keeps one that rightly holds much memory while idle.
 - An attached run waits only `--wait` (2m) before leaving its command running, detached, which
   drops its soft limit: a soft limit pauses a command only while you wait on it. A long build or
   test suite you expect to take 25 minutes: `--detach --mem 8G --expect 25m`, then

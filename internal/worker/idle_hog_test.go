@@ -41,31 +41,30 @@ func wantRunning(t *testing.T, e *Engine, id, when string) {
 	}
 }
 
-// wantStoppedAsWasteful waits for the background stop of command id and
-// fails t unless it ended cancelled, the node's intervention saying it kept
-// reserved of the node's 16 GiB for over at cores on average.
-func wantStoppedAsWasteful(t *testing.T, e *Engine, id, over, reserved, cores string) {
+// wantStoppedAsIdle waits for the background stop of command id and fails t
+// unless it ended cancelled, the node's intervention saying it held held of
+// the node's 16 GiB for over at cores on average.
+func wantStoppedAsIdle(t *testing.T, e *Engine, id, over, held, cores string) {
 	t.Helper()
 	e.idleStops.Wait()
-	want := fmt.Sprintf(`stopped by the node asahimbp: "for %s it kept %s of the 16.0 GiB this node has for work, over 25%%, while using %s CPU cores on average, under one core for each 6 GiB: stopped to free that memory for the work queued behind it (hotbed run --keep-idle keeps a command that rightly holds much memory for little CPU)". `+
-		"No diagnostics: this worker takes no diagnostics: process inspection is not configured on it.", over, reserved, cores)
+	want := fmt.Sprintf(`stopped by the node asahimbp: "for %s it held %s of the 16.0 GiB this node has for work, over 25%%, while using %s CPU cores on average, under 0.5: stopped as idle to free that memory for the work queued behind it (hotbed run --keep-idle keeps a command that rightly holds much memory while idle)". `+
+		"No diagnostics: this worker takes no diagnostics: process inspection is not configured on it.", over, held, cores)
 	if s, got := commandState(t, e, id); s != cancelled || got != want {
 		t.Fatalf("%s = (%v, %q), want (cancelled, %q)", id, s, got, want)
 	}
 }
 
-// A command reserving over a quarter of the node's memory for work while
-// keeping less than a core busy for each 6 GiB of it for five minutes is
-// stopped, its diagnostics taken first: it keeps other work queued for little.
-// One busy enough runs on.
-func TestACommandUsingLittleCPUForMuchMemoryIsStopped(t *testing.T) {
+// A command holding over a quarter of the node's memory for work while
+// keeping under half a core busy for five minutes is stopped, its
+// diagnostics taken first: it keeps other work queued for nothing. One busy
+// enough runs on.
+func TestACommandIdleOnMuchMemoryIsStopped(t *testing.T) {
 	for _, tc := range []struct {
 		cores float64
 		want  pb.CommandState
 	}{
-		// 12 GiB needs 2 cores.
-		{2.1, running},
-		{1.9, cancelled},
+		{0.6, running},
+		{0.4, cancelled},
 	} {
 		t.Run(fmt.Sprintf("%.1f cores on 12 GiB", tc.cores), func(t *testing.T) {
 			e, units, _, now := parkEngine(t)
@@ -84,58 +83,93 @@ func TestACommandUsingLittleCPUForMuchMemoryIsStopped(t *testing.T) {
 				wantRunning(t, e, "test-1", fmt.Sprintf("after 15m at %.1f cores on 12 GiB", tc.cores))
 				return
 			}
-			wantStoppedAsWasteful(t, e, "test-1", "5m0s", "12.0 GiB", "1.90")
+			wantStoppedAsIdle(t, e, "test-1", "5m0s", "12.0 GiB", "0.40")
 		})
 	}
 }
 
-// What counts is what it reserves, which is what makes other work queue,
-// not what it holds now: the most it has held (as a VM keeps from the host
-// what its guest is done with), or the memory it was guaranteed.
-func TestWhatACommandReservesCounts(t *testing.T) {
-	t.Run("the most it held", func(t *testing.T) {
+// Issue 37: steady single-threaded work is not idle, however much memory it
+// holds. A large crate's last codegen unit and its link, or a serial test,
+// keep about one core busy for minutes while holding most of the node; a rule
+// weighing CPU against memory (a core for each 6 GiB) stopped such builds
+// at 0.92 and 1.23 cores.
+func TestSteadySingleThreadedWorkIsNotIdle(t *testing.T) {
+	for _, tc := range []struct {
+		held  int64
+		cores float64
+	}{
+		{12 << 30, 0.92},
+		{12 << 30, 1},
+		{15 << 30, 0.7},
+		{8 << 30, 1.23},
+	} {
+		t.Run(fmt.Sprintf("%.2f cores on %s", tc.cores, gib(tc.held)), func(t *testing.T) {
+			e, units, _, now := parkEngine(t)
+			e.start(t, units, now, "link-1", "a", "build")
+			units.SetAnon("hotbed-link-1", tc.held)
+			stepFor(t, e, units, now, "hotbed-link-1", tc.cores, 30*time.Minute)
+			e.idleStops.Wait()
+			wantRunning(t, e, "link-1", fmt.Sprintf("after 30m at %.2f cores on %s", tc.cores, gib(tc.held)))
+		})
+	}
+}
+
+// Issue 37: what counts is the memory a command holds now, not what
+// admission reserves for it: the most it once held, its estimate or the
+// memory it was guaranteed. Stopping one that holds little frees little.
+func TestWhatACommandHoldsCounts(t *testing.T) {
+	t.Run("not the most it held", func(t *testing.T) {
 		e, units, _, now := parkEngine(t)
 		e.start(t, units, now, "tests-1", "a", "test")
 		units.SetAnon("hotbed-tests-1", 10<<30)
 		stepFor(t, e, units, now, "hotbed-tests-1", 4, 30*time.Second)
 		units.SetAnon("hotbed-tests-1", 512<<20)
-		stepFor(t, e, units, now, "hotbed-tests-1", 1, 4*time.Minute+30*time.Second)
-		wantRunning(t, e, "tests-1", "4m30s after it held 10 GiB")
-		stepFor(t, e, units, now, "hotbed-tests-1", 1, 30*time.Second)
-		wantStoppedAsWasteful(t, e, "tests-1", "5m0s", "10.0 GiB", "1.00")
+		stepFor(t, e, units, now, "hotbed-tests-1", 0, 15*time.Minute)
+		e.idleStops.Wait()
+		wantRunning(t, e, "tests-1", "idle 15m on 512 MiB after it held 10 GiB")
 	})
-	t.Run("its guarantee", func(t *testing.T) {
+	t.Run("not its guarantee", func(t *testing.T) {
 		e, units, _, now := parkEngine(t)
 		c := e.start(t, units, now, "lean-1", "a", "test")
 		e.mu.Lock()
-		c.cmd().Limits.MemoryLowBytes = 6 << 30
+		c.cmd().Limits.MemoryLowBytes = 12 << 30
 		e.mu.Unlock()
-		stepFor(t, e, units, now, "hotbed-lean-1", 0.5, 5*time.Minute)
-		wantRunning(t, e, "lean-1", "after 4m30s guaranteed 6 GiB at 0.5 cores")
-		stepFor(t, e, units, now, "hotbed-lean-1", 0.5, 30*time.Second)
-		wantStoppedAsWasteful(t, e, "lean-1", "5m0s", "6.0 GiB", "0.50")
+		units.SetAnon("hotbed-lean-1", 1<<30)
+		stepFor(t, e, units, now, "hotbed-lean-1", 0, 15*time.Minute)
+		e.idleStops.Wait()
+		wantRunning(t, e, "lean-1", "idle 15m on 1 GiB, guaranteed 12 GiB")
+	})
+	t.Run("what it holds", func(t *testing.T) {
+		e, units, _, now := parkEngine(t)
+		e.start(t, units, now, "hung-1", "a", "test")
+		units.SetAnon("hotbed-hung-1", 6<<30)
+		stepFor(t, e, units, now, "hotbed-hung-1", 0, 5*time.Minute)
+		wantRunning(t, e, "hung-1", "after 4m30s idle on 6 GiB")
+		stepFor(t, e, units, now, "hotbed-hung-1", 0, 30*time.Second)
+		wantStoppedAsIdle(t, e, "hung-1", "5m0s", "6.0 GiB", "0.00")
 	})
 }
 
 // Its average is taken over the last five minutes: once one that computed
-// slows down, it is stopped as soon as that average falls below the line.
+// stops, it is stopped as soon as that average falls below half a core.
 func TestACommandThatStopsComputingIsStoppedOnceItsAverageFalls(t *testing.T) {
 	e, units, _, now := parkEngine(t)
-	e.start(t, units, now, "link-1", "a", "build")
-	units.SetAnon("hotbed-link-1", 12<<30)
+	e.start(t, units, now, "hang-1", "a", "build")
+	units.SetAnon("hotbed-hang-1", 12<<30)
 
-	stepFor(t, e, units, now, "hotbed-link-1", 2.5, 10*time.Minute)
-	wantRunning(t, e, "link-1", "after 10m at 2.5 cores on 12 GiB")
-	// Its marks are a minute apart, from 30s after it started: 1m after it
-	// stops computing, the window from 5m30s still averages 11.25 core-minutes
-	// over 5.5 minutes (2.05 cores); 30s later, from 6m30s, 8.75 over 5 (1.75).
-	stepFor(t, e, units, now, "hotbed-link-1", 0, time.Minute)
-	wantRunning(t, e, "link-1", "1m after it stopped computing")
-	stepFor(t, e, units, now, "hotbed-link-1", 0, 30*time.Second)
-	wantStoppedAsWasteful(t, e, "link-1", "5m0s", "12.0 GiB", "1.75")
+	stepFor(t, e, units, now, "hotbed-hang-1", 2.5, 10*time.Minute)
+	wantRunning(t, e, "hang-1", "after 10m at 2.5 cores on 12 GiB")
+	// Its marks are a minute apart, from 30s after it started, and it stops
+	// computing at 10m: 4m on, the window from 8m30s averages 3.75
+	// core-minutes over 5.5 minutes (0.68 cores); 30s later, from 9m30s, 1.25
+	// over 5 (0.25).
+	stepFor(t, e, units, now, "hotbed-hang-1", 0, 4*time.Minute)
+	wantRunning(t, e, "hang-1", "4m after it stopped computing")
+	stepFor(t, e, units, now, "hotbed-hang-1", 0, 30*time.Second)
+	wantStoppedAsIdle(t, e, "hang-1", "5m0s", "12.0 GiB", "0.25")
 }
 
-// Reserving a quarter of the node or less does not count; nor does sitting
+// Holding a quarter of the node or less does not count; nor does sitting
 // idle frozen, as a dev server, an interactive command or a measurement,
 // which may rightly wait on what they hold, as a base's freshen, the node's
 // own work (issue 49), or when its run asked to be kept.
@@ -179,12 +213,11 @@ func TestUsingLittleCPUIgnoresAFrozenUnit(t *testing.T) {
 	at := now.Add(30 * time.Second)
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	c.rec.PeakHeldBytes = 6 << 30
-	e.watchIdle(c, unit.State{Loaded: true, Running: true}, at)
+	e.watchIdle(c, unit.State{Loaded: true, Running: true}, 6<<30, at)
 	if len(c.idle.marks) != 1 {
-		t.Fatalf("marks of a running unit reserving 6 GiB = %d, want 1", len(c.idle.marks))
+		t.Fatalf("marks of a running unit holding 6 GiB = %d, want 1", len(c.idle.marks))
 	}
-	e.watchIdle(c, unit.State{Loaded: true, Running: true, Frozen: true}, at.Add(30*time.Second))
+	e.watchIdle(c, unit.State{Loaded: true, Running: true, Frozen: true}, 6<<30, at.Add(30*time.Second))
 	if len(c.idle.marks) != 0 {
 		t.Fatalf("marks once its unit is frozen = %d, want 0", len(c.idle.marks))
 	}
@@ -196,19 +229,19 @@ func TestIdleWatchStartsOverWhenCPUTimeGoesBack(t *testing.T) {
 	var w idleWatch
 	t0 := time.Unix(1795400000, 0)
 	mark := func(d time.Duration, cpu time.Duration) cpuMark {
-		return cpuMark{at: t0.Add(d), nanos: uint64(cpu), reserved: 6 << 30}
+		return cpuMark{at: t0.Add(d), nanos: uint64(cpu), held: 6 << 30}
 	}
 	w.see(true, mark(0, 100*time.Second))
 	w.see(true, mark(4*time.Minute, 100*time.Second))
 	w.see(true, mark(5*time.Minute, 0))
-	if _, _, _, ok := w.wasteful(); ok {
-		t.Fatal("wasteful right after its CPU time went back")
+	if _, _, _, ok := w.idle(); ok {
+		t.Fatal("idle right after its CPU time went back")
 	}
 	if len(w.marks) != 1 || !w.marks[0].at.Equal(t0.Add(5*time.Minute)) {
 		t.Fatalf("marks after its CPU time went back = %v, want one at 5m", w.marks)
 	}
 	w.see(true, mark(10*time.Minute, 0))
-	if over, cores, reserved, ok := w.wasteful(); !ok || over != 5*time.Minute || cores != 0 || reserved != 6<<30 {
-		t.Fatalf("5m after = (%s, %.2f, %s, %v), want (5m0s, 0.00, 6.0 GiB, true)", over, cores, gib(reserved), ok)
+	if over, cores, held, ok := w.idle(); !ok || over != 5*time.Minute || cores != 0 || held != 6<<30 {
+		t.Fatalf("5m after = (%s, %.2f, %s, %v), want (5m0s, 0.00, 6.0 GiB, true)", over, cores, gib(held), ok)
 	}
 }

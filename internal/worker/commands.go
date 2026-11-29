@@ -479,7 +479,7 @@ const minCPUSampleWindow = 100 * time.Millisecond
 
 // step moves every command along: reads running units, admits queued
 // commands, holds them to their time limits, stops those that keep much of
-// the node's memory for little CPU, stops orphaned attached commands.
+// the node's memory while idle, stops orphaned attached commands.
 func (e *Engine) step(ctx context.Context) {
 	e.mu.Lock()
 	var active []*command
@@ -850,7 +850,11 @@ func (e *Engine) observe(ctx context.Context, c *command, st unit.State, sampled
 	e.checkIsolation(c, st.Exited)
 	c.deactivating = st.Loaded && !st.Exited && !st.Running
 	if !st.Exited {
-		e.watchIdle(c, st, sampledAt)
+		var held int64
+		if hasMem {
+			held = mem.Held()
+		}
+		e.watchIdle(c, st, held, sampledAt)
 		return
 	}
 	// removeUnit has removed the unit and read the rest of its output.

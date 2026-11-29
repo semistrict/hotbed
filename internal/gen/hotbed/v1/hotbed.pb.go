@@ -9046,10 +9046,10 @@ type CommandLimits struct {
 	// an integer from -100 to 100. Higher is admitted first; nothing running
 	// is preempted for it.
 	Priority int32 `protobuf:"varint,6,opt,name=priority,proto3" json:"priority,omitempty"`
-	// Keep it running while it reserves over a quarter of the node's memory
-	// for work and keeps less than a core busy for each 6 GiB of it, which
-	// otherwise stops it after five minutes: for a command that rightly holds
-	// much memory for little CPU.
+	// Keep it running while it holds over a quarter of the node's memory for
+	// work and keeps under half a core busy, which otherwise stops it as idle
+	// after five minutes: for a command that rightly holds much memory while
+	// idle.
 	KeepIdle      bool `protobuf:"varint,7,opt,name=keep_idle,json=keepIdle,proto3" json:"keep_idle,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

@@ -437,7 +437,7 @@ Schedule a command, or replace the scheduled command of that name. Each run gets
 | `--soft-limit` |  | How long it runs before it is paused unless it has ended, such as 10m, counted from its start and again from each time an agent starts waiting on it (FollowLog with wait); 0 for no soft limit. |
 | `--hard-limit` |  | How long after its start it is stopped, paused or not, such as 2h; 0 for none. |
 | `--priority` |  | Scheduling priority: low (-10), normal (0), high (10), urgent (20), or an integer from -100 to 100. Higher is admitted first; nothing running is preempted for it. |
-| `--keep-idle` |  | Keep it running while it reserves over a quarter of the node's memory for work and keeps less than a core busy for each 6 GiB of it, which otherwise stops it after five minutes: for a command that rightly holds much memory for little CPU. |
+| `--keep-idle` |  | Keep it running while it holds over a quarter of the node's memory for work and keeps under half a core busy, which otherwise stops it as idle after five minutes: for a command that rightly holds much memory while idle. |
 | `--bench` |  | Run it as a measurement: alone among measurements on the node, once running work leaves it room, on CPUs no other command uses, isolated for its whole run, never swapped or parked. |
 | `--vm-cpus` |  | vCPUs its VM's guest sees; 0 for the node's default. It sizes the VM only: admission goes by what commands are measured to use. vm runtime only. |
 | `--vm-mem` |  | Memory its VM's guest sees, such as 16G; 0 for the node's default. It sizes the VM only, as vm_cpus does. vm runtime only. |
