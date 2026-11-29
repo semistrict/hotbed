@@ -24,7 +24,6 @@ export interface BootstrapSpec {
 	/** The join token (hbj_...) it joins with and reports with. */
 	joinToken: string;
 	hostname: string;
-	hotbed: BootArtifact;
 	cladefsd: BootArtifact;
 	firecracker: BootArtifact;
 }
@@ -58,7 +57,6 @@ d() { printf %s "$1" | base64 -d; }
 CTRL=$(d '${b64(s.controller)}')
 TOKEN=$(d '${b64(s.joinToken)}')
 HOST=$(d '${b64(s.hostname)}')
-${artifactVars("HOTBED", s.hotbed)}
 ${artifactVars("CLADEFSD", s.cladefsd)}
 ${artifactVars("FIRECRACKER", s.firecracker)}
 CMD_USER=${CLOUD_COMMAND_USER}
@@ -78,17 +76,18 @@ step() { STEP=$1; echo "== $(date -Is) $1"; report "$1" || true; }
 trap 'rc=$?; report "$STEP" "exit $rc: $(tail -n 12 /var/log/hotbed-bootstrap.log | tr -d "\\r")" || true' ERR
 
 # fetch URL PATH SHA256 DEST: from URL, else from the controller's PATH.
+# Each failure returns, so a caller may retry it (set -e does not reach
+# into a function called from a condition).
 fetch() {
   local tmp
-  tmp=$(mktemp "$4.XXXXXX")
+  tmp=$(mktemp "$4.XXXXXX") || return 1
   if [[ -n $1 ]]; then
-    curl -fsSL --retry 5 -o "$tmp" "$1"
+    curl -fsSL --retry 5 -o "$tmp" "$1" || { rm -f "$tmp"; return 1; }
   else
-    curl -fsSL --retry 5 -H "Authorization: Bearer $TOKEN" -o "$tmp" "$CTRL$2"
+    curl -fsSL --retry 5 -H "Authorization: Bearer $TOKEN" -o "$tmp" "$CTRL$2" || { rm -f "$tmp"; return 1; }
   fi
-  echo "$3  $tmp" | sha256sum -c --quiet -
-  chmod 0755 "$tmp"
-  mv -f "$tmp" "$4"
+  echo "$3  $tmp" | sha256sum -c --quiet - || { rm -f "$tmp"; return 1; }
+  chmod 0755 "$tmp" && mv -f "$tmp" "$4"
 }
 
 step "installing packages"
@@ -258,7 +257,17 @@ EOF
 systemctl daemon-reload
 
 step "installing hotbed"
-fetch "$HOTBED_URL" "$HOTBED_PATH" "$HOTBED_SHA" /usr/local/bin/hotbed
+# The controller hands out only the build it runs, which may have moved on
+# since this server was ordered: ask it which now, and again if it moves
+# before the download ends.
+for try in 1 2 3; do
+  mapfile -t build < <(curl -fsS -m 30 --retry 5 --retry-all-errors -X POST "$CTRL/hotbed.v1.ClusterService/GetBuild" \\
+    -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' --data-binary '{"os":"linux","arch":"amd64"}' |
+    python3 -Ic 'import json, sys; b = json.load(sys.stdin); print(b.get("downloadUrl", "")); print(b["path"]); print(b["sha256"])')
+  [[ \${#build[@]} -eq 3 ]] && fetch "\${build[0]}" "\${build[1]}" "\${build[2]}" /usr/local/bin/hotbed && break
+  echo "the controller's build moved, or its download failed; asking again"
+  [[ $try -lt 3 ]] || false
+done
 
 step "joining"
 # The controller sets this node's VM config to these cells before the worker

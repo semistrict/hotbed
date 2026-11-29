@@ -387,8 +387,8 @@ func TestCloudNodeLifecycle(t *testing.T) {
 	if got := bootScriptValue(t, script, "HOST"); got != host {
 		t.Errorf("the first-boot script's HOST is %q, want %q", got, host)
 	}
-	if got := bootScriptValue(t, script, "HOTBED_PATH"); got != "/builds/7/hotbed-linux-amd64" {
-		t.Errorf("the first-boot script installs hotbed from %q, want the controller's build 7", got)
+	if !strings.Contains(script, "/hotbed.v1.ClusterService/GetBuild") {
+		t.Error("the first-boot script does not ask the controller for the build it runs")
 	}
 	if got := bootScriptValue(t, script, "CLADEFSD_URL"); got != "https://releases.example/cladefsd-linux-amd64" {
 		t.Errorf("the first-boot script installs cladefsd from %q", got)
@@ -429,6 +429,17 @@ func TestCloudNodeLifecycle(t *testing.T) {
 	c.ok(&cfg, "config", "show", host)
 	if vm := cfg.GetEffective().GetVm(); !vm.GetEnabled() || vm.GetCellRoot() != "/var/lib/cladefsd/cells/hotbed:/mnt/cladefs0/cladefsd/cells/hotbed" || vm.GetCladefsControlSock() != "/run/cladefsd/control.sock" {
 		t.Fatalf("the cloud node's effective VM config is %+v, want its boot's cell root and cladefsd", vm)
+	}
+
+	// It installs the build the controller runs as it boots (not as it was
+	// ordered: the controller hands out only its current build), asked for
+	// with its join token.
+	asBoot, _, err := api.Controller(strings.TrimPrefix(c.ctrlSrv.URL, "http://"), http.DefaultClient, api.AuthInterceptor(boot.token, "wfirstboot", host))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, err := asBoot.GetBuild(t.Context(), &pb.GetBuildRequest{Os: "linux", Arch: "amd64"}); err != nil || b.Path != "/builds/7/hotbed-linux-amd64" {
+		t.Fatalf("GetBuild with the first boot's join token = %+v, %v; want build 7's path", b, err)
 	}
 
 	taken, err := boot.takeSecrets()

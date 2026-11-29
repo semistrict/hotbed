@@ -124,9 +124,13 @@ export type ApiTokenCheckResult =
 			error: { code: string; message: string; suggestion?: string; retryable?: boolean };
 	  };
 
-/** The calls a join token (hbj_...) may make: joining, and a cloud node's first boot reporting. */
+/**
+ * The calls a join token (hbj_...) may make: joining, and a cloud node's
+ * first boot asking for the build it installs, its secrets, and reporting.
+ */
 const JOIN_TOKEN_PATHS = new Set([
 	"/hotbed.v1.ClusterService/Join",
+	"/hotbed.v1.ClusterService/GetBuild",
 	"/hotbed.v1.CloudService/ReportCloudBoot",
 	"/hotbed.v1.CloudService/TakeCloudBootSecrets",
 ]);

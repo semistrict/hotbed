@@ -554,7 +554,6 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 				controller: origin,
 				joinToken,
 				hostname,
-				hotbed: { url: build.downloadUrl, path: build.path, sha256: build.sha256 },
 				cladefsd,
 				firecracker,
 			});
