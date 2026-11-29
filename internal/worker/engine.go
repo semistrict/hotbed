@@ -249,6 +249,10 @@ type Engine struct {
 	mu              sync.Mutex
 	upgradeMu       sync.Mutex
 	systemUpgrading bool
+	// systemUpgradeRuns counts UpgradeSystem calls under way, from staging to
+	// cladefsd back: a worker restart in one leaves the node half upgraded
+	// (restartHold).
+	systemUpgradeRuns int
 	// cladefsStore is what the node's cladefs daemon runs with
 	// (readCladefsStore), as heartbeats report it; nil with no daemon.
 	cladefsStore *pb.CladefsStore

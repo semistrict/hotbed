@@ -70,6 +70,14 @@ func (e *Engine) UpgradeSystem(ctx context.Context, req *pb.WorkerUpgradeSystemR
 		return nil, api.Errorf(api.CodePlatformNotSupported, "this worker's VMs and cells are machined's, which hotbed's daemon upgrades with machined itself: there is no cladefsd or Firecracker to upgrade")
 	}
 
+	e.mu.Lock()
+	e.systemUpgradeRuns++
+	e.mu.Unlock()
+	defer func() {
+		e.mu.Lock()
+		e.systemUpgradeRuns--
+		e.mu.Unlock()
+	}()
 	e.upgradeMu.Lock()
 	defer e.upgradeMu.Unlock()
 

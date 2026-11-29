@@ -20,7 +20,10 @@ import (
 // interactive shells, a command being started, base builds still preparing
 // and those of other runtimes (cladefs FUSE, local bases), background
 // freshens not yet building such a VM build, workspaces forking or syncing,
-// captures.
+// captures, and a system upgrade (hotbed system upgrade), which a restart
+// once cut off after it installed cladefsd and Firecracker and before it
+// restarted cladefsd: ubu1 was left running a cladefsd of wire version 19 that
+// refused every new VM's Firecracker of 21.
 // Restarts once cut work short after a minute's wait, and a cold base's
 // freshen (7-40 minutes) never finished while main shipped a build every few
 // minutes; then waited for the node to be idle, which a busy node never
@@ -38,6 +41,7 @@ type restartHold struct {
 	shells   int // interactive shells
 	captures int // workspaces being captured as a project's base
 	syncs    int // workspaces checking out a sync, which a restart leaves unknown
+	system   int // system upgrades under way
 }
 
 func (h restartHold) none() bool {
@@ -46,7 +50,7 @@ func (h restartHold) none() bool {
 
 func (h restartHold) attrs() []any {
 	return []any{"bases", h.bases, "freshens", h.freshens, "forks", h.forks, "commands", h.commands, "shells", h.shells,
-		"captures", h.captures, "syncs", h.syncs}
+		"captures", h.captures, "syncs", h.syncs, "system", h.system}
 }
 
 // restartHold is the work a restart would cut short now.
@@ -60,6 +64,7 @@ func (e *Engine) restartHold() restartHold {
 		}
 	}
 	h.shells = len(e.shells)
+	h.system = e.systemUpgradeRuns
 	outliving := map[string]bool{} // projects with a base build that outlives the worker
 	for _, b := range e.bases {
 		if b.State != building && !e.finalizingBases[b.Id] {

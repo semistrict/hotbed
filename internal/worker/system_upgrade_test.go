@@ -362,3 +362,59 @@ func TestBackendStoreRemainsNonNilAcrossStopAllForUpgrade(t *testing.T) {
 		t.Fatalf("CladefsFUSEBackend.currentStore() after StopAllForUpgrade = %v, want non-nil %p", got, st)
 	}
 }
+
+// A system upgrade holds the worker's own restart from start to end: one
+// that restarted between installing cladefsd and Firecracker and restarting
+// cladefsd left ubu1 running a cladefsd of wire version 19 that refused
+// every new VM's Firecracker of 21.
+func TestASystemUpgradeHoldsTheWorkersRestart(t *testing.T) {
+	dir := t.TempDir()
+	store := &fake.Store{Root: filepath.Join(dir, "volumes")}
+	payload := []byte("cladefsd-v2")
+	binPath := filepath.Join(dir, "cladefsd")
+	if err := os.WriteFile(binPath, []byte("cladefsd-v1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srv := newTestUpgradeServer(t, map[string][]byte{"/cladefsd": payload})
+	inRestart := make(chan struct{})
+	release := make(chan struct{})
+	eng, err := NewEngine(t.Context(), EngineConfig{
+		Dir: dir, NodeID: "n1", Host: "ubu1",
+		Store: store, BaseImage: fake.BaseImage(store), Units: &fake.Units{}, System: fake.NewSystem(),
+		Artifacts: &ArtifactStore{WorkerDir: dir, DownloadClient: srv.Client()},
+		SystemUpgradeOps: &SystemUpgradeOps{
+			RestartService: func(ctx context.Context, service string) error {
+				close(inRestart)
+				<-release
+				return nil
+			},
+			Reconnect: func(ctx context.Context) (uint64, error) { return 7, nil },
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { eng.Close() })
+	if h := eng.restartHold(); !h.none() {
+		t.Fatalf("restart hold before the upgrade = %+v, want none", h)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := eng.UpgradeSystem(t.Context(), &pb.WorkerUpgradeSystemRequest{
+			Cladefsd:    &pb.ManagedArtifact{Url: srv.URL + "/cladefsd", Sha256: sha256HexBytes(payload), Version: "v2"},
+			CladefsdBin: binPath,
+		})
+		done <- err
+	}()
+	<-inRestart // binaries installed, cladefsd restarting
+	if h := eng.restartHold(); h.system != 1 {
+		t.Fatalf("restart hold during a system upgrade = %+v, want it held", h)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if h := eng.restartHold(); !h.none() {
+		t.Fatalf("restart hold after the upgrade = %+v, want none", h)
+	}
+}
