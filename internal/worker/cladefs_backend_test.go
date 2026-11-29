@@ -233,9 +233,12 @@ func TestPrepareCladefsCellRetriesOnResourceExhausted(t *testing.T) {
 // for it waits on a base the node lists, under the ID its command then has,
 // and says which part of the preparation runs (issue 47: a new node spent
 // 15 minutes provisioning its base image while its workspace said it waited
-// for a freshen no freshen ls listed). A preparation that fails fails the
-// base, saying why.
+// for a freshen no freshen ls listed). Its fork waits out a cladefsd that
+// restarts (issue 56); a preparation that fails fails the base, saying why.
 func TestProjectBaseIsTheNodesWhileItPrepares(t *testing.T) {
+	origBackoff, origWait := cladefsMemoryWaitBackoff, cladefsdRestartWait
+	cladefsMemoryWaitBackoff, cladefsdRestartWait = 5*time.Millisecond, 200*time.Millisecond
+	t.Cleanup(func() { cladefsMemoryWaitBackoff, cladefsdRestartWait = origBackoff, origWait })
 	for _, kind := range []string{runtime.KindVM, runtime.KindCladefs} {
 		t.Run(kind, func(t *testing.T) {
 			eng, _, _, now := newLifecycleTestEngine(t)
@@ -274,18 +277,27 @@ func TestProjectBaseIsTheNodesWhileItPrepares(t *testing.T) {
 				}
 				return succeedingFreshen(ctx, s)
 			}
+			// cladefsd restarts as the build forks: its first two forks find
+			// it away; the third, the next cladefsd.
+			away := 0
+			api.forkErr = func(*cladefsdv1.ForkCellRequest) error {
+				if away++; away <= 2 {
+					return status.Error(codes.Unavailable, `connection error: desc = "transport: Error while dialing: dial unix /run/cladefsd/control.sock: connect: no such file or directory"`)
+				}
+				return nil
+			}
 			if _, err := core.ensureProjectBase(t.Context(), proj, map[string]string{"app": "abc123"}, nil, spec, nil, nil, onTarget, runFreshen, opts); err != nil {
 				t.Fatalf("ensureProjectBase: %v", err)
 			}
-			if !queued {
-				t.Fatal("its freshen never queued")
+			if !queued || away != 3 {
+				t.Fatalf("freshen queued %v after %d forks, want queued after 3", queued, away)
 			}
 
 			// The next build's preparation fails, on the base built before and
 			// then from the base image: its base fails, saying why.
 			api.forkErr = func(*cladefsdv1.ForkCellRequest) error { return status.Error(codes.Unavailable, "cladefsd is gone") }
 			res, err := core.ensureProjectBase(t.Context(), proj, map[string]string{"app": "def456"}, nil, spec, nil, nil, onTarget, runFreshen, opts)
-			if err == nil || !strings.Contains(err.Error(), "cladefsd is gone") {
+			if err == nil || !strings.Contains(err.Error(), "cladefsd did not answer for ") || !strings.Contains(err.Error(), "cladefsd is gone") {
 				t.Fatalf("after a failed preparation: %+v, %v; want its fork's error", res, err)
 			}
 			eng.mu.Lock()

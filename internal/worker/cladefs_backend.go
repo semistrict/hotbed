@@ -721,7 +721,14 @@ func (c *cladefsCore) buildProjectBase(
 	}
 
 	forkStart := start("forking " + fromLabel)
-	fork, err := c.currentStore().ForkVersion(ctx, from, false)
+	var fork cladefs.CellRef
+	err := retryCladefsd(ctx, time.Now, func() (err error) {
+		fork, err = c.currentStore().ForkVersion(ctx, from, false)
+		return err
+	}, func(reason string, err error) {
+		prep.phase(reason)
+		slog.Info("base build waits for cladefsd", "base", baseID, "why", reason, "err", err)
+	})
 	if err != nil {
 		if prevBase == nil {
 			return failPrep(time.Since(prepStart), fmt.Errorf("fork %s project base %s: %w", c.label, baseID, err))
@@ -874,13 +881,70 @@ var (
 	cladefsMemoryWaitMaxWait = maxQueueWait
 )
 
-// cladefsdRestartWait bounds how long workspace preparation waits for a
-// cladefsd that does not answer (board 14866): one restarting drains for up
-// to cladefsd.service's TimeoutStopSec (90s), refusing new calls, and the
-// next recovers its cells before it serves its socket (cladefsdStartWait).
-// One that stays away past it is not restarting, and the workspace fails,
-// saying so.
+// cladefsdRestartWait bounds how long a fork waits for a cladefsd that
+// does not answer (board 14866, issue 56): one restarting drains for up to
+// cladefsd.service's TimeoutStopSec (90s), refusing new calls, and the next
+// recovers its cells before it serves its socket (cladefsdStartWait). One
+// that stays away past it is not restarting, and the fork fails, saying so.
 var cladefsdRestartWait = 90*time.Second + cladefsdStartWait
+
+// cladefsdWait is why a call to cladefsd that failed with err waits to be
+// made again, and for how long at most; ok false when it does not.
+func cladefsdWait(err error) (reason string, maxWait time.Duration, ok bool) {
+	switch {
+	case cladefs.IsResourceExhausted(err):
+		maxWait := cladefsMemoryWaitMaxWait
+		if maxWait <= 0 {
+			maxWait = maxQueueWait
+		}
+		return "waiting for cladefsd host memory headroom (daemon memory full)", maxWait, true
+	case cladefs.IsUnavailable(err):
+		// A daemon that refused the call as it drained, or whose socket is
+		// gone, never ran it. One that went away mid-fork may have made the
+		// cell: an ephemeral one, local, ReconcileOrphans reaps.
+		return "waiting for cladefsd to answer again (it restarts, or is down)", cladefsdRestartWait, true
+	}
+	return "", 0, false
+}
+
+// retryCladefsd calls op, again with backoff while it fails as cladefsdWait
+// says it waits, telling waiting why before each wait, until op succeeds,
+// fails otherwise, ctx ends, or the wait's bound passes.
+func retryCladefsd(ctx context.Context, now func() time.Time, op func() error, waiting func(reason string, err error)) error {
+	var waitStarted time.Time
+	delay := cladefsMemoryWaitBackoff
+	if delay <= 0 {
+		delay = time.Second
+	}
+	for {
+		err := op()
+		if err == nil {
+			return nil
+		}
+		reason, maxWait, ok := cladefsdWait(err)
+		if !ok || ctx.Err() != nil {
+			return err
+		}
+		if waitStarted.IsZero() {
+			waitStarted = now()
+		}
+		if waited := now().Sub(waitStarted); waited >= maxWait {
+			if cladefs.IsUnavailable(err) {
+				return &cladefsdDownError{waited: waited.Round(time.Second), err: err}
+			}
+			return err
+		}
+		waiting(reason, err)
+		t := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return ctx.Err()
+		case <-t.C:
+		}
+		delay = min(delay*2, 5*time.Second)
+	}
+}
 
 // prepareCladefsCell calls b.PrepareWorkspace, retrying with backoff while
 // cladefsd reports ResourceExhausted (host memory full) or does not answer
@@ -895,63 +959,27 @@ func (e *Engine) prepareCladefsCell(
 	fencingToken uint64,
 	captureBase bool,
 ) (*pb.CladefsCell, error) {
-	waitStarted := time.Time{}
-	delay := cladefsMemoryWaitBackoff
-	if delay <= 0 {
-		delay = time.Second
-	}
-	for {
-		cell, err := b.PrepareWorkspace(ctx, wsID, fromRef, fencingToken, captureBase)
-		var waitReason string
-		var maxWait time.Duration
-		switch {
-		case err == nil:
-			return cell, nil
-		case cladefs.IsResourceExhausted(err):
-			waitReason, maxWait = "waiting for cladefsd host memory headroom (daemon memory full)", cladefsMemoryWaitMaxWait
-			if maxWait <= 0 {
-				maxWait = maxQueueWait
-			}
-		case cladefs.IsUnavailable(err):
-			// A daemon that refused the fork as it drained, or whose socket is
-			// gone, never ran it. One that went away mid-fork may have made the
-			// cell: an ephemeral one, local, ReconcileOrphans reaps.
-			waitReason, maxWait = "waiting for cladefsd to answer again (it restarts, or is down)", cladefsdRestartWait
-		default:
-			return nil, err
-		}
-		if waitStarted.IsZero() {
-			waitStarted = e.now()
-		}
-		if ctx.Err() != nil {
-			return nil, err
-		}
-		if waited := e.now().Sub(waitStarted); waited >= maxWait {
-			if cladefs.IsUnavailable(err) {
-				return nil, &cladefsdDownError{waited: waited.Round(time.Second), err: err}
-			}
-			return nil, err
-		}
+	var cell *pb.CladefsCell
+	err := retryCladefsd(ctx, e.now, func() (err error) {
+		cell, err = b.PrepareWorkspace(ctx, wsID, fromRef, fencingToken, captureBase)
+		return err
+	}, func(reason string, err error) {
 		e.mu.Lock()
-		if w.ws().State == preparing && !w.releasing && w.ws().Reason != waitReason {
-			w.ws().Reason = waitReason
-			e.saveWorkspace(w, change{what: "waiting", detail: waitReason})
+		if w.ws().State == preparing && !w.releasing && w.ws().Reason != reason {
+			w.ws().Reason = reason
+			e.saveWorkspace(w, change{what: "waiting", detail: reason})
 		}
 		e.mu.Unlock()
-		slog.Info("preparing workspace waits for cladefsd", "workspace", wsID, "why", waitReason, "retryIn", delay, "err", err)
-		t := time.NewTimer(delay)
-		select {
-		case <-ctx.Done():
-			t.Stop()
-			return nil, ctx.Err()
-		case <-t.C:
-		}
-		delay = min(delay*2, 5*time.Second)
+		slog.Info("preparing workspace waits for cladefsd", "workspace", wsID, "why", reason, "err", err)
+	})
+	if err != nil {
+		return nil, err
 	}
+	return cell, nil
 }
 
-// cladefsdDownError is a workspace's preparation giving up on a cladefsd
-// that did not answer for cladefsdRestartWait.
+// cladefsdDownError is a fork giving up on a cladefsd that did not answer
+// for cladefsdRestartWait.
 type cladefsdDownError struct {
 	waited time.Duration
 	err    error
