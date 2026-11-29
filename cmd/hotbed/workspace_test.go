@@ -282,6 +282,12 @@ func TestWorkspaceDownload(t *testing.T) {
 	if target, err := os.Readlink(filepath.Join(dst, "out/link")); err != nil || target != "sub/notes.txt" {
 		t.Errorf("out/link -> %q, %v; want -> sub/notes.txt", target, err)
 	}
+	// Its plain text reads the size as a person does (a large count once
+	// printed as 3.479085e+06).
+	again := t.TempDir()
+	if code, out, errOut := c.hotbed("workspace", "download", "-s", S, "-o", again, "app/out", "app/made.txt"); code != 0 || out != "4 files (3.3 MiB), 2 directories, 1 symlinks into "+again+"\n" {
+		t.Errorf("workspace download: exit %d, stdout %q, stderr %q", code, out, errOut)
+	}
 
 	// The same by the workspace's ID, by an absolute path, into a directory
 	// made for it, relative to where it is run.

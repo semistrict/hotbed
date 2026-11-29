@@ -54,7 +54,7 @@ var defaultFormatSpecs = map[string]formatSpec{
 	"skills restore":     {&pb.Skill{}, "#{{.id}}  {{state .state}}  rev={{.revision}}  [{{if .project}}{{.project}}{{else}}global{{end}}] {{.name}}"},
 	"skills rm":          {&pb.Skill{}, "#{{.id}}  removed  [{{if .project}}{{.project}}{{else}}global{{end}}] {{.name}}"},
 	"skills move":        {&pb.Skill{}, "#{{.id}}  rank={{.rank}}  rev={{.revision}}"},
-	"workspace download": {downloadResult{}, "{{.files}} files ({{.bytes}} bytes), {{.dirs}} directories, {{.symlinks}} symlinks into {{.dir}}{{range .skipped}}\nskipped special file {{.}}{{end}}"},
+	"workspace download": {downloadResult{}, "{{.files}} files ({{bytes .bytes}}), {{.dirs}} directories, {{.symlinks}} symlinks into {{.dir}}{{range .skipped}}\nskipped special file {{.}}{{end}}"},
 	"daemon status":      {daemon.ServiceStatus{Live: &daemon.Snapshot{}}, "installed={{.installed}}  running={{.running}}{{if .unitPath}}\nunit:  {{.unitPath}}{{end}}{{if .logPath}}\nlog:   {{.logPath}}{{end}}{{with .live}}\ncontroller: {{or .controller \"-\"}}{{with .t3Bridge}}\nt3-bridge:  {{.state}}{{if .trackedQuestions}} ({{.trackedQuestions}} tracked){{end}}{{if .pendingQuestions}} ({{.pendingQuestions}} pending){{end}}{{end}}{{with .worker}}\nworker:     {{if .configured}}{{.state}}{{if .detail}} ({{.detail}}){{end}}{{else}}unconfigured{{end}}{{end}}{{end}}"},
 	"daemon install":     {daemon.ServiceStatus{}, "installed={{.installed}}  running={{.running}}{{if .unitPath}}\nunit:  {{.unitPath}}{{end}}{{if .logPath}}\nlog:   {{.logPath}}{{end}}"},
 	"daemon uninstall":   {daemon.ServiceStatus{}, "installed={{.installed}}  running={{.running}}{{if .unitPath}}\nunit:  {{.unitPath}}{{end}}"},

@@ -18,3 +18,22 @@ func TestSignalFormat(t *testing.T) {
 		}
 	}
 }
+
+// bytes reads a byte count as a person does, whatever JSON gave it as.
+func TestBytesFormat(t *testing.T) {
+	f := formatFuncs["bytes"].(func(any) string)
+	for _, tc := range []struct {
+		v    any
+		want string
+	}{
+		{float64(1073741848), "1.0 GiB"},
+		{"5242880", "5.0 MiB"},
+		{float64(4096), "4.0 KiB"},
+		{float64(17), "17 B"},
+		{nil, "<nil>"},
+	} {
+		if got := f(tc.v); got != tc.want {
+			t.Errorf("bytes(%v) = %q, want %q", tc.v, got, tc.want)
+		}
+	}
+}

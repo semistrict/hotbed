@@ -110,6 +110,25 @@ var formatFuncs = template.FuncMap{
 		s, _ := v.(string)
 		return strings.ToLower(strings.ReplaceAll(strings.TrimPrefix(s, "WHAT_"), "_", "-"))
 	},
+	// bytes is a byte count (a JSON number, or protojson's int64 string)
+	// as a person reads it: 1.0 GiB, 12.3 MiB, 4.0 KiB, 17 B. A plain
+	// {{.n}} prints a large one as a float: 1.073741848e+09.
+	"bytes": func(v any) string {
+		n, err := toInt64(v)
+		if err != nil {
+			return fmt.Sprint(v)
+		}
+		switch {
+		case n >= 1<<30:
+			return fmt.Sprintf("%.1f GiB", float64(n)/(1<<30))
+		case n >= 1<<20:
+			return fmt.Sprintf("%.1f MiB", float64(n)/(1<<20))
+		case n >= 1<<10:
+			return fmt.Sprintf("%.1f KiB", float64(n)/(1<<10))
+		default:
+			return fmt.Sprintf("%d B", n)
+		}
+	},
 	// pad right-pads s with spaces to at least width characters.
 	"pad": func(width int, v any) string {
 		s := fmt.Sprint(v)
