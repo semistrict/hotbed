@@ -173,7 +173,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			// A row it cannot move must not keep the controller from starting:
 			// it stays in the table, and the error in the controller's log.
 			try {
-				moveIssuesToBoard(this.store.kernel, this.boardSvc.store, Date.now());
+				moveIssuesToBoard(this.store, this.boardSvc.store, Date.now());
 			} catch (err) {
 				console.error("moving the issues table to the hotbed board failed", err);
 			}

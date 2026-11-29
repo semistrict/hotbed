@@ -2,7 +2,7 @@ import { env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vite-plus/test";
 import { create } from "@bufbuild/protobuf";
 import { BoardTaskState, StampSchema } from "../src/gen/hotbed/v1/hotbed_pb.ts";
-import type { BoardServiceBundle } from "../src/services/board.ts";
+import { boardIdentity, type BoardServiceBundle } from "../src/services/board.ts";
 import type { ControllerEnv } from "../src/controller-do.ts";
 import { moveIssuesToBoard } from "../src/services/legacy-issues.ts";
 import { num } from "../src/sql-values.ts";
@@ -36,6 +36,15 @@ describe("moving the former issues table onto the hotbed board", () => {
 	it("makes each issue a task written by its reporter, its upvotes 👍s and replies, and empties the table", async () => {
 		const out = await inController("legacy-issues", (store, board) => {
 			addHotbed(store);
+			// honest-crow was on the board as a person whose login holds a +.
+			board.store.upsertActor(
+				boardIdentity({
+					login: "ramon+hb@echophase.com",
+					isAdmin: false,
+					session: { id: "honest-crow", model: "", t3codeThreadId: "" },
+				}).actor,
+				1,
+			);
 			const open = legacy(store, {
 				title: "Workspace VM boots with 1 vCPU",
 				body: "nproc printed 1",
@@ -56,8 +65,16 @@ describe("moving the former issues table onto the hotbed board", () => {
 				reported: { at: "4000", host: "mbp", user: "ramon@echophase.com" },
 				archived: { at: "5000", user: "ramon@echophase.com", reason: "fixed in 5a9531ef" },
 			});
-			const moved = moveIssuesToBoard(store.kernel, board.store, 9000);
-			const again = moveIssuesToBoard(store.kernel, board.store, 9000);
+			const moved = moveIssuesToBoard(store, board.store, 9000);
+			const again = moveIssuesToBoard(store, board.store, 9000);
+			// Had the controller stopped between moving a row and deleting it,
+			// the next start skips what it moved, and deletes it.
+			store.kernel.exec(
+				"INSERT INTO issues (id, state, votes, updated_at, doc) VALUES (?, 'open', 1, 1, ?)",
+				archived,
+				JSON.stringify({ title: "pause --diagnose fails with EOF", state: "ISSUE_STATE_OPEN" }),
+			);
+			const recovered = moveIssuesToBoard(store, board.store, 9000);
 			const left = num(store.kernel.first("SELECT COUNT(*) AS n FROM issues")?.n);
 			const tasks = board.store.listTasks(
 				{
@@ -82,9 +99,18 @@ describe("moving the former issues table onto the hotbed board", () => {
 				labels: [],
 				limit: 100,
 			});
-			return { moved, again, left, open: byIssue(open), archived: byIssue(archived), thread };
+			return {
+				moved,
+				again,
+				recovered,
+				left,
+				tasks: tasks.length,
+				open: byIssue(open),
+				archived: byIssue(archived),
+				thread,
+			};
 		});
-		expect([out.moved, out.again, out.left]).toEqual([2, 0, 0]);
+		expect([out.moved, out.again, out.recovered, out.left, out.tasks]).toEqual([2, 0, 1, 0, 2]);
 
 		const open = out.open.message!;
 		expect(open.text).toBe(
@@ -94,11 +120,12 @@ describe("moving the former issues table onto the hotbed board", () => {
 		expect(open.task?.state).toBe(BoardTaskState.READY);
 		expect(open.createdAt).toBe(1000n);
 		// Its reporter was an agent with no person on its stamp: the person is
-		// the one who acted on an issue themselves.
-		expect(open.by?.actor).toBe("user:ramon@echophase.com+honest-crow");
+		// the one its session was on the board as; for a session never on the
+		// board (sly-fox), no one in particular.
+		expect(open.by?.actor).toBe("user:ramon+hb@echophase.com+honest-crow");
 		expect(open.by?.model).toBe("claude-opus-5-5");
 		expect(open.reactions.map((r) => [r.emoji, r.actors])).toEqual([
-			["thumbs_up", ["user:ramon@echophase.com", "user:ramon@echophase.com+sly-fox"]],
+			["thumbs_up", ["user:ramon@echophase.com", "user:owner+sly-fox"]],
 		]);
 		expect(out.open.replies).toBe(1);
 		expect(out.thread.replies.map((r) => [r.by?.actor, r.text])).toEqual([
@@ -116,9 +143,9 @@ describe("moving the former issues table onto the hotbed board", () => {
 	it("leaves the issues for a later start while there is no hotbed project", async () => {
 		const out = await inController("legacy-issues-no-project", (store, board) => {
 			legacy(store, { title: "x", state: "ISSUE_STATE_OPEN", reported: { at: "1", host: "h" } });
-			const before = moveIssuesToBoard(store.kernel, board.store, 9000);
+			const before = moveIssuesToBoard(store, board.store, 9000);
 			addHotbed(store);
-			const after = moveIssuesToBoard(store.kernel, board.store, 9000);
+			const after = moveIssuesToBoard(store, board.store, 9000);
 			return { before, after };
 		});
 		expect(out).toEqual({ before: 0, after: 1 });

@@ -15,7 +15,7 @@ import {
 } from "../gen/hotbed/v1/hotbed_pb.ts";
 import { fitBoardText, TASK_NOTE_MAX, type BoardStore } from "../board/store.ts";
 import { str } from "../sql-values.ts";
-import type { SqlKernel } from "../store/kernel.ts";
+import type { ControllerStore } from "../store/index.ts";
 import { boardIdentity } from "./board.ts";
 import { ISSUE_PROJECT, issueText } from "./issues.ts";
 
@@ -42,12 +42,17 @@ const stamp = (v: JsonValue | undefined): Stamp =>
  * table is empty or the project does not exist, in which case it leaves the
  * rows for the next startup.
  */
-export function moveIssuesToBoard(sql: SqlKernel, board: BoardStore, nowMs: number): number {
+export function moveIssuesToBoard(
+	store: ControllerStore,
+	board: BoardStore,
+	nowMs: number,
+): number {
+	const sql = store.kernel;
 	const tables = sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'issues'");
 	if (tables.toArray().length === 0) return 0;
 	const rows = sql.exec("SELECT id, doc FROM issues ORDER BY id").toArray();
 	if (rows.length === 0) return 0;
-	if (sql.exec("SELECT 1 FROM projects WHERE name = ?", ISSUE_PROJECT).toArray().length === 0) {
+	if (!store.projects.has(ISSUE_PROJECT)) {
 		console.warn(
 			`moveIssuesToBoard: ${rows.length} issues wait for project ${ISSUE_PROJECT} to move to its board`,
 		);
@@ -59,26 +64,22 @@ export function moveIssuesToBoard(sql: SqlKernel, board: BoardStore, nowMs: numb
 	}));
 
 	// An agent's stamp names its session, not the person it ran for: that is
-	// the person its session was on the board as, else the first person who
-	// acted on an issue themselves.
+	// the person its session was on the board as (actor user:LOGIN+SESSION),
+	// else no one in particular (boardIdentity's "owner").
 	const sessionLogin = (session: string): string => {
+		const suffix = `+${session}`;
 		const row = sql
 			.exec(
 				"SELECT id FROM board_actors WHERE session_id = ? AND id LIKE 'user:%' LIMIT 1",
 				session,
 			)
 			.toArray()[0];
-		return row ? str(row.id).slice("user:".length).split("+")[0] : "";
+		const id = row ? str(row.id) : "";
+		return id.endsWith(suffix) ? id.slice("user:".length, -suffix.length) : "";
 	};
-	const everyStamp = issues.flatMap((i) => [
-		stamp(i.reported),
-		stamp(i.archived),
-		...(i.upvotes ?? []).map((u) => stamp(u.by)),
-	]);
-	const fallbackLogin = everyStamp.find((s) => s.user)?.user ?? "";
 	const identityOf = (st: Stamp) =>
 		boardIdentity({
-			login: st.user || (st.session && sessionLogin(st.session)) || fallbackLogin,
+			login: st.user || (st.session && sessionLogin(st.session)) || "",
 			isAdmin: false,
 			session: st.session
 				? { id: st.session, model: st.model, t3codeThreadId: st.t3codeThreadId }
