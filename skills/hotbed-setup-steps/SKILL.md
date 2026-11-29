@@ -73,9 +73,10 @@ lists them first; `hotbed step set -p PROJECT` / `step rm` edit them): bases run
 - Make steps safe to repeat: check before installing, use `mkdir -p` and `--force`. A step that fails
   its second run is refused (`STEP_NOT_IDEMPOTENT`).
 - To fix a step, edit its file (or add it again under the same name) and commit. `hotbed step ls`
-  (`-p PROJECT` for another project than the session's) shows the project's own steps and this
-  checkout's, and whether each node's newest base ran each. `hotbed step show NAME` prints its
-  script. `hotbed project bases [PROJECT] [--node HOST] [--state
+  (`-p PROJECT` for another project than the session's) shows the project's steps — its own, config
+  repo, and repos' `.hotbed/steps` as workers last read them, overlaid with this checkout's when
+  inside one — and whether each node's newest base ran each. `hotbed step show NAME` prints its
+  script (matching either the short name or `REPO/NAME`). `hotbed project bases [PROJECT] [--node HOST] [--state
   building|warm|stale|failed]` lists every node's bases (newest generation first per node), their
   repo commits, freshen command IDs (for `hotbed logs CMD`), and any failed step. The cockpit's
   Projects page shows them too.

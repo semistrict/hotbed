@@ -87,6 +87,12 @@ func (c *repoStepsCache) learn(project string, k projectKnown) map[string]projec
 	return maps.Clone(c.knowledge)
 }
 
+func (c *repoStepsCache) allKnown() map[string]projectKnown {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return maps.Clone(c.knowledge)
+}
+
 // startRefresh says whether a refresh of project's knowledge may start: none
 // is running. done ends it.
 func (c *repoStepsCache) startRefresh(project string) (done func(), ok bool) {
@@ -270,7 +276,9 @@ func (e *Engine) projectAtHeads(ctx context.Context, p *pb.HostedProject, h head
 		known = append(known, steps...)
 	}
 	out.project.Steps = append(out.project.Steps, known...)
-	e.saveKnown(e.repoSteps.learn(p.GetName(), projectKnown{At: e.now(), Steps: known, Spec: out.spec}))
+	at := e.now()
+	e.saveKnown(e.repoSteps.learn(p.GetName(), projectKnown{At: at, Steps: known, Spec: out.spec}))
+	e.saveProjectSteps(p.GetName(), at, known)
 	return out, nil
 }
 

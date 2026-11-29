@@ -300,6 +300,7 @@ type Engine struct {
 	baseImages   map[string]string
 	workspaces   map[string]*workspace
 	commands     map[string]*command
+	projectSteps map[string]*pb.ProjectSteps
 	usage        *pb.NodeUsage
 	// lastMem is the most recent sysinfo.Mem reading from Sample, kept so
 	// fallback memory checks pair total and used from the same domain (host
@@ -660,6 +661,7 @@ func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 		baseImages:       map[string]string{},
 		workspaces:       map[string]*workspace{},
 		commands:         map[string]*command{},
+		projectSteps:     map[string]*pb.ProjectSteps{},
 		usage:            &pb.NodeUsage{},
 		disk:             &pb.DiskUsage{},
 		active:           map[string]bool{},
@@ -721,6 +723,9 @@ func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 		bgCancel(nil)
 		d.close()
 		return nil, fmt.Errorf("load worker state: %w", err)
+	}
+	for name, k := range e.repoSteps.allKnown() {
+		e.saveProjectSteps(name, k.At, k.Steps)
 	}
 	for _, c := range e.commands {
 		// A guest command that ran on as the worker restarted is the guest
@@ -788,6 +793,12 @@ func (e *Engine) load() error {
 		// A command that was running when the worker stopped is still a
 		// systemd unit; the next tick reads how it is doing.
 		e.commands[r.Command.Id] = e.newCommand(r)
+	}); err != nil {
+		return err
+	}
+	if err := e.db.all("project_steps", func() proto.Message { return &pb.ProjectSteps{} }, func(m proto.Message) {
+		ps := m.(*pb.ProjectSteps)
+		e.projectSteps[ps.Project] = ps
 	}); err != nil {
 		return err
 	}

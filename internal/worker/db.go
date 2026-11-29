@@ -347,6 +347,11 @@ func (d *db) checkpoint() (*pb.Checkpoint, error) {
 	}); err != nil {
 		return nil, err
 	}
+	if err := allRecords(ctx, q, "project_steps", func() proto.Message { return &pb.ProjectSteps{} }, func(m proto.Message) {
+		cp.ProjectSteps = append(cp.ProjectSteps, m.(*pb.ProjectSteps))
+	}); err != nil {
+		return nil, err
+	}
 	return cp, nil
 }
 

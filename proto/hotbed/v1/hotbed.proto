@@ -1263,6 +1263,10 @@ message ListStepsRequest {
   // its repos carries (hotbed step ls sends its checkout's), which bases
   // run after the project's.
   repeated Step steps = 2;
+  // Repo ID of the local checkout that supplied steps (empty when none was
+  // inspected). When set, steps replaces that repo's worker-reported steps
+  // instead of duplicating them.
+  string checkout_repo = 3;
 }
 
 message ListStepsResponse {
@@ -3129,9 +3133,21 @@ message Event {
     BaseChange base = 3;
     WorkspaceChange workspace = 4;
     CommandChange command = 5;
+    ProjectSteps project_steps = 7;
   }
   // A line for the cockpit's feed, when the change is worth one.
   WorkerEvent feed = 6;
+}
+
+// The setup steps a worker last read from a project's config repo and repos'
+// .hotbed/steps at their remote heads.
+message ProjectSteps {
+  string project = 1;
+  // Unix ms when the worker read them from the remotes.
+  int64 read_at = 2;
+  // Config-repo steps (.hotbed/NAME), then each repo's steps (REPO/NAME),
+  // in the order bases run them.
+  repeated Step steps = 3;
 }
 
 message BaseChange {
@@ -3175,6 +3191,7 @@ message Checkpoint {
   repeated Base bases = 2;
   repeated Workspace workspaces = 3;
   repeated Command commands = 4;
+  repeated ProjectSteps project_steps = 5;
 }
 
 message PushEventsRequest {

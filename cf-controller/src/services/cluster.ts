@@ -63,11 +63,14 @@ import {
 	type NodeHours,
 	type NodeSystemUpgrade,
 	type PlacementDecision,
+	type ProjectSteps,
 	type Repo,
 	type RepoSummary,
 	type Samples,
+	type Step,
 	type Totals,
 } from "../gen/hotbed/v1/hotbed_pb.ts";
+import type { NodeView } from "../placement.ts";
 import { isSupportedPlatform } from "../builds.ts";
 import { isOrgAdminCaller, sha256Hex } from "../auth.ts";
 import { getCaller } from "../connect-adapter.ts";
@@ -88,6 +91,84 @@ import { KEEP_EVENTS, KEEP_PLACEMENTS_MS, type ForkRow, type SampleRow } from ".
 import { applyOrgCladefsTenant, assertNoTenantOverride } from "../worker-config.ts";
 import type { ScheduleRunner } from "./schedules.ts";
 import type { WorkspaceHelpers } from "./workspaces.ts";
+
+function knownStepsForProject(nvs: NodeView[], projectName: string): Step[] {
+	let newest: ProjectSteps | undefined;
+	for (const nv of nvs) {
+		for (const ps of nv.projectSteps ?? []) {
+			if (ps.project !== projectName) continue;
+			if (!newest || ps.readAt > newest.readAt) {
+				newest = ps;
+			}
+		}
+	}
+	return newest?.steps ?? [];
+}
+
+function mergeSteps(
+	projSteps: Step[],
+	knownSteps: Step[],
+	checkoutRepo: string,
+	reqSteps: Step[],
+): Step[] {
+	let extra: Step[];
+	if (checkoutRepo) {
+		const prefix = `${checkoutRepo}/`;
+		const kept: Step[] = [];
+		let inserted = false;
+		for (const s of knownSteps) {
+			if (s.name.startsWith(prefix)) {
+				if (!inserted) {
+					kept.push(...reqSteps);
+					inserted = true;
+				}
+				continue;
+			}
+			kept.push(s);
+		}
+		if (!inserted) {
+			kept.push(...reqSteps);
+		}
+		extra = kept;
+	} else if (reqSteps.length > 0) {
+		// Older CLI without checkout_repo: replace known steps sharing the same
+		// repo prefix(es) so steps are not duplicated.
+		const prefixes = new Set<string>();
+		for (const s of reqSteps) {
+			const slash = s.name.indexOf("/");
+			if (slash > 0) prefixes.add(s.name.slice(0, slash + 1));
+		}
+		const kept: Step[] = [];
+		let inserted = false;
+		for (const s of knownSteps) {
+			const slash = s.name.indexOf("/");
+			const pfx = slash > 0 ? s.name.slice(0, slash + 1) : "";
+			if (pfx && prefixes.has(pfx)) {
+				if (!inserted) {
+					kept.push(...reqSteps);
+					inserted = true;
+				}
+				continue;
+			}
+			kept.push(s);
+		}
+		if (!inserted) {
+			kept.push(...reqSteps);
+		}
+		extra = kept;
+	} else {
+		extra = knownSteps;
+	}
+	return [...projSteps, ...extra];
+}
+
+function findKnownStep(steps: Step[], name: string): Step | undefined {
+	const exact = steps.find((s) => s.name === name);
+	if (exact) return exact;
+	const suffix = `/${name}`;
+	const matches = steps.filter((s) => s.name.endsWith(suffix));
+	return matches.length === 1 ? matches[0] : undefined;
+}
 
 const LIVE_WINDOW_MS = 15 * 60_000;
 const SAMPLE_SECONDS = 5;
@@ -893,6 +974,25 @@ export function createClusterService(
 				}
 				const at = p.steps.findIndex((o) => o.name === req.name);
 				if (at < 0) {
+					const known = findKnownStep(knownStepsForProject(ctrl.views(), p.name), req.name);
+					if (known) {
+						if (known.name.startsWith(".hotbed/")) {
+							const short = known.name.slice(".hotbed/".length);
+							throw hotbedError(
+								ErrorCode.InvalidArgs,
+								`step ${known.name} lives in the cluster config repo at projects/${p.name}/steps/${short}.sh, not on the controller`,
+							).withSuggestion("remove that file from the cluster config repo and push");
+						}
+						const slash = known.name.indexOf("/");
+						if (slash > 0) {
+							const repo = known.name.slice(0, slash);
+							const short = known.name.slice(slash + 1);
+							throw hotbedError(
+								ErrorCode.InvalidArgs,
+								`step ${known.name} lives in ${repo}'s .hotbed/steps/${short}.sh, not on the controller`,
+							).withSuggestion(`remove .hotbed/steps/${short}.sh in ${repo} and commit`);
+						}
+					}
 					throw hotbedError(
 						ErrorCode.NotFound,
 						`project ${p.name} has no step ${req.name}`,
@@ -920,9 +1020,12 @@ export function createClusterService(
 				}
 				nodes.push({ node: nv.node.hostname, base: newest });
 			}
-			// The project's own steps, then the ones a checkout of its repos
-			// carries (hotbed step ls sends them), as bases run them.
-			const steps = [...proj.steps, ...req.steps].map((step) =>
+			// The project's own steps, then the config-repo and repo steps workers
+			// read from the remotes, with a local checkout's steps replacing its
+			// repo's when hotbed step ls was run inside one.
+			const knownSteps = knownStepsForProject(nvs, proj.name);
+			const allSteps = mergeSteps(proj.steps, knownSteps, req.checkoutRepo, req.steps);
+			const steps = allSteps.map((step) =>
 				create(StepStatusSchema, {
 					step,
 					nodes: nodes.map((n) => {

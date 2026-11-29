@@ -170,6 +170,7 @@ func TestEveryChangeIsAnEvent(t *testing.T) {
 // without those the worker deleted.
 func fold(events []*pb.Event) *pb.Checkpoint {
 	bases, workspaces, commands := map[string]*pb.Base{}, map[string]*pb.Workspace{}, map[string]*pb.Command{}
+	projectSteps := map[string]*pb.ProjectSteps{}
 	cp := &pb.Checkpoint{}
 	for _, ev := range events {
 		cp.Seq = ev.Seq
@@ -192,6 +193,8 @@ func fold(events []*pb.Event) *pb.Checkpoint {
 			} else {
 				commands[c.Command.Command.Id] = c.Command.Command
 			}
+		case *pb.Event_ProjectSteps:
+			projectSteps[c.ProjectSteps.Project] = c.ProjectSteps
 		}
 	}
 	for _, b := range bases {
@@ -203,6 +206,9 @@ func fold(events []*pb.Event) *pb.Checkpoint {
 	for _, c := range commands {
 		cp.Commands = append(cp.Commands, c)
 	}
+	for _, ps := range projectSteps {
+		cp.ProjectSteps = append(cp.ProjectSteps, ps)
+	}
 	return cp
 }
 
@@ -211,6 +217,7 @@ func sorted(cp *pb.Checkpoint) *pb.Checkpoint {
 	slices.SortFunc(cp.Bases, func(a, b *pb.Base) int { return strings.Compare(a.Id, b.Id) })
 	slices.SortFunc(cp.Workspaces, func(a, b *pb.Workspace) int { return strings.Compare(a.Id, b.Id) })
 	slices.SortFunc(cp.Commands, func(a, b *pb.Command) int { return strings.Compare(a.Id, b.Id) })
+	slices.SortFunc(cp.ProjectSteps, func(a, b *pb.ProjectSteps) int { return strings.Compare(a.Project, b.Project) })
 	return cp
 }
 

@@ -6,6 +6,7 @@ import {
 	CommandUpdate_WhatSchema,
 	CommandUpdateSchema,
 	InterventionKind,
+	ProjectStepsSchema,
 	SessionEventSchema,
 	WorkspaceSchema,
 	WorkspaceState,
@@ -17,6 +18,7 @@ import {
 	type Checkpoint,
 	type Command,
 	type CommandIntervention,
+	type ProjectSteps,
 	type SessionEvent,
 	type Stamp,
 	type Workspace,
@@ -40,6 +42,7 @@ export interface NodeStateView {
 	bases: Base[];
 	workspaces: Workspace[];
 	commands: Command[];
+	projectSteps: ProjectSteps[];
 }
 
 export interface FeedEventRecord {
@@ -244,6 +247,13 @@ export class NodeStateStore {
 					}
 					break;
 				}
+				case "projectSteps": {
+					const ps = ev.change.value;
+					if (ps.project) {
+						this.putState(nodeId, "project_steps", ps.project, marshal(ProjectStepsSchema, ps));
+					}
+					break;
+				}
 				case "workspace": {
 					const wc = ev.change.value;
 					const ws = wc.workspace;
@@ -425,6 +435,11 @@ export class NodeStateStore {
 			}
 			this.commands.add(c.id, c.sessionId, nodeId, c.workspaceId, Number(c.queuedAt));
 		}
+		for (const ps of cp.projectSteps) {
+			if (ps.project) {
+				this.putState(nodeId, "project_steps", ps.project, marshal(ProjectStepsSchema, ps));
+			}
+		}
 	}
 
 	private putState(nodeId: string, kind: string, id: string, doc: string): void {
@@ -450,7 +465,7 @@ export class NodeStateStore {
 		const rows = this.sql
 			.exec("SELECT kind, doc FROM node_state WHERE node_id = ? ORDER BY kind, id", nodeId)
 			.toArray();
-		const v: NodeStateView = { bases: [], workspaces: [], commands: [] };
+		const v: NodeStateView = { bases: [], workspaces: [], commands: [], projectSteps: [] };
 		for (const r of rows) {
 			this.foldRow(v, str(r.kind), str(r.doc));
 		}
@@ -465,7 +480,7 @@ export class NodeStateStore {
 			const nid = str(r.node_id);
 			let v = out.get(nid);
 			if (!v) {
-				v = { bases: [], workspaces: [], commands: [] };
+				v = { bases: [], workspaces: [], commands: [], projectSteps: [] };
 				out.set(nid, v);
 			}
 			this.foldRow(v, str(r.kind), str(r.doc));
@@ -477,6 +492,7 @@ export class NodeStateStore {
 		if (kind === "base") v.bases.push(unmarshal(BaseSchema, doc));
 		else if (kind === "workspace") v.workspaces.push(unmarshal(WorkspaceSchema, doc));
 		else if (kind === "command") v.commands.push(unmarshal(CommandSchema, doc));
+		else if (kind === "project_steps") v.projectSteps.push(unmarshal(ProjectStepsSchema, doc));
 	}
 
 	toRelease(nodeId: string): string[] {
@@ -505,6 +521,7 @@ export class NodeStateStore {
 			bases: v.bases,
 			workspaces: v.workspaces,
 			commands: v.commands,
+			projectSteps: v.projectSteps,
 		});
 	}
 }

@@ -388,7 +388,12 @@ export class ControllerContext {
 		const sessProj = this.store.sessions.projectsFor(sessIds);
 
 		return rows.map((n) => {
-			const v = all.get(n.node.id) ?? { bases: [], workspaces: [], commands: [] };
+			const v = all.get(n.node.id) ?? {
+				bases: [],
+				workspaces: [],
+				commands: [],
+				projectSteps: [],
+			};
 			const node = this.withOnline(n.node);
 			for (const w of v.workspaces) {
 				w.node = n.node.hostname;
@@ -410,6 +415,7 @@ export class ControllerContext {
 				bases: v.bases,
 				workspaces: v.workspaces,
 				commands: v.commands,
+				projectSteps: v.projectSteps,
 			};
 		});
 	}

@@ -54,6 +54,7 @@ import {
 	MemoryState,
 	NodeSystemUpgradeSchema,
 	NodeUsageSchema,
+	ProjectStepsSchema,
 	PromptSchema,
 	PushEventsRequestSchema,
 	QuestionService,
@@ -71,6 +72,7 @@ import {
 	SharedBaseSchema,
 	StampSchema,
 	StepSchema,
+	StepState,
 	TraceCommandChunkSchema,
 	OrgControllerConfigSchema,
 	WorkerConfigSchema,
@@ -3912,5 +3914,170 @@ describe("workspace setup revisions", () => {
 		} finally {
 			tunnel.close();
 		}
+	});
+
+	it("listSteps merges worker-reported repo/config steps, overlays checkoutRepo without duplicating, and deleteStep explains repo/config steps", async () => {
+		const owner = ownerClients();
+		await owner.cluster.addProject({
+			name: "proj-reposteps",
+			repos: ["https://github.com/org/alpha.git", "https://github.com/org/beta.git"],
+		});
+		const w1Join = await workerClients(JOIN_TOKEN, "node-rs-1", "node-rs-1").cluster.join({});
+		const w2Join = await workerClients(JOIN_TOKEN, "node-rs-2", "node-rs-2").cluster.join({});
+		const w1 = workerClients(w1Join.workerToken, "node-rs-1", "node-rs-1");
+		const w2 = workerClients(w2Join.workerToken, "node-rs-2", "node-rs-2");
+
+		// w1 reports an older snapshot via checkpoint.
+		await w1.cluster.pushEvents({
+			clusterId: w1Join.clusterId,
+			epoch: "ep-rs-1",
+			checkpoint: create(CheckpointSchema, {
+				seq: 1n,
+				bases: [
+					create(BaseSchema, {
+						id: "proj-reposteps-g1",
+						project: "proj-reposteps",
+						generation: 1,
+						state: BaseState.WARM,
+						steps: [
+							create(AppliedStepSchema, {
+								name: ".hotbed/05-central",
+								hash: "hc1",
+								ok: true,
+								seconds: 1.5,
+							}),
+							create(AppliedStepSchema, {
+								name: "alpha/10-deps",
+								hash: "ha1",
+								ok: true,
+								seconds: 2.0,
+							}),
+						],
+					}),
+				],
+				projectSteps: [
+					create(ProjectStepsSchema, {
+						project: "proj-reposteps",
+						readAt: 1000n,
+						steps: [
+							create(StepSchema, { name: ".hotbed/05-central", script: "echo c1", hash: "hc1" }),
+							create(StepSchema, {
+								name: "alpha/10-deps",
+								script: "cd 'alpha'\necho old",
+								hash: "ha1",
+							}),
+						],
+					}),
+				],
+			}),
+		});
+
+		// w2 reports a newer snapshot via an incremental event (higher readAt wins).
+		await w2.cluster.pushEvents({
+			clusterId: w2Join.clusterId,
+			epoch: "ep-rs-2",
+			checkpoint: create(CheckpointSchema, { seq: 0n }),
+		});
+		await w2.cluster.pushEvents({
+			clusterId: w2Join.clusterId,
+			epoch: "ep-rs-2",
+			events: [
+				create(EventSchema, {
+					seq: 1n,
+					at: 2000n,
+					change: {
+						case: "projectSteps",
+						value: create(ProjectStepsSchema, {
+							project: "proj-reposteps",
+							readAt: 2000n,
+							steps: [
+								create(StepSchema, { name: ".hotbed/05-central", script: "echo c1", hash: "hc1" }),
+								create(StepSchema, {
+									name: "alpha/10-deps",
+									script: "cd 'alpha'\necho new",
+									hash: "ha2",
+								}),
+								create(StepSchema, {
+									name: "beta/20-build",
+									script: "cd 'beta'\nmake",
+									everyPull: true,
+									hash: "hb1",
+								}),
+							],
+						}),
+					},
+				}),
+			],
+		});
+
+		// Outside a checkout: returns config-repo + all repos' steps from newest worker report.
+		const listed = await owner.cluster.listSteps({ project: "proj-reposteps" });
+		expect(listed.steps.map((s) => s.step?.name)).toEqual([
+			".hotbed/05-central",
+			"alpha/10-deps",
+			"beta/20-build",
+		]);
+		const centralOnW1 = listed.steps[0].nodes.find((n) => n.node === "node-rs-1");
+		expect(centralOnW1?.state).toBe(StepState.APPLIED);
+		// w1 applied ha1, newest is ha2 -> PENDING on w1.
+		const alphaOnW1 = listed.steps[1].nodes.find((n) => n.node === "node-rs-1");
+		expect(alphaOnW1?.state).toBe(StepState.PENDING);
+
+		// Inside alpha's checkout: checkoutRepo replaces only alpha/* in place, keeping .hotbed/* and beta/*.
+		const overlaid = await owner.cluster.listSteps({
+			project: "proj-reposteps",
+			checkoutRepo: "alpha",
+			steps: [
+				create(StepSchema, {
+					name: "alpha/10-deps",
+					script: "cd 'alpha'\necho local",
+					hash: "ha-local",
+				}),
+				create(StepSchema, {
+					name: "alpha/15-extra",
+					script: "cd 'alpha'\necho extra",
+					hash: "ha-extra",
+				}),
+			],
+		});
+		expect(overlaid.steps.map((s) => `${s.step?.name}:${s.step?.hash}`)).toEqual([
+			".hotbed/05-central:hc1",
+			"alpha/10-deps:ha-local",
+			"alpha/15-extra:ha-extra",
+			"beta/20-build:hb1",
+		]);
+
+		// Deleting all steps locally in alpha (checkoutRepo set, empty steps) removes alpha/* only.
+		const cleared = await owner.cluster.listSteps({
+			project: "proj-reposteps",
+			checkoutRepo: "alpha",
+			steps: [],
+		});
+		expect(cleared.steps.map((s) => s.step?.name)).toEqual([".hotbed/05-central", "beta/20-build"]);
+
+		// Older CLI without checkoutRepo still does not duplicate alpha/*.
+		const legacyCli = await owner.cluster.listSteps({
+			project: "proj-reposteps",
+			steps: [
+				create(StepSchema, {
+					name: "alpha/10-deps",
+					script: "cd 'alpha'\necho legacy",
+					hash: "ha-legacy",
+				}),
+			],
+		});
+		expect(legacyCli.steps.map((s) => `${s.step?.name}:${s.step?.hash}`)).toEqual([
+			".hotbed/05-central:hc1",
+			"alpha/10-deps:ha-legacy",
+			"beta/20-build:hb1",
+		]);
+
+		// deleteStep on a repo or config-repo step explains where its file lives.
+		await expect(
+			owner.cluster.deleteStep({ project: "proj-reposteps", name: "alpha/10-deps" }),
+		).rejects.toThrow(/lives in alpha's \.hotbed\/steps\/10-deps\.sh/);
+		await expect(
+			owner.cluster.deleteStep({ project: "proj-reposteps", name: "05-central" }),
+		).rejects.toThrow(/cluster config repo at projects\/proj-reposteps\/steps\/05-central\.sh/);
 	});
 });

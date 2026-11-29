@@ -16,6 +16,7 @@ import {
 	type Node,
 	type Placement,
 	type PlacementDecision,
+	type ProjectSteps,
 	type Workspace,
 } from "./gen/hotbed/v1/hotbed_pb.ts";
 import { ErrorCode, HotbedError, hotbedError } from "./errors.ts";
@@ -81,6 +82,7 @@ export interface NodeView extends NodeRow {
 	bases: Base[];
 	workspaces: Workspace[];
 	commands: Command[];
+	projectSteps?: ProjectSteps[];
 }
 
 export interface Candidate {

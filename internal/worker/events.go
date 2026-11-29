@@ -88,6 +88,47 @@ func (e *Engine) saveCommand(c *command, ch change) {
 	e.writeCommand(c.cmd().Id, c.rec, ch.out, ev)
 }
 
+// saveProjectSteps records the config-repo and repo steps this worker read for
+// project when they changed, so the controller can report them in ListSteps.
+func (e *Engine) saveProjectSteps(project string, readAt time.Time, steps []*pb.Step) {
+	if project == "" {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	prev := e.projectSteps[project]
+	if prev == nil && len(steps) == 0 {
+		return
+	}
+	if prev != nil && stepsEqual(prev.Steps, steps) {
+		return
+	}
+	ps := &pb.ProjectSteps{
+		Project: project,
+		ReadAt:  readAt.UnixMilli(),
+		Steps:   make([]*pb.Step, len(steps)),
+	}
+	for i, s := range steps {
+		ps.Steps[i] = clone(s)
+	}
+	e.projectSteps[project] = ps
+	ev := e.newEvent(change{})
+	ev.Change = &pb.Event_ProjectSteps{ProjectSteps: clone(ps)}
+	e.write("project_steps", project, ps, ev)
+}
+
+func stepsEqual(a, b []*pb.Step) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !proto.Equal(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
 // note records an event that changes no record: what the node itself did,
 // such as holding new work. Call with e.mu held.
 func (e *Engine) note(f *pb.WorkerEvent) {
@@ -184,6 +225,9 @@ func (e *Engine) memoryCheckpoint() (*pb.Checkpoint, error) {
 	}
 	for _, c := range e.commands {
 		cp.Commands = append(cp.Commands, clone(c.cmd()))
+	}
+	for _, ps := range e.projectSteps {
+		cp.ProjectSteps = append(cp.ProjectSteps, clone(ps))
 	}
 	return cp, nil
 }
