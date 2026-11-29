@@ -1,0 +1,177 @@
+package worker
+
+import (
+	"fmt"
+	"time"
+
+	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
+)
+
+// cladefsdWindow is how long the node's cladefsd must fail before the node
+// holds new work for it (issue 55): long enough that a cladefsd restart (its
+// control API gone for about a minute while it drains and starts again) or a
+// bucket's passing errors, each request retried until it is answered, hold
+// nothing; short enough that a cladefsd that cannot reach its bucket stops
+// taking work minutes after it starts failing, not an hour later, as ubu1's
+// did on 2026-11-29.
+const cladefsdWindow = 3 * time.Minute
+
+// cladefsdGate holds new work while the node's cladefsd cannot do its job:
+// every workspace is a cell it forks, from parts in the bucket it reaches,
+// so work started while it cannot waits in "preparing" until someone
+// restarts it.
+//
+// It holds on either of two signs, each judged over cladefsdWindow from
+// what cladefsd itself counts:
+//
+//   - Its bucket fails: requests to the bucket kept failing for the window
+//     (failures counted at both its ends), most of the requests it made
+//     since the first of them failed, and not a byte moved to or from the
+//     bucket. cladefsd counts a request as it starts and a failure as it
+//     ends unanswered, and counts no answers, so an answer is not counted
+//     as such: but every answered GET downloads bytes and every answered PUT
+//     uploads them, and fetching parts and uploading segments is the
+//     bucket's whole job, so a bucket that answers moves bytes. Requests
+//     still in flight count as made and not failed, so "most failed" rather
+//     than "all", and measured from the run's start, where a long run's
+//     stuck requests, each failing in turn and retried, bring the share to
+//     nearly all. "Most failed" is what keeps a busy healthy bucket's
+//     occasional throttled LIST from holding an idle node.
+//   - It does not answer: its control API (GetCounters, which reads only
+//     its memory) failed every sample for the window: its socket is gone
+//     (issue 55's "dial unix /run/cladefsd/control.sock") or it hangs.
+//
+// The worker's own calls to cladefsd timing out (a take, fork or drop of a
+// cell) are not a sign: they time out for what is wrong with one cell, too,
+// and a retire loop retries the same cell every 15 seconds, so one stuck
+// cell would hold a node whose cladefsd serves every other cell well (ubu1,
+// at 13:50Z on 2026-11-29, timing out taking two retired base cells while
+// it took new work fine).
+//
+// It releases by itself: the first sample in which bytes moved to or from
+// the bucket, cladefsd answering again, or its counters starting over (a
+// restarted cladefsd starts from nothing), or once no request has failed
+// for the window, when nothing says the bucket fails any more: holding a
+// node on no evidence would keep it idle, and idle, asking its bucket
+// nothing, forever. If the bucket still fails, the work that comes asks it
+// again, and the gate holds again a window later.
+type cladefsdGate struct {
+	holding bool
+	// last is the previous answered sample's counters; have says there is
+	// one.
+	last bucketCounts
+	have bool
+	// failingSince is when requests started failing with nothing moved
+	// since, zero when they are not; failingFrom is the counters just
+	// before, lastFailure the latest sample whose failures rose.
+	failingSince time.Time
+	failingFrom  bucketCounts
+	lastFailure  time.Time
+	// unansweredSince is the first sample cladefsd did not answer, since it
+	// last did, zero while it answers; unanswered is why it did not.
+	unansweredSince time.Time
+	unanswered      error
+}
+
+// bucketCounts is what cladefsd counts of its bucket, from its start.
+type bucketCounts struct {
+	requests, failures, moved uint64
+}
+
+func bucketCountsOf(s *pb.ObjectStoreStats) bucketCounts {
+	return bucketCounts{
+		requests: s.GetGetRequests() + s.GetPutRequests() + s.GetOtherRequests(),
+		failures: s.GetFailedRequests(),
+		moved:    s.GetDownloadedBytes() + s.GetUploadedBytes(),
+	}
+}
+
+// weigh takes a sample of cladefsd, or err when it did not answer, and says
+// whether the gate now holds new work.
+func (g *cladefsdGate) weigh(now time.Time, s *pb.ObjectStoreStats, err error) bool {
+	if err != nil {
+		if g.unansweredSince.IsZero() {
+			g.unansweredSince = now
+		}
+		g.unanswered = err
+		g.holding = g.bucketHolds() || now.Sub(g.unansweredSince) >= cladefsdWindow
+		return g.holding
+	}
+	g.unansweredSince, g.unanswered = time.Time{}, nil
+	c := bucketCountsOf(s)
+	prev, had := g.last, g.have
+	g.last, g.have = c, true
+	switch {
+	case !had || c.requests < prev.requests || c.failures < prev.failures || c.moved < prev.moved:
+		// A first sample, or a cladefsd started again: nothing to compare.
+		g.failingSince = time.Time{}
+	case c.moved > prev.moved:
+		// The bucket answered.
+		g.failingSince = time.Time{}
+	case c.failures > prev.failures:
+		if g.failingSince.IsZero() {
+			g.failingSince, g.failingFrom = now, prev
+		}
+		g.lastFailure = now
+	case !g.failingSince.IsZero() && now.Sub(g.lastFailure) >= cladefsdWindow:
+		// Nothing failed for the window: nothing says it fails any more.
+		g.failingSince = time.Time{}
+	}
+	g.holding = g.bucketHolds()
+	return g.holding
+}
+
+// bucketHolds says whether the bucket's failures, as last sampled, hold new
+// work: failing for the window, most requests since failed. (weigh ends the
+// run once nothing failed for the window.)
+func (g *cladefsdGate) bucketHolds() bool {
+	if g.failingSince.IsZero() {
+		return false
+	}
+	made := g.last.requests - g.failingFrom.requests
+	failed := g.last.failures - g.failingFrom.failures
+	return g.lastFailure.Sub(g.failingSince) >= cladefsdWindow && 2*failed >= made
+}
+
+// sampled says whether the gate has weighed any sample of cladefsd.
+func (g *cladefsdGate) sampled() bool { return g.have || !g.unansweredSince.IsZero() }
+
+// failing is how long the sign that holds, or comes nearest to holding, has
+// lasted.
+func (g *cladefsdGate) failing(now time.Time) time.Duration {
+	var d time.Duration
+	if !g.unansweredSince.IsZero() {
+		d = now.Sub(g.unansweredSince)
+	}
+	if !g.failingSince.IsZero() {
+		d = max(d, now.Sub(g.failingSince))
+	}
+	return d
+}
+
+// reason says why the gate holds, for the node's hold; "" when it does not.
+func (g *cladefsdGate) reason(now time.Time) string {
+	switch {
+	case !g.holding:
+		return ""
+	case !g.unansweredSince.IsZero() && now.Sub(g.unansweredSince) >= cladefsdWindow:
+		return fmt.Sprintf("cladefsd has not answered for %s (%v); new work starts again once it does", now.Sub(g.unansweredSince).Round(time.Second), g.unanswered)
+	}
+	return fmt.Sprintf("cladefsd's bucket requests have failed for %s (%d of %d failed, no data moved); new work starts again once the bucket answers",
+		now.Sub(g.failingSince).Round(time.Second), g.last.failures-g.failingFrom.failures, g.last.requests-g.failingFrom.requests)
+}
+
+// signal is the gate as an admission signal.
+func (g *cladefsdGate) signal(now time.Time, waiting int32) *pb.AdmissionSignal {
+	detail := "answering, its bucket too"
+	switch {
+	case !g.unansweredSince.IsZero():
+		detail = fmt.Sprintf("not answering since %s: %v", now.Sub(g.unansweredSince).Round(time.Second), g.unanswered)
+	case !g.failingSince.IsZero():
+		detail = fmt.Sprintf("bucket requests failing, no data moved: %d of %d failed in %s", g.last.failures-g.failingFrom.failures, g.last.requests-g.failingFrom.requests, now.Sub(g.failingSince).Round(time.Second))
+	}
+	return &pb.AdmissionSignal{
+		Name: "cladefsd", Value: g.failing(now).Seconds(), Limit: cladefsdWindow.Seconds(), Unit: "s",
+		Holding: g.holding, Waiting: waiting, Detail: detail,
+	}
+}

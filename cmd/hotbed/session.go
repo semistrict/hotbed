@@ -568,8 +568,11 @@ func waitReady(ctx context.Context, w workerClients, ws *pb.Workspace, stderr io
 		fmt.Fprintf(stderr, "hotbed: warning: %s %s\n", ws.Id, ws.Reason)
 	}
 	if ws.State == pb.WorkspaceState_WORKSPACE_STATE_FAILED {
-		return nil, api.Errorf(api.CodeWorkspaceFailed, "workspace %s failed: %s", ws.Id, ws.Reason).
-			WithSuggestion("fix the failing step (hotbed step ls, then hotbed step add), then run again")
+		suggestion := ws.Suggestion
+		if suggestion == "" {
+			suggestion = "fix the failing step (hotbed step ls, then hotbed step add), then run again"
+		}
+		return nil, api.Errorf(api.CodeWorkspaceFailed, "workspace %s failed: %s", ws.Id, ws.Reason).WithSuggestion(suggestion)
 	}
 	return ws, nil
 }

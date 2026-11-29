@@ -123,14 +123,65 @@ type stubPrepareCladefsBackend struct {
 	cladefsBackend
 	attempts int
 	failN    int
+	// fail is what each of the first failN attempts fails with; nil for
+	// ResourceExhausted.
+	fail error
 }
 
 func (s *stubPrepareCladefsBackend) PrepareWorkspace(_ context.Context, _ string, _ cladefs.CellRef, _ uint64, _ bool) (*pb.CladefsCell, error) {
 	s.attempts++
 	if s.attempts <= s.failN {
+		if s.fail != nil {
+			return nil, s.fail
+		}
 		return nil, fmt.Errorf("fork workspace cell: %w", status.Error(codes.ResourceExhausted, "the host's memory is full"))
 	}
 	return &pb.CladefsCell{Tenant: 1, Cell: 901, Version: 0}, nil
+}
+
+// board 14866: a workspace forked while cladefsd restarts (refusing calls
+// as it drains, then its socket gone until the next one listens) waits for
+// the next cladefsd and forks there, saying why it waits; one that stays
+// away past cladefsdRestartWait fails the workspace, saying cladefsd did
+// not answer.
+func TestPrepareCladefsCellWaitsForARestartingCladefsd(t *testing.T) {
+	origBackoff, origWait := cladefsMemoryWaitBackoff, cladefsdRestartWait
+	cladefsMemoryWaitBackoff = 5 * time.Millisecond
+	t.Cleanup(func() { cladefsMemoryWaitBackoff, cladefsdRestartWait = origBackoff, origWait })
+
+	store := &fake.Store{Root: t.TempDir()}
+	e, err := NewEngine(t.Context(), EngineConfig{
+		Dir: t.TempDir(), NodeID: "n1", Host: "ubu1", Store: store, BaseImage: fake.BaseImage(store),
+		Units: &fake.Units{}, System: fake.NewSystem(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { e.Close() })
+	w := &workspace{rec: &pb.WorkspaceRecord{
+		Workspace: &pb.Workspace{Id: "ws-restart", Project: "cladefs", State: preparing, Reason: "preparing"},
+	}}
+	e.mu.Lock()
+	e.workspaces["ws-restart"] = w
+	e.mu.Unlock()
+	gone := fmt.Errorf("fork cladefs workspace ws-restart: %w", status.Error(codes.Unavailable, `connection error: desc = "transport: Error while dialing: dial unix /run/cladefsd/control.sock: connect: no such file or directory"`))
+
+	cladefsdRestartWait = 2 * time.Second
+	stub := &stubPrepareCladefsBackend{failN: 3, fail: gone}
+	cell, err := e.prepareCladefsCell(t.Context(), w, stub, "ws-restart", cladefs.CellRef{Tenant: 1, Cell: 100, Version: 1}, 1, false)
+	if err != nil || stub.attempts != 4 || cell.GetCell() != 901 {
+		t.Fatalf("prepareCladefsCell across a restart = %v, %v after %d attempts, want cell 901 after 4", cell, err, stub.attempts)
+	}
+	if want := "waiting for cladefsd to answer again (it restarts, or is down)"; w.ws().Reason != want {
+		t.Errorf("workspace reason = %q, want %q", w.ws().Reason, want)
+	}
+
+	cladefsdRestartWait = 50 * time.Millisecond
+	stub = &stubPrepareCladefsBackend{failN: 1 << 30, fail: gone}
+	_, err = e.prepareCladefsCell(t.Context(), w, stub, "ws-restart", cladefs.CellRef{Tenant: 1, Cell: 100, Version: 1}, 1, false)
+	if !cladefs.IsUnavailable(err) || !strings.HasPrefix(err.Error(), "cladefsd did not answer for ") {
+		t.Fatalf("prepareCladefsCell with cladefsd gone = %v, want cladefsd did not answer", err)
+	}
 }
 
 // When cladefsd rejects a fork with ResourceExhausted ("the host's memory is full"),

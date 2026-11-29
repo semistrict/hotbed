@@ -280,7 +280,9 @@ type Engine struct {
 	// new work on the node now, if anything, and since when.
 	cpu                cpuGate
 	memPressureHolding bool
-	held               hold
+	// cladefsd holds new work while the node's cladefsd cannot do its job.
+	cladefsd cladefsdGate
+	held     hold
 	// lastFocusSession remembers the session whose work was most recently
 	// making progress on this node so admission drains its already-queued
 	// work in its warm workspace before switching.
@@ -293,9 +295,12 @@ type Engine struct {
 	governed    *governedDisk
 	oomKills    int64
 	objectStore *pb.ObjectStoreStats
-	resources   *pb.Resources
-	offErr      string    // the last failure to give back a measurement's isolation, logged once
-	offRetry    time.Time // when to try to give it back again, after a failure
+	// sampleObjectStore samples the node's cladefsd (cladefsBackend's
+	// SampleObjectStore); nil, nil when the node has none. Tests replace it.
+	sampleObjectStore func(context.Context) (*pb.ObjectStoreStats, error)
+	resources         *pb.Resources
+	offErr            string    // the last failure to give back a measurement's isolation, logged once
+	offRetry          time.Time // when to try to give it back again, after a failure
 	// active is the sessions clients used here since the last heartbeat.
 	active map[string]bool
 	// SSH shell state: ephemeral host key, one-time tickets, and active shells.
@@ -631,6 +636,12 @@ func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 		bgCtx:            bgCtx,
 		bgCancel:         bgCancel,
 		streamsDone:      make(chan struct{}),
+	}
+	e.sampleObjectStore = func(ctx context.Context) (*pb.ObjectStoreStats, error) {
+		if b := e.cladefs(); b != nil {
+			return b.SampleObjectStore(ctx)
+		}
+		return nil, nil
 	}
 	if e.resources, err = cfg.System.Resources(); err != nil {
 		bgCancel()
@@ -1037,10 +1048,7 @@ func (e *Engine) Sample() {
 	warn("cpu pressure", err)
 	oom, err := e.cfg.System.OOMKills()
 	warn("oom kills", err)
-	var objStore *pb.ObjectStoreStats
-	if b := e.cladefs(); b != nil {
-		objStore = b.SampleObjectStore(context.Background())
-	}
+	objStore, objErr := e.sampleObjectStore(context.Background())
 	e.mu.Lock()
 	e.oomKills = oom
 	if objStore != nil {
@@ -1059,6 +1067,9 @@ func (e *Engine) Sample() {
 	now := e.now()
 	e.cpu.weigh(now, cpuP)
 	e.weighMemPressure(memP)
+	if objStore != nil || objErr != nil {
+		e.cladefsd.weigh(now, objStore, objErr)
+	}
 	wasHeld := e.held.kind != ""
 	e.weighHold(now)
 	cleared := wasHeld && e.held.kind == ""

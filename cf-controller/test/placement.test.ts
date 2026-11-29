@@ -16,6 +16,7 @@ import {
 	buildPlacementDecision,
 	candidateCost,
 	candidateHasCapacity,
+	candidateParts,
 	candidateUnfit,
 	chooseCandidate,
 	cpuCount,
@@ -477,6 +478,47 @@ describe("late-binding capacity and 2-host racing", () => {
 		);
 		expect(reuse.allBusy).toBeUndefined();
 		expect(reuse.chosen?.host).toBe("ubu1");
+	});
+
+	// issue 55: ubu1's cladefsd could not reach its bucket, yet runs kept landing on it.
+	it("steers away from a node whose cladefsd holds, and waits rather than fork a workspace there", () => {
+		const cladefsdFailing = create(AdmissionSchema, {
+			holding: true,
+			reason: "cladefsd's bucket requests have failed for 3m0s",
+			signals: [
+				create(AdmissionSignalSchema, {
+					name: "cladefsd",
+					holding: true,
+					detail: "bucket requests failing, no data moved: 70 of 70 failed in 3m0s",
+				}),
+			],
+		});
+		const cpuHolding = create(AdmissionSchema, {
+			holding: true,
+			reason: "CPU pressure 70%",
+			signals: [create(AdmissionSignalSchema, { name: "cpu-pressure", holding: true })],
+		});
+		const ubu = vmNode({ host: "ubu1", mine: "", warm: true, admission: cladefsdFailing });
+		const other = vmNode({ host: "vm1", mine: "", warm: false });
+
+		// Another node with room takes it, though ubu1 is warm.
+		expect(
+			chooseCandidate([ubu, other], undefined, [], true, { waitForCapacity: false }).chosen?.host,
+		).toBe("vm1");
+
+		// With no node free, a detached run goes to the node that holds for CPU, which lifts
+		// by itself, not the one whose cladefsd may stay broken until someone restarts it.
+		const busy = vmNode({ host: "vm1", mine: "", warm: false, admission: cpuHolding });
+		expect(
+			chooseCandidate([ubu, busy], undefined, [], true, { waitForCapacity: false }).chosen?.host,
+		).toBe("vm1");
+		const parts = candidateParts(ubu).map((p) => [p.name, p.value]);
+		expect(parts).toContainEqual(["cladefsd", 10]);
+
+		// The only fit node: a new workspace waits for it rather than sit preparing there.
+		const only = chooseCandidate([ubu], undefined, [], true, { waitForCapacity: false });
+		expect(only.allBusy).toBe(true);
+		expect(only.chosen).toBeUndefined();
 	});
 });
 

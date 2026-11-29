@@ -15,9 +15,18 @@ export const SIGNAL_LABEL: Record<string, string> = {
   "disk-free": "Disk free",
   "cladefs-memory": "cladefs memory",
   "cladefs-disk": "cladefs disk allowance",
+  cladefsd: "cladefsd failing",
 };
 
-const fmt = (s: AdmissionSignal, v: number) => (s.unit === "bytes" ? bytes(v) : `${v.toFixed(0)}%`);
+const fmt = (s: AdmissionSignal, v: number) => {
+  switch (s.unit) {
+    case "bytes":
+      return bytes(v);
+    case "s":
+      return duration(v);
+  }
+  return `${v.toFixed(0)}%`;
+};
 
 /** What the limit of a signal is, as the worker applies it. */
 export function signalRule(s: AdmissionSignal): string {

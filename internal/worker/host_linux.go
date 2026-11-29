@@ -49,7 +49,7 @@ func prepareHost(ctx context.Context, h hostPrep) error {
 	}
 	var cladefsFloor int64
 	if b := h.ecfg.cladefs(); b != nil {
-		if osStats := b.SampleObjectStore(ctx); osStats != nil {
+		if osStats, err := b.SampleObjectStore(ctx); err == nil && osStats != nil {
 			cladefsFloor = int64(osStats.GetExtentCacheFloorBytes())
 		}
 	}

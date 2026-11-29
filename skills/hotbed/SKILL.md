@@ -233,8 +233,10 @@ workers keep running meanwhile, and what happened reaches `poll` once the contro
   project's cached warm base.
 - A saturated node holds new work: once its CPU pressure reaches 60%, commands queue until it is
   under 30% and has not reached 60% for 30 seconds (measurements, on CPUs of their own, are not
-  held). The controller sends new workspaces to less loaded nodes. `hotbed ps` says why a command
-  waits; `hotbed node show HOST` shows every signal against its limit.
+  held). The controller sends new workspaces to less loaded nodes. A node whose cladefsd has not
+  reached its bucket or not answered for 3 minutes holds too (signal `cladefsd`), until it does
+  again; a workspace forked while cladefsd restarts waits for the next one. `hotbed ps` says why
+  a command waits; `hotbed node show HOST` shows every signal against its limit.
 - A new workspace (a `--fork`, or a session's first on a node) goes only to a node with the disk
   for it: as much as the project's recent workspaces held, learned as they are released (`disk ~`
   in `hotbed placements`), beside what the node keeps free (5%) and keeps for its other workspaces

@@ -28,7 +28,8 @@ var formatFuncs = template.FuncMap{
 		return Clock(ms)
 	},
 	// signal renders an admission signal's value against its limit:
-	// "72% (holds at 60%, resumes under 30%)", "3.1 GiB free (holds under 5.0 GiB)".
+	// "72% (holds at 60%, resumes under 30%)", "3.1 GiB free (holds under 5.0 GiB)",
+	// "1m30s (holds at 3m0s)".
 	"signal": func(v any) string {
 		m, _ := v.(map[string]any)
 		value, _ := m["value"].(float64)
@@ -37,8 +38,11 @@ var formatFuncs = template.FuncMap{
 		floor, _ := m["floor"].(bool)
 		unit, _ := m["unit"].(string)
 		f := func(x float64) string {
-			if unit == "bytes" {
+			switch unit {
+			case "bytes":
 				return fmt.Sprintf("%.1f GiB", x/(1<<30))
+			case "s":
+				return (time.Duration(x) * time.Second).String()
 			}
 			return fmt.Sprintf("%.0f%%", x)
 		}

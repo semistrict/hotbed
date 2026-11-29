@@ -1385,7 +1385,7 @@ func (e *Engine) focusSessionLocked() string {
 }
 
 // admissionBlocker says why c cannot start now, as a kind (preparing,
-// measurement, behind-measurement, quiet, cladefs-memory, disk, memory,
+// measurement, behind-measurement, quiet, cladefsd, cladefs-memory, disk, memory,
 // pressure, cpu) and a reason with the numbers as they are, or "" if it can;
 // and whether a measurement's reason holds up the work queued after it: it
 // waits for room that work would take. ahead is the oldest measurement still
@@ -1465,9 +1465,12 @@ func (e *Engine) room(c *command) (kind, reason string) {
 }
 
 // roomFor checks node capacity for c, measuring physical memory by mem when
-// hasMem: cladefsd memory starvation, disk, memory reservations, physical memory headroom,
-// and memory and CPU pressure. Call with e.mu held.
+// hasMem: a cladefsd that cannot do its job, cladefsd memory starvation, disk, memory
+// reservations, physical memory headroom, and memory and CPU pressure. Call with e.mu held.
 func (e *Engine) roomFor(c *command, mem sysinfo.Mem, hasMem bool) (kind, reason string) {
+	if e.cladefsd.holding {
+		return "cladefsd", "waiting: " + e.cladefsd.reason(e.now())
+	}
 	if cladefsHeld, cladefsReason := e.cladefsMemoryStarved(); cladefsHeld {
 		return "cladefs-memory", "waiting: " + cladefsReason
 	}

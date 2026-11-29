@@ -778,6 +778,17 @@ func IsResourceExhausted(err error) bool {
 	return status.Code(err) == codes.ResourceExhausted
 }
 
+// IsUnavailable reports whether err is cladefsd not answering: its control
+// socket missing (between one daemon and the next), the connection lost, or
+// a daemon draining as it is about to exit, which refuses new calls.
+func IsUnavailable(err error) bool {
+	var st interface{ GRPCStatus() *status.Status }
+	if errors.As(err, &st) && st.GRPCStatus().Code() == codes.Unavailable {
+		return true
+	}
+	return status.Code(err) == codes.Unavailable
+}
+
 func isNotFound(err error) bool {
 	if errors.Is(err, syscall.ENOENT) {
 		return true

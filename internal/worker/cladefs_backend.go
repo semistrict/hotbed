@@ -45,7 +45,9 @@ type cladefsBackend interface {
 	// backend cannot take workspaces.
 	RuntimesForHeartbeat() []string
 	HeartbeatMeta() (peerAddr string, incarnation uint64, held []*pb.SharedBase, retired []*pb.CladefsCell)
-	SampleObjectStore(ctx context.Context) *pb.ObjectStoreStats
+	// SampleObjectStore samples its cladefsd's counters; nil, nil before it
+	// has a cladefsd to ask, and the error when cladefsd did not answer.
+	SampleObjectStore(ctx context.Context) (*pb.ObjectStoreStats, error)
 	ApplyHeartbeat(ctx context.Context, peers []string, decommission []uint64, retire []*pb.CladefsCell)
 	heldBases() *heldBases
 	labels() cladefsLabels
@@ -298,7 +300,7 @@ func (c *cladefsCore) HeartbeatMeta() (peerAddr string, incarnation uint64, held
 
 // SampleObjectStore fetches cumulative cladefsd R2 object-store counters and
 // the peer mesh this worker last applied.
-func (c *cladefsCore) SampleObjectStore(ctx context.Context) *pb.ObjectStoreStats {
+func (c *cladefsCore) SampleObjectStore(ctx context.Context) (*pb.ObjectStoreStats, error) {
 	return sampleCladefsObjectStore(ctx, c.currentStore(), c.metricsURL, c.peer.settings().peerAddr, c.link.Peers())
 }
 
@@ -864,10 +866,18 @@ var (
 	cladefsMemoryWaitMaxWait = maxQueueWait
 )
 
+// cladefsdRestartWait bounds how long workspace preparation waits for a
+// cladefsd that does not answer (board 14866): one restarting drains for up
+// to cladefsd.service's TimeoutStopSec (90s), refusing new calls, and the
+// next recovers its cells before it serves its socket (cladefsdStartWait).
+// One that stays away past it is not restarting, and the workspace fails,
+// saying so.
+var cladefsdRestartWait = 90*time.Second + cladefsdStartWait
+
 // prepareCladefsCell calls b.PrepareWorkspace, retrying with backoff while
-// cladefsd reports ResourceExhausted (host memory full) instead of permanently
-// failing the workspace. While waiting, it updates w's reason so WatchWorkspace
-// callers see why preparation is held.
+// cladefsd reports ResourceExhausted (host memory full) or does not answer
+// (it restarts) instead of failing the workspace at once. While waiting, it
+// updates w's reason so WatchWorkspace callers see why preparation is held.
 func (e *Engine) prepareCladefsCell(
 	ctx context.Context,
 	w *workspace,
@@ -882,29 +892,45 @@ func (e *Engine) prepareCladefsCell(
 	if delay <= 0 {
 		delay = time.Second
 	}
-	maxWait := cladefsMemoryWaitMaxWait
-	if maxWait <= 0 {
-		maxWait = maxQueueWait
-	}
 	for {
 		cell, err := b.PrepareWorkspace(ctx, wsID, fromRef, fencingToken, captureBase)
-		if err == nil || !cladefs.IsResourceExhausted(err) {
-			return cell, err
+		var waitReason string
+		var maxWait time.Duration
+		switch {
+		case err == nil:
+			return cell, nil
+		case cladefs.IsResourceExhausted(err):
+			waitReason, maxWait = "waiting for cladefsd host memory headroom (daemon memory full)", cladefsMemoryWaitMaxWait
+			if maxWait <= 0 {
+				maxWait = maxQueueWait
+			}
+		case cladefs.IsUnavailable(err):
+			// A daemon that refused the fork as it drained, or whose socket is
+			// gone, never ran it. One that went away mid-fork may have made the
+			// cell: an ephemeral one, local, ReconcileOrphans reaps.
+			waitReason, maxWait = "waiting for cladefsd to answer again (it restarts, or is down)", cladefsdRestartWait
+		default:
+			return nil, err
 		}
 		if waitStarted.IsZero() {
 			waitStarted = e.now()
 		}
-		if ctx.Err() != nil || e.now().Sub(waitStarted) >= maxWait {
+		if ctx.Err() != nil {
 			return nil, err
 		}
-		waitReason := "waiting for cladefsd host memory headroom (daemon memory full)"
+		if waited := e.now().Sub(waitStarted); waited >= maxWait {
+			if cladefs.IsUnavailable(err) {
+				return nil, &cladefsdDownError{waited: waited.Round(time.Second), err: err}
+			}
+			return nil, err
+		}
 		e.mu.Lock()
 		if w.ws().State == preparing && !w.releasing && w.ws().Reason != waitReason {
 			w.ws().Reason = waitReason
 			e.saveWorkspace(w, change{what: "waiting", detail: waitReason})
 		}
 		e.mu.Unlock()
-		slog.Info("cladefsd host memory full while preparing workspace; waiting for headroom", "workspace", wsID, "retryIn", delay, "err", err)
+		slog.Info("preparing workspace waits for cladefsd", "workspace", wsID, "why", waitReason, "retryIn", delay, "err", err)
 		t := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
@@ -915,6 +941,19 @@ func (e *Engine) prepareCladefsCell(
 		delay = min(delay*2, 5*time.Second)
 	}
 }
+
+// cladefsdDownError is a workspace's preparation giving up on a cladefsd
+// that did not answer for cladefsdRestartWait.
+type cladefsdDownError struct {
+	waited time.Duration
+	err    error
+}
+
+func (e *cladefsdDownError) Error() string {
+	return fmt.Sprintf("cladefsd did not answer for %s: %v", e.waited, e.err)
+}
+
+func (e *cladefsdDownError) Unwrap() error { return e.err }
 
 // createCladefsWorkspace creates a workspace on b from the project's warm base
 // (or the bare OS base image on a cold project / --fresh), without touching the
@@ -1088,6 +1127,9 @@ func (e *Engine) createCladefsWorkspace(ctx context.Context, req *pb.CreateWorks
 			return
 		}
 		if err != nil {
+			if cladefs.IsUnavailable(err) {
+				w.ws().Suggestion = fmt.Sprintf("cladefsd on %s does not answer: check it (systemctl status cladefsd, journalctl -u cladefsd), then run again", e.cfg.Host)
+			}
 			e.failWorkspaceLocked(w, l.failed+": "+err.Error())
 			e.mu.Unlock()
 			return

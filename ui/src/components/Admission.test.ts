@@ -23,6 +23,7 @@ describe("signalRule", () => {
     expect(
       signalRule(create(AdmissionSignalSchema, { ...cpu, name: "disk-free", unit: "bytes", floor: true, limit: 5 * 1024 ** 3, resume: 10 * 1024 ** 3 })),
     ).toBe("holds under 5 GiB · resumes above 10 GiB");
+    expect(signalRule(create(AdmissionSignalSchema, { ...cpu, name: "cladefsd", unit: "s", limit: 180, resume: 0 }))).toBe("holds at 3m 0s");
   });
 });
 

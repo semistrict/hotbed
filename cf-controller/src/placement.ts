@@ -8,6 +8,7 @@ import {
 	PlacementDecisionSchema,
 	PlacementSchema,
 	type Admission,
+	type AdmissionSignal,
 	type Base,
 	type Command,
 	type CostPart,
@@ -130,9 +131,10 @@ function candidateDiskShort(c: Candidate, p?: Placement): boolean {
 
 /**
  * Whether the node lacks, for long, what a new workspace needs: its cladefs
- * daemon refuses new cells while host memory is full, or it is short of
- * disk. Neither passes in the minutes the run would wait there: other
- * workspaces must end first. Such a node is never given a run to wait on;
+ * daemon refuses new cells while host memory is full, cannot reach its
+ * bucket or does not answer (cladefsd, issue 55), or it is short of disk.
+ * None passes in the minutes the run would wait there: other workspaces must
+ * end first, or someone must restart cladefsd. Such a node is never given a run to wait on;
  * the run waits at the controller instead, where any node that frees up can
  * take it.
  */
@@ -140,10 +142,17 @@ function candidateLacksRoomToFork(c: Candidate, p?: Placement): boolean {
 	if (c.mine) return false;
 	return (
 		candidateHoldsOn(c, "cladefs-memory") ||
+		candidateHoldsOn(c, "cladefsd") ||
 		candidateHoldsOn(c, "disk-free") ||
 		candidateHoldsOn(c, "cladefs-disk") ||
 		candidateDiskShort(c, p)
 	);
+}
+
+/** The node's cladefsd signal while it holds: its cladefsd cannot do its job. */
+function candidateCladefsdFailing(c: Candidate): AdmissionSignal | undefined {
+	if (!c.admission?.holding) return undefined;
+	return c.admission.signals.find((s) => s.holding && s.name === "cladefsd");
 }
 
 function candidateHolds(c: Candidate, p?: Placement): boolean {
@@ -209,6 +218,13 @@ export function candidateParts(c: Candidate, p?: Placement, archPref?: ArchPrefe
 	}
 	if (candidateHolds(c, p)) {
 		add("holding", HOLDING_COST, `it holds new work: ${c.admission?.reason ?? ""}`);
+	}
+	// A hold that lifts by itself (CPU, memory) is worth waiting behind; a
+	// cladefsd that cannot reach its bucket or answer may stay so until
+	// someone restarts it, so it ranks with a node whose base failed.
+	const cladefsd = candidateCladefsdFailing(c);
+	if (cladefsd) {
+		add("cladefsd", BROKEN_COST, `its cladefsd cannot do its job: ${cladefsd.detail}`);
 	}
 	if (c.parked > 0) {
 		add(
@@ -569,7 +585,7 @@ function pickFromFit(
 	}
 	// Even on a single fit node (pinned) or a detached run (!waitForCapacity),
 	// a run whose new workspace a node lacks room for for long (its disk, or
-	// its cladefs daemon's host memory) does not go there to wait out the
+	// its cladefs daemon's host memory, bucket or answers) does not go there to wait out the
 	// queue limit: it goes to one that only lacks room for now, or, if every
 	// fit node lacks it, waits at the controller until any frees up.
 	const forkable = ranked.filter((c) => !candidateLacksRoomToFork(c, p));

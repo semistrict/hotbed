@@ -125,9 +125,13 @@ func (e *Engine) swapFullLocked(mem sysinfo.Mem, hasMem bool) (bool, string) {
 }
 
 // nodeHold is what holds every new command on the node now, whatever it
-// would need, or "": cladefsd memory starvation, saturated CPUs, memory
-// pressure, a full fixed swap cap, or a full disk. Call with e.mu held.
+// would need, or "": a cladefsd that cannot do its job, cladefsd memory
+// starvation, saturated CPUs, memory pressure, a full fixed swap cap, or a
+// full disk. Call with e.mu held.
 func (e *Engine) nodeHold() (kind, reason string) {
+	if e.cladefsd.holding {
+		return "cladefsd", e.cladefsd.reason(e.now())
+	}
 	if cladefsHeld, cladefsReason := e.cladefsMemoryStarved(); cladefsHeld {
 		return "cladefs-memory", cladefsReason
 	}
@@ -291,6 +295,9 @@ func (e *Engine) admission() *pb.Admission {
 			Holding: e.governedFull(), Waiting: waiting["cladefs-disk"],
 			Detail: "what the VMs' cells commit (what they hold, and three times what they hold unframed or in open extents) of what cladefsd's disk governor allows them; it refuses their writes past it, ENOSPC to the guest",
 		})
+	}
+	if e.cladefsd.sampled() {
+		a.Signals = append(a.Signals, e.cladefsd.signal(now, waiting["cladefsd"]))
 	}
 	if os := e.objectStore; os != nil && (os.GetMemoryFull() || os.GetExtentCacheFloorBytes() > 0) {
 		cladefsHeld, _ := e.cladefsMemoryStarved()

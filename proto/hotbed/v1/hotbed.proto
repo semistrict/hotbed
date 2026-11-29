@@ -666,8 +666,10 @@ message Admission {
 }
 
 message AdmissionSignal {
-  // cpu-pressure, memory-pressure, memory-reserved, disk-free, cladefs-memory
-  // or cladefs-disk.
+  // cpu-pressure, memory-pressure, memory-reserved, disk-free,
+  // cladefs-memory, cladefs-disk or cladefsd (how long the node's cladefsd
+  // has failed to reach its bucket or to answer, which holds new work at the
+  // limit).
   string name = 1;
   double value = 2;
   // Work waits at this value (above it; under it when floor).
@@ -675,7 +677,7 @@ message AdmissionSignal {
   // Held work starts again only under this (cpu-pressure); 0 when work
   // starts again as soon as the value is back within its limit.
   double resume = 4;
-  // "%" or "bytes".
+  // "%", "bytes" or "s" (seconds).
   string unit = 5;
   // The limit is a minimum: work waits while the value is under it.
   bool floor = 6;
@@ -1490,6 +1492,10 @@ message Workspace {
   // measured, and as it was released: what a new workspace of its project is
   // expected to need (Placement.disk_estimate_bytes).
   int64 disk_peak_bytes = 33;
+  // What to do about its failure, when its worker knows the cause is not a
+  // setup step (a cladefsd that did not answer); empty otherwise, when the
+  // CLI says to fix the failing step.
+  string suggestion = 34;
 }
 
 // One repo of a workspace, at /work/<repo>.

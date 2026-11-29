@@ -2888,8 +2888,10 @@ func (x *Admission) GetQueued() int32 {
 
 type AdmissionSignal struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// cpu-pressure, memory-pressure, memory-reserved, disk-free, cladefs-memory
-	// or cladefs-disk.
+	// cpu-pressure, memory-pressure, memory-reserved, disk-free,
+	// cladefs-memory, cladefs-disk or cladefsd (how long the node's cladefsd
+	// has failed to reach its bucket or to answer, which holds new work at the
+	// limit).
 	Name  string  `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
 	Value float64 `protobuf:"fixed64,2,opt,name=value,proto3" json:"value,omitempty"`
 	// Work waits at this value (above it; under it when floor).
@@ -2897,7 +2899,7 @@ type AdmissionSignal struct {
 	// Held work starts again only under this (cpu-pressure); 0 when work
 	// starts again as soon as the value is back within its limit.
 	Resume float64 `protobuf:"fixed64,4,opt,name=resume,proto3" json:"resume,omitempty"`
-	// "%" or "bytes".
+	// "%", "bytes" or "s" (seconds).
 	Unit string `protobuf:"bytes,5,opt,name=unit,proto3" json:"unit,omitempty"`
 	// The limit is a minimum: work waits while the value is under it.
 	Floor bool `protobuf:"varint,6,opt,name=floor,proto3" json:"floor,omitempty"`
@@ -7435,6 +7437,10 @@ type Workspace struct {
 	// measured, and as it was released: what a new workspace of its project is
 	// expected to need (Placement.disk_estimate_bytes).
 	DiskPeakBytes int64 `protobuf:"varint,33,opt,name=disk_peak_bytes,json=diskPeakBytes,proto3" json:"disk_peak_bytes,omitempty"`
+	// What to do about its failure, when its worker knows the cause is not a
+	// setup step (a cladefsd that did not answer); empty otherwise, when the
+	// CLI says to fix the failing step.
+	Suggestion    string `protobuf:"bytes,34,opt,name=suggestion,proto3" json:"suggestion,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -7635,6 +7641,13 @@ func (x *Workspace) GetDiskPeakBytes() int64 {
 		return x.DiskPeakBytes
 	}
 	return 0
+}
+
+func (x *Workspace) GetSuggestion() string {
+	if x != nil {
+		return x.Suggestion
+	}
+	return ""
 }
 
 // One repo of a workspace, at /work/<repo>.
@@ -41630,7 +41643,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x04repo\x18\x01 \x01(\tR\x04repo\x12\x16\n" +
 	"\x06commit\x18\x02 \x01(\tR\x06commit\x12\x18\n" +
 	"\amessage\x18\x03 \x01(\tR\amessage\x12\x1c\n" +
-	"\ttoolchain\x18\x04 \x01(\tR\ttoolchain\"\xdc\a\n" +
+	"\ttoolchain\x18\x04 \x01(\tR\ttoolchain\"\xfc\a\n" +
 	"\tWorkspace\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x17\n" +
 	"\abase_id\x18\x03 \x01(\tR\x06baseId\x12\x17\n" +
@@ -41659,7 +41672,10 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\tplacement\x18\x1e \x01(\v2\x1c.hotbed.v1.PlacementDecisionR\tplacement\x12!\n" +
 	"\fcapture_base\x18\x1f \x01(\bR\vcaptureBase\x12*\n" +
 	"\x0esetup_revision\x18  \x01(\x03H\x00R\rsetupRevision\x88\x01\x01\x12&\n" +
-	"\x0fdisk_peak_bytes\x18! \x01(\x03R\rdiskPeakBytesB\x11\n" +
+	"\x0fdisk_peak_bytes\x18! \x01(\x03R\rdiskPeakBytes\x12\x1e\n" +
+	"\n" +
+	"suggestion\x18\" \x01(\tR\n" +
+	"suggestionB\x11\n" +
 	"\x0f_setup_revisionJ\x04\b\x02\x10\x03J\x04\b\x06\x10\aJ\x04\b\a\x10\bJ\x04\b\b\x10\tJ\x04\b\t\x10\n" +
 	"J\x04\b\n" +
 	"\x10\vJ\x04\b\x11\x10\x12J\x04\b\x13\x10\x14J\x04\b\x16\x10\x17R\arepo_idR\x06branchR\x04headR\vbase_commitR\x04treeR\rfiles_changedR\x04pathR\bsync_dirR\tnode_addr\"\xfb\x01\n" +
