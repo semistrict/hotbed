@@ -217,8 +217,9 @@ type heldBases struct {
 	// Projects whose held base this node built since a heartbeat last told
 	// the controller of it: newer than any the controller hands out.
 	fresh   map[string]bool
-	retired []*pb.CladefsCell // deleted as the controller asked, not yet reported
-	locks   sync.Map          // project -> *sync.Mutex, held while its base freshens
+	retired []*pb.CladefsCell  // deleted as the controller asked, not yet reported
+	deletes *bucketCellDeletes // paces those deletes; shared with the baseRetirer
+	locks   sync.Map           // project -> *sync.Mutex, held while its base freshens
 }
 
 // load reads the bases cached in dir, keeping tenant's, and keeps them there from now on.
@@ -381,20 +382,41 @@ func (h *heldBases) delivered(held []*pb.SharedBase, retired []*pb.CladefsCell) 
 
 // retire deletes from the shared bucket the base cells the controller asks it
 // to, but never one this node holds: its ask may predate this node taking it up.
-func (h *heldBases) retire(ctx context.Context, store *cladefs.Store, cells []*pb.CladefsCell) {
+// A cell whose delete keeps failing is asked for again only as its backoff
+// allows, and is reported retired once given up on, so the controller stops
+// asking (bucketCellDeletes).
+func (h *heldBases) retire(ctx context.Context, store *cladefs.Store, cells []*pb.CladefsCell, now time.Time) {
+	deletes := h.deleter()
 	for _, c := range cells {
 		if h.holds(c.GetTenant(), c.GetCell()) {
 			continue
 		}
-		if err := store.DeleteBucketCell(ctx, c.GetTenant(), c.GetCell()); err != nil {
+		err := deletes.delete(ctx, store, c.GetTenant(), c.GetCell(), now)
+		switch {
+		case errors.Is(err, errDeleteDeferred):
+			continue
+		case errors.Is(err, errDeleteGivenUp):
+			slog.Error("retire project base cell: given up; reporting it retired so the controller stops asking", "baseId", c.GetBaseId(), "tenant", c.GetTenant(), "cell", c.GetCell(), "err", err)
+		case err != nil:
 			slog.Warn("retire project base cell failed; the controller asks again", "baseId", c.GetBaseId(), "tenant", c.GetTenant(), "cell", c.GetCell(), "err", err)
 			continue
+		default:
+			slog.Info("retired project base cell", "baseId", c.GetBaseId(), "tenant", c.GetTenant(), "cell", c.GetCell())
 		}
-		slog.Info("retired project base cell", "baseId", c.GetBaseId(), "tenant", c.GetTenant(), "cell", c.GetCell())
 		h.mu.Lock()
 		h.retired = append(h.retired, clone(c))
 		h.mu.Unlock()
 	}
+}
+
+// deleter is h's bucketCellDeletes, made on first use when none was given.
+func (h *heldBases) deleter() *bucketCellDeletes {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.deletes == nil {
+		h.deletes = &bucketCellDeletes{}
+	}
+	return h.deletes
 }
 
 // baseRequest asks for a project's base on this node, whatever its runtime.

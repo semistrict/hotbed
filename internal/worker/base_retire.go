@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -42,6 +43,17 @@ type baseRetirer struct {
 	graceSet bool
 	cacheDir string
 	pending  []retiredBase
+	deletes  *bucketCellDeletes // paces deletes; shared with heldBases
+}
+
+// deleter is r's bucketCellDeletes, made on first use when none was given.
+func (r *baseRetirer) deleter() *bucketCellDeletes {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.deletes == nil {
+		r.deletes = &bucketCellDeletes{}
+	}
+	return r.deletes
 }
 
 func (r *baseRetirer) setGrace(d time.Duration) {
@@ -146,15 +158,24 @@ func (r *baseRetirer) sweep(ctx context.Context, store *cladefs.Store, now time.
 		return
 	}
 
+	deletes := r.deleter()
 	deleted := make(map[[2]uint64]bool, len(due))
 	for _, entry := range due {
-		if err := store.DeleteBucketCell(ctx, entry.Tenant, entry.Cell); err != nil {
+		err := deletes.delete(ctx, store, entry.Tenant, entry.Cell, now)
+		switch {
+		case errors.Is(err, errDeleteDeferred):
+			continue
+		case errors.Is(err, errDeleteGivenUp):
+			slog.Error("retire superseded R2 base cell: given up; it stays in the bucket",
+				"baseId", entry.BaseID, "tenant", entry.Tenant, "cell", entry.Cell, "err", err)
+		case err != nil:
 			slog.Warn("retire superseded R2 base cell failed; will retry",
 				"baseId", entry.BaseID, "tenant", entry.Tenant, "cell", entry.Cell, "err", err)
 			continue
+		default:
+			slog.Info("retired superseded R2 base cell",
+				"baseId", entry.BaseID, "tenant", entry.Tenant, "cell", entry.Cell)
 		}
-		slog.Info("retired superseded R2 base cell",
-			"baseId", entry.BaseID, "tenant", entry.Tenant, "cell", entry.Cell)
 		deleted[[2]uint64{entry.Tenant, entry.Cell}] = true
 	}
 	if len(deleted) == 0 {

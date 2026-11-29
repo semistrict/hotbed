@@ -204,7 +204,11 @@ type cladefsCore struct {
 }
 
 func newCladefsCore(flavor cladefsFlavor, peer cladefsPeer, workerDir string) cladefsCore {
-	return cladefsCore{cladefsFlavor: flavor, peer: peer, workerDir: workerDir, baseImages: map[string]cladefs.CellRef{}}
+	deletes := &bucketCellDeletes{}
+	return cladefsCore{
+		cladefsFlavor: flavor, peer: peer, workerDir: workerDir, baseImages: map[string]cladefs.CellRef{},
+		held: heldBases{deletes: deletes}, retirer: baseRetirer{deletes: deletes},
+	}
 }
 
 func (c *cladefsCore) currentStore() *cladefs.Store { return c.store.Load() }
@@ -250,8 +254,9 @@ func (c *cladefsCore) ApplyHeartbeat(ctx context.Context, peers []string, decomm
 		return
 	}
 	c.link.sync(ctx, st, c.peer.settings().peerAddr, peers, decommission)
-	c.held.retire(ctx, st, retire)
-	c.retirer.sweep(ctx, st, time.Now())
+	now := time.Now()
+	c.held.retire(ctx, st, retire, now)
+	c.retirer.sweep(ctx, st, now)
 }
 
 // cacheDir is where the backend keeps what it knows of its bases across

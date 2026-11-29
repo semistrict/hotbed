@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"testing"
+	"time"
 
 	cladefsdv1 "github.com/semistrict/cladefs/go/cladefsd/v1"
 	"google.golang.org/grpc/codes"
@@ -290,7 +291,7 @@ func TestHeldBasesRetireOnlyUnheldCells(t *testing.T) {
 	h.retire(ctx, store, []*pb.CladefsCell{
 		{Tenant: 3, Cell: 10, BaseId: "demo-held"},
 		{Tenant: 3, Cell: 11, BaseId: "demo-old"},
-	})
+	}, time.Now())
 	if len(api.deleteReqs) != 1 || api.deleteReqs[0].GetCell() != 11 {
 		t.Fatalf("deleted %+v, want only cell 11", api.deleteReqs)
 	}
@@ -328,5 +329,58 @@ func TestHoldKeepsAFreshBaseAgainstOlderPicks(t *testing.T) {
 	h.delivered(held, retired)
 	if got := h.hold("demo", ref(5), false, false); got.Ref.Cell != 5 {
 		t.Fatalf("a base the controller has heard of kept its place: holds %d, want 5", got.Ref.Cell)
+	}
+}
+
+// A retired cell whose delete keeps failing is not asked for again at each
+// heartbeat: on ubu1 (board 14865) a TakeCell that answered ESTALE then hung
+// was retried every 15 s until hung calls wedged cladefsd. Its tries back off,
+// doubling from a minute, and once given up on it is reported retired, so the
+// controller stops asking.
+func TestRetireBacksOffACellThatWillNotDelete(t *testing.T) {
+	ctx := t.Context()
+	api := &fakeRetireCladefsClient{deleteErr: func(*cladefsdv1.DeleteCellRequest) error {
+		return status.Error(codes.DeadlineExceeded, "context deadline exceeded")
+	}}
+	store, err := cladefs.NewStore(ctx, cladefs.Config{CellRoot: filepath.Join(t.TempDir(), "cells")}, api, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var h heldBases
+	stuck := []*pb.CladefsCell{{Tenant: 3, Cell: 11, BaseId: "demo-old"}}
+	t0 := time.Unix(1_800_000_000, 0)
+
+	// Heartbeats every 15 s for its first minute: one try.
+	for at := time.Duration(0); at < time.Minute; at += 15 * time.Second {
+		h.retire(ctx, store, stuck, t0.Add(at))
+	}
+	if len(api.deleteReqs) != 1 {
+		t.Fatalf("deletes in the first minute = %d, want 1 then backing off", len(api.deleteReqs))
+	}
+	// Each later try waits twice as long: 1m, 2m, 4m, ... (from the try before).
+	at, wait := time.Minute, time.Minute
+	for try := 2; try <= deleteMaxTries; try++ {
+		h.retire(ctx, store, stuck, t0.Add(at-time.Second))
+		if len(api.deleteReqs) != try-1 {
+			t.Fatalf("try %d came early, at %s", try, at-time.Second)
+		}
+		h.retire(ctx, store, stuck, t0.Add(at))
+		if len(api.deleteReqs) != try {
+			t.Fatalf("try %d did not come at %s: %d deletes", try, at, len(api.deleteReqs))
+		}
+		if _, retired := h.report(runtime.KindVM); try < deleteMaxTries && len(retired) != 0 {
+			t.Fatalf("reported retired after %d failed tries: %+v", try, retired)
+		}
+		wait = min(wait*2, deleteBackoffMax)
+		at += wait
+	}
+	if _, retired := h.report(runtime.KindVM); len(retired) != 1 || retired[0].GetCell() != 11 {
+		t.Fatalf("after %d failed tries reported retired %+v, want cell 11 given up on", deleteMaxTries, retired)
+	}
+	h.retire(ctx, store, stuck, t0.Add(at))
+	if len(api.deleteReqs) != deleteMaxTries+1 {
+		// A fresh ask (the controller had not heard yet) starts over: fine,
+		// but at most one try, then backing off again.
+		t.Fatalf("deletes after giving up = %d", len(api.deleteReqs))
 	}
 }
