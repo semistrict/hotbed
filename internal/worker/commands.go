@@ -1011,7 +1011,8 @@ func (e *Engine) admit(ctx context.Context) {
 			continue
 		}
 		kind, reason, holds := e.admissionBlockerFor(c, ahead, holder, mem, hasMem)
-		e.noteMeasurementWait(c, kind)
+		e.noteUncountedWait(c, kind)
+		e.noteMeasurementWaitedOut(c, kind)
 		// A command sizing its VM may boot it again at its size: nothing else
 		// may use the VM meanwhile, until its unit has started.
 		var heldVM *sync.RWMutex
@@ -1791,9 +1792,55 @@ func (e *Engine) reap(ctx context.Context) {
 	}
 }
 
+// uncountedWait reports whether queued c, blocked as kind, waits on
+// something whose own time limit bounds the wait, so that it does not count
+// against maxQueueWait: a measurement, or its workspace's setup command,
+// which runs the steps it lacks under a base build's hard limit and can take
+// longer than maxQueueWait (a cladefs guest kernel alone is ~20m). Call with
+// e.mu held.
+func (e *Engine) uncountedWait(c *command, kind string) bool {
+	if waitsOnMeasurement(kind) {
+		return true
+	}
+	if kind != "preparing" {
+		return false
+	}
+	w, ok := e.workspaces[c.cmd().WorkspaceId]
+	if !ok || w.rec.SetupCommand == "" {
+		return false
+	}
+	setup, ok := e.commands[w.rec.SetupCommand]
+	return ok && (setup.cmd().State == queued || started(setup.cmd().State))
+}
+
+// noteUncountedWait starts or stops the part of queued c's wait that does not
+// count against maxQueueWait, as it now waits for kind (uncountedWait). Call
+// with e.mu held.
+func (e *Engine) noteUncountedWait(c *command, kind string) {
+	rec, now := c.rec, e.nowMs()
+	switch on := e.uncountedWait(c, kind); {
+	case on && rec.UncountedWaitSince == 0:
+		rec.UncountedWaitSince = now
+	case !on && rec.UncountedWaitSince != 0:
+		rec.UncountedWaitMs += now - rec.UncountedWaitSince
+		rec.UncountedWaitSince = 0
+	}
+}
+
+// queueCountedMs is how long queued c has waited that counts against
+// maxQueueWait: since it was queued, less its uncounted waits.
+func queueCountedMs(c *command, nowMs int64) int64 {
+	rec := c.rec
+	waited := nowMs - c.cmd().QueuedAt - rec.UncountedWaitMs
+	if rec.UncountedWaitSince != 0 {
+		waited -= nowMs - rec.UncountedWaitSince
+	}
+	return waited
+}
+
 // queueExpiredLocked reports whether a queued command has waited at least
-// maxQueueWait without starting, its waits on a measurement aside
-// (queueCountedMs). Call with e.mu held.
+// maxQueueWait without starting, its uncounted waits aside (queueCountedMs).
+// Call with e.mu held.
 func (e *Engine) queueExpiredLocked(c *command, nowMs int64) bool {
 	cmd := c.cmd()
 	return cmd.State == queued && cmd.QueuedAt > 0 && queueCountedMs(c, nowMs) >= maxQueueWait.Milliseconds()

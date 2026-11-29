@@ -82,11 +82,12 @@ message CommandRecord {
   int64 setup_revision = 19;
   map<string, string> setup_step_hashes = 20;
   string setup_hash = 21;
-  // Time it spent queued waiting on a measurement (one running, or one ahead
-  // of a measurement), which does not count against the queue limit: the
-  // measurement's own time limit bounds it. Since when it waits so now, or 0.
-  int64 measurement_wait_ms = 22;
-  int64 measurement_wait_since = 23;
+  // Time it spent queued in a wait that does not count against the queue
+  // limit, as something else's own time limit bounds it: on a measurement
+  // (one running, or one ahead of a measurement), or on its workspace's
+  // setup command. Since when it waits so now, or 0.
+  int64 uncounted_wait_ms = 22;
+  int64 uncounted_wait_since = 23;
   // The measurement it waited out, queued or held (parked) beside it: the
   // next measurement waits for it to end, so back-to-back measurements take
   // turns with the work they hold back. Empty if it waited out none.

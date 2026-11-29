@@ -132,8 +132,8 @@ func (e *Engine) workCores() float64 {
 // Kinds of wait (admissionBlocker) on a measurement: a command waiting for
 // one that runs, to keep its disks quiet (waitQuiet), and a measurement
 // waiting for another, running or queued before it (waitMeasurement). Time
-// queued so does not count against maxQueueWait: the measurements' own time
-// limits bound it, and nothing else can end it sooner.
+// queued so does not count against maxQueueWait (uncountedWait): the
+// measurements' own time limits bound it, and nothing else can end it sooner.
 const (
 	waitQuiet       = "quiet"
 	waitMeasurement = "after-measurement"
@@ -143,35 +143,15 @@ func waitsOnMeasurement(kind string) bool {
 	return kind == waitQuiet || kind == waitMeasurement
 }
 
-// noteMeasurementWait starts or stops the part of queued c's wait that does
-// not count against maxQueueWait, as it now waits for kind, and records the
-// measurement it waits out beside, which the next measurement lets it finish
-// before starting (turnAhead). Call with e.mu held.
-func (e *Engine) noteMeasurementWait(c *command, kind string) {
-	rec, now := c.rec, e.nowMs()
-	switch on := waitsOnMeasurement(kind); {
-	case on && rec.MeasurementWaitSince == 0:
-		rec.MeasurementWaitSince = now
-	case !on && rec.MeasurementWaitSince != 0:
-		rec.MeasurementWaitMs += now - rec.MeasurementWaitSince
-		rec.MeasurementWaitSince = 0
-	}
+// noteMeasurementWaitedOut records the measurement queued c waits out beside
+// as it now waits for kind, which the next measurement lets it finish before
+// starting (turnAhead). Call with e.mu held.
+func (e *Engine) noteMeasurementWaitedOut(c *command, kind string) {
 	if kind == waitQuiet {
 		if m := e.measuring(); m != nil {
-			rec.WaitedOutMeasurement = m.cmd().Id
+			c.rec.WaitedOutMeasurement = m.cmd().Id
 		}
 	}
-}
-
-// queueCountedMs is how long queued c has waited that counts against
-// maxQueueWait: since it was queued, less its waits on a measurement.
-func queueCountedMs(c *command, nowMs int64) int64 {
-	rec := c.rec
-	waited := nowMs - c.cmd().QueuedAt - rec.MeasurementWaitMs
-	if rec.MeasurementWaitSince != 0 {
-		waited -= nowMs - rec.MeasurementWaitSince
-	}
-	return waited
 }
 
 // turnAhead is the oldest live command a measurement held back (it waited

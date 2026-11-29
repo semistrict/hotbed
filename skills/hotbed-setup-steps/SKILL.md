@@ -27,7 +27,9 @@ Existing workspaces get new and changed steps too. The controller keeps every re
 project's setup, and each workspace records the revision it has (its base's at first). When a
 session's workspace is handed out again after a step was added or changed, it runs just those
 steps before it is ready: `hotbed run` shows it preparing, and `hotbed ps -e` lists the `setup`
-command. Your work in it stays. `step add` already ran the step in your workspace, so that
+command. A run's command waits for it however long the steps take (the setup has a base
+build's time limit; the 15-minute queue limit does not count that wait). Your work in it stays.
+`step add` already ran the step in your workspace, so that
 workspace does not run it again. If a step fails there, the workspace stays usable with a note
 saying so, and the step runs again once the project's steps change. A workspace with a command
 or shell running catches up the next time it is handed out idle.

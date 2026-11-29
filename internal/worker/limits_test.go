@@ -467,3 +467,55 @@ func TestQueuedCommandCancelledAfter15Minutes(t *testing.T) {
 		}
 	})
 }
+
+// A command queued behind its workspace's setup command waits for it however
+// long the steps take: the setup's own hard limit bounds that wait, not the
+// 15-minute queue limit (a cladefs workspace's steps ran ~40m, guest-kernel
+// ~20m of it, and the run's command was cancelled at 15m with nothing run).
+// A workspace preparing for anything else still counts.
+func TestQueuedBehindItsWorkspaceSetupIsNotCancelledAt15Minutes(t *testing.T) {
+	now := time.Unix(1795300000, 0)
+	e := limited(t, &now)
+	if err := os.MkdirAll(filepath.Join(e.cfg.Store.(*fake.Store).Path("v2"), "work", "app"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	e.mu.Lock()
+	w := &workspace{rec: &pb.WorkspaceRecord{Workspace: &pb.Workspace{Id: "w2", Project: "app", Repos: []*pb.WorkspaceRepo{{Repo: "app"}}, State: idle}, Volume: "v2"}}
+	e.workspaces["w2"] = w
+	e.startSetupLocked(w, &pb.HostedProject{Name: "app", SetupRevision: 2}, []*pb.Step{{Name: "guest-kernel", Script: "sleep 3600"}})
+	setupID := w.rec.SetupCommand
+	e.mu.Unlock()
+	if hard := e.commands[setupID].cmd().GetLimits().GetHardLimitSeconds(); hard <= 0 {
+		t.Fatalf("setup command's hard limit = %d, want a base build's", hard)
+	}
+	e.admit(t.Context())
+	t.Cleanup(func() { e.cfg.Units.Stop(context.WithoutCancel(t.Context()), "hotbed-"+setupID) })
+	if got := e.commands[setupID].cmd().State; got != running {
+		t.Fatalf("setup command is %v", got)
+	}
+	if _, err := e.Exec(t.Context(), &pb.RunCommandRequest{Id: "c-after", WorkspaceId: "w2", Args: []string{"echo", "hi"}}); err != nil {
+		t.Fatal(err)
+	}
+	for at := time.Minute; at <= 40*time.Minute; at += time.Minute {
+		now = now.Add(time.Minute)
+		e.Sample()
+		e.admit(t.Context())
+		e.limit(t.Context())
+		if got, _ := e.Command("c-after"); got.State != queued {
+			t.Fatalf("c-after %s into its workspace's setup: %v (%s), want still queued", at, got.State, got.Reason)
+		}
+	}
+
+	// Preparing for anything else (no setup command) counts as before.
+	e.mu.Lock()
+	e.workspaces["w"].ws().State, e.workspaces["w"].ws().Reason = preparing, "forking its base"
+	e.mu.Unlock()
+	if _, err := e.Exec(t.Context(), &pb.RunCommandRequest{Id: "c-fork", WorkspaceId: "w", Args: []string{"echo", "hi"}}); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(15 * time.Minute)
+	e.admit(t.Context())
+	if got, _ := e.Command("c-fork"); got.State != cancelled || !strings.Contains(got.Reason, "nothing can queue for more than 15m") {
+		t.Fatalf("c-fork after 15m preparing with no setup: %v (%s), want cancelled", got.State, got.Reason)
+	}
+}

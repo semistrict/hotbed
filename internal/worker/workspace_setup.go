@@ -83,7 +83,9 @@ func (e *Engine) startSetupLocked(w *workspace, p *pb.HostedProject, steps []*pb
 		Command: &pb.Command{
 			Id: id, WorkspaceId: ws.Id, NodeId: e.cfg.NodeID,
 			Argv: "setup " + strings.Join(names, " "), Args: []string{"/bin/bash", "-c", setupScript(steps)}, Kind: "setup",
-			State: queued, QueuedAt: now, Limits: &pb.CommandLimits{CpuWeight: 100},
+			// A base build's hard limit: the same steps, and what bounds the
+			// commands that wait for it (uncountedWait).
+			State: queued, QueuedAt: now, Limits: &pb.CommandLimits{CpuWeight: 100, HardLimitSeconds: e.freshenBudget.hardLimitSeconds(false)},
 			SessionId: ws.SessionId, Runtime: e.workspaceRuntime(w),
 			Timeline: []*pb.CommandEvent{{At: now, What: "queued", Detail: fmt.Sprintf("to bring %s to setup revision %d", ws.Id, p.GetSetupRevision())}},
 		},
