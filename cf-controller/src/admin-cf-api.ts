@@ -7,6 +7,7 @@
 // Global multi-tenant objects (TenantRegistryDO) and account-wide Cloudflare
 // APIs are NEVER accessible here.
 
+import { callCollector } from "./collector.ts";
 import { commandDoName } from "./command-do.ts";
 import type { ControllerDO, ControllerEnv } from "./controller-do.ts";
 import type { DoSchemaInfo, DoSqlRpcResult, SqlParamValue } from "./do-sql.ts";
@@ -303,38 +304,6 @@ export async function resolveScopedInspectableDo(
 // Suppress unused type-only import lint when referencing WorkerDO / ControllerDO.
 export type _ScopedDoClasses = ControllerDO | WorkerDO;
 
-async function callGcWorkerAdmin(
-	env: ControllerEnv,
-	path: string,
-): Promise<{ ok: boolean; status: number; body: unknown }> {
-	const token = (env.GC_TOKEN ?? "").trim();
-	const workerUrl = (env.GC_WORKER_URL ?? "").trim();
-	const hasBinding = Boolean(env.GC_WORKER && typeof env.GC_WORKER.fetch === "function");
-	if ((!hasBinding && !workerUrl) || !token) {
-		return {
-			ok: false,
-			status: 503,
-			body: { error: "CladeFS GC worker is not configured on this controller" },
-		};
-	}
-	const baseUrl = hasBinding ? "https://cladefs-gc.internal" : workerUrl.replace(/\/+$/, "");
-	const headers: Record<string, string> = { Accept: "application/json" };
-	if (path !== "/healthz") {
-		headers.Authorization = `Bearer ${token}`;
-	}
-	const res = hasBinding
-		? await env.GC_WORKER!.fetch(`${baseUrl}${path}`, { method: "GET", headers })
-		: await fetch(`${baseUrl}${path}`, { method: "GET", headers });
-	const text = await res.text();
-	let body: unknown = {};
-	try {
-		body = text ? JSON.parse(text) : {};
-	} catch {
-		body = { raw: text };
-	}
-	return { ok: res.ok, status: res.status, body };
-}
-
 interface GcUsageCell {
 	tenant?: string | number;
 	cell?: string;
@@ -393,20 +362,6 @@ export async function inspectGcForScope(
 	scope: AdminOrgScope,
 	input: { action: "status" | "dry_run_cell" | "live_cell"; cell?: string },
 ): Promise<{ ok: boolean; status: number; body: Record<string, unknown> }> {
-	const token = (env.GC_TOKEN ?? "").trim();
-	const workerUrl = (env.GC_WORKER_URL ?? "").trim();
-	const hasBinding = Boolean(env.GC_WORKER && typeof env.GC_WORKER.fetch === "function");
-	if ((!hasBinding && !workerUrl) || !token) {
-		return {
-			ok: false,
-			status: 503,
-			body: {
-				ok: false,
-				error: "CladeFS GC worker is not configured on this controller",
-			},
-		};
-	}
-
 	const health = await env.CONTROLLER.getByName(scope.controllerDoName).getHealth();
 	const tenantNumeric =
 		health.cladefsTenantId !== undefined && health.cladefsTenantId !== null
@@ -425,19 +380,14 @@ export async function inspectGcForScope(
 	const tenantB32 = encodeCrockfordBase32Short(tenantNumeric);
 
 	if (input.action === "status") {
-		const [gcHealth, usage] = await Promise.all([
-			callGcWorkerAdmin(env, "/healthz"),
-			callGcWorkerAdmin(env, "/usage"),
-		]);
-		const ok = gcHealth.ok && usage.ok;
+		const usage = await callCollector(env, "GET", "/usage");
 		return {
-			ok,
-			status: ok ? 200 : !gcHealth.ok ? gcHealth.status : usage.status,
+			ok: usage.ok,
+			status: usage.status,
 			body: {
-				ok,
+				ok: usage.ok,
 				tenantId: tenantB32,
 				tenantNumericId: tenantNumeric,
-				health: gcHealth.body,
 				usage: usage.ok ? filterGcUsageForTenant(usage.body, tenantB32) : usage.body,
 			},
 		};
@@ -462,7 +412,7 @@ export async function inspectGcForScope(
 		input.action === "dry_run_cell"
 			? `/dry-run/${encodeURIComponent(tenantB32)}/${encodeURIComponent(cell)}`
 			: `/live/${encodeURIComponent(tenantB32)}/${encodeURIComponent(cell)}`;
-	const res = await callGcWorkerAdmin(env, path);
+	const res = await callCollector(env, "GET", path);
 	return {
 		ok: res.ok,
 		status: res.status,

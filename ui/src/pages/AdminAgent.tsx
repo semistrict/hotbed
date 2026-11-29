@@ -468,11 +468,6 @@ export function AdminAgentPage() {
           <Badge variant="outline" className="font-mono text-[10.5px] text-muted-foreground">
             {statusInfo.bindings.length} Cloudflare Durable Object bindings
           </Badge>
-          {statusInfo.gcWorkerConfigured && (
-            <Badge variant="outline" className="border-good/40 font-mono text-[10.5px] text-good-ink">
-              CladeFS GC: connected
-            </Badge>
-          )}
         </div>
       )}
 

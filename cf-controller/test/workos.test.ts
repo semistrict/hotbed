@@ -21,7 +21,7 @@ import {
 	WorkerVMConfigSchema,
 } from "../src/gen/hotbed/v1/hotbed_pb.ts";
 import { authenticateRequest, NOOP_TOKEN_LOOKUP, verifyWorkOSBearer } from "../src/auth.ts";
-import { handleGcRoute, type GcFetch } from "../src/gc.ts";
+import { handleGcRoute } from "../src/gc.ts";
 import worker from "../src/index.ts";
 import { resolveEdgeRouting } from "../src/workos-routes.ts";
 import type { ControllerEnv } from "../src/controller-do.ts";
@@ -1859,31 +1859,24 @@ describe("WorkOS multi-organization, multi-user, per-org ControllerDO integratio
 	});
 
 	it("restricts cluster GC to organization admins: viewers and members of the default org are refused", async () => {
-		const testEnv = makeWorkOSEnv({
-			DEFAULT_ORG_ID: "org_gc_default",
-			GC_WORKER: undefined,
-			GC_WORKER_URL: "https://gc.example.test",
-			GC_TOKEN: "gc-secret-token",
-		});
+		const testEnv = makeWorkOSEnv({ DEFAULT_ORG_ID: "org_gc_default" });
 		const nowSec = Math.floor(Date.now() / 1000);
 		const mkJwt = (sub: string, role: string) =>
 			signJwt({ sub, org_id: "org_gc_default", role, exp: nowSec + 3600 });
-		const gcCalls: string[] = [];
-		const gcFetch: GcFetch = async (input) => {
-			gcCalls.push(input);
-			return Response.json({ enqueued: 1, sweepStartedMs: 1, shreddedTenants: [] });
-		};
+		// A dead cell's stray segment, which a collection let through would delete.
+		const stray = "tenants/0000000000000/cells/000000000000a/segments/0000000000001.0000000000000";
+		await testEnv.GC_BUCKET.put(stray, new Uint8Array([1]));
 		const gc = async (token: string, path: string) => {
 			const req = new Request(`https://controller.test${path}`, {
 				method: "POST",
 				headers: { Authorization: `Bearer ${token}` },
 			});
-			return handleGcRoute(req, new URL(req.url), testEnv, gcFetch);
+			return handleGcRoute(req, new URL(req.url), testEnv);
 		};
 
 		for (const role of ["viewer", "member"]) {
 			const token = await mkJwt(`user_gc_${role}`, role);
-			for (const path of ["/api/gc/sweep", "/api/gc/cell/0/atzpk00005"]) {
+			for (const path of ["/api/gc/sweep", "/api/gc/cell/0/a"]) {
 				const res = await gc(token, path);
 				expect(res?.status, `${role} ${path}`).toBe(403);
 				expect(await res!.json()).toEqual({
@@ -1891,12 +1884,13 @@ describe("WorkOS multi-organization, multi-user, per-org ControllerDO integratio
 				});
 			}
 		}
-		expect(gcCalls).toEqual([]);
+		expect(await testEnv.GC_BUCKET.head(stray)).not.toBeNull();
 
 		const admin = await mkJwt("user_gc_admin", "admin");
-		const res = await gc(admin, "/api/gc/sweep");
+		const res = await gc(admin, "/api/gc/cell/0/a");
 		expect(res?.status).toBe(200);
-		expect(gcCalls).toEqual(["https://gc.example.test/sweep"]);
+		expect(await res!.json()).toMatchObject({ cell: "0/a", deleted: 1 });
+		expect(await testEnv.GC_BUCKET.head(stray)).toBeNull();
 	});
 
 	it("verifies WorkOS tokens through one seam: the client's issuer only, and the same caller on the edge and in the controller", async () => {

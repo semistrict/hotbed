@@ -1,5 +1,6 @@
 import { handleAdminAgentRoute } from "./admin-agent-routes.ts";
 import { stripInternalAuthHeaders } from "./auth.ts";
+import { type CellMessage, collectCells, sweepBucket } from "./collector.ts";
 import { CommandDO } from "./command-do.ts";
 import { ControllerDO, type ControllerEnv } from "./controller-do.ts";
 import { connectErrorResponse, ErrorCode, fromUnknownError, hotbedError } from "./errors.ts";
@@ -248,4 +249,14 @@ export default {
 			setCookie,
 		);
 	},
-} satisfies ExportedHandler<ControllerEnv>;
+
+	// The controller's only cron trigger: the bucket collector's sweep (collector.ts).
+	async scheduled(_controller: ScheduledController, env: ControllerEnv): Promise<void> {
+		await sweepBucket(env);
+	},
+
+	// The only queue the controller consumes: the sweep's, a cell a message.
+	async queue(batch: MessageBatch<CellMessage>, env: ControllerEnv): Promise<void> {
+		await collectCells(batch, env);
+	},
+} satisfies ExportedHandler<ControllerEnv, CellMessage>;

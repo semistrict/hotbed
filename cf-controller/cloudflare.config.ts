@@ -1,4 +1,5 @@
-import { bindings, defineConfig, exports } from "cf/config";
+import { bindings, defineConfig, exports, triggers } from "cf/config";
+import { GC_BUCKET_NAME, GC_QUEUE_NAME, GC_SCHEDULE } from "./src/gc-schedule.ts";
 import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
 
 export default defineConfig({
@@ -9,6 +10,12 @@ export default defineConfig({
 		compatibilityDate: "2026-11-19",
 		compatibilityFlags: ["nodejs_compat"],
 		entrypoint,
+		// The bucket collector's passes (src/collector.ts) take up to minutes of CPU a cell.
+		limits: { cpuMs: 300_000 },
+		triggers: [
+			triggers.scheduled({ schedule: GC_SCHEDULE }),
+			triggers.queue({ name: GC_QUEUE_NAME, maxBatchSize: 1, maxConcurrency: 16, maxRetries: 3 }),
+		],
 		exports: {
 			ControllerDO: exports.durableObject({ storage: "sqlite" }),
 			TenantRegistryDO: exports.durableObject({ storage: "sqlite" }),
@@ -37,9 +44,9 @@ export default defineConfig({
 			OWNER_TOKEN: bindings.secret(),
 			JOIN_TOKEN: bindings.secret(),
 			GITHUB_TOKEN: bindings.secret(),
-			GC_WORKER: bindings.worker({ worker: "cladefs-gc" }),
-			GC_TOKEN: bindings.secret(),
-			GC_WORKER_URL: bindings.text("https://cladefs-gc.ramon3525.workers.dev"),
+			// The bucket collector's (src/collector.ts).
+			GC_BUCKET: bindings.r2({ name: GC_BUCKET_NAME }),
+			GC_QUEUE: bindings.queue({ name: GC_QUEUE_NAME }),
 			// WorkOS Google-only auth (multi-organization, multi-user auth; one ControllerDO per org):
 			//   Configure Worker secrets (injected onto env automatically):
 			//     WORKOS_CLIENT_ID, WORKOS_API_KEY, WORKOS_COOKIE_PASSWORD (optional), DEFAULT_ORG_ID (optional)

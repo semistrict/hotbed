@@ -478,6 +478,11 @@ describe("Per-organization tenant isolation (strict for ALL orgs, including defa
 			new URL("https://hotbed.test/api/admin-agent/gc?action=status"),
 			e,
 		);
-		expect(gcRes?.status).toBe(503);
+		// The collector runs in the controller; an organization without a cladefs tenant has no
+		// cells of its own to inspect.
+		expect(gcRes?.status).toBe(400);
+		expect(await gcRes!.json()).toMatchObject({
+			message: "this organization does not have a CladeFS tenant ID assigned yet",
+		});
 	});
 });

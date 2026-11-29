@@ -16,9 +16,8 @@ export interface GcCellUsage {
 }
 
 export interface GcStatusResponse {
-  configured: boolean;
+  // Whether the controller's collector reads the bucket (every cell's usage).
   healthy: boolean;
-  workerUrl: string | null;
   bucket: string;
   queue: string;
   schedule: string;

@@ -25,8 +25,10 @@ export default defineConfig({
 		__HOTBED_BUILD_SHA256SUMS__: JSON.stringify(readBuildSha256Sums()),
 	},
 	plugins: [sqlRawPlugin(), cloudflare()],
-	fmt: { useTabs: true },
+	// vendor/: a cladefs release's collector, as released (scripts/update-cladefs-gc.sh).
+	fmt: { useTabs: true, ignorePatterns: ["vendor/**"] },
 	lint: {
+		ignorePatterns: ["vendor/**"],
 		options: { typeAware: true, typeCheck: true },
 	},
 });

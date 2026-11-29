@@ -1,3 +1,4 @@
+import type { CollectorBindings } from "./collector.ts";
 import { DurableObject } from "cloudflare:workers";
 import { drizzle, type DrizzleSqliteDODatabase } from "drizzle-orm/durable-sqlite";
 import { migrate } from "drizzle-orm/durable-sqlite/migrator";
@@ -68,7 +69,7 @@ import { handleTestHarness, TestOverrides } from "./test-harness.ts";
 import { WorkerTunnelHub } from "./tunnel.ts";
 import { isWorkOSEnabled } from "./workos.ts";
 
-export interface ControllerEnv extends AuthEnv, BuildsEnv {
+export interface ControllerEnv extends AuthEnv, BuildsEnv, CollectorBindings {
 	CONTROLLER: DurableObjectNamespace<ControllerDO>;
 	TENANT_REGISTRY?: DurableObjectNamespace<TenantRegistryDO>;
 	COMMAND: DurableObjectNamespace<CommandDO>;
@@ -78,9 +79,6 @@ export interface ControllerEnv extends AuthEnv, BuildsEnv {
 	ALLOW_LOCAL_REPOS?: string;
 	TEST_HARNESS?: string;
 	ASSETS?: Fetcher;
-	GC_WORKER?: Fetcher;
-	GC_WORKER_URL?: string;
-	GC_TOKEN?: string;
 	/** Vultr's API, which cloud nodes are rented through (default https://api.vultr.com). */
 	VULTR_API_BASE?: string;
 }

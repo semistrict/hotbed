@@ -63,15 +63,12 @@ export function ClusterGcSection({ now }: { now: number }) {
     return () => window.clearTimeout(id);
   }, [pollFast, pollFastUntil]);
 
-  // Hide silently when the controller does not have a GC worker configured.
-  if (data && !data.configured) return null;
-
   const handleSweep = () => {
     setActionError(null);
     setSweepBanner(null);
     sweep.mutate(undefined, {
       onSuccess: (res) => {
-        setSweepBanner(`Enqueued ${res.enqueued} cells to ${data?.queue ?? "cladefs-gc-cells"} · auto-refreshing`);
+        setSweepBanner(`Enqueued ${res.enqueued} cells to ${data?.queue ?? "the collector's queue"} · auto-refreshing`);
         setPollFastUntil(Date.now() + 60_000);
       },
       onError: (err) => {
@@ -171,13 +168,13 @@ export function ClusterGcSection({ now }: { now: number }) {
 
       {isError && (
         <div className="rounded-xl border border-critical/40 bg-card/80 px-4 py-2.5 font-mono text-[11.5px] text-critical">
-          Failed to reach GC worker: {error instanceof Error ? error.message : String(error)}
+          Failed to reach the collector: {error instanceof Error ? error.message : String(error)}
         </div>
       )}
 
       {data?.error && (
         <div className="rounded-xl border border-critical/40 bg-card/80 px-4 py-2.5 font-mono text-[11.5px] text-critical">
-          GC worker error: {data.error}
+          Collector error: {data.error}
         </div>
       )}
 
@@ -236,10 +233,10 @@ export function ClusterGcSection({ now }: { now: number }) {
           }
         />
         <StatTile
-          label="GC Worker"
-          value={isLoading ? "…" : data?.healthy ? "online" : "offline"}
+          label="Collector"
+          value={isLoading ? "…" : data?.healthy ? "reading" : "failing"}
           tone={data?.healthy ? "good" : "ember"}
-          foot={`${data?.bucket ?? "hotbed-cladefs"} · ${data?.queue ?? "cladefs-gc-cells"}`}
+          foot={`${data?.bucket ?? "hotbed-cladefs"} · ${data?.queue ?? "the collector's queue"}`}
         />
         <StatTile
           label="Next scheduled"

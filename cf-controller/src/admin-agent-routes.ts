@@ -289,9 +289,6 @@ export async function handleAdminAgentRoute(
 				clusterId: targets.clusterId || null,
 				cladefsTenantId: targets.cladefsTenantId,
 			},
-			gcWorkerConfigured: Boolean(
-				(env.GC_WORKER || (env.GC_WORKER_URL ?? "").trim()) && (env.GC_TOKEN ?? "").trim(),
-			),
 			bindings: allowedBindingsForScope(),
 			controllers: targets.controllers,
 			recentCommands: targets.recentCommands,
@@ -322,7 +319,7 @@ export async function handleAdminAgentRoute(
 				const errMsg =
 					typeof res.body.error === "string"
 						? res.body.error
-						: `GC worker inspection failed (HTTP ${res.status})`;
+						: `the collector answered HTTP ${res.status}`;
 				return reply(
 					{ code: errorCodeForStatus(res.status), message: errMsg, ...res.body },
 					res.status,

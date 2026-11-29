@@ -13,7 +13,6 @@ export interface AdminOrgScopeInfo {
 export interface AdminAgentStatus {
   ok: boolean;
   scope: AdminOrgScopeInfo;
-  gcWorkerConfigured: boolean;
   bindings: DoBindingName[];
   controllers: Array<{ name: string; orgKey: string; tenantId: string | null }>;
   workers?: Array<{ nodeId: string; hostname: string; doName: string; controller: string }>;

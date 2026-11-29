@@ -1,14 +1,11 @@
 import { isOrgAdminCaller } from "./auth.ts";
+import { callCollector } from "./collector.ts";
 import type { ControllerEnv } from "./controller-do.ts";
+import { GC_BUCKET_NAME, GC_QUEUE_NAME, GC_SCHEDULE } from "./gc-schedule.ts";
 import { isWorkOSEnabled } from "./workos.ts";
 import { edgeCaller, resolveEdgeRouting, withSetCookie } from "./workos-routes.ts";
 
 const BASE32_SEGMENT_RE = /^[0-9a-hjkmnp-tv-z]+$/i;
-const GC_SCHEDULE = "0 */6 * * *";
-const GC_BUCKET = "hotbed-cladefs";
-const GC_QUEUE = "cladefs-gc-cells";
-
-export type GcFetch = (input: string, init?: RequestInit) => Promise<Response>;
 
 function isValidCellSegments(tenant: string, cell: string): boolean {
 	return (
@@ -81,38 +78,14 @@ async function authorizeGcRequest(
 	}
 }
 
-async function callGcWorker(
-	baseUrl: string,
-	token: string,
-	path: string,
-	method: "GET" | "POST",
-	fetchImpl: GcFetch,
-): Promise<{ status: number; ok: boolean; body: unknown }> {
-	const url = `${baseUrl.replace(/\/+$/, "")}${path}`;
-	const headers: Record<string, string> = { Accept: "application/json" };
-	if (path !== "/healthz") {
-		headers.Authorization = `Bearer ${token}`;
-	}
-	const res = await fetchImpl(url, { method, headers });
-	const text = await res.text();
-	let body: unknown = {};
-	try {
-		body = text ? JSON.parse(text) : {};
-	} catch {
-		body = { error: text || `HTTP ${res.status}` };
-	}
-	return { status: res.status, ok: res.ok, body };
-}
-
 /**
- * Proxies authenticated Cockpit GC requests (`/api/gc/*`) to the deployed `cladefs-gc`
- * Cloudflare Worker without exposing `GC_TOKEN` to browsers or waking `ControllerDO`.
+ * Serves authenticated Cockpit GC requests (`/api/gc/*`) from the collector the controller embeds
+ * (collector.ts), without waking `ControllerDO`.
  */
 export async function handleGcRoute(
 	request: Request,
 	url: URL,
 	env: ControllerEnv,
-	fetchImpl?: GcFetch,
 ): Promise<Response | null> {
 	if (!url.pathname.startsWith("/api/gc/")) {
 		return null;
@@ -125,139 +98,65 @@ export async function handleGcRoute(
 
 	const reply = (body: unknown, status = 200) =>
 		withSetCookie(Response.json(body, { status }), auth.setCookie);
-
-	const workerUrl = (env.GC_WORKER_URL ?? "").trim();
-	const token = (env.GC_TOKEN ?? "").trim();
-	const hasBinding = Boolean(env.GC_WORKER && typeof env.GC_WORKER.fetch === "function");
-	const configured = (hasBinding || workerUrl.length > 0) && token.length > 0;
-	// Prefer Cloudflare Service Binding (`env.GC_WORKER`) to avoid same-account `workers.dev`
-	// Worker-to-Worker fetch rejection (Cloudflare error 1042).
-	const baseUrl = hasBinding ? "https://cladefs-gc.internal" : workerUrl;
-	const doFetch: GcFetch =
-		fetchImpl ??
-		(hasBinding
-			? (input, init) => env.GC_WORKER!.fetch(input, init)
-			: (input, init) => fetch(input, init));
-
 	const sub = url.pathname.slice("/api/gc".length);
 
 	if (request.method === "GET" && sub === "/status") {
-		if (!configured) {
-			return reply({
-				configured: false,
-				healthy: false,
-				workerUrl: workerUrl || null,
-				bucket: GC_BUCKET,
-				queue: GC_QUEUE,
-				schedule: GC_SCHEDULE,
-				cells: 0,
-				measuredCells: 0,
-				totalObjects: 0,
-				totalBytes: 0,
-				usage: [],
-			});
-		}
-
-		try {
-			const [health, usage] = await Promise.all([
-				callGcWorker(baseUrl, token, "/healthz", "GET", doFetch),
-				callGcWorker(baseUrl, token, "/usage", "GET", doFetch),
-			]);
-			if (!usage.ok) {
-				const errMsg =
-					typeof (usage.body as Record<string, unknown>)?.error === "string"
-						? String((usage.body as Record<string, unknown>).error)
-						: `cladefs-gc /usage returned HTTP ${usage.status}`;
-				return reply(
-					{
-						configured: true,
-						healthy: health.ok,
-						workerUrl,
-						bucket: GC_BUCKET,
-						queue: GC_QUEUE,
-						schedule: GC_SCHEDULE,
-						cells: 0,
-						measuredCells: 0,
-						totalObjects: 0,
-						totalBytes: 0,
-						usage: [],
-						error: errMsg,
-					},
-					502,
-				);
-			}
-			const data = usage.body as Record<string, unknown>;
-			return reply({
-				configured: true,
-				healthy: health.ok,
-				workerUrl,
-				bucket: GC_BUCKET,
-				queue: GC_QUEUE,
-				schedule: GC_SCHEDULE,
-				cells: Number(data.cells ?? 0),
-				measuredCells: Number(data.measuredCells ?? 0),
-				totalObjects: Number(data.totalObjects ?? 0),
-				totalBytes: Number(data.totalBytes ?? 0),
-				usage: Array.isArray(data.usage) ? data.usage : [],
-			});
-		} catch (err) {
+		const where = { bucket: GC_BUCKET_NAME, queue: GC_QUEUE_NAME, schedule: GC_SCHEDULE };
+		// Healthy is whether the collector reads the bucket: every cell's usage, which a cell of
+		// a bucket layout it cannot read fails.
+		const usage = await callCollector(env, "GET", "/usage");
+		const data = usage.body as Record<string, unknown>;
+		if (!usage.ok) {
 			return reply(
 				{
-					configured: true,
+					...where,
 					healthy: false,
-					workerUrl,
-					bucket: GC_BUCKET,
-					queue: GC_QUEUE,
-					schedule: GC_SCHEDULE,
 					cells: 0,
 					measuredCells: 0,
 					totalObjects: 0,
 					totalBytes: 0,
 					usage: [],
-					error: err instanceof Error ? err.message : String(err),
+					error:
+						typeof data?.error === "string"
+							? data.error
+							: `the collector's /usage answered HTTP ${usage.status}`,
 				},
 				502,
 			);
 		}
+		return reply({
+			...where,
+			healthy: true,
+			cells: Number(data.cells ?? 0),
+			measuredCells: Number(data.measuredCells ?? 0),
+			totalObjects: Number(data.totalObjects ?? 0),
+			totalBytes: Number(data.totalBytes ?? 0),
+			usage: Array.isArray(data.usage) ? data.usage : [],
+		});
 	}
 
-	if (!configured) {
-		return reply({ message: "GC worker is not configured on this controller" }, 503);
-	}
+	const forward = async (method: "GET" | "POST", path: string) => {
+		const res = await callCollector(env, method, path);
+		return reply(res.body, res.ok ? 200 : res.status || 502);
+	};
 
 	if (request.method === "POST" && sub === "/sweep") {
-		const res = await callGcWorker(baseUrl, token, "/sweep", "POST", doFetch);
-		return reply(res.body, res.ok ? 200 : res.status || 502);
+		return forward("POST", "/sweep");
 	}
 
-	const cellMatch = /^\/cell\/([^/]+)\/([^/]+)$/.exec(sub);
-	if (request.method === "POST" && cellMatch) {
-		const [, tenant, cell] = cellMatch;
-		if (!isValidCellSegments(tenant, cell)) {
-			return reply({ message: "invalid cell id" }, 400);
+	for (const [method, kind] of [
+		["POST", "cell"],
+		["GET", "dry-run"],
+		["GET", "live"],
+	] as const) {
+		const match = new RegExp(`^/${kind}/([^/]+)/([^/]+)$`).exec(sub);
+		if (request.method === method && match) {
+			const [, tenant, cell] = match;
+			if (!isValidCellSegments(tenant, cell)) {
+				return reply({ message: "invalid cell id" }, 400);
+			}
+			return forward(method, `/${kind}/${tenant}/${cell}`);
 		}
-		const res = await callGcWorker(baseUrl, token, `/cell/${tenant}/${cell}`, "POST", doFetch);
-		return reply(res.body, res.ok ? 200 : res.status || 502);
-	}
-
-	const dryRunMatch = /^\/dry-run\/([^/]+)\/([^/]+)$/.exec(sub);
-	if (request.method === "GET" && dryRunMatch) {
-		const [, tenant, cell] = dryRunMatch;
-		if (!isValidCellSegments(tenant, cell)) {
-			return reply({ message: "invalid cell id" }, 400);
-		}
-		const res = await callGcWorker(baseUrl, token, `/dry-run/${tenant}/${cell}`, "GET", doFetch);
-		return reply(res.body, res.ok ? 200 : res.status || 502);
-	}
-
-	const liveMatch = /^\/live\/([^/]+)\/([^/]+)$/.exec(sub);
-	if (request.method === "GET" && liveMatch) {
-		const [, tenant, cell] = liveMatch;
-		if (!isValidCellSegments(tenant, cell)) {
-			return reply({ message: "invalid cell id" }, 400);
-		}
-		const res = await callGcWorker(baseUrl, token, `/live/${tenant}/${cell}`, "GET", doFetch);
-		return reply(res.body, res.ok ? 200 : res.status || 502);
 	}
 
 	return reply({ message: "not found" }, 404);
