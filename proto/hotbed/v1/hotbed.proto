@@ -6069,7 +6069,7 @@ service IssueService {
     option (command) = {
       name: "issue show"
       read_only: true
-      format: "#{{.id}}  {{state .state}}  +{{or .votes 0}}  {{.title}}{{with .body}}\n\n{{.}}{{end}}{{range .upvotes}}\n+1 {{with .by}}{{or .session .host}}{{end}}{{with .comment}}: {{.}}{{end}}{{end}}{{with .archived}}\narchived{{with .reason}}: {{.}}{{end}}{{end}}{{with .cockpitUrl}}\n{{.}}{{end}}"
+      format: "#{{.id}}  {{state .state}}  +{{or .votes 0}}  {{.title}}{{with .body}}\n\n{{.}}{{end}}{{range .upvotes}}\n+1 {{with .by}}{{or .session .host}}{{end}}{{with .comment}}: {{.}}{{end}}{{end}}{{range .comments}}\n» {{with .by}}{{or .session .host}}{{end}}: {{.text}}{{end}}{{with .archived}}\narchived{{with .reason}}: {{.}}{{end}}{{end}}{{with .cockpitUrl}}\n{{.}}{{end}}"
     };
   }
   // +1 an issue you hit too, saying what you saw if it adds anything. Each
@@ -6079,6 +6079,16 @@ service IssueService {
       name: "issue upvote"
       session: true
       format: "#{{.id}}  {{state .state}}  +{{or .votes 0}}  {{.title}}"
+    };
+  }
+  // Comment on an issue, open or archived, as often as there is something
+  // to say: what fixed it (its commits, and how it was verified), what was
+  // found, or what is left. Unlike +1, it counts nobody.
+  rpc CommentIssue(CommentIssueRequest) returns (Issue) {
+    option (command) = {
+      name: "issue comment"
+      session: true
+      format: "#{{.id}}  {{state .state}}  {{.title}}  ({{len .comments}} comments)"
     };
   }
   // Archive an issue dealt with (fixed, or not to be): the user does this in
@@ -6129,6 +6139,14 @@ message Issue {
   // Its page in the cockpit. The CLI and its MCP tools fill it from the
   // controller they call (cmd/hotbed/cockpit.go); the API leaves it empty.
   string cockpit_url = 11;
+  // What was said of it since, oldest first.
+  repeated IssueComment comments = 12;
+}
+
+// A comment on an issue: who said what, and when.
+message IssueComment {
+  Stamp by = 1;
+  string text = 2;
 }
 
 message IssueUpvote {
@@ -6181,6 +6199,24 @@ message UpvoteIssueRequest {
   // What you saw, if it adds to the report.
   string comment = 2 [(param) = {short: "m"}];
   // The session +1ing it; empty for a person.
+  string session_id = 3 [(param) = {
+    hidden: true
+    default: "named_session"
+  }];
+}
+
+message CommentIssueRequest {
+  int32 id = 1 [(param) = {
+    positional: true
+    required: true
+  }];
+  // What to say: what fixed it and how that was verified, what was found,
+  // or what is left.
+  string text = 2 [(param) = {
+    short: "m"
+    required: true
+  }];
+  // The session commenting; empty for a person.
   string session_id = 3 [(param) = {
     hidden: true
     default: "named_session"

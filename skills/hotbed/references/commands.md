@@ -1081,6 +1081,17 @@ Show an issue: what was reported, by whom, and everyone who +1'd it.
 | `ID` |  |  |
 | `-m`, `--comment` |  | What you saw, if it adds to the report. |
 
+### `hotbed issue comment ID`
+
+Comment on an issue, open or archived, as often as there is something to say: what fixed it (its commits, and how it was verified), what was found, or what is left. Unlike +1, it counts nobody.
+
+*MCP tool: `issue_comment` · uses `-s/--session`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `ID` |  |  |
+| `-m`, `--text` |  | What to say: what fixed it and how that was verified, what was found, or what is left. |
+
 ### `hotbed issue archive ID`
 
 Archive an issue dealt with (fixed, or not to be): the user does this in the cockpit; an agent only when the user asks.

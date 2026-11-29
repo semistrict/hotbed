@@ -1,6 +1,7 @@
 import type { ServiceImpl } from "@connectrpc/connect";
 import { create } from "@bufbuild/protobuf";
 import {
+	IssueCommentSchema,
 	IssueSchema,
 	IssueService,
 	IssueState,
@@ -18,6 +19,8 @@ const MAX_BODY = 20_000;
 const MAX_COMMENT = 2_000;
 /** An issue keeps its newest upvotes' comments up to this many; its votes count them all. */
 const MAX_UPVOTES = 200;
+/** An issue keeps its newest comments up to this many. */
+const MAX_COMMENTS = 200;
 
 /** Who someone is to an issue: a session, or for a person the host they came from. */
 function voter(st?: Stamp): string {
@@ -80,9 +83,10 @@ export function createIssueService(ctrl: ControllerContext): ServiceImpl<typeof 
 			const issues = ctrl.store.issues
 				.list(state)
 				.filter((i) => !req.query.trim() || issueMatches(i, req.query))
-				// A listing is for finding one: its upvotes' comments are on its page.
+				// A listing is for finding one: its upvotes and comments are on its page.
 				.map((i) => {
 					i.upvotes = [];
+					i.comments = [];
 					return i;
 				});
 			return create(ListIssuesResponseSchema, { issues });
@@ -118,6 +122,24 @@ export function createIssueService(ctrl: ControllerContext): ServiceImpl<typeof 
 			if (issue.upvotes.length > MAX_UPVOTES)
 				issue.upvotes.splice(0, issue.upvotes.length - MAX_UPVOTES);
 			issue.votes += 1;
+			return touch(issue, by.at);
+		},
+
+		commentIssue(req, ctx) {
+			const text = req.text.trim();
+			if (!text) {
+				throw hotbedError(ErrorCode.InvalidArgs, "a comment needs text: -m WHAT").withSuggestion(
+					"say what fixed it and how that was verified, what was found, or what is left",
+				);
+			}
+			if (text.length > MAX_COMMENT) {
+				throw hotbedError(ErrorCode.InvalidArgs, `a comment is at most ${MAX_COMMENT} characters`);
+			}
+			const { by } = ctrl.userStamp(getCaller(ctx.values), req.sessionId, "");
+			const issue = ctrl.store.issues.get(req.id);
+			issue.comments.push(create(IssueCommentSchema, { by, text }));
+			if (issue.comments.length > MAX_COMMENTS)
+				issue.comments.splice(0, issue.comments.length - MAX_COMMENTS);
 			return touch(issue, by.at);
 		},
 

@@ -128,6 +128,20 @@ function IssueCard({ issue, now }: { issue: Issue; now: number }) {
               ))}
             </ul>
           )}
+          {issue.comments.length > 0 && (
+            <ul className="space-y-1.5 border-t border-border pt-2">
+              {issue.comments.map((c, i) => (
+                <li key={i} className="space-y-0.5 text-[12px]">
+                  {c.by && (
+                    <span className="text-[11px] text-muted-foreground">
+                      <StampLine st={c.by} now={now} verb="commented" />
+                    </span>
+                  )}
+                  <Markdown className="text-[12.5px] leading-relaxed text-foreground/85">{c.text}</Markdown>
+                </li>
+              ))}
+            </ul>
+          )}
           {archived ? (
             <div className="flex flex-wrap items-center gap-2 border-t border-border pt-2 text-[12px] text-muted-foreground">
               <span>

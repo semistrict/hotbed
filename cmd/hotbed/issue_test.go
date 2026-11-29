@@ -51,6 +51,23 @@ func TestIssues(t *testing.T) {
 		}
 	}
 
+	// Whoever fixes it says so on it, as often as there is something to say,
+	// though it already counted (issue 41); a comment counts nobody.
+	var commented pb.Issue
+	c.ok(&commented, "issue", "comment", "-s", "sly-fox", fmt.Sprint(reported.Id), "-m", "fixed in 5a9531ef, verified by TestRunWait")
+	c.ok(&commented, "issue", "comment", "-s", "sly-fox", fmt.Sprint(reported.Id), "-m", "deployed in build 390")
+	if commented.Votes != 2 || len(commented.Comments) != 2 || commented.Comments[0].By.GetSession() != "sly-fox" ||
+		commented.Comments[0].Text != "fixed in 5a9531ef, verified by TestRunWait" || commented.Comments[1].Text != "deployed in build 390" {
+		t.Fatalf("comments = %v", &commented)
+	}
+	if code, e := c.fails("issue", "comment", "-s", "sly-fox", fmt.Sprint(reported.Id), "-m", "  "); code != exitError || e.Code != api.CodeInvalidArgs {
+		t.Errorf("empty comment: exit %d, %+v; want INVALID_ARGS", code, e)
+	}
+	code, showText, showErr := c.hotbed("issue", "show", fmt.Sprint(reported.Id))
+	if code != exitOK || !strings.Contains(showText, "\n+1 sly-fox: hit it too\n» sly-fox: fixed in 5a9531ef, verified by TestRunWait\n» sly-fox: deployed in build 390\n") {
+		t.Fatalf("issue show: exit %d, %q (stderr %q), want its +1 then its comments", code, showText, showErr)
+	}
+
 	// Most +1'd first.
 	var all pb.ListIssuesResponse
 	c.ok(&all, "issue", "ls")

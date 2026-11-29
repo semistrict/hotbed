@@ -347,6 +347,8 @@ const (
 	IssueServiceGetIssueProcedure = "/hotbed.v1.IssueService/GetIssue"
 	// IssueServiceUpvoteIssueProcedure is the procedure name of the IssueService's UpvoteIssue RPC.
 	IssueServiceUpvoteIssueProcedure = "/hotbed.v1.IssueService/UpvoteIssue"
+	// IssueServiceCommentIssueProcedure is the procedure name of the IssueService's CommentIssue RPC.
+	IssueServiceCommentIssueProcedure = "/hotbed.v1.IssueService/CommentIssue"
 	// IssueServiceArchiveIssueProcedure is the procedure name of the IssueService's ArchiveIssue RPC.
 	IssueServiceArchiveIssueProcedure = "/hotbed.v1.IssueService/ArchiveIssue"
 	// IssueServiceReopenIssueProcedure is the procedure name of the IssueService's ReopenIssue RPC.
@@ -5269,6 +5271,13 @@ var (
 			Procedure:  IssueServiceUpvoteIssueProcedure,
 		}
 	})
+	issueServiceCommentIssueSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("IssueService").Methods().ByName("CommentIssue"),
+			Procedure:  IssueServiceCommentIssueProcedure,
+		}
+	})
 	issueServiceArchiveIssueSpec = sync.OnceValue(func() connect.Spec {
 		return connect.Spec{
 			StreamType: connect.StreamTypeUnary,
@@ -5300,6 +5309,10 @@ type IssueServiceClient interface {
 	// +1 an issue you hit too, saying what you saw if it adds anything. Each
 	// session +1s an issue once; its reporter's report counts as one.
 	UpvoteIssue(context.Context, *v1.UpvoteIssueRequest) (*v1.Issue, error)
+	// Comment on an issue, open or archived, as often as there is something
+	// to say: what fixed it (its commits, and how it was verified), what was
+	// found, or what is left. Unlike +1, it counts nobody.
+	CommentIssue(context.Context, *v1.CommentIssueRequest) (*v1.Issue, error)
 	// Archive an issue dealt with (fixed, or not to be): the user does this in
 	// the cockpit; an agent only when the user asks.
 	ArchiveIssue(context.Context, *v1.ArchiveIssueRequest) (*v1.Issue, error)
@@ -5328,6 +5341,10 @@ type IssueServiceHandler interface {
 	// +1 an issue you hit too, saying what you saw if it adds anything. Each
 	// session +1s an issue once; its reporter's report counts as one.
 	UpvoteIssue(context.Context, *v1.UpvoteIssueRequest) (*v1.Issue, error)
+	// Comment on an issue, open or archived, as often as there is something
+	// to say: what fixed it (its commits, and how it was verified), what was
+	// found, or what is left. Unlike +1, it counts nobody.
+	CommentIssue(context.Context, *v1.CommentIssueRequest) (*v1.Issue, error)
 	// Archive an issue dealt with (fixed, or not to be): the user does this in
 	// the cockpit; an agent only when the user asks.
 	ArchiveIssue(context.Context, *v1.ArchiveIssueRequest) (*v1.Issue, error)
@@ -5343,6 +5360,7 @@ func RegisterIssueServiceHandler(server *connect.Server, svc IssueServiceHandler
 		connect.Method{Spec: issueServiceListIssuesSpec(), Handler: adapter.listIssues},
 		connect.Method{Spec: issueServiceGetIssueSpec(), Handler: adapter.getIssue},
 		connect.Method{Spec: issueServiceUpvoteIssueSpec(), Handler: adapter.upvoteIssue},
+		connect.Method{Spec: issueServiceCommentIssueSpec(), Handler: adapter.commentIssue},
 		connect.Method{Spec: issueServiceArchiveIssueSpec(), Handler: adapter.archiveIssue},
 		connect.Method{Spec: issueServiceReopenIssueSpec(), Handler: adapter.reopenIssue},
 	)
@@ -5365,6 +5383,10 @@ func (UnimplementedIssueServiceHandler) GetIssue(context.Context, *v1.GetIssueRe
 
 func (UnimplementedIssueServiceHandler) UpvoteIssue(context.Context, *v1.UpvoteIssueRequest) (*v1.Issue, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.IssueService.UpvoteIssue is not implemented")
+}
+
+func (UnimplementedIssueServiceHandler) CommentIssue(context.Context, *v1.CommentIssueRequest) (*v1.Issue, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.IssueService.CommentIssue is not implemented")
 }
 
 func (UnimplementedIssueServiceHandler) ArchiveIssue(context.Context, *v1.ArchiveIssueRequest) (*v1.Issue, error) {
@@ -5406,6 +5428,14 @@ func (c *issueServiceClient) GetIssue(ctx context.Context, req *v1.GetIssueReque
 func (c *issueServiceClient) UpvoteIssue(ctx context.Context, req *v1.UpvoteIssueRequest) (*v1.Issue, error) {
 	var res v1.Issue
 	if err := c.client.CallUnary(ctx, issueServiceUpvoteIssueSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *issueServiceClient) CommentIssue(ctx context.Context, req *v1.CommentIssueRequest) (*v1.Issue, error) {
+	var res v1.Issue
+	if err := c.client.CallUnary(ctx, issueServiceCommentIssueSpec(), req, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil
@@ -5471,6 +5501,18 @@ func (h issueServiceHandler) upvoteIssue(ctx context.Context, _ connect.Spec, st
 		return err
 	}
 	res, err := h.svc.UpvoteIssue(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h issueServiceHandler) commentIssue(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.CommentIssueRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.CommentIssue(ctx, &req)
 	if err != nil {
 		return err
 	}

@@ -108,10 +108,12 @@ user sees what costs agents most.
 hotbed issue ls -q "wait queued"                # open issues whose title or body hold the words
 hotbed issue upvote 12 -m "same, on vm1"         # you hit it too: each session counts once
 hotbed issue report "run --wait counts time queued" -m "what you did, what happened, what you expected; the command and error"
-hotbed issue show 12                             # it, and everyone who +1'd it
+hotbed issue show 12                             # it, everyone who +1'd it, and its comments
+hotbed issue comment 12 -m "fixed in 5a9531ef; TestRunWait fails without it"   # what fixed it, found, or is left
 ```
 
-Work around it meanwhile, and say so in your reply. The user archives an issue once it is dealt
+Work around it meanwhile, and say so in your reply. Once you fix one, say so on it with `hotbed
+issue comment` (its commits and how you verified them), whether or not you +1'd it. The user archives an issue once it is dealt
 with (`hotbed issue archive ID -m WHY`, `hotbed issue reopen ID`): an archived one takes no more
 +1s, so if it is back, report it again naming it. The cockpit's Issues page lists them.
 
