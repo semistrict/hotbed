@@ -117,6 +117,8 @@ export function shouldCaptureProjectBase(opts: {
 	if (inFlight) return false;
 	if (!latest) return true;
 	if (latest.base.scratchEpoch < hosted.scratchEpoch) return true;
+	const wantSetupRev = hosted.setupRevision ?? 0n;
+	if (wantSetupRev > 0n && (latest.base.setupRevision ?? 0n) < wantSetupRev) return true;
 	if (req.repo && !latest.base.repos[req.repo]) return true;
 	const capturedAt = Number(latest.base.capturedAt) || latest.seenAt;
 	const age = nowMs - capturedAt;

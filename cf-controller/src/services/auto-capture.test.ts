@@ -97,6 +97,30 @@ describe("shouldCaptureProjectBase", () => {
 		).toBe(true);
 	});
 
+	it("captures immediately when project setupRevision advances past the shared base", () => {
+		const req = create(CreateWorkspaceRequestSchema, {
+			repo: "hotbed",
+			syncDir: "/repo",
+			baseCommit: "aaaa",
+			baseCommitTime: 1_700_000_000n,
+		});
+		const updatedProject = create(HostedProjectSchema, {
+			name: "hotbed",
+			scratchEpoch: 1n,
+			setupRevision: 5n,
+		});
+		expect(
+			shouldCaptureProjectBase({
+				req,
+				hosted: updatedProject,
+				latest: freshBase,
+				inFlight: false,
+				captureIntervalMs: intervalMs,
+				nowMs,
+			}),
+		).toBe(true);
+	});
+
 	it("never regresses the shared base from an older branch", () => {
 		const req = create(CreateWorkspaceRequestSchema, {
 			repo: "hotbed",
