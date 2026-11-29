@@ -1,7 +1,6 @@
 package macworker
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -16,6 +15,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/semistrict/hotbed/internal/api"
+	"github.com/semistrict/hotbed/internal/cladefsconf"
 	"github.com/semistrict/hotbed/internal/diskhold"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/statedir"
@@ -40,6 +40,8 @@ type cladefsDaemon struct {
 	env []string
 	// bucket is the bucket its cells are in (CLADEFSD_BUCKET).
 	bucket string
+	// digest is the secrets' (cladefsconf.Digest).
+	digest string
 }
 
 // cladefsSecretsTimeout bounds asking the controller for the secrets.
@@ -75,9 +77,17 @@ func (s *Supervisor) prepareCladefs(ctx context.Context) (cladefsDaemon, error) 
 	if err != nil {
 		return cladefsDaemon{}, err
 	}
-	env, err := parseEnvFile(string(raw))
+	key, err := os.ReadFile(p.cladefsMasterKey())
 	if err != nil {
-		return cladefsDaemon{}, fmt.Errorf("the cladefs secrets' environment file (cladefsd-env): %w", err)
+		return cladefsDaemon{}, err
+	}
+	store, err := (cladefsconf.Secrets{Env: string(raw), MasterKey: key}).Store()
+	if err != nil {
+		return cladefsDaemon{}, err
+	}
+	env, err := cladefsconf.ParseEnv(string(raw))
+	if err != nil {
+		return cladefsDaemon{}, err
 	}
 	var st unix.Statfs_t
 	if err := unix.Statfs(p.cladefsDisk(), &st); err != nil {
@@ -90,9 +100,9 @@ func (s *Supervisor) prepareCladefs(ctx context.Context) (cladefsDaemon, error) 
 	if err := writeFileAtomic(p.cladefsConfig(), []byte(toml), 0o600); err != nil {
 		return cladefsDaemon{}, err
 	}
-	d := cladefsDaemon{config: p.cladefsConfig(), bucket: env.get("CLADEFSD_BUCKET")}
+	d := cladefsDaemon{config: p.cladefsConfig(), bucket: store.GetBucket(), digest: store.GetSecretsDigest()}
 	for _, kv := range env {
-		d.env = append(d.env, kv.key+"="+kv.value)
+		d.env = append(d.env, kv.Key+"="+kv.Value)
 	}
 	return d, nil
 }
@@ -158,14 +168,14 @@ func (s *Supervisor) fetchCladefsSecrets(ctx context.Context) (*pb.CladefsSecret
 // under p.Cladefs keeping diskhold's share of the disk free, its part cache
 // capped at diskhold's, and an ephemeral cells' journal, for the workspaces'
 // cells, which never upload.
-func cladefsTOML(p Paths, env envVars, size uint64) (string, error) {
-	bucket := env.get("CLADEFSD_BUCKET")
+func cladefsTOML(p Paths, env cladefsconf.Env, size uint64) (string, error) {
+	bucket := env.Get("CLADEFSD_BUCKET")
 	if bucket == "" {
 		return "", errors.New("the cladefs secrets' environment file (cladefsd-env) names no bucket (CLADEFSD_BUCKET)")
 	}
-	token, err := strconv.ParseUint(env.get("CLADEFSD_TOKEN"), 10, 64)
+	token, err := strconv.ParseUint(env.Get("CLADEFSD_TOKEN"), 10, 64)
 	if err != nil || token == 0 {
-		return "", fmt.Errorf("the cladefs secrets' environment file (cladefsd-env) names no placement token (CLADEFSD_TOKEN %q)", env.get("CLADEFSD_TOKEN"))
+		return "", fmt.Errorf("the cladefs secrets' environment file (cladefsd-env) names no placement token (CLADEFSD_TOKEN %q)", env.Get("CLADEFSD_TOKEN"))
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "# hotbed's daemon writes this as it starts machined (internal/macworker/cladefs.go).\n\n")
@@ -195,45 +205,6 @@ func tomlString(s string) string {
 	}
 	b.WriteByte('"')
 	return b.String()
-}
-
-type envVar struct{ key, value string }
-
-// envVars are an environment file's variables, in order.
-type envVars []envVar
-
-func (e envVars) get(key string) string {
-	for _, kv := range e {
-		if kv.key == key {
-			return kv.value
-		}
-	}
-	return ""
-}
-
-// parseEnvFile reads a systemd environment file, as cladefsd's is
-// (EnvironmentFile=): KEY=VALUE lines, a value in quotes or not, and
-// comments.
-func parseEnvFile(text string) (envVars, error) {
-	var out envVars
-	sc := bufio.NewScanner(strings.NewReader(text))
-	for n := 1; sc.Scan(); n++ {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
-			continue
-		}
-		key, value, ok := strings.Cut(line, "=")
-		key = strings.TrimSpace(key)
-		if !ok || key == "" || strings.ContainsAny(key, " \t") {
-			return nil, fmt.Errorf("line %d is no KEY=VALUE", n)
-		}
-		value = strings.TrimSpace(value)
-		if len(value) >= 2 && (value[0] == '"' || value[0] == '\'') && value[len(value)-1] == value[0] {
-			value = value[1 : len(value)-1]
-		}
-		out = append(out, envVar{key, value})
-	}
-	return out, sc.Err()
 }
 
 // writeSecret writes a secret to path, readable by its owner alone.

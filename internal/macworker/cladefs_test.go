@@ -4,6 +4,8 @@ import (
 	"testing"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/semistrict/hotbed/internal/cladefsconf"
 )
 
 // The daemon's configuration names the bucket and token of the secrets, the
@@ -11,7 +13,7 @@ import (
 // capped at diskhold's, and the ephemeral journal.
 func TestCladefsTOML(t *testing.T) {
 	p := NewPaths("/Users/u/.hotbed")
-	env, err := parseEnvFile(testCladefsEnv)
+	env, err := cladefsconf.ParseEnv(testCladefsEnv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,34 +54,13 @@ func TestCladefsTOMLNeedsTheBucketAndToken(t *testing.T) {
 		"CLADEFSD_BUCKET=s3://cells\n":             `the cladefs secrets' environment file (cladefsd-env) names no placement token (CLADEFSD_TOKEN "")`,
 		"CLADEFSD_BUCKET=s3://c\nCLADEFSD_TOKEN=0": `the cladefs secrets' environment file (cladefsd-env) names no placement token (CLADEFSD_TOKEN "0")`,
 	} {
-		vars, err := parseEnvFile(env)
+		vars, err := cladefsconf.ParseEnv(env)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if _, err := cladefsTOML(p, vars, 1<<40); err == nil || err.Error() != want {
 			t.Errorf("cladefsTOML(%q) error = %v, want %q", env, err, want)
 		}
-	}
-}
-
-// An environment file is systemd's: comments, blank lines, values quoted or
-// not.
-func TestParseEnvFile(t *testing.T) {
-	got, err := parseEnvFile("# c\n\nA=1\n B = 'two words' \n;x\nC=\"q\"\nD=\n")
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := envVars{{"A", "1"}, {"B", "two words"}, {"C", "q"}, {"D", ""}}
-	if len(got) != len(want) {
-		t.Fatalf("parseEnvFile = %q, want %q", got, want)
-	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Fatalf("parseEnvFile = %q, want %q", got, want)
-		}
-	}
-	if _, err := parseEnvFile("A=1\nnot a variable\n"); err == nil || err.Error() != "line 2 is no KEY=VALUE" {
-		t.Fatalf("parseEnvFile of a bad line: error = %v, want line 2 is no KEY=VALUE", err)
 	}
 }
 

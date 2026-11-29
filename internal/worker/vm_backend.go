@@ -24,6 +24,7 @@ import (
 	"github.com/semistrict/hotbed/internal/api"
 	"github.com/semistrict/hotbed/internal/baseimage"
 	"github.com/semistrict/hotbed/internal/cladefs"
+	"github.com/semistrict/hotbed/internal/cladefsconf"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/gitauth"
 	"github.com/semistrict/hotbed/internal/guestd"
@@ -297,6 +298,19 @@ func (b *VMBackend) StoreBucket() string {
 		return ""
 	}
 	return b.configSnapshot().MachinedBucket
+}
+
+// secretsFiles are the files machined's cladefs daemon's secrets are kept
+// in, as hotbed's daemon wrote them; the host's cladefsd.service's under
+// Firecracker.
+func (b *VMBackend) secretsFiles() (cladefsconf.Files, bool) {
+	if !b.OnMachined() {
+		return b.cladefsCore.secretsFiles()
+	}
+	if f := b.configSnapshot().MachinedSecrets; f != nil {
+		return *f, true
+	}
+	return cladefsconf.Files{}, false
 }
 
 // Runtime returns the GuestRuntime implementing runtime.WorkspaceRuntime.

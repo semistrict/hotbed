@@ -798,11 +798,12 @@ type ClusterServiceClient interface {
 	// Heartbeat is a worker's live usage, lossy: the latest wins. It keeps
 	// the node online, and its reply is what the worker should host.
 	Heartbeat(context.Context, *v1.HeartbeatRequest) (*v1.HeartbeatResponse, error)
-	// GetCladefsSecrets is how a joined worker whose cladefs daemon hotbed
-	// configures itself (a Mac's machined, which hotbed's daemon starts) gets
-	// the secrets every node's daemon runs with, the cloud secrets
-	// cladefsd-env and cladefs-master-key: its cells then live in the bucket
-	// every other node's do.
+	// GetCladefsSecrets is how a joined worker gets the secrets every node's
+	// cladefs daemon runs with, the cloud secrets cladefsd-env and
+	// cladefs-master-key: a Mac's daemon starts machined on them, and a Linux
+	// host's worker whose cladefsd runs with others (its heartbeat reply's
+	// cladefs_secrets_digest is not its own) writes them over its files and
+	// restarts it. Its cells then live in the bucket every other node's do.
 	GetCladefsSecrets(context.Context, *v1.GetCladefsSecretsRequest) (*v1.CladefsSecrets, error)
 	// List the cluster's workers.
 	ListNodes(context.Context, *v1.ListNodesRequest) (*v1.ListNodesResponse, error)
@@ -929,11 +930,12 @@ type ClusterServiceHandler interface {
 	// Heartbeat is a worker's live usage, lossy: the latest wins. It keeps
 	// the node online, and its reply is what the worker should host.
 	Heartbeat(context.Context, *v1.HeartbeatRequest) (*v1.HeartbeatResponse, error)
-	// GetCladefsSecrets is how a joined worker whose cladefs daemon hotbed
-	// configures itself (a Mac's machined, which hotbed's daemon starts) gets
-	// the secrets every node's daemon runs with, the cloud secrets
-	// cladefsd-env and cladefs-master-key: its cells then live in the bucket
-	// every other node's do.
+	// GetCladefsSecrets is how a joined worker gets the secrets every node's
+	// cladefs daemon runs with, the cloud secrets cladefsd-env and
+	// cladefs-master-key: a Mac's daemon starts machined on them, and a Linux
+	// host's worker whose cladefsd runs with others (its heartbeat reply's
+	// cladefs_secrets_digest is not its own) writes them over its files and
+	// restarts it. Its cells then live in the bucket every other node's do.
 	GetCladefsSecrets(context.Context, *v1.GetCladefsSecretsRequest) (*v1.CladefsSecrets, error)
 	// List the cluster's workers.
 	ListNodes(context.Context, *v1.ListNodesRequest) (*v1.ListNodesResponse, error)

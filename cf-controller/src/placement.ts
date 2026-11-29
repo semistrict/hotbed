@@ -322,6 +322,11 @@ export function candidateUnfit(c: Candidate, p: Placement | undefined, hosts: st
 	if (runtimes.length === 0) {
 		return `${c.host} has no available runtimes`;
 	}
+	// Its workspaces' cells would be in a bucket no other node reads.
+	const mismatch = c.view.hb.cladefsStore?.mismatch ?? "";
+	if (mismatch) {
+		return `${c.host} is not on the cluster's cladefs bucket: ${mismatch}`;
+	}
 	// A measurement runs in either runtime: a VM's on the measurement CPUs
 	// as a host command's does.
 	if (reqRuntime && !runtimes.includes(reqRuntime)) {

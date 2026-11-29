@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 
 	"github.com/semistrict/hotbed/internal/bench"
+	"github.com/semistrict/hotbed/internal/cladefsconf"
 )
 
 const configName = "hotbed.json"
@@ -137,6 +138,10 @@ type VMConfig struct {
 	// without it, as a machined started without it keeps its cells in a
 	// bucket of its own, which no other node reads and no collector sweeps.
 	MachinedBucket string `json:"machinedBucket,omitempty"`
+	// MachinedSecrets are the files the cladefs secrets machined's daemon
+	// runs with are kept in, as hotbed's daemon wrote them: the worker
+	// reports what they say (HeartbeatRequest.cladefs_store).
+	MachinedSecrets *cladefsconf.Files `json:"machinedSecrets,omitempty"`
 }
 
 func (c Config) validate() error {

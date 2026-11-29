@@ -33,6 +33,7 @@ func (e *Engine) Heartbeat(clusterID string) *pb.HeartbeatRequest {
 	}
 	if b != nil {
 		h.CladefsPeerAddr, h.CladefsIncarnation, h.HeldBases, h.RetiredBases = b.HeartbeatMeta()
+		h.CladefsStore = clone(e.cladefsStore)
 		if h.Resources != nil {
 			h.Resources.Runtimes = runtimes
 		}

@@ -30,6 +30,9 @@ type SystemUpgradeOps struct {
 	InstallFile    func(src, dst, wantSHA string, mode os.FileMode) error
 	RestartService func(ctx context.Context, service string) error
 	Reconnect      func(ctx context.Context) (uint64, error)
+	// ServiceStartedAt is when systemd last started a service (cladefsd's,
+	// which reads its secrets files as it starts).
+	ServiceStartedAt func(ctx context.Context, service string) (time.Time, error)
 }
 
 func (e *Engine) setSystemUpgrading(v bool) {
@@ -169,14 +172,57 @@ func (e *Engine) UpgradeSystem(ctx context.Context, req *pb.WorkerUpgradeSystemR
 		return res, nil
 	}
 
-	// Phase 2: Drain admission and terminate all active commands, shells, and
-	// cladefs/VM workspaces so cladefsd can restart cleanly with zero dangling
-	// VMs or FUSE mounts.
 	slog.Info("starting explicit cladefs system upgrade",
 		"node", e.cfg.Host, "arch", arch,
 		"cladefsdChanged", cladefsdChanged, "firecrackerChanged", fcChanged,
 		"kernelChanged", kernelChanged, "force", req.GetForce(),
 	)
+	installFn := syncFileAtomically
+	if e.cfg.SystemUpgradeOps != nil && e.cfg.SystemUpgradeOps.InstallFile != nil {
+		installFn = e.cfg.SystemUpgradeOps.InstallFile
+	}
+	err := e.drainCladefsd(ctx, res, cladefsdService, needRestart, func() error {
+		if cladefsdChanged {
+			if err := installFn(stagedCladefsd, cladefsdBin, res.CladefsdSha256, 0o755); err != nil {
+				return fmt.Errorf("install cladefsd to %s: %w", cladefsdBin, err)
+			}
+			res.CladefsdUpdated = true
+		}
+		if fcChanged {
+			if err := installFn(stagedFirecracker, firecrackerBin, res.FirecrackerSha256, 0o755); err != nil {
+				return fmt.Errorf("install firecracker to %s: %w", firecrackerBin, err)
+			}
+			res.FirecrackerUpdated = true
+		}
+		if kernelChanged && e.cfg.VM != nil {
+			e.cfg.VM.SetKernelPath(stagedKernel)
+			res.KernelUpdated = true
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	res.Status = "upgraded"
+	slog.Info("completed explicit cladefs system upgrade",
+		"node", e.cfg.Host,
+		"cladefsdUpdated", res.CladefsdUpdated,
+		"firecrackerUpdated", res.FirecrackerUpdated,
+		"kernelUpdated", res.KernelUpdated,
+		"restartedCladefsd", res.RestartedCladefsd,
+		"incarnation", res.CladefsIncarnation,
+		"stoppedCommands", res.StoppedCommands,
+		"releasedWorkspaces", res.ReleasedWorkspaces,
+	)
+	return res, nil
+}
+
+// drainCladefsd holds new work, stops every command and shell, releases every
+// cladefs workspace and stops what else uses cladefsd, then runs install and,
+// if restart, restarts service (cladefsd) and reconnects to it; res counts
+// what it stopped. Call with e.upgradeMu held.
+func (e *Engine) drainCladefsd(ctx context.Context, res *pb.NodeSystemUpgrade, service string, restart bool, install func() error) error {
 	e.setSystemUpgrading(true)
 	defer e.setSystemUpgrading(false)
 
@@ -199,7 +245,7 @@ func (e *Engine) UpgradeSystem(ctx context.Context, req *pb.WorkerUpgradeSystemR
 		case <-sh.done:
 			res.ClosedShells++
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return ctx.Err()
 		}
 	}
 	for _, wsID := range wsIDs {
@@ -215,73 +261,41 @@ func (e *Engine) UpgradeSystem(ctx context.Context, req *pb.WorkerUpgradeSystemR
 
 	// Stop any remaining VMs (e.g., base provisioning VMs) and detach remaining
 	// FUSE mounts + close cladefsd gRPC clients before restarting cladefsd.
+	backend := e.cladefs()
 	if backend != nil {
 		if err := backend.StopAllForUpgrade(ctx); err != nil {
 			slog.Warn("stop the cladefs backend before cladefs upgrade", "runtime", backend.Kind(), "err", err)
 		}
 	}
 
-	// Phase 3: Atomically install updated binaries, restart cladefsd, and
-	// reconnect backends.
-	installFn := syncFileAtomically
-	if e.cfg.SystemUpgradeOps != nil && e.cfg.SystemUpgradeOps.InstallFile != nil {
-		installFn = e.cfg.SystemUpgradeOps.InstallFile
+	if err := install(); err != nil {
+		return err
+	}
+	if !restart {
+		return nil
 	}
 	restartFn := restartSystemdService
 	if e.cfg.SystemUpgradeOps != nil && e.cfg.SystemUpgradeOps.RestartService != nil {
 		restartFn = e.cfg.SystemUpgradeOps.RestartService
 	}
-
-	if cladefsdChanged {
-		if err := installFn(stagedCladefsd, cladefsdBin, res.CladefsdSha256, 0o755); err != nil {
-			return nil, fmt.Errorf("install cladefsd to %s: %w", cladefsdBin, err)
-		}
-		res.CladefsdUpdated = true
+	if err := restartFn(ctx, service); err != nil {
+		return fmt.Errorf("restart %s: %w", service, err)
 	}
-	if fcChanged {
-		if err := installFn(stagedFirecracker, firecrackerBin, res.FirecrackerSha256, 0o755); err != nil {
-			return nil, fmt.Errorf("install firecracker to %s: %w", firecrackerBin, err)
+	res.RestartedCladefsd = true
+	if e.cfg.SystemUpgradeOps != nil && e.cfg.SystemUpgradeOps.Reconnect != nil {
+		inc, err := e.cfg.SystemUpgradeOps.Reconnect(ctx)
+		if err != nil {
+			return fmt.Errorf("reconnect cladefsd after restart: %w", err)
 		}
-		res.FirecrackerUpdated = true
-	}
-	if kernelChanged && e.cfg.VM != nil {
-		e.cfg.VM.SetKernelPath(stagedKernel)
-		res.KernelUpdated = true
-	}
-
-	if needRestart {
-		if err := restartFn(ctx, cladefsdService); err != nil {
-			return nil, fmt.Errorf("restart %s: %w", cladefsdService, err)
+		res.CladefsIncarnation = inc
+	} else if backend != nil {
+		inc, err := backend.ReconnectCladefs(ctx)
+		if err != nil {
+			return fmt.Errorf("reconnect %s cladefsd after restart: %w", backend.Kind(), err)
 		}
-		res.RestartedCladefsd = true
-
-		if e.cfg.SystemUpgradeOps != nil && e.cfg.SystemUpgradeOps.Reconnect != nil {
-			inc, err := e.cfg.SystemUpgradeOps.Reconnect(ctx)
-			if err != nil {
-				return nil, fmt.Errorf("reconnect cladefsd after restart: %w", err)
-			}
-			res.CladefsIncarnation = inc
-		} else if backend != nil {
-			inc, err := backend.ReconnectCladefs(ctx)
-			if err != nil {
-				return nil, fmt.Errorf("reconnect %s cladefsd after restart: %w", backend.Kind(), err)
-			}
-			res.CladefsIncarnation = inc
-		}
+		res.CladefsIncarnation = inc
 	}
-
-	res.Status = "upgraded"
-	slog.Info("completed explicit cladefs system upgrade",
-		"node", e.cfg.Host,
-		"cladefsdUpdated", res.CladefsdUpdated,
-		"firecrackerUpdated", res.FirecrackerUpdated,
-		"kernelUpdated", res.KernelUpdated,
-		"restartedCladefsd", res.RestartedCladefsd,
-		"incarnation", res.CladefsIncarnation,
-		"stoppedCommands", res.StoppedCommands,
-		"releasedWorkspaces", res.ReleasedWorkspaces,
-	)
-	return res, nil
+	return nil
 }
 
 func (e *Engine) snapshotActiveUpgradeTargets() (cmdIDs []string, shells []*activeShell, wsIDs []string) {

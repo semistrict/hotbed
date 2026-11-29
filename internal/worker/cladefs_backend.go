@@ -23,6 +23,7 @@ import (
 
 	"github.com/semistrict/hotbed/internal/baseimage"
 	"github.com/semistrict/hotbed/internal/cladefs"
+	"github.com/semistrict/hotbed/internal/cladefsconf"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/runtime"
 	"github.com/semistrict/hotbed/internal/statedir"
@@ -57,6 +58,10 @@ type cladefsBackend interface {
 	// worker is told it (a Mac's machined, which hotbed's daemon
 	// configures); "" when it is not.
 	StoreBucket() string
+	// secretsFiles are the files its daemon's cladefs secrets are kept in;
+	// false if the worker is not told them (a machined an older daemon of
+	// hotbed's started).
+	secretsFiles() (cladefsconf.Files, bool)
 	// forgetStore forgets every cell it recorded (base images, held project
 	// bases, base cells retiring) for a daemon now on another bucket, where
 	// their IDs name nothing, or another node's cells.
@@ -372,6 +377,9 @@ func (c *cladefsCore) loadCachedBases() {
 
 // StoreBucket is "": the backend is not told its daemon's bucket.
 func (c *cladefsCore) StoreBucket() string { return "" }
+
+// secretsFiles are the host's cladefsd.service's.
+func (c *cladefsCore) secretsFiles() (cladefsconf.Files, bool) { return cladefsconf.DefaultFiles, true }
 
 // forgetStore forgets every cell the backend recorded, with the cache
 // directories recording them, every tenant's: its daemon now keeps its cells

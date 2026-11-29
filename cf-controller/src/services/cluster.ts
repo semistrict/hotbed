@@ -7,6 +7,7 @@ import {
 	CommandDiagnosticsSchema,
 	CommandState,
 	DaemonLogLevel,
+	type CladefsStore,
 	DeleteRepoResponseSchema,
 	DeleteWorkerConfigResponseSchema,
 	FreshenState,
@@ -72,6 +73,7 @@ import { isOrgAdminCaller, sha256Hex } from "../auth.ts";
 import { getCaller } from "../connect-adapter.ts";
 import { formatOrgToken } from "../workos.ts";
 import { linkCloudNode } from "./cloud.ts";
+import { cladefsStoreMismatch } from "../cloud/cladefs-secrets.ts";
 import { ensureRepoProject, hostingFor, projectsWithCounts, repoById } from "../project-scope.ts";
 import { PROJECT_NAME_RE, REPO_ID_RE, STEP_NAME_RE, type ControllerContext } from "../context.ts";
 import { setupStepsReminder } from "../reminders.ts";
@@ -97,6 +99,26 @@ const MAX_DIAGNOSTICS_RESPONSE_BYTES = 2 * 1024 * 1024;
 
 const DEFAULT_FRESHEN_WINDOW_MS = 24 * 3600_000;
 const DEFAULT_FRESHEN_LIMIT = 30;
+
+// clusterCladefsStore is the store the cluster's cladefs secrets name, or
+// undefined while it has none, or none that parse (logged: set-secret refuses
+// those).
+async function clusterCladefsStore(
+	ctrl: ControllerContext,
+	nowMs: number,
+): Promise<CladefsStore | undefined> {
+	try {
+		return await ctrl.clusterCladefsStore();
+	} catch (err) {
+		ctrl.store.daemonLogs.log(
+			DaemonLogLevel.ERROR,
+			"the cluster's cladefs secrets name no store: nodes' cladefs daemons go unchecked",
+			{ err: err instanceof Error ? err.message : String(err) },
+			nowMs,
+		);
+		return undefined;
+	}
+}
 
 // How long a project base nobody holds is kept, once a newer base replaced
 // it: long enough for a node that was just handed it to fork it, and for a
@@ -626,9 +648,16 @@ export function createClusterService(
 			const caller = getCaller(ctx.values);
 			checkClusterId(caller.hostname, req.clusterId);
 			const nowMs = ctrl.now();
+			const cluster = await clusterCladefsStore(ctrl, nowMs);
+			if (req.cladefsStore) {
+				req.cladefsStore.mismatch = cluster ? cladefsStoreMismatch(req.cladefsStore, cluster) : "";
+			}
 			const sample = ctrl.store.fleet.beat(caller.nodeId, req, nowMs);
 			await ctrl.workers.recordSample(caller.nodeId, caller.hostname, sample);
-			const holdsBases = reportsHeldBases(req, ctrl.follows(req.resources));
+			// A node whose daemon is on another bucket holds and retires no
+			// shared base: its cells are not the cluster's.
+			const onClusterStore = !req.cladefsStore?.mismatch;
+			const holdsBases = onClusterStore && reportsHeldBases(req, ctrl.follows(req.resources));
 			if (holdsBases) {
 				const recorded = ctrl.store.cladefs.recordHeldBases(
 					caller.nodeId,
@@ -685,6 +714,7 @@ export function createClusterService(
 				retireBases: holdsBases
 					? ctrl.store.cladefs.basesToRetire(caller.nodeId, nowMs, SHARED_BASE_RETIRE_GRACE_MS)
 					: [],
+				cladefsSecretsDigest: cluster?.secretsDigest ?? "",
 			});
 		},
 

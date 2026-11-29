@@ -19,6 +19,7 @@ import (
 
 	"github.com/semistrict/hotbed/internal/api"
 	"github.com/semistrict/hotbed/internal/baseimage"
+	"github.com/semistrict/hotbed/internal/cladefsconf"
 	"github.com/semistrict/hotbed/internal/cmdlog"
 	"github.com/semistrict/hotbed/internal/daemonlog"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
@@ -201,6 +202,9 @@ type EngineConfig struct {
 	Artifacts *ArtifactStore
 	// SystemUpgradeOps overrides host OS actions in Engine.UpgradeSystem (for tests).
 	SystemUpgradeOps *SystemUpgradeOps
+	// CladefsSecrets, if set, are the files the node's cladefs daemon's
+	// secrets are kept in, in place of its backend's (for tests).
+	CladefsSecrets *cladefsconf.Files
 	// Freshen configures base freshen duty-cycle caps, cooldowns, and time limits.
 	Freshen *statedir.FreshenConfig
 	// StreamKeepalive is how often a quiet FollowLog or WatchWorkspace
@@ -242,6 +246,14 @@ type Engine struct {
 	mu              sync.Mutex
 	upgradeMu       sync.Mutex
 	systemUpgrading bool
+	// cladefsStore is what the node's cladefs daemon runs with
+	// (readCladefsStore), as heartbeats report it; nil with no daemon.
+	cladefsStore *pb.CladefsStore
+	// cladefsSyncing is set while the worker moves its host's cladefsd onto
+	// the cluster's secrets, and cladefsSyncRetryAt is when it may try again
+	// after failing to (syncCladefsSecrets).
+	cladefsSyncing     bool
+	cladefsSyncRetryAt time.Time
 	// pendingFreshens holds deferred low-priority optional base freshens waiting
 	// for the node to be quiet (no active user work) before running in the
 	// background. Keyed by "<runtime>:<project>".
@@ -710,6 +722,10 @@ func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 }
 
 func (e *Engine) load() error {
+	st := e.readCladefsStore()
+	e.mu.Lock()
+	e.cladefsStore = st
+	e.mu.Unlock()
 	moved, err := e.cladefsStoreMoved()
 	if err != nil {
 		return fmt.Errorf("read the cladefs bucket recorded: %w", err)
@@ -1049,7 +1065,15 @@ func (e *Engine) Sample() {
 	oom, err := e.cfg.System.OOMKills()
 	warn("oom kills", err)
 	objStore, objErr := e.sampleObjectStore(context.Background())
+	// The disk's free space is a statfs, read each sample: the disk hold
+	// lets work go as soon as space is freed, and the free space reported is
+	// df's of now (issue 43), not of the last volume walk (MeasureDisk).
+	sp, spErr := e.cfg.Store.Space(context.Background())
+	warn("disk space", spErr)
 	e.mu.Lock()
+	if spErr == nil && e.disk != nil {
+		e.setSpaceLocked(sp, e.disk.BasesBytes, e.disk.ForksExclusiveBytes)
+	}
 	e.oomKills = oom
 	if objStore != nil {
 		e.objectStore = objStore
@@ -1161,8 +1185,14 @@ func (e *Engine) MeasureDisk(ctx context.Context) {
 			forks += ws.ExclusiveBytes
 		}
 	}
-	e.diskBytes = sp.Size
 	e.governed = governed
+	e.setSpaceLocked(sp, bases, forks)
+}
+
+// setSpaceLocked records the disk's space sp, of which bases and forks hold
+// what they do. Call with e.mu held.
+func (e *Engine) setSpaceLocked(sp storage.Space, bases, forks int64) {
+	e.diskBytes = sp.Size
 	e.disk = &pb.DiskUsage{BasesBytes: bases, ForksExclusiveBytes: forks, OtherBytes: max(0, sp.Size-sp.Free-bases-forks), FreeBytes: sp.Free}
 }
 

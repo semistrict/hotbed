@@ -46,11 +46,12 @@ service ClusterService {
   // Heartbeat is a worker's live usage, lossy: the latest wins. It keeps
   // the node online, and its reply is what the worker should host.
   rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
-  // GetCladefsSecrets is how a joined worker whose cladefs daemon hotbed
-  // configures itself (a Mac's machined, which hotbed's daemon starts) gets
-  // the secrets every node's daemon runs with, the cloud secrets
-  // cladefsd-env and cladefs-master-key: its cells then live in the bucket
-  // every other node's do.
+  // GetCladefsSecrets is how a joined worker gets the secrets every node's
+  // cladefs daemon runs with, the cloud secrets cladefsd-env and
+  // cladefs-master-key: a Mac's daemon starts machined on them, and a Linux
+  // host's worker whose cladefsd runs with others (its heartbeat reply's
+  // cladefs_secrets_digest is not its own) writes them over its files and
+  // restarts it. Its cells then live in the bucket every other node's do.
   rpc GetCladefsSecrets(GetCladefsSecretsRequest) returns (CladefsSecrets);
   // List the cluster's workers.
   rpc ListNodes(ListNodesRequest) returns (ListNodesResponse) {
@@ -58,7 +59,7 @@ service ClusterService {
     option (command) = {
       name: "nodes"
       read_only: true
-      format: "{{range .nodes}}{{pad 16 .hostname}}  {{with .resources}}{{pad 6 .arch}}  {{.cpus}} cpus{{else}}-       - cpus{{end}}{{if .online}}  online{{else}}  offline{{end}}\n{{end}}"
+      format: "{{range .nodes}}{{pad 16 .hostname}}  {{with .resources}}{{pad 6 .arch}}  {{.cpus}} cpus{{else}}-       - cpus{{end}}{{if .online}}  online{{else}}  offline{{end}}{{with .cladefsStore}}{{if .mismatch}}  not on the cluster's cladefs bucket{{end}}{{end}}\n{{end}}"
     };
   }
   // GetBuild is the build the controller runs, for a platform: what a node
@@ -245,7 +246,7 @@ service ClusterService {
     option (command) = {
       name: "node show"
       read_only: true
-      format: "{{with .node}}{{.hostname}}  {{if .online}}online{{else}}offline{{end}}  {{with .resources}}{{.arch}}  {{.cpus}} cpus{{end}}{{with .admission}}\n{{if .holding}}holding new work: {{.reason}}{{else}}starting new work{{end}}{{range .signals}}\n  {{pad 16 .name}}  {{signal .}}{{if .holding}}  HOLDING{{end}}{{if .detail}}  ({{.detail}}){{end}}{{end}}{{end}}{{end}}{{if .events}}\nheld work:{{range .events}}\n  {{time .at}}  {{pad 6 .kind}}  {{.text}}{{end}}{{end}}{{if .placements}}\nplacements:{{range .placements}}\n  {{time .at}}  {{pad 14 .sessionId}}  {{if .hostname}}-> {{.hostname}}{{else}}refused{{end}}  {{.reason}}{{end}}{{end}}"
+      format: "{{with .node}}{{.hostname}}  {{if .online}}online{{else}}offline{{end}}  {{with .resources}}{{.arch}}  {{.cpus}} cpus{{end}}{{with .cladefsStore}}\ncladefs bucket {{or .bucket \"unknown\"}}{{if .endpoint}} at {{.endpoint}}{{end}}{{if .mismatch}}  NOT THE CLUSTER'S: {{.mismatch}}{{end}}{{if .error}}  ({{.error}}){{end}}{{end}}{{with .admission}}\n{{if .holding}}holding new work: {{.reason}}{{else}}starting new work{{end}}{{range .signals}}\n  {{pad 16 .name}}  {{signal .}}{{if .holding}}  HOLDING{{end}}{{if .detail}}  ({{.detail}}){{end}}{{end}}{{end}}{{end}}{{if .events}}\nheld work:{{range .events}}\n  {{time .at}}  {{pad 6 .kind}}  {{.text}}{{end}}{{end}}{{if .placements}}\nplacements:{{range .placements}}\n  {{time .at}}  {{pad 14 .sessionId}}  {{if .hostname}}-> {{.hostname}}{{else}}refused{{end}}  {{.reason}}{{end}}{{end}}"
     };
   }
   // Retire a node that is gone for good (its machine or VM deleted): it no
@@ -607,6 +608,28 @@ message CladefsCell {
   string runtime = 9;
 }
 
+// The bucket a node's cladefs daemon keeps its cells in, and the secrets it
+// runs with, as its worker reports them: every node's must be the cluster's
+// (the cloud secrets cladefsd-env and cladefs-master-key), or its cells are
+// in a bucket no other node reads and no collector sweeps.
+message CladefsStore {
+  // The bucket (CLADEFSD_BUCKET), such as s3://hotbed-cladefs.
+  string bucket = 1;
+  // The bucket's endpoint (AWS_ENDPOINT), empty if its secrets name none.
+  string endpoint = 2;
+  // A digest of the secrets the daemon runs with (internal/cladefsconf's
+  // Digest): the cluster's when they are the cluster's.
+  string secrets_digest = 3;
+  // Why the worker cannot say what its daemon runs with, or could not move
+  // it onto the cluster's secrets; empty when it can.
+  string error = 4;
+  // How it differs from the cluster's, as the controller sees it: the
+  // controller places no work on a node whose daemon is on another bucket
+  // or runs with other secrets. Empty when it is the cluster's, or the
+  // cluster has no cladefs secrets.
+  string mismatch = 5;
+}
+
 // A project base in the shared bucket. Bases are shared and workspaces are
 // not: a node forks each workspace, on its own disk, from the newest base of
 // its project for its arch and runtime, whichever node built it, and builds
@@ -726,6 +749,10 @@ message Node {
   reserved "asleep", "host_usage", "storage_error";
   // Live cladefsd object-store (R2) counters when this node runs cladefsd.
   ObjectStoreStats object_store = 20;
+  // The bucket its cladefs daemon keeps its cells in, and whether it is the
+  // cluster's; unset for a node that runs no cladefs daemon, or a worker
+  // older than the report.
+  CladefsStore cladefs_store = 21;
 }
 
 // Cumulative cladefsd object-store (R2) counters since daemon start.
@@ -3203,6 +3230,9 @@ message HeartbeatRequest {
   // CreateWorkspaceRequest.disk_reserve_bytes asked beyond what it holds).
   // Unset until the node has measured its disk.
   optional int64 disk_room_bytes = 23;
+  // The bucket its cladefs daemon keeps its cells in, and the secrets it
+  // runs with; unset when it runs none.
+  CladefsStore cladefs_store = 24;
 }
 
 message HeartbeatResponse {
@@ -3230,6 +3260,10 @@ message HeartbeatResponse {
   // worker for a while. This worker built them, or took them over from a
   // retired node.
   repeated CladefsCell retire_bases = 10;
+  // The digest of the cluster's cladefs secrets (CladefsStore.secrets_digest),
+  // empty if it has none: a worker whose daemon runs with others moves it
+  // onto them (GetCladefsSecrets), as their node gets no work until then.
+  string cladefs_secrets_digest = 11;
 }
 
 // ---- the cockpit ----------------------------------------------------------

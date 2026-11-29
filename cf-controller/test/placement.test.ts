@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
 	AdmissionSchema,
 	AdmissionSignalSchema,
+	CladefsStoreSchema,
 	CommandSchema,
 	CommandState,
 	HeartbeatRequestSchema,
@@ -77,6 +78,18 @@ describe("cpuCount", () => {
 });
 
 describe("candidateUnfit", () => {
+	it("refuses a node whose cladefs daemon is not on the cluster's bucket", () => {
+		const n = vmNode();
+		(n.view.hb as { cladefsStore?: unknown }).cladefsStore = create(CladefsStoreSchema, {
+			bucket: "file:///private",
+			mismatch:
+				"its cladefs daemon keeps its cells in file:///private, not the cluster's s3://cells",
+		});
+		expect(candidateUnfit(n, create(PlacementSchema, {}), [])).toBe(
+			"big is not on the cluster's cladefs bucket: its cladefs daemon keeps its cells in file:///private, not the cluster's s3://cells",
+		);
+	});
+
 	it("leaves out a node too small for the VM a run asks", () => {
 		const fits = create(PlacementSchema, { runtime: "vm", vmCpus: 8, vmMemoryBytes: 16n << 30n });
 		expect(candidateUnfit(vmNode(), fits, [])).toBe("");

@@ -20,6 +20,7 @@ import (
 	"connectrpc.com/connect/v2/connecthttp"
 
 	"github.com/semistrict/hotbed/internal/api"
+	"github.com/semistrict/hotbed/internal/cladefsconf"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/gen/hotbed/v1/hotbedv1connect"
 	"github.com/semistrict/hotbed/internal/statedir"
@@ -47,6 +48,8 @@ type fakeCluster struct {
 	hotbedv1connect.UnimplementedClusterServiceHandler
 	refuse *api.Error
 	asked  atomic.Int32
+	// env, if set, is the cladefsd-env it gives in place of testCladefsEnv.
+	env atomic.Pointer[string]
 }
 
 func (f *fakeCluster) GetCladefsSecrets(ctx context.Context, req *pb.GetCladefsSecretsRequest) (*pb.CladefsSecrets, error) {
@@ -57,7 +60,11 @@ func (f *fakeCluster) GetCladefsSecrets(ctx context.Context, req *pb.GetCladefsS
 	if info, ok := connect.CallInfoForServerContext(ctx); !ok || info.RequestHeader().Get("Authorization") != "Bearer tok" || req.GetClusterId() != "c" {
 		return nil, api.ToConnect(api.Errorf(api.CodeNotAuthorized, "not the worker's token, or cluster"))
 	}
-	return &pb.CladefsSecrets{CladefsdEnv: testCladefsEnv, MasterKey: "0123abcd\n"}, nil
+	env := testCladefsEnv
+	if e := f.env.Load(); e != nil {
+		env = *e
+	}
+	return &pb.CladefsSecrets{CladefsdEnv: env, MasterKey: "0123abcd\n"}, nil
 }
 
 // serveCluster serves f as the controller, at the URL it returns.
@@ -394,7 +401,7 @@ func TestSupervisorStartsMachinedOnTheClustersBucket(t *testing.T) {
 			t.Fatalf("%s's mode = %v (%v), want 0600", path, info.Mode(), err)
 		}
 	}
-	vars, err := parseEnvFile(testCladefsEnv)
+	vars, err := cladefsconf.ParseEnv(testCladefsEnv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -668,5 +675,58 @@ func TestSupervisorKeepsMachinedRunningWithoutTheNextOnesSecrets(t *testing.T) {
 			cancel()
 			<-done
 		})
+	}
+}
+
+// A machined runs with the cluster's cladefs secrets as they are now: once
+// the controller gives others (another bucket), the daemon starts machined
+// again on them, and tells the worker where they are kept.
+func TestSupervisorMovesMachinedOntoTheClustersNewSecrets(t *testing.T) {
+	p, machined, hotbed := handoffFixture(t)
+	cluster := &fakeCluster{}
+	joinAgain(t, p, serveCluster(t, cluster))
+	seen := make(states, 256)
+	sup := &Supervisor{
+		Paths: p, Exe: hotbed, Machined: machined, Poll: 20 * time.Millisecond, SecretsPoll: 50 * time.Millisecond,
+		MachinedStop: 5 * time.Second, WorkerStop: 5 * time.Second,
+		MachinedIdle: func(context.Context) (bool, error) { return true, nil },
+		OnState:      func(st State) { seen <- st },
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { sup.Run(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+	first := seen.await(t, running, "running")
+
+	cfg, err := statedir.Load(p.Worker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := cfg.Worker.VM.MachinedSecrets, (cladefsconf.Files{Env: p.cladefsEnv(), MasterKey: p.cladefsMasterKey()}); got == nil || *got != want {
+		t.Fatalf("the worker's vm.machinedSecrets = %+v, want %+v", got, want)
+	}
+	// A few polls, the secrets unchanged: the same machined.
+	for asked := cluster.asked.Load(); cluster.asked.Load() < asked+3; {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !alive(first.MachinedPID) {
+		t.Fatalf("machined %d stopped while the cluster's secrets stayed its", first.MachinedPID)
+	}
+
+	next := strings.Replace(testCladefsEnv, "s3://cells/v1", "s3://cells/v2", 1)
+	cluster.env.Store(&next)
+	second := seen.await(t, func(st State) bool { return running(st) && st.MachinedPID != first.MachinedPID }, "running on the new secrets")
+	if alive(first.MachinedPID) {
+		t.Fatalf("machined %d on the old secrets still runs beside %d", first.MachinedPID, second.MachinedPID)
+	}
+	if got := readFile(t, p.cladefsEnv()); got != next {
+		t.Fatalf("the secrets machined runs with = %q, want %q", got, next)
+	}
+	cfg, err = statedir.Load(p.Worker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Worker.VM.MachinedBucket; got != "s3://cells/v2" {
+		t.Fatalf("the worker's vm.machinedBucket = %q, want s3://cells/v2", got)
 	}
 }

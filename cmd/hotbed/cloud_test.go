@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/semistrict/hotbed/internal/api"
+	"github.com/semistrict/hotbed/internal/cladefsconf"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/gen/hotbed/v1/hotbedv1connect"
 	"github.com/semistrict/hotbed/internal/httpx"
@@ -709,5 +710,98 @@ func TestJoinedWorkerGetsTheCladefsSecrets(t *testing.T) {
 	}
 	if _, err := mac.GetCladefsSecrets(ctx, &pb.GetCladefsSecretsRequest{ClusterId: c.id}); api.CodeOf(err) != api.CodeNotJoined {
 		t.Fatalf("GetCladefsSecrets as a retired node = %v, want NOT_JOINED", err)
+	}
+}
+
+// Every node's cladefs daemon runs with the cluster's cladefs secrets: a
+// heartbeat's reply names their digest (the one internal/cladefsconf makes of
+// them, which a Linux worker compares with its daemon's), and a node that
+// reports another bucket shows it, in hotbed nodes and node show, until it
+// reports the cluster's.
+func TestNodesShowWhoseCladefsDaemonIsNotOnTheClustersBucket(t *testing.T) {
+	c, _ := newCloudCluster(t)
+	ctx := t.Context()
+	addr := strings.TrimPrefix(c.ctrlSrv.URL, "http://")
+	peer := httpx.Peer{NodeID: "wmac1", Hostname: "mac"}
+	joiner, _, err := api.Controller(addr, peerClient(peer))
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined, err := joiner.Join(ctx, &pb.JoinRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mac, _, err := api.Controller(addr, http.DefaultClient, api.AuthInterceptor(joined.WorkerToken, peer.NodeID, peer.Hostname))
+	if err != nil {
+		t.Fatal(err)
+	}
+	beat := func(store *pb.CladefsStore) *pb.HeartbeatResponse {
+		t.Helper()
+		res, err := mac.Heartbeat(ctx, &pb.HeartbeatRequest{
+			ClusterId: c.id, CladefsStore: store,
+			Resources: &pb.Resources{Arch: "arm64", Cpus: 4, MemoryBytes: 8 << 30, Os: "darwin", Runtimes: []string{"vm"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	nodeLine := func() string {
+		t.Helper()
+		code, out, stderr := c.hotbed("nodes")
+		if code != 0 {
+			t.Fatalf("nodes: exit %d, %s", code, stderr)
+		}
+		for _, l := range strings.Split(out, "\n") {
+			if strings.HasPrefix(l, "mac ") {
+				return l
+			}
+		}
+		t.Fatalf("nodes lists no mac:\n%s", out)
+		return ""
+	}
+	private := &pb.CladefsStore{Bucket: "file:///private", SecretsDigest: "00"}
+
+	// With no cladefs secrets, nothing to compare with.
+	if got := beat(private).GetCladefsSecretsDigest(); got != "" {
+		t.Fatalf("the cladefs secrets' digest before they are set = %q, want none", got)
+	}
+	if l := nodeLine(); strings.Contains(l, "cladefs") {
+		t.Fatalf("nodes, before the cluster has cladefs secrets: %q", l)
+	}
+
+	c.setCloudSecrets()
+	want, err := (cladefsconf.Secrets{Env: strings.TrimSpace(cloudEnvSecret), MasterKey: []byte("master-key-bytes")}).Store()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := beat(private).GetCladefsSecretsDigest(); got != want.GetSecretsDigest() {
+		t.Fatalf("the cladefs secrets' digest = %q, want internal/cladefsconf's %q", got, want.GetSecretsDigest())
+	}
+	if l := nodeLine(); l != "mac               arm64   4 cpus  online  not on the cluster's cladefs bucket" {
+		t.Fatalf("nodes line for mac = %q", l)
+	}
+	code, out, stderr := c.hotbed("node", "show", "mac")
+	if wantLine := "cladefs bucket file:///private  NOT THE CLUSTER'S: its cladefs daemon keeps its cells in file:///private, not the cluster's s3://cells/prod"; code != 0 || !slices.Contains(strings.Split(out, "\n"), wantLine) {
+		t.Fatalf("node show mac: exit %d, stderr %q, stdout:\n%s\nwant the line %q", code, stderr, out, wantLine)
+	}
+	var shown struct {
+		Data struct {
+			Node struct {
+				CladefsStore struct{ Bucket, Mismatch string } `json:"cladefsStore"`
+			} `json:"node"`
+		} `json:"data"`
+	}
+	if code, out, stderr := c.hotbed("node", "show", "mac", "--json"); code != 0 || json.Unmarshal([]byte(out), &shown) != nil || shown.Data.Node.CladefsStore.Bucket != "file:///private" {
+		t.Fatalf("node show mac --json: exit %d, stderr %q, stdout %s", code, stderr, out)
+	}
+
+	// On the cluster's secrets: nothing to flag.
+	beat(&pb.CladefsStore{Bucket: want.GetBucket(), SecretsDigest: want.GetSecretsDigest()})
+	if l := nodeLine(); strings.Contains(l, "cladefs") {
+		t.Fatalf("nodes, mac on the cluster's secrets: %q", l)
+	}
+	if code, out, _ := c.hotbed("node", "show", "mac"); code != 0 || !slices.Contains(strings.Split(out, "\n"), "cladefs bucket s3://cells/prod") {
+		t.Fatalf("node show mac on the cluster's secrets:\n%s", out)
 	}
 }

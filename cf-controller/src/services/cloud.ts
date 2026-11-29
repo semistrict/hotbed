@@ -32,6 +32,7 @@ import {
 } from "../gen/hotbed/v1/hotbed_pb.ts";
 import { isOrgAdminCaller, sha256Hex, type CallerIdentity } from "../auth.ts";
 import { renderBootstrap, type BootArtifact } from "../cloud/bootstrap.ts";
+import { envGet, parseEnv, type EnvVars } from "../cloud/cladefs-secrets.ts";
 import type { CloudFetch, CloudInstance, CloudProvider } from "../cloud/vultr.ts";
 import { ORIGIN_KEY, getCaller } from "../connect-adapter.ts";
 import type { ControllerContext } from "../context.ts";
@@ -671,13 +672,17 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 				);
 			}
 			if (name === "cladefsd-env") {
-				const keys = value
-					.split("\n")
-					.map((l) => l.trim())
-					.filter((l) => l && !l.startsWith("#"))
-					.map((l) => l.split("=", 1)[0]);
+				let env: EnvVars;
+				try {
+					env = parseEnv(value);
+				} catch (err) {
+					throw hotbedError(
+						ErrorCode.InvalidArgs,
+						`cladefsd-env is no environment file: ${err instanceof Error ? err.message : String(err)}`,
+					).withSuggestion("give it a host's /etc/cladefs/cladefsd.env");
+				}
 				for (const want of ["CLADEFSD_BUCKET", "CLADEFSD_TOKEN"]) {
-					if (!keys.includes(want)) {
+					if (!envGet(env, want)) {
 						throw hotbedError(
 							ErrorCode.InvalidArgs,
 							`cladefsd-env sets no ${want}: it is cladefsd's environment file, KEY=VALUE lines`,

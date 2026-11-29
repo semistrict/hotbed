@@ -21,6 +21,8 @@ import (
 	machinedv1 "github.com/semistrict/cladefs/go/machined/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+
+	"github.com/semistrict/hotbed/internal/cladefsconf"
 )
 
 // Supervisor runs a Mac's worker for hotbed's daemon: machined, then the
@@ -45,6 +47,10 @@ type Supervisor struct {
 	Machined string
 	// Poll is how often it checks whether the worker is to run; 2 s if 0.
 	Poll time.Duration
+	// SecretsPoll is how often it asks the controller whether the cluster's
+	// cladefs secrets are still the ones machined runs with:
+	// DefaultSecretsPoll if 0.
+	SecretsPoll time.Duration
 	// MachinedStop and WorkerStop are how long each may take to stop on
 	// SIGTERM before it is killed: 90 s and 30 s if 0. machined drains
 	// its cladefs daemon, its machines stopped, in up to a minute.
@@ -72,6 +78,13 @@ type Supervisor struct {
 // upgrade cap stops its work (hotbed question 630).
 const DefaultMachinedMaxDefer = 10 * time.Minute
 
+// DefaultSecretsPoll is how often a Mac's daemon asks whether the cluster's
+// cladefs secrets changed: machined runs with the ones it was started with,
+// and the controller gives the node no work while they are not the
+// cluster's, so a Mac moves onto new ones within this, once its VMs end (or
+// MachinedMaxDefer passes).
+const DefaultSecretsPoll = 5 * time.Minute
+
 // child is a process the Supervisor started or adopted from a prior daemon.
 type child struct {
 	name    string
@@ -85,6 +98,9 @@ type child struct {
 	// in: "" for one an older daemon started without the cluster's, which
 	// keeps them in a bucket of its own (Config::default_cladefs).
 	bucket string
+	// digest is, for machined, its cladefs secrets' digest
+	// (cladefsconf.Digest), "" if the daemon cannot tell.
+	digest string
 }
 
 // maxLogBytes is how large a log grows before a start begins it anew.
@@ -117,6 +133,10 @@ func (s *Supervisor) Run(ctx context.Context) {
 		// prepared is the cladefs configuration made, before a running
 		// machined was stopped, for the next one to start on.
 		prepared *cladefsDaemon
+		// When the cluster's cladefs secrets were last compared with the
+		// running machined's, and why they are not its, once they are not.
+		secretsChecked time.Time
+		secretsStale   string
 	)
 	// watchCtx bounds poll goroutines monitoring adopted processes; cancelled
 	// AFTER the shutdown/handoff defer runs (LIFO) so stopAll can still wait on
@@ -273,7 +293,15 @@ func (s *Supervisor) Run(ctx context.Context) {
 				backoff = 0
 			}
 			report("running")
-			if why := machinedOutdated(mach, release, s.wantRelease()); why != "" && s.machinedUpgradeDue(ctx, &deferredSince, why) {
+			why := machinedOutdated(mach, release, s.wantRelease())
+			if why == "" && secretsStale == "" && time.Since(secretsChecked) >= cmpOr(s.SecretsPoll, DefaultSecretsPoll) {
+				secretsChecked = time.Now()
+				secretsStale = s.secretsOutdated(ctx, mach)
+			}
+			if why == "" {
+				why = secretsStale
+			}
+			if why != "" && s.machinedUpgradeDue(ctx, &deferredSince, why) {
 				if s.Machined == "" {
 					if _, err := s.Release.Ensure(ctx, s.Paths, s.HTTP); err != nil {
 						s.Log.Warn("macworker: prefetch new machined release before upgrade", "want", s.Release.Tag, "err", err)
@@ -289,6 +317,7 @@ func (s *Supervisor) Run(ctx context.Context) {
 				}
 				stopAll()
 				prepared = &cl
+				secretsStale = ""
 				continue
 			}
 		}
@@ -356,7 +385,7 @@ func (s *Supervisor) startMachined(ctx context.Context, cl *cladefsDaemon) (*chi
 	if err != nil {
 		return nil, "", err
 	}
-	c.bucket = cl.bucket
+	c.bucket, c.digest = cl.bucket, cl.digest
 	// No deadline: machined serves only once its cladefs daemon has opened
 	// its part cache, which reads every cached part on a filesystem whose
 	// holes it can't find (APFS), minutes for a Mac's hundreds of GiB. A
@@ -473,29 +502,30 @@ func (s *Supervisor) adoptMachined(watchCtx context.Context, poll time.Duration)
 	}
 	rel := s.adoptedMachinedRelease(args)
 	c := watchAdopted(watchCtx, "machined", pid, pidPath, filepath.Join(s.Paths.Logs, "machined.log"), poll)
-	c.bucket = s.adoptedMachinedBucket(args)
+	c.bucket, c.digest = s.adoptedMachinedStore(args)
 	return c, rel
 }
 
-// adoptedMachinedBucket is the bucket the machined running args keeps its
-// cells in: the one its cladefs configuration's secrets name, which the
-// daemon that started it wrote then, or "" for one started without the
-// cluster's (by a daemon before cladefs.go).
-func (s *Supervisor) adoptedMachinedBucket(args string) string {
+// adoptedMachinedStore is the bucket the machined running args keeps its
+// cells in, and its cladefs secrets' digest: the ones its cladefs
+// configuration's secrets name, which the daemon that started it wrote then,
+// or "" for one started without the cluster's (by a daemon before
+// cladefs.go).
+func (s *Supervisor) adoptedMachinedStore(args string) (bucket, digest string) {
 	if !strings.Contains(args, "--cladefs-config "+s.Paths.cladefsConfig()) {
-		return ""
+		return "", ""
 	}
-	raw, err := os.ReadFile(s.Paths.cladefsEnv())
+	sec, err := s.Paths.secretsFiles().Read()
 	if err != nil {
 		s.Log.Warn("macworker: read the cladefs secrets the running machined was started with", "err", err)
-		return ""
+		return "", ""
 	}
-	env, err := parseEnvFile(string(raw))
+	st, err := sec.Store()
 	if err != nil {
 		s.Log.Warn("macworker: read the cladefs secrets the running machined was started with", "err", err)
-		return ""
+		return "", ""
 	}
-	return env.get("CLADEFSD_BUCKET")
+	return st.GetBucket(), st.GetSecretsDigest()
 }
 
 // machinedOutdated says why mach, of release, is to make way for another:
@@ -509,6 +539,29 @@ func machinedOutdated(mach *child, release, want string) string {
 		return "it keeps its cells in a cladefs bucket of its own, not the cluster's"
 	}
 	return ""
+}
+
+// secretsOutdated says why mach is to make way for a machined on the
+// cluster's cladefs secrets, when the controller gives others than the ones
+// it runs with; "" when it gives the same, or cannot be asked (machined
+// keeps running on the ones it has).
+func (s *Supervisor) secretsOutdated(ctx context.Context, mach *child) string {
+	sec, err := s.fetchCladefsSecrets(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			s.Log.Warn("macworker: ask the controller whether the cluster's cladefs secrets changed", "err", err)
+		}
+		return ""
+	}
+	st, err := (cladefsconf.Secrets{Env: sec.GetCladefsdEnv(), MasterKey: []byte(sec.GetMasterKey())}).Store()
+	if err != nil {
+		s.Log.Warn("macworker: the controller's cladefs secrets", "err", err)
+		return ""
+	}
+	if st.GetSecretsDigest() == mach.digest {
+		return ""
+	}
+	return fmt.Sprintf("it runs with other cladefs secrets (bucket %s) than the cluster's now (bucket %s)", mach.bucket, st.GetBucket())
 }
 
 func (s *Supervisor) adoptedMachinedRelease(args string) string {

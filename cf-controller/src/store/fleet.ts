@@ -145,6 +145,7 @@ export class FleetStore {
 			node.daemonLogs = hb.daemonLogs;
 			node.admission = hb.admission;
 			node.objectStore = hb.objectStore;
+			node.cladefsStore = hb.cladefsStore;
 		}
 		return { node, hb };
 	}

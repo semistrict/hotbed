@@ -12,8 +12,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"time"
 
+	"github.com/semistrict/hotbed/internal/cladefsconf"
 	"github.com/semistrict/hotbed/internal/statedir"
 )
 
@@ -85,6 +87,12 @@ func (p Paths) cladefsTenants() string   { return filepath.Join(p.Cladefs, "tena
 // its own (machined's Config::default_cladefs: <state>/cladefs).
 func (p Paths) ownBucket() string { return filepath.Join(p.State, "cladefs") }
 
+// secretsFiles are the files the cladefs secrets machined runs with are kept
+// in, which prepareCladefs writes.
+func (p Paths) secretsFiles() cladefsconf.Files {
+	return cladefsconf.Files{Env: p.cladefsEnv(), MasterKey: p.cladefsMasterKey()}
+}
+
 // Configured reports whether p holds a worker's state: hotbed worker init
 // made it.
 func (p Paths) Configured() bool {
@@ -96,7 +104,12 @@ func (p Paths) Configured() bool {
 // whose cladefs daemon keeps its cells in bucket ("" before machined first
 // started: the daemon gives it as it starts the worker).
 func (p Paths) VMConfig(bucket string) *statedir.VMConfig {
-	return &statedir.VMConfig{Enabled: true, Default: true, MachinedSock: p.Socket, MachinedImages: p.Images, MachinedBucket: bucket}
+	vm := &statedir.VMConfig{Enabled: true, Default: true, MachinedSock: p.Socket, MachinedImages: p.Images, MachinedBucket: bucket}
+	if bucket != "" {
+		f := p.secretsFiles()
+		vm.MachinedSecrets = &f
+	}
+	return vm
 }
 
 // ensureConfig gives the worker's config what a Mac's worker runs with
@@ -117,8 +130,10 @@ func (p Paths) ensureConfig(bucket string) error {
 	w.Socket = p.WorkerSocket
 	if w.VM == nil {
 		w.VM, changed = want, true
-	} else if w.VM.MachinedSock != want.MachinedSock || w.VM.MachinedImages != want.MachinedImages || w.VM.MachinedBucket != want.MachinedBucket || !w.VM.Enabled {
-		w.VM.Enabled, w.VM.MachinedSock, w.VM.MachinedImages, w.VM.MachinedBucket, changed = true, want.MachinedSock, want.MachinedImages, want.MachinedBucket, true
+	} else if w.VM.MachinedSock != want.MachinedSock || w.VM.MachinedImages != want.MachinedImages || w.VM.MachinedBucket != want.MachinedBucket ||
+		!reflect.DeepEqual(w.VM.MachinedSecrets, want.MachinedSecrets) || !w.VM.Enabled {
+		w.VM.Enabled, w.VM.MachinedSock, w.VM.MachinedImages, w.VM.MachinedBucket, w.VM.MachinedSecrets, changed =
+			true, want.MachinedSock, want.MachinedImages, want.MachinedBucket, want.MachinedSecrets, true
 	}
 	if !changed {
 		return nil

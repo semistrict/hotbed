@@ -420,6 +420,9 @@ func HeartbeatOnce(ctx context.Context, eng *Engine, cluster hotbedv1connect.Clu
 	cfCtx, cancelCF := context.WithTimeout(ctx, cladefsHeartbeatLimit)
 	eng.applyCladefsHeartbeat(cfCtx, reply)
 	cancelCF()
+	eng.syncCladefsSecrets(reply.GetCladefsSecretsDigest(), func(ctx context.Context) (*pb.CladefsSecrets, error) {
+		return cluster.GetCladefsSecrets(ctx, &pb.GetCladefsSecretsRequest{ClusterId: clusterID})
+	})
 	var configNeedsRestart bool
 	if follow != nil && follow.ConfigSync != nil {
 		configNeedsRestart = follow.ConfigSync.Reconcile(ctx, eng, reply)

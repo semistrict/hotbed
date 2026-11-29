@@ -13,6 +13,7 @@ import {
 	RunOutcome,
 	StampSchema,
 	type Base,
+	type CladefsStore,
 	type Command,
 	type HeartbeatRequest,
 	type Node,
@@ -23,6 +24,7 @@ import {
 	type Workspace,
 } from "./gen/hotbed/v1/hotbed_pb.ts";
 import type { CallerIdentity } from "./auth.ts";
+import { describeSecrets } from "./cloud/cladefs-secrets.ts";
 import type { BuildDistributor } from "./builds.ts";
 import type { CommandStoreClient } from "./command-do.ts";
 import type { WorkerStoreClient } from "./worker-do.ts";
@@ -165,6 +167,7 @@ export class ControllerContext {
 	nowFn: () => number = () => Date.now();
 
 	private placingChain: Promise<void> = Promise.resolve();
+	private clusterStore: { env: string; key: string; store: Promise<CladefsStore> } | undefined;
 	private sessionChains = new Map<string, Promise<void>>();
 	private lastPruneAt = 0;
 
@@ -313,6 +316,21 @@ export class ControllerContext {
 
 	creatingWorkspacesSet(): Set<string> {
 		return new Set(this.creatingWS.keys());
+	}
+
+	/**
+	 * clusterCladefsStore is the store the cluster's cladefs secrets name
+	 * (cladefsd-env and cladefs-master-key): every node's daemon must run
+	 * with them. Undefined while the cluster has none.
+	 */
+	clusterCladefsStore(): Promise<CladefsStore> | undefined {
+		const env = this.store.cloud.secret("cladefsd-env")?.value ?? "";
+		const key = this.store.cloud.secret("cladefs-master-key")?.value ?? "";
+		if (!env || !key) return undefined;
+		if (this.clusterStore?.env !== env || this.clusterStore.key !== key) {
+			this.clusterStore = { env, key, store: describeSecrets(env, key) };
+		}
+		return this.clusterStore.store;
 	}
 
 	withOnline(n: Node): Node {
