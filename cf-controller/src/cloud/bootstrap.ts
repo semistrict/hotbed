@@ -165,11 +165,16 @@ step "creating users"
 id cladefsd >/dev/null 2>&1 || useradd --system --user-group --no-create-home --shell /usr/sbin/nologin cladefsd
 usermod -aG kvm cladefsd
 id "$CMD_USER" >/dev/null 2>&1 || useradd --create-home --shell /bin/bash "$CMD_USER"
+# cladefsd refuses to start on a directory its environment names that does not
+# exist: every one below (CLADEFSD_ROOTS, _PART_CACHE, _REPLICAS, _EPHEMERAL,
+# _EPHEMERAL_CELLS, and the worker's cell root cells/hotbed) is made here.
 for r in "\${roots[@]}"; do
-  mkdir -p "$r"
-  chown cladefsd:cladefsd "$r"
-  chmod 0711 "$r"
+  install -d -m 0711 -o cladefsd -g cladefsd "$r"
+  for sub in cells cells/hotbed part-cache replicas ephemeral-cells; do
+    install -d -m 0700 -o cladefsd -g cladefsd "$r/$sub"
+  done
 done
+install -d -m 0700 -o cladefsd -g cladefsd "\${roots[0]}/ephemeral"
 
 step "installing cladefsd and firecracker"
 fetch "$CLADEFSD_URL" "$CLADEFSD_PATH" "$CLADEFSD_SHA" /usr/local/bin/cladefsd

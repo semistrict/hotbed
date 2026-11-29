@@ -370,6 +370,20 @@ func TestCloudNodeLifecycle(t *testing.T) {
 		}
 	}
 	script := vultr.bootScript()
+	// cladefsd refuses to start on a directory it is told of that does not
+	// exist: each one its unit names under the disks, the script makes.
+	subdirs := regexp.MustCompile(`for sub in ([^;]+); do`).FindStringSubmatch(script)
+	if subdirs == nil {
+		t.Fatal("the first-boot script makes no cladefsd directories")
+	}
+	for _, m := range regexp.MustCompile(`Environment=CLADEFSD_\w+=\$\(under ([\w/-]+)\)`).FindAllStringSubmatch(script, -1) {
+		if !slices.Contains(strings.Fields(subdirs[1]), m[1]) {
+			t.Errorf("cladefsd's unit names %s under each disk, which the first-boot script never makes (it makes %s)", m[1], subdirs[1])
+		}
+	}
+	if !strings.Contains(script, `"${roots[0]}/ephemeral"`) {
+		t.Error("the first-boot script never makes CLADEFSD_EPHEMERAL")
+	}
 	if got := bootScriptValue(t, script, "HOST"); got != host {
 		t.Errorf("the first-boot script's HOST is %q, want %q", got, host)
 	}
