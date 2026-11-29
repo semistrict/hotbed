@@ -183,7 +183,8 @@ workers keep running meanwhile, and what happened reaches `poll` once the contro
   with its status. Ctrl-C or killing `hotbed run` stops the command. It waits at most `--wait`
   (default **2m**; `0` for until it ends; with `--soft-limit` alone, until that pauses it, exiting 124): a command
   still running then is **left running, detached**, and `run` exits **125**, saying how to read
-  it. Past `--max-output` (default **32K**, `0` for all) its output stops printing as it runs;
+  it. Past `--max-output` (default **32K** to a terminal; all of it when stdout is a pipe or file;
+  `0` for all) its output stops printing as it runs;
   its last lines print as it ends. Either way **all of it is kept**: read it with `hotbed output`.
   So **never pipe a run through `grep`, `tail` or `head`**: what you filter out is what you need
   when it fails. An attached run is admitted ahead of detached work and charged little memory

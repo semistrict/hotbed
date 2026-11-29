@@ -380,6 +380,25 @@ func TestOutputBoundedRetriesServerDeadlineAndPlainWorkerUnreachable(t *testing.
 // A run with --max-output 0 streams output well past the 32 KiB default
 // verbatim without inserting truncation banners, and `hotbed logs` resumes
 // from its byte offset if the FollowLog stream fails with a retryable error.
+// Output read as data (stdout a pipe or file, not a terminal) prints whole
+// by default: --max-output cuts only what a terminal shows (issue 34, where
+// a tar archive piped through base64 came back cut at 32 KiB).
+func TestRunPrintsAllOfItsOutputToAPipeByDefault(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t)
+	c.addRepo(upstream(t))
+	c.ok(nil, "session", "start", "pipe-fox")
+	c.workspace("pipe-fox", nil)
+	code, out, stderr := c.hotbed("run", "-s", "pipe-fox", "-r", "app", "--",
+		"sh", "-c", `i=1; while [ $i -le 1000 ]; do printf 'row-%04d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n' "$i"; i=$((i+1)); done`)
+	if code != exitOK || strings.Contains(stderr, "truncated") {
+		t.Fatalf("run to a pipe: exit %d, stderr %q; want it whole", code, stderr)
+	}
+	if len(out) != 1000*66 || !strings.HasSuffix(out, "row-1000-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n") {
+		t.Fatalf("stdout to a pipe: %d bytes ending %q; want all 66000", len(out), out[max(0, len(out)-70):])
+	}
+}
+
 func TestRunMaxOutputZeroAndLogsResumeOnRetryableStreamBreak(t *testing.T) {
 	c := newCluster(t)
 	c.cli.rideOut = 5 * time.Second

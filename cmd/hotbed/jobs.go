@@ -23,8 +23,8 @@ import (
 
 // What hotbed run does by default: a run is for quick work. One that has not
 // ended after defaultRunWait is left running, detached, and read with hotbed
-// output; past defaultMaxOutput, its output stops printing as it runs (all
-// of it is kept), and its last lines print as it ends.
+// output; past defaultMaxOutput (to a terminal), its output stops printing
+// as it runs (all of it is kept), and its last lines print as it ends.
 const (
 	defaultRunWait   = 2 * time.Minute
 	defaultMaxOutput = "32K"
@@ -52,6 +52,20 @@ func (c *runCmd) runWait() (time.Duration, error) {
 		return 0, nil
 	}
 	return parseLimit("--wait", c.Wait, defaultRunWait)
+}
+
+// maxOutput is --max-output, or by default defaultMaxOutput when stdout is
+// a terminal, whom a flood would bury, and all of it otherwise: stdout piped
+// to a program or a file is data, which a cut would corrupt (issue 34: a tar
+// archive read through base64 came back cut at 32 KiB).
+func (c *runCmd) maxOutput(stdout io.Writer) string {
+	if c.MaxOutput != "" {
+		return c.MaxOutput
+	}
+	if isTerminal(stdout) {
+		return defaultMaxOutput
+	}
+	return "0"
 }
 
 // ttyMode is the terminal --tty or --no-tty asks for.
