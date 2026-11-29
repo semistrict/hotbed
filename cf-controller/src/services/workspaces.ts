@@ -38,6 +38,7 @@ import {
 	OpenShellResponseSchema,
 	PauseCommandRequestSchema,
 	PlacementDecisionSchema,
+	PlacementSchema,
 	RebuiltSchema,
 	ReleaseWorkspaceRequestSchema,
 	ReleaseWorkspaceResponseSchema,
@@ -154,9 +155,28 @@ const MAX_QUEUE_WAIT_ERROR = "cancelled: nothing can queue for more than 15m";
 const WORKSPACE_RACE_HEDGE_MS = 2_000;
 const WORKSPACE_RACE_PREPARE_WAIT_MS = 1_500;
 
+/**
+ * Whether a worker's failure to make a workspace sends the run to another
+ * node: it cannot be reached, cannot reach the repo, or has no room for the
+ * workspace (NODES_BUSY: its disk, which its last heartbeat had not yet
+ * shown short).
+ */
 function passOver(err: unknown): boolean {
 	const c = codeOf(err);
-	return c === ErrorCode.WorkerUnreachable || c === ErrorCode.RepoUnreachable;
+	return (
+		c === ErrorCode.WorkerUnreachable ||
+		c === ErrorCode.RepoUnreachable ||
+		c === ErrorCode.NodesBusy
+	);
+}
+
+/** req, its placement carrying the disk a new workspace of its project is expected to need. */
+function withDiskEstimate(req: CreateWorkspaceRequest, est: bigint): CreateWorkspaceRequest {
+	const out = clone(CreateWorkspaceRequestSchema, req);
+	const placement = out.placement ?? create(PlacementSchema);
+	placement.diskEstimateBytes = est;
+	out.placement = placement;
+	return out;
 }
 
 function isUnreachable(err: unknown): boolean {
@@ -607,6 +627,7 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 			sharedBase,
 			fencingToken,
 			throwaway: req.throwaway,
+			diskReserveBytes: req.placement?.diskEstimateBytes ?? 0n,
 			noCapture: req.noCapture || (req.placement?.bench ?? false),
 			captureBase,
 			fresh: req.fresh,
@@ -655,7 +676,7 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 		decision: PlacementDecision,
 		waitStartMs: number,
 		signal?: AbortSignal,
-	): Promise<{ ws?: Workspace; skipIds?: string[]; err?: unknown }> {
+	): Promise<{ ws?: Workspace; passedOver?: { node: Candidate; err: unknown }[]; err?: unknown }> {
 		let releaseSessionRace!: () => void;
 		let raceToken: Promise<void> | null = null;
 		if (!req.throwaway) {
@@ -766,7 +787,7 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 				}
 				return {
 					err: r1.err,
-					skipIds: passOver(r1.err) ? [primary.view.node.id] : undefined,
+					passedOver: passOver(r1.err) ? [{ node: primary, err: r1.err }] : undefined,
 				};
 			}
 
@@ -852,10 +873,13 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 				return { ws: r2.ws };
 			}
 			// Both failed.
-			const skipIds: string[] = [];
-			if (r1 && passOver(r1.err)) skipIds.push(primary.view.node.id);
-			if (r2 && passOver(r2.err)) skipIds.push(runnerUp.view.node.id);
-			return { err: r1?.err ?? r2?.err, skipIds: skipIds.length > 0 ? skipIds : undefined };
+			const passedOver: { node: Candidate; err: unknown }[] = [];
+			if (r1 && passOver(r1.err)) passedOver.push({ node: primary, err: r1.err });
+			if (r2 && passOver(r2.err)) passedOver.push({ node: runnerUp, err: r2.err });
+			return {
+				err: r1?.err ?? r2?.err,
+				passedOver: passedOver.length > 0 ? passedOver : undefined,
+			};
 		} finally {
 			l1.unlink();
 			l2.unlink();
@@ -869,20 +893,24 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 	}
 
 	async function createWorkspaceInternal(
-		req: CreateWorkspaceRequest,
+		reqIn: CreateWorkspaceRequest,
 		syncHost: string,
 		signal?: AbortSignal,
 		queueDeadlineMs?: number,
 	): Promise<Workspace> {
-		const requestedRt = req.placement?.runtime ?? req.runtime ?? "";
+		const requestedRt = reqIn.placement?.runtime ?? reqIn.runtime ?? "";
 		if (requestedRt && requestedRt !== "vm" && requestedRt !== "cladefs") {
 			throw hotbedError(
 				ErrorCode.InvalidArgs,
 				`unknown runtime "${requestedRt}" (want vm or cladefs)`,
 			).withSuggestion("use --runtime vm or --runtime cladefs");
 		}
-		const sess = ctrl.store.sessions.live(req.sessionId, ctrl.now());
+		const sess = ctrl.store.sessions.live(reqIn.sessionId, ctrl.now());
+		const req = withDiskEstimate(reqIn, ctrl.store.workspaces.diskEstimate(sess.project));
 		const skip = new Set<string>();
+		// Nodes skipped as they said they had no room (NODES_BUSY): once no
+		// other node can take the run, it waits for theirs, as for full nodes.
+		const roomless = new Map<string, string>();
 		let lastErr: unknown = null;
 		let upgradeDeadline = 0;
 		let capacityWaitStartedAt = 0;
@@ -898,6 +926,13 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 				}
 			}
 			const claimed = await claim(sess, req, syncHost, skip, signal, capacityWaitStartedAt);
+			if (claimed.err && roomless.size > 0) {
+				claimed.allBusy = true;
+				claimed.busyHosts = [...roomless.values()];
+				for (const id of roomless.keys()) skip.delete(id);
+				roomless.clear();
+				lastErr = null;
+			}
 			if (claimed.allBusy) {
 				const hosts = claimed.busyHosts ?? [];
 				const nowMs = Date.now();
@@ -986,10 +1021,13 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 					signal,
 				);
 				if (raced.ws) return raced.ws;
-				if (signal?.aborted || !raced.skipIds || raced.skipIds.length === 0) {
+				if (signal?.aborted || !raced.passedOver || raced.passedOver.length === 0) {
 					throw raced.err;
 				}
-				for (const id of raced.skipIds) skip.add(id);
+				for (const s of raced.passedOver) {
+					skip.add(s.node.view.node.id);
+					if (codeOf(s.err) === ErrorCode.NodesBusy) roomless.set(s.node.view.node.id, s.node.host);
+				}
 				lastErr = raced.err;
 				continue;
 			}
@@ -1001,6 +1039,7 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 			} catch (err) {
 				if (signal?.aborted || !passOver(err)) throw err;
 				skip.add(node.view.node.id);
+				if (codeOf(err) === ErrorCode.NodesBusy) roomless.set(node.view.node.id, node.host);
 				lastErr = err;
 			}
 		}

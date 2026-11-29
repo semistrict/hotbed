@@ -1011,6 +1011,7 @@ func (e *Engine) admit(ctx context.Context) {
 			continue
 		}
 		kind, reason, holds := e.admissionBlockerFor(c, ahead, holder, mem, hasMem)
+		e.noteMeasurementWait(c, kind)
 		// A command sizing its VM may boot it again at its size: nothing else
 		// may use the VM meanwhile, until its unit has started.
 		var heldVM *sync.RWMutex
@@ -1430,14 +1431,14 @@ func (e *Engine) admissionBlockerFor(c, ahead, holder *command, mem sysinfo.Mem,
 	byHand := api.StartedByHand(c.cmd())
 	switch {
 	case c.cmd().Bench:
-		if r := e.benchBlocker(ahead); r != "" {
-			return "measurement", r, false
+		if k, r := e.benchBlocker(ahead); r != "" {
+			return k, r, false
 		}
 	case holder != nil && !byHand:
 		return "behind-measurement", fmt.Sprintf("waiting behind measurement %s, which waits for room", holder.cmd().Id), false
 	default:
 		if r := e.quietBlocker(c); r != "" {
-			return "quiet", r, false
+			return waitQuiet, r, false
 		}
 	}
 	if byHand {
@@ -1446,7 +1447,7 @@ func (e *Engine) admissionBlockerFor(c, ahead, holder *command, mem sysinfo.Mem,
 	if k, r := e.roomFor(c, mem, hasMem); r != "" {
 		// A full disk, a node-wide hold, already blocks every command on its
 		// own; do not mislabel subsequent work as waiting behind a measurement.
-		holds := k != "disk"
+		holds := k != "disk" && k != "cladefs-disk"
 		return k, r, holds
 	}
 	if c.cmd().Bench {
@@ -1472,6 +1473,9 @@ func (e *Engine) roomFor(c *command, mem sysinfo.Mem, hasMem bool) (kind, reason
 	}
 	if e.diskLow() {
 		return "disk", fmt.Sprintf("waiting for disk: %s free", gib(e.disk.FreeBytes))
+	}
+	if e.governedFull() {
+		return "cladefs-disk", fmt.Sprintf("waiting for disk: cladefsd's disk governor refuses the VMs' writes, the cells committing all %s it allows them", gib(e.governed.allowance))
 	}
 	// Reservations that already fill the limit hold even a command that
 	// reserves nothing: every real command uses memory, and one reserving
@@ -1785,10 +1789,11 @@ func (e *Engine) reap(ctx context.Context) {
 }
 
 // queueExpiredLocked reports whether a queued command has waited at least
-// maxQueueWait without starting. Call with e.mu held.
+// maxQueueWait without starting, its waits on a measurement aside
+// (queueCountedMs). Call with e.mu held.
 func (e *Engine) queueExpiredLocked(c *command, nowMs int64) bool {
 	cmd := c.cmd()
-	return cmd.State == queued && cmd.QueuedAt > 0 && nowMs-cmd.QueuedAt >= maxQueueWait.Milliseconds()
+	return cmd.State == queued && cmd.QueuedAt > 0 && queueCountedMs(c, nowMs) >= maxQueueWait.Milliseconds()
 }
 
 func queueExpiredReason(lastWait string) string {

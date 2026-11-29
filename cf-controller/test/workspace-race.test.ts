@@ -146,6 +146,7 @@ describe("createWhenFree max queue wait", () => {
 				},
 				workspaces: {
 					ofSession: () => [],
+					diskEstimate: () => 0n,
 				},
 				cladefs: {
 					hasSharedBase: () => false,

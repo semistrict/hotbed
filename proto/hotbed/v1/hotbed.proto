@@ -666,7 +666,8 @@ message Admission {
 }
 
 message AdmissionSignal {
-  // cpu-pressure, memory-pressure, memory-reserved or disk-free.
+  // cpu-pressure, memory-pressure, memory-reserved, disk-free, cladefs-memory
+  // or cladefs-disk.
   string name = 1;
   double value = 2;
   // Work waits at this value (above it; under it when floor).
@@ -1485,6 +1486,10 @@ message Workspace {
   // unknown: its base did not record one and lacked some of the project's
   // steps.
   optional int64 setup_revision = 32;
+  // The most disk it held of its own (its exclusive_bytes) when last
+  // measured, and as it was released: what a new workspace of its project is
+  // expected to need (Placement.disk_estimate_bytes).
+  int64 disk_peak_bytes = 33;
 }
 
 // One repo of a workspace, at /work/<repo>.
@@ -1571,6 +1576,11 @@ message CreateWorkspaceRequest {
   // since the setup_revision the workspace has (Workspace.setup_revision).
   // Empty when none are, or when that revision's steps are unknown.
   repeated Step catch_up_steps = 24;
+  // Set by the controller on a new workspace: the disk the node keeps for it
+  // to grow into (Placement.disk_estimate_bytes), beyond what it holds so
+  // far. A node refuses the workspace with NODES_BUSY when its room for a
+  // new workspace (HeartbeatRequest.disk_room_bytes) is short of it.
+  int64 disk_reserve_bytes = 25;
 }
 
 // Placement narrows where a run may go. The controller picks among the nodes
@@ -1599,6 +1609,11 @@ message Placement {
   // node has admission headroom right now, without ruling out smaller nodes
   // (workers cap estimates at their work slice budget).
   int64 memory_estimate_bytes = 8;
+  // Set by the controller: the disk a new workspace of the run is expected
+  // to need, the most that one of its project's newest released workspaces
+  // held (Workspace.disk_peak_bytes). A node whose room for a new workspace
+  // (HeartbeatRequest.disk_room_bytes) is short of it is not given one.
+  int64 disk_estimate_bytes = 9;
 }
 
 message GetWorkspaceRequest {
@@ -3175,6 +3190,13 @@ message HeartbeatRequest {
   // Base cells this worker deleted from the shared bucket since its last
   // heartbeat, as HeartbeatResponse.retire_bases asked.
   repeated CladefsCell retired_bases = 22;
+  // The disk a new workspace may take now: the least of the node's free disk
+  // past the share it keeps free (diskhold) and, where cladefsd keeps the
+  // workspaces' cells, what its disk governor still allows them, less what
+  // the node keeps for its workspaces to grow into (for each, what its
+  // CreateWorkspaceRequest.disk_reserve_bytes asked beyond what it holds).
+  // Unset until the node has measured its disk.
+  optional int64 disk_room_bytes = 23;
 }
 
 message HeartbeatResponse {

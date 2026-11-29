@@ -183,6 +183,11 @@ var formatFuncs = template.FuncMap{
 		if n, err := toInt64(req["vmMemoryBytes"]); err == nil && n > 0 {
 			parts = append(parts, "--vm-mem "+formatBytesShort(n))
 		}
+		// Not a flag: the disk the controller expects a new workspace of the
+		// project to need.
+		if n, err := toInt64(req["diskEstimateBytes"]); err == nil && n > 0 {
+			parts = append(parts, "disk ~"+formatBytesShort(n))
+		}
 		if b, _ := m["noSync"].(bool); b {
 			parts = append(parts, "--no-sync")
 		}

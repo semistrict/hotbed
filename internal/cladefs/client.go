@@ -577,6 +577,16 @@ func (s *Store) GetCounters(ctx context.Context) (*cladefsdv1.GetCountersRespons
 	return resp, nil
 }
 
+// ListDisks returns each disk cladefsd keeps cells on, as its disk governor
+// weighs it: what it allows the cells, and what they take and reserve.
+func (s *Store) ListDisks(ctx context.Context) (*cladefsdv1.ListDisksResponse, error) {
+	resp, err := s.api.ListDisks(ctx, &cladefsdv1.ListDisksRequest{})
+	if err != nil {
+		return nil, mapErr("list disks", err)
+	}
+	return resp, nil
+}
+
 // GetStats returns cladefsd's daemon gauges, counters, and connected VM/guest DAX stats.
 func (s *Store) GetStats(ctx context.Context, req *cladefsdv1.GetStatsRequest) (*cladefsdv1.GetStatsResponse, error) {
 	if req == nil {

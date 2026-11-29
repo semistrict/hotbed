@@ -64,6 +64,15 @@ type Store struct {
 	// held are volumes the kernel would still hold busy: Destroy fails with
 	// storage.ErrBusy until they are let go.
 	held map[string]bool
+	// space, set, is what Space says; 100 GiB with 60 GiB free otherwise.
+	space *storage.Space
+}
+
+// SetSpace makes Space say the filesystem has size bytes, free of them free.
+func (s *Store) SetSpace(size, free int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.space = &storage.Space{Size: size, Free: free}
 }
 
 // Hold makes the volume busy, as a mount of it left in another mount
@@ -248,6 +257,11 @@ func (s *Store) Usage(_ context.Context, name string) (storage.Usage, error) {
 }
 
 func (s *Store) Space(context.Context) (storage.Space, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.space != nil {
+		return *s.space, nil
+	}
 	return storage.Space{Size: 100 << 30, Free: 60 << 30}, nil
 }
 

@@ -235,6 +235,14 @@ workers keep running meanwhile, and what happened reaches `poll` once the contro
   under 30% and has not reached 60% for 30 seconds (measurements, on CPUs of their own, are not
   held). The controller sends new workspaces to less loaded nodes. `hotbed ps` says why a command
   waits; `hotbed node show HOST` shows every signal against its limit.
+- A new workspace (a `--fork`, or a session's first on a node) goes only to a node with the disk
+  for it: as much as the project's recent workspaces held, learned as they are released (`disk ~`
+  in `hotbed placements`), beside what the node keeps free (5%) and keeps for its other workspaces
+  to grow into. A run no node has the disk for waits at the controller until one has.
+- A VM's disk is a cladefs cell: cladefsd refuses its writes (ENOSPC in the guest) once the cells
+  commit what its disk governor allows them, counting three times what they hold unframed or in
+  open extents, so a build can run out of disk with tens of GiB free. `hotbed node show HOST`
+  shows it as the `cladefs-disk` signal; at its limit the node holds new work.
 - Time limits: see below. Otherwise commands run until they end or `hotbed stop CMD`.
 - `--bench` runs it as a **measurement**, for numbers you will compare (benchmarks, timings). It
   waits for any other measurement on the node to end and for running work to fit beside it, then
@@ -247,6 +255,10 @@ workers keep running meanwhile, and what happened reaches `poll` once the contro
   numbers from the same node, so narrow it to that node's architecture (`--arch amd64`), or use
   `--node HOST` (discouraged for general runs) only when multiple nodes share that architecture and
   you need apples-to-apples numbers from one machine.
+  Where the node keeps the VMs' disks quiet for it, other workspaces' commands wait for it to end.
+  Measurements take turns with that work: what one held back runs, and ends, before the next
+  starts, and time queued waiting on a measurement does not count against the 15-minute queue
+  limit, so work queued behind a series of measurements waits its turn instead of being cancelled.
 - Toolchains and caches (`RUSTUP_HOME`, `CARGO_HOME`, `GOMODCACHE`, `GOCACHE`, `XDG_*`) live
   inside the workspace, so the base's downloads and builds are already there.
 

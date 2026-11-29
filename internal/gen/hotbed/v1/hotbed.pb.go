@@ -2888,7 +2888,8 @@ func (x *Admission) GetQueued() int32 {
 
 type AdmissionSignal struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// cpu-pressure, memory-pressure, memory-reserved or disk-free.
+	// cpu-pressure, memory-pressure, memory-reserved, disk-free, cladefs-memory
+	// or cladefs-disk.
 	Name  string  `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
 	Value float64 `protobuf:"fixed64,2,opt,name=value,proto3" json:"value,omitempty"`
 	// Work waits at this value (above it; under it when floor).
@@ -7430,6 +7431,10 @@ type Workspace struct {
 	// unknown: its base did not record one and lacked some of the project's
 	// steps.
 	SetupRevision *int64 `protobuf:"varint,32,opt,name=setup_revision,json=setupRevision,proto3,oneof" json:"setup_revision,omitempty"`
+	// The most disk it held of its own (its exclusive_bytes) when last
+	// measured, and as it was released: what a new workspace of its project is
+	// expected to need (Placement.disk_estimate_bytes).
+	DiskPeakBytes int64 `protobuf:"varint,33,opt,name=disk_peak_bytes,json=diskPeakBytes,proto3" json:"disk_peak_bytes,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -7625,6 +7630,13 @@ func (x *Workspace) GetSetupRevision() int64 {
 	return 0
 }
 
+func (x *Workspace) GetDiskPeakBytes() int64 {
+	if x != nil {
+		return x.DiskPeakBytes
+	}
+	return 0
+}
+
 // One repo of a workspace, at /work/<repo>.
 type WorkspaceRepo struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -7796,9 +7808,14 @@ type CreateWorkspaceRequest struct {
 	// Set by the controller with resume: the project's steps added or changed
 	// since the setup_revision the workspace has (Workspace.setup_revision).
 	// Empty when none are, or when that revision's steps are unknown.
-	CatchUpSteps  []*Step `protobuf:"bytes,24,rep,name=catch_up_steps,json=catchUpSteps,proto3" json:"catch_up_steps,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	CatchUpSteps []*Step `protobuf:"bytes,24,rep,name=catch_up_steps,json=catchUpSteps,proto3" json:"catch_up_steps,omitempty"`
+	// Set by the controller on a new workspace: the disk the node keeps for it
+	// to grow into (Placement.disk_estimate_bytes), beyond what it holds so
+	// far. A node refuses the workspace with NODES_BUSY when its room for a
+	// new workspace (HeartbeatRequest.disk_room_bytes) is short of it.
+	DiskReserveBytes int64 `protobuf:"varint,25,opt,name=disk_reserve_bytes,json=diskReserveBytes,proto3" json:"disk_reserve_bytes,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *CreateWorkspaceRequest) Reset() {
@@ -7971,6 +7988,13 @@ func (x *CreateWorkspaceRequest) GetCatchUpSteps() []*Step {
 	return nil
 }
 
+func (x *CreateWorkspaceRequest) GetDiskReserveBytes() int64 {
+	if x != nil {
+		return x.DiskReserveBytes
+	}
+	return 0
+}
+
 // Placement narrows where a run may go. The controller picks among the nodes
 // left by load, preferring one where the session already has a workspace,
 // then one with a warm base of its project.
@@ -7998,8 +8022,13 @@ type Placement struct {
 	// node has admission headroom right now, without ruling out smaller nodes
 	// (workers cap estimates at their work slice budget).
 	MemoryEstimateBytes int64 `protobuf:"varint,8,opt,name=memory_estimate_bytes,json=memoryEstimateBytes,proto3" json:"memory_estimate_bytes,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	// Set by the controller: the disk a new workspace of the run is expected
+	// to need, the most that one of its project's newest released workspaces
+	// held (Workspace.disk_peak_bytes). A node whose room for a new workspace
+	// (HeartbeatRequest.disk_room_bytes) is short of it is not given one.
+	DiskEstimateBytes int64 `protobuf:"varint,9,opt,name=disk_estimate_bytes,json=diskEstimateBytes,proto3" json:"disk_estimate_bytes,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *Placement) Reset() {
@@ -8084,6 +8113,13 @@ func (x *Placement) GetVmMemoryBytes() int64 {
 func (x *Placement) GetMemoryEstimateBytes() int64 {
 	if x != nil {
 		return x.MemoryEstimateBytes
+	}
+	return 0
+}
+
+func (x *Placement) GetDiskEstimateBytes() int64 {
+	if x != nil {
+		return x.DiskEstimateBytes
 	}
 	return 0
 }
@@ -17074,7 +17110,14 @@ type HeartbeatRequest struct {
 	HeldBases []*SharedBase `protobuf:"bytes,21,rep,name=held_bases,json=heldBases,proto3" json:"held_bases,omitempty"`
 	// Base cells this worker deleted from the shared bucket since its last
 	// heartbeat, as HeartbeatResponse.retire_bases asked.
-	RetiredBases  []*CladefsCell `protobuf:"bytes,22,rep,name=retired_bases,json=retiredBases,proto3" json:"retired_bases,omitempty"`
+	RetiredBases []*CladefsCell `protobuf:"bytes,22,rep,name=retired_bases,json=retiredBases,proto3" json:"retired_bases,omitempty"`
+	// The disk a new workspace may take now: the least of the node's free disk
+	// past the share it keeps free (diskhold) and, where cladefsd keeps the
+	// workspaces' cells, what its disk governor still allows them, less what
+	// the node keeps for its workspaces to grow into (for each, what its
+	// CreateWorkspaceRequest.disk_reserve_bytes asked beyond what it holds).
+	// Unset until the node has measured its disk.
+	DiskRoomBytes *int64 `protobuf:"varint,23,opt,name=disk_room_bytes,json=diskRoomBytes,proto3,oneof" json:"disk_room_bytes,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -17247,6 +17290,13 @@ func (x *HeartbeatRequest) GetRetiredBases() []*CladefsCell {
 		return x.RetiredBases
 	}
 	return nil
+}
+
+func (x *HeartbeatRequest) GetDiskRoomBytes() int64 {
+	if x != nil && x.DiskRoomBytes != nil {
+		return *x.DiskRoomBytes
+	}
+	return 0
 }
 
 type HeartbeatResponse struct {
@@ -41580,7 +41630,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x04repo\x18\x01 \x01(\tR\x04repo\x12\x16\n" +
 	"\x06commit\x18\x02 \x01(\tR\x06commit\x12\x18\n" +
 	"\amessage\x18\x03 \x01(\tR\amessage\x12\x1c\n" +
-	"\ttoolchain\x18\x04 \x01(\tR\ttoolchain\"\xb4\a\n" +
+	"\ttoolchain\x18\x04 \x01(\tR\ttoolchain\"\xdc\a\n" +
 	"\tWorkspace\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x17\n" +
 	"\abase_id\x18\x03 \x01(\tR\x06baseId\x12\x17\n" +
@@ -41608,7 +41658,8 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\tthrowaway\x18\x1d \x01(\bR\tthrowaway\x12:\n" +
 	"\tplacement\x18\x1e \x01(\v2\x1c.hotbed.v1.PlacementDecisionR\tplacement\x12!\n" +
 	"\fcapture_base\x18\x1f \x01(\bR\vcaptureBase\x12*\n" +
-	"\x0esetup_revision\x18  \x01(\x03H\x00R\rsetupRevision\x88\x01\x01B\x11\n" +
+	"\x0esetup_revision\x18  \x01(\x03H\x00R\rsetupRevision\x88\x01\x01\x12&\n" +
+	"\x0fdisk_peak_bytes\x18! \x01(\x03R\rdiskPeakBytesB\x11\n" +
 	"\x0f_setup_revisionJ\x04\b\x02\x10\x03J\x04\b\x06\x10\aJ\x04\b\a\x10\bJ\x04\b\b\x10\tJ\x04\b\t\x10\n" +
 	"J\x04\b\n" +
 	"\x10\vJ\x04\b\x11\x10\x12J\x04\b\x13\x10\x14J\x04\b\x16\x10\x17R\arepo_idR\x06branchR\x04headR\vbase_commitR\x04treeR\rfiles_changedR\x04pathR\bsync_dirR\tnode_addr\"\xfb\x01\n" +
@@ -41621,7 +41672,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\rfiles_changed\x18\x05 \x01(\x05R\ffilesChanged\x12\x19\n" +
 	"\bsync_dir\x18\x06 \x01(\tR\asyncDir\x12(\n" +
 	"\x10base_commit_time\x18\a \x01(\x03R\x0ebaseCommitTime\x12#\n" +
-	"\ranchor_commit\x18\b \x01(\tR\fanchorCommit\"\xf7\x05\n" +
+	"\ranchor_commit\x18\b \x01(\tR\fanchorCommit\"\xa5\x06\n" +
 	"\x16CreateWorkspaceRequest\x12\x12\n" +
 	"\x04repo\x18\x01 \x01(\tR\x04repo\x12\x14\n" +
 	"\x05agent\x18\x02 \x01(\tR\x05agent\x122\n" +
@@ -41647,8 +41698,9 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"baseCommit\x12(\n" +
 	"\x10base_commit_time\x18\x16 \x01(\x03R\x0ebaseCommitTime\x12\x16\n" +
 	"\x06resume\x18\x17 \x01(\bR\x06resume\x125\n" +
-	"\x0ecatch_up_steps\x18\x18 \x03(\v2\x0f.hotbed.v1.StepR\fcatchUpStepsJ\x04\b\x03\x10\x04J\x04\b\x04\x10\x05J\x04\b\t\x10\n" +
-	"J\x04\b\r\x10\x0eR\x06branchR\x04nodeR\vrepo_config\"\x82\x02\n" +
+	"\x0ecatch_up_steps\x18\x18 \x03(\v2\x0f.hotbed.v1.StepR\fcatchUpSteps\x12,\n" +
+	"\x12disk_reserve_bytes\x18\x19 \x01(\x03R\x10diskReserveBytesJ\x04\b\x03\x10\x04J\x04\b\x04\x10\x05J\x04\b\t\x10\n" +
+	"J\x04\b\r\x10\x0eR\x06branchR\x04nodeR\vrepo_config\"\xb2\x02\n" +
 	"\tPlacement\x12\x12\n" +
 	"\x04node\x18\x01 \x01(\tR\x04node\x12\x12\n" +
 	"\x04arch\x18\x02 \x01(\tR\x04arch\x12\x14\n" +
@@ -41657,7 +41709,8 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\aruntime\x18\x05 \x01(\tR\aruntime\x12\x17\n" +
 	"\avm_cpus\x18\x06 \x01(\x05R\x06vmCpus\x12&\n" +
 	"\x0fvm_memory_bytes\x18\a \x01(\x03R\rvmMemoryBytes\x122\n" +
-	"\x15memory_estimate_bytes\x18\b \x01(\x03R\x13memoryEstimateBytes\"%\n" +
+	"\x15memory_estimate_bytes\x18\b \x01(\x03R\x13memoryEstimateBytes\x12.\n" +
+	"\x13disk_estimate_bytes\x18\t \x01(\x03R\x11diskEstimateBytes\"%\n" +
 	"\x13GetWorkspaceRequest\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\"'\n" +
 	"\x15WatchWorkspaceRequest\x12\x0e\n" +
@@ -42522,7 +42575,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x0eWorkspaceUsage\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12'\n" +
 	"\x0fexclusive_bytes\x18\x02 \x01(\x03R\x0eexclusiveBytes\x12!\n" +
-	"\fshared_bytes\x18\x03 \x01(\x03R\vsharedBytes\"\xeb\a\n" +
+	"\fshared_bytes\x18\x03 \x01(\x03R\vsharedBytes\"\xac\b\n" +
 	"\x10HeartbeatRequest\x12\x1d\n" +
 	"\n" +
 	"cluster_id\x18\x01 \x01(\tR\tclusterId\x122\n" +
@@ -42550,7 +42603,9 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\fobject_store\x18\x14 \x01(\v2\x1b.hotbed.v1.ObjectStoreStatsR\vobjectStore\x124\n" +
 	"\n" +
 	"held_bases\x18\x15 \x03(\v2\x15.hotbed.v1.SharedBaseR\theldBases\x12;\n" +
-	"\rretired_bases\x18\x16 \x03(\v2\x16.hotbed.v1.CladefsCellR\fretiredBasesJ\x04\b\x13\x10\x14J\x04\b\x10\x10\x11R\fshared_basesR\rstorage_error\"\x8b\x03\n" +
+	"\rretired_bases\x18\x16 \x03(\v2\x16.hotbed.v1.CladefsCellR\fretiredBases\x12+\n" +
+	"\x0fdisk_room_bytes\x18\x17 \x01(\x03H\x00R\rdiskRoomBytes\x88\x01\x01B\x12\n" +
+	"\x10_disk_room_bytesJ\x04\b\x13\x10\x14J\x04\b\x10\x10\x11R\fshared_basesR\rstorage_error\"\x8b\x03\n" +
 	"\x11HeartbeatResponse\x124\n" +
 	"\bprojects\x18\x04 \x03(\v2\x18.hotbed.v1.HostedProjectR\bprojects\x12\x18\n" +
 	"\arelease\x18\x02 \x03(\tR\arelease\x12&\n" +
@@ -46940,6 +46995,7 @@ func file_hotbed_v1_hotbed_proto_init() {
 		(*Event_Workspace)(nil),
 		(*Event_Command)(nil),
 	}
+	file_hotbed_v1_hotbed_proto_msgTypes[169].OneofWrappers = []any{}
 	file_hotbed_v1_hotbed_proto_msgTypes[196].OneofWrappers = []any{}
 	file_hotbed_v1_hotbed_proto_msgTypes[198].OneofWrappers = []any{}
 	file_hotbed_v1_hotbed_proto_msgTypes[199].OneofWrappers = []any{}

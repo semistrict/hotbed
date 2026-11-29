@@ -197,6 +197,13 @@
 			"when": 1795918026026,
 			"tag": "0027_careless_yellowjacket",
 			"breakpoints": true
+		},
+		{
+			"idx": 28,
+			"version": "6",
+			"when": 1795958587305,
+			"tag": "0028_cheerful_liz_osborn",
+			"breakpoints": true
 		}
 	]
 }

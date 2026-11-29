@@ -49,6 +49,9 @@ func (e *Engine) Heartbeat(clusterID string) *pb.HeartbeatRequest {
 	}
 	h.Admission = e.admission()
 	h.ReservedMemoryBytes = e.reserved()
+	if room, _, ok := e.diskRoom(); ok {
+		h.DiskRoomBytes = &room
+	}
 	for _, c := range e.commands {
 		cmd := c.cmd()
 		if api.Live(cmd.State) {

@@ -34,6 +34,10 @@ message WorkspaceRecord {
   // The setup_revision whose steps last failed in it: it does not run them
   // again until the project's setup moves past it.
   int64 setup_failed_revision = 11;
+  // The disk its node keeps for it to grow into, as created
+  // (CreateWorkspaceRequest.disk_reserve_bytes): what it holds counts
+  // against it.
+  int64 disk_reserve_bytes = 12;
 }
 
 message CommandRecord {
@@ -78,4 +82,13 @@ message CommandRecord {
   int64 setup_revision = 19;
   map<string, string> setup_step_hashes = 20;
   string setup_hash = 21;
+  // Time it spent queued waiting on a measurement (one running, or one ahead
+  // of a measurement), which does not count against the queue limit: the
+  // measurement's own time limit bounds it. Since when it waits so now, or 0.
+  int64 measurement_wait_ms = 22;
+  int64 measurement_wait_since = 23;
+  // The measurement it waited out, queued or held (parked) beside it: the
+  // next measurement waits for it to end, so back-to-back measurements take
+  // turns with the work they hold back. Empty if it waited out none.
+  string waited_out_measurement = 24;
 }

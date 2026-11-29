@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"net/http"
 	"path/filepath"
 	"slices"
@@ -252,7 +253,13 @@ func TestCommandRecordsPlacementDecisionAndRequirements(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("placements: exit %d, stderr %q", code, errOut)
 	}
-	if !strings.Contains(out, "[any node]") || !strings.Contains(out, "[--arch arm64 --mem-low 1.0 GiB --fork]") || !strings.Contains(out, "[--node asahimbp --fork]") {
+	// By the third run the forks before it were released, saying what disk
+	// they held: the project's estimate, under 1 MiB of the fake base's files.
+	est := pinned.GetRequest().GetDiskEstimateBytes()
+	if est <= 0 || est >= 1<<20 {
+		t.Fatalf("the pinned run's placement expects a new workspace to need %d bytes, want the earlier forks' few KiB", est)
+	}
+	if !strings.Contains(out, "[any node]") || !strings.Contains(out, "[--arch arm64 --mem-low 1.0 GiB --fork]") || !strings.Contains(out, fmt.Sprintf("[--node asahimbp disk ~%d B --fork]", est)) {
 		t.Errorf("placements output missing request summary:\n%s", out)
 	}
 }

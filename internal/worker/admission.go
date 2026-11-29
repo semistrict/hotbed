@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/semistrict/hotbed/internal/api"
 	"github.com/semistrict/hotbed/internal/diskhold"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/sysinfo"
@@ -140,6 +141,8 @@ func (e *Engine) nodeHold() (kind, reason string) {
 		return "pressure", fmt.Sprintf("memory pressure %.0f%%; new work starts again under %.0f%%", u.GetMemoryPressure(), memPressureResumeAt)
 	case e.diskLow():
 		return "disk", fmt.Sprintf("%s of disk free; new work starts again once %s is", gib(e.disk.FreeBytes), gib(e.minFreeBytes()))
+	case e.governedFull():
+		return "cladefs-disk", fmt.Sprintf("cladefsd's disk governor refuses the VMs' writes (ENOSPC): the cells commit %s of the %s it allows them (what they hold, and three times what they hold unframed or in open extents)", gib(e.governed.committed), gib(e.governed.allowance))
 	}
 	return "", ""
 }
@@ -148,6 +151,68 @@ func (e *Engine) minFreeBytes() int64 { return int64(float64(e.diskBytes) * disk
 
 func (e *Engine) diskLow() bool {
 	return e.diskBytes > 0 && e.disk.GetFreeBytes() < e.minFreeBytes()
+}
+
+// reservedDisk is the disk kept for workspaces to grow into: for each one
+// not yet released, what it was created to need
+// (CreateWorkspaceRequest.disk_reserve_bytes) beyond what it holds now.
+// Call with e.mu held.
+func (e *Engine) reservedDisk() int64 {
+	var n int64
+	for _, w := range e.workspaces {
+		if st := w.ws().State; st == released || st == failedWS {
+			continue
+		}
+		n += max(0, w.rec.DiskReserveBytes-w.ws().ExclusiveBytes)
+	}
+	return n
+}
+
+// diskRoom is the disk a new workspace may take now, and what limits it:
+// the node's free disk past the share it keeps free, or, where cladefsd
+// keeps the cells, what its disk governor still allows them if less; less
+// what the node keeps for its workspaces to grow into. ok is false until the
+// node has measured its disk. Call with e.mu held.
+func (e *Engine) diskRoom() (room int64, limit string, ok bool) {
+	if e.diskBytes == 0 {
+		return 0, "", false
+	}
+	free, keep := e.disk.GetFreeBytes(), e.minFreeBytes()
+	room = free - keep
+	limit = fmt.Sprintf("%s free, of which it keeps %s free", gib(free), gib(keep))
+	if g := e.governed; g != nil && g.spare() < room {
+		room = g.spare()
+		limit = fmt.Sprintf("cladefsd's disk governor allows the cells %s and they commit %s of it (what they hold, and three times what they hold unframed or in open extents)", gib(g.allowance), gib(g.committed))
+	}
+	kept := e.reservedDisk()
+	return room - kept, fmt.Sprintf("%s, and it keeps %s for its workspaces to grow into", limit, gib(kept)), true
+}
+
+// diskRoomForWorkspace refuses a new workspace expected to need reserve
+// bytes of disk when the node has not the room for it (diskRoom), or holds
+// new work on its disk. NODES_BUSY, so the controller places it elsewhere,
+// or waits for room, rather than leave its run to wait here, or start a
+// build that runs out of disk midway. Call with e.mu held.
+func (e *Engine) diskRoomForWorkspace(reserve int64) error {
+	room, limit, ok := e.diskRoom()
+	if !ok {
+		return nil
+	}
+	if e.diskLow() || e.governedFull() || room < reserve {
+		msg := "too little disk for a new workspace: " + limit
+		if reserve > 0 {
+			msg += fmt.Sprintf("; the new one is expected to need %s", gib(reserve))
+		}
+		return &api.Error{Code: api.CodeNodesBusy, Message: msg, Retryable: true}
+	}
+	return nil
+}
+
+// governedFull says whether cladefsd's disk governor allows the cells no
+// more: it refuses their writes, ENOSPC to the VMs' guests, however much
+// the disk has free. Call with e.mu held.
+func (e *Engine) governedFull() bool {
+	return e.governed != nil && e.governed.allowance > 0 && e.governed.spare() == 0
 }
 
 // weighHold notes whether the node holds new work after a sample, and says
@@ -214,10 +279,18 @@ func (e *Engine) admission() *pb.Admission {
 		{
 			Name: "disk-free", Value: float64(e.disk.GetFreeBytes()), Limit: float64(e.minFreeBytes()), Unit: "bytes", Floor: true,
 			Holding: e.diskLow(), Waiting: waiting["disk"],
+			Detail: fmt.Sprintf("%s of it kept for workspaces to grow into, which a new workspace must also fit beside", gib(e.reservedDisk())),
 		},
 	}
 	if e.diskBytes == 0 {
 		a.Signals[3].Detail = "not measured yet"
+	}
+	if g := e.governed; g != nil {
+		a.Signals = append(a.Signals, &pb.AdmissionSignal{
+			Name: "cladefs-disk", Value: float64(g.committed), Limit: float64(g.allowance), Unit: "bytes",
+			Holding: e.governedFull(), Waiting: waiting["cladefs-disk"],
+			Detail: "what the VMs' cells commit (what they hold, and three times what they hold unframed or in open extents) of what cladefsd's disk governor allows them; it refuses their writes past it, ENOSPC to the guest",
+		})
 	}
 	if os := e.objectStore; os != nil && (os.GetMemoryFull() || os.GetExtentCacheFloorBytes() > 0) {
 		cladefsHeld, _ := e.cladefsMemoryStarved()

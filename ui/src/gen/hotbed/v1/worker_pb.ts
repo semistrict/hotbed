@@ -15,7 +15,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file hotbed/v1/worker.proto.
  */
 export const file_hotbed_v1_worker: GenFile = /*@__PURE__*/
-  fileDesc("ChZob3RiZWQvdjEvd29ya2VyLnByb3RvEglob3RiZWQudjEikwIKD1dvcmtzcGFjZVJlY29yZBInCgl3b3Jrc3BhY2UYASABKAsyFC5ob3RiZWQudjEuV29ya3NwYWNlEg4KBnZvbHVtZRgCIAEoCRIVCg1iYXNlX3NuYXBzaG90GAMgASgJEgwKBG5vdGUYBCABKAkSGQoRdGhyb3dhd2F5X2NvbW1hbmQYBSABKAkSFAoMY2FwdHVyZV9iYXNlGAYgASgIEhIKCm5vX2NhcHR1cmUYByABKAgSEAoIYmFzZV9rZXkYCCABKAkSFQoNc2NyYXRjaF9lcG9jaBgJIAEoAxIVCg1zZXR1cF9jb21tYW5kGAogASgJEh0KFXNldHVwX2ZhaWxlZF9yZXZpc2lvbhgLIAEoAyKfBAoNQ29tbWFuZFJlY29yZBIjCgdjb21tYW5kGAEgASgLMhIuaG90YmVkLnYxLkNvbW1hbmQSDwoHcmVwb19pZBgCIAEoCRIPCgdwcm9qZWN0GA4gASgJEg0KBWFnZW50GAMgASgJEg4KBnZvbHVtZRgEIAEoCRILCgNkaXIYBSABKAkSCwoDZW52GAYgAygJEg8KB2Jhc2VfaWQYByABKAkSDQoFcGFya3MYCCABKAUSEQoJcGFya2VkX2F0GAkgASgDEhkKEXBlYWtfbWVtb3J5X2J5dGVzGAogASgDEg4KBmNncm91cBgLIAEoCRIWCg5pc29sYXRpb25fbG9zdBgMIAEoCRIRCgl3YWl0ZWRfYXQYDSABKAMSEAoIaGVsZF9mb3IYDyABKAkSFwoPcGVha19oZWxkX2J5dGVzGBAgASgDEhgKEHN5bmNlZF9hdF9vZmZzZXQYESABKAMSEgoKbm9fY2FwdHVyZRgSIAEoCBIWCg5zZXR1cF9yZXZpc2lvbhgTIAEoAxJIChFzZXR1cF9zdGVwX2hhc2hlcxgUIAMoCzItLmhvdGJlZC52MS5Db21tYW5kUmVjb3JkLlNldHVwU3RlcEhhc2hlc0VudHJ5EhIKCnNldHVwX2hhc2gYFSABKAkaNgoUU2V0dXBTdGVwSGFzaGVzRW50cnkSCwoDa2V5GAEgASgJEg0KBXZhbHVlGAIgASgJOgI4AUI+WjxnaXRodWIuY29tL3NlbWlzdHJpY3QvaG90YmVkL2ludGVybmFsL2dlbi9ob3RiZWQvdjE7aG90YmVkdjFiBnByb3RvMw", [file_hotbed_v1_hotbed]);
+  fileDesc("ChZob3RiZWQvdjEvd29ya2VyLnByb3RvEglob3RiZWQudjEirwIKD1dvcmtzcGFjZVJlY29yZBInCgl3b3Jrc3BhY2UYASABKAsyFC5ob3RiZWQudjEuV29ya3NwYWNlEg4KBnZvbHVtZRgCIAEoCRIVCg1iYXNlX3NuYXBzaG90GAMgASgJEgwKBG5vdGUYBCABKAkSGQoRdGhyb3dhd2F5X2NvbW1hbmQYBSABKAkSFAoMY2FwdHVyZV9iYXNlGAYgASgIEhIKCm5vX2NhcHR1cmUYByABKAgSEAoIYmFzZV9rZXkYCCABKAkSFQoNc2NyYXRjaF9lcG9jaBgJIAEoAxIVCg1zZXR1cF9jb21tYW5kGAogASgJEh0KFXNldHVwX2ZhaWxlZF9yZXZpc2lvbhgLIAEoAxIaChJkaXNrX3Jlc2VydmVfYnl0ZXMYDCABKAMi/AQKDUNvbW1hbmRSZWNvcmQSIwoHY29tbWFuZBgBIAEoCzISLmhvdGJlZC52MS5Db21tYW5kEg8KB3JlcG9faWQYAiABKAkSDwoHcHJvamVjdBgOIAEoCRINCgVhZ2VudBgDIAEoCRIOCgZ2b2x1bWUYBCABKAkSCwoDZGlyGAUgASgJEgsKA2VudhgGIAMoCRIPCgdiYXNlX2lkGAcgASgJEg0KBXBhcmtzGAggASgFEhEKCXBhcmtlZF9hdBgJIAEoAxIZChFwZWFrX21lbW9yeV9ieXRlcxgKIAEoAxIOCgZjZ3JvdXAYCyABKAkSFgoOaXNvbGF0aW9uX2xvc3QYDCABKAkSEQoJd2FpdGVkX2F0GA0gASgDEhAKCGhlbGRfZm9yGA8gASgJEhcKD3BlYWtfaGVsZF9ieXRlcxgQIAEoAxIYChBzeW5jZWRfYXRfb2Zmc2V0GBEgASgDEhIKCm5vX2NhcHR1cmUYEiABKAgSFgoOc2V0dXBfcmV2aXNpb24YEyABKAMSSAoRc2V0dXBfc3RlcF9oYXNoZXMYFCADKAsyLS5ob3RiZWQudjEuQ29tbWFuZFJlY29yZC5TZXR1cFN0ZXBIYXNoZXNFbnRyeRISCgpzZXR1cF9oYXNoGBUgASgJEhsKE21lYXN1cmVtZW50X3dhaXRfbXMYFiABKAMSHgoWbWVhc3VyZW1lbnRfd2FpdF9zaW5jZRgXIAEoAxIeChZ3YWl0ZWRfb3V0X21lYXN1cmVtZW50GBggASgJGjYKFFNldHVwU3RlcEhhc2hlc0VudHJ5EgsKA2tleRgBIAEoCRINCgV2YWx1ZRgCIAEoCToCOAFCPlo8Z2l0aHViLmNvbS9zZW1pc3RyaWN0L2hvdGJlZC9pbnRlcm5hbC9nZW4vaG90YmVkL3YxO2hvdGJlZHYxYgZwcm90bzM", [file_hotbed_v1_hotbed]);
 
 /**
  * @generated from message hotbed.v1.WorkspaceRecord
@@ -97,6 +97,15 @@ export type WorkspaceRecord = Message<"hotbed.v1.WorkspaceRecord"> & {
    * @generated from field: int64 setup_failed_revision = 11;
    */
   setupFailedRevision: bigint;
+
+  /**
+   * The disk its node keeps for it to grow into, as created
+   * (CreateWorkspaceRequest.disk_reserve_bytes): what it holds counts
+   * against it.
+   *
+   * @generated from field: int64 disk_reserve_bytes = 12;
+   */
+  diskReserveBytes: bigint;
 };
 
 /**
@@ -245,6 +254,29 @@ export type CommandRecord = Message<"hotbed.v1.CommandRecord"> & {
    * @generated from field: string setup_hash = 21;
    */
   setupHash: string;
+
+  /**
+   * Time it spent queued waiting on a measurement (one running, or one ahead
+   * of a measurement), which does not count against the queue limit: the
+   * measurement's own time limit bounds it. Since when it waits so now, or 0.
+   *
+   * @generated from field: int64 measurement_wait_ms = 22;
+   */
+  measurementWaitMs: bigint;
+
+  /**
+   * @generated from field: int64 measurement_wait_since = 23;
+   */
+  measurementWaitSince: bigint;
+
+  /**
+   * The measurement it waited out, queued or held (parked) beside it: the
+   * next measurement waits for it to end, so back-to-back measurements take
+   * turns with the work they hold back. Empty if it waited out none.
+   *
+   * @generated from field: string waited_out_measurement = 24;
+   */
+  waitedOutMeasurement: string;
 };
 
 /**

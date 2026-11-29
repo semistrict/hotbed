@@ -103,11 +103,47 @@ export interface Candidate {
 	free: bigint;
 	pressure: number;
 	admission?: Admission;
+	/**
+	 * The disk a new workspace may take on the node, as it says
+	 * (HeartbeatRequest.disk_room_bytes); undefined while it has not measured
+	 * its disk, or predates saying so.
+	 */
+	diskRoom?: bigint;
 }
 
-function candidateCladefsMemoryFull(c: Candidate): boolean {
+/** Whether the node holds new work on signal name (an admission signal's). */
+function candidateHoldsOn(c: Candidate, name: string): boolean {
 	if (!c.admission?.holding) return false;
-	return c.admission.signals.some((s) => s.holding && s.name === "cladefs-memory");
+	return c.admission.signals.some((s) => s.holding && s.name === name);
+}
+
+/** The disk a run's new workspace on the node is expected to need; 0 in the session's own. */
+function candidateDiskNeed(c: Candidate, p?: Placement): bigint {
+	return c.mine ? 0n : (p?.diskEstimateBytes ?? 0n);
+}
+
+/** Whether the node lacks the disk the run's new workspace is expected to need. */
+function candidateDiskShort(c: Candidate, p?: Placement): boolean {
+	const need = candidateDiskNeed(c, p);
+	return need > 0n && c.diskRoom !== undefined && c.diskRoom < need;
+}
+
+/**
+ * Whether the node lacks, for long, what a new workspace needs: its cladefs
+ * daemon refuses new cells while host memory is full, or it is short of
+ * disk. Neither passes in the minutes the run would wait there: other
+ * workspaces must end first. Such a node is never given a run to wait on;
+ * the run waits at the controller instead, where any node that frees up can
+ * take it.
+ */
+function candidateLacksRoomToFork(c: Candidate, p?: Placement): boolean {
+	if (c.mine) return false;
+	return (
+		candidateHoldsOn(c, "cladefs-memory") ||
+		candidateHoldsOn(c, "disk-free") ||
+		candidateHoldsOn(c, "cladefs-disk") ||
+		candidateDiskShort(c, p)
+	);
 }
 
 function candidateHolds(c: Candidate, p?: Placement): boolean {
@@ -142,6 +178,7 @@ export function candidateHasCapacity(c: Candidate, p?: Placement): boolean {
 	}
 	const need = candidateMemoryNeed(c, p);
 	if (need > 0n && need > c.free) return false;
+	if (candidateDiskShort(c, p)) return false;
 	return true;
 }
 
@@ -191,6 +228,13 @@ export function candidateParts(c: Candidate, p?: Placement, archPref?: ArchPrefe
 					? `the ${need} bytes estimated do not fit in the ${avail} free now`
 					: `no memory headroom free now (${avail} of ${c.ram} bytes)`;
 		add("memory", FULL_COST, what);
+	}
+	if (candidateDiskShort(c, p)) {
+		add(
+			"disk",
+			FULL_COST,
+			`the ${candidateDiskNeed(c, p)} bytes of disk a new workspace of the project is expected to need do not fit in the ${c.diskRoom} it has room for`,
+		);
 	}
 	if (!c.tunnelConnected) {
 		add(
@@ -347,6 +391,7 @@ export function buildCandidates(
 		let admission: Admission | undefined;
 		let ram = 0n;
 		let free = 0n;
+		let diskRoom: bigint | undefined;
 
 		if (nv.hb) {
 			cpus = nv.hb.resources?.cpus ?? 0;
@@ -357,6 +402,7 @@ export function buildCandidates(
 			const used = nv.hb.usage?.memoryUsedBytes ?? 0n;
 			const reserved = nv.hb.reservedMemoryBytes;
 			free = ram - (used > reserved ? used : reserved);
+			diskRoom = nv.hb.diskRoomBytes;
 		}
 
 		const mineId = mine.get(nv.node.id) ?? "";
@@ -398,6 +444,7 @@ export function buildCandidates(
 			free,
 			pressure,
 			admission,
+			diskRoom,
 		});
 	}
 	return out;
@@ -521,17 +568,19 @@ function pickFromFit(
 		};
 	}
 	// Even on a single fit node (pinned) or a detached run (!waitForCapacity),
-	// if creating a new workspace (!mine) is required and every fit node's
-	// cladefs daemon is refusing new cells due to host memory fullness, hold
-	// placement until headroom returns rather than failing the workspace fork.
-	if (ranked.every((c) => !c.mine && candidateCladefsMemoryFull(c))) {
+	// a run whose new workspace a node lacks room for for long (its disk, or
+	// its cladefs daemon's host memory) does not go there to wait out the
+	// queue limit: it goes to one that only lacks room for now, or, if every
+	// fit node lacks it, waits at the controller until any frees up.
+	const forkable = ranked.filter((c) => !candidateLacksRoomToFork(c, p));
+	if (forkable.length === 0) {
 		return {
 			allBusy: true,
 			busyHosts: ranked.map((c) => c.host),
 			why: "",
 		};
 	}
-	return { chosen: ranked[0], why };
+	return { chosen: forkable[0], why };
 }
 
 export function chooseCandidate(

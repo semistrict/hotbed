@@ -93,11 +93,16 @@ func (e *Engine) CreateWorkspace(ctx context.Context, req *pb.CreateWorkspaceReq
 			Reason: fmt.Sprintf("waiting for base %s to freshen", base.Id),
 		},
 		Volume: wsVolume(req.Id), BaseSnapshot: base.Id, Note: note,
+		DiskReserveBytes: req.DiskReserveBytes,
 	}}
 	e.mu.Lock()
 	if _, dup := e.workspaces[req.Id]; dup {
 		e.mu.Unlock()
 		return nil, api.Errorf(api.CodeConflict, "workspace %s exists", req.Id)
+	}
+	if err := e.diskRoomForWorkspace(req.DiskReserveBytes); err != nil {
+		e.mu.Unlock()
+		return nil, err
 	}
 	e.workspaces[req.Id] = w
 	e.saveWorkspace(w, change{what: "created", detail: w.ws().Reason})
@@ -575,6 +580,14 @@ func (e *Engine) ReleaseWorkspace(ctx context.Context, id string) (retErr error)
 	wsRT := w.ws().Runtime
 	e.mu.Unlock()
 
+	// What it holds as it goes is often the most it held: what it built is
+	// still there. Its project's next workspaces are expected to need as
+	// much (Workspace.disk_peak_bytes).
+	if own, ok := e.measureWorkspace(ctx, w); ok {
+		e.mu.Lock()
+		noteWorkspaceDisk(w.ws(), own)
+		e.mu.Unlock()
+	}
 	if b := e.cladefs(); b != nil && wsRT == b.Kind() {
 		e.dropCladefsWorkspace(ctx, b, id)
 		vol = "" // its cladefs cell is deleted directly; it has no ZFS/btrfs volume

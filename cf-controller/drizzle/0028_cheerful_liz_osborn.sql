@@ -1,0 +1,1 @@
+ALTER TABLE `workspaces` ADD `disk_peak_bytes` integer;

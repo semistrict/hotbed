@@ -1,6 +1,6 @@
 import { ErrorCode, hotbedError } from "../errors.ts";
 import { WorkspaceState, type Workspace } from "../gen/hotbed/v1/hotbed_pb.ts";
-import { num, str } from "../sql-values.ts";
+import { big, num, str } from "../sql-values.ts";
 import { idChunks, type Row, type SqlKernel } from "./kernel.ts";
 
 export interface WorkspaceRow {
@@ -19,6 +19,9 @@ export interface ForkRow {
 	at: number;
 	millis: number;
 }
+
+/** How many of a project's newest released workspaces its disk estimate weighs. */
+const DISK_ESTIMATE_WORKSPACES = 5;
 
 const WORKSPACE_COLUMNS = "id, session_id, node_id, agent, released_at, throwaway";
 
@@ -80,9 +83,40 @@ export class WorkspaceStore {
 				ws.id,
 			);
 		}
+		if (ws.diskPeakBytes > 0n) {
+			this.sql.exec(
+				"UPDATE workspaces SET disk_peak_bytes = ? WHERE id = ? AND COALESCE(disk_peak_bytes, 0) < ?",
+				ws.diskPeakBytes,
+				ws.id,
+				ws.diskPeakBytes,
+			);
+		}
 		if (ws.state === WorkspaceState.RELEASED) {
 			this.release(ws.id, Number(ws.lastActiveAt));
 		}
+	}
+
+	/**
+	 * The disk a new workspace of the project is expected to need: the most
+	 * one of its newest released workspaces held of its own, 0 while none
+	 * said. The most of several, not the newest alone, as a fork that only
+	 * ran a quick check says little of what the next build needs, and a
+	 * workspace short of disk fails its build where one given too much only
+	 * narrows where it goes.
+	 */
+	diskEstimate(project: string): bigint {
+		const r = this.sql.first(
+			`SELECT MAX(peak) AS est FROM (
+				SELECT w.disk_peak_bytes AS peak FROM workspaces w
+				JOIN sessions s ON s.id = w.session_id
+				JOIN projects p ON p.id = s.project_id
+				WHERE p.name = ? AND w.released_at IS NOT NULL AND w.disk_peak_bytes > 0
+				ORDER BY w.released_at DESC LIMIT ?
+			)`,
+			project,
+			DISK_ESTIMATE_WORKSPACES,
+		);
+		return big(r?.est ?? 0);
 	}
 
 	drop(id: string): void {

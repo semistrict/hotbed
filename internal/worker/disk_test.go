@@ -32,7 +32,7 @@ func (s *failingUsageStore) Usage(ctx context.Context, name string) (storage.Usa
 	return s.Store.Usage(ctx, name)
 }
 
-// measureDisk must not warn on failed bases (whose volume collectBases removes
+// MeasureDisk must not warn on failed bases (whose volume collectBases removes
 // while keeping the record), preparing/failed/released workspaces, concurrently
 // removed volumes, or context cancellation during shutdown; it must still warn
 // on genuine storage errors or a missing warm base volume (board 7697).
@@ -83,7 +83,7 @@ func TestMeasureDiskSkipsExpectedMissingVolumesAndCanceledShutdown(t *testing.T)
 	e.workspaces["rel1"] = &workspace{rec: &pb.WorkspaceRecord{Workspace: &pb.Workspace{Id: "rel1", State: pb.WorkspaceState_WORKSPACE_STATE_RELEASED}, Volume: "ws/rel1"}}
 	e.mu.Unlock()
 
-	e.measureDisk(t.Context())
+	e.MeasureDisk(t.Context())
 	if logs.Len() != 0 {
 		t.Fatalf("unexpected warnings for failed base / preparing / failed / released workspaces:\n%s", logs.String())
 	}
@@ -96,7 +96,7 @@ func TestMeasureDiskSkipsExpectedMissingVolumesAndCanceledShutdown(t *testing.T)
 	store.onUsage = func(string) { cancel() }
 	store.usageErr["bases/app/g1"] = context.Canceled
 	store.usageErr["ws/live1"] = context.Canceled
-	e.measureDisk(cctx)
+	e.MeasureDisk(cctx)
 	if logs.Len() != 0 {
 		t.Fatalf("unexpected warnings on canceled shutdown context:\n%s", logs.String())
 	}
@@ -104,7 +104,7 @@ func TestMeasureDiskSkipsExpectedMissingVolumesAndCanceledShutdown(t *testing.T)
 	// Genuine I/O error on a live volume still logs a WARN.
 	store.onUsage = nil
 	store.usageErr = map[string]error{"ws/live1": errors.New("btrfs io error")}
-	e.measureDisk(t.Context())
+	e.MeasureDisk(t.Context())
 	if !strings.Contains(logs.String(), "btrfs io error") {
 		t.Errorf("expected WARN on genuine storage error, got:\n%s", logs.String())
 	}
@@ -112,7 +112,7 @@ func TestMeasureDiskSkipsExpectedMissingVolumesAndCanceledShutdown(t *testing.T)
 	// Missing volume for a WARM base still logs a WARN (not silently hidden).
 	logs.Reset()
 	store.usageErr = map[string]error{"bases/app/g1": storage.ErrNotFound}
-	e.measureDisk(t.Context())
+	e.MeasureDisk(t.Context())
 	if !strings.Contains(logs.String(), "measure volume") {
 		t.Errorf("expected WARN when a warm base's volume unexpectedly disappears, got:\n%s", logs.String())
 	}

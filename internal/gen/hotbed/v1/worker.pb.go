@@ -51,8 +51,12 @@ type WorkspaceRecord struct {
 	// The setup_revision whose steps last failed in it: it does not run them
 	// again until the project's setup moves past it.
 	SetupFailedRevision int64 `protobuf:"varint,11,opt,name=setup_failed_revision,json=setupFailedRevision,proto3" json:"setup_failed_revision,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	// The disk its node keeps for it to grow into, as created
+	// (CreateWorkspaceRequest.disk_reserve_bytes): what it holds counts
+	// against it.
+	DiskReserveBytes int64 `protobuf:"varint,12,opt,name=disk_reserve_bytes,json=diskReserveBytes,proto3" json:"disk_reserve_bytes,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *WorkspaceRecord) Reset() {
@@ -162,6 +166,13 @@ func (x *WorkspaceRecord) GetSetupFailedRevision() int64 {
 	return 0
 }
 
+func (x *WorkspaceRecord) GetDiskReserveBytes() int64 {
+	if x != nil {
+		return x.DiskReserveBytes
+	}
+	return 0
+}
+
 type CommandRecord struct {
 	state   protoimpl.MessageState `protogen:"open.v1"`
 	Command *Command               `protobuf:"bytes,1,opt,name=command,proto3" json:"command,omitempty"`
@@ -205,8 +216,17 @@ type CommandRecord struct {
 	SetupRevision   int64             `protobuf:"varint,19,opt,name=setup_revision,json=setupRevision,proto3" json:"setup_revision,omitempty"`
 	SetupStepHashes map[string]string `protobuf:"bytes,20,rep,name=setup_step_hashes,json=setupStepHashes,proto3" json:"setup_step_hashes,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	SetupHash       string            `protobuf:"bytes,21,opt,name=setup_hash,json=setupHash,proto3" json:"setup_hash,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// Time it spent queued waiting on a measurement (one running, or one ahead
+	// of a measurement), which does not count against the queue limit: the
+	// measurement's own time limit bounds it. Since when it waits so now, or 0.
+	MeasurementWaitMs    int64 `protobuf:"varint,22,opt,name=measurement_wait_ms,json=measurementWaitMs,proto3" json:"measurement_wait_ms,omitempty"`
+	MeasurementWaitSince int64 `protobuf:"varint,23,opt,name=measurement_wait_since,json=measurementWaitSince,proto3" json:"measurement_wait_since,omitempty"`
+	// The measurement it waited out, queued or held (parked) beside it: the
+	// next measurement waits for it to end, so back-to-back measurements take
+	// turns with the work they hold back. Empty if it waited out none.
+	WaitedOutMeasurement string `protobuf:"bytes,24,opt,name=waited_out_measurement,json=waitedOutMeasurement,proto3" json:"waited_out_measurement,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *CommandRecord) Reset() {
@@ -386,11 +406,32 @@ func (x *CommandRecord) GetSetupHash() string {
 	return ""
 }
 
+func (x *CommandRecord) GetMeasurementWaitMs() int64 {
+	if x != nil {
+		return x.MeasurementWaitMs
+	}
+	return 0
+}
+
+func (x *CommandRecord) GetMeasurementWaitSince() int64 {
+	if x != nil {
+		return x.MeasurementWaitSince
+	}
+	return 0
+}
+
+func (x *CommandRecord) GetWaitedOutMeasurement() string {
+	if x != nil {
+		return x.WaitedOutMeasurement
+	}
+	return ""
+}
+
 var File_hotbed_v1_worker_proto protoreflect.FileDescriptor
 
 const file_hotbed_v1_worker_proto_rawDesc = "" +
 	"\n" +
-	"\x16hotbed/v1/worker.proto\x12\thotbed.v1\x1a\x16hotbed/v1/hotbed.proto\"\x9e\x03\n" +
+	"\x16hotbed/v1/worker.proto\x12\thotbed.v1\x1a\x16hotbed/v1/hotbed.proto\"\xcc\x03\n" +
 	"\x0fWorkspaceRecord\x122\n" +
 	"\tworkspace\x18\x01 \x01(\v2\x14.hotbed.v1.WorkspaceR\tworkspace\x12\x16\n" +
 	"\x06volume\x18\x02 \x01(\tR\x06volume\x12#\n" +
@@ -404,7 +445,8 @@ const file_hotbed_v1_worker_proto_rawDesc = "" +
 	"\rscratch_epoch\x18\t \x01(\x03R\fscratchEpoch\x12#\n" +
 	"\rsetup_command\x18\n" +
 	" \x01(\tR\fsetupCommand\x122\n" +
-	"\x15setup_failed_revision\x18\v \x01(\x03R\x13setupFailedRevision\"\x87\x06\n" +
+	"\x15setup_failed_revision\x18\v \x01(\x03R\x13setupFailedRevision\x12,\n" +
+	"\x12disk_reserve_bytes\x18\f \x01(\x03R\x10diskReserveBytes\"\xa3\a\n" +
 	"\rCommandRecord\x12,\n" +
 	"\acommand\x18\x01 \x01(\v2\x12.hotbed.v1.CommandR\acommand\x12\x17\n" +
 	"\arepo_id\x18\x02 \x01(\tR\x06repoId\x12\x18\n" +
@@ -429,7 +471,10 @@ const file_hotbed_v1_worker_proto_rawDesc = "" +
 	"\x0esetup_revision\x18\x13 \x01(\x03R\rsetupRevision\x12Y\n" +
 	"\x11setup_step_hashes\x18\x14 \x03(\v2-.hotbed.v1.CommandRecord.SetupStepHashesEntryR\x0fsetupStepHashes\x12\x1d\n" +
 	"\n" +
-	"setup_hash\x18\x15 \x01(\tR\tsetupHash\x1aB\n" +
+	"setup_hash\x18\x15 \x01(\tR\tsetupHash\x12.\n" +
+	"\x13measurement_wait_ms\x18\x16 \x01(\x03R\x11measurementWaitMs\x124\n" +
+	"\x16measurement_wait_since\x18\x17 \x01(\x03R\x14measurementWaitSince\x124\n" +
+	"\x16waited_out_measurement\x18\x18 \x01(\tR\x14waitedOutMeasurement\x1aB\n" +
 	"\x14SetupStepHashesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B>Z<github.com/semistrict/hotbed/internal/gen/hotbed/v1;hotbedv1b\x06proto3"

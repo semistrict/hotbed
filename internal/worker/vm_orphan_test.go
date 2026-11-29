@@ -14,6 +14,8 @@ import (
 
 	cladefsdv1 "github.com/semistrict/cladefs/go/cladefsd/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/semistrict/hotbed/internal/cladefs"
 	"github.com/semistrict/hotbed/internal/fake"
@@ -105,6 +107,23 @@ func (c *strictVMCladefsClient) DropCell(_ context.Context, req *cladefsdv1.Drop
 
 func (c *strictVMCladefsClient) GetCounters(_ context.Context, _ *cladefsdv1.GetCountersRequest, _ ...grpc.CallOption) (*cladefsdv1.GetCountersResponse, error) {
 	return &cladefsdv1.GetCountersResponse{}, nil
+}
+
+// ListDisks says the daemon's one disk has room to spare, as the engine
+// measures its disk.
+func (c *strictVMCladefsClient) ListDisks(_ context.Context, _ *cladefsdv1.ListDisksRequest, _ ...grpc.CallOption) (*cladefsdv1.ListDisksResponse, error) {
+	return &cladefsdv1.ListDisksResponse{Disks: []*cladefsdv1.DiskInfo{{AllowanceBytes: 100 << 30}}}, nil
+}
+
+// StatCell says a cell it made holds nothing of its own, as the engine
+// measures its workspaces.
+func (c *strictVMCladefsClient) StatCell(_ context.Context, req *cladefsdv1.StatCellRequest, _ ...grpc.CallOption) (*cladefsdv1.StatCellResponse, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.cells[req.GetCell()] {
+		return nil, status.Errorf(codes.NotFound, "no cell %d", req.GetCell())
+	}
+	return &cladefsdv1.StatCellResponse{}, nil
 }
 
 func (c *strictVMCladefsClient) GetStats(_ context.Context, _ *cladefsdv1.GetStatsRequest, _ ...grpc.CallOption) (*cladefsdv1.GetStatsResponse, error) {

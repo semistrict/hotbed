@@ -485,3 +485,87 @@ func TestObserveUsesSampleTimestampAndIgnoresMicroIntervals(t *testing.T) {
 		t.Fatalf("CpuCores after 5ms burst = %.4f, want preserved 6.0", got)
 	}
 }
+
+// Back-to-back measurements take turns with the work they hold back (issue
+// 40): work that waits out one, queued beside it or parked, goes before the
+// next, which waits for it to end; and time queued waiting on a measurement
+// does not count against the 15 minute queue limit, which the measurements'
+// own time limits stand in for. Before, the next measurement, queued while
+// one ran, started the moment it ended, and work held back behind a series
+// of them was cancelled at 15 minutes having never started.
+func TestMeasurementsTakeTurnsWithTheWorkTheyHoldBack(t *testing.T) {
+	iso := fake.NewIsolation("4-7", 4)
+	e, units := quietEngine(t, iso)
+	iso.SetQuieted("the VMs' disks")
+	now := time.Unix(1795300000, 0)
+	e.cfg.Now = func() time.Time { return now }
+
+	writer := e.exec(t, units, "w-1", "b", false)
+	e.step(t.Context())
+	iso.SetLoud(bench.Writer{Volume: "ws/b", Rate: 40e6, To: "the VMs' disks"})
+	now = now.Add(time.Second)
+	m1 := e.exec(t, units, "m-1", "m", true)
+	e.step(t.Context())
+	if s := m1.cmd().State; s != running {
+		t.Fatalf("m-1 is %v: %s", s, m1.cmd().Reason)
+	}
+	if s := writer.cmd().State; s != parked {
+		t.Fatalf("the writer is %v beside m-1, want parked", s)
+	}
+	iso.SetLoud()
+	now = now.Add(time.Second)
+	work := e.exec(t, units, "r-1", "c", false)
+	now = now.Add(time.Second)
+	m2 := e.exec(t, units, "m-2", "m", true)
+	e.step(t.Context())
+	if s, r := work.cmd().State, work.cmd().Reason; s != queued || r != "waiting for measurement m-1 to finish: it keeps the VMs' disks quiet, which no cap can do" {
+		t.Fatalf("r-1 beside m-1 is %v: %q", s, r)
+	}
+	if s, r := m2.cmd().State, m2.cmd().Reason; s != queued || r != "waiting for measurement m-1 to finish" {
+		t.Fatalf("m-2 beside m-1 is %v: %q", s, r)
+	}
+
+	// m-1 runs on for 40 minutes: neither waiting on it is cancelled.
+	for range 8 {
+		now = now.Add(5 * time.Minute)
+		e.limit(t.Context())
+		e.step(t.Context())
+	}
+	if s := work.cmd().State; s != queued {
+		t.Fatalf("r-1, 40 minutes queued beside m-1, is %v: %s", s, work.cmd().Reason)
+	}
+	if s := m2.cmd().State; s != queued {
+		t.Fatalf("m-2, 40 minutes queued behind m-1, is %v: %s", s, m2.cmd().Reason)
+	}
+
+	// Once m-1 ends, what it held back goes first: m-2 waits for each to end.
+	if _, err := e.Stop(t.Context(), "m-1", "done"); err != nil {
+		t.Fatal(err)
+	}
+	e.step(t.Context())
+	if s := work.cmd().State; s != running {
+		t.Fatalf("after m-1, r-1 is %v: %s", s, work.cmd().Reason)
+	}
+	if s := writer.cmd().State; s != running {
+		t.Fatalf("after m-1, the writer is %v: %s", s, writer.cmd().Reason)
+	}
+	want := "waiting for w-1, which waited out measurement m-1, to end: measurements take turns with the work they hold back"
+	if s, r := m2.cmd().State, m2.cmd().Reason; s != queued || r != want {
+		t.Fatalf("after m-1, m-2 is %v: %q, want queued: %q", s, r, want)
+	}
+	if _, err := e.Stop(t.Context(), "w-1", "done"); err != nil {
+		t.Fatal(err)
+	}
+	e.step(t.Context())
+	want = "waiting for r-1, which waited out measurement m-1, to end: measurements take turns with the work they hold back"
+	if s, r := m2.cmd().State, m2.cmd().Reason; s != queued || r != want {
+		t.Fatalf("after the writer, m-2 is %v: %q, want queued: %q", s, r, want)
+	}
+	if _, err := e.Stop(t.Context(), "r-1", "done"); err != nil {
+		t.Fatal(err)
+	}
+	e.step(t.Context())
+	if s := m2.cmd().State; s != running {
+		t.Fatalf("after its turn, m-2 is %v: %s", s, m2.cmd().Reason)
+	}
+}

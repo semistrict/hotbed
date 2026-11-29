@@ -202,6 +202,10 @@ export const workspaces = sqliteTable(
 		// A throwaway workspace (hotbed run --fork): never the session's
 		// workspace on its node.
 		throwaway: integer("throwaway", { mode: "boolean" }).notNull().default(false),
+		// The most disk it held of its own, as its node last said
+		// (Workspace.disk_peak_bytes): what its project's new workspaces are
+		// expected to need.
+		diskPeakBytes: integer("disk_peak_bytes"),
 	},
 	(t) => [index("workspaces_session").on(t.sessionId), index("workspaces_created").on(t.createdAt)],
 );

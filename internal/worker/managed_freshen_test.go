@@ -227,7 +227,7 @@ waited:
 	}
 
 	// Chroot disk/tmp/base GC helpers must never choke on the R2 base record.
-	e.measureDisk(t.Context())
+	e.MeasureDisk(t.Context())
 	e.sweepTmp()
 	e.collectBases(t.Context())
 }

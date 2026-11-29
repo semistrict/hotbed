@@ -19,6 +19,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	cladefsdv1 "github.com/semistrict/cladefs/go/cladefsd/v1"
+
 	"github.com/semistrict/hotbed/internal/baseimage"
 	"github.com/semistrict/hotbed/internal/cladefs"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
@@ -77,6 +79,12 @@ type cladefsBackend interface {
 	CaptureWorkspaceBase(ctx context.Context, wsID, project string, meta *projectBase) (*projectBase, *pb.CladefsCell, error)
 	// DeleteWorkspace deletes the cell wsID ran on, once nothing runs on it.
 	DeleteWorkspace(ctx context.Context, wsID string) error
+	// CellOwnBytes is the disk cell holds of its own: the extents its branch
+	// wrote, not those it shares with the base it was forked from.
+	CellOwnBytes(ctx context.Context, cell *pb.CladefsCell) (int64, error)
+	// GovernedDisk is the disk its daemon's governor allows the cells, summed
+	// over the disks that take writes.
+	GovernedDisk(ctx context.Context) (governedDisk, error)
 	// RestoreWorkspaceCell notes the cell a saved workspace record names,
 	// for a worker that restarted.
 	RestoreWorkspaceCell(wsID string, cell *pb.CladefsCell, captureBase bool)
@@ -227,6 +235,55 @@ func (c *cladefsCore) tenantID() uint64 {
 		return st.TenantID()
 	}
 	return c.peer.settings().tenant
+}
+
+func (c *cladefsCore) CellOwnBytes(ctx context.Context, cell *pb.CladefsCell) (int64, error) {
+	st := c.currentStore()
+	if st == nil {
+		return 0, errors.New("no cladefsd connection")
+	}
+	res, err := st.StatCell(ctx, cell.GetTenant(), cell.GetCell())
+	if err != nil {
+		return 0, err
+	}
+	return int64(res.GetOwn()), nil
+}
+
+// governedDisk is the disk cladefsd's governor allows its cells (allowance:
+// the disks' free space and what the daemon holds, less their headroom) and
+// what they commit of it: what their files take, and reserve for what their
+// own work may still add, three times what they hold unframed or in open
+// extents. A write past the allowance is refused, ENOSPC to the VM's guest,
+// however much the disk has free.
+type governedDisk struct {
+	allowance, committed int64
+}
+
+// spare is what the cells may still commit.
+func (g governedDisk) spare() int64 { return max(0, g.allowance-g.committed) }
+
+func (c *cladefsCore) GovernedDisk(ctx context.Context) (governedDisk, error) {
+	st := c.currentStore()
+	if st == nil {
+		return governedDisk{}, errors.New("no cladefsd connection")
+	}
+	res, err := st.ListDisks(ctx)
+	if err != nil {
+		return governedDisk{}, err
+	}
+	var g governedDisk
+	for _, d := range res.GetDisks() {
+		if d.GetPlacement() == cladefsdv1.DiskPlacementMode_DISK_PLACEMENT_READ_ONLY || d.GetState() == cladefsdv1.DiskHealthMode_DISK_HEALTH_OFFLINE {
+			continue
+		}
+		allowance := d.GetAllowanceBytes()
+		if capBytes := d.GetCapBytes(); capBytes > 0 {
+			allowance = min(allowance, capBytes)
+		}
+		g.allowance += int64(allowance)
+		g.committed += int64(d.GetCellsBytes() + d.GetReservedBytes())
+	}
+	return g, nil
 }
 
 func (c *cladefsCore) RestoreWorkspaceCell(string, *pb.CladefsCell, bool) {}
@@ -881,11 +938,16 @@ func (e *Engine) createCladefsWorkspace(ctx context.Context, req *pb.CreateWorks
 		},
 		Volume: wsVolume(req.Id), BaseSnapshot: l.base,
 		NoCapture: noCapture, ScratchEpoch: p.GetScratchEpoch(),
+		DiskReserveBytes: req.GetDiskReserveBytes(),
 	}}
 	e.mu.Lock()
 	if _, dup := e.workspaces[req.Id]; dup {
 		e.mu.Unlock()
 		return nil, fmt.Errorf("workspace %s exists", req.Id)
+	}
+	if err := e.diskRoomForWorkspace(req.GetDiskReserveBytes()); err != nil {
+		e.mu.Unlock()
+		return nil, err
 	}
 	w.forking = true
 	done := make(chan struct{})

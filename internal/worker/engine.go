@@ -287,11 +287,15 @@ type Engine struct {
 	lastFocusSession string
 	disk             *pb.DiskUsage
 	diskBytes        int64
-	oomKills         int64
-	objectStore      *pb.ObjectStoreStats
-	resources        *pb.Resources
-	offErr           string    // the last failure to give back a measurement's isolation, logged once
-	offRetry         time.Time // when to try to give it back again, after a failure
+	// governed is what cladefsd's disk governor allows the workspaces'
+	// cells, as last measured; nil where no cladefsd keeps them, or until
+	// measured.
+	governed    *governedDisk
+	oomKills    int64
+	objectStore *pb.ObjectStoreStats
+	resources   *pb.Resources
+	offErr      string    // the last failure to give back a measurement's isolation, logged once
+	offRetry    time.Time // when to try to give it back again, after a failure
 	// active is the sessions clients used here since the last heartbeat.
 	active map[string]bool
 	// SSH shell state: ephemeral host key, one-time tickets, and active shells.
@@ -839,7 +843,7 @@ func (e *Engine) Run(ctx context.Context) {
 	usage := time.NewTicker(2 * time.Minute)
 	defer usage.Stop()
 	e.Sample()
-	e.measureDisk(ctx)
+	e.MeasureDisk(ctx)
 	e.sweepTmp()
 	e.pruneLogs()
 	e.mu.Lock()
@@ -872,7 +876,7 @@ func (e *Engine) Run(ctx context.Context) {
 			e.collectBases(ctx)
 			e.collectBaseImages(ctx)
 			e.reconcileVMOrphans(ctx, false)
-			e.measureDisk(ctx)
+			e.MeasureDisk(ctx)
 			e.pruneEvents()
 			e.pruneLogs()
 			e.pruneProfiles()
@@ -1065,9 +1069,9 @@ func (e *Engine) Sample() {
 	}
 }
 
-// measureDisk reads the filesystem's space and what each base and
+// MeasureDisk reads the filesystem's space and what each base and
 // workspace holds. Usage walks volumes on btrfs, so it runs rarely.
-func (e *Engine) measureDisk(ctx context.Context) {
+func (e *Engine) MeasureDisk(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
@@ -1090,12 +1094,20 @@ func (e *Engine) measureDisk(ctx context.Context) {
 		}
 		vols["b:"+b.Id] = baseVolume(b.Project, b.Generation)
 	}
+	cells := map[string]*pb.CladefsCell{}
 	for _, w := range e.workspaces {
-		if wsHasVolume(w.rec) && w.ws().Runtime != runtime.KindVM && w.ws().Runtime != runtime.KindCladefs {
-			vols["w:"+w.ws().Id] = w.rec.Volume
+		if !wsHasVolume(w.rec) {
+			continue
+		}
+		if cell, vol := e.diskSourceLocked(w); cell != nil {
+			cells[w.ws().Id] = cell
+		} else if vol != "" {
+			vols["w:"+w.ws().Id] = vol
 		}
 	}
 	e.mu.Unlock()
+	cellOwn := e.measureCells(ctx, cells)
+	governed := e.measureGoverned(ctx)
 	use := map[string]storage.Usage{}
 	for k, v := range vols {
 		if ctx.Err() != nil {
@@ -1128,15 +1140,112 @@ func (e *Engine) measureDisk(ctx context.Context) {
 	for _, w := range e.workspaces {
 		ws := w.ws()
 		if u, ok := use["w:"+ws.Id]; ok {
-			ws.ExclusiveBytes = u.Exclusive
+			noteWorkspaceDisk(ws, u.Exclusive)
 			ws.SharedBytes = max(0, u.Referenced-u.Exclusive)
+		}
+		if own, ok := cellOwn[ws.Id]; ok {
+			noteWorkspaceDisk(ws, own)
 		}
 		if wsHasVolume(w.rec) {
 			forks += ws.ExclusiveBytes
 		}
 	}
 	e.diskBytes = sp.Size
+	e.governed = governed
 	e.disk = &pb.DiskUsage{BasesBytes: bases, ForksExclusiveBytes: forks, OtherBytes: max(0, sp.Size-sp.Free-bases-forks), FreeBytes: sp.Free}
+}
+
+// cellMeasureWait bounds asking cladefsd what the workspaces' cells hold,
+// all of them at once: MeasureDisk runs in the engine's loop.
+const cellMeasureWait = 5 * time.Second
+
+// measureCells asks cladefsd what each workspace's cell holds of its own,
+// by workspace ID; one it cannot measure is left out, and the first failure
+// logged, with how many failed.
+func (e *Engine) measureCells(ctx context.Context, cells map[string]*pb.CladefsCell) map[string]int64 {
+	b := e.cladefs()
+	if b == nil || len(cells) == 0 {
+		return nil
+	}
+	cctx, cancel := context.WithTimeout(ctx, cellMeasureWait)
+	defer cancel()
+	out := make(map[string]int64, len(cells))
+	var failed int
+	var first error
+	for id, cell := range cells {
+		own, err := b.CellOwnBytes(cctx, cell)
+		if err != nil {
+			failed++
+			first = cmp.Or(first, fmt.Errorf("workspace %s's cell %d/%d: %w", id, cell.GetTenant(), cell.GetCell(), err))
+			continue
+		}
+		out[id] = own
+	}
+	if first != nil && ctx.Err() == nil {
+		slog.Warn("measure workspace cells", "failed", failed, "of", len(cells), "err", first)
+	}
+	return out
+}
+
+// measureGoverned asks cladefsd what its disk governor allows the cells;
+// nil where no cladefsd keeps them, or it could not say.
+func (e *Engine) measureGoverned(ctx context.Context) *governedDisk {
+	b := e.cladefs()
+	if b == nil {
+		return nil
+	}
+	cctx, cancel := context.WithTimeout(ctx, cellMeasureWait)
+	defer cancel()
+	g, err := b.GovernedDisk(cctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			slog.Warn("ask cladefsd what its disk governor allows the cells", "err", err)
+		}
+		return nil
+	}
+	return &g
+}
+
+// diskSourceLocked is where w's disk is measured: the cladefs cell it runs
+// on, when the node's cladefs backend runs its runtime, or else its volume
+// in the store; neither while it has none. Call with e.mu held.
+func (e *Engine) diskSourceLocked(w *workspace) (cell *pb.CladefsCell, vol string) {
+	if b := e.cladefs(); b != nil && w.ws().Runtime == b.Kind() {
+		return w.ws().GetCladefsCell(), ""
+	}
+	return nil, w.rec.Volume
+}
+
+// measureWorkspace is what w holds of its own now, its cladefs cell's or its
+// volume's, as MeasureDisk measures them.
+func (e *Engine) measureWorkspace(ctx context.Context, w *workspace) (int64, bool) {
+	e.mu.Lock()
+	id := w.ws().Id
+	cell, vol := e.diskSourceLocked(w)
+	e.mu.Unlock()
+	if cell != nil {
+		own, ok := e.measureCells(ctx, map[string]*pb.CladefsCell{id: cell})[id]
+		return own, ok
+	}
+	if vol == "" {
+		return 0, false
+	}
+	u, err := e.cfg.Store.Usage(ctx, vol)
+	if err != nil {
+		if ctx.Err() == nil && !errors.Is(err, storage.ErrNotFound) {
+			slog.Warn("measure workspace volume", "workspace", id, "volume", vol, "err", err)
+		}
+		return 0, false
+	}
+	return u.Exclusive, true
+}
+
+// noteWorkspaceDisk records that ws holds own bytes of its own now: its
+// exclusive bytes, and its peak, which a new workspace of its project is
+// expected to need. Call with e.mu held.
+func noteWorkspaceDisk(ws *pb.Workspace, own int64) {
+	ws.ExclusiveBytes = own
+	ws.DiskPeakBytes = max(ws.DiskPeakBytes, own)
 }
 
 // wsHasVolume says whether workspace record r's volume is there: it is
@@ -1152,7 +1261,7 @@ func wsHasVolume(r *pb.WorkspaceRecord) bool {
 	return false
 }
 
-// volumeExpected says whether the base or workspace named by measureDisk key k
+// volumeExpected says whether the base or workspace named by MeasureDisk key k
 // is still in a state whose volume must exist on disk (warm base or live
 // active/idle workspace). Volumes of building/stale/failed bases or
 // preparing/failed/released workspaces may legitimately be absent.

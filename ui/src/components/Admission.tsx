@@ -13,6 +13,8 @@ export const SIGNAL_LABEL: Record<string, string> = {
   "memory-pressure": "Memory pressure",
   "memory-reserved": "Memory reserved",
   "disk-free": "Disk free",
+  "cladefs-memory": "cladefs memory",
+  "cladefs-disk": "cladefs disk allowance",
 };
 
 const fmt = (s: AdmissionSignal, v: number) => (s.unit === "bytes" ? bytes(v) : `${v.toFixed(0)}%`);
@@ -162,6 +164,8 @@ export function placementRequirements(d: PlacementDecision): { label: string; pi
   if (d.request.memoryEstimateBytes > 0n) reqs.push({ label: `--mem ${bytes(d.request.memoryEstimateBytes)}` });
   if (d.request.vmCpus > 0) reqs.push({ label: `--vm-cpus ${d.request.vmCpus}` });
   if (d.request.vmMemoryBytes > 0n) reqs.push({ label: `--vm-mem ${bytes(d.request.vmMemoryBytes)}` });
+  // Not a flag: the disk the controller expects a new workspace of the project to need.
+  if (d.request.diskEstimateBytes > 0n) reqs.push({ label: `disk ~${bytes(d.request.diskEstimateBytes)}` });
   if (d.noSync) reqs.push({ label: "--no-sync", pinned: true });
   if (d.throwaway) reqs.push({ label: "--fork" });
   return reqs;

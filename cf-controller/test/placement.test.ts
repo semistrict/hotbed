@@ -479,3 +479,141 @@ describe("late-binding capacity and 2-host racing", () => {
 		expect(reuse.chosen?.host).toBe("ubu1");
 	});
 });
+
+const GiB = 1n << 30n;
+
+// What a node holding new work on signal says.
+function holdingOn(signal: string, reason: string) {
+	return create(AdmissionSchema, {
+		holding: true,
+		reason,
+		signals: [create(AdmissionSignalSchema, { name: signal, holding: true })],
+	});
+}
+
+describe("disk", () => {
+	// Issue 42: a detached run on arm64, with the node that could take it
+	// busy for a moment, went to the one holding new work for want of disk,
+	// as it scored a little lower, and waited there until the queue limit
+	// cancelled it. A disk hold passes only as other workspaces end: no node
+	// short of disk is given a new workspace to wait on.
+	it("never leaves a run to wait on a node short of disk", () => {
+		const mbp = vmNode({
+			host: "ramons-macbook-pro",
+			cpuBusy: 0.1,
+			admission: holdingOn(
+				"disk-free",
+				"18.9 GiB of disk free; new work starts again once 92.9 GiB is",
+			),
+		});
+		const mac = vmNode({
+			host: "mac",
+			cpuBusy: 0.5,
+			pressure: 70,
+			admission: holdingOn("cpu-pressure", "CPU pressure 70%"),
+		});
+		expect(candidateCost(mbp)).toBeLessThan(candidateCost(mac));
+		const detached = chooseCandidate([mbp, mac], undefined, [], true, { waitForCapacity: false });
+		expect(detached.chosen?.host).toBe("mac");
+		// Attached: waits at the controller for either, as before.
+		const attached = chooseCandidate([mbp, mac], undefined, [], true, { waitForCapacity: true });
+		expect(attached.allBusy).toBe(true);
+		// With every fit node short of disk, the run waits at the controller,
+		// where whichever frees up first takes it.
+		const both = chooseCandidate(
+			[mbp, vmNode({ host: "mac", admission: holdingOn("disk-free", "1 GiB free") })],
+			undefined,
+			[],
+			true,
+			{ waitForCapacity: false },
+		);
+		expect(both.chosen).toBeUndefined();
+		expect(both.allBusy).toBe(true);
+		expect(both.busyHosts).toEqual(["mac", "ramons-macbook-pro"]);
+		// cladefsd's disk governor allowing its cells nothing more is short of disk too.
+		const governed = vmNode({
+			host: "mac",
+			admission: holdingOn("cladefs-disk", "cladefsd refuses writes"),
+		});
+		expect(
+			chooseCandidate([mbp, governed], undefined, [], true, { waitForCapacity: false }).allBusy,
+		).toBe(true);
+		// The only fit node (pinned) too.
+		expect(chooseCandidate([mbp], undefined, [], true, { waitForCapacity: false }).allBusy).toBe(
+			true,
+		);
+		// The session's own workspace there needs no new disk: a run kept in it
+		// still goes, to wait for its node.
+		const mine = vmNode({ ...mbp, mine: "ws-1" } as Partial<Candidate>);
+		expect(
+			chooseCandidate([mine], undefined, [], false, { waitForCapacity: false }).chosen?.host,
+		).toBe("ramons-macbook-pro");
+	});
+
+	// Issue 44: a fork placed on a node with too little disk ran out of it
+	// midway through its build. A new workspace goes only where the disk its
+	// project's workspaces held fits in the room the node has.
+	it("leaves a new workspace room for the disk its project needs", () => {
+		const p = create(PlacementSchema, { diskEstimateBytes: 50n * GiB });
+		const tight = vmNode({ host: "mac", diskRoom: 30n * GiB });
+		const roomy = vmNode({ host: "ramons-macbook-pro", cpuBusy: 0.5, diskRoom: 100n * GiB });
+		expect(candidateHasCapacity(tight, p)).toBe(false);
+		expect(candidateHasCapacity(roomy, p)).toBe(true);
+		expect(candidateHasCapacity(tight)).toBe(true); // no estimate yet: nothing to leave room for
+		expect(
+			candidateHasCapacity(vmNode({ host: "mac", diskRoom: undefined }), p), // disk not measured yet
+		).toBe(true);
+		expect(
+			chooseCandidate([tight, roomy], p, [], true, { waitForCapacity: false }).chosen?.host,
+		).toBe("ramons-macbook-pro");
+		expect(
+			chooseCandidate([tight, roomy], p, [], true, { waitForCapacity: true }).chosen?.host,
+		).toBe("ramons-macbook-pro");
+		const alone = chooseCandidate([tight], p, [], true, { waitForCapacity: false });
+		expect(alone.chosen).toBeUndefined();
+		expect(alone.allBusy).toBe(true);
+		// Its own workspace there already holds what it built.
+		expect(
+			candidateHasCapacity(vmNode({ host: "mac", diskRoom: 30n * GiB, mine: "ws-1" }), p),
+		).toBe(true);
+
+		const d = buildPlacementDecision(
+			[tight, roomy],
+			p,
+			[],
+			roomy,
+			"the least costly node",
+			undefined,
+		);
+		expect(d.request?.diskEstimateBytes).toBe(50n * GiB);
+		const part = d.candidates
+			.find((c) => c.hostname === "mac")
+			?.parts.find((x) => x.name === "disk");
+		expect(part?.detail).toBe(
+			"the 53687091200 bytes of disk a new workspace of the project is expected to need do not fit in the 32212254720 it has room for",
+		);
+		expect(part?.value).toBe(1);
+	});
+
+	it("takes a node's room for a new workspace as the node says it", () => {
+		const view = (diskRoomBytes?: bigint) => ({
+			node: create(NodeSchema, { id: "n-mac", hostname: "mac", online: true }),
+			online: true,
+			hb: create(HeartbeatRequestSchema, {
+				resources: create(ResourcesSchema, { arch: "arm64", cpus: 11, runtimes: ["vm"] }),
+				diskRoomBytes,
+			}),
+			bases: [],
+			workspaces: [],
+			commands: [],
+		});
+		const [measured, unmeasured] = buildCandidates(
+			[view(15n * GiB), view(undefined)],
+			"cladefs",
+			new Map(),
+			() => 0,
+		);
+		expect(measured.diskRoom).toBe(15n * GiB);
+		expect(unmeasured.diskRoom).toBeUndefined();
+	});
+});

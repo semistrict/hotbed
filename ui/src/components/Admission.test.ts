@@ -42,6 +42,7 @@ describe("placementRequirements", () => {
         memoryLowBytes: 4n << 30n,
         vmCpus: 4,
         vmMemoryBytes: 8n << 30n,
+        diskEstimateBytes: 40n << 30n,
       }),
       noSync: true,
       throwaway: true,
@@ -54,6 +55,7 @@ describe("placementRequirements", () => {
       { label: "--mem-low 4 GiB" },
       { label: "--vm-cpus 4" },
       { label: "--vm-mem 8 GiB" },
+      { label: "disk ~40 GiB" },
       { label: "--no-sync", pinned: true },
       { label: "--fork" },
     ]);
