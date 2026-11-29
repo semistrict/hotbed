@@ -125,7 +125,7 @@ func TestLostWorkerDatabase(t *testing.T) {
 	c.ok(nil, "session", "start", "poor-cod")
 	first := c.workspace("poor-cod", nil)
 	cmd := &pb.Command{}
-	c.ok(cmd, "run", "-s", "poor-cod", "-r", "app", "--detach", "--mem", "1G", "--", "sleep", "30")
+	c.ok(cmd, "run", "-s", "poor-cod", "-r", "app", "--detach", "--mem", "1G", "--", "tail", "-f", "/dev/null")
 	c.eventually("the command to run", func() bool { return c.commandStates("poor-cod")[cmd.Id] == pb.CommandState_COMMAND_STATE_RUNNING })
 	c.nodes[0].wipe()
 	c.eventually("the loss to reach the session", func() bool { return len(ends(c.events("poor-cod"), cmd.Id)) > 0 })
