@@ -79,6 +79,13 @@ func TestWorkerForgetsTheCellsOfTheBucketItsDaemonLeft(t *testing.T) {
 	deletedBefore := len(cl.deleted)
 	cl.mu.Unlock()
 
+	// Another tenant's cache, as a machined forced to tenant 0 before
+	// left hers beside the cluster tenant's.
+	otherTenant := filepath.Join(vmb.workerDir, vmb.cacheName+"-t5")
+	if err := os.MkdirAll(otherTenant, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
 	// machined moves onto the cluster's bucket.
 	onMachined(vmb)
 	eng = open()
@@ -92,8 +99,10 @@ func TestWorkerForgetsTheCellsOfTheBucketItsDaemonLeft(t *testing.T) {
 	if held, _ := vmb.heldBases().get("cladefs"); held != nil {
 		t.Fatalf("still holds %+v after the move", held)
 	}
-	if _, err := os.Stat(vmb.cacheDir()); !os.IsNotExist(err) {
-		t.Fatalf("the cache of the cells left is still at %s: %v", vmb.cacheDir(), err)
+	for _, dir := range []string{vmb.cacheDir(), otherTenant} {
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Fatalf("the cache of the cells left is still at %s: %v", dir, err)
+		}
 	}
 	cl.mu.Lock()
 	deleted := cl.deleted[deletedBefore:]

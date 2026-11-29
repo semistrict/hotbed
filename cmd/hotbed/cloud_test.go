@@ -698,4 +698,11 @@ func TestJoinedWorkerGetsTheCladefsSecrets(t *testing.T) {
 	if _, err := c.asWorker.GetCladefsSecrets(ctx, &pb.GetCladefsSecretsRequest{ClusterId: c.id}); api.CodeOf(err) != api.CodeNotAuthorized {
 		t.Fatalf("GetCladefsSecrets named a node's by its headers alone = %v, want NOT_AUTHORIZED: it takes a worker's token", err)
 	}
+	// A retired node's worker token outlives it; the bucket's keys do not.
+	if code, out, stderr := c.hotbed("node", "retire", "mac"); code != 0 || out != "mac  retired\n" {
+		t.Fatalf("node retire mac: exit %d, stdout %q, stderr %q", code, out, stderr)
+	}
+	if _, err := mac.GetCladefsSecrets(ctx, &pb.GetCladefsSecretsRequest{ClusterId: c.id}); api.CodeOf(err) != api.CodeNotJoined {
+		t.Fatalf("GetCladefsSecrets as a retired node = %v, want NOT_JOINED", err)
+	}
 }

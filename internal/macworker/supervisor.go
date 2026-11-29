@@ -114,6 +114,9 @@ func (s *Supervisor) Run(ctx context.Context) {
 		detail        string // why the last start failed or a process ended
 		release       string
 		since         time.Time // when the worker last started
+		// prepared is the cladefs configuration made, before a running
+		// machined was stopped, for the next one to start on.
+		prepared *cladefsDaemon
 	)
 	// watchCtx bounds poll goroutines monitoring adopted processes; cancelled
 	// AFTER the shutdown/handoff defer runs (LIFO) so stopAll can still wait on
@@ -207,7 +210,8 @@ func (s *Supervisor) Run(ctx context.Context) {
 				s.Log.Info("macworker: adopted running machined", "pid", m.pidNum, "release", rel)
 			} else {
 				report("starting")
-				m, rel, err := s.startMachined(ctx)
+				m, rel, err := s.startMachined(ctx, prepared)
+				prepared = nil
 				if err != nil {
 					if ctx.Err() != nil {
 						return
@@ -234,8 +238,16 @@ func (s *Supervisor) Run(ctx context.Context) {
 				// worker of its: no worker runs on it (OpenVMBackend refuses
 				// one), so it starts again on the cluster's, its machines
 				// ending, as no worker serves them.
+				cl, err := s.prepareCladefs(ctx)
+				if err != nil {
+					// It stays until the next one has its bucket to start on.
+					failed("configure machined's cladefs", err)
+					report("error")
+					break
+				}
 				s.Log.Warn("macworker: restarting machined, which an older daemon started on a cladefs bucket of its own, on the cluster's", "pid", mach.pidNum)
 				stopAll()
+				prepared = &cl
 				continue
 			}
 			if err := s.Paths.ensureConfig(mach.bucket); err != nil {
@@ -265,7 +277,15 @@ func (s *Supervisor) Run(ctx context.Context) {
 						break
 					}
 				}
+				// The next one's cladefs configuration before this one stops:
+				// without the secrets, this one keeps running.
+				cl, err := s.prepareCladefs(ctx)
+				if err != nil {
+					s.Log.Warn("macworker: configure the next machined's cladefs before upgrade", "why", why, "err", err)
+					break
+				}
 				stopAll()
+				prepared = &cl
 				continue
 			}
 		}
@@ -298,8 +318,9 @@ func (s *Supervisor) Run(ctx context.Context) {
 }
 
 // startMachined starts machined, its release's binaries fetched if they are
-// not there yet, and returns once it serves its socket.
-func (s *Supervisor) startMachined(ctx context.Context) (*child, string, error) {
+// not there yet, on cl, or on a cladefs configuration it makes if cl is nil,
+// and returns once it serves its socket.
+func (s *Supervisor) startMachined(ctx context.Context, cl *cladefsDaemon) (*child, string, error) {
 	bin, release := s.Machined, s.wantRelease()
 	if bin == "" {
 		var err error
@@ -313,9 +334,12 @@ func (s *Supervisor) startMachined(ctx context.Context) (*child, string, error) 
 			return nil, "", err
 		}
 	}
-	cl, err := s.prepareCladefs(ctx)
-	if err != nil {
-		return nil, "", err
+	if cl == nil {
+		made, err := s.prepareCladefs(ctx)
+		if err != nil {
+			return nil, "", err
+		}
+		cl = &made
 	}
 	// machined refuses a socket that is there: one a machined left that is
 	// not running (stopStale stopped any that was).

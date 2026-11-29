@@ -1439,8 +1439,13 @@ export function createClusterService(
 				);
 			}
 			checkClusterId(caller.hostname, req.clusterId);
-			if (!ctrl.store.fleet.has(caller.nodeId)) {
-				throw hotbedError(ErrorCode.NotJoined, `${caller.hostname} has not joined this cluster`);
+			// Not a retired node's: its worker token outlives it, the bucket's
+			// keys must not.
+			if (!ctrl.store.fleet.isMember(caller.nodeId)) {
+				throw hotbedError(
+					ErrorCode.NotJoined,
+					`${caller.hostname} is not a node of this cluster (never joined, or retired)`,
+				);
 			}
 			const env = ctrl.store.cloud.secret("cladefsd-env")?.value ?? "";
 			const masterKey = ctrl.store.cloud.secret("cladefs-master-key")?.value ?? "";

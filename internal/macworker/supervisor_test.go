@@ -595,3 +595,36 @@ func readFile(t *testing.T, path string) string {
 	}
 	return string(b)
 }
+
+// A machined to be moved onto the cluster's bucket keeps running while the
+// controller gives no cladefs secrets: stopping it first would leave the
+// node with no machined at all.
+func TestSupervisorKeepsMachinedRunningWithoutTheNextOnesSecrets(t *testing.T) {
+	for _, withWorker := range []bool{true, false} {
+		t.Run(map[bool]string{true: "upgrade", false: "no worker"}[withWorker], func(t *testing.T) {
+			p, machined, hotbed := handoffFixture(t)
+			joinAgain(t, p, serveCluster(t, &fakeCluster{refuse: api.Errorf(api.CodeNotInitialized, "no cladefs secrets")}))
+			oldMachined := startLegacyMachined(t, p, machined)
+			if withWorker {
+				startProcess(t, hotbed, filepath.Join(p.Base, "worker.pid"), "serve", p.Worker)
+			}
+			seen := make(states, 256)
+			sup := &Supervisor{
+				Paths: p, Release: Release{Tag: "cladefs-v1"}, Exe: hotbed, Machined: machined,
+				Poll: 20 * time.Millisecond, MachinedStop: 5 * time.Second, WorkerStop: 5 * time.Second,
+				MachinedIdle: func(context.Context) (bool, error) { return true, nil },
+				OnState:      func(st State) { seen <- st },
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan struct{})
+			go func() { sup.Run(ctx); close(done) }()
+			// Its polls, the upgrade due each, for 25 of them.
+			time.Sleep(500 * time.Millisecond)
+			if !alive(oldMachined) {
+				t.Fatalf("machined %d was stopped with no secrets for the next one", oldMachined)
+			}
+			cancel()
+			<-done
+		})
+	}
+}

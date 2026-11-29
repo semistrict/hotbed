@@ -310,14 +310,27 @@ func (c *cladefsCore) loadCachedBases() {
 func (c *cladefsCore) StoreBucket() string { return "" }
 
 // forgetStore forgets every cell the backend recorded, with the cache
-// directory recording them: its daemon now keeps its cells in another bucket.
+// directories recording them, every tenant's: its daemon now keeps its cells
+// in another bucket.
 func (c *cladefsCore) forgetStore() {
 	c.held.forgetAll()
 	c.retirer.forgetAll()
 	c.imagesMu.Lock()
 	c.baseImages = map[string]cladefs.CellRef{}
 	c.imagesMu.Unlock()
-	if dir := c.cacheDir(); dir != "" {
+	if c.workerDir == "" {
+		return
+	}
+	// Every tenant's cache: the cells of each are in the bucket left.
+	dirs, err := filepath.Glob(filepath.Join(c.workerDir, c.cacheName+"*"))
+	if err != nil {
+		slog.Error("list the caches of cells in a bucket the daemon left", "err", err)
+		return
+	}
+	for _, dir := range dirs {
+		if dir != filepath.Join(c.workerDir, c.cacheName) && !strings.HasPrefix(filepath.Base(dir), c.cacheName+"-t") {
+			continue
+		}
 		if err := os.RemoveAll(dir); err != nil {
 			slog.Error("remove the cache of cells in a bucket the daemon left", "dir", dir, "err", err)
 		}

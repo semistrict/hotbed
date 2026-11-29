@@ -94,6 +94,14 @@ export class FleetStore {
 		return this.sql.exec("SELECT 1 FROM nodes WHERE id = ?", id).toArray().length > 0;
 	}
 
+	/** Whether id joined and was not retired since. */
+	isMember(id: string): boolean {
+		return (
+			this.sql.exec("SELECT 1 FROM nodes WHERE id = ? AND retired_at IS NULL", id).toArray()
+				.length > 0
+		);
+	}
+
 	list(): NodeRow[] {
 		const rows = this.sql
 			.exec(
