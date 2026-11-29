@@ -27,6 +27,7 @@ interface LegacyIssue {
 	state?: string;
 	reported?: JsonValue;
 	upvotes?: { by?: JsonValue; comment?: string }[];
+	comments?: { by?: JsonValue; text?: string }[];
 	archived?: JsonValue;
 	project?: string;
 }
@@ -37,7 +38,8 @@ const stamp = (v: JsonValue | undefined): Stamp =>
 /**
  * Moves every row of the issues table to a task on ISSUE_PROJECT's board,
  * written as its reporter and dated as reported: its upvotes become 👍
- * reactions and their comments replies, and an archived one is completed
+ * reactions, their comments and its own comments replies in the order they
+ * were made, and an archived one is completed
  * with the reason it was archived. Returns how many it moved; none when the
  * table is empty or the project does not exist, in which case it leaves the
  * rows for the next startup.
@@ -121,21 +123,34 @@ export function moveIssuesToBoard(
 				}),
 			}),
 		);
-		upvotes.forEach((u, n) => {
-			if (!u.comment) return;
-			const voter = identityOf(u.by);
+		const replies = [
+			...upvotes.map((u, n) => ({
+				key: `upvote:${n}`,
+				by: u.by,
+				text: u.comment && `+1: ${u.comment}`,
+			})),
+			...(issue.comments ?? []).map((c, n) => ({
+				key: `comment:${n}`,
+				by: stamp(c.by),
+				text: (c.text ?? "").trim(),
+			})),
+		]
+			.filter((r) => r.text)
+			.sort((a, b) => Number(a.by.at - b.by.at));
+		for (const r of replies) {
+			const writer = identityOf(r.by);
 			messages.push(
 				create(ImportedBoardMessageSchema, {
-					externalId: `${rootId}:upvote:${n}`,
+					externalId: `${rootId}:${r.key}`,
 					project: ISSUE_PROJECT,
 					reExternalId: rootId,
-					text: fitBoardText(`+1: ${u.comment}`),
-					by: voter.author,
-					author: voter.actor,
-					createdAt: u.by.at || BigInt(nowMs),
+					text: fitBoardText(r.text),
+					by: writer.author,
+					author: writer.actor,
+					createdAt: r.by.at || BigInt(nowMs),
 				}),
 			);
-		});
+		}
 	}
 	board.importBoard(create(ImportBoardRequestSchema, { messages }), nowMs, "hotbed-issues");
 	sql.exec(

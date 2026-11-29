@@ -58,6 +58,10 @@ describe("moving the former issues table onto the hotbed board", () => {
 					},
 					{ by: { at: "3000", session: "sly-fox" } },
 				],
+				comments: [
+					{ by: { at: "1500", session: "sly-fox" }, text: "found: vCPUs offlined at boot" },
+					{ by: { at: "3500", session: "honest-crow" }, text: "fixed in 0f2bd998" },
+				],
 			});
 			const archived = legacy(store, {
 				title: "pause --diagnose fails with EOF",
@@ -127,9 +131,11 @@ describe("moving the former issues table onto the hotbed board", () => {
 		expect(open.reactions.map((r) => [r.emoji, r.actors])).toEqual([
 			["thumbs_up", ["user:ramon@echophase.com", "user:owner+sly-fox"]],
 		]);
-		expect(out.open.replies).toBe(1);
+		expect(out.open.replies).toBe(3);
 		expect(out.thread.replies.map((r) => [r.by?.actor, r.text])).toEqual([
+			["user:owner+sly-fox", "found: vCPUs offlined at boot"],
 			["user:ramon@echophase.com", "+1: again on pt-soak"],
+			["user:ramon+hb@echophase.com+honest-crow", "fixed in 0f2bd998"],
 		]);
 
 		const archived = out.archived.message!;

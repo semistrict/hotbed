@@ -114,7 +114,8 @@ hotbed issue report --type feature "no way to wait on a queued run" -m "..."   #
 
 `issue report` files a task (labelled `type=bug`, or the `--type` given) on the `hotbed` board,
 written as your session. Work around it meanwhile, and say so in your reply. From there it is an
-ordinary board task: claim it to fix it, complete it when done (see the `hotbed-board` skill).
+ordinary board task: claim it to fix it, and say what fixed it (its commits, how it was verified)
+when you complete it or in a reply (see the `hotbed-board` skill).
 
 ## Keeping a session alive
 
