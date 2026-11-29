@@ -478,11 +478,59 @@ type incrementalForkError struct{ err error }
 func (e *incrementalForkError) Error() string { return "fork the base to build on: " + e.err.Error() }
 func (e *incrementalForkError) Unwrap() error { return e.err }
 
-// ensure returns the base to fork a workspace of r.project from: the one this
+// baseRetryWait bounds how long a caller waits through a base's retries
+// (ensureBaseOpts.OnRetryWait): a cold base's backoff of 2, then 4, then 8
+// minutes gives it three more tries.
+const baseRetryWait = maxQueueWait
+
+// baseRetryError is a base that failed to build for no step's fault, with
+// none to fall back on, which the freshen budget builds again at retryAt.
+type baseRetryError struct {
+	err     error
+	retryAt time.Time
+}
+
+func (e *baseRetryError) Error() string { return e.err.Error() }
+func (e *baseRetryError) Unwrap() error { return e.err }
+
+// ensure returns the base to fork a workspace of r.project from (ensureOnce).
+// A caller that needs it now (OnRetryWait) waits through the base's retries,
+// up to baseRetryWait from the first failure it saw, rather than fail with
+// the first attempt's error while the base says it retries (issue 39).
+func (h *heldBases) ensure(ctx context.Context, r baseRequest) (ensureBaseResult, error) {
+	now := time.Now
+	if r.opts.Now != nil {
+		now = r.opts.Now
+	}
+	var firstFailure time.Time
+	for {
+		res, err := h.ensureOnce(ctx, r)
+		retry := (*baseRetryError)(nil)
+		if err == nil || r.opts.OnRetryWait == nil || !errors.As(err, &retry) || ctx.Err() != nil {
+			return res, err
+		}
+		if firstFailure.IsZero() {
+			firstFailure = now()
+		}
+		if retry.retryAt.Sub(firstFailure) > baseRetryWait {
+			return res, err
+		}
+		r.opts.OnRetryWait(retry.err, retry.retryAt)
+		t := time.NewTimer(max(retry.retryAt.Sub(now()), 0))
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return res, err
+		case <-t.C:
+		}
+	}
+}
+
+// ensureOnce returns the base to fork a workspace of r.project from: the one this
 // node holds or the cluster's newest, whichever is up to date, or else a new
 // one built on top of the newer of them (or kept while the freshen budget says
 // so). The base it returns is the one this node holds from then on.
-func (h *heldBases) ensure(ctx context.Context, r baseRequest) (ensureBaseResult, error) {
+func (h *heldBases) ensureOnce(ctx context.Context, r baseRequest) (ensureBaseResult, error) {
 	opts := r.opts
 	now := time.Now
 	if opts.Now != nil {
@@ -551,6 +599,9 @@ func (h *heldBases) ensure(ctx context.Context, r baseRequest) (ensureBaseResult
 		switch dec.action {
 		case freshenActionSkip:
 			if fallback == nil {
+				if dec.retryAtMs > 0 {
+					return ensureBaseResult{}, &baseRetryError{err: dec.err, retryAt: time.UnixMilli(dec.retryAtMs)}
+				}
 				return ensureBaseResult{}, dec.err
 			}
 			logThrottled(name, r.runtime, fallback.BaseID, dec)
@@ -601,6 +652,9 @@ func (h *heldBases) ensure(ctx context.Context, r baseRequest) (ensureBaseResult
 		if be.interrupted && !gone {
 			return ensureBaseResult{}, (&api.Error{Code: api.CodeWorkspaceFailed, Message: be.summary, Retryable: true}).
 				WithSuggestion("run again: the next run freshens the base again")
+		}
+		if at, ok := opts.Budget.retryAt(name, r.runtime); ok && !gone && !be.stepFailed {
+			return ensureBaseResult{}, &baseRetryError{err: be.err, retryAt: at}
 		}
 		return ensureBaseResult{}, be.err
 	}

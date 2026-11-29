@@ -150,6 +150,9 @@ type freshenDecision struct {
 	note             string
 	err              error
 	throttledUntilMs int64
+	// retryAtMs is when a base in failure backoff, with none to fall back on,
+	// is built again; 0 when it is not.
+	retryAtMs int64
 }
 
 // freshenBudget enforces duty-cycle, minimum-interval, failure-suppression,
@@ -336,8 +339,9 @@ func (b *freshenBudget) decide(
 			if inFailureBackoff {
 				rem := (time.Duration(ps.RetryAfterMs-nowMs) * time.Millisecond).Round(time.Second)
 				return freshenDecision{
-					action:   freshenActionSkip,
-					required: required,
+					action:    freshenActionSkip,
+					required:  required,
+					retryAtMs: ps.RetryAfterMs,
 					err: (&api.Error{
 						Code:      api.CodeWorkspaceFailed,
 						Message:   fmt.Sprintf("%s (retrying after %s backoff)", why, rem),
@@ -481,6 +485,21 @@ func (b *freshenBudget) recordFailure(
 	b.saveLocked()
 }
 
+// retryAt is when a project's base that failed to build for no step's fault
+// is built again, false when it is not in such a failure's backoff.
+func (b *freshenBudget) retryAt(project, rt string) (time.Time, bool) {
+	if b == nil {
+		return time.Time{}, false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	ps := b.state.Projects[freshenBudgetKey(rt, project)]
+	if ps == nil || ps.FailureStreak == 0 || ps.FailedStep || ps.RetryAfterMs == 0 {
+		return time.Time{}, false
+	}
+	return time.UnixMilli(ps.RetryAfterMs), true
+}
+
 // recordInterrupted records a freshen stopped before it finished through no
 // fault of its own (the worker shutting down, its caller gone, a stop by
 // hand or by the node): the time it ran counts against the duty cycle, but
@@ -590,6 +609,11 @@ type ensureBaseOpts struct {
 	AllowBackground bool
 	Background      bool
 	OnRequireBuild  func()
+	// OnRetryWait, set by a caller that needs the base now (a workspace
+	// waiting for it), makes it wait through the base's retries after a
+	// build that failed for no step's fault, up to baseRetryWait, rather
+	// than fail at the first: it is told each wait, why and until when.
+	OnRetryWait func(why error, retryAt time.Time)
 }
 
 func managedFreshenFailureSummary(baseID, cmdID string, res managedFreshenResult, detail string) string {

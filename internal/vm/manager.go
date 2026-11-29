@@ -267,6 +267,9 @@ func (m *Manager) UpdateConfig(cfg Config) {
 	if cfg.BootTimeout <= 0 {
 		cfg.BootTimeout = m.cfg.BootTimeout
 	}
+	if cfg.BootLimit <= 0 {
+		cfg.BootLimit = m.cfg.BootLimit
+	}
 	if cfg.ShutdownTimeout <= 0 {
 		cfg.ShutdownTimeout = m.cfg.ShutdownTimeout
 	}
@@ -477,9 +480,16 @@ func (m *Manager) benchPin(spec LaunchSpec, cfg Config) (func(ctx context.Contex
 }
 
 // waitHealthy waits for the guestd of the VM unitName runs to answer, and
-// says how many times it asked.
+// says how many times it asked. A guest still booting writes to its console
+// as it goes, slowly on a loaded host (a cold base's boot once took 35 s
+// there, past a flat 30 s: issue 39), so it waits as long as the console
+// advances, up to BootLimit, and gives up once the console has been silent
+// for BootTimeout: a guest that hangs, whose console's last lines say where.
 func (m *Manager) waitHealthy(ctx context.Context, unitName, consoleLog, fcLog string, client *guestd.Client) (int, error) {
-	deadline := time.Now().Add(m.cfg.BootTimeout)
+	start := time.Now()
+	limit := start.Add(m.cfg.BootLimit)
+	console := consoleProgress{path: consoleLog, at: start}
+	console.advanced(start)
 	var lastErr error
 	checks := 0
 	for {
@@ -501,14 +511,40 @@ func (m *Manager) waitHealthy(ctx context.Context, unitName, consoleLog, fcLog s
 			return checks, formatBootFailure(st.Why(), consoleLog, fcLog)
 		}
 
-		if time.Now().After(deadline) {
-			return checks, formatBootFailure(fmt.Sprintf("timed out waiting for hotbed-guestd after %s (last err: %v)", m.cfg.BootTimeout, lastErr), consoleLog, fcLog)
+		now := time.Now()
+		console.advanced(now)
+		switch {
+		case now.Sub(console.at) >= m.cfg.BootTimeout:
+			return checks, formatBootFailure(fmt.Sprintf("timed out waiting for hotbed-guestd: the guest's console has been silent for %s, %s into its boot (last err: %v)",
+				now.Sub(console.at).Round(time.Second), now.Sub(start).Round(time.Second), lastErr), consoleLog, fcLog)
+		case now.After(limit):
+			return checks, formatBootFailure(fmt.Sprintf("timed out waiting for hotbed-guestd after %s, while the guest's console still advanced (last err: %v)",
+				m.cfg.BootLimit, lastErr), consoleLog, fcLog)
 		}
 		select {
 		case <-ctx.Done():
 			return checks, ctx.Err()
 		case <-time.After(100 * time.Millisecond):
 		}
+	}
+}
+
+// consoleProgress follows a guest's console log: how much it has written,
+// and when it last wrote more.
+type consoleProgress struct {
+	path string
+	size int64
+	at   time.Time
+}
+
+// advanced notes, at now, whether the console wrote more since it last looked.
+func (c *consoleProgress) advanced(now time.Time) {
+	st, err := os.Stat(c.path)
+	if err != nil {
+		return
+	}
+	if st.Size() != c.size {
+		c.size, c.at = st.Size(), now
 	}
 }
 

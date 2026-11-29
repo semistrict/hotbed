@@ -963,6 +963,20 @@ func (e *cladefsdDownError) Error() string {
 
 func (e *cladefsdDownError) Unwrap() error { return e.err }
 
+// waitForBaseRetry says on w, preparing, that it waits for its base's
+// retry at at, the last attempt having failed as why says.
+func (e *Engine) waitForBaseRetry(w *workspace, why error, at time.Time) {
+	first, _, _ := strings.Cut(why.Error(), "\n")
+	reason := fmt.Sprintf("waiting for its base's retry in %s: %s", at.Sub(e.now()).Round(time.Second), first)
+	e.mu.Lock()
+	if w.ws().State == preparing && !w.releasing {
+		w.ws().Reason = reason
+		e.saveWorkspace(w, change{what: "waiting", detail: reason})
+	}
+	e.mu.Unlock()
+	slog.Info("a workspace waits for its base's retry", "workspace", w.ws().Id, "retryAt", at, "err", why)
+}
+
 // createCladefsWorkspace creates a workspace on b from the project's warm base
 // (or the bare OS base image on a cold project / --fresh), without touching the
 // host's ZFS/btrfs store. Synced runs and runs with an existing warm base fork
@@ -1103,6 +1117,7 @@ func (e *Engine) createCladefsWorkspace(ctx context.Context, req *pb.CreateWorks
 						Now:             e.now,
 						AllowBackground: false,
 						OnRequireBuild:  func() { e.cancelBgFreshen(p.Name) },
+						OnRetryWait:     func(why error, at time.Time) { e.waitForBaseRetry(w, why, at) },
 					},
 				)
 			}

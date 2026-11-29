@@ -27,6 +27,7 @@ const (
 	DefaultMemMiB              = 4096
 	DefaultNofile              = 65536
 	DefaultBootTimeout         = 30 * time.Second
+	DefaultBootLimit           = 5 * time.Minute
 	DefaultShutdownTimeout     = 5 * time.Second
 	DefaultSyncShutdownTimeout = 3 * time.Minute
 
@@ -57,7 +58,8 @@ type Config struct {
 	DNSServers          []string      // nameservers written to guest /etc/resolv.conf
 	Nofile              uint64        // RLIMIT_NOFILE soft/hard limit inside guest VMs (0 = guestd default 65536)
 	GitAuthHostSock     string        // host path to hotbed gitAuthServer Unix socket (bridged via vsock port 5002)
-	BootTimeout         time.Duration // max wait for hotbed-guestd Health RPC after VM launch
+	BootTimeout         time.Duration // max wait for hotbed-guestd Health RPC after VM launch while the guest's console is silent
+	BootLimit           time.Duration // max wait for hotbed-guestd Health RPC after VM launch while the guest's console advances
 	ShutdownTimeout     time.Duration // max wait for clean Firecracker exit after Shutdown RPC
 	SyncShutdownTimeout time.Duration // max wait for guestd Shutdown(SyncFs=true) flush before killing VM
 	DisableNetwork      bool          // skip TAP/bridge setup (for isolated tests)
@@ -115,6 +117,10 @@ func (c Config) Normalized() Config {
 	if c.BootTimeout <= 0 {
 		c.BootTimeout = DefaultBootTimeout
 	}
+	if c.BootLimit <= 0 {
+		c.BootLimit = DefaultBootLimit
+	}
+	c.BootLimit = max(c.BootLimit, c.BootTimeout)
 	if c.ShutdownTimeout <= 0 {
 		c.ShutdownTimeout = DefaultShutdownTimeout
 	}

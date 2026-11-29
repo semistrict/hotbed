@@ -1114,3 +1114,108 @@ func TestManagerConcurrentStopJoinsInFlightStop(t *testing.T) {
 		t.Fatalf("Stop(syncFS=true) joining Stop(syncFS=false) = %v, want without-guest-sync error", err)
 	}
 }
+
+// A guest booting slowly on a loaded host keeps writing to its console:
+// Start waits for its guestd as long as the console advances, well past
+// BootTimeout, rather than give it a flat BootTimeout (issue 39).
+func TestManagerStartWaitsForAGuestWhoseConsoleAdvances(t *testing.T) {
+	ctx := t.Context()
+	sockDir := shortSockDir(t)
+	ctrlSock := filepath.Join(sockDir, "ctrl.sock")
+	consoleWritten := make(chan string, 1)
+	fl := newFakeLauncher()
+	fl.onStart = func(s ProcessSpec) error {
+		consoleWritten <- s.ConsoleLog
+		return os.WriteFile(s.ConsoleLog, []byte("[    0.000000] Linux version\n"), 0o644)
+	}
+	mgr, err := NewManager(Config{
+		RunDir:         shortSockDir(t),
+		DisableNetwork: true,
+		BootTimeout:    time.Second,
+	}, WithLauncher(fl), WithDialerFactory(func(string) guestd.DialFunc {
+		return guestd.UnixMapDialer(map[uint32]string{guestd.ControlPort: ctrlSock})
+	}), fakeToolsDiskOpt(t))
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	// The guest boots for three BootTimeouts, a console line every 100 ms,
+	// and only then does its guestd answer.
+	booted := make(chan error, 1)
+	go func() {
+		console := <-consoleWritten
+		f, err := os.OpenFile(console, os.O_APPEND|os.O_WRONLY, 0)
+		if err != nil {
+			booted <- err
+			return
+		}
+		defer f.Close()
+		for i := range 30 {
+			time.Sleep(100 * time.Millisecond)
+			if _, err := fmt.Fprintf(f, "[   %d.%d00000] still booting\n", i/10, i%10); err != nil {
+				booted <- err
+				return
+			}
+		}
+		ln, err := net.Listen("unix", ctrlSock)
+		if err != nil {
+			booted <- err
+			return
+		}
+		t.Cleanup(func() { ln.Close() })
+		srv, err := guestd.NewServer(guestd.ServerConfig{WorkDir: t.TempDir(), StateDir: t.TempDir()})
+		if err != nil {
+			booted <- err
+			return
+		}
+		go func() { _ = srv.ServeControl(ctx, ln) }()
+		booted <- nil
+	}()
+
+	start := time.Now()
+	inst, err := mgr.Start(ctx, LaunchSpec{ID: "ws-slow", CellHostPath: "/mnt/cells/ws-slow", CladefsVMSock: "/run/cladefsd/vm.sock"})
+	if berr := <-booted; berr != nil {
+		t.Fatalf("booting the fake guest: %v", berr)
+	}
+	if err != nil {
+		t.Fatalf("Start of a guest whose console advances = %v, want it to wait for guestd", err)
+	}
+	if took := time.Since(start); took < 3*time.Second {
+		t.Fatalf("Start returned after %s, before the guest's guestd could answer (3s)", took)
+	}
+	if inst.ID != "ws-slow" {
+		t.Fatalf("instance = %q, want ws-slow", inst.ID)
+	}
+}
+
+// A guest that hangs stops writing to its console: Start gives up once the
+// console has been silent for BootTimeout, and says the console's last lines.
+func TestManagerStartFailsOnAGuestWhoseConsoleIsSilent(t *testing.T) {
+	fl := newFakeLauncher()
+	fl.onStart = func(s ProcessSpec) error {
+		return os.WriteFile(s.ConsoleLog, []byte("[    0.000000] Linux version\n[    1.200000] stuck waiting for /dev/vda\n"), 0o644)
+	}
+	mgr, err := NewManager(Config{
+		RunDir:         shortSockDir(t),
+		DisableNetwork: true,
+		BootTimeout:    time.Second,
+	}, WithLauncher(fl), WithDialerFactory(func(string) guestd.DialFunc {
+		return guestd.UnixMapDialer(map[uint32]string{guestd.ControlPort: filepath.Join(shortSockDir(t), "nobody.sock")})
+	}), fakeToolsDiskOpt(t))
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	start := time.Now()
+	_, err = mgr.Start(t.Context(), LaunchSpec{ID: "ws-hung", CellHostPath: "/mnt/cells/ws-hung", CladefsVMSock: "/run/cladefsd/vm.sock"})
+	if err == nil {
+		t.Fatal("Start of a hung guest succeeded, want a timeout")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "timed out waiting for hotbed-guestd: the guest's console has been silent for 1s") ||
+		!strings.Contains(msg, "console tail:\n[    0.000000] Linux version\n[    1.200000] stuck waiting for /dev/vda") {
+		t.Fatalf("Start of a hung guest = %q, want the console's silence and its last lines", msg)
+	}
+	if took := time.Since(start); took > 10*time.Second {
+		t.Fatalf("Start of a hung guest took %s, want about BootTimeout (1s)", took)
+	}
+}
