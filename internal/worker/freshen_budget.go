@@ -912,21 +912,21 @@ func (e *Engine) runBackgroundOptionalFreshen(ctx context.Context, pf *pendingOp
 	}
 	e.mu.Unlock()
 
-	at, heads, err := e.projectAt(ctx, p)
+	setup, err := e.projectAt(ctx, p)
 	if err != nil {
 		if ctx.Err() == nil {
 			slog.Warn("background optional freshen could not read the project's heads", "project", p.GetName(), "err", err)
 		}
 		return
 	}
-	p = at
+	p, heads := setup.project, setup.heads
 	opts := ensureBaseOpts{
 		BeginBase:  e.beginManagedBase,
 		Budget:     e.freshenBudget,
 		Now:        e.now,
 		Background: true,
 	}
-	baseSpec, prov := e.cfg.BaseSpec, e.baseProvisioner()
+	baseSpec, prov := setup.spec, e.baseProvisioner()
 
 	if b := e.cladefs(); b != nil && pf.runtime == b.Kind() {
 		res, err := b.ensureProjectBase(ctx, p, heads, pf.sharedBase, baseSpec, prov, e.sandboxEnv(), nil, e.startManagedFreshen, opts)

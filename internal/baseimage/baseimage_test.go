@@ -1286,3 +1286,21 @@ func TestManagerConcurrentReadyRootDirAndEnsure(t *testing.T) {
 		}
 	}
 }
+
+// The config repo's base/provision.sh (Spec.Extra) runs after hotbed's own
+// provisioning and makes another image; normalizing twice adds it once.
+func TestSpecExtraRunsAfterTheProvisioningAndMakesAnotherImage(t *testing.T) {
+	plain := baseimage.Spec{User: "ramon", UID: 1000, GID: 1000, Arch: "amd64"}
+	extra := plain
+	extra.Extra = "apt-get install -y -qq ripgrep"
+	if plain.Key() == extra.Key() {
+		t.Fatalf("Extra did not change the key %s", plain.Key())
+	}
+	n := extra.Normalized()
+	if !strings.HasSuffix(n.Script, "\n# The cluster config repo's base/provision.sh.\n(\nset -euo pipefail\napt-get install -y -qq ripgrep\n)\n") || !strings.HasPrefix(n.Script, plain.Normalized().Script) {
+		t.Fatalf("normalized script does not end with the extra provisioning after hotbed's:\n%s", n.Script[max(0, len(n.Script)-300):])
+	}
+	if n.Normalized() != n || n.Key() != extra.Key() {
+		t.Fatalf("normalizing again changed the spec")
+	}
+}

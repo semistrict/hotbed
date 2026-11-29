@@ -1047,6 +1047,14 @@ message OrgControllerConfig {
   // Seconds an offline node is waited on before its idle sessions are reaped.
   // Default: 86400 (24h). Must be >= 0.
   optional int32 offline_grace_seconds = 2;
+  // The cluster's config repo, a git URL such as
+  // https://github.com/semistrict/.hotbed, read at its default branch's head
+  // by every base build: base/image (the OCI image every project's base
+  // image starts from) and base/provision.sh (run as root in it after
+  // hotbed's own provisioning), and projects/<project>/steps (a project's
+  // setup steps kept there rather than in its repos, run in /work before the
+  // repos' own). Empty for none.
+  optional string config_repo = 3;
 }
 
 // Organization-scoped worker and controller configuration: either organization
@@ -1351,6 +1359,10 @@ message HostedProject {
   // for it records it, and the controller diffs the steps of the revision a
   // workspace has against these to know what it lacks.
   int64 setup_revision = 6;
+  // The cluster's config repo (OrgControllerConfig.config_repo), its id
+  // ".hotbed"; unset for none. Never checked out: a base reads its base
+  // image and the project's steps from it.
+  Repo config_repo = 7;
 }
 
 enum BaseState {

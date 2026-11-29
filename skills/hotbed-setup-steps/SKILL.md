@@ -44,10 +44,25 @@ run there again until it changes. Steps wait while a command or shell runs in th
 run says so); the next sync once it is idle runs them. Every-pull steps run again only in bases:
 in your workspace, your own commands install and build from what you changed.
 
-A step for a repo you cannot commit to goes in a small repo of your own added to the project
-(`hotbed project add PROJECT --repo URL`), whose steps `cd ../OTHER` first. Projects may still
-have steps of their own from before steps lived in repos (`hotbed step ls` lists them first;
-`hotbed step set -p PROJECT` / `step rm` edit them): bases run those first, in `/work`.
+## The cluster's config repo
+
+The cluster has a config repo (`hotbed config show`: the organization's `controller.configRepo`,
+such as `https://github.com/semistrict/.hotbed`), read at its default branch's head by every base
+build:
+
+- `projects/PROJECT/steps/NAME.sh`: steps of a project whose repos cannot hold them (a repo you
+  cannot commit to). They run like a repo's, in file name order, but in `/work`, beside every
+  checkout of the project (so `cd REPO` first), before the repos' own, named `.hotbed/NAME`.
+  Commit and push them there; the next base runs them. Workspaces get them from their base, not
+  from syncs.
+- `base/image` (one OCI reference, Debian-based, pinned by digest) and `base/provision.sh` (run as
+  root after hotbed's own provisioning): the base image every project's bases build from, for what
+  every workspace of every project should have. Changing either builds a new base image, and every
+  project's next base from nothing on it.
+
+Projects may still have steps of their own from before steps lived in repos (`hotbed step ls`
+lists them first; `hotbed step set -p PROJECT` / `step rm` edit them): bases run those first, in
+`/work`.
 
 - Install into the workspace, never into `$HOME` or the system, or forks won't have it. Programs go
   in `$HOTBED_BIN` (on PATH). Caches and data go in `$XDG_CACHE_HOME` and `$XDG_DATA_HOME`.

@@ -41,8 +41,8 @@ func TestStepsRefuseWhatIsNotAStep(t *testing.T) {
 		file File
 		want string
 	}{
-		{File{Name: "README.md", Script: "notes"}, "ratel's .hotbed/steps/README.md is not a step file: each file in .hotbed/steps is a step, named like 20-playwright.sh"},
-		{File{Name: "Build.sh", Script: "make"}, "ratel's .hotbed/steps/Build.sh is not a step file: each file in .hotbed/steps is a step, named like 20-playwright.sh"},
+		{File{Name: "README.md", Script: "notes"}, "ratel's .hotbed/steps/README.md is not a step file: each file there is a step, named like 20-playwright.sh"},
+		{File{Name: "Build.sh", Script: "make"}, "ratel's .hotbed/steps/Build.sh is not a step file: each file there is a step, named like 20-playwright.sh"},
 		{File{Name: "10-go.sh", Script: "# hotbed: everypull\n"}, `ratel's .hotbed/steps/10-go.sh: unknown directive "# hotbed: everypull"`},
 		{File{Name: "10-go.sh", Script: "\n  \n"}, "ratel's .hotbed/steps/10-go.sh is empty"},
 	} {
@@ -122,5 +122,21 @@ func TestFromTreeRefusesADirectoryInSteps(t *testing.T) {
 	_, err := FromTree(t.Context(), gitops.Git{Dir: dir}, "HEAD")
 	if api.CodeOf(err) != api.CodeInvalidArgs || api.FromConnect(err).Message != ".hotbed/steps/lib is not a step file (a tree of mode 040000)" {
 		t.Fatalf("FromTree = %v", err)
+	}
+}
+
+// The config repo's steps of a project run in /work, beside every checkout
+// of it: no cd, named .hotbed/<name>.
+func TestConfigStepsRunInWork(t *testing.T) {
+	steps, err := ConfigSteps("rewindvm", []File{{Name: "10-deps.sh", Script: "cd rewindvm && make deps\n"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(steps) != 1 || steps[0].Name != ".hotbed/10-deps" || steps[0].Script != "cd rewindvm && make deps\n" || steps[0].Hash != api.StepHash(steps[0].Script) {
+		t.Fatalf("ConfigSteps = %v", steps)
+	}
+	_, err = ConfigSteps("rewindvm", []File{{Name: "notes.txt", Script: "x"}})
+	if api.CodeOf(err) != api.CodeInvalidArgs || api.FromConnect(err).Message != "the config repo's projects/rewindvm/steps/notes.txt is not a step file: each file there is a step, named like 20-playwright.sh" {
+		t.Fatalf("ConfigSteps(notes.txt) = %v", err)
 	}
 }

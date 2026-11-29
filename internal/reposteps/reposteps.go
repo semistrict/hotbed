@@ -66,24 +66,43 @@ func FileName(name string) (string, error) {
 // in /work/<repo> (the step's script cds there first), named
 // <repo>/<file name without .sh>.
 func Steps(repo string, files []File) ([]*pb.Step, error) {
+	return steps(repo, fmt.Sprintf("%s's %s", repo, Dir), "cd "+shell.Quote(repo)+"\n", files)
+}
+
+// ConfigRepo is the id the cluster's config repo has in step names.
+const ConfigRepo = ".hotbed"
+
+// ConfigDir is where the cluster's config repo keeps project's steps.
+func ConfigDir(project string) string { return "projects/" + project + "/steps" }
+
+// ConfigSteps are the steps of project the cluster's config repo keeps
+// (ConfigDir), in file name order: each run in /work, beside every checkout
+// of the project, named .hotbed/<file name without .sh>.
+func ConfigSteps(project string, files []File) ([]*pb.Step, error) {
+	return steps(ConfigRepo, fmt.Sprintf("the config repo's %s", ConfigDir(project)), "", files)
+}
+
+// steps makes a step of each of files, named <owner>/<name>, its script
+// prefix then the file; where names the files' directory in errors.
+func steps(owner, where, prefix string, files []File) ([]*pb.Step, error) {
 	files = append([]File(nil), files...)
 	sort.Slice(files, func(i, j int) bool { return files[i].Name < files[j].Name })
 	out := make([]*pb.Step, 0, len(files))
 	for _, f := range files {
-		where := fmt.Sprintf("%s's %s/%s", repo, Dir, f.Name)
+		file := where + "/" + f.Name
 		if _, err := FileName(strings.TrimSuffix(f.Name, Ext)); err != nil || !strings.HasSuffix(f.Name, Ext) {
-			return nil, api.Errorf(api.CodeInvalidArgs, "%s is not a step file: each file in %s is a step, named like 20-playwright%s", where, Dir, Ext).
-				WithSuggestion(fmt.Sprintf("rename it, or move it out of %s (helpers a step runs can live elsewhere in .hotbed)", Dir))
+			return nil, api.Errorf(api.CodeInvalidArgs, "%s is not a step file: each file there is a step, named like 20-playwright%s", file, Ext).
+				WithSuggestion("rename it, or move it out of there (helpers a step runs can live elsewhere)")
 		}
 		everyPull, err := directives(f.Script)
 		if err != nil {
-			return nil, api.Errorf(api.CodeInvalidArgs, "%s: %v", where, err).WithSuggestion("the one directive is the line " + EveryPull)
+			return nil, api.Errorf(api.CodeInvalidArgs, "%s: %v", file, err).WithSuggestion("the one directive is the line " + EveryPull)
 		}
 		if strings.TrimSpace(f.Script) == "" {
-			return nil, api.Errorf(api.CodeInvalidArgs, "%s is empty", where)
+			return nil, api.Errorf(api.CodeInvalidArgs, "%s is empty", file)
 		}
-		script := "cd " + shell.Quote(repo) + "\n" + f.Script
-		out = append(out, &pb.Step{Name: StepName(repo, f.Name), Script: script, EveryPull: everyPull, Hash: api.StepHash(script)})
+		script := prefix + f.Script
+		out = append(out, &pb.Step{Name: StepName(owner, f.Name), Script: script, EveryPull: everyPull, Hash: api.StepHash(script)})
 	}
 	return out, nil
 }
@@ -106,8 +125,14 @@ func directives(script string) (everyPull bool, err error) {
 // FromTree reads the step files of treeish (a commit or tree) in the git
 // repo g runs in. A tree without Dir has none.
 func FromTree(ctx context.Context, g gitops.Git, treeish string) ([]File, error) {
-	// The trailing slash lists what is in Dir, and nothing when it is not there.
-	entries, err := g.Raw(ctx, "ls-tree", "-z", treeish, "--", Dir+"/")
+	return FromTreeDir(ctx, g, treeish, Dir)
+}
+
+// FromTreeDir reads the step files in dir of treeish (a commit or tree) in
+// the git repo g runs in. A tree without dir has none.
+func FromTreeDir(ctx context.Context, g gitops.Git, treeish, dir string) ([]File, error) {
+	// The trailing slash lists what is in dir, and nothing when it is not there.
+	entries, err := g.Raw(ctx, "ls-tree", "-z", treeish, "--", dir+"/")
 	if err != nil {
 		return nil, err
 	}
@@ -118,13 +143,13 @@ func FromTree(ctx context.Context, g gitops.Git, treeish string) ([]File, error)
 		}
 		meta, path, ok := strings.Cut(entry, "\t")
 		fields := strings.Fields(meta)
-		name, inDir := strings.CutPrefix(path, Dir+"/")
+		name, inDir := strings.CutPrefix(path, dir+"/")
 		if !ok || len(fields) != 3 || !inDir {
 			return nil, fmt.Errorf("unexpected ls-tree entry %q in %s", entry, treeish)
 		}
 		if fields[0] != "100644" && fields[0] != "100755" {
-			return nil, api.Errorf(api.CodeInvalidArgs, "%s/%s is not a step file (a %s of mode %s)", Dir, name, fields[1], fields[0]).
-				WithSuggestion(fmt.Sprintf("keep only step files (NAME%s) in %s", Ext, Dir))
+			return nil, api.Errorf(api.CodeInvalidArgs, "%s/%s is not a step file (a %s of mode %s)", dir, name, fields[1], fields[0]).
+				WithSuggestion(fmt.Sprintf("keep only step files (NAME%s) in %s", Ext, dir))
 		}
 		script, err := g.Raw(ctx, "cat-file", "blob", fields[2])
 		if err != nil {

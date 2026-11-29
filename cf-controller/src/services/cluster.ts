@@ -1629,6 +1629,19 @@ export function createClusterService(
 			const scope = req.node.trim();
 			const patch = req.config ?? create(WorkerConfigSchema);
 			assertNoTenantOverride(patch, ctrl.cladefsTenantId);
+			const configRepo = patch.controller?.configRepo;
+			if (configRepo) {
+				// As workers check every repo's URL (gitops.ValidateRepoURL): one
+				// they refuse would fail every base build on every node.
+				try {
+					validateRepoURL(configRepo, ctrl.allowLocalRepos);
+				} catch (e) {
+					throw hotbedError(
+						ErrorCode.InvalidArgs,
+						`controller.config_repo is not a git URL workers can fetch: ${e instanceof Error ? e.message : String(e)}`,
+					).withSuggestion("such as https://github.com/OWNER/.hotbed");
+				}
+			}
 			const saved = ctrl.store.workerConfigs.set(scope, patch, {
 				replace: req.replace,
 				ifRevision: req.ifRevision,

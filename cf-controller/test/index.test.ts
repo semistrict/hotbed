@@ -72,6 +72,7 @@ import {
 	StampSchema,
 	StepSchema,
 	TraceCommandChunkSchema,
+	OrgControllerConfigSchema,
 	WorkerConfigSchema,
 	WorkerFreshenConfigSchema,
 	WorkerSystemConfigSchema,
@@ -466,6 +467,33 @@ describe("Cloudflare Workers single-DO hotbed controller", () => {
 		);
 		expect(hb.projects.length).toBe(1);
 		expect(hb.projects[0].name).toBe("hotbed");
+		expect(hb.projects[0].configRepo).toBeUndefined();
+
+		// The cluster's config repo, an organization setting, reaches every
+		// hosted project as repo ".hotbed"; a value no worker can fetch is refused.
+		await expect(
+			owner.cluster.setWorkerConfig({
+				config: create(WorkerConfigSchema, {
+					controller: create(OrgControllerConfigSchema, {
+						configRepo: "https://github.com/semistrict/.hotbed ",
+					}),
+				}),
+			}),
+		).rejects.toThrow(/controller.config_repo is not a git URL workers can fetch: .*whitespace/);
+		await owner.cluster.setWorkerConfig({
+			config: create(WorkerConfigSchema, {
+				controller: create(OrgControllerConfigSchema, {
+					configRepo: "https://github.com/semistrict/.hotbed",
+				}),
+			}),
+		});
+		const hbConfig = await worker.cluster.heartbeat(
+			create(HeartbeatRequestSchema, { clusterId: joined.clusterId }),
+		);
+		expect(hbConfig.projects[0].configRepo?.id).toBe(".hotbed");
+		expect(hbConfig.projects[0].configRepo?.url).toBe("https://github.com/semistrict/.hotbed");
+		// The organization's config is every later test's too.
+		expect((await owner.cluster.deleteWorkerConfig({ defaults: true })).deleted).toBe(true);
 
 		// Snapshot shows online node + project
 		const snap = await owner.cluster.getSnapshot({});

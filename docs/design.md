@@ -214,6 +214,19 @@ sync carries the steps of the tree it syncs, and once synced the workspace runs 
 preparing, before its next command (a script that failed in it is not run there again until it
 changes). So a branch that adds or changes a step has it run in its own workspace.
 
+The cluster's config repo (the organization's `controller.config_repo`, which the controller hands
+workers in every `HostedProject` as repo `.hotbed`) holds what belongs to no project's repos: a
+project's steps kept centrally (`projects/<project>/steps`, run in `/work` after the project's
+own and before its repos'), and the base image every project's bases build from (`base/image`,
+an OCI reference replacing hotbed's default, and `base/provision.sh`, root provisioning run after
+hotbed's own: `baseimage.Spec.Extra`). A base build reads them at the config repo's head, as it
+reads its repos' steps; a changed base image is a new base image key, so every project's next
+base builds from nothing on it. A workspace's fast path, which reads no remote, goes by what its
+node last read of the project (its config repo's and repos' steps, its base image; kept in the
+state directory across restarts): it forks no base lacking a step it knows of or built from
+another base image, and reads the project again in the background once what it knows is ten
+minutes old, so what was pushed reaches the workspaces after.
+
 A project's bases are kept only by its hosts (`hotbed project hosts`; none means every worker),
 and only while every remote it holds is a repo of the cluster: a workspace of it could not be
 made otherwise, so its bases go once unused.

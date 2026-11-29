@@ -4,18 +4,24 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/semistrict/hotbed/internal/api"
+	"github.com/semistrict/hotbed/internal/baseimage"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/gitops"
 	"github.com/semistrict/hotbed/internal/reposteps"
 	"github.com/semistrict/hotbed/internal/shell"
+	"google.golang.org/protobuf/encoding/protojson"
 )
 
 // A base runs its project's steps and, after them, the steps each repo
@@ -27,14 +33,15 @@ import (
 // commit's steps never change, so they are remembered by commit.
 
 // repoStepsCache remembers the steps each repo carries, by repo, URL and
-// commit, and which projects' repos carry any.
+// commit, and what this node last read of each project's setup.
 type repoStepsCache struct {
 	mu sync.Mutex
 	// byCommit is bounded: a node sees a handful of heads per repo a day.
 	byCommit map[string][]*pb.Step
-	// stepped says, of each project this node read the repos of, whether
-	// they carried steps then.
-	stepped map[string]bool
+	// knowledge is what this node last read of each project's setup, and
+	// refreshing the projects it reads again now.
+	knowledge  map[string]projectKnown
+	refreshing map[string]bool
 	// repoLocks serializes fetches into one repo's cache.
 	repoLocks map[string]*sync.Mutex
 }
@@ -57,29 +64,137 @@ func (c *repoStepsCache) put(key string, steps []*pb.Step) {
 	c.byCommit[key] = steps
 }
 
-func (c *repoStepsCache) setStepped(project string, stepped bool) {
+// known is what this node last read of a project's setup (projectAt): the
+// steps its config repo and repos carry at their heads, and the base image
+// its bases build from; ok says it read it ever, fresh within knownFor. The
+// paths that read no remote (a workspace's fast path) go by it, and read it
+// again in the background once it is not fresh (Engine.refreshKnown), so a
+// step or base image pushed reaches the workspaces after.
+func (c *repoStepsCache) known(project string, now time.Time) (k projectKnown, fresh, ok bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.stepped == nil {
-		c.stepped = map[string]bool{}
+	k, ok = c.knowledge[project]
+	return k, ok && now.Sub(k.At) <= knownFor, ok
+}
+
+func (c *repoStepsCache) learn(project string, k projectKnown) map[string]projectKnown {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.knowledge == nil {
+		c.knowledge = map[string]projectKnown{}
 	}
-	c.stepped[project] = stepped
+	c.knowledge[project] = k
+	return maps.Clone(c.knowledge)
 }
 
-// mayHaveSteps says whether project's repos may carry steps: unless this
-// node read them and found none, they may.
-func (c *repoStepsCache) mayHaveSteps(project string) bool {
+// startRefresh says whether a refresh of project's knowledge may start: none
+// is running. done ends it.
+func (c *repoStepsCache) startRefresh(project string) (done func(), ok bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	stepped, known := c.stepped[project]
-	return stepped || !known
+	if c.refreshing[project] {
+		return nil, false
+	}
+	if c.refreshing == nil {
+		c.refreshing = map[string]bool{}
+	}
+	c.refreshing[project] = true
+	return func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		delete(c.refreshing, project)
+	}, true
 }
 
-// knownStepped says whether this node read project's repos and found steps.
-func (c *repoStepsCache) knownStepped(project string) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.stepped[project]
+// knownFor is how long what a node read of a project's setup stands before
+// it reads it again: a step or base image pushed is in the next workspaces
+// after.
+const knownFor = 10 * time.Minute
+
+// projectKnown is what a node read of a project's setup, as it keeps it in
+// its state directory (known.json) across restarts.
+type projectKnown struct {
+	At    time.Time      `json:"at"`
+	Steps []*pb.Step     `json:"-"`
+	Spec  baseimage.Spec `json:"spec"`
+	// StepsJSON is Steps as protobuf JSON.
+	StepsJSON []json.RawMessage `json:"steps"`
+}
+
+// knownFile is where a node keeps what it read of its projects' setups.
+func (e *Engine) knownFile() string { return filepath.Join(e.cfg.Dir, "known.json") }
+
+// saveKnown keeps what the node read of its projects' setups, for after a
+// restart.
+func (e *Engine) saveKnown(all map[string]projectKnown) {
+	for name, k := range all {
+		k.StepsJSON = nil
+		for _, s := range k.Steps {
+			b, err := protojson.Marshal(s)
+			if err != nil {
+				slog.Error("encode a known step", "project", name, "err", err)
+				return
+			}
+			k.StepsJSON = append(k.StepsJSON, b)
+		}
+		all[name] = k
+	}
+	b, err := json.Marshal(all)
+	if err == nil {
+		err = writeFileAtomic(e.knownFile(), b, 0o600)
+	}
+	if err != nil {
+		slog.Error("save what the node knows of its projects' setups", "err", err)
+	}
+}
+
+// loadKnown reads what the node read of its projects' setups before it
+// restarted.
+func (e *Engine) loadKnown() error {
+	b, err := os.ReadFile(e.knownFile())
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var all map[string]projectKnown
+	if err := json.Unmarshal(b, &all); err != nil {
+		return fmt.Errorf("read %s: %w", e.knownFile(), err)
+	}
+	for name, k := range all {
+		for _, raw := range k.StepsJSON {
+			s := &pb.Step{}
+			if err := protojson.Unmarshal(raw, s); err != nil {
+				return fmt.Errorf("read %s: project %s: %w", e.knownFile(), name, err)
+			}
+			k.Steps = append(k.Steps, s)
+		}
+		k.StepsJSON = nil
+		e.repoSteps.learn(name, k)
+	}
+	return nil
+}
+
+// refreshKnown reads p's setup again in the background, unless a read of it
+// is running already.
+func (e *Engine) refreshKnown(p *pb.HostedProject) {
+	done, ok := e.repoSteps.startRefresh(p.GetName())
+	if !ok {
+		return
+	}
+	p = clone(p)
+	e.mu.Lock()
+	started := e.startBgLocked(func(ctx context.Context) {
+		defer done()
+		if _, err := e.projectAt(ctx, p); err != nil && ctx.Err() == nil {
+			slog.Warn("could not read a project's setup again", "project", p.GetName(), "err", err)
+		}
+	})
+	e.mu.Unlock()
+	if !started {
+		done()
+	}
 }
 
 func (c *repoStepsCache) lock(dir string) *sync.Mutex {
@@ -96,66 +211,173 @@ func (c *repoStepsCache) lock(dir string) *sync.Mutex {
 	return l
 }
 
-// projectAt is p as a base of it is built now: the commit each repo's
-// branch is at, and p with every repo's steps at that commit after its own.
-func (e *Engine) projectAt(ctx context.Context, p *pb.HostedProject) (*pb.HostedProject, heads, error) {
+// projectSetup is a project as a base of it is built now (projectAt).
+type projectSetup struct {
+	// project is the project with, after its own steps, those its config
+	// repo keeps for it, then every repo's at its head.
+	project *pb.HostedProject
+	heads   heads
+	// spec is the base image its bases build from: the node's own, as the
+	// config repo says to change it.
+	spec baseimage.Spec
+	// configBase says the config repo changes the base image.
+	configBase bool
+}
+
+// projectAt reads p's setup as a base of it is built now: the commit each
+// repo's branch is at, the steps p's config repo keeps for it and its repos
+// carry there, and the base image the config repo says. The node knows it
+// from then (repoStepsCache.known).
+func (e *Engine) projectAt(ctx context.Context, p *pb.HostedProject) (projectSetup, error) {
 	h, err := e.remoteHeads(ctx, p)
 	if err != nil {
-		return nil, nil, err
+		return projectSetup{}, err
 	}
 	return e.projectAtHeads(ctx, p, h)
 }
 
-// projectAtHeads is p with the steps its repos carry at heads h.
-func (e *Engine) projectAtHeads(ctx context.Context, p *pb.HostedProject, h heads) (*pb.HostedProject, heads, error) {
-	out := clone(p)
-	stepped := false
-	for _, r := range p.GetRepos() {
-		steps, err := e.repoStepsAt(ctx, r, h[r.GetId()])
+// projectAtHeads is projectAt with its repos at heads h (those a build the
+// worker's restart left running was for: base_resume.go); its config repo
+// is read at its head now.
+func (e *Engine) projectAtHeads(ctx context.Context, p *pb.HostedProject, h heads) (projectSetup, error) {
+	out := projectSetup{project: clone(p), heads: h, spec: e.cfg.BaseSpec}
+	var known []*pb.Step
+	if cr := p.GetConfigRepo(); cr != nil {
+		head, err := e.remoteHead(ctx, cr)
 		if err != nil {
-			return nil, nil, err
+			if ae := api.FromConnect(err); ae != nil && ae.Code != api.CodeInternal {
+				ae.Suggestion = "check the cluster's config repo (hotbed config show: controller.configRepo) and that this node can reach it; retry once it can"
+				return projectSetup{}, ae
+			}
+			return projectSetup{}, err
 		}
-		stepped = stepped || len(steps) > 0
-		out.Steps = append(out.Steps, steps...)
+		cfg, err := e.configAt(ctx, cr, head, p.GetName())
+		if err != nil {
+			return projectSetup{}, err
+		}
+		if cfg.image != "" {
+			out.spec.Image = cfg.image
+		}
+		out.spec.Extra = cfg.provision
+		out.configBase = cfg.image != "" || cfg.provision != ""
+		known = append(known, cfg.steps...)
 	}
-	e.repoSteps.setStepped(p.GetName(), stepped)
-	return out, h, nil
+	for _, r := range p.GetRepos() {
+		steps, err := e.stepsAt(ctx, r, h[r.GetId()], repoStepsSource(r.GetId()))
+		if err != nil {
+			return projectSetup{}, err
+		}
+		known = append(known, steps...)
+	}
+	out.project.Steps = append(out.project.Steps, known...)
+	e.saveKnown(e.repoSteps.learn(p.GetName(), projectKnown{At: e.now(), Steps: known, Spec: out.spec}))
+	return out, nil
 }
 
-// repoStepsAt is the steps repo r carries at commit. Step files a base
-// cannot run (reposteps.Steps refuses them) are one step that fails, saying
-// why: a base fails at it as at any broken step, and workspaces get the
-// newest warm base meanwhile.
-func (e *Engine) repoStepsAt(ctx context.Context, r *pb.Repo, commit string) ([]*pb.Step, error) {
-	key := r.GetId() + "\x00" + r.GetUrl() + "\x00" + commit
+// stepsSource is where in a repo steps are and what they are made of.
+type stepsSource struct {
+	dir   string
+	owner string // the steps' names' prefix: <owner>/<name>
+	cd    string // what a step's script starts with, to run where it runs
+	steps func(files []reposteps.File) ([]*pb.Step, error)
+}
+
+func repoStepsSource(repo string) stepsSource {
+	return stepsSource{dir: reposteps.Dir, owner: repo, cd: "cd " + shell.Quote(repo) + "\n",
+		steps: func(files []reposteps.File) ([]*pb.Step, error) { return reposteps.Steps(repo, files) }}
+}
+
+func configStepsSource(project string) stepsSource {
+	return stepsSource{dir: reposteps.ConfigDir(project), owner: reposteps.ConfigRepo,
+		steps: func(files []reposteps.File) ([]*pb.Step, error) { return reposteps.ConfigSteps(project, files) }}
+}
+
+// configAt is what the cluster's config repo says at a commit, for a
+// project: its steps, and the base image every project's bases build from.
+type configAt struct {
+	steps     []*pb.Step
+	image     string // base/image: an OCI reference; empty for hotbed's own
+	provision string // base/provision.sh; empty for none
+}
+
+// configAt reads the cluster's config repo r at commit, for project.
+func (e *Engine) configAt(ctx context.Context, r *pb.Repo, commit, project string) (configAt, error) {
+	steps, err := e.stepsAt(ctx, r, commit, configStepsSource(project))
+	if err != nil {
+		return configAt{}, err
+	}
+	out := configAt{steps: steps}
+	err = e.withCacheAt(ctx, r, commit, func(g gitops.Git) error {
+		var err error
+		if out.image, err = blobAt(ctx, g, commit, "base/image"); err != nil {
+			return err
+		}
+		out.image = strings.TrimSpace(out.image)
+		if strings.ContainsAny(out.image, " \t\n") {
+			return api.Errorf(api.CodeInvalidArgs, "the config repo's base/image at %s is not one image reference: %q", short(commit), out.image).
+				WithSuggestion("write one OCI reference in it, pinned by digest")
+		}
+		out.provision, err = blobAt(ctx, g, commit, "base/provision.sh")
+		return err
+	})
+	return out, err
+}
+
+// blobAt is the file at path of commit, or "" when it has none.
+func blobAt(ctx context.Context, g gitops.Git, commit, path string) (string, error) {
+	entry, err := g.Raw(ctx, "ls-tree", commit, "--", path)
+	if err != nil || strings.TrimSpace(entry) == "" {
+		return "", err
+	}
+	return g.Raw(ctx, "cat-file", "blob", commit+":"+path)
+}
+
+// stepsAt is the steps r carries at commit, where src says. Step files a
+// base cannot run (src refuses them) are one step that fails, saying why: a
+// base fails at it as at any broken step, and workspaces get the newest warm
+// base meanwhile.
+func (e *Engine) stepsAt(ctx context.Context, r *pb.Repo, commit string, src stepsSource) ([]*pb.Step, error) {
+	key := src.owner + "\x00" + src.dir + "\x00" + r.GetUrl() + "\x00" + commit
 	if s, ok := e.repoSteps.get(key); ok {
 		return s, nil
 	}
+	var steps []*pb.Step
+	err := e.withCacheAt(ctx, r, commit, func(g gitops.Git) error {
+		files, err := reposteps.FromTreeDir(ctx, g, commit, src.dir)
+		if err == nil {
+			steps, err = src.steps(files)
+		}
+		if api.CodeOf(err) == api.CodeInvalidArgs {
+			bad := api.FromConnect(err)
+			why := fmt.Sprintf("%s at %s: %s (%s)", r.GetId(), short(commit), bad.Message, bad.Suggestion)
+			script := src.cd + "echo " + shell.Quote(why) + " >&2\nexit 1\n"
+			steps, err = []*pb.Step{{Name: src.owner + "/invalid-steps", Script: script, Hash: api.StepHash(script)}}, nil
+		}
+		if err != nil {
+			return fmt.Errorf("read %s's %s at %s: %w", r.GetId(), src.dir, short(commit), err)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	e.repoSteps.put(key, steps)
+	return steps, nil
+}
+
+// withCacheAt runs read in r's cache repo once it holds commit, holding the
+// cache's lock.
+func (e *Engine) withCacheAt(ctx context.Context, r *pb.Repo, commit string, read func(gitops.Git) error) error {
 	dir := e.stepsCacheDir(r.GetUrl())
 	l := e.repoSteps.lock(dir)
 	l.Lock()
 	defer l.Unlock()
 	g, err := e.stepsCacheAt(ctx, dir, r, commit)
 	if err != nil {
-		return nil, (&api.Error{Code: api.CodeRepoUnreachable, Message: fmt.Sprintf("cannot fetch %s at %s to read its %s: %v", r.GetId(), short(commit), reposteps.Dir, err), Retryable: true}).
-			WithSuggestion("check that this node can reach the repo (hotbed repo ls); retry once it can")
+		return (&api.Error{Code: api.CodeRepoUnreachable, Message: fmt.Sprintf("cannot fetch %s at %s to read its setup: %v", r.GetId(), short(commit), err), Retryable: true}).
+			WithSuggestion("check that this node can reach the repo (hotbed repo ls; the config repo: hotbed config show); retry once it can")
 	}
-	files, err := reposteps.FromTree(ctx, g, commit)
-	var steps []*pb.Step
-	if err == nil {
-		steps, err = reposteps.Steps(r.GetId(), files)
-	}
-	switch {
-	case api.CodeOf(err) == api.CodeInvalidArgs:
-		bad := api.FromConnect(err)
-		why := fmt.Sprintf("%s at %s: %s (%s)", r.GetId(), short(commit), bad.Message, bad.Suggestion)
-		script := "cd " + shell.Quote(r.GetId()) + "\necho " + shell.Quote(why) + " >&2\nexit 1\n"
-		steps = []*pb.Step{{Name: r.GetId() + "/invalid-steps", Script: script, Hash: api.StepHash(script)}}
-	case err != nil:
-		return nil, fmt.Errorf("read %s's %s at %s: %w", r.GetId(), reposteps.Dir, short(commit), err)
-	}
-	e.repoSteps.put(key, steps)
-	return steps, nil
+	return read(g)
 }
 
 // stepsCacheDir is the cache repo of the repo at url.

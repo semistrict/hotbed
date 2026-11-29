@@ -1194,11 +1194,27 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 	l := b.labels()
 	noCapture := w.rec.NoCapture
 	start := e.now()
-	baseSpec, prov := e.cfg.BaseSpec, e.baseProvisioner()
+	prov := e.baseProvisioner()
+	// What this node knows of p's setup, beyond what the controller sends
+	// (its config repo's and repos' steps, its base image), as it last read
+	// it; read again in the background once it is not fresh, so what was
+	// pushed since reaches the workspaces after.
+	known, fresh, everRead := e.repoSteps.known(p.Name, start)
+	if !fresh {
+		e.refreshKnown(p)
+	}
+	baseSpec := e.cfg.BaseSpec
+	if everRead {
+		baseSpec = known.Spec
+	}
 	baseKey := b.baseKeyFor(baseSpec)
+	// p with the steps it is known to have besides, which a base it forks
+	// must have run.
+	withKnown := clone(p)
+	withKnown.Steps = append(withKnown.Steps, known.Steps...)
 	held, heldFresh := b.heldBases().get(p.Name)
 	shared := sharedProjectBase(req.GetSharedBase(), b.tenantID())
-	projBase := pickAutoCaptureBase(held, shared, req.GetFresh(), heldFresh, p, baseKey)
+	projBase := pickAutoCaptureBase(held, shared, req.GetFresh(), heldFresh, withKnown, baseKey)
 
 	var (
 		fromRef        cladefs.CellRef
@@ -1213,10 +1229,9 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 		cell              *pb.CladefsCell
 		err               error
 	)
-	// Steps of its own, or its repos' (.hotbed/steps), which p, as the
-	// controller sends it, does not list: unless this node read its
-	// repos and found none, they may have some.
-	hasSteps := len(p.GetSteps()) > 0 || e.repoSteps.mayHaveSteps(p.GetName())
+	// Steps of its own, or its config repo's or repos', which p, as the
+	// controller sends it, does not list: never read, they may be there.
+	hasSteps := len(withKnown.GetSteps()) > 0 || !everRead
 	// Fast path: fork directly without polling git remotes or running
 	// freshen steps when a compatible stepped warm base exists, when
 	// --fresh explicitly asked for the bare OS image, or on a synced run
@@ -1275,14 +1290,16 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 		}
 	}
 	if !fastPath {
-		// at is p with the steps its repos carry at their heads.
-		at, heads, herr := e.prepareProject(forkCtx, w, p)
-		err = herr
+		// The base build reads p's setup now.
+		setup, perr := e.prepareProject(forkCtx, w, p)
+		err = perr
 		var baseRes ensureBaseResult
 		if err == nil {
+			baseSpec = setup.spec
+			baseKey = b.baseKeyFor(baseSpec)
 			e.awaitBase(w, true)
 			baseRes, err = b.ensureProjectBase(
-				forkCtx, at, heads, req.GetSharedBase(), baseSpec, prov, e.sandboxEnv(),
+				forkCtx, setup.project, setup.heads, req.GetSharedBase(), baseSpec, prov, e.sandboxEnv(),
 				func(id string) { e.setPreparingWorkspaceBase(req.Id, id) },
 				e.startManagedFreshen,
 				ensureBaseOpts{
@@ -1303,7 +1320,7 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 			baseStepHashes = maps.Clone(projBase.StepHashes)
 			baseSetupRevision = clonePtr(projBase.SetupRevision)
 			note = baseRes.Note
-			e.recordWarmCladefsBase(at, projBase, goruntime.GOARCH)
+			e.recordWarmCladefsBase(setup.project, projBase, goruntime.GOARCH)
 			cell, err = e.prepareCladefsCell(forkCtx, w, b, req.Id, projBase.Ref, req.GetFencingToken(), false)
 			if cladefs.IsGone(err) {
 				b.heldBases().forget(p.Name, projBase.Ref)
@@ -1348,9 +1365,9 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 	w.rec.SetupHash = baseSetupHash
 	w.rec.StepHashes = baseStepHashes
 	// Capture refuses a workspace with none of the steps its project is
-	// known to have; one whose repos this node has not read is captured
-	// as forked (from a base: fast path, or the base built for it).
-	w.baseRequiresSteps = len(p.GetSteps()) > 0 || e.repoSteps.knownStepped(p.GetName())
+	// known to have (as read now, if a base build just read it).
+	nowKnown, _, _ := e.repoSteps.known(p.Name, e.now())
+	w.baseRequiresSteps = len(p.GetSteps())+len(nowKnown.Steps) > 0
 	w.ws().SetupRevision = forkedSetupRevision(p, baseSetupRevision, baseStepHashes)
 	if projBase != nil {
 		for _, r := range w.ws().Repos {

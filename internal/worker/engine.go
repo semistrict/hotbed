@@ -237,7 +237,8 @@ type Engine struct {
 	home           string
 	gitAuth        gitAuthHelpers
 	containersConf string
-	// repoSteps is the steps each repo carries, by commit (repo_steps.go).
+	// repoSteps is the steps each repo carries, by commit, and what this
+	// node last read of each project's setup (repo_steps.go).
 	repoSteps repoStepsCache
 	// host runs commands on the host; guest, when the node has a
 	// WorkspaceRuntime, runs them in VMs (executorFor).
@@ -675,6 +676,10 @@ func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 		return nil, err
 	}
 	e.resources.Version = version.String()
+	if err := e.loadKnown(); err != nil {
+		// It is only what was read before: read it again.
+		slog.Warn("forgetting what the node knew of its projects' setups", "err", err)
+	}
 	if cfg.VM != nil {
 		if cfg.Runtime == nil {
 			e.cfg.Runtime = cfg.VM.Runtime()

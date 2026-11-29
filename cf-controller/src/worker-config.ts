@@ -312,6 +312,9 @@ export function mergeOrgControllerConfig(
 	if (patch.offlineGraceSeconds !== undefined) {
 		out.offlineGraceSeconds = patch.offlineGraceSeconds;
 	}
+	if (patch.configRepo !== undefined) {
+		out.configRepo = patch.configRepo;
+	}
 	return out;
 }
 

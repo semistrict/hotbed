@@ -151,6 +151,9 @@ describe("createWhenFree max queue wait", () => {
 				cladefs: {
 					hasSharedBase: () => false,
 				},
+				workerConfigs: {
+					get: () => null,
+				},
 			},
 		} as unknown as ControllerContext;
 

@@ -54,6 +54,9 @@ type Spec struct {
 	GID    int    // numeric GID inside the rootfs (matches host command user)
 	Home   string // user home directory inside the rootfs; defaults to /work/.hotbed/home
 	Script string // root provisioning script; defaults to DefaultProvisionScript()
+	// Extra is more root provisioning, run after Script (the cluster config
+	// repo's base/provision.sh). Normalized folds it into Script.
+	Extra string
 }
 
 // SudoersFile grants the build user passwordless sudo to root inside the
@@ -100,6 +103,11 @@ func (s Spec) Normalized() Spec {
 	}
 	if s.Script == "" {
 		s.Script = DefaultProvisionScript(s.User, s.UID, s.GID, s.Home)
+	}
+	if s.Extra != "" {
+		// In a subshell of its own, as it was written: set -euo pipefail.
+		s.Script += "\n# The cluster config repo's base/provision.sh.\n(\nset -euo pipefail\n" + s.Extra + "\n)\n"
+		s.Extra = ""
 	}
 	return s
 }

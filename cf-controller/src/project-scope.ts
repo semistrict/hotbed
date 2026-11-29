@@ -6,6 +6,7 @@ import { PROJECT_NAME_RE, type ControllerContext, type ScopedRequest } from "./c
 import { codeOf, ErrorCode, hotbedError } from "./errors.ts";
 import {
 	HostedProjectSchema,
+	RepoSchema,
 	type HostedProject,
 	type Project,
 	type Repo,
@@ -44,12 +45,26 @@ export function projectsWithCounts(ctrl: ControllerContext): Project[] {
 	return ps;
 }
 
-export function hostedOf(p: Project, repos: Repo[]): { hosted: HostedProject; missing: string[] } {
+/** The cluster's config repo (OrgControllerConfig.config_repo), as workers get it, if set. */
+export function configRepoOf(ctrl: ControllerContext): Repo | undefined {
+	const url = ctrl.store.workerConfigs.get("")?.controller?.configRepo;
+	return url ? create(RepoSchema, { id: CONFIG_REPO_ID, url }) : undefined;
+}
+
+/** The id a project's config repo has on workers: no repo's id can start with a dot. */
+export const CONFIG_REPO_ID = ".hotbed";
+
+export function hostedOf(
+	p: Project,
+	repos: Repo[],
+	configRepo?: Repo,
+): { hosted: HostedProject; missing: string[] } {
 	const h = create(HostedProjectSchema, {
 		name: p.name,
 		steps: p.steps,
 		scratchEpoch: p.scratchEpoch,
 		setupRevision: p.setupRevision,
+		configRepo,
 	});
 	const missing: string[] = [];
 	for (const remote of p.repos) {
@@ -61,7 +76,7 @@ export function hostedOf(p: Project, repos: Repo[]): { hosted: HostedProject; mi
 }
 
 export function hostedProject(ctrl: ControllerContext, p: Project): HostedProject {
-	const { hosted, missing } = hostedOf(p, ctrl.store.projects.listRepos());
+	const { hosted, missing } = hostedOf(p, ctrl.store.projects.listRepos(), configRepoOf(ctrl));
 	if (missing.length > 0) {
 		throw hotbedError(
 			ErrorCode.NotFound,
@@ -88,10 +103,11 @@ export function hostingFor(
 ): { projects: HostedProject[]; release: string[] } {
 	const projects = ctrl.store.projects.list();
 	const repos = ctrl.store.projects.listRepos();
+	const configRepo = configRepoOf(ctrl);
 	const out: HostedProject[] = [];
 	for (const p of projects) {
 		if (p.hosts.length > 0 && !p.hosts.includes(hostname)) continue;
-		const { hosted, missing } = hostedOf(p, repos);
+		const { hosted, missing } = hostedOf(p, repos, configRepo);
 		if (missing.length === 0 && hosted.repos.length > 0) out.push(hosted);
 	}
 	return { projects: out, release: ctrl.store.nodeState.toRelease(nodeId) };

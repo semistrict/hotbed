@@ -82,9 +82,16 @@ func (e *Engine) baseFor(ctx context.Context, p *pb.HostedProject) (b *pb.Base, 
 }
 
 func (e *Engine) baseForWithOpts(ctx context.Context, p *pb.HostedProject, allowBackground, background bool) (b *pb.Base, note string, deferBG bool, err error) {
-	p, h, err := e.projectAt(ctx, p)
+	setup, err := e.projectAt(ctx, p)
 	if err != nil {
 		return nil, "", false, err
+	}
+	p, h := setup.project, setup.heads
+	if setup.configBase {
+		// This node's base image (BaseImage) is its own, as built: a local
+		// chroot base cannot take the one the config repo says.
+		return nil, "", false, api.Errorf(api.CodeInvalidArgs, "project %s's bases build from the base image the cluster's config repo says, which this node's chroot workspaces cannot", p.Name).
+			WithSuggestion("run it on a node with vm workspaces, or empty the config repo's base/")
 	}
 	baseImgKey := e.baseImageKey()
 	want := recipe(p, h, baseImgKey)

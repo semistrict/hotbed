@@ -142,24 +142,24 @@ func (e *Engine) resumingBaseLocked(id string) bool {
 // before the worker restarted, so that it asks for the base a build the
 // restart left running makes, else the remotes' now, which it keeps for a
 // restart to come.
-func (e *Engine) prepareProject(ctx context.Context, w *workspace, p *pb.HostedProject) (*pb.HostedProject, heads, error) {
+func (e *Engine) prepareProject(ctx context.Context, w *workspace, p *pb.HostedProject) (projectSetup, error) {
 	e.mu.Lock()
 	kept := maps.Clone(w.rec.GetPrepareHeads())
 	e.mu.Unlock()
 	if kept != nil {
 		return e.projectAtHeads(ctx, p, kept)
 	}
-	at, h, err := e.projectAt(ctx, p)
+	setup, err := e.projectAt(ctx, p)
 	if err != nil {
-		return nil, nil, err
+		return projectSetup{}, err
 	}
 	e.mu.Lock()
 	if w.rec.Prepare != nil && w.ws().State == preparing && !w.releasing {
-		w.rec.PrepareHeads = maps.Clone(h)
+		w.rec.PrepareHeads = maps.Clone(setup.heads)
 		e.saveWorkspace(w, change{what: "preparing", detail: "resolved its repos' heads"})
 	}
 	e.mu.Unlock()
-	return at, h, nil
+	return setup, nil
 }
 
 // awaitBase says w waits (or no longer waits) for its project's base,

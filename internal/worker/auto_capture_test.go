@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -681,4 +682,111 @@ func TestReleaseCancelsSlowCladefsPrepareAndDoesNotPoisonHeldBase(t *testing.T) 
 	if held, _ := vmb.heldBases().get("demo"); held != nil {
 		t.Fatalf("failed/canceled prepare poisoned heldBases with %+v", held)
 	}
+}
+
+// A workspace's fast path goes by what the node knows of its project beyond
+// what the controller sends (repo_steps.go known): a shared base lacking a
+// step the project's config repo or repos are known to carry, or built from
+// another base image than the one the config repo is known to say, is not
+// forked; the workspace's base build reads the project again instead (here
+// it cannot: its repo has no URL, which the failure says).
+func TestFastPathGoesByWhatTheNodeKnowsOfTheProject(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		known func(e *Engine) projectKnown
+	}{
+		{"a known step the base lacks", func(e *Engine) projectKnown {
+			return projectKnown{At: e.now(), Spec: e.cfg.BaseSpec, Steps: []*pb.Step{{Name: ".hotbed/10-deps", Hash: "h-deps"}}}
+		}},
+		{"another known base image", func(e *Engine) projectKnown {
+			spec := e.cfg.BaseSpec
+			spec.Extra = "apt-get install -y -qq ripgrep"
+			return projectKnown{At: e.now(), Spec: spec}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			api := newStrictVMCladefsClient()
+			fl := newFakeVMLauncher()
+			vmb, _ := newTestVMBackend(t, api, fl)
+			dir := t.TempDir()
+			eng, err := NewEngine(ctx, EngineConfig{
+				Dir: dir, NodeID: "node-1", Host: "node-1",
+				Store: &fake.Store{Root: filepath.Join(dir, "volumes")}, Units: &fake.Units{}, System: fake.NewSystem(),
+				VM: vmb, Runtime: vmb.Runtime(),
+			})
+			if err != nil {
+				t.Fatalf("NewEngine: %v", err)
+			}
+			t.Cleanup(func() { eng.Close() })
+			go eng.Run(ctx)
+			eng.repoSteps.learn("hotbed", tc.known(eng))
+
+			shared := &pb.SharedBase{
+				Cell:         &pb.CladefsCell{Tenant: vmb.tenantID(), Cell: 100, Version: 5, BaseId: "hotbed-vm-seed", Project: "hotbed", Runtime: "vm"},
+				BaseKey:      vmb.baseKeyFor(eng.cfg.BaseSpec),
+				ScratchEpoch: 1,
+				Repos:        map[string]string{"hotbed": "1111111111111111111111111111111111111111"},
+				StepHashes:   map[string]string{"go": "h-go"},
+				CapturedAt:   1000,
+			}
+			// A step of the project's own, which the shared base ran: the
+			// project has steps, so its workspaces never start bare.
+			if _, err := eng.CreateWorkspace(ctx, &pb.CreateWorkspaceRequest{
+				Id: "fastws01", SessionId: "s", Agent: "a", Repo: "hotbed", SyncDir: "/local/hotbed", Runtime: "vm",
+				Project:    &pb.HostedProject{Name: "hotbed", ScratchEpoch: 1, Repos: []*pb.Repo{{Id: "hotbed"}}, Steps: []*pb.Step{{Name: "go", Hash: "h-go"}}},
+				SharedBase: shared,
+			}); err != nil {
+				t.Fatalf("CreateWorkspace: %v", err)
+			}
+			var got *pb.Workspace
+			eventuallyTrue(t, "workspace to fail", func() bool {
+				got, err = eng.Workspace("fastws01")
+				return err == nil && got.State == pb.WorkspaceState_WORKSPACE_STATE_FAILED
+			})
+			if got.BaseId == "hotbed-vm-seed" || !strings.Contains(got.Reason, "repo URL must not be empty") {
+				t.Fatalf("workspace = base %q, reason %q; want no fork of the shared base, and its base build reading the project", got.BaseId, got.Reason)
+			}
+		})
+	}
+}
+
+// What the node knows, the shared base agrees with: it is forked, reading
+// no remote.
+func TestFastPathForksABaseThatHasWhatTheNodeKnows(t *testing.T) {
+	ctx := t.Context()
+	api := newStrictVMCladefsClient()
+	fl := newFakeVMLauncher()
+	vmb, _ := newTestVMBackend(t, api, fl)
+	dir := t.TempDir()
+	eng, err := NewEngine(ctx, EngineConfig{
+		Dir: dir, NodeID: "node-1", Host: "node-1",
+		Store: &fake.Store{Root: filepath.Join(dir, "volumes")}, Units: &fake.Units{}, System: fake.NewSystem(),
+		VM: vmb, Runtime: vmb.Runtime(),
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	t.Cleanup(func() { eng.Close() })
+	go eng.Run(ctx)
+	eng.repoSteps.learn("hotbed", projectKnown{At: eng.now(), Spec: eng.cfg.BaseSpec, Steps: []*pb.Step{{Name: ".hotbed/10-deps", Hash: "h-deps"}}})
+	shared := &pb.SharedBase{
+		Cell:         &pb.CladefsCell{Tenant: vmb.tenantID(), Cell: 100, Version: 5, BaseId: "hotbed-vm-seed", Project: "hotbed", Runtime: "vm"},
+		BaseKey:      vmb.baseKeyFor(eng.cfg.BaseSpec),
+		ScratchEpoch: 1,
+		Repos:        map[string]string{"hotbed": "1111111111111111111111111111111111111111"},
+		StepHashes:   map[string]string{"go": "h-go", ".hotbed/10-deps": "h-deps"},
+		CapturedAt:   1000,
+	}
+	if _, err := eng.CreateWorkspace(ctx, &pb.CreateWorkspaceRequest{
+		Id: "fastws02", SessionId: "s", Agent: "a", Repo: "hotbed", SyncDir: "/local/hotbed", Runtime: "vm",
+		Project:    &pb.HostedProject{Name: "hotbed", ScratchEpoch: 1, Repos: []*pb.Repo{{Id: "hotbed"}}, Steps: []*pb.Step{{Name: "go", Hash: "h-go"}}},
+		SharedBase: shared,
+	}); err != nil {
+		t.Fatalf("CreateWorkspace: %v", err)
+	}
+	eventuallyTrue(t, "workspace forked from the shared base", func() bool {
+		got, err := eng.Workspace("fastws02")
+		return err == nil && got.State == pb.WorkspaceState_WORKSPACE_STATE_IDLE && got.BaseId == "hotbed-vm-seed"
+	})
 }

@@ -305,3 +305,37 @@ func TestStepsOnlySyncRunsStepsThatDidNotFinish(t *testing.T) {
 		t.Fatalf("a step of no repo's: %v, want INVALID_ARGS", err)
 	}
 }
+
+// The cluster's config repo keeps steps of a project whose repos cannot
+// hold them (projects/<project>/steps): a base runs them after the
+// project's own and before the repos', in /work, named .hotbed/<name>.
+func TestBaseRunsTheStepsTheConfigRepoKeepsForItsProject(t *testing.T) {
+	eng := engine(t, t.TempDir())
+	url := origin(t)
+	commitFiles(t, url, map[string]string{".hotbed/steps/10-a.sh": repoLogStep("a")})
+	config := origin(t)
+	commitFiles(t, config, map[string]string{
+		"projects/app/steps/10-central.sh": "echo central >> app/steps.log\n",
+		"projects/other/steps/10-nope.sh":  "echo nope >> app/steps.log\n",
+	})
+	p := setupProject(t, url, 1, logStep("p"))
+	p.ConfigRepo = &pb.Repo{Id: reposteps.ConfigRepo, Url: config}
+	if _, err := eng.CreateWorkspace(t.Context(), &pb.CreateWorkspaceRequest{Id: "ws1", Repo: "app", SessionId: "s1", Agent: "a", Project: p}); err != nil {
+		t.Fatal(err)
+	}
+	waitIdle(t, eng, "ws1")
+	if got := stepsLog(t, eng, "ws1"); got != "p\ncentral\na\n" {
+		t.Fatalf("steps.log = %q, want the project's, the config repo's for app, then the repo's", got)
+	}
+	if got := appliedNames(newestBase(t, eng, "app")); got != "p .hotbed/10-central app/10-a" {
+		t.Fatalf("base steps = %q", got)
+	}
+
+	// A base image in the config repo is for vm workspaces: a chroot node
+	// says so rather than build without it.
+	commitFiles(t, config, map[string]string{"base/image": "debian:trixie-slim\n"})
+	_, err := eng.CreateWorkspace(t.Context(), &pb.CreateWorkspaceRequest{Id: "ws2", Repo: "app", SessionId: "s2", Agent: "a", Project: p})
+	if api.CodeOf(err) != api.CodeInvalidArgs || !strings.Contains(api.FromConnect(err).Message, "chroot workspaces cannot") {
+		t.Fatalf("a chroot base with a config repo base image: %v, want INVALID_ARGS", err)
+	}
+}
