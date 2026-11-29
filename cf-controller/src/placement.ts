@@ -16,11 +16,9 @@ import {
 	type Node,
 	type Placement,
 	type PlacementDecision,
-	type Resources,
 	type Workspace,
 } from "./gen/hotbed/v1/hotbed_pb.ts";
 import { ErrorCode, HotbedError, hotbedError } from "./errors.ts";
-import { parseBuildNumber } from "./version.ts";
 
 const MOVE_COST = 0.3;
 const COLD_COST = 0.5;
@@ -94,7 +92,6 @@ export interface Candidate {
 	warm: boolean;
 	broken: boolean;
 	tunnelConnected: boolean;
-	upgrading: number;
 	cpus: number;
 	cpuBusy: number;
 	running?: number;
@@ -295,9 +292,6 @@ export function candidateUnfit(c: Candidate, p: Placement | undefined, hosts: st
 	if (!c.view.online || !c.view.hb) {
 		return `${c.host} is offline`;
 	}
-	if (c.upgrading !== 0) {
-		return `${c.host} is on build ${c.upgrading}, not yet the controller's`;
-	}
 	if (hosts.length > 0 && !hosts.includes(c.host)) {
 		return `${c.host} keeps no bases of the project`;
 	}
@@ -364,7 +358,6 @@ export function cpuCount(list: string): number {
 function fitsOnline(c: Candidate, p: Placement | undefined, hosts: string[]): boolean {
 	const synth: Candidate = {
 		...c,
-		upgrading: 0,
 		view: {
 			...c.view,
 			online: true,
@@ -378,15 +371,11 @@ export function buildCandidates(
 	nvs: NodeView[],
 	project: string,
 	mine: Map<string, string>,
-	follows: (res: Resources | undefined) => number,
 	sharedWarm?: (arch: string, runtimes: string[], os: string) => boolean,
 ): Candidate[] {
 	const out: Candidate[] = [];
 	for (const nv of nvs) {
 		const res = nv.hb?.resources;
-		const want = follows(res);
-		const on = parseBuildNumber(res?.version ?? "");
-		const upgrading = want !== 0 && on < want ? on || -1 : 0;
 
 		let warm = false;
 		let newest: Base | undefined;
@@ -455,7 +444,6 @@ export function buildCandidates(
 			warm,
 			broken,
 			tunnelConnected: nv.tunnelConnected !== false,
-			upgrading,
 			cpus,
 			cpuBusy,
 			running,
@@ -485,32 +473,6 @@ export function rankCandidates(
 	});
 }
 
-function upgradingHosts(scope: Candidate[], p: Placement | undefined, hosts: string[]): string[] {
-	return scope
-		.filter((c) => c.view.online && c.upgrading !== 0 && fitsOnline(c, p, hosts))
-		.map((c) => c.host);
-}
-
-export function upgradingFor(
-	cs: Candidate[],
-	p: Placement | undefined,
-	hosts: string[],
-	syncs: boolean,
-): string[] {
-	let scope = cs;
-	if (p?.node) {
-		scope = cs.filter((c) => c.host === p.node);
-	}
-	const held = scope.filter((c) => c.mine !== "");
-	if (!syncs && held.length > 0) {
-		const away = held.filter(
-			(c) => (!c.view.online || c.upgrading !== 0) && fitsOnline(c, p, hosts),
-		);
-		if (away.length > 0) scope = away;
-	}
-	return upgradingHosts(scope, p, hosts);
-}
-
 function refusal(
 	scope: Candidate[],
 	p: Placement | undefined,
@@ -531,15 +493,9 @@ function refusal(
 		suggestion =
 			"run it from a checkout of the repo, which it then syncs wherever it goes, or hotbed workspace release the workspace to start over elsewhere";
 	}
-	if (
-		scope.length === 0 ||
-		scope.some((c) => (!c.view.online || c.upgrading !== 0) && fitsOnline(c, p, hosts))
-	) {
+	if (scope.length === 0 || scope.some((c) => !c.view.online && fitsOnline(c, p, hosts))) {
 		code = ErrorCode.WorkerUnreachable;
 		retryable = true;
-	}
-	if (!stuck && upgradingHosts(scope, p, hosts).length > 0) {
-		suggestion = "retry once the node finishes upgrading";
 	}
 	return hotbedError(code, message, { suggestion, retryable });
 }
@@ -640,9 +596,7 @@ export function chooseCandidate(
 				archPref,
 			);
 		}
-		const away = held.filter(
-			(c) => (!c.view.online || c.upgrading !== 0) && fitsOnline(c, p, hosts),
-		);
+		const away = held.filter((c) => !c.view.online && fitsOnline(c, p, hosts));
 		if (away.length > 0) {
 			return { why: "", err: refusal(away, p, hosts, true) };
 		}

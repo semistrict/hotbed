@@ -83,7 +83,6 @@ import {
 	buildCandidates,
 	buildPlacementDecision,
 	chooseCandidate,
-	upgradingFor,
 	type Candidate,
 	type NodeView,
 } from "../placement.ts";
@@ -148,7 +147,6 @@ const WORKER_PROBE_TIMEOUT_MS = 5_000;
 const DAEMON_LOG_WORKER_TIMEOUT_MS = 5_000;
 const DEFAULT_DAEMON_LOG_LIMIT = 200;
 const MAX_DAEMON_LOG_LIMIT = 1000;
-const UPGRADE_WAIT_MS = 40_000;
 const CAPACITY_WAIT_MS = 35_000;
 const MAX_QUEUE_WAIT_MS = 15 * 60_000;
 const MAX_QUEUE_WAIT_ERROR = "cancelled: nothing can queue for more than 15m";
@@ -418,28 +416,6 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 			cmd.reason = `base ${b.id} freshen is no longer tracked by its worker`;
 		}
 		return cmd;
-	}
-
-	async function waitUpgrade(
-		hosts: string[],
-		deadlineMs: number,
-		signal?: AbortSignal,
-	): Promise<boolean> {
-		while (!signal?.aborted) {
-			const waiters = hosts.map((h) => ctrl.nodeChanges.wait(h));
-			try {
-				const rows = ctrl.store.fleet.list();
-				if (rows.some((n) => hosts.includes(n.node.hostname) && ctrl.nodeServes(n))) {
-					return true;
-				}
-				const rem = deadlineMs - Date.now();
-				if (rem <= 0) return false;
-				await waitAtMost(Promise.race(waiters.map((w) => w.promise)), rem, signal);
-			} finally {
-				for (const w of waiters) w.cancel();
-			}
-		}
-		return false;
 	}
 
 	async function getWorkspaceInternal(id: string): Promise<Workspace> {
@@ -912,7 +888,6 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 		// other node can take the run, it waits for theirs, as for full nodes.
 		const roomless = new Map<string, string>();
 		let lastErr: unknown = null;
-		let upgradeDeadline = 0;
 		let capacityWaitStartedAt = 0;
 		let capacityDeadline = 0;
 		let effectiveQueueDeadline = queueDeadlineMs ?? 0;
@@ -968,16 +943,6 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 				continue;
 			}
 			if (claimed.err) {
-				if (claimed.upgrading.length > 0) {
-					if (upgradeDeadline === 0) {
-						upgradeDeadline =
-							Date.now() + Math.min(UPGRADE_WAIT_MS, ctrl.placementWaitCapMs || UPGRADE_WAIT_MS);
-					}
-					if (Date.now() < upgradeDeadline) {
-						const ready = await waitUpgrade(claimed.upgrading, upgradeDeadline, signal);
-						if (ready) continue;
-					}
-				}
 				if (lastErr) throw lastErr;
 				throw claimed.err;
 			}
@@ -1060,7 +1025,6 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 		decision?: PlacementDecision;
 		allBusy?: boolean;
 		busyHosts?: string[];
-		upgrading: string[];
 		err?: unknown;
 	}> {
 		const probed = new Set<string>();
@@ -1106,22 +1070,16 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 				}
 				const filtered = nvs.filter((nv) => !skip.has(nv.node.id));
 				const reqRuntimeForWarm = req.placement?.runtime ?? "";
-				const cs = buildCandidates(
-					filtered,
-					p.name,
-					mine,
-					(res) => ctrl.follows(res),
-					(arch, runtimes) => {
-						const targetRuntimes = reqRuntimeForWarm
-							? runtimes.includes(reqRuntimeForWarm)
-								? [reqRuntimeForWarm]
-								: []
-							: runtimes;
-						return targetRuntimes.some((rt) =>
-							ctrl.store.cladefs.hasSharedBase(p.name, arch, ctrl.cladefsTenantId, rt),
-						);
-					},
-				);
+				const cs = buildCandidates(filtered, p.name, mine, (arch, runtimes) => {
+					const targetRuntimes = reqRuntimeForWarm
+						? runtimes.includes(reqRuntimeForWarm)
+							? [reqRuntimeForWarm]
+							: []
+						: runtimes;
+					return targetRuntimes.some((rt) =>
+						ctrl.store.cladefs.hasSharedBase(p.name, arch, ctrl.cladefsTenantId, rt),
+					);
+				});
 				const { chosen, runnerUp, raceImmediate, allBusy, busyHosts, why, err } = chooseCandidate(
 					cs,
 					req.placement,
@@ -1130,7 +1088,7 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 					{ waitForCapacity: req.waitForCapacity },
 				);
 				if (allBusy) {
-					return { kind: "done" as const, allBusy: true, busyHosts, upgrading: [] };
+					return { kind: "done" as const, allBusy: true, busyHosts };
 				}
 				const waitSuffix = formatWaitSuffix(waitStartMs);
 				const d = buildPlacementDecision(
@@ -1152,11 +1110,10 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 					ctrl.store.fleet.addPlacement(d, ctrl.now());
 				}
 				if (err || !chosen) {
-					const up = upgradingFor(cs, req.placement, p.hosts, req.syncDir !== "");
-					return { kind: "done" as const, decision: d, upgrading: up, err };
+					return { kind: "done" as const, decision: d, err };
 				}
 				if (chosen.mine) {
-					return { kind: "done" as const, node: chosen, decision: d, upgrading: [] };
+					return { kind: "done" as const, node: chosen, decision: d };
 				}
 				const fwd = allocateWorkspaceLocked(sess, p.name, hosted, chosen, req, syncHost);
 				let runnerUpFwd: CreateWorkspaceRequest | undefined;
@@ -1170,7 +1127,6 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 					runnerUp,
 					runnerUpFwd,
 					decision: d,
-					upgrading: [],
 				};
 			});
 

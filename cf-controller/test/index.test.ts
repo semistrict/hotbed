@@ -1473,7 +1473,8 @@ describe("BuildDistributor pinned controller version and placement semantics", (
 		expect(unbaked.needsImmediateRefresh(Date.now())).toBe(true);
 		expect(unbaked.needsBackgroundRefresh()).toBe(true);
 
-		// Placement requires worker build >= controller build (accepts equal and newer, rejects older).
+		// Placement takes a node whatever its build: one behind the controller's
+		// upgrades only once idle, and new work must not wait on that (issue 58).
 		const makeView = (id: string, hostname: string, version: string, runtimes = ["vm"]) => ({
 			node: {
 				id,
@@ -1504,11 +1505,7 @@ describe("BuildDistributor pinned controller version and placement semantics", (
 			],
 			"app",
 			new Map(),
-			() => 172,
 		);
-		expect(cs.find((c) => c.host === "old-worker")!.upgrading).toBe(171);
-		expect(cs.find((c) => c.host === "same-worker")!.upgrading).toBe(0);
-		expect(cs.find((c) => c.host === "newer-worker")!.upgrading).toBe(0);
 
 		const pickNewer = chooseCandidate(
 			[cs.find((c) => c.host === "newer-worker")!],
@@ -1534,8 +1531,8 @@ describe("BuildDistributor pinned controller version and placement semantics", (
 			[],
 			true,
 		);
-		expect(pickOld.err).toBeDefined();
-		expect(pickOld.err?.message).toContain("build 171");
+		expect(pickOld.err).toBeUndefined();
+		expect(pickOld.chosen?.host).toBe("old-worker");
 
 		// Placement steers new work away from a node with parked commands even
 		// when it is not currently holding and has low CPU busy.
@@ -1549,7 +1546,6 @@ describe("BuildDistributor pinned controller version and placement semantics", (
 			[busyParked, cleanNode],
 			"app",
 			new Map([["n-parked", "ws-existing"]]),
-			() => 172,
 		);
 		const pickedClean = chooseCandidate(csParked, undefined, [], true);
 		expect(pickedClean.err).toBeUndefined();

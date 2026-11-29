@@ -21,7 +21,6 @@ import {
 	candidateUnfit,
 	chooseCandidate,
 	cpuCount,
-	upgradingFor,
 } from "../src/placement.ts";
 
 // A vm-runtime node with 8 CPUs and 16 GiB of RAM, online and up to date.
@@ -39,7 +38,6 @@ function vmNode(overrides: Partial<Candidate> = {}): Candidate {
 		warm: true,
 		broken: false,
 		tunnelConnected: true,
-		upgrading: 0,
 		cpus: 8,
 		cpuBusy: 0,
 		queued: 0,
@@ -151,13 +149,6 @@ describe("candidateUnfit", () => {
 		expect(wrongArch.err?.code).toBe("INVALID_ARGS");
 		expect(wrongArch.err?.message).toContain("ubu1 is amd64, not arm64 (--arch)");
 		expect(wrongArch.err?.suggestion).toContain("drop --node");
-
-		// upgradingFor scopes to the pinned node rather than returning unrelated upgrading hosts.
-		const upA = vmNode({ host: "ubu1", upgrading: 100 });
-		const upB = vmNode({ host: "asahimbp", upgrading: 100 });
-		expect(upgradingFor([upA, upB], create(PlacementSchema, { node: "ubu1" }), [], true)).toEqual([
-			"ubu1",
-		]);
 	});
 });
 
@@ -294,7 +285,6 @@ describe("late-binding capacity and 2-host racing", () => {
 			],
 			"cladefs",
 			new Map(),
-			() => 0,
 			(_arch, _runtimes, os) => {
 				seenOS.push(os);
 				return os !== "darwin";
@@ -441,7 +431,6 @@ describe("late-binding capacity and 2-host racing", () => {
 			],
 			"cladefs",
 			new Map([["n-mbp", "ws-busy"]]),
-			() => 0,
 		);
 		expect(cs[0].mineBusy).toBe(true);
 		expect(candidateHasCapacity(cs[0])).toBe(false);
@@ -666,7 +655,6 @@ describe("disk", () => {
 			[view(15n * GiB), view(undefined)],
 			"cladefs",
 			new Map(),
-			() => 0,
 		);
 		expect(measured.diskRoom).toBe(15n * GiB);
 		expect(unmeasured.diskRoom).toBeUndefined();

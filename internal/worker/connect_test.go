@@ -569,10 +569,10 @@ func (c *buildHeartbeatCluster) Heartbeat(_ context.Context, _ *pb.HeartbeatRequ
 }
 
 // A busy worker defers installing a newer controller build and returning
-// update.ErrRestart until active commands (running, queued, parked),
-// interactive shells, and building bases finish, up to Follow.MaxDefer; paused
-// commands and long-lived server commands (Kind == "server") do not block
-// upgrades indefinitely (board 7989).
+// update.ErrRestart until it is idle: no command queued, starting, running or
+// parked, no interactive shell, base build, background freshen or workspace
+// fork. Paused commands and long-lived server commands (Kind == "server") do
+// not hold upgrades (board 7989, issue 58).
 func TestHeartbeatDefersUpgradeDuringActiveWork(t *testing.T) {
 	payloadFor := func(text string) ([]byte, string) {
 		b := updatetest.Binary(text)
@@ -678,7 +678,7 @@ func TestHeartbeatDefersUpgradeDuringActiveWork(t *testing.T) {
 		}
 	})
 
-	t.Run("queued, parked, and building base defer upgrade", func(t *testing.T) {
+	t.Run("queued, parked, and host base freshen defer upgrade", func(t *testing.T) {
 		for _, tc := range []struct {
 			name  string
 			setup func(*Engine)
@@ -689,8 +689,9 @@ func TestHeartbeatDefersUpgradeDuringActiveWork(t *testing.T) {
 			{"parked command", func(e *Engine) {
 				e.commands["c-p"] = &command{rec: &pb.CommandRecord{Command: &pb.Command{Id: "c-p", State: parked, Limits: &pb.CommandLimits{}}}}
 			}},
-			{"building base", func(e *Engine) {
+			{"host base's freshen", func(e *Engine) {
 				e.bases["b-1"] = &pb.Base{Id: "b-1", Project: "app", State: building}
+				e.commands["f-1"] = &command{rec: &pb.CommandRecord{Command: &pb.Command{Id: "f-1", State: running, Kind: "freshen", Limits: &pb.CommandLimits{}}}}
 			}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -740,29 +741,18 @@ func TestHeartbeatDefersUpgradeDuringActiveWork(t *testing.T) {
 		}
 	})
 
-	t.Run("interactive shell defers upgrade until it closes or MaxDefer elapses", func(t *testing.T) {
-		newFakeShell := func(id string) *activeShell {
-			done := make(chan struct{})
-			var once sync.Once
-			return &activeShell{
-				id:     id,
-				cancel: func() { once.Do(func() { close(done) }) },
-				done:   done,
-			}
-		}
-
-		// Case 1: closing the shell allows upgrade before MaxDefer.
+	t.Run("interactive shell defers upgrade until it closes", func(t *testing.T) {
 		eng, follow, exe, cl := newEngine(t)
-		now := time.Unix(1795320000, 0)
-		follow.Now = func() time.Time { return now }
-		follow.MaxDefer = 10 * time.Minute
-
+		done := make(chan struct{})
+		var once sync.Once
 		eng.mu.Lock()
-		eng.shells["sh-1"] = newFakeShell("sh-1")
+		eng.shells["sh-1"] = &activeShell{id: "sh-1", cancel: func() { once.Do(func() { close(done) }) }, done: done}
 		eng.mu.Unlock()
 
-		if err := HeartbeatOnce(t.Context(), eng, cl, "cl", follow); err != nil {
-			t.Fatalf("HeartbeatOnce with active shell = %v, want nil", err)
+		for range 3 {
+			if err := HeartbeatOnce(t.Context(), eng, cl, "cl", follow); err != nil {
+				t.Fatalf("HeartbeatOnce with active shell = %v, want nil", err)
+			}
 		}
 		if got := readExe(t, exe); got != "old build 8" {
 			t.Fatalf("exe overwritten while interactive shell active: %q", got)
@@ -770,161 +760,128 @@ func TestHeartbeatDefersUpgradeDuringActiveWork(t *testing.T) {
 		if got := follow.deferred(); got != 9 {
 			t.Fatalf("follow.deferred() = %d, want 9", got)
 		}
-
-		// Still below MaxDefer: stays deferred.
-		now = now.Add(9 * time.Minute)
-		if err := HeartbeatOnce(t.Context(), eng, cl, "cl", follow); err != nil {
-			t.Fatalf("HeartbeatOnce before MaxDefer with active shell = %v, want nil", err)
-		}
-		if got := readExe(t, exe); got != "old build 8" {
-			t.Fatalf("exe overwritten before MaxDefer: %q", got)
-		}
-
-		// Closing the shell allows the next heartbeat to upgrade immediately.
 		eng.mu.Lock()
 		delete(eng.shells, "sh-1")
 		eng.mu.Unlock()
-
-		err := HeartbeatOnce(t.Context(), eng, cl, "cl", follow)
-		if !errors.Is(err, update.ErrRestart) {
+		if err := HeartbeatOnce(t.Context(), eng, cl, "cl", follow); !errors.Is(err, update.ErrRestart) {
 			t.Fatalf("HeartbeatOnce after shell closed = %v, want update.ErrRestart", err)
 		}
 		if got := readExe(t, exe); got != string(payload9) {
 			t.Fatalf("exe after shell close = %q, want %q", got, string(payload9))
 		}
+	})
 
-		// Case 2: shell stays open past MaxDefer -> cap forces upgrade anyway.
-		eng2, follow2, exe2, cl2 := newEngine(t)
-		now2 := time.Unix(1795320000, 0)
-		follow2.Now = func() time.Time { return now2 }
-		follow2.MaxDefer = 10 * time.Minute
-		eng2.mu.Lock()
-		eng2.shells["sh-2"] = newFakeShell("sh-2")
-		eng2.mu.Unlock()
+	// No work in flight is cut short by a restart, however long it runs:
+	// restarts once went ahead a minute in, cutting short a cold freshen
+	// every time main shipped a build (issue 58). Nor does the waiting
+	// restart hold new work back.
+	for _, tc := range []struct {
+		name  string
+		setup func(*Engine)
+		end   func(*Engine)
+	}{
+		{"running command", func(e *Engine) {
+			e.commands["c-1"] = &command{rec: &pb.CommandRecord{Command: &pb.Command{Id: "c-1", State: running, Limits: &pb.CommandLimits{}}}}
+		}, func(e *Engine) { e.commands["c-1"].rec.Command.State = succeeded }},
+		{"VM base build", func(e *Engine) {
+			e.bases["vm-1"] = &pb.Base{Id: "vm-1", Project: "app", State: building, CladefsCell: &pb.CladefsCell{BaseId: "vm-1"}}
+		}, func(e *Engine) { e.bases["vm-1"].State = warm }},
+		{"base finalize", func(e *Engine) {
+			e.bases["b-1"] = &pb.Base{Id: "b-1", Project: "app", State: warm}
+			e.finalizingBases["b-1"] = true
+		}, func(e *Engine) { delete(e.finalizingBases, "b-1") }},
+		{"background freshen", func(e *Engine) {
+			e.bgFreshenCancels["app"] = &bgFreshenHandle{cancel: func() {}}
+		}, func(e *Engine) { delete(e.bgFreshenCancels, "app") }},
+		{"workspace fork", func(e *Engine) {
+			e.workspaces["w-1"] = &workspace{rec: &pb.WorkspaceRecord{Workspace: &pb.Workspace{Id: "w-1", State: preparing}}, forking: true}
+		}, func(e *Engine) { e.workspaces["w-1"].forking = false }},
+		{"command start", func(e *Engine) {
+			e.commands["c-1"] = &command{rec: &pb.CommandRecord{Command: &pb.Command{Id: "c-1", State: queued, Limits: &pb.CommandLimits{}}}, admitting: true}
+		}, func(e *Engine) { delete(e.commands, "c-1") }},
+	} {
+		t.Run(tc.name+" holds the upgrade until it ends", func(t *testing.T) {
+			eng, follow, exe, cl := newEngine(t)
+			eng.mu.Lock()
+			tc.setup(eng)
+			eng.mu.Unlock()
+			for range 5 {
+				if err := HeartbeatOnce(t.Context(), eng, cl, "cl", follow); err != nil {
+					t.Fatalf("HeartbeatOnce during %s = %v, want nil", tc.name, err)
+				}
+			}
+			if follow.restartReady(eng) {
+				t.Fatalf("restartReady during %s = true, want false", tc.name)
+			}
+			if got := readExe(t, exe); got != "old build 8" {
+				t.Fatalf("exe overwritten during %s: %q", tc.name, got)
+			}
+			if adm := eng.Heartbeat("cl").GetAdmission(); adm.GetHolding() {
+				t.Fatalf("admission while an upgrade waits = %+v, want new work taken as ever", adm)
+			}
+			eng.mu.Lock()
+			tc.end(eng)
+			eng.mu.Unlock()
+			if !follow.restartReady(eng) {
+				t.Fatalf("restartReady after %s ended = false, want true", tc.name)
+			}
+			if err := HeartbeatOnce(t.Context(), eng, cl, "cl", follow); !errors.Is(err, update.ErrRestart) {
+				t.Fatalf("HeartbeatOnce after %s ended = %v, want update.ErrRestart", tc.name, err)
+			}
+			if got := readExe(t, exe); got != string(payload9) {
+				t.Fatalf("exe after %s ended = %q, want build 9", tc.name, got)
+			}
+		})
+	}
 
-		if err := HeartbeatOnce(t.Context(), eng2, cl2, "cl", follow2); err != nil {
-			t.Fatalf("HeartbeatOnce with active shell at t=0 = %v, want nil", err)
+	t.Run("a config restart waits for the node to be idle too", func(t *testing.T) {
+		eng, follow, _, _ := newEngine(t)
+		eng.mu.Lock()
+		eng.workspaces["w-1"] = &workspace{rec: &pb.WorkspaceRecord{Workspace: &pb.Workspace{Id: "w-1", State: preparing}}, forking: true}
+		eng.mu.Unlock()
+		for range 3 {
+			if err := follow.restartWhenIdle(eng, "config changed"); err != nil {
+				t.Fatalf("restartWhenIdle during a fork = %v, want nil", err)
+			}
 		}
-		now2 = now2.Add(10 * time.Minute)
-		err = HeartbeatOnce(t.Context(), eng2, cl2, "cl", follow2)
-		if !errors.Is(err, update.ErrRestart) {
-			t.Fatalf("HeartbeatOnce with active shell at MaxDefer = %v, want update.ErrRestart", err)
+		if !follow.restartPending() {
+			t.Fatal("restartPending during a fork = false, want true")
 		}
-		if got := readExe(t, exe2); got != string(payload9) {
-			t.Fatalf("exe after shell MaxDefer upgrade = %q, want %q", got, string(payload9))
+		eng.mu.Lock()
+		eng.workspaces["w-1"].forking = false
+		eng.mu.Unlock()
+		if !follow.restartReady(eng) {
+			t.Fatal("restartReady after the fork = false, want true")
+		}
+		if err := follow.restartWhenIdle(eng, "config changed"); !errors.Is(err, update.ErrRestart) {
+			t.Fatalf("restartWhenIdle after the fork = %v, want update.ErrRestart", err)
 		}
 	})
 
-	t.Run("default MaxDefer cap is 1 minute", func(t *testing.T) {
+	t.Run("an upgrade waiting through several builds installs only the newest", func(t *testing.T) {
 		eng, follow, exe, cl := newEngine(t)
-		now := time.Unix(1795320000, 0)
-		follow.Now = func() time.Time { return now }
-		follow.MaxDefer = 0 // use defaultMaxUpgradeDefer
-
-		if got := follow.maxDefer(); got != time.Minute {
-			t.Fatalf("default follow.maxDefer() = %s, want 1m", got)
-		}
-
 		eng.mu.Lock()
-		eng.commands["c-default-defer"] = &command{rec: &pb.CommandRecord{Command: &pb.Command{Id: "c-default-defer", State: running, Limits: &pb.CommandLimits{}}}}
+		eng.workspaces["w-1"] = &workspace{rec: &pb.WorkspaceRecord{Workspace: &pb.Workspace{Id: "w-1", State: preparing}}, forking: true}
 		eng.mu.Unlock()
-
-		// t=0: starts deferring.
+		before := downloads.Load()
 		if err := HeartbeatOnce(t.Context(), eng, cl, "cl", follow); err != nil {
-			t.Fatalf("HeartbeatOnce at t=0 = %v, want nil", err)
+			t.Fatalf("HeartbeatOnce build 9 = %v, want nil", err)
 		}
-		// t=59s: still deferred.
-		now = now.Add(59 * time.Second)
-		if err := HeartbeatOnce(t.Context(), eng, cl, "cl", follow); err != nil {
-			t.Fatalf("HeartbeatOnce at t=59s = %v, want nil", err)
-		}
-		if got := readExe(t, exe); got != "old build 8" {
-			t.Fatalf("exe overwritten before 1m default cap: %q", got)
-		}
-		// t=60s: default 1m cap reached -> installs and requests restart.
-		now = now.Add(time.Second)
-		err := HeartbeatOnce(t.Context(), eng, cl, "cl", follow)
-		if !errors.Is(err, update.ErrRestart) {
-			t.Fatalf("HeartbeatOnce at t=1m = %v, want update.ErrRestart", err)
-		}
-		if got := readExe(t, exe); got != string(payload9) {
-			t.Fatalf("exe after 1m default cap = %q, want %q", got, string(payload9))
-		}
-	})
-
-	t.Run("long-running command hits MaxDefer cap and upgrades cleanly", func(t *testing.T) {
-		eng, follow, exe, cl := newEngine(t)
-		now := time.Unix(1795320000, 0)
-		follow.Now = func() time.Time { return now }
-		follow.MaxDefer = 15 * time.Minute
-
-		eng.mu.Lock()
-		eng.commands["c-long"] = &command{rec: &pb.CommandRecord{Command: &pb.Command{Id: "c-long", State: running, Limits: &pb.CommandLimits{}}}}
-		eng.mu.Unlock()
-
-		// t=0: starts deferring.
-		if err := HeartbeatOnce(t.Context(), eng, cl, "cl", follow); err != nil {
-			t.Fatalf("HeartbeatOnce at t=0 = %v, want nil", err)
-		}
-		// t=14m59s: still deferred.
-		now = now.Add(15*time.Minute - time.Second)
-		if err := HeartbeatOnce(t.Context(), eng, cl, "cl", follow); err != nil {
-			t.Fatalf("HeartbeatOnce at t=14m59s = %v, want nil", err)
-		}
-		if got := readExe(t, exe); got != "old build 8" {
-			t.Fatalf("exe overwritten before MaxDefer cap: %q", got)
-		}
-
-		// t=15m00s: cap reached, installs and returns ErrRestart even while command runs.
-		now = now.Add(time.Second)
-		err := HeartbeatOnce(t.Context(), eng, cl, "cl", follow)
-		if !errors.Is(err, update.ErrRestart) {
-			t.Fatalf("HeartbeatOnce at MaxDefer = %v, want update.ErrRestart", err)
-		}
-		if got := readExe(t, exe); got != string(payload9) {
-			t.Fatalf("exe after MaxDefer upgrade = %q, want %q", got, string(payload9))
-		}
-		if got := follow.deferred(); got != 0 {
-			t.Fatalf("follow.deferred() after forced upgrade = %d, want 0", got)
-		}
-	})
-
-	t.Run("rapid newer build while deferring does not reset deferredSince", func(t *testing.T) {
-		eng, follow, exe, cl := newEngine(t)
-		now := time.Unix(1795320000, 0)
-		follow.Now = func() time.Time { return now }
-		follow.MaxDefer = 15 * time.Minute
-
-		eng.mu.Lock()
-		eng.commands["c-long"] = &command{rec: &pb.CommandRecord{Command: &pb.Command{Id: "c-long", State: running, Limits: &pb.CommandLimits{}}}}
-		eng.mu.Unlock()
-
-		// t=0: begin deferring build 9.
-		if err := HeartbeatOnce(t.Context(), eng, cl, "cl", follow); err != nil {
-			t.Fatalf("HeartbeatOnce build 9 at t=0 = %v, want nil", err)
-		}
-
-		// t=10m: build 10 arrives while still deferring; deferredSince must stay anchored at t=0.
-		now = now.Add(10 * time.Minute)
 		cl.build = &pb.Build{Number: 10, Sha256: sum10, Path: buildPath10}
 		if err := HeartbeatOnce(t.Context(), eng, cl, "cl", follow); err != nil {
-			t.Fatalf("HeartbeatOnce build 10 at t=10m = %v, want nil", err)
+			t.Fatalf("HeartbeatOnce build 10 = %v, want nil", err)
 		}
 		if got := follow.deferred(); got != 10 {
 			t.Fatalf("follow.deferred() = %d, want 10", got)
 		}
-		if got := readExe(t, exe); got != "old build 8" {
-			t.Fatalf("exe overwritten at t=10m: %q", got)
+		eng.mu.Lock()
+		eng.workspaces["w-1"].forking = false
+		eng.mu.Unlock()
+		if err := HeartbeatOnce(t.Context(), eng, cl, "cl", follow); !errors.Is(err, update.ErrRestart) {
+			t.Fatalf("HeartbeatOnce after the fork = %v, want update.ErrRestart", err)
 		}
-
-		// t=15m (only 5m after build 10 arrived, 15m after initial deferral): cap reached -> upgrades to build 10.
-		now = now.Add(5 * time.Minute)
-		err := HeartbeatOnce(t.Context(), eng, cl, "cl", follow)
-		if !errors.Is(err, update.ErrRestart) {
-			t.Fatalf("HeartbeatOnce build 10 at t=15m = %v, want update.ErrRestart", err)
-		}
-		if got := readExe(t, exe); got != string(payload10) {
-			t.Fatalf("exe after build 10 upgrade = %q, want %q", got, string(payload10))
+		if got, n := readExe(t, exe), downloads.Load()-before; got != string(payload10) || n != 1 {
+			t.Fatalf("after the wait: exe %q, %d downloads; want build 10 alone, downloaded once", got, n)
 		}
 	})
 

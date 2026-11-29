@@ -29,7 +29,6 @@ import type { BuildDistributor } from "./builds.ts";
 import type { CommandStoreClient } from "./command-do.ts";
 import type { WorkerStoreClient } from "./worker-do.ts";
 import { ErrorCode, codeOf, hotbedError } from "./errors.ts";
-import { parseBuildNumber } from "./version.ts";
 import type { NodeRow, NodeView } from "./placement.ts";
 import type { QuestionBridgeHub } from "./question-bridge.ts";
 import { ONLINE_WINDOW_MS, Wakeups, isCommandLive } from "./wakeups.ts";
@@ -132,7 +131,7 @@ export class ControllerContext {
 	readonly nodeChanges = new Wakeups();
 	readonly capacityChanges = new Wakeups();
 	/**
-	 * Caps how long placement waits for capacity or an upgrade; 0 leaves the
+	 * Caps how long placement waits for capacity; 0 leaves the
 	 * defaults. Only tests set it (POST /__test/config wakeWaitMs).
 	 */
 	placementWaitCapMs = 0;
@@ -376,14 +375,6 @@ export class ControllerContext {
 	follows(res: Resources | undefined): number {
 		if (!this.builds.buildForNode(res)) return 0;
 		return this.builds.currentBuildNumber();
-	}
-
-	nodeServes(row: NodeRow): boolean {
-		const node = this.withOnline(row.node);
-		if (!node.online) return false;
-		const want = this.follows(row.hb?.resources);
-		if (want === 0) return true;
-		return parseBuildNumber(row.hb?.resources?.version ?? "") >= want;
 	}
 
 	views(): NodeView[] {

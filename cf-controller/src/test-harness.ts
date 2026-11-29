@@ -28,7 +28,7 @@ import type { WorkerTunnelHub } from "./tunnel.ts";
 export class TestOverrides {
 	/** Added to the wall clock: ControllerContext.now. */
 	nowOffsetMs = 0;
-	/** Caps placement's capacity and upgrade waits (ControllerContext.placementWaitCapMs). */
+	/** Caps placement's capacity waits (ControllerContext.placementWaitCapMs). */
 	placementWaitCapMs?: number;
 	allowLocalRepos?: boolean;
 	buildConfig?: TestBuildConfig;
@@ -125,7 +125,7 @@ export async function handleTestHarness(
 }
 
 interface ConfigBody {
-	/** Caps placement's capacity and upgrade waits (ControllerContext.placementWaitCapMs). */
+	/** Caps placement's capacity waits (ControllerContext.placementWaitCapMs). */
 	wakeWaitMs?: number;
 	/** How long a call waits for a disconnected worker (WorkerTunnelHub.reconnectWaitMs). */
 	reconnectWaitMs?: number;

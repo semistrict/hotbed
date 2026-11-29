@@ -111,7 +111,7 @@ func connectWithReset(ctx context.Context, eng *Engine, cluster hotbedv1connect.
 			signal(wakeBeat)
 			signal(wakeOutput)
 			signal(wakeLogs)
-			if follow != nil && (follow.deferred() != 0 || follow.restartPending()) && (!eng.hasActiveUpgradeWork() || follow.deferExpired()) {
+			if follow.restartReady(eng) {
 				signal(beatKick)
 			}
 		}, onFail, p.once)
@@ -439,192 +439,29 @@ func HeartbeatOnce(ctx context.Context, eng *Engine, cluster hotbedv1connect.Clu
 	return nil
 }
 
-// defaultMaxUpgradeDefer caps how long a worker defers an upgrade while active
-// work runs, so a stuck job or long-lived session cannot strand a node in
-// "upgrading" (refused by controller placement) indefinitely.
-const defaultMaxUpgradeDefer = 1 * time.Minute
-
-// activeUpgradeWork reports how many active commands, interactive shells, and
-// in-flight base/fork builds would be disrupted if the worker restarted now.
-// Paused commands and long-lived server commands (Kind == "server", which
-// survive worker restarts under systemd) are excluded so they do not hold back
-// upgrades indefinitely.
-func (e *Engine) activeUpgradeWork() (commands, shells, bases int) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	for _, c := range e.commands {
-		cmd := c.cmd()
-		if api.Live(cmd.State) && cmd.State != paused && cmd.Kind != "server" {
-			commands++
-		}
-	}
-	shells = len(e.shells)
-	for _, b := range e.bases {
-		if b.State == building || e.finalizingBases[b.Id] {
-			bases++
-		}
-	}
-	for _, w := range e.workspaces {
-		if w.forking {
-			bases++
-		}
-	}
-	return commands, shells, bases
-}
-
-func (e *Engine) hasActiveUpgradeWork() bool {
-	cmds, shells, bases := e.activeUpgradeWork()
-	return cmds > 0 || shells > 0 || bases > 0
-}
-
 // Follow updates the worker to at least the controller's build, fetching
 // directly from GitHub when the controller supplies a download URL (and
 // otherwise from the controller's /builds/ endpoint), verifying sha256 before
 // atomically replacing Exe and returning update.ErrRestart so serve re-execs.
+// It restarts only once the node is idle (restart.go).
 type Follow struct {
-	URL            string           // the controller's base URL (used when Build.DownloadUrl is empty)
-	Client         *http.Client     // controller-authenticated client for Build.Path fallback
-	DownloadClient *http.Client     // clean client (no controller auth) for Build.DownloadUrl (GitHub)
-	Exe            string           // the worker's binary
-	Build          int64            // the build it runs, 0 for a dev build
-	MaxDefer       time.Duration    // cap on deferring an upgrade while active work runs; 0 uses defaultMaxUpgradeDefer
-	Now            func() time.Time // clock for deferral cap; nil uses time.Now
-	ConfigSync     *ConfigSyncer    // reconciles controller-managed WorkerConfig & managed VM artifacts
+	URL            string        // the controller's base URL (used when Build.DownloadUrl is empty)
+	Client         *http.Client  // controller-authenticated client for Build.Path fallback
+	DownloadClient *http.Client  // clean client (no controller auth) for Build.DownloadUrl (GitHub)
+	Exe            string        // the worker's binary
+	Build          int64         // the build it runs, 0 for a dev build
+	ConfigSync     *ConfigSyncer // reconciles controller-managed WorkerConfig & managed VM artifacts
 
 	mu            sync.Mutex
-	deferredBuild int64     // target build deferred while active work drains
-	deferredSince time.Time // first moment this worker began deferring an upgrade/restart
-	wantRestart   bool      // structural controller config change waiting for idle restart
+	deferredBuild int64 // target build deferred until the node is idle
+	wantRestart   bool  // structural controller config change waiting for the node to be idle
 }
 
-func (f *Follow) now() time.Time {
-	if f.Now != nil {
-		return f.Now()
-	}
-	return time.Now()
-}
-
-func (f *Follow) maxDefer() time.Duration {
-	if f.MaxDefer > 0 {
-		return f.MaxDefer
-	}
-	return defaultMaxUpgradeDefer
-}
-
-func (f *Follow) deferred() int64 {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.deferredBuild
-}
-
-func (f *Follow) restartPending() bool {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.wantRestart
-}
-
-func (f *Follow) deferExpired() bool {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return (f.deferredBuild != 0 || f.wantRestart) && !f.deferredSince.IsZero() && f.now().Sub(f.deferredSince) >= f.maxDefer()
-}
-
-func (f *Follow) clearDeferred() {
-	f.mu.Lock()
-	f.deferredBuild = 0
-	if !f.wantRestart {
-		f.deferredSince = time.Time{}
-	}
-	f.mu.Unlock()
-}
-
-// restartWhenIdle returns update.ErrRestart once eng has no active non-server
-// work (or once MaxDefer has elapsed), so structural controller config changes
-// take effect cleanly via re-exec without interrupting running builds.
-func (f *Follow) restartWhenIdle(eng *Engine, reason string) error {
-	if eng == nil {
-		slog.Info("restarting worker", "reason", reason)
-		return update.ErrRestart
-	}
-	cmds, shells, bases := eng.activeUpgradeWork()
-	if cmds == 0 && shells == 0 && bases == 0 {
-		f.mu.Lock()
-		f.wantRestart = false
-		if f.deferredBuild == 0 {
-			f.deferredSince = time.Time{}
-		}
-		f.mu.Unlock()
-		slog.Info("restarting worker", "reason", reason)
-		return update.ErrRestart
-	}
-	now := f.now()
-	maxDefer := f.maxDefer()
-	f.mu.Lock()
-	if f.deferredSince.IsZero() {
-		f.deferredSince = now
-	}
-	elapsed := now.Sub(f.deferredSince)
-	if elapsed >= maxDefer {
-		f.wantRestart = false
-		f.mu.Unlock()
-		slog.Warn("config restart deferral cap reached; restarting with active work",
-			"reason", reason, "deferred_for", elapsed, "commands", cmds, "shells", shells, "bases", bases)
-		return update.ErrRestart
-	}
-	wasPending := f.wantRestart
-	f.wantRestart = true
-	f.mu.Unlock()
-	if !wasPending {
-		slog.Info("deferring worker restart until active work finishes",
-			"reason", reason, "commands", cmds, "shells", shells, "bases", bases)
-	}
-	return nil
-}
-
-// checkDefer reports whether upgrading to b should be deferred because eng has
-// active work and the deferral cap has not elapsed. When eng is idle, any
-// prior deferral state is cleared. When active work is present, deferredSince
-// stays anchored to the first deferral even if a newer build arrives, so rapid
-// pushes cannot reset the cap indefinitely.
-func (f *Follow) checkDefer(eng *Engine, b *pb.Build) (deferNow, capReached bool) {
-	if eng == nil {
-		return false, false
-	}
-	cmds, shells, bases := eng.activeUpgradeWork()
-	if cmds == 0 && shells == 0 && bases == 0 {
-		f.clearDeferred()
-		return false, false
-	}
-	now := f.now()
-	maxDefer := f.maxDefer()
-
-	f.mu.Lock()
-	if f.deferredSince.IsZero() {
-		f.deferredSince = now
-	}
-	elapsed := now.Sub(f.deferredSince)
-	if elapsed >= maxDefer {
-		f.mu.Unlock()
-		slog.Warn("upgrade deferral cap reached; upgrading with active work",
-			"target_build", b.Number, "was", version.String(),
-			"deferred_for", elapsed, "commands", cmds, "shells", shells, "bases", bases)
-		return false, true
-	}
-	prev := f.deferredBuild
-	f.deferredBuild = b.Number
-	f.mu.Unlock()
-	if prev != b.Number {
-		slog.Info("deferring worker upgrade until active work finishes",
-			"target_build", b.Number, "was", version.String(),
-			"commands", cmds, "shells", shells, "bases", bases)
-	}
-	return true, false
-}
-
-// toWhenIdle defers both replacing f.Exe and returning update.ErrRestart until
-// the engine has no active commands, interactive shells, or in-flight base/fork
-// builds, up to f.maxDefer(). Workers update whenever their build is older than
-// the controller's target build, and never downgrade when already on a newer build.
+// toWhenIdle installs b over f.Exe and returns update.ErrRestart once eng
+// is idle (mayUpgrade); until then it does nothing, and each heartbeat asks
+// again with the controller's build as it is then, so a worker that waited
+// through several builds installs only the newest. Workers update whenever their build is older than the
+// controller's target build, and never downgrade when already on a newer build.
 func (f *Follow) toWhenIdle(ctx context.Context, eng *Engine, b *pb.Build) error {
 	if f == nil || b == nil || b.Number <= 0 || f.Build >= b.Number {
 		if f != nil {
@@ -632,8 +469,7 @@ func (f *Follow) toWhenIdle(ctx context.Context, eng *Engine, b *pb.Build) error
 		}
 		return nil
 	}
-	deferNow, forced := f.checkDefer(eng, b)
-	if deferNow {
+	if !f.mayUpgrade(eng, b) {
 		return nil
 	}
 	if update.Matches(f.Exe, b.Sha256) {
@@ -653,12 +489,10 @@ func (f *Follow) toWhenIdle(ctx context.Context, eng *Engine, b *pb.Build) error
 		}
 	}()
 
-	// Re-check for active work that started during the download before
-	// atomically swapping f.Exe, unless the deferral cap has already elapsed.
-	if !forced {
-		if deferNow, _ := f.checkDefer(eng, b); deferNow {
-			return nil
-		}
+	// Work may have started during the download: ask again before
+	// atomically swapping f.Exe.
+	if !f.mayUpgrade(eng, b) {
+		return nil
 	}
 
 	if err := os.Rename(tmp, f.Exe); err != nil {
