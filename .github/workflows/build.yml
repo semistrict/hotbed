@@ -2,6 +2,11 @@
 # release build-N (N the run number, which only grows), and the cf-controller Worker (which
 # serves the cockpit UI) is deployed to Cloudflare. The Worker announces the newest release
 # and its nodes follow it (internal/update): nothing is deployed by hand.
+#
+# One gate: every test job passes -> release -> deploy the controller announcing that
+# release. The controller never deploys a commit whose worker build was not released: when
+# it did (deploying as soon as its own tests passed), a failed Go test left it asking
+# workers built before it for what they did not know (issue 51).
 name: build
 
 on:
@@ -12,10 +17,9 @@ on:
 permissions:
   contents: write
 
-# Tests run concurrently across pushes so Cloudflare Worker/UI deploys are never
-# stuck behind an earlier push's 10-minute test-macos run. Only the stateful
-# publish/deploy jobs serialize via job-level concurrency groups, each guarded
-# against rolling back past a newer live commit or release build number.
+# Tests run concurrently across pushes. Only the stateful publish/deploy jobs
+# serialize via job-level concurrency groups, each guarded against rolling back
+# past a newer release build number or live commit.
 
 jobs:
   test-linux:
@@ -242,7 +246,9 @@ jobs:
 
   deploy-cf-controller:
     runs-on: ubuntu-latest
-    needs: [test-cf-controller]
+    needs: [release]
+    # A release skipped for a newer one leaves the deploy to that newer run.
+    if: needs.release.outputs.published == 'true'
     concurrency:
       group: deploy-cf-controller
       cancel-in-progress: false
@@ -259,13 +265,22 @@ jobs:
           node-version: 24
       - name: Install cf CLI
         run: npm install -g cf@1.0.0-rc.4
-      - name: Guard against rolling back past a newer live deployment (fail-closed)
+      - name: Guard against rolling back past a newer release or live deployment (fail-closed)
         id: guard
         env:
+          GH_TOKEN: ${{ github.token }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           set -euo pipefail
+          TAG=$(gh release view --json tagName --jq '.tagName')
+          LATEST_BUILD="${TAG#build-}"
+          test -n "$LATEST_BUILD" && [ "$LATEST_BUILD" != "$TAG" ]
+          if [ "$LATEST_BUILD" -gt "${{ github.run_number }}" ]; then
+            echo "Skipping deploy: newer build-${LATEST_BUILD} is already published (this run is ${{ github.run_number }}); its run deploys the controller"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           LIVE_VID=$(cf workers deployments list --worker hotbed-controller | jq -r '.deployments[0].versions[0].version_id')
           test -n "$LIVE_VID" && test "$LIVE_VID" != "null"
           LIVE_MSG=$(curl -fsS -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
@@ -285,128 +300,31 @@ jobs:
             fi
           fi
           echo "skip=false" >> "$GITHUB_OUTPUT"
-      - name: Build UI assets
-        if: steps.guard.outputs.skip != 'true'
-        run: |
-          pnpm -C ui install --frozen-lockfile
-          pnpm -C ui build
-      - name: Install cf-controller dependencies
-        if: steps.guard.outputs.skip != 'true'
-        run: pnpm -C cf-controller install --frozen-lockfile
-      - name: Fetch latest published release metadata
-        if: steps.guard.outputs.skip != 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          mkdir -p cf-controller/.release-meta
-          TAG=$(gh release view --json tagName --jq '.tagName')
-          BUILD_NUM="${TAG#build-}"
-          test -n "$BUILD_NUM" && [ "$BUILD_NUM" != "$TAG" ]
-          gh release download "$TAG" -p SHA256SUMS -O cf-controller/.release-meta/SHA256SUMS
-          echo "HOTBED_BUILD_NUMBER=${BUILD_NUM}" >> "$GITHUB_ENV"
-      - name: Deploy Worker
-        if: steps.guard.outputs.skip != 'true'
-        working-directory: cf-controller
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          HOTBED_GIT_COMMIT: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          export HOTBED_BUILD_SHA256SUMS="$(cat .release-meta/SHA256SUMS)"
-          cf deploy --force --tag "cf-${{ github.run_number }}" --message "cf-${{ github.run_number }} (${{ github.sha }})"
-          VID=$(cf workers deployments list --worker hotbed-controller | jq -r '.deployments[0].versions[0].version_id')
-          test -n "$VID" && test "$VID" != "null"
-          cf workers deployments create \
-            --worker hotbed-controller \
-            --strategy percentage \
-            --versions "[{\"version_id\":\"${VID}\",\"percentage\":100}]" \
-            --durable-objects-code-update-mode deferred \
-            --durable-objects-code-update-max-delay 30
-
-  deploy-cf-controller-release:
-    runs-on: ubuntu-latest
-    needs: [deploy-cf-controller, release]
-    if: needs.release.outputs.published == 'true'
-    concurrency:
-      group: deploy-cf-controller
-      cancel-in-progress: false
-      queue: max
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 10.34.0
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      - name: Install cf CLI
-        run: npm install -g cf@1.0.0-rc.4
-      - name: Guard release build number and preserve newer live Worker code (fail-closed)
-        id: target
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: |
-          set -euo pipefail
-          TAG=$(gh release view --json tagName --jq '.tagName')
-          LATEST_BUILD="${TAG#build-}"
-          test -n "$LATEST_BUILD" && [ "$LATEST_BUILD" != "$TAG" ]
-          if [ "$LATEST_BUILD" -gt "${{ github.run_number }}" ]; then
-            echo "Skipping release announcement: newer build-${LATEST_BUILD} is already published (this run is ${{ github.run_number }})"
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          LIVE_VID=$(cf workers deployments list --worker hotbed-controller | jq -r '.deployments[0].versions[0].version_id')
-          test -n "$LIVE_VID" && test "$LIVE_VID" != "null"
-          LIVE_MSG=$(curl -fsS -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
-            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/workers/scripts/hotbed-controller/versions/${LIVE_VID}" \
-            | jq -r '.result.annotations["workers/message"] // ""')
-          LIVE_SHA=$(printf '%s' "$LIVE_MSG" | grep -oE '[0-9a-f]{40}' | head -n1 || true)
-          if [ -z "$LIVE_SHA" ]; then
-            echo "Could not determine live commit SHA from active deployment ${LIVE_VID} (message: ${LIVE_MSG}); failing closed" >&2
-            exit 1
-          fi
-          DEPLOY_SHA="${{ github.sha }}"
-          if [ "$LIVE_SHA" != "${{ github.sha }}" ]; then
-            git fetch origin main --quiet
-            if git merge-base --is-ancestor "${{ github.sha }}" "$LIVE_SHA" 2>/dev/null; then
-              echo "Newer Worker commit ${LIVE_SHA} is already live; checking it out so announcing build-${{ github.run_number }} never rolls back Worker/DB schema"
-              git checkout --detach "$LIVE_SHA"
-              DEPLOY_SHA="$LIVE_SHA"
-            fi
-          fi
-          echo "skip=false" >> "$GITHUB_OUTPUT"
-          echo "sha=${DEPLOY_SHA}" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v4
-        if: steps.target.outputs.skip != 'true'
+        if: steps.guard.outputs.skip != 'true'
         with:
           name: release-sha256sums
           path: cf-controller/.release-meta
       - name: Build UI assets
-        if: steps.target.outputs.skip != 'true'
+        if: steps.guard.outputs.skip != 'true'
         run: |
           pnpm -C ui install --frozen-lockfile
           pnpm -C ui build
       - name: Install cf-controller dependencies
-        if: steps.target.outputs.skip != 'true'
+        if: steps.guard.outputs.skip != 'true'
         run: pnpm -C cf-controller install --frozen-lockfile
-      - name: Deploy Worker with new binary release metadata
-        if: steps.target.outputs.skip != 'true'
+      - name: Deploy Worker announcing this run's release
+        if: steps.guard.outputs.skip != 'true'
         working-directory: cf-controller
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           HOTBED_BUILD_NUMBER: ${{ github.run_number }}
-          HOTBED_GIT_COMMIT: ${{ steps.target.outputs.sha }}
+          HOTBED_GIT_COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
           export HOTBED_BUILD_SHA256SUMS="$(cat .release-meta/SHA256SUMS)"
-          cf deploy --force --tag "build-${{ github.run_number }}" --message "build-${{ github.run_number }} (${{ steps.target.outputs.sha }})"
+          cf deploy --force --tag "build-${{ github.run_number }}" --message "build-${{ github.run_number }} (${{ github.sha }})"
           VID=$(cf workers deployments list --worker hotbed-controller | jq -r '.deployments[0].versions[0].version_id')
           test -n "$VID" && test "$VID" != "null"
           cf workers deployments create \
