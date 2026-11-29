@@ -408,8 +408,10 @@ func TestCreateQueuedCancelsAfterMaxQueueWait(t *testing.T) {
 	if err == nil {
 		t.Fatal("createQueued succeeded while nodes stayed busy past maxQueueWait, want cancellation error")
 	}
-	if code := api.CodeOf(err); code != api.CodeInternal {
-		t.Fatalf("createQueued code = %s (%v), want %s", code, err, api.CodeInternal)
+	// The cluster had no room in time: busy, and worth calling again, not
+	// hotbed failing.
+	if e := api.FromConnect(err); e.Code != api.CodeNodesBusy || !e.Retryable {
+		t.Fatalf("createQueued error = %+v, want retryable %s", e, api.CodeNodesBusy)
 	}
 	if !strings.Contains(err.Error(), "nothing can queue for more than 15m") {
 		t.Fatalf("createQueued error = %q, want mention of nothing can queue for more than 15m", err.Error())

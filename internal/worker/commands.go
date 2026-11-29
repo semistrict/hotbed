@@ -1846,12 +1846,7 @@ func (e *Engine) queueExpiredLocked(c *command, nowMs int64) bool {
 	return cmd.State == queued && cmd.QueuedAt > 0 && queueCountedMs(c, nowMs) >= maxQueueWait.Milliseconds()
 }
 
-func queueExpiredReason(lastWait string) string {
-	if lastWait != "" {
-		return fmt.Sprintf("nothing can queue for more than 15m (last wait: %s)", lastWait)
-	}
-	return "nothing can queue for more than 15m"
-}
+func queueExpiredReason(lastWait string) string { return api.QueueExpiredReason(lastWait) }
 
 // limit holds commands to their time limits. A queued command that waits past
 // maxQueueWait is cancelled. One past its hard limit is

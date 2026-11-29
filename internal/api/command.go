@@ -144,3 +144,27 @@ func sessionFlag(c *hotbedv1.Command) string {
 	}
 	return " -s " + c.SessionId
 }
+
+// QueueExpiredPrefix begins the reason of a command cancelled for waiting
+// queued past the queue limit (the worker's maxQueueWait): no room came for
+// it in time. That is the cluster being busy, not hotbed failing, so the
+// client reports it as QueueExpired says.
+const QueueExpiredPrefix = "nothing can queue for more than 15m"
+
+// QueueExpiredReason is the reason of a command cancelled so, naming its last
+// wait when there was one.
+func QueueExpiredReason(lastWait string) string {
+	if lastWait != "" {
+		return QueueExpiredPrefix + " (last wait: " + lastWait + ")"
+	}
+	return QueueExpiredPrefix
+}
+
+// QueueExpired is how waiting on a run ends when it queued past the queue
+// limit: NODES_BUSY, retryable, as the cluster had no room for it in time.
+func QueueExpired(what, reason string) *Error {
+	err := Errorf(CodeNodesBusy, "%s was cancelled: %s", what, reason).
+		WithSuggestion("no node had room for it in time: run it again, or with --detach to queue it without waiting (hotbed node show says what holds a node)")
+	err.Retryable = true
+	return err
+}

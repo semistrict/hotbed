@@ -163,7 +163,7 @@ func createQueued(ctx context.Context, d deps, ws hotbedv1connect.WorkspaceServi
 		if saidBusy && !queueDeadline.IsZero() {
 			rem := time.Until(queueDeadline)
 			if rem <= 0 {
-				return nil, api.Errorf(api.CodeInternal, "cancelled: nothing can queue for more than 15m")
+				return nil, api.QueueExpired("its workspace", api.QueueExpiredPrefix)
 			}
 			if timeout <= 0 || rem < timeout {
 				timeout = rem
@@ -183,12 +183,12 @@ func createQueued(ctx context.Context, d deps, ws hotbedv1connect.WorkspaceServi
 		}
 		if api.CodeOf(err) != api.CodeNodesBusy {
 			if err != nil && saidBusy && !queueDeadline.IsZero() && !time.Now().Before(queueDeadline) {
-				return nil, api.Errorf(api.CodeInternal, "cancelled: nothing can queue for more than 15m")
+				return nil, api.QueueExpired("its workspace", api.QueueExpiredPrefix)
 			}
 			return w, err
 		}
 		if !queueDeadline.IsZero() && !time.Now().Before(queueDeadline) {
-			return nil, api.Errorf(api.CodeInternal, "cancelled: nothing can queue for more than 15m")
+			return nil, api.QueueExpired("its workspace", api.QueueExpiredPrefix)
 		}
 		if !saidBusy {
 			fmt.Fprintf(d.stderr, "hotbed: %s\n", api.FromConnect(err).Message)

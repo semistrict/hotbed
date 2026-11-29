@@ -360,3 +360,18 @@ func TestAttachFollowLogDoesNotSpinWhenWorkerReturnsNotFoundAndControllerRunning
 		}
 	})
 }
+
+// A run cancelled for queueing past the queue limit ends NODES_BUSY,
+// retryable, saying what to do: no room came for it in time, which is the
+// cluster being busy, not hotbed failing (it once ended INTERNAL).
+func TestQueueExpiredRunIsBusyNotInternal(t *testing.T) {
+	var stderr bytes.Buffer
+	_, err := followStatus("c1", &pb.Command{
+		State:  pb.CommandState_COMMAND_STATE_CANCELLED,
+		Reason: api.QueueExpiredReason("waiting for memory: needs 12.0 GiB"),
+	}, &stderr)
+	e := api.FromConnect(err)
+	if e.Code != api.CodeNodesBusy || !e.Retryable || e.Message != "c1 was cancelled: nothing can queue for more than 15m (last wait: waiting for memory: needs 12.0 GiB)" || !strings.Contains(e.Suggestion, "--detach") {
+		t.Fatalf("followStatus of a queue-expired run = %+v, want retryable NODES_BUSY with a suggestion", e)
+	}
+}
