@@ -1570,7 +1570,11 @@ func (e *Engine) launch(c *command) (launch, error) {
 // runs. Call with e.mu held.
 func (e *Engine) commandEnv(c *command) []string {
 	cmd := c.cmd()
-	env := append(cacheEnv(), "XDG_RUNTIME_DIR="+e.runtimeChrootDir())
+	runDir := e.runtimeChrootDir()
+	if e.runsInGuest(c) {
+		runDir = e.guestRuntimeDir()
+	}
+	env := append(cacheEnv(), "XDG_RUNTIME_DIR="+runDir)
 	env = append(env, c.rec.Env...)
 	env = append(env, "HOTBED_WORKSPACE="+cmd.WorkspaceId, "HOTBED_COMMAND="+cmd.Id)
 	if mem := e.memoryBudgetBytes(e.runsInGuest(c), cmd.VmMemoryBytes, cmd.Limits.GetMemoryHighBytes()); mem > 0 {
@@ -1592,12 +1596,13 @@ func (e *Engine) guestSpec(c *command) (runtime.CommandSpec, error) {
 	if !c.isVMFreshen() {
 		env, pathPrefix = e.workspaceEnv(env, pathPrefix)
 	}
+	user, _, _ := e.guestIdentity()
 	return runtime.CommandSpec{
 		ID:         cmd.Id,
 		Argv:       cmd.Args,
 		Dir:        c.rec.Dir,
 		Env:        append(env, guestPath(pathPrefix)),
-		User:       e.cfg.User,
+		User:       user,
 		CPUWeight:  int(cmd.Limits.CpuWeight),
 		MemoryLow:  cmd.Limits.MemoryLowBytes,
 		MemoryHigh: cmd.Limits.MemoryHighBytes,
@@ -1693,6 +1698,21 @@ func (e *Engine) workspaceEnv(env, pathPrefix []string) ([]string, []string) {
 		pathPrefix = append([]string{gitauth.ChrootDir + "/bin"}, pathPrefix...)
 	}
 	return env, pathPrefix
+}
+
+// guestIdentity is the user, UID and GID inside a VM's guest rootfs.
+// It comes from BaseSpec — never from the worker's host user (e.cred /
+// e.cfg.User) — because VM workers share one base image (hotbed, 1000)
+// regardless of what host user the worker runs as (e.g. hotbed 1001 on
+// cloud nodes, ramon 501 on Macs).
+func (e *Engine) guestIdentity() (user string, uid, gid int) {
+	sp := e.cfg.BaseSpec.Normalized()
+	return sp.User, sp.UID, sp.GID
+}
+
+func (e *Engine) guestRuntimeDir() string {
+	_, uid, _ := e.guestIdentity()
+	return fmt.Sprintf("/run/user/%d", uid)
 }
 
 func (e *Engine) runtimeChrootDir() string {

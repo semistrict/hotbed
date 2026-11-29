@@ -412,13 +412,7 @@ func (e *Engine) scheduleGuestCacheReclaimLocked(now time.Time, mem sysinfo.Mem,
 // hotbed-guestd over AF_VSOCK (Connect Sync stream), without touching host paths.
 func (e *Engine) applyViaRuntime(ctx context.Context, wsID, repo, bundlePath, commit, baseCommit string, subs []gitops.SubCheckout) (int, error) {
 	defer e.useVM(wsID)()
-	var uid, gid int
-	if e.cred != nil {
-		uid, gid = int(e.cred.Uid), int(e.cred.Gid)
-	} else {
-		sp := e.cfg.BaseSpec.Normalized()
-		uid, gid = sp.UID, sp.GID
-	}
+	_, uid, gid := e.guestIdentity()
 	return e.cfg.Runtime.ApplySync(ctx, wsID, runtime.SyncSpec{
 		Repo:       repo,
 		BundlePath: bundlePath,

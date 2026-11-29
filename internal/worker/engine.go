@@ -704,13 +704,7 @@ func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 	}
 	e.host = unitExecutor{units: cfg.Units, wallClock: cfg.Now == nil}
 	if e.cfg.Runtime != nil {
-		var uid, gid int
-		if cred != nil {
-			uid, gid = int(cred.Uid), int(cred.Gid)
-		} else {
-			sp := cfg.BaseSpec.Normalized()
-			uid, gid = sp.UID, sp.GID
-		}
+		_, uid, gid := e.guestIdentity()
 		e.guest = newGuestExecutor(e.bgCtx, e.cfg.Runtime, cfg.Units, uid, gid)
 		e.guest.isVMQuiescent = e.isVMQuiescent
 	}

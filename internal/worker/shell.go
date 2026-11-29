@@ -271,7 +271,11 @@ func shellDir(repo string) string {
 // Call with e.mu held.
 func (e *Engine) shellEnv(w *workspace, extraEnv, userEnv []string, hasPTY bool) []string {
 	ws := w.ws()
-	env := append(shellCacheEnv(hasPTY), "XDG_RUNTIME_DIR="+e.runtimeChrootDir())
+	runDir := e.runtimeChrootDir()
+	if e.usesRuntime(ws.Id) {
+		runDir = e.guestRuntimeDir()
+	}
+	env := append(shellCacheEnv(hasPTY), "XDG_RUNTIME_DIR="+runDir)
 	env = append(env, "HOTBED_WORKSPACE="+ws.Id)
 	if ws.SessionId != "" {
 		env = append(env, "HOTBED_SESSION="+ws.SessionId)
@@ -307,11 +311,12 @@ func (e *Engine) shellSpec(shellID string, w *workspace, repo string, args, extr
 // guestShellSpec is a shell in w's VM. Call with e.mu held.
 func (e *Engine) guestShellSpec(w *workspace, repo string, args, extraEnv, userEnv []string, hasPTY bool) runtime.ShellSpec {
 	env, pathPrefix := e.workspaceEnv(e.shellEnv(w, extraEnv, userEnv, hasPTY), cachePath)
+	user, _, _ := e.guestIdentity()
 	return runtime.ShellSpec{
 		Argv: args,
 		Dir:  shellDir(repo),
 		Env:  append(env, guestPath(pathPrefix)),
-		User: e.cfg.User,
+		User: user,
 	}
 }
 
