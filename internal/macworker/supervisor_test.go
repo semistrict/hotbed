@@ -190,6 +190,15 @@ func TestSupervisorHandoffPreservesMachinedAndWorker(t *testing.T) {
 	// removing what an older daemon's machined left of its own bucket: the
 	// machined it adopts is on the cluster's.
 	makeOwnBucket(t, p)
+	// The worker's config as an older daemon wrote it: no secrets files.
+	cfg, err := statedir.Load(p.Worker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Worker.VM.MachinedSecrets = nil
+	if err := statedir.Rewrite(p.Worker, cfg); err != nil {
+		t.Fatal(err)
+	}
 	seen2 := make(states, 64)
 	sup2 := &Supervisor{
 		Paths: p, Release: Release{Tag: "cladefs-v1"}, Exe: hotbed, Machined: machined,
@@ -208,6 +217,21 @@ func TestSupervisorHandoffPreservesMachinedAndWorker(t *testing.T) {
 	}
 	if ownBucketThere(t, p) {
 		t.Fatalf("%s outlived daemon 2's adopting a machined on the cluster's bucket", p.ownBucket())
+	}
+	// The worker it adopted reads where machined's secrets are as it next
+	// starts (its next build, installed over itself in place).
+	for deadline := time.Now().Add(10 * time.Second); ; {
+		cfg, err := statedir.Load(p.Worker)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if f := cfg.Worker.VM.MachinedSecrets; f != nil && *f == p.secretsFiles() {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the adopted worker's vm.machinedSecrets = %+v, want %+v", cfg.Worker.VM.MachinedSecrets, p.secretsFiles())
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 	cancel2()
 	<-done2

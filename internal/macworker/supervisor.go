@@ -137,6 +137,8 @@ func (s *Supervisor) Run(ctx context.Context) {
 		// running machined's, and why they are not its, once they are not.
 		secretsChecked time.Time
 		secretsStale   string
+		// The machined whose bucket the worker's config was last made for.
+		configured *child
 	)
 	// watchCtx bounds poll goroutines monitoring adopted processes; cancelled
 	// AFTER the shutdown/handoff defer runs (LIFO) so stopAll can still wait on
@@ -293,6 +295,16 @@ func (s *Supervisor) Run(ctx context.Context) {
 				backoff = 0
 			}
 			report("running")
+			// A worker it adopted, or one that installed a newer build over
+			// itself in place, was started on a config an older daemon wrote:
+			// it reads this one as it next starts (its next build).
+			if configured != mach {
+				if err := s.Paths.ensureConfig(mach.bucket); err != nil {
+					s.Log.Warn("macworker: configure the running worker's next start", "err", err)
+				} else {
+					configured = mach
+				}
+			}
 			why := machinedOutdated(mach, release, s.wantRelease())
 			if why == "" && secretsStale == "" && time.Since(secretsChecked) >= cmpOr(s.SecretsPoll, DefaultSecretsPoll) {
 				secretsChecked = time.Now()
