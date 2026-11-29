@@ -830,10 +830,16 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 	case failedWS:
 		return nil, api.Errorf(api.CodeWorkspaceFailed, "workspace %s failed: %s", ws.Id, ws.Reason)
 	}
+	if err := checkSyncedSteps(h.Repo, h.Steps); err != nil {
+		return nil, err
+	}
 	r := repoOf(ws, h.Repo)
 	if r == nil {
 		return nil, api.Errorf(api.CodeInvalidArgs, "workspace %s of project %s has no repo %q", ws.Id, ws.Project, h.Repo).
 			WithSuggestion("hotbed project ls shows each project's repos; hotbed repo add puts a repo in one")
+	}
+	if h.StepsOnly && (h.Tree == "" || h.Tree != r.Tree) {
+		return nil, &api.Error{Code: api.CodeConflict, Message: fmt.Sprintf("workspace %s's checkout of %s is not at tree %s: it needs a full sync", ws.Id, r.Repo, short(h.Tree)), Retryable: true}
 	}
 	maxBytes := e.maxSyncBundleBytes()
 	if h.Tree != "" && h.Tree == r.Tree {
@@ -848,12 +854,13 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 		if n > maxBytes {
 			return nil, api.Errorf(api.CodeInvalidArgs, "sync bundle exceeds maximum size of %d bytes", maxBytes)
 		}
+		res := &pb.SyncResponse{WorkspaceId: ws.Id, Head: r.Head, Tree: r.Tree, FilesChanged: r.FilesChanged, Skipped: true}
 		e.mu.Lock()
 		if w.ws().State != released && !w.releasing {
-			e.syncedStepsLocked(w, h.Steps)
+			res.SetupCommand, res.StepsWaiting = e.syncedStepsLocked(w, h.Steps)
 		}
 		e.mu.Unlock()
-		return &pb.SyncResponse{WorkspaceId: ws.Id, Head: r.Head, Tree: r.Tree, FilesChanged: r.FilesChanged, Skipped: true}, nil
+		return res, nil
 	}
 	// Reject a sync whose tree differs while a non-server, non-shell command
 	// is running, held, paused, or mid-admit in the workspace, so git
@@ -993,8 +1000,9 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 	if w.releasing {
 		return nil, api.Errorf(api.CodeNotFound, "no workspace %s on this node", h.WorkspaceId)
 	}
-	e.syncedStepsLocked(w, h.Steps)
-	return &pb.SyncResponse{WorkspaceId: ws.Id, Head: commit, Tree: h.Tree, FilesChanged: int32(changed), BundleBytes: total}, nil
+	res := &pb.SyncResponse{WorkspaceId: ws.Id, Head: commit, Tree: h.Tree, FilesChanged: int32(changed), BundleBytes: total}
+	res.SetupCommand, res.StepsWaiting = e.syncedStepsLocked(w, h.Steps)
+	return res, nil
 }
 
 // restoreUnmutatedSync clears the persisted sync-in-progress marker and

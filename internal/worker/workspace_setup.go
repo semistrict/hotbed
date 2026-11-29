@@ -68,7 +68,7 @@ func (e *Engine) resumeWorkspace(req *pb.CreateWorkspaceRequest) (*pb.Workspace,
 	case ws.State != idle || e.workspaceBusy(ws.Id) || e.shellOpenLocked(ws.Id):
 	case w.rec.SetupFailedRevision == target:
 	default:
-		e.startSetupLocked(w, req.CatchUpSteps, target, projectSetupHash(p))
+		e.startSetupLocked(w, req.CatchUpSteps, target)
 	}
 	e.mu.Unlock()
 	return e.Workspace(req.Id)
@@ -76,9 +76,8 @@ func (e *Engine) resumeWorkspace(req *pb.CreateWorkspaceRequest) (*pb.Workspace,
 
 // startSetupLocked queues a command that runs steps in w, which prepares
 // until it ends, bringing w to setup revision revision (0: the steps a sync
-// brought, which move no revision) with setup hash setupHash (empty: w keeps
-// its own). Call with e.mu held.
-func (e *Engine) startSetupLocked(w *workspace, steps []*pb.Step, revision int64, setupHash string) {
+// brought, which move no revision), and returns its ID. Call with e.mu held.
+func (e *Engine) startSetupLocked(w *workspace, steps []*pb.Step, revision int64) string {
 	ws := w.ws()
 	names := make([]string, len(steps))
 	hashes := make(map[string]string, len(steps))
@@ -104,32 +103,63 @@ func (e *Engine) startSetupLocked(w *workspace, steps []*pb.Step, revision int64
 			Timeline: []*pb.CommandEvent{{At: now, What: "queued", Detail: detail}},
 		},
 		Project: ws.Project, Agent: ws.Agent, Volume: w.rec.Volume, Dir: WorkPath,
-		SetupRevision: revision, SetupStepHashes: hashes, SetupHash: setupHash,
+		SetupRevision: revision, SetupStepHashes: hashes,
 	})
 	ws.State, ws.Reason = preparing, why
 	w.rec.SetupCommand = id
 	e.queueLocked(w, c, change{what: "preparing", detail: why})
+	return id
+}
+
+// checkSyncedSteps refuses steps a sync of repo carries that are not as the
+// CLI makes them (reposteps.Steps): each named <repo>/..., its hash its
+// script's. The worker records them as run, and a base captured from the
+// workspace claims them.
+func checkSyncedSteps(repo string, steps []*pb.Step) error {
+	for _, s := range steps {
+		if !strings.HasPrefix(s.GetName(), repo+"/") {
+			return api.Errorf(api.CodeInvalidArgs, "a sync of %s carries step %s, not one of %s's", repo, s.GetName(), repo)
+		}
+		if s.GetHash() != api.StepHash(s.GetScript()) {
+			return api.Errorf(api.CodeInvalidArgs, "step %s's hash %s is not its script's", s.GetName(), s.GetHash())
+		}
+	}
+	return nil
 }
 
 // syncedStepsLocked runs, in w just synced, the steps its tree carries
-// (SyncHeader.steps) that w lacks: those whose script it has not run, and
-// has not failed either. While steps already run in it, the next sync looks
-// again. Call with e.mu held.
-func (e *Engine) syncedStepsLocked(w *workspace, steps []*pb.Step) {
+// (SyncHeader.steps) that w lacks, in their order, stopping before one whose
+// script already failed in it (the steps after it may need it), as a base
+// stops at a failed step. It returns the setup command it started, if it
+// started one, or the steps that wait because a command or shell is running
+// in w (steps rewrite what those use), which the next sync once w is idle
+// runs; w with steps running already looks again at the next sync. Call
+// with e.mu held.
+func (e *Engine) syncedStepsLocked(w *workspace, steps []*pb.Step) (setup string, waiting []string) {
 	ws := w.ws()
 	if w.rec.SetupCommand != "" || (ws.State != idle && ws.State != activeWS) {
-		return
+		return "", nil
 	}
 	var lack []*pb.Step
 	for _, s := range steps {
-		if h := s.GetHash(); w.rec.StepHashes[s.GetName()] != h && w.rec.FailedStepHashes[s.GetName()] != h {
+		h := s.GetHash()
+		if w.rec.FailedStepHashes[s.GetName()] == h {
+			break
+		}
+		if w.rec.StepHashes[s.GetName()] != h {
 			lack = append(lack, s)
 		}
 	}
 	if len(lack) == 0 {
-		return
+		return "", nil
 	}
-	e.startSetupLocked(w, lack, 0, "")
+	if ws.State != idle || e.workspaceBusy(ws.Id) || e.shellOpenLocked(ws.Id) {
+		for _, s := range lack {
+			waiting = append(waiting, s.GetName())
+		}
+		return "", waiting
+	}
+	return e.startSetupLocked(w, lack, 0), nil
 }
 
 // setupScript runs steps as a base does, stopping at the first that fails,
@@ -138,11 +168,13 @@ func setupScript(steps []*pb.Step) string {
 	return "set -euo pipefail\n" + stepsScript(steps)
 }
 
-// setupEndedLocked finishes w's catch-up, whose command c ended in state:
-// w is ready again, at c's setup revision if it succeeded. A failed step is
-// not run again in w until the project's setup moves on. One no longer
-// preparing (released or failed meanwhile) stays as it is. Call with e.mu
-// held.
+// setupEndedLocked finishes w's setup, whose command c ended in state: w is
+// ready again, with the steps that ran to their end, and at c's setup
+// revision if all did. A failed step is not run again in w until the
+// project's setup moves on (a revision's) or its script changes (a sync's);
+// steps that did not finish otherwise run again when it is next handed out
+// (a revision's) or synced (a sync's). One no longer preparing (released or
+// failed meanwhile) stays as it is. Call with e.mu held.
 func (e *Engine) setupEndedLocked(w *workspace, c *command, state pb.CommandState) {
 	ws := w.ws()
 	target, id := c.rec.SetupRevision, c.cmd().Id
@@ -151,13 +183,21 @@ func (e *Engine) setupEndedLocked(w *workspace, c *command, state pb.CommandStat
 		return
 	}
 	ran := maps.Clone(c.rec.SetupStepHashes)
+	if state != succeeded {
+		for name := range ran {
+			if !c.out.stepDone(name) {
+				delete(ran, name)
+			}
+		}
+	}
+	again := "it is next handed out"
+	if target == 0 {
+		again = "its next sync"
+	}
 	switch state {
 	case succeeded:
 		if target > 0 {
 			ws.SetupRevision = proto.Int64(target)
-		}
-		if c.rec.SetupHash != "" {
-			w.rec.SetupHash = c.rec.SetupHash
 		}
 		ws.Reason = ""
 	case failed:
@@ -165,27 +205,26 @@ func (e *Engine) setupEndedLocked(w *workspace, c *command, state pb.CommandStat
 		if step == "" || done {
 			step = "?"
 		}
-		// The steps before the one that failed ran; it and those after did not.
-		for name := range ran {
-			if !c.out.stepDone(name) {
-				delete(ran, name)
-			}
-		}
 		if target > 0 {
 			w.rec.SetupFailedRevision = target
 			ws.Reason = fmt.Sprintf("setup step %s failed in it (command %s), so it lacks the steps from there on; they run again once the project's steps change", step, id)
-		} else {
-			if h, ok := c.rec.SetupStepHashes[step]; ok {
-				if w.rec.FailedStepHashes == nil {
-					w.rec.FailedStepHashes = map[string]string{}
-				}
-				w.rec.FailedStepHashes[step] = h
+		} else if h, ok := c.rec.SetupStepHashes[step]; ok {
+			if w.rec.FailedStepHashes == nil {
+				w.rec.FailedStepHashes = map[string]string{}
 			}
+			w.rec.FailedStepHashes[step] = h
 			ws.Reason = fmt.Sprintf("setup step %s failed in it (command %s), so it lacks the steps from there on; they run again once its script changes", step, id)
+		} else {
+			ws.Reason = fmt.Sprintf("its setup steps failed (command %s), so it lacks the steps from there on; they run again at %s", id, again)
 		}
 	default:
-		ran = nil
-		ws.Reason = fmt.Sprintf("its setup steps did not finish (command %s: %s); they run when it is next handed out", id, c.cmd().Reason)
+		ws.Reason = fmt.Sprintf("its setup steps did not finish (command %s: %s); the rest run at %s", id, c.cmd().Reason, again)
+	}
+	if len(ran) > 0 {
+		// It is no longer as its base was: a base captured from it says what
+		// it has by its step hashes, not its base's setup hash, which leaves
+		// out what ran here.
+		w.rec.SetupHash = ""
 	}
 	for name, h := range ran {
 		if w.rec.StepHashes == nil {

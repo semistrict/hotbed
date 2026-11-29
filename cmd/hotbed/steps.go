@@ -17,7 +17,7 @@ import (
 )
 
 type stepCmd struct {
-	Add  stepAddCmd  `cmd:"" help:"Try a step in a session's workspace, twice to check it is idempotent, then write it to .hotbed/steps of this checkout: commit it, and bases run it."`
+	Add  stepAddCmd  `cmd:"" help:"Write a step to .hotbed/steps of this checkout and try it in the session's workspace, by syncing the checkout, then again to check it is idempotent; one that fails is taken out again. Commit it, and bases run it."`
 	Set  stepSetCmd  `cmd:"" help:"Save a step on the project itself, in no repo, without trying it. Prefer a step file in a repo (hotbed step add)."`
 	Ls   stepLsCmd   `cmd:"" help:"A project's steps (its own, then this checkout's .hotbed/steps), and whether each node's newest base has run them."`
 	Show stepShowCmd `cmd:"" help:"Print a step's script."`
@@ -65,11 +65,12 @@ func (c *stepAddCmd) SetDashArgs(args []string) (before []string) {
 	return before
 }
 
-// Exec runs the step in the session's workspace, in its checkout of the
-// repo, as bases run it, so the agent has what it installs at once, then
-// again, because bases run a step on top of what they already have; only a
-// step that passes both is written, to .hotbed/steps of this checkout. It
-// returns the step as bases run it.
+// Exec writes the step into .hotbed/steps of this checkout and syncs the
+// checkout to the session's workspace, which runs it as a sync's steps run,
+// so the agent has what it installs at once, against the code it will be
+// committed with; then runs it again, because bases run a step on top of
+// what they already have. A step that fails either run is taken out of the
+// checkout again. It returns the step as bases run it.
 func (c *stepAddCmd) Exec(ctx context.Context, d deps) (any, error) {
 	script, err := c.script()
 	if err != nil {
@@ -106,47 +107,92 @@ func (c *stepAddCmd) Exec(ctx context.Context, d deps) (any, error) {
 		return nil, err
 	}
 	step := steps[0]
-	ws, w, err := c.workspaceFor(ctx, d, &pb.CreateWorkspaceRequest{SessionId: session, Repo: repo, Placement: &pb.Placement{}})
+	path := filepath.Join(root, reposteps.Dir, file)
+	undo, err := writeStepFile(path, script)
 	if err != nil {
 		return nil, err
 	}
-	if ws, err = waitReady(ctx, w, ws, d.stderr); err != nil {
+	if err := c.try(ctx, d, session, repo, root, step); err != nil {
+		if uerr := undo(); uerr != nil {
+			return nil, errors.Join(err, uerr)
+		}
 		return nil, err
 	}
-	for try := 1; try <= 2; try++ {
-		// In /work, as a base runs it: its script cds into the repo.
-		cmd, err := w.calls.RunCommand(ctx, &pb.RunCommandRequest{
-			WorkspaceId: ws.Id, Args: []string{"bash", "-eo", "pipefail", "-c", step.Script}, Kind: "shell", Attached: true,
-			Limits: &pb.CommandLimits{CpuWeight: 100},
-		})
-		if err != nil {
-			return nil, err
-		}
-		fmt.Fprintf(d.stderr, "hotbed: trying step %s in %s, run %d of 2 (%s)\n", step.Name, ws.Id, try, cmd.Id)
-		// The step's output goes to stderr: stdout is the envelope.
-		code, err := attach(ctx, w, cmd.Id, d.stderr, d.stderr)
-		if err != nil {
-			return nil, err
-		}
-		switch {
-		case code != 0 && try == 1:
-			return nil, api.Errorf(api.CodeStepFailed, "step %s exited %d in %s; it was not written", step.Name, code, ws.Id).
-				WithSuggestion(fmt.Sprintf("read its output (hotbed logs -s %s %s), fix the script and add it again", session, cmd.Id))
-		case code != 0:
-			return nil, api.Errorf(api.CodeStepNotIdempotent, "step %s worked once but exited %d run again in %s; it was not written", step.Name, code, ws.Id).
-				WithSuggestion("bases run steps over what they already have: make the script safe to repeat (check before installing, mkdir -p, --force), then add it again")
-		}
+	fmt.Fprintf(d.stderr, "hotbed: wrote %s: commit it. Bases run the steps %s's default branch has, and each sync runs those its workspace lacks.\n", path, repo)
+	return step, nil
+}
+
+// writeStepFile writes script to path and returns what puts back what was
+// there before.
+func writeStepFile(path, script string) (undo func() error, err error) {
+	old, err := os.ReadFile(path)
+	existed := err == nil
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
 	}
-	rel := filepath.Join(reposteps.Dir, file)
-	path := filepath.Join(root, rel)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
 	}
 	if err := os.WriteFile(path, []byte(script), 0o644); err != nil {
 		return nil, err
 	}
-	fmt.Fprintf(d.stderr, "hotbed: wrote %s: commit it. Bases run the steps %s's default branch has, and each sync runs those its workspace lacks.\n", path, repo)
-	return step, nil
+	return func() error {
+		if existed {
+			return os.WriteFile(path, old, 0o644)
+		}
+		return os.Remove(path)
+	}, nil
+}
+
+// try syncs root, a checkout of repo with step written into it, to the
+// session's workspace, where the sync runs it (with any other steps the
+// workspace lacks), then runs it once more.
+func (c *stepAddCmd) try(ctx context.Context, d deps, session, repo, root string, step *pb.Step) error {
+	ws, w, err := c.workspaceFor(ctx, d, &pb.CreateWorkspaceRequest{SessionId: session, Repo: repo, SyncDir: root, Placement: &pb.Placement{}})
+	if err != nil {
+		return err
+	}
+	if ws, err = waitReady(ctx, w, ws, d.stderr); err != nil {
+		return err
+	}
+	res, err := syncTo(ctx, w, ws, repo, root)
+	if err != nil {
+		return err
+	}
+	if len(res.StepsWaiting) > 0 {
+		return api.Errorf(api.CodeConflict, "%s cannot run step %s now: a command or shell is running in it", ws.Id, step.Name).
+			WithSuggestion(fmt.Sprintf("stop it (hotbed ps -s %s), or wait for it, then add the step again", session))
+	}
+	first := res.SetupCommand
+	for try := 1; try <= 2; try++ {
+		id := first
+		if try == 2 || id == "" {
+			// In /work, as a base runs it: its script cds into the repo.
+			cmd, err := w.calls.RunCommand(ctx, &pb.RunCommandRequest{
+				WorkspaceId: ws.Id, Args: []string{"bash", "-eo", "pipefail", "-c", step.Script}, Kind: "shell", Attached: true,
+				Limits: &pb.CommandLimits{CpuWeight: 100},
+			})
+			if err != nil {
+				return err
+			}
+			id = cmd.Id
+		}
+		fmt.Fprintf(d.stderr, "hotbed: trying step %s in %s, run %d of 2 (%s)\n", step.Name, ws.Id, try, id)
+		// The step's output goes to stderr: stdout is the envelope.
+		code, err := attach(ctx, w, id, d.stderr, d.stderr)
+		if err != nil {
+			return err
+		}
+		switch {
+		case code != 0 && try == 1:
+			return api.Errorf(api.CodeStepFailed, "step %s exited %d in %s; it was not written", step.Name, code, ws.Id).
+				WithSuggestion(fmt.Sprintf("read its output (hotbed logs -s %s %s), fix the script and add it again", session, id))
+		case code != 0:
+			return api.Errorf(api.CodeStepNotIdempotent, "step %s worked once but exited %d run again in %s; it was not written", step.Name, code, ws.Id).
+				WithSuggestion("bases run steps over what they already have: make the script safe to repeat (check before installing, mkdir -p, --force), then add it again")
+		}
+	}
+	return nil
 }
 
 type stepSetCmd struct {
@@ -198,7 +244,7 @@ func (c controllerClient) checkoutSteps(ctx context.Context, d deps, session, ex
 		}
 	}
 	repo, err := c.resolveRepo(ctx, d, session, explicit, "")
-	if api.CodeOf(err) == api.CodeInvalidArgs {
+	if explicit == "" && api.CodeOf(err) == api.CodeInvalidArgs {
 		return nil, nil // a checkout of no repo the cluster has
 	}
 	if err != nil {

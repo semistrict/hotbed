@@ -42,7 +42,8 @@ message WorkspaceRecord {
   // inherited, or that ran in it since. A base captured from it records them.
   map<string, string> step_hashes = 13;
   // Its base's setup hash (projectSetupHash), which a base captured from it
-  // records.
+  // records; empty once steps ran in it, when such a base says what it has
+  // by step_hashes alone.
   string setup_hash = 14;
   // The repo steps (SyncHeader.steps) whose script failed in it, by name: it
   // does not run that script again, only a changed one.
@@ -87,12 +88,14 @@ message CommandRecord {
   bool no_capture = 18;
   // Of a command running the steps its workspace lacks: the setup_revision
   // it brings the workspace to when it succeeds (0 for the steps a sync
-  // brought, which move no revision), the hashes of the steps it runs, which
-  // the workspace has once they ran, and the setup hash the workspace then
-  // has (empty: it keeps its own).
+  // brought, which move no revision), and the hashes of the steps it runs,
+  // which the workspace has once they ran.
   int64 setup_revision = 19;
   map<string, string> setup_step_hashes = 20;
-  string setup_hash = 21;
+  // The setup hash a workspace had after its setup: it keeps none once
+  // steps ran in it (WorkspaceRecord.setup_hash).
+  reserved 21;
+  reserved "setup_hash";
   // Time it spent queued in a wait that does not count against the queue
   // limit, as something else's own time limit bounds it: on a measurement
   // (one running, or one ahead of a measurement), or on its workspace's

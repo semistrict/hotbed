@@ -8621,7 +8621,12 @@ type SyncHeader struct {
 	// The setup steps the synced tree carries in .hotbed/steps, as bases name
 	// and run them (<repo>/<name>, in the repo): once synced, the workspace
 	// runs those it lacks, preparing, before its next command.
-	Steps         []*Step `protobuf:"bytes,10,rep,name=steps,proto3" json:"steps,omitempty"`
+	Steps []*Step `protobuf:"bytes,10,rep,name=steps,proto3" json:"steps,omitempty"`
+	// Carries no bundle: the caller saw the workspace has tree already and
+	// sends its steps alone, so a workspace whose steps were interrupted runs
+	// them again. Refused (CONFLICT) when the workspace's checkout of repo has
+	// another tree; the caller then syncs in full.
+	StepsOnly     bool `protobuf:"varint,11,opt,name=steps_only,json=stepsOnly,proto3" json:"steps_only,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -8726,6 +8731,13 @@ func (x *SyncHeader) GetSteps() []*Step {
 	return nil
 }
 
+func (x *SyncHeader) GetStepsOnly() bool {
+	if x != nil {
+		return x.StepsOnly
+	}
+	return false
+}
+
 // SyncSubmodule is a submodule snapshot a sync carries, as a git bundle.
 type SyncSubmodule struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -8795,8 +8807,15 @@ type SyncResponse struct {
 	Tree         string                 `protobuf:"bytes,3,opt,name=tree,proto3" json:"tree,omitempty"`
 	FilesChanged int32                  `protobuf:"varint,4,opt,name=files_changed,json=filesChanged,proto3" json:"files_changed,omitempty"`
 	// The workspace already had this tree; nothing was sent.
-	Skipped       bool  `protobuf:"varint,5,opt,name=skipped,proto3" json:"skipped,omitempty"`
-	BundleBytes   int64 `protobuf:"varint,6,opt,name=bundle_bytes,json=bundleBytes,proto3" json:"bundle_bytes,omitempty"`
+	Skipped     bool  `protobuf:"varint,5,opt,name=skipped,proto3" json:"skipped,omitempty"`
+	BundleBytes int64 `protobuf:"varint,6,opt,name=bundle_bytes,json=bundleBytes,proto3" json:"bundle_bytes,omitempty"`
+	// The command running the steps the sync brought (SyncHeader.steps) that
+	// the workspace lacked, which it prepares for until it ends; empty when it
+	// lacked none.
+	SetupCommand string `protobuf:"bytes,7,opt,name=setup_command,json=setupCommand,proto3" json:"setup_command,omitempty"`
+	// Steps it lacks that wait, as a command or shell is running in it: the
+	// next sync once it is idle runs them.
+	StepsWaiting  []string `protobuf:"bytes,8,rep,name=steps_waiting,json=stepsWaiting,proto3" json:"steps_waiting,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -8871,6 +8890,20 @@ func (x *SyncResponse) GetBundleBytes() int64 {
 		return x.BundleBytes
 	}
 	return 0
+}
+
+func (x *SyncResponse) GetSetupCommand() string {
+	if x != nil {
+		return x.SetupCommand
+	}
+	return ""
+}
+
+func (x *SyncResponse) GetStepsWaiting() []string {
+	if x != nil {
+		return x.StepsWaiting
+	}
+	return nil
 }
 
 type FileEntry struct {
@@ -42004,7 +42037,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\vSyncRequest\x12/\n" +
 	"\x06header\x18\x01 \x01(\v2\x15.hotbed.v1.SyncHeaderH\x00R\x06header\x12\x16\n" +
 	"\x05chunk\x18\x02 \x01(\fH\x00R\x05chunkB\x05\n" +
-	"\x03msg\"\xd4\x02\n" +
+	"\x03msg\"\xf3\x02\n" +
 	"\n" +
 	"SyncHeader\x12!\n" +
 	"\fworkspace_id\x18\x01 \x01(\tR\vworkspaceId\x12\x16\n" +
@@ -42020,18 +42053,22 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\n" +
 	"has_anchor\x18\t \x01(\bR\thasAnchor\x12%\n" +
 	"\x05steps\x18\n" +
-	" \x03(\v2\x0f.hotbed.v1.StepR\x05steps\"^\n" +
+	" \x03(\v2\x0f.hotbed.v1.StepR\x05steps\x12\x1d\n" +
+	"\n" +
+	"steps_only\x18\v \x01(\bR\tstepsOnly\"^\n" +
 	"\rSyncSubmodule\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x16\n" +
 	"\x06commit\x18\x02 \x01(\tR\x06commit\x12!\n" +
-	"\fbundle_bytes\x18\x03 \x01(\x03R\vbundleBytes\"\xbb\x01\n" +
+	"\fbundle_bytes\x18\x03 \x01(\x03R\vbundleBytes\"\x85\x02\n" +
 	"\fSyncResponse\x12!\n" +
 	"\fworkspace_id\x18\x01 \x01(\tR\vworkspaceId\x12\x12\n" +
 	"\x04head\x18\x02 \x01(\tR\x04head\x12\x12\n" +
 	"\x04tree\x18\x03 \x01(\tR\x04tree\x12#\n" +
 	"\rfiles_changed\x18\x04 \x01(\x05R\ffilesChanged\x12\x18\n" +
 	"\askipped\x18\x05 \x01(\bR\askipped\x12!\n" +
-	"\fbundle_bytes\x18\x06 \x01(\x03R\vbundleBytes\"j\n" +
+	"\fbundle_bytes\x18\x06 \x01(\x03R\vbundleBytes\x12#\n" +
+	"\rsetup_command\x18\a \x01(\tR\fsetupCommand\x12#\n" +
+	"\rsteps_waiting\x18\b \x03(\tR\fstepsWaiting\"j\n" +
 	"\tFileEntry\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x12\n" +
 	"\x04kind\x18\x02 \x01(\tR\x04kind\x12\x1d\n" +

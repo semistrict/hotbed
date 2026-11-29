@@ -1709,6 +1709,11 @@ message SyncHeader {
   // and run them (<repo>/<name>, in the repo): once synced, the workspace
   // runs those it lacks, preparing, before its next command.
   repeated Step steps = 10;
+  // Carries no bundle: the caller saw the workspace has tree already and
+  // sends its steps alone, so a workspace whose steps were interrupted runs
+  // them again. Refused (CONFLICT) when the workspace's checkout of repo has
+  // another tree; the caller then syncs in full.
+  bool steps_only = 11;
 }
 
 // SyncSubmodule is a submodule snapshot a sync carries, as a git bundle.
@@ -1727,6 +1732,13 @@ message SyncResponse {
   // The workspace already had this tree; nothing was sent.
   bool skipped = 5;
   int64 bundle_bytes = 6;
+  // The command running the steps the sync brought (SyncHeader.steps) that
+  // the workspace lacked, which it prepares for until it ends; empty when it
+  // lacked none.
+  string setup_command = 7;
+  // Steps it lacks that wait, as a command or shell is running in it: the
+  // next sync once it is idle runs them.
+  repeated string steps_waiting = 8;
 }
 
 message FileEntry {

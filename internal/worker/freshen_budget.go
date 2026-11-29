@@ -547,8 +547,11 @@ func baseHasStructuralDrift(p *pb.HostedProject, prev *projectBase, baseKey stri
 	if prev.SetupHash != "" {
 		return prev.SetupHash != wantSetup, ""
 	}
-	// Legacy cached project-*.json written before SetupHash existed: check
-	// repo set and step hashes directly so upgrades don't force rebuilds.
+	// No setup hash: a base captured from a workspace steps ran in (whose
+	// base's setup hash leaves those out), or a cached project-*.json from
+	// before setup hashes. Check the repo set and that it ran every step as
+	// p has it; steps it ran besides (a branch's, or one p dropped) leave
+	// what they did, as bases keep a removed step's.
 	if len(prev.Repos) != len(p.GetRepos()) {
 		return true, ""
 	}
@@ -556,9 +559,6 @@ func baseHasStructuralDrift(p *pb.HostedProject, prev *projectBase, baseKey stri
 		if _, ok := prev.Repos[r.GetId()]; !ok {
 			return true, ""
 		}
-	}
-	if len(prev.StepHashes) != len(p.GetSteps()) {
-		return true, ""
 	}
 	for _, s := range p.GetSteps() {
 		if prev.StepHashes[s.GetName()] != s.GetHash() {

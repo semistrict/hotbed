@@ -1150,7 +1150,10 @@ func (e *Engine) createCladefsWorkspace(ctx context.Context, req *pb.CreateWorks
 			cell              *pb.CladefsCell
 			err               error
 		)
-		hasSteps := len(p.GetSteps()) > 0
+		// Steps of its own, or its repos' (.hotbed/steps), which p, as the
+		// controller sends it, does not list: unless this node read its
+		// repos and found none, they may have some.
+		hasSteps := len(p.GetSteps()) > 0 || e.repoSteps.mayHaveSteps(p.GetName())
 		// Fast path: fork directly without polling git remotes or running
 		// freshen steps when a compatible stepped warm base exists, when
 		// --fresh explicitly asked for the bare OS image, or on a synced run
@@ -1273,7 +1276,10 @@ func (e *Engine) createCladefsWorkspace(ctx context.Context, req *pb.CreateWorks
 		w.rec.ScratchEpoch = p.GetScratchEpoch()
 		w.rec.SetupHash = baseSetupHash
 		w.rec.StepHashes = baseStepHashes
-		w.baseRequiresSteps = hasSteps
+		// Capture refuses a workspace with none of the steps its project is
+		// known to have; one whose repos this node has not read is captured
+		// as forked (from a base: fast path, or the base built for it).
+		w.baseRequiresSteps = len(p.GetSteps()) > 0 || e.repoSteps.knownStepped(p.GetName())
 		w.ws().SetupRevision = forkedSetupRevision(p, baseSetupRevision, baseStepHashes)
 		if projBase != nil {
 			for _, r := range w.ws().Repos {

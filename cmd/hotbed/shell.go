@@ -94,12 +94,9 @@ func (c *shellCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 		repo = ws.Repos[0].Repo
 	}
 	if dir != "" {
-		res, err := syncTo(ctx, w, ws, repo, dir)
-		if err != nil {
+		// A shell opens once the steps its sync brought have run.
+		if ws, err = syncSaying(ctx, w, ws, repo, dir, true, d.stderr); err != nil {
 			return 0, false, err
-		}
-		if !res.Skipped {
-			fmt.Fprintf(d.stderr, "hotbed: synced %d changed files (%s) from %s\n", res.FilesChanged, formatBytes(res.BundleBytes), dir)
 		}
 	}
 

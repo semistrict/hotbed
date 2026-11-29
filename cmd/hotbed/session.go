@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/base32"
@@ -659,6 +660,7 @@ func (c *syncCmd) Exec(ctx context.Context, d deps) (any, error) {
 		if err != nil {
 			return nil, err
 		}
+		saySetup(res, ws, d.stderr)
 		out.Synced = append(out.Synced, res)
 	}
 	if len(out.Synced) == 0 {
@@ -669,6 +671,39 @@ func (c *syncCmd) Exec(ctx context.Context, d deps) (any, error) {
 }
 
 const syncChunk = 256 << 10
+
+// syncSaying syncs dir, a checkout of repo, to ws, saying what it sent and
+// what steps it started, and, if wait, waits for those steps: it returns ws
+// as it is then.
+func syncSaying(ctx context.Context, w workerClients, ws *pb.Workspace, repo, dir string, wait bool, stderr io.Writer) (*pb.Workspace, error) {
+	res, err := syncTo(ctx, w, ws, repo, dir)
+	if err != nil {
+		return nil, err
+	}
+	if !res.Skipped {
+		fmt.Fprintf(stderr, "hotbed: synced %d changed files (%s) from %s\n", res.FilesChanged, formatBytes(res.BundleBytes), dir)
+	}
+	saySetup(res, ws, stderr)
+	if !wait || res.SetupCommand == "" {
+		return ws, nil
+	}
+	now, err := w.calls.GetWorkspace(ctx, &pb.GetWorkspaceRequest{Id: ws.Id})
+	if err != nil {
+		return nil, err
+	}
+	now.Node = cmp.Or(now.Node, ws.Node)
+	return waitReady(ctx, w, now, stderr)
+}
+
+// saySetup says what a sync did about the steps it carried.
+func saySetup(res *pb.SyncResponse, ws *pb.Workspace, stderr io.Writer) {
+	if res.SetupCommand != "" {
+		fmt.Fprintf(stderr, "hotbed: %s runs the setup steps the sync brought as command %s (hotbed logs %s)\n", ws.Id, res.SetupCommand, res.SetupCommand)
+	}
+	if len(res.StepsWaiting) > 0 {
+		fmt.Fprintf(stderr, "hotbed: warning: %s lacks setup steps %s, which wait while a command or shell runs in it; the next sync once it is idle runs them\n", ws.Id, strings.Join(res.StepsWaiting, ", "))
+	}
+}
 
 // syncTo sends the state of dir, a checkout of repo, to the workspace's
 // checkout of it, with the setup steps it carries, unless that already has
@@ -684,9 +719,6 @@ func syncTo(ctx context.Context, w workerClients, ws *pb.Workspace, repo, dir st
 	if err != nil {
 		return nil, err
 	}
-	if snap.Tree == r.Tree {
-		return &pb.SyncResponse{WorkspaceId: ws.Id, Head: r.Head, Tree: r.Tree, FilesChanged: r.FilesChanged, Skipped: true}, nil
-	}
 	// The steps the tree carries go with it: the workspace runs those it lacks.
 	files, err := reposteps.FromTree(ctx, gitops.Git{Dir: snap.Root}, snap.Tree)
 	if err != nil {
@@ -695,6 +727,18 @@ func syncTo(ctx context.Context, w workerClients, ws *pb.Workspace, repo, dir st
 	steps, err := reposteps.Steps(repo, files)
 	if err != nil {
 		return nil, err
+	}
+	if snap.Tree == r.Tree {
+		if len(steps) == 0 {
+			return &pb.SyncResponse{WorkspaceId: ws.Id, Head: r.Head, Tree: r.Tree, FilesChanged: r.FilesChanged, Skipped: true}, nil
+		}
+		// The workspace has the tree, but maybe not all its steps (ones that
+		// were interrupted there): the steps go alone, without a bundle,
+		// unless its tree changed since it said.
+		res, err := sendSync(ctx, w, &pb.SyncHeader{WorkspaceId: ws.Id, Tree: snap.Tree, Repo: repo, Dir: dir, Steps: steps, StepsOnly: true}, nil)
+		if api.CodeOf(err) != api.CodeConflict {
+			return res, err
+		}
 	}
 	var bundle bytes.Buffer
 	anchorCommit, anchorTime := gitops.AnchorCommit(ctx, dir)
@@ -720,6 +764,11 @@ func syncTo(ctx context.Context, w workerClients, ws *pb.Workspace, repo, dir st
 		payload = append(payload, s.Data)
 	}
 	payload = append(payload, bundle.Bytes())
+	return sendSync(ctx, w, header, payload)
+}
+
+// sendSync streams a sync: its header, then each of payload's bundles.
+func sendSync(ctx context.Context, w workerClients, header *pb.SyncHeader, payload [][]byte) (*pb.SyncResponse, error) {
 	stream, err := w.stream.Sync(ctx)
 	if err != nil {
 		return nil, err
@@ -1139,12 +1188,10 @@ func (c *runCmd) start(ctx context.Context, d deps, w workerClients, ws *pb.Work
 		}
 	}
 	if dir != "" {
-		res, err := syncTo(ctx, w, ws, repo, dir)
-		if err != nil {
+		// An attached run waits for the steps its sync brought, saying so;
+		// a detached one is queued behind them.
+		if ws, err = syncSaying(ctx, w, ws, repo, dir, !c.Detach, d.stderr); err != nil {
 			return nil, err
-		}
-		if !res.Skipped {
-			fmt.Fprintf(d.stderr, "hotbed: synced %d changed files (%s) from %s\n", res.FilesChanged, formatBytes(res.BundleBytes), dir)
 		}
 	}
 	req.WorkspaceId, req.Attached, req.Port, req.Repo = ws.Id, !c.Detach, int32(c.Port), repo

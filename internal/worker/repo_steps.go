@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/gitops"
 	"github.com/semistrict/hotbed/internal/reposteps"
+	"github.com/semistrict/hotbed/internal/shell"
 )
 
 // A base runs its project's steps and, after them, the steps each repo
@@ -24,11 +26,15 @@ import (
 // and without blobs (git fetches the step files' blobs when read). A
 // commit's steps never change, so they are remembered by commit.
 
-// repoStepsCache remembers the steps each repo carries, by URL and commit.
+// repoStepsCache remembers the steps each repo carries, by repo, URL and
+// commit, and which projects' repos carry any.
 type repoStepsCache struct {
 	mu sync.Mutex
 	// byCommit is bounded: a node sees a handful of heads per repo a day.
 	byCommit map[string][]*pb.Step
+	// stepped says, of each project this node read the repos of, whether
+	// they carried steps then.
+	stepped map[string]bool
 	// repoLocks serializes fetches into one repo's cache.
 	repoLocks map[string]*sync.Mutex
 }
@@ -49,6 +55,31 @@ func (c *repoStepsCache) put(key string, steps []*pb.Step) {
 		c.byCommit = map[string][]*pb.Step{}
 	}
 	c.byCommit[key] = steps
+}
+
+func (c *repoStepsCache) setStepped(project string, stepped bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.stepped == nil {
+		c.stepped = map[string]bool{}
+	}
+	c.stepped[project] = stepped
+}
+
+// mayHaveSteps says whether project's repos may carry steps: unless this
+// node read them and found none, they may.
+func (c *repoStepsCache) mayHaveSteps(project string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	stepped, known := c.stepped[project]
+	return stepped || !known
+}
+
+// knownStepped says whether this node read project's repos and found steps.
+func (c *repoStepsCache) knownStepped(project string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.stepped[project]
 }
 
 func (c *repoStepsCache) lock(dir string) *sync.Mutex {
@@ -73,71 +104,112 @@ func (e *Engine) projectAt(ctx context.Context, p *pb.HostedProject) (*pb.Hosted
 		return nil, nil, err
 	}
 	out := clone(p)
+	stepped := false
 	for _, r := range p.GetRepos() {
 		steps, err := e.repoStepsAt(ctx, r, h[r.GetId()])
 		if err != nil {
 			return nil, nil, err
 		}
+		stepped = stepped || len(steps) > 0
 		out.Steps = append(out.Steps, steps...)
 	}
+	e.repoSteps.setStepped(p.GetName(), stepped)
 	return out, h, nil
 }
 
-// repoStepsAt is the steps repo r carries at commit.
+// repoStepsAt is the steps repo r carries at commit. Step files a base
+// cannot run (reposteps.Steps refuses them) are one step that fails, saying
+// why: a base fails at it as at any broken step, and workspaces get the
+// newest warm base meanwhile.
 func (e *Engine) repoStepsAt(ctx context.Context, r *pb.Repo, commit string) ([]*pb.Step, error) {
-	key := r.GetUrl() + "\x00" + commit
+	key := r.GetId() + "\x00" + r.GetUrl() + "\x00" + commit
 	if s, ok := e.repoSteps.get(key); ok {
 		return s, nil
 	}
-	sum := sha256.Sum256([]byte(r.GetUrl()))
-	dir := filepath.Join(e.cfg.Dir, "repo-steps", hex.EncodeToString(sum[:8])+".git")
+	dir := e.stepsCacheDir(r.GetUrl())
 	l := e.repoSteps.lock(dir)
 	l.Lock()
 	defer l.Unlock()
-	if err := e.ensureStepsCacheRepo(ctx, dir, r.GetUrl()); err != nil {
-		return nil, fmt.Errorf("make %s's step cache: %w", r.GetId(), err)
-	}
-	g := e.git(dir)
-	if err := e.fetchCommit(ctx, g, r, commit); err != nil {
+	g, err := e.stepsCacheAt(ctx, dir, r, commit)
+	if err != nil {
 		return nil, (&api.Error{Code: api.CodeRepoUnreachable, Message: fmt.Sprintf("cannot fetch %s at %s to read its %s: %v", r.GetId(), short(commit), reposteps.Dir, err), Retryable: true}).
 			WithSuggestion("check that this node can reach the repo (hotbed repo ls); retry once it can")
 	}
 	files, err := reposteps.FromTree(ctx, g, commit)
-	if err != nil {
-		return nil, fmt.Errorf("read %s's %s at %s: %w", r.GetId(), reposteps.Dir, short(commit), err)
+	var steps []*pb.Step
+	if err == nil {
+		steps, err = reposteps.Steps(r.GetId(), files)
 	}
-	steps, err := reposteps.Steps(r.GetId(), files)
-	if err != nil {
-		return nil, err
+	switch {
+	case api.CodeOf(err) == api.CodeInvalidArgs:
+		bad := api.FromConnect(err)
+		why := fmt.Sprintf("%s at %s: %s (%s)", r.GetId(), short(commit), bad.Message, bad.Suggestion)
+		script := "cd " + shell.Quote(r.GetId()) + "\necho " + shell.Quote(why) + " >&2\nexit 1\n"
+		steps = []*pb.Step{{Name: r.GetId() + "/invalid-steps", Script: script, Hash: api.StepHash(script)}}
+	case err != nil:
+		return nil, fmt.Errorf("read %s's %s at %s: %w", r.GetId(), reposteps.Dir, short(commit), err)
 	}
 	e.repoSteps.put(key, steps)
 	return steps, nil
 }
 
+// stepsCacheDir is the cache repo of the repo at url.
+func (e *Engine) stepsCacheDir(url string) string {
+	sum := sha256.Sum256([]byte(url))
+	return filepath.Join(e.cfg.Dir, "repo-steps", hex.EncodeToString(sum[:8])+".git")
+}
+
+// stepsCacheAt is r's cache repo in dir, holding commit. A cache that cannot
+// fetch it (a fetch killed part way leaves locks behind) is made again,
+// once: it holds nothing that cannot be fetched again.
+func (e *Engine) stepsCacheAt(ctx context.Context, dir string, r *pb.Repo, commit string) (gitops.Git, error) {
+	g := e.git(dir)
+	err := e.ensureStepsCacheRepo(ctx, dir, r.GetUrl())
+	if err == nil {
+		if err = e.fetchCommit(ctx, g, r, commit); err == nil {
+			return g, nil
+		}
+	}
+	if ctx.Err() != nil {
+		return g, err
+	}
+	slog.Warn("making a repo's step cache again", "repo", r.GetId(), "dir", dir, "err", err)
+	if rerr := os.RemoveAll(dir); rerr != nil {
+		return g, errors.Join(err, rerr)
+	}
+	if err := e.ensureStepsCacheRepo(ctx, dir, r.GetUrl()); err != nil {
+		return g, err
+	}
+	return g, e.fetchCommit(ctx, g, r, commit)
+}
+
 // fetchCommit has the cache repo g hold commit of r, depth 1 and without
 // blobs: by its hash, or, from a server that refuses that, as the branch it
-// was read from (ls-remote), as a freshen fetches.
+// was read from (ls-remote), as a freshen fetches. A fetched commit gets a
+// ref, refs/fetched/<commit>, which says it is here: asking for the commit
+// itself would have git fetch it, as the cache is a partial clone, with
+// every commit and tree before it.
 func (e *Engine) fetchCommit(ctx context.Context, g gitops.Git, r *pb.Repo, commit string) error {
-	has := func() bool {
-		_, err := g.Run(ctx, "cat-file", "-e", commit+"^{commit}")
-		return err == nil
-	}
-	if has() {
+	ref := "refs/fetched/" + commit
+	if _, err := g.Run(ctx, "rev-parse", "--verify", "--quiet", ref); err == nil {
 		return nil
 	}
-	_, byHash := g.Run(ctx, "fetch", "--quiet", "--depth=1", "--filter=blob:none", "origin", commit)
-	if byHash == nil && has() {
+	_, byHash := g.Run(ctx, "fetch", "--quiet", "--depth=1", "--filter=blob:none", "origin", "+"+commit+":"+ref)
+	if byHash == nil {
 		return nil
 	}
-	ref := "HEAD"
+	branch := "HEAD"
 	if r.GetBranch() != "" {
-		ref = "refs/heads/" + r.GetBranch()
+		branch = "refs/heads/" + r.GetBranch()
 	}
-	if _, err := g.Run(ctx, "fetch", "--quiet", "--depth=1", "--filter=blob:none", "origin", ref); err != nil {
+	if _, err := g.Run(ctx, "fetch", "--quiet", "--depth=1", "--filter=blob:none", "origin", "+"+branch+":"+ref); err != nil {
 		return errors.Join(byHash, err)
 	}
-	if !has() {
-		return fmt.Errorf("%s moved past %s while it was read", ref, short(commit))
+	if got, err := g.Run(ctx, "rev-parse", "--verify", "--quiet", ref); err != nil || got != commit {
+		if _, err := g.Run(ctx, "update-ref", "-d", ref); err != nil {
+			return err
+		}
+		return fmt.Errorf("%s moved past %s while it was read", branch, short(commit))
 	}
 	return nil
 }

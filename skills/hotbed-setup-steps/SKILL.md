@@ -25,11 +25,12 @@ an install from a lockfile: it runs again whenever any repo moved. In the projec
 named `REPO/NAME`; files in `.hotbed/steps` that are not `NAME.sh` (lowercase letters, digits
 and dashes) fail the base, so keep helpers elsewhere in `.hotbed`.
 
-`step add` runs the script in your session's workspace, in its checkout of the repo, so you have
-what it installs at once. It runs it a second time to check that it is idempotent, then writes
-it to `.hotbed/steps` of the checkout you ran it in. Commit it: every base built from the default
+`step add` writes the step to `.hotbed/steps` of the checkout you run it in and syncs the
+checkout to your session's workspace, which runs it there, against your code, so you have what
+it installs at once. It runs it a second time to check that it is idempotent; a step that fails
+either run is taken out of the checkout again. Commit it: every base built from the default
 branch after that runs it, so every new workspace starts with it. Writing a step file yourself
-works too.
+works too: your next run syncs it and runs it.
 
 Steps follow the code they set up. Bases read each repo's steps at the commit they check out.
 Each sync (every `hotbed run` in a checkout, `hotbed sync`) carries the steps the checkout has,
@@ -38,8 +39,10 @@ before the run's command: `hotbed run` shows it preparing, and `hotbed ps -e` li
 command. So a branch that adds or changes a step has it run in its own workspace, and a run's
 command waits for it however long it takes (the setup has a base build's time limit; the
 15-minute queue limit does not count that wait). Your work in it stays. If a step fails there,
-the workspace stays usable with a note saying so, and that script is not run there again until
-it changes.
+the workspace stays usable with a note saying so, and neither that script nor the steps after it
+run there again until it changes. Steps wait while a command or shell runs in the workspace (the
+run says so); the next sync once it is idle runs them. Every-pull steps run again only in bases:
+in your workspace, your own commands install and build from what you changed.
 
 A step for a repo you cannot commit to goes in a small repo of your own added to the project
 (`hotbed project add PROJECT --repo URL`), whose steps `cd ../OTHER` first. Projects may still

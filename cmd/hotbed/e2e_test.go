@@ -909,6 +909,11 @@ func TestStepAddTriesItTwiceAndWritesItToTheCheckout(t *testing.T) {
 	if code, out, _ := c.hotbed("run", "-s", "keen-elk", "-r", "app", "--", "tool"); code != 0 || out != "tool works\n" {
 		t.Errorf("the tool in the agent's workspace: exit %d, %q", code, out)
 	}
+	// Its first run was the sync's setup, so the workspace has it: the run
+	// after did not run it again.
+	if setups := c.commandsOfKind("keen-elk", "setup"); len(setups) != 1 || setups[0].Argv != "setup app/20-tool" {
+		t.Errorf("setup commands = %v, want the one step add's sync started", setups)
+	}
 
 	code, e := c.fails("step", "add", "-s", "keen-elk", "30-once", "--", `mkdir -p "$XDG_DATA_HOME" && mkdir "$XDG_DATA_HOME/once-only"`)
 	if code != exitError || e.Code != api.CodeStepNotIdempotent {
@@ -976,6 +981,11 @@ func TestRunSyncsAndRunsTheStepsItsCheckoutAdds(t *testing.T) {
 	}
 	if setups := c.commandsOfKind("keen-elk", "setup"); len(setups) != 1 || setups[0].Argv != "setup app/10-count" {
 		t.Errorf("setup commands = %v, want one running app/10-count", setups)
+	}
+	// A shell that syncs opens once the steps its sync brought have run.
+	write(t, filepath.Join(agent, ".hotbed/steps/10-count.sh"), `mkdir -p "$XDG_DATA_HOME" && echo again >> "$XDG_DATA_HOME/count"`+"\n")
+	if code, out, stderr := c.hotbed("shell", "-s", "keen-elk", "--sync", "--", "sh", "-c", `cat "$XDG_DATA_HOME/count"`); code != 0 || out != "ran\nagain\n" {
+		t.Errorf("shell after a changed step: exit %d, %q (stderr %q); want the step run first", code, out, stderr)
 	}
 }
 

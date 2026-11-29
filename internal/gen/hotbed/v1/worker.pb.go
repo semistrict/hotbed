@@ -59,7 +59,8 @@ type WorkspaceRecord struct {
 	// inherited, or that ran in it since. A base captured from it records them.
 	StepHashes map[string]string `protobuf:"bytes,13,rep,name=step_hashes,json=stepHashes,proto3" json:"step_hashes,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	// Its base's setup hash (projectSetupHash), which a base captured from it
-	// records.
+	// records; empty once steps ran in it, when such a base says what it has
+	// by step_hashes alone.
 	SetupHash string `protobuf:"bytes,14,opt,name=setup_hash,json=setupHash,proto3" json:"setup_hash,omitempty"`
 	// The repo steps (SyncHeader.steps) whose script failed in it, by name: it
 	// does not run that script again, only a changed one.
@@ -242,12 +243,10 @@ type CommandRecord struct {
 	NoCapture bool `protobuf:"varint,18,opt,name=no_capture,json=noCapture,proto3" json:"no_capture,omitempty"`
 	// Of a command running the steps its workspace lacks: the setup_revision
 	// it brings the workspace to when it succeeds (0 for the steps a sync
-	// brought, which move no revision), the hashes of the steps it runs, which
-	// the workspace has once they ran, and the setup hash the workspace then
-	// has (empty: it keeps its own).
+	// brought, which move no revision), and the hashes of the steps it runs,
+	// which the workspace has once they ran.
 	SetupRevision   int64             `protobuf:"varint,19,opt,name=setup_revision,json=setupRevision,proto3" json:"setup_revision,omitempty"`
 	SetupStepHashes map[string]string `protobuf:"bytes,20,rep,name=setup_step_hashes,json=setupStepHashes,proto3" json:"setup_step_hashes,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	SetupHash       string            `protobuf:"bytes,21,opt,name=setup_hash,json=setupHash,proto3" json:"setup_hash,omitempty"`
 	// Time it spent queued in a wait that does not count against the queue
 	// limit, as something else's own time limit bounds it: on a measurement
 	// (one running, or one ahead of a measurement), or on its workspace's
@@ -430,13 +429,6 @@ func (x *CommandRecord) GetSetupStepHashes() map[string]string {
 		return x.SetupStepHashes
 	}
 	return nil
-}
-
-func (x *CommandRecord) GetSetupHash() string {
-	if x != nil {
-		return x.SetupHash
-	}
-	return ""
 }
 
 func (x *CommandRecord) GetUncountedWaitMs() int64 {
@@ -654,7 +646,7 @@ const file_hotbed_v1_worker_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1aC\n" +
 	"\x15FailedStepHashesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x9b\a\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x8e\a\n" +
 	"\rCommandRecord\x12,\n" +
 	"\acommand\x18\x01 \x01(\v2\x12.hotbed.v1.CommandR\acommand\x12\x17\n" +
 	"\arepo_id\x18\x02 \x01(\tR\x06repoId\x12\x18\n" +
@@ -677,15 +669,14 @@ const file_hotbed_v1_worker_proto_rawDesc = "" +
 	"\n" +
 	"no_capture\x18\x12 \x01(\bR\tnoCapture\x12%\n" +
 	"\x0esetup_revision\x18\x13 \x01(\x03R\rsetupRevision\x12Y\n" +
-	"\x11setup_step_hashes\x18\x14 \x03(\v2-.hotbed.v1.CommandRecord.SetupStepHashesEntryR\x0fsetupStepHashes\x12\x1d\n" +
-	"\n" +
-	"setup_hash\x18\x15 \x01(\tR\tsetupHash\x12*\n" +
+	"\x11setup_step_hashes\x18\x14 \x03(\v2-.hotbed.v1.CommandRecord.SetupStepHashesEntryR\x0fsetupStepHashes\x12*\n" +
 	"\x11uncounted_wait_ms\x18\x16 \x01(\x03R\x0funcountedWaitMs\x120\n" +
 	"\x14uncounted_wait_since\x18\x17 \x01(\x03R\x12uncountedWaitSince\x124\n" +
 	"\x16waited_out_measurement\x18\x18 \x01(\tR\x14waitedOutMeasurement\x1aB\n" +
 	"\x14SetupStepHashesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x9a\x04\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01J\x04\b\x15\x10\x16R\n" +
+	"setup_hash\"\x9a\x04\n" +
 	"\x0fBaseBuildRecord\x12\x17\n" +
 	"\abase_id\x18\x01 \x01(\tR\x06baseId\x122\n" +
 	"\aproject\x18\x02 \x01(\v2\x18.hotbed.v1.HostedProjectR\aproject\x12;\n" +
