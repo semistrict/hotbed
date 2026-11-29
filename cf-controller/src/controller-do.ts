@@ -55,7 +55,6 @@ import { createCloudService, workerRelay, type CloudServiceBundle } from "./serv
 import { createClusterService } from "./services/cluster.ts";
 import { createGitAuthService } from "./services/gitauth.ts";
 import { createIssueService } from "./services/issues.ts";
-import { moveIssuesToBoard } from "./services/legacy-issues.ts";
 import { createMemoryService } from "./services/memories.ts";
 import { createQuestionService } from "./services/questions.ts";
 import { createReviewService } from "./services/reviews.ts";
@@ -170,13 +169,6 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			this.tunnel = new WorkerTunnelHub(this.ctx);
 			this.questionBridge = new QuestionBridgeHub(this.ctx);
 			this.initRuntime();
-			// A row it cannot move must not keep the controller from starting:
-			// it stays in the table, and the error in the controller's log.
-			try {
-				moveIssuesToBoard(this.store, this.boardSvc.store, Date.now());
-			} catch (err) {
-				console.error("moving the issues table to the hotbed board failed", err);
-			}
 		});
 	}
 

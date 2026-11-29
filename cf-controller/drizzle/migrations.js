@@ -28,6 +28,7 @@ import m0025 from "./0025_wandering_tarantula.sql";
 import m0026 from "./0026_fat_young_avengers.sql";
 import m0027 from "./0027_careless_yellowjacket.sql";
 import m0028 from "./0028_cheerful_liz_osborn.sql";
+import m0029 from "./0029_true_thaddeus_ross.sql";
 
 export default {
 	journal,
@@ -61,5 +62,6 @@ export default {
 		m0026,
 		m0027,
 		m0028,
+		m0029,
 	},
 };
