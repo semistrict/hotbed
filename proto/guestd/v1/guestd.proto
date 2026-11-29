@@ -92,6 +92,12 @@ service GuestService {
     option idempotency_level = NO_SIDE_EFFECTS;
   }
 
+  // PutFile writes or appends bytes to a file inside the guest.
+  rpc PutFile(PutFileRequest) returns (PutFileResponse);
+
+  // DeleteFile removes a file or directory inside the guest.
+  rpc DeleteFile(DeleteFileRequest) returns (DeleteFileResponse);
+
   // Shutdown flushes filesystems and optionally stops commands and powers off the VM.
   rpc Shutdown(ShutdownRequest) returns (ShutdownResponse) {
     option idempotency_level = IDEMPOTENT;
@@ -267,6 +273,40 @@ message GetFileRequest {
 message DownloadFilesRequest {
   // Absolute paths in the guest, each archived under its last element.
   repeated string paths = 1;
+}
+
+message PutFileRequest {
+  // Absolute path in the guest ("/work" resolves to work_dir).
+  string path = 1;
+  bytes data = 2;
+  // POSIX permission bits (0 defaults to 0644).
+  uint32 mode = 3;
+  // Create missing parent directories with 0755.
+  bool mkdir_parents = 4;
+  // Append data to an existing file instead of atomically replacing it.
+  bool append = 5;
+  // Owner UID/GID for newly created files and parent directories (0 leaves root/default).
+  int32 uid = 6;
+  int32 gid = 7;
+}
+
+message PutFileResponse {
+  string path = 1;
+  int64 size_bytes = 2;
+}
+
+message DeleteFileRequest {
+  // Absolute path in the guest ("/work" resolves to work_dir).
+  string path = 1;
+  // Remove directories and their contents recursively.
+  bool recursive = 2;
+  // Ignore missing paths and return deleted=false instead of NotFound.
+  bool force = 3;
+}
+
+message DeleteFileResponse {
+  string path = 1;
+  bool deleted = 2;
 }
 
 message ShutdownRequest {

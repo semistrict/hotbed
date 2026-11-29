@@ -770,6 +770,104 @@ func (b *VMBackend) CaptureWorkspaceBase(ctx context.Context, wsID, project stri
 	}, nil
 }
 
+// PrepareWorkspaceSnapshot pre-copies sealed extents of wsID's ephemeral cell
+// to its home bucket while the VM remains live.
+func (b *VMBackend) PrepareWorkspaceSnapshot(ctx context.Context, wsID string, fencingToken uint64) (uint64, uint64, error) {
+	b.mu.Lock()
+	cellRef, ok := b.wsCells[wsID]
+	isBucket := b.wsCapture[wsID]
+	b.mu.Unlock()
+	if !ok || cellRef.Cell == 0 {
+		return 0, 0, fmt.Errorf("prepare snapshot for workspace %s: no cladefs cell recorded", wsID)
+	}
+	if !isBucket {
+		if err := b.currentStore().PrepareEphemeralPromotion(ctx, cellRef.Tenant, cellRef.Cell, fencingToken); err != nil {
+			return 0, 0, err
+		}
+	}
+	return cellRef.Tenant, cellRef.Cell, nil
+}
+
+// SnapshotWorkspace stops wsID's VM cleanly (syncing its guest filesystem),
+// promotes its ephemeral cell into its home bucket if needed, versions and
+// syncs it durably (keepLast=0), drops the local bucket copy, and either
+// detaches wsID (release=true) or swaps wsID onto a fresh ephemeral child cell.
+func (b *VMBackend) SnapshotWorkspace(ctx context.Context, wsID string, fencingToken uint64, release bool) (*workspaceSnapshotResult, error) {
+	b.mu.Lock()
+	cellRef, ok := b.wsCells[wsID]
+	isBucket := b.wsCapture[wsID]
+	b.mu.Unlock()
+	if !ok || cellRef.Cell == 0 {
+		return nil, fmt.Errorf("snapshot workspace %s: no cladefs cell recorded", wsID)
+	}
+	if b.mgr != nil && b.mgr.Get(wsID) != nil {
+		if err := b.mgr.Stop(ctx, wsID, true); err != nil {
+			return nil, fmt.Errorf("stop VM %s before snapshot: %w", wsID, err)
+		}
+	}
+	res := &workspaceSnapshotResult{}
+	if !isBucket {
+		promo, err := b.promoteAfterStop(ctx, cellRef.Tenant, cellRef.Cell, fencingToken)
+		if err != nil {
+			return nil, fmt.Errorf("promote ephemeral cell %d/%d for workspace %s: %w", cellRef.Tenant, cellRef.Cell, wsID, err)
+		}
+		if promo != nil {
+			res.SegmentsUploaded = promo.GetSegmentsUploaded()
+			res.ExtentsUploaded = promo.GetExtentsUploaded()
+			res.BytesUploaded = promo.GetBytesUploaded()
+		}
+		// Cell is now bucket-backed even if versionAndSyncSnapshot fails below.
+		b.mu.Lock()
+		if b.wsCapture == nil {
+			b.wsCapture = map[string]bool{}
+		}
+		b.wsCapture[wsID] = true
+		b.mu.Unlock()
+	}
+	ver, err := b.versionAndSyncSnapshot(ctx, cellRef)
+	if err != nil {
+		return nil, fmt.Errorf("version & sync snapshot for workspace %s: %w", wsID, err)
+	}
+	snapRef := cellRef
+	snapRef.Version = ver
+	res.SnapCell = &pb.CladefsCell{
+		Tenant:  snapRef.Tenant,
+		Cell:    snapRef.Cell,
+		Version: snapRef.Version,
+		Arch:    goruntime.GOARCH,
+	}
+	if err := b.currentStore().DropCell(ctx, snapRef.Tenant, snapRef.Cell); err != nil {
+		slog.Warn("drop local copy of workspace snapshot", "workspace", wsID, "cell", snapRef.Cell, "err", err)
+	}
+	if release {
+		b.mu.Lock()
+		delete(b.wsCells, wsID)
+		delete(b.wsCapture, wsID)
+		b.mu.Unlock()
+		return res, nil
+	}
+	ephemRef, err := b.currentStore().ForkVersion(ctx, snapRef, true)
+	if err != nil {
+		b.mu.Lock()
+		// Never leave wsCells[wsID] pointing at the durable snapshot cell.
+		delete(b.wsCells, wsID)
+		delete(b.wsCapture, wsID)
+		b.mu.Unlock()
+		return res, fmt.Errorf("fork ephemeral child for workspace %s after snapshot: %w", wsID, err)
+	}
+	b.mu.Lock()
+	b.wsCells[wsID] = ephemRef
+	delete(b.wsCapture, wsID)
+	b.mu.Unlock()
+	res.NewCell = &pb.CladefsCell{
+		Tenant:  ephemRef.Tenant,
+		Cell:    ephemRef.Cell,
+		Version: ephemRef.Version,
+		Arch:    goruntime.GOARCH,
+	}
+	return res, nil
+}
+
 // RestoreWorkspaceCell records the cladefs cell a workspace's saved record
 // names, so a worker that restarted can boot that workspace's VM again. The
 // record is the lasting copy; wsCells only caches it for this incarnation.

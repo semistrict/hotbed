@@ -511,6 +511,35 @@ func (c *Client) DownloadFiles(ctx context.Context, paths []string, send func(*p
 	}
 }
 
+// PutFile writes or appends bytes to a file inside the guest.
+func (c *Client) PutFile(ctx context.Context, req *guestdv1.PutFileRequest) (*guestdv1.PutFileResponse, error) {
+	if req.GetAppend() {
+		resp, err := c.rpc.PutFile(ctx, req)
+		if err != nil {
+			return nil, decodeGuestError(err, "writing file")
+		}
+		return resp, nil
+	}
+	resp, err := retryUnary(ctx, func() (*guestdv1.PutFileResponse, error) {
+		return c.rpc.PutFile(ctx, req)
+	})
+	if err != nil {
+		return nil, decodeGuestError(err, "writing file")
+	}
+	return resp, nil
+}
+
+// DeleteFile removes a file or directory inside the guest.
+func (c *Client) DeleteFile(ctx context.Context, req *guestdv1.DeleteFileRequest) (*guestdv1.DeleteFileResponse, error) {
+	resp, err := retryUnary(ctx, func() (*guestdv1.DeleteFileResponse, error) {
+		return c.rpc.DeleteFile(ctx, req)
+	})
+	if err != nil {
+		return nil, decodeGuestError(err, "deleting file")
+	}
+	return resp, nil
+}
+
 // Shutdown asks the guest agent to flush filesystems and optionally stop
 // commands / power off the VM.
 func (c *Client) Shutdown(ctx context.Context, req *guestdv1.ShutdownRequest) error {

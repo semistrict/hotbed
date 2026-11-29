@@ -61,7 +61,7 @@ func (e *Engine) isVMQuiescent(wsID string) bool {
 func vmWorkspaceSettled(w *workspace) bool {
 	ws := w.ws()
 	preparingDisk := ws.State == preparing && w.rec.SetupCommand == ""
-	return !w.releasing && !w.forking && !w.capturing && !preparingDisk && ws.State != failedWS && ws.State != released && !isSyncInProgress(ws.Reason)
+	return !w.releasing && !w.forking && !w.capturing && !w.snapshotting && !preparingDisk && ws.State != failedWS && ws.State != released && !isSyncInProgress(ws.Reason)
 }
 
 // shellOpenLocked reports whether an interactive shell is open in wsID.
@@ -89,19 +89,49 @@ func (e *Engine) commandInVMLocked(wsID string, except *command) *command {
 	return nil
 }
 
-// vmBlockerLocked says why command c cannot start in its workspace's VM yet,
-// or "": two VMs cannot share a workspace's disk, so c waits while another
-// command holds the VM. When host RAM is plentiful (canKeepWarmLocked), a
-// normal command reuses the workspace's warm idle VM directly without waiting
-// for teardown/reboot; otherwise c waits until the previous command's VM stops.
-// A VM no command has run in yet (booted to prepare the workspace, sync a
-// checkout or open a shell) is fresh, and c may start in it. Call with e.mu
+// hasRunningServerInVMLocked reports whether wsID currently has a live
+// kind="server" command running in its VM (already admitted and not stopping),
+// so short helper commands or additional servers may run concurrently inside
+// the same live guest without rebooting or tearing down the VM. Call with e.mu
 // held.
+func (e *Engine) hasRunningServerInVMLocked(wsID string, except *command) bool {
+	for _, c := range e.commands {
+		if c == except || c.runtimeTarget() != wsID {
+			continue
+		}
+		if c.cmd().Kind == "server" && c.cmd().State == running && !c.admitting && !c.stopping {
+			return true
+		}
+	}
+	return false
+}
+
+// vmBlockerLocked says why command c cannot start in its workspace's VM yet,
+// or "": two VMs cannot share a workspace's disk, so c normally waits while
+// another command holds the VM. When a kind="server" command is actively
+// running in a non-measurement VM, non-bench commands whose requested VM size
+// fits the running VM may run concurrently inside the same guest without
+// rebooting or tearing it down on exit. When host RAM is plentiful
+// (canKeepWarmLocked), a normal command reuses the workspace's warm idle VM
+// directly without waiting for teardown/reboot; otherwise c waits until the
+// previous command's VM stops. A VM no command has run in yet (booted to
+// prepare the workspace, sync a checkout or open a shell) is fresh, and c may
+// start in it. Call with e.mu held.
 func (e *Engine) vmBlockerLocked(c *command, w *workspace) string {
 	if w.capturing {
 		return "waiting for its workspace: capturing project base"
 	}
+	if w.snapshotting {
+		return "waiting for its workspace: snapshotting workspace"
+	}
 	if other := e.commandInVMLocked(w.ws().Id, c); other != nil {
+		wantBoot := e.vmBoot(c)
+		if !c.cmd().Bench && !w.vmMeasured && e.hasRunningServerInVMLocked(w.ws().Id, c) {
+			if wantBoot == (unit.VMBoot{}) || wantBoot == w.vmBoot {
+				return ""
+			}
+			return fmt.Sprintf("waiting for its workspace: server runs in its VM with a different VM size (command %s)", other.cmd().Id)
+		}
 		return fmt.Sprintf("waiting for its workspace: command %s runs in its VM", other.cmd().Id)
 	}
 	if !w.vmUsed {
@@ -171,7 +201,7 @@ func (e *Engine) keepWarmVMsLocked() bool {
 // reused for consecutive commands with the same VM size. Call with e.mu held.
 func (e *Engine) canKeepWarmLocked(w *workspace) bool {
 	ws := w.ws()
-	if !e.keepWarmVMsLocked() || w.vmMeasured || w.capturePending || w.capturing || ws.Throwaway {
+	if !e.keepWarmVMsLocked() || w.vmMeasured || w.capturePending || w.capturing || w.snapshotting || ws.Throwaway {
 		return false
 	}
 	if ws.LastActiveAt <= 0 || e.now().Sub(time.UnixMilli(ws.LastActiveAt)) >= warmVMIdleTTL {
@@ -551,4 +581,25 @@ func (e *Engine) fileViaRuntime(ctx context.Context, wsID, path string, repos []
 	}
 	fc.Path = path
 	return fc, nil
+}
+
+func (e *Engine) putFileViaRuntime(ctx context.Context, wsID, absPath string, req *pb.PutFileRequest) (*pb.PutFileResponse, error) {
+	defer e.useVM(wsID)()
+	e.touchWorkspaceActive(wsID)
+	_, uid, gid := e.guestIdentity()
+	return e.cfg.Runtime.PutFile(ctx, wsID, runtime.PutFileSpec{
+		Path:         absPath,
+		Data:         req.GetData(),
+		Mode:         req.GetMode(),
+		MkdirParents: req.GetMkdirParents(),
+		Append:       req.GetAppend(),
+		UID:          uid,
+		GID:          gid,
+	})
+}
+
+func (e *Engine) deleteFileViaRuntime(ctx context.Context, wsID, absPath string, recursive, force bool) (*pb.DeleteFileResponse, error) {
+	defer e.useVM(wsID)()
+	e.touchWorkspaceActive(wsID)
+	return e.cfg.Runtime.DeleteFile(ctx, wsID, absPath, recursive, force)
 }

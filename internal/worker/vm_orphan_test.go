@@ -31,11 +31,14 @@ import (
 type strictVMCladefsClient struct {
 	cladefsdv1.CladefsdClient
 	mu          sync.Mutex
-	cells       map[uint64]bool
-	forkReqs    []*cladefsdv1.ForkCellRequest
-	createReqs  []*cladefsdv1.CreateCellRequest
-	deleted     []uint64
-	dropped     []uint64
+	cells           map[uint64]bool
+	forkReqs        []*cladefsdv1.ForkCellRequest
+	createReqs      []*cladefsdv1.CreateCellRequest
+	preparePromoReq []*cladefsdv1.PrepareEphemeralPromotionRequest
+	promoteReqs     []*cladefsdv1.PromoteEphemeralCellRequest
+	versionReqs     []*cladefsdv1.MakeVersionRequest
+	deleted         []uint64
+	dropped         []uint64
 	nextCellID  uint64
 	nextVersion uint64
 	forkHook    func(context.Context, *cladefsdv1.ForkCellRequest) error
@@ -97,8 +100,31 @@ func (c *strictVMCladefsClient) MakeVersion(ctx context.Context, req *cladefsdv1
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.versionReqs = append(c.versionReqs, req)
 	c.nextVersion++
 	return &cladefsdv1.MakeVersionResponse{Version: c.nextVersion}, nil
+}
+
+func (c *strictVMCladefsClient) PrepareEphemeralPromotion(_ context.Context, req *cladefsdv1.PrepareEphemeralPromotionRequest, _ ...grpc.CallOption) (*cladefsdv1.PrepareEphemeralPromotionResponse, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.preparePromoReq = append(c.preparePromoReq, req)
+	return &cladefsdv1.PrepareEphemeralPromotionResponse{}, nil
+}
+
+func (c *strictVMCladefsClient) PromoteEphemeralCell(_ context.Context, req *cladefsdv1.PromoteEphemeralCellRequest, _ ...grpc.CallOption) (*cladefsdv1.PromoteEphemeralCellResponse, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.promoteReqs = append(c.promoteReqs, req)
+	return &cladefsdv1.PromoteEphemeralCellResponse{
+		SegmentsUploaded: 3,
+		ExtentsUploaded:  7,
+		BytesUploaded:    4096,
+	}, nil
+}
+
+func (c *strictVMCladefsClient) AbortEphemeralPromotion(_ context.Context, _ *cladefsdv1.AbortEphemeralPromotionRequest, _ ...grpc.CallOption) (*cladefsdv1.AbortEphemeralPromotionResponse, error) {
+	return &cladefsdv1.AbortEphemeralPromotionResponse{}, nil
 }
 
 func (c *strictVMCladefsClient) DeleteCell(_ context.Context, req *cladefsdv1.DeleteCellRequest, _ ...grpc.CallOption) (*cladefsdv1.DeleteCellResponse, error) {

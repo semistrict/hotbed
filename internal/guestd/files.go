@@ -289,3 +289,181 @@ func (s *Server) DownloadFiles(ctx context.Context, req *guestdv1.DownloadFilesR
 	defer root.Close()
 	return filearchive.Stream(ctx, root, srcs, stream.Send)
 }
+
+const maxPutFileBytes = maxControlMsgBytes - (1 << 20)
+
+// PutFile writes or appends bytes to an absolute guest path ("/work" resolves
+// to s.workDir). Non-append writes replace the target atomically via a temp
+// file in the same directory so concurrent readers never observe partial files.
+func (s *Server) PutFile(_ context.Context, req *guestdv1.PutFileRequest) (*guestdv1.PutFileResponse, error) {
+	p := req.GetPath()
+	if !filepath.IsAbs(p) {
+		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Sprintf("guest path %q is not absolute", p))
+	}
+	clean := filepath.Clean(p)
+	if clean == "/" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, "cannot write to /")
+	}
+	if len(req.GetData()) > maxPutFileBytes {
+		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Sprintf("file exceeds maximum size of %d bytes", maxPutFileBytes))
+	}
+	target := s.resolveWorkDir(clean)
+	dir := filepath.Dir(target)
+	uid, gid := s.resolveIdentity("", int(req.GetUid()), int(req.GetGid()))
+	chown := os.Geteuid() == 0 && (uid > 0 || gid > 0)
+
+	if req.GetMkdirParents() {
+		if err := mkdirAllChown(dir, 0o755, chown, uid, gid); err != nil {
+			return nil, connect.NewError(connect.CodeInternal, fmt.Sprintf("mkdir %s: %v", filepath.Dir(clean), err))
+		}
+	} else {
+		fi, err := os.Stat(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, connect.NewError(connect.CodeNotFound, fmt.Sprintf("parent directory %s does not exist", filepath.Dir(clean)))
+		}
+		if err != nil {
+			return nil, connect.NewError(connect.CodeInternal, fmt.Sprintf("stat %s: %v", filepath.Dir(clean), err))
+		}
+		if !fi.IsDir() {
+			return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Sprintf("parent %s is not a directory", filepath.Dir(clean)))
+		}
+	}
+
+	mode := os.FileMode(req.GetMode()) & os.ModePerm
+	if mode == 0 {
+		mode = 0o644
+	}
+
+	if req.GetAppend() {
+		_, statErr := os.Lstat(target)
+		existed := statErr == nil
+		f, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_APPEND, mode)
+		if err != nil {
+			return nil, mapFileErr("open", clean, err)
+		}
+		_, werr := f.Write(req.GetData())
+		if !existed && werr == nil {
+			_ = f.Chmod(mode)
+			if chown {
+				_ = f.Chown(uid, gid)
+			}
+		}
+		fi, serr := f.Stat()
+		cerr := f.Close()
+		if err := errors.Join(werr, cerr); err != nil {
+			return nil, mapFileErr("write", clean, err)
+		}
+		var size int64
+		if serr == nil {
+			size = fi.Size()
+		}
+		return &guestdv1.PutFileResponse{Path: clean, SizeBytes: size}, nil
+	}
+
+	tmp, err := os.CreateTemp(dir, ".hotbed-put-*")
+	if err != nil {
+		return nil, mapFileErr("create temp for", clean, err)
+	}
+	tmpPath := tmp.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(req.GetData()); err != nil {
+		_ = tmp.Close()
+		return nil, mapFileErr("write", clean, err)
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
+		return nil, mapFileErr("chmod", clean, err)
+	}
+	if chown {
+		_ = tmp.Chown(uid, gid)
+	}
+	if err := tmp.Close(); err != nil {
+		return nil, mapFileErr("close", clean, err)
+	}
+	if err := os.Rename(tmpPath, target); err != nil {
+		return nil, mapFileErr("rename", clean, err)
+	}
+	cleanupTmp = false
+	return &guestdv1.PutFileResponse{Path: clean, SizeBytes: int64(len(req.GetData()))}, nil
+}
+
+// DeleteFile removes a file or directory at an absolute guest path.
+func (s *Server) DeleteFile(_ context.Context, req *guestdv1.DeleteFileRequest) (*guestdv1.DeleteFileResponse, error) {
+	p := req.GetPath()
+	if !filepath.IsAbs(p) {
+		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Sprintf("guest path %q is not absolute", p))
+	}
+	clean := filepath.Clean(p)
+	if clean == "/" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, "cannot delete /")
+	}
+	target := s.resolveWorkDir(clean)
+	if _, err := os.Lstat(target); errors.Is(err, os.ErrNotExist) {
+		if req.GetForce() {
+			return &guestdv1.DeleteFileResponse{Path: clean, Deleted: false}, nil
+		}
+		return nil, connect.NewError(connect.CodeNotFound, fmt.Sprintf("%s: no such file or directory", clean))
+	} else if err != nil {
+		return nil, mapFileErr("stat", clean, err)
+	}
+
+	var err error
+	if req.GetRecursive() {
+		err = os.RemoveAll(target)
+	} else {
+		err = os.Remove(target)
+	}
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) && req.GetForce() {
+			return &guestdv1.DeleteFileResponse{Path: clean, Deleted: false}, nil
+		}
+		return nil, mapFileErr("delete", clean, err)
+	}
+	return &guestdv1.DeleteFileResponse{Path: clean, Deleted: true}, nil
+}
+
+func mkdirAllChown(dir string, mode os.FileMode, chown bool, uid, gid int) error {
+	if _, err := os.Stat(dir); err == nil {
+		return nil
+	}
+	var missing []string
+	cur := dir
+	for {
+		if _, err := os.Stat(cur); err == nil {
+			break
+		}
+		missing = append(missing, cur)
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	for i := len(missing) - 1; i >= 0; i-- {
+		if err := os.Mkdir(missing[i], mode); err != nil && !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		if chown {
+			_ = os.Chown(missing[i], uid, gid)
+		}
+	}
+	return nil
+}
+
+func mapFileErr(op, path string, err error) error {
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return connect.NewError(connect.CodeNotFound, fmt.Sprintf("%s %s: %v", op, path, err))
+	case errors.Is(err, os.ErrPermission):
+		return connect.NewError(connect.CodePermissionDenied, fmt.Sprintf("%s %s: %v", op, path, err))
+	case errors.Is(err, syscall.EISDIR), errors.Is(err, syscall.ENOTDIR), errors.Is(err, syscall.ENOTEMPTY):
+		return connect.NewError(connect.CodeInvalidArgument, fmt.Sprintf("%s %s: %v", op, path, err))
+	default:
+		return connect.NewError(connect.CodeInternal, fmt.Sprintf("%s %s: %v", op, path, err))
+	}
+}

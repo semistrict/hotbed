@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"math"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -73,6 +74,9 @@ func (e *Engine) CreateWorkspace(ctx context.Context, req *pb.CreateWorkspaceReq
 	}
 	if b := e.cladefs(); b != nil && wsRuntime == b.Kind() {
 		return e.createCladefsWorkspace(ctx, req, b)
+	}
+	if req.GetFromSnapshot() != "" || req.GetFromSnapshotCell() != nil {
+		return nil, api.Errorf(api.CodePlatformNotSupported, "workspace snapshots require a cladefs backend")
 	}
 	lock := e.projectLock(p.Name)
 	lock.Lock()
@@ -423,7 +427,7 @@ func (e *Engine) ReleaseWorkspace(ctx context.Context, id string) (retErr error)
 		return err
 	}
 	var w *workspace
-	var releaseDone, forkDone, captureDone chan struct{}
+	var releaseDone, forkDone, captureDone, snapshotDone chan struct{}
 	var forkCancel context.CancelFunc
 	var running []string
 	var shells []*activeShell
@@ -466,6 +470,7 @@ func (e *Engine) ReleaseWorkspace(ctx context.Context, id string) (retErr error)
 		forkDone = w.forkDone
 		forkCancel = w.forkCancel
 		captureDone = w.captureDone
+		snapshotDone = w.snapshotDone
 		for _, c := range e.commands {
 			if c.cmd().WorkspaceId == id && api.Live(c.cmd().State) {
 				running = append(running, c.cmd().Id)
@@ -540,6 +545,13 @@ func (e *Engine) ReleaseWorkspace(ctx context.Context, id string) (retErr error)
 	if captureDone != nil {
 		select {
 		case <-captureDone:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if snapshotDone != nil {
+		select {
+		case <-snapshotDone:
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -799,14 +811,28 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 	if err := validateID(h.WorkspaceId); err != nil {
 		return nil, err
 	}
-	e.mu.Lock()
-	w, ok := e.workspaces[h.WorkspaceId]
-	if !ok || w.ws().State == released || w.releasing {
+	var w *workspace
+	for {
+		e.mu.Lock()
+		var ok bool
+		w, ok = e.workspaces[h.WorkspaceId]
+		if !ok || w.ws().State == released || w.releasing {
+			e.mu.Unlock()
+			return nil, api.Errorf(api.CodeNotFound, "no workspace %s on this node", h.WorkspaceId)
+		}
+		if sd := w.snapshotDone; sd != nil {
+			e.mu.Unlock()
+			select {
+			case <-sd:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			continue
+		}
+		e.recordUserActivityLocked(e.now())
 		e.mu.Unlock()
-		return nil, api.Errorf(api.CodeNotFound, "no workspace %s on this node", h.WorkspaceId)
+		break
 	}
-	e.recordUserActivityLocked(e.now())
-	e.mu.Unlock()
 	w.sync.Lock()
 	defer w.sync.Unlock()
 	for {
@@ -1352,6 +1378,191 @@ func (e *Engine) DownloadFiles(ctx context.Context, id string, paths []string, s
 		srcs[i].Path = filearchive.RootRelative(srcs[i].Path)
 	}
 	return filearchive.Stream(ctx, root, srcs, send)
+}
+
+// resolveWorkspaceFilePath normalizes a file path in a workspace: relative
+// paths resolve under /work, absolute paths are cleaned, and "/" is refused.
+func resolveWorkspaceFilePath(raw string) (string, error) {
+	if raw == "" || strings.ContainsRune(raw, 0) {
+		return "", api.Errorf(api.CodeInvalidArgs, "file path is empty or invalid")
+	}
+	abs := raw
+	if !path.IsAbs(abs) {
+		abs = filearchive.WorkDir + "/" + abs
+	}
+	abs = path.Clean(abs)
+	if abs == "/" {
+		return "", api.Errorf(api.CodeInvalidArgs, "refusing to modify workspace filesystem root /")
+	}
+	return abs, nil
+}
+
+// liveWorkspaceForFileOp checks that workspace id exists and is ready for file
+// reads/writes, returning its host volume path.
+func (e *Engine) liveWorkspaceForFileOp(id string) (string, error) {
+	if err := validateID(id); err != nil {
+		return "", err
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	w, ok := e.workspaces[id]
+	if !ok || w.ws().State == released || w.releasing {
+		return "", api.Errorf(api.CodeNotFound, "no workspace %s on this node", id)
+	}
+	if w.snapshotting {
+		return "", &api.Error{Code: api.CodeConflict, Message: "workspace " + id + " is being snapshotted", Retryable: true}
+	}
+	switch w.ws().State {
+	case preparing:
+		return "", &api.Error{Code: api.CodeConflict, Message: "workspace " + id + " is still preparing: " + w.ws().Reason, Retryable: true}
+	case failedWS:
+		return "", api.Errorf(api.CodeWorkspaceFailed, "workspace %s failed: %s", id, w.ws().Reason)
+	}
+	e.recordUserActivityLocked(e.now())
+	w.ws().LastActiveAt = e.nowMs()
+	return e.volPath(w.rec.Volume), nil
+}
+
+// PutFile writes or appends raw bytes to a file inside a live workspace.
+// For VM workspaces it writes inside the live guest via hotbed-guestd; for
+// host-mounted workspaces it confines writes inside os.OpenRoot(volPath).
+func (e *Engine) PutFile(ctx context.Context, req *pb.PutFileRequest) (*pb.PutFileResponse, error) {
+	absPath, err := resolveWorkspaceFilePath(req.GetPath())
+	if err != nil {
+		return nil, err
+	}
+	volPath, err := e.liveWorkspaceForFileOp(req.GetWorkspaceId())
+	if err != nil {
+		return nil, err
+	}
+	if e.usesRuntime(req.GetWorkspaceId()) {
+		return e.putFileViaRuntime(ctx, req.GetWorkspaceId(), absPath, req)
+	}
+	root, err := os.OpenRoot(volPath)
+	if err != nil {
+		return nil, fmt.Errorf("open workspace %s's volume: %w", req.GetWorkspaceId(), err)
+	}
+	defer root.Close()
+	rel := filearchive.RootRelative(absPath)
+	mode := os.FileMode(req.GetMode() & 0o7777)
+	if mode == 0 {
+		mode = 0o644
+	}
+	parent := path.Dir(rel)
+	if req.GetMkdirParents() && parent != "." && parent != "" {
+		if err := root.MkdirAll(parent, 0o755); err != nil {
+			return nil, api.Errorf(api.CodeInvalidArgs, "mkdir %s: %v", path.Dir(absPath), err)
+		}
+	}
+	if req.GetAppend() {
+		f, err := root.OpenFile(rel, os.O_CREATE|os.O_WRONLY|os.O_APPEND, mode)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, api.Errorf(api.CodeNotFound, "%s: %v", absPath, err)
+			}
+			return nil, api.Errorf(api.CodeInvalidArgs, "open %s: %v", absPath, err)
+		}
+		_, werr := f.Write(req.GetData())
+		cerr := f.Close()
+		if werr != nil {
+			return nil, fmt.Errorf("write %s: %w", absPath, werr)
+		}
+		if cerr != nil {
+			return nil, fmt.Errorf("close %s: %w", absPath, cerr)
+		}
+		if e.cred != nil {
+			_ = root.Chown(rel, int(e.cred.Uid), int(e.cred.Gid))
+		}
+		info, err := root.Stat(rel)
+		if err != nil {
+			return nil, fmt.Errorf("stat %s: %w", absPath, err)
+		}
+		return &pb.PutFileResponse{Path: absPath, SizeBytes: info.Size()}, nil
+	}
+	tmpName := ".hotbed-put-" + randomHex(8) + ".tmp"
+	tmpRel := tmpName
+	if parent != "." && parent != "" {
+		tmpRel = parent + "/" + tmpName
+	}
+	f, err := root.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, api.Errorf(api.CodeNotFound, "%s: %v", absPath, err)
+		}
+		return nil, api.Errorf(api.CodeInvalidArgs, "create temp file for %s: %v", absPath, err)
+	}
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = root.Remove(tmpRel)
+		}
+	}()
+	if _, err := f.Write(req.GetData()); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("write %s: %w", absPath, err)
+	}
+	if err := f.Close(); err != nil {
+		return nil, fmt.Errorf("close %s: %w", absPath, err)
+	}
+	if err := root.Chmod(tmpRel, mode); err != nil {
+		return nil, fmt.Errorf("chmod %s: %w", absPath, err)
+	}
+	if e.cred != nil {
+		_ = root.Chown(tmpRel, int(e.cred.Uid), int(e.cred.Gid))
+	}
+	if err := root.Rename(tmpRel, rel); err != nil {
+		return nil, api.Errorf(api.CodeInvalidArgs, "replace %s: %v", absPath, err)
+	}
+	cleanupTmp = false
+	return &pb.PutFileResponse{Path: absPath, SizeBytes: int64(len(req.GetData()))}, nil
+}
+
+// DeleteFile removes a file or (when recursive is true) directory inside a
+// live workspace.
+func (e *Engine) DeleteFile(ctx context.Context, req *pb.DeleteFileRequest) (*pb.DeleteFileResponse, error) {
+	absPath, err := resolveWorkspaceFilePath(req.GetPath())
+	if err != nil {
+		return nil, err
+	}
+	volPath, err := e.liveWorkspaceForFileOp(req.GetWorkspaceId())
+	if err != nil {
+		return nil, err
+	}
+	if e.usesRuntime(req.GetWorkspaceId()) {
+		return e.deleteFileViaRuntime(ctx, req.GetWorkspaceId(), absPath, req.GetRecursive(), req.GetForce())
+	}
+	root, err := os.OpenRoot(volPath)
+	if err != nil {
+		return nil, fmt.Errorf("open workspace %s's volume: %w", req.GetWorkspaceId(), err)
+	}
+	defer root.Close()
+	rel := filearchive.RootRelative(absPath)
+	info, err := root.Lstat(rel)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if req.GetForce() {
+				return &pb.DeleteFileResponse{Path: absPath, Deleted: false}, nil
+			}
+			return nil, api.Errorf(api.CodeNotFound, "%s: %v", absPath, err)
+		}
+		return nil, api.Errorf(api.CodeInvalidArgs, "stat %s: %v", absPath, err)
+	}
+	if info.IsDir() && !req.GetRecursive() {
+		return nil, api.Errorf(api.CodeInvalidArgs, "%s is a directory (pass recursive to delete)", absPath)
+	}
+	if req.GetRecursive() {
+		if err := root.RemoveAll(rel); err != nil {
+			return nil, fmt.Errorf("remove %s: %w", absPath, err)
+		}
+	} else {
+		if err := root.Remove(rel); err != nil {
+			if errors.Is(err, os.ErrNotExist) && req.GetForce() {
+				return &pb.DeleteFileResponse{Path: absPath, Deleted: false}, nil
+			}
+			return nil, fmt.Errorf("remove %s: %w", absPath, err)
+		}
+	}
+	return &pb.DeleteFileResponse{Path: absPath, Deleted: true}, nil
 }
 
 // repoPath splits path, below /work, into the repo of repos it is in and

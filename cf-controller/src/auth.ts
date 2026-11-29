@@ -145,7 +145,19 @@ export function getCookie(req: Request, name: string): string | null {
 	return null;
 }
 
+export const HOTBED_AUTH_HEADER = "X-Hotbed-Authorization";
+
 export function getBearerToken(req: Request): string {
+	// Callers proxying requests that carry their own upstream Authorization
+	// header (e.g. /proxy/{workspace}/{port}/*) can supply Hotbed's credential
+	// in X-Hotbed-Authorization so Authorization passes through to the guest.
+	const explicit = req.headers.get(HOTBED_AUTH_HEADER) ?? "";
+	if (explicit) {
+		if (explicit.toLowerCase().startsWith("bearer ")) {
+			return explicit.slice(7).trim();
+		}
+		return explicit.trim();
+	}
 	const authHeader = req.headers.get("Authorization") ?? "";
 	if (authHeader.toLowerCase().startsWith("bearer ")) {
 		return authHeader.slice(7).trim();

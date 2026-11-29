@@ -290,12 +290,23 @@ export function candidateCost(c: Candidate, p?: Placement, archPref?: ArchPrefer
 	return candidateParts(c, p, archPref).reduce((sum, part) => sum + part.value, 0);
 }
 
-export function candidateUnfit(c: Candidate, p: Placement | undefined, hosts: string[]): string {
+export function candidateUnfit(
+	c: Candidate,
+	p: Placement | undefined,
+	hosts: string[],
+	requiredCapability?: string,
+): string {
 	if (!c.view.online || !c.view.hb) {
 		return `${c.host} is offline`;
 	}
 	if (hosts.length > 0 && !hosts.includes(c.host)) {
 		return `${c.host} keeps no bases of the project`;
+	}
+	if (requiredCapability) {
+		const caps = c.view.hb.resources?.capabilities ?? [];
+		if (!caps.includes(requiredCapability)) {
+			return `${c.host} does not support ${requiredCapability} yet (worker upgrade pending)`;
+		}
 	}
 	// Each reason a node can't take the run ends with the requirement that
 	// excludes it, so a caller can tell which to loosen.
@@ -357,7 +368,12 @@ export function cpuCount(list: string): number {
 	return n;
 }
 
-function fitsOnline(c: Candidate, p: Placement | undefined, hosts: string[]): boolean {
+function fitsOnline(
+	c: Candidate,
+	p: Placement | undefined,
+	hosts: string[],
+	requiredCapability?: string,
+): boolean {
 	const synth: Candidate = {
 		...c,
 		view: {
@@ -366,7 +382,7 @@ function fitsOnline(c: Candidate, p: Placement | undefined, hosts: string[]): bo
 			hb: c.view.hb ?? create(HeartbeatRequestSchema, { resources: c.view.node.resources }),
 		},
 	};
-	return candidateUnfit(synth, p, hosts) === "";
+	return candidateUnfit(synth, p, hosts, requiredCapability) === "";
 }
 
 export function buildCandidates(
@@ -480,8 +496,9 @@ function refusal(
 	p: Placement | undefined,
 	hosts: string[],
 	stuck: boolean,
+	requiredCapability?: string,
 ): HotbedError {
-	const why = scope.map((c) => candidateUnfit(c, p, hosts));
+	const why = scope.map((c) => candidateUnfit(c, p, hosts, requiredCapability));
 	let code: HotbedError["code"] = ErrorCode.InvalidArgs;
 	let retryable = false;
 	let message = `no node can take the run: ${why.join("; ")}`;
@@ -495,7 +512,10 @@ function refusal(
 		suggestion =
 			"run it from a checkout of the repo, which it then syncs wherever it goes, or hotbed workspace release the workspace to start over elsewhere";
 	}
-	if (scope.length === 0 || scope.some((c) => !c.view.online && fitsOnline(c, p, hosts))) {
+	if (
+		scope.length === 0 ||
+		scope.some((c) => !c.view.online && fitsOnline(c, p, hosts, requiredCapability))
+	) {
 		code = ErrorCode.WorkerUnreachable;
 		retryable = true;
 	}
@@ -567,9 +587,10 @@ export function chooseCandidate(
 	p: Placement | undefined,
 	hosts: string[],
 	syncs: boolean,
-	opts?: { waitForCapacity?: boolean },
+	opts?: { waitForCapacity?: boolean; requiredCapability?: string },
 ): ChooseResult {
 	const waitForCapacity = Boolean(opts?.waitForCapacity);
+	const reqCap = opts?.requiredCapability;
 	let scope = cs;
 	if (p?.node) {
 		scope = cs.filter((c) => c.host === p.node);
@@ -582,7 +603,7 @@ export function chooseCandidate(
 			};
 		}
 	}
-	const fits = (c: Candidate) => candidateUnfit(c, p, hosts) === "";
+	const fits = (c: Candidate) => candidateUnfit(c, p, hosts, reqCap) === "";
 	const allFit = scope.filter(fits);
 	const archPref = preferredArchFor(allFit, p);
 	const held = scope.filter((c) => c.mine !== "");
@@ -598,13 +619,13 @@ export function chooseCandidate(
 				archPref,
 			);
 		}
-		const away = held.filter((c) => !c.view.online && fitsOnline(c, p, hosts));
+		const away = held.filter((c) => !c.view.online && fitsOnline(c, p, hosts, reqCap));
 		if (away.length > 0) {
-			return { why: "", err: refusal(away, p, hosts, true) };
+			return { why: "", err: refusal(away, p, hosts, true, reqCap) };
 		}
 	}
 	if (allFit.length === 0) {
-		return { why: "", err: refusal(scope, p, hosts, false) };
+		return { why: "", err: refusal(scope, p, hosts, false, reqCap) };
 	}
 	return pickFromFit(
 		allFit,
@@ -623,10 +644,11 @@ export function buildPlacementDecision(
 	chosen: Candidate | undefined,
 	why: string,
 	err: HotbedError | undefined,
-	opts?: { noSync?: boolean; throwaway?: boolean },
+	opts?: { noSync?: boolean; throwaway?: boolean; requiredCapability?: string },
 ): PlacementDecision {
+	const reqCap = opts?.requiredCapability;
 	const archPref = preferredArchFor(
-		cs.filter((c) => (!p?.node || c.host === p.node) && candidateUnfit(c, p, hosts) === ""),
+		cs.filter((c) => (!p?.node || c.host === p.node) && candidateUnfit(c, p, hosts, reqCap) === ""),
 		p,
 	);
 	const d = create(PlacementDecisionSchema, {
@@ -642,7 +664,7 @@ export function buildPlacementDecision(
 		const unfit =
 			p?.node && c.host !== p.node
 				? `the run asked for ${p.node} (--node)`
-				: candidateUnfit(c, p, hosts);
+				: candidateUnfit(c, p, hosts, reqCap);
 		const pc = create(PlacementCandidateSchema, {
 			nodeId: c.view.node.id,
 			hostname: c.host,

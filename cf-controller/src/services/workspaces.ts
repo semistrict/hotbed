@@ -3,6 +3,7 @@ import { clone, create, type MessageShape } from "@bufbuild/protobuf";
 import {
 	DaemonLogLevel,
 	BaseState,
+	CladefsCellSchema,
 	CommandInterventionSchema,
 	CommandLogSchema,
 	CommandProfileSchema,
@@ -11,6 +12,10 @@ import {
 	CommandState,
 	CreateWorkspaceRequestSchema,
 	DaemonLogSourceSchema,
+	DeleteFileRequestSchema,
+	DeleteFileResponseSchema,
+	DeleteWorkspaceSnapshotRequestSchema,
+	DeleteWorkspaceSnapshotResponseSchema,
 	FileContentSchema,
 	GetCommandRequestSchema,
 	GetDaemonLogsRequestSchema,
@@ -33,16 +38,22 @@ import {
 	ListCommandsResponseSchema,
 	ListFilesRequestSchema,
 	ListFilesResponseSchema,
+	ListWorkspaceSnapshotsResponseSchema,
 	ListWorkspacesResponseSchema,
 	OpenShellRequestSchema,
 	OpenShellResponseSchema,
 	PauseCommandRequestSchema,
 	PlacementDecisionSchema,
 	PlacementSchema,
+	PrepareSnapshotRequestSchema,
+	PrepareSnapshotResponseSchema,
+	PutFileRequestSchema,
+	PutFileResponseSchema,
 	RebuiltSchema,
 	ReleaseWorkspaceRequestSchema,
 	ReleaseWorkspaceResponseSchema,
 	ResumeCommandRequestSchema,
+	SnapshotWorkspaceRequestSchema,
 	StartCommandRequestSchema,
 	RunCommandRequestSchema,
 	SampleCommandChunkSchema,
@@ -51,6 +62,7 @@ import {
 	TraceCommandChunkSchema,
 	TraceCommandRequestSchema,
 	WorkspaceSchema,
+	WorkspaceSnapshotSchema,
 	WatchWorkspaceRequestSchema,
 	SyncRequestSchema,
 	SyncResponseSchema,
@@ -111,7 +123,7 @@ export function shouldCaptureProjectBase(opts: {
 	nowMs: number;
 }): boolean {
 	const { req, hosted, latest, inFlight, captureIntervalMs, nowMs } = opts;
-	if (req.noCapture || req.placement?.bench) return false;
+	if (req.noCapture || req.fromSnapshot || req.placement?.bench) return false;
 	if (req.throwaway && !req.captureBase) return false;
 	if (req.captureBase) return true;
 	if (inFlight) return false;
@@ -136,6 +148,10 @@ const DIAGNOSE_RPC_TIMEOUT_MS = 90_000;
 // A sync's bundles pass through the controller to the worker, which applies
 // them: big checkouts over slow links take minutes.
 const SYNC_RPC_TIMEOUT_MS = 15 * 60_000;
+const SNAPSHOT_RPC_TIMEOUT_MS = 5 * 60_000;
+// Keep each forwarded PutFile payload comfortably below Cloudflare DO's 1 MiB
+// WebSocket frame limit (512 KiB raw -> ~683 KiB base64 in tunnel JSON).
+const PUT_FILE_CHUNK_BYTES = 512 * 1024;
 // Waiting QueryOutput calls (--wait, --until) are sliced into bounded worker
 // tunnel RPCs so a worker restart or silent tunnel drop never strands a call
 // for the full 10-minute wait budget.
@@ -592,7 +608,7 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 			captureIntervalMs: ctrl.baseCaptureIntervalMs(),
 			nowMs,
 		});
-		const sharedBase = req.fresh ? undefined : latest?.base;
+		const sharedBase = req.fresh || req.fromSnapshot ? undefined : latest?.base;
 		const fencingToken = ctrl.store.cladefs.nextFencingToken();
 		const fwd = create(CreateWorkspaceRequestSchema, {
 			repo: req.repo,
@@ -607,11 +623,15 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 			fencingToken,
 			throwaway: req.throwaway,
 			diskReserveBytes: req.placement?.diskEstimateBytes ?? 0n,
-			noCapture: req.noCapture || (req.placement?.bench ?? false),
+			noCapture: req.noCapture || Boolean(req.fromSnapshot) || (req.placement?.bench ?? false),
 			captureBase,
 			fresh: req.fresh,
 			baseCommit: req.baseCommit,
 			baseCommitTime: req.baseCommitTime,
+			fromSnapshot: req.fromSnapshot,
+			fromSnapshotCell: req.fromSnapshotCell
+				? clone(CladefsCellSchema, req.fromSnapshotCell)
+				: undefined,
 		});
 		const ok = ctrl.store.workspaces.addLive(
 			fwd.id,
@@ -886,6 +906,36 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 		}
 		const sess = ctrl.store.sessions.live(reqIn.sessionId, ctrl.now());
 		const req = withDiskEstimate(reqIn, ctrl.store.workspaces.diskEstimate(sess.project));
+		if (req.fromSnapshot) {
+			const snap = ctrl.store.snapshots.get(req.fromSnapshot);
+			if (!snap || !snap.cell || snap.cell.cell === 0n || snap.cell.version === 0n) {
+				throw hotbedError(
+					ErrorCode.NotFound,
+					`no workspace snapshot ${req.fromSnapshot}`,
+				).withSuggestion("hotbed workspace snapshots lists available snapshots");
+			}
+			const placement = req.placement ?? create(PlacementSchema);
+			if (snap.arch) {
+				if (placement.arch && placement.arch !== snap.arch) {
+					throw hotbedError(
+						ErrorCode.InvalidArgs,
+						`snapshot ${snap.id} is ${snap.arch}, which conflicts with --arch ${placement.arch}`,
+					);
+				}
+				placement.arch = snap.arch;
+			}
+			if (snap.runtime) {
+				if (requestedRt && requestedRt !== snap.runtime) {
+					throw hotbedError(
+						ErrorCode.InvalidArgs,
+						`snapshot ${snap.id} uses runtime ${snap.runtime}, which conflicts with --runtime ${requestedRt}`,
+					);
+				}
+				placement.runtime = snap.runtime;
+			}
+			req.placement = placement;
+			req.fromSnapshotCell = clone(CladefsCellSchema, snap.cell);
+		}
 		const skip = new Set<string>();
 		// Nodes skipped as they said they had no room (NODES_BUSY): once no
 		// other node can take the run, it waits for theirs, as for full nodes.
@@ -1058,9 +1108,12 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 						needProbe.push(w);
 						continue;
 					}
-					// --fresh or explicit --capture-base on an existing ephemeral
-					// workspace replaces it so the run starts on the requested cell.
-					if (!w.throwaway && (req.fresh || (req.captureBase && !found?.captureBase))) {
+					// --fresh, --from-snapshot, or explicit --capture-base on an existing
+					// ephemeral workspace replaces it so the run starts on the requested cell.
+					if (
+						!w.throwaway &&
+						(req.fresh || Boolean(req.fromSnapshot) || (req.captureBase && !found?.captureBase))
+					) {
 						needRelease.push(w);
 						continue;
 					}
@@ -1083,12 +1136,13 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 						ctrl.store.cladefs.hasSharedBase(p.name, arch, ctrl.cladefsTenantId, rt),
 					);
 				});
+				const requiredCapability = req.fromSnapshot ? "snapshots" : undefined;
 				const { chosen, runnerUp, raceImmediate, allBusy, busyHosts, why, err } = chooseCandidate(
 					cs,
 					req.placement,
 					p.hosts,
 					req.syncDir !== "",
-					{ waitForCapacity: req.waitForCapacity },
+					{ waitForCapacity: req.waitForCapacity, requiredCapability },
 				);
 				if (allBusy) {
 					return { kind: "done" as const, allBusy: true, busyHosts };
@@ -1104,6 +1158,7 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 					{
 						noSync: req.syncDir === "",
 						throwaway: req.throwaway,
+						requiredCapability,
 					},
 				);
 				d.sessionId = sess.id;
@@ -1537,6 +1592,218 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 			} catch (err) {
 				throw fromWorkerError(host, err);
 			}
+		},
+
+		async putFile(req) {
+			const { host, row } = workspaceOf(req.workspaceId);
+			try {
+				if (req.data.byteLength <= PUT_FILE_CHUNK_BYTES) {
+					return await ctrl.tunnel.callUnary(
+						row.node,
+						host,
+						"/hotbed.v1.WorkspaceService/PutFile",
+						PutFileRequestSchema,
+						req,
+						PutFileResponseSchema,
+						WORKER_RPC_TIMEOUT_MS,
+					);
+				}
+				// Transparently chunk payloads larger than 512 KiB so every tunnel
+				// WebSocket frame stays well below Cloudflare DO's 1 MiB limit.
+				let lastResp = create(PutFileResponseSchema, { path: req.path, sizeBytes: 0n });
+				for (let offset = 0; offset < req.data.byteLength; offset += PUT_FILE_CHUNK_BYTES) {
+					const end = Math.min(offset + PUT_FILE_CHUNK_BYTES, req.data.byteLength);
+					const chunkReq = create(PutFileRequestSchema, {
+						workspaceId: req.workspaceId,
+						path: req.path,
+						data: req.data.subarray(offset, end),
+						mode: req.mode,
+						mkdirParents: offset === 0 ? req.mkdirParents : false,
+						append: offset === 0 ? req.append : true,
+					});
+					lastResp = await ctrl.tunnel.callUnary(
+						row.node,
+						host,
+						"/hotbed.v1.WorkspaceService/PutFile",
+						PutFileRequestSchema,
+						chunkReq,
+						PutFileResponseSchema,
+						WORKER_RPC_TIMEOUT_MS,
+					);
+				}
+				return lastResp;
+			} catch (err) {
+				throw fromWorkerError(host, err);
+			}
+		},
+
+		async deleteFile(req) {
+			const { host, row } = workspaceOf(req.workspaceId);
+			try {
+				return await ctrl.tunnel.callUnary(
+					row.node,
+					host,
+					"/hotbed.v1.WorkspaceService/DeleteFile",
+					DeleteFileRequestSchema,
+					req,
+					DeleteFileResponseSchema,
+					WORKER_RPC_TIMEOUT_MS,
+				);
+			} catch (err) {
+				throw fromWorkerError(host, err);
+			}
+		},
+
+		async prepareSnapshot(req) {
+			const { host, row } = workspaceOf(req.workspaceId);
+			const nv = ctrl.views().find((v) => v.node.id === row.node);
+			const caps = nv?.hb?.resources?.capabilities ?? nv?.node.resources?.capabilities ?? [];
+			if (!caps.includes("snapshots")) {
+				throw hotbedError(
+					ErrorCode.PlatformNotSupported,
+					`worker ${host} does not support workspace snapshots yet (upgrade worker)`,
+				);
+			}
+			const fwd = create(PrepareSnapshotRequestSchema, {
+				workspaceId: req.workspaceId,
+				fencingToken: ctrl.store.cladefs.nextFencingToken(),
+			});
+			try {
+				return await ctrl.tunnel.callUnary(
+					row.node,
+					host,
+					"/hotbed.v1.WorkspaceService/PrepareSnapshot",
+					PrepareSnapshotRequestSchema,
+					fwd,
+					PrepareSnapshotResponseSchema,
+					SNAPSHOT_RPC_TIMEOUT_MS,
+				);
+			} catch (err) {
+				throw fromWorkerError(host, err);
+			}
+		},
+
+		async snapshotWorkspace(req) {
+			const { host, row } = workspaceOf(req.workspaceId);
+			const nv = ctrl.views().find((v) => v.node.id === row.node);
+			const caps = nv?.hb?.resources?.capabilities ?? nv?.node.resources?.capabilities ?? [];
+			if (!caps.includes("snapshots")) {
+				throw hotbedError(
+					ErrorCode.PlatformNotSupported,
+					`worker ${host} does not support workspace snapshots yet (upgrade worker)`,
+				);
+			}
+			const snapshotId = `snap-${newId()}`;
+			const fwd = create(SnapshotWorkspaceRequestSchema, {
+				workspaceId: req.workspaceId,
+				name: req.name,
+				stopCommands: req.stopCommands,
+				release: req.release,
+				snapshotId,
+				fencingToken: ctrl.store.cladefs.nextFencingToken(),
+			});
+			let snap;
+			try {
+				snap = await ctrl.tunnel.callUnary(
+					row.node,
+					host,
+					"/hotbed.v1.WorkspaceService/SnapshotWorkspace",
+					SnapshotWorkspaceRequestSchema,
+					fwd,
+					WorkspaceSnapshotSchema,
+					SNAPSHOT_RPC_TIMEOUT_MS,
+				);
+			} catch (err) {
+				throw fromWorkerError(host, err);
+			}
+			if (!snap.id) snap.id = snapshotId;
+			if (!snap.nodeId) snap.nodeId = row.node;
+			if (!snap.sessionId) snap.sessionId = row.session;
+			if (snap.createdAt === 0n) snap.createdAt = BigInt(ctrl.now());
+			ctrl.store.snapshots.put(snap);
+			if (req.release) {
+				ctrl.store.workspaces.release(row.id, ctrl.now());
+			}
+			return snap;
+		},
+
+		async getWorkspaceSnapshot(req) {
+			if (!req.id) {
+				throw hotbedError(ErrorCode.InvalidArgs, "snapshot id is required");
+			}
+			const snap = ctrl.store.snapshots.get(req.id);
+			if (!snap) {
+				throw hotbedError(ErrorCode.NotFound, `no workspace snapshot ${req.id}`).withSuggestion(
+					"hotbed workspace snapshots lists available snapshots",
+				);
+			}
+			return snap;
+		},
+
+		async listWorkspaceSnapshots(req) {
+			return create(ListWorkspaceSnapshotsResponseSchema, {
+				snapshots: ctrl.store.snapshots.list({
+					project: req.project || undefined,
+					workspaceId: req.workspaceId || undefined,
+					sessionId: req.sessionId || undefined,
+				}),
+			});
+		},
+
+		async deleteWorkspaceSnapshot(req) {
+			if (!req.id) {
+				throw hotbedError(ErrorCode.InvalidArgs, "snapshot id is required");
+			}
+			const snap = ctrl.store.snapshots.get(req.id);
+			if (!snap) {
+				throw hotbedError(ErrorCode.NotFound, `no workspace snapshot ${req.id}`).withSuggestion(
+					"hotbed workspace snapshots lists available snapshots",
+				);
+			}
+			const candidates = ctrl
+				.views()
+				.filter(
+					(nv) =>
+						nv.online &&
+						nv.tunnelConnected !== false &&
+						!nv.hb?.cladefsStore?.mismatch &&
+						(nv.hb?.resources?.capabilities ?? []).includes("snapshots"),
+				);
+			candidates.sort((a, b) => {
+				if (a.node.id === snap.nodeId) return -1;
+				if (b.node.id === snap.nodeId) return 1;
+				return 0;
+			});
+			let deletedImmediately = false;
+			if (snap.cell && candidates.length > 0) {
+				const target = candidates[0];
+				try {
+					await ctrl.tunnel.callUnary(
+						target.node.id,
+						target.node.hostname,
+						"/hotbed.v1.WorkspaceService/DeleteWorkspaceSnapshot",
+						DeleteWorkspaceSnapshotRequestSchema,
+						create(DeleteWorkspaceSnapshotRequestSchema, {
+							id: snap.id,
+							cell: clone(CladefsCellSchema, snap.cell),
+						}),
+						DeleteWorkspaceSnapshotResponseSchema,
+						WORKER_RPC_TIMEOUT_MS,
+					);
+					deletedImmediately = true;
+				} catch {
+					// Fall back to async heartbeat retirement below.
+				}
+			}
+			if (deletedImmediately) {
+				ctrl.store.snapshots.remove(snap.id);
+			} else {
+				ctrl.store.snapshots.markDeleted(snap.id, ctrl.now());
+			}
+			return create(DeleteWorkspaceSnapshotResponseSchema, {
+				id: snap.id,
+				deleted: true,
+			});
 		},
 
 		async runCommand(req) {

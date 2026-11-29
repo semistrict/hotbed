@@ -37,6 +37,13 @@
 | `hotbed workspace files` | Every repo's files, below `/work` (`REPO/path`), each `added`/`modified` against the base or unchanged |
 | `hotbed workspace file REPO/PATH` | A file's text and the lines it changed against the base |
 | `hotbed workspace download PATH... [-o DIR] [-w ID]` | Copies files and directories out of the workspace into `DIR` (default `.`), any size, with modes and symlinks: `REPO/path` below `/work`, or absolute |
+| `hotbed workspace put PATH [--text STR \| --file LOCAL \| --stdin] [--mode 0644] [--mkdir] [--append]` | Writes or appends text or binary bytes to a file in a live workspace (`REPO/path` below `/work`, or absolute) |
+| `hotbed workspace rm PATH [-r] [-f]` | Removes a file or directory (`-r`) in a live workspace (`-f` succeeds when missing) |
+| `hotbed workspace prepare-snapshot [-w ID]` | Pre-copies sealed extents of a live ephemeral workspace cell to object storage ahead of a snapshot |
+| `hotbed workspace snapshot [--name NAME] [--stop-commands] [--release] [-w ID]` | Quiesces a workspace and creates a durable CladeFS snapshot (`--release` also releases the workspace) |
+| `hotbed workspace snapshots [-p PROJECT] [-w ID] [--all]` | Lists durable workspace snapshots |
+| `hotbed workspace snapshot-show ID` | Shows one durable workspace snapshot and its CladeFS cell metadata |
+| `hotbed workspace snapshot-rm ID` | Deletes a durable workspace snapshot and its backing CladeFS bucket cell |
 | `hotbed workspace release` | Gives the workspace up; the session goes on, and its next run gets a new one |
 | `hotbed repo add ID URL [-p PROJECT]` | Registers a repo, attaching it to `PROJECT` (or auto-creating a project for it) |
 | `hotbed repo ls [-p PROJECT]` | Repos: where each project's code comes from (`-p`: only a project's repos) |

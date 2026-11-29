@@ -185,6 +185,26 @@ const (
 	// WorkspaceServiceDownloadFilesProcedure is the procedure name of the WorkspaceService's
 	// DownloadFiles RPC.
 	WorkspaceServiceDownloadFilesProcedure = "/hotbed.v1.WorkspaceService/DownloadFiles"
+	// WorkspaceServicePutFileProcedure is the procedure name of the WorkspaceService's PutFile RPC.
+	WorkspaceServicePutFileProcedure = "/hotbed.v1.WorkspaceService/PutFile"
+	// WorkspaceServiceDeleteFileProcedure is the procedure name of the WorkspaceService's DeleteFile
+	// RPC.
+	WorkspaceServiceDeleteFileProcedure = "/hotbed.v1.WorkspaceService/DeleteFile"
+	// WorkspaceServicePrepareSnapshotProcedure is the procedure name of the WorkspaceService's
+	// PrepareSnapshot RPC.
+	WorkspaceServicePrepareSnapshotProcedure = "/hotbed.v1.WorkspaceService/PrepareSnapshot"
+	// WorkspaceServiceSnapshotWorkspaceProcedure is the procedure name of the WorkspaceService's
+	// SnapshotWorkspace RPC.
+	WorkspaceServiceSnapshotWorkspaceProcedure = "/hotbed.v1.WorkspaceService/SnapshotWorkspace"
+	// WorkspaceServiceGetWorkspaceSnapshotProcedure is the procedure name of the WorkspaceService's
+	// GetWorkspaceSnapshot RPC.
+	WorkspaceServiceGetWorkspaceSnapshotProcedure = "/hotbed.v1.WorkspaceService/GetWorkspaceSnapshot"
+	// WorkspaceServiceListWorkspaceSnapshotsProcedure is the procedure name of the WorkspaceService's
+	// ListWorkspaceSnapshots RPC.
+	WorkspaceServiceListWorkspaceSnapshotsProcedure = "/hotbed.v1.WorkspaceService/ListWorkspaceSnapshots"
+	// WorkspaceServiceDeleteWorkspaceSnapshotProcedure is the procedure name of the WorkspaceService's
+	// DeleteWorkspaceSnapshot RPC.
+	WorkspaceServiceDeleteWorkspaceSnapshotProcedure = "/hotbed.v1.WorkspaceService/DeleteWorkspaceSnapshot"
 	// WorkspaceServiceRunCommandProcedure is the procedure name of the WorkspaceService's RunCommand
 	// RPC.
 	WorkspaceServiceRunCommandProcedure = "/hotbed.v1.WorkspaceService/RunCommand"
@@ -2421,6 +2441,57 @@ var (
 			IdempotencyLevel: connect.IdempotencyNoSideEffects,
 		}
 	})
+	workspaceServicePutFileSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("WorkspaceService").Methods().ByName("PutFile"),
+			Procedure:  WorkspaceServicePutFileProcedure,
+		}
+	})
+	workspaceServiceDeleteFileSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("WorkspaceService").Methods().ByName("DeleteFile"),
+			Procedure:  WorkspaceServiceDeleteFileProcedure,
+		}
+	})
+	workspaceServicePrepareSnapshotSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("WorkspaceService").Methods().ByName("PrepareSnapshot"),
+			Procedure:  WorkspaceServicePrepareSnapshotProcedure,
+		}
+	})
+	workspaceServiceSnapshotWorkspaceSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("WorkspaceService").Methods().ByName("SnapshotWorkspace"),
+			Procedure:  WorkspaceServiceSnapshotWorkspaceProcedure,
+		}
+	})
+	workspaceServiceGetWorkspaceSnapshotSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType:       connect.StreamTypeUnary,
+			Schema:           v1.File_hotbed_v1_hotbed_proto.Services().ByName("WorkspaceService").Methods().ByName("GetWorkspaceSnapshot"),
+			Procedure:        WorkspaceServiceGetWorkspaceSnapshotProcedure,
+			IdempotencyLevel: connect.IdempotencyIdempotent,
+		}
+	})
+	workspaceServiceListWorkspaceSnapshotsSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType:       connect.StreamTypeUnary,
+			Schema:           v1.File_hotbed_v1_hotbed_proto.Services().ByName("WorkspaceService").Methods().ByName("ListWorkspaceSnapshots"),
+			Procedure:        WorkspaceServiceListWorkspaceSnapshotsProcedure,
+			IdempotencyLevel: connect.IdempotencyIdempotent,
+		}
+	})
+	workspaceServiceDeleteWorkspaceSnapshotSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("WorkspaceService").Methods().ByName("DeleteWorkspaceSnapshot"),
+			Procedure:  WorkspaceServiceDeleteWorkspaceSnapshotProcedure,
+		}
+	})
 	workspaceServiceRunCommandSpec = sync.OnceValue(func() connect.Spec {
 		return connect.Spec{
 			StreamType: connect.StreamTypeUnary,
@@ -2592,6 +2663,30 @@ type WorkspaceServiceClient interface {
 	// controller relays it from the workspace's worker, at the pace its caller
 	// reads it.
 	DownloadFiles(context.Context, *v1.DownloadFilesRequest) (WorkspaceServiceDownloadFilesClientStream, error)
+	// PutFile writes or appends bytes to a file in a workspace (relative to
+	// /work, or absolute inside the workspace rootfs).
+	PutFile(context.Context, *v1.PutFileRequest) (*v1.PutFileResponse, error)
+	// DeleteFile removes a file or directory in a workspace (relative to /work,
+	// or absolute inside the workspace rootfs).
+	DeleteFile(context.Context, *v1.DeleteFileRequest) (*v1.DeleteFileResponse, error)
+	// PrepareSnapshot starts background pre-copy of a workspace's ephemeral
+	// cladefs cell into the shared bucket while the workspace stays live, so a
+	// subsequent SnapshotWorkspace cutover uploads only the final delta.
+	PrepareSnapshot(context.Context, *v1.PrepareSnapshotRequest) (*v1.PrepareSnapshotResponse, error)
+	// SnapshotWorkspace quiesces a workspace's cladefs cell (stopping its VM
+	// when running), promotes it from ephemeral to bucket-backed if needed,
+	// versions and syncs it to the shared bucket, and records a durable
+	// WorkspaceSnapshot that survives workspace release and session end.
+	// Unless release is set, the workspace is switched onto a fresh ephemeral
+	// fork of the snapshot so further work stays local-only.
+	SnapshotWorkspace(context.Context, *v1.SnapshotWorkspaceRequest) (*v1.WorkspaceSnapshot, error)
+	// GetWorkspaceSnapshot returns a durable workspace snapshot by ID.
+	GetWorkspaceSnapshot(context.Context, *v1.GetWorkspaceSnapshotRequest) (*v1.WorkspaceSnapshot, error)
+	// ListWorkspaceSnapshots lists durable workspace snapshots, newest first.
+	ListWorkspaceSnapshots(context.Context, *v1.ListWorkspaceSnapshotsRequest) (*v1.ListWorkspaceSnapshotsResponse, error)
+	// DeleteWorkspaceSnapshot deletes a durable workspace snapshot and its
+	// underlying cladefs bucket cell.
+	DeleteWorkspaceSnapshot(context.Context, *v1.DeleteWorkspaceSnapshotRequest) (*v1.DeleteWorkspaceSnapshotResponse, error)
 	RunCommand(context.Context, *v1.RunCommandRequest) (*v1.Command, error)
 	// OpenShell issues a single-use, short-lived SSH ticket for an interactive
 	// shell (or command) in a workspace on this worker.
@@ -2840,6 +2935,30 @@ type WorkspaceServiceHandler interface {
 	// controller relays it from the workspace's worker, at the pace its caller
 	// reads it.
 	DownloadFiles(context.Context, *v1.DownloadFilesRequest, WorkspaceServiceDownloadFilesServerStream) error
+	// PutFile writes or appends bytes to a file in a workspace (relative to
+	// /work, or absolute inside the workspace rootfs).
+	PutFile(context.Context, *v1.PutFileRequest) (*v1.PutFileResponse, error)
+	// DeleteFile removes a file or directory in a workspace (relative to /work,
+	// or absolute inside the workspace rootfs).
+	DeleteFile(context.Context, *v1.DeleteFileRequest) (*v1.DeleteFileResponse, error)
+	// PrepareSnapshot starts background pre-copy of a workspace's ephemeral
+	// cladefs cell into the shared bucket while the workspace stays live, so a
+	// subsequent SnapshotWorkspace cutover uploads only the final delta.
+	PrepareSnapshot(context.Context, *v1.PrepareSnapshotRequest) (*v1.PrepareSnapshotResponse, error)
+	// SnapshotWorkspace quiesces a workspace's cladefs cell (stopping its VM
+	// when running), promotes it from ephemeral to bucket-backed if needed,
+	// versions and syncs it to the shared bucket, and records a durable
+	// WorkspaceSnapshot that survives workspace release and session end.
+	// Unless release is set, the workspace is switched onto a fresh ephemeral
+	// fork of the snapshot so further work stays local-only.
+	SnapshotWorkspace(context.Context, *v1.SnapshotWorkspaceRequest) (*v1.WorkspaceSnapshot, error)
+	// GetWorkspaceSnapshot returns a durable workspace snapshot by ID.
+	GetWorkspaceSnapshot(context.Context, *v1.GetWorkspaceSnapshotRequest) (*v1.WorkspaceSnapshot, error)
+	// ListWorkspaceSnapshots lists durable workspace snapshots, newest first.
+	ListWorkspaceSnapshots(context.Context, *v1.ListWorkspaceSnapshotsRequest) (*v1.ListWorkspaceSnapshotsResponse, error)
+	// DeleteWorkspaceSnapshot deletes a durable workspace snapshot and its
+	// underlying cladefs bucket cell.
+	DeleteWorkspaceSnapshot(context.Context, *v1.DeleteWorkspaceSnapshotRequest) (*v1.DeleteWorkspaceSnapshotResponse, error)
 	RunCommand(context.Context, *v1.RunCommandRequest) (*v1.Command, error)
 	// OpenShell issues a single-use, short-lived SSH ticket for an interactive
 	// shell (or command) in a workspace on this worker.
@@ -2941,6 +3060,13 @@ func RegisterWorkspaceServiceHandler(server *connect.Server, svc WorkspaceServic
 		connect.Method{Spec: workspaceServiceListFilesSpec(), Handler: adapter.listFiles},
 		connect.Method{Spec: workspaceServiceGetFileSpec(), Handler: adapter.getFile},
 		connect.Method{Spec: workspaceServiceDownloadFilesSpec(), Handler: adapter.downloadFiles},
+		connect.Method{Spec: workspaceServicePutFileSpec(), Handler: adapter.putFile},
+		connect.Method{Spec: workspaceServiceDeleteFileSpec(), Handler: adapter.deleteFile},
+		connect.Method{Spec: workspaceServicePrepareSnapshotSpec(), Handler: adapter.prepareSnapshot},
+		connect.Method{Spec: workspaceServiceSnapshotWorkspaceSpec(), Handler: adapter.snapshotWorkspace},
+		connect.Method{Spec: workspaceServiceGetWorkspaceSnapshotSpec(), Handler: adapter.getWorkspaceSnapshot},
+		connect.Method{Spec: workspaceServiceListWorkspaceSnapshotsSpec(), Handler: adapter.listWorkspaceSnapshots},
+		connect.Method{Spec: workspaceServiceDeleteWorkspaceSnapshotSpec(), Handler: adapter.deleteWorkspaceSnapshot},
 		connect.Method{Spec: workspaceServiceRunCommandSpec(), Handler: adapter.runCommand},
 		connect.Method{Spec: workspaceServiceOpenShellSpec(), Handler: adapter.openShell},
 		connect.Method{Spec: workspaceServiceGetCommandSpec(), Handler: adapter.getCommand},
@@ -3097,6 +3223,34 @@ func (UnimplementedWorkspaceServiceHandler) DownloadFiles(context.Context, *v1.D
 	return connect.NewError(connect.CodeUnimplemented, "hotbed.v1.WorkspaceService.DownloadFiles is not implemented")
 }
 
+func (UnimplementedWorkspaceServiceHandler) PutFile(context.Context, *v1.PutFileRequest) (*v1.PutFileResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.WorkspaceService.PutFile is not implemented")
+}
+
+func (UnimplementedWorkspaceServiceHandler) DeleteFile(context.Context, *v1.DeleteFileRequest) (*v1.DeleteFileResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.WorkspaceService.DeleteFile is not implemented")
+}
+
+func (UnimplementedWorkspaceServiceHandler) PrepareSnapshot(context.Context, *v1.PrepareSnapshotRequest) (*v1.PrepareSnapshotResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.WorkspaceService.PrepareSnapshot is not implemented")
+}
+
+func (UnimplementedWorkspaceServiceHandler) SnapshotWorkspace(context.Context, *v1.SnapshotWorkspaceRequest) (*v1.WorkspaceSnapshot, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.WorkspaceService.SnapshotWorkspace is not implemented")
+}
+
+func (UnimplementedWorkspaceServiceHandler) GetWorkspaceSnapshot(context.Context, *v1.GetWorkspaceSnapshotRequest) (*v1.WorkspaceSnapshot, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.WorkspaceService.GetWorkspaceSnapshot is not implemented")
+}
+
+func (UnimplementedWorkspaceServiceHandler) ListWorkspaceSnapshots(context.Context, *v1.ListWorkspaceSnapshotsRequest) (*v1.ListWorkspaceSnapshotsResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.WorkspaceService.ListWorkspaceSnapshots is not implemented")
+}
+
+func (UnimplementedWorkspaceServiceHandler) DeleteWorkspaceSnapshot(context.Context, *v1.DeleteWorkspaceSnapshotRequest) (*v1.DeleteWorkspaceSnapshotResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.WorkspaceService.DeleteWorkspaceSnapshot is not implemented")
+}
+
 func (UnimplementedWorkspaceServiceHandler) RunCommand(context.Context, *v1.RunCommandRequest) (*v1.Command, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.WorkspaceService.RunCommand is not implemented")
 }
@@ -3251,6 +3405,62 @@ func (c *workspaceServiceClient) DownloadFiles(ctx context.Context, req *v1.Down
 		return WorkspaceServiceDownloadFilesClientStream{}, err
 	}
 	return WorkspaceServiceDownloadFilesClientStream{stream: stream}, nil
+}
+
+func (c *workspaceServiceClient) PutFile(ctx context.Context, req *v1.PutFileRequest) (*v1.PutFileResponse, error) {
+	var res v1.PutFileResponse
+	if err := c.client.CallUnary(ctx, workspaceServicePutFileSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *workspaceServiceClient) DeleteFile(ctx context.Context, req *v1.DeleteFileRequest) (*v1.DeleteFileResponse, error) {
+	var res v1.DeleteFileResponse
+	if err := c.client.CallUnary(ctx, workspaceServiceDeleteFileSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *workspaceServiceClient) PrepareSnapshot(ctx context.Context, req *v1.PrepareSnapshotRequest) (*v1.PrepareSnapshotResponse, error) {
+	var res v1.PrepareSnapshotResponse
+	if err := c.client.CallUnary(ctx, workspaceServicePrepareSnapshotSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *workspaceServiceClient) SnapshotWorkspace(ctx context.Context, req *v1.SnapshotWorkspaceRequest) (*v1.WorkspaceSnapshot, error) {
+	var res v1.WorkspaceSnapshot
+	if err := c.client.CallUnary(ctx, workspaceServiceSnapshotWorkspaceSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *workspaceServiceClient) GetWorkspaceSnapshot(ctx context.Context, req *v1.GetWorkspaceSnapshotRequest) (*v1.WorkspaceSnapshot, error) {
+	var res v1.WorkspaceSnapshot
+	if err := c.client.CallUnary(ctx, workspaceServiceGetWorkspaceSnapshotSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *workspaceServiceClient) ListWorkspaceSnapshots(ctx context.Context, req *v1.ListWorkspaceSnapshotsRequest) (*v1.ListWorkspaceSnapshotsResponse, error) {
+	var res v1.ListWorkspaceSnapshotsResponse
+	if err := c.client.CallUnary(ctx, workspaceServiceListWorkspaceSnapshotsSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *workspaceServiceClient) DeleteWorkspaceSnapshot(ctx context.Context, req *v1.DeleteWorkspaceSnapshotRequest) (*v1.DeleteWorkspaceSnapshotResponse, error) {
+	var res v1.DeleteWorkspaceSnapshotResponse
+	if err := c.client.CallUnary(ctx, workspaceServiceDeleteWorkspaceSnapshotSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
 }
 
 func (c *workspaceServiceClient) RunCommand(ctx context.Context, req *v1.RunCommandRequest) (*v1.Command, error) {
@@ -3509,6 +3719,90 @@ func (h workspaceServiceHandler) downloadFiles(ctx context.Context, _ connect.Sp
 		return err
 	}
 	return h.svc.DownloadFiles(ctx, &req, WorkspaceServiceDownloadFilesServerStream{stream: stream})
+}
+
+func (h workspaceServiceHandler) putFile(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.PutFileRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.PutFile(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h workspaceServiceHandler) deleteFile(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.DeleteFileRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.DeleteFile(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h workspaceServiceHandler) prepareSnapshot(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.PrepareSnapshotRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.PrepareSnapshot(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h workspaceServiceHandler) snapshotWorkspace(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.SnapshotWorkspaceRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.SnapshotWorkspace(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h workspaceServiceHandler) getWorkspaceSnapshot(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.GetWorkspaceSnapshotRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.GetWorkspaceSnapshot(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h workspaceServiceHandler) listWorkspaceSnapshots(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.ListWorkspaceSnapshotsRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.ListWorkspaceSnapshots(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h workspaceServiceHandler) deleteWorkspaceSnapshot(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.DeleteWorkspaceSnapshotRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.DeleteWorkspaceSnapshot(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
 }
 
 func (h workspaceServiceHandler) runCommand(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {

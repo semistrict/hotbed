@@ -211,6 +211,13 @@
 			"when": 1795961940780,
 			"tag": "0029_true_thaddeus_ross",
 			"breakpoints": true
+		},
+		{
+			"idx": 30,
+			"version": "6",
+			"when": 1795988823018,
+			"tag": "0030_shallow_scarecrow",
+			"breakpoints": true
 		}
 	]
 }

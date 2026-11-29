@@ -480,6 +480,11 @@ type workspace struct {
 	// this workspace's cladefs cell; captureDone closes when it finishes.
 	capturing   bool
 	captureDone chan struct{}
+	// snapshotting says SnapshotWorkspace is currently quiescing, promoting,
+	// versioning, and swapping/releasing this workspace's cladefs cell;
+	// snapshotDone closes when it finishes. Guarded by e.mu.
+	snapshotting bool
+	snapshotDone chan struct{}
 	// baseRequiresSteps says its project had setup steps when it forked, so
 	// auto-capture refuses it while it has none of them (rec.StepHashes): an
 	// unstepped bare OS image is never a project base.
@@ -706,10 +711,13 @@ func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 	}
 	if b := e.cladefs(); b != nil {
 		e.resources.Runtimes = b.Runtimes()
+		e.resources.Capabilities = []string{"http-proxy", "snapshots"}
 	} else if cfg.Runtime != nil {
 		e.resources.Runtimes = []string{cfg.Runtime.Kind()}
+		e.resources.Capabilities = []string{"http-proxy"}
 	} else {
 		e.resources.Runtimes = []string{runtime.KindCladefs}
+		e.resources.Capabilities = []string{"http-proxy"}
 	}
 	if cfg.Bench != nil {
 		e.resources.BenchCpus = cfg.Bench.CPUs().String()

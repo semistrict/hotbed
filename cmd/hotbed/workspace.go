@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 
 	"github.com/semistrict/hotbed/internal/api"
 	"github.com/semistrict/hotbed/internal/filearchive"
@@ -13,12 +14,19 @@ import (
 )
 
 type workspaceCmd struct {
-	Ls       workspaceLsCmd       `cmd:"" help:"List a session's workspaces, or every session's."`
-	Show     workspaceShowCmd     `cmd:"" help:"Show a session's workspace, as its worker has it now."`
-	Files    workspaceFilesCmd    `cmd:"" help:"List the files of every repo in a session's workspace (each path starts with its repo), and how each differs from its base."`
-	File     workspaceFileCmd     `cmd:"" help:"Print a file in a session's workspace, by its path below /work (hotbed/go.mod), with the lines it changed against its base."`
-	Download workspaceDownloadCmd `cmd:"" help:"Copy files and directories out of a session's workspace into a local directory, any size, byte for byte, with their modes and symlinks."`
-	Release  workspaceReleaseCmd  `cmd:"" help:"Release a session's workspace: stop its commands and delete it. The session goes on; its next run gets a new one."`
+	Ls              workspaceLsCmd              `cmd:"" help:"List a session's workspaces, or every session's."`
+	Show            workspaceShowCmd            `cmd:"" help:"Show a session's workspace, as its worker has it now."`
+	Files           workspaceFilesCmd           `cmd:"" help:"List the files of every repo in a session's workspace (each path starts with its repo), and how each differs from its base."`
+	File            workspaceFileCmd            `cmd:"" help:"Print a file in a session's workspace, by its path below /work (hotbed/go.mod), with the lines it changed against its base."`
+	Put             workspacePutCmd             `cmd:"" help:"Write or append a file in a live workspace, by its path below /work or absolute."`
+	Rm              workspaceRmCmd              `cmd:"" help:"Delete a file or directory in a live workspace, by its path below /work or absolute."`
+	Download        workspaceDownloadCmd        `cmd:"" help:"Copy files and directories out of a session's workspace into a local directory, any size, byte for byte, with their modes and symlinks."`
+	PrepareSnapshot workspacePrepareSnapshotCmd `cmd:"" name:"prepare-snapshot" help:"Pre-copy sealed extents of a live workspace's ephemeral cell to object storage ahead of a snapshot."`
+	Snapshot        workspaceSnapshotCmd        `cmd:"" help:"Create a durable CladeFS snapshot of a workspace that survives workspace release and session end."`
+	Snapshots       workspaceSnapshotsCmd       `cmd:"" help:"List durable workspace snapshots."`
+	SnapshotShow    workspaceSnapshotShowCmd    `cmd:"" name:"snapshot-show" help:"Show one durable workspace snapshot."`
+	SnapshotRm      workspaceSnapshotRmCmd      `cmd:"" name:"snapshot-rm" help:"Delete a durable workspace snapshot and its backing CladeFS cell."`
+	Release         workspaceReleaseCmd         `cmd:"" help:"Release a session's workspace: stop its commands and delete it. The session goes on; its next run gets a new one."`
 }
 
 type workspaceLsCmd struct {
@@ -207,4 +215,174 @@ func (c *workspaceReleaseCmd) Exec(ctx context.Context, d deps) (any, error) {
 		return nil, err
 	}
 	return releaseResult{ID: ws.Id, Project: ws.Project, Node: ws.Node, CockpitURL: d.cockpit.workspace(ws.Id)}, nil
+}
+
+type workspacePutCmd struct {
+	workspaceOfSession
+	Path         string `arg:"" help:"Destination path in the workspace: below /work (hotbed/foo.txt) or absolute (/var/lib/app.conf)."`
+	Text         string `xor:"source" help:"UTF-8 text content to write."`
+	File         string `short:"f" xor:"source" help:"Local file path to upload ('-' reads stdin)."`
+	Stdin        bool   `xor:"source" help:"Read raw file bytes from stdin."`
+	Mode         string `help:"Octal POSIX permission bits (e.g. 0644 or 0755; default 0644)."`
+	MkdirParents bool   `name:"mkdir" help:"Create missing parent directories."`
+	Append       bool   `help:"Append to the file instead of atomically replacing it."`
+}
+
+func (c *workspacePutCmd) Exec(ctx context.Context, d deps) (any, error) {
+	var data []byte
+	var err error
+	switch {
+	case c.File != "":
+		if c.File == "-" {
+			data, err = io.ReadAll(d.stdin)
+		} else {
+			p := c.File
+			if !filepath.IsAbs(p) {
+				if wd, werr := d.getwd(); werr == nil {
+					p = filepath.Join(wd, p)
+				}
+			}
+			data, err = os.ReadFile(p)
+		}
+		if err != nil {
+			return nil, api.Errorf(api.CodeInvalidArgs, "read input: %v", err)
+		}
+	case c.Stdin:
+		data, err = io.ReadAll(d.stdin)
+		if err != nil {
+			return nil, api.Errorf(api.CodeInvalidArgs, "read stdin: %v", err)
+		}
+	default:
+		data = []byte(c.Text)
+	}
+	var mode uint32
+	if c.Mode != "" {
+		v, err := strconv.ParseUint(c.Mode, 8, 32)
+		if err != nil {
+			return nil, api.Errorf(api.CodeInvalidArgs, "invalid --mode %q (want octal like 0644): %v", c.Mode, err)
+		}
+		mode = uint32(v)
+	}
+	ws, w, err := c.locate(ctx, d)
+	if err != nil {
+		return nil, err
+	}
+	return w.calls.PutFile(ctx, &pb.PutFileRequest{
+		WorkspaceId:  ws.Id,
+		Path:         c.Path,
+		Data:         data,
+		Mode:         mode,
+		MkdirParents: c.MkdirParents,
+		Append:       c.Append,
+	})
+}
+
+type workspaceRmCmd struct {
+	workspaceOfSession
+	Path      string `arg:"" help:"Path to remove in the workspace: below /work or absolute."`
+	Recursive bool   `short:"r" help:"Remove directories and their contents recursively."`
+	Force     bool   `short:"f" help:"Succeed when the path does not exist."`
+}
+
+func (c *workspaceRmCmd) Exec(ctx context.Context, d deps) (any, error) {
+	ws, w, err := c.locate(ctx, d)
+	if err != nil {
+		return nil, err
+	}
+	return w.calls.DeleteFile(ctx, &pb.DeleteFileRequest{
+		WorkspaceId: ws.Id,
+		Path:        c.Path,
+		Recursive:   c.Recursive,
+		Force:       c.Force,
+	})
+}
+
+type workspacePrepareSnapshotCmd struct{ workspaceOfSession }
+
+func (c *workspacePrepareSnapshotCmd) Exec(ctx context.Context, d deps) (any, error) {
+	ws, _, err := c.locate(ctx, d)
+	if err != nil {
+		return nil, err
+	}
+	cl, err := c.clients(d.http)
+	if err != nil {
+		return nil, err
+	}
+	return cl.workspaces.PrepareSnapshot(ctx, &pb.PrepareSnapshotRequest{WorkspaceId: ws.Id})
+}
+
+type workspaceSnapshotCmd struct {
+	workspaceOfSession
+	Name         string `help:"Optional human-readable label for the snapshot."`
+	StopCommands bool   `name:"stop-commands" help:"Stop any live commands and open shells in the workspace before quiescing it."`
+	Release      bool   `help:"Release the workspace once the snapshot is durable."`
+}
+
+func (c *workspaceSnapshotCmd) Exec(ctx context.Context, d deps) (any, error) {
+	ws, _, err := c.locate(ctx, d)
+	if err != nil {
+		return nil, err
+	}
+	cl, err := c.clients(d.http)
+	if err != nil {
+		return nil, err
+	}
+	return cl.workspaces.SnapshotWorkspace(ctx, &pb.SnapshotWorkspaceRequest{
+		WorkspaceId:  ws.Id,
+		Name:         c.Name,
+		StopCommands: c.StopCommands,
+		Release:      c.Release,
+	})
+}
+
+type workspaceSnapshotsCmd struct {
+	controllerClient
+	sessionFlag
+	Project   string `short:"p" help:"Filter snapshots to this project."`
+	Workspace string `short:"w" help:"Filter snapshots to this workspace ID."`
+	All       bool   `help:"List snapshots across every session and project."`
+}
+
+func (c *workspaceSnapshotsCmd) Exec(ctx context.Context, d deps) (any, error) {
+	var session string
+	if !c.All && c.Project == "" && c.Workspace == "" {
+		if s, err := c.sessionFlag.resolve(ctx, d); err == nil {
+			session = s
+		}
+	}
+	cl, err := c.clients(d.http)
+	if err != nil {
+		return nil, err
+	}
+	return cl.workspaces.ListWorkspaceSnapshots(ctx, &pb.ListWorkspaceSnapshotsRequest{
+		Project:     c.Project,
+		WorkspaceId: c.Workspace,
+		SessionId:   session,
+	})
+}
+
+type workspaceSnapshotShowCmd struct {
+	controllerClient
+	ID string `arg:"" help:"Snapshot ID (hotbed workspace snapshots lists them)."`
+}
+
+func (c *workspaceSnapshotShowCmd) Exec(ctx context.Context, d deps) (any, error) {
+	cl, err := c.clients(d.http)
+	if err != nil {
+		return nil, err
+	}
+	return cl.workspaces.GetWorkspaceSnapshot(ctx, &pb.GetWorkspaceSnapshotRequest{Id: c.ID})
+}
+
+type workspaceSnapshotRmCmd struct {
+	controllerClient
+	ID string `arg:"" help:"Snapshot ID to delete."`
+}
+
+func (c *workspaceSnapshotRmCmd) Exec(ctx context.Context, d deps) (any, error) {
+	cl, err := c.clients(d.http)
+	if err != nil {
+		return nil, err
+	}
+	return cl.workspaces.DeleteWorkspaceSnapshot(ctx, &pb.DeleteWorkspaceSnapshotRequest{Id: c.ID})
 }

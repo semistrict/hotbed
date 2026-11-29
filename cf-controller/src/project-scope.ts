@@ -85,14 +85,6 @@ export function hostedProject(ctrl: ControllerContext, p: Project): HostedProjec
 			`hotbed repo add NAME ${missing[0]} -p ${p.name} registers it; or hotbed project rm-repo ${p.name} --repo ${missing[0]}`,
 		);
 	}
-	if (hosted.repos.length === 0) {
-		throw hotbedError(
-			ErrorCode.NotFound,
-			`project ${p.name} holds no repos to check out`,
-		).withSuggestion(
-			`hotbed project add ${p.name} --repo REMOTE, then hotbed repo add NAME REMOTE`,
-		);
-	}
 	return hosted;
 }
 
@@ -108,7 +100,9 @@ export function hostingFor(
 	for (const p of projects) {
 		if (p.hosts.length > 0 && !p.hosts.includes(hostname)) continue;
 		const { hosted, missing } = hostedOf(p, repos, configRepo);
-		if (missing.length === 0 && hosted.repos.length > 0) out.push(hosted);
+		if (missing.length === 0 && (hosted.repos.length > 0 || hosted.steps.length > 0)) {
+			out.push(hosted);
+		}
 	}
 	return { projects: out, release: ctrl.store.nodeState.toRelease(nodeId) };
 }

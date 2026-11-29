@@ -50,6 +50,16 @@ type tunnelDownMessage struct {
 	Kind      string `json:"kind,omitempty"`
 	Workspace string `json:"workspace,omitempty"`
 	Port      int    `json:"port,omitempty"`
+	// HTTP and WebSocket port proxy fields (http_req, ws_open, ws_msg, ws_close).
+	Method      string      `json:"method,omitempty"`
+	Path        string      `json:"path,omitempty"`
+	Headers     [][2]string `json:"headers,omitempty"`
+	HasBody     bool        `json:"hasBody,omitempty"`
+	Protocols   []string    `json:"protocols,omitempty"`
+	Binary      bool        `json:"binary,omitempty"`
+	More        bool        `json:"more,omitempty"`
+	CloseCode   int         `json:"closeCode,omitempty"`
+	CloseReason string      `json:"closeReason,omitempty"`
 }
 
 // pipeOpener opens the worker's end of a pipe the controller relays a
@@ -71,6 +81,15 @@ type tunnelUpMessage struct {
 	// Headers are the response headers the controller passes on to its
 	// caller (api.ProgressHeader), on a call's first message.
 	Headers map[string]string `json:"headers,omitempty"`
+	// HTTP and WebSocket port proxy response fields.
+	Status      int         `json:"status,omitempty"`
+	HeaderPairs [][2]string `json:"headerPairs,omitempty"`
+	Done        bool        `json:"done,omitempty"`
+	Protocol    string      `json:"protocol,omitempty"`
+	Binary      bool        `json:"binary,omitempty"`
+	More        bool        `json:"more,omitempty"`
+	CloseCode   int         `json:"closeCode,omitempty"`
+	CloseReason string      `json:"closeReason,omitempty"`
 }
 
 // tunnelHeaders are the response headers of h the controller passes on.
@@ -357,6 +376,8 @@ func serveTunnelOnceWithOptions(
 	sending := map[string]*tunnelQueue{}
 	// The pipes open, by ID: what the client sends each, in order.
 	piping := map[string]activePipe{}
+	// The proxied WebSockets open, by ID.
+	wsProxies := map[string]activePipe{}
 	var wg sync.WaitGroup
 	// As the connection ends, cancel every in-flight call and pipe and close
 	// their queues so their goroutines exit promptly before wg.Wait returns.
@@ -367,6 +388,9 @@ func serveTunnelOnceWithOptions(
 			q.closeEOF()
 		}
 		for _, p := range piping {
+			p.q.closeEOF()
+		}
+		for _, p := range wsProxies {
 			p.q.closeEOF()
 		}
 		inflightMu.Unlock()
@@ -392,12 +416,13 @@ func serveTunnelOnceWithOptions(
 			continue
 		}
 		switch req.Type {
-		case "rpc_cancel":
+		case "rpc_cancel", "http_cancel":
 			inflightMu.Lock()
 			cancel := inflight[req.ID]
 			delete(inflight, req.ID)
 			q := sending[req.ID]
 			delete(sending, req.ID)
+			delete(windows, req.ID)
 			inflightMu.Unlock()
 			if cancel != nil {
 				cancel(context.Canceled)
@@ -405,24 +430,25 @@ func serveTunnelOnceWithOptions(
 			if q != nil {
 				q.abort(context.Canceled)
 			}
-		case "rpc_ack":
+		case "rpc_ack", "http_ack":
 			inflightMu.Lock()
 			win := windows[req.ID]
 			inflightMu.Unlock()
 			if win != nil {
 				win.ack(req.Bytes)
 			}
-		case "rpc_send", "rpc_close_send":
+		case "rpc_send", "rpc_close_send", "http_req_body", "http_req_end":
+			isClose := req.Type == "rpc_close_send" || req.Type == "http_req_end"
 			inflightMu.Lock()
 			q, ok := sending[req.ID]
-			if ok && req.Type == "rpc_close_send" {
+			if ok && isClose {
 				delete(sending, req.ID)
 			}
 			inflightMu.Unlock()
 			if !ok {
 				continue
 			}
-			if req.Type == "rpc_close_send" {
+			if isClose {
 				q.closeEOF()
 				continue
 			}
@@ -432,7 +458,7 @@ func serveTunnelOnceWithOptions(
 				continue
 			}
 			if _, overflow := q.push(msg); overflow {
-				slog.Warn("aborting client-stream RPC after receive buffer overflow", "id", req.ID, "limit", clientStreamQueueSize)
+				slog.Warn("aborting client-stream/proxy request after receive buffer overflow", "id", req.ID, "type", req.Type, "limit", clientStreamQueueSize)
 				inflightMu.Lock()
 				cancel := inflight[req.ID]
 				delete(inflight, req.ID)
@@ -535,6 +561,85 @@ func serveTunnelOnceWithOptions(
 				}
 				dispatchTunnelRPC(callCtx, handler, r, win, callSend)
 			}(req)
+		case "http_req":
+			callCtx, callCancel := context.WithCancelCause(connCtx)
+			var win *streamWindow
+			if req.Window > 0 {
+				win = newStreamWindow(req.Window)
+			}
+			var bodyQ *tunnelQueue
+			if req.HasBody {
+				bodyQ = newTunnelQueue(clientStreamQueueSize)
+			}
+			inflightMu.Lock()
+			inflight[req.ID] = callCancel
+			if win != nil {
+				windows[req.ID] = win
+			}
+			if bodyQ != nil {
+				sending[req.ID] = bodyQ
+			}
+			inflightMu.Unlock()
+			proxySend := whileLive(connCtx, sendMsg)
+			wg.Add(1)
+			go func(r tunnelDownMessage) {
+				defer wg.Done()
+				defer func() {
+					callCancel(nil)
+					inflightMu.Lock()
+					delete(inflight, r.ID)
+					delete(windows, r.ID)
+					delete(sending, r.ID)
+					inflightMu.Unlock()
+				}()
+				serveHTTPProxy(callCtx, pipes, r, bodyQ, win, proxySend)
+			}(req)
+		case "ws_open":
+			in := newTunnelQueue(pipeQueueSize)
+			wsCtx, wsCancel := context.WithCancelCause(connCtx)
+			inflightMu.Lock()
+			wsProxies[req.ID] = activePipe{q: in, cancel: wsCancel}
+			inflightMu.Unlock()
+			wsSend := whileLive(connCtx, sendMsg)
+			wg.Add(1)
+			go func(r tunnelDownMessage) {
+				defer wg.Done()
+				defer func() {
+					wsCancel(nil)
+					inflightMu.Lock()
+					delete(wsProxies, r.ID)
+					inflightMu.Unlock()
+				}()
+				serveWSProxy(wsCtx, pipes, r, in, wsSend)
+			}(req)
+		case "ws_msg", "ws_close":
+			inflightMu.Lock()
+			p, ok := wsProxies[req.ID]
+			if ok && req.Type == "ws_close" {
+				delete(wsProxies, req.ID)
+			}
+			inflightMu.Unlock()
+			if !ok {
+				continue
+			}
+			frame := encodeWSInboundFrame(wsInboundFrame{
+				Close:       req.Type == "ws_close",
+				Binary:      req.Binary,
+				Body:        req.Body,
+				More:        req.More,
+				CloseCode:   req.CloseCode,
+				CloseReason: req.CloseReason,
+			})
+			if _, overflow := p.q.push(frame); overflow {
+				slog.Warn("closing proxied WebSocket after receive buffer overflow", "id", req.ID, "limit", pipeQueueSize)
+				inflightMu.Lock()
+				delete(wsProxies, req.ID)
+				inflightMu.Unlock()
+				p.cancel(errTunnelQueueOverflow)
+			}
+			if req.Type == "ws_close" {
+				p.q.closeEOF()
+			}
 		}
 	}
 }

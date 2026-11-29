@@ -308,6 +308,42 @@ func (g *GuestRuntime) DownloadFiles(ctx context.Context, wsID string, paths []s
 	return c.DownloadFiles(ctx, paths, send)
 }
 
+func (g *GuestRuntime) PutFile(ctx context.Context, wsID string, spec PutFileSpec) (*pb.PutFileResponse, error) {
+	c, err := g.client(ctx, wsID)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.PutFile(ctx, &guestdv1.PutFileRequest{
+		Path:         spec.Path,
+		Data:         spec.Data,
+		Mode:         spec.Mode,
+		MkdirParents: spec.MkdirParents,
+		Append:       spec.Append,
+		Uid:          int32(spec.UID),
+		Gid:          int32(spec.GID),
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &pb.PutFileResponse{Path: resp.GetPath(), SizeBytes: resp.GetSizeBytes()}, nil
+}
+
+func (g *GuestRuntime) DeleteFile(ctx context.Context, wsID, path string, recursive, force bool) (*pb.DeleteFileResponse, error) {
+	c, err := g.client(ctx, wsID)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.DeleteFile(ctx, &guestdv1.DeleteFileRequest{
+		Path:      path,
+		Recursive: recursive,
+		Force:     force,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &pb.DeleteFileResponse{Path: resp.GetPath(), Deleted: resp.GetDeleted()}, nil
+}
+
 func (g *GuestRuntime) DialPort(ctx context.Context, wsID string, port uint16) (net.Conn, error) {
 	c, err := g.vms.ClientFor(wsID)
 	if err != nil {

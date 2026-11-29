@@ -21,6 +21,7 @@ import (
 
 	cladefsdv1 "github.com/semistrict/cladefs/go/cladefsd/v1"
 
+	"github.com/semistrict/hotbed/internal/api"
 	"github.com/semistrict/hotbed/internal/baseimage"
 	"github.com/semistrict/hotbed/internal/cladefs"
 	"github.com/semistrict/hotbed/internal/cladefsconf"
@@ -28,6 +29,7 @@ import (
 	"github.com/semistrict/hotbed/internal/runtime"
 	"github.com/semistrict/hotbed/internal/statedir"
 	"github.com/semistrict/hotbed/internal/storage"
+	"github.com/semistrict/hotbed/internal/unit"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -91,6 +93,16 @@ type cladefsBackend interface {
 	// meta says what the base is built for and from; its Ref and BaseID are
 	// the capture's to set.
 	CaptureWorkspaceBase(ctx context.Context, wsID, project string, meta *projectBase) (*projectBase, *pb.CladefsCell, error)
+	// PrepareWorkspaceSnapshot pre-copies sealed extents of wsID's ephemeral
+	// cell to its home bucket while the workspace continues running.
+	PrepareWorkspaceSnapshot(ctx context.Context, wsID string, fencingToken uint64) (tenant, cell uint64, err error)
+	// SnapshotWorkspace quiesces wsID's VM/mount, promotes its ephemeral cell
+	// into its home bucket if needed, versions and syncs it durably (keepLast=0),
+	// drops the local bucket copy, and either detaches wsID (release=true) or
+	// forks a fresh ephemeral child cell for wsID (release=false).
+	SnapshotWorkspace(ctx context.Context, wsID string, fencingToken uint64, release bool) (*workspaceSnapshotResult, error)
+	// DeleteSnapshotCell deletes a durable snapshot's bucket cell.
+	DeleteSnapshotCell(ctx context.Context, cell *pb.CladefsCell) error
 	// DeleteWorkspace deletes the cell wsID ran on, once nothing runs on it.
 	DeleteWorkspace(ctx context.Context, wsID string) error
 	// CellDiskBytes is the disk cell takes of the node's: what cladefsd
@@ -507,6 +519,68 @@ func makeVersionAndSyncAfterStop(
 		}
 		delay = min(delay*2, time.Second)
 	}
+}
+
+// workspaceSnapshotResult is what a cladefsBackend's SnapshotWorkspace returns.
+type workspaceSnapshotResult struct {
+	SnapCell         *pb.CladefsCell
+	NewCell          *pb.CladefsCell
+	SegmentsUploaded uint64
+	ExtentsUploaded  uint64
+	BytesUploaded    uint64
+}
+
+// versionAndSyncSnapshot makes ref's next version with keepLast=0 and syncs it
+// to R2, retrying storage.ErrBusy right after a VM/mount stops.
+func (c *cladefsCore) versionAndSyncSnapshot(ctx context.Context, ref cladefs.CellRef) (uint64, error) {
+	return makeVersionAndSyncAfterStop(ctx, func(ctx context.Context) (uint64, error) {
+		return c.currentStore().MakeVersionAndSync(ctx, ref.Tenant, ref.Cell, 0)
+	}, 15*time.Second, 100*time.Millisecond)
+}
+
+// promoteAfterStop calls PromoteEphemeralCell, retrying storage.ErrBusy right
+// after a VM/mount stops while cladefsd finishes closing the cell session.
+func (c *cladefsCore) promoteAfterStop(ctx context.Context, tenant, cell, token uint64) (*cladefsdv1.PromoteEphemeralCellResponse, error) {
+	deadline := time.Now().Add(15 * time.Second)
+	delay := 100 * time.Millisecond
+	for {
+		resp, err := c.currentStore().PromoteEphemeralCell(ctx, tenant, cell, token)
+		if err == nil || !errors.Is(err, storage.ErrBusy) {
+			return resp, err
+		}
+		if ctx.Err() != nil || time.Now().After(deadline) {
+			return nil, err
+		}
+		slog.Warn("cladefsd cell still busy right after stop; retrying PromoteEphemeralCell", "tenant", tenant, "cell", cell, "retryIn", delay, "err", err)
+		t := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return nil, ctx.Err()
+		case <-t.C:
+		}
+		delay = min(delay*2, time.Second)
+	}
+}
+
+// DeleteSnapshotCell deletes a durable workspace snapshot's bucket cell.
+func (c *cladefsCore) DeleteSnapshotCell(ctx context.Context, cell *pb.CladefsCell) error {
+	if cell == nil || cell.GetCell() == 0 {
+		return api.Errorf(api.CodeInvalidArgs, "snapshot cell is required")
+	}
+	tenant := cell.GetTenant()
+	if tenant == 0 {
+		tenant = c.tenantID()
+	} else if c.tenantID() != 0 && tenant != c.tenantID() {
+		return api.Errorf(api.CodeInvalidArgs, "snapshot cell tenant %d does not match this worker's tenant %d", tenant, c.tenantID())
+	}
+	if err := c.currentStore().DeleteBucketCell(ctx, tenant, cell.GetCell()); err != nil {
+		if cladefs.IsGone(err) {
+			return nil
+		}
+		return fmt.Errorf("delete snapshot bucket cell %d/%d: %w", tenant, cell.GetCell(), err)
+	}
+	return nil
 }
 
 // EnsureProvisionedBaseImage returns the provisioned base image cell for
@@ -1229,104 +1303,127 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 		cell              *pb.CladefsCell
 		err               error
 	)
-	// Steps of its own, or its config repo's or repos', which p, as the
-	// controller sends it, does not list: never read, they may be there.
-	hasSteps := len(withKnown.GetSteps()) > 0 || !everRead
-	// Fast path: fork directly without polling git remotes or running
-	// freshen steps when a compatible stepped warm base exists, when
-	// --fresh explicitly asked for the bare OS image, or on a synced run
-	// for a project with no setup steps. Projects with setup steps and no
-	// compatible warm base MUST run ensureProjectBase so setup toolchains
-	// exist and bare OS images are never auto-captured as project bases
-	// (issue #23).
-	fastPath := projBase != nil || req.GetFresh() || (!hasSteps && req.GetSyncDir() != "")
-	if fastPath {
-		if projBase != nil {
-			fromRef = projBase.Ref
-			baseID = projBase.BaseID
-			baseSetupHash = projBase.SetupHash
-			baseStepHashes = maps.Clone(projBase.StepHashes)
-			baseSetupRevision = clonePtr(projBase.SetupRevision)
+	if snapCell := req.GetFromSnapshotCell(); snapCell != nil {
+		// Fork directly from an explicit durable workspace snapshot cell.
+		// Never fall back to a base image or auto-capture as a project base.
+		projBase = nil
+		tenant := snapCell.GetTenant()
+		if tenant == 0 {
+			tenant = b.tenantID()
+		}
+		if b.tenantID() != 0 && tenant != b.tenantID() {
+			err = fmt.Errorf("snapshot %s tenant %d does not match this worker's tenant %d", req.GetFromSnapshot(), tenant, b.tenantID())
+		} else if snapCell.GetCell() == 0 || snapCell.GetVersion() == 0 {
+			err = fmt.Errorf("snapshot %s has an invalid cell reference (%d/%d v%d)", req.GetFromSnapshot(), tenant, snapCell.GetCell(), snapCell.GetVersion())
 		} else {
-			fromRef, err = b.EnsureProvisionedBaseImage(forkCtx, baseSpec, prov)
-			baseID = "baseimage-" + baseKey
-			baseSetupRevision = proto.Int64(0)
+			fromRef = cladefs.CellRef{Tenant: tenant, Cell: snapCell.GetCell(), Version: snapCell.GetVersion()}
+			baseID = cmp.Or(req.GetFromSnapshot(), fmt.Sprintf("snapshot-%d-%d", snapCell.GetCell(), snapCell.GetVersion()))
+			cell, err = e.prepareCladefsCell(forkCtx, w, b, req.Id, fromRef, req.GetFencingToken(), false)
+			if err != nil && cladefs.IsGone(err) {
+				err = fmt.Errorf("snapshot %s (cell %d/%d v%d) is no longer available in cladefs: %w", baseID, tenant, snapCell.GetCell(), snapCell.GetVersion(), err)
+			}
 		}
-		// Never auto-capture a workspace that started from the bare OS
-		// image when the project defines setup steps.
-		if !noCapture && (!req.GetThrowaway() || req.GetCaptureBase()) && (!hasSteps || projBase != nil) {
-			captureBase = req.GetCaptureBase()
-		}
-		if err == nil {
-			cell, err = e.prepareCladefsCell(forkCtx, w, b, req.Id, fromRef, req.GetFencingToken(), captureBase)
-			if err == nil && projBase != nil {
-				// Hold and record an adopted shared base only after
-				// PrepareWorkspace actually forked it, so an unreachable
-				// remote cell can never poison this node's base cache.
-				projBase = b.heldBases().hold(p.Name, projBase, false, false)
-				e.recordWarmCladefsBase(p, projBase, goruntime.GOARCH)
-			} else if err != nil && projBase != nil && cladefs.IsGone(err) {
-				b.heldBases().forget(p.Name, projBase.Ref)
-				projBase = nil
-				baseSetupHash = ""
-				baseStepHashes = nil
+	} else {
+		// Steps of its own, or its config repo's or repos', which p, as the
+		// controller sends it, does not list: never read, they may be there.
+		// A repo-less project with no config repo has no git-defined steps to read.
+		hasSteps := len(withKnown.GetSteps()) > 0 || (!everRead && (len(p.GetRepos()) > 0 || p.GetConfigRepo() != nil))
+		// Fast path: fork directly without polling git remotes or running
+		// freshen steps when a compatible stepped warm base exists, when
+		// --fresh explicitly asked for the bare OS image, or on a synced/scratch
+		// run for a project with no setup steps. Projects with setup steps and no
+		// compatible warm base MUST run ensureProjectBase so setup toolchains
+		// exist and bare OS images are never auto-captured as project bases
+		// (issue #23).
+		fastPath := projBase != nil || req.GetFresh() || (!hasSteps && (req.GetSyncDir() != "" || len(p.GetRepos()) == 0))
+		if fastPath {
+			if projBase != nil {
+				fromRef = projBase.Ref
+				baseID = projBase.BaseID
+				baseSetupHash = projBase.SetupHash
+				baseStepHashes = maps.Clone(projBase.StepHashes)
+				baseSetupRevision = clonePtr(projBase.SetupRevision)
+			} else {
+				fromRef, err = b.EnsureProvisionedBaseImage(forkCtx, baseSpec, prov)
+				baseID = "baseimage-" + baseKey
 				baseSetupRevision = proto.Int64(0)
-				if !hasSteps {
-					baseID = "baseimage-" + baseKey
-					if imgRef, ierr := b.EnsureProvisionedBaseImage(forkCtx, baseSpec, prov); ierr == nil {
-						cell, err = e.prepareCladefsCell(forkCtx, w, b, req.Id, imgRef, req.GetFencingToken(), captureBase)
+			}
+			// Never auto-capture a workspace that started from the bare OS
+			// image when the project defines setup steps.
+			if !noCapture && (!req.GetThrowaway() || req.GetCaptureBase()) && (!hasSteps || projBase != nil) {
+				captureBase = req.GetCaptureBase()
+			}
+			if err == nil {
+				cell, err = e.prepareCladefsCell(forkCtx, w, b, req.Id, fromRef, req.GetFencingToken(), captureBase)
+				if err == nil && projBase != nil {
+					// Hold and record an adopted shared base only after
+					// PrepareWorkspace actually forked it, so an unreachable
+					// remote cell can never poison this node's base cache.
+					projBase = b.heldBases().hold(p.Name, projBase, false, false)
+					e.recordWarmCladefsBase(p, projBase, goruntime.GOARCH)
+				} else if err != nil && projBase != nil && cladefs.IsGone(err) {
+					b.heldBases().forget(p.Name, projBase.Ref)
+					projBase = nil
+					baseSetupHash = ""
+					baseStepHashes = nil
+					baseSetupRevision = proto.Int64(0)
+					if !hasSteps {
+						baseID = "baseimage-" + baseKey
+						if imgRef, ierr := b.EnsureProvisionedBaseImage(forkCtx, baseSpec, prov); ierr == nil {
+							cell, err = e.prepareCladefsCell(forkCtx, w, b, req.Id, imgRef, req.GetFencingToken(), captureBase)
+						} else {
+							err = ierr
+						}
 					} else {
-						err = ierr
+						// Stepped project lost its warm base cell: fall through
+						// to ensureProjectBase so setup steps run instead of
+						// serving or capturing an unstepped bare OS image.
+						captureBase = false
+						err = nil
+						fastPath = false
 					}
-				} else {
-					// Stepped project lost its warm base cell: fall through
-					// to ensureProjectBase so setup steps run instead of
-					// serving or capturing an unstepped bare OS image.
-					captureBase = false
-					err = nil
-					fastPath = false
 				}
 			}
 		}
-	}
-	if !fastPath {
-		// The base build reads p's setup now.
-		setup, perr := e.prepareProject(forkCtx, w, p)
-		err = perr
-		var baseRes ensureBaseResult
-		if err == nil {
-			baseSpec = setup.spec
-			baseKey = b.baseKeyFor(baseSpec)
-			e.awaitBase(w, true)
-			baseRes, err = b.ensureProjectBase(
-				forkCtx, setup.project, setup.heads, req.GetSharedBase(), baseSpec, prov, e.sandboxEnv(),
-				func(id string) { e.setPreparingWorkspaceBase(req.Id, id) },
-				e.startManagedFreshen,
-				ensureBaseOpts{
-					BeginBase:       e.beginManagedBase,
-					Budget:          e.freshenBudget,
-					Now:             e.now,
-					AllowBackground: false,
-					OnRequireBuild:  func() { e.cancelBgFreshen(p.Name) },
-					OnRetryWait:     func(why error, at time.Time) { e.waitForBaseRetry(w, why, at) },
-				},
-			)
-			e.awaitBase(w, false)
-		}
-		if err == nil {
-			projBase = baseRes.Base
-			baseID = projBase.BaseID
-			baseSetupHash = projBase.SetupHash
-			baseStepHashes = maps.Clone(projBase.StepHashes)
-			baseSetupRevision = clonePtr(projBase.SetupRevision)
-			note = baseRes.Note
-			e.recordWarmCladefsBase(setup.project, projBase, goruntime.GOARCH)
-			if !noCapture && (!req.GetThrowaway() || req.GetCaptureBase()) {
-				captureBase = req.GetCaptureBase()
+		if !fastPath {
+			// The base build reads p's setup now.
+			setup, perr := e.prepareProject(forkCtx, w, p)
+			err = perr
+			var baseRes ensureBaseResult
+			if err == nil {
+				baseSpec = setup.spec
+				baseKey = b.baseKeyFor(baseSpec)
+				e.awaitBase(w, true)
+				baseRes, err = b.ensureProjectBase(
+					forkCtx, setup.project, setup.heads, req.GetSharedBase(), baseSpec, prov, e.sandboxEnv(),
+					func(id string) { e.setPreparingWorkspaceBase(req.Id, id) },
+					e.startManagedFreshen,
+					ensureBaseOpts{
+						BeginBase:       e.beginManagedBase,
+						Budget:          e.freshenBudget,
+						Now:             e.now,
+						AllowBackground: false,
+						OnRequireBuild:  func() { e.cancelBgFreshen(p.Name) },
+						OnRetryWait:     func(why error, at time.Time) { e.waitForBaseRetry(w, why, at) },
+					},
+				)
+				e.awaitBase(w, false)
 			}
-			cell, err = e.prepareCladefsCell(forkCtx, w, b, req.Id, projBase.Ref, req.GetFencingToken(), captureBase)
-			if cladefs.IsGone(err) {
-				b.heldBases().forget(p.Name, projBase.Ref)
+			if err == nil {
+				projBase = baseRes.Base
+				baseID = projBase.BaseID
+				baseSetupHash = projBase.SetupHash
+				baseStepHashes = maps.Clone(projBase.StepHashes)
+				baseSetupRevision = clonePtr(projBase.SetupRevision)
+				note = baseRes.Note
+				e.recordWarmCladefsBase(setup.project, projBase, goruntime.GOARCH)
+				if !noCapture && (!req.GetThrowaway() || req.GetCaptureBase()) {
+					captureBase = req.GetCaptureBase()
+				}
+				cell, err = e.prepareCladefsCell(forkCtx, w, b, req.Id, projBase.Ref, req.GetFencingToken(), captureBase)
+				if cladefs.IsGone(err) {
+					b.heldBases().forget(p.Name, projBase.Ref)
+				}
 			}
 		}
 	}
@@ -1561,6 +1658,257 @@ func (e *Engine) dropCladefsWorkspace(ctx context.Context, b cladefsBackend, id 
 	if err := b.DeleteWorkspace(ctx, id); err != nil {
 		slog.Warn("delete a workspace's cladefs cell", "workspace", id, "err", err)
 	}
+}
+
+// PrepareSnapshot pre-copies sealed extents of a live ephemeral workspace cell
+// to its home bucket while the workspace stays running.
+func (e *Engine) PrepareSnapshot(ctx context.Context, req *pb.PrepareSnapshotRequest) (*pb.PrepareSnapshotResponse, error) {
+	wsID := req.GetWorkspaceId()
+	if err := validateID(wsID); err != nil {
+		return nil, err
+	}
+	b := e.cladefs()
+	if b == nil {
+		return nil, api.Errorf(api.CodePlatformNotSupported, "workspace snapshots require a cladefs backend")
+	}
+	e.mu.Lock()
+	w, ok := e.workspaces[wsID]
+	if !ok || w.ws().State == released || w.releasing {
+		e.mu.Unlock()
+		return nil, api.Errorf(api.CodeNotFound, "no workspace %s on this node", wsID)
+	}
+	if w.ws().Runtime != b.Kind() {
+		e.mu.Unlock()
+		return nil, api.Errorf(api.CodePlatformNotSupported, "workspace %s runtime %q does not support cladefs snapshots", wsID, w.ws().Runtime)
+	}
+	switch w.ws().State {
+	case preparing:
+		why := w.ws().Reason
+		e.mu.Unlock()
+		return nil, &api.Error{Code: api.CodeConflict, Message: "workspace " + wsID + " is still preparing: " + why, Retryable: true}
+	case failedWS:
+		why := w.ws().Reason
+		e.mu.Unlock()
+		return nil, api.Errorf(api.CodeWorkspaceFailed, "workspace %s failed: %s", wsID, why)
+	}
+	if w.snapshotting {
+		e.mu.Unlock()
+		return nil, &api.Error{Code: api.CodeConflict, Message: "workspace " + wsID + " is already being snapshotted", Retryable: true}
+	}
+	e.recordUserActivityLocked(e.now())
+	w.ws().LastActiveAt = e.nowMs()
+	e.mu.Unlock()
+
+	tenant, cell, err := b.PrepareWorkspaceSnapshot(ctx, wsID, req.GetFencingToken())
+	if err != nil {
+		return nil, fmt.Errorf("prepare snapshot for workspace %s: %w", wsID, err)
+	}
+	return &pb.PrepareSnapshotResponse{
+		WorkspaceId: wsID,
+		Tenant:      tenant,
+		Cell:        cell,
+	}, nil
+}
+
+// SnapshotWorkspace quiesces a workspace, promotes its ephemeral cell into its
+// home bucket if needed, versions and syncs it durably, and either releases
+// the workspace or swaps it onto a fresh ephemeral child cell.
+func (e *Engine) SnapshotWorkspace(ctx context.Context, req *pb.SnapshotWorkspaceRequest) (*pb.WorkspaceSnapshot, error) {
+	wsID := req.GetWorkspaceId()
+	if err := validateID(wsID); err != nil {
+		return nil, err
+	}
+	b := e.cladefs()
+	if b == nil {
+		return nil, api.Errorf(api.CodePlatformNotSupported, "workspace snapshots require a cladefs backend")
+	}
+
+	e.mu.Lock()
+	w, ok := e.workspaces[wsID]
+	if !ok || w.ws().State == released || w.releasing {
+		e.mu.Unlock()
+		return nil, api.Errorf(api.CodeNotFound, "no workspace %s on this node", wsID)
+	}
+	if w.ws().Runtime != b.Kind() {
+		e.mu.Unlock()
+		return nil, api.Errorf(api.CodePlatformNotSupported, "workspace %s runtime %q does not support cladefs snapshots", wsID, w.ws().Runtime)
+	}
+	switch w.ws().State {
+	case preparing:
+		why := w.ws().Reason
+		e.mu.Unlock()
+		return nil, &api.Error{Code: api.CodeConflict, Message: "workspace " + wsID + " is still preparing: " + why, Retryable: true}
+	case failedWS:
+		why := w.ws().Reason
+		e.mu.Unlock()
+		return nil, api.Errorf(api.CodeWorkspaceFailed, "workspace %s failed: %s", wsID, why)
+	}
+	if w.snapshotting {
+		e.mu.Unlock()
+		return nil, &api.Error{Code: api.CodeConflict, Message: "workspace " + wsID + " is already being snapshotted", Retryable: true}
+	}
+	var running []string
+	for _, c := range e.commands {
+		if c.cmd().WorkspaceId == wsID && api.Live(c.cmd().State) {
+			running = append(running, c.cmd().Id)
+		}
+	}
+	var shells []*activeShell
+	for _, sh := range e.shells {
+		if sh.workspaceID == wsID {
+			shells = append(shells, sh)
+		}
+	}
+	if (len(running) > 0 || len(shells) > 0) && !req.GetStopCommands() && !req.GetRelease() {
+		e.mu.Unlock()
+		return nil, api.Errorf(api.CodeConflict, "workspace %s has %d live command(s) and %d open shell(s)", wsID, len(running), len(shells)).
+			WithSuggestion("pass --stop-commands or --release to quiesce the workspace before snapshotting")
+	}
+	w.snapshotting = true
+	done := make(chan struct{})
+	w.snapshotDone = done
+	captureDone := w.captureDone
+	project := w.ws().Project
+	sessionID := w.ws().SessionId
+	wsRuntime := w.ws().Runtime
+	agent := w.ws().Agent
+	e.recordUserActivityLocked(e.now())
+	e.mu.Unlock()
+
+	defer func() {
+		e.mu.Lock()
+		w.snapshotting = false
+		if w.snapshotDone == done {
+			w.snapshotDone = nil
+		}
+		close(done)
+		e.stepSoon()
+		e.mu.Unlock()
+	}()
+
+	if captureDone != nil {
+		select {
+		case <-captureDone:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	for _, cid := range running {
+		if _, err := e.Stop(ctx, cid, "workspace snapshotted"); err != nil {
+			return nil, err
+		}
+	}
+	for _, sh := range shells {
+		sh.cancel()
+	}
+	for _, sh := range shells {
+		select {
+		case <-sh.done:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if err := e.tmpsGone(ctx, wsID); err != nil {
+		return nil, err
+	}
+
+	// Lock order matches ReleaseWorkspace: w.sync -> w.vm.
+	w.sync.Lock()
+	defer w.sync.Unlock()
+	w.vm.Lock()
+	defer w.vm.Unlock()
+
+	e.mu.Lock()
+	if w.ws().State == released || w.releasing {
+		e.mu.Unlock()
+		return nil, api.Errorf(api.CodeNotFound, "no workspace %s on this node", wsID)
+	}
+	e.mu.Unlock()
+
+	snapID := req.GetSnapshotId()
+	if snapID == "" {
+		snapID = "snap-" + randomHex(8)
+	}
+	res, err := b.SnapshotWorkspace(ctx, wsID, req.GetFencingToken(), req.GetRelease())
+	if err != nil {
+		if res != nil && res.SnapCell != nil {
+			// The snapshot cell is durable in the bucket; never leave the
+			// workspace record pointing at it or a future release could
+			// alias and delete the snapshot cell.
+			e.mu.Lock()
+			w.capturePending = false
+			w.rec.CaptureBase = false
+			w.ws().CaptureBase = false
+			w.ws().CladefsCell = nil
+			w.vmUsed, w.vmMeasured, w.vmBoot = false, false, unit.VMBoot{}
+			e.saveWorkspace(w, change{what: "snapshotted"})
+			e.mu.Unlock()
+		}
+		return nil, fmt.Errorf("snapshot workspace %s: %w", wsID, err)
+	}
+	if e.guest != nil {
+		e.guest.forgetVMCgroup(wsID)
+	}
+
+	now := e.nowMs()
+	e.mu.Lock()
+	w.capturePending = false
+	w.rec.CaptureBase = false
+	w.ws().CaptureBase = false
+	w.vmUsed, w.vmMeasured, w.vmBoot = false, false, unit.VMBoot{}
+	w.vmRetryAt = time.Time{}
+	w.ws().LastActiveAt = now
+	if req.GetRelease() {
+		w.ws().State = released
+		w.ws().CladefsCell = nil
+		w.rec.Volume = ""
+		e.saveWorkspace(w, change{
+			what:   "released",
+			detail: fmt.Sprintf("snapshotted %s (cell %d/%d v%d) and released", snapID, res.SnapCell.Tenant, res.SnapCell.Cell, res.SnapCell.Version),
+			feed:   feed(feedRelease, fmt.Sprintf("snapshot+release %s → %s · %s", wsID, snapID, agent), ref("workspace", wsID)),
+		})
+		e.dropSuperseded(project)
+		e.collectSoon()
+	} else {
+		w.ws().CladefsCell = res.NewCell
+		e.saveWorkspace(w, change{
+			what:   "snapshotted",
+			detail: fmt.Sprintf("snapshotted %s (cell %d/%d v%d)", snapID, res.SnapCell.Tenant, res.SnapCell.Cell, res.SnapCell.Version),
+			feed:   feed(feedBase, fmt.Sprintf("snapshot %s → %s", wsID, snapID), ref("workspace", wsID)),
+		})
+	}
+	e.mu.Unlock()
+
+	return &pb.WorkspaceSnapshot{
+		Id:               snapID,
+		Name:             req.GetName(),
+		Project:          project,
+		WorkspaceId:      wsID,
+		SessionId:        sessionID,
+		NodeId:           e.cfg.NodeID,
+		Arch:             res.SnapCell.Arch,
+		Runtime:          wsRuntime,
+		Cell:             res.SnapCell,
+		CreatedAt:        now,
+		SegmentsUploaded: res.SegmentsUploaded,
+		ExtentsUploaded:  res.ExtentsUploaded,
+		BytesUploaded:    res.BytesUploaded,
+	}, nil
+}
+
+// DeleteWorkspaceSnapshot deletes a durable snapshot's bucket cell on cladefs.
+func (e *Engine) DeleteWorkspaceSnapshot(ctx context.Context, req *pb.DeleteWorkspaceSnapshotRequest) (*pb.DeleteWorkspaceSnapshotResponse, error) {
+	b := e.cladefs()
+	if b == nil {
+		return nil, api.Errorf(api.CodePlatformNotSupported, "workspace snapshots require a cladefs backend")
+	}
+	if err := b.DeleteSnapshotCell(ctx, req.GetCell()); err != nil {
+		return nil, err
+	}
+	return &pb.DeleteWorkspaceSnapshotResponse{
+		Id:      req.GetId(),
+		Deleted: true,
+	}, nil
 }
 
 // reconnectStore waits for cladefsd, as ccfg reaches it, to answer probe,

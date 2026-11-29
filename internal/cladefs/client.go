@@ -556,6 +556,44 @@ func (s *Store) MakeVersionAndSync(ctx context.Context, tenant, cell uint64, kee
 	return ver, nil
 }
 
+// PrepareEphemeralPromotion starts background pre-copy of sealed own extents
+// of an ephemeral disk cell into its home bucket while the cell remains live.
+// token is the optional fencing token for the promoted cell's placement (0 uses
+// this host's default token).
+func (s *Store) PrepareEphemeralPromotion(ctx context.Context, tenant, cell, token uint64) error {
+	_, err := s.api.PrepareEphemeralPromotion(ctx, &cladefsdv1.PrepareEphemeralPromotionRequest{
+		Tenant: tenant,
+		Cell:   cell,
+		Token:  token,
+	})
+	return mapErr(fmt.Sprintf("prepare ephemeral promotion %d/%d", tenant, cell), err)
+}
+
+// PromoteEphemeralCell promotes a quiesced ephemeral disk cell into its home
+// bucket. The cell must be closed (VM stopped or cell released); returns
+// storage.ErrBusy if the cell is still open. Idempotent if already promoted.
+func (s *Store) PromoteEphemeralCell(ctx context.Context, tenant, cell, token uint64) (*cladefsdv1.PromoteEphemeralCellResponse, error) {
+	resp, err := s.api.PromoteEphemeralCell(ctx, &cladefsdv1.PromoteEphemeralCellRequest{
+		Tenant: tenant,
+		Cell:   cell,
+		Token:  token,
+	})
+	if err != nil {
+		return nil, mapErr(fmt.Sprintf("promote ephemeral cell %d/%d", tenant, cell), err)
+	}
+	return resp, nil
+}
+
+// AbortEphemeralPromotion cancels an in-progress PrepareEphemeralPromotion
+// while the cell continues running ephemerally.
+func (s *Store) AbortEphemeralPromotion(ctx context.Context, tenant, cell uint64) error {
+	_, err := s.api.AbortEphemeralPromotion(ctx, &cladefsdv1.AbortEphemeralPromotionRequest{
+		Tenant: tenant,
+		Cell:   cell,
+	})
+	return mapErr(fmt.Sprintf("abort ephemeral promotion %d/%d", tenant, cell), err)
+}
+
 // StatCell returns cladefsd's metadata and usage stats for (tenant, cell).
 func (s *Store) StatCell(ctx context.Context, tenant, cell uint64) (*cladefsdv1.StatCellResponse, error) {
 	resp, err := s.api.StatCell(ctx, &cladefsdv1.StatCellRequest{

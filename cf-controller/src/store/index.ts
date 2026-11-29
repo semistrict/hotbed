@@ -22,6 +22,7 @@ import { ReviewStore } from "./reviews.ts";
 import { ScheduleStore } from "./schedules.ts";
 import { SessionStore } from "./sessions.ts";
 import { SkillStore } from "./skills.ts";
+import { SnapshotStore } from "./snapshots.ts";
 import { TokenStore } from "./tokens.ts";
 import { WorkerConfigStore } from "./worker-configs.ts";
 import { WorkspaceStore } from "./workspaces.ts";
@@ -55,6 +56,7 @@ export class ControllerStore {
 	readonly reviews: ReviewStore;
 	readonly memories: MemoryStore;
 	readonly skills: SkillStore;
+	readonly snapshots: SnapshotStore;
 
 	constructor(storage: DurableObjectStorage, db: DrizzleSqliteDODatabase<typeof dbSchema>) {
 		const sql = new SqlKernel(storage, db);
@@ -84,6 +86,7 @@ export class ControllerStore {
 		this.reviews = new ReviewStore(sql, this.projects, this.sessions);
 		this.memories = new MemoryStore(sql, this.projects);
 		this.skills = new SkillStore(sql, this.projects);
+		this.snapshots = new SnapshotStore(sql);
 	}
 
 	/**

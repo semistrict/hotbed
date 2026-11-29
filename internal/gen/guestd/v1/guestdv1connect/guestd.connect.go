@@ -65,6 +65,10 @@ const (
 	GuestServiceGetFileProcedure = "/guestd.v1.GuestService/GetFile"
 	// GuestServiceDownloadFilesProcedure is the procedure name of the GuestService's DownloadFiles RPC.
 	GuestServiceDownloadFilesProcedure = "/guestd.v1.GuestService/DownloadFiles"
+	// GuestServicePutFileProcedure is the procedure name of the GuestService's PutFile RPC.
+	GuestServicePutFileProcedure = "/guestd.v1.GuestService/PutFile"
+	// GuestServiceDeleteFileProcedure is the procedure name of the GuestService's DeleteFile RPC.
+	GuestServiceDeleteFileProcedure = "/guestd.v1.GuestService/DeleteFile"
 	// GuestServiceShutdownProcedure is the procedure name of the GuestService's Shutdown RPC.
 	GuestServiceShutdownProcedure = "/guestd.v1.GuestService/Shutdown"
 )
@@ -209,6 +213,20 @@ var (
 			IdempotencyLevel: connect.IdempotencyNoSideEffects,
 		}
 	})
+	guestServicePutFileSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_guestd_v1_guestd_proto.Services().ByName("GuestService").Methods().ByName("PutFile"),
+			Procedure:  GuestServicePutFileProcedure,
+		}
+	})
+	guestServiceDeleteFileSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_guestd_v1_guestd_proto.Services().ByName("GuestService").Methods().ByName("DeleteFile"),
+			Procedure:  GuestServiceDeleteFileProcedure,
+		}
+	})
 	guestServiceShutdownSpec = sync.OnceValue(func() connect.Spec {
 		return connect.Spec{
 			StreamType:       connect.StreamTypeUnary,
@@ -260,6 +278,10 @@ type GuestServiceClient interface {
 	// DownloadFiles streams a tar archive of files and directories of the
 	// guest (hotbed.v1.WorkspaceService.DownloadFiles).
 	DownloadFiles(context.Context, *v1.DownloadFilesRequest) (GuestServiceDownloadFilesClientStream, error)
+	// PutFile writes or appends bytes to a file inside the guest.
+	PutFile(context.Context, *v1.PutFileRequest) (*v1.PutFileResponse, error)
+	// DeleteFile removes a file or directory inside the guest.
+	DeleteFile(context.Context, *v1.DeleteFileRequest) (*v1.DeleteFileResponse, error)
 	// Shutdown flushes filesystems and optionally stops commands and powers off the VM.
 	Shutdown(context.Context, *v1.ShutdownRequest) (*v1.ShutdownResponse, error)
 }
@@ -423,6 +445,10 @@ type GuestServiceHandler interface {
 	// DownloadFiles streams a tar archive of files and directories of the
 	// guest (hotbed.v1.WorkspaceService.DownloadFiles).
 	DownloadFiles(context.Context, *v1.DownloadFilesRequest, GuestServiceDownloadFilesServerStream) error
+	// PutFile writes or appends bytes to a file inside the guest.
+	PutFile(context.Context, *v1.PutFileRequest) (*v1.PutFileResponse, error)
+	// DeleteFile removes a file or directory inside the guest.
+	DeleteFile(context.Context, *v1.DeleteFileRequest) (*v1.DeleteFileResponse, error)
 	// Shutdown flushes filesystems and optionally stops commands and powers off the VM.
 	Shutdown(context.Context, *v1.ShutdownRequest) (*v1.ShutdownResponse, error)
 }
@@ -449,6 +475,8 @@ func RegisterGuestServiceHandler(server *connect.Server, svc GuestServiceHandler
 		connect.Method{Spec: guestServiceListFilesSpec(), Handler: adapter.listFiles},
 		connect.Method{Spec: guestServiceGetFileSpec(), Handler: adapter.getFile},
 		connect.Method{Spec: guestServiceDownloadFilesSpec(), Handler: adapter.downloadFiles},
+		connect.Method{Spec: guestServicePutFileSpec(), Handler: adapter.putFile},
+		connect.Method{Spec: guestServiceDeleteFileSpec(), Handler: adapter.deleteFile},
 		connect.Method{Spec: guestServiceShutdownSpec(), Handler: adapter.shutdown},
 	)
 }
@@ -605,6 +633,14 @@ func (UnimplementedGuestServiceHandler) DownloadFiles(context.Context, *v1.Downl
 	return connect.NewError(connect.CodeUnimplemented, "guestd.v1.GuestService.DownloadFiles is not implemented")
 }
 
+func (UnimplementedGuestServiceHandler) PutFile(context.Context, *v1.PutFileRequest) (*v1.PutFileResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "guestd.v1.GuestService.PutFile is not implemented")
+}
+
+func (UnimplementedGuestServiceHandler) DeleteFile(context.Context, *v1.DeleteFileRequest) (*v1.DeleteFileResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "guestd.v1.GuestService.DeleteFile is not implemented")
+}
+
 func (UnimplementedGuestServiceHandler) Shutdown(context.Context, *v1.ShutdownRequest) (*v1.ShutdownResponse, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "guestd.v1.GuestService.Shutdown is not implemented")
 }
@@ -755,6 +791,22 @@ func (c *guestServiceClient) DownloadFiles(ctx context.Context, req *v1.Download
 		return GuestServiceDownloadFilesClientStream{}, err
 	}
 	return GuestServiceDownloadFilesClientStream{stream: stream}, nil
+}
+
+func (c *guestServiceClient) PutFile(ctx context.Context, req *v1.PutFileRequest) (*v1.PutFileResponse, error) {
+	var res v1.PutFileResponse
+	if err := c.client.CallUnary(ctx, guestServicePutFileSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *guestServiceClient) DeleteFile(ctx context.Context, req *v1.DeleteFileRequest) (*v1.DeleteFileResponse, error) {
+	var res v1.DeleteFileResponse
+	if err := c.client.CallUnary(ctx, guestServiceDeleteFileSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
 }
 
 func (c *guestServiceClient) Shutdown(ctx context.Context, req *v1.ShutdownRequest) (*v1.ShutdownResponse, error) {
@@ -961,6 +1013,30 @@ func (h guestServiceHandler) downloadFiles(ctx context.Context, _ connect.Spec, 
 		return err
 	}
 	return h.svc.DownloadFiles(ctx, &req, GuestServiceDownloadFilesServerStream{stream: stream})
+}
+
+func (h guestServiceHandler) putFile(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.PutFileRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.PutFile(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h guestServiceHandler) deleteFile(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.DeleteFileRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.DeleteFile(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
 }
 
 func (h guestServiceHandler) shutdown(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {

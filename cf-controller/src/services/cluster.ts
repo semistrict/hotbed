@@ -748,6 +748,7 @@ export function createClusterService(
 					nowMs,
 					ctrl.cladefsTenantId,
 				);
+				ctrl.store.snapshots.confirmRetired(req.retiredBases);
 				for (const r of recorded) {
 					ctrl.clearBaseCaptureForKey(r.project, r.arch, r.runtime, r.tenant);
 				}
@@ -793,7 +794,14 @@ export function createClusterService(
 				decommissionIncarnations,
 				workerConfig,
 				retireBases: holdsBases
-					? ctrl.store.cladefs.basesToRetire(caller.nodeId, nowMs, SHARED_BASE_RETIRE_GRACE_MS)
+					? [
+							...ctrl.store.cladefs.basesToRetire(
+								caller.nodeId,
+								nowMs,
+								SHARED_BASE_RETIRE_GRACE_MS,
+							),
+							...ctrl.store.snapshots.deletedCellsToRetire(ctrl.cladefsTenantId),
+						]
 					: [],
 				cladefsSecretsDigest: cluster?.secretsDigest ?? "",
 			});

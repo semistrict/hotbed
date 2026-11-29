@@ -100,6 +100,8 @@ func (e *Engine) OpenPipe(ctx context.Context, kind, workspace string, port int)
 		if !e.servesPort(workspace, port) {
 			return nil, api.Errorf(api.CodeNotFound, "no command in workspace %s serves on port %d", workspace, port)
 		}
+		e.usedWorkspace(workspace)
+		e.touchWorkspaceActive(workspace)
 		dctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 		if e.usesRuntime(workspace) {
@@ -157,6 +159,9 @@ func (e *Engine) OpenShell(ctx context.Context, req *pb.OpenShellRequest) (*pb.O
 	w, ok := e.workspaces[req.WorkspaceId]
 	if !ok || w.ws().State == released || w.releasing {
 		return nil, api.Errorf(api.CodeNotFound, "no workspace %s on this node", req.WorkspaceId)
+	}
+	if w.snapshotting {
+		return nil, &api.Error{Code: api.CodeConflict, Message: "workspace " + req.WorkspaceId + " is being snapshotted", Retryable: true}
 	}
 	switch w.ws().State {
 	case preparing:

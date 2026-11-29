@@ -780,14 +780,57 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 	 * (`getHealth`, `checkSignupApproved`, `redeemSignupCode`, `consumeCliHandoff`,
 	 * `revokeUserApiTokens`, `checkApiToken`, `handleHttpRequest`).
 	 */
+	private proxyHooks() {
+		return {
+			authorize: async (req: Request) => {
+				const caller = await this.authOr(req, 403);
+				if (caller instanceof Response) return caller;
+				if (caller.role === "worker" || caller.orgRole === "viewer") {
+					return Response.json(
+						{
+							code: ErrorCode.NotAuthorized,
+							message: "a worker or a viewer cannot proxy to workspaces",
+						},
+						{ status: 403 },
+					);
+				}
+				return null;
+			},
+			locate: (workspace: string) => {
+				const row = this.store.workspaces.get(workspace);
+				if (row.released) {
+					throw new HotbedError(ErrorCode.NotFound, `workspace ${workspace} was released`);
+				}
+				if (row.session) {
+					this.store.sessions.touch(row.session, this.ctrl.now());
+				}
+				const fleetRow = this.store.fleet.get(row.node);
+				const host = fleetRow.node.hostname || row.node;
+				const caps =
+					fleetRow.hb?.resources?.capabilities ?? fleetRow.node.resources?.capabilities ?? [];
+				return {
+					nodeId: row.node,
+					host,
+					supportsHttpProxy: caps.includes("http-proxy"),
+				};
+			},
+		};
+	}
+
 	override async fetch(request: Request): Promise<Response> {
 		const url = new URL(request.url);
 		const path = url.pathname;
-		if (path !== "/ws/worker" && path !== "/ws/questions" && path !== "/ws/pipe") {
+		const isProxyWs =
+			path.startsWith("/proxy/") &&
+			(request.headers.get("Upgrade") ?? "").toLowerCase() === "websocket";
+		if (path !== "/ws/worker" && path !== "/ws/questions" && path !== "/ws/pipe" && !isProxyWs) {
 			return new Response("Use typed Workers RPC methods on ControllerDO", { status: 405 });
 		}
 		const mismatch = this.checkOrgMismatch(request);
 		if (mismatch) return mismatch;
+		if (isProxyWs) {
+			return this.tunnel.serveProxy(request, url, this.proxyHooks());
+		}
 		if (path === "/ws/pipe") {
 			return this.tunnel.servePipe(request, url, {
 				authorize: async (req) => {
@@ -966,6 +1009,11 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 				);
 			}
 			return serveBoardAttachment(this.boardSvc.store, request, id);
+		}
+
+		// Workspace HTTP port proxy (/proxy/{workspace}/{port}[/...])
+		if (pathname.startsWith("/proxy/")) {
+			return this.tunnel.serveProxy(request, url, this.proxyHooks());
 		}
 
 		// ConnectRPC endpoints (/hotbed.v1.<Service>/<Method>)

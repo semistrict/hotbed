@@ -303,3 +303,81 @@ func TestWorkspaceDownload(t *testing.T) {
 		t.Errorf("download of two paths of one name: %+v", e)
 	}
 }
+
+func TestWorkspacePutRmAndSnapshotsCLI(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t)
+	origin := upstream(t)
+	c.addRepo(origin)
+	const S = "swift-fox"
+	c.ok(nil, "session", "start", S)
+	ws := c.workspace(S, nil)
+
+	// 1. workspace put (--text, --mkdir, --mode) + workspace rm.
+	putRes := &pb.PutFileResponse{}
+	c.ok(putRes, "workspace", "put", "-s", S, "--mkdir", "--mode", "0600", "--text", "hello-put", "app/injected/cfg.txt")
+	if putRes.Path != "/work/app/injected/cfg.txt" || putRes.SizeBytes != 9 {
+		t.Fatalf("workspace put = %+v", putRes)
+	}
+	// Append works.
+	appRes := &pb.PutFileResponse{}
+	c.ok(appRes, "workspace", "put", "-w", ws.Id, "--append", "--text=-more", "/work/app/injected/cfg.txt")
+	if appRes.SizeBytes != 14 {
+		t.Fatalf("workspace put append = %+v", appRes)
+	}
+	// Large file (>512 KiB) exercises controller transparent chunking.
+	bigLocal := filepath.Join(t.TempDir(), "big.bin")
+	bigData := bytes.Repeat([]byte{0x42, 0x99, 0x00, 0xfe}, 200_000) // 800 KiB
+	if err := os.WriteFile(bigLocal, bigData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bigRes := &pb.PutFileResponse{}
+	c.ok(bigRes, "workspace", "put", "-w", ws.Id, "--file", bigLocal, "app/injected/big.bin")
+	if bigRes.SizeBytes != int64(len(bigData)) {
+		t.Fatalf("large workspace put = %+v, want %d bytes", bigRes, len(bigData))
+	}
+	// Verify downloaded content matches byte for byte.
+	dlDir := t.TempDir()
+	c.ok(nil, "workspace", "download", "-w", ws.Id, "-o", dlDir, "app/injected/cfg.txt", "app/injected/big.bin")
+	if b, err := os.ReadFile(filepath.Join(dlDir, "cfg.txt")); err != nil || string(b) != "hello-put-more" {
+		t.Fatalf("cfg.txt = %q, %v", b, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(dlDir, "big.bin")); err != nil || !bytes.Equal(b, bigData) {
+		t.Fatalf("big.bin mismatch: len=%d err=%v", len(b), err)
+	}
+
+	// Delete file and recursive directory.
+	rmRes := &pb.DeleteFileResponse{}
+	c.ok(rmRes, "workspace", "rm", "-w", ws.Id, "app/injected/cfg.txt")
+	if !rmRes.Deleted {
+		t.Fatalf("workspace rm = %+v, want deleted=true", rmRes)
+	}
+	rmForce := &pb.DeleteFileResponse{}
+	c.ok(rmForce, "workspace", "rm", "-w", ws.Id, "-f", "app/injected/cfg.txt")
+	if rmForce.Deleted {
+		t.Fatalf("workspace rm -f missing = %+v, want deleted=false", rmForce)
+	}
+	c.ok(rmRes, "workspace", "rm", "-w", ws.Id, "-r", "app/injected")
+	if !rmRes.Deleted {
+		t.Fatalf("workspace rm -r = %+v, want deleted=true", rmRes)
+	}
+
+	// 2. Snapshot RPCs (exercising every WorkspaceService snapshot RPC through CLI + controller).
+	snaps := &pb.ListWorkspaceSnapshotsResponse{}
+	c.ok(snaps, "workspace", "snapshots", "--all")
+	if len(snaps.Snapshots) != 0 {
+		t.Fatalf("expected 0 snapshots initially, got %+v", snaps.Snapshots)
+	}
+	if _, e := c.fails("workspace", "prepare-snapshot", "-w", ws.Id); e.Code != api.CodePlatformNotSupported {
+		t.Fatalf("prepare-snapshot on non-cladefs worker = %+v, want PlatformNotSupported", e)
+	}
+	if _, e := c.fails("workspace", "snapshot", "-w", ws.Id, "--name", "test"); e.Code != api.CodePlatformNotSupported {
+		t.Fatalf("snapshot on non-cladefs worker = %+v, want PlatformNotSupported", e)
+	}
+	if _, e := c.fails("workspace", "snapshot-show", "snap-missing"); e.Code != api.CodeNotFound {
+		t.Fatalf("snapshot-show missing = %+v, want NotFound", e)
+	}
+	if _, e := c.fails("workspace", "snapshot-rm", "snap-missing"); e.Code != api.CodeNotFound {
+		t.Fatalf("snapshot-rm missing = %+v, want NotFound", e)
+	}
+}

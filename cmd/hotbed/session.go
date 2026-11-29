@@ -1005,7 +1005,8 @@ type runCmd struct {
 	NoSync      bool     `help:"Do not sync the checkout this is run in: the run then stays in the workspace the session has, whose state lives on its node alone."`
 	NoCapture   bool     `name:"no-capture" xor:"capture" help:"Do not auto-capture this run's disk state as the project's shared warm base."`
 	CaptureBase bool     `name:"capture-base" xor:"capture" help:"Start a capture-enabled workspace and upload its disk as the project's shared warm base once this run succeeds."`
-	Fresh       bool     `help:"Ignore the project's cached warm base and start from the bare OS base image."`
+	Fresh        bool     `help:"Ignore the project's cached warm base and start from the bare OS base image."`
+	FromSnapshot string   `name:"from-snapshot" help:"Fork a new ephemeral workspace from this durable workspace snapshot ID (hotbed workspace snapshots lists them)."`
 	Workspace   string   `name:"workspace" short:"w" xor:"where" help:"Run in this workspace of the session's (its ID, as hotbed run printed it): for a series of runs that must share one workspace's files, such as a test run then a fetch of its results, which placement might otherwise send to the session's workspace on another node."`
 	Fork        bool     `xor:"where" help:"Run in a throwaway workspace of its own: a new one, forked from the project's base with this checkout synced in, and deleted, with whatever the command left in it, once the command ends. It neither waits for the session's workspace nor changes it."`
 	Detach      bool     `help:"Return once the command is queued; it runs until it ends, hotbed stop, or a time limit given. For dev servers and long jobs: it needs --mem (unless an earlier run of the same command says), and runs in a terminal in a VM; read it with hotbed output."`
@@ -1108,6 +1109,7 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 		NoCapture:       noCapture,
 		CaptureBase:     c.CaptureBase,
 		Fresh:           c.Fresh,
+		FromSnapshot:    c.FromSnapshot,
 		BaseCommit:      baseCommit,
 		BaseCommitTime:  baseCommitTime,
 	})

@@ -96,6 +96,58 @@ export type TunnelDownMessage =
 	| {
 			type: "pipe_close";
 			id: string;
+	  }
+	| {
+			type: "http_req";
+			id: string;
+			workspace: string;
+			port: number;
+			method: string;
+			path: string;
+			headers?: [string, string][];
+			body?: string;
+			hasBody?: boolean;
+			window?: number;
+	  }
+	| {
+			type: "http_req_body";
+			id: string;
+			body: string;
+	  }
+	| {
+			type: "http_req_end";
+			id: string;
+	  }
+	| {
+			type: "http_ack";
+			id: string;
+			bytes: number;
+	  }
+	| {
+			type: "http_cancel";
+			id: string;
+	  }
+	| {
+			type: "ws_open";
+			id: string;
+			workspace: string;
+			port: number;
+			path: string;
+			headers?: [string, string][];
+			protocols?: string[];
+	  }
+	| {
+			type: "ws_msg";
+			id: string;
+			binary?: boolean;
+			body: string;
+			more?: boolean;
+	  }
+	| {
+			type: "ws_close";
+			id: string;
+			closeCode?: number;
+			closeReason?: string;
 	  };
 
 export type TunnelUpMessage =
@@ -130,6 +182,57 @@ export type TunnelUpMessage =
 			type: "pipe_close";
 			id: string;
 			message?: string;
+	  }
+	| {
+			type: "http_res";
+			id: string;
+			status: number;
+			headerPairs?: [string, string][];
+			body?: string;
+			done?: boolean;
+	  }
+	| {
+			type: "http_res_body";
+			id: string;
+			body: string;
+	  }
+	| {
+			type: "http_res_end";
+			id: string;
+	  }
+	| {
+			type: "http_err";
+			id: string;
+			status?: number;
+			code?: string;
+			message?: string;
+	  }
+	| {
+			type: "ws_opened";
+			id: string;
+			protocol?: string;
+			headerPairs?: [string, string][];
+	  }
+	| {
+			type: "ws_err";
+			id: string;
+			status?: number;
+			headerPairs?: [string, string][];
+			body?: string;
+			message?: string;
+	  }
+	| {
+			type: "ws_msg";
+			id: string;
+			binary?: boolean;
+			body: string;
+			more?: boolean;
+	  }
+	| {
+			type: "ws_close";
+			id: string;
+			closeCode?: number;
+			closeReason?: string;
 	  };
 
 /** A client's end of a pipe to a worker, as the controller relays it. */
@@ -147,10 +250,187 @@ export interface PipeRequestHooks {
 	locate(workspace: string): { nodeId: string; host: string };
 }
 
+/** What ControllerDO decides for serveProxy (/proxy/{workspace}/{port}/*). */
+export interface ProxyRequestHooks {
+	/** Authenticates the request; a Response refuses the proxy with it. */
+	authorize(request: Request): Promise<Response | null>;
+	/**
+	 * Locates workspace's worker, touches session activity, and checks whether
+	 * the worker advertises the "http-proxy" capability.
+	 */
+	locate(workspace: string): { nodeId: string; host: string; supportsHttpProxy: boolean };
+}
+
 /** The controller's end of a pipe to a worker. */
 export interface PipeEnd {
 	send: (bytes: Uint8Array) => void;
 	close: () => void;
+}
+
+interface PendingHttpProxy {
+	nodeId: string;
+	host: string;
+	ws: WebSocket;
+	headersSettled: boolean;
+	resolveHeaders: (res: Response) => void;
+	rejectHeaders: (err: Error) => void;
+	timer: ReturnType<typeof setTimeout>;
+	queue: Uint8Array[];
+	queuedBytes: number;
+	done: boolean;
+	error: Error | null;
+	notify: (() => void) | null;
+	method: string;
+}
+
+interface PendingWsProxy {
+	nodeId: string;
+	host: string;
+	ws: WebSocket;
+	opened: boolean;
+	resolveOpen: (res: Response) => void;
+	rejectOpen: (err: Error) => void;
+	timer: ReturnType<typeof setTimeout>;
+	clientServer?: WebSocket;
+	accumBinary?: boolean;
+	accumText?: string;
+	accumBytes?: Uint8Array[];
+	accumulating?: boolean;
+}
+
+const HTTP_PROXY_WINDOW_BYTES = 4 * 1024 * 1024;
+const HTTP_PROXY_ACK_BYTES = 512 * 1024;
+const HTTP_PROXY_CHUNK_BYTES = 256 * 1024;
+const HTTP_PROXY_HEADERS_TIMEOUT_MS = 60_000;
+const WS_PROXY_OPEN_TIMEOUT_MS = 15_000;
+const WS_PROXY_BINARY_CHUNK_BYTES = 384 * 1024;
+const WS_PROXY_TEXT_CHUNK_CHARS = 256 * 1024;
+
+const PROXY_STRIP_REQ_HEADERS = new Set([
+	"connection",
+	"keep-alive",
+	"proxy-authenticate",
+	"proxy-authorization",
+	"te",
+	"trailer",
+	"transfer-encoding",
+	"upgrade",
+	"x-hotbed-authorization",
+	"x-hotbed-org-id",
+	"x-hotbed-node-id",
+	"x-hotbed-host",
+]);
+
+const PROXY_STRIP_WS_HEADERS = new Set([
+	...PROXY_STRIP_REQ_HEADERS,
+	"sec-websocket-key",
+	"sec-websocket-version",
+	"sec-websocket-extensions",
+	"sec-websocket-protocol",
+]);
+
+const HOTBED_COOKIE_NAMES = new Set(["hotbed_session", "hotbed_workos_session", "hotbed_org"]);
+
+function stripHotbedCookies(cookieHeader: string): string {
+	const kept: string[] = [];
+	for (const part of cookieHeader.split(";")) {
+		const trimmed = part.trim();
+		if (!trimmed) continue;
+		const eq = trimmed.indexOf("=");
+		const name = (eq >= 0 ? trimmed.slice(0, eq) : trimmed).trim();
+		if (!HOTBED_COOKIE_NAMES.has(name)) {
+			kept.push(trimmed);
+		}
+	}
+	return kept.join("; ");
+}
+
+function sanitizeProxyHeaders(request: Request, isWs: boolean): [string, string][] {
+	const strip = isWs ? PROXY_STRIP_WS_HEADERS : PROXY_STRIP_REQ_HEADERS;
+	// If the caller authenticated to Hotbed using X-Hotbed-Authorization, pass
+	// Authorization through to the guest; otherwise strip Authorization so
+	// Hotbed's own Bearer credential never leaks into the workspace.
+	const hasExplicitHotbedAuth = Boolean(request.headers.get("X-Hotbed-Authorization"));
+	const out: [string, string][] = [];
+	request.headers.forEach((value, key) => {
+		const lk = key.toLowerCase();
+		if (strip.has(lk) || lk.startsWith("x-hotbed-internal-")) return;
+		if (lk === "authorization" && !hasExplicitHotbedAuth) return;
+		if (lk === "cookie") {
+			const cleaned = stripHotbedCookies(value);
+			if (cleaned) out.push([key, cleaned]);
+			return;
+		}
+		out.push([key, value]);
+	});
+	return out;
+}
+
+function headersFromPairs(pairs?: [string, string][]): Headers {
+	const h = new Headers();
+	if (!pairs) return h;
+	for (const [k, v] of pairs) {
+		try {
+			h.append(k, v);
+		} catch {
+			// skip invalid response header names/values
+		}
+	}
+	return h;
+}
+
+function validWsCloseCode(code?: number): number {
+	if (
+		code === undefined ||
+		!Number.isInteger(code) ||
+		code < 1000 ||
+		code === 1005 ||
+		code === 1006 ||
+		code === 1015 ||
+		code > 4999
+	) {
+		return 1000;
+	}
+	return code;
+}
+
+function concatBytes(parts: Uint8Array[]): Uint8Array {
+	let total = 0;
+	for (const p of parts) total += p.byteLength;
+	const out = new Uint8Array(total);
+	let off = 0;
+	for (const p of parts) {
+		out.set(p, off);
+		off += p.byteLength;
+	}
+	return out;
+}
+
+function isNullBodyStatus(status: number): boolean {
+	return status === 101 || status === 204 || status === 205 || status === 304;
+}
+
+export function parseProxyPath(
+	pathname: string,
+	search: string,
+): { workspace: string; port: number; upstreamPath: string } | null {
+	if (!pathname.startsWith("/proxy/")) return null;
+	const rest = pathname.slice("/proxy/".length);
+	const firstSlash = rest.indexOf("/");
+	if (firstSlash <= 0) return null;
+	const workspace = rest.slice(0, firstSlash);
+	if (!/^[A-Za-z0-9._-]+$/.test(workspace) || workspace === "." || workspace === "..") {
+		return null;
+	}
+	const afterWs = rest.slice(firstSlash + 1);
+	const secondSlash = afterWs.indexOf("/");
+	const portStr = secondSlash >= 0 ? afterWs.slice(0, secondSlash) : afterWs;
+	if (!/^\d+$/.test(portStr)) return null;
+	const port = Number(portStr);
+	if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+	const rawPath = secondSlash >= 0 ? afterWs.slice(secondSlash) : "/";
+	const upstreamPath = (rawPath.startsWith("/") ? rawPath : "/" + rawPath) + search;
+	return { workspace, port, upstreamPath };
 }
 
 interface PendingUnary {
@@ -256,6 +536,8 @@ export class WorkerTunnelHub {
 	private readonly ctx: DurableObjectState;
 	private readonly pending = new Map<string, PendingCall>();
 	private readonly pipes = new Map<string, PipeHandlers & { nodeId: string; ws: WebSocket }>();
+	private readonly httpProxies = new Map<string, PendingHttpProxy>();
+	private readonly wsProxies = new Map<string, PendingWsProxy>();
 	private readonly connectWaiters = new Map<string, Set<() => void>>();
 	/**
 	 * How long a call waits for a disconnected worker to reconnect before
@@ -412,6 +694,24 @@ export class WorkerTunnelHub {
 			}
 			return;
 		}
+		if (
+			msg.type === "http_res" ||
+			msg.type === "http_res_body" ||
+			msg.type === "http_res_end" ||
+			msg.type === "http_err"
+		) {
+			this.handleHttpProxyMessage(ws, msg);
+			return;
+		}
+		if (
+			msg.type === "ws_opened" ||
+			msg.type === "ws_err" ||
+			msg.type === "ws_msg" ||
+			msg.type === "ws_close"
+		) {
+			this.handleWsProxyMessage(ws, msg);
+			return;
+		}
 		const call = this.pending.get(msg.id);
 		if (!call || call.ws !== ws) return;
 
@@ -538,6 +838,36 @@ export class WorkerTunnelHub {
 			if (!match(pipe)) continue;
 			this.pipes.delete(id);
 			pipe.onClose(err.message);
+		}
+		for (const [id, proxy] of this.httpProxies) {
+			if (!match(proxy)) continue;
+			this.httpProxies.delete(id);
+			clearTimeout(proxy.timer);
+			if (!proxy.headersSettled) {
+				proxy.headersSettled = true;
+				proxy.rejectHeaders(err);
+			} else {
+				proxy.error = err;
+				proxy.done = true;
+				const notify = proxy.notify;
+				proxy.notify = null;
+				notify?.();
+			}
+		}
+		for (const [id, wsp] of this.wsProxies) {
+			if (!match(wsp)) continue;
+			this.wsProxies.delete(id);
+			clearTimeout(wsp.timer);
+			if (!wsp.opened) {
+				wsp.opened = true;
+				wsp.rejectOpen(err);
+			} else if (wsp.clientServer) {
+				try {
+					wsp.clientServer.close(1011, err.message.slice(0, 120));
+				} catch {
+					// already closed
+				}
+			}
 		}
 		for (const [id, call] of this.pending) {
 			if (!match(call)) continue;
@@ -1075,5 +1405,702 @@ export class WorkerTunnelHub {
 		server.addEventListener("close", () => pipe.close());
 		server.addEventListener("error", () => pipe.close());
 		return new Response(null, { status: 101, webSocket: client });
+	}
+
+	private handleHttpProxyMessage(
+		ws: WebSocket,
+		msg: Extract<
+			TunnelUpMessage,
+			{ type: "http_res" | "http_res_body" | "http_res_end" | "http_err" }
+		>,
+	): void {
+		const proxy = this.httpProxies.get(msg.id);
+		if (!proxy || proxy.ws !== ws) return;
+
+		if (msg.type === "http_res") {
+			if (proxy.headersSettled) return;
+			proxy.headersSettled = true;
+			clearTimeout(proxy.timer);
+			const headers = headersFromPairs(msg.headerPairs);
+			const status = msg.status || 200;
+			const nullBody = isNullBodyStatus(status) || proxy.method === "HEAD";
+			if (msg.done) {
+				this.httpProxies.delete(msg.id);
+				const bodyBytes = msg.body ? decodeBase64(msg.body) : new Uint8Array(0);
+				proxy.resolveHeaders(
+					new Response(nullBody ? null : bodyBytes, {
+						status,
+						headers,
+					}),
+				);
+				return;
+			}
+			if (msg.body) {
+				const initial = decodeBase64(msg.body);
+				if (initial.byteLength > 0) {
+					proxy.queue.push(initial);
+					proxy.queuedBytes += initial.byteLength;
+				}
+			}
+			let unacked = 0;
+			const stream = new ReadableStream<Uint8Array>({
+				pull: async (controller) => {
+					while (true) {
+						if (proxy.queue.length > 0) {
+							const chunk = proxy.queue.shift()!;
+							proxy.queuedBytes = Math.max(0, proxy.queuedBytes - chunk.byteLength);
+							controller.enqueue(chunk);
+							unacked += chunk.byteLength;
+							if (unacked >= HTTP_PROXY_ACK_BYTES && !proxy.done) {
+								try {
+									proxy.ws.send(
+										JSON.stringify({
+											type: "http_ack",
+											id: msg.id,
+											bytes: unacked,
+										} satisfies TunnelDownMessage),
+									);
+								} catch {
+									// socket gone
+								}
+								unacked = 0;
+							}
+							return;
+						}
+						if (proxy.error) {
+							controller.error(proxy.error);
+							return;
+						}
+						if (proxy.done) {
+							controller.close();
+							return;
+						}
+						await new Promise<void>((resolve) => {
+							proxy.notify = resolve;
+						});
+					}
+				},
+				cancel: () => {
+					if (this.httpProxies.delete(msg.id)) {
+						try {
+							proxy.ws.send(
+								JSON.stringify({ type: "http_cancel", id: msg.id } satisfies TunnelDownMessage),
+							);
+						} catch {
+							// ignore
+						}
+					}
+					proxy.done = true;
+					const notify = proxy.notify;
+					proxy.notify = null;
+					notify?.();
+				},
+			});
+			proxy.resolveHeaders(
+				new Response(nullBody ? null : stream, {
+					status,
+					headers,
+				}),
+			);
+			return;
+		}
+
+		if (msg.type === "http_res_body") {
+			let chunk: Uint8Array;
+			try {
+				chunk = decodeBase64(msg.body);
+			} catch {
+				chunk = new Uint8Array(0);
+			}
+			if (proxy.queuedBytes + chunk.byteLength > MAX_STREAM_QUEUE_BYTES) {
+				proxy.error = hotbedError(
+					ErrorCode.Internal,
+					"proxy response stream exceeded controller buffer limit",
+					{ retryable: true },
+				);
+				proxy.done = true;
+				this.httpProxies.delete(msg.id);
+				try {
+					ws.send(JSON.stringify({ type: "http_cancel", id: msg.id } satisfies TunnelDownMessage));
+				} catch {
+					// ignore
+				}
+				const notify = proxy.notify;
+				proxy.notify = null;
+				notify?.();
+				return;
+			}
+			if (chunk.byteLength > 0) {
+				proxy.queue.push(chunk);
+				proxy.queuedBytes += chunk.byteLength;
+				const notify = proxy.notify;
+				proxy.notify = null;
+				notify?.();
+			}
+			return;
+		}
+
+		if (msg.type === "http_res_end") {
+			proxy.done = true;
+			this.httpProxies.delete(msg.id);
+			const notify = proxy.notify;
+			proxy.notify = null;
+			notify?.();
+			return;
+		}
+
+		if (msg.type === "http_err") {
+			this.httpProxies.delete(msg.id);
+			clearTimeout(proxy.timer);
+			const status = msg.status || 502;
+			const message = msg.message || "upstream proxy error";
+			if (!proxy.headersSettled) {
+				proxy.headersSettled = true;
+				proxy.resolveHeaders(
+					Response.json({ code: msg.code || ErrorCode.WorkerUnreachable, message }, { status }),
+				);
+			} else {
+				proxy.error = new Error(message);
+				proxy.done = true;
+				const notify = proxy.notify;
+				proxy.notify = null;
+				notify?.();
+			}
+		}
+	}
+
+	private handleWsProxyMessage(
+		ws: WebSocket,
+		msg: Extract<TunnelUpMessage, { type: "ws_opened" | "ws_err" | "ws_msg" | "ws_close" }>,
+	): void {
+		const wsp = this.wsProxies.get(msg.id);
+		if (!wsp || wsp.ws !== ws) return;
+
+		if (msg.type === "ws_opened") {
+			if (wsp.opened) return;
+			wsp.opened = true;
+			clearTimeout(wsp.timer);
+			const pair = new WebSocketPair();
+			const client = pair[0];
+			const server = pair[1];
+			server.accept();
+			wsp.clientServer = server;
+
+			const sendChunkedToWorker = (data: string | Uint8Array) => {
+				if (!this.wsProxies.has(msg.id)) return;
+				try {
+					if (typeof data === "string") {
+						if (data.length === 0) {
+							ws.send(
+								JSON.stringify({
+									type: "ws_msg",
+									id: msg.id,
+									binary: false,
+									body: "",
+								} satisfies TunnelDownMessage),
+							);
+							return;
+						}
+						for (let off = 0; off < data.length;) {
+							let end = Math.min(off + WS_PROXY_TEXT_CHUNK_CHARS, data.length);
+							if (end < data.length) {
+								const codeUnit = data.charCodeAt(end - 1);
+								if (codeUnit >= 0xd800 && codeUnit <= 0xdbff && end > off + 1) {
+									end--;
+								}
+							}
+							ws.send(
+								JSON.stringify({
+									type: "ws_msg",
+									id: msg.id,
+									binary: false,
+									body: data.slice(off, end),
+									more: end < data.length,
+								} satisfies TunnelDownMessage),
+							);
+							off = end;
+						}
+						return;
+					}
+					if (data.byteLength === 0) {
+						ws.send(
+							JSON.stringify({
+								type: "ws_msg",
+								id: msg.id,
+								binary: true,
+								body: "",
+							} satisfies TunnelDownMessage),
+						);
+						return;
+					}
+					for (let off = 0; off < data.byteLength; off += WS_PROXY_BINARY_CHUNK_BYTES) {
+						const end = Math.min(off + WS_PROXY_BINARY_CHUNK_BYTES, data.byteLength);
+						ws.send(
+							JSON.stringify({
+								type: "ws_msg",
+								id: msg.id,
+								binary: true,
+								body: encodeBase64(data.subarray(off, end)),
+								more: end < data.byteLength,
+							} satisfies TunnelDownMessage),
+						);
+					}
+				} catch {
+					this.wsProxies.delete(msg.id);
+					try {
+						server.close(1011, "worker tunnel closed");
+					} catch {
+						// already closed
+					}
+				}
+			};
+
+			let sending: Promise<void> = Promise.resolve();
+			server.addEventListener("message", (ev) => {
+				const data: unknown = ev.data;
+				sending = sending
+					.then(async () => {
+						if (typeof data === "string") sendChunkedToWorker(data);
+						else if (data instanceof ArrayBuffer) sendChunkedToWorker(new Uint8Array(data));
+						else if (ArrayBuffer.isView(data))
+							sendChunkedToWorker(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+						else if (data instanceof Blob)
+							sendChunkedToWorker(new Uint8Array(await data.arrayBuffer()));
+					})
+					.catch(() => {
+						this.wsProxies.delete(msg.id);
+						try {
+							server.close(1011, "send failed");
+						} catch {
+							// ignore
+						}
+					});
+			});
+			const closeUpstream = (code?: number, reason?: string) => {
+				if (!this.wsProxies.delete(msg.id)) return;
+				try {
+					ws.send(
+						JSON.stringify({
+							type: "ws_close",
+							id: msg.id,
+							closeCode: validWsCloseCode(code),
+							closeReason: (reason ?? "").slice(0, 120),
+						} satisfies TunnelDownMessage),
+					);
+				} catch {
+					// ignore
+				}
+			};
+			server.addEventListener("close", (ev) => closeUpstream(ev.code, ev.reason));
+			server.addEventListener("error", () => closeUpstream(1011, "client socket error"));
+
+			const headers = headersFromPairs(msg.headerPairs);
+			if (msg.protocol) {
+				headers.set("Sec-WebSocket-Protocol", msg.protocol);
+			}
+			wsp.resolveOpen(new Response(null, { status: 101, webSocket: client, headers }));
+			return;
+		}
+
+		if (msg.type === "ws_err") {
+			this.wsProxies.delete(msg.id);
+			clearTimeout(wsp.timer);
+			if (wsp.opened) return;
+			wsp.opened = true;
+			const status = msg.status || 502;
+			const headers = headersFromPairs(msg.headerPairs);
+			const bodyBytes = msg.body ? decodeBase64(msg.body) : null;
+			if (bodyBytes && bodyBytes.byteLength > 0) {
+				wsp.resolveOpen(new Response(bodyBytes, { status, headers }));
+			} else {
+				wsp.resolveOpen(
+					Response.json(
+						{
+							code: status === 404 ? ErrorCode.NotFound : ErrorCode.WorkerUnreachable,
+							message: msg.message || "upstream WebSocket upgrade failed",
+						},
+						{ status, headers },
+					),
+				);
+			}
+			return;
+		}
+
+		if (msg.type === "ws_msg") {
+			const server = wsp.clientServer;
+			if (!server) return;
+			if (msg.more) {
+				if (!wsp.accumulating) {
+					wsp.accumulating = true;
+					wsp.accumBinary = Boolean(msg.binary);
+					wsp.accumText = "";
+					wsp.accumBytes = [];
+				}
+				if (wsp.accumBinary) {
+					wsp.accumBytes!.push(decodeBase64(msg.body));
+				} else {
+					wsp.accumText = (wsp.accumText ?? "") + msg.body;
+				}
+				return;
+			}
+			try {
+				if (wsp.accumulating) {
+					wsp.accumulating = false;
+					if (wsp.accumBinary) {
+						const parts = wsp.accumBytes ?? [];
+						parts.push(decodeBase64(msg.body));
+						wsp.accumBytes = undefined;
+						server.send(concatBytes(parts));
+					} else {
+						const full = (wsp.accumText ?? "") + msg.body;
+						wsp.accumText = undefined;
+						server.send(full);
+					}
+				} else if (msg.binary) {
+					server.send(decodeBase64(msg.body));
+				} else {
+					server.send(msg.body);
+				}
+			} catch {
+				this.wsProxies.delete(msg.id);
+				try {
+					ws.send(
+						JSON.stringify({
+							type: "ws_close",
+							id: msg.id,
+							closeCode: 1011,
+							closeReason: "client closed",
+						} satisfies TunnelDownMessage),
+					);
+				} catch {
+					// ignore
+				}
+			}
+			return;
+		}
+
+		if (msg.type === "ws_close") {
+			this.wsProxies.delete(msg.id);
+			clearTimeout(wsp.timer);
+			if (!wsp.opened) {
+				wsp.opened = true;
+				wsp.resolveOpen(
+					Response.json(
+						{
+							code: ErrorCode.WorkerUnreachable,
+							message: msg.closeReason || "upstream closed during handshake",
+						},
+						{ status: 502 },
+					),
+				);
+				return;
+			}
+			if (wsp.clientServer) {
+				try {
+					wsp.clientServer.close(
+						validWsCloseCode(msg.closeCode),
+						(msg.closeReason ?? "").slice(0, 120),
+					);
+				} catch {
+					// already closed
+				}
+			}
+		}
+	}
+
+	/**
+	 * Serves ALL /proxy/{workspace}/{port}/* — both standard HTTP requests and
+	 * WebSocket upgrades — routed over the workspace's worker tunnel to
+	 * guestd.DialTCP(port).
+	 */
+	async serveProxy(request: Request, url: URL, hooks: ProxyRequestHooks): Promise<Response> {
+		const refused = await hooks.authorize(request);
+		if (refused) return refused;
+
+		const parsed = parseProxyPath(url.pathname, url.search);
+		if (!parsed) {
+			return Response.json(
+				{
+					code: ErrorCode.InvalidArgs,
+					message: "proxy path must be /proxy/{workspace}/{port}[/...]",
+				},
+				{ status: 400 },
+			);
+		}
+
+		let nodeId: string;
+		let host: string;
+		let supportsHttpProxy: boolean;
+		try {
+			({ nodeId, host, supportsHttpProxy } = hooks.locate(parsed.workspace));
+		} catch (err) {
+			const he = fromUnknownError(err);
+			return Response.json(he.toJSON(), {
+				status: he.code === ErrorCode.NotFound ? 404 : 500,
+			});
+		}
+
+		if (!supportsHttpProxy) {
+			return Response.json(
+				{
+					code: ErrorCode.PlatformNotSupported,
+					message: `worker ${host} does not support HTTP/WebSocket port proxying yet (upgrade worker)`,
+				},
+				{ status: 503 },
+			);
+		}
+
+		const sock = await this.waitForSocket(nodeId, this.reconnectWaitMs);
+		if (!sock) {
+			return Response.json(
+				{
+					code: ErrorCode.WorkerUnreachable,
+					message: `${host} has no active controller WebSocket tunnel`,
+				},
+				{ status: 503 },
+			);
+		}
+
+		const isWs = (request.headers.get("Upgrade") ?? "").toLowerCase() === "websocket";
+		if (isWs) {
+			return this.serveWsProxy(sock.ws, nodeId, host, parsed, request);
+		}
+		return this.serveHttpProxy(sock.ws, nodeId, host, parsed, request);
+	}
+
+	private async serveHttpProxy(
+		ws: WebSocket,
+		nodeId: string,
+		host: string,
+		parsed: { workspace: string; port: number; upstreamPath: string },
+		request: Request,
+	): Promise<Response> {
+		const id = randomHex(8);
+		const headers = sanitizeProxyHeaders(request, false);
+		const method = request.method || "GET";
+		const mayHaveBody = method !== "GET" && method !== "HEAD" && request.body !== null;
+
+		let inlineBody: string | undefined;
+		let streamBody = false;
+		if (mayHaveBody) {
+			const clHeader = request.headers.get("Content-Length");
+			const cl = clHeader !== null ? Number(clHeader) : Number.NaN;
+			if (Number.isFinite(cl) && cl >= 0 && cl <= HTTP_PROXY_CHUNK_BYTES) {
+				const buf = new Uint8Array(await request.arrayBuffer());
+				if (buf.byteLength > 0) {
+					inlineBody = encodeBase64(buf);
+				}
+			} else {
+				streamBody = true;
+			}
+		}
+
+		const responsePromise = new Promise<Response>((resolve, reject) => {
+			const timer = setTimeout(() => {
+				const cur = this.httpProxies.get(id);
+				if (!cur || cur.headersSettled) return;
+				cur.headersSettled = true;
+				this.httpProxies.delete(id);
+				try {
+					ws.send(JSON.stringify({ type: "http_cancel", id } satisfies TunnelDownMessage));
+				} catch {
+					// ignore
+				}
+				resolve(
+					Response.json(
+						{
+							code: ErrorCode.WorkerUnreachable,
+							message: `${host}: upstream HTTP proxy timed out`,
+						},
+						{ status: 504 },
+					),
+				);
+			}, HTTP_PROXY_HEADERS_TIMEOUT_MS);
+
+			this.httpProxies.set(id, {
+				nodeId,
+				host,
+				ws,
+				headersSettled: false,
+				resolveHeaders: resolve,
+				rejectHeaders: reject,
+				timer,
+				queue: [],
+				queuedBytes: 0,
+				done: false,
+				error: null,
+				notify: null,
+				method,
+			});
+		});
+
+		try {
+			ws.send(
+				JSON.stringify({
+					type: "http_req",
+					id,
+					workspace: parsed.workspace,
+					port: parsed.port,
+					method,
+					path: parsed.upstreamPath,
+					headers,
+					body: inlineBody,
+					hasBody: streamBody,
+					window: HTTP_PROXY_WINDOW_BYTES,
+				} satisfies TunnelDownMessage),
+			);
+		} catch (err) {
+			const cur = this.httpProxies.get(id);
+			this.httpProxies.delete(id);
+			if (cur) clearTimeout(cur.timer);
+			return Response.json(
+				{
+					code: ErrorCode.WorkerUnreachable,
+					message: `${host}: send over tunnel failed: ${err instanceof Error ? err.message : String(err)}`,
+				},
+				{ status: 502 },
+			);
+		}
+
+		if (streamBody && request.body) {
+			const reader = request.body.getReader();
+			// Pump request body concurrently so an early error response (401/413)
+			// resolves without deadlocking on the body stream.
+			void (async () => {
+				try {
+					while (this.httpProxies.has(id)) {
+						const { done, value } = await reader.read();
+						if (done) break;
+						if (!value || value.byteLength === 0) continue;
+						for (let off = 0; off < value.byteLength; off += HTTP_PROXY_CHUNK_BYTES) {
+							if (!this.httpProxies.has(id)) break;
+							const chunk = value.subarray(
+								off,
+								Math.min(off + HTTP_PROXY_CHUNK_BYTES, value.byteLength),
+							);
+							ws.send(
+								JSON.stringify({
+									type: "http_req_body",
+									id,
+									body: encodeBase64(chunk),
+								} satisfies TunnelDownMessage),
+							);
+						}
+					}
+					if (this.httpProxies.has(id)) {
+						ws.send(JSON.stringify({ type: "http_req_end", id } satisfies TunnelDownMessage));
+					}
+				} catch {
+					if (this.httpProxies.has(id)) {
+						try {
+							ws.send(JSON.stringify({ type: "http_cancel", id } satisfies TunnelDownMessage));
+						} catch {
+							// ignore
+						}
+					}
+				} finally {
+					try {
+						reader.releaseLock();
+					} catch {
+						// ignore
+					}
+				}
+			})();
+		}
+
+		try {
+			return await responsePromise;
+		} catch (err) {
+			const he = fromUnknownError(err);
+			return Response.json(he.toJSON(), { status: 502 });
+		}
+	}
+
+	private async serveWsProxy(
+		ws: WebSocket,
+		nodeId: string,
+		host: string,
+		parsed: { workspace: string; port: number; upstreamPath: string },
+		request: Request,
+	): Promise<Response> {
+		const id = randomHex(8);
+		const headers = sanitizeProxyHeaders(request, true);
+		const rawProto = request.headers.get("Sec-WebSocket-Protocol") ?? "";
+		const protocols = rawProto
+			.split(",")
+			.map((p) => p.trim())
+			.filter((p) => p.length > 0);
+
+		const openPromise = new Promise<Response>((resolve, reject) => {
+			const timer = setTimeout(() => {
+				const cur = this.wsProxies.get(id);
+				if (!cur || cur.opened) return;
+				cur.opened = true;
+				this.wsProxies.delete(id);
+				try {
+					ws.send(
+						JSON.stringify({
+							type: "ws_close",
+							id,
+							closeCode: 1011,
+							closeReason: "handshake timeout",
+						} satisfies TunnelDownMessage),
+					);
+				} catch {
+					// ignore
+				}
+				resolve(
+					Response.json(
+						{
+							code: ErrorCode.WorkerUnreachable,
+							message: `${host}: upstream WebSocket handshake timed out`,
+						},
+						{ status: 504 },
+					),
+				);
+			}, WS_PROXY_OPEN_TIMEOUT_MS);
+
+			this.wsProxies.set(id, {
+				nodeId,
+				host,
+				ws,
+				opened: false,
+				resolveOpen: resolve,
+				rejectOpen: reject,
+				timer,
+			});
+		});
+
+		try {
+			ws.send(
+				JSON.stringify({
+					type: "ws_open",
+					id,
+					workspace: parsed.workspace,
+					port: parsed.port,
+					path: parsed.upstreamPath,
+					headers,
+					protocols: protocols.length > 0 ? protocols : undefined,
+				} satisfies TunnelDownMessage),
+			);
+		} catch (err) {
+			const cur = this.wsProxies.get(id);
+			this.wsProxies.delete(id);
+			if (cur) clearTimeout(cur.timer);
+			return Response.json(
+				{
+					code: ErrorCode.WorkerUnreachable,
+					message: `${host}: send over tunnel failed: ${err instanceof Error ? err.message : String(err)}`,
+				},
+				{ status: 502 },
+			);
+		}
+
+		try {
+			return await openPromise;
+		} catch (err) {
+			const he = fromUnknownError(err);
+			return Response.json(he.toJSON(), { status: 502 });
+		}
 	}
 }

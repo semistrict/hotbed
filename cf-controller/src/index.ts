@@ -18,7 +18,14 @@ import {
 
 export { CommandDO, ControllerDO, TenantRegistryDO, WorkerDO };
 
-const DO_PREFIXES = ["/hotbed.v1.", "/ws/", "/builds/", "/admin/", "/board/attachments/"];
+const DO_PREFIXES = [
+	"/hotbed.v1.",
+	"/ws/",
+	"/proxy/",
+	"/builds/",
+	"/admin/",
+	"/board/attachments/",
+];
 
 const STATIC_ASSET_EXT_RE =
 	/\.(?:js|mjs|cjs|css|map|svg|png|jpe?g|gif|webp|avif|ico|woff2?|ttf|otf|eot|json|txt|xml|webmanifest|wasm)$/i;
@@ -161,14 +168,17 @@ export default {
 			const fwd = attachInternalAuth(request, routing);
 			// WebSocket upgrades (status 101 with webSocket pair) must use stub.fetch()
 			// per Cloudflare Workers runtime; all other routes use typed Workers RPC.
+			const isWsUpgrade =
+				url.pathname === "/ws/worker" ||
+				url.pathname === "/ws/questions" ||
+				url.pathname === "/ws/pipe" ||
+				(url.pathname.startsWith("/proxy/") &&
+					(request.headers.get("Upgrade") ?? "").toLowerCase() === "websocket");
 			let res: Response;
 			try {
-				res =
-					url.pathname === "/ws/worker" ||
-					url.pathname === "/ws/questions" ||
-					url.pathname === "/ws/pipe"
-						? await stub.fetch(fwd)
-						: await stub.handleHttpRequest(stripRequestSignal(fwd));
+				res = isWsUpgrade
+					? await stub.fetch(fwd)
+					: await stub.handleHttpRequest(stripRequestSignal(fwd));
 			} catch (err) {
 				if (url.pathname.startsWith("/hotbed.v1.") && isRetryableDOError(err)) {
 					const msg = err instanceof Error ? err.message : String(err);

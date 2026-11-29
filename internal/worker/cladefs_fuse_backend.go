@@ -731,6 +731,101 @@ func (b *CladefsFUSEBackend) CaptureWorkspaceBase(ctx context.Context, wsID, pro
 	}, nil
 }
 
+// PrepareWorkspaceSnapshot pre-copies sealed extents of wsID's ephemeral FUSE
+// cell to its home bucket while mounted.
+func (b *CladefsFUSEBackend) PrepareWorkspaceSnapshot(ctx context.Context, wsID string, fencingToken uint64) (uint64, uint64, error) {
+	b.mu.Lock()
+	m, ok := b.wsMounts[wsID]
+	b.mu.Unlock()
+	if !ok || m.Cell == 0 {
+		return 0, 0, fmt.Errorf("prepare snapshot for cladefs FUSE workspace %s: no active mount", wsID)
+	}
+	if !m.CaptureBase {
+		if err := b.currentStore().PrepareEphemeralPromotion(ctx, m.Tenant, m.Cell, fencingToken); err != nil {
+			return 0, 0, err
+		}
+	}
+	return m.Tenant, m.Cell, nil
+}
+
+// SnapshotWorkspace detaches wsID's FUSE mount, promotes its ephemeral cell
+// into its home bucket if needed, versions and syncs it durably (keepLast=0),
+// drops the local bucket copy, and either detaches wsID (release=true) or
+// mounts a fresh ephemeral child cell for wsID (release=false).
+func (b *CladefsFUSEBackend) SnapshotWorkspace(ctx context.Context, wsID string, fencingToken uint64, release bool) (*workspaceSnapshotResult, error) {
+	b.mu.Lock()
+	m, ok := b.wsMounts[wsID]
+	b.mu.Unlock()
+	if !ok || m.Cell == 0 {
+		return nil, fmt.Errorf("snapshot cladefs FUSE workspace %s: no active mount", wsID)
+	}
+	if err := b.detachMount(ctx, m.Tenant, m.Cell, m.MountPath, true, false); err != nil {
+		return nil, fmt.Errorf("detach cladefs FUSE workspace %s for snapshot: %w", wsID, err)
+	}
+	cellRef := cladefs.CellRef{Tenant: m.Tenant, Cell: m.Cell}
+	res := &workspaceSnapshotResult{}
+	if !m.CaptureBase {
+		promo, err := b.promoteAfterStop(ctx, m.Tenant, m.Cell, fencingToken)
+		if err != nil {
+			_, _, _ = b.currentStore().MountAttach(ctx, m.Tenant, m.Cell, 0, nil, 0)
+			return nil, fmt.Errorf("promote ephemeral FUSE cell %d/%d for workspace %s: %w", m.Tenant, m.Cell, wsID, err)
+		}
+		if promo != nil {
+			res.SegmentsUploaded = promo.GetSegmentsUploaded()
+			res.ExtentsUploaded = promo.GetExtentsUploaded()
+			res.BytesUploaded = promo.GetBytesUploaded()
+		}
+		b.mu.Lock()
+		if cur, ok := b.wsMounts[wsID]; ok {
+			cur.CaptureBase = true
+			b.wsMounts[wsID] = cur
+			b.saveWSStateLocked()
+		}
+		b.mu.Unlock()
+	}
+	ver, err := b.versionAndSyncSnapshot(ctx, cellRef)
+	if err != nil {
+		_, _, _ = b.currentStore().MountAttach(ctx, m.Tenant, m.Cell, 0, nil, captureUploadInterval)
+		return nil, fmt.Errorf("version & sync cladefs FUSE workspace %s snapshot: %w", wsID, err)
+	}
+	snapRef := cellRef
+	snapRef.Version = ver
+	res.SnapCell = &pb.CladefsCell{
+		Tenant:  snapRef.Tenant,
+		Cell:    snapRef.Cell,
+		Version: snapRef.Version,
+		Arch:    goruntime.GOARCH,
+	}
+	if err := b.currentStore().DropCell(ctx, snapRef.Tenant, snapRef.Cell); err != nil {
+		slog.Warn("drop local copy of cladefs FUSE workspace snapshot", "workspace", wsID, "cell", snapRef.Cell, "err", err)
+	}
+	if release {
+		b.mu.Lock()
+		delete(b.wsMounts, wsID)
+		b.saveWSStateLocked()
+		b.mu.Unlock()
+		return res, nil
+	}
+	tenant, newCellID, mntDir, err := b.forkEphemeralAndMount(ctx, snapRef)
+	if err != nil {
+		b.mu.Lock()
+		delete(b.wsMounts, wsID)
+		b.saveWSStateLocked()
+		b.mu.Unlock()
+		return res, fmt.Errorf("re-mount ephemeral FUSE workspace %s after snapshot: %w", wsID, err)
+	}
+	b.mu.Lock()
+	b.wsMounts[wsID] = fuseWSMount{Tenant: tenant, Cell: newCellID, MountPath: mntDir, CaptureBase: false}
+	b.saveWSStateLocked()
+	b.mu.Unlock()
+	res.NewCell = &pb.CladefsCell{
+		Tenant: tenant,
+		Cell:   newCellID,
+		Arch:   goruntime.GOARCH,
+	}
+	return res, nil
+}
+
 // DeleteWorkspace detaches and deletes the cladefs FUSE cell backing wsID.
 func (b *CladefsFUSEBackend) DeleteWorkspace(ctx context.Context, wsID string) error {
 	b.mu.Lock()

@@ -154,6 +154,50 @@ func (s *Service) DownloadFiles(ctx context.Context, req *pb.DownloadFilesReques
 	return s.E.DownloadFiles(ctx, req.WorkspaceId, req.Paths, stream.Send)
 }
 
+func (s *Service) PutFile(ctx context.Context, req *pb.PutFileRequest) (*pb.PutFileResponse, error) {
+	if err := validateID(req.WorkspaceId); err != nil {
+		return nil, err
+	}
+	s.E.usedWorkspace(req.WorkspaceId)
+	return s.E.PutFile(ctx, req)
+}
+
+func (s *Service) DeleteFile(ctx context.Context, req *pb.DeleteFileRequest) (*pb.DeleteFileResponse, error) {
+	if err := validateID(req.WorkspaceId); err != nil {
+		return nil, err
+	}
+	s.E.usedWorkspace(req.WorkspaceId)
+	return s.E.DeleteFile(ctx, req)
+}
+
+func (s *Service) PrepareSnapshot(ctx context.Context, req *pb.PrepareSnapshotRequest) (*pb.PrepareSnapshotResponse, error) {
+	if err := validateID(req.WorkspaceId); err != nil {
+		return nil, err
+	}
+	s.E.usedWorkspace(req.WorkspaceId)
+	return s.E.PrepareSnapshot(ctx, req)
+}
+
+func (s *Service) SnapshotWorkspace(ctx context.Context, req *pb.SnapshotWorkspaceRequest) (*pb.WorkspaceSnapshot, error) {
+	if err := validateID(req.WorkspaceId); err != nil {
+		return nil, err
+	}
+	if req.SnapshotId != "" {
+		if err := validateID(req.SnapshotId); err != nil {
+			return nil, err
+		}
+	}
+	s.E.usedWorkspace(req.WorkspaceId)
+	return s.E.SnapshotWorkspace(ctx, req)
+}
+
+func (s *Service) DeleteWorkspaceSnapshot(ctx context.Context, req *pb.DeleteWorkspaceSnapshotRequest) (*pb.DeleteWorkspaceSnapshotResponse, error) {
+	if !s.isController(ctx) {
+		return nil, api.Errorf(api.CodeNotAuthorized, "only the controller may delete snapshot bucket cells")
+	}
+	return s.E.DeleteWorkspaceSnapshot(ctx, req)
+}
+
 func (s *Service) RunCommand(ctx context.Context, req *pb.RunCommandRequest) (*pb.Command, error) {
 	if err := validateID(req.WorkspaceId); err != nil {
 		return nil, err

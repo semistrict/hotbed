@@ -416,6 +416,34 @@ service WorkspaceService {
   rpc DownloadFiles(DownloadFilesRequest) returns (stream FileArchiveChunk) {
     option idempotency_level = NO_SIDE_EFFECTS;
   }
+  // PutFile writes or appends bytes to a file in a workspace (relative to
+  // /work, or absolute inside the workspace rootfs).
+  rpc PutFile(PutFileRequest) returns (PutFileResponse);
+  // DeleteFile removes a file or directory in a workspace (relative to /work,
+  // or absolute inside the workspace rootfs).
+  rpc DeleteFile(DeleteFileRequest) returns (DeleteFileResponse);
+  // PrepareSnapshot starts background pre-copy of a workspace's ephemeral
+  // cladefs cell into the shared bucket while the workspace stays live, so a
+  // subsequent SnapshotWorkspace cutover uploads only the final delta.
+  rpc PrepareSnapshot(PrepareSnapshotRequest) returns (PrepareSnapshotResponse);
+  // SnapshotWorkspace quiesces a workspace's cladefs cell (stopping its VM
+  // when running), promotes it from ephemeral to bucket-backed if needed,
+  // versions and syncs it to the shared bucket, and records a durable
+  // WorkspaceSnapshot that survives workspace release and session end.
+  // Unless release is set, the workspace is switched onto a fresh ephemeral
+  // fork of the snapshot so further work stays local-only.
+  rpc SnapshotWorkspace(SnapshotWorkspaceRequest) returns (WorkspaceSnapshot);
+  // GetWorkspaceSnapshot returns a durable workspace snapshot by ID.
+  rpc GetWorkspaceSnapshot(GetWorkspaceSnapshotRequest) returns (WorkspaceSnapshot) {
+    option idempotency_level = IDEMPOTENT;
+  }
+  // ListWorkspaceSnapshots lists durable workspace snapshots, newest first.
+  rpc ListWorkspaceSnapshots(ListWorkspaceSnapshotsRequest) returns (ListWorkspaceSnapshotsResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+  // DeleteWorkspaceSnapshot deletes a durable workspace snapshot and its
+  // underlying cladefs bucket cell.
+  rpc DeleteWorkspaceSnapshot(DeleteWorkspaceSnapshotRequest) returns (DeleteWorkspaceSnapshotResponse);
   rpc RunCommand(RunCommandRequest) returns (Command);
   // OpenShell issues a single-use, short-lived SSH ticket for an interactive
   // shell (or command) in a workspace on this worker.
@@ -591,6 +619,10 @@ message Resources {
   // hotbed it runs. Empty from workers before it, whose OS the controller
   // reads from kernel (a Mac's is "Darwin <release>").
   string os = 10;
+  // Optional feature capabilities advertised by this worker build (e.g.
+  // "snapshots", "http-proxy") so the controller never sends features an
+  // older worker build would silently ignore during rolling deploys.
+  repeated string capabilities = 11;
 }
 
 // CladefsCell identifies a cladefsd cell (and optionally an uploaded version)
@@ -1634,6 +1666,13 @@ message CreateWorkspaceRequest {
   // far. A node refuses the workspace with NODES_BUSY when its room for a
   // new workspace (HeartbeatRequest.disk_room_bytes) is short of it.
   int64 disk_reserve_bytes = 25;
+  // Durable workspace snapshot ID (WorkspaceSnapshot.id) to fork this
+  // workspace from. The controller constrains placement to matching arch and
+  // runtime and resolves it into from_snapshot_cell.
+  string from_snapshot = 26;
+  // Set by the controller when forwarding to a worker: the durable cladefs
+  // cell and version resolved from from_snapshot.
+  CladefsCell from_snapshot_cell = 27;
 }
 
 // Placement narrows where a run may go. The controller picks among the nodes
@@ -1806,6 +1845,118 @@ message FileArchiveChunk {
   bytes data = 1;
   // Paths in the archive of special files left out of it.
   repeated string skipped = 2;
+}
+
+message PutFileRequest {
+  string workspace_id = 1;
+  // File path in the workspace: below /work (hotbed/foo.txt) or absolute (/var/lib/...).
+  string path = 2;
+  // Raw file bytes (UTF-8 text or binary).
+  bytes data = 3;
+  // POSIX permission bits (0 defaults to 0644).
+  uint32 mode = 4;
+  // Create missing parent directories (0755).
+  bool mkdir_parents = 5;
+  // Append data to an existing file instead of atomically replacing it.
+  bool append = 6;
+}
+
+message PutFileResponse {
+  string path = 1;
+  int64 size_bytes = 2;
+}
+
+message DeleteFileRequest {
+  string workspace_id = 1;
+  // Path in the workspace: below /work or absolute.
+  string path = 2;
+  // Remove directories and their contents recursively.
+  bool recursive = 3;
+  // Succeed with deleted=false when the path does not exist.
+  bool force = 4;
+}
+
+message DeleteFileResponse {
+  string path = 1;
+  bool deleted = 2;
+}
+
+// A durable CladeFS snapshot of a workspace's rootfs stored in the shared
+// bucket, independent of project shared bases and surviving workspace release
+// and session end. Any node of matching arch and runtime can fork a new
+// ephemeral workspace from it via CreateWorkspaceRequest.from_snapshot.
+message WorkspaceSnapshot {
+  string id = 1;
+  // Optional caller-provided label.
+  string name = 2;
+  string project = 3;
+  string workspace_id = 4;
+  string session_id = 5;
+  // Node that created the snapshot.
+  string node_id = 6;
+  string arch = 7;
+  string runtime = 8;
+  CladefsCell cell = 9;
+  int64 created_at = 10;
+  uint64 segments_uploaded = 11;
+  uint64 extents_uploaded = 12;
+  uint64 bytes_uploaded = 13;
+}
+
+message PrepareSnapshotRequest {
+  string workspace_id = 1;
+  // Set by the controller when forwarding to a worker: monotonic fencing token
+  // for cladefs promotion placement.
+  uint64 fencing_token = 2;
+}
+
+message PrepareSnapshotResponse {
+  string workspace_id = 1;
+  uint64 tenant = 2;
+  uint64 cell = 3;
+}
+
+message SnapshotWorkspaceRequest {
+  string workspace_id = 1;
+  // Optional human-readable label for the snapshot.
+  string name = 2;
+  // Stop any live commands and open shells in the workspace before quiescing
+  // its VM/cell. Without this (and without release), live commands refuse the
+  // snapshot with CONFLICT.
+  bool stop_commands = 3;
+  // Release the workspace once the snapshot is durable (sleep/teardown path),
+  // avoiding forking a replacement ephemeral child cell.
+  bool release = 4;
+  // Set by the controller when forwarding to a worker.
+  string snapshot_id = 5;
+  // Set by the controller when forwarding to a worker.
+  uint64 fencing_token = 6;
+}
+
+message GetWorkspaceSnapshotRequest {
+  string id = 1;
+}
+
+message ListWorkspaceSnapshotsRequest {
+  string project = 1;
+  string workspace_id = 2;
+  string session_id = 3;
+}
+
+message ListWorkspaceSnapshotsResponse {
+  repeated WorkspaceSnapshot snapshots = 1;
+}
+
+message DeleteWorkspaceSnapshotRequest {
+  string id = 1;
+  // Set by the controller when forwarding to a worker to delete the
+  // underlying cladefs bucket cell.
+  CladefsCell cell = 2;
+}
+
+message DeleteWorkspaceSnapshotResponse {
+  string id = 1;
+  bool deleted = 2;
 }
 
 // ---- commands -----------------------------------------------------------

@@ -225,9 +225,10 @@ workers keep running meanwhile, and what happened reaches `poll` once the contro
   that. Nothing is frozen or killed for memory: what is admitted runs, swapping if
   it must, and a full node holds new work until it has room. Stop a command by hand
   (`hotbed stop CMD`) if a node is truly overloaded.
-- On the vm runtime each command gets a VM of its own on the workspace's disk, so a second command
-  in the workspace waits for the first. `--vm-cpus 4` and
-  `--vm-mem 16G` size its VM (default: the node's); they size the VM only, and the node reserves
+- On the vm runtime a workspace's commands run in its microVM: when a `kind="server"` command is
+  running in a non-measurement VM, short helper commands (whose VM size matches or is unspecified)
+  run concurrently inside the same live VM without tearing it down when they exit. `--vm-cpus 4`
+  and `--vm-mem 16G` size its VM (default: the node's); they size the VM only, and the node reserves
   nothing for them. These flags send the run to a vm-runtime node.
 - `hotbed run --fork` runs in a throwaway workspace of its own: a new one, forked from the
   project's base with your checkout synced in, deleted with whatever the command left in it once
@@ -236,7 +237,14 @@ workers keep running meanwhile, and what happened reaches `poll` once the contro
 - `--no-capture` opts a run out of auto-capturing its workspace as the project's shared warm base.
   `--capture-base` starts a capture-enabled workspace and uploads its disk as the project's shared
   warm base once the run exits 0. `--fresh` starts from the bare OS base image instead of the
-  project's cached warm base.
+  project's cached warm base. `--from-snapshot ID` forks a new ephemeral workspace from a durable
+  workspace snapshot (`hotbed workspace snapshots` lists them) on any fit node of matching arch and
+  runtime.
+- **Port proxy (HTTP + WebSocket)**: any declared server port (`--port N`) is also reachable over
+  the controller at `ALL /proxy/{workspace}/{port}[/...]` for both HTTP requests (including
+  streaming/SSE) and WebSocket upgrades, authenticated with Hotbed's normal auth (or
+  `X-Hotbed-Authorization: Bearer TOKEN` when forwarding an upstream `Authorization` header to the
+  guest).
 - A saturated node holds new work: once its CPU pressure reaches 60%, commands queue until it is
   under 30% and has not reached 60% for 30 seconds (measurements, on CPUs of their own, are not
   held). The controller sends new workspaces to less loaded nodes. A node whose cladefsd has not
@@ -306,6 +314,23 @@ to keep below `/work`.
 
 **Never** fetch files by printing them from a run (`hotbed run -- bash -c 'tar c DIR | base64' |
 base64 -d | tar x`): a run's output is for reading, and is cut at `--max-output`.
+
+## Writing files & workspace snapshots
+
+- `hotbed workspace put PATH [--text STR | --file LOCAL | --stdin] [--mode 0644] [--mkdir] [--append]`
+  writes or appends text or binary bytes directly into a live workspace (relative paths resolve
+  under `/work`, or give an absolute path).
+- `hotbed workspace rm PATH [-r] [-f]` deletes a file or directory (`-r`) in a live workspace (`-f`
+  succeeds if missing).
+- `hotbed workspace prepare-snapshot` pre-copies sealed extents of a live ephemeral workspace cell
+  to object storage in the background before a snapshot cutover.
+- `hotbed workspace snapshot [--name LABEL] [--stop-commands] [--release]` quiesces the workspace,
+  promotes its ephemeral cell if needed, versions and syncs a durable CladeFS snapshot that survives
+  `workspace release` and `session end`, and either releases the workspace (`--release`) or swaps it
+  onto a fresh ephemeral child cell. Fork a new workspace from any snapshot with
+  `hotbed run --from-snapshot SNAP_ID`.
+- `hotbed workspace snapshots [-p PROJECT] [-w ID] [--all]`, `hotbed workspace snapshot-show ID`,
+  and `hotbed workspace snapshot-rm ID` list, inspect, and delete durable workspace snapshots.
 
 ## Time limits
 

@@ -92,6 +92,17 @@ type ShellSpec struct {
 	GID  int
 }
 
+// PutFileSpec describes a file write inside a workspace.
+type PutFileSpec struct {
+	Path         string
+	Data         []byte
+	Mode         uint32
+	MkdirParents bool
+	Append       bool
+	UID          int
+	GID          int
+}
+
 // WorkspaceRuntime executes commands, syncs, interactive shells, file queries,
 // and port forwarding inside a workspace without assuming the host can mount
 // or directly read the workspace filesystem.
@@ -132,6 +143,10 @@ type WorkspaceRuntime interface {
 	// DownloadFiles streams a tar archive of the workspace's absolute paths
 	// (filearchive.Stream's) to send.
 	DownloadFiles(ctx context.Context, wsID string, paths []string, send func(*pb.FileArchiveChunk) error) error
+	// PutFile writes or appends bytes to an absolute path inside the workspace.
+	PutFile(ctx context.Context, wsID string, spec PutFileSpec) (*pb.PutFileResponse, error)
+	// DeleteFile removes a file or directory at an absolute path inside the workspace.
+	DeleteFile(ctx context.Context, wsID, path string, recursive, force bool) (*pb.DeleteFileResponse, error)
 
 	// DialPort connects to a TCP port served inside the workspace (--port).
 	DialPort(ctx context.Context, wsID string, port uint16) (net.Conn, error)

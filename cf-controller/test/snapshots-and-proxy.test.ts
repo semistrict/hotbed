@@ -1,0 +1,513 @@
+import { SELF } from "cloudflare:test";
+import { create, fromBinary, toBinary } from "@bufbuild/protobuf";
+import { createClient, type Interceptor } from "@connectrpc/connect";
+import { createFetchClient } from "@connectrpc/connect/protocol";
+import { createTransport } from "@connectrpc/connect/protocol-connect";
+import { describe, expect, it } from "vite-plus/test";
+import { getBearerToken } from "../src/auth.ts";
+import {
+	CladefsCellSchema,
+	ClusterService,
+	CreateWorkspaceRequestSchema,
+	DeleteFileResponseSchema,
+	DeleteWorkspaceSnapshotResponseSchema,
+	HeartbeatRequestSchema,
+	PrepareSnapshotResponseSchema,
+	PutFileRequestSchema,
+	PutFileResponseSchema,
+	ResourcesSchema,
+	SessionService,
+	WorkspaceSchema,
+	WorkspaceService,
+	WorkspaceSnapshotSchema,
+	WorkspaceState,
+} from "../src/gen/hotbed/v1/hotbed_pb.ts";
+import { parseProxyPath, type TunnelDownMessage, type TunnelUpMessage } from "../src/tunnel.ts";
+
+const OWNER_TOKEN = "test-owner-secret";
+const JOIN_TOKEN = "test-join-secret";
+
+function encodeBase64(bytes: Uint8Array): string {
+	let bin = "";
+	const chunk = 0x8000;
+	for (let i = 0; i < bytes.length; i += chunk) {
+		bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+	}
+	return btoa(bin);
+}
+
+function decodeBase64(b64: string): Uint8Array {
+	if (!b64) return new Uint8Array(0);
+	const bin = atob(b64);
+	const out = new Uint8Array(bin.length);
+	for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+	return out;
+}
+
+function makeTransport(token: string, extraHeaders?: Record<string, string>) {
+	const authInterceptor: Interceptor = (next) => async (req) => {
+		req.header.set("Authorization", `Bearer ${token}`);
+		for (const [k, v] of Object.entries(extraHeaders ?? {})) {
+			req.header.set(k, v);
+		}
+		return next(req);
+	};
+	return createTransport({
+		httpClient: createFetchClient((input, init) => SELF.fetch(input, init)),
+		baseUrl: "https://controller.test",
+		useBinaryFormat: true,
+		interceptors: [authInterceptor],
+		sendCompression: null,
+		acceptCompression: [],
+		compressMinBytes: 0,
+		readMaxBytes: 0xffffffff,
+		writeMaxBytes: 0xffffffff,
+	});
+}
+
+function ownerClients() {
+	const transport = makeTransport(OWNER_TOKEN, { "X-Hotbed-Host": "macbook" });
+	return {
+		cluster: createClient(ClusterService, transport),
+		sessions: createClient(SessionService, transport),
+		workspaces: createClient(WorkspaceService, transport),
+	};
+}
+
+async function joinAndConnectWorker(
+	hostname: string,
+	opts: {
+		arch?: string;
+		runtimes?: string[];
+		capabilities?: string[];
+		onFrame: (msg: TunnelDownMessage, send: (up: TunnelUpMessage) => void) => void;
+	},
+) {
+	const nodeId = `node-${hostname}`;
+	const joinClient = createClient(
+		ClusterService,
+		makeTransport(JOIN_TOKEN, { "X-Hotbed-Node-Id": nodeId, "X-Hotbed-Host": hostname }),
+	);
+	const joined = await joinClient.join({});
+	const workerToken = joined.workerToken;
+	const workerCluster = createClient(ClusterService, makeTransport(workerToken));
+	const hb = () =>
+		workerCluster.heartbeat(
+			create(HeartbeatRequestSchema, {
+				clusterId: joined.clusterId,
+				resources: create(ResourcesSchema, {
+					arch: opts.arch ?? "amd64",
+					os: "linux",
+					cpus: 8,
+					memoryBytes: 16n * 1024n * 1024n * 1024n,
+					runtimes: opts.runtimes ?? ["vm"],
+					capabilities: opts.capabilities ?? ["snapshots", "http-proxy"],
+				}),
+			}),
+		);
+	await hb();
+
+	const res = await SELF.fetch("https://controller.test/ws/worker", {
+		headers: {
+			Upgrade: "websocket",
+			Authorization: `Bearer ${workerToken}`,
+			"X-Hotbed-Node-Id": nodeId,
+			"X-Hotbed-Host": hostname,
+		},
+	});
+	expect(res.status).toBe(101);
+	const ws = res.webSocket!;
+	ws.accept();
+	const send = (up: TunnelUpMessage) => ws.send(JSON.stringify(up));
+	ws.addEventListener("message", (ev) => {
+		if (typeof ev.data !== "string" || ev.data === "ping" || ev.data === "pong") return;
+		const msg = JSON.parse(ev.data) as TunnelDownMessage;
+		opts.onFrame(msg, send);
+	});
+	return {
+		nodeId,
+		token: workerToken,
+		ws,
+		workerCluster,
+		heartbeat: hb,
+	};
+}
+
+describe("proxy helpers and auth header separation", () => {
+	it("parses /proxy/{workspace}/{port}[/...] paths cleanly", () => {
+		expect(parseProxyPath("/proxy/ws-1/3773", "")).toEqual({
+			workspace: "ws-1",
+			port: 3773,
+			upstreamPath: "/",
+		});
+		expect(parseProxyPath("/proxy/ws-1/3773/api/v1/threads", "?limit=10")).toEqual({
+			workspace: "ws-1",
+			port: 3773,
+			upstreamPath: "/api/v1/threads?limit=10",
+		});
+		expect(parseProxyPath("/proxy/ws-1/0/foo", "")).toBeNull();
+		expect(parseProxyPath("/proxy/ws-1/70000/foo", "")).toBeNull();
+		expect(parseProxyPath("/proxy/../3773/foo", "")).toBeNull();
+		expect(parseProxyPath("/proxy/ws-1", "")).toBeNull();
+	});
+
+	it("prefers X-Hotbed-Authorization over Authorization", () => {
+		const req = new Request("https://controller.test/proxy/ws1/3773/api", {
+			headers: {
+				"X-Hotbed-Authorization": "Bearer hotbed-tok",
+				Authorization: "Bearer t3-daemon-tok",
+			},
+		});
+		expect(getBearerToken(req)).toBe("hotbed-tok");
+
+		const plain = new Request("https://controller.test/proxy/ws1/3773/api", {
+			headers: { Authorization: "Bearer only-hotbed" },
+		});
+		expect(getBearerToken(plain)).toBe("only-hotbed");
+	});
+});
+
+describe("workspace snapshots, repo-less scratch projects, PutFile chunking, and /proxy/", () => {
+	it("supports repo-less projects, snapshots, fromSnapshot placement, PutFile chunking, and HTTP/WS proxy", async () => {
+		const clients = ownerClients();
+		const project = `scratch-${Date.now()}`;
+		await clients.cluster.addProject({ name: project, repos: [] });
+
+		const putChunks: Array<{ len: number; append: boolean; mkdir: boolean }> = [];
+		const createReqs: Array<{ fromSnapshot: string; cell?: bigint; version?: bigint }> = [];
+		const deletedSnapCells: bigint[] = [];
+		const proxyReqHeaders: Array<[string, string][]> = [];
+
+		const w1 = await joinAndConnectWorker(`worker-snap-${Date.now()}`, {
+			arch: "amd64",
+			runtimes: ["vm"],
+			capabilities: ["snapshots", "http-proxy"],
+			onFrame(msg, send) {
+				if (msg.type === "rpc_req") {
+					if (msg.procedure === "/hotbed.v1.WorkspaceService/CreateWorkspace") {
+						const req = fromBinary(CreateWorkspaceRequestSchema, decodeBase64(msg.body));
+						createReqs.push({
+							fromSnapshot: req.fromSnapshot,
+							cell: req.fromSnapshotCell?.cell,
+							version: req.fromSnapshotCell?.version,
+						});
+						const ws = create(WorkspaceSchema, {
+							id: req.id,
+							project,
+							nodeId: w1.nodeId,
+							sessionId: req.sessionId,
+							runtime: "vm",
+							state: WorkspaceState.IDLE,
+							baseId: req.fromSnapshot || "baseimage-1",
+						});
+						send({
+							type: "rpc_msg",
+							id: msg.id,
+							body: encodeBase64(toBinary(WorkspaceSchema, ws)),
+						});
+						return;
+					}
+					if (msg.procedure === "/hotbed.v1.WorkspaceService/PutFile") {
+						const req = fromBinary(PutFileRequestSchema, decodeBase64(msg.body));
+						putChunks.push({
+							len: req.data.byteLength,
+							append: req.append,
+							mkdir: req.mkdirParents,
+						});
+						const total = putChunks.reduce((a, c) => a + c.len, 0);
+						send({
+							type: "rpc_msg",
+							id: msg.id,
+							body: encodeBase64(
+								toBinary(
+									PutFileResponseSchema,
+									create(PutFileResponseSchema, { path: req.path, sizeBytes: BigInt(total) }),
+								),
+							),
+						});
+						return;
+					}
+					if (msg.procedure === "/hotbed.v1.WorkspaceService/DeleteFile") {
+						send({
+							type: "rpc_msg",
+							id: msg.id,
+							body: encodeBase64(
+								toBinary(
+									DeleteFileResponseSchema,
+									create(DeleteFileResponseSchema, { path: "/work/a", deleted: true }),
+								),
+							),
+						});
+						return;
+					}
+					if (msg.procedure === "/hotbed.v1.WorkspaceService/PrepareSnapshot") {
+						send({
+							type: "rpc_msg",
+							id: msg.id,
+							body: encodeBase64(
+								toBinary(
+									PrepareSnapshotResponseSchema,
+									create(PrepareSnapshotResponseSchema, {
+										workspaceId: "ws",
+										tenant: 1n,
+										cell: 42n,
+									}),
+								),
+							),
+						});
+						return;
+					}
+					if (msg.procedure === "/hotbed.v1.WorkspaceService/SnapshotWorkspace") {
+						const snap = create(WorkspaceSnapshotSchema, {
+							id: "",
+							name: "before-sleep",
+							project,
+							workspaceId: "ws",
+							nodeId: w1.nodeId,
+							arch: "amd64",
+							runtime: "vm",
+							cell: create(CladefsCellSchema, {
+								tenant: 1n,
+								cell: 777n,
+								version: 3n,
+								arch: "amd64",
+							}),
+							segmentsUploaded: 2n,
+							extentsUploaded: 5n,
+							bytesUploaded: 8192n,
+						});
+						send({
+							type: "rpc_msg",
+							id: msg.id,
+							body: encodeBase64(toBinary(WorkspaceSnapshotSchema, snap)),
+						});
+						return;
+					}
+					if (msg.procedure === "/hotbed.v1.WorkspaceService/DeleteWorkspaceSnapshot") {
+						deletedSnapCells.push(777n);
+						send({
+							type: "rpc_msg",
+							id: msg.id,
+							body: encodeBase64(
+								toBinary(
+									DeleteWorkspaceSnapshotResponseSchema,
+									create(DeleteWorkspaceSnapshotResponseSchema, { id: "x", deleted: true }),
+								),
+							),
+						});
+						return;
+					}
+				}
+				if (msg.type === "http_req") {
+					proxyReqHeaders.push(msg.headers ?? []);
+					if (msg.path === "/stream") {
+						send({
+							type: "http_res",
+							id: msg.id,
+							status: 200,
+							headerPairs: [["Content-Type", "text/event-stream"]],
+							done: false,
+						});
+						send({
+							type: "http_res_body",
+							id: msg.id,
+							body: encodeBase64(new TextEncoder().encode("data: hello\n\n")),
+						});
+						send({ type: "http_res_end", id: msg.id });
+						return;
+					}
+					const authHeader =
+						(msg.headers ?? []).find(([k]) => k.toLowerCase() === "authorization")?.[1] ?? "";
+					const cookieHeader =
+						(msg.headers ?? []).find(([k]) => k.toLowerCase() === "cookie")?.[1] ?? "";
+					send({
+						type: "http_res",
+						id: msg.id,
+						status: 200,
+						headerPairs: [
+							["Content-Type", "application/json"],
+							["X-Upstream-Path", msg.path],
+						],
+						body: encodeBase64(
+							new TextEncoder().encode(
+								JSON.stringify({ auth: authHeader, cookie: cookieHeader, method: msg.method }),
+							),
+						),
+						done: true,
+					});
+					return;
+				}
+				if (msg.type === "ws_open") {
+					if (msg.path === "/reject") {
+						send({
+							type: "ws_err",
+							id: msg.id,
+							status: 401,
+							headerPairs: [["X-Reason", "invalid-token"]],
+							body: encodeBase64(new TextEncoder().encode("denied")),
+							message: "unauthorized",
+						});
+						return;
+					}
+					send({
+						type: "ws_opened",
+						id: msg.id,
+						protocol: msg.protocols?.[0] ?? "",
+					});
+					return;
+				}
+				if (msg.type === "ws_msg") {
+					send({
+						type: "ws_msg",
+						id: msg.id,
+						binary: msg.binary,
+						body: msg.binary ? msg.body : `echo:${msg.body}`,
+					});
+				}
+			},
+		});
+
+		try {
+			// 1. Start session in repo-less project and create a workspace.
+			const sess = await clients.sessions.startSession({
+				project,
+				agent: "dockyard",
+			});
+			const ws = await clients.workspaces.createWorkspace({
+				sessionId: sess.id,
+				placement: { runtime: "vm", arch: "amd64" },
+			});
+			expect(ws.state).toBe(WorkspaceState.IDLE);
+
+			// 2. PutFile > 512 KiB chunks transparently into 2 worker RPCs; DeleteFile forwards cleanly.
+			const big = new Uint8Array(700 * 1024);
+			big.fill(0x5a);
+			const putRes = await clients.workspaces.putFile({
+				workspaceId: ws.id,
+				path: "/work/attachment.bin",
+				data: big,
+				mkdirParents: true,
+				mode: 0o644,
+			});
+			expect(putRes.sizeBytes).toBe(BigInt(big.byteLength));
+			expect(putChunks).toEqual([
+				{ len: 512 * 1024, append: false, mkdir: true },
+				{ len: big.byteLength - 512 * 1024, append: true, mkdir: false },
+			]);
+			const delRes = await clients.workspaces.deleteFile({
+				workspaceId: ws.id,
+				path: "/work/attachment.bin",
+			});
+			expect(delRes.deleted).toBe(true);
+
+			// 3. HTTP proxy: Authorization stripped when using Authorization; preserved when using X-Hotbed-Authorization.
+			const resStripped = await SELF.fetch(
+				`https://controller.test/proxy/${ws.id}/3773/api/ping?a=1`,
+				{
+					headers: {
+						Authorization: `Bearer ${OWNER_TOKEN}`,
+						Cookie: "hotbed_session=secret; app_cookie=keepme",
+					},
+				},
+			);
+			expect(resStripped.status).toBe(200);
+			expect(resStripped.headers.get("X-Upstream-Path")).toBe("/api/ping?a=1");
+			expect(await resStripped.json()).toEqual({
+				auth: "",
+				cookie: "app_cookie=keepme",
+				method: "GET",
+			});
+
+			const resPreserved = await SELF.fetch(`https://controller.test/proxy/${ws.id}/3773/api/t3`, {
+				method: "POST",
+				headers: {
+					"X-Hotbed-Authorization": `Bearer ${OWNER_TOKEN}`,
+					Authorization: "Bearer t3-daemon-token",
+				},
+			});
+			expect(resPreserved.status).toBe(200);
+			expect(await resPreserved.json()).toEqual({
+				auth: "Bearer t3-daemon-token",
+				cookie: "",
+				method: "POST",
+			});
+
+			// Streaming HTTP response works.
+			const resStream = await SELF.fetch(`https://controller.test/proxy/${ws.id}/3773/stream`, {
+				headers: { Authorization: `Bearer ${OWNER_TOKEN}` },
+			});
+			expect(resStream.status).toBe(200);
+			expect(await resStream.text()).toBe("data: hello\n\n");
+
+			// 4. WebSocket proxy: 401 rejection returns HTTP 401 (not 101); accepted WS echoes messages.
+			const wsReject = await SELF.fetch(`https://controller.test/proxy/${ws.id}/3773/reject`, {
+				headers: {
+					Upgrade: "websocket",
+					"X-Hotbed-Authorization": `Bearer ${OWNER_TOKEN}`,
+					Authorization: "Bearer bad-t3-token",
+				},
+			});
+			expect(wsReject.status).toBe(401);
+			expect(wsReject.headers.get("X-Reason")).toBe("invalid-token");
+			expect(await wsReject.text()).toBe("denied");
+
+			const wsOk = await SELF.fetch(`https://controller.test/proxy/${ws.id}/3773/ws`, {
+				headers: {
+					Upgrade: "websocket",
+					"Sec-WebSocket-Protocol": "t3.v1",
+					"X-Hotbed-Authorization": `Bearer ${OWNER_TOKEN}`,
+					Authorization: "Bearer good-t3-token",
+				},
+			});
+			expect(wsOk.status).toBe(101);
+			expect(wsOk.headers.get("Sec-WebSocket-Protocol")).toBe("t3.v1");
+			const clientWs = wsOk.webSocket!;
+			clientWs.accept();
+			const echoed = new Promise<string>((resolve) => {
+				clientWs.addEventListener("message", (ev) => resolve(String(ev.data)), { once: true });
+			});
+			clientWs.send("ping-daemon");
+			expect(await echoed).toBe("echo:ping-daemon");
+			clientWs.close(1000, "done");
+
+			// 5. PrepareSnapshot + SnapshotWorkspace(release=true) + List/Get + CreateWorkspace(fromSnapshot).
+			const prep = await clients.workspaces.prepareSnapshot({ workspaceId: ws.id });
+			expect(prep.cell).toBe(42n);
+
+			const snap = await clients.workspaces.snapshotWorkspace({
+				workspaceId: ws.id,
+				name: "before-sleep",
+				stopCommands: true,
+				release: true,
+			});
+			expect(snap.id.startsWith("snap-")).toBe(true);
+			expect(snap.cell?.cell).toBe(777n);
+
+			const fetched = await clients.workspaces.getWorkspaceSnapshot({ id: snap.id });
+			expect(fetched.name).toBe("before-sleep");
+			const listed = await clients.workspaces.listWorkspaceSnapshots({ project });
+			expect(listed.snapshots.map((s) => s.id)).toContain(snap.id);
+
+			// Fork a new session workspace from the snapshot.
+			const sess2 = await clients.sessions.startSession({
+				project,
+				agent: "dockyard-wake",
+			});
+			const ws2 = await clients.workspaces.createWorkspace({
+				sessionId: sess2.id,
+				fromSnapshot: snap.id,
+			});
+			expect(ws2.baseId).toBe(snap.id);
+			const lastCreate = createReqs[createReqs.length - 1];
+			expect(lastCreate).toEqual({ fromSnapshot: snap.id, cell: 777n, version: 3n });
+
+			// Delete snapshot invokes worker DeleteWorkspaceSnapshot immediately.
+			const delSnap = await clients.workspaces.deleteWorkspaceSnapshot({ id: snap.id });
+			expect(delSnap.deleted).toBe(true);
+			expect(deletedSnapCells).toEqual([777n]);
+			await expect(clients.workspaces.getWorkspaceSnapshot({ id: snap.id })).rejects.toThrow();
+		} finally {
+			w1.ws.close(1000, "test done");
+		}
+	});
+});

@@ -512,6 +512,41 @@ export const cladefsRetiredIncarnations = sqliteTable("cladefs_retired_incarnati
 	retiredAt: integer("retired_at").notNull(),
 });
 
+/**
+ * Durable workspace-level CladeFS snapshots stored in the shared bucket,
+ * independent of project shared bases and surviving workspace release and
+ * session end. `deletedAt` is set when deletion was requested while no worker
+ * could immediately delete the bucket cell; `basesToRetire` drains those cells
+ * asynchronously on the next online worker heartbeat.
+ */
+export const workspaceSnapshots = sqliteTable(
+	"workspace_snapshots",
+	{
+		id: text("id").primaryKey(),
+		name: text("name").notNull().default(""),
+		project: text("project").notNull().default(""),
+		workspaceId: text("workspace_id").notNull().default(""),
+		sessionId: text("session_id").notNull().default(""),
+		nodeId: text("node_id").notNull().default(""),
+		tenant: text("tenant").notNull(),
+		cell: text("cell").notNull(),
+		version: text("version").notNull(),
+		arch: text("arch").notNull(),
+		runtime: text("runtime").notNull(),
+		createdAt: integer("created_at").notNull(),
+		deletedAt: integer("deleted_at"),
+		doc: text("doc").notNull(),
+	},
+	(t) => [
+		index("workspace_snapshots_project").on(t.project, t.createdAt),
+		index("workspace_snapshots_workspace").on(t.workspaceId, t.createdAt),
+		index("workspace_snapshots_cell").on(t.tenant, t.cell),
+		index("workspace_snapshots_deleted")
+			.on(t.deletedAt)
+			.where(sql`${t.deletedAt} IS NOT NULL`),
+	],
+);
+
 export const memories = sqliteTable(
 	"memories",
 	{

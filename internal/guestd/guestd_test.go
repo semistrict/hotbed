@@ -1174,3 +1174,99 @@ func TestDownloadFiles(t *testing.T) {
 		t.Errorf("DownloadFiles of a relative guest path: %v, want InvalidArgument", err)
 	}
 }
+
+func TestPutAndDeleteFile(t *testing.T) {
+	workDir := t.TempDir()
+	client, _ := startTestGuestd(t, workDir)
+	ctx := context.Background()
+
+	// Write binary file with mkdir_parents and custom mode.
+	nested := filepath.Join(workDir, "nested", "dir", "secret.bin")
+	payload := []byte{0x00, 0x01, 0x02, 0xff, 'o', 'k'}
+	resp, err := client.PutFile(ctx, &guestdv1.PutFileRequest{
+		Path:         nested,
+		Data:         payload,
+		Mode:         0o600,
+		MkdirParents: true,
+	})
+	if err != nil {
+		t.Fatalf("PutFile: %v", err)
+	}
+	if resp.GetSizeBytes() != int64(len(payload)) {
+		t.Fatalf("size = %d, want %d", resp.GetSizeBytes(), len(payload))
+	}
+	got, err := os.ReadFile(nested)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("read back = %x, %v; want %x", got, err, payload)
+	}
+	fi, err := os.Stat(nested)
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("mode = %v, %v; want 0600", fi.Mode().Perm(), err)
+	}
+
+	// Append chunk.
+	appResp, err := client.PutFile(ctx, &guestdv1.PutFileRequest{
+		Path:   nested,
+		Data:   []byte("!more"),
+		Append: true,
+	})
+	if err != nil {
+		t.Fatalf("PutFile append: %v", err)
+	}
+	if appResp.GetSizeBytes() != int64(len(payload)+5) {
+		t.Fatalf("appended size = %d, want %d", appResp.GetSizeBytes(), len(payload)+5)
+	}
+	got, _ = os.ReadFile(nested)
+	if !bytes.Equal(got, append(payload, []byte("!more")...)) {
+		t.Fatalf("appended content mismatch: %x", got)
+	}
+
+	// Atomic replace.
+	if _, err := client.PutFile(ctx, &guestdv1.PutFileRequest{
+		Path: nested,
+		Data: []byte("replaced"),
+		Mode: 0o644,
+	}); err != nil {
+		t.Fatalf("PutFile replace: %v", err)
+	}
+	got, _ = os.ReadFile(nested)
+	if string(got) != "replaced" {
+		t.Fatalf("replaced content = %q, want replaced", got)
+	}
+
+	// Delete file.
+	delResp, err := client.DeleteFile(ctx, &guestdv1.DeleteFileRequest{Path: nested})
+	if err != nil || !delResp.GetDeleted() {
+		t.Fatalf("DeleteFile = %+v, %v", delResp, err)
+	}
+	if _, err := os.Stat(nested); !os.IsNotExist(err) {
+		t.Fatalf("file still exists after DeleteFile: %v", err)
+	}
+
+	// Deleting missing file without force -> NotFound; with force -> deleted=false.
+	if _, err := client.DeleteFile(ctx, &guestdv1.DeleteFileRequest{Path: nested}); connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("DeleteFile missing without force: %v, want NotFound", err)
+	}
+	forceResp, err := client.DeleteFile(ctx, &guestdv1.DeleteFileRequest{Path: nested, Force: true})
+	if err != nil || forceResp.GetDeleted() {
+		t.Fatalf("DeleteFile missing with force = %+v, %v", forceResp, err)
+	}
+
+	// Non-recursive directory delete refused; recursive succeeds.
+	dirPath := filepath.Join(workDir, "nested")
+	if _, err := client.DeleteFile(ctx, &guestdv1.DeleteFileRequest{Path: dirPath}); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("DeleteFile dir without recursive: %v, want InvalidArgument", err)
+	}
+	recResp, err := client.DeleteFile(ctx, &guestdv1.DeleteFileRequest{Path: dirPath, Recursive: true})
+	if err != nil || !recResp.GetDeleted() {
+		t.Fatalf("DeleteFile dir recursive = %+v, %v", recResp, err)
+	}
+
+	// Root "/" refused for both PutFile and DeleteFile.
+	if _, err := client.PutFile(ctx, &guestdv1.PutFileRequest{Path: "/", Data: []byte("x")}); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("PutFile / = %v, want InvalidArgument", err)
+	}
+	if _, err := client.DeleteFile(ctx, &guestdv1.DeleteFileRequest{Path: "/", Recursive: true}); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("DeleteFile / = %v, want InvalidArgument", err)
+	}
+}

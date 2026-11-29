@@ -1033,14 +1033,19 @@ func (e *Engine) admit(ctx context.Context) {
 		e.noteUncountedWait(c, kind)
 		e.noteMeasurementWaitedOut(c, kind)
 		// A command sizing its VM may boot it again at its size: nothing else
-		// may use the VM meanwhile, until its unit has started.
+		// may use the VM meanwhile, until its unit has started. When joining a
+		// live server VM, the VM is already booted at a compatible size.
 		var heldVM *sync.RWMutex
+		joiningLiveServer := false
 		if kind == "" {
-			if w, ok := e.workspaces[c.runtimeTarget()]; ok && e.runsInGuest(c) && e.vmBoot(c) != (unit.VMBoot{}) {
-				if w.vm.TryLock() {
-					heldVM = &w.vm
-				} else {
-					kind, reason = "workspace-busy", "waiting for its workspace: a sync, file read or shell is using its VM"
+			if w, ok := e.workspaces[c.runtimeTarget()]; ok && e.runsInGuest(c) {
+				joiningLiveServer = e.hasRunningServerInVMLocked(w.ws().Id, c)
+				if !joiningLiveServer && e.vmBoot(c) != (unit.VMBoot{}) {
+					if w.vm.TryLock() {
+						heldVM = &w.vm
+					} else {
+						kind, reason = "workspace-busy", "waiting for its workspace: a sync, file read or shell is using its VM"
+					}
 				}
 			}
 		}
@@ -1083,7 +1088,9 @@ func (e *Engine) admit(ctx context.Context) {
 		if w, ok := e.workspaces[c.runtimeTarget()]; ok && inGuest {
 			w.vmUsed = true
 			w.vmMeasured = w.vmMeasured || isBench
-			w.vmBoot = l.guest.VM
+			if !joiningLiveServer {
+				w.vmBoot = l.guest.VM
+			}
 		}
 		var beforeStart func(context.Context) error
 		var onStartFail func()
@@ -1437,6 +1444,9 @@ func (e *Engine) admissionBlockerFor(c, ahead, holder *command, mem sysinfo.Mem,
 		}
 		if w.releasing {
 			return "releasing", "workspace is being released", false
+		}
+		if w.snapshotting {
+			return "workspace-busy", "workspace is being snapshotted", false
 		}
 		if isSyncInProgress(w.ws().Reason) {
 			return "syncing", "workspace is syncing", false
