@@ -252,6 +252,7 @@ func (e *Engine) retireVMs(ctx context.Context) {
 		if !vmUp(wsID) {
 			e.mu.Lock()
 			w.vmUsed, w.vmMeasured, w.vmBoot = false, false, unit.VMBoot{} // it is gone already: the next VM is new
+			e.maybeStartCaptureLocked(w)
 			e.mu.Unlock()
 			continue
 		}

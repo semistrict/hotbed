@@ -801,6 +801,7 @@ func TestCaptureBaseHonoredOnSlowPathAfterEnsureProjectBase(t *testing.T) {
 	api := newStrictVMCladefsClient()
 	fl := newFakeVMLauncher()
 	vmb, _ := newTestVMBackend(t, api, fl)
+	guests := newGuestTable()
 
 	dir := t.TempDir()
 	eng, err := NewEngine(ctx, EngineConfig{
@@ -811,7 +812,7 @@ func TestCaptureBaseHonoredOnSlowPathAfterEnsureProjectBase(t *testing.T) {
 		Units:           &fake.Units{},
 		System:          fake.NewSystem(),
 		VM:              vmb,
-		Runtime:         vmb.Runtime(),
+		Runtime:         &guestRuntime{WorkspaceRuntime: vmb.Runtime(), g: guests},
 		AllowLocalRepos: true,
 	})
 	if err != nil {
@@ -862,6 +863,24 @@ func TestCaptureBaseHonoredOnSlowPathAfterEnsureProjectBase(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateWorkspace slow path: %v", err)
 	}
+
+	// Complete the managed freshen command in the fake guest runtime without
+	// touching host /work (absent on GitHub Actions runners).
+	var freshenID string
+	eventuallyTrue(t, "managed freshen command started", func() bool {
+		guests.mu.Lock()
+		defer guests.mu.Unlock()
+		for id, c := range guests.cmds {
+			if strings.HasPrefix(c.vm, "base-unkernel-vm-") && !c.exited {
+				freshenID = id
+				return true
+			}
+		}
+		return false
+	})
+	guests.write(freshenID, "::hotbed:: step 1/2 apt-deps\n::hotbed:: step-done apt-deps 1000\n::hotbed:: step 2/2 wasi-sdk\n::hotbed:: step-done wasi-sdk 1000\n")
+	guests.end(freshenID, 0)
+
 	eventuallyTrue(t, "slow-path capture workspace ready", func() bool {
 		got, err := eng.Workspace(ws.Id)
 		return err == nil && got.State == pb.WorkspaceState_WORKSPACE_STATE_IDLE
@@ -887,6 +906,10 @@ func TestCaptureBaseHonoredOnSlowPathAfterEnsureProjectBase(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Exec: %v", err)
 	}
+	eventuallyTrue(t, "build command started in guest runtime", func() bool {
+		return guests.started(ws.Id) == cmd.Id
+	})
+	guests.end(cmd.Id, 0)
 	eventuallyTrue(t, "build command succeeded", func() bool {
 		c, ok := eng.Command(cmd.Id)
 		return ok && c.State == pb.CommandState_COMMAND_STATE_SUCCEEDED

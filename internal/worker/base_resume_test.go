@@ -94,6 +94,13 @@ func (r *guestRuntime) StartCommand(_ context.Context, wsID string, spec runtime
 	return nil
 }
 
+func (r *guestRuntime) IsVMRunning(wsID string) bool {
+	if checker, ok := r.WorkspaceRuntime.(interface{ IsVMRunning(string) bool }); ok {
+		return checker.IsVMRunning(wsID)
+	}
+	return false
+}
+
 func (r *guestRuntime) StatusMany(_ context.Context, _ string, ids []string) (map[string]runtime.CommandStatus, error) {
 	r.g.mu.Lock()
 	defer r.g.mu.Unlock()
