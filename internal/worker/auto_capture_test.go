@@ -825,12 +825,10 @@ func TestCaptureBaseHonoredOnSlowPathAfterEnsureProjectBase(t *testing.T) {
 	vmb.baseImages[baseKey] = cladefs.CellRef{Tenant: vmb.tenantID(), Cell: 99, Version: 1}
 	vmb.imagesMu.Unlock()
 
-	originURL := initTestOriginRepo(t)
 	proj := &pb.HostedProject{
 		Name:          "unkernel",
 		ScratchEpoch:  1,
 		SetupRevision: 3,
-		Repos:         []*pb.Repo{{Id: "unkernel", Url: originURL}},
 		Steps: []*pb.Step{
 			{Name: "apt-deps", Hash: "h-apt", Script: "true"},
 			{Name: "wasi-sdk", Hash: "h-wasi", Script: "true"},
@@ -874,6 +872,9 @@ func TestCaptureBaseHonoredOnSlowPathAfterEnsureProjectBase(t *testing.T) {
 	}
 	if !gotWS.CaptureBase {
 		t.Fatalf("slow-path workspace CaptureBase = false, want true (baseId=%s)", gotWS.BaseId)
+	}
+	if gotWS.BaseId == "unkernel-vm-cap-stale" {
+		t.Fatalf("slow-path workspace fell back to stale base instead of newly freshened stepped base")
 	}
 
 	// Run a build command that exits 0, retire the VM, and verify the workspace
