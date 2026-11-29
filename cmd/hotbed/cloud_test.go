@@ -403,6 +403,10 @@ func TestCloudNodeLifecycle(t *testing.T) {
 	if !strings.Contains(script, "worker init \"$CTRL\" --dir /var/lib/hotbed ") || !strings.Contains(script, "worker start --dir /var/lib/hotbed") {
 		t.Error("the first-boot script keeps the worker's state in root's home, where Firecracker (as cladefsd) cannot open its files")
 	}
+	// Vultr's image enables ufw, whose forward policy drops the VMs' traffic.
+	if !strings.Contains(script, "ufw --force disable") {
+		t.Error("the first-boot script leaves ufw on, which drops every workspace VM's traffic")
+	}
 	if !strings.Contains(script, "/hotbed.v1.ClusterService/GetBuild") {
 		t.Error("the first-boot script does not ask the controller for the build it runs")
 	}

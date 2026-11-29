@@ -122,6 +122,12 @@ step "guarding the public network"
 # replies (and ssh, when it has keys). The metadata service, which serves the join token as user data,
 # is for root alone: neither a workspace VM (forwarded) nor another user may
 # reach it. The VMs' NAT to anywhere else is left alone.
+# Vultr's image enables ufw, whose forward policy (DROP) drops every
+# workspace VM's traffic; this guard does its job instead.
+if command -v ufw >/dev/null; then
+  ufw --force disable
+  systemctl disable --now ufw.service
+fi
 PUB=$(ip -o route get 1.1.1.1 | awk '{for (i = 1; i < NF; i++) if ($i == "dev") print $(i + 1)}')
 cat > /etc/nftables-hotbed.conf <<EOF
 table inet hotbed_guard {
