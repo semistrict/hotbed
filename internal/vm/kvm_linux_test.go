@@ -1,8 +1,8 @@
-//go:build linux && systemdtest
+//go:build linux && amd64 && systemdtest
 
-// A root test (CI's test-linux-root), as it needs /dev/kvm: go test -tags
-// systemdtest -run TestCheckGuestAddressSpace ./internal/vm, as root or in
-// the kvm group.
+// A root test (CI's test-linux-root), as it needs /dev/kvm; amd64 only, the
+// layout CheckGuestAddressSpace knows: go test -tags systemdtest -run
+// TestCheckGuestAddressSpace ./internal/vm, as root or in the kvm group.
 
 package vm
 
@@ -14,9 +14,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// A host that boots VMs maps guest memory where Firecracker puts its devices'
-// (512 GiB); no host maps it past what any CPU can address (2^52), which
-// stands in for a CPU of too few address bits, as a Xeon E-2388G's 39.
+// A host that boots VMs maps guest memory at the top of Firecracker's 64-bit
+// MMIO window; no host maps it past what any CPU can address (2^52), which
+// stands in for a CPU of too few address bits.
 func TestCheckGuestAddressSpace(t *testing.T) {
 	if err := CheckGuestAddressSpace(); err != nil {
 		t.Fatalf("CheckGuestAddressSpace on a host that runs VMs: %v", err)

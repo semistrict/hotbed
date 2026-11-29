@@ -160,7 +160,6 @@ func (f *firecrackerVMM) Sweep(ctx context.Context, live map[string]bool) {
 type FirecrackerConfig struct {
 	BootSource    fcBootSource     `json:"boot-source"`
 	Drives        []fcDrive        `json:"drives"`
-	Pmem          []fcPmem         `json:"pmem,omitempty"`
 	MachineConfig fcMachineConfig  `json:"machine-config"`
 	Vsock         fcVsock          `json:"vsock"`
 	NetInterfaces []fcNetInterface `json:"network-interfaces,omitempty"`
@@ -173,13 +172,6 @@ type fcDrive struct {
 	PathOnHost   string `json:"path_on_host"`
 	IsRootDevice bool   `json:"is_root_device"`
 	IsReadOnly   bool   `json:"is_read_only"`
-}
-
-type fcPmem struct {
-	ID         string `json:"id"`
-	PathOnHost string `json:"path_on_host"`
-	RootDevice bool   `json:"root_device"`
-	ReadOnly   bool   `json:"read_only"`
 }
 
 type fcBootSource struct {
@@ -234,12 +226,15 @@ func firecrackerConfig(cfg Config, spec LaunchSpec, cid uint32, vsockUDS string,
 	if diskBytes == 0 {
 		diskBytes = cfg.DefaultDiskBytes
 	}
-	// Boot from the read-only host tools disk mapped via virtio-pmem
-	// (/dev/pmem0, appended by Firecracker because root_device=true &
-	// read_only=true), then hotbed-guestd PID 1 mounts cladefs:rootfs and
-	// pivot_roots onto it. Using virtio-pmem shares the host page cache
-	// across VMs with zero block-queue I/O and avoids arm64 PCI virtio-blk
-	// boot hangs. Start always sets spec.ToolsDiskPath before building this.
+	// Boot from the read-only host tools disk, a virtio-blk root drive
+	// (/dev/vda, root=/dev/vda ro appended by Firecracker), then hotbed-guestd
+	// PID 1 mounts cladefs:rootfs and pivot_roots onto it. Not virtio-pmem,
+	// which shared the host's page cache across VMs: Firecracker maps a pmem
+	// device past its 64-bit MMIO window, at 512 GiB, which a CPU of 39
+	// physical address bits cannot reach (Vultr's E-2388G: every VM failed
+	// "Cannot create pmem device ... Invalid argument", issue 54); everything
+	// else it maps (cladefs's DAX window too) stays below 512 GiB. Start always
+	// sets spec.ToolsDiskPath before building this.
 	bootParts := []string{
 		"console=ttyS0",
 		"reboot=k",
@@ -248,12 +243,11 @@ func firecrackerConfig(cfg Config, spec LaunchSpec, cid uint32, vsockUDS string,
 		"init=/hotbed-guestd",
 		"HOTBED_ROOT=cladefs:rootfs",
 	}
-	drives := []fcDrive{}
-	pmems := []fcPmem{{
-		ID:         "hotbed-tools",
-		PathOnHost: spec.ToolsDiskPath,
-		RootDevice: true,
-		ReadOnly:   true,
+	drives := []fcDrive{{
+		DriveID:      "hotbed-tools",
+		PathOnHost:   spec.ToolsDiskPath,
+		IsRootDevice: true,
+		IsReadOnly:   true,
 	}}
 	if ipArg := netAlloc.KernelIPArg(); ipArg != "" {
 		bootParts = append(bootParts, ipArg)
@@ -269,7 +263,6 @@ func firecrackerConfig(cfg Config, spec LaunchSpec, cid uint32, vsockUDS string,
 			BootArgs:        strings.Join(bootParts, " "),
 		},
 		Drives: drives,
-		Pmem:   pmems,
 		MachineConfig: fcMachineConfig{
 			VCPUCount:  vcpus,
 			MemSizeMiB: memMiB,

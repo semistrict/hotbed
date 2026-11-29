@@ -237,8 +237,8 @@ func TestBuildFirecrackerConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	if !strings.Contains(string(b), `"drives":[]`) {
-		t.Fatalf("Firecracker JSON must include empty drives array: %s", string(b))
+	if !strings.Contains(string(b), `"drives":[{"drive_id":"hotbed-tools",`) {
+		t.Fatalf("Firecracker JSON must hold the tools disk as its only drive: %s", string(b))
 	}
 	if !strings.Contains(string(b), `"cache_type":"Unsafe"`) {
 		t.Fatalf("Firecracker JSON must default cache_type to Unsafe: %s", string(b))
@@ -266,8 +266,10 @@ func TestBuildFirecrackerConfig(t *testing.T) {
 		t.Fatalf("DisableDAX must omit dax_window_size and dax_private_max_bytes: %s", string(noDAXBytes))
 	}
 
-	// Firecracker attaches the tools disk as a read-only root virtio-pmem
-	// device and boots /hotbed-guestd with HOTBED_ROOT=cladefs:rootfs.
+	// Firecracker attaches the tools disk as a read-only root virtio-blk
+	// drive (never virtio-pmem, which it maps past what a 39-bit CPU
+	// addresses: issue 54) and boots /hotbed-guestd with
+	// HOTBED_ROOT=cladefs:rootfs.
 	toolsFC := mgr.BuildFirecrackerConfig(LaunchSpec{
 		ID:            "ws-tools",
 		CellHostPath:  "/mnt/cells/ws-tools",
@@ -278,13 +280,14 @@ func TestBuildFirecrackerConfig(t *testing.T) {
 		t.Fatalf("tools-disk boot_args missing init or HOTBED_ROOT: %q", toolsFC.BootSource.BootArgs)
 	}
 	if strings.Contains(toolsFC.BootSource.BootArgs, "root=rootfs") || strings.Contains(toolsFC.BootSource.BootArgs, "rootfstype=cladefs") {
-		t.Fatalf("tools-disk boot_args must not override root=/dev/pmem0: %q", toolsFC.BootSource.BootArgs)
+		t.Fatalf("tools-disk boot_args must not override root=/dev/vda: %q", toolsFC.BootSource.BootArgs)
 	}
-	if len(toolsFC.Drives) != 0 {
-		t.Fatalf("tools-disk config must leave drives empty, got: %+v", toolsFC.Drives)
+	want := []fcDrive{{DriveID: "hotbed-tools", PathOnHost: "/var/lib/hotbed/vms/_tools/guestd-abc123.ext4", IsRootDevice: true, IsReadOnly: true}}
+	if !slices.Equal(toolsFC.Drives, want) {
+		t.Fatalf("tools disk drives = %+v, want %+v", toolsFC.Drives, want)
 	}
-	if len(toolsFC.Pmem) != 1 || toolsFC.Pmem[0].ID != "hotbed-tools" || !toolsFC.Pmem[0].RootDevice || !toolsFC.Pmem[0].ReadOnly || toolsFC.Pmem[0].PathOnHost != "/var/lib/hotbed/vms/_tools/guestd-abc123.ext4" {
-		t.Fatalf("unexpected tools disk pmem: %+v", toolsFC.Pmem)
+	if raw, err := json.Marshal(toolsFC); err != nil || strings.Contains(string(raw), "pmem") {
+		t.Fatalf("Firecracker config holds a pmem device (%v): %s", err, raw)
 	}
 }
 

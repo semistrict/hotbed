@@ -10,15 +10,14 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// firecrackerDeviceMemoryBase is the guest-physical address Firecracker puts
-// device memory at on amd64: just past its 64-bit MMIO window ("mem64 area:
-// [0x4000000000-0x7fffffffff]" in its log), at 512 GiB, where the tools pmem
-// disk goes first (strace: KVM_SET_USER_MEMORY_REGION slot 1 at
-// 0x8000000000). KVM refuses a memory slot past what the host's CPU can
-// address, so on a CPU of under 40 physical address bits (a Xeon E-2388G has
-// 39) every VM fails to start with "Cannot create pmem device: Cannot set the
-// memory regions: Invalid argument" (Vultr's vbm-8c-132gb-v2, 2026-11-29).
-const firecrackerDeviceMemoryBase = 0x8000000000
+// firecrackerDeviceMemoryTop is the start of the last 2 MiB of Firecracker's
+// 64-bit MMIO window on amd64 ("mem64 area: [0x4000000000-0x7fffffffff]" in
+// its log), where it maps device memory: cladefs's DAX windows. KVM refuses
+// a memory slot past what the host's CPU can address, so on a CPU of too few
+// physical address bits no VM could boot. (Firecracker maps virtio-pmem past
+// this window, at 512 GiB, which is why the tools disk is virtio-blk: a Xeon
+// E-2388G's 39 bits reach the window but not past it, issue 54.)
+const firecrackerDeviceMemoryTop = 0x7fffffffff + 1 - guestAddressProbeBytes
 
 // KVM ioctls (linux/kvm.h).
 const (
@@ -37,13 +36,13 @@ type kvmUserspaceMemoryRegion struct {
 
 // CheckGuestAddressSpace fails when this host's KVM cannot map guest memory
 // as high as Firecracker puts device memory, which no VM could then boot
-// without: it maps a scratch slot where Firecracker maps its first device's
-// memory, in a VM of its own, and says what failed.
+// without: it maps a scratch slot at the top of the window Firecracker maps
+// device memory in, in a VM of its own, and says what failed.
 func CheckGuestAddressSpace() error {
 	if runtime.GOARCH != "amd64" {
 		return nil // the address above is amd64's layout
 	}
-	return checkGuestAddress(kvmDevicePath, firecrackerDeviceMemoryBase)
+	return checkGuestAddress(kvmDevicePath, firecrackerDeviceMemoryTop)
 }
 
 const kvmDevicePath = "/dev/kvm"
