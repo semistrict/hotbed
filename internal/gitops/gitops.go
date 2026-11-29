@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1447,6 +1448,69 @@ func checkout(ctx context.Context, g Git, bundle, commit string) error {
 	return checkoutFetched(ctx, g, commit)
 }
 
+// fetchSubPrerequisites fetches from a submodule repo's origin each commit a
+// bundle for it needs that the repo lacks, as git submodule update fetches a
+// commit its checkout lacks. bundleSubs leaves out what the submodule commit
+// the workspace's base records has, which a workspace can lack: a base
+// captured from a workspace records its repo's upstream anchor commit but
+// holds the submodules the workspace last synced, whose history need not
+// hold the anchor's (issue 46).
+func fetchSubPrerequisites(ctx context.Context, g Git, bundle string) error {
+	prereqs, err := bundlePrerequisites(bundle)
+	if err != nil {
+		return err
+	}
+	var missing []string
+	for _, c := range prereqs {
+		if !hasCommit(ctx, g, c) {
+			missing = append(missing, c)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	slog.Warn("submodule lacks commits its sync bundle builds on: fetching them from its origin", "dir", g.Dir, "commits", missing)
+	if _, err := g.Run(ctx, append([]string{"fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin"}, missing...)...); err != nil {
+		return fmt.Errorf("it lacks %s, which its sync bundle builds on, and its origin could not give them: %w", strings.Join(missing, ", "), err)
+	}
+	return nil
+}
+
+// bundlePrerequisites is the commits a git bundle file says it builds on:
+// the "-<oid>" lines of its header.
+func bundlePrerequisites(bundle string) ([]string, error) {
+	f, err := os.Open(bundle)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	br := bufio.NewReader(f)
+	var prereqs []string
+	for first := true; ; first = false {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			return nil, fmt.Errorf("read the header of bundle %s: %w", bundle, err)
+		}
+		line = strings.TrimSuffix(line, "\n")
+		if first {
+			if !strings.HasPrefix(line, "# v") || !strings.HasSuffix(line, " git bundle") {
+				return nil, fmt.Errorf("%s is not a git bundle", bundle)
+			}
+			continue
+		}
+		if line == "" {
+			return prereqs, nil
+		}
+		if rest, ok := strings.CutPrefix(line, "-"); ok {
+			oid, _, _ := strings.Cut(rest, " ")
+			if err := ValidateSHA(oid); err != nil {
+				return nil, fmt.Errorf("bundle %s: prerequisite %q: %w", bundle, oid, err)
+			}
+			prereqs = append(prereqs, oid)
+		}
+	}
+}
+
 // deinitDropped removes the checkouts of submodules that commit no longer
 // has at their paths, which git checkout leaves behind. Their repos stay
 // in the parent's, for a submodule moved elsewhere to use.
@@ -1495,6 +1559,9 @@ func checkoutSub(ctx context.Context, pg Git, rel string, s SubCheckout) (retErr
 	sg := pg
 	sg.Dir = filepath.Join(pg.Dir, filepath.FromSlash(rel))
 	if _, err := os.Lstat(filepath.Join(sg.Dir, ".git")); err == nil {
+		if err := fetchSubPrerequisites(ctx, sg, s.Bundle); err != nil {
+			return err
+		}
 		return checkout(ctx, sg, s.Bundle, s.Commit)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -1537,6 +1604,9 @@ func checkoutSub(ctx context.Context, pg Git, rel string, s SubCheckout) (retErr
 	if _, err := os.Stat(kept); err == nil {
 		mg := pg
 		mg.Dir = kept
+		if err := fetchSubPrerequisites(ctx, mg, s.Bundle); err != nil {
+			return err
+		}
 		if err := fetchBundleCommit(ctx, mg, s.Bundle, s.Commit); err != nil {
 			return err
 		}
@@ -1565,6 +1635,9 @@ func checkoutSub(ctx context.Context, pg Git, rel string, s SubCheckout) (retErr
 		}
 	}()
 	if _, err := sg.Run(ctx, "remote", "add", "--", "origin", url); err != nil {
+		return err
+	}
+	if err := fetchSubPrerequisites(ctx, sg, s.Bundle); err != nil {
 		return err
 	}
 	if err := checkout(ctx, sg, s.Bundle, s.Commit); err != nil {

@@ -281,6 +281,63 @@ func TestBundleWithoutTheBasesSubmoduleCommit(t *testing.T) {
 	}
 }
 
+// A workspace can hold a submodule whose history lacks the commit its base
+// records for it, as a base captured from a workspace does: it records its
+// repo's upstream anchor, but holds the submodules last synced (issue 46).
+// A bundle for that submodule builds on the commit the base records; the
+// workspace fetches it from the submodule's origin, as git submodule update
+// would, rather than failing "Repository lacks these prerequisite commits".
+// One no origin has fails naming it.
+func TestApplyFetchesSubmoduleCommitsTheBaseRecordsButTheWorkspaceLacks(t *testing.T) {
+	p := submoduleProject(t)
+	ws := clone(t, p.app) // lib at its first commit, and nothing newer
+	ws2 := clone(t, p.app)
+	write(t, filepath.Join(p.lib, "a.txt"), "lib later\n")
+	subGit(t, p.lib, "commit", "--quiet", "-am", "later")
+	subGit(t, filepath.Join(p.app, "lib"), "pull", "--quiet", "--no-recurse-submodules")
+	subGit(t, p.app, "commit", "--quiet", "-am", "move lib")
+	// The workspace's base says it is at app's newest commit; its lib
+	// never fetched the commit that one records.
+	subGit(t, ws, "fetch", "--quiet", "--no-recurse-submodules")
+	base := subGit(t, ws, "rev-parse", "origin/main")
+	libBase := subGit(t, p.app, "rev-parse", "HEAD:lib")
+	if hasCommit(t.Context(), Git{Dir: filepath.Join(ws, "lib")}, libBase) {
+		t.Fatalf("the workspace's lib has %s already; the test needs it missing", libBase)
+	}
+
+	agent := clone(t, p.app)
+	write(t, filepath.Join(agent, "lib/a.txt"), "lib local\n")
+	snap, err := Snapshot(t.Context(), agent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var top bytes.Buffer
+	subs, err := Bundle(t.Context(), snap, base, &top)
+	if err != nil || len(subs) != 1 || subs[0].Path != "lib" {
+		t.Fatalf("Bundle = %v, %v; want a bundle of lib", subs, err)
+	}
+	if !bytes.Contains(subs[0].Data, []byte("\n-"+libBase)) {
+		t.Fatalf("lib's bundle does not build on %s, the commit the base records:\n%s", libBase, subs[0].Data[:bytes.Index(subs[0].Data, []byte("\n\n"))])
+	}
+	paths, checkouts := fileBundles(t, subs)
+	wsGit := Git{Dir: ws, Env: append(slices.Clone(identity), fileProtocol...)}
+	if _, err := Apply(t.Context(), wsGit, writeBundle(t, top.Bytes()), snap.Commit, base, checkouts); err != nil {
+		t.Fatalf("Apply with bundles for %s: %v", paths, err)
+	}
+	if got := readFile(t, filepath.Join(ws, "lib/a.txt")); got != "lib local\n" {
+		t.Errorf("lib/a.txt = %q, want the agent's edit", got)
+	}
+
+	// The same, with the commit on no origin it can reach: it fails,
+	// naming it.
+	subGit(t, ws2, "fetch", "--quiet", "--no-recurse-submodules")
+	p.cutOff(t)
+	_, err = Apply(t.Context(), Git{Dir: ws2, Env: append(slices.Clone(identity), fileProtocol...)}, writeBundle(t, top.Bytes()), snap.Commit, base, checkouts)
+	if err == nil || !strings.Contains(err.Error(), "it lacks "+libBase+", which its sync bundle builds on, and its origin could not give them") {
+		t.Fatalf("Apply with lib's base commit on no origin: %v; want an error naming %s", err, libBase)
+	}
+}
+
 func TestPinSubsKeepsOnlySnapshots(t *testing.T) {
 	p := submoduleProject(t)
 	agent := clone(t, p.app)
