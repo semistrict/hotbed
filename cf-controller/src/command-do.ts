@@ -301,17 +301,35 @@ export class CommandDO extends DurableObject<Env> {
 		const nowMs = params.nowMs ?? Date.now();
 		let ackedOffset = 0;
 		this.ctx.storage.transactionSync(() => {
+			// The log is kept as bytes, pushed in order: of each chunk only
+			// what lies past the end already stored is new. A push stored
+			// whose answer was lost is pushed again from the same offset,
+			// its chunks not cut where they were before (a live command's
+			// bytes wait for their timestamp; once it ended they all go), so
+			// a chunk keyed by its offset alone would lose or repeat bytes.
+			let end = this.storedOutputEnd();
 			for (const c of params.chunks) {
 				if (c.offset < 0 || c.nextOffset < c.offset) continue;
 				if (c.data.byteLength === 0 && c.nextOffset === c.offset) continue;
+				if (c.nextOffset <= end) continue;
+				let { offset, data } = c;
+				if (offset < end) {
+					// A dropped-bytes marker stands for its whole range: it
+					// goes as it is, from the end. Plain bytes go from there.
+					if (c.nextOffset - c.offset === c.data.byteLength) {
+						data = c.data.subarray(end - c.offset);
+					}
+					offset = end;
+				}
 				this.sql.exec(
 					`INSERT OR IGNORE INTO command_output_chunks (offset, next_offset, received_at, data)
 					 VALUES (?, ?, ?, ?)`,
-					c.offset,
+					offset,
 					c.nextOffset,
 					c.receivedAt,
-					c.data,
+					data,
 				);
+				end = c.nextOffset;
 			}
 			if (params.eof) {
 				this.sql.exec(
@@ -320,10 +338,7 @@ export class CommandDO extends DurableObject<Env> {
 				);
 			}
 			this.compactOutputChunksLocked();
-			const ackRows = this.sql
-				.exec("SELECT COALESCE(MAX(next_offset), 0) AS ack FROM command_output_chunks")
-				.toArray();
-			ackedOffset = ackRows.length > 0 ? num(ackRows[0].ack) : 0;
+			ackedOffset = this.storedOutputEnd();
 			if (ackedOffset > 0) {
 				const prevRows = this.sql
 					.exec("SELECT value FROM command_meta WHERE key = 'output_acked_offset'")
@@ -342,6 +357,14 @@ export class CommandDO extends DurableObject<Env> {
 		});
 		await this.scheduleExpiry(nowMs);
 		return { ackedOffset };
+	}
+
+	/** Where the stored output ends: the offset the next pushed byte has. */
+	private storedOutputEnd(): number {
+		const rows = this.sql
+			.exec("SELECT COALESCE(MAX(next_offset), 0) AS end FROM command_output_chunks")
+			.toArray();
+		return rows.length > 0 ? num(rows[0].end) : 0;
 	}
 
 	private compactOutputChunksLocked(): void {

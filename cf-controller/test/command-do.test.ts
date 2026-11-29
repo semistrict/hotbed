@@ -448,6 +448,57 @@ describe("CommandDO per-command SQLite storage via typed Workers RPC", () => {
 		expect(result.eof).toBe(true);
 	});
 
+	it("keeps the longer chunk a push retried from the same offset", async () => {
+		// A push stored, whose answer was lost: the worker pushes again from
+		// the same offset, its chunk there now longer (a live command's
+		// bytes wait for their timestamp; once it ended they all go). Nothing
+		// it pushed may be lost.
+		const testEnv = env as unknown as ControllerEnv;
+		const stub = testEnv.COMMAND.getByName(commandDoName("cluster-test", "cmd-retried"));
+		const enc = (s: string) => new TextEncoder().encode(s);
+		await stub.appendOutputChunks({
+			chunks: [
+				{ offset: 0, nextOffset: 6, receivedAt: 1, data: enc("first\n") },
+				{ offset: 6, nextOffset: 9, receivedAt: 2, data: enc("sec") },
+			],
+			eof: false,
+		});
+		const { ackedOffset } = await stub.appendOutputChunks({
+			chunks: [
+				{ offset: 0, nextOffset: 6, receivedAt: 1, data: enc("first\n") },
+				{ offset: 6, nextOffset: 13, receivedAt: 2, data: enc("second\n") },
+				{ offset: 13, nextOffset: 19, receivedAt: 3, data: enc("third\n") },
+			],
+			eof: true,
+		});
+		expect(ackedOffset).toBe(19);
+		expect((await stub.getOutputLines()).lines).toEqual(["first", "second", "third"]);
+		const read = await stub.readOutputChunks(0);
+		expect(new TextDecoder().decode(new Uint8Array(read.chunks.flatMap((c) => [...c.data])))).toBe(
+			"first\nsecond\nthird\n",
+		);
+
+		// Pushed again cut shorter, and the next push from where that one
+		// ended: nothing is repeated either.
+		const again = testEnv.COMMAND.getByName(commandDoName("cluster-test", "cmd-retried-short"));
+		await again.appendOutputChunks({
+			chunks: [{ offset: 0, nextOffset: 13, receivedAt: 1, data: enc("first\nsecond\n") }],
+			eof: false,
+		});
+		await again.appendOutputChunks({
+			chunks: [{ offset: 0, nextOffset: 9, receivedAt: 1, data: enc("first\nsec") }],
+			eof: false,
+		});
+		await again.appendOutputChunks({
+			chunks: [
+				{ offset: 9, nextOffset: 13, receivedAt: 2, data: enc("ond\n") },
+				{ offset: 13, nextOffset: 19, receivedAt: 3, data: enc("third\n") },
+			],
+			eof: true,
+		});
+		expect((await again.getOutputLines()).lines).toEqual(["first", "second", "third"]);
+	});
+
 	it("serves writes after clear() wiped the schema on a live instance", async () => {
 		const testEnv = env as unknown as ControllerEnv;
 		const stub = testEnv.COMMAND.getByName(commandDoName("cluster-test", "cmd-cleared"));
