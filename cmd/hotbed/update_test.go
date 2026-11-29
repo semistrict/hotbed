@@ -209,10 +209,10 @@ func ridesOut(t *testing.T, logs bool) {
 }
 
 // When the controller advances to a new build while a command is running on a
-// worker, the worker keeps running the command without replacing its binary or
-// restarting, then immediately installs the new build and returns
-// update.ErrRestart once the command finishes (board 7989).
-func TestWorkerDefersUpgradeUntilRunningCommandFinishes(t *testing.T) {
+// worker, the worker installs it and restarts at once: the command runs on
+// through the restart, and its run rides it out (issue 58). Workers once
+// waited for the node to be idle, which a busy node never was.
+func TestWorkerUpgradesWhileACommandRunsWhichRunsOnThroughTheRestart(t *testing.T) {
 	t.Parallel()
 	cache, _ := publishBuild(t, 8)
 
@@ -248,47 +248,33 @@ func TestWorkerDefersUpgradeUntilRunningCommandFinishes(t *testing.T) {
 		return false
 	})
 
-	// Advance the controller to build 8 while the command is still running.
+	// Advance the controller to build 8 while the command is still running:
+	// the worker installs it and restarts without waiting for the command.
 	c.serverCfg.Builds, c.serverCfg.Build = cache, 8
 	c.restart()
-
-	// Exercise the worker's real follow path on a heartbeat while busy: it must
-	// defer instead of overwriting workerExe or restarting.
-	if err := worker.HeartbeatOnce(t.Context(), c.engine(), c.asWorker, c.id, c.nodes[0].follow); err != nil {
-		t.Fatalf("HeartbeatOnce while command running = %v, want nil (deferred)", err)
-	}
-	select {
-	case err := <-c.reported:
-		t.Fatalf("worker connection ended while command was running: %v", err)
-	case <-time.After(150 * time.Millisecond):
-	}
-	if got := read(t, workerExe); got != "old worker" {
-		t.Fatalf("workerExe overwritten while command was running: %q", got)
-	}
-
-	// Let the running command finish cleanly.
-	g.open(t, "go")
-	select {
-	case r := <-runDone:
-		if r.code != 0 || r.out != "started\nfinished\n" {
-			t.Fatalf("run across controller upgrade: exit %d, stdout %q, stderr %q", r.code, r.out, r.err)
-		}
-	case <-time.After(30 * time.Second):
-		t.Fatal("running command never finished")
-	}
-
-	// Once the command exits and its event pushes, Connect immediately triggers
-	// a heartbeat that installs build 8 and exits with update.ErrRestart.
 	select {
 	case err := <-c.reported:
 		if !errors.Is(err, update.ErrRestart) {
 			t.Fatalf("worker connection ended with %v, want update.ErrRestart", err)
 		}
 	case <-time.After(15 * time.Second):
-		t.Fatal("worker never installed build 8 and restarted after command finished")
+		t.Fatal("worker never installed build 8 while the command ran")
 	}
 	if got := read(t, workerExe); got != hostBuild(8) {
-		t.Errorf("worker binary after drain = %q, want build 8 for this machine, %q", got, hostBuild(8))
+		t.Errorf("worker binary while the command runs = %q, want build 8 for this machine, %q", got, hostBuild(8))
+	}
+
+	// The worker comes back, as the new build's exec does, and the command
+	// it left running finishes; its run prints all of its output once.
+	c.nodes[0].restart()
+	g.open(t, "go")
+	select {
+	case r := <-runDone:
+		if r.code != 0 || r.out != "started\nfinished\n" {
+			t.Fatalf("run across the worker's upgrade: exit %d, stdout %q, stderr %q", r.code, r.out, r.err)
+		}
+	case <-time.After(60 * time.Second):
+		t.Fatal("running command never finished")
 	}
 }
 

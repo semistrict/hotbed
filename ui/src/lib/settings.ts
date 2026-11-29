@@ -422,7 +422,7 @@ export function draftToWorkerConfigInput(draft: SettingsDraft, opts: { isOrgDefa
 /**
  * Mirrors worker's RequiresConfigRestart (internal/worker/config_sync.go):
  * indicates whether saving the diff between baseline and next changes
- * structural runtime fields (requiring an idle-deferred worker restart) vs
+ * structural runtime fields (requiring a worker restart, deferred while work it would cut short runs) vs
  * hot-reloading immediately in place. Sub-fields of the VM and FUSE sections
  * only matter when both sides enable the section. The draft carries neither
  * tenantId (the UI never sets it) nor the machined fields (not in the proto).

@@ -478,26 +478,20 @@ func TestABaseBuildWhoseVMDidNotOutliveTheRestartIsInterrupted(t *testing.T) {
 	r.start()
 	// The base as it went stale, from the worker's events: the collector
 	// may delete the record of a stale base nothing uses as soon as it is.
-	var b *pb.Base
 	eventuallyTrue(t, "base "+baseID+" interrupted", func() bool {
-		evs, err := r.eng.Events(0, 10000)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, ev := range evs {
-			if c := ev.GetBase(); c.GetWhat() == "stale" && c.GetBase().GetId() == baseID {
-				b = c.GetBase()
-			}
-		}
 		r.eng.mu.Lock()
 		defer r.eng.mu.Unlock()
-		return b != nil && len(r.eng.baseBuilds) == 0
+		return len(r.eng.baseBuilds) == 0 && r.baseChange(baseID, "stale") != nil
 	})
+	ch := r.baseChange(baseID, "stale")
+	if ch.GetBase().GetBuiltAt() != 0 || !strings.Contains(ch.GetDetail(), "did not outlive the worker's restart") {
+		t.Fatalf("base %s went stale as %+v, want unbuilt, its build VM gone", baseID, ch)
+	}
 	r.eng.mu.Lock()
-	state := r.eng.commands[b.Command].cmd().State
+	freshen := proto.Clone(r.eng.commands[ch.GetBase().GetCommand()].cmd()).(*pb.Command)
 	r.eng.mu.Unlock()
-	if b.GetBuiltAt() != 0 || !strings.Contains(b.FailureReason, "did not outlive the worker's restart") || state != cancelled {
-		t.Fatalf("base %s = (built at %d, %q), freshen %v; want unbuilt, its VM gone, its freshen cancelled", baseID, b.GetBuiltAt(), b.FailureReason, state)
+	if freshen.State != cancelled {
+		t.Fatalf("freshen %s = %v, want CANCELLED", freshen.Id, freshen.State)
 	}
 	r.wantNoBuildVM(baseID)
 	eventuallyTrue(t, fmt.Sprintf("build cell %d deleted", cell), func() bool {
@@ -508,4 +502,157 @@ func TestABaseBuildWhoseVMDidNotOutliveTheRestartIsInterrupted(t *testing.T) {
 	if held, _ := r.vmb.heldBases().get(p.Name); held != nil {
 		t.Fatalf("held %+v after its build was interrupted, want none", held)
 	}
+}
+
+// createVMWorkspace asks for VM workspace id of p, as a run does.
+func (r *restartRig) createVMWorkspace(id string, p *pb.HostedProject, syncDir string) {
+	r.t.Helper()
+	if _, err := r.eng.CreateWorkspace(r.t.Context(), &pb.CreateWorkspaceRequest{
+		Id: id, SessionId: "sess", Agent: "agent", Runtime: runtime.KindVM, Project: p, SyncDir: syncDir,
+	}); err != nil {
+		r.t.Fatalf("CreateWorkspace %s: %v", id, err)
+	}
+}
+
+func (r *restartRig) workspace(id string) *pb.Workspace {
+	r.t.Helper()
+	ws, err := r.eng.Workspace(id)
+	if err != nil {
+		r.t.Fatalf("Workspace %s: %v", id, err)
+	}
+	return ws
+}
+
+// wantReady waits for workspace id to be ready, forked from base baseID,
+// its preparation's record cleared.
+func (r *restartRig) wantReady(id, baseID string) {
+	t := r.t
+	t.Helper()
+	eventuallyTrue(t, "workspace "+id+" ready", func() bool {
+		ws := r.workspace(id)
+		if ws.State == pb.WorkspaceState_WORKSPACE_STATE_FAILED {
+			t.Fatalf("workspace %s failed: %s", id, ws.Reason)
+		}
+		return ws.State == idle || ws.State == activeWS
+	})
+	r.eng.mu.Lock()
+	defer r.eng.mu.Unlock()
+	w := r.eng.workspaces[id]
+	if w.ws().BaseId != baseID || w.rec.Prepare != nil || w.rec.PrepareHeads != nil {
+		t.Fatalf("workspace %s from base %s, prepare %v heads %v; want base %s and its preparation's record cleared",
+			id, w.ws().BaseId, w.rec.Prepare, w.rec.PrepareHeads, baseID)
+	}
+}
+
+// A run waiting for its base to be built rides out a worker restart: its
+// workspace prepares again once the worker is back, gets the base the build
+// the restart left running makes, and the command queued in it runs. The
+// worker used to fail the workspace ("interrupted by worker restart while
+// preparing workspace").
+func TestAWorkspaceWaitingForItsBaseRidesOutARestart(t *testing.T) {
+	r := newRestartRig(t)
+	p := stepProject()
+	r.createVMWorkspace("ws1", p, "")
+	baseID, freshen := r.freshening(p)
+	cell := r.buildCell(baseID)
+	cmd, err := r.eng.Exec(t.Context(), &pb.RunCommandRequest{WorkspaceId: "ws1", Args: []string{"make", "test"}, Kind: "test"})
+	if err != nil {
+		t.Fatalf("Exec: %v", err)
+	}
+	r.guests.write(freshen, "::hotbed:: step 1/1 build\n")
+	if h := r.eng.restartHold(); !h.none() {
+		t.Fatalf("restart hold while the base's freshen runs and ws1 waits for it = %+v, want none: all of it outlives the worker", h)
+	}
+
+	r.restart()
+	if ws := r.workspace("ws1"); ws.State != preparing {
+		t.Fatalf("workspace ws1 after the restart = %v (%s), want PREPARING", ws.State, ws.Reason)
+	}
+	r.guests.write(freshen, "::hotbed:: step-done build 1000\n")
+	r.guests.end(freshen, 0)
+	r.wantBuilt(p, baseID, cell)
+	r.wantReady("ws1", baseID)
+
+	var run string
+	eventuallyTrue(t, "the command queued in ws1 runs", func() bool {
+		run = r.guests.started("ws1")
+		return run != ""
+	})
+	if run != cmd.Id {
+		t.Fatalf("ws1 runs %s, want the command queued in it, %s", run, cmd.Id)
+	}
+	r.guests.end(run, 0)
+	eventuallyTrue(t, "the command queued in ws1 succeeded", func() bool {
+		c, ok := r.eng.Command(cmd.Id)
+		return ok && c.State == succeeded
+	})
+}
+
+// A workspace the worker stopped while it forked prepares again, from the
+// start, once the worker is back.
+func TestAWorkspaceRestartedWhileItForksPreparesAgain(t *testing.T) {
+	r := newRestartRig(t)
+	forking := make(chan struct{})
+	var hold atomic.Bool
+	hold.Store(true)
+	r.api.mu.Lock()
+	r.api.forkHook = func(ctx context.Context, _ *cladefsdv1.ForkCellRequest) error {
+		if !hold.Load() {
+			return nil
+		}
+		close(forking)
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	r.api.mu.Unlock()
+	p := &pb.HostedProject{Name: "plain"}
+	r.createVMWorkspace("ws2", p, "/local/plain")
+	<-forking
+
+	hold.Store(false)
+	r.restart()
+	r.wantReady("ws2", "baseimage-"+r.vmb.baseKeyFor(r.eng.cfg.BaseSpec))
+}
+
+// A base build still preparing (forking what it builds on) does not
+// outlive the worker: a restart waits for it.
+func TestARestartWaitsForABaseBuildPreparing(t *testing.T) {
+	r := newRestartRig(t)
+	forking := make(chan struct{})
+	release := make(chan struct{})
+	r.api.mu.Lock()
+	r.api.forkHook = func(context.Context, *cladefsdv1.ForkCellRequest) error {
+		close(forking)
+		<-release
+		return nil
+	}
+	r.api.mu.Unlock()
+	p := stepProject()
+	r.createVMWorkspace("ws3", p, "")
+	<-forking
+	if h := r.eng.restartHold(); h.bases != 1 || h.forks != 0 {
+		t.Fatalf("restart hold while ws3's base forks what it builds on = %+v, want the base alone", h)
+	}
+	r.api.mu.Lock()
+	r.api.forkHook = nil
+	r.api.mu.Unlock()
+	close(release)
+	r.freshening(p)
+	eventuallyTrue(t, "nothing holds a restart once the base's freshen runs", func() bool { return r.eng.restartHold().none() })
+}
+
+// baseChange is the last event saying base id went what; nil for none.
+func (r *restartRig) baseChange(id, what string) *pb.BaseChange {
+	r.t.Helper()
+	evs, err := r.eng.db.events(0, 100000)
+	if err != nil {
+		r.t.Fatalf("read events: %v", err)
+	}
+	var last *pb.BaseChange
+	for _, ev := range evs {
+		if bc := ev.GetBase(); bc.GetBase().GetId() == id && bc.GetWhat() == what {
+			last = bc
+		}
+	}
+	return last
 }

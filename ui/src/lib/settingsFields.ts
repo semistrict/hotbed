@@ -193,7 +193,7 @@ export const RUNTIME_SECTION: SectionSpec = {
 
 export const VM_COMPUTE_SECTION: SectionSpec = {
   title: "Firecracker VM Compute & Lifecycle",
-  sub: "Sizing and idle hibernation for microVM workspaces. Sizing changes hot-reload for newly started VMs; enabling/disabling VM mode triggers an idle-deferred restart.",
+  sub: "Sizing and idle hibernation for microVM workspaces. Sizing changes hot-reload for newly started VMs; enabling/disabling VM mode restarts the worker once nothing a restart would cut short runs.",
   columns: 3,
   fields: [
     { path: ["vm", "enabled"], id: "vm-enabled", label: "VM runtime enabled", kind: "tri" },

@@ -9,48 +9,106 @@ import (
 	"github.com/semistrict/hotbed/internal/version"
 )
 
-// A worker restarts (to upgrade, or for a structural config change) only
-// once it is idle: never while it runs work, however long that takes.
+// A worker restarts (to upgrade, or for a structural config change) once
+// no work in flight would be lost by it, and at once when none would: work
+// that outlives the worker never holds a restart back (issue 58). Commands
+// run on through one (systemd units, or guest commands in VMs that run on,
+// which the next worker re-attaches); so does a project base build whose
+// freshen runs in a VM of its own, and a VM workspace waiting for its base,
+// which the next worker carries on (base_resume.go). What does not outlive
+// the worker holds the restart until it ends, however long that takes:
+// interactive shells, a command being started, base builds still preparing
+// and those of other runtimes (cladefs FUSE, local bases), background
+// freshens not yet building such a VM build, workspaces forking or syncing,
+// captures.
 // Restarts once cut work short after a minute's wait, and a cold base's
-// freshen (7-15 minutes, its steps finishing inside the worker) never
-// finished while main shipped a build every few minutes (issue 58). Nor
-// does a restart waiting hold new work back: the node takes work as ever,
-// and restarts at its next idle moment. Each heartbeat asks with the
+// freshen (7-40 minutes) never finished while main shipped a build every few
+// minutes; then waited for the node to be idle, which a busy node never
+// was, so it fell builds behind main. Nor does a restart waiting hold new
+// work back: the node takes work as ever. Each heartbeat asks with the
 // controller's build as it is then, so a worker that waited through several
 // builds installs only the newest.
 
-// restartHold is the work in flight a restart would disrupt now.
+// restartHold is the work in flight a restart would cut short now.
 type restartHold struct {
-	bases    int // bases being built or finalized
-	freshens int // background freshens
-	forks    int // workspaces being forked
-	commands int // commands queued, being started, running or parked
+	bases    int // bases being built or finalized that do not outlive the worker
+	freshens int // background freshens not yet building a base that outlives it
+	forks    int // workspaces forking, not waiting for a base
+	commands int // commands being started
 	shells   int // interactive shells
 	captures int // workspaces being captured as a project's base
+	syncs    int // workspaces checking out a sync, which a restart leaves unknown
 }
 
 func (h restartHold) none() bool {
-	return h.bases == 0 && h.freshens == 0 && h.forks == 0 && h.commands == 0 && h.shells == 0 && h.captures == 0
+	return h == restartHold{}
 }
 
 func (h restartHold) attrs() []any {
-	return []any{"bases", h.bases, "freshens", h.freshens, "forks", h.forks, "commands", h.commands, "shells", h.shells, "captures", h.captures}
+	return []any{"bases", h.bases, "freshens", h.freshens, "forks", h.forks, "commands", h.commands, "shells", h.shells,
+		"captures", h.captures, "syncs", h.syncs}
 }
 
-// restartHold is the work a restart would disrupt now (activityLocked).
+// restartHold is the work a restart would cut short now.
 func (e *Engine) restartHold() restartHold {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.activityLocked().restartHold
+	var h restartHold
+	for _, c := range e.commands {
+		if c.admitting {
+			h.commands++
+		}
+	}
+	h.shells = len(e.shells)
+	outliving := map[string]bool{} // projects with a base build that outlives the worker
+	for _, b := range e.bases {
+		if b.State != building && !e.finalizingBases[b.Id] {
+			continue
+		}
+		if e.outlivesWorkerLocked(b) {
+			outliving[b.Project] = true
+		} else {
+			h.bases++
+		}
+	}
+	for project := range e.bgFreshenCancels {
+		if !outliving[project] {
+			h.freshens++
+		}
+	}
+	for _, w := range e.workspaces {
+		if w.forking && !(w.awaitingBase && w.rec.GetPrepare() != nil) {
+			h.forks++
+		}
+		if w.capturing {
+			h.captures++
+		}
+		if ws := w.ws(); ws.State != released && ws.State != failedWS && isSyncInProgress(ws.Reason) {
+			h.syncs++
+		}
+	}
+	return h
 }
 
-// activity is the work in flight on the node: what a restart would disrupt
-// (restartHold) and, besides it, what runs on through one: paused and server
-// commands, which a restart keeps. A cloud node's server stays while any of
-// it is there (HeartbeatRequest.activity).
+// outlivesWorkerLocked says whether base b's build, under way, runs on
+// through a worker restart, for the next worker to finish: its freshen,
+// queued, runs in a VM of its own. Call with e.mu held.
+func (e *Engine) outlivesWorkerLocked(b *pb.Base) bool {
+	rec := e.baseBuilds[b.Id]
+	return rec != nil && b.State == building && !e.finalizingBases[b.Id] && rec.GetCommandId() == b.Command
+}
+
+// activity is the work in flight on the node, whether or not it outlives
+// the worker: a cloud node's server stays while any of it is there
+// (HeartbeatRequest.activity).
 type activity struct {
-	restartHold
-	lasting int // paused and server commands
+	commands int // commands queued, being started, running or parked
+	lasting  int // paused and server commands
+	shells   int
+	bases    int // bases being built or finalized
+	freshens int // background freshens
+	forks    int // workspaces being forked
+	captures int // workspaces being captured as a project's base
 }
 
 func (a activity) proto() *pb.NodeActivity {
@@ -90,8 +148,8 @@ func (e *Engine) activityLocked() activity {
 	return a
 }
 
-// restartReady says whether a restart waits and eng is idle now, so the
-// next heartbeat should come at once.
+// restartReady says whether a restart waits and nothing it would cut short
+// runs now, so the next heartbeat should come at once.
 func (f *Follow) restartReady(eng *Engine) bool {
 	if f == nil {
 		return false
@@ -122,7 +180,7 @@ func (f *Follow) clearDeferred() {
 }
 
 // mayUpgrade says whether the worker may restart now to upgrade to b: once
-// eng is idle. Until then it remembers b.
+// nothing a restart would cut short runs on eng. Until then it remembers b.
 func (f *Follow) mayUpgrade(eng *Engine, b *pb.Build) bool {
 	if eng == nil {
 		return true
@@ -136,15 +194,16 @@ func (f *Follow) mayUpgrade(eng *Engine, b *pb.Build) bool {
 	f.deferredBuild = b.Number
 	f.mu.Unlock()
 	if prev != b.Number {
-		slog.Info("deferring worker upgrade until the node is idle",
+		slog.Info("deferring worker upgrade until work a restart would cut short ends",
 			append([]any{"target_build", b.Number, "was", version.String()}, h.attrs()...)...)
 	}
 	return false
 }
 
-// restartWhenIdle returns update.ErrRestart once eng is idle, so structural
-// controller config changes take effect via re-exec without disrupting work.
-func (f *Follow) restartWhenIdle(eng *Engine, reason string) error {
+// restartWhenSafe returns update.ErrRestart once nothing a restart would
+// cut short runs on eng, so structural controller config changes take
+// effect via re-exec without disrupting work.
+func (f *Follow) restartWhenSafe(eng *Engine, reason string) error {
 	if eng != nil {
 		if h := eng.restartHold(); !h.none() {
 			f.mu.Lock()
@@ -152,7 +211,7 @@ func (f *Follow) restartWhenIdle(eng *Engine, reason string) error {
 			f.wantRestart = true
 			f.mu.Unlock()
 			if !wasPending {
-				slog.Info("deferring worker restart until the node is idle", append([]any{"reason", reason}, h.attrs()...)...)
+				slog.Info("deferring worker restart until work it would cut short ends", append([]any{"reason", reason}, h.attrs()...)...)
 			}
 			return nil
 		}

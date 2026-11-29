@@ -103,6 +103,11 @@ func (e *Engine) projectAt(ctx context.Context, p *pb.HostedProject) (*pb.Hosted
 	if err != nil {
 		return nil, nil, err
 	}
+	return e.projectAtHeads(ctx, p, h)
+}
+
+// projectAtHeads is p with the steps its repos carry at heads h.
+func (e *Engine) projectAtHeads(ctx context.Context, p *pb.HostedProject, h heads) (*pb.HostedProject, heads, error) {
 	out := clone(p)
 	stepped := false
 	for _, r := range p.GetRepos() {

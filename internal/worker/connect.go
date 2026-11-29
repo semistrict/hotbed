@@ -430,11 +430,11 @@ func HeartbeatOnce(ctx context.Context, eng *Engine, cluster hotbedv1connect.Clu
 	for _, id := range reply.Release {
 		eng.ReleaseWorkspaceAsync(id)
 	}
-	if err := follow.toWhenIdle(ctx, eng, reply.Build); err != nil {
+	if err := follow.toWhenSafe(ctx, eng, reply.Build); err != nil {
 		return err
 	}
 	if configNeedsRestart && follow != nil {
-		return follow.restartWhenIdle(eng, "controller worker config changed")
+		return follow.restartWhenSafe(eng, "controller worker config changed")
 	}
 	return nil
 }
@@ -443,7 +443,7 @@ func HeartbeatOnce(ctx context.Context, eng *Engine, cluster hotbedv1connect.Clu
 // directly from GitHub when the controller supplies a download URL (and
 // otherwise from the controller's /builds/ endpoint), verifying sha256 before
 // atomically replacing Exe and returning update.ErrRestart so serve re-execs.
-// It restarts only once the node is idle (restart.go).
+// It restarts only once no work a restart would cut short runs (restart.go).
 type Follow struct {
 	URL            string        // the controller's base URL (used when Build.DownloadUrl is empty)
 	Client         *http.Client  // controller-authenticated client for Build.Path fallback
@@ -453,16 +453,16 @@ type Follow struct {
 	ConfigSync     *ConfigSyncer // reconciles controller-managed WorkerConfig & managed VM artifacts
 
 	mu            sync.Mutex
-	deferredBuild int64 // target build deferred until the node is idle
-	wantRestart   bool  // structural controller config change waiting for the node to be idle
+	deferredBuild int64 // target build deferred until no work a restart would cut short runs
+	wantRestart   bool  // structural controller config change waiting for work a restart would cut short
 }
 
-// toWhenIdle installs b over f.Exe and returns update.ErrRestart once eng
-// is idle (mayUpgrade); until then it does nothing, and each heartbeat asks
+// toWhenSafe installs b over f.Exe and returns update.ErrRestart once
+// nothing a restart would cut short runs on eng (mayUpgrade); until then it does nothing, and each heartbeat asks
 // again with the controller's build as it is then, so a worker that waited
 // through several builds installs only the newest. Workers update whenever their build is older than the
 // controller's target build, and never downgrade when already on a newer build.
-func (f *Follow) toWhenIdle(ctx context.Context, eng *Engine, b *pb.Build) error {
+func (f *Follow) toWhenSafe(ctx context.Context, eng *Engine, b *pb.Build) error {
 	if f == nil || b == nil || b.Number <= 0 || f.Build >= b.Number {
 		if f != nil {
 			f.clearDeferred()
@@ -508,7 +508,7 @@ func (f *Follow) toWhenIdle(ctx context.Context, eng *Engine, b *pb.Build) error
 // To installs b when the worker runs an older build, returning update.ErrRestart
 // once it did. A failure to is logged, and tried again at the next report.
 func (f *Follow) To(ctx context.Context, b *pb.Build) error {
-	return f.toWhenIdle(ctx, nil, b)
+	return f.toWhenSafe(ctx, nil, b)
 }
 
 func (f *Follow) downloadClient() *http.Client {

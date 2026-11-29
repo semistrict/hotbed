@@ -640,74 +640,50 @@ func TestHeartbeatDefersUpgradeDuringActiveWork(t *testing.T) {
 		return string(b)
 	}
 
-	t.Run("running command defers upgrade until it finishes", func(t *testing.T) {
-		eng, follow, exe, cl := newEngine(t)
-		beforeDL := downloads.Load()
-		cmd := &command{rec: &pb.CommandRecord{Command: &pb.Command{Id: "c-run", State: running, Limits: &pb.CommandLimits{}}}}
-		eng.mu.Lock()
-		eng.commands["c-run"] = cmd
-		eng.mu.Unlock()
-
-		if err := HeartbeatOnce(t.Context(), eng, cl, "cl", follow); err != nil {
-			t.Fatalf("HeartbeatOnce with running command = %v, want nil", err)
-		}
-		if got := readExe(t, exe); got != "old build 8" {
-			t.Fatalf("exe overwritten while command running: %q", got)
-		}
-		if downloads.Load() != beforeDL {
-			t.Fatalf("binary downloaded while command running")
-		}
-		if got := follow.deferred(); got != 9 {
-			t.Fatalf("follow.deferred() = %d, want 9", got)
-		}
-
-		// Once the command finishes, the next heartbeat installs and requests restart.
-		eng.mu.Lock()
-		cmd.rec.Command.State = succeeded
-		eng.mu.Unlock()
-
-		err := HeartbeatOnce(t.Context(), eng, cl, "cl", follow)
-		if !errors.Is(err, update.ErrRestart) {
-			t.Fatalf("HeartbeatOnce after command finished = %v, want update.ErrRestart", err)
-		}
-		if got := readExe(t, exe); got != string(payload9) {
-			t.Fatalf("exe after upgrade = %q, want %q", got, string(payload9))
-		}
-		if got := follow.deferred(); got != 0 {
-			t.Fatalf("follow.deferred() after upgrade = %d, want 0", got)
-		}
-	})
-
-	t.Run("queued, parked, and host base freshen defer upgrade", func(t *testing.T) {
-		for _, tc := range []struct {
-			name  string
-			setup func(*Engine)
-		}{
-			{"queued command", func(e *Engine) {
-				e.commands["c-q"] = &command{rec: &pb.CommandRecord{Command: &pb.Command{Id: "c-q", State: queued, Limits: &pb.CommandLimits{}}}}
-			}},
-			{"parked command", func(e *Engine) {
-				e.commands["c-p"] = &command{rec: &pb.CommandRecord{Command: &pb.Command{Id: "c-p", State: parked, Limits: &pb.CommandLimits{}}}}
-			}},
-			{"host base's freshen", func(e *Engine) {
-				e.bases["b-1"] = &pb.Base{Id: "b-1", Project: "app", State: building}
-				e.commands["f-1"] = &command{rec: &pb.CommandRecord{Command: &pb.Command{Id: "f-1", State: running, Kind: "freshen", Limits: &pb.CommandLimits{}}}}
-			}},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				eng, follow, exe, cl := newEngine(t)
-				eng.mu.Lock()
-				tc.setup(eng)
-				eng.mu.Unlock()
-				if err := HeartbeatOnce(t.Context(), eng, cl, "cl", follow); err != nil {
-					t.Fatalf("HeartbeatOnce with %s = %v, want nil", tc.name, err)
-				}
-				if got := readExe(t, exe); got != "old build 8" {
-					t.Fatalf("exe overwritten during %s: %q", tc.name, got)
-				}
-			})
-		}
-	})
+	// Work that outlives the worker never holds a restart back (issue 58):
+	// commands run on through it, as does a base build whose freshen runs
+	// in a VM of its own, and a VM workspace waiting for its base, which
+	// the next worker carries on.
+	for _, tc := range []struct {
+		name  string
+		setup func(*Engine)
+	}{
+		{"running command", func(e *Engine) {
+			e.commands["c-run"] = &command{rec: &pb.CommandRecord{Command: &pb.Command{Id: "c-run", State: running, Limits: &pb.CommandLimits{}}}}
+		}},
+		{"queued command", func(e *Engine) {
+			e.commands["c-q"] = &command{rec: &pb.CommandRecord{Command: &pb.Command{Id: "c-q", State: queued, Limits: &pb.CommandLimits{}}}}
+		}},
+		{"parked command", func(e *Engine) {
+			e.commands["c-p"] = &command{rec: &pb.CommandRecord{Command: &pb.Command{Id: "c-p", State: parked, Limits: &pb.CommandLimits{}}}}
+		}},
+		{"VM base build whose freshen runs", func(e *Engine) {
+			e.bases["vm-1"] = &pb.Base{Id: "vm-1", Project: "app", State: building, Command: "f-vm-1", CladefsCell: &pb.CladefsCell{BaseId: "vm-1"}}
+			e.baseBuilds["vm-1"] = &pb.BaseBuildRecord{BaseId: "vm-1", CommandId: "f-vm-1", VmId: "base-vm-1"}
+			e.commands["f-vm-1"] = e.newCommand(&pb.CommandRecord{Command: &pb.Command{Id: "f-vm-1", State: running, Kind: "freshen", Limits: &pb.CommandLimits{}}})
+			e.bgFreshenCancels["app"] = &bgFreshenHandle{cancel: func() {}}
+		}},
+		{"VM workspace waiting for its base", func(e *Engine) {
+			e.workspaces["w-1"] = &workspace{rec: &pb.WorkspaceRecord{Workspace: &pb.Workspace{Id: "w-1", State: preparing, Runtime: "vm"}, Prepare: &pb.CreateWorkspaceRequest{Id: "w-1"}},
+				forking: true, awaitingBase: true}
+		}},
+	} {
+		t.Run(tc.name+" does not hold the upgrade", func(t *testing.T) {
+			eng, follow, exe, cl := newEngine(t)
+			eng.mu.Lock()
+			tc.setup(eng)
+			eng.mu.Unlock()
+			if h := eng.restartHold(); !h.none() {
+				t.Fatalf("restart hold with a %s = %+v, want none", tc.name, h)
+			}
+			if err := HeartbeatOnce(t.Context(), eng, cl, "cl", follow); !errors.Is(err, update.ErrRestart) {
+				t.Fatalf("HeartbeatOnce with a %s = %v, want update.ErrRestart", tc.name, err)
+			}
+			if got := readExe(t, exe); got != string(payload9) {
+				t.Fatalf("exe with a %s = %q, want build 9", tc.name, got)
+			}
+		})
+	}
 
 	t.Run("paused command does not block upgrade", func(t *testing.T) {
 		eng, follow, exe, cl := newEngine(t)
@@ -771,19 +747,20 @@ func TestHeartbeatDefersUpgradeDuringActiveWork(t *testing.T) {
 		}
 	})
 
-	// No work in flight is cut short by a restart, however long it runs:
-	// restarts once went ahead a minute in, cutting short a cold freshen
-	// every time main shipped a build (issue 58). Nor does the waiting
-	// restart hold new work back.
+	// No work in flight that does not outlive the worker is cut short by a
+	// restart, however long it runs: restarts once went ahead a minute in,
+	// cutting short a cold freshen every time main shipped a build (issue
+	// 58). Nor does the waiting restart hold new work back.
 	for _, tc := range []struct {
 		name  string
 		setup func(*Engine)
 		end   func(*Engine)
 	}{
-		{"running command", func(e *Engine) {
-			e.commands["c-1"] = &command{rec: &pb.CommandRecord{Command: &pb.Command{Id: "c-1", State: running, Limits: &pb.CommandLimits{}}}}
-		}, func(e *Engine) { e.commands["c-1"].rec.Command.State = succeeded }},
-		{"VM base build", func(e *Engine) {
+		{"host base's freshen", func(e *Engine) {
+			e.bases["b-1"] = &pb.Base{Id: "b-1", Project: "app", State: building, Command: "f-1"}
+			e.commands["f-1"] = e.newCommand(&pb.CommandRecord{Command: &pb.Command{Id: "f-1", State: running, Kind: "freshen", Limits: &pb.CommandLimits{}}})
+		}, func(e *Engine) { e.bases["b-1"].State = warm }},
+		{"VM base build preparing", func(e *Engine) {
 			e.bases["vm-1"] = &pb.Base{Id: "vm-1", Project: "app", State: building, CladefsCell: &pb.CladefsCell{BaseId: "vm-1"}}
 		}, func(e *Engine) { e.bases["vm-1"].State = warm }},
 		{"base finalize", func(e *Engine) {
@@ -796,6 +773,15 @@ func TestHeartbeatDefersUpgradeDuringActiveWork(t *testing.T) {
 		{"workspace fork", func(e *Engine) {
 			e.workspaces["w-1"] = &workspace{rec: &pb.WorkspaceRecord{Workspace: &pb.Workspace{Id: "w-1", State: preparing}}, forking: true}
 		}, func(e *Engine) { e.workspaces["w-1"].forking = false }},
+		{"cladefs FUSE workspace waiting for its base", func(e *Engine) {
+			e.workspaces["w-1"] = &workspace{rec: &pb.WorkspaceRecord{Workspace: &pb.Workspace{Id: "w-1", State: preparing, Runtime: "cladefs"}}, forking: true, awaitingBase: true}
+		}, func(e *Engine) { e.workspaces["w-1"].forking = false }},
+		{"workspace sync", func(e *Engine) {
+			e.workspaces["w-1"] = &workspace{rec: &pb.WorkspaceRecord{Workspace: &pb.Workspace{Id: "w-1", State: idle, Reason: syncInProgressReason("app")}}}
+		}, func(e *Engine) { e.workspaces["w-1"].ws().Reason = "" }},
+		{"interactive shell", func(e *Engine) {
+			e.shells["sh-1"] = &activeShell{id: "sh-1"}
+		}, func(e *Engine) { delete(e.shells, "sh-1") }},
 		{"command start", func(e *Engine) {
 			e.commands["c-1"] = &command{rec: &pb.CommandRecord{Command: &pb.Command{Id: "c-1", State: queued, Limits: &pb.CommandLimits{}}}, admitting: true}
 		}, func(e *Engine) { delete(e.commands, "c-1") }},
@@ -840,8 +826,8 @@ func TestHeartbeatDefersUpgradeDuringActiveWork(t *testing.T) {
 		eng.workspaces["w-1"] = &workspace{rec: &pb.WorkspaceRecord{Workspace: &pb.Workspace{Id: "w-1", State: preparing}}, forking: true}
 		eng.mu.Unlock()
 		for range 3 {
-			if err := follow.restartWhenIdle(eng, "config changed"); err != nil {
-				t.Fatalf("restartWhenIdle during a fork = %v, want nil", err)
+			if err := follow.restartWhenSafe(eng, "config changed"); err != nil {
+				t.Fatalf("restartWhenSafe during a fork = %v, want nil", err)
 			}
 		}
 		if !follow.restartPending() {
@@ -853,8 +839,8 @@ func TestHeartbeatDefersUpgradeDuringActiveWork(t *testing.T) {
 		if !follow.restartReady(eng) {
 			t.Fatal("restartReady after the fork = false, want true")
 		}
-		if err := follow.restartWhenIdle(eng, "config changed"); !errors.Is(err, update.ErrRestart) {
-			t.Fatalf("restartWhenIdle after the fork = %v, want update.ErrRestart", err)
+		if err := follow.restartWhenSafe(eng, "config changed"); !errors.Is(err, update.ErrRestart) {
+			t.Fatalf("restartWhenSafe after the fork = %v, want update.ErrRestart", err)
 		}
 	})
 
@@ -890,7 +876,7 @@ func TestHeartbeatDefersUpgradeDuringActiveWork(t *testing.T) {
 		hookMu.Lock()
 		onDownload = func() {
 			eng.mu.Lock()
-			eng.commands["c-race"] = &command{rec: &pb.CommandRecord{Command: &pb.Command{Id: "c-race", State: running, Limits: &pb.CommandLimits{}}}}
+			eng.commands["c-race"] = &command{rec: &pb.CommandRecord{Command: &pb.Command{Id: "c-race", State: queued, Limits: &pb.CommandLimits{}}}, admitting: true}
 			eng.mu.Unlock()
 		}
 		hookMu.Unlock()

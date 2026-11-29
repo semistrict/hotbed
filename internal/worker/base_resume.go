@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"maps"
 	"sort"
 
 	"github.com/semistrict/hotbed/internal/api"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
+	"github.com/semistrict/hotbed/internal/runtime"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -130,6 +132,75 @@ func (e *Engine) resumingBaseLocked(id string) bool {
 		}
 	}
 	return false
+}
+
+// prepareProject is the project w prepares for, with the steps its repos
+// carry, at the repo heads it prepares for (projectAt): those it resolved
+// before the worker restarted, so that it asks for the base a build the
+// restart left running makes, else the remotes' now, which it keeps for a
+// restart to come.
+func (e *Engine) prepareProject(ctx context.Context, w *workspace, p *pb.HostedProject) (*pb.HostedProject, heads, error) {
+	e.mu.Lock()
+	kept := maps.Clone(w.rec.GetPrepareHeads())
+	e.mu.Unlock()
+	if kept != nil {
+		return e.projectAtHeads(ctx, p, kept)
+	}
+	at, h, err := e.projectAt(ctx, p)
+	if err != nil {
+		return nil, nil, err
+	}
+	e.mu.Lock()
+	if w.rec.Prepare != nil && w.ws().State == preparing && !w.releasing {
+		w.rec.PrepareHeads = maps.Clone(h)
+		e.saveWorkspace(w, change{what: "preparing", detail: "resolved its repos' heads"})
+	}
+	e.mu.Unlock()
+	return at, h, nil
+}
+
+// awaitBase says w waits (or no longer waits) for its project's base,
+// which may be building, to fork it: what it does meanwhile is the base's.
+func (e *Engine) awaitBase(w *workspace, waiting bool) {
+	e.mu.Lock()
+	w.awaitingBase = waiting
+	e.mu.Unlock()
+}
+
+// resumePrepareLocked takes up w's preparation, under way when the worker
+// last stopped, to start it again once the engine is up, and says whether
+// it did: a VM workspace's, which keeps its request. Call with e.mu held.
+func (e *Engine) resumePrepareLocked(w *workspace) bool {
+	if w.rec.GetPrepare() == nil || e.cfg.VM == nil || w.ws().Runtime != runtime.KindVM {
+		return false
+	}
+	e.resumedPrepares = append(e.resumedPrepares, w)
+	return true
+}
+
+// startResumedPrepares prepares again the workspaces resumePrepareLocked
+// took up, after a VM one's preparation booted before the restart is gone,
+// so that each starts clean: one that waited for a base build the restart
+// left running gets the base it makes.
+func (e *Engine) startResumedPrepares(ctx context.Context) {
+	e.mu.Lock()
+	ws := e.resumedPrepares
+	e.resumedPrepares = nil
+	e.mu.Unlock()
+	for _, w := range ws {
+		id := w.ws().Id
+		if err := e.cfg.VM.abandonPreparedVM(ctx, id); err != nil {
+			e.mu.Lock()
+			w.rec.Prepare, w.rec.PrepareHeads = nil, nil
+			e.failWorkspaceLocked(w, "its preparation, interrupted by a worker restart, could not start again: "+err.Error())
+			e.mu.Unlock()
+			continue
+		}
+		slog.Info("preparing a workspace again after the worker's restart", "workspace", id)
+		if _, err := e.startCladefsPrepare(w, w.rec.GetPrepare(), e.cfg.VM); err != nil {
+			slog.Warn("prepare a workspace again after the worker's restart", "workspace", id, "err", err)
+		}
+	}
 }
 
 // startResumedBaseBuilds finishes the base builds resumeBaseBuildLocked

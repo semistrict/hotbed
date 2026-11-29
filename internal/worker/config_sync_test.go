@@ -341,9 +341,9 @@ func TestConfigSyncerHotReloadsManagedArtifactsAndRestartsOnStructuralChange(t *
 		t.Fatal("disabling VM must request worker restart")
 	}
 
-	// 3. Follow.restartWhenIdle returns update.ErrRestart when idle.
+	// 3. Follow.restartWhenSafe returns update.ErrRestart when nothing runs.
 	f := &Follow{}
-	if err := f.restartWhenIdle(nil, "config changed"); !errors.Is(err, update.ErrRestart) {
-		t.Fatalf("restartWhenIdle = %v, want update.ErrRestart", err)
+	if err := f.restartWhenSafe(nil, "config changed"); !errors.Is(err, update.ErrRestart) {
+		t.Fatalf("restartWhenSafe = %v, want update.ErrRestart", err)
 	}
 }

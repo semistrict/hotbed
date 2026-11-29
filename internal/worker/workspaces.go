@@ -702,7 +702,11 @@ func (e *Engine) reconcileLoaded() {
 			continue
 		}
 		if ws.State == preparing && (ws.Runtime == runtime.KindVM || ws.Runtime == runtime.KindCladefs) {
-			// VM / cladefs-FUSE workspace preparation runs in a background
+			// A VM workspace prepares again (base_resume.go).
+			if e.resumePrepareLocked(w) {
+				continue
+			}
+			// Other cladefs-FUSE workspace preparation runs in a background
 			// goroutine that died with the previous worker process.
 			ws.State = failedWS
 			ws.Reason = "interrupted by worker restart while preparing workspace"

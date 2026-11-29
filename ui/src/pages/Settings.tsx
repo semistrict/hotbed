@@ -474,7 +474,7 @@ export function SettingsPage() {
             {isDirty && (
               <span className={`font-mono text-[10.5px] ${needsRestart ? "text-warning-ink" : "text-good-ink"}`}>
                 {needsRestart
-                  ? "· structural change (idle-deferred worker restart)"
+                  ? "· structural change (worker restarts once nothing it would cut short runs)"
                   : "· hot-reloads live on next heartbeat (no restart)"}
               </span>
             )}

@@ -1107,6 +1107,11 @@ func (e *Engine) createCladefsWorkspace(ctx context.Context, req *pb.CreateWorks
 		NoCapture: noCapture, ScratchEpoch: p.GetScratchEpoch(),
 		DiskReserveBytes: req.GetDiskReserveBytes(),
 	}}
+	if b.Kind() == runtime.KindVM {
+		// A VM workspace prepares again after a worker restart, for the
+		// same request (resumePrepareLocked).
+		w.rec.Prepare = req
+	}
 	e.mu.Lock()
 	if _, dup := e.workspaces[req.Id]; dup {
 		e.mu.Unlock()
@@ -1116,11 +1121,6 @@ func (e *Engine) createCladefsWorkspace(ctx context.Context, req *pb.CreateWorks
 		e.mu.Unlock()
 		return nil, err
 	}
-	w.forking = true
-	done := make(chan struct{})
-	w.forkDone = done
-	forkCtx, forkCancel := context.WithCancel(e.bgCtx)
-	w.forkCancel = forkCancel
 	if b.Kind() == runtime.KindVM {
 		e.vmWorkspaces.Store(req.Id, struct{}{})
 	}
@@ -1128,200 +1128,9 @@ func (e *Engine) createCladefsWorkspace(ctx context.Context, req *pb.CreateWorks
 	e.saveWorkspace(w, change{what: "created", detail: l.created})
 	e.mu.Unlock()
 
-	prepare := func(_ context.Context) {
-		defer forkCancel()
-		start := e.now()
-		baseSpec, prov := e.cfg.BaseSpec, e.baseProvisioner()
-		baseKey := b.baseKeyFor(baseSpec)
-		held, heldFresh := b.heldBases().get(p.Name)
-		shared := sharedProjectBase(req.GetSharedBase(), b.tenantID())
-		projBase := pickAutoCaptureBase(held, shared, req.GetFresh(), heldFresh, p, baseKey)
-
-		var (
-			fromRef        cladefs.CellRef
-			baseID         string
-			baseSetupHash  string
-			baseStepHashes map[string]string
-			// The base's setup revision; 0 for the bare OS image, which has
-			// none of the project's steps.
-			baseSetupRevision *int64
-			note              string
-			captureBase       bool
-			cell              *pb.CladefsCell
-			err               error
-		)
-		// Steps of its own, or its repos' (.hotbed/steps), which p, as the
-		// controller sends it, does not list: unless this node read its
-		// repos and found none, they may have some.
-		hasSteps := len(p.GetSteps()) > 0 || e.repoSteps.mayHaveSteps(p.GetName())
-		// Fast path: fork directly without polling git remotes or running
-		// freshen steps when a compatible stepped warm base exists, when
-		// --fresh explicitly asked for the bare OS image, or on a synced run
-		// for a project with no setup steps. Projects with setup steps and no
-		// compatible warm base MUST run ensureProjectBase so setup toolchains
-		// exist and bare OS images are never auto-captured as project bases
-		// (issue #23).
-		fastPath := projBase != nil || req.GetFresh() || (!hasSteps && req.GetSyncDir() != "")
-		if fastPath {
-			if projBase != nil {
-				fromRef = projBase.Ref
-				baseID = projBase.BaseID
-				baseSetupHash = projBase.SetupHash
-				baseStepHashes = maps.Clone(projBase.StepHashes)
-				baseSetupRevision = clonePtr(projBase.SetupRevision)
-			} else {
-				fromRef, err = b.EnsureProvisionedBaseImage(forkCtx, baseSpec, prov)
-				baseID = "baseimage-" + baseKey
-				baseSetupRevision = proto.Int64(0)
-			}
-			// Never auto-capture a workspace that started from the bare OS
-			// image when the project defines setup steps.
-			if !noCapture && (!req.GetThrowaway() || req.GetCaptureBase()) && (!hasSteps || projBase != nil) {
-				captureBase = req.GetCaptureBase()
-			}
-			if err == nil {
-				cell, err = e.prepareCladefsCell(forkCtx, w, b, req.Id, fromRef, req.GetFencingToken(), captureBase)
-				if err == nil && projBase != nil {
-					// Hold and record an adopted shared base only after
-					// PrepareWorkspace actually forked it, so an unreachable
-					// remote cell can never poison this node's base cache.
-					projBase = b.heldBases().hold(p.Name, projBase, false, false)
-					e.recordWarmCladefsBase(p, projBase, goruntime.GOARCH)
-				} else if err != nil && projBase != nil && cladefs.IsGone(err) {
-					b.heldBases().forget(p.Name, projBase.Ref)
-					projBase = nil
-					baseSetupHash = ""
-					baseStepHashes = nil
-					baseSetupRevision = proto.Int64(0)
-					if !hasSteps {
-						baseID = "baseimage-" + baseKey
-						if imgRef, ierr := b.EnsureProvisionedBaseImage(forkCtx, baseSpec, prov); ierr == nil {
-							cell, err = e.prepareCladefsCell(forkCtx, w, b, req.Id, imgRef, req.GetFencingToken(), captureBase)
-						} else {
-							err = ierr
-						}
-					} else {
-						// Stepped project lost its warm base cell: fall through
-						// to ensureProjectBase so setup steps run instead of
-						// serving or capturing an unstepped bare OS image.
-						captureBase = false
-						err = nil
-						fastPath = false
-					}
-				}
-			}
-		}
-		if !fastPath {
-			// at is p with the steps its repos carry at their heads.
-			at, heads, herr := e.projectAt(forkCtx, p)
-			err = herr
-			var baseRes ensureBaseResult
-			if err == nil {
-				baseRes, err = b.ensureProjectBase(
-					forkCtx, at, heads, req.GetSharedBase(), baseSpec, prov, e.sandboxEnv(),
-					func(id string) { e.setPreparingWorkspaceBase(req.Id, id) },
-					e.startManagedFreshen,
-					ensureBaseOpts{
-						BeginBase:       e.beginManagedBase,
-						Budget:          e.freshenBudget,
-						Now:             e.now,
-						AllowBackground: false,
-						OnRequireBuild:  func() { e.cancelBgFreshen(p.Name) },
-						OnRetryWait:     func(why error, at time.Time) { e.waitForBaseRetry(w, why, at) },
-					},
-				)
-			}
-			if err == nil {
-				projBase = baseRes.Base
-				baseID = projBase.BaseID
-				baseSetupHash = projBase.SetupHash
-				baseStepHashes = maps.Clone(projBase.StepHashes)
-				baseSetupRevision = clonePtr(projBase.SetupRevision)
-				note = baseRes.Note
-				e.recordWarmCladefsBase(at, projBase, goruntime.GOARCH)
-				cell, err = e.prepareCladefsCell(forkCtx, w, b, req.Id, projBase.Ref, req.GetFencingToken(), false)
-				if cladefs.IsGone(err) {
-					b.heldBases().forget(p.Name, projBase.Ref)
-				}
-			}
-		}
-		forkMs := e.now().Sub(start).Milliseconds()
-
-		e.mu.Lock()
-		w.forking = false
-		w.forkDone = nil
-		w.forkCancel = nil
-		close(done)
-		if w.ws().State == released || w.releasing {
-			e.mu.Unlock()
-			if err == nil {
-				e.dropCladefsWorkspace(context.Background(), b, req.Id)
-			}
-			return
-		}
-		if err != nil {
-			if cladefs.IsUnavailable(err) {
-				w.ws().Suggestion = fmt.Sprintf("cladefsd on %s does not answer: check it (systemctl status cladefsd, journalctl -u cladefsd), then run again", e.cfg.Host)
-			}
-			e.failWorkspaceLocked(w, l.failed+": "+err.Error())
-			e.mu.Unlock()
-			return
-		}
-		w.ws().BaseId = baseID
-		w.ws().CaptureBase = captureBase
-		w.rec.BaseSnapshot = baseID
-		w.rec.Note = note
-		w.rec.CaptureBase = captureBase
-		w.rec.BaseKey = baseKey
-		w.rec.ScratchEpoch = p.GetScratchEpoch()
-		w.rec.SetupHash = baseSetupHash
-		w.rec.StepHashes = baseStepHashes
-		// Capture refuses a workspace with none of the steps its project is
-		// known to have; one whose repos this node has not read is captured
-		// as forked (from a base: fast path, or the base built for it).
-		w.baseRequiresSteps = len(p.GetSteps()) > 0 || e.repoSteps.knownStepped(p.GetName())
-		w.ws().SetupRevision = forkedSetupRevision(p, baseSetupRevision, baseStepHashes)
-		if projBase != nil {
-			for _, r := range w.ws().Repos {
-				if head, ok := projBase.Repos[r.Repo]; ok && head != "" {
-					r.Head = head
-					r.BaseCommit = head
-					r.AnchorCommit = head
-					r.BaseCommitTime = projBase.BaseCommitTime
-				}
-			}
-		}
-		w.ws().State = idle
-		if e.workspaceBusy(w.ws().Id) {
-			w.ws().State = activeWS
-		}
-		w.ws().Reason = note
-		w.ws().ForkMillis = forkMs
-		w.ws().CladefsCell = cell
-		w.ws().LastActiveAt = e.nowMs()
-		e.saveWorkspace(w, change{
-			what:   "ready",
-			detail: fmt.Sprintf("%s ready in %d ms (cell %d/%d)", l.ready, forkMs, cell.Tenant, cell.Cell),
-			feed:   feed(feedFork, fmt.Sprintf("%s %s ready in %d ms · %s", l.feed, req.Id, forkMs, req.Agent), ref("workspace", req.Id)),
-		})
-		e.stepSoon()
-		e.mu.Unlock()
-	}
-
-	e.mu.Lock()
-	started := e.startBgLocked(prepare)
-	e.mu.Unlock()
-	if !started {
-		forkCancel()
-		e.mu.Lock()
-		w.forking = false
-		w.forkDone = nil
-		w.forkCancel = nil
-		close(done)
-		w.ws().State = failedWS
-		w.ws().Reason = "worker is shutting down"
-		e.mu.Unlock()
-		return nil, fmt.Errorf("worker is shutting down")
+	done, err := e.startCladefsPrepare(w, req, b)
+	if err != nil {
+		return nil, err
 	}
 	timer := time.NewTimer(cladefsCreateReadyWait)
 	defer timer.Stop()
@@ -1332,6 +1141,228 @@ func (e *Engine) createCladefsWorkspace(ctx context.Context, req *pb.CreateWorks
 	case <-timer.C:
 	}
 	return e.Workspace(req.Id)
+}
+
+// startCladefsPrepare starts preparing w on b as req asks, in the
+// background, returning what closes once its preparation ends.
+func (e *Engine) startCladefsPrepare(w *workspace, req *pb.CreateWorkspaceRequest, b cladefsBackend) (<-chan struct{}, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	w.forking = true
+	done := make(chan struct{})
+	w.forkDone = done
+	forkCtx, forkCancel := context.WithCancel(e.bgCtx)
+	w.forkCancel = forkCancel
+	started := e.startBgLocked(func(context.Context) {
+		defer forkCancel()
+		e.prepareCladefsWorkspace(forkCtx, w, req, b, done)
+	})
+	if !started {
+		forkCancel()
+		w.forking = false
+		w.forkDone = nil
+		w.forkCancel = nil
+		close(done)
+		w.ws().State = failedWS
+		w.ws().Reason = "worker is shutting down"
+		return nil, fmt.Errorf("worker is shutting down")
+	}
+	return done, nil
+}
+
+// prepareCladefsWorkspace prepares w on b as req asks: forks it from the
+// project's warm base, built first if need be, or the bare OS image, and
+// readies it, closing done once it is ready, failed or released. A worker
+// stopping leaves a VM workspace preparing, for the next worker to prepare
+// again (resumePrepareLocked).
+func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, req *pb.CreateWorkspaceRequest, b cladefsBackend, done chan struct{}) {
+	p := req.Project
+	l := b.labels()
+	noCapture := w.rec.NoCapture
+	start := e.now()
+	baseSpec, prov := e.cfg.BaseSpec, e.baseProvisioner()
+	baseKey := b.baseKeyFor(baseSpec)
+	held, heldFresh := b.heldBases().get(p.Name)
+	shared := sharedProjectBase(req.GetSharedBase(), b.tenantID())
+	projBase := pickAutoCaptureBase(held, shared, req.GetFresh(), heldFresh, p, baseKey)
+
+	var (
+		fromRef        cladefs.CellRef
+		baseID         string
+		baseSetupHash  string
+		baseStepHashes map[string]string
+		// The base's setup revision; 0 for the bare OS image, which has
+		// none of the project's steps.
+		baseSetupRevision *int64
+		note              string
+		captureBase       bool
+		cell              *pb.CladefsCell
+		err               error
+	)
+	// Steps of its own, or its repos' (.hotbed/steps), which p, as the
+	// controller sends it, does not list: unless this node read its
+	// repos and found none, they may have some.
+	hasSteps := len(p.GetSteps()) > 0 || e.repoSteps.mayHaveSteps(p.GetName())
+	// Fast path: fork directly without polling git remotes or running
+	// freshen steps when a compatible stepped warm base exists, when
+	// --fresh explicitly asked for the bare OS image, or on a synced run
+	// for a project with no setup steps. Projects with setup steps and no
+	// compatible warm base MUST run ensureProjectBase so setup toolchains
+	// exist and bare OS images are never auto-captured as project bases
+	// (issue #23).
+	fastPath := projBase != nil || req.GetFresh() || (!hasSteps && req.GetSyncDir() != "")
+	if fastPath {
+		if projBase != nil {
+			fromRef = projBase.Ref
+			baseID = projBase.BaseID
+			baseSetupHash = projBase.SetupHash
+			baseStepHashes = maps.Clone(projBase.StepHashes)
+			baseSetupRevision = clonePtr(projBase.SetupRevision)
+		} else {
+			fromRef, err = b.EnsureProvisionedBaseImage(forkCtx, baseSpec, prov)
+			baseID = "baseimage-" + baseKey
+			baseSetupRevision = proto.Int64(0)
+		}
+		// Never auto-capture a workspace that started from the bare OS
+		// image when the project defines setup steps.
+		if !noCapture && (!req.GetThrowaway() || req.GetCaptureBase()) && (!hasSteps || projBase != nil) {
+			captureBase = req.GetCaptureBase()
+		}
+		if err == nil {
+			cell, err = e.prepareCladefsCell(forkCtx, w, b, req.Id, fromRef, req.GetFencingToken(), captureBase)
+			if err == nil && projBase != nil {
+				// Hold and record an adopted shared base only after
+				// PrepareWorkspace actually forked it, so an unreachable
+				// remote cell can never poison this node's base cache.
+				projBase = b.heldBases().hold(p.Name, projBase, false, false)
+				e.recordWarmCladefsBase(p, projBase, goruntime.GOARCH)
+			} else if err != nil && projBase != nil && cladefs.IsGone(err) {
+				b.heldBases().forget(p.Name, projBase.Ref)
+				projBase = nil
+				baseSetupHash = ""
+				baseStepHashes = nil
+				baseSetupRevision = proto.Int64(0)
+				if !hasSteps {
+					baseID = "baseimage-" + baseKey
+					if imgRef, ierr := b.EnsureProvisionedBaseImage(forkCtx, baseSpec, prov); ierr == nil {
+						cell, err = e.prepareCladefsCell(forkCtx, w, b, req.Id, imgRef, req.GetFencingToken(), captureBase)
+					} else {
+						err = ierr
+					}
+				} else {
+					// Stepped project lost its warm base cell: fall through
+					// to ensureProjectBase so setup steps run instead of
+					// serving or capturing an unstepped bare OS image.
+					captureBase = false
+					err = nil
+					fastPath = false
+				}
+			}
+		}
+	}
+	if !fastPath {
+		// at is p with the steps its repos carry at their heads.
+		at, heads, herr := e.prepareProject(forkCtx, w, p)
+		err = herr
+		var baseRes ensureBaseResult
+		if err == nil {
+			e.awaitBase(w, true)
+			baseRes, err = b.ensureProjectBase(
+				forkCtx, at, heads, req.GetSharedBase(), baseSpec, prov, e.sandboxEnv(),
+				func(id string) { e.setPreparingWorkspaceBase(req.Id, id) },
+				e.startManagedFreshen,
+				ensureBaseOpts{
+					BeginBase:       e.beginManagedBase,
+					Budget:          e.freshenBudget,
+					Now:             e.now,
+					AllowBackground: false,
+					OnRequireBuild:  func() { e.cancelBgFreshen(p.Name) },
+					OnRetryWait:     func(why error, at time.Time) { e.waitForBaseRetry(w, why, at) },
+				},
+			)
+			e.awaitBase(w, false)
+		}
+		if err == nil {
+			projBase = baseRes.Base
+			baseID = projBase.BaseID
+			baseSetupHash = projBase.SetupHash
+			baseStepHashes = maps.Clone(projBase.StepHashes)
+			baseSetupRevision = clonePtr(projBase.SetupRevision)
+			note = baseRes.Note
+			e.recordWarmCladefsBase(at, projBase, goruntime.GOARCH)
+			cell, err = e.prepareCladefsCell(forkCtx, w, b, req.Id, projBase.Ref, req.GetFencingToken(), false)
+			if cladefs.IsGone(err) {
+				b.heldBases().forget(p.Name, projBase.Ref)
+			}
+		}
+	}
+	forkMs := e.now().Sub(start).Milliseconds()
+
+	e.mu.Lock()
+	w.forking = false
+	w.forkDone = nil
+	w.forkCancel = nil
+	close(done)
+	if w.ws().State == released || w.releasing {
+		e.mu.Unlock()
+		if err == nil {
+			e.dropCladefsWorkspace(context.Background(), b, req.Id)
+		}
+		return
+	}
+	if err != nil && w.rec.Prepare != nil && workerStopping(forkCtx) {
+		// The next worker prepares it again.
+		e.mu.Unlock()
+		return
+	}
+	w.rec.Prepare, w.rec.PrepareHeads = nil, nil
+	if err != nil {
+		if cladefs.IsUnavailable(err) {
+			w.ws().Suggestion = fmt.Sprintf("cladefsd on %s does not answer: check it (systemctl status cladefsd, journalctl -u cladefsd), then run again", e.cfg.Host)
+		}
+		e.failWorkspaceLocked(w, l.failed+": "+err.Error())
+		e.mu.Unlock()
+		return
+	}
+	w.ws().BaseId = baseID
+	w.ws().CaptureBase = captureBase
+	w.rec.BaseSnapshot = baseID
+	w.rec.Note = note
+	w.rec.CaptureBase = captureBase
+	w.rec.BaseKey = baseKey
+	w.rec.ScratchEpoch = p.GetScratchEpoch()
+	w.rec.SetupHash = baseSetupHash
+	w.rec.StepHashes = baseStepHashes
+	// Capture refuses a workspace with none of the steps its project is
+	// known to have; one whose repos this node has not read is captured
+	// as forked (from a base: fast path, or the base built for it).
+	w.baseRequiresSteps = len(p.GetSteps()) > 0 || e.repoSteps.knownStepped(p.GetName())
+	w.ws().SetupRevision = forkedSetupRevision(p, baseSetupRevision, baseStepHashes)
+	if projBase != nil {
+		for _, r := range w.ws().Repos {
+			if head, ok := projBase.Repos[r.Repo]; ok && head != "" {
+				r.Head = head
+				r.BaseCommit = head
+				r.AnchorCommit = head
+				r.BaseCommitTime = projBase.BaseCommitTime
+			}
+		}
+	}
+	w.ws().State = idle
+	if e.workspaceBusy(w.ws().Id) {
+		w.ws().State = activeWS
+	}
+	w.ws().Reason = note
+	w.ws().ForkMillis = forkMs
+	w.ws().CladefsCell = cell
+	w.ws().LastActiveAt = e.nowMs()
+	e.saveWorkspace(w, change{
+		what:   "ready",
+		detail: fmt.Sprintf("%s ready in %d ms (cell %d/%d)", l.ready, forkMs, cell.Tenant, cell.Cell),
+		feed:   feed(feedFork, fmt.Sprintf("%s %s ready in %d ms · %s", l.feed, req.Id, forkMs, req.Agent), ref("workspace", req.Id)),
+	})
+	e.stepSoon()
+	e.mu.Unlock()
 }
 
 // maybeStartCaptureLocked starts an asynchronous project-base capture for w if

@@ -284,6 +284,9 @@ type Engine struct {
 	// resumed is the base builds the last restart left running, which
 	// NewEngine carries on once the engine is up.
 	resumed []resumedBaseBuild
+	// resumedPrepares is the workspaces the last restart left preparing,
+	// which NewEngine prepares again once the engine is up.
+	resumedPrepares []*workspace
 	// baseImages is the shared base image each base this worker built was
 	// cloned from, by base ID: the worker's own word, so GC and freshness
 	// checks need not trust project-controlled volume markers. It has a lock
@@ -432,15 +435,18 @@ type workspace struct {
 	// vm is held shared while something other than a command uses the
 	// workspace's VM (a sync, a file read, a shell): retireVMs stops the VM
 	// only while it holds it exclusively.
-	vm            sync.RWMutex
-	forking       bool               // guarded by e.mu: Store.Clone or cladefs prepare is in flight
-	forkDone      chan struct{}      // guarded by e.mu: closed when in-flight fork finishes
-	forkCancel    context.CancelFunc // guarded by e.mu: cancels in-flight cladefs prepare on release
-	pendingFork   *forkOutcome       // guarded by e.mu: fork outcome deferred while releasing
-	releasing     bool               // guarded by e.mu: ReleaseWorkspace is in progress
-	releaseQueued bool               // guarded by e.mu: background release goroutine is queued
-	releaseDone   chan struct{}      // guarded by e.mu: closed when in-flight ReleaseWorkspace finishes
-	releaseErr    error              // guarded by e.mu: error from the last ReleaseWorkspace attempt
+	vm         sync.RWMutex
+	forking    bool               // guarded by e.mu: Store.Clone or cladefs prepare is in flight
+	forkDone   chan struct{}      // guarded by e.mu: closed when in-flight fork finishes
+	forkCancel context.CancelFunc // guarded by e.mu: cancels in-flight cladefs prepare on release
+	// awaitingBase, guarded by e.mu, is set while its cladefs prepare waits
+	// for its project's base: what runs meanwhile is the base's build.
+	awaitingBase  bool
+	pendingFork   *forkOutcome  // guarded by e.mu: fork outcome deferred while releasing
+	releasing     bool          // guarded by e.mu: ReleaseWorkspace is in progress
+	releaseQueued bool          // guarded by e.mu: background release goroutine is queued
+	releaseDone   chan struct{} // guarded by e.mu: closed when in-flight ReleaseWorkspace finishes
+	releaseErr    error         // guarded by e.mu: error from the last ReleaseWorkspace attempt
 	// vmUsed says a command has started in the workspace's current VM, so
 	// the next command needs a new one. Guarded by e.mu.
 	vmUsed bool
@@ -715,6 +721,7 @@ func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 	}
 	e.sweepOrphans(ctx)
 	e.startResumedBaseBuilds()
+	e.startResumedPrepares(ctx)
 	if cfg.GitAuth != nil {
 		ga, err := gitauth.Start(cfg.Dir, cred, cfg.GitAuth)
 		if err != nil {

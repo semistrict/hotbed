@@ -620,6 +620,30 @@ func (v *vmBaseBuild) discard(ctx context.Context) {
 	}
 }
 
+// abandonPreparedVM stops the VM a workspace's preparation booted before
+// the worker restarted, its preparation not yet done, and deletes the cell
+// it ran on, so that the preparation starts again clean.
+func (b *VMBackend) abandonPreparedVM(ctx context.Context, wsID string) error {
+	if b.mgr == nil {
+		return nil
+	}
+	inst := b.mgr.Get(wsID)
+	if inst == nil {
+		return nil
+	}
+	if err := b.mgr.Stop(ctx, wsID, false); err != nil {
+		return fmt.Errorf("stop the VM workspace %s booted before the restart: %w", wsID, err)
+	}
+	tenant, cell, ok := cladefs.ParseCellID(inst.CellPath)
+	if !ok || cell == 0 {
+		return nil
+	}
+	if err := b.currentStore().DeleteCell(ctx, tenant, cell); err != nil {
+		return fmt.Errorf("delete the cell workspace %s ran on before the restart: %w", wsID, err)
+	}
+	return nil
+}
+
 // PrepareWorkspace forks a workspace cell from baseRef and boots its microVM.
 // Unless captureBase is true, the fork is ephemeral: reads come from the
 // bucket through the local part cache while writes stay strictly local (0

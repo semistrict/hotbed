@@ -48,6 +48,12 @@ message WorkspaceRecord {
   // The repo steps (SyncHeader.steps) whose script failed in it, by name: it
   // does not run that script again, only a changed one.
   map<string, string> failed_step_hashes = 15;
+  // Of a VM workspace preparing (forking its base, or waiting for it to be
+  // built): the request it prepares for, and the project's repo heads once
+  // resolved, so a worker that restarts prepares it again for the same
+  // (issue 58). Cleared once it is ready or failed.
+  CreateWorkspaceRequest prepare = 16;
+  map<string, string> prepare_heads = 17;
 }
 
 message CommandRecord {
