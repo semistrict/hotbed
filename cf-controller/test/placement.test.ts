@@ -19,6 +19,7 @@ import {
 	candidateUnfit,
 	chooseCandidate,
 	cpuCount,
+	upgradingFor,
 } from "../src/placement.ts";
 
 // A vm-runtime node with 8 CPUs and 16 GiB of RAM, online and up to date.
@@ -107,29 +108,74 @@ describe("candidateUnfit", () => {
 			"ubu1 has 8 measurement CPUs, fewer than the 9 its VM asks, a vCPU on each (--bench --vm-cpus)",
 		);
 	});
-	it("rejects deprecated Placement.node from older CLIs instead of silently ignoring it", () => {
-		const a = vmNode({ host: "ubu1" });
-		const res = chooseCandidate([a], create(PlacementSchema, { node: "ubu1" }), [], true);
-		expect(res.err).toBeDefined();
-		expect(res.err?.code).toBe("INVALID_ARGS");
-		expect(res.err?.message).toContain("--arch");
-		expect(res.err?.suggestion).toContain("hotbed upgrade");
+	it("pins to Placement.node when explicitly requested and enforces other requirements on it", () => {
+		const a = { ...benchNode("ubu1", "amd64", ""), cpuBusy: 0.9 };
+		const b = { ...benchNode("asahimbp", "arm64", ""), cpuBusy: 0.0 };
+
+		// Pinned to busy ubu1 still chooses ubu1 with reason "the node asked for".
+		const pinned = chooseCandidate([a, b], create(PlacementSchema, { node: "ubu1" }), [], true);
+		expect(pinned.err).toBeUndefined();
+		expect(pinned.chosen?.host).toBe("ubu1");
+		expect(pinned.why).toBe("the node asked for");
+		expect(pinned.runnerUp).toBeUndefined();
+
+		// Unknown node fails with INVALID_ARGS and discourages --node in suggestion.
+		const missing = chooseCandidate([a, b], create(PlacementSchema, { node: "nowhere" }), [], true);
+		expect(missing.err).toBeDefined();
+		expect(missing.err?.code).toBe("INVALID_ARGS");
+		expect(missing.err?.message).toBe("no node is called nowhere");
+		expect(missing.err?.suggestion).toContain("leaving --node unset");
+
+		// Conflicting requirement on the pinned node is still enforced, and refusal suggests dropping --node.
+		const wrongArch = chooseCandidate(
+			[a, b],
+			create(PlacementSchema, { node: "ubu1", arch: "arm64" }),
+			[],
+			true,
+		);
+		expect(wrongArch.err).toBeDefined();
+		expect(wrongArch.err?.code).toBe("INVALID_ARGS");
+		expect(wrongArch.err?.message).toContain("ubu1 is amd64, not arm64 (--arch)");
+		expect(wrongArch.err?.suggestion).toContain("drop --node");
+
+		// upgradingFor scopes to the pinned node rather than returning unrelated upgrading hosts.
+		const upA = vmNode({ host: "ubu1", upgrading: 100 });
+		const upB = vmNode({ host: "asahimbp", upgrading: 100 });
+		expect(upgradingFor([upA, upB], create(PlacementSchema, { node: "ubu1" }), [], true)).toEqual([
+			"ubu1",
+		]);
 	});
 });
 
 describe("buildPlacementDecision", () => {
 	it("records the requested placement constraints, noSync, and throwaway", () => {
-		const node = vmNode();
-		const req = create(PlacementSchema, { arch: "arm64", memoryLowBytes: 4n << 30n });
-		const d = buildPlacementDecision([node], req, [], node, "the least costly node", undefined, {
-			noSync: true,
-			throwaway: true,
-		});
+		const node = benchNode("big", "arm64", "");
+		const other = benchNode("other", "amd64", "");
+		const req = create(PlacementSchema, { node: "big", arch: "arm64", memoryLowBytes: 4n << 30n });
+		const d = buildPlacementDecision(
+			[node, other],
+			req,
+			[],
+			node,
+			"the node asked for",
+			undefined,
+			{
+				noSync: true,
+				throwaway: true,
+			},
+		);
+		expect(d.request?.node).toBe("big");
 		expect(d.request?.arch).toBe("arm64");
 		expect(d.request?.memoryLowBytes).toBe(4n << 30n);
 		expect(d.noSync).toBe(true);
 		expect(d.throwaway).toBe(true);
 		expect(d.hostname).toBe("big");
+		expect(d.candidates.find((c) => c.hostname === "other")?.unfit).toBe(
+			"the run asked for big (--node)",
+		);
+		expect(
+			d.candidates.find((c) => c.hostname === "big")?.parts.some((p) => p.name === "arch-capacity"),
+		).toBe(false);
 	});
 });
 
@@ -150,6 +196,13 @@ describe("late-binding capacity and 2-host racing", () => {
 		expect(res.allBusy).toBe(true);
 		expect(res.chosen).toBeUndefined();
 		expect(res.busyHosts).toEqual(["a", "b"]);
+
+		// Pinned to one host chooses it immediately so worker queues it.
+		const pinned = chooseCandidate([a, b], create(PlacementSchema, { node: "a" }), [], true, {
+			waitForCapacity: true,
+		});
+		expect(pinned.allBusy).toBeUndefined();
+		expect(pinned.chosen?.host).toBe("a");
 
 		// When only one host fits, choose it immediately so worker queues it.
 		const single = chooseCandidate([a], undefined, [], true, {

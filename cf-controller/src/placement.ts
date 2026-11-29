@@ -45,7 +45,7 @@ export interface ArchPreference {
  * architecture capacity (e.g. defaulting to arm64 over a single amd64 host).
  */
 export function preferredArchFor(fit: Candidate[], p?: Placement): ArchPreference | undefined {
-	if (p?.arch) return undefined;
+	if (p?.arch || p?.node) return undefined;
 	const archCpus = new Map<string, number>();
 	for (const c of fit) {
 		if (!c.tunnelConnected) continue;
@@ -430,6 +430,9 @@ export function upgradingFor(
 	syncs: boolean,
 ): string[] {
 	let scope = cs;
+	if (p?.node) {
+		scope = cs.filter((c) => c.host === p.node);
+	}
 	const held = scope.filter((c) => c.mine !== "");
 	if (!syncs && held.length > 0) {
 		const away = held.filter(
@@ -450,8 +453,9 @@ function refusal(
 	let code: HotbedError["code"] = ErrorCode.InvalidArgs;
 	let retryable = false;
 	let message = `no node can take the run: ${why.join("; ")}`;
-	let suggestion =
-		"hotbed nodes lists the nodes, their architectures and whether they are online; loosen --arch or resource requirements";
+	let suggestion = p?.node
+		? "hotbed nodes lists the nodes, their architectures and whether they are online; drop --node to let the controller pick, or loosen --arch or resource requirements"
+		: "hotbed nodes lists the nodes, their architectures and whether they are online; loosen --arch or resource requirements";
 	if (scope.length === 0) {
 		message = "the cluster has no nodes";
 	} else if (stuck) {
@@ -537,19 +541,19 @@ export function chooseCandidate(
 	syncs: boolean,
 	opts?: { waitForCapacity?: boolean },
 ): ChooseResult {
-	if (p?.node) {
-		return {
-			why: "",
-			err: hotbedError(
-				ErrorCode.InvalidArgs,
-				`placement by --node (${p.node}) is no longer supported; specify requirements instead (--arch, --runtime, --bench, --mem-low, --vm-cpus, --vm-mem)`,
-			).withSuggestion(
-				"drop --node, pass requirements such as --arch amd64|arm64, and run `hotbed upgrade`",
-			),
-		};
-	}
 	const waitForCapacity = Boolean(opts?.waitForCapacity);
-	const scope = cs;
+	let scope = cs;
+	if (p?.node) {
+		scope = cs.filter((c) => c.host === p.node);
+		if (scope.length === 0) {
+			return {
+				why: "",
+				err: hotbedError(ErrorCode.InvalidArgs, `no node is called ${p.node}`).withSuggestion(
+					"hotbed nodes lists the nodes; prefer leaving --node unset so the controller picks",
+				),
+			};
+		}
+	}
 	const fits = (c: Candidate) => candidateUnfit(c, p, hosts) === "";
 	const allFit = scope.filter(fits);
 	const archPref = preferredArchFor(allFit, p);
@@ -561,7 +565,7 @@ export function chooseCandidate(
 				fit,
 				p,
 				"the run syncs no checkout, so it stays in the session's workspace",
-				fit.length <= 1,
+				Boolean(p?.node) || fit.length <= 1,
 				waitForCapacity,
 				archPref,
 			);
@@ -579,8 +583,8 @@ export function chooseCandidate(
 	return pickFromFit(
 		allFit,
 		p,
-		"the least costly node",
-		allFit.length <= 1,
+		p?.node ? "the node asked for" : "the least costly node",
+		Boolean(p?.node) || allFit.length <= 1,
 		waitForCapacity,
 		archPref,
 	);
@@ -596,7 +600,7 @@ export function buildPlacementDecision(
 	opts?: { noSync?: boolean; throwaway?: boolean },
 ): PlacementDecision {
 	const archPref = preferredArchFor(
-		cs.filter((c) => candidateUnfit(c, p, hosts) === ""),
+		cs.filter((c) => (!p?.node || c.host === p.node) && candidateUnfit(c, p, hosts) === ""),
 		p,
 	);
 	const d = create(PlacementDecisionSchema, {
@@ -609,7 +613,10 @@ export function buildPlacementDecision(
 		throwaway: Boolean(opts?.throwaway),
 	});
 	for (const c of cs) {
-		const unfit = candidateUnfit(c, p, hosts);
+		const unfit =
+			p?.node && c.host !== p.node
+				? `the run asked for ${p.node} (--node)`
+				: candidateUnfit(c, p, hosts);
 		const pc = create(PlacementCandidateSchema, {
 			nodeId: c.view.node.id,
 			hostname: c.host,

@@ -119,8 +119,13 @@ func TestRunsArePlacedByLoad(t *testing.T) {
 	if node, _ := c.ranOn(S, "moved\n", "--arch", "amd64", "--", "cat", "src/lib.txt"); node != "mini" {
 		t.Errorf("--arch amd64 ran on %s, want mini", node)
 	}
-	if code, _, stderr := c.hotbed("run", "-s", S, "-r", "app", "--node", "mini", "--", "true"); code == 0 || !strings.Contains(stderr, "unknown flag --node") {
-		t.Errorf("--node should be rejected on run: code=%d stderr=%q", code, stderr)
+	if node, stderr := c.ranOn(S, "moved\n", "--node", "mini", "--", "cat", "src/lib.txt"); node != "mini" {
+		t.Errorf("--node mini ran on %s, want mini", node)
+	} else if !strings.Contains(stderr, "discouraged") {
+		t.Errorf("--node mini stderr missing discouragement warning: %q", stderr)
+	}
+	if _, e := c.fails("run", "-s", S, "-r", "app", "--node", "nowhere", "--", "true"); e.Code != api.CodeInvalidArgs || e.Message != "no node is called nowhere" {
+		t.Errorf("--node nowhere: %+v", e)
 	}
 
 	// The checkout goes to every workspace the session has.
@@ -203,29 +208,43 @@ func TestCommandRecordsPlacementDecisionAndRequirements(t *testing.T) {
 	if node, _ := c.ranOn(S, "base\n", "--arch", "arm64", "--mem-low", "1G", "--fork", "--", "cat", "src/lib.txt"); node != "asahimbp" {
 		t.Fatalf("constrained run went to %s, want asahimbp", node)
 	}
+	// Explicitly pinned --node run: goes to asahimbp despite load, records --node and reason.
+	if node, stderr := c.ranOn(S, "base\n", "--node", "asahimbp", "--fork", "--", "cat", "src/lib.txt"); node != "asahimbp" {
+		t.Fatalf("pinned run went to %s, want asahimbp", node)
+	} else if !strings.Contains(stderr, "discouraged") {
+		t.Errorf("pinned run stderr missing discouragement warning: %q", stderr)
+	}
 
 	ps := &pb.ListCommandsResponse{}
 	c.ok(ps, "ps", "-s", S, "-e")
-	if len(ps.Commands) != 2 {
-		t.Fatalf("ps -e returned %d commands, want 2", len(ps.Commands))
+	if len(ps.Commands) != 3 {
+		t.Fatalf("ps -e returned %d commands, want 3", len(ps.Commands))
 	}
 	auto := ps.Commands[0].GetPlacement()
 	if auto == nil || auto.GetHostname() != "mini" || auto.GetReason() != "the least costly node" {
 		t.Fatalf("unconstrained command placement = %+v, want mini / least costly", auto)
 	}
-	if auto.GetRequest() == nil || auto.GetRequest().GetArch() != "" || auto.GetNoSync() || auto.GetThrowaway() {
+	if auto.GetRequest() == nil || auto.GetRequest().GetNode() != "" || auto.GetRequest().GetArch() != "" || auto.GetNoSync() || auto.GetThrowaway() {
 		t.Errorf("unconstrained command request = %+v, noSync=%v throwaway=%v", auto.GetRequest(), auto.GetNoSync(), auto.GetThrowaway())
 	}
 	if len(auto.GetCandidates()) != 2 {
 		t.Errorf("unconstrained candidates = %d, want 2", len(auto.GetCandidates()))
 	}
 
-	pinned := ps.Commands[1].GetPlacement()
-	if pinned == nil || pinned.GetHostname() != "asahimbp" || pinned.GetReason() != "the least costly node" {
-		t.Fatalf("constrained command placement = %+v, want asahimbp / least costly", pinned)
+	constrained := ps.Commands[1].GetPlacement()
+	if constrained == nil || constrained.GetHostname() != "asahimbp" || constrained.GetReason() != "the least costly node" {
+		t.Fatalf("constrained command placement = %+v, want asahimbp / least costly", constrained)
 	}
-	if pinned.GetRequest().GetArch() != "arm64" || pinned.GetRequest().GetMemoryLowBytes() != 1<<30 || !pinned.GetThrowaway() || pinned.GetNoSync() {
-		t.Errorf("constrained command request = %+v, noSync=%v throwaway=%v", pinned.GetRequest(), pinned.GetNoSync(), pinned.GetThrowaway())
+	if constrained.GetRequest().GetArch() != "arm64" || constrained.GetRequest().GetMemoryLowBytes() != 1<<30 || !constrained.GetThrowaway() || constrained.GetNoSync() {
+		t.Errorf("constrained command request = %+v, noSync=%v throwaway=%v", constrained.GetRequest(), constrained.GetNoSync(), constrained.GetThrowaway())
+	}
+
+	pinned := ps.Commands[2].GetPlacement()
+	if pinned == nil || pinned.GetHostname() != "asahimbp" || pinned.GetReason() != "the node asked for" {
+		t.Fatalf("pinned command placement = %+v, want asahimbp / the node asked for", pinned)
+	}
+	if pinned.GetRequest().GetNode() != "asahimbp" || !pinned.GetThrowaway() || pinned.GetNoSync() {
+		t.Errorf("pinned command request = %+v, noSync=%v throwaway=%v", pinned.GetRequest(), pinned.GetNoSync(), pinned.GetThrowaway())
 	}
 
 	// Plain-text `hotbed placements` shows requested requirements on each line.
@@ -233,34 +252,56 @@ func TestCommandRecordsPlacementDecisionAndRequirements(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("placements: exit %d, stderr %q", code, errOut)
 	}
-	if !strings.Contains(out, "[any node]") || !strings.Contains(out, "[--arch arm64 --mem-low 1.0 GiB --fork]") {
+	if !strings.Contains(out, "[any node]") || !strings.Contains(out, "[--arch arm64 --mem-low 1.0 GiB --fork]") || !strings.Contains(out, "[--node asahimbp --fork]") {
 		t.Errorf("placements output missing request summary:\n%s", out)
 	}
 }
 
-func TestRunHelpDoesNotMentionRemovedNodeFlag(t *testing.T) {
+func TestRunHelpDiscouragesNodeFlag(t *testing.T) {
 	t.Parallel()
 	c := newCluster(t)
-	code, _, stderr := c.hotbed("--help")
+	code, out, stderr := c.hotbed("--help")
 	if code != 0 {
 		t.Fatalf("--help: exit %d, stderr %q", code, stderr)
 	}
-	for _, line := range strings.Split(stderr, "\n") {
-		if strings.Contains(line, "run [flags]") {
-			if strings.Contains(line, "--node") {
-				t.Errorf("top-level help for run still mentions removed --node flag: %q", line)
+	help := out + stderr
+	lines := strings.Split(help, "\n")
+	foundRun := false
+	for i, line := range lines {
+		if strings.TrimSpace(line) == "run [<args> ...] [flags]" {
+			foundRun = true
+			var block strings.Builder
+			for j := i + 1; j < len(lines) && strings.TrimSpace(lines[j]) != ""; j++ {
+				block.WriteString(lines[j])
+				block.WriteByte('\n')
 			}
-			if !strings.Contains(line, "--arch") || !strings.Contains(line, "--runtime") {
-				t.Errorf("top-level help for run should mention --arch and --runtime: %q", line)
+			desc := block.String()
+			if strings.Contains(desc, "--node") {
+				t.Errorf("top-level help for run should not advertise discouraged --node flag: %q", desc)
+			}
+			if !strings.Contains(desc, "--arch") || !strings.Contains(desc, "--runtime") {
+				t.Errorf("top-level help for run should mention --arch and --runtime: %q", desc)
 			}
 		}
 	}
-	code, _, runHelp := c.hotbed("run", "--help")
-	if code != 0 {
-		t.Fatalf("run --help: exit %d, stderr %q", code, runHelp)
+	if !foundRun {
+		t.Errorf("top-level --help did not contain run summary:\n%s", help)
 	}
-	if strings.Contains(runHelp, "--node") {
-		t.Errorf("run --help mentions removed --node flag:\n%s", runHelp)
+	code, runOut, runErr := c.hotbed("run", "--help")
+	if code != 0 {
+		t.Fatalf("run --help: exit %d, stderr %q", code, runErr)
+	}
+	runHelp := runOut + runErr
+	if !strings.Contains(runHelp, "--node") || !strings.Contains(runHelp, "discouraged") {
+		t.Errorf("run --help should document --node as discouraged:\n%s", runHelp)
+	}
+	code, schedOut, schedErr := c.hotbed("schedule", "add", "--help")
+	if code != 0 {
+		t.Fatalf("schedule add --help: exit %d, stderr %q", code, schedErr)
+	}
+	schedHelp := schedOut + schedErr
+	if !strings.Contains(schedHelp, "--node") || !strings.Contains(schedHelp, "discouraged") {
+		t.Errorf("schedule add --help should document --node as discouraged:\n%s", schedHelp)
 	}
 }
 

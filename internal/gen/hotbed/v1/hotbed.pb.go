@@ -7976,11 +7976,10 @@ func (x *CreateWorkspaceRequest) GetCatchUpSteps() []*Step {
 // then one with a warm base of its project.
 type Placement struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Deprecated: clients may no longer pin a node by name; the controller
-	// rejects any non-empty value with INVALID_ARGS so older CLIs fail loud
-	// instead of silently dropping --node.
-	//
-	// Deprecated: Marked as deprecated in hotbed/v1/hotbed.proto.
+	// Pin to one node by host name. Discouraged: leave unset so the controller
+	// can spread work across the cluster and avoid overloaded or offline nodes;
+	// prefer requirements (--arch, --runtime, --bench, --mem-low, --vm-cpus,
+	// --vm-mem) unless you genuinely need a specific host.
 	Node string `protobuf:"bytes,1,opt,name=node,proto3" json:"node,omitempty"`
 	// Only nodes of this architecture, as Resources.arch says it: amd64 or arm64.
 	Arch string `protobuf:"bytes,2,opt,name=arch,proto3" json:"arch,omitempty"`
@@ -8033,7 +8032,6 @@ func (*Placement) Descriptor() ([]byte, []int) {
 	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{60}
 }
 
-// Deprecated: Marked as deprecated in hotbed/v1/hotbed.proto.
 func (x *Placement) GetNode() string {
 	if x != nil {
 		return x.Node
@@ -19628,10 +19626,9 @@ type ScheduledCommand struct {
 	// The repo its runs work in (default: HOTBED_REPO, or the one this git
 	// checkout is of).
 	Repo string `protobuf:"bytes,3,opt,name=repo,proto3" json:"repo,omitempty"`
-	// Deprecated: schedules may no longer pin a node by name; PutSchedule
-	// rejects any non-empty value with INVALID_ARGS.
-	//
-	// Deprecated: Marked as deprecated in hotbed/v1/hotbed.proto.
+	// Pin every run to this node by host name (discouraged: prefer --arch,
+	// --bench, --mem-low, --vm-cpus, or --vm-mem so the controller can place
+	// runs across nodes and ride out outages).
 	Node string `protobuf:"bytes,4,opt,name=node,proto3" json:"node,omitempty"`
 	// Puts every run on nodes of this architecture (amd64, arm64); otherwise
 	// the controller places each like any run (Placement).
@@ -19650,8 +19647,8 @@ type ScheduledCommand struct {
 	// The project its runs' sessions work on: the one named when it was
 	// added (default: HOTBED_PROJECT), or else the one that holds its repo.
 	Project string `protobuf:"bytes,11,opt,name=project,proto3" json:"project,omitempty"`
-	// Reminder for the agent when PutSchedule created a project or added a
-	// repo to one; only set by PutSchedule.
+	// Reminder for the agent (e.g. when PutSchedule created a project, added a
+	// repo to one, or pinned --node); only set by PutSchedule.
 	Reminder      *string `protobuf:"bytes,13,opt,name=reminder,proto3,oneof" json:"reminder,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -19708,7 +19705,6 @@ func (x *ScheduledCommand) GetRepo() string {
 	return ""
 }
 
-// Deprecated: Marked as deprecated in hotbed/v1/hotbed.proto.
 func (x *ScheduledCommand) GetNode() string {
 	if x != nil {
 		return x.Node
@@ -41538,9 +41534,9 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x10base_commit_time\x18\x16 \x01(\x03R\x0ebaseCommitTime\x12\x16\n" +
 	"\x06resume\x18\x17 \x01(\bR\x06resume\x125\n" +
 	"\x0ecatch_up_steps\x18\x18 \x03(\v2\x0f.hotbed.v1.StepR\fcatchUpStepsJ\x04\b\x03\x10\x04J\x04\b\x04\x10\x05J\x04\b\t\x10\n" +
-	"J\x04\b\r\x10\x0eR\x06branchR\x04nodeR\vrepo_config\"\x86\x02\n" +
-	"\tPlacement\x12\x16\n" +
-	"\x04node\x18\x01 \x01(\tB\x02\x18\x01R\x04node\x12\x12\n" +
+	"J\x04\b\r\x10\x0eR\x06branchR\x04nodeR\vrepo_config\"\x82\x02\n" +
+	"\tPlacement\x12\x12\n" +
+	"\x04node\x18\x01 \x01(\tR\x04node\x12\x12\n" +
 	"\x04arch\x18\x02 \x01(\tR\x04arch\x12\x14\n" +
 	"\x05bench\x18\x03 \x01(\bR\x05bench\x12(\n" +
 	"\x10memory_low_bytes\x18\x04 \x01(\x03R\x0ememoryLowBytes\x12\x18\n" +
@@ -42679,12 +42675,12 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x15GetDaemonLogsResponse\x123\n" +
 	"\aentries\x18\x01 \x03(\v2\x19.hotbed.v1.DaemonLogEntryR\aentries\x124\n" +
 	"\asources\x18\x02 \x03(\v2\x1a.hotbed.v1.DaemonLogSourceR\asources\x12\x1c\n" +
-	"\ttruncated\x18\x03 \x01(\bR\ttruncated\"\xfc\x03\n" +
+	"\ttruncated\x18\x03 \x01(\bR\ttruncated\"\xf8\x03\n" +
 	"\x10ScheduledCommand\x12\x1a\n" +
 	"\x04name\x18\x01 \x01(\tB\x06\x82\xb5\x18\x02\x18\x01R\x04name\x12\x12\n" +
 	"\x04cron\x18\x02 \x01(\tR\x04cron\x12:\n" +
-	"\x04repo\x18\x03 \x01(\tB&\x82\xb5\x18\"\x12\x01r*\x0fenv:HOTBED_REPO2\fCheckoutRepoR\x04repo\x12\x16\n" +
-	"\x04node\x18\x04 \x01(\tB\x02\x18\x01R\x04node\x12\x12\n" +
+	"\x04repo\x18\x03 \x01(\tB&\x82\xb5\x18\"\x12\x01r*\x0fenv:HOTBED_REPO2\fCheckoutRepoR\x04repo\x12\x12\n" +
+	"\x04node\x18\x04 \x01(\tR\x04node\x12\x12\n" +
 	"\x04arch\x18\f \x01(\tR\x04arch\x12>\n" +
 	"\acommand\x18\x05 \x01(\v2\x1c.hotbed.v1.RunCommandRequestB\x06\x82\xb5\x18\x02@\x01R\acommand\x12\x16\n" +
 	"\x06paused\x18\x06 \x01(\bR\x06paused\x12\x1d\n" +
@@ -45191,11 +45187,11 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"{{end}}{{range .sources}}{{if not .reachable}}# {{.source}} ({{.role}}): unreachable{{if .error}}: {{.error}}{{end}}\n" +
 	"{{end}}{{end}}\x90\x02\x02\x12T\n" +
 	"\rUpgradeSystem\x12%.hotbed.v1.WorkerUpgradeSystemRequest\x1a\x1c.hotbed.v1.NodeSystemUpgrade\x12^\n" +
-	"\x11RelayCloudRequest\x12#.hotbed.v1.RelayCloudRequestRequest\x1a$.hotbed.v1.RelayCloudRequestResponse2\xf5\x0f\n" +
-	"\x0fScheduleService\x12\x8c\b\n" +
-	"\vPutSchedule\x12\x1d.hotbed.v1.PutScheduleRequest\x1a\x1b.hotbed.v1.ScheduledCommand\"\xc0\a\x82\xb5\x18\xbb\a\n" +
+	"\x11RelayCloudRequest\x12#.hotbed.v1.RelayCloudRequestRequest\x1a$.hotbed.v1.RelayCloudRequestResponse2\xe6\x0f\n" +
+	"\x0fScheduleService\x12\xfd\a\n" +
+	"\vPutSchedule\x12\x1d.hotbed.v1.PutScheduleRequest\x1a\x1b.hotbed.v1.ScheduledCommand\"\xb1\a\x82\xb5\x18\xac\a\n" +
 	"\fschedule addb\xa6\x01{{.name}}  {{.cron}}  {{.repo}}{{if .project}}  project={{.project}}{{end}}{{if .paused}}  paused{{else}}  next={{time .nextAt}}{{end}}{{with .reminder}}\n" +
-	"{{.}}{{end}}j\x13schedule.created_atj\x13schedule.updated_atj\x10schedule.next_atj\rschedule.nodej\rschedule.runsj\x11schedule.reminderj\x1dschedule.command.workspace_idj\x19schedule.command.attachedj\x15schedule.command.portj\x13schedule.command.idj\x15schedule.command.repoj\x14schedule.command.ttyj\x19schedule.command.estimatej\x1aschedule.command.placementr\xcb\x02\n" +
+	"{{.}}{{end}}j\x13schedule.created_atj\x13schedule.updated_atj\x10schedule.next_atj\rschedule.runsj\x11schedule.reminderj\x1dschedule.command.workspace_idj\x19schedule.command.attachedj\x15schedule.command.portj\x13schedule.command.idj\x15schedule.command.repoj\x14schedule.command.ttyj\x19schedule.command.estimatej\x1aschedule.command.placementr\xcb\x02\n" +
 	"\rschedule.cron\x1a\xb7\x02When it runs: five-field cron (minute hour day-of-month month day-of-week) in the controller's time zone, such as '0 2 * * *'; CRON_TZ=ZONE in front for another zone. A slot that passes while the controller is down is missed, not run late, and a slot that comes while the previous run is in progress is skipped. \x01rZ\n" +
 	"\x15schedule.command.args\x1aAThe command, after --; it runs at /work/REPO, as with hotbed run.r!\n" +
 	"\x0fschedule.paused\x1a\x0eAdd it paused.\x12\xb1\x02\n" +

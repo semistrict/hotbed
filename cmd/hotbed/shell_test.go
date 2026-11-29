@@ -133,6 +133,15 @@ func TestShellPrefersExistingWorkspaceOverBusyPlacement(t *testing.T) {
 	if len(list.Workspaces) != 1 || list.Workspaces[0].Node != "asahimbp" {
 		t.Errorf("workspaces = %v, want only existing workspace on asahimbp", list.Workspaces)
 	}
+
+	// Explicit --node mini creates a workspace on mini and warns that --node is discouraged.
+	code, out, stderr = c.hotbed("shell", "-s", sess.Id, "--node", "mini", "--", "echo", "on-mini")
+	if code != 0 || strings.TrimSpace(out) != "on-mini" {
+		t.Fatalf("hotbed shell --node mini: code=%d out=%q stderr=%q", code, out, stderr)
+	}
+	if !strings.Contains(stderr, "on mini") || !strings.Contains(stderr, "discouraged") {
+		t.Errorf("shell --node mini stderr = %q, want on mini and discouragement warning", stderr)
+	}
 }
 
 func TestWaitReadyPrintsProgressHeaderAndStepsOnRun(t *testing.T) {

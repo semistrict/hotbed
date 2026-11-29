@@ -64,9 +64,12 @@ when it applies, and auto-binds the session so `-s` is not needed. Read a skill 
 - **The controller places every run.** Each `hotbed run` goes to the node it picks by load: it
   keeps a session where it already has a workspace of the repo unless that node is clearly busier
   than another, and otherwise prefers a node with a warm base. Leave the choice to it, so work
-  spreads over the cluster. Narrow it only when the run needs something: `--arch amd64|arm64` for
-  an architecture, `--runtime vm|cladefs` for a runtime, or `--bench`, `--mem-low`, `--vm-cpus`,
-  and `--vm-mem` for resource requirements. stderr says where it ran.
+  spreads over the cluster. Narrow it with requirements only when the run needs something:
+  `--arch amd64|arm64` for an architecture, `--runtime vm|cladefs` for a runtime, or `--bench`,
+  `--mem-low`, `--vm-cpus`, and `--vm-mem` for resource requirements. `--node HOST` exists as a
+  discouraged escape hatch for pinning a single machine (e.g. debugging a host-specific issue or
+  comparing measurements on the exact same hardware): avoid it otherwise, since it defeats load
+  balancing and fails if that node is offline or busy. stderr says where it ran.
 - **A workspace per node, of the whole project, made as needed (auto-captured bases).** A workspace
   holds every repo of the session's project, each checked out at `/work/REPO`, side by side. The
   first run of a session on a node forks the project's newest warm base immediately without waiting
@@ -95,8 +98,8 @@ when it applies, and auto-binds the session so `-s` is not needed. Read a skill 
 - **Without a checkout** (`-r REPO` elsewhere, or `--no-sync`) a run changes only what its
   workspace holds, so it stays in the session's workspace, as over ssh: `hotbed run -r ratel --
   git checkout -b fix`, `hotbed run -r ratel -- sed -i ...`, `git commit`, `git push`. If that
-  node is offline it fails retryably rather than start over; `--arch` naming another
-  architecture starts a fresh workspace there.
+  node is offline it fails retryably rather than start over; `--arch` (or `--node` when you
+  genuinely need one host) naming another node starts a fresh workspace there.
 
 ## Problems with hotbed itself: issues
 
@@ -241,7 +244,9 @@ workers keep running meanwhile, and what happened reaches `poll` once the contro
   swaps and is never parked. In a VM (the vm runtime), its VM boots on the measurement CPUs, a
   vCPU pinned to each (`--vm-cpus` asks fewer). If that isolation is lost mid-run it fails,
   saying so, whatever its status: rerun it. It goes only to nodes with `benchCpus`; compare only
-  numbers from the same node, so narrow it to that node's architecture (`--arch amd64` for ubu1).
+  numbers from the same node, so narrow it to that node's architecture (`--arch amd64`), or use
+  `--node HOST` (discouraged for general runs) only when multiple nodes share that architecture and
+  you need apples-to-apples numbers from one machine.
 - Toolchains and caches (`RUSTUP_HOME`, `CARGO_HOME`, `GOMODCACHE`, `GOCACHE`, `XDG_*`) live
   inside the workspace, so the base's downloads and builds are already there.
 

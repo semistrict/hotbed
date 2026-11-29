@@ -755,8 +755,17 @@ const (
 // placementFlags narrow where a run may go; the controller picks among
 // the nodes left.
 type placementFlags struct {
+	Node    string `help:"Pin to one node by host name (discouraged: prefer --arch, --runtime, --bench, --mem-low, --vm-cpus, or --vm-mem so the controller can balance load and avoid offline nodes)."`
 	Arch    string `enum:",amd64,arm64" default:"" help:"Run only on nodes of this architecture: amd64 or arm64."`
 	Runtime string `enum:",vm,cladefs" default:"" help:"Execution runtime: vm (Firecracker + cladefs) or cladefs (host FUSE + cladefs)."`
+}
+
+// warnPinned reminds callers on stderr that pinning a specific node by name is
+// discouraged when they explicitly pass --node.
+func (p placementFlags) warnPinned(stderr io.Writer) {
+	if p.Node != "" {
+		fmt.Fprintf(stderr, "hotbed: warning: pinning --node %s is discouraged; prefer requirements (--arch, --runtime, --bench, --mem-low, --vm-cpus, --vm-mem) so the controller can balance load\n", p.Node)
+	}
 }
 
 // placement is where a run of req may go, and what it needs there.
@@ -766,7 +775,7 @@ func (p placementFlags) placement(req *pb.RunCommandRequest) *pb.Placement {
 		runtime = "vm" // only a VM is sized
 	}
 	return &pb.Placement{
-		Arch: p.Arch, Bench: req.Bench, MemoryLowBytes: req.GetLimits().GetMemoryLowBytes(), Runtime: runtime,
+		Node: p.Node, Arch: p.Arch, Bench: req.Bench, MemoryLowBytes: req.GetLimits().GetMemoryLowBytes(), Runtime: runtime,
 		VmCpus: req.VmCpus, VmMemoryBytes: req.VmMemoryBytes,
 	}
 }
@@ -988,6 +997,7 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 	if err != nil {
 		return 0, false, err
 	}
+	c.warnPinned(d.stderr)
 	req.Placement = ws.Placement
 	if req.Placement == nil {
 		req.Placement = &pb.PlacementDecision{

@@ -42,7 +42,7 @@ func (c *shellCmd) Exec(context.Context, deps) (any, error) { return nil, errors
 
 // Raw connects to an existing workspace of the session (preferring a ready
 // workspace over load-based migration to another node, creating one only if
-// the session has none matching --arch/--runtime), optionally syncs the current
+// the session has none matching --node/--arch/--runtime), optionally syncs the current
 // checkout when --sync is set, requests a one-time SSH ticket, and runs ssh.
 func (c *shellCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 	if _, err := exec.LookPath("ssh"); err != nil {
@@ -84,6 +84,7 @@ func (c *shellCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 	if err != nil {
 		return 0, false, err
 	}
+	c.warnPinned(d.stderr)
 	if ws, err = waitReady(ctx, w, ws, d.stderr); err != nil {
 		return 0, false, err
 	}
@@ -201,22 +202,22 @@ func (c *shellCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 }
 
 // workspaceForShell prefers an existing live workspace of session matching
-// --arch/--runtime (preferring ready workspaces over preparing ones, and the
+// --node/--arch/--runtime (preferring ready workspaces over preparing ones, and the
 // most recently active when several exist) so shelling into a session never
 // moves you to a different idle node just because the session's node is busy.
 // It falls back to workspaceFor only when no matching existing workspace exists.
 func (c *shellCmd) workspaceForShell(ctx context.Context, d deps, session, repo, dir string) (*pb.Workspace, workerClients, error) {
 	if c.Arch == "" && c.Runtime == "" {
-		if ws, w, ok, err := c.existingWorkspace(ctx, d, session); err != nil {
+		if ws, w, ok, err := c.existingWorkspace(ctx, d, session, c.Node); err != nil {
 			return nil, workerClients{}, err
 		} else if ok {
 			return ws, w, nil
 		}
 	}
-	return c.workspaceFor(ctx, d, &pb.CreateWorkspaceRequest{SessionId: session, Repo: repo, Placement: &pb.Placement{Arch: c.Arch, Runtime: c.Runtime}, SyncDir: dir})
+	return c.workspaceFor(ctx, d, &pb.CreateWorkspaceRequest{SessionId: session, Repo: repo, Placement: &pb.Placement{Node: c.Node, Arch: c.Arch, Runtime: c.Runtime}, SyncDir: dir})
 }
 
-func (c *shellCmd) existingWorkspace(ctx context.Context, d deps, session string) (*pb.Workspace, workerClients, bool, error) {
+func (c *shellCmd) existingWorkspace(ctx context.Context, d deps, session, node string) (*pb.Workspace, workerClients, bool, error) {
 	cl, err := c.clients(d.http)
 	if err != nil {
 		return nil, workerClients{}, false, err
@@ -228,6 +229,9 @@ func (c *shellCmd) existingWorkspace(ctx context.Context, d deps, session string
 	var matches []*pb.Workspace
 	for _, ws := range ownWorkspaces(list.Workspaces) {
 		if ws.State == pb.WorkspaceState_WORKSPACE_STATE_RELEASED || ws.State == pb.WorkspaceState_WORKSPACE_STATE_FAILED {
+			continue
+		}
+		if node != "" && ws.Node != node {
 			continue
 		}
 		matches = append(matches, ws)

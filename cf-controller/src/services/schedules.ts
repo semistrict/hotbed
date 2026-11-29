@@ -159,6 +159,7 @@ export function createScheduleService(
 					repo: sc.repo,
 					waitForCapacity: true,
 					placement: create(PlacementSchema, {
+						node: sc.node,
 						arch: sc.arch,
 						bench: sc.command?.bench ?? false,
 						memoryLowBytes: sc.command?.limits?.memoryLowBytes ?? 0n,
@@ -310,14 +311,6 @@ export function createScheduleService(
 				throw hotbedError(ErrorCode.InvalidArgs, "no scheduled command");
 			}
 			const sc = clone(ScheduledCommandSchema, req.schedule);
-			if (sc.node) {
-				throw hotbedError(
-					ErrorCode.InvalidArgs,
-					`placement by --node (${sc.node}) is no longer supported; specify requirements instead (--arch, --bench, --mem-low, --vm-cpus, --vm-mem)`,
-				).withSuggestion(
-					"drop --node, pass requirements such as --arch amd64|arm64, and run `hotbed upgrade`",
-				);
-			}
 			if (!SCHEDULE_NAME_RE.test(sc.name) || sc.name.length > MAX_SCHEDULE_NAME) {
 				throw hotbedError(
 					ErrorCode.InvalidArgs,
@@ -367,7 +360,14 @@ export function createScheduleService(
 				cancelStartingRuns(sc.name, true, `schedule ${sc.name} was paused while starting`);
 			}
 			const out = withRuns(sc, RUNS_LISTED);
-			if (changed) out.reminder = setupStepsReminder(project);
+			const reminders: string[] = [];
+			if (changed) reminders.push(setupStepsReminder(project));
+			if (sc.node) {
+				reminders.push(
+					`warning: pinning schedule ${sc.name} to --node ${sc.node} is discouraged (runs cannot fail over if ${sc.node} is offline or busy); prefer requirements (--arch, --bench, --mem-low, --vm-cpus, --vm-mem) unless you specifically need that host`,
+				);
+			}
+			if (reminders.length > 0) out.reminder = reminders.join("\n");
 			return out;
 		},
 

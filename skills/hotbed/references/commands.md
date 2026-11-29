@@ -427,6 +427,7 @@ Schedule a command, or replace the scheduled command of that name. Each run gets
 | `NAME` |  | Lowercase words joined by dashes, such as cladefs-nightly; each run's session is NAME-YYYYMMDD-HHMM. |
 | `--cron` |  | When it runs: five-field cron (minute hour day-of-month month day-of-week) in the controller's time zone, such as '0 2 * * *'; CRON_TZ=ZONE in front for another zone. A slot that passes while the controller is down is missed, not run late, and a slot that comes while the previous run is in progress is skipped. |
 | `-r`, `--repo` | `HOTBED_REPO` | The repo its runs work in (default: HOTBED_REPO, or the one this git checkout is of). |
+| `--node` |  | Pin every run to this node by host name (discouraged: prefer --arch, --bench, --mem-low, --vm-cpus, or --vm-mem so the controller can place runs across nodes and ride out outages). |
 | `--arch` |  | Puts every run on nodes of this architecture (amd64, arm64); otherwise the controller places each like any run (Placement). |
 | `ARGS` |  | The command, after --; it runs at /work/REPO, as with hotbed run. |
 | `--env` |  | KEY=VALUE for the command. Repeatable. |

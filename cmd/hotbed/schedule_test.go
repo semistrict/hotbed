@@ -276,6 +276,41 @@ func TestScheduledRunThatCannotStart(t *testing.T) {
 	}
 }
 
+// A schedule may explicitly pin --node (though discouraged): PutSchedule
+// returns a discouragement reminder, runs go to the pinned node despite load,
+// and an unknown node fails with NOT_STARTED.
+func TestScheduledRunPinnedToNodeIsAllowedButDiscouraged(t *testing.T) {
+	t.Parallel()
+	c := newFleet(t, 2) // asahimbp and mini
+	c.addRepo(upstream(t))
+	c.load(map[string]float64{"asahimbp": 0.9})
+
+	sc := &pb.ScheduledCommand{}
+	c.ok(sc, "schedule", "add", "on-asahi", "-r", "app", "--cron", nightly, "--node", "asahimbp", "--", "true")
+	if sc.Node != "asahimbp" {
+		t.Fatalf("schedule add --node asahimbp: node=%q, want asahimbp", sc.Node)
+	}
+	if !strings.Contains(sc.GetReminder(), "discouraged") {
+		t.Errorf("schedule add --node reminder = %q, want discouragement warning", sc.GetReminder())
+	}
+
+	run := &pb.ScheduledRun{}
+	c.ok(run, "schedule", "run", "on-asahi")
+	if run.NodeId != c.nodes[0].peer.NodeID {
+		t.Fatalf("pinned schedule ran on node %q, want asahimbp (%q)", run.NodeId, c.nodes[0].peer.NodeID)
+	}
+	c.eventually("pinned run succeeds", func() bool {
+		return c.schedule("on-asahi").Runs[0].Outcome == pb.RunOutcome_RUN_OUTCOME_SUCCEEDED
+	})
+
+	c.ok(nil, "schedule", "add", "missing-node", "-r", "app", "--cron", nightly, "--node", "nowhere", "--", "true")
+	badRun := &pb.ScheduledRun{}
+	c.ok(badRun, "schedule", "run", "missing-node")
+	if badRun.Outcome != pb.RunOutcome_RUN_OUTCOME_NOT_STARTED || badRun.Reason != "no node is called nowhere" || badRun.EndedAt == nil {
+		t.Fatalf("run on missing node = %v", badRun)
+	}
+}
+
 // A schedule's runs go only to nodes of its architecture.
 func TestScheduledRunKeepsToItsArchitecture(t *testing.T) {
 	t.Parallel()
