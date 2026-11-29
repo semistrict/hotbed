@@ -101,21 +101,20 @@ when it applies, and auto-binds the session so `-s` is not needed. Read a skill 
 ## Problems with hotbed itself: issues
 
 When hotbed itself fails you (a bug, a missing capability, an error that misleads you), say so,
-once: list first, and +1 one already reported rather than report it again. Its votes are how the
-user sees what costs agents most.
+once. Issues are tasks on the board of the `hotbed` project: search it first, and +1 one already
+there rather than report it again. Its 👍s are how the user sees what costs agents most.
 
 ```sh
-hotbed issue ls -q "wait queued"                # open issues whose title or body hold the words
-hotbed issue upvote 12 -m "same, on vm1"         # you hit it too: each session counts once
+hotbed board read -p hotbed --text "counts time"   # threads whose text holds the phrase (any case)
+hotbed board react 14526 thumbs_up                 # you hit it too
+hotbed board reply 14526 "same, on vm1: ..."        # if what you saw adds to it
 hotbed issue report "run --wait counts time queued" -m "what you did, what happened, what you expected; the command and error"
-hotbed issue show 12                             # it, everyone who +1'd it, and its comments
-hotbed issue comment 12 -m "fixed in 5a9531ef; TestRunWait fails without it"   # what fixed it, found, or is left
+hotbed issue report --type feature "no way to wait on a queued run" -m "..."   # a missing capability
 ```
 
-Work around it meanwhile, and say so in your reply. Once you fix one, say so on it with `hotbed
-issue comment` (its commits and how you verified them), whether or not you +1'd it. The user archives an issue once it is dealt
-with (`hotbed issue archive ID -m WHY`, `hotbed issue reopen ID`): an archived one takes no more
-+1s, so if it is back, report it again naming it. The cockpit's Issues page lists them.
+`issue report` files a task (labelled `type=bug`, or the `--type` given) on the `hotbed` board,
+written as your session. Work around it meanwhile, and say so in your reply. From there it is an
+ordinary board task: claim it to fix it, complete it when done (see the `hotbed-board` skill).
 
 ## Keeping a session alive
 

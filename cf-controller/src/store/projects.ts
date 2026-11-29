@@ -162,6 +162,10 @@ export class ProjectStore {
 		return p.steps.filter((s) => !had.has(`${s.name}\0${s.hash}`));
 	}
 
+	has(name: string): boolean {
+		return this.sql.exec("SELECT 1 FROM projects WHERE name = ?", name).toArray().length > 0;
+	}
+
 	get(name: string): Project {
 		const rows = this.sql
 			.exec("SELECT id, name, created_at, setup FROM projects WHERE name = ?", name)

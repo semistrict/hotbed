@@ -40,7 +40,7 @@ import { MEMORY_FEEDBACK_REMINDER, MEMORY_FIX_REMINDER } from "../reminders.ts";
 import { ErrorCode, hotbedError } from "../errors.ts";
 import { canonicalRemote } from "../gitops.ts";
 import { firstLine } from "../encoding.ts";
-import { LABEL_VALUE_MAX, MESSAGE_TEXT_MAX } from "../board/store.ts";
+import { fitBoardText, LABEL_VALUE_MAX } from "../board/store.ts";
 import { resolveBoardIdentity, type BoardServiceBundle } from "./board.ts";
 
 const MAX_TITLE = 60;
@@ -397,12 +397,6 @@ function actorDescription(st?: Stamp): string {
 	return parts.join(" ") || "agent";
 }
 
-function sanitizeBoardText(raw: string): string {
-	const cleaned = raw.replaceAll("\u0000", "").toWellFormed();
-	if (cleaned.length <= MESSAGE_TEXT_MAX) return cleaned;
-	return `${cleaned.slice(0, MESSAGE_TEXT_MAX - 1).toWellFormed()}…`;
-}
-
 function formatDeferredFindingTaskText(r: Review, f: Finding): string {
 	const sections: string[] = [`# ${f.title}`, f.summary.trim()];
 	if (f.failureScenario.trim()) {
@@ -431,7 +425,7 @@ function formatDeferredFindingTaskText(r: Review, f: Finding): string {
 		metaParts.push(`Deferred by ${actorDescription(f.decided)}.`);
 	}
 	sections.push(`---\n${metaParts.join(" ")}`);
-	return sanitizeBoardText(sections.join("\n\n"));
+	return fitBoardText(sections.join("\n\n"));
 }
 
 function deferredFindingLabels(r: Review, f: Finding): Record<string, string> {

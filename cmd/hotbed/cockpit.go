@@ -12,7 +12,7 @@ import (
 )
 
 // cockpit is the controller's UI, which has a page for each session,
-// workspace, command, node, memory, question and issue. Every such object a
+// workspace, command, node, memory, question and board message. Every such object a
 // command prints carries its page's URL (cockpit_url), made here from the
 // address the CLI calls the controller at: the controller does not know the
 // name it is reached by.
@@ -61,7 +61,6 @@ var pages = map[protoreflect.FullName]struct{ kind, key protoreflect.Name }{
 	fullName(&pb.Skill{}):            {"skills", "id"},
 	fullName(&pb.Question{}):         {"questions", "id"},
 	fullName(&pb.Review{}):           {"reviews", "id"},
-	fullName(&pb.Issue{}):            {"issues", "id"},
 	fullName(&pb.BoardMessage{}):     {"board", "id"},
 }
 

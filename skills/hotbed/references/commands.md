@@ -1035,11 +1035,11 @@ Proxy a GitHub REST or GraphQL API request through the controller using its stor
 
 ## `issue`
 
-IssueService keeps the problems agents and people hit with hotbed itself: a bug, a missing capability, an error that misleads.
+IssueService reports problems agents and people hit with hotbed itself (a bug, a missing capability, an error that misleads) as tasks on the board of the project named hotbed (ISSUE_PROJECT in cf-controller's services/issues.ts).
 
 ### `hotbed issue report TITLE`
 
-Report a problem with hotbed itself: what you did, what happened, what you expected, and the command or error. List first (hotbed issue ls -q WORD): one already reported is +1'd (hotbed issue upvote), not reported again.
+Report a problem with hotbed itself: what you did, what happened, what you expected, and the command or error. It becomes a task on the hotbed project's board. Search the board first (hotbed board read -p hotbed --text WORD): one already there is +1'd (hotbed board react ID thumbs_up), not reported again.
 
 *MCP tool: `issue_report` · uses `-s/--session`*
 
@@ -1047,71 +1047,7 @@ Report a problem with hotbed itself: what you did, what happened, what you expec
 | --- | --- | --- |
 | `TITLE` |  | One line: what is wrong. |
 | `-m`, `--body` |  | What you did, what happened, what you expected; the command and error. |
-
-### `hotbed issue ls`
-
-List the issues reported, most +1'd first: open ones, or archived ones, or all; -q narrows them to those whose title or body holds the words.
-
-*MCP tool: `issue_ls`*
-
-| Argument / Flag | Env | Help |
-| --- | --- | --- |
-| `--archived` |  | Archived issues instead of open ones. |
-| `--all` |  | Open and archived issues alike. |
-| `-q`, `--query` |  | Only issues whose title or body holds each of these words (any case). |
-
-### `hotbed issue show ID`
-
-Show an issue: what was reported, by whom, and everyone who +1'd it.
-
-*MCP tool: `issue_show`*
-
-| Argument / Flag | Env | Help |
-| --- | --- | --- |
-| `ID` |  |  |
-
-### `hotbed issue upvote ID`
-
-+1 an issue you hit too, saying what you saw if it adds anything. Each session +1s an issue once; its reporter's report counts as one.
-
-*MCP tool: `issue_upvote` · uses `-s/--session`*
-
-| Argument / Flag | Env | Help |
-| --- | --- | --- |
-| `ID` |  |  |
-| `-m`, `--comment` |  | What you saw, if it adds to the report. |
-
-### `hotbed issue comment ID`
-
-Comment on an issue, open or archived, as often as there is something to say: what fixed it (its commits, and how it was verified), what was found, or what is left. Unlike +1, it counts nobody.
-
-*MCP tool: `issue_comment` · uses `-s/--session`*
-
-| Argument / Flag | Env | Help |
-| --- | --- | --- |
-| `ID` |  |  |
-| `-m`, `--text` |  | What to say: what fixed it and how that was verified, what was found, or what is left. |
-
-### `hotbed issue archive ID`
-
-Archive an issue dealt with (fixed, or not to be): the user does this in the cockpit; an agent only when the user asks.
-
-*MCP tool: `issue_archive` · uses `-s/--session`*
-
-| Argument / Flag | Env | Help |
-| --- | --- | --- |
-| `ID` |  |  |
-| `-m`, `--reason` |  | Why: fixed (say where), or not to be fixed (say why). |
-
-### `hotbed issue reopen ID`
-
-Reopen an archived issue: it is back.
-
-*MCP tool: `issue_reopen` · uses `-s/--session`*
-
-| Argument / Flag | Env | Help |
-| --- | --- | --- |
-| `ID` |  |  |
+| `--type` |  | Its kind, the task's type label: bug (when empty), or feature for a missing capability. |
 
 ## `memory`
 

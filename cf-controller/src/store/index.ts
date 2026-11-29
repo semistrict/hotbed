@@ -12,7 +12,6 @@ import { DaemonLogStore } from "./daemon-logs.ts";
 import { FleetStore } from "./fleet.ts";
 import { FreshenStore } from "./freshens.ts";
 import { GitCredentialStore } from "./git-credentials.ts";
-import { IssueStore } from "./issues.ts";
 import { SqlKernel } from "./kernel.ts";
 import { MemoryStore } from "./memories.ts";
 import { MetaStore } from "./meta.ts";
@@ -42,7 +41,6 @@ export class ControllerStore {
 	readonly daemonLogs: DaemonLogStore;
 	readonly workerConfigs: WorkerConfigStore;
 	readonly gitCredentials: GitCredentialStore;
-	readonly issues: IssueStore;
 	readonly cloud: CloudStore;
 	readonly cladefs: CladefsStore;
 	readonly projects: ProjectStore;
@@ -66,7 +64,6 @@ export class ControllerStore {
 		this.daemonLogs = new DaemonLogStore(sql);
 		this.workerConfigs = new WorkerConfigStore(sql);
 		this.gitCredentials = new GitCredentialStore(sql);
-		this.issues = new IssueStore(sql);
 		this.cloud = new CloudStore(sql);
 		this.cladefs = new CladefsStore(sql, this.meta);
 		this.projects = new ProjectStore(sql);

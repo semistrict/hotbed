@@ -1,5 +1,6 @@
 // The reminders the controller appends to its answers to agents.
 import type { Project } from "./gen/hotbed/v1/hotbed_pb.ts";
+import { ISSUE_PROJECT } from "./services/issues.ts";
 
 export function setupStepsReminder(p?: Project | null): string {
 	const standard =
@@ -34,10 +35,15 @@ export function memorySavingReminder(): string {
 	return `Lessons: ${LESSON_HOMES} Archive obsolete memories with \`hotbed memory archive ID --reason "..."\`.`;
 }
 
-/** How an agent reports a problem with hotbed itself, once, and counts its own hitting of one already reported. */
-export const ISSUE_REMINDER =
-	"Hotbed itself failing you (a bug, a missing capability, a misleading error)? `hotbed issue ls -q WORD`: +1 one already reported (`hotbed issue upvote ID -m WHAT`), else `hotbed issue report TITLE -m DETAILS`.";
+/**
+ * How an agent reports a problem with hotbed itself, once, and counts its
+ * own hitting of one already reported: all on ISSUE_PROJECT's board.
+ */
+export function issueReminder(): string {
+	const p = ISSUE_PROJECT;
+	return `Hotbed itself failing you (a bug, a missing capability, a misleading error)? Search its board first: \`hotbed board read -p ${p} --text WORD\`. Hit one already there: +1 it (\`hotbed board react ID thumbs_up\`) and reply what you saw if it adds anything (\`hotbed board reply ID "..."\`). Else \`hotbed issue report TITLE -m DETAILS\` (a task on the ${p} board).`;
+}
 
 export function sessionStartReminder(p?: Project | null): string {
-	return `${setupStepsReminder(p)}\n${memorySavingReminder()}\n${ISSUE_REMINDER}`;
+	return `${setupStepsReminder(p)}\n${memorySavingReminder()}\n${issueReminder()}`;
 }

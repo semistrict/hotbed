@@ -78,8 +78,6 @@ describe("viewer role enforcement", () => {
 			"/hotbed.v1.BoardService/ListBoardTasks",
 			"/hotbed.v1.BoardService/ListBoardSchemas",
 			"/hotbed.v1.BoardService/ListBoardActors",
-			"/hotbed.v1.IssueService/ListIssues",
-			"/hotbed.v1.IssueService/GetIssue",
 		]) {
 			expect(VIEWER_ALLOWED_PROCEDURES.has(proc)).toBe(true);
 			const res = await doFetch(doName, proc, {
@@ -110,7 +108,6 @@ describe("viewer role enforcement", () => {
 			"/hotbed.v1.BoardService/CreateBoardTask",
 			"/hotbed.v1.BoardService/ImportBoard",
 			"/hotbed.v1.IssueService/ReportIssue",
-			"/hotbed.v1.IssueService/ArchiveIssue",
 		]) {
 			expect(VIEWER_ALLOWED_PROCEDURES.has(proc)).toBe(false);
 			const res = await doFetch(doName, proc, {

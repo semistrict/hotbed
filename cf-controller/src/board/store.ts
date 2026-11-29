@@ -352,6 +352,17 @@ export function validateProfileName(profile: string): string {
 	return trimmed.toLowerCase();
 }
 
+/**
+ * Text written by hotbed itself (not a caller) made storable as a message:
+ * NULs and lone surrogates dropped, and cut to MESSAGE_TEXT_MAX with an
+ * ellipsis.
+ */
+export function fitBoardText(raw: string): string {
+	const cleaned = raw.replaceAll("\u0000", "").toWellFormed();
+	if (cleaned.length <= MESSAGE_TEXT_MAX) return cleaned;
+	return `${cleaned.slice(0, MESSAGE_TEXT_MAX - 1).toWellFormed()}…`;
+}
+
 function validateMessageText(text: string, hasAttachments: boolean): void {
 	if (!storable(text)) {
 		throw hotbedError(ErrorCode.InvalidArgs, "message text contains NUL or invalid UTF-16");

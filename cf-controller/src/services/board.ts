@@ -66,6 +66,58 @@ export interface BoardServiceBundle {
 	wakeProjects: (projects: string[]) => void;
 }
 
+/**
+ * Who a caller is on the board: the person who logged in as login, or one of
+ * their agents (profile), which is a session when it carries one. Each
+ * profile is an actor of its own under the person's principal.
+ */
+export function boardIdentity(opts: {
+	login: string;
+	isAdmin: boolean;
+	profile?: string;
+	session?: { id: string; model: string; t3codeThreadId: string };
+}): BoardIdentity {
+	const login = opts.login.trim() || "owner";
+	const handle = sanitizeHandlePart(login);
+	const principal = `user:${login}`;
+	const profile = opts.profile || opts.session?.id || "";
+	if (!profile) {
+		return {
+			isAdmin: opts.isAdmin,
+			author: create(BoardAuthorSchema, { actor: principal, principal }),
+			actor: create(BoardActorSchema, {
+				id: principal,
+				kind: BoardActorKind.PERSON,
+				handle,
+				name: handle,
+				verified: true,
+			}),
+		};
+	}
+	const actor = `${principal}+${profile}`;
+	const sessionId = opts.session?.id ?? "";
+	return {
+		isAdmin: opts.isAdmin,
+		author: create(BoardAuthorSchema, {
+			actor,
+			principal,
+			profile,
+			sessionId,
+			model: opts.session?.model ?? "",
+			t3codeThreadId: opts.session?.t3codeThreadId ?? "",
+		}),
+		actor: create(BoardActorSchema, {
+			id: actor,
+			kind: BoardActorKind.AGENT,
+			handle: `${handle}/${profile}`,
+			name: profile,
+			viaName: handle,
+			sessionId,
+			verified: true,
+		}),
+	};
+}
+
 export function resolveBoardIdentity(
 	ctrl: ControllerContext,
 	caller: CallerIdentity,
@@ -81,82 +133,23 @@ export function resolveBoardIdentity(
 		(caller.orgRole === "admin" || caller.orgRole === "owner" || !caller.userId);
 	const profile = validateProfileName(opts.asProfile ?? "");
 	const sessionId = (opts.sessionId ?? "").trim();
-
-	const baseLogin = (caller.login || caller.userId || caller.hostname || "owner").trim();
-	const baseHandle = sanitizeHandlePart(baseLogin);
-	const principalId = `user:${baseLogin}`;
-
-	if (sessionId) {
-		const sess = ctrl.store.sessions.live(sessionId, ctrl.now());
-		const effProfile = profile || sess.id;
-		const actorId = `${principalId}+${effProfile}`;
-		const handle = `${baseHandle}/${effProfile}`;
-		const model = (opts.model ?? "").trim() || sess.model || "";
-		const t3Thread = (opts.t3codeThreadId ?? "").trim() || sess.t3codeThreadId || "";
-		return {
-			sessionProject: sess.project,
-			identity: {
-				isAdmin,
-				author: create(BoardAuthorSchema, {
-					actor: actorId,
-					principal: principalId,
-					profile: effProfile,
-					sessionId: sess.id,
-					model,
-					t3codeThreadId: t3Thread,
-				}),
-				actor: create(BoardActorSchema, {
-					id: actorId,
-					kind: BoardActorKind.AGENT,
-					handle,
-					name: effProfile,
-					viaName: baseHandle,
-					sessionId: sess.id,
-					verified: true,
-				}),
-			},
-		};
+	const login = caller.login || caller.userId || caller.hostname || "";
+	if (!sessionId) {
+		return { sessionProject: "", identity: boardIdentity({ login, isAdmin, profile }) };
 	}
-
-	if (profile) {
-		const actorId = `${principalId}+${profile}`;
-		return {
-			sessionProject: "",
-			identity: {
-				isAdmin,
-				author: create(BoardAuthorSchema, {
-					actor: actorId,
-					principal: principalId,
-					profile,
-				}),
-				actor: create(BoardActorSchema, {
-					id: actorId,
-					kind: BoardActorKind.AGENT,
-					handle: `${baseHandle}/${profile}`,
-					name: profile,
-					viaName: baseHandle,
-					verified: true,
-				}),
-			},
-		};
-	}
-
+	const sess = ctrl.store.sessions.live(sessionId, ctrl.now());
 	return {
-		sessionProject: "",
-		identity: {
+		sessionProject: sess.project,
+		identity: boardIdentity({
+			login,
 			isAdmin,
-			author: create(BoardAuthorSchema, {
-				actor: principalId,
-				principal: principalId,
-			}),
-			actor: create(BoardActorSchema, {
-				id: principalId,
-				kind: BoardActorKind.PERSON,
-				handle: baseHandle,
-				name: baseHandle,
-				verified: true,
-			}),
-		},
+			profile,
+			session: {
+				id: sess.id,
+				model: (opts.model ?? "").trim() || sess.model || "",
+				t3codeThreadId: (opts.t3codeThreadId ?? "").trim() || sess.t3codeThreadId || "",
+			},
+		}),
 	};
 }
 

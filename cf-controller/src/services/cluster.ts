@@ -1336,7 +1336,6 @@ export function createClusterService(
 				placements,
 				admissionEvents,
 				pendingMemories: memCounts.total,
-				openIssues: ctrl.store.issues.openCount(),
 				globalPendingMemories: memCounts.global,
 				openBoardTasks,
 				blockedBoardTasks,
