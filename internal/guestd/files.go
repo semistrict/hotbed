@@ -136,31 +136,32 @@ func (s *Server) Sync(ctx context.Context, stream guestdv1connect.GuestServiceSy
 
 	repoDir := filepath.Join(s.workDir, meta.Repo)
 	g := gitops.Git{Dir: repoDir, Env: meta.Env}
-	if (meta.Uid > 0 || meta.Gid > 0) && os.Geteuid() == 0 {
+	syncUID, syncGID := s.resolveIdentity("", int(meta.Uid), int(meta.Gid))
+	if (syncUID > 0 || syncGID > 0) && os.Geteuid() == 0 {
 		// guestd runs as root (PID 1 in a Firecracker VM) and created s.syncDir /
 		// tmpDir / bundle files as root; ensure the unprivileged git user can
 		// traverse to and read the bundle files, and owns repoDir if we create it
 		// on a fresh workspace starting from the bare OS base image.
 		if _, statErr := os.Stat(repoDir); errors.Is(statErr, os.ErrNotExist) {
 			if mkErr := os.MkdirAll(repoDir, 0o755); mkErr == nil {
-				_ = os.Chown(repoDir, int(meta.Uid), int(meta.Gid))
+				_ = os.Chown(repoDir, syncUID, syncGID)
 			}
 		}
 		_ = os.Chmod(s.stateDir, 0o755)
 		_ = os.Chmod(s.syncDir, 0o755)
-		_ = os.Chown(tmpDir, int(meta.Uid), int(meta.Gid))
+		_ = os.Chown(tmpDir, syncUID, syncGID)
 		_ = os.Chmod(tmpDir, 0o755)
-		_ = os.Chown(mainBundle, int(meta.Uid), int(meta.Gid))
+		_ = os.Chown(mainBundle, syncUID, syncGID)
 		for _, p := range subFiles {
-			_ = os.Chown(p, int(meta.Uid), int(meta.Gid))
+			_ = os.Chown(p, syncUID, syncGID)
 		}
 		g.Command = func(ctx context.Context, dir string, args []string) (*exec.Cmd, error) {
 			c := exec.CommandContext(ctx, "git", args...)
 			c.Dir = dir
 			c.SysProcAttr = &syscall.SysProcAttr{
 				Credential: &syscall.Credential{
-					Uid: uint32(meta.Uid),
-					Gid: uint32(meta.Gid),
+					Uid: uint32(syncUID),
+					Gid: uint32(syncGID),
 				},
 			}
 			return c, nil

@@ -94,6 +94,8 @@ type Server struct {
 	compactMem     func() error
 	cleanFileBytes func() int64
 	nowFn          func() time.Time
+	passwdPath     string
+	workDirOwner   func() (int, int, bool)
 
 	reclaimMu sync.Mutex
 
@@ -356,8 +358,9 @@ func (s *Server) StartCommand(_ context.Context, req *guestdv1.StartCommandReque
 	}
 
 	dir := s.resolveWorkDir(req.Dir)
-	runtimeDir := s.ensureRuntimeDir(int(req.Uid), int(req.Gid))
-	env := withDefaultRuntimeEnv(req.Env, runtimeDir)
+	uid, gid := s.resolveIdentity(req.GetUser(), int(req.Uid), int(req.Gid))
+	runtimeDir := s.ensureRuntimeDir(uid, gid)
+	env := s.withResolvedRuntimeEnv(req.Env, int(req.Uid), uid, runtimeDir)
 	cmd, err := commandWithEnv(req.Argv, env)
 	if err != nil {
 		_ = logFile.Close()
@@ -393,17 +396,17 @@ func (s *Server) StartCommand(_ context.Context, req *guestdv1.StartCommandReque
 		cmd.Stdout = logFile
 		cmd.Stderr = logFile
 	}
-	if req.Uid > 0 || req.Gid > 0 {
+	if uid > 0 || gid > 0 {
 		if os.Geteuid() == 0 {
 			attr.Credential = &syscall.Credential{
-				Uid: uint32(req.Uid),
-				Gid: uint32(req.Gid),
+				Uid: uint32(uid),
+				Gid: uint32(gid),
 			}
 		}
 	}
 	cmd.SysProcAttr = attr
 
-	cg := createCmdCgroup(req.Id, req)
+	cg := createCmdCgroup(req.Id, req, uid, gid)
 	usedCgroupFD, closeCgroupFD := attachCgroupAttr(attr, cg)
 	err = cmd.Start()
 	closeCgroupFD()

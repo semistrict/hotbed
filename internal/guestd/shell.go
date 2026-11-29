@@ -60,12 +60,13 @@ func (s *Server) handleShellConn(ctx context.Context, conn net.Conn) {
 		return writeFrame(conn, typ, payload)
 	}
 
-	runtimeDir := s.ensureRuntimeDir(req.UID, req.GID)
+	uid, gid := s.resolveIdentity(req.User, req.UID, req.GID)
+	runtimeDir := s.ensureRuntimeDir(uid, gid)
 	env := append([]string(nil), req.Env...)
 	if req.Term != "" {
 		env = append(env, "TERM="+req.Term)
 	}
-	env = withDefaultRuntimeEnv(env, runtimeDir)
+	env = s.withResolvedRuntimeEnv(env, req.UID, uid, runtimeDir)
 	cmd, err := commandWithEnv(argv, env)
 	if err != nil {
 		_ = send(frameError, []byte("start shell: "+err.Error()))
@@ -73,10 +74,10 @@ func (s *Server) handleShellConn(ctx context.Context, conn net.Conn) {
 	}
 	cmd.Dir = dir
 	attr := &syscall.SysProcAttr{}
-	if (req.UID > 0 || req.GID > 0) && os.Geteuid() == 0 {
+	if (uid > 0 || gid > 0) && os.Geteuid() == 0 {
 		attr.Credential = &syscall.Credential{
-			Uid: uint32(req.UID),
-			Gid: uint32(req.GID),
+			Uid: uint32(uid),
+			Gid: uint32(gid),
 		}
 	}
 

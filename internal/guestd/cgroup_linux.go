@@ -75,7 +75,7 @@ func hasCgroupV2() bool {
 	return true
 }
 
-func createCmdCgroup(id string, req *guestdv1.StartCommandRequest) *cmdCgroup {
+func createCmdCgroup(id string, req *guestdv1.StartCommandRequest, uid, gid int) *cmdCgroup {
 	if !hasCgroupV2() {
 		return nil
 	}
@@ -103,8 +103,8 @@ func createCmdCgroup(id string, req *guestdv1.StartCommandRequest) *cmdCgroup {
 	if err := os.MkdirAll(leaf, 0o755); err != nil {
 		leaf = p
 	}
-	if (req.GetUid() > 0 || req.GetGid() > 0) && os.Geteuid() == 0 {
-		delegateCgroup(p, leaf, int(req.GetUid()), int(req.GetGid()), os.Chown)
+	if (uid > 0 || gid > 0) && os.Geteuid() == 0 {
+		delegateCgroup(p, leaf, uid, gid, os.Chown)
 	}
 	return &cmdCgroup{path: p, leaf: leaf}
 }

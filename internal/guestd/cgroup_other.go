@@ -14,7 +14,7 @@ type cmdCgroup struct {
 }
 
 func hasCgroupV2() bool                                                { return false }
-func createCmdCgroup(string, *guestdv1.StartCommandRequest) *cmdCgroup { return nil }
+func createCmdCgroup(string, *guestdv1.StartCommandRequest, int, int) *cmdCgroup { return nil }
 func (c *cmdCgroup) addPID(int) error                                  { return nil }
 func attachCgroupAttr(*syscall.SysProcAttr, *cmdCgroup) (bool, func()) {
 	return false, func() {}
