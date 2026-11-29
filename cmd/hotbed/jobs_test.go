@@ -3,9 +3,11 @@ package main
 import (
 	"encoding/base64"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -235,16 +237,22 @@ func TestServesSeesThroughAPortProxy(t *testing.T) {
 
 // A wedged QueryOutput --wait HTTP stream (e.g. silent edge/proxy drop after
 // the command already finished) must not hang past its slice deadline: the
-// client recycles the transport, re-issues the bounded slice, and returns the
-// completed output promptly.
+// client gives up on that slice at its own deadline, recycles the transport,
+// re-issues the bounded slice, and returns the completed output well within
+// the wait's timeout. What is asserted is that the wedged slice carried the
+// slice's deadline and ended by it, not how fast the rest went: a slice a
+// loaded machine answers slowly is not wedged (board 14516, where a 250ms
+// grace had healthy slices abandoned and retried four times).
 func TestOutputWaitRecoversFromWedgedHTTPStream(t *testing.T) {
 	origSlice, origGrace, origRetry := queryOutputSlice, queryOutputSliceGrace, queryOutputRetryDelay
 	queryOutputSlice = time.Second
-	queryOutputSliceGrace = 250 * time.Millisecond
+	queryOutputSliceGrace = 2 * time.Second
 	queryOutputRetryDelay = 50 * time.Millisecond
 	t.Cleanup(func() {
 		queryOutputSlice, queryOutputSliceGrace, queryOutputRetryDelay = origSlice, origGrace, origRetry
 	})
+	sliceDeadline := queryOutputSlice + queryOutputSliceGrace
+	const waitTimeout = 30 * time.Second
 
 	c := newCluster(t)
 	c.addRepo(upstream(t))
@@ -262,13 +270,24 @@ func TestOutputWaitRecoversFromWedgedHTTPStream(t *testing.T) {
 	// the client cancels it) to simulate a wedged/silently dropped HTTP stream
 	// after the command already finished.
 	var calls atomic.Int32
+	// The deadline the client gave the wedged slice, once it gave up on it.
+	wedgedTimeout := make(chan string, 1)
 	unblock := make(chan struct{})
 	t.Cleanup(func() { close(unblock) })
 	origHandler := *c.handler.Load()
 	var wrapped http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/hotbed.v1.WorkspaceService/QueryOutput" && calls.Add(1) == 1 {
+			// Read to its end, the request's context ends when the client
+			// hangs up: net/http watches the connection only once the body
+			// is read.
+			_, _ = io.Copy(io.Discard, r.Body)
 			select {
 			case <-r.Context().Done():
+				wedgedTimeout <- r.Header.Get("Connect-Timeout-Ms")
+			case <-time.After(waitTimeout):
+				// It is the wait's deadline that passed, not the slice's.
+				t.Errorf("the client still held the wedged slice when the wait's %v timeout ran out, want it given up by the slice's deadline %v", waitTimeout, sliceDeadline)
+				wedgedTimeout <- r.Header.Get("Connect-Timeout-Ms")
 			case <-unblock:
 			}
 			return
@@ -277,18 +296,20 @@ func TestOutputWaitRecoversFromWedgedHTTPStream(t *testing.T) {
 	})
 	c.handler.Store(&wrapped)
 
-	start := time.Now()
+	// The wait's timeout is far past the slice's deadline: a client that
+	// waited on the wedged slice past its deadline would end the wait with
+	// no answer, and one that never gave up on it would never get here.
 	var q pb.OutputQuery
-	c.ok(&q, "output", cmd.Id, "--wait", "--timeout", "10", "--tail", "2")
-	elapsed := time.Since(start)
+	c.ok(&q, "output", cmd.Id, "--wait", "--timeout", strconv.Itoa(int(waitTimeout/time.Second)), "--tail", "2")
 	if calls.Load() < 2 {
 		t.Fatalf("expected retry after wedged first slice, got %d calls", calls.Load())
 	}
 	if q.State != pb.CommandState_COMMAND_STATE_SUCCEEDED || q.Waited != "ended" || q.TotalLines != 2 {
 		t.Fatalf("output --wait = %+v, want SUCCEEDED, waited=ended, 2 lines", &q)
 	}
-	if elapsed > 5*time.Second {
-		t.Fatalf("output --wait took %v after wedged slice, want fast recovery", elapsed)
+	timeout := <-wedgedTimeout
+	if ms, err := strconv.Atoi(timeout); err != nil || ms <= 0 || time.Duration(ms)*time.Millisecond > sliceDeadline {
+		t.Errorf("the wedged slice's Connect-Timeout-Ms = %q, want at most the slice's deadline %v", timeout, sliceDeadline)
 	}
 }
 
