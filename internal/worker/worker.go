@@ -346,6 +346,9 @@ func Run(ctx context.Context, dir string, cfg statedir.WorkerConfig, hc *http.Cl
 	if err := EnsureKVMAccess(ctx, cmp.Or(effCfg.VM.VMUser, vm.DefaultVMUser)); err != nil {
 		return fmt.Errorf("give Firecracker /dev/kvm: %w", err)
 	}
+	if err := vm.CheckGuestAddressSpace(); err != nil {
+		return fmt.Errorf("the VM runtime cannot run on this host: %w", err)
+	}
 	vmb, err := OpenVMBackend(ctx, dir, *effCfg.VM, workSlice, "")
 	if err != nil {
 		return fmt.Errorf("start cladefs Firecracker VM backend: %w", err)
