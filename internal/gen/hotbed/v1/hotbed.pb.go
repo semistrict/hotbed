@@ -40290,7 +40290,7 @@ func (x *CloudSecret) GetHelp() string {
 
 type PutCloudSecretRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// vultr, cladefsd-env or cladefs-master-key.
+	// vultr, cladefsd-env, cladefs-master-key or ssh-authorized-keys.
 	Name string `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
 	// Its value (prefer --file - to read it from stdin, which keeps it out of
 	// the command line).
@@ -45915,16 +45915,16 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x0fAssignBoardTask\x12!.hotbed.v1.AssignBoardTaskRequest\x1a\x17.hotbed.v1.BoardMessage\x12Q\n" +
 	"\x11SetBoardTaskNeeds\x12#.hotbed.v1.SetBoardTaskNeedsRequest\x1a\x17.hotbed.v1.BoardMessage\x12M\n" +
 	"\x0fCancelBoardTask\x12!.hotbed.v1.CancelBoardTaskRequest\x1a\x17.hotbed.v1.BoardMessage\x12L\n" +
-	"\vImportBoard\x12\x1d.hotbed.v1.ImportBoardRequest\x1a\x1e.hotbed.v1.ImportBoardResponse2\x9e\x0e\n" +
+	"\vImportBoard\x12\x1d.hotbed.v1.ImportBoardRequest\x1a\x1e.hotbed.v1.ImportBoardResponse2\xb8\x0e\n" +
 	"\fCloudService\x12\xfd\x02\n" +
 	"\x0fListCloudOffers\x12!.hotbed.v1.ListCloudOffersRequest\x1a\".hotbed.v1.ListCloudOffersResponse\"\xa2\x02\x82\xb5\x18\x9a\x02\n" +
 	"\fcloud offersP\x01b\x87\x02{{range .offers}}{{pad 22 .plan}}  {{pad 14 .cpuModel}}  {{.cores}}c/{{.threads}}t  {{pad 6 (printf \"%.0fG\" .ramGib)}}  {{pad 18 .disks}}  ${{printf \"%.3f\" .hourlyUsd}}/h  {{join \",\" .regions}}{{if .isDefault}}  (default){{end}}\n" +
 	"{{else}}(nothing in stock)\n" +
 	"{{end}}\x90\x02\x02\x12\xde\x01\n" +
 	"\x0fCreateCloudNode\x12!.hotbed.v1.CreateCloudNodeRequest\x1a\x14.hotbed.v1.CloudNode\"\x91\x01\x82\xb5\x18\x8c\x01\n" +
-	"\fcloud create\x18\x01bz{{.hostname}}  {{state .state}}  {{.plan}} in {{.region}}  ${{printf \"%.3f\" .hourlyUsd}}/h{{with .detail}}  ({{.}}){{end}}\x12\xd7\x02\n" +
-	"\x0eListCloudNodes\x12 .hotbed.v1.ListCloudNodesRequest\x1a!.hotbed.v1.ListCloudNodesResponse\"\xff\x01\x82\xb5\x18\xf7\x01\n" +
-	"\bcloud lsP\x01b\xe8\x01{{range .nodes}}{{pad 18 .hostname}}  {{pad 10 (state .state)}}  {{pad 16 .plan}}  {{pad 4 .region}}  ${{printf \"%.3f\" .hourlyUsd}}/h  ${{printf \"%.2f\" .costUsd}} so far{{with .detail}}  {{.}}{{end}}\n" +
+	"\fcloud create\x18\x01bz{{.hostname}}  {{state .state}}  {{.plan}} in {{.region}}  ${{printf \"%.3f\" .hourlyUsd}}/h{{with .detail}}  ({{.}}){{end}}\x12\xf1\x02\n" +
+	"\x0eListCloudNodes\x12 .hotbed.v1.ListCloudNodesRequest\x1a!.hotbed.v1.ListCloudNodesResponse\"\x99\x02\x82\xb5\x18\x91\x02\n" +
+	"\bcloud lsP\x01b\x82\x02{{range .nodes}}{{pad 18 .hostname}}  {{pad 10 (state .state)}}  {{pad 16 .plan}}  {{pad 4 .region}}  ${{printf \"%.3f\" .hourlyUsd}}/h  ${{printf \"%.2f\" .costUsd}} so far{{with .ip}}  {{.}}{{end}}{{with .detail}}  {{.}}{{end}}\n" +
 	"{{else}}(no cloud nodes)\n" +
 	"{{end}}\x90\x02\x02\x12\xa6\x01\n" +
 	"\x10DestroyCloudNode\x12\".hotbed.v1.DestroyCloudNodeRequest\x1a\x14.hotbed.v1.CloudNode\"X\x82\xb5\x18T\n" +

@@ -1328,13 +1328,13 @@ Delete a cloud node's server, which stops what it costs, and retire the node. It
 
 ### `hotbed cloud set-secret NAME`
 
-Set a secret cloud nodes are made with: vultr (the Vultr API key), cladefsd-env (cladefsd's environment file: CLADEFSD_BUCKET, CLADEFSD_TOKEN and the bucket's AWS_* credentials) or cladefs-master-key (the cladefs master key file). Stored write-only on the controller: no call returns it.
+Set a secret cloud nodes are made with: vultr (the Vultr API key), cladefsd-env (cladefsd's environment file: CLADEFSD_BUCKET, CLADEFSD_TOKEN and the bucket's AWS_* credentials), cladefs-master-key (the cladefs master key file), or, optional, ssh-authorized-keys (public keys that may SSH in as root; without them no cloud node listens on port 22). Stored write-only on the controller: no call returns it.
 
 *MCP tool: `cloud_set-secret`*
 
 | Argument / Flag | Env | Help |
 | --- | --- | --- |
-| `NAME` |  | vultr, cladefsd-env or cladefs-master-key. |
+| `NAME` |  | vultr, cladefsd-env, cladefs-master-key or ssh-authorized-keys. |
 | `--value` |  | Its value (prefer --file - to read it from stdin, which keeps it out of the command line). |
 | `--file` |  | Read `--value` from this file (`-` for stdin). |
 

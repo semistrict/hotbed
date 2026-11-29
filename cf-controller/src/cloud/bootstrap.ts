@@ -26,6 +26,8 @@ export interface BootstrapSpec {
 	hostname: string;
 	cladefsd: BootArtifact;
 	firecracker: BootArtifact;
+	/** authorized_keys lines that may SSH in as root; empty keeps port 22 shut. */
+	sshKeys: string;
 }
 
 /** The unprivileged user its commands run as. */
@@ -60,6 +62,7 @@ HOST=$(d '${b64(s.hostname)}')
 ${artifactVars("CLADEFSD", s.cladefsd)}
 ${artifactVars("FIRECRACKER", s.firecracker)}
 CMD_USER=${CLOUD_COMMAND_USER}
+SSH_KEYS=$(d '${b64(s.sshKeys.trim())}')
 STEP=starting
 
 json() { python3 -Ic 'import json, sys; print(json.dumps(sys.argv[1]))' "$1"; }
@@ -90,6 +93,24 @@ fetch() {
   chmod 0755 "$tmp" && mv -f "$tmp" "$4"
 }
 
+if [[ -n $SSH_KEYS ]]; then
+  # First, so a first boot that fails later can be looked at: root by its
+  # keys alone, never a password.
+  step "opening ssh to its keys"
+  install -d -m 0700 /root/.ssh
+  printf '%s\\n' "$SSH_KEYS" >> /root/.ssh/authorized_keys
+  chmod 0600 /root/.ssh/authorized_keys
+  cat > /etc/ssh/sshd_config.d/10-hotbed.conf <<'EOF'
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin prohibit-password
+EOF
+  systemctl try-reload-or-restart ssh.service
+  SSH_RULE="tcp dport 22 accept"
+else
+  SSH_RULE=""
+fi
+
 step "installing packages"
 export DEBIAN_FRONTEND=noninteractive
 # cloud-init's and unattended-upgrades' apt runs may hold the lock a while.
@@ -98,7 +119,7 @@ apt-get -o DPkg::Lock::Timeout=900 install -y -qq git xfsprogs nftables ca-certi
 
 step "guarding the public network"
 # Workers listen on nothing: drop what comes in on the public interface but
-# replies. The metadata service, which serves the join token as user data,
+# replies (and ssh, when it has keys). The metadata service, which serves the join token as user data,
 # is for root alone: neither a workspace VM (forwarded) nor another user may
 # reach it. The VMs' NAT to anywhere else is left alone.
 PUB=$(ip -o route get 1.1.1.1 | awk '{for (i = 1; i < NF; i++) if ($i == "dev") print $(i + 1)}')
@@ -107,6 +128,7 @@ table inet hotbed_guard {
   chain input {
     type filter hook input priority 0; policy accept;
     iifname "$PUB" ct state established,related accept
+    \${SSH_RULE:+iifname "$PUB" $SSH_RULE}
     iifname "$PUB" drop
   }
   chain forward {

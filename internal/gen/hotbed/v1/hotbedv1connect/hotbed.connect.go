@@ -7497,9 +7497,10 @@ type CloudServiceClient interface {
 	DestroyCloudNode(context.Context, *v1.DestroyCloudNodeRequest) (*v1.CloudNode, error)
 	// Set a secret cloud nodes are made with: vultr (the Vultr API key),
 	// cladefsd-env (cladefsd's environment file: CLADEFSD_BUCKET,
-	// CLADEFSD_TOKEN and the bucket's AWS_* credentials) or
-	// cladefs-master-key (the cladefs master key file). Stored write-only on
-	// the controller: no call returns it.
+	// CLADEFSD_TOKEN and the bucket's AWS_* credentials), cladefs-master-key
+	// (the cladefs master key file), or, optional, ssh-authorized-keys (public
+	// keys that may SSH in as root; without them no cloud node listens on
+	// port 22). Stored write-only on the controller: no call returns it.
 	PutCloudSecret(context.Context, *v1.PutCloudSecretRequest) (*v1.CloudSecret, error)
 	// The cloud secrets, and which are set (never their values).
 	ListCloudSecrets(context.Context, *v1.ListCloudSecretsRequest) (*v1.ListCloudSecretsResponse, error)
@@ -7540,9 +7541,10 @@ type CloudServiceHandler interface {
 	DestroyCloudNode(context.Context, *v1.DestroyCloudNodeRequest) (*v1.CloudNode, error)
 	// Set a secret cloud nodes are made with: vultr (the Vultr API key),
 	// cladefsd-env (cladefsd's environment file: CLADEFSD_BUCKET,
-	// CLADEFSD_TOKEN and the bucket's AWS_* credentials) or
-	// cladefs-master-key (the cladefs master key file). Stored write-only on
-	// the controller: no call returns it.
+	// CLADEFSD_TOKEN and the bucket's AWS_* credentials), cladefs-master-key
+	// (the cladefs master key file), or, optional, ssh-authorized-keys (public
+	// keys that may SSH in as root; without them no cloud node listens on
+	// port 22). Stored write-only on the controller: no call returns it.
 	PutCloudSecret(context.Context, *v1.PutCloudSecretRequest) (*v1.CloudSecret, error)
 	// The cloud secrets, and which are set (never their values).
 	ListCloudSecrets(context.Context, *v1.ListCloudSecretsRequest) (*v1.ListCloudSecretsResponse, error)

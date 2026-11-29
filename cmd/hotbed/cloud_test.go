@@ -313,7 +313,7 @@ func newCloudCluster(t *testing.T) (*cluster, *fakeVultr) {
 func TestCloudNodeLifecycle(t *testing.T) {
 	c, vultr := newCloudCluster(t)
 
-	if code, out, stderr := c.hotbed("cloud", "secrets"); code != 0 || out != "vultr                 not set\ncladefsd-env          not set\ncladefs-master-key    not set\n" {
+	if code, out, stderr := c.hotbed("cloud", "secrets"); code != 0 || out != "vultr                 not set\ncladefsd-env          not set\ncladefs-master-key    not set\nssh-authorized-keys   not set\n" {
 		t.Fatalf("cloud secrets: exit %d, stdout %q, stderr %q", code, out, stderr)
 	}
 	if _, e := c.fails("cloud", "create"); e == nil || e.Code != api.CodeNotInitialized || e.Message != "cloud nodes need the secrets vultr, cladefsd-env, cladefs-master-key" {
@@ -332,7 +332,7 @@ func TestCloudNodeLifecycle(t *testing.T) {
 	var secrets pb.ListCloudSecretsResponse
 	c.ok(&secrets, "cloud", "secrets")
 	for _, s := range secrets.Secrets {
-		if !s.Set {
+		if !s.Set && s.Name != "ssh-authorized-keys" {
 			t.Fatalf("secret %s is not set after set-secret", s.Name)
 		}
 	}
@@ -352,6 +352,10 @@ func TestCloudNodeLifecycle(t *testing.T) {
 		t.Fatalf("cloud create with no cladefsd configured = %+v, want NOT_INITIALIZED", e)
 	}
 	c.okIn(cloudSystemConfig, nil, "config", "set")
+	if _, e := c.failsIn("not a key\n", "cloud", "set-secret", "ssh-authorized-keys", "--file", "-"); e == nil || e.Code != api.CodeInvalidArgs {
+		t.Fatalf("set-secret ssh-authorized-keys with no public key = %+v, want INVALID_ARGS", e)
+	}
+	c.okIn("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample ramon@mac\n", nil, "cloud", "set-secret", "ssh-authorized-keys", "--file", "-")
 	if _, e := c.fails("cloud", "create", "--plan", "vbm-8c-132gb-v2"); e == nil || e.Code != api.CodeProviderFailed || e.Message != "vultr has no vbm-8c-132gb-v2 in stock in ewr" {
 		t.Fatalf("cloud create of a plan out of stock in ewr = %+v, want PROVIDER_FAILED", e)
 	}
@@ -387,6 +391,13 @@ func TestCloudNodeLifecycle(t *testing.T) {
 	if got := bootScriptValue(t, script, "HOST"); got != host {
 		t.Errorf("the first-boot script's HOST is %q, want %q", got, host)
 	}
+	// With keys set, port 22 opens to them, keys only, before anything else.
+	if got := bootScriptValue(t, script, "SSH_KEYS"); got != "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample ramon@mac" {
+		t.Errorf("the first-boot script's SSH_KEYS is %q", got)
+	}
+	if !strings.Contains(script, "PasswordAuthentication no") || strings.Index(script, `step "opening ssh to its keys"`) > strings.Index(script, `step "installing packages"`) {
+		t.Error("the first-boot script does not open ssh, keys only, before its first package")
+	}
 	if !strings.Contains(script, "/hotbed.v1.ClusterService/GetBuild") {
 		t.Error("the first-boot script does not ask the controller for the build it runs")
 	}
@@ -413,7 +424,7 @@ func TestCloudNodeLifecycle(t *testing.T) {
 	// The provider installs it; its first boot reports as it goes.
 	vultr.activate("bm-1")
 	c.tickCloud()
-	if code, out, stderr := c.hotbed("cloud", "ls"); code != 0 || out != host+"      booting     vbm-6c-32gb-amd   ewr   $0.410/h  $0.41 so far  first boot\n" {
+	if code, out, stderr := c.hotbed("cloud", "ls"); code != 0 || out != host+"      booting     vbm-6c-32gb-amd   ewr   $0.410/h  $0.41 so far  203.0.113.7  first boot\n" {
 		t.Fatalf("cloud ls once installed: exit %d, stdout %q, stderr %q", code, out, stderr)
 	}
 	if err := boot.report("installing packages", "", ""); err != nil {

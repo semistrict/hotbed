@@ -47,7 +47,12 @@ export const CLOUD_SECRETS: Record<string, string> = {
 	"cladefsd-env":
 		"cladefsd's environment file: CLADEFSD_BUCKET, CLADEFSD_TOKEN and the bucket's AWS_* credentials (a host's /etc/cladefs/cladefsd.env).",
 	"cladefs-master-key": "The cladefs master key file (a host's /etc/cladefs/master-key).",
+	"ssh-authorized-keys":
+		"Optional: public keys (authorized_keys lines) that may SSH in as root to cloud nodes made after it is set, keys only; without it no cloud node listens on port 22.",
 };
+
+/** The secrets no cloud node is made without. */
+const REQUIRED_CLOUD_SECRETS = ["vultr", "cladefsd-env", "cladefs-master-key"];
 
 /**
  * What cloud create takes when not told: the first of these in stock in its
@@ -495,7 +500,7 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 			const idle = req.idleDestroyAfter.trim() || DEFAULT_IDLE_DESTROY_AFTER;
 			idleDestroyMs(idle);
 
-			const missing = Object.keys(CLOUD_SECRETS).filter((name) => !secret(name));
+			const missing = REQUIRED_CLOUD_SECRETS.filter((name) => !secret(name));
 			if (missing.length > 0) {
 				throw hotbedError(
 					ErrorCode.NotInitialized,
@@ -556,6 +561,7 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 				hostname,
 				cladefsd,
 				firecracker,
+				sshKeys: secret("ssh-authorized-keys"),
 			});
 			// Recorded before it is ordered: an order whose answer is lost is
 			// found by its label, and a server no node owns is swept.
@@ -668,6 +674,16 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 							ErrorCode.InvalidArgs,
 							`cladefsd-env sets no ${want}: it is cladefsd's environment file, KEY=VALUE lines`,
 						).withSuggestion("give it a host's /etc/cladefs/cladefsd.env");
+					}
+				}
+			}
+			if (name === "ssh-authorized-keys") {
+				for (const line of value.split("\n").map((l) => l.trim())) {
+					if (line && !line.startsWith("#") && !/^(ssh-|ecdsa-|sk-)\S+ \S+/.test(line)) {
+						throw hotbedError(
+							ErrorCode.InvalidArgs,
+							`ssh-authorized-keys holds a line that is no public key: ${line.slice(0, 40)}…`,
+						).withSuggestion("give it public keys, such as ~/.ssh/id_ed25519.pub");
 					}
 				}
 			}
