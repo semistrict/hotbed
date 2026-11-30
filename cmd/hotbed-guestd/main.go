@@ -122,6 +122,12 @@ func main() {
 		})
 	}
 	if *listenDir == "" {
+		// Provision guest zram swap asynchronously once the control plane is
+		// listening: allocating a 32 GiB zram table through a 64 GiB memory-cell
+		// UFFD window + mkswap/swapon takes ~3s and must not block VM boot Health.
+		// Running inside PID 2 also avoids racing PID 1's Wait4(-1) reaper if
+		// modprobe is needed.
+		go configureGuestZramSwap(log)
 		g.Go(func() error {
 			srv.WatchFileCache(gctx)
 			return nil

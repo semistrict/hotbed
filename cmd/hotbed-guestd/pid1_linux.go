@@ -590,7 +590,6 @@ func runPID1Supervisor(log *slog.Logger, nofile uint64) bool {
 	fixDevPermissions(log, "/dev")
 	configureGuestSysctls(log, "/proc")
 	configureGuestMGLRU(log, "/sys")
-	configureGuestZramSwap(log)
 	// Shield hotbed-guestd (PID 1 and its forked PID 2 child) from the guest
 	// OOM killer; spawned command processes explicitly raise oom_score_adj to
 	// +1000 so workloads are always killed before the control agent.
