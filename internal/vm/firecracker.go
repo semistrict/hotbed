@@ -27,7 +27,18 @@ const (
 	fcMemBackend           // cladefsd ServeMemory + Firecracker "memory-backend" (Mappings)
 )
 
-const memoryBackendConnectDeadline = 15 * time.Second
+type fcCapabilities struct {
+	memMode      fcMemoryMode
+	extentStream bool
+}
+
+const (
+	memoryBackendConnectDeadline = 15 * time.Second
+	// CladefsExtentStreamPort is the host vsock port for the rootfs
+	// virtio-extent vsock stream ("FX\0\0" = 0x46580000, matching cladefs's
+	// STREAM_PORT), clear of hotbed-guestd's vsock ports (5000..5003).
+	CladefsExtentStreamPort uint32 = 0x46580000
+)
 
 // memoryBackendSocketPath returns a unique Unix socket path inside cladefsd's
 // socket directory (filepath.Dir(cladefsVMSock), e.g. /run/cladefsd).
@@ -73,11 +84,11 @@ type firecrackerVMM struct {
 	toolsCacheMod  int64
 	toolsCachePath string
 
-	memCellMu   sync.Mutex
-	memCellBin  string
-	memCellSize int64
-	memCellMod  int64
-	memMode     fcMemoryMode
+	fcCapsMu   sync.Mutex
+	fcCapsBin  string
+	fcCapsSize int64
+	fcCapsMod  int64
+	fcCaps     fcCapabilities
 }
 
 func (f *firecrackerVMM) Boot(ctx context.Context, m Machine, spec LaunchSpec, cfg Config) (Booted, error) {
@@ -89,6 +100,10 @@ func (f *firecrackerVMM) Boot(ctx context.Context, m Machine, spec LaunchSpec, c
 	_ = os.Chmod(m.Dir, 0o755)
 	b := Booted{VsockUDS: filepath.Join(m.Dir, "vsock.sock"), ToolsDiskPath: spec.ToolsDiskPath, FirecrackerLog: filepath.Join(m.Dir, "firecracker.log")}
 	_ = os.Remove(b.VsockUDS)
+	caps := f.capabilities(cfg.FirecrackerBin)
+	if caps.extentStream {
+		_ = os.Remove(fmt.Sprintf("%s_%d", b.VsockUDS, CladefsExtentStreamPort))
+	}
 
 	if !cfg.DisableNetwork && !spec.DisableNet && f.net != nil {
 		var err error
@@ -130,7 +145,7 @@ func (f *firecrackerVMM) Boot(ctx context.Context, m Machine, spec LaunchSpec, c
 	spec.ToolsDiskPath = b.ToolsDiskPath
 
 	if spec.MemoryBackendSock == "" && spec.MemoryCellPath == "" && f.memCells != nil {
-		switch f.memoryMode(cfg.FirecrackerBin) {
+		switch caps.memMode {
 		case fcMemBackend:
 			_, memMiB := cfg.size(spec)
 			memMiB = min(memMiB, MaxFirecrackerMemMiB)
@@ -161,7 +176,7 @@ func (f *firecrackerVMM) Boot(ctx context.Context, m Machine, spec LaunchSpec, c
 		}
 	}
 
-	fcCfg := firecrackerConfig(cfg, spec, m.CID, b.VsockUDS, b.Net)
+	fcCfg := firecrackerConfig(cfg, spec, m.CID, b.VsockUDS, b.Net, caps.extentStream)
 	b.VCPUs, b.MemMiB = fcCfg.MachineConfig.VCPUCount, fcCfg.MachineConfig.MemSizeMiB
 	cfgBytes, err := json.MarshalIndent(fcCfg, "", "  ")
 	if err != nil {
@@ -235,6 +250,9 @@ func (f *firecrackerVMM) Adopt(m Machine, b Booted) {
 }
 
 func (f *firecrackerVMM) Free(ctx context.Context, m Machine, b Booted) {
+	if b.VsockUDS != "" {
+		_ = os.Remove(fmt.Sprintf("%s_%d", b.VsockUDS, CladefsExtentStreamPort))
+	}
 	if f.net != nil {
 		if b.Net.TAPName != "" {
 			f.net.ReleaseTAP(ctx, b.Net)
@@ -277,40 +295,50 @@ logErr:
 	slog.Warn("delete ephemeral VM memory cell failed", "vm", vmID, "cell", cellID, "err", lastErr)
 }
 
-// memoryMode probes which cladefs memory configuration binPath supports, cached
-// by file size and mtime across rolling system upgrades:
+// capabilities probes which cladefs memory and virtio-extent stream features
+// binPath supports, cached by file size and mtime across rolling system upgrades:
 //   - fcMemBackend ("memory-backend"): cladefs-78575dda+ Mappings backend via
 //     cladefsd ServeMemory (no UFFD storm on boot, no 64 GiB MAX_WINDOW cap).
 //   - fcMemCell ("memory-cell"): legacy UFFD memory-cell window (64 GiB cap).
 //   - fcMemNone: pre-memory-cell Firecracker (guest-kernel-2d730c0a).
-func (f *firecrackerVMM) memoryMode(binPath string) fcMemoryMode {
+//   - extentStream: cladefs-63b726e6+ (board 15014 removed virtio-extent request
+//     queues and requires stream:{port,listener}; ba17d74cf also removed
+//     "memory-cell", so checking StreamRequired || (memory-backend && !memory-cell)
+//     keeps working even if a future cladefs makes stream non-optional and drops
+//     the StreamRequired error variant, while leaving cladefs-78575dda unchanged).
+func (f *firecrackerVMM) capabilities(binPath string) fcCapabilities {
 	if binPath == "" {
-		return fcMemNone
+		return fcCapabilities{}
 	}
 	st, err := os.Stat(binPath)
 	if err != nil || st.IsDir() {
-		return fcMemNone
+		return fcCapabilities{}
 	}
 	size, mod := st.Size(), st.ModTime().UnixNano()
-	f.memCellMu.Lock()
-	if f.memCellBin == binPath && f.memCellSize == size && f.memCellMod == mod {
-		mode := f.memMode
-		f.memCellMu.Unlock()
-		return mode
+	f.fcCapsMu.Lock()
+	if f.fcCapsBin == binPath && f.fcCapsSize == size && f.fcCapsMod == mod {
+		caps := f.fcCaps
+		f.fcCapsMu.Unlock()
+		return caps
 	}
-	f.memCellMu.Unlock()
+	f.fcCapsMu.Unlock()
 
-	mode := fcMemNone
+	hasMemBackend := fileContainsBytes(binPath, []byte("memory-backend"))
+	hasMemCell := fileContainsBytes(binPath, []byte("memory-cell"))
+	hasStreamRequired := fileContainsBytes(binPath, []byte("StreamRequired"))
+	var caps fcCapabilities
 	switch {
-	case fileContainsBytes(binPath, []byte("memory-backend")):
-		mode = fcMemBackend
-	case fileContainsBytes(binPath, []byte("memory-cell")):
-		mode = fcMemCell
+	case hasMemBackend:
+		caps.memMode = fcMemBackend
+	case hasMemCell:
+		caps.memMode = fcMemCell
 	}
-	f.memCellMu.Lock()
-	f.memCellBin, f.memCellSize, f.memCellMod, f.memMode = binPath, size, mod, mode
-	f.memCellMu.Unlock()
-	return mode
+	caps.extentStream = hasStreamRequired || (hasMemBackend && !hasMemCell)
+
+	f.fcCapsMu.Lock()
+	f.fcCapsBin, f.fcCapsSize, f.fcCapsMod, f.fcCaps = binPath, size, mod, caps
+	f.fcCapsMu.Unlock()
+	return caps
 }
 
 func fileContainsBytes(path string, needle []byte) bool {
@@ -430,25 +458,36 @@ type fcMemoryCell struct {
 	Ephemeral      bool   `json:"ephemeral,omitempty"`
 }
 
+type fcCladefsStream struct {
+	Port     uint32 `json:"port"`
+	Listener string `json:"listener"`
+}
+
 type fcCladefs struct {
-	ID                 string `json:"id"`
-	Tag                string `json:"tag"`
-	PathOnHost         string `json:"path_on_host"`
-	Capacity           uint64 `json:"capacity"`
-	CladefsdSocket     string `json:"cladefsd_socket"`
-	DAXWindowSize      uint64 `json:"dax_window_size,omitempty"`
-	DAXPrivateMaxBytes uint64 `json:"dax_private_max_bytes,omitempty"`
-	CacheType          string `json:"cache_type,omitempty"`
+	ID                 string           `json:"id"`
+	Tag                string           `json:"tag"`
+	PathOnHost         string           `json:"path_on_host"`
+	Capacity           uint64           `json:"capacity"`
+	CladefsdSocket     string           `json:"cladefsd_socket"`
+	DAXWindowSize      uint64           `json:"dax_window_size,omitempty"`
+	DAXPrivateMaxBytes uint64           `json:"dax_private_max_bytes,omitempty"`
+	CacheType          string           `json:"cache_type,omitempty"`
+	Stream             *fcCladefsStream `json:"stream,omitempty"`
 }
 
 // BuildFirecrackerConfig constructs the Firecracker JSON config for spec as
 // the manager's config stands.
 func (m *Manager) BuildFirecrackerConfig(spec LaunchSpec, cid uint32, vsockUDS string, netAlloc NetAlloc) FirecrackerConfig {
-	return firecrackerConfig(m.configSnapshot(), spec, cid, vsockUDS, netAlloc)
+	cfg := m.configSnapshot()
+	extentStream := false
+	if f, ok := m.vmm.(*firecrackerVMM); ok {
+		extentStream = f.capabilities(cfg.FirecrackerBin).extentStream
+	}
+	return firecrackerConfig(cfg, spec, cid, vsockUDS, netAlloc, extentStream)
 }
 
 // firecrackerConfig is the Firecracker JSON config for spec under cfg.
-func firecrackerConfig(cfg Config, spec LaunchSpec, cid uint32, vsockUDS string, netAlloc NetAlloc) FirecrackerConfig {
+func firecrackerConfig(cfg Config, spec LaunchSpec, cid uint32, vsockUDS string, netAlloc NetAlloc, extentStream bool) FirecrackerConfig {
 	vcpus, memMiB := cfg.size(spec)
 	vcpus = min(vcpus, MaxFirecrackerVCPUs)
 	memLimit := MaxFirecrackerMemMiB
@@ -526,6 +565,12 @@ func firecrackerConfig(cfg Config, spec LaunchSpec, cid uint32, vsockUDS string,
 			DAXPrivateMaxBytes: cfg.DAXPrivateMaxBytes,
 			CacheType:          cfg.CacheType,
 		}},
+	}
+	if extentStream && vsockUDS != "" {
+		fc.Cladefs[0].Stream = &fcCladefsStream{
+			Port:     CladefsExtentStreamPort,
+			Listener: fmt.Sprintf("%s_%d", vsockUDS, CladefsExtentStreamPort),
+		}
 	}
 	if spec.MemoryBackendSock != "" {
 		fc.MemoryBackend = &fcMemoryBackend{

@@ -1276,7 +1276,7 @@ func TestFirecrackerConfigClampsLargeHostDefaults(t *testing.T) {
 		CellHostPath:  "/mnt/cells/ws-huge",
 		CladefsVMSock: "/run/cladefsd/vm.sock",
 		ToolsDiskPath: "/tmp/tools.ext4",
-	}, 3, "/tmp/vsock.sock", NetAlloc{})
+	}, 3, "/tmp/vsock.sock", NetAlloc{}, false)
 	if fc.MachineConfig.VCPUCount != MaxFirecrackerVCPUs {
 		t.Fatalf("vcpu_count = %d, want %d", fc.MachineConfig.VCPUCount, MaxFirecrackerVCPUs)
 	}
@@ -1552,7 +1552,7 @@ func TestFirecrackerMemoryCellClampsGuestRAMToMaxWindow(t *testing.T) {
 	legacy := firecrackerConfig(Config{DefaultMemMiB: 300 * 1024}, LaunchSpec{
 		CellHostPath:  "0/21",
 		CladefsVMSock: "/run/cladefsd/vm.sock",
-	}, 10, "/tmp/v.sock", NetAlloc{})
+	}, 10, "/tmp/v.sock", NetAlloc{}, false)
 	if legacy.MachineConfig.MemSizeMiB != MaxFirecrackerMemMiB {
 		t.Fatalf("legacy mem_size_mib = %d, want %d", legacy.MachineConfig.MemSizeMiB, MaxFirecrackerMemMiB)
 	}
@@ -1648,6 +1648,9 @@ func TestFirecrackerMappingsMemoryBackendLifecycleAndFullRAM(t *testing.T) {
 	if parsed.MemoryBackend == nil || parsed.MemoryBackend.BackendType != "Mappings" || parsed.MemoryBackend.BackendPath != gotSock {
 		t.Fatalf("vm.json memory-backend = %+v, want Mappings @ %s", parsed.MemoryBackend, gotSock)
 	}
+	if len(parsed.Cladefs) != 1 || parsed.Cladefs[0].Stream != nil {
+		t.Fatalf("cladefs-78575dda binary should omit cladefs stream by default: %+v", parsed.Cladefs)
+	}
 	if parsed.MachineConfig.MemSizeMiB != hostMemMiB {
 		t.Fatalf("vm.json mem_size_mib = %d, want %d", parsed.MachineConfig.MemSizeMiB, hostMemMiB)
 	}
@@ -1696,5 +1699,87 @@ func TestFirecrackerMappingsMemoryBackendLifecycleAndFullRAM(t *testing.T) {
 	}
 	if !slices.Equal(store.deletedIDs, []string{"0/901", "0/902"}) {
 		t.Fatalf("deletedIDs after launch failure = %v, want [0/901 0/902]", store.deletedIDs)
+	}
+}
+
+func TestFirecrackerCladefsExtentStreamConfig(t *testing.T) {
+	ctx := t.Context()
+	ctrlSock := filepath.Join(shortSockDir(t), "ctrl.sock")
+	ln, err := net.Listen("unix", ctrlSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	srv, err := guestd.NewServer(guestd.ServerConfig{WorkDir: t.TempDir(), StateDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = srv.ServeControl(ctx, ln) }()
+
+	for _, tc := range []struct {
+		name       string
+		binPayload string
+		wantStream bool
+	}{
+		{name: "pre-memory-cell", binPayload: "firecracker-legacy", wantStream: false},
+		{name: "memory-cell-only", binPayload: "firecracker memory-cell", wantStream: false},
+		{name: "cladefs-78575dda", binPayload: "firecracker memory-backend Mappings memory-cell", wantStream: false},
+		{name: "cladefs-63b726e6", binPayload: "firecracker memory-backend Mappings StreamRequired", wantStream: true},
+		{name: "future-post-memory-cell", binPayload: "firecracker memory-backend Mappings", wantStream: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fcBin := filepath.Join(t.TempDir(), "firecracker")
+			if err := os.WriteFile(fcBin, []byte(tc.binPayload), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			fl := newFakeLauncher()
+			var capturedJSON []byte
+			fl.onStart = func(s ProcessSpec) error {
+				for i := range s.Args {
+					if s.Args[i] == "--config-file" && i+1 < len(s.Args) {
+						capturedJSON, _ = os.ReadFile(s.Args[i+1])
+					}
+				}
+				return nil
+			}
+			mgr, err := NewManager(Config{
+				FirecrackerBin: fcBin,
+				RunDir:         shortSockDir(t),
+				DisableNetwork: true,
+			}, WithLauncher(fl), WithMemoryCells(&fakeMemoryCellStore{busyLeft: map[string]int{}}), WithDialerFactory(func(string) guestd.DialFunc {
+				return guestd.UnixMapDialer(map[uint32]string{guestd.ControlPort: ctrlSock})
+			}), fakeToolsDiskOpt(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			cladefsVMSock := filepath.Join(shortSockDir(t), "vm.sock")
+			inst, err := mgr.Start(ctx, LaunchSpec{ID: "ws-stream", CellHostPath: "0/40", CladefsVMSock: cladefsVMSock})
+			if err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			defer func() { _ = mgr.Stop(ctx, "ws-stream", false) }()
+
+			var parsed FirecrackerConfig
+			if err := json.Unmarshal(capturedJSON, &parsed); err != nil {
+				t.Fatalf("unmarshal vm.json: %v", err)
+			}
+			if len(parsed.Cladefs) != 1 {
+				t.Fatalf("cladefs devices = %+v, want 1", parsed.Cladefs)
+			}
+			got := parsed.Cladefs[0].Stream
+			if !tc.wantStream {
+				if got != nil {
+					t.Fatalf("cladefs stream = %+v, want nil", got)
+				}
+				return
+			}
+			wantListener := fmt.Sprintf("%s_%d", inst.VsockUDS, CladefsExtentStreamPort)
+			if got == nil || got.Port != CladefsExtentStreamPort || got.Listener != wantListener {
+				t.Fatalf("cladefs stream = %+v, want {Port:%d Listener:%q}", got, CladefsExtentStreamPort, wantListener)
+			}
+			if got.Port == guestd.ControlPort || got.Port == guestd.ShellPort || got.Port == guestd.GitAuthPort || got.Port == guestd.TCPProxyPort {
+				t.Fatalf("CladefsExtentStreamPort %d collides with guestd vsock port", got.Port)
+			}
+		})
 	}
 }
