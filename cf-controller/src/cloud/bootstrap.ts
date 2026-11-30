@@ -114,8 +114,10 @@ fi
 step "installing packages"
 export DEBIAN_FRONTEND=noninteractive
 # cloud-init's and unattended-upgrades' apt runs may hold the lock a while.
+# linux-generic-hwe-24.04 upgrades Vultr's Ubuntu 24.04 GA 6.8 kernel to 6.9+
+# (7.0 HWE), which provides pidfs for cladefsd's ServeMemory Mappings backend.
 apt-get -o DPkg::Lock::Timeout=900 update -qq
-apt-get -o DPkg::Lock::Timeout=900 install -y -qq git xfsprogs nftables ca-certificates curl python3
+apt-get -o DPkg::Lock::Timeout=900 install -y -qq git xfsprogs nftables ca-certificates curl python3 linux-generic-hwe-24.04
 
 step "guarding the public network"
 # Workers listen on nothing: drop what comes in on the public interface but
@@ -307,6 +309,22 @@ STEP=joining
 # cladefsd and opens its VMs' files there, which root's home (0700) would
 # shut it out of.
 HOTBED_TOKEN=$TOKEN /usr/local/bin/hotbed worker init "$CTRL" --dir /var/lib/hotbed --user "$CMD_USER" --no-start
+install -d -m 0755 /etc/systemd/system/hotbed-worker.service.d
+cat > /etc/systemd/system/hotbed-worker.service.d/cladefsd.conf <<'EOF'
+[Unit]
+After=cladefsd.service
+Wants=cladefsd.service
+EOF
+systemctl daemon-reload
+
+if dpkg --compare-versions "$(uname -r)" lt 6.9; then
+  # Boot into the newly installed HWE kernel (>= 6.9, pidfs) before starting
+  # cladefsd and hotbed-worker; both units start automatically once it comes up.
+  systemctl enable cladefsd.service hotbed-worker.service
+  step "rebooting into HWE kernel"
+  systemctl reboot
+  exit 0
+fi
 
 step "starting cladefsd"
 systemctl enable --now cladefsd.service
