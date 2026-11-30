@@ -198,6 +198,11 @@ func TestBuildFirecrackerConfig(t *testing.T) {
 	if !strings.Contains(fc.BootSource.BootArgs, "psi=1") {
 		t.Fatalf("boot_args missing psi=1: %q", fc.BootSource.BootArgs)
 	}
+	for _, wantArg := range []string{"i8042.noaux", "i8042.nokbd", "8250.nr_uarts=1", "tsc=reliable", "no_timer_check"} {
+		if !strings.Contains(fc.BootSource.BootArgs, wantArg) {
+			t.Fatalf("boot_args missing fast-boot param %q: %q", wantArg, fc.BootSource.BootArgs)
+		}
+	}
 	if !strings.Contains(fc.BootSource.BootArgs, "ip=10.199.0.2::10.199.0.1:255.255.0.0::eth0:off") {
 		t.Fatalf("boot_args missing ip=: %q", fc.BootSource.BootArgs)
 	}
@@ -1696,19 +1701,10 @@ func TestFirecrackerMappingsMemoryBackendLifecycleAndFullRAM(t *testing.T) {
 	}
 
 	// On Linux kernels < 6.9 (no pidfs), cladefsd ServeMemory refuses VMs with
-	// DAX windows; Firecracker must fall back to legacy memory-cell (64 GiB cap)
-	// and never call ServeMemoryCell.
+	// DAX windows; Firecracker must fail hard with an actionable kernel-upgrade
+	// error rather than silently falling back to the slow UFFD memory-cell path.
 	storeOldKernel := &fakeMemoryCellStore{busyLeft: map[string]int{}}
 	flOldKernel := newFakeLauncher()
-	var oldKernelJSON []byte
-	flOldKernel.onStart = func(s ProcessSpec) error {
-		for i := range s.Args {
-			if s.Args[i] == "--config-file" && i+1 < len(s.Args) {
-				oldKernelJSON, _ = os.ReadFile(s.Args[i+1])
-			}
-		}
-		return nil
-	}
 	mgrOldKernel, err := NewManager(Config{
 		FirecrackerBin: fcBin,
 		RunDir:         shortSockDir(t),
@@ -1721,27 +1717,11 @@ func TestFirecrackerMappingsMemoryBackendLifecycleAndFullRAM(t *testing.T) {
 		t.Fatal(err)
 	}
 	mgrOldKernel.vmm.(*firecrackerVMM).supportsPidfs = func() bool { return false }
-	instOldKernel, err := mgrOldKernel.Start(ctx, LaunchSpec{ID: "ws-68", CellHostPath: "0/32", CladefsVMSock: cladefsVMSock})
-	if err != nil {
-		t.Fatalf("Start without pidfs: %v", err)
+	_, err = mgrOldKernel.Start(ctx, LaunchSpec{ID: "ws-68", CellHostPath: "0/32", CladefsVMSock: cladefsVMSock})
+	if err == nil || !strings.Contains(err.Error(), "pidfs") || !strings.Contains(err.Error(), "linux-generic-hwe-24.04") {
+		t.Fatalf("Start without pidfs err = %v, want actionable pidfs / HWE kernel upgrade error", err)
 	}
-	if len(storeOldKernel.served) != 0 {
-		t.Fatalf("ServeMemoryCell called %d times without pidfs, want 0", len(storeOldKernel.served))
-	}
-	if instOldKernel.MemMiB != MaxFirecrackerMemoryCellMiB {
-		t.Fatalf("instOldKernel.MemMiB = %d, want %d (64 GiB memory-cell cap)", instOldKernel.MemMiB, MaxFirecrackerMemoryCellMiB)
-	}
-	var parsedOld FirecrackerConfig
-	if err := json.Unmarshal(oldKernelJSON, &parsedOld); err != nil {
-		t.Fatalf("unmarshal old-kernel vm.json: %v", err)
-	}
-	if parsedOld.MemoryBackend != nil {
-		t.Fatalf("vm.json should omit memory-backend without pidfs: %+v", parsedOld.MemoryBackend)
-	}
-	if parsedOld.MemoryCell == nil || parsedOld.MemoryCell.PathOnHost != "0/901" || !parsedOld.MemoryCell.Ephemeral {
-		t.Fatalf("vm.json memory-cell without pidfs = %+v, want path=0/901 ephemeral=true", parsedOld.MemoryCell)
-	}
-	if err := mgrOldKernel.Stop(ctx, "ws-68", false); err != nil {
-		t.Fatalf("Stop old-kernel VM: %v", err)
+	if len(storeOldKernel.createdBytes) != 0 || len(storeOldKernel.served) != 0 {
+		t.Fatalf("expected no memory cell create/serve when host lacks pidfs, got created=%v served=%+v", storeOldKernel.createdBytes, storeOldKernel.served)
 	}
 }

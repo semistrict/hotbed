@@ -517,7 +517,17 @@ func (m *Manager) waitHealthy(ctx context.Context, unitName, consoleLog, fcLog s
 		if ctx.Err() != nil {
 			return checks, ctx.Err()
 		}
-		hctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		// Firecracker holds host-initiated vsock CONNECTs for ~1s before timing
+		// out when guestd is not listening yet. Using a short per-attempt
+		// deadline early in boot avoids quantizing VM readiness to 1s steps
+		// (wasting 450-600ms after guestd binds), then widens under load.
+		attemptTimeout := 250 * time.Millisecond
+		pollInterval := 50 * time.Millisecond
+		if time.Since(start) >= 5*time.Second {
+			attemptTimeout = 2 * time.Second
+			pollInterval = 100 * time.Millisecond
+		}
+		hctx, cancel := context.WithTimeout(ctx, attemptTimeout)
 		_, err := client.Health(hctx)
 		cancel()
 		checks++
@@ -551,7 +561,7 @@ func (m *Manager) waitHealthy(ctx context.Context, unitName, consoleLog, fcLog s
 		select {
 		case <-ctx.Done():
 			return checks, ctx.Err()
-		case <-time.After(100 * time.Millisecond):
+		case <-time.After(pollInterval):
 		}
 	}
 }

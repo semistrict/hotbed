@@ -133,6 +133,14 @@ func (f *firecrackerVMM) Boot(ctx context.Context, m Machine, spec LaunchSpec, c
 	if spec.MemoryBackendSock == "" && spec.MemoryCellPath == "" && f.memCells != nil {
 		switch f.memoryMode(cfg.FirecrackerBin) {
 		case fcMemBackend:
+			pidfsFn := f.supportsPidfs
+			if pidfsFn == nil {
+				pidfsFn = defaultHostSupportsPidfs
+			}
+			if !pidfsFn() {
+				freeResources()
+				return Booted{}, fmt.Errorf("vm %s: host kernel lacks pidfs (Linux 6.9+) required by cladefsd ServeMemory Mappings backend — upgrade host kernel (e.g. apt-get install -y linux-generic-hwe-24.04 && reboot)", m.ID)
+			}
 			_, memMiB := cfg.size(spec)
 			memMiB = min(memMiB, MaxFirecrackerMemMiB)
 			memCell, err := f.memCells.CreateMemoryCell(ctx, uint64(memMiB)<<20)
@@ -302,19 +310,10 @@ func (f *firecrackerVMM) memoryMode(binPath string) fcMemoryMode {
 	f.memCellMu.Unlock()
 
 	mode := fcMemNone
-	hasBackend := fileContainsBytes(binPath, []byte("memory-backend"))
-	hasCell := fileContainsBytes(binPath, []byte("memory-cell"))
-	pidfsFn := f.supportsPidfs
-	if pidfsFn == nil {
-		pidfsFn = defaultHostSupportsPidfs
-	}
 	switch {
-	case hasBackend && pidfsFn():
+	case fileContainsBytes(binPath, []byte("memory-backend")):
 		mode = fcMemBackend
-	case hasCell:
-		if hasBackend {
-			slog.Warn("host kernel lacks pidfs (< 6.9); using legacy memory-cell instead of ServeMemory Mappings backend — upgrade host kernel to 6.9+ (e.g. linux-generic-hwe-24.04) for Mappings backend and >64 GiB guest RAM")
-		}
+	case fileContainsBytes(binPath, []byte("memory-cell")):
 		mode = fcMemCell
 	}
 	f.memCellMu.Lock()
@@ -484,6 +483,11 @@ func firecrackerConfig(cfg Config, spec LaunchSpec, cid uint32, vsockUDS string,
 		"reboot=k",
 		"panic=1",
 		"psi=1",
+		"i8042.noaux",
+		"i8042.nokbd",
+		"8250.nr_uarts=1",
+		"tsc=reliable",
+		"no_timer_check",
 		"init=/hotbed-guestd",
 		"HOTBED_ROOT=cladefs:rootfs",
 	}
