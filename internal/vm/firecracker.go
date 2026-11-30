@@ -85,7 +85,7 @@ func (f *firecrackerVMM) Boot(ctx context.Context, m Machine, spec LaunchSpec, c
 
 	if spec.MemoryCellPath == "" && f.memCells != nil && f.supportsMemoryCell(cfg.FirecrackerBin) {
 		_, memMiB := cfg.size(spec)
-		memMiB = min(memMiB, MaxFirecrackerMemMiB)
+		memMiB = min(memMiB, MaxFirecrackerMemoryCellMiB)
 		memCell, err := f.memCells.CreateMemoryCell(ctx, uint64(memMiB)<<20)
 		if err != nil {
 			freeResources()
@@ -291,6 +291,11 @@ const MaxFirecrackerVCPUs = 32
 // at 3–4 GiB and leaving headroom below the device window).
 const MaxFirecrackerMemMiB = 252 * 1024
 
+// MaxFirecrackerMemoryCellMiB is the maximum guest RAM for a Firecracker VM
+// backed by a cladefs memory-cell: cladefs_core::protocol::MAX_WINDOW is
+// 64 GiB (64 << 30), so Request::Window fails with EINVAL for any larger guest.
+const MaxFirecrackerMemoryCellMiB = 64 * 1024
+
 // FirecrackerConfig matches Firecracker's --config-file JSON schema (including
 // cladefs's virtio-extent "cladefs" device array).
 type FirecrackerConfig struct {
@@ -366,7 +371,11 @@ func (m *Manager) BuildFirecrackerConfig(spec LaunchSpec, cid uint32, vsockUDS s
 func firecrackerConfig(cfg Config, spec LaunchSpec, cid uint32, vsockUDS string, netAlloc NetAlloc) FirecrackerConfig {
 	vcpus, memMiB := cfg.size(spec)
 	vcpus = min(vcpus, MaxFirecrackerVCPUs)
-	memMiB = min(memMiB, MaxFirecrackerMemMiB)
+	memLimit := MaxFirecrackerMemMiB
+	if spec.MemoryCellPath != "" {
+		memLimit = MaxFirecrackerMemoryCellMiB
+	}
+	memMiB = min(memMiB, memLimit)
 	diskBytes := spec.DiskBytes
 	if diskBytes == 0 {
 		diskBytes = cfg.DefaultDiskBytes

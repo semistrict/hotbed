@@ -1455,3 +1455,76 @@ func TestFirecrackerMemoryCellLifecycleAndCleanup(t *testing.T) {
 		t.Fatalf("deletedIDs after Reconnect reap = %v, want [0/901 0/902 0/999]", store.deletedIDs)
 	}
 }
+
+func TestFirecrackerMemoryCellClampsGuestRAMToMaxWindow(t *testing.T) {
+	ctx := t.Context()
+	ctrlSock := filepath.Join(shortSockDir(t), "ctrl.sock")
+	ln, err := net.Listen("unix", ctrlSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	srv, err := guestd.NewServer(guestd.ServerConfig{WorkDir: t.TempDir(), StateDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = srv.ServeControl(ctx, ln) }()
+
+	fcBin := filepath.Join(t.TempDir(), "firecracker")
+	if err := os.WriteFile(fcBin, []byte("firecracker-v1.18 PUT /memory-cell"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	store := &fakeMemoryCellStore{busyLeft: map[string]int{}}
+	fl := newFakeLauncher()
+	var capturedJSON []byte
+	fl.onStart = func(s ProcessSpec) error {
+		for i := range s.Args {
+			if s.Args[i] == "--config-file" && i+1 < len(s.Args) {
+				capturedJSON, _ = os.ReadFile(s.Args[i+1])
+			}
+		}
+		return nil
+	}
+	// Simulate a 192 GiB Linux host (like vultr-ams-9926) defaulting VMs to full usable RAM.
+	mgr, err := NewManager(Config{
+		FirecrackerBin: fcBin,
+		RunDir:         shortSockDir(t),
+		DisableNetwork: true,
+		DefaultMemMiB:  188 * 1024,
+	}, WithLauncher(fl), WithMemoryCells(store), WithDialerFactory(func(string) guestd.DialFunc {
+		return guestd.UnixMapDialer(map[uint32]string{guestd.ControlPort: ctrlSock})
+	}), fakeToolsDiskOpt(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	inst, err := mgr.Start(ctx, LaunchSpec{ID: "ws-big", CellHostPath: "0/20", CladefsVMSock: "/run/cladefsd/vm.sock"})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = mgr.Stop(ctx, "ws-big", false) })
+
+	if inst.MemMiB != MaxFirecrackerMemoryCellMiB {
+		t.Fatalf("inst.MemMiB = %d, want %d", inst.MemMiB, MaxFirecrackerMemoryCellMiB)
+	}
+	wantBytes := uint64(MaxFirecrackerMemoryCellMiB) << 20
+	if len(store.createdBytes) != 1 || store.createdBytes[0] != wantBytes {
+		t.Fatalf("CreateMemoryCell bytes = %v, want [%d]", store.createdBytes, wantBytes)
+	}
+	var parsed FirecrackerConfig
+	if err := json.Unmarshal(capturedJSON, &parsed); err != nil {
+		t.Fatalf("unmarshal vm.json: %v", err)
+	}
+	if parsed.MachineConfig.MemSizeMiB != MaxFirecrackerMemoryCellMiB {
+		t.Fatalf("vm.json mem_size_mib = %d, want %d", parsed.MachineConfig.MemSizeMiB, MaxFirecrackerMemoryCellMiB)
+	}
+
+	// Legacy non-memory-cell config still allows up to MaxFirecrackerMemMiB (252 GiB).
+	legacy := firecrackerConfig(Config{DefaultMemMiB: 300 * 1024}, LaunchSpec{
+		CellHostPath:  "0/21",
+		CladefsVMSock: "/run/cladefsd/vm.sock",
+	}, 10, "/tmp/v.sock", NetAlloc{})
+	if legacy.MachineConfig.MemSizeMiB != MaxFirecrackerMemMiB {
+		t.Fatalf("legacy mem_size_mib = %d, want %d", legacy.MachineConfig.MemSizeMiB, MaxFirecrackerMemMiB)
+	}
+}
