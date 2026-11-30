@@ -17,7 +17,7 @@ hotbed schedule run nightly                 # a run now; prints its session, for
 
 - **Each run is a session of its own**, `NAME-YYYYMMDD-HHMM`, with a fresh workspace of the repo
   at its branch's head, in which the command runs detached at `/work/REPO`. It takes `run`'s
-  flags (`--env`, `--mem-low`, `--mem-high`, `--kind`, `--arch`, `--runtime`). `--node HOST` is
+  flags (`--env`, `--kind`, `--arch`, `--runtime`, `--vm-cpus`, `--vm-mem`). `--node HOST` is
   also accepted to pin every run to one machine, but is **discouraged** (pinned schedules cannot
   fail over when that host is offline or busy; prefer `--arch` and resource requirements unless the
   schedule specifically needs one host). Nothing persists between runs except what the command

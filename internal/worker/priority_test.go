@@ -121,12 +121,13 @@ func TestSamePriorityDoesNotPreempt(t *testing.T) {
 // queued commands are admitted ahead of earlier-queued lower-priority commands.
 func TestQueueAdmissionOrdersByPriorityThenFIFO(t *testing.T) {
 	e, units, _, now := parkEngine(t)
-	// Queue low first (t+1), then high (t+2), each wanting 9 GiB on a 16 GiB
-	// node (admitLimit 16 GiB, so only one can start at once).
+	// Queue low first (t+1), then high (t+2), each estimating 12 GiB on a 16 GiB
+	// node (pooled growth √(12²+12²) = 17.0 GiB > 16 GiB admitLimit, so only one can start at once).
 	*now = now.Add(time.Second)
 	if _, err := e.Exec(t.Context(), &pb.RunCommandRequest{
 		Id: "q-low", WorkspaceId: "a", Args: []string{"sleep", "60"},
-		Limits: &pb.CommandLimits{Priority: -10, MemoryLowBytes: 9 << 30},
+		Limits:   &pb.CommandLimits{Priority: -10},
+		Estimate: &pb.CommandEstimate{MemoryBytes: 12 << 30},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -135,7 +136,8 @@ func TestQueueAdmissionOrdersByPriorityThenFIFO(t *testing.T) {
 	*now = now.Add(time.Second)
 	if _, err := e.Exec(t.Context(), &pb.RunCommandRequest{
 		Id: "q-high", WorkspaceId: "b", Args: []string{"sleep", "60"},
-		Limits: &pb.CommandLimits{Priority: 10, MemoryLowBytes: 9 << 30},
+		Limits:   &pb.CommandLimits{Priority: 10},
+		Estimate: &pb.CommandEstimate{MemoryBytes: 12 << 30},
 	}); err != nil {
 		t.Fatal(err)
 	}

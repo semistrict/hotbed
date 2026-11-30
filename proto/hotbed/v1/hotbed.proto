@@ -1681,8 +1681,8 @@ message CreateWorkspaceRequest {
 message Placement {
   // Pin to one node by host name. Discouraged: leave unset so the controller
   // can spread work across the cluster and avoid overloaded or offline nodes;
-  // prefer requirements (--arch, --runtime, --bench, --mem-low, --vm-cpus,
-  // --vm-mem) unless you genuinely need a specific host.
+  // prefer requirements (--arch, --runtime, --bench, --vm-cpus, --vm-mem)
+  // unless you genuinely need a specific host.
   string node = 1;
   // Only nodes of this architecture, as Resources.arch says it: amd64 or arm64.
   string arch = 2;
@@ -2313,11 +2313,11 @@ message RunCommandRequest {
   bool bench = 9;
   // The project's repo it starts in, at /work/<repo>; empty for /work.
   string repo = 10;
-  // vCPUs its VM's guest sees; 0 for the node's default. It sizes the VM
-  // only: admission goes by what commands are measured to use. vm runtime
-  // only.
+  // vCPUs its VM's guest sees; 0 for all usable host CPUs (up to 32 on
+  // Firecracker). It sizes the VM only: admission goes by what commands are
+  // measured to use. vm runtime only.
   int32 vm_cpus = 11;
-  // Memory its VM's guest sees, such as 16G; 0 for the node's default. It
+  // Memory its VM's guest sees, such as 16G; 0 for all usable host RAM. It
   // sizes the VM only, as vm_cpus does. vm runtime only.
   int64 vm_memory_bytes = 12 [(param) = {
     name: "vm-mem"
@@ -3883,7 +3883,10 @@ service ScheduleService {
         "schedule.command.repo",
         "schedule.command.tty",
         "schedule.command.estimate",
-        "schedule.command.placement"
+        "schedule.command.placement",
+        "schedule.command.limits.cpu_weight",
+        "schedule.command.limits.memory_low_bytes",
+        "schedule.command.limits.memory_high_bytes"
       ]
       params: [
         {
@@ -3979,8 +3982,8 @@ message ScheduledCommand {
     hook: "CheckoutRepo"
   }];
   // Pin every run to this node by host name (discouraged: prefer --arch,
-  // --bench, --mem-low, --vm-cpus, or --vm-mem so the controller can place
-  // runs across nodes and ride out outages).
+  // --bench, --vm-cpus, or --vm-mem so the controller can place runs across
+  // nodes and ride out outages).
   string node = 4;
   // Puts every run on nodes of this architecture (amd64, arm64); otherwise
   // the controller places each like any run (Placement).

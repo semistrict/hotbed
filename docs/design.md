@@ -296,10 +296,10 @@ it runs in, and whatever earlier commands wrote stays on their node.
 `cf-controller/src/placement.ts` decides. It leaves out nodes the run cannot use: offline, on another build than
 the controller's (it follows within minutes; until then a run waits for it, retryably), not
 keeping the project's bases, not `--arch`, without measurement CPUs for `--bench`, without the
-`--runtime` asked, or with less RAM than `--mem-low` (or than `--vm-cpus`/`--vm-mem` ask; a
+`--runtime` asked, or with fewer CPUs/RAM than `--vm-cpus`/`--vm-mem` ask (a
 measurement's VM, no more vCPUs than measurement CPUs). A refusal names, for each node, the
 requirement that excluded it (`ubu1 has no measurement CPUs (--bench)`). Each node left weighs its load (CPU busy, plus queued commands
-per CPU, plus 1 when `--mem-low` does not fit now), plus 0.3 when the session has no workspace
+per CPU, plus 1 when `--mem` does not fit now), plus 0.3 when the session has no workspace
 there (a fresh fork rebuilds what the session had compiled), plus 0.5 more when neither the
 node nor the cluster has a warm base of the project for its arch and runtime (its first build is from nothing), plus 10 when its newest base failed with none
 warm; the least wins. So a session stays put until its node is clearly busier, and a saturated
@@ -352,9 +352,9 @@ or tracing packages.
   until the VM an earlier command ran in has stopped. A VM booted before any command ran in it (to
   prepare the workspace, sync a checkout, list files or open a shell) is fresh: the next command
   may run in it, and it stops after 30s unused, even for a command still queued for room, which
-  boots its own once admitted. `--vm-cpus` and
-  `--vm-mem` size a command's VM (else the node's defaults); they size the VM only, and admission
-  keeps going by measured use. A workspace's disk is an ephemeral cell, which cladefs never forks
+  boots its own once admitted. By default each VM gets all usable host CPUs (up to 32 on
+  Firecracker, all CPUs on macOS) and all usable host RAM; `--vm-cpus` and `--vm-mem` optionally
+  override a command's VM size, and admission keeps going by measured use. A workspace's disk is an ephemeral cell, which cladefs never forks
   (its doc-25), so a VM cannot run on a copy of it: a command that is not to wait runs with
   `--fork`, in a throwaway workspace of its own forked from the base (see Placement).
 - **A fixed path.** Inside its root, every project's repos sit at `/work/<repo>`

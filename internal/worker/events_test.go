@@ -234,12 +234,21 @@ func TestWaitingIsAnEventWhenItsKindChanges(t *testing.T) {
 		ws, err := eng.Workspace("ws1")
 		return err == nil && ws.State == pb.WorkspaceState_WORKSPACE_STATE_IDLE
 	})
-	big, err := eng.Exec(ctx, &pb.RunCommandRequest{WorkspaceId: "ws1", Args: []string{"true"}, Limits: &pb.CommandLimits{MemoryLowBytes: 15 << 30}})
+	holder, err := eng.Exec(ctx, &pb.RunCommandRequest{WorkspaceId: "ws1", Args: []string{"sleep", "60"}, Estimate: &pb.CommandEstimate{MemoryBytes: 12 << 30}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Another command running and ending changes how much memory is left.
-	small, err := eng.Exec(ctx, &pb.RunCommandRequest{WorkspaceId: "ws1", Args: []string{"sleep", "1"}, Limits: &pb.CommandLimits{MemoryLowBytes: 1 << 30}})
+	t.Cleanup(func() { _, _ = eng.Stop(context.WithoutCancel(ctx), holder.Id, "done") })
+	eventually(t, "the holder command to start", func() bool {
+		c, ok := eng.Command(holder.Id)
+		return ok && c.State == pb.CommandState_COMMAND_STATE_RUNNING
+	})
+	big, err := eng.Exec(ctx, &pb.RunCommandRequest{WorkspaceId: "ws1", Args: []string{"true"}, Estimate: &pb.CommandEstimate{MemoryBytes: 15 << 30}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Another command running and ending changes how much memory is reserved while big waits.
+	small, err := eng.Exec(ctx, &pb.RunCommandRequest{WorkspaceId: "ws1", Args: []string{"sleep", "1"}, Estimate: &pb.CommandEstimate{MemoryBytes: 2 << 30}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,8 +269,14 @@ func TestWaitingIsAnEventWhenItsKindChanges(t *testing.T) {
 	if len(waits) != 1 || !strings.HasPrefix(waits[0], "waiting for memory") {
 		t.Errorf("waiting events of the big command = %q, want one, for memory", waits)
 	}
-	if h := eng.Heartbeat("c"); len(h.Commands) != 1 || !strings.HasPrefix(h.Commands[0].Reason, "waiting for memory: needs 15.0 GiB") {
-		t.Errorf("heartbeat's commands = %v, want the big one with its reason", h.Commands)
+	var bigInHB *pb.CommandUsage
+	for _, c := range eng.Heartbeat("c").Commands {
+		if c.Id == big.Id {
+			bigInHB = c
+		}
+	}
+	if bigInHB == nil || !strings.HasPrefix(bigInHB.Reason, "waiting for memory: needs 15.0 GiB") {
+		t.Errorf("heartbeat's big command = %v, want waiting for memory: needs 15.0 GiB", bigInHB)
 	}
 }
 

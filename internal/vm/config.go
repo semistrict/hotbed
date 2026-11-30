@@ -24,6 +24,8 @@ const (
 	DefaultDAXWindowBytes      = 16 << 30
 	DefaultDAXPrivateMaxBytes  = 512 << 20
 	DefaultCacheType           = "Unsafe"
+	// DefaultMemMiB is the fallback guest RAM when neither the host's usable
+	// memory nor an explicit per-node override was supplied.
 	DefaultMemMiB              = 4096
 	DefaultNofile              = 65536
 	DefaultBootTimeout         = 30 * time.Second
@@ -83,7 +85,9 @@ func (c Config) Normalized() Config {
 		c.VMUser = DefaultVMUser
 	}
 	if c.DefaultVCPUs <= 0 {
-		c.DefaultVCPUs = min(max(runtime.NumCPU(), 2), 8)
+		// Default to all host CPUs; firecrackerConfig clamps to
+		// MaxFirecrackerVCPUs (32) while machined takes every CPU on the Mac.
+		c.DefaultVCPUs = max(runtime.NumCPU(), 1)
 	}
 	if c.DefaultMemMiB <= 0 {
 		c.DefaultMemMiB = DefaultMemMiB

@@ -427,21 +427,18 @@ Schedule a command, or replace the scheduled command of that name. Each run gets
 | `NAME` |  | Lowercase words joined by dashes, such as cladefs-nightly; each run's session is NAME-YYYYMMDD-HHMM. |
 | `--cron` |  | When it runs: five-field cron (minute hour day-of-month month day-of-week) in the controller's time zone, such as '0 2 * * *'; CRON_TZ=ZONE in front for another zone. A slot that passes while the controller is down is missed, not run late, and a slot that comes while the previous run is in progress is skipped. |
 | `-r`, `--repo` | `HOTBED_REPO` | The repo its runs work in (default: HOTBED_REPO, or the one this git checkout is of). |
-| `--node` |  | Pin every run to this node by host name (discouraged: prefer --arch, --bench, --mem-low, --vm-cpus, or --vm-mem so the controller can place runs across nodes and ride out outages). |
+| `--node` |  | Pin every run to this node by host name (discouraged: prefer --arch, --bench, --vm-cpus, or --vm-mem so the controller can place runs across nodes and ride out outages). |
 | `--arch` |  | Puts every run on nodes of this architecture (amd64, arm64); otherwise the controller places each like any run (Placement). |
 | `ARGS` |  | The command, after --; it runs at /work/REPO, as with hotbed run. |
 | `--env` |  | KEY=VALUE for the command. Repeatable. |
 | `--kind` |  | What it is, for history and build metrics: build, test, check, server or shell. |
-| `--cpu-weight` |  | cgroup cpu.weight: the share of contended CPU (1-10000). |
-| `--mem-low` |  | cgroup memory.low: guaranteed, such as 2G; admission waits until it fits. |
-| `--mem-high` |  | cgroup memory.high, such as 8G: past it the command is throttled and swapped; 0 for none. |
 | `--soft-limit` |  | How long it runs before it is paused unless it has ended, such as 10m, counted from its start and again from each time an agent starts waiting on it (FollowLog with wait); 0 for no soft limit. |
 | `--hard-limit` |  | How long after its start it is stopped, paused or not, such as 2h; 0 for none. |
 | `--priority` |  | Scheduling priority: low (-10), normal (0), high (10), urgent (20), or an integer from -100 to 100. Higher is admitted first; nothing running is preempted for it. |
 | `--keep-idle` |  | Keep it running while it holds over a quarter of the node's memory for work and keeps under half a core busy, which otherwise stops it as idle after five minutes: for a command that rightly holds much memory while idle. |
 | `--bench` |  | Run it as a measurement: alone among measurements on the node, once running work leaves it room, on CPUs no other command uses, isolated for its whole run, never swapped or parked. |
-| `--vm-cpus` |  | vCPUs its VM's guest sees; 0 for the node's default. It sizes the VM only: admission goes by what commands are measured to use. vm runtime only. |
-| `--vm-mem` |  | Memory its VM's guest sees, such as 16G; 0 for the node's default. It sizes the VM only, as vm_cpus does. vm runtime only. |
+| `--vm-cpus` |  | vCPUs its VM's guest sees; 0 for all usable host CPUs (up to 32 on Firecracker). It sizes the VM only: admission goes by what commands are measured to use. vm runtime only. |
+| `--vm-mem` |  | Memory its VM's guest sees, such as 16G; 0 for all usable host RAM. It sizes the VM only, as vm_cpus does. vm runtime only. |
 | `--no-capture` |  | Opt this command out of triggering an auto-capture of its workspace as the project's shared base. |
 | `-d`, `--description` |  | Short text description of what this command does (required for detached / long-running commands; also used to generate a readable command ID slug). |
 | `--paused` |  | Add it paused. |

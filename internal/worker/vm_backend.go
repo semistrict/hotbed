@@ -51,6 +51,8 @@ type VMBackend struct {
 
 	mu           sync.Mutex
 	cfg          statedir.VMConfig
+	hostVCPUs    int // host-derived default vCPUs when cfg.VCPUs == 0
+	hostMemMiB   int // host-derived default guest RAM (MiB) when cfg.MemMiB == 0
 	wsCells      map[string]cladefs.CellRef // wsID -> forked cell ref
 	wsCapture    map[string]bool            // wsID -> true while cell is a bucket-backed uncaptured cell on cladefsd
 	activeBuilds map[string]struct{}        // in-flight base-* / prov-* VM IDs owned by this worker
@@ -233,6 +235,52 @@ func (b *VMBackend) settings() cladefsSettings {
 	return cladefsSettings{tenant: cfg.TenantID, peerAddr: cfg.CladefsPeerAddr}
 }
 
+// SetHostDefaults records the host's usable vCPU count and memory (MiB) to use
+// for newly booted VMs whenever no explicit per-node override (vm.vcpus /
+// vm.mem_mib) is configured.
+func (b *VMBackend) SetHostDefaults(vcpus, memMiB int) {
+	b.mu.Lock()
+	b.hostVCPUs = vcpus
+	b.hostMemMiB = memMiB
+	cfg := b.cfg
+	if cfg.DNSServers != nil {
+		cfg.DNSServers = slices.Clone(cfg.DNSServers)
+	}
+	effVCPUs := cmp.Or(cfg.VCPUs, b.hostVCPUs)
+	effMemMiB := cmp.Or(cfg.MemMiB, b.hostMemMiB)
+	b.mu.Unlock()
+	b.pushManagerConfig(cfg, effVCPUs, effMemMiB)
+}
+
+// EffectiveMemMiB returns the default guest RAM (MiB) for new VMs: an explicit
+// per-node vm.mem_mib override if set, else the host's usable memory.
+func (b *VMBackend) EffectiveMemMiB() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return cmp.Or(b.cfg.MemMiB, b.hostMemMiB)
+}
+
+func (b *VMBackend) pushManagerConfig(cfg statedir.VMConfig, vcpus, memMiB int) {
+	if b.mgr == nil {
+		return
+	}
+	b.mgr.UpdateConfig(vm.Config{
+		FirecrackerBin:     cfg.FirecrackerBin,
+		KernelPath:         cfg.KernelPath,
+		GuestdBin:          cfg.GuestdBin,
+		VMUser:             cfg.VMUser,
+		DefaultVCPUs:       vcpus,
+		DefaultMemMiB:      memMiB,
+		DefaultDiskBytes:   cfg.DiskBytes,
+		DAXWindowBytes:     cfg.DAXWindowBytes,
+		DAXPrivateMaxBytes: cfg.DAXPrivateMaxBytes,
+		DisableDAX:         cfg.DisableDAX,
+		CacheType:          cfg.CacheType,
+		DNSServers:         cfg.DNSServers,
+		Nofile:             cfg.Nofile,
+	})
+}
+
 // UpdateConfig hot-reloads VM tuning, kernel path, guestd binary path, DNS,
 // peer address, and default-runtime flag for all subsequent VM boots and base
 // builds without disrupting running VMs.
@@ -245,24 +293,40 @@ func (b *VMBackend) UpdateConfig(cfg statedir.VMConfig) {
 		cfg.DNSServers = slices.Clone(cfg.DNSServers)
 	}
 	b.cfg = cfg
+	effVCPUs := cmp.Or(cfg.VCPUs, b.hostVCPUs)
+	effMemMiB := cmp.Or(cfg.MemMiB, b.hostMemMiB)
 	b.mu.Unlock()
-	if b.mgr != nil {
-		b.mgr.UpdateConfig(vm.Config{
-			FirecrackerBin:     cfg.FirecrackerBin,
-			KernelPath:         cfg.KernelPath,
-			GuestdBin:          cfg.GuestdBin,
-			VMUser:             cfg.VMUser,
-			DefaultVCPUs:       cfg.VCPUs,
-			DefaultMemMiB:      cfg.MemMiB,
-			DefaultDiskBytes:   cfg.DiskBytes,
-			DAXWindowBytes:     cfg.DAXWindowBytes,
-			DAXPrivateMaxBytes: cfg.DAXPrivateMaxBytes,
-			DisableDAX:         cfg.DisableDAX,
-			CacheType:          cfg.CacheType,
-			DNSServers:         cfg.DNSServers,
-			Nofile:             cfg.Nofile,
-		})
+	b.pushManagerConfig(cfg, effVCPUs, effMemMiB)
+}
+
+// defaultVMSize computes the default VM size from the host's reported
+// resources: all usable CPUs (capped at Firecracker's 32-vCPU KVM limit) and
+// all usable host memory (on Linux, res.MemoryBytes is already the work slice
+// budget after deducting OS headroom, cladefsd reserve, and zram footprint; on
+// macOS, where there is no cgroup slice, reserve max(total/8, 2 GiB) for the
+// OS and desktop).
+func defaultVMSize(res *pb.Resources, onMachined bool) (vcpus, memMiB int) {
+	if res == nil {
+		return 0, 0
 	}
+	if cpus := int(res.GetCpus()); cpus > 0 {
+		vcpus = cpus
+		if !onMachined {
+			vcpus = min(vcpus, vm.MaxFirecrackerVCPUs)
+		}
+	}
+	if memBytes := res.GetMemoryBytes(); memBytes > 0 {
+		usable := memBytes
+		if onMachined {
+			room := min(max(memBytes/8, 2<<30), memBytes/2)
+			usable = memBytes - room
+		}
+		memMiB = max(int(usable>>20), int(minVMMemory>>20))
+		if !onMachined {
+			memMiB = min(memMiB, vm.MaxFirecrackerMemMiB)
+		}
+	}
+	return vcpus, memMiB
 }
 
 func (b *VMBackend) applyConfig(cfg statedir.WorkerConfig) {

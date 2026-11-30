@@ -793,18 +793,15 @@ send:
 // commandFlags are what a command is run with, by hotbed run and by a
 // scheduled command alike.
 type commandFlags struct {
-	CPUWeight int      `default:"100" help:"Share of contended CPU (cgroup cpu.weight, 1-10000)."`
 	Priority  string   `default:"normal" help:"Scheduling priority: low (-10), normal (0), high (10), urgent (20), or an integer from -100 to 100. Higher priority is admitted first; nothing running is preempted for it."`
-	MemLow    string   `default:"0" help:"Memory guaranteed to the command (memory.low), such as 2G; it waits until that fits."`
-	MemHigh   string   `default:"0" help:"Memory past which it is throttled and swapped (memory.high), such as 8G; 0 for none."`
 	Env       []string `help:"KEY=VALUE for the command. Repeatable."`
 	Kind      string   `enum:",build,test,check,server,shell" default:"" help:"What it is, for history and build metrics: build, test, check, server or shell (default: server when --port is set, otherwise shell; pass build, test, check or server explicitly when classifying runs)."`
 	Bench     bool     `help:"Run it as a measurement: alone among measurements on the node, once running work leaves it room, on the node's measurement CPUs, which no other command uses meanwhile, isolated for its whole run (cache, memory bandwidth, IRQs, others' clocks and disk IO where the node has them), never swapped or parked. It fails if the isolation was lost."`
 	SoftLimit string   `help:"Pause the command (freeze it, its memory to swap) once it has run this long without ending, such as 10m: counted from its start and again each time you wait on it (attached run, hotbed logs -f), which resumes it. 0 for none (default: 10m attached, none detached, scheduled or --bench)."`
 	HardLimit string   `help:"Stop the command this long after it started, paused or not, such as 2h; 0 for none, unless it has a soft limit (default: 2h attached or with a soft limit, else none)."`
 	KeepIdle  bool     `help:"Keep the command running while it holds over a quarter of the node's memory for work and keeps under half a core busy, which otherwise stops it as idle after 5 minutes: for one that rightly holds much memory while idle."`
-	VMCPUs      int      `name:"vm-cpus" help:"vCPUs its VM's guest sees (default: the node's). It sizes the VM only: admission goes by what commands are measured to use. vm runtime only."`
-	VMMem       string   `name:"vm-mem" default:"0" help:"Memory its VM's guest sees, such as 16G (default: the node's). It sizes the VM only, as --vm-cpus does. vm runtime only."`
+	VMCPUs      int      `name:"vm-cpus" help:"vCPUs its VM's guest sees (default: all usable host CPUs, up to 32 on Firecracker). It sizes the VM only: admission goes by what commands are measured to use. vm runtime only."`
+	VMMem       string   `name:"vm-mem" default:"0" help:"Memory its VM's guest sees, such as 16G (default: all usable host RAM). It sizes the VM only, as --vm-cpus does. vm runtime only."`
 	Description string   `name:"description" short:"d" help:"Short text description of what this command does (required for --detach / long-running commands; displayed in ps/poll/cockpit and used to generate the command's ID slug)."`
 }
 
@@ -820,7 +817,7 @@ const (
 // placementFlags narrow where a run may go; the controller picks among
 // the nodes left.
 type placementFlags struct {
-	Node    string `help:"Pin to one node by host name (discouraged: prefer --arch, --runtime, --bench, --mem-low, --vm-cpus, or --vm-mem so the controller can balance load and avoid offline nodes)."`
+	Node    string `help:"Pin to one node by host name (discouraged: prefer --arch, --runtime, --bench, --vm-cpus, or --vm-mem so the controller can balance load and avoid offline nodes)."`
 	Arch    string `enum:",amd64,arm64" default:"" help:"Run only on nodes of this architecture: amd64 or arm64."`
 	Runtime string `enum:",vm,cladefs" default:"" help:"Execution runtime: vm (Firecracker + cladefs) or cladefs (host FUSE + cladefs)."`
 }
@@ -858,7 +855,7 @@ func (c *runCmd) workspaceNode(ctx context.Context, d deps, session, id string) 
 
 func (p placementFlags) warnPinned(stderr io.Writer) {
 	if p.Node != "" {
-		fmt.Fprintf(stderr, "hotbed: warning: pinning --node %s is discouraged; prefer requirements (--arch, --runtime, --bench, --mem-low, --vm-cpus, --vm-mem) so the controller can balance load\n", p.Node)
+		fmt.Fprintf(stderr, "hotbed: warning: pinning --node %s is discouraged; prefer requirements (--arch, --runtime, --bench, --vm-cpus, --vm-mem) so the controller can balance load\n", p.Node)
 	}
 }
 
@@ -894,14 +891,6 @@ func (f commandFlags) request(args []string, example string, attached bool) (*pb
 	if !attached && desc == "" {
 		return nil, api.Errorf(api.CodeInvalidArgs, "a detached (long-running) command needs --description (-d): a short text description of what it does").
 			WithSuggestion(`pass -d "short description" (e.g. -d "run integration tests" or -d "vite dev server")`)
-	}
-	low, err := parseSize(f.MemLow)
-	if err != nil {
-		return nil, err
-	}
-	high, err := parseSize(f.MemHigh)
-	if err != nil {
-		return nil, err
 	}
 	vmMem, err := parseSize(f.VMMem)
 	if err != nil {
@@ -945,7 +934,6 @@ func (f commandFlags) request(args []string, example string, attached bool) (*pb
 		Description: desc,
 		VmCpus:      int32(f.VMCPUs), VmMemoryBytes: vmMem,
 		Limits: &pb.CommandLimits{
-			CpuWeight: int32(f.CPUWeight), MemoryLowBytes: low, MemoryHighBytes: high,
 			SoftLimitSeconds: int64(soft / time.Second), HardLimitSeconds: int64(hard / time.Second),
 			Priority: priority, KeepIdle: f.KeepIdle,
 		},

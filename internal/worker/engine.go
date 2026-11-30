@@ -702,6 +702,8 @@ func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 		slog.Warn("forgetting what the node knew of its projects' setups", "err", err)
 	}
 	if cfg.VM != nil {
+		vcpus, memMiB := defaultVMSize(e.resources, cfg.VM.OnMachined())
+		cfg.VM.SetHostDefaults(vcpus, memMiB)
 		if cfg.Runtime == nil {
 			e.cfg.Runtime = cfg.VM.Runtime()
 		}

@@ -135,9 +135,12 @@ func (e *Engine) Exec(_ context.Context, req *pb.RunCommandRequest) (*pb.Command
 		return nil, api.Errorf(api.CodeInvalidArgs, "priority %d out of range [%d, %d]", limits.Priority, minPriority, maxPriority).
 			WithSuggestion("pass low (-10), normal (0), high (10), urgent (20), or an integer from -100 to 100")
 	}
-	if limits.CpuWeight == 0 {
-		limits.CpuWeight = 100
-	}
+	// Per-command CPU and memory cgroup limits are not enforced on user
+	// commands: builds use the full machine and the node-level backstop and
+	// admission gate protect the host.
+	limits.CpuWeight = 100
+	limits.MemoryLowBytes = 0
+	limits.MemoryHighBytes = 0
 	if err := e.checkVMRequestLocked(req); err != nil {
 		return nil, err
 	}
@@ -780,7 +783,7 @@ func (e *Engine) reportedMemUsedLocked(mem sysinfo.Mem) int64 {
 func (e *Engine) memoryBudgetBytes(isVM bool, vmMemory, memHigh int64) int64 {
 	budget := e.resources.GetMemoryBytes()
 	if isVM && vmMemory <= 0 && e.cfg.VM != nil {
-		if mib := e.cfg.VM.configSnapshot().MemMiB; mib > 0 {
+		if mib := e.cfg.VM.EffectiveMemMiB(); mib > 0 {
 			vmMemory = int64(mib) << 20
 		}
 	}
@@ -1284,11 +1287,23 @@ func (e *Engine) admit(ctx context.Context) {
 			e.lastFocusSession = e.focusSessionLocked()
 		}
 		finishAdmit()
-		share := fmt.Sprintf("weight %d", cmd.Limits.CpuWeight)
+		var parts []string
 		if cmd.Bench {
-			share = "measurement on CPUs " + e.cfg.Bench.CPUs().String()
+			parts = append(parts, "measurement on CPUs "+e.cfg.Bench.CPUs().String())
 		}
-		cmd.Timeline = append(cmd.Timeline, &pb.CommandEvent{At: now, What: "admitted", Detail: fmt.Sprintf("%s · low %s · high %s%s", share, limit(cmd.Limits.MemoryLowBytes), limit(cmd.Limits.MemoryHighBytes), booted)})
+		if cmd.Limits.GetCpuWeight() > 0 && cmd.Limits.GetCpuWeight() != 100 {
+			parts = append(parts, fmt.Sprintf("weight %d", cmd.Limits.GetCpuWeight()))
+		}
+		if cmd.Limits.GetMemoryLowBytes() > 0 {
+			parts = append(parts, "low "+limit(cmd.Limits.GetMemoryLowBytes()))
+		}
+		if cmd.Limits.GetMemoryHighBytes() > 0 {
+			parts = append(parts, "high "+limit(cmd.Limits.GetMemoryHighBytes()))
+		}
+		if booted != "" {
+			parts = append(parts, strings.TrimPrefix(booted, " · "))
+		}
+		cmd.Timeline = append(cmd.Timeline, &pb.CommandEvent{At: now, What: "admitted", Detail: strings.Join(parts, " · ")})
 		ch := change{what: "admitted"}
 		switch {
 		case cmd.Bench:
@@ -1618,15 +1633,21 @@ func (e *Engine) guestSpec(c *command) (runtime.CommandSpec, error) {
 		env, pathPrefix = e.workspaceEnv(env, pathPrefix)
 	}
 	user, _, _ := e.guestIdentity()
+	var cpuWeight int
+	var memLow, memHigh int64
+	if c.isFreshen() {
+		cpuWeight = int(cmd.Limits.GetCpuWeight())
+		memLow = cmd.Limits.GetMemoryLowBytes()
+	}
 	return runtime.CommandSpec{
 		ID:         cmd.Id,
 		Argv:       cmd.Args,
 		Dir:        c.rec.Dir,
 		Env:        append(env, guestPath(pathPrefix)),
 		User:       user,
-		CPUWeight:  int(cmd.Limits.CpuWeight),
-		MemoryLow:  cmd.Limits.MemoryLowBytes,
-		MemoryHigh: cmd.Limits.MemoryHighBytes,
+		CPUWeight:  cpuWeight,
+		MemoryLow:  memLow,
+		MemoryHigh: memHigh,
 		LogPath:    logPath,
 		VM:         e.vmBoot(c),
 		TTY:        cmd.Tty,
@@ -1669,6 +1690,12 @@ func (e *Engine) unitSpec(c *command) (unit.Spec, error) {
 			props = append(props, "IOSchedulingClass=idle")
 		}
 	}
+	var cpuWeight int
+	var memLow int64
+	if c.isFreshen() {
+		cpuWeight = int(cmd.Limits.GetCpuWeight())
+		memLow = cmd.Limits.GetMemoryLowBytes()
+	}
 	spec := unit.Spec{
 		Name:         c.unitName(),
 		Slice:        e.sliceOf(c),
@@ -1678,9 +1705,8 @@ func (e *Engine) unitSpec(c *command) (unit.Spec, error) {
 		User:         e.cfg.User,
 		Env:          e.commandEnv(c),
 		PathPrefix:   cachePath,
-		CPUWeight:    int(cmd.Limits.CpuWeight),
-		MemoryLow:    cmd.Limits.MemoryLowBytes,
-		MemoryHigh:   cmd.Limits.MemoryHighBytes,
+		CPUWeight:    cpuWeight,
+		MemoryLow:    memLow,
 		Log:          logPath,
 		NoSwap:       cmd.Bench,
 		Capabilities: []string{"CAP_PERFMON"},

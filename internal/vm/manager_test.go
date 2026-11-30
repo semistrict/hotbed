@@ -1262,3 +1262,22 @@ func TestManagerStartFailsOnAGuestWhoseConsoleIsSilent(t *testing.T) {
 		t.Fatalf("Start of a hung guest took %s, want about BootTimeout (1s)", took)
 	}
 }
+
+func TestFirecrackerConfigClampsLargeHostDefaults(t *testing.T) {
+	cfg := Config{DefaultVCPUs: 48, DefaultMemMiB: 300 * 1024}.Normalized()
+	fc := firecrackerConfig(cfg, LaunchSpec{
+		ID:            "ws-huge",
+		CellHostPath:  "/mnt/cells/ws-huge",
+		CladefsVMSock: "/run/cladefsd/vm.sock",
+		ToolsDiskPath: "/tmp/tools.ext4",
+	}, 3, "/tmp/vsock.sock", NetAlloc{})
+	if fc.MachineConfig.VCPUCount != MaxFirecrackerVCPUs {
+		t.Fatalf("vcpu_count = %d, want %d", fc.MachineConfig.VCPUCount, MaxFirecrackerVCPUs)
+	}
+	if fc.MachineConfig.MemSizeMiB != MaxFirecrackerMemMiB {
+		t.Fatalf("mem_size_mib = %d, want %d", fc.MachineConfig.MemSizeMiB, MaxFirecrackerMemMiB)
+	}
+	if want := fmt.Sprintf("HOTBED_VCPUS=%d", MaxFirecrackerVCPUs); !strings.Contains(fc.BootSource.BootArgs, want) {
+		t.Fatalf("boot_args = %q, want %q", fc.BootSource.BootArgs, want)
+	}
+}

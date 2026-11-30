@@ -365,7 +365,7 @@ export function createScheduleService(
 			if (changed) reminders.push(setupStepsReminder(project));
 			if (sc.node) {
 				reminders.push(
-					`warning: pinning schedule ${sc.name} to --node ${sc.node} is discouraged (runs cannot fail over if ${sc.node} is offline or busy); prefer requirements (--arch, --bench, --mem-low, --vm-cpus, --vm-mem) unless you specifically need that host`,
+					`warning: pinning schedule ${sc.name} to --node ${sc.node} is discouraged (runs cannot fail over if ${sc.node} is offline or busy); prefer requirements (--arch, --bench, --vm-cpus, --vm-mem) unless you specifically need that host`,
 				);
 			}
 			if (reminders.length > 0) out.reminder = reminders.join("\n");

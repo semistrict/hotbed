@@ -213,7 +213,7 @@ func TestRunPassesOverANodeThatCannotTakeIt(t *testing.T) {
 }
 
 // Each command carries the placement decision that put it on its node — both
-// what the caller asked for (--node, --mem-low, --fork, --no-sync, or any node)
+// what the caller asked for (--node, --arch, --mem, --fork, --no-sync, or any node)
 // and every candidate node weighed — through live state and ended history.
 func TestCommandRecordsPlacementDecisionAndRequirements(t *testing.T) {
 	t.Parallel()
@@ -231,8 +231,8 @@ func TestCommandRecordsPlacementDecisionAndRequirements(t *testing.T) {
 	if node, _ := c.ranOn(S, "base\n", "--", "cat", "src/lib.txt"); node != "mini" {
 		t.Fatalf("unconstrained run went to %s, want mini", node)
 	}
-	// Constrained + fork + mem-low run: goes to asahimbp despite load, records constraints.
-	if node, _ := c.ranOn(S, "base\n", "--arch", "arm64", "--mem-low", "1G", "--fork", "--", "cat", "src/lib.txt"); node != "asahimbp" {
+	// Constrained + fork + mem estimate run: goes to asahimbp despite load, records constraints.
+	if node, _ := c.ranOn(S, "base\n", "--arch", "arm64", "--mem", "1G", "--fork", "--", "cat", "src/lib.txt"); node != "asahimbp" {
 		t.Fatalf("constrained run went to %s, want asahimbp", node)
 	}
 	// Explicitly pinned --node run: goes to asahimbp despite load, records --node and reason.
@@ -262,7 +262,7 @@ func TestCommandRecordsPlacementDecisionAndRequirements(t *testing.T) {
 	if constrained == nil || constrained.GetHostname() != "asahimbp" || constrained.GetReason() != "the least costly node" {
 		t.Fatalf("constrained command placement = %+v, want asahimbp / least costly", constrained)
 	}
-	if constrained.GetRequest().GetArch() != "arm64" || constrained.GetRequest().GetMemoryLowBytes() != 1<<30 || !constrained.GetThrowaway() || constrained.GetNoSync() {
+	if constrained.GetRequest().GetArch() != "arm64" || constrained.GetRequest().GetMemoryEstimateBytes() != 1<<30 || !constrained.GetThrowaway() || constrained.GetNoSync() {
 		t.Errorf("constrained command request = %+v, noSync=%v throwaway=%v", constrained.GetRequest(), constrained.GetNoSync(), constrained.GetThrowaway())
 	}
 
@@ -285,7 +285,7 @@ func TestCommandRecordsPlacementDecisionAndRequirements(t *testing.T) {
 	if est <= 0 || est >= 1<<20 {
 		t.Fatalf("the pinned run's placement expects a new workspace to need %d bytes, want the earlier forks' few KiB", est)
 	}
-	if !strings.Contains(out, "[any node]") || !strings.Contains(out, "[--arch arm64 --mem-low 1.0 GiB --fork]") || !strings.Contains(out, fmt.Sprintf("[--node asahimbp disk ~%d B --fork]", est)) {
+	if !strings.Contains(out, "[any node]") || !strings.Contains(out, "[--arch arm64 --mem 1.0 GiB --fork]") || !strings.Contains(out, fmt.Sprintf("[--node asahimbp disk ~%d B --fork]", est)) {
 		t.Errorf("placements output missing request summary:\n%s", out)
 	}
 }

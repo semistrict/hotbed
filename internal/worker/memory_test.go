@@ -280,22 +280,32 @@ func TestFreshenAdmitsWhenIdleEvenIfGuaranteeExceedsMemAvailable(t *testing.T) {
 		}
 	})
 
-	t.Run("explicit --mem-low command still enforces physical headroom", func(t *testing.T) {
+	t.Run("Exec strips user CPU and memory limits and does not enforce them", func(t *testing.T) {
 		e, units, sys, _ := parkEngine(t)
-		// 10 GiB used of 16 GiB (62.5%, under parkAt) -> 6 GiB physically available.
+		// 10 GiB used of 16 GiB (62.5%, under fullAt) -> 6 GiB physically available.
 		sys.SetUsed(10 << 30)
-		if _, err := e.Exec(t.Context(), &pb.RunCommandRequest{
-			Id: "explicit-8g", WorkspaceId: "a", Args: []string{"sleep", "60"},
-			Limits: &pb.CommandLimits{MemoryLowBytes: 8 << 30},
-		}); err != nil {
+		got, err := e.Exec(t.Context(), &pb.RunCommandRequest{
+			Id: "no-limits", WorkspaceId: "a", Args: []string{"sleep", "60"},
+			Limits: &pb.CommandLimits{CpuWeight: 50, MemoryLowBytes: 8 << 30, MemoryHighBytes: 4 << 30},
+		})
+		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { units.Stop(context.WithoutCancel(t.Context()), "hotbed-explicit-8g") })
-
+		t.Cleanup(func() { units.Stop(context.WithoutCancel(t.Context()), "hotbed-no-limits") })
+		if got.Limits.GetMemoryLowBytes() != 0 || got.Limits.GetMemoryHighBytes() != 0 || got.Limits.GetCpuWeight() != 100 {
+			t.Fatalf("Exec preserved per-command limits: %+v", got.Limits)
+		}
 		e.step(t.Context())
-		cmd := e.commands["explicit-8g"].cmd()
-		if cmd.State != queued || !strings.Contains(cmd.Reason, "physically available") {
-			t.Fatalf("explicit 8 GiB command with 6 GiB available is %v: %q, want queued waiting for physically available memory", cmd.State, cmd.Reason)
+		cmd := e.commands["no-limits"].cmd()
+		if cmd.State != running {
+			t.Fatalf("user command with stripped limits is %v: %q, want running", cmd.State, cmd.Reason)
+		}
+		spec, ok := units.Spec("hotbed-no-limits")
+		if !ok {
+			t.Fatal("unit spec missing for no-limits")
+		}
+		if spec.CPUWeight != 0 || spec.MemoryLow != 0 || spec.MemoryHigh != 0 {
+			t.Fatalf("user unit spec has cgroup limits: cpu=%d low=%d high=%d, want all 0", spec.CPUWeight, spec.MemoryLow, spec.MemoryHigh)
 		}
 	})
 
@@ -550,7 +560,8 @@ func TestFullAdmitLimitReservationBlocksZeroReservationWork(t *testing.T) {
 
 		if _, err := e.Exec(t.Context(), &pb.RunCommandRequest{
 			Id: "low-full", WorkspaceId: "a", Args: []string{"sleep", "60"},
-			Limits: &pb.CommandLimits{Priority: 0, MemoryLowBytes: limit},
+			Limits:   &pb.CommandLimits{Priority: 0},
+			Estimate: &pb.CommandEstimate{MemoryBytes: limit},
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -697,10 +708,23 @@ func TestAdmissionPoolsTheGrowthEstimatesStillExpect(t *testing.T) {
 	if c := run("big", "e", 8<<30, 0); c.cmd().State != queued || c.cmd().Reason != "waiting for memory: needs 8.0 GiB, and running commands hold, are guaranteed or expect 14.6 GiB (18.4 GiB with it, limit 16.0 GiB)" {
 		t.Fatalf("big = (%v, %q), want queued for memory", c.cmd().State, c.cmd().Reason)
 	}
-	// A 7 GiB guarantee is owed in full: 8 + 7 = 15 GiB owed, and the 6.63
-	// GiB of growth beside it does not fit.
-	if c := run("guaranteed", "f", 0, 7<<30); c.cmd().State != queued || c.cmd().Reason != "waiting for memory: needs 7.0 GiB, and running commands hold, are guaranteed or expect 14.6 GiB (21.6 GiB with it, limit 16.0 GiB)" {
-		t.Fatalf("guaranteed = (%v, %q), want queued for memory", c.cmd().State, c.cmd().Reason)
+	// A freshen's 7 GiB guarantee (internal MemoryLowBytes) is owed in full:
+	// 8 + 7 = 15 GiB owed, and the 6.63 GiB of growth beside it does not fit.
+	guaranteed := e.newCommand(&pb.CommandRecord{
+		Command: &pb.Command{
+			Id: "guaranteed", WorkspaceId: "f", Kind: "freshen", Args: []string{"sleep", "60"},
+			State: queued, QueuedAt: now.UnixMilli(),
+			Limits: &pb.CommandLimits{MemoryLowBytes: 7 << 30},
+		},
+		Volume: "ws/f", Dir: WorkPath,
+	})
+	e.mu.Lock()
+	e.commands["guaranteed"] = guaranteed
+	e.mu.Unlock()
+	t.Cleanup(func() { units.Stop(context.WithoutCancel(t.Context()), "hotbed-guaranteed") })
+	e.step(t.Context())
+	if guaranteed.cmd().State != queued || guaranteed.cmd().Reason != "waiting for memory: needs 7.0 GiB, and running commands hold, are guaranteed or expect 14.6 GiB (21.6 GiB with it, limit 16.0 GiB)" {
+		t.Fatalf("guaranteed = (%v, %q), want queued for memory", guaranteed.cmd().State, guaranteed.cmd().Reason)
 	}
 }
 

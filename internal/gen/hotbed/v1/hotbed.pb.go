@@ -8196,8 +8196,8 @@ type Placement struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Pin to one node by host name. Discouraged: leave unset so the controller
 	// can spread work across the cluster and avoid overloaded or offline nodes;
-	// prefer requirements (--arch, --runtime, --bench, --mem-low, --vm-cpus,
-	// --vm-mem) unless you genuinely need a specific host.
+	// prefer requirements (--arch, --runtime, --bench, --vm-cpus, --vm-mem)
+	// unless you genuinely need a specific host.
 	Node string `protobuf:"bytes,1,opt,name=node,proto3" json:"node,omitempty"`
 	// Only nodes of this architecture, as Resources.arch says it: amd64 or arm64.
 	Arch string `protobuf:"bytes,2,opt,name=arch,proto3" json:"arch,omitempty"`
@@ -11998,11 +11998,11 @@ type RunCommandRequest struct {
 	Bench bool `protobuf:"varint,9,opt,name=bench,proto3" json:"bench,omitempty"`
 	// The project's repo it starts in, at /work/<repo>; empty for /work.
 	Repo string `protobuf:"bytes,10,opt,name=repo,proto3" json:"repo,omitempty"`
-	// vCPUs its VM's guest sees; 0 for the node's default. It sizes the VM
-	// only: admission goes by what commands are measured to use. vm runtime
-	// only.
+	// vCPUs its VM's guest sees; 0 for all usable host CPUs (up to 32 on
+	// Firecracker). It sizes the VM only: admission goes by what commands are
+	// measured to use. vm runtime only.
 	VmCpus int32 `protobuf:"varint,11,opt,name=vm_cpus,json=vmCpus,proto3" json:"vm_cpus,omitempty"`
-	// Memory its VM's guest sees, such as 16G; 0 for the node's default. It
+	// Memory its VM's guest sees, such as 16G; 0 for all usable host RAM. It
 	// sizes the VM only, as vm_cpus does. vm runtime only.
 	VmMemoryBytes int64 `protobuf:"varint,12,opt,name=vm_memory_bytes,json=vmMemoryBytes,proto3" json:"vm_memory_bytes,omitempty"`
 	// Whether it runs in a terminal.
@@ -21150,8 +21150,8 @@ type ScheduledCommand struct {
 	// checkout is of).
 	Repo string `protobuf:"bytes,3,opt,name=repo,proto3" json:"repo,omitempty"`
 	// Pin every run to this node by host name (discouraged: prefer --arch,
-	// --bench, --mem-low, --vm-cpus, or --vm-mem so the controller can place
-	// runs across nodes and ride out outages).
+	// --bench, --vm-cpus, or --vm-mem so the controller can place runs across
+	// nodes and ride out outages).
 	Node string `protobuf:"bytes,4,opt,name=node,proto3" json:"node,omitempty"`
 	// Puts every run on nodes of this architecture (amd64, arm64); otherwise
 	// the controller places each like any run (Placement).
@@ -46847,11 +46847,11 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"{{end}}{{range .sources}}{{if not .reachable}}# {{.source}} ({{.role}}): unreachable{{if .error}}: {{.error}}{{end}}\n" +
 	"{{end}}{{end}}\x90\x02\x02\x12T\n" +
 	"\rUpgradeSystem\x12%.hotbed.v1.WorkerUpgradeSystemRequest\x1a\x1c.hotbed.v1.NodeSystemUpgrade\x12^\n" +
-	"\x11RelayCloudRequest\x12#.hotbed.v1.RelayCloudRequestRequest\x1a$.hotbed.v1.RelayCloudRequestResponse2\xe6\x0f\n" +
-	"\x0fScheduleService\x12\xfd\a\n" +
-	"\vPutSchedule\x12\x1d.hotbed.v1.PutScheduleRequest\x1a\x1b.hotbed.v1.ScheduledCommand\"\xb1\a\x82\xb5\x18\xac\a\n" +
+	"\x11RelayCloudRequest\x12#.hotbed.v1.RelayCloudRequestRequest\x1a$.hotbed.v1.RelayCloudRequestResponse2\xdf\x10\n" +
+	"\x0fScheduleService\x12\xf6\b\n" +
+	"\vPutSchedule\x12\x1d.hotbed.v1.PutScheduleRequest\x1a\x1b.hotbed.v1.ScheduledCommand\"\xaa\b\x82\xb5\x18\xa5\b\n" +
 	"\fschedule addb\xa6\x01{{.name}}  {{.cron}}  {{.repo}}{{if .project}}  project={{.project}}{{end}}{{if .paused}}  paused{{else}}  next={{time .nextAt}}{{end}}{{with .reminder}}\n" +
-	"{{.}}{{end}}j\x13schedule.created_atj\x13schedule.updated_atj\x10schedule.next_atj\rschedule.runsj\x11schedule.reminderj\x1dschedule.command.workspace_idj\x19schedule.command.attachedj\x15schedule.command.portj\x13schedule.command.idj\x15schedule.command.repoj\x14schedule.command.ttyj\x19schedule.command.estimatej\x1aschedule.command.placementr\xcb\x02\n" +
+	"{{.}}{{end}}j\x13schedule.created_atj\x13schedule.updated_atj\x10schedule.next_atj\rschedule.runsj\x11schedule.reminderj\x1dschedule.command.workspace_idj\x19schedule.command.attachedj\x15schedule.command.portj\x13schedule.command.idj\x15schedule.command.repoj\x14schedule.command.ttyj\x19schedule.command.estimatej\x1aschedule.command.placementj\"schedule.command.limits.cpu_weightj(schedule.command.limits.memory_low_bytesj)schedule.command.limits.memory_high_bytesr\xcb\x02\n" +
 	"\rschedule.cron\x1a\xb7\x02When it runs: five-field cron (minute hour day-of-month month day-of-week) in the controller's time zone, such as '0 2 * * *'; CRON_TZ=ZONE in front for another zone. A slot that passes while the controller is down is missed, not run late, and a slot that comes while the previous run is in progress is skipped. \x01rZ\n" +
 	"\x15schedule.command.args\x1aAThe command, after --; it runs at /work/REPO, as with hotbed run.r!\n" +
 	"\x0fschedule.paused\x1a\x0eAdd it paused.\x12\xb1\x02\n" +

@@ -336,28 +336,33 @@ function CommandView({
         <LogCard id={id} live={running} tty={Boolean(live?.tty)} />
         {live && (
           <div className="space-y-4">
-            {live.limits && (
-              <Card title="Limits" sub="cgroup v2, set at admission">
-                <dl className="space-y-3 text-[11.5px]">
-                  <Limit label="cpu.weight" value={String(live.limits.cpuWeight)} />
-                  <Limit label="memory.low" value={limit(live.limits.memoryLowBytes)} />
-                  <Limit label="memory.high" value={limit(live.limits.memoryHighBytes)} />
-                  <Limit label="memory.max" value="none — park, don't kill" />
-                  {live.limits.softLimitSeconds > 0n && <Limit label="soft time limit" value={duration(Number(live.limits.softLimitSeconds))} />}
-                  {live.limits.hardLimitSeconds > 0n && <Limit label="hard time limit" value={duration(Number(live.limits.hardLimitSeconds))} />}
-                  {live.limits.keepIdle && <Limit label="idle on much memory" value="kept running (--keep-idle)" />}
-                </dl>
-                {live.limits.memoryHighBytes > 0n && (
-                  <div className="mt-4">
-                    <div className="mb-1 flex justify-between font-mono text-[10.5px] text-muted-foreground">
-                      <span>{bytes(live.memoryBytes)} used</span>
-                      <span>high {bytes(live.limits.memoryHighBytes)}</span>
+            {live.limits &&
+              ((live.limits.cpuWeight > 0 && live.limits.cpuWeight !== 100) ||
+                live.limits.memoryLowBytes > 0n ||
+                live.limits.memoryHighBytes > 0n ||
+                live.limits.softLimitSeconds > 0n ||
+                live.limits.hardLimitSeconds > 0n ||
+                live.limits.keepIdle) && (
+                <Card title="Limits">
+                  <dl className="space-y-3 text-[11.5px]">
+                    {live.limits.cpuWeight > 0 && live.limits.cpuWeight !== 100 && <Limit label="cpu.weight" value={String(live.limits.cpuWeight)} />}
+                    {live.limits.memoryLowBytes > 0n && <Limit label="memory.low" value={limit(live.limits.memoryLowBytes)} />}
+                    {live.limits.memoryHighBytes > 0n && <Limit label="memory.high" value={limit(live.limits.memoryHighBytes)} />}
+                    {live.limits.softLimitSeconds > 0n && <Limit label="soft time limit" value={duration(Number(live.limits.softLimitSeconds))} />}
+                    {live.limits.hardLimitSeconds > 0n && <Limit label="hard time limit" value={duration(Number(live.limits.hardLimitSeconds))} />}
+                    {live.limits.keepIdle && <Limit label="idle on much memory" value="kept running (--keep-idle)" />}
+                  </dl>
+                  {live.limits.memoryHighBytes > 0n && (
+                    <div className="mt-4">
+                      <div className="mb-1 flex justify-between font-mono text-[10.5px] text-muted-foreground">
+                        <span>{bytes(live.memoryBytes)} used</span>
+                        <span>high {bytes(live.limits.memoryHighBytes)}</span>
+                      </div>
+                      <Meter value={Number(live.memoryBytes) / Number(live.limits.memoryHighBytes)} marker={Number(live.limits.memoryLowBytes) / Number(live.limits.memoryHighBytes)} />
                     </div>
-                    <Meter value={Number(live.memoryBytes) / Number(live.limits.memoryHighBytes)} marker={Number(live.limits.memoryLowBytes) / Number(live.limits.memoryHighBytes)} />
-                  </div>
-                )}
-              </Card>
-            )}
+                  )}
+                </Card>
+              )}
             <Card title="Timeline">
               <Timeline events={live.timeline} />
             </Card>

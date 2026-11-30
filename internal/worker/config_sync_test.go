@@ -531,3 +531,88 @@ func TestConfigSyncerKeepsMachinedPairedKernelPath(t *testing.T) {
 		t.Fatalf("legacy machined startup KernelPath = %q, want cached cluster kernel", legacyStartup.VM.KernelPath)
 	}
 }
+
+func TestDefaultVMSizeAndHostDefaults(t *testing.T) {
+	const GiB = int64(1) << 30
+	cases := []struct {
+		name       string
+		res        *pb.Resources
+		onMachined bool
+		wantCPUs   int
+		wantMemMiB int
+	}{
+		{
+			name:       "linux ubu1 16c 18.5G",
+			res:        &pb.Resources{Cpus: 16, MemoryBytes: 18*GiB + 512<<20},
+			wantCPUs:   16,
+			wantMemMiB: 18*1024 + 512,
+		},
+		{
+			name:       "linux vultr 48c 188.5G clamped to 32 vCPUs",
+			res:        &pb.Resources{Cpus: 48, MemoryBytes: 188*GiB + 512<<20},
+			wantCPUs:   vm.MaxFirecrackerVCPUs,
+			wantMemMiB: 188*1024 + 512,
+		},
+		{
+			name:       "linux 64c 300G clamped to Firecracker max",
+			res:        &pb.Resources{Cpus: 64, MemoryBytes: 300 * GiB},
+			wantCPUs:   vm.MaxFirecrackerVCPUs,
+			wantMemMiB: vm.MaxFirecrackerMemMiB,
+		},
+		{
+			name:       "macOS 11c 18G keeps 1/8 OS headroom",
+			res:        &pb.Resources{Cpus: 11, MemoryBytes: 18 * GiB},
+			onMachined: true,
+			wantCPUs:   11,
+			wantMemMiB: 16128, // 18 GiB - 2.25 GiB = 15.75 GiB
+		},
+		{
+			name:       "macOS 15c 48G keeps 1/8 OS headroom",
+			res:        &pb.Resources{Cpus: 15, MemoryBytes: 48 * GiB},
+			onMachined: true,
+			wantCPUs:   15,
+			wantMemMiB: 42 * 1024, // 48 GiB - 6 GiB = 42 GiB
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotCPUs, gotMem := defaultVMSize(tc.res, tc.onMachined)
+			if gotCPUs != tc.wantCPUs || gotMem != tc.wantMemMiB {
+				t.Fatalf("defaultVMSize = (%d, %d MiB), want (%d, %d MiB)", gotCPUs, gotMem, tc.wantCPUs, tc.wantMemMiB)
+			}
+		})
+	}
+
+	workerDir := t.TempDir()
+	mgr, err := vm.NewManager(vm.Config{
+		RunDir:         filepath.Join(workerDir, "vms"),
+		DisableNetwork: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vmb := newVMBackend(workerDir, statedir.VMConfig{Enabled: true, Default: true})
+	vmb.mgr = mgr
+	vmb.SetHostDefaults(32, 188*1024)
+	if got := vmb.EffectiveMemMiB(); got != 188*1024 {
+		t.Fatalf("EffectiveMemMiB = %d, want %d", got, 188*1024)
+	}
+	fc := mgr.BuildFirecrackerConfig(vm.LaunchSpec{ID: "ws-1", CellHostPath: "/c", CladefsVMSock: "/s", ToolsDiskPath: "/t"}, 3, "/v", vm.NetAlloc{})
+	if fc.MachineConfig.VCPUCount != 32 || fc.MachineConfig.MemSizeMiB != 188*1024 {
+		t.Fatalf("default FC config = (%d, %d MiB), want (32, %d MiB)", fc.MachineConfig.VCPUCount, fc.MachineConfig.MemSizeMiB, 188*1024)
+	}
+
+	// Hot-reloading config with unset vcpus/mem keeps host defaults.
+	vmb.UpdateConfig(statedir.VMConfig{Enabled: true, Default: true})
+	fc = mgr.BuildFirecrackerConfig(vm.LaunchSpec{ID: "ws-2", CellHostPath: "/c", CladefsVMSock: "/s", ToolsDiskPath: "/t"}, 3, "/v", vm.NetAlloc{})
+	if fc.MachineConfig.VCPUCount != 32 || fc.MachineConfig.MemSizeMiB != 188*1024 {
+		t.Fatalf("after empty UpdateConfig = (%d, %d MiB), want (32, %d MiB)", fc.MachineConfig.VCPUCount, fc.MachineConfig.MemSizeMiB, 188*1024)
+	}
+
+	// Explicit per-node override (e.g. vm1 vcpus=6) takes precedence over host defaults.
+	vmb.UpdateConfig(statedir.VMConfig{Enabled: true, Default: true, VCPUs: 6})
+	fc = mgr.BuildFirecrackerConfig(vm.LaunchSpec{ID: "ws-3", CellHostPath: "/c", CladefsVMSock: "/s", ToolsDiskPath: "/t"}, 3, "/v", vm.NetAlloc{})
+	if fc.MachineConfig.VCPUCount != 6 || fc.MachineConfig.MemSizeMiB != 188*1024 {
+		t.Fatalf("after override UpdateConfig = (%d, %d MiB), want (6, %d MiB)", fc.MachineConfig.VCPUCount, fc.MachineConfig.MemSizeMiB, 188*1024)
+	}
+}

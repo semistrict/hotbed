@@ -160,6 +160,11 @@ func (f *firecrackerVMM) Sweep(ctx context.Context, live map[string]bool) {
 // "TooManyVcpus { requested: 40, max: 32 }" on a 48-CPU node.
 const MaxFirecrackerVCPUs = 32
 
+// MaxFirecrackerMemMiB keeps guest RAM below Firecracker's 64-bit MMIO window
+// on amd64 (0x4000000000 = 256 GiB, accounting for the 1 GiB 32-bit MMIO hole
+// at 3–4 GiB and leaving headroom below the device window).
+const MaxFirecrackerMemMiB = 252 * 1024
+
 // FirecrackerConfig matches Firecracker's --config-file JSON schema (including
 // cladefs's virtio-extent "cladefs" device array).
 type FirecrackerConfig struct {
@@ -227,6 +232,8 @@ func (m *Manager) BuildFirecrackerConfig(spec LaunchSpec, cid uint32, vsockUDS s
 // firecrackerConfig is the Firecracker JSON config for spec under cfg.
 func firecrackerConfig(cfg Config, spec LaunchSpec, cid uint32, vsockUDS string, netAlloc NetAlloc) FirecrackerConfig {
 	vcpus, memMiB := cfg.size(spec)
+	vcpus = min(vcpus, MaxFirecrackerVCPUs)
+	memMiB = min(memMiB, MaxFirecrackerMemMiB)
 	diskBytes := spec.DiskBytes
 	if diskBytes == 0 {
 		diskBytes = cfg.DefaultDiskBytes

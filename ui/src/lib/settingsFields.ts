@@ -204,8 +204,8 @@ export const VM_COMPUTE_SECTION: SectionSpec = {
       label: "vCPUs per VM",
       kind: "int",
       orgHint: true,
-      note: "0 = worker default",
-      placeholder: "8",
+      note: "0 = all usable host CPUs (up to 32 on Firecracker)",
+      placeholder: "0",
     },
     {
       path: ["vm", "memMib"],
@@ -214,8 +214,8 @@ export const VM_COMPUTE_SECTION: SectionSpec = {
       kind: "int",
       orgHint: true,
       unit: "MiB",
-      note: "e.g. 8192 or 12288",
-      placeholder: "8192",
+      note: "0 = all usable host RAM",
+      placeholder: "0",
       preview: (v) => (Number(v) > 0 ? `${(Number(v) / 1024).toFixed(1)} GiB` : undefined),
     },
     {

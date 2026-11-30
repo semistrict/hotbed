@@ -73,11 +73,12 @@ func TestFocusSessionContinuityUnderConstraint(t *testing.T) {
 		*now = now.Add(time.Second)
 		e.step(t.Context())
 
-		// sess-2 queues b1 first (t+1), then sess-1 queues a2 (t+2); each needs 9 GiB.
+		// sess-2 queues b1 first (t+1), then sess-1 queues a2 (t+2); each estimates 12 GiB
+		// (pooled growth √(12²+12²) = 17.0 GiB > 16 GiB admitLimit, so only one can start at once).
 		*now = now.Add(time.Second)
 		if _, err := e.Exec(t.Context(), &pb.RunCommandRequest{
 			Id: "b1", WorkspaceId: "b", Args: []string{"sleep", "60"},
-			Limits: &pb.CommandLimits{MemoryLowBytes: 9 << 30},
+			Estimate: &pb.CommandEstimate{MemoryBytes: 12 << 30},
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -86,7 +87,7 @@ func TestFocusSessionContinuityUnderConstraint(t *testing.T) {
 		*now = now.Add(time.Second)
 		if _, err := e.Exec(t.Context(), &pb.RunCommandRequest{
 			Id: "a2", WorkspaceId: "c", Args: []string{"sleep", "60"},
-			Limits: &pb.CommandLimits{MemoryLowBytes: 9 << 30},
+			Estimate: &pb.CommandEstimate{MemoryBytes: 12 << 30},
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -132,7 +133,7 @@ func TestFocusSessionContinuityUnderConstraint(t *testing.T) {
 		*now = now.Add(time.Second)
 		if _, err := e.Exec(t.Context(), &pb.RunCommandRequest{
 			Id: "a2", WorkspaceId: "c", Args: []string{"sleep", "60"},
-			Limits: &pb.CommandLimits{MemoryLowBytes: 9 << 30},
+			Estimate: &pb.CommandEstimate{MemoryBytes: 12 << 30},
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -141,7 +142,8 @@ func TestFocusSessionContinuityUnderConstraint(t *testing.T) {
 		*now = now.Add(time.Second)
 		if _, err := e.Exec(t.Context(), &pb.RunCommandRequest{
 			Id: "b-hi", WorkspaceId: "b", Args: []string{"sleep", "60"},
-			Limits: &pb.CommandLimits{Priority: 10, MemoryLowBytes: 9 << 30},
+			Limits:   &pb.CommandLimits{Priority: 10},
+			Estimate: &pb.CommandEstimate{MemoryBytes: 12 << 30},
 		}); err != nil {
 			t.Fatal(err)
 		}

@@ -92,8 +92,8 @@ describe("field hints and placeholders", () => {
     const s = spec("vm-mem");
     expect(fieldHint(s, "12288", "8192")).toBe("12.0 GiB");
     expect(fieldHint(s, "", "8192")).toBe("Org default: 8192 MiB");
-    expect(fieldHint(s, "", "")).toBe("e.g. 8192 or 12288");
-    expect(fieldPlaceholder(s, "")).toBe("8192");
+    expect(fieldHint(s, "", "")).toBe("0 = all usable host RAM");
+    expect(fieldPlaceholder(s, "")).toBe("0");
     expect(fieldPlaceholder(s, "4096")).toBe("4096");
   });
 

@@ -67,7 +67,7 @@ when it applies, and auto-binds the session so `-s` is not needed. Read a skill 
   the one another node of its arch has, from the shared bucket. Leave the choice to it, so work
   spreads over the cluster. Narrow it with requirements only when the run needs something:
   `--arch amd64|arm64` for an architecture, `--runtime vm|cladefs` for a runtime, or `--bench`,
-  `--mem-low`, `--vm-cpus`, and `--vm-mem` for resource requirements. `--node HOST` exists as a
+  `--vm-cpus`, and `--vm-mem` for resource requirements. `--node HOST` exists as a
   discouraged escape hatch for pinning a single machine (e.g. debugging a host-specific issue or
   comparing measurements on the exact same hardware): avoid it otherwise, since it defeats load
   balancing and fails if that node is offline or busy. stderr says where it ran.
@@ -219,16 +219,18 @@ workers keep running meanwhile, and what happened reaches `poll` once the contro
 - `--priority low|normal|high|urgent|N`: sets scheduling priority (default `normal` / `0`; `low` =
   `-10`, `high` = `10`, `urgent` = `20`, or any integer in `-100..100`). Higher-priority queued
   commands admit ahead of lower-priority ones; nothing running is preempted for them.
-- `--mem-low 2G` guarantees memory: the command queues until that fits. Without it, admission
-  counts a command as needing 2 GiB, or the most it has held if more, so a node takes only as many
-  as fit; pass a smaller `--mem-low` for light commands. `--mem-high 8G` throttles and swaps past
-  that. Nothing is frozen or killed for memory: what is admitted runs, swapping if
-  it must, and a full node holds new work until it has room. Stop a command by hand
-  (`hotbed stop CMD`) if a node is truly overloaded.
-- On the vm runtime a workspace's commands run in its microVM: when a `kind="server"` command is
-  running in a non-measurement VM, short helper commands (whose VM size matches or is unspecified)
-  run concurrently inside the same live VM without tearing it down when they exit. `--vm-cpus 4`
-  and `--vm-mem 16G` size its VM (default: the node's); they size the VM only, and the node reserves
+- No per-command CPU or memory cgroup limits are imposed: commands use the full machine, and
+  admission accounts for a command's expected peak (`--mem` or default reservation, growing to what
+  it actually holds) while the host-level slice backstop and pressure holds protect the node.
+  Nothing is frozen or killed for memory: what is admitted runs, swapping if it must, and a full
+  node holds new work until it has room. Stop a command by hand (`hotbed stop CMD`) if a node is
+  truly overloaded.
+- On the vm runtime a workspace's commands run in its microVM, which defaults to **all usable host
+  CPUs** (up to 32 on Firecracker, all CPUs on macOS) and **all usable host RAM**. When a
+  `kind="server"` command is running in a non-measurement VM, short helper commands (whose VM size
+  matches or is unspecified) run concurrently inside the same live VM without tearing it down when
+  they exit. `--vm-cpus N` and `--vm-mem 16G` optionally override the VM's size (and filter
+  placement to nodes that have at least that much); they size the VM only, and the node reserves
   nothing for them. These flags send the run to a vm-runtime node.
 - `hotbed run --fork` runs in a throwaway workspace of its own: a new one, forked from the
   project's base with your checkout synced in, deleted with whatever the command left in it once
@@ -347,7 +349,7 @@ A command that hangs (a deadlocked test) must not hold you, or the node, for hou
 - `0` turns either off, but a soft limit always comes with a hard one (default 2h): a paused command
   no one comes back for must end. `--detach`ed and scheduled commands have no limits unless given;
   a measurement (`--bench`) is never paused, so takes only `--hard-limit`.
-- A paused command gives back its guaranteed memory (`--mem-low`); resumed, it runs at once,
+- A paused command releases its admission reservation; resumed, it runs at once,
   swapping back in what it must.
 - **Idle on much memory**: a running command that holds over a quarter of the node's memory
   (what it holds now, not its `--mem`) while keeping under half a core busy, averaged over 5

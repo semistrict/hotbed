@@ -612,3 +612,22 @@ func TestVMFlagsNeedAVMNode(t *testing.T) {
 		}
 	}
 }
+
+func TestPerCommandCPUMemoryLimitFlagsRemoved(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t)
+	c.addRepo(upstream(t))
+	c.ok(nil, "session", "start", "keen-elk")
+	c.workspace("keen-elk", nil)
+
+	for _, pair := range [][]string{{"--mem-low", "1G"}, {"--mem-high", "4G"}, {"--cpu-weight", "50"}} {
+		code, _, stderr := c.hotbed(append(append([]string{"run", "-s", "keen-elk", "-r", "app"}, pair...), "--", "true")...)
+		if code == 0 || !strings.Contains(stderr, "unknown flag") {
+			t.Errorf("run %v: exit %d, stderr %q; want unknown flag error", pair, code, stderr)
+		}
+		code, _, stderr = c.hotbed(append(append([]string{"schedule", "add", "nightly", "-r", "app", "--cron", "0 2 * * *"}, pair...), "--", "true")...)
+		if code == 0 || !strings.Contains(stderr, "unknown flag") {
+			t.Errorf("schedule add %v: exit %d, stderr %q; want unknown flag error", pair, code, stderr)
+		}
+	}
+}
