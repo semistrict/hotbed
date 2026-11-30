@@ -33,11 +33,13 @@ type strictVMCladefsClient struct {
 	cladefsdv1.CladefsdClient
 	mu              sync.Mutex
 	cells           map[uint64]bool
+	activePromos    map[uint64]bool
 	cellTokens      map[uint64]uint64
 	daemonToken     uint64
 	forkReqs        []*cladefsdv1.ForkCellRequest
 	createReqs      []*cladefsdv1.CreateCellRequest
 	preparePromoReq []*cladefsdv1.PrepareEphemeralPromotionRequest
+	abortPromoReqs  []*cladefsdv1.AbortEphemeralPromotionRequest
 	promoteReqs     []*cladefsdv1.PromoteEphemeralCellRequest
 	versionReqs     []*cladefsdv1.MakeVersionRequest
 	deleted         []uint64
@@ -53,10 +55,11 @@ type strictVMCladefsClient struct {
 
 func newStrictVMCladefsClient() *strictVMCladefsClient {
 	return &strictVMCladefsClient{
-		cells:       map[uint64]bool{},
-		cellTokens:  map[uint64]uint64{},
-		daemonToken: 1,
-		nextCellID:  10,
+		cells:        map[uint64]bool{},
+		activePromos: map[uint64]bool{},
+		cellTokens:   map[uint64]uint64{},
+		daemonToken:  1,
+		nextCellID:   10,
 	}
 }
 
@@ -123,6 +126,10 @@ func (c *strictVMCladefsClient) PrepareEphemeralPromotion(_ context.Context, req
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.preparePromoReq = append(c.preparePromoReq, req)
+	if c.activePromos[req.GetCell()] {
+		return nil, syscall.EBUSY
+	}
+	c.activePromos[req.GetCell()] = true
 	return &cladefsdv1.PrepareEphemeralPromotionResponse{}, nil
 }
 
@@ -130,6 +137,7 @@ func (c *strictVMCladefsClient) PromoteEphemeralCell(_ context.Context, req *cla
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.promoteReqs = append(c.promoteReqs, req)
+	delete(c.activePromos, req.GetCell())
 	tok := req.GetToken()
 	if tok == 0 {
 		tok = c.daemonToken
@@ -142,13 +150,23 @@ func (c *strictVMCladefsClient) PromoteEphemeralCell(_ context.Context, req *cla
 	}, nil
 }
 
-func (c *strictVMCladefsClient) AbortEphemeralPromotion(_ context.Context, _ *cladefsdv1.AbortEphemeralPromotionRequest, _ ...grpc.CallOption) (*cladefsdv1.AbortEphemeralPromotionResponse, error) {
+func (c *strictVMCladefsClient) AbortEphemeralPromotion(_ context.Context, req *cladefsdv1.AbortEphemeralPromotionRequest, _ ...grpc.CallOption) (*cladefsdv1.AbortEphemeralPromotionResponse, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.abortPromoReqs = append(c.abortPromoReqs, req)
+	if !c.activePromos[req.GetCell()] {
+		return nil, status.Error(codes.NotFound, "Errno(ENOENT)")
+	}
+	delete(c.activePromos, req.GetCell())
 	return &cladefsdv1.AbortEphemeralPromotionResponse{}, nil
 }
 
 func (c *strictVMCladefsClient) DeleteCell(_ context.Context, req *cladefsdv1.DeleteCellRequest, _ ...grpc.CallOption) (*cladefsdv1.DeleteCellResponse, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.activePromos[req.GetCell()] {
+		return nil, syscall.EBUSY
+	}
 	c.deleted = append(c.deleted, req.GetCell())
 	delete(c.cells, req.GetCell())
 	return &cladefsdv1.DeleteCellResponse{}, nil

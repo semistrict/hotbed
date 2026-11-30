@@ -741,7 +741,7 @@ func (b *CladefsFUSEBackend) PrepareWorkspaceSnapshot(ctx context.Context, wsID 
 		return 0, 0, fmt.Errorf("prepare snapshot for cladefs FUSE workspace %s: no active mount", wsID)
 	}
 	if !m.CaptureBase {
-		if err := b.currentStore().PrepareEphemeralPromotion(ctx, m.Tenant, m.Cell, fencingToken); err != nil {
+		if err := b.prepareEphemeralPromotion(ctx, m.Tenant, m.Cell, fencingToken); err != nil {
 			return 0, 0, err
 		}
 	}
@@ -844,5 +844,5 @@ func (b *CladefsFUSEBackend) DeleteWorkspace(ctx context.Context, wsID string) e
 	}
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
-	return b.currentStore().DeleteCell(cctx, m.Tenant, m.Cell)
+	return b.deleteWorkspaceCell(cctx, m.Tenant, m.Cell)
 }

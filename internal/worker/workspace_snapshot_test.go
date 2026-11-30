@@ -3,9 +3,11 @@ package worker
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -420,4 +422,118 @@ func TestConcurrentExecBesideLiveServerVM(t *testing.T) {
 		t.Fatal("expected VM retirement once server stopped")
 	}
 	eng.mu.Unlock()
+}
+
+func TestPrepareSnapshotIdempotentAndDeleteAbortsPromotion(t *testing.T) {
+	ctx := t.Context()
+	capi := newStrictVMCladefsClient()
+	fl := newFakeVMLauncher()
+	b, _ := newTestVMBackend(t, capi, fl)
+
+	baseRef := cladefs.CellRef{Tenant: 1, Cell: 100, Version: 5}
+	ephemCell, err := b.PrepareWorkspace(ctx, "ws-repeat", baseRef, 1, false)
+	if err != nil {
+		t.Fatalf("PrepareWorkspace: %v", err)
+	}
+
+	// 1. Sequential and concurrent repeat PrepareWorkspaceSnapshot calls on the
+	// same ephemeral cell must be idempotent and hit cladefsd only once.
+	var wg sync.WaitGroup
+	errs := make(chan error, 4)
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _, err := b.PrepareWorkspaceSnapshot(ctx, "ws-repeat", 50)
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent PrepareWorkspaceSnapshot failed: %v", err)
+		}
+	}
+	if _, _, err := b.PrepareWorkspaceSnapshot(ctx, "ws-repeat", 51); err != nil {
+		t.Fatalf("repeat PrepareWorkspaceSnapshot failed: %v", err)
+	}
+	capi.mu.Lock()
+	if len(capi.preparePromoReq) != 1 {
+		t.Fatalf("PrepareEphemeralPromotion RPC count = %d, want 1", len(capi.preparePromoReq))
+	}
+	capi.mu.Unlock()
+
+	// 2. Deleting a workspace with an active promotion must abort the promotion
+	// before DeleteCell (otherwise cladefsd guard_delete refuses with EBUSY).
+	if err := b.DeleteWorkspace(ctx, "ws-repeat"); err != nil {
+		t.Fatalf("DeleteWorkspace with active promotion: %v", err)
+	}
+	capi.mu.Lock()
+	if len(capi.abortPromoReqs) != 1 || capi.abortPromoReqs[0].GetCell() != ephemCell.GetCell() {
+		t.Fatalf("abortPromoReqs = %+v, want 1 abort for cell %d", capi.abortPromoReqs, ephemCell.GetCell())
+	}
+	if len(capi.deleted) != 1 || capi.deleted[0] != ephemCell.GetCell() {
+		t.Fatalf("deleted = %+v, want [%d]", capi.deleted, ephemCell.GetCell())
+	}
+	capi.mu.Unlock()
+
+	// 3. After worker restart (cladefsd still holds an active promotion that a
+	// fresh backend didn't record): Engine.PrepareSnapshot maps EBUSY to a
+	// retryable CodeConflict (not INTERNAL), and DeleteWorkspace recovers by
+	// aborting the promotion and retrying DeleteCell.
+	b2, _ := newTestVMBackend(t, capi, newFakeVMLauncher())
+	b2.imagesMu.Lock()
+	b2.baseImages[b2.baseKeyFor(baseimage.Spec{})] = baseRef
+	b2.imagesMu.Unlock()
+
+	store := &fake.Store{Root: t.TempDir()}
+	units := &fake.Units{}
+	t.Cleanup(units.Close)
+	eng, err := NewEngine(ctx, EngineConfig{
+		Dir:              t.TempDir(),
+		NodeID:           "n-restart",
+		Host:             "vm-restart",
+		ControllerNodeID: "ctrl-1",
+		Store:            store,
+		VM:               b2,
+		Units:            units,
+		System:           fake.NewSystem(),
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	t.Cleanup(func() { eng.Close() })
+
+	ephem2, err := b2.PrepareWorkspace(ctx, "ws-restarted", baseRef, 2, false)
+	if err != nil {
+		t.Fatalf("PrepareWorkspace ws-restarted: %v", err)
+	}
+	// Simulate cladefsd already having an active promotion from before restart.
+	capi.mu.Lock()
+	capi.activePromos[ephem2.GetCell()] = true
+	capi.mu.Unlock()
+
+	eng.mu.Lock()
+	eng.workspaces["ws-restarted"] = &workspace{
+		rec: &pb.WorkspaceRecord{
+			Workspace: &pb.Workspace{Id: "ws-restarted", Runtime: runtime.KindVM, State: pb.WorkspaceState_WORKSPACE_STATE_IDLE},
+		},
+	}
+	eng.mu.Unlock()
+
+	_, err = eng.PrepareSnapshot(ctx, &pb.PrepareSnapshotRequest{WorkspaceId: "ws-restarted", FencingToken: 99})
+	var ae *api.Error
+	if !errors.As(err, &ae) || ae.Code != api.CodeConflict || !ae.Retryable {
+		t.Fatalf("PrepareSnapshot on pre-existing cladefsd EBUSY = %v, want retryable CodeConflict", err)
+	}
+
+	if err := b2.DeleteWorkspace(ctx, "ws-restarted"); err != nil {
+		t.Fatalf("DeleteWorkspace recovery after restart with active promotion: %v", err)
+	}
+	capi.mu.Lock()
+	if len(capi.abortPromoReqs) != 2 || capi.abortPromoReqs[1].GetCell() != ephem2.GetCell() {
+		t.Fatalf("abortPromoReqs after restart delete = %+v, want abort for cell %d", capi.abortPromoReqs, ephem2.GetCell())
+	}
+	capi.mu.Unlock()
 }

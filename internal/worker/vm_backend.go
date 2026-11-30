@@ -784,7 +784,7 @@ func (b *VMBackend) PrepareWorkspaceWithBoot(ctx context.Context, wsID string, b
 	}
 	b.mu.Unlock()
 	if hadStale && staleRef.Cell > 0 {
-		if err := b.currentStore().DeleteCell(ctx, staleRef.Tenant, staleRef.Cell); err != nil {
+		if err := b.deleteWorkspaceCell(ctx, staleRef.Tenant, staleRef.Cell); err != nil {
 			return nil, fmt.Errorf("clear stale cladefs workspace cell %s: %w", wsID, err)
 		}
 	}
@@ -899,7 +899,7 @@ func (b *VMBackend) PrepareWorkspaceSnapshot(ctx context.Context, wsID string, f
 		return 0, 0, fmt.Errorf("prepare snapshot for workspace %s: no cladefs cell recorded", wsID)
 	}
 	if !isBucket {
-		if err := b.currentStore().PrepareEphemeralPromotion(ctx, cellRef.Tenant, cellRef.Cell, fencingToken); err != nil {
+		if err := b.prepareEphemeralPromotion(ctx, cellRef.Tenant, cellRef.Cell, fencingToken); err != nil {
 			return 0, 0, err
 		}
 	}
@@ -1044,7 +1044,7 @@ func (b *VMBackend) ReconcileOrphans(ctx context.Context, liveWorkspaces map[str
 			b.mu.Unlock()
 			if ok && ref.Cell > 0 {
 				handledCells[[2]uint64{ref.Tenant, ref.Cell}] = true
-				if err := st.DeleteCell(ctx, ref.Tenant, ref.Cell); err != nil {
+				if err := b.deleteWorkspaceCell(ctx, ref.Tenant, ref.Cell); err != nil {
 					slog.Warn("delete cladefs cell for reaped orphan VM failed", "vm", id, "tenant", ref.Tenant, "cell", ref.Cell, "err", err)
 				}
 			}
@@ -1062,7 +1062,7 @@ func (b *VMBackend) ReconcileOrphans(ctx context.Context, liveWorkspaces map[str
 		// Drop local state (safe for both interrupted base builds and bucket cells);
 		// for host-local ephemeral cells where DropCell is unsupported, delete them.
 		if err := st.DropCell(ctx, tenant, cell); err != nil {
-			if derr := st.DeleteCell(ctx, tenant, cell); derr != nil {
+			if derr := b.deleteWorkspaceCell(ctx, tenant, cell); derr != nil {
 				slog.Warn("clean up cladefs cell for reaped orphan VM failed", "cell", cellPath, "dropErr", err, "deleteErr", derr)
 			}
 		}
@@ -1089,7 +1089,7 @@ func (b *VMBackend) DeleteWorkspace(ctx context.Context, wsID string) error {
 	if ref.Cell == 0 {
 		return nil
 	}
-	return b.currentStore().DeleteCell(ctx, ref.Tenant, ref.Cell)
+	return b.deleteWorkspaceCell(ctx, ref.Tenant, ref.Cell)
 }
 
 // errNoWorkspaceCell is EnsureVM's error for a workspace this node knows no

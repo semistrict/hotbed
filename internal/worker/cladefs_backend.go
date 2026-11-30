@@ -223,6 +223,11 @@ type baseBuildCell interface {
 	discard(ctx context.Context)
 }
 
+type promoCellKey struct {
+	tenant uint64
+	cell   uint64
+}
+
 // cladefsCore is what both cladefs backends keep and do alike: the cladefsd
 // connection and its link, the provisioned base images, the project bases
 // held, the base cells retiring, and the project base build pipeline.
@@ -241,6 +246,10 @@ type cladefsCore struct {
 	retirer    baseRetirer
 	imagesMu   sync.Mutex
 	baseImages map[string]cladefs.CellRef // baseKey -> R2 base image cell; guarded by imagesMu
+
+	promoMu        sync.Mutex
+	preparedPromo  map[promoCellKey]bool          // cells with an active cladefsd PrepareEphemeralPromotion
+	preparingPromo map[promoCellKey]chan struct{} // in-flight PrepareEphemeralPromotion calls
 }
 
 func newCladefsCore(flavor cladefsFlavor, peer cladefsPeer, workerDir string) cladefsCore {
@@ -248,6 +257,7 @@ func newCladefsCore(flavor cladefsFlavor, peer cladefsPeer, workerDir string) cl
 	return cladefsCore{
 		cladefsFlavor: flavor, peer: peer, workerDir: workerDir, baseImages: map[string]cladefs.CellRef{},
 		held: heldBases{deletes: deletes}, retirer: baseRetirer{deletes: deletes},
+		preparedPromo: map[promoCellKey]bool{}, preparingPromo: map[promoCellKey]chan struct{}{},
 	}
 }
 
@@ -473,6 +483,9 @@ func (c *cladefsCore) cleanupCell(ctx context.Context, tenant, cell uint64) {
 func (c *cladefsCore) swapStore(st *cladefs.Store, inc uint64) {
 	old := c.store.Swap(st)
 	c.link.restarted(inc)
+	c.promoMu.Lock()
+	c.preparedPromo = map[promoCellKey]bool{}
+	c.promoMu.Unlock()
 	if old != nil && old != st {
 		if err := old.Close(); err != nil {
 			slog.Warn("close the cladefsd client of before its restart", "err", err)
@@ -538,6 +551,91 @@ func (c *cladefsCore) versionAndSyncSnapshot(ctx context.Context, ref cladefs.Ce
 	}, 15*time.Second, 100*time.Millisecond)
 }
 
+// prepareEphemeralPromotion starts background pre-copy of an ephemeral cell
+// into its home bucket, making repeat and concurrent PrepareSnapshot calls for
+// the same (tenant, cell) idempotent: cladefsd keeps running its precopy loop
+// until PromoteEphemeralCell or AbortEphemeralPromotion and rejects duplicate
+// PrepareEphemeralPromotion calls with EBUSY.
+func (c *cladefsCore) prepareEphemeralPromotion(ctx context.Context, tenant, cell, token uint64) error {
+	key := promoCellKey{tenant: tenant, cell: cell}
+	for {
+		c.promoMu.Lock()
+		if c.preparedPromo[key] {
+			c.promoMu.Unlock()
+			return nil
+		}
+		if wait, inflight := c.preparingPromo[key]; inflight {
+			c.promoMu.Unlock()
+			select {
+			case <-wait:
+				continue
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		if c.preparedPromo == nil {
+			c.preparedPromo = map[promoCellKey]bool{}
+		}
+		if c.preparingPromo == nil {
+			c.preparingPromo = map[promoCellKey]chan struct{}{}
+		}
+		done := make(chan struct{})
+		c.preparingPromo[key] = done
+		c.promoMu.Unlock()
+
+		err := c.currentStore().PrepareEphemeralPromotion(ctx, tenant, cell, token)
+
+		c.promoMu.Lock()
+		delete(c.preparingPromo, key)
+		if err == nil {
+			c.preparedPromo[key] = true
+		}
+		close(done)
+		c.promoMu.Unlock()
+		return err
+	}
+}
+
+func (c *cladefsCore) clearPreparedPromotion(tenant, cell uint64) {
+	c.promoMu.Lock()
+	delete(c.preparedPromo, promoCellKey{tenant: tenant, cell: cell})
+	c.promoMu.Unlock()
+}
+
+func (c *cladefsCore) takePreparedPromotion(tenant, cell uint64) bool {
+	key := promoCellKey{tenant: tenant, cell: cell}
+	c.promoMu.Lock()
+	was := c.preparedPromo[key]
+	delete(c.preparedPromo, key)
+	c.promoMu.Unlock()
+	return was
+}
+
+// deleteWorkspaceCell deletes a workspace's ephemeral cell, aborting any active
+// PrepareEphemeralPromotion first (cladefsd's guard_delete refuses DeleteCell
+// with EBUSY while an active promotion entry exists). If DeleteCell still hits
+// ErrBusy (e.g. worker restarted while cladefsd retained an active promotion),
+// it aborts the promotion and retries DeleteCell once.
+func (c *cladefsCore) deleteWorkspaceCell(ctx context.Context, tenant, cell uint64) error {
+	st := c.currentStore()
+	if st == nil || cell == 0 {
+		return nil
+	}
+	wasPrepared := c.takePreparedPromotion(tenant, cell)
+	if wasPrepared {
+		if err := st.AbortEphemeralPromotion(ctx, tenant, cell); err != nil && !errors.Is(err, storage.ErrNotFound) {
+			slog.Warn("abort ephemeral promotion before cell delete failed", "tenant", tenant, "cell", cell, "err", err)
+		}
+	}
+	err := st.DeleteCell(ctx, tenant, cell)
+	if errors.Is(err, storage.ErrBusy) && !wasPrepared {
+		if aerr := st.AbortEphemeralPromotion(ctx, tenant, cell); aerr == nil {
+			err = st.DeleteCell(ctx, tenant, cell)
+		}
+	}
+	return err
+}
+
 // promoteAfterStop calls PromoteEphemeralCell, retrying storage.ErrBusy right
 // after a VM/mount stops while cladefsd finishes closing the cell session.
 func (c *cladefsCore) promoteAfterStop(ctx context.Context, tenant, cell, token uint64) (*cladefsdv1.PromoteEphemeralCellResponse, error) {
@@ -545,7 +643,11 @@ func (c *cladefsCore) promoteAfterStop(ctx context.Context, tenant, cell, token 
 	delay := 100 * time.Millisecond
 	for {
 		resp, err := c.currentStore().PromoteEphemeralCell(ctx, tenant, cell, token)
-		if err == nil || !errors.Is(err, storage.ErrBusy) {
+		if err == nil {
+			c.clearPreparedPromotion(tenant, cell)
+			return resp, nil
+		}
+		if !errors.Is(err, storage.ErrBusy) {
 			return resp, err
 		}
 		if ctx.Err() != nil || time.Now().After(deadline) {
@@ -1734,6 +1836,13 @@ func (e *Engine) PrepareSnapshot(ctx context.Context, req *pb.PrepareSnapshotReq
 
 	tenant, cell, err := b.PrepareWorkspaceSnapshot(ctx, wsID, req.GetFencingToken())
 	if err != nil {
+		if errors.Is(err, storage.ErrBusy) {
+			return nil, &api.Error{
+				Code:      api.CodeConflict,
+				Message:   fmt.Sprintf("prepare snapshot for workspace %s: %v", wsID, err),
+				Retryable: true,
+			}
+		}
 		return nil, fmt.Errorf("prepare snapshot for workspace %s: %w", wsID, err)
 	}
 	return &pb.PrepareSnapshotResponse{
