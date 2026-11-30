@@ -336,3 +336,39 @@ func TestStoreStagingRoots(t *testing.T) {
 		t.Fatalf("PickRoot = %q, want %q or %q", got, rootA, rootB)
 	}
 }
+
+func TestCreateEphemeralMemoryCell(t *testing.T) {
+	ctx := context.Background()
+	api := newFakeCladefs()
+	st, err := NewStore(ctx, Config{
+		CellRoot: t.TempDir(),
+	}, api, &fakeHealth{status: healthpb.HealthCheckResponse_SERVING}, nil)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	const memBytes = uint64(4) << 30 // 4 GiB
+	ref, err := st.CreateEphemeralMemoryCell(ctx, memBytes)
+	if err != nil {
+		t.Fatalf("CreateEphemeralMemoryCell: %v", err)
+	}
+	if ref.Tenant != 0 || ref.Cell == 0 || ref.CellID() != FormatCellID(0, ref.Cell) {
+		t.Fatalf("ref = %+v, want tenant=0 non-zero cell", ref)
+	}
+	if len(api.createReqs) != 1 {
+		t.Fatalf("createReqs = %d, want 1", len(api.createReqs))
+	}
+	req := api.createReqs[0]
+	if req.GetKind() != cladefsdv1.CellKind_CELL_KIND_MEMORY {
+		t.Fatalf("Kind = %v, want CELL_KIND_MEMORY", req.GetKind())
+	}
+	if !req.GetEphemeral() {
+		t.Fatal("Ephemeral = false, want true")
+	}
+	if req.GetCell() != 0 || req.Token != nil || req.UploadIntervalMs != nil || req.FastWal != nil {
+		t.Fatalf("ephemeral CreateCellRequest must not set cell/token/upload_interval/fast_wal: %+v", req)
+	}
+	if got, want := req.GetCapacity(), MemoryCellCapacity(memBytes); got != want {
+		t.Fatalf("Capacity = %d, want %d", got, want)
+	}
+}

@@ -73,7 +73,20 @@ type Booted struct {
 	// FirecrackerLog is Firecracker's own log, kept with its console's
 	// when it crashes.
 	FirecrackerLog string
+	// MemoryCell is the standalone ephemeral cladefs memory cell ID
+	// ("<tenant>/<cell>") backing guest RAM on Firecracker builds that
+	// require memory-cell (cladefs-78575dda+); empty when unused.
+	MemoryCell string
 	// VCPUs and MemMiB are the size it booted at.
 	VCPUs  int
 	MemMiB int
+}
+
+// MemoryCellStore creates and deletes standalone ephemeral cladefs memory
+// cells (CELL_KIND_MEMORY) for Firecracker VMs. Each booted VM gets a fresh
+// memory cell whose ID ("<tenant>/<cell>") is passed in vm.json's
+// "memory-cell" block and deleted when the VM stops or is reaped.
+type MemoryCellStore interface {
+	CreateMemoryCell(ctx context.Context, memBytes uint64) (cellID string, err error)
+	DeleteMemoryCell(ctx context.Context, cellID string) error
 }

@@ -55,6 +55,7 @@ type Instance struct {
 	Client         *guestd.Client
 	StartedAt      time.Time
 	ToolsDiskPath  string
+	MemoryCell     string
 	// VCPUs and MemMiB are the size it booted at, as its guest sees it.
 	VCPUs  int
 	MemMiB int
@@ -105,6 +106,7 @@ type vmMeta struct {
 	Net            NetAlloc  `json:"net"`
 	StartedAt      time.Time `json:"startedAt"`
 	ToolsDiskPath  string    `json:"toolsDiskPath,omitempty"`
+	MemoryCell     string    `json:"memoryCell,omitempty"`
 	VCPUs          int       `json:"vcpus,omitempty"`
 	MemMiB         int       `json:"memMiB,omitempty"`
 	BenchCPUs      string    `json:"benchCPUs,omitempty"`
@@ -148,6 +150,7 @@ type managerOptions struct {
 	launcher    Launcher
 	dialerFn    func(vsockUDS string) guestd.DialFunc
 	toolsDiskFn func(cacheDir, guestdBin string) (string, error)
+	memCells    MemoryCellStore
 }
 
 // WithVMM runs the manager's VMs on v (machined's, Machined) instead of
@@ -172,6 +175,13 @@ func WithDialerFactory(fn func(vsockUDS string) guestd.DialFunc) ManagerOption {
 // disk image is built from cfg.GuestdBin (default: EnsureToolsDisk).
 func WithToolsDiskBuilder(fn func(cacheDir, guestdBin string) (string, error)) ManagerOption {
 	return func(o *managerOptions) { o.toolsDiskFn = fn }
+}
+
+// WithMemoryCells wires a cladefs memory-cell store into Firecracker's VMM so
+// Firecracker builds requiring memory-cell (cladefs-78575dda+) get an ephemeral
+// memory cell per boot and delete it on VM stop/reap.
+func WithMemoryCells(store MemoryCellStore) ManagerOption {
+	return func(o *managerOptions) { o.memCells = store }
 }
 
 // NewManager creates a VM manager rooted at cfg.RunDir, whose VMs are
@@ -200,7 +210,7 @@ func NewManager(cfg Config, opts ...ManagerOption) (*Manager, error) {
 		opt(&o)
 	}
 	if o.vmm == nil {
-		fc := &firecrackerVMM{launcher: o.launcher, toolsDiskFn: o.toolsDiskFn}
+		fc := &firecrackerVMM{launcher: o.launcher, toolsDiskFn: o.toolsDiskFn, memCells: o.memCells}
 		if !cfg.DisableNetwork {
 			fc.net, err = NewNetManager(cfg.BridgeName, cfg.BridgeCIDR, cfg.VMUser)
 			if err != nil {
@@ -231,7 +241,7 @@ func (inst *Instance) machine() Machine {
 
 // booted is what inst's boot took.
 func (inst *Instance) booted() Booted {
-	return Booted{VsockUDS: inst.VsockUDS, Net: inst.Net, ToolsDiskPath: inst.ToolsDiskPath, FirecrackerLog: inst.FirecrackerLog, VCPUs: inst.VCPUs, MemMiB: inst.MemMiB}
+	return Booted{VsockUDS: inst.VsockUDS, Net: inst.Net, ToolsDiskPath: inst.ToolsDiskPath, FirecrackerLog: inst.FirecrackerLog, MemoryCell: inst.MemoryCell, VCPUs: inst.VCPUs, MemMiB: inst.MemMiB}
 }
 
 func (meta vmMeta) machine(dir string) Machine {
@@ -239,7 +249,7 @@ func (meta vmMeta) machine(dir string) Machine {
 }
 
 func (meta vmMeta) booted() Booted {
-	return Booted{VsockUDS: meta.VsockUDS, Net: meta.Net, ToolsDiskPath: meta.ToolsDiskPath, FirecrackerLog: meta.FirecrackerLog, VCPUs: meta.VCPUs, MemMiB: meta.MemMiB}
+	return Booted{VsockUDS: meta.VsockUDS, Net: meta.Net, ToolsDiskPath: meta.ToolsDiskPath, FirecrackerLog: meta.FirecrackerLog, MemoryCell: meta.MemoryCell, VCPUs: meta.VCPUs, MemMiB: meta.MemMiB}
 }
 
 // configSnapshot returns a copy of the manager's current Config under lock.
@@ -374,7 +384,7 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 	}
 	launched := time.Now()
 	boot.Launch = launched.Sub(launching)
-	meta.VsockUDS, meta.Net, meta.ToolsDiskPath, meta.FirecrackerLog, meta.VCPUs, meta.MemMiB = b.VsockUDS, b.Net, b.ToolsDiskPath, b.FirecrackerLog, b.VCPUs, b.MemMiB
+	meta.VsockUDS, meta.Net, meta.ToolsDiskPath, meta.FirecrackerLog, meta.MemoryCell, meta.VCPUs, meta.MemMiB = b.VsockUDS, b.Net, b.ToolsDiskPath, b.FirecrackerLog, b.MemoryCell, b.VCPUs, b.MemMiB
 
 	// Until the VM is confirmed gone, keep its metadata for the orphan
 	// reaper: stop it on any failure from here on.
@@ -440,6 +450,7 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 		Client:         client,
 		StartedAt:      now,
 		ToolsDiskPath:  b.ToolsDiskPath,
+		MemoryCell:     b.MemoryCell,
 		VCPUs:          b.VCPUs,
 		MemMiB:         b.MemMiB,
 		BenchCPUs:      spec.BenchCPUs,
@@ -684,6 +695,7 @@ func (m *Manager) Reconnect(ctx context.Context) (int, error) {
 			Client:         client,
 			StartedAt:      meta.StartedAt,
 			ToolsDiskPath:  meta.ToolsDiskPath,
+			MemoryCell:     meta.MemoryCell,
 			VCPUs:          meta.VCPUs,
 			MemMiB:         meta.MemMiB,
 			BenchCPUs:      meta.BenchCPUs,

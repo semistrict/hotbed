@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/semistrict/hotbed/internal/guestd"
+	"github.com/semistrict/hotbed/internal/storage"
 	"github.com/semistrict/hotbed/internal/unit"
 )
 
@@ -1279,5 +1280,178 @@ func TestFirecrackerConfigClampsLargeHostDefaults(t *testing.T) {
 	}
 	if want := fmt.Sprintf("HOTBED_VCPUS=%d", MaxFirecrackerVCPUs); !strings.Contains(fc.BootSource.BootArgs, want) {
 		t.Fatalf("boot_args = %q, want %q", fc.BootSource.BootArgs, want)
+	}
+}
+
+type fakeMemoryCellStore struct {
+	mu           sync.Mutex
+	next         uint64
+	createdBytes []uint64
+	createdIDs   []string
+	deletedIDs   []string
+	busyLeft     map[string]int
+}
+
+func (s *fakeMemoryCellStore) CreateMemoryCell(_ context.Context, memBytes uint64) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.next++
+	id := fmt.Sprintf("0/%d", 900+s.next)
+	s.createdBytes = append(s.createdBytes, memBytes)
+	s.createdIDs = append(s.createdIDs, id)
+	return id, nil
+}
+
+func (s *fakeMemoryCellStore) DeleteMemoryCell(_ context.Context, cellID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.busyLeft[cellID] > 0 {
+		s.busyLeft[cellID]--
+		return storage.ErrBusy
+	}
+	s.deletedIDs = append(s.deletedIDs, cellID)
+	return nil
+}
+
+func TestFirecrackerMemoryCellLifecycleAndCleanup(t *testing.T) {
+	ctx := t.Context()
+	sockDir := shortSockDir(t)
+	ctrlSock := filepath.Join(sockDir, "ctrl.sock")
+	ln, err := net.Listen("unix", ctrlSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	srv, err := guestd.NewServer(guestd.ServerConfig{WorkDir: t.TempDir(), StateDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = srv.ServeControl(ctx, ln) }()
+
+	binDir := t.TempDir()
+	fcBin := filepath.Join(binDir, "firecracker")
+	// 1. Legacy Firecracker binary (no "memory-cell" token) omits memory-cell and allocates nothing.
+	if err := os.WriteFile(fcBin, []byte("old-firecracker-v1.18"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	store := &fakeMemoryCellStore{busyLeft: map[string]int{}}
+	fl := newFakeLauncher()
+	runDir := shortSockDir(t)
+	mgr, err := NewManager(Config{
+		FirecrackerBin: fcBin,
+		RunDir:         runDir,
+		DisableNetwork: true,
+		DefaultMemMiB:  2048,
+	}, WithLauncher(fl), WithMemoryCells(store), WithDialerFactory(func(string) guestd.DialFunc {
+		return guestd.UnixMapDialer(map[uint32]string{guestd.ControlPort: ctrlSock})
+	}), fakeToolsDiskOpt(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var capturedJSON []byte
+	fl.onStart = func(s ProcessSpec) error {
+		for i := range s.Args {
+			if s.Args[i] == "--config-file" && i+1 < len(s.Args) {
+				capturedJSON, _ = os.ReadFile(s.Args[i+1])
+			}
+		}
+		return nil
+	}
+	instOld, err := mgr.Start(ctx, LaunchSpec{ID: "ws-old", CellHostPath: "0/10", CladefsVMSock: "/run/cladefsd/vm.sock"})
+	if err != nil {
+		t.Fatalf("Start legacy: %v", err)
+	}
+	if instOld.MemoryCell != "" || bytes.Contains(capturedJSON, []byte(`"memory-cell"`)) {
+		t.Fatalf("legacy Firecracker should not get memory-cell: inst=%q json=%s", instOld.MemoryCell, capturedJSON)
+	}
+	if len(store.createdIDs) != 0 {
+		t.Fatalf("legacy Firecracker created memory cells: %v", store.createdIDs)
+	}
+	if err := mgr.Stop(ctx, "ws-old", false); err != nil {
+		t.Fatalf("Stop legacy: %v", err)
+	}
+
+	// 2. Replace binary in-place with cladefs-78575dda Firecracker containing "memory-cell"
+	// (size changes so cached probe invalidates immediately, as in hotbed system upgrade).
+	if err := os.WriteFile(fcBin, []byte("new-firecracker-v1.18 PUT /memory-cell NoBootMemoryCell"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	instNew, err := mgr.Start(ctx, LaunchSpec{ID: "ws-new", CellHostPath: "0/11", CladefsVMSock: "/run/cladefsd/vm.sock", MemMiB: 4096})
+	if err != nil {
+		t.Fatalf("Start memory-cell: %v", err)
+	}
+	if instNew.MemoryCell != "0/901" {
+		t.Fatalf("instNew.MemoryCell = %q, want 0/901", instNew.MemoryCell)
+	}
+	if len(store.createdBytes) != 1 || store.createdBytes[0] != uint64(4096)<<20 {
+		t.Fatalf("createdBytes = %v, want [%d]", store.createdBytes, uint64(4096)<<20)
+	}
+	var parsed FirecrackerConfig
+	if err := json.Unmarshal(capturedJSON, &parsed); err != nil {
+		t.Fatalf("unmarshal vm.json: %v", err)
+	}
+	if parsed.MemoryCell == nil || parsed.MemoryCell.PathOnHost != "0/901" || parsed.MemoryCell.CladefsdSocket != "/run/cladefsd/vm.sock" || !parsed.MemoryCell.Ephemeral {
+		t.Fatalf("vm.json memory-cell = %+v, want path=0/901 sock=/run/cladefsd/vm.sock ephemeral=true", parsed.MemoryCell)
+	}
+	meta, err := readMeta(instNew.Dir)
+	if err != nil || meta.MemoryCell != "0/901" {
+		t.Fatalf("meta.json MemoryCell = %q (err=%v), want 0/901", meta.MemoryCell, err)
+	}
+
+	// Simulate transient cladefsd EBUSY right after Firecracker exits: Free must retry and delete.
+	store.mu.Lock()
+	store.busyLeft["0/901"] = 2
+	store.mu.Unlock()
+	if err := mgr.Stop(ctx, "ws-new", false); err != nil {
+		t.Fatalf("Stop memory-cell: %v", err)
+	}
+	if !slices.Equal(store.deletedIDs, []string{"0/901"}) {
+		t.Fatalf("deletedIDs after Stop = %v, want [0/901]", store.deletedIDs)
+	}
+
+	// 3. Boot failure (exiting Firecracker) must clean up its freshly allocated memory cell.
+	mgrFail, err := NewManager(Config{
+		FirecrackerBin: fcBin,
+		RunDir:         shortSockDir(t),
+		DisableNetwork: true,
+		BootTimeout:    2 * time.Second,
+	}, WithLauncher(&exitingLauncher{exitCode: 1}), WithMemoryCells(store), fakeToolsDiskOpt(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgrFail.Start(ctx, LaunchSpec{ID: "ws-bootfail", CellHostPath: "0/12", CladefsVMSock: "/run/cladefsd/vm.sock"}); err == nil {
+		t.Fatal("expected boot failure")
+	}
+	if !slices.Equal(store.deletedIDs, []string{"0/901", "0/902"}) {
+		t.Fatalf("deletedIDs after failed Start = %v, want [0/901 0/902]", store.deletedIDs)
+	}
+
+	// 4. Reconnect reaping a dead VM from a previous worker incarnation deletes its persisted memory cell.
+	deadDir := filepath.Join(runDir, "ws-dead")
+	if err := os.MkdirAll(deadDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeMeta(deadDir, vmMeta{
+		ID:         "ws-dead",
+		UnitName:   unitName("ws-dead"),
+		CellPath:   "0/13",
+		MemoryCell: "0/999",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mgr2, err := NewManager(Config{
+		FirecrackerBin: fcBin,
+		RunDir:         runDir,
+		DisableNetwork: true,
+	}, WithLauncher(newFakeLauncher()), WithMemoryCells(store), fakeToolsDiskOpt(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr2.Reconnect(ctx); err != nil {
+		t.Fatalf("Reconnect: %v", err)
+	}
+	if !slices.Equal(store.deletedIDs, []string{"0/901", "0/902", "0/999"}) {
+		t.Fatalf("deletedIDs after Reconnect reap = %v, want [0/901 0/902 0/999]", store.deletedIDs)
 	}
 }

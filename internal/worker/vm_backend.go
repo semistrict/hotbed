@@ -166,6 +166,15 @@ func OpenVMBackend(ctx context.Context, workerDir string, cfg statedir.VMConfig,
 	if err != nil {
 		slog.Warn("read cladefsd incarnation failed; continuing without ephemeral incarnation", "err", err)
 	}
+	_ = ensureDirTraversable(workerDir)
+	b := newVMBackend(workerDir, cfg)
+	b.machined = machined
+	b.link = cladefsdLink{incarnation: inc}
+	b.metricsURL = metricsURL
+	b.store.Store(cstore)
+	if machined == nil {
+		vmmOpts = append(vmmOpts, vm.WithMemoryCells(vmMemoryCellStore{b: b}))
+	}
 	mgr, err := vm.NewManager(vm.Config{
 		FirecrackerBin:     cfg.FirecrackerBin,
 		KernelPath:         cfg.KernelPath,
@@ -192,6 +201,7 @@ func OpenVMBackend(ctx context.Context, workerDir string, cfg statedir.VMConfig,
 		closeMachined()
 		return nil, fmt.Errorf("create VM manager: %w", err)
 	}
+	b.mgr = mgr
 	n, err := mgr.Reconnect(ctx)
 	if err != nil {
 		slog.Warn("vm reconnect failed", "err", err)
@@ -199,15 +209,38 @@ func OpenVMBackend(ctx context.Context, workerDir string, cfg statedir.VMConfig,
 		slog.Info("reconnected surviving VMs", "count", n)
 	}
 
-	_ = ensureDirTraversable(workerDir)
-	b := newVMBackend(workerDir, cfg)
-	b.mgr = mgr
-	b.machined = machined
-	b.link = cladefsdLink{incarnation: inc}
-	b.metricsURL = metricsURL
-	b.store.Store(cstore)
 	b.loadCachedBases()
 	return b, nil
+}
+
+// vmMemoryCellStore backs Firecracker's per-boot ephemeral memory cells via
+// VMBackend's live cladefs Store (following ReconnectCladefs across upgrades).
+type vmMemoryCellStore struct {
+	b *VMBackend
+}
+
+func (s vmMemoryCellStore) CreateMemoryCell(ctx context.Context, memBytes uint64) (string, error) {
+	st := s.b.currentStore()
+	if st == nil {
+		return "", errors.New("cladefs store unavailable")
+	}
+	ref, err := st.CreateEphemeralMemoryCell(ctx, memBytes)
+	if err != nil {
+		return "", err
+	}
+	return ref.CellID(), nil
+}
+
+func (s vmMemoryCellStore) DeleteMemoryCell(ctx context.Context, cellID string) error {
+	st := s.b.currentStore()
+	if st == nil {
+		return nil
+	}
+	tenant, cell, ok := cladefs.ParseCellID(cellID)
+	if !ok || cell == 0 {
+		return nil
+	}
+	return st.DeleteCell(ctx, tenant, cell)
 }
 
 // machinedVMConfig is cfg as it holds on machined, whatever the cluster's

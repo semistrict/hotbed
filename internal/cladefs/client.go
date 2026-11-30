@@ -441,6 +441,33 @@ func (s *Store) CreateCell(ctx context.Context, capBytes uint64, token *uint64, 
 	}, nil
 }
 
+// MemoryCellCapacity matches cladefs_core::memory::memory_capacity(size):
+// the cell capacity needed for a guest memory image of memBytes plus B-tree
+// metadata and compaction headroom.
+func MemoryCellCapacity(memBytes uint64) uint64 {
+	return memBytes + memBytes/128 + memBytes/512 + (64 << 20)
+}
+
+// CreateEphemeralMemoryCell creates a standalone (parentless) host-local
+// ephemeral memory cell (CELL_KIND_MEMORY) for a freshly booted Firecracker VM.
+// The cell never uploads to the bucket; callers must DeleteCell once the VM exits.
+func (s *Store) CreateEphemeralMemoryCell(ctx context.Context, memBytes uint64) (CellRef, error) {
+	resp, err := s.api.CreateCell(ctx, &cladefsdv1.CreateCellRequest{
+		Capacity:  MemoryCellCapacity(memBytes),
+		Tenant:    s.cfg.TenantID,
+		Kind:      cladefsdv1.CellKind_CELL_KIND_MEMORY,
+		Ephemeral: true,
+	})
+	if err != nil {
+		return CellRef{}, mapErr("create ephemeral memory cell", err)
+	}
+	return CellRef{
+		HostPath: FormatCellID(resp.GetTenant(), resp.GetCell()),
+		Tenant:   resp.GetTenant(),
+		Cell:     resp.GetCell(),
+	}, nil
+}
+
 // TakeCell opens an existing bucket-backed cell (tenant, cellID) on this host
 // with fencing token, for cross-node workspace moves or base-build upload tuning.
 func (s *Store) TakeCell(ctx context.Context, tenant, cellID, capBytes uint64, token *uint64, uploadInterval time.Duration) (CellRef, error) {

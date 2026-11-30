@@ -1,14 +1,20 @@
 package vm
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/semistrict/hotbed/internal/storage"
 )
 
 // firecrackerVMM runs each VM as a Firecracker process its Launcher starts
@@ -18,6 +24,7 @@ type firecrackerVMM struct {
 	launcher    Launcher
 	net         *NetManager // nil without networking
 	toolsDiskFn func(cacheDir, guestdBin string) (string, error)
+	memCells    MemoryCellStore // nil disables automatic ephemeral memory cells
 	// fsRoot is where PinVCPUs finds /sys and /proc ("" for /), and
 	// setAffinity how it pins a thread to a CPU (nil for the kernel's):
 	// tests' own.
@@ -29,6 +36,12 @@ type firecrackerVMM struct {
 	toolsCacheSize int64
 	toolsCacheMod  int64
 	toolsCachePath string
+
+	memCellMu   sync.Mutex
+	memCellBin  string
+	memCellSize int64
+	memCellMod  int64
+	memCellOK   bool
 }
 
 func (f *firecrackerVMM) Boot(ctx context.Context, m Machine, spec LaunchSpec, cfg Config) (Booted, error) {
@@ -48,33 +61,50 @@ func (f *firecrackerVMM) Boot(ctx context.Context, m Machine, spec LaunchSpec, c
 			return Booted{}, fmt.Errorf("vm %s: alloc network: %w", m.ID, err)
 		}
 	}
-	freeNet := func() {
+	freeResources := func() {
 		if f.net != nil && b.Net.TAPName != "" {
 			cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			f.net.ReleaseTAP(cctx, b.Net)
+			cancel()
+		}
+		if b.MemoryCell != "" {
+			cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			f.deleteMemoryCell(cctx, m.ID, b.MemoryCell)
 			cancel()
 		}
 	}
 	if b.ToolsDiskPath == "" {
 		toolsPath, err := f.ensureToolsDisk(cfg.RunDir, cfg.GuestdBin)
 		if err != nil {
-			freeNet()
+			freeResources()
 			return Booted{}, fmt.Errorf("vm %s: prepare tools disk: %w", m.ID, err)
 		}
 		b.ToolsDiskPath = toolsPath
 	}
 	spec.ToolsDiskPath = b.ToolsDiskPath
 
+	if spec.MemoryCellPath == "" && f.memCells != nil && f.supportsMemoryCell(cfg.FirecrackerBin) {
+		_, memMiB := cfg.size(spec)
+		memMiB = min(memMiB, MaxFirecrackerMemMiB)
+		memCell, err := f.memCells.CreateMemoryCell(ctx, uint64(memMiB)<<20)
+		if err != nil {
+			freeResources()
+			return Booted{}, fmt.Errorf("vm %s: create ephemeral memory cell: %w", m.ID, err)
+		}
+		b.MemoryCell = memCell
+		spec.MemoryCellPath = memCell
+	}
+
 	fcCfg := firecrackerConfig(cfg, spec, m.CID, b.VsockUDS, b.Net)
 	b.VCPUs, b.MemMiB = fcCfg.MachineConfig.VCPUCount, fcCfg.MachineConfig.MemSizeMiB
 	cfgBytes, err := json.MarshalIndent(fcCfg, "", "  ")
 	if err != nil {
-		freeNet()
+		freeResources()
 		return Booted{}, fmt.Errorf("vm %s: encode firecracker config: %w", m.ID, err)
 	}
 	configPath := filepath.Join(m.Dir, "vm.json")
 	if err := os.WriteFile(configPath, cfgBytes, 0o644); err != nil {
-		freeNet()
+		freeResources()
 		return Booted{}, fmt.Errorf("vm %s: write %s: %w", m.ID, configPath, err)
 	}
 	// Ensure Firecracker can write console.log and firecracker.log when running as VMUser.
@@ -107,7 +137,7 @@ func (f *firecrackerVMM) Boot(ctx context.Context, m Machine, spec LaunchSpec, c
 		},
 		ConsoleLog: m.ConsoleLog,
 	}); err != nil {
-		freeNet()
+		freeResources()
 		return Booted{}, fmt.Errorf("vm %s: launch firecracker: %w", m.ID, err)
 	}
 	return b, nil
@@ -139,13 +169,109 @@ func (f *firecrackerVMM) Adopt(m Machine, b Booted) {
 }
 
 func (f *firecrackerVMM) Free(ctx context.Context, m Machine, b Booted) {
-	if f.net == nil {
+	if f.net != nil {
+		if b.Net.TAPName != "" {
+			f.net.ReleaseTAP(ctx, b.Net)
+		} else {
+			f.net.ReleaseTAPByVMID(ctx, m.ID)
+		}
+	}
+	if b.MemoryCell != "" {
+		f.deleteMemoryCell(ctx, m.ID, b.MemoryCell)
+	}
+}
+
+// deleteMemoryCell deletes a VM's ephemeral memory cell, retrying briefly on
+// storage.ErrBusy so a short cladefsd socket-close lag after Firecracker exits
+// does not leak the cell.
+func (f *firecrackerVMM) deleteMemoryCell(ctx context.Context, vmID, cellID string) {
+	if f.memCells == nil || cellID == "" {
 		return
 	}
-	if b.Net.TAPName != "" {
-		f.net.ReleaseTAP(ctx, b.Net)
-	} else {
-		f.net.ReleaseTAPByVMID(ctx, m.ID)
+	backoff := 25 * time.Millisecond
+	var lastErr error
+	for attempt := range 6 {
+		err := f.memCells.DeleteMemoryCell(ctx, cellID)
+		if err == nil {
+			return
+		}
+		lastErr = err
+		if !errors.Is(err, storage.ErrBusy) || attempt == 5 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			lastErr = ctx.Err()
+			goto logErr
+		case <-time.After(backoff):
+			backoff *= 2
+		}
+	}
+logErr:
+	slog.Warn("delete ephemeral VM memory cell failed", "vm", vmID, "cell", cellID, "err", lastErr)
+}
+
+// supportsMemoryCell probes whether binPath is a cladefs Firecracker binary
+// with memory-cell support (cladefs-78575dda+, board 14415), cached by file
+// size and mtime so hotbed stays compatible with older guest-kernel-2d730c0a
+// Firecracker binaries across rolling system upgrades.
+func (f *firecrackerVMM) supportsMemoryCell(binPath string) bool {
+	if binPath == "" {
+		return false
+	}
+	st, err := os.Stat(binPath)
+	if err != nil || st.IsDir() {
+		return false
+	}
+	size, mod := st.Size(), st.ModTime().UnixNano()
+	f.memCellMu.Lock()
+	if f.memCellBin == binPath && f.memCellSize == size && f.memCellMod == mod {
+		ok := f.memCellOK
+		f.memCellMu.Unlock()
+		return ok
+	}
+	f.memCellMu.Unlock()
+
+	ok := fileContainsBytes(binPath, []byte("memory-cell"))
+	f.memCellMu.Lock()
+	f.memCellBin, f.memCellSize, f.memCellMod, f.memCellOK = binPath, size, mod, ok
+	f.memCellMu.Unlock()
+	return ok
+}
+
+func fileContainsBytes(path string, needle []byte) bool {
+	if len(needle) == 0 {
+		return true
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	overlap := len(needle) - 1
+	buf := make([]byte, (256<<10)+overlap)
+	carry := 0
+	for {
+		n, err := f.Read(buf[carry:])
+		if n > 0 {
+			window := buf[:carry+n]
+			if bytes.Contains(window, needle) {
+				return true
+			}
+			if len(window) >= overlap {
+				copy(buf, window[len(window)-overlap:])
+				carry = overlap
+			} else {
+				copy(buf, window)
+				carry = len(window)
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return false
+			}
+			return false
+		}
 	}
 }
 
@@ -174,6 +300,7 @@ type FirecrackerConfig struct {
 	Vsock         fcVsock          `json:"vsock"`
 	NetInterfaces []fcNetInterface `json:"network-interfaces,omitempty"`
 	Balloon       *fcBalloon       `json:"balloon,omitempty"`
+	MemoryCell    *fcMemoryCell    `json:"memory-cell,omitempty"`
 	Cladefs       []fcCladefs      `json:"cladefs"`
 }
 
@@ -210,6 +337,12 @@ type fcBalloon struct {
 	DeflateOnOOM         bool `json:"deflate_on_oom"`
 	StatsPollingInterval int  `json:"stats_polling_interval_s,omitempty"`
 	FreePageReporting    bool `json:"free_page_reporting,omitempty"`
+}
+
+type fcMemoryCell struct {
+	PathOnHost     string `json:"path_on_host"`
+	CladefsdSocket string `json:"cladefsd_socket"`
+	Ephemeral      bool   `json:"ephemeral,omitempty"`
 }
 
 type fcCladefs struct {
@@ -299,6 +432,13 @@ func firecrackerConfig(cfg Config, spec LaunchSpec, cid uint32, vsockUDS string,
 			DAXPrivateMaxBytes: cfg.DAXPrivateMaxBytes,
 			CacheType:          cfg.CacheType,
 		}},
+	}
+	if spec.MemoryCellPath != "" {
+		fc.MemoryCell = &fcMemoryCell{
+			PathOnHost:     spec.MemoryCellPath,
+			CladefsdSocket: spec.CladefsVMSock,
+			Ephemeral:      true,
+		}
 	}
 	if netAlloc.TAPName != "" {
 		fc.NetInterfaces = []fcNetInterface{{

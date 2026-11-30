@@ -137,9 +137,10 @@ func (c Config) Normalized() Config {
 // LaunchSpec describes one Firecracker microVM to boot for a workspace or base build.
 type LaunchSpec struct {
 	ID            string // workspace or build ID (e.g. ws-3f2a01)
-	CellHostPath  string // host path to the cladefsd cell directory
-	CladefsVMSock string // host path to cladefsd VM socket (tenant or default)
-	ToolsDiskPath string // host path to read-only ext4 tools disk (populated from Config.GuestdBin by Start if empty)
+	CellHostPath   string // host path to the cladefsd cell directory
+	CladefsVMSock  string // host path to cladefsd VM socket (tenant or default)
+	MemoryCellPath string // optional pre-allocated ephemeral memory cell ID ("<tenant>/<cell>") for Firecracker's memory-cell block
+	ToolsDiskPath  string // host path to read-only ext4 tools disk (populated from Config.GuestdBin by Start if empty)
 	VCPUs         int    // 0 -> Config.DefaultVCPUs
 	MemMiB        int    // 0 -> Config.DefaultMemMiB
 	DiskBytes     uint64 // 0 -> Config.DefaultDiskBytes
