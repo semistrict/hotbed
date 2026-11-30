@@ -161,13 +161,16 @@ const freshVMGrace = 30 * time.Second
 // warm between consecutive commands while the host has plentiful RAM headroom.
 const warmVMIdleTTL = 10 * time.Minute
 
-// warmVMMinHeadroom and warmVMMaxUsedPercent gate warm VM retention so
-// memory-constrained hosts (e.g. 18 GiB ubu1/mac) keep stopping VMs right away
-// while memory-rich hosts (e.g. 188 GiB vultr-ams-9926) keep active VMs warm
-// and evict them LRU-first as soon as headroom shrinks or work waits for RAM.
+// warmVMMinHeadroom, warmVMMinHeadroomFloor, and warmVMMaxUsedPercent gate warm
+// VM retention so both large-RAM hosts (e.g. 188 GiB vultr-ams-9926: >=24 GiB
+// headroom) and medium-RAM hosts (e.g. 18.5 GiB ubu1 / Mac: >=25% of admit
+// limit, floor 2 GiB) keep active VMs warm across consecutive commands while
+// RAM is unpressured, and evict them LRU-first as soon as headroom shrinks or
+// work waits for RAM.
 const (
-	warmVMMinHeadroom    int64 = 24 << 30
-	warmVMMaxUsedPercent       = 65
+	warmVMMinHeadroom      int64 = 24 << 30
+	warmVMMinHeadroomFloor int64 = 2 << 30
+	warmVMMaxUsedPercent         = 65
 )
 
 // keepWarmVMsLocked reports whether this host currently has plentiful free
@@ -194,7 +197,8 @@ func (e *Engine) keepWarmVMsLocked() bool {
 	}
 	used := max(e.reportedMemUsedLocked(e.lastMem), e.reserved())
 	headroom := limit - used
-	return headroom >= warmVMMinHeadroom && used*100 < limit*warmVMMaxUsedPercent
+	minHeadroom := max(min(warmVMMinHeadroom, limit/4), warmVMMinHeadroomFloor)
+	return headroom >= minHeadroom && used*100 < limit*warmVMMaxUsedPercent
 }
 
 // canKeepWarmLocked reports whether workspace w's VM may remain booted and be

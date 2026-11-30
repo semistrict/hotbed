@@ -1292,3 +1292,57 @@ func TestWarmVMReusedAcrossCommandsWhenRAMPlentifulAndEvictedUnderPressure(t *te
 		t.Fatalf("after size change cmd-6: stops=%d boots=%d, want 3/3 (rebooted for default size)", stops, boots)
 	}
 }
+
+// On a 24 GiB host like ubu1 (admitLimit ~18-21 GiB < 24 GiB), warm VMs must
+// still be reused across consecutive commands while RAM utilization is below
+// 65% and evicted immediately when RAM tightens past 65%.
+func TestWarmVMReusedOnMediumRAMHostLikeUbu1(t *testing.T) {
+	const hostRAM int64 = 24 << 30
+	eng, resolver, _, now := newLifecycleTestEngineWith(t, func(c *EngineConfig) {
+		sys := c.System.(*fake.System)
+		sys.CPUs = 16
+		sys.Mem = sysinfo.Mem{Total: hostRAM, Available: 16 << 30} // 8 GiB used (~33%)
+	})
+	eng.Sample()
+	seedTestVMWorkspace(t, eng, resolver, "ws-ubu1", *now)
+	ctx := t.Context()
+
+	counts := func() (stops, boots int) {
+		resolver.mu.Lock()
+		defer resolver.mu.Unlock()
+		return resolver.stopCount["ws-ubu1"], resolver.bootCount["ws-ubu1"]
+	}
+
+	c1, err := eng.Exec(ctx, &pb.RunCommandRequest{
+		Id: "cmd-u1", WorkspaceId: "ws-ubu1", Args: []string{"/bin/sh", "-c", "echo ONE"},
+	})
+	if err != nil {
+		t.Fatalf("Exec c1: %v", err)
+	}
+	waitForCommandState(t, eng, c1.Id, succeeded)
+	eng.step(ctx)
+	if stops, boots := counts(); stops != 0 || boots != 0 {
+		t.Fatalf("after cmd-u1 on 24 GiB host with 66%% free: stops=%d boots=%d, want 0/0", stops, boots)
+	}
+
+	*now = now.Add(15 * time.Second)
+	c2, err := eng.Exec(ctx, &pb.RunCommandRequest{
+		Id: "cmd-u2", WorkspaceId: "ws-ubu1", Args: []string{"/bin/sh", "-c", "echo TWO"},
+	})
+	if err != nil {
+		t.Fatalf("Exec c2: %v", err)
+	}
+	waitForCommandState(t, eng, c2.Id, succeeded)
+	eng.step(ctx)
+	if stops, boots := counts(); stops != 0 || boots != 0 {
+		t.Fatalf("after cmd-u2 reusing warm VM on 24 GiB host: stops=%d boots=%d, want 0/0", stops, boots)
+	}
+
+	// Host tightens to 75% used -> warm VM evicted immediately.
+	eng.cfg.System.(*fake.System).Mem = sysinfo.Mem{Total: hostRAM, Available: 6 << 30}
+	eng.Sample()
+	eng.step(ctx)
+	if stops, _ := counts(); stops != 1 {
+		t.Fatalf("after 24 GiB host tightened to 75%% used: stops=%d, want 1", stops)
+	}
+}
