@@ -3,6 +3,7 @@ package vm
 import (
 	"context"
 	"errors"
+	"time"
 )
 
 // A VMM runs hotbed's VMs, one each: Firecracker processes under systemd on
@@ -82,11 +83,15 @@ type Booted struct {
 	MemMiB int
 }
 
-// MemoryCellStore creates and deletes standalone ephemeral cladefs memory
-// cells (CELL_KIND_MEMORY) for Firecracker VMs. Each booted VM gets a fresh
-// memory cell whose ID ("<tenant>/<cell>") is passed in vm.json's
-// "memory-cell" block and deleted when the VM stops or is reaped.
+// MemoryCellStore creates, serves, and deletes standalone ephemeral cladefs
+// memory cells (CELL_KIND_MEMORY) for Firecracker VMs. On Firecracker builds
+// with the Mappings backend (cladefs-78575dda+), each VM serves its ephemeral
+// memory cell via ServeMemoryCell over a per-VM Unix socket passed in vm.json's
+// "memory-backend" block (avoiding the UFFD fault storm and 64 GiB MAX_WINDOW
+// cap of legacy "memory-cell"), and deletes the cell once the VM stops or is
+// reaped.
 type MemoryCellStore interface {
 	CreateMemoryCell(ctx context.Context, memBytes uint64) (cellID string, err error)
+	ServeMemoryCell(ctx context.Context, cellID, socketPath string, connectDeadline time.Duration) error
 	DeleteMemoryCell(ctx context.Context, cellID string) error
 }

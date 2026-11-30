@@ -43,6 +43,7 @@ type fakeCladefs struct {
 	grantReq    *cladefsdv1.GrantRequest
 	grantSock   string
 	createReqs  []*cladefsdv1.CreateCellRequest
+	serveReqs   []*cladefsdv1.ServeMemoryRequest
 	cells       map[cellKey]bool
 	synced      map[cellKey]bool
 	headTokens  map[cellKey]uint64
@@ -176,6 +177,13 @@ func (f *fakeCladefs) SetPeers(_ context.Context, req *cladefsdv1.SetPeersReques
 
 func (f *fakeCladefs) ShrinkMemory(_ context.Context, req *cladefsdv1.ShrinkMemoryRequest, _ ...grpc.CallOption) (*cladefsdv1.ShrinkMemoryResponse, error) {
 	return &cladefsdv1.ShrinkMemoryResponse{Bytes: req.TargetBytes}, nil
+}
+
+func (f *fakeCladefs) ServeMemory(_ context.Context, req *cladefsdv1.ServeMemoryRequest, _ ...grpc.CallOption) (*cladefsdv1.ServeMemoryResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.serveReqs = append(f.serveReqs, req)
+	return &cladefsdv1.ServeMemoryResponse{}, nil
 }
 
 func TestStoreLifecycleAndCellIDFormat(t *testing.T) {
@@ -427,5 +435,29 @@ func TestDeleteBucketCellFencingToken(t *testing.T) {
 	api.headTokens[cellKey{0, 503}] = 99
 	if err := st.DeleteBucketCell(ctx, 0, 503, 50); !errors.Is(err, syscall.ESTALE) {
 		t.Fatalf("DeleteBucketCell(token=50 < head=99) err = %v, want ESTALE", err)
+	}
+}
+
+func TestServeMemory(t *testing.T) {
+	ctx := context.Background()
+	api := newFakeCladefs()
+	st, err := NewStore(ctx, Config{
+		CellRoot: t.TempDir(),
+		VMUID:    998,
+		VMGID:    997,
+	}, api, &fakeHealth{status: healthpb.HealthCheckResponse_SERVING}, nil)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	if err := st.ServeMemory(ctx, 0, 123, "/run/vms/ws/mem.sock", 15*time.Second); err != nil {
+		t.Fatalf("ServeMemory: %v", err)
+	}
+	if len(api.serveReqs) != 1 {
+		t.Fatalf("serveReqs = %d, want 1", len(api.serveReqs))
+	}
+	req := api.serveReqs[0]
+	if req.GetTenant() != 0 || req.GetCell() != 123 || req.GetSocket() != "/run/vms/ws/mem.sock" ||
+		req.GetConnectDeadlineMs() != 15000 || req.GetUid() != 998 || req.GetGid() != 997 {
+		t.Fatalf("unexpected ServeMemoryRequest: %+v", req)
 	}
 }

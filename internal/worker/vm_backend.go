@@ -231,6 +231,18 @@ func (s vmMemoryCellStore) CreateMemoryCell(ctx context.Context, memBytes uint64
 	return ref.CellID(), nil
 }
 
+func (s vmMemoryCellStore) ServeMemoryCell(ctx context.Context, cellID, socketPath string, connectDeadline time.Duration) error {
+	st := s.b.currentStore()
+	if st == nil {
+		return errors.New("cladefs store unavailable")
+	}
+	tenant, cell, ok := cladefs.ParseCellID(cellID)
+	if !ok || cell == 0 {
+		return fmt.Errorf("invalid memory cell ID %q", cellID)
+	}
+	return st.ServeMemory(ctx, tenant, cell, socketPath, connectDeadline)
+}
+
 func (s vmMemoryCellStore) DeleteMemoryCell(ctx context.Context, cellID string) error {
 	st := s.b.currentStore()
 	if st == nil {

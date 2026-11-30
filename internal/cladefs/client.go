@@ -468,6 +468,40 @@ func (s *Store) CreateEphemeralMemoryCell(ctx context.Context, memBytes uint64) 
 	}, nil
 }
 
+// ServeMemory asks cladefsd to serve memory cell (tenant, cell) as
+// Firecracker's Mappings memory backend on socketPath (cladefs board 14698),
+// returning once cladefsd is listening on socketPath. For a freshly created
+// empty ephemeral memory cell, all guest RAM pages are mapped as ordinary
+// kernel anonymous memory (zero UFFD fault storm and no 64 GiB MAX_WINDOW cap).
+func (s *Store) ServeMemory(ctx context.Context, tenant, cell uint64, socketPath string, connectDeadline time.Duration) error {
+	if cell == 0 {
+		return errors.New("cladefs: ServeMemory requires non-zero cell")
+	}
+	if socketPath == "" {
+		return errors.New("cladefs: ServeMemory requires non-empty socketPath")
+	}
+	req := &cladefsdv1.ServeMemoryRequest{
+		Tenant: tenant,
+		Cell:   cell,
+		Socket: socketPath,
+	}
+	if connectDeadline > 0 {
+		req.ConnectDeadlineMs = uint64(max(connectDeadline.Milliseconds(), 1))
+	}
+	if s.cfg.VMUID > 0 {
+		u := s.cfg.VMUID
+		req.Uid = &u
+	}
+	if s.cfg.VMGID > 0 {
+		g := s.cfg.VMGID
+		req.Gid = &g
+	}
+	if _, err := s.api.ServeMemory(ctx, req); err != nil {
+		return mapErr(fmt.Sprintf("serve memory cell %d/%d at %s", tenant, cell, socketPath), err)
+	}
+	return nil
+}
+
 // TakeCell opens an existing bucket-backed cell (tenant, cellID) on this host
 // with fencing token, for cross-node workspace moves or base-build upload tuning.
 func (s *Store) TakeCell(ctx context.Context, tenant, cellID, capBytes uint64, token *uint64, uploadInterval time.Duration) (CellRef, error) {

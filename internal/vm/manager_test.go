@@ -1283,13 +1283,22 @@ func TestFirecrackerConfigClampsLargeHostDefaults(t *testing.T) {
 	}
 }
 
+type servedMemoryCall struct {
+	cellID          string
+	socketPath      string
+	connectDeadline time.Duration
+}
+
 type fakeMemoryCellStore struct {
 	mu           sync.Mutex
 	next         uint64
 	createdBytes []uint64
 	createdIDs   []string
+	served       []servedMemoryCall
 	deletedIDs   []string
 	busyLeft     map[string]int
+	serveErr     error
+	onServe      func(socketPath string) error
 }
 
 func (s *fakeMemoryCellStore) CreateMemoryCell(_ context.Context, memBytes uint64) (string, error) {
@@ -1300,6 +1309,21 @@ func (s *fakeMemoryCellStore) CreateMemoryCell(_ context.Context, memBytes uint6
 	s.createdBytes = append(s.createdBytes, memBytes)
 	s.createdIDs = append(s.createdIDs, id)
 	return id, nil
+}
+
+func (s *fakeMemoryCellStore) ServeMemoryCell(_ context.Context, cellID, socketPath string, connectDeadline time.Duration) error {
+	s.mu.Lock()
+	s.served = append(s.served, servedMemoryCall{cellID: cellID, socketPath: socketPath, connectDeadline: connectDeadline})
+	err := s.serveErr
+	cb := s.onServe
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if cb != nil {
+		return cb(socketPath)
+	}
+	return nil
 }
 
 func (s *fakeMemoryCellStore) DeleteMemoryCell(_ context.Context, cellID string) error {
@@ -1526,5 +1550,127 @@ func TestFirecrackerMemoryCellClampsGuestRAMToMaxWindow(t *testing.T) {
 	}, 10, "/tmp/v.sock", NetAlloc{})
 	if legacy.MachineConfig.MemSizeMiB != MaxFirecrackerMemMiB {
 		t.Fatalf("legacy mem_size_mib = %d, want %d", legacy.MachineConfig.MemSizeMiB, MaxFirecrackerMemMiB)
+	}
+}
+
+func TestFirecrackerMappingsMemoryBackendLifecycleAndFullRAM(t *testing.T) {
+	ctx := t.Context()
+	ctrlSock := filepath.Join(shortSockDir(t), "ctrl.sock")
+	ln, err := net.Listen("unix", ctrlSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	srv, err := guestd.NewServer(guestd.ServerConfig{WorkDir: t.TempDir(), StateDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = srv.ServeControl(ctx, ln) }()
+
+	// Firecracker binary with both "memory-backend" and "memory-cell" (cladefs-78575dda+)
+	// must prefer Mappings "memory-backend" via ServeMemory and allow full usable RAM (>64 GiB).
+	fcBin := filepath.Join(t.TempDir(), "firecracker")
+	if err := os.WriteFile(fcBin, []byte("firecracker-v1.18 memory-backend Mappings memory-cell"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	store := &fakeMemoryCellStore{busyLeft: map[string]int{}}
+	fl := newFakeLauncher()
+	var capturedJSON []byte
+	fl.onStart = func(s ProcessSpec) error {
+		for i := range s.Args {
+			if s.Args[i] == "--config-file" && i+1 < len(s.Args) {
+				capturedJSON, _ = os.ReadFile(s.Args[i+1])
+			}
+		}
+		return nil
+	}
+	const hostMemMiB = 188 * 1024 // 188 GiB (vultr-ams-9926)
+	mgr, err := NewManager(Config{
+		FirecrackerBin: fcBin,
+		RunDir:         shortSockDir(t),
+		DisableNetwork: true,
+		DefaultMemMiB:  hostMemMiB,
+	}, WithLauncher(fl), WithMemoryCells(store), WithDialerFactory(func(string) guestd.DialFunc {
+		return guestd.UnixMapDialer(map[uint32]string{guestd.ControlPort: ctrlSock})
+	}), fakeToolsDiskOpt(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	inst, err := mgr.Start(ctx, LaunchSpec{ID: "ws-map", CellHostPath: "0/30", CladefsVMSock: "/run/cladefsd/vm.sock"})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if inst.MemMiB != hostMemMiB {
+		t.Fatalf("inst.MemMiB = %d, want %d (no 64 GiB UFFD cap under Mappings)", inst.MemMiB, hostMemMiB)
+	}
+	if inst.MemoryCell != "0/901" {
+		t.Fatalf("inst.MemoryCell = %q, want 0/901", inst.MemoryCell)
+	}
+	if len(store.createdBytes) != 1 || store.createdBytes[0] != uint64(hostMemMiB)<<20 {
+		t.Fatalf("CreateMemoryCell bytes = %v, want [%d]", store.createdBytes, uint64(hostMemMiB)<<20)
+	}
+	wantSock := filepath.Join(inst.Dir, "mem.sock")
+	if len(store.served) != 1 || store.served[0].cellID != "0/901" || store.served[0].socketPath != wantSock {
+		t.Fatalf("ServeMemoryCell calls = %+v, want [{0/901 %s ...}]", store.served, wantSock)
+	}
+	var parsed FirecrackerConfig
+	if err := json.Unmarshal(capturedJSON, &parsed); err != nil {
+		t.Fatalf("unmarshal vm.json: %v", err)
+	}
+	if parsed.MemoryCell != nil {
+		t.Fatalf("vm.json should omit legacy memory-cell when using Mappings backend: %+v", parsed.MemoryCell)
+	}
+	if parsed.MemoryBackend == nil || parsed.MemoryBackend.BackendType != "Mappings" || parsed.MemoryBackend.BackendPath != wantSock {
+		t.Fatalf("vm.json memory-backend = %+v, want Mappings @ %s", parsed.MemoryBackend, wantSock)
+	}
+	if parsed.MachineConfig.MemSizeMiB != hostMemMiB {
+		t.Fatalf("vm.json mem_size_mib = %d, want %d", parsed.MachineConfig.MemSizeMiB, hostMemMiB)
+	}
+
+	if err := mgr.Stop(ctx, "ws-map", false); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if !slices.Equal(store.deletedIDs, []string{"0/901"}) {
+		t.Fatalf("deletedIDs after Stop = %v, want [0/901]", store.deletedIDs)
+	}
+
+	// Launch failure after ServeMemoryCell must wake the listener socket and delete the cell.
+	woke := make(chan struct{}, 1)
+	store.onServe = func(sock string) error {
+		l, err := net.Listen("unix", sock)
+		if err != nil {
+			return err
+		}
+		go func() {
+			defer l.Close()
+			if c, err := l.Accept(); err == nil {
+				_ = c.Close()
+				woke <- struct{}{}
+			}
+		}()
+		return nil
+	}
+	flFail := newFakeLauncher()
+	flFail.onStart = func(ProcessSpec) error { return errors.New("systemd start failed") }
+	mgrFail, err := NewManager(Config{
+		FirecrackerBin: fcBin,
+		RunDir:         shortSockDir(t),
+		DisableNetwork: true,
+		DefaultMemMiB:  4096,
+	}, WithLauncher(flFail), WithMemoryCells(store), fakeToolsDiskOpt(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgrFail.Start(ctx, LaunchSpec{ID: "ws-fail", CellHostPath: "0/31", CladefsVMSock: "/run/cladefsd/vm.sock"}); err == nil {
+		t.Fatal("expected launch failure")
+	}
+	select {
+	case <-woke:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected freeResources to wake ServeMemory listener socket on launch failure")
+	}
+	if !slices.Equal(store.deletedIDs, []string{"0/901", "0/902"}) {
+		t.Fatalf("deletedIDs after launch failure = %v, want [0/901 0/902]", store.deletedIDs)
 	}
 }
