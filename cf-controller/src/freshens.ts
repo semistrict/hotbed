@@ -240,7 +240,7 @@ export function mergeBaseIntoFreshen(
 		if (f.state !== FreshenState.DROPPED) {
 			f.state = FreshenState.FAILED;
 		}
-		f.endedAt = b.builtAt ?? f.endedAt ?? BigInt(eventAtMs);
+		f.endedAt = f.endedAt ?? b.builtAt ?? BigInt(eventAtMs);
 		f.failedStep = failedStepOf(f.steps);
 		f.reason = b.failureReason || detail || f.reason;
 		if (b.buildSeconds > 0 && f.runSeconds === 0) f.runSeconds = b.buildSeconds;
@@ -250,7 +250,7 @@ export function mergeBaseIntoFreshen(
 	} else if (what === "warm" || b.state === BaseState.WARM) {
 		f.state = FreshenState.SUCCEEDED;
 		f.progress = 1;
-		f.endedAt = b.builtAt ?? f.endedAt ?? BigInt(eventAtMs);
+		f.endedAt = f.endedAt ?? b.builtAt ?? BigInt(eventAtMs);
 		if (b.buildSeconds > 0) f.runSeconds = b.buildSeconds;
 		f.currentPhase = "";
 		f.currentStep = "";
