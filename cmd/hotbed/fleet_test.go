@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -274,6 +275,18 @@ func newFleetWith(t *testing.T, n int, opts clusterOpts) *cluster {
 		if r2.Header.Get("Authorization") == "" {
 			r2.Header.Set("Authorization", "Bearer "+h.Token())
 		}
+		// Buffer non-streaming unary request bodies into *bytes.Reader so
+		// net/http's transferWriter treats r2.Body as an in-memory reader
+		// (isKnownInMemoryReader) and does NOT set FlushHeaders=true.
+		// Otherwise ReverseProxy flushes headers before writing the body; if
+		// workerd replies early (e.g. 400/404) and closes the socket while
+		// persistConn.writeLoop is still flushing the body, writeLoop calls
+		// pc.close(err) and tears down the socket mid-read of the error body
+		// (boards 14501, 15007).
+		if err := bufferUnaryRequestBody(r2); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		proxy.ServeHTTP(w, r2)
 	})
 	c.handler.Store(&baseHandler)
@@ -411,6 +424,44 @@ func (p partition) RoundTrip(r *http.Request) (*http.Response, error) {
 		return nil, errors.New("network is unreachable")
 	}
 	return p.next.RoundTrip(r)
+}
+
+// bufferUnaryRequestBody reads non-streaming request bodies up to maxBytes into
+// an in-memory *bytes.Reader so http.Transport sends headers and body together
+// without FlushHeaders=true.
+func bufferUnaryRequestBody(r *http.Request) error {
+	const maxBytes = 16 << 20
+	if r.Body == nil || r.Body == http.NoBody || r.ContentLength == 0 {
+		return nil
+	}
+	if r.Header.Get("Upgrade") != "" || strings.HasPrefix(r.Header.Get("Content-Type"), "application/connect+") {
+		return nil
+	}
+	if r.ContentLength > maxBytes {
+		return nil
+	}
+	buf, err := io.ReadAll(io.LimitReader(r.Body, maxBytes+1))
+	if err != nil {
+		return err
+	}
+	if len(buf) > maxBytes {
+		r.Body = struct {
+			io.Reader
+			io.Closer
+		}{
+			Reader: io.MultiReader(bytes.NewReader(buf), r.Body),
+			Closer: r.Body,
+		}
+		return nil
+	}
+	_ = r.Body.Close()
+	r.Body = io.NopCloser(bytes.NewReader(buf))
+	r.ContentLength = int64(len(buf))
+	r.TransferEncoding = nil
+	r.GetBody = func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(buf)), nil
+	}
+	return nil
 }
 
 // loggingProxyTransport isolates each cluster's upstream Miniflare transport
@@ -676,4 +727,54 @@ func (nd *node) wipe() {
 		}
 	}
 	nd.start()
+}
+
+func TestBufferUnaryRequestBody(t *testing.T) {
+	t.Parallel()
+
+	// Unary request with a non-in-memory reader gets buffered with exact
+	// ContentLength and GetBody so http.Transport never splits headers/body
+	// with FlushHeaders=true.
+	pr, pw := io.Pipe()
+	go func() {
+		_, _ = pw.Write([]byte(`{"sessionId":"no-such"}`))
+		_ = pw.Close()
+	}()
+	req := httptest.NewRequest(http.MethodPost, "/hotbed.v1.BoardService/ClaimBoardTask", pr)
+	req.Header.Set("Content-Type", "application/json")
+	req.ContentLength = -1
+	req.TransferEncoding = []string{"chunked"}
+
+	if err := bufferUnaryRequestBody(req); err != nil {
+		t.Fatalf("bufferUnaryRequestBody: %v", err)
+	}
+	if req.ContentLength != int64(len(`{"sessionId":"no-such"}`)) {
+		t.Fatalf("ContentLength = %d, want %d", req.ContentLength, len(`{"sessionId":"no-such"}`))
+	}
+	if req.TransferEncoding != nil {
+		t.Fatalf("TransferEncoding = %v, want nil", req.TransferEncoding)
+	}
+	if req.GetBody == nil {
+		t.Fatal("GetBody is nil, want replayable reader")
+	}
+	got, err := io.ReadAll(req.Body)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	if string(got) != `{"sessionId":"no-such"}` {
+		t.Fatalf("body = %q, want %q", got, `{"sessionId":"no-such"}`)
+	}
+
+	// Connect streaming requests must not be buffered (their body stays open).
+	streamPR, streamPW := io.Pipe()
+	defer streamPW.Close()
+	streamReq := httptest.NewRequest(http.MethodPost, "/hotbed.v1.WorkspaceService/Follow", streamPR)
+	streamReq.Header.Set("Content-Type", "application/connect+proto")
+	streamReq.ContentLength = -1
+	if err := bufferUnaryRequestBody(streamReq); err != nil {
+		t.Fatalf("bufferUnaryRequestBody(stream): %v", err)
+	}
+	if streamReq.Body != streamPR {
+		t.Fatal("streaming request body was unexpectedly replaced")
+	}
 }
