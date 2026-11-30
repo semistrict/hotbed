@@ -18,6 +18,7 @@ describe("Shell navigation helpers", () => {
     expect(isNavActive("/reviews/7", "/reviews")).toBe(true);
     expect(isNavActive("/sessions/bold-otter", "/sessions")).toBe(true);
     expect(isNavActive("/commands/cmd-9", "/commands")).toBe(true);
+    expect(isNavActive("/sandboxes", "/sandboxes")).toBe(true);
     expect(isNavActive("/nodes/ubu1.local", "/nodes")).toBe(true);
     expect(isNavActive("/logs", "/logs")).toBe(true);
     expect(isNavActive("/settings", "/settings")).toBe(true);
@@ -39,6 +40,7 @@ describe("Shell navigation helpers", () => {
     expect(routeTitle("/skills/11")).toBe("Skills");
     expect(routeTitle("/nodes/ubu1")).toBe("Nodes");
     expect(routeTitle("/commands/abc")).toBe("Commands");
+    expect(routeTitle("/sandboxes")).toBe("Sandboxes");
     expect(routeTitle("/sessions/warm-fox")).toBe("Sessions");
     expect(routeTitle("/settings")).toBe("Settings");
     expect(routeTitle("/admin-explorer")).toBe("Admin Explorer");
@@ -59,6 +61,7 @@ describe("Shell navigation helpers", () => {
     expect(routeParent("/nodes")).toBeNull();
     expect(routeParent("/sessions")).toBeNull();
     expect(routeParent("/commands")).toBeNull();
+    expect(routeParent("/sandboxes")).toBeNull();
     expect(routeParent("/reviews")).toBeNull();
     expect(routeParent("/memories")).toBeNull();
     expect(routeParent("/org")).toBeNull();

@@ -2,6 +2,7 @@ import { Link, Outlet, useNavigate, useRouterState } from "@tanstack/react-route
 import {
   Activity,
   BookOpen,
+  Box,
   Brain,
   Building2,
   CalendarClock,
@@ -64,6 +65,7 @@ import { signOut, useAuthMe, useSwitchOrganization } from "../lib/auth";
 import { useSnapshot } from "../lib/data";
 import { isLive } from "../lib/live";
 import { useProject, useScopedSnapshot } from "../lib/project";
+import { d7Sandboxes, nonD7Commands } from "../lib/sandboxes";
 
 interface NavItem {
   readonly to:
@@ -76,6 +78,7 @@ interface NavItem {
     | "/reviews"
     | "/sessions"
     | "/commands"
+    | "/sandboxes"
     | "/schedules"
     | "/cluster"
     | "/admin-explorer"
@@ -100,6 +103,7 @@ const WORKSPACE_NAV: readonly NavItem[] = [
   { to: "/reviews", label: "Reviews", icon: GitPullRequestDraft },
   { to: "/sessions", label: "Sessions", icon: Terminal },
   { to: "/commands", label: "Commands", icon: Cpu },
+  { to: "/sandboxes", label: "Sandboxes", icon: Box },
   { to: "/schedules", label: "Schedules", icon: CalendarClock },
 ];
 
@@ -323,7 +327,8 @@ function AppSidebar({
     ? scoped.projects.filter((p) => project === null || p.name === project).reduce((sum, p) => sum + p.reviewsToDecide, 0)
     : 0;
   const liveSessions = scoped ? scoped.sessions.filter((x) => x.endedAt === undefined).length : 0;
-  const liveCommands = scoped ? scoped.commands.filter(isLive).length : 0;
+  const liveCommands = scoped ? nonD7Commands(scoped).filter(isLive).length : 0;
+  const liveSandboxes = scoped ? d7Sandboxes(scoped).live.length : 0;
   const logErrors = whole ? (whole.controllerLogs?.errors24h ?? 0) + whole.nodes.reduce((sum, n) => sum + (n.daemonLogs?.errors24h ?? 0), 0) : 0;
   const logWarns = whole ? (whole.controllerLogs?.warns24h ?? 0) + whole.nodes.reduce((sum, n) => sum + (n.daemonLogs?.warns24h ?? 0), 0) : 0;
 
@@ -378,6 +383,12 @@ function AppSidebar({
         node: <span className="num font-mono text-[10.5px] text-primary">{liveCommands}</span>,
         urgent: true,
         tooltipSuffix: ` (${liveCommands} live)`,
+      };
+    }
+    if (to === "/sandboxes" && liveSandboxes > 0) {
+      return {
+        node: <span className="num font-mono text-[10.5px] text-muted-foreground">{liveSandboxes}</span>,
+        tooltipSuffix: ` (${liveSandboxes} live)`,
       };
     }
     if (to === "/nodes" && whole) {

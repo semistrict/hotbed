@@ -18,6 +18,7 @@ import { SkillDetailPage, SkillsPage, type SkillsSearch } from "./pages/Skills";
 import { QuestionDetailPage, QuestionsPage, type QuestionsSearch } from "./pages/Questions";
 import { ReviewPage } from "./pages/Review";
 import { ReviewsPage } from "./pages/Reviews";
+import { SandboxesPage } from "./pages/Sandboxes";
 import { SessionPage } from "./pages/Session";
 import { SchedulesPage } from "./pages/Schedules";
 import { SessionsPage } from "./pages/Sessions";
@@ -57,6 +58,7 @@ const tasks = createRoute({
 });
 const sessions = createRoute({ getParentRoute: () => root, path: "/sessions", component: SessionsPage });
 const session = createRoute({ getParentRoute: () => root, path: "/sessions/$id", component: SessionPage });
+const sandboxes = createRoute({ getParentRoute: () => root, path: "/sandboxes", component: SandboxesPage });
 const reviews = createRoute({ getParentRoute: () => root, path: "/reviews", component: ReviewsPage });
 const review = createRoute({ getParentRoute: () => root, path: "/reviews/$id", component: ReviewPage });
 const schedules = createRoute({ getParentRoute: () => root, path: "/schedules", component: SchedulesPage });
@@ -222,7 +224,7 @@ const history = createRoute({
   },
 });
 
-const routeTree = root.addChildren([projects, board, boardThread, tasks, sessions, session, questions, questionDetail, memories, memoryDetail, skills, skillDetail, reviews, review, schedules, overview, adminExplorer, adminAgent, organization, settings, nodes, node, daemonLogs, workspaces, workspace, commands, command, history]);
+const routeTree = root.addChildren([projects, board, boardThread, tasks, sessions, session, sandboxes, questions, questionDetail, memories, memoryDetail, skills, skillDetail, reviews, review, schedules, overview, adminExplorer, adminAgent, organization, settings, nodes, node, daemonLogs, workspaces, workspace, commands, command, history]);
 
 export const router = createRouter({ routeTree, defaultPreload: "intent", scrollRestoration: true });
 keepScrollWithinPage(router);

@@ -7,6 +7,7 @@ import { Card, Empty, StatTile } from "../components/Panel";
 import { bytes, cmpBig, compact, duration, percent, quantile } from "../lib/format";
 import { isLive } from "../lib/live";
 import { useScopedSnapshot } from "../lib/project";
+import { d7Sandboxes, nonD7Commands, nonD7History } from "../lib/sandboxes";
 import { clusterNow, compiled, failureRate, savings } from "../lib/stats";
 import type { CommandsSearch } from "../router";
 import { PageTitle } from "../components/PageTitle";
@@ -28,20 +29,28 @@ export function CommandsPage() {
   const [showAll, setShowAll] = useState(false);
   if (!s) return null;
 
+  const commands = nonD7Commands(s);
+  const history = nonD7History(s);
+  const d7LiveCount = d7Sandboxes(s).live.length;
+
   const now = clusterNow(s);
-  const live = s.commands
+  const running = commands.filter((c) => c.state === CommandState.RUNNING).length;
+  const waiting = commands.filter((c) => c.state === CommandState.QUEUED);
+  const parked = commands.filter((c) => c.state === CommandState.PARKED || c.state === CommandState.PAUSED).length;
+  const servers = commands.filter((c) => c.kind === "server" && c.state === CommandState.RUNNING).length;
+
+  const live = commands
     .filter((c) => (state === "live" ? isLive(c) : c.state === COMMAND_STATE_FROM_SLUG[state]))
     .filter((c) => !node || c.nodeId === node)
     .filter((c) => !repo || c.repo === repo)
     .sort((a, b) => order(a.state) - order(b.state) || cmpBig(a.queuedAt, b.queuedAt));
 
-  const scopedHistory = s.history.filter((c) => (!repo || c.repoId === repo) && (!node || c.nodeId === node));
+  const scopedHistory = history.filter((c) => (!repo || c.repoId === repo) && (!node || c.nodeId === node));
   const outcomeState = outcome ? COMMAND_STATE_FROM_SLUG[outcome] : undefined;
   const ended = scopedHistory.filter((c) => outcomeState === undefined || c.state === outcomeState).reverse();
   const day = savings(scopedHistory);
   const times = compiled(scopedHistory).map((c) => c.seconds);
 
-  const waiting = s.commands.filter((c) => c.state === CommandState.QUEUED);
   const reserved = s.nodes.reduce((n, x) => n + Number(x.reservedMemoryBytes), 0);
   const baseSearch: CommandsSearch = { state: state === "live" ? undefined : state, node, repo, outcome };
   const limit = showAll ? MAX_HISTORY : INITIAL_HISTORY;
@@ -65,10 +74,10 @@ export function CommandsPage() {
       />
 
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-6">
-        <StatTile label="Running" value={now.running} tone="ember" foot={`${now.coresBusy.toFixed(0)} of ${now.cores} cores busy`} />
-        <StatTile label="Queued" value={now.queued} foot={waiting[0]?.reason || "nothing waiting"} />
-        <StatTile label="Parked ❄" value={now.parked} tone="frost" foot={`${bytes(now.swapUsed)} in swap`} />
-        <StatTile label="Dev servers" value={now.servers} foot="no time limit" />
+        <StatTile label="Running" value={running} tone="ember" foot={`${now.coresBusy.toFixed(0)} of ${now.cores} cores busy`} />
+        <StatTile label="Queued" value={waiting.length} foot={waiting[0]?.reason || "nothing waiting"} />
+        <StatTile label="Parked ❄" value={parked} tone="frost" foot={`${bytes(now.swapUsed)} in swap`} />
+        <StatTile label="Dev servers" value={servers} foot="no time limit" />
         <StatTile label="Guaranteed" value={bytes(reserved)} foot={`of ${bytes(now.memory)} RAM online`} />
         <StatTile label="Queue p95" value={duration(s.hourly[s.hourly.length - 1]?.queueWaitP95Seconds ?? 0)} foot="this hour" />
       </div>
@@ -117,7 +126,16 @@ export function CommandsPage() {
         )}
       </div>
 
-      <Card title={`${live.length} ${state === "live" ? "live" : state}`}>
+      <Card
+        title={`${live.length} ${state === "live" ? "live" : state}`}
+        right={
+          d7LiveCount > 0 ? (
+            <Link to="/sandboxes" className="font-mono text-[11px] text-muted-foreground hover:text-primary">
+              {d7LiveCount} d7 {d7LiveCount === 1 ? "sandbox" : "sandboxes"} →
+            </Link>
+          ) : undefined
+        }
+      >
         <LiveCommandTable s={s} commands={live} />
       </Card>
 
