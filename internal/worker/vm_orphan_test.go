@@ -538,6 +538,63 @@ func TestVMBackendEnsureVMBootsAgainAtTheSizeAsked(t *testing.T) {
 	}
 }
 
+// PrepareWorkspaceWithBoot boots directly at the requested custom size so a
+// follow-up RunCommand with --vm-cpus / --vm-mem reuses the VM without tearing
+// down and double-booting, and skips eager boot when skipBoot is true (--bench).
+func TestVMBackendPrepareWorkspaceWithBootAvoidsDoubleBoot(t *testing.T) {
+	ctx := context.Background()
+	api := newStrictVMCladefsClient()
+	fl := newFakeVMLauncher()
+	b, _ := newTestVMBackend(t, api, fl)
+
+	want := unit.VMBoot{VCPUs: 2, MemMiB: 1024}
+	if _, err := b.PrepareWorkspaceWithBoot(ctx, "customws", cladefs.CellRef{Tenant: 1, Cell: 100, Version: 5}, 1, false, want, false); err != nil {
+		t.Fatalf("PrepareWorkspaceWithBoot custom: %v", err)
+	}
+	t.Cleanup(func() { _ = b.mgr.Stop(context.Background(), "customws", true) })
+	if _, err := b.EnsureVM(ctx, "customws", want); err != nil {
+		t.Fatalf("EnsureVM matching custom size: %v", err)
+	}
+	fl.mu.Lock()
+	stoppedCustom := len(fl.stopped)
+	fl.mu.Unlock()
+	if stoppedCustom != 0 {
+		t.Fatalf("custom-sized workspace double-booted (stops=%d, want 0)", stoppedCustom)
+	}
+	if inst := b.mgr.Get("customws"); inst == nil || inst.VCPUs != 2 || inst.MemMiB != 1024 {
+		t.Fatalf("customws VM = %+v, want 2 vCPUs / 1024 MiB", inst)
+	}
+
+	// skipBoot (unsynced --bench) forks the cell without booting a throwaway VM.
+	if _, err := b.PrepareWorkspaceWithBoot(ctx, "benchws", cladefs.CellRef{Tenant: 1, Cell: 100, Version: 5}, 2, false, unit.VMBoot{}, true); err != nil {
+		t.Fatalf("PrepareWorkspaceWithBoot skipBoot: %v", err)
+	}
+	if inst := b.mgr.Get("benchws"); inst != nil {
+		t.Fatalf("skipBoot eagerly booted VM %+v, want nil", inst)
+	}
+
+	// Verify workspaceInitVMBoot derives custom size and skips unsynced --bench.
+	gotBoot, gotSkip := workspaceInitVMBoot(&pb.CreateWorkspaceRequest{
+		Placement: &pb.Placement{VmCpus: 2, VmMemoryBytes: 1 << 30},
+	})
+	if gotSkip || gotBoot != (unit.VMBoot{VCPUs: 2, MemMiB: 1024}) {
+		t.Fatalf("workspaceInitVMBoot(custom) = (%+v, %v), want ({2 1024}, false)", gotBoot, gotSkip)
+	}
+	_, gotSkip = workspaceInitVMBoot(&pb.CreateWorkspaceRequest{
+		Placement: &pb.Placement{Bench: true},
+	})
+	if !gotSkip {
+		t.Fatal("workspaceInitVMBoot(unsynced bench) skipBoot = false, want true")
+	}
+	_, gotSkip = workspaceInitVMBoot(&pb.CreateWorkspaceRequest{
+		SyncDir:   "/tmp/repo",
+		Placement: &pb.Placement{Bench: true},
+	})
+	if gotSkip {
+		t.Fatal("workspaceInitVMBoot(synced bench) skipBoot = true, want false")
+	}
+}
+
 // Callers that find a VM down at once (a file list and a file read, say)
 // wait for one boot rather than fail on the boot in flight.
 func TestVMBackendEnsureVMBootsOnceForConcurrentCallers(t *testing.T) {

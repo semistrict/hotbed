@@ -764,6 +764,13 @@ func (b *VMBackend) abandonPreparedVM(ctx context.Context, wsID string) error {
 // captureUploadInterval (24h) so writes remain local during execution and only
 // flush to the bucket if CaptureWorkspaceBase promotes it.
 func (b *VMBackend) PrepareWorkspace(ctx context.Context, wsID string, baseRef cladefs.CellRef, fencingToken uint64, captureBase bool) (*pb.CladefsCell, error) {
+	return b.PrepareWorkspaceWithBoot(ctx, wsID, baseRef, fencingToken, captureBase, unit.VMBoot{}, false)
+}
+
+// PrepareWorkspaceWithBoot is like PrepareWorkspace, booting the VM directly at
+// initBoot (so custom --vm-cpus / --vm-mem runs do not double-boot) or skipping
+// eager VM boot when skipBoot is true (e.g. unsynced --bench runs).
+func (b *VMBackend) PrepareWorkspaceWithBoot(ctx context.Context, wsID string, baseRef cladefs.CellRef, fencingToken uint64, captureBase bool, initBoot unit.VMBoot, skipBoot bool) (*pb.CladefsCell, error) {
 	if b.mgr != nil {
 		if err := b.mgr.EnsureNotRunning(ctx, wsID); err != nil {
 			return nil, fmt.Errorf("prepare ephemeral cladefs workspace %s: %w: %v", wsID, storage.ErrBusy, err)
@@ -811,13 +818,15 @@ func (b *VMBackend) PrepareWorkspace(ctx context.Context, wsID string, baseRef c
 	}
 	b.mu.Unlock()
 
-	if _, err := b.EnsureVM(ctx, wsID, unit.VMBoot{}); err != nil {
-		b.cleanupCell(ctx, wsRef.Tenant, wsRef.Cell)
-		b.mu.Lock()
-		delete(b.wsCells, wsID)
-		delete(b.wsCapture, wsID)
-		b.mu.Unlock()
-		return nil, err
+	if !skipBoot {
+		if _, err := b.EnsureVM(ctx, wsID, initBoot); err != nil {
+			b.cleanupCell(ctx, wsRef.Tenant, wsRef.Cell)
+			b.mu.Lock()
+			delete(b.wsCells, wsID)
+			delete(b.wsCapture, wsID)
+			b.mu.Unlock()
+			return nil, err
+		}
 	}
 	return &pb.CladefsCell{
 		Tenant:       wsRef.Tenant,

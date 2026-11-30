@@ -1112,6 +1112,29 @@ func retryCladefsd(ctx context.Context, now func() time.Time, op func() error, w
 	}
 }
 
+type vmBootPreparer interface {
+	PrepareWorkspaceWithBoot(ctx context.Context, wsID string, baseRef cladefs.CellRef, fencingToken uint64, captureBase bool, initBoot unit.VMBoot, skipBoot bool) (*pb.CladefsCell, error)
+}
+
+// workspaceInitVMBoot derives the initial VM boot size for CreateWorkspace from
+// req.Placement so custom --vm-cpus / --vm-mem runs boot once at the requested
+// size instead of booting a default-sized VM and immediately tearing it down.
+// Unsynced --bench runs skip eager boot altogether because they boot on
+// isolated bench CPUs only once admitted.
+func workspaceInitVMBoot(req *pb.CreateWorkspaceRequest) (boot unit.VMBoot, skipBoot bool) {
+	pl := req.GetPlacement()
+	if pl == nil {
+		return unit.VMBoot{}, false
+	}
+	if pl.GetBench() && req.GetSyncDir() == "" {
+		return unit.VMBoot{}, true
+	}
+	return unit.VMBoot{
+		VCPUs:  int(pl.GetVmCpus()),
+		MemMiB: int((pl.GetVmMemoryBytes() + 1<<20 - 1) >> 20),
+	}, false
+}
+
 // prepareCladefsCell calls b.PrepareWorkspace, retrying with backoff while
 // cladefsd reports ResourceExhausted (host memory full) or does not answer
 // (it restarts) instead of failing the workspace at once. While waiting, it
@@ -1124,10 +1147,16 @@ func (e *Engine) prepareCladefsCell(
 	fromRef cladefs.CellRef,
 	fencingToken uint64,
 	captureBase bool,
+	initBoot unit.VMBoot,
+	skipBoot bool,
 ) (*pb.CladefsCell, error) {
 	var cell *pb.CladefsCell
 	err := retryCladefsd(ctx, e.now, func() (err error) {
-		cell, err = b.PrepareWorkspace(ctx, wsID, fromRef, fencingToken, captureBase)
+		if wb, ok := b.(vmBootPreparer); ok {
+			cell, err = wb.PrepareWorkspaceWithBoot(ctx, wsID, fromRef, fencingToken, captureBase, initBoot, skipBoot)
+		} else {
+			cell, err = b.PrepareWorkspace(ctx, wsID, fromRef, fencingToken, captureBase)
+		}
 		return err
 	}, func(reason string, err error) {
 		e.mu.Lock()
@@ -1303,6 +1332,7 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 		cell              *pb.CladefsCell
 		err               error
 	)
+	initBoot, skipBoot := workspaceInitVMBoot(req)
 	if snapCell := req.GetFromSnapshotCell(); snapCell != nil {
 		// Fork directly from an explicit durable workspace snapshot cell.
 		// Never fall back to a base image or auto-capture as a project base.
@@ -1318,7 +1348,7 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 		} else {
 			fromRef = cladefs.CellRef{Tenant: tenant, Cell: snapCell.GetCell(), Version: snapCell.GetVersion()}
 			baseID = cmp.Or(req.GetFromSnapshot(), fmt.Sprintf("snapshot-%d-%d", snapCell.GetCell(), snapCell.GetVersion()))
-			cell, err = e.prepareCladefsCell(forkCtx, w, b, req.Id, fromRef, req.GetFencingToken(), false)
+			cell, err = e.prepareCladefsCell(forkCtx, w, b, req.Id, fromRef, req.GetFencingToken(), false, initBoot, skipBoot)
 			if err != nil && cladefs.IsGone(err) {
 				err = fmt.Errorf("snapshot %s (cell %d/%d v%d) is no longer available in cladefs: %w", baseID, tenant, snapCell.GetCell(), snapCell.GetVersion(), err)
 			}
@@ -1354,7 +1384,7 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 				captureBase = req.GetCaptureBase()
 			}
 			if err == nil {
-				cell, err = e.prepareCladefsCell(forkCtx, w, b, req.Id, fromRef, req.GetFencingToken(), captureBase)
+				cell, err = e.prepareCladefsCell(forkCtx, w, b, req.Id, fromRef, req.GetFencingToken(), captureBase, initBoot, skipBoot)
 				if err == nil && projBase != nil {
 					// Hold and record an adopted shared base only after
 					// PrepareWorkspace actually forked it, so an unreachable
@@ -1370,7 +1400,7 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 					if !hasSteps {
 						baseID = "baseimage-" + baseKey
 						if imgRef, ierr := b.EnsureProvisionedBaseImage(forkCtx, baseSpec, prov); ierr == nil {
-							cell, err = e.prepareCladefsCell(forkCtx, w, b, req.Id, imgRef, req.GetFencingToken(), captureBase)
+							cell, err = e.prepareCladefsCell(forkCtx, w, b, req.Id, imgRef, req.GetFencingToken(), captureBase, initBoot, skipBoot)
 						} else {
 							err = ierr
 						}
@@ -1420,7 +1450,7 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 				if !noCapture && (!req.GetThrowaway() || req.GetCaptureBase()) {
 					captureBase = req.GetCaptureBase()
 				}
-				cell, err = e.prepareCladefsCell(forkCtx, w, b, req.Id, projBase.Ref, req.GetFencingToken(), captureBase)
+				cell, err = e.prepareCladefsCell(forkCtx, w, b, req.Id, projBase.Ref, req.GetFencingToken(), captureBase, initBoot, skipBoot)
 				if cladefs.IsGone(err) {
 					b.heldBases().forget(p.Name, projBase.Ref)
 				}
@@ -1491,6 +1521,9 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 	w.ws().Reason = note
 	w.ws().ForkMillis = forkMs
 	w.ws().CladefsCell = cell
+	if !skipBoot {
+		w.vmBoot = initBoot
+	}
 	w.ws().LastActiveAt = e.nowMs()
 	if !e.cladefsd.wireMismatchSince.IsZero() {
 		now := e.now()

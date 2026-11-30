@@ -18,6 +18,7 @@ import (
 	"github.com/semistrict/hotbed/internal/cladefs"
 	"github.com/semistrict/hotbed/internal/fake"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
+	"github.com/semistrict/hotbed/internal/unit"
 	"github.com/semistrict/hotbed/internal/runtime"
 	"github.com/semistrict/hotbed/internal/statedir"
 )
@@ -168,7 +169,7 @@ func TestPrepareCladefsCellWaitsForARestartingCladefsd(t *testing.T) {
 
 	cladefsdRestartWait = 2 * time.Second
 	stub := &stubPrepareCladefsBackend{failN: 3, fail: gone}
-	cell, err := e.prepareCladefsCell(t.Context(), w, stub, "ws-restart", cladefs.CellRef{Tenant: 1, Cell: 100, Version: 1}, 1, false)
+	cell, err := e.prepareCladefsCell(t.Context(), w, stub, "ws-restart", cladefs.CellRef{Tenant: 1, Cell: 100, Version: 1}, 1, false, unit.VMBoot{}, false)
 	if err != nil || stub.attempts != 4 || cell.GetCell() != 901 {
 		t.Fatalf("prepareCladefsCell across a restart = %v, %v after %d attempts, want cell 901 after 4", cell, err, stub.attempts)
 	}
@@ -178,7 +179,7 @@ func TestPrepareCladefsCellWaitsForARestartingCladefsd(t *testing.T) {
 
 	cladefsdRestartWait = 50 * time.Millisecond
 	stub = &stubPrepareCladefsBackend{failN: 1 << 30, fail: gone}
-	_, err = e.prepareCladefsCell(t.Context(), w, stub, "ws-restart", cladefs.CellRef{Tenant: 1, Cell: 100, Version: 1}, 1, false)
+	_, err = e.prepareCladefsCell(t.Context(), w, stub, "ws-restart", cladefs.CellRef{Tenant: 1, Cell: 100, Version: 1}, 1, false, unit.VMBoot{}, false)
 	if !cladefs.IsUnavailable(err) || !strings.HasPrefix(err.Error(), "cladefsd did not answer for ") {
 		t.Fatalf("prepareCladefsCell with cladefsd gone = %v, want cladefsd did not answer", err)
 	}
@@ -213,7 +214,7 @@ func TestPrepareCladefsCellRetriesOnResourceExhausted(t *testing.T) {
 	e.mu.Unlock()
 
 	stub := &stubPrepareCladefsBackend{failN: 2}
-	cell, err := e.prepareCladefsCell(t.Context(), w, stub, "ws-mem", cladefs.CellRef{Tenant: 1, Cell: 100, Version: 1}, 1, false)
+	cell, err := e.prepareCladefsCell(t.Context(), w, stub, "ws-mem", cladefs.CellRef{Tenant: 1, Cell: 100, Version: 1}, 1, false, unit.VMBoot{}, false)
 	if err != nil {
 		t.Fatalf("prepareCladefsCell: %v", err)
 	}

@@ -619,6 +619,7 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 			syncHost: req.syncDir ? syncHost : "",
 			project: hosted,
 			runtime: reqRuntime,
+			placement: req.placement ? clone(PlacementSchema, req.placement) : undefined,
 			sharedBase,
 			fencingToken,
 			throwaway: req.throwaway,
