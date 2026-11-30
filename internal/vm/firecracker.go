@@ -3,6 +3,7 @@ package vm
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,6 +28,30 @@ const (
 )
 
 const memoryBackendConnectDeadline = 15 * time.Second
+
+// memoryBackendSocketPath returns a unique Unix socket path inside cladefsd's
+// socket directory (filepath.Dir(cladefsVMSock), e.g. /run/cladefsd).
+// cladefsd runs under systemd ProtectSystem=strict with ReadWritePaths limited
+// to its cell roots and /run/cladefsd, so binding inside the worker's VM dir
+// (/var/lib/hotbed/worker/vms/<id>) fails with EROFS.
+// The filename is bounded so cladefsd's bind_given (which temporarily binds
+// .<name>/s, +3 bytes) stays well under Linux's 108-byte sun_path limit, and
+// carries a random suffix so rapid restarts never collide on hard_link.
+func memoryBackendSocketPath(cladefsVMSock, vmID string) string {
+	var b strings.Builder
+	for i := 0; i < len(vmID) && b.Len() < 16; i++ {
+		c := vmID[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+			b.WriteByte(c)
+		}
+	}
+	if b.Len() == 0 {
+		b.WriteString("vm")
+	}
+	var rnd [4]byte
+	_, _ = rand.Read(rnd[:])
+	return filepath.Join(filepath.Dir(cladefsVMSock), fmt.Sprintf("mem-%s-%x.sock", b.String(), rnd))
+}
 
 // firecrackerVMM runs each VM as a Firecracker process its Launcher starts
 // (a transient systemd unit in production), on a TAP of its NetManager's
@@ -115,7 +140,7 @@ func (f *firecrackerVMM) Boot(ctx context.Context, m Machine, spec LaunchSpec, c
 				return Booted{}, fmt.Errorf("vm %s: create ephemeral memory cell: %w", m.ID, err)
 			}
 			b.MemoryCell = memCell
-			sockPath := filepath.Join(m.Dir, "mem.sock")
+			sockPath := memoryBackendSocketPath(spec.CladefsVMSock, m.ID)
 			_ = os.Remove(sockPath)
 			if err := f.memCells.ServeMemoryCell(ctx, memCell, sockPath, memoryBackendConnectDeadline); err != nil {
 				freeResources()

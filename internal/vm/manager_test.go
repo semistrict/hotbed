@@ -1597,7 +1597,9 @@ func TestFirecrackerMappingsMemoryBackendLifecycleAndFullRAM(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	inst, err := mgr.Start(ctx, LaunchSpec{ID: "ws-map", CellHostPath: "0/30", CladefsVMSock: "/run/cladefsd/vm.sock"})
+	cladefsRunDir := shortSockDir(t)
+	cladefsVMSock := filepath.Join(cladefsRunDir, "vm.sock")
+	inst, err := mgr.Start(ctx, LaunchSpec{ID: "ws-map", CellHostPath: "0/30", CladefsVMSock: cladefsVMSock})
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -1610,9 +1612,26 @@ func TestFirecrackerMappingsMemoryBackendLifecycleAndFullRAM(t *testing.T) {
 	if len(store.createdBytes) != 1 || store.createdBytes[0] != uint64(hostMemMiB)<<20 {
 		t.Fatalf("CreateMemoryCell bytes = %v, want [%d]", store.createdBytes, uint64(hostMemMiB)<<20)
 	}
-	wantSock := filepath.Join(inst.Dir, "mem.sock")
-	if len(store.served) != 1 || store.served[0].cellID != "0/901" || store.served[0].socketPath != wantSock {
-		t.Fatalf("ServeMemoryCell calls = %+v, want [{0/901 %s ...}]", store.served, wantSock)
+	if len(store.served) != 1 || store.served[0].cellID != "0/901" {
+		t.Fatalf("ServeMemoryCell calls = %+v, want 1 call for 0/901", store.served)
+	}
+	gotSock := store.served[0].socketPath
+	// cladefsd runs with ProtectSystem=strict and ReadWritePaths=/run/cladefsd,
+	// so the ServeMemory socket must live alongside CladefsVMSock (not inst.Dir).
+	if filepath.Dir(gotSock) != cladefsRunDir {
+		t.Fatalf("ServeMemory socket dir = %q, want cladefsd dir %q (not VM dir %q)", filepath.Dir(gotSock), cladefsRunDir, inst.Dir)
+	}
+	if !strings.HasPrefix(filepath.Base(gotSock), "mem-ws-map-") || !strings.HasSuffix(gotSock, ".sock") {
+		t.Fatalf("ServeMemory socket name = %q, want mem-ws-map-<rand>.sock", filepath.Base(gotSock))
+	}
+	// Verify long VM IDs stay well under Linux's 108-byte sun_path limit (including cladefsd's +3 byte .<name>/s temp bind) and remain unique per boot.
+	p1 := memoryBackendSocketPath("/run/cladefsd/vm.sock", "base-very-long-project-name-vm-abcdef123456")
+	p2 := memoryBackendSocketPath("/run/cladefsd/vm.sock", "base-very-long-project-name-vm-abcdef123456")
+	if len(p1)+3 >= 108 {
+		t.Fatalf("memoryBackendSocketPath too long (%d + 3 >= 108): %q", len(p1), p1)
+	}
+	if p1 == p2 {
+		t.Fatalf("memoryBackendSocketPath reused identical path across boots: %q", p1)
 	}
 	var parsed FirecrackerConfig
 	if err := json.Unmarshal(capturedJSON, &parsed); err != nil {
@@ -1621,8 +1640,8 @@ func TestFirecrackerMappingsMemoryBackendLifecycleAndFullRAM(t *testing.T) {
 	if parsed.MemoryCell != nil {
 		t.Fatalf("vm.json should omit legacy memory-cell when using Mappings backend: %+v", parsed.MemoryCell)
 	}
-	if parsed.MemoryBackend == nil || parsed.MemoryBackend.BackendType != "Mappings" || parsed.MemoryBackend.BackendPath != wantSock {
-		t.Fatalf("vm.json memory-backend = %+v, want Mappings @ %s", parsed.MemoryBackend, wantSock)
+	if parsed.MemoryBackend == nil || parsed.MemoryBackend.BackendType != "Mappings" || parsed.MemoryBackend.BackendPath != gotSock {
+		t.Fatalf("vm.json memory-backend = %+v, want Mappings @ %s", parsed.MemoryBackend, gotSock)
 	}
 	if parsed.MachineConfig.MemSizeMiB != hostMemMiB {
 		t.Fatalf("vm.json mem_size_mib = %d, want %d", parsed.MachineConfig.MemSizeMiB, hostMemMiB)
@@ -1662,7 +1681,7 @@ func TestFirecrackerMappingsMemoryBackendLifecycleAndFullRAM(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mgrFail.Start(ctx, LaunchSpec{ID: "ws-fail", CellHostPath: "0/31", CladefsVMSock: "/run/cladefsd/vm.sock"}); err == nil {
+	if _, err := mgrFail.Start(ctx, LaunchSpec{ID: "ws-fail", CellHostPath: "0/31", CladefsVMSock: cladefsVMSock}); err == nil {
 		t.Fatal("expected launch failure")
 	}
 	select {
