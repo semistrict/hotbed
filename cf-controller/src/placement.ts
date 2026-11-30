@@ -622,14 +622,9 @@ function pickFromFit(
 		let runnerUp: Candidate | undefined;
 		let raceImmediate = false;
 		if (!pinned && !primary.mine) {
-			const primaryArch = primary.view.hb?.resources?.arch ?? "";
-			runnerUp = withCap.slice(1).find((c) => {
-				if (c.mine || !c.tunnelConnected || c.duplicateColdBuild) return false;
-				// Never race two cold nodes of the same arch: both would start duplicate cold base builds.
-				const cArch = c.view.hb?.resources?.arch ?? "";
-				if (!primary.warm && !c.warm && primaryArch && cArch === primaryArch) return false;
-				return true;
-			});
+			runnerUp = withCap
+				.slice(1)
+				.find((c) => !c.mine && c.tunnelConnected && !c.duplicateColdBuild);
 			if (runnerUp) {
 				raceImmediate =
 					candidateCost(runnerUp, p, archPref) - candidateCost(primary, p, archPref) <=

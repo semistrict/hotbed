@@ -1601,7 +1601,6 @@ func TestFirecrackerMappingsMemoryBackendLifecycleAndFullRAM(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mgr.vmm.(*firecrackerVMM).supportsPidfs = func() bool { return true }
 
 	cladefsRunDir := shortSockDir(t)
 	cladefsVMSock := filepath.Join(cladefsRunDir, "vm.sock")
@@ -1687,7 +1686,6 @@ func TestFirecrackerMappingsMemoryBackendLifecycleAndFullRAM(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mgrFail.vmm.(*firecrackerVMM).supportsPidfs = func() bool { return true }
 	if _, err := mgrFail.Start(ctx, LaunchSpec{ID: "ws-fail", CellHostPath: "0/31", CladefsVMSock: cladefsVMSock}); err == nil {
 		t.Fatal("expected launch failure")
 	}
@@ -1698,30 +1696,5 @@ func TestFirecrackerMappingsMemoryBackendLifecycleAndFullRAM(t *testing.T) {
 	}
 	if !slices.Equal(store.deletedIDs, []string{"0/901", "0/902"}) {
 		t.Fatalf("deletedIDs after launch failure = %v, want [0/901 0/902]", store.deletedIDs)
-	}
-
-	// On Linux kernels < 6.9 (no pidfs), cladefsd ServeMemory refuses VMs with
-	// DAX windows; Firecracker must fail hard with an actionable kernel-upgrade
-	// error rather than silently falling back to the slow UFFD memory-cell path.
-	storeOldKernel := &fakeMemoryCellStore{busyLeft: map[string]int{}}
-	flOldKernel := newFakeLauncher()
-	mgrOldKernel, err := NewManager(Config{
-		FirecrackerBin: fcBin,
-		RunDir:         shortSockDir(t),
-		DisableNetwork: true,
-		DefaultMemMiB:  hostMemMiB,
-	}, WithLauncher(flOldKernel), WithMemoryCells(storeOldKernel), WithDialerFactory(func(string) guestd.DialFunc {
-		return guestd.UnixMapDialer(map[uint32]string{guestd.ControlPort: ctrlSock})
-	}), fakeToolsDiskOpt(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	mgrOldKernel.vmm.(*firecrackerVMM).supportsPidfs = func() bool { return false }
-	_, err = mgrOldKernel.Start(ctx, LaunchSpec{ID: "ws-68", CellHostPath: "0/32", CladefsVMSock: cladefsVMSock})
-	if err == nil || !strings.Contains(err.Error(), "pidfs") || !strings.Contains(err.Error(), "linux-generic-hwe-24.04") {
-		t.Fatalf("Start without pidfs err = %v, want actionable pidfs / HWE kernel upgrade error", err)
-	}
-	if len(storeOldKernel.createdBytes) != 0 || len(storeOldKernel.served) != 0 {
-		t.Fatalf("expected no memory cell create/serve when host lacks pidfs, got created=%v served=%+v", storeOldKernel.createdBytes, storeOldKernel.served)
 	}
 }
