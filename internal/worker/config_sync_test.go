@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 
@@ -614,5 +615,63 @@ func TestDefaultVMSizeAndHostDefaults(t *testing.T) {
 	fc = mgr.BuildFirecrackerConfig(vm.LaunchSpec{ID: "ws-3", CellHostPath: "/c", CladefsVMSock: "/s", ToolsDiskPath: "/t"}, 3, "/v", vm.NetAlloc{})
 	if fc.MachineConfig.VCPUCount != 6 || fc.MachineConfig.MemSizeMiB != 188*1024 {
 		t.Fatalf("after override UpdateConfig = (%d, %d MiB), want (6, %d MiB)", fc.MachineConfig.VCPUCount, fc.MachineConfig.MemSizeMiB, 188*1024)
+	}
+}
+
+func TestFileMatchesSHA256StatCache(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "binary")
+	v1 := []byte("alpha-binary-payload-v1")
+	v2 := []byte("bravo-binary-payload-v2") // identical length to v1
+	sum1 := sha256Hex(v1)
+	sum2 := sha256Hex(v2)
+
+	if err := os.WriteFile(p, v1, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(p, t0, t0); err != nil {
+		t.Fatal(err)
+	}
+
+	var hashes int
+	prev := onFileSHA256Computed
+	onFileSHA256Computed = func(path string) {
+		if path == p {
+			hashes++
+		}
+	}
+	t.Cleanup(func() { onFileSHA256Computed = prev })
+
+	// First check computes SHA-256; second check on unchanged file hits stat cache.
+	if ok, err := fileMatchesSHA256(p, sum1); err != nil || !ok {
+		t.Fatalf("first check = (%v, %v), want (true, nil)", ok, err)
+	}
+	if ok, err := fileMatchesSHA256(p, sum1); err != nil || !ok {
+		t.Fatalf("cached check = (%v, %v), want (true, nil)", ok, err)
+	}
+	if hashes != 1 {
+		t.Fatalf("hashes after cached check = %d, want 1", hashes)
+	}
+
+	// Atomic rename with identical size AND identical mtime must invalidate via inode.
+	tmp := filepath.Join(dir, "binary.tmp")
+	if err := os.WriteFile(tmp, v2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(tmp, t0, t0); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, p); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := fileMatchesSHA256(p, sum1); err != nil || ok {
+		t.Fatalf("after atomic replace with v2: match sum1 = (%v, %v), want (false, nil)", ok, err)
+	}
+	if ok, err := fileMatchesSHA256(p, sum2); err != nil || !ok {
+		t.Fatalf("after atomic replace with v2: match sum2 = (%v, %v), want (true, nil)", ok, err)
+	}
+	if hashes != 2 {
+		t.Fatalf("hashes after atomic replace = %d, want 2", hashes)
 	}
 }

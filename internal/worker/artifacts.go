@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
@@ -279,17 +280,84 @@ func (s *ArtifactStore) pruneOldLocked(archDir, keepDir string, keepCount int) {
 	}
 }
 
+type fileSHA256Entry struct {
+	size    int64
+	modNano int64
+	dev     uint64
+	ino     uint64
+	sum     string
+}
+
+var (
+	fileSHA256Mu    sync.Mutex
+	fileSHA256Cache = map[string]fileSHA256Entry{}
+	// test hook invoked whenever fileMatchesSHA256 hashes a file from disk.
+	onFileSHA256Computed func(path string)
+)
+
+func fileStatKey(st os.FileInfo) (size, modNano int64, dev, ino uint64, ok bool) {
+	if st == nil || st.IsDir() {
+		return 0, 0, 0, 0, false
+	}
+	if raw, has := st.Sys().(*syscall.Stat_t); has {
+		dev, ino = uint64(raw.Dev), uint64(raw.Ino)
+	}
+	return st.Size(), st.ModTime().UnixNano(), dev, ino, true
+}
+
+// fileMatchesSHA256 reports whether path's SHA-256 digest equals want, caching
+// digests by (path, size, mtime, dev, ino) so periodic heartbeat reconciliation
+// (ConfigSyncer.Reconcile) does not re-read and hash ~150+ MB of unchanged
+// binaries from disk every 15 seconds.
 func fileMatchesSHA256(path, want string) (bool, error) {
+	want = strings.ToLower(strings.TrimSpace(want))
+	st, err := os.Stat(path)
+	if err != nil {
+		return false, err
+	}
+	if size, modNano, dev, ino, ok := fileStatKey(st); ok {
+		fileSHA256Mu.Lock()
+		if cached, hit := fileSHA256Cache[path]; hit &&
+			cached.size == size && cached.modNano == modNano &&
+			cached.dev == dev && cached.ino == ino {
+			fileSHA256Mu.Unlock()
+			return cached.sum == want, nil
+		}
+		fileSHA256Mu.Unlock()
+	}
+
 	f, err := os.Open(path)
 	if err != nil {
 		return false, err
 	}
 	defer f.Close()
+	fst, err := f.Stat()
+	if err != nil {
+		return false, err
+	}
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
 		return false, err
 	}
-	return hex.EncodeToString(h.Sum(nil)) == strings.ToLower(strings.TrimSpace(want)), nil
+	sum := hex.EncodeToString(h.Sum(nil))
+	if onFileSHA256Computed != nil {
+		onFileSHA256Computed(path)
+	}
+	if size, modNano, dev, ino, ok := fileStatKey(fst); ok {
+		fileSHA256Mu.Lock()
+		if len(fileSHA256Cache) >= 256 {
+			clear(fileSHA256Cache)
+		}
+		fileSHA256Cache[path] = fileSHA256Entry{
+			size:    size,
+			modNano: modNano,
+			dev:     dev,
+			ino:     ino,
+			sum:     sum,
+		}
+		fileSHA256Mu.Unlock()
+	}
+	return sum == want, nil
 }
 
 // syncFileAtomically copies src to dst atomically if dst is missing or has a
