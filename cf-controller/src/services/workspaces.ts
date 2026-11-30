@@ -762,7 +762,10 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 				if (timer !== undefined) clearTimeout(timer);
 				if (first === "p1") {
 					const r1 = a1.res!;
-					if (r1.ws && (r1.ws.state !== WorkspaceState.PREPARING || !runnerUp.warm)) {
+					const sameArch =
+						Boolean(primary.view.hb?.resources?.arch) &&
+						primary.view.hb?.resources?.arch === runnerUp.view.hb?.resources?.arch;
+					if (r1.ws && (r1.ws.state !== WorkspaceState.PREPARING || !runnerUp.warm || sameArch)) {
 						r1.ws.placement = finalizeDecision(decision, primary, baseReason + waitSuffix);
 						return { ws: r1.ws };
 					}

@@ -23,6 +23,7 @@ import { ErrorCode, HotbedError, hotbedError } from "./errors.ts";
 
 const MOVE_COST = 0.3;
 const COLD_COST = 0.5;
+const DUPLICATE_COLD_BUILD_COST = 2.5;
 const FULL_COST = 1;
 const BROKEN_COST = 10;
 const PRESSURE_COST = 1;
@@ -92,6 +93,14 @@ export interface Candidate {
 	/** True when this session's workspace on this node already has a live command. */
 	mineBusy?: boolean;
 	warm: boolean;
+	/** True when this node is already running a cold base build for the project. */
+	coldBuilding?: boolean;
+	/**
+	 * True when another online node of the same arch/runtime is already running
+	 * a cold base build for the project and this node has no newer warm base, so
+	 * sending a new workspace here would kick off a duplicate cold build.
+	 */
+	duplicateColdBuild?: boolean;
 	broken: boolean;
 	tunnelConnected: boolean;
 	cpus: number;
@@ -270,6 +279,13 @@ export function candidateParts(c: Candidate, p?: Placement, archPref?: ArchPrefe
 		if (!c.warm) {
 			add("cold", COLD_COST, "no warm base of the project here");
 		}
+		if (c.duplicateColdBuild) {
+			add(
+				"duplicate-cold-build",
+				DUPLICATE_COLD_BUILD_COST,
+				"another node of this arch is already running a cold base build of the project",
+			);
+		}
 		if (c.broken) {
 			add("broken", BROKEN_COST, "its newest base of the project failed");
 		}
@@ -391,27 +407,81 @@ export function buildCandidates(
 	mine: Map<string, string>,
 	sharedWarm?: (arch: string, runtimes: string[], os: string) => boolean,
 ): Candidate[] {
+	// Track active cold base builds per (arch, runtime) across healthy online
+	// nodes so sibling nodes don't look "warm" via an obsolete shared base and
+	// kick off duplicate 30-45m cold builds while one is already in flight.
+	const activeColdBuilds = new Map<string, { nodeIds: Set<string>; minCreatedAt: bigint }>();
+	for (const nv of nvs) {
+		if (!nv.online || nv.tunnelConnected === false) continue;
+		const res = nv.hb?.resources;
+		const arch = res?.arch ?? "";
+		if (!arch) continue;
+		const nodeRuntimes = (res?.runtimes ?? []).filter((r) => r === "vm" || r === "cladefs");
+		for (const b of nv.bases) {
+			if (b.project !== project || b.state !== BaseState.BUILDING || !b.cold) continue;
+			const rt = b.runtime || nodeRuntimes[0] || "";
+			if (!rt) continue;
+			const key = `${arch}/${rt}`;
+			const cur = activeColdBuilds.get(key);
+			const createdAt = b.createdAt ?? 0n;
+			if (!cur) {
+				activeColdBuilds.set(key, { nodeIds: new Set([nv.node.id]), minCreatedAt: createdAt });
+			} else {
+				cur.nodeIds.add(nv.node.id);
+				if (createdAt > 0n && (cur.minCreatedAt === 0n || createdAt < cur.minCreatedAt)) {
+					cur.minCreatedAt = createdAt;
+				}
+			}
+		}
+	}
+
 	const out: Candidate[] = [];
 	for (const nv of nvs) {
 		const res = nv.hb?.resources;
+		const arch = res?.arch ?? "";
+		const nodeRuntimes = (res?.runtimes ?? []).filter((r) => r === "vm" || r === "cladefs");
 
-		let warm = false;
+		let localWarm = false;
+		let localWarmBuiltAt = 0n;
+		let coldBuilding = false;
 		let newest: Base | undefined;
 		for (const b of nv.bases) {
 			if (b.project !== project) continue;
-			if (b.state === BaseState.WARM) warm = true;
+			if (b.state === BaseState.WARM) {
+				localWarm = true;
+				if ((b.builtAt ?? 0n) > localWarmBuiltAt) localWarmBuiltAt = b.builtAt ?? 0n;
+			}
+			if (b.state === BaseState.BUILDING && b.cold) coldBuilding = true;
 			if (!newest || b.generation > newest.generation) newest = b;
 		}
-		const nodeRuntimes = (res?.runtimes ?? []).filter((r) => r === "vm" || r === "cladefs");
+		let otherColdBuildAt: bigint | undefined;
+		if (!coldBuilding && arch && nodeRuntimes.length > 0) {
+			for (const rt of nodeRuntimes) {
+				const entry = activeColdBuilds.get(`${arch}/${rt}`);
+				if (entry && !entry.nodeIds.has(nv.node.id)) {
+					otherColdBuildAt = entry.minCreatedAt;
+					break;
+				}
+			}
+		}
+		const hasNewerLocalWarm =
+			localWarm &&
+			otherColdBuildAt !== undefined &&
+			localWarmBuiltAt > 0n &&
+			localWarmBuiltAt >= otherColdBuildAt;
+		const duplicateColdBuild = otherColdBuildAt !== undefined && !hasNewerLocalWarm;
+		let warm = localWarm && !coldBuilding && !duplicateColdBuild;
 		if (
 			!warm &&
+			!coldBuilding &&
+			!duplicateColdBuild &&
 			sharedWarm &&
 			nodeRuntimes.length > 0 &&
-			sharedWarm(res?.arch ?? "", nodeRuntimes, res?.os ?? "")
+			sharedWarm(arch, nodeRuntimes, res?.os ?? "")
 		) {
 			warm = true;
 		}
-		const broken = !warm && !!newest && newest.state === BaseState.FAILED;
+		const broken = !warm && !coldBuilding && !!newest && newest.state === BaseState.FAILED;
 
 		let cpus = 0;
 		let cpuBusy = 0;
@@ -460,6 +530,8 @@ export function buildCandidates(
 			mine: mineId,
 			mineBusy,
 			warm,
+			coldBuilding,
+			duplicateColdBuild,
 			broken,
 			tunnelConnected: nv.tunnelConnected !== false,
 			cpus,
@@ -550,7 +622,14 @@ function pickFromFit(
 		let runnerUp: Candidate | undefined;
 		let raceImmediate = false;
 		if (!pinned && !primary.mine) {
-			runnerUp = withCap.slice(1).find((c) => !c.mine && c.tunnelConnected);
+			const primaryArch = primary.view.hb?.resources?.arch ?? "";
+			runnerUp = withCap.slice(1).find((c) => {
+				if (c.mine || !c.tunnelConnected || c.duplicateColdBuild) return false;
+				// Never race two cold nodes of the same arch: both would start duplicate cold base builds.
+				const cArch = c.view.hb?.resources?.arch ?? "";
+				if (!primary.warm && !c.warm && primaryArch && cArch === primaryArch) return false;
+				return true;
+			});
 			if (runnerUp) {
 				raceImmediate =
 					candidateCost(runnerUp, p, archPref) - candidateCost(primary, p, archPref) <=

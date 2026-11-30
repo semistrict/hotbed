@@ -3,11 +3,14 @@ import { describe, expect, it } from "vitest";
 import {
 	AdmissionSchema,
 	AdmissionSignalSchema,
+	BaseSchema,
+	BaseState,
 	CladefsStoreSchema,
 	CommandSchema,
 	CommandState,
 	HeartbeatRequestSchema,
 	NodeSchema,
+	NodeUsageSchema,
 	PlacementSchema,
 	ResourcesSchema,
 } from "../src/gen/hotbed/v1/hotbed_pb.ts";
@@ -658,5 +661,135 @@ describe("disk", () => {
 		);
 		expect(measured.diskRoom).toBe(15n * GiB);
 		expect(unmeasured.diskRoom).toBeUndefined();
+	});
+
+	it("coalesces onto a node already running a cold base build instead of starting a duplicate on a same-arch sibling", () => {
+		const buildingNode = {
+			node: create(NodeSchema, { id: "n-vultr", hostname: "vultr-ams-9926", online: true }),
+			online: true,
+			tunnelConnected: true,
+			hb: create(HeartbeatRequestSchema, {
+				resources: create(ResourcesSchema, {
+					arch: "amd64",
+					cpus: 48,
+					memoryBytes: 192n << 30n,
+					runtimes: ["vm"],
+				}),
+				usage: create(NodeUsageSchema, { cpuBusy: 0.9, memoryUsedBytes: 20n << 30n }),
+			}),
+			bases: [
+				create(BaseSchema, {
+					id: "cladefs-vm-new",
+					project: "cladefs",
+					runtime: "vm",
+					state: BaseState.BUILDING,
+					cold: true,
+					createdAt: 2000n,
+					generation: 2,
+				}),
+			],
+			workspaces: [],
+			commands: [create(CommandSchema, { id: "f-cladefs", state: CommandState.RUNNING })],
+		};
+		const idleSibling = {
+			node: create(NodeSchema, { id: "n-ubu1", hostname: "ubu1", online: true }),
+			online: true,
+			tunnelConnected: true,
+			hb: create(HeartbeatRequestSchema, {
+				resources: create(ResourcesSchema, {
+					arch: "amd64",
+					cpus: 16,
+					memoryBytes: 20n << 30n,
+					runtimes: ["vm"],
+				}),
+				usage: create(NodeUsageSchema, { cpuBusy: 0.0, memoryUsedBytes: 2n << 30n }),
+			}),
+			bases: [
+				create(BaseSchema, {
+					id: "cladefs-vm-old",
+					project: "cladefs",
+					runtime: "vm",
+					state: BaseState.WARM,
+					builtAt: 1000n,
+					generation: 1,
+				}),
+			],
+			workspaces: [],
+			commands: [],
+		};
+		// Even if sharedWarm still reports true for the obsolete pre-rebuild base,
+		// buildCandidates sees vultr-ams-9926 cold-building and marks ubu1 as duplicateColdBuild.
+		const cs = buildCandidates([buildingNode, idleSibling], "cladefs", new Map(), () => true);
+		const vultr = cs.find((c) => c.host === "vultr-ams-9926")!;
+		const ubu1 = cs.find((c) => c.host === "ubu1")!;
+		expect(vultr.coldBuilding).toBe(true);
+		expect(vultr.duplicateColdBuild).toBe(false);
+		expect(ubu1.duplicateColdBuild).toBe(true);
+		expect(ubu1.warm).toBe(false);
+
+		const res = chooseCandidate(cs, create(PlacementSchema, { arch: "amd64" }), [], true, {
+			waitForCapacity: true,
+		});
+		expect(res.chosen?.host).toBe("vultr-ams-9926");
+		expect(res.runnerUp).toBeUndefined();
+		expect(candidateParts(ubu1).some((p) => p.name === "duplicate-cold-build")).toBe(true);
+	});
+
+	it("still prefers a warm node on another arch while amd64 is cold-building", () => {
+		const buildingAmd64 = {
+			node: create(NodeSchema, { id: "n-vultr", hostname: "vultr-ams-9926", online: true }),
+			online: true,
+			tunnelConnected: true,
+			hb: create(HeartbeatRequestSchema, {
+				resources: create(ResourcesSchema, {
+					arch: "amd64",
+					cpus: 48,
+					memoryBytes: 192n << 30n,
+					runtimes: ["vm"],
+				}),
+			}),
+			bases: [
+				create(BaseSchema, {
+					id: "cladefs-vm-new",
+					project: "cladefs",
+					runtime: "vm",
+					state: BaseState.BUILDING,
+					cold: true,
+					createdAt: 2000n,
+					generation: 2,
+				}),
+			],
+			workspaces: [],
+			commands: [],
+		};
+		const warmArm64 = {
+			node: create(NodeSchema, { id: "n-mac", hostname: "mac", online: true }),
+			online: true,
+			tunnelConnected: true,
+			hb: create(HeartbeatRequestSchema, {
+				resources: create(ResourcesSchema, {
+					arch: "arm64",
+					cpus: 11,
+					memoryBytes: 18n << 30n,
+					runtimes: ["vm"],
+				}),
+			}),
+			bases: [
+				create(BaseSchema, {
+					id: "cladefs-vm-arm",
+					project: "cladefs",
+					runtime: "vm",
+					state: BaseState.WARM,
+					builtAt: 1000n,
+					generation: 1,
+				}),
+			],
+			workspaces: [],
+			commands: [],
+		};
+		const cs = buildCandidates([buildingAmd64, warmArm64], "cladefs", new Map(), () => true);
+		const mac = cs.find((c) => c.host === "mac")!;
+		expect(mac.warm).toBe(true);
+		expect(mac.duplicateColdBuild).toBe(false);
 	});
 });
