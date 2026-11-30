@@ -523,7 +523,7 @@ func (b *CladefsFUSEBackend) openBaseBuild(ctx context.Context, fork cladefs.Cel
 	deleteBucketCell := func(cell uint64) {
 		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
-		if err := st.DeleteBucketCell(cctx, fork.Tenant, cell); err != nil {
+		if err := st.DeleteBucketCell(cctx, fork.Tenant, cell, 0); err != nil {
 			slog.Warn("delete a forked cell that could not be mounted", "cell", cell, "err", err)
 		}
 	}
@@ -630,14 +630,14 @@ func (b *CladefsFUSEBackend) forkCaptureAndMount(ctx context.Context, from clade
 	attachedCell, shown, err := st.MountAttach(ctx, forkRef.Tenant, forkRef.Cell, 0, tok, uploadInterval)
 	if err != nil {
 		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-		_ = st.DeleteBucketCell(cctx, forkRef.Tenant, forkRef.Cell)
+		_ = st.DeleteBucketCell(cctx, forkRef.Tenant, forkRef.Cell, fencingToken)
 		cancel()
 		return 0, 0, "", fmt.Errorf("mount attach capture cell %d: %w", forkRef.Cell, err)
 	}
 	if !shown {
 		_ = b.detachMount(ctx, forkRef.Tenant, attachedCell, "", false, true)
 		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-		_ = st.DeleteBucketCell(cctx, forkRef.Tenant, attachedCell)
+		_ = st.DeleteBucketCell(cctx, forkRef.Tenant, attachedCell, fencingToken)
 		cancel()
 		return 0, 0, "", fmt.Errorf("capture cell %d attached with shown=false (kind missing)", attachedCell)
 	}
@@ -791,10 +791,11 @@ func (b *CladefsFUSEBackend) SnapshotWorkspace(ctx context.Context, wsID string,
 	snapRef := cellRef
 	snapRef.Version = ver
 	res.SnapCell = &pb.CladefsCell{
-		Tenant:  snapRef.Tenant,
-		Cell:    snapRef.Cell,
-		Version: snapRef.Version,
-		Arch:    goruntime.GOARCH,
+		Tenant:       snapRef.Tenant,
+		Cell:         snapRef.Cell,
+		Version:      snapRef.Version,
+		FencingToken: fencingToken,
+		Arch:         goruntime.GOARCH,
 	}
 	if err := b.currentStore().DropCell(ctx, snapRef.Tenant, snapRef.Cell); err != nil {
 		slog.Warn("drop local copy of cladefs FUSE workspace snapshot", "workspace", wsID, "cell", snapRef.Cell, "err", err)

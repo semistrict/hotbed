@@ -39,16 +39,18 @@ type cellKey struct {
 
 type fakeCladefs struct {
 	cladefsdv1.CladefsdClient
-	mu         sync.Mutex
-	grantReq   *cladefsdv1.GrantRequest
-	grantSock  string
-	createReqs []*cladefsdv1.CreateCellRequest
-	cells      map[cellKey]bool
-	synced     map[cellKey]bool
-	peers      []string
-	nextCell   uint64
-	nextVer    uint64
-	deleteBusy map[cellKey]bool
+	mu          sync.Mutex
+	grantReq    *cladefsdv1.GrantRequest
+	grantSock   string
+	createReqs  []*cladefsdv1.CreateCellRequest
+	cells       map[cellKey]bool
+	synced      map[cellKey]bool
+	headTokens  map[cellKey]uint64
+	daemonToken uint64
+	peers       []string
+	nextCell    uint64
+	nextVer     uint64
+	deleteBusy  map[cellKey]bool
 }
 
 type fakeMount struct {
@@ -69,11 +71,13 @@ func (f *fakeMount) Attach(_ context.Context, req *mountv1.AttachRequest, _ ...g
 
 func newFakeCladefs() *fakeCladefs {
 	return &fakeCladefs{
-		cells:      map[cellKey]bool{},
-		synced:     map[cellKey]bool{},
-		deleteBusy: map[cellKey]bool{},
-		nextCell:   100,
-		nextVer:    1,
+		cells:       map[cellKey]bool{},
+		synced:      map[cellKey]bool{},
+		headTokens:  map[cellKey]uint64{},
+		daemonToken: 1,
+		deleteBusy:  map[cellKey]bool{},
+		nextCell:    100,
+		nextVer:     1,
 	}
 }
 
@@ -99,7 +103,18 @@ func (f *fakeCladefs) CreateCell(_ context.Context, req *cladefsdv1.CreateCellRe
 		f.nextCell++
 		id = f.nextCell
 	}
-	f.cells[cellKey{req.Tenant, id}] = true
+	k := cellKey{req.Tenant, id}
+	if req.Cell != 0 {
+		tok := f.daemonToken
+		if req.Token != nil {
+			tok = *req.Token
+		}
+		if headTok := f.headTokens[k]; headTok > tok {
+			return nil, syscall.ESTALE
+		}
+		f.headTokens[k] = tok
+	}
+	f.cells[k] = true
 	return &cladefsdv1.CreateCellResponse{Tenant: req.Tenant, Cell: id}, nil
 }
 
@@ -370,5 +385,47 @@ func TestCreateEphemeralMemoryCell(t *testing.T) {
 	}
 	if got, want := req.GetCapacity(), MemoryCellCapacity(memBytes); got != want {
 		t.Fatalf("Capacity = %d, want %d", got, want)
+	}
+}
+
+func TestDeleteBucketCellFencingToken(t *testing.T) {
+	ctx := context.Background()
+	api := newFakeCladefs()
+	api.daemonToken = 10
+	st, err := NewStore(ctx, Config{
+		CellRoot: t.TempDir(),
+	}, api, &fakeHealth{status: healthpb.HealthCheckResponse_SERVING}, nil)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	// 1. Cell promoted under controller fencing token 77 > daemonToken (10):
+	//    deleting without token fails ESTALE; deleting with token 77 succeeds.
+	api.headTokens[cellKey{0, 501}] = 77
+	if err := st.DeleteBucketCell(ctx, 0, 501, 0); !errors.Is(err, syscall.ESTALE) {
+		t.Fatalf("DeleteBucketCell(token=0) err = %v, want ESTALE", err)
+	}
+	if err := st.DeleteBucketCell(ctx, 0, 501, 77); err != nil {
+		t.Fatalf("DeleteBucketCell(token=77) err = %v", err)
+	}
+	if api.cells[cellKey{0, 501}] {
+		t.Fatal("cell 0/501 should have been deleted")
+	}
+
+	// 2. Cell created with daemonToken (10) when controller counter is lower (3):
+	//    retries once with daemon default token (nil) and succeeds.
+	api.headTokens[cellKey{0, 502}] = 10
+	if err := st.DeleteBucketCell(ctx, 0, 502, 3); err != nil {
+		t.Fatalf("DeleteBucketCell(token=3 < daemonToken=10) err = %v", err)
+	}
+	if api.cells[cellKey{0, 502}] {
+		t.Fatal("cell 0/502 should have been deleted")
+	}
+
+	// 3. Cell held by a newer placement (99) above both caller token (50) and
+	//    daemonToken (10) still fails ESTALE.
+	api.headTokens[cellKey{0, 503}] = 99
+	if err := st.DeleteBucketCell(ctx, 0, 503, 50); !errors.Is(err, syscall.ESTALE) {
+		t.Fatalf("DeleteBucketCell(token=50 < head=99) err = %v, want ESTALE", err)
 	}
 }

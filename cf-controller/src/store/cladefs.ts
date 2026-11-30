@@ -22,6 +22,11 @@ export class CladefsStore {
 		private readonly meta: MetaStore,
 	) {}
 
+	currentFencingToken(): bigint {
+		const cur = this.meta.get("cladefs_fencing_token");
+		return cur ? BigInt(cur) : 0n;
+	}
+
 	nextFencingToken(): bigint {
 		let next = 1n;
 		this.sql.tx(() => {

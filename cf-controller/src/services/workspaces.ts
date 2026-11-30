@@ -1719,6 +1719,9 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 			if (!snap.id) snap.id = snapshotId;
 			if (!snap.nodeId) snap.nodeId = row.node;
 			if (!snap.sessionId) snap.sessionId = row.session;
+			if (snap.cell && snap.cell.fencingToken === 0n) {
+				snap.cell.fencingToken = fwd.fencingToken;
+			}
 			if (snap.createdAt === 0n) snap.createdAt = BigInt(ctrl.now());
 			ctrl.store.snapshots.put(snap);
 			if (req.release) {
@@ -1777,6 +1780,11 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 			let deletedImmediately = false;
 			if (snap.cell && candidates.length > 0) {
 				const target = candidates[0];
+				const deleteCell = clone(CladefsCellSchema, snap.cell);
+				const currentToken = ctrl.store.cladefs.currentFencingToken();
+				if (currentToken > deleteCell.fencingToken) {
+					deleteCell.fencingToken = currentToken;
+				}
 				try {
 					await ctrl.tunnel.callUnary(
 						target.node.id,
@@ -1785,7 +1793,7 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 						DeleteWorkspaceSnapshotRequestSchema,
 						create(DeleteWorkspaceSnapshotRequestSchema, {
 							id: snap.id,
-							cell: clone(CladefsCellSchema, snap.cell),
+							cell: deleteCell,
 						}),
 						DeleteWorkspaceSnapshotResponseSchema,
 						WORKER_RPC_TIMEOUT_MS,

@@ -10,6 +10,7 @@ import {
 	ClusterService,
 	CreateWorkspaceRequestSchema,
 	DeleteFileResponseSchema,
+	DeleteWorkspaceSnapshotRequestSchema,
 	DeleteWorkspaceSnapshotResponseSchema,
 	HeartbeatRequestSchema,
 	PrepareSnapshotResponseSchema,
@@ -175,7 +176,7 @@ describe("workspace snapshots, repo-less scratch projects, PutFile chunking, and
 
 		const putChunks: Array<{ len: number; append: boolean; mkdir: boolean }> = [];
 		const createReqs: Array<{ fromSnapshot: string; cell?: bigint; version?: bigint }> = [];
-		const deletedSnapCells: bigint[] = [];
+		const deletedSnapCells: Array<{ cell: bigint; fencingToken: bigint }> = [];
 		const proxyReqHeaders: Array<[string, string][]> = [];
 
 		const w1 = await joinAndConnectWorker(`worker-snap-${Date.now()}`, {
@@ -284,7 +285,14 @@ describe("workspace snapshots, repo-less scratch projects, PutFile chunking, and
 						return;
 					}
 					if (msg.procedure === "/hotbed.v1.WorkspaceService/DeleteWorkspaceSnapshot") {
-						deletedSnapCells.push(777n);
+						const req = fromBinary(
+							DeleteWorkspaceSnapshotRequestSchema,
+							decodeBase64(msg.body ?? ""),
+						);
+						deletedSnapCells.push({
+							cell: req.cell?.cell ?? 0n,
+							fencingToken: req.cell?.fencingToken ?? 0n,
+						});
 						send({
 							type: "rpc_msg",
 							id: msg.id,
@@ -485,6 +493,7 @@ describe("workspace snapshots, repo-less scratch projects, PutFile chunking, and
 			});
 			expect(snap.id.startsWith("snap-")).toBe(true);
 			expect(snap.cell?.cell).toBe(777n);
+			expect((snap.cell?.fencingToken ?? 0n) > 0n).toBe(true);
 
 			const fetched = await clients.workspaces.getWorkspaceSnapshot({ id: snap.id });
 			expect(fetched.name).toBe("before-sleep");
@@ -504,10 +513,13 @@ describe("workspace snapshots, repo-less scratch projects, PutFile chunking, and
 			const lastCreate = createReqs[createReqs.length - 1];
 			expect(lastCreate).toEqual({ fromSnapshot: snap.id, cell: 777n, version: 3n });
 
-			// Delete snapshot invokes worker DeleteWorkspaceSnapshot immediately.
+			// Delete snapshot invokes worker DeleteWorkspaceSnapshot immediately with a fencing token
+			// at least as high as the snapshot's promotion token so cladefsd TakeCell never returns ESTALE.
 			const delSnap = await clients.workspaces.deleteWorkspaceSnapshot({ id: snap.id });
 			expect(delSnap.deleted).toBe(true);
-			expect(deletedSnapCells).toEqual([777n]);
+			expect(deletedSnapCells).toHaveLength(1);
+			expect(deletedSnapCells[0].cell).toBe(777n);
+			expect(deletedSnapCells[0].fencingToken >= (snap.cell?.fencingToken ?? 0n)).toBe(true);
 			await expect(clients.workspaces.getWorkspaceSnapshot({ id: snap.id })).rejects.toThrow();
 		} finally {
 			w1.ws.close(1000, "test done");

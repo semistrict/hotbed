@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -30,8 +31,10 @@ import (
 
 type strictVMCladefsClient struct {
 	cladefsdv1.CladefsdClient
-	mu          sync.Mutex
+	mu              sync.Mutex
 	cells           map[uint64]bool
+	cellTokens      map[uint64]uint64
+	daemonToken     uint64
 	forkReqs        []*cladefsdv1.ForkCellRequest
 	createReqs      []*cladefsdv1.CreateCellRequest
 	preparePromoReq []*cladefsdv1.PrepareEphemeralPromotionRequest
@@ -39,9 +42,9 @@ type strictVMCladefsClient struct {
 	versionReqs     []*cladefsdv1.MakeVersionRequest
 	deleted         []uint64
 	dropped         []uint64
-	nextCellID  uint64
-	nextVersion uint64
-	forkHook    func(context.Context, *cladefsdv1.ForkCellRequest) error
+	nextCellID      uint64
+	nextVersion     uint64
+	forkHook        func(context.Context, *cladefsdv1.ForkCellRequest) error
 	// versionHook and dropHook, when set, run before MakeVersion and
 	// DropCell; an error they return is the call's.
 	versionHook func(context.Context, *cladefsdv1.MakeVersionRequest) error
@@ -50,8 +53,10 @@ type strictVMCladefsClient struct {
 
 func newStrictVMCladefsClient() *strictVMCladefsClient {
 	return &strictVMCladefsClient{
-		cells:      map[uint64]bool{},
-		nextCellID: 10,
+		cells:       map[uint64]bool{},
+		cellTokens:  map[uint64]uint64{},
+		daemonToken: 1,
+		nextCellID:  10,
 	}
 }
 
@@ -80,6 +85,15 @@ func (c *strictVMCladefsClient) CreateCell(_ context.Context, req *cladefsdv1.Cr
 	if cell == 0 {
 		c.nextCellID++
 		cell = c.nextCellID
+	} else {
+		tok := c.daemonToken
+		if req.Token != nil {
+			tok = *req.Token
+		}
+		if headTok := c.cellTokens[cell]; headTok > tok {
+			return nil, syscall.ESTALE
+		}
+		c.cellTokens[cell] = tok
 	}
 	c.cells[cell] = true
 	return &cladefsdv1.CreateCellResponse{Tenant: req.GetTenant(), Cell: cell}, nil
@@ -116,6 +130,11 @@ func (c *strictVMCladefsClient) PromoteEphemeralCell(_ context.Context, req *cla
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.promoteReqs = append(c.promoteReqs, req)
+	tok := req.GetToken()
+	if tok == 0 {
+		tok = c.daemonToken
+	}
+	c.cellTokens[req.GetCell()] = tok
 	return &cladefsdv1.PromoteEphemeralCellResponse{
 		SegmentsUploaded: 3,
 		ExtentsUploaded:  7,

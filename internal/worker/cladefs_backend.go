@@ -574,7 +574,7 @@ func (c *cladefsCore) DeleteSnapshotCell(ctx context.Context, cell *pb.CladefsCe
 	} else if c.tenantID() != 0 && tenant != c.tenantID() {
 		return api.Errorf(api.CodeInvalidArgs, "snapshot cell tenant %d does not match this worker's tenant %d", tenant, c.tenantID())
 	}
-	if err := c.currentStore().DeleteBucketCell(ctx, tenant, cell.GetCell()); err != nil {
+	if err := c.currentStore().DeleteBucketCell(ctx, tenant, cell.GetCell(), cell.GetFencingToken()); err != nil {
 		if cladefs.IsGone(err) {
 			return nil
 		}

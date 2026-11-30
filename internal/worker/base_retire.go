@@ -161,7 +161,7 @@ func (r *baseRetirer) sweep(ctx context.Context, store *cladefs.Store, now time.
 	deletes := r.deleter()
 	deleted := make(map[[2]uint64]bool, len(due))
 	for _, entry := range due {
-		err := deletes.delete(ctx, store, entry.Tenant, entry.Cell, now)
+		err := deletes.delete(ctx, store, entry.Tenant, entry.Cell, 0, now)
 		switch {
 		case errors.Is(err, errDeleteDeferred):
 			continue

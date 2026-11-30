@@ -685,18 +685,34 @@ func (s *Store) DeleteCell(ctx context.Context, tenant, cell uint64) error {
 
 // DeleteBucketCell deletes a cell in the shared bucket by (tenant, cellID) when
 // its local directory has already been dropped: it takes the cell and calls
-// DeleteCell. Deleting an already-absent or already-deleted cell returns nil.
-func (s *Store) DeleteBucketCell(ctx context.Context, tenant, cellID uint64) error {
+// DeleteCell. When token > 0 it takes at that fencing token so cells written or
+// promoted under a controller fencing token above CLADEFSD_TOKEN do not fail
+// with ESTALE; if taking at token fails with ESTALE (e.g., a cell written under
+// a daemon's own CLADEFSD_TOKEN higher than the controller counter), it retries
+// once with the daemon's default token. Deleting an already-absent or
+// already-deleted cell returns nil.
+func (s *Store) DeleteBucketCell(ctx context.Context, tenant, cellID, token uint64) error {
 	if cellID == 0 {
 		return nil
 	}
 	_ = s.DropCell(ctx, tenant, cellID)
-	if _, err := s.TakeCell(ctx, tenant, cellID, 0, nil, 0); err != nil {
-		_ = s.DropCell(ctx, tenant, cellID)
-		if errors.Is(err, storage.ErrNotFound) || isNotFound(err) || isDeleted(err) {
-			return nil
+	var tok *uint64
+	if token > 0 {
+		t := token
+		tok = &t
+	}
+	if _, err := s.TakeCell(ctx, tenant, cellID, 0, tok, 0); err != nil {
+		if tok != nil && isStale(err) {
+			_ = s.DropCell(ctx, tenant, cellID)
+			_, err = s.TakeCell(ctx, tenant, cellID, 0, nil, 0)
 		}
-		return fmt.Errorf("take cell %d/%d for deletion: %w", tenant, cellID, err)
+		if err != nil {
+			_ = s.DropCell(ctx, tenant, cellID)
+			if errors.Is(err, storage.ErrNotFound) || isNotFound(err) || isDeleted(err) {
+				return nil
+			}
+			return fmt.Errorf("take cell %d/%d for deletion: %w", tenant, cellID, err)
+		}
 	}
 	return s.DeleteCell(ctx, tenant, cellID)
 }
@@ -869,6 +885,16 @@ func isDeleted(err error) bool {
 		return true
 	}
 	if errno, ok := cladefsdv1.ErrnoOf(err); ok && errno == cladefsdv1.EROFS {
+		return true
+	}
+	return false
+}
+
+func isStale(err error) bool {
+	if errors.Is(err, syscall.ESTALE) {
+		return true
+	}
+	if errno, ok := cladefsdv1.ErrnoOf(err); ok && errno == cladefsdv1.ESTALE {
 		return true
 	}
 	return false

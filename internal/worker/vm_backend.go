@@ -517,7 +517,7 @@ func (b *VMBackend) takeWithUploadInterval(ctx context.Context, cell cladefs.Cel
 	taken, err := st.TakeCell(ctx, cell.Tenant, cell.Cell, b.configSnapshot().DiskBytes, nil, uploadInterval)
 	if err != nil {
 		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-		if derr := st.DeleteBucketCell(cctx, cell.Tenant, cell.Cell); derr != nil {
+		if derr := st.DeleteBucketCell(cctx, cell.Tenant, cell.Cell, 0); derr != nil {
 			slog.Warn("delete a cell that could not be taken for a build", "cell", cell.Cell, "err", derr)
 		}
 		cancel()
@@ -928,10 +928,11 @@ func (b *VMBackend) SnapshotWorkspace(ctx context.Context, wsID string, fencingT
 	snapRef := cellRef
 	snapRef.Version = ver
 	res.SnapCell = &pb.CladefsCell{
-		Tenant:  snapRef.Tenant,
-		Cell:    snapRef.Cell,
-		Version: snapRef.Version,
-		Arch:    goruntime.GOARCH,
+		Tenant:       snapRef.Tenant,
+		Cell:         snapRef.Cell,
+		Version:      snapRef.Version,
+		FencingToken: fencingToken,
+		Arch:         goruntime.GOARCH,
 	}
 	if err := b.currentStore().DropCell(ctx, snapRef.Tenant, snapRef.Cell); err != nil {
 		slog.Warn("drop local copy of workspace snapshot", "workspace", wsID, "cell", snapRef.Cell, "err", err)

@@ -188,7 +188,7 @@ func TestDeleteBucketCellTreatsAlreadyDeletedAsSuccess(t *testing.T) {
 	api.createErr = func(*cladefsdv1.CreateCellRequest) error {
 		return status.Error(codes.NotFound, "no cell")
 	}
-	if err := store.DeleteBucketCell(ctx, 0, 10); err != nil {
+	if err := store.DeleteBucketCell(ctx, 0, 10, 0); err != nil {
 		t.Fatalf("expected nil on NotFound, got %v", err)
 	}
 
@@ -199,7 +199,7 @@ func TestDeleteBucketCellTreatsAlreadyDeletedAsSuccess(t *testing.T) {
 		return st.Err()
 	}
 	// Without errno trailer, FailedPrecondition is NOT ignored (could be EBUSY/ESTALE).
-	if err := store.DeleteBucketCell(ctx, 0, 11); err == nil {
+	if err := store.DeleteBucketCell(ctx, 0, 11, 0); err == nil {
 		t.Fatal("expected error for plain FailedPrecondition without EROFS")
 	}
 }

@@ -169,7 +169,7 @@ func TestEngineSnapshotFromSnapshotAndScratchWorkspace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SnapshotWorkspace: %v", err)
 	}
-	if snap.Id != "snap-one" || snap.Name != "checkpoint-1" || snap.Project != "scratch" || snap.Cell == nil || snap.Cell.Version == 0 {
+	if snap.Id != "snap-one" || snap.Name != "checkpoint-1" || snap.Project != "scratch" || snap.Cell == nil || snap.Cell.Version == 0 || snap.Cell.FencingToken != 77 {
 		t.Fatalf("unexpected snapshot: %+v", snap)
 	}
 

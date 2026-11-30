@@ -51,7 +51,7 @@ type bucketCellDeletes struct {
 // in flight or backing off (errDeleteDeferred). A failure wraps
 // errDeleteGivenUp once it is the cell's last try: the caller then stops
 // asking.
-func (d *bucketCellDeletes) delete(ctx context.Context, store *cladefs.Store, tenant, cell uint64, now time.Time) error {
+func (d *bucketCellDeletes) delete(ctx context.Context, store *cladefs.Store, tenant, cell, fencingToken uint64, now time.Time) error {
 	key := [2]uint64{tenant, cell}
 	d.mu.Lock()
 	if d.tries == nil {
@@ -69,7 +69,7 @@ func (d *bucketCellDeletes) delete(ctx context.Context, store *cladefs.Store, te
 	t.inFlight = true
 	d.mu.Unlock()
 
-	err := store.DeleteBucketCell(ctx, tenant, cell)
+	err := store.DeleteBucketCell(ctx, tenant, cell, fencingToken)
 
 	d.mu.Lock()
 	defer d.mu.Unlock()

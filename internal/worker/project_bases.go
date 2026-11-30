@@ -391,7 +391,7 @@ func (h *heldBases) retire(ctx context.Context, store *cladefs.Store, cells []*p
 		if h.holds(c.GetTenant(), c.GetCell()) {
 			continue
 		}
-		err := deletes.delete(ctx, store, c.GetTenant(), c.GetCell(), now)
+		err := deletes.delete(ctx, store, c.GetTenant(), c.GetCell(), c.GetFencingToken(), now)
 		switch {
 		case errors.Is(err, errDeleteDeferred):
 			continue

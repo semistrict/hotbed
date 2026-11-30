@@ -786,6 +786,20 @@ export function createClusterService(
 				ctrl.cladefsTenantId,
 				caller.hostname,
 			);
+			const retireBases = holdsBases
+				? [
+						...ctrl.store.cladefs.basesToRetire(caller.nodeId, nowMs, SHARED_BASE_RETIRE_GRACE_MS),
+						...ctrl.store.snapshots.deletedCellsToRetire(ctrl.cladefsTenantId),
+					]
+				: [];
+			if (retireBases.length > 0) {
+				const currentToken = ctrl.store.cladefs.currentFencingToken();
+				for (const c of retireBases) {
+					if (currentToken > c.fencingToken) {
+						c.fencingToken = currentToken;
+					}
+				}
+			}
 			return create(HeartbeatResponseSchema, {
 				projects,
 				release,
@@ -793,16 +807,7 @@ export function createClusterService(
 				cladefsPeers,
 				decommissionIncarnations,
 				workerConfig,
-				retireBases: holdsBases
-					? [
-							...ctrl.store.cladefs.basesToRetire(
-								caller.nodeId,
-								nowMs,
-								SHARED_BASE_RETIRE_GRACE_MS,
-							),
-							...ctrl.store.snapshots.deletedCellsToRetire(ctrl.cladefsTenantId),
-						]
-					: [],
+				retireBases,
 				cladefsSecretsDigest: cluster?.secretsDigest ?? "",
 			});
 		},
