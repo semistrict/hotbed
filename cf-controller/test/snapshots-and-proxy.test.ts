@@ -401,17 +401,20 @@ describe("workspace snapshots, repo-less scratch projects, PutFile chunking, and
 			expect(delRes.deleted).toBe(true);
 
 			// 3. HTTP proxy: Authorization stripped when using Authorization; preserved when using X-Hotbed-Authorization.
+			// Accept-Encoding is also stripped so Cloudflare edge never double-compresses upstream responses.
 			const resStripped = await SELF.fetch(
 				`https://controller.test/proxy/${ws.id}/3773/api/ping?a=1`,
 				{
 					headers: {
 						Authorization: `Bearer ${OWNER_TOKEN}`,
+						"Accept-Encoding": "gzip, br",
 						Cookie: "hotbed_session=secret; app_cookie=keepme",
 					},
 				},
 			);
 			expect(resStripped.status).toBe(200);
 			expect(resStripped.headers.get("X-Upstream-Path")).toBe("/api/ping?a=1");
+			expect(proxyReqHeaders[0]?.some(([k]) => k.toLowerCase() === "accept-encoding")).toBe(false);
 			expect(await resStripped.json()).toEqual({
 				auth: "",
 				cookie: "app_cookie=keepme",

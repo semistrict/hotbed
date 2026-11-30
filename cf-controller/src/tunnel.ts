@@ -307,6 +307,7 @@ const WS_PROXY_BINARY_CHUNK_BYTES = 384 * 1024;
 const WS_PROXY_TEXT_CHUNK_CHARS = 256 * 1024;
 
 const PROXY_STRIP_REQ_HEADERS = new Set([
+	"accept-encoding",
 	"connection",
 	"keep-alive",
 	"proxy-authenticate",
@@ -1424,15 +1425,15 @@ export class WorkerTunnelHub {
 			const headers = headersFromPairs(msg.headerPairs);
 			const status = msg.status || 200;
 			const nullBody = isNullBodyStatus(status) || proxy.method === "HEAD";
+			const responseInit: ResponseInit & { encodeBody?: "automatic" | "manual" } = {
+				status,
+				headers,
+				...(headers.has("content-encoding") ? { encodeBody: "manual" } : {}),
+			};
 			if (msg.done) {
 				this.httpProxies.delete(msg.id);
 				const bodyBytes = msg.body ? decodeBase64(msg.body) : new Uint8Array(0);
-				proxy.resolveHeaders(
-					new Response(nullBody ? null : bodyBytes, {
-						status,
-						headers,
-					}),
-				);
+				proxy.resolveHeaders(new Response(nullBody ? null : bodyBytes, responseInit));
 				return;
 			}
 			if (msg.body) {
@@ -1496,12 +1497,7 @@ export class WorkerTunnelHub {
 					notify?.();
 				},
 			});
-			proxy.resolveHeaders(
-				new Response(nullBody ? null : stream, {
-					status,
-					headers,
-				}),
-			);
+			proxy.resolveHeaders(new Response(nullBody ? null : stream, responseInit));
 			return;
 		}
 
