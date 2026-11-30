@@ -64,8 +64,9 @@ type firecrackerVMM struct {
 	// fsRoot is where PinVCPUs finds /sys and /proc ("" for /), and
 	// setAffinity how it pins a thread to a CPU (nil for the kernel's):
 	// tests' own.
-	fsRoot      string
-	setAffinity func(tid, cpu int) error
+	fsRoot        string
+	setAffinity   func(tid, cpu int) error
+	supportsPidfs func() bool // nil uses defaultHostSupportsPidfs
 
 	toolsMu        sync.Mutex
 	toolsCacheBin  string
@@ -301,10 +302,19 @@ func (f *firecrackerVMM) memoryMode(binPath string) fcMemoryMode {
 	f.memCellMu.Unlock()
 
 	mode := fcMemNone
+	hasBackend := fileContainsBytes(binPath, []byte("memory-backend"))
+	hasCell := fileContainsBytes(binPath, []byte("memory-cell"))
+	pidfsFn := f.supportsPidfs
+	if pidfsFn == nil {
+		pidfsFn = defaultHostSupportsPidfs
+	}
 	switch {
-	case fileContainsBytes(binPath, []byte("memory-backend")):
+	case hasBackend && pidfsFn():
 		mode = fcMemBackend
-	case fileContainsBytes(binPath, []byte("memory-cell")):
+	case hasCell:
+		if hasBackend {
+			slog.Warn("host kernel lacks pidfs (< 6.9); using legacy memory-cell instead of ServeMemory Mappings backend — upgrade host kernel to 6.9+ (e.g. linux-generic-hwe-24.04) for Mappings backend and >64 GiB guest RAM")
+		}
 		mode = fcMemCell
 	}
 	f.memCellMu.Lock()

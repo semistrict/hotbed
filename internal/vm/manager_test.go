@@ -1596,6 +1596,7 @@ func TestFirecrackerMappingsMemoryBackendLifecycleAndFullRAM(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	mgr.vmm.(*firecrackerVMM).supportsPidfs = func() bool { return true }
 
 	cladefsRunDir := shortSockDir(t)
 	cladefsVMSock := filepath.Join(cladefsRunDir, "vm.sock")
@@ -1681,6 +1682,7 @@ func TestFirecrackerMappingsMemoryBackendLifecycleAndFullRAM(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	mgrFail.vmm.(*firecrackerVMM).supportsPidfs = func() bool { return true }
 	if _, err := mgrFail.Start(ctx, LaunchSpec{ID: "ws-fail", CellHostPath: "0/31", CladefsVMSock: cladefsVMSock}); err == nil {
 		t.Fatal("expected launch failure")
 	}
@@ -1691,5 +1693,55 @@ func TestFirecrackerMappingsMemoryBackendLifecycleAndFullRAM(t *testing.T) {
 	}
 	if !slices.Equal(store.deletedIDs, []string{"0/901", "0/902"}) {
 		t.Fatalf("deletedIDs after launch failure = %v, want [0/901 0/902]", store.deletedIDs)
+	}
+
+	// On Linux kernels < 6.9 (no pidfs), cladefsd ServeMemory refuses VMs with
+	// DAX windows; Firecracker must fall back to legacy memory-cell (64 GiB cap)
+	// and never call ServeMemoryCell.
+	storeOldKernel := &fakeMemoryCellStore{busyLeft: map[string]int{}}
+	flOldKernel := newFakeLauncher()
+	var oldKernelJSON []byte
+	flOldKernel.onStart = func(s ProcessSpec) error {
+		for i := range s.Args {
+			if s.Args[i] == "--config-file" && i+1 < len(s.Args) {
+				oldKernelJSON, _ = os.ReadFile(s.Args[i+1])
+			}
+		}
+		return nil
+	}
+	mgrOldKernel, err := NewManager(Config{
+		FirecrackerBin: fcBin,
+		RunDir:         shortSockDir(t),
+		DisableNetwork: true,
+		DefaultMemMiB:  hostMemMiB,
+	}, WithLauncher(flOldKernel), WithMemoryCells(storeOldKernel), WithDialerFactory(func(string) guestd.DialFunc {
+		return guestd.UnixMapDialer(map[uint32]string{guestd.ControlPort: ctrlSock})
+	}), fakeToolsDiskOpt(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgrOldKernel.vmm.(*firecrackerVMM).supportsPidfs = func() bool { return false }
+	instOldKernel, err := mgrOldKernel.Start(ctx, LaunchSpec{ID: "ws-68", CellHostPath: "0/32", CladefsVMSock: cladefsVMSock})
+	if err != nil {
+		t.Fatalf("Start without pidfs: %v", err)
+	}
+	if len(storeOldKernel.served) != 0 {
+		t.Fatalf("ServeMemoryCell called %d times without pidfs, want 0", len(storeOldKernel.served))
+	}
+	if instOldKernel.MemMiB != MaxFirecrackerMemoryCellMiB {
+		t.Fatalf("instOldKernel.MemMiB = %d, want %d (64 GiB memory-cell cap)", instOldKernel.MemMiB, MaxFirecrackerMemoryCellMiB)
+	}
+	var parsedOld FirecrackerConfig
+	if err := json.Unmarshal(oldKernelJSON, &parsedOld); err != nil {
+		t.Fatalf("unmarshal old-kernel vm.json: %v", err)
+	}
+	if parsedOld.MemoryBackend != nil {
+		t.Fatalf("vm.json should omit memory-backend without pidfs: %+v", parsedOld.MemoryBackend)
+	}
+	if parsedOld.MemoryCell == nil || parsedOld.MemoryCell.PathOnHost != "0/901" || !parsedOld.MemoryCell.Ephemeral {
+		t.Fatalf("vm.json memory-cell without pidfs = %+v, want path=0/901 ephemeral=true", parsedOld.MemoryCell)
+	}
+	if err := mgrOldKernel.Stop(ctx, "ws-68", false); err != nil {
+		t.Fatalf("Stop old-kernel VM: %v", err)
 	}
 }
