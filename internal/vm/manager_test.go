@@ -198,7 +198,7 @@ func TestBuildFirecrackerConfig(t *testing.T) {
 	if !strings.Contains(fc.BootSource.BootArgs, "psi=1") {
 		t.Fatalf("boot_args missing psi=1: %q", fc.BootSource.BootArgs)
 	}
-	for _, wantArg := range []string{"i8042.noaux", "i8042.nokbd", "8250.nr_uarts=1", "tsc=reliable", "no_timer_check"} {
+	for _, wantArg := range []string{"loglevel=5", "i8042.noaux", "i8042.nokbd", "8250.nr_uarts=1", "tsc=reliable", "no_timer_check"} {
 		if !strings.Contains(fc.BootSource.BootArgs, wantArg) {
 			t.Fatalf("boot_args missing fast-boot param %q: %q", wantArg, fc.BootSource.BootArgs)
 		}

@@ -510,6 +510,7 @@ func firecrackerConfig(cfg Config, spec LaunchSpec, cid uint32, vsockUDS string,
 	// sets spec.ToolsDiskPath before building this.
 	bootParts := []string{
 		"console=ttyS0",
+		"loglevel=5",
 		"reboot=k",
 		"panic=1",
 		"psi=1",

@@ -44,7 +44,7 @@ func TestLiveToolsDiskBootsAsVirtioBlkRoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fc := mgr.BuildFirecrackerConfig(vm.LaunchSpec{ID: "tools-boot", ToolsDiskPath: tools}, 3, filepath.Join(dir, "vsock.sock"), vm.NetAlloc{})
+	fc := mgr.BuildFirecrackerConfig(vm.LaunchSpec{ID: "tools-boot", ToolsDiskPath: tools, ExtraBootArgs: "loglevel=7"}, 3, filepath.Join(dir, "vsock.sock"), vm.NetAlloc{})
 	fc.Cladefs = fc.Cladefs[:0] // no cladefsd: guestd stops at mounting the workspace, past what is checked
 	cfg, err := json.Marshal(fc)
 	if err != nil {
