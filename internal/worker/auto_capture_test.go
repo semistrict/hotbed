@@ -1092,7 +1092,13 @@ func TestEngineExplicitCaptureAndAutoPromoteEphemeralWorkspace(t *testing.T) {
 	eng.retireVMs(ctx)
 	eventuallyTrue(t, "ephemeral workspace auto-promoted as warm base", func() bool {
 		held, fresh := vmb.heldBases().get("browsish")
-		return fresh && held != nil && held.AutoCaptured && held.Ref.Cell == origCell
+		if !fresh || held == nil || !held.AutoCaptured || held.Ref.Cell != origCell {
+			return false
+		}
+		eng.mu.Lock()
+		defer eng.mu.Unlock()
+		w := eng.workspaces[ws.Id]
+		return w != nil && !w.capturing && w.ws().CladefsCell.GetCell() != origCell
 	})
 
 	// 4. Explicit CaptureWorkspaceBase RPC promotes the swapped ephemeral child
