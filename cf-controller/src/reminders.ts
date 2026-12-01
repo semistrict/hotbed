@@ -36,6 +36,10 @@ export function issueReminder(): string {
 	return `Hotbed itself failing you (a bug, a missing capability, a misleading error)? Search its board first: \`hotbed board read -p ${p} --text WORD\`. Hit one already there: +1 it (\`hotbed board react ID thumbs_up\`) and reply what you saw if it adds anything (\`hotbed board reply ID "..."\`). Else \`hotbed issue report TITLE -m DETAILS\` (a task on the ${p} board).`;
 }
 
+export function compilerCacheReminder(): string {
+	return 'Compiler caches: `ccache` (`$CCACHE_DIR=/work/.hotbed/ccache`, `/usr/lib/ccache` on `PATH`) and `sccache` (`$SCCACHE_DIR=/work/.hotbed/sccache`, wired via Cargo config) are preconfigured and shared across nodes via CladeFS base capture. For custom/bundled toolchains (e.g. GN `cc_wrapper="ccache"`, CMake `-DCMAKE_*_COMPILER_LAUNCHER=ccache`), keep the default `$CCACHE_DIR`/`$SCCACHE_DIR`; disable per-command with `CCACHE_DISABLE=1` or `RUSTC_WRAPPER=""`, and run `hotbed workspace capture` to publish a warmed workspace immediately.';
+}
+
 export function sessionStartReminder(p?: Project | null): string {
-	return `${setupStepsReminder(p)}\n${memorySavingReminder()}\n${issueReminder()}`;
+	return `${setupStepsReminder(p)}\n${compilerCacheReminder()}\n${memorySavingReminder()}\n${issueReminder()}`;
 }

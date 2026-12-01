@@ -521,6 +521,11 @@ func TestSetupStepsReminder(t *testing.T) {
 		t.Errorf("session start (plain) contains literal \\n: %q", stdout)
 	}
 	checkReminder(t, "session start auto-project (plain)", stdout, "brandnew")
+	for _, want := range []string{"Compiler caches:", "CCACHE_DIR=/work/.hotbed/ccache", "SCCACHE_DIR=/work/.hotbed/sccache", "hotbed workspace capture"} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("session start (plain) missing compiler cache reminder %q in %q", want, stdout)
+		}
+	}
 
 	sess := &pb.Session{}
 	c.ok(sess, "session", "start", "warm-owl", "-p", "suite", "--replace")
