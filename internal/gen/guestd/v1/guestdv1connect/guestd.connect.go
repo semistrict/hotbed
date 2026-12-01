@@ -69,6 +69,9 @@ const (
 	GuestServicePutFileProcedure = "/guestd.v1.GuestService/PutFile"
 	// GuestServiceDeleteFileProcedure is the procedure name of the GuestService's DeleteFile RPC.
 	GuestServiceDeleteFileProcedure = "/guestd.v1.GuestService/DeleteFile"
+	// GuestServiceReconfigureNetworkProcedure is the procedure name of the GuestService's
+	// ReconfigureNetwork RPC.
+	GuestServiceReconfigureNetworkProcedure = "/guestd.v1.GuestService/ReconfigureNetwork"
 	// GuestServiceShutdownProcedure is the procedure name of the GuestService's Shutdown RPC.
 	GuestServiceShutdownProcedure = "/guestd.v1.GuestService/Shutdown"
 )
@@ -227,6 +230,14 @@ var (
 			Procedure:  GuestServiceDeleteFileProcedure,
 		}
 	})
+	guestServiceReconfigureNetworkSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType:       connect.StreamTypeUnary,
+			Schema:           v1.File_guestd_v1_guestd_proto.Services().ByName("GuestService").Methods().ByName("ReconfigureNetwork"),
+			Procedure:        GuestServiceReconfigureNetworkProcedure,
+			IdempotencyLevel: connect.IdempotencyIdempotent,
+		}
+	})
 	guestServiceShutdownSpec = sync.OnceValue(func() connect.Spec {
 		return connect.Spec{
 			StreamType:       connect.StreamTypeUnary,
@@ -282,6 +293,9 @@ type GuestServiceClient interface {
 	PutFile(context.Context, *v1.PutFileRequest) (*v1.PutFileResponse, error)
 	// DeleteFile removes a file or directory inside the guest.
 	DeleteFile(context.Context, *v1.DeleteFileRequest) (*v1.DeleteFileResponse, error)
+	// ReconfigureNetwork updates eth0's IPv4 address and default route inside the
+	// guest after a live migration onto a host where the VM's previous IP collided.
+	ReconfigureNetwork(context.Context, *v1.ReconfigureNetworkRequest) (*v1.ReconfigureNetworkResponse, error)
 	// Shutdown flushes filesystems and optionally stops commands and powers off the VM.
 	Shutdown(context.Context, *v1.ShutdownRequest) (*v1.ShutdownResponse, error)
 }
@@ -449,6 +463,9 @@ type GuestServiceHandler interface {
 	PutFile(context.Context, *v1.PutFileRequest) (*v1.PutFileResponse, error)
 	// DeleteFile removes a file or directory inside the guest.
 	DeleteFile(context.Context, *v1.DeleteFileRequest) (*v1.DeleteFileResponse, error)
+	// ReconfigureNetwork updates eth0's IPv4 address and default route inside the
+	// guest after a live migration onto a host where the VM's previous IP collided.
+	ReconfigureNetwork(context.Context, *v1.ReconfigureNetworkRequest) (*v1.ReconfigureNetworkResponse, error)
 	// Shutdown flushes filesystems and optionally stops commands and powers off the VM.
 	Shutdown(context.Context, *v1.ShutdownRequest) (*v1.ShutdownResponse, error)
 }
@@ -477,6 +494,7 @@ func RegisterGuestServiceHandler(server *connect.Server, svc GuestServiceHandler
 		connect.Method{Spec: guestServiceDownloadFilesSpec(), Handler: adapter.downloadFiles},
 		connect.Method{Spec: guestServicePutFileSpec(), Handler: adapter.putFile},
 		connect.Method{Spec: guestServiceDeleteFileSpec(), Handler: adapter.deleteFile},
+		connect.Method{Spec: guestServiceReconfigureNetworkSpec(), Handler: adapter.reconfigureNetwork},
 		connect.Method{Spec: guestServiceShutdownSpec(), Handler: adapter.shutdown},
 	)
 }
@@ -639,6 +657,10 @@ func (UnimplementedGuestServiceHandler) PutFile(context.Context, *v1.PutFileRequ
 
 func (UnimplementedGuestServiceHandler) DeleteFile(context.Context, *v1.DeleteFileRequest) (*v1.DeleteFileResponse, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "guestd.v1.GuestService.DeleteFile is not implemented")
+}
+
+func (UnimplementedGuestServiceHandler) ReconfigureNetwork(context.Context, *v1.ReconfigureNetworkRequest) (*v1.ReconfigureNetworkResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "guestd.v1.GuestService.ReconfigureNetwork is not implemented")
 }
 
 func (UnimplementedGuestServiceHandler) Shutdown(context.Context, *v1.ShutdownRequest) (*v1.ShutdownResponse, error) {
@@ -804,6 +826,14 @@ func (c *guestServiceClient) PutFile(ctx context.Context, req *v1.PutFileRequest
 func (c *guestServiceClient) DeleteFile(ctx context.Context, req *v1.DeleteFileRequest) (*v1.DeleteFileResponse, error) {
 	var res v1.DeleteFileResponse
 	if err := c.client.CallUnary(ctx, guestServiceDeleteFileSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *guestServiceClient) ReconfigureNetwork(ctx context.Context, req *v1.ReconfigureNetworkRequest) (*v1.ReconfigureNetworkResponse, error) {
+	var res v1.ReconfigureNetworkResponse
+	if err := c.client.CallUnary(ctx, guestServiceReconfigureNetworkSpec(), req, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil
@@ -1033,6 +1063,18 @@ func (h guestServiceHandler) deleteFile(ctx context.Context, _ connect.Spec, str
 		return err
 	}
 	res, err := h.svc.DeleteFile(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h guestServiceHandler) reconfigureNetwork(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.ReconfigureNetworkRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.ReconfigureNetwork(ctx, &req)
 	if err != nil {
 		return err
 	}

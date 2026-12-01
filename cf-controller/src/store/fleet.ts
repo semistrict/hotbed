@@ -90,6 +90,15 @@ export class FleetStore {
 		});
 	}
 
+	setDraining(id: string, draining: boolean, reason: string): void {
+		this.sql.exec(
+			"UPDATE nodes SET draining = ?, drain_reason = ? WHERE id = ?",
+			draining ? 1 : 0,
+			draining ? reason : "",
+			id,
+		);
+	}
+
 	has(id: string): boolean {
 		return this.sql.exec("SELECT 1 FROM nodes WHERE id = ?", id).toArray().length > 0;
 	}
@@ -105,7 +114,7 @@ export class FleetStore {
 	list(): NodeRow[] {
 		const rows = this.sql
 			.exec(
-				"SELECT id, hostname, login, joined_at, last_seen, heartbeat FROM nodes WHERE retired_at IS NULL ORDER BY hostname, id",
+				"SELECT id, hostname, login, joined_at, last_seen, heartbeat, draining, drain_reason FROM nodes WHERE retired_at IS NULL ORDER BY hostname, id",
 			)
 			.toArray();
 		return rows.map((r) => this.toNodeRow(r));
@@ -114,7 +123,7 @@ export class FleetStore {
 	get(id: string): NodeRow {
 		const rows = this.sql
 			.exec(
-				"SELECT id, hostname, login, joined_at, last_seen, heartbeat FROM nodes WHERE id = ?",
+				"SELECT id, hostname, login, joined_at, last_seen, heartbeat, draining, drain_reason FROM nodes WHERE id = ?",
 				id,
 			)
 			.toArray();
@@ -131,6 +140,8 @@ export class FleetStore {
 			login: str(r.login),
 			joinedAt: big(r.joined_at),
 			lastSeen: optBig(r.last_seen),
+			draining: num(r.draining) !== 0,
+			drainReason: str(r.drain_reason),
 		});
 		let hb: HeartbeatRequest | undefined;
 		if (typeof r.heartbeat === "string" && r.heartbeat) {

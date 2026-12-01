@@ -8,6 +8,7 @@ export const LIVE_CLOUD_STATES = [
 	CloudNodeState.CREATING,
 	CloudNodeState.BOOTING,
 	CloudNodeState.READY,
+	CloudNodeState.DRAINING,
 	CloudNodeState.DESTROYING,
 	CloudNodeState.FAILED,
 ] as const;

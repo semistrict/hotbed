@@ -213,10 +213,18 @@ func (m *NetManager) ensureFirewalldForward(ctx context.Context) error {
 // AllocTAP allocates a free IPv4 address, creates a TAP device attached to the
 // bridge, and returns its configuration.
 func (m *NetManager) AllocTAP(ctx context.Context, vmID string) (NetAlloc, error) {
+	return m.AllocTAPWithPreferredIP(ctx, vmID, "", "")
+}
+
+// AllocTAPWithPreferredIP allocates a TAP device for vmID, preferring
+// preferredIP (if it belongs to m.bridgePref and is currently free) and
+// preferredMAC (if non-empty) so a live-migrated VM keeps its existing guest
+// network identity whenever possible.
+func (m *NetManager) AllocTAPWithPreferredIP(ctx context.Context, vmID, preferredIP, preferredMAC string) (NetAlloc, error) {
 	if err := m.EnsureBridge(ctx); err != nil {
 		return NetAlloc{}, err
 	}
-	ip, err := m.allocIP(vmID)
+	ip, err := m.allocIPPreferred(vmID, preferredIP)
 	if err != nil {
 		return NetAlloc{}, err
 	}
@@ -242,12 +250,16 @@ func (m *NetManager) AllocTAP(ctx context.Context, vmID string) (NetAlloc, error
 		m.releaseIP(ip)
 		return NetAlloc{}, fmt.Errorf("bring up tap %s: %w", tap, err)
 	}
+	mac := preferredMAC
+	if mac == "" {
+		mac = macFor(vmID)
+	}
 	return NetAlloc{
 		TAPName:   tap,
 		GuestIP:   ip.String(),
 		GatewayIP: m.bridgePref.Addr().String(),
 		Netmask:   prefixMaskV4(m.bridgePref.Bits()),
-		GuestMAC:  macFor(vmID),
+		GuestMAC:  mac,
 	}, nil
 }
 
@@ -312,6 +324,29 @@ func (m *NetManager) SweepOrphanTAPs(ctx context.Context, liveVMIDs map[string]b
 	}
 	m.mu.Unlock()
 	return swept
+}
+
+func (m *NetManager) allocIPPreferred(vmID, preferredIP string) (netip.Addr, error) {
+	if preferredIP != "" {
+		if addr, err := netip.ParseAddr(preferredIP); err == nil && addr.Is4() && m.bridgePref.Contains(addr) {
+			base := m.bridgePref.Masked().Addr().As4()
+			hostBits := 32 - m.bridgePref.Bits()
+			baseNum := uint32(base[0])<<24 | uint32(base[1])<<16 | uint32(base[2])<<8 | uint32(base[3])
+			a4 := addr.As4()
+			addrNum := uint32(a4[0])<<24 | uint32(a4[1])<<16 | uint32(a4[2])<<8 | uint32(a4[3])
+			bcastNum := baseNum + (uint32(1)<<hostBits - 1)
+			if addrNum > baseNum && addrNum < bcastNum {
+				m.mu.Lock()
+				if owner, used := m.usedIPs[addr]; !used || owner == vmID {
+					m.usedIPs[addr] = vmID
+					m.mu.Unlock()
+					return addr, nil
+				}
+				m.mu.Unlock()
+			}
+		}
+	}
+	return m.allocIP(vmID)
 }
 
 func (m *NetManager) allocIP(vmID string) (netip.Addr, error) {

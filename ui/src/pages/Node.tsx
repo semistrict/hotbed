@@ -17,7 +17,7 @@ import { NodeObjectStoreSection } from "../components/ObjectStorePanel";
 import { Card, Empty, StatTile } from "../components/Panel";
 import { ArchBadge, BuildingBadge, OnlineBadge } from "../components/StateBadges";
 import { isReadOnlyViewer, useAuthMe } from "../lib/auth";
-import { useNodeColors, useSnapshot } from "../lib/data";
+import { useDrainNode, useNodeColors, useSnapshot, useUncordonNode } from "../lib/data";
 import { ago, bytes, compact, duration, percent } from "../lib/format";
 import { isLive } from "../lib/live";
 import { failureRate, savings } from "../lib/stats";
@@ -31,6 +31,8 @@ export function NodePage() {
   const { data: auth } = useAuthMe();
   const colors = useNodeColors(s?.nodes);
   const [deleteOpen, setDeleteOpen] = useState(false);
+  const drain = useDrainNode();
+  const uncordon = useUncordonNode();
   if (!s) return null;
   const n = s.nodes.find((x) => x.hostname === hostname);
   if (!n) return <NotFound />;
@@ -74,6 +76,14 @@ export function NodePage() {
             <AdmissionBadge a={admission} now={now} />
             <ArchBadge arch={res?.arch ?? ""} />
             <OnlineBadge online={n.online} />
+            {n.draining && (
+              <span
+                title={n.drainReason || "Cordoned / draining: no new work is placed here"}
+                className="rounded-full border border-warning-ink/40 bg-warning-ink/10 px-2.5 py-0.5 font-mono text-[10.5px] text-warning-ink"
+              >
+                draining
+              </span>
+            )}
             <Link
               to="/settings"
               search={{ scope: n.hostname }}
@@ -81,6 +91,33 @@ export function NodePage() {
             >
               configure →
             </Link>
+            {!isViewer &&
+              (n.draining ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  disabled={uncordon.isPending}
+                  onClick={() => uncordon.mutate(n.hostname)}
+                  aria-label={`Uncordon ${n.hostname}`}
+                  className="h-auto rounded-full border-border bg-card/70 px-2.5 py-0.5 font-mono text-[10.5px] text-muted-foreground hover:border-primary/50 hover:text-primary"
+                >
+                  {uncordon.isPending ? "Uncordoning…" : "Uncordon"}
+                </Button>
+              ) : (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  disabled={!n.online || drain.isPending}
+                  onClick={() => drain.mutate({ node: n.hostname, reason: "drained from cockpit" })}
+                  aria-label={`Drain ${n.hostname}`}
+                  title={`Cordon ${n.hostname} and live-migrate all active workspaces off it`}
+                  className="h-auto rounded-full border-border bg-card/70 px-2.5 py-0.5 font-mono text-[10.5px] text-muted-foreground hover:border-warning-ink/60 hover:text-warning-ink"
+                >
+                  {drain.isPending ? "Draining…" : "Drain"}
+                </Button>
+              ))}
             {!isViewer && (
               <span
                 className="inline-flex"

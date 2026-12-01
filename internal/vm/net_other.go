@@ -42,6 +42,10 @@ func (m *NetManager) AllocTAP(context.Context, string) (NetAlloc, error) {
 	return NetAlloc{}, errors.New("vm networking requires Linux")
 }
 
+func (m *NetManager) AllocTAPWithPreferredIP(context.Context, string, string, string) (NetAlloc, error) {
+	return NetAlloc{}, errors.New("vm networking requires Linux")
+}
+
 func (m *NetManager) ReleaseTAP(context.Context, NetAlloc) {}
 
 func (m *NetManager) ReleaseTAPByVMID(context.Context, string) {}

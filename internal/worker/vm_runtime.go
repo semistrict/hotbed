@@ -61,7 +61,7 @@ func (e *Engine) isVMQuiescent(wsID string) bool {
 func vmWorkspaceSettled(w *workspace) bool {
 	ws := w.ws()
 	preparingDisk := ws.State == preparing && w.rec.SetupCommand == ""
-	return !w.releasing && !w.forking && !w.capturing && !w.snapshotting && !preparingDisk && ws.State != failedWS && ws.State != released && !isSyncInProgress(ws.Reason)
+	return !w.releasing && !w.forking && !w.capturing && !w.snapshotting && !w.migrating && !preparingDisk && ws.State != failedWS && ws.State != released && !isSyncInProgress(ws.Reason)
 }
 
 // shellOpenLocked reports whether an interactive shell is open in wsID.
@@ -118,6 +118,9 @@ func (e *Engine) hasRunningServerInVMLocked(wsID string, except *command) bool {
 // prepare the workspace, sync a checkout or open a shell) is fresh, and c may
 // start in it. Call with e.mu held.
 func (e *Engine) vmBlockerLocked(c *command, w *workspace) string {
+	if w.migrating {
+		return "waiting for its workspace: migrating to another node"
+	}
 	if w.capturing {
 		return "waiting for its workspace: capturing project base"
 	}

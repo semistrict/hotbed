@@ -55,6 +55,19 @@ export class CommandStore {
 		this.sql.exec("DELETE FROM commands WHERE id = ?", id);
 	}
 
+	/** Current owning node_id of command id, or null if absent. */
+	ownerOf(id: string): string | null {
+		const r = this.sql.first("SELECT node_id FROM commands WHERE id = ?", id);
+		return r ? str(r.node_id) : null;
+	}
+
+	/** Reassigns command routing rows after their workspace migrates to newNodeId. */
+	reassignNode(ids: string[], newNodeId: string): void {
+		for (const c of idChunks(ids)) {
+			this.sql.exec(`UPDATE commands SET node_id = ? WHERE id IN (${c.ph})`, newNodeId, ...c.ids);
+		}
+	}
+
 	lookup(id: string): CommandRoute {
 		const cmd = this.sql.first("SELECT session_id, node_id FROM commands WHERE id = ?", id);
 		if (cmd) {

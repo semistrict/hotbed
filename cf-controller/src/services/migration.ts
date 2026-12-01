@@ -1,0 +1,379 @@
+import { create } from "@bufbuild/protobuf";
+import {
+	AbortWorkspaceMigrationRequestSchema,
+	AbortWorkspaceMigrationResponseSchema,
+	DaemonLogLevel,
+	DrainNodeResponseSchema,
+	FinalizeWorkspaceMigrationRequestSchema,
+	FinalizeWorkspaceMigrationResponseSchema,
+	FreezeWorkspaceMigrationRequestSchema,
+	FreezeWorkspaceMigrationResponseSchema,
+	ImportWorkspaceMigrationRequestSchema,
+	ImportWorkspaceMigrationResponseSchema,
+	MigratedWorkspaceSchema,
+	PrepareWorkspaceMigrationRequestSchema,
+	PrepareWorkspaceMigrationResponseSchema,
+	WorkspaceState,
+	type DrainNodeResponse,
+	type MigratedWorkspace,
+} from "../gen/hotbed/v1/hotbed_pb.ts";
+import { WORKER_RPC_TIMEOUT_MS, type ControllerContext } from "../context.ts";
+import { ErrorCode, fromUnknownError, hotbedError } from "../errors.ts";
+import { chooseMigrationTarget, type NodeRow } from "../placement.ts";
+
+const MIGRATION_PREPARE_TIMEOUT_MS = 5 * 60_000;
+const MIGRATION_FREEZE_TIMEOUT_MS = 2 * 60_000;
+const MIGRATION_IMPORT_TIMEOUT_MS = 2 * 60_000;
+
+export interface MigrateWorkspaceOptions {
+	targetNode?: string;
+	signal?: AbortSignal;
+}
+
+export interface DrainNodeOptions {
+	to?: string;
+	reason?: string;
+	noCordon?: boolean;
+	signal?: AbortSignal;
+}
+
+/**
+ * Orchestrates live (or cold) migration of a single workspace from its current
+ * worker to a compatible target worker:
+ *   1. PrepareWorkspaceMigration on source (pre-copy / promote cells while VM runs)
+ *   2. Choose target node with exact VM/memory/disk requirements
+ *   3. Hold proxy/pipe cutover gate -> FreezeWorkspaceMigration on source
+ *   4. ImportWorkspaceMigration on target with strictly higher fencing token
+ *   5. Atomic SQLite ownership cutover (workspaces, commands, node_state)
+ *   6. Release cutover gate & best-effort FinalizeWorkspaceMigration on source
+ *
+ * If any step before step 5 fails, AbortWorkspaceMigration resumes/reopens the
+ * workspace cleanly on source so no running job or sandbox is lost.
+ */
+export async function migrateWorkspace(
+	ctrl: ControllerContext,
+	workspaceIdRaw: string,
+	opts: MigrateWorkspaceOptions = {},
+): Promise<MigratedWorkspace> {
+	const workspaceId = workspaceIdRaw.trim();
+	if (!workspaceId) {
+		throw hotbedError(ErrorCode.InvalidArgs, "workspace ID is required");
+	}
+	if (ctrl.activeMigrations.has(workspaceId)) {
+		throw hotbedError(ErrorCode.Conflict, `workspace ${workspaceId} is already being migrated`);
+	}
+
+	ctrl.activeMigrations.add(workspaceId);
+	const startedAt = Date.now();
+	try {
+		const wsRow = ctrl.store.workspaces.get(workspaceId);
+		if (wsRow.released) {
+			throw hotbedError(ErrorCode.Conflict, `workspace ${workspaceId} has already been released`);
+		}
+		const sourceId = wsRow.node;
+		const views = ctrl.views();
+		const sourceView = views.find((v) => v.node.id === sourceId);
+		if (!sourceView) {
+			throw hotbedError(
+				ErrorCode.NotFound,
+				`source node ${sourceId} for workspace ${workspaceId} no longer exists`,
+			);
+		}
+		const sourceHost = sourceView.node.hostname || sourceId;
+		if (!sourceView.online || !sourceView.hb || !ctrl.tunnel.isConnected(sourceId)) {
+			throw hotbedError(
+				ErrorCode.WorkerUnreachable,
+				`${sourceHost} is offline; cannot migrate workspace ${workspaceId}`,
+				{ retryable: true },
+			);
+		}
+		const sourceCaps = sourceView.hb.resources?.capabilities ?? [];
+		if (!sourceCaps.includes("live-migrate")) {
+			throw hotbedError(
+				ErrorCode.PlatformNotSupported,
+				`${sourceHost}'s worker does not support workspace migration yet (upgrade worker)`,
+				{
+					suggestion:
+						"wait for the worker to auto-upgrade to the controller's build (hotbed nodes)",
+				},
+			);
+		}
+		const wsProto = sourceView.workspaces.find((w) => w.id === workspaceId);
+		if (wsProto?.state === WorkspaceState.PREPARING) {
+			throw hotbedError(
+				ErrorCode.Conflict,
+				`workspace ${workspaceId} is still preparing on ${sourceHost}`,
+				{ retryable: true, suggestion: "retry once workspace preparation finishes" },
+			);
+		}
+
+		// Fast-fail before promoting cells if a pinned target is invalid or no other node exists.
+		const targetArg = (opts.targetNode ?? "").trim();
+		if (targetArg) {
+			const pinned = views.find((v) => v.node.hostname === targetArg || v.node.id === targetArg);
+			if (!pinned) {
+				throw hotbedError(ErrorCode.NotFound, `no node is called ${targetArg}`).withSuggestion(
+					"hotbed nodes lists the available nodes",
+				);
+			}
+			if (pinned.node.id === sourceId) {
+				throw hotbedError(
+					ErrorCode.InvalidArgs,
+					`workspace ${workspaceId} is already on ${sourceHost}`,
+				);
+			}
+		} else if (!views.some((v) => v.node.id !== sourceId)) {
+			throw hotbedError(
+				ErrorCode.Conflict,
+				"no other node in the cluster can receive migrated workspaces",
+			).withSuggestion("bring another compatible node online before migrating or draining");
+		}
+
+		const sourceToken = ctrl.store.cladefs.nextFencingToken();
+		const prep = await ctrl.tunnel.callUnary(
+			sourceId,
+			sourceHost,
+			"/hotbed.v1.WorkspaceService/PrepareWorkspaceMigration",
+			PrepareWorkspaceMigrationRequestSchema,
+			create(PrepareWorkspaceMigrationRequestSchema, {
+				workspaceId,
+				fencingToken: sourceToken,
+			}),
+			PrepareWorkspaceMigrationResponseSchema,
+			MIGRATION_PREPARE_TIMEOUT_MS,
+			opts.signal,
+		);
+
+		const abortSource = async (reFence: boolean) => {
+			const abortToken = reFence ? ctrl.store.cladefs.nextFencingToken() : 0n;
+			try {
+				await ctrl.tunnel.callUnary(
+					sourceId,
+					sourceHost,
+					"/hotbed.v1.WorkspaceService/AbortWorkspaceMigration",
+					AbortWorkspaceMigrationRequestSchema,
+					create(AbortWorkspaceMigrationRequestSchema, {
+						workspaceId,
+						fencingToken: abortToken,
+					}),
+					AbortWorkspaceMigrationResponseSchema,
+					WORKER_RPC_TIMEOUT_MS,
+				);
+			} catch (abortErr) {
+				ctrl.store.daemonLogs.log(
+					DaemonLogLevel.WARN,
+					"abort workspace migration on source failed",
+					{
+						workspace: workspaceId,
+						source: sourceHost,
+						err: fromUnknownError(abortErr).message,
+					},
+					ctrl.now(),
+				);
+			}
+		};
+
+		let targetView;
+		try {
+			targetView = chooseMigrationTarget(ctrl.views(), {
+				sourceNodeId: sourceId,
+				runtime: wsProto?.runtime || "vm",
+				arch: sourceView.hb.resources?.arch ?? "",
+				os: sourceView.hb.resources?.os ?? "",
+				cpuVendor: prep.cpuVendor || sourceView.hb.resources?.cpuVendor || "",
+				live: prep.hasLiveVm,
+				residentBytes: prep.residentMemoryBytes,
+				diskBytes: prep.diskBytes,
+				targetNode: targetArg,
+			});
+		} catch (err) {
+			await abortSource(false);
+			throw err;
+		}
+
+		const targetId = targetView.node.id;
+		const targetHost = targetView.node.hostname || targetId;
+		const endCutover = ctrl.beginMigrationCutover(workspaceId);
+		let frozen = false;
+		let pauseMillis = 0n;
+		let imported;
+		try {
+			const freezeStart = Date.now();
+			const freezeRes = await ctrl.tunnel.callUnary(
+				sourceId,
+				sourceHost,
+				"/hotbed.v1.WorkspaceService/FreezeWorkspaceMigration",
+				FreezeWorkspaceMigrationRequestSchema,
+				create(FreezeWorkspaceMigrationRequestSchema, {
+					workspaceId,
+					fencingToken: sourceToken,
+				}),
+				FreezeWorkspaceMigrationResponseSchema,
+				MIGRATION_FREEZE_TIMEOUT_MS,
+				opts.signal,
+			);
+			frozen = true;
+			if (!freezeRes.payload) {
+				throw hotbedError(
+					ErrorCode.Internal,
+					`${sourceHost} returned an empty migration payload for ${workspaceId}`,
+				);
+			}
+			const targetToken = ctrl.store.cladefs.nextFencingToken();
+			imported = await ctrl.tunnel.callUnary(
+				targetId,
+				targetHost,
+				"/hotbed.v1.WorkspaceService/ImportWorkspaceMigration",
+				ImportWorkspaceMigrationRequestSchema,
+				create(ImportWorkspaceMigrationRequestSchema, {
+					payload: freezeRes.payload,
+					fencingToken: targetToken,
+				}),
+				ImportWorkspaceMigrationResponseSchema,
+				MIGRATION_IMPORT_TIMEOUT_MS,
+				opts.signal,
+			);
+			if (prep.hasLiveVm) {
+				pauseMillis = BigInt(Math.max(0, Date.now() - freezeStart));
+			}
+
+			// Atomic ownership cutover in controller SQLite.
+			ctrl.store.nodeState.migrateWorkspaceState(
+				workspaceId,
+				sourceId,
+				targetId,
+				imported.workspace,
+				imported.commands,
+				ctrl.now(),
+			);
+			if (wsRow.session) {
+				ctrl.store.sessions.touch(wsRow.session, ctrl.now());
+			}
+		} catch (err) {
+			await abortSource(frozen);
+			throw err;
+		} finally {
+			endCutover();
+		}
+
+		// Ownership has moved to target; clean up source best-effort.
+		try {
+			await ctrl.tunnel.callUnary(
+				sourceId,
+				sourceHost,
+				"/hotbed.v1.WorkspaceService/FinalizeWorkspaceMigration",
+				FinalizeWorkspaceMigrationRequestSchema,
+				create(FinalizeWorkspaceMigrationRequestSchema, { workspaceId }),
+				FinalizeWorkspaceMigrationResponseSchema,
+				WORKER_RPC_TIMEOUT_MS,
+			);
+		} catch (finErr) {
+			ctrl.store.daemonLogs.log(
+				DaemonLogLevel.WARN,
+				"finalize workspace migration on source failed",
+				{
+					workspace: workspaceId,
+					source: sourceHost,
+					target: targetHost,
+					err: fromUnknownError(finErr).message,
+				},
+				ctrl.now(),
+			);
+		}
+
+		const nowMs = ctrl.now();
+		const durationMillis = BigInt(Math.max(0, Date.now() - startedAt));
+		const mode = prep.hasLiveVm ? "live-migrated" : "migrated";
+		const cmdsCount = imported.commands.length;
+		const text = `workspace ${workspaceId} ${mode} ${sourceHost} -> ${targetHost}${cmdsCount > 0 ? ` (${cmdsCount} command${cmdsCount === 1 ? "" : "s"})` : ""}`;
+		const ev = {
+			at: nowMs,
+			kind: "migrate",
+			text,
+			refType: "workspace",
+			refId: workspaceId,
+		};
+		await Promise.allSettled([
+			ctrl.workers.appendEvents(sourceId, sourceHost, [ev]),
+			ctrl.workers.appendEvents(targetId, targetHost, [ev]),
+		]);
+
+		ctrl.nodeChanges.wake(sourceHost);
+		ctrl.nodeChanges.wake(targetHost);
+		ctrl.capacityChanges.wake("*");
+
+		return create(MigratedWorkspaceSchema, {
+			workspaceId,
+			sessionId: wsRow.session,
+			sourceNode: sourceHost,
+			targetNode: targetHost,
+			live: prep.hasLiveVm,
+			pauseMillis,
+			durationMillis,
+			commandsMoved: cmdsCount,
+		});
+	} finally {
+		ctrl.activeMigrations.delete(workspaceId);
+	}
+}
+
+/**
+ * Cordons nodeRow so no new work is placed on it, then migrates every live
+ * workspace off it. Leaves the node cordoned unless opts.noCordon is true and
+ * all migrations succeeded.
+ */
+export async function drainNode(
+	ctrl: ControllerContext,
+	nodeRow: NodeRow,
+	opts: DrainNodeOptions = {},
+): Promise<DrainNodeResponse> {
+	const nodeId = nodeRow.node.id;
+	const host = nodeRow.node.hostname || nodeId;
+	const reason = (opts.reason ?? "").trim() || "draining";
+
+	ctrl.store.fleet.setDraining(nodeId, true, reason);
+	ctrl.nodeChanges.wake(host);
+	ctrl.capacityChanges.wake("*");
+
+	const liveWorkspaces = ctrl.store.workspaces.liveOnNode(nodeId);
+	const results: MigratedWorkspace[] = [];
+	let migratedCount = 0;
+	let failedCount = 0;
+
+	for (const ws of liveWorkspaces) {
+		try {
+			const moved = await migrateWorkspace(ctrl, ws.id, {
+				targetNode: opts.to,
+				signal: opts.signal,
+			});
+			migratedCount++;
+			results.push(moved);
+		} catch (err) {
+			failedCount++;
+			results.push(
+				create(MigratedWorkspaceSchema, {
+					workspaceId: ws.id,
+					sessionId: ws.session,
+					sourceNode: host,
+					error: fromUnknownError(err).message,
+				}),
+			);
+		}
+	}
+
+	let draining = true;
+	if (opts.noCordon && failedCount === 0) {
+		ctrl.store.fleet.setDraining(nodeId, false, "");
+		draining = false;
+		ctrl.nodeChanges.wake(host);
+		ctrl.capacityChanges.wake("*");
+	}
+
+	return create(DrainNodeResponseSchema, {
+		node: host,
+		draining,
+		migratedCount,
+		failedCount,
+		workspaces: results,
+	});
+}

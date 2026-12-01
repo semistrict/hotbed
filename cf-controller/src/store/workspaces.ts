@@ -129,6 +129,27 @@ export class WorkspaceStore {
 		return workspaceRow(r);
 	}
 
+	/** Current owning node_id of workspace id, or null if absent. */
+	ownerOf(id: string): string | null {
+		const r = this.sql.first("SELECT node_id FROM workspaces WHERE id = ?", id);
+		return r ? str(r.node_id) : null;
+	}
+
+	/** Updates workspace id's owning node after live/cold migration. */
+	reassignNode(id: string, newNodeId: string): void {
+		this.sql.exec("UPDATE workspaces SET node_id = ? WHERE id = ?", newNodeId, id);
+	}
+
+	/** All unreleased workspaces currently owned by nodeId. */
+	liveOnNode(nodeId: string): WorkspaceRow[] {
+		return this.sql
+			.rows(
+				`SELECT ${WORKSPACE_COLUMNS} FROM workspaces WHERE node_id = ? AND released_at IS NULL ORDER BY created_at, id`,
+				nodeId,
+			)
+			.map(workspaceRow);
+	}
+
 	/** The session's unreleased workspaces, oldest first. */
 	ofSession(sessionId: string): WorkspaceRow[] {
 		return this.sql

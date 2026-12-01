@@ -45,13 +45,18 @@ const STATE_CLASS: Record<CloudNodeState, string> = {
   [CloudNodeState.CREATING]: "text-primary",
   [CloudNodeState.BOOTING]: "text-primary",
   [CloudNodeState.READY]: "text-good-ink",
+  [CloudNodeState.DRAINING]: "text-warning-ink",
   [CloudNodeState.DESTROYING]: "text-warning-ink",
   [CloudNodeState.DESTROYED]: "text-faint",
   [CloudNodeState.FAILED]: "text-critical",
 };
 
 export function CloudStateTag({ state }: { state: CloudNodeState }) {
-  const busy = state === CloudNodeState.CREATING || state === CloudNodeState.BOOTING || state === CloudNodeState.DESTROYING;
+  const busy =
+    state === CloudNodeState.CREATING ||
+    state === CloudNodeState.BOOTING ||
+    state === CloudNodeState.DRAINING ||
+    state === CloudNodeState.DESTROYING;
   return (
     <span className={`inline-flex items-center gap-1.5 font-mono text-[10.5px] whitespace-nowrap ${STATE_CLASS[state]}`}>
       <span className={`inline-block size-1.5 shrink-0 rounded-full bg-current ${busy ? "ember-pulse" : ""}`} aria-hidden />
@@ -126,7 +131,7 @@ function CloudNodeRow({ n, now, onDestroy }: { n: CloudNode; now: number; onDest
       <div className="min-w-0 space-y-0.5">
         <div className="flex flex-wrap items-center gap-2.5">
           <Cloud className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
-          {n.state === CloudNodeState.READY && n.nodeId ? (
+          {(n.state === CloudNodeState.READY || n.state === CloudNodeState.DRAINING) && n.nodeId ? (
             <Link to="/nodes/$hostname" params={{ hostname: n.hostname }} className="font-mono text-[12.5px] font-medium text-foreground hover:text-primary">
               {n.hostname}
             </Link>
@@ -320,9 +325,13 @@ export function CreateCloudNodeDialog({ open, onOpenChange }: { open: boolean; o
 
 export function DestroyCloudNodeDialog({ node, onOpenChange }: { node: CloudNode | null; onOpenChange: (open: boolean) => void }) {
   const destroy = useDestroyCloudNode();
+  const [force, setForce] = useState(false);
   function close(next: boolean) {
     if (!next && destroy.isPending) return;
-    if (!next) destroy.reset();
+    if (!next) {
+      destroy.reset();
+      setForce(false);
+    }
     onOpenChange(next);
   }
   return (
@@ -333,10 +342,21 @@ export function DestroyCloudNodeDialog({ node, onOpenChange }: { node: CloudNode
             <AlertDialogHeader>
               <AlertDialogTitle>Destroy {node.hostname}?</AlertDialogTitle>
               <AlertDialogDescription>
-                Deletes its server on Vultr, which stops what it costs ({usd(node.hourlyUsd, 3)}/h, {usd(node.costUsd)} so far), and retires the node. Commands
-                running on it are lost; its bases stay in the bucket.
+                Live-migrates active workspaces, running jobs, and sandboxes off {node.hostname} to another compatible node first, then deletes its server on
+                Vultr ({usd(node.hourlyUsd, 3)}/h, {usd(node.costUsd)} so far) and retires the node. If migration fails, the server is kept running unless you
+                force deletion.
               </AlertDialogDescription>
             </AlertDialogHeader>
+            <label className="flex cursor-pointer items-center gap-2 font-mono text-[11.5px] text-muted-foreground">
+              <input
+                type="checkbox"
+                checked={force}
+                disabled={destroy.isPending}
+                onChange={(e) => setForce(e.target.checked)}
+                className="size-3.5 accent-destructive"
+              />
+              <span>Force destroy immediately without migrating running workspaces</span>
+            </label>
             <ErrorLine error={destroy.error} />
             <AlertDialogFooter>
               <AlertDialogCancel disabled={destroy.isPending}>Cancel</AlertDialogCancel>
@@ -344,10 +364,20 @@ export function DestroyCloudNodeDialog({ node, onOpenChange }: { node: CloudNode
                 type="button"
                 variant="destructive"
                 disabled={destroy.isPending}
-                onClick={() => destroy.mutate(node.hostname, { onSuccess: () => onOpenChange(false) })}
+                onClick={() =>
+                  destroy.mutate(
+                    { hostname: node.hostname, force },
+                    {
+                      onSuccess: () => {
+                        setForce(false);
+                        onOpenChange(false);
+                      },
+                    },
+                  )
+                }
                 className="bg-destructive text-destructive-foreground hover:bg-destructive/90 dark:bg-destructive dark:hover:bg-destructive/90"
               >
-                {destroy.isPending ? "Destroying…" : "Destroy"}
+                {destroy.isPending ? (force ? "Destroying…" : "Migrating & destroying…") : force ? "Force destroy" : "Migrate & destroy"}
               </AlertDialogAction>
             </AlertDialogFooter>
           </>

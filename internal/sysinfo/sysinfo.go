@@ -49,7 +49,28 @@ func Resources(sliceDir string) (*pb.Resources, error) {
 		SwapBytes:   mem.SwapTotal,
 		Kernel:      string(bytes.TrimRight(u.Release[:], "\x00")),
 		Machine:     Machine(),
+		CpuVendor:   CPUVendor(),
 	}, nil
+}
+
+// CPUVendor returns the host's CPU vendor identifier ("AuthenticAMD",
+// "GenuineIntel", "Apple", etc.) from /proc/cpuinfo or device-tree.
+func CPUVendor() string {
+	if b, err := os.ReadFile(path("/proc/cpuinfo")); err == nil {
+		for _, line := range strings.Split(string(b), "\n") {
+			if k, v, ok := strings.Cut(line, ":"); ok && strings.TrimSpace(k) == "vendor_id" {
+				if vendor := strings.TrimSpace(v); vendor != "" {
+					return vendor
+				}
+			}
+		}
+	}
+	if b, err := os.ReadFile(path("/proc/device-tree/model")); err == nil {
+		if m := strings.TrimSpace(strings.TrimRight(string(b), "\x00")); strings.HasPrefix(m, "Apple") {
+			return "Apple"
+		}
+	}
+	return ""
 }
 
 // Machine names the hardware as a person would: the device tree's model on

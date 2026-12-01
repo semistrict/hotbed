@@ -216,6 +216,9 @@ func (e *Engine) waitOutput(ctx context.Context, id, path string, until *regexp.
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
 	for {
+		if e.isCommandMigrating(id) {
+			return "", &api.Error{Code: api.CodeWorkerUnreachable, Message: "command is migrating to another node", Retryable: true}
+		}
 		// Whether it goes on is read before its output, so output written
 		// just before it ended is read too.
 		going, changed := e.Going(id)

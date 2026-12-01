@@ -540,6 +540,19 @@ func (c *Client) DeleteFile(ctx context.Context, req *guestdv1.DeleteFileRequest
 	return resp, nil
 }
 
+// ReconfigureNetwork updates eth0's IPv4 address and default route inside the
+// guest after a live migration when the VM's previous IP collided on the target.
+func (c *Client) ReconfigureNetwork(ctx context.Context, ip, netmask, gateway string) error {
+	_, err := retryUnary(ctx, func() (*guestdv1.ReconfigureNetworkResponse, error) {
+		return c.rpc.ReconfigureNetwork(ctx, &guestdv1.ReconfigureNetworkRequest{
+			Ip:      ip,
+			Netmask: netmask,
+			Gateway: gateway,
+		})
+	})
+	return err
+}
+
 // Shutdown asks the guest agent to flush filesystems and optionally stop
 // commands / power off the VM.
 func (c *Client) Shutdown(ctx context.Context, req *guestdv1.ShutdownRequest) error {

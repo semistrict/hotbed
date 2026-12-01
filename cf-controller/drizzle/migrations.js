@@ -30,6 +30,7 @@ import m0027 from "./0027_careless_yellowjacket.sql";
 import m0028 from "./0028_cheerful_liz_osborn.sql";
 import m0029 from "./0029_true_thaddeus_ross.sql";
 import m0030 from "./0030_shallow_scarecrow.sql";
+import m0031 from "./0031_solid_grim_reaper.sql";
 
 export default {
 	journal,
@@ -65,5 +66,6 @@ export default {
 		m0028,
 		m0029,
 		m0030,
+		m0031,
 	},
 };

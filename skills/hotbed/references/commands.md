@@ -207,7 +207,7 @@ GetCommandSample is one activity sample someone took of a command, in full.
 
 ## `node`
 
-Inspect or retire individual cluster worker nodes (show, retire).
+Inspect, drain, uncordon, or retire individual cluster worker nodes (show, drain, uncordon, retire).
 
 ### `hotbed node show NODE`
 
@@ -225,6 +225,29 @@ A node with how it decides whether to start new work (its admission: whether it 
 Retire a node that is gone for good (its machine or VM deleted): it no longer shows in hotbed nodes or the cockpit and takes no runs, while its history (commands, events, placements) stays. Its sessions' runs go elsewhere. Refused while it is online. A worker joining again with the same node ID is a node again.
 
 *MCP tool: `node_retire`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `NODE` |  | Its host name or ID. |
+
+### `hotbed node drain NODE`
+
+Cordon a node so no new work lands on it, and live-migrate every workspace, running job, and sandbox off it to compatible nodes in the cluster.
+
+*MCP tool: `node_drain` · waits (no short deadline)*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `NODE` |  | Its host name or ID. |
+| `--to` |  | Optional destination node hostname or ID to migrate all workspaces onto. When empty, the controller chooses the best compatible target per workspace. |
+| `--reason` |  | Why the node is being drained (recorded in node drain_reason and events). |
+| `--no-cordon` |  | Do not leave the node cordoned after draining finishes. |
+
+### `hotbed node uncordon NODE`
+
+Clear a node's draining/cordoned state so placement sends new work to it again.
+
+*MCP tool: `node_uncordon`*
 
 | Argument / Flag | Env | Help |
 | --- | --- | --- |
@@ -1264,13 +1287,14 @@ Cloud nodes: those that exist (being made, up, or being deleted), and with all, 
 
 ### `hotbed cloud destroy HOSTNAME`
 
-Delete a cloud node's server, which stops what it costs, and retire the node. Its running commands are lost.
+Live-migrate any active workspaces, running jobs, and sandboxes off a cloud node first (unless --force is passed), then delete its server to stop billing and retire the node.
 
-*MCP tool: `cloud_destroy` · uses `-s/--session`*
+*MCP tool: `cloud_destroy` · uses `-s/--session` · waits (no short deadline)*
 
 | Argument / Flag | Env | Help |
 | --- | --- | --- |
 | `HOSTNAME` |  | Its host name. |
+| `--force` |  | Skip live-migrating workspaces/sandboxes off the node and destroy the server immediately. |
 
 ### `hotbed cloud set-secret NAME`
 

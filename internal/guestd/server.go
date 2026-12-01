@@ -58,8 +58,9 @@ type ServerConfig struct {
 	// AllowPowerOff permits Shutdown(PowerOff=true) to reboot/power off the VM.
 	// Must only be enabled by the in-VM hotbed-guestd daemon (never in-process
 	// host tests running as root, which would otherwise reboot the host).
-	AllowPowerOff bool
-	PowerOff      func() error // optional override for powerOffGuest (tests)
+	AllowPowerOff  bool
+	PowerOff       func() error // optional override for powerOffGuest (tests)
+	ReconfigureNet func(ctx context.Context, cidr, gateway string) error // optional override for eth0 IP reconfiguration (tests)
 
 	// Optional tuning for WatchFileCache (zero values use production defaults).
 	FileCacheThreshold     int64
@@ -93,6 +94,7 @@ type Server struct {
 	dropCaches     func() error
 	compactMem     func() error
 	cleanFileBytes func() int64
+	reconfigureNet func(ctx context.Context, cidr, gateway string) error
 	nowFn          func() time.Time
 	passwdPath     string
 	workDirOwner   func() (int, int, bool)
@@ -187,6 +189,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		profiler:               cfg.Profiler,
 		allowPowerOff:          cfg.AllowPowerOff,
 		powerOff:               powerOffFn,
+		reconfigureNet:         cfg.ReconfigureNet,
 		fileCacheThreshold:     cfg.FileCacheThreshold,
 		fileCacheCheckInterval: cfg.FileCacheCheckInterval,
 		fileCacheMinCooldown:   cfg.FileCacheMinCooldown,
@@ -976,6 +979,62 @@ func (s *Server) StreamLogs(ctx context.Context, req *guestdv1.StreamLogsRequest
 			return connect.NewError(connect.CodeInternal, "read log: "+rerr.Error())
 		}
 	}
+}
+
+func (s *Server) ReconfigureNetwork(ctx context.Context, req *guestdv1.ReconfigureNetworkRequest) (*guestdv1.ReconfigureNetworkResponse, error) {
+	ip := net.ParseIP(strings.TrimSpace(req.GetIp())).To4()
+	if ip == nil {
+		return nil, api.Errorf(api.CodeInvalidArgs, "invalid guest IPv4 %q", req.GetIp())
+	}
+	maskIP := net.ParseIP(strings.TrimSpace(req.GetNetmask())).To4()
+	if maskIP == nil {
+		return nil, api.Errorf(api.CodeInvalidArgs, "invalid guest netmask %q", req.GetNetmask())
+	}
+	ones, bits := net.IPMask(maskIP).Size()
+	if bits != 32 || ones == 0 {
+		return nil, api.Errorf(api.CodeInvalidArgs, "non-contiguous guest netmask %q", req.GetNetmask())
+	}
+	gw := net.ParseIP(strings.TrimSpace(req.GetGateway())).To4()
+	if gw == nil {
+		return nil, api.Errorf(api.CodeInvalidArgs, "invalid guest gateway %q", req.GetGateway())
+	}
+	cidr := fmt.Sprintf("%s/%d", ip.String(), ones)
+	fn := s.reconfigureNet
+	if fn == nil {
+		fn = applyEth0Network
+	}
+	if err := fn(ctx, cidr, gw.String()); err != nil {
+		return nil, connect.NewError(connect.CodeInternal, "reconfigure eth0: "+err.Error())
+	}
+	return &guestdv1.ReconfigureNetworkResponse{}, nil
+}
+
+func applyEth0Network(ctx context.Context, cidr, gateway string) error {
+	ipBin, err := exec.LookPath("ip")
+	if err != nil {
+		for _, p := range []string{"/sbin/ip", "/usr/sbin/ip", "/bin/ip", "/usr/bin/ip"} {
+			if _, serr := os.Stat(p); serr == nil {
+				ipBin = p
+				err = nil
+				break
+			}
+		}
+		if err != nil {
+			return fmt.Errorf("ip binary not found: %w", err)
+		}
+	}
+	steps := [][]string{
+		{"addr", "flush", "dev", "eth0", "scope", "global"},
+		{"addr", "add", cidr, "dev", "eth0"},
+		{"link", "set", "eth0", "up"},
+		{"route", "replace", "default", "via", gateway, "dev", "eth0"},
+	}
+	for _, args := range steps {
+		if out, err := exec.CommandContext(ctx, ipBin, args...).CombinedOutput(); err != nil {
+			return fmt.Errorf("ip %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+		}
+	}
+	return nil
 }
 
 func (s *Server) Shutdown(_ context.Context, req *guestdv1.ShutdownRequest) (*guestdv1.ShutdownResponse, error) {

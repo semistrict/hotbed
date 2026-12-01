@@ -132,6 +132,14 @@ export function NodeCard({ n, s, color, now, delay, onDelete }: { n: Node; s: Sn
           </div>
           <div className="ml-auto flex shrink-0 flex-col items-end gap-1 text-right">
             <OnlineBadge online={n.online} />
+            {n.draining && (
+              <span
+                title={n.drainReason || "Cordoned / draining: no new work is placed here"}
+                className="rounded-full border border-warning-ink/40 bg-warning-ink/10 px-2 py-0.5 font-mono text-[10px] text-warning-ink"
+              >
+                draining
+              </span>
+            )}
             {n.online && <AdmissionBadge a={admission} now={now} />}
             <div className="mt-1 font-mono text-[10px] text-faint">
               {n.online ? `${res?.cpus ?? 0} cpu · ${bytes(memBytes)}` : `seen ${ago(n.lastSeen ?? n.joinedAt, now)}`}

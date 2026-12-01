@@ -98,6 +98,12 @@ service GuestService {
   // DeleteFile removes a file or directory inside the guest.
   rpc DeleteFile(DeleteFileRequest) returns (DeleteFileResponse);
 
+  // ReconfigureNetwork updates eth0's IPv4 address and default route inside the
+  // guest after a live migration onto a host where the VM's previous IP collided.
+  rpc ReconfigureNetwork(ReconfigureNetworkRequest) returns (ReconfigureNetworkResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+
   // Shutdown flushes filesystems and optionally stops commands and powers off the VM.
   rpc Shutdown(ShutdownRequest) returns (ShutdownResponse) {
     option idempotency_level = IDEMPOTENT;
@@ -308,6 +314,14 @@ message DeleteFileResponse {
   string path = 1;
   bool deleted = 2;
 }
+
+message ReconfigureNetworkRequest {
+  string ip = 1;
+  string netmask = 2;
+  string gateway = 3;
+}
+
+message ReconfigureNetworkResponse {}
 
 message ShutdownRequest {
   bool sync_fs = 1;

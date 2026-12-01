@@ -315,6 +315,11 @@ export function candidateUnfit(
 	if (!c.view.online || !c.view.hb) {
 		return `${c.host} is offline`;
 	}
+	if (c.view.node.draining) {
+		return c.view.node.drainReason
+			? `${c.host} is draining (${c.view.node.drainReason})`
+			: `${c.host} is draining`;
+	}
 	if (hosts.length > 0 && !hosts.includes(c.host)) {
 		return `${c.host} keeps no bases of the project`;
 	}
@@ -753,4 +758,154 @@ export function buildPlacementDecision(
 		d.candidates.push(pc);
 	}
 	return d;
+}
+
+export interface MigrationTargetOptions {
+	sourceNodeId: string;
+	runtime: string;
+	arch: string;
+	os?: string;
+	cpuVendor?: string;
+	live: boolean;
+	residentBytes?: bigint;
+	diskBytes?: bigint;
+	targetNode?: string;
+}
+
+export function migrationTargetUnfit(nv: NodeView, opts: MigrationTargetOptions): string {
+	const host = nv.node.hostname || nv.node.id;
+	if (nv.node.id === opts.sourceNodeId) {
+		return `${host} is the source node`;
+	}
+	if (!nv.online || !nv.hb) {
+		return `${host} is offline`;
+	}
+	if (nv.tunnelConnected === false) {
+		return `${host}'s controller tunnel is disconnected`;
+	}
+	if (nv.node.draining) {
+		return nv.node.drainReason
+			? `${host} is draining (${nv.node.drainReason})`
+			: `${host} is draining`;
+	}
+	const mismatch = nv.hb.cladefsStore?.mismatch ?? "";
+	if (mismatch) {
+		return `${host} is not on the cluster's cladefs bucket: ${mismatch}`;
+	}
+	const res = nv.hb.resources;
+	const caps = res?.capabilities ?? [];
+	if (!caps.includes("live-migrate")) {
+		return `${host} does not support workspace migration yet (worker upgrade pending)`;
+	}
+	const wantRuntime = opts.runtime || "vm";
+	const runtimes: string[] = (res?.runtimes ?? []).filter((r) => r === "vm" || r === "cladefs");
+	if (!runtimes.includes(wantRuntime)) {
+		return `${host} offers ${runtimes.join("/") || "no"} runtime, not ${wantRuntime}`;
+	}
+	const nodeArch = res?.arch ?? "";
+	if (opts.arch && nodeArch !== opts.arch) {
+		return `${host} is ${nodeArch || "unknown"}, not ${opts.arch}`;
+	}
+	if (opts.os) {
+		const nodeOS = res?.os ?? "";
+		if (nodeOS && nodeOS !== opts.os) {
+			return `${host} runs ${nodeOS}, not ${opts.os}`;
+		}
+	}
+	if (opts.live && opts.cpuVendor) {
+		const targetVendor = res?.cpuVendor ?? "";
+		if (targetVendor && targetVendor !== opts.cpuVendor) {
+			return `${host} has CPU vendor ${targetVendor}, not ${opts.cpuVendor}`;
+		}
+	}
+	const ram = res?.memoryBytes ?? 0n;
+	const resident = opts.residentBytes ?? 0n;
+	if (opts.live && resident > 0n && ram > 0n && ram < resident) {
+		return `${host} has ${ram} bytes of RAM, less than the ${resident} bytes resident in the VM`;
+	}
+	const diskNeed = opts.diskBytes ?? 0n;
+	if (diskNeed > 0n && nv.hb.diskRoomBytes !== undefined && nv.hb.diskRoomBytes < diskNeed) {
+		return `${host} has ${nv.hb.diskRoomBytes} bytes of disk room, less than the ${diskNeed} bytes needed`;
+	}
+	return "";
+}
+
+function migrationTargetScore(nv: NodeView, opts: MigrationTargetOptions): number {
+	const res = nv.hb?.resources;
+	const cpus = Math.max(res?.cpus ?? 1, 1);
+	const cpuBusy = nv.hb?.usage?.cpuBusy ?? 0;
+	const running = nv.commands.filter((c) => c.state === CommandState.RUNNING).length;
+	let score = cpuBusy + running / cpus;
+	if (nv.hb?.admission?.holding) score += HOLDING_COST;
+	const ram = res?.memoryBytes ?? 0n;
+	const used = nv.hb?.usage?.memoryUsedBytes ?? 0n;
+	const reserved = nv.hb?.reservedMemoryBytes ?? 0n;
+	const free = ram - (used > reserved ? used : reserved);
+	if ((opts.residentBytes ?? 0n) > 0n && free < (opts.residentBytes ?? 0n)) {
+		score += FULL_COST;
+	}
+	return score;
+}
+
+export function chooseMigrationTarget(views: NodeView[], opts: MigrationTargetOptions): NodeView {
+	const wantTarget = (opts.targetNode ?? "").trim();
+	if (wantTarget) {
+		const match = views.find((v) => v.node.hostname === wantTarget || v.node.id === wantTarget);
+		if (!match) {
+			throw hotbedError(ErrorCode.NotFound, `no node is called ${wantTarget}`).withSuggestion(
+				"hotbed nodes lists the available nodes",
+			);
+		}
+		if (match.node.id === opts.sourceNodeId) {
+			throw hotbedError(
+				ErrorCode.InvalidArgs,
+				`workspace is already on ${match.node.hostname}`,
+			).withSuggestion(
+				"pass a different target node with --to, or omit --to to let the controller pick",
+			);
+		}
+		const unfit = migrationTargetUnfit(match, opts);
+		if (unfit) {
+			throw hotbedError(
+				ErrorCode.Conflict,
+				`cannot migrate to ${match.node.hostname}: ${unfit}`,
+			).withSuggestion(
+				"pick another compatible node with --to, or bring one online (hotbed nodes)",
+			);
+		}
+		return match;
+	}
+
+	const others = views.filter((v) => v.node.id !== opts.sourceNodeId);
+	if (others.length === 0) {
+		throw hotbedError(
+			ErrorCode.Conflict,
+			"no other node in the cluster can receive migrated workspaces",
+		).withSuggestion("bring another compatible node online before migrating or draining");
+	}
+	const fit: NodeView[] = [];
+	const reasons: string[] = [];
+	for (const nv of others) {
+		const unfit = migrationTargetUnfit(nv, opts);
+		if (!unfit) {
+			fit.push(nv);
+		} else {
+			reasons.push(unfit);
+		}
+	}
+	if (fit.length === 0) {
+		throw hotbedError(
+			ErrorCode.Conflict,
+			`no compatible node can receive this workspace: ${reasons.join("; ")}`,
+		).withSuggestion(
+			"ensure another compatible, non-draining node is online and upgraded (hotbed nodes)",
+		);
+	}
+	fit.sort((a, b) => {
+		const sa = migrationTargetScore(a, opts);
+		const sb = migrationTargetScore(b, opts);
+		if (sa !== sb) return sa < sb ? -1 : 1;
+		return a.node.hostname.localeCompare(b.node.hostname);
+	});
+	return fit[0];
 }

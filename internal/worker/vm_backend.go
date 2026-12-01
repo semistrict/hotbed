@@ -255,6 +255,43 @@ func (s vmMemoryCellStore) DeleteMemoryCell(ctx context.Context, cellID string) 
 	return st.DeleteCell(ctx, tenant, cell)
 }
 
+func (s vmMemoryCellStore) PromoteMemoryCell(ctx context.Context, cellID string, token uint64) error {
+	st := s.b.currentStore()
+	if st == nil {
+		return errors.New("cladefs store unavailable")
+	}
+	tenant, cell, ok := cladefs.ParseCellID(cellID)
+	if !ok || cell == 0 {
+		return fmt.Errorf("invalid memory cell ID %q", cellID)
+	}
+	_, err := st.PromoteEphemeralCell(ctx, tenant, cell, token)
+	return err
+}
+
+func (s vmMemoryCellStore) SyncMemoryCell(ctx context.Context, cellID string) error {
+	st := s.b.currentStore()
+	if st == nil {
+		return errors.New("cladefs store unavailable")
+	}
+	tenant, cell, ok := cladefs.ParseCellID(cellID)
+	if !ok || cell == 0 {
+		return fmt.Errorf("invalid memory cell ID %q", cellID)
+	}
+	return st.SyncCell(ctx, tenant, cell)
+}
+
+func (s vmMemoryCellStore) ForkMemoryVersion(ctx context.Context, tenant, cell, version uint64) (string, error) {
+	st := s.b.currentStore()
+	if st == nil {
+		return "", errors.New("cladefs store unavailable")
+	}
+	ref, err := st.ForkVersion(ctx, cladefs.CellRef{Tenant: tenant, Cell: cell, Version: version}, true)
+	if err != nil {
+		return "", err
+	}
+	return ref.CellID(), nil
+}
+
 // machinedVMConfig is cfg as it holds on machined, whatever the cluster's
 // config says for Firecracker nodes: machined answers its guests' DNS on
 // their gateway. Its machines have no DAX window until a fault in one stops
@@ -398,6 +435,139 @@ func (b *VMBackend) Close() error {
 // OnMachined reports whether machined runs the VMs, and the cladefs daemon
 // it embeds holds their cells.
 func (b *VMBackend) OnMachined() bool { return b.machined != nil }
+
+// SupportsLiveMigration reports whether this VMBackend's VMM supports live
+// cross-node VM migration (Firecracker Mappings backend on Linux).
+func (b *VMBackend) SupportsLiveMigration() bool {
+	return b != nil && b.mgr != nil && b.mgr.SupportsLiveMigration()
+}
+
+// CPUTemplate returns the static Firecracker CPU template configured for new VMs.
+func (b *VMBackend) CPUTemplate() string {
+	if b == nil || b.mgr == nil {
+		return ""
+	}
+	return b.mgr.CPUTemplate()
+}
+
+// Manager returns the underlying VM manager.
+func (b *VMBackend) Manager() *vm.Manager { return b.mgr }
+
+// WorkspaceCell returns the recorded cladefs disk cell for wsID and whether it
+// is already bucket-backed (true) vs host-local ephemeral (false).
+func (b *VMBackend) WorkspaceCell(wsID string) (ref cladefs.CellRef, isBucket, ok bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	ref, ok = b.wsCells[wsID]
+	isBucket = b.wsCapture[wsID]
+	return ref, isBucket, ok
+}
+
+// DiskCapacityBytes returns the configured default Fxfs disk cell capacity.
+func (b *VMBackend) DiskCapacityBytes() uint64 {
+	if capBytes := b.configSnapshot().DiskBytes; capBytes > 0 {
+		return capBytes
+	}
+	return cladefs.DefaultCapacityBytes
+}
+
+// PromoteWorkspaceDiskCell promotes wsID's ephemeral disk cell to bucket-backed
+// (no-op if already bucket-backed) and syncs all commits to the shared bucket.
+func (b *VMBackend) PromoteWorkspaceDiskCell(ctx context.Context, wsID string, token uint64) (cladefs.CellRef, error) {
+	ref, isBucket, ok := b.WorkspaceCell(wsID)
+	if !ok || ref.Cell == 0 {
+		return cladefs.CellRef{}, fmt.Errorf("workspace %s: no cladefs cell recorded", wsID)
+	}
+	if !isBucket {
+		if _, err := b.promoteAfterStop(ctx, ref.Tenant, ref.Cell, token); err != nil {
+			return cladefs.CellRef{}, fmt.Errorf("promote ephemeral disk cell %d/%d: %w", ref.Tenant, ref.Cell, err)
+		}
+		b.mu.Lock()
+		if b.wsCapture == nil {
+			b.wsCapture = map[string]bool{}
+		}
+		b.wsCapture[wsID] = true
+		b.mu.Unlock()
+	}
+	if err := b.currentStore().SyncCell(ctx, ref.Tenant, ref.Cell); err != nil {
+		return cladefs.CellRef{}, fmt.Errorf("sync disk cell %d/%d: %w", ref.Tenant, ref.Cell, err)
+	}
+	return ref, nil
+}
+
+// AbortWorkspaceDiskPromotion cancels an in-progress PrepareEphemeralPromotion
+// on wsID's disk cell if it is still ephemeral, and optionally re-fences a
+// bucket-backed disk cell with token before reopening it on the source VM.
+func (b *VMBackend) AbortWorkspaceDiskPromotion(ctx context.Context, wsID string, reFenceToken uint64) error {
+	ref, isBucket, ok := b.WorkspaceCell(wsID)
+	if !ok || ref.Cell == 0 {
+		return nil
+	}
+	if isBucket {
+		if reFenceToken > 0 {
+			return b.currentStore().PlaceCell(ctx, ref.Tenant, ref.Cell, reFenceToken)
+		}
+		return nil
+	}
+	if b.takePreparedPromotion(ref.Tenant, ref.Cell) {
+		if err := b.currentStore().AbortEphemeralPromotion(ctx, ref.Tenant, ref.Cell); err != nil && !errors.Is(err, storage.ErrNotFound) {
+			return err
+		}
+	}
+	return nil
+}
+
+// DropWorkspaceCell drops only this host's local copy of wsID's bucket-backed
+// disk cell after a target node has taken ownership of it.
+func (b *VMBackend) DropWorkspaceCell(ctx context.Context, wsID string) error {
+	b.mu.Lock()
+	ref, ok := b.wsCells[wsID]
+	delete(b.wsCells, wsID)
+	delete(b.wsCapture, wsID)
+	b.mu.Unlock()
+	if !ok || ref.Cell == 0 {
+		return nil
+	}
+	return b.currentStore().DropCell(ctx, ref.Tenant, ref.Cell)
+}
+
+// ImportWorkspaceCell takes an existing bucket-backed disk cell on this target
+// host and fences it at token so the source host cannot write to it again.
+func (b *VMBackend) ImportWorkspaceCell(ctx context.Context, wsID string, tenant, cell, capBytes, token uint64) (cladefs.CellRef, error) {
+	if cell == 0 {
+		return cladefs.CellRef{}, fmt.Errorf("import workspace %s: disk cell ID is required", wsID)
+	}
+	st := b.currentStore()
+	if st == nil {
+		return cladefs.CellRef{}, errors.New("cladefs store unavailable")
+	}
+	var tokPtr *uint64
+	if token > 0 {
+		t := token
+		tokPtr = &t
+	}
+	ref, err := st.TakeCell(ctx, tenant, cell, capBytes, tokPtr, 0)
+	if err != nil {
+		return cladefs.CellRef{}, fmt.Errorf("take disk cell %d/%d: %w", tenant, cell, err)
+	}
+	if token > 0 {
+		if err := st.PlaceCell(ctx, ref.Tenant, ref.Cell, token); err != nil {
+			_ = st.DropCell(context.WithoutCancel(ctx), ref.Tenant, ref.Cell)
+			return cladefs.CellRef{}, fmt.Errorf("place disk cell %d/%d at token %d: %w", ref.Tenant, ref.Cell, token, err)
+		}
+	}
+	b.mu.Lock()
+	if b.wsCells == nil {
+		b.wsCells = map[string]cladefs.CellRef{}
+	}
+	if b.wsCapture == nil {
+		b.wsCapture = map[string]bool{}
+	}
+	b.wsCells[wsID] = ref
+	b.wsCapture[wsID] = true
+	b.mu.Unlock()
+	return ref, nil
+}
 
 // StoreBucket is the bucket machined's daemon keeps the cells in, as hotbed's
 // daemon configured it; "" under Firecracker, whose cladefsd's bucket the

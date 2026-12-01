@@ -1,0 +1,1003 @@
+import { env, runInDurableObject, SELF } from "cloudflare:test";
+import { create, fromBinary, toBinary } from "@bufbuild/protobuf";
+import { createClient, type Interceptor } from "@connectrpc/connect";
+import { createFetchClient } from "@connectrpc/connect/protocol";
+import { createTransport } from "@connectrpc/connect/protocol-connect";
+import { describe, expect, it } from "vite-plus/test";
+import type { BuildDistributor } from "../src/builds.ts";
+import type { ControllerDO, ControllerEnv } from "../src/controller-do.ts";
+import {
+	AbortWorkspaceMigrationRequestSchema,
+	AbortWorkspaceMigrationResponseSchema,
+	CheckpointSchema,
+	CloudNodeState,
+	CloudService,
+	ClusterService,
+	CommandSchema,
+	CommandState,
+	CreateWorkspaceRequestSchema,
+	EventSchema,
+	FinalizeWorkspaceMigrationRequestSchema,
+	FinalizeWorkspaceMigrationResponseSchema,
+	FreezeWorkspaceMigrationRequestSchema,
+	FreezeWorkspaceMigrationResponseSchema,
+	HeartbeatRequestSchema,
+	ImportWorkspaceMigrationRequestSchema,
+	ImportWorkspaceMigrationResponseSchema,
+	ManagedArtifactSchema,
+	MigrationPayloadSchema,
+	NodeSchema,
+	OutputQuerySchema,
+	PrepareWorkspaceMigrationRequestSchema,
+	PrepareWorkspaceMigrationResponseSchema,
+	PushEventsRequestSchema,
+	QueryOutputRequestSchema,
+	RelayCloudRequestRequestSchema,
+	RelayCloudRequestResponseSchema,
+	ResourcesSchema,
+	RunCommandRequestSchema,
+	SessionService,
+	WorkerConfigSchema,
+	WorkerSystemConfigSchema,
+	WorkspaceChangeSchema,
+	WorkspaceSchema,
+	WorkspaceService,
+	WorkspaceState,
+	CommandChangeSchema,
+} from "../src/gen/hotbed/v1/hotbed_pb.ts";
+import {
+	buildCandidates,
+	candidateUnfit,
+	chooseMigrationTarget,
+	migrationTargetUnfit,
+	type NodeView,
+} from "../src/placement.ts";
+import type { TunnelDownMessage, TunnelUpMessage } from "../src/tunnel.ts";
+
+const OWNER_TOKEN = "test-owner-secret";
+const JOIN_TOKEN = "test-join-secret";
+
+function encodeBase64(bytes: Uint8Array): string {
+	let bin = "";
+	const chunk = 0x8000;
+	for (let i = 0; i < bytes.length; i += chunk) {
+		bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+	}
+	return btoa(bin);
+}
+
+function decodeBase64(b64: string): Uint8Array {
+	if (!b64) return new Uint8Array(0);
+	const bin = atob(b64);
+	const out = new Uint8Array(bin.length);
+	for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+	return out;
+}
+
+function makeTransport(token: string, extraHeaders?: Record<string, string>) {
+	const authInterceptor: Interceptor = (next) => async (req) => {
+		req.header.set("Authorization", `Bearer ${token}`);
+		for (const [k, v] of Object.entries(extraHeaders ?? {})) {
+			req.header.set(k, v);
+		}
+		return next(req);
+	};
+	return createTransport({
+		httpClient: createFetchClient((input, init) => SELF.fetch(input, init)),
+		baseUrl: "https://controller.test",
+		useBinaryFormat: true,
+		interceptors: [authInterceptor],
+		sendCompression: null,
+		acceptCompression: [],
+		compressMinBytes: 0,
+		readMaxBytes: 0xffffffff,
+		writeMaxBytes: 0xffffffff,
+	});
+}
+
+function ownerClients() {
+	const transport = makeTransport(OWNER_TOKEN, { "X-Hotbed-Host": "macbook" });
+	return {
+		cluster: createClient(ClusterService, transport),
+		sessions: createClient(SessionService, transport),
+		workspaces: createClient(WorkspaceService, transport),
+		cloud: createClient(CloudService, transport),
+	};
+}
+
+async function joinAndConnectWorker(
+	hostname: string,
+	opts: {
+		arch?: string;
+		os?: string;
+		cpuVendor?: string;
+		runtimes?: string[];
+		capabilities?: string[];
+		onFrame: (msg: TunnelDownMessage, send: (up: TunnelUpMessage) => void) => void;
+	},
+) {
+	const nodeId = `node-${hostname}`;
+	const joinClient = createClient(
+		ClusterService,
+		makeTransport(JOIN_TOKEN, { "X-Hotbed-Node-Id": nodeId, "X-Hotbed-Host": hostname }),
+	);
+	const joined = await joinClient.join({});
+	const workerToken = joined.workerToken;
+	const workerCluster = createClient(ClusterService, makeTransport(workerToken));
+	const hb = () =>
+		workerCluster.heartbeat(
+			create(HeartbeatRequestSchema, {
+				clusterId: joined.clusterId,
+				resources: create(ResourcesSchema, {
+					arch: opts.arch ?? "amd64",
+					os: opts.os ?? "linux",
+					cpuVendor: opts.cpuVendor ?? "AuthenticAMD",
+					cpus: 8,
+					memoryBytes: 32n * 1024n * 1024n * 1024n,
+					runtimes: opts.runtimes ?? ["vm"],
+					capabilities: opts.capabilities ?? ["snapshots", "http-proxy", "live-migrate"],
+				}),
+			}),
+		);
+	await hb();
+
+	const res = await SELF.fetch("https://controller.test/ws/worker", {
+		headers: {
+			Upgrade: "websocket",
+			Authorization: `Bearer ${workerToken}`,
+			"X-Hotbed-Node-Id": nodeId,
+			"X-Hotbed-Host": hostname,
+		},
+	});
+	expect(res.status).toBe(101);
+	const ws = res.webSocket!;
+	ws.accept();
+	const send = (up: TunnelUpMessage) => ws.send(JSON.stringify(up));
+	ws.addEventListener("message", (ev) => {
+		if (typeof ev.data !== "string" || ev.data === "ping" || ev.data === "pong") return;
+		const msg = JSON.parse(ev.data) as TunnelDownMessage;
+		opts.onFrame(msg, send);
+	});
+	return {
+		nodeId,
+		clusterId: joined.clusterId,
+		token: workerToken,
+		ws,
+		workerCluster,
+		heartbeat: hb,
+	};
+}
+
+describe("migration placement rules", () => {
+	function makeView(
+		id: string,
+		hostname: string,
+		over?: Partial<{
+			online: boolean;
+			draining: boolean;
+			drainReason: string;
+			arch: string;
+			os: string;
+			cpuVendor: string;
+			runtimes: string[];
+			capabilities: string[];
+			memoryBytes: bigint;
+		}>,
+	): NodeView {
+		const res = create(ResourcesSchema, {
+			arch: over?.arch ?? "amd64",
+			os: over?.os ?? "linux",
+			cpuVendor: over?.cpuVendor ?? "AuthenticAMD",
+			cpus: 8,
+			memoryBytes: over?.memoryBytes ?? 32n * 1024n * 1024n * 1024n,
+			runtimes: over?.runtimes ?? ["vm"],
+			capabilities: over?.capabilities ?? ["live-migrate"],
+		});
+		return {
+			node: create(NodeSchema, {
+				id,
+				hostname,
+				online: over?.online ?? true,
+				draining: over?.draining ?? false,
+				drainReason: over?.drainReason ?? "",
+				resources: res,
+			}),
+			hb: create(HeartbeatRequestSchema, { resources: res }),
+			online: over?.online ?? true,
+			tunnelConnected: true,
+			bases: [],
+			workspaces: [],
+			commands: [],
+		};
+	}
+
+	it("excludes draining nodes from normal placement", () => {
+		const views = [makeView("n1", "ubu1", { draining: true, drainReason: "maintenance" })];
+		const cs = buildCandidates(views, "proj", new Map());
+		expect(candidateUnfit(cs[0], undefined, [])).toContain("draining (maintenance)");
+	});
+
+	it("enforces CPU vendor match for live migration but allows mismatch for cold migration", () => {
+		const amd = makeView("n1", "amd-box", { cpuVendor: "AuthenticAMD" });
+		const intel = makeView("n2", "intel-box", { cpuVendor: "GenuineIntel" });
+		expect(
+			migrationTargetUnfit(intel, {
+				sourceNodeId: "n1",
+				runtime: "vm",
+				arch: "amd64",
+				cpuVendor: "AuthenticAMD",
+				live: true,
+			}),
+		).toContain("CPU vendor GenuineIntel, not AuthenticAMD");
+		expect(
+			migrationTargetUnfit(intel, {
+				sourceNodeId: "n1",
+				runtime: "vm",
+				arch: "amd64",
+				cpuVendor: "AuthenticAMD",
+				live: false,
+			}),
+		).toBe("");
+		expect(
+			chooseMigrationTarget([amd, intel], {
+				sourceNodeId: "n1",
+				runtime: "vm",
+				arch: "amd64",
+				cpuVendor: "AuthenticAMD",
+				live: false,
+			}).node.hostname,
+		).toBe("intel-box");
+	});
+
+	it("requires live-migrate capability and excludes draining targets", () => {
+		const src = makeView("n1", "src");
+		const old = makeView("n2", "old-worker", { capabilities: ["snapshots"] });
+		const draining = makeView("n3", "draining-box", { draining: true });
+		const good = makeView("n4", "good-box");
+		expect(
+			migrationTargetUnfit(old, {
+				sourceNodeId: "n1",
+				runtime: "vm",
+				arch: "amd64",
+				live: true,
+			}),
+		).toContain("does not support workspace migration yet");
+		expect(
+			migrationTargetUnfit(draining, {
+				sourceNodeId: "n1",
+				runtime: "vm",
+				arch: "amd64",
+				live: true,
+			}),
+		).toContain("draining");
+		expect(
+			chooseMigrationTarget([src, old, draining, good], {
+				sourceNodeId: "n1",
+				runtime: "vm",
+				arch: "amd64",
+				live: true,
+			}).node.hostname,
+		).toBe("good-box");
+	});
+});
+
+describe("live migration, draining, rollback, cutover proxy, and stale-event immunity", () => {
+	it("migrates a live workspace with running command, rides out cutover for proxy & QueryOutput, ignores stale source events, and supports drain/uncordon", async () => {
+		const clients = ownerClients();
+		const suffix = `${Date.now()}-${Math.floor(Math.random() * 10000)}`;
+		const project = `mig-${suffix}`;
+		await clients.cluster.addProject({ name: project, repos: [] });
+
+		const srcHost = `src-${suffix}`;
+		const dstHost = `dst-${suffix}`;
+		const wsId = { value: "" };
+		const cmdId = { value: "" };
+		const tokens: { prepare?: bigint; freeze?: bigint; import?: bigint; abort?: bigint } = {};
+		const finalized: string[] = [];
+		const aborted: string[] = [];
+		let failImportOnce = false;
+		let holdImportResolve: (() => void) | null = null;
+		let importStartedResolve: (() => void) | null = null;
+		const proxyHits: string[] = [];
+
+		const srcWorker = await joinAndConnectWorker(srcHost, {
+			onFrame(msg, send) {
+				if (msg.type === "http_req") {
+					proxyHits.push(`src:${msg.path}`);
+					send({
+						type: "http_res",
+						id: msg.id,
+						status: 200,
+						body: encodeBase64(new TextEncoder().encode("from-src")),
+					});
+					send({ type: "http_res_end", id: msg.id });
+					return;
+				}
+				if (msg.type !== "rpc_req") return;
+				const reply = <T extends object>(schema: Parameters<typeof toBinary>[0], val: T) => {
+					send({
+						type: "rpc_msg",
+						id: msg.id,
+						body: encodeBase64(toBinary(schema as never, val as never)),
+					});
+					send({ type: "rpc_end", id: msg.id });
+				};
+				switch (msg.procedure) {
+					case "/hotbed.v1.WorkspaceService/CreateWorkspace": {
+						const req = fromBinary(CreateWorkspaceRequestSchema, decodeBase64(msg.body));
+						wsId.value = req.id;
+						reply(
+							WorkspaceSchema,
+							create(WorkspaceSchema, {
+								id: req.id,
+								sessionId: req.sessionId,
+								project,
+								node: srcHost,
+								runtime: "vm",
+								state: WorkspaceState.ACTIVE,
+							}),
+						);
+						break;
+					}
+					case "/hotbed.v1.WorkspaceService/RunCommand": {
+						const req = fromBinary(RunCommandRequestSchema, decodeBase64(msg.body));
+						cmdId.value = req.id;
+						reply(
+							CommandSchema,
+							create(CommandSchema, {
+								id: req.id,
+								workspaceId: req.workspaceId,
+								sessionId: session.id,
+								argv: req.args.join(" "),
+								state: CommandState.RUNNING,
+							}),
+						);
+						break;
+					}
+					case "/hotbed.v1.WorkspaceService/PrepareWorkspaceMigration": {
+						const req = fromBinary(PrepareWorkspaceMigrationRequestSchema, decodeBase64(msg.body));
+						tokens.prepare = req.fencingToken;
+						reply(
+							PrepareWorkspaceMigrationResponseSchema,
+							create(PrepareWorkspaceMigrationResponseSchema, {
+								workspaceId: req.workspaceId,
+								hasLiveVm: true,
+								vmVcpus: 2,
+								vmMemMib: 2048,
+								cpuVendor: "AuthenticAMD",
+								residentMemoryBytes: 256n * 1024n * 1024n,
+								liveCommands: 1,
+							}),
+						);
+						break;
+					}
+					case "/hotbed.v1.WorkspaceService/FreezeWorkspaceMigration": {
+						const req = fromBinary(FreezeWorkspaceMigrationRequestSchema, decodeBase64(msg.body));
+						tokens.freeze = req.fencingToken;
+						reply(
+							FreezeWorkspaceMigrationResponseSchema,
+							create(FreezeWorkspaceMigrationResponseSchema, {
+								payload: create(MigrationPayloadSchema, {
+									workspace: create(WorkspaceSchema, {
+										id: req.workspaceId,
+										sessionId: session.id,
+										project,
+										runtime: "vm",
+										state: WorkspaceState.ACTIVE,
+									}),
+								}),
+								freezeMillis: 42n,
+							}),
+						);
+						break;
+					}
+					case "/hotbed.v1.WorkspaceService/FinalizeWorkspaceMigration": {
+						const req = fromBinary(FinalizeWorkspaceMigrationRequestSchema, decodeBase64(msg.body));
+						finalized.push(req.workspaceId);
+						reply(
+							FinalizeWorkspaceMigrationResponseSchema,
+							create(FinalizeWorkspaceMigrationResponseSchema),
+						);
+						break;
+					}
+					case "/hotbed.v1.WorkspaceService/AbortWorkspaceMigration": {
+						const req = fromBinary(AbortWorkspaceMigrationRequestSchema, decodeBase64(msg.body));
+						tokens.abort = req.fencingToken;
+						aborted.push(req.workspaceId);
+						reply(
+							AbortWorkspaceMigrationResponseSchema,
+							create(AbortWorkspaceMigrationResponseSchema),
+						);
+						break;
+					}
+					case "/hotbed.v1.WorkspaceService/QueryOutput": {
+						// Source reports retryable WorkerUnreachable during migration cutover.
+						send({
+							type: "rpc_err",
+							id: msg.id,
+							code: "WORKER_UNREACHABLE",
+							message: "workspace is migrating to another node",
+							retryable: true,
+						});
+						break;
+					}
+					default:
+						send({
+							type: "rpc_err",
+							id: msg.id,
+							code: "INTERNAL",
+							message: `unexpected ${msg.procedure}`,
+						});
+				}
+			},
+		});
+
+		const dstWorker = await joinAndConnectWorker(dstHost, {
+			onFrame(msg, send) {
+				if (msg.type === "http_req") {
+					proxyHits.push(`dst:${msg.path}`);
+					send({
+						type: "http_res",
+						id: msg.id,
+						status: 200,
+						body: encodeBase64(new TextEncoder().encode("from-dst")),
+					});
+					send({ type: "http_res_end", id: msg.id });
+					return;
+				}
+				if (msg.type !== "rpc_req") return;
+				const reply = <T extends object>(schema: Parameters<typeof toBinary>[0], val: T) => {
+					send({
+						type: "rpc_msg",
+						id: msg.id,
+						body: encodeBase64(toBinary(schema as never, val as never)),
+					});
+					send({ type: "rpc_end", id: msg.id });
+				};
+				switch (msg.procedure) {
+					case "/hotbed.v1.WorkspaceService/ImportWorkspaceMigration": {
+						const req = fromBinary(ImportWorkspaceMigrationRequestSchema, decodeBase64(msg.body));
+						tokens.import = req.fencingToken;
+						if (failImportOnce) {
+							failImportOnce = false;
+							send({
+								type: "rpc_err",
+								id: msg.id,
+								code: "INTERNAL",
+								message: "simulated target restore failure",
+							});
+							return;
+						}
+						const finishImport = () => {
+							reply(
+								ImportWorkspaceMigrationResponseSchema,
+								create(ImportWorkspaceMigrationResponseSchema, {
+									workspace: create(WorkspaceSchema, {
+										id: wsId.value,
+										sessionId: session.id,
+										project,
+										node: dstHost,
+										runtime: "vm",
+										state: WorkspaceState.ACTIVE,
+									}),
+									commands: [
+										create(CommandSchema, {
+											id: cmdId.value,
+											workspaceId: wsId.value,
+											sessionId: session.id,
+											argv: "sleep 60",
+											state: CommandState.RUNNING,
+										}),
+									],
+									restoreMillis: 55n,
+								}),
+							);
+						};
+						if (holdImportResolve) {
+							importStartedResolve?.();
+							const resume = new Promise<void>((r) => {
+								holdImportResolve = r;
+							});
+							void resume.then(finishImport);
+						} else {
+							finishImport();
+						}
+						break;
+					}
+					case "/hotbed.v1.WorkspaceService/QueryOutput": {
+						const req = fromBinary(QueryOutputRequestSchema, decodeBase64(msg.body));
+						reply(
+							OutputQuerySchema,
+							create(OutputQuerySchema, {
+								commandId: req.id,
+								state: CommandState.RUNNING,
+								totalLines: 3n,
+								nextLine: 4n,
+								waited: "matched",
+							}),
+						);
+						break;
+					}
+					default:
+						send({
+							type: "rpc_err",
+							id: msg.id,
+							code: "INTERNAL",
+							message: `unexpected ${msg.procedure}`,
+						});
+				}
+			},
+		});
+
+		const session = await clients.sessions.startSession({
+			id: `mig-sess-${suffix}`,
+			project,
+		});
+		const created = await clients.workspaces.createWorkspace({
+			sessionId: session.id,
+			placement: { node: srcHost, runtime: "vm" },
+		});
+		expect(created.id).toBeTruthy();
+		const ran = await clients.workspaces.runCommand({
+			workspaceId: created.id,
+			args: ["sleep", "60"],
+		});
+		expect(ran.id).toBeTruthy();
+
+		// 1. Target failure triggers AbortWorkspaceMigration with a strictly higher re-fencing token.
+		failImportOnce = true;
+		await expect(
+			clients.workspaces.migrateWorkspace({ workspaceId: created.id, targetNode: dstHost }),
+		).rejects.toThrow(/simulated target restore failure/);
+		expect(aborted).toEqual([created.id]);
+		expect(tokens.abort!).toBeGreaterThan(tokens.import!);
+		expect(finalized).toEqual([]);
+
+		// 2. Successful live migration while a /proxy request arrives mid-cutover.
+		let releaseImport!: () => void;
+		holdImportResolve = () => {};
+		const importStarted = new Promise<void>((r) => {
+			importStartedResolve = r;
+		});
+		const migratePromise = clients.workspaces.migrateWorkspace({
+			workspaceId: created.id,
+			targetNode: dstHost,
+		});
+		await importStarted;
+		releaseImport = holdImportResolve!;
+
+		// Proxy request arrives while workspace is frozen during cutover: it must wait and land on dstHost!
+		const proxyPromise = SELF.fetch(`https://controller.test/proxy/${created.id}/8080/health`, {
+			headers: { Authorization: `Bearer ${OWNER_TOKEN}` },
+		});
+		// Release import so cutover finishes.
+		releaseImport();
+
+		const migrated = await migratePromise;
+		expect(migrated.workspaceId).toBe(created.id);
+		expect(migrated.sourceNode).toBe(srcHost);
+		expect(migrated.targetNode).toBe(dstHost);
+		expect(migrated.live).toBe(true);
+		expect(migrated.commandsMoved).toBe(1);
+		expect(tokens.import!).toBeGreaterThan(tokens.freeze!);
+		expect(finalized).toEqual([created.id]);
+
+		const proxyRes = await proxyPromise;
+		expect(proxyRes.status).toBe(200);
+		expect(await proxyRes.text()).toBe("from-dst");
+		expect(proxyHits).toEqual(["dst:/health"]);
+
+		// 3. Stale events AND a stale checkpoint from srcWorker must NOT clobber migrated workspace/command.
+		await srcWorker.workerCluster.pushEvents(
+			create(PushEventsRequestSchema, {
+				clusterId: srcWorker.clusterId,
+				epoch: "src-epoch-1",
+				events: [
+					create(EventSchema, {
+						seq: 1n,
+						at: BigInt(Date.now()),
+						change: {
+							case: "workspace",
+							value: create(WorkspaceChangeSchema, {
+								what: "released",
+								workspace: create(WorkspaceSchema, {
+									id: created.id,
+									sessionId: session.id,
+									state: WorkspaceState.RELEASED,
+								}),
+							}),
+						},
+					}),
+					create(EventSchema, {
+						seq: 2n,
+						at: BigInt(Date.now()),
+						change: {
+							case: "command",
+							value: create(CommandChangeSchema, {
+								what: "cancelled",
+								command: create(CommandSchema, {
+									id: ran.id,
+									workspaceId: created.id,
+									sessionId: session.id,
+									state: CommandState.CANCELLED,
+								}),
+							}),
+						},
+					}),
+				],
+				checkpoint: create(CheckpointSchema, {
+					seq: 2n,
+					workspaces: [],
+					commands: [],
+				}),
+			}),
+		);
+
+		// QueryOutput routes directly to dstHost (the new owner) and sees RUNNING!
+		const qRes = await clients.workspaces.queryOutput({ id: ran.id });
+		expect(qRes.state).toBe(CommandState.RUNNING);
+		expect(qRes.totalLines).toBe(3n);
+
+		// 4. DrainNode & UncordonNode on srcHost (now empty) cordons & uncordons cleanly.
+		const drained = await clients.cluster.drainNode({ node: srcHost, reason: "kernel upgrade" });
+		expect(drained.node).toBe(srcHost);
+		expect(drained.draining).toBe(true);
+		expect(drained.migratedCount).toBe(0);
+		expect(drained.failedCount).toBe(0);
+
+		const nodeDetail = await clients.cluster.getNode({ node: srcHost });
+		expect(nodeDetail.node?.draining).toBe(true);
+		expect(nodeDetail.node?.drainReason).toBe("kernel upgrade");
+
+		const uncordoned = await clients.cluster.uncordonNode({ node: srcHost });
+		expect(uncordoned.draining).toBe(false);
+		expect(uncordoned.drainReason).toBe("");
+
+		srcWorker.ws.close();
+		dstWorker.ws.close();
+	});
+
+	it("cloud destroy live-migrates workspaces before deleting the server, refuses on failure, and bypasses with --force", async () => {
+		const clients = ownerClients();
+		const suffix = `cld-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
+		const project = `proj-${suffix}`;
+		await clients.cluster.addProject({ name: project, repos: [] });
+
+		// Seed a mock linux/amd64 build so createCloudNode passes precondition checks.
+		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName("default");
+		await runInDurableObject(stub, (instance: ControllerDO) => {
+			const internals = instance as unknown as { builds: BuildDistributor };
+			internals.builds.setTestConfig({
+				mockBuild: {
+					number: 999,
+					assets: {
+						"hotbed-linux-amd64": {
+							sha256: "a".repeat(64),
+							contentBase64: "YWJj",
+						},
+					},
+				},
+			});
+		});
+
+		const vultrDeleted: string[] = [];
+		const vultrCreated: Array<{ id: string; label: string; userData: string }> = [];
+		let serverSeq = 0;
+		let failTargetImport = false;
+		let migratedCountOnTarget = 0;
+
+		// Non-cloud worker: relays Vultr API requests and receives migrated workspaces.
+		const homeHost = `home-${suffix}`;
+		const homeWorker = await joinAndConnectWorker(homeHost, {
+			onFrame(msg, send) {
+				if (msg.type !== "rpc_req") return;
+				const reply = <T extends object>(schema: Parameters<typeof toBinary>[0], val: T) => {
+					send({
+						type: "rpc_msg",
+						id: msg.id,
+						body: encodeBase64(toBinary(schema as never, val as never)),
+					});
+					send({ type: "rpc_end", id: msg.id });
+				};
+				switch (msg.procedure) {
+					case "/hotbed.v1.WorkspaceService/RelayCloudRequest": {
+						const req = fromBinary(RelayCloudRequestRequestSchema, decodeBase64(msg.body));
+						const url = new URL(req.url);
+						const sendJSON = (status: number, body: unknown) =>
+							reply(
+								RelayCloudRequestResponseSchema,
+								create(RelayCloudRequestResponseSchema, {
+									status,
+									body: new TextEncoder().encode(JSON.stringify(body)),
+								}),
+							);
+						if (req.method === "GET" && url.pathname === "/v2/regions") {
+							sendJSON(200, { regions: [{ id: "ewr", city: "New Jersey" }] });
+						} else if (req.method === "GET" && url.pathname === "/v2/plans-metal") {
+							sendJSON(200, {
+								plans_metal: [
+									{
+										id: "vbm-6c-32gb-amd",
+										cpu_model: "EPYC 4245P",
+										cpu_cores: 6,
+										cpu_threads: 12,
+										ram: 32768,
+										disk: 960,
+										disk_count: 2,
+										type: "NVMe",
+										hourly_cost: 0.41,
+										locations: ["ewr"],
+										deploy_ondemand: true,
+									},
+								],
+							});
+						} else if (req.method === "GET" && url.pathname === "/v2/regions/ewr/availability") {
+							sendJSON(200, { available_plans: ["vbm-6c-32gb-amd"] });
+						} else if (req.method === "POST" && url.pathname === "/v2/bare-metals") {
+							const body = JSON.parse(new TextDecoder().decode(req.body)) as {
+								label: string;
+								user_data: string;
+							};
+							serverSeq++;
+							const id = `bm-${serverSeq}`;
+							vultrCreated.push({
+								id,
+								label: body.label,
+								userData: new TextDecoder().decode(decodeBase64(body.user_data)),
+							});
+							sendJSON(202, {
+								bare_metal: {
+									id,
+									status: "active",
+									power_status: "running",
+									main_ip: "203.0.113.9",
+									label: body.label,
+									tags: [],
+								},
+							});
+						} else if (req.method === "DELETE" && url.pathname.startsWith("/v2/bare-metals/")) {
+							const id = url.pathname.slice("/v2/bare-metals/".length);
+							vultrDeleted.push(id);
+							reply(
+								RelayCloudRequestResponseSchema,
+								create(RelayCloudRequestResponseSchema, { status: 204, body: new Uint8Array() }),
+							);
+						} else {
+							sendJSON(404, { error: `unexpected ${req.method} ${url.pathname}` });
+						}
+						break;
+					}
+					case "/hotbed.v1.WorkspaceService/ImportWorkspaceMigration": {
+						if (failTargetImport) {
+							send({
+								type: "rpc_err",
+								id: msg.id,
+								code: "INTERNAL",
+								message: "target busy during cloud drain",
+							});
+							return;
+						}
+						const req = fromBinary(ImportWorkspaceMigrationRequestSchema, decodeBase64(msg.body));
+						migratedCountOnTarget++;
+						reply(
+							ImportWorkspaceMigrationResponseSchema,
+							create(ImportWorkspaceMigrationResponseSchema, {
+								workspace: create(WorkspaceSchema, {
+									id: req.payload?.workspace?.id ?? "",
+									sessionId: req.payload?.workspace?.sessionId ?? "",
+									project,
+									node: homeHost,
+									runtime: "vm",
+									state: WorkspaceState.ACTIVE,
+								}),
+								commands: [],
+								restoreMillis: 15n,
+							}),
+						);
+						break;
+					}
+					default:
+						send({
+							type: "rpc_err",
+							id: msg.id,
+							code: "INTERNAL",
+							message: `unexpected ${msg.procedure}`,
+						});
+				}
+			},
+		});
+
+		await clients.cloud.putCloudSecret({ name: "vultr", value: "vultr-secret-key" });
+		await clients.cloud.putCloudSecret({
+			name: "cladefsd-env",
+			value: "CLADEFSD_BUCKET=test\nCLADEFSD_TOKEN=tok\n",
+		});
+		await clients.cloud.putCloudSecret({ name: "cladefs-master-key", value: "master-key-bytes" });
+		await clients.cluster.setWorkerConfig({
+			config: create(WorkerConfigSchema, {
+				system: create(WorkerSystemConfigSchema, {
+					cladefsd: {
+						amd64: create(ManagedArtifactSchema, {
+							url: "https://example.com/cladefsd",
+							sha256: "b".repeat(64),
+						}),
+					},
+					firecracker: {
+						amd64: create(ManagedArtifactSchema, {
+							url: "https://example.com/firecracker",
+							sha256: "c".repeat(64),
+						}),
+					},
+				}),
+			}),
+		});
+
+		const connectCloudWorker = async (cloudNodeHostname: string, userData: string) => {
+			const match = userData.match(/TOKEN=\$\(d '([^']+)'\)/);
+			expect(match).toBeTruthy();
+			const joinTok = new TextDecoder().decode(decodeBase64(match![1]));
+			const cloudNodeId = `node-${cloudNodeHostname}`;
+			const joinClient = createClient(
+				ClusterService,
+				makeTransport(joinTok, {
+					"X-Hotbed-Node-Id": cloudNodeId,
+					"X-Hotbed-Host": cloudNodeHostname,
+				}),
+			);
+			const joined = await joinClient.join({});
+			const workerCluster = createClient(ClusterService, makeTransport(joined.workerToken));
+			await workerCluster.heartbeat(
+				create(HeartbeatRequestSchema, {
+					clusterId: joined.clusterId,
+					resources: create(ResourcesSchema, {
+						arch: "amd64",
+						os: "linux",
+						cpuVendor: "AuthenticAMD",
+						cpus: 6,
+						memoryBytes: 32n * 1024n * 1024n * 1024n,
+						runtimes: ["vm"],
+						capabilities: ["snapshots", "http-proxy", "live-migrate"],
+					}),
+				}),
+			);
+			const res = await SELF.fetch("https://controller.test/ws/worker", {
+				headers: {
+					Upgrade: "websocket",
+					Authorization: `Bearer ${joined.workerToken}`,
+					"X-Hotbed-Node-Id": cloudNodeId,
+					"X-Hotbed-Host": cloudNodeHostname,
+				},
+			});
+			expect(res.status).toBe(101);
+			const ws = res.webSocket!;
+			ws.accept();
+			const send = (up: TunnelUpMessage) => ws.send(JSON.stringify(up));
+			ws.addEventListener("message", (ev) => {
+				if (typeof ev.data !== "string" || ev.data === "ping" || ev.data === "pong") return;
+				const msg = JSON.parse(ev.data) as TunnelDownMessage;
+				if (msg.type !== "rpc_req") return;
+				const reply = <T extends object>(schema: Parameters<typeof toBinary>[0], val: T) => {
+					send({
+						type: "rpc_msg",
+						id: msg.id,
+						body: encodeBase64(toBinary(schema as never, val as never)),
+					});
+					send({ type: "rpc_end", id: msg.id });
+				};
+				switch (msg.procedure) {
+					case "/hotbed.v1.WorkspaceService/CreateWorkspace": {
+						const req = fromBinary(CreateWorkspaceRequestSchema, decodeBase64(msg.body));
+						reply(
+							WorkspaceSchema,
+							create(WorkspaceSchema, {
+								id: req.id,
+								sessionId: req.sessionId,
+								project,
+								node: cloudNodeHostname,
+								runtime: "vm",
+								state: WorkspaceState.ACTIVE,
+							}),
+						);
+						break;
+					}
+					case "/hotbed.v1.WorkspaceService/PrepareWorkspaceMigration": {
+						const req = fromBinary(PrepareWorkspaceMigrationRequestSchema, decodeBase64(msg.body));
+						reply(
+							PrepareWorkspaceMigrationResponseSchema,
+							create(PrepareWorkspaceMigrationResponseSchema, {
+								workspaceId: req.workspaceId,
+								hasLiveVm: true,
+								cpuVendor: "AuthenticAMD",
+							}),
+						);
+						break;
+					}
+					case "/hotbed.v1.WorkspaceService/FreezeWorkspaceMigration": {
+						const req = fromBinary(FreezeWorkspaceMigrationRequestSchema, decodeBase64(msg.body));
+						reply(
+							FreezeWorkspaceMigrationResponseSchema,
+							create(FreezeWorkspaceMigrationResponseSchema, {
+								payload: create(MigrationPayloadSchema, {
+									workspace: create(WorkspaceSchema, {
+										id: req.workspaceId,
+										project,
+										runtime: "vm",
+										state: WorkspaceState.ACTIVE,
+									}),
+								}),
+							}),
+						);
+						break;
+					}
+					case "/hotbed.v1.WorkspaceService/FinalizeWorkspaceMigration":
+						reply(
+							FinalizeWorkspaceMigrationResponseSchema,
+							create(FinalizeWorkspaceMigrationResponseSchema),
+						);
+						break;
+					case "/hotbed.v1.WorkspaceService/AbortWorkspaceMigration":
+						reply(
+							AbortWorkspaceMigrationResponseSchema,
+							create(AbortWorkspaceMigrationResponseSchema),
+						);
+						break;
+					default:
+						send({
+							type: "rpc_err",
+							id: msg.id,
+							code: "INTERNAL",
+							message: `unexpected ${msg.procedure}`,
+						});
+				}
+			});
+			return ws;
+		};
+
+		// Provision cloud node #1, join it, and start an active workspace on it.
+		const cn1 = await clients.cloud.createCloudNode({});
+		const cn1Ws = await connectCloudWorker(cn1.hostname, vultrCreated[0].userData);
+		const sess1 = await clients.sessions.startSession({ id: `s1-${suffix}`, project });
+		await clients.workspaces.createWorkspace({
+			sessionId: sess1.id,
+			placement: { node: cn1.hostname, runtime: "vm" },
+		});
+
+		// 1. If migration fails, destroyCloudNode REFUSES to delete the Vultr server!
+		failTargetImport = true;
+		await expect(clients.cloud.destroyCloudNode({ hostname: cn1.hostname })).rejects.toThrow(
+			/refused to destroy/,
+		);
+		expect(vultrDeleted).toEqual([]);
+		const listedAfterFail = await clients.cloud.listCloudNodes({});
+		const cn1Row = listedAfterFail.nodes.find((n) => n.hostname === cn1.hostname);
+		expect(cn1Row?.state).toBe(CloudNodeState.READY);
+
+		// 2. Once target succeeds, destroyCloudNode migrates the workspace AND deletes the Vultr server!
+		failTargetImport = false;
+		const destroyed1 = await clients.cloud.destroyCloudNode({ hostname: cn1.hostname });
+		expect(destroyed1.state).toBe(CloudNodeState.DESTROYING);
+		expect(migratedCountOnTarget).toBe(1);
+		expect(vultrDeleted).toEqual([vultrCreated[0].id]);
+
+		// 3. With force=true, destroyCloudNode bypasses migration and deletes immediately.
+		const cn2 = await clients.cloud.createCloudNode({});
+		const cn2Ws = await connectCloudWorker(cn2.hostname, vultrCreated[1].userData);
+		const sess2 = await clients.sessions.startSession({ id: `s2-${suffix}`, project });
+		await clients.workspaces.createWorkspace({
+			sessionId: sess2.id,
+			placement: { node: cn2.hostname, runtime: "vm" },
+		});
+		failTargetImport = true;
+		const destroyed2 = await clients.cloud.destroyCloudNode({
+			hostname: cn2.hostname,
+			force: true,
+		});
+		expect(destroyed2.state).toBe(CloudNodeState.DESTROYING);
+		expect(migratedCountOnTarget).toBe(1); // did NOT attempt migration
+		expect(vultrDeleted).toEqual([vultrCreated[0].id, vultrCreated[1].id]);
+
+		cn1Ws.close();
+		cn2Ws.close();
+		homeWorker.ws.close();
+	});
+});

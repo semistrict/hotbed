@@ -258,6 +258,13 @@ export class NodeStateStore {
 					const wc = ev.change.value;
 					const ws = wc.workspace;
 					if (ws) {
+						const owner = this.workspaces.ownerOf(ws.id);
+						if (owner !== null && owner !== nodeId) {
+							if (wc.what === "forgotten") {
+								this.dropState(nodeId, "workspace", ws.id);
+							}
+							break;
+						}
 						if (wc.what === "forgotten") {
 							this.dropState(nodeId, "workspace", ws.id);
 						} else {
@@ -288,6 +295,13 @@ export class NodeStateStore {
 					const cc = ev.change.value;
 					const cmd = cc.command;
 					if (cmd) {
+						const owner = this.commands.ownerOf(cmd.id);
+						if (owner !== null && owner !== nodeId) {
+							if (cc.what === "forgotten") {
+								this.dropState(nodeId, "command", cmd.id);
+							}
+							break;
+						}
 						if (cc.what === "forgotten") {
 							this.dropState(nodeId, "command", cmd.id);
 						} else {
@@ -339,6 +353,8 @@ export class NodeStateStore {
 
 		for (const w of old.workspaces) {
 			if (keptWS.has(w.id) || w.state === WorkspaceState.RELEASED || !w.sessionId) continue;
+			const owner = this.workspaces.ownerOf(w.id);
+			if (owner !== null && owner !== nodeId) continue;
 			lostWS.add(w.id);
 			this.workspaces.release(w.id, nowMs);
 			if (
@@ -371,6 +387,8 @@ export class NodeStateStore {
 		const oldCmdById = new Map(old.commands.map((c) => [c.id, c]));
 		for (const c of old.commands) {
 			if (keptCmd.has(c.id) || !isCommandLive(c.state)) continue;
+			const owner = this.commands.ownerOf(c.id);
+			if (owner !== null && owner !== nodeId) continue;
 			out.lost.push(c.id);
 			const lost = clone(CommandSchema, c);
 			lost.state = CommandState.CANCELLED;
@@ -390,6 +408,8 @@ export class NodeStateStore {
 		// skipped (e.g. epoch reset or oversized batch triggering a checkpoint),
 		// emit the session event so `hotbed poll` still reports it.
 		for (const c of cp.commands) {
+			const owner = this.commands.ownerOf(c.id);
+			if (owner !== null && owner !== nodeId) continue;
 			const prev = oldCmdById.get(c.id);
 			if (!c.sessionId || !prev || prev.state === c.state || !isCommandLive(prev.state)) {
 				continue;
@@ -425,10 +445,14 @@ export class NodeStateStore {
 			this.freshens.upsertFromBase(nodeId, b, "", "", nowMs);
 		}
 		for (const w of cp.workspaces) {
+			const owner = this.workspaces.ownerOf(w.id);
+			if (owner !== null && owner !== nodeId) continue;
 			this.putState(nodeId, "workspace", w.id, marshal(WorkspaceSchema, w));
 			this.workspaces.note(nodeId, w);
 		}
 		for (const c of cp.commands) {
+			const owner = this.commands.ownerOf(c.id);
+			if (owner !== null && owner !== nodeId) continue;
 			this.putState(nodeId, "command", c.id, marshal(CommandSchema, c));
 			if (c.kind === "freshen") {
 				this.freshens.upsertFromCommand(nodeId, c, "", "", nowMs);
@@ -495,6 +519,38 @@ export class NodeStateStore {
 		else if (kind === "project_steps") v.projectSteps.push(unmarshal(ProjectStepsSchema, doc));
 	}
 
+	/**
+	 * Atomically transfers ownership of a workspace and its live commands from
+	 * fromNodeId to toNodeId in workspaces, commands, and node_state. Once this
+	 * transaction commits, delayed events or checkpoints from fromNodeId for
+	 * these IDs are ignored by applyEvents / applyCheckpoint.
+	 */
+	migrateWorkspaceState(
+		wsId: string,
+		fromNodeId: string,
+		toNodeId: string,
+		ws: Workspace | undefined,
+		cmds: Command[],
+		nowMs: number,
+	): void {
+		this.sql.tx(() => {
+			this.workspaces.reassignNode(wsId, toNodeId);
+			this.dropState(fromNodeId, "workspace", wsId);
+			if (ws) {
+				this.putState(toNodeId, "workspace", ws.id, marshal(WorkspaceSchema, ws));
+			}
+			const cmdIds = cmds.map((c) => c.id);
+			if (cmdIds.length > 0) {
+				this.commands.reassignNode(cmdIds, toNodeId);
+			}
+			for (const c of cmds) {
+				this.dropState(fromNodeId, "command", c.id);
+				this.putState(toNodeId, "command", c.id, marshal(CommandSchema, c));
+				this.commands.add(c.id, c.sessionId, toNodeId, c.workspaceId, Number(c.queuedAt) || nowMs);
+			}
+		});
+	}
+
 	toRelease(nodeId: string): string[] {
 		return this.sql
 			.exec(
@@ -503,6 +559,7 @@ export class NodeStateStore {
 				 JOIN workspaces w ON w.id = s.id
 				 LEFT JOIN sessions sess ON sess.id = w.session_id
 				 WHERE s.node_id = ?
+				   AND w.node_id = s.node_id
 				   AND s.kind = 'workspace'
 				   AND (w.released_at IS NOT NULL OR sess.ended_at IS NOT NULL)
 				   AND json_extract(s.doc, '$.state') IS NOT 'WORKSPACE_STATE_RELEASED'

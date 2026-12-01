@@ -1948,6 +1948,102 @@ func (x *DeleteFileResponse) GetDeleted() bool {
 	return false
 }
 
+type ReconfigureNetworkRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Ip            string                 `protobuf:"bytes,1,opt,name=ip,proto3" json:"ip,omitempty"`
+	Netmask       string                 `protobuf:"bytes,2,opt,name=netmask,proto3" json:"netmask,omitempty"`
+	Gateway       string                 `protobuf:"bytes,3,opt,name=gateway,proto3" json:"gateway,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReconfigureNetworkRequest) Reset() {
+	*x = ReconfigureNetworkRequest{}
+	mi := &file_guestd_v1_guestd_proto_msgTypes[30]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReconfigureNetworkRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReconfigureNetworkRequest) ProtoMessage() {}
+
+func (x *ReconfigureNetworkRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_guestd_v1_guestd_proto_msgTypes[30]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReconfigureNetworkRequest.ProtoReflect.Descriptor instead.
+func (*ReconfigureNetworkRequest) Descriptor() ([]byte, []int) {
+	return file_guestd_v1_guestd_proto_rawDescGZIP(), []int{30}
+}
+
+func (x *ReconfigureNetworkRequest) GetIp() string {
+	if x != nil {
+		return x.Ip
+	}
+	return ""
+}
+
+func (x *ReconfigureNetworkRequest) GetNetmask() string {
+	if x != nil {
+		return x.Netmask
+	}
+	return ""
+}
+
+func (x *ReconfigureNetworkRequest) GetGateway() string {
+	if x != nil {
+		return x.Gateway
+	}
+	return ""
+}
+
+type ReconfigureNetworkResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReconfigureNetworkResponse) Reset() {
+	*x = ReconfigureNetworkResponse{}
+	mi := &file_guestd_v1_guestd_proto_msgTypes[31]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReconfigureNetworkResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReconfigureNetworkResponse) ProtoMessage() {}
+
+func (x *ReconfigureNetworkResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_guestd_v1_guestd_proto_msgTypes[31]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReconfigureNetworkResponse.ProtoReflect.Descriptor instead.
+func (*ReconfigureNetworkResponse) Descriptor() ([]byte, []int) {
+	return file_guestd_v1_guestd_proto_rawDescGZIP(), []int{31}
+}
+
 type ShutdownRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SyncFs        bool                   `protobuf:"varint,1,opt,name=sync_fs,json=syncFs,proto3" json:"sync_fs,omitempty"`
@@ -1959,7 +2055,7 @@ type ShutdownRequest struct {
 
 func (x *ShutdownRequest) Reset() {
 	*x = ShutdownRequest{}
-	mi := &file_guestd_v1_guestd_proto_msgTypes[30]
+	mi := &file_guestd_v1_guestd_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1971,7 +2067,7 @@ func (x *ShutdownRequest) String() string {
 func (*ShutdownRequest) ProtoMessage() {}
 
 func (x *ShutdownRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_guestd_v1_guestd_proto_msgTypes[30]
+	mi := &file_guestd_v1_guestd_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1984,7 +2080,7 @@ func (x *ShutdownRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ShutdownRequest.ProtoReflect.Descriptor instead.
 func (*ShutdownRequest) Descriptor() ([]byte, []int) {
-	return file_guestd_v1_guestd_proto_rawDescGZIP(), []int{30}
+	return file_guestd_v1_guestd_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *ShutdownRequest) GetSyncFs() bool {
@@ -2016,7 +2112,7 @@ type ShutdownResponse struct {
 
 func (x *ShutdownResponse) Reset() {
 	*x = ShutdownResponse{}
-	mi := &file_guestd_v1_guestd_proto_msgTypes[31]
+	mi := &file_guestd_v1_guestd_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2028,7 +2124,7 @@ func (x *ShutdownResponse) String() string {
 func (*ShutdownResponse) ProtoMessage() {}
 
 func (x *ShutdownResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_guestd_v1_guestd_proto_msgTypes[31]
+	mi := &file_guestd_v1_guestd_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2041,7 +2137,7 @@ func (x *ShutdownResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ShutdownResponse.ProtoReflect.Descriptor instead.
 func (*ShutdownResponse) Descriptor() ([]byte, []int) {
-	return file_guestd_v1_guestd_proto_rawDescGZIP(), []int{31}
+	return file_guestd_v1_guestd_proto_rawDescGZIP(), []int{33}
 }
 
 var File_guestd_v1_guestd_proto protoreflect.FileDescriptor
@@ -2190,7 +2286,12 @@ const file_guestd_v1_guestd_proto_rawDesc = "" +
 	"\x05force\x18\x03 \x01(\bR\x05force\"B\n" +
 	"\x12DeleteFileResponse\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x18\n" +
-	"\adeleted\x18\x02 \x01(\bR\adeleted\"l\n" +
+	"\adeleted\x18\x02 \x01(\bR\adeleted\"_\n" +
+	"\x19ReconfigureNetworkRequest\x12\x0e\n" +
+	"\x02ip\x18\x01 \x01(\tR\x02ip\x12\x18\n" +
+	"\anetmask\x18\x02 \x01(\tR\anetmask\x12\x18\n" +
+	"\agateway\x18\x03 \x01(\tR\agateway\"\x1c\n" +
+	"\x1aReconfigureNetworkResponse\"l\n" +
 	"\x0fShutdownRequest\x12\x17\n" +
 	"\async_fs\x18\x01 \x01(\bR\x06syncFs\x12#\n" +
 	"\rstop_commands\x18\x02 \x01(\bR\fstopCommands\x12\x1b\n" +
@@ -2200,7 +2301,7 @@ const file_guestd_v1_guestd_proto_rawDesc = "" +
 	"\x19COMMAND_STATE_UNSPECIFIED\x10\x00\x12\x19\n" +
 	"\x15COMMAND_STATE_RUNNING\x10\x01\x12\x18\n" +
 	"\x14COMMAND_STATE_FROZEN\x10\x02\x12\x18\n" +
-	"\x14COMMAND_STATE_EXITED\x10\x032\xdd\f\n" +
+	"\x14COMMAND_STATE_EXITED\x10\x032\xc5\r\n" +
 	"\fGuestService\x12B\n" +
 	"\x06Health\x12\x18.guestd.v1.HealthRequest\x1a\x19.guestd.v1.HealthResponse\"\x03\x90\x02\x01\x12M\n" +
 	"\fStartCommand\x12\x1e.guestd.v1.StartCommandRequest\x1a\x18.guestd.v1.CommandStatus\"\x03\x90\x02\x02\x12B\n" +
@@ -2224,7 +2325,8 @@ const file_guestd_v1_guestd_proto_rawDesc = "" +
 	"\rDownloadFiles\x12\x1f.guestd.v1.DownloadFilesRequest\x1a\x1b.hotbed.v1.FileArchiveChunk\"\x03\x90\x02\x010\x01\x12@\n" +
 	"\aPutFile\x12\x19.guestd.v1.PutFileRequest\x1a\x1a.guestd.v1.PutFileResponse\x12I\n" +
 	"\n" +
-	"DeleteFile\x12\x1c.guestd.v1.DeleteFileRequest\x1a\x1d.guestd.v1.DeleteFileResponse\x12H\n" +
+	"DeleteFile\x12\x1c.guestd.v1.DeleteFileRequest\x1a\x1d.guestd.v1.DeleteFileResponse\x12f\n" +
+	"\x12ReconfigureNetwork\x12$.guestd.v1.ReconfigureNetworkRequest\x1a%.guestd.v1.ReconfigureNetworkResponse\"\x03\x90\x02\x02\x12H\n" +
 	"\bShutdown\x12\x1a.guestd.v1.ShutdownRequest\x1a\x1b.guestd.v1.ShutdownResponse\"\x03\x90\x02\x02B>Z<github.com/semistrict/hotbed/internal/gen/guestd/v1;guestdv1b\x06proto3"
 
 var (
@@ -2240,7 +2342,7 @@ func file_guestd_v1_guestd_proto_rawDescGZIP() []byte {
 }
 
 var file_guestd_v1_guestd_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_guestd_v1_guestd_proto_msgTypes = make([]protoimpl.MessageInfo, 33)
+var file_guestd_v1_guestd_proto_msgTypes = make([]protoimpl.MessageInfo, 35)
 var file_guestd_v1_guestd_proto_goTypes = []any{
 	(CommandState)(0),                    // 0: guestd.v1.CommandState
 	(*HealthRequest)(nil),                // 1: guestd.v1.HealthRequest
@@ -2273,28 +2375,30 @@ var file_guestd_v1_guestd_proto_goTypes = []any{
 	(*PutFileResponse)(nil),              // 28: guestd.v1.PutFileResponse
 	(*DeleteFileRequest)(nil),            // 29: guestd.v1.DeleteFileRequest
 	(*DeleteFileResponse)(nil),           // 30: guestd.v1.DeleteFileResponse
-	(*ShutdownRequest)(nil),              // 31: guestd.v1.ShutdownRequest
-	(*ShutdownResponse)(nil),             // 32: guestd.v1.ShutdownResponse
-	nil,                                  // 33: guestd.v1.StatusResponse.CommandsEntry
-	(*v1.FileEntry)(nil),                 // 34: hotbed.v1.FileEntry
-	(*v1.InspectCommandRequest)(nil),     // 35: hotbed.v1.InspectCommandRequest
-	(*v1.TraceCommandRequest)(nil),       // 36: hotbed.v1.TraceCommandRequest
-	(*v1.SampleCommandRequest)(nil),      // 37: hotbed.v1.SampleCommandRequest
-	(*v1.GetProfileRequest)(nil),         // 38: hotbed.v1.GetProfileRequest
-	(*v1.InspectCommandResponse)(nil),    // 39: hotbed.v1.InspectCommandResponse
-	(*v1.TraceCommandChunk)(nil),         // 40: hotbed.v1.TraceCommandChunk
-	(*v1.SampleCommandChunk)(nil),        // 41: hotbed.v1.SampleCommandChunk
-	(*v1.CommandProfile)(nil),            // 42: hotbed.v1.CommandProfile
-	(*v1.FileContent)(nil),               // 43: hotbed.v1.FileContent
-	(*v1.FileArchiveChunk)(nil),          // 44: hotbed.v1.FileArchiveChunk
+	(*ReconfigureNetworkRequest)(nil),    // 31: guestd.v1.ReconfigureNetworkRequest
+	(*ReconfigureNetworkResponse)(nil),   // 32: guestd.v1.ReconfigureNetworkResponse
+	(*ShutdownRequest)(nil),              // 33: guestd.v1.ShutdownRequest
+	(*ShutdownResponse)(nil),             // 34: guestd.v1.ShutdownResponse
+	nil,                                  // 35: guestd.v1.StatusResponse.CommandsEntry
+	(*v1.FileEntry)(nil),                 // 36: hotbed.v1.FileEntry
+	(*v1.InspectCommandRequest)(nil),     // 37: hotbed.v1.InspectCommandRequest
+	(*v1.TraceCommandRequest)(nil),       // 38: hotbed.v1.TraceCommandRequest
+	(*v1.SampleCommandRequest)(nil),      // 39: hotbed.v1.SampleCommandRequest
+	(*v1.GetProfileRequest)(nil),         // 40: hotbed.v1.GetProfileRequest
+	(*v1.InspectCommandResponse)(nil),    // 41: hotbed.v1.InspectCommandResponse
+	(*v1.TraceCommandChunk)(nil),         // 42: hotbed.v1.TraceCommandChunk
+	(*v1.SampleCommandChunk)(nil),        // 43: hotbed.v1.SampleCommandChunk
+	(*v1.CommandProfile)(nil),            // 44: hotbed.v1.CommandProfile
+	(*v1.FileContent)(nil),               // 45: hotbed.v1.FileContent
+	(*v1.FileArchiveChunk)(nil),          // 46: hotbed.v1.FileArchiveChunk
 }
 var file_guestd_v1_guestd_proto_depIdxs = []int32{
 	0,  // 0: guestd.v1.CommandStatus.state:type_name -> guestd.v1.CommandState
-	33, // 1: guestd.v1.StatusResponse.commands:type_name -> guestd.v1.StatusResponse.CommandsEntry
+	35, // 1: guestd.v1.StatusResponse.commands:type_name -> guestd.v1.StatusResponse.CommandsEntry
 	18, // 2: guestd.v1.SyncHeader.subs:type_name -> guestd.v1.SyncSubmodule
 	19, // 3: guestd.v1.SyncRequest.header:type_name -> guestd.v1.SyncHeader
 	22, // 4: guestd.v1.ListFilesRequest.repos:type_name -> guestd.v1.RepoBase
-	34, // 5: guestd.v1.ListFilesResponse.files:type_name -> hotbed.v1.FileEntry
+	36, // 5: guestd.v1.ListFilesResponse.files:type_name -> hotbed.v1.FileEntry
 	6,  // 6: guestd.v1.StatusResponse.CommandsEntry.value:type_name -> guestd.v1.CommandStatus
 	1,  // 7: guestd.v1.GuestService.Health:input_type -> guestd.v1.HealthRequest
 	3,  // 8: guestd.v1.GuestService.StartCommand:input_type -> guestd.v1.StartCommandRequest
@@ -2303,10 +2407,10 @@ var file_guestd_v1_guestd_proto_depIdxs = []int32{
 	10, // 11: guestd.v1.GuestService.FreezeCommand:input_type -> guestd.v1.FreezeCommandRequest
 	11, // 12: guestd.v1.GuestService.ThawCommand:input_type -> guestd.v1.ThawCommandRequest
 	4,  // 13: guestd.v1.GuestService.SendInput:input_type -> guestd.v1.SendInputRequest
-	35, // 14: guestd.v1.GuestService.InspectCommand:input_type -> hotbed.v1.InspectCommandRequest
-	36, // 15: guestd.v1.GuestService.TraceCommand:input_type -> hotbed.v1.TraceCommandRequest
-	37, // 16: guestd.v1.GuestService.SampleCommand:input_type -> hotbed.v1.SampleCommandRequest
-	38, // 17: guestd.v1.GuestService.GetProfile:input_type -> hotbed.v1.GetProfileRequest
+	37, // 14: guestd.v1.GuestService.InspectCommand:input_type -> hotbed.v1.InspectCommandRequest
+	38, // 15: guestd.v1.GuestService.TraceCommand:input_type -> hotbed.v1.TraceCommandRequest
+	39, // 16: guestd.v1.GuestService.SampleCommand:input_type -> hotbed.v1.SampleCommandRequest
+	40, // 17: guestd.v1.GuestService.GetProfile:input_type -> hotbed.v1.GetProfileRequest
 	12, // 18: guestd.v1.GuestService.ForgetCommandProfile:input_type -> guestd.v1.ForgetCommandProfileRequest
 	14, // 19: guestd.v1.GuestService.Reclaim:input_type -> guestd.v1.ReclaimRequest
 	16, // 20: guestd.v1.GuestService.StreamLogs:input_type -> guestd.v1.StreamLogsRequest
@@ -2316,30 +2420,32 @@ var file_guestd_v1_guestd_proto_depIdxs = []int32{
 	26, // 24: guestd.v1.GuestService.DownloadFiles:input_type -> guestd.v1.DownloadFilesRequest
 	27, // 25: guestd.v1.GuestService.PutFile:input_type -> guestd.v1.PutFileRequest
 	29, // 26: guestd.v1.GuestService.DeleteFile:input_type -> guestd.v1.DeleteFileRequest
-	31, // 27: guestd.v1.GuestService.Shutdown:input_type -> guestd.v1.ShutdownRequest
-	2,  // 28: guestd.v1.GuestService.Health:output_type -> guestd.v1.HealthResponse
-	6,  // 29: guestd.v1.GuestService.StartCommand:output_type -> guestd.v1.CommandStatus
-	8,  // 30: guestd.v1.GuestService.Status:output_type -> guestd.v1.StatusResponse
-	6,  // 31: guestd.v1.GuestService.StopCommand:output_type -> guestd.v1.CommandStatus
-	6,  // 32: guestd.v1.GuestService.FreezeCommand:output_type -> guestd.v1.CommandStatus
-	6,  // 33: guestd.v1.GuestService.ThawCommand:output_type -> guestd.v1.CommandStatus
-	5,  // 34: guestd.v1.GuestService.SendInput:output_type -> guestd.v1.SendInputResponse
-	39, // 35: guestd.v1.GuestService.InspectCommand:output_type -> hotbed.v1.InspectCommandResponse
-	40, // 36: guestd.v1.GuestService.TraceCommand:output_type -> hotbed.v1.TraceCommandChunk
-	41, // 37: guestd.v1.GuestService.SampleCommand:output_type -> hotbed.v1.SampleCommandChunk
-	42, // 38: guestd.v1.GuestService.GetProfile:output_type -> hotbed.v1.CommandProfile
-	13, // 39: guestd.v1.GuestService.ForgetCommandProfile:output_type -> guestd.v1.ForgetCommandProfileResponse
-	15, // 40: guestd.v1.GuestService.Reclaim:output_type -> guestd.v1.ReclaimResponse
-	17, // 41: guestd.v1.GuestService.StreamLogs:output_type -> guestd.v1.StreamLogsResponse
-	21, // 42: guestd.v1.GuestService.Sync:output_type -> guestd.v1.SyncResponse
-	24, // 43: guestd.v1.GuestService.ListFiles:output_type -> guestd.v1.ListFilesResponse
-	43, // 44: guestd.v1.GuestService.GetFile:output_type -> hotbed.v1.FileContent
-	44, // 45: guestd.v1.GuestService.DownloadFiles:output_type -> hotbed.v1.FileArchiveChunk
-	28, // 46: guestd.v1.GuestService.PutFile:output_type -> guestd.v1.PutFileResponse
-	30, // 47: guestd.v1.GuestService.DeleteFile:output_type -> guestd.v1.DeleteFileResponse
-	32, // 48: guestd.v1.GuestService.Shutdown:output_type -> guestd.v1.ShutdownResponse
-	28, // [28:49] is the sub-list for method output_type
-	7,  // [7:28] is the sub-list for method input_type
+	31, // 27: guestd.v1.GuestService.ReconfigureNetwork:input_type -> guestd.v1.ReconfigureNetworkRequest
+	33, // 28: guestd.v1.GuestService.Shutdown:input_type -> guestd.v1.ShutdownRequest
+	2,  // 29: guestd.v1.GuestService.Health:output_type -> guestd.v1.HealthResponse
+	6,  // 30: guestd.v1.GuestService.StartCommand:output_type -> guestd.v1.CommandStatus
+	8,  // 31: guestd.v1.GuestService.Status:output_type -> guestd.v1.StatusResponse
+	6,  // 32: guestd.v1.GuestService.StopCommand:output_type -> guestd.v1.CommandStatus
+	6,  // 33: guestd.v1.GuestService.FreezeCommand:output_type -> guestd.v1.CommandStatus
+	6,  // 34: guestd.v1.GuestService.ThawCommand:output_type -> guestd.v1.CommandStatus
+	5,  // 35: guestd.v1.GuestService.SendInput:output_type -> guestd.v1.SendInputResponse
+	41, // 36: guestd.v1.GuestService.InspectCommand:output_type -> hotbed.v1.InspectCommandResponse
+	42, // 37: guestd.v1.GuestService.TraceCommand:output_type -> hotbed.v1.TraceCommandChunk
+	43, // 38: guestd.v1.GuestService.SampleCommand:output_type -> hotbed.v1.SampleCommandChunk
+	44, // 39: guestd.v1.GuestService.GetProfile:output_type -> hotbed.v1.CommandProfile
+	13, // 40: guestd.v1.GuestService.ForgetCommandProfile:output_type -> guestd.v1.ForgetCommandProfileResponse
+	15, // 41: guestd.v1.GuestService.Reclaim:output_type -> guestd.v1.ReclaimResponse
+	17, // 42: guestd.v1.GuestService.StreamLogs:output_type -> guestd.v1.StreamLogsResponse
+	21, // 43: guestd.v1.GuestService.Sync:output_type -> guestd.v1.SyncResponse
+	24, // 44: guestd.v1.GuestService.ListFiles:output_type -> guestd.v1.ListFilesResponse
+	45, // 45: guestd.v1.GuestService.GetFile:output_type -> hotbed.v1.FileContent
+	46, // 46: guestd.v1.GuestService.DownloadFiles:output_type -> hotbed.v1.FileArchiveChunk
+	28, // 47: guestd.v1.GuestService.PutFile:output_type -> guestd.v1.PutFileResponse
+	30, // 48: guestd.v1.GuestService.DeleteFile:output_type -> guestd.v1.DeleteFileResponse
+	32, // 49: guestd.v1.GuestService.ReconfigureNetwork:output_type -> guestd.v1.ReconfigureNetworkResponse
+	34, // 50: guestd.v1.GuestService.Shutdown:output_type -> guestd.v1.ShutdownResponse
+	29, // [29:51] is the sub-list for method output_type
+	7,  // [7:29] is the sub-list for method input_type
 	7,  // [7:7] is the sub-list for extension type_name
 	7,  // [7:7] is the sub-list for extension extendee
 	0,  // [0:7] is the sub-list for field type_name
@@ -2360,7 +2466,7 @@ func file_guestd_v1_guestd_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_guestd_v1_guestd_proto_rawDesc), len(file_guestd_v1_guestd_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   33,
+			NumMessages:   35,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

@@ -485,6 +485,12 @@ type workspace struct {
 	// snapshotDone closes when it finishes. Guarded by e.mu.
 	snapshotting bool
 	snapshotDone chan struct{}
+	// migrating says a cross-node workspace migration is in flight on this
+	// worker; migrationFrozen is true while the VM is paused for cutover
+	// (until FinalizeWorkspaceMigration or AbortWorkspaceMigration).
+	// Guarded by e.mu.
+	migrating       bool
+	migrationFrozen bool
 	// baseRequiresSteps says its project had setup steps when it forked, so
 	// auto-capture refuses it while it has none of them (rec.StepHashes): an
 	// unstepped bare OS image is never a project base.
@@ -714,6 +720,10 @@ func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 	if b := e.cladefs(); b != nil {
 		e.resources.Runtimes = b.Runtimes()
 		e.resources.Capabilities = []string{"http-proxy", "snapshots"}
+		if cfg.VM != nil && cfg.VM.SupportsLiveMigration() {
+			e.resources.Capabilities = append(e.resources.Capabilities, "live-migrate")
+			e.resources.CpuTemplate = cfg.VM.CPUTemplate()
+		}
 	} else if cfg.Runtime != nil {
 		e.resources.Runtimes = []string{cfg.Runtime.Kind()}
 		e.resources.Capabilities = []string{"http-proxy"}

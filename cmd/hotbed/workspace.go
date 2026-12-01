@@ -26,6 +26,7 @@ type workspaceCmd struct {
 	Snapshots       workspaceSnapshotsCmd       `cmd:"" help:"List durable workspace snapshots."`
 	SnapshotShow    workspaceSnapshotShowCmd    `cmd:"" name:"snapshot-show" help:"Show one durable workspace snapshot."`
 	SnapshotRm      workspaceSnapshotRmCmd      `cmd:"" name:"snapshot-rm" help:"Delete a durable workspace snapshot and its backing CladeFS cell."`
+	Migrate         workspaceMigrateCmd         `cmd:"" help:"Live-migrate a workspace (including its running VM, jobs, and sandboxes) to another compatible node."`
 	Release         workspaceReleaseCmd         `cmd:"" help:"Release a session's workspace: stop its commands and delete it. The session goes on; its next run gets a new one."`
 }
 
@@ -385,4 +386,32 @@ func (c *workspaceSnapshotRmCmd) Exec(ctx context.Context, d deps) (any, error) 
 		return nil, err
 	}
 	return cl.workspaces.DeleteWorkspaceSnapshot(ctx, &pb.DeleteWorkspaceSnapshotRequest{Id: c.ID})
+}
+
+type workspaceMigrateCmd struct {
+	workspaceOfSession
+	ID string `arg:"" optional:"" help:"Workspace ID to migrate (defaults to the current session's workspace)."`
+	To string `help:"Destination node hostname or ID; when omitted, the controller picks the best compatible node."`
+}
+
+func (c *workspaceMigrateCmd) Exec(ctx context.Context, d deps) (any, error) {
+	wsID := c.ID
+	if wsID == "" && c.Workspace != "" {
+		wsID = c.Workspace
+	}
+	if wsID == "" {
+		ws, _, err := c.locate(ctx, d)
+		if err != nil {
+			return nil, err
+		}
+		wsID = ws.Id
+	}
+	cl, err := c.clients(d.stream)
+	if err != nil {
+		return nil, err
+	}
+	return cl.workspaces.MigrateWorkspace(ctx, &pb.MigrateWorkspaceRequest{
+		WorkspaceId: wsID,
+		TargetNode:  c.To,
+	})
 }

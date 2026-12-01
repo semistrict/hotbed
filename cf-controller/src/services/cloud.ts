@@ -42,6 +42,7 @@ import { ErrorCode, HotbedError, fromUnknownError, hotbedError } from "../errors
 import { randomHex } from "../ids.ts";
 import { LIVE_CLOUD_STATES } from "../store/cloud.ts";
 import { formatOrgToken } from "../workos.ts";
+import { drainNode } from "./migration.ts";
 
 /** The secrets cloud nodes are made with, and what each is. */
 export const CLOUD_SECRETS: Record<string, string> = {
@@ -357,6 +358,12 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 				}
 				break;
 			}
+			case CloudNodeState.DRAINING: {
+				// Explicit shutdown is actively migrating workspaces off this node;
+				// do not auto-destroy or mark failed while draining is in progress.
+				n.lastWorkAt = BigInt(nowMs);
+				break;
+			}
 			case CloudNodeState.READY: {
 				// Only a worker online works: a dead one's last commands never end.
 				if (online && n.nodeId && hasWork(ctrl, n.nodeId, row?.hb)) {
@@ -646,9 +653,60 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 		async destroyCloudNode(req, ctx) {
 			const caller = getCaller(ctx.values);
 			requireAdmin(caller, "delete cloud nodes");
-			const n = ctrl.store.cloud.get(req.hostname.trim());
+			const hostname = req.hostname.trim();
+			let n = ctrl.store.cloud.get(hostname);
 			if (n.state === CloudNodeState.DESTROYED || n.state === CloudNodeState.DESTROYING) {
 				return withCost(n);
+			}
+			const { row, online } = joinedRow(n);
+			if (!req.force && n.nodeId) {
+				const liveWs = ctrl.store.workspaces.liveOnNode(n.nodeId);
+				if (liveWs.length > 0) {
+					if (!row || !online) {
+						throw hotbedError(
+							ErrorCode.Conflict,
+							`${n.hostname} is offline with ${liveWs.length} active workspace${liveWs.length === 1 ? "" : "s"}; cannot live-migrate them off before shutdown`,
+						).withSuggestion(
+							`wait for ${n.hostname} to come back online, or pass --force to destroy it immediately without migrating`,
+						);
+					}
+					n.state = CloudNodeState.DRAINING;
+					n.detail = `migrating ${liveWs.length} workspace${liveWs.length === 1 ? "" : "s"} off ${n.hostname}`;
+					ctrl.store.cloud.save(n);
+
+					const drained = await drainNode(ctrl, row, {
+						reason: "cloud node shutting down",
+						signal: ctx.signal,
+					});
+					n = ctrl.store.cloud.get(hostname);
+					if (drained.failedCount > 0) {
+						const failures = drained.workspaces
+							.filter((w) => w.error)
+							.map((w) => `${w.workspaceId}: ${w.error}`)
+							.join("; ");
+						n.state = CloudNodeState.READY;
+						n.detail =
+							`drain failed (${drained.failedCount} of ${drained.workspaces.length}): ${failures}`.slice(
+								0,
+								2000,
+							);
+						ctrl.store.cloud.save(n);
+						throw hotbedError(
+							ErrorCode.Conflict,
+							`refused to destroy ${n.hostname}: failed to migrate ${drained.failedCount} workspace${drained.failedCount === 1 ? "" : "s"} (${failures})`,
+						).withSuggestion(
+							`bring a compatible target node online and retry \`hotbed cloud destroy ${n.hostname}\`, or pass --force to destroy without migrating`,
+						);
+					}
+				} else if (row) {
+					ctrl.store.fleet.setDraining(row.node.id, true, "cloud node shutting down");
+					ctrl.nodeChanges.wake(row.node.hostname);
+					ctrl.capacityChanges.wake("*");
+				}
+			} else if (row) {
+				ctrl.store.fleet.setDraining(row.node.id, true, "cloud node shutting down");
+				ctrl.nodeChanges.wake(row.node.hostname);
+				ctrl.capacityChanges.wake("*");
 			}
 			const who = caller.login || caller.hostname || "someone";
 			markDestroying(n, stamp(caller, req.sessionId, `deleted by ${who}`));

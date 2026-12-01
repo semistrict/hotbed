@@ -93,6 +93,8 @@ export const nodes = sqliteTable("nodes", {
 	appliedAt: integer("applied_at").notNull().default(0),
 	heartbeat: text("heartbeat"),
 	retiredAt: integer("retired_at"),
+	draining: integer("draining").notNull().default(0),
+	drainReason: text("drain_reason").notNull().default(""),
 });
 
 export const nodeState = sqliteTable(

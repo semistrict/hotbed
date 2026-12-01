@@ -66,10 +66,13 @@ type Booted struct {
 	// Firecracker's protocol (guestd.FirecrackerVsockDialer): guest ports
 	// it connects to are "<VsockUDS>_<port>".
 	VsockUDS string
+	// APISock is Firecracker's HTTP-over-UDS control API socket (for live
+	// migration pause/snapshot/release/resume); empty under machined.
+	APISock string
 	// Net is its TAP (Firecracker): zero when the VMM gives it none.
 	Net NetAlloc
-	// ToolsDiskPath is the read-only disk it boots hotbed-guestd from
-	// (Firecracker).
+	// ToolsDiskPath is the read-only disk or initramfs it boots hotbed-guestd
+	// from (Firecracker).
 	ToolsDiskPath string
 	// FirecrackerLog is Firecracker's own log, kept with its console's
 	// when it crashes.
@@ -81,6 +84,42 @@ type Booted struct {
 	// VCPUs and MemMiB are the size it booted at.
 	VCPUs  int
 	MemMiB int
+	// CPUTemplate is the static Firecracker CPU template applied at boot.
+	CPUTemplate string
+}
+
+// FrozenVMState is the state captured by LiveMigrator.FreezeForMigration while
+// the source VM remains paused for abort-safe live migration.
+type FrozenVMState struct {
+	VMStateBytes []byte
+	Memory       PersistedMemory
+}
+
+// RestoreSpec describes a live-migrated VM to restore on a target node.
+type RestoreSpec struct {
+	ID            string
+	CellHostPath  string // taken TENANT/CELL disk cell on the target node
+	CladefsVMSock string
+	VMStateBytes  []byte
+	MemTenant     uint64
+	MemCell       uint64
+	MemVersion    uint64
+	VCPUs         int
+	MemMiB        int
+	CPUTemplate   string
+	PreferredNet  NetAlloc
+	DisableNet    bool
+}
+
+// LiveMigrator is an optional VMM capability supporting live VM migration via
+// cladefs shared-bucket memory and disk cells (Firecracker implements it;
+// machined will implement it once machined exposes snapshot/restore RPCs).
+type LiveMigrator interface {
+	SupportsLiveMigration(cfg Config) bool
+	PreCopySnapshot(ctx context.Context, m Machine, b Booted) (PersistedMemory, error)
+	FreezeForMigration(ctx context.Context, m Machine, b Booted) (FrozenVMState, error)
+	AbortFrozenMigration(ctx context.Context, m Machine, b Booted) error
+	RestoreMigrated(ctx context.Context, m Machine, spec RestoreSpec, cfg Config) (Booted, error)
 }
 
 // MemoryCellStore creates, serves, and deletes standalone ephemeral cladefs
@@ -94,4 +133,13 @@ type MemoryCellStore interface {
 	CreateMemoryCell(ctx context.Context, memBytes uint64) (cellID string, err error)
 	ServeMemoryCell(ctx context.Context, cellID, socketPath string, connectDeadline time.Duration) error
 	DeleteMemoryCell(ctx context.Context, cellID string) error
+}
+
+// MemoryCellMigrator extends MemoryCellStore with bucket promotion, sync, and
+// version forking for cross-node live VM migration.
+type MemoryCellMigrator interface {
+	MemoryCellStore
+	PromoteMemoryCell(ctx context.Context, cellID string, token uint64) error
+	SyncMemoryCell(ctx context.Context, cellID string) error
+	ForkMemoryVersion(ctx context.Context, tenant, cell, version uint64) (cellID string, err error)
 }

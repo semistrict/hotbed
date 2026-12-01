@@ -68,6 +68,28 @@ export function useRetireNode() {
   });
 }
 
+/** Cordon a node and live-migrate all active workspaces off it. */
+export function useDrainNode() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (req: { node: string; to?: string; reason?: string; noCordon?: boolean }) => clients.cluster.drainNode(req),
+    onSuccess: async () => {
+      await qc.invalidateQueries({ queryKey: ["snapshot"] });
+    },
+  });
+}
+
+/** Clear a node's draining/cordoned state so placement sends new work to it again. */
+export function useUncordonNode() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (node: string) => clients.cluster.uncordonNode({ node }),
+    onSuccess: async () => {
+      await qc.invalidateQueries({ queryKey: ["snapshot"] });
+    },
+  });
+}
+
 /**
  * Each node's series color, by the order nodes joined, so a node keeps its
  * color when others join, leave or are filtered out. Past eight nodes there

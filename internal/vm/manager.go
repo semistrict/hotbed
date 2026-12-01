@@ -44,10 +44,11 @@ type Instance struct {
 	ID            string
 	UnitName      string
 	Dir           string
-	CellPath      string
-	CladefsVMSock string
-	VsockUDS      string
-	ConsoleLog    string
+	CellPath       string
+	CladefsVMSock  string
+	VsockUDS       string
+	APISock        string
+	ConsoleLog     string
 	// FirecrackerLog is Firecracker's own log; "" under machined.
 	FirecrackerLog string
 	GuestCID       uint32
@@ -57,8 +58,9 @@ type Instance struct {
 	ToolsDiskPath  string
 	MemoryCell     string
 	// VCPUs and MemMiB are the size it booted at, as its guest sees it.
-	VCPUs  int
-	MemMiB int
+	VCPUs       int
+	MemMiB      int
+	CPUTemplate string
 	// BenchCPUs is the measurement CPUs it booted pinned to, "" for none
 	// (LaunchSpec.BenchCPUs).
 	BenchCPUs string
@@ -100,6 +102,7 @@ type vmMeta struct {
 	CellPath       string    `json:"cellPath"`
 	CladefsVMSock  string    `json:"cladefsVMSock,omitempty"`
 	VsockUDS       string    `json:"vsockUDS"`
+	APISock        string    `json:"apiSock,omitempty"`
 	ConsoleLog     string    `json:"consoleLog"`
 	FirecrackerLog string    `json:"firecrackerLog,omitempty"`
 	GuestCID       uint32    `json:"guestCID"`
@@ -109,6 +112,7 @@ type vmMeta struct {
 	MemoryCell     string    `json:"memoryCell,omitempty"`
 	VCPUs          int       `json:"vcpus,omitempty"`
 	MemMiB         int       `json:"memMiB,omitempty"`
+	CPUTemplate    string    `json:"cpuTemplate,omitempty"`
 	BenchCPUs      string    `json:"benchCPUs,omitempty"`
 }
 
@@ -201,7 +205,7 @@ func NewManager(cfg Config, opts ...ManagerOption) (*Manager, error) {
 	}
 	o := managerOptions{
 		launcher:    SystemdLauncher{},
-		toolsDiskFn: EnsureToolsDisk,
+		toolsDiskFn: EnsureInitramfs,
 		dialerFn: func(uds string) guestd.DialFunc {
 			return guestd.FirecrackerVsockDialer(uds)
 		},
@@ -241,7 +245,17 @@ func (inst *Instance) machine() Machine {
 
 // booted is what inst's boot took.
 func (inst *Instance) booted() Booted {
-	return Booted{VsockUDS: inst.VsockUDS, Net: inst.Net, ToolsDiskPath: inst.ToolsDiskPath, FirecrackerLog: inst.FirecrackerLog, MemoryCell: inst.MemoryCell, VCPUs: inst.VCPUs, MemMiB: inst.MemMiB}
+	return Booted{
+		VsockUDS:       inst.VsockUDS,
+		APISock:        inst.APISock,
+		Net:            inst.Net,
+		ToolsDiskPath:  inst.ToolsDiskPath,
+		FirecrackerLog: inst.FirecrackerLog,
+		MemoryCell:     inst.MemoryCell,
+		VCPUs:          inst.VCPUs,
+		MemMiB:         inst.MemMiB,
+		CPUTemplate:    inst.CPUTemplate,
+	}
 }
 
 func (meta vmMeta) machine(dir string) Machine {
@@ -249,7 +263,17 @@ func (meta vmMeta) machine(dir string) Machine {
 }
 
 func (meta vmMeta) booted() Booted {
-	return Booted{VsockUDS: meta.VsockUDS, Net: meta.Net, ToolsDiskPath: meta.ToolsDiskPath, FirecrackerLog: meta.FirecrackerLog, MemoryCell: meta.MemoryCell, VCPUs: meta.VCPUs, MemMiB: meta.MemMiB}
+	return Booted{
+		VsockUDS:       meta.VsockUDS,
+		APISock:        meta.APISock,
+		Net:            meta.Net,
+		ToolsDiskPath:  meta.ToolsDiskPath,
+		FirecrackerLog: meta.FirecrackerLog,
+		MemoryCell:     meta.MemoryCell,
+		VCPUs:          meta.VCPUs,
+		MemMiB:         meta.MemMiB,
+		CPUTemplate:    meta.CPUTemplate,
+	}
 }
 
 // configSnapshot returns a copy of the manager's current Config under lock.
@@ -384,7 +408,7 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 	}
 	launched := time.Now()
 	boot.Launch = launched.Sub(launching)
-	meta.VsockUDS, meta.Net, meta.ToolsDiskPath, meta.FirecrackerLog, meta.MemoryCell, meta.VCPUs, meta.MemMiB = b.VsockUDS, b.Net, b.ToolsDiskPath, b.FirecrackerLog, b.MemoryCell, b.VCPUs, b.MemMiB
+	meta.VsockUDS, meta.APISock, meta.Net, meta.ToolsDiskPath, meta.FirecrackerLog, meta.MemoryCell, meta.VCPUs, meta.MemMiB, meta.CPUTemplate = b.VsockUDS, b.APISock, b.Net, b.ToolsDiskPath, b.FirecrackerLog, b.MemoryCell, b.VCPUs, b.MemMiB, b.CPUTemplate
 
 	// Until the VM is confirmed gone, keep its metadata for the orphan
 	// reaper: stop it on any failure from here on.
@@ -443,6 +467,7 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 		CellPath:       spec.CellHostPath,
 		CladefsVMSock:  spec.CladefsVMSock,
 		VsockUDS:       b.VsockUDS,
+		APISock:        b.APISock,
 		ConsoleLog:     mach.ConsoleLog,
 		FirecrackerLog: b.FirecrackerLog,
 		GuestCID:       cid,
@@ -453,6 +478,7 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 		MemoryCell:     b.MemoryCell,
 		VCPUs:          b.VCPUs,
 		MemMiB:         b.MemMiB,
+		CPUTemplate:    b.CPUTemplate,
 		BenchCPUs:      spec.BenchCPUs,
 		Boot:           boot,
 		gitAuth:        gaBridge,
@@ -698,6 +724,7 @@ func (m *Manager) Reconnect(ctx context.Context) (int, error) {
 			CellPath:       meta.CellPath,
 			CladefsVMSock:  meta.CladefsVMSock,
 			VsockUDS:       meta.VsockUDS,
+			APISock:        meta.APISock,
 			ConsoleLog:     meta.ConsoleLog,
 			FirecrackerLog: meta.FirecrackerLog,
 			GuestCID:       meta.GuestCID,
@@ -708,6 +735,7 @@ func (m *Manager) Reconnect(ctx context.Context) (int, error) {
 			MemoryCell:     meta.MemoryCell,
 			VCPUs:          meta.VCPUs,
 			MemMiB:         meta.MemMiB,
+			CPUTemplate:    meta.CPUTemplate,
 			BenchCPUs:      meta.BenchCPUs,
 			gitAuth:        gaBridge,
 		}

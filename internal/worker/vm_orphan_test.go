@@ -188,6 +188,16 @@ func (c *strictVMCladefsClient) DropCell(ctx context.Context, req *cladefsdv1.Dr
 	return &cladefsdv1.DropCellResponse{}, nil
 }
 
+func (c *strictVMCladefsClient) PlaceCell(_ context.Context, req *cladefsdv1.PlaceCellRequest, _ ...grpc.CallOption) (*cladefsdv1.PlaceCellResponse, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cells == nil {
+		c.cells = map[uint64]bool{}
+	}
+	c.cells[req.GetCell()] = true
+	return &cladefsdv1.PlaceCellResponse{}, nil
+}
+
 func (c *strictVMCladefsClient) GetCounters(_ context.Context, _ *cladefsdv1.GetCountersRequest, _ ...grpc.CallOption) (*cladefsdv1.GetCountersResponse, error) {
 	return &cladefsdv1.GetCountersResponse{}, nil
 }

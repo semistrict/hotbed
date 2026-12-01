@@ -40,6 +40,12 @@ var nodeProtocol = []string{
 	"/hotbed.v1.WorkspaceService/UpgradeSystem",
 	// Controller-to-worker RPC: CloudService's Vultr calls, made from a worker's network.
 	"/hotbed.v1.WorkspaceService/RelayCloudRequest",
+	// Controller-to-worker RPCs: orchestrated by WorkspaceService.MigrateWorkspace and ClusterService.DrainNode.
+	"/hotbed.v1.WorkspaceService/PrepareWorkspaceMigration",
+	"/hotbed.v1.WorkspaceService/FreezeWorkspaceMigration",
+	"/hotbed.v1.WorkspaceService/ImportWorkspaceMigration",
+	"/hotbed.v1.WorkspaceService/FinalizeWorkspaceMigration",
+	"/hotbed.v1.WorkspaceService/AbortWorkspaceMigration",
 }
 
 var cliCalls sync.Map // procedure -> struct{}

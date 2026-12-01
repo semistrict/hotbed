@@ -118,7 +118,7 @@ func TestHotbedCommandsLoad(t *testing.T) {
 	if got := s.Groups["repo"]; !strings.HasPrefix(got, "Repos the cluster keeps built bases of") {
 		t.Errorf("repo's help = %q, want ClusterService's repo group help", got)
 	}
-	if got := s.Groups["node"]; !strings.HasPrefix(got, "Inspect or retire individual cluster worker nodes") {
+	if got := s.Groups["node"]; !strings.HasPrefix(got, "Inspect, drain, uncordon, or retire individual cluster worker nodes") {
 		t.Errorf("node's help = %q, want ClusterService's node group help", got)
 	}
 	// Migrated commands use crisp user-facing help (no Go RPC symbol prefixes).

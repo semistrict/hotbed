@@ -148,6 +148,17 @@ export class ControllerContext {
 	>;
 	readonly creatingWS = new Map<string, { promise: Promise<void>; resolve: () => void }>();
 	readonly sessionRaces = new Map<string, Promise<void>>();
+	/** Workspaces currently undergoing a migration (rejects concurrent migrations). */
+	readonly activeMigrations = new Set<string>();
+	/**
+	 * Cutover gates held while a workspace is frozen during migration so
+	 * incoming /proxy and /ws/pipe requests wait for ownership cutover instead
+	 * of failing against the frozen source VM.
+	 */
+	private readonly migrationCutovers = new Map<
+		string,
+		{ promise: Promise<void>; resolve: () => void }
+	>();
 	/**
 	 * Tracks live workspaces currently designated to auto-capture a shared R2
 	 * project base (keyed by project|arch|tenant|runtime) so concurrent sessions
@@ -315,6 +326,40 @@ export class ControllerContext {
 
 	creatingWorkspacesSet(): Set<string> {
 		return new Set(this.creatingWS.keys());
+	}
+
+	beginMigrationCutover(wsId: string): () => void {
+		let resolve!: () => void;
+		const promise = new Promise<void>((r) => {
+			resolve = r;
+		});
+		const entry = { promise, resolve };
+		this.migrationCutovers.set(wsId, entry);
+		let released = false;
+		return () => {
+			if (released) return;
+			released = true;
+			if (this.migrationCutovers.get(wsId) === entry) {
+				this.migrationCutovers.delete(wsId);
+			}
+			resolve();
+		};
+	}
+
+	async awaitMigrationCutover(wsId: string, timeoutMs = 15_000): Promise<void> {
+		const entry = this.migrationCutovers.get(wsId);
+		if (!entry) return;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		try {
+			await Promise.race([
+				entry.promise,
+				new Promise<void>((resolve) => {
+					timer = setTimeout(resolve, timeoutMs);
+				}),
+			]);
+		} finally {
+			if (timer !== undefined) clearTimeout(timer);
+		}
 	}
 
 	/**

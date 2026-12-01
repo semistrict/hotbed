@@ -501,6 +501,9 @@ func (e *Engine) step(ctx context.Context) {
 	var active []*command
 	for _, c := range e.commands {
 		if started(c.cmd().State) {
+			if w := e.workspaces[c.cmd().WorkspaceId]; w != nil && w.migrationFrozen {
+				continue
+			}
 			active = append(active, c)
 		}
 	}
@@ -1856,6 +1859,9 @@ func (e *Engine) reap(ctx context.Context) {
 	e.mu.Lock()
 	var orphans []string
 	for _, c := range e.commands {
+		if w := e.workspaces[c.cmd().WorkspaceId]; w != nil && w.migrating {
+			continue
+		}
 		if c.cmd().Attached && api.Live(c.cmd().State) && c.cmd().State != paused && !c.intervening && c.followers == 0 && e.now().Sub(c.lastFollow) > orphanAfter {
 			orphans = append(orphans, c.cmd().Id)
 		}

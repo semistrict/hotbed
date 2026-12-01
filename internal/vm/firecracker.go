@@ -98,8 +98,15 @@ func (f *firecrackerVMM) Boot(ctx context.Context, m Machine, spec LaunchSpec, c
 	// Firecracker runs as VMUser and creates/removes vsock sockets in m.Dir.
 	_ = chownSockForUser(m.Dir, cfg.VMUser)
 	_ = os.Chmod(m.Dir, 0o755)
-	b := Booted{VsockUDS: filepath.Join(m.Dir, "vsock.sock"), ToolsDiskPath: spec.ToolsDiskPath, FirecrackerLog: filepath.Join(m.Dir, "firecracker.log")}
+	b := Booted{
+		VsockUDS:       filepath.Join(m.Dir, "vsock.sock"),
+		APISock:        filepath.Join(m.Dir, "api.sock"),
+		ToolsDiskPath:  spec.ToolsDiskPath,
+		FirecrackerLog: filepath.Join(m.Dir, "firecracker.log"),
+		CPUTemplate:    cfg.CPUTemplate,
+	}
 	_ = os.Remove(b.VsockUDS)
+	_ = os.Remove(b.APISock)
 	caps := f.capabilities(cfg.FirecrackerBin)
 	if caps.extentStream {
 		_ = os.Remove(fmt.Sprintf("%s_%d", b.VsockUDS, CladefsExtentStreamPort))
@@ -209,7 +216,7 @@ func (f *firecrackerVMM) Boot(ctx context.Context, m Machine, spec LaunchSpec, c
 		Args: []string{
 			"--id", m.ID,
 			"--enable-pci",
-			"--no-api",
+			"--api-sock", b.APISock,
 			"--config-file", configPath,
 			"--log-path", b.FirecrackerLog,
 			"--level", "Info",
@@ -252,6 +259,9 @@ func (f *firecrackerVMM) Adopt(m Machine, b Booted) {
 func (f *firecrackerVMM) Free(ctx context.Context, m Machine, b Booted) {
 	if b.VsockUDS != "" {
 		_ = os.Remove(fmt.Sprintf("%s_%d", b.VsockUDS, CladefsExtentStreamPort))
+	}
+	if b.APISock != "" {
+		_ = os.Remove(b.APISock)
 	}
 	if f.net != nil {
 		if b.Net.TAPName != "" {
@@ -402,7 +412,7 @@ const MaxFirecrackerMemoryCellMiB = 64 * 1024
 // cladefs's virtio-extent "cladefs" device array).
 type FirecrackerConfig struct {
 	BootSource    fcBootSource     `json:"boot-source"`
-	Drives        []fcDrive        `json:"drives"`
+	Drives        []fcDrive        `json:"drives,omitempty"`
 	MachineConfig fcMachineConfig  `json:"machine-config"`
 	Vsock         fcVsock          `json:"vsock"`
 	NetInterfaces []fcNetInterface `json:"network-interfaces,omitempty"`
@@ -421,12 +431,14 @@ type fcDrive struct {
 
 type fcBootSource struct {
 	KernelImagePath string `json:"kernel_image_path"`
+	InitrdPath      string `json:"initrd_path,omitempty"`
 	BootArgs        string `json:"boot_args"`
 }
 
 type fcMachineConfig struct {
-	VCPUCount  int `json:"vcpu_count"`
-	MemSizeMiB int `json:"mem_size_mib"`
+	VCPUCount   int    `json:"vcpu_count"`
+	MemSizeMiB  int    `json:"mem_size_mib"`
+	CPUTemplate string `json:"cpu_template,omitempty"`
 }
 
 type fcVsock struct {
@@ -499,15 +511,25 @@ func firecrackerConfig(cfg Config, spec LaunchSpec, cid uint32, vsockUDS string,
 	if diskBytes == 0 {
 		diskBytes = cfg.DefaultDiskBytes
 	}
-	// Boot from the read-only host tools disk, a virtio-blk root drive
-	// (/dev/vda, root=/dev/vda ro appended by Firecracker), then hotbed-guestd
-	// PID 1 mounts cladefs:rootfs and pivot_roots onto it. Not virtio-pmem,
-	// which shared the host's page cache across VMs: Firecracker maps a pmem
-	// device past its 64-bit MMIO window, at 512 GiB, which a CPU of 39
-	// physical address bits cannot reach (Vultr's E-2388G: every VM failed
-	// "Cannot create pmem device ... Invalid argument", issue 54); everything
-	// else it maps (cladefs's DAX window too) stays below 512 GiB. Start always
-	// sets spec.ToolsDiskPath before building this.
+	// Boot hotbed-guestd from initrd_path (.cpio, EnsureInitramfs) so the VM
+	// carries zero virtio-blk host drive paths in Firecracker snapshots (safe
+	// to restore on any target node regardless of RunDir or guestd version).
+	// Legacy/test callers passing an explicit .ext4 tools disk keep virtio-blk.
+	useInitrd := strings.HasSuffix(spec.ToolsDiskPath, ".cpio")
+	initArg := "init=/hotbed-guestd"
+	var drives []fcDrive
+	var initrdPath string
+	if useInitrd {
+		initArg = "rdinit=/hotbed-guestd"
+		initrdPath = spec.ToolsDiskPath
+	} else {
+		drives = []fcDrive{{
+			DriveID:      "hotbed-tools",
+			PathOnHost:   spec.ToolsDiskPath,
+			IsRootDevice: true,
+			IsReadOnly:   true,
+		}}
+	}
 	bootParts := []string{
 		"console=ttyS0",
 		"loglevel=5",
@@ -519,15 +541,9 @@ func firecrackerConfig(cfg Config, spec LaunchSpec, cid uint32, vsockUDS string,
 		"8250.nr_uarts=1",
 		"tsc=reliable",
 		"no_timer_check",
-		"init=/hotbed-guestd",
+		initArg,
 		"HOTBED_ROOT=cladefs:rootfs",
 	}
-	drives := []fcDrive{{
-		DriveID:      "hotbed-tools",
-		PathOnHost:   spec.ToolsDiskPath,
-		IsRootDevice: true,
-		IsReadOnly:   true,
-	}}
 	if ipArg := netAlloc.KernelIPArg(); ipArg != "" {
 		bootParts = append(bootParts, ipArg)
 	}
@@ -539,12 +555,14 @@ func firecrackerConfig(cfg Config, spec LaunchSpec, cid uint32, vsockUDS string,
 	fc := FirecrackerConfig{
 		BootSource: fcBootSource{
 			KernelImagePath: cfg.KernelPath,
+			InitrdPath:      initrdPath,
 			BootArgs:        strings.Join(bootParts, " "),
 		},
 		Drives: drives,
 		MachineConfig: fcMachineConfig{
-			VCPUCount:  vcpus,
-			MemSizeMiB: memMiB,
+			VCPUCount:   vcpus,
+			MemSizeMiB:  memMiB,
+			CPUTemplate: cfg.CPUTemplate,
 		},
 		Vsock: fcVsock{
 			GuestCID: cid,

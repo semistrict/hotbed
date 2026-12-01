@@ -89,6 +89,7 @@ import { stepHash } from "../ids.ts";
 import { isCommandLive } from "../wakeups.ts";
 import { KEEP_EVENTS, KEEP_PLACEMENTS_MS, type ForkRow, type SampleRow } from "../store/index.ts";
 import { applyOrgCladefsTenant, assertNoTenantOverride } from "../worker-config.ts";
+import { drainNode } from "./migration.ts";
 import type { ScheduleRunner } from "./schedules.ts";
 import type { WorkspaceHelpers } from "./workspaces.ts";
 
@@ -1685,6 +1686,33 @@ export function createClusterService(
 			}
 			await ctrl.retireNode(r);
 			return n;
+		},
+
+		async drainNode(req, ctx) {
+			const caller = getCaller(ctx.values);
+			if (caller.role === "worker" || caller.orgRole === "viewer") {
+				throw hotbedError(ErrorCode.NotAuthorized, "workers and viewers cannot drain nodes");
+			}
+			const r = ctrl.findNodeByNameOrId(req.node.trim());
+			return drainNode(ctrl, r, {
+				to: req.to,
+				reason: req.reason,
+				noCordon: req.noCordon,
+				signal: ctx.signal,
+			});
+		},
+
+		uncordonNode(req, ctx) {
+			const caller = getCaller(ctx.values);
+			if (caller.role === "worker" || caller.orgRole === "viewer") {
+				throw hotbedError(ErrorCode.NotAuthorized, "workers and viewers cannot uncordon nodes");
+			}
+			const r = ctrl.findNodeByNameOrId(req.node.trim());
+			ctrl.store.fleet.setDraining(r.node.id, false, "");
+			ctrl.nodeChanges.wake(r.node.hostname);
+			ctrl.capacityChanges.wake("*");
+			const updated = ctrl.store.fleet.get(r.node.id);
+			return ctrl.withOnline(updated.node);
 		},
 
 		listPlacements(req) {

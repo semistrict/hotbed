@@ -64,6 +64,7 @@ func (darwinSystem) Resources() (*pb.Resources, error) {
 		SwapBytes:   mem.SwapTotal,
 		Kernel:      "Darwin " + release,
 		Machine:     strings.TrimPrefix(machine, "Apple "),
+		CpuVendor:   "Apple",
 	}, nil
 }
 

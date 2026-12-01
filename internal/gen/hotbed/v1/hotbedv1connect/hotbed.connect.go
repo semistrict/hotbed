@@ -126,6 +126,11 @@ const (
 	ClusterServiceGetNodeProcedure = "/hotbed.v1.ClusterService/GetNode"
 	// ClusterServiceRetireNodeProcedure is the procedure name of the ClusterService's RetireNode RPC.
 	ClusterServiceRetireNodeProcedure = "/hotbed.v1.ClusterService/RetireNode"
+	// ClusterServiceDrainNodeProcedure is the procedure name of the ClusterService's DrainNode RPC.
+	ClusterServiceDrainNodeProcedure = "/hotbed.v1.ClusterService/DrainNode"
+	// ClusterServiceUncordonNodeProcedure is the procedure name of the ClusterService's UncordonNode
+	// RPC.
+	ClusterServiceUncordonNodeProcedure = "/hotbed.v1.ClusterService/UncordonNode"
 	// ClusterServiceListPlacementsProcedure is the procedure name of the ClusterService's
 	// ListPlacements RPC.
 	ClusterServiceListPlacementsProcedure = "/hotbed.v1.ClusterService/ListPlacements"
@@ -205,6 +210,9 @@ const (
 	// WorkspaceServiceDeleteWorkspaceSnapshotProcedure is the procedure name of the WorkspaceService's
 	// DeleteWorkspaceSnapshot RPC.
 	WorkspaceServiceDeleteWorkspaceSnapshotProcedure = "/hotbed.v1.WorkspaceService/DeleteWorkspaceSnapshot"
+	// WorkspaceServiceMigrateWorkspaceProcedure is the procedure name of the WorkspaceService's
+	// MigrateWorkspace RPC.
+	WorkspaceServiceMigrateWorkspaceProcedure = "/hotbed.v1.WorkspaceService/MigrateWorkspace"
 	// WorkspaceServiceRunCommandProcedure is the procedure name of the WorkspaceService's RunCommand
 	// RPC.
 	WorkspaceServiceRunCommandProcedure = "/hotbed.v1.WorkspaceService/RunCommand"
@@ -262,6 +270,21 @@ const (
 	// WorkspaceServiceRelayCloudRequestProcedure is the procedure name of the WorkspaceService's
 	// RelayCloudRequest RPC.
 	WorkspaceServiceRelayCloudRequestProcedure = "/hotbed.v1.WorkspaceService/RelayCloudRequest"
+	// WorkspaceServicePrepareWorkspaceMigrationProcedure is the procedure name of the
+	// WorkspaceService's PrepareWorkspaceMigration RPC.
+	WorkspaceServicePrepareWorkspaceMigrationProcedure = "/hotbed.v1.WorkspaceService/PrepareWorkspaceMigration"
+	// WorkspaceServiceFreezeWorkspaceMigrationProcedure is the procedure name of the WorkspaceService's
+	// FreezeWorkspaceMigration RPC.
+	WorkspaceServiceFreezeWorkspaceMigrationProcedure = "/hotbed.v1.WorkspaceService/FreezeWorkspaceMigration"
+	// WorkspaceServiceImportWorkspaceMigrationProcedure is the procedure name of the WorkspaceService's
+	// ImportWorkspaceMigration RPC.
+	WorkspaceServiceImportWorkspaceMigrationProcedure = "/hotbed.v1.WorkspaceService/ImportWorkspaceMigration"
+	// WorkspaceServiceFinalizeWorkspaceMigrationProcedure is the procedure name of the
+	// WorkspaceService's FinalizeWorkspaceMigration RPC.
+	WorkspaceServiceFinalizeWorkspaceMigrationProcedure = "/hotbed.v1.WorkspaceService/FinalizeWorkspaceMigration"
+	// WorkspaceServiceAbortWorkspaceMigrationProcedure is the procedure name of the WorkspaceService's
+	// AbortWorkspaceMigration RPC.
+	WorkspaceServiceAbortWorkspaceMigrationProcedure = "/hotbed.v1.WorkspaceService/AbortWorkspaceMigration"
 	// ScheduleServicePutScheduleProcedure is the procedure name of the ScheduleService's PutSchedule
 	// RPC.
 	ScheduleServicePutScheduleProcedure = "/hotbed.v1.ScheduleService/PutSchedule"
@@ -760,6 +783,20 @@ var (
 			Procedure:  ClusterServiceRetireNodeProcedure,
 		}
 	})
+	clusterServiceDrainNodeSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("ClusterService").Methods().ByName("DrainNode"),
+			Procedure:  ClusterServiceDrainNodeProcedure,
+		}
+	})
+	clusterServiceUncordonNodeSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("ClusterService").Methods().ByName("UncordonNode"),
+			Procedure:  ClusterServiceUncordonNodeProcedure,
+		}
+	})
 	clusterServiceListPlacementsSpec = sync.OnceValue(func() connect.Spec {
 		return connect.Spec{
 			StreamType:       connect.StreamTypeUnary,
@@ -911,6 +948,11 @@ type ClusterServiceClient interface {
 	// elsewhere. Refused while it is online. A worker joining again with the
 	// same node ID is a node again.
 	RetireNode(context.Context, *v1.RetireNodeRequest) (*v1.Node, error)
+	// Cordon a node so no new work lands on it, and live-migrate every workspace,
+	// running job, and sandbox off it to compatible nodes in the cluster.
+	DrainNode(context.Context, *v1.DrainNodeRequest) (*v1.DrainNodeResponse, error)
+	// Clear a node's draining/cordoned state so placement sends new work to it again.
+	UncordonNode(context.Context, *v1.UncordonNodeRequest) (*v1.Node, error)
 	// Placement decisions, newest first: each candidate node with its cost
 	// in parts, or why it was ruled out, and the node chosen. Kept a day.
 	ListPlacements(context.Context, *v1.ListPlacementsRequest) (*v1.ListPlacementsResponse, error)
@@ -1043,6 +1085,11 @@ type ClusterServiceHandler interface {
 	// elsewhere. Refused while it is online. A worker joining again with the
 	// same node ID is a node again.
 	RetireNode(context.Context, *v1.RetireNodeRequest) (*v1.Node, error)
+	// Cordon a node so no new work lands on it, and live-migrate every workspace,
+	// running job, and sandbox off it to compatible nodes in the cluster.
+	DrainNode(context.Context, *v1.DrainNodeRequest) (*v1.DrainNodeResponse, error)
+	// Clear a node's draining/cordoned state so placement sends new work to it again.
+	UncordonNode(context.Context, *v1.UncordonNodeRequest) (*v1.Node, error)
 	// Placement decisions, newest first: each candidate node with its cost
 	// in parts, or why it was ruled out, and the node chosen. Kept a day.
 	ListPlacements(context.Context, *v1.ListPlacementsRequest) (*v1.ListPlacementsResponse, error)
@@ -1101,6 +1148,8 @@ func RegisterClusterServiceHandler(server *connect.Server, svc ClusterServiceHan
 		connect.Method{Spec: clusterServicePushDaemonLogsSpec(), Handler: adapter.pushDaemonLogs},
 		connect.Method{Spec: clusterServiceGetNodeSpec(), Handler: adapter.getNode},
 		connect.Method{Spec: clusterServiceRetireNodeSpec(), Handler: adapter.retireNode},
+		connect.Method{Spec: clusterServiceDrainNodeSpec(), Handler: adapter.drainNode},
+		connect.Method{Spec: clusterServiceUncordonNodeSpec(), Handler: adapter.uncordonNode},
 		connect.Method{Spec: clusterServiceListPlacementsSpec(), Handler: adapter.listPlacements},
 		connect.Method{Spec: clusterServiceListEventsSpec(), Handler: adapter.listEvents},
 		connect.Method{Spec: clusterServiceGetWorkerConfigSpec(), Handler: adapter.getWorkerConfig},
@@ -1235,6 +1284,14 @@ func (UnimplementedClusterServiceHandler) GetNode(context.Context, *v1.GetNodeRe
 
 func (UnimplementedClusterServiceHandler) RetireNode(context.Context, *v1.RetireNodeRequest) (*v1.Node, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.ClusterService.RetireNode is not implemented")
+}
+
+func (UnimplementedClusterServiceHandler) DrainNode(context.Context, *v1.DrainNodeRequest) (*v1.DrainNodeResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.ClusterService.DrainNode is not implemented")
+}
+
+func (UnimplementedClusterServiceHandler) UncordonNode(context.Context, *v1.UncordonNodeRequest) (*v1.Node, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.ClusterService.UncordonNode is not implemented")
 }
 
 func (UnimplementedClusterServiceHandler) ListPlacements(context.Context, *v1.ListPlacementsRequest) (*v1.ListPlacementsResponse, error) {
@@ -1508,6 +1565,22 @@ func (c *clusterServiceClient) GetNode(ctx context.Context, req *v1.GetNodeReque
 func (c *clusterServiceClient) RetireNode(ctx context.Context, req *v1.RetireNodeRequest) (*v1.Node, error) {
 	var res v1.Node
 	if err := c.client.CallUnary(ctx, clusterServiceRetireNodeSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *clusterServiceClient) DrainNode(ctx context.Context, req *v1.DrainNodeRequest) (*v1.DrainNodeResponse, error) {
+	var res v1.DrainNodeResponse
+	if err := c.client.CallUnary(ctx, clusterServiceDrainNodeSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *clusterServiceClient) UncordonNode(ctx context.Context, req *v1.UncordonNodeRequest) (*v1.Node, error) {
+	var res v1.Node
+	if err := c.client.CallUnary(ctx, clusterServiceUncordonNodeSpec(), req, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil
@@ -1929,6 +2002,30 @@ func (h clusterServiceHandler) retireNode(ctx context.Context, _ connect.Spec, s
 		return err
 	}
 	res, err := h.svc.RetireNode(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h clusterServiceHandler) drainNode(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.DrainNodeRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.DrainNode(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h clusterServiceHandler) uncordonNode(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.UncordonNodeRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.UncordonNode(ctx, &req)
 	if err != nil {
 		return err
 	}
@@ -2492,6 +2589,13 @@ var (
 			Procedure:  WorkspaceServiceDeleteWorkspaceSnapshotProcedure,
 		}
 	})
+	workspaceServiceMigrateWorkspaceSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("WorkspaceService").Methods().ByName("MigrateWorkspace"),
+			Procedure:  WorkspaceServiceMigrateWorkspaceProcedure,
+		}
+	})
 	workspaceServiceRunCommandSpec = sync.OnceValue(func() connect.Spec {
 		return connect.Spec{
 			StreamType: connect.StreamTypeUnary,
@@ -2640,6 +2744,41 @@ var (
 			Procedure:  WorkspaceServiceRelayCloudRequestProcedure,
 		}
 	})
+	workspaceServicePrepareWorkspaceMigrationSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("WorkspaceService").Methods().ByName("PrepareWorkspaceMigration"),
+			Procedure:  WorkspaceServicePrepareWorkspaceMigrationProcedure,
+		}
+	})
+	workspaceServiceFreezeWorkspaceMigrationSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("WorkspaceService").Methods().ByName("FreezeWorkspaceMigration"),
+			Procedure:  WorkspaceServiceFreezeWorkspaceMigrationProcedure,
+		}
+	})
+	workspaceServiceImportWorkspaceMigrationSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("WorkspaceService").Methods().ByName("ImportWorkspaceMigration"),
+			Procedure:  WorkspaceServiceImportWorkspaceMigrationProcedure,
+		}
+	})
+	workspaceServiceFinalizeWorkspaceMigrationSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("WorkspaceService").Methods().ByName("FinalizeWorkspaceMigration"),
+			Procedure:  WorkspaceServiceFinalizeWorkspaceMigrationProcedure,
+		}
+	})
+	workspaceServiceAbortWorkspaceMigrationSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("WorkspaceService").Methods().ByName("AbortWorkspaceMigration"),
+			Procedure:  WorkspaceServiceAbortWorkspaceMigrationProcedure,
+		}
+	})
 )
 
 // WorkspaceServiceClient is a client for the hotbed.v1.WorkspaceService service.
@@ -2687,6 +2826,9 @@ type WorkspaceServiceClient interface {
 	// DeleteWorkspaceSnapshot deletes a durable workspace snapshot and its
 	// underlying cladefs bucket cell.
 	DeleteWorkspaceSnapshot(context.Context, *v1.DeleteWorkspaceSnapshotRequest) (*v1.DeleteWorkspaceSnapshotResponse, error)
+	// MigrateWorkspace moves a workspace — including its live VM, running jobs,
+	// and sandboxes — from its current node to another compatible node.
+	MigrateWorkspace(context.Context, *v1.MigrateWorkspaceRequest) (*v1.MigratedWorkspace, error)
 	RunCommand(context.Context, *v1.RunCommandRequest) (*v1.Command, error)
 	// OpenShell issues a single-use, short-lived SSH ticket for an interactive
 	// shell (or command) in a workspace on this worker.
@@ -2772,6 +2914,12 @@ type WorkspaceServiceClient interface {
 	// providers' API hosts (EngineConfig.RelayHosts). Called only by the
 	// controller (CloudService).
 	RelayCloudRequest(context.Context, *v1.RelayCloudRequestRequest) (*v1.RelayCloudRequestResponse, error)
+	// Controller-to-worker live migration protocol RPCs (invoked only by the controller).
+	PrepareWorkspaceMigration(context.Context, *v1.PrepareWorkspaceMigrationRequest) (*v1.PrepareWorkspaceMigrationResponse, error)
+	FreezeWorkspaceMigration(context.Context, *v1.FreezeWorkspaceMigrationRequest) (*v1.FreezeWorkspaceMigrationResponse, error)
+	ImportWorkspaceMigration(context.Context, *v1.ImportWorkspaceMigrationRequest) (*v1.ImportWorkspaceMigrationResponse, error)
+	FinalizeWorkspaceMigration(context.Context, *v1.FinalizeWorkspaceMigrationRequest) (*v1.FinalizeWorkspaceMigrationResponse, error)
+	AbortWorkspaceMigration(context.Context, *v1.AbortWorkspaceMigrationRequest) (*v1.AbortWorkspaceMigrationResponse, error)
 }
 
 // NewWorkspaceServiceClient constructs a client for the hotbed.v1.WorkspaceService service.
@@ -2959,6 +3107,9 @@ type WorkspaceServiceHandler interface {
 	// DeleteWorkspaceSnapshot deletes a durable workspace snapshot and its
 	// underlying cladefs bucket cell.
 	DeleteWorkspaceSnapshot(context.Context, *v1.DeleteWorkspaceSnapshotRequest) (*v1.DeleteWorkspaceSnapshotResponse, error)
+	// MigrateWorkspace moves a workspace — including its live VM, running jobs,
+	// and sandboxes — from its current node to another compatible node.
+	MigrateWorkspace(context.Context, *v1.MigrateWorkspaceRequest) (*v1.MigratedWorkspace, error)
 	RunCommand(context.Context, *v1.RunCommandRequest) (*v1.Command, error)
 	// OpenShell issues a single-use, short-lived SSH ticket for an interactive
 	// shell (or command) in a workspace on this worker.
@@ -3044,6 +3195,12 @@ type WorkspaceServiceHandler interface {
 	// providers' API hosts (EngineConfig.RelayHosts). Called only by the
 	// controller (CloudService).
 	RelayCloudRequest(context.Context, *v1.RelayCloudRequestRequest) (*v1.RelayCloudRequestResponse, error)
+	// Controller-to-worker live migration protocol RPCs (invoked only by the controller).
+	PrepareWorkspaceMigration(context.Context, *v1.PrepareWorkspaceMigrationRequest) (*v1.PrepareWorkspaceMigrationResponse, error)
+	FreezeWorkspaceMigration(context.Context, *v1.FreezeWorkspaceMigrationRequest) (*v1.FreezeWorkspaceMigrationResponse, error)
+	ImportWorkspaceMigration(context.Context, *v1.ImportWorkspaceMigrationRequest) (*v1.ImportWorkspaceMigrationResponse, error)
+	FinalizeWorkspaceMigration(context.Context, *v1.FinalizeWorkspaceMigrationRequest) (*v1.FinalizeWorkspaceMigrationResponse, error)
+	AbortWorkspaceMigration(context.Context, *v1.AbortWorkspaceMigrationRequest) (*v1.AbortWorkspaceMigrationResponse, error)
 }
 
 // RegisterWorkspaceServiceHandler registers svc as the hotbed.v1.WorkspaceService implementation on
@@ -3067,6 +3224,7 @@ func RegisterWorkspaceServiceHandler(server *connect.Server, svc WorkspaceServic
 		connect.Method{Spec: workspaceServiceGetWorkspaceSnapshotSpec(), Handler: adapter.getWorkspaceSnapshot},
 		connect.Method{Spec: workspaceServiceListWorkspaceSnapshotsSpec(), Handler: adapter.listWorkspaceSnapshots},
 		connect.Method{Spec: workspaceServiceDeleteWorkspaceSnapshotSpec(), Handler: adapter.deleteWorkspaceSnapshot},
+		connect.Method{Spec: workspaceServiceMigrateWorkspaceSpec(), Handler: adapter.migrateWorkspace},
 		connect.Method{Spec: workspaceServiceRunCommandSpec(), Handler: adapter.runCommand},
 		connect.Method{Spec: workspaceServiceOpenShellSpec(), Handler: adapter.openShell},
 		connect.Method{Spec: workspaceServiceGetCommandSpec(), Handler: adapter.getCommand},
@@ -3087,6 +3245,11 @@ func RegisterWorkspaceServiceHandler(server *connect.Server, svc WorkspaceServic
 		connect.Method{Spec: workspaceServiceGetDaemonLogsSpec(), Handler: adapter.getDaemonLogs},
 		connect.Method{Spec: workspaceServiceUpgradeSystemSpec(), Handler: adapter.upgradeSystem},
 		connect.Method{Spec: workspaceServiceRelayCloudRequestSpec(), Handler: adapter.relayCloudRequest},
+		connect.Method{Spec: workspaceServicePrepareWorkspaceMigrationSpec(), Handler: adapter.prepareWorkspaceMigration},
+		connect.Method{Spec: workspaceServiceFreezeWorkspaceMigrationSpec(), Handler: adapter.freezeWorkspaceMigration},
+		connect.Method{Spec: workspaceServiceImportWorkspaceMigrationSpec(), Handler: adapter.importWorkspaceMigration},
+		connect.Method{Spec: workspaceServiceFinalizeWorkspaceMigrationSpec(), Handler: adapter.finalizeWorkspaceMigration},
+		connect.Method{Spec: workspaceServiceAbortWorkspaceMigrationSpec(), Handler: adapter.abortWorkspaceMigration},
 	)
 }
 
@@ -3251,6 +3414,10 @@ func (UnimplementedWorkspaceServiceHandler) DeleteWorkspaceSnapshot(context.Cont
 	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.WorkspaceService.DeleteWorkspaceSnapshot is not implemented")
 }
 
+func (UnimplementedWorkspaceServiceHandler) MigrateWorkspace(context.Context, *v1.MigrateWorkspaceRequest) (*v1.MigratedWorkspace, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.WorkspaceService.MigrateWorkspace is not implemented")
+}
+
 func (UnimplementedWorkspaceServiceHandler) RunCommand(context.Context, *v1.RunCommandRequest) (*v1.Command, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.WorkspaceService.RunCommand is not implemented")
 }
@@ -3329,6 +3496,26 @@ func (UnimplementedWorkspaceServiceHandler) UpgradeSystem(context.Context, *v1.W
 
 func (UnimplementedWorkspaceServiceHandler) RelayCloudRequest(context.Context, *v1.RelayCloudRequestRequest) (*v1.RelayCloudRequestResponse, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.WorkspaceService.RelayCloudRequest is not implemented")
+}
+
+func (UnimplementedWorkspaceServiceHandler) PrepareWorkspaceMigration(context.Context, *v1.PrepareWorkspaceMigrationRequest) (*v1.PrepareWorkspaceMigrationResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.WorkspaceService.PrepareWorkspaceMigration is not implemented")
+}
+
+func (UnimplementedWorkspaceServiceHandler) FreezeWorkspaceMigration(context.Context, *v1.FreezeWorkspaceMigrationRequest) (*v1.FreezeWorkspaceMigrationResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.WorkspaceService.FreezeWorkspaceMigration is not implemented")
+}
+
+func (UnimplementedWorkspaceServiceHandler) ImportWorkspaceMigration(context.Context, *v1.ImportWorkspaceMigrationRequest) (*v1.ImportWorkspaceMigrationResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.WorkspaceService.ImportWorkspaceMigration is not implemented")
+}
+
+func (UnimplementedWorkspaceServiceHandler) FinalizeWorkspaceMigration(context.Context, *v1.FinalizeWorkspaceMigrationRequest) (*v1.FinalizeWorkspaceMigrationResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.WorkspaceService.FinalizeWorkspaceMigration is not implemented")
+}
+
+func (UnimplementedWorkspaceServiceHandler) AbortWorkspaceMigration(context.Context, *v1.AbortWorkspaceMigrationRequest) (*v1.AbortWorkspaceMigrationResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.WorkspaceService.AbortWorkspaceMigration is not implemented")
 }
 
 type workspaceServiceClient struct {
@@ -3458,6 +3645,14 @@ func (c *workspaceServiceClient) ListWorkspaceSnapshots(ctx context.Context, req
 func (c *workspaceServiceClient) DeleteWorkspaceSnapshot(ctx context.Context, req *v1.DeleteWorkspaceSnapshotRequest) (*v1.DeleteWorkspaceSnapshotResponse, error) {
 	var res v1.DeleteWorkspaceSnapshotResponse
 	if err := c.client.CallUnary(ctx, workspaceServiceDeleteWorkspaceSnapshotSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *workspaceServiceClient) MigrateWorkspace(ctx context.Context, req *v1.MigrateWorkspaceRequest) (*v1.MigratedWorkspace, error) {
+	var res v1.MigratedWorkspace
+	if err := c.client.CallUnary(ctx, workspaceServiceMigrateWorkspaceSpec(), req, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil
@@ -3618,6 +3813,46 @@ func (c *workspaceServiceClient) UpgradeSystem(ctx context.Context, req *v1.Work
 func (c *workspaceServiceClient) RelayCloudRequest(ctx context.Context, req *v1.RelayCloudRequestRequest) (*v1.RelayCloudRequestResponse, error) {
 	var res v1.RelayCloudRequestResponse
 	if err := c.client.CallUnary(ctx, workspaceServiceRelayCloudRequestSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *workspaceServiceClient) PrepareWorkspaceMigration(ctx context.Context, req *v1.PrepareWorkspaceMigrationRequest) (*v1.PrepareWorkspaceMigrationResponse, error) {
+	var res v1.PrepareWorkspaceMigrationResponse
+	if err := c.client.CallUnary(ctx, workspaceServicePrepareWorkspaceMigrationSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *workspaceServiceClient) FreezeWorkspaceMigration(ctx context.Context, req *v1.FreezeWorkspaceMigrationRequest) (*v1.FreezeWorkspaceMigrationResponse, error) {
+	var res v1.FreezeWorkspaceMigrationResponse
+	if err := c.client.CallUnary(ctx, workspaceServiceFreezeWorkspaceMigrationSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *workspaceServiceClient) ImportWorkspaceMigration(ctx context.Context, req *v1.ImportWorkspaceMigrationRequest) (*v1.ImportWorkspaceMigrationResponse, error) {
+	var res v1.ImportWorkspaceMigrationResponse
+	if err := c.client.CallUnary(ctx, workspaceServiceImportWorkspaceMigrationSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *workspaceServiceClient) FinalizeWorkspaceMigration(ctx context.Context, req *v1.FinalizeWorkspaceMigrationRequest) (*v1.FinalizeWorkspaceMigrationResponse, error) {
+	var res v1.FinalizeWorkspaceMigrationResponse
+	if err := c.client.CallUnary(ctx, workspaceServiceFinalizeWorkspaceMigrationSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *workspaceServiceClient) AbortWorkspaceMigration(ctx context.Context, req *v1.AbortWorkspaceMigrationRequest) (*v1.AbortWorkspaceMigrationResponse, error) {
+	var res v1.AbortWorkspaceMigrationResponse
+	if err := c.client.CallUnary(ctx, workspaceServiceAbortWorkspaceMigrationSpec(), req, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil
@@ -3799,6 +4034,18 @@ func (h workspaceServiceHandler) deleteWorkspaceSnapshot(ctx context.Context, _ 
 		return err
 	}
 	res, err := h.svc.DeleteWorkspaceSnapshot(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h workspaceServiceHandler) migrateWorkspace(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.MigrateWorkspaceRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.MigrateWorkspace(ctx, &req)
 	if err != nil {
 		return err
 	}
@@ -4027,6 +4274,66 @@ func (h workspaceServiceHandler) relayCloudRequest(ctx context.Context, _ connec
 		return err
 	}
 	res, err := h.svc.RelayCloudRequest(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h workspaceServiceHandler) prepareWorkspaceMigration(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.PrepareWorkspaceMigrationRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.PrepareWorkspaceMigration(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h workspaceServiceHandler) freezeWorkspaceMigration(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.FreezeWorkspaceMigrationRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.FreezeWorkspaceMigration(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h workspaceServiceHandler) importWorkspaceMigration(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.ImportWorkspaceMigrationRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.ImportWorkspaceMigration(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h workspaceServiceHandler) finalizeWorkspaceMigration(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.FinalizeWorkspaceMigrationRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.FinalizeWorkspaceMigration(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h workspaceServiceHandler) abortWorkspaceMigration(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.AbortWorkspaceMigrationRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.AbortWorkspaceMigration(ctx, &req)
 	if err != nil {
 		return err
 	}
@@ -7718,8 +8025,9 @@ type CloudServiceClient interface {
 	// Cloud nodes: those that exist (being made, up, or being deleted), and
 	// with all, the deleted and failed ones of the last days.
 	ListCloudNodes(context.Context, *v1.ListCloudNodesRequest) (*v1.ListCloudNodesResponse, error)
-	// Delete a cloud node's server, which stops what it costs, and retire the
-	// node. Its running commands are lost.
+	// Live-migrate any active workspaces, running jobs, and sandboxes off a cloud
+	// node first (unless --force is passed), then delete its server to stop
+	// billing and retire the node.
 	DestroyCloudNode(context.Context, *v1.DestroyCloudNodeRequest) (*v1.CloudNode, error)
 	// Set a secret cloud nodes are made with: vultr (the Vultr API key),
 	// cladefsd-env (cladefsd's environment file: CLADEFSD_BUCKET,
@@ -7762,8 +8070,9 @@ type CloudServiceHandler interface {
 	// Cloud nodes: those that exist (being made, up, or being deleted), and
 	// with all, the deleted and failed ones of the last days.
 	ListCloudNodes(context.Context, *v1.ListCloudNodesRequest) (*v1.ListCloudNodesResponse, error)
-	// Delete a cloud node's server, which stops what it costs, and retire the
-	// node. Its running commands are lost.
+	// Live-migrate any active workspaces, running jobs, and sandboxes off a cloud
+	// node first (unless --force is passed), then delete its server to stop
+	// billing and retire the node.
 	DestroyCloudNode(context.Context, *v1.DestroyCloudNodeRequest) (*v1.CloudNode, error)
 	// Set a secret cloud nodes are made with: vultr (the Vultr API key),
 	// cladefsd-env (cladefsd's environment file: CLADEFSD_BUCKET,

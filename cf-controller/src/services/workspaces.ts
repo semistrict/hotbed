@@ -101,8 +101,8 @@ import {
 import { isCommandLive } from "../wakeups.ts";
 import { queryProfile } from "../profile-query.ts";
 import { sessionEndedError, type CommandRoute, type WorkspaceRow } from "../store/index.ts";
-
 import type { SharedBaseWithMeta } from "../store/cladefs.ts";
+import { migrateWorkspace } from "./migration.ts";
 
 const DEFAULT_COMMAND_LIMIT = 50;
 const BASE_CAPTURE_MAX_AGE_MS = 6 * 3600_000;
@@ -2088,35 +2088,67 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 			// past its limit); what the controller keeps of it serves a
 			// reader the worker cannot answer, gone or forgetful.
 			const reqOffset = Number(req.offset);
+			let nextOffset = req.offset;
 			let relayed = false;
 			let failed: unknown = null;
 			let host = "";
-			try {
-				const route = commandOf(req.id);
-				host = route.host;
-				for await (const chunk of ctrl.tunnel.callServerStream(
-					route.nodeId,
-					route.host,
-					"/hotbed.v1.WorkspaceService/FollowLog",
-					FollowLogRequestSchema,
-					req,
-					LogChunkSchema,
-					ctx.signal,
-				)) {
-					relayed = true;
-					yield chunk;
-				}
-				return;
-			} catch (err) {
-				failed = host ? fromWorkerError(host, err) : err;
-				const code = codeOf(failed);
-				if (
-					relayed ||
-					req.follow ||
-					req.wait ||
-					(code !== ErrorCode.WorkerUnreachable && code !== ErrorCode.NotFound)
-				) {
-					throw failed;
+			for (let hops = 0; hops < 4; hops++) {
+				let currentNodeId = "";
+				try {
+					const route = commandOf(req.id);
+					currentNodeId = route.nodeId;
+					host = route.host;
+					const fwdReq =
+						nextOffset === req.offset
+							? req
+							: create(FollowLogRequestSchema, { ...req, offset: nextOffset });
+					for await (const chunk of ctrl.tunnel.callServerStream(
+						route.nodeId,
+						route.host,
+						"/hotbed.v1.WorkspaceService/FollowLog",
+						FollowLogRequestSchema,
+						fwdReq,
+						LogChunkSchema,
+						ctx.signal,
+					)) {
+						relayed = true;
+						if (chunk.nextOffset > nextOffset) {
+							nextOffset = chunk.nextOffset;
+						}
+						yield chunk;
+					}
+					return;
+				} catch (err) {
+					failed = host ? fromWorkerError(host, err) : err;
+					const code = codeOf(failed);
+					// If the command live-migrated to another node, seamlessly follow
+					// its log stream on the new owner from the last yielded offset.
+					if (
+						(code === ErrorCode.WorkerUnreachable || code === ErrorCode.NotFound) &&
+						!ctx.signal.aborted
+					) {
+						try {
+							const wsId = ctrl.store.commands.view(req.id)?.cmd.workspaceId;
+							if (wsId) {
+								await ctrl.awaitMigrationCutover(wsId);
+							}
+							const latest = ctrl.store.commands.lookup(req.id);
+							if (latest.node !== currentNodeId) {
+								continue;
+							}
+						} catch {
+							// fall through
+						}
+					}
+					if (
+						relayed ||
+						req.follow ||
+						req.wait ||
+						(code !== ErrorCode.WorkerUnreachable && code !== ErrorCode.NotFound)
+					) {
+						throw failed;
+					}
+					break;
 				}
 			}
 			const stored = await ctrl.commands.readOutputChunks(req.id, reqOffset);
@@ -2204,10 +2236,13 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 		},
 
 		async queryOutput(req, ctx) {
-			const route = ctrl.store.commands.lookup(req.id);
-			if (route.session) ctrl.store.sessions.touch(route.session, ctrl.now());
-			const { host } = ensureOnlineWorker(route.node);
-			const nodeId = route.node;
+			const resolveCommandTarget = () => {
+				const r = ctrl.store.commands.lookup(req.id);
+				const { host } = ensureOnlineWorker(r.node);
+				return { route: r, nodeId: r.node, host };
+			};
+			let target = resolveCommandTarget();
+			if (target.route.session) ctrl.store.sessions.touch(target.route.session, ctrl.now());
 			const backfillFinished = (out: MessageShape<typeof OutputQuerySchema>) => {
 				if (out.state === CommandState.UNSPECIFIED) {
 					// Its worker has forgotten it, ended: history has how.
@@ -2240,12 +2275,16 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 
 			if ((!req.wait && !req.until) || req.timeoutSeconds < 0) {
 				// Retry once on a retryable WorkerUnreachable (e.g. brief worker
-				// tunnel reconnect/upgrade) so a plain read rides out reconnects.
+				// tunnel reconnect/upgrade or live migration cutover) so a plain
+				// read rides out reconnects and follows migrated commands.
 				for (let attempt = 0; attempt < 2; attempt++) {
+					if (attempt > 0) {
+						target = resolveCommandTarget();
+					}
 					try {
 						const out = await ctrl.tunnel.callUnary(
-							nodeId,
-							host,
+							target.nodeId,
+							target.host,
 							"/hotbed.v1.WorkspaceService/QueryOutput",
 							QueryOutputRequestSchema,
 							req,
@@ -2255,7 +2294,7 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 						);
 						return backfillFinished(out);
 					} catch (err) {
-						const werr = fromWorkerError(host, err);
+						const werr = fromWorkerError(target.host, err);
 						if (
 							attempt === 0 &&
 							werr.code === ErrorCode.WorkerUnreachable &&
@@ -2275,8 +2314,9 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 			}
 
 			// Slice waiting queries (--wait, --until) into bounded worker tunnel
-			// calls and ride out brief worker reconnects (e.g. auto-upgrade) within
-			// the caller's timeout budget so a dead socket never strands a wait.
+			// calls and ride out brief worker reconnects (e.g. auto-upgrade or
+			// live migration cutover) within the caller's timeout budget so a
+			// dead socket or moved workspace never strands a wait.
 			// The caller's own deadline (Connect-Timeout-Ms) bounds it too: the
 			// answer, or why there is none, goes back before the caller gives up,
 			// never racing it (a slow worker's last slice once ran past it, and
@@ -2292,6 +2332,7 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 			let unreachableSince = 0;
 
 			while (true) {
+				target = resolveCommandTarget();
 				const remainingMs = Math.max(0, deadline - Date.now());
 				const sliceSec = Math.max(
 					1,
@@ -2301,8 +2342,8 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 				sliceReq.timeoutSeconds = sliceSec;
 				try {
 					const out = await ctrl.tunnel.callUnary(
-						nodeId,
-						host,
+						target.nodeId,
+						target.host,
 						"/hotbed.v1.WorkspaceService/QueryOutput",
 						QueryOutputRequestSchema,
 						sliceReq,
@@ -2315,9 +2356,9 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 					if (out.waited !== "timeout" || Date.now() >= deadline || ctx.signal.aborted) {
 						return out;
 					}
-					if (route.session) ctrl.store.sessions.touch(route.session, ctrl.now());
+					if (target.route.session) ctrl.store.sessions.touch(target.route.session, ctrl.now());
 				} catch (err) {
-					const werr = fromWorkerError(host, err);
+					const werr = fromWorkerError(target.host, err);
 					if (werr.code === ErrorCode.WorkerUnreachable && werr.retryable && !ctx.signal.aborted) {
 						const now = Date.now();
 						if (unreachableSince === 0) unreachableSince = now;
@@ -2668,6 +2709,52 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 				ErrorCode.NotAuthorized,
 				"WorkspaceService.RelayCloudRequest is an internal controller-to-worker RPC",
 			).withSuggestion("use hotbed cloud, which relays its Vultr calls through a worker");
+		},
+
+		async migrateWorkspace(req, ctx) {
+			const caller = getCaller(ctx.values);
+			if (caller.role === "worker" || caller.orgRole === "viewer") {
+				throw hotbedError(ErrorCode.NotAuthorized, "workers and viewers cannot migrate workspaces");
+			}
+			return migrateWorkspace(ctrl, req.workspaceId, {
+				targetNode: req.targetNode,
+				signal: ctx.signal,
+			});
+		},
+
+		prepareWorkspaceMigration() {
+			throw hotbedError(
+				ErrorCode.NotAuthorized,
+				"WorkspaceService.PrepareWorkspaceMigration is an internal controller-to-worker RPC",
+			).withSuggestion("run `hotbed workspace migrate` or `hotbed node drain` instead");
+		},
+
+		freezeWorkspaceMigration() {
+			throw hotbedError(
+				ErrorCode.NotAuthorized,
+				"WorkspaceService.FreezeWorkspaceMigration is an internal controller-to-worker RPC",
+			).withSuggestion("run `hotbed workspace migrate` or `hotbed node drain` instead");
+		},
+
+		importWorkspaceMigration() {
+			throw hotbedError(
+				ErrorCode.NotAuthorized,
+				"WorkspaceService.ImportWorkspaceMigration is an internal controller-to-worker RPC",
+			).withSuggestion("run `hotbed workspace migrate` or `hotbed node drain` instead");
+		},
+
+		finalizeWorkspaceMigration() {
+			throw hotbedError(
+				ErrorCode.NotAuthorized,
+				"WorkspaceService.FinalizeWorkspaceMigration is an internal controller-to-worker RPC",
+			).withSuggestion("run `hotbed workspace migrate` or `hotbed node drain` instead");
+		},
+
+		abortWorkspaceMigration() {
+			throw hotbedError(
+				ErrorCode.NotAuthorized,
+				"WorkspaceService.AbortWorkspaceMigration is an internal controller-to-worker RPC",
+			).withSuggestion("run `hotbed workspace migrate` or `hotbed node drain` instead");
 		},
 	};
 

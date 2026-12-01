@@ -720,3 +720,53 @@ func (s *Service) UpgradeSystem(ctx context.Context, req *pb.WorkerUpgradeSystem
 	}
 	return s.E.UpgradeSystem(ctx, req)
 }
+
+func (s *Service) PrepareWorkspaceMigration(ctx context.Context, req *pb.PrepareWorkspaceMigrationRequest) (*pb.PrepareWorkspaceMigrationResponse, error) {
+	if !s.isController(ctx) {
+		return nil, api.Errorf(api.CodeNotAuthorized, "only the controller may migrate workspaces on this worker")
+	}
+	if err := validateID(req.GetWorkspaceId()); err != nil {
+		return nil, err
+	}
+	return s.E.PrepareWorkspaceMigration(ctx, req)
+}
+
+func (s *Service) FreezeWorkspaceMigration(ctx context.Context, req *pb.FreezeWorkspaceMigrationRequest) (*pb.FreezeWorkspaceMigrationResponse, error) {
+	if !s.isController(ctx) {
+		return nil, api.Errorf(api.CodeNotAuthorized, "only the controller may migrate workspaces on this worker")
+	}
+	if err := validateID(req.GetWorkspaceId()); err != nil {
+		return nil, err
+	}
+	return s.E.FreezeWorkspaceMigration(ctx, req)
+}
+
+func (s *Service) ImportWorkspaceMigration(ctx context.Context, req *pb.ImportWorkspaceMigrationRequest) (*pb.ImportWorkspaceMigrationResponse, error) {
+	if !s.isController(ctx) {
+		return nil, api.Errorf(api.CodeNotAuthorized, "only the controller may migrate workspaces on this worker")
+	}
+	if err := validateID(req.GetPayload().GetWorkspace().GetId()); err != nil {
+		return nil, err
+	}
+	return s.E.ImportWorkspaceMigration(ctx, req)
+}
+
+func (s *Service) FinalizeWorkspaceMigration(ctx context.Context, req *pb.FinalizeWorkspaceMigrationRequest) (*pb.FinalizeWorkspaceMigrationResponse, error) {
+	if !s.isController(ctx) {
+		return nil, api.Errorf(api.CodeNotAuthorized, "only the controller may migrate workspaces on this worker")
+	}
+	if err := validateID(req.GetWorkspaceId()); err != nil {
+		return nil, err
+	}
+	return s.E.FinalizeWorkspaceMigration(ctx, req)
+}
+
+func (s *Service) AbortWorkspaceMigration(ctx context.Context, req *pb.AbortWorkspaceMigrationRequest) (*pb.AbortWorkspaceMigrationResponse, error) {
+	if !s.isController(ctx) {
+		return nil, api.Errorf(api.CodeNotAuthorized, "only the controller may migrate workspaces on this worker")
+	}
+	if err := validateID(req.GetWorkspaceId()); err != nil {
+		return nil, err
+	}
+	return s.E.AbortWorkspaceMigration(ctx, req)
+}

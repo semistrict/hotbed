@@ -247,7 +247,9 @@ export interface PipeRequestHooks {
 	/** Authenticates the request; a Response refuses the pipe with it. */
 	authorize(request: Request): Promise<Response | null>;
 	/** The node holding workspace and its hostname; throws for one unknown or released. */
-	locate(workspace: string): { nodeId: string; host: string };
+	locate(
+		workspace: string,
+	): { nodeId: string; host: string } | Promise<{ nodeId: string; host: string }>;
 }
 
 /** What ControllerDO decides for serveProxy (/proxy/{workspace}/{port}/*). */
@@ -258,7 +260,11 @@ export interface ProxyRequestHooks {
 	 * Locates workspace's worker, touches session activity, and checks whether
 	 * the worker advertises the "http-proxy" capability.
 	 */
-	locate(workspace: string): { nodeId: string; host: string; supportsHttpProxy: boolean };
+	locate(
+		workspace: string,
+	):
+		| { nodeId: string; host: string; supportsHttpProxy: boolean }
+		| Promise<{ nodeId: string; host: string; supportsHttpProxy: boolean }>;
 }
 
 /** The controller's end of a pipe to a worker. */
@@ -1355,7 +1361,7 @@ export class WorkerTunnelHub {
 		let nodeId: string;
 		let host: string;
 		try {
-			({ nodeId, host } = hooks.locate(workspace));
+			({ nodeId, host } = await hooks.locate(workspace));
 		} catch (err) {
 			return Response.json(fromUnknownError(err).toJSON(), { status: 404 });
 		}
@@ -1828,7 +1834,7 @@ export class WorkerTunnelHub {
 		let host: string;
 		let supportsHttpProxy: boolean;
 		try {
-			({ nodeId, host, supportsHttpProxy } = hooks.locate(parsed.workspace));
+			({ nodeId, host, supportsHttpProxy } = await hooks.locate(parsed.workspace));
 		} catch (err) {
 			const he = fromUnknownError(err);
 			return Response.json(he.toJSON(), {

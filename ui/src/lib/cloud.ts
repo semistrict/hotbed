@@ -41,7 +41,10 @@ export function useCreateCloudNode() {
 export function useDestroyCloudNode() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (hostname: string) => clients.cloud.destroyCloudNode({ hostname }),
+    mutationFn: (arg: string | { hostname: string; force?: boolean }) => {
+      const req = typeof arg === "string" ? { hostname: arg } : { hostname: arg.hostname, force: Boolean(arg.force) };
+      return clients.cloud.destroyCloudNode(req);
+    },
     onSuccess: async () => {
       await qc.invalidateQueries({ queryKey: ["cloud-nodes"] });
       await qc.invalidateQueries({ queryKey: ["snapshot"] });

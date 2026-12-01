@@ -315,6 +315,22 @@ func (g *guestExecutor) trackLocked(unitName, wsID, cmdID, logPath string) {
 	}()
 }
 
+// unregister stops pumping unitName's guest log and detaches it from this
+// executor (used on source worker during live migration freeze/finalize).
+func (g *guestExecutor) unregister(unitName string) {
+	g.mu.Lock()
+	rc := g.cmds[unitName]
+	delete(g.cmds, unitName)
+	g.mu.Unlock()
+	if rc != nil {
+		rc.cancel()
+		select {
+		case <-rc.done:
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
 // Close stops every log pump and waits for them to end. Guest commands run
 // on: only their logs stop reaching the host until the worker restarts.
 func (g *guestExecutor) Close() {

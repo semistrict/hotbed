@@ -796,7 +796,8 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 				}
 				return null;
 			},
-			locate: (workspace: string) => {
+			locate: async (workspace: string) => {
+				await this.ctrl.awaitMigrationCutover(workspace);
 				const row = this.store.workspaces.get(workspace);
 				if (row.released) {
 					throw new HotbedError(ErrorCode.NotFound, `workspace ${workspace} was released`);
@@ -847,7 +848,8 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 					}
 					return null;
 				},
-				locate: (workspace) => {
+				locate: async (workspace) => {
+					await this.ctrl.awaitMigrationCutover(workspace);
 					const row = this.store.workspaces.get(workspace);
 					if (row.released) {
 						throw new HotbedError(ErrorCode.NotFound, `workspace ${workspace} was released`);

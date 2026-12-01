@@ -65,6 +65,7 @@ type Config struct {
 	ShutdownTimeout     time.Duration // max wait for clean Firecracker exit after Shutdown RPC
 	SyncShutdownTimeout time.Duration // max wait for guestd Shutdown(SyncFs=true) flush before killing VM
 	DisableNetwork      bool          // skip TAP/bridge setup (for isolated tests)
+	CPUTemplate         string        // optional static Firecracker CPU template (e.g. "T2A", "T2CL")
 }
 
 // Normalized returns a copy of c with defaults applied.

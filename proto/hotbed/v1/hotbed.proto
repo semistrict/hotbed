@@ -23,7 +23,7 @@ service ClusterService {
   };
   option (group) = {
     name: "node"
-    help: "Inspect or retire individual cluster worker nodes (show, retire)."
+    help: "Inspect, drain, uncordon, or retire individual cluster worker nodes (show, drain, uncordon, retire)."
   };
   option (group) = {
     name: "config"
@@ -59,7 +59,7 @@ service ClusterService {
     option (command) = {
       name: "nodes"
       read_only: true
-      format: "{{range .nodes}}{{pad 16 .hostname}}  {{with .resources}}{{pad 6 .arch}}  {{.cpus}} cpus{{else}}-       - cpus{{end}}{{if .online}}  online{{else}}  offline{{end}}{{with .cladefsStore}}{{if .mismatch}}  not on the cluster's cladefs bucket{{end}}{{end}}\n{{end}}"
+      format: "{{range .nodes}}{{pad 16 .hostname}}  {{with .resources}}{{pad 6 .arch}}  {{.cpus}} cpus{{else}}-       - cpus{{end}}{{if .online}}  online{{else}}  offline{{end}}{{if .draining}}  draining{{end}}{{with .cladefsStore}}{{if .mismatch}}  not on the cluster's cladefs bucket{{end}}{{end}}\n{{end}}"
     };
   }
   // GetBuild is the build the controller runs, for a platform: what a node
@@ -260,6 +260,22 @@ service ClusterService {
       format: "{{.hostname}}  retired"
     };
   }
+  // Cordon a node so no new work lands on it, and live-migrate every workspace,
+  // running job, and sandbox off it to compatible nodes in the cluster.
+  rpc DrainNode(DrainNodeRequest) returns (DrainNodeResponse) {
+    option (command) = {
+      name: "node drain"
+      waits: true
+      format: "{{.node}}  drained ({{.migratedCount}} migrated{{if .failedCount}}, {{.failedCount}} failed{{end}})\n{{range .workspaces}}  {{pad 16 .workspaceId}}  {{if .error}}FAILED: {{.error}}{{else}}{{.sourceNode}} -> {{.targetNode}}  {{if .live}}live (pause {{.pauseMillis}}ms){{else}}cold{{end}}  {{.commandsMoved}} cmd(s)  {{.durationMillis}}ms{{end}}\n{{end}}"
+    };
+  }
+  // Clear a node's draining/cordoned state so placement sends new work to it again.
+  rpc UncordonNode(UncordonNodeRequest) returns (Node) {
+    option (command) = {
+      name: "node uncordon"
+      format: "{{.hostname}}  ready"
+    };
+  }
   // Placement decisions, newest first: each candidate node with its cost
   // in parts, or why it was ruled out, and the node chosen. Kept a day.
   rpc ListPlacements(ListPlacementsRequest) returns (ListPlacementsResponse) {
@@ -444,6 +460,9 @@ service WorkspaceService {
   // DeleteWorkspaceSnapshot deletes a durable workspace snapshot and its
   // underlying cladefs bucket cell.
   rpc DeleteWorkspaceSnapshot(DeleteWorkspaceSnapshotRequest) returns (DeleteWorkspaceSnapshotResponse);
+  // MigrateWorkspace moves a workspace — including its live VM, running jobs,
+  // and sandboxes — from its current node to another compatible node.
+  rpc MigrateWorkspace(MigrateWorkspaceRequest) returns (MigratedWorkspace);
   rpc RunCommand(RunCommandRequest) returns (Command);
   // OpenShell issues a single-use, short-lived SSH ticket for an interactive
   // shell (or command) in a workspace on this worker.
@@ -574,6 +593,12 @@ service WorkspaceService {
   // providers' API hosts (EngineConfig.RelayHosts). Called only by the
   // controller (CloudService).
   rpc RelayCloudRequest(RelayCloudRequestRequest) returns (RelayCloudRequestResponse);
+  // Controller-to-worker live migration protocol RPCs (invoked only by the controller).
+  rpc PrepareWorkspaceMigration(PrepareWorkspaceMigrationRequest) returns (PrepareWorkspaceMigrationResponse);
+  rpc FreezeWorkspaceMigration(FreezeWorkspaceMigrationRequest) returns (FreezeWorkspaceMigrationResponse);
+  rpc ImportWorkspaceMigration(ImportWorkspaceMigrationRequest) returns (ImportWorkspaceMigrationResponse);
+  rpc FinalizeWorkspaceMigration(FinalizeWorkspaceMigrationRequest) returns (FinalizeWorkspaceMigrationResponse);
+  rpc AbortWorkspaceMigration(AbortWorkspaceMigrationRequest) returns (AbortWorkspaceMigrationResponse);
 }
 
 message RelayCloudRequestRequest {
@@ -620,9 +645,15 @@ message Resources {
   // reads from kernel (a Mac's is "Darwin <release>").
   string os = 10;
   // Optional feature capabilities advertised by this worker build (e.g.
-  // "snapshots", "http-proxy") so the controller never sends features an
-  // older worker build would silently ignore during rolling deploys.
+  // "snapshots", "http-proxy", "live-migrate") so the controller never sends
+  // features an older worker build would silently ignore during rolling deploys.
   repeated string capabilities = 11;
+  // Host CPU vendor string (e.g. "AuthenticAMD", "GenuineIntel", "Apple") used
+  // to verify live-migration CPU compatibility across nodes.
+  string cpu_vendor = 12;
+  // Static Firecracker CPU template applied to newly booted VMs on this node
+  // (e.g. "T2A" on AMD, "T2CL" on Intel; empty for host passthrough).
+  string cpu_template = 13;
 }
 
 // CladefsCell identifies a cladefsd cell (and optionally an uploaded version)
@@ -785,6 +816,10 @@ message Node {
   // cluster's; unset for a node that runs no cladefs daemon, or a worker
   // older than the report.
   CladefsStore cladefs_store = 21;
+  // True when the node has been cordoned/drained so placement sends no new work to it.
+  bool draining = 22;
+  // Why the node was drained/cordoned, if set.
+  string drain_reason = 23;
 }
 
 // Cumulative cladefsd object-store (R2) counters since daemon start.
@@ -3705,6 +3740,182 @@ message RetireNodeRequest {
   // Its host name or ID.
   string node = 1 [(param) = {positional: true}];
 }
+
+message DrainNodeRequest {
+  // Its host name or ID.
+  string node = 1 [(param) = {
+    positional: true
+    required: true
+  }];
+  // Optional destination node hostname or ID to migrate all workspaces onto.
+  // When empty, the controller chooses the best compatible target per workspace.
+  string to = 2;
+  // Why the node is being drained (recorded in node drain_reason and events).
+  string reason = 3;
+  // Do not leave the node cordoned after draining finishes.
+  bool no_cordon = 4;
+}
+
+message DrainNodeResponse {
+  // Hostname of the drained node.
+  string node = 1;
+  // True when the node is currently cordoned/draining.
+  bool draining = 2;
+  int32 migrated_count = 3;
+  int32 failed_count = 4;
+  repeated MigratedWorkspace workspaces = 5;
+}
+
+message UncordonNodeRequest {
+  // Its host name or ID.
+  string node = 1 [(param) = {
+    positional: true
+    required: true
+  }];
+}
+
+message MigrateWorkspaceRequest {
+  // Workspace ID to migrate.
+  string workspace_id = 1;
+  // Optional destination node hostname or ID; when empty, controller picks the best fit.
+  string target_node = 2;
+}
+
+message MigratedWorkspace {
+  string workspace_id = 1;
+  string session_id = 2;
+  string source_node = 3;
+  string target_node = 4;
+  // True when a running VM (and its live guest processes/sandboxes) was live-migrated;
+  // false for a cold disk-only workspace move.
+  bool live = 5;
+  // Guest pause/cutover duration in milliseconds (0 for cold migration).
+  int64 pause_millis = 6;
+  // Total end-to-end migration wall time in milliseconds.
+  int64 duration_millis = 7;
+  // Number of live and queued commands moved with the workspace.
+  int32 commands_moved = 8;
+  // Non-empty if migrating this workspace failed (used in DrainNodeResponse).
+  string error = 9;
+}
+
+// Network allocation carried across live VM migration so the target node can
+// preserve the guest's IPv4 address (or reconfigure eth0 on rare collision).
+message MigratedNet {
+  string guest_ip = 1;
+  string gateway_ip = 2;
+  string netmask = 3;
+  string guest_mac = 4;
+}
+
+// Live VM snapshot state transferred during workspace live migration.
+message MigratedVM {
+  // Firecracker microVM state file bytes (registers, KVM state, virtio devices).
+  bytes vm_state = 1;
+  // Bucket-backed memory cell version created by memory_backend::persist().
+  CladefsCell memory_cell = 2;
+  int32 vcpus = 3;
+  int32 mem_mib = 4;
+  string cpu_template = 5;
+  MigratedNet net = 6;
+  bool vm_used = 7;
+  // Custom VM boot sizing requested for this VM (0 means host default).
+  int32 boot_vcpus = 8;
+  int32 boot_mem_mib = 9;
+}
+
+// One live or queued command transferred with its workspace during migration.
+message MigratedCommand {
+  Command command = 1;
+  string repo_id = 2;
+  string project = 3;
+  string agent = 4;
+  string dir = 5;
+  repeated string env = 6;
+  int64 peak_memory_bytes = 7;
+  int64 peak_held_bytes = 8;
+  int64 synced_at_offset = 9;
+  bool no_capture = 10;
+  int64 setup_revision = 11;
+  map<string, string> setup_step_hashes = 12;
+  int64 waited_at = 13;
+  int64 uncounted_wait_ms = 14;
+  int64 uncounted_wait_since = 15;
+}
+
+// Full workspace + live/queued commands + optional live VM state moved between workers.
+message MigrationPayload {
+  Workspace workspace = 1;
+  repeated MigratedCommand commands = 2;
+  CladefsCell disk_cell = 3;
+  uint64 disk_capacity_bytes = 4;
+  int64 disk_reserve_bytes = 5;
+  string base_key = 6;
+  int64 scratch_epoch = 7;
+  map<string, string> step_hashes = 8;
+  string setup_hash = 9;
+  map<string, string> failed_step_hashes = 10;
+  string note = 11;
+  string throwaway_command = 12;
+  string base_snapshot = 13;
+  // Present when the workspace has a running VM being live-migrated; nil for cold moves.
+  MigratedVM vm = 14;
+}
+
+message PrepareWorkspaceMigrationRequest {
+  string workspace_id = 1;
+  // Fencing token for promoting an ephemeral disk cell (or memory cell) on source.
+  uint64 fencing_token = 2;
+}
+
+message PrepareWorkspaceMigrationResponse {
+  string workspace_id = 1;
+  bool has_live_vm = 2;
+  int32 vm_vcpus = 3;
+  int32 vm_mem_mib = 4;
+  string cpu_vendor = 5;
+  string cpu_template = 6;
+  int64 resident_memory_bytes = 7;
+  int64 disk_bytes = 8;
+  int64 precopy_millis = 9;
+  int32 live_commands = 10;
+}
+
+message FreezeWorkspaceMigrationRequest {
+  string workspace_id = 1;
+  uint64 fencing_token = 2;
+}
+
+message FreezeWorkspaceMigrationResponse {
+  MigrationPayload payload = 1;
+  int64 freeze_millis = 2;
+}
+
+message ImportWorkspaceMigrationRequest {
+  MigrationPayload payload = 1;
+  // Fresh strictly higher fencing token for target's TakeCell + PlaceCell.
+  uint64 fencing_token = 2;
+}
+
+message ImportWorkspaceMigrationResponse {
+  Workspace workspace = 1;
+  repeated Command commands = 2;
+  int64 restore_millis = 3;
+}
+
+message FinalizeWorkspaceMigrationRequest {
+  string workspace_id = 1;
+}
+
+message FinalizeWorkspaceMigrationResponse {}
+
+message AbortWorkspaceMigrationRequest {
+  string workspace_id = 1;
+  // If >0, re-fence the disk cell on source with this token before reopening.
+  uint64 fencing_token = 2;
+}
+
+message AbortWorkspaceMigrationResponse {}
 
 message GetNodeRequest {
   // Its host name or ID.
@@ -8013,12 +8224,14 @@ service CloudService {
       format: "{{range .nodes}}{{pad 18 .hostname}}  {{pad 10 (state .state)}}  {{pad 16 .plan}}  {{pad 4 .region}}  ${{printf \"%.3f\" .hourlyUsd}}/h  ${{printf \"%.2f\" .costUsd}} so far{{with .ip}}  {{.}}{{end}}{{with .detail}}  {{.}}{{end}}\n{{else}}(no cloud nodes)\n{{end}}"
     };
   }
-  // Delete a cloud node's server, which stops what it costs, and retire the
-  // node. Its running commands are lost.
+  // Live-migrate any active workspaces, running jobs, and sandboxes off a cloud
+  // node first (unless --force is passed), then delete its server to stop
+  // billing and retire the node.
   rpc DestroyCloudNode(DestroyCloudNodeRequest) returns (CloudNode) {
     option (command) = {
       name: "cloud destroy"
       session: true
+      waits: true
       destructive: true
       format: "{{.hostname}}  {{state .state}}{{with .detail}}  ({{.}}){{end}}"
     };
@@ -8077,6 +8290,8 @@ enum CloudNodeState {
   // It never came up (detail says why). Its server is kept for a look until
   // its idle_destroy_after passes (30m when that is 0), then deleted.
   CLOUD_NODE_STATE_FAILED = 6;
+  // Live workspaces, jobs, and sandboxes are being migrated off before deletion.
+  CLOUD_NODE_STATE_DRAINING = 7;
 }
 
 // A worker on a rented server.
@@ -8183,6 +8398,8 @@ message DestroyCloudNodeRequest {
     hidden: true
     default: "named_session"
   }];
+  // Skip live-migrating workspaces/sandboxes off the node and destroy the server immediately.
+  bool force = 3;
 }
 
 // A secret cloud nodes are made with; its value is never returned.
