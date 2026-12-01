@@ -295,6 +295,45 @@ func TestBuildFirecrackerConfig(t *testing.T) {
 	if raw, err := json.Marshal(toolsFC); err != nil || strings.Contains(string(raw), "pmem") {
 		t.Fatalf("Firecracker config holds a pmem device (%v): %s", err, raw)
 	}
+
+	// Default initramfs (.cpio) boot omits virtio-blk drives so Firecracker
+	// snapshots carry no host drive paths, yet MUST still serialize an empty
+	// "drives":[] JSON array (Firecracker v1.18 rejects both missing "drives"
+	// and "drives":null; board 15440).
+	initrdFC := mgr.BuildFirecrackerConfig(LaunchSpec{
+		ID:            "ws-initrd",
+		CellHostPath:  "/mnt/cells/ws-initrd",
+		CladefsVMSock: "/run/cladefsd/vm.sock",
+		ToolsDiskPath: "/var/lib/hotbed/vms/_tools/guestd-abc123.cpio",
+	}, 7, "/run/hotbed/vms/ws-initrd/vsock.sock", netAlloc)
+	if !strings.Contains(initrdFC.BootSource.BootArgs, "rdinit=/hotbed-guestd") {
+		t.Fatalf("initramfs boot_args missing rdinit=/hotbed-guestd: %q", initrdFC.BootSource.BootArgs)
+	}
+	if strings.Contains(initrdFC.BootSource.BootArgs, " init=/hotbed-guestd") {
+		t.Fatalf("initramfs boot_args must use rdinit, not init: %q", initrdFC.BootSource.BootArgs)
+	}
+	if initrdFC.BootSource.InitrdPath != "/var/lib/hotbed/vms/_tools/guestd-abc123.cpio" {
+		t.Fatalf("initrd_path = %q, want .cpio path", initrdFC.BootSource.InitrdPath)
+	}
+	initrdJSON, err := json.Marshal(initrdFC)
+	if err != nil {
+		t.Fatalf("marshal initrdFC: %v", err)
+	}
+	if !strings.Contains(string(initrdJSON), `"drives":[]`) {
+		t.Fatalf("initramfs Firecracker JSON must include empty drives array: %s", string(initrdJSON))
+	}
+	if !strings.Contains(string(initrdJSON), `"initrd_path":"/var/lib/hotbed/vms/_tools/guestd-abc123.cpio"`) {
+		t.Fatalf("initramfs Firecracker JSON missing initrd_path: %s", string(initrdJSON))
+	}
+	// Even a zero-value FirecrackerConfig (nil Drives/Cladefs) must marshal
+	// required slice fields as [] rather than null.
+	zeroJSON, err := json.Marshal(FirecrackerConfig{})
+	if err != nil {
+		t.Fatalf("marshal zero FirecrackerConfig: %v", err)
+	}
+	if !strings.Contains(string(zeroJSON), `"drives":[]`) || !strings.Contains(string(zeroJSON), `"cladefs":[]`) {
+		t.Fatalf("zero FirecrackerConfig must encode empty arrays for drives and cladefs: %s", string(zeroJSON))
+	}
 }
 
 func shortSockDir(t *testing.T) string {
@@ -1699,6 +1738,58 @@ func TestFirecrackerMappingsMemoryBackendLifecycleAndFullRAM(t *testing.T) {
 	}
 	if !slices.Equal(store.deletedIDs, []string{"0/901", "0/902"}) {
 		t.Fatalf("deletedIDs after launch failure = %v, want [0/901 0/902]", store.deletedIDs)
+	}
+
+	// Early Firecracker exit AFTER launcher.Start succeeds (before Firecracker
+	// connects to ServeMemory, e.g. invalid vm.json) tears down via Free rather
+	// than Boot's freeResources. Free must still wake and remove MemoryBackendSock
+	// so cladefsd releases the cell before deleteMemoryCell gives up on EBUSY.
+	wokeEarlyExit := make(chan struct{}, 1)
+	var servedEarlySock string
+	store.mu.Lock()
+	store.busyLeft["0/903"] = 100 // stays EBUSY until ServeMemory listener is woken
+	store.onServe = func(sock string) error {
+		servedEarlySock = sock
+		l, err := net.Listen("unix", sock)
+		if err != nil {
+			return err
+		}
+		go func() {
+			defer l.Close()
+			if c, err := l.Accept(); err == nil {
+				_ = c.Close()
+				store.mu.Lock()
+				store.busyLeft["0/903"] = 0
+				store.mu.Unlock()
+				wokeEarlyExit <- struct{}{}
+			}
+		}()
+		return nil
+	}
+	store.mu.Unlock()
+	mgrEarlyExit, err := NewManager(Config{
+		FirecrackerBin: fcBin,
+		RunDir:         shortSockDir(t),
+		DisableNetwork: true,
+		DefaultMemMiB:  4096,
+		BootTimeout:    2 * time.Second,
+	}, WithLauncher(&exitingLauncher{exitCode: 1}), WithMemoryCells(store), fakeToolsDiskOpt(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgrEarlyExit.Start(ctx, LaunchSpec{ID: "ws-early-exit", CellHostPath: "0/32", CladefsVMSock: cladefsVMSock}); err == nil {
+		t.Fatal("expected early-exit boot failure")
+	}
+	select {
+	case <-wokeEarlyExit:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected Free to wake ServeMemory listener socket on early Firecracker exit")
+	}
+	if _, err := os.Stat(servedEarlySock); !os.IsNotExist(err) {
+		t.Fatalf("expected ServeMemory socket %s removed after early Firecracker exit, stat err=%v", servedEarlySock, err)
+	}
+	if !slices.Equal(store.deletedIDs, []string{"0/901", "0/902", "0/903"}) {
+		t.Fatalf("deletedIDs after early Firecracker exit = %v, want [0/901 0/902 0/903]", store.deletedIDs)
 	}
 }
 

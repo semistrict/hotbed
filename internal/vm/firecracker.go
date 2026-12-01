@@ -119,22 +119,13 @@ func (f *firecrackerVMM) Boot(ctx context.Context, m Machine, spec LaunchSpec, c
 			return Booted{}, fmt.Errorf("vm %s: alloc network: %w", m.ID, err)
 		}
 	}
-	var memSock string
 	freeResources := func() {
 		if f.net != nil && b.Net.TAPName != "" {
 			cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			f.net.ReleaseTAP(cctx, b.Net)
 			cancel()
 		}
-		if memSock != "" {
-			// Wake cladefsd's ServeMemory accept loop immediately so it drops
-			// the cell handle before DeleteMemoryCell instead of waiting for
-			// connect_deadline_ms.
-			if c, err := net.DialTimeout("unix", memSock, 500*time.Millisecond); err == nil {
-				_ = c.Close()
-			}
-			_ = os.Remove(memSock)
-		}
+		wakeAndRemoveMemorySock(b.MemoryBackendSock)
 		if b.MemoryCell != "" {
 			cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			f.deleteMemoryCell(cctx, m.ID, b.MemoryCell)
@@ -168,7 +159,7 @@ func (f *firecrackerVMM) Boot(ctx context.Context, m Machine, spec LaunchSpec, c
 				freeResources()
 				return Booted{}, fmt.Errorf("vm %s: serve memory cell %s: %w", m.ID, memCell, err)
 			}
-			memSock = sockPath
+			b.MemoryBackendSock = sockPath
 			spec.MemoryBackendSock = sockPath
 		case fcMemCell:
 			_, memMiB := cfg.size(spec)
@@ -270,9 +261,26 @@ func (f *firecrackerVMM) Free(ctx context.Context, m Machine, b Booted) {
 			f.net.ReleaseTAPByVMID(ctx, m.ID)
 		}
 	}
+	wakeAndRemoveMemorySock(b.MemoryBackendSock)
 	if b.MemoryCell != "" {
 		f.deleteMemoryCell(ctx, m.ID, b.MemoryCell)
 	}
+}
+
+// wakeAndRemoveMemorySock wakes cladefsd's ServeMemory accept loop immediately
+// so it drops the cell handle before DeleteMemoryCell instead of waiting for
+// memoryBackendConnectDeadline (15s), which outlasts deleteMemoryCell's retry
+// backoff if Firecracker crashes before connecting (e.g. bad config). When
+// Firecracker already connected and exited, DialTimeout fails immediately with
+// ENOENT/ECONNREFUSED and os.Remove cleans up any leftover socket file.
+func wakeAndRemoveMemorySock(sockPath string) {
+	if sockPath == "" {
+		return
+	}
+	if c, err := net.DialTimeout("unix", sockPath, 500*time.Millisecond); err == nil {
+		_ = c.Close()
+	}
+	_ = os.Remove(sockPath)
 }
 
 // deleteMemoryCell deletes a VM's ephemeral memory cell, retrying briefly on
@@ -411,8 +419,11 @@ const MaxFirecrackerMemoryCellMiB = 64 * 1024
 // FirecrackerConfig matches Firecracker's --config-file JSON schema (including
 // cladefs's virtio-extent "cladefs" device array).
 type FirecrackerConfig struct {
-	BootSource    fcBootSource     `json:"boot-source"`
-	Drives        []fcDrive        `json:"drives,omitempty"`
+	BootSource fcBootSource `json:"boot-source"`
+	// Drives is required by Firecracker's JSON schema even when booting from
+	// initrd_path with no virtio-blk drives (must serialize as "drives": [],
+	// never omitted and never null; board 15440).
+	Drives        []fcDrive        `json:"drives"`
 	MachineConfig fcMachineConfig  `json:"machine-config"`
 	Vsock         fcVsock          `json:"vsock"`
 	NetInterfaces []fcNetInterface `json:"network-interfaces,omitempty"`
@@ -420,6 +431,20 @@ type FirecrackerConfig struct {
 	MemoryBackend *fcMemoryBackend `json:"memory-backend,omitempty"`
 	MemoryCell    *fcMemoryCell    `json:"memory-cell,omitempty"`
 	Cladefs       []fcCladefs      `json:"cladefs"`
+}
+
+// MarshalJSON ensures required slice fields always encode as JSON arrays ("[]")
+// rather than null even if left nil on a FirecrackerConfig value.
+func (c FirecrackerConfig) MarshalJSON() ([]byte, error) {
+	type alias FirecrackerConfig
+	a := alias(c)
+	if a.Drives == nil {
+		a.Drives = []fcDrive{}
+	}
+	if a.Cladefs == nil {
+		a.Cladefs = []fcCladefs{}
+	}
+	return json.Marshal(a)
 }
 
 type fcDrive struct {
@@ -517,7 +542,7 @@ func firecrackerConfig(cfg Config, spec LaunchSpec, cid uint32, vsockUDS string,
 	// Legacy/test callers passing an explicit .ext4 tools disk keep virtio-blk.
 	useInitrd := strings.HasSuffix(spec.ToolsDiskPath, ".cpio")
 	initArg := "init=/hotbed-guestd"
-	var drives []fcDrive
+	drives := []fcDrive{}
 	var initrdPath string
 	if useInitrd {
 		initArg = "rdinit=/hotbed-guestd"

@@ -81,6 +81,11 @@ type Booted struct {
 	// ("<tenant>/<cell>") backing guest RAM on Firecracker builds that
 	// require memory-cell (cladefs-78575dda+); empty when unused.
 	MemoryCell string
+	// MemoryBackendSock is the per-VM cladefsd ServeMemory Unix socket path
+	// when using Firecracker's Mappings memory-backend; Free wakes and removes
+	// it before deleting MemoryCell so an early Firecracker exit before
+	// connecting does not leave ServeMemory holding the cell busy.
+	MemoryBackendSock string
 	// VCPUs and MemMiB are the size it booted at.
 	VCPUs  int
 	MemMiB int

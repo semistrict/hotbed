@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net"
 	"os"
 	"path/filepath"
 	"time"
@@ -138,19 +137,13 @@ func (f *firecrackerVMM) RestoreMigrated(ctx context.Context, m Machine, spec Re
 		_ = os.Remove(fmt.Sprintf("%s_%d", b.VsockUDS, CladefsExtentStreamPort))
 	}
 
-	var memSock string
 	freeResources := func() {
 		if f.net != nil && b.Net.TAPName != "" {
 			cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			f.net.ReleaseTAP(cctx, b.Net)
 			cancel()
 		}
-		if memSock != "" {
-			if c, err := net.DialTimeout("unix", memSock, 500*time.Millisecond); err == nil {
-				_ = c.Close()
-			}
-			_ = os.Remove(memSock)
-		}
+		wakeAndRemoveMemorySock(b.MemoryBackendSock)
 		if b.MemoryCell != "" {
 			cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			f.deleteMemoryCell(cctx, m.ID, b.MemoryCell)
@@ -179,7 +172,7 @@ func (f *firecrackerVMM) RestoreMigrated(ctx context.Context, m Machine, spec Re
 		freeResources()
 		return Booted{}, fmt.Errorf("vm %s: serve forked memory cell %s: %w", m.ID, memCell, err)
 	}
-	memSock = sockPath
+	b.MemoryBackendSock = sockPath
 
 	statePath := filepath.Join(m.Dir, "restore.state")
 	if err := os.WriteFile(statePath, spec.VMStateBytes, 0o644); err != nil {
@@ -245,7 +238,7 @@ func (f *firecrackerVMM) RestoreMigrated(ctx context.Context, m Machine, spec Re
 	}
 	loadReq := fcLoadSnapshotRequest{
 		SnapshotPath:     statePath,
-		MemBackend:       fcMemoryBackend{BackendType: "Mappings", BackendPath: memSock},
+		MemBackend:       fcMemoryBackend{BackendType: "Mappings", BackendPath: b.MemoryBackendSock},
 		ResumeVM:         true,
 		ClockRealtime:    true,
 		VsockOverride:    &fcVsockOverride{UDSPath: b.VsockUDS},
@@ -484,8 +477,8 @@ func (m *Manager) RestoreMigratedVM(ctx context.Context, spec RestoreSpec) (*Ins
 		cleanupOnErr(Booted{})
 		return nil, err
 	}
-	meta.VsockUDS, meta.APISock, meta.Net, meta.FirecrackerLog, meta.MemoryCell, meta.VCPUs, meta.MemMiB, meta.CPUTemplate =
-		b.VsockUDS, b.APISock, b.Net, b.FirecrackerLog, b.MemoryCell, b.VCPUs, b.MemMiB, b.CPUTemplate
+	meta.VsockUDS, meta.APISock, meta.Net, meta.FirecrackerLog, meta.MemoryCell, meta.MemoryBackendSock, meta.VCPUs, meta.MemMiB, meta.CPUTemplate =
+		b.VsockUDS, b.APISock, b.Net, b.FirecrackerLog, b.MemoryCell, b.MemoryBackendSock, b.VCPUs, b.MemMiB, b.CPUTemplate
 
 	stopOnErr := func(cause error) (*Instance, error) {
 		stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), m.stopTimeout())
@@ -539,8 +532,9 @@ func (m *Manager) RestoreMigratedVM(ctx context.Context, spec RestoreSpec) (*Ins
 		GuestCID:       cid,
 		Net:            b.Net,
 		Client:         client,
-		StartedAt:      now,
-		MemoryCell:     b.MemoryCell,
+		StartedAt:         now,
+		MemoryCell:        b.MemoryCell,
+		MemoryBackendSock: b.MemoryBackendSock,
 		VCPUs:          b.VCPUs,
 		MemMiB:         b.MemMiB,
 		CPUTemplate:    b.CPUTemplate,

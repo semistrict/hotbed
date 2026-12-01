@@ -55,8 +55,9 @@ type Instance struct {
 	Net            NetAlloc
 	Client         *guestd.Client
 	StartedAt      time.Time
-	ToolsDiskPath  string
-	MemoryCell     string
+	ToolsDiskPath     string
+	MemoryCell        string
+	MemoryBackendSock string
 	// VCPUs and MemMiB are the size it booted at, as its guest sees it.
 	VCPUs       int
 	MemMiB      int
@@ -108,8 +109,9 @@ type vmMeta struct {
 	GuestCID       uint32    `json:"guestCID"`
 	Net            NetAlloc  `json:"net"`
 	StartedAt      time.Time `json:"startedAt"`
-	ToolsDiskPath  string    `json:"toolsDiskPath,omitempty"`
-	MemoryCell     string    `json:"memoryCell,omitempty"`
+	ToolsDiskPath     string    `json:"toolsDiskPath,omitempty"`
+	MemoryCell        string    `json:"memoryCell,omitempty"`
+	MemoryBackendSock string    `json:"memoryBackendSock,omitempty"`
 	VCPUs          int       `json:"vcpus,omitempty"`
 	MemMiB         int       `json:"memMiB,omitempty"`
 	CPUTemplate    string    `json:"cpuTemplate,omitempty"`
@@ -246,15 +248,16 @@ func (inst *Instance) machine() Machine {
 // booted is what inst's boot took.
 func (inst *Instance) booted() Booted {
 	return Booted{
-		VsockUDS:       inst.VsockUDS,
-		APISock:        inst.APISock,
-		Net:            inst.Net,
-		ToolsDiskPath:  inst.ToolsDiskPath,
-		FirecrackerLog: inst.FirecrackerLog,
-		MemoryCell:     inst.MemoryCell,
-		VCPUs:          inst.VCPUs,
-		MemMiB:         inst.MemMiB,
-		CPUTemplate:    inst.CPUTemplate,
+		VsockUDS:          inst.VsockUDS,
+		APISock:           inst.APISock,
+		Net:               inst.Net,
+		ToolsDiskPath:     inst.ToolsDiskPath,
+		FirecrackerLog:    inst.FirecrackerLog,
+		MemoryCell:        inst.MemoryCell,
+		MemoryBackendSock: inst.MemoryBackendSock,
+		VCPUs:             inst.VCPUs,
+		MemMiB:            inst.MemMiB,
+		CPUTemplate:       inst.CPUTemplate,
 	}
 }
 
@@ -264,15 +267,16 @@ func (meta vmMeta) machine(dir string) Machine {
 
 func (meta vmMeta) booted() Booted {
 	return Booted{
-		VsockUDS:       meta.VsockUDS,
-		APISock:        meta.APISock,
-		Net:            meta.Net,
-		ToolsDiskPath:  meta.ToolsDiskPath,
-		FirecrackerLog: meta.FirecrackerLog,
-		MemoryCell:     meta.MemoryCell,
-		VCPUs:          meta.VCPUs,
-		MemMiB:         meta.MemMiB,
-		CPUTemplate:    meta.CPUTemplate,
+		VsockUDS:          meta.VsockUDS,
+		APISock:           meta.APISock,
+		Net:               meta.Net,
+		ToolsDiskPath:     meta.ToolsDiskPath,
+		FirecrackerLog:    meta.FirecrackerLog,
+		MemoryCell:        meta.MemoryCell,
+		MemoryBackendSock: meta.MemoryBackendSock,
+		VCPUs:             meta.VCPUs,
+		MemMiB:            meta.MemMiB,
+		CPUTemplate:       meta.CPUTemplate,
 	}
 }
 
@@ -408,7 +412,8 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 	}
 	launched := time.Now()
 	boot.Launch = launched.Sub(launching)
-	meta.VsockUDS, meta.APISock, meta.Net, meta.ToolsDiskPath, meta.FirecrackerLog, meta.MemoryCell, meta.VCPUs, meta.MemMiB, meta.CPUTemplate = b.VsockUDS, b.APISock, b.Net, b.ToolsDiskPath, b.FirecrackerLog, b.MemoryCell, b.VCPUs, b.MemMiB, b.CPUTemplate
+	meta.VsockUDS, meta.APISock, meta.Net, meta.ToolsDiskPath, meta.FirecrackerLog, meta.MemoryCell, meta.MemoryBackendSock, meta.VCPUs, meta.MemMiB, meta.CPUTemplate =
+		b.VsockUDS, b.APISock, b.Net, b.ToolsDiskPath, b.FirecrackerLog, b.MemoryCell, b.MemoryBackendSock, b.VCPUs, b.MemMiB, b.CPUTemplate
 
 	// Until the VM is confirmed gone, keep its metadata for the orphan
 	// reaper: stop it on any failure from here on.
@@ -474,8 +479,9 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 		Net:            b.Net,
 		Client:         client,
 		StartedAt:      now,
-		ToolsDiskPath:  b.ToolsDiskPath,
-		MemoryCell:     b.MemoryCell,
+		ToolsDiskPath:     b.ToolsDiskPath,
+		MemoryCell:        b.MemoryCell,
+		MemoryBackendSock: b.MemoryBackendSock,
 		VCPUs:          b.VCPUs,
 		MemMiB:         b.MemMiB,
 		CPUTemplate:    b.CPUTemplate,
@@ -731,8 +737,9 @@ func (m *Manager) Reconnect(ctx context.Context) (int, error) {
 			Net:            meta.Net,
 			Client:         client,
 			StartedAt:      meta.StartedAt,
-			ToolsDiskPath:  meta.ToolsDiskPath,
-			MemoryCell:     meta.MemoryCell,
+			ToolsDiskPath:     meta.ToolsDiskPath,
+			MemoryCell:        meta.MemoryCell,
+			MemoryBackendSock: meta.MemoryBackendSock,
 			VCPUs:          meta.VCPUs,
 			MemMiB:         meta.MemMiB,
 			CPUTemplate:    meta.CPUTemplate,
