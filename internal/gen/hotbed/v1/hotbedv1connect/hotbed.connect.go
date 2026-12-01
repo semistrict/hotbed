@@ -529,6 +529,9 @@ const (
 	// CloudServiceListCloudNodesProcedure is the procedure name of the CloudService's ListCloudNodes
 	// RPC.
 	CloudServiceListCloudNodesProcedure = "/hotbed.v1.CloudService/ListCloudNodes"
+	// CloudServiceUpdateCloudNodeProcedure is the procedure name of the CloudService's UpdateCloudNode
+	// RPC.
+	CloudServiceUpdateCloudNodeProcedure = "/hotbed.v1.CloudService/UpdateCloudNode"
 	// CloudServiceDestroyCloudNodeProcedure is the procedure name of the CloudService's
 	// DestroyCloudNode RPC.
 	CloudServiceDestroyCloudNodeProcedure = "/hotbed.v1.CloudService/DestroyCloudNode"
@@ -7966,6 +7969,13 @@ var (
 			IdempotencyLevel: connect.IdempotencyIdempotent,
 		}
 	})
+	cloudServiceUpdateCloudNodeSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("CloudService").Methods().ByName("UpdateCloudNode"),
+			Procedure:  CloudServiceUpdateCloudNodeProcedure,
+		}
+	})
 	cloudServiceDestroyCloudNodeSpec = sync.OnceValue(func() connect.Spec {
 		return connect.Spec{
 			StreamType: connect.StreamTypeUnary,
@@ -8025,6 +8035,9 @@ type CloudServiceClient interface {
 	// Cloud nodes: those that exist (being made, up, or being deleted), and
 	// with all, the deleted and failed ones of the last days.
 	ListCloudNodes(context.Context, *v1.ListCloudNodesRequest) (*v1.ListCloudNodesResponse, error)
+	// Change a cloud node's settings after creation, such as how long it may
+	// sit idle before its server is deleted.
+	UpdateCloudNode(context.Context, *v1.UpdateCloudNodeRequest) (*v1.CloudNode, error)
 	// Live-migrate any active workspaces, running jobs, and sandboxes off a cloud
 	// node first (unless --force is passed), then delete its server to stop
 	// billing and retire the node.
@@ -8070,6 +8083,9 @@ type CloudServiceHandler interface {
 	// Cloud nodes: those that exist (being made, up, or being deleted), and
 	// with all, the deleted and failed ones of the last days.
 	ListCloudNodes(context.Context, *v1.ListCloudNodesRequest) (*v1.ListCloudNodesResponse, error)
+	// Change a cloud node's settings after creation, such as how long it may
+	// sit idle before its server is deleted.
+	UpdateCloudNode(context.Context, *v1.UpdateCloudNodeRequest) (*v1.CloudNode, error)
 	// Live-migrate any active workspaces, running jobs, and sandboxes off a cloud
 	// node first (unless --force is passed), then delete its server to stop
 	// billing and retire the node.
@@ -8102,6 +8118,7 @@ func RegisterCloudServiceHandler(server *connect.Server, svc CloudServiceHandler
 		connect.Method{Spec: cloudServiceListCloudOffersSpec(), Handler: adapter.listCloudOffers},
 		connect.Method{Spec: cloudServiceCreateCloudNodeSpec(), Handler: adapter.createCloudNode},
 		connect.Method{Spec: cloudServiceListCloudNodesSpec(), Handler: adapter.listCloudNodes},
+		connect.Method{Spec: cloudServiceUpdateCloudNodeSpec(), Handler: adapter.updateCloudNode},
 		connect.Method{Spec: cloudServiceDestroyCloudNodeSpec(), Handler: adapter.destroyCloudNode},
 		connect.Method{Spec: cloudServicePutCloudSecretSpec(), Handler: adapter.putCloudSecret},
 		connect.Method{Spec: cloudServiceListCloudSecretsSpec(), Handler: adapter.listCloudSecrets},
@@ -8124,6 +8141,10 @@ func (UnimplementedCloudServiceHandler) CreateCloudNode(context.Context, *v1.Cre
 
 func (UnimplementedCloudServiceHandler) ListCloudNodes(context.Context, *v1.ListCloudNodesRequest) (*v1.ListCloudNodesResponse, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CloudService.ListCloudNodes is not implemented")
+}
+
+func (UnimplementedCloudServiceHandler) UpdateCloudNode(context.Context, *v1.UpdateCloudNodeRequest) (*v1.CloudNode, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CloudService.UpdateCloudNode is not implemented")
 }
 
 func (UnimplementedCloudServiceHandler) DestroyCloudNode(context.Context, *v1.DestroyCloudNodeRequest) (*v1.CloudNode, error) {
@@ -8173,6 +8194,14 @@ func (c *cloudServiceClient) CreateCloudNode(ctx context.Context, req *v1.Create
 func (c *cloudServiceClient) ListCloudNodes(ctx context.Context, req *v1.ListCloudNodesRequest) (*v1.ListCloudNodesResponse, error) {
 	var res v1.ListCloudNodesResponse
 	if err := c.client.CallUnary(ctx, cloudServiceListCloudNodesSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *cloudServiceClient) UpdateCloudNode(ctx context.Context, req *v1.UpdateCloudNodeRequest) (*v1.CloudNode, error) {
+	var res v1.CloudNode
+	if err := c.client.CallUnary(ctx, cloudServiceUpdateCloudNodeSpec(), req, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil
@@ -8258,6 +8287,18 @@ func (h cloudServiceHandler) listCloudNodes(ctx context.Context, _ connect.Spec,
 		return err
 	}
 	res, err := h.svc.ListCloudNodes(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h cloudServiceHandler) updateCloudNode(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.UpdateCloudNodeRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.UpdateCloudNode(ctx, &req)
 	if err != nil {
 		return err
 	}

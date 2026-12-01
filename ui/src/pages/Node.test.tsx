@@ -3,7 +3,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { NodeSchema, ResourcesSchema, SnapshotSchema } from "../api";
+import { CloudNodeSchema, CloudNodeState, NodeSchema, ResourcesSchema, SnapshotSchema } from "../api";
 
 let mockHostname = "old-box";
 let mockRole = "member";
@@ -60,8 +60,7 @@ vi.mock("../components/DaemonLogsPanel", () => ({ DaemonLogsPanel: () => null })
 
 import { NodePage } from "./Node";
 
-function renderNodePage() {
-  const qc = new QueryClient();
+function renderNodePage(qc = new QueryClient()) {
   return renderToStaticMarkup(
     <QueryClientProvider client={qc}>
       <NodePage />
@@ -97,5 +96,30 @@ describe("NodePage delete button", () => {
     mockRole = "viewer";
     const html = renderNodePage();
     expect(html).not.toContain('aria-label="Delete old-box"');
+  });
+
+  it("shows an editable idle delete button on a cloud node for org admins and a static badge for non-admins", () => {
+    mockHostname = "ubu1";
+    mockRole = "admin";
+    const qc = new QueryClient();
+    qc.setQueryData(
+      ["cloud-nodes"],
+      [
+        create(CloudNodeSchema, {
+          hostname: "ubu1",
+          state: CloudNodeState.READY,
+          nodeId: "n-online",
+          idleDestroyAfter: "2h",
+        }),
+      ],
+    );
+    const adminHtml = renderNodePage(qc);
+    expect(adminHtml).toContain('aria-label="Change idle delete time for ubu1"');
+    expect(adminHtml).toContain("idle delete: 2h");
+
+    mockRole = "member";
+    const memberHtml = renderNodePage(qc);
+    expect(memberHtml).not.toContain('aria-label="Change idle delete time for ubu1"');
+    expect(memberHtml).toContain("idle delete: 2h");
   });
 });

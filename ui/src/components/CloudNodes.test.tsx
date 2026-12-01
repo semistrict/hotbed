@@ -24,7 +24,7 @@ vi.mock("@/components/ui/select", () => ({
   SelectItem: ({ value, children }: { value: string; children?: ReactNode }) => <div data-item={value}>{children}</div>,
 }));
 
-import { ALL_REGIONS, CloudNodesCard, cloudChoices, CreateCloudNodeDialog } from "./CloudNodes";
+import { ALL_REGIONS, CloudNodesCard, cloudChoices, CreateCloudNodeDialog, EditCloudNodeIdleDialog } from "./CloudNodes";
 
 const NOW = 1_795_900_000_000;
 
@@ -67,16 +67,71 @@ describe("CloudNodesCard", () => {
     expect(html).toContain(">destroying<");
     expect(html).toContain("no work for 30m");
     expect(html).toContain('aria-label="Destroy vultr-ewr-3f2a"');
+    expect(html).toContain('aria-label="Change idle delete time for vultr-ewr-3f2a"');
+    expect(html).toContain("Idle: 30m");
     expect(html).not.toContain('aria-label="Destroy vultr-ewr-9c01"');
+    expect(html).not.toContain('aria-label="Change idle delete time for vultr-ewr-9c01"');
     expect(html).toContain("Add cloud node");
   });
 
-  it("gives a member who is no admin neither Add nor Destroy", () => {
+  it("shows never auto-deleted when idleDestroyAfter is 0 and hides idle edit while draining", () => {
+    const qc = new QueryClient();
+    qc.setQueryData(
+      ["cloud-nodes"],
+      [
+        create(CloudNodeSchema, {
+          hostname: "vultr-ewr-keep",
+          plan: "vbm-6c-32gb-amd",
+          region: "ewr",
+          state: CloudNodeState.READY,
+          nodeId: "w2",
+          hourlyUsd: 0.41,
+          costUsd: 0.41,
+          idleDestroyAfter: "0",
+        }),
+        create(CloudNodeSchema, {
+          hostname: "vultr-ewr-draining",
+          plan: "vbm-6c-32gb-amd",
+          region: "ewr",
+          state: CloudNodeState.DRAINING,
+          nodeId: "w3",
+          hourlyUsd: 0.41,
+          costUsd: 0.41,
+          idleDestroyAfter: "30m",
+        }),
+      ],
+    );
+    const html = render(qc, <CloudNodesCard canEdit now={NOW} />);
+    expect(html).toContain("never auto-deleted");
+    expect(html).toContain("Idle: never");
+    expect(html).toContain('aria-label="Change idle delete time for vultr-ewr-keep"');
+    expect(html).not.toContain('aria-label="Change idle delete time for vultr-ewr-draining"');
+  });
+
+  it("gives a member who is no admin neither Add nor Destroy nor idle edit", () => {
     const qc = new QueryClient();
     qc.setQueryData(["cloud-nodes"], nodes);
     const html = render(qc, <CloudNodesCard canEdit={false} now={NOW} />);
     expect(html).not.toContain("Add cloud node");
     expect(html).not.toContain("Destroy vultr-ewr-3f2a");
+    expect(html).not.toContain("Change idle delete time for vultr-ewr-3f2a");
+  });
+});
+
+describe("EditCloudNodeIdleDialog", () => {
+  it("opens with the node's current idle delete time, presets, and warns if already past it", () => {
+    const qc = new QueryClient();
+    const node = create(CloudNodeSchema, {
+      hostname: "vultr-ewr-3f2a",
+      state: CloudNodeState.READY,
+      idleDestroyAfter: "30m",
+      lastWorkAt: BigInt(NOW - 45 * 60_000),
+    });
+    const html = render(qc, <EditCloudNodeIdleDialog node={node} now={NOW} onOpenChange={vi.fn()} />);
+    expect(html).toContain("Idle delete time for vultr-ewr-3f2a");
+    expect(html).toContain('value="30m"');
+    expect(html).toContain("never (0)");
+    expect(html).toContain("already past 30m");
   });
 });
 

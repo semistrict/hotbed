@@ -1,6 +1,6 @@
 import { ConnectError } from "@connectrpc/connect";
 import { Link } from "@tanstack/react-router";
-import { Cloud, Plus, Trash2 } from "lucide-react";
+import { Clock, Cloud, Plus, Trash2 } from "lucide-react";
 import { useMemo, useState } from "react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import {
@@ -15,10 +15,11 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { CloudNodeState, ErrorInfoSchema, type CloudNode, type CloudOffer, type ListCloudOffersResponse } from "../api";
-import { cloudStateLabel, useCloudNodes, useCloudOffers, useCreateCloudNode, useDestroyCloudNode, usd } from "../lib/cloud";
-import { ago } from "../lib/format";
+import { cloudStateLabel, useCloudNodes, useCloudOffers, useCreateCloudNode, useDestroyCloudNode, useUpdateCloudNode, usd } from "../lib/cloud";
+import { ago, duration } from "../lib/format";
 import { Card, Empty } from "./Panel";
 
 /** A failed call's words, with its suggestion. */
@@ -75,6 +76,32 @@ const IDLE_CHOICES = [
   { value: "0", label: "never (only by hand)" },
 ];
 
+const EDIT_IDLE_PRESETS = [
+  { value: "15m", label: "15m" },
+  { value: "30m", label: "30m" },
+  { value: "1h", label: "1h" },
+  { value: "2h", label: "2h" },
+  { value: "4h", label: "4h" },
+  { value: "0", label: "never (0)" },
+];
+
+const DURATION_UNITS_MS: Record<string, number> = {
+  ms: 1,
+  s: 1000,
+  m: 60_000,
+  h: 3_600_000,
+  d: 86_400_000,
+};
+
+function parseIdleDurationMs(raw: string): number | null {
+  const s = raw.trim();
+  if (s === "0") return 0;
+  const m = /^(\d+)(ms|s|m|h|d)$/.exec(s);
+  const unit = m?.[2] ? DURATION_UNITS_MS[m[2]] : undefined;
+  if (!m || unit === undefined) return null;
+  return Number(m[1]) * unit;
+}
+
 /**
  * The organization's cloud nodes: bare metal rented by the hour, which an
  * admin adds and deletes here. Each is a node like any other once it joined;
@@ -84,6 +111,7 @@ const IDLE_CHOICES = [
 export function CloudNodesCard({ canEdit, now, delay = 0 }: { canEdit: boolean; now: number; delay?: number }) {
   const nodes = useCloudNodes();
   const [creating, setCreating] = useState(false);
+  const [editIdleTarget, setEditIdleTarget] = useState<CloudNode | null>(null);
   const [destroyTarget, setDestroyTarget] = useState<CloudNode | null>(null);
   // Those whose servers run on: one being deleted costs nothing more once its delete is asked.
   const billing = (nodes.data ?? []).filter((n) => n.state !== CloudNodeState.DESTROYING && n.state !== CloudNodeState.DESTROYED);
@@ -113,18 +141,36 @@ export function CloudNodesCard({ canEdit, now, delay = 0 }: { canEdit: boolean; 
       ) : (
         <div className="space-y-2">
           {(nodes.data ?? []).map((n) => (
-            <CloudNodeRow key={n.hostname} n={n} now={now} onDestroy={canEdit ? setDestroyTarget : undefined} />
+            <CloudNodeRow
+              key={n.hostname}
+              n={n}
+              now={now}
+              onEditIdle={canEdit ? setEditIdleTarget : undefined}
+              onDestroy={canEdit ? setDestroyTarget : undefined}
+            />
           ))}
         </div>
       )}
       {canEdit && <CreateCloudNodeDialog open={creating} onOpenChange={setCreating} />}
+      {canEdit && <EditCloudNodeIdleDialog node={editIdleTarget} now={now} onOpenChange={(open) => !open && setEditIdleTarget(null)} />}
       <DestroyCloudNodeDialog node={destroyTarget} onOpenChange={(open) => !open && setDestroyTarget(null)} />
     </Card>
   );
 }
 
-function CloudNodeRow({ n, now, onDestroy }: { n: CloudNode; now: number; onDestroy?: (n: CloudNode) => void }) {
+function CloudNodeRow({
+  n,
+  now,
+  onEditIdle,
+  onDestroy,
+}: {
+  n: CloudNode;
+  now: number;
+  onEditIdle?: (n: CloudNode) => void;
+  onDestroy?: (n: CloudNode) => void;
+}) {
   const gone = n.state === CloudNodeState.DESTROYING || n.state === CloudNodeState.DESTROYED;
+  const canEditIdle = !gone && n.state !== CloudNodeState.DRAINING;
   const createdAt = n.created?.at ?? 0n;
   return (
     <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border/80 bg-background/40 px-3.5 py-2.5">
@@ -143,24 +189,46 @@ function CloudNodeRow({ n, now, onDestroy }: { n: CloudNode; now: number; onDest
         <div className="font-mono text-[11px] text-muted-foreground">
           {n.plan} · {n.region} · {usd(n.hourlyUsd, 3)}/h · {usd(n.costUsd)} so far
           {createdAt > 0n ? ` · ordered ${ago(createdAt, now)}` : ""}
-          {n.idleDestroyAfter && n.idleDestroyAfter !== "0" && !gone ? ` · deleted after ${n.idleDestroyAfter} idle` : ""}
+          {!gone &&
+            (n.idleDestroyAfter === "0"
+              ? " · never auto-deleted"
+              : n.idleDestroyAfter
+                ? ` · deleted after ${n.idleDestroyAfter} idle`
+                : "")}
         </div>
         {n.detail && (
           <div className={`font-mono text-[11px] break-words ${n.state === CloudNodeState.FAILED ? "text-critical" : "text-faint"}`}>{n.detail}</div>
         )}
       </div>
-      {onDestroy && !gone && (
-        <Button
-          type="button"
-          variant="outline"
-          size="xs"
-          onClick={() => onDestroy(n)}
-          aria-label={`Destroy ${n.hostname}`}
-          className="gap-1 font-mono text-[10.5px] text-muted-foreground hover:border-critical/60 hover:text-critical"
-        >
-          <Trash2 className="size-3" />
-          Destroy
-        </Button>
+      {(onEditIdle || onDestroy) && !gone && (
+        <div className="flex items-center gap-1.5">
+          {onEditIdle && canEditIdle && (
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              onClick={() => onEditIdle(n)}
+              aria-label={`Change idle delete time for ${n.hostname}`}
+              className="gap-1 font-mono text-[10.5px] text-muted-foreground hover:border-primary/60 hover:text-primary"
+            >
+              <Clock className="size-3" />
+              {n.idleDestroyAfter === "0" ? "Idle: never" : `Idle: ${n.idleDestroyAfter || "30m"}`}
+            </Button>
+          )}
+          {onDestroy && (
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              onClick={() => onDestroy(n)}
+              aria-label={`Destroy ${n.hostname}`}
+              className="gap-1 font-mono text-[10.5px] text-muted-foreground hover:border-critical/60 hover:text-critical"
+            >
+              <Trash2 className="size-3" />
+              Destroy
+            </Button>
+          )}
+        </div>
       )}
     </div>
   );
@@ -318,6 +386,109 @@ export function CreateCloudNodeDialog({ open, onOpenChange }: { open: boolean; o
             {create.isPending ? "Ordering…" : chosen ? `Rent for ${usd(chosen.offer.hourlyUsd, 3)}/h` : "Rent"}
           </Button>
         </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+export function EditCloudNodeIdleDialog({
+  node,
+  now,
+  onOpenChange,
+}: {
+  node: CloudNode | null;
+  now?: number;
+  onOpenChange: (open: boolean) => void;
+}) {
+  const update = useUpdateCloudNode();
+  const [draft, setDraft] = useState<string | null>(null);
+  const idle = draft ?? (node?.idleDestroyAfter || "30m");
+
+  function close(next: boolean) {
+    if (!next && update.isPending) return;
+    if (!next) {
+      update.reset();
+      setDraft(null);
+    }
+    onOpenChange(next);
+  }
+
+  function submit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!node || update.isPending || !idle.trim()) return;
+    update.mutate(
+      { hostname: node.hostname, idleDestroyAfter: idle.trim() },
+      {
+        onSuccess: () => {
+          setDraft(null);
+          onOpenChange(false);
+        },
+      },
+    );
+  }
+
+  const parsedMs = parseIdleDurationMs(idle);
+  const idleSinceMs = node?.state === CloudNodeState.READY && now !== undefined && node.lastWorkAt !== undefined ? Math.max(0, now - Number(node.lastWorkAt)) : null;
+  const deletesImmediately = idleSinceMs !== null && parsedMs !== null && parsedMs > 0 && idleSinceMs >= parsedMs;
+
+  return (
+    <Dialog open={node !== null} onOpenChange={close}>
+      <DialogContent className="sm:max-w-md">
+        {node && (
+          <form onSubmit={submit} className="space-y-4">
+            <DialogHeader>
+              <DialogTitle>Idle delete time for {node.hostname}</DialogTitle>
+              <DialogDescription>
+                How long {node.hostname} may sit without work before its server is deleted automatically. Use a duration such as 30m, 2h, or 0 for never.
+              </DialogDescription>
+            </DialogHeader>
+            <div className="space-y-2.5">
+              <label className="block space-y-1.5">
+                <span className="eyebrow">delete after idle</span>
+                <Input
+                  aria-label="Idle delete time"
+                  value={idle}
+                  onChange={(e) => setDraft(e.target.value)}
+                  placeholder="30m, 2h, or 0 for never"
+                  disabled={update.isPending}
+                  className="font-mono text-[12px]"
+                />
+              </label>
+              <div className="flex flex-wrap gap-1.5" role="group" aria-label="Idle delete presets">
+                {EDIT_IDLE_PRESETS.map((p) => {
+                  const selected = idle.trim() === p.value;
+                  return (
+                    <Button
+                      key={p.value}
+                      type="button"
+                      variant={selected ? "default" : "outline"}
+                      size="xs"
+                      disabled={update.isPending}
+                      onClick={() => setDraft(p.value)}
+                      className="font-mono text-[11px]"
+                    >
+                      {p.label}
+                    </Button>
+                  );
+                })}
+              </div>
+              {deletesImmediately && (
+                <p className="font-mono text-[11px] text-warning-ink">
+                  Last worked {duration(idleSinceMs)} ago — already past {idle.trim()}, so its server will be deleted on the next check unless work starts.
+                </p>
+              )}
+            </div>
+            <ErrorLine error={update.error} />
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => close(false)} disabled={update.isPending}>
+                Cancel
+              </Button>
+              <Button type="submit" disabled={!idle.trim() || update.isPending}>
+                {update.isPending ? "Saving…" : "Save"}
+              </Button>
+            </DialogFooter>
+          </form>
+        )}
       </DialogContent>
     </Dialog>
   );

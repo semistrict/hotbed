@@ -1285,6 +1285,17 @@ Cloud nodes: those that exist (being made, up, or being deleted), and with all, 
 | --- | --- | --- |
 | `--all` |  | Deleted and failed ones too. |
 
+### `hotbed cloud update HOSTNAME`
+
+Change a cloud node's settings after creation, such as how long it may sit idle before its server is deleted.
+
+*MCP tool: `cloud_update`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `HOSTNAME` |  | Its host name. |
+| `--idle-destroy-after` |  | How long it may have no work before its server is deleted, such as 30m or 2h; 0 never. Anything running on it counts as work, and its idle time starts only once all of it has ended: commands, dev servers, shells, base builds and freshens, forks and captures. |
+
 ### `hotbed cloud destroy HOSTNAME`
 
 Live-migrate any active workspaces, running jobs, and sandboxes off a cloud node first (unless --force is passed), then delete its server to stop billing and retire the node.

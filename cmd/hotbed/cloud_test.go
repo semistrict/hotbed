@@ -870,3 +870,128 @@ func TestNodesShowWhoseCladefsDaemonIsNotOnTheClustersBucket(t *testing.T) {
 		t.Fatalf("node show mac on the cluster's secrets:\n%s", out)
 	}
 }
+
+// A cloud node's idle_destroy_after can be changed after creation — while
+// creating, booting, ready, or failed — and the reconciler follows the updated
+// duration (raising it keeps the server alive, 0 disables auto-delete,
+// lowering it below elapsed idle deletes it on the next pass). Updating a
+// missing, invalid, or already destroying/destroyed node fails cleanly.
+func TestCloudNodeUpdateIdleDestroyAfter(t *testing.T) {
+	c, vultr := newCloudCluster(t)
+	c.setCloudSecrets()
+	c.okIn(cloudSystemConfig, nil, "config", "set")
+
+	if _, e := c.fails("cloud", "update", "vultr-ewr-0000", "--idle-destroy-after", "2h"); e == nil || e.Code != api.CodeNotFound {
+		t.Fatalf("cloud update unknown host = %+v, want NOT_FOUND", e)
+	}
+
+	var made pb.CloudNode
+	c.ok(&made, "cloud", "create")
+	host := made.Hostname
+	if made.IdleDestroyAfter != "30m" {
+		t.Fatalf("initial idle_destroy_after = %q, want 30m", made.IdleDestroyAfter)
+	}
+
+	// Missing flag or invalid/empty durations are rejected.
+	if _, e := c.fails("cloud", "update", host); e == nil || e.Code != api.CodeInvalidArgs {
+		t.Fatalf("cloud update without flags = %+v, want INVALID_ARGS", e)
+	}
+	if _, e := c.fails("cloud", "update", host, "--idle-destroy-after", ""); e == nil || e.Code != api.CodeInvalidArgs {
+		t.Fatalf("cloud update with empty duration = %+v, want INVALID_ARGS", e)
+	}
+	if _, e := c.fails("cloud", "update", host, "--idle-destroy-after", "forever"); e == nil || e.Code != api.CodeInvalidArgs {
+		t.Fatalf("cloud update with invalid duration = %+v, want INVALID_ARGS", e)
+	}
+
+	// Allowed while creating; 0m normalizes to "0".
+	var updated pb.CloudNode
+	c.ok(&updated, "cloud", "update", host, "--idle-destroy-after", "0m")
+	if updated.IdleDestroyAfter != "0" {
+		t.Fatalf("cloud update 0m = %q, want normalized \"0\"", updated.IdleDestroyAfter)
+	}
+
+	// Bring the node up and join it.
+	boot := cloudBoot{c: c, hostname: host, token: bootScriptValue(t, vultr.bootScript(), "TOKEN")}
+	vultr.activate("bm-1")
+	c.tickCloud()
+	if err := boot.report("configuring the worker", "", "/var/lib/cladefsd/cells/hotbed"); err != nil {
+		t.Fatal(err)
+	}
+	beat := boot.join()
+	c.tickCloud()
+
+	// With idle_destroy_after=0, staying idle for 3 hours does not delete it.
+	c.clock.advance(3 * time.Hour)
+	c.heartbeat()
+	beat(nil)
+	c.tickCloud()
+	if got := vultr.deleted(); len(got) != 0 {
+		t.Fatalf("server with idle_destroy_after=0 was deleted after 3h idle: %v", got)
+	}
+
+	// Work resets lastWorkAt; then set idle_destroy_after to 2h.
+	c.clock.advance(time.Minute)
+	c.heartbeat()
+	beat(&pb.NodeActivity{Commands: 1})
+	c.tickCloud()
+
+	if code, out, stderr := c.hotbed("cloud", "update", host, "--idle-destroy-after", "2h"); code != 0 || out != host+"  ready  idle-destroy-after=2h\n" {
+		t.Fatalf("cloud update 2h: exit %d, stdout %q, stderr %q", code, out, stderr)
+	}
+
+	// Idle for 45m: past the original 30m default, but kept because it was raised to 2h.
+	c.clock.advance(45 * time.Minute)
+	c.heartbeat()
+	beat(nil)
+	c.tickCloud()
+	if got := vultr.deleted(); len(got) != 0 {
+		t.Fatalf("server with updated 2h idle time was deleted after 45m: %v", got)
+	}
+
+	// Lower to 30m: already idle 45m >= 30m, so the next reconcile deletes it.
+	c.ok(&updated, "cloud", "update", host, "--idle-destroy-after", "30m")
+	if updated.IdleDestroyAfter != "30m" {
+		t.Fatalf("cloud update 30m = %q, want 30m", updated.IdleDestroyAfter)
+	}
+	c.heartbeat()
+	beat(nil)
+	c.tickCloud()
+	if got := vultr.deleted(); len(got) != 1 || got[0] != "bm-1" {
+		t.Fatalf("the provider deleted %v, want bm-1 after lowering idle time to 30m", got)
+	}
+
+	// Cannot update once destroying or destroyed.
+	if _, e := c.fails("cloud", "update", host, "--idle-destroy-after", "2h"); e == nil || e.Code != api.CodeConflict {
+		t.Fatalf("cloud update while destroying = %+v, want CONFLICT", e)
+	}
+	c.clock.advance(api.OnlineWindow + time.Second)
+	c.heartbeat()
+	c.tickCloud() // finishes transition to DESTROYED
+	if _, e := c.fails("cloud", "update", host, "--idle-destroy-after", "2h"); e == nil || e.Code != api.CodeConflict {
+		t.Fatalf("cloud update once destroyed = %+v, want CONFLICT", e)
+	}
+
+	// Allowed on a failed node to extend its look window.
+	var second pb.CloudNode
+	c.ok(&second, "cloud", "create", "--region", "ams", "--plan", "vbm-24c-256gb-amd")
+	boot2 := cloudBoot{c: c, hostname: second.Hostname, token: bootScriptValue(t, vultr.bootScript(), "TOKEN")}
+	if err := boot2.report("installing packages", "apt failed", ""); err != nil {
+		t.Fatal(err)
+	}
+	c.ok(&updated, "cloud", "update", second.Hostname, "--idle-destroy-after", "2h")
+	if updated.IdleDestroyAfter != "2h" {
+		t.Fatalf("cloud update failed node = %q, want 2h", updated.IdleDestroyAfter)
+	}
+	c.clock.advance(45 * time.Minute)
+	c.heartbeat()
+	c.tickCloud()
+	if got := vultr.deleted(); len(got) != 1 {
+		t.Fatalf("failed node extended to 2h was deleted after 45m: %v", got)
+	}
+	c.clock.advance(80 * time.Minute)
+	c.heartbeat()
+	c.tickCloud()
+	if got := vultr.deleted(); len(got) != 2 || got[1] != "bm-2" {
+		t.Fatalf("failed node was not deleted after extended 2h window: %v", got)
+	}
+}

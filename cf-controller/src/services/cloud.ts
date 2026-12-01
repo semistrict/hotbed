@@ -159,6 +159,18 @@ export function idleDestroyMs(raw: string): number {
 	return s === "0" ? 0 : parseDurationMs(s, "--idle-destroy-after", "30m, 2h, or 0 for never");
 }
 
+/** Validates and normalizes an explicit --idle-destroy-after value ("0m" -> "0", empty refused). */
+function parseIdleDestroyAfter(raw: string): string {
+	const s = raw.trim();
+	if (!s) {
+		throw hotbedError(
+			ErrorCode.InvalidArgs,
+			`invalid --idle-destroy-after "${raw}"`,
+		).withSuggestion("use e.g. 30m, 2h, or 0 for never");
+	}
+	return idleDestroyMs(s) === 0 ? "0" : s;
+}
+
 /**
  * A CloudFetch through an online worker that is no cloud node: Vultr
  * refuses the controller's own network (Cloudflare's). The worker sees the
@@ -518,8 +530,9 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 			const caller = getCaller(ctx.values);
 			requireAdmin(caller, "make cloud nodes");
 			const region = req.region.trim() || DEFAULT_CLOUD_REGION;
-			const idle = req.idleDestroyAfter.trim() || DEFAULT_IDLE_DESTROY_AFTER;
-			idleDestroyMs(idle);
+			const idle = req.idleDestroyAfter.trim()
+				? parseIdleDestroyAfter(req.idleDestroyAfter)
+				: DEFAULT_IDLE_DESTROY_AFTER;
 
 			const missing = REQUIRED_CLOUD_SECRETS.filter((name) => !secret(name));
 			if (missing.length > 0) {
@@ -648,6 +661,34 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 		listCloudNodes(req) {
 			const nodes = ctrl.store.cloud.list(req.all ? [] : LIVE_CLOUD_STATES).map(withCost);
 			return create(ListCloudNodesResponseSchema, { nodes });
+		},
+
+		updateCloudNode(req, ctx) {
+			const caller = getCaller(ctx.values);
+			requireAdmin(caller, "update cloud nodes");
+			const hostname = req.hostname.trim();
+			const n = ctrl.store.cloud.get(hostname);
+			if (
+				n.state === CloudNodeState.DRAINING ||
+				n.state === CloudNodeState.DESTROYING ||
+				n.state === CloudNodeState.DESTROYED
+			) {
+				throw hotbedError(
+					ErrorCode.Conflict,
+					`${n.hostname} is ${CloudNodeState[n.state].toLowerCase()} and cannot be updated`,
+				);
+			}
+			if (req.idleDestroyAfter === undefined) {
+				throw hotbedError(
+					ErrorCode.InvalidArgs,
+					"nothing to update: pass --idle-destroy-after",
+				).withSuggestion(
+					`hotbed cloud update ${n.hostname} --idle-destroy-after 2h (or 0 for never)`,
+				);
+			}
+			n.idleDestroyAfter = parseIdleDestroyAfter(req.idleDestroyAfter);
+			ctrl.store.cloud.save(n);
+			return withCost(n);
 		},
 
 		async destroyCloudNode(req, ctx) {

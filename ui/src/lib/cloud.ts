@@ -5,6 +5,7 @@ import {
   type CreateCloudNodeRequestSchema,
   type MessageInitShape,
   type PutCloudSecretRequestSchema,
+  type UpdateCloudNodeRequestSchema,
 } from "../api";
 
 /** Cloud nodes that exist (being made, up, being deleted or failed), refreshed every few seconds. */
@@ -32,6 +33,16 @@ export function useCreateCloudNode() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (req: MessageInitShape<typeof CreateCloudNodeRequestSchema>) => clients.cloud.createCloudNode(req),
+    onSuccess: async () => {
+      await qc.invalidateQueries({ queryKey: ["cloud-nodes"] });
+    },
+  });
+}
+
+export function useUpdateCloudNode() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (req: MessageInitShape<typeof UpdateCloudNodeRequestSchema>) => clients.cloud.updateCloudNode(req),
     onSuccess: async () => {
       await qc.invalidateQueries({ queryKey: ["cloud-nodes"] });
     },

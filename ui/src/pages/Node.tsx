@@ -1,14 +1,15 @@
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
-import { Trash2 } from "lucide-react";
+import { Clock, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
-import { BaseState, baseStateLabel, CommandState, nodeAdmission, WorkspaceState, type Base } from "../api";
+import { BaseState, baseStateLabel, CloudNodeState, CommandState, nodeAdmission, WorkspaceState, type Base } from "../api";
 import { SessionLink } from "../components/SessionLink";
 import { Meter, SegmentedBar } from "../components/charts/Bars";
 import { Columns } from "../components/charts/Columns";
 import { LineChart } from "../components/charts/LineChart";
 import { HistoryTable, LiveCommandTable } from "../components/CommandTable";
 import { AdmissionBadge, AdmissionPanel, heldBands, PlacementList } from "../components/Admission";
+import { EditCloudNodeIdleDialog } from "../components/CloudNodes";
 import { ContinuousProfilePanel } from "../components/ContinuousProfilePanel";
 import { DaemonLogsPanel } from "../components/DaemonLogsPanel";
 import { DeleteNodeDialog } from "../components/DeleteNodeDialog";
@@ -16,7 +17,8 @@ import { EventFeed } from "../components/EventFeed";
 import { NodeObjectStoreSection } from "../components/ObjectStorePanel";
 import { Card, Empty, StatTile } from "../components/Panel";
 import { ArchBadge, BuildingBadge, OnlineBadge } from "../components/StateBadges";
-import { isReadOnlyViewer, useAuthMe } from "../lib/auth";
+import { isOrgAdmin, isReadOnlyViewer, useAuthMe } from "../lib/auth";
+import { useCloudNodes } from "../lib/cloud";
 import { useDrainNode, useNodeColors, useSnapshot, useUncordonNode } from "../lib/data";
 import { ago, bytes, compact, duration, percent } from "../lib/format";
 import { isLive } from "../lib/live";
@@ -29,13 +31,18 @@ export function NodePage() {
   const navigate = useNavigate();
   const { data: s } = useSnapshot();
   const { data: auth } = useAuthMe();
+  const { data: cloudNodes } = useCloudNodes();
   const colors = useNodeColors(s?.nodes);
   const [deleteOpen, setDeleteOpen] = useState(false);
+  const [editIdleOpen, setEditIdleOpen] = useState(false);
   const drain = useDrainNode();
   const uncordon = useUncordonNode();
   if (!s) return null;
   const n = s.nodes.find((x) => x.hostname === hostname);
   if (!n) return <NotFound />;
+  const cloudNode = (cloudNodes ?? []).find(
+    (c) => c.hostname === n.hostname && c.state !== CloudNodeState.DESTROYING && c.state !== CloudNodeState.DESTROYED,
+  );
   const isViewer = isReadOnlyViewer(auth);
   const now = Number(s.now);
   const color = colors.get(n.id) ?? "var(--series-1)";
@@ -91,6 +98,26 @@ export function NodePage() {
             >
               configure →
             </Link>
+            {cloudNode &&
+              (isOrgAdmin(auth) && cloudNode.state !== CloudNodeState.DRAINING ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  onClick={() => setEditIdleOpen(true)}
+                  aria-label={`Change idle delete time for ${n.hostname}`}
+                  title="Change how long this cloud node may sit idle before its server is deleted"
+                  className="h-auto gap-1 rounded-full border-border bg-card/70 px-2.5 py-0.5 font-mono text-[10.5px] text-muted-foreground hover:border-primary/50 hover:text-primary"
+                >
+                  <Clock className="size-3" />
+                  {cloudNode.idleDestroyAfter === "0" ? "idle delete: never" : `idle delete: ${cloudNode.idleDestroyAfter || "30m"}`}
+                </Button>
+              ) : (
+                <span className="inline-flex items-center gap-1 rounded-full border border-border bg-card/70 px-2.5 py-0.5 font-mono text-[10.5px] text-muted-foreground">
+                  <Clock className="size-3" />
+                  {cloudNode.idleDestroyAfter === "0" ? "idle delete: never" : `idle delete: ${cloudNode.idleDestroyAfter || "30m"}`}
+                </span>
+              ))}
             {!isViewer &&
               (n.draining ? (
                 <Button
@@ -329,6 +356,7 @@ export function NodePage() {
       <Card title="Ended here, 24 h" sub={`${history.length} commands`}>
         <HistoryTable s={s} rows={history} limit={60} />
       </Card>
+      <EditCloudNodeIdleDialog node={editIdleOpen && cloudNode ? cloudNode : null} now={now} onOpenChange={setEditIdleOpen} />
       <DeleteNodeDialog
         node={deleteOpen ? n : null}
         onOpenChange={setDeleteOpen}

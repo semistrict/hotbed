@@ -8224,6 +8224,14 @@ service CloudService {
       format: "{{range .nodes}}{{pad 18 .hostname}}  {{pad 10 (state .state)}}  {{pad 16 .plan}}  {{pad 4 .region}}  ${{printf \"%.3f\" .hourlyUsd}}/h  ${{printf \"%.2f\" .costUsd}} so far{{with .ip}}  {{.}}{{end}}{{with .detail}}  {{.}}{{end}}\n{{else}}(no cloud nodes)\n{{end}}"
     };
   }
+  // Change a cloud node's settings after creation, such as how long it may
+  // sit idle before its server is deleted.
+  rpc UpdateCloudNode(UpdateCloudNodeRequest) returns (CloudNode) {
+    option (command) = {
+      name: "cloud update"
+      format: "{{.hostname}}  {{state .state}}  idle-destroy-after={{.idleDestroyAfter}}{{with .detail}}  ({{.}}){{end}}"
+    };
+  }
   // Live-migrate any active workspaces, running jobs, and sandboxes off a cloud
   // node first (unless --force is passed), then delete its server to stop
   // billing and retire the node.
@@ -8385,6 +8393,19 @@ message ListCloudNodesRequest {
 message ListCloudNodesResponse {
   // Newest first.
   repeated CloudNode nodes = 1;
+}
+
+message UpdateCloudNodeRequest {
+  // Its host name.
+  string hostname = 1 [(param) = {
+    positional: true
+    required: true
+  }];
+  // How long it may have no work before its server is deleted, such as 30m
+  // or 2h; 0 never. Anything running on it counts as work, and its idle
+  // time starts only once all of it has ended: commands, dev servers,
+  // shells, base builds and freshens, forks and captures.
+  optional string idle_destroy_after = 2 [(param) = {name: "idle-destroy-after"}];
 }
 
 message DestroyCloudNodeRequest {
