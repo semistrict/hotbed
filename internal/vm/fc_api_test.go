@@ -13,7 +13,7 @@ import (
 )
 
 func TestFCAPIClientMigrationSequence(t *testing.T) {
-	sock := filepath.Join(t.TempDir(), "api.sock")
+	sock := filepath.Join(shortSockDir(t), "api.sock")
 	ln, err := net.Listen("unix", sock)
 	if err != nil {
 		t.Fatalf("listen unix: %v", err)

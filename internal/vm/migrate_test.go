@@ -136,7 +136,7 @@ func startFakeFCServer(t *testing.T, sock string) *fakeFCState {
 
 func TestManagerLiveMigrationFreezeAbortAndRestore(t *testing.T) {
 	ctx := t.Context()
-	runDir := t.TempDir()
+	runDir := shortSockDir(t)
 	vmDir := filepath.Join(runDir, "ws-mig")
 	if err := os.MkdirAll(vmDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -233,7 +233,7 @@ func TestManagerLiveMigrationFreezeAbortAndRestore(t *testing.T) {
 
 	// 4. RestoreMigratedVM on a target Manager forks memory, serves memory, calls
 	//    /snapshot/load, and dials guestd cleanly.
-	dstRunDir := t.TempDir()
+	dstRunDir := shortSockDir(t)
 	dstLauncher := newFakeLauncher()
 	dstMem := &fakeMemMigrator{}
 	var dstFCState *fakeFCState
@@ -246,7 +246,7 @@ func TestManagerLiveMigrationFreezeAbortAndRestore(t *testing.T) {
 		return nil
 	}
 
-	gsSock := filepath.Join(t.TempDir(), "guestd.sock")
+	gsSock := filepath.Join(shortSockDir(t), "guestd.sock")
 	gsLn, err := net.Listen("unix", gsSock)
 	if err != nil {
 		t.Fatal(err)
