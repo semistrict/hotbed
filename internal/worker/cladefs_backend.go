@@ -86,13 +86,17 @@ type cladefsBackend interface {
 	// captureUploadInterval so writes stay local until CaptureWorkspaceBase
 	// flushes them; otherwise it opens a local-only ephemeral cell (0 R2 bytes).
 	PrepareWorkspace(ctx context.Context, wsID string, baseRef cladefs.CellRef, fencingToken uint64, captureBase bool) (*pb.CladefsCell, error)
-	// CaptureWorkspaceBase snapshots wsID's stopped/quiescent cell as the
-	// project's new warm base, holds it for future forks, drops the bucket
-	// cell's local copy and replaces wsID's backing cell with an ephemeral
-	// fork of the new version so subsequent commands stay local-only.
-	// meta says what the base is built for and from; its Ref and BaseID are
-	// the capture's to set.
-	CaptureWorkspaceBase(ctx context.Context, wsID, project string, meta *projectBase) (*projectBase, *pb.CladefsCell, error)
+	// CaptureWorkspaceBase quiesces wsID's VM/mount, promotes its ephemeral cell
+	// into its home bucket if needed, versions and syncs it as the project's new
+	// warm base, holds it for future forks, drops the bucket cell's local copy,
+	// and replaces wsID's backing cell with an ephemeral fork of the new version
+	// so subsequent commands stay local-only. meta says what the base is built
+	// for and from; its Ref and BaseID are the capture's to set.
+	CaptureWorkspaceBase(ctx context.Context, wsID, project string, fencingToken uint64, meta *projectBase) (*projectBase, *pb.CladefsCell, error)
+	// CellOwnBytes returns the bytes of extents newly written by cell (excluding
+	// inherited base extents), used to detect substantial builds worth
+	// retroactively promoting as a warm base.
+	CellOwnBytes(ctx context.Context, cell *pb.CladefsCell) (uint64, error)
 	// PrepareWorkspaceSnapshot pre-copies sealed extents of wsID's ephemeral
 	// cell to its home bucket while the workspace continues running.
 	PrepareWorkspaceSnapshot(ctx context.Context, wsID string, fencingToken uint64) (tenant, cell uint64, err error)
@@ -289,6 +293,23 @@ func (c *cladefsCore) CellDiskBytes(ctx context.Context, cell *pb.CladefsCell) (
 		return 0, err
 	}
 	return cellDiskBytes(res), nil
+}
+
+// CellOwnBytes returns the bytes of extents owned (newly written) by cell,
+// excluding inherited base extents.
+func (c *cladefsCore) CellOwnBytes(ctx context.Context, cell *pb.CladefsCell) (uint64, error) {
+	if cell.GetCell() == 0 {
+		return 0, nil
+	}
+	st := c.currentStore()
+	if st == nil {
+		return 0, errors.New("no cladefsd connection")
+	}
+	res, err := st.StatCell(ctx, cell.GetTenant(), cell.GetCell())
+	if err != nil {
+		return 0, err
+	}
+	return res.GetOwn(), nil
 }
 
 // cellDiskBytes is what res says cladefsd charges its cell against its disk
@@ -1314,7 +1335,7 @@ func (e *Engine) createCladefsWorkspace(ctx context.Context, req *pb.CreateWorks
 	for _, r := range p.GetRepos() {
 		repos = append(repos, &pb.WorkspaceRepo{Repo: r.GetId()})
 	}
-	noCapture := req.GetNoCapture() || req.GetPlacement().GetBench()
+	noCapture := req.GetNoCapture() || req.GetPlacement().GetBench() || req.GetFromSnapshot() != "" || req.GetFromSnapshotCell() != nil
 	w := &workspace{rec: &pb.WorkspaceRecord{
 		Workspace: &pb.Workspace{
 			Id: req.Id, Project: p.Name, BaseId: l.base, NodeId: e.cfg.NodeID, Agent: req.Agent,
@@ -1641,6 +1662,106 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 	e.mu.Unlock()
 }
 
+const (
+	// autoPromoteMinOwnBytes is the minimum net newly-written bytes (e.g.
+	// compiler caches in /work/.hotbed/{ccache,sccache} or build outputs) a
+	// routine ephemeral workspace must have written before automatic
+	// retroactive promotion captures it as the project's warm base.
+	autoPromoteMinOwnBytes uint64 = 64 << 20 // 64 MiB
+
+	// autoPromoteCooldown bounds how often automatic retroactive promotion
+	// captures a new warm base for the same project on this node.
+	autoPromoteCooldown = 15 * time.Minute
+)
+
+// workspaceCaptureMetaLocked builds the projectBase metadata recorded when w
+// is captured as its project's warm base. Call with e.mu held.
+func workspaceCaptureMetaLocked(w *workspace, nowMs int64) (*projectBase, map[string]string) {
+	ws := w.ws()
+	repos := make(map[string]string, len(ws.Repos))
+	var maxCommitTime int64
+	for _, r := range ws.Repos {
+		commit := cmp.Or(r.AnchorCommit, r.Head, r.BaseCommit)
+		if commit != "" {
+			repos[r.Repo] = commit
+		}
+		if r.BaseCommitTime > maxCommitTime {
+			maxCommitTime = r.BaseCommitTime
+		}
+	}
+	return &projectBase{
+		BaseKey:        w.rec.BaseKey,
+		SetupHash:      w.rec.SetupHash,
+		ScratchEpoch:   w.rec.ScratchEpoch,
+		Repos:          repos,
+		StepHashes:     maps.Clone(w.rec.StepHashes),
+		SetupRevision:  clonePtr(ws.SetupRevision),
+		BaseCommitTime: maxCommitTime,
+		CapturedAt:     nowMs,
+	}, repos
+}
+
+// maybePromoteCaptureLocked checks whether a routine ephemeral workspace w has
+// written substantial build/cache data (>= autoPromoteMinOwnBytes) and, if so,
+// schedules it for automatic retroactive promotion and capture as its project's
+// warm base. Call with e.mu held.
+func (e *Engine) maybePromoteCaptureLocked(w *workspace) {
+	b := e.cladefs()
+	if b == nil || w == nil {
+		return
+	}
+	ws := w.ws()
+	if w.capturePending || w.capturing || w.promoteChecking || w.snapshotting || w.releasing || w.forking ||
+		ws.State == released || ws.State == failedWS {
+		return
+	}
+	if w.rec.CaptureBase || w.rec.NoCapture || ws.Throwaway || ws.Runtime != b.Kind() {
+		return
+	}
+	if w.baseRequiresSteps && len(w.rec.StepHashes) == 0 {
+		return
+	}
+	cell := clone(ws.CladefsCell)
+	if cell.GetCell() == 0 {
+		return
+	}
+	if held, _ := b.heldBases().get(ws.Project); held != nil {
+		var wsCommitTime int64
+		for _, r := range ws.Repos {
+			if r.BaseCommitTime > wsCommitTime {
+				wsCommitTime = r.BaseCommitTime
+			}
+		}
+		if wsCommitTime > 0 && held.BaseCommitTime > 0 && wsCommitTime < held.BaseCommitTime {
+			return
+		}
+		if held.CapturedAt > 0 && e.nowMs()-held.CapturedAt < autoPromoteCooldown.Milliseconds() {
+			return
+		}
+	}
+	w.promoteChecking = true
+	if !e.startBgLocked(func(bgCtx context.Context) {
+		own, err := b.CellOwnBytes(bgCtx, cell)
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		w.promoteChecking = false
+		if err != nil || own < autoPromoteMinOwnBytes {
+			return
+		}
+		ws := w.ws()
+		if w.releasing || w.capturing || w.snapshotting || w.capturePending || w.rec.NoCapture || ws.Throwaway ||
+			ws.State == released || ws.State == failedWS || ws.CladefsCell.GetCell() != cell.GetCell() {
+			return
+		}
+		w.capturePending = true
+		w.captureEphemeral = true
+		e.maybeStartCaptureLocked(w)
+		e.stepSoon()
+	}) {
+		w.promoteChecking = false
+	}
+}
+
 // maybeStartCaptureLocked starts an asynchronous project-base capture for w if
 // w is eligible, quiescent, and not already capturing or releasing. Call with
 // e.mu held.
@@ -1650,11 +1771,12 @@ func (e *Engine) maybeStartCaptureLocked(w *workspace) {
 		return
 	}
 	ws := w.ws()
-	if !w.capturePending || w.capturing || w.releasing || w.forking || ws.State == released || ws.State == failedWS {
+	if !w.capturePending || w.capturing || w.snapshotting || w.releasing || w.forking || ws.State == released || ws.State == failedWS {
 		return
 	}
-	if !w.rec.CaptureBase || w.rec.NoCapture || ws.Throwaway || ws.Runtime != b.Kind() {
+	if (!w.rec.CaptureBase && !w.captureEphemeral) || w.rec.NoCapture || ws.Throwaway || ws.Runtime != b.Kind() {
 		w.capturePending = false
+		w.captureEphemeral = false
 		return
 	}
 	if e.usesRuntime(ws.Id) {
@@ -1694,8 +1816,9 @@ func (e *Engine) runWorkspaceCapture(ctx context.Context, w *workspace, b cladef
 
 	e.mu.Lock()
 	ws := w.ws()
-	if w.releasing || ws.State == released || ws.State == failedWS || !w.capturePending || !w.rec.CaptureBase || w.rec.NoCapture {
+	if w.releasing || ws.State == released || ws.State == failedWS || !w.capturePending || (!w.rec.CaptureBase && !w.captureEphemeral) || w.rec.NoCapture {
 		w.capturePending = false
+		w.captureEphemeral = false
 		e.mu.Unlock()
 		return
 	}
@@ -1710,6 +1833,7 @@ func (e *Engine) runWorkspaceCapture(ctx context.Context, w *workspace, b cladef
 	}
 	if w.baseRequiresSteps && len(w.rec.StepHashes) == 0 {
 		w.capturePending = false
+		w.captureEphemeral = false
 		w.rec.CaptureBase = false
 		w.ws().CaptureBase = false
 		e.mu.Unlock()
@@ -1717,35 +1841,16 @@ func (e *Engine) runWorkspaceCapture(ctx context.Context, w *workspace, b cladef
 	}
 	wsID := ws.Id
 	project := ws.Project
-	repos := make(map[string]string, len(ws.Repos))
-	var maxCommitTime int64
-	for _, r := range ws.Repos {
-		commit := cmp.Or(r.AnchorCommit, r.Head, r.BaseCommit)
-		if commit != "" {
-			repos[r.Repo] = commit
-		}
-		if r.BaseCommitTime > maxCommitTime {
-			maxCommitTime = r.BaseCommitTime
-		}
-	}
-	meta := &projectBase{
-		BaseKey:        w.rec.BaseKey,
-		SetupHash:      w.rec.SetupHash,
-		ScratchEpoch:   w.rec.ScratchEpoch,
-		Repos:          repos,
-		StepHashes:     maps.Clone(w.rec.StepHashes),
-		SetupRevision:  clonePtr(ws.SetupRevision),
-		BaseCommitTime: maxCommitTime,
-		CapturedAt:     e.nowMs(),
-	}
+	meta, repos := workspaceCaptureMetaLocked(w, e.nowMs())
 	e.mu.Unlock()
 
-	captured, newCell, err := b.CaptureWorkspaceBase(ctx, wsID, project, meta)
+	captured, newCell, err := b.CaptureWorkspaceBase(ctx, wsID, project, 0, meta)
 	if err != nil {
 		slog.Warn("auto-capture workspace base failed (keeping previous project base)",
 			"workspace", wsID, "project", project, "err", err)
 		e.mu.Lock()
 		w.capturePending = false
+		w.captureEphemeral = false
 		if captured != nil {
 			// The base cell was already promoted into heldBases; never leave
 			// the workspace record pointing at it or a restart/release could
@@ -1761,11 +1866,17 @@ func (e *Engine) runWorkspaceCapture(ctx context.Context, w *workspace, b cladef
 		}
 		return
 	}
+	if e.guest != nil {
+		e.guest.forgetVMCgroup(wsID)
+	}
 
 	e.mu.Lock()
 	w.capturePending = false
+	w.captureEphemeral = false
 	w.rec.CaptureBase = false
 	w.ws().CaptureBase = false
+	w.vmUsed, w.vmMeasured, w.vmBoot = false, false, unit.VMBoot{}
+	w.vmRetryAt = time.Time{}
 	w.ws().BaseId = captured.BaseID
 	w.rec.BaseSnapshot = captured.BaseID
 	if newCell != nil {
@@ -1781,6 +1892,167 @@ func (e *Engine) runWorkspaceCapture(ctx context.Context, w *workspace, b cladef
 	slog.Info("auto-captured workspace as project base",
 		"workspace", wsID, "project", project, "baseId", captured.BaseID,
 		"cell", captured.Ref.Cell, "version", captured.Ref.Version, "repos", maps.Clone(repos))
+}
+
+// CaptureWorkspaceBase explicitly quiesces a workspace (stopping its VM/mount),
+// promotes its ephemeral cell into its home bucket if needed, versions and
+// syncs it as the project's new warm shared base, and swaps the workspace onto
+// a fresh ephemeral fork of the captured base.
+func (e *Engine) CaptureWorkspaceBase(ctx context.Context, req *pb.CaptureWorkspaceBaseRequest) (*pb.SharedBase, error) {
+	wsID := req.GetWorkspaceId()
+	if err := validateID(wsID); err != nil {
+		return nil, err
+	}
+	b := e.cladefs()
+	if b == nil {
+		return nil, api.Errorf(api.CodePlatformNotSupported, "workspace base capture requires a cladefs backend")
+	}
+
+	e.mu.Lock()
+	w, ok := e.workspaces[wsID]
+	if !ok || w.ws().State == released || w.releasing {
+		e.mu.Unlock()
+		return nil, api.Errorf(api.CodeNotFound, "no workspace %s on this node", wsID)
+	}
+	if w.ws().Runtime != b.Kind() {
+		e.mu.Unlock()
+		return nil, api.Errorf(api.CodePlatformNotSupported, "workspace %s runtime %q does not support cladefs base capture", wsID, w.ws().Runtime)
+	}
+	switch w.ws().State {
+	case preparing:
+		why := w.ws().Reason
+		e.mu.Unlock()
+		return nil, &api.Error{Code: api.CodeConflict, Message: "workspace " + wsID + " is still preparing: " + why, Retryable: true}
+	case failedWS:
+		why := w.ws().Reason
+		e.mu.Unlock()
+		return nil, api.Errorf(api.CodeWorkspaceFailed, "workspace %s failed: %s", wsID, why)
+	}
+	if w.capturing {
+		e.mu.Unlock()
+		return nil, &api.Error{Code: api.CodeConflict, Message: "workspace " + wsID + " is already being captured", Retryable: true}
+	}
+	if w.snapshotting {
+		e.mu.Unlock()
+		return nil, &api.Error{Code: api.CodeConflict, Message: "workspace " + wsID + " is currently being snapshotted", Retryable: true}
+	}
+	if w.baseRequiresSteps && len(w.rec.StepHashes) == 0 {
+		e.mu.Unlock()
+		return nil, api.Errorf(api.CodeConflict, "workspace %s started from bare OS image without project setup steps; cannot capture as project base", wsID)
+	}
+	var running []string
+	for _, c := range e.commands {
+		if c.cmd().WorkspaceId == wsID && api.Live(c.cmd().State) {
+			running = append(running, c.cmd().Id)
+		}
+	}
+	var shells []*activeShell
+	for _, sh := range e.shells {
+		if sh.workspaceID == wsID {
+			shells = append(shells, sh)
+		}
+	}
+	if (len(running) > 0 || len(shells) > 0) && !req.GetStopCommands() {
+		e.mu.Unlock()
+		return nil, api.Errorf(api.CodeConflict, "workspace %s has %d live command(s) and %d open shell(s)", wsID, len(running), len(shells)).
+			WithSuggestion("pass --stop-commands to quiesce the workspace before capturing")
+	}
+	w.capturing = true
+	done := make(chan struct{})
+	w.captureDone = done
+	project := w.ws().Project
+	e.recordUserActivityLocked(e.now())
+	e.mu.Unlock()
+
+	defer func() {
+		e.mu.Lock()
+		w.capturing = false
+		if w.captureDone == done {
+			w.captureDone = nil
+		}
+		close(done)
+		e.stepSoon()
+		e.mu.Unlock()
+	}()
+
+	for _, cid := range running {
+		if _, err := e.Stop(ctx, cid, "workspace captured as base"); err != nil {
+			return nil, err
+		}
+	}
+	for _, sh := range shells {
+		sh.cancel()
+	}
+	for _, sh := range shells {
+		select {
+		case <-sh.done:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if err := e.tmpsGone(ctx, wsID); err != nil {
+		return nil, err
+	}
+
+	// Lock order matches SnapshotWorkspace and ReleaseWorkspace: w.sync -> w.vm.
+	w.sync.Lock()
+	defer w.sync.Unlock()
+	w.vm.Lock()
+	defer w.vm.Unlock()
+
+	e.mu.Lock()
+	if w.ws().State == released || w.releasing {
+		e.mu.Unlock()
+		return nil, api.Errorf(api.CodeNotFound, "no workspace %s on this node", wsID)
+	}
+	meta, repos := workspaceCaptureMetaLocked(w, e.nowMs())
+	e.mu.Unlock()
+
+	captured, newCell, err := b.CaptureWorkspaceBase(ctx, wsID, project, req.GetFencingToken(), meta)
+	if err != nil {
+		if captured != nil {
+			e.mu.Lock()
+			w.capturePending = false
+			w.captureEphemeral = false
+			w.rec.CaptureBase = false
+			w.ws().CaptureBase = false
+			w.ws().CladefsCell = nil
+			w.vmUsed, w.vmMeasured, w.vmBoot = false, false, unit.VMBoot{}
+			e.saveWorkspace(w, change{what: "captured"})
+			e.mu.Unlock()
+			e.recordWarmCladefsBase(&pb.HostedProject{Name: project, ScratchEpoch: meta.ScratchEpoch}, captured, goruntime.GOARCH)
+		}
+		return nil, fmt.Errorf("capture workspace %s as base: %w", wsID, err)
+	}
+	if e.guest != nil {
+		e.guest.forgetVMCgroup(wsID)
+	}
+
+	now := e.nowMs()
+	e.mu.Lock()
+	w.capturePending = false
+	w.captureEphemeral = false
+	w.rec.CaptureBase = false
+	w.ws().CaptureBase = false
+	w.vmUsed, w.vmMeasured, w.vmBoot = false, false, unit.VMBoot{}
+	w.vmRetryAt = time.Time{}
+	w.ws().LastActiveAt = now
+	w.ws().BaseId = captured.BaseID
+	w.rec.BaseSnapshot = captured.BaseID
+	if newCell != nil {
+		w.ws().CladefsCell = newCell
+	}
+	e.saveWorkspace(w, change{
+		what:   "captured",
+		detail: fmt.Sprintf("captured project base %s (cell %d/%d v%d)", captured.BaseID, captured.Ref.Tenant, captured.Ref.Cell, captured.Ref.Version),
+		feed:   feed(feedBase, fmt.Sprintf("captured %s ← %s", captured.BaseID, wsID), ref("workspace", wsID)),
+	})
+	e.mu.Unlock()
+	e.recordWarmCladefsBase(&pb.HostedProject{Name: project, ScratchEpoch: meta.ScratchEpoch}, captured, goruntime.GOARCH)
+	slog.Info("captured workspace as project base",
+		"workspace", wsID, "project", project, "baseId", captured.BaseID,
+		"cell", captured.Ref.Cell, "version", captured.Ref.Version, "repos", maps.Clone(repos))
+	return captured.shared(project, b.Kind()), nil
 }
 
 // dropCladefsWorkspace stops what runs workspace id and deletes its cell.

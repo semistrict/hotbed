@@ -460,6 +460,13 @@ service WorkspaceService {
   // DeleteWorkspaceSnapshot deletes a durable workspace snapshot and its
   // underlying cladefs bucket cell.
   rpc DeleteWorkspaceSnapshot(DeleteWorkspaceSnapshotRequest) returns (DeleteWorkspaceSnapshotResponse);
+  // CaptureWorkspaceBase quiesces a workspace's cladefs cell (stopping its VM
+  // when running), promotes it from ephemeral to bucket-backed if needed,
+  // versions and syncs it to the shared bucket, and publishes it as the
+  // project's new warm shared base (carrying its /work/.hotbed compiler caches,
+  // build artifacts, and checkouts). The workspace is then switched onto a
+  // fresh ephemeral fork of the captured base so further work stays local-only.
+  rpc CaptureWorkspaceBase(CaptureWorkspaceBaseRequest) returns (SharedBase);
   // MigrateWorkspace moves a workspace — including its live VM, running jobs,
   // and sandboxes — from its current node to another compatible node.
   rpc MigrateWorkspace(MigrateWorkspaceRequest) returns (MigratedWorkspace);
@@ -1992,6 +1999,16 @@ message DeleteWorkspaceSnapshotRequest {
 message DeleteWorkspaceSnapshotResponse {
   string id = 1;
   bool deleted = 2;
+}
+
+message CaptureWorkspaceBaseRequest {
+  string workspace_id = 1;
+  // Stop any live commands and open shells in the workspace before quiescing
+  // its VM/cell. Without this, live commands or open shells refuse the capture
+  // with CONFLICT.
+  bool stop_commands = 2;
+  // Set by the controller when forwarding to a worker.
+  uint64 fencing_token = 3;
 }
 
 // ---- commands -----------------------------------------------------------

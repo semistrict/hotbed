@@ -26,6 +26,7 @@ type workspaceCmd struct {
 	Snapshots       workspaceSnapshotsCmd       `cmd:"" help:"List durable workspace snapshots."`
 	SnapshotShow    workspaceSnapshotShowCmd    `cmd:"" name:"snapshot-show" help:"Show one durable workspace snapshot."`
 	SnapshotRm      workspaceSnapshotRmCmd      `cmd:"" name:"snapshot-rm" help:"Delete a durable workspace snapshot and its backing CladeFS cell."`
+	Capture         workspaceCaptureCmd         `cmd:"" help:"Promote and capture a workspace's CladeFS disk (including /work/.hotbed compiler caches and build outputs) as the project's new shared warm base."`
 	Migrate         workspaceMigrateCmd         `cmd:"" help:"Live-migrate a workspace (including its running VM, jobs, and sandboxes) to another compatible node."`
 	Release         workspaceReleaseCmd         `cmd:"" help:"Release a session's workspace: stop its commands and delete it. The session goes on; its next run gets a new one."`
 }
@@ -386,6 +387,26 @@ func (c *workspaceSnapshotRmCmd) Exec(ctx context.Context, d deps) (any, error) 
 		return nil, err
 	}
 	return cl.workspaces.DeleteWorkspaceSnapshot(ctx, &pb.DeleteWorkspaceSnapshotRequest{Id: c.ID})
+}
+
+type workspaceCaptureCmd struct {
+	workspaceOfSession
+	StopCommands bool `name:"stop-commands" help:"Stop any live commands and open shells in the workspace before quiescing it."`
+}
+
+func (c *workspaceCaptureCmd) Exec(ctx context.Context, d deps) (any, error) {
+	ws, _, err := c.locate(ctx, d)
+	if err != nil {
+		return nil, err
+	}
+	cl, err := c.clients(d.http)
+	if err != nil {
+		return nil, err
+	}
+	return cl.workspaces.CaptureWorkspaceBase(ctx, &pb.CaptureWorkspaceBaseRequest{
+		WorkspaceId:  ws.Id,
+		StopCommands: c.StopCommands,
+	})
 }
 
 type workspaceMigrateCmd struct {

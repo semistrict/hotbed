@@ -20,12 +20,24 @@ import (
 
 type fakeFuseCladefsClient struct {
 	cladefsdv1.CladefsdClient
-	forkReqs   []*cladefsdv1.ForkCellRequest
-	syncReqs   []*cladefsdv1.SyncCellRequest
-	dropReqs   []*cladefsdv1.DropCellRequest
-	deleteReqs []*cladefsdv1.DeleteCellRequest
-	cells      map[uint64]bool
-	nextCell   uint64
+	forkReqs    []*cladefsdv1.ForkCellRequest
+	promoteReqs []*cladefsdv1.PromoteEphemeralCellRequest
+	versionReqs []*cladefsdv1.MakeVersionRequest
+	syncReqs    []*cladefsdv1.SyncCellRequest
+	dropReqs    []*cladefsdv1.DropCellRequest
+	deleteReqs  []*cladefsdv1.DeleteCellRequest
+	cells       map[uint64]bool
+	nextCell    uint64
+}
+
+func (f *fakeFuseCladefsClient) PromoteEphemeralCell(_ context.Context, req *cladefsdv1.PromoteEphemeralCellRequest, _ ...grpc.CallOption) (*cladefsdv1.PromoteEphemeralCellResponse, error) {
+	f.promoteReqs = append(f.promoteReqs, req)
+	return &cladefsdv1.PromoteEphemeralCellResponse{SegmentsUploaded: 1, ExtentsUploaded: 2, BytesUploaded: 4096}, nil
+}
+
+func (f *fakeFuseCladefsClient) MakeVersion(_ context.Context, req *cladefsdv1.MakeVersionRequest, _ ...grpc.CallOption) (*cladefsdv1.MakeVersionResponse, error) {
+	f.versionReqs = append(f.versionReqs, req)
+	return &cladefsdv1.MakeVersionResponse{Version: uint64(len(f.versionReqs))}, nil
 }
 
 func (f *fakeFuseCladefsClient) ForkCell(_ context.Context, req *cladefsdv1.ForkCellRequest, _ ...grpc.CallOption) (*cladefsdv1.ForkCellResponse, error) {
@@ -152,6 +164,54 @@ func TestCladefsFUSEBackendPrepareAndDeleteWorkspaceEphemeral(t *testing.T) {
 	}
 	if len(api.deleteReqs) != 2 || api.deleteReqs[1].GetCell() != 102 {
 		t.Fatalf("cleanup DeleteCell = %+v, want 2nd cell 102", api.deleteReqs)
+	}
+}
+
+func TestCladefsFUSEBackendCaptureWorkspaceBasePromotesEphemeralCell(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	cellRoot := filepath.Join(tmp, "cells")
+	mountRoot := filepath.Join(tmp, "mnt")
+	mountStoresRoot := filepath.Join(tmp, "mount-stores")
+	if err := os.MkdirAll(mountRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	api := &fakeFuseCladefsClient{nextCell: 200}
+	mnt := &fakeFuseMountClient{}
+	store, err := cladefs.NewStore(ctx, cladefs.Config{CellRoot: cellRoot}, api, nil, nil)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	store.SetMount(mnt)
+
+	b := newCladefsFUSEBackend(tmp, statedir.CladefsFUSEConfig{})
+	b.mountRoot = mountRoot
+	b.mountStoresRoot = mountStoresRoot
+	b.cleanupMount = func(string, bool) {}
+	b.store.Store(store)
+
+	baseRef := cladefs.CellRef{Tenant: 0, Cell: 42, Version: 7}
+	cell, err := b.PrepareWorkspace(ctx, "ws-fuse-ephem", baseRef, 1, false)
+	if err != nil {
+		t.Fatalf("PrepareWorkspace: %v", err)
+	}
+
+	captured, newCell, err := b.CaptureWorkspaceBase(ctx, "ws-fuse-ephem", "browsish", 55, &projectBase{
+		BaseKey:    "base-key-1",
+		CapturedAt: 1700000500000,
+	})
+	if err != nil {
+		t.Fatalf("CaptureWorkspaceBase ephemeral FUSE: %v", err)
+	}
+	if captured.Ref.Cell != cell.GetCell() || captured.Ref.Version == 0 || captured.FencingToken != 55 {
+		t.Fatalf("captured = %+v, want cell %d token 55", captured, cell.GetCell())
+	}
+	if newCell == nil || newCell.GetCell() == cell.GetCell() {
+		t.Fatalf("expected swapped ephemeral FUSE cell, got %+v (old %d)", newCell, cell.GetCell())
+	}
+	if len(api.promoteReqs) != 1 || api.promoteReqs[0].GetCell() != cell.GetCell() || api.promoteReqs[0].GetToken() != 55 {
+		t.Fatalf("promoteReqs = %+v, want 1 promote for cell %d token 55", api.promoteReqs, cell.GetCell())
 	}
 }
 

@@ -374,6 +374,9 @@ func TestWorkspacePutRmAndSnapshotsCLI(t *testing.T) {
 	if _, e := c.fails("workspace", "snapshot", "-w", ws.Id, "--name", "test"); e.Code != api.CodePlatformNotSupported {
 		t.Fatalf("snapshot on non-cladefs worker = %+v, want PlatformNotSupported", e)
 	}
+	if _, e := c.fails("workspace", "capture", "-w", ws.Id); e.Code != api.CodePlatformNotSupported {
+		t.Fatalf("capture on non-cladefs worker = %+v, want PlatformNotSupported", e)
+	}
 	if _, e := c.fails("workspace", "snapshot-show", "snap-missing"); e.Code != api.CodeNotFound {
 		t.Fatalf("snapshot-show missing = %+v, want NotFound", e)
 	}

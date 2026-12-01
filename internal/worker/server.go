@@ -198,6 +198,14 @@ func (s *Service) DeleteWorkspaceSnapshot(ctx context.Context, req *pb.DeleteWor
 	return s.E.DeleteWorkspaceSnapshot(ctx, req)
 }
 
+func (s *Service) CaptureWorkspaceBase(ctx context.Context, req *pb.CaptureWorkspaceBaseRequest) (*pb.SharedBase, error) {
+	if err := validateID(req.WorkspaceId); err != nil {
+		return nil, err
+	}
+	s.E.usedWorkspace(req.WorkspaceId)
+	return s.E.CaptureWorkspaceBase(ctx, req)
+}
+
 func (s *Service) RunCommand(ctx context.Context, req *pb.RunCommandRequest) (*pb.Command, error) {
 	if err := validateID(req.WorkspaceId); err != nil {
 		return nil, err

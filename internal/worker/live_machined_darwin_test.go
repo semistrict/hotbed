@@ -82,7 +82,7 @@ func TestLiveMachinedVMBackend(t *testing.T) {
 	if err := b.StopVM(ctx, "ws-cap"); err != nil {
 		t.Fatalf("StopVM: %v", err)
 	}
-	captured, _, err := b.CaptureWorkspaceBase(ctx, "ws-cap", "live", &projectBase{BaseKey: "live"})
+	captured, _, err := b.CaptureWorkspaceBase(ctx, "ws-cap", "live", 0, &projectBase{BaseKey: "live"})
 	if err != nil {
 		t.Fatalf("CaptureWorkspaceBase: %v", err)
 	}

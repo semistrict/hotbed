@@ -54,6 +54,10 @@ func cacheEnv() []string {
 		"GOPATH=" + h + "/go",
 		"GOMODCACHE=" + h + "/go/mod",
 		"GOCACHE=" + h + "/cache/go-build",
+		"CCACHE_DIR=" + h + "/ccache",
+		"CCACHE_MAXSIZE=20G",
+		"SCCACHE_DIR=" + h + "/sccache",
+		"SCCACHE_CACHE_SIZE=20G",
 		"XDG_CACHE_HOME=" + h + "/cache",
 		"XDG_DATA_HOME=" + h + "/data",
 		"XDG_STATE_HOME=" + h + "/state",
@@ -65,7 +69,7 @@ func cacheEnv() []string {
 	}
 }
 
-var cachePath = []string{WorkPath + "/.hotbed/bin", WorkPath + "/.hotbed/cargo/bin", WorkPath + "/.hotbed/go/bin"}
+var cachePath = []string{WorkPath + "/.hotbed/bin", WorkPath + "/.hotbed/cargo/bin", WorkPath + "/.hotbed/go/bin", "/usr/lib/ccache"}
 
 // Exec queues a command in a workspace; it starts once the node admits it.
 func (e *Engine) Exec(_ context.Context, req *pb.RunCommandRequest) (*pb.Command, error) {
@@ -1613,7 +1617,7 @@ func (e *Engine) commandEnv(c *command) []string {
 	if e.runsInGuest(c) {
 		runDir = e.guestRuntimeDir()
 	}
-	env := append(cacheEnv(), "XDG_RUNTIME_DIR="+runDir)
+	env := append(cacheEnv(), "XDG_RUNTIME_DIR="+runDir, "SCCACHE_SERVER_UDS="+runDir+"/sccache.sock")
 	env = append(env, c.rec.Env...)
 	env = append(env, "HOTBED_WORKSPACE="+cmd.WorkspaceId, "HOTBED_COMMAND="+cmd.Id)
 	if mem := e.memoryBudgetBytes(e.runsInGuest(c), cmd.VmMemoryBytes, cmd.Limits.GetMemoryHighBytes()); mem > 0 {
@@ -2469,9 +2473,13 @@ func (e *Engine) endBy(c *command, state pb.CommandState, code *int32, why strin
 		}
 		e.saveWorkspace(w, change{what: wsWhat, detail: cmd.Id + " ended"})
 		if state == succeeded && !c.rec.NoCapture && !cmd.Bench && cmd.Kind != "server" &&
-			w.rec.CaptureBase && !w.rec.NoCapture && !w.ws().Throwaway {
-			w.capturePending = true
-			e.maybeStartCaptureLocked(w)
+			!w.rec.NoCapture && !w.ws().Throwaway {
+			if w.rec.CaptureBase {
+				w.capturePending = true
+				e.maybeStartCaptureLocked(w)
+			} else {
+				e.maybePromoteCaptureLocked(w)
+			}
 		}
 	}
 	e.stepSoon()

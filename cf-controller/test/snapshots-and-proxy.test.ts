@@ -6,6 +6,7 @@ import { createTransport } from "@connectrpc/connect/protocol-connect";
 import { describe, expect, it } from "vite-plus/test";
 import { getBearerToken } from "../src/auth.ts";
 import {
+	CaptureWorkspaceBaseRequestSchema,
 	CladefsCellSchema,
 	ClusterService,
 	CreateWorkspaceRequestSchema,
@@ -18,6 +19,7 @@ import {
 	PutFileResponseSchema,
 	ResourcesSchema,
 	SessionService,
+	SharedBaseSchema,
 	WorkspaceSchema,
 	WorkspaceService,
 	WorkspaceSnapshotSchema,
@@ -102,7 +104,7 @@ async function joinAndConnectWorker(
 					cpus: 8,
 					memoryBytes: 16n * 1024n * 1024n * 1024n,
 					runtimes: opts.runtimes ?? ["vm"],
-					capabilities: opts.capabilities ?? ["snapshots", "http-proxy"],
+					capabilities: opts.capabilities ?? ["snapshots", "http-proxy", "capture-base"],
 				}),
 			}),
 		);
@@ -182,7 +184,7 @@ describe("workspace snapshots, repo-less scratch projects, PutFile chunking, and
 		const w1 = await joinAndConnectWorker(`worker-snap-${Date.now()}`, {
 			arch: "amd64",
 			runtimes: ["vm"],
-			capabilities: ["snapshots", "http-proxy"],
+			capabilities: ["snapshots", "http-proxy", "capture-base"],
 			onFrame(msg, send) {
 				if (msg.type === "rpc_req") {
 					if (msg.procedure === "/hotbed.v1.WorkspaceService/CreateWorkspace") {
@@ -281,6 +283,29 @@ describe("workspace snapshots, repo-less scratch projects, PutFile chunking, and
 							type: "rpc_msg",
 							id: msg.id,
 							body: encodeBase64(toBinary(WorkspaceSnapshotSchema, snap)),
+						});
+						return;
+					}
+					if (msg.procedure === "/hotbed.v1.WorkspaceService/CaptureWorkspaceBase") {
+						const req = fromBinary(CaptureWorkspaceBaseRequestSchema, decodeBase64(msg.body ?? ""));
+						const base = create(SharedBaseSchema, {
+							cell: create(CladefsCellSchema, {
+								tenant: 1n,
+								cell: 888n,
+								version: 2n,
+								baseId: `${project}-vm-cap-${req.workspaceId}`,
+								project,
+								arch: "amd64",
+								runtime: "vm",
+								fencingToken: req.fencingToken,
+							}),
+							autoCaptured: true,
+							capturedAt: BigInt(Date.now()),
+						});
+						send({
+							type: "rpc_msg",
+							id: msg.id,
+							body: encodeBase64(toBinary(SharedBaseSchema, base)),
 						});
 						return;
 					}
@@ -480,6 +505,15 @@ describe("workspace snapshots, repo-less scratch projects, PutFile chunking, and
 			clientWs.send("ping-daemon");
 			expect(await echoed).toBe("echo:ping-daemon");
 			clientWs.close(1000, "done");
+
+			// 4b. Explicit workspace base capture forwards fencing token and records SharedBase immediately.
+			const captured = await clients.workspaces.captureWorkspaceBase({
+				workspaceId: ws.id,
+				stopCommands: true,
+			});
+			expect(captured.cell?.cell).toBe(888n);
+			expect(captured.cell?.version).toBe(2n);
+			expect((captured.cell?.fencingToken ?? 0n) > 0n).toBe(true);
 
 			// 5. PrepareSnapshot + SnapshotWorkspace(release=true) + List/Get + CreateWorkspace(fromSnapshot).
 			const prep = await clients.workspaces.prepareSnapshot({ workspaceId: ws.id });

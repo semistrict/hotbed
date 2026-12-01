@@ -1007,16 +1007,35 @@ func (b *VMBackend) PrepareWorkspaceWithBoot(ctx context.Context, wsID string, b
 	}, nil
 }
 
-// CaptureWorkspaceBase versions wsID's stopped VM cell as project's new warm
-// base, holds it on this node, drops the local bucket-backed copy and swaps
-// wsID onto an ephemeral fork of the new version so subsequent commands in
-// wsID incur zero bucket traffic.
-func (b *VMBackend) CaptureWorkspaceBase(ctx context.Context, wsID, project string, meta *projectBase) (*projectBase, *pb.CladefsCell, error) {
+// CaptureWorkspaceBase quiesces wsID's VM (if running), promotes its ephemeral
+// cell into its home bucket if needed, versions and syncs it as project's new
+// warm base, holds it on this node, drops the local bucket-backed copy, and
+// swaps wsID onto an ephemeral fork of the new version so subsequent commands
+// in wsID incur zero bucket traffic.
+func (b *VMBackend) CaptureWorkspaceBase(ctx context.Context, wsID, project string, fencingToken uint64, meta *projectBase) (*projectBase, *pb.CladefsCell, error) {
 	b.mu.Lock()
 	cellRef, ok := b.wsCells[wsID]
+	isBucket := b.wsCapture[wsID]
 	b.mu.Unlock()
 	if !ok || cellRef.Cell == 0 {
 		return nil, nil, fmt.Errorf("capture workspace %s: no cladefs cell recorded", wsID)
+	}
+	if b.mgr != nil && b.mgr.Get(wsID) != nil {
+		if err := b.mgr.Stop(ctx, wsID, true); err != nil {
+			return nil, nil, fmt.Errorf("stop VM %s before capture: %w", wsID, err)
+		}
+	}
+	if !isBucket {
+		if _, err := b.promoteAfterStop(ctx, cellRef.Tenant, cellRef.Cell, fencingToken); err != nil {
+			return nil, nil, fmt.Errorf("promote ephemeral cell %d/%d for workspace %s: %w", cellRef.Tenant, cellRef.Cell, wsID, err)
+		}
+		// Cell is now bucket-backed even if versionAndSync fails below.
+		b.mu.Lock()
+		if b.wsCapture == nil {
+			b.wsCapture = map[string]bool{}
+		}
+		b.wsCapture[wsID] = true
+		b.mu.Unlock()
 	}
 	ver, err := b.versionAndSync(ctx, cellRef)
 	if err != nil {
@@ -1027,6 +1046,9 @@ func (b *VMBackend) CaptureWorkspaceBase(ctx context.Context, wsID, project stri
 	baseID := fmt.Sprintf("%s-%s-cap-%s", project, b.baseIDTag, wsID)
 	capt := meta.clone()
 	capt.Ref, capt.BaseID, capt.AutoCaptured = baseRef, baseID, true
+	if fencingToken > 0 {
+		capt.FencingToken = fencingToken
+	}
 	held := b.heldBases().hold(project, capt, true, true)
 
 	// Free the local bucket-backed copy now that its version is durable in

@@ -129,6 +129,73 @@ export class CladefsStore {
 	}
 
 	/**
+	 * Records a single newly captured SharedBase immediately (without replacing
+	 * the node's other held base rows) so subsequent workspace placements see
+	 * it without waiting for the worker's next heartbeat.
+	 */
+	recordCapturedBase(
+		nodeId: string,
+		arch: string,
+		b: SharedBase,
+		nowMs: number,
+		allowedTenant?: bigint | null,
+	): RecordedSharedBaseKey | undefined {
+		const c = b.cell;
+		if (!c?.project || c.cell === 0n || c.version === 0n) return undefined;
+		if (c.runtime !== "vm" && c.runtime !== "cladefs") return undefined;
+		if (allowedTenant !== undefined && allowedTenant !== null && c.tenant !== allowedTenant) {
+			return undefined;
+		}
+		const cellArch = c.arch || arch;
+		if (!cellArch) return undefined;
+		const tenant = c.tenant.toString();
+		const cell = c.cell.toString();
+		let recorded: RecordedSharedBaseKey | undefined;
+		this.sql.tx(() => {
+			const known =
+				this.sql
+					.exec("SELECT 1 FROM shared_bases WHERE tenant = ? AND cell = ?", tenant, cell)
+					.toArray().length > 0;
+			if (!known) {
+				this.sql.exec(
+					`UPDATE shared_bases SET replaced_at = ?
+					 WHERE project = ? AND arch = ? AND runtime = ? AND tenant = ? AND replaced_at IS NULL`,
+					nowMs,
+					c.project,
+					cellArch,
+					c.runtime,
+					tenant,
+				);
+				this.sql.exec(
+					`INSERT INTO shared_bases (tenant, cell, project, arch, runtime, seen_at, base, node_id)
+					 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+					tenant,
+					cell,
+					c.project,
+					cellArch,
+					c.runtime,
+					nowMs,
+					marshal(SharedBaseSchema, b),
+					nodeId,
+				);
+				recorded = { project: c.project, arch: cellArch, runtime: c.runtime, tenant };
+			}
+			this.sql.exec(
+				"INSERT OR IGNORE INTO shared_base_holders (node_id, tenant, cell) VALUES (?, ?, ?)",
+				nodeId,
+				tenant,
+				cell,
+			);
+			this.sql.exec(
+				"UPDATE shared_bases SET unheld_since = NULL WHERE tenant = ? AND cell = ? AND unheld_since IS NOT NULL",
+				tenant,
+				cell,
+			);
+		});
+		return recorded;
+	}
+
+	/**
 	 * The base cells for nodeId to delete from the shared bucket: a newer base
 	 * of the same project, arch and runtime replaced each at least graceMs ago,
 	 * and no worker has held it for graceMs. The newest base of each chain is

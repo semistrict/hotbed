@@ -96,19 +96,34 @@ func lookupPasswdUser(passwdPath, user string) (uid, gid int, ok bool) {
 	return 0, 0, false
 }
 
-// withResolvedRuntimeEnv updates env's XDG_RUNTIME_DIR when resolveIdentity
-// mapped reqUID to a different guest UID and env carried the default
-// <runDir>/user/<reqUID> value, then applies withDefaultRuntimeEnv.
+// withResolvedRuntimeEnv updates env's XDG_RUNTIME_DIR (and default
+// SCCACHE_SERVER_UDS beneath it) when resolveIdentity mapped reqUID to a
+// different guest UID and env carried the default <runDir>/user/<reqUID> value,
+// then applies withDefaultRuntimeEnv.
 func (s *Server) withResolvedRuntimeEnv(env []string, reqUID, uid int, runtimeDir string) []string {
 	if runtimeDir != "" && reqUID > 0 && uid != reqUID && s.runDir != "" {
-		oldDefault := "XDG_RUNTIME_DIR=" + filepath.Join(s.runDir, "user", strconv.Itoa(reqUID))
+		oldDir := filepath.Join(s.runDir, "user", strconv.Itoa(reqUID))
+		oldRuntime := "XDG_RUNTIME_DIR=" + oldDir
+		oldSccache := "SCCACHE_SERVER_UDS=" + filepath.Join(oldDir, "sccache.sock")
+		var out []string
 		for i, kv := range env {
-			if kv == oldDefault {
-				out := make([]string, len(env))
-				copy(out, env)
-				out[i] = "XDG_RUNTIME_DIR=" + runtimeDir
-				return out
+			var repl string
+			switch kv {
+			case oldRuntime:
+				repl = "XDG_RUNTIME_DIR=" + runtimeDir
+			case oldSccache:
+				repl = "SCCACHE_SERVER_UDS=" + filepath.Join(runtimeDir, "sccache.sock")
+			default:
+				continue
 			}
+			if out == nil {
+				out = make([]string, len(env))
+				copy(out, env)
+			}
+			out[i] = repl
+		}
+		if out != nil {
+			return out
 		}
 	}
 	return withDefaultRuntimeEnv(env, runtimeDir)

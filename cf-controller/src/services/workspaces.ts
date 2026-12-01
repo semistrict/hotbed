@@ -3,6 +3,7 @@ import { clone, create, type MessageShape } from "@bufbuild/protobuf";
 import {
 	DaemonLogLevel,
 	BaseState,
+	CaptureWorkspaceBaseRequestSchema,
 	CladefsCellSchema,
 	CommandInterventionSchema,
 	CommandLogSchema,
@@ -53,6 +54,7 @@ import {
 	ReleaseWorkspaceRequestSchema,
 	ReleaseWorkspaceResponseSchema,
 	ResumeCommandRequestSchema,
+	SharedBaseSchema,
 	SnapshotWorkspaceRequestSchema,
 	StartCommandRequestSchema,
 	RunCommandRequestSchema,
@@ -1816,6 +1818,57 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 				id: snap.id,
 				deleted: true,
 			});
+		},
+
+		async captureWorkspaceBase(req) {
+			const { host, row } = workspaceOf(req.workspaceId);
+			const nv = ctrl.views().find((v) => v.node.id === row.node);
+			const caps = nv?.hb?.resources?.capabilities ?? nv?.node.resources?.capabilities ?? [];
+			if (!caps.includes("capture-base")) {
+				throw hotbedError(
+					ErrorCode.PlatformNotSupported,
+					`worker ${host} does not support explicit workspace base capture yet (upgrade worker)`,
+				);
+			}
+			const fwd = create(CaptureWorkspaceBaseRequestSchema, {
+				workspaceId: req.workspaceId,
+				stopCommands: req.stopCommands,
+				fencingToken: ctrl.store.cladefs.nextFencingToken(),
+			});
+			let base;
+			try {
+				base = await ctrl.tunnel.callUnary(
+					row.node,
+					host,
+					"/hotbed.v1.WorkspaceService/CaptureWorkspaceBase",
+					CaptureWorkspaceBaseRequestSchema,
+					fwd,
+					SharedBaseSchema,
+					SNAPSHOT_RPC_TIMEOUT_MS,
+				);
+			} catch (err) {
+				throw fromWorkerError(host, err);
+			}
+			if (base.cell && base.cell.fencingToken === 0n) {
+				base.cell.fencingToken = fwd.fencingToken;
+			}
+			const arch = nv?.hb?.resources?.arch ?? nv?.node.resources?.arch ?? "";
+			const recorded = ctrl.store.cladefs.recordCapturedBase(
+				row.node,
+				arch,
+				base,
+				ctrl.now(),
+				ctrl.cladefsTenantId,
+			);
+			if (recorded) {
+				ctrl.clearBaseCaptureForKey(
+					recorded.project,
+					recorded.arch,
+					recorded.runtime,
+					recorded.tenant,
+				);
+			}
+			return base;
 		},
 
 		async runCommand(req) {

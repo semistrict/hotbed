@@ -35,6 +35,7 @@ type strictVMCladefsClient struct {
 	cells           map[uint64]bool
 	activePromos    map[uint64]bool
 	cellTokens      map[uint64]uint64
+	cellOwn         map[uint64]uint64
 	daemonToken     uint64
 	forkReqs        []*cladefsdv1.ForkCellRequest
 	createReqs      []*cladefsdv1.CreateCellRequest
@@ -216,7 +217,7 @@ func (c *strictVMCladefsClient) StatCell(_ context.Context, req *cladefsdv1.Stat
 	if !c.cells[req.GetCell()] {
 		return nil, status.Errorf(codes.NotFound, "no cell %d", req.GetCell())
 	}
-	return &cladefsdv1.StatCellResponse{}, nil
+	return &cladefsdv1.StatCellResponse{Own: c.cellOwn[req.GetCell()]}, nil
 }
 
 func (c *strictVMCladefsClient) GetStats(_ context.Context, _ *cladefsdv1.GetStatsRequest, _ ...grpc.CallOption) (*cladefsdv1.GetStatsResponse, error) {

@@ -39,6 +39,7 @@ type projectBase struct {
 	BaseCommitTime int64  `json:"baseCommitTime,omitempty"`
 	CapturedAt     int64  `json:"capturedAt,omitempty"`
 	AutoCaptured   bool   `json:"autoCaptured,omitempty"`
+	FencingToken   uint64 `json:"fencingToken,omitempty"`
 }
 
 func (b *projectBase) usable() bool {
@@ -84,6 +85,7 @@ func sharedProjectBase(sb *pb.SharedBase, tenant uint64) *projectBase {
 		BaseCommitTime: sb.GetBaseCommitTime(),
 		CapturedAt:     sb.GetCapturedAt(),
 		AutoCaptured:   sb.GetAutoCaptured(),
+		FencingToken:   c.GetFencingToken(),
 	}
 }
 
@@ -91,14 +93,15 @@ func sharedProjectBase(sb *pb.SharedBase, tenant uint64) *projectBase {
 func (b *projectBase) shared(project, rt string) *pb.SharedBase {
 	return &pb.SharedBase{
 		Cell: &pb.CladefsCell{
-			Tenant:  b.Ref.Tenant,
-			Cell:    b.Ref.Cell,
-			Version: b.Ref.Version,
-			BaseId:  b.BaseID,
-			Project: project,
-			Arch:    goruntime.GOARCH,
-			Recipe:  b.Recipe,
-			Runtime: rt,
+			Tenant:       b.Ref.Tenant,
+			Cell:         b.Ref.Cell,
+			Version:      b.Ref.Version,
+			BaseId:       b.BaseID,
+			Project:      project,
+			Arch:         goruntime.GOARCH,
+			Recipe:       b.Recipe,
+			Runtime:      rt,
+			FencingToken: b.FencingToken,
 		},
 		BaseKey:        b.BaseKey,
 		SetupHash:      b.SetupHash,

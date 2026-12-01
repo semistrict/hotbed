@@ -147,10 +147,34 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends \
   bash ca-certificates coreutils curl git gh openssh-client \
-  build-essential autoconf automake libtool clang pkg-config python3 gzip tar xz-utils unzip jq procps iproute2 passwd \
+  build-essential autoconf automake libtool clang ccache pkg-config python3 gzip tar xz-utils unzip jq procps iproute2 passwd \
   libseccomp-dev libssl-dev libelf-dev musl-tools sqlite3 fuse3 sudo \
   strace linux-perf bpftrace elfutils gdb
 rm -rf /var/lib/apt/lists/*
+if command -v update-ccache-symlinks >/dev/null 2>&1; then
+  update-ccache-symlinks
+fi
+
+# Install pinned sccache binary (SHA-256 verified) into /usr/local/bin so Rust
+# builds share compiled crate artifacts through /work/.hotbed/sccache across
+# cladefs base captures and forks.
+(
+  set -euo pipefail
+  sccache_ver=v0.20.1
+  case "$(uname -m)" in
+    x86_64)  triple=x86_64-unknown-linux-musl;  sha=c9f6c5a3ae84d9da0956b28c357a365827bda33f3383647fc0b67484c74a5ea9 ;;
+    aarch64) triple=aarch64-unknown-linux-musl; sha=505324daad5fcbb1a3cab5d57d26ef42baf4d10b236df7de93a008196f1f2230 ;;
+    *) echo "unsupported arch for sccache: $(uname -m)" >&2; exit 1 ;;
+  esac
+  tmp="$(mktemp -d /tmp/sccache-install.XXXXXX)"
+  trap 'rm -rf "$tmp"' EXIT
+  curl --proto "=https" --tlsv1.2 -fsSL \
+    "https://github.com/mozilla/sccache/releases/download/${sccache_ver}/sccache-${sccache_ver}-${triple}.tar.gz" \
+    -o "$tmp/sccache.tar.gz"
+  printf "%%s  %%s\n" "$sha" "$tmp/sccache.tar.gz" | sha256sum -c -
+  tar -xzf "$tmp/sccache.tar.gz" -C "$tmp"
+  install -o root -g root -m 0755 "$tmp/sccache-${sccache_ver}-${triple}/sccache" /usr/local/bin/sccache
+)
 
 # Patch fusermount3 to allow unprivileged FUSE mounts over cladefs/Fxfs
 # (magic 0x46784673), which upstream libfuse's hardcoded parent-filesystem
@@ -221,7 +245,7 @@ fi
 
 mkdir -p /proc /sys /dev /run /tmp /var/tmp /etc \
   /work/.hotbed/bin /work/.hotbed/cargo /work/.hotbed/rustup \
-  /work/.hotbed/go /work/.hotbed/cache %[4]s
+  /work/.hotbed/go /work/.hotbed/cache /work/.hotbed/ccache /work/.hotbed/sccache %[4]s
 chmod 1777 /tmp /var/tmp
 # Ensure /etc/mtab points to /proc/self/mounts: minimal Debian OCI images
 # omit it because systemd tmpfiles never boots them, causing fusermount3 to
@@ -249,14 +273,20 @@ su -s /bin/bash %[1]s -c '
   chmod 0755 "$tmp"
   "$tmp" -y --no-modify-path --profile minimal --default-toolchain stable --component clippy,rustfmt
   rm -f "$tmp"
+  if [ ! -f /work/.hotbed/cargo/config.toml ]; then
+    cat > /work/.hotbed/cargo/config.toml <<'CARGO_CFG_EOF'
+[build]
+rustc-wrapper = "sccache"
+CARGO_CFG_EOF
+  fi
 '
 
 # Fail hard if any required baseline binary or tracer is missing or unreadable.
 export PATH="/work/.hotbed/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-for bin in git curl gcc autoconf automake autoreconf pkg-config fusermount3 sudo strace perf bpftrace eu-stack gdb rustup cargo rustc; do
+for bin in git curl gcc autoconf automake autoreconf pkg-config ccache sccache fusermount3 sudo strace perf bpftrace eu-stack gdb rustup cargo rustc; do
   command -v "$bin" >/dev/null 2>&1 || { echo "missing required tool in base image: $bin" >&2; exit 1; }
 done
-cargo --version && rustc --version
+cargo --version && rustc --version && ccache --version | head -n 1 && sccache --version
 %[5]s`, shellQuote(user), uid, gid, shellQuote(home), sudoers)
 }
 

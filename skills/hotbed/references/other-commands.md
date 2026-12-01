@@ -44,6 +44,7 @@
 | `hotbed workspace snapshots [-p PROJECT] [-w ID] [--all]` | Lists durable workspace snapshots |
 | `hotbed workspace snapshot-show ID` | Shows one durable workspace snapshot and its CladeFS cell metadata |
 | `hotbed workspace snapshot-rm ID` | Deletes a durable workspace snapshot and its backing CladeFS bucket cell |
+| `hotbed workspace capture [--stop-commands] [-w ID]` | Promotes and captures a workspace's CladeFS disk (including `/work/.hotbed` compiler caches and build outputs) as the project's new shared warm base |
 | `hotbed workspace release` | Gives the workspace up; the session goes on, and its next run gets a new one |
 | `hotbed repo add ID URL [-p PROJECT]` | Registers a repo, attaching it to `PROJECT` (or auto-creating a project for it) |
 | `hotbed repo ls [-p PROJECT]` | Repos: where each project's code comes from (`-p`: only a project's repos) |

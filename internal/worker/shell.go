@@ -280,7 +280,7 @@ func (e *Engine) shellEnv(w *workspace, extraEnv, userEnv []string, hasPTY bool)
 	if e.usesRuntime(ws.Id) {
 		runDir = e.guestRuntimeDir()
 	}
-	env := append(shellCacheEnv(hasPTY), "XDG_RUNTIME_DIR="+runDir)
+	env := append(shellCacheEnv(hasPTY), "XDG_RUNTIME_DIR="+runDir, "SCCACHE_SERVER_UDS="+runDir+"/sccache.sock")
 	env = append(env, "HOTBED_WORKSPACE="+ws.Id)
 	if ws.SessionId != "" {
 		env = append(env, "HOTBED_SESSION="+ws.SessionId)

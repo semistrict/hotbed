@@ -474,8 +474,15 @@ type workspace struct {
 	releaseRetryAt time.Time
 	// capturePending says a command in this capture-eligible workspace exited 0
 	// and its disk should be versioned as the project's new warm base once its
-	// VM stops cleanly (or immediately on host-FUSE). Guarded by e.mu.
-	capturePending bool
+	// VM stops cleanly (or immediately on host-FUSE). captureEphemeral says
+	// the pending capture is a retroactive promotion of a routine ephemeral
+	// workspace whose build wrote substantial compiler cache / artifact bytes
+	// (distinct from rec.CaptureBase, which tracks whether the underlying
+	// cladefs cell is already bucket-backed). promoteChecking prevents
+	// concurrent StatCell probes for the same workspace. Guarded by e.mu.
+	capturePending   bool
+	captureEphemeral bool
+	promoteChecking  bool
 	// capturing says runWorkspaceCapture is currently snapshotting & swapping
 	// this workspace's cladefs cell; captureDone closes when it finishes.
 	capturing   bool
@@ -719,7 +726,7 @@ func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 	}
 	if b := e.cladefs(); b != nil {
 		e.resources.Runtimes = b.Runtimes()
-		e.resources.Capabilities = []string{"http-proxy", "snapshots"}
+		e.resources.Capabilities = []string{"http-proxy", "snapshots", "capture-base"}
 		if cfg.VM != nil && cfg.VM.SupportsLiveMigration() {
 			e.resources.Capabilities = append(e.resources.Capabilities, "live-migrate")
 			e.resources.CpuTemplate = cfg.VM.CPUTemplate()

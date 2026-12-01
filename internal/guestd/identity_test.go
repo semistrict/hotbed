@@ -64,17 +64,23 @@ func TestResolveIdentityFollowsGuestPasswd(t *testing.T) {
 		t.Fatalf("new base nameless sync = (%d, %d), want (1000, 1000)", uid, gid)
 	}
 
-	// Default XDG_RUNTIME_DIR for reqUID=1000 remaps to resolved 1001; custom override stays intact.
-	defaultEnv := []string{"PATH=/usr/bin:/bin", "XDG_RUNTIME_DIR=" + filepath.Join(oldSrv.runDir, "user", "1000")}
+	// Default XDG_RUNTIME_DIR and SCCACHE_SERVER_UDS for reqUID=1000 remap to resolved 1001; custom overrides stay intact.
+	defaultEnv := []string{
+		"PATH=/usr/bin:/bin",
+		"XDG_RUNTIME_DIR=" + filepath.Join(oldSrv.runDir, "user", "1000"),
+		"SCCACHE_SERVER_UDS=" + filepath.Join(oldSrv.runDir, "user", "1000", "sccache.sock"),
+	}
 	wantRuntime := filepath.Join(oldSrv.runDir, "user", "1001")
 	gotEnv := oldSrv.withResolvedRuntimeEnv(defaultEnv, 1000, 1001, wantRuntime)
-	if got := strings.Join(gotEnv, "\n"); !strings.Contains(got, "XDG_RUNTIME_DIR="+wantRuntime) {
-		t.Fatalf("remapped env = %v, want XDG_RUNTIME_DIR=%s", gotEnv, wantRuntime)
+	if got := strings.Join(gotEnv, "\n"); !strings.Contains(got, "XDG_RUNTIME_DIR="+wantRuntime) ||
+		!strings.Contains(got, "SCCACHE_SERVER_UDS="+filepath.Join(wantRuntime, "sccache.sock")) {
+		t.Fatalf("remapped env = %v, want XDG_RUNTIME_DIR and SCCACHE_SERVER_UDS under %s", gotEnv, wantRuntime)
 	}
-	customEnv := []string{"PATH=/usr/bin:/bin", "XDG_RUNTIME_DIR=/custom/run"}
+	customEnv := []string{"PATH=/usr/bin:/bin", "XDG_RUNTIME_DIR=/custom/run", "SCCACHE_SERVER_UDS=/custom/sccache.sock"}
 	gotCustom := oldSrv.withResolvedRuntimeEnv(customEnv, 1000, 1001, wantRuntime)
-	if got := strings.Join(gotCustom, "\n"); !strings.Contains(got, "XDG_RUNTIME_DIR=/custom/run") {
-		t.Fatalf("custom env = %v, want preserved /custom/run", gotCustom)
+	if got := strings.Join(gotCustom, "\n"); !strings.Contains(got, "XDG_RUNTIME_DIR=/custom/run") ||
+		!strings.Contains(got, "SCCACHE_SERVER_UDS=/custom/sccache.sock") {
+		t.Fatalf("custom env = %v, want preserved custom XDG_RUNTIME_DIR and SCCACHE_SERVER_UDS", gotCustom)
 	}
 }
 

@@ -84,11 +84,19 @@ when it applies, and auto-binds the session so `-s` is not needed. Read a skill 
   or after `hotbed project rebuild`), the controller designates one session's workspace to
   auto-capture: after its next successful command exits and its VM stops, the worker versions and
   uploads that disk as the project's new shared base in the background, then swaps the workspace to
-  a local-only ephemeral fork for all subsequent commands. Pass `--no-capture` on `hotbed run` to
-  opt out, `--capture-base` to force capturing after a command succeeds (e.g. after installing a
-  system package), or `--fresh` to ignore the cached project base and start from the bare OS base
-  image. A run starts in `/work/REPO` of the repo it is for, or in `/work` when it is for none
-  (outside any checkout, no `-r`). Each workspace keeps its state between the commands run in it.
+  a local-only ephemeral fork for all subsequent commands. Even routine ephemeral workspaces that
+  write substantial build/cache data (>= 64 MiB) automatically promote and capture after a
+  successful build (respecting a 15m per-project cooldown), and `hotbed workspace capture`
+  explicitly promotes and captures any existing workspace right away. Both `ccache` (C/C++,
+  `/work/.hotbed/ccache`, `/usr/lib/ccache` on `PATH`; override with `CCACHE_DISABLE=1`) and
+  `sccache` (Rust, `/work/.hotbed/sccache`, configured in `/work/.hotbed/cargo/config.toml`;
+  override with `RUSTC_WRAPPER=""`) are pre-installed in the base image so captured bases share
+  warm compiler caches across all nodes via CladeFS's local SSD part cache and DAX RAM. Pass
+  `--no-capture` on `hotbed run` to opt out, `--capture-base` to force capturing after a command
+  succeeds (e.g. after installing a system package), or `--fresh` to ignore the cached project base
+  and start from the bare OS base image. A run starts in `/work/REPO` of the repo it is for, or in
+  `/work` when it is for none (outside any checkout, no `-r`). Each workspace keeps its state
+  between the commands run in it.
   On the vm runtime each command runs in a fresh VM booted on the workspace's disk and stopped when
   it ends, so a second command of the session on that node waits until the first ends.
 - **Your checkout is the truth.** Run from a checkout of the repo and each run first sends its

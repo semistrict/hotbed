@@ -210,6 +210,9 @@ const (
 	// WorkspaceServiceDeleteWorkspaceSnapshotProcedure is the procedure name of the WorkspaceService's
 	// DeleteWorkspaceSnapshot RPC.
 	WorkspaceServiceDeleteWorkspaceSnapshotProcedure = "/hotbed.v1.WorkspaceService/DeleteWorkspaceSnapshot"
+	// WorkspaceServiceCaptureWorkspaceBaseProcedure is the procedure name of the WorkspaceService's
+	// CaptureWorkspaceBase RPC.
+	WorkspaceServiceCaptureWorkspaceBaseProcedure = "/hotbed.v1.WorkspaceService/CaptureWorkspaceBase"
 	// WorkspaceServiceMigrateWorkspaceProcedure is the procedure name of the WorkspaceService's
 	// MigrateWorkspace RPC.
 	WorkspaceServiceMigrateWorkspaceProcedure = "/hotbed.v1.WorkspaceService/MigrateWorkspace"
@@ -2592,6 +2595,13 @@ var (
 			Procedure:  WorkspaceServiceDeleteWorkspaceSnapshotProcedure,
 		}
 	})
+	workspaceServiceCaptureWorkspaceBaseSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("WorkspaceService").Methods().ByName("CaptureWorkspaceBase"),
+			Procedure:  WorkspaceServiceCaptureWorkspaceBaseProcedure,
+		}
+	})
 	workspaceServiceMigrateWorkspaceSpec = sync.OnceValue(func() connect.Spec {
 		return connect.Spec{
 			StreamType: connect.StreamTypeUnary,
@@ -2829,6 +2839,13 @@ type WorkspaceServiceClient interface {
 	// DeleteWorkspaceSnapshot deletes a durable workspace snapshot and its
 	// underlying cladefs bucket cell.
 	DeleteWorkspaceSnapshot(context.Context, *v1.DeleteWorkspaceSnapshotRequest) (*v1.DeleteWorkspaceSnapshotResponse, error)
+	// CaptureWorkspaceBase quiesces a workspace's cladefs cell (stopping its VM
+	// when running), promotes it from ephemeral to bucket-backed if needed,
+	// versions and syncs it to the shared bucket, and publishes it as the
+	// project's new warm shared base (carrying its /work/.hotbed compiler caches,
+	// build artifacts, and checkouts). The workspace is then switched onto a
+	// fresh ephemeral fork of the captured base so further work stays local-only.
+	CaptureWorkspaceBase(context.Context, *v1.CaptureWorkspaceBaseRequest) (*v1.SharedBase, error)
 	// MigrateWorkspace moves a workspace — including its live VM, running jobs,
 	// and sandboxes — from its current node to another compatible node.
 	MigrateWorkspace(context.Context, *v1.MigrateWorkspaceRequest) (*v1.MigratedWorkspace, error)
@@ -3110,6 +3127,13 @@ type WorkspaceServiceHandler interface {
 	// DeleteWorkspaceSnapshot deletes a durable workspace snapshot and its
 	// underlying cladefs bucket cell.
 	DeleteWorkspaceSnapshot(context.Context, *v1.DeleteWorkspaceSnapshotRequest) (*v1.DeleteWorkspaceSnapshotResponse, error)
+	// CaptureWorkspaceBase quiesces a workspace's cladefs cell (stopping its VM
+	// when running), promotes it from ephemeral to bucket-backed if needed,
+	// versions and syncs it to the shared bucket, and publishes it as the
+	// project's new warm shared base (carrying its /work/.hotbed compiler caches,
+	// build artifacts, and checkouts). The workspace is then switched onto a
+	// fresh ephemeral fork of the captured base so further work stays local-only.
+	CaptureWorkspaceBase(context.Context, *v1.CaptureWorkspaceBaseRequest) (*v1.SharedBase, error)
 	// MigrateWorkspace moves a workspace — including its live VM, running jobs,
 	// and sandboxes — from its current node to another compatible node.
 	MigrateWorkspace(context.Context, *v1.MigrateWorkspaceRequest) (*v1.MigratedWorkspace, error)
@@ -3227,6 +3251,7 @@ func RegisterWorkspaceServiceHandler(server *connect.Server, svc WorkspaceServic
 		connect.Method{Spec: workspaceServiceGetWorkspaceSnapshotSpec(), Handler: adapter.getWorkspaceSnapshot},
 		connect.Method{Spec: workspaceServiceListWorkspaceSnapshotsSpec(), Handler: adapter.listWorkspaceSnapshots},
 		connect.Method{Spec: workspaceServiceDeleteWorkspaceSnapshotSpec(), Handler: adapter.deleteWorkspaceSnapshot},
+		connect.Method{Spec: workspaceServiceCaptureWorkspaceBaseSpec(), Handler: adapter.captureWorkspaceBase},
 		connect.Method{Spec: workspaceServiceMigrateWorkspaceSpec(), Handler: adapter.migrateWorkspace},
 		connect.Method{Spec: workspaceServiceRunCommandSpec(), Handler: adapter.runCommand},
 		connect.Method{Spec: workspaceServiceOpenShellSpec(), Handler: adapter.openShell},
@@ -3415,6 +3440,10 @@ func (UnimplementedWorkspaceServiceHandler) ListWorkspaceSnapshots(context.Conte
 
 func (UnimplementedWorkspaceServiceHandler) DeleteWorkspaceSnapshot(context.Context, *v1.DeleteWorkspaceSnapshotRequest) (*v1.DeleteWorkspaceSnapshotResponse, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.WorkspaceService.DeleteWorkspaceSnapshot is not implemented")
+}
+
+func (UnimplementedWorkspaceServiceHandler) CaptureWorkspaceBase(context.Context, *v1.CaptureWorkspaceBaseRequest) (*v1.SharedBase, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.WorkspaceService.CaptureWorkspaceBase is not implemented")
 }
 
 func (UnimplementedWorkspaceServiceHandler) MigrateWorkspace(context.Context, *v1.MigrateWorkspaceRequest) (*v1.MigratedWorkspace, error) {
@@ -3648,6 +3677,14 @@ func (c *workspaceServiceClient) ListWorkspaceSnapshots(ctx context.Context, req
 func (c *workspaceServiceClient) DeleteWorkspaceSnapshot(ctx context.Context, req *v1.DeleteWorkspaceSnapshotRequest) (*v1.DeleteWorkspaceSnapshotResponse, error) {
 	var res v1.DeleteWorkspaceSnapshotResponse
 	if err := c.client.CallUnary(ctx, workspaceServiceDeleteWorkspaceSnapshotSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *workspaceServiceClient) CaptureWorkspaceBase(ctx context.Context, req *v1.CaptureWorkspaceBaseRequest) (*v1.SharedBase, error) {
+	var res v1.SharedBase
+	if err := c.client.CallUnary(ctx, workspaceServiceCaptureWorkspaceBaseSpec(), req, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil
@@ -4037,6 +4074,18 @@ func (h workspaceServiceHandler) deleteWorkspaceSnapshot(ctx context.Context, _ 
 		return err
 	}
 	res, err := h.svc.DeleteWorkspaceSnapshot(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h workspaceServiceHandler) captureWorkspaceBase(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.CaptureWorkspaceBaseRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.CaptureWorkspaceBase(ctx, &req)
 	if err != nil {
 		return err
 	}

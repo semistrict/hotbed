@@ -69,7 +69,7 @@ func TestVMBackendTwoTierR2CaptureAndEphemeralSwap(t *testing.T) {
 	// drops the bucket cell, and swaps ws-cap onto a local-only ephemeral fork.
 	repos := map[string]string{"hotbed": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"}
 	steps := map[string]string{"go-toolchain": "h-go", "node": "h-node"}
-	captured, newWsCell, err := b.CaptureWorkspaceBase(ctx, "ws-cap", "hotbed", &projectBase{
+	captured, newWsCell, err := b.CaptureWorkspaceBase(ctx, "ws-cap", "hotbed", 0, &projectBase{
 		BaseKey: "base-key-1", SetupHash: "setup-h1", StepHashes: steps, SetupRevision: proto.Int64(7),
 		ScratchEpoch: 3, Repos: repos, BaseCommitTime: 1700000000, CapturedAt: 1700000500000,
 	})
@@ -322,7 +322,7 @@ func TestVMBackendOnMachinedCapturesIntoTheBucket(t *testing.T) {
 		t.Fatalf("StopVM: %v", err)
 	}
 
-	captured, newWsCell, err := b.CaptureWorkspaceBase(ctx, "ws-mac-cap", "hotbed", &projectBase{
+	captured, newWsCell, err := b.CaptureWorkspaceBase(ctx, "ws-mac-cap", "hotbed", 0, &projectBase{
 		BaseKey: "base-key-mac", SetupHash: "setup-mac", StepHashes: map[string]string{"go": "h1"},
 		ScratchEpoch: 1, Repos: map[string]string{"hotbed": "aaaa"}, BaseCommitTime: 1700000000, CapturedAt: 1700000500000,
 	})
@@ -922,5 +922,201 @@ func TestCaptureBaseHonoredOnSlowPathAfterEnsureProjectBase(t *testing.T) {
 	held, _ := vmb.heldBases().get("unkernel")
 	if held.StepHashes["apt-deps"] != "h-apt" || held.StepHashes["wasi-sdk"] != "h-wasi" {
 		t.Fatalf("captured base missing step hashes: %+v", held.StepHashes)
+	}
+}
+
+func TestCompilerCacheEnvAndPath(t *testing.T) {
+	env := cacheEnv()
+	for _, want := range []string{
+		"CCACHE_DIR=/work/.hotbed/ccache",
+		"CCACHE_MAXSIZE=20G",
+		"SCCACHE_DIR=/work/.hotbed/sccache",
+		"SCCACHE_CACHE_SIZE=20G",
+	} {
+		found := false
+		for _, kv := range env {
+			if kv == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("cacheEnv() missing %q: %v", want, env)
+		}
+	}
+	foundCcachePath := false
+	for _, d := range cachePath {
+		if d == "/usr/lib/ccache" {
+			foundCcachePath = true
+			break
+		}
+	}
+	if !foundCcachePath {
+		t.Errorf("cachePath missing /usr/lib/ccache: %v", cachePath)
+	}
+}
+
+func TestVMBackendCaptureWorkspaceBasePromotesEphemeralCell(t *testing.T) {
+	ctx := t.Context()
+	api := newStrictVMCladefsClient()
+	fl := newFakeVMLauncher()
+	b, _ := newTestVMBackend(t, api, fl)
+
+	baseRef := cladefs.CellRef{Tenant: 1, Cell: 100, Version: 5}
+	ephemCell, err := b.PrepareWorkspace(ctx, "ws-ephem-cap", baseRef, 1, false)
+	if err != nil {
+		t.Fatalf("PrepareWorkspace ephemeral: %v", err)
+	}
+
+	captured, newWsCell, err := b.CaptureWorkspaceBase(ctx, "ws-ephem-cap", "browsish", 99, &projectBase{
+		BaseKey:    "base-key-1",
+		CapturedAt: 1700000500000,
+	})
+	if err != nil {
+		t.Fatalf("CaptureWorkspaceBase ephemeral: %v", err)
+	}
+	if captured.Ref.Cell != ephemCell.GetCell() || captured.Ref.Version == 0 || captured.FencingToken != 99 {
+		t.Fatalf("captured = %+v, want cell %d with non-zero version and fencingToken 99", captured, ephemCell.GetCell())
+	}
+	if newWsCell == nil || newWsCell.GetCell() == ephemCell.GetCell() {
+		t.Fatalf("expected swapped ephemeral child cell, got %+v (old %d)", newWsCell, ephemCell.GetCell())
+	}
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	if len(api.promoteReqs) != 1 || api.promoteReqs[0].GetCell() != ephemCell.GetCell() || api.promoteReqs[0].GetToken() != 99 {
+		t.Fatalf("promoteReqs = %+v, want 1 promote for cell %d token 99", api.promoteReqs, ephemCell.GetCell())
+	}
+}
+
+func TestEngineExplicitCaptureAndAutoPromoteEphemeralWorkspace(t *testing.T) {
+	ctx := t.Context()
+	capi := newStrictVMCladefsClient()
+	fl := newFakeVMLauncher()
+	vmb, _ := newTestVMBackend(t, capi, fl)
+	guests := newGuestTable()
+	store := &fake.Store{Root: t.TempDir()}
+	units := &fake.Units{}
+	t.Cleanup(units.Close)
+
+	eng, err := NewEngine(ctx, EngineConfig{
+		Dir:              t.TempDir(),
+		NodeID:           "n-cap",
+		Host:             "vm-cap",
+		ControllerNodeID: "ctrl-1",
+		Store:            store,
+		VM:               vmb,
+		Runtime:          &guestRuntime{WorkspaceRuntime: vmb.Runtime(), g: guests},
+		Units:            units,
+		System:           fake.NewSystem(),
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	t.Cleanup(func() { eng.Close() })
+	go eng.Run(ctx)
+
+	baseKey := vmb.baseKeyFor(eng.cfg.BaseSpec)
+	vmb.imagesMu.Lock()
+	vmb.baseImages[baseKey] = cladefs.CellRef{Tenant: vmb.tenantID(), Cell: 10, Version: 1}
+	vmb.imagesMu.Unlock()
+
+	if !hasCap(eng.resources.GetCapabilities(), "capture-base") {
+		t.Fatalf("capabilities = %v, want capture-base", eng.resources.GetCapabilities())
+	}
+
+	// 1. Create a routine ephemeral workspace (captureBase=false).
+	ws, err := eng.CreateWorkspace(ctx, &pb.CreateWorkspaceRequest{
+		Id:        "ws-bigbuild",
+		SessionId: "s1",
+		Agent:     "agent-1",
+		Project:   &pb.HostedProject{Name: "browsish"},
+	})
+	if err != nil {
+		t.Fatalf("CreateWorkspace: %v", err)
+	}
+	if ws.CaptureBase {
+		t.Fatal("routine workspace should start ephemeral (captureBase=false)")
+	}
+	origCell := ws.CladefsCell.GetCell()
+
+	// 2. Small build (own < 64 MiB): stays strictly ephemeral, zero promotions.
+	smallCmd, err := eng.Exec(ctx, &pb.RunCommandRequest{
+		WorkspaceId: ws.Id,
+		Args:        []string{"sh", "-c", "true"},
+		Kind:        "build",
+	})
+	if err != nil {
+		t.Fatalf("Exec small: %v", err)
+	}
+	eventuallyTrue(t, "small cmd started", func() bool { return guests.started(ws.Id) == smallCmd.Id })
+	guests.end(smallCmd.Id, 0)
+	eventuallyTrue(t, "small cmd succeeded", func() bool {
+		c, ok := eng.Command(smallCmd.Id)
+		return ok && c.State == pb.CommandState_COMMAND_STATE_SUCCEEDED
+	})
+	eng.retireVMs(ctx)
+	time.Sleep(50 * time.Millisecond)
+	if held, _ := vmb.heldBases().get("browsish"); held != nil {
+		t.Fatalf("small ephemeral build unexpectedly promoted: %+v", held)
+	}
+
+	// 3. Large build writing >= 64 MiB (e.g. warmed ccache/sccache): automatically
+	// promotes and captures as the project's new warm base.
+	capi.mu.Lock()
+	if capi.cellOwn == nil {
+		capi.cellOwn = map[uint64]uint64{}
+	}
+	capi.cellOwn[origCell] = 128 << 20
+	capi.mu.Unlock()
+
+	bigCmd, err := eng.Exec(ctx, &pb.RunCommandRequest{
+		WorkspaceId: ws.Id,
+		Args:        []string{"sh", "-c", "true"},
+		Kind:        "build",
+	})
+	if err != nil {
+		t.Fatalf("Exec big: %v", err)
+	}
+	eventuallyTrue(t, "big cmd started", func() bool { return guests.started(ws.Id) == bigCmd.Id })
+	guests.end(bigCmd.Id, 0)
+	eventuallyTrue(t, "big cmd succeeded", func() bool {
+		c, ok := eng.Command(bigCmd.Id)
+		return ok && c.State == pb.CommandState_COMMAND_STATE_SUCCEEDED
+	})
+	eventuallyTrue(t, "auto-promote scheduled", func() bool {
+		eng.mu.Lock()
+		defer eng.mu.Unlock()
+		w := eng.workspaces[ws.Id]
+		return w != nil && (w.capturePending || w.capturing || w.ws().CladefsCell.GetCell() != origCell)
+	})
+	eng.retireVMs(ctx)
+	eventuallyTrue(t, "ephemeral workspace auto-promoted as warm base", func() bool {
+		held, fresh := vmb.heldBases().get("browsish")
+		return fresh && held != nil && held.AutoCaptured && held.Ref.Cell == origCell
+	})
+
+	// 4. Explicit CaptureWorkspaceBase RPC promotes the swapped ephemeral child
+	// on demand, even within the automatic cooldown window, and forwards fencingToken.
+	afterAuto, err := eng.Workspace(ws.Id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondCell := afterAuto.CladefsCell.GetCell()
+	if secondCell == origCell {
+		t.Fatalf("expected swapped ephemeral child after auto-promote, still on %d", origCell)
+	}
+	shared, err := eng.CaptureWorkspaceBase(ctx, &pb.CaptureWorkspaceBaseRequest{
+		WorkspaceId:  ws.Id,
+		FencingToken: 123,
+	})
+	if err != nil {
+		t.Fatalf("explicit CaptureWorkspaceBase: %v", err)
+	}
+	if shared.GetCell().GetCell() != secondCell || shared.GetCell().GetVersion() == 0 || shared.GetCell().GetFencingToken() != 123 {
+		t.Fatalf("explicit CaptureWorkspaceBase = %+v, want cell %d token 123", shared, secondCell)
+	}
+	held, _ := vmb.heldBases().get("browsish")
+	if held == nil || held.Ref.Cell != secondCell || held.FencingToken != 123 {
+		t.Fatalf("held base after explicit capture = %+v, want cell %d token 123", held, secondCell)
 	}
 }

@@ -683,10 +683,11 @@ func (b *CladefsFUSEBackend) PrepareWorkspace(ctx context.Context, wsID string, 
 	}, nil
 }
 
-// CaptureWorkspaceBase detaches wsID's FUSE mount, versions and uploads the
-// cell as project's new shared base, drops the local bucket copy, and re-mounts
-// an ephemeral fork of the new version for subsequent commands in wsID.
-func (b *CladefsFUSEBackend) CaptureWorkspaceBase(ctx context.Context, wsID, project string, meta *projectBase) (*projectBase, *pb.CladefsCell, error) {
+// CaptureWorkspaceBase detaches wsID's FUSE mount, promotes its ephemeral cell
+// into its home bucket if needed, versions and uploads the cell as project's
+// new shared base, drops the local bucket copy, and re-mounts an ephemeral
+// fork of the new version for subsequent commands in wsID.
+func (b *CladefsFUSEBackend) CaptureWorkspaceBase(ctx context.Context, wsID, project string, fencingToken uint64, meta *projectBase) (*projectBase, *pb.CladefsCell, error) {
 	b.mu.Lock()
 	m, ok := b.wsMounts[wsID]
 	b.mu.Unlock()
@@ -697,6 +698,19 @@ func (b *CladefsFUSEBackend) CaptureWorkspaceBase(ctx context.Context, wsID, pro
 		return nil, nil, fmt.Errorf("detach cladefs FUSE workspace %s for capture: %w", wsID, err)
 	}
 	cellRef := cladefs.CellRef{Tenant: m.Tenant, Cell: m.Cell}
+	if !m.CaptureBase {
+		if _, err := b.promoteAfterStop(ctx, m.Tenant, m.Cell, fencingToken); err != nil {
+			_, _, _ = b.currentStore().MountAttach(ctx, m.Tenant, m.Cell, 0, nil, 0)
+			return nil, nil, fmt.Errorf("promote ephemeral FUSE cell %d/%d for workspace %s: %w", m.Tenant, m.Cell, wsID, err)
+		}
+		b.mu.Lock()
+		if cur, ok := b.wsMounts[wsID]; ok {
+			cur.CaptureBase = true
+			b.wsMounts[wsID] = cur
+			b.saveWSStateLocked()
+		}
+		b.mu.Unlock()
+	}
 	ver, err := b.versionAndSync(ctx, cellRef)
 	if err != nil {
 		// Re-attach the existing cell so the workspace stays usable.
@@ -708,6 +722,9 @@ func (b *CladefsFUSEBackend) CaptureWorkspaceBase(ctx context.Context, wsID, pro
 	baseID := fmt.Sprintf("%s-%s-cap-%s", project, b.baseIDTag, wsID)
 	capt := meta.clone()
 	capt.Ref, capt.BaseID, capt.AutoCaptured = baseRef, baseID, true
+	if fencingToken > 0 {
+		capt.FencingToken = fencingToken
+	}
 	held := b.heldBases().hold(project, capt, true, true)
 	if err := b.currentStore().DropCell(ctx, baseRef.Tenant, baseRef.Cell); err != nil {
 		slog.Warn("drop local copy of captured FUSE workspace base", "workspace", wsID, "cell", baseRef.Cell, "err", err)
