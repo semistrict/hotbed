@@ -2472,12 +2472,11 @@ func (e *Engine) endBy(c *command, state pb.CommandState, code *int32, why strin
 			wsWhat = "preparing"
 		}
 		e.saveWorkspace(w, change{what: wsWhat, detail: cmd.Id + " ended"})
-		if state == succeeded && !c.rec.NoCapture && !cmd.Bench && cmd.Kind != "server" &&
-			!w.rec.NoCapture && !w.ws().Throwaway {
+		if state == succeeded && !c.rec.NoCapture && !cmd.Bench && cmd.Kind != "server" && !w.rec.NoCapture {
 			if w.rec.CaptureBase {
 				w.capturePending = true
 				e.maybeStartCaptureLocked(w)
-			} else {
+			} else if !w.ws().Throwaway {
 				e.maybePromoteCaptureLocked(w)
 			}
 		}
@@ -2533,6 +2532,9 @@ func (e *Engine) releaseSpentThrowaways() {
 // or, with none run in it, it has sat ready, or failed, unused past
 // unusedThrowawayGrace. Call with e.mu held.
 func (e *Engine) throwawaySpentLocked(w *workspace) string {
+	if w.capturePending || w.capturing {
+		return ""
+	}
 	if ran := w.rec.ThrowawayCommand; ran != "" {
 		if c, ok := e.commands[ran]; ok && api.Live(c.cmd().State) {
 			return ""

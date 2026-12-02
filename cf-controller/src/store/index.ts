@@ -5,6 +5,7 @@
 // dependency graph.
 import type { DrizzleSqliteDODatabase } from "drizzle-orm/durable-sqlite";
 import type * as dbSchema from "../db/schema.ts";
+import { CaptureStore } from "./captures.ts";
 import { CladefsStore } from "./cladefs.ts";
 import { CloudStore } from "./cloud.ts";
 import { CommandStore } from "./commands.ts";
@@ -57,6 +58,7 @@ export class ControllerStore {
 	readonly memories: MemoryStore;
 	readonly skills: SkillStore;
 	readonly snapshots: SnapshotStore;
+	readonly captures: CaptureStore;
 
 	constructor(storage: DurableObjectStorage, db: DrizzleSqliteDODatabase<typeof dbSchema>) {
 		const sql = new SqlKernel(storage, db);
@@ -74,12 +76,14 @@ export class ControllerStore {
 		this.freshens = new FreshenStore(sql);
 		this.commands = new CommandStore(sql, this.freshens);
 		this.fleet = new FleetStore(sql, this.sessions);
+		this.captures = new CaptureStore(sql);
 		this.nodeState = new NodeStateStore(
 			sql,
 			this.commands,
 			this.freshens,
 			this.sessions,
 			this.workspaces,
+			this.captures,
 		);
 		this.schedules = new ScheduleStore(sql, this.projects);
 		this.questions = new QuestionStore(sql, this.projects, this.sessions);

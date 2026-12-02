@@ -83,9 +83,15 @@ type cladefsBackend interface {
 
 	// PrepareWorkspace forks baseRef into the cell wsID runs on. When
 	// captureBase is true, it opens a bucket-backed cell with
-	// captureUploadInterval so writes stay local until CaptureWorkspaceBase
-	// flushes them; otherwise it opens a local-only ephemeral cell (0 R2 bytes).
+	// captureUploadInterval (15s) so writes upload incrementally to R2;
+	// otherwise it opens a local-only ephemeral cell (0 R2 bytes).
 	PrepareWorkspace(ctx context.Context, wsID string, baseRef cladefs.CellRef, fencingToken uint64, captureBase bool) (*pb.CladefsCell, error)
+	// ResumeCaptureWorkspace takes over an existing persistent bucket-backed
+	// capture cell in-place with a fresh fencing token and captureUploadInterval.
+	ResumeCaptureWorkspace(ctx context.Context, wsID string, cellRef cladefs.CellRef, fencingToken uint64) (*pb.CladefsCell, error)
+	// SetPreserveCaptureCell marks whether wsID's uncaptured bucket-backed cell
+	// must be synced + dropped locally (never deleted from R2) on release.
+	SetPreserveCaptureCell(wsID string, preserve bool)
 	// CaptureWorkspaceBase quiesces wsID's VM/mount, promotes its ephemeral cell
 	// into its home bucket if needed, versions and syncs it as the project's new
 	// warm base, holds it for future forks, drops the bucket cell's local copy,
@@ -120,7 +126,7 @@ type cladefsBackend interface {
 	GovernedDisk(ctx context.Context) (governedDisk, error)
 	// RestoreWorkspaceCell notes the cell a saved workspace record names,
 	// for a worker that restarted.
-	RestoreWorkspaceCell(wsID string, cell *pb.CladefsCell, captureBase bool)
+	RestoreWorkspaceCell(wsID string, cell *pb.CladefsCell, captureBase, preserveCapture bool)
 	// MountPath is the host path of a workspace volume ("ws/<id>") mounted
 	// on the host, if it is.
 	MountPath(vol string) (string, bool)
@@ -360,8 +366,9 @@ func (c *cladefsCore) GovernedDisk(ctx context.Context) (governedDisk, error) {
 	return g, nil
 }
 
-func (c *cladefsCore) RestoreWorkspaceCell(string, *pb.CladefsCell, bool) {}
-func (c *cladefsCore) MountPath(string) (string, bool)                    { return "", false }
+func (c *cladefsCore) RestoreWorkspaceCell(string, *pb.CladefsCell, bool, bool) {}
+func (c *cladefsCore) SetPreserveCaptureCell(string, bool)                      {}
+func (c *cladefsCore) MountPath(string) (string, bool)                          { return "", false }
 
 // HeartbeatMeta returns the cladefs peer address, incarnation, the project
 // bases held here and the base cells retired since, for HeartbeatRequest.
@@ -1239,6 +1246,10 @@ type vmBootPreparer interface {
 	PrepareWorkspaceWithBoot(ctx context.Context, wsID string, baseRef cladefs.CellRef, fencingToken uint64, captureBase bool, initBoot unit.VMBoot, skipBoot bool) (*pb.CladefsCell, error)
 }
 
+type vmBootCaptureResumer interface {
+	ResumeCaptureWorkspaceWithBoot(ctx context.Context, wsID string, cellRef cladefs.CellRef, fencingToken uint64, initBoot unit.VMBoot, skipBoot bool) (*pb.CladefsCell, error)
+}
+
 // workspaceInitVMBoot derives the initial VM boot size for CreateWorkspace from
 // req.Placement so custom --vm-cpus / --vm-mem runs boot once at the requested
 // size instead of booting a default-sized VM and immediately tearing it down.
@@ -1296,6 +1307,42 @@ func (e *Engine) prepareCladefsCell(
 	return cell, nil
 }
 
+// resumeCladefsCaptureCell takes over an existing persistent bucket-backed
+// capture cell via b.ResumeCaptureWorkspace, retrying cladefsd transient
+// memory/restart waits just like prepareCladefsCell.
+func (e *Engine) resumeCladefsCaptureCell(
+	ctx context.Context,
+	w *workspace,
+	b cladefsBackend,
+	wsID string,
+	cellRef cladefs.CellRef,
+	fencingToken uint64,
+	initBoot unit.VMBoot,
+	skipBoot bool,
+) (*pb.CladefsCell, error) {
+	var cell *pb.CladefsCell
+	err := retryCladefsd(ctx, e.now, func() (err error) {
+		if wb, ok := b.(vmBootCaptureResumer); ok {
+			cell, err = wb.ResumeCaptureWorkspaceWithBoot(ctx, wsID, cellRef, fencingToken, initBoot, skipBoot)
+		} else {
+			cell, err = b.ResumeCaptureWorkspace(ctx, wsID, cellRef, fencingToken)
+		}
+		return err
+	}, func(reason string, err error) {
+		e.mu.Lock()
+		if w.ws().State == preparing && !w.releasing && w.ws().Reason != reason {
+			w.ws().Reason = reason
+			e.saveWorkspace(w, change{what: "waiting", detail: reason})
+		}
+		e.mu.Unlock()
+		slog.Info("resuming capture workspace waits for cladefsd", "workspace", wsID, "why", reason, "err", err)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return cell, nil
+}
+
 // cladefsdDownError is a fork giving up on a cladefsd that did not answer
 // for cladefsdRestartWait.
 type cladefsdDownError struct {
@@ -1335,13 +1382,14 @@ func (e *Engine) createCladefsWorkspace(ctx context.Context, req *pb.CreateWorks
 	for _, r := range p.GetRepos() {
 		repos = append(repos, &pb.WorkspaceRepo{Repo: r.GetId()})
 	}
-	noCapture := req.GetNoCapture() || req.GetPlacement().GetBench() || req.GetFromSnapshot() != "" || req.GetFromSnapshotCell() != nil
+	noCapture := req.GetNoCapture() || req.GetPlacement().GetBench() ||
+		((req.GetFromSnapshot() != "" || req.GetFromSnapshotCell() != nil) && !req.GetCaptureBase())
 	w := &workspace{rec: &pb.WorkspaceRecord{
 		Workspace: &pb.Workspace{
 			Id: req.Id, Project: p.Name, BaseId: l.base, NodeId: e.cfg.NodeID, Agent: req.Agent,
 			Repos: repos, State: preparing, CreatedAt: now, LastActiveAt: now,
 			SessionId: req.SessionId, SyncHost: req.SyncHost, Runtime: b.Kind(), Throwaway: req.Throwaway,
-			Reason: l.preparing,
+			Reason: l.preparing, CaptureId: req.GetCaptureId(),
 		},
 		Volume: wsVolume(req.Id), BaseSnapshot: l.base,
 		NoCapture: noCapture, ScratchEpoch: p.GetScratchEpoch(),
@@ -1450,15 +1498,55 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 		// The base's setup revision; 0 for the bare OS image, which has
 		// none of the project's steps.
 		baseSetupRevision *int64
+		scratchEpoch      = p.GetScratchEpoch()
+		resumedRepos      map[string]string
+		resumedCommitTime int64
 		note              string
 		captureBase       bool
+		preserveCapture   bool
 		cell              *pb.CladefsCell
 		err               error
 	)
 	initBoot, skipBoot := workspaceInitVMBoot(req)
-	if snapCell := req.GetFromSnapshotCell(); snapCell != nil {
+	if capTarget := req.GetResumeCaptureTarget(); capTarget != nil {
+		// Resume an existing persistent bucket-backed capture cell in-place.
+		// Never fall back to a fresh base if the cell is gone.
+		projBase = nil
+		capCell := capTarget.GetCell()
+		tenant := capCell.GetTenant()
+		if tenant == 0 {
+			tenant = b.tenantID()
+		}
+		if b.tenantID() != 0 && tenant != b.tenantID() {
+			err = fmt.Errorf("capture %s tenant %d does not match this worker's tenant %d", capTarget.GetId(), tenant, b.tenantID())
+		} else if capCell.GetCell() == 0 {
+			err = fmt.Errorf("capture %s has an invalid cell reference (%d/%d)", capTarget.GetId(), tenant, capCell.GetCell())
+		} else {
+			fromRef = cladefs.CellRef{Tenant: tenant, Cell: capCell.GetCell()}
+			baseID = cmp.Or(capTarget.GetId(), fmt.Sprintf("capture-%d-%d", tenant, capCell.GetCell()))
+			captureBase = true
+			preserveCapture = true
+			if meta := capTarget.GetMeta(); meta != nil {
+				if meta.GetBaseKey() != "" {
+					baseKey = meta.GetBaseKey()
+				}
+				baseSetupHash = meta.GetSetupHash()
+				baseStepHashes = maps.Clone(meta.GetStepHashes())
+				baseSetupRevision = clonePtr(meta.SetupRevision)
+				if meta.GetScratchEpoch() > 0 {
+					scratchEpoch = meta.GetScratchEpoch()
+				}
+				resumedRepos = maps.Clone(meta.GetRepos())
+				resumedCommitTime = meta.GetBaseCommitTime()
+			}
+			cell, err = e.resumeCladefsCaptureCell(forkCtx, w, b, req.Id, fromRef, req.GetFencingToken(), initBoot, skipBoot)
+			if err != nil && cladefs.IsGone(err) {
+				err = fmt.Errorf("capture %s (cell %d/%d) is no longer available in cladefs: %w", baseID, tenant, capCell.GetCell(), err)
+			}
+		}
+	} else if snapCell := req.GetFromSnapshotCell(); snapCell != nil {
 		// Fork directly from an explicit durable workspace snapshot cell.
-		// Never fall back to a base image or auto-capture as a project base.
+		// Never fall back to a base image; only capture if explicitly requested.
 		projBase = nil
 		tenant := snapCell.GetTenant()
 		if tenant == 0 {
@@ -1471,7 +1559,14 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 		} else {
 			fromRef = cladefs.CellRef{Tenant: tenant, Cell: snapCell.GetCell(), Version: snapCell.GetVersion()}
 			baseID = cmp.Or(req.GetFromSnapshot(), fmt.Sprintf("snapshot-%d-%d", snapCell.GetCell(), snapCell.GetVersion()))
-			cell, err = e.prepareCladefsCell(forkCtx, w, b, req.Id, fromRef, req.GetFencingToken(), false, initBoot, skipBoot)
+			if !noCapture && req.GetCaptureBase() {
+				captureBase = true
+				preserveCapture = req.GetPreserveCaptureCell()
+			}
+			cell, err = e.prepareCladefsCell(forkCtx, w, b, req.Id, fromRef, req.GetFencingToken(), captureBase, initBoot, skipBoot)
+			if err == nil && preserveCapture {
+				b.SetPreserveCaptureCell(req.Id, true)
+			}
 			if err != nil && cladefs.IsGone(err) {
 				err = fmt.Errorf("snapshot %s (cell %d/%d v%d) is no longer available in cladefs: %w", baseID, tenant, snapCell.GetCell(), snapCell.GetVersion(), err)
 			}
@@ -1505,9 +1600,13 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 			// image when the project defines setup steps.
 			if !noCapture && (!req.GetThrowaway() || req.GetCaptureBase()) && (!hasSteps || projBase != nil) {
 				captureBase = req.GetCaptureBase()
+				preserveCapture = captureBase && req.GetPreserveCaptureCell()
 			}
 			if err == nil {
 				cell, err = e.prepareCladefsCell(forkCtx, w, b, req.Id, fromRef, req.GetFencingToken(), captureBase, initBoot, skipBoot)
+				if err == nil && preserveCapture {
+					b.SetPreserveCaptureCell(req.Id, true)
+				}
 				if err == nil && projBase != nil {
 					// Hold and record an adopted shared base only after
 					// PrepareWorkspace actually forked it, so an unreachable
@@ -1524,6 +1623,9 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 						baseID = "baseimage-" + baseKey
 						if imgRef, ierr := b.EnsureProvisionedBaseImage(forkCtx, baseSpec, prov); ierr == nil {
 							cell, err = e.prepareCladefsCell(forkCtx, w, b, req.Id, imgRef, req.GetFencingToken(), captureBase, initBoot, skipBoot)
+							if err == nil && preserveCapture {
+								b.SetPreserveCaptureCell(req.Id, true)
+							}
 						} else {
 							err = ierr
 						}
@@ -1532,6 +1634,7 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 						// to ensureProjectBase so setup steps run instead of
 						// serving or capturing an unstepped bare OS image.
 						captureBase = false
+						preserveCapture = false
 						err = nil
 						fastPath = false
 					}
@@ -1572,8 +1675,12 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 				e.recordWarmCladefsBase(setup.project, projBase, goruntime.GOARCH)
 				if !noCapture && (!req.GetThrowaway() || req.GetCaptureBase()) {
 					captureBase = req.GetCaptureBase()
+					preserveCapture = captureBase && req.GetPreserveCaptureCell()
 				}
 				cell, err = e.prepareCladefsCell(forkCtx, w, b, req.Id, projBase.Ref, req.GetFencingToken(), captureBase, initBoot, skipBoot)
+				if err == nil && preserveCapture {
+					b.SetPreserveCaptureCell(req.Id, true)
+				}
 				if cladefs.IsGone(err) {
 					b.heldBases().forget(p.Name, projBase.Ref)
 				}
@@ -1615,11 +1722,17 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 	}
 	w.ws().BaseId = baseID
 	w.ws().CaptureBase = captureBase
+	if captureBase && req.GetCaptureId() != "" {
+		w.ws().CaptureId = req.GetCaptureId()
+	} else {
+		w.ws().CaptureId = ""
+	}
 	w.rec.BaseSnapshot = baseID
 	w.rec.Note = note
 	w.rec.CaptureBase = captureBase
+	w.rec.PreserveCaptureCell = preserveCapture
 	w.rec.BaseKey = baseKey
-	w.rec.ScratchEpoch = p.GetScratchEpoch()
+	w.rec.ScratchEpoch = scratchEpoch
 	w.rec.SetupHash = baseSetupHash
 	w.rec.StepHashes = baseStepHashes
 	// Capture refuses a workspace with none of the steps its project is
@@ -1636,7 +1749,17 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 				r.BaseCommitTime = projBase.BaseCommitTime
 			}
 		}
+	} else if len(resumedRepos) > 0 {
+		for _, r := range w.ws().Repos {
+			if head, ok := resumedRepos[r.Repo]; ok && head != "" {
+				r.Head = head
+				r.BaseCommit = head
+				r.AnchorCommit = head
+				r.BaseCommitTime = resumedCommitTime
+			}
+		}
 	}
+	refreshWorkspaceCaptureMetaLocked(w)
 	w.ws().State = idle
 	if e.workspaceBusy(w.ws().Id) {
 		w.ws().State = activeWS
@@ -1699,6 +1822,29 @@ func workspaceCaptureMetaLocked(w *workspace, nowMs int64) (*projectBase, map[st
 		BaseCommitTime: maxCommitTime,
 		CapturedAt:     nowMs,
 	}, repos
+}
+
+// refreshWorkspaceCaptureMetaLocked updates w.ws().CaptureMeta when w is an
+// active resumable capture workspace, or clears it otherwise. Call with e.mu held.
+func refreshWorkspaceCaptureMetaLocked(w *workspace) {
+	if w == nil {
+		return
+	}
+	ws := w.ws()
+	if !w.rec.CaptureBase || ws.CaptureId == "" {
+		ws.CaptureMeta = nil
+		return
+	}
+	meta, repos := workspaceCaptureMetaLocked(w, 0)
+	ws.CaptureMeta = &pb.WorkspaceCaptureMeta{
+		BaseKey:        meta.BaseKey,
+		SetupHash:      meta.SetupHash,
+		StepHashes:     maps.Clone(meta.StepHashes),
+		ScratchEpoch:   meta.ScratchEpoch,
+		Repos:          repos,
+		BaseCommitTime: meta.BaseCommitTime,
+		SetupRevision:  clonePtr(meta.SetupRevision),
+	}
 }
 
 // maybePromoteCaptureLocked checks whether a routine ephemeral workspace w has
@@ -1774,7 +1920,7 @@ func (e *Engine) maybeStartCaptureLocked(w *workspace) {
 	if !w.capturePending || w.capturing || w.snapshotting || w.releasing || w.forking || ws.State == released || ws.State == failedWS {
 		return
 	}
-	if (!w.rec.CaptureBase && !w.captureEphemeral) || w.rec.NoCapture || ws.Throwaway || ws.Runtime != b.Kind() {
+	if (!w.rec.CaptureBase && !w.captureEphemeral) || w.rec.NoCapture || (ws.Throwaway && !w.rec.CaptureBase) || ws.Runtime != b.Kind() {
 		w.capturePending = false
 		w.captureEphemeral = false
 		return
@@ -1841,10 +1987,11 @@ func (e *Engine) runWorkspaceCapture(ctx context.Context, w *workspace, b cladef
 	}
 	wsID := ws.Id
 	project := ws.Project
+	fencingToken := ws.GetCladefsCell().GetFencingToken()
 	meta, repos := workspaceCaptureMetaLocked(w, e.nowMs())
 	e.mu.Unlock()
 
-	captured, newCell, err := b.CaptureWorkspaceBase(ctx, wsID, project, 0, meta)
+	captured, newCell, err := b.CaptureWorkspaceBase(ctx, wsID, project, fencingToken, meta)
 	if err != nil {
 		slog.Warn("auto-capture workspace base failed (keeping previous project base)",
 			"workspace", wsID, "project", project, "err", err)
@@ -1856,7 +2003,10 @@ func (e *Engine) runWorkspaceCapture(ctx context.Context, w *workspace, b cladef
 			// the workspace record pointing at it or a restart/release could
 			// alias and delete the held base.
 			w.rec.CaptureBase = false
+			w.rec.PreserveCaptureCell = false
 			w.ws().CaptureBase = false
+			w.ws().CaptureId = ""
+			w.ws().CaptureMeta = nil
 			w.ws().CladefsCell = nil
 			e.saveWorkspace(w, change{what: "captured"})
 		}
@@ -1874,7 +2024,10 @@ func (e *Engine) runWorkspaceCapture(ctx context.Context, w *workspace, b cladef
 	w.capturePending = false
 	w.captureEphemeral = false
 	w.rec.CaptureBase = false
+	w.rec.PreserveCaptureCell = false
 	w.ws().CaptureBase = false
+	w.ws().CaptureId = ""
+	w.ws().CaptureMeta = nil
 	w.vmUsed, w.vmMeasured, w.vmBoot = false, false, unit.VMBoot{}
 	w.vmRetryAt = time.Time{}
 	w.ws().BaseId = captured.BaseID
@@ -2015,7 +2168,10 @@ func (e *Engine) CaptureWorkspaceBase(ctx context.Context, req *pb.CaptureWorksp
 			w.capturePending = false
 			w.captureEphemeral = false
 			w.rec.CaptureBase = false
+			w.rec.PreserveCaptureCell = false
 			w.ws().CaptureBase = false
+			w.ws().CaptureId = ""
+			w.ws().CaptureMeta = nil
 			w.ws().CladefsCell = nil
 			w.vmUsed, w.vmMeasured, w.vmBoot = false, false, unit.VMBoot{}
 			e.saveWorkspace(w, change{what: "captured"})
@@ -2033,7 +2189,10 @@ func (e *Engine) CaptureWorkspaceBase(ctx context.Context, req *pb.CaptureWorksp
 	w.capturePending = false
 	w.captureEphemeral = false
 	w.rec.CaptureBase = false
+	w.rec.PreserveCaptureCell = false
 	w.ws().CaptureBase = false
+	w.ws().CaptureId = ""
+	w.ws().CaptureMeta = nil
 	w.vmUsed, w.vmMeasured, w.vmBoot = false, false, unit.VMBoot{}
 	w.vmRetryAt = time.Time{}
 	w.ws().LastActiveAt = now
@@ -2268,7 +2427,10 @@ func (e *Engine) SnapshotWorkspace(ctx context.Context, req *pb.SnapshotWorkspac
 	e.mu.Lock()
 	w.capturePending = false
 	w.rec.CaptureBase = false
+	w.rec.PreserveCaptureCell = false
 	w.ws().CaptureBase = false
+	w.ws().CaptureId = ""
+	w.ws().CaptureMeta = nil
 	w.vmUsed, w.vmMeasured, w.vmBoot = false, false, unit.VMBoot{}
 	w.vmRetryAt = time.Time{}
 	w.ws().LastActiveAt = now
@@ -2320,6 +2482,21 @@ func (e *Engine) DeleteWorkspaceSnapshot(ctx context.Context, req *pb.DeleteWork
 		return nil, err
 	}
 	return &pb.DeleteWorkspaceSnapshotResponse{
+		Id:      req.GetId(),
+		Deleted: true,
+	}, nil
+}
+
+// DeleteWorkspaceCapture deletes a discarded resumable capture's bucket cell on cladefs.
+func (e *Engine) DeleteWorkspaceCapture(ctx context.Context, req *pb.DeleteWorkspaceCaptureRequest) (*pb.DeleteWorkspaceCaptureResponse, error) {
+	b := e.cladefs()
+	if b == nil {
+		return nil, api.Errorf(api.CodePlatformNotSupported, "workspace captures require a cladefs backend")
+	}
+	if err := b.DeleteSnapshotCell(ctx, req.GetCell()); err != nil {
+		return nil, err
+	}
+	return &pb.DeleteWorkspaceCaptureResponse{
 		Id:      req.GetId(),
 		Deleted: true,
 	}, nil

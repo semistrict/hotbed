@@ -991,9 +991,10 @@ type runCmd struct {
 	repoFlag
 	Args        []string `arg:"" optional:"" passthrough:"" help:"The command, after --."`
 	NoSync      bool     `help:"Do not sync the checkout this is run in: the run then stays in the workspace the session has, whose state lives on its node alone."`
-	NoCapture   bool     `name:"no-capture" xor:"capture" help:"Do not auto-capture this run's disk state as the project's shared warm base."`
-	CaptureBase bool     `name:"capture-base" xor:"capture" help:"Start a capture-enabled workspace and upload its disk as the project's shared warm base once this run succeeds."`
-	Fresh        bool     `help:"Ignore the project's cached warm base and start from the bare OS base image."`
+	NoCapture     bool     `name:"no-capture" xor:"capture" help:"Do not auto-capture this run's disk state as the project's shared warm base."`
+	CaptureBase   bool     `name:"capture-base" xor:"capture" help:"Start a persistent bucket-backed capture workspace that uploads incrementally to R2 and publishes its disk as the project's shared warm base once this run succeeds. If it fails or crashes partway through, prints a --resume-capture command to pick up where it left off."`
+	ResumeCapture string   `name:"resume-capture" help:"Resume an interrupted persistent capture workspace (by its capture ID, as printed on failure or listed by hotbed workspace captures) on any compatible node and capture it as the project's shared warm base once this run succeeds."`
+	Fresh         bool     `help:"Ignore the project's cached warm base and start from the bare OS base image."`
 	FromSnapshot string   `name:"from-snapshot" help:"Fork a new ephemeral workspace from this durable workspace snapshot ID (hotbed workspace snapshots lists them)."`
 	Workspace   string   `name:"workspace" short:"w" xor:"where" help:"Run in this workspace of the session's (its ID, as hotbed run printed it): for a series of runs that must share one workspace's files, such as a test run then a fetch of its results, which placement might otherwise send to the session's workspace on another node."`
 	Fork        bool     `xor:"where" help:"Run in a throwaway workspace of its own: a new one, forked from the project's base with this checkout synced in, and deleted, with whatever the command left in it, once the command ends. It neither waits for the session's workspace nor changes it."`
@@ -1046,6 +1047,11 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 	if c.ReadyPort && c.Port == 0 {
 		return 0, false, api.Errorf(api.CodeInvalidArgs, "--ready-port waits for --port: give the port it listens on")
 	}
+	if c.ResumeCapture != "" {
+		if c.NoCapture || c.Bench || c.Fresh || c.FromSnapshot != "" {
+			return 0, false, api.Errorf(api.CodeInvalidArgs, "--resume-capture cannot be combined with --no-capture, --bench, --fresh, or --from-snapshot")
+		}
+	}
 	req.Tty = c.ttyMode()
 	session, err := c.sessionFlag.resolve(ctx, d)
 	if err != nil {
@@ -1095,7 +1101,8 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 		Throwaway:       c.Fork,
 		WaitForCapacity: !c.Detach,
 		NoCapture:       noCapture,
-		CaptureBase:     c.CaptureBase,
+		CaptureBase:     c.CaptureBase || c.ResumeCapture != "",
+		ResumeCapture:   c.ResumeCapture,
 		Fresh:           c.Fresh,
 		FromSnapshot:    c.FromSnapshot,
 		BaseCommit:      baseCommit,
@@ -1129,11 +1136,12 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 		}
 		return 0, false, err
 	}
-	cmd, err := c.start(ctx, d, w, ws, req, repo, dir)
+	cmd, ws, err := c.start(ctx, d, w, ws, req, repo, dir)
 	if err != nil {
 		if ws.Throwaway {
 			c.discard(ctx, d, ws)
 		}
+		c.maybePrintCaptureResume(d.stderr, ws, req.Args)
 		return 0, false, err
 	}
 	if cmd.Project == "" {
@@ -1145,8 +1153,13 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 				return c.portServing(ctx, d, workspace, port)
 			}
 			if err := waitServing(ctx, w, d, cmd, c.Ready, c.ReadyPort, readyTimeout, serving); err != nil {
+				c.maybePrintCaptureResume(d.stderr, ws, req.Args)
 				return 0, false, err
 			}
+		}
+		if ws.GetCaptureId() != "" {
+			fmt.Fprintf(d.stderr, "hotbed: capture %s saving incrementally; if it fails or crashes, resume with:\n  %s\n",
+				ws.GetCaptureId(), formatCaptureResumeCmd(c, ws.GetCaptureId(), req.Args))
 		}
 		d.cockpit.fill(cmd)
 		if err := writeOutput(d.stdout, "run", c, cmd, d.output); err != nil {
@@ -1158,10 +1171,14 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 	if ws.Throwaway {
 		where = "throwaway workspace " + ws.Id
 	}
+	capSuffix := ""
+	if ws.GetCaptureId() != "" {
+		capSuffix = "capture " + ws.GetCaptureId() + "; "
+	}
 	if cmd.Description != "" {
-		fmt.Fprintf(d.stderr, "hotbed: %s (%s) running in %s on %s (hotbed stop -s %s %s)\n", cmd.Id, cmd.Description, where, ws.Node, session, cmd.Id)
+		fmt.Fprintf(d.stderr, "hotbed: %s (%s) running in %s on %s (%shotbed stop -s %s %s)\n", cmd.Id, cmd.Description, where, ws.Node, capSuffix, session, cmd.Id)
 	} else {
-		fmt.Fprintf(d.stderr, "hotbed: %s running in %s on %s (hotbed stop -s %s %s)\n", cmd.Id, where, ws.Node, session, cmd.Id)
+		fmt.Fprintf(d.stderr, "hotbed: %s running in %s on %s (%shotbed stop -s %s %s)\n", cmd.Id, where, ws.Node, capSuffix, session, cmd.Id)
 	}
 	out := &outputBudget{w: d.stdout, stderr: d.stderr, cmdID: cmd.Id, limit: maxOutput}
 	code, detached, err := attachFor(ctx, w, cmd.Id, session, wait, out, d.stderr)
@@ -1176,30 +1193,134 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 		fmt.Fprintln(d.stderr, detachedHelp(cmd.Id, wait))
 		return exitDetached, true, nil
 	}
+	if err != nil || (code != exitOK && code != exitPaused) {
+		c.maybePrintCaptureResume(d.stderr, ws, req.Args)
+	}
 	return code, true, err
 }
 
+// maybePrintCaptureResume prints a copy-pasteable resume command to stderr when
+// a persistent capture run (--capture-base / --resume-capture) fails, crashes,
+// or is interrupted partway through.
+func (c *runCmd) maybePrintCaptureResume(stderr io.Writer, ws *pb.Workspace, args []string) {
+	if ws == nil || stderr == nil {
+		return
+	}
+	capID := ws.GetCaptureId()
+	if capID == "" {
+		capID = c.ResumeCapture
+	}
+	if capID == "" {
+		return
+	}
+	if ws.GetCladefsCell().GetCell() == 0 && c.ResumeCapture == "" {
+		return
+	}
+	printCaptureResumeHint(stderr, capID, ws.GetCladefsCell(), formatCaptureResumeCmd(c, capID, args))
+}
+
+func printCaptureResumeHint(stderr io.Writer, capID string, cell *pb.CladefsCell, resumeCmd string) {
+	if cell != nil && cell.GetCell() > 0 {
+		fmt.Fprintf(stderr, "hotbed: capture %s preserved in R2 (cell %d/%d); to resume and capture:\n  %s\n",
+			capID, cell.GetTenant(), cell.GetCell(), resumeCmd)
+		return
+	}
+	fmt.Fprintf(stderr, "hotbed: capture %s preserved in R2; to resume and capture:\n  %s\n", capID, resumeCmd)
+}
+
+func formatCaptureResumeCmd(c *runCmd, capID string, args []string) string {
+	parts := []string{"hotbed", "run", "--resume-capture", capID}
+	if c.Repo != "" {
+		parts = append(parts, "-r", shellQuoteArg(c.Repo))
+	}
+	if c.NoSync {
+		parts = append(parts, "--no-sync")
+	}
+	if c.Wait != "" {
+		parts = append(parts, "--wait", shellQuoteArg(c.Wait))
+	}
+	if c.Detach {
+		parts = append(parts, "--detach")
+		if c.Description != "" {
+			parts = append(parts, "-d", shellQuoteArg(c.Description))
+		}
+		if c.Mem != "" {
+			parts = append(parts, "--mem", shellQuoteArg(c.Mem))
+		}
+	}
+	if c.Kind != "" {
+		parts = append(parts, "--kind", shellQuoteArg(c.Kind))
+	}
+	if c.VMCPUs > 0 {
+		parts = append(parts, "--vm-cpus", strconv.Itoa(c.VMCPUs))
+	}
+	if c.VMMem != "" && c.VMMem != "0" {
+		parts = append(parts, "--vm-mem", shellQuoteArg(c.VMMem))
+	}
+	for _, e := range c.Env {
+		parts = append(parts, "--env", shellQuoteArg(e))
+	}
+	if len(args) > 0 {
+		parts = append(parts, "--")
+		for _, a := range args {
+			parts = append(parts, shellQuoteArg(a))
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+func shellQuoteArg(s string) string {
+	if s == "" {
+		return "''"
+	}
+	safe := true
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+			ch == '-' || ch == '_' || ch == '.' || ch == '/' || ch == ':' || ch == '=' || ch == '+' || ch == ',' || ch == '@') {
+			safe = false
+			break
+		}
+	}
+	if safe {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
 // start runs req in ws, once it is ready and dir, a checkout of repo, is
-// synced to it.
-func (c *runCmd) start(ctx context.Context, d deps, w workerClients, ws *pb.Workspace, req *pb.RunCommandRequest, repo, dir string) (*pb.Command, error) {
+// synced to it. It returns the updated workspace alongside the command so
+// callers see the ready workspace's cell and capture_id even on error.
+func (c *runCmd) start(ctx context.Context, d deps, w workerClients, ws *pb.Workspace, req *pb.RunCommandRequest, repo, dir string) (*pb.Command, *pb.Workspace, error) {
 	// A run waits for its workspace to be ready (its base pulled and
 	// freshened), saying so; a detached one that syncs nothing is queued
 	// in it at once instead.
 	var err error
 	if dir != "" || !c.Detach {
-		if ws, err = waitReady(ctx, w, ws, d.stderr); err != nil {
-			return nil, err
+		readyWS, werr := waitReady(ctx, w, ws, d.stderr)
+		if werr != nil {
+			if readyWS != nil {
+				ws = readyWS
+			}
+			return nil, ws, werr
 		}
+		ws = readyWS
 	}
 	if dir != "" {
 		// An attached run waits for the steps its sync brought, saying so;
 		// a detached one is queued behind them.
-		if ws, err = syncSaying(ctx, w, ws, repo, dir, !c.Detach, d.stderr); err != nil {
-			return nil, err
+		syncedWS, serr := syncSaying(ctx, w, ws, repo, dir, !c.Detach, d.stderr)
+		if serr != nil {
+			if syncedWS != nil {
+				ws = syncedWS
+			}
+			return nil, ws, serr
 		}
+		ws = syncedWS
 	}
 	req.WorkspaceId, req.Attached, req.Port, req.Repo = ws.Id, !c.Detach, int32(c.Port), repo
-	return runCommandWithRetry(ctx, d, w, req)
+	cmd, err := runCommandWithRetry(ctx, d, w, req)
+	return cmd, ws, err
 }
 
 // runCommandWithRetry calls RunCommand with a client-generated ID and recovers
@@ -1824,6 +1945,18 @@ func (c *logsCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 		}
 		if ctx.Err() != nil {
 			return 130, true, nil
+		}
+		if (err != nil || (code != exitOK && code != exitPaused)) && cmd.WorkspaceId != "" {
+			qctx, qcancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			ws, werr := w.calls.GetWorkspace(qctx, &pb.GetWorkspaceRequest{Id: cmd.WorkspaceId})
+			qcancel()
+			if werr == nil && ws.GetCaptureId() != "" && ws.GetCaptureBase() {
+				resume := "hotbed run --resume-capture " + ws.GetCaptureId()
+				if cmd.Argv != "" {
+					resume += " -- " + cmd.Argv
+				}
+				printCaptureResumeHint(d.stderr, ws.GetCaptureId(), ws.GetCladefsCell(), resume)
+			}
 		}
 		return code, true, err
 	}

@@ -213,6 +213,12 @@ const (
 	// WorkspaceServiceCaptureWorkspaceBaseProcedure is the procedure name of the WorkspaceService's
 	// CaptureWorkspaceBase RPC.
 	WorkspaceServiceCaptureWorkspaceBaseProcedure = "/hotbed.v1.WorkspaceService/CaptureWorkspaceBase"
+	// WorkspaceServiceListWorkspaceCapturesProcedure is the procedure name of the WorkspaceService's
+	// ListWorkspaceCaptures RPC.
+	WorkspaceServiceListWorkspaceCapturesProcedure = "/hotbed.v1.WorkspaceService/ListWorkspaceCaptures"
+	// WorkspaceServiceDeleteWorkspaceCaptureProcedure is the procedure name of the WorkspaceService's
+	// DeleteWorkspaceCapture RPC.
+	WorkspaceServiceDeleteWorkspaceCaptureProcedure = "/hotbed.v1.WorkspaceService/DeleteWorkspaceCapture"
 	// WorkspaceServiceMigrateWorkspaceProcedure is the procedure name of the WorkspaceService's
 	// MigrateWorkspace RPC.
 	WorkspaceServiceMigrateWorkspaceProcedure = "/hotbed.v1.WorkspaceService/MigrateWorkspace"
@@ -2602,6 +2608,21 @@ var (
 			Procedure:  WorkspaceServiceCaptureWorkspaceBaseProcedure,
 		}
 	})
+	workspaceServiceListWorkspaceCapturesSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType:       connect.StreamTypeUnary,
+			Schema:           v1.File_hotbed_v1_hotbed_proto.Services().ByName("WorkspaceService").Methods().ByName("ListWorkspaceCaptures"),
+			Procedure:        WorkspaceServiceListWorkspaceCapturesProcedure,
+			IdempotencyLevel: connect.IdempotencyIdempotent,
+		}
+	})
+	workspaceServiceDeleteWorkspaceCaptureSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("WorkspaceService").Methods().ByName("DeleteWorkspaceCapture"),
+			Procedure:  WorkspaceServiceDeleteWorkspaceCaptureProcedure,
+		}
+	})
 	workspaceServiceMigrateWorkspaceSpec = sync.OnceValue(func() connect.Spec {
 		return connect.Spec{
 			StreamType: connect.StreamTypeUnary,
@@ -2846,6 +2867,12 @@ type WorkspaceServiceClient interface {
 	// build artifacts, and checkouts). The workspace is then switched onto a
 	// fresh ephemeral fork of the captured base so further work stays local-only.
 	CaptureWorkspaceBase(context.Context, *v1.CaptureWorkspaceBaseRequest) (*v1.SharedBase, error)
+	// ListWorkspaceCaptures lists in-progress or interrupted persistent workspace
+	// captures (--capture-base) that can be resumed via --resume-capture.
+	ListWorkspaceCaptures(context.Context, *v1.ListWorkspaceCapturesRequest) (*v1.ListWorkspaceCapturesResponse, error)
+	// DeleteWorkspaceCapture discards a resumable workspace capture and deletes
+	// its underlying cladefs bucket cell.
+	DeleteWorkspaceCapture(context.Context, *v1.DeleteWorkspaceCaptureRequest) (*v1.DeleteWorkspaceCaptureResponse, error)
 	// MigrateWorkspace moves a workspace — including its live VM, running jobs,
 	// and sandboxes — from its current node to another compatible node.
 	MigrateWorkspace(context.Context, *v1.MigrateWorkspaceRequest) (*v1.MigratedWorkspace, error)
@@ -3134,6 +3161,12 @@ type WorkspaceServiceHandler interface {
 	// build artifacts, and checkouts). The workspace is then switched onto a
 	// fresh ephemeral fork of the captured base so further work stays local-only.
 	CaptureWorkspaceBase(context.Context, *v1.CaptureWorkspaceBaseRequest) (*v1.SharedBase, error)
+	// ListWorkspaceCaptures lists in-progress or interrupted persistent workspace
+	// captures (--capture-base) that can be resumed via --resume-capture.
+	ListWorkspaceCaptures(context.Context, *v1.ListWorkspaceCapturesRequest) (*v1.ListWorkspaceCapturesResponse, error)
+	// DeleteWorkspaceCapture discards a resumable workspace capture and deletes
+	// its underlying cladefs bucket cell.
+	DeleteWorkspaceCapture(context.Context, *v1.DeleteWorkspaceCaptureRequest) (*v1.DeleteWorkspaceCaptureResponse, error)
 	// MigrateWorkspace moves a workspace — including its live VM, running jobs,
 	// and sandboxes — from its current node to another compatible node.
 	MigrateWorkspace(context.Context, *v1.MigrateWorkspaceRequest) (*v1.MigratedWorkspace, error)
@@ -3252,6 +3285,8 @@ func RegisterWorkspaceServiceHandler(server *connect.Server, svc WorkspaceServic
 		connect.Method{Spec: workspaceServiceListWorkspaceSnapshotsSpec(), Handler: adapter.listWorkspaceSnapshots},
 		connect.Method{Spec: workspaceServiceDeleteWorkspaceSnapshotSpec(), Handler: adapter.deleteWorkspaceSnapshot},
 		connect.Method{Spec: workspaceServiceCaptureWorkspaceBaseSpec(), Handler: adapter.captureWorkspaceBase},
+		connect.Method{Spec: workspaceServiceListWorkspaceCapturesSpec(), Handler: adapter.listWorkspaceCaptures},
+		connect.Method{Spec: workspaceServiceDeleteWorkspaceCaptureSpec(), Handler: adapter.deleteWorkspaceCapture},
 		connect.Method{Spec: workspaceServiceMigrateWorkspaceSpec(), Handler: adapter.migrateWorkspace},
 		connect.Method{Spec: workspaceServiceRunCommandSpec(), Handler: adapter.runCommand},
 		connect.Method{Spec: workspaceServiceOpenShellSpec(), Handler: adapter.openShell},
@@ -3444,6 +3479,14 @@ func (UnimplementedWorkspaceServiceHandler) DeleteWorkspaceSnapshot(context.Cont
 
 func (UnimplementedWorkspaceServiceHandler) CaptureWorkspaceBase(context.Context, *v1.CaptureWorkspaceBaseRequest) (*v1.SharedBase, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.WorkspaceService.CaptureWorkspaceBase is not implemented")
+}
+
+func (UnimplementedWorkspaceServiceHandler) ListWorkspaceCaptures(context.Context, *v1.ListWorkspaceCapturesRequest) (*v1.ListWorkspaceCapturesResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.WorkspaceService.ListWorkspaceCaptures is not implemented")
+}
+
+func (UnimplementedWorkspaceServiceHandler) DeleteWorkspaceCapture(context.Context, *v1.DeleteWorkspaceCaptureRequest) (*v1.DeleteWorkspaceCaptureResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.WorkspaceService.DeleteWorkspaceCapture is not implemented")
 }
 
 func (UnimplementedWorkspaceServiceHandler) MigrateWorkspace(context.Context, *v1.MigrateWorkspaceRequest) (*v1.MigratedWorkspace, error) {
@@ -3685,6 +3728,22 @@ func (c *workspaceServiceClient) DeleteWorkspaceSnapshot(ctx context.Context, re
 func (c *workspaceServiceClient) CaptureWorkspaceBase(ctx context.Context, req *v1.CaptureWorkspaceBaseRequest) (*v1.SharedBase, error) {
 	var res v1.SharedBase
 	if err := c.client.CallUnary(ctx, workspaceServiceCaptureWorkspaceBaseSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *workspaceServiceClient) ListWorkspaceCaptures(ctx context.Context, req *v1.ListWorkspaceCapturesRequest) (*v1.ListWorkspaceCapturesResponse, error) {
+	var res v1.ListWorkspaceCapturesResponse
+	if err := c.client.CallUnary(ctx, workspaceServiceListWorkspaceCapturesSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *workspaceServiceClient) DeleteWorkspaceCapture(ctx context.Context, req *v1.DeleteWorkspaceCaptureRequest) (*v1.DeleteWorkspaceCaptureResponse, error) {
+	var res v1.DeleteWorkspaceCaptureResponse
+	if err := c.client.CallUnary(ctx, workspaceServiceDeleteWorkspaceCaptureSpec(), req, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil
@@ -4086,6 +4145,30 @@ func (h workspaceServiceHandler) captureWorkspaceBase(ctx context.Context, _ con
 		return err
 	}
 	res, err := h.svc.CaptureWorkspaceBase(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h workspaceServiceHandler) listWorkspaceCaptures(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.ListWorkspaceCapturesRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.ListWorkspaceCaptures(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h workspaceServiceHandler) deleteWorkspaceCapture(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.DeleteWorkspaceCaptureRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.DeleteWorkspaceCapture(ctx, &req)
 	if err != nil {
 		return err
 	}

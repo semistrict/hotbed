@@ -54,6 +54,10 @@ message WorkspaceRecord {
   // (issue 58). Cleared once it is ready or failed.
   CreateWorkspaceRequest prepare = 16;
   map<string, string> prepare_heads = 17;
+  // True when this workspace's bucket-backed capture cell must be preserved in
+  // R2 (sync + drop local copy instead of deleting) if the workspace is
+  // released or fails before capture completes.
+  bool preserve_capture_cell = 18;
 }
 
 message CommandRecord {

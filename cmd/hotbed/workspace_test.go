@@ -383,4 +383,53 @@ func TestWorkspacePutRmAndSnapshotsCLI(t *testing.T) {
 	if _, e := c.fails("workspace", "snapshot-rm", "snap-missing"); e.Code != api.CodeNotFound {
 		t.Fatalf("snapshot-rm missing = %+v, want NotFound", e)
 	}
+
+	// 3. Resumable capture RPCs & CLI validation (exercises ListWorkspaceCaptures & DeleteWorkspaceCapture).
+	caps := &pb.ListWorkspaceCapturesResponse{}
+	c.ok(caps, "workspace", "captures", "--all")
+	if len(caps.Captures) != 0 {
+		t.Fatalf("expected 0 captures initially, got %+v", caps.Captures)
+	}
+	if _, e := c.fails("workspace", "capture-rm", "cap-missing"); e.Code != api.CodeNotFound {
+		t.Fatalf("capture-rm missing = %+v, want NotFound", e)
+	}
+	if _, e := c.fails("run", "-s", S, "--resume-capture", "cap-missing", "--no-capture", "--", "true"); e.Code != api.CodeInvalidArgs {
+		t.Fatalf("run --resume-capture --no-capture = %+v, want InvalidArgs", e)
+	}
+	if _, e := c.fails("run", "-s", S, "--resume-capture", "cap-missing", "--fresh", "--", "true"); e.Code != api.CodeInvalidArgs {
+		t.Fatalf("run --resume-capture --fresh = %+v, want InvalidArgs", e)
+	}
+	if _, e := c.fails("run", "-s", S, "--resume-capture", "cap-missing", "--", "true"); e.Code != api.CodeNotFound {
+		t.Fatalf("run --resume-capture missing = %+v, want NotFound", e)
+	}
+}
+
+func TestCaptureResumeCommandFormattingAndHint(t *testing.T) {
+	t.Parallel()
+	cmd := &runCmd{
+		repoFlag:     repoFlag{Repo: "browsish"},
+		NoSync:       true,
+		Wait:         "0",
+		commandFlags: commandFlags{Kind: "build", VMCPUs: 16, VMMem: "32G", Env: []string{"FOO=bar baz"}},
+	}
+	got := formatCaptureResumeCmd(cmd, "cap-1234abcd", []string{"bash", "-c", "ninja -C out/Release chrome"})
+	want := "hotbed run --resume-capture cap-1234abcd -r browsish --no-sync --wait 0 --kind build --vm-cpus 16 --vm-mem 32G --env 'FOO=bar baz' -- bash -c 'ninja -C out/Release chrome'"
+	if got != want {
+		t.Fatalf("formatCaptureResumeCmd =\n  %s\nwant:\n  %s", got, want)
+	}
+
+	var stderr bytes.Buffer
+	ws := &pb.Workspace{
+		Id:          "ws1",
+		CaptureBase: true,
+		CaptureId:   "cap-1234abcd",
+		CladefsCell: &pb.CladefsCell{Tenant: 1, Cell: 9042},
+	}
+	cmd.maybePrintCaptureResume(&stderr, ws, []string{"make", "-j"})
+	out := stderr.String()
+	if !strings.Contains(out, "capture cap-1234abcd preserved in R2 (cell 1/9042)") ||
+		!strings.Contains(out, "hotbed run --resume-capture cap-1234abcd") ||
+		!strings.Contains(out, "-- make -j") {
+		t.Fatalf("maybePrintCaptureResume stderr = %q", out)
+	}
 }

@@ -467,6 +467,14 @@ service WorkspaceService {
   // build artifacts, and checkouts). The workspace is then switched onto a
   // fresh ephemeral fork of the captured base so further work stays local-only.
   rpc CaptureWorkspaceBase(CaptureWorkspaceBaseRequest) returns (SharedBase);
+  // ListWorkspaceCaptures lists in-progress or interrupted persistent workspace
+  // captures (--capture-base) that can be resumed via --resume-capture.
+  rpc ListWorkspaceCaptures(ListWorkspaceCapturesRequest) returns (ListWorkspaceCapturesResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+  // DeleteWorkspaceCapture discards a resumable workspace capture and deletes
+  // its underlying cladefs bucket cell.
+  rpc DeleteWorkspaceCapture(DeleteWorkspaceCaptureRequest) returns (DeleteWorkspaceCaptureResponse);
   // MigrateWorkspace moves a workspace — including its live VM, running jobs,
   // and sandboxes — from its current node to another compatible node.
   rpc MigrateWorkspace(MigrateWorkspaceRequest) returns (MigratedWorkspace);
@@ -1617,6 +1625,13 @@ message Workspace {
   // setup step (a cladefsd that did not answer); empty otherwise, when the
   // CLI says to fix the failing step.
   string suggestion = 34;
+  // Set on explicit resumable capture workspaces (--capture-base /
+  // --resume-capture): the controller-assigned capture ID used to resume the
+  // persistent bucket-backed cell if the run fails or its node dies.
+  string capture_id = 35;
+  // Populated while capture_id is set so the controller can persist base
+  // metadata for cross-node capture resume.
+  WorkspaceCaptureMeta capture_meta = 36;
 }
 
 // One repo of a workspace, at /work/<repo>.
@@ -1715,6 +1730,19 @@ message CreateWorkspaceRequest {
   // Set by the controller when forwarding to a worker: the durable cladefs
   // cell and version resolved from from_snapshot.
   CladefsCell from_snapshot_cell = 27;
+  // Resumable capture ID (WorkspaceCapture.id) to take over and continue
+  // capturing on any compatible node. Implies capture_base.
+  string resume_capture = 28;
+  // Set by the controller when forwarding to a worker: the resolved resumable
+  // capture (persistent bucket cell + base metadata) to take over in-place.
+  WorkspaceCapture resume_capture_target = 29;
+  // Set by the controller when forwarding to a worker for an explicit
+  // resumable capture (--capture-base or --resume-capture).
+  string capture_id = 30;
+  // Set by the controller when forwarding to a worker: preserve the
+  // bucket-backed cladefs cell in R2 (sync + drop local copy, never delete) if
+  // this workspace fails or is released before capture completes.
+  bool preserve_capture_cell = 31;
 }
 
 // Placement narrows where a run may go. The controller picks among the nodes
@@ -2009,6 +2037,59 @@ message CaptureWorkspaceBaseRequest {
   bool stop_commands = 2;
   // Set by the controller when forwarding to a worker.
   uint64 fencing_token = 3;
+}
+
+// Base metadata preserved across a cross-node resume of a persistent capture
+// workspace so CaptureWorkspaceBase records a valid SharedBase when the
+// resumed build succeeds.
+message WorkspaceCaptureMeta {
+  string base_key = 1;
+  string setup_hash = 2;
+  map<string, string> step_hashes = 3;
+  int64 scratch_epoch = 4;
+  map<string, string> repos = 5;
+  int64 base_commit_time = 6;
+  optional int64 setup_revision = 7;
+}
+
+// A durable, resumable in-progress workspace capture (--capture-base).
+// Its backing CladeFS cell is bucket-backed from the start and uploads
+// incrementally while commands run, so if a command, VM, worker, or node
+// crashes partway through, another run can take over the exact same cell via
+// CreateWorkspaceRequest.resume_capture and pick up where it left off.
+message WorkspaceCapture {
+  string id = 1;
+  string project = 2;
+  string workspace_id = 3;
+  string session_id = 4;
+  string node_id = 5;
+  string arch = 6;
+  string runtime = 7;
+  CladefsCell cell = 8;
+  WorkspaceCaptureMeta meta = 9;
+  int64 created_at = 10;
+  int64 updated_at = 11;
+}
+
+message ListWorkspaceCapturesRequest {
+  string project = 1;
+  string session_id = 2;
+}
+
+message ListWorkspaceCapturesResponse {
+  repeated WorkspaceCapture captures = 1;
+}
+
+message DeleteWorkspaceCaptureRequest {
+  string id = 1;
+  // Set by the controller when forwarding to a worker to delete the
+  // underlying cladefs bucket cell.
+  CladefsCell cell = 2;
+}
+
+message DeleteWorkspaceCaptureResponse {
+  string id = 1;
+  bool deleted = 2;
 }
 
 // ---- commands -----------------------------------------------------------

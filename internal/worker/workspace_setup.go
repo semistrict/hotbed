@@ -233,6 +233,7 @@ func (e *Engine) setupEndedLocked(w *workspace, c *command, state pb.CommandStat
 		w.rec.StepHashes[name] = h
 		delete(w.rec.FailedStepHashes, name)
 	}
+	refreshWorkspaceCaptureMetaLocked(w)
 	ws.State = idle
 	if e.workspaceBusy(ws.Id) {
 		ws.State = activeWS

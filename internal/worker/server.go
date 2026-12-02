@@ -206,6 +206,13 @@ func (s *Service) CaptureWorkspaceBase(ctx context.Context, req *pb.CaptureWorks
 	return s.E.CaptureWorkspaceBase(ctx, req)
 }
 
+func (s *Service) DeleteWorkspaceCapture(ctx context.Context, req *pb.DeleteWorkspaceCaptureRequest) (*pb.DeleteWorkspaceCaptureResponse, error) {
+	if !s.isController(ctx) {
+		return nil, api.Errorf(api.CodeNotAuthorized, "only the controller may delete capture bucket cells")
+	}
+	return s.E.DeleteWorkspaceCapture(ctx, req)
+}
+
 func (s *Service) RunCommand(ctx context.Context, req *pb.RunCommandRequest) (*pb.Command, error) {
 	if err := validateID(req.WorkspaceId); err != nil {
 		return nil, err

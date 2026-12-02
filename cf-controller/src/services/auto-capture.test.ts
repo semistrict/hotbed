@@ -202,4 +202,47 @@ describe("shouldCaptureProjectBase", () => {
 			}),
 		).toBe(true);
 	});
+
+	it("captures when resuming a capture or combining --capture-base with --from-snapshot or --fork", () => {
+		expect(
+			shouldCaptureProjectBase({
+				req: create(CreateWorkspaceRequestSchema, { repo: "hotbed", resumeCapture: "cap-1" }),
+				hosted,
+				latest: freshBase,
+				inFlight: true,
+				captureIntervalMs: intervalMs,
+				nowMs,
+			}),
+		).toBe(true);
+
+		expect(
+			shouldCaptureProjectBase({
+				req: create(CreateWorkspaceRequestSchema, {
+					repo: "hotbed",
+					fromSnapshot: "snap-1",
+					captureBase: true,
+				}),
+				hosted,
+				latest: freshBase,
+				inFlight: true,
+				captureIntervalMs: intervalMs,
+				nowMs,
+			}),
+		).toBe(true);
+
+		expect(
+			shouldCaptureProjectBase({
+				req: create(CreateWorkspaceRequestSchema, {
+					repo: "hotbed",
+					throwaway: true,
+					captureBase: true,
+				}),
+				hosted,
+				latest: freshBase,
+				inFlight: true,
+				captureIntervalMs: intervalMs,
+				nowMs,
+			}),
+		).toBe(true);
+	});
 });

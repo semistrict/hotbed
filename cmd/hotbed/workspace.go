@@ -27,6 +27,8 @@ type workspaceCmd struct {
 	SnapshotShow    workspaceSnapshotShowCmd    `cmd:"" name:"snapshot-show" help:"Show one durable workspace snapshot."`
 	SnapshotRm      workspaceSnapshotRmCmd      `cmd:"" name:"snapshot-rm" help:"Delete a durable workspace snapshot and its backing CladeFS cell."`
 	Capture         workspaceCaptureCmd         `cmd:"" help:"Promote and capture a workspace's CladeFS disk (including /work/.hotbed compiler caches and build outputs) as the project's new shared warm base."`
+	Captures        workspaceCapturesCmd        `cmd:"" help:"List in-progress or interrupted resumable workspace captures (--capture-base)."`
+	CaptureRm       workspaceCaptureRmCmd       `cmd:"" name:"capture-rm" help:"Discard a resumable workspace capture and delete its backing CladeFS cell."`
 	Migrate         workspaceMigrateCmd         `cmd:"" help:"Live-migrate a workspace (including its running VM, jobs, and sandboxes) to another compatible node."`
 	Release         workspaceReleaseCmd         `cmd:"" help:"Release a session's workspace: stop its commands and delete it. The session goes on; its next run gets a new one."`
 }
@@ -407,6 +409,43 @@ func (c *workspaceCaptureCmd) Exec(ctx context.Context, d deps) (any, error) {
 		WorkspaceId:  ws.Id,
 		StopCommands: c.StopCommands,
 	})
+}
+
+type workspaceCapturesCmd struct {
+	controllerClient
+	sessionFlag
+	Project string `short:"p" help:"Filter captures to this project."`
+	All     bool   `help:"List captures across every session and project."`
+}
+
+func (c *workspaceCapturesCmd) Exec(ctx context.Context, d deps) (any, error) {
+	var session string
+	if !c.All && c.Project == "" {
+		if s, err := c.sessionFlag.resolve(ctx, d); err == nil {
+			session = s
+		}
+	}
+	cl, err := c.clients(d.http)
+	if err != nil {
+		return nil, err
+	}
+	return cl.workspaces.ListWorkspaceCaptures(ctx, &pb.ListWorkspaceCapturesRequest{
+		Project:   c.Project,
+		SessionId: session,
+	})
+}
+
+type workspaceCaptureRmCmd struct {
+	controllerClient
+	ID string `arg:"" help:"Capture ID to discard (hotbed workspace captures lists them)."`
+}
+
+func (c *workspaceCaptureRmCmd) Exec(ctx context.Context, d deps) (any, error) {
+	cl, err := c.clients(d.http)
+	if err != nil {
+		return nil, err
+	}
+	return cl.workspaces.DeleteWorkspaceCapture(ctx, &pb.DeleteWorkspaceCaptureRequest{Id: c.ID})
 }
 
 type workspaceMigrateCmd struct {

@@ -18,11 +18,13 @@ const (
 	defaultBaseRetireGrace  = 5 * time.Minute
 	retiredBasesFile        = "retired-bases.json"
 	baseBuildUploadInterval = 15 * time.Second
-	// captureUploadInterval is the maximum cladefsd per-cell upload interval
-	// (24h, cladefs cells.rs MAX_UPLOAD_INTERVAL_MS). Capture-enabled workspace
-	// cells use it so writes stay on local SSD while commands run and only the
-	// surviving net extents flush to R2 if a command succeeds and captures.
-	captureUploadInterval = 24 * time.Hour
+	// captureUploadInterval is the cladefsd per-cell upload interval for
+	// capture-enabled workspaces. Matching baseBuildUploadInterval streams
+	// committed extents incrementally to the bucket as long-running builds
+	// progress (rather than buffering everything locally and uploading all at
+	// once at the end), so crashes partway through preserve progress in R2 and
+	// can be resumed on any compatible node.
+	captureUploadInterval = baseBuildUploadInterval
 )
 
 type retiredBase struct {

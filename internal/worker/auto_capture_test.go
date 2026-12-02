@@ -11,9 +11,11 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/semistrict/hotbed/internal/api"
 	"github.com/semistrict/hotbed/internal/cladefs"
 	"github.com/semistrict/hotbed/internal/fake"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
+	"github.com/semistrict/hotbed/internal/httpx"
 )
 
 func TestVMBackendTwoTierR2CaptureAndEphemeralSwap(t *testing.T) {
@@ -41,8 +43,9 @@ func TestVMBackendTwoTierR2CaptureAndEphemeralSwap(t *testing.T) {
 	}
 	api.mu.Unlock()
 
-	// 2. Capture-enabled workspace (captureBase=true): bucket-backed with 24h
-	// upload interval so zero bytes upload while commands run.
+	// 2. Capture-enabled workspace (captureBase=true): bucket-backed with
+	// incremental upload interval (15s) and fencing token so progress streams
+	// to R2 while commands run.
 	capCell, err := b.PrepareWorkspace(ctx, "ws-cap", baseRef, 2, true)
 	if err != nil {
 		t.Fatalf("PrepareWorkspace capture: %v", err)
@@ -54,9 +57,15 @@ func TestVMBackendTwoTierR2CaptureAndEphemeralSwap(t *testing.T) {
 	if len(api.createReqs) != 1 || api.createReqs[0].UploadIntervalMs == nil {
 		t.Fatalf("capture workspace must re-open with upload interval, got %+v", api.createReqs)
 	}
+	if captureUploadInterval != baseBuildUploadInterval {
+		t.Fatalf("captureUploadInterval = %v, want %v (incremental)", captureUploadInterval, baseBuildUploadInterval)
+	}
 	wantInterval := uint64(captureUploadInterval / time.Millisecond)
 	if got := *api.createReqs[0].UploadIntervalMs; got != wantInterval {
 		t.Fatalf("capture workspace upload interval = %d ms, want %d ms", got, wantInterval)
+	}
+	if api.createReqs[0].Token == nil || api.createReqs[0].GetToken() != 2 {
+		t.Fatalf("capture workspace fencing token = %v, want 2", api.createReqs[0].Token)
 	}
 	api.mu.Unlock()
 
@@ -1125,4 +1134,356 @@ func TestEngineExplicitCaptureAndAutoPromoteEphemeralWorkspace(t *testing.T) {
 	if held == nil || held.Ref.Cell != secondCell || held.FencingToken != 123 {
 		t.Fatalf("held base after explicit capture = %+v, want cell %d token 123", held, secondCell)
 	}
+}
+
+func TestVMBackendPreservedCaptureDropAndResume(t *testing.T) {
+	ctx := t.Context()
+	api := newStrictVMCladefsClient()
+	fl := newFakeVMLauncher()
+	b, _ := newTestVMBackend(t, api, fl)
+
+	baseRef := cladefs.CellRef{Tenant: 1, Cell: 100, Version: 5}
+	capCell, err := b.PrepareWorkspace(ctx, "ws-cap1", baseRef, 10, true)
+	if err != nil {
+		t.Fatalf("PrepareWorkspace capture: %v", err)
+	}
+	b.SetPreserveCaptureCell("ws-cap1", true)
+
+	// Releasing a preserved uncaptured workspace must drop locally and NEVER delete from R2.
+	_ = b.StopVM(ctx, "ws-cap1")
+	if err := b.DeleteWorkspace(ctx, "ws-cap1"); err != nil {
+		t.Fatalf("DeleteWorkspace preserved: %v", err)
+	}
+	api.mu.Lock()
+	for _, id := range api.deleted {
+		if id == capCell.GetCell() {
+			api.mu.Unlock()
+			t.Fatalf("DeleteWorkspace deleted preserved capture cell %d from R2", capCell.GetCell())
+		}
+	}
+	api.mu.Unlock()
+
+	// ResumeCaptureWorkspace takes over the exact same cell at a higher fencing token
+	// with incremental upload interval (15s) and fences via PlaceCell.
+	resumedCell, err := b.ResumeCaptureWorkspace(ctx, "ws-cap2", cladefs.CellRef{Tenant: capCell.GetTenant(), Cell: capCell.GetCell()}, 20)
+	if err != nil {
+		t.Fatalf("ResumeCaptureWorkspace: %v", err)
+	}
+	if resumedCell.GetCell() != capCell.GetCell() || resumedCell.GetFencingToken() != 20 {
+		t.Fatalf("resumedCell = %+v, want cell %d token 20", resumedCell, capCell.GetCell())
+	}
+	api.mu.Lock()
+	lastCreate := api.createReqs[len(api.createReqs)-1]
+	wantMs := uint64(captureUploadInterval / time.Millisecond)
+	if lastCreate.GetCell() != capCell.GetCell() || lastCreate.GetToken() != 20 || lastCreate.GetUploadIntervalMs() != wantMs {
+		api.mu.Unlock()
+		t.Fatalf("ResumeCaptureWorkspace TakeCell req = %+v, want cell=%d token=20 uploadInterval=%d", lastCreate, capCell.GetCell(), wantMs)
+	}
+	api.mu.Unlock()
+
+	// Completing CaptureWorkspaceBase publishes the base, swaps to an ephemeral child,
+	// and clears wsPreserve so subsequent DeleteWorkspace deletes only the ephemeral child.
+	_ = b.StopVM(ctx, "ws-cap2")
+	captured, ephemChild, err := b.CaptureWorkspaceBase(ctx, "ws-cap2", "hotbed", 20, &projectBase{
+		BaseKey: "base-key-1", SetupHash: "sh1", StepHashes: map[string]string{"deps": "hd"},
+		ScratchEpoch: 1, CapturedAt: 1700000600000,
+	})
+	if err != nil {
+		t.Fatalf("CaptureWorkspaceBase after resume: %v", err)
+	}
+	if captured.Ref.Cell != capCell.GetCell() || captured.FencingToken != 20 {
+		t.Fatalf("captured = %+v, want cell %d token 20", captured, capCell.GetCell())
+	}
+	if err := b.DeleteWorkspace(ctx, "ws-cap2"); err != nil {
+		t.Fatalf("DeleteWorkspace post-capture ephemeral child: %v", err)
+	}
+	api.mu.Lock()
+	deletedChild, deletedCap := false, false
+	for _, id := range api.deleted {
+		if id == ephemChild.GetCell() {
+			deletedChild = true
+		}
+		if id == capCell.GetCell() {
+			deletedCap = true
+		}
+	}
+	api.mu.Unlock()
+	if !deletedChild || deletedCap {
+		t.Fatalf("post-capture DeleteWorkspace deletedChild=%v deletedCap=%v, want true/false", deletedChild, deletedCap)
+	}
+}
+
+func TestEngineResumableCaptureAcrossCrashAndRelease(t *testing.T) {
+	ctx := t.Context()
+	capi := newStrictVMCladefsClient()
+	fl := newFakeVMLauncher()
+	vmb, _ := newTestVMBackend(t, capi, fl)
+	guests := newGuestTable()
+	units := &fake.Units{}
+	t.Cleanup(units.Close)
+
+	dir := t.TempDir()
+	eng, err := NewEngine(ctx, EngineConfig{
+		Dir:              dir,
+		NodeID:           "node-1",
+		Host:             "node-1",
+		ControllerNodeID: "ctrl-1",
+		Store:            &fake.Store{Root: filepath.Join(dir, "volumes")},
+		Units:            units,
+		System:           fake.NewSystem(),
+		VM:               vmb,
+		Runtime:          &guestRuntime{WorkspaceRuntime: vmb.Runtime(), g: guests},
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	t.Cleanup(func() { eng.Close() })
+	go eng.Run(ctx)
+
+	if !hasCap(eng.resources.GetCapabilities(), "capture-resume") {
+		t.Fatalf("capabilities = %v, want capture-resume", eng.resources.GetCapabilities())
+	}
+
+	shared := &pb.SharedBase{
+		Cell: &pb.CladefsCell{
+			Tenant:  vmb.tenantID(),
+			Cell:    100,
+			Version: 5,
+			BaseId:  "hotbed-vm-seed",
+			Project: "hotbed",
+			Runtime: "vm",
+		},
+		BaseKey:       vmb.baseKeyFor(eng.cfg.BaseSpec),
+		SetupHash:     "setup-h1",
+		StepHashes:    map[string]string{"go": "h-go"},
+		SetupRevision: proto.Int64(3),
+		ScratchEpoch:  2,
+		Repos:         map[string]string{"hotbed": "1111111111111111111111111111111111111111"},
+		CapturedAt:    1000,
+	}
+
+	// 1. Start a persistent resumable capture workspace.
+	ws1, err := eng.CreateWorkspace(ctx, &pb.CreateWorkspaceRequest{
+		Id:                  "capws-a1",
+		SessionId:           "sess-1",
+		Agent:               "agent",
+		Repo:                "hotbed",
+		SyncDir:             "/local/hotbed",
+		SyncHost:            "laptop",
+		Runtime:             "vm",
+		Project:             &pb.HostedProject{Name: "hotbed", ScratchEpoch: 2, SetupRevision: 3, Steps: []*pb.Step{{Name: "go", Hash: "h-go"}}, Repos: []*pb.Repo{{Id: "hotbed"}}},
+		SharedBase:          shared,
+		FencingToken:        11,
+		CaptureBase:         true,
+		CaptureId:           "cap-abcd1234",
+		PreserveCaptureCell: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateWorkspace capture 1: %v", err)
+	}
+	eventuallyTrue(t, "ws1 ready", func() bool {
+		got, err := eng.Workspace(ws1.Id)
+		return err == nil && got.State == pb.WorkspaceState_WORKSPACE_STATE_IDLE
+	})
+	ready1, err := eng.Workspace(ws1.Id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ready1.CaptureId != "cap-abcd1234" || !ready1.CaptureBase || ready1.CaptureMeta == nil {
+		t.Fatalf("ws1 capture fields = id=%q base=%v meta=%+v", ready1.CaptureId, ready1.CaptureBase, ready1.CaptureMeta)
+	}
+	if ready1.CaptureMeta.StepHashes["go"] != "h-go" || ready1.CaptureMeta.GetSetupRevision() != 3 {
+		t.Fatalf("ws1 capture meta = %+v, want step go=h-go rev=3", ready1.CaptureMeta)
+	}
+	origCell := ready1.GetCladefsCell().GetCell()
+
+	// 2. Failing command leaves capture uncaptured; releasing ws1 drops local copy
+	// WITHOUT deleting the persistent bucket cell from R2.
+	failCmd, err := eng.Exec(ctx, &pb.RunCommandRequest{
+		WorkspaceId: ws1.Id,
+		Args:        []string{"sh", "-c", "false"},
+		Kind:        "build",
+	})
+	if err != nil {
+		t.Fatalf("Exec failing: %v", err)
+	}
+	eventuallyTrue(t, "failCmd started", func() bool { return guests.started(ws1.Id) == failCmd.Id })
+	guests.end(failCmd.Id, 1)
+	eventuallyTrue(t, "failCmd failed", func() bool {
+		c, ok := eng.Command(failCmd.Id)
+		return ok && c.State == pb.CommandState_COMMAND_STATE_FAILED
+	})
+	if err := eng.ReleaseWorkspace(ctx, ws1.Id); err != nil {
+		t.Fatalf("ReleaseWorkspace ws1: %v", err)
+	}
+	capi.mu.Lock()
+	for _, id := range capi.deleted {
+		if id == origCell {
+			capi.mu.Unlock()
+			t.Fatalf("ReleaseWorkspace deleted preserved capture cell %d from R2", origCell)
+		}
+	}
+	capi.mu.Unlock()
+
+	// 3. Resume the capture in a brand-new workspace using ResumeCaptureTarget,
+	// run a succeeding build, and verify it captures with restored StepHashes.
+	ws2, err := eng.CreateWorkspace(ctx, &pb.CreateWorkspaceRequest{
+		Id:                  "capws-a2",
+		SessionId:           "sess-2",
+		Agent:               "agent",
+		Repo:                "hotbed",
+		SyncDir:             "/local/hotbed",
+		SyncHost:            "laptop",
+		Runtime:             "vm",
+		Project:             &pb.HostedProject{Name: "hotbed", ScratchEpoch: 2, SetupRevision: 3, Steps: []*pb.Step{{Name: "go", Hash: "h-go"}}, Repos: []*pb.Repo{{Id: "hotbed"}}},
+		FencingToken:        22,
+		CaptureBase:         true,
+		CaptureId:           "cap-abcd1234",
+		PreserveCaptureCell: true,
+		ResumeCapture:       "cap-abcd1234",
+		ResumeCaptureTarget: &pb.WorkspaceCapture{
+			Id:      "cap-abcd1234",
+			Project: "hotbed",
+			Runtime: "vm",
+			Cell:    ready1.CladefsCell,
+			Meta:    ready1.CaptureMeta,
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateWorkspace resume capture: %v", err)
+	}
+	eventuallyTrue(t, "ws2 ready", func() bool {
+		got, err := eng.Workspace(ws2.Id)
+		return err == nil && got.State == pb.WorkspaceState_WORKSPACE_STATE_IDLE
+	})
+	ready2, err := eng.Workspace(ws2.Id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ready2.GetCladefsCell().GetCell() != origCell || ready2.CaptureId != "cap-abcd1234" || !ready2.CaptureBase {
+		t.Fatalf("ws2 = cell=%d captureId=%q captureBase=%v, want cell=%d", ready2.GetCladefsCell().GetCell(), ready2.CaptureId, ready2.CaptureBase, origCell)
+	}
+
+	okCmd, err := eng.Exec(ctx, &pb.RunCommandRequest{
+		WorkspaceId: ws2.Id,
+		Args:        []string{"sh", "-c", "true"},
+		Kind:        "build",
+	})
+	if err != nil {
+		t.Fatalf("Exec succeeding: %v", err)
+	}
+	eventuallyTrue(t, "okCmd started", func() bool { return guests.started(ws2.Id) == okCmd.Id })
+	guests.end(okCmd.Id, 0)
+	eventuallyTrue(t, "okCmd succeeded", func() bool {
+		c, ok := eng.Command(okCmd.Id)
+		return ok && c.State == pb.CommandState_COMMAND_STATE_SUCCEEDED
+	})
+	eng.retireVMs(ctx)
+	eventuallyTrue(t, "resumed capture published as warm base", func() bool {
+		held, fresh := vmb.heldBases().get("hotbed")
+		return fresh && held != nil && held.Ref.Cell == origCell && held.StepHashes["go"] == "h-go" && held.FencingToken == 22
+	})
+	afterCap, err := eng.Workspace(ws2.Id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterCap.CaptureBase || afterCap.CaptureId != "" || afterCap.GetCladefsCell().GetCell() == origCell {
+		t.Fatalf("ws2 after capture = captureBase=%v captureId=%q cell=%d, want swapped ephemeral", afterCap.CaptureBase, afterCap.CaptureId, afterCap.GetCladefsCell().GetCell())
+	}
+
+	// 4. DeleteWorkspaceCapture via Service refuses non-controller callers and deletes for controller.
+	svc := &Service{E: eng}
+	nonCtrlCtx := httpx.WithPeer(ctx, httpx.Peer{NodeID: "other", Login: "someone"})
+	if _, err := svc.DeleteWorkspaceCapture(nonCtrlCtx, &pb.DeleteWorkspaceCaptureRequest{Id: "cap-del", Cell: &pb.CladefsCell{Tenant: vmb.tenantID(), Cell: 999}}); api.CodeOf(err) != api.CodeNotAuthorized {
+		t.Fatalf("non-controller DeleteWorkspaceCapture err = %v, want CodeNotAuthorized", err)
+	}
+	ctrlCtx := httpx.WithPeer(ctx, httpx.Peer{NodeID: "ctrl-1", Login: "owner"})
+	if resp, err := svc.DeleteWorkspaceCapture(ctrlCtx, &pb.DeleteWorkspaceCaptureRequest{Id: "cap-del", Cell: &pb.CladefsCell{Tenant: vmb.tenantID(), Cell: 999}}); err != nil || !resp.Deleted {
+		t.Fatalf("controller DeleteWorkspaceCapture = %+v, %v", resp, err)
+	}
+}
+
+func TestEngineThrowawayCaptureBaseCapturesBeforeRelease(t *testing.T) {
+	ctx := t.Context()
+	capi := newStrictVMCladefsClient()
+	fl := newFakeVMLauncher()
+	vmb, _ := newTestVMBackend(t, capi, fl)
+	guests := newGuestTable()
+	units := &fake.Units{}
+	t.Cleanup(units.Close)
+
+	dir := t.TempDir()
+	eng, err := NewEngine(ctx, EngineConfig{
+		Dir:     dir,
+		NodeID:  "node-1",
+		Host:    "node-1",
+		Store:   &fake.Store{Root: filepath.Join(dir, "volumes")},
+		Units:   units,
+		System:  fake.NewSystem(),
+		VM:      vmb,
+		Runtime: &guestRuntime{WorkspaceRuntime: vmb.Runtime(), g: guests},
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	t.Cleanup(func() { eng.Close() })
+	go eng.Run(ctx)
+
+	baseKey := vmb.baseKeyFor(eng.cfg.BaseSpec)
+	vmb.imagesMu.Lock()
+	vmb.baseImages[baseKey] = cladefs.CellRef{Tenant: vmb.tenantID(), Cell: 10, Version: 1}
+	vmb.imagesMu.Unlock()
+
+	ws, err := eng.CreateWorkspace(ctx, &pb.CreateWorkspaceRequest{
+		Id:                  "capfork1",
+		SessionId:           "sess-fork",
+		Agent:               "agent",
+		Runtime:             "vm",
+		Throwaway:           true,
+		CaptureBase:         true,
+		CaptureId:           "cap-fork1",
+		PreserveCaptureCell: true,
+		FencingToken:        31,
+		Project:             &pb.HostedProject{Name: "scratch"},
+	})
+	if err != nil {
+		t.Fatalf("CreateWorkspace throwaway capture: %v", err)
+	}
+	eventuallyTrue(t, "throwaway capture ws ready", func() bool {
+		got, err := eng.Workspace(ws.Id)
+		return err == nil && got.State == pb.WorkspaceState_WORKSPACE_STATE_IDLE
+	})
+	ready, err := eng.Workspace(ws.Id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origCell := ready.GetCladefsCell().GetCell()
+
+	cmd, err := eng.Exec(ctx, &pb.RunCommandRequest{
+		WorkspaceId: ws.Id,
+		Args:        []string{"sh", "-c", "true"},
+		Kind:        "build",
+	})
+	if err != nil {
+		t.Fatalf("Exec: %v", err)
+	}
+	eventuallyTrue(t, "cmd started", func() bool { return guests.started(ws.Id) == cmd.Id })
+	guests.end(cmd.Id, 0)
+	eventuallyTrue(t, "cmd succeeded", func() bool {
+		c, ok := eng.Command(cmd.Id)
+		return ok && c.State == pb.CommandState_COMMAND_STATE_SUCCEEDED
+	})
+	// Before retireVMs runs capture, throwawaySpentLocked must hold off releasing ws.
+	eng.mu.Lock()
+	why := eng.throwawaySpentLocked(eng.workspaces[ws.Id])
+	eng.mu.Unlock()
+	if why != "" {
+		t.Fatalf("throwawaySpentLocked while capturePending = %q, want empty", why)
+	}
+
+	eng.retireVMs(ctx)
+	eventuallyTrue(t, "throwaway capture published as warm base", func() bool {
+		held, fresh := vmb.heldBases().get("scratch")
+		return fresh && held != nil && held.Ref.Cell == origCell && held.FencingToken == 31
+	})
 }

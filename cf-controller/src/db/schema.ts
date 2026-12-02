@@ -549,6 +549,43 @@ export const workspaceSnapshots = sqliteTable(
 	],
 );
 
+/**
+ * Durable in-progress resumable workspace captures (--capture-base) stored in
+ * the shared CladeFS bucket. Each row tracks an active or interrupted
+ * persistent capture cell so if a command, VM, worker, or node crashes partway
+ * through a long build, another run can take over the exact same cell via
+ * CreateWorkspaceRequest.resume_capture. Completed captures are removed once
+ * their cell is promoted to shared_bases; deleted captures have `deletedAt` set
+ * when no online worker could immediately delete the bucket cell and are
+ * drained asynchronously via HeartbeatResponse.retire_bases.
+ */
+export const workspaceCaptures = sqliteTable(
+	"workspace_captures",
+	{
+		id: text("id").primaryKey(),
+		project: text("project").notNull().default(""),
+		workspaceId: text("workspace_id").notNull().default(""),
+		sessionId: text("session_id").notNull().default(""),
+		nodeId: text("node_id").notNull().default(""),
+		tenant: text("tenant").notNull().default("0"),
+		cell: text("cell").notNull().default("0"),
+		arch: text("arch").notNull().default(""),
+		runtime: text("runtime").notNull().default(""),
+		createdAt: integer("created_at").notNull(),
+		updatedAt: integer("updated_at").notNull(),
+		deletedAt: integer("deleted_at"),
+		doc: text("doc").notNull(),
+	},
+	(t) => [
+		index("workspace_captures_project").on(t.project, t.updatedAt),
+		index("workspace_captures_workspace").on(t.workspaceId),
+		index("workspace_captures_cell").on(t.tenant, t.cell),
+		index("workspace_captures_deleted")
+			.on(t.deletedAt)
+			.where(sql`${t.deletedAt} IS NOT NULL`),
+	],
+);
+
 export const memories = sqliteTable(
 	"memories",
 	{

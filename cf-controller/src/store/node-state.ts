@@ -31,6 +31,7 @@ import { ErrorCode, hotbedError } from "../errors.ts";
 import { isCommandLive } from "../wakeups.ts";
 import { create, clone } from "@bufbuild/protobuf";
 import { marshal, unmarshal, type SqlKernel } from "./kernel.ts";
+import type { CaptureStore } from "./captures.ts";
 import type { CommandStore } from "./commands.ts";
 import type { FreshenStore } from "./freshens.ts";
 import type { SessionStore } from "./sessions.ts";
@@ -153,6 +154,7 @@ export class NodeStateStore {
 		private readonly freshens: FreshenStore,
 		private readonly sessions: SessionStore,
 		private readonly workspaces: WorkspaceStore,
+		private readonly captures?: CaptureStore,
 	) {}
 
 	push(nodeId: string, req: PushEventsRequest, nowMs: number, creating: Set<string>): PushResult {
@@ -270,6 +272,16 @@ export class NodeStateStore {
 						} else {
 							this.putState(nodeId, "workspace", ws.id, marshal(WorkspaceSchema, ws));
 							this.workspaces.note(nodeId, ws);
+							if (wc.what === "captured") {
+								this.captures?.completeByWorkspace(ws.id);
+							} else if (
+								ws.captureId &&
+								ws.captureBase &&
+								ws.cladefsCell &&
+								ws.cladefsCell.cell > 0n
+							) {
+								this.captures?.syncFromWorkspace(ws, nodeId, ws.cladefsCell.arch, Number(ev.at));
+							}
 							if (wc.what === "ready" || wc.what === "failed") {
 								if (
 									this.sessions.recordEvent(
@@ -449,6 +461,9 @@ export class NodeStateStore {
 			if (owner !== null && owner !== nodeId) continue;
 			this.putState(nodeId, "workspace", w.id, marshal(WorkspaceSchema, w));
 			this.workspaces.note(nodeId, w);
+			if (w.captureId && w.captureBase && w.cladefsCell && w.cladefsCell.cell > 0n) {
+				this.captures?.syncFromWorkspace(w, nodeId, w.cladefsCell.arch, nowMs);
+			}
 		}
 		for (const c of cp.commands) {
 			const owner = this.commands.ownerOf(c.id);

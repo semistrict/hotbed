@@ -726,7 +726,7 @@ func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 	}
 	if b := e.cladefs(); b != nil {
 		e.resources.Runtimes = b.Runtimes()
-		e.resources.Capabilities = []string{"http-proxy", "snapshots", "capture-base"}
+		e.resources.Capabilities = []string{"http-proxy", "snapshots", "capture-base", "capture-resume"}
 		if cfg.VM != nil && cfg.VM.SupportsLiveMigration() {
 			e.resources.Capabilities = append(e.resources.Capabilities, "live-migrate")
 			e.resources.CpuTemplate = cfg.VM.CPUTemplate()
@@ -813,7 +813,7 @@ func (e *Engine) load() error {
 			// setup boots on it again (issue 53), and one failed deletes it
 			// on release.
 			if b := e.cladefs(); b != nil && r.Workspace.State != released && !moved {
-				b.RestoreWorkspaceCell(r.Workspace.Id, r.Workspace.GetCladefsCell(), r.GetCaptureBase())
+				b.RestoreWorkspaceCell(r.Workspace.Id, r.Workspace.GetCladefsCell(), r.GetCaptureBase(), r.GetPreserveCaptureCell())
 			}
 		}
 	}); err != nil {

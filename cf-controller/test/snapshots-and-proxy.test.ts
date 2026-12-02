@@ -11,15 +11,19 @@ import {
 	ClusterService,
 	CreateWorkspaceRequestSchema,
 	DeleteFileResponseSchema,
+	DeleteWorkspaceCaptureRequestSchema,
+	DeleteWorkspaceCaptureResponseSchema,
 	DeleteWorkspaceSnapshotRequestSchema,
 	DeleteWorkspaceSnapshotResponseSchema,
 	HeartbeatRequestSchema,
 	PrepareSnapshotResponseSchema,
 	PutFileRequestSchema,
 	PutFileResponseSchema,
+	ReleaseWorkspaceResponseSchema,
 	ResourcesSchema,
 	SessionService,
 	SharedBaseSchema,
+	WorkspaceCaptureMetaSchema,
 	WorkspaceSchema,
 	WorkspaceService,
 	WorkspaceSnapshotSchema,
@@ -555,6 +559,190 @@ describe("workspace snapshots, repo-less scratch projects, PutFile chunking, and
 			expect(deletedSnapCells[0].cell).toBe(777n);
 			expect(deletedSnapCells[0].fencingToken >= (snap.cell?.fencingToken ?? 0n)).toBe(true);
 			await expect(clients.workspaces.getWorkspaceSnapshot({ id: snap.id })).rejects.toThrow();
+		} finally {
+			w1.ws.close(1000, "test done");
+		}
+	});
+
+	it("tracks persistent resumable captures across release, cross-session resume, completion, and deletion", async () => {
+		const clients = ownerClients();
+		const project = `cap-resume-${Date.now()}`;
+		await clients.cluster.addProject({ name: project, repos: [] });
+
+		const createReqs: Array<{
+			id: string;
+			captureBase: boolean;
+			captureId: string;
+			preserveCaptureCell: boolean;
+			resumeCapture: string;
+			resumeCell?: bigint;
+			fencingToken: bigint;
+		}> = [];
+		const deletedCapCells: Array<{ id: string; cell: bigint; fencingToken: bigint }> = [];
+		const releasedWS: string[] = [];
+		let nextCell = 500n;
+
+		const w1 = await joinAndConnectWorker(`worker-cap-${Date.now()}`, {
+			arch: "amd64",
+			runtimes: ["vm"],
+			capabilities: ["snapshots", "http-proxy", "capture-base", "capture-resume"],
+			onFrame(msg, send) {
+				if (msg.type !== "rpc_req") return;
+				if (msg.procedure === "/hotbed.v1.WorkspaceService/CreateWorkspace") {
+					const req = fromBinary(CreateWorkspaceRequestSchema, decodeBase64(msg.body));
+					createReqs.push({
+						id: req.id,
+						captureBase: req.captureBase,
+						captureId: req.captureId,
+						preserveCaptureCell: req.preserveCaptureCell,
+						resumeCapture: req.resumeCapture,
+						resumeCell: req.resumeCaptureTarget?.cell?.cell,
+						fencingToken: req.fencingToken,
+					});
+					const cellId = req.resumeCaptureTarget?.cell?.cell ?? nextCell++;
+					const ws = create(WorkspaceSchema, {
+						id: req.id,
+						project,
+						nodeId: w1.nodeId,
+						sessionId: req.sessionId,
+						runtime: "vm",
+						state: WorkspaceState.IDLE,
+						captureBase: req.captureBase,
+						captureId: req.captureId,
+						cladefsCell: create(CladefsCellSchema, {
+							tenant: 1n,
+							cell: cellId,
+							fencingToken: req.fencingToken,
+							arch: "amd64",
+						}),
+						captureMeta: req.captureId
+							? create(WorkspaceCaptureMetaSchema, {
+									baseKey: "linux-amd64-v1",
+									setupHash: "setup-hash-1",
+									stepHashes: { deps: "h-deps" },
+									scratchEpoch: 1n,
+								})
+							: undefined,
+					});
+					send({
+						type: "rpc_msg",
+						id: msg.id,
+						body: encodeBase64(toBinary(WorkspaceSchema, ws)),
+					});
+					return;
+				}
+				if (msg.procedure === "/hotbed.v1.WorkspaceService/ReleaseWorkspace") {
+					releasedWS.push(msg.id);
+					send({
+						type: "rpc_msg",
+						id: msg.id,
+						body: encodeBase64(
+							toBinary(ReleaseWorkspaceResponseSchema, create(ReleaseWorkspaceResponseSchema)),
+						),
+					});
+					return;
+				}
+				if (msg.procedure === "/hotbed.v1.WorkspaceService/CaptureWorkspaceBase") {
+					const req = fromBinary(CaptureWorkspaceBaseRequestSchema, decodeBase64(msg.body ?? ""));
+					const base = create(SharedBaseSchema, {
+						cell: create(CladefsCellSchema, {
+							tenant: 1n,
+							cell: 500n,
+							version: 2n,
+							baseId: `${project}-vm-cap-${req.workspaceId}`,
+							project,
+							arch: "amd64",
+							runtime: "vm",
+							fencingToken: req.fencingToken,
+						}),
+						autoCaptured: true,
+						capturedAt: BigInt(Date.now()),
+					});
+					send({
+						type: "rpc_msg",
+						id: msg.id,
+						body: encodeBase64(toBinary(SharedBaseSchema, base)),
+					});
+					return;
+				}
+				if (msg.procedure === "/hotbed.v1.WorkspaceService/DeleteWorkspaceCapture") {
+					const req = fromBinary(DeleteWorkspaceCaptureRequestSchema, decodeBase64(msg.body ?? ""));
+					deletedCapCells.push({
+						id: req.id,
+						cell: req.cell?.cell ?? 0n,
+						fencingToken: req.cell?.fencingToken ?? 0n,
+					});
+					send({
+						type: "rpc_msg",
+						id: msg.id,
+						body: encodeBase64(
+							toBinary(
+								DeleteWorkspaceCaptureResponseSchema,
+								create(DeleteWorkspaceCaptureResponseSchema, { id: req.id, deleted: true }),
+							),
+						),
+					});
+					return;
+				}
+			},
+		});
+
+		try {
+			// 1. Start a persistent capture workspace with --capture-base.
+			const sess1 = await clients.sessions.startSession({ project, agent: "cap-agent-1" });
+			const ws1 = await clients.workspaces.createWorkspace({
+				sessionId: sess1.id,
+				captureBase: true,
+			});
+			expect(ws1.captureBase).toBe(true);
+			expect(ws1.captureId.startsWith("cap-")).toBe(true);
+			expect(createReqs[0].preserveCaptureCell).toBe(true);
+			const capId = ws1.captureId;
+			const token1 = createReqs[0].fencingToken;
+
+			// Listed immediately as resumable.
+			const listed1 = await clients.workspaces.listWorkspaceCaptures({ project });
+			expect(listed1.captures.map((c) => c.id)).toContain(capId);
+			expect(listed1.captures[0].cell?.cell).toBe(500n);
+			expect(listed1.captures[0].meta?.stepHashes.deps).toBe("h-deps");
+
+			// 2. Resume the capture from a different session (simulating crash/session end):
+			// releases old workspace and forwards resumeCaptureTarget with strictly higher token.
+			const sess2 = await clients.sessions.startSession({ project, agent: "cap-agent-2" });
+			const ws2 = await clients.workspaces.createWorkspace({
+				sessionId: sess2.id,
+				resumeCapture: capId,
+			});
+			expect(ws2.captureId).toBe(capId);
+			expect(ws2.cladefsCell?.cell).toBe(500n);
+			expect(releasedWS.length).toBeGreaterThanOrEqual(1);
+			expect(createReqs[1].resumeCapture).toBe(capId);
+			expect(createReqs[1].resumeCell).toBe(500n);
+			expect(createReqs[1].preserveCaptureCell).toBe(true);
+			expect(createReqs[1].fencingToken > token1).toBe(true);
+
+			// 3. Completing CaptureWorkspaceBase removes the pending capture row.
+			await clients.workspaces.captureWorkspaceBase({
+				workspaceId: ws2.id,
+				stopCommands: true,
+			});
+			const listedAfterCap = await clients.workspaces.listWorkspaceCaptures({ project });
+			expect(listedAfterCap.captures.map((c) => c.id)).not.toContain(capId);
+
+			// 4. Create a second capture and explicitly discard it via deleteWorkspaceCapture.
+			const sess3 = await clients.sessions.startSession({ project, agent: "cap-agent-3" });
+			const ws3 = await clients.workspaces.createWorkspace({
+				sessionId: sess3.id,
+				captureBase: true,
+			});
+			const capId2 = ws3.captureId;
+			const delRes = await clients.workspaces.deleteWorkspaceCapture({ id: capId2 });
+			expect(delRes.deleted).toBe(true);
+			expect(deletedCapCells).toHaveLength(1);
+			expect(deletedCapCells[0].id).toBe(capId2);
+			expect(deletedCapCells[0].cell).toBe(501n);
+			const listedAfterDel = await clients.workspaces.listWorkspaceCaptures({ project });
+			expect(listedAfterDel.captures.map((c) => c.id)).not.toContain(capId2);
 		} finally {
 			w1.ws.close(1000, "test done");
 		}

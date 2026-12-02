@@ -82,8 +82,9 @@ when it applies, and auto-binds the session so `-s` is not needed. Read a skill 
   captured commit). Routine runs stay strictly local-only on the worker's SSD (zero R2 uploads).
   When a project's shared R2 base is missing or stale (default 30m with a newer upstream merge-base,
   or after `hotbed project rebuild`), the controller designates one session's workspace to
-  auto-capture: after its next successful command exits and its VM stops, the worker versions and
-  uploads that disk as the project's new shared base in the background, then swaps the workspace to
+  auto-capture: it starts on a persistent bucket-backed cell that uploads writes incrementally (every
+  15s), and once its next successful command exits and its VM stops, the worker versions and
+  publishes that disk as the project's new shared base in the background, then swaps the workspace to
   a local-only ephemeral fork for all subsequent commands. Even routine ephemeral workspaces that
   write substantial build/cache data (>= 64 MiB) automatically promote and capture after a
   successful build (respecting a 15m per-project cooldown), and `hotbed workspace capture`
@@ -92,11 +93,12 @@ when it applies, and auto-binds the session so `-s` is not needed. Read a skill 
   `sccache` (Rust, `/work/.hotbed/sccache`, configured in `/work/.hotbed/cargo/config.toml`;
   override with `RUSTC_WRAPPER=""`) are pre-installed in the base image so captured bases share
   warm compiler caches across all nodes via CladeFS's local SSD part cache and DAX RAM. Pass
-  `--no-capture` on `hotbed run` to opt out, `--capture-base` to force capturing after a command
-  succeeds (e.g. after installing a system package), or `--fresh` to ignore the cached project base
-  and start from the bare OS base image. A run starts in `/work/REPO` of the repo it is for, or in
-  `/work` when it is for none (outside any checkout, no `-r`). Each workspace keeps its state
-  between the commands run in it.
+  `--no-capture` on `hotbed run` to opt out, `--capture-base` to start a persistent resumable
+  capture workspace from the beginning (with incremental R2 uploads and a printed
+  `--resume-capture ID` command if it crashes or fails partway through), or `--fresh` to ignore the
+  cached project base and start from the bare OS base image. A run starts in `/work/REPO` of the repo
+  it is for, or in `/work` when it is for none (outside any checkout, no `-r`). Each workspace keeps
+  its state between the commands run in it.
   On the vm runtime each command runs in a fresh VM booted on the workspace's disk and stopped when
   it ends, so a second command of the session on that node waits until the first ends.
 - **Your checkout is the truth.** Run from a checkout of the repo and each run first sends its
@@ -250,11 +252,15 @@ workers keep running meanwhile, and what happened reaches `poll` once the contro
   the command ends. It neither waits for your session's workspace nor changes it, so use it to run
   something beside a command already running there; what it builds is not kept for later runs.
 - `--no-capture` opts a run out of auto-capturing its workspace as the project's shared warm base.
-  `--capture-base` starts a capture-enabled workspace and uploads its disk as the project's shared
-  warm base once the run exits 0. `--fresh` starts from the bare OS base image instead of the
-  project's cached warm base. `--from-snapshot ID` forks a new ephemeral workspace from a durable
-  workspace snapshot (`hotbed workspace snapshots` lists them) on any fit node of matching arch and
-  runtime.
+  `--capture-base` starts a persistent bucket-backed capture workspace from the beginning, uploading
+  writes incrementally to R2 (every 15s) and publishing its disk as the project's shared warm base
+  once the run exits 0. If a `--capture-base` run fails, crashes, or is interrupted partway through,
+  its persistent cell is preserved in R2 and `hotbed run` prints a `--resume-capture ID` command to
+  resume on any compatible node and pick up where it left off (`hotbed workspace captures` lists
+  resumable captures; `hotbed workspace capture-rm ID` discards one). `--fresh` starts from the bare
+  OS base image instead of the project's cached warm base. `--from-snapshot ID` forks a new
+  ephemeral workspace from a durable workspace snapshot (`hotbed workspace snapshots` lists them) on
+  any fit node of matching arch and runtime.
 - **Port proxy (HTTP + WebSocket)**: any declared server port (`--port N`) is also reachable over
   the controller at `ALL /proxy/{workspace}/{port}[/...]` for both HTTP requests (including
   streaming/SSE) and WebSocket upgrades, authenticated with Hotbed's normal auth (or

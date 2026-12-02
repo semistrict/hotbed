@@ -15,6 +15,8 @@ import {
 	DaemonLogSourceSchema,
 	DeleteFileRequestSchema,
 	DeleteFileResponseSchema,
+	DeleteWorkspaceCaptureRequestSchema,
+	DeleteWorkspaceCaptureResponseSchema,
 	DeleteWorkspaceSnapshotRequestSchema,
 	DeleteWorkspaceSnapshotResponseSchema,
 	FileContentSchema,
@@ -39,6 +41,7 @@ import {
 	ListCommandsResponseSchema,
 	ListFilesRequestSchema,
 	ListFilesResponseSchema,
+	ListWorkspaceCapturesResponseSchema,
 	ListWorkspaceSnapshotsResponseSchema,
 	ListWorkspacesResponseSchema,
 	OpenShellRequestSchema,
@@ -63,6 +66,7 @@ import {
 	StopCommandRequestSchema,
 	TraceCommandChunkSchema,
 	TraceCommandRequestSchema,
+	WorkspaceCaptureSchema,
 	WorkspaceSchema,
 	WorkspaceSnapshotSchema,
 	WatchWorkspaceRequestSchema,
@@ -125,9 +129,9 @@ export function shouldCaptureProjectBase(opts: {
 	nowMs: number;
 }): boolean {
 	const { req, hosted, latest, inFlight, captureIntervalMs, nowMs } = opts;
-	if (req.noCapture || req.fromSnapshot || req.placement?.bench) return false;
-	if (req.throwaway && !req.captureBase) return false;
-	if (req.captureBase) return true;
+	if (req.noCapture || req.placement?.bench) return false;
+	if (req.captureBase || req.resumeCapture) return true;
+	if (req.fromSnapshot || req.throwaway) return false;
 	if (inFlight) return false;
 	if (!latest) return true;
 	if (latest.base.scratchEpoch < hosted.scratchEpoch) return true;
@@ -455,6 +459,10 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 				const nodeRow = ctrl.store.fleet.get(row.node);
 				ws.node = nodeRow.node.hostname;
 				ws.project = project;
+				if (ws.captureId && ws.captureBase && ws.cladefsCell && ws.cladefsCell.cell > 0n) {
+					const arch = nodeRow.hb?.resources?.arch ?? nodeRow.node.resources?.arch ?? "";
+					ctrl.store.captures.syncFromWorkspace(ws, row.node, arch, ctrl.now());
+				}
 				return ws;
 			} catch (err) {
 				const werr = fromWorkerError(host, err);
@@ -610,7 +618,10 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 			captureIntervalMs: ctrl.baseCaptureIntervalMs(),
 			nowMs,
 		});
-		const sharedBase = req.fresh || req.fromSnapshot ? undefined : latest?.base;
+		const explicitCapture = req.captureBase || Boolean(req.resumeCapture);
+		const captureId = explicitCapture ? req.resumeCapture || req.captureId || `cap-${newId()}` : "";
+		const sharedBase =
+			req.fresh || req.fromSnapshot || req.resumeCaptureTarget ? undefined : latest?.base;
 		const fencingToken = ctrl.store.cladefs.nextFencingToken();
 		const fwd = create(CreateWorkspaceRequestSchema, {
 			repo: req.repo,
@@ -626,14 +637,23 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 			fencingToken,
 			throwaway: req.throwaway,
 			diskReserveBytes: req.placement?.diskEstimateBytes ?? 0n,
-			noCapture: req.noCapture || Boolean(req.fromSnapshot) || (req.placement?.bench ?? false),
+			noCapture:
+				req.noCapture ||
+				(req.placement?.bench ?? false) ||
+				(Boolean(req.fromSnapshot) && !explicitCapture),
 			captureBase,
+			captureId,
+			preserveCaptureCell: explicitCapture,
 			fresh: req.fresh,
 			baseCommit: req.baseCommit,
 			baseCommitTime: req.baseCommitTime,
 			fromSnapshot: req.fromSnapshot,
 			fromSnapshotCell: req.fromSnapshotCell
 				? clone(CladefsCellSchema, req.fromSnapshotCell)
+				: undefined,
+			resumeCapture: req.resumeCapture,
+			resumeCaptureTarget: req.resumeCaptureTarget
+				? clone(WorkspaceCaptureSchema, req.resumeCaptureTarget)
 				: undefined,
 		});
 		const ok = ctrl.store.workspaces.addLive(
@@ -650,6 +670,33 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 		}
 		if (captureBase) {
 			ctrl.markBaseCapture(captureKey, fwd.id, nowMs);
+		}
+		if (explicitCapture && captureId) {
+			if (req.resumeCaptureTarget) {
+				const resumed = clone(WorkspaceCaptureSchema, req.resumeCaptureTarget);
+				resumed.workspaceId = fwd.id;
+				resumed.sessionId = sess.id;
+				resumed.nodeId = node.view.node.id;
+				resumed.updatedAt = BigInt(nowMs);
+				if (resumed.cell && fencingToken > resumed.cell.fencingToken) {
+					resumed.cell.fencingToken = fencingToken;
+				}
+				ctrl.store.captures.put(resumed);
+			} else {
+				ctrl.store.captures.put(
+					create(WorkspaceCaptureSchema, {
+						id: captureId,
+						project: projectName,
+						workspaceId: fwd.id,
+						sessionId: sess.id,
+						nodeId: node.view.node.id,
+						arch: chosenArch,
+						runtime: sharedBaseRuntime,
+						createdAt: BigInt(nowMs),
+						updatedAt: BigInt(nowMs),
+					}),
+				);
+			}
 		}
 		ctrl.markCreatingWS(fwd.id);
 		return fwd;
@@ -912,6 +959,106 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 		}
 		const sess = ctrl.store.sessions.live(reqIn.sessionId, ctrl.now());
 		const req = withDiskEstimate(reqIn, ctrl.store.workspaces.diskEstimate(sess.project));
+		let reusableCaptureWsId = "";
+		if (req.resumeCapture) {
+			if (req.noCapture || req.fresh || req.fromSnapshot || req.placement?.bench) {
+				throw hotbedError(
+					ErrorCode.InvalidArgs,
+					"--resume-capture cannot be combined with --no-capture, --fresh, --from-snapshot, or --bench",
+				);
+			}
+			const cap = ctrl.store.captures.get(req.resumeCapture);
+			if (!cap) {
+				throw hotbedError(
+					ErrorCode.NotFound,
+					`no resumable capture ${req.resumeCapture}`,
+				).withSuggestion("hotbed workspace captures lists resumable captures");
+			}
+			if (cap.project && cap.project !== sess.project) {
+				throw hotbedError(
+					ErrorCode.InvalidArgs,
+					`capture ${cap.id} belongs to project ${cap.project}, not session ${sess.id}'s project ${sess.project}`,
+				);
+			}
+			if (!cap.cell || cap.cell.cell === 0n) {
+				throw hotbedError(
+					ErrorCode.Conflict,
+					`capture ${cap.id} has no persistent cell yet`,
+				).withSuggestion(
+					"wait for its workspace to finish preparing, or start a new --capture-base run",
+				);
+			}
+			const placement = req.placement ?? create(PlacementSchema);
+			if (cap.arch) {
+				if (placement.arch && placement.arch !== cap.arch) {
+					throw hotbedError(
+						ErrorCode.InvalidArgs,
+						`capture ${cap.id} is ${cap.arch}, which conflicts with --arch ${placement.arch}`,
+					);
+				}
+				placement.arch = cap.arch;
+			}
+			if (cap.runtime) {
+				if (requestedRt && requestedRt !== cap.runtime) {
+					throw hotbedError(
+						ErrorCode.InvalidArgs,
+						`capture ${cap.id} uses runtime ${cap.runtime}, which conflicts with --runtime ${requestedRt}`,
+					);
+				}
+				placement.runtime = cap.runtime;
+			}
+			req.placement = placement;
+			req.captureBase = true;
+			req.captureId = cap.id;
+
+			// Fast path: if this capture's existing workspace is still live, healthy,
+			// owned by this session on an online node that fits placement, reuse it
+			// directly without dropping and re-taking the bucket cell.
+			let canReuse = false;
+			if (!req.throwaway && cap.workspaceId) {
+				let oldRow: WorkspaceRow | null = null;
+				try {
+					oldRow = ctrl.store.workspaces.get(cap.workspaceId);
+				} catch {
+					oldRow = null;
+				}
+				if (oldRow && !oldRow.released && oldRow.session === sess.id) {
+					const nv = ctrl.views().find((v) => v.node.id === oldRow.node);
+					const found = nv?.workspaces.find((w) => w.id === cap.workspaceId);
+					const nodeFits =
+						Boolean(nv?.online) &&
+						nv?.tunnelConnected !== false &&
+						(!placement.node || nv?.node.hostname === placement.node) &&
+						(placement.vmCpus === 0 || (nv?.hb?.resources?.cpus ?? 0) >= placement.vmCpus) &&
+						(placement.vmMemoryBytes === 0n ||
+							(nv?.hb?.resources?.memoryBytes ?? 0n) >= placement.vmMemoryBytes);
+					if (
+						nodeFits &&
+						found &&
+						found.captureId === cap.id &&
+						found.captureBase &&
+						(found.state === WorkspaceState.IDLE || found.state === WorkspaceState.ACTIVE)
+					) {
+						canReuse = true;
+						reusableCaptureWsId = cap.workspaceId;
+					}
+				}
+			}
+			if (!canReuse) {
+				if (cap.workspaceId) {
+					let oldRow: WorkspaceRow | null = null;
+					try {
+						oldRow = ctrl.store.workspaces.get(cap.workspaceId);
+					} catch {
+						oldRow = null;
+					}
+					if (oldRow && !oldRow.released) {
+						await releaseFailedWorkspace(ctrl, cap.workspaceId);
+					}
+				}
+				req.resumeCaptureTarget = clone(WorkspaceCaptureSchema, cap);
+			}
+		}
 		if (req.fromSnapshot) {
 			const snap = ctrl.store.snapshots.get(req.fromSnapshot);
 			if (!snap || !snap.cell || snap.cell.cell === 0n || snap.cell.version === 0n) {
@@ -959,7 +1106,15 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 					if (signal?.aborted) throw hotbedError(ErrorCode.Internal, "placement canceled");
 				}
 			}
-			const claimed = await claim(sess, req, syncHost, skip, signal, capacityWaitStartedAt);
+			const claimed = await claim(
+				sess,
+				req,
+				syncHost,
+				skip,
+				signal,
+				capacityWaitStartedAt,
+				reusableCaptureWsId,
+			);
 			if (claimed.err && roomless.size > 0) {
 				claimed.allBusy = true;
 				claimed.busyHosts = [...roomless.values()];
@@ -1076,6 +1231,7 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 		skip: Set<string>,
 		signal?: AbortSignal,
 		waitStartMs = 0,
+		reusableCaptureWsId = "",
 	): Promise<{
 		node?: Candidate;
 		fwd?: CreateWorkspaceRequest;
@@ -1114,11 +1270,16 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 						needProbe.push(w);
 						continue;
 					}
-					// --fresh, --from-snapshot, or explicit --capture-base on an existing
-					// ephemeral workspace replaces it so the run starts on the requested cell.
+					// --fresh, --from-snapshot, --resume-capture, or explicit --capture-base
+					// on an existing non-resumable workspace replaces it so the run starts on
+					// the requested persistent cell.
 					if (
 						!w.throwaway &&
-						(req.fresh || Boolean(req.fromSnapshot) || (req.captureBase && !found?.captureBase))
+						w.id !== reusableCaptureWsId &&
+						(req.fresh ||
+							Boolean(req.fromSnapshot) ||
+							Boolean(req.resumeCapture) ||
+							(req.captureBase && (!found?.captureBase || !found?.captureId)))
 					) {
 						needRelease.push(w);
 						continue;
@@ -1142,14 +1303,26 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 						ctrl.store.cladefs.hasSharedBase(p.name, arch, ctrl.cladefsTenantId, rt),
 					);
 				});
-				const requiredCapability = req.fromSnapshot ? "snapshots" : undefined;
-				const { chosen, runnerUp, raceImmediate, allBusy, busyHosts, why, err } = chooseCandidate(
-					cs,
-					req.placement,
-					p.hosts,
-					req.syncDir !== "",
-					{ waitForCapacity: req.waitForCapacity, requiredCapability },
-				);
+				const requiredCapability = req.resumeCaptureTarget
+					? "capture-resume"
+					: req.fromSnapshot
+						? "snapshots"
+						: undefined;
+				const {
+					chosen,
+					runnerUp: rawRunnerUp,
+					raceImmediate,
+					allBusy,
+					busyHosts,
+					why,
+					err,
+				} = chooseCandidate(cs, req.placement, p.hosts, req.syncDir !== "", {
+					waitForCapacity: req.waitForCapacity,
+					requiredCapability,
+				});
+				// Never race explicit capture creations or resumes across two nodes: a
+				// single persistent bucket cell owns the capture lineage.
+				const runnerUp = req.captureBase || req.resumeCapture ? undefined : rawRunnerUp;
 				if (allBusy) {
 					return { kind: "done" as const, allBusy: true, busyHosts };
 				}
@@ -1252,6 +1425,9 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 				);
 			} catch (err) {
 				ctrl.clearBaseCaptureForWorkspace(fwd.id);
+				if (fwd.captureId && !fwd.resumeCaptureTarget) {
+					ctrl.store.captures.removeUnallocated(fwd.captureId);
+				}
 				if (signal?.aborted) {
 					// The worker may still finish creating the workspace after we aborted
 					// the RPC; mark it released instead of dropping the row so toRelease()
@@ -1286,6 +1462,10 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 			}
 			ws.node = node.host;
 			ws.project = sess.project;
+			if (ws.captureId && ws.captureBase && ws.cladefsCell && ws.cladefsCell.cell > 0n) {
+				const arch = node.view.hb?.resources?.arch ?? node.view.node.resources?.arch ?? "";
+				ctrl.store.captures.syncFromWorkspace(ws, node.view.node.id, arch, ctrl.now());
+			}
 			return ws;
 		} finally {
 			ctrl.unmarkCreatingWS(fwd.id);
@@ -1446,8 +1626,10 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 
 		async *watchWorkspace(req, ctx) {
 			const { host, row } = workspaceOf(req.id);
+			const nodeRow = ctrl.store.fleet.get(row.node);
+			const arch = nodeRow.hb?.resources?.arch ?? nodeRow.node.resources?.arch ?? "";
 			try {
-				yield* ctrl.tunnel.callServerStream(
+				for await (const ws of ctrl.tunnel.callServerStream(
 					row.node,
 					host,
 					"/hotbed.v1.WorkspaceService/WatchWorkspace",
@@ -1459,7 +1641,12 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 						const progress = headers["Hotbed-Progress"];
 						if (progress) ctx.responseHeader.set("Hotbed-Progress", progress);
 					},
-				);
+				)) {
+					if (ws.captureId && ws.captureBase && ws.cladefsCell && ws.cladefsCell.cell > 0n) {
+						ctrl.store.captures.syncFromWorkspace(ws, row.node, arch, ctrl.now());
+					}
+					yield ws;
+				}
 			} catch (err) {
 				throw fromWorkerError(host, err);
 			}
@@ -1880,7 +2067,92 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 					recorded.tenant,
 				);
 			}
+			if (base.cell && base.cell.cell > 0n) {
+				ctrl.store.captures.completeByCell(base.cell.tenant, base.cell.cell);
+			}
+			ctrl.store.captures.completeByWorkspace(row.id);
 			return base;
+		},
+
+		async listWorkspaceCaptures(req) {
+			return create(ListWorkspaceCapturesResponseSchema, {
+				captures: ctrl.store.captures.list({
+					project: req.project || undefined,
+					sessionId: req.sessionId || undefined,
+				}),
+			});
+		},
+
+		async deleteWorkspaceCapture(req) {
+			if (!req.id) {
+				throw hotbedError(ErrorCode.InvalidArgs, "capture id is required");
+			}
+			const cap = ctrl.store.captures.get(req.id);
+			if (!cap) {
+				throw hotbedError(ErrorCode.NotFound, `no resumable capture ${req.id}`).withSuggestion(
+					"hotbed workspace captures lists resumable captures",
+				);
+			}
+			if (cap.workspaceId) {
+				let oldRow: WorkspaceRow | null = null;
+				try {
+					oldRow = ctrl.store.workspaces.get(cap.workspaceId);
+				} catch {
+					oldRow = null;
+				}
+				if (oldRow && !oldRow.released) {
+					await releaseFailedWorkspace(ctrl, cap.workspaceId);
+				}
+			}
+			const candidates = ctrl
+				.views()
+				.filter(
+					(nv) =>
+						nv.online &&
+						nv.tunnelConnected !== false &&
+						!nv.hb?.cladefsStore?.mismatch &&
+						(nv.hb?.resources?.capabilities ?? []).includes("capture-resume"),
+				);
+			candidates.sort((a, b) => {
+				if (a.node.id === cap.nodeId) return -1;
+				if (b.node.id === cap.nodeId) return 1;
+				return 0;
+			});
+			let deletedImmediately = false;
+			if (cap.cell && cap.cell.cell > 0n && candidates.length > 0) {
+				const target = candidates[0];
+				const deleteCell = clone(CladefsCellSchema, cap.cell);
+				const currentToken = ctrl.store.cladefs.currentFencingToken();
+				if (currentToken > deleteCell.fencingToken) {
+					deleteCell.fencingToken = currentToken;
+				}
+				try {
+					await ctrl.tunnel.callUnary(
+						target.node.id,
+						target.node.hostname,
+						"/hotbed.v1.WorkspaceService/DeleteWorkspaceCapture",
+						DeleteWorkspaceCaptureRequestSchema,
+						create(DeleteWorkspaceCaptureRequestSchema, {
+							id: cap.id,
+							cell: deleteCell,
+						}),
+						DeleteWorkspaceCaptureResponseSchema,
+						WORKER_RPC_TIMEOUT_MS,
+					);
+					deletedImmediately = true;
+				} catch {
+					// Fall back to async heartbeat retirement below.
+				}
+			}
+			if (deletedImmediately || !cap.cell || cap.cell.cell === 0n) {
+				ctrl.store.captures.remove(cap.id);
+			} else {
+				ctrl.store.captures.markDeleted(cap.id, ctrl.now());
+			}
+			return create(DeleteWorkspaceCaptureResponseSchema, {
+				id: cap.id,
+				deleted: true,
+			});
 		},
 
 		async runCommand(req) {

@@ -108,11 +108,12 @@ func (b *CladefsFUSEBackend) detachMount(ctx context.Context, tenant, cellID uin
 }
 
 type fuseWSMount struct {
-	Tenant      uint64 `json:"tenant"`
-	Cell        uint64 `json:"cell"`
-	MountPath   string `json:"mountPath"`
-	StorePath   string `json:"storePath,omitempty"`
-	CaptureBase bool   `json:"captureBase,omitempty"`
+	Tenant            uint64 `json:"tenant"`
+	Cell              uint64 `json:"cell"`
+	MountPath         string `json:"mountPath"`
+	StorePath         string `json:"storePath,omitempty"`
+	CaptureBase       bool   `json:"captureBase,omitempty"`
+	PreserveOnRelease bool   `json:"preserveOnRelease,omitempty"`
 }
 
 // fuseStoreConfig is how a host-FUSE node reaches cladefsd.
@@ -606,8 +607,8 @@ func (b *CladefsFUSEBackend) forkEphemeralAndMount(ctx context.Context, from cla
 }
 
 // forkCaptureAndMount forks an R2 version into a bucket-backed cladefs cell
-// with uploadInterval so writes stay coalesced on local SSD until
-// CaptureWorkspaceBase flushes them, and mounts it via cladefsd's host FUSE.
+// with uploadInterval so writes upload incrementally to R2 while commands run,
+// and mounts it via cladefsd's host FUSE.
 func (b *CladefsFUSEBackend) forkCaptureAndMount(ctx context.Context, from cladefs.CellRef, fencingToken uint64, uploadInterval time.Duration) (tenant, cell uint64, mountPath string, err error) {
 	st := b.currentStore()
 	forkRef, err := st.ForkVersion(ctx, from, false)
@@ -678,6 +679,79 @@ func (b *CladefsFUSEBackend) PrepareWorkspace(ctx context.Context, wsID string, 
 	return &pb.CladefsCell{
 		Tenant:       tenant,
 		Cell:         cellID,
+		FencingToken: fencingToken,
+		Arch:         goruntime.GOARCH,
+	}, nil
+}
+
+// SetPreserveCaptureCell marks whether wsID's uncaptured bucket-backed cell
+// must be preserved in R2 (synced + dropped locally, never deleted) on release.
+func (b *CladefsFUSEBackend) SetPreserveCaptureCell(wsID string, preserve bool) {
+	b.mu.Lock()
+	if m, ok := b.wsMounts[wsID]; ok && m.PreserveOnRelease != preserve {
+		m.PreserveOnRelease = preserve
+		b.wsMounts[wsID] = m
+		b.saveWSStateLocked()
+	}
+	b.mu.Unlock()
+}
+
+// ResumeCaptureWorkspace attaches an existing persistent bucket-backed capture
+// cell into cladefsd's host FUSE mount with a fresh fencing token and
+// incremental upload interval.
+func (b *CladefsFUSEBackend) ResumeCaptureWorkspace(ctx context.Context, wsID string, cellRef cladefs.CellRef, fencingToken uint64) (*pb.CladefsCell, error) {
+	if cellRef.Cell == 0 {
+		return nil, fmt.Errorf("resume cladefs FUSE capture workspace %s: cell ID is required", wsID)
+	}
+	b.mu.Lock()
+	_, active := b.wsMounts[wsID]
+	b.mu.Unlock()
+	if active {
+		return nil, fmt.Errorf("resume cladefs FUSE capture workspace %s: active mount already exists: %w", wsID, storage.ErrBusy)
+	}
+	if err := b.ensureMountReady(ctx); err != nil {
+		return nil, fmt.Errorf("enable setuid on cladefs FUSE mount %s: %w", b.mountRoot, err)
+	}
+	st := b.currentStore()
+	if st == nil {
+		return nil, errors.New("cladefs store unavailable")
+	}
+	sctx, scancel := context.WithTimeout(ctx, 15*time.Second)
+	_ = st.SyncCell(sctx, cellRef.Tenant, cellRef.Cell)
+	scancel()
+	if err := st.DropCell(ctx, cellRef.Tenant, cellRef.Cell); err != nil {
+		return nil, fmt.Errorf("drop local copy of FUSE capture cell %d/%d before resume: %w", cellRef.Tenant, cellRef.Cell, err)
+	}
+	var tok *uint64
+	if fencingToken > 0 {
+		t := fencingToken
+		tok = &t
+	}
+	attachedCell, shown, err := st.MountAttach(ctx, cellRef.Tenant, cellRef.Cell, 0, tok, captureUploadInterval)
+	if err != nil {
+		return nil, fmt.Errorf("mount attach capture cell %d/%d for resume: %w", cellRef.Tenant, cellRef.Cell, err)
+	}
+	if !shown {
+		_ = b.detachMount(ctx, cellRef.Tenant, attachedCell, "", false, true)
+		dctx, dcancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		_ = st.DropCell(dctx, cellRef.Tenant, attachedCell)
+		dcancel()
+		return nil, fmt.Errorf("capture cell %d attached with shown=false (kind missing)", attachedCell)
+	}
+	mntDir := b.mountDir(cellRef.Tenant, attachedCell)
+	b.mu.Lock()
+	b.wsMounts[wsID] = fuseWSMount{
+		Tenant:            cellRef.Tenant,
+		Cell:              attachedCell,
+		MountPath:         mntDir,
+		CaptureBase:       true,
+		PreserveOnRelease: true,
+	}
+	b.saveWSStateLocked()
+	b.mu.Unlock()
+	return &pb.CladefsCell{
+		Tenant:       cellRef.Tenant,
+		Cell:         attachedCell,
 		FencingToken: fencingToken,
 		Arch:         goruntime.GOARCH,
 	}, nil
@@ -844,7 +918,9 @@ func (b *CladefsFUSEBackend) SnapshotWorkspace(ctx context.Context, wsID string,
 	return res, nil
 }
 
-// DeleteWorkspace detaches and deletes the cladefs FUSE cell backing wsID.
+// DeleteWorkspace detaches and deletes the cladefs FUSE cell backing wsID, or
+// detaches, syncs, and drops only the local copy when wsID holds a preserved
+// resumable capture cell.
 func (b *CladefsFUSEBackend) DeleteWorkspace(ctx context.Context, wsID string) error {
 	b.mu.Lock()
 	m, ok := b.wsMounts[wsID]
@@ -854,6 +930,22 @@ func (b *CladefsFUSEBackend) DeleteWorkspace(ctx context.Context, wsID string) e
 	}
 	b.mu.Unlock()
 	if !ok {
+		return nil
+	}
+	if m.PreserveOnRelease {
+		if err := b.detachMount(ctx, m.Tenant, m.Cell, m.MountPath, true, false); err != nil {
+			if ferr := b.detachMount(ctx, m.Tenant, m.Cell, m.MountPath, false, true); ferr != nil {
+				slog.Warn("detach preserved cladefs FUSE workspace failed", "workspace", wsID, "cell", m.Cell, "err", ferr)
+			}
+		}
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		if st := b.currentStore(); st != nil {
+			if err := st.SyncCell(cctx, m.Tenant, m.Cell); err != nil && !cladefs.IsGone(err) {
+				slog.Warn("sync preserved FUSE capture cell before drop", "workspace", wsID, "cell", m.Cell, "err", err)
+			}
+			return st.DropCell(cctx, m.Tenant, m.Cell)
+		}
 		return nil
 	}
 	if err := b.detachMount(ctx, m.Tenant, m.Cell, m.MountPath, false, true); err != nil {

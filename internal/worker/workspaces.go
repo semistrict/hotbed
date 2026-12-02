@@ -78,6 +78,9 @@ func (e *Engine) CreateWorkspace(ctx context.Context, req *pb.CreateWorkspaceReq
 	if req.GetFromSnapshot() != "" || req.GetFromSnapshotCell() != nil {
 		return nil, api.Errorf(api.CodePlatformNotSupported, "workspace snapshots require a cladefs backend")
 	}
+	if req.GetResumeCapture() != "" || req.GetResumeCaptureTarget() != nil {
+		return nil, api.Errorf(api.CodePlatformNotSupported, "resuming a workspace capture requires a cladefs backend")
+	}
 	lock := e.projectLock(p.Name)
 	lock.Lock()
 	base, note, deferBG, err := e.baseForWithOpts(ctx, p, req.GetSyncDir() != "", false)
@@ -1018,6 +1021,7 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 		w.ws().Reason = prevReason
 	}
 	w.ws().LastActiveAt = e.nowMs()
+	refreshWorkspaceCaptureMetaLocked(w)
 	e.saveWorkspace(w, change{what: "synced", detail: fmt.Sprintf("%s: %d files changed", r.Repo, changed)})
 	if changed > 0 {
 		// What its running commands (a dev server) write from here on came

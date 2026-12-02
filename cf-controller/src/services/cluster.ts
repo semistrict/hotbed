@@ -750,6 +750,12 @@ export function createClusterService(
 					ctrl.cladefsTenantId,
 				);
 				ctrl.store.snapshots.confirmRetired(req.retiredBases);
+				ctrl.store.captures.confirmRetired(req.retiredBases);
+				for (const hb of req.heldBases) {
+					if (hb.cell && hb.cell.cell > 0n) {
+						ctrl.store.captures.completeByCell(hb.cell.tenant, hb.cell.cell);
+					}
+				}
 				for (const r of recorded) {
 					ctrl.clearBaseCaptureForKey(r.project, r.arch, r.runtime, r.tenant);
 				}
@@ -791,6 +797,7 @@ export function createClusterService(
 				? [
 						...ctrl.store.cladefs.basesToRetire(caller.nodeId, nowMs, SHARED_BASE_RETIRE_GRACE_MS),
 						...ctrl.store.snapshots.deletedCellsToRetire(ctrl.cladefsTenantId),
+						...ctrl.store.captures.deletedCellsToRetire(ctrl.cladefsTenantId),
 					]
 				: [];
 			if (retireBases.length > 0) {

@@ -1,0 +1,244 @@
+import { clone, create } from "@bufbuild/protobuf";
+import {
+	CladefsCellSchema,
+	WorkspaceCaptureMetaSchema,
+	WorkspaceCaptureSchema,
+	type CladefsCell,
+	type Workspace,
+	type WorkspaceCapture,
+} from "../gen/hotbed/v1/hotbed_pb.ts";
+import { str } from "../sql-values.ts";
+import { marshal, unmarshal, type SqlKernel } from "./kernel.ts";
+
+/**
+ * Durable in-progress resumable workspace captures (--capture-base).
+ * Each row tracks a bucket-backed CladeFS cell that uploads incrementally
+ * while commands run, surviving workspace release, VM/node crashes, and
+ * session end until either captured into shared_bases or explicitly deleted.
+ */
+export class CaptureStore {
+	constructor(private readonly sql: SqlKernel) {}
+
+	put(cap: WorkspaceCapture): void {
+		if (!cap.id) {
+			throw new Error("workspace capture must include an id");
+		}
+		const cell = cap.cell;
+		const tenant = (cell?.tenant ?? 0n).toString();
+		const cellId = (cell?.cell ?? 0n).toString();
+		const createdAt = Number(cap.createdAt);
+		const updatedAt = Number(cap.updatedAt || cap.createdAt);
+		this.sql.exec(
+			`INSERT INTO workspace_captures (
+				id, project, workspace_id, session_id, node_id,
+				tenant, cell, arch, runtime, created_at, updated_at, deleted_at, doc
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+			ON CONFLICT (id) DO UPDATE SET
+				project = excluded.project,
+				workspace_id = excluded.workspace_id,
+				session_id = excluded.session_id,
+				node_id = excluded.node_id,
+				tenant = excluded.tenant,
+				cell = excluded.cell,
+				arch = excluded.arch,
+				runtime = excluded.runtime,
+				updated_at = excluded.updated_at,
+				deleted_at = NULL,
+				doc = excluded.doc`,
+			cap.id,
+			cap.project ?? "",
+			cap.workspaceId ?? "",
+			cap.sessionId ?? "",
+			cap.nodeId ?? "",
+			tenant,
+			cellId,
+			cap.arch || cell?.arch || "",
+			cap.runtime ?? "",
+			createdAt,
+			updatedAt,
+			marshal(WorkspaceCaptureSchema, cap),
+		);
+	}
+
+	get(id: string): WorkspaceCapture | null {
+		const rows = this.sql
+			.exec("SELECT doc FROM workspace_captures WHERE id = ? AND deleted_at IS NULL LIMIT 1", id)
+			.toArray();
+		if (rows.length === 0) return null;
+		return unmarshal(WorkspaceCaptureSchema, str(rows[0].doc));
+	}
+
+	/**
+	 * Lists active (non-deleted) resumable captures that have an allocated
+	 * bucket-backed cell, newest updated first.
+	 */
+	list(opts?: { project?: string; sessionId?: string }): WorkspaceCapture[] {
+		const conds = ["deleted_at IS NULL", "cell != '0'"];
+		const params: SqlStorageValue[] = [];
+		if (opts?.project) {
+			conds.push("project = ?");
+			params.push(opts.project);
+		}
+		if (opts?.sessionId) {
+			conds.push("session_id = ?");
+			params.push(opts.sessionId);
+		}
+		return this.sql
+			.exec(
+				`SELECT doc FROM workspace_captures WHERE ${conds.join(" AND ")} ORDER BY updated_at DESC, id DESC`,
+				...params,
+			)
+			.toArray()
+			.map((r) => unmarshal(WorkspaceCaptureSchema, str(r.doc)));
+	}
+
+	/**
+	 * Updates a tracked capture row from a live Workspace report (CreateWorkspace,
+	 * WatchWorkspace, GetWorkspace, PushEvents, or Snapshot) so the controller
+	 * records the allocated CladeFS cell and base metadata before any crash can
+	 * happen.
+	 */
+	syncFromWorkspace(ws: Workspace, nodeId: string, arch: string, nowMs: number): void {
+		if (!ws.captureId || !ws.captureBase) return;
+		const wsCell = ws.cladefsCell;
+		if (!wsCell || wsCell.cell === 0n) return;
+		const existing = this.get(ws.captureId);
+		const prevCell = existing?.cell;
+		// Never overwrite a capture with a different workspace if a newer resume
+		// already reassigned it elsewhere.
+		if (existing?.workspaceId && existing.workspaceId !== ws.id) return;
+
+		const mergedCell = clone(CladefsCellSchema, wsCell);
+		if (prevCell && prevCell.fencingToken > mergedCell.fencingToken) {
+			mergedCell.fencingToken = prevCell.fencingToken;
+		}
+		const cellArch = mergedCell.arch || arch || existing?.arch || "";
+		if (!mergedCell.arch && cellArch) {
+			mergedCell.arch = cellArch;
+		}
+
+		const meta = existing?.meta
+			? clone(WorkspaceCaptureMetaSchema, existing.meta)
+			: create(WorkspaceCaptureMetaSchema);
+		if (ws.captureMeta) {
+			if (ws.captureMeta.baseKey) meta.baseKey = ws.captureMeta.baseKey;
+			if (ws.captureMeta.setupHash) meta.setupHash = ws.captureMeta.setupHash;
+			if (Object.keys(ws.captureMeta.stepHashes).length > 0) {
+				meta.stepHashes = { ...ws.captureMeta.stepHashes };
+			}
+			if (ws.captureMeta.scratchEpoch > 0n) meta.scratchEpoch = ws.captureMeta.scratchEpoch;
+			if (Object.keys(ws.captureMeta.repos).length > 0) {
+				meta.repos = { ...ws.captureMeta.repos };
+			}
+			if (ws.captureMeta.baseCommitTime > 0n) {
+				meta.baseCommitTime = ws.captureMeta.baseCommitTime;
+			}
+			if (ws.captureMeta.setupRevision !== undefined) {
+				meta.setupRevision = ws.captureMeta.setupRevision;
+			}
+		}
+		if (ws.setupRevision !== undefined) {
+			meta.setupRevision = ws.setupRevision;
+		}
+		let maxCommitTime = meta.baseCommitTime;
+		for (const r of ws.repos) {
+			const commit = r.anchorCommit || r.head || r.baseCommit;
+			if (r.repo && commit) {
+				meta.repos[r.repo] = commit;
+			}
+			if (r.baseCommitTime > maxCommitTime) {
+				maxCommitTime = r.baseCommitTime;
+			}
+		}
+		meta.baseCommitTime = maxCommitTime;
+
+		const updated = create(WorkspaceCaptureSchema, {
+			id: ws.captureId,
+			project: ws.project || existing?.project || "",
+			workspaceId: ws.id,
+			sessionId: ws.sessionId || existing?.sessionId || "",
+			nodeId: nodeId || ws.nodeId || existing?.nodeId || "",
+			arch: cellArch,
+			runtime: ws.runtime || existing?.runtime || "",
+			cell: mergedCell,
+			meta,
+			createdAt:
+				existing?.createdAt && existing.createdAt > 0n ? existing.createdAt : BigInt(nowMs),
+			updatedAt: BigInt(nowMs),
+		});
+		this.put(updated);
+	}
+
+	/** Removes a pending capture row once its cell has been published as a SharedBase. */
+	completeByCell(tenant: bigint, cell: bigint): boolean {
+		if (cell === 0n) return false;
+		const cur = this.sql.exec(
+			"DELETE FROM workspace_captures WHERE deleted_at IS NULL AND tenant = ? AND cell = ?",
+			tenant.toString(),
+			cell.toString(),
+		);
+		return cur.rowsWritten > 0;
+	}
+
+	/** Removes a pending capture row once its workspace reports capture completion. */
+	completeByWorkspace(workspaceId: string): boolean {
+		if (!workspaceId) return false;
+		const cur = this.sql.exec(
+			"DELETE FROM workspace_captures WHERE deleted_at IS NULL AND workspace_id = ?",
+			workspaceId,
+		);
+		return cur.rowsWritten > 0;
+	}
+
+	/** Drops an initial stub row if workspace creation failed before allocating a cell. */
+	removeUnallocated(id: string): boolean {
+		if (!id) return false;
+		const cur = this.sql.exec(
+			"DELETE FROM workspace_captures WHERE id = ? AND cell = '0' AND deleted_at IS NULL",
+			id,
+		);
+		return cur.rowsWritten > 0;
+	}
+
+	markDeleted(id: string, nowMs: number): boolean {
+		const cur = this.sql.exec(
+			"UPDATE workspace_captures SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL",
+			nowMs,
+			id,
+		);
+		return cur.rowsWritten > 0;
+	}
+
+	remove(id: string): boolean {
+		const cur = this.sql.exec("DELETE FROM workspace_captures WHERE id = ?", id);
+		return cur.rowsWritten > 0;
+	}
+
+	deletedCellsToRetire(allowedTenant: bigint | null | undefined): CladefsCell[] {
+		const conds = ["deleted_at IS NOT NULL", "cell != '0'"];
+		const params: SqlStorageValue[] = [];
+		if (allowedTenant !== undefined && allowedTenant !== null) {
+			conds.push("tenant = ?");
+			params.push(allowedTenant.toString());
+		}
+		return this.sql
+			.exec(`SELECT doc FROM workspace_captures WHERE ${conds.join(" AND ")}`, ...params)
+			.toArray()
+			.map((r) => unmarshal(WorkspaceCaptureSchema, str(r.doc)).cell)
+			.filter((c): c is CladefsCell => c !== undefined && c.cell !== 0n);
+	}
+
+	confirmRetired(retired: CladefsCell[]): void {
+		if (retired.length === 0) return;
+		this.sql.tx(() => {
+			for (const c of retired) {
+				if (c.cell === 0n) continue;
+				this.sql.exec(
+					"DELETE FROM workspace_captures WHERE deleted_at IS NOT NULL AND tenant = ? AND cell = ?",
+					c.tenant.toString(),
+					c.cell.toString(),
+				);
+			}
+		});
+	}
+}

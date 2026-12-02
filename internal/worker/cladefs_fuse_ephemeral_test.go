@@ -215,6 +215,63 @@ func TestCladefsFUSEBackendCaptureWorkspaceBasePromotesEphemeralCell(t *testing.
 	}
 }
 
+func TestCladefsFUSEBackendPreservedCaptureDropAndResume(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	cellRoot := filepath.Join(tmp, "cells")
+	mountRoot := filepath.Join(tmp, "mnt")
+	mountStoresRoot := filepath.Join(tmp, "mount-stores")
+	if err := os.MkdirAll(mountRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	api := &fakeFuseCladefsClient{nextCell: 300}
+	mnt := &fakeFuseMountClient{}
+	store, err := cladefs.NewStore(ctx, cladefs.Config{CellRoot: cellRoot}, api, nil, nil)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	store.SetMount(mnt)
+
+	b := newCladefsFUSEBackend(tmp, statedir.CladefsFUSEConfig{})
+	b.mountRoot = mountRoot
+	b.mountStoresRoot = mountStoresRoot
+	b.cleanupMount = func(string, bool) {}
+	b.store.Store(store)
+
+	baseRef := cladefs.CellRef{Tenant: 0, Cell: 42, Version: 7}
+	capCell, err := b.PrepareWorkspace(ctx, "ws-fuse-cap1", baseRef, 10, true)
+	if err != nil {
+		t.Fatalf("PrepareWorkspace capture FUSE: %v", err)
+	}
+	wantMs := uint64(captureUploadInterval.Milliseconds())
+	if len(mnt.attachReqs) != 1 || mnt.attachReqs[0].GetUploadIntervalMs() != wantMs || mnt.attachReqs[0].GetToken() != 10 {
+		t.Fatalf("capture FUSE MountAttach = %+v, want uploadInterval=%d token=10", mnt.attachReqs, wantMs)
+	}
+	b.SetPreserveCaptureCell("ws-fuse-cap1", true)
+
+	// DeleteWorkspace on a preserved FUSE capture must sync + drop, NEVER delete.
+	if err := b.DeleteWorkspace(ctx, "ws-fuse-cap1"); err != nil {
+		t.Fatalf("DeleteWorkspace preserved FUSE: %v", err)
+	}
+	if len(api.deleteReqs) != 0 {
+		t.Fatalf("DeleteWorkspace deleted preserved FUSE capture cell: %+v", api.deleteReqs)
+	}
+
+	// ResumeCaptureWorkspace re-attaches the same cell with higher token + 15s upload interval.
+	resumed, err := b.ResumeCaptureWorkspace(ctx, "ws-fuse-cap2", cladefs.CellRef{Tenant: capCell.GetTenant(), Cell: capCell.GetCell()}, 25)
+	if err != nil {
+		t.Fatalf("ResumeCaptureWorkspace FUSE: %v", err)
+	}
+	if resumed.GetCell() != capCell.GetCell() || resumed.GetFencingToken() != 25 {
+		t.Fatalf("resumed FUSE cell = %+v, want cell %d token 25", resumed, capCell.GetCell())
+	}
+	lastAttach := mnt.attachReqs[len(mnt.attachReqs)-1]
+	if lastAttach.GetCell() != capCell.GetCell() || lastAttach.GetToken() != 25 || lastAttach.GetUploadIntervalMs() != wantMs {
+		t.Fatalf("ResumeCaptureWorkspace MountAttach = %+v, want cell=%d token=25 uploadInterval=%d", lastAttach, capCell.GetCell(), wantMs)
+	}
+}
+
 func TestCladefsFUSEMountStoreDirJBOD(t *testing.T) {
 	rootA := t.TempDir()
 	rootB := t.TempDir()

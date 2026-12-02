@@ -69,10 +69,14 @@ type WorkspaceRecord struct {
 	// built): the request it prepares for, and the project's repo heads once
 	// resolved, so a worker that restarts prepares it again for the same
 	// (issue 58). Cleared once it is ready or failed.
-	Prepare       *CreateWorkspaceRequest `protobuf:"bytes,16,opt,name=prepare,proto3" json:"prepare,omitempty"`
-	PrepareHeads  map[string]string       `protobuf:"bytes,17,rep,name=prepare_heads,json=prepareHeads,proto3" json:"prepare_heads,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Prepare      *CreateWorkspaceRequest `protobuf:"bytes,16,opt,name=prepare,proto3" json:"prepare,omitempty"`
+	PrepareHeads map[string]string       `protobuf:"bytes,17,rep,name=prepare_heads,json=prepareHeads,proto3" json:"prepare_heads,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// True when this workspace's bucket-backed capture cell must be preserved in
+	// R2 (sync + drop local copy instead of deleting) if the workspace is
+	// released or fails before capture completes.
+	PreserveCaptureCell bool `protobuf:"varint,18,opt,name=preserve_capture_cell,json=preserveCaptureCell,proto3" json:"preserve_capture_cell,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *WorkspaceRecord) Reset() {
@@ -222,6 +226,13 @@ func (x *WorkspaceRecord) GetPrepareHeads() map[string]string {
 		return x.PrepareHeads
 	}
 	return nil
+}
+
+func (x *WorkspaceRecord) GetPreserveCaptureCell() bool {
+	if x != nil {
+		return x.PreserveCaptureCell
+	}
+	return false
 }
 
 type CommandRecord struct {
@@ -640,7 +651,7 @@ var File_hotbed_v1_worker_proto protoreflect.FileDescriptor
 
 const file_hotbed_v1_worker_proto_rawDesc = "" +
 	"\n" +
-	"\x16hotbed/v1/worker.proto\x12\thotbed.v1\x1a\x16hotbed/v1/hotbed.proto\"\xed\a\n" +
+	"\x16hotbed/v1/worker.proto\x12\thotbed.v1\x1a\x16hotbed/v1/hotbed.proto\"\xa1\b\n" +
 	"\x0fWorkspaceRecord\x122\n" +
 	"\tworkspace\x18\x01 \x01(\v2\x14.hotbed.v1.WorkspaceR\tworkspace\x12\x16\n" +
 	"\x06volume\x18\x02 \x01(\tR\x06volume\x12#\n" +
@@ -662,7 +673,8 @@ const file_hotbed_v1_worker_proto_rawDesc = "" +
 	"setup_hash\x18\x0e \x01(\tR\tsetupHash\x12^\n" +
 	"\x12failed_step_hashes\x18\x0f \x03(\v20.hotbed.v1.WorkspaceRecord.FailedStepHashesEntryR\x10failedStepHashes\x12;\n" +
 	"\aprepare\x18\x10 \x01(\v2!.hotbed.v1.CreateWorkspaceRequestR\aprepare\x12Q\n" +
-	"\rprepare_heads\x18\x11 \x03(\v2,.hotbed.v1.WorkspaceRecord.PrepareHeadsEntryR\fprepareHeads\x1a=\n" +
+	"\rprepare_heads\x18\x11 \x03(\v2,.hotbed.v1.WorkspaceRecord.PrepareHeadsEntryR\fprepareHeads\x122\n" +
+	"\x15preserve_capture_cell\x18\x12 \x01(\bR\x13preserveCaptureCell\x1a=\n" +
 	"\x0fStepHashesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1aC\n" +
