@@ -181,6 +181,36 @@ export class ReviewStore {
 		});
 	}
 
+	/**
+	 * 1-based review round for this requester session on the same (project, repo, base),
+	 * excluding cancelled reviews. Returns 0 when the review has no base (--whole) or no
+	 * requesting session.
+	 */
+	roundNumber(r: Review): number {
+		const session = r.requested?.session ?? "";
+		if (!session || !r.base) return 0;
+		const row = this.sql
+			.exec(
+				`SELECT COUNT(*) AS cnt
+				 FROM reviews r
+				 JOIN projects p ON p.id = r.project_id
+				 WHERE p.name = ?
+				   AND r.requested_by = ?
+				   AND r.state != ?
+				   AND r.id <= ?
+				   AND COALESCE(json_extract(r.doc, '$.repo'), '') = ?
+				   AND COALESCE(json_extract(r.doc, '$.base'), '') = ?`,
+				r.project,
+				session,
+				stateName(ReviewState.CANCELLED),
+				r.id,
+				r.repo,
+				r.base,
+			)
+			.one();
+		return num(row.cnt);
+	}
+
 	counts(): { active: Map<string, number>; toDecide: Map<string, number> } {
 		const active = new Map<string, number>();
 		const toDecide = new Map<string, number>();
@@ -510,6 +540,7 @@ export class ReviewStore {
 		stored.nits = 0;
 		stored.open = 0;
 		stored.responses = 0;
+		stored.reminder = undefined;
 		for (const rv of stored.reviewers) rv.findingsCount = 0;
 		const doc = marshal(ReviewSchema, stored);
 		this.sql.exec(

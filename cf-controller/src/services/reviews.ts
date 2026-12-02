@@ -36,7 +36,13 @@ import { enumWord } from "../enums.ts";
 import { getCaller } from "../connect-adapter.ts";
 import { listedProject } from "../project-scope.ts";
 import { inProject, stamped, type ControllerContext } from "../context.ts";
-import { MEMORY_FEEDBACK_REMINDER, MEMORY_FIX_REMINDER } from "../reminders.ts";
+import {
+	DEFAULT_REVIEW_MODEL,
+	MEMORY_FEEDBACK_REMINDER,
+	MEMORY_FIX_REMINDER,
+	reviewRequestReminder,
+	reviewStartReminder,
+} from "../reminders.ts";
 import { ErrorCode, hotbedError } from "../errors.ts";
 import { canonicalRemote } from "../gitops.ts";
 import { firstLine } from "../encoding.ts";
@@ -103,7 +109,7 @@ function resolveActiveReviewer(
 			ErrorCode.Conflict,
 			`review ${r.id} is not started: start it before you ${doing}`,
 		).withSuggestion(
-			`hotbed review start ${r.id} --model MODEL (your exact model ID, such as claude-opus-4-6)`,
+			`hotbed review start ${r.id} --model MODEL (your exact model ID, such as ${DEFAULT_REVIEW_MODEL})`,
 		);
 	}
 	if (sel.reviewerId > 0) {
@@ -524,7 +530,9 @@ export function createReviewService(
 				implementer,
 				implementerModel,
 			});
-			return ctrl.store.reviews.add(project.name, review);
+			const created = ctrl.store.reviews.add(project.name, review);
+			created.reminder = reviewRequestReminder(created, ctrl.store.reviews.roundNumber(created));
+			return created;
 		},
 
 		listReviews(req) {
@@ -548,7 +556,7 @@ export function createReviewService(
 					ErrorCode.InvalidArgs,
 					`starting review ${req.id} names no model`,
 				).withSuggestion(
-					`pass the reviewer's exact model ID, as its provider names it: hotbed review start ${req.id} --model claude-opus-4-6`,
+					`pass the reviewer's exact model ID, as its provider names it: hotbed review start ${req.id} --model ${DEFAULT_REVIEW_MODEL}`,
 				);
 			}
 			const caller = getCaller(ctx.values);
@@ -572,7 +580,9 @@ export function createReviewService(
 								rv.subagent === subagent,
 						);
 						if (same) {
-							return ctrl.store.reviews.get(req.id, true);
+							const full = ctrl.store.reviews.get(req.id, true);
+							full.reminder = reviewStartReminder(full, same, ctrl.store.reviews.roundNumber(full));
+							return full;
 						}
 					}
 				} catch (err) {
@@ -580,6 +590,7 @@ export function createReviewService(
 				}
 			}
 
+			let startedReviewer: Reviewer | undefined;
 			ctrl.store.reviews.change(req.id, "started", by, (r) => {
 				inProject("review", r.id, r.project, project, by);
 				if (r.state === ReviewState.CANCELLED) {
@@ -604,6 +615,7 @@ export function createReviewService(
 					state: ReviewerState.IN_PROGRESS,
 					started: by,
 				});
+				startedReviewer = rv;
 				r.reviewers.push(rv);
 				r.state = ReviewState.IN_PROGRESS;
 				if (!r.started) r.started = by;
@@ -611,7 +623,13 @@ export function createReviewService(
 				r.model = joinReviewerModels(r.reviewers);
 				return { reviewerId: rv.id, stamp: by };
 			});
-			return ctrl.store.reviews.get(req.id, true);
+			const full = ctrl.store.reviews.get(req.id, true);
+			full.reminder = reviewStartReminder(
+				full,
+				startedReviewer,
+				ctrl.store.reviews.roundNumber(full),
+			);
+			return full;
 		},
 
 		addFindings(req, ctx) {

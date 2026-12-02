@@ -5339,8 +5339,9 @@ type ReviewServiceClient interface {
 	// (default: where it left the remote's default branch) to --head
 	// (default: HEAD, or a snapshot of uncommitted changes), pinned under
 	// refs/hotbed/reviews so git keeps it. Names the implementer's exact
-	// model (--model, or inherited from the session). Prints the review; give
-	// its number to reviewer agent(s).
+	// model (--model, or inherited from the session). Prints the review and
+	// instructions to conduct it using T3 Code's orchestrator sub-agent
+	// facility (default reviewer: Codex gpt-6.2-astra).
 	RequestReview(context.Context, *v1.RequestReviewRequest) (*v1.Review, error)
 	// A project's reviews (default: this session's project, or the one
 	// holding this checkout's repo), or every project's, newest first, with
@@ -5351,7 +5352,9 @@ type ReviewServiceClient interface {
 	GetReview(context.Context, *v1.GetReviewRequest) (*v1.Review, error)
 	// Reviewer: claim or join a review with your exact model (--model);
 	// several reviewers (and sub-agents in the same session) may review the
-	// same review.
+	// same review. Returns the review with instructions for conducting it via
+	// T3 Code's orchestrator sub-agent facility (default: Codex gpt-6.2-astra)
+	// or directly as a delegated reviewer sub-agent.
 	StartReview(context.Context, *v1.StartReviewRequest) (*v1.Review, error)
 	// Reviewer: report findings, as ReportFindings takes them ({"findings":
 	// [...]}, each with file, line, summary, failure_scenario, category,
@@ -5398,8 +5401,9 @@ type ReviewServiceHandler interface {
 	// (default: where it left the remote's default branch) to --head
 	// (default: HEAD, or a snapshot of uncommitted changes), pinned under
 	// refs/hotbed/reviews so git keeps it. Names the implementer's exact
-	// model (--model, or inherited from the session). Prints the review; give
-	// its number to reviewer agent(s).
+	// model (--model, or inherited from the session). Prints the review and
+	// instructions to conduct it using T3 Code's orchestrator sub-agent
+	// facility (default reviewer: Codex gpt-6.2-astra).
 	RequestReview(context.Context, *v1.RequestReviewRequest) (*v1.Review, error)
 	// A project's reviews (default: this session's project, or the one
 	// holding this checkout's repo), or every project's, newest first, with
@@ -5410,7 +5414,9 @@ type ReviewServiceHandler interface {
 	GetReview(context.Context, *v1.GetReviewRequest) (*v1.Review, error)
 	// Reviewer: claim or join a review with your exact model (--model);
 	// several reviewers (and sub-agents in the same session) may review the
-	// same review.
+	// same review. Returns the review with instructions for conducting it via
+	// T3 Code's orchestrator sub-agent facility (default: Codex gpt-6.2-astra)
+	// or directly as a delegated reviewer sub-agent.
 	StartReview(context.Context, *v1.StartReviewRequest) (*v1.Review, error)
 	// Reviewer: report findings, as ReportFindings takes them ({"findings":
 	// [...]}, each with file, line, summary, failure_scenario, category,

@@ -1,6 +1,10 @@
 // The reminders the controller appends to its answers to agents.
-import type { Project } from "./gen/hotbed/v1/hotbed_pb.ts";
+import type { Project, Review, Reviewer } from "./gen/hotbed/v1/hotbed_pb.ts";
 import { ISSUE_PROJECT } from "./services/issues.ts";
+
+export const DEFAULT_REVIEW_PROVIDER = "codex";
+export const DEFAULT_REVIEW_MODEL = "gpt-6.2-astra";
+export const MAX_REVIEW_ROUNDS = 4;
 
 export function setupStepsReminder(p?: Project | null): string {
 	// A repo's steps live in its .hotbed/steps, which the controller never
@@ -42,4 +46,51 @@ export function compilerCacheReminder(): string {
 
 export function sessionStartReminder(p?: Project | null): string {
 	return `${setupStepsReminder(p)}\n${compilerCacheReminder()}\n${memorySavingReminder()}\n${issueReminder()}`;
+}
+
+function reviewVersionCmd(r: Review): string {
+	if (r.base) {
+		return `git diff ${r.base} ${r.head}`;
+	}
+	return `git show ${r.head} (whole tree at ${r.head})`;
+}
+
+function reviewRoundsGuidance(round?: number): string {
+	const core = `Limit reviews to at most ${MAX_REVIEW_ROUNDS} rounds. In later rounds (rounds 3–${MAX_REVIEW_ROUNDS}), explicitly instruct the reviewer sub-agent to focus only on extremely important issues that truly must be fixed now and cannot be deferred (skip nits, polish, and deferrable cleanups). Every fix can introduce new bugs—do not get trapped in an endless fix/re-review cycle; defer non-critical issues (\`hotbed review defer\`) so \`hotbed review close\` files them as board issues, or mark intentional tradeoffs \`wont-fix\`.`;
+	if (!round || round <= 0) return `Review rounds: ${core}`;
+	if (round >= MAX_REVIEW_ROUNDS) {
+		return `Review round ${round} of ${MAX_REVIEW_ROUNDS} (final round on this base): explicitly instruct the reviewer sub-agent to focus ONLY on extremely important, non-deferrable blockers (critical correctness, crashes, data loss, security). Remember that every fix can introduce new bugs and we must not enter an endless cycle—defer anything non-critical with \`hotbed review defer\` and do not start further review rounds after this one.`;
+	}
+	if (round >= MAX_REVIEW_ROUNDS - 1) {
+		return `Review round ${round} of ${MAX_REVIEW_ROUNDS} (late round on this base): explicitly instruct the reviewer sub-agent to focus ONLY on extremely important issues that truly must be fixed now and cannot be deferred. Remember that every fix can introduce new bugs—do not get trapped in an endless cycle; defer non-critical issues with \`hotbed review defer\` and stop at round ${MAX_REVIEW_ROUNDS} at most.`;
+	}
+	return `Review round ${round} of ${MAX_REVIEW_ROUNDS}: ${core}`;
+}
+
+export function reviewRequestReminder(r: Review, round?: number): string {
+	const version = reviewVersionCmd(r);
+	const instructionsNote = r.instructions.trim() ? " and the review instructions" : "";
+	return [
+		`Next: conduct review #${r.id} using the T3 Code orchestrator sub-agent facility (default reviewer: Codex \`${DEFAULT_REVIEW_MODEL}\`, unless the user asked for a different provider/model).`,
+		`1. Call \`orchestrator_capabilities\` (e.g. \`search: "${DEFAULT_REVIEW_PROVIDER}"\`) to confirm available providers/models, then launch a reviewer sub-agent with \`delegate_task\` (via \`tool_search\` + \`tool_call\` if deferred, or \`acp-mcp-call delegate_task\` if T3 MCP tools are absent; never use native sub-agent tools for another provider/model): \`role: "review"\`, \`mode: "async"\`, \`target: { providerInstanceId: "${DEFAULT_REVIEW_PROVIDER}", model: "${DEFAULT_REVIEW_MODEL}" }\` (keep default \`isolation: "shared"\` so the reviewer can read the pinned commits in this checkout).`,
+		`2. In \`task\`, give the reviewer review #${r.id}, this checkout path, the exact version to inspect (\`${version}\`)${instructionsNote}, and tell it to: inspect read-only (never edit files), run \`hotbed review start ${r.id} --model ${DEFAULT_REVIEW_MODEL}\`, report findings with \`hotbed review findings ${r.id}\` (JSON \`{"findings": [...]}\` with \`locations\` + \`excerpt\`; flag real out-of-diff bugs with \`severity: "pre_existing"\`; \`{"findings": []}\` if clean — or if hotbed is unreachable, end its report with a \`\`\`json hotbed-findings fenced block so you can submit it via \`--from-report\`), and finish with \`hotbed review finish ${r.id} --summary "..."\` (or \`hotbed review fail ${r.id} --reason "..."\`).`,
+		`3. When the delegated reviewer completes, inspect \`hotbed review show ${r.id}\`, verify and triage every finding (\`fixed\`, \`defer\`, \`invalid\`, \`wont-fix\`, \`dismiss\`), close with \`hotbed review close ${r.id}\`, and share \`hotbed review link ${r.id}\`.`,
+		reviewRoundsGuidance(round),
+	].join("\n");
+}
+
+export function reviewStartReminder(r: Review, rv?: Reviewer, round?: number): string {
+	const version = reviewVersionCmd(r);
+	const reviewerFlag = rv && rv.id > 0 ? ` --reviewer ${rv.id}` : "";
+	const model = rv?.model?.trim() || DEFAULT_REVIEW_MODEL;
+	const targetNote =
+		model === DEFAULT_REVIEW_MODEL
+			? `default reviewer: Codex \`${DEFAULT_REVIEW_MODEL}\` (\`target: { providerInstanceId: "${DEFAULT_REVIEW_PROVIDER}", model: "${DEFAULT_REVIEW_MODEL}" }\`)`
+			: `default reviewer: Codex \`${DEFAULT_REVIEW_MODEL}\` (\`target: { providerInstanceId: "${DEFAULT_REVIEW_PROVIDER}", model: "${DEFAULT_REVIEW_MODEL}" }\`); this reviewer pass${rv?.id ? ` (#${rv.id})` : ""} is registered for \`${model}\``;
+	return [
+		`Review #${r.id} started (${targetNote}).`,
+		`- Orchestrating from a parent thread: conduct this review using the T3 Code orchestrator sub-agent facility — call \`orchestrator_capabilities\` (e.g. \`search: "${DEFAULT_REVIEW_PROVIDER}"\`), then \`delegate_task\` (via \`tool_search\` + \`tool_call\` if deferred, or \`acp-mcp-call delegate_task\` if T3 MCP tools are absent; never use native sub-agent tools for another provider/model) with \`role: "review"\`, \`mode: "async"\`, \`target: { providerInstanceId: "${DEFAULT_REVIEW_PROVIDER}", model: "${DEFAULT_REVIEW_MODEL}" }\` (or the requested provider/model; keep default \`isolation: "shared"\` so the reviewer can read the pinned commits in this checkout). Give the child review #${r.id}, this checkout path, \`${version}\`, and any review instructions. If the child cannot reach hotbed directly, tell it to end its report with a \`\`\`json hotbed-findings fenced block and submit it from the parent via \`hotbed review findings ${r.id}${reviewerFlag} --from-report REPORT\` and \`hotbed review finish ${r.id}${reviewerFlag} --summary "..."\`.`,
+		`- Already the delegated reviewer sub-agent: do the review yourself (do not spawn nested sub-agents). Inspect \`${version}\` and surrounding code read-only (never edit files), report findings with \`hotbed review findings ${r.id}${reviewerFlag}\` (\`{"findings": [...]}\` with \`locations\` + \`excerpt\`; flag real out-of-diff bugs with \`severity: "pre_existing"\`; \`{"findings": []}\` if clean), and end with \`hotbed review finish ${r.id}${reviewerFlag} --summary "..."\` (or \`hotbed review fail ${r.id}${reviewerFlag} --reason "..."\`).`,
+		reviewRoundsGuidance(round),
+	].join("\n");
 }

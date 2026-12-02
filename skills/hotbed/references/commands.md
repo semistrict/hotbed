@@ -687,7 +687,7 @@ Reviews of an exact version by reviewer agents.
 
 ### `hotbed review request`
 
-Ask for a review of this checkout's exact version: from --base (default: where it left the remote's default branch) to --head (default: HEAD, or a snapshot of uncommitted changes), pinned under refs/hotbed/reviews so git keeps it. Names the implementer's exact model (--model, or inherited from the session). Prints the review; give its number to reviewer agent(s).
+Ask for a review of this checkout's exact version: from --base (default: where it left the remote's default branch) to --head (default: HEAD, or a snapshot of uncommitted changes), pinned under refs/hotbed/reviews so git keeps it. Names the implementer's exact model (--model, or inherited from the session). Prints the review and instructions to conduct it using T3 Code's orchestrator sub-agent facility (default reviewer: Codex gpt-6.2-astra).
 
 *MCP tool: `review_request` · uses `-s/--session`*
 
@@ -738,14 +738,14 @@ The review's page in the cockpit, to send the user.
 
 ### `hotbed review start ID`
 
-Reviewer: claim or join a review with your exact model (--model); several reviewers (and sub-agents in the same session) may review the same review.
+Reviewer: claim or join a review with your exact model (--model); several reviewers (and sub-agents in the same session) may review the same review. Returns the review with instructions for conducting it via T3 Code's orchestrator sub-agent facility (default: Codex gpt-6.2-astra) or directly as a delegated reviewer sub-agent.
 
 *MCP tool: `review_start` · uses `-s/--session`*
 
 | Argument / Flag | Env | Help |
 | --- | --- | --- |
 | `ID` |  | The review's number. |
-| `--model` |  | The exact model doing the review, as its provider names it (claude-opus-5-5, gpt-5.5-codex), not its family. |
+| `--model` |  | The exact model doing the review, as its provider names it (gpt-6.2-astra, claude-opus-4-6), not its family. |
 | `--subagent` |  | Optional sub-agent label/role when running as a sub-agent inside a session (e.g. verifying-reviewer, codex-exec). |
 | `--new` |  | Start a new reviewer pass even if an identical (session, model, subagent) reviewer is already in progress. |
 

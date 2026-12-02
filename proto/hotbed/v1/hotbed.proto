@@ -5574,14 +5574,16 @@ service ReviewService {
   // (default: where it left the remote's default branch) to --head
   // (default: HEAD, or a snapshot of uncommitted changes), pinned under
   // refs/hotbed/reviews so git keeps it. Names the implementer's exact
-  // model (--model, or inherited from the session). Prints the review; give
-  // its number to reviewer agent(s).
+  // model (--model, or inherited from the session). Prints the review and
+  // instructions to conduct it using T3 Code's orchestrator sub-agent
+  // facility (default reviewer: Codex gpt-6.2-astra).
   rpc RequestReview(RequestReviewRequest) returns (Review) {
     option (command) = {
       name: "review request"
       session: true
       before: ["PinReviewedVersion"]
       omit: ["repo", "branch", "snapshot_of"]
+      format: "#{{.id}}  {{state .state}}  {{.title}}{{if .base}}\nversion  {{.base}}..{{.head}}{{else if .head}}\nversion  {{.head}} (whole){{end}}{{if .branch}}  branch={{.branch}}{{end}}{{if .snapshotOf}}  snapshot={{.snapshotOf}}{{end}}{{if .implementerModel}}\nimpl     {{.implementerModel}}{{end}}{{with .cockpitUrl}}\nlink     {{.}}{{end}}{{with .reminder}}\n\n{{.}}{{end}}"
     };
   }
   // A project's reviews (default: this session's project, or the one
@@ -5613,11 +5615,14 @@ service ReviewService {
   }
   // Reviewer: claim or join a review with your exact model (--model);
   // several reviewers (and sub-agents in the same session) may review the
-  // same review.
+  // same review. Returns the review with instructions for conducting it via
+  // T3 Code's orchestrator sub-agent facility (default: Codex gpt-6.2-astra)
+  // or directly as a delegated reviewer sub-agent.
   rpc StartReview(StartReviewRequest) returns (Review) {
     option (command) = {
       name: "review start"
       session: true
+      format: "#{{.id}}  {{state .state}}  {{.title}}{{if .base}}\nversion  {{.base}}..{{.head}}{{else if .head}}\nversion  {{.head}} (whole){{end}}{{if .model}}\nrev      {{.model}}{{end}}{{with .cockpitUrl}}\nlink     {{.}}{{end}}{{with .reminder}}\n\n{{.}}{{end}}"
     };
   }
   // Reviewer: report findings, as ReportFindings takes them ({"findings":
@@ -6071,6 +6076,10 @@ message Review {
   // Closed by the implementer or user after every finding was decided; unset
   // until closed.
   Stamp closed = 29;
+  // Instructions/reminder for the agent calling the RPC (e.g. how to
+  // conduct the review using T3 Code's orchestrator sub-agent facility);
+  // transient and not persisted in storage.
+  optional string reminder = 30;
 }
 
 // Something that happened to a review: a change, or a response.
@@ -6181,7 +6190,7 @@ message StartReviewRequest {
     default: "session"
   }];
   // The exact model doing the review, as its provider names it
-  // (claude-opus-5-5, gpt-5.5-codex), not its family.
+  // (gpt-6.2-astra, claude-opus-4-6), not its family.
   string model = 3 [(param) = {required: true}];
   // Optional sub-agent label/role when running as a sub-agent inside a session
   // (e.g. verifying-reviewer, codex-exec).

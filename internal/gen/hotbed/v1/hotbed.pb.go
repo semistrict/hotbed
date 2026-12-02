@@ -30660,7 +30660,11 @@ type Review struct {
 	CockpitUrl string `protobuf:"bytes,28,opt,name=cockpit_url,json=cockpitUrl,proto3" json:"cockpit_url,omitempty"`
 	// Closed by the implementer or user after every finding was decided; unset
 	// until closed.
-	Closed        *Stamp `protobuf:"bytes,29,opt,name=closed,proto3" json:"closed,omitempty"`
+	Closed *Stamp `protobuf:"bytes,29,opt,name=closed,proto3" json:"closed,omitempty"`
+	// Instructions/reminder for the agent calling the RPC (e.g. how to
+	// conduct the review using T3 Code's orchestrator sub-agent facility);
+	// transient and not persisted in storage.
+	Reminder      *string `protobuf:"bytes,30,opt,name=reminder,proto3,oneof" json:"reminder,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -30896,6 +30900,13 @@ func (x *Review) GetClosed() *Stamp {
 		return x.Closed
 	}
 	return nil
+}
+
+func (x *Review) GetReminder() string {
+	if x != nil && x.Reminder != nil {
+		return *x.Reminder
+	}
+	return ""
 }
 
 // Something that happened to a review: a change, or a response.
@@ -31386,7 +31397,7 @@ type StartReviewRequest struct {
 	Id        int32  `protobuf:"varint,1,opt,name=id,proto3" json:"id,omitempty"`
 	SessionId string `protobuf:"bytes,2,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
 	// The exact model doing the review, as its provider names it
-	// (claude-opus-5-5, gpt-5.5-codex), not its family.
+	// (gpt-6.2-astra, claude-opus-4-6), not its family.
 	Model string `protobuf:"bytes,3,opt,name=model,proto3" json:"model,omitempty"`
 	// Optional sub-agent label/role when running as a sub-agent inside a session
 	// (e.g. verifying-reviewer, codex-exec).
@@ -47345,7 +47356,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\tlocations\x18\x02 \x03(\v2\x13.hotbed.v1.LocationB\x12\x82\xb5\x18\x0e\n" +
 	"\x05wherer\x05WhereR\tlocations\x12&\n" +
 	"\x05notes\x18\x03 \x01(\tB\x10\x82\xb5\x18\fj\n" +
-	"notes-fileR\x05notes\"\xc0\a\n" +
+	"notes-fileR\x05notes\"\xee\a\n" +
 	"\x06Review\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\x05R\x02id\x12\x18\n" +
 	"\aproject\x18\x02 \x01(\tR\aproject\x12\x12\n" +
@@ -47379,7 +47390,9 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\treviewers\x18\x1b \x03(\v2\x13.hotbed.v1.ReviewerR\treviewers\x12\x1f\n" +
 	"\vcockpit_url\x18\x1c \x01(\tR\n" +
 	"cockpitUrl\x12(\n" +
-	"\x06closed\x18\x1d \x01(\v2\x10.hotbed.v1.StampR\x06closed\"\xf6\x01\n" +
+	"\x06closed\x18\x1d \x01(\v2\x10.hotbed.v1.StampR\x06closed\x12\x1f\n" +
+	"\breminder\x18\x1e \x01(\tH\x00R\breminder\x88\x01\x01B\v\n" +
+	"\t_reminder\"\xf6\x01\n" +
 	"\vReviewEvent\x12\x10\n" +
 	"\x03seq\x18\x01 \x01(\x03R\x03seq\x12\x1b\n" +
 	"\treview_id\x18\x02 \x01(\x05R\breviewId\x12\x1d\n" +
@@ -49213,18 +49226,30 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"{{.}}{{end}}\x12\xce\x01\n" +
 	"\fAckQuestions\x12\x1e.hotbed.v1.AckQuestionsRequest\x1a\x1f.hotbed.v1.AckQuestionsResponse\"}\x82\xb5\x18y\n" +
 	"\fquestion ack\x18\x01bg{{range .questions}}#{{.id}}  {{state .state}}  rev={{.revision}}\n" +
-	"{{end}}{{with .reminder}}{{.}}{{end}}2\xf4\x18\n" +
-	"\rReviewService\x12\x8a\x01\n" +
-	"\rRequestReview\x12\x1f.hotbed.v1.RequestReviewRequest\x1a\x11.hotbed.v1.Review\"E\x82\xb5\x18A\n" +
-	"\x0ereview request\x18\x01:\x12PinReviewedVersionj\x04repoj\x06branchj\vsnapshot_of\x12\x8d\x02\n" +
+	"{{end}}{{with .reminder}}{{.}}{{end}}2\xdb\x1d\n" +
+	"\rReviewService\x12\xf6\x03\n" +
+	"\rRequestReview\x12\x1f.hotbed.v1.RequestReviewRequest\x1a\x11.hotbed.v1.Review\"\xb0\x03\x82\xb5\x18\xab\x03\n" +
+	"\x0ereview request\x18\x01:\x12PinReviewedVersionb\xe7\x02#{{.id}}  {{state .state}}  {{.title}}{{if .base}}\n" +
+	"version  {{.base}}..{{.head}}{{else if .head}}\n" +
+	"version  {{.head}} (whole){{end}}{{if .branch}}  branch={{.branch}}{{end}}{{if .snapshotOf}}  snapshot={{.snapshotOf}}{{end}}{{if .implementerModel}}\n" +
+	"impl     {{.implementerModel}}{{end}}{{with .cockpitUrl}}\n" +
+	"link     {{.}}{{end}}{{with .reminder}}\n" +
+	"\n" +
+	"{{.}}{{end}}j\x04repoj\x06branchj\vsnapshot_of\x12\x8d\x02\n" +
 	"\vListReviews\x12\x1d.hotbed.v1.ListReviewsRequest\x1a\x1e.hotbed.v1.ListReviewsResponse\"\xbe\x01\x82\xb5\x18\xb6\x01\n" +
 	"\treview ls\x18\x01P\x01b\xa4\x01{{range .reviews}}#{{pad 4 .id}}  {{pad 12 (state .state)}}  impl={{pad 18 (or .implementerModel \"-\")}}  rev={{pad 24 (or .model \"-\")}}  {{short 60 .title}}\n" +
 	"{{end}}\x90\x02\x02\x12\xac\x01\n" +
 	"\tGetReview\x12\x1b.hotbed.v1.GetReviewRequest\x1a\x11.hotbed.v1.Review\"o\x82\xb5\x18\x0f\n" +
 	"\vreview showP\x01\x82\xb5\x18U\n" +
-	"\vreview link\x123The review's page in the cockpit, to send the user.P\x01b\x0f{{.cockpitUrl}}\x90\x02\x02\x12U\n" +
-	"\vStartReview\x12\x1d.hotbed.v1.StartReviewRequest\x1a\x11.hotbed.v1.Review\"\x14\x82\xb5\x18\x10\n" +
-	"\freview start\x18\x01\x12o\n" +
+	"\vreview link\x123The review's page in the cockpit, to send the user.P\x01b\x0f{{.cockpitUrl}}\x90\x02\x02\x12\xcf\x02\n" +
+	"\vStartReview\x12\x1d.hotbed.v1.StartReviewRequest\x1a\x11.hotbed.v1.Review\"\x8d\x02\x82\xb5\x18\x88\x02\n" +
+	"\freview start\x18\x01b\xf5\x01#{{.id}}  {{state .state}}  {{.title}}{{if .base}}\n" +
+	"version  {{.base}}..{{.head}}{{else if .head}}\n" +
+	"version  {{.head}} (whole){{end}}{{if .model}}\n" +
+	"rev      {{.model}}{{end}}{{with .cockpitUrl}}\n" +
+	"link     {{.}}{{end}}{{with .reminder}}\n" +
+	"\n" +
+	"{{.}}{{end}}\x12o\n" +
 	"\vAddFindings\x12\x1d.hotbed.v1.AddFindingsRequest\x1a\x1e.hotbed.v1.AddFindingsResponse\"!\x82\xb5\x18\x1d\n" +
 	"\x0freview findings\x18\x012\b\x1a\x06report\x12\xd6\x02\n" +
 	"\fFinishReview\x12\x1e.hotbed.v1.FinishReviewRequest\x1a\x11.hotbed.v1.Review\"\x92\x02\x82\xb5\x18{\n" +
@@ -50920,6 +50945,7 @@ func file_hotbed_v1_hotbed_proto_init() {
 		(*MoveQuestionRequest_Last)(nil),
 	}
 	file_hotbed_v1_hotbed_proto_msgTypes[309].OneofWrappers = []any{}
+	file_hotbed_v1_hotbed_proto_msgTypes[315].OneofWrappers = []any{}
 	file_hotbed_v1_hotbed_proto_msgTypes[318].OneofWrappers = []any{
 		(*ListReviewsRequest_Project)(nil),
 		(*ListReviewsRequest_AllProjects)(nil),

@@ -1,6 +1,6 @@
 ---
 name: hotbed-reviews
-description: Ask reviewer agents (and the user) to review an exact version of a change through hotbed, review one as a reviewer, and record each finding's decision. Use when a change needs review, or you were given a hotbed review number.
+description: Ask reviewer agents (and the user) to review an exact version of a change through hotbed, conduct a review via T3 Code's orchestrator sub-agent facility (default Codex gpt-6.2-astra, max 4 rounds), review one as a reviewer, and record each finding's decision. Use when asked to do a hotbed review, when a change needs review, or when given a hotbed review number.
 license: MIT
 ---
 
@@ -8,37 +8,81 @@ license: MIT
 
 A review is of an exact version: the commits it names never move. Both the implementer's exact model
 and every reviewer's exact model are recorded; multiple reviewers (in separate sessions or as
-sub-agents sharing one session) can review the same review. Ask for one in the checkout to review,
-then give its number to one or more reviewer agents:
+sub-agents sharing one session) can review the same review.
+
+## Doing a hotbed review (default workflow)
+
+When asked to do a hotbed review, request the review in the checkout and conduct it using **T3
+Code's orchestrator sub-agent facility**, defaulting to **Codex `gpt-6.2-astra`** unless the user
+asked for a different provider or model:
+
+1. **Request the review** in the checkout to review (pins `base..head` under `refs/hotbed/reviews/`):
+
+   ```sh
+   hotbed review request --model gemini-4-neon --title "Retry on lost leases" --instructions "look for races"
+                                    # --model names the implementer's exact model (or inherited from `session start --model`)
+                                    # base: where HEAD left origin's default branch (--base REF, --whole)
+                                    # head: HEAD, or a snapshot commit of uncommitted changes, pinned
+   ```
+
+2. **Delegate the review via T3 Code's orchestrator sub-agent facility** (never use native sub-agent
+   tools for another provider/model):
+   - Call `orchestrator_capabilities` (e.g. `search: "codex"`) to verify available providers/models.
+   - Call `delegate_task` (via `tool_search` + `tool_call` if deferred, or `acp-mcp-call delegate_task`
+     if T3 MCP tools are absent) with:
+     - `role: "review"`
+     - `mode: "async"`
+     - `target: { providerInstanceId: "codex", model: "gpt-6.2-astra" }` (or the user-requested
+       provider/model; keep default `isolation: "shared"` so the reviewer can read the pinned commits
+       in this checkout)
+     - `task`: give the reviewer sub-agent the review `#ID`, the checkout path, the exact version
+       (`git diff BASE HEAD`, or tree at `HEAD` for `--whole`), any review `--instructions`, and
+       instructions to run `hotbed review start ID --model gpt-6.2-astra`, inspect read-only without
+       editing files, report findings with `hotbed review findings ID`, and finish with
+       `hotbed review finish ID --summary "..."` (or end its report with a ` ```json hotbed-findings `
+       fenced block if hotbed is unreachable from the sub-agent).
+   - Both `hotbed review request` and `hotbed review start` return these instructions in `reminder`
+     with the review's exact ID, commit range, and round number.
+
+3. **Limit review rounds (max 4) and converge**:
+   - Run **at most 4 review rounds** for a change.
+   - In **later rounds (rounds 3–4)**, explicitly instruct the reviewer sub-agent to focus **only on
+     extremely important issues that truly must be fixed now and cannot be deferred** (critical
+     correctness, crashes, data loss, security — skip nits, polish, and deferrable cleanups).
+   - Remember that **every fix can introduce new bugs** — do not get pulled into an endless
+     fix-and-re-review cycle. Defer non-critical or out-of-scope issues with `hotbed review defer`
+     (filed as board issues on `hotbed review close`) or mark intentional tradeoffs `wont-fix`, and
+     stop after at most 4 rounds.
+
+4. **Triage findings, close, and share the link**:
+
+   ```sh
+   hotbed poll                      # each reviewer's end arrives as an event; keep working meanwhile
+   hotbed review show 7             # implementer, reviewers, findings (with locations, decisions, quick_by and responses)
+   hotbed review accept 7 1 3 --reason "fixing"
+   hotbed review defer 7 2 --reason "pre-existing outside this diff; track separately"
+                                    # real pre-existing / out-of-diff issue: queued to be submitted as a
+                                    # normal board issue when the review is closed
+   hotbed review dismiss 7 5 --reason "not actionable"                # alias: reject
+   hotbed review wont-fix 7 4 --reason "intentional tradeoff; documented"
+   hotbed review fixed 7 1 --commit HEAD --where lease.go:80-95 --notes "renew holds the lock"
+                                    # handled: the commit in full, the files and notes optional;
+                                    # the user can respond to it no more (reopen if the fix fails)
+   hotbed review invalid 7 3 --evidence "expiry checks the clock under the lock (lease.go:41)"
+                                    # not a real defect, with Markdown evidence; the user may dispute it
+   hotbed review close 7            # once every finding is decided (none open or accepted), close the
+                                    # review and submit every deferred finding as a normal board issue
+   hotbed review link 7             # the review's page in the cockpit: send it to the user
+   hotbed review responses 7        # the responses since you last read them (poll says when one comes)
+   ```
+
+## Conducting a review as the delegated reviewer
+
+Each reviewer (in its own session, or as a sub-agent sharing the parent session) does the review
+itself without spawning nested sub-agents:
 
 ```sh
-hotbed review request --model gemini-4-neon --title "Retry on lost leases" --instructions "look for races"
-                                 # --model names the implementer's exact model (or inherited from `session start --model`)
-                                 # base: where HEAD left origin's default branch (--base REF, --whole)
-                                 # head: HEAD, or a snapshot commit of uncommitted changes, pinned
-hotbed poll                      # each reviewer's end arrives as an event; keep working meanwhile
-hotbed review show 7             # implementer, reviewers, findings (with locations, decisions, quick_by and responses)
-hotbed review accept 7 1 3 --reason "fixing"
-hotbed review defer 7 2 --reason "pre-existing outside this diff; track separately"
-                                 # real pre-existing / out-of-diff issue: queued to be submitted as a
-                                 # normal board issue when the review is closed
-hotbed review dismiss 7 5 --reason "not actionable"                # alias: reject
-hotbed review wont-fix 7 4 --reason "intentional tradeoff; documented"
-hotbed review fixed 7 1 --commit HEAD --where lease.go:80-95 --notes "renew holds the lock"
-                                 # handled: the commit in full, the files and notes optional;
-                                 # the user can respond to it no more (reopen if the fix fails)
-hotbed review invalid 7 3 --evidence "expiry checks the clock under the lock (lease.go:41)"
-                                 # not a real defect, with Markdown evidence; the user may dispute it
-hotbed review close 7            # once every finding is decided (none open or accepted), close the
-                                 # review and submit every deferred finding as a normal board issue
-hotbed review link 7             # the review's page in the cockpit: send it to the user
-hotbed review responses 7        # the responses since you last read them (poll says when one comes)
-```
-
-Each reviewer (in its own session, or as a sub-agent sharing the parent session):
-
-```sh
-hotbed review start 7 --model claude-opus-4-6 [--subagent verifying-reviewer]
+hotbed review start 7 --model gpt-6.2-astra [--subagent round-one]
                                  # claim/join the review, naming your exact model ID (required);
                                  # multiple models or sub-agents may start on the same review
 git diff BASE HEAD               # the commits are in the requester's checkout (refs/hotbed/reviews/HEAD)
@@ -61,17 +105,16 @@ hotbed review finish 7 [--reviewer 1] --summary "One race, one nit."   # or: hot
   `invalid`, etc.), closing the review (`hotbed review close ID`) automatically submits every
   deferred finding as a normal board issue (ready task) in the project and links it back to the
   finding. Found nothing? Report `{"findings": []}`: the review's events say so.
-- A reviewer that cannot reach hotbed (in a network-isolated sandbox, such as `codex exec
-  --sandbox read-only`) ends its report with its findings in a fenced block whose info string is
-  `json hotbed-findings`, holding that same `{"findings": [...]}` (`[]` when none survive). Its
-  caller records it with `--model` (and `--subagent` if sharing a session), and the review keeps
-  the whole report for the cockpit:
+- A reviewer that cannot reach hotbed (e.g. in a network-isolated sandbox) ends its report with its
+  findings in a fenced block whose info string is `json hotbed-findings`, holding that same
+  `{"findings": [...]}` (`[]` when none survive). Its caller records it with `--model` (and
+  `--subagent` / `--reviewer` if sharing a session), and the review keeps the whole report for the
+  cockpit:
 
   ```sh
-  hotbed review start 7 --model gpt-5.5-codex --subagent codex-exec
-  codex exec --sandbox read-only --output-last-message report.md - < instructions.md
-  hotbed review findings 7 --model gpt-5.5-codex --from-report report.md
-  hotbed review finish 7 --model gpt-5.5-codex --summary "$(head -1 report.md)"
+  hotbed review start 7 --model gpt-6.2-astra --subagent codex-review
+  hotbed review findings 7 --model gpt-6.2-astra --from-report report.md
+  hotbed review finish 7 --model gpt-6.2-astra --summary "$(head -1 report.md)"
   ```
 - Every decision and response explicitly records `actor_kind` (`USER` vs `AGENT`) plus the agent's
   exact `model`, `session`, optional `subagent`, and `t3code_thread_id`. `hotbed review respond`

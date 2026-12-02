@@ -3708,6 +3708,124 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 		expect(closedClean.state).toBe(ReviewState.CLOSED);
 		expect(closedClean.closed?.actorKind).toBe(ActorKind.USER);
 	});
+
+	it("returns T3 Code orchestrator instructions (default Codex gpt-6.2-astra) and 4-round convergence guidance on requestReview and startReview without persisting reminder", async () => {
+		const owner = ownerClients();
+		await owner.cluster.putRepo({
+			repo: create(RepoSchema, {
+				id: "proj-rev-instr",
+				url: "https://github.com/example/proj-rev-instr.git",
+			}),
+		});
+		const sess = await owner.sessions.startSession({
+			project: "proj-rev-instr",
+			model: "gemini-4-neon",
+		});
+		const base = "1".repeat(40);
+		const reqForHead = (n: number) =>
+			owner.reviews.requestReview({
+				sessionId: sess.id,
+				title: `Round ${n}`,
+				repo: "https://github.com/example/proj-rev-instr.git",
+				base,
+				head: String(n).repeat(40),
+			});
+
+		// Round 1: requestReview and startReview return T3 Code orchestrator instructions defaulting to Codex gpt-6.2-astra.
+		const r1 = await reqForHead(1);
+		expect(r1.reminder).toContain("orchestrator_capabilities");
+		expect(r1.reminder).toContain("delegate_task");
+		expect(r1.reminder).toContain('"codex"');
+		expect(r1.reminder).toContain("gpt-6.2-astra");
+		expect(r1.reminder).toContain(`git diff ${base} ${"1".repeat(40)}`);
+		expect(r1.reminder).toContain("Review round 1 of 4");
+		expect(r1.reminder).toContain("Every fix can introduce new bugs");
+
+		const s1 = await owner.reviews.startReview({
+			id: r1.id,
+			sessionId: sess.id,
+			model: "gpt-6.2-astra",
+		});
+		expect(s1.reminder).toContain("orchestrator_capabilities");
+		expect(s1.reminder).toContain("delegate_task");
+		expect(s1.reminder).toContain('"codex"');
+		expect(s1.reminder).toContain("gpt-6.2-astra");
+		expect(s1.reminder).toContain(`--reviewer 1`);
+		expect(s1.reminder).toContain("do not spawn nested sub-agents");
+		expect(s1.reminder).toContain("Review round 1 of 4");
+
+		// Idempotent startReview retry also includes the reminder.
+		const s1Again = await owner.reviews.startReview({
+			id: r1.id,
+			sessionId: sess.id,
+			model: "gpt-6.2-astra",
+		});
+		expect(s1Again.reminder).toBe(s1.reminder);
+
+		// Non-default model still names the default Codex gpt-6.2-astra and the registered model.
+		const s1Other = await owner.reviews.startReview({
+			id: r1.id,
+			sessionId: sess.id,
+			model: "claude-opus-4-6",
+		});
+		expect(s1Other.reminder).toContain("gpt-6.2-astra");
+		expect(s1Other.reminder).toContain("claude-opus-4-6");
+		expect(s1Other.reminder).toContain("--reviewer 2");
+
+		// Transient reminder is never persisted into getReview or listReviews.
+		const shown = await owner.reviews.getReview({ id: r1.id });
+		expect(shown.reminder).toBeUndefined();
+		const listed = await owner.reviews.listReviews({
+			scope: { case: "project", value: "proj-rev-instr" },
+		});
+		expect(listed.reviews[0].reminder).toBeUndefined();
+
+		// A cancelled review does not count toward the round number.
+		const cancelled = await reqForHead(2);
+		await owner.reviews.cancelReview({
+			id: cancelled.id,
+			sessionId: sess.id,
+			reason: "superseded",
+		});
+
+		const r2 = await reqForHead(3);
+		expect(r2.reminder).toContain("Review round 2 of 4");
+
+		// Round 3 (late round): explicitly instructs sub-agent to focus only on extremely important, non-deferrable issues.
+		const r3 = await reqForHead(4);
+		expect(r3.reminder).toContain("Review round 3 of 4 (late round");
+		expect(r3.reminder).toContain("extremely important");
+		expect(r3.reminder).toContain("cannot be deferred");
+		expect(r3.reminder).toContain("every fix can introduce new bugs");
+		const s3 = await owner.reviews.startReview({
+			id: r3.id,
+			sessionId: sess.id,
+			model: "gpt-6.2-astra",
+		});
+		expect(s3.reminder).toContain("Review round 3 of 4 (late round");
+
+		// Round 4 (final round): explicitly instructs stopping after this round.
+		const r4 = await reqForHead(5);
+		expect(r4.reminder).toContain("Review round 4 of 4 (final round");
+		expect(r4.reminder).toContain("extremely important, non-deferrable");
+		expect(r4.reminder).toContain("do not start further review rounds");
+		const s4 = await owner.reviews.startReview({
+			id: r4.id,
+			sessionId: sess.id,
+			model: "gpt-6.2-astra",
+		});
+		expect(s4.reminder).toContain("Review round 4 of 4 (final round");
+
+		// Whole-tree review (no base) still carries the standing 4-round policy and git show command.
+		const whole = await owner.reviews.requestReview({
+			sessionId: sess.id,
+			title: "Whole tree",
+			repo: "https://github.com/example/proj-rev-instr.git",
+			head: "9".repeat(40),
+		});
+		expect(whole.reminder).toContain(`git show ${"9".repeat(40)}`);
+		expect(whole.reminder).toContain("at most 4 rounds");
+	});
 });
 
 describe("workspace setup revisions", () => {
