@@ -33,12 +33,8 @@ import (
 // they connect to against the names they resolved through it.
 const MachinedGateway = "10.0.2.1"
 
-// machinedRootTag is the extent store device tag machined mounts a machine's
-// root cell on (MachineSpec.root).
-const machinedRootTag = "root"
-
 // machinedRootBlockDev is the guest block device path for F_DISK XFS cells
-// served by machined (cladefs 6abea749c+).
+// served by machined on both Linux and macOS (cladefs 89fd7dbe4+).
 const machinedRootBlockDev = "/dev/vext0"
 
 const memoryBackendConnectDeadline = 15 * time.Second
@@ -261,12 +257,12 @@ func machinedBootArgs(cfg Config, spec LaunchSpec) []string {
 // Because initramfs runs rdinit=/hotbed-guestd, HOTBED_ROOT tells PID 1 how
 // to mount and switch_root onto the workspace cell.
 func machinedBootArgsForOS(cfg Config, spec LaunchSpec, goos string, vcpus int) []string {
+	rootSpec := "xfs:" + machinedRootBlockDev + ":dax=always"
+	if cfg.DisableDAX {
+		rootSpec = "xfs:" + machinedRootBlockDev
+	}
 	var args []string
 	if goos == "linux" {
-		rootSpec := "xfs:" + machinedRootBlockDev + ":dax=always"
-		if cfg.DisableDAX {
-			rootSpec = "xfs:" + machinedRootBlockDev
-		}
 		args = []string{
 			"panic=1",
 			"psi=1",
@@ -281,7 +277,7 @@ func machinedBootArgsForOS(cfg Config, spec LaunchSpec, goos string, vcpus int) 
 			"panic=1",
 			"psi=1",
 			"rdinit=/hotbed-guestd",
-			"HOTBED_ROOT=cladefs:" + machinedRootTag,
+			"HOTBED_ROOT=" + rootSpec,
 		}
 	}
 	args = append(args, guestdBootParams(cfg, vcpus)...)

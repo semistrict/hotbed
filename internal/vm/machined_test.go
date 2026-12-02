@@ -299,7 +299,7 @@ func TestMachinedBootLinuxVsDarwinSpec(t *testing.T) {
 		}
 	})
 
-	t.Run("darwin enables nested virt and keeps cladefs:root", func(t *testing.T) {
+	t.Run("darwin enables nested virt and mounts xfs without dax when DisableDAX is set", func(t *testing.T) {
 		fc := newFakeMachinedClient()
 		inImagesKernel := filepath.Join(images, "Image")
 		if err := os.WriteFile(inImagesKernel, []byte("arm64-image"), 0o644); err != nil {
@@ -336,8 +336,8 @@ func TestMachinedBootLinuxVsDarwinSpec(t *testing.T) {
 			t.Errorf("darwin kernel = %q, want Image", spec.GetBoot().GetKernel())
 		}
 		cmd := spec.GetBoot().GetCommandLine()
-		if !strings.Contains(cmd, "HOTBED_ROOT=cladefs:root") {
-			t.Errorf("darwin cmdline = %q, want HOTBED_ROOT=cladefs:root", cmd)
+		if !strings.Contains(cmd, "HOTBED_ROOT=xfs:/dev/vext0") || strings.Contains(cmd, "HOTBED_ROOT=xfs:/dev/vext0:dax=always") {
+			t.Errorf("darwin cmdline = %q, want HOTBED_ROOT=xfs:/dev/vext0 (without dax=always)", cmd)
 		}
 	})
 }
