@@ -20,6 +20,7 @@ import (
 	"unsafe"
 
 	"github.com/semistrict/hotbed/internal/bench"
+	"github.com/semistrict/hotbed/internal/guestd"
 )
 
 type pid1Mount struct {
@@ -664,11 +665,15 @@ func runPID1Supervisor(log *slog.Logger, nofile uint64) bool {
 			continue
 		}
 		if pid == childPID || err == syscall.ECHILD {
-			// Sync filesystems and cleanly restart/halt the Firecracker VM
-			// instead of returning from PID 1 (which would kernel panic).
-			syscall.Sync()
+			// Quiesce the root filesystem cleanly (writing XFS's clean unmount
+			// record) and restart/halt the VM instead of returning from PID 1.
+			thaw := guestd.QuiesceRootFS()
 			if os.Getpid() == 1 {
-				_ = syscall.Reboot(syscall.LINUX_REBOOT_CMD_RESTART)
+				if err := syscall.Reboot(syscall.LINUX_REBOOT_CMD_RESTART); err != nil && thaw != nil {
+					thaw()
+				}
+			} else if thaw != nil {
+				thaw()
 			}
 			return true
 		}

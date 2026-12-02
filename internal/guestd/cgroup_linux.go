@@ -319,17 +319,86 @@ func setCmdOOMScoreAdj(pid, score int) {
 	_ = os.WriteFile(filepath.Join("/proc", strconv.Itoa(pid), "oom_score_adj"), []byte(strconv.Itoa(score)), 0o644)
 }
 
+const (
+	ioctlFIFREEZE = 0xC0045877 // _IOWR('X', 119, int)
+	ioctlFITHAW   = 0xC0045878 // _IOWR('X', 120, int)
+)
+
+type quiesceOps struct {
+	sync      func()
+	remountRO func() error
+	openRoot  func() (int, error)
+	freeze    func(fd int) error
+	thaw      func(fd int) error
+	closeFD   func(fd int) error
+}
+
+var defaultQuiesceOps = quiesceOps{
+	sync: syscall.Sync,
+	remountRO: func() error {
+		return syscall.Mount("", "/", "", syscall.MS_REMOUNT|syscall.MS_RDONLY, "")
+	},
+	openRoot: func() (int, error) {
+		return syscall.Open("/", syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
+	},
+	freeze: func(fd int) error {
+		if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), ioctlFIFREEZE, 0); errno != 0 {
+			return errno
+		}
+		return nil
+	},
+	thaw: func(fd int) error {
+		if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), ioctlFITHAW, 0); errno != 0 {
+			return errno
+		}
+		return nil
+	},
+	closeFD: syscall.Close,
+}
+
+// QuiesceRootFS flushes and cleanly marks the root filesystem unmounted before
+// VM poweroff so XFS writes its XFS_LOG_UNMOUNT record and subsequent boots or
+// forked bases mount immediately without journal recovery. It tries
+// MS_REMOUNT|MS_RDONLY first and falls back to FIFREEZE if open file
+// descriptors keep / busy. When frozen, the returned thaw callback unfreezes
+// and closes the root fd if Reboot fails.
+func QuiesceRootFS() (thaw func()) {
+	return quiesceRootFSWithOps(defaultQuiesceOps)
+}
+
+func quiesceRootFSWithOps(ops quiesceOps) (thaw func()) {
+	ops.sync()
+	if err := ops.remountRO(); err == nil {
+		return nil
+	}
+	fd, err := ops.openRoot()
+	if err != nil {
+		return nil
+	}
+	if err := ops.freeze(fd); err != nil {
+		_ = ops.closeFD(fd)
+		return nil
+	}
+	return func() {
+		_ = ops.thaw(fd)
+		_ = ops.closeFD(fd)
+	}
+}
+
 func syncFilesystems() {
 	syscall.Sync()
 }
 
 func powerOffGuest() error {
-	syscall.Sync()
+	thaw := QuiesceRootFS()
 	// Firecracker x86_64 exits cleanly with status 0 on keyboard-controller
 	// reset (reboot=k -> LINUX_REBOOT_CMD_RESTART), whereas POWER_OFF halts
 	// the vCPU without exiting the VMM.
 	if err := syscall.Reboot(syscall.LINUX_REBOOT_CMD_RESTART); err != nil {
 		if err2 := syscall.Reboot(syscall.LINUX_REBOOT_CMD_POWER_OFF); err2 != nil {
+			if thaw != nil {
+				thaw()
+			}
 			return fmt.Errorf("reboot(RESTART/POWER_OFF): %w / %v", err, err2)
 		}
 	}
