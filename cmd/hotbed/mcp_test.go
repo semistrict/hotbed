@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -102,8 +103,9 @@ var storeQuestionArgs = map[string]any{"questions": []any{map[string]any{
 }}}
 
 // The MCP server is a session: it starts one bound where it runs, which
-// its tools act as and hotbed commands run there use too; it ends the
-// session when it exits, and the next server started there resumes it.
+// its tools act as and hotbed commands run there use too; when it exits, the
+// session stays live under the normal idle TTL so a restarted server reattaches
+// seamlessly (and still resumes if the session was explicitly ended or expired).
 func TestMCPServerIsASession(t *testing.T) {
 	t.Parallel()
 	c := newControllerOnly(t)
@@ -168,30 +170,117 @@ func TestMCPServerIsASession(t *testing.T) {
 		t.Errorf("hotbed question ls in the server's thread = %v, want its question", listed.Questions)
 	}
 
+	// Exiting the MCP server (e.g. client restart / stdin EOF) must NOT end
+	// the session: it remains live under the normal idle TTL.
 	if code := m.stop(); code != exitOK {
 		t.Fatalf("hotbed mcp exited %d: %s", code, m.stderr)
+	}
+	stillLive := &pb.GetSessionResponse{}
+	if err := c.getSession(session, stillLive); err != nil {
+		t.Fatal(err)
+	}
+	if stillLive.Session.EndedAt != nil {
+		t.Fatalf("session %s ended after its MCP server exited (reason=%q), want it to stay live under the normal TTL", session, stillLive.Session.EndReason)
+	}
+
+	// A restarted MCP server seamlessly reattaches to the still-live session.
+	m = c.mcp()
+	shown := &pb.ListQuestionsResponse{}
+	m.call(shown, "question_ls", map[string]any{"state": []string{"all"}})
+	if len(shown.Questions) != 1 {
+		t.Errorf("question_ls = %v", shown.Questions)
+	}
+	reattached := &pb.GetSessionResponse{}
+	if err := c.getSession(session, reattached); err != nil {
+		t.Fatal(err)
+	}
+	if reattached.Session.EndedAt != nil {
+		t.Errorf("session %s ended after MCP reattach", session)
+	}
+	if code := m.stop(); code != exitOK {
+		t.Fatalf("hotbed mcp exited %d: %s", code, m.stderr)
+	}
+
+	// After the standard idle TTL passes with no MCP server running, the
+	// controller abandons the session, and a subsequent MCP server started
+	// in the same thread resumes it cleanly.
+	c.clock.advance(61 * time.Minute)
+	if err := c.server.ReapIdle(t.Context()); err != nil {
+		t.Fatal(err)
 	}
 	ended := &pb.GetSessionResponse{}
 	if err := c.getSession(session, ended); err != nil {
 		t.Fatal(err)
 	}
 	if ended.Session.EndedAt == nil {
-		t.Fatalf("session %s is live after its server exited", session)
+		t.Fatalf("session %s still live after idle TTL expired", session)
 	}
 
 	m = c.mcp()
 	defer m.stop()
-	shown := &pb.ListQuestionsResponse{}
-	m.call(shown, "question_ls", map[string]any{"state": []string{"all"}})
-	if len(shown.Questions) != 1 {
-		t.Errorf("question_ls = %v", shown.Questions)
-	}
 	resumed := &pb.GetSessionResponse{}
 	if err := c.getSession(session, resumed); err != nil {
 		t.Fatal(err)
 	}
 	if resumed.Session.EndedAt != nil {
 		t.Errorf("session %s did not resume with the next server started in its thread", session)
+	}
+}
+
+// Stopping hotbed mcp (e.g. when T3 Code restarts) must leave the session's
+// workspaces and running commands alive, and a restarted MCP server must
+// reattach to the still-live session and see the ongoing work.
+func TestMCPExitKeepsWorkspaceAndCommandAlive(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t)
+	c.addRepo(upstream(t))
+	c.setenv("T3CODE_THREAD_ID", "thread-mcp-restart")
+	m := c.mcp()
+
+	var current sessionBinding
+	c.ok(&current, "session", "current")
+	session := current.ID
+	if session == "" {
+		t.Fatal("expected MCP server to bind a session")
+	}
+
+	ws := c.workspace(session, nil)
+	cmd := &pb.Command{}
+	c.ok(cmd, "run", "-s", session, "-r", "app", "--detach", "-d", "long build", "--mem", "1G", "--", "sleep", "300")
+	c.eventually("command running", func() bool {
+		got, ok := c.engine().Command(cmd.Id)
+		return ok && got.State == pb.CommandState_COMMAND_STATE_RUNNING
+	})
+
+	// Simulate T3 Code restarting and closing hotbed mcp's stdin.
+	if code := m.stop(); code != exitOK {
+		t.Fatalf("hotbed mcp exited %d: %s", code, m.stderr)
+	}
+
+	gotSess := &pb.GetSessionResponse{}
+	if err := c.getSession(session, gotSess); err != nil {
+		t.Fatal(err)
+	}
+	if gotSess.Session.EndedAt != nil {
+		t.Fatalf("session %s ended on MCP exit: %q", session, gotSess.Session.EndReason)
+	}
+	if !slices.Contains(gotSess.Session.WorkspaceIds, ws.Id) {
+		t.Fatalf("workspace %s was released on MCP exit: live workspaces = %v", ws.Id, gotSess.Session.WorkspaceIds)
+	}
+	if liveCmd, ok := c.engine().Command(cmd.Id); !ok || liveCmd.State != pb.CommandState_COMMAND_STATE_RUNNING {
+		t.Fatalf("command %s after MCP exit = %+v (ok=%v), want RUNNING", cmd.Id, liveCmd, ok)
+	}
+
+	// Reconnect a fresh hotbed mcp instance and verify it reattaches to the
+	// same live session and sees the still-running command.
+	m = c.mcp()
+	defer m.stop()
+	ps := &pb.ListCommandsResponse{}
+	m.call(ps, "ps", nil)
+	if !slices.ContainsFunc(ps.Commands, func(x *pb.Command) bool {
+		return x.Id == cmd.Id && x.State == pb.CommandState_COMMAND_STATE_RUNNING
+	}) {
+		t.Fatalf("reattached MCP ps missing running command %s: %+v", cmd.Id, ps.Commands)
 	}
 }
 

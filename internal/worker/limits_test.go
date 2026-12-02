@@ -540,3 +540,59 @@ func TestHeartbeatCountsTheWorkInFlight(t *testing.T) {
 		t.Fatalf("activity with a dev server and a capture = %v, want both counted", a)
 	}
 }
+
+// Active base capture, pending capture, promotion check, or workspace snapshot
+// keeps the owning session in Heartbeat().ActiveSessions so the controller does
+// not reap the session while a save is in progress.
+func TestHeartbeatKeepsSessionAliveDuringWorkspaceSave(t *testing.T) {
+	now := time.Unix(1795300000, 0)
+	e := limited(t, &now)
+	e.mu.Lock()
+	w := e.workspaces["w"]
+	w.ws().SessionId = "save-otter"
+	e.active = map[string]bool{}
+	e.mu.Unlock()
+
+	if hb := e.Heartbeat("cl"); slices.Contains(hb.ActiveSessions, "save-otter") {
+		t.Fatalf("idle workspace unexpectedly in ActiveSessions: %v", hb.ActiveSessions)
+	}
+
+	for _, tc := range []struct {
+		name string
+		set  func(w *workspace, on bool)
+	}{
+		{"capturing", func(w *workspace, on bool) { w.capturing = on }},
+		{"capturePending", func(w *workspace, on bool) { w.capturePending = on }},
+		{"snapshotting", func(w *workspace, on bool) { w.snapshotting = on }},
+		{"promoteChecking", func(w *workspace, on bool) { w.promoteChecking = on }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e.mu.Lock()
+			tc.set(w, true)
+			e.mu.Unlock()
+
+			hb := e.Heartbeat("cl")
+			if !slices.Contains(hb.ActiveSessions, "save-otter") {
+				t.Fatalf("%s=true: ActiveSessions = %v, want save-otter", tc.name, hb.ActiveSessions)
+			}
+			e.delivered(hb)
+
+			// Still reported on subsequent heartbeats while the flag remains set.
+			hb2 := e.Heartbeat("cl")
+			if !slices.Contains(hb2.ActiveSessions, "save-otter") {
+				t.Fatalf("%s=true second heartbeat: ActiveSessions = %v, want save-otter", tc.name, hb2.ActiveSessions)
+			}
+			e.delivered(hb2)
+
+			// Cleared once the save finishes.
+			e.mu.Lock()
+			tc.set(w, false)
+			e.mu.Unlock()
+
+			hb3 := e.Heartbeat("cl")
+			if slices.Contains(hb3.ActiveSessions, "save-otter") {
+				t.Fatalf("%s=false: ActiveSessions = %v, want save-otter absent", tc.name, hb3.ActiveSessions)
+			}
+		})
+	}
+}

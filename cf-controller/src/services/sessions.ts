@@ -22,6 +22,7 @@ import { listedProject, sessionProject } from "../project-scope.ts";
 import {
 	MAX_WAIT_MS,
 	STREAM_KEEPALIVE_MS,
+	effectiveSessionIdleMs,
 	validateT3CodeThread,
 	validateT3CodeThreadId,
 	type ControllerContext,
@@ -288,12 +289,19 @@ export function createSessionService(ctrl: ControllerContext): ServiceImpl<typeo
 				return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 			});
 
+			const effectiveIdle = effectiveSessionIdleMs({
+				baseIdleMs: ctrl.sessionIdleMs(),
+				lastActiveAtMs: Number(sess.lastActiveAt),
+				workspaces: wsList,
+				commands: cmdList,
+			});
+
 			return create(GetSessionResponseSchema, {
 				session: sess,
 				workspaces: wsList,
 				commands: cmdList,
 				now: BigInt(ctrl.now()),
-				idleTimeoutSeconds: BigInt(Math.round(ctrl.sessionIdleMs() / 1000)),
+				idleTimeoutSeconds: BigInt(Math.round(effectiveIdle / 1000)),
 				nodeHosts,
 			});
 		},

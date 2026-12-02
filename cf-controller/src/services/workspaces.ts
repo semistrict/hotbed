@@ -1674,6 +1674,7 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 				workspaceId: req.workspaceId,
 				fencingToken: ctrl.store.cladefs.nextFencingToken(),
 			});
+			const endSave = ctrl.beginWorkspaceSave(row.id);
 			try {
 				return await ctrl.tunnel.callUnary(
 					row.node,
@@ -1686,6 +1687,9 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 				);
 			} catch (err) {
 				throw fromWorkerError(host, err);
+			} finally {
+				endSave();
+				ctrl.store.sessions.touch(row.session, ctrl.now());
 			}
 		},
 
@@ -1709,6 +1713,7 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 				fencingToken: ctrl.store.cladefs.nextFencingToken(),
 			});
 			let snap;
+			const endSave = ctrl.beginWorkspaceSave(row.id);
 			try {
 				snap = await ctrl.tunnel.callUnary(
 					row.node,
@@ -1721,6 +1726,9 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 				);
 			} catch (err) {
 				throw fromWorkerError(host, err);
+			} finally {
+				endSave();
+				ctrl.store.sessions.touch(row.session, ctrl.now());
 			}
 			if (!snap.id) snap.id = snapshotId;
 			if (!snap.nodeId) snap.nodeId = row.node;
@@ -1836,6 +1844,7 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 				fencingToken: ctrl.store.cladefs.nextFencingToken(),
 			});
 			let base;
+			const endSave = ctrl.beginWorkspaceSave(row.id);
 			try {
 				base = await ctrl.tunnel.callUnary(
 					row.node,
@@ -1848,6 +1857,9 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 				);
 			} catch (err) {
 				throw fromWorkerError(host, err);
+			} finally {
+				endSave();
+				ctrl.store.sessions.touch(row.session, ctrl.now());
 			}
 			if (base.cell && base.cell.fencingToken === 0n) {
 				base.cell.fencingToken = fwd.fencingToken;

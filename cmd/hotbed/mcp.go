@@ -33,9 +33,10 @@ import (
 // Extension (SEP-2640, io.modelcontextprotocol/skills) and MCP Resources.
 // The server is a session: the agent that starts it works in the session its
 // environment names (HOTBED_SESSION, or the one bound to its T3 thread or git
-// worktree), resumed if it ended, or in a new one bound there; the session
-// lives while the server runs and ends when it exits, and the next server
-// started there takes it up again.
+// worktree), reattached if live or resumed if it ended, or in a new one bound
+// there. The server keeps the session alive while it runs, and leaves it alive
+// under the standard session idle TTL when the server exits so client restarts
+// reattach without disrupting running workspaces or commands.
 
 type mcpCmd struct {
 	controllerClient
@@ -71,15 +72,16 @@ type mcpServer struct {
 	// kept counts the sessions started: a keep-alive goes on only while
 	// its session is the latest, so a session resumed is kept by one.
 	kept   int
-	closed bool // the server has ended its session, and takes no other
+	closed bool // the server is exiting, and takes no new session
 }
 
 func newMCPServer(c controllerClient, d deps, project string) *mcpServer {
 	return &mcpServer{controllerClient: c, d: d, project: project}
 }
 
-// serve serves t until its client goes away or ctx ends, as a session it
-// starts first and ends last.
+// serve serves t until its client goes away or ctx ends, keeping its session
+// alive while serving and leaving it live under the controller's idle TTL on
+// exit so a restarted client can reattach seamlessly.
 func (s *mcpServer) serve(ctx context.Context, t mcp.Transport) error {
 	schema, err := apiSchema()
 	if err != nil {
@@ -107,7 +109,7 @@ func (s *mcpServer) serve(ctx context.Context, t mcp.Transport) error {
 	if b := formatBriefing(started, mcpBriefing); b != "" {
 		instructions += "\n\n" + b
 	}
-	defer s.end()
+	defer s.close()
 
 	caps := &mcp.ServerCapabilities{
 		Tools:     &mcp.ToolCapabilities{},
@@ -600,7 +602,7 @@ func (s *mcpServer) ensure(ctx context.Context) (string, error) {
 		return s.session, nil
 	}
 	if s.closed {
-		return "", api.Errorf(api.CodeConflict, "hotbed mcp is exiting: its session has ended")
+		return "", api.Errorf(api.CodeConflict, "hotbed mcp is exiting")
 	}
 	cl, err := s.clients(s.d.http)
 	if err != nil {
@@ -694,23 +696,11 @@ func (s *mcpServer) forget(id string) {
 	}
 }
 
-// end ends the server's session, keeping its binding: the next server
-// started here resumes it.
-func (s *mcpServer) end() {
+// close detaches the server from its session on exit without ending it on the
+// controller: the session stays live under the standard idle TTL so a
+// restarted MCP client reattaches to it and its running workspaces/commands.
+func (s *mcpServer) close() {
 	s.mu.Lock()
-	id := s.session
 	s.session, s.closed = "", true
 	s.mu.Unlock()
-	if id == "" {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	cl, err := s.clients(s.d.http)
-	if err == nil {
-		_, err = cl.sessions.EndSession(ctx, &pb.EndSessionRequest{Id: id})
-	}
-	if err != nil && api.CodeOf(err) != api.CodeNotFound {
-		fmt.Fprintf(s.d.stderr, "hotbed mcp: could not end session %s: %v\n", id, strings.TrimSpace(toAPIError(err).Error()))
-	}
 }

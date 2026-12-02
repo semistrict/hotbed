@@ -82,6 +82,9 @@ func (e *Engine) Heartbeat(clusterID string) *pb.HeartbeatRequest {
 	for _, w := range e.workspaces {
 		ws := w.ws()
 		h.Workspaces = append(h.Workspaces, &pb.WorkspaceUsage{Id: ws.Id, ExclusiveBytes: ws.ExclusiveBytes, SharedBytes: ws.SharedBytes})
+		if (w.capturing || w.capturePending || w.snapshotting || w.promoteChecking) && ws.SessionId != "" {
+			e.active[ws.SessionId] = true
+		}
 	}
 	for s := range e.active {
 		h.ActiveSessions = append(h.ActiveSessions, s)

@@ -136,7 +136,10 @@ when you complete it or in a reply (see the `hotbed-board` skill).
 
 A session nothing touches for **an hour** is abandoned: its commands stop and its workspaces are
 deleted. Every hotbed call that names the session counts, and so does an attached `hotbed run` or
-`hotbed logs -f` for as long as it waits on its command.
+`hotbed logs -f` for as long as it waits on its command. Active workspace captures/snapshots keep
+the session alive while saving, and a workspace with an ongoing capture command (`--capture-base` or
+auto-capture) extends the session's idle grace window to let it run for at least 2x what it has
+already run (at least 2x the normal idle TTL).
 
 So never write a keep-alive loop. `hotbed poll` counts too: an agent polling for its work keeps its
 session. A detached command nothing polls or waits on is what the hour is for: an agent that went
@@ -147,9 +150,11 @@ away leaves no dev server behind.
 `hotbed mcp` serves hotbed's commands as MCP tools over stdin and stdout (`question add` is the tool
 `question_add`, its flags and arguments the tool's parameters), for an agent to start as a local
 MCP server, e.g. `claude mcp add hotbed -- hotbed mcp`. The server is a session: it takes the one
-`HOTBED_SESSION` or this T3 thread or git worktree names (resumed if it ended), or starts one bound
-here, so `hotbed` commands run here use it too. It keeps the session alive while it runs, ends it
-when it exits, and the next server started here resumes it. Its tools never take a session.
+`HOTBED_SESSION` or this T3 thread or git worktree names (reattached if live, resumed if it expired
+or ended while still bound), or starts one bound here, so `hotbed` commands run here use it too. It
+keeps the session alive while it runs and leaves it live under the standard session idle TTL when
+the server exits, so restarting the MCP client seamlessly reattaches to the still-live session and
+its running workspaces/commands. Its tools never take a session.
 
 It also advertises the **MCP Skills Extension (`io.modelcontextprotocol/skills`, SEP-2640)** with
 `directoryRead: true`, implementing `skills/list`, `skills/get`, `resources/directory/read`, and

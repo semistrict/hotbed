@@ -12,6 +12,7 @@ import {
 	ListWorkspacesResponseSchema,
 	RunOutcome,
 	StampSchema,
+	WorkspaceState,
 	type Base,
 	type CladefsStore,
 	type Command,
@@ -165,6 +166,12 @@ export class ControllerContext {
 	 * do not all upload duplicate R2 bases at once.
 	 */
 	readonly capturingBase = new Map<string, { wsId: string; since: number }>();
+	/**
+	 * Ref-counted workspaces currently executing an explicit save/capture RPC
+	 * (CaptureWorkspaceBase, SnapshotWorkspace, PrepareSnapshot). While > 0,
+	 * reapIdle will not abandon the owning session.
+	 */
+	private readonly activeWorkspaceSaves = new Map<string, number>();
 	readonly startingRuns = new Map<
 		string,
 		{ schedule: string; scheduled: boolean; stopWhy: string; abort: AbortController }
@@ -270,6 +277,22 @@ export class ControllerContext {
 		if (this.cladefsTenantId === null) {
 			this.capturingBase.delete(`${project}\0${arch}\0\0${runtime}`);
 		}
+	}
+
+	beginWorkspaceSave(wsId: string): () => void {
+		this.activeWorkspaceSaves.set(wsId, (this.activeWorkspaceSaves.get(wsId) ?? 0) + 1);
+		let done = false;
+		return () => {
+			if (done) return;
+			done = true;
+			const next = (this.activeWorkspaceSaves.get(wsId) ?? 1) - 1;
+			if (next <= 0) this.activeWorkspaceSaves.delete(wsId);
+			else this.activeWorkspaceSaves.set(wsId, next);
+		};
+	}
+
+	hasActiveWorkspaceSave(wsId: string): boolean {
+		return (this.activeWorkspaceSaves.get(wsId) ?? 0) > 0;
 	}
 
 	/** Async mutex for placement operations. */
@@ -776,12 +799,7 @@ export class ControllerContext {
 			const node = this.withOnline(r.node);
 			if (!node.online && recent) offline.add(node.id);
 		}
-		const idleSec = Math.round(idleMs / 1000);
-		const hrs = Math.floor(idleSec / 3600);
-		const mins = Math.floor((idleSec % 3600) / 60);
-		const secs = idleSec % 60;
-		const idleLabel =
-			hrs > 0 ? `${hrs}h${mins}m${secs}s` : mins > 0 ? `${mins}m${secs}s` : `${secs}s`;
+		const allViews = this.store.nodeState.allViews();
 		for (const id of ids) {
 			await this.withSessionLock(id, async () => {
 				const sess = this.store.sessions.tryGet(id);
@@ -789,12 +807,50 @@ export class ControllerContext {
 				if (sess.workspaces.some((w) => w.releasedAt === undefined && offline.has(w.nodeId))) {
 					return;
 				}
-				const reason = `abandoned: nothing called it for ${idleLabel}`;
+				if (
+					sess.workspaces.some(
+						(w) => w.releasedAt === undefined && this.hasActiveWorkspaceSave(w.id),
+					)
+				) {
+					return;
+				}
+				const releasedWS = new Set(
+					sess.workspaces.filter((w) => w.releasedAt !== undefined).map((w) => w.id),
+				);
+				const liveWS: Workspace[] = [];
+				const liveCmds: Command[] = [];
+				for (const v of allViews.values()) {
+					for (const ws of v.workspaces) {
+						if (
+							ws.sessionId === id &&
+							ws.state !== WorkspaceState.RELEASED &&
+							!releasedWS.has(ws.id)
+						) {
+							liveWS.push(ws);
+						}
+					}
+					for (const c of v.commands) {
+						if (c.sessionId === id && c.kind !== "freshen") {
+							liveCmds.push(c);
+						}
+					}
+				}
+				const effectiveIdle = effectiveSessionIdleMs({
+					baseIdleMs: idleMs,
+					lastActiveAtMs: Number(sess.lastActiveAt),
+					workspaces: liveWS,
+					commands: liveCmds,
+				});
+				const effectiveCutoff = nowMs - effectiveIdle;
+				if (Number(sess.lastActiveAt) > effectiveCutoff) {
+					return;
+				}
+				const reason = `abandoned: nothing called it for ${formatIdleDuration(effectiveIdle)}`;
 				const { ended, workspaces } = this.store.sessions.endIfIdleAndWorkspaces(
 					id,
 					reason,
 					this.now(),
-					cutoff,
+					effectiveCutoff,
 				);
 				if (!ended) return;
 				await this.finishEndSession(id, reason, workspaces);
@@ -815,6 +871,64 @@ export class ControllerContext {
 		this.store.meta.set("last_prune_at", String(nowMs));
 		this.store.prune(nowMs);
 	}
+}
+
+/**
+ * Computes the effective idle timeout for a live session.
+ *
+ * Normally this is `baseIdleMs` (default 1h). If the session holds an
+ * unreleased workspace that is capturing/saving its disk (`captureBase: true`,
+ * from `--capture-base` or auto-capture) with an ongoing non-paused,
+ * non-server, non-bench command, the grace window is extended to
+ * `max(2 * baseIdleMs, baseIdleMs + ranBeforeIdleMs)` where `ranBeforeIdleMs`
+ * is how long the command had already run when the session was last touched.
+ * That gives the job at least 2x what it has already run in total (e.g., a
+ * build that ran 1h before going idle gets at least 2h more runway; one
+ * detached immediately gets 2h).
+ */
+export function effectiveSessionIdleMs(opts: {
+	baseIdleMs: number;
+	lastActiveAtMs: number;
+	workspaces: readonly Workspace[];
+	commands: readonly Command[];
+}): number {
+	const { baseIdleMs, lastActiveAtMs, workspaces, commands } = opts;
+	const capturingWS = new Set<string>();
+	for (const ws of workspaces) {
+		if (ws.state !== WorkspaceState.RELEASED && ws.captureBase) {
+			capturingWS.add(ws.id);
+		}
+	}
+	if (capturingWS.size === 0) return baseIdleMs;
+
+	let effective = baseIdleMs;
+	for (const cmd of commands) {
+		if (!capturingWS.has(cmd.workspaceId)) continue;
+		if (cmd.kind === "server" || cmd.bench) continue;
+		if (
+			cmd.state !== CommandState.RUNNING &&
+			cmd.state !== CommandState.QUEUED &&
+			cmd.state !== CommandState.PARKED
+		) {
+			continue;
+		}
+		const startedAt =
+			cmd.startedAt !== undefined && cmd.startedAt > 0n
+				? Number(cmd.startedAt)
+				: Number(cmd.queuedAt);
+		const ranBeforeIdleMs = startedAt > 0 ? Math.max(0, lastActiveAtMs - startedAt) : 0;
+		const extended = Math.max(2 * baseIdleMs, baseIdleMs + ranBeforeIdleMs);
+		if (extended > effective) effective = extended;
+	}
+	return effective;
+}
+
+function formatIdleDuration(ms: number): string {
+	const idleSec = Math.round(ms / 1000);
+	const hrs = Math.floor(idleSec / 3600);
+	const mins = Math.floor((idleSec % 3600) / 60);
+	const secs = idleSec % 60;
+	return hrs > 0 ? `${hrs}h${mins}m${secs}s` : mins > 0 ? `${mins}m${secs}s` : `${secs}s`;
 }
 
 export function inProject(
