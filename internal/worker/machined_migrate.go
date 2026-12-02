@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -236,8 +237,8 @@ func renderMachinedUnitFromLegacy(cfg legacyCladefsdConfig, sock, images, helper
 	b.WriteString("User=cladefsd\n")
 	b.WriteString("Group=cladefsd\n")
 	b.WriteString("SupplementaryGroups=kvm\n")
-	b.WriteString("AmbientCapabilities=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE CAP_NET_ADMIN CAP_NET_RAW\n")
-	b.WriteString("CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE CAP_NET_ADMIN CAP_NET_RAW\n")
+	b.WriteString("AmbientCapabilities=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN\n")
+	b.WriteString("CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN\n")
 	b.WriteString("RuntimeDirectory=machined\n")
 	b.WriteString("RuntimeDirectoryMode=0750\n")
 	b.WriteString("EnvironmentFile=/etc/cladefs/cladefsd.env\n")
@@ -278,4 +279,26 @@ func renderMachinedUnitFromLegacy(cfg legacyCladefsdConfig, sock, images, helper
 	b.WriteString("[Install]\n")
 	b.WriteString("WantedBy=multi-user.target\n")
 	return b.String()
+}
+
+// patchMachinedUnitCapabilities ensures an existing machined.service unit
+// grants CAP_SYS_ADMIN (required by machined's isolated per-VM CLONE_NEWNET
+// network namespaces and Firecracker pre_exec setns/unshare). Returns the
+// updated unit text and whether any change was made.
+func patchMachinedUnitCapabilities(unit string) (string, bool) {
+	lines := strings.Split(unit, "\n")
+	changed := false
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "AmbientCapabilities=") || strings.HasPrefix(trimmed, "CapabilityBoundingSet=") {
+			if !slices.Contains(strings.Fields(strings.SplitN(trimmed, "=", 2)[1]), "CAP_SYS_ADMIN") {
+				lines[i] = trimmed + " CAP_SYS_ADMIN"
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return unit, false
+	}
+	return strings.Join(lines, "\n"), true
 }

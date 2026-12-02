@@ -63,7 +63,7 @@ func TestSystemdMachinedUnit(t *testing.T) {
 		"Slice=cladefs.slice",
 		"User=cladefsd",
 		"SupplementaryGroups=kvm",
-		"CAP_NET_ADMIN CAP_NET_RAW",
+		"CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN",
 		"RuntimeDirectory=machined",
 		"ExecStartPre=-/bin/rm -f /run/machined/machined.sock",
 		"ExecStart=/usr/local/bin/machined --socket /run/machined/machined.sock --images /var/lib/machined/images --state /run/machined/state --helper /usr/local/bin/firecracker --cladefs-config /etc/cladefs/cladefs.toml --cgroup-base /sys/fs/cgroup/machined-vms",
