@@ -614,12 +614,16 @@ func (b *VMBackend) runGuestCommand(ctx context.Context, vmID, cmdID, dir string
 }
 
 // baseKey identifies the OS-level VM rootfs base cell. hotbed-guestd is
-// attached at VM boot time via a separate read-only virtio-blk tools disk, so
-// guestd upgrades never invalidate OS or project VM bases.
+// attached at VM boot time via an initramfs, so guestd upgrades never
+// invalidate OS or project VM bases. On Linux, machined boots XFS-DAX disk
+// cells (F_DISK), which are tagged separately from legacy Fxfs base cells.
 func (b *VMBackend) baseKey(spec baseimage.Spec) string {
 	cfg := b.configSnapshot()
 	h := sha256.New()
 	fmt.Fprintf(h, "disk=%d\ndns=%s\n", cfg.DiskBytes, strings.Join(cfg.DNSServers, ","))
+	if goruntime.GOOS == "linux" {
+		h.Write([]byte("fs=xfs\n"))
+	}
 	return spec.Key() + "-" + hex.EncodeToString(h.Sum(nil))[:8]
 }
 

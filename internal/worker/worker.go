@@ -365,6 +365,13 @@ func Run(ctx context.Context, dir string, cfg statedir.WorkerConfig, hc *http.Cl
 	if err := vm.CheckGuestAddressSpace(); err != nil {
 		return fmt.Errorf("the VM runtime cannot run on this host: %w", err)
 	}
+	if updatedRemote, err := ensureLinuxMachined(ctx, cluster, dir, self.Hostname, artifacts, cachedRemote, *effCfg.VM); err != nil {
+		return fmt.Errorf("prepare Linux machined service: %w", err)
+	} else if updatedRemote != cachedRemote {
+		cachedRemote = updatedRemote
+		effCfg = ApplyCachedArtifacts(artifacts, runtime.GOARCH, MergeWorkerConfig(cfg, cachedRemote), cachedRemote)
+		follow.ConfigSync = NewConfigSyncer(dir, cfg, cachedRemote, effCfg, artifacts)
+	}
 	vmb, err := OpenVMBackend(ctx, dir, *effCfg.VM, workSlice, "")
 	if err != nil {
 		return fmt.Errorf("start machined VM backend: %w", err)
