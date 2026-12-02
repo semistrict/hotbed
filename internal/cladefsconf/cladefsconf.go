@@ -184,7 +184,9 @@ func (f Files) Read() (Secrets, error) {
 // Write replaces the files with s, each atomically: a reader sees the old
 // file or the new one. A file there keeps its mode and owner; a new one is
 // its owner's alone. The environment file ends in a newline, as systemd
-// wants one.
+// wants one. If a sibling cladefs.toml exists beside f.Env (Linux hosts running
+// `cladefsd --config /etc/cladefs/cladefs.toml`), its `[bucket].url` is updated
+// atomically to match `CLADEFSD_BUCKET` in s.Env.
 func (f Files) Write(s Secrets) error {
 	if strings.TrimSpace(s.Env) == "" || len(s.MasterKey) == 0 {
 		return errors.New("empty cladefs secrets")
@@ -196,7 +198,64 @@ func (f Files) Write(s Secrets) error {
 	if err := writeLike(f.Env, []byte(env)); err != nil {
 		return err
 	}
-	return writeLike(f.MasterKey, s.MasterKey)
+	if err := writeLike(f.MasterKey, s.MasterKey); err != nil {
+		return err
+	}
+	if parsed, err := ParseEnv(env); err == nil {
+		if bucket := parsed.Get("CLADEFSD_BUCKET"); bucket != "" {
+			if err := syncSiblingTOML(filepath.Join(filepath.Dir(f.Env), "cladefs.toml"), bucket); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// syncSiblingTOML updates the `url = ...` key inside the `[bucket]` table of
+// path if path already exists on disk.
+func syncSiblingTOML(path, bucketURL string) error {
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	updated := replaceBucketURLInTOML(string(raw), bucketURL)
+	if updated == string(raw) {
+		return nil
+	}
+	return writeLike(path, []byte(updated))
+}
+
+func replaceBucketURLInTOML(text, bucketURL string) string {
+	lines := strings.Split(text, "\n")
+	inBucket := false
+	replaced := false
+	quoted := fmt.Sprintf("%q", bucketURL)
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "[") {
+			inBucket = trimmed == "[bucket]"
+			continue
+		}
+		if !inBucket {
+			continue
+		}
+		key, _, ok := strings.Cut(trimmed, "=")
+		if ok && strings.TrimSpace(key) == "url" {
+			lines[i] = "url = " + quoted
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		if !strings.HasSuffix(text, "\n") {
+			text += "\n"
+		}
+		return text + "\n[bucket]\nurl = " + quoted + "\n"
+	}
+	return strings.Join(lines, "\n")
 }
 
 // writeLike replaces path with data, keeping the mode and owner of the file

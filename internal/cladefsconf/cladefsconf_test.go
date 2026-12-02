@@ -126,3 +126,31 @@ func TestMergeKeepsTheHostsOwnVariables(t *testing.T) {
 		t.Fatalf("Merge of a file of secrets alone = %q, want the cluster's", got)
 	}
 }
+
+func TestWriteUpdatesSiblingTOMLBucketURL(t *testing.T) {
+	dir := t.TempDir()
+	f := Files{Env: filepath.Join(dir, "cladefsd.env"), MasterKey: filepath.Join(dir, "master-key")}
+	tomlPath := filepath.Join(dir, "cladefs.toml")
+	initial := "[daemon]\nvm_socket = \"/run/cladefsd/vm.sock\"\n\n[bucket]\nurl = \"s3://old\"\n\n[[disks]]\npath = \"/mnt/nvme0\"\n"
+	if err := os.WriteFile(tomlPath, []byte(initial), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Write(Secrets{Env: "CLADEFSD_BUCKET=s3://new-bucket/prod\nCLADEFSD_TOKEN=7\n", MasterKey: []byte(vectorKey)}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(tomlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "[daemon]\nvm_socket = \"/run/cladefsd/vm.sock\"\n\n[bucket]\nurl = \"s3://new-bucket/prod\"\n\n[[disks]]\npath = \"/mnt/nvme0\"\n"
+	if string(got) != want {
+		t.Fatalf("cladefs.toml =\n%s\nwant\n%s", string(got), want)
+	}
+	st, err := os.Stat(tomlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode().Perm() != 0o640 {
+		t.Errorf("cladefs.toml mode %v, want 0640", st.Mode().Perm())
+	}
+}

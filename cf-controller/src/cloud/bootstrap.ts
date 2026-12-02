@@ -194,12 +194,11 @@ step "creating users"
 id cladefsd >/dev/null 2>&1 || useradd --system --user-group --no-create-home --shell /usr/sbin/nologin cladefsd
 usermod -aG kvm cladefsd
 id "$CMD_USER" >/dev/null 2>&1 || useradd --create-home --shell /bin/bash "$CMD_USER"
-# cladefsd refuses to start on a directory its environment names that does not
-# exist: every one below (CLADEFSD_ROOTS, _PART_CACHE, _REPLICAS, _EPHEMERAL,
-# _EPHEMERAL_CELLS, and the worker's cell root cells/hotbed) is made here.
+# cladefsd owns cells/ and part-cache/ under each [[disks]] root and keeps its
+# ephemeral metadata journal at roots[0]/ephemeral.
 for r in "\${roots[@]}"; do
   install -d -m 0711 -o cladefsd -g cladefsd "$r"
-  for sub in cells cells/hotbed part-cache replicas ephemeral-cells; do
+  for sub in cells cells/hotbed part-cache; do
     install -d -m 0700 -o cladefsd -g cladefsd "$r/$sub"
   done
 done
@@ -213,7 +212,10 @@ step "configuring cladefsd"
 install -d -m 0750 -o root -g cladefsd /etc/cladefs
 install -m 0600 /dev/null /etc/cladefs/cladefsd.env
 install -m 0600 /dev/null /etc/cladefs/master-key
+install -m 0640 -o root -g cladefsd /dev/null /etc/cladefs/cladefs.toml
 # The secrets go from the controller's answer to their files, never to the log.
+# Also emit /etc/cladefs/cladefs.toml with [bucket].url from cladefsd.env and
+# every mounted NVMe root as a [[disks]] entry.
 call TakeCloudBootSecrets "{\\"hostname\\":$(json "$HOST")}" | python3 -Ic '
 import json, sys
 s = json.load(sys.stdin)
@@ -224,7 +226,51 @@ with open("/etc/cladefs/cladefsd.env", "w") as f:
     f.write(env if env.endswith("\\n") else env + "\\n")
 with open("/etc/cladefs/master-key", "w") as f:
     f.write(key)
-'
+bucket = ""
+for raw in env.splitlines():
+    line = raw.strip()
+    if not line or line.startswith("#") or line.startswith(";") or "=" not in line:
+        continue
+    k, v = line.split("=", 1)
+    if k.strip() == "CLADEFSD_BUCKET":
+        v = v.strip()
+        if len(v) >= 2 and v[0] in ("\\x22", "\\x27") and v[-1] == v[0]:
+            v = v[1:-1]
+        bucket = v
+if not bucket:
+    sys.exit("the controller cladefsd-env secret named no CLADEFSD_BUCKET")
+roots = sys.argv[1:]
+eph = roots[0] + "/ephemeral"
+lines = [
+    "[daemon]",
+    "vm_socket = \\"/run/cladefsd/vm.sock\\"",
+    "control_socket = \\"/run/cladefsd/control.sock\\"",
+    "drain_secs = 60",
+    "",
+    "[bucket]",
+    f"url = {json.dumps(bucket)}",
+    "",
+    "[disk]",
+    "part_cache = true",
+    f"ephemeral_journal = {json.dumps(eph)}",
+    "",
+]
+for i, r in enumerate(roots):
+    lines.extend([
+        "[[disks]]",
+        f"id = \\"disk-{i}\\"",
+        f"path = {json.dumps(r)}",
+        "",
+    ])
+lines.extend([
+    "[telemetry]",
+    "metrics = \\"127.0.0.1:9184\\"",
+    "log_format = \\"json\\"",
+    "",
+])
+with open("/etc/cladefs/cladefs.toml", "w") as f:
+    f.write("\\n".join(lines))
+' "\${roots[@]}"
 cat > /etc/systemd/system/cladefs.slice <<'EOF'
 [Unit]
 Description=cladefs (cladefsd's memory protection)
@@ -251,17 +297,8 @@ RuntimeDirectoryMode=0750
 EnvironmentFile=/etc/cladefs/cladefsd.env
 LoadCredential=master-key:/etc/cladefs/master-key
 Environment=CLADEFS_MASTER_KEY_FILE=%d/master-key
-Environment=CLADEFSD_GRPC=/run/cladefsd/control.sock
-Environment=CLADEFSD_ROOTS=$(under cells)
-Environment=CLADEFSD_PART_CACHE=$(under part-cache)
-Environment=CLADEFSD_REPLICAS=$(under replicas)
-Environment=CLADEFSD_EPHEMERAL=\${roots[0]}/ephemeral
-Environment=CLADEFSD_EPHEMERAL_CELLS=$(under ephemeral-cells)
-Environment=CLADEFSD_METRICS=127.0.0.1:9184
-Environment=CLADEFS_LOG_FORMAT=json
-Environment=CLADEFSD_DRAIN=60
 ExecStartPre=+/usr/local/bin/cladefsd --setup-host
-ExecStart=/usr/local/bin/cladefsd /run/cladefsd/vm.sock
+ExecStart=/usr/local/bin/cladefsd --config /etc/cladefs/cladefs.toml
 MemoryLow=4G
 OOMScoreAdjust=-900
 LimitNOFILE=1048576

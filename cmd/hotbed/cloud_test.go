@@ -388,19 +388,23 @@ func TestCloudNodeLifecycle(t *testing.T) {
 		}
 	}
 	script := vultr.bootScript()
-	// cladefsd refuses to start on a directory it is told of that does not
-	// exist: each one its unit names under the disks, the script makes.
+	// cladefsd owns cells/ and part-cache/ under each [[disks]] root and its
+	// ephemeral journal at roots[0]/ephemeral; the first-boot script makes them
+	// and boots cladefsd via --config /etc/cladefs/cladefs.toml.
 	subdirs := regexp.MustCompile(`for sub in ([^;]+); do`).FindStringSubmatch(script)
 	if subdirs == nil {
 		t.Fatal("the first-boot script makes no cladefsd directories")
 	}
-	for _, m := range regexp.MustCompile(`Environment=CLADEFSD_\w+=\$\(under ([\w/-]+)\)`).FindAllStringSubmatch(script, -1) {
-		if !slices.Contains(strings.Fields(subdirs[1]), m[1]) {
-			t.Errorf("cladefsd's unit names %s under each disk, which the first-boot script never makes (it makes %s)", m[1], subdirs[1])
+	for _, want := range []string{"cells", "part-cache"} {
+		if !slices.Contains(strings.Fields(subdirs[1]), want) {
+			t.Errorf("first-boot script does not make %s under each disk (it makes %s)", want, subdirs[1])
 		}
 	}
 	if !strings.Contains(script, `"${roots[0]}/ephemeral"`) {
-		t.Error("the first-boot script never makes CLADEFSD_EPHEMERAL")
+		t.Error("the first-boot script never makes the ephemeral journal directory")
+	}
+	if !strings.Contains(script, "ExecStart=/usr/local/bin/cladefsd --config /etc/cladefs/cladefs.toml") {
+		t.Error("the first-boot script does not launch cladefsd with --config /etc/cladefs/cladefs.toml")
 	}
 	if got := bootScriptValue(t, script, "HOST"); got != host {
 		t.Errorf("the first-boot script's HOST is %q, want %q", got, host)
