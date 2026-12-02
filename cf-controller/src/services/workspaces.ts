@@ -3048,6 +3048,15 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 			).withSuggestion("use hotbed cloud, which relays its Vultr calls through a worker");
 		},
 
+		importOSBaseImage() {
+			throw hotbedError(
+				ErrorCode.NotAuthorized,
+				"WorkspaceService.ImportOSBaseImage is an internal controller-to-worker RPC",
+			).withSuggestion(
+				"workers request raw XFS base images through ClusterService.EnsureOSBaseImage",
+			);
+		},
+
 		async migrateWorkspace(req, ctx) {
 			const caller = getCaller(ctx.values);
 			if (caller.role === "worker" || caller.orgRole === "viewer") {

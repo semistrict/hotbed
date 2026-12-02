@@ -1,21 +1,26 @@
-import type { ServiceImpl } from "@connectrpc/connect";
+import { ConnectError, type ServiceImpl } from "@connectrpc/connect";
 import { clone, create, toBinary } from "@bufbuild/protobuf";
 import {
 	BaseState,
+	CladefsCellSchema,
 	ClusterService,
 	CladefsSecretsSchema,
 	CommandDiagnosticsSchema,
 	CommandState,
 	DaemonLogLevel,
+	type CladefsCell,
 	type CladefsStore,
 	DeleteRepoResponseSchema,
 	DeleteWorkerConfigResponseSchema,
+	EnsureOSBaseImageResponseSchema,
 	FreshenState,
 	GetCommandDiagnosticsResponseSchema,
 	GetFreshenResponseSchema,
 	GetWorkerConfigResponseSchema,
 	HeartbeatResponseSchema,
 	HourBucketSchema,
+	ImportOSBaseImageRequestSchema,
+	ImportOSBaseImageResponseSchema,
 	JoinResponseSchema,
 	ListBasesResponseSchema,
 	ListEventsResponseSchema,
@@ -582,6 +587,8 @@ export function createClusterService(
 			).withSuggestion("join this cluster with a new state directory: hotbed join CONTROLLER DIR");
 		}
 	}
+
+	const osBaseInFlight = new Map<string, Promise<CladefsCell>>();
 
 	function mergeEvents(lists: ClusterEvent[][], limit: number): ClusterEvent[] {
 		const merged: ClusterEvent[] = [];
@@ -1613,6 +1620,162 @@ export function createClusterService(
 				);
 			}
 			return create(CladefsSecretsSchema, { cladefsdEnv: env, masterKey });
+		},
+
+		async ensureOSBaseImage(req, ctx) {
+			const caller = getCaller(ctx.values);
+			if (caller.authMethod !== "worker-token") {
+				throw hotbedError(
+					ErrorCode.NotAuthorized,
+					"only a joined worker's token may request an OS base image",
+				);
+			}
+			checkClusterId(caller.hostname, req.clusterId);
+			if (!ctrl.store.fleet.isMember(caller.nodeId)) {
+				throw hotbedError(
+					ErrorCode.NotJoined,
+					`${caller.hostname} is not a node of this cluster (never joined, or retired)`,
+				);
+			}
+			const key = req.key.trim();
+			const imageRef = req.imageRef.trim();
+			const arch = req.arch.trim();
+			if (!key || !imageRef || (arch !== "amd64" && arch !== "arm64") || req.diskBytes <= 0n) {
+				throw hotbedError(
+					ErrorCode.InvalidArgs,
+					"key, image_ref, arch (amd64|arm64), and positive disk_bytes are required",
+				);
+			}
+			const tenant = ctrl.cladefsTenantId ?? req.tenant;
+			if (
+				ctrl.cladefsTenantId !== null &&
+				req.tenant !== 0n &&
+				req.tenant !== ctrl.cladefsTenantId
+			) {
+				throw hotbedError(
+					ErrorCode.NotAuthorized,
+					`requested cladefs tenant ${req.tenant} does not match this org's tenant ${ctrl.cladefsTenantId}`,
+				);
+			}
+			const metaKey = `os-base-image:${tenant.toString()}:${key}`;
+			if (!req.forceRebuild) {
+				const raw = ctrl.store.meta.get(metaKey);
+				if (raw) {
+					try {
+						const parsed = JSON.parse(raw) as {
+							tenant?: string;
+							cell?: string;
+							version?: string;
+						};
+						const cTenant = BigInt(parsed.tenant ?? "0");
+						const cCell = BigInt(parsed.cell ?? "0");
+						const cVer = BigInt(parsed.version ?? "0");
+						if (cCell > 0n && cVer > 0n) {
+							return create(EnsureOSBaseImageResponseSchema, {
+								cell: create(CladefsCellSchema, {
+									tenant: cTenant,
+									cell: cCell,
+									version: cVer,
+									arch,
+									runtime: "vm",
+								}),
+							});
+						}
+					} catch {
+						// Corrupt cache entry: fall through and re-import.
+					}
+				}
+			}
+
+			let pending = osBaseInFlight.get(metaKey);
+			if (!pending) {
+				const run = (async (): Promise<CladefsCell> => {
+					const candidates = ctrl.store.fleet
+						.list()
+						.map((r) => ctrl.withOnline(r.node))
+						.filter((n) => {
+							if (!n.online || !ctrl.tunnel.isConnected(n.id)) return false;
+							if (n.cladefsStore?.mismatch) return false;
+							const res = n.resources;
+							const os = res?.os || (res?.kernel?.startsWith("Darwin") ? "darwin" : "linux");
+							if (os !== "linux") return false;
+							const runtimes = res?.runtimes ?? [];
+							return runtimes.length === 0 || runtimes.includes("vm");
+						})
+						.sort((a, b) => {
+							if (a.draining !== b.draining) return a.draining ? 1 : -1;
+							return a.hostname.localeCompare(b.hostname);
+						});
+					if (candidates.length === 0) {
+						throw hotbedError(
+							ErrorCode.ProviderFailed,
+							`no online Linux VM worker is available to format the XFS OS base image (${arch}) for ${caller.hostname}`,
+							{ retryable: true },
+						).withSuggestion(
+							"ensure at least one Linux worker (or cloud node) is online, then retry",
+						);
+					}
+					let lastErr: unknown;
+					for (const worker of candidates) {
+						try {
+							const res = await ctrl.tunnel.callUnary(
+								worker.id,
+								worker.hostname,
+								"/hotbed.v1.WorkspaceService/ImportOSBaseImage",
+								ImportOSBaseImageRequestSchema,
+								create(ImportOSBaseImageRequestSchema, {
+									key,
+									imageRef,
+									arch,
+									dnsServers: req.dnsServers,
+									diskBytes: req.diskBytes,
+									tenant,
+								}),
+								ImportOSBaseImageResponseSchema,
+								300_000,
+							);
+							const cell = res.cell;
+							if (!cell || cell.cell <= 0n || cell.version <= 0n) {
+								lastErr = hotbedError(
+									ErrorCode.ProviderFailed,
+									`${worker.hostname} returned an empty OS base image cell`,
+									{ retryable: true },
+								);
+								continue;
+							}
+							ctrl.store.meta.set(
+								metaKey,
+								JSON.stringify({
+									tenant: cell.tenant.toString(),
+									cell: cell.cell.toString(),
+									version: cell.version.toString(),
+									arch,
+									createdAt: ctrl.now(),
+								}),
+							);
+							return cell;
+						} catch (err) {
+							// Try the next online Linux worker (e.g. an older worker lacking
+							// ImportOSBaseImage during a rolling deploy, or a transient failure).
+							lastErr = err;
+						}
+					}
+					if (lastErr instanceof ConnectError) throw lastErr;
+					throw hotbedError(
+						ErrorCode.ProviderFailed,
+						`failed to format XFS OS base image (${arch}) on any Linux worker: ${String(lastErr)}`,
+						{ retryable: true },
+					);
+				})();
+				pending = run.finally(() => {
+					if (osBaseInFlight.get(metaKey) === pending) {
+						osBaseInFlight.delete(metaKey);
+					}
+				});
+				osBaseInFlight.set(metaKey, pending);
+			}
+			const cell = await pending;
+			return create(EnsureOSBaseImageResponseSchema, { cell });
 		},
 
 		async listCommandSamples(req) {

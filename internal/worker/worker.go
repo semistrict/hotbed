@@ -377,6 +377,16 @@ func Run(ctx context.Context, dir string, cfg statedir.WorkerConfig, hc *http.Cl
 		return fmt.Errorf("start machined VM backend: %w", err)
 	}
 	defer vmb.Close()
+	if osBaseClient, _, berr := api.Controller(cfg.Controller, &http.Client{Transport: hc.Transport, Timeout: 5 * time.Minute}, ctrlInterceptors...); berr == nil {
+		vmb.SetOSBaseImageFetcher(func(ctx context.Context, req *pb.EnsureOSBaseImageRequest) (*pb.CladefsCell, error) {
+			req.ClusterId = cfg.ClusterID
+			resp, err := osBaseClient.EnsureOSBaseImage(ctx, req)
+			if err != nil {
+				return nil, err
+			}
+			return resp.GetCell(), nil
+		})
+	}
 	ecfg.VM = vmb
 	slog.Info("machined VM runtime enabled",
 		"defaultRuntime", vmb.DefaultRuntime(),

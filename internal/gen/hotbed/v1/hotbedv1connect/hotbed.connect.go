@@ -60,6 +60,9 @@ const (
 	// ClusterServiceGetCladefsSecretsProcedure is the procedure name of the ClusterService's
 	// GetCladefsSecrets RPC.
 	ClusterServiceGetCladefsSecretsProcedure = "/hotbed.v1.ClusterService/GetCladefsSecrets"
+	// ClusterServiceEnsureOSBaseImageProcedure is the procedure name of the ClusterService's
+	// EnsureOSBaseImage RPC.
+	ClusterServiceEnsureOSBaseImageProcedure = "/hotbed.v1.ClusterService/EnsureOSBaseImage"
 	// ClusterServiceListNodesProcedure is the procedure name of the ClusterService's ListNodes RPC.
 	ClusterServiceListNodesProcedure = "/hotbed.v1.ClusterService/ListNodes"
 	// ClusterServiceGetBuildProcedure is the procedure name of the ClusterService's GetBuild RPC.
@@ -294,6 +297,9 @@ const (
 	// WorkspaceServiceAbortWorkspaceMigrationProcedure is the procedure name of the WorkspaceService's
 	// AbortWorkspaceMigration RPC.
 	WorkspaceServiceAbortWorkspaceMigrationProcedure = "/hotbed.v1.WorkspaceService/AbortWorkspaceMigration"
+	// WorkspaceServiceImportOSBaseImageProcedure is the procedure name of the WorkspaceService's
+	// ImportOSBaseImage RPC.
+	WorkspaceServiceImportOSBaseImageProcedure = "/hotbed.v1.WorkspaceService/ImportOSBaseImage"
 	// ScheduleServicePutScheduleProcedure is the procedure name of the ScheduleService's PutSchedule
 	// RPC.
 	ScheduleServicePutScheduleProcedure = "/hotbed.v1.ScheduleService/PutSchedule"
@@ -590,6 +596,13 @@ var (
 			Procedure:  ClusterServiceGetCladefsSecretsProcedure,
 		}
 	})
+	clusterServiceEnsureOSBaseImageSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("ClusterService").Methods().ByName("EnsureOSBaseImage"),
+			Procedure:  ClusterServiceEnsureOSBaseImageProcedure,
+		}
+	})
 	clusterServiceListNodesSpec = sync.OnceValue(func() connect.Spec {
 		return connect.Spec{
 			StreamType:       connect.StreamTypeUnary,
@@ -874,6 +887,13 @@ type ClusterServiceClient interface {
 	// cladefs_secrets_digest is not its own) writes them over its files and
 	// restarts it. Its cells then live in the bucket every other node's do.
 	GetCladefsSecrets(context.Context, *v1.GetCladefsSecretsRequest) (*v1.CladefsSecrets, error)
+	// EnsureOSBaseImage returns a versioned, bucket-synced unprovisioned XFS
+	// disk cell for (key, image_ref, arch, dns_servers, disk_bytes, tenant).
+	// macOS workers cannot format XFS images locally (cladefs returns ENOTSUP
+	// for non-raw imports outside Linux), so they ask the controller to return
+	// a cached raw XFS OS cell from the shared bucket or dispatch the format
+	// and raw import to an online Linux worker (WorkspaceService.ImportOSBaseImage).
+	EnsureOSBaseImage(context.Context, *v1.EnsureOSBaseImageRequest) (*v1.EnsureOSBaseImageResponse, error)
 	// List the cluster's workers.
 	ListNodes(context.Context, *v1.ListNodesRequest) (*v1.ListNodesResponse, error)
 	// GetBuild is the build the controller runs, for a platform: what a node
@@ -1011,6 +1031,13 @@ type ClusterServiceHandler interface {
 	// cladefs_secrets_digest is not its own) writes them over its files and
 	// restarts it. Its cells then live in the bucket every other node's do.
 	GetCladefsSecrets(context.Context, *v1.GetCladefsSecretsRequest) (*v1.CladefsSecrets, error)
+	// EnsureOSBaseImage returns a versioned, bucket-synced unprovisioned XFS
+	// disk cell for (key, image_ref, arch, dns_servers, disk_bytes, tenant).
+	// macOS workers cannot format XFS images locally (cladefs returns ENOTSUP
+	// for non-raw imports outside Linux), so they ask the controller to return
+	// a cached raw XFS OS cell from the shared bucket or dispatch the format
+	// and raw import to an online Linux worker (WorkspaceService.ImportOSBaseImage).
+	EnsureOSBaseImage(context.Context, *v1.EnsureOSBaseImageRequest) (*v1.EnsureOSBaseImageResponse, error)
 	// List the cluster's workers.
 	ListNodes(context.Context, *v1.ListNodesRequest) (*v1.ListNodesResponse, error)
 	// GetBuild is the build the controller runs, for a platform: what a node
@@ -1133,6 +1160,7 @@ func RegisterClusterServiceHandler(server *connect.Server, svc ClusterServiceHan
 		connect.Method{Spec: clusterServicePushEventsSpec(), Handler: adapter.pushEvents},
 		connect.Method{Spec: clusterServiceHeartbeatSpec(), Handler: adapter.heartbeat},
 		connect.Method{Spec: clusterServiceGetCladefsSecretsSpec(), Handler: adapter.getCladefsSecrets},
+		connect.Method{Spec: clusterServiceEnsureOSBaseImageSpec(), Handler: adapter.ensureOSBaseImage},
 		connect.Method{Spec: clusterServiceListNodesSpec(), Handler: adapter.listNodes},
 		connect.Method{Spec: clusterServiceGetBuildSpec(), Handler: adapter.getBuild},
 		connect.Method{Spec: clusterServiceListReposSpec(), Handler: adapter.listRepos},
@@ -1188,6 +1216,10 @@ func (UnimplementedClusterServiceHandler) Heartbeat(context.Context, *v1.Heartbe
 
 func (UnimplementedClusterServiceHandler) GetCladefsSecrets(context.Context, *v1.GetCladefsSecretsRequest) (*v1.CladefsSecrets, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.ClusterService.GetCladefsSecrets is not implemented")
+}
+
+func (UnimplementedClusterServiceHandler) EnsureOSBaseImage(context.Context, *v1.EnsureOSBaseImageRequest) (*v1.EnsureOSBaseImageResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.ClusterService.EnsureOSBaseImage is not implemented")
 }
 
 func (UnimplementedClusterServiceHandler) ListNodes(context.Context, *v1.ListNodesRequest) (*v1.ListNodesResponse, error) {
@@ -1361,6 +1393,14 @@ func (c *clusterServiceClient) Heartbeat(ctx context.Context, req *v1.HeartbeatR
 func (c *clusterServiceClient) GetCladefsSecrets(ctx context.Context, req *v1.GetCladefsSecretsRequest) (*v1.CladefsSecrets, error) {
 	var res v1.CladefsSecrets
 	if err := c.client.CallUnary(ctx, clusterServiceGetCladefsSecretsSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *clusterServiceClient) EnsureOSBaseImage(ctx context.Context, req *v1.EnsureOSBaseImageRequest) (*v1.EnsureOSBaseImageResponse, error) {
+	var res v1.EnsureOSBaseImageResponse
+	if err := c.client.CallUnary(ctx, clusterServiceEnsureOSBaseImageSpec(), req, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil
@@ -1690,6 +1730,18 @@ func (h clusterServiceHandler) getCladefsSecrets(ctx context.Context, _ connect.
 		return err
 	}
 	res, err := h.svc.GetCladefsSecrets(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h clusterServiceHandler) ensureOSBaseImage(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.EnsureOSBaseImageRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.EnsureOSBaseImage(ctx, &req)
 	if err != nil {
 		return err
 	}
@@ -2813,6 +2865,13 @@ var (
 			Procedure:  WorkspaceServiceAbortWorkspaceMigrationProcedure,
 		}
 	})
+	workspaceServiceImportOSBaseImageSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("WorkspaceService").Methods().ByName("ImportOSBaseImage"),
+			Procedure:  WorkspaceServiceImportOSBaseImageProcedure,
+		}
+	})
 )
 
 // WorkspaceServiceClient is a client for the hotbed.v1.WorkspaceService service.
@@ -2967,6 +3026,11 @@ type WorkspaceServiceClient interface {
 	ImportWorkspaceMigration(context.Context, *v1.ImportWorkspaceMigrationRequest) (*v1.ImportWorkspaceMigrationResponse, error)
 	FinalizeWorkspaceMigration(context.Context, *v1.FinalizeWorkspaceMigrationRequest) (*v1.FinalizeWorkspaceMigrationResponse, error)
 	AbortWorkspaceMigration(context.Context, *v1.AbortWorkspaceMigrationRequest) (*v1.AbortWorkspaceMigrationResponse, error)
+	// ImportOSBaseImage pulls image_ref for arch on a Linux worker, formats a
+	// sparse XFS disk image, imports it via IMPORT_FILESYSTEM_RAW, versions and
+	// syncs it to the shared bucket, and returns the resulting CladefsCell.
+	// Called only by the controller on behalf of ClusterService.EnsureOSBaseImage.
+	ImportOSBaseImage(context.Context, *v1.ImportOSBaseImageRequest) (*v1.ImportOSBaseImageResponse, error)
 }
 
 // NewWorkspaceServiceClient constructs a client for the hotbed.v1.WorkspaceService service.
@@ -3261,6 +3325,11 @@ type WorkspaceServiceHandler interface {
 	ImportWorkspaceMigration(context.Context, *v1.ImportWorkspaceMigrationRequest) (*v1.ImportWorkspaceMigrationResponse, error)
 	FinalizeWorkspaceMigration(context.Context, *v1.FinalizeWorkspaceMigrationRequest) (*v1.FinalizeWorkspaceMigrationResponse, error)
 	AbortWorkspaceMigration(context.Context, *v1.AbortWorkspaceMigrationRequest) (*v1.AbortWorkspaceMigrationResponse, error)
+	// ImportOSBaseImage pulls image_ref for arch on a Linux worker, formats a
+	// sparse XFS disk image, imports it via IMPORT_FILESYSTEM_RAW, versions and
+	// syncs it to the shared bucket, and returns the resulting CladefsCell.
+	// Called only by the controller on behalf of ClusterService.EnsureOSBaseImage.
+	ImportOSBaseImage(context.Context, *v1.ImportOSBaseImageRequest) (*v1.ImportOSBaseImageResponse, error)
 }
 
 // RegisterWorkspaceServiceHandler registers svc as the hotbed.v1.WorkspaceService implementation on
@@ -3313,6 +3382,7 @@ func RegisterWorkspaceServiceHandler(server *connect.Server, svc WorkspaceServic
 		connect.Method{Spec: workspaceServiceImportWorkspaceMigrationSpec(), Handler: adapter.importWorkspaceMigration},
 		connect.Method{Spec: workspaceServiceFinalizeWorkspaceMigrationSpec(), Handler: adapter.finalizeWorkspaceMigration},
 		connect.Method{Spec: workspaceServiceAbortWorkspaceMigrationSpec(), Handler: adapter.abortWorkspaceMigration},
+		connect.Method{Spec: workspaceServiceImportOSBaseImageSpec(), Handler: adapter.importOSBaseImage},
 	)
 }
 
@@ -3591,6 +3661,10 @@ func (UnimplementedWorkspaceServiceHandler) FinalizeWorkspaceMigration(context.C
 
 func (UnimplementedWorkspaceServiceHandler) AbortWorkspaceMigration(context.Context, *v1.AbortWorkspaceMigrationRequest) (*v1.AbortWorkspaceMigrationResponse, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.WorkspaceService.AbortWorkspaceMigration is not implemented")
+}
+
+func (UnimplementedWorkspaceServiceHandler) ImportOSBaseImage(context.Context, *v1.ImportOSBaseImageRequest) (*v1.ImportOSBaseImageResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.WorkspaceService.ImportOSBaseImage is not implemented")
 }
 
 type workspaceServiceClient struct {
@@ -3952,6 +4026,14 @@ func (c *workspaceServiceClient) FinalizeWorkspaceMigration(ctx context.Context,
 func (c *workspaceServiceClient) AbortWorkspaceMigration(ctx context.Context, req *v1.AbortWorkspaceMigrationRequest) (*v1.AbortWorkspaceMigrationResponse, error) {
 	var res v1.AbortWorkspaceMigrationResponse
 	if err := c.client.CallUnary(ctx, workspaceServiceAbortWorkspaceMigrationSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *workspaceServiceClient) ImportOSBaseImage(ctx context.Context, req *v1.ImportOSBaseImageRequest) (*v1.ImportOSBaseImageResponse, error) {
+	var res v1.ImportOSBaseImageResponse
+	if err := c.client.CallUnary(ctx, workspaceServiceImportOSBaseImageSpec(), req, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil
@@ -4469,6 +4551,18 @@ func (h workspaceServiceHandler) abortWorkspaceMigration(ctx context.Context, _ 
 		return err
 	}
 	res, err := h.svc.AbortWorkspaceMigration(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h workspaceServiceHandler) importOSBaseImage(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.ImportOSBaseImageRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.ImportOSBaseImage(ctx, &req)
 	if err != nil {
 		return err
 	}

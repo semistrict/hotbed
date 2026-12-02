@@ -785,3 +785,17 @@ func (s *Service) AbortWorkspaceMigration(ctx context.Context, req *pb.AbortWork
 	}
 	return s.E.AbortWorkspaceMigration(ctx, req)
 }
+
+func (s *Service) ImportOSBaseImage(ctx context.Context, req *pb.ImportOSBaseImageRequest) (*pb.ImportOSBaseImageResponse, error) {
+	if !s.isController(ctx) {
+		return nil, api.Errorf(api.CodeNotAuthorized, "only the controller may import OS base images on this worker")
+	}
+	if s.E.cfg.VM == nil {
+		return nil, api.Errorf(api.CodePlatformNotSupported, "VM runtime is not enabled on this worker")
+	}
+	cell, err := s.E.cfg.VM.ImportOSBaseImage(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return &pb.ImportOSBaseImageResponse{Cell: cell}, nil
+}

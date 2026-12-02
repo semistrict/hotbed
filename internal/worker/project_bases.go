@@ -145,7 +145,7 @@ func pickAutoCaptureBase(held, shared *projectBase, fresh, heldFresh bool, p *pb
 		if p != nil && b.ScratchEpoch < p.GetScratchEpoch() {
 			return false
 		}
-		if baseKey != "" && b.BaseKey != "" && b.BaseKey != baseKey {
+		if baseKey != "" && b.BaseKey != baseKey {
 			return false
 		}
 		if !hasAllProjectSteps(b, p) {

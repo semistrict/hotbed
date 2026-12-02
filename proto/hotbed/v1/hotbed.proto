@@ -53,6 +53,13 @@ service ClusterService {
   // cladefs_secrets_digest is not its own) writes them over its files and
   // restarts it. Its cells then live in the bucket every other node's do.
   rpc GetCladefsSecrets(GetCladefsSecretsRequest) returns (CladefsSecrets);
+  // EnsureOSBaseImage returns a versioned, bucket-synced unprovisioned XFS
+  // disk cell for (key, image_ref, arch, dns_servers, disk_bytes, tenant).
+  // macOS workers cannot format XFS images locally (cladefs returns ENOTSUP
+  // for non-raw imports outside Linux), so they ask the controller to return
+  // a cached raw XFS OS cell from the shared bucket or dispatch the format
+  // and raw import to an online Linux worker (WorkspaceService.ImportOSBaseImage).
+  rpc EnsureOSBaseImage(EnsureOSBaseImageRequest) returns (EnsureOSBaseImageResponse);
   // List the cluster's workers.
   rpc ListNodes(ListNodesRequest) returns (ListNodesResponse) {
     option idempotency_level = IDEMPOTENT;
@@ -614,6 +621,11 @@ service WorkspaceService {
   rpc ImportWorkspaceMigration(ImportWorkspaceMigrationRequest) returns (ImportWorkspaceMigrationResponse);
   rpc FinalizeWorkspaceMigration(FinalizeWorkspaceMigrationRequest) returns (FinalizeWorkspaceMigrationResponse);
   rpc AbortWorkspaceMigration(AbortWorkspaceMigrationRequest) returns (AbortWorkspaceMigrationResponse);
+  // ImportOSBaseImage pulls image_ref for arch on a Linux worker, formats a
+  // sparse XFS disk image, imports it via IMPORT_FILESYSTEM_RAW, versions and
+  // syncs it to the shared bucket, and returns the resulting CladefsCell.
+  // Called only by the controller on behalf of ClusterService.EnsureOSBaseImage.
+  rpc ImportOSBaseImage(ImportOSBaseImageRequest) returns (ImportOSBaseImageResponse);
 }
 
 message RelayCloudRequestRequest {
@@ -8597,6 +8609,42 @@ message CladefsSecrets {
 message GetCladefsSecretsRequest {
   // The cluster the worker joined: the controller refuses another's.
   string cluster_id = 1;
+}
+
+message EnsureOSBaseImageRequest {
+  // The cluster the worker joined: the controller refuses another's.
+  string cluster_id = 1;
+  // Deterministic cache key covering image_ref, arch, dns_servers, disk_bytes, and filesystem.
+  string key = 2;
+  // OCI image reference to import (e.g. debian:trixie-slim@sha256:...).
+  string image_ref = 3;
+  // Target Linux architecture ("amd64" or "arm64").
+  string arch = 4;
+  // Nameservers written to /etc/resolv.conf inside the imported rootfs.
+  repeated string dns_servers = 5;
+  // Sparse XFS disk capacity in bytes.
+  uint64 disk_bytes = 6;
+  // Cladefs tenant ID (0 for default tenant).
+  uint64 tenant = 7;
+  // Bypass the controller's cached cell entry (e.g. if the bucket cell was deleted).
+  bool force_rebuild = 8;
+}
+
+message EnsureOSBaseImageResponse {
+  CladefsCell cell = 1;
+}
+
+message ImportOSBaseImageRequest {
+  string key = 1;
+  string image_ref = 2;
+  string arch = 3;
+  repeated string dns_servers = 4;
+  uint64 disk_bytes = 5;
+  uint64 tenant = 6;
+}
+
+message ImportOSBaseImageResponse {
+  CladefsCell cell = 1;
 }
 
 // ---- commands and tools -----------------------------------------------------

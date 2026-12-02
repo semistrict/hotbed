@@ -37,6 +37,10 @@ const MachinedGateway = "10.0.2.1"
 // served by machined on both Linux and macOS (cladefs 89fd7dbe4+).
 const machinedRootBlockDev = "/dev/vext0"
 
+// MaxMachinedDiskBytes is the largest root cell capacity machined can boot
+// with a root DAX window (cladefs checks::MAX_ROOT_DAX_WINDOW = 64 GiB).
+const MaxMachinedDiskBytes uint64 = 64 << 30
+
 const memoryBackendConnectDeadline = 15 * time.Second
 
 // MachinedOption configures optional Machined VMM behavior.

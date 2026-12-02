@@ -43,9 +43,12 @@ func TestMachinedVMConfigDisablesDAXOnlyOnDarwin(t *testing.T) {
 	if storeCfg.ControlSock != vm.DefaultLinuxMachinedSock || storeCfg.VMSock != vm.DefaultLinuxMachinedSock {
 		t.Fatalf("machinedStoreConfig(linux) socks = (%q, %q), want %q", storeCfg.ControlSock, storeCfg.VMSock, vm.DefaultLinuxMachinedSock)
 	}
-	darwinCfg := machinedVMConfig(statedir.VMConfig{Enabled: true}, "darwin")
+	darwinCfg := machinedVMConfig(statedir.VMConfig{Enabled: true, DiskBytes: 256 << 30}, "darwin")
 	if !darwinCfg.DisableDAX {
 		t.Fatal("machinedVMConfig(darwin) must set DisableDAX = true")
+	}
+	if darwinCfg.DiskBytes != vm.MaxMachinedDiskBytes {
+		t.Fatalf("machinedVMConfig must clamp DiskBytes (%d) to MaxMachinedDiskBytes (%d)", darwinCfg.DiskBytes, vm.MaxMachinedDiskBytes)
 	}
 }
 
@@ -60,7 +63,7 @@ func TestVMBackendUpdateConfigPreservesMachinedPaths(t *testing.T) {
 	b.UpdateConfig(statedir.VMConfig{
 		Enabled:   true,
 		VCPUs:     8,
-		DiskBytes: 128 << 30,
+		DiskBytes: 48 << 30,
 	})
 	got := b.configSnapshot()
 	if got.MachinedSock != "/custom/machined.sock" {
@@ -72,8 +75,17 @@ func TestVMBackendUpdateConfigPreservesMachinedPaths(t *testing.T) {
 	if got.MachinedBucket != "s3://cluster-bucket" {
 		t.Fatalf("UpdateConfig wiped MachinedBucket: got %q, want s3://cluster-bucket", got.MachinedBucket)
 	}
-	if got.VCPUs != 8 || got.DiskBytes != 128<<30 {
+	if got.VCPUs != 8 || got.DiskBytes != 48<<30 {
 		t.Fatalf("UpdateConfig dropped updated fields: %+v", got)
+	}
+	// DiskBytes above machined's 64 GiB DAX ceiling is clamped.
+	b.UpdateConfig(statedir.VMConfig{
+		Enabled:   true,
+		VCPUs:     8,
+		DiskBytes: 128 << 30,
+	})
+	if clamped := b.configSnapshot().DiskBytes; clamped != vm.MaxMachinedDiskBytes {
+		t.Fatalf("UpdateConfig must clamp DiskBytes (%d) to MaxMachinedDiskBytes (%d)", clamped, vm.MaxMachinedDiskBytes)
 	}
 }
 

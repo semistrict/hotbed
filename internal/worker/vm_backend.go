@@ -61,6 +61,22 @@ type VMBackend struct {
 	// between commands, and callers that find it so at once wait for one
 	// boot rather than race it.
 	boots sync.Map
+	// rawImportMu serializes controller-requested ImportOSBaseImage runs so
+	// concurrent macOS requests don't fight over temp files or duplicate work.
+	rawImportMu sync.Mutex
+	// ensureOSBaseImage asks the controller for a bucket-synced unprovisioned
+	// XFS OS base cell (built on a Linux worker) when this host cannot format
+	// XFS images locally (macOS).
+	ensureOSBaseImage func(ctx context.Context, req *pb.EnsureOSBaseImageRequest) (*pb.CladefsCell, error)
+}
+
+// SetOSBaseImageFetcher wires the controller RPC used on non-Linux hosts
+// (macOS) to fetch or trigger Linux formatting of a raw XFS OS base image cell
+// in the shared cladefs bucket.
+func (b *VMBackend) SetOSBaseImageFetcher(fn func(ctx context.Context, req *pb.EnsureOSBaseImageRequest) (*pb.CladefsCell, error)) {
+	b.mu.Lock()
+	b.ensureOSBaseImage = fn
+	b.mu.Unlock()
 }
 
 // newVMBackend is a VMBackend for cfg keeping its state in workerDir, with
@@ -273,6 +289,9 @@ func (s vmMemoryCellStore) ForkMemoryVersion(ctx context.Context, tenant, cell, 
 // enabled.
 func machinedVMConfig(cfg statedir.VMConfig, goos string) statedir.VMConfig {
 	cfg.DNSServers = []string{vm.MachinedGateway}
+	if cfg.DiskBytes > vm.MaxMachinedDiskBytes {
+		cfg.DiskBytes = vm.MaxMachinedDiskBytes
+	}
 	switch goos {
 	case "darwin":
 		cfg.DisableDAX = true
@@ -352,6 +371,8 @@ func (b *VMBackend) UpdateConfig(cfg statedir.VMConfig) {
 	cfg.MachinedBucket = cmp.Or(cfg.MachinedBucket, b.cfg.MachinedBucket)
 	if b.machined != nil {
 		cfg = machinedVMConfig(cfg, goruntime.GOOS)
+	} else if cfg.DiskBytes > vm.MaxMachinedDiskBytes {
+		cfg.DiskBytes = vm.MaxMachinedDiskBytes
 	}
 	if cfg.DNSServers != nil {
 		cfg.DNSServers = slices.Clone(cfg.DNSServers)
@@ -704,24 +725,30 @@ func (b *VMBackend) takeForBuild(ctx context.Context, cell cladefs.CellRef) (cla
 	return b.takeWithUploadInterval(ctx, cell, 0, baseBuildUploadInterval)
 }
 
-// provisionBaseImage imports spec's OS image into a new cell and, when spec
-// has a provisioning script, runs it (installing git, gh, build-essential,
-// rustup/cargo, tracers and the non-root user) in a VM booted on the cell.
-func (b *VMBackend) provisionBaseImage(ctx context.Context, key string, spec baseimage.Spec, _ baseimage.Provisioner) (cladefs.CellRef, error) {
-	cfg := b.configSnapshot()
-	provID := "prov-" + key
-	if b.mgr != nil {
-		if err := b.mgr.EnsureNotRunning(ctx, provID); err != nil {
-			return cladefs.CellRef{}, fmt.Errorf("prepare VM base image %s: %w", key, err)
-		}
-	}
+// rawOSBaseKey hashes the inputs of an unprovisioned XFS OS disk cell (image,
+// arch, DNS, disk size, fs=xfs) independently of user/provisioning script so
+// one raw cell in the shared bucket can be forked by any matching worker.
+func rawOSBaseKey(imageRef, arch string, dns []string, diskBytes uint64) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "image=%s\narch=%s\ndisk=%d\ndns=%s\nfs=xfs\n", imageRef, arch, diskBytes, strings.Join(dns, ","))
+	return "raw-" + arch + "-" + hex.EncodeToString(h.Sum(nil))[:16]
+}
 
-	tarPath := filepath.Join(b.currentStore().PickRoot(), "vm-"+key+".tar")
+// importLocalXFSImage pulls imageRef for arch, builds an XFS disk image (as
+// root via loopback mount + IMPORT_FILESYSTEM_RAW on Linux, else ImportImage),
+// and returns the newly imported cladefs cell.
+func (b *VMBackend) importLocalXFSImage(ctx context.Context, key, imageRef, arch string, dns []string, diskBytes uint64) (cladefs.CellRef, error) {
+	st := b.currentStore()
+	if st == nil {
+		return cladefs.CellRef{}, errors.New("cladefs store unavailable")
+	}
+	diskBytes = st.CapacityOrDefault(diskBytes)
+	tarPath := filepath.Join(st.PickRoot(), "vm-"+key+".tar")
 	defer os.Remove(tarPath)
 	if err := vm.BuildGuestTar(ctx, vm.GuestImageOptions{
-		ImageRef:   spec.Image,
-		Arch:       spec.Arch,
-		DNSServers: cfg.DNSServers,
+		ImageRef:   imageRef,
+		Arch:       arch,
+		DNSServers: dns,
 		OutTar:     tarPath,
 	}); err != nil {
 		return cladefs.CellRef{}, fmt.Errorf("build VM guest base tar: %w", err)
@@ -734,8 +761,6 @@ func (b *VMBackend) provisionBaseImage(ctx context.Context, key string, spec bas
 		// hardlinks and security.capability xattrs with ENOTSUP). Format the
 		// sparse XFS image here as root in a private mount namespace and stream
 		// it into machined via IMPORT_FILESYSTEM_RAW.
-		st := b.currentStore()
-		diskBytes := st.CapacityOrDefault(cfg.DiskBytes)
 		imgPath := filepath.Join(st.PickRoot(), "vm-"+key+".xfs")
 		defer os.Remove(imgPath)
 		if err := vm.BuildGuestXFSImage(ctx, tarPath, imgPath, diskBytes); err != nil {
@@ -745,11 +770,157 @@ func (b *VMBackend) provisionBaseImage(ctx context.Context, key string, spec bas
 		ref, err = st.ImportRawImage(ctx, imgPath, diskBytes)
 		_ = os.Remove(imgPath)
 	} else {
-		ref, err = b.currentStore().ImportImage(ctx, tarPath, cfg.DiskBytes)
+		ref, err = st.ImportImage(ctx, tarPath, diskBytes)
 		_ = os.Remove(tarPath)
 	}
 	if err != nil {
 		return cladefs.CellRef{}, fmt.Errorf("import VM base image into cladefsd: %w", err)
+	}
+	return ref, nil
+}
+
+// ImportOSBaseImage handles a controller-dispatched request to format and
+// import an unprovisioned XFS OS base image into the shared cladefs bucket on
+// behalf of a host that cannot format XFS locally (macOS).
+func (b *VMBackend) ImportOSBaseImage(ctx context.Context, req *pb.ImportOSBaseImageRequest) (*pb.CladefsCell, error) {
+	if goruntime.GOOS != "linux" {
+		return nil, api.Errorf(api.CodePlatformNotSupported, "XFS OS base image import requires a Linux worker (this is %s)", goruntime.GOOS)
+	}
+	imageRef := strings.TrimSpace(req.GetImageRef())
+	arch := strings.TrimSpace(req.GetArch())
+	if imageRef == "" || (arch != "amd64" && arch != "arm64") {
+		return nil, api.Errorf(api.CodeInvalidArgs, "image_ref and arch (amd64|arm64) are required")
+	}
+	if req.GetTenant() != b.tenantID() {
+		return nil, api.Errorf(api.CodeInvalidArgs, "requested tenant %d does not match this worker's tenant %d", req.GetTenant(), b.tenantID())
+	}
+	st := b.currentStore()
+	if st == nil {
+		return nil, api.Errorf(api.CodeNotInitialized, "cladefs store unavailable")
+	}
+	diskBytes := st.CapacityOrDefault(req.GetDiskBytes())
+	if diskBytes > vm.MaxMachinedDiskBytes {
+		diskBytes = vm.MaxMachinedDiskBytes
+	}
+	key := strings.TrimSpace(req.GetKey())
+	if key == "" {
+		key = rawOSBaseKey(imageRef, arch, req.GetDnsServers(), diskBytes)
+	}
+
+	b.rawImportMu.Lock()
+	defer b.rawImportMu.Unlock()
+
+	slog.Info("importing unprovisioned XFS OS base image for cluster",
+		"key", key, "image", imageRef, "arch", arch, "diskBytes", diskBytes)
+	ref, err := b.importLocalXFSImage(ctx, key, imageRef, arch, req.GetDnsServers(), diskBytes)
+	if err != nil {
+		return nil, err
+	}
+	ver := ref.Version
+	if ver == 0 {
+		ver, err = b.versionAndSync(ctx, ref)
+		if err != nil {
+			b.cleanupCell(ctx, ref.Tenant, ref.Cell)
+			return nil, fmt.Errorf("version & sync raw OS base image %s to R2: %w", key, err)
+		}
+	}
+	if err := st.DropCell(ctx, ref.Tenant, ref.Cell); err != nil {
+		slog.Warn("drop local copy of raw OS base image synced to R2", "key", key, "cell", ref.Cell, "err", err)
+	}
+	slog.Info("imported unprovisioned XFS OS base image to shared bucket",
+		"key", key, "arch", arch, "tenant", ref.Tenant, "cell", ref.Cell, "version", ver)
+	return &pb.CladefsCell{
+		Tenant:  ref.Tenant,
+		Cell:    ref.Cell,
+		Version: ver,
+		Arch:    arch,
+		Runtime: "vm",
+	}, nil
+}
+
+// forkRemoteOSBase asks the controller for a Linux-formatted XFS OS base cell
+// in the shared bucket and forks a writable local copy of it, retrying once
+// with force_rebuild if the cached bucket cell was deleted.
+func (b *VMBackend) forkRemoteOSBase(ctx context.Context, fetch func(context.Context, *pb.EnsureOSBaseImageRequest) (*pb.CladefsCell, error), spec baseimage.Spec, dns []string, diskBytes uint64) (cladefs.CellRef, error) {
+	st := b.currentStore()
+	if st == nil {
+		return cladefs.CellRef{}, errors.New("cladefs store unavailable")
+	}
+	diskBytes = st.CapacityOrDefault(diskBytes)
+	rawKey := rawOSBaseKey(spec.Image, spec.Arch, dns, diskBytes)
+	for attempt := range 2 {
+		cell, err := fetch(ctx, &pb.EnsureOSBaseImageRequest{
+			Key:          rawKey,
+			ImageRef:     spec.Image,
+			Arch:         spec.Arch,
+			DnsServers:   dns,
+			DiskBytes:    diskBytes,
+			Tenant:       b.tenantID(),
+			ForceRebuild: attempt > 0,
+		})
+		if err != nil {
+			return cladefs.CellRef{}, fmt.Errorf("fetch Linux-formatted XFS OS base image (%s): %w", rawKey, err)
+		}
+		if cell == nil || cell.GetCell() == 0 || cell.GetVersion() == 0 {
+			return cladefs.CellRef{}, fmt.Errorf("controller returned empty XFS OS base image cell for %s", rawKey)
+		}
+		rawRef := cladefs.CellRef{
+			Tenant:  cell.GetTenant(),
+			Cell:    cell.GetCell(),
+			Version: cell.GetVersion(),
+		}
+		fork, err := st.ForkVersion(ctx, rawRef, false)
+		if err != nil {
+			if attempt == 0 && cladefs.IsGone(err) {
+				slog.Warn("cached raw XFS OS base cell gone from bucket; requesting rebuild",
+					"key", rawKey, "tenant", rawRef.Tenant, "cell", rawRef.Cell, "version", rawRef.Version, "err", err)
+				continue
+			}
+			return cladefs.CellRef{}, fmt.Errorf("fork raw XFS OS base cell %d/%d@%d: %w", rawRef.Tenant, rawRef.Cell, rawRef.Version, err)
+		}
+		// Sync the freshly forked head to R2 before takeForBuild drops and
+		// re-takes the cell with an upload interval (matching openBaseBuild).
+		if err := st.SyncCell(ctx, fork.Tenant, fork.Cell); err != nil {
+			b.cleanupCell(ctx, fork.Tenant, fork.Cell)
+			return cladefs.CellRef{}, fmt.Errorf("sync forked raw XFS OS base cell %d: %w", fork.Cell, err)
+		}
+		return fork, nil
+	}
+	return cladefs.CellRef{}, fmt.Errorf("fetch Linux-formatted XFS OS base image (%s): exhausted retries", rawKey)
+}
+
+// provisionBaseImage imports spec's OS image into a new cell and, when spec
+// has a provisioning script, runs it (installing git, gh, build-essential,
+// rustup/cargo, tracers and the non-root user) in a VM booted on the cell.
+func (b *VMBackend) provisionBaseImage(ctx context.Context, key string, spec baseimage.Spec, prov baseimage.Provisioner) (cladefs.CellRef, error) {
+	return b.provisionBaseImageForOS(ctx, key, spec, prov, goruntime.GOOS)
+}
+
+func (b *VMBackend) provisionBaseImageForOS(ctx context.Context, key string, spec baseimage.Spec, _ baseimage.Provisioner, goos string) (cladefs.CellRef, error) {
+	cfg := b.configSnapshot()
+	provID := "prov-" + key
+	if b.mgr != nil {
+		if err := b.mgr.EnsureNotRunning(ctx, provID); err != nil {
+			return cladefs.CellRef{}, fmt.Errorf("prepare VM base image %s: %w", key, err)
+		}
+	}
+
+	b.mu.Lock()
+	fetcher := b.ensureOSBaseImage
+	b.mu.Unlock()
+
+	var ref cladefs.CellRef
+	var err error
+	if goos == "darwin" && fetcher != nil {
+		// macOS machined cannot format XFS images locally (cladefs returns
+		// ENOTSUP for non-raw imports outside Linux). Fetch a Linux-formatted
+		// raw XFS cell from the shared bucket via the controller and fork it.
+		ref, err = b.forkRemoteOSBase(ctx, fetcher, spec, cfg.DNSServers, cfg.DiskBytes)
+	} else {
+		ref, err = b.importLocalXFSImage(ctx, key, spec.Image, spec.Arch, cfg.DNSServers, cfg.DiskBytes)
+	}
+	if err != nil {
+		return cladefs.CellRef{}, err
 	}
 	if spec.Script == "" {
 		return ref, nil
