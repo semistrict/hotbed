@@ -389,14 +389,32 @@ func uploadIntervalMsPtr(d time.Duration) *uint64 {
 	return &ms
 }
 
+// CapacityOrDefault returns capBytes if non-zero, else this store's configured
+// default cell capacity.
+func (s *Store) CapacityOrDefault(capBytes uint64) uint64 {
+	return s.capacityOrDefault(capBytes)
+}
+
 // ImportImage imports an OCI layout or tar archive at imagePath into a new
-// cladefsd-managed cell, creates a version, and syncs it to the shared bucket.
+// cladefsd-managed XFS disk cell, creates a version, and syncs it to the shared
+// bucket.
 func (s *Store) ImportImage(ctx context.Context, imagePath string, capBytes uint64) (CellRef, error) {
+	return s.importImageWithFS(ctx, imagePath, capBytes, cladefsdv1.ImportFilesystem_IMPORT_FILESYSTEM_XFS)
+}
+
+// ImportRawImage imports a pre-formatted sparse raw disk image (for example an
+// XFS image populated by the caller as root) into a new cladefsd-managed disk
+// cell, creates a version, and syncs it to the shared bucket.
+func (s *Store) ImportRawImage(ctx context.Context, imagePath string, capBytes uint64) (CellRef, error) {
+	return s.importImageWithFS(ctx, imagePath, capBytes, cladefsdv1.ImportFilesystem_IMPORT_FILESYSTEM_RAW)
+}
+
+func (s *Store) importImageWithFS(ctx context.Context, imagePath string, capBytes uint64, fs cladefsdv1.ImportFilesystem) (CellRef, error) {
 	imp, err := s.api.ImportImage(ctx, &cladefsdv1.ImportImageRequest{
 		Capacity:   s.capacityOrDefault(capBytes),
 		Image:      imagePath,
 		Tenant:     s.cfg.TenantID,
-		Filesystem: cladefsdv1.ImportFilesystem_IMPORT_FILESYSTEM_XFS,
+		Filesystem: fs,
 	})
 	if err != nil {
 		return CellRef{}, mapErr("import image "+imagePath, err)

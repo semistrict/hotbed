@@ -10,6 +10,7 @@ import (
 	"github.com/semistrict/hotbed/internal/fake"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/statedir"
+	"github.com/semistrict/hotbed/internal/vm"
 )
 
 // A macOS worker on daemon-managed machined runs only on the cluster's cladefs
@@ -32,9 +33,47 @@ func TestMachinedVMConfigDisablesDAXOnlyOnDarwin(t *testing.T) {
 	if len(linuxCfg.DNSServers) != 1 || linuxCfg.DNSServers[0] != "10.0.2.1" {
 		t.Fatalf("machinedVMConfig(linux) DNSServers = %v, want [10.0.2.1]", linuxCfg.DNSServers)
 	}
+	if linuxCfg.MachinedSock != vm.DefaultLinuxMachinedSock {
+		t.Fatalf("machinedVMConfig(linux) MachinedSock = %q, want %q", linuxCfg.MachinedSock, vm.DefaultLinuxMachinedSock)
+	}
+	if linuxCfg.MachinedImages != vm.DefaultLinuxMachinedImages {
+		t.Fatalf("machinedVMConfig(linux) MachinedImages = %q, want %q", linuxCfg.MachinedImages, vm.DefaultLinuxMachinedImages)
+	}
+	storeCfg := machinedStoreConfig(t.TempDir(), statedir.VMConfig{Enabled: true}, "linux")
+	if storeCfg.ControlSock != vm.DefaultLinuxMachinedSock || storeCfg.VMSock != vm.DefaultLinuxMachinedSock {
+		t.Fatalf("machinedStoreConfig(linux) socks = (%q, %q), want %q", storeCfg.ControlSock, storeCfg.VMSock, vm.DefaultLinuxMachinedSock)
+	}
 	darwinCfg := machinedVMConfig(statedir.VMConfig{Enabled: true}, "darwin")
 	if !darwinCfg.DisableDAX {
 		t.Fatal("machinedVMConfig(darwin) must set DisableDAX = true")
+	}
+}
+
+func TestVMBackendUpdateConfigPreservesMachinedPaths(t *testing.T) {
+	b := newVMBackend(t.TempDir(), statedir.VMConfig{
+		Enabled:        true,
+		MachinedSock:   "/custom/machined.sock",
+		MachinedImages: "/custom/images",
+		MachinedBucket: "s3://cluster-bucket",
+	})
+	// Controller hot-reload supplies VM tuning without node-local machined fields.
+	b.UpdateConfig(statedir.VMConfig{
+		Enabled:   true,
+		VCPUs:     8,
+		DiskBytes: 128 << 30,
+	})
+	got := b.configSnapshot()
+	if got.MachinedSock != "/custom/machined.sock" {
+		t.Fatalf("UpdateConfig wiped MachinedSock: got %q, want /custom/machined.sock", got.MachinedSock)
+	}
+	if got.MachinedImages != "/custom/images" {
+		t.Fatalf("UpdateConfig wiped MachinedImages: got %q, want /custom/images", got.MachinedImages)
+	}
+	if got.MachinedBucket != "s3://cluster-bucket" {
+		t.Fatalf("UpdateConfig wiped MachinedBucket: got %q, want s3://cluster-bucket", got.MachinedBucket)
+	}
+	if got.VCPUs != 8 || got.DiskBytes != 128<<30 {
+		t.Fatalf("UpdateConfig dropped updated fields: %+v", got)
 	}
 }
 

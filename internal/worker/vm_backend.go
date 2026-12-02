@@ -84,6 +84,7 @@ func newVMBackend(workerDir string, cfg statedir.VMConfig) *VMBackend {
 // machined.service runs as User=cladefsd with ProtectSystem=strict, so image
 // tars are staged under cfg.CellRoot or <machinedImages>/hotbed.
 func machinedStoreConfig(workerDir string, cfg statedir.VMConfig, goos string) cladefs.Config {
+	cfg = machinedVMConfig(cfg, goos)
 	cellRoot := filepath.Join(workerDir, "cells")
 	if goos == "linux" {
 		cellRoot = cmp.Or(cfg.CellRoot, filepath.Join(cfg.MachinedImages, "hotbed"))
@@ -264,13 +265,20 @@ func (s vmMemoryCellStore) ForkMemoryVersion(ctx context.Context, tenant, cell, 
 }
 
 // machinedVMConfig normalizes cfg for machined: machined answers its guests'
-// DNS on their gateway (10.0.2.1), and on macOS its Hypervisor.framework VMs
-// keep DAX disabled until a fault in one stops hanging the guest (cladefs
-// board 14210). On Linux, DAX remains enabled.
+// DNS on their gateway (10.0.2.1), Linux defaults its socket and images paths
+// to machined.service's standard locations (so controller config hot-reloads
+// without local machined fields never fall back to /run/cladefsd/control.sock),
+// and on macOS its Hypervisor.framework VMs keep DAX disabled until a fault in
+// one stops hanging the guest (cladefs board 14210). On Linux, DAX remains
+// enabled.
 func machinedVMConfig(cfg statedir.VMConfig, goos string) statedir.VMConfig {
 	cfg.DNSServers = []string{vm.MachinedGateway}
-	if goos == "darwin" {
+	switch goos {
+	case "darwin":
 		cfg.DisableDAX = true
+	case "linux":
+		cfg.MachinedSock = cmp.Or(cfg.MachinedSock, vm.DefaultLinuxMachinedSock)
+		cfg.MachinedImages = cmp.Or(cfg.MachinedImages, vm.DefaultLinuxMachinedImages)
 	}
 	return cfg
 }
@@ -335,12 +343,16 @@ func (b *VMBackend) pushManagerConfig(cfg statedir.VMConfig, vcpus, memMiB int) 
 
 // UpdateConfig hot-reloads VM tuning, kernel path, guestd binary path, DNS,
 // peer address, and default-runtime flag for all subsequent VM boots and base
-// builds without disrupting running VMs.
+// builds without disrupting running VMs. Node-local machined paths and bucket
+// are preserved when omitted from remote controller config updates.
 func (b *VMBackend) UpdateConfig(cfg statedir.VMConfig) {
+	b.mu.Lock()
+	cfg.MachinedSock = cmp.Or(cfg.MachinedSock, b.cfg.MachinedSock)
+	cfg.MachinedImages = cmp.Or(cfg.MachinedImages, b.cfg.MachinedImages)
+	cfg.MachinedBucket = cmp.Or(cfg.MachinedBucket, b.cfg.MachinedBucket)
 	if b.machined != nil {
 		cfg = machinedVMConfig(cfg, goruntime.GOOS)
 	}
-	b.mu.Lock()
 	if cfg.DNSServers != nil {
 		cfg.DNSServers = slices.Clone(cfg.DNSServers)
 	}
@@ -714,7 +726,28 @@ func (b *VMBackend) provisionBaseImage(ctx context.Context, key string, spec bas
 	}); err != nil {
 		return cladefs.CellRef{}, fmt.Errorf("build VM guest base tar: %w", err)
 	}
-	ref, err := b.currentStore().ImportImage(ctx, tarPath, cfg.DiskBytes)
+	var ref cladefs.CellRef
+	var err error
+	if goruntime.GOOS == "linux" && os.Geteuid() == 0 {
+		// machined.service runs unprivileged as User=cladefsd, so its own
+		// IMPORT_FILESYSTEM_XFS falls back to mkfs.xfs -p (which rejects
+		// hardlinks and security.capability xattrs with ENOTSUP). Format the
+		// sparse XFS image here as root in a private mount namespace and stream
+		// it into machined via IMPORT_FILESYSTEM_RAW.
+		st := b.currentStore()
+		diskBytes := st.CapacityOrDefault(cfg.DiskBytes)
+		imgPath := filepath.Join(st.PickRoot(), "vm-"+key+".xfs")
+		defer os.Remove(imgPath)
+		if err := vm.BuildGuestXFSImage(ctx, tarPath, imgPath, diskBytes); err != nil {
+			return cladefs.CellRef{}, fmt.Errorf("build VM guest XFS image: %w", err)
+		}
+		_ = os.Remove(tarPath)
+		ref, err = st.ImportRawImage(ctx, imgPath, diskBytes)
+		_ = os.Remove(imgPath)
+	} else {
+		ref, err = b.currentStore().ImportImage(ctx, tarPath, cfg.DiskBytes)
+		_ = os.Remove(tarPath)
+	}
 	if err != nil {
 		return cladefs.CellRef{}, fmt.Errorf("import VM base image into cladefsd: %w", err)
 	}

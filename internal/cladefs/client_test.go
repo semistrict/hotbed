@@ -42,6 +42,7 @@ type fakeCladefs struct {
 	grantReq    *cladefsdv1.GrantRequest
 	grantSock   string
 	createReqs  []*cladefsdv1.CreateCellRequest
+	importReqs  []*cladefsdv1.ImportImageRequest
 	serveReqs   []*cladefsdv1.ServeMemoryRequest
 	cells       map[cellKey]bool
 	synced      map[cellKey]bool
@@ -73,6 +74,7 @@ func (f *fakeCladefs) Grant(_ context.Context, req *cladefsdv1.GrantRequest, _ .
 func (f *fakeCladefs) ImportImage(_ context.Context, req *cladefsdv1.ImportImageRequest, _ ...grpc.CallOption) (*cladefsdv1.ImportImageResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.importReqs = append(f.importReqs, req)
 	f.nextCell++
 	f.cells[cellKey{req.Tenant, f.nextCell}] = true
 	return &cladefsdv1.ImportImageResponse{Tenant: req.Tenant, Cell: f.nextCell}, nil
@@ -211,6 +213,20 @@ func TestStoreLifecycleAndCellIDFormat(t *testing.T) {
 	}
 	if base.HostPath != FormatCellID(base.Tenant, base.Cell) {
 		t.Fatalf("base.HostPath = %q, want %q", base.HostPath, FormatCellID(base.Tenant, base.Cell))
+	}
+	if len(api.importReqs) != 1 || api.importReqs[0].GetFilesystem() != cladefsdv1.ImportFilesystem_IMPORT_FILESYSTEM_XFS {
+		t.Fatalf("ImportImage filesystem = %v, want IMPORT_FILESYSTEM_XFS", api.importReqs)
+	}
+
+	raw, err := st.ImportRawImage(ctx, "/tmp/img.xfs", 4<<30)
+	if err != nil {
+		t.Fatalf("ImportRawImage: %v", err)
+	}
+	if raw.Cell == 0 || raw.Version == 0 || !api.synced[cellKey{raw.Tenant, raw.Cell}] {
+		t.Fatalf("unexpected raw imported CellRef: %+v", raw)
+	}
+	if len(api.importReqs) != 2 || api.importReqs[1].GetFilesystem() != cladefsdv1.ImportFilesystem_IMPORT_FILESYSTEM_RAW {
+		t.Fatalf("ImportRawImage filesystem = %v, want IMPORT_FILESYSTEM_RAW", api.importReqs)
 	}
 
 	ws, err := st.ForkVersion(ctx, base, true)
