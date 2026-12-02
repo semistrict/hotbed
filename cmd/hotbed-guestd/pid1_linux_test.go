@@ -131,6 +131,59 @@ func TestPivotToWorkspaceRootFromInitramfs(t *testing.T) {
 	}
 }
 
+func TestPivotToWorkspaceRootXFSBlockDeviceFromInitramfs(t *testing.T) {
+	var trace []string
+	devMounted := false
+	ops := pivotRootOps{
+		mount: func(source, target, fstype string, flags uintptr, data string) error {
+			trace = append(trace, fmt.Sprintf("mount:%s:%s:%s:%x:%s", source, target, fstype, flags, data))
+			if fstype == "devtmpfs" && target == "/dev" {
+				devMounted = true
+			}
+			return nil
+		},
+		mkdirAll: func(path string, perm os.FileMode) error {
+			trace = append(trace, fmt.Sprintf("mkdir:%s:%o", path, perm))
+			return nil
+		},
+		stat: func(path string) (os.FileInfo, error) {
+			if path == "/dev/vext0" && devMounted {
+				return nil, nil
+			}
+			return nil, os.ErrNotExist
+		},
+		sleep:           func(time.Duration) {},
+		chdir:           func(dir string) error { trace = append(trace, "chdir:"+dir); return nil },
+		chroot:          func(dir string) error { trace = append(trace, "chroot:"+dir); return nil },
+		unsetenv:        func(key string) error { trace = append(trace, "unsetenv:"+key); return nil },
+		rootIsInitramfs: func() (bool, error) { return true, nil },
+	}
+	pivoted, devMoved, err := pivotToWorkspaceRootWithOps(nil, "xfs:/dev/vext0:dax=always", ops)
+	if err != nil || !pivoted || !devMoved {
+		t.Fatalf("got (%v, %v, %v), want (true, true, nil)", pivoted, devMoved, err)
+	}
+	want := []string{
+		fmt.Sprintf("mount::/::%x:", syscall.MS_PRIVATE|syscall.MS_REC),
+		"mkdir:/dev:755",
+		"mount:devtmpfs:/dev:devtmpfs:0:",
+		"mount:/dev/vext0:/newroot:xfs:0:dax=always",
+		"mkdir:/newroot/dev:755",
+		fmt.Sprintf("mount:/dev:/newroot/dev::%x:", syscall.MS_MOVE),
+		"mkdir:/newroot/run:755",
+		fmt.Sprintf("mount:tmpfs:/newroot/run:tmpfs:%x:mode=755", syscall.MS_NOSUID|syscall.MS_NODEV),
+		"mkdir:/newroot/run/hotbed-tools:555",
+		fmt.Sprintf("mount:/:/newroot/run/hotbed-tools::%x:", syscall.MS_BIND),
+		"chdir:/newroot",
+		fmt.Sprintf("mount:/newroot:/::%x:", syscall.MS_MOVE),
+		"chroot:.",
+		"chdir:/",
+		"unsetenv:HOTBED_ROOT",
+	}
+	if !slices.Equal(trace, want) {
+		t.Fatalf("trace =\n%v\nwant =\n%v", trace, want)
+	}
+}
+
 func TestPivotToWorkspaceRootDevMoveFallbackAndInvalidSpec(t *testing.T) {
 	ops := pivotRootOps{
 		mount: func(source, target, fstype string, flags uintptr, data string) error {

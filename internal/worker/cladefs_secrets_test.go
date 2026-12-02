@@ -50,7 +50,7 @@ func (h *hostCladefsd) ops() *SystemUpgradeOps {
 		RestartService: func(ctx context.Context, service string) error {
 			h.mu.Lock()
 			defer h.mu.Unlock()
-			if service != "cladefsd.service" {
+			if service != defaultCladefsdService {
 				return errors.New("restarted " + service)
 			}
 			h.restarts++
@@ -239,7 +239,7 @@ func TestLinuxWorkerReportsNoDigestForFilesChangedSinceCladefsdStarted(t *testin
 	eng := openLinuxEngine(t, t.TempDir(), h)
 	defer eng.Close()
 	got := reportedStore(eng)
-	if want := h.files.Env + " changed after cladefsd.service started, which runs with what it said then"; got.GetSecretsDigest() != "" || got.GetError() != want || got.GetBucket() != "s3://old" {
+	if want := h.files.Env + " changed after " + defaultCladefsdService + " started, which runs with what it said then"; got.GetSecretsDigest() != "" || got.GetError() != want || got.GetBucket() != "s3://old" {
 		t.Fatalf("reported store = %v, want s3://old with no digest and the error %q", got, want)
 	}
 }

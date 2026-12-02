@@ -1,9 +1,12 @@
 package setup
 
 import (
+	"cmp"
 	"fmt"
 	"strconv"
 	"strings"
+
+	"github.com/semistrict/hotbed/internal/vm"
 )
 
 // SystemdWorkerUnit renders the systemd unit file for hotbed-worker.service.
@@ -11,13 +14,118 @@ func SystemdWorkerUnit(binaryPath, stateDir string) string {
 	var b strings.Builder
 	b.WriteString("[Unit]\n")
 	b.WriteString("Description=hotbed worker\n")
-	b.WriteString("After=network-online.target\n")
-	b.WriteString("Wants=network-online.target\n\n")
+	b.WriteString("After=network-online.target machined.service\n")
+	b.WriteString("Wants=network-online.target machined.service\n\n")
 	b.WriteString("[Service]\n")
 	fmt.Fprintf(&b, "ExecStart=%s serve %s\n", systemdQuote(binaryPath), systemdQuote(stateDir))
 	b.WriteString("Restart=on-failure\n")
 	b.WriteString("RestartSec=5\n")
 	b.WriteString("LimitNOFILE=1048576\n\n")
+	b.WriteString("[Install]\n")
+	b.WriteString("WantedBy=multi-user.target\n")
+	return b.String()
+}
+
+// SystemdCladefsSlice renders cladefs.slice protecting machined (and its
+// embedded cladefs daemon) from memory pressure without setting MemoryMax
+// (cladefsd's memory governor manages its own page cache and zram reclaim).
+func SystemdCladefsSlice() string {
+	return "[Unit]\n" +
+		"Description=cladefs (machined and embedded cladefsd memory protection)\n\n" +
+		"[Slice]\n" +
+		"MemoryLow=4G\n"
+}
+
+// MachinedUnitOptions configures the Linux machined.service systemd unit.
+// Zero fields use standard Linux host defaults.
+type MachinedUnitOptions struct {
+	Binary        string   // default /usr/local/bin/machined
+	Helper        string   // default /usr/local/bin/firecracker
+	Socket        string   // default /run/machined/machined.sock
+	ImagesDir     string   // default /var/lib/machined/images
+	StateDir      string   // default /run/machined/state
+	CladefsConfig string   // default /etc/cladefs/cladefs.toml
+	EnvFile       string   // default /etc/cladefs/cladefsd.env
+	MasterKeyFile string   // default /etc/cladefs/master-key
+	CgroupBase    string   // default /sys/fs/cgroup/machined-vms
+	DataRoots     []string // default [/var/lib/cladefsd]
+	User          string   // default cladefsd
+	SetupHostBin  string   // optional root ExecStartPre=+ host setup command
+}
+
+// SystemdMachinedUnit renders machined.service for a Linux worker host.
+// machined embeds cladefsd and spawns Firecracker VMs directly with TAP +
+// AF_PACKET userspace networking (machine_net) and per-VM cgroup v2 leaves.
+func SystemdMachinedUnit(opts MachinedUnitOptions) string {
+	bin := cmp.Or(opts.Binary, "/usr/local/bin/machined")
+	helper := cmp.Or(opts.Helper, "/usr/local/bin/firecracker")
+	sock := cmp.Or(opts.Socket, vm.DefaultLinuxMachinedSock)
+	images := cmp.Or(opts.ImagesDir, vm.DefaultLinuxMachinedImages)
+	state := cmp.Or(opts.StateDir, vm.DefaultLinuxMachinedState)
+	cfg := cmp.Or(opts.CladefsConfig, "/etc/cladefs/cladefs.toml")
+	envFile := cmp.Or(opts.EnvFile, "/etc/cladefs/cladefsd.env")
+	masterKey := cmp.Or(opts.MasterKeyFile, "/etc/cladefs/master-key")
+	cgBase := cmp.Or(opts.CgroupBase, vm.DefaultLinuxMachinedCgroupBase)
+	user := cmp.Or(opts.User, vm.DefaultVMUser)
+	roots := opts.DataRoots
+	if len(roots) == 0 {
+		roots = []string{"/var/lib/cladefsd"}
+	}
+	rwPaths := make([]string, 0, len(roots)+3)
+	for _, r := range roots {
+		rwPaths = append(rwPaths, systemdQuote(r))
+	}
+	rwPaths = append(rwPaths, systemdQuote("/run/machined"), systemdQuote(images), "/sys/fs/cgroup")
+
+	var b strings.Builder
+	b.WriteString("[Unit]\n")
+	b.WriteString("Description=cladefs microVM and extent daemon (machined)\n")
+	b.WriteString("After=network-online.target local-fs.target\n")
+	b.WriteString("Wants=network-online.target\n\n")
+	b.WriteString("[Service]\n")
+	b.WriteString("Type=exec\n")
+	b.WriteString("Slice=cladefs.slice\n")
+	fmt.Fprintf(&b, "User=%s\n", user)
+	fmt.Fprintf(&b, "Group=%s\n", user)
+	b.WriteString("SupplementaryGroups=kvm\n")
+	b.WriteString("AmbientCapabilities=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE CAP_NET_ADMIN CAP_NET_RAW\n")
+	b.WriteString("CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE CAP_NET_ADMIN CAP_NET_RAW\n")
+	b.WriteString("RuntimeDirectory=machined\n")
+	b.WriteString("RuntimeDirectoryMode=0750\n")
+	fmt.Fprintf(&b, "EnvironmentFile=%s\n", systemdQuote(envFile))
+	fmt.Fprintf(&b, "LoadCredential=master-key:%s\n", systemdQuote(masterKey))
+	b.WriteString("Environment=CLADEFS_MASTER_KEY_FILE=%d/master-key\n")
+	if opts.SetupHostBin != "" {
+		fmt.Fprintf(&b, "ExecStartPre=+%s\n", systemdQuote(opts.SetupHostBin))
+	}
+	fmt.Fprintf(&b, "ExecStartPre=-/bin/rm -f %s\n", systemdQuote(sock))
+	fmt.Fprintf(&b, "ExecStart=%s --socket %s --images %s --state %s --helper %s --cladefs-config %s --cgroup-base %s\n",
+		systemdQuote(bin),
+		systemdQuote(sock),
+		systemdQuote(images),
+		systemdQuote(state),
+		systemdQuote(helper),
+		systemdQuote(cfg),
+		systemdQuote(cgBase),
+	)
+	b.WriteString("MemoryLow=4G\n")
+	b.WriteString("OOMScoreAdjust=-900\n")
+	b.WriteString("LimitNOFILE=1048576\n")
+	b.WriteString("KillSignal=SIGTERM\n")
+	b.WriteString("TimeoutStopSec=90\n")
+	b.WriteString("Restart=always\n")
+	b.WriteString("RestartSec=2\n")
+	b.WriteString("NoNewPrivileges=yes\n")
+	b.WriteString("ProtectSystem=strict\n")
+	b.WriteString("ProtectHome=yes\n")
+	b.WriteString("PrivateTmp=yes\n")
+	fmt.Fprintf(&b, "ReadWritePaths=%s\n", strings.Join(rwPaths, " "))
+	b.WriteString("ProtectKernelTunables=yes\n")
+	b.WriteString("ProtectKernelModules=yes\n")
+	b.WriteString("ProtectControlGroups=no\n")
+	b.WriteString("RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK AF_PACKET\n")
+	b.WriteString("RestrictRealtime=yes\n")
+	b.WriteString("LockPersonality=yes\n\n")
 	b.WriteString("[Install]\n")
 	b.WriteString("WantedBy=multi-user.target\n")
 	return b.String()

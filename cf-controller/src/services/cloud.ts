@@ -82,9 +82,9 @@ const KEEP_DESTROYED_MS = 7 * 24 * 3_600_000;
 const JOIN_TOKEN_TTL_MS = 2 * CLOUD_BOOT_TIMEOUT_MS;
 const CLOUD_ARCH = "amd64";
 
-/** Where its cladefsd serves, as the first boot sets it up. */
-const CLADEFSD_CONTROL_SOCK = "/run/cladefsd/control.sock";
-const CLADEFSD_VM_SOCK = "/run/cladefsd/vm.sock";
+/** Where machined (embedding cladefsd) serves, as the first boot sets it up. */
+const CLADEFSD_CONTROL_SOCK = "/run/machined/machined.sock";
+const CLADEFSD_VM_SOCK = "/run/machined/machined.sock";
 
 export interface CloudDeps {
 	/** The provider, given its API key. */

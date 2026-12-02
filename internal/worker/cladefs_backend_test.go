@@ -18,37 +18,24 @@ import (
 	"github.com/semistrict/hotbed/internal/cladefs"
 	"github.com/semistrict/hotbed/internal/fake"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
-	"github.com/semistrict/hotbed/internal/unit"
 	"github.com/semistrict/hotbed/internal/runtime"
 	"github.com/semistrict/hotbed/internal/statedir"
+	"github.com/semistrict/hotbed/internal/unit"
 )
 
-// newTestCladefsCore is the core of a backend of kind, keeping its state in
-// dir and reaching cladefsd through api (and its host FUSE mount through a
-// fake, for the host-FUSE backend).
+// newTestCladefsCore is the core of a VMBackend keeping its state in dir and
+// reaching cladefsd through api.
 func newTestCladefsCore(t *testing.T, kind, dir string, api cladefsdv1.CladefsdClient) *cladefsCore {
 	t.Helper()
 	store, err := cladefs.NewStore(t.Context(), cladefs.Config{CellRoot: filepath.Join(dir, "cells")}, api, nil, nil)
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
-	var core *cladefsCore
-	switch kind {
-	case runtime.KindVM:
-		b := newVMBackend(dir, statedir.VMConfig{})
-		core = &b.cladefsCore
-	case runtime.KindCladefs:
-		store.SetMount(&fakeRetireMountClient{nextCell: 800})
-		b := newCladefsFUSEBackend(dir, statedir.CladefsFUSEConfig{
-			MountRoot:       filepath.Join(dir, "mnt"),
-			MountStoresRoot: filepath.Join(dir, "mount-stores"),
-		})
-		b.clearNosuidFn = func(string) error { return nil }
-		b.cleanupMount = func(string, bool) {}
-		core = &b.cladefsCore
-	default:
+	if kind != runtime.KindVM {
 		t.Fatalf("no cladefs backend of kind %q", kind)
 	}
+	b := newVMBackend(dir, statedir.VMConfig{})
+	core := &b.cladefsCore
 	core.store.Store(store)
 	return core
 }
@@ -65,11 +52,10 @@ func succeedingFreshen(_ context.Context, s managedFreshenSpec) (*managedFreshen
 }
 
 // A build's cell can still be busy right after what built on it let it go
-// (a VM's virtio-extent session, a FUSE mount): both backends retry making
-// its version rather than throw a finished build away. The host-FUSE one
-// once did not.
+// (a VM's virtio-extent session): the backend retries making its version
+// rather than throw a finished build away.
 func TestProjectBaseBuildRetriesABusyMakeVersion(t *testing.T) {
-	for _, kind := range []string{runtime.KindVM, runtime.KindCladefs} {
+	for _, kind := range []string{runtime.KindVM} {
 		t.Run(kind, func(t *testing.T) {
 			busy := 2
 			api := &fakeRetireCladefsClient{nextCell: 700, nextVersion: 10, makeVersionErr: func(*cladefsdv1.MakeVersionRequest) error {
@@ -102,7 +88,7 @@ func TestProjectBaseBuildRetriesABusyMakeVersion(t *testing.T) {
 // other way to run a build's freshen (the VM backend once had one, never
 // reached).
 func TestProjectBaseBuildNeedsAFreshenRunner(t *testing.T) {
-	for _, kind := range []string{runtime.KindVM, runtime.KindCladefs} {
+	for _, kind := range []string{runtime.KindVM} {
 		t.Run(kind, func(t *testing.T) {
 			api := &fakeRetireCladefsClient{nextCell: 700, nextVersion: 10}
 			core := newTestCladefsCore(t, kind, t.TempDir(), api)
@@ -240,7 +226,7 @@ func TestProjectBaseIsTheNodesWhileItPrepares(t *testing.T) {
 	origBackoff, origWait := cladefsMemoryWaitBackoff, cladefsdRestartWait
 	cladefsMemoryWaitBackoff, cladefsdRestartWait = 5*time.Millisecond, 200*time.Millisecond
 	t.Cleanup(func() { cladefsMemoryWaitBackoff, cladefsdRestartWait = origBackoff, origWait })
-	for _, kind := range []string{runtime.KindVM, runtime.KindCladefs} {
+	for _, kind := range []string{runtime.KindVM} {
 		t.Run(kind, func(t *testing.T) {
 			eng, _, _, now := newLifecycleTestEngine(t)
 			eng.mu.Lock()

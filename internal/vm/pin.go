@@ -9,37 +9,62 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	machinedv1 "github.com/semistrict/cladefs/go/machined/v1"
+
+	"github.com/semistrict/hotbed/internal/unit"
 )
 
 // vcpuThreadPrefix is how Firecracker names a vCPU's thread: "fc_vcpu 3"
 // runs vCPU 3.
 const vcpuThreadPrefix = "fc_vcpu "
 
-// PinVCPUs implements VCPUPinner: the thread of each of unit's vCPUs, found
-// by its name among the threads of its unit's cgroup, pinned to its CPU.
-func (f *firecrackerVMM) PinVCPUs(ctx context.Context, unit string, cpus []int) error {
-	st, err := f.launcher.Status(ctx, unit)
+// CanPinVCPUs reports whether this Machined instance can pin vCPU threads
+// (Linux Firecracker supports it via Machine.Pid; macOS HVF does not).
+func (d *Machined) CanPinVCPUs() bool {
+	return d.goos() == "linux"
+}
+
+// PinVCPUs implements VCPUPinner on Linux: it looks up unit's Firecracker PID
+// via machined's GetMachine RPC, places it into a no-swap leaf cgroup under
+// benchSlice (whose exclusive cpuset partition holds cpus), finds every
+// "fc_vcpu N" thread in /proc/<pid>/task, and pins vCPU i to cpus[i].
+func (d *Machined) PinVCPUs(ctx context.Context, unitName, benchSlice string, cpus []int) error {
+	if !d.CanPinVCPUs() {
+		return errors.New("vCPU pinning is only supported on Linux machined (Firecracker)")
+	}
+	got, err := d.client.GetMachine(ctx, &machinedv1.GetMachineRequest{Name: unitName})
 	if err != nil {
-		return err
+		return fmt.Errorf("inspect machine %s for vCPU pinning: %w", unitName, err)
 	}
-	if !st.Running || st.Cgroup == "" {
-		return fmt.Errorf("%s is not running in a cgroup to find its vCPUs in", unit)
+	pid := got.GetMachine().GetPid()
+	if pid == 0 {
+		return fmt.Errorf("%s has no running VM process (pid 0) to pin vCPUs of", unitName)
 	}
-	threads, err := vcpuThreads(f.root(), st.Cgroup)
+	if benchSlice != "" {
+		leaf, err := placePIDInBenchSlice(d.root(), benchSlice, unitName, pid)
+		if err != nil {
+			return err
+		}
+		d.mu.Lock()
+		d.benchLeaves[unitName] = leaf
+		d.mu.Unlock()
+	}
+	threads, err := vcpuThreadsOfPID(d.root(), pid)
 	if err != nil {
 		return err
 	}
 	if len(threads) != len(cpus) {
-		return fmt.Errorf("%s runs %d vCPU threads, not the %d it booted with", unit, len(threads), len(cpus))
+		return fmt.Errorf("%s runs %d vCPU threads, not the %d it booted with", unitName, len(threads), len(cpus))
 	}
-	pin := f.setAffinity
+	pin := d.setAffinity
 	if pin == nil {
 		pin = setThreadAffinity
 	}
 	for vcpu, cpu := range cpus {
 		tid, ok := threads[vcpu]
 		if !ok {
-			return fmt.Errorf("%s runs no thread for vCPU %d", unit, vcpu)
+			return fmt.Errorf("%s runs no thread for vCPU %d", unitName, vcpu)
 		}
 		if err := pin(tid, cpu); err != nil {
 			return fmt.Errorf("pin vCPU %d (thread %d) to CPU %d: %w", vcpu, tid, cpu, err)
@@ -48,28 +73,68 @@ func (f *firecrackerVMM) PinVCPUs(ctx context.Context, unit string, cpus []int) 
 	return nil
 }
 
-// root is where f finds /sys and /proc.
-func (f *firecrackerVMM) root() string {
-	if f.fsRoot == "" {
+// root is where d finds /sys and /proc.
+func (d *Machined) root() string {
+	if d.fsRoot == "" {
 		return "/"
 	}
-	return f.fsRoot
+	return d.fsRoot
 }
 
-// vcpuThreads is the thread of each vCPU of the VM in cgroup (a path under
-// /sys/fs/cgroup), by vCPU, as the files under root say.
-func vcpuThreads(root, cgroup string) (map[int]int, error) {
-	list, err := os.ReadFile(filepath.Join(root, "sys/fs/cgroup", cgroup, "cgroup.threads"))
+func (d *Machined) cleanupBenchLeaf(unitName string) {
+	d.mu.Lock()
+	leaf := d.benchLeaves[unitName]
+	delete(d.benchLeaves, unitName)
+	d.mu.Unlock()
+	if leaf != "" {
+		_ = os.Remove(leaf)
+	}
+}
+
+// placePIDInBenchSlice creates a leaf cgroup directory under benchSlice's
+// cgroup with memory.swap.max=0 and moves pid into it so all of Firecracker's
+// threads inherit benchSlice's exclusive cpuset partition and never swap.
+func placePIDInBenchSlice(root, benchSlice, unitName string, pid uint32) (string, error) {
+	slicePath := filepath.Join(root, "sys/fs/cgroup", unit.SliceDir(benchSlice))
+	if _, err := os.Stat(slicePath); err != nil {
+		return "", fmt.Errorf("measurement slice cgroup %s: %w", slicePath, err)
+	}
+	leaf := filepath.Join(slicePath, unitName)
+	if err := os.MkdirAll(leaf, 0o755); err != nil {
+		return "", fmt.Errorf("create measurement VM cgroup %s: %w", leaf, err)
+	}
+	// Disable swap for the measurement VM (best-effort if memory controller
+	// files are absent in a synthetic test hierarchy).
+	swapMax := filepath.Join(leaf, "memory.swap.max")
+	if _, err := os.Stat(swapMax); err == nil {
+		if err := os.WriteFile(swapMax, []byte("0\n"), 0o644); err != nil {
+			_ = os.Remove(leaf)
+			return "", fmt.Errorf("disable swap on %s: %w", leaf, err)
+		}
+	}
+	procs := filepath.Join(leaf, "cgroup.procs")
+	if err := os.WriteFile(procs, []byte(strconv.FormatUint(uint64(pid), 10)+"\n"), 0o644); err != nil {
+		_ = os.Remove(leaf)
+		return "", fmt.Errorf("move VM pid %d into measurement cgroup %s: %w", pid, leaf, err)
+	}
+	return leaf, nil
+}
+
+// vcpuThreadsOfPID finds every "fc_vcpu N" thread of pid by reading
+// <root>/proc/<pid>/task/<tid>/comm.
+func vcpuThreadsOfPID(root string, pid uint32) (map[int]int, error) {
+	taskDir := filepath.Join(root, "proc", strconv.FormatUint(uint64(pid), 10), "task")
+	entries, err := os.ReadDir(taskDir)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("list threads of VM pid %d: %w", pid, err)
 	}
 	out := map[int]int{}
-	for _, field := range strings.Fields(string(list)) {
-		tid, err := strconv.Atoi(field)
+	for _, ent := range entries {
+		tid, err := strconv.Atoi(ent.Name())
 		if err != nil {
-			return nil, fmt.Errorf("%s's cgroup.threads: %q: %w", cgroup, field, err)
+			continue
 		}
-		comm, err := os.ReadFile(filepath.Join(root, "proc", field, "comm"))
+		comm, err := os.ReadFile(filepath.Join(taskDir, ent.Name(), "comm"))
 		if errors.Is(err, fs.ErrNotExist) {
 			continue // a thread that ended meanwhile
 		}

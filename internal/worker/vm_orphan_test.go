@@ -228,7 +228,7 @@ type fakeVMLauncher struct {
 	mu      sync.Mutex
 	running map[string]bool
 	stopped []string
-	// starting, when set, is told of each Start, which then waits for gate.
+	// starting, when set, is told of each Boot, which then waits for gate.
 	starting chan string
 	gate     chan struct{}
 }
@@ -237,15 +237,26 @@ func newFakeVMLauncher() *fakeVMLauncher {
 	return &fakeVMLauncher{running: map[string]bool{}}
 }
 
-func (l *fakeVMLauncher) Start(_ context.Context, s vm.ProcessSpec) error {
+func (l *fakeVMLauncher) Boot(_ context.Context, m vm.Machine, spec vm.LaunchSpec, cfg vm.Config) (vm.Booted, error) {
 	if l.starting != nil {
-		l.starting <- s.Name
+		l.starting <- m.Unit
 		<-l.gate
 	}
+	vcpus, memMiB := spec.VCPUs, spec.MemMiB
+	if vcpus <= 0 {
+		vcpus = cfg.DefaultVCPUs
+	}
+	if memMiB <= 0 {
+		memMiB = cfg.DefaultMemMiB
+	}
 	l.mu.Lock()
-	l.running[s.Name] = true
+	l.running[m.Unit] = true
 	l.mu.Unlock()
-	return nil
+	return vm.Booted{
+		VsockUDS: filepath.Join(m.Dir, "vsock.sock"),
+		VCPUs:    vcpus,
+		MemMiB:   memMiB,
+	}, nil
 }
 
 func (l *fakeVMLauncher) Stop(_ context.Context, name string) error {
@@ -255,6 +266,8 @@ func (l *fakeVMLauncher) Stop(_ context.Context, name string) error {
 	l.mu.Unlock()
 	return nil
 }
+
+func (l *fakeVMLauncher) Kill(_ context.Context, _ string) error { return vm.ErrNoKill }
 
 func (l *fakeVMLauncher) Status(_ context.Context, name string) (vm.ProcessStatus, error) {
 	l.mu.Lock()
@@ -281,6 +294,10 @@ func (l *fakeVMLauncher) List(_ context.Context, _ string) ([]string, error) {
 	slices.Sort(out)
 	return out, nil
 }
+
+func (l *fakeVMLauncher) Adopt(vm.Machine, vm.Booted)                 {}
+func (l *fakeVMLauncher) Free(context.Context, vm.Machine, vm.Booted) {}
+func (l *fakeVMLauncher) Sweep(context.Context, map[string]bool)      {}
 
 func startFakeGuestdDialer(t *testing.T) func(string) guestd.DialFunc {
 	t.Helper()
@@ -362,9 +379,7 @@ func newTestVMBackendAt(t *testing.T, api *strictVMCladefsClient, fl *fakeVMLaun
 		DisableNetwork:  true,
 		BootTimeout:     5 * time.Second,
 		ShutdownTimeout: 200 * time.Millisecond,
-	}, vm.WithLauncher(fl), vm.WithDialerFactory(dialer), vm.WithToolsDiskBuilder(func(cacheDir, _ string) (string, error) {
-		return filepath.Join(cacheDir, "guestd-test.ext4"), nil
-	}))
+	}, vm.WithVMM(fl), vm.WithDialerFactory(dialer))
 	if err != nil {
 		t.Fatalf("vm.NewManager: %v", err)
 	}

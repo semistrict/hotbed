@@ -168,16 +168,12 @@ type EngineConfig struct {
 	// mixed vm + chroot on one node). Nil when Runtime != nil means all
 	// workspaces use Runtime.
 	RuntimeFor func(wsID string) bool
-	// VM, when non-nil, enables the cladefsd + Firecracker microVM backend
-	// alongside chroot for workspaces requesting runtime="vm" (or by default
-	// when VMConfig.Default is true).
-	VM *VMBackend
-	// CladefsFUSE, when non-nil, enables the cladefsd host-FUSE backend
-	// alongside chroot for workspaces requesting runtime="cladefs" (or by
-	// default when CladefsFUSEConfig.Default is true).
-	CladefsFUSE *CladefsFUSEBackend
-	System      System
-	Now         func() time.Time
+	// VM, when non-nil, enables the machined microVM backend alongside chroot
+	// for workspaces requesting runtime="vm" (or by default when
+	// VMConfig.Default is true).
+	VM     *VMBackend
+	System System
+	Now    func() time.Time
 	// LogLimit is what a command's log keeps once past it; zero for
 	// DefaultLogLimit.
 	LogLimit cmdlog.Limit
@@ -715,7 +711,7 @@ func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 		slog.Warn("forgetting what the node knew of its projects' setups", "err", err)
 	}
 	if cfg.VM != nil {
-		vcpus, memMiB := defaultVMSize(e.resources, cfg.VM.OnMachined())
+		vcpus, memMiB := defaultVMSize(e.resources, cfg.VM.DaemonManagedMachined())
 		cfg.VM.SetHostDefaults(vcpus, memMiB)
 		if cfg.Runtime == nil {
 			e.cfg.Runtime = cfg.VM.Runtime()
@@ -1143,7 +1139,7 @@ func (e *Engine) Sample() {
 	objStore, objErr := e.sampleObjectStore(context.Background())
 	var checkBinaryStale, binaryStale bool
 	var binaryStaleDetail string
-	if (e.cladefs() != nil && !e.onMachined()) || (e.cfg.SystemUpgradeOps != nil && e.cfg.SystemUpgradeOps.CladefsdBin != "") {
+	if (e.cladefs() != nil && !e.daemonManagedMachined()) || (e.cfg.SystemUpgradeOps != nil && e.cfg.SystemUpgradeOps.CladefsdBin != "") {
 		checkBinaryStale = true
 		binPath := defaultCladefsdBin
 		if e.cfg.SystemUpgradeOps != nil && e.cfg.SystemUpgradeOps.CladefsdBin != "" {
@@ -1151,7 +1147,7 @@ func (e *Engine) Sample() {
 		}
 		if e.cladefsdBinaryNewerThanService(context.Background(), binPath, defaultCladefsdService) {
 			binaryStale = true
-			binaryStaleDetail = fmt.Sprintf("%s on disk is newer than running %s; run `hotbed system upgrade` to restart cladefsd", binPath, defaultCladefsdService)
+			binaryStaleDetail = fmt.Sprintf("%s on disk is newer than running %s; run `hotbed system upgrade` to restart %s", binPath, defaultCladefsdService, defaultCladefsdService)
 		}
 	}
 	// The disk's free space is a statfs, read each sample: the disk hold

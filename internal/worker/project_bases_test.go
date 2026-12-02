@@ -67,10 +67,10 @@ func TestPickBase(t *testing.T) {
 	}
 }
 
-// sharingNode is a host-FUSE worker backend over a fake cladefsd, with a
-// freshen runner that records each build it runs.
+// sharingNode is a VM worker backend over a fake cladefsd, with a freshen
+// runner that records each build it runs.
 type sharingNode struct {
-	b      *CladefsFUSEBackend
+	b      *VMBackend
 	api    *fakeRetireCladefsClient
 	spec   baseimage.Spec
 	builds []managedFreshenSpec
@@ -84,20 +84,14 @@ func newSharingNode(t *testing.T, firstCell uint64) *sharingNode {
 	if err != nil {
 		t.Fatal(err)
 	}
-	store.SetMount(&fakeRetireMountClient{})
-	b := newCladefsFUSEBackend(tmp, statedir.CladefsFUSEConfig{
-		MountRoot:       filepath.Join(tmp, "mnt"),
-		MountStoresRoot: filepath.Join(tmp, "mount-stores"),
-	})
-	b.clearNosuidFn = func(string) error { return nil }
-	b.cleanupMount = func(string, bool) {}
+	b := newVMBackend(tmp, statedir.VMConfig{})
 	n := &sharingNode{
 		b:    b,
 		api:  api,
 		spec: baseimage.Spec{Image: "debian:trixie-slim", Arch: "arm64"}.Normalized(),
 	}
 	n.b.store.Store(store)
-	n.b.loadState()
+	n.b.loadCachedBases()
 	n.b.baseImages[n.b.baseKey(n.spec)] = cladefs.CellRef{Cell: firstCell - 1, Version: 1}
 	return n
 }
@@ -158,7 +152,7 @@ func TestNodesBuildOnEachOthersBases(t *testing.T) {
 		t.Fatalf("a's builds = %+v, want one cold build", a.builds)
 	}
 	fromA := a.heartbeat(t)
-	if fromA.GetCell().GetCell() != first.Ref.Cell || fromA.GetCell().GetRuntime() != runtime.KindCladefs || fromA.GetRepos()["app"] != "c1" {
+	if fromA.GetCell().GetCell() != first.Ref.Cell || fromA.GetCell().GetRuntime() != runtime.KindVM || fromA.GetRepos()["app"] != "c1" {
 		t.Fatalf("a holds %+v, want its base %d at c1", fromA, first.Ref.Cell)
 	}
 

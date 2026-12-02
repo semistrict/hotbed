@@ -36,15 +36,47 @@ func TestCopyFileAtomic(t *testing.T) {
 	}
 }
 
-// The worker unit depends only on network-online.target (no tailscaled or ZFS mounts).
+// The worker unit orders after network-online.target and machined.service
+// (no tailscaled, ZFS mounts, or hard Requires=).
 func TestSystemdWorkerUnitDependencies(t *testing.T) {
 	unit := SystemdWorkerUnit("/usr/local/bin/hotbed", "/var/lib/hotbed/worker")
-	for _, want := range []string{"After=network-online.target\n", "Wants=network-online.target\n"} {
+	for _, want := range []string{"After=network-online.target machined.service\n", "Wants=network-online.target machined.service\n"} {
 		if !strings.Contains(unit, want) {
 			t.Fatalf("unit lacks %q:\n%s", want, unit)
 		}
 	}
 	if strings.Contains(unit, "tailscaled") || strings.Contains(unit, "zfs") || strings.Contains(unit, "Requires=") {
 		t.Fatalf("unit has unexpected dependency:\n%s", unit)
+	}
+}
+
+func TestSystemdMachinedUnit(t *testing.T) {
+	slice := SystemdCladefsSlice()
+	if !strings.Contains(slice, "MemoryLow=4G") || strings.Contains(slice, "MemoryMax") {
+		t.Fatalf("cladefs.slice must set MemoryLow=4G and omit MemoryMax:\n%s", slice)
+	}
+
+	unit := SystemdMachinedUnit(MachinedUnitOptions{
+		DataRoots: []string{"/var/lib/cladefsd", "/mnt/cladefs0/cladefsd"},
+	})
+	for _, want := range []string{
+		"Slice=cladefs.slice",
+		"User=cladefsd",
+		"SupplementaryGroups=kvm",
+		"CAP_NET_ADMIN CAP_NET_RAW",
+		"RuntimeDirectory=machined",
+		"ExecStartPre=-/bin/rm -f /run/machined/machined.sock",
+		"ExecStart=/usr/local/bin/machined --socket /run/machined/machined.sock --images /var/lib/machined/images --state /run/machined/state --helper /usr/local/bin/firecracker --cladefs-config /etc/cladefs/cladefs.toml --cgroup-base /sys/fs/cgroup/machined-vms",
+		"MemoryLow=4G",
+		"ProtectControlGroups=no",
+		"RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK AF_PACKET",
+		"ReadWritePaths=/var/lib/cladefsd /mnt/cladefs0/cladefsd /run/machined /var/lib/machined/images /sys/fs/cgroup",
+	} {
+		if !strings.Contains(unit, want) {
+			t.Fatalf("machined.service lacks %q:\n%s", want, unit)
+		}
+	}
+	if strings.Contains(unit, "MemoryMax") {
+		t.Fatalf("machined.service must never set MemoryMax:\n%s", unit)
 	}
 }

@@ -25,13 +25,16 @@ import (
 
 	"github.com/semistrict/hotbed/internal/api"
 	"github.com/semistrict/hotbed/internal/statedir"
+	"github.com/semistrict/hotbed/internal/vm"
 	"github.com/semistrict/hotbed/internal/worker"
 )
 
 const (
-	linuxWorkerService  = "hotbed-worker.service"
-	systemdUnitDir      = "/etc/systemd/system"
-	installedServiceBin = "/usr/local/bin/hotbed"
+	linuxWorkerService   = "hotbed-worker.service"
+	linuxMachinedService = "machined.service"
+	linuxCladefsSlice    = "cladefs.slice"
+	systemdUnitDir       = "/etc/systemd/system"
+	installedServiceBin  = "/usr/local/bin/hotbed"
 )
 
 var (
@@ -140,6 +143,10 @@ func Setup(ctx context.Context, o Options, hc *http.Client, check worker.Check) 
 		return Result{}, err
 	}
 
+	if err := ensureMachinedService(systemdUnitDir, o.Progress); err != nil {
+		return Result{}, err
+	}
+
 	servicePath := filepath.Join(systemdUnitDir, linuxWorkerService)
 	unitText := SystemdWorkerUnit(binPath, stateDir)
 	if err := os.WriteFile(servicePath, []byte(unitText), 0o644); err != nil {
@@ -182,6 +189,35 @@ func Setup(ctx context.Context, o Options, hc *http.Client, check worker.Check) 
 			"hotbed nodes",
 		},
 	}, nil
+}
+
+// ensureMachinedService installs cladefs.slice and machined.service when
+// machined and /etc/cladefs/cladefs.toml are present on the host and
+// machined.service is not already installed (e.g. by cloud bootstrap).
+func ensureMachinedService(unitDir string, progress io.Writer) error {
+	if _, err := os.Stat("/usr/local/bin/machined"); err != nil {
+		return nil
+	}
+	if _, err := os.Stat("/etc/cladefs/cladefs.toml"); err != nil {
+		return nil
+	}
+	if err := os.MkdirAll(vm.DefaultLinuxMachinedImages, 0o755); err != nil {
+		return fmt.Errorf("create %s: %w", vm.DefaultLinuxMachinedImages, err)
+	}
+	slicePath := filepath.Join(unitDir, linuxCladefsSlice)
+	if _, err := os.Stat(slicePath); errors.Is(err, fs.ErrNotExist) {
+		if err := os.WriteFile(slicePath, []byte(SystemdCladefsSlice()), 0o644); err != nil {
+			return fmt.Errorf("write %s: %w", slicePath, err)
+		}
+	}
+	svcPath := filepath.Join(unitDir, linuxMachinedService)
+	if _, err := os.Stat(svcPath); errors.Is(err, fs.ErrNotExist) {
+		progressf(progress, "installing %s", linuxMachinedService)
+		if err := os.WriteFile(svcPath, []byte(SystemdMachinedUnit(MachinedUnitOptions{})), 0o644); err != nil {
+			return fmt.Errorf("write %s: %w", svcPath, err)
+		}
+	}
+	return nil
 }
 
 // prepareLinuxDirs ensures the directory hierarchy above stateDir is

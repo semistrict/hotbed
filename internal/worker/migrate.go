@@ -268,15 +268,9 @@ func (e *Engine) FreezeWorkspaceMigration(ctx context.Context, req *pb.FreezeWor
 			Vcpus:       int32(inst.VCPUs),
 			MemMib:      int32(inst.MemMiB),
 			CpuTemplate: inst.CPUTemplate,
-			Net: &pb.MigratedNet{
-				GuestIp:   inst.Net.GuestIP,
-				GatewayIp: inst.Net.GatewayIP,
-				Netmask:   inst.Net.Netmask,
-				GuestMac:  inst.Net.GuestMAC,
-			},
-			VmUsed:     vmUsed,
-			BootVcpus:  int32(vmBoot.VCPUs),
-			BootMemMib: int32(vmBoot.MemMiB),
+			VmUsed:      vmUsed,
+			BootVcpus:   int32(vmBoot.VCPUs),
+			BootMemMib:  int32(vmBoot.MemMiB),
 		}
 	}
 
@@ -356,15 +350,6 @@ func (e *Engine) ImportWorkspaceMigration(ctx context.Context, req *pb.ImportWor
 			dropImportedDisk()
 			return nil, api.Errorf(api.CodeInvalidArgs, "migrated VM payload for %s lacks memory cell version", wsID)
 		}
-		var prefNet vm.NetAlloc
-		if n := mvm.GetNet(); n != nil {
-			prefNet = vm.NetAlloc{
-				GuestIP:   n.GetGuestIp(),
-				GatewayIP: n.GetGatewayIp(),
-				Netmask:   n.GetNetmask(),
-				GuestMAC:  n.GetGuestMac(),
-			}
-		}
 		_, err := b.Manager().RestoreMigratedVM(ctx, vm.RestoreSpec{
 			ID:            wsID,
 			CellHostPath:  diskRef.CellID(),
@@ -376,7 +361,6 @@ func (e *Engine) ImportWorkspaceMigration(ctx context.Context, req *pb.ImportWor
 			VCPUs:         int(mvm.GetVcpus()),
 			MemMiB:        int(mvm.GetMemMib()),
 			CPUTemplate:   mvm.GetCpuTemplate(),
-			PreferredNet:  prefNet,
 		})
 		if err != nil {
 			dropImportedDisk()

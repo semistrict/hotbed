@@ -2,6 +2,7 @@ package vm
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -9,8 +10,10 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"time"
 
 	machinedv1 "github.com/semistrict/cladefs/go/machined/v1"
 	"google.golang.org/grpc"
@@ -20,25 +23,53 @@ import (
 
 	"github.com/semistrict/hotbed/internal/cladefs"
 	"github.com/semistrict/hotbed/internal/guestd"
+	"github.com/semistrict/hotbed/internal/storage"
 )
 
 // MachinedGateway is the guest's DNS server and gateway on a machined
-// machine's network (libmachine's: its guest is 10.0.2.2/30, configured by
-// the kernel command line machined writes). Its guests' /etc/resolv.conf
-// names it: machined answers their DNS, and checks what they connect to
-// against the names they resolved through it.
+// machine's network (machine_net / libmachine: its guest is 10.0.2.2/30,
+// configured by the kernel command line machined writes). Its guests'
+// /etc/resolv.conf names it: machined answers their DNS, and checks what
+// they connect to against the names they resolved through it.
 const MachinedGateway = "10.0.2.1"
 
-// machinedRootTag is the extent store device machined mounts a machine's root
-// cell on (MachineSpec.root).
+// machinedRootTag is the extent store device tag machined mounts a machine's
+// root cell on (MachineSpec.root).
 const machinedRootTag = "root"
 
-// Machined runs hotbed's VMs as machined's machines: one per VM, each in a
-// helper process of machined's own, booted from its workspace's cell of
-// machined's embedded cladefs daemon (whose Cladefsd service, on the same
-// socket, hotbed makes its cells with). Its machines outlive the worker (they
-// are machined's), so a restarted worker takes them back as it would
-// Firecracker's units.
+// machinedRootBlockDev is the guest block device path for F_DISK XFS cells
+// served by machined (cladefs 6abea749c+).
+const machinedRootBlockDev = "/dev/vext0"
+
+const memoryBackendConnectDeadline = 15 * time.Second
+
+// MachinedOption configures optional Machined VMM behavior.
+type MachinedOption func(*Machined)
+
+// WithMachinedMemoryCells configures Machined to allocate and serve per-VM
+// ephemeral memory cells via store (with sockets and migration state files
+// placed in sockDir, e.g. filepath.Dir(machinedSock)) so VMs can be
+// live-migrated through machined's snapshot/restore RPCs. When unset, machined
+// auto-creates and cleans up its own ephemeral memory cells on Linux.
+func WithMachinedMemoryCells(store MemoryCellStore, sockDir string) MachinedOption {
+	return func(d *Machined) {
+		d.memCells = store
+		d.memSockDir = sockDir
+	}
+}
+
+// WithMachinedGOOS overrides runtime.GOOS for platform-specific VM spec and
+// boot-arg decisions (used by unit tests).
+func WithMachinedGOOS(goos string) MachinedOption {
+	return func(d *Machined) { d.targetGOOS = goos }
+}
+
+// Machined runs hotbed's VMs as machined's machines on both Linux
+// (Firecracker) and macOS (libmachine/HVF): one per VM, booted from its
+// workspace's cell of machined's embedded cladefs daemon (whose Cladefsd
+// service, on the same socket, hotbed makes its cells with). Its machines
+// outlive the worker (they are machined's), so a restarted worker takes them
+// back via Reconnect.
 type Machined struct {
 	client machinedv1.MachinedClient
 	// images is machined's images directory (its --images): kernels and
@@ -46,14 +77,41 @@ type Machined struct {
 	// hotbed-guestd boots from are made in it.
 	images string
 
-	mu       sync.Mutex
-	consoles map[string]context.CancelFunc // unit -> its console's copy
+	memCells   MemoryCellStore
+	memSockDir string
+	targetGOOS string
+
+	// fsRoot is where PinVCPUs finds /sys and /proc ("" for /), and
+	// setAffinity how it pins a thread to a CPU (nil for the kernel's):
+	// tests' own.
+	fsRoot      string
+	setAffinity func(tid, cpu int) error
+
+	mu          sync.Mutex
+	consoles    map[string]context.CancelFunc // unit -> its console's copy
+	benchLeaves map[string]string             // unit -> bench cgroup leaf dir to remove in Free
 }
 
 // NewMachined runs VMs on the machined client talks to, whose images
 // directory is images.
-func NewMachined(client machinedv1.MachinedClient, images string) *Machined {
-	return &Machined{client: client, images: images, consoles: map[string]context.CancelFunc{}}
+func NewMachined(client machinedv1.MachinedClient, images string, opts ...MachinedOption) *Machined {
+	d := &Machined{
+		client:      client,
+		images:      images,
+		consoles:    map[string]context.CancelFunc{},
+		benchLeaves: map[string]string{},
+	}
+	for _, opt := range opts {
+		opt(d)
+	}
+	return d
+}
+
+func (d *Machined) goos() string {
+	if d.targetGOOS != "" {
+		return d.targetGOOS
+	}
+	return runtime.GOOS
 }
 
 // DialMachined connects to machined's API on its Unix socket: Machined, and
@@ -77,7 +135,7 @@ func (d *Machined) Boot(ctx context.Context, m Machine, spec LaunchSpec, cfg Con
 	if !ok {
 		return Booted{}, fmt.Errorf("vm %s: %q is no cell ID (TENANT/CELL)", m.ID, spec.CellHostPath)
 	}
-	kernel, err := d.image(cfg.KernelPath)
+	kernel, err := d.ensureImage(cfg.KernelPath)
 	if err != nil {
 		return Booted{}, fmt.Errorf("vm %s: kernel: %w", m.ID, err)
 	}
@@ -89,39 +147,76 @@ func (d *Machined) Boot(ctx context.Context, m Machine, spec LaunchSpec, cfg Con
 	if err != nil {
 		return Booted{}, fmt.Errorf("vm %s: initramfs: %w", m.ID, err)
 	}
+
+	goos := d.goos()
 	vcpus, memMiB := cfg.size(spec)
+	if goos == "linux" {
+		vcpus = min(vcpus, MaxFirecrackerVCPUs)
+		memMiB = min(memMiB, MaxFirecrackerMemMiB)
+	}
+
+	var memCell, memSock string
+	freeMem := func() {
+		wakeAndRemoveMemorySock(memSock)
+		if memCell != "" {
+			cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			d.deleteMemoryCell(cctx, m.ID, memCell)
+			cancel()
+		}
+	}
+	if d.memCells != nil && d.memSockDir != "" {
+		memCell, err = d.memCells.CreateMemoryCell(ctx, uint64(memMiB)<<20)
+		if err != nil {
+			return Booted{}, fmt.Errorf("vm %s: create ephemeral memory cell: %w", m.ID, err)
+		}
+		memSock = memoryBackendSocketPath(d.memSockDir, m.ID)
+		_ = os.Remove(memSock)
+		if err := d.memCells.ServeMemoryCell(ctx, memCell, memSock, memoryBackendConnectDeadline); err != nil {
+			freeMem()
+			return Booted{}, fmt.Errorf("vm %s: serve memory cell %s: %w", m.ID, memCell, err)
+		}
+	}
+
+	// On Linux, leave RootDaxWindowBytes = 0 so machined auto-sizes pmem to
+	// the root cell's capacity aligned to 2 MiB (avoiding guest struct page
+	// OOM on small VMs and avoiding rejecting legacy sparse DAX configs).
+	var daxWindow uint64
+	if goos != "linux" {
+		daxWindow = cfg.DAXWindowBytes
+	}
+
 	machine := &machinedv1.MachineSpec{
 		Vcpus:       uint32(vcpus),
 		MemoryBytes: uint64(memMiB) << 20,
 		Boot: &machinedv1.Boot{
 			Kernel:      kernel,
 			Initramfs:   initramfs,
-			CommandLine: strings.Join(machinedBootArgs(cfg, spec), " "),
+			CommandLine: strings.Join(machinedBootArgsForOS(cfg, spec, goos, vcpus), " "),
 		},
-		Root:               &machinedv1.Cell{Tenant: tenant, Cell: cell},
-		VsockListenPorts:   []uint32{guestd.GitAuthPort},
-		Labels:             map[string]string{"hotbed-vm": m.ID},
-		RootDaxWindowBytes: cfg.DAXWindowBytes,
-		Balloon:            true,
-		// /dev/kvm in the guest, as on Linux nodes, so Firecracker and
-		// guest tests run on Macs too (issue 33). A Mac without EL2
-		// (before M3) refuses the machine rather than boot one without.
-		NestedVirtualization: true,
+		Root:                &machinedv1.Cell{Tenant: tenant, Cell: cell},
+		VsockListenPorts:    []uint32{guestd.GitAuthPort},
+		Labels:              map[string]string{"hotbed-vm": m.ID},
+		RootDaxWindowBytes:  daxWindow,
+		Balloon:             true,
+		MemoryBackendSocket: memSock,
+		// /dev/kvm in the guest on Apple silicon (issue 33); Linux Firecracker
+		// machined rejects nested_virtualization=true with FailedPrecondition.
+		NestedVirtualization: goos == "darwin",
 	}
 	if !cfg.DisableNetwork && !spec.DisableNet {
 		// Anywhere on the internet; hotbed's guests reach the host's
 		// services over vsock, not the network.
-		machine.Network = &machinedv1.Network{Egress: []*machinedv1.EgressRule{{
-			Action: machinedv1.EgressAction_EGRESS_ACTION_ALLOW, Host: "*",
-		}}}
+		machine.Network = machinedDefaultNetwork()
 	}
 
 	// A machine of this name machined still has stopped (a worker that died
 	// before deleting it): its VM is gone, so it is deleted and made again.
 	if err := d.Stop(ctx, m.Unit); err != nil {
+		freeMem()
 		return Booted{}, fmt.Errorf("vm %s: remove its old machine: %w", m.ID, err)
 	}
 	if _, err := d.client.CreateMachine(ctx, &machinedv1.CreateMachineRequest{Name: m.Unit, Spec: machine}); err != nil {
+		freeMem()
 		return Booted{}, fmt.Errorf("vm %s: create machine: %w", m.ID, err)
 	}
 	started, err := d.client.StartMachine(ctx, &machinedv1.StartMachineRequest{Name: m.Unit})
@@ -129,23 +224,66 @@ func (d *Machined) Boot(ctx context.Context, m Machine, spec LaunchSpec, cfg Con
 		if derr := d.Stop(context.WithoutCancel(ctx), m.Unit); derr != nil {
 			slog.Error("delete a machine that failed to start", "vm", m.ID, "err", derr)
 		}
+		freeMem()
 		return Booted{}, fmt.Errorf("vm %s: start machine: %w", m.ID, err)
 	}
 	d.copyConsole(m)
-	return Booted{VsockUDS: started.GetMachine().GetVsockSocket(), VCPUs: vcpus, MemMiB: memMiB}, nil
+	return Booted{
+		VsockUDS:          started.GetMachine().GetVsockSocket(),
+		MemoryCell:        memCell,
+		MemoryBackendSock: memSock,
+		VCPUs:             vcpus,
+		MemMiB:            memMiB,
+		CPUTemplate:       cfg.CPUTemplate,
+	}, nil
 }
 
-// machinedBootArgs is the kernel command line of a machine for spec, after
-// machined's own (its root's, the network's) and libmachine's (the console).
+func machinedDefaultNetwork() *machinedv1.Network {
+	return &machinedv1.Network{Egress: []*machinedv1.EgressRule{{
+		Action: machinedv1.EgressAction_EGRESS_ACTION_ALLOW, Host: "*",
+	}}}
+}
+
+// machinedBootArgs is the kernel command line of a machine for spec on the
+// current OS.
 func machinedBootArgs(cfg Config, spec LaunchSpec) []string {
-	args := []string{
-		"reboot=k",
-		"panic=1",
-		"psi=1",
-		"rdinit=/hotbed-guestd",
-		"HOTBED_ROOT=cladefs:" + machinedRootTag,
-	}
 	vcpus, _ := cfg.size(spec)
+	if runtime.GOOS == "linux" {
+		vcpus = min(vcpus, MaxFirecrackerVCPUs)
+	}
+	return machinedBootArgsForOS(cfg, spec, runtime.GOOS, vcpus)
+}
+
+// machinedBootArgsForOS is the kernel command line of a machine for spec on
+// goos, appended after machined's own prefix (on Linux: console=ttyS0 reboot=k
+// panic=-1 8250.nr_uarts=1 i8042.noaux i8042.nokbd root=/dev/vext0
+// rootfstype=xfs rootflags=dax=always rw rootwait [ip=10.0.2.2::10.0.2.1:...]).
+// Because initramfs runs rdinit=/hotbed-guestd, HOTBED_ROOT tells PID 1 how
+// to mount and switch_root onto the workspace cell.
+func machinedBootArgsForOS(cfg Config, spec LaunchSpec, goos string, vcpus int) []string {
+	var args []string
+	if goos == "linux" {
+		rootSpec := "xfs:" + machinedRootBlockDev + ":dax=always"
+		if cfg.DisableDAX {
+			rootSpec = "xfs:" + machinedRootBlockDev
+		}
+		args = []string{
+			"panic=1",
+			"psi=1",
+			"tsc=reliable",
+			"no_timer_check",
+			"rdinit=/hotbed-guestd",
+			"HOTBED_ROOT=" + rootSpec,
+		}
+	} else {
+		args = []string{
+			"reboot=k",
+			"panic=1",
+			"psi=1",
+			"rdinit=/hotbed-guestd",
+			"HOTBED_ROOT=cladefs:" + machinedRootTag,
+		}
+	}
 	args = append(args, guestdBootParams(cfg, vcpus)...)
 	if extra := strings.TrimSpace(spec.ExtraBootArgs); extra != "" {
 		args = append(args, extra)
@@ -160,6 +298,58 @@ func (d *Machined) image(path string) (string, error) {
 		return "", fmt.Errorf("%s is not in machined's images directory %s", path, d.images)
 	}
 	return rel, nil
+}
+
+// ensureImage returns path's relative name under d.images, staging an external
+// kernel (such as a worker-cached artifact or /var/lib/cladefs/vmlinux on
+// Linux) into <images>/hotbed/kernel-<sha16> when path lies outside d.images.
+// Never uses symlinks because machined rejects symlinks escaping --images.
+func (d *Machined) ensureImage(path string) (string, error) {
+	if rel, err := d.image(path); err == nil {
+		return rel, nil
+	}
+	shaHex, _, err := hashFileSHA256(path)
+	if err != nil {
+		return "", fmt.Errorf("stage %s into machined's images directory %s: %w", path, d.images, err)
+	}
+	stageDir := filepath.Join(d.images, "hotbed")
+	if err := os.MkdirAll(stageDir, 0o755); err != nil {
+		return "", fmt.Errorf("create %s: %w", stageDir, err)
+	}
+	dst := filepath.Join(stageDir, "kernel-"+shaHex[:16])
+	if info, err := os.Stat(dst); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
+		return d.image(dst)
+	}
+	if err := copyFileAtomicMode(path, dst, 0o644); err != nil {
+		return "", fmt.Errorf("stage %s into %s: %w", path, dst, err)
+	}
+	return d.image(dst)
+}
+
+func copyFileAtomicMode(src, dst string, mode os.FileMode) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	tmp, err := os.CreateTemp(filepath.Dir(dst), "."+filepath.Base(dst)+".*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := io.Copy(tmp, in); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, dst)
 }
 
 // copyConsole appends m's console's output to its console log while its
@@ -227,7 +417,7 @@ func (d *Machined) Stop(ctx context.Context, unit string) error {
 	return err
 }
 
-// Kill is Stop's: machined ends a machine's helper process when it stops it.
+// Kill is Stop's: machined ends a machine's VM process when it stops it.
 func (d *Machined) Kill(context.Context, string) error { return ErrNoKill }
 
 func (d *Machined) Status(ctx context.Context, unit string) (ProcessStatus, error) {
@@ -288,7 +478,276 @@ func (d *Machined) List(ctx context.Context, _ string) ([]string, error) {
 
 func (d *Machined) Adopt(m Machine, _ Booted) { d.copyConsole(m) }
 
-// Free has nothing to do: a machine holds nothing past Stop's delete.
-func (d *Machined) Free(context.Context, Machine, Booted) {}
+// Free releases any caller-managed memory cell/socket and measurement cgroup
+// leaf once m's VM has stopped.
+func (d *Machined) Free(ctx context.Context, m Machine, b Booted) {
+	d.cleanupBenchLeaf(m.Unit)
+	wakeAndRemoveMemorySock(b.MemoryBackendSock)
+	if b.MemoryCell != "" {
+		d.deleteMemoryCell(ctx, m.ID, b.MemoryCell)
+	}
+}
 
 func (d *Machined) Sweep(context.Context, map[string]bool) {}
+
+// SupportsLiveMigration reports whether this Machined instance is wired with a
+// MemoryCellMigrator and socket directory for live cross-node migration.
+func (d *Machined) SupportsLiveMigration(Config) bool {
+	if d.memCells == nil || d.memSockDir == "" {
+		return false
+	}
+	_, ok := d.memCells.(MemoryCellMigrator)
+	return ok
+}
+
+func (d *Machined) PromoteMemoryCell(ctx context.Context, cellID string, token uint64) error {
+	mig, ok := d.memCells.(MemoryCellMigrator)
+	if !ok {
+		return ErrLiveMigrationUnsupported
+	}
+	return mig.PromoteMemoryCell(ctx, cellID, token)
+}
+
+func (d *Machined) SyncMemoryCell(ctx context.Context, cellID string) error {
+	mig, ok := d.memCells.(MemoryCellMigrator)
+	if !ok {
+		return ErrLiveMigrationUnsupported
+	}
+	return mig.SyncMemoryCell(ctx, cellID)
+}
+
+func (d *Machined) PreCopySnapshot(ctx context.Context, m Machine, _ Booted) (PersistedMemory, error) {
+	if _, err := d.client.PauseMachine(ctx, &machinedv1.PauseMachineRequest{Name: m.Unit}); err != nil {
+		return PersistedMemory{}, fmt.Errorf("vm %s: pause for pre-copy: %w", m.ID, err)
+	}
+	snapPath := migrationStatePath(d.memSockDir, m.Dir, m.ID, "precopy")
+	_ = os.Remove(snapPath)
+	resp, snapErr := d.client.SnapshotMachine(ctx, &machinedv1.SnapshotMachineRequest{
+		Name:         m.Unit,
+		SnapshotPath: snapPath,
+		ForMigration: true,
+	})
+	_ = os.Remove(snapPath)
+	_, resumeErr := d.client.ResumeMachine(context.WithoutCancel(ctx), &machinedv1.ResumeMachineRequest{Name: m.Unit})
+	if snapErr != nil {
+		if resumeErr != nil {
+			slog.Error("resume VM after failed pre-copy snapshot", "vm", m.ID, "err", resumeErr)
+		}
+		return PersistedMemory{}, fmt.Errorf("vm %s: pre-copy snapshot: %w", m.ID, snapErr)
+	}
+	if resumeErr != nil {
+		return PersistedMemory{}, fmt.Errorf("vm %s: resume after pre-copy snapshot: %w", m.ID, resumeErr)
+	}
+	return persistedMemoryFromSnapshot(resp), nil
+}
+
+func (d *Machined) FreezeForMigration(ctx context.Context, m Machine, _ Booted) (FrozenVMState, error) {
+	if _, err := d.client.PauseMachine(ctx, &machinedv1.PauseMachineRequest{Name: m.Unit}); err != nil {
+		return FrozenVMState{}, fmt.Errorf("vm %s: pause for migration: %w", m.ID, err)
+	}
+	snapPath := migrationStatePath(d.memSockDir, m.Dir, m.ID, "migrate")
+	_ = os.Remove(snapPath)
+	resp, err := d.client.SnapshotMachine(ctx, &machinedv1.SnapshotMachineRequest{
+		Name:         m.Unit,
+		SnapshotPath: snapPath,
+		ForMigration: true,
+	})
+	if err != nil {
+		_ = os.Remove(snapPath)
+		if _, rerr := d.client.ResumeMachine(context.WithoutCancel(ctx), &machinedv1.ResumeMachineRequest{Name: m.Unit}); rerr != nil {
+			slog.Error("resume VM after failed migration snapshot", "vm", m.ID, "err", rerr)
+		}
+		return FrozenVMState{}, fmt.Errorf("vm %s: migration snapshot: %w", m.ID, err)
+	}
+	stateBytes, err := os.ReadFile(snapPath)
+	_ = os.Remove(snapPath)
+	if err != nil {
+		if _, rerr := d.client.ResumeMachine(context.WithoutCancel(ctx), &machinedv1.ResumeMachineRequest{Name: m.Unit}); rerr != nil {
+			slog.Error("resume VM after reading migration state failed", "vm", m.ID, "err", rerr)
+		}
+		return FrozenVMState{}, fmt.Errorf("vm %s: read migration snapshot state: %w", m.ID, err)
+	}
+	if _, err := d.client.ReleaseMachineCells(ctx, &machinedv1.ReleaseMachineCellsRequest{Name: m.Unit}); err != nil {
+		if _, rerr := d.client.ResumeMachine(context.WithoutCancel(ctx), &machinedv1.ResumeMachineRequest{Name: m.Unit}); rerr != nil {
+			slog.Error("resume VM after ReleaseMachineCells failed", "vm", m.ID, "err", rerr)
+		}
+		return FrozenVMState{}, fmt.Errorf("vm %s: release root cell on paused VM: %w", m.ID, err)
+	}
+	return FrozenVMState{VMStateBytes: stateBytes, Memory: persistedMemoryFromSnapshot(resp)}, nil
+}
+
+func (d *Machined) AbortFrozenMigration(ctx context.Context, m Machine, _ Booted) error {
+	if _, err := d.client.ReopenMachineCells(ctx, &machinedv1.ReopenMachineCellsRequest{Name: m.Unit}); err != nil {
+		return fmt.Errorf("vm %s: reopen root cell on abort: %w", m.ID, err)
+	}
+	if _, err := d.client.ResumeMachine(ctx, &machinedv1.ResumeMachineRequest{Name: m.Unit}); err != nil {
+		return fmt.Errorf("vm %s: resume VM on abort: %w", m.ID, err)
+	}
+	return nil
+}
+
+func (d *Machined) RestoreMigrated(ctx context.Context, m Machine, spec RestoreSpec, cfg Config) (Booted, error) {
+	if len(spec.VMStateBytes) == 0 {
+		return Booted{}, fmt.Errorf("vm %s: RestoreSpec.VMStateBytes is empty", m.ID)
+	}
+	tenant, cell, ok := cladefs.ParseCellID(spec.CellHostPath)
+	if !ok {
+		return Booted{}, fmt.Errorf("vm %s: %q is no cell ID (TENANT/CELL)", m.ID, spec.CellHostPath)
+	}
+	memMig, ok := d.memCells.(MemoryCellMigrator)
+	if !ok || d.memSockDir == "" {
+		return Booted{}, fmt.Errorf("vm %s: %w (no MemoryCellMigrator)", m.ID, ErrLiveMigrationUnsupported)
+	}
+
+	var memCell, memSock, statePath string
+	freeResources := func() {
+		if statePath != "" {
+			_ = os.Remove(statePath)
+		}
+		wakeAndRemoveMemorySock(memSock)
+		if memCell != "" {
+			cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			d.deleteMemoryCell(cctx, m.ID, memCell)
+			cancel()
+		}
+	}
+
+	var err error
+	memCell, err = memMig.ForkMemoryVersion(ctx, spec.MemTenant, spec.MemCell, spec.MemVersion)
+	if err != nil {
+		freeResources()
+		return Booted{}, fmt.Errorf("vm %s: fork memory version %d/%d@%d: %w", m.ID, spec.MemTenant, spec.MemCell, spec.MemVersion, err)
+	}
+	memSock = memoryBackendSocketPath(d.memSockDir, m.ID)
+	_ = os.Remove(memSock)
+	if err := memMig.ServeMemoryCell(ctx, memCell, memSock, memoryBackendConnectDeadline); err != nil {
+		freeResources()
+		return Booted{}, fmt.Errorf("vm %s: serve forked memory cell %s: %w", m.ID, memCell, err)
+	}
+
+	statePath = migrationStatePath(d.memSockDir, m.Dir, m.ID, "restore")
+	if err := os.WriteFile(statePath, spec.VMStateBytes, 0o644); err != nil {
+		freeResources()
+		return Booted{}, fmt.Errorf("vm %s: write restore state: %w", m.ID, err)
+	}
+
+	if err := d.Stop(ctx, m.Unit); err != nil {
+		freeResources()
+		return Booted{}, fmt.Errorf("vm %s: remove old machine before restore: %w", m.ID, err)
+	}
+
+	req := &machinedv1.RestoreMachineRequest{
+		Name:                m.Unit,
+		SnapshotPath:        statePath,
+		MemoryBackendSocket: memSock,
+		Root:                &machinedv1.Cell{Tenant: tenant, Cell: cell},
+		VsockListenPorts:    []uint32{guestd.GitAuthPort},
+		Labels:              map[string]string{"hotbed-vm": m.ID},
+		Resume:              true,
+	}
+	if !cfg.DisableNetwork && !spec.DisableNet {
+		req.Network = machinedDefaultNetwork()
+	}
+	restored, err := d.client.RestoreMachine(ctx, req)
+	_ = os.Remove(statePath)
+	statePath = ""
+	if err != nil {
+		freeResources()
+		return Booted{}, fmt.Errorf("vm %s: restore machine: %w", m.ID, err)
+	}
+	d.copyConsole(m)
+	rm := restored.GetMachine()
+	vcpus := spec.VCPUs
+	if vcpus <= 0 {
+		vcpus = int(rm.GetSpec().GetVcpus())
+	}
+	memMiB := spec.MemMiB
+	if memMiB <= 0 {
+		memMiB = int(rm.GetSpec().GetMemoryBytes() >> 20)
+	}
+	return Booted{
+		VsockUDS:          rm.GetVsockSocket(),
+		MemoryCell:        memCell,
+		MemoryBackendSock: memSock,
+		VCPUs:             vcpus,
+		MemMiB:            memMiB,
+		CPUTemplate:       spec.CPUTemplate,
+	}, nil
+}
+
+func persistedMemoryFromSnapshot(resp *machinedv1.SnapshotMachineResponse) PersistedMemory {
+	return PersistedMemory{
+		Tenant:    resp.GetMemoryTenant(),
+		Cell:      resp.GetMemoryCell(),
+		Version:   resp.GetMemoryVersion(),
+		Ephemeral: resp.GetMemoryEphemeral(),
+	}
+}
+
+// memoryBackendSocketPath returns a unique Unix socket path inside sockDir
+// (e.g. /run/machined) bounded well below Linux's 108-byte sun_path limit.
+func memoryBackendSocketPath(sockDir, vmID string) string {
+	var b strings.Builder
+	for i := 0; i < len(vmID) && b.Len() < 16; i++ {
+		c := vmID[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+			b.WriteByte(c)
+		}
+	}
+	if b.Len() == 0 {
+		b.WriteString("vm")
+	}
+	var rnd [4]byte
+	_, _ = rand.Read(rnd[:])
+	return filepath.Join(sockDir, fmt.Sprintf("mem-%s-%x.sock", b.String(), rnd))
+}
+
+func migrationStatePath(sockDir, vmDir, vmID, kind string) string {
+	dir := sockDir
+	if dir == "" {
+		dir = vmDir
+	}
+	var rnd [4]byte
+	_, _ = rand.Read(rnd[:])
+	return filepath.Join(dir, fmt.Sprintf("%s-%s-%x.state", kind, vmID, rnd))
+}
+
+// wakeAndRemoveMemorySock wakes cladefsd's ServeMemory accept loop immediately
+// so it drops the cell handle before DeleteMemoryCell instead of waiting for
+// memoryBackendConnectDeadline if the VM exited before connecting.
+func wakeAndRemoveMemorySock(sockPath string) {
+	if sockPath == "" {
+		return
+	}
+	if c, err := net.DialTimeout("unix", sockPath, 500*time.Millisecond); err == nil {
+		_ = c.Close()
+	}
+	_ = os.Remove(sockPath)
+}
+
+func (d *Machined) deleteMemoryCell(ctx context.Context, vmID, cellID string) {
+	if d.memCells == nil || cellID == "" {
+		return
+	}
+	backoff := 25 * time.Millisecond
+	var lastErr error
+	for attempt := range 8 {
+		err := d.memCells.DeleteMemoryCell(ctx, cellID)
+		if err == nil {
+			return
+		}
+		lastErr = err
+		if !errors.Is(err, storage.ErrBusy) || attempt == 7 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			lastErr = ctx.Err()
+			goto logErr
+		case <-time.After(backoff):
+			backoff *= 2
+		}
+	}
+logErr:
+	slog.Warn("delete ephemeral VM memory cell failed", "vm", vmID, "cell", cellID, "err", lastErr)
+}

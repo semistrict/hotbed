@@ -256,7 +256,7 @@ func TestConfigSyncerHotReloadsManagedArtifactsAndRestartsOnStructuralChange(t *
 		DefaultVCPUs:   4,
 		DefaultMemMiB:  4096,
 		DisableNetwork: true,
-	})
+	}, vm.WithVMM(newFakeVMLauncher()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -308,17 +308,13 @@ func TestConfigSyncerHotReloadsManagedArtifactsAndRestartsOnStructuralChange(t *
 	}
 
 	// Verify VMBackend and vm.Manager received the new kernel, guestd, and vCPUs live.
-	fc := mgr.BuildFirecrackerConfig(vm.LaunchSpec{
-		ID:            "ws-1",
-		CellHostPath:  "/cell",
-		CladefsVMSock: "/run/vm.sock",
-	}, 3, "/vsock.sock", vm.NetAlloc{})
-	if fc.MachineConfig.VCPUCount != 8 || fc.MachineConfig.MemSizeMiB != 12288 {
-		t.Fatalf("Firecracker machine config = %+v, want 8 vcpus / 12288 MiB", fc.MachineConfig)
+	mc := mgr.Config()
+	if mc.DefaultVCPUs != 8 || mc.DefaultMemMiB != 12288 {
+		t.Fatalf("VM manager config = %+v, want 8 vcpus / 12288 MiB", mc)
 	}
-	gotKernel, err := os.ReadFile(fc.BootSource.KernelImagePath)
+	gotKernel, err := os.ReadFile(mc.KernelPath)
 	if err != nil || string(gotKernel) != string(kernelBytes) {
-		t.Fatalf("Firecracker kernel %q = %q (%v), want %q", fc.BootSource.KernelImagePath, gotKernel, err, kernelBytes)
+		t.Fatalf("VM manager kernel %q = %q (%v), want %q", mc.KernelPath, gotKernel, err, kernelBytes)
 	}
 	gotGuestd, err := os.ReadFile(vmb.configSnapshot().GuestdBin)
 	if err != nil || string(gotGuestd) != string(guestdBytes) {
@@ -490,6 +486,7 @@ func TestConfigSyncerKeepsMachinedPairedKernelPath(t *testing.T) {
 			Default:        true,
 			MachinedSock:   filepath.Join(workerDir, "machined.sock"),
 			MachinedImages: filepath.Join(workerDir, "artifacts"),
+			MachinedBucket: "s3://cells",
 			KernelPath:     pairedKernel,
 		},
 	}
@@ -588,7 +585,7 @@ func TestDefaultVMSizeAndHostDefaults(t *testing.T) {
 	mgr, err := vm.NewManager(vm.Config{
 		RunDir:         filepath.Join(workerDir, "vms"),
 		DisableNetwork: true,
-	})
+	}, vm.WithVMM(newFakeVMLauncher()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -598,23 +595,23 @@ func TestDefaultVMSizeAndHostDefaults(t *testing.T) {
 	if got := vmb.EffectiveMemMiB(); got != 188*1024 {
 		t.Fatalf("EffectiveMemMiB = %d, want %d", got, 188*1024)
 	}
-	fc := mgr.BuildFirecrackerConfig(vm.LaunchSpec{ID: "ws-1", CellHostPath: "/c", CladefsVMSock: "/s", ToolsDiskPath: "/t"}, 3, "/v", vm.NetAlloc{})
-	if fc.MachineConfig.VCPUCount != 32 || fc.MachineConfig.MemSizeMiB != 188*1024 {
-		t.Fatalf("default FC config = (%d, %d MiB), want (32, %d MiB)", fc.MachineConfig.VCPUCount, fc.MachineConfig.MemSizeMiB, 188*1024)
+	mc := mgr.Config()
+	if mc.DefaultVCPUs != 32 || mc.DefaultMemMiB != 188*1024 {
+		t.Fatalf("default VM config = (%d, %d MiB), want (32, %d MiB)", mc.DefaultVCPUs, mc.DefaultMemMiB, 188*1024)
 	}
 
 	// Hot-reloading config with unset vcpus/mem keeps host defaults.
 	vmb.UpdateConfig(statedir.VMConfig{Enabled: true, Default: true})
-	fc = mgr.BuildFirecrackerConfig(vm.LaunchSpec{ID: "ws-2", CellHostPath: "/c", CladefsVMSock: "/s", ToolsDiskPath: "/t"}, 3, "/v", vm.NetAlloc{})
-	if fc.MachineConfig.VCPUCount != 32 || fc.MachineConfig.MemSizeMiB != 188*1024 {
-		t.Fatalf("after empty UpdateConfig = (%d, %d MiB), want (32, %d MiB)", fc.MachineConfig.VCPUCount, fc.MachineConfig.MemSizeMiB, 188*1024)
+	mc = mgr.Config()
+	if mc.DefaultVCPUs != 32 || mc.DefaultMemMiB != 188*1024 {
+		t.Fatalf("after empty UpdateConfig = (%d, %d MiB), want (32, %d MiB)", mc.DefaultVCPUs, mc.DefaultMemMiB, 188*1024)
 	}
 
 	// Explicit per-node override (e.g. vm1 vcpus=6) takes precedence over host defaults.
 	vmb.UpdateConfig(statedir.VMConfig{Enabled: true, Default: true, VCPUs: 6})
-	fc = mgr.BuildFirecrackerConfig(vm.LaunchSpec{ID: "ws-3", CellHostPath: "/c", CladefsVMSock: "/s", ToolsDiskPath: "/t"}, 3, "/v", vm.NetAlloc{})
-	if fc.MachineConfig.VCPUCount != 6 || fc.MachineConfig.MemSizeMiB != 188*1024 {
-		t.Fatalf("after override UpdateConfig = (%d, %d MiB), want (6, %d MiB)", fc.MachineConfig.VCPUCount, fc.MachineConfig.MemSizeMiB, 188*1024)
+	mc = mgr.Config()
+	if mc.DefaultVCPUs != 6 || mc.DefaultMemMiB != 188*1024 {
+		t.Fatalf("after override UpdateConfig = (%d, %d MiB), want (6, %d MiB)", mc.DefaultVCPUs, mc.DefaultMemMiB, 188*1024)
 	}
 }
 

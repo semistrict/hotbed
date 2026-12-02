@@ -2,6 +2,8 @@ package vm
 
 import (
 	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
@@ -10,9 +12,28 @@ import (
 	"strings"
 )
 
-// maxCachedInitramfses bounds the old guestd-*.cpio kept beside the newest:
-// machines already running keep theirs open.
-const maxCachedInitramfses = 4
+const (
+	// toolsDirName is reserved under Manager Config.RunDir (legacy tools disk cache).
+	toolsDirName = "_tools"
+
+	// maxCachedInitramfses bounds the old guestd-*.cpio kept beside the newest:
+	// machines already running keep theirs open.
+	maxCachedInitramfses = 4
+)
+
+func hashFileSHA256(path string) (string, int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", 0, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	if err != nil {
+		return "", 0, err
+	}
+	return hex.EncodeToString(h.Sum(nil)), n, nil
+}
 
 // EnsureInitramfs builds (or reuses, by hotbed-guestd's SHA-256) an initramfs
 // in dir holding /hotbed-guestd, /dev/console, and the mount points it needs:

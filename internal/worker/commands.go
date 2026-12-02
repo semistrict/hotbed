@@ -230,7 +230,7 @@ func (e *Engine) checkVMRequestLocked(req *pb.RunCommandRequest) error {
 		return api.Errorf(api.CodeInvalidArgs, "--vm-cpus %d: %s has %d CPUs", req.VmCpus, e.cfg.Host, cpus).
 			WithSuggestion(fmt.Sprintf("ask for 1 to %d, or omit --vm-cpus (hotbed nodes lists each node's CPUs)", cpus))
 	}
-	if req.VmCpus > vm.MaxFirecrackerVCPUs && !e.onMachined() {
+	if req.VmCpus > vm.MaxFirecrackerVCPUs && !e.daemonManagedMachined() {
 		return api.Errorf(api.CodeInvalidArgs, "--vm-cpus %d: a Firecracker VM takes at most %d vCPUs", req.VmCpus, vm.MaxFirecrackerVCPUs).
 			WithSuggestion(fmt.Sprintf("ask for 1 to %d, or omit --vm-cpus", vm.MaxFirecrackerVCPUs))
 	}

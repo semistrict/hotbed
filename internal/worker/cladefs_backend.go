@@ -2521,11 +2521,8 @@ func (c *cladefsCore) reconnectStore(ctx context.Context, ccfg cladefs.Config, p
 
 // cladefs returns the cladefs backend cfg runs on, or nil.
 func (cfg *EngineConfig) cladefs() cladefsBackend {
-	switch {
-	case cfg.VM != nil:
+	if cfg.VM != nil {
 		return cfg.VM
-	case cfg.CladefsFUSE != nil:
-		return cfg.CladefsFUSE
 	}
 	return nil
 }

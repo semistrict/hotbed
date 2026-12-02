@@ -41,21 +41,16 @@ func IsProvisioningID(id string) bool {
 
 // Instance represents one live VM backing a workspace.
 type Instance struct {
-	ID            string
-	UnitName      string
-	Dir           string
-	CellPath       string
-	CladefsVMSock  string
-	VsockUDS       string
-	APISock        string
-	ConsoleLog     string
-	// FirecrackerLog is Firecracker's own log; "" under machined.
-	FirecrackerLog string
-	GuestCID       uint32
-	Net            NetAlloc
-	Client         *guestd.Client
-	StartedAt      time.Time
-	ToolsDiskPath     string
+	ID                string
+	UnitName          string
+	Dir               string
+	CellPath          string
+	CladefsVMSock     string
+	VsockUDS          string
+	ConsoleLog        string
+	GuestCID          uint32
+	Client            *guestd.Client
+	StartedAt         time.Time
 	MemoryCell        string
 	MemoryBackendSock string
 	// VCPUs and MemMiB are the size it booted at, as its guest sees it.
@@ -77,8 +72,7 @@ type Instance struct {
 type BootTimes struct {
 	// Prepare is its directory and metadata.
 	Prepare time.Duration
-	// Launch is its VMM's boot: a Firecracker process's network tap, tools
-	// disk, config and systemd unit, or machined's machine.
+	// Launch is its VMM's boot (machined's CreateMachine + StartMachine).
 	Launch time.Duration
 	// Guest is from the process starting to hotbed-guestd answering: the
 	// guest kernel's boot, its init, and guestd's start.
@@ -98,24 +92,20 @@ func (b BootTimes) String() string {
 // vmMeta is persisted to <RunDir>/<id>/meta.json so hotbed-worker can reconnect
 // to surviving VMs across worker restarts without disrupting them.
 type vmMeta struct {
-	ID             string    `json:"id"`
-	UnitName       string    `json:"unitName"`
-	CellPath       string    `json:"cellPath"`
-	CladefsVMSock  string    `json:"cladefsVMSock,omitempty"`
-	VsockUDS       string    `json:"vsockUDS"`
-	APISock        string    `json:"apiSock,omitempty"`
-	ConsoleLog     string    `json:"consoleLog"`
-	FirecrackerLog string    `json:"firecrackerLog,omitempty"`
-	GuestCID       uint32    `json:"guestCID"`
-	Net            NetAlloc  `json:"net"`
-	StartedAt      time.Time `json:"startedAt"`
-	ToolsDiskPath     string    `json:"toolsDiskPath,omitempty"`
+	ID                string    `json:"id"`
+	UnitName          string    `json:"unitName"`
+	CellPath          string    `json:"cellPath"`
+	CladefsVMSock     string    `json:"cladefsVMSock,omitempty"`
+	VsockUDS          string    `json:"vsockUDS"`
+	ConsoleLog        string    `json:"consoleLog"`
+	GuestCID          uint32    `json:"guestCID"`
+	StartedAt         time.Time `json:"startedAt"`
 	MemoryCell        string    `json:"memoryCell,omitempty"`
 	MemoryBackendSock string    `json:"memoryBackendSock,omitempty"`
-	VCPUs          int       `json:"vcpus,omitempty"`
-	MemMiB         int       `json:"memMiB,omitempty"`
-	CPUTemplate    string    `json:"cpuTemplate,omitempty"`
-	BenchCPUs      string    `json:"benchCPUs,omitempty"`
+	VCPUs             int       `json:"vcpus,omitempty"`
+	MemMiB            int       `json:"memMiB,omitempty"`
+	CPUTemplate       string    `json:"cpuTemplate,omitempty"`
+	BenchCPUs         string    `json:"benchCPUs,omitempty"`
 }
 
 const (
@@ -152,23 +142,14 @@ type Manager struct {
 type ManagerOption func(*managerOptions)
 
 type managerOptions struct {
-	vmm         VMM
-	launcher    Launcher
-	dialerFn    func(vsockUDS string) guestd.DialFunc
-	toolsDiskFn func(cacheDir, guestdBin string) (string, error)
-	memCells    MemoryCellStore
+	vmm      VMM
+	dialerFn func(vsockUDS string) guestd.DialFunc
 }
 
-// WithVMM runs the manager's VMs on v (machined's, Machined) instead of
-// Firecracker; WithLauncher and WithToolsDiskBuilder are then Firecracker's,
-// unused.
+// WithVMM sets the VMM implementation that runs the manager's VMs (e.g.
+// Machined in production, or a fake VMM in tests). Required by NewManager.
 func WithVMM(v VMM) ManagerOption {
 	return func(o *managerOptions) { o.vmm = v }
-}
-
-// WithLauncher replaces Firecracker's default SystemdLauncher.
-func WithLauncher(l Launcher) ManagerOption {
-	return func(o *managerOptions) { o.launcher = l }
 }
 
 // WithDialerFactory overrides how a VM's guestd.DialFunc is constructed from its
@@ -177,21 +158,8 @@ func WithDialerFactory(fn func(vsockUDS string) guestd.DialFunc) ManagerOption {
 	return func(o *managerOptions) { o.dialerFn = fn }
 }
 
-// WithToolsDiskBuilder overrides how Firecracker's read-only hotbed-tools
-// disk image is built from cfg.GuestdBin (default: EnsureToolsDisk).
-func WithToolsDiskBuilder(fn func(cacheDir, guestdBin string) (string, error)) ManagerOption {
-	return func(o *managerOptions) { o.toolsDiskFn = fn }
-}
-
-// WithMemoryCells wires a cladefs memory-cell store into Firecracker's VMM so
-// Firecracker builds requiring memory-cell (cladefs-78575dda+) get an ephemeral
-// memory cell per boot and delete it on VM stop/reap.
-func WithMemoryCells(store MemoryCellStore) ManagerOption {
-	return func(o *managerOptions) { o.memCells = store }
-}
-
-// NewManager creates a VM manager rooted at cfg.RunDir, whose VMs are
-// Firecracker's unless WithVMM says otherwise.
+// NewManager creates a VM manager rooted at cfg.RunDir, running VMs on the
+// VMM provided via WithVMM.
 func NewManager(cfg Config, opts ...ManagerOption) (*Manager, error) {
 	cfg = cfg.Normalized()
 	if cfg.RunDir == "" {
@@ -206,8 +174,6 @@ func NewManager(cfg Config, opts ...ManagerOption) (*Manager, error) {
 		return nil, fmt.Errorf("vm: create RunDir %s: %w", cfg.RunDir, err)
 	}
 	o := managerOptions{
-		launcher:    SystemdLauncher{},
-		toolsDiskFn: EnsureInitramfs,
 		dialerFn: func(uds string) guestd.DialFunc {
 			return guestd.FirecrackerVsockDialer(uds)
 		},
@@ -216,14 +182,7 @@ func NewManager(cfg Config, opts ...ManagerOption) (*Manager, error) {
 		opt(&o)
 	}
 	if o.vmm == nil {
-		fc := &firecrackerVMM{launcher: o.launcher, toolsDiskFn: o.toolsDiskFn, memCells: o.memCells}
-		if !cfg.DisableNetwork {
-			fc.net, err = NewNetManager(cfg.BridgeName, cfg.BridgeCIDR, cfg.VMUser)
-			if err != nil {
-				return nil, err
-			}
-		}
-		o.vmm = fc
+		return nil, errors.New("vm: WithVMM is required (use vm.NewMachined)")
 	}
 	return &Manager{
 		cfg:       cfg,
@@ -249,10 +208,6 @@ func (inst *Instance) machine() Machine {
 func (inst *Instance) booted() Booted {
 	return Booted{
 		VsockUDS:          inst.VsockUDS,
-		APISock:           inst.APISock,
-		Net:               inst.Net,
-		ToolsDiskPath:     inst.ToolsDiskPath,
-		FirecrackerLog:    inst.FirecrackerLog,
 		MemoryCell:        inst.MemoryCell,
 		MemoryBackendSock: inst.MemoryBackendSock,
 		VCPUs:             inst.VCPUs,
@@ -268,10 +223,6 @@ func (meta vmMeta) machine(dir string) Machine {
 func (meta vmMeta) booted() Booted {
 	return Booted{
 		VsockUDS:          meta.VsockUDS,
-		APISock:           meta.APISock,
-		Net:               meta.Net,
-		ToolsDiskPath:     meta.ToolsDiskPath,
-		FirecrackerLog:    meta.FirecrackerLog,
 		MemoryCell:        meta.MemoryCell,
 		MemoryBackendSock: meta.MemoryBackendSock,
 		VCPUs:             meta.VCPUs,
@@ -287,11 +238,15 @@ func (m *Manager) configSnapshot() Config {
 	return m.cfg
 }
 
-// UpdateConfig hot-reloads VM launch settings (kernel, guestd, firecracker
-// binary, vCPUs, memory, disk, DAX window, cache type, DNS) for all subsequent
-// VM boots without disrupting running Firecracker instances. Structural manager
-// fields (RunDir, Slice, BenchSlice, BridgeName, BridgeCIDR, DisableNetwork, GitAuthHostSock)
-// are preserved when unset in cfg.
+// Config returns a snapshot of the manager's current VM launch configuration.
+func (m *Manager) Config() Config {
+	return m.configSnapshot()
+}
+
+// UpdateConfig hot-reloads VM launch settings (kernel, guestd, vCPUs, memory,
+// disk, DAX, DNS) for all subsequent VM boots without disrupting running VMs.
+// Structural manager fields (RunDir, Slice, BenchSlice, DisableNetwork,
+// GitAuthHostSock) are preserved when unset in cfg.
 func (m *Manager) UpdateConfig(cfg Config) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -301,12 +256,6 @@ func (m *Manager) UpdateConfig(cfg Config) {
 	}
 	if cfg.BenchSlice == "" {
 		cfg.BenchSlice = m.cfg.BenchSlice
-	}
-	if cfg.BridgeName == "" {
-		cfg.BridgeName = m.cfg.BridgeName
-	}
-	if cfg.BridgeCIDR == "" {
-		cfg.BridgeCIDR = m.cfg.BridgeCIDR
 	}
 	if cfg.GitAuthHostSock == "" {
 		cfg.GitAuthHostSock = m.cfg.GitAuthHostSock
@@ -412,15 +361,13 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 	}
 	launched := time.Now()
 	boot.Launch = launched.Sub(launching)
-	meta.VsockUDS, meta.APISock, meta.Net, meta.ToolsDiskPath, meta.FirecrackerLog, meta.MemoryCell, meta.MemoryBackendSock, meta.VCPUs, meta.MemMiB, meta.CPUTemplate =
-		b.VsockUDS, b.APISock, b.Net, b.ToolsDiskPath, b.FirecrackerLog, b.MemoryCell, b.MemoryBackendSock, b.VCPUs, b.MemMiB, b.CPUTemplate
+	meta.VsockUDS, meta.MemoryCell, meta.MemoryBackendSock, meta.VCPUs, meta.MemMiB, meta.CPUTemplate =
+		b.VsockUDS, b.MemoryCell, b.MemoryBackendSock, b.VCPUs, b.MemMiB, b.CPUTemplate
 
 	// Until the VM is confirmed gone, keep its metadata for the orphan
 	// reaper: stop it on any failure from here on.
 	stopOnErr := func(err error) (*Instance, error) {
 		stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), m.stopTimeout())
-		// How it ended, before stopping it clears that (systemd's
-		// reset-failed).
 		preSt, _ := m.vmm.Status(stopCtx, mach.Unit)
 		stopErr := m.forceStopUnit(stopCtx, mach.Unit)
 		cancel()
@@ -447,7 +394,7 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 	}
 
 	client := guestd.NewClient(m.dialerFn(b.VsockUDS))
-	checks, err := m.waitHealthy(ctx, mach.Unit, mach.ConsoleLog, b.FirecrackerLog, client)
+	checks, err := m.waitHealthy(ctx, mach.Unit, mach.ConsoleLog, client)
 	boot.Guest, boot.HealthChecks = time.Since(launched), checks
 	if err != nil {
 		if gaBridge != nil {
@@ -466,28 +413,24 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 	}
 
 	inst := &Instance{
-		ID:             spec.ID,
-		UnitName:       mach.Unit,
-		Dir:            mach.Dir,
-		CellPath:       spec.CellHostPath,
-		CladefsVMSock:  spec.CladefsVMSock,
-		VsockUDS:       b.VsockUDS,
-		APISock:        b.APISock,
-		ConsoleLog:     mach.ConsoleLog,
-		FirecrackerLog: b.FirecrackerLog,
-		GuestCID:       cid,
-		Net:            b.Net,
-		Client:         client,
-		StartedAt:      now,
-		ToolsDiskPath:     b.ToolsDiskPath,
+		ID:                spec.ID,
+		UnitName:          mach.Unit,
+		Dir:               mach.Dir,
+		CellPath:          spec.CellHostPath,
+		CladefsVMSock:     spec.CladefsVMSock,
+		VsockUDS:          b.VsockUDS,
+		ConsoleLog:        mach.ConsoleLog,
+		GuestCID:          cid,
+		Client:            client,
+		StartedAt:         now,
 		MemoryCell:        b.MemoryCell,
 		MemoryBackendSock: b.MemoryBackendSock,
-		VCPUs:          b.VCPUs,
-		MemMiB:         b.MemMiB,
-		CPUTemplate:    b.CPUTemplate,
-		BenchCPUs:      spec.BenchCPUs,
-		Boot:           boot,
-		gitAuth:        gaBridge,
+		VCPUs:             b.VCPUs,
+		MemMiB:            b.MemMiB,
+		CPUTemplate:       b.CPUTemplate,
+		BenchCPUs:         spec.BenchCPUs,
+		Boot:              boot,
+		gitAuth:           gaBridge,
 	}
 	slog.Info("vm booted", "vm", spec.ID, "vcpus", b.VCPUs, "mem_mib", b.MemMiB, "total", boot.Total(),
 		"prepare", boot.Prepare, "launch", boot.Launch, "guest", boot.Guest, "health_checks", boot.HealthChecks)
@@ -501,11 +444,10 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 
 // benchPin checks a measurement's VM can boot as spec asks, before
 // anything of it starts, and says how to pin its vCPUs once its guest runs:
-// nil for a VM that is no measurement's. A measurement's VM runs in
-// cfg.BenchSlice, which its isolation makes a cpuset partition of spec's
-// CPUs, so its every thread (vCPUs, Firecracker's own, its device queues)
-// runs on them alone; each vCPU is pinned to one of them besides, so the
-// guest's CPU i is the same host CPU from run to run.
+// nil for a VM that is no measurement's. A measurement's VM is moved into
+// cfg.BenchSlice (whose isolation makes it a cpuset partition of spec's CPUs,
+// with swap disabled), and each vCPU is pinned to one of them, so the guest's
+// CPU i is the same host CPU from run to run.
 func (m *Manager) benchPin(spec LaunchSpec, cfg Config) (func(ctx context.Context, unit string, vcpus int) error, error) {
 	if spec.BenchCPUs == "" {
 		return nil, nil
@@ -524,11 +466,11 @@ func (m *Manager) benchPin(spec LaunchSpec, cfg Config) (func(ctx context.Contex
 		return nil, fmt.Errorf("a measurement's VM of %d vCPUs is more than its %d measurement CPUs (%s)", vcpus, len(cpus), cpus)
 	}
 	p, ok := m.vmm.(VCPUPinner)
-	if !ok {
+	if !ok || !p.CanPinVCPUs() {
 		return nil, errors.New("its VMM cannot pin vCPUs, which a measurement's VM needs")
 	}
 	return func(ctx context.Context, unit string, vcpus int) error {
-		return p.PinVCPUs(ctx, unit, cpus[:vcpus])
+		return p.PinVCPUs(ctx, unit, cfg.BenchSlice, cpus[:vcpus])
 	}, nil
 }
 
@@ -538,7 +480,7 @@ func (m *Manager) benchPin(spec LaunchSpec, cfg Config) (func(ctx context.Contex
 // there, past a flat 30 s: issue 39), so it waits as long as the console
 // advances, up to BootLimit, and gives up once the console has been silent
 // for BootTimeout: a guest that hangs, whose console's last lines say where.
-func (m *Manager) waitHealthy(ctx context.Context, unitName, consoleLog, fcLog string, client *guestd.Client) (int, error) {
+func (m *Manager) waitHealthy(ctx context.Context, unitName, consoleLog string, client *guestd.Client) (int, error) {
 	start := time.Now()
 	limit := start.Add(m.cfg.BootLimit)
 	console := consoleProgress{path: consoleLog, at: start}
@@ -568,15 +510,13 @@ func (m *Manager) waitHealthy(ctx context.Context, unitName, consoleLog, fcLog s
 		}
 		lastErr = err
 
-		// Fail fast if the VM already exited (e.g. Firecracker's exit
-		// 158/159, a bad config, or a clean guest exit/reboot whose
-		// RemainAfterExit=no transient systemd unit has already unloaded).
+		// Fail fast if the VM already exited.
 		if st, serr := m.vmm.Status(ctx, unitName); serr == nil {
 			if st.Loaded && st.Exited {
-				return checks, formatBootFailure(st.Why(), consoleLog, fcLog)
+				return checks, formatBootFailure(st.Why(), consoleLog)
 			}
 			if !st.Loaded {
-				return checks, formatBootFailure("VM exited before hotbed-guestd became ready (unit unloaded)", consoleLog, fcLog)
+				return checks, formatBootFailure("VM exited before hotbed-guestd became ready (unit unloaded)", consoleLog)
 			}
 		}
 
@@ -585,10 +525,10 @@ func (m *Manager) waitHealthy(ctx context.Context, unitName, consoleLog, fcLog s
 		switch {
 		case now.Sub(console.at) >= m.cfg.BootTimeout:
 			return checks, formatBootFailure(fmt.Sprintf("timed out waiting for hotbed-guestd: the guest's console has been silent for %s, %s into its boot (last err: %v)",
-				now.Sub(console.at).Round(time.Second), now.Sub(start).Round(time.Second), lastErr), consoleLog, fcLog)
+				now.Sub(console.at).Round(time.Second), now.Sub(start).Round(time.Second), lastErr), consoleLog)
 		case now.After(limit):
 			return checks, formatBootFailure(fmt.Sprintf("timed out waiting for hotbed-guestd after %s, while the guest's console still advanced (last err: %v)",
-				m.cfg.BootLimit, lastErr), consoleLog, fcLog)
+				m.cfg.BootLimit, lastErr), consoleLog)
 		}
 		select {
 		case <-ctx.Done():
@@ -617,15 +557,11 @@ func (c *consoleProgress) advanced(now time.Time) {
 	}
 }
 
-func formatBootFailure(base, consoleLog, fcLog string) error {
+func formatBootFailure(base, consoleLog string) error {
 	var b strings.Builder
 	b.WriteString(base)
 	if tail := readTail(consoleLog, 2048); tail != "" {
 		b.WriteString("\nconsole tail:\n")
-		b.WriteString(tail)
-	}
-	if tail := readTail(fcLog, 2048); tail != "" {
-		b.WriteString("\nfirecracker log tail:\n")
 		b.WriteString(tail)
 	}
 	return errors.New(b.String())
@@ -724,27 +660,23 @@ func (m *Manager) Reconnect(ctx context.Context) (int, error) {
 		}
 
 		inst := &Instance{
-			ID:             meta.ID,
-			UnitName:       meta.UnitName,
-			Dir:            vmDir,
-			CellPath:       meta.CellPath,
-			CladefsVMSock:  meta.CladefsVMSock,
-			VsockUDS:       meta.VsockUDS,
-			APISock:        meta.APISock,
-			ConsoleLog:     meta.ConsoleLog,
-			FirecrackerLog: meta.FirecrackerLog,
-			GuestCID:       meta.GuestCID,
-			Net:            meta.Net,
-			Client:         client,
-			StartedAt:      meta.StartedAt,
-			ToolsDiskPath:     meta.ToolsDiskPath,
+			ID:                meta.ID,
+			UnitName:          meta.UnitName,
+			Dir:               vmDir,
+			CellPath:          meta.CellPath,
+			CladefsVMSock:     meta.CladefsVMSock,
+			VsockUDS:          meta.VsockUDS,
+			ConsoleLog:        meta.ConsoleLog,
+			GuestCID:          meta.GuestCID,
+			Client:            client,
+			StartedAt:         meta.StartedAt,
 			MemoryCell:        meta.MemoryCell,
 			MemoryBackendSock: meta.MemoryBackendSock,
-			VCPUs:          meta.VCPUs,
-			MemMiB:         meta.MemMiB,
-			CPUTemplate:    meta.CPUTemplate,
-			BenchCPUs:      meta.BenchCPUs,
-			gitAuth:        gaBridge,
+			VCPUs:             meta.VCPUs,
+			MemMiB:            meta.MemMiB,
+			CPUTemplate:       meta.CPUTemplate,
+			BenchCPUs:         meta.BenchCPUs,
+			gitAuth:           gaBridge,
 		}
 		m.mu.Lock()
 		m.instances[meta.ID] = inst

@@ -12,15 +12,29 @@ import (
 	"github.com/semistrict/hotbed/internal/statedir"
 )
 
-// A worker on machined runs only on the cluster's cladefs bucket: one told
-// none refuses to start, before it reaches machined, rather than keep cells
-// in a bucket of machined's own.
+// A macOS worker on daemon-managed machined runs only on the cluster's cladefs
+// bucket: one told none refuses to start, before it reaches machined, rather
+// than keep cells in a bucket of machined's own.
 func TestOpenVMBackendRefusesMachinedOffTheClustersBucket(t *testing.T) {
-	_, err := OpenVMBackend(t.Context(), t.TempDir(), statedir.VMConfig{
+	_, err := openVMBackendForOS(t.Context(), t.TempDir(), statedir.VMConfig{
 		Enabled: true, MachinedSock: "/nonexistent/machined.sock", MachinedImages: t.TempDir(),
-	}, "", "")
+	}, "", "", "darwin")
 	if api.CodeOf(err) != api.CodeNotInitialized {
-		t.Fatalf("OpenVMBackend without vm.machinedBucket: %v, want NOT_INITIALIZED", err)
+		t.Fatalf("openVMBackendForOS(darwin) without vm.machinedBucket: %v, want NOT_INITIALIZED", err)
+	}
+}
+
+func TestMachinedVMConfigDisablesDAXOnlyOnDarwin(t *testing.T) {
+	linuxCfg := machinedVMConfig(statedir.VMConfig{Enabled: true}, "linux")
+	if linuxCfg.DisableDAX {
+		t.Fatal("machinedVMConfig(linux) must keep DAX enabled")
+	}
+	if len(linuxCfg.DNSServers) != 1 || linuxCfg.DNSServers[0] != "10.0.2.1" {
+		t.Fatalf("machinedVMConfig(linux) DNSServers = %v, want [10.0.2.1]", linuxCfg.DNSServers)
+	}
+	darwinCfg := machinedVMConfig(statedir.VMConfig{Enabled: true}, "darwin")
+	if !darwinCfg.DisableDAX {
+		t.Fatal("machinedVMConfig(darwin) must set DisableDAX = true")
 	}
 }
 

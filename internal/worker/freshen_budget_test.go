@@ -222,9 +222,7 @@ func stubbedVMBackend(t *testing.T, apiClient *fakeRetireCladefsClient, imageCel
 	mgr, err := vm.NewManager(vm.Config{
 		RunDir:         filepath.Join(tmp, "vms"),
 		DisableNetwork: true,
-	}, vm.WithLauncher(failingVMLauncher{}), vm.WithToolsDiskBuilder(func(string, string) (string, error) {
-		return filepath.Join(tmp, "tools.ext4"), nil
-	}))
+	}, vm.WithVMM(failingVMLauncher{}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -372,123 +370,6 @@ func TestVMBackendFreshenCapFallbackAndDedupe(t *testing.T) {
 	res6, err := b.ensureProjectBase(ctx, projFixed, map[string]string{"app": "c2"}, nil, spec, nil, nil, nil, runFreshen, opts(true))
 	if err != nil || res6.Base.BaseID == res1.Base.BaseID || res6.Note != "" || runs.Load() != 3 {
 		t.Fatalf("after fix = (%+v, %v, runs=%d), want new warm base", res6, err, runs.Load())
-	}
-}
-
-func TestCladefsFUSEBackendFreshenCapFallbackAndDedupe(t *testing.T) {
-	ctx := context.Background()
-	tmp := t.TempDir()
-	apiClient := &fakeRetireCladefsClient{nextCell: 2000, nextVersion: 20}
-	mnt := &fakeRetireMountClient{}
-	cstore, err := cladefs.NewStore(ctx, cladefs.Config{CellRoot: filepath.Join(tmp, "cells")}, apiClient, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cstore.SetMount(mnt)
-	b := newCladefsFUSEBackend(tmp, statedir.CladefsFUSEConfig{})
-	b.mountRoot = filepath.Join(tmp, "mnt")
-	b.mountStoresRoot = filepath.Join(tmp, "mount-stores")
-	b.clearNosuidFn = func(string) error { return nil }
-	b.cleanupMount = func(string, bool) {}
-	b.store.Store(cstore)
-	spec := baseimage.Spec{Image: "debian:trixie-slim", Arch: "arm64"}.Normalized()
-	baseKey := b.baseKey(spec)
-	b.baseImages[baseKey] = cladefs.CellRef{Tenant: 0, Cell: 1900, Version: 1}
-
-	now := time.Unix(1795600000, 0)
-	budget := newFreshenBudget(nil, nil)
-	proj := &pb.HostedProject{
-		Name:  "demo",
-		Repos: []*pb.Repo{{Id: "app", Url: "https://example.invalid/app.git", Branch: "main"}},
-		Steps: []*pb.Step{{Name: "build", Hash: "h1", Script: "echo ok", EveryPull: true}},
-	}
-
-	var runs atomic.Int32
-	var failNext atomic.Bool
-	runFreshen := func(_ context.Context, s managedFreshenSpec) (*managedFreshenHandle, error) {
-		runs.Add(1)
-		if failNext.Load() {
-			return &managedFreshenHandle{
-				baseID: s.BaseID,
-				cmdID:  "f-fuse-fail",
-				stubResult: &managedFreshenResult{
-					BaseID:           s.BaseID,
-					CommandID:        "f-fuse-fail",
-					State:            failed,
-					Reason:           "killed by the OOM killer",
-					ActiveRunSeconds: 120,
-					Started:          true,
-				},
-			}, nil
-		}
-		return &managedFreshenHandle{
-			baseID: s.BaseID,
-			cmdID:  "f-fuse-ok",
-			stubResult: &managedFreshenResult{
-				BaseID:           s.BaseID,
-				CommandID:        "f-fuse-ok",
-				RepoHeads:        s.Heads,
-				State:            succeeded,
-				ActiveRunSeconds: 45,
-				Started:          true,
-			},
-		}, nil
-	}
-
-	opts := func(allowBG bool) ensureBaseOpts {
-		return ensureBaseOpts{
-			Budget:          budget,
-			Now:             func() time.Time { return now },
-			AllowBackground: allowBG,
-		}
-	}
-
-	// 1. Cold build succeeds with Runtime="cladefs".
-	res1, err := b.ensureProjectBase(ctx, proj, map[string]string{"app": "c1"}, nil, spec, nil, nil, nil, runFreshen, opts(true))
-	if err != nil || runs.Load() != 1 {
-		t.Fatalf("cold cladefs ensureProjectBase = (%+v, %v, runs=%d)", res1, err, runs.Load())
-	}
-	if _, _, held, _ := b.HeartbeatMeta(); len(held) != 1 || held[0].GetCell().GetRuntime() != runtime.KindCladefs {
-		t.Fatalf("held bases = %+v, want runtime=cladefs", held)
-	}
-
-	// 2. OOM failure on structural step change falls back to warm base and suppresses retry!
-	proj2 := &pb.HostedProject{
-		Name:  "demo",
-		Repos: proj.Repos,
-		Steps: []*pb.Step{{Name: "build", Hash: "h2", Script: "oom", EveryPull: true}},
-	}
-	failNext.Store(true)
-	res2, err := b.ensureProjectBase(ctx, proj2, map[string]string{"app": "c2"}, nil, spec, nil, nil, nil, runFreshen, opts(true))
-	if err != nil || res2.Base.BaseID != res1.Base.BaseID || !strings.Contains(res2.Note, "killed by the OOM killer") {
-		t.Fatalf("cladefs OOM fallback = (%+v, %v), want warm fallback with OOM note", res2, err)
-	}
-	// Immediate concurrent/follow-up caller gets warm fallback with zero retry!
-	res3, err := b.ensureProjectBase(ctx, proj2, map[string]string{"app": "c2"}, nil, spec, nil, nil, nil, runFreshen, opts(true))
-	if err != nil || res3.Base.BaseID != res1.Base.BaseID || runs.Load() != 2 {
-		t.Fatalf("cladefs dedupe = (%+v, %v, runs=%d), want runs=2", res3, err, runs.Load())
-	}
-
-	// 3. Even a brand-new commit during 15m failure backoff does NOT retry!
-	res4, err := b.ensureProjectBase(ctx, proj2, map[string]string{"app": "c3"}, nil, spec, nil, nil, nil, runFreshen, opts(true))
-	if err != nil || res4.Base.BaseID != res1.Base.BaseID || runs.Load() != 2 {
-		t.Fatalf("cladefs new-commit during backoff = (%+v, %v, runs=%d), want runs=2", res4, err, runs.Load())
-	}
-
-	// 4. R2 shared base adoption (Fast Path 2) clears local failure state at 0 build cost!
-	recipeC3 := projectRecipe(fuseFlavor.recipeTag, baseKey, proj2, map[string]string{"app": "c3"})
-	adopted, err := b.ensureProjectBase(ctx, proj2, map[string]string{"app": "c3"}, &pb.SharedBase{Cell: &pb.CladefsCell{
-		Project: "demo",
-		Arch:    "arm64",
-		BaseId:  "demo-fuse-adopted",
-		Recipe:  recipeC3,
-		Runtime: runtime.KindCladefs,
-		Tenant:  0,
-		Cell:    7777,
-		Version: 99,
-	}}, spec, nil, nil, nil, runFreshen, opts(true))
-	if err != nil || adopted.Base.BaseID != "demo-fuse-adopted" || runs.Load() != 2 {
-		t.Fatalf("R2 adoption = (%+v, %v, runs=%d), want demo-fuse-adopted with runs=2", adopted, err, runs.Load())
 	}
 }
 

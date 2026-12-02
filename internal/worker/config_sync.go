@@ -299,14 +299,15 @@ func RequiresConfigRestart(cur, next statedir.WorkerConfig) bool {
 	return false
 }
 
-// installedSystemMatches reports whether the host's installed cladefsd and
+// installedSystemMatches reports whether the host's installed machined and
 // Firecracker binaries already match what remote.System pins for arch.
 // A guest kernel pin that moves with system.cladefsd/firecracker must not
 // take effect until `hotbed system upgrade` installs its matching pair
 // (board 15023). Returns true when remote.System pins neither binary for arch,
-// or on machined nodes (which have no host cladefsd/Firecracker binaries).
+// or on macOS daemon-managed machined nodes (MachinedBucket != ""), where
+// macworker manages machined and its paired guest kernel.
 func installedSystemMatches(arch string, cfg statedir.WorkerConfig, remote *pb.WorkerConfig) bool {
-	if cfg.VM != nil && cfg.VM.MachinedSock != "" {
+	if cfg.VM != nil && cfg.VM.MachinedBucket != "" {
 		return true
 	}
 	sys := remote.GetSystem()
@@ -339,7 +340,7 @@ func ApplyCachedArtifacts(store *ArtifactStore, arch string, cfg statedir.Worker
 		return cfg
 	}
 	if art := remote.GetVm().GetKernels()[arch]; art != nil {
-		if cfg.VM.MachinedSock != "" && cfg.VM.KernelPath != "" {
+		if cfg.VM.MachinedBucket != "" && cfg.VM.KernelPath != "" {
 			// macworker pins machined's paired guest kernel in local config.
 		} else if installedSystemMatches(arch, cfg, remote) {
 			if p, ok := store.CachedPath(artifactKernel, arch, art); ok {
@@ -433,7 +434,7 @@ func (c *ConfigSyncer) Reconcile(ctx context.Context, eng *Engine, reply *pb.Hea
 		// keep the active kernel until `hotbed system upgrade` rolls them together
 		// (board 15023).
 		if kArt := remote.GetVm().GetKernels()[arch]; kArt != nil && kArt.GetSha256() != "" {
-			if desired.VM.MachinedSock != "" && c.Local.VM != nil && c.Local.VM.KernelPath != "" {
+			if desired.VM.MachinedBucket != "" && c.Local.VM != nil && c.Local.VM.KernelPath != "" {
 				// macworker pins machined's paired guest kernel; don't overwrite with
 				// Linux's vm.kernels pin (board 15023).
 				desired.VM.KernelPath = c.Local.VM.KernelPath

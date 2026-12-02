@@ -52,14 +52,9 @@ func TestManagerStopPreservesLogsOnSignalDeath(t *testing.T) {
 	}
 	go func() { _ = srv.ServeControl(ctx, ln) }()
 
-	fl := newFakeLauncher()
-	fl.onStart = func(s ProcessSpec) error {
-		_ = os.WriteFile(s.ConsoleLog, []byte("guest kernel boot\n"), 0o644)
-		for i := 0; i < len(s.Args)-1; i++ {
-			if s.Args[i] == "--log-path" {
-				_ = os.WriteFile(s.Args[i+1], []byte("WARN cladefs_memory: host socket stalled\n"), 0o644)
-			}
-		}
+	fv := newFakeVMM()
+	fv.onBoot = func(m Machine, _ LaunchSpec, _ Config) error {
+		_ = os.WriteFile(m.ConsoleLog, []byte("guest kernel boot\n"), 0o644)
 		return nil
 	}
 	dialerFactory := func(_ string) guestd.DialFunc {
@@ -70,34 +65,30 @@ func TestManagerStopPreservesLogsOnSignalDeath(t *testing.T) {
 		DisableNetwork:  true,
 		BootTimeout:     5 * time.Second,
 		ShutdownTimeout: 500 * time.Millisecond,
-	}, WithLauncher(fl), WithDialerFactory(dialerFactory), fakeToolsDiskOpt(t))
+	}, WithVMM(fv), WithDialerFactory(dialerFactory))
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
 
 	inst, err := mgr.Start(ctx, LaunchSpec{
-		ID:            "ws-sigkill",
-		CellHostPath:  "/mnt/cells/ws-sigkill",
-		CladefsVMSock: "/run/cladefsd/vm.sock",
+		ID:           "ws-sigkill",
+		CellHostPath: "0/42",
 	})
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	if inst.FirecrackerLog == "" {
-		t.Fatal("expected FirecrackerLog path set on Instance")
-	}
 
-	// Simulate cladefsd SIGKILLing Firecracker: vsock closes and systemd reports signal=9.
+	// Simulate VM crash: vsock closes and machined reports abnormal exit.
 	_ = ln.Close()
-	fl.mu.Lock()
-	delete(fl.running, inst.UnitName)
-	fl.customStatus[inst.UnitName] = ProcessStatus{
+	fv.mu.Lock()
+	delete(fv.running, inst.UnitName)
+	fv.customStatus[inst.UnitName] = ProcessStatus{
 		Loaded: true,
 		Exited: true,
 		Signal: int(syscall.SIGKILL),
 		Result: "signal",
 	}
-	fl.mu.Unlock()
+	fv.mu.Unlock()
 
 	if err := mgr.Stop(ctx, "ws-sigkill", true); err == nil {
 		t.Fatal("expected Stop to return guest shutdown/sync error after SIGKILL")
@@ -116,16 +107,9 @@ func TestManagerStopPreservesLogsOnSignalDeath(t *testing.T) {
 	}
 	crashDir := filepath.Join(crashRoot, entries[0].Name())
 
-	fcBytes, err := os.ReadFile(filepath.Join(crashDir, "firecracker.log"))
-	if err != nil || !strings.Contains(string(fcBytes), "host socket stalled") {
-		t.Fatalf("preserved firecracker.log = (%q, %v)", string(fcBytes), err)
-	}
 	consoleBytes, err := os.ReadFile(filepath.Join(crashDir, "console.log"))
 	if err != nil || !strings.Contains(string(consoleBytes), "guest kernel boot") {
 		t.Fatalf("preserved console.log = (%q, %v)", string(consoleBytes), err)
-	}
-	if _, err := os.Stat(filepath.Join(crashDir, "vm.json")); err != nil {
-		t.Fatalf("expected preserved vm.json: %v", err)
 	}
 	exitBytes, err := os.ReadFile(filepath.Join(crashDir, "exit.json"))
 	if err != nil {
@@ -168,22 +152,21 @@ func TestManagerStopCleanExitDoesNotPreserveCrashLogs(t *testing.T) {
 	}
 	go func() { _ = srv.ServeControl(ctx, ln) }()
 
-	fl := newFakeLauncher()
+	fv := newFakeVMM()
 	mgr, err := NewManager(Config{
 		RunDir:          runDir,
 		DisableNetwork:  true,
 		BootTimeout:     5 * time.Second,
 		ShutdownTimeout: time.Second,
-	}, WithLauncher(fl), WithDialerFactory(func(_ string) guestd.DialFunc {
+	}, WithVMM(fv), WithDialerFactory(func(_ string) guestd.DialFunc {
 		return guestd.UnixMapDialer(map[uint32]string{guestd.ControlPort: ctrlSock})
-	}), fakeToolsDiskOpt(t))
+	}))
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
 	if _, err := mgr.Start(ctx, LaunchSpec{
-		ID:            "ws-clean",
-		CellHostPath:  "/mnt/cells/ws-clean",
-		CladefsVMSock: "/run/cladefsd/vm.sock",
+		ID:           "ws-clean",
+		CellHostPath: "0/43",
 	}); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -198,70 +181,60 @@ func TestManagerStopCleanExitDoesNotPreserveCrashLogs(t *testing.T) {
 func TestManagerReconnectPreservesDeadSignaledVM(t *testing.T) {
 	ctx := context.Background()
 	runDir := shortSockDir(t)
-	vmDir := filepath.Join(runDir, "ws-dead")
+	vmDir := filepath.Join(runDir, "ws-dead-reconnect")
 	if err := os.MkdirAll(vmDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := writeMeta(vmDir, vmMeta{
-		ID:             "ws-dead",
-		UnitName:       "hotbed-vm-ws-dead",
-		VsockUDS:       filepath.Join(vmDir, "vsock.sock"),
-		ConsoleLog:     filepath.Join(vmDir, "console.log"),
-		FirecrackerLog: filepath.Join(vmDir, "firecracker.log"),
-		GuestCID:       5,
+		ID:         "ws-dead-reconnect",
+		UnitName:   "hotbed-vm-ws-dead-reconnect",
+		CellPath:   "0/44",
+		VsockUDS:   filepath.Join(vmDir, "vsock.sock"),
+		ConsoleLog: filepath.Join(vmDir, "console.log"),
+		GuestCID:   3,
+		StartedAt:  time.Now().UTC(),
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(vmDir, "firecracker.log"), []byte("ERROR died while worker restarting\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	_ = os.WriteFile(filepath.Join(vmDir, "console.log"), []byte("kernel panic\n"), 0o644)
 
-	fl := newFakeLauncher()
-	fl.customStatus["hotbed-vm-ws-dead"] = ProcessStatus{
+	fv := newFakeVMM()
+	fv.customStatus["hotbed-vm-ws-dead-reconnect"] = ProcessStatus{
 		Loaded: true,
 		Exited: true,
 		Signal: int(syscall.SIGKILL),
 		Result: "signal",
 	}
-	mgr, err := NewManager(Config{
-		RunDir:         runDir,
-		DisableNetwork: true,
-	}, WithLauncher(fl), fakeToolsDiskOpt(t))
+	mgr, err := NewManager(Config{RunDir: runDir, DisableNetwork: true}, WithVMM(fv))
 	if err != nil {
-		t.Fatalf("NewManager: %v", err)
+		t.Fatal(err)
 	}
-	n, err := mgr.Reconnect(ctx)
-	if err != nil || n != 0 {
+	if n, err := mgr.Reconnect(ctx); err != nil || n != 0 {
 		t.Fatalf("Reconnect = (%d, %v), want (0, nil)", n, err)
 	}
 	entries, err := os.ReadDir(filepath.Join(runDir, crashedDirName))
 	if err != nil || len(entries) != 1 {
-		t.Fatalf("expected 1 preserved crash dir, got (%v, %v)", entries, err)
+		t.Fatalf("expected 1 preserved crash dir, got entries=%v err=%v", entries, err)
 	}
-	b, err := os.ReadFile(filepath.Join(runDir, crashedDirName, entries[0].Name(), "firecracker.log"))
-	if err != nil || !strings.Contains(string(b), "died while worker restarting") {
-		t.Fatalf("preserved firecracker.log = (%q, %v)", string(b), err)
+	got, err := os.ReadFile(filepath.Join(runDir, crashedDirName, entries[0].Name(), "console.log"))
+	if err != nil || !strings.Contains(string(got), "kernel panic") {
+		t.Fatalf("preserved console.log = (%q, %v)", string(got), err)
 	}
 }
 
 func TestPruneCrashedVMDirsCapsRetention(t *testing.T) {
 	crashRoot := t.TempDir()
-	for i := 0; i < 6; i++ {
-		name := time.Date(2026, 11, 26, 15, 0, i, 0, time.UTC).Format("20060102T150405.000Z") + "-ws"
-		if err := os.MkdirAll(filepath.Join(crashRoot, name), 0o755); err != nil {
+	for _, name := range []string{"20260101T000001.000Z-a", "20260101T000002.000Z-b", "20260101T000003.000Z-c", "20260101T000004.000Z-d"} {
+		if err := os.Mkdir(filepath.Join(crashRoot, name), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
-	pruneCrashedDirs(crashRoot, 3)
+	pruneCrashedDirs(crashRoot, 2)
 	entries, err := os.ReadDir(crashRoot)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 3 {
-		t.Fatalf("len(entries) = %d, want 3", len(entries))
-	}
-	// Oldest 3 (00, 01, 02) pruned; newest 3 (03, 04, 05) kept.
-	if !strings.Contains(entries[0].Name(), "150003") || !strings.Contains(entries[2].Name(), "150005") {
-		t.Fatalf("unexpected remaining entries: %s .. %s", entries[0].Name(), entries[2].Name())
+	if len(entries) != 2 || entries[0].Name() != "20260101T000003.000Z-c" || entries[1].Name() != "20260101T000004.000Z-d" {
+		t.Fatalf("remaining crash dirs = %v", entries)
 	}
 }

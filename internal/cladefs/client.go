@@ -16,7 +16,6 @@ import (
 	"time"
 
 	cladefsdv1 "github.com/semistrict/cladefs/go/cladefsd/v1"
-	mountv1 "github.com/semistrict/cladefs/go/mount/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
@@ -110,7 +109,6 @@ type Store struct {
 	cfg      Config
 	roots    []string
 	api      cladefsdv1.CladefsdClient
-	mount    mountv1.MountClient
 	health   healthpb.HealthClient
 	closer   io.Closer
 	vmSock   string
@@ -141,7 +139,6 @@ func Open(ctx context.Context, cfg Config, dialOpts ...grpc.DialOption) (*Store,
 		_ = client.Close()
 		return nil, err
 	}
-	s.mount = client.Mount
 	return s, nil
 }
 
@@ -201,12 +198,6 @@ func NewStore(ctx context.Context, cfg Config, api cladefsdv1.CladefsdClient, he
 		closer: closer,
 		vmSock: vmSock,
 	}, nil
-}
-
-// SetMount sets the MountClient used by MountAttach, MountDetach, and MountList
-// (used by unit tests constructing a Store via NewStore).
-func (s *Store) SetMount(m mountv1.MountClient) {
-	s.mount = m
 }
 
 // Close closes the underlying gRPC connection.
@@ -402,9 +393,10 @@ func uploadIntervalMsPtr(d time.Duration) *uint64 {
 // cladefsd-managed cell, creates a version, and syncs it to the shared bucket.
 func (s *Store) ImportImage(ctx context.Context, imagePath string, capBytes uint64) (CellRef, error) {
 	imp, err := s.api.ImportImage(ctx, &cladefsdv1.ImportImageRequest{
-		Capacity: s.capacityOrDefault(capBytes),
-		Image:    imagePath,
-		Tenant:   s.cfg.TenantID,
+		Capacity:   s.capacityOrDefault(capBytes),
+		Image:      imagePath,
+		Tenant:     s.cfg.TenantID,
+		Filesystem: cladefsdv1.ImportFilesystem_IMPORT_FILESYSTEM_XFS,
 	})
 	if err != nil {
 		return CellRef{}, mapErr("import image "+imagePath, err)
@@ -421,14 +413,14 @@ func (s *Store) ImportImage(ctx context.Context, imagePath string, capBytes uint
 	}, nil
 }
 
-// CreateCell creates a new empty Fxfs cell. When uploadInterval > 0, cladefsd
+// CreateCell creates a new empty disk cell. When uploadInterval > 0, cladefsd
 // uses it as the per-cell background upload interval (question 534).
 func (s *Store) CreateCell(ctx context.Context, capBytes uint64, token *uint64, uploadInterval time.Duration) (CellRef, error) {
 	resp, err := s.api.CreateCell(ctx, &cladefsdv1.CreateCellRequest{
 		Capacity:         s.capacityOrDefault(capBytes),
 		Token:            token,
 		Tenant:           s.cfg.TenantID,
-		Kind:             cladefsdv1.CellKind_CELL_KIND_FXFS,
+		Kind:             cladefsdv1.CellKind_CELL_KIND_DISK,
 		UploadIntervalMs: uploadIntervalMsPtr(uploadInterval),
 	})
 	if err != nil {
@@ -513,7 +505,7 @@ func (s *Store) TakeCell(ctx context.Context, tenant, cellID, capBytes uint64, t
 		Token:            token,
 		Tenant:           tenant,
 		Cell:             cellID,
-		Kind:             cladefsdv1.CellKind_CELL_KIND_FXFS,
+		Kind:             cladefsdv1.CellKind_CELL_KIND_DISK,
 		UploadIntervalMs: uploadIntervalMsPtr(uploadInterval),
 	})
 	if err != nil {
@@ -768,57 +760,6 @@ func (s *Store) DropCell(ctx context.Context, tenant, cell uint64) error {
 		return mapErr(fmt.Sprintf("drop cell %d/%d", tenant, cell), err)
 	}
 	return nil
-}
-
-// MountAttach attaches a bucket cell (or creates a new empty Fxfs cell when
-// cell == 0) in cladefsd's host FUSE mount (CLADEFSD_MOUNT).
-func (s *Store) MountAttach(ctx context.Context, tenant, cell, capBytes uint64, token *uint64, uploadInterval time.Duration) (cellID uint64, shown bool, err error) {
-	if s.mount == nil {
-		return 0, false, errors.New("cladefs: mount client not available")
-	}
-	req := &mountv1.AttachRequest{
-		Tenant:           tenant,
-		Cell:             cell,
-		Token:            token,
-		Capacity:         capBytes,
-		UploadIntervalMs: uploadIntervalMsPtr(uploadInterval),
-	}
-	if cell == 0 && req.Capacity == 0 {
-		req.Capacity = s.cfg.DefaultCap
-	}
-	resp, err := s.mount.Attach(ctx, req)
-	if err != nil {
-		return 0, false, mapErr("mount attach", err)
-	}
-	return resp.GetCell(), resp.GetShown(), nil
-}
-
-// MountDetach detaches an attached cell from cladefsd's host FUSE mount.
-func (s *Store) MountDetach(ctx context.Context, tenant, cell uint64, force bool) error {
-	if s.mount == nil {
-		return errors.New("cladefs: mount client not available")
-	}
-	_, err := s.mount.Detach(ctx, &mountv1.DetachRequest{
-		Tenant: tenant,
-		Cell:   cell,
-		Force:  force,
-	})
-	if err != nil && isNotFound(err) {
-		return nil
-	}
-	return mapErr("mount detach", err)
-}
-
-// MountList returns all cells currently attached in cladefsd's host FUSE mount.
-func (s *Store) MountList(ctx context.Context) ([]*mountv1.AttachedCell, error) {
-	if s.mount == nil {
-		return nil, errors.New("cladefs: mount client not available")
-	}
-	resp, err := s.mount.List(ctx, &mountv1.ListRequest{})
-	if err != nil {
-		return nil, mapErr("mount list", err)
-	}
-	return resp.GetCells(), nil
 }
 
 // ShrinkMemory asks cladefsd to evict clean extent cache pages down to

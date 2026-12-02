@@ -10,7 +10,6 @@ import (
 	"time"
 
 	cladefsdv1 "github.com/semistrict/cladefs/go/cladefsd/v1"
-	mountv1 "github.com/semistrict/cladefs/go/mount/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
@@ -52,22 +51,6 @@ type fakeCladefs struct {
 	nextCell    uint64
 	nextVer     uint64
 	deleteBusy  map[cellKey]bool
-}
-
-type fakeMount struct {
-	mountv1.MountClient
-	attachReqs []*mountv1.AttachRequest
-	nextCell   uint64
-}
-
-func (f *fakeMount) Attach(_ context.Context, req *mountv1.AttachRequest, _ ...grpc.CallOption) (*mountv1.AttachResponse, error) {
-	f.attachReqs = append(f.attachReqs, req)
-	id := req.GetCell()
-	if id == 0 {
-		f.nextCell++
-		id = f.nextCell
-	}
-	return &mountv1.AttachResponse{Cell: id, Shown: true}, nil
 }
 
 func newFakeCladefs() *fakeCladefs {
@@ -276,12 +259,10 @@ func TestStoreRefusesUnhealthyDaemon(t *testing.T) {
 func TestStoreUploadIntervalMsPlumbing(t *testing.T) {
 	ctx := context.Background()
 	api := newFakeCladefs()
-	mnt := &fakeMount{nextCell: 500}
 	st, err := NewStore(ctx, Config{CellRoot: t.TempDir()}, api, nil, nil)
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
-	st.SetMount(mnt)
 
 	// Zero duration leaves UploadIntervalMs nil (daemon default).
 	if _, err := st.CreateCell(ctx, 1<<30, nil, 0); err != nil {
@@ -290,9 +271,6 @@ func TestStoreUploadIntervalMsPlumbing(t *testing.T) {
 	if _, err := st.TakeCell(ctx, 0, 101, 1<<30, nil, 0); err != nil {
 		t.Fatalf("TakeCell(0): %v", err)
 	}
-	if _, _, err := st.MountAttach(ctx, 0, 0, 1<<30, nil, 0); err != nil {
-		t.Fatalf("MountAttach(0): %v", err)
-	}
 
 	// Explicit duration sets UploadIntervalMs in milliseconds.
 	if _, err := st.CreateCell(ctx, 1<<30, nil, 15*time.Second); err != nil {
@@ -300,9 +278,6 @@ func TestStoreUploadIntervalMsPlumbing(t *testing.T) {
 	}
 	if _, err := st.TakeCell(ctx, 0, 102, 1<<30, nil, 15*time.Second); err != nil {
 		t.Fatalf("TakeCell(15s): %v", err)
-	}
-	if _, _, err := st.MountAttach(ctx, 0, 102, 0, nil, 15*time.Second); err != nil {
-		t.Fatalf("MountAttach(15s): %v", err)
 	}
 
 	// Sub-millisecond positive duration clamps up to 1 ms (cladefsd rejects 0).
@@ -316,6 +291,9 @@ func TestStoreUploadIntervalMsPlumbing(t *testing.T) {
 	if api.createReqs[0].UploadIntervalMs != nil {
 		t.Fatalf("CreateCell(0) UploadIntervalMs = %v, want nil", *api.createReqs[0].UploadIntervalMs)
 	}
+	if api.createReqs[0].Kind != cladefsdv1.CellKind_CELL_KIND_DISK {
+		t.Fatalf("CreateCell(0) Kind = %v, want CELL_KIND_DISK", api.createReqs[0].Kind)
+	}
 	if api.createReqs[1].UploadIntervalMs != nil {
 		t.Fatalf("TakeCell(0) UploadIntervalMs = %v, want nil", *api.createReqs[1].UploadIntervalMs)
 	}
@@ -327,16 +305,6 @@ func TestStoreUploadIntervalMsPlumbing(t *testing.T) {
 	}
 	if api.createReqs[4].UploadIntervalMs == nil || api.createReqs[4].GetUploadIntervalMs() != 1 {
 		t.Fatalf("CreateCell(500us) UploadIntervalMs = %v, want 1", api.createReqs[4].UploadIntervalMs)
-	}
-
-	if len(mnt.attachReqs) != 2 {
-		t.Fatalf("attachReqs = %d, want 2", len(mnt.attachReqs))
-	}
-	if mnt.attachReqs[0].UploadIntervalMs != nil {
-		t.Fatalf("MountAttach(0) UploadIntervalMs = %v, want nil", *mnt.attachReqs[0].UploadIntervalMs)
-	}
-	if mnt.attachReqs[1].UploadIntervalMs == nil || mnt.attachReqs[1].GetUploadIntervalMs() != 15000 {
-		t.Fatalf("MountAttach(15s) UploadIntervalMs = %v, want 15000", mnt.attachReqs[1].UploadIntervalMs)
 	}
 }
 

@@ -360,21 +360,21 @@ func Run(ctx context.Context, dir string, cfg statedir.WorkerConfig, hc *http.Cl
 		ecfg.ScratchDisk = effCfg.Bench.Disk
 	}
 	if err := EnsureKVMAccess(ctx, cmp.Or(effCfg.VM.VMUser, vm.DefaultVMUser)); err != nil {
-		return fmt.Errorf("give Firecracker /dev/kvm: %w", err)
+		return fmt.Errorf("give machined/Firecracker /dev/kvm: %w", err)
 	}
 	if err := vm.CheckGuestAddressSpace(); err != nil {
 		return fmt.Errorf("the VM runtime cannot run on this host: %w", err)
 	}
 	vmb, err := OpenVMBackend(ctx, dir, *effCfg.VM, workSlice, "")
 	if err != nil {
-		return fmt.Errorf("start cladefs Firecracker VM backend: %w", err)
+		return fmt.Errorf("start machined VM backend: %w", err)
 	}
 	defer vmb.Close()
 	ecfg.VM = vmb
-	slog.Info("cladefs + Firecracker VM runtime enabled",
+	slog.Info("machined VM runtime enabled",
 		"defaultRuntime", vmb.DefaultRuntime(),
 		"peerAddr", effCfg.VM.CladefsPeerAddr,
-		"cellRoot", effCfg.VM.CellRoot,
+		"machinedSock", cmp.Or(effCfg.VM.MachinedSock, vm.DefaultLinuxMachinedSock),
 	)
 	if err := prepareHost(ctx, hostPrep{cfg: cfg, effCfg: effCfg, ecfg: &ecfg, workSlice: workSlice}); err != nil {
 		return err

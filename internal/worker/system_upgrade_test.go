@@ -339,9 +339,9 @@ func TestUpgradeSystemDryRunAndFullLifecycle(t *testing.T) {
 }
 
 // Regression test: StopAllForUpgrade and Close must never nil out the
-// cladefs.Store pointer on VMBackend or CladefsFUSEBackend, so racing
-// background operations (like EnsureProjectBase cleanup calling DeleteCell)
-// receive a clean error rather than panicking on a nil *cladefs.Store.
+// cladefs.Store pointer on VMBackend, so racing background operations (like
+// EnsureProjectBase cleanup calling DeleteCell) receive a clean error rather
+// than panicking on a nil *cladefs.Store.
 func TestBackendStoreRemainsNonNilAcrossStopAllForUpgrade(t *testing.T) {
 	st := &cladefs.Store{}
 	vmb := newVMBackend("", statedir.VMConfig{})
@@ -351,15 +351,6 @@ func TestBackendStoreRemainsNonNilAcrossStopAllForUpgrade(t *testing.T) {
 	}
 	if got := vmb.currentStore(); got != st {
 		t.Fatalf("VMBackend.currentStore() after StopAllForUpgrade = %v, want non-nil %p", got, st)
-	}
-
-	fb := newCladefsFUSEBackend("", statedir.CladefsFUSEConfig{})
-	fb.store.Store(st)
-	if err := fb.StopAllForUpgrade(t.Context()); err != nil {
-		t.Fatalf("CladefsFUSEBackend.StopAllForUpgrade: %v", err)
-	}
-	if got := fb.currentStore(); got != st {
-		t.Fatalf("CladefsFUSEBackend.currentStore() after StopAllForUpgrade = %v, want non-nil %p", got, st)
 	}
 }
 

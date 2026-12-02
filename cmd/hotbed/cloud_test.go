@@ -403,8 +403,8 @@ func TestCloudNodeLifecycle(t *testing.T) {
 	if !strings.Contains(script, `"${roots[0]}/ephemeral"`) {
 		t.Error("the first-boot script never makes the ephemeral journal directory")
 	}
-	if !strings.Contains(script, "ExecStart=/usr/local/bin/cladefsd --config /etc/cladefs/cladefs.toml") {
-		t.Error("the first-boot script does not launch cladefsd with --config /etc/cladefs/cladefs.toml")
+	if !strings.Contains(script, "ExecStart=/usr/local/bin/machined --socket /run/machined/machined.sock --images /var/lib/machined/images --state /run/machined/state --helper /usr/local/bin/firecracker --cladefs-config /etc/cladefs/cladefs.toml --cgroup-base /sys/fs/cgroup/machined-vms") {
+		t.Error("the first-boot script does not launch machined with --cladefs-config /etc/cladefs/cladefs.toml")
 	}
 	if got := bootScriptValue(t, script, "HOST"); got != host {
 		t.Errorf("the first-boot script's HOST is %q, want %q", got, host)
@@ -465,8 +465,8 @@ func TestCloudNodeLifecycle(t *testing.T) {
 	}
 	var cfg pb.GetWorkerConfigResponse
 	c.ok(&cfg, "config", "show", host)
-	if vm := cfg.GetEffective().GetVm(); !vm.GetEnabled() || vm.GetCellRoot() != "/var/lib/cladefsd/cells/hotbed:/mnt/cladefs0/cladefsd/cells/hotbed" || vm.GetCladefsControlSock() != "/run/cladefsd/control.sock" {
-		t.Fatalf("the cloud node's effective VM config is %+v, want its boot's cell root and cladefsd", vm)
+	if vm := cfg.GetEffective().GetVm(); !vm.GetEnabled() || vm.GetCellRoot() != "/var/lib/cladefsd/cells/hotbed:/mnt/cladefs0/cladefsd/cells/hotbed" || vm.GetCladefsControlSock() != "/run/machined/machined.sock" {
+		t.Fatalf("the cloud node's effective VM config is %+v, want its boot's cell root and machined socket", vm)
 	}
 
 	// It installs the build the controller runs as it boots (not as it was

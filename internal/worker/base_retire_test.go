@@ -11,7 +11,6 @@ import (
 	"time"
 
 	cladefsdv1 "github.com/semistrict/cladefs/go/cladefsd/v1"
-	mountv1 "github.com/semistrict/cladefs/go/mount/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -216,9 +215,9 @@ func TestAdoptingSharedBaseLeavesRetiringToTheController(t *testing.T) {
 		t.Fatalf("NewStore: %v", err)
 	}
 
-	b := newCladefsFUSEBackend(tmp, statedir.CladefsFUSEConfig{})
+	b := newVMBackend(tmp, statedir.VMConfig{})
 	b.store.Store(store)
-	b.loadState()
+	b.loadCachedBases()
 	b.retirer.setGrace(0)
 
 	proj := &pb.HostedProject{
@@ -230,17 +229,17 @@ func TestAdoptingSharedBaseLeavesRetiringToTheController(t *testing.T) {
 	spec := baseimage.Spec{Image: "debian:bookworm", Arch: "arm64"}.Normalized()
 	baseKey := b.baseKey(spec)
 	heads := map[string]string{"cladefs": "deadbeef"}
-	newRecipe := projectRecipe(fuseFlavor.recipeTag, baseKey, proj, heads)
+	newRecipe := projectRecipe(vmFlavor.recipeTag, baseKey, proj, heads)
 
 	b.held.hold("cladefs", &projectBase{
 		Ref:    cladefs.CellRef{Tenant: 0, Cell: 500, Version: 1},
-		BaseID: "cladefs-fuse-old",
+		BaseID: "cladefs-vm-old",
 		Recipe: "oldrecipe",
 	}, false, false)
 
 	shared := &pb.SharedBase{Cell: &pb.CladefsCell{
 		Project: "cladefs",
-		BaseId:  "cladefs-fuse-new",
+		BaseId:  "cladefs-vm-new",
 		Recipe:  newRecipe,
 		Tenant:  0,
 		Cell:    501,
@@ -322,124 +321,22 @@ func TestRetireSupersededBaseImagesRemovesStaleJSONAndRetiresCells(t *testing.T)
 	}
 }
 
-type fakeRetireMountClient struct {
-	mountv1.MountClient
-	attachReqs []*mountv1.AttachRequest
-	detachReqs []*mountv1.DetachRequest
-	nextCell   uint64
-}
-
-func (f *fakeRetireMountClient) Attach(_ context.Context, req *mountv1.AttachRequest, _ ...grpc.CallOption) (*mountv1.AttachResponse, error) {
-	f.attachReqs = append(f.attachReqs, req)
-	id := req.GetCell()
-	if id == 0 {
-		f.nextCell++
-		id = f.nextCell
-	}
-	return &mountv1.AttachResponse{Cell: id, Shown: true}, nil
-}
-
-func (f *fakeRetireMountClient) Detach(_ context.Context, req *mountv1.DetachRequest, _ ...grpc.CallOption) (*mountv1.DetachResponse, error) {
-	f.detachReqs = append(f.detachReqs, req)
-	return &mountv1.DetachResponse{}, nil
-}
-
-func TestCladefsFUSEBackendSetsUploadIntervalOnBaseBuilds(t *testing.T) {
-	ctx := context.Background()
-	tmp := t.TempDir()
-	mountRoot := filepath.Join(tmp, "mnt")
-	if err := os.MkdirAll(mountRoot, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	api := &fakeRetireCladefsClient{nextCell: 700, nextVersion: 10}
-	mnt := &fakeRetireMountClient{nextCell: 800}
-	store, err := cladefs.NewStore(ctx, cladefs.Config{CellRoot: filepath.Join(tmp, "cells")}, api, nil, nil)
-	if err != nil {
-		t.Fatalf("NewStore: %v", err)
-	}
-	store.SetMount(mnt)
-
-	b := newCladefsFUSEBackend(tmp, statedir.CladefsFUSEConfig{})
-	b.mountRoot = mountRoot
-	b.mountStoresRoot = filepath.Join(tmp, "mount-stores")
-	b.store.Store(store)
-	b.retirer.load(b.cacheDir())
-	b.retirer.setGrace(0)
-
-	// 1. EnsureProvisionedBaseImage sets UploadIntervalMs on MountAttach (and cleans up on PullOCI failure).
-	specBad := baseimage.Spec{Image: ":::invalid-ref:::", Arch: "arm64"}.Normalized()
-	if _, err := b.EnsureProvisionedBaseImage(ctx, specBad, nil); err == nil {
-		t.Fatal("expected EnsureProvisionedBaseImage to fail on invalid image ref")
-	}
-	if len(mnt.attachReqs) != 1 {
-		t.Fatalf("MountAttach count = %d, want 1", len(mnt.attachReqs))
-	}
-	wantMs := uint64(baseBuildUploadInterval.Milliseconds())
-	if mnt.attachReqs[0].UploadIntervalMs == nil || mnt.attachReqs[0].GetUploadIntervalMs() != wantMs {
-		t.Fatalf("EnsureProvisionedBaseImage UploadIntervalMs = %v, want %d", mnt.attachReqs[0].UploadIntervalMs, wantMs)
-	}
-	if len(api.deleteReqs) != 1 {
-		t.Fatalf("expected cleanup DeleteCell after PullOCI failure, got %d", len(api.deleteReqs))
-	}
-
-	// 2. EnsureProjectBase sets UploadIntervalMs on MountAttach for base builds.
-	spec := baseimage.Spec{Image: "debian:trixie-slim", Arch: "arm64"}.Normalized()
-	baseKey := b.baseKey(spec)
-	b.baseImages[baseKey] = cladefs.CellRef{Tenant: 0, Cell: 600, Version: 1}
-	proj := &pb.HostedProject{
-		Name:  "demo",
-		Repos: []*pb.Repo{{Id: "app", Url: "https://example.invalid/app.git", Branch: "main"}},
-	}
-	runFreshen := func(_ context.Context, s managedFreshenSpec) (*managedFreshenHandle, error) {
-		return &managedFreshenHandle{
-			baseID: s.BaseID,
-			cmdID:  "f-" + s.BaseID + "-test",
-			stubResult: &managedFreshenResult{
-				BaseID:    s.BaseID,
-				CommandID: "f-" + s.BaseID + "-test",
-				RepoHeads: map[string]string{"app": "abc123"},
-				State:     succeeded,
-			},
-		}, nil
-	}
-	res, err := b.EnsureProjectBase(ctx, proj, map[string]string{"app": "abc123"}, nil, spec, nil, nil, nil, runFreshen)
-	if err != nil {
-		t.Fatalf("EnsureProjectBase: %v", err)
-	}
-	if res.Ref.Cell != 701 {
-		t.Fatalf("built project base cell = %d, want 701", res.Ref.Cell)
-	}
-	if len(mnt.attachReqs) != 2 {
-		t.Fatalf("MountAttach count = %d, want 2", len(mnt.attachReqs))
-	}
-	if mnt.attachReqs[1].UploadIntervalMs == nil || mnt.attachReqs[1].GetUploadIntervalMs() != wantMs {
-		t.Fatalf("EnsureProjectBase UploadIntervalMs = %v, want %d", mnt.attachReqs[1].UploadIntervalMs, wantMs)
-	}
-
-	// 3. Normal workspace PrepareWorkspace leaves UploadIntervalMs nil.
-	if _, err := b.PrepareWorkspace(ctx, "ws-normal", res.Ref, 1, false); err != nil {
-		t.Fatalf("PrepareWorkspace: %v", err)
-	}
-	if len(mnt.attachReqs) != 3 {
-		t.Fatalf("MountAttach count = %d, want 3", len(mnt.attachReqs))
-	}
-	if mnt.attachReqs[2].UploadIntervalMs != nil {
-		t.Fatalf("PrepareWorkspace UploadIntervalMs = %v, want nil", *mnt.attachReqs[2].UploadIntervalMs)
-	}
-}
-
 type failingVMLauncher struct{}
 
-func (failingVMLauncher) Start(context.Context, vm.ProcessSpec) error {
-	return errors.New("intentional test launch failure")
+func (failingVMLauncher) Boot(context.Context, vm.Machine, vm.LaunchSpec, vm.Config) (vm.Booted, error) {
+	return vm.Booted{}, errors.New("intentional test launch failure")
 }
 func (failingVMLauncher) Stop(context.Context, string) error { return nil }
+func (failingVMLauncher) Kill(context.Context, string) error { return vm.ErrNoKill }
 func (failingVMLauncher) Status(context.Context, string) (vm.ProcessStatus, error) {
 	return vm.ProcessStatus{}, nil
 }
 func (failingVMLauncher) List(context.Context, string) ([]string, error) {
 	return nil, nil
 }
+func (failingVMLauncher) Adopt(vm.Machine, vm.Booted)                 {}
+func (failingVMLauncher) Free(context.Context, vm.Machine, vm.Booted) {}
+func (failingVMLauncher) Sweep(context.Context, map[string]bool)      {}
 
 func TestVMBackendSetsUploadIntervalOnProjectBaseBuild(t *testing.T) {
 	ctx := context.Background()
@@ -452,9 +349,7 @@ func TestVMBackendSetsUploadIntervalOnProjectBaseBuild(t *testing.T) {
 	mgr, err := vm.NewManager(vm.Config{
 		RunDir:         filepath.Join(tmp, "vms"),
 		DisableNetwork: true,
-	}, vm.WithLauncher(failingVMLauncher{}), vm.WithToolsDiskBuilder(func(string, string) (string, error) {
-		return filepath.Join(tmp, "tools.ext4"), nil
-	}))
+	}, vm.WithVMM(failingVMLauncher{}))
 	if err != nil {
 		t.Fatalf("vm.NewManager: %v", err)
 	}

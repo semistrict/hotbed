@@ -1,5 +1,6 @@
-// Package vm manages one Firecracker microVM per hotbed workspace, backed by
-// cladefsd Fxfs cells and controlled over AF_VSOCK via hotbed-guestd.
+// Package vm manages one microVM per hotbed workspace through cladefs's
+// machined daemon (Firecracker on Linux, libmachine/HVF on macOS), backed by
+// cladefs cells and controlled over AF_VSOCK via hotbed-guestd.
 package vm
 
 import (
@@ -9,21 +10,16 @@ import (
 )
 
 const (
-	DefaultFirecrackerBin = "/usr/local/bin/firecracker"
-	DefaultKernelPath     = "/var/lib/cladefs/vmlinux"
-	DefaultGuestdBin      = "/usr/local/bin/hotbed-guestd"
-	DefaultSlice          = "hotbed.slice"
-	DefaultVMUser         = "cladefsd"
-	DefaultBridgeName     = "hb-vm0"
-	DefaultBridgeCIDR     = "10.199.0.1/16"
-	DefaultDiskBytes      = 32 << 30
-	// 16 GiB virtual DAX window (PROT_NONE | MAP_NORESERVE on host, lazy per-128 MiB
-	// section memremap_pages in guest): cladefs splits the window 50/50 between
-	// dax->pool and dax->region_pool, so 16 GiB gives dax->pool 8 GiB (larger than
-	// cladefsd's 6 GiB extent cache) with zero extra host RAM.
-	DefaultDAXWindowBytes      = 16 << 30
-	DefaultDAXPrivateMaxBytes  = 512 << 20
-	DefaultCacheType           = "Unsafe"
+	DefaultFirecrackerBin          = "/usr/local/bin/firecracker"
+	DefaultKernelPath              = "/var/lib/cladefs/vmlinux"
+	DefaultGuestdBin               = "/usr/local/bin/hotbed-guestd"
+	DefaultSlice                   = "hotbed.slice"
+	DefaultVMUser                  = "cladefsd"
+	DefaultLinuxMachinedSock       = "/run/machined/machined.sock"
+	DefaultLinuxMachinedImages     = "/var/lib/machined/images"
+	DefaultLinuxMachinedState      = "/run/machined/state"
+	DefaultLinuxMachinedCgroupBase = "/sys/fs/cgroup/machined-vms"
+	DefaultDiskBytes               = 32 << 30
 	// DefaultMemMiB is the fallback guest RAM when neither the host's usable
 	// memory nor an explicit per-node override was supplied.
 	DefaultMemMiB              = 4096
@@ -33,46 +29,46 @@ const (
 	DefaultShutdownTimeout     = 5 * time.Second
 	DefaultSyncShutdownTimeout = 3 * time.Minute
 
+	// MaxFirecrackerVCPUs is the most vCPUs a Linux Firecracker VM takes
+	// (MAX_SUPPORTED_KVM_VCPUS): one asking for more fails validation.
+	MaxFirecrackerVCPUs = 32
+
+	// MaxFirecrackerMemMiB keeps Linux Firecracker guest RAM below its 64-bit
+	// MMIO window on amd64 (256 GiB minus the 1 GiB 32-bit MMIO hole and
+	// device window headroom).
+	MaxFirecrackerMemMiB = 252 * 1024
+
 	// Firecracker exit codes defined by cladefs's Firecracker build.
 	ExitCodeCladefsdLost = 158
 	ExitCodeDAXFault     = 159
 )
 
-// Config configures the host Firecracker VM manager.
+// Config configures the host VM manager.
 type Config struct {
-	FirecrackerBin      string        // path to cladefs-enabled firecracker binary
-	KernelPath          string        // path to cladefs guest vmlinux kernel
-	GuestdBin           string        // path to static Linux hotbed-guestd binary (attached via read-only tools disk)
-	RunDir              string        // directory for per-VM state (vm.json, meta.json, vsock UDS, console.log)
-	Slice               string        // systemd slice for VM units (default hotbed.slice)
-	BenchSlice          string        // systemd slice for measurements' VM units (LaunchSpec.BenchCPUs); "" takes none
-	VMUser              string        // non-root host user running Firecracker (default cladefsd)
+	KernelPath          string        // path to cladefs guest kernel
+	GuestdBin           string        // path to static Linux hotbed-guestd binary (packed into initramfs)
+	RunDir              string        // directory for per-VM state (meta.json, console.log)
+	Slice               string        // systemd slice for work accounting (default hotbed.slice)
+	BenchSlice          string        // systemd slice for measurements' VMs (LaunchSpec.BenchCPUs); "" takes none
+	VMUser              string        // host user running machined/Firecracker (for vsock git-auth bridge socket perms)
 	DefaultVCPUs        int           // vCPUs per workspace VM
 	DefaultMemMiB       int           // guest RAM in MiB per workspace VM
-	DefaultDiskBytes    uint64        // Fxfs rootfs capacity in bytes
-	DAXWindowBytes      uint64        // virtio-extent DAX window size in bytes
-	DAXPrivateMaxBytes  uint64        // per-VM private DAX page budget in bytes
-	DisableDAX          bool          // omit DAX window (required on 16 KiB host pages until upstream DAX support)
-	CacheType           string        // virtio-extent cache_type: "Unsafe" (default, fsync returns once ordered) or "Writeback"
-	BalloonTargetMiB    int           // optional initial balloon target (0 = deflate on OOM only)
-	BridgeName          string        // host bridge for VM TAPs (default hb-vm0)
-	BridgeCIDR          string        // gateway IP/mask on BridgeName (default 10.199.0.1/16)
+	DefaultDiskBytes    uint64        // rootfs capacity in bytes
+	DAXWindowBytes      uint64        // optional root DAX window override (0 = machined auto-sizes pmem to cell capacity)
+	DisableDAX          bool          // disable guest DAX mount option (required on macOS until cladefs board 14210)
 	DNSServers          []string      // nameservers written to guest /etc/resolv.conf
 	Nofile              uint64        // RLIMIT_NOFILE soft/hard limit inside guest VMs (0 = guestd default 65536)
 	GitAuthHostSock     string        // host path to hotbed gitAuthServer Unix socket (bridged via vsock port 5002)
 	BootTimeout         time.Duration // max wait for hotbed-guestd Health RPC after VM launch while the guest's console is silent
 	BootLimit           time.Duration // max wait for hotbed-guestd Health RPC after VM launch while the guest's console advances
-	ShutdownTimeout     time.Duration // max wait for clean Firecracker exit after Shutdown RPC
+	ShutdownTimeout     time.Duration // max wait for clean VM exit after Shutdown RPC
 	SyncShutdownTimeout time.Duration // max wait for guestd Shutdown(SyncFs=true) flush before killing VM
-	DisableNetwork      bool          // skip TAP/bridge setup (for isolated tests)
-	CPUTemplate         string        // optional static Firecracker CPU template (e.g. "T2A", "T2CL")
+	DisableNetwork      bool          // omit guest network device (for isolated tests)
+	CPUTemplate         string        // optional CPU template metadata reported for live migration
 }
 
 // Normalized returns a copy of c with defaults applied.
 func (c Config) Normalized() Config {
-	if c.FirecrackerBin == "" {
-		c.FirecrackerBin = DefaultFirecrackerBin
-	}
 	if c.KernelPath == "" {
 		c.KernelPath = DefaultKernelPath
 	}
@@ -86,8 +82,6 @@ func (c Config) Normalized() Config {
 		c.VMUser = DefaultVMUser
 	}
 	if c.DefaultVCPUs <= 0 {
-		// Default to all host CPUs; firecrackerConfig clamps to
-		// MaxFirecrackerVCPUs (32) while machined takes every CPU on the Mac.
 		c.DefaultVCPUs = max(runtime.NumCPU(), 1)
 	}
 	if c.DefaultMemMiB <= 0 {
@@ -98,26 +92,9 @@ func (c Config) Normalized() Config {
 	}
 	if c.DisableDAX {
 		c.DAXWindowBytes = 0
-		c.DAXPrivateMaxBytes = 0
-	} else {
-		if c.DAXWindowBytes == 0 {
-			c.DAXWindowBytes = DefaultDAXWindowBytes
-		}
-		if c.DAXPrivateMaxBytes == 0 {
-			c.DAXPrivateMaxBytes = DefaultDAXPrivateMaxBytes
-		}
-	}
-	if c.CacheType == "" {
-		c.CacheType = DefaultCacheType
-	}
-	if c.BridgeName == "" {
-		c.BridgeName = DefaultBridgeName
-	}
-	if c.BridgeCIDR == "" {
-		c.BridgeCIDR = DefaultBridgeCIDR
 	}
 	if len(c.DNSServers) == 0 {
-		c.DNSServers = []string{"1.1.1.1", "8.8.8.8"}
+		c.DNSServers = []string{MachinedGateway}
 	}
 	if c.BootTimeout <= 0 {
 		c.BootTimeout = DefaultBootTimeout
@@ -135,21 +112,18 @@ func (c Config) Normalized() Config {
 	return c
 }
 
-// LaunchSpec describes one Firecracker microVM to boot for a workspace or base build.
+// LaunchSpec describes one microVM to boot for a workspace or base build.
 type LaunchSpec struct {
 	ID            string // workspace or build ID (e.g. ws-3f2a01)
-	CellHostPath      string // host path to the cladefsd cell directory
-	CladefsVMSock     string // host path to cladefsd VM socket (tenant or default)
-	MemoryBackendSock string // optional Unix socket served by cladefsd ServeMemory for Firecracker's Mappings memory-backend
-	MemoryCellPath    string // optional pre-allocated ephemeral memory cell ID ("<tenant>/<cell>") for legacy Firecracker memory-cell block
-	ToolsDiskPath  string // host path to read-only ext4 tools disk (populated from Config.GuestdBin by Start if empty)
+	CellHostPath  string // canonical TENANT/CELL identifier of the root cell
+	CladefsVMSock string // optional cladefsd/machined socket (used by tests)
 	VCPUs         int    // 0 -> Config.DefaultVCPUs
 	MemMiB        int    // 0 -> Config.DefaultMemMiB
 	DiskBytes     uint64 // 0 -> Config.DefaultDiskBytes
 	ExtraBootArgs string // optional extra kernel cmdline tokens
-	DisableNet    bool   // skip TAP allocation for this VM
-	// BenchCPUs, a cpulist, boots a measurement's VM (unit.VMBoot): in
-	// Config.BenchSlice, never swapping, its vCPU i pinned to the i-th CPU.
+	DisableNet    bool   // omit guest network device for this VM
+	// BenchCPUs, a cpulist, boots a measurement's VM (unit.VMBoot): moved into
+	// Config.BenchSlice with MemorySwapMax=0, its vCPU i pinned to the i-th CPU.
 	BenchCPUs string
 }
 

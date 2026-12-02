@@ -1,9 +1,211 @@
 package vm
 
 import (
+	"context"
+	"io"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
+	"sync"
 	"testing"
+
+	machinedv1 "github.com/semistrict/cladefs/go/machined/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
+
+type fakeConsoleStream struct {
+	grpc.ClientStream
+}
+
+func (fakeConsoleStream) Recv() (*machinedv1.StreamConsoleResponse, error) {
+	return nil, io.EOF
+}
+
+type fakeMachinedClient struct {
+	machinedv1.MachinedClient
+	mu           sync.Mutex
+	machines     map[string]*machinedv1.Machine
+	createReqs   []*machinedv1.CreateMachineRequest
+	startReqs    []*machinedv1.StartMachineRequest
+	deleteReqs   []*machinedv1.DeleteMachineRequest
+	pauseReqs    []string
+	resumeReqs   []string
+	snapReqs     []*machinedv1.SnapshotMachineRequest
+	releaseReqs  []string
+	reopenReqs   []string
+	restoreReqs  []*machinedv1.RestoreMachineRequest
+	calls        []string
+	nextPID      uint32
+	startErr     error
+	vsockForName func(name string) string
+}
+
+func newFakeMachinedClient() *fakeMachinedClient {
+	return &fakeMachinedClient{
+		machines: map[string]*machinedv1.Machine{},
+		nextPID:  4200,
+	}
+}
+
+func (f *fakeMachinedClient) CreateMachine(_ context.Context, req *machinedv1.CreateMachineRequest, _ ...grpc.CallOption) (*machinedv1.CreateMachineResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, "CreateMachine:"+req.GetName())
+	f.createReqs = append(f.createReqs, req)
+	m := &machinedv1.Machine{
+		Name:   req.GetName(),
+		Spec:   req.GetSpec(),
+		Status: &machinedv1.MachineStatus{State: machinedv1.MachineState_MACHINE_STATE_CREATED},
+	}
+	f.machines[req.GetName()] = m
+	return &machinedv1.CreateMachineResponse{Machine: m}, nil
+}
+
+func (f *fakeMachinedClient) StartMachine(_ context.Context, req *machinedv1.StartMachineRequest, _ ...grpc.CallOption) (*machinedv1.StartMachineResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, "StartMachine:"+req.GetName())
+	f.startReqs = append(f.startReqs, req)
+	if f.startErr != nil {
+		return nil, f.startErr
+	}
+	m, ok := f.machines[req.GetName()]
+	if !ok {
+		return nil, status.Error(codes.NotFound, "not found")
+	}
+	f.nextPID++
+	m.Pid = f.nextPID
+	if f.vsockForName != nil {
+		m.VsockSocket = f.vsockForName(req.GetName())
+	} else {
+		m.VsockSocket = "/tmp/fake-" + req.GetName() + ".vsock"
+	}
+	m.Status = &machinedv1.MachineStatus{State: machinedv1.MachineState_MACHINE_STATE_RUNNING}
+	return &machinedv1.StartMachineResponse{Machine: m}, nil
+}
+
+func (f *fakeMachinedClient) DeleteMachine(_ context.Context, req *machinedv1.DeleteMachineRequest, _ ...grpc.CallOption) (*machinedv1.DeleteMachineResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, "DeleteMachine:"+req.GetName())
+	f.deleteReqs = append(f.deleteReqs, req)
+	if _, ok := f.machines[req.GetName()]; !ok {
+		return nil, status.Error(codes.NotFound, "not found")
+	}
+	delete(f.machines, req.GetName())
+	return &machinedv1.DeleteMachineResponse{}, nil
+}
+
+func (f *fakeMachinedClient) GetMachine(_ context.Context, req *machinedv1.GetMachineRequest, _ ...grpc.CallOption) (*machinedv1.GetMachineResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	m, ok := f.machines[req.GetName()]
+	if !ok {
+		return nil, status.Error(codes.NotFound, "not found")
+	}
+	return &machinedv1.GetMachineResponse{Machine: m}, nil
+}
+
+func (f *fakeMachinedClient) ListMachines(_ context.Context, _ *machinedv1.ListMachinesRequest, _ ...grpc.CallOption) (*machinedv1.ListMachinesResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var list []*machinedv1.Machine
+	for _, m := range f.machines {
+		list = append(list, m)
+	}
+	return &machinedv1.ListMachinesResponse{Machines: list}, nil
+}
+
+func (f *fakeMachinedClient) StreamConsole(_ context.Context, _ *machinedv1.StreamConsoleRequest, _ ...grpc.CallOption) (grpc.ServerStreamingClient[machinedv1.StreamConsoleResponse], error) {
+	return fakeConsoleStream{}, nil
+}
+
+func (f *fakeMachinedClient) PauseMachine(_ context.Context, req *machinedv1.PauseMachineRequest, _ ...grpc.CallOption) (*machinedv1.PauseMachineResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, "PauseMachine:"+req.GetName())
+	f.pauseReqs = append(f.pauseReqs, req.GetName())
+	m, ok := f.machines[req.GetName()]
+	if !ok {
+		return nil, status.Error(codes.NotFound, "not found")
+	}
+	m.Status = &machinedv1.MachineStatus{State: machinedv1.MachineState_MACHINE_STATE_SUSPENDED}
+	return &machinedv1.PauseMachineResponse{Machine: m}, nil
+}
+
+func (f *fakeMachinedClient) ResumeMachine(_ context.Context, req *machinedv1.ResumeMachineRequest, _ ...grpc.CallOption) (*machinedv1.ResumeMachineResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, "ResumeMachine:"+req.GetName())
+	f.resumeReqs = append(f.resumeReqs, req.GetName())
+	m, ok := f.machines[req.GetName()]
+	if !ok {
+		return nil, status.Error(codes.NotFound, "not found")
+	}
+	m.Status = &machinedv1.MachineStatus{State: machinedv1.MachineState_MACHINE_STATE_RUNNING}
+	return &machinedv1.ResumeMachineResponse{Machine: m}, nil
+}
+
+func (f *fakeMachinedClient) SnapshotMachine(_ context.Context, req *machinedv1.SnapshotMachineRequest, _ ...grpc.CallOption) (*machinedv1.SnapshotMachineResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, "SnapshotMachine:"+req.GetName())
+	f.snapReqs = append(f.snapReqs, req)
+	if err := os.WriteFile(req.GetSnapshotPath(), []byte("fake-machined-vmstate"), 0o600); err != nil {
+		return nil, status.Errorf(codes.Internal, "write snapshot: %v", err)
+	}
+	return &machinedv1.SnapshotMachineResponse{
+		MemoryTenant:  1,
+		MemoryCell:    77,
+		MemoryVersion: 5,
+	}, nil
+}
+
+func (f *fakeMachinedClient) ReleaseMachineCells(_ context.Context, req *machinedv1.ReleaseMachineCellsRequest, _ ...grpc.CallOption) (*machinedv1.ReleaseMachineCellsResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, "ReleaseMachineCells:"+req.GetName())
+	f.releaseReqs = append(f.releaseReqs, req.GetName())
+	return &machinedv1.ReleaseMachineCellsResponse{}, nil
+}
+
+func (f *fakeMachinedClient) ReopenMachineCells(_ context.Context, req *machinedv1.ReopenMachineCellsRequest, _ ...grpc.CallOption) (*machinedv1.ReopenMachineCellsResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, "ReopenMachineCells:"+req.GetName())
+	f.reopenReqs = append(f.reopenReqs, req.GetName())
+	return &machinedv1.ReopenMachineCellsResponse{}, nil
+}
+
+func (f *fakeMachinedClient) RestoreMachine(_ context.Context, req *machinedv1.RestoreMachineRequest, _ ...grpc.CallOption) (*machinedv1.RestoreMachineResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, "RestoreMachine:"+req.GetName())
+	f.restoreReqs = append(f.restoreReqs, req)
+	f.nextPID++
+	vsock := "/tmp/fake-restored-" + req.GetName() + ".vsock"
+	if f.vsockForName != nil {
+		vsock = f.vsockForName(req.GetName())
+	}
+	m := &machinedv1.Machine{
+		Name:        req.GetName(),
+		Pid:         f.nextPID,
+		VsockSocket: vsock,
+		Spec: &machinedv1.MachineSpec{
+			Vcpus:       2,
+			MemoryBytes: 1024 << 20,
+			Root:        req.GetRoot(),
+			Network:     req.GetNetwork(),
+			Labels:      req.GetLabels(),
+		},
+		Status: &machinedv1.MachineStatus{State: machinedv1.MachineState_MACHINE_STATE_RUNNING},
+	}
+	f.machines[req.GetName()] = m
+	return &machinedv1.RestoreMachineResponse{Machine: m}, nil
+}
 
 // A machined machine's guest is told the vCPUs it boots with, what it asks
 // or the default, to check it has them all (issue 38).
@@ -15,4 +217,127 @@ func TestMachinedBootArgsSayItsVCPUs(t *testing.T) {
 	if args := machinedBootArgs(cfg, LaunchSpec{VCPUs: 3}); !slices.Contains(args, "HOTBED_VCPUS=3") {
 		t.Fatalf("3-vCPU machine's boot args = %q, want HOTBED_VCPUS=3", args)
 	}
+}
+
+func TestMachinedBootLinuxVsDarwinSpec(t *testing.T) {
+	ctx := t.Context()
+	images := t.TempDir()
+	extDir := t.TempDir()
+	kernelPath := filepath.Join(extDir, "vmlinux")
+	guestdPath := filepath.Join(extDir, "hotbed-guestd")
+	if err := os.WriteFile(kernelPath, []byte("fake-kernel"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(guestdPath, []byte("fake-guestd"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("linux disables nested virt, leaves DAX window 0, clamps vCPUs, stages external kernel", func(t *testing.T) {
+		fc := newFakeMachinedClient()
+		sockDir := t.TempDir()
+		mem := &fakeMemMigrator{}
+		vmm := NewMachined(fc, images, WithMachinedGOOS("linux"), WithMachinedMemoryCells(mem, sockDir))
+		vmDir := t.TempDir()
+		booted, err := vmm.Boot(ctx, Machine{
+			ID:         "ws-lin",
+			Unit:       "hotbed-vm-ws-lin",
+			Dir:        vmDir,
+			ConsoleLog: filepath.Join(vmDir, "console.log"),
+		}, LaunchSpec{
+			ID:           "ws-lin",
+			CellHostPath: "1/42",
+			VCPUs:        64,
+			MemMiB:       512 * 1024,
+		}, Config{
+			KernelPath:     kernelPath,
+			GuestdBin:      guestdPath,
+			DAXWindowBytes: 16 << 30, // legacy cluster setting must NOT override 0 on Linux
+		})
+		if err != nil {
+			t.Fatalf("Boot: %v", err)
+		}
+		if len(fc.createReqs) != 1 {
+			t.Fatalf("createReqs = %d, want 1", len(fc.createReqs))
+		}
+		spec := fc.createReqs[0].GetSpec()
+		if spec.GetNestedVirtualization() {
+			t.Error("Linux MachineSpec.NestedVirtualization = true, want false")
+		}
+		if spec.GetRootDaxWindowBytes() != 0 {
+			t.Errorf("Linux MachineSpec.RootDaxWindowBytes = %d, want 0 (auto-size)", spec.GetRootDaxWindowBytes())
+		}
+		if !spec.GetBalloon() {
+			t.Error("Linux MachineSpec.Balloon = false, want true")
+		}
+		if spec.GetVcpus() != MaxFirecrackerVCPUs {
+			t.Errorf("Linux vcpus = %d, want clamped %d", spec.GetVcpus(), MaxFirecrackerVCPUs)
+		}
+		if spec.GetMemoryBytes() != uint64(MaxFirecrackerMemMiB)<<20 {
+			t.Errorf("Linux memory = %d, want clamped %d", spec.GetMemoryBytes(), uint64(MaxFirecrackerMemMiB)<<20)
+		}
+		if !strings.HasPrefix(spec.GetBoot().GetKernel(), "hotbed/kernel-") {
+			t.Errorf("staged kernel rel path = %q, want hotbed/kernel-*", spec.GetBoot().GetKernel())
+		}
+		cmd := spec.GetBoot().GetCommandLine()
+		if !strings.Contains(cmd, "HOTBED_ROOT=xfs:/dev/vext0:dax=always") {
+			t.Errorf("Linux cmdline = %q, want HOTBED_ROOT=xfs:/dev/vext0:dax=always", cmd)
+		}
+		if !strings.Contains(cmd, "HOTBED_VCPUS=32") {
+			t.Errorf("Linux cmdline = %q, want HOTBED_VCPUS=32", cmd)
+		}
+		if spec.GetMemoryBackendSocket() == "" || booted.MemoryCell != "1/77" {
+			t.Errorf("memory backend = (%q, %q), want non-empty socket and cell 1/77", spec.GetMemoryBackendSocket(), booted.MemoryCell)
+		}
+		if spec.GetNetwork() == nil || len(spec.GetNetwork().GetEgress()) != 1 || spec.GetNetwork().GetEgress()[0].GetHost() != "*" {
+			t.Errorf("network = %+v, want allow *", spec.GetNetwork())
+		}
+
+		// Free cleans up the caller-managed memory cell.
+		vmm.Free(ctx, Machine{ID: "ws-lin", Unit: "hotbed-vm-ws-lin"}, booted)
+		if !slices.Equal(mem.deleted, []string{"1/77"}) {
+			t.Errorf("deleted memory cells = %v, want [1/77]", mem.deleted)
+		}
+	})
+
+	t.Run("darwin enables nested virt and keeps cladefs:root", func(t *testing.T) {
+		fc := newFakeMachinedClient()
+		inImagesKernel := filepath.Join(images, "Image")
+		if err := os.WriteFile(inImagesKernel, []byte("arm64-image"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		vmm := NewMachined(fc, images, WithMachinedGOOS("darwin"))
+		vmDir := t.TempDir()
+		_, err := vmm.Boot(ctx, Machine{
+			ID:         "ws-mac",
+			Unit:       "hotbed-vm-ws-mac",
+			Dir:        vmDir,
+			ConsoleLog: filepath.Join(vmDir, "console.log"),
+		}, LaunchSpec{
+			ID:           "ws-mac",
+			CellHostPath: "0/9",
+			VCPUs:        40,
+			MemMiB:       2048,
+		}, Config{
+			KernelPath: inImagesKernel,
+			GuestdBin:  guestdPath,
+			DisableDAX: true,
+		})
+		if err != nil {
+			t.Fatalf("Boot: %v", err)
+		}
+		spec := fc.createReqs[0].GetSpec()
+		if !spec.GetNestedVirtualization() {
+			t.Error("darwin MachineSpec.NestedVirtualization = false, want true")
+		}
+		if spec.GetVcpus() != 40 {
+			t.Errorf("darwin vcpus = %d, want 40 (unclamped)", spec.GetVcpus())
+		}
+		if spec.GetBoot().GetKernel() != "Image" {
+			t.Errorf("darwin kernel = %q, want Image", spec.GetBoot().GetKernel())
+		}
+		cmd := spec.GetBoot().GetCommandLine()
+		if !strings.Contains(cmd, "HOTBED_ROOT=cladefs:root") {
+			t.Errorf("darwin cmdline = %q, want HOTBED_ROOT=cladefs:root", cmd)
+		}
+	})
 }

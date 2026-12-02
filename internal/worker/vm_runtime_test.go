@@ -515,9 +515,8 @@ func TestIsVMWorkspaceNoDeadlockUnderEngineLock(t *testing.T) {
 	}
 }
 
-func TestResolveWorkspaceRuntimeOnlyAllowsVMAndCladefs(t *testing.T) {
+func TestResolveWorkspaceRuntimeOnlyAllowsVM(t *testing.T) {
 	vmEng := &Engine{cfg: EngineConfig{VM: newVMBackend("", statedir.VMConfig{})}}
-	fuseEng := &Engine{cfg: EngineConfig{CladefsFUSE: newCladefsFUSEBackend("", statedir.CladefsFUSEConfig{})}}
 
 	if got, err := vmEng.resolveWorkspaceRuntime(&pb.CreateWorkspaceRequest{}); err != nil || got != runtime.KindVM {
 		t.Fatalf("vm default = %q, %v; want %q, nil", got, err, runtime.KindVM)
@@ -534,22 +533,6 @@ func TestResolveWorkspaceRuntimeOnlyAllowsVMAndCladefs(t *testing.T) {
 	}
 	if got, err := vmEng.resolveWorkspaceRuntime(&pb.CreateWorkspaceRequest{Placement: &pb.Placement{Bench: true, Runtime: runtime.KindVM}}); err != nil || got != runtime.KindVM {
 		t.Fatalf("vm --bench --runtime vm = %q, %v; want %q, nil", got, err, runtime.KindVM)
-	}
-
-	if got, err := fuseEng.resolveWorkspaceRuntime(&pb.CreateWorkspaceRequest{}); err != nil || got != runtime.KindCladefs {
-		t.Fatalf("cladefs default = %q, %v; want %q, nil", got, err, runtime.KindCladefs)
-	}
-	if got, err := fuseEng.resolveWorkspaceRuntime(&pb.CreateWorkspaceRequest{Placement: &pb.Placement{Bench: true}}); err != nil || got != runtime.KindCladefs {
-		t.Fatalf("cladefs --bench = %q, %v; want %q, nil", got, err, runtime.KindCladefs)
-	}
-	if _, err := fuseEng.resolveWorkspaceRuntime(&pb.CreateWorkspaceRequest{Runtime: "chroot"}); err == nil {
-		t.Fatal("cladefs engine must reject chroot runtime")
-	}
-	if _, err := fuseEng.resolveWorkspaceRuntime(&pb.CreateWorkspaceRequest{Runtime: runtime.KindVM}); err == nil {
-		t.Fatal("cladefs-only engine must reject vm runtime")
-	}
-	if _, err := fuseEng.resolveWorkspaceRuntime(&pb.CreateWorkspaceRequest{Placement: &pb.Placement{Bench: true, Runtime: runtime.KindVM}}); err == nil {
-		t.Fatal("cladefs-only engine must reject --bench with vm runtime")
 	}
 }
 

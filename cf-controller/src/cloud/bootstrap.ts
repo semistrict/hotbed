@@ -203,12 +203,13 @@ for r in "\${roots[@]}"; do
   done
 done
 install -d -m 0700 -o cladefsd -g cladefsd "\${roots[0]}/ephemeral"
+install -d -m 0755 -o root -g cladefsd /var/lib/machined/images /var/lib/machined/images/hotbed
 
-step "installing cladefsd and firecracker"
-fetch "$CLADEFSD_URL" "$CLADEFSD_PATH" "$CLADEFSD_SHA" /usr/local/bin/cladefsd
+step "installing machined and firecracker"
+fetch "$CLADEFSD_URL" "$CLADEFSD_PATH" "$CLADEFSD_SHA" /usr/local/bin/machined
 fetch "$FIRECRACKER_URL" "$FIRECRACKER_PATH" "$FIRECRACKER_SHA" /usr/local/bin/firecracker
 
-step "configuring cladefsd"
+step "configuring machined"
 install -d -m 0750 -o root -g cladefsd /etc/cladefs
 install -m 0600 /dev/null /etc/cladefs/cladefsd.env
 install -m 0600 /dev/null /etc/cladefs/master-key
@@ -243,8 +244,7 @@ roots = sys.argv[1:]
 eph = roots[0] + "/ephemeral"
 lines = [
     "[daemon]",
-    "vm_socket = \\"/run/cladefsd/vm.sock\\"",
-    "control_socket = \\"/run/cladefsd/control.sock\\"",
+    "vm_socket = \\"/run/machined/cladefs-vm.sock\\"",
     "drain_secs = 60",
     "",
     "[bucket]",
@@ -271,16 +271,39 @@ lines.extend([
 with open("/etc/cladefs/cladefs.toml", "w") as f:
     f.write("\\n".join(lines))
 ' "\${roots[@]}"
+cat > /usr/local/sbin/hotbed-setup-host <<'EOF'
+#!/bin/bash
+set -euo pipefail
+# Idempotent host setup for cladefsd's TMO+zram memory governor inside machined:
+# enable MGLRU and ensure at least MemTotal/2 of zram swap is active.
+if [[ -w /sys/kernel/mm/lru_gen/enabled ]]; then
+  echo y > /sys/kernel/mm/lru_gen/enabled
+fi
+if [[ -w /sys/kernel/mm/lru_gen/min_ttl_ms ]]; then
+  echo 1000 > /sys/kernel/mm/lru_gen/min_ttl_ms
+fi
+mem_kb=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
+swap_kb=$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo)
+if [[ -n $mem_kb && -n $swap_kb && $((swap_kb * 2)) -lt $mem_kb ]]; then
+  modprobe zram
+  dev_num=$(cat /sys/class/zram-control/hot_add)
+  echo zstd > "/sys/block/zram$dev_num/comp_algorithm" 2>/dev/null || echo lz4 > "/sys/block/zram$dev_num/comp_algorithm"
+  echo $((mem_kb * 1024)) > "/sys/block/zram$dev_num/disksize"
+  mkswap "/dev/zram$dev_num" >/dev/null
+  swapon -p 100 "/dev/zram$dev_num"
+fi
+EOF
+chmod 0755 /usr/local/sbin/hotbed-setup-host
 cat > /etc/systemd/system/cladefs.slice <<'EOF'
 [Unit]
-Description=cladefs (cladefsd's memory protection)
+Description=cladefs (machined and embedded cladefsd memory protection)
 
 [Slice]
 MemoryLow=4G
 EOF
-cat > /etc/systemd/system/cladefsd.service <<EOF
+cat > /etc/systemd/system/machined.service <<EOF
 [Unit]
-Description=cladefs extent daemon (cladefsd)
+Description=cladefs microVM and extent daemon (machined)
 After=network-online.target local-fs.target
 Wants=network-online.target
 
@@ -290,15 +313,16 @@ Slice=cladefs.slice
 User=cladefsd
 Group=cladefsd
 SupplementaryGroups=kvm
-AmbientCapabilities=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE
-CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE
-RuntimeDirectory=cladefsd
+AmbientCapabilities=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE CAP_NET_ADMIN CAP_NET_RAW
+CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE CAP_NET_ADMIN CAP_NET_RAW
+RuntimeDirectory=machined
 RuntimeDirectoryMode=0750
 EnvironmentFile=/etc/cladefs/cladefsd.env
 LoadCredential=master-key:/etc/cladefs/master-key
 Environment=CLADEFS_MASTER_KEY_FILE=%d/master-key
-ExecStartPre=+/usr/local/bin/cladefsd --setup-host
-ExecStart=/usr/local/bin/cladefsd --config /etc/cladefs/cladefs.toml
+ExecStartPre=+/usr/local/sbin/hotbed-setup-host
+ExecStartPre=-/bin/rm -f /run/machined/machined.sock
+ExecStart=/usr/local/bin/machined --socket /run/machined/machined.sock --images /var/lib/machined/images --state /run/machined/state --helper /usr/local/bin/firecracker --cladefs-config /etc/cladefs/cladefs.toml --cgroup-base /sys/fs/cgroup/machined-vms
 MemoryLow=4G
 OOMScoreAdjust=-900
 LimitNOFILE=1048576
@@ -310,11 +334,11 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
-ReadWritePaths=\${roots[*]} /run/cladefsd /sys/fs/cgroup
+ReadWritePaths=\${roots[*]} /run/machined /var/lib/machined/images /sys/fs/cgroup
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=no
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK AF_PACKET
 RestrictRealtime=yes
 LockPersonality=yes
 
@@ -347,26 +371,26 @@ STEP=joining
 # shut it out of.
 HOTBED_TOKEN=$TOKEN /usr/local/bin/hotbed worker init "$CTRL" --dir /var/lib/hotbed --user "$CMD_USER" --no-start
 install -d -m 0755 /etc/systemd/system/hotbed-worker.service.d
-cat > /etc/systemd/system/hotbed-worker.service.d/cladefsd.conf <<'EOF'
+cat > /etc/systemd/system/hotbed-worker.service.d/machined.conf <<'EOF'
 [Unit]
-After=cladefsd.service
-Wants=cladefsd.service
+After=machined.service
+Wants=machined.service
 EOF
 systemctl daemon-reload
 
 if dpkg --compare-versions "$(uname -r)" lt 6.9; then
   # Boot into the newly installed HWE kernel (>= 6.9, pidfs) before starting
-  # cladefsd and hotbed-worker; both units start automatically once it comes up.
-  systemctl enable cladefsd.service hotbed-worker.service
+  # machined and hotbed-worker; both units start automatically once it comes up.
+  systemctl enable machined.service hotbed-worker.service
   step "rebooting into HWE kernel"
   systemctl reboot
   exit 0
 fi
 
-step "starting cladefsd"
-systemctl enable --now cladefsd.service
-for _ in $(seq 120); do [[ -S /run/cladefsd/control.sock ]] && break; sleep 1; done
-[[ -S /run/cladefsd/control.sock ]] || { systemctl status --no-pager cladefsd || true; journalctl -u cladefsd --no-pager -n 30 || true; false; }
+step "starting machined"
+systemctl enable --now machined.service
+for _ in $(seq 120); do [[ -S /run/machined/machined.sock ]] && break; sleep 1; done
+[[ -S /run/machined/machined.sock ]] || { systemctl status --no-pager machined || true; journalctl -u machined --no-pager -n 30 || true; false; }
 
 step "starting the worker"
 /usr/local/bin/hotbed worker start --dir /var/lib/hotbed

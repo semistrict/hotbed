@@ -10,11 +10,9 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"os/user"
 	"path/filepath"
 	goruntime "runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -37,22 +35,22 @@ import (
 )
 
 // VMBackend is the cladefs backend whose workspaces each run in a microVM on
-// their cell: Firecracker's under the host cladefsd, or machined's (whose
-// embedded cladefs daemon holds the cells) when vm.machinedSock is set. It
-// builds project bases in VMs too, and is the runtime.GuestResolver its
-// GuestRuntime reaches each VM's hotbed-guestd by.
+// their cell through machined (whose embedded cladefs daemon holds the cells),
+// on both Linux (Firecracker) and macOS (libmachine/HVF). It builds project
+// bases in VMs too, and is the runtime.GuestResolver its GuestRuntime reaches
+// each VM's hotbed-guestd by.
 type VMBackend struct {
 	cladefsCore
 	mgr *vm.Manager
-	// machined is the connection to machined when its machines run the
-	// VMs (cfg.MachinedSock), nil under Firecracker.
+	// machined is the gRPC connection to machined (serving both Machined and
+	// Cladefsd on the same Unix socket).
 	machined *grpc.ClientConn
 	rt       *runtime.GuestRuntime
 
 	mu           sync.Mutex
 	cfg          statedir.VMConfig
-	hostVCPUs    int // host-derived default vCPUs when cfg.VCPUs == 0
-	hostMemMiB   int // host-derived default guest RAM (MiB) when cfg.MemMiB == 0
+	hostVCPUs    int                        // host-derived default vCPUs when cfg.VCPUs == 0
+	hostMemMiB   int                        // host-derived default guest RAM (MiB) when cfg.MemMiB == 0
 	wsCells      map[string]cladefs.CellRef // wsID -> forked cell ref
 	wsCapture    map[string]bool            // wsID -> true while cell is a bucket-backed uncaptured cell on cladefsd
 	wsPreserve   map[string]bool            // wsID -> true when an uncaptured bucket cell must be dropped locally (never deleted from R2) on release
@@ -80,50 +78,39 @@ func newVMBackend(workerDir string, cfg statedir.VMConfig) *VMBackend {
 	return b
 }
 
-func resolveVMUserIDs(vmUser string) (uid, gid uint32) {
-	name := cmp.Or(vmUser, vm.DefaultVMUser)
-	if name == "" {
-		return 0, 0
+// machinedStoreConfig is how a worker reaches machined's embedded cladefs
+// daemon holding its VMs' cells. On macOS, image tars for ImportImage are
+// staged inside workerDir (machined runs as the worker's user). On Linux,
+// machined.service runs as User=cladefsd with ProtectSystem=strict, so image
+// tars are staged under cfg.CellRoot or <machinedImages>/hotbed.
+func machinedStoreConfig(workerDir string, cfg statedir.VMConfig, goos string) cladefs.Config {
+	cellRoot := filepath.Join(workerDir, "cells")
+	if goos == "linux" {
+		cellRoot = cmp.Or(cfg.CellRoot, filepath.Join(cfg.MachinedImages, "hotbed"))
 	}
-	u, err := user.Lookup(name)
-	if err != nil {
-		return 0, 0
-	}
-	uid64, uerr := strconv.ParseUint(u.Uid, 10, 32)
-	gid64, gerr := strconv.ParseUint(u.Gid, 10, 32)
-	if uerr != nil || gerr != nil {
-		return 0, 0
-	}
-	return uint32(uid64), uint32(gid64)
-}
-
-// firecrackerStoreConfig is how a Firecracker node reaches the host
-// cladefsd holding its VMs' cells.
-func firecrackerStoreConfig(cfg statedir.VMConfig) cladefs.Config {
-	vmUID, vmGID := resolveVMUserIDs(cfg.VMUser)
 	return cladefs.Config{
-		ControlSock: cfg.CladefsControlSock,
-		VMSock:      cfg.CladefsVMSock,
-		CellRoot:    tenantCellRoot(cmp.Or(cfg.CellRoot, defaultCellRoot), cfg.TenantID),
+		ControlSock: cfg.MachinedSock,
+		VMSock:      cfg.MachinedSock,
+		CellRoot:    cellRoot,
 		TenantID:    cfg.TenantID,
-		VMUID:       vmUID,
-		VMGID:       vmGID,
 		DefaultCap:  cfg.DiskBytes,
 	}
 }
 
-// OpenVMBackend connects to the cladefs daemon holding the VMs' cells,
+// OpenVMBackend connects to machined (and the cladefs daemon it embeds),
 // initializes the VM manager, and reconnects to any VMs that survived a prior
-// worker process: Firecracker's under cladefsd, or machined's (and the cladefs
-// daemon it embeds) when cfg.MachinedSock is set.
+// worker process, on both Linux (Firecracker) and macOS (libmachine/HVF).
 func OpenVMBackend(ctx context.Context, workerDir string, cfg statedir.VMConfig, slice, gitAuthHostSock string) (*VMBackend, error) {
-	var (
-		cladefsCfg cladefs.Config
-		vmmOpts    []vm.ManagerOption
-		machined   *grpc.ClientConn
-		metricsURL string
-	)
-	if cfg.MachinedSock != "" {
+	return openVMBackendForOS(ctx, workerDir, cfg, slice, gitAuthHostSock, goruntime.GOOS)
+}
+
+func openVMBackendForOS(ctx context.Context, workerDir string, cfg statedir.VMConfig, slice, gitAuthHostSock, goos string) (*VMBackend, error) {
+	var metricsURL string
+	switch goos {
+	case "darwin":
+		if cfg.MachinedSock == "" {
+			return nil, api.Errorf(api.CodePlatformNotSupported, "macOS VMs require vm.machinedSock to run on machined")
+		}
 		if cfg.MachinedImages == "" {
 			return nil, api.Errorf(api.CodeInvalidArgs, "vm.machinedSock is set without vm.machinedImages, machined's --images")
 		}
@@ -131,37 +118,22 @@ func OpenVMBackend(ctx context.Context, workerDir string, cfg statedir.VMConfig,
 			return nil, api.Errorf(api.CodeNotInitialized, "machined runs without the bucket every node keeps its cells in (vm.machinedBucket): its cells would be in a bucket of its own, which no other node reads and no collector sweeps").
 				WithSuggestion("hotbed's daemon starts machined on the cluster's bucket, and the worker beside it: upgrade hotbed (hotbed upgrade), or restart the daemon")
 		}
-		conn, err := vm.DialMachined(cfg.MachinedSock)
-		if err != nil {
-			return nil, err
-		}
-		machined = conn
-		// The image tars ImportImage reads are written in the worker's own
-		// directory: machined runs as the worker's user, on its machine.
-		cfg = machinedVMConfig(cfg)
-		cladefsCfg = cladefs.Config{
-			ControlSock: cfg.MachinedSock,
-			VMSock:      cfg.MachinedSock,
-			CellRoot:    filepath.Join(workerDir, "cells"),
-			TenantID:    cfg.TenantID,
-			DefaultCap:  cfg.DiskBytes,
-		}
-		vmmOpts = append(vmmOpts, vm.WithVMM(vm.NewMachined(machinedv1.NewMachinedClient(conn), cfg.MachinedImages)))
-	} else {
-		if goruntime.GOOS != "linux" {
-			return nil, api.Errorf(api.CodePlatformNotSupported, "Firecracker VMs need Linux: on %s, set vm.machinedSock to run them on machined", goruntime.GOOS)
-		}
-		cladefsCfg = firecrackerStoreConfig(cfg)
+	case "linux":
+		cfg.MachinedSock = cmp.Or(cfg.MachinedSock, vm.DefaultLinuxMachinedSock)
+		cfg.MachinedImages = cmp.Or(cfg.MachinedImages, vm.DefaultLinuxMachinedImages)
 		metricsURL = hostCladefsdMetricsURL
+	default:
+		return nil, api.Errorf(api.CodePlatformNotSupported, "VMs require Linux or macOS; this is %s", goos)
 	}
-	closeMachined := func() {
-		if machined != nil {
-			_ = machined.Close()
-		}
+	cfg = machinedVMConfig(cfg, goos)
+	conn, err := vm.DialMachined(cfg.MachinedSock)
+	if err != nil {
+		return nil, err
 	}
+	cladefsCfg := machinedStoreConfig(workerDir, cfg, goos)
 	cstore, err := cladefs.Open(ctx, cladefsCfg)
 	if err != nil {
-		closeMachined()
+		_ = conn.Close()
 		return nil, fmt.Errorf("open cladefs store: %w", err)
 	}
 	inc, err := cstore.Incarnation(ctx)
@@ -170,37 +142,34 @@ func OpenVMBackend(ctx context.Context, workerDir string, cfg statedir.VMConfig,
 	}
 	_ = ensureDirTraversable(workerDir)
 	b := newVMBackend(workerDir, cfg)
-	b.machined = machined
+	b.machined = conn
 	b.link = cladefsdLink{incarnation: inc}
 	b.metricsURL = metricsURL
 	b.store.Store(cstore)
-	if machined == nil {
-		vmmOpts = append(vmmOpts, vm.WithMemoryCells(vmMemoryCellStore{b: b}))
+	var machinedOpts []vm.MachinedOption
+	if goos == "linux" {
+		machinedOpts = append(machinedOpts, vm.WithMachinedMemoryCells(vmMemoryCellStore{b: b}, filepath.Dir(cfg.MachinedSock)))
 	}
+	vmm := vm.NewMachined(machinedv1.NewMachinedClient(conn), cfg.MachinedImages, machinedOpts...)
 	mgr, err := vm.NewManager(vm.Config{
-		FirecrackerBin:     cfg.FirecrackerBin,
-		KernelPath:         cfg.KernelPath,
-		GuestdBin:          cfg.GuestdBin,
-		RunDir:             filepath.Join(workerDir, "vms"),
-		Slice:              slice,
-		BenchSlice:         BenchSlice(slice),
-		VMUser:             cfg.VMUser,
-		DefaultVCPUs:       cfg.VCPUs,
-		DefaultMemMiB:      cfg.MemMiB,
-		DefaultDiskBytes:   cfg.DiskBytes,
-		DAXWindowBytes:     cfg.DAXWindowBytes,
-		DAXPrivateMaxBytes: cfg.DAXPrivateMaxBytes,
-		DisableDAX:         cfg.DisableDAX,
-		CacheType:          cfg.CacheType,
-		BridgeName:         cfg.BridgeName,
-		BridgeCIDR:         cfg.BridgeCIDR,
-		DNSServers:         cfg.DNSServers,
-		Nofile:             cfg.Nofile,
-		GitAuthHostSock:    gitAuthHostSock,
-	}, vmmOpts...)
+		KernelPath:       cfg.KernelPath,
+		GuestdBin:        cfg.GuestdBin,
+		RunDir:           filepath.Join(workerDir, "vms"),
+		Slice:            slice,
+		BenchSlice:       BenchSlice(slice),
+		VMUser:           cfg.VMUser,
+		DefaultVCPUs:     cfg.VCPUs,
+		DefaultMemMiB:    cfg.MemMiB,
+		DefaultDiskBytes: cfg.DiskBytes,
+		DAXWindowBytes:   cfg.DAXWindowBytes,
+		DisableDAX:       cfg.DisableDAX,
+		DNSServers:       cfg.DNSServers,
+		Nofile:           cfg.Nofile,
+		GitAuthHostSock:  gitAuthHostSock,
+	}, vm.WithVMM(vmm))
 	if err != nil {
 		_ = cstore.Close()
-		closeMachined()
+		_ = conn.Close()
 		return nil, fmt.Errorf("create VM manager: %w", err)
 	}
 	b.mgr = mgr
@@ -294,13 +263,15 @@ func (s vmMemoryCellStore) ForkMemoryVersion(ctx context.Context, tenant, cell, 
 	return ref.CellID(), nil
 }
 
-// machinedVMConfig is cfg as it holds on machined, whatever the cluster's
-// config says for Firecracker nodes: machined answers its guests' DNS on
-// their gateway. Its machines have no DAX window until a fault in one stops
-// hanging the guest on Hypervisor.framework (cladefs board 14210).
-func machinedVMConfig(cfg statedir.VMConfig) statedir.VMConfig {
+// machinedVMConfig normalizes cfg for machined: machined answers its guests'
+// DNS on their gateway (10.0.2.1), and on macOS its Hypervisor.framework VMs
+// keep DAX disabled until a fault in one stops hanging the guest (cladefs
+// board 14210). On Linux, DAX remains enabled.
+func machinedVMConfig(cfg statedir.VMConfig, goos string) statedir.VMConfig {
 	cfg.DNSServers = []string{vm.MachinedGateway}
-	cfg.DisableDAX = true
+	if goos == "darwin" {
+		cfg.DisableDAX = true
+	}
 	return cfg
 }
 
@@ -349,19 +320,16 @@ func (b *VMBackend) pushManagerConfig(cfg statedir.VMConfig, vcpus, memMiB int) 
 		return
 	}
 	b.mgr.UpdateConfig(vm.Config{
-		FirecrackerBin:     cfg.FirecrackerBin,
-		KernelPath:         cfg.KernelPath,
-		GuestdBin:          cfg.GuestdBin,
-		VMUser:             cfg.VMUser,
-		DefaultVCPUs:       vcpus,
-		DefaultMemMiB:      memMiB,
-		DefaultDiskBytes:   cfg.DiskBytes,
-		DAXWindowBytes:     cfg.DAXWindowBytes,
-		DAXPrivateMaxBytes: cfg.DAXPrivateMaxBytes,
-		DisableDAX:         cfg.DisableDAX,
-		CacheType:          cfg.CacheType,
-		DNSServers:         cfg.DNSServers,
-		Nofile:             cfg.Nofile,
+		KernelPath:       cfg.KernelPath,
+		GuestdBin:        cfg.GuestdBin,
+		VMUser:           cfg.VMUser,
+		DefaultVCPUs:     vcpus,
+		DefaultMemMiB:    memMiB,
+		DefaultDiskBytes: cfg.DiskBytes,
+		DAXWindowBytes:   cfg.DAXWindowBytes,
+		DisableDAX:       cfg.DisableDAX,
+		DNSServers:       cfg.DNSServers,
+		Nofile:           cfg.Nofile,
 	})
 }
 
@@ -370,7 +338,7 @@ func (b *VMBackend) pushManagerConfig(cfg statedir.VMConfig, vcpus, memMiB int) 
 // builds without disrupting running VMs.
 func (b *VMBackend) UpdateConfig(cfg statedir.VMConfig) {
 	if b.machined != nil {
-		cfg = machinedVMConfig(cfg)
+		cfg = machinedVMConfig(cfg, goruntime.GOOS)
 	}
 	b.mu.Lock()
 	if cfg.DNSServers != nil {
@@ -384,29 +352,29 @@ func (b *VMBackend) UpdateConfig(cfg statedir.VMConfig) {
 }
 
 // defaultVMSize computes the default VM size from the host's reported
-// resources: all usable CPUs (capped at Firecracker's 32-vCPU KVM limit) and
-// all usable host memory (on Linux, res.MemoryBytes is already the work slice
-// budget after deducting OS headroom, cladefsd reserve, and zram footprint; on
-// macOS, where there is no cgroup slice, reserve max(total/8, 2 GiB) for the
-// OS and desktop).
-func defaultVMSize(res *pb.Resources, onMachined bool) (vcpus, memMiB int) {
+// resources: all usable CPUs (capped at Firecracker's 32-vCPU KVM limit on
+// Linux) and all usable host memory (on Linux, res.MemoryBytes is already the
+// work slice budget after deducting OS headroom, cladefsd reserve, and zram
+// footprint; on macOS, where there is no cgroup slice, reserve max(total/8,
+// 2 GiB) for the OS and desktop).
+func defaultVMSize(res *pb.Resources, isDarwin bool) (vcpus, memMiB int) {
 	if res == nil {
 		return 0, 0
 	}
 	if cpus := int(res.GetCpus()); cpus > 0 {
 		vcpus = cpus
-		if !onMachined {
+		if !isDarwin {
 			vcpus = min(vcpus, vm.MaxFirecrackerVCPUs)
 		}
 	}
 	if memBytes := res.GetMemoryBytes(); memBytes > 0 {
 		usable := memBytes
-		if onMachined {
+		if isDarwin {
 			room := min(max(memBytes/8, 2<<30), memBytes/2)
 			usable = memBytes - room
 		}
 		memMiB = max(int(usable>>20), int(minVMMemory>>20))
-		if !onMachined {
+		if !isDarwin {
 			memMiB = min(memMiB, vm.MaxFirecrackerMemMiB)
 		}
 	}
@@ -436,7 +404,15 @@ func (b *VMBackend) Close() error {
 
 // OnMachined reports whether machined runs the VMs, and the cladefs daemon
 // it embeds holds their cells.
-func (b *VMBackend) OnMachined() bool { return b.machined != nil }
+func (b *VMBackend) OnMachined() bool { return b != nil && b.machined != nil }
+
+// DaemonManagedMachined reports whether hotbed's own macOS daemon (macworker)
+// owns machined's lifecycle, secrets, and upgrades (indicated by
+// vm.machinedBucket), rather than a Linux host's systemd-managed
+// machined.service.
+func (b *VMBackend) DaemonManagedMachined() bool {
+	return b != nil && b.machined != nil && b.configSnapshot().MachinedBucket != ""
+}
 
 // SupportsLiveMigration reports whether this VMBackend's VMM supports live
 // cross-node VM migration (Firecracker Mappings backend on Linux).
@@ -572,24 +548,21 @@ func (b *VMBackend) ImportWorkspaceCell(ctx context.Context, wsID string, tenant
 }
 
 // StoreBucket is the bucket machined's daemon keeps the cells in, as hotbed's
-// daemon configured it; "" under Firecracker, whose cladefsd's bucket the
-// worker is not told.
+// macOS daemon configured it; "" on Linux where machined.service's bucket is
+// read from /etc/cladefs/cladefsd.env.
 func (b *VMBackend) StoreBucket() string {
-	if !b.OnMachined() {
-		return ""
-	}
 	return b.configSnapshot().MachinedBucket
 }
 
 // secretsFiles are the files machined's cladefs daemon's secrets are kept
-// in, as hotbed's daemon wrote them; the host's cladefsd.service's under
-// Firecracker.
+// in: MachinedSecrets when hotbed's macOS daemon wrote them, or the host's
+// /etc/cladefs/{cladefsd.env,master-key} on Linux systemd-managed machined.
 func (b *VMBackend) secretsFiles() (cladefsconf.Files, bool) {
-	if !b.OnMachined() {
-		return b.cladefsCore.secretsFiles()
-	}
 	if f := b.configSnapshot().MachinedSecrets; f != nil {
 		return *f, true
+	}
+	if !b.DaemonManagedMachined() {
+		return b.cladefsCore.secretsFiles()
 	}
 	return cladefsconf.Files{}, false
 }
@@ -1637,11 +1610,11 @@ func (b *VMBackend) StopAllForUpgrade(ctx context.Context) error {
 	return firstErr
 }
 
-// ReconnectCladefs waits for cladefsd to come back online after a restart and
-// swaps in a fresh gRPC client, noting the new incarnation; the next
-// heartbeat applies the peer mesh to it.
+// ReconnectCladefs waits for machined's embedded cladefs daemon to come back
+// online after a restart and swaps in a fresh gRPC client, noting the new
+// incarnation; the next heartbeat applies the peer mesh to it.
 func (b *VMBackend) ReconnectCladefs(ctx context.Context) (uint64, error) {
-	return b.reconnectStore(ctx, firecrackerStoreConfig(b.configSnapshot()), func(ctx context.Context, s *cladefs.Store) (uint64, error) {
+	return b.reconnectStore(ctx, machinedStoreConfig(b.workerDir, b.configSnapshot(), goruntime.GOOS), func(ctx context.Context, s *cladefs.Store) (uint64, error) {
 		return s.Incarnation(ctx)
 	}, nil)
 }

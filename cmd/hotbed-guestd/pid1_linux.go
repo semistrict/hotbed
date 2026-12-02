@@ -132,6 +132,8 @@ func ensureBootRuntimeDirs(log *slog.Logger, passwdPath, runRoot string) {
 type pivotRootOps struct {
 	mount     func(source, target, fstype string, flags uintptr, data string) error
 	mkdirAll  func(path string, perm os.FileMode) error
+	stat      func(path string) (os.FileInfo, error)
+	sleep     func(d time.Duration)
 	pivotRoot func(newroot, putold string) error
 	chdir     func(dir string) error
 	chroot    func(dir string) error
@@ -144,6 +146,8 @@ type pivotRootOps struct {
 var defaultPivotRootOps = pivotRootOps{
 	mount:     syscall.Mount,
 	mkdirAll:  os.MkdirAll,
+	stat:      os.Stat,
+	sleep:     time.Sleep,
 	pivotRoot: syscall.PivotRoot,
 	chdir:     os.Chdir,
 	chroot:    syscall.Chroot,
@@ -163,10 +167,10 @@ const (
 	tmpfsMagic = 0x01021994
 )
 
-// pivotToWorkspaceRoot switches from what hotbed-guestd booted off (the
-// read-only host tools disk under Firecracker, an initramfs under machined) to
-// the cladefs workspace rootfs specified by HOTBED_ROOT (<fstype>:<source>,
-// e.g. "cladefs:rootfs"), leaving the old root mounted at /run/hotbed-tools so
+// pivotToWorkspaceRoot switches from the initramfs hotbed-guestd booted off to
+// the cladefs workspace rootfs specified by HOTBED_ROOT
+// (<fstype>:<source>[:<options>], e.g. "xfs:/dev/vext0:dax=always" or
+// "cladefs:root"), leaving the old root mounted at /run/hotbed-tools so
 // hotbed-guestd executes directly off it without baking binaries into
 // workspace base images.
 func pivotToWorkspaceRoot(log *slog.Logger) (pivoted, devMoved bool, err error) {
@@ -178,16 +182,50 @@ func pivotToWorkspaceRootWithOps(log *slog.Logger, spec string, ops pivotRootOps
 	if spec == "" {
 		return false, false, nil
 	}
-	fstype, source, ok := strings.Cut(spec, ":")
-	if !ok || fstype == "" || source == "" {
-		return false, false, fmt.Errorf("invalid HOTBED_ROOT %q (expected fstype:source)", spec)
+	fstype, rest, ok := strings.Cut(spec, ":")
+	if !ok || fstype == "" || rest == "" {
+		return false, false, fmt.Errorf("invalid HOTBED_ROOT %q (expected fstype:source[:options])", spec)
+	}
+	source, mountOpts, _ := strings.Cut(rest, ":")
+	if source == "" {
+		return false, false, fmt.Errorf("invalid HOTBED_ROOT %q (expected fstype:source[:options])", spec)
 	}
 
 	// Ensure mount propagation is private so pivot_root never fails with EINVAL.
 	_ = ops.mount("", "/", "", syscall.MS_PRIVATE|syscall.MS_REC, "")
 
+	// When mounting a block device (e.g. /dev/vext0) from an initramfs, mount
+	// devtmpfs on /dev first so the device node exists; it is then MS_MOVEd
+	// into /newroot/dev below.
+	if strings.HasPrefix(source, "/dev/") {
+		needDev := true
+		if ops.stat != nil {
+			if _, err := ops.stat(source); err == nil {
+				needDev = false
+			}
+		}
+		if needDev {
+			_ = ops.mkdirAll("/dev", 0o755)
+			if err := ops.mount("devtmpfs", "/dev", "devtmpfs", 0, ""); err != nil && err != syscall.EBUSY && log != nil {
+				log.Warn("mount devtmpfs on /dev before workspace root mount failed", "err", err)
+			}
+			if ops.stat != nil {
+				sleep := ops.sleep
+				if sleep == nil {
+					sleep = time.Sleep
+				}
+				for range 500 {
+					if _, err := ops.stat(source); err == nil {
+						break
+					}
+					sleep(10 * time.Millisecond)
+				}
+			}
+		}
+	}
+
 	const newRoot = "/newroot"
-	if err := ops.mount(source, newRoot, fstype, 0, ""); err != nil {
+	if err := ops.mount(source, newRoot, fstype, 0, mountOpts); err != nil {
 		return false, false, fmt.Errorf("mount workspace root %s (%s) on %s: %w", source, fstype, newRoot, err)
 	}
 

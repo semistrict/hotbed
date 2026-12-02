@@ -58,7 +58,7 @@ func (e *Engine) readCladefsStore() *pb.CladefsStore {
 	if err != nil {
 		return &pb.CladefsStore{Bucket: b.StoreBucket(), Error: err.Error()}
 	}
-	if !e.onMachined() {
+	if !e.daemonManagedMachined() {
 		e.checkCladefsdStarted(st, files)
 	}
 	return st
@@ -121,16 +121,19 @@ func (e *Engine) cladefsStoreBucket() string {
 	return e.cladefsStore.GetBucket()
 }
 
-// onMachined reports whether the node's VMs and cells are machined's, whose
-// cladefs daemon hotbed's daemon configures.
-func (e *Engine) onMachined() bool { return e.cfg.VM != nil && e.cfg.VM.OnMachined() }
+// daemonManagedMachined reports whether hotbed's own macOS daemon (macworker)
+// configures and upgrades machined, rather than a Linux host's systemd-managed
+// machined.service.
+func (e *Engine) daemonManagedMachined() bool {
+	return e.cfg.VM != nil && e.cfg.VM.DaemonManagedMachined()
+}
 
 // cladefsStoreMoved reports whether the node's cladefs daemon keeps its cells
 // in another bucket than the one this database recorded them in. None
 // recorded is another for a Mac's machined, which kept them in a bucket of
 // its own before hotbed's daemon gave it the cluster's; for a Linux host's
-// cladefsd, whose files always named its bucket, it is the one they name now,
-// which is recorded. Never when the worker cannot say its bucket.
+// machined.service, whose files always named its bucket, it is the one they
+// name now, which is recorded. Never when the worker cannot say its bucket.
 func (e *Engine) cladefsStoreMoved() (bool, error) {
 	bucket := e.cladefsStoreBucket()
 	if bucket == "" {
@@ -140,7 +143,7 @@ func (e *Engine) cladefsStoreMoved() (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if was == "" && !e.onMachined() {
+	if was == "" && !e.daemonManagedMachined() {
 		return false, e.db.setMeta(cladefsBucketMeta, bucket)
 	}
 	return was != bucket, nil
@@ -208,7 +211,7 @@ type cladefsSecretsFetcher func(ctx context.Context) (*pb.CladefsSecrets, error)
 // cladefs daemon, or a Mac's machined, which hotbed's daemon moves.
 func (e *Engine) syncCladefsSecrets(want string, fetch cladefsSecretsFetcher) {
 	b := e.cladefs()
-	if want == "" || b == nil || e.onMachined() {
+	if want == "" || b == nil || e.daemonManagedMachined() {
 		return
 	}
 	files := cladefsconf.DefaultFiles
