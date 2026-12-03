@@ -608,6 +608,9 @@ func runPID1Supervisor(log *slog.Logger, nofile uint64) bool {
 	_ = os.Unsetenv("HOTBED_VCPUS")
 	prepareGuestTmpDirs(log, "/", true)
 	ensureBootRuntimeDirs(log, "/etc/passwd", "/run")
+	if hostname, err := os.Hostname(); err == nil {
+		ensureHostsEntry(log, "/etc/hosts", hostname)
+	}
 
 	// Standard Linux /dev symlinks absent on bare devtmpfs (needed by bash
 	// process substitution /dev/fd/N, /dev/stdin, /dev/stdout, /dev/stderr).
@@ -745,5 +748,52 @@ func syncGuestClockWithOps(log *slog.Logger, raw string, now func() time.Time, s
 func protectSelfFromOOM(log *slog.Logger, oomScorePath string) {
 	if err := os.WriteFile(oomScorePath, []byte("-1000\n"), 0o644); err != nil && !os.IsNotExist(err) && log != nil {
 		log.Warn("set guestd oom_score_adj failed", "path", oomScorePath, "err", err)
+	}
+}
+
+// ensureHostsEntry maps hostname to 127.0.0.1 in hostsPath unless it is already
+// listed. machined sets the guest hostname via kernel ip=...:guest:... args,
+// which Debian's stock /etc/hosts omits; without a loopback entry, bare-label
+// getaddrinfo("guest") calls (e.g. git default author identity, sudo) stall for
+// 10s timing out against 10.0.2.1:53.
+func ensureHostsEntry(log *slog.Logger, hostsPath, hostname string) {
+	hostname = strings.TrimSpace(hostname)
+	if hostname == "" || hostname == "localhost" || hostname == "(none)" {
+		return
+	}
+	raw, err := os.ReadFile(hostsPath)
+	if err != nil && !os.IsNotExist(err) {
+		if log != nil {
+			log.Warn("read hosts file failed", "path", hostsPath, "err", err)
+		}
+		return
+	}
+	content := string(raw)
+	for line := range strings.Lines(content) {
+		if i := strings.IndexByte(line, '#'); i >= 0 {
+			line = line[:i]
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		for _, host := range fields[1:] {
+			if host == hostname {
+				return
+			}
+		}
+	}
+	var b strings.Builder
+	if len(raw) == 0 {
+		b.WriteString("127.0.0.1\tlocalhost\n")
+	} else {
+		b.WriteString(content)
+		if !strings.HasSuffix(content, "\n") {
+			b.WriteByte('\n')
+		}
+	}
+	fmt.Fprintf(&b, "127.0.0.1\t%s\n", hostname)
+	if err := os.WriteFile(hostsPath, []byte(b.String()), 0o644); err != nil && log != nil {
+		log.Warn("update hosts file failed", "path", hostsPath, "hostname", hostname, "err", err)
 	}
 }

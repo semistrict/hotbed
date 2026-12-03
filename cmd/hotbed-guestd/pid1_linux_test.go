@@ -491,3 +491,28 @@ func TestProtectSelfFromOOM(t *testing.T) {
 		t.Fatalf("oom_score_adj = %q, want %q", string(got), "-1000\n")
 	}
 }
+
+func TestEnsureHostsEntry(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "hosts")
+	if err := os.WriteFile(p, []byte("127.0.0.1\tlocalhost\n# guest comment\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ensureHostsEntry(nil, p, "guest")
+	got, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "127.0.0.1\tlocalhost\n# guest comment\n127.0.0.1\tguest\n"
+	if string(got) != want {
+		t.Fatalf("hosts = %q, want %q", string(got), want)
+	}
+	// Idempotent: second call leaves file untouched.
+	ensureHostsEntry(nil, p, "guest")
+	got2, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got2) != want {
+		t.Fatalf("second ensureHostsEntry mutated file: %q", string(got2))
+	}
+}
