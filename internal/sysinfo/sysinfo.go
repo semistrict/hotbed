@@ -209,7 +209,7 @@ func ParseSwaps(r io.Reader) (Swap, error) {
 		if sizeBytes > math.MaxInt64-s.Total() {
 			return Swap{}, fmt.Errorf("parse /proc/swaps total size overflows int64 on line %q", line)
 		}
-		if isZramSwap(fields[0]) {
+		if isZramSwap(fields[0], fields[1]) {
 			s.ZramBytes += sizeBytes
 		} else {
 			s.DiskBytes += sizeBytes
@@ -221,10 +221,18 @@ func ParseSwaps(r io.Reader) (Swap, error) {
 	return s, nil
 }
 
-// isZramSwap reports whether a /proc/swaps filename names a zram block device
-// (/dev/zram0, /dev/zram1, ...).
-func isZramSwap(filename string) bool {
+// isZramSwap reports whether a /proc/swaps entry names a zram block device
+// (/dev/zram0, /dev/zram1, ...). When swapon runs inside a devtmpfs mount
+// namespace (e.g. systemd-zram-setup), the kernel reports the devtmpfs-root
+// path /zram<N> with type "partition" instead of /dev/zram<N>.
+func isZramSwap(filename, swapType string) bool {
+	if swapType != "partition" {
+		return false
+	}
 	rest, ok := strings.CutPrefix(filename, "/dev/zram")
+	if !ok {
+		rest, ok = strings.CutPrefix(filename, "/zram")
+	}
 	if !ok || rest == "" {
 		return false
 	}

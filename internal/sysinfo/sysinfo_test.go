@@ -258,13 +258,23 @@ func TestParseSwaps(t *testing.T) {
 			want: Swap{ZramBytes: (14527996 + 1048576) * 1024, DiskBytes: 8388604 * 1024},
 		},
 		{
+			name: "devtmpfs-rooted zram partition (/zram1 on vultr-atl-bdaf)",
+			input: strings.Join([]string{
+				"Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority",
+				"/swapfile                               file\t\t8388604\t\t5676\t\t-1",
+				"/zram1                                  partition\t31924132\t421824\t\t100",
+			}, "\n"),
+			want: Swap{ZramBytes: 31924132 * 1024, DiskBytes: 8388604 * 1024},
+		},
+		{
 			name: "non-zram names containing zram count as disk",
 			input: strings.Join([]string{
 				"Filename\tType\tSize\tUsed\tPriority",
 				"/dev/zram-backup\tpartition\t1024\t0\t-1",
 				"/swap/zram0\tfile\t2048\t0\t-2",
+				"/zram0\tfile\t4096\t0\t-3",
 			}, "\n"),
-			want: Swap{DiskBytes: (1024 + 2048) * 1024},
+			want: Swap{DiskBytes: (1024 + 2048 + 4096) * 1024},
 		},
 		{
 			name:    "malformed too few fields",
