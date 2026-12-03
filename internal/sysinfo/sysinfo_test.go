@@ -3,6 +3,7 @@ package sysinfo
 import (
 	"math"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -353,5 +354,65 @@ func TestSwapsMissingFile(t *testing.T) {
 	}
 	if got != (Swap{}) {
 		t.Errorf("Swaps on missing file = %+v, want zero", got)
+	}
+}
+
+func TestMemoryAccountsForMachinedVMCgroup(t *testing.T) {
+	tmp := t.TempDir()
+	Root = tmp
+	t.Cleanup(func() { Root = "/" })
+
+	write := func(rel, content string) {
+		t.Helper()
+		p := filepath.Join(tmp, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Host has 32 GiB RAM (24 GiB available), 16 GiB swap (14 GiB free).
+	write("proc/meminfo", strings.Join([]string{
+		"MemTotal:       33554432 kB",
+		"MemAvailable:   25165824 kB",
+		"SwapTotal:      16777216 kB",
+		"SwapFree:       14680064 kB",
+		"",
+	}, "\n"))
+
+	// hotbed.slice is empty (VMs run in machined-vms).
+	write("sys/fs/cgroup/hotbed.slice/memory.high", strconv.FormatInt(20<<30, 10)+"\n")
+	write("sys/fs/cgroup/hotbed.slice/memory.current", "4096\n")
+	write("sys/fs/cgroup/hotbed.slice/memory.stat", "inactive_file 0\n")
+	write("sys/fs/cgroup/hotbed.slice/memory.swap.max", strconv.FormatInt(8<<30, 10)+"\n")
+	write("sys/fs/cgroup/hotbed.slice/memory.swap.current", "0\n")
+
+	// machined-vms holds 15 GiB RAM of its 20 GiB cap and 6 GiB of its 8 GiB swap cap.
+	write("sys/fs/cgroup/machined-vms/memory.high", strconv.FormatInt(20<<30, 10)+"\n")
+	write("sys/fs/cgroup/machined-vms/memory.current", strconv.FormatInt(15<<30, 10)+"\n")
+	write("sys/fs/cgroup/machined-vms/memory.stat", "inactive_file 0\n")
+	write("sys/fs/cgroup/machined-vms/memory.swap.max", strconv.FormatInt(8<<30, 10)+"\n")
+	write("sys/fs/cgroup/machined-vms/memory.swap.current", strconv.FormatInt(6<<30, 10)+"\n")
+
+	m, err := Memory("hotbed.slice", "machined-vms")
+	if err != nil {
+		t.Fatalf("Memory: %v", err)
+	}
+	if m.Total != 20<<30 || m.Available != 5<<30 {
+		t.Errorf("Memory RAM = (total=%d, avail=%d), want (%d, %d)", m.Total, m.Available, int64(20<<30), int64(5<<30))
+	}
+	if m.SwapTotal != 8<<30 || m.SwapFree != 2<<30 {
+		t.Errorf("Memory Swap = (total=%d, free=%d), want (%d, %d)", m.SwapTotal, m.SwapFree, int64(8<<30), int64(2<<30))
+	}
+
+	// Missing machined-vms directory is ignored cleanly.
+	m2, err := Memory("hotbed.slice", "missing-machined-vms")
+	if err != nil {
+		t.Fatalf("Memory with missing sibling: %v", err)
+	}
+	if m2.Total != 32<<30 {
+		t.Errorf("Memory with missing sibling total = %d, want host %d", m2.Total, int64(32<<30))
 	}
 }

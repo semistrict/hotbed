@@ -241,17 +241,34 @@ func isZramSwap(filename string) bool {
 // such as a user.slice capped to keep the system room. A cgroup's memory in
 // use is what it holds less the file cache it could drop (inactive_file),
 // as the host's MemAvailable leaves that out too. Swap is the host's.
-func Memory(sliceDir string) (Mem, error) {
-	ds, err := domains(sliceDir)
+// Memory returns the fullest memory domain across the host and each non-empty
+// cgroup directory in sliceDirs (e.g. hotbed.slice and machined-vms). Missing
+// cgroup directories are skipped cleanly.
+func Memory(sliceDirs ...string) (Mem, error) {
+	host, err := Meminfo()
 	if err != nil {
 		return Mem{}, err
 	}
-	best := ds[0]
-	for _, d := range ds[1:] {
-		if fuller(d, best) {
-			best = d
+	best := host
+	swapTotal, swapFree := host.SwapTotal, host.SwapFree
+	for _, sliceDir := range sliceDirs {
+		if strings.Trim(sliceDir, "/") == "" {
+			continue
+		}
+		ds, st, sf, err := domainsFrom(host, sliceDir)
+		if err != nil {
+			return Mem{}, err
+		}
+		swapTotal = min(swapTotal, st)
+		swapFree = min(swapFree, sf)
+		for _, d := range ds {
+			if fuller(d, best) {
+				best = d
+			}
 		}
 	}
+	best.SwapTotal = swapTotal
+	best.SwapFree = min(swapFree, swapTotal)
 	return best, nil
 }
 
@@ -263,8 +280,22 @@ func domains(sliceDir string) ([]Mem, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := []Mem{host}
-	swapTotal, swapFree := host.SwapTotal, host.SwapFree
+	ds, swapTotal, swapFree, err := domainsFrom(host, sliceDir)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Mem, 0, 1+len(ds))
+	out = append(out, host)
+	out = append(out, ds...)
+	for i := range out {
+		out[i].SwapTotal = swapTotal
+		out[i].SwapFree = min(swapFree, swapTotal)
+	}
+	return out, nil
+}
+
+func domainsFrom(host Mem, sliceDir string) (out []Mem, swapTotal, swapFree int64, err error) {
+	swapTotal, swapFree = host.SwapTotal, host.SwapFree
 	dir := ""
 	for _, part := range strings.Split(strings.Trim(sliceDir, "/"), "/") {
 		if part == "" {
@@ -272,24 +303,20 @@ func domains(sliceDir string) ([]Mem, error) {
 		}
 		dir += "/" + part
 		if st, sf, ok, err := cgroupSwap(dir); err != nil {
-			return nil, err
+			return nil, 0, 0, err
 		} else if ok {
 			swapTotal = min(swapTotal, st)
 			swapFree = min(swapFree, sf)
 		}
 		m, ok, err := cgroupMemory(dir)
 		if err != nil {
-			return nil, err
+			return nil, 0, 0, err
 		}
 		if ok {
 			out = append(out, m)
 		}
 	}
-	for i := range out {
-		out[i].SwapTotal = swapTotal
-		out[i].SwapFree = min(swapFree, swapTotal)
-	}
-	return out, nil
+	return out, swapTotal, swapFree, nil
 }
 
 // fuller says whether a has less room left than b, as a share of its size.

@@ -2,12 +2,18 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
 
 	"github.com/semistrict/hotbed/internal/bench"
 	"github.com/semistrict/hotbed/internal/sysinfo"
 	"github.com/semistrict/hotbed/internal/unit"
+	"github.com/semistrict/hotbed/internal/vm"
 )
 
 // prepareHost readies a Linux machine for the worker's commands: their
@@ -63,6 +69,9 @@ func prepareHost(ctx context.Context, h hostPrep) error {
 	if err := unit.SetProperties(ctx, h.workSlice, backstop.Properties()...); err != nil {
 		return fmt.Errorf("bound work slice %s's memory: %w", h.workSlice, err)
 	}
+	if err := boundMachinedCgroup(vm.DefaultLinuxMachinedCgroupBase, backstop); err != nil {
+		return fmt.Errorf("bound machined VM cgroup %s: %w", vm.DefaultLinuxMachinedCgroupBase, err)
+	}
 	slog.Info("work slice memory bounded",
 		"slice", h.workSlice,
 		"high", backstop.High,
@@ -98,8 +107,54 @@ func prepareHost(ctx context.Context, h hostPrep) error {
 	return nil
 }
 
+// boundMachinedCgroup writes the work-slice memory/swap/CPU/IO backstop onto
+// machined's VM cgroup base (/sys/fs/cgroup/machined-vms) so Firecracker VMs
+// cannot grow past the host's memory/swap reserve and starve cladefsd or
+// trigger global OOM kills of system daemons (board 15777). A missing cgroup
+// directory (non-VM host) is a no-op.
+func boundMachinedCgroup(cgroupBase string, backstop unit.Backstop) error {
+	if _, err := os.Stat(cgroupBase); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	swapMax := "max"
+	if backstop.SwapMax > 0 {
+		swapMax = strconv.FormatInt(backstop.SwapMax, 10)
+	}
+	required := [][2]string{
+		{"memory.high", strconv.FormatInt(backstop.High, 10)},
+		{"memory.max", strconv.FormatInt(backstop.Max, 10)},
+		{"memory.swap.max", swapMax},
+	}
+	for _, kv := range required {
+		p := filepath.Join(cgroupBase, kv[0])
+		if err := os.WriteFile(p, []byte(kv[1]), 0o644); err != nil {
+			if kv[0] == "memory.swap.max" && errors.Is(err, os.ErrNotExist) {
+				continue // host without swap accounting
+			}
+			return fmt.Errorf("write %s=%s: %w", p, kv[1], err)
+		}
+	}
+	// Best-effort low CPU/IO priority matching CPUWeight=idle / IOWeight=1.
+	for _, kv := range [][2]string{{"cpu.weight", "1"}, {"io.weight", "default 1"}} {
+		p := filepath.Join(cgroupBase, kv[0])
+		if err := os.WriteFile(p, []byte(kv[1]), 0o644); err != nil && !errors.Is(err, os.ErrNotExist) {
+			slog.Warn("set machined VM cgroup priority", "path", p, "value", kv[1], "err", err)
+		}
+	}
+	return nil
+}
+
 // hostUnits runs the worker's commands as systemd units.
 func hostUnits() Units { return Systemd{} }
 
-// hostSystem measures the machine as commands in slice get it.
-func hostSystem(slice string) System { return &Linux{Slice: slice} }
+// hostSystem measures the machine as commands in slice (and machined's VM
+// cgroup tree) get it.
+func hostSystem(slice string) System {
+	return &Linux{
+		Slice:       slice,
+		VMCgroupDir: strings.TrimPrefix(vm.DefaultLinuxMachinedCgroupBase, "/sys/fs/cgroup/"),
+	}
+}

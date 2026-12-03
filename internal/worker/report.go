@@ -303,16 +303,20 @@ func (Systemd) Show(ctx context.Context, name string, props ...string) (map[stri
 }
 
 // Linux measures the node from /proc.
-// Linux measures this machine as commands in a slice get it.
+// Linux measures this machine as commands in a slice (and machined's VM cgroup
+// tree when set) get it.
 type Linux struct {
-	Slice string
-	cpu   sysinfo.CPU
+	Slice       string
+	VMCgroupDir string
+	cpu         sysinfo.CPU
 }
 
 func (l *Linux) sliceDir() string { return unit.SliceDir(cmp.Or(l.Slice, unit.DefaultSlice)) }
 
 func (l *Linux) Resources() (*pb.Resources, error) { return sysinfo.Resources(l.sliceDir()) }
-func (l *Linux) Meminfo() (sysinfo.Mem, error)     { return sysinfo.Memory(l.sliceDir()) }
+func (l *Linux) Meminfo() (sysinfo.Mem, error) {
+	return sysinfo.Memory(l.sliceDir(), l.VMCgroupDir)
+}
 func (*Linux) Pressure(r string) (float64, error)  { return sysinfo.Pressure(r) }
 func (l *Linux) CPU() (sysinfo.CPUShare, error)    { return l.cpu.Sample() }
 func (*Linux) OOMKills() (int64, error)            { return sysinfo.OOMKills() }

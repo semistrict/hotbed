@@ -29,14 +29,22 @@ import (
 	"github.com/semistrict/hotbed/internal/unit"
 )
 
-const syncChunkBytes = 256 << 10
+const (
+	syncChunkBytes = 256 << 10
+
+	// DefaultUnaryTimeout bounds any unary guestd control RPC whose caller
+	// supplied a context with no deadline, so a wedged guest VM's vsock cannot
+	// stall the worker's Engine.Run loop indefinitely.
+	DefaultUnaryTimeout = 30 * time.Second
+)
 
 // Client is the host worker's RPC client to a single workspace VM's hotbed-guestd.
 // Control calls use Buf Connect over fresh short-lived connections and retry on
 // vsock resets (ECONNRESET / EPIPE / EOF) per cladefs's integrator-guide rules.
 type Client struct {
-	dial DialFunc
-	rpc  guestdv1connect.GuestServiceClient
+	dial         DialFunc
+	rpc          guestdv1connect.GuestServiceClient
+	unaryTimeout time.Duration
 }
 
 // NewClient constructs a Client over dial (FirecrackerVsockDialer in production,
@@ -56,9 +64,36 @@ func NewClient(dial DialFunc) *Client {
 		connecthttp.WithReadMaxBytes(maxControlMsgBytes),
 	))
 	return &Client{
-		dial: dial,
-		rpc:  guestdv1connect.NewGuestServiceClient(cc),
+		dial:         dial,
+		rpc:          guestdv1connect.NewGuestServiceClient(cc),
+		unaryTimeout: DefaultUnaryTimeout,
 	}
+}
+
+// SetUnaryTimeout overrides the fallback deadline applied to unary RPCs whose
+// caller context has no deadline (used by tests; <= 0 restores DefaultUnaryTimeout).
+func (c *Client) SetUnaryTimeout(d time.Duration) {
+	if d <= 0 {
+		d = DefaultUnaryTimeout
+	}
+	c.unaryTimeout = d
+}
+
+// withUnaryTimeout applies a fallback timeout when ctx has no deadline.
+// Callers that supply their own deadline (e.g. Shutdown with SyncShutdownTimeout)
+// keep their explicit deadline untouched.
+func (c *Client) withUnaryTimeout(ctx context.Context, minTimeout time.Duration) (context.Context, context.CancelFunc) {
+	if _, hasDeadline := ctx.Deadline(); hasDeadline {
+		return ctx, func() {}
+	}
+	d := c.unaryTimeout
+	if d <= 0 {
+		d = DefaultUnaryTimeout
+	}
+	if minTimeout > d {
+		d = minTimeout
+	}
+	return context.WithTimeout(ctx, d)
 }
 
 // RPC returns the underlying Connect GuestServiceClient.
@@ -88,12 +123,12 @@ func isTransientReset(err error) bool {
 	return false
 }
 
-func retryUnary[T any](ctx context.Context, fn func() (T, error)) (T, error) {
+func retryUnary[T any](ctx context.Context, fn func(context.Context) (T, error)) (T, error) {
 	const maxAttempts = 5
 	var zero T
 	var lastErr error
 	for attempt := range maxAttempts {
-		res, err := fn()
+		res, err := fn(ctx)
 		if err == nil {
 			return res, nil
 		}
@@ -143,7 +178,9 @@ func decodeGuestError(err error, op string) error {
 
 // Health pings hotbed-guestd and returns guest runtime info.
 func (c *Client) Health(ctx context.Context) (*guestdv1.HealthResponse, error) {
-	return retryUnary(ctx, func() (*guestdv1.HealthResponse, error) {
+	ctx, cancel := c.withUnaryTimeout(ctx, 0)
+	defer cancel()
+	return retryUnary(ctx, func(ctx context.Context) (*guestdv1.HealthResponse, error) {
 		return c.rpc.Health(ctx, &guestdv1.HealthRequest{})
 	})
 }
@@ -165,14 +202,18 @@ func (c *Client) WaitReady(ctx context.Context) (*guestdv1.HealthResponse, error
 
 // StartCommand idempotently starts a command inside the guest.
 func (c *Client) StartCommand(ctx context.Context, req *guestdv1.StartCommandRequest) (*guestdv1.CommandStatus, error) {
-	return retryUnary(ctx, func() (*guestdv1.CommandStatus, error) {
+	ctx, cancel := c.withUnaryTimeout(ctx, 0)
+	defer cancel()
+	return retryUnary(ctx, func(ctx context.Context) (*guestdv1.CommandStatus, error) {
 		return c.rpc.StartCommand(ctx, req)
 	})
 }
 
 // StatusMany queries the state of ids (or all commands if ids is empty).
 func (c *Client) StatusMany(ctx context.Context, ids []string) (map[string]*guestdv1.CommandStatus, error) {
-	resp, err := retryUnary(ctx, func() (*guestdv1.StatusResponse, error) {
+	ctx, cancel := c.withUnaryTimeout(ctx, 0)
+	defer cancel()
+	resp, err := retryUnary(ctx, func(ctx context.Context) (*guestdv1.StatusResponse, error) {
 		return c.rpc.Status(ctx, &guestdv1.StatusRequest{Ids: ids})
 	})
 	if err != nil {
@@ -183,7 +224,9 @@ func (c *Client) StatusMany(ctx context.Context, ids []string) (map[string]*gues
 
 // StopCommand terminates a running or frozen command.
 func (c *Client) StopCommand(ctx context.Context, id string, grace time.Duration) (*guestdv1.CommandStatus, error) {
-	return retryUnary(ctx, func() (*guestdv1.CommandStatus, error) {
+	ctx, cancel := c.withUnaryTimeout(ctx, grace+15*time.Second)
+	defer cancel()
+	return retryUnary(ctx, func(ctx context.Context) (*guestdv1.CommandStatus, error) {
 		return c.rpc.StopCommand(ctx, &guestdv1.StopCommandRequest{
 			Id:      id,
 			GraceMs: int32(grace / time.Millisecond),
@@ -193,14 +236,18 @@ func (c *Client) StopCommand(ctx context.Context, id string, grace time.Duration
 
 // FreezeCommand freezes a command's guest cgroup without freezing the VM.
 func (c *Client) FreezeCommand(ctx context.Context, id string) (*guestdv1.CommandStatus, error) {
-	return retryUnary(ctx, func() (*guestdv1.CommandStatus, error) {
+	ctx, cancel := c.withUnaryTimeout(ctx, 0)
+	defer cancel()
+	return retryUnary(ctx, func(ctx context.Context) (*guestdv1.CommandStatus, error) {
 		return c.rpc.FreezeCommand(ctx, &guestdv1.FreezeCommandRequest{Id: id})
 	})
 }
 
 // ThawCommand unfreezes a frozen command inside the guest.
 func (c *Client) ThawCommand(ctx context.Context, id string) (*guestdv1.CommandStatus, error) {
-	return retryUnary(ctx, func() (*guestdv1.CommandStatus, error) {
+	ctx, cancel := c.withUnaryTimeout(ctx, 0)
+	defer cancel()
+	return retryUnary(ctx, func(ctx context.Context) (*guestdv1.CommandStatus, error) {
 		return c.rpc.ThawCommand(ctx, &guestdv1.ThawCommandRequest{Id: id})
 	})
 }
@@ -208,6 +255,8 @@ func (c *Client) ThawCommand(ctx context.Context, id string) (*guestdv1.CommandS
 // SendInput writes data to the terminal of command id. It is not retried:
 // input sent twice is typed twice.
 func (c *Client) SendInput(ctx context.Context, id string, data []byte) error {
+	ctx, cancel := c.withUnaryTimeout(ctx, 0)
+	defer cancel()
 	_, err := c.rpc.SendInput(ctx, &guestdv1.SendInputRequest{Id: id, Data: data})
 	return err
 }
@@ -216,7 +265,9 @@ func (c *Client) SendInput(ctx context.Context, id string, data []byte) error {
 // command id's cgroup when id and bytes are set) so virtio-balloon
 // free-page-reporting returns unused host RAM.
 func (c *Client) Reclaim(ctx context.Context, id string, bytes int64) error {
-	_, err := retryUnary(ctx, func() (*guestdv1.ReclaimResponse, error) {
+	ctx, cancel := c.withUnaryTimeout(ctx, 0)
+	defer cancel()
+	_, err := retryUnary(ctx, func(ctx context.Context) (*guestdv1.ReclaimResponse, error) {
 		return c.rpc.Reclaim(ctx, &guestdv1.ReclaimRequest{Id: id, Bytes: bytes})
 	})
 	return err
@@ -224,7 +275,9 @@ func (c *Client) Reclaim(ctx context.Context, id string, bytes int64) error {
 
 // InspectCommand runs an opt-in Linux inspection of a live command inside the guest VM.
 func (c *Client) InspectCommand(ctx context.Context, req *pb.InspectCommandRequest) (*pb.InspectCommandResponse, error) {
-	resp, err := retryUnary(ctx, func() (*pb.InspectCommandResponse, error) {
+	ctx, cancel := c.withUnaryTimeout(ctx, 0)
+	defer cancel()
+	resp, err := retryUnary(ctx, func(ctx context.Context) (*pb.InspectCommandResponse, error) {
 		return c.rpc.InspectCommand(ctx, req)
 	})
 	if err != nil {
@@ -235,7 +288,7 @@ func (c *Client) InspectCommand(ctx context.Context, req *pb.InspectCommandReque
 
 // TraceCommand runs an opt-in active Linux trace on a live command inside the guest VM.
 func (c *Client) TraceCommand(ctx context.Context, req *pb.TraceCommandRequest, emit inspect.Emit) error {
-	stream, err := retryUnary(ctx, func() (guestdv1connect.GuestServiceTraceCommandClientStream, error) {
+	stream, err := retryUnary(ctx, func(ctx context.Context) (guestdv1connect.GuestServiceTraceCommandClientStream, error) {
 		return c.rpc.TraceCommand(ctx, req)
 	})
 	if err != nil {
@@ -262,7 +315,7 @@ func (c *Client) TraceCommand(ctx context.Context, req *pb.TraceCommandRequest, 
 
 // SampleCommand runs an Activity Monitor-style Linux sample of a live command inside the guest VM.
 func (c *Client) SampleCommand(ctx context.Context, req *pb.SampleCommandRequest, emit inspect.SampleEmit) error {
-	stream, err := retryUnary(ctx, func() (guestdv1connect.GuestServiceSampleCommandClientStream, error) {
+	stream, err := retryUnary(ctx, func(ctx context.Context) (guestdv1connect.GuestServiceSampleCommandClientStream, error) {
 		return c.rpc.SampleCommand(ctx, req)
 	})
 	if err != nil {
@@ -290,7 +343,9 @@ func (c *Client) SampleCommand(ctx context.Context, req *pb.SampleCommandRequest
 // CommandProfile queries the in-guest always-on OpenTelemetry eBPF continuous
 // profile for a live or recently exited command inside the guest VM.
 func (c *Client) CommandProfile(ctx context.Context, req *pb.GetProfileRequest) (*pb.CommandProfile, error) {
-	resp, err := retryUnary(ctx, func() (*pb.CommandProfile, error) {
+	ctx, cancel := c.withUnaryTimeout(ctx, 0)
+	defer cancel()
+	resp, err := retryUnary(ctx, func(ctx context.Context) (*pb.CommandProfile, error) {
 		return c.rpc.GetProfile(ctx, req)
 	})
 	if err != nil {
@@ -302,7 +357,9 @@ func (c *Client) CommandProfile(ctx context.Context, req *pb.GetProfileRequest) 
 // ForgetCommandProfile drops in-memory eBPF profile samples for cmdID inside
 // the guest VM after the host worker has persisted a snapshot.
 func (c *Client) ForgetCommandProfile(ctx context.Context, cmdID string) error {
-	_, err := retryUnary(ctx, func() (*guestdv1.ForgetCommandProfileResponse, error) {
+	ctx, cancel := c.withUnaryTimeout(ctx, 0)
+	defer cancel()
+	_, err := retryUnary(ctx, func(ctx context.Context) (*guestdv1.ForgetCommandProfileResponse, error) {
 		return c.rpc.ForgetCommandProfile(ctx, &guestdv1.ForgetCommandProfileRequest{Id: cmdID})
 	})
 	if err != nil && connect.CodeOf(err) == connect.CodeUnimplemented {
@@ -464,7 +521,9 @@ sendLoop:
 
 // ListFiles lists tracked files across the given repos in the guest.
 func (c *Client) ListFiles(ctx context.Context, repos []*guestdv1.RepoBase) ([]*pb.FileEntry, error) {
-	resp, err := retryUnary(ctx, func() (*guestdv1.ListFilesResponse, error) {
+	ctx, cancel := c.withUnaryTimeout(ctx, 0)
+	defer cancel()
+	resp, err := retryUnary(ctx, func(ctx context.Context) (*guestdv1.ListFilesResponse, error) {
 		return c.rpc.ListFiles(ctx, &guestdv1.ListFilesRequest{Repos: repos})
 	})
 	if err != nil {
@@ -475,7 +534,9 @@ func (c *Client) ListFiles(ctx context.Context, repos []*guestdv1.RepoBase) ([]*
 
 // GetFile reads one regular file and its diff-changed lines from the guest.
 func (c *Client) GetFile(ctx context.Context, repo, baseCommit, relPath string) (*pb.FileContent, error) {
-	return retryUnary(ctx, func() (*pb.FileContent, error) {
+	ctx, cancel := c.withUnaryTimeout(ctx, 0)
+	defer cancel()
+	return retryUnary(ctx, func(ctx context.Context) (*pb.FileContent, error) {
 		return c.rpc.GetFile(ctx, &guestdv1.GetFileRequest{
 			Repo:       repo,
 			BaseCommit: baseCommit,
@@ -487,7 +548,7 @@ func (c *Client) GetFile(ctx context.Context, repo, baseCommit, relPath string) 
 // DownloadFiles streams a tar archive of the guest's absolute paths to send,
 // one FileArchiveChunk at a time.
 func (c *Client) DownloadFiles(ctx context.Context, paths []string, send func(*pb.FileArchiveChunk) error) error {
-	stream, err := retryUnary(ctx, func() (guestdv1connect.GuestServiceDownloadFilesClientStream, error) {
+	stream, err := retryUnary(ctx, func(ctx context.Context) (guestdv1connect.GuestServiceDownloadFilesClientStream, error) {
 		return c.rpc.DownloadFiles(ctx, &guestdv1.DownloadFilesRequest{Paths: paths})
 	})
 	if err != nil {
@@ -513,6 +574,8 @@ func (c *Client) DownloadFiles(ctx context.Context, paths []string, send func(*p
 
 // PutFile writes or appends bytes to a file inside the guest.
 func (c *Client) PutFile(ctx context.Context, req *guestdv1.PutFileRequest) (*guestdv1.PutFileResponse, error) {
+	ctx, cancel := c.withUnaryTimeout(ctx, 0)
+	defer cancel()
 	if req.GetAppend() {
 		resp, err := c.rpc.PutFile(ctx, req)
 		if err != nil {
@@ -520,7 +583,7 @@ func (c *Client) PutFile(ctx context.Context, req *guestdv1.PutFileRequest) (*gu
 		}
 		return resp, nil
 	}
-	resp, err := retryUnary(ctx, func() (*guestdv1.PutFileResponse, error) {
+	resp, err := retryUnary(ctx, func(ctx context.Context) (*guestdv1.PutFileResponse, error) {
 		return c.rpc.PutFile(ctx, req)
 	})
 	if err != nil {
@@ -531,7 +594,9 @@ func (c *Client) PutFile(ctx context.Context, req *guestdv1.PutFileRequest) (*gu
 
 // DeleteFile removes a file or directory inside the guest.
 func (c *Client) DeleteFile(ctx context.Context, req *guestdv1.DeleteFileRequest) (*guestdv1.DeleteFileResponse, error) {
-	resp, err := retryUnary(ctx, func() (*guestdv1.DeleteFileResponse, error) {
+	ctx, cancel := c.withUnaryTimeout(ctx, 0)
+	defer cancel()
+	resp, err := retryUnary(ctx, func(ctx context.Context) (*guestdv1.DeleteFileResponse, error) {
 		return c.rpc.DeleteFile(ctx, req)
 	})
 	if err != nil {
@@ -543,7 +608,9 @@ func (c *Client) DeleteFile(ctx context.Context, req *guestdv1.DeleteFileRequest
 // ReconfigureNetwork updates eth0's IPv4 address and default route inside the
 // guest after a live migration when the VM's previous IP collided on the target.
 func (c *Client) ReconfigureNetwork(ctx context.Context, ip, netmask, gateway string) error {
-	_, err := retryUnary(ctx, func() (*guestdv1.ReconfigureNetworkResponse, error) {
+	ctx, cancel := c.withUnaryTimeout(ctx, 0)
+	defer cancel()
+	_, err := retryUnary(ctx, func(ctx context.Context) (*guestdv1.ReconfigureNetworkResponse, error) {
 		return c.rpc.ReconfigureNetwork(ctx, &guestdv1.ReconfigureNetworkRequest{
 			Ip:      ip,
 			Netmask: netmask,
@@ -556,7 +623,9 @@ func (c *Client) ReconfigureNetwork(ctx context.Context, ip, netmask, gateway st
 // Shutdown asks the guest agent to flush filesystems and optionally stop
 // commands / power off the VM.
 func (c *Client) Shutdown(ctx context.Context, req *guestdv1.ShutdownRequest) error {
-	_, err := retryUnary(ctx, func() (*guestdv1.ShutdownResponse, error) {
+	ctx, cancel := c.withUnaryTimeout(ctx, 0)
+	defer cancel()
+	_, err := retryUnary(ctx, func(ctx context.Context) (*guestdv1.ShutdownResponse, error) {
 		return c.rpc.Shutdown(ctx, req)
 	})
 	return err
