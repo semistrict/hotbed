@@ -374,7 +374,7 @@ func TestSpecKeyAndDefaultProvisionScript(t *testing.T) {
 	for _, want := range []string{
 		"strace", "linux-perf", "bpftrace", "elfutils", "gdb",
 		"rustup", "rustup-init", "--profile minimal", "sha256sum -c -", "cargo --version",
-		"ccache", "sccache", "update-ccache-symlinks", `/work/.hotbed/ccache`, `/work/.hotbed/sccache`,
+		"ccache", "sccache", "update-ccache-symlinks", "/etc/ccache.conf", "disable = true", `/work/.hotbed/ccache`, `/work/.hotbed/sccache`,
 		`rustc-wrapper = "sccache"`, `/work/.hotbed/cargo/config.toml`,
 		"build-essential", "autoconf", "automake", "libtool", "autoreconf",
 		"0x46784673", "dpkg-divert --local --rename --add /usr/bin/fusermount3",

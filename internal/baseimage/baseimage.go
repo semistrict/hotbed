@@ -154,6 +154,15 @@ rm -rf /var/lib/apt/lists/*
 if command -v update-ccache-symlinks >/dev/null 2>&1; then
   update-ccache-symlinks
 fi
+# Default ccache off system-wide and re-enable it via CCACHE_NODISABLE=1 in
+# hotbed's command environment (cacheEnv). Hermetic sandboxes (such as Bazel's
+# linux-sandbox with --incompatible_strict_action_env) capture /usr/lib/ccache
+# symlinks from PATH at configure time but strip CCACHE_* env vars and mount
+# the filesystem read-only at action time; without this, ccache fails with
+# "ccache: error: Read-only file system".
+cat > /etc/ccache.conf <<'CCACHE_CFG_EOF'
+disable = true
+CCACHE_CFG_EOF
 
 # Install pinned sccache binary (SHA-256 verified) into /usr/local/bin so Rust
 # builds share compiled crate artifacts through /work/.hotbed/sccache across

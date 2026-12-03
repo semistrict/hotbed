@@ -609,6 +609,13 @@ func (h *heldBases) ensureOnce(ctx context.Context, r baseRequest) (ensureBaseRe
 	plan := basePlan{baseID: r.baseID, recipe: r.recipe, coldReason: coldReason, required: drift}
 	if coldReason == "" {
 		plan.prev = fallback
+	} else {
+		// Never fall back to a base whose OS base image (disk size, filesystem
+		// kind) or scratch epoch differs: handing out a legacy FXFS base to a
+		// CELL_KIND_DISK runtime crashes TakeCell with EEXIST (boards 15779,
+		// 15825), and handing out a pre-rebuild 64 GiB base defeats `project
+		// rebuild` and triggers cell ENOSPC / exit 160 crashes (board 15822).
+		fallback = nil
 	}
 	if opts.Budget != nil {
 		prevID := ""

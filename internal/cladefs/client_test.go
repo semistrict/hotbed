@@ -45,6 +45,7 @@ type fakeCladefs struct {
 	importReqs  []*cladefsdv1.ImportImageRequest
 	serveReqs   []*cladefsdv1.ServeMemoryRequest
 	cells       map[cellKey]bool
+	cellKinds   map[cellKey]cladefsdv1.CellKind
 	synced      map[cellKey]bool
 	headTokens  map[cellKey]uint64
 	daemonToken uint64
@@ -57,6 +58,7 @@ type fakeCladefs struct {
 func newFakeCladefs() *fakeCladefs {
 	return &fakeCladefs{
 		cells:       map[cellKey]bool{},
+		cellKinds:   map[cellKey]cladefsdv1.CellKind{},
 		synced:      map[cellKey]bool{},
 		headTokens:  map[cellKey]uint64{},
 		daemonToken: 1,
@@ -91,6 +93,9 @@ func (f *fakeCladefs) CreateCell(_ context.Context, req *cladefsdv1.CreateCellRe
 	}
 	k := cellKey{req.Tenant, id}
 	if req.Cell != 0 {
+		if wantKind, ok := f.cellKinds[k]; ok && req.Kind != wantKind {
+			return nil, status.Error(codes.AlreadyExists, "Errno(EEXIST)")
+		}
 		tok := f.daemonToken
 		if req.Token != nil {
 			tok = *req.Token
@@ -419,6 +424,36 @@ func TestDeleteBucketCellFencingToken(t *testing.T) {
 	api.headTokens[cellKey{0, 503}] = 99
 	if err := st.DeleteBucketCell(ctx, 0, 503, 50); !errors.Is(err, syscall.ESTALE) {
 		t.Fatalf("DeleteBucketCell(token=50 < head=99) err = %v, want ESTALE", err)
+	}
+}
+
+func TestDeleteBucketCellLegacyFXFSKind(t *testing.T) {
+	ctx := context.Background()
+	api := newFakeCladefs()
+	api.daemonToken = 10
+	st, err := NewStore(ctx, Config{
+		CellRoot: t.TempDir(),
+	}, api, &fakeHealth{status: healthpb.HealthCheckResponse_SERVING}, nil)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	// Legacy pre-XFS base cell created as CELL_KIND_FXFS: taking as CELL_KIND_DISK
+	// returns AlreadyExists (Error::OtherKind -> Errno(EEXIST)); DeleteBucketCell
+	// retries as CELL_KIND_FXFS (including daemon-token ESTALE fallback) and deletes it.
+	api.cellKinds[cellKey{0, 601}] = cladefsdv1.CellKind_CELL_KIND_FXFS
+	api.headTokens[cellKey{0, 601}] = 10
+	if err := st.DeleteBucketCell(ctx, 0, 601, 3); err != nil {
+		t.Fatalf("DeleteBucketCell(legacy FXFS) err = %v", err)
+	}
+	if api.cells[cellKey{0, 601}] {
+		t.Fatal("legacy FXFS cell 0/601 should have been deleted")
+	}
+
+	// A cell whose kind matches neither DISK nor FXFS (e.g. MEMORY) still fails ErrExists.
+	api.cellKinds[cellKey{0, 602}] = cladefsdv1.CellKind_CELL_KIND_MEMORY
+	if err := st.DeleteBucketCell(ctx, 0, 602, 0); !errors.Is(err, storage.ErrExists) {
+		t.Fatalf("DeleteBucketCell(MEMORY) err = %v, want ErrExists", err)
 	}
 }
 

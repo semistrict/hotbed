@@ -1588,6 +1588,12 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 			if projBase != nil {
 				fromRef = projBase.Ref
 				baseID = projBase.BaseID
+				if projBase.BaseKey != "" {
+					baseKey = projBase.BaseKey
+				}
+				if projBase.ScratchEpoch > 0 {
+					scratchEpoch = projBase.ScratchEpoch
+				}
 				baseSetupHash = projBase.SetupHash
 				baseStepHashes = maps.Clone(projBase.StepHashes)
 				baseSetupRevision = clonePtr(projBase.SetupRevision)
@@ -1668,6 +1674,12 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 			if err == nil {
 				projBase = baseRes.Base
 				baseID = projBase.BaseID
+				if projBase.BaseKey != "" {
+					baseKey = projBase.BaseKey
+				}
+				if projBase.ScratchEpoch > 0 {
+					scratchEpoch = projBase.ScratchEpoch
+				}
 				baseSetupHash = projBase.SetupHash
 				baseStepHashes = maps.Clone(projBase.StepHashes)
 				baseSetupRevision = clonePtr(projBase.SetupRevision)
@@ -1872,6 +1884,10 @@ func (e *Engine) maybePromoteCaptureLocked(w *workspace) {
 		return
 	}
 	if held, _ := b.heldBases().get(ws.Project); held != nil {
+		if (held.ScratchEpoch > 0 && w.rec.ScratchEpoch < held.ScratchEpoch) ||
+			(held.BaseKey != "" && w.rec.BaseKey != "" && w.rec.BaseKey != held.BaseKey) {
+			return
+		}
 		var wsCommitTime int64
 		for _, r := range ws.Repos {
 			if r.BaseCommitTime > wsCommitTime {
@@ -1882,6 +1898,15 @@ func (e *Engine) maybePromoteCaptureLocked(w *workspace) {
 			return
 		}
 		if held.CapturedAt > 0 && e.nowMs()-held.CapturedAt < autoPromoteCooldown.Milliseconds() {
+			return
+		}
+	}
+	if w.rec.BaseKey != "" {
+		baseSpec := e.cfg.BaseSpec
+		if known, _, everRead := e.repoSteps.known(ws.Project, e.now()); everRead {
+			baseSpec = known.Spec
+		}
+		if curBaseKey := b.baseKeyFor(baseSpec); curBaseKey != "" && w.rec.BaseKey != curBaseKey {
 			return
 		}
 	}
@@ -1984,6 +2009,27 @@ func (e *Engine) runWorkspaceCapture(ctx context.Context, w *workspace, b cladef
 		w.ws().CaptureBase = false
 		e.mu.Unlock()
 		return
+	}
+	if held, _ := b.heldBases().get(ws.Project); held != nil {
+		if (held.ScratchEpoch > 0 && w.rec.ScratchEpoch < held.ScratchEpoch) ||
+			(held.BaseKey != "" && w.rec.BaseKey != "" && w.rec.BaseKey != held.BaseKey) {
+			w.capturePending = false
+			w.captureEphemeral = false
+			e.mu.Unlock()
+			return
+		}
+	}
+	if w.rec.BaseKey != "" {
+		baseSpec := e.cfg.BaseSpec
+		if known, _, everRead := e.repoSteps.known(ws.Project, e.now()); everRead {
+			baseSpec = known.Spec
+		}
+		if curBaseKey := b.baseKeyFor(baseSpec); curBaseKey != "" && w.rec.BaseKey != curBaseKey {
+			w.capturePending = false
+			w.captureEphemeral = false
+			e.mu.Unlock()
+			return
+		}
 	}
 	wsID := ws.Id
 	project := ws.Project

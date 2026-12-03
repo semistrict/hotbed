@@ -939,6 +939,7 @@ func TestCompilerCacheEnvAndPath(t *testing.T) {
 	for _, want := range []string{
 		"CCACHE_DIR=/work/.hotbed/ccache",
 		"CCACHE_MAXSIZE=20G",
+		"CCACHE_NODISABLE=1",
 		"SCCACHE_DIR=/work/.hotbed/sccache",
 		"SCCACHE_CACHE_SIZE=20G",
 	} {
@@ -1486,4 +1487,110 @@ func TestEngineThrowawayCaptureBaseCapturesBeforeRelease(t *testing.T) {
 		held, fresh := vmb.heldBases().get("scratch")
 		return fresh && held != nil && held.Ref.Cell == origCell && held.FencingToken == 31
 	})
+}
+
+func TestAutoCaptureRefusesStaleEpochOrBaseKey(t *testing.T) {
+	ctx := t.Context()
+	capi := newStrictVMCladefsClient()
+	fl := newFakeVMLauncher()
+	vmb, _ := newTestVMBackend(t, capi, fl)
+	guests := newGuestTable()
+	units := &fake.Units{}
+	t.Cleanup(units.Close)
+
+	dir := t.TempDir()
+	eng, err := NewEngine(ctx, EngineConfig{
+		Dir:     dir,
+		NodeID:  "node-1",
+		Host:    "node-1",
+		Store:   &fake.Store{Root: filepath.Join(dir, "volumes")},
+		Units:   units,
+		System:  fake.NewSystem(),
+		VM:      vmb,
+		Runtime: &guestRuntime{WorkspaceRuntime: vmb.Runtime(), g: guests},
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	t.Cleanup(func() { eng.Close() })
+
+	curKey := vmb.baseKeyFor(eng.cfg.BaseSpec)
+	heldBase := &projectBase{
+		Ref:          cladefs.CellRef{Tenant: vmb.tenantID(), Cell: 900, Version: 1},
+		BaseID:       "cladefs-vm-cur",
+		BaseKey:      curKey,
+		ScratchEpoch: 8,
+		StepHashes:   map[string]string{"deps": "h1"},
+		CapturedAt:   1000,
+	}
+	vmb.heldBases().hold("cladefs", heldBase, false, false)
+
+	// 1. Workspace forked under an older scratchEpoch (7) must never promote or
+	// capture over heldBase (epoch 8), even with >64 MiB own bytes.
+	oldEpochWS := &workspace{
+		rec: &pb.WorkspaceRecord{
+			BaseKey:      curKey,
+			ScratchEpoch: 7,
+			StepHashes:   map[string]string{"deps": "h1"},
+			CaptureBase:  true,
+			Workspace: &pb.Workspace{
+				Id:          "old-ep-ws",
+				Project:     "cladefs",
+				Runtime:     "vm",
+				State:       idle,
+				CaptureBase: true,
+				CladefsCell: &pb.CladefsCell{Tenant: vmb.tenantID(), Cell: 901},
+			},
+		},
+	}
+	// 2. Workspace forked from an older baseKey (e.g. 64 GiB base) must never
+	// promote or capture over heldBase (256 GiB base), even at the same epoch.
+	oldKeyWS := &workspace{
+		rec: &pb.WorkspaceRecord{
+			BaseKey:      "baseimg-old-64g",
+			ScratchEpoch: 8,
+			StepHashes:   map[string]string{"deps": "h1"},
+			Workspace: &pb.Workspace{
+				Id:          "old-key-ws",
+				Project:     "cladefs",
+				Runtime:     "vm",
+				State:       idle,
+				CladefsCell: &pb.CladefsCell{Tenant: vmb.tenantID(), Cell: 902},
+			},
+		},
+	}
+
+	capi.mu.Lock()
+	if capi.cellOwn == nil {
+		capi.cellOwn = map[uint64]uint64{}
+	}
+	capi.cellOwn[901] = 128 << 20
+	capi.cellOwn[902] = 128 << 20
+	capi.mu.Unlock()
+
+	eng.mu.Lock()
+	eng.workspaces[oldEpochWS.ws().Id] = oldEpochWS
+	eng.workspaces[oldKeyWS.ws().Id] = oldKeyWS
+	// Check both retroactive promotion (oldKeyWS) and direct capture (oldEpochWS).
+	eng.maybePromoteCaptureLocked(oldKeyWS)
+	if oldKeyWS.promoteChecking || oldKeyWS.capturePending {
+		eng.mu.Unlock()
+		t.Fatalf("stale BaseKey workspace must not schedule retroactive promotion")
+	}
+	oldEpochWS.capturePending = true
+	eng.mu.Unlock()
+
+	done := make(chan struct{})
+	eng.runWorkspaceCapture(ctx, oldEpochWS, vmb, done)
+
+	got, _ := vmb.heldBases().get("cladefs")
+	if got == nil || got.Ref.Cell != 900 || got.ScratchEpoch != 8 || got.BaseKey != curKey {
+		t.Fatalf("held base was overwritten by stale workspace: %+v", got)
+	}
+	eng.mu.Lock()
+	if oldEpochWS.capturePending {
+		eng.mu.Unlock()
+		t.Fatalf("runWorkspaceCapture should clear capturePending on stale workspace")
+	}
+	eng.mu.Unlock()
 }

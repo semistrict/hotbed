@@ -371,6 +371,35 @@ func TestVMBackendFreshenCapFallbackAndDedupe(t *testing.T) {
 	if err != nil || res6.Base.BaseID == res1.Base.BaseID || res6.Note != "" || runs.Load() != 3 {
 		t.Fatalf("after fix = (%+v, %v, runs=%d), want new warm base", res6, err, runs.Load())
 	}
+
+	// 7. Cold rebuild from a scratchEpoch bump (explicit `project rebuild`) MUST
+	// fail hard when the build fails rather than silently falling back to the
+	// invalidated warm base (board 15822).
+	projRebuilt := &pb.HostedProject{
+		Name:         "demo",
+		ScratchEpoch: 1,
+		Repos:        proj.Repos,
+		Steps:        projFixed.Steps,
+	}
+	failNext.Store(true)
+	if res7, err := b.ensureProjectBase(ctx, projRebuilt, map[string]string{"app": "c2"}, nil, spec, nil, nil, nil, runFreshen, opts(true)); err == nil {
+		t.Fatalf("failed scratch_epoch rebuild unexpectedly fell back to warm base: %+v", res7)
+	}
+	if runs.Load() != 4 {
+		t.Fatalf("runs after failed scratch_epoch rebuild = %d, want 4", runs.Load())
+	}
+
+	// 8. Cold rebuild from a base_image_changed (new OS image / disk size /
+	// filesystem kind) MUST also fail hard rather than handing out an
+	// incompatible warm base (boards 15779, 15822, 15825).
+	newSpec := baseimage.Spec{Image: "debian:trixie-slim-v2", Arch: "amd64"}.Normalized()
+	b.baseImages[b.baseKey(newSpec)] = cladefs.CellRef{Tenant: 0, Cell: 901, Version: 1}
+	if res8, err := b.ensureProjectBase(ctx, projFixed, map[string]string{"app": "c2"}, nil, newSpec, nil, nil, nil, runFreshen, opts(true)); err == nil {
+		t.Fatalf("failed base_image_changed rebuild unexpectedly fell back to warm base: %+v", res8)
+	}
+	if runs.Load() != 5 {
+		t.Fatalf("runs after failed base_image_changed rebuild = %d, want 5", runs.Load())
+	}
 }
 
 func TestBackgroundOptionalFreshenIdleGated(t *testing.T) {

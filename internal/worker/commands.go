@@ -56,6 +56,7 @@ func cacheEnv() []string {
 		"GOCACHE=" + h + "/cache/go-build",
 		"CCACHE_DIR=" + h + "/ccache",
 		"CCACHE_MAXSIZE=20G",
+		"CCACHE_NODISABLE=1",
 		"SCCACHE_DIR=" + h + "/sccache",
 		"SCCACHE_CACHE_SIZE=20G",
 		"XDG_CACHE_HOME=" + h + "/cache",

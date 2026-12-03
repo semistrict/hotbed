@@ -515,6 +515,10 @@ func (s *Store) ServeMemory(ctx context.Context, tenant, cell uint64, socketPath
 // TakeCell opens an existing bucket-backed cell (tenant, cellID) on this host
 // with fencing token, for cross-node workspace moves or base-build upload tuning.
 func (s *Store) TakeCell(ctx context.Context, tenant, cellID, capBytes uint64, token *uint64, uploadInterval time.Duration) (CellRef, error) {
+	return s.takeCellWithKind(ctx, tenant, cellID, capBytes, token, uploadInterval, cladefsdv1.CellKind_CELL_KIND_DISK)
+}
+
+func (s *Store) takeCellWithKind(ctx context.Context, tenant, cellID, capBytes uint64, token *uint64, uploadInterval time.Duration, kind cladefsdv1.CellKind) (CellRef, error) {
 	if cellID == 0 {
 		return CellRef{}, errors.New("cladefs: TakeCell requires non-zero cellID")
 	}
@@ -523,7 +527,7 @@ func (s *Store) TakeCell(ctx context.Context, tenant, cellID, capBytes uint64, t
 		Token:            token,
 		Tenant:           tenant,
 		Cell:             cellID,
-		Kind:             cladefsdv1.CellKind_CELL_KIND_DISK,
+		Kind:             kind,
 		UploadIntervalMs: uploadIntervalMsPtr(uploadInterval),
 	})
 	if err != nil {
@@ -745,10 +749,21 @@ func (s *Store) DeleteBucketCell(ctx context.Context, tenant, cellID, token uint
 		t := token
 		tok = &t
 	}
-	if _, err := s.TakeCell(ctx, tenant, cellID, 0, tok, 0); err != nil {
-		if tok != nil && isStale(err) {
+	take := func(kind cladefsdv1.CellKind) error {
+		_, err := s.takeCellWithKind(ctx, tenant, cellID, 0, tok, 0, kind)
+		if err != nil && tok != nil && isStale(err) {
 			_ = s.DropCell(ctx, tenant, cellID)
-			_, err = s.TakeCell(ctx, tenant, cellID, 0, nil, 0)
+			_, err = s.takeCellWithKind(ctx, tenant, cellID, 0, nil, 0, kind)
+		}
+		return err
+	}
+	if err := take(cladefsdv1.CellKind_CELL_KIND_DISK); err != nil {
+		if errors.Is(err, storage.ErrExists) {
+			// Legacy pre-XFS base cells were created as CELL_KIND_FXFS; cladefsd
+			// maps bucket Error::OtherKind to EEXIST (storage.ErrExists). Drop
+			// any local remnant and retry as FXFS so retirement can delete them.
+			_ = s.DropCell(ctx, tenant, cellID)
+			err = take(cladefsdv1.CellKind_CELL_KIND_FXFS)
 		}
 		if err != nil {
 			_ = s.DropCell(ctx, tenant, cellID)
