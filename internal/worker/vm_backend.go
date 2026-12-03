@@ -289,8 +289,8 @@ func (s vmMemoryCellStore) ForkMemoryVersion(ctx context.Context, tenant, cell, 
 // enabled.
 func machinedVMConfig(cfg statedir.VMConfig, goos string) statedir.VMConfig {
 	cfg.DNSServers = []string{vm.MachinedGateway}
-	if cfg.DiskBytes > vm.MaxMachinedDiskBytes {
-		cfg.DiskBytes = vm.MaxMachinedDiskBytes
+	if maxDisk := vm.MaxMachinedDiskBytesForOS(goos); cfg.DiskBytes > maxDisk {
+		cfg.DiskBytes = maxDisk
 	}
 	switch goos {
 	case "darwin":
@@ -371,8 +371,8 @@ func (b *VMBackend) UpdateConfig(cfg statedir.VMConfig) {
 	cfg.MachinedBucket = cmp.Or(cfg.MachinedBucket, b.cfg.MachinedBucket)
 	if b.machined != nil {
 		cfg = machinedVMConfig(cfg, goruntime.GOOS)
-	} else if cfg.DiskBytes > vm.MaxMachinedDiskBytes {
-		cfg.DiskBytes = vm.MaxMachinedDiskBytes
+	} else if maxDisk := vm.MaxMachinedDiskBytesForOS(goruntime.GOOS); cfg.DiskBytes > maxDisk {
+		cfg.DiskBytes = maxDisk
 	}
 	if cfg.DNSServers != nil {
 		cfg.DNSServers = slices.Clone(cfg.DNSServers)
@@ -799,8 +799,8 @@ func (b *VMBackend) ImportOSBaseImage(ctx context.Context, req *pb.ImportOSBaseI
 		return nil, api.Errorf(api.CodeNotInitialized, "cladefs store unavailable")
 	}
 	diskBytes := st.CapacityOrDefault(req.GetDiskBytes())
-	if diskBytes > vm.MaxMachinedDiskBytes {
-		diskBytes = vm.MaxMachinedDiskBytes
+	if diskBytes > vm.MaxLinuxMachinedDiskBytes {
+		diskBytes = vm.MaxLinuxMachinedDiskBytes
 	}
 	key := strings.TrimSpace(req.GetKey())
 	if key == "" {

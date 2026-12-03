@@ -3,6 +3,7 @@ package worker
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/semistrict/hotbed/internal/api"
@@ -47,8 +48,16 @@ func TestMachinedVMConfigDisablesDAXOnlyOnDarwin(t *testing.T) {
 	if !darwinCfg.DisableDAX {
 		t.Fatal("machinedVMConfig(darwin) must set DisableDAX = true")
 	}
-	if darwinCfg.DiskBytes != vm.MaxMachinedDiskBytes {
-		t.Fatalf("machinedVMConfig must clamp DiskBytes (%d) to MaxMachinedDiskBytes (%d)", darwinCfg.DiskBytes, vm.MaxMachinedDiskBytes)
+	if darwinCfg.DiskBytes != vm.MaxDarwinMachinedDiskBytes {
+		t.Fatalf("machinedVMConfig(darwin) must clamp DiskBytes (%d) to MaxDarwinMachinedDiskBytes (%d)", darwinCfg.DiskBytes, vm.MaxDarwinMachinedDiskBytes)
+	}
+	linux256 := machinedVMConfig(statedir.VMConfig{Enabled: true, DiskBytes: 256 << 30}, "linux")
+	if linux256.DiskBytes != 256<<30 {
+		t.Fatalf("machinedVMConfig(linux) must preserve 256 GiB DiskBytes, got %d", linux256.DiskBytes)
+	}
+	linuxTooBig := machinedVMConfig(statedir.VMConfig{Enabled: true, DiskBytes: 1024 << 30}, "linux")
+	if linuxTooBig.DiskBytes != vm.MaxLinuxMachinedDiskBytes {
+		t.Fatalf("machinedVMConfig(linux) must clamp 1 TiB DiskBytes (%d) to MaxLinuxMachinedDiskBytes (%d)", linuxTooBig.DiskBytes, vm.MaxLinuxMachinedDiskBytes)
 	}
 }
 
@@ -78,14 +87,15 @@ func TestVMBackendUpdateConfigPreservesMachinedPaths(t *testing.T) {
 	if got.VCPUs != 8 || got.DiskBytes != 48<<30 {
 		t.Fatalf("UpdateConfig dropped updated fields: %+v", got)
 	}
-	// DiskBytes above machined's 64 GiB DAX ceiling is clamped.
+	// DiskBytes above machined's per-OS DAX ceiling is clamped.
 	b.UpdateConfig(statedir.VMConfig{
 		Enabled:   true,
 		VCPUs:     8,
-		DiskBytes: 128 << 30,
+		DiskBytes: 1024 << 30,
 	})
-	if clamped := b.configSnapshot().DiskBytes; clamped != vm.MaxMachinedDiskBytes {
-		t.Fatalf("UpdateConfig must clamp DiskBytes (%d) to MaxMachinedDiskBytes (%d)", clamped, vm.MaxMachinedDiskBytes)
+	wantMax := vm.MaxMachinedDiskBytesForOS(runtime.GOOS)
+	if clamped := b.configSnapshot().DiskBytes; clamped != wantMax {
+		t.Fatalf("UpdateConfig must clamp DiskBytes (%d) to %d", clamped, wantMax)
 	}
 }
 

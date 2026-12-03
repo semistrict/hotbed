@@ -37,9 +37,24 @@ const MachinedGateway = "10.0.2.1"
 // served by machined on both Linux and macOS (cladefs 89fd7dbe4+).
 const machinedRootBlockDev = "/dev/vext0"
 
-// MaxMachinedDiskBytes is the largest root cell capacity machined can boot
-// with a root DAX window (cladefs checks::MAX_ROOT_DAX_WINDOW = 64 GiB).
-const MaxMachinedDiskBytes uint64 = 64 << 30
+// MaxLinuxMachinedDiskBytes is the largest root cell capacity Linux Firecracker
+// machined can boot with a root DAX window (cladefs checks::MAX_ROOT_DAX_WINDOW
+// = 512 GiB on Linux, matching Firecracker's PAST_64BITS_MMIO_SIZE; board 15798).
+const MaxLinuxMachinedDiskBytes uint64 = 512 << 30
+
+// MaxDarwinMachinedDiskBytes is the largest root cell capacity macOS libmachine/HVF
+// machined can boot with a root DAX window (cladefs checks::MAX_ROOT_DAX_WINDOW
+// = 64 GiB on macOS).
+const MaxDarwinMachinedDiskBytes uint64 = 64 << 30
+
+// MaxMachinedDiskBytesForOS returns the largest root cell capacity machined can
+// boot with a root DAX window on the given GOOS.
+func MaxMachinedDiskBytesForOS(goos string) uint64 {
+	if goos == "darwin" {
+		return MaxDarwinMachinedDiskBytes
+	}
+	return MaxLinuxMachinedDiskBytes
+}
 
 const memoryBackendConnectDeadline = 15 * time.Second
 
