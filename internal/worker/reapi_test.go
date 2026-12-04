@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -64,7 +65,12 @@ func (m *memREAPIStore) Delete(_ context.Context, key string) error {
 
 func TestWorkerREAPIIntegrationAndAdmissionHold(t *testing.T) {
 	ctx := context.Background()
-	dir := t.TempDir()
+	// Use a short /tmp path so reapi/reapi.sock stays under macOS's 104-byte sun_path limit.
+	dir, err := os.MkdirTemp("/tmp", "hb-reapi-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	objStore := &memREAPIStore{objs: map[string][]byte{}}
 	execTrue := true
 
