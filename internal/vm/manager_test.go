@@ -1127,3 +1127,76 @@ func TestManagerStartFailsOnAGuestWhoseConsoleIsSilent(t *testing.T) {
 		t.Fatalf("Start of a hung guest took %s, want about BootTimeout (1s)", took)
 	}
 }
+
+func TestSetBridgeHostSocksAttachesToReconnectedVMs(t *testing.T) {
+	ctx := t.Context()
+	runDir := shortSockDir(t)
+	fv := newFakeVMM()
+	dialer := startTestGuestd(t)
+
+	// Launch a VM before any host socks are configured (simulating a VM that
+	// survives a worker upgrade and gets reconnected before startREAPI /
+	// startGitAuth wire the host sockets).
+	mgr1, err := NewManager(Config{
+		RunDir:          runDir,
+		DisableNetwork:  true,
+		BootTimeout:     5 * time.Second,
+		ShutdownTimeout: 100 * time.Millisecond,
+	}, WithVMM(fv), WithDialerFactory(dialer))
+	if err != nil {
+		t.Fatalf("NewManager 1: %v", err)
+	}
+	inst1, err := mgr1.Start(ctx, LaunchSpec{ID: "ws-survive", CellHostPath: "0/88"})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	// Simulate worker restart: new Manager reconnects BEFORE SetREAPIHostSock /
+	// SetGitAuthHostSock are called.
+	mgr2, err := NewManager(Config{
+		RunDir:          runDir,
+		DisableNetwork:  true,
+		BootTimeout:     5 * time.Second,
+		ShutdownTimeout: 100 * time.Millisecond,
+	}, WithVMM(fv), WithDialerFactory(dialer))
+	if err != nil {
+		t.Fatalf("NewManager 2: %v", err)
+	}
+	n, err := mgr2.Reconnect(ctx)
+	if err != nil || n != 1 {
+		t.Fatalf("Reconnect = (%d, %v), want (1, nil)", n, err)
+	}
+	t.Cleanup(func() { _ = mgr2.Stop(context.Background(), "ws-survive", false) })
+
+	// Start a dummy host REAPI echo socket and wire it via SetREAPIHostSock.
+	sockDir := shortSockDir(t)
+	reapiTarget := filepath.Join(sockDir, "reapi.sock")
+	ln, err := net.Listen("unix", reapiTarget)
+	if err != nil {
+		t.Fatalf("listen reapi target: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = c.Write([]byte("pong"))
+			_ = c.Close()
+		}
+	}()
+
+	mgr2.SetREAPIHostSock(reapiTarget)
+
+	bridgePath := fmt.Sprintf("%s_%d", inst1.VsockUDS, guestd.REAPIPort)
+	conn, err := net.DialTimeout("unix", bridgePath, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial reconnected REAPI vsock bridge %s: %v", bridgePath, err)
+	}
+	defer conn.Close()
+	buf := make([]byte, 4)
+	if _, err := conn.Read(buf); err != nil || string(buf) != "pong" {
+		t.Fatalf("bridge read = (%q, %v), want (\"pong\", nil)", string(buf), err)
+	}
+}

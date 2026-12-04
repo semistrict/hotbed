@@ -64,9 +64,9 @@ type Instance struct {
 	// reconnected after a worker restart.
 	Boot BootTimes
 
-	gitAuth io.Closer
-	reapi   io.Closer
-	cfAuth  io.Closer
+	gitAuth *gitAuthBridge
+	reapi   *gitAuthBridge
+	cfAuth  *gitAuthBridge
 }
 
 // BootTimes is how long each step of a VM's boot took, from Start's call to
@@ -1102,27 +1102,101 @@ func (m *Manager) ReconcileOrphans(ctx context.Context, ownedIDs map[string]bool
 }
 
 // SetGitAuthHostSock sets the host Unix socket path for git-auth vsock
-// bridging (port 5002) for subsequently launched VMs.
+// bridging (port 5002) for subsequently launched VMs, and attaches bridges to
+// any already-running VMs (such as VMs reconnected before git-auth started).
 func (m *Manager) SetGitAuthHostSock(sock string) {
 	m.mu.Lock()
 	m.cfg.GitAuthHostSock = sock
+	vmUser := m.cfg.VMUser
+	var attach []*Instance
+	if sock != "" {
+		for _, inst := range m.instances {
+			if inst != nil && inst.gitAuth == nil && inst.VsockUDS != "" {
+				attach = append(attach, inst)
+			}
+		}
+	}
 	m.mu.Unlock()
+	for _, inst := range attach {
+		b, err := startGitAuthBridge(inst.VsockUDS, sock, vmUser)
+		if err != nil {
+			slog.Warn("vm attach git-auth bridge failed", "vm", inst.ID, "err", err)
+			continue
+		}
+		m.mu.Lock()
+		if cur := m.instances[inst.ID]; cur == inst && cur.gitAuth == nil {
+			cur.gitAuth = b
+		} else {
+			_ = b.Close()
+		}
+		m.mu.Unlock()
+	}
 }
 
 // SetREAPIHostSock sets the host Unix socket path for REAPI v2 gRPC vsock
-// bridging (port 5004) for subsequently launched VMs.
+// bridging (port 5004) for subsequently launched VMs, and attaches bridges to
+// any already-running VMs (such as VMs reconnected during a worker upgrade
+// before startREAPI ran).
 func (m *Manager) SetREAPIHostSock(sock string) {
 	m.mu.Lock()
 	m.cfg.REAPIHostSock = sock
+	vmUser := m.cfg.VMUser
+	var attach []*Instance
+	if sock != "" {
+		for _, inst := range m.instances {
+			if inst != nil && inst.reapi == nil && inst.VsockUDS != "" {
+				attach = append(attach, inst)
+			}
+		}
+	}
 	m.mu.Unlock()
+	for _, inst := range attach {
+		b, err := startREAPIBridge(inst.VsockUDS, sock, vmUser)
+		if err != nil {
+			slog.Warn("vm attach reapi bridge failed", "vm", inst.ID, "err", err)
+			continue
+		}
+		m.mu.Lock()
+		if cur := m.instances[inst.ID]; cur == inst && cur.reapi == nil {
+			cur.reapi = b
+		} else {
+			_ = b.Close()
+		}
+		m.mu.Unlock()
+	}
 }
 
 // SetCFAuthHostSock sets the host Unix socket path for Cloudflare API proxy
-// vsock bridging (port 5005) for subsequently launched VMs.
+// vsock bridging (port 5005) for subsequently launched VMs, and attaches
+// bridges to any already-running VMs (such as VMs reconnected during a worker
+// upgrade before cf-auth started).
 func (m *Manager) SetCFAuthHostSock(sock string) {
 	m.mu.Lock()
 	m.cfg.CFAuthHostSock = sock
+	vmUser := m.cfg.VMUser
+	var attach []*Instance
+	if sock != "" {
+		for _, inst := range m.instances {
+			if inst != nil && inst.cfAuth == nil && inst.VsockUDS != "" {
+				attach = append(attach, inst)
+			}
+		}
+	}
 	m.mu.Unlock()
+	for _, inst := range attach {
+		b, err := startCFAuthBridge(inst.VsockUDS, sock, vmUser)
+		if err != nil {
+			slog.Warn("vm attach cf-auth bridge failed", "vm", inst.ID, "err", err)
+			continue
+		}
+		m.mu.Lock()
+		if cur := m.instances[inst.ID]; cur == inst && cur.cfAuth == nil {
+			cur.cfAuth = b
+		} else {
+			_ = b.Close()
+		}
+		m.mu.Unlock()
+	}
 }
 
 // Get returns the live Instance for id, or nil if none is running.
