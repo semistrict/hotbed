@@ -738,30 +738,39 @@ func (m *Manager) killWaitTimeout() time.Duration {
 // confirms the unit is no longer alive.
 func (m *Manager) forceStopUnit(ctx context.Context, unitName string) error {
 	stopErr := m.vmm.Stop(ctx, unitName)
-	st, stErr := m.vmm.Status(ctx, unitName)
+	// When Stop hung until ctx expired (e.g. a wedged DeleteMachine RPC on a
+	// panicked macOS machined-vm helper), ctx is already DeadlineExceeded; give
+	// Status/Kill/verify a fresh bounded budget so escalation actually runs.
+	verifyCtx := ctx
+	if verifyCtx.Err() != nil {
+		var cancel context.CancelFunc
+		verifyCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), m.killWaitTimeout()+2*time.Second)
+		defer cancel()
+	}
+	st, stErr := m.vmm.Status(verifyCtx, unitName)
 	if stErr == nil && !st.Alive() {
 		return nil
 	}
 
-	killErr := m.vmm.Kill(ctx, unitName)
+	killErr := m.vmm.Kill(verifyCtx, unitName)
 	if !errors.Is(killErr, ErrNoKill) {
 		deadline := time.Now().Add(m.killWaitTimeout())
 	waitDead:
 		for time.Now().Before(deadline) {
-			st, stErr = m.vmm.Status(ctx, unitName)
+			st, stErr = m.vmm.Status(verifyCtx, unitName)
 			if stErr == nil && !st.Alive() {
-				_ = m.vmm.Stop(ctx, unitName)
+				_ = m.vmm.Stop(verifyCtx, unitName)
 				return nil
 			}
 			select {
-			case <-ctx.Done():
+			case <-verifyCtx.Done():
 				break waitDead
 			case <-time.After(25 * time.Millisecond):
 			}
 		}
-		st, stErr = m.vmm.Status(ctx, unitName)
+		st, stErr = m.vmm.Status(verifyCtx, unitName)
 		if stErr == nil && !st.Alive() {
-			_ = m.vmm.Stop(ctx, unitName)
+			_ = m.vmm.Stop(verifyCtx, unitName)
 			return nil
 		}
 	}

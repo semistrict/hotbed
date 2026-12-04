@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	machinedv1 "github.com/semistrict/cladefs/go/machined/v1"
@@ -101,6 +102,7 @@ type Machined struct {
 	// tests' own.
 	fsRoot      string
 	setAffinity func(tid, cpu int) error
+	killPID     func(pid int) error
 
 	mu          sync.Mutex
 	consoles    map[string]context.CancelFunc // unit -> its console's copy
@@ -432,8 +434,39 @@ func (d *Machined) Stop(ctx context.Context, unit string) error {
 	return err
 }
 
-// Kill is Stop's: machined ends a machine's VM process when it stops it.
-func (d *Machined) Kill(context.Context, string) error { return ErrNoKill }
+// Kill force-kills unit's machined helper process (SIGKILL) when Stop's
+// DeleteMachine(Force: true) did not terminate it (for example on macOS where
+// machined's HVF stop path only sends a cooperative wire stop and hangs
+// forever on a wedged machined-vm helper; cladefs board #15879). Once the
+// helper exits, machined reaps it and unblocks DeleteMachine.
+func (d *Machined) Kill(ctx context.Context, unit string) error {
+	d.stopConsole(unit)
+	got, err := d.client.GetMachine(ctx, &machinedv1.GetMachineRequest{Name: unit})
+	if status.Code(err) == codes.NotFound {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !machineStatus(got.GetMachine().GetStatus()).Alive() {
+		return nil
+	}
+	pid := got.GetMachine().GetPid()
+	if pid == 0 {
+		return ErrNoKill
+	}
+	kill := d.killPID
+	if kill == nil {
+		kill = func(p int) error {
+			if err := syscall.Kill(p, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+				return err
+			}
+			return nil
+		}
+	}
+	slog.Warn("machined: force-killing wedged VM helper process", "unit", unit, "pid", pid)
+	return kill(int(pid))
+}
 
 func (d *Machined) Status(ctx context.Context, unit string) (ProcessStatus, error) {
 	got, err := d.client.GetMachine(ctx, &machinedv1.GetMachineRequest{Name: unit})

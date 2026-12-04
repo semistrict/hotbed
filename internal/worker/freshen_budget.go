@@ -37,8 +37,9 @@ const (
 	// defaultFreshenMaxOptionalDuration caps optional commit-only freshen runs.
 	defaultFreshenMaxOptionalDuration = 30 * time.Minute
 	// defaultFreshenMaxRequiredDuration caps required (cold / setup / rebuild)
-	// freshen runs while giving legitimate 22-31m cold builds plenty of room.
-	defaultFreshenMaxRequiredDuration = 60 * time.Minute
+	// freshen runs while giving slower 8-vCPU nodes (such as ubu2) enough room
+	// to finish heavy cold builds like cladefs (all 18 steps).
+	defaultFreshenMaxRequiredDuration = 120 * time.Minute
 	// defaultFreshenIdleDelay is how long the node must be quiet (no active user
 	// commands, shells, or workspace prep/sync) before launching a deferred
 	// low-priority background optional freshen.

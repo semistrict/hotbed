@@ -558,6 +558,62 @@ func TestManagerStopEscalatesToKillAndHonorsCancelledContext(t *testing.T) {
 	}
 }
 
+func TestManagerForceStopEscalatesAfterStopTimeout(t *testing.T) {
+	ctx := context.Background()
+	runDir := shortSockDir(t)
+	fv := newFakeVMM()
+	fv.canKill = true
+	fv.running["hotbed-vm-prov-stuck"] = true
+	// Simulate DeleteMachine(Force: true) hanging until stopCtx expires (the
+	// macOS machined-vm HVF wedge); forceStopUnit must still get a fresh budget
+	// to check Status, invoke Kill, and verify the unit stopped.
+	fv.onStop = func(stopCtx context.Context, name string) error {
+		fv.mu.Lock()
+		alive := fv.running[name]
+		fv.mu.Unlock()
+		if !alive {
+			return nil
+		}
+		<-stopCtx.Done()
+		return stopCtx.Err()
+	}
+	fv.onKill = func(killCtx context.Context, name string) error {
+		if killCtx.Err() != nil {
+			t.Errorf("Kill received expired context: %v", killCtx.Err())
+			return killCtx.Err()
+		}
+		fv.mu.Lock()
+		fv.running[name] = false
+		fv.mu.Unlock()
+		return nil
+	}
+	mgr, err := NewManager(Config{
+		RunDir:          runDir,
+		DisableNetwork:  true,
+		BootTimeout:     5 * time.Second,
+		ShutdownTimeout: 100 * time.Millisecond,
+	}, WithVMM(fv))
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	stopCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	if err := mgr.forceStopUnit(stopCtx, "hotbed-vm-prov-stuck"); err != nil {
+		t.Fatalf("forceStopUnit after Stop timeout should escalate to Kill and succeed: %v", err)
+	}
+	fv.mu.Lock()
+	kills := slices.Clone(fv.killCalls)
+	alive := fv.running["hotbed-vm-prov-stuck"]
+	fv.mu.Unlock()
+	if !slices.Equal(kills, []string{"hotbed-vm-prov-stuck"}) {
+		t.Fatalf("killCalls = %v, want [hotbed-vm-prov-stuck]", kills)
+	}
+	if alive {
+		t.Fatal("unit remained alive after forceStopUnit escalation")
+	}
+}
+
 func startSlowShutdownGuestd(t *testing.T, shutdownDelay time.Duration, shutdownErr bool) (func(string) guestd.DialFunc, *atomic.Bool) {
 	t.Helper()
 	sockDir := shortSockDir(t)

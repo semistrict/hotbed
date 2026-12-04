@@ -341,3 +341,53 @@ func TestMachinedBootLinuxVsDarwinSpec(t *testing.T) {
 		}
 	})
 }
+
+func TestMachinedKillForceKillsWedgedHelperPID(t *testing.T) {
+	ctx := context.Background()
+	fc := newFakeMachinedClient()
+	var killed []int
+	vmm := NewMachined(fc, t.TempDir())
+	vmm.killPID = func(pid int) error {
+		killed = append(killed, pid)
+		return nil
+	}
+
+	// 1. Live STOPPING machine with helper PID: Kill sends SIGKILL to its PID.
+	fc.machines["hotbed-vm-stuck"] = &machinedv1.Machine{
+		Name:   "hotbed-vm-stuck",
+		Pid:    78645,
+		Status: &machinedv1.MachineStatus{State: machinedv1.MachineState_MACHINE_STATE_STOPPING},
+	}
+	if err := vmm.Kill(ctx, "hotbed-vm-stuck"); err != nil {
+		t.Fatalf("Kill(stuck): %v", err)
+	}
+	if !slices.Equal(killed, []int{78645}) {
+		t.Fatalf("killed PIDs = %v, want [78645]", killed)
+	}
+
+	// 2. Stopped or missing machine is a clean no-op without signalling any PID.
+	fc.machines["hotbed-vm-dead"] = &machinedv1.Machine{
+		Name:   "hotbed-vm-dead",
+		Pid:    99999,
+		Status: &machinedv1.MachineStatus{State: machinedv1.MachineState_MACHINE_STATE_STOPPED},
+	}
+	if err := vmm.Kill(ctx, "hotbed-vm-dead"); err != nil {
+		t.Fatalf("Kill(dead): %v", err)
+	}
+	if err := vmm.Kill(ctx, "hotbed-vm-missing"); err != nil {
+		t.Fatalf("Kill(missing): %v", err)
+	}
+	if len(killed) != 1 {
+		t.Fatalf("unexpected kills for dead/missing machines: %v", killed)
+	}
+
+	// 3. Running machine without a reported PID returns ErrNoKill.
+	fc.machines["hotbed-vm-nopid"] = &machinedv1.Machine{
+		Name:   "hotbed-vm-nopid",
+		Pid:    0,
+		Status: &machinedv1.MachineStatus{State: machinedv1.MachineState_MACHINE_STATE_RUNNING},
+	}
+	if err := vmm.Kill(ctx, "hotbed-vm-nopid"); err != ErrNoKill {
+		t.Fatalf("Kill(nopid) = %v, want ErrNoKill", err)
+	}
+}
