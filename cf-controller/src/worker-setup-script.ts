@@ -3,6 +3,7 @@ import { bakedPublicBuilds, type BuildsEnv, type PublicBuildAsset } from "./buil
 export interface WorkerSetupScriptSpec {
 	controller: string;
 	buildNumber: number;
+	preferAuthProxy?: boolean;
 	assets: Record<string, PublicBuildAsset>;
 }
 
@@ -31,7 +32,9 @@ export function renderWorkerSetupScript(spec: WorkerSetupScriptSpec): string {
 		);
 	}
 	const bakedBlock =
-		caseLines.length > 0 ? `  case "\${OS}-\${ARCH}" in\n${caseLines.join("\n")}\n  esac` : "  :";
+		caseLines.length > 0
+			? `  if [[ "$PREFER_AUTH_BUILD" -eq 0 || -z "$TOKEN" ]]; then\n    case "\${OS}-\${ARCH}" in\n${caseLines.map((l) => `  ${l}`).join("\n")}\n    esac\n  fi`
+			: "  :";
 
 	return `#!/usr/bin/env bash
 # Hotbed worker setup bootstrapper.
@@ -42,6 +45,7 @@ set -euo pipefail
 
 main() {
   local CTRL=${shQuote(controller)}
+  local PREFER_AUTH_BUILD=${spec.preferAuthProxy ? "1" : "0"}
   local OS ARCH BIN DOWNLOAD_URL="" DOWNLOAD_PATH="" WANT_SHA="" TOKEN="\${HOTBED_TOKEN:-}"
 
   case "$(uname -s)" in
@@ -153,7 +157,12 @@ ${bakedBlock}
     trap 'rm -f "\${tmp:-}"' EXIT
     echo "hotbed: downloading hotbed (\${OS}/\${ARCH})..." >&2
     if [[ -n "$DOWNLOAD_URL" ]]; then
-      curl -fsSL --retry 5 -o "$tmp" "$DOWNLOAD_URL"
+      if ! curl -fsSL --retry 5 -o "$tmp" "$DOWNLOAD_URL"; then
+        if [[ -z "$TOKEN" ]]; then
+          echo "hotbed: download from $DOWNLOAD_URL failed; if this server uses private releases, pass --token hbj_... or set HOTBED_TOKEN" >&2
+        fi
+        exit 1
+      fi
     else
       curl -fsSL --retry 5 -H "Authorization: Bearer $TOKEN" -o "$tmp" "$CTRL$DOWNLOAD_PATH"
     fi
@@ -186,6 +195,7 @@ export function handleWorkerSetupScript(request: Request, url: URL, env: BuildsE
 	const script = renderWorkerSetupScript({
 		controller: url.origin,
 		buildNumber: manifest.buildNumber,
+		preferAuthProxy: manifest.preferAuthProxy,
 		assets: manifest.assets,
 	});
 	return new Response(request.method === "HEAD" ? null : script, {

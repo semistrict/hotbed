@@ -96,22 +96,25 @@ export interface PublicBuildAsset {
 
 export interface PublicBuildManifest {
 	buildNumber: number;
+	preferAuthProxy: boolean;
 	assets: Record<string, PublicBuildAsset>;
 }
 
 /**
- * Resolves direct public download URLs and SHA-256 checksums for the
+ * Resolves direct GitHub Release download URLs and SHA-256 checksums for the
  * controller's baked CI build at the edge (zero DO wakeups, zero network calls).
- * Returns empty assets when no baked build is present or GITHUB_TOKEN marks the
- * release repo private (in which case callers authenticate via GetBuild).
+ * When GITHUB_TOKEN is configured, preferAuthProxy is true so callers with a
+ * bearer/join token use authenticated GetBuild + /builds/ proxying, while
+ * tokenless callers can still try the public GitHub Release URL (which succeeds
+ * for public repos that only set GITHUB_TOKEN for API rate limits).
  */
 export function bakedPublicBuilds(env: BuildsEnv): PublicBuildManifest {
 	const pinned = parsePositiveBuild(env.CONTROLLER_BUILD_NUMBER) || COMPILED_BUILD_NUMBER;
 	const sumsText = env.CONTROLLER_BUILD_SHA256SUMS ?? COMPILED_BUILD_SHA256SUMS;
 	const repo = (env.UPDATES_REPO ?? "").trim();
-	const isPrivate = Boolean((env.GITHUB_TOKEN ?? "").trim());
-	if (pinned <= 0 || !sumsText.trim() || !repo || isPrivate) {
-		return { buildNumber: pinned, assets: {} };
+	const preferAuthProxy = Boolean((env.GITHUB_TOKEN ?? "").trim());
+	if (pinned <= 0 || !sumsText.trim() || !repo) {
+		return { buildNumber: pinned, preferAuthProxy, assets: {} };
 	}
 	const downloadBase = (env.UPDATES_DOWNLOAD_BASE ?? DEFAULT_DOWNLOAD_BASE)
 		.trim()
@@ -127,7 +130,7 @@ export function bakedPublicBuilds(env: BuildsEnv): PublicBuildManifest {
 			sha256,
 		};
 	}
-	return { buildNumber: pinned, assets };
+	return { buildNumber: pinned, preferAuthProxy, assets };
 }
 
 function parsePositiveBuild(raw: string | undefined): number {

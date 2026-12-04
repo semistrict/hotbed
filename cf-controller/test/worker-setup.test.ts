@@ -46,14 +46,15 @@ describe("GET /worker-setup.sh", () => {
 		expect(body).not.toContain("secret-owner-token");
 	});
 
-	it("omits baked direct URLs when GITHUB_TOKEN marks the updates repo private", async () => {
+	it("prefers authenticated GetBuild when GITHUB_TOKEN is set and --token is passed, while keeping baked fallback for public repos", async () => {
 		const manifest = bakedPublicBuilds({
 			UPDATES_REPO: "semistrict/hotbed",
 			GITHUB_TOKEN: "ghp_private",
 			CONTROLLER_BUILD_NUMBER: "510",
 			CONTROLLER_BUILD_SHA256SUMS: SAMPLE_SUMS,
 		});
-		expect(manifest.assets).toEqual({});
+		expect(manifest.preferAuthProxy).toBe(true);
+		expect(manifest.assets["linux-amd64"]?.sha256).toBe(AMD64_SHA);
 
 		const testEnv: ControllerEnv = {
 			...(env as unknown as ControllerEnv),
@@ -61,6 +62,25 @@ describe("GET /worker-setup.sh", () => {
 			GITHUB_TOKEN: "ghp_private",
 			CONTROLLER_BUILD_NUMBER: "510",
 			CONTROLLER_BUILD_SHA256SUMS: SAMPLE_SUMS,
+		};
+		const res = await worker.fetch(
+			new Request("https://hotbed.example.com/worker-setup.sh"),
+			testEnv,
+		);
+		expect(res.status).toBe(200);
+		const body = await res.text();
+		expect(body).toContain("local PREFER_AUTH_BUILD=1");
+		expect(body).toContain(AMD64_SHA);
+		expect(body).toContain("/hotbed.v1.ClusterService/GetBuild");
+		expect(body).not.toContain("ghp_private");
+	});
+
+	it("omits baked URLs when no compiled build checksums exist", async () => {
+		const testEnv: ControllerEnv = {
+			...(env as unknown as ControllerEnv),
+			UPDATES_REPO: "semistrict/hotbed",
+			CONTROLLER_BUILD_NUMBER: "0",
+			CONTROLLER_BUILD_SHA256SUMS: "",
 		};
 		const res = await worker.fetch(
 			new Request("https://hotbed.example.com/worker-setup.sh"),
