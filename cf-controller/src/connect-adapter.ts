@@ -70,6 +70,8 @@ const WORKER_ALLOWED_PROCEDURES = new Set([
 	// whose cached config enables no runtime asks for it before it can serve.
 	"/hotbed.v1.ClusterService/GetWorkerConfig",
 	"/hotbed.v1.GitAuthService/MintGitToken",
+	// Distributed build (REAPI v2) action dispatch from a worker frontend to the fleet scheduler.
+	"/hotbed.v1.REAPIService/DispatchREAPIAction",
 	// A cloud node's first boot, with its join token (the service checks it is that node's).
 	"/hotbed.v1.CloudService/ReportCloudBoot",
 	"/hotbed.v1.CloudService/TakeCloudBootSecrets",
@@ -146,6 +148,8 @@ export const VIEWER_ALLOWED_PROCEDURES = new Set([
 	"/hotbed.v1.BoardService/GetBoardSchema",
 	"/hotbed.v1.BoardService/ListBoardSchedules",
 	"/hotbed.v1.BoardService/ListBoardTasks",
+	// REAPIService (read-only)
+	"/hotbed.v1.REAPIService/GetREAPIStatus",
 ]);
 
 const roleScopeInterceptor: Interceptor = (next) => async (req) => {

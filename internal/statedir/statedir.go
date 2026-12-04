@@ -69,6 +69,23 @@ type WorkerConfig struct {
 	CladefsFUSE *CladefsFUSEConfig `json:"cladefsFuse,omitempty"`
 	// Freshen configures base freshen duty-cycle caps, cooldowns, and time limits.
 	Freshen *FreshenConfig `json:"freshen,omitempty"`
+	// REAPI configures distributed build (REAPI v2 + R2 CAS/AC) frontend and execution.
+	REAPI *REAPIConfig `json:"reapi,omitempty"`
+}
+
+// REAPIConfig configures distributed build (REAPI v2 + R2 CAS/AC) on a worker.
+// Pointer fields distinguish explicitly set zeros/false from unset defaults.
+type REAPIConfig struct {
+	Enabled                 *bool   `json:"enabled,omitempty"`
+	ExecuteEnabled          *bool   `json:"executeEnabled,omitempty"`
+	MaxConcurrency          *int    `json:"maxConcurrency,omitempty"`
+	MaxLocalCacheBytes      *uint64 `json:"maxLocalCacheBytes,omitempty"`
+	R2Bucket                *string `json:"r2Bucket,omitempty"`
+	R2Endpoint              *string `json:"r2Endpoint,omitempty"`
+	R2Prefix                *string `json:"r2Prefix,omitempty"`
+	CacheTTLDays            *int    `json:"cacheTtlDays,omitempty"`
+	MaxActionTimeoutSeconds *int    `json:"maxActionTimeoutSeconds,omitempty"`
+	DefaultContainerImage   *string `json:"defaultContainerImage,omitempty"`
 }
 
 // FreshenConfig configures worker base freshen throttling and safety limits.

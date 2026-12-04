@@ -129,7 +129,12 @@ function artifact(what: string, a: ManagedArtifact | undefined): BootArtifact {
  */
 export function hasWork(ctrl: ControllerContext, nodeId: string, hb?: HeartbeatRequest): boolean {
 	const a = hb?.activity;
-	if (a && a.commands + a.shells + a.bases + a.freshens + a.forks + a.captures > 0) return true;
+	if (
+		a &&
+		a.commands + a.shells + a.bases + a.freshens + a.forks + a.captures + a.reapiActions > 0
+	) {
+		return true;
+	}
 	const v = ctrl.store.nodeState.view(nodeId);
 	const live = [
 		CommandState.QUEUED,

@@ -23,11 +23,19 @@ type gitAuthBridge struct {
 }
 
 func startGitAuthBridge(vsockUDS, targetHostSock, vmUser string) (*gitAuthBridge, error) {
-	sockPath := fmt.Sprintf("%s_%d", vsockUDS, guestd.GitAuthPort)
+	return startHostVsockBridge(vsockUDS, guestd.GitAuthPort, targetHostSock, vmUser)
+}
+
+func startREAPIBridge(vsockUDS, targetHostSock, vmUser string) (*gitAuthBridge, error) {
+	return startHostVsockBridge(vsockUDS, guestd.REAPIPort, targetHostSock, vmUser)
+}
+
+func startHostVsockBridge(vsockUDS string, port uint32, targetHostSock, vmUser string) (*gitAuthBridge, error) {
+	sockPath := fmt.Sprintf("%s_%d", vsockUDS, port)
 	_ = os.Remove(sockPath)
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
-		return nil, fmt.Errorf("listen git-auth vsock bridge %s: %w", sockPath, err)
+		return nil, fmt.Errorf("listen host vsock bridge %s (port %d): %w", sockPath, port, err)
 	}
 	// Make socket connectable by Firecracker's VMUser (mode 0660 if chowned, else 0666).
 	if err := chownSockForUser(sockPath, vmUser); err != nil {

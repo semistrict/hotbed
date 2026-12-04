@@ -41,7 +41,7 @@ export function issueReminder(): string {
 }
 
 export function compilerCacheReminder(): string {
-	return 'Compiler caches: `ccache` (`$CCACHE_DIR=/work/.hotbed/ccache`, `/usr/lib/ccache` on `PATH`) and `sccache` (`$SCCACHE_DIR=/work/.hotbed/sccache`, wired via Cargo config) are preconfigured and shared across nodes via CladeFS base capture. For custom/bundled toolchains (e.g. GN `cc_wrapper="ccache"`, CMake `-DCMAKE_*_COMPILER_LAUNCHER=ccache`), keep the default `$CCACHE_DIR`/`$SCCACHE_DIR`; disable per-command with `CCACHE_DISABLE=1` or `RUSTC_WRAPPER=""`, and run `hotbed workspace capture` to publish a warmed workspace immediately.';
+	return 'Compiler caches: `ccache` (`$CCACHE_DIR=/work/.hotbed/ccache`, `/usr/lib/ccache` on `PATH`) and `sccache` (`$SCCACHE_DIR=/work/.hotbed/sccache`, wired via Cargo config) are preconfigured and shared across nodes via CladeFS base capture. Distributed builds (REAPI v2 + R2 CAS) are exposed at `$HOTBED_REAPI_ADDRESS` (`127.0.0.1:8980`, `$SISO_REAPI_ADDRESS`, `$HOTBED_BAZELRC`) for `siso`/`bazel`/`buck2` (`hotbed reapi status`). For custom/bundled toolchains (e.g. GN `cc_wrapper="ccache"`, CMake `-DCMAKE_*_COMPILER_LAUNCHER=ccache`), keep the default `$CCACHE_DIR`/`$SCCACHE_DIR`; disable per-command with `CCACHE_DISABLE=1` or `RUSTC_WRAPPER=""`, and run `hotbed workspace capture` to publish a warmed workspace immediately.';
 }
 
 export function sessionStartReminder(p?: Project | null): string {

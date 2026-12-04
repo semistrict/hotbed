@@ -139,6 +139,9 @@ func (m *Manager) KillMigratedVM(ctx context.Context, id string) error {
 	if inst.gitAuth != nil {
 		_ = inst.gitAuth.Close()
 	}
+	if inst.reapi != nil {
+		_ = inst.reapi.Close()
+	}
 	stopCtx, cancel := context.WithTimeout(ctx, m.stopTimeout())
 	err := m.forceStopUnit(stopCtx, inst.UnitName)
 	cancel()
@@ -250,11 +253,24 @@ func (m *Manager) RestoreMigratedVM(ctx context.Context, spec RestoreSpec) (*Ins
 			return stopOnErr(fmt.Errorf("start git-auth bridge: %w", err))
 		}
 	}
+	var reapiBridge *gitAuthBridge
+	if cfg.REAPIHostSock != "" {
+		reapiBridge, err = startREAPIBridge(b.VsockUDS, cfg.REAPIHostSock, cfg.VMUser)
+		if err != nil {
+			if gaBridge != nil {
+				_ = gaBridge.Close()
+			}
+			return stopOnErr(fmt.Errorf("start reapi bridge: %w", err))
+		}
+	}
 
 	client := guestd.NewClient(m.dialerFn(b.VsockUDS))
 	if _, err := m.waitHealthy(ctx, mach.Unit, mach.ConsoleLog, client); err != nil {
 		if gaBridge != nil {
 			_ = gaBridge.Close()
+		}
+		if reapiBridge != nil {
+			_ = reapiBridge.Close()
 		}
 		return stopOnErr(fmt.Errorf("restored guestd health check: %w", err))
 	}
@@ -276,6 +292,7 @@ func (m *Manager) RestoreMigratedVM(ctx context.Context, spec RestoreSpec) (*Ins
 		MemMiB:            b.MemMiB,
 		CPUTemplate:       b.CPUTemplate,
 		gitAuth:           gaBridge,
+		reapi:             reapiBridge,
 	}
 	slog.Info("vm live-migrated and resumed", "vm", spec.ID, "vcpus", b.VCPUs, "mem_mib", b.MemMiB)
 	m.mu.Lock()

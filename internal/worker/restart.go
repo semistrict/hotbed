@@ -40,8 +40,9 @@ type restartHold struct {
 	commands int // commands being started
 	shells   int // interactive shells
 	captures int // workspaces being captured as a project's base
-	syncs    int // workspaces checking out a sync, which a restart leaves unknown
-	system   int // system upgrades under way
+	syncs        int // workspaces checking out a sync, which a restart leaves unknown
+	system       int // system upgrades under way
+	reapiActions int // REAPI v2 actions executing in worker-owned sandboxes
 }
 
 func (h restartHold) none() bool {
@@ -50,7 +51,7 @@ func (h restartHold) none() bool {
 
 func (h restartHold) attrs() []any {
 	return []any{"bases", h.bases, "freshens", h.freshens, "forks", h.forks, "commands", h.commands, "shells", h.shells,
-		"captures", h.captures, "syncs", h.syncs, "system", h.system}
+		"captures", h.captures, "syncs", h.syncs, "system", h.system, "reapiActions", h.reapiActions}
 }
 
 // restartHold is the work a restart would cut short now.
@@ -65,6 +66,7 @@ func (e *Engine) restartHold() restartHold {
 	}
 	h.shells = len(e.shells)
 	h.system = e.systemUpgradeRuns
+	h.reapiActions = e.reapiActiveCount()
 	outliving := map[string]bool{} // projects with a base build that outlives the worker
 	for _, b := range e.bases {
 		if b.State != building && !e.finalizingBases[b.Id] {
@@ -112,14 +114,16 @@ type activity struct {
 	shells   int
 	bases    int // bases being built or finalized
 	freshens int // background freshens
-	forks    int // workspaces being forked
-	captures int // workspaces being captured as a project's base
+	forks        int // workspaces being forked
+	captures     int // workspaces being captured as a project's base
+	reapiActions int // REAPI v2 distributed build actions executing
 }
 
 func (a activity) proto() *pb.NodeActivity {
 	return &pb.NodeActivity{
 		Commands: int32(a.commands + a.lasting), Shells: int32(a.shells), Bases: int32(a.bases),
 		Freshens: int32(a.freshens), Forks: int32(a.forks), Captures: int32(a.captures),
+		ReapiActions: int32(a.reapiActions),
 	}
 }
 
@@ -150,6 +154,7 @@ func (e *Engine) activityLocked() activity {
 			a.captures++
 		}
 	}
+	a.reapiActions = e.reapiActiveCount()
 	return a
 }
 

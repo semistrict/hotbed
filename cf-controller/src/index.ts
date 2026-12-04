@@ -5,6 +5,7 @@ import { CommandDO } from "./command-do.ts";
 import { ControllerDO, type ControllerEnv } from "./controller-do.ts";
 import { connectErrorResponse, ErrorCode, fromUnknownError, hotbedError } from "./errors.ts";
 import { handleGcRoute } from "./gc.ts";
+import { sweepReapiCache } from "./reapi-gc.ts";
 import { TenantRegistryDO } from "./tenant-registry-do.ts";
 import { WorkerDO } from "./worker-do.ts";
 import { clearWorkOSSessionCookie } from "./workos.ts";
@@ -260,9 +261,11 @@ export default {
 		);
 	},
 
-	// The controller's only cron trigger: the bucket collector's sweep (collector.ts).
+	// The controller's only cron trigger: the bucket collector's sweep (collector.ts)
+	// plus TTL cleanup of expired REAPI v2 CAS/Action Cache objects in R2.
 	async scheduled(_controller: ScheduledController, env: ControllerEnv): Promise<void> {
 		await sweepBucket(env);
+		await sweepReapiCache(env.GC_BUCKET);
 	},
 
 	// The only queue the controller consumes: the sweep's, a cell a message.

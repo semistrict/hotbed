@@ -626,6 +626,11 @@ service WorkspaceService {
   // syncs it to the shared bucket, and returns the resulting CladefsCell.
   // Called only by the controller on behalf of ClusterService.EnsureOSBaseImage.
   rpc ImportOSBaseImage(ImportOSBaseImageRequest) returns (ImportOSBaseImageResponse);
+  // RunREAPIAction executes one REAPI v2 build action on this worker (fetching
+  // inputs from L1/R2 CAS, running in a hermetic sandbox under hotbed.slice,
+  // uploading outputs to CAS, and returning the serialized ActionResult).
+  // Called only by the controller on behalf of REAPIService.DispatchREAPIAction.
+  rpc RunREAPIAction(RunREAPIActionRequest) returns (RunREAPIActionResponse);
 }
 
 message RelayCloudRequestRequest {
@@ -847,6 +852,8 @@ message Node {
   bool draining = 22;
   // Why the node was drained/cordoned, if set.
   string drain_reason = 23;
+  // Distributed build (REAPI v2 + R2 CAS/AC) status and counters on this worker.
+  REAPIWorkerStatus reapi = 24;
 }
 
 // Cumulative cladefsd object-store (R2) counters since daemon start.
@@ -1173,6 +1180,38 @@ message WorkerConfig {
   WorkerFreshenConfig freshen = 11;
   // Organization-level controller lifecycle settings (valid on organization defaults only).
   OrgControllerConfig controller = 12;
+  // Distributed build (REAPI v2 + R2 CAS/AC) settings.
+  WorkerREAPIConfig reapi = 13;
+}
+
+// Controller-managed distributed build (REAPI v2 + R2 CAS/AC) settings.
+// Only explicitly set fields override defaults and lower config layers.
+message WorkerREAPIConfig {
+  // Enable the local REAPI v2 frontend and guest vsock bridge on this worker.
+  // Default: true when R2 credentials are available.
+  optional bool enabled = 1;
+  // Accept remote REAPI action executions dispatched across the fleet on this
+  // worker (Linux only). Default: true on Linux when enabled, false on macOS.
+  optional bool execute_enabled = 2;
+  // Maximum concurrent REAPI build actions executed on this worker
+  // (0 = auto: host logical CPUs).
+  optional int32 max_concurrency = 3;
+  // Local NVMe CAS L1 cache quota in bytes (0 = default 20 GiB).
+  optional uint64 max_local_cache_bytes = 4;
+  // Override R2 bucket name (default: reuse CLADEFSD_BUCKET from cladefsd.env).
+  optional string r2_bucket = 5;
+  // Override R2 S3 endpoint URL (default: reuse AWS_ENDPOINT from cladefsd.env).
+  optional string r2_endpoint = 6;
+  // R2 key prefix for REAPI CAS and Action Cache objects (default: "_reapi/v2").
+  optional string r2_prefix = 7;
+  // Maximum retention age in days for REAPI objects in R2 before GC sweeps them
+  // (0 = default 14 days).
+  optional int32 cache_ttl_days = 8;
+  // Maximum per-action execution timeout in seconds (0 = default 900s / 15m).
+  optional int32 max_action_timeout_seconds = 9;
+  // Optional default OCI container image rootfs for actions that do not specify
+  // platform property container-image.
+  optional string default_container_image = 10;
 }
 
 message GetWorkerConfigRequest {
@@ -3594,6 +3633,8 @@ message HeartbeatRequest {
   // node's server, beside the commands, workspaces and bases the controller
   // knows of. Unset from a worker built before it.
   NodeActivity activity = 25;
+  // Distributed build (REAPI v2 + R2 CAS/AC) worker status and cumulative counters.
+  REAPIWorkerStatus reapi = 26;
 }
 
 // Work in flight on a node, by kind: anything above zero is work running
@@ -3612,6 +3653,8 @@ message NodeActivity {
   int32 forks = 5;
   // Workspaces being captured as a project's base.
   int32 captures = 6;
+  // Distributed build (REAPI v2) actions currently executing on this node.
+  int32 reapi_actions = 7;
 }
 
 message HeartbeatResponse {
@@ -8645,6 +8688,152 @@ message ImportOSBaseImageRequest {
 
 message ImportOSBaseImageResponse {
   CladefsCell cell = 1;
+}
+
+// ---- distributed builds (REAPI v2 + R2 CAS/AC) -----------------------------
+
+// Distributed build (REAPI v2 + R2 CAS/Action Cache) control, status, and GC.
+service REAPIService {
+  option (group) = {
+    name: "reapi"
+    help: "Distributed builds (REAPI v2 + R2 CAS/Action Cache) status and cache GC"
+  };
+
+  // Show distributed build (REAPI v2 + R2 CAS) fleet status, worker execution
+  // slots, and cache metrics.
+  rpc GetREAPIStatus(GetREAPIStatusRequest) returns (GetREAPIStatusResponse) {
+    option idempotency_level = IDEMPOTENT;
+    option (command) = {
+      name: "reapi status"
+      read_only: true
+      format: "REAPI v2 distributed builds: {{if .enabled}}enabled{{else}}disabled{{end}}\n  endpoint (in VM)  {{.guestEndpoint}}\n  r2 store          {{.r2Bucket}}/{{.r2Prefix}} (ttl {{.cacheTtlDays}}d)\n  fleet slots       {{.activeSlots}}/{{.totalSlots}} active ({{.queuedActions}} queued)\n  fleet actions     {{.totalDispatched}} dispatched, {{.totalFailed}} failed, {{.dedupHits}} deduplicated\n  action cache      {{.totalAcHits}} hits, {{.totalAcMisses}} misses\n  cas traffic       {{bytes .totalCasBytesDown}} down, {{bytes .totalCasBytesUp}} up\n{{if .workers}}\nWORKERS\n{{range .workers}}  {{pad 18 .hostname}}  {{pad 12 .platform}}  slots {{.activeSlots}}/{{.maxSlots}}  {{if not .online}}offline{{else if .draining}}draining{{else if not .executeEnabled}}cache-only{{else if not .accepting}}held ({{.holdReason}}){{else}}ready{{end}}{{if .metrics}}  exec={{.metrics.actionsExecuted}}  ac={{.metrics.acHits}}/{{.metrics.acMisses}}  l1={{bytes .metrics.localCacheBytes}}{{end}}\n{{end}}{{end}}"
+    };
+  }
+
+  // Sweep expired REAPI v2 CAS and Action Cache objects from the cluster R2 bucket.
+  rpc SweepREAPICache(SweepREAPICacheRequest) returns (SweepREAPICacheResponse) {
+    option (command) = {
+      name: "reapi gc"
+      format: "{{if .dryRun}}dry-run: {{end}}scanned {{.scannedObjects}} objects ({{bytes .scannedBytes}}) under {{.bucket}}/{{.prefix}} (ttl > {{.maxAgeDays}}d): {{if .dryRun}}would delete{{else}}deleted{{end}} {{.deletedObjects}} objects ({{bytes .deletedBytes}}){{if .truncated}} [truncated; run again to continue]{{end}}\n"
+    };
+  }
+
+  // Worker-to-controller RPC: dispatch a REAPI v2 action across the fleet to an
+  // eligible execution worker.
+  rpc DispatchREAPIAction(RunREAPIActionRequest) returns (RunREAPIActionResponse);
+}
+
+message REAPIMetrics {
+  uint64 actions_executed = 1;
+  uint64 actions_failed = 2;
+  uint64 ac_hits = 3;
+  uint64 ac_misses = 4;
+  uint64 cas_hits_local = 5;
+  uint64 cas_hits_r2 = 6;
+  uint64 cas_misses = 7;
+  uint64 cas_uploads = 8;
+  uint64 cas_bytes_down = 9;
+  uint64 cas_bytes_up = 10;
+  uint64 local_cache_bytes = 11;
+  uint64 local_cache_capacity_bytes = 12;
+}
+
+message REAPIWorkerStatus {
+  bool enabled = 1;
+  bool execute_enabled = 2;
+  int32 max_slots = 3;
+  int32 active_slots = 4;
+  string os_family = 5;
+  string isa = 6;
+  bool accepting = 7;
+  string hold_reason = 8;
+  REAPIMetrics metrics = 9;
+}
+
+message RunREAPIActionRequest {
+  string instance_name = 1;
+  string action_digest_hash = 2;
+  int64 action_digest_size = 3;
+  bool skip_cache_lookup = 4;
+  bool do_not_cache = 5;
+  // Target platform constraints extracted from the REAPI Action/Command.
+  string os_family = 6;
+  string isa = 7;
+  string container_image = 8;
+  int32 timeout_seconds = 9;
+  // Requesting worker node ID for locality-aware scheduling.
+  string requester_node_id = 10;
+}
+
+message RunREAPIActionResponse {
+  // Serialized build.bazel.remote.execution.v2.ActionResult protobuf bytes.
+  bytes action_result_proto = 1;
+  bool cached_result = 2;
+  int32 exit_code = 3;
+  string worker_node_id = 4;
+  string worker_hostname = 5;
+  int64 duration_ms = 6;
+  // Non-zero gRPC status code when execution failed at the infrastructure level.
+  int32 grpc_code = 7;
+  string grpc_message = 8;
+}
+
+message GetREAPIStatusRequest {}
+
+message REAPIWorkerNodeStatus {
+  string node_id = 1;
+  string hostname = 2;
+  bool online = 3;
+  bool draining = 4;
+  bool enabled = 5;
+  bool execute_enabled = 6;
+  bool accepting = 7;
+  string hold_reason = 8;
+  string platform = 9;
+  int32 active_slots = 10;
+  int32 max_slots = 11;
+  int32 controller_inflight = 12;
+  REAPIMetrics metrics = 13;
+}
+
+message GetREAPIStatusResponse {
+  bool enabled = 1;
+  string guest_endpoint = 2;
+  string r2_bucket = 3;
+  string r2_prefix = 4;
+  int32 cache_ttl_days = 5;
+  int32 total_slots = 6;
+  int32 active_slots = 7;
+  int32 queued_actions = 8;
+  uint64 total_dispatched = 9;
+  uint64 total_failed = 10;
+  uint64 dedup_hits = 11;
+  uint64 total_ac_hits = 12;
+  uint64 total_ac_misses = 13;
+  uint64 total_cas_bytes_down = 14;
+  uint64 total_cas_bytes_up = 15;
+  repeated REAPIWorkerNodeStatus workers = 16;
+}
+
+message SweepREAPICacheRequest {
+  // Report what would be deleted without modifying R2.
+  bool dry_run = 1 [(param) = {name: "dry-run"}];
+  // Delete objects older than this many days (0 = use cluster default, 14d).
+  int32 max_age_days = 2 [(param) = {name: "max-age-days"}];
+  // Maximum number of objects to scan in this pass (0 = default 5000).
+  int32 max_objects = 3 [(param) = {name: "max-objects"}];
+}
+
+message SweepREAPICacheResponse {
+  bool dry_run = 1;
+  string bucket = 2;
+  string prefix = 3;
+  int32 max_age_days = 4;
+  uint64 scanned_objects = 5;
+  uint64 scanned_bytes = 6;
+  uint64 deleted_objects = 7;
+  uint64 deleted_bytes = 8;
+  bool truncated = 9;
 }
 
 // ---- commands and tools -----------------------------------------------------

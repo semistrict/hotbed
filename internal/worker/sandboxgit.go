@@ -16,6 +16,7 @@ import (
 
 	"github.com/semistrict/hotbed/internal/gitauth"
 	"github.com/semistrict/hotbed/internal/gitops"
+	"github.com/semistrict/hotbed/internal/reapi"
 	"github.com/semistrict/hotbed/internal/unit"
 )
 
@@ -41,7 +42,17 @@ const syncApplyArg = "__sync-apply"
 // Main runs the worker stage args (os.Args[1:]) name and exits. It returns
 // only when they name none.
 func Main(args []string) {
-	if len(args) == 0 || args[0] != syncApplyArg {
+	if len(args) == 0 {
+		return
+	}
+	if args[0] == reapi.SandboxSubcommand {
+		if err := reapi.RunSandboxChild(); err != nil {
+			fmt.Fprintf(os.Stderr, "hotbed reapi-sandbox: %v\n", err)
+			os.Exit(126)
+		}
+		os.Exit(0)
+	}
+	if args[0] != syncApplyArg {
 		return
 	}
 	if len(args) != 2 {

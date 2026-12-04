@@ -418,6 +418,16 @@ disk. It still waits for its workspace and VM, and for a measurement keeping its
 measurement cannot be started so. It overcommits the node, so start one only when you know it is
 small or urgent, never to jump the queue as a habit.
 
+## Distributed builds (REAPI v2 + R2 CAS)
+
+Every VM workspace automatically exposes Hotbed's native REAPI v2 gRPC endpoint on loopback (`127.0.0.1:8980`, bridged over virtio-vsock to the host worker with zero credentials inside the VM). Actions fan out across all online, non-held Linux fleet nodes (including ephemeral Vultr cloud nodes) while sharing a two-tier local NVMe L1 + R2 L2 Content-Addressable Storage and Action Cache under `_reapi/v2/`.
+
+- Preconfigured workspace environment variables: `HOTBED_REAPI_ADDRESS=127.0.0.1:8980`, `HOTBED_REAPI_INSTANCE=<project>`, `SISO_REAPI_ADDRESS`, `SISO_REAPI_INSTANCE`, `SISO_REAPI_INSECURE=true`, `RBE_service`, `RBE_instance`, `RBE_service_no_security=true`, `RBE_use_application_default_credentials=false`, and `HOTBED_BAZELRC=/run/hotbed/reapi/bazelrc`.
+- **Chromium `siso`:** enable `use_remoteexec = true` (or `use_siso = true`) and run `siso ninja -C out/Release chrome` — `SISO_REAPI_*` is already set.
+- **Bazel:** `bazel --bazelrc="$HOTBED_BAZELRC" build --config=hotbed //...` (or `--remote_executor=grpc://$HOTBED_REAPI_ADDRESS --remote_instance_name="$HOTBED_REAPI_INSTANCE"`).
+- **Status & GC:** `hotbed reapi status` shows cluster slots, worker admission state, action counts, Action Cache hit rates, and CAS traffic; `hotbed reapi gc [--dry-run] [--max-age-days 14]` sweeps expired `_reapi/v2/` objects from R2 (also runs automatically on the controller's 6-hour cron).
+- **Config:** tune via `hotbed config set` under `reapi` (`enabled`, `executeEnabled`, `maxConcurrency`, `maxLocalCacheBytes`, `r2Bucket`, `r2Endpoint`, `r2Prefix`, `cacheTtlDays`, `maxActionTimeoutSeconds`, `defaultContainerImage`).
+
 ## poll
 
 `hotbed poll` (`--json`) returns the session's events, each with its kind's own fields:

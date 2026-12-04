@@ -346,15 +346,21 @@ func Run(ctx context.Context, dir string, cfg statedir.WorkerConfig, hc *http.Cl
 		return err
 	}
 	gitAuth := hotbedv1connect.NewGitAuthServiceClient(ctrlConn)
+	reapiHTTP := &http.Client{Transport: hc.Transport, Timeout: 20 * time.Minute}
+	reapiConn, err := api.Dial(effCfg.Controller, api.DefaultPort, reapiHTTP, ctrlInterceptors...)
+	if err != nil {
+		return err
+	}
+	reapiClient := hotbedv1connect.NewREAPIServiceClient(reapiConn)
 
 	ecfg := EngineConfig{
 		Dir: dir, NodeID: self.NodeID, Host: self.Hostname, User: effCfg.User,
 		Slice: effCfg.Slice, UnitProperties: effCfg.UnitProperties, Store: store,
-		BaseSpec: baseSpec, GitAuth: gitAuth,
+		BaseSpec: baseSpec, GitAuth: gitAuth, REAPIClient: reapiClient,
 		Inspector: inspector, Profiler: prof,
 		Units: hostUnits(), System: hostSystem(effCfg.Slice),
 		DaemonLogs: dlogs, ControllerNodeID: effCfg.ControllerNodeID, RequireController: true,
-		Artifacts: artifacts, Freshen: effCfg.Freshen,
+		Artifacts: artifacts, Freshen: effCfg.Freshen, REAPI: effCfg.REAPI,
 	}
 	if effCfg.Bench != nil {
 		ecfg.ScratchDisk = effCfg.Bench.Disk

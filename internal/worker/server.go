@@ -799,3 +799,10 @@ func (s *Service) ImportOSBaseImage(ctx context.Context, req *pb.ImportOSBaseIma
 	}
 	return &pb.ImportOSBaseImageResponse{Cell: cell}, nil
 }
+
+func (s *Service) RunREAPIAction(ctx context.Context, req *pb.RunREAPIActionRequest) (*pb.RunREAPIActionResponse, error) {
+	if !s.isController(ctx) {
+		return nil, api.Errorf(api.CodeNotAuthorized, "only the controller may execute REAPI actions on this worker")
+	}
+	return s.E.RunREAPIAction(ctx, req)
+}

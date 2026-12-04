@@ -157,6 +157,7 @@ export class FleetStore {
 			node.admission = hb.admission;
 			node.objectStore = hb.objectStore;
 			node.cladefsStore = hb.cladefsStore;
+			node.reapi = hb.reapi;
 		}
 		return { node, hb };
 	}

@@ -1,0 +1,532 @@
+package reapi
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	re "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
+	"github.com/klauspost/compress/zstd"
+	"google.golang.org/genproto/googleapis/bytestream"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
+)
+
+// memObjectStore is a thread-safe in-memory ObjectStore simulating R2.
+type memObjectStore struct {
+	mu      sync.Mutex
+	objects map[string][]byte
+	gets    atomic.Int64
+	puts    atomic.Int64
+	heads   atomic.Int64
+}
+
+func newMemObjectStore() *memObjectStore {
+	return &memObjectStore{objects: make(map[string][]byte)}
+}
+
+func (m *memObjectStore) Head(_ context.Context, key string) (int64, bool, error) {
+	m.heads.Add(1)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	b, ok := m.objects[key]
+	if !ok {
+		return 0, false, nil
+	}
+	return int64(len(b)), true, nil
+}
+
+func (m *memObjectStore) Get(_ context.Context, key string) (io.ReadCloser, int64, error) {
+	m.gets.Add(1)
+	m.mu.Lock()
+	b, ok := m.objects[key]
+	m.mu.Unlock()
+	if !ok {
+		return nil, 0, ErrNotFound
+	}
+	cp := append([]byte(nil), b...)
+	return io.NopCloser(bytes.NewReader(cp)), int64(len(cp)), nil
+}
+
+func (m *memObjectStore) Put(_ context.Context, key string, body io.ReadSeeker, _ int64) error {
+	m.puts.Add(1)
+	if _, err := body.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	b, err := io.ReadAll(body)
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	m.objects[key] = b
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *memObjectStore) Delete(_ context.Context, key string) error {
+	m.mu.Lock()
+	delete(m.objects, key)
+	m.mu.Unlock()
+	return nil
+}
+
+func TestR2ConfigFromCladefsEnv(t *testing.T) {
+	env := `
+CLADEFSD_BUCKET="s3://hotbed-cladefs"
+AWS_ENDPOINT=https://acct123.r2.cloudflarestorage.com
+AWS_ACCESS_KEY_ID=ak_test
+AWS_SECRET_ACCESS_KEY=sk_test
+`
+	cfg, err := R2ConfigFromCladefsEnv(env, "", "", "")
+	if err != nil {
+		t.Fatalf("R2ConfigFromCladefsEnv: %v", err)
+	}
+	if cfg.Bucket != "hotbed-cladefs" || cfg.Prefix != DefaultR2Prefix || cfg.Region != "auto" {
+		t.Fatalf("unexpected cfg: %+v", cfg)
+	}
+	cfg2, err := R2ConfigFromCladefsEnv(env, "s3://custom-bucket/sub", "https://custom.r2.dev/", "my-reapi")
+	if err != nil {
+		t.Fatalf("R2ConfigFromCladefsEnv override: %v", err)
+	}
+	if cfg2.Bucket != "custom-bucket" || cfg2.Prefix != "sub/my-reapi" || cfg2.Endpoint != "https://custom.r2.dev" {
+		t.Fatalf("unexpected override cfg: %+v", cfg2)
+	}
+}
+
+func TestR2ClientSigV4RoundTripAndRetry(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		store    = map[string][]byte{}
+		putTries atomic.Int32
+	)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		if !strings.HasPrefix(auth, "AWS4-HMAC-SHA256 Credential=ak/20261204/auto/s3/aws4_request, SignedHeaders=") {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		key := strings.TrimPrefix(r.URL.Path, "/hotbed-cladefs/")
+		switch r.Method {
+		case http.MethodPut:
+			if putTries.Add(1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			b, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			store[key] = b
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		case http.MethodHead:
+			mu.Lock()
+			b, ok := store[key]
+			mu.Unlock()
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Length", "5")
+			_ = b
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			mu.Lock()
+			b, ok := store[key]
+			mu.Unlock()
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_, _ = w.Write(b)
+		case http.MethodDelete:
+			mu.Lock()
+			delete(store, key)
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer ts.Close()
+
+	client, err := NewR2Client(R2Config{
+		Endpoint:        ts.URL,
+		Bucket:          "hotbed-cladefs",
+		AccessKeyID:     "ak",
+		SecretAccessKey: "sk",
+		Region:          "auto",
+		HTTPClient:      ts.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewR2Client: %v", err)
+	}
+	client.now = func() time.Time { return time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC) }
+
+	ctx := context.Background()
+	if err := client.Put(ctx, "_reapi/v2/test", bytes.NewReader([]byte("hello")), 5); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	if putTries.Load() != 2 {
+		t.Fatalf("expected 1 retry on 503, got %d attempts", putTries.Load())
+	}
+	sz, ok, err := client.Head(ctx, "_reapi/v2/test")
+	if err != nil || !ok || sz != 5 {
+		t.Fatalf("Head: sz=%d ok=%v err=%v", sz, ok, err)
+	}
+	rc, _, err := client.Get(ctx, "_reapi/v2/test")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	got, _ := io.ReadAll(rc)
+	_ = rc.Close()
+	if string(got) != "hello" {
+		t.Fatalf("Get body=%q want hello", string(got))
+	}
+	if err := client.Delete(ctx, "_reapi/v2/test"); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	_, _, err = client.Get(ctx, "_reapi/v2/test")
+	if err != ErrNotFound {
+		t.Fatalf("Get after delete: got %v want ErrNotFound", err)
+	}
+}
+
+func TestCASTwoTierSingleflightAndLinkInput(t *testing.T) {
+	remote := newMemObjectStore()
+	ctx := context.Background()
+
+	// Node A uploads blob to R2.
+	casA, err := NewCAS(CASConfig{Dir: t.TempDir(), Remote: remote})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte("#!/bin/sh\necho hi\n")
+	d, err := casA.PutBytes(ctx, nil, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Node B (fresh L1) pulls via concurrent LinkInput calls; remote.Get must be called once.
+	casB, err := NewCAS(CASConfig{Dir: t.TempDir(), Remote: remote})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dstDir := t.TempDir()
+	var wg sync.WaitGroup
+	for i := range 32 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			dst := filepath.Join(dstDir, "tool-"+stringInt(int64(idx)))
+			if err := casB.LinkInput(ctx, d, dst, true); err != nil {
+				t.Errorf("LinkInput %d: %v", idx, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if got := remote.gets.Load(); got != 1 {
+		t.Fatalf("expected singleflight R2 download (1 GET), got %d", got)
+	}
+	st, err := os.Stat(filepath.Join(dstDir, "tool-0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode().Perm()&0o111 == 0 {
+		t.Fatalf("expected executable mode, got %o", st.Mode().Perm())
+	}
+}
+
+func TestREAPIServerEndToEnd(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	remote := newMemObjectStore()
+	// Client-side worker (node A) serves gRPC REAPI frontend.
+	casA, err := NewCAS(CASConfig{Dir: t.TempDir(), Remote: remote})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Remote execution worker (node B) executes actions against the same shared R2 store!
+	casB, err := NewCAS(CASConfig{Dir: t.TempDir(), Remote: remote})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var admitOK atomic.Bool
+	admitOK.Store(true)
+	execB, err := NewExecutor(ExecutorConfig{
+		WorkDir:        t.TempDir(),
+		CAS:            casB,
+		NodeID:         "node-b",
+		Hostname:       "vultr-test",
+		MaxConcurrency: 4,
+		ExecuteEnabled: true,
+		DisableSandbox: true,
+		Admit: func() (bool, string) {
+			if !admitOK.Load() {
+				return false, "CPU pressure 80%"
+			}
+			return true, ""
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := NewServer(ServerConfig{
+		CAS:             casA,
+		Dispatcher:      execB,
+		RequesterNodeID: "node-a",
+		ExecEnabled:     true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() { _ = srv.Serve(ctx, ln) }()
+
+	conn, err := grpc.NewClient(ln.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	capsClient := re.NewCapabilitiesClient(conn)
+	casClient := re.NewContentAddressableStorageClient(conn)
+	bsClient := bytestream.NewByteStreamClient(conn)
+	acClient := re.NewActionCacheClient(conn)
+	execClient := re.NewExecutionClient(conn)
+
+	// 1. Capabilities check.
+	caps, err := capsClient.GetCapabilities(ctx, &re.GetCapabilitiesRequest{InstanceName: "browsish"})
+	if err != nil {
+		t.Fatalf("GetCapabilities: %v", err)
+	}
+	if !caps.GetExecutionCapabilities().GetExecEnabled() {
+		t.Fatalf("expected exec_enabled=true")
+	}
+
+	// 2. Upload input script via ZSTD-compressed ByteStream.Write (just like Chromium siso!).
+	script := []byte("#!/bin/sh\nset -e\ncat input.txt > out/result.txt\nmkdir -p out/sub\necho nested > out/sub/file.txt\necho hello-stdout\n")
+	scriptDigest := DigestBytes(script)
+	enc, _ := zstd.NewWriter(nil)
+	zstdScript := enc.EncodeAll(script, nil)
+	_ = enc.Close()
+
+	wStream, err := bsClient.Write(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := wStream.Send(&bytestream.WriteRequest{
+		ResourceName: "browsish/uploads/u1/compressed-blobs/zstd/" + scriptDigest.Hash + "/" + stringInt(scriptDigest.SizeBytes),
+		WriteOffset:  0,
+		FinishWrite:  true,
+		Data:         zstdScript,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wResp, err := wStream.CloseAndRecv()
+	if err != nil {
+		t.Fatalf("compressed ByteStream.Write: %v", err)
+	}
+	if wResp.GetCommittedSize() != -1 {
+		t.Fatalf("compressed write committed_size=%d want -1", wResp.GetCommittedSize())
+	}
+
+	// Read it back compressed over ByteStream.Read to verify round-trip.
+	rStream, err := bsClient.Read(ctx, &bytestream.ReadRequest{
+		ResourceName: "browsish/compressed-blobs/zstd/" + scriptDigest.Hash + "/" + stringInt(scriptDigest.SizeBytes),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotCompressed bytes.Buffer
+	for {
+		msg, err := rStream.Recv()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotCompressed.Write(msg.GetData())
+	}
+	dec, _ := zstd.NewReader(nil)
+	gotPlain, err := dec.DecodeAll(gotCompressed.Bytes(), nil)
+	dec.Close()
+	if err != nil || !bytes.Equal(gotPlain, script) {
+		t.Fatalf("ByteStream zstd roundtrip mismatch: err=%v got=%q", err, string(gotPlain))
+	}
+
+	// 3. BatchUpdateBlobs for input.txt, root Directory, Command, and Action.
+	inputTxt := []byte("chromium-reapi-works\n")
+	inputDigest := DigestBytes(inputTxt)
+	rootDir := &re.Directory{
+		Files: []*re.FileNode{
+			{Name: "build.sh", Digest: scriptDigest, IsExecutable: true},
+			{Name: "input.txt", Digest: inputDigest},
+		},
+	}
+	rootDirBytes, _ := proto.Marshal(rootDir)
+	rootDirDigest := DigestBytes(rootDirBytes)
+
+	cmdProto := &re.Command{
+		Arguments:   []string{"./build.sh"},
+		OutputPaths: []string{"out/result.txt", "out/sub"},
+		EnvironmentVariables: []*re.Command_EnvironmentVariable{
+			{Name: "PATH", Value: "/usr/local/bin:/usr/bin:/bin"},
+		},
+		Platform: &re.Platform{
+			Properties: []*re.Platform_Property{
+				{Name: "OSFamily", Value: HostOSFamily()},
+				{Name: "ISA", Value: HostISA()},
+			},
+		},
+	}
+	cmdBytes, _ := proto.Marshal(cmdProto)
+	cmdDigest := DigestBytes(cmdBytes)
+
+	actionProto := &re.Action{
+		CommandDigest:   cmdDigest,
+		InputRootDigest: rootDirDigest,
+		Timeout:         durationpb.New(30 * time.Second),
+	}
+	actionBytes, _ := proto.Marshal(actionProto)
+	actionDigest := DigestBytes(actionBytes)
+
+	// FindMissingBlobs should report the 4 new blobs missing, not scriptDigest.
+	missingResp, err := casClient.FindMissingBlobs(ctx, &re.FindMissingBlobsRequest{
+		InstanceName: "browsish",
+		BlobDigests:  []*re.Digest{scriptDigest, inputDigest, rootDirDigest, cmdDigest, actionDigest, EmptyDigest},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(missingResp.GetMissingBlobDigests()) != 4 {
+		t.Fatalf("expected 4 missing blobs, got %d", len(missingResp.GetMissingBlobDigests()))
+	}
+
+	_, err = casClient.BatchUpdateBlobs(ctx, &re.BatchUpdateBlobsRequest{
+		InstanceName: "browsish",
+		Requests: []*re.BatchUpdateBlobsRequest_Request{
+			{Digest: inputDigest, Data: inputTxt},
+			{Digest: rootDirDigest, Data: rootDirBytes},
+			{Digest: cmdDigest, Data: cmdBytes},
+			{Digest: actionDigest, Data: actionBytes},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Execute cold action on Node B via Node A's REAPI frontend!
+	execResp := runExecuteToDone(t, ctx, execClient, &re.ExecuteRequest{
+		InstanceName: "browsish",
+		ActionDigest: actionDigest,
+	})
+	if execResp.GetCachedResult() {
+		t.Fatalf("expected cold run cached_result=false")
+	}
+	if execResp.GetResult().GetExitCode() != 0 {
+		t.Fatalf("exit code=%d stderr=%q", execResp.GetResult().GetExitCode(), string(execResp.GetResult().GetStderrRaw()))
+	}
+	if strings.TrimSpace(string(execResp.GetResult().GetStdoutRaw())) != "hello-stdout" {
+		t.Fatalf("stdout=%q want hello-stdout", string(execResp.GetResult().GetStdoutRaw()))
+	}
+	if len(execResp.GetResult().GetOutputFiles()) != 1 || execResp.GetResult().GetOutputFiles()[0].GetPath() != "out/result.txt" {
+		t.Fatalf("unexpected output files: %+v", execResp.GetResult().GetOutputFiles())
+	}
+	if len(execResp.GetResult().GetOutputDirectories()) != 1 || execResp.GetResult().GetOutputDirectories()[0].GetPath() != "out/sub" {
+		t.Fatalf("unexpected output dirs: %+v", execResp.GetResult().GetOutputDirectories())
+	}
+	// Verify Node A can read the output file produced on Node B via shared R2!
+	outData, err := casA.GetBytes(ctx, execResp.GetResult().GetOutputFiles()[0].GetDigest())
+	if err != nil || string(outData) != "chromium-reapi-works\n" {
+		t.Fatalf("read output file from Node A: err=%v data=%q", err, string(outData))
+	}
+
+	// 5. Execute again -> MUST be an immediate Action Cache hit!
+	execResp2 := runExecuteToDone(t, ctx, execClient, &re.ExecuteRequest{
+		InstanceName: "browsish",
+		ActionDigest: actionDigest,
+	})
+	if !execResp2.GetCachedResult() {
+		t.Fatalf("expected second Execute to hit Action Cache")
+	}
+	// Also verify ActionCache.GetActionResult with inline_output_files.
+	acRes, err := acClient.GetActionResult(ctx, &re.GetActionResultRequest{
+		InstanceName:      "browsish",
+		ActionDigest:      actionDigest,
+		InlineOutputFiles: []string{"out/result.txt"},
+	})
+	if err != nil {
+		t.Fatalf("GetActionResult: %v", err)
+	}
+	if string(acRes.GetOutputFiles()[0].GetContents()) != "chromium-reapi-works\n" {
+		t.Fatalf("expected inlined output file contents, got %q", string(acRes.GetOutputFiles()[0].GetContents()))
+	}
+
+	// 6. Verify admission control rejection returns RESOURCE_EXHAUSTED on skip_cache_lookup.
+	admitOK.Store(false)
+	execRespHeld := runExecuteToDone(t, ctx, execClient, &re.ExecuteRequest{
+		InstanceName:    "browsish",
+		ActionDigest:    actionDigest,
+		SkipCacheLookup: true,
+	})
+	if execRespHeld.GetStatus().GetCode() != int32(codes.ResourceExhausted) {
+		t.Fatalf("expected ResourceExhausted under admission hold, got code=%d msg=%q",
+			execRespHeld.GetStatus().GetCode(), execRespHeld.GetStatus().GetMessage())
+	}
+}
+
+func runExecuteToDone(t *testing.T, ctx context.Context, client re.ExecutionClient, req *re.ExecuteRequest) *re.ExecuteResponse {
+	t.Helper()
+	stream, err := client.Execute(ctx, req)
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	var resp re.ExecuteResponse
+	for {
+		op, err := stream.Recv()
+		if err != nil {
+			t.Fatalf("Execute Recv (status=%v): %v", status.Code(err), err)
+		}
+		if op.GetDone() {
+			if err := op.GetResponse().UnmarshalTo(&resp); err != nil {
+				t.Fatalf("unmarshal ExecuteResponse: %v", err)
+			}
+			return &resp
+		}
+	}
+}
+
+func stringInt(n int64) string {
+	return string(bytes.TrimSpace([]byte(strings.TrimSpace(func() string {
+		var buf [32]byte
+		i := len(buf)
+		if n == 0 {
+			return "0"
+		}
+		for n > 0 {
+			i--
+			buf[i] = byte('0' + n%10)
+			n /= 10
+		}
+		return string(buf[i:])
+	}()))))
+}

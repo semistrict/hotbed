@@ -65,6 +65,7 @@ type Instance struct {
 	Boot BootTimes
 
 	gitAuth io.Closer
+	reapi   io.Closer
 }
 
 // BootTimes is how long each step of a VM's boot took, from Start's call to
@@ -260,6 +261,9 @@ func (m *Manager) UpdateConfig(cfg Config) {
 	if cfg.GitAuthHostSock == "" {
 		cfg.GitAuthHostSock = m.cfg.GitAuthHostSock
 	}
+	if cfg.REAPIHostSock == "" {
+		cfg.REAPIHostSock = m.cfg.REAPIHostSock
+	}
 	cfg.DisableNetwork = m.cfg.DisableNetwork
 	if cfg.BootTimeout <= 0 {
 		cfg.BootTimeout = m.cfg.BootTimeout
@@ -392,6 +396,16 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 			return stopOnErr(fmt.Errorf("start git-auth bridge: %w", err))
 		}
 	}
+	var reapiBridge *gitAuthBridge
+	if cfg.REAPIHostSock != "" {
+		reapiBridge, err = startREAPIBridge(b.VsockUDS, cfg.REAPIHostSock, cfg.VMUser)
+		if err != nil {
+			if gaBridge != nil {
+				_ = gaBridge.Close()
+			}
+			return stopOnErr(fmt.Errorf("start reapi bridge: %w", err))
+		}
+	}
 
 	client := guestd.NewClient(m.dialerFn(b.VsockUDS))
 	checks, err := m.waitHealthy(ctx, mach.Unit, mach.ConsoleLog, client)
@@ -400,6 +414,9 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 		if gaBridge != nil {
 			_ = gaBridge.Close()
 		}
+		if reapiBridge != nil {
+			_ = reapiBridge.Close()
+		}
 		return stopOnErr(err)
 	}
 	if pin != nil {
@@ -407,6 +424,9 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 		if err := pin(ctx, mach.Unit, b.VCPUs); err != nil {
 			if gaBridge != nil {
 				_ = gaBridge.Close()
+			}
+			if reapiBridge != nil {
+				_ = reapiBridge.Close()
 			}
 			return stopOnErr(fmt.Errorf("pin its vCPUs to measurement CPUs %s: %w", spec.BenchCPUs, err))
 		}
@@ -431,6 +451,7 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 		BenchCPUs:         spec.BenchCPUs,
 		Boot:              boot,
 		gitAuth:           gaBridge,
+		reapi:             reapiBridge,
 	}
 	slog.Info("vm booted", "vm", spec.ID, "vcpus", b.VCPUs, "mem_mib", b.MemMiB, "total", boot.Total(),
 		"prepare", boot.Prepare, "launch", boot.Launch, "guest", boot.Guest, "health_checks", boot.HealthChecks)
@@ -650,6 +671,14 @@ func (m *Manager) Reconnect(ctx context.Context) (int, error) {
 				slog.Warn("vm reconnect: git-auth bridge failed", "vm", meta.ID, "err", berr)
 			}
 		}
+		var reapiBridge *gitAuthBridge
+		if m.cfg.REAPIHostSock != "" {
+			if b, berr := startREAPIBridge(meta.VsockUDS, m.cfg.REAPIHostSock, m.cfg.VMUser); berr == nil {
+				reapiBridge = b
+			} else {
+				slog.Warn("vm reconnect: reapi bridge failed", "vm", meta.ID, "err", berr)
+			}
+		}
 
 		client := guestd.NewClient(m.dialerFn(meta.VsockUDS))
 		hctx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -677,6 +706,7 @@ func (m *Manager) Reconnect(ctx context.Context) (int, error) {
 			CPUTemplate:       meta.CPUTemplate,
 			BenchCPUs:         meta.BenchCPUs,
 			gitAuth:           gaBridge,
+			reapi:             reapiBridge,
 		}
 		m.mu.Lock()
 		m.instances[meta.ID] = inst
@@ -862,6 +892,9 @@ func (m *Manager) Stop(ctx context.Context, id string, syncFS bool) (retErr erro
 	if inst.gitAuth != nil {
 		_ = inst.gitAuth.Close()
 	}
+	if inst.reapi != nil {
+		_ = inst.reapi.Close()
+	}
 	m.vmm.Free(stopCtx, inst.machine(), inst.booted())
 	m.releaseCID(inst.ID, inst.GuestCID)
 	_ = os.RemoveAll(inst.Dir)
@@ -1028,6 +1061,14 @@ func (m *Manager) ReconcileOrphans(ctx context.Context, ownedIDs map[string]bool
 func (m *Manager) SetGitAuthHostSock(sock string) {
 	m.mu.Lock()
 	m.cfg.GitAuthHostSock = sock
+	m.mu.Unlock()
+}
+
+// SetREAPIHostSock sets the host Unix socket path for REAPI v2 gRPC vsock
+// bridging (port 5004) for subsequently launched VMs.
+func (m *Manager) SetREAPIHostSock(sock string) {
+	m.mu.Lock()
+	m.cfg.REAPIHostSock = sock
 	m.mu.Unlock()
 }
 

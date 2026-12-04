@@ -578,6 +578,7 @@ export function createClusterService(
 	ctrl: ControllerContext,
 	schedules: ScheduleRunner,
 	workspaces: WorkspaceHelpers,
+	onReapiCapacity?: () => void,
 ): ServiceImpl<typeof ClusterService> {
 	function checkClusterId(callerHost: string, clusterId: string): void {
 		if (clusterId !== ctrl.clusterId) {
@@ -769,6 +770,7 @@ export function createClusterService(
 			}
 			ctrl.nodeChanges.wake(caller.hostname);
 			ctrl.capacityChanges.wake("*");
+			onReapiCapacity?.();
 			const { projects, release } = hostingFor(ctrl, caller.nodeId, caller.hostname);
 			if (ctrl.builds.needsImmediateRefresh(nowMs)) {
 				try {

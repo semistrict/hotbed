@@ -209,7 +209,7 @@ func (d *Machined) Boot(ctx context.Context, m Machine, spec LaunchSpec, cfg Con
 			CommandLine: strings.Join(machinedBootArgsForOS(cfg, spec, goos, vcpus), " "),
 		},
 		Root:                &machinedv1.Cell{Tenant: tenant, Cell: cell},
-		VsockListenPorts:    []uint32{guestd.GitAuthPort},
+		VsockListenPorts:    []uint32{guestd.GitAuthPort, guestd.REAPIPort},
 		Labels:              map[string]string{"hotbed-vm": m.ID},
 		RootDaxWindowBytes:  daxWindow,
 		Balloon:             true,
@@ -656,7 +656,7 @@ func (d *Machined) RestoreMigrated(ctx context.Context, m Machine, spec RestoreS
 		SnapshotPath:        statePath,
 		MemoryBackendSocket: memSock,
 		Root:                &machinedv1.Cell{Tenant: tenant, Cell: cell},
-		VsockListenPorts:    []uint32{guestd.GitAuthPort},
+		VsockListenPorts:    []uint32{guestd.GitAuthPort, guestd.REAPIPort},
 		Labels:              map[string]string{"hotbed-vm": m.ID},
 		Resume:              true,
 	}

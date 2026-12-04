@@ -1,0 +1,808 @@
+package reapi
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	re "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
+	"golang.org/x/sync/singleflight"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	"github.com/semistrict/hotbed/internal/baseimage"
+	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
+)
+
+const maxInlineStdBytes = 64 * 1024
+
+// PlatformSpec captures normalized REAPI execution platform properties.
+type PlatformSpec struct {
+	OSFamily              string
+	ISA                   string
+	ContainerImage        string
+	InputRootAbsolutePath string
+}
+
+// HostOSFamily returns the normalized REAPI OSFamily for this host.
+func HostOSFamily() string {
+	return runtime.GOOS
+}
+
+// HostISA returns the normalized REAPI ISA ("x86_64" or "aarch64") for this host.
+func HostISA() string {
+	return NormalizeISA(runtime.GOARCH)
+}
+
+// NormalizeISA maps common architecture names to canonical ISA strings.
+func NormalizeISA(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "amd64", "x86_64", "x86-64", "x64":
+		return "x86_64"
+	case "arm64", "aarch64":
+		return "aarch64"
+	default:
+		return strings.ToLower(strings.TrimSpace(raw))
+	}
+}
+
+func extractPlatform(action *re.Action, cmd *re.Command) PlatformSpec {
+	var props []*re.Platform_Property
+	if cmd != nil && cmd.GetPlatform() != nil {
+		props = append(props, cmd.GetPlatform().GetProperties()...)
+	}
+	if action != nil && action.GetPlatform() != nil {
+		props = append(props, action.GetPlatform().GetProperties()...)
+	}
+	var spec PlatformSpec
+	for _, p := range props {
+		name := strings.TrimSpace(p.GetName())
+		val := strings.TrimSpace(p.GetValue())
+		switch strings.ToLower(name) {
+		case "osfamily", "os":
+			spec.OSFamily = strings.ToLower(val)
+		case "isa", "arch", "cpu-arch", "cpu_arch":
+			spec.ISA = NormalizeISA(val)
+		case "container-image":
+			spec.ContainerImage = strings.TrimPrefix(val, "docker://")
+		case "inputrootabsolutepath":
+			spec.InputRootAbsolutePath = val
+		}
+	}
+	return spec
+}
+
+// AdmitFunc reports whether the worker node may currently accept a new REAPI
+// action (integrating Hotbed CPU/memory PSI holds, cladefs DAX floor, disk
+// headroom, drain state, and --bench isolation).
+type AdmitFunc func() (ok bool, holdReason string)
+
+// ExecutorConfig configures a worker-side REAPI v2 action executor.
+type ExecutorConfig struct {
+	WorkDir               string // scratch dir for ephemeral action roots & cached OCI images
+	CAS                   *CAS
+	NodeID                string
+	Hostname              string
+	Slice                 string // systemd slice name (e.g. "hotbed.slice")
+	UID                   int    // non-root UID actions run as on Linux root workers
+	GID                   int    // non-root GID actions run as on Linux root workers
+	MaxConcurrency        int
+	MaxActionTimeout      time.Duration
+	DefaultContainerImage string
+	ExecuteEnabled        bool
+	Admit                 AdmitFunc
+	// DisableSandbox forces direct non-namespace execution (used in tests).
+	DisableSandbox bool
+}
+
+// Executor executes REAPI v2 Actions on a Hotbed worker node while respecting
+// Hotbed admission control, hotbed.slice cgroup bounds, and concurrency limits.
+type Executor struct {
+	cfg      ExecutorConfig
+	workRoot string
+	imgRoot  string
+	sem      chan struct{}
+	active   atomic.Int32
+	imgGroup singleflight.Group
+
+	mu sync.RWMutex
+}
+
+// NewExecutor creates an Executor rooted at cfg.WorkDir.
+func NewExecutor(cfg ExecutorConfig) (*Executor, error) {
+	if cfg.CAS == nil {
+		return nil, errors.New("reapi executor: CAS is required")
+	}
+	if cfg.WorkDir == "" {
+		return nil, errors.New("reapi executor: WorkDir is required")
+	}
+	workRoot := filepath.Join(cfg.WorkDir, "work")
+	imgRoot := filepath.Join(cfg.WorkDir, "images")
+	for _, d := range []string{workRoot, imgRoot} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			return nil, fmt.Errorf("reapi executor: mkdir %s: %w", d, err)
+		}
+	}
+	if cfg.MaxConcurrency <= 0 {
+		cfg.MaxConcurrency = max(1, runtime.NumCPU())
+	}
+	if cfg.MaxActionTimeout <= 0 {
+		cfg.MaxActionTimeout = DefaultMaxActionTimeout
+	}
+	return &Executor{
+		cfg:      cfg,
+		workRoot: workRoot,
+		imgRoot:  imgRoot,
+		sem:      make(chan struct{}, cfg.MaxConcurrency),
+	}, nil
+}
+
+// ActiveCount returns the number of REAPI actions currently executing.
+func (e *Executor) ActiveCount() int32 {
+	return e.active.Load()
+}
+
+// Status returns the worker's live REAPI status for heartbeats.
+func (e *Executor) Status() *pb.REAPIWorkerStatus {
+	admitOK := true
+	admitReason := ""
+	if e.cfg.Admit != nil {
+		admitOK, admitReason = e.cfg.Admit()
+	}
+	return e.StatusWithAdmit(admitOK, admitReason)
+}
+
+// StatusWithAdmit returns the worker's live REAPI status using a precomputed
+// admission decision (avoiding callback lock re-entry when called under a
+// caller's own mutex, such as Engine.Heartbeat).
+func (e *Executor) StatusWithAdmit(admitOK bool, admitReason string) *pb.REAPIWorkerStatus {
+	accepting := e.cfg.ExecuteEnabled
+	holdReason := ""
+	if !e.cfg.ExecuteEnabled {
+		holdReason = "execution disabled"
+	} else if !admitOK {
+		accepting = false
+		holdReason = admitReason
+	}
+	active := e.active.Load()
+	if accepting && int(active) >= cap(e.sem) {
+		accepting = false
+		holdReason = fmt.Sprintf("all %d REAPI slots busy", cap(e.sem))
+	}
+	return &pb.REAPIWorkerStatus{
+		Enabled:        true,
+		ExecuteEnabled: e.cfg.ExecuteEnabled,
+		MaxSlots:       int32(cap(e.sem)),
+		ActiveSlots:    active,
+		OsFamily:       HostOSFamily(),
+		Isa:            HostISA(),
+		Accepting:      accepting,
+		HoldReason:     holdReason,
+		Metrics:        e.cfg.CAS.MetricsSnapshot(),
+	}
+}
+
+// Dispatch implements Dispatcher for standalone/local-only execution mode.
+func (e *Executor) Dispatch(ctx context.Context, req *pb.RunREAPIActionRequest) (*pb.RunREAPIActionResponse, error) {
+	return e.RunAction(ctx, req)
+}
+
+// RunAction executes a single REAPI v2 Action described by req.
+func (e *Executor) RunAction(ctx context.Context, req *pb.RunREAPIActionRequest) (*pb.RunREAPIActionResponse, error) {
+	if !e.cfg.ExecuteEnabled {
+		return &pb.RunREAPIActionResponse{
+			WorkerNodeId:   e.cfg.NodeID,
+			WorkerHostname: e.cfg.Hostname,
+			GrpcCode:       int32(codes.FailedPrecondition),
+			GrpcMessage:    "REAPI remote execution is disabled on this worker",
+		}, nil
+	}
+	if e.cfg.Admit != nil {
+		if ok, reason := e.cfg.Admit(); !ok {
+			return &pb.RunREAPIActionResponse{
+				WorkerNodeId:   e.cfg.NodeID,
+				WorkerHostname: e.cfg.Hostname,
+				GrpcCode:       int32(codes.ResourceExhausted),
+				GrpcMessage:    "node admission hold: " + reason,
+			}, nil
+		}
+	}
+
+	actionDigest := &re.Digest{
+		Hash:      req.GetActionDigestHash(),
+		SizeBytes: req.GetActionDigestSize(),
+	}
+	if err := ValidateDigest(actionDigest); err != nil {
+		return &pb.RunREAPIActionResponse{
+			WorkerNodeId:   e.cfg.NodeID,
+			WorkerHostname: e.cfg.Hostname,
+			GrpcCode:       int32(codes.InvalidArgument),
+			GrpcMessage:    fmt.Sprintf("invalid action digest: %v", err),
+		}, nil
+	}
+
+	// Acquire a worker execution slot (respecting context cancellation).
+	select {
+	case e.sem <- struct{}{}:
+	case <-ctx.Done():
+		return &pb.RunREAPIActionResponse{
+			WorkerNodeId:   e.cfg.NodeID,
+			WorkerHostname: e.cfg.Hostname,
+			GrpcCode:       int32(codes.Canceled),
+			GrpcMessage:    ctx.Err().Error(),
+		}, nil
+	}
+	e.active.Add(1)
+	defer func() {
+		e.active.Add(-1)
+		<-e.sem
+	}()
+
+	started := time.Now()
+	meta := &re.ExecutedActionMetadata{
+		Worker:               e.workerLabel(),
+		QueuedTimestamp:      timestamppb.New(started),
+		WorkerStartTimestamp: timestamppb.New(started),
+	}
+
+	// Load Action and Command from CAS (L1 -> R2).
+	actionBytes, err := e.cfg.CAS.GetBytes(ctx, actionDigest)
+	if err != nil {
+		e.cfg.CAS.RecordActionOutcome(true)
+		return e.infraError(codes.FailedPrecondition, fmt.Sprintf("fetch Action %s/%d: %v", actionDigest.Hash, actionDigest.SizeBytes, err), started), nil
+	}
+	var action re.Action
+	if err := proto.Unmarshal(actionBytes, &action); err != nil {
+		e.cfg.CAS.RecordActionOutcome(true)
+		return e.infraError(codes.InvalidArgument, fmt.Sprintf("unmarshal Action: %v", err), started), nil
+	}
+
+	cmdBytes, err := e.cfg.CAS.GetBytes(ctx, action.GetCommandDigest())
+	if err != nil {
+		e.cfg.CAS.RecordActionOutcome(true)
+		return e.infraError(codes.FailedPrecondition, fmt.Sprintf("fetch Command: %v", err), started), nil
+	}
+	var cmd re.Command
+	if err := proto.Unmarshal(cmdBytes, &cmd); err != nil {
+		e.cfg.CAS.RecordActionOutcome(true)
+		return e.infraError(codes.InvalidArgument, fmt.Sprintf("unmarshal Command: %v", err), started), nil
+	}
+	if len(cmd.GetArguments()) == 0 {
+		e.cfg.CAS.RecordActionOutcome(true)
+		return e.infraError(codes.InvalidArgument, "Command has empty arguments", started), nil
+	}
+
+	plat := extractPlatform(&action, &cmd)
+	if plat.OSFamily != "" && plat.OSFamily != HostOSFamily() {
+		e.cfg.CAS.RecordActionOutcome(true)
+		return e.infraError(codes.FailedPrecondition, fmt.Sprintf("action requires OSFamily=%q, worker is %q", plat.OSFamily, HostOSFamily()), started), nil
+	}
+	if plat.ISA != "" && plat.ISA != HostISA() {
+		e.cfg.CAS.RecordActionOutcome(true)
+		return e.infraError(codes.FailedPrecondition, fmt.Sprintf("action requires ISA=%q, worker is %q", plat.ISA, HostISA()), started), nil
+	}
+
+	// Optional OCI container rootfs pull (cached per image ref).
+	imageRef := plat.ContainerImage
+	if imageRef == "" {
+		imageRef = e.cfg.DefaultContainerImage
+	}
+	var containerRootfs string
+	if imageRef != "" {
+		containerRootfs, err = e.ensureContainerRootfs(ctx, imageRef)
+		if err != nil {
+			e.cfg.CAS.RecordActionOutcome(true)
+			return e.infraError(codes.FailedPrecondition, fmt.Sprintf("prepare container image %q: %v", imageRef, err), started), nil
+		}
+	}
+
+	// Prepare ephemeral execution directory.
+	execID := newExecID()
+	execDir := filepath.Join(e.workRoot, execID)
+	inputRoot := filepath.Join(execDir, "root")
+	if err := os.MkdirAll(inputRoot, 0o755); err != nil {
+		e.cfg.CAS.RecordActionOutcome(true)
+		return e.infraError(codes.Internal, fmt.Sprintf("create exec dir: %v", err), started), nil
+	}
+	defer os.RemoveAll(execDir)
+
+	// Materialize input Merkle tree.
+	meta.InputFetchStartTimestamp = timestamppb.Now()
+	if action.GetInputRootDigest() != nil && !IsEmptyDigest(action.GetInputRootDigest()) {
+		if err := e.materializeDirectory(ctx, action.GetInputRootDigest(), inputRoot); err != nil {
+			e.cfg.CAS.RecordActionOutcome(true)
+			code := codes.Internal
+			if errors.Is(err, ErrNotFound) {
+				code = codes.FailedPrecondition
+			}
+			return e.infraError(code, fmt.Sprintf("materialize input root: %v", err), started), nil
+		}
+	}
+
+	workRel, err := cleanRelPath(cmd.GetWorkingDirectory())
+	if err != nil {
+		e.cfg.CAS.RecordActionOutcome(true)
+		return e.infraError(codes.InvalidArgument, fmt.Sprintf("invalid working_directory %q: %v", cmd.GetWorkingDirectory(), err), started), nil
+	}
+	hostWorkDir := inputRoot
+	if workRel != "" {
+		hostWorkDir = filepath.Join(inputRoot, filepath.FromSlash(workRel))
+		if err := os.MkdirAll(hostWorkDir, 0o755); err != nil {
+			e.cfg.CAS.RecordActionOutcome(true)
+			return e.infraError(codes.Internal, fmt.Sprintf("mkdir working_directory: %v", err), started), nil
+		}
+	}
+
+	// Pre-create parent directories of every declared output per REAPI v2 spec.
+	declaredOutputs := collectDeclaredOutputPaths(&cmd)
+	for _, outRel := range declaredOutputs {
+		cleanOut, err := cleanRelPath(outRel)
+		if err != nil {
+			e.cfg.CAS.RecordActionOutcome(true)
+			return e.infraError(codes.InvalidArgument, fmt.Sprintf("invalid output path %q: %v", outRel, err), started), nil
+		}
+		full := filepath.Join(hostWorkDir, filepath.FromSlash(cleanOut))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			e.cfg.CAS.RecordActionOutcome(true)
+			return e.infraError(codes.Internal, fmt.Sprintf("mkdir output parent for %q: %v", outRel, err), started), nil
+		}
+	}
+	if os.Geteuid() == 0 && e.cfg.UID > 0 {
+		// Ensure the non-root build user can write outputs into working dirs.
+		chownWritableDirs(inputRoot, e.cfg.UID, e.cfg.GID)
+	}
+	meta.InputFetchCompletedTimestamp = timestamppb.Now()
+
+	// Determine effective timeout.
+	timeout := e.cfg.MaxActionTimeout
+	if action.GetTimeout() != nil {
+		if d := action.GetTimeout().AsDuration(); d > 0 && d < timeout {
+			timeout = d
+		}
+	}
+	if req.GetTimeoutSeconds() > 0 {
+		if d := time.Duration(req.GetTimeoutSeconds()) * time.Second; d < timeout {
+			timeout = d
+		}
+	}
+
+	env := make([]string, 0, len(cmd.GetEnvironmentVariables()))
+	for _, kv := range cmd.GetEnvironmentVariables() {
+		env = append(env, kv.GetName()+"="+kv.GetValue())
+	}
+
+	execCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	meta.ExecutionStartTimestamp = timestamppb.Now()
+	runRes, runErr := runActionProcess(execCtx, sandboxRunSpec{
+		ExecID:                execID,
+		ExecDir:               execDir,
+		InputRoot:             inputRoot,
+		WorkRel:               workRel,
+		InputRootAbsolutePath: plat.InputRootAbsolutePath,
+		ContainerRootfs:       containerRootfs,
+		Argv:                  cmd.GetArguments(),
+		Env:                   env,
+		UID:                   e.cfg.UID,
+		GID:                   e.cfg.GID,
+		Slice:                 e.cfg.Slice,
+		DisableSandbox:        e.cfg.DisableSandbox,
+	})
+	meta.ExecutionCompletedTimestamp = timestamppb.Now()
+
+	if runErr != nil {
+		e.cfg.CAS.RecordActionOutcome(true)
+		if errors.Is(execCtx.Err(), context.DeadlineExceeded) {
+			return e.infraError(codes.DeadlineExceeded, fmt.Sprintf("action timed out after %s", timeout), started), nil
+		}
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return e.infraError(codes.Canceled, "action canceled", started), nil
+		}
+		return e.infraError(codes.Internal, fmt.Sprintf("execute command: %v", runErr), started), nil
+	}
+
+	// Upload stdout, stderr, and declared outputs to CAS.
+	meta.OutputUploadStartTimestamp = timestamppb.Now()
+	ar := &re.ActionResult{
+		ExitCode:          int32(runRes.ExitCode),
+		ExecutionMetadata: meta,
+	}
+
+	if len(runRes.Stdout) > 0 {
+		d, err := e.cfg.CAS.PutBytes(ctx, nil, runRes.Stdout)
+		if err != nil {
+			e.cfg.CAS.RecordActionOutcome(true)
+			return e.infraError(codes.Internal, fmt.Sprintf("upload stdout: %v", err), started), nil
+		}
+		ar.StdoutDigest = d
+		if len(runRes.Stdout) <= maxInlineStdBytes {
+			ar.StdoutRaw = runRes.Stdout
+		}
+	}
+	if len(runRes.Stderr) > 0 {
+		d, err := e.cfg.CAS.PutBytes(ctx, nil, runRes.Stderr)
+		if err != nil {
+			e.cfg.CAS.RecordActionOutcome(true)
+			return e.infraError(codes.Internal, fmt.Sprintf("upload stderr: %v", err), started), nil
+		}
+		ar.StderrDigest = d
+		if len(runRes.Stderr) <= maxInlineStdBytes {
+			ar.StderrRaw = runRes.Stderr
+		}
+	}
+
+	if err := e.uploadOutputs(ctx, inputRoot, hostWorkDir, declaredOutputs, ar); err != nil {
+		e.cfg.CAS.RecordActionOutcome(true)
+		return e.infraError(codes.Internal, fmt.Sprintf("upload outputs: %v", err), started), nil
+	}
+	meta.OutputUploadCompletedTimestamp = timestamppb.Now()
+	meta.WorkerCompletedTimestamp = timestamppb.Now()
+
+	if ar.ExitCode == 0 && !action.GetDoNotCache() && !req.GetDoNotCache() {
+		_ = e.cfg.CAS.PutActionResult(ctx, req.GetInstanceName(), actionDigest, ar)
+	}
+	e.cfg.CAS.RecordActionOutcome(ar.ExitCode != 0)
+
+	rawAR, err := proto.Marshal(ar)
+	if err != nil {
+		return e.infraError(codes.Internal, fmt.Sprintf("marshal ActionResult: %v", err), started), nil
+	}
+	return &pb.RunREAPIActionResponse{
+		ActionResultProto: rawAR,
+		ExitCode:          ar.ExitCode,
+		WorkerNodeId:      e.cfg.NodeID,
+		WorkerHostname:    e.cfg.Hostname,
+		DurationMs:        time.Since(started).Milliseconds(),
+	}, nil
+}
+
+func (e *Executor) workerLabel() string {
+	if e.cfg.Hostname != "" {
+		return e.cfg.Hostname
+	}
+	return e.cfg.NodeID
+}
+
+func (e *Executor) infraError(code codes.Code, msg string, started time.Time) *pb.RunREAPIActionResponse {
+	return &pb.RunREAPIActionResponse{
+		WorkerNodeId:   e.cfg.NodeID,
+		WorkerHostname: e.cfg.Hostname,
+		DurationMs:     time.Since(started).Milliseconds(),
+		GrpcCode:       int32(code),
+		GrpcMessage:    msg,
+	}
+}
+
+func (e *Executor) ensureContainerRootfs(ctx context.Context, imageRef string) (string, error) {
+	arch := runtime.GOARCH
+	sum := sha256.Sum256([]byte(imageRef + "\x00" + arch))
+	key := hex.EncodeToString(sum[:16])
+	imgDir := filepath.Join(e.imgRoot, key)
+	rootfsDir := filepath.Join(imgDir, "rootfs")
+	readyFile := filepath.Join(imgDir, ".ready")
+	if _, err := os.Stat(readyFile); err == nil {
+		return rootfsDir, nil
+	}
+	v, err, _ := e.imgGroup.Do(key, func() (any, error) {
+		if _, err := os.Stat(readyFile); err == nil {
+			return rootfsDir, nil
+		}
+		tmpDir := imgDir + ".tmp-" + newExecID()
+		tmpRoot := filepath.Join(tmpDir, "rootfs")
+		if err := os.MkdirAll(tmpRoot, 0o755); err != nil {
+			return "", err
+		}
+		if err := baseimage.PullOCI(ctx, imageRef, arch, tmpRoot); err != nil {
+			_ = os.RemoveAll(tmpDir)
+			return "", err
+		}
+		if err := os.WriteFile(filepath.Join(tmpDir, ".ready"), []byte(imageRef+"\n"), 0o644); err != nil {
+			_ = os.RemoveAll(tmpDir)
+			return "", err
+		}
+		if err := os.Rename(tmpDir, imgDir); err != nil {
+			_ = os.RemoveAll(tmpDir)
+			if _, serr := os.Stat(readyFile); serr == nil {
+				return rootfsDir, nil
+			}
+			return "", err
+		}
+		return rootfsDir, nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return v.(string), nil
+}
+
+func (e *Executor) materializeDirectory(ctx context.Context, digest *re.Digest, dstDir string) error {
+	raw, err := e.cfg.CAS.GetBytes(ctx, digest)
+	if err != nil {
+		return err
+	}
+	var dir re.Directory
+	if err := proto.Unmarshal(raw, &dir); err != nil {
+		return fmt.Errorf("unmarshal directory %s: %w", digest.Hash, err)
+	}
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		return err
+	}
+	for _, f := range dir.Files {
+		name := f.GetName()
+		if err := validateEntryName(name); err != nil {
+			return err
+		}
+		if err := e.cfg.CAS.LinkInput(ctx, f.GetDigest(), filepath.Join(dstDir, name), f.GetIsExecutable()); err != nil {
+			return fmt.Errorf("materialize file %s: %w", name, err)
+		}
+	}
+	for _, s := range dir.Symlinks {
+		name := s.GetName()
+		if err := validateEntryName(name); err != nil {
+			return err
+		}
+		if err := os.Symlink(s.GetTarget(), filepath.Join(dstDir, name)); err != nil {
+			return fmt.Errorf("materialize symlink %s: %w", name, err)
+		}
+	}
+	for _, sub := range dir.Directories {
+		name := sub.GetName()
+		if err := validateEntryName(name); err != nil {
+			return err
+		}
+		if err := e.materializeDirectory(ctx, sub.GetDigest(), filepath.Join(dstDir, name)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (e *Executor) uploadOutputs(ctx context.Context, inputRoot, hostWorkDir string, outputPaths []string, ar *re.ActionResult) error {
+	for _, relPath := range outputPaths {
+		cleanOut, err := cleanRelPath(relPath)
+		if err != nil {
+			return err
+		}
+		full := filepath.Join(hostWorkDir, filepath.FromSlash(cleanOut))
+		// Ensure output stays within inputRoot.
+		relToRoot, err := filepath.Rel(inputRoot, full)
+		if err != nil || strings.HasPrefix(relToRoot, "..") {
+			return fmt.Errorf("output path %q escapes input root", relPath)
+		}
+		info, err := os.Lstat(full)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			return err
+		}
+		switch {
+		case info.Mode()&os.ModeSymlink != 0:
+			target, err := os.Readlink(full)
+			if err != nil {
+				return err
+			}
+			ar.OutputSymlinks = append(ar.OutputSymlinks, &re.OutputSymlink{
+				Path:   relPath,
+				Target: target,
+			})
+		case info.Mode().IsRegular():
+			d, err := e.cfg.CAS.PutFile(ctx, full)
+			if err != nil {
+				return fmt.Errorf("upload output file %q: %w", relPath, err)
+			}
+			ar.OutputFiles = append(ar.OutputFiles, &re.OutputFile{
+				Path:         relPath,
+				Digest:       d,
+				IsExecutable: info.Mode()&0o111 != 0,
+			})
+		case info.IsDir():
+			treeDigest, rootDigest, err := e.uploadDirectoryTree(ctx, full)
+			if err != nil {
+				return fmt.Errorf("upload output directory %q: %w", relPath, err)
+			}
+			ar.OutputDirectories = append(ar.OutputDirectories, &re.OutputDirectory{
+				Path:                relPath,
+				TreeDigest:          treeDigest,
+				RootDirectoryDigest: rootDigest,
+			})
+		}
+	}
+	return nil
+}
+
+func (e *Executor) uploadDirectoryTree(ctx context.Context, dirPath string) (treeDigest, rootDigest *re.Digest, err error) {
+	var children []*re.Directory
+	var build func(p string) (*re.Directory, *re.Digest, error)
+	build = func(p string) (*re.Directory, *re.Digest, error) {
+		entries, err := os.ReadDir(p)
+		if err != nil {
+			return nil, nil, err
+		}
+		sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+		dir := &re.Directory{}
+		for _, ent := range entries {
+			full := filepath.Join(p, ent.Name())
+			info, err := os.Lstat(full)
+			if err != nil {
+				return nil, nil, err
+			}
+			switch {
+			case info.Mode()&os.ModeSymlink != 0:
+				target, err := os.Readlink(full)
+				if err != nil {
+					return nil, nil, err
+				}
+				dir.Symlinks = append(dir.Symlinks, &re.SymlinkNode{Name: ent.Name(), Target: target})
+			case info.Mode().IsRegular():
+				d, err := e.cfg.CAS.PutFile(ctx, full)
+				if err != nil {
+					return nil, nil, err
+				}
+				dir.Files = append(dir.Files, &re.FileNode{
+					Name:         ent.Name(),
+					Digest:       d,
+					IsExecutable: info.Mode()&0o111 != 0,
+				})
+			case info.IsDir():
+				childDir, childDigest, err := build(full)
+				if err != nil {
+					return nil, nil, err
+				}
+				children = append(children, childDir)
+				dir.Directories = append(dir.Directories, &re.DirectoryNode{
+					Name:   ent.Name(),
+					Digest: childDigest,
+				})
+			}
+		}
+		raw, err := proto.Marshal(dir)
+		if err != nil {
+			return nil, nil, err
+		}
+		d, err := e.cfg.CAS.PutBytes(ctx, nil, raw)
+		if err != nil {
+			return nil, nil, err
+		}
+		return dir, d, nil
+	}
+
+	rootDir, rDigest, err := build(dirPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	tree := &re.Tree{
+		Root:     rootDir,
+		Children: children,
+	}
+	rawTree, err := proto.Marshal(tree)
+	if err != nil {
+		return nil, nil, err
+	}
+	tDigest, err := e.cfg.CAS.PutBytes(ctx, nil, rawTree)
+	if err != nil {
+		return nil, nil, err
+	}
+	return tDigest, rDigest, nil
+}
+
+func collectDeclaredOutputPaths(cmd *re.Command) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	add := func(p string) {
+		if p == "" {
+			return
+		}
+		if _, ok := seen[p]; ok {
+			return
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	for _, p := range cmd.GetOutputPaths() {
+		add(p)
+	}
+	for _, p := range cmd.GetOutputFiles() {
+		add(p)
+	}
+	for _, p := range cmd.GetOutputDirectories() {
+		add(p)
+	}
+	return out
+}
+
+func validateEntryName(name string) error {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\\x00") {
+		return fmt.Errorf("invalid Merkle entry name %q", name)
+	}
+	return nil
+}
+
+func cleanRelPath(p string) (string, error) {
+	if p == "" || p == "." {
+		return "", nil
+	}
+	if strings.HasPrefix(p, "/") || strings.ContainsRune(p, '\x00') {
+		return "", fmt.Errorf("path %q must be relative", p)
+	}
+	cleaned := filepath.ToSlash(filepath.Clean(p))
+	if cleaned == "." {
+		return "", nil
+	}
+	if cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+		return "", fmt.Errorf("path %q escapes root", p)
+	}
+	return cleaned, nil
+}
+
+func chownWritableDirs(root string, uid, gid int) {
+	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			_ = os.Chown(p, uid, gid)
+		}
+		return nil
+	})
+}
+
+func newExecID() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+// sandboxRunSpec describes one action invocation passed to runActionProcess.
+type sandboxRunSpec struct {
+	ExecID                string
+	ExecDir               string
+	InputRoot             string
+	WorkRel               string
+	InputRootAbsolutePath string
+	ContainerRootfs       string
+	Argv                  []string
+	Env                   []string
+	UID                   int
+	GID                   int
+	Slice                 string
+	DisableSandbox        bool
+}
+
+type sandboxRunResult struct {
+	ExitCode int
+	Stdout   []byte
+	Stderr   []byte
+}
+
+// Helper for running an isolated direct subprocess (non-root Linux, macOS, tests).
+func runDirectProcess(ctx context.Context, spec sandboxRunSpec) (sandboxRunResult, error) {
+	workDir := spec.InputRoot
+	if spec.WorkRel != "" {
+		workDir = filepath.Join(spec.InputRoot, filepath.FromSlash(spec.WorkRel))
+	}
+	argv := spec.Argv
+	bin := argv[0]
+	// Resolve relative executable paths against workDir (standard REAPI behavior,
+	// e.g. "../../third_party/llvm-build/Release+Asserts/bin/clang++").
+	if strings.Contains(bin, "/") && !filepath.IsAbs(bin) {
+		bin = filepath.Join(workDir, bin)
+	}
+	var stdout, stderr bytes.Buffer
+	return runOSDirect(ctx, bin, argv, workDir, spec.Env, &stdout, &stderr)
+}

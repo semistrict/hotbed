@@ -23,9 +23,11 @@ import (
 	"github.com/semistrict/hotbed/internal/cmdlog"
 	"github.com/semistrict/hotbed/internal/daemonlog"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
+	"github.com/semistrict/hotbed/internal/gen/hotbed/v1/hotbedv1connect"
 	"github.com/semistrict/hotbed/internal/gitauth"
 	"github.com/semistrict/hotbed/internal/inspect"
 	"github.com/semistrict/hotbed/internal/profiler"
+	"github.com/semistrict/hotbed/internal/reapi"
 	"github.com/semistrict/hotbed/internal/runtime"
 	"github.com/semistrict/hotbed/internal/statedir"
 	"github.com/semistrict/hotbed/internal/storage"
@@ -203,6 +205,15 @@ type EngineConfig struct {
 	CladefsSecrets *cladefsconf.Files
 	// Freshen configures base freshen duty-cycle caps, cooldowns, and time limits.
 	Freshen *statedir.FreshenConfig
+	// REAPI configures distributed build (REAPI v2 + R2 CAS/AC) frontend and execution.
+	REAPI *statedir.REAPIConfig
+	// REAPIClient dispatches REAPI v2 actions across the fleet via the controller.
+	// Nil falls back to local-only execution on this worker (used in tests).
+	REAPIClient hotbedv1connect.REAPIServiceClient
+	// REAPIObjectStore overrides the R2 object store backing CAS and Action Cache (for tests).
+	REAPIObjectStore reapi.ObjectStore
+	// REAPIDisableSandbox disables Linux namespace sandboxing for REAPI actions (for tests).
+	REAPIDisableSandbox bool
 	// StreamKeepalive is how often a quiet FollowLog or WatchWorkspace
 	// stream sends a keepalive; zero for api.StreamKeepalive.
 	StreamKeepalive time.Duration
@@ -232,6 +243,7 @@ type Engine struct {
 	cred           *syscall.Credential
 	home           string
 	gitAuth        gitAuthHelpers
+	reapi          *workerREAPI
 	containersConf string
 	// repoSteps is the steps each repo carries, by commit, and what this
 	// node last read of each project's setup (repo_steps.go).
@@ -775,6 +787,19 @@ func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 			e.cfg.VM.SetGitAuthHostSock(ga.SockPath())
 		}
 	}
+	if reapiSvc, err := e.startREAPI(); err != nil {
+		if e.gitAuth != nil {
+			_ = e.gitAuth.Close()
+		}
+		bgCancel(nil)
+		d.close()
+		return nil, fmt.Errorf("start REAPI service: %w", err)
+	} else if reapiSvc != nil {
+		e.reapi = reapiSvc
+		if e.cfg.VM != nil {
+			e.cfg.VM.SetREAPIHostSock(reapiSvc.sockPath)
+		}
+	}
 	e.sweepOrphans(ctx)
 	e.startResumedBaseBuilds()
 	e.startResumedPrepares(ctx)
@@ -920,6 +945,9 @@ func (e *Engine) Close() error {
 	e.bg.Wait()
 	if e.guest != nil {
 		e.guest.Close()
+	}
+	if e.reapi != nil {
+		_ = e.reapi.Close()
 	}
 	if e.gitAuth != nil {
 		_ = e.gitAuth.Close()

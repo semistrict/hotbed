@@ -27,6 +27,7 @@ func main() {
 		stateDir    = flag.String("state-dir", "/run/hotbed-guestd", "runtime state directory for logs and sync bundles")
 		listenDir   = flag.String("listen-dir", "", "if set, listen on Unix sockets in this directory instead of AF_VSOCK (for tests)")
 		gitAuthSock = flag.String("git-auth-sock", "/run/hotbed/git-auth/git-cred.sock", "guest Unix socket path bridged to host git-auth over vsock (empty disables)")
+		reapiAddr   = flag.String("reapi-addr", "127.0.0.1:8980", "guest TCP address bridged to host REAPI v2 gRPC frontend over vsock (empty disables)")
 		nofileFlag  = flag.Uint64("nofile", 0, "RLIMIT_NOFILE soft and hard limit for guestd and spawned commands (0 = HOTBED_NOFILE or default 65536)")
 		pid1        = flag.Bool("pid1", false, "mount Linux API filesystems and supervise child when running as PID 1")
 		noPID1      = flag.Bool("no-pid1", false, "run server directly without PID 1 supervisor wrapper")
@@ -118,6 +119,13 @@ func main() {
 		g.Go(func() error {
 			return guestd.StartGitAuthBridge(gctx, *gitAuthSock, func() (net.Conn, error) {
 				return guestd.DialVsock(guestd.HostCID, guestd.GitAuthPort)
+			})
+		})
+	}
+	if *reapiAddr != "" && *listenDir == "" {
+		g.Go(func() error {
+			return guestd.StartREAPIBridge(gctx, *reapiAddr, func() (net.Conn, error) {
+				return guestd.DialVsock(guestd.HostCID, guestd.REAPIPort)
 			})
 		})
 	}

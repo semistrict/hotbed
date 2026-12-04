@@ -1619,6 +1619,9 @@ func (e *Engine) commandEnv(c *command) []string {
 		runDir = e.guestRuntimeDir()
 	}
 	env := append(cacheEnv(), "XDG_RUNTIME_DIR="+runDir, "SCCACHE_SERVER_UDS="+runDir+"/sccache.sock")
+	if e.runsInGuest(c) {
+		env = append(env, e.reapiWorkspaceEnv(c.rec.Project)...)
+	}
 	env = append(env, c.rec.Env...)
 	env = append(env, "HOTBED_WORKSPACE="+cmd.WorkspaceId, "HOTBED_COMMAND="+cmd.Id)
 	if mem := e.memoryBudgetBytes(e.runsInGuest(c), cmd.VmMemoryBytes, cmd.Limits.GetMemoryHighBytes()); mem > 0 {
