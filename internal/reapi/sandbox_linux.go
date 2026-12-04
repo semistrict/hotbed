@@ -30,15 +30,20 @@ const (
 )
 
 type linuxSandboxChildSpec struct {
-	InputRoot             string   `json:"inputRoot"`
-	WorkRel               string   `json:"workRel"`
-	InputRootAbsolutePath string   `json:"inputRootAbsolutePath,omitempty"`
-	ContainerRootfs       string   `json:"containerRootfs,omitempty"`
-	ExecDir               string   `json:"execDir"`
-	Argv                  []string `json:"argv"`
-	Env                   []string `json:"env"`
-	UID                   int      `json:"uid"`
-	GID                   int      `json:"gid"`
+	InputRoot             string             `json:"inputRoot"`
+	WorkRel               string             `json:"workRel"`
+	InputRootAbsolutePath string             `json:"inputRootAbsolutePath,omitempty"`
+	ContainerRootfs       string             `json:"containerRootfs,omitempty"`
+	ExecDir               string             `json:"execDir"`
+	BindMounts            []sandboxBindMount `json:"bindMounts,omitempty"`
+	Argv                  []string           `json:"argv"`
+	Env                   []string           `json:"env"`
+	UID                   int                `json:"uid"`
+	GID                   int                `json:"gid"`
+}
+
+func canUseSandboxBindMounts(disableSandbox bool) bool {
+	return !disableSandbox && os.Geteuid() == 0
 }
 
 func runActionProcess(ctx context.Context, spec sandboxRunSpec) (sandboxRunResult, error) {
@@ -56,6 +61,7 @@ func runActionProcess(ctx context.Context, spec sandboxRunSpec) (sandboxRunResul
 		InputRootAbsolutePath: spec.InputRootAbsolutePath,
 		ContainerRootfs:       spec.ContainerRootfs,
 		ExecDir:               spec.ExecDir,
+		BindMounts:            spec.BindMounts,
 		Argv:                  spec.Argv,
 		Env:                   spec.Env,
 		UID:                   spec.UID,
@@ -173,6 +179,9 @@ func RunSandboxChild() error {
 			}
 			effectiveInputRoot = target
 		}
+		if err := applyReadOnlyBindMounts(effectiveInputRoot, spec.BindMounts); err != nil {
+			return err
+		}
 	}
 
 	workDir := effectiveInputRoot
@@ -258,6 +267,9 @@ func enterContainerRootfs(spec linuxSandboxChildSpec) (string, error) {
 	if err := unix.Mount(spec.InputRoot, targetInMerged, "", unix.MS_BIND|unix.MS_REC, ""); err != nil {
 		return "", fmt.Errorf("bind input root into container %s: %w", mountInputAt, err)
 	}
+	if err := applyReadOnlyBindMounts(targetInMerged, spec.BindMounts); err != nil {
+		return "", err
+	}
 
 	for _, sub := range []string{"proc", "dev", "tmp"} {
 		_ = os.MkdirAll(filepath.Join(merged, sub), 0o755)
@@ -300,6 +312,46 @@ func validateAbsMountPath(p string) (string, error) {
 		return "", fmt.Errorf("invalid InputRootAbsolutePath %q", p)
 	}
 	return cleaned, nil
+}
+
+// applyReadOnlyBindMounts mounts each cached immutable subtree read-only inside
+// the action's private CLONE_NEWNS mount namespace. Because "/" was already
+// remounted MS_PRIVATE, none of these mounts leak to the host and the kernel
+// tears them all down automatically when the sandbox process exits.
+func applyReadOnlyBindMounts(rootDir string, mounts []sandboxBindMount) error {
+	for _, bm := range mounts {
+		rel, err := cleanRelPath(bm.RelTarget)
+		if err != nil || rel == "" {
+			return fmt.Errorf("invalid bind mount target %q", bm.RelTarget)
+		}
+		if !filepath.IsAbs(bm.Src) {
+			return fmt.Errorf("bind mount source %q must be absolute", bm.Src)
+		}
+		dst := filepath.Join(rootDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(dst, 0o755); err != nil {
+			return fmt.Errorf("mkdir bind mount target %s: %w", dst, err)
+		}
+		if err := unix.Mount(bm.Src, dst, "", unix.MS_BIND|unix.MS_REC, ""); err != nil {
+			return fmt.Errorf("bind mount %s -> %s: %w", bm.Src, dst, err)
+		}
+		remountFlags := uintptr(unix.MS_BIND | unix.MS_REMOUNT | unix.MS_RDONLY | unix.MS_NOSUID | unix.MS_NODEV)
+		var st unix.Statfs_t
+		if err := unix.Statfs(dst, &st); err == nil {
+			if st.Flags&unix.ST_NOATIME != 0 {
+				remountFlags |= unix.MS_NOATIME
+			}
+			if st.Flags&unix.ST_NODIRATIME != 0 {
+				remountFlags |= unix.MS_NODIRATIME
+			}
+			if st.Flags&unix.ST_RELATIME != 0 {
+				remountFlags |= unix.MS_RELATIME
+			}
+		}
+		if err := unix.Mount("", dst, "", remountFlags, ""); err != nil {
+			return fmt.Errorf("remount ro %s: %w", dst, err)
+		}
+	}
+	return nil
 }
 
 func resolveExecPath(arg0, workDir string, env []string) string {

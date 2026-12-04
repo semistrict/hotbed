@@ -109,6 +109,18 @@ type ExecutorConfig struct {
 	// DisableSandbox forces direct non-namespace execution (used in tests).
 	DisableSandbox bool
 
+	// SubtreeMounter optionally mounts large immutable subtrees (>=256 files)
+	// via CladeFS EROFS + ublk. When nil (or when it returns
+	// ErrSubtreeMountUnavailable), cached subtrees use the local read-only
+	// directory cache under <WorkDir>/subtrees/.
+	SubtreeMounter SubtreeMounter
+	// Optional tuning knobs for immutable subtree caching (defaults apply when 0).
+	MaxSubtreeCacheBytes int64
+	MaxSubtreeEntries    int
+	MinLocalSubtreeFiles int
+	MinEROFSSubtreeFiles int
+	MinSubtreeSightings  int
+
 	// removeAll deletes discarded action directories (tests block it to
 	// observe that teardown never holds a slot). Defaults to os.RemoveAll.
 	removeAll func(string) error
@@ -121,9 +133,13 @@ type Executor struct {
 	workRoot string
 	imgRoot  string
 	trash    *trashCollector
+	subtrees *subtreeCache
 	sem      chan struct{}
 	active   atomic.Int32
 	imgGroup singleflight.Group
+
+	subtreeBindMounts atomic.Uint64
+	materializedFiles atomic.Uint64
 }
 
 // NewExecutor creates an Executor rooted at cfg.WorkDir.
@@ -159,17 +175,37 @@ func NewExecutor(cfg ExecutorConfig) (*Executor, error) {
 		trash.Close()
 		return nil, fmt.Errorf("reapi executor: %w", err)
 	}
+	maxSubtreeBytes := cfg.MaxSubtreeCacheBytes
+	if maxSubtreeBytes <= 0 {
+		maxSubtreeBytes = max(DefaultMinSubtreeCacheBytes, int64(cfg.CAS.maxBytes/4))
+	}
+	subtrees, err := newSubtreeCache(subtreeCacheConfig{
+		Root:          filepath.Join(cfg.WorkDir, "subtrees"),
+		MaxBytes:      maxSubtreeBytes,
+		MaxEntries:    cfg.MaxSubtreeEntries,
+		MinLocalFiles: cfg.MinLocalSubtreeFiles,
+		MinEROFSFiles: cfg.MinEROFSSubtreeFiles,
+		MinSightings:  cfg.MinSubtreeSightings,
+		Mounter:       cfg.SubtreeMounter,
+	})
+	if err != nil {
+		trash.Close()
+		return nil, fmt.Errorf("reapi executor: %w", err)
+	}
 	return &Executor{
 		cfg:      cfg,
 		workRoot: workRoot,
 		imgRoot:  imgRoot,
 		trash:    trash,
+		subtrees: subtrees,
 		sem:      make(chan struct{}, cfg.MaxConcurrency),
 	}, nil
 }
 
-// Close waits for discarded action directories to finish deleting.
+// Close waits for discarded action directories to finish deleting and tears
+// down any host mounts held by the subtree cache.
 func (e *Executor) Close() {
+	e.subtrees.Close()
 	e.trash.Close()
 }
 
@@ -388,10 +424,43 @@ func (e *Executor) runInSlot(ctx context.Context, req *pb.RunREAPIActionRequest,
 	// waiting on RemoveAll of thousands of hardlinked inputs.
 	defer e.trash.discard(execDir)
 
-	// Materialize input Merkle tree.
+	// Validate working_directory and declared output paths before materializing
+	// so we know which directories must remain writable (and never read-only
+	// bind-mounted). Output paths are relative to WorkingDirectory and may
+	// traverse upward via ".." (e.g. Chromium's "../clang-crashreports" from
+	// "out/Release") as long as the resolved path stays within inputRoot.
+	workRel, err := cleanRelPath(cmd.GetWorkingDirectory())
+	if err != nil {
+		e.cfg.CAS.RecordActionOutcome(true)
+		return e.infraError(codes.InvalidArgument, fmt.Sprintf("invalid working_directory %q: %v", cmd.GetWorkingDirectory(), err), started)
+	}
+	hostWorkDir := inputRoot
+	if workRel != "" {
+		hostWorkDir = filepath.Join(inputRoot, filepath.FromSlash(workRel))
+	}
+	declaredOutputs := collectDeclaredOutputPaths(&cmd)
+	outputFull := make([]string, 0, len(declaredOutputs))
+	for _, outRel := range declaredOutputs {
+		full, err := resolveOutputPath(inputRoot, hostWorkDir, outRel)
+		if err != nil {
+			e.cfg.CAS.RecordActionOutcome(true)
+			return e.infraError(codes.InvalidArgument, fmt.Sprintf("invalid output path %q: %v", outRel, err), started)
+		}
+		outputFull = append(outputFull, full)
+	}
+	plan := buildWritablePlan(inputRoot, workRel, outputFull)
+
+	// Materialize input Merkle tree, using read-only bind mounts for cached
+	// immutable subtrees outside writable paths when running in the Linux
+	// mount namespace sandbox.
 	meta.InputFetchStartTimestamp = timestamppb.Now()
+	var bindMounts []sandboxBindMount
 	if action.GetInputRootDigest() != nil && !IsEmptyDigest(action.GetInputRootDigest()) {
-		if err := e.materializeDirectory(ctx, action.GetInputRootDigest(), inputRoot); err != nil {
+		matRes, err := e.materializeInputRoot(ctx, action.GetInputRootDigest(), inputRoot, plan, canUseSandboxBindMounts(e.cfg.DisableSandbox))
+		if matRes.release != nil {
+			defer matRes.release()
+		}
+		if err != nil {
 			var missingErr *MissingBlobsError
 			if errors.As(err, &missingErr) {
 				return e.missingBlobsError(missingErr.Subjects, started)
@@ -403,38 +472,22 @@ func (e *Executor) runInSlot(ctx context.Context, req *pb.RunREAPIActionRequest,
 			}
 			return e.infraError(code, fmt.Sprintf("materialize input root: %v", err), started)
 		}
+		bindMounts = matRes.bindMounts
+		e.subtreeBindMounts.Add(uint64(len(bindMounts)))
+		e.materializedFiles.Add(uint64(matRes.materializedFiles))
 	}
 
-	workRel, err := cleanRelPath(cmd.GetWorkingDirectory())
-	if err != nil {
-		e.cfg.CAS.RecordActionOutcome(true)
-		return e.infraError(codes.InvalidArgument, fmt.Sprintf("invalid working_directory %q: %v", cmd.GetWorkingDirectory(), err), started)
-	}
-	hostWorkDir := inputRoot
 	if workRel != "" {
-		hostWorkDir = filepath.Join(inputRoot, filepath.FromSlash(workRel))
 		if err := os.MkdirAll(hostWorkDir, 0o755); err != nil {
 			e.cfg.CAS.RecordActionOutcome(true)
 			return e.infraError(codes.Internal, fmt.Sprintf("mkdir working_directory: %v", err), started)
 		}
 	}
-
 	// Pre-create parent directories of every declared output per REAPI v2 spec.
-	// Output paths are relative to WorkingDirectory and may traverse upward via
-	// ".." (e.g. Chromium's "../clang-crashreports" from "out/Release") as long
-	// as the resolved path stays within inputRoot.
-	declaredOutputs := collectDeclaredOutputPaths(&cmd)
-	outputFull := make([]string, 0, len(declaredOutputs))
-	for _, outRel := range declaredOutputs {
-		full, err := resolveOutputPath(inputRoot, hostWorkDir, outRel)
-		if err != nil {
-			e.cfg.CAS.RecordActionOutcome(true)
-			return e.infraError(codes.InvalidArgument, fmt.Sprintf("invalid output path %q: %v", outRel, err), started)
-		}
-		outputFull = append(outputFull, full)
+	for i, full := range outputFull {
 		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 			e.cfg.CAS.RecordActionOutcome(true)
-			return e.infraError(codes.Internal, fmt.Sprintf("mkdir output parent for %q: %v", outRel, err), started)
+			return e.infraError(codes.Internal, fmt.Sprintf("mkdir output parent for %q: %v", declaredOutputs[i], err), started)
 		}
 	}
 	if os.Geteuid() == 0 && e.cfg.UID > 0 {
@@ -476,6 +529,7 @@ func (e *Executor) runInSlot(ctx context.Context, req *pb.RunREAPIActionRequest,
 		WorkRel:               workRel,
 		InputRootAbsolutePath: plat.InputRootAbsolutePath,
 		ContainerRootfs:       containerRootfs,
+		BindMounts:            bindMounts,
 		Argv:                  cmd.GetArguments(),
 		Env:                   env,
 		UID:                   e.cfg.UID,
@@ -675,19 +729,50 @@ type fileMaterializeTask struct {
 	isExecutable bool
 }
 
+type materializeResult struct {
+	bindMounts        []sandboxBindMount
+	materializedFiles int
+	release           func()
+}
+
 func (e *Executor) materializeDirectory(ctx context.Context, rootDigest *re.Digest, rootDst string) error {
+	_, err := e.materializeInputRoot(ctx, rootDigest, rootDst, nil, false)
+	return err
+}
+
+func (e *Executor) materializeInputRoot(
+	ctx context.Context,
+	rootDigest *re.Digest,
+	rootDst string,
+	plan *writablePlan,
+	allowBindMounts bool,
+) (materializeResult, error) {
 	mctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	var (
-		mu          sync.Mutex
-		firstErr    error
-		missingSeen = make(map[string]struct{})
-		missingList []string
-		tasks       []fileMaterializeTask
+		mu              sync.Mutex
+		firstErr        error
+		missingSeen     = make(map[string]struct{})
+		missingList     []string
+		tasks           []fileMaterializeTask
+		bindMounts      []sandboxBindMount
+		releases        []func()
+		smallBindMounts int
+		totalBindMounts int
 	)
-	recordMissing := func(d *re.Digest) {
-		subj := missingBlobSubject(d)
+	releaseAll := func() {
+		mu.Lock()
+		rels := releases
+		releases = nil
+		mu.Unlock()
+		for _, fn := range rels {
+			if fn != nil {
+				fn()
+			}
+		}
+	}
+	recordMissingSubject := func(subj string) {
 		if subj == "" {
 			return
 		}
@@ -697,6 +782,9 @@ func (e *Executor) materializeDirectory(ctx context.Context, rootDigest *re.Dige
 			missingList = append(missingList, subj)
 		}
 		mu.Unlock()
+	}
+	recordMissing := func(d *re.Digest) {
+		recordMissingSubject(missingBlobSubject(d))
 	}
 	recordErr := func(err error) {
 		if err == nil {
@@ -709,14 +797,48 @@ func (e *Executor) materializeDirectory(ctx context.Context, rootDigest *re.Dige
 		}
 		mu.Unlock()
 	}
+	canReserveBindSlot := func(isLarge bool) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		if totalBindMounts >= DefaultMaxActionBindMounts {
+			return false
+		}
+		if !isLarge && smallBindMounts >= DefaultMaxLocalSubtreeSlots {
+			return false
+		}
+		return true
+	}
+	tryReserveBindSlot := func(isLarge bool) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		if totalBindMounts >= DefaultMaxActionBindMounts {
+			return false
+		}
+		if !isLarge && smallBindMounts >= DefaultMaxLocalSubtreeSlots {
+			return false
+		}
+		totalBindMounts++
+		if !isLarge {
+			smallBindMounts++
+		}
+		return true
+	}
+	recordBindMount := func(bm sandboxBindMount, relFn func()) {
+		mu.Lock()
+		bindMounts = append(bindMounts, bm)
+		releases = append(releases, relFn)
+		mu.Unlock()
+	}
 
 	// Phase 1: walk the Merkle Directory tree concurrently (fetching missing
-	// Directory protos from R2 in parallel), creating directories & symlinks
-	// and collecting all file hardlink/download tasks.
+	// Directory protos from R2 in parallel), replacing cached immutable
+	// subtrees outside writable paths with empty mountpoint directories and
+	// read-only bind-mount specs, creating remaining directories & symlinks,
+	// and collecting file hardlink/download tasks.
 	dirSem := make(chan struct{}, materializeConcurrency)
 	var dirWG sync.WaitGroup
-	var walkDir func(d *re.Digest, dst string)
-	walkDir = func(d *re.Digest, dst string) {
+	var walkDir func(d *re.Digest, dst, rel string)
+	walkDir = func(d *re.Digest, dst, rel string) {
 		defer dirWG.Done()
 		if mctx.Err() != nil {
 			return
@@ -775,65 +897,135 @@ func (e *Executor) materializeDirectory(ctx context.Context, rootDigest *re.Dige
 				recordErr(err)
 				return
 			}
+			childDst := filepath.Join(dst, name)
+			childRel := name
+			if rel != "" {
+				childRel = rel + "/" + name
+			}
+			if allowBindMounts && e.subtrees != nil && !plan.isWritable(childRel) {
+				if src, relFn, isLarge, hit := e.subtrees.LookupAndPin(sub.GetDigest()); hit {
+					if tryReserveBindSlot(isLarge) {
+						if err := os.MkdirAll(childDst, 0o755); err != nil {
+							relFn()
+							recordErr(err)
+							return
+						}
+						recordBindMount(sandboxBindMount{Src: src, RelTarget: childRel}, relFn)
+						continue
+					}
+					relFn()
+				} else {
+					stats, serr := e.cfg.CAS.GetSubtreeStats(mctx, sub.GetDigest())
+					if serr == nil {
+						if stats.Files >= e.subtrees.minLocalFiles {
+							isLarge := stats.Files >= e.subtrees.minEROFSFiles
+							if canReserveBindSlot(isLarge) {
+								src, relFn, ok, aerr := e.subtrees.TryAcquire(mctx, sub.GetDigest(), stats, func(bctx context.Context, treeDst string) error {
+									return e.materializeDirectory(bctx, sub.GetDigest(), treeDst)
+								})
+								if aerr != nil {
+									var missingErr *MissingBlobsError
+									if errors.As(aerr, &missingErr) {
+										for _, subj := range missingErr.Subjects {
+											recordMissingSubject(subj)
+										}
+										continue
+									}
+									if errors.Is(aerr, ErrNotFound) {
+										recordMissing(sub.GetDigest())
+										continue
+									}
+									recordErr(fmt.Errorf("cache subtree %s: %w", childRel, aerr))
+									return
+								}
+								if ok {
+									if tryReserveBindSlot(isLarge) {
+										if err := os.MkdirAll(childDst, 0o755); err != nil {
+											relFn()
+											recordErr(err)
+											return
+										}
+										recordBindMount(sandboxBindMount{Src: src, RelTarget: childRel}, relFn)
+										continue
+									}
+									relFn()
+								}
+							}
+						}
+					} else if !errors.Is(serr, ErrNotFound) {
+						// On ErrNotFound, fall through to walkDir so all
+						// missing Directory & File digests are collected in one pass.
+						recordErr(fmt.Errorf("inspect subtree %s: %w", childRel, serr))
+						return
+					}
+				}
+			}
 			dirWG.Add(1)
-			go walkDir(sub.GetDigest(), filepath.Join(dst, name))
+			go walkDir(sub.GetDigest(), childDst, childRel)
 		}
 	}
 
 	dirWG.Add(1)
-	go walkDir(rootDigest, rootDst)
+	go walkDir(rootDigest, rootDst, "")
 	dirWG.Wait()
 	if firstErr != nil {
-		return firstErr
+		releaseAll()
+		return materializeResult{}, firstErr
 	}
 	if len(missingList) > 0 {
+		releaseAll()
 		sort.Strings(missingList)
-		return &MissingBlobsError{Subjects: missingList}
+		return materializeResult{}, &MissingBlobsError{Subjects: missingList}
 	}
-	if len(tasks) == 0 {
-		return nil
-	}
-
-	// Phase 2: materialize all files in parallel (hardlinking L1 hits and
-	// fetching cold R2 blobs concurrently through CAS singleflight).
-	workers := min(len(tasks), materializeConcurrency)
-	taskCh := make(chan fileMaterializeTask, workers*2)
-	var fileWG sync.WaitGroup
-	for range workers {
-		fileWG.Add(1)
-		go func() {
-			defer fileWG.Done()
-			for t := range taskCh {
-				if mctx.Err() != nil {
-					return
-				}
-				if err := e.cfg.CAS.LinkInput(mctx, t.digest, t.dstPath, t.isExecutable); err != nil {
-					if errors.Is(err, ErrNotFound) {
-						recordMissing(t.digest)
-						continue
+	if len(tasks) > 0 {
+		// Phase 2: materialize remaining files in parallel (hardlinking L1 hits
+		// and fetching cold R2 blobs concurrently through CAS singleflight).
+		workers := min(len(tasks), materializeConcurrency)
+		taskCh := make(chan fileMaterializeTask, workers*2)
+		var fileWG sync.WaitGroup
+		for range workers {
+			fileWG.Add(1)
+			go func() {
+				defer fileWG.Done()
+				for t := range taskCh {
+					if mctx.Err() != nil {
+						return
 					}
-					recordErr(fmt.Errorf("materialize file %s (%s/%d): %w", filepath.Base(t.dstPath), t.digest.GetHash(), t.digest.GetSizeBytes(), err))
-					return
+					if err := e.cfg.CAS.LinkInput(mctx, t.digest, t.dstPath, t.isExecutable); err != nil {
+						if errors.Is(err, ErrNotFound) {
+							recordMissing(t.digest)
+							continue
+						}
+						recordErr(fmt.Errorf("materialize file %s (%s/%d): %w", filepath.Base(t.dstPath), t.digest.GetHash(), t.digest.GetSizeBytes(), err))
+						return
+					}
 				}
-			}
-		}()
-	}
-	for _, t := range tasks {
-		if mctx.Err() != nil {
-			break
+			}()
 		}
-		taskCh <- t
+		for _, t := range tasks {
+			if mctx.Err() != nil {
+				break
+			}
+			taskCh <- t
+		}
+		close(taskCh)
+		fileWG.Wait()
+		if firstErr != nil {
+			releaseAll()
+			return materializeResult{}, firstErr
+		}
+		if len(missingList) > 0 {
+			releaseAll()
+			sort.Strings(missingList)
+			return materializeResult{}, &MissingBlobsError{Subjects: missingList}
+		}
 	}
-	close(taskCh)
-	fileWG.Wait()
-	if firstErr != nil {
-		return firstErr
-	}
-	if len(missingList) > 0 {
-		sort.Strings(missingList)
-		return &MissingBlobsError{Subjects: missingList}
-	}
-	return nil
+	sort.Slice(bindMounts, func(i, j int) bool { return bindMounts[i].RelTarget < bindMounts[j].RelTarget })
+	return materializeResult{
+		bindMounts:        bindMounts,
+		materializedFiles: len(tasks),
+		release:           releaseAll,
+	}, nil
 }
 
 func (e *Executor) uploadOutputs(ctx context.Context, inputRoot, hostWorkDir string, outputPaths []string, ar *re.ActionResult) error {
@@ -1126,6 +1318,7 @@ type sandboxRunSpec struct {
 	WorkRel               string
 	InputRootAbsolutePath string
 	ContainerRootfs       string
+	BindMounts            []sandboxBindMount
 	Argv                  []string
 	Env                   []string
 	UID                   int

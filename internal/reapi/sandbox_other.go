@@ -13,6 +13,10 @@ import (
 // SandboxSubcommand is the Linux-only internal re-exec helper subcommand.
 const SandboxSubcommand = "_reapi-sandbox"
 
+func canUseSandboxBindMounts(bool) bool {
+	return false
+}
+
 func runActionProcess(ctx context.Context, spec sandboxRunSpec) (sandboxRunResult, error) {
 	return runDirectProcess(ctx, spec)
 }
