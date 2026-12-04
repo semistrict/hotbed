@@ -49,10 +49,11 @@ type Dispatcher interface {
 
 // ServerConfig configures the REAPI v2 gRPC server.
 type ServerConfig struct {
-	CAS             *CAS
-	Dispatcher      Dispatcher
-	RequesterNodeID string
-	ExecEnabled     bool
+	CAS               *CAS
+	Dispatcher        Dispatcher
+	RequesterNodeID   string
+	RequesterPeerAddr func() string
+	ExecEnabled       bool
 }
 
 type inFlightOp struct {
@@ -106,10 +107,11 @@ type Server struct {
 	re.UnimplementedExecutionServer
 	bytestream.UnimplementedByteStreamServer
 
-	cas             *CAS
-	dispatcher      Dispatcher
-	requesterNodeID string
-	execEnabled     bool
+	cas               *CAS
+	dispatcher        Dispatcher
+	requesterNodeID   string
+	requesterPeerAddr func() string
+	execEnabled       bool
 
 	opsMu sync.Mutex
 	ops   map[string]*inFlightOp
@@ -121,11 +123,12 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		return nil, errors.New("reapi server: CAS is required")
 	}
 	return &Server{
-		cas:             cfg.CAS,
-		dispatcher:      cfg.Dispatcher,
-		requesterNodeID: cfg.RequesterNodeID,
-		execEnabled:     cfg.ExecEnabled && cfg.Dispatcher != nil,
-		ops:             make(map[string]*inFlightOp),
+		cas:               cfg.CAS,
+		dispatcher:        cfg.Dispatcher,
+		requesterNodeID:   cfg.RequesterNodeID,
+		requesterPeerAddr: cfg.RequesterPeerAddr,
+		execEnabled:       cfg.ExecEnabled && cfg.Dispatcher != nil,
+		ops:               make(map[string]*inFlightOp),
 	}, nil
 }
 
@@ -834,17 +837,28 @@ func (s *Server) Execute(req *re.ExecuteRequest, stream re.Execution_ExecuteServ
 		}
 	}
 
+	var reqPeerAddr string
+	if s.requesterPeerAddr != nil {
+		reqPeerAddr = s.requesterPeerAddr()
+	}
 	dispatchReq := &pb.RunREAPIActionRequest{
-		InstanceName:     req.GetInstanceName(),
-		ActionDigestHash: actionDigest.Hash,
-		ActionDigestSize: actionDigest.SizeBytes,
-		SkipCacheLookup:  req.GetSkipCacheLookup(),
-		DoNotCache:       action.GetDoNotCache(),
-		OsFamily:         plat.OSFamily,
-		Isa:              plat.ISA,
-		ContainerImage:   plat.ContainerImage,
-		TimeoutSeconds:   timeoutSec,
-		RequesterNodeId:  s.requesterNodeID,
+		InstanceName:      req.GetInstanceName(),
+		ActionDigestHash:  actionDigest.Hash,
+		ActionDigestSize:  actionDigest.SizeBytes,
+		SkipCacheLookup:   req.GetSkipCacheLookup(),
+		DoNotCache:        action.GetDoNotCache(),
+		OsFamily:          plat.OSFamily,
+		Isa:               plat.ISA,
+		ContainerImage:    plat.ContainerImage,
+		TimeoutSeconds:    timeoutSec,
+		RequesterNodeId:   s.requesterNodeID,
+		RequesterPeerAddr: reqPeerAddr,
+	}
+	if len(actionBytes) <= maxInlineFileBytes {
+		dispatchReq.ActionProto = actionBytes
+	}
+	if len(cmdBytes) <= maxInlineFileBytes {
+		dispatchReq.CommandProto = cmdBytes
 	}
 
 	resp, err := s.dispatcher.Dispatch(ctx, dispatchReq)
@@ -876,12 +890,23 @@ func (s *Server) Execute(req *re.ExecuteRequest, stream re.Execution_ExecuteServ
 				rpcErr.Details = []*anypb.Any{pfAny}
 			}
 		}
-	} else if ar.ExitCode == 0 && !action.GetDoNotCache() && !resp.GetCachedResult() && !s.executedHere(resp) {
-		// The executing worker already wrote this result through to R2; only
-		// warm this node's L1 so its next lookup is local. (When this node
-		// executed it, its executor wrote both tiers already.)
-		if err := s.cas.CacheActionResultLocal(req.GetInstanceName(), actionDigest, &ar); err != nil {
-			slog.Warn("REAPI: cache dispatched ActionResult locally", "action", actionDigest.Hash, "err", err)
+	} else if !s.executedHere(resp) {
+		// Warm requester's L1 with small outputs inlined by the executing worker
+		// so siso's immediate BatchReadBlobs/ByteStream.Read of .d and small .o
+		// files hits L1 in 0ms without a cross-region R2 round-trip.
+		for _, ib := range resp.GetInlineOutputs() {
+			d := &re.Digest{Hash: ib.GetHash(), SizeBytes: ib.GetSizeBytes()}
+			if err := s.cas.CacheBlobLocal(d, ib.GetData()); err != nil {
+				slog.Warn("REAPI: cache inline output locally", "digest", ib.GetHash(), "err", err)
+			}
+		}
+		if ar.ExitCode == 0 && !action.GetDoNotCache() && !resp.GetCachedResult() {
+			// The executing worker already wrote this result through to R2; only
+			// warm this node's L1 so its next lookup is local. (When this node
+			// executed it, its executor wrote both tiers already.)
+			if err := s.cas.CacheActionResultLocal(req.GetInstanceName(), actionDigest, &ar); err != nil {
+				slog.Warn("REAPI: cache dispatched ActionResult locally", "action", actionDigest.Hash, "err", err)
+			}
 		}
 	}
 

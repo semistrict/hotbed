@@ -164,6 +164,7 @@ func (e *Engine) startREAPI() (*workerREAPI, error) {
 		CAS:                   cas,
 		NodeID:                e.cfg.NodeID,
 		Hostname:              e.cfg.Host,
+		PeerAddr:              e.cladefsPeerAddr,
 		Slice:                 e.cfg.Slice,
 		UID:                   uid,
 		GID:                   gid,
@@ -186,10 +187,11 @@ func (e *Engine) startREAPI() (*workerREAPI, error) {
 		}
 	}
 	srv, err := reapi.NewServer(reapi.ServerConfig{
-		CAS:             cas,
-		Dispatcher:      dispatcher,
-		RequesterNodeID: e.cfg.NodeID,
-		ExecEnabled:     true,
+		CAS:               cas,
+		Dispatcher:        dispatcher,
+		RequesterNodeID:   e.cfg.NodeID,
+		RequesterPeerAddr: e.cladefsPeerAddr,
+		ExecEnabled:       true,
 	})
 	if err != nil {
 		executor.Close()
@@ -284,6 +286,14 @@ func (e *Engine) canAdmitREAPILocked() (bool, string) {
 		return false, reason
 	}
 	return true, ""
+}
+
+func (e *Engine) cladefsPeerAddr() string {
+	if b := e.cladefs(); b != nil {
+		addr, _, _, _ := b.HeartbeatMeta()
+		return addr
+	}
+	return ""
 }
 
 // RunREAPIAction executes one REAPI v2 Action dispatched from the controller.

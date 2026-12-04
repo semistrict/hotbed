@@ -9006,6 +9006,12 @@ message REAPIWorkerStatus {
   REAPIMetrics metrics = 9;
 }
 
+message InlineREAPIBlob {
+  string hash = 1;
+  int64 size_bytes = 2;
+  bytes data = 3;
+}
+
 message RunREAPIActionRequest {
   string instance_name = 1;
   string action_digest_hash = 2;
@@ -9019,6 +9025,13 @@ message RunREAPIActionRequest {
   int32 timeout_seconds = 9;
   // Requesting worker node ID for locality-aware scheduling.
   string requester_node_id = 10;
+  // Requesting worker's cladefsd peer address (HOST:PORT) for direct peer CAS
+  // fetches on L1 misses.
+  string requester_peer_addr = 11;
+  // Optional inlined Action and Command protobuf bytes (<=256 KiB each) so the
+  // executing worker skips CAS/R2 round-trips before materializing inputs.
+  bytes action_proto = 12;
+  bytes command_proto = 13;
 }
 
 message RunREAPIActionResponse {
@@ -9035,6 +9048,12 @@ message RunREAPIActionResponse {
   // REAPI v2 PreconditionFailure MISSING subjects ("blobs/<hash>/<size>") when
   // grpc_code == FAILED_PRECONDITION because CAS input blobs are missing.
   repeated string missing_blobs = 9;
+  // Executing worker's cladefsd peer address (HOST:PORT) for direct peer CAS
+  // fetches of larger outputs on the requester.
+  string worker_peer_addr = 10;
+  // Small output file blobs (<=256 KiB each, capped per response) inlined back
+  // to the requester so .d depfiles and small .o outputs hit L1 immediately.
+  repeated InlineREAPIBlob inline_outputs = 11;
 }
 
 message GetREAPIStatusRequest {}

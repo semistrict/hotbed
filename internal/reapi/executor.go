@@ -29,7 +29,11 @@ import (
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 )
 
-const maxInlineStdBytes = 64 * 1024
+const (
+	maxInlineStdBytes          = 64 * 1024
+	maxInlineOutputFileBytes   = 256 * 1024
+	maxInlineOutputsTotalBytes = 512 * 1024
+)
 
 // PlatformSpec captures normalized REAPI execution platform properties.
 type PlatformSpec struct {
@@ -98,7 +102,8 @@ type ExecutorConfig struct {
 	CAS                   *CAS
 	NodeID                string
 	Hostname              string
-	Slice                 string // systemd slice name (e.g. "hotbed.slice")
+	PeerAddr              func() string // optional live cladefsd peer address (HOST:PORT)
+	Slice                 string        // systemd slice name (e.g. "hotbed.slice")
 	UID                   int    // non-root UID actions run as on Linux root workers
 	GID                   int    // non-root GID actions run as on Linux root workers
 	MaxConcurrency        int
@@ -354,14 +359,21 @@ func (e *Executor) runInSlot(ctx context.Context, req *pb.RunREAPIActionRequest,
 		WorkerStartTimestamp: timestamppb.New(started),
 	}
 
-	// Load Action and Command from CAS (L1 -> R2).
-	actionBytes, err := e.cfg.CAS.GetBytes(ctx, actionDigest)
-	if err != nil {
-		if errors.Is(err, ErrNotFound) {
-			return e.missingBlobsError([]string{missingBlobSubject(actionDigest)}, started)
+	// Load Action and Command from inlined request payload when present and
+	// digest-verified, falling back to CAS (L1 -> peer/R2).
+	var actionBytes []byte
+	if raw := req.GetActionProto(); len(raw) > 0 && matchesDigest(raw, actionDigest) {
+		actionBytes = raw
+	} else {
+		var err error
+		actionBytes, err = e.cfg.CAS.GetBytes(ctx, actionDigest)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				return e.missingBlobsError([]string{missingBlobSubject(actionDigest)}, started)
+			}
+			e.cfg.CAS.RecordActionOutcome(true)
+			return e.infraError(codes.FailedPrecondition, fmt.Sprintf("fetch Action %s/%d: %v", actionDigest.Hash, actionDigest.SizeBytes, err), started)
 		}
-		e.cfg.CAS.RecordActionOutcome(true)
-		return e.infraError(codes.FailedPrecondition, fmt.Sprintf("fetch Action %s/%d: %v", actionDigest.Hash, actionDigest.SizeBytes, err), started)
 	}
 	var action re.Action
 	if err := proto.Unmarshal(actionBytes, &action); err != nil {
@@ -369,13 +381,19 @@ func (e *Executor) runInSlot(ctx context.Context, req *pb.RunREAPIActionRequest,
 		return e.infraError(codes.InvalidArgument, fmt.Sprintf("unmarshal Action: %v", err), started)
 	}
 
-	cmdBytes, err := e.cfg.CAS.GetBytes(ctx, action.GetCommandDigest())
-	if err != nil {
-		if errors.Is(err, ErrNotFound) {
-			return e.missingBlobsError([]string{missingBlobSubject(action.GetCommandDigest())}, started)
+	var cmdBytes []byte
+	if raw := req.GetCommandProto(); len(raw) > 0 && matchesDigest(raw, action.GetCommandDigest()) {
+		cmdBytes = raw
+	} else {
+		var err error
+		cmdBytes, err = e.cfg.CAS.GetBytes(ctx, action.GetCommandDigest())
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				return e.missingBlobsError([]string{missingBlobSubject(action.GetCommandDigest())}, started)
+			}
+			e.cfg.CAS.RecordActionOutcome(true)
+			return e.infraError(codes.FailedPrecondition, fmt.Sprintf("fetch Command: %v", err), started)
 		}
-		e.cfg.CAS.RecordActionOutcome(true)
-		return e.infraError(codes.FailedPrecondition, fmt.Sprintf("fetch Command: %v", err), started)
 	}
 	var cmd re.Command
 	if err := proto.Unmarshal(cmdBytes, &cmd); err != nil {
@@ -404,6 +422,7 @@ func (e *Executor) runInSlot(ctx context.Context, req *pb.RunREAPIActionRequest,
 	}
 	var containerRootfs string
 	if imageRef != "" {
+		var err error
 		containerRootfs, err = e.ensureContainerRootfs(ctx, imageRef)
 		if err != nil {
 			e.cfg.CAS.RecordActionOutcome(true)
@@ -580,7 +599,8 @@ func (e *Executor) runInSlot(ctx context.Context, req *pb.RunREAPIActionRequest,
 		}
 	}
 
-	if err := e.uploadOutputs(ctx, inputRoot, hostWorkDir, declaredOutputs, ar); err != nil {
+	inlineOutputs, err := e.uploadOutputs(ctx, inputRoot, hostWorkDir, declaredOutputs, ar)
+	if err != nil {
 		e.cfg.CAS.RecordActionOutcome(true)
 		return e.infraError(codes.Internal, fmt.Sprintf("upload outputs: %v", err), started)
 	}
@@ -601,8 +621,25 @@ func (e *Executor) runInSlot(ctx context.Context, req *pb.RunREAPIActionRequest,
 		ExitCode:          ar.ExitCode,
 		WorkerNodeId:      e.cfg.NodeID,
 		WorkerHostname:    e.cfg.Hostname,
+		WorkerPeerAddr:    e.workerPeerAddr(),
 		DurationMs:        time.Since(started).Milliseconds(),
+		InlineOutputs:     inlineOutputs,
 	}
+}
+
+func (e *Executor) workerPeerAddr() string {
+	if e.cfg.PeerAddr != nil {
+		return e.cfg.PeerAddr()
+	}
+	return ""
+}
+
+func matchesDigest(data []byte, d *re.Digest) bool {
+	if d == nil || int64(len(data)) != d.SizeBytes {
+		return false
+	}
+	actual := DigestBytes(data)
+	return actual.Hash == d.Hash && actual.SizeBytes == d.SizeBytes
 }
 
 func (e *Executor) workerLabel() string {
@@ -1028,16 +1065,19 @@ func (e *Executor) materializeInputRoot(
 	}, nil
 }
 
-func (e *Executor) uploadOutputs(ctx context.Context, inputRoot, hostWorkDir string, outputPaths []string, ar *re.ActionResult) error {
+func (e *Executor) uploadOutputs(ctx context.Context, inputRoot, hostWorkDir string, outputPaths []string, ar *re.ActionResult) ([]*pb.InlineREAPIBlob, error) {
 	if len(outputPaths) == 0 {
-		return nil
+		return nil, nil
 	}
 	uctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	var (
-		mu       sync.Mutex
-		firstErr error
+		mu            sync.Mutex
+		firstErr      error
+		inlineOutputs []*pb.InlineREAPIBlob
+		inlineBytes   int64
+		inlineSeen    = make(map[string]struct{})
 	)
 	recordErr := func(err error) {
 		if err == nil {
@@ -1094,10 +1134,30 @@ func (e *Executor) uploadOutputs(ctx context.Context, inputRoot, hostWorkDir str
 				})
 				mu.Unlock()
 			case info.Mode().IsRegular():
-				d, err := e.cfg.CAS.PutFile(uctx, full)
-				if err != nil {
-					recordErr(fmt.Errorf("upload output file %q: %w", rp, err))
-					return
+				var (
+					d          *re.Digest
+					inlineData []byte
+				)
+				if info.Size() <= maxInlineOutputFileBytes {
+					raw, err := os.ReadFile(full)
+					if err != nil {
+						recordErr(fmt.Errorf("read output file %q: %w", rp, err))
+						return
+					}
+					d, err = e.cfg.CAS.PutBytes(uctx, nil, raw)
+					if err != nil {
+						recordErr(fmt.Errorf("upload output file %q: %w", rp, err))
+						return
+					}
+					if len(raw) > 0 && len(raw) <= maxInlineOutputFileBytes {
+						inlineData = raw
+					}
+				} else {
+					d, err = e.cfg.CAS.PutFile(uctx, full)
+					if err != nil {
+						recordErr(fmt.Errorf("upload output file %q: %w", rp, err))
+						return
+					}
 				}
 				mu.Lock()
 				ar.OutputFiles = append(ar.OutputFiles, &re.OutputFile{
@@ -1105,6 +1165,17 @@ func (e *Executor) uploadOutputs(ctx context.Context, inputRoot, hostWorkDir str
 					Digest:       d,
 					IsExecutable: info.Mode()&0o111 != 0,
 				})
+				if len(inlineData) > 0 && inlineBytes+int64(len(inlineData)) <= maxInlineOutputsTotalBytes {
+					if _, dup := inlineSeen[d.Hash]; !dup {
+						inlineSeen[d.Hash] = struct{}{}
+						inlineBytes += int64(len(inlineData))
+						inlineOutputs = append(inlineOutputs, &pb.InlineREAPIBlob{
+							Hash:      d.Hash,
+							SizeBytes: d.SizeBytes,
+							Data:      inlineData,
+						})
+					}
+				}
 				mu.Unlock()
 			case info.IsDir():
 				treeDigest, rootDigest, err := e.uploadDirectoryTree(uctx, full)
@@ -1124,12 +1195,13 @@ func (e *Executor) uploadOutputs(ctx context.Context, inputRoot, hostWorkDir str
 	}
 	wg.Wait()
 	if firstErr != nil {
-		return firstErr
+		return nil, firstErr
 	}
 	sort.Slice(ar.OutputFiles, func(i, j int) bool { return ar.OutputFiles[i].Path < ar.OutputFiles[j].Path })
 	sort.Slice(ar.OutputSymlinks, func(i, j int) bool { return ar.OutputSymlinks[i].Path < ar.OutputSymlinks[j].Path })
 	sort.Slice(ar.OutputDirectories, func(i, j int) bool { return ar.OutputDirectories[i].Path < ar.OutputDirectories[j].Path })
-	return nil
+	sort.Slice(inlineOutputs, func(i, j int) bool { return inlineOutputs[i].Hash < inlineOutputs[j].Hash })
+	return inlineOutputs, nil
 }
 
 func (e *Executor) uploadDirectoryTree(ctx context.Context, dirPath string) (treeDigest, rootDigest *re.Digest, err error) {

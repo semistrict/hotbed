@@ -553,3 +553,110 @@ func TestLocalFirstDispatcherSpillsWhenLocalCannotStart(t *testing.T) {
 		})
 	}
 }
+
+type inspectingDispatcher struct {
+	inner   Dispatcher
+	lastReq *pb.RunREAPIActionRequest
+	lastRes *pb.RunREAPIActionResponse
+}
+
+func (d *inspectingDispatcher) Dispatch(ctx context.Context, req *pb.RunREAPIActionRequest) (*pb.RunREAPIActionResponse, error) {
+	d.lastReq = req
+	resp, err := d.inner.Dispatch(ctx, req)
+	d.lastRes = resp
+	return resp, err
+}
+
+func TestExecuteInlinesActionCommandOutputsAndPeerHints(t *testing.T) {
+	ctx := context.Background()
+	store := newMemObjectStore()
+	casA := newTestCAS(t, store)
+	casB := newTestCAS(t, store)
+
+	execB := newTestExecutor(t, ExecutorConfig{
+		CAS:      casB,
+		NodeID:   "node-b",
+		PeerAddr: func() string { return "10.0.0.2:9185" },
+	})
+	insp := &inspectingDispatcher{inner: execB}
+	srvA, err := NewServer(ServerConfig{
+		CAS:               casA,
+		Dispatcher:        insp,
+		RequesterNodeID:   "node-a",
+		RequesterPeerAddr: func() string { return "10.0.0.1:9185" },
+		ExecEnabled:       true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := serveExecution(t, srvA)
+
+	// Produce a small .d depfile, a small .o, and a >256 KiB large .o.
+	script := `printf 'foo.o: foo.cc\n' > foo.o.d
+dd if=/dev/zero bs=1024 count=32 2>/dev/null | tr '\0' 'a' > small.o
+dd if=/dev/zero bs=1024 count=300 2>/dev/null | tr '\0' 'b' > large.o`
+	actDig := stageShellAction(t, ctx, casA, script, "foo.o.d", "small.o", "large.o")
+
+	casGetsBeforeExec := store.getsUnder("/cas/")
+	resp := runExecuteToDone(t, ctx, client, &re.ExecuteRequest{InstanceName: "browsish", ActionDigest: actDig})
+	if resp.GetStatus().GetCode() != 0 || resp.GetResult().GetExitCode() != 0 {
+		t.Fatalf("Execute failed: status=%v exit=%d stderr=%q", resp.GetStatus(), resp.GetResult().GetExitCode(), string(resp.GetResult().GetStderrRaw()))
+	}
+
+	// Worker must have used the inlined Action and Command with ZERO CAS R2 GETs.
+	if gotGets := store.getsUnder("/cas/") - casGetsBeforeExec; gotGets != 0 {
+		t.Fatalf("worker performed %d CAS R2 GETs despite inlined Action/Command, want 0", gotGets)
+	}
+	if insp.lastReq.GetRequesterPeerAddr() != "10.0.0.1:9185" {
+		t.Fatalf("RequesterPeerAddr = %q, want 10.0.0.1:9185", insp.lastReq.GetRequesterPeerAddr())
+	}
+	if len(insp.lastReq.GetActionProto()) == 0 || len(insp.lastReq.GetCommandProto()) == 0 {
+		t.Fatalf("expected non-empty inlined ActionProto and CommandProto")
+	}
+	if insp.lastRes.GetWorkerPeerAddr() != "10.0.0.2:9185" {
+		t.Fatalf("WorkerPeerAddr = %q, want 10.0.0.2:9185", insp.lastRes.GetWorkerPeerAddr())
+	}
+	if len(insp.lastRes.GetInlineOutputs()) != 2 {
+		t.Fatalf("InlineOutputs count = %d, want 2 (foo.o.d + small.o, excluding 300 KiB large.o)", len(insp.lastRes.GetInlineOutputs()))
+	}
+
+	// Requester L1 must already hold foo.o.d and small.o with ZERO R2 GETs.
+	byPath := make(map[string]*re.Digest)
+	for _, of := range resp.GetResult().GetOutputFiles() {
+		byPath[of.Path] = of.Digest
+	}
+	getsBeforeRead := store.gets.Load()
+	depBytes, err := casA.GetBytes(ctx, byPath["foo.o.d"])
+	if err != nil || string(depBytes) != "foo.o: foo.cc\n" {
+		t.Fatalf("casA.GetBytes(foo.o.d): err=%v data=%q", err, string(depBytes))
+	}
+	smallBytes, err := casA.GetBytes(ctx, byPath["small.o"])
+	if err != nil || len(smallBytes) != 32*1024 {
+		t.Fatalf("casA.GetBytes(small.o): err=%v len=%d", err, len(smallBytes))
+	}
+	if gotGets := store.gets.Load() - getsBeforeRead; gotGets != 0 {
+		t.Fatalf("requester performed %d R2 GETs for inlined outputs, want 0", gotGets)
+	}
+	// Large output (>256 KiB) was not inlined and fetches cleanly from R2.
+	largeBytes, err := casA.GetBytes(ctx, byPath["large.o"])
+	if err != nil || len(largeBytes) != 300*1024 {
+		t.Fatalf("casA.GetBytes(large.o): err=%v len=%d", err, len(largeBytes))
+	}
+	if gotGets := store.gets.Load() - getsBeforeRead; gotGets != 1 {
+		t.Fatalf("expected 1 R2 GET for large.o, got %d", gotGets)
+	}
+
+	// Corrupted inline blob must be rejected by CacheBlobLocal.
+	if err := casA.CacheBlobLocal(byPath["foo.o.d"], []byte("tampered")); err == nil {
+		t.Fatalf("CacheBlobLocal accepted mismatched bytes")
+	}
+
+	// Corrupted ActionProto in request must not be trusted; worker falls back to CAS.
+	badReq := runActionReq(actDig)
+	badReq.ActionProto = []byte("corrupt-bytes")
+	badReq.CommandProto = []byte("corrupt-cmd")
+	r2, err := execB.RunAction(ctx, badReq)
+	if err != nil || r2.GetGrpcCode() != 0 || r2.GetExitCode() != 0 {
+		t.Fatalf("worker failed to fall back on corrupt inline proto: err=%v resp=%v", err, r2)
+	}
+}

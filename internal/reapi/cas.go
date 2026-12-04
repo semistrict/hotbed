@@ -626,6 +626,43 @@ func (c *CAS) PutBytes(ctx context.Context, d *re.Digest, data []byte) (*re.Dige
 	return actual, nil
 }
 
+// CacheBlobLocal verifies that data matches d and writes it to L1 only (without
+// re-uploading to R2). Callers may only invoke this for blobs that another
+// worker has already durably written to shared CAS (e.g. small outputs inlined
+// in RunREAPIActionResponse), preserving the write-through L1 invariant.
+func (c *CAS) CacheBlobLocal(d *re.Digest, data []byte) error {
+	if err := ValidateDigest(d); err != nil {
+		return err
+	}
+	if IsEmptyDigest(d) {
+		if len(data) != 0 {
+			return fmt.Errorf("digest mismatch: expected empty blob, got %d bytes", len(data))
+		}
+		return nil
+	}
+	actual := DigestBytes(data)
+	if actual.Hash != d.Hash || actual.SizeBytes != d.SizeBytes {
+		return fmt.Errorf("digest mismatch: expected %s/%d, got %s/%d", d.Hash, d.SizeBytes, actual.Hash, actual.SizeBytes)
+	}
+	if c.ExistsLocal(d) {
+		c.noteStored(d)
+		return nil
+	}
+	tmpName, err := c.stageVerifiedTemp(d, bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(tmpName) }()
+	if err := c.commitLocal(d, tmpName); err != nil {
+		return err
+	}
+	if c.remote != nil {
+		c.markRemoteKnown(d)
+	}
+	c.maybeEvictAsync()
+	return nil
+}
+
 // PutReader streams r, verifies its SHA-256 and size match d, uploads to R2
 // first (write-through), and only then publishes the immutable blob to L1.
 // Because L1 is strictly a write-through cache of R2, ExistsLocal(d) guarantees
