@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/semistrict/hotbed/internal/api"
+	"github.com/semistrict/hotbed/internal/cladefs"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/guestd"
 	"github.com/semistrict/hotbed/internal/reapi"
@@ -159,6 +160,26 @@ func (e *Engine) startREAPI() (*workerREAPI, error) {
 	if e.cred != nil {
 		uid, gid = int(e.cred.Uid), int(e.cred.Gid)
 	}
+	var subtreeMounter reapi.SubtreeMounter
+	if b := e.cladefs(); b != nil {
+		mounter, merr := reapi.NewCladeFSEROFSMounter(reapi.CladeFSEROFSMounterConfig{
+			WorkDir: reapiDir,
+			StoreProvider: func() reapi.EROFSBlockStore {
+				st := b.currentStore()
+				if st == nil {
+					return nil
+				}
+				return cladefsEROFSAdapter{store: st}
+			},
+			Remote:       objStore,
+			RemotePrefix: remotePrefix,
+		})
+		if merr != nil {
+			slog.Warn("REAPI: EROFS subtree mounter disabled", "err", merr)
+		} else {
+			subtreeMounter = mounter
+		}
+	}
 	executor, err := reapi.NewExecutor(reapi.ExecutorConfig{
 		WorkDir:               reapiDir,
 		CAS:                   cas,
@@ -174,6 +195,7 @@ func (e *Engine) startREAPI() (*workerREAPI, error) {
 		ExecuteEnabled:        execEnabled,
 		Admit:                 e.canAdmitREAPI,
 		DisableSandbox:        e.cfg.REAPIDisableSandbox,
+		SubtreeMounter:        subtreeMounter,
 	})
 	if err != nil {
 		return nil, err
@@ -294,6 +316,34 @@ func (e *Engine) cladefsPeerAddr() string {
 		return addr
 	}
 	return ""
+}
+
+// cladefsEROFSAdapter is a value-type adapter (so interface equality tracks
+// the underlying *cladefs.Store pointer across daemon reconnects) exposing
+// cladefsd's raw image import and read-only ublk MountDisk/UnmountDisk RPCs to
+// reapi.CladeFSEROFSMounter.
+type cladefsEROFSAdapter struct {
+	store *cladefs.Store
+}
+
+func (a cladefsEROFSAdapter) PickRoot() string {
+	return a.store.PickRoot()
+}
+
+func (a cladefsEROFSAdapter) ImportRawImage(ctx context.Context, imagePath string, capBytes uint64) (reapi.EROFSCellRef, error) {
+	ref, err := a.store.ImportRawImage(ctx, imagePath, capBytes)
+	if err != nil {
+		return reapi.EROFSCellRef{}, err
+	}
+	return reapi.EROFSCellRef{Tenant: ref.Tenant, Cell: ref.Cell, Version: ref.Version}, nil
+}
+
+func (a cladefsEROFSAdapter) MountDisk(ctx context.Context, tenant, cell, version uint64) (string, uint64, error) {
+	return a.store.MountDisk(ctx, tenant, cell, version)
+}
+
+func (a cladefsEROFSAdapter) UnmountDisk(ctx context.Context, tenant, cell, version uint64, force bool) error {
+	return a.store.UnmountDisk(ctx, tenant, cell, version, force)
 }
 
 // RunREAPIAction executes one REAPI v2 Action dispatched from the controller.

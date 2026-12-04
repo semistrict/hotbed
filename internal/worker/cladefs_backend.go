@@ -64,6 +64,7 @@ type cladefsBackend interface {
 	// false if the worker is not told them (a machined an older daemon of
 	// hotbed's started).
 	secretsFiles() (cladefsconf.Files, bool)
+	currentStore() *cladefs.Store
 	// forgetStore forgets every cell it recorded (base images, held project
 	// bases, base cells retiring) for a daemon now on another bucket, where
 	// their IDs name nothing, or another node's cells.

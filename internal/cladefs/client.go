@@ -825,6 +825,54 @@ func (s *Store) ListCells(ctx context.Context) ([]*cladefsdv1.ListedCell, error)
 	return resp.GetStores(), nil
 }
 
+// MountDisk exposes a read-only Kind::Disk cell version on the Linux host via
+// kernel ublk (/dev/ublkbN). Re-mounting an already-mounted version is
+// idempotent and returns the same device path.
+func (s *Store) MountDisk(ctx context.Context, tenant, cell, version uint64) (device string, sizeBytes uint64, err error) {
+	if cell == 0 || version == 0 {
+		return "", 0, fmt.Errorf("cladefs: MountDisk requires non-zero cell (%d) and version (%d)", cell, version)
+	}
+	resp, err := s.api.MountDisk(ctx, &cladefsdv1.MountDiskRequest{
+		Tenant:  tenant,
+		Cell:    cell,
+		Version: version,
+	})
+	if err != nil {
+		return "", 0, mapErr(fmt.Sprintf("mount disk %d/%d@%d", tenant, cell, version), err)
+	}
+	return resp.GetDevice(), resp.GetSize(), nil
+}
+
+// UnmountDisk detaches a previously mounted read-only ublk disk version.
+// Unmounting an already-absent version returns nil (idempotent).
+func (s *Store) UnmountDisk(ctx context.Context, tenant, cell, version uint64, force bool) error {
+	if cell == 0 || version == 0 {
+		return nil
+	}
+	_, err := s.api.UnmountDisk(ctx, &cladefsdv1.UnmountDiskRequest{
+		Tenant:  tenant,
+		Cell:    cell,
+		Version: version,
+		Force:   force,
+	})
+	if err != nil {
+		if isNotFound(err) {
+			return nil
+		}
+		return mapErr(fmt.Sprintf("unmount disk %d/%d@%d", tenant, cell, version), err)
+	}
+	return nil
+}
+
+// ListMountedDisks returns all read-only ublk disks currently served by cladefsd.
+func (s *Store) ListMountedDisks(ctx context.Context) ([]*cladefsdv1.MountedDisk, error) {
+	resp, err := s.api.ListMountedDisks(ctx, &cladefsdv1.ListMountedDisksRequest{})
+	if err != nil {
+		return nil, mapErr("list mounted disks", err)
+	}
+	return resp.GetDisks(), nil
+}
+
 // DecommissionHost retires ephemeral cell references left by a permanently lost
 // host incarnation.
 func (s *Store) DecommissionHost(ctx context.Context, incarnation uint64) (retired, left uint64, err error) {
@@ -853,6 +901,23 @@ func (s *Store) Incarnation(ctx context.Context) (uint64, error) {
 // there: never made, deleted, or its head marked deleted.
 func IsGone(err error) bool {
 	return errors.Is(err, storage.ErrNotFound) || isNotFound(err) || isDeleted(err)
+}
+
+// IsNotSupported reports whether err says cladefsd does not support the
+// operation on this host or daemon build (ENOTSUP or gRPC Unimplemented, e.g.
+// missing /dev/ublk-control or an older cladefsd before MountDisk).
+func IsNotSupported(err error) bool {
+	if errors.Is(err, syscall.ENOTSUP) {
+		return true
+	}
+	if errno, ok := cladefsdv1.ErrnoOf(err); ok && errno == cladefsdv1.ENOTSUP {
+		return true
+	}
+	var st interface{ GRPCStatus() *status.Status }
+	if errors.As(err, &st) && st.GRPCStatus().Code() == codes.Unimplemented {
+		return true
+	}
+	return status.Code(err) == codes.Unimplemented
 }
 
 // IsResourceExhausted reports whether err says cladefsd refused the request

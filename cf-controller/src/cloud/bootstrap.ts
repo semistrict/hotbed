@@ -142,7 +142,10 @@ export DEBIAN_FRONTEND=noninteractive
 # linux-generic-hwe-24.04 upgrades Vultr's Ubuntu 24.04 GA 6.8 kernel to 6.9+
 # (7.0 HWE), which provides pidfs for cladefsd's ServeMemory Mappings backend.
 apt-get -o DPkg::Lock::Timeout=900 update -qq
-apt-get -o DPkg::Lock::Timeout=900 install -y -qq git xfsprogs nftables ca-certificates curl python3 linux-generic-hwe-24.04
+apt-get -o DPkg::Lock::Timeout=900 install -y -qq git xfsprogs erofs-utils nftables ca-certificates curl python3 linux-generic-hwe-24.04
+printf 'ublk_drv\nerofs\n' > /etc/modules-load.d/hotbed-reapi.conf
+modprobe ublk_drv || true
+modprobe erofs || true
 
 step "guarding the public network"
 # Workers listen on nothing: drop what comes in on the public interface but
