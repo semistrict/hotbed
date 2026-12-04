@@ -94,6 +94,8 @@ type REAPIConfig struct {
 	CacheTTLDays            *int    `json:"cacheTtlDays,omitempty"`
 	MaxActionTimeoutSeconds *int    `json:"maxActionTimeoutSeconds,omitempty"`
 	DefaultContainerImage   *string `json:"defaultContainerImage,omitempty"`
+	// Dir holds the L1 CAS, action scratch and images (default <state>/reapi).
+	Dir *string `json:"dir,omitempty"`
 }
 
 // ManagedHostConfig records host-level Linux systemd units and paths owned by

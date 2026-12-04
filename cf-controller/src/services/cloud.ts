@@ -7,6 +7,7 @@
 import type { ServiceImpl } from "@connectrpc/connect";
 import { create } from "@bufbuild/protobuf";
 import {
+	CladefsPeerTLSSchema,
 	CladefsSecretsSchema,
 	CloudNodeSchema,
 	CloudNodeState,
@@ -23,9 +24,11 @@ import {
 	ReportCloudBootResponseSchema,
 	StampSchema,
 	WorkerConfigSchema,
+	WorkerREAPIConfigSchema,
 	WorkerVMConfigSchema,
 	WorkspaceState,
 	BaseState,
+	type CladefsPeerTLS,
 	type CloudNode,
 	type HeartbeatRequest,
 	type ManagedArtifact,
@@ -52,10 +55,25 @@ export const CLOUD_SECRETS: Record<string, string> = {
 	"cladefs-master-key": "The cladefs master key file (a host's /etc/cladefs/master-key).",
 	"ssh-authorized-keys":
 		"Optional: public keys (authorized_keys lines) that may SSH in as root to cloud nodes made after it is set, keys only; without it no cloud node listens on port 22.",
+	"cladefs-peer-ca":
+		"Optional, with cladefs-peer-cert and cladefs-peer-key: the hosts' peer CA certificate (a host's /etc/cladefs/peer-tls/ca.crt). With all three, cloud nodes made after serve and fetch parts from peers on port 9185.",
+	"cladefs-peer-cert":
+		"Optional, with cladefs-peer-ca and cladefs-peer-key: a peer certificate that CA signed for cladefs-peer (a host's /etc/cladefs/peer-tls/peer.crt).",
+	"cladefs-peer-key":
+		"Optional, with cladefs-peer-ca and cladefs-peer-cert: that certificate's private key (a host's /etc/cladefs/peer-tls/peer.key).",
 };
 
 /** The secrets no cloud node is made without. */
 const REQUIRED_CLOUD_SECRETS = ["vultr", "cladefsd-env", "cladefs-master-key"];
+
+/** The secrets that, all three set, put cloud nodes in the cladefs peer mesh. */
+export const PEER_TLS_CLOUD_SECRETS = ["cladefs-peer-ca", "cladefs-peer-cert", "cladefs-peer-key"];
+/** The file under a host's peer-tls directory each peer secret is. */
+const PEER_TLS_FILES: Record<string, string> = {
+	"cladefs-peer-ca": "ca.crt",
+	"cladefs-peer-cert": "peer.crt",
+	"cladefs-peer-key": "peer.key",
+};
 
 /**
  * What cloud create takes when not told: the first of these in stock in its
@@ -236,6 +254,27 @@ export interface CloudServiceBundle {
 
 export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): CloudServiceBundle {
 	const secret = (name: string): string => ctrl.store.cloud.secret(name)?.value ?? "";
+	/**
+	 * The cluster's cladefs peer credentials, when all three secrets are set;
+	 * undefined when none is. Some but not all set is a mistake no cloud node
+	 * should be made with.
+	 */
+	const peerTLS = (): CladefsPeerTLS | undefined => {
+		const [caCrt, peerCrt, peerKey] = PEER_TLS_CLOUD_SECRETS.map(secret);
+		if (caCrt && peerCrt && peerKey) {
+			return create(CladefsPeerTLSSchema, { caCrt, peerCrt, peerKey });
+		}
+		const unset = PEER_TLS_CLOUD_SECRETS.filter((name) => !secret(name));
+		if (unset.length < PEER_TLS_CLOUD_SECRETS.length) {
+			throw hotbedError(
+				ErrorCode.NotInitialized,
+				`the cladefs peer credentials are incomplete: ${unset.join(", ")} ${unset.length > 1 ? "are" : "is"} not set`,
+			).withSuggestion(
+				`${unset.map((m) => `hotbed cloud set-secret ${m} --file FILE`).join("; ")}, or remove the others (hotbed cloud rm-secret NAME)`,
+			);
+		}
+		return undefined;
+	};
 	/** Every server of this cluster's carries it: the sweep deletes one no cloud node owns. */
 	const tag = `hotbed-${ctrl.clusterId}`;
 	const labelOf = (hostname: string) => `hotbed ${hostname}`;
@@ -546,6 +585,7 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 					`cloud nodes need the secret${missing.length > 1 ? "s" : ""} ${missing.join(", ")}`,
 				).withSuggestion(missing.map((m) => `hotbed cloud set-secret ${m} --file FILE`).join("; "));
 			}
+			const peerMesh = peerTLS() !== undefined;
 			const build = ctrl.builds.buildFor("linux", CLOUD_ARCH);
 			if (!build) {
 				throw hotbedError(
@@ -607,6 +647,7 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 				cladefsd,
 				firecracker,
 				sshKeys: secret("ssh-authorized-keys"),
+				peerMesh,
 			});
 			// Recorded before it is ordered: an order whose answer is lost is
 			// found by its label, and a server no node owns is swept.
@@ -815,6 +856,18 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 					}
 				}
 			}
+			if (PEER_TLS_CLOUD_SECRETS.includes(name)) {
+				const want =
+					name === "cladefs-peer-key"
+						? /-----BEGIN [A-Z ]*PRIVATE KEY-----/
+						: /-----BEGIN CERTIFICATE-----/;
+				if (!want.test(value)) {
+					throw hotbedError(
+						ErrorCode.InvalidArgs,
+						`${name} is no PEM ${name === "cladefs-peer-key" ? "private key" : "certificate"}`,
+					).withSuggestion(`give it a host's /etc/cladefs/peer-tls/${PEER_TLS_FILES[name]}`);
+				}
+			}
 			if (name === "vultr") {
 				refuseKeyChangeWhileLive("replacing");
 				// A key that does not work is refused now, not at the first create.
@@ -872,6 +925,7 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 			return create(CladefsSecretsSchema, {
 				cladefsdEnv: secret("cladefsd-env"),
 				masterKey: secret("cladefs-master-key"),
+				peerTls: peerTLS(),
 			});
 		},
 
@@ -891,7 +945,13 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 							cladefsControlSock: CLADEFSD_CONTROL_SOCK,
 							cladefsVmSock: CLADEFSD_VM_SOCK,
 							cellRoot: req.cellRoot,
+							// Its worker reports it in heartbeats, which puts it
+							// among every node's cladefs peers (Heartbeat's cladefsPeers).
+							cladefsPeerAddr: req.cladefsPeerAddr || undefined,
 						}),
+						reapi: req.reapiDir
+							? create(WorkerREAPIConfigSchema, { dir: req.reapiDir })
+							: undefined,
 					}),
 					{ replace: true, ifRevision: 0n, updatedBy: n.hostname, nowMs: ctrl.now() },
 				);

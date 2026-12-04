@@ -114,6 +114,15 @@ func (e *Engine) startREAPI() (*workerREAPI, error) {
 	}
 
 	reapiDir := filepath.Join(e.cfg.Dir, "reapi")
+	if rcfg != nil && rcfg.Dir != nil && *rcfg.Dir != "" {
+		// A cloud node points this at its fast NVMe (cf-controller's
+		// bootstrap.ts): the cache and the action roots linking from it
+		// must share one filesystem, so both live under it.
+		reapiDir = *rcfg.Dir
+		if !filepath.IsAbs(reapiDir) {
+			return nil, fmt.Errorf("REAPI dir %q is not an absolute path", reapiDir)
+		}
+	}
 	var maxLocalBytes uint64
 	if rcfg != nil && rcfg.MaxLocalCacheBytes != nil {
 		maxLocalBytes = *rcfg.MaxLocalCacheBytes

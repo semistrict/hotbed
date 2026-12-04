@@ -236,11 +236,17 @@ type cloudBoot struct {
 }
 
 func (b cloudBoot) report(step, errText, cellRoot string) error {
+	return b.send(&pb.ReportCloudBootRequest{Step: step, Error: errText, CellRoot: cellRoot})
+}
+
+// send sends req as the boot's ReportCloudBoot, for this boot's host.
+func (b cloudBoot) send(req *pb.ReportCloudBootRequest) error {
 	conn, err := api.Dial(strings.TrimPrefix(b.c.ctrlSrv.URL, "http://"), api.DefaultPort, http.DefaultClient, api.AuthInterceptor(b.token, "wfirstboot", b.hostname))
 	if err != nil {
 		return err
 	}
-	_, err = hotbedv1connect.NewCloudServiceClient(conn).ReportCloudBoot(b.c.t.Context(), &pb.ReportCloudBootRequest{Hostname: b.hostname, Step: step, Error: errText, CellRoot: cellRoot})
+	req.Hostname = b.hostname
+	_, err = hotbedv1connect.NewCloudServiceClient(conn).ReportCloudBoot(b.c.t.Context(), req)
 	return err
 }
 
@@ -255,6 +261,13 @@ func (b cloudBoot) takeSecrets() (*pb.CladefsSecrets, error) {
 // join joins as its worker and beats once, so it is online, and returns a
 // heartbeat as that worker reporting activity in flight.
 func (b cloudBoot) join() (beat func(*pb.NodeActivity)) {
+	beatWith := b.joinAs()
+	return func(a *pb.NodeActivity) { beatWith(&pb.HeartbeatRequest{Activity: a}) }
+}
+
+// joinAs joins as its worker and beats once, so it is online, and returns a
+// heartbeat as that worker sending req (its cluster and resources filled in).
+func (b cloudBoot) joinAs() (beat func(req *pb.HeartbeatRequest) *pb.HeartbeatResponse) {
 	b.c.t.Helper()
 	const nodeID = "wcloudnode1"
 	addr := strings.TrimPrefix(b.c.ctrlSrv.URL, "http://")
@@ -270,17 +283,17 @@ func (b cloudBoot) join() (beat func(*pb.NodeActivity)) {
 	if err != nil {
 		b.c.t.Fatal(err)
 	}
-	beat = func(a *pb.NodeActivity) {
+	beat = func(req *pb.HeartbeatRequest) *pb.HeartbeatResponse {
 		b.c.t.Helper()
-		if _, err := as.Heartbeat(b.c.t.Context(), &pb.HeartbeatRequest{
-			ClusterId: joined.ClusterId,
-			Resources: &pb.Resources{Arch: "amd64", Cpus: 12, MemoryBytes: 32 << 30, Os: "linux"},
-			Activity:  a,
-		}); err != nil {
+		req.ClusterId = joined.ClusterId
+		req.Resources = &pb.Resources{Arch: "amd64", Cpus: 12, MemoryBytes: 32 << 30, Os: "linux"}
+		resp, err := as.Heartbeat(b.c.t.Context(), req)
+		if err != nil {
 			b.c.t.Fatal(err)
 		}
+		return resp
 	}
-	beat(nil)
+	beat(&pb.HeartbeatRequest{})
 	return beat
 }
 
@@ -323,7 +336,7 @@ func newCloudCluster(t *testing.T) (*cluster, *fakeVultr) {
 func TestCloudNodeLifecycle(t *testing.T) {
 	c, vultr := newCloudCluster(t)
 
-	if code, out, stderr := c.hotbed("cloud", "secrets"); code != 0 || out != "vultr                 not set\ncladefsd-env          not set\ncladefs-master-key    not set\nssh-authorized-keys   not set\n" {
+	if code, out, stderr := c.hotbed("cloud", "secrets"); code != 0 || out != "vultr                 not set\ncladefsd-env          not set\ncladefs-master-key    not set\nssh-authorized-keys   not set\ncladefs-peer-ca       not set\ncladefs-peer-cert     not set\ncladefs-peer-key      not set\n" {
 		t.Fatalf("cloud secrets: exit %d, stdout %q, stderr %q", code, out, stderr)
 	}
 	if _, e := c.fails("cloud", "create"); e == nil || e.Code != api.CodeNotInitialized || e.Message != "cloud nodes need the secrets vultr, cladefsd-env, cladefs-master-key" {
@@ -342,7 +355,7 @@ func TestCloudNodeLifecycle(t *testing.T) {
 	var secrets pb.ListCloudSecretsResponse
 	c.ok(&secrets, "cloud", "secrets")
 	for _, s := range secrets.Secrets {
-		if !s.Set && s.Name != "ssh-authorized-keys" {
+		if !s.Set && slices.Contains([]string{"vultr", "cladefsd-env", "cladefs-master-key"}, s.Name) {
 			t.Fatalf("secret %s is not set after set-secret", s.Name)
 		}
 	}
@@ -443,6 +456,9 @@ func TestCloudNodeLifecycle(t *testing.T) {
 	if !strings.Contains(script, "TakeCloudBootSecrets") || !strings.Contains(script, "ip daddr 169.254.169.254 drop") {
 		t.Error("the first-boot script neither takes its secrets from the controller nor shuts VMs off from the metadata service")
 	}
+	if !strings.Contains(script, "\nPEER_MESH=0\n") {
+		t.Error("the first-boot script joins the cladefs peer mesh with no peer credentials set")
+	}
 	boot := cloudBoot{c: c, hostname: host, token: bootScriptValue(t, script, "TOKEN")}
 	if !strings.HasPrefix(boot.token, "hbj_") {
 		t.Fatalf("the first-boot script's token is %q, want a join token", boot.token)
@@ -484,7 +500,7 @@ func TestCloudNodeLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if taken.CladefsdEnv != strings.TrimSpace(cloudEnvSecret) || taken.MasterKey != "master-key-bytes" {
+	if taken.CladefsdEnv != strings.TrimSpace(cloudEnvSecret) || taken.MasterKey != "master-key-bytes" || taken.PeerTls != nil {
 		t.Fatalf("the first boot took %+v", taken)
 	}
 
@@ -537,6 +553,104 @@ func TestCloudNodeLifecycle(t *testing.T) {
 	c.ok(&cfg, "config", "show", host)
 	if len(cfg.Nodes) != 0 {
 		t.Fatalf("config show %s once its server is gone still has its VM config: %+v", host, cfg.Nodes)
+	}
+}
+
+const (
+	testPeerCA   = "-----BEGIN CERTIFICATE-----\nTESTCA\n-----END CERTIFICATE-----"
+	testPeerCert = "-----BEGIN CERTIFICATE-----\nTESTPEER\n-----END CERTIFICATE-----"
+	testPeerKey  = "-----BEGIN PRIVATE KEY-----\nTESTKEY\n-----END PRIVATE KEY-----"
+)
+
+// With the cluster's cladefs peer credentials (all three secrets), a cloud
+// node joins the peer mesh: its first boot takes the credentials, opens the
+// peer port alone, writes [peers] at its public address, and reports that
+// address, which becomes its VM config and, once its worker beats with it,
+// every node's cladefs peer. Its REAPI cache goes on its first data NVMe.
+func TestCloudNodeJoinsCladefsPeerMesh(t *testing.T) {
+	c, vultr := newCloudCluster(t)
+	c.setCloudSecrets()
+	c.okIn(cloudSystemConfig, nil, "config", "set")
+
+	if _, e := c.failsIn("not a key\n", "cloud", "set-secret", "cladefs-peer-key", "--file", "-"); e == nil || e.Code != api.CodeInvalidArgs || e.Message != "cladefs-peer-key is no PEM private key" {
+		t.Fatalf("set-secret cladefs-peer-key with no PEM key = %+v, want INVALID_ARGS", e)
+	}
+	c.okIn(testPeerCA+"\n", nil, "cloud", "set-secret", "cladefs-peer-ca", "--file", "-")
+	if _, e := c.fails("cloud", "create"); e == nil || e.Code != api.CodeNotInitialized || e.Message != "the cladefs peer credentials are incomplete: cladefs-peer-cert, cladefs-peer-key are not set" {
+		t.Fatalf("cloud create with one of three peer secrets = %+v, want NOT_INITIALIZED", e)
+	}
+	c.okIn(testPeerCert+"\n", nil, "cloud", "set-secret", "cladefs-peer-cert", "--file", "-")
+	c.okIn(testPeerKey+"\n", nil, "cloud", "set-secret", "cladefs-peer-key", "--file", "-")
+
+	var made pb.CloudNode
+	c.ok(&made, "cloud", "create")
+	script := vultr.bootScript()
+	for _, want := range []string{
+		"\nPEER_MESH=1\n",
+		"\nPEER_PORT=9185\n",
+		"\nPEER_TLS_DIR=/etc/cladefs/peer-tls\n",
+		`PEER_RULE="tcp dport $PEER_PORT accept"`,
+		`${PEER_RULE:+iifname "$PUB" $PEER_RULE}`,
+		"  REAPI_DIR=/mnt/cladefs0/hotbed-reapi\n",
+		`"[peers]",`,
+		`report "configuring the worker" "" "$(under cells/hotbed)" "$PEER_ADDR" "$REAPI_DIR"`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("the first-boot script lacks %q", want)
+		}
+	}
+	for _, secret := range []string{"TESTCA", "TESTPEER", "TESTKEY"} {
+		if strings.Contains(script, secret) {
+			t.Errorf("the first-boot script holds the peer secret %q", secret)
+		}
+	}
+	checkBootPython(t, script)
+
+	boot := cloudBoot{c: c, hostname: made.Hostname, token: bootScriptValue(t, script, "TOKEN")}
+	const peerAddr, reapiDir = "203.0.113.7:9185", "/mnt/cladefs0/hotbed-reapi"
+	if err := boot.send(&pb.ReportCloudBootRequest{
+		Step:            "configuring the worker",
+		CellRoot:        "/var/lib/cladefsd/cells/hotbed:/mnt/cladefs0/cladefsd/cells/hotbed",
+		CladefsPeerAddr: peerAddr,
+		ReapiDir:        reapiDir,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var cfg pb.GetWorkerConfigResponse
+	c.ok(&cfg, "config", "show", made.Hostname)
+	if got := cfg.GetEffective().GetVm().GetCladefsPeerAddr(); got != peerAddr {
+		t.Errorf("the cloud node's VM config's cladefs_peer_addr is %q, want %q", got, peerAddr)
+	}
+	if got := cfg.GetEffective().GetReapi().GetDir(); got != reapiDir {
+		t.Errorf("the cloud node's REAPI config's dir is %q, want %q", got, reapiDir)
+	}
+
+	taken, err := boot.takeSecrets()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tls := taken.GetPeerTls(); tls.GetCaCrt() != testPeerCA || tls.GetPeerCrt() != testPeerCert || tls.GetPeerKey() != testPeerKey {
+		t.Fatalf("the first boot took peer credentials %+v", tls)
+	}
+
+	beat := boot.joinAs()
+	if peers := beat(&pb.HeartbeatRequest{CladefsPeerAddr: peerAddr}).GetCladefsPeers(); !slices.Contains(peers, peerAddr) {
+		t.Fatalf("the heartbeat's cladefs peers %v leave out the cloud node's %s", peers, peerAddr)
+	}
+}
+
+// checkBootPython compiles the Python the first boot writes cladefs's files
+// with (it runs inside the script's single quotes, so one apostrophe ends it).
+func checkBootPython(t *testing.T, script string) {
+	t.Helper()
+	m := regexp.MustCompile(`(?s)python3 -Ic '\n(import grp.*?)\n' "\$\{roots\[@\]\}"`).FindStringSubmatch(script)
+	if m == nil {
+		t.Fatal("the first-boot script writes cladefs's files with no Python program")
+	}
+	cmd := exec.Command("python3", "-Ic", "import sys; compile(sys.stdin.read(), 'bootstrap', 'exec')")
+	cmd.Stdin = strings.NewReader(m[1])
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("the first boot's Python does not compile: %v: %s", err, out)
 	}
 }
 

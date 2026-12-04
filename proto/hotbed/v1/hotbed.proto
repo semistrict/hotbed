@@ -1212,6 +1212,10 @@ message WorkerREAPIConfig {
   // Optional default OCI container image rootfs for actions that do not specify
   // platform property container-image.
   optional string default_container_image = 10;
+  // Directory for the L1 CAS cache, action scratch and container images
+  // (default: <worker state dir>/reapi). Point it at a fast local NVMe
+  // filesystem: actions hardlink inputs from the cache, so both share it.
+  optional string dir = 11;
 }
 
 message GetWorkerConfigRequest {
@@ -8856,6 +8860,15 @@ message ReportCloudBootRequest {
   // colon-separated), once its disks are set up: the controller makes it
   // the node's VM config before the worker first asks for one.
   string cell_root = 4;
+  // With cell_root: the HOST:PORT its cladefsd serves peers at, set only
+  // when the cluster has peer credentials (CladefsSecrets.peer_tls). It
+  // becomes the node's VM config's cladefs_peer_addr, which its worker
+  // reports in heartbeats so the fleet's daemons add it as a peer.
+  string cladefs_peer_addr = 5;
+  // With cell_root: the directory on a fast data disk for the worker's
+  // REAPI cache and action scratch. It becomes the node's REAPI config's
+  // dir; empty keeps the default under the worker's state.
+  string reapi_dir = 6;
 }
 
 message ReportCloudBootResponse {}
@@ -8873,6 +8886,23 @@ message CladefsSecrets {
   string cladefsd_env = 1;
   // The cladefs master key file.
   string master_key = 2;
+  // The hosts' peer mutual-TLS credentials, given only to a cloud node's
+  // first boot (TakeCloudBootSecrets), and only when the cluster has all
+  // three cloud secrets cladefs-peer-ca, cladefs-peer-cert and
+  // cladefs-peer-key.
+  CladefsPeerTLS peer_tls = 3;
+}
+
+// The credentials cladefs daemons authenticate each other with
+// (CLADEFSD_PEER_TLS / [peers].tls_dir): the hosts' CA and a certificate it
+// signed for cladefs-peer, with its key, all PEM.
+message CladefsPeerTLS {
+  // ca.crt: the hosts' CA certificate.
+  string ca_crt = 1;
+  // peer.crt: a certificate the CA signed, for cladefs-peer.
+  string peer_crt = 2;
+  // peer.key: that certificate's private key.
+  string peer_key = 3;
 }
 
 message GetCladefsSecretsRequest {

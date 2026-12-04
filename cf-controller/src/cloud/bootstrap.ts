@@ -10,6 +10,14 @@
 // it shuts the metadata service off from workspace VMs and from every user
 // but root. Every value goes in base64, so none can break out of the
 // script's quoting.
+//
+// With the cluster's cladefs peer credentials (BootstrapSpec.peerMesh), its
+// daemon serves and fetches parts of the bucket's objects from the fleet's
+// other daemons: the credentials go to /etc/cladefs/peer-tls, cladefs.toml
+// gets [peers] at its public address, the guard opens that one port (every
+// call on it mutually authenticated by the hosts' CA), and its worker reports
+// the address so the controller adds it to every node's peers. Its worker's
+// REAPI cache and action scratch go on its first data NVMe when it has one.
 
 /** A binary the script downloads: from url, or from the controller's path with the join token. */
 export interface BootArtifact {
@@ -28,7 +36,20 @@ export interface BootstrapSpec {
 	firecracker: BootArtifact;
 	/** authorized_keys lines that may SSH in as root; empty keeps port 22 shut. */
 	sshKeys: string;
+	/**
+	 * Whether the cluster has cladefs peer credentials, which
+	 * TakeCloudBootSecrets then gives (CladefsSecrets.peer_tls): the node
+	 * joins the peer mesh, and its first boot fails without them.
+	 */
+	peerMesh: boolean;
 }
+
+/** The port a cladefs daemon serves its peers on, as the fleet's hand-set hosts do. */
+export const CLADEFS_PEER_PORT = 9185;
+/** Where a node keeps the peer credentials ([peers].tls_dir). */
+export const CLADEFS_PEER_TLS_DIR = "/etc/cladefs/peer-tls";
+/** The REAPI directory under a node's first data disk's mount. */
+export const REAPI_DIR_ON_NVME = "/mnt/cladefs0/hotbed-reapi";
 
 /** The unprivileged user its commands run as. */
 export const CLOUD_COMMAND_USER = "hotbed";
@@ -63,6 +84,9 @@ ${artifactVars("CLADEFSD", s.cladefsd)}
 ${artifactVars("FIRECRACKER", s.firecracker)}
 CMD_USER=${CLOUD_COMMAND_USER}
 SSH_KEYS=$(d '${b64(s.sshKeys.trim())}')
+PEER_MESH=${s.peerMesh ? 1 : 0}
+PEER_PORT=${CLADEFS_PEER_PORT}
+PEER_TLS_DIR=${CLADEFS_PEER_TLS_DIR}
 STEP=starting
 
 json() { python3 -Ic 'import json, sys; print(json.dumps(sys.argv[1]))' "$1"; }
@@ -71,9 +95,10 @@ call() {
   curl -fsS -m 30 --retry 5 --retry-all-errors -X POST "$CTRL/hotbed.v1.CloudService/$1" \\
     -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' --data-binary "$2"
 }
-# report STEP [ERROR [CELL_ROOT]]: tells the controller how far it got.
+# report STEP [ERROR [CELL_ROOT PEER_ADDR REAPI_DIR]]: tells the controller
+# how far it got (and, with CELL_ROOT, the worker's config).
 report() {
-  call ReportCloudBoot "{\\"hostname\\":$(json "$HOST"),\\"step\\":$(json "$1"),\\"error\\":$(json "\${2:-}"),\\"cellRoot\\":$(json "\${3:-}")}" >/dev/null
+  call ReportCloudBoot "{\\"hostname\\":$(json "$HOST"),\\"step\\":$(json "$1"),\\"error\\":$(json "\${2:-}"),\\"cellRoot\\":$(json "\${3:-}"),\\"cladefsPeerAddr\\":$(json "\${4:-}"),\\"reapiDir\\":$(json "\${5:-}")}" >/dev/null
 }
 step() { STEP=$1; echo "== $(date -Is) $1"; report "$1" || true; }
 trap 'rc=$?; report "$STEP" "exit $rc: $(tail -n 12 /var/log/hotbed-bootstrap.log | tr -d "\\r")" || true' ERR
@@ -121,8 +146,9 @@ apt-get -o DPkg::Lock::Timeout=900 install -y -qq git xfsprogs nftables ca-certi
 
 step "guarding the public network"
 # Workers listen on nothing: drop what comes in on the public interface but
-# replies (and ssh, when it has keys). The metadata service, which serves the join token as user data,
-# is for root alone: neither a workspace VM (forwarded) nor another user may
+# replies (and ssh, when it has keys, and the cladefs peer port in the mesh).
+# The metadata service, which serves the join token as user data, is for
+# root alone: neither a workspace VM (forwarded) nor another user may
 # reach it. The VMs' NAT to anywhere else is left alone.
 # Vultr's image enables ufw, whose forward policy (DROP) drops every
 # workspace VM's traffic; this guard does its job instead.
@@ -131,12 +157,24 @@ if command -v ufw >/dev/null; then
   systemctl disable --now ufw.service
 fi
 PUB=$(ip -o route get 1.1.1.1 | awk '{for (i = 1; i < NF; i++) if ($i == "dev") print $(i + 1)}')
+# Peers reach its daemon at its public address; the port accepts only
+# callers whose certificate the hosts' CA signed (mutual TLS, cladefsd).
+if [[ $PEER_MESH == 1 ]]; then
+  PEER_IP=$(ip -o route get 1.1.1.1 | awk '{for (i = 1; i < NF; i++) if ($i == "src") print $(i + 1)}')
+  [[ -n $PEER_IP ]] || { echo "no source address on $PUB for the peer port"; false; }
+  PEER_ADDR="$PEER_IP:$PEER_PORT"
+  PEER_RULE="tcp dport $PEER_PORT accept"
+else
+  PEER_ADDR=""
+  PEER_RULE=""
+fi
 cat > /etc/nftables-hotbed.conf <<EOF
 table inet hotbed_guard {
   chain input {
     type filter hook input priority 0; policy accept;
     iifname "$PUB" ct state established,related accept
     \${SSH_RULE:+iifname "$PUB" $SSH_RULE}
+    \${PEER_RULE:+iifname "$PUB" $PEER_RULE}
     iifname "$PUB" drop
   }
   chain forward {
@@ -151,7 +189,7 @@ table inet hotbed_guard {
 EOF
 cat > /etc/systemd/system/hotbed-guard.service <<'EOF'
 [Unit]
-Description=Guard a hotbed cloud node's network: no inbound connections, metadata for root alone
+Description=Guard a hotbed cloud node's network: no inbound connections but ssh and cladefs peers, metadata for root alone
 # Early, as nftables.service is: before the network comes up, with none of
 # the default dependencies that would order it after units needing the network.
 DefaultDependencies=no
@@ -187,6 +225,14 @@ for dev in $(lsblk -dnpo NAME,TYPE | awk '$2 == "disk" && $1 !~ /zram|loop/ {pri
   mount "$mnt"
   roots+=("$mnt/cladefsd")
 done
+# The worker's REAPI cache and action scratch go on the first data disk, not
+# the OS disk: actions hardlink their inputs from the cache, thousands a second.
+if [[ $n -gt 0 ]]; then
+  REAPI_DIR=${REAPI_DIR_ON_NVME}
+  install -d -m 0755 "$REAPI_DIR"
+else
+  REAPI_DIR=""
+fi
 join() { local IFS=:; echo "$*"; }
 under() { local out=() r; for r in "\${roots[@]}"; do out+=("$r/$1"); done; join "\${out[@]}"; }
 
@@ -215,10 +261,10 @@ install -m 0600 /dev/null /etc/cladefs/cladefsd.env
 install -m 0600 /dev/null /etc/cladefs/master-key
 install -m 0640 -o root -g cladefsd /dev/null /etc/cladefs/cladefs.toml
 # The secrets go from the controller's answer to their files, never to the log.
-# Also emit /etc/cladefs/cladefs.toml with [bucket].url from cladefsd.env and
-# every mounted NVMe root as a [[disks]] entry.
-call TakeCloudBootSecrets "{\\"hostname\\":$(json "$HOST")}" | python3 -Ic '
-import json, sys
+# Also emit /etc/cladefs/cladefs.toml with [bucket].url from cladefsd.env,
+# every mounted NVMe root as a [[disks]] entry, and [peers] in the peer mesh.
+call TakeCloudBootSecrets "{\\"hostname\\":$(json "$HOST")}" | PEER_ADDR=$PEER_ADDR PEER_TLS_DIR=$PEER_TLS_DIR python3 -Ic '
+import grp, json, os, pwd, sys
 s = json.load(sys.stdin)
 env, key = s.get("cladefsdEnv", ""), s.get("masterKey", "")
 if not env or not key:
@@ -227,6 +273,25 @@ with open("/etc/cladefs/cladefsd.env", "w") as f:
     f.write(env if env.endswith("\\n") else env + "\\n")
 with open("/etc/cladefs/master-key", "w") as f:
     f.write(key)
+peer_addr, tls_dir = os.environ["PEER_ADDR"], os.environ["PEER_TLS_DIR"]
+if peer_addr:
+    tls = s.get("peerTls") or {}
+    files = {"ca.crt": tls.get("caCrt", ""), "peer.crt": tls.get("peerCrt", ""), "peer.key": tls.get("peerKey", "")}
+    if not all(files.values()):
+        sys.exit("the controller gave no cladefs peer credentials")
+    uid, gid = pwd.getpwnam("cladefsd").pw_uid, grp.getgrnam("cladefsd").gr_gid
+    os.makedirs(tls_dir, mode=0o750, exist_ok=True)
+    os.chown(tls_dir, 0, gid)
+    os.chmod(tls_dir, 0o750)
+    for name, text in files.items():
+        # Only the daemon user reads the key; its group reads the certificates.
+        owner, mode = (uid, 0o600) if name == "peer.key" else (0, 0o640)
+        path = os.path.join(tls_dir, name)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+        with os.fdopen(fd, "w") as f:
+            f.write(text if text.endswith("\\n") else text + "\\n")
+        os.chown(path, owner, gid)
+        os.chmod(path, mode)
 bucket = ""
 for raw in env.splitlines():
     line = raw.strip()
@@ -260,6 +325,13 @@ for i, r in enumerate(roots):
         "[[disks]]",
         f"id = \\"disk-{i}\\"",
         f"path = {json.dumps(r)}",
+        "",
+    ])
+if peer_addr:
+    lines.extend([
+        "[peers]",
+        f"address = {json.dumps(peer_addr)}",
+        f"tls_dir = {json.dumps(tls_dir)}",
         "",
     ])
 lines.extend([
@@ -364,7 +436,7 @@ step "joining"
 # The controller sets this node's VM config to these cells before the worker
 # first asks for it: this report has to land.
 STEP="sending its VM config"
-report "configuring the worker" "" "$(under cells/hotbed)"
+report "configuring the worker" "" "$(under cells/hotbed)" "$PEER_ADDR" "$REAPI_DIR"
 STEP=joining
 # Its state under /var/lib, as the fleet's hosts keep it: Firecracker runs as
 # cladefsd and opens its VMs' files there, which root's home (0700) would

@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -73,6 +74,8 @@ func TestWorkerREAPIIntegrationAndAdmissionHold(t *testing.T) {
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	objStore := &memREAPIStore{objs: map[string][]byte{}}
 	execTrue := true
+	// A cloud node puts the REAPI cache on its NVMe, outside the state dir.
+	reapiDir := filepath.Join(dir, "nvme-reapi")
 
 	store := storage.NewDir(dir)
 	eng, err := NewEngine(ctx, EngineConfig{
@@ -82,7 +85,7 @@ func TestWorkerREAPIIntegrationAndAdmissionHold(t *testing.T) {
 		Store:               store,
 		BaseImage:           fake.BaseImage(store),
 		System:              fake.NewSystem(),
-		REAPI:               &statedir.REAPIConfig{Enabled: &execTrue, ExecuteEnabled: &execTrue},
+		REAPI:               &statedir.REAPIConfig{Enabled: &execTrue, ExecuteEnabled: &execTrue, Dir: &reapiDir},
 		REAPIObjectStore:    objStore,
 		REAPIDisableSandbox: true,
 	})
@@ -90,6 +93,9 @@ func TestWorkerREAPIIntegrationAndAdmissionHold(t *testing.T) {
 		t.Fatalf("NewEngine with REAPI: %v", err)
 	}
 	defer eng.Close()
+	if want := filepath.Join(reapiDir, "reapi.sock"); eng.reapi.sockPath != want {
+		t.Fatalf("REAPI socket at %s, want %s under the configured dir", eng.reapi.sockPath, want)
+	}
 
 	// 1. Heartbeat reports REAPI enabled, accepting, with slots.
 	hb := eng.Heartbeat("cluster-1")

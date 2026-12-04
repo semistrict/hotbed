@@ -283,6 +283,10 @@ func MergeWorkerConfig(local statedir.WorkerConfig, remote *pb.WorkerConfig) sta
 			v := rr.GetDefaultContainerImage()
 			out.REAPI.DefaultContainerImage = &v
 		}
+		if rr.Dir != nil {
+			v := rr.GetDir()
+			out.REAPI.Dir = &v
+		}
 	}
 	// Top-level default_runtime overrides backend-specific default flags.
 	if remote.DefaultRuntime != nil {
@@ -707,6 +711,10 @@ func cloneREAPIConfig(in *statedir.REAPIConfig) *statedir.REAPIConfig {
 		v := *in.DefaultContainerImage
 		out.DefaultContainerImage = &v
 	}
+	if in.Dir != nil {
+		v := *in.Dir
+		out.Dir = &v
+	}
 	return out
 }
 
@@ -726,5 +734,6 @@ func reapiConfigEqual(a, b *statedir.REAPIConfig) bool {
 		ptrEqual(a.R2Prefix, b.R2Prefix) &&
 		ptrEqual(a.CacheTTLDays, b.CacheTTLDays) &&
 		ptrEqual(a.MaxActionTimeoutSeconds, b.MaxActionTimeoutSeconds) &&
-		ptrEqual(a.DefaultContainerImage, b.DefaultContainerImage)
+		ptrEqual(a.DefaultContainerImage, b.DefaultContainerImage) &&
+		ptrEqual(a.Dir, b.Dir)
 }

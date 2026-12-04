@@ -426,7 +426,7 @@ Every VM workspace automatically exposes Hotbed's native REAPI v2 gRPC endpoint 
 - **Chromium `siso`:** enable `use_remoteexec = true` (or `use_siso = true`) and run `siso ninja -C out/Release chrome` — `SISO_REAPI_*` is already set.
 - **Bazel:** `bazel --bazelrc="$HOTBED_BAZELRC" build --config=hotbed //...` (or `--remote_executor=grpc://$HOTBED_REAPI_ADDRESS --remote_instance_name="$HOTBED_REAPI_INSTANCE"`).
 - **Status & GC:** `hotbed reapi status` shows cluster slots, worker admission state, action counts, Action Cache hit rates, and CAS traffic; `hotbed reapi gc [--dry-run] [--max-age-days 14]` sweeps expired `_reapi/v2/` objects from R2 (also runs automatically on the controller's 6-hour cron).
-- **Config:** tune via `hotbed config set` under `reapi` (`enabled`, `executeEnabled`, `maxConcurrency`, `maxLocalCacheBytes`, `r2Bucket`, `r2Endpoint`, `r2Prefix`, `cacheTtlDays`, `maxActionTimeoutSeconds`, `defaultContainerImage`).
+- **Config:** tune via `hotbed config set` under `reapi` (`enabled`, `executeEnabled`, `maxConcurrency`, `maxLocalCacheBytes`, `r2Bucket`, `r2Endpoint`, `r2Prefix`, `cacheTtlDays`, `maxActionTimeoutSeconds`, `defaultContainerImage`, `dir`: where the L1 cache and action scratch live, default `<worker state>/reapi`; cloud nodes put it on their NVMe).
 
 ## Container builds (Docker + BuildKit) and Cloudflare deploys
 

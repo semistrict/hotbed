@@ -199,6 +199,12 @@ export function validateWorkerConfig(cfg: WorkerConfig, scope = ""): void {
 				`reapi.max_action_timeout_seconds must be >= 0 (got ${r.maxActionTimeoutSeconds})`,
 			);
 		}
+		if (r.dir && !r.dir.startsWith("/")) {
+			throw hotbedError(
+				ErrorCode.InvalidArgs,
+				`reapi.dir must be an absolute path (got "${r.dir}")`,
+			);
+		}
 		if (r.r2Endpoint) {
 			let parsed: URL;
 			try {
@@ -376,6 +382,7 @@ export function mergeWorkerREAPIConfig(
 	if (patch.defaultContainerImage !== undefined) {
 		out.defaultContainerImage = patch.defaultContainerImage;
 	}
+	if (patch.dir !== undefined) out.dir = patch.dir;
 	return out;
 }
 
