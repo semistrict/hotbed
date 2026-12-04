@@ -34,9 +34,23 @@ import (
 type memObjectStore struct {
 	mu      sync.Mutex
 	objects map[string][]byte
+	putKeys []string
 	gets    atomic.Int64
 	puts    atomic.Int64
 	heads   atomic.Int64
+}
+
+// putsUnder counts Puts to keys containing substr (e.g. "/ac/").
+func (m *memObjectStore) putsUnder(substr string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := 0
+	for _, k := range m.putKeys {
+		if strings.Contains(k, substr) {
+			n++
+		}
+	}
+	return n
 }
 
 func newMemObjectStore() *memObjectStore {
@@ -77,6 +91,7 @@ func (m *memObjectStore) Put(_ context.Context, key string, body io.ReadSeeker, 
 	}
 	m.mu.Lock()
 	m.objects[key] = b
+	m.putKeys = append(m.putKeys, key)
 	m.mu.Unlock()
 	return nil
 }

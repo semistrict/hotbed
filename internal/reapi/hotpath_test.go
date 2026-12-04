@@ -1,0 +1,555 @@
+package reapi
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"io/fs"
+	"net"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	re "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/proto"
+
+	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
+)
+
+// fakeClock is a settable clock for a CAS's touch throttling and R2 sighting
+// expiry. It starts on a whole second so file mtimes compare exactly.
+type fakeClock struct{ now atomic.Int64 }
+
+func newFakeClock() *fakeClock {
+	c := &fakeClock{}
+	c.now.Store(time.Now().Truncate(time.Second).UnixNano())
+	return c
+}
+
+func (c *fakeClock) Now() time.Time          { return time.Unix(0, c.now.Load()) }
+func (c *fakeClock) Advance(d time.Duration) { c.now.Add(int64(d)) }
+
+func newTestCAS(t *testing.T, remote ObjectStore) *CAS {
+	t.Helper()
+	c, err := NewCAS(CASConfig{Dir: t.TempDir(), Remote: remote})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func newTestExecutor(t *testing.T, cfg ExecutorConfig) *Executor {
+	t.Helper()
+	if cfg.WorkDir == "" {
+		cfg.WorkDir = t.TempDir()
+	}
+	cfg.ExecuteEnabled = true
+	cfg.DisableSandbox = true
+	e, err := NewExecutor(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(e.Close)
+	return e
+}
+
+// stageShellAction stores an Action running `/bin/sh -c script` over an empty
+// input root and returns its digest.
+func stageShellAction(t *testing.T, ctx context.Context, cas *CAS, script string, outputs ...string) *re.Digest {
+	t.Helper()
+	cmdRaw, err := proto.Marshal(&re.Command{Arguments: []string{"/bin/sh", "-c", script}, OutputPaths: outputs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmdDig, err := cas.PutBytes(ctx, nil, cmdRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actRaw, err := proto.Marshal(&re.Action{CommandDigest: cmdDig, InputRootDigest: EmptyDigest})
+	if err != nil {
+		t.Fatal(err)
+	}
+	actDig, err := cas.PutBytes(ctx, nil, actRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return actDig
+}
+
+func runActionReq(d *re.Digest) *pb.RunREAPIActionRequest {
+	return &pb.RunREAPIActionRequest{InstanceName: "browsish", ActionDigestHash: d.Hash, ActionDigestSize: d.SizeBytes}
+}
+
+func serveExecution(t *testing.T, srv *Server) re.ExecutionClient {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go func() { _ = srv.Serve(ctx, ln) }()
+	conn, err := grpc.NewClient(ln.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	return re.NewExecutionClient(conn)
+}
+
+// An executed action's ActionResult goes to R2 once: the executing worker
+// writes it through, and the requester only warms its own L1.
+func TestExecuteWritesActionResultToR2Once(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name         string
+		workerNodeID string
+	}{
+		{name: "dispatched to another worker", workerNodeID: "node-b"},
+		{name: "executed on the requester", workerNodeID: "node-a"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newMemObjectStore()
+			casA := newTestCAS(t, store)
+			workerCAS := newTestCAS(t, store)
+			if tc.workerNodeID == "node-a" {
+				workerCAS = casA
+			}
+			exec := newTestExecutor(t, ExecutorConfig{CAS: workerCAS, NodeID: tc.workerNodeID})
+			srv, err := NewServer(ServerConfig{CAS: casA, Dispatcher: exec, RequesterNodeID: "node-a", ExecEnabled: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			client := serveExecution(t, srv)
+
+			actDig := stageShellAction(t, ctx, casA, "echo once > out.txt", "out.txt")
+			resp := runExecuteToDone(t, ctx, client, &re.ExecuteRequest{InstanceName: "browsish", ActionDigest: actDig})
+			if resp.GetStatus().GetCode() != 0 || resp.GetResult().GetExitCode() != 0 {
+				t.Fatalf("Execute: status=%v exit=%d", resp.GetStatus(), resp.GetResult().GetExitCode())
+			}
+			if got := store.putsUnder("/ac/"); got != 1 {
+				t.Fatalf("ActionResult R2 puts = %d, want 1", got)
+			}
+			if _, err := os.Stat(casA.localACPath("browsish", actDig)); err != nil {
+				t.Fatalf("requester L1 Action Cache entry: %v", err)
+			}
+		})
+	}
+}
+
+func TestPutActionResultSkipsRepeatR2Write(t *testing.T) {
+	ctx := context.Background()
+	store := newMemObjectStore()
+	clock := newFakeClock()
+	cas := newTestCAS(t, store)
+	cas.now = clock.Now
+	actDig := DigestBytes([]byte("action"))
+	res := &re.ActionResult{ExitCode: 0, StdoutRaw: []byte("a")}
+
+	put := func() {
+		t.Helper()
+		if err := cas.PutActionResult(ctx, "browsish", actDig, res); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put()
+	put()
+	if got := store.putsUnder("/ac/"); got != 1 {
+		t.Fatalf("identical repeat: R2 AC puts = %d, want 1", got)
+	}
+	res.StdoutRaw = []byte("b")
+	put()
+	if got := store.putsUnder("/ac/"); got != 2 {
+		t.Fatalf("changed result: R2 AC puts = %d, want 2", got)
+	}
+	clock.Advance(remoteKnownTTL)
+	put()
+	if got := store.putsUnder("/ac/"); got != 3 {
+		t.Fatalf("expired sighting: R2 AC puts = %d, want 3", got)
+	}
+
+	// A result fetched from R2 is known to be there already.
+	fresh := newTestCAS(t, store)
+	got, err := fresh.GetActionResult(ctx, "browsish", actDig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fresh.PutActionResult(ctx, "browsish", actDig, got); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.putsUnder("/ac/"); got != 3 {
+		t.Fatalf("re-put of fetched result: R2 AC puts = %d, want 3", got)
+	}
+}
+
+func TestL1HitTouchIsThrottled(t *testing.T) {
+	ctx := context.Background()
+	clock := newFakeClock()
+	cas := newTestCAS(t, nil)
+	cas.now = clock.Now
+	d, err := cas.PutBytes(ctx, nil, []byte("sysroot header"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := cas.localBlobPath(d)
+	old := clock.Now().Add(-24 * time.Hour)
+	ageBlob := func() {
+		t.Helper()
+		if err := os.Chtimes(p, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hitMtime := func() time.Time {
+		t.Helper()
+		if _, err := cas.EnsureLocal(ctx, d); err != nil {
+			t.Fatal(err)
+		}
+		st, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st.ModTime()
+	}
+
+	ageBlob()
+	if got := hitMtime(); !got.Equal(clock.Now()) {
+		t.Fatalf("first hit: mtime %v, want touched to %v", got, clock.Now())
+	}
+	ageBlob()
+	clock.Advance(touchInterval - time.Second)
+	if got := hitMtime(); !got.Equal(old) {
+		t.Fatalf("hit within touchInterval: mtime %v, want untouched %v", got, old)
+	}
+	clock.Advance(time.Second)
+	if got := hitMtime(); !got.Equal(clock.Now()) {
+		t.Fatalf("hit after touchInterval: mtime %v, want touched to %v", got, clock.Now())
+	}
+}
+
+func TestWritableDirsScopedToWorkDirAndOutputs(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	for _, d := range []string{
+		"sysroot/usr/include/linux",
+		"third_party/llvm/bin",
+		"out/Release/obj/foo",
+		"out/gen",
+	} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	work := filepath.Join(root, "out/Release")
+	got := writableDirs(root, work, []string{
+		filepath.Join(work, "obj/foo/bar.o"),
+		filepath.Join(root, "out/gen"),
+		filepath.Join(root, "link/escape"),
+	})
+	want := []string{
+		root,
+		filepath.Join(root, "out"),
+		filepath.Join(root, "out/Release"),
+		filepath.Join(root, "out/Release/obj"),
+		filepath.Join(root, "out/Release/obj/foo"),
+		filepath.Join(root, "out/gen"),
+	}
+	if len(got) != len(want) {
+		t.Fatalf("writableDirs = %q, want %q", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("writableDirs = %q, want %q", got, want)
+		}
+	}
+}
+
+func TestActionTeardownDoesNotHoldSlot(t *testing.T) {
+	ctx := context.Background()
+	workDir := t.TempDir()
+	removing := make(chan string, 1)
+	release := make(chan struct{})
+	exec, err := NewExecutor(ExecutorConfig{
+		WorkDir:        workDir,
+		CAS:            newTestCAS(t, nil),
+		MaxConcurrency: 1,
+		ExecuteEnabled: true,
+		DisableSandbox: true,
+		removeAll: func(p string) error {
+			removing <- p
+			<-release
+			return os.RemoveAll(p)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := exec.RunAction(ctx, runActionReq(stageShellAction(t, ctx, exec.cfg.CAS, "echo hi > out.txt", "out.txt")))
+	if err != nil || resp.GetGrpcCode() != 0 || resp.GetExitCode() != 0 {
+		t.Fatalf("RunAction: err=%v resp=%v", err, resp)
+	}
+	trashed := <-removing
+	// The result returned and the slot is free while the delete is still blocked.
+	if n := len(exec.sem); n != 0 {
+		t.Fatalf("slot still held during teardown: %d of 1 in use", n)
+	}
+	if entries, _ := os.ReadDir(filepath.Join(workDir, "work")); len(entries) != 0 {
+		t.Fatalf("action dir left in work/: %v", entries)
+	}
+	if filepath.Dir(trashed) != filepath.Join(workDir, "trash") {
+		t.Fatalf("deleting %s, want a dir under trash/", trashed)
+	}
+	close(release)
+	exec.Close()
+	if entries, _ := os.ReadDir(filepath.Join(workDir, "trash")); len(entries) != 0 {
+		t.Fatalf("trash not drained by Close: %v", entries)
+	}
+}
+
+func TestExecutorStartupSweepsLeftoverActionDirs(t *testing.T) {
+	workDir := t.TempDir()
+	for _, d := range []string{"work/stale-exec/root/obj", "trash/half-deleted/root"} {
+		if err := os.MkdirAll(filepath.Join(workDir, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec, err := NewExecutor(ExecutorConfig{WorkDir: workDir, CAS: newTestCAS(t, nil)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec.Close()
+	for _, d := range []string{"work", "trash"} {
+		if entries, _ := os.ReadDir(filepath.Join(workDir, d)); len(entries) != 0 {
+			t.Fatalf("%s/ not swept: %v", d, entries)
+		}
+	}
+}
+
+// LinkInput relies on materializeDirectory having created every directory.
+func TestLinkInputDoesNotCreateParents(t *testing.T) {
+	ctx := context.Background()
+	cas := newTestCAS(t, nil)
+	d, err := cas.PutBytes(ctx, nil, []byte("header"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = cas.LinkInput(ctx, d, filepath.Join(t.TempDir(), "missing", "h.h"), false)
+	if !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("LinkInput into missing parent: err=%v, want fs.ErrNotExist", err)
+	}
+}
+
+// readOnly hides every method but Read, so PutStream cannot seek back over it.
+type readOnly struct{ r io.Reader }
+
+func (o readOnly) Read(p []byte) (int, error) { return o.r.Read(p) }
+
+func TestPutStreamDigestsInOnePass(t *testing.T) {
+	ctx := context.Background()
+	store := newMemObjectStore()
+	cas := newTestCAS(t, store)
+	data := bytes.Repeat([]byte("obj"), 100_000)
+	want := DigestBytes(data)
+
+	d, err := cas.PutStream(ctx, readOnly{bytes.NewReader(data)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Hash != want.Hash || d.SizeBytes != want.SizeBytes {
+		t.Fatalf("digest %s/%d, want %s/%d", d.Hash, d.SizeBytes, want.Hash, want.SizeBytes)
+	}
+	if !cas.ExistsLocal(d) {
+		t.Fatal("blob not in L1")
+	}
+	store.mu.Lock()
+	remote := store.objects[cas.remoteBlobKey(d)]
+	store.mu.Unlock()
+	if !bytes.Equal(remote, data) {
+		t.Fatalf("R2 holds %d bytes, want the %d stored", len(remote), len(data))
+	}
+	if _, err := cas.PutStream(ctx, readOnly{bytes.NewReader(data)}); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.puts.Load(); got != 1 {
+		t.Fatalf("R2 puts = %d after storing the same output twice, want 1", got)
+	}
+}
+
+func TestFindMissingTrustsRecentR2Sightings(t *testing.T) {
+	ctx := context.Background()
+	store := newMemObjectStore()
+	d, err := newTestCAS(t, store).PutBytes(ctx, nil, []byte("uploaded by another node"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock := newFakeClock()
+	cas := newTestCAS(t, store)
+	cas.now = clock.Now
+
+	find := func(wantHeads int64) {
+		t.Helper()
+		missing, err := cas.FindMissing(ctx, []*re.Digest{d})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(missing) != 0 {
+			t.Fatalf("missing = %v, want none", missing)
+		}
+		if got := store.heads.Load(); got != wantHeads {
+			t.Fatalf("R2 HEADs = %d, want %d", got, wantHeads)
+		}
+	}
+	find(1)
+	find(1)
+	clock.Advance(remoteKnownTTL)
+	find(2)
+}
+
+func TestGetDirectoryServesParsedProtoFromMemory(t *testing.T) {
+	ctx := context.Background()
+	store := newMemObjectStore()
+	raw, err := proto.Marshal(&re.Directory{Files: []*re.FileNode{{Name: "a.h", Digest: DigestBytes([]byte("a"))}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := newTestCAS(t, store).PutBytes(ctx, nil, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cas := newTestCAS(t, store)
+	first, err := cas.GetDirectory(ctx, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// With the blob gone from both tiers, only the in-memory cache can answer.
+	if err := os.Remove(cas.localBlobPath(d)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Delete(ctx, cas.remoteBlobKey(d)); err != nil {
+		t.Fatal(err)
+	}
+	second, err := cas.GetDirectory(ctx, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second != first {
+		t.Fatal("second GetDirectory did not return the cached proto")
+	}
+
+	bad, err := cas.PutBytes(ctx, nil, []byte{0xff, 0xff, 0xff})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cas.GetDirectory(ctx, bad); !errors.Is(err, ErrInvalidDirectory) {
+		t.Fatalf("GetDirectory of a non-Directory blob: err=%v, want ErrInvalidDirectory", err)
+	}
+}
+
+func TestDirCacheEvictsLeastRecentlyUsed(t *testing.T) {
+	c := newDirCache(100)
+	a, b, cc := &re.Directory{}, &re.Directory{}, &re.Directory{}
+	c.add("a", a, 40)
+	c.add("b", b, 40)
+	if _, ok := c.get("a"); !ok {
+		t.Fatal("a missing")
+	}
+	c.add("c", cc, 40) // over budget: evicts b, the least recently used
+	if _, ok := c.get("b"); ok {
+		t.Fatal("b survived eviction")
+	}
+	for _, k := range []string{"a", "c"} {
+		if _, ok := c.get(k); !ok {
+			t.Fatalf("%s evicted", k)
+		}
+	}
+	c.add("huge", &re.Directory{}, 101)
+	if _, ok := c.get("huge"); ok {
+		t.Fatal("entry larger than the whole budget was cached")
+	}
+}
+
+type countingDispatcher struct{ calls atomic.Int32 }
+
+func (d *countingDispatcher) Dispatch(context.Context, *pb.RunREAPIActionRequest) (*pb.RunREAPIActionResponse, error) {
+	d.calls.Add(1)
+	return &pb.RunREAPIActionResponse{WorkerNodeId: "remote"}, nil
+}
+
+func TestLocalFirstDispatcherSpillsWhenLocalCannotStart(t *testing.T) {
+	ctx := context.Background()
+	var admit atomic.Bool
+	admit.Store(true)
+	exec := newTestExecutor(t, ExecutorConfig{
+		CAS:            newTestCAS(t, nil),
+		NodeID:         "local",
+		MaxConcurrency: 1,
+		Admit: func() (bool, string) {
+			if !admit.Load() {
+				return false, "CPU pressure"
+			}
+			return true, ""
+		},
+	})
+	actDig := stageShellAction(t, ctx, exec.cfg.CAS, "true")
+
+	for _, tc := range []struct {
+		name      string
+		setup     func() (undo func())
+		mutate    func(*pb.RunREAPIActionRequest)
+		wantNode  string
+		wantSpill int32
+	}{
+		{name: "free slot runs locally", wantNode: "local"},
+		{
+			name: "busy slots spill",
+			setup: func() func() {
+				exec.sem <- struct{}{}
+				return func() { <-exec.sem }
+			},
+			wantNode: "remote", wantSpill: 1,
+		},
+		{
+			name: "admission hold spills",
+			setup: func() func() {
+				admit.Store(false)
+				return func() { admit.Store(true) }
+			},
+			wantNode: "remote", wantSpill: 1,
+		},
+		{
+			name:     "other ISA spills",
+			mutate:   func(r *pb.RunREAPIActionRequest) { r.Isa = "riscv64" },
+			wantNode: "remote", wantSpill: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			remote := &countingDispatcher{}
+			d := &LocalFirstDispatcher{Local: exec, Remote: remote}
+			if tc.setup != nil {
+				defer tc.setup()()
+			}
+			req := runActionReq(actDig)
+			if tc.mutate != nil {
+				tc.mutate(req)
+			}
+			resp, err := d.Dispatch(ctx, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resp.GetWorkerNodeId() != tc.wantNode || resp.GetGrpcCode() != 0 {
+				t.Fatalf("ran on %q (code %d %q), want %q", resp.GetWorkerNodeId(), resp.GetGrpcCode(), resp.GetGrpcMessage(), tc.wantNode)
+			}
+			if got := remote.calls.Load(); got != tc.wantSpill {
+				t.Fatalf("controller dispatches = %d, want %d", got, tc.wantSpill)
+			}
+		})
+	}
+}

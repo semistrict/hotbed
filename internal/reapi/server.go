@@ -9,15 +9,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"cloud.google.com/go/longrunning/autogen/longrunningpb"
 	re "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	semver "github.com/bazelbuild/remote-apis/build/bazel/semver"
-	"cloud.google.com/go/longrunning/autogen/longrunningpb"
 	"github.com/klauspost/compress/zstd"
 	"google.golang.org/genproto/googleapis/bytestream"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
@@ -402,18 +403,17 @@ func (s *Server) GetTree(req *re.GetTreeRequest, stream re.ContentAddressableSto
 			continue
 		}
 		seen[k] = struct{}{}
-		raw, err := s.cas.GetBytes(ctx, cur)
+		dir, err := s.cas.GetDirectory(ctx, cur)
 		if err != nil {
 			if errors.Is(err, ErrNotFound) {
 				return status.Errorf(codes.NotFound, "directory %s not found", cur.Hash)
 			}
+			if errors.Is(err, ErrInvalidDirectory) {
+				return status.Errorf(codes.DataLoss, "%v", err)
+			}
 			return status.Errorf(codes.Internal, "read directory %s: %v", cur.Hash, err)
 		}
-		var dir re.Directory
-		if err := proto.Unmarshal(raw, &dir); err != nil {
-			return status.Errorf(codes.DataLoss, "unmarshal directory %s: %v", cur.Hash, err)
-		}
-		dirs = append(dirs, &dir)
+		dirs = append(dirs, dir)
 		for _, sub := range dir.Directories {
 			if sub.Digest != nil {
 				queue = append(queue, sub.Digest)
@@ -443,8 +443,9 @@ type parsedResource struct {
 }
 
 // parseReadResource parses:
-//   [<instance>/]blobs/<hash>/<size>
-//   [<instance>/]compressed-blobs/<compressor>/<hash>/<size>
+//
+//	[<instance>/]blobs/<hash>/<size>
+//	[<instance>/]compressed-blobs/<compressor>/<hash>/<size>
 func parseReadResource(name string) (parsedResource, error) {
 	parts := strings.Split(strings.TrimPrefix(name, "/"), "/")
 	for i := 0; i < len(parts); i++ {
@@ -487,8 +488,9 @@ func parseReadResource(name string) (parsedResource, error) {
 }
 
 // parseWriteResource parses:
-//   [<instance>/]uploads/<uuid>/blobs/<hash>/<size>[/<optional>]
-//   [<instance>/]uploads/<uuid>/compressed-blobs/<compressor>/<hash>/<size>[/<optional>]
+//
+//	[<instance>/]uploads/<uuid>/blobs/<hash>/<size>[/<optional>]
+//	[<instance>/]uploads/<uuid>/compressed-blobs/<compressor>/<hash>/<size>[/<optional>]
 func parseWriteResource(name string) (parsedResource, error) {
 	parts := strings.Split(strings.TrimPrefix(name, "/"), "/")
 	for i := 0; i < len(parts); i++ {
@@ -874,8 +876,13 @@ func (s *Server) Execute(req *re.ExecuteRequest, stream re.Execution_ExecuteServ
 				rpcErr.Details = []*anypb.Any{pfAny}
 			}
 		}
-	} else if ar.ExitCode == 0 && !action.GetDoNotCache() && !resp.GetCachedResult() {
-		_ = s.cas.PutActionResult(ctx, req.GetInstanceName(), actionDigest, &ar)
+	} else if ar.ExitCode == 0 && !action.GetDoNotCache() && !resp.GetCachedResult() && !s.executedHere(resp) {
+		// The executing worker already wrote this result through to R2; only
+		// warm this node's L1 so its next lookup is local. (When this node
+		// executed it, its executor wrote both tiers already.)
+		if err := s.cas.CacheActionResultLocal(req.GetInstanceName(), actionDigest, &ar); err != nil {
+			slog.Warn("REAPI: cache dispatched ActionResult locally", "action", actionDigest.Hash, "err", err)
+		}
 	}
 
 	doneOp, err := buildCompletedOp(opName, actionDigest, &ar, resp.GetCachedResult(), rpcErr)
@@ -885,6 +892,11 @@ func (s *Server) Execute(req *re.ExecuteRequest, stream re.Execution_ExecuteServ
 	}
 	op.publish(doneOp, true, nil)
 	return stream.Send(doneOp)
+}
+
+// executedHere reports whether resp came from this node's own executor.
+func (s *Server) executedHere(resp *pb.RunREAPIActionResponse) bool {
+	return s.requesterNodeID != "" && resp.GetWorkerNodeId() == s.requesterNodeID
 }
 
 func (s *Server) WaitExecution(req *re.WaitExecutionRequest, stream re.Execution_WaitExecutionServer) error {

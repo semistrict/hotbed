@@ -51,8 +51,21 @@ type CAS struct {
 	ulGroup   singleflight.Group
 	execGroup singleflight.Group
 
+	// now is the clock behind touch throttling and remoteKnown expiry (tests fake it).
+	now func() time.Time
+
 	remoteMu    sync.RWMutex
-	remoteKnown map[string]struct{}
+	remoteKnown map[string]time.Time // digestKey -> when R2 was last seen holding it
+
+	// touchMu/touched throttle L1 mtime refreshes (see touchFile).
+	touchMu sync.Mutex
+	touched map[string]time.Time
+
+	// acMu/acRemote dedupe Action Cache writes to R2 (see PutActionResult).
+	acMu     sync.Mutex
+	acRemote map[string]acSighting // remote AC key -> the bytes R2 was last seen holding
+
+	dirs *dirCache
 
 	evictMu     sync.Mutex
 	lastEvictAt time.Time
@@ -114,7 +127,11 @@ func NewCAS(cfg CASConfig) (*CAS, error) {
 		remote:       cfg.Remote,
 		remotePrefix: prefix,
 		maxBytes:     maxBytes,
-		remoteKnown:  make(map[string]struct{}, 4096),
+		now:          time.Now,
+		remoteKnown:  make(map[string]time.Time, 4096),
+		touched:      make(map[string]time.Time, 4096),
+		acRemote:     make(map[string]acSighting, 1024),
+		dirs:         newDirCache(defaultDirCacheBytes),
 	}
 	c.scanLocalUsage()
 	return c, nil
@@ -243,14 +260,37 @@ func (c *CAS) scanLocalUsage() {
 	c.localBytes.Store(total)
 }
 
+// touchFile refreshes p's mtime, which EvictNow uses as its LRU clock, at most
+// once per touchInterval per path. Touching on every L1 hit made 48 slots
+// linking the same sysroot files serialize on utimensat(2) inode locks; LRU
+// eviction only needs mtime accurate to well under the cache's turnover time.
 func (c *CAS) touchFile(p string) {
-	now := time.Now()
+	now := c.now()
+	c.touchMu.Lock()
+	last, ok := c.touched[p]
+	if ok && now.Sub(last) < touchInterval {
+		c.touchMu.Unlock()
+		return
+	}
+	if !ok && len(c.touched) >= maxTouchedEntries {
+		clear(c.touched)
+	}
+	c.touched[p] = now
+	c.touchMu.Unlock()
 	_ = os.Chtimes(p, now, now)
 }
 
 const (
-	maxRemoteKnownEntries  = 250_000
-	sharedTransferTimeout  = 3 * time.Minute
+	maxRemoteKnownEntries = 250_000
+	maxTouchedEntries     = 250_000
+	maxACRemoteEntries    = 250_000
+	sharedTransferTimeout = 3 * time.Minute
+	touchInterval         = 30 * time.Minute
+	// remoteKnownTTL bounds how long a sighting of a blob in R2 is trusted:
+	// the controller's R2 GC deletes objects older than DEFAULT_REAPI_TTL_DAYS
+	// (cf-controller/src/reapi-gc.ts, 14 days), so a sighting must expire well
+	// before that or a long-lived worker would vouch for a deleted blob.
+	remoteKnownTTL = 6 * time.Hour
 )
 
 func digestKey(d *re.Digest) string {
@@ -259,9 +299,9 @@ func digestKey(d *re.Digest) string {
 
 func (c *CAS) isRemoteKnown(d *re.Digest) bool {
 	c.remoteMu.RLock()
-	_, ok := c.remoteKnown[digestKey(d)]
+	seen, ok := c.remoteKnown[digestKey(d)]
 	c.remoteMu.RUnlock()
-	return ok
+	return ok && c.now().Sub(seen) < remoteKnownTTL
 }
 
 func (c *CAS) markRemoteKnown(d *re.Digest) {
@@ -270,7 +310,7 @@ func (c *CAS) markRemoteKnown(d *re.Digest) {
 	if len(c.remoteKnown) >= maxRemoteKnownEntries {
 		clear(c.remoteKnown)
 	}
-	c.remoteKnown[key] = struct{}{}
+	c.remoteKnown[key] = c.now()
 	c.remoteMu.Unlock()
 }
 
@@ -304,6 +344,10 @@ func (c *CAS) FindMissing(ctx context.Context, digests []*re.Digest) ([]*re.Dige
 		seen[key] = struct{}{}
 		if c.ExistsLocal(d) {
 			c.casHitsLocal.Add(1)
+			continue
+		}
+		if c.remote != nil && c.isRemoteKnown(d) {
+			c.casHitsR2.Add(1)
 			continue
 		}
 		checkRemote = append(checkRemote, d)
@@ -400,13 +444,17 @@ func (c *CAS) EnsureLocal(ctx context.Context, d *re.Digest) (string, error) {
 		}
 		defer rc.Close()
 
-		written, err := c.commitStreamLocal(d, rc)
+		tmpName, err := c.stageVerifiedTemp(d, rc)
 		if err != nil {
+			return "", err
+		}
+		defer func() { _ = os.Remove(tmpName) }()
+		if err := c.commitLocal(d, tmpName); err != nil {
 			return "", err
 		}
 		c.markRemoteKnown(d)
 		c.casHitsR2.Add(1)
-		c.casBytesDown.Add(uint64(written))
+		c.casBytesDown.Add(uint64(d.SizeBytes))
 		return p, nil
 	})
 	select {
@@ -452,12 +500,11 @@ func (c *CAS) GetBytes(ctx context.Context, d *re.Digest) ([]byte, error) {
 
 // LinkInput materializes digest d at dstPath with executable or read-only mode,
 // hardlinking from L1 CAS when on the same filesystem so repeated builds across
-// thousands of actions avoid copying toolchains and headers.
+// thousands of actions avoid copying toolchains and headers. dstPath's parent
+// directory must already exist: materializeDirectory creates every directory
+// before linking any file, so a per-file MkdirAll would only add syscalls.
 func (c *CAS) LinkInput(ctx context.Context, d *re.Digest, dstPath string, executable bool) error {
 	if err := ValidateDigest(d); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
 		return err
 	}
 	if IsEmptyDigest(d) {
@@ -610,76 +657,82 @@ func (c *CAS) PutReader(ctx context.Context, d *re.Digest, r io.Reader) error {
 		if n != d.SizeBytes || got != d.Hash {
 			return fmt.Errorf("digest mismatch: expected %s/%d, got %s/%d", d.Hash, d.SizeBytes, got, n)
 		}
-		c.touchFile(c.localBlobPath(d))
-		if c.remote != nil {
-			c.markRemoteKnown(d)
-		}
+		c.noteStored(d)
 		return nil
 	}
 
-	tmpName, n, err := c.stageStreamTemp(d, r)
+	tmpName, err := c.stageVerifiedTemp(d, r)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = os.Remove(tmpName) }()
-
-	// Write-through: upload to R2 BEFORE publishing to L1 so concurrent
-	// FindMissingBlobs or worker restarts can never observe an L1-only blob
-	// that other fleet workers cannot fetch from R2.
-	if c.remote != nil {
-		if err := c.uploadFileToRemote(ctx, d, tmpName); err != nil {
-			return err
-		}
-	}
-
-	p := c.localBlobPath(d)
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		return err
-	}
-	created, err := commitImmutableFile(tmpName, p)
-	if err != nil {
-		return err
-	}
-	if created {
-		c.localBytes.Add(n)
-	}
-	c.maybeEvictAsync()
-	return nil
+	return c.publishStaged(ctx, d, tmpName)
 }
 
-// PutFile computes the digest of srcPath, commits it to L1, and uploads to R2.
+// PutFile digests srcPath and stores it in R2 and L1, reading the file once.
 func (c *CAS) PutFile(ctx context.Context, srcPath string) (*re.Digest, error) {
 	f, err := os.Open(srcPath)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
+	return c.PutStream(ctx, f)
+}
 
-	h := sha256.New()
-	n, err := io.Copy(h, f)
+// PutStream stores r's bytes in R2 and L1 and returns their digest. It takes a
+// plain io.Reader and reads it exactly once, copying into the staging file and
+// hashing in the same pass (outputs used to be read and hashed twice).
+func (c *CAS) PutStream(ctx context.Context, r io.Reader) (*re.Digest, error) {
+	tmpName, d, err := c.stageTemp(r)
 	if err != nil {
 		return nil, err
 	}
-	d := &re.Digest{
-		Hash:      hex.EncodeToString(h.Sum(nil)),
-		SizeBytes: n,
-	}
+	defer func() { _ = os.Remove(tmpName) }()
 	if IsEmptyDigest(d) {
 		return EmptyDigest, nil
 	}
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return nil, err
+	if c.ExistsLocal(d) {
+		c.noteStored(d)
+		return d, nil
 	}
-	if err := c.PutReader(ctx, d, f); err != nil {
+	if err := c.publishStaged(ctx, d, tmpName); err != nil {
 		return nil, err
 	}
 	return d, nil
 }
 
-func (c *CAS) stageStreamTemp(d *re.Digest, r io.Reader) (string, int64, error) {
+// noteStored records a store of d that L1 already holds (and therefore, by the
+// write-through invariant, R2 too).
+func (c *CAS) noteStored(d *re.Digest) {
+	c.touchFile(c.localBlobPath(d))
+	if c.remote != nil {
+		c.markRemoteKnown(d)
+	}
+}
+
+// publishStaged makes the staged, verified temp file tmpName durable as d.
+// Write-through: it uploads to R2 BEFORE publishing to L1 so concurrent
+// FindMissingBlobs or worker restarts can never observe an L1-only blob that
+// other fleet workers cannot fetch from R2.
+func (c *CAS) publishStaged(ctx context.Context, d *re.Digest, tmpName string) error {
+	if c.remote != nil {
+		if err := c.uploadFileToRemote(ctx, d, tmpName); err != nil {
+			return err
+		}
+	}
+	if err := c.commitLocal(d, tmpName); err != nil {
+		return err
+	}
+	c.maybeEvictAsync()
+	return nil
+}
+
+// stageTemp copies r into a new read-only temp file under tmpDir, digesting it
+// in the same pass.
+func (c *CAS) stageTemp(r io.Reader) (string, *re.Digest, error) {
 	tmp, err := os.CreateTemp(c.tmpDir, "blob-*")
 	if err != nil {
-		return "", 0, err
+		return "", nil, err
 	}
 	tmpName := tmp.Name()
 	cleanup := func() {
@@ -691,43 +744,46 @@ func (c *CAS) stageStreamTemp(d *re.Digest, r io.Reader) (string, int64, error) 
 	n, err := io.Copy(io.MultiWriter(tmp, h), r)
 	if err != nil {
 		cleanup()
-		return "", 0, err
-	}
-	gotHash := hex.EncodeToString(h.Sum(nil))
-	if n != d.SizeBytes || gotHash != d.Hash {
-		cleanup()
-		return "", 0, fmt.Errorf("digest mismatch: expected %s/%d, got %s/%d", d.Hash, d.SizeBytes, gotHash, n)
+		return "", nil, err
 	}
 	if err := tmp.Chmod(0o444); err != nil {
 		cleanup()
-		return "", 0, err
+		return "", nil, err
 	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpName)
-		return "", 0, err
+		return "", nil, err
 	}
-	return tmpName, n, nil
+	return tmpName, &re.Digest{Hash: hex.EncodeToString(h.Sum(nil)), SizeBytes: n}, nil
 }
 
-func (c *CAS) commitStreamLocal(d *re.Digest, r io.Reader) (int64, error) {
-	tmpName, n, err := c.stageStreamTemp(d, r)
+// stageVerifiedTemp is stageTemp for a stream that must match d.
+func (c *CAS) stageVerifiedTemp(d *re.Digest, r io.Reader) (string, error) {
+	tmpName, got, err := c.stageTemp(r)
 	if err != nil {
-		return 0, err
+		return "", err
 	}
-	defer func() { _ = os.Remove(tmpName) }()
+	if got.SizeBytes != d.SizeBytes || got.Hash != d.Hash {
+		_ = os.Remove(tmpName)
+		return "", fmt.Errorf("digest mismatch: expected %s/%d, got %s/%d", d.Hash, d.SizeBytes, got.Hash, got.SizeBytes)
+	}
+	return tmpName, nil
+}
 
+// commitLocal publishes the staged, verified temp file tmpName as d's L1 blob.
+func (c *CAS) commitLocal(d *re.Digest, tmpName string) error {
 	p := c.localBlobPath(d)
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		return 0, err
+		return err
 	}
 	created, err := commitImmutableFile(tmpName, p)
 	if err != nil {
-		return 0, err
+		return err
 	}
 	if created {
-		c.localBytes.Add(n)
+		c.localBytes.Add(d.SizeBytes)
 	}
-	return n, nil
+	return nil
 }
 
 func (c *CAS) uploadFileToRemote(ctx context.Context, d *re.Digest, srcPath string) error {
@@ -815,33 +871,77 @@ func (c *CAS) GetActionResult(ctx context.Context, instance string, actionDigest
 		c.acMisses.Add(1)
 		return nil, ErrNotFound
 	}
+	c.markACRemote(c.remoteACKey(instance, actionDigest), raw)
 	_ = c.writeLocalAC(localPath, raw)
 	c.acHits.Add(1)
 	return &ar, nil
 }
 
-// PutActionResult stores res in R2 first (write-through) and then in L1 Action Cache.
+// PutActionResult stores res in R2 first (write-through) and then in L1 Action
+// Cache. It skips the R2 write when this CAS already saw R2 hold these exact
+// bytes for the key (a repeated UpdateActionResult, or a result it fetched).
 func (c *CAS) PutActionResult(ctx context.Context, instance string, actionDigest *re.Digest, res *re.ActionResult) error {
-	if err := ValidateDigest(actionDigest); err != nil {
-		return err
-	}
-	if res == nil {
-		return errors.New("nil ActionResult")
-	}
-	raw, err := proto.Marshal(res)
+	raw, err := marshalActionResult(actionDigest, res)
 	if err != nil {
 		return err
 	}
 	if c.remote != nil {
-		if err := c.remote.Put(ctx, c.remoteACKey(instance, actionDigest), bytes.NewReader(raw), int64(len(raw))); err != nil {
-			return err
+		key := c.remoteACKey(instance, actionDigest)
+		if !c.acRemoteHolds(key, raw) {
+			if err := c.remote.Put(ctx, key, bytes.NewReader(raw), int64(len(raw))); err != nil {
+				return err
+			}
+			c.markACRemote(key, raw)
 		}
 	}
-	localPath := c.localACPath(instance, actionDigest)
-	if err := c.writeLocalAC(localPath, raw); err != nil {
+	return c.writeLocalAC(c.localACPath(instance, actionDigest), raw)
+}
+
+// CacheActionResultLocal stores res in the L1 Action Cache only. It is for a
+// result another worker executed and already wrote through to R2, so this
+// node's next lookup is a local hit without a second synchronous R2 write.
+func (c *CAS) CacheActionResultLocal(instance string, actionDigest *re.Digest, res *re.ActionResult) error {
+	raw, err := marshalActionResult(actionDigest, res)
+	if err != nil {
 		return err
 	}
-	return nil
+	return c.writeLocalAC(c.localACPath(instance, actionDigest), raw)
+}
+
+func marshalActionResult(actionDigest *re.Digest, res *re.ActionResult) ([]byte, error) {
+	if err := ValidateDigest(actionDigest); err != nil {
+		return nil, err
+	}
+	if res == nil {
+		return nil, errors.New("nil ActionResult")
+	}
+	return proto.MarshalOptions{Deterministic: true}.Marshal(res)
+}
+
+// acSighting is when R2 was last seen holding an Action Cache object and what
+// those bytes hashed to. Like remoteKnown, it expires after remoteKnownTTL so
+// R2 GC cannot leave it vouching for a deleted object.
+type acSighting struct {
+	sum [sha256.Size]byte
+	at  time.Time
+}
+
+func (c *CAS) acRemoteHolds(key string, raw []byte) bool {
+	sum := sha256.Sum256(raw)
+	c.acMu.Lock()
+	seen, ok := c.acRemote[key]
+	c.acMu.Unlock()
+	return ok && seen.sum == sum && c.now().Sub(seen.at) < remoteKnownTTL
+}
+
+func (c *CAS) markACRemote(key string, raw []byte) {
+	sighting := acSighting{sum: sha256.Sum256(raw), at: c.now()}
+	c.acMu.Lock()
+	if _, ok := c.acRemote[key]; !ok && len(c.acRemote) >= maxACRemoteEntries {
+		clear(c.acRemote)
+	}
+	c.acRemote[key] = sighting
+	c.acMu.Unlock()
 }
 
 func (c *CAS) writeLocalAC(dstPath string, raw []byte) error {

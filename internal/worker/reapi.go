@@ -41,6 +41,7 @@ func (r *workerREAPI) Close() error {
 		_ = r.ln.Close()
 	}
 	<-r.done
+	r.executor.Close()
 	if r.sockPath != "" {
 		_ = os.Remove(r.sockPath)
 	}
@@ -170,7 +171,10 @@ func (e *Engine) startREAPI() (*workerREAPI, error) {
 
 	var dispatcher reapi.Dispatcher = executor
 	if e.cfg.REAPIClient != nil {
-		dispatcher = &reapi.ControllerDispatcher{Client: e.cfg.REAPIClient}
+		dispatcher = &reapi.LocalFirstDispatcher{
+			Local:  executor,
+			Remote: &reapi.ControllerDispatcher{Client: e.cfg.REAPIClient},
+		}
 	}
 	srv, err := reapi.NewServer(reapi.ServerConfig{
 		CAS:             cas,
@@ -179,6 +183,7 @@ func (e *Engine) startREAPI() (*workerREAPI, error) {
 		ExecEnabled:     true,
 	})
 	if err != nil {
+		executor.Close()
 		return nil, err
 	}
 
@@ -186,6 +191,7 @@ func (e *Engine) startREAPI() (*workerREAPI, error) {
 	_ = os.Remove(sockPath)
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
+		executor.Close()
 		return nil, fmt.Errorf("listen REAPI socket %s: %w", sockPath, err)
 	}
 	vmUser := vm.DefaultVMUser

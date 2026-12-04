@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -107,6 +108,10 @@ type ExecutorConfig struct {
 	Admit                 AdmitFunc
 	// DisableSandbox forces direct non-namespace execution (used in tests).
 	DisableSandbox bool
+
+	// removeAll deletes discarded action directories (tests block it to
+	// observe that teardown never holds a slot). Defaults to os.RemoveAll.
+	removeAll func(string) error
 }
 
 // Executor executes REAPI v2 Actions on a Hotbed worker node while respecting
@@ -115,11 +120,10 @@ type Executor struct {
 	cfg      ExecutorConfig
 	workRoot string
 	imgRoot  string
+	trash    *trashCollector
 	sem      chan struct{}
 	active   atomic.Int32
 	imgGroup singleflight.Group
-
-	mu sync.RWMutex
 }
 
 // NewExecutor creates an Executor rooted at cfg.WorkDir.
@@ -143,12 +147,30 @@ func NewExecutor(cfg ExecutorConfig) (*Executor, error) {
 	if cfg.MaxActionTimeout <= 0 {
 		cfg.MaxActionTimeout = DefaultMaxActionTimeout
 	}
+	if cfg.removeAll == nil {
+		cfg.removeAll = os.RemoveAll
+	}
+	trash, err := newTrashCollector(filepath.Join(cfg.WorkDir, "trash"), cfg.removeAll)
+	if err != nil {
+		return nil, fmt.Errorf("reapi executor: %w", err)
+	}
+	// Action directories left in workRoot by a killed worker are trash too.
+	if err := trash.sweep(workRoot); err != nil {
+		trash.Close()
+		return nil, fmt.Errorf("reapi executor: %w", err)
+	}
 	return &Executor{
 		cfg:      cfg,
 		workRoot: workRoot,
 		imgRoot:  imgRoot,
+		trash:    trash,
 		sem:      make(chan struct{}, cfg.MaxConcurrency),
 	}, nil
+}
+
+// Close waits for discarded action directories to finish deleting.
+func (e *Executor) Close() {
+	e.trash.Close()
 }
 
 // ActiveCount returns the number of REAPI actions currently executing.
@@ -201,41 +223,13 @@ func (e *Executor) Dispatch(ctx context.Context, req *pb.RunREAPIActionRequest) 
 	return e.RunAction(ctx, req)
 }
 
-// RunAction executes a single REAPI v2 Action described by req.
+// RunAction executes a single REAPI v2 Action described by req, waiting for a
+// free slot.
 func (e *Executor) RunAction(ctx context.Context, req *pb.RunREAPIActionRequest) (*pb.RunREAPIActionResponse, error) {
-	if !e.cfg.ExecuteEnabled {
-		return &pb.RunREAPIActionResponse{
-			WorkerNodeId:   e.cfg.NodeID,
-			WorkerHostname: e.cfg.Hostname,
-			GrpcCode:       int32(codes.FailedPrecondition),
-			GrpcMessage:    "REAPI remote execution is disabled on this worker",
-		}, nil
+	actionDigest, refusal := e.admit(req)
+	if refusal != nil {
+		return refusal, nil
 	}
-	if e.cfg.Admit != nil {
-		if ok, reason := e.cfg.Admit(); !ok {
-			return &pb.RunREAPIActionResponse{
-				WorkerNodeId:   e.cfg.NodeID,
-				WorkerHostname: e.cfg.Hostname,
-				GrpcCode:       int32(codes.ResourceExhausted),
-				GrpcMessage:    "node admission hold: " + reason,
-			}, nil
-		}
-	}
-
-	actionDigest := &re.Digest{
-		Hash:      req.GetActionDigestHash(),
-		SizeBytes: req.GetActionDigestSize(),
-	}
-	if err := ValidateDigest(actionDigest); err != nil {
-		return &pb.RunREAPIActionResponse{
-			WorkerNodeId:   e.cfg.NodeID,
-			WorkerHostname: e.cfg.Hostname,
-			GrpcCode:       int32(codes.InvalidArgument),
-			GrpcMessage:    fmt.Sprintf("invalid action digest: %v", err),
-		}, nil
-	}
-
-	// Acquire a worker execution slot (respecting context cancellation).
 	select {
 	case e.sem <- struct{}{}:
 	case <-ctx.Done():
@@ -246,6 +240,71 @@ func (e *Executor) RunAction(ctx context.Context, req *pb.RunREAPIActionRequest)
 			GrpcMessage:    ctx.Err().Error(),
 		}, nil
 	}
+	return e.runInSlot(ctx, req, actionDigest), nil
+}
+
+// TryRunAction runs req on this worker only if it can start right now: this
+// worker executes, matches req's platform, passes admission, and has a free
+// slot. Otherwise it returns ok=false having done nothing, so the caller can
+// hand req to the fleet scheduler instead.
+func (e *Executor) TryRunAction(ctx context.Context, req *pb.RunREAPIActionRequest) (resp *pb.RunREAPIActionResponse, ok bool) {
+	if req.GetOsFamily() != "" && req.GetOsFamily() != HostOSFamily() {
+		return nil, false
+	}
+	if req.GetIsa() != "" && NormalizeISA(req.GetIsa()) != HostISA() {
+		return nil, false
+	}
+	actionDigest, refusal := e.admit(req)
+	if refusal != nil {
+		return nil, false
+	}
+	select {
+	case e.sem <- struct{}{}:
+	default:
+		return nil, false
+	}
+	return e.runInSlot(ctx, req, actionDigest), true
+}
+
+// admit checks that this worker may take req now, returning its action digest
+// or the response refusing it.
+func (e *Executor) admit(req *pb.RunREAPIActionRequest) (*re.Digest, *pb.RunREAPIActionResponse) {
+	if !e.cfg.ExecuteEnabled {
+		return nil, &pb.RunREAPIActionResponse{
+			WorkerNodeId:   e.cfg.NodeID,
+			WorkerHostname: e.cfg.Hostname,
+			GrpcCode:       int32(codes.FailedPrecondition),
+			GrpcMessage:    "REAPI remote execution is disabled on this worker",
+		}
+	}
+	if e.cfg.Admit != nil {
+		if ok, reason := e.cfg.Admit(); !ok {
+			return nil, &pb.RunREAPIActionResponse{
+				WorkerNodeId:   e.cfg.NodeID,
+				WorkerHostname: e.cfg.Hostname,
+				GrpcCode:       int32(codes.ResourceExhausted),
+				GrpcMessage:    "node admission hold: " + reason,
+			}
+		}
+	}
+	actionDigest := &re.Digest{
+		Hash:      req.GetActionDigestHash(),
+		SizeBytes: req.GetActionDigestSize(),
+	}
+	if err := ValidateDigest(actionDigest); err != nil {
+		return nil, &pb.RunREAPIActionResponse{
+			WorkerNodeId:   e.cfg.NodeID,
+			WorkerHostname: e.cfg.Hostname,
+			GrpcCode:       int32(codes.InvalidArgument),
+			GrpcMessage:    fmt.Sprintf("invalid action digest: %v", err),
+		}
+	}
+	return actionDigest, nil
+}
+
+// runInSlot executes req in the slot its caller already acquired on e.sem and
+// releases that slot when done.
+func (e *Executor) runInSlot(ctx context.Context, req *pb.RunREAPIActionRequest, actionDigest *re.Digest) *pb.RunREAPIActionResponse {
 	e.active.Add(1)
 	defer func() {
 		e.active.Add(-1)
@@ -263,43 +322,43 @@ func (e *Executor) RunAction(ctx context.Context, req *pb.RunREAPIActionRequest)
 	actionBytes, err := e.cfg.CAS.GetBytes(ctx, actionDigest)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
-			return e.missingBlobsError([]string{missingBlobSubject(actionDigest)}, started), nil
+			return e.missingBlobsError([]string{missingBlobSubject(actionDigest)}, started)
 		}
 		e.cfg.CAS.RecordActionOutcome(true)
-		return e.infraError(codes.FailedPrecondition, fmt.Sprintf("fetch Action %s/%d: %v", actionDigest.Hash, actionDigest.SizeBytes, err), started), nil
+		return e.infraError(codes.FailedPrecondition, fmt.Sprintf("fetch Action %s/%d: %v", actionDigest.Hash, actionDigest.SizeBytes, err), started)
 	}
 	var action re.Action
 	if err := proto.Unmarshal(actionBytes, &action); err != nil {
 		e.cfg.CAS.RecordActionOutcome(true)
-		return e.infraError(codes.InvalidArgument, fmt.Sprintf("unmarshal Action: %v", err), started), nil
+		return e.infraError(codes.InvalidArgument, fmt.Sprintf("unmarshal Action: %v", err), started)
 	}
 
 	cmdBytes, err := e.cfg.CAS.GetBytes(ctx, action.GetCommandDigest())
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
-			return e.missingBlobsError([]string{missingBlobSubject(action.GetCommandDigest())}, started), nil
+			return e.missingBlobsError([]string{missingBlobSubject(action.GetCommandDigest())}, started)
 		}
 		e.cfg.CAS.RecordActionOutcome(true)
-		return e.infraError(codes.FailedPrecondition, fmt.Sprintf("fetch Command: %v", err), started), nil
+		return e.infraError(codes.FailedPrecondition, fmt.Sprintf("fetch Command: %v", err), started)
 	}
 	var cmd re.Command
 	if err := proto.Unmarshal(cmdBytes, &cmd); err != nil {
 		e.cfg.CAS.RecordActionOutcome(true)
-		return e.infraError(codes.InvalidArgument, fmt.Sprintf("unmarshal Command: %v", err), started), nil
+		return e.infraError(codes.InvalidArgument, fmt.Sprintf("unmarshal Command: %v", err), started)
 	}
 	if len(cmd.GetArguments()) == 0 {
 		e.cfg.CAS.RecordActionOutcome(true)
-		return e.infraError(codes.InvalidArgument, "Command has empty arguments", started), nil
+		return e.infraError(codes.InvalidArgument, "Command has empty arguments", started)
 	}
 
 	plat := extractPlatform(&action, &cmd)
 	if plat.OSFamily != "" && plat.OSFamily != HostOSFamily() {
 		e.cfg.CAS.RecordActionOutcome(true)
-		return e.infraError(codes.FailedPrecondition, fmt.Sprintf("action requires OSFamily=%q, worker is %q", plat.OSFamily, HostOSFamily()), started), nil
+		return e.infraError(codes.FailedPrecondition, fmt.Sprintf("action requires OSFamily=%q, worker is %q", plat.OSFamily, HostOSFamily()), started)
 	}
 	if plat.ISA != "" && plat.ISA != HostISA() {
 		e.cfg.CAS.RecordActionOutcome(true)
-		return e.infraError(codes.FailedPrecondition, fmt.Sprintf("action requires ISA=%q, worker is %q", plat.ISA, HostISA()), started), nil
+		return e.infraError(codes.FailedPrecondition, fmt.Sprintf("action requires ISA=%q, worker is %q", plat.ISA, HostISA()), started)
 	}
 
 	// Optional OCI container rootfs pull (cached per image ref).
@@ -312,7 +371,7 @@ func (e *Executor) RunAction(ctx context.Context, req *pb.RunREAPIActionRequest)
 		containerRootfs, err = e.ensureContainerRootfs(ctx, imageRef)
 		if err != nil {
 			e.cfg.CAS.RecordActionOutcome(true)
-			return e.infraError(codes.FailedPrecondition, fmt.Sprintf("prepare container image %q: %v", imageRef, err), started), nil
+			return e.infraError(codes.FailedPrecondition, fmt.Sprintf("prepare container image %q: %v", imageRef, err), started)
 		}
 	}
 
@@ -322,9 +381,12 @@ func (e *Executor) RunAction(ctx context.Context, req *pb.RunREAPIActionRequest)
 	inputRoot := filepath.Join(execDir, "root")
 	if err := os.MkdirAll(inputRoot, 0o755); err != nil {
 		e.cfg.CAS.RecordActionOutcome(true)
-		return e.infraError(codes.Internal, fmt.Sprintf("create exec dir: %v", err), started), nil
+		return e.infraError(codes.Internal, fmt.Sprintf("create exec dir: %v", err), started)
 	}
-	defer os.RemoveAll(execDir)
+	// Discard the tree asynchronously: the deferred discard is an instant
+	// rename into trash, so the slot frees and the result returns without
+	// waiting on RemoveAll of thousands of hardlinked inputs.
+	defer e.trash.discard(execDir)
 
 	// Materialize input Merkle tree.
 	meta.InputFetchStartTimestamp = timestamppb.Now()
@@ -332,28 +394,28 @@ func (e *Executor) RunAction(ctx context.Context, req *pb.RunREAPIActionRequest)
 		if err := e.materializeDirectory(ctx, action.GetInputRootDigest(), inputRoot); err != nil {
 			var missingErr *MissingBlobsError
 			if errors.As(err, &missingErr) {
-				return e.missingBlobsError(missingErr.Subjects, started), nil
+				return e.missingBlobsError(missingErr.Subjects, started)
 			}
 			e.cfg.CAS.RecordActionOutcome(true)
 			code := codes.Internal
 			if errors.Is(err, ErrNotFound) {
 				code = codes.FailedPrecondition
 			}
-			return e.infraError(code, fmt.Sprintf("materialize input root: %v", err), started), nil
+			return e.infraError(code, fmt.Sprintf("materialize input root: %v", err), started)
 		}
 	}
 
 	workRel, err := cleanRelPath(cmd.GetWorkingDirectory())
 	if err != nil {
 		e.cfg.CAS.RecordActionOutcome(true)
-		return e.infraError(codes.InvalidArgument, fmt.Sprintf("invalid working_directory %q: %v", cmd.GetWorkingDirectory(), err), started), nil
+		return e.infraError(codes.InvalidArgument, fmt.Sprintf("invalid working_directory %q: %v", cmd.GetWorkingDirectory(), err), started)
 	}
 	hostWorkDir := inputRoot
 	if workRel != "" {
 		hostWorkDir = filepath.Join(inputRoot, filepath.FromSlash(workRel))
 		if err := os.MkdirAll(hostWorkDir, 0o755); err != nil {
 			e.cfg.CAS.RecordActionOutcome(true)
-			return e.infraError(codes.Internal, fmt.Sprintf("mkdir working_directory: %v", err), started), nil
+			return e.infraError(codes.Internal, fmt.Sprintf("mkdir working_directory: %v", err), started)
 		}
 	}
 
@@ -362,20 +424,26 @@ func (e *Executor) RunAction(ctx context.Context, req *pb.RunREAPIActionRequest)
 	// ".." (e.g. Chromium's "../clang-crashreports" from "out/Release") as long
 	// as the resolved path stays within inputRoot.
 	declaredOutputs := collectDeclaredOutputPaths(&cmd)
+	outputFull := make([]string, 0, len(declaredOutputs))
 	for _, outRel := range declaredOutputs {
 		full, err := resolveOutputPath(inputRoot, hostWorkDir, outRel)
 		if err != nil {
 			e.cfg.CAS.RecordActionOutcome(true)
-			return e.infraError(codes.InvalidArgument, fmt.Sprintf("invalid output path %q: %v", outRel, err), started), nil
+			return e.infraError(codes.InvalidArgument, fmt.Sprintf("invalid output path %q: %v", outRel, err), started)
 		}
+		outputFull = append(outputFull, full)
 		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 			e.cfg.CAS.RecordActionOutcome(true)
-			return e.infraError(codes.Internal, fmt.Sprintf("mkdir output parent for %q: %v", outRel, err), started), nil
+			return e.infraError(codes.Internal, fmt.Sprintf("mkdir output parent for %q: %v", outRel, err), started)
 		}
 	}
 	if os.Geteuid() == 0 && e.cfg.UID > 0 {
 		// Ensure the non-root build user can write outputs into working dirs.
-		chownWritableDirs(inputRoot, e.cfg.UID, e.cfg.GID)
+		for _, dir := range writableDirs(inputRoot, hostWorkDir, outputFull) {
+			if err := os.Lchown(dir, e.cfg.UID, e.cfg.GID); err != nil {
+				slog.Warn("REAPI: chown writable action dir", "dir", dir, "err", err)
+			}
+		}
 	}
 	meta.InputFetchCompletedTimestamp = timestamppb.Now()
 
@@ -420,12 +488,12 @@ func (e *Executor) RunAction(ctx context.Context, req *pb.RunREAPIActionRequest)
 	if runErr != nil {
 		e.cfg.CAS.RecordActionOutcome(true)
 		if errors.Is(execCtx.Err(), context.DeadlineExceeded) {
-			return e.infraError(codes.DeadlineExceeded, fmt.Sprintf("action timed out after %s", timeout), started), nil
+			return e.infraError(codes.DeadlineExceeded, fmt.Sprintf("action timed out after %s", timeout), started)
 		}
 		if errors.Is(ctx.Err(), context.Canceled) {
-			return e.infraError(codes.Canceled, "action canceled", started), nil
+			return e.infraError(codes.Canceled, "action canceled", started)
 		}
-		return e.infraError(codes.Internal, fmt.Sprintf("execute command: %v", runErr), started), nil
+		return e.infraError(codes.Internal, fmt.Sprintf("execute command: %v", runErr), started)
 	}
 
 	// Upload stdout, stderr, and declared outputs to CAS.
@@ -439,7 +507,7 @@ func (e *Executor) RunAction(ctx context.Context, req *pb.RunREAPIActionRequest)
 		d, err := e.cfg.CAS.PutBytes(ctx, nil, runRes.Stdout)
 		if err != nil {
 			e.cfg.CAS.RecordActionOutcome(true)
-			return e.infraError(codes.Internal, fmt.Sprintf("upload stdout: %v", err), started), nil
+			return e.infraError(codes.Internal, fmt.Sprintf("upload stdout: %v", err), started)
 		}
 		ar.StdoutDigest = d
 		if len(runRes.Stdout) <= maxInlineStdBytes {
@@ -450,7 +518,7 @@ func (e *Executor) RunAction(ctx context.Context, req *pb.RunREAPIActionRequest)
 		d, err := e.cfg.CAS.PutBytes(ctx, nil, runRes.Stderr)
 		if err != nil {
 			e.cfg.CAS.RecordActionOutcome(true)
-			return e.infraError(codes.Internal, fmt.Sprintf("upload stderr: %v", err), started), nil
+			return e.infraError(codes.Internal, fmt.Sprintf("upload stderr: %v", err), started)
 		}
 		ar.StderrDigest = d
 		if len(runRes.Stderr) <= maxInlineStdBytes {
@@ -460,7 +528,7 @@ func (e *Executor) RunAction(ctx context.Context, req *pb.RunREAPIActionRequest)
 
 	if err := e.uploadOutputs(ctx, inputRoot, hostWorkDir, declaredOutputs, ar); err != nil {
 		e.cfg.CAS.RecordActionOutcome(true)
-		return e.infraError(codes.Internal, fmt.Sprintf("upload outputs: %v", err), started), nil
+		return e.infraError(codes.Internal, fmt.Sprintf("upload outputs: %v", err), started)
 	}
 	meta.OutputUploadCompletedTimestamp = timestamppb.Now()
 	meta.WorkerCompletedTimestamp = timestamppb.Now()
@@ -472,7 +540,7 @@ func (e *Executor) RunAction(ctx context.Context, req *pb.RunREAPIActionRequest)
 
 	rawAR, err := proto.Marshal(ar)
 	if err != nil {
-		return e.infraError(codes.Internal, fmt.Sprintf("marshal ActionResult: %v", err), started), nil
+		return e.infraError(codes.Internal, fmt.Sprintf("marshal ActionResult: %v", err), started)
 	}
 	return &pb.RunREAPIActionResponse{
 		ActionResultProto: rawAR,
@@ -480,7 +548,7 @@ func (e *Executor) RunAction(ctx context.Context, req *pb.RunREAPIActionRequest)
 		WorkerNodeId:      e.cfg.NodeID,
 		WorkerHostname:    e.cfg.Hostname,
 		DurationMs:        time.Since(started).Milliseconds(),
-	}, nil
+	}
 }
 
 func (e *Executor) workerLabel() string {
@@ -658,7 +726,7 @@ func (e *Executor) materializeDirectory(ctx context.Context, rootDigest *re.Dige
 			return
 		case dirSem <- struct{}{}:
 		}
-		raw, err := e.cfg.CAS.GetBytes(mctx, d)
+		dir, err := e.cfg.CAS.GetDirectory(mctx, d)
 		<-dirSem
 		if err != nil {
 			if errors.Is(err, ErrNotFound) {
@@ -666,11 +734,6 @@ func (e *Executor) materializeDirectory(ctx context.Context, rootDigest *re.Dige
 				return
 			}
 			recordErr(fmt.Errorf("directory %s/%d: %w", d.Hash, d.SizeBytes, err))
-			return
-		}
-		var dir re.Directory
-		if err := proto.Unmarshal(raw, &dir); err != nil {
-			recordErr(fmt.Errorf("unmarshal directory %s: %w", d.Hash, err))
 			return
 		}
 		if err := os.MkdirAll(dst, 0o755); err != nil {
@@ -1017,16 +1080,36 @@ func cleanRelPath(p string) (string, error) {
 	return cleaned, nil
 }
 
-func chownWritableDirs(root string, uid, gid int) {
-	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
+// writableDirs lists the directories an action's non-root user must own:
+// inputRoot, hostWorkDir, and each directory from inputRoot down to every
+// declared output (the output itself too when it is an existing directory).
+// Read-only sysroot and toolchain directories stay root-owned: chowning every
+// directory walked 8,000+ input entries per action. Each path is walked
+// top-down and stops at the first component that is not a real directory, so
+// a symlink in the input tree can never redirect a chown outside it.
+func writableDirs(inputRoot, hostWorkDir string, outputs []string) []string {
+	dirs := []string{inputRoot}
+	seen := map[string]struct{}{inputRoot: {}}
+	for _, target := range append([]string{hostWorkDir}, outputs...) {
+		rel, err := filepath.Rel(inputRoot, target)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
 		}
-		if d.IsDir() {
-			_ = os.Chown(p, uid, gid)
+		cur := inputRoot
+		for _, part := range strings.Split(rel, string(filepath.Separator)) {
+			cur = filepath.Join(cur, part)
+			if _, ok := seen[cur]; ok {
+				continue
+			}
+			info, err := os.Lstat(cur)
+			if err != nil || !info.IsDir() {
+				break
+			}
+			seen[cur] = struct{}{}
+			dirs = append(dirs, cur)
 		}
-		return nil
-	})
+	}
+	return dirs
 }
 
 func newExecID() string {

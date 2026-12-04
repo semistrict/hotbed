@@ -38,3 +38,20 @@ func (d *ControllerDispatcher) Dispatch(ctx context.Context, req *pb.RunREAPIAct
 	}
 	return resp, nil
 }
+
+// LocalFirstDispatcher runs an action on this worker's own executor when it
+// can start right now (free slot, admission passes, matching platform), and
+// hands it to Remote (the controller's fleet scheduler) otherwise. A local
+// action skips the round trip through the controller's WebSocket tunnel.
+type LocalFirstDispatcher struct {
+	Local  *Executor
+	Remote Dispatcher
+}
+
+// Dispatch implements Dispatcher.
+func (d *LocalFirstDispatcher) Dispatch(ctx context.Context, req *pb.RunREAPIActionRequest) (*pb.RunREAPIActionResponse, error) {
+	if resp, ok := d.Local.TryRunAction(ctx, req); ok {
+		return resp, nil
+	}
+	return d.Remote.Dispatch(ctx, req)
+}
