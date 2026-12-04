@@ -204,10 +204,20 @@ func RunSandboxChild() error {
 }
 
 func enterContainerRootfs(spec linuxSandboxChildSpec) (string, error) {
-	upper := filepath.Join(spec.ExecDir, "ovl-upper")
-	ovlWork := filepath.Join(spec.ExecDir, "ovl-work")
+	ovlScratch := filepath.Join(spec.ExecDir, "ovl")
 	merged := filepath.Join(spec.ExecDir, "merged")
-	for _, d := range []string{upper, ovlWork, merged} {
+	for _, d := range []string{ovlScratch, merged} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			return "", err
+		}
+	}
+	// Back overlayfs upperdir/workdir with a per-action tmpfs so overlayfs
+	// works reliably even when ExecDir lives on ZFS (which rejects overlayfs
+	// upperdir) and leaves zero residue on host disk.
+	_ = unix.Mount("tmpfs", ovlScratch, "tmpfs", unix.MS_NOSUID|unix.MS_NODEV, "mode=0755,size=256m")
+	upper := filepath.Join(ovlScratch, "upper")
+	ovlWork := filepath.Join(ovlScratch, "work")
+	for _, d := range []string{upper, ovlWork} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			return "", err
 		}
@@ -242,7 +252,7 @@ func enterContainerRootfs(spec linuxSandboxChildSpec) (string, error) {
 	_ = os.Chmod(filepath.Join(merged, "tmp"), 0o1777)
 	_ = unix.Mount("proc", filepath.Join(merged, "proc"), "proc", unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, "")
 	_ = unix.Mount("tmpfs", filepath.Join(merged, "tmp"), "tmpfs", unix.MS_NOSUID|unix.MS_NODEV, "mode=1777")
-	// Bind minimal essential device nodes into /dev.
+	// Bind minimal essential device nodes and stdio/fd symlinks into /dev.
 	_ = unix.Mount("tmpfs", filepath.Join(merged, "dev"), "tmpfs", unix.MS_NOSUID, "mode=0755,size=64k")
 	for _, devName := range []string{"null", "zero", "full", "random", "urandom"} {
 		dst := filepath.Join(merged, "dev", devName)
@@ -250,6 +260,16 @@ func enterContainerRootfs(spec linuxSandboxChildSpec) (string, error) {
 			_ = f.Close()
 			_ = unix.Mount("/dev/"+devName, dst, "", unix.MS_BIND, "")
 		}
+	}
+	_ = os.MkdirAll(filepath.Join(merged, "dev", "shm"), 0o1777)
+	_ = unix.Mount("tmpfs", filepath.Join(merged, "dev", "shm"), "tmpfs", unix.MS_NOSUID|unix.MS_NODEV, "mode=1777,size=64m")
+	for _, link := range [][2]string{
+		{"/proc/self/fd", "fd"},
+		{"/proc/self/fd/0", "stdin"},
+		{"/proc/self/fd/1", "stdout"},
+		{"/proc/self/fd/2", "stderr"},
+	} {
+		_ = os.Symlink(link[0], filepath.Join(merged, "dev", link[1]))
 	}
 
 	if err := unix.Chroot(merged); err != nil {

@@ -177,8 +177,8 @@ func NewR2Client(cfg R2Config) (*R2Client, error) {
 	hc := cfg.HTTPClient
 	if hc == nil {
 		tr := http.DefaultTransport.(*http.Transport).Clone()
-		tr.MaxIdleConns = 256
-		tr.MaxIdleConnsPerHost = 128
+		tr.MaxIdleConns = 512
+		tr.MaxIdleConnsPerHost = 256
 		tr.IdleConnTimeout = 90 * time.Second
 		tr.ForceAttemptHTTP2 = true
 		hc = &http.Client{Transport: tr}

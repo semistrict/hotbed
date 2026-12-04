@@ -21,6 +21,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -529,4 +530,256 @@ func stringInt(n int64) string {
 		}
 		return string(buf[i:])
 	}()))))
+}
+
+// slowStore wraps memObjectStore with fixed per-RPC latency and operation
+// counters to catch regressions back to serial R2 batching or redundant uploads.
+type slowStore struct {
+	*memObjectStore
+	delay    time.Duration
+	putCount atomic.Int64
+	getCount atomic.Int64
+}
+
+func (s *slowStore) Get(ctx context.Context, key string) (io.ReadCloser, int64, error) {
+	s.getCount.Add(1)
+	select {
+	case <-time.After(s.delay):
+	case <-ctx.Done():
+		return nil, 0, ctx.Err()
+	}
+	return s.memObjectStore.Get(ctx, key)
+}
+
+func (s *slowStore) Put(ctx context.Context, key string, body io.ReadSeeker, size int64) error {
+	s.putCount.Add(1)
+	select {
+	case <-time.After(s.delay):
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return s.memObjectStore.Put(ctx, key, body, size)
+}
+
+func TestBatchAndMaterializeRunConcurrently(t *testing.T) {
+	const (
+		blobCount = 24
+		opDelay   = 35 * time.Millisecond
+		// Serial execution would take >= 24*35ms = 840ms; concurrent execution
+		// finishes in ~1-2 RTTs (<350ms even on slow CI runners).
+		maxParallelDur = 550 * time.Millisecond
+	)
+	store := &slowStore{memObjectStore: newMemObjectStore(), delay: opDelay}
+
+	casA, err := NewCAS(CASConfig{Dir: t.TempDir(), Remote: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := NewServer(ServerConfig{CAS: casA, ExecEnabled: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	updateReqs := make([]*re.BatchUpdateBlobsRequest_Request, blobCount)
+	digests := make([]*re.Digest, blobCount)
+	for i := range blobCount {
+		data := []byte("parallel-blob-" + stringInt(int64(i)))
+		d := DigestBytes(data)
+		digests[i] = d
+		updateReqs[i] = &re.BatchUpdateBlobsRequest_Request{Digest: d, Data: data}
+	}
+
+	// 1. BatchUpdateBlobs must upload blobs concurrently.
+	t0 := time.Now()
+	upResp, err := srv.BatchUpdateBlobs(ctx, &re.BatchUpdateBlobsRequest{
+		InstanceName: "browsish",
+		Requests:     updateReqs,
+	})
+	upElapsed := time.Since(t0)
+	if err != nil {
+		t.Fatalf("BatchUpdateBlobs: %v", err)
+	}
+	for i, r := range upResp.GetResponses() {
+		if r.GetStatus().GetCode() != int32(codes.OK) {
+			t.Fatalf("BatchUpdateBlobs[%d]: %v", i, r.GetStatus())
+		}
+	}
+	if upElapsed > maxParallelDur {
+		t.Fatalf("BatchUpdateBlobs took %v for %d blobs (delay=%v) — expected concurrent uploads", upElapsed, blobCount, opDelay)
+	}
+
+	// Re-uploading the same blobs must hit remoteKnown and issue 0 extra R2 Puts.
+	putsBefore := store.putCount.Load()
+	if _, err := srv.BatchUpdateBlobs(ctx, &re.BatchUpdateBlobsRequest{
+		InstanceName: "browsish",
+		Requests:     updateReqs,
+	}); err != nil {
+		t.Fatalf("second BatchUpdateBlobs: %v", err)
+	}
+	if got := store.putCount.Load() - putsBefore; got != 0 {
+		t.Fatalf("re-upload issued %d redundant R2 Puts, want 0", got)
+	}
+
+	// 2. BatchReadBlobs on a cold worker CAS must download blobs concurrently.
+	casB, err := NewCAS(CASConfig{Dir: t.TempDir(), Remote: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvB, err := NewServer(ServerConfig{CAS: casB, ExecEnabled: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t1 := time.Now()
+	rdResp, err := srvB.BatchReadBlobs(ctx, &re.BatchReadBlobsRequest{
+		InstanceName: "browsish",
+		Digests:      digests,
+	})
+	rdElapsed := time.Since(t1)
+	if err != nil {
+		t.Fatalf("BatchReadBlobs: %v", err)
+	}
+	for i, r := range rdResp.GetResponses() {
+		if r.GetStatus().GetCode() != int32(codes.OK) {
+			t.Fatalf("BatchReadBlobs[%d]: %v", i, r.GetStatus())
+		}
+	}
+	if rdElapsed > maxParallelDur {
+		t.Fatalf("BatchReadBlobs took %v for %d cold blobs (delay=%v) — expected concurrent downloads", rdElapsed, blobCount, opDelay)
+	}
+
+	// 3. Executor.materializeDirectory on a cold worker CAS must fetch the nested
+	// Merkle tree and files concurrently.
+	var subNodes []*re.DirectoryNode
+	for g := range 4 {
+		sub := &re.Directory{}
+		for j := range blobCount / 4 {
+			idx := g*(blobCount/4) + j
+			sub.Files = append(sub.Files, &re.FileNode{
+				Name:   "f" + stringInt(int64(idx)) + ".h",
+				Digest: digests[idx],
+			})
+		}
+		rawSub, _ := proto.Marshal(sub)
+		subDig, err := casA.PutBytes(ctx, nil, rawSub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		subNodes = append(subNodes, &re.DirectoryNode{
+			Name:   "dir" + stringInt(int64(g)),
+			Digest: subDig,
+		})
+	}
+	rootRaw, _ := proto.Marshal(&re.Directory{Directories: subNodes})
+	rootDig, err := casA.PutBytes(ctx, nil, rootRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	casC, err := NewCAS(CASConfig{Dir: t.TempDir(), Remote: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	execC, err := NewExecutor(ExecutorConfig{
+		WorkDir:        t.TempDir(),
+		CAS:            casC,
+		NodeID:         "node-c",
+		Hostname:       "node-c",
+		ExecuteEnabled: true,
+		DisableSandbox: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst := filepath.Join(t.TempDir(), "root")
+	t2 := time.Now()
+	if err := execC.materializeDirectory(ctx, rootDig, dst); err != nil {
+		t.Fatalf("materializeDirectory: %v", err)
+	}
+	matElapsed := time.Since(t2)
+	if matElapsed > maxParallelDur {
+		t.Fatalf("materializeDirectory took %v for %d cold files (delay=%v) — expected concurrent materialization", matElapsed, blobCount, opDelay)
+	}
+	got, err := os.ReadFile(filepath.Join(dst, "dir3", "f23.h"))
+	if err != nil || string(got) != "parallel-blob-23" {
+		t.Fatalf("materialized file mismatch: err=%v got=%q", err, string(got))
+	}
+}
+
+func TestSingleflightDetachedCancellation(t *testing.T) {
+	store := &slowStore{memObjectStore: newMemObjectStore(), delay: 120 * time.Millisecond}
+	casSrc, err := NewCAS(CASConfig{Dir: t.TempDir(), Remote: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := []byte("shared-clang-binary-content")
+	d, err := casSrc.PutBytes(context.Background(), nil, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	casDst, err := NewCAS(CASConfig{Dir: t.TempDir(), Remote: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	errCh1 := make(chan error, 1)
+	errCh2 := make(chan error, 1)
+
+	go func() {
+		_, err := casDst.EnsureLocal(ctx1, d)
+		errCh1 <- err
+	}()
+	time.Sleep(15 * time.Millisecond)
+	go func() {
+		_, err := casDst.EnsureLocal(context.Background(), d)
+		errCh2 <- err
+	}()
+	time.Sleep(15 * time.Millisecond)
+	cancel1()
+
+	if err := <-errCh1; err == nil {
+		t.Fatalf("expected canceled caller 1 to receive error")
+	}
+	if err := <-errCh2; err != nil {
+		t.Fatalf("caller 2 failed after caller 1 canceled shared download: %v", err)
+	}
+}
+
+func TestGRPCServerAcceptsKeepaliveClient(t *testing.T) {
+	cas, err := NewCAS(CASConfig{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := NewServer(ServerConfig{CAS: cas, ExecEnabled: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = srv.Serve(ctx, ln) }()
+
+	conn, err := grpc.NewClient(
+		ln.Addr().String(),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithKeepaliveParams(keepalive.ClientParameters{
+			Time:                10 * time.Second,
+			Timeout:             5 * time.Second,
+			PermitWithoutStream: true,
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	capClient := re.NewCapabilitiesClient(conn)
+	if _, err := capClient.GetCapabilities(ctx, &re.GetCapabilitiesRequest{}); err != nil {
+		t.Fatalf("GetCapabilities with keepalive client: %v", err)
+	}
 }

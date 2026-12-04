@@ -48,7 +48,11 @@ type CAS struct {
 	maxBytes     uint64
 
 	dlGroup   singleflight.Group
+	ulGroup   singleflight.Group
 	execGroup singleflight.Group
+
+	remoteMu    sync.RWMutex
+	remoteKnown map[string]struct{}
 
 	evictMu     sync.Mutex
 	lastEvictAt time.Time
@@ -96,6 +100,7 @@ func NewCAS(cfg CASConfig) (*CAS, error) {
 		remote:       cfg.Remote,
 		remotePrefix: prefix,
 		maxBytes:     maxBytes,
+		remoteKnown:  make(map[string]struct{}, 4096),
 	}
 	c.scanLocalUsage()
 	return c, nil
@@ -229,6 +234,32 @@ func (c *CAS) touchFile(p string) {
 	_ = os.Chtimes(p, now, now)
 }
 
+const (
+	maxRemoteKnownEntries  = 250_000
+	sharedTransferTimeout  = 3 * time.Minute
+)
+
+func digestKey(d *re.Digest) string {
+	return fmt.Sprintf("%s-%d", d.Hash, d.SizeBytes)
+}
+
+func (c *CAS) isRemoteKnown(d *re.Digest) bool {
+	c.remoteMu.RLock()
+	_, ok := c.remoteKnown[digestKey(d)]
+	c.remoteMu.RUnlock()
+	return ok
+}
+
+func (c *CAS) markRemoteKnown(d *re.Digest) {
+	key := digestKey(d)
+	c.remoteMu.Lock()
+	if len(c.remoteKnown) >= maxRemoteKnownEntries {
+		clear(c.remoteKnown)
+	}
+	c.remoteKnown[key] = struct{}{}
+	c.remoteMu.Unlock()
+}
+
 // ExistsLocal checks if d is present in the local NVMe L1 cache.
 func (c *CAS) ExistsLocal(d *re.Digest) bool {
 	if IsEmptyDigest(d) {
@@ -271,7 +302,7 @@ func (c *CAS) FindMissing(ctx context.Context, digests []*re.Digest) ([]*re.Dige
 		return checkRemote, nil
 	}
 
-	const maxHeadConcurrency = 64
+	const maxHeadConcurrency = 128
 	sem := make(chan struct{}, maxHeadConcurrency)
 	var (
 		mu      sync.Mutex
@@ -290,6 +321,9 @@ func (c *CAS) FindMissing(ctx context.Context, digests []*re.Digest) ([]*re.Dige
 			defer wg.Done()
 			defer func() { <-sem }()
 			_, ok, err := c.remote.Head(ctx, c.remoteBlobKey(dig))
+			if err == nil && ok {
+				c.markRemoteKnown(dig)
+			}
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
@@ -333,12 +367,17 @@ func (c *CAS) EnsureLocal(ctx context.Context, d *re.Digest) (string, error) {
 		return "", ErrNotFound
 	}
 
-	sfKey := fmt.Sprintf("%s-%d", d.Hash, d.SizeBytes)
-	v, err, _ := c.dlGroup.Do(sfKey, func() (any, error) {
+	sfKey := digestKey(d)
+	resCh := c.dlGroup.DoChan(sfKey, func() (any, error) {
 		if st, err := os.Stat(p); err == nil && !st.IsDir() && st.Size() == d.SizeBytes {
 			return p, nil
 		}
-		rc, _, err := c.remote.Get(ctx, c.remoteBlobKey(d))
+		// Detach cancellation so one canceled caller never aborts a shared
+		// singleflight download for concurrent actions waiting on the same blob.
+		dlCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sharedTransferTimeout)
+		defer cancel()
+
+		rc, _, err := c.remote.Get(dlCtx, c.remoteBlobKey(d))
 		if err != nil {
 			if errors.Is(err, ErrNotFound) {
 				c.casMisses.Add(1)
@@ -351,14 +390,20 @@ func (c *CAS) EnsureLocal(ctx context.Context, d *re.Digest) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		c.markRemoteKnown(d)
 		c.casHitsR2.Add(1)
 		c.casBytesDown.Add(uint64(written))
 		return p, nil
 	})
-	if err != nil {
-		return "", err
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case r := <-resCh:
+		if r.Err != nil {
+			return "", r.Err
+		}
+		return r.Val.(string), nil
 	}
-	return v.(string), nil
 }
 
 // Open returns a ReadCloser over the blob bytes for d.
@@ -557,7 +602,7 @@ func (c *CAS) PutReader(ctx context.Context, d *re.Digest, r io.Reader) error {
 		c.touchFile(c.localBlobPath(d))
 	}
 
-	if c.remote != nil {
+	if c.remote != nil && !(alreadyLocal && c.isRemoteKnown(d)) {
 		if err := c.uploadLocalToRemote(ctx, d); err != nil {
 			return err
 		}
@@ -636,24 +681,44 @@ func (c *CAS) commitStreamLocal(d *re.Digest, r io.Reader) (int64, error) {
 }
 
 func (c *CAS) uploadLocalToRemote(ctx context.Context, d *re.Digest) error {
-	key := c.remoteBlobKey(d)
-	// Fast-path: check if already in R2 before uploading large blobs (>256 KiB).
-	if d.SizeBytes > 256*1024 {
-		if _, ok, err := c.remote.Head(ctx, key); err == nil && ok {
-			return nil
+	if c.isRemoteKnown(d) {
+		return nil
+	}
+	sfKey := digestKey(d)
+	resCh := c.ulGroup.DoChan(sfKey, func() (any, error) {
+		if c.isRemoteKnown(d) {
+			return nil, nil
 		}
+		ulCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sharedTransferTimeout)
+		defer cancel()
+
+		key := c.remoteBlobKey(d)
+		// Fast-path: check if already in R2 before uploading large blobs (>256 KiB).
+		if d.SizeBytes > 256*1024 {
+			if _, ok, err := c.remote.Head(ulCtx, key); err == nil && ok {
+				c.markRemoteKnown(d)
+				return nil, nil
+			}
+		}
+		f, err := os.Open(c.localBlobPath(d))
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		if err := c.remote.Put(ulCtx, key, f, d.SizeBytes); err != nil {
+			return nil, err
+		}
+		c.markRemoteKnown(d)
+		c.casUploads.Add(1)
+		c.casBytesUp.Add(uint64(d.SizeBytes))
+		return nil, nil
+	})
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case r := <-resCh:
+		return r.Err
 	}
-	f, err := os.Open(c.localBlobPath(d))
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	if err := c.remote.Put(ctx, key, f, d.SizeBytes); err != nil {
-		return err
-	}
-	c.casUploads.Add(1)
-	c.casBytesUp.Add(uint64(d.SizeBytes))
-	return nil
 }
 
 // GetActionResult fetches a cached ActionResult for (instance, actionDigest)

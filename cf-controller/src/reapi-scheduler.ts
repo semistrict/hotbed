@@ -24,7 +24,7 @@ import { DEFAULT_REAPI_R2_PREFIX, DEFAULT_REAPI_TTL_DAYS } from "./reapi-gc.ts";
 
 const DEFAULT_GUEST_ENDPOINT = "127.0.0.1:8980";
 const DEFAULT_ACTION_TIMEOUT_MS = 15 * 60_000;
-const MAX_QUEUE_WAIT_MS = 30_000;
+const MAX_QUEUE_WAIT_MS = 120_000;
 const GRPC_CODE_RESOURCE_EXHAUSTED = 8;
 
 interface CandidateWorker {

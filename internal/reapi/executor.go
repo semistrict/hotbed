@@ -498,16 +498,21 @@ func (e *Executor) ensureContainerRootfs(ctx context.Context, imageRef string) (
 	if _, err := os.Stat(readyFile); err == nil {
 		return rootfsDir, nil
 	}
-	v, err, _ := e.imgGroup.Do(key, func() (any, error) {
+	resCh := e.imgGroup.DoChan(key, func() (any, error) {
 		if _, err := os.Stat(readyFile); err == nil {
 			return rootfsDir, nil
 		}
+		// Detach cancellation so one canceled action never aborts a shared OCI
+		// image pull for concurrent actions waiting on the same container image.
+		pullCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
+		defer cancel()
+
 		tmpDir := imgDir + ".tmp-" + newExecID()
 		tmpRoot := filepath.Join(tmpDir, "rootfs")
 		if err := os.MkdirAll(tmpRoot, 0o755); err != nil {
 			return "", err
 		}
-		if err := baseimage.PullOCI(ctx, imageRef, arch, tmpRoot); err != nil {
+		if err := baseimage.PullOCI(pullCtx, imageRef, arch, tmpRoot); err != nil {
 			_ = os.RemoveAll(tmpDir)
 			return "", err
 		}
@@ -524,105 +529,269 @@ func (e *Executor) ensureContainerRootfs(ctx context.Context, imageRef string) (
 		}
 		return rootfsDir, nil
 	})
-	if err != nil {
-		return "", err
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case r := <-resCh:
+		if r.Err != nil {
+			return "", r.Err
+		}
+		return r.Val.(string), nil
 	}
-	return v.(string), nil
 }
 
-func (e *Executor) materializeDirectory(ctx context.Context, digest *re.Digest, dstDir string) error {
-	raw, err := e.cfg.CAS.GetBytes(ctx, digest)
-	if err != nil {
-		return err
-	}
-	var dir re.Directory
-	if err := proto.Unmarshal(raw, &dir); err != nil {
-		return fmt.Errorf("unmarshal directory %s: %w", digest.Hash, err)
-	}
-	if err := os.MkdirAll(dstDir, 0o755); err != nil {
-		return err
-	}
-	for _, f := range dir.Files {
-		name := f.GetName()
-		if err := validateEntryName(name); err != nil {
-			return err
+const (
+	materializeConcurrency  = 64
+	outputUploadConcurrency = 32
+)
+
+type fileMaterializeTask struct {
+	digest       *re.Digest
+	dstPath      string
+	isExecutable bool
+}
+
+func (e *Executor) materializeDirectory(ctx context.Context, rootDigest *re.Digest, rootDst string) error {
+	mctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var (
+		mu       sync.Mutex
+		firstErr error
+		tasks    []fileMaterializeTask
+	)
+	recordErr := func(err error) {
+		if err == nil {
+			return
 		}
-		if err := e.cfg.CAS.LinkInput(ctx, f.GetDigest(), filepath.Join(dstDir, name), f.GetIsExecutable()); err != nil {
-			return fmt.Errorf("materialize file %s: %w", name, err)
+		mu.Lock()
+		if firstErr == nil {
+			firstErr = err
+			cancel()
+		}
+		mu.Unlock()
+	}
+
+	// Phase 1: walk the Merkle Directory tree concurrently (fetching missing
+	// Directory protos from R2 in parallel), creating directories & symlinks
+	// and collecting all file hardlink/download tasks.
+	dirSem := make(chan struct{}, materializeConcurrency)
+	var dirWG sync.WaitGroup
+	var walkDir func(d *re.Digest, dst string)
+	walkDir = func(d *re.Digest, dst string) {
+		defer dirWG.Done()
+		if mctx.Err() != nil {
+			return
+		}
+		select {
+		case <-mctx.Done():
+			return
+		case dirSem <- struct{}{}:
+		}
+		raw, err := e.cfg.CAS.GetBytes(mctx, d)
+		<-dirSem
+		if err != nil {
+			recordErr(err)
+			return
+		}
+		var dir re.Directory
+		if err := proto.Unmarshal(raw, &dir); err != nil {
+			recordErr(fmt.Errorf("unmarshal directory %s: %w", d.Hash, err))
+			return
+		}
+		if err := os.MkdirAll(dst, 0o755); err != nil {
+			recordErr(err)
+			return
+		}
+		if len(dir.Files) > 0 {
+			local := make([]fileMaterializeTask, 0, len(dir.Files))
+			for _, f := range dir.Files {
+				name := f.GetName()
+				if err := validateEntryName(name); err != nil {
+					recordErr(err)
+					return
+				}
+				local = append(local, fileMaterializeTask{
+					digest:       f.GetDigest(),
+					dstPath:      filepath.Join(dst, name),
+					isExecutable: f.GetIsExecutable(),
+				})
+			}
+			mu.Lock()
+			tasks = append(tasks, local...)
+			mu.Unlock()
+		}
+		for _, s := range dir.Symlinks {
+			name := s.GetName()
+			if err := validateEntryName(name); err != nil {
+				recordErr(err)
+				return
+			}
+			if err := os.Symlink(s.GetTarget(), filepath.Join(dst, name)); err != nil {
+				recordErr(fmt.Errorf("materialize symlink %s: %w", name, err))
+				return
+			}
+		}
+		for _, sub := range dir.Directories {
+			name := sub.GetName()
+			if err := validateEntryName(name); err != nil {
+				recordErr(err)
+				return
+			}
+			dirWG.Add(1)
+			go walkDir(sub.GetDigest(), filepath.Join(dst, name))
 		}
 	}
-	for _, s := range dir.Symlinks {
-		name := s.GetName()
-		if err := validateEntryName(name); err != nil {
-			return err
-		}
-		if err := os.Symlink(s.GetTarget(), filepath.Join(dstDir, name)); err != nil {
-			return fmt.Errorf("materialize symlink %s: %w", name, err)
-		}
+
+	dirWG.Add(1)
+	go walkDir(rootDigest, rootDst)
+	dirWG.Wait()
+	if firstErr != nil {
+		return firstErr
 	}
-	for _, sub := range dir.Directories {
-		name := sub.GetName()
-		if err := validateEntryName(name); err != nil {
-			return err
-		}
-		if err := e.materializeDirectory(ctx, sub.GetDigest(), filepath.Join(dstDir, name)); err != nil {
-			return err
-		}
+	if len(tasks) == 0 {
+		return nil
 	}
-	return nil
+
+	// Phase 2: materialize all files in parallel (hardlinking L1 hits and
+	// fetching cold R2 blobs concurrently through CAS singleflight).
+	workers := min(len(tasks), materializeConcurrency)
+	taskCh := make(chan fileMaterializeTask, workers*2)
+	var fileWG sync.WaitGroup
+	for range workers {
+		fileWG.Add(1)
+		go func() {
+			defer fileWG.Done()
+			for t := range taskCh {
+				if mctx.Err() != nil {
+					return
+				}
+				if err := e.cfg.CAS.LinkInput(mctx, t.digest, t.dstPath, t.isExecutable); err != nil {
+					recordErr(fmt.Errorf("materialize file %s: %w", filepath.Base(t.dstPath), err))
+					return
+				}
+			}
+		}()
+	}
+	for _, t := range tasks {
+		if mctx.Err() != nil {
+			break
+		}
+		taskCh <- t
+	}
+	close(taskCh)
+	fileWG.Wait()
+	return firstErr
 }
 
 func (e *Executor) uploadOutputs(ctx context.Context, inputRoot, hostWorkDir string, outputPaths []string, ar *re.ActionResult) error {
-	for _, relPath := range outputPaths {
-		cleanOut, err := cleanRelPath(relPath)
-		if err != nil {
-			return err
-		}
-		full := filepath.Join(hostWorkDir, filepath.FromSlash(cleanOut))
-		// Ensure output stays within inputRoot.
-		relToRoot, err := filepath.Rel(inputRoot, full)
-		if err != nil || strings.HasPrefix(relToRoot, "..") {
-			return fmt.Errorf("output path %q escapes input root", relPath)
-		}
-		info, err := os.Lstat(full)
-		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				continue
-			}
-			return err
-		}
-		switch {
-		case info.Mode()&os.ModeSymlink != 0:
-			target, err := os.Readlink(full)
-			if err != nil {
-				return err
-			}
-			ar.OutputSymlinks = append(ar.OutputSymlinks, &re.OutputSymlink{
-				Path:   relPath,
-				Target: target,
-			})
-		case info.Mode().IsRegular():
-			d, err := e.cfg.CAS.PutFile(ctx, full)
-			if err != nil {
-				return fmt.Errorf("upload output file %q: %w", relPath, err)
-			}
-			ar.OutputFiles = append(ar.OutputFiles, &re.OutputFile{
-				Path:         relPath,
-				Digest:       d,
-				IsExecutable: info.Mode()&0o111 != 0,
-			})
-		case info.IsDir():
-			treeDigest, rootDigest, err := e.uploadDirectoryTree(ctx, full)
-			if err != nil {
-				return fmt.Errorf("upload output directory %q: %w", relPath, err)
-			}
-			ar.OutputDirectories = append(ar.OutputDirectories, &re.OutputDirectory{
-				Path:                relPath,
-				TreeDigest:          treeDigest,
-				RootDirectoryDigest: rootDigest,
-			})
-		}
+	if len(outputPaths) == 0 {
+		return nil
 	}
+	uctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var (
+		mu       sync.Mutex
+		firstErr error
+	)
+	recordErr := func(err error) {
+		if err == nil {
+			return
+		}
+		mu.Lock()
+		if firstErr == nil {
+			firstErr = err
+			cancel()
+		}
+		mu.Unlock()
+	}
+
+	workers := min(len(outputPaths), outputUploadConcurrency)
+	sem := make(chan struct{}, workers)
+	var wg sync.WaitGroup
+	for _, relPath := range outputPaths {
+		if uctx.Err() != nil {
+			break
+		}
+		select {
+		case <-uctx.Done():
+			break
+		case sem <- struct{}{}:
+		}
+		wg.Add(1)
+		go func(rp string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			cleanOut, err := cleanRelPath(rp)
+			if err != nil {
+				recordErr(err)
+				return
+			}
+			full := filepath.Join(hostWorkDir, filepath.FromSlash(cleanOut))
+			// Ensure output stays within inputRoot.
+			relToRoot, err := filepath.Rel(inputRoot, full)
+			if err != nil || strings.HasPrefix(relToRoot, "..") {
+				recordErr(fmt.Errorf("output path %q escapes input root", rp))
+				return
+			}
+			info, err := os.Lstat(full)
+			if err != nil {
+				if errors.Is(err, fs.ErrNotExist) {
+					return
+				}
+				recordErr(err)
+				return
+			}
+			switch {
+			case info.Mode()&os.ModeSymlink != 0:
+				target, err := os.Readlink(full)
+				if err != nil {
+					recordErr(err)
+					return
+				}
+				mu.Lock()
+				ar.OutputSymlinks = append(ar.OutputSymlinks, &re.OutputSymlink{
+					Path:   rp,
+					Target: target,
+				})
+				mu.Unlock()
+			case info.Mode().IsRegular():
+				d, err := e.cfg.CAS.PutFile(uctx, full)
+				if err != nil {
+					recordErr(fmt.Errorf("upload output file %q: %w", rp, err))
+					return
+				}
+				mu.Lock()
+				ar.OutputFiles = append(ar.OutputFiles, &re.OutputFile{
+					Path:         rp,
+					Digest:       d,
+					IsExecutable: info.Mode()&0o111 != 0,
+				})
+				mu.Unlock()
+			case info.IsDir():
+				treeDigest, rootDigest, err := e.uploadDirectoryTree(uctx, full)
+				if err != nil {
+					recordErr(fmt.Errorf("upload output directory %q: %w", rp, err))
+					return
+				}
+				mu.Lock()
+				ar.OutputDirectories = append(ar.OutputDirectories, &re.OutputDirectory{
+					Path:                rp,
+					TreeDigest:          treeDigest,
+					RootDirectoryDigest: rootDigest,
+				})
+				mu.Unlock()
+			}
+		}(relPath)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+	sort.Slice(ar.OutputFiles, func(i, j int) bool { return ar.OutputFiles[i].Path < ar.OutputFiles[j].Path })
+	sort.Slice(ar.OutputSymlinks, func(i, j int) bool { return ar.OutputSymlinks[i].Path < ar.OutputSymlinks[j].Path })
+	sort.Slice(ar.OutputDirectories, func(i, j int) bool { return ar.OutputDirectories[i].Path < ar.OutputDirectories[j].Path })
 	return nil
 }
 

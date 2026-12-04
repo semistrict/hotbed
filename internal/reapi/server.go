@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	re "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	semver "github.com/bazelbuild/remote-apis/build/bazel/semver"
@@ -22,6 +23,7 @@ import (
 	rpcstatus "google.golang.org/genproto/googleapis/rpc/status"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
@@ -30,10 +32,11 @@ import (
 )
 
 const (
-	maxBatchTotalBytes = 4 * 1024 * 1024
-	streamChunkBytes   = 1024 * 1024
-	maxGRPCMsgBytes    = 64 * 1024 * 1024
-	maxInlineFileBytes = 256 * 1024
+	maxBatchTotalBytes   = 4 * 1024 * 1024
+	streamChunkBytes     = 1024 * 1024
+	maxGRPCMsgBytes      = 64 * 1024 * 1024
+	maxInlineFileBytes   = 256 * 1024
+	batchBlobConcurrency = 64
 )
 
 // Dispatcher executes a single REAPI v2 Action on an eligible worker (either
@@ -130,6 +133,18 @@ func (s *Server) NewGRPCServer() *grpc.Server {
 	gs := grpc.NewServer(
 		grpc.MaxRecvMsgSize(maxGRPCMsgBytes),
 		grpc.MaxSendMsgSize(maxGRPCMsgBytes),
+		grpc.MaxConcurrentStreams(2048),
+		// Chromium siso and Bazel send aggressive HTTP/2 keepalive pings even
+		// with no active streams; Go gRPC's default MinTime (5m) triggers
+		// GOAWAY ENHANCE_YOUR_CALM ("too_many_pings") mid-build.
+		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
+			MinTime:             1 * time.Second,
+			PermitWithoutStream: true,
+		}),
+		grpc.KeepaliveParams(keepalive.ServerParameters{
+			Time:    2 * time.Minute,
+			Timeout: 20 * time.Second,
+		}),
 	)
 	re.RegisterCapabilitiesServer(gs, s)
 	re.RegisterActionCacheServer(gs, s)
@@ -253,52 +268,120 @@ func (s *Server) FindMissingBlobs(ctx context.Context, req *re.FindMissingBlobsR
 }
 
 func (s *Server) BatchUpdateBlobs(ctx context.Context, req *re.BatchUpdateBlobsRequest) (*re.BatchUpdateBlobsResponse, error) {
-	responses := make([]*re.BatchUpdateBlobsResponse_Response, len(req.GetRequests()))
-	for i, r := range req.GetRequests() {
-		item := &re.BatchUpdateBlobsResponse_Response{Digest: r.GetDigest()}
-		data, err := decompressBytes(r.GetCompressor(), r.GetData())
-		if err != nil {
-			item.Status = &rpcstatus.Status{Code: int32(codes.InvalidArgument), Message: err.Error()}
-			responses[i] = item
-			continue
-		}
-		if _, err := s.cas.PutBytes(ctx, r.GetDigest(), data); err != nil {
-			item.Status = &rpcstatus.Status{Code: int32(codes.InvalidArgument), Message: err.Error()}
-			responses[i] = item
-			continue
-		}
-		item.Status = &rpcstatus.Status{Code: int32(codes.OK)}
-		responses[i] = item
+	reqs := req.GetRequests()
+	responses := make([]*re.BatchUpdateBlobsResponse_Response, len(reqs))
+	if len(reqs) == 0 {
+		return &re.BatchUpdateBlobsResponse{Responses: responses}, nil
 	}
+	workers := min(len(reqs), batchBlobConcurrency)
+	sem := make(chan struct{}, workers)
+	var wg sync.WaitGroup
+	for i, r := range reqs {
+		if ctx.Err() != nil {
+			responses[i] = &re.BatchUpdateBlobsResponse_Response{
+				Digest: r.GetDigest(),
+				Status: &rpcstatus.Status{Code: int32(codes.Canceled), Message: ctx.Err().Error()},
+			}
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			responses[i] = &re.BatchUpdateBlobsResponse_Response{
+				Digest: r.GetDigest(),
+				Status: &rpcstatus.Status{Code: int32(codes.Canceled), Message: ctx.Err().Error()},
+			}
+			continue
+		case sem <- struct{}{}:
+		}
+		wg.Add(1)
+		go func(idx int, itemReq *re.BatchUpdateBlobsRequest_Request) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			item := &re.BatchUpdateBlobsResponse_Response{Digest: itemReq.GetDigest()}
+			data, err := decompressBytes(itemReq.GetCompressor(), itemReq.GetData())
+			if err != nil {
+				item.Status = &rpcstatus.Status{Code: int32(codes.InvalidArgument), Message: err.Error()}
+				responses[idx] = item
+				return
+			}
+			if _, err := s.cas.PutBytes(ctx, itemReq.GetDigest(), data); err != nil {
+				code := codes.InvalidArgument
+				if errors.Is(err, context.Canceled) {
+					code = codes.Canceled
+				} else if errors.Is(err, context.DeadlineExceeded) {
+					code = codes.DeadlineExceeded
+				}
+				item.Status = &rpcstatus.Status{Code: int32(code), Message: err.Error()}
+				responses[idx] = item
+				return
+			}
+			item.Status = &rpcstatus.Status{Code: int32(codes.OK)}
+			responses[idx] = item
+		}(i, r)
+	}
+	wg.Wait()
 	return &re.BatchUpdateBlobsResponse{Responses: responses}, nil
 }
 
 func (s *Server) BatchReadBlobs(ctx context.Context, req *re.BatchReadBlobsRequest) (*re.BatchReadBlobsResponse, error) {
 	comp := pickCompressor(req.GetAcceptableCompressors())
-	responses := make([]*re.BatchReadBlobsResponse_Response, len(req.GetDigests()))
-	for i, d := range req.GetDigests() {
-		item := &re.BatchReadBlobsResponse_Response{Digest: d}
-		raw, err := s.cas.GetBytes(ctx, d)
-		if err != nil {
-			if errors.Is(err, ErrNotFound) {
-				item.Status = &rpcstatus.Status{Code: int32(codes.NotFound), Message: "blob not found"}
-			} else {
-				item.Status = &rpcstatus.Status{Code: int32(codes.Internal), Message: err.Error()}
-			}
-			responses[i] = item
-			continue
-		}
-		outData, outComp, err := compressBytes(comp, raw)
-		if err != nil {
-			item.Status = &rpcstatus.Status{Code: int32(codes.Internal), Message: err.Error()}
-			responses[i] = item
-			continue
-		}
-		item.Data = outData
-		item.Compressor = outComp
-		item.Status = &rpcstatus.Status{Code: int32(codes.OK)}
-		responses[i] = item
+	digests := req.GetDigests()
+	responses := make([]*re.BatchReadBlobsResponse_Response, len(digests))
+	if len(digests) == 0 {
+		return &re.BatchReadBlobsResponse{Responses: responses}, nil
 	}
+	workers := min(len(digests), batchBlobConcurrency)
+	sem := make(chan struct{}, workers)
+	var wg sync.WaitGroup
+	for i, d := range digests {
+		if ctx.Err() != nil {
+			responses[i] = &re.BatchReadBlobsResponse_Response{
+				Digest: d,
+				Status: &rpcstatus.Status{Code: int32(codes.Canceled), Message: ctx.Err().Error()},
+			}
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			responses[i] = &re.BatchReadBlobsResponse_Response{
+				Digest: d,
+				Status: &rpcstatus.Status{Code: int32(codes.Canceled), Message: ctx.Err().Error()},
+			}
+			continue
+		case sem <- struct{}{}:
+		}
+		wg.Add(1)
+		go func(idx int, dig *re.Digest) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			item := &re.BatchReadBlobsResponse_Response{Digest: dig}
+			raw, err := s.cas.GetBytes(ctx, dig)
+			if err != nil {
+				if errors.Is(err, ErrNotFound) {
+					item.Status = &rpcstatus.Status{Code: int32(codes.NotFound), Message: "blob not found"}
+				} else if errors.Is(err, context.Canceled) {
+					item.Status = &rpcstatus.Status{Code: int32(codes.Canceled), Message: err.Error()}
+				} else if errors.Is(err, context.DeadlineExceeded) {
+					item.Status = &rpcstatus.Status{Code: int32(codes.DeadlineExceeded), Message: err.Error()}
+				} else {
+					item.Status = &rpcstatus.Status{Code: int32(codes.Internal), Message: err.Error()}
+				}
+				responses[idx] = item
+				return
+			}
+			outData, outComp, err := compressBytes(comp, raw)
+			if err != nil {
+				item.Status = &rpcstatus.Status{Code: int32(codes.Internal), Message: err.Error()}
+				responses[idx] = item
+				return
+			}
+			item.Data = outData
+			item.Compressor = outComp
+			item.Status = &rpcstatus.Status{Code: int32(codes.OK)}
+			responses[idx] = item
+		}(i, d)
+	}
+	wg.Wait()
 	return &re.BatchReadBlobsResponse{Responses: responses}, nil
 }
 
