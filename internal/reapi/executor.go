@@ -593,7 +593,7 @@ func (e *Executor) materializeDirectory(ctx context.Context, rootDigest *re.Dige
 		raw, err := e.cfg.CAS.GetBytes(mctx, d)
 		<-dirSem
 		if err != nil {
-			recordErr(err)
+			recordErr(fmt.Errorf("directory %s/%d: %w", d.Hash, d.SizeBytes, err))
 			return
 		}
 		var dir re.Directory
@@ -669,7 +669,7 @@ func (e *Executor) materializeDirectory(ctx context.Context, rootDigest *re.Dige
 					return
 				}
 				if err := e.cfg.CAS.LinkInput(mctx, t.digest, t.dstPath, t.isExecutable); err != nil {
-					recordErr(fmt.Errorf("materialize file %s: %w", filepath.Base(t.dstPath), err))
+					recordErr(fmt.Errorf("materialize file %s (%s/%d): %w", filepath.Base(t.dstPath), t.digest.GetHash(), t.digest.GetSizeBytes(), err))
 					return
 				}
 			}

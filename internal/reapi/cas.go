@@ -79,10 +79,24 @@ func NewCAS(cfg CASConfig) (*CAS, error) {
 	casDir := filepath.Join(cfg.Dir, "cas", "sha256")
 	acDir := filepath.Join(cfg.Dir, "ac")
 	tmpDir := filepath.Join(cfg.Dir, "tmp")
+	// Write-through invariant migration: earlier builds committed uploaded blobs
+	// to L1 before R2 Put completed, which could leave L1-only ghost blobs after
+	// a canceled upload (breaking cross-node FindMissingBlobs consistency).
+	// When backed by R2, wipe any pre-writethrough L1 once and drop a marker.
+	wtMarker := filepath.Join(cfg.Dir, "cas", ".writethrough")
+	if cfg.Remote != nil {
+		if _, err := os.Stat(wtMarker); errors.Is(err, os.ErrNotExist) {
+			_ = os.RemoveAll(casDir)
+			_ = os.RemoveAll(acDir)
+		}
+	}
 	for _, d := range []string{casDir, acDir, tmpDir} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			return nil, fmt.Errorf("reapi cas: mkdir %s: %w", d, err)
 		}
+	}
+	if cfg.Remote != nil {
+		_ = os.WriteFile(wtMarker, []byte("v1\n"), 0o644)
 	}
 	prefix := strings.Trim(strings.TrimSpace(cfg.RemotePrefix), "/")
 	if prefix == "" {
@@ -565,8 +579,10 @@ func (c *CAS) PutBytes(ctx context.Context, d *re.Digest, data []byte) (*re.Dige
 	return actual, nil
 }
 
-// PutReader streams r, verifies its SHA-256 and size match d, commits to L1,
-// and uploads to R2 if not already present.
+// PutReader streams r, verifies its SHA-256 and size match d, uploads to R2
+// first (write-through), and only then publishes the immutable blob to L1.
+// Because L1 is strictly a write-through cache of R2, ExistsLocal(d) guarantees
+// the blob is already durably readable from R2 by every other worker in the fleet.
 func (c *CAS) PutReader(ctx context.Context, d *re.Digest, r io.Reader) error {
 	if err := ValidateDigest(d); err != nil {
 		return err
@@ -583,13 +599,8 @@ func (c *CAS) PutReader(ctx context.Context, d *re.Digest, r io.Reader) error {
 		return nil
 	}
 
-	alreadyLocal := c.ExistsLocal(d)
-	if !alreadyLocal {
-		if _, err := c.commitStreamLocal(d, r); err != nil {
-			return err
-		}
-	} else {
-		// Still verify the incoming stream matches d if caller gave a stream.
+	if c.ExistsLocal(d) {
+		// Still verify the incoming stream matches d.
 		h := sha256.New()
 		n, err := io.Copy(h, r)
 		if err != nil {
@@ -600,12 +611,37 @@ func (c *CAS) PutReader(ctx context.Context, d *re.Digest, r io.Reader) error {
 			return fmt.Errorf("digest mismatch: expected %s/%d, got %s/%d", d.Hash, d.SizeBytes, got, n)
 		}
 		c.touchFile(c.localBlobPath(d))
+		if c.remote != nil {
+			c.markRemoteKnown(d)
+		}
+		return nil
 	}
 
-	if c.remote != nil && !(alreadyLocal && c.isRemoteKnown(d)) {
-		if err := c.uploadLocalToRemote(ctx, d); err != nil {
+	tmpName, n, err := c.stageStreamTemp(d, r)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(tmpName) }()
+
+	// Write-through: upload to R2 BEFORE publishing to L1 so concurrent
+	// FindMissingBlobs or worker restarts can never observe an L1-only blob
+	// that other fleet workers cannot fetch from R2.
+	if c.remote != nil {
+		if err := c.uploadFileToRemote(ctx, d, tmpName); err != nil {
 			return err
 		}
+	}
+
+	p := c.localBlobPath(d)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return err
+	}
+	created, err := commitImmutableFile(tmpName, p)
+	if err != nil {
+		return err
+	}
+	if created {
+		c.localBytes.Add(n)
 	}
 	c.maybeEvictAsync()
 	return nil
@@ -640,34 +676,48 @@ func (c *CAS) PutFile(ctx context.Context, srcPath string) (*re.Digest, error) {
 	return d, nil
 }
 
-func (c *CAS) commitStreamLocal(d *re.Digest, r io.Reader) (int64, error) {
-	p := c.localBlobPath(d)
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		return 0, err
-	}
+func (c *CAS) stageStreamTemp(d *re.Digest, r io.Reader) (string, int64, error) {
 	tmp, err := os.CreateTemp(c.tmpDir, "blob-*")
 	if err != nil {
-		return 0, err
+		return "", 0, err
 	}
 	tmpName := tmp.Name()
-	defer func() { _ = os.Remove(tmpName) }()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+	}
 
 	h := sha256.New()
 	n, err := io.Copy(io.MultiWriter(tmp, h), r)
 	if err != nil {
-		_ = tmp.Close()
-		return 0, err
+		cleanup()
+		return "", 0, err
 	}
 	gotHash := hex.EncodeToString(h.Sum(nil))
 	if n != d.SizeBytes || gotHash != d.Hash {
-		_ = tmp.Close()
-		return 0, fmt.Errorf("digest mismatch: expected %s/%d, got %s/%d", d.Hash, d.SizeBytes, gotHash, n)
+		cleanup()
+		return "", 0, fmt.Errorf("digest mismatch: expected %s/%d, got %s/%d", d.Hash, d.SizeBytes, gotHash, n)
 	}
 	if err := tmp.Chmod(0o444); err != nil {
-		_ = tmp.Close()
-		return 0, err
+		cleanup()
+		return "", 0, err
 	}
 	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return "", 0, err
+	}
+	return tmpName, n, nil
+}
+
+func (c *CAS) commitStreamLocal(d *re.Digest, r io.Reader) (int64, error) {
+	tmpName, n, err := c.stageStreamTemp(d, r)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = os.Remove(tmpName) }()
+
+	p := c.localBlobPath(d)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return 0, err
 	}
 	created, err := commitImmutableFile(tmpName, p)
@@ -680,9 +730,16 @@ func (c *CAS) commitStreamLocal(d *re.Digest, r io.Reader) (int64, error) {
 	return n, nil
 }
 
-func (c *CAS) uploadLocalToRemote(ctx context.Context, d *re.Digest) error {
+func (c *CAS) uploadFileToRemote(ctx context.Context, d *re.Digest, srcPath string) error {
 	if c.isRemoteKnown(d) {
 		return nil
+	}
+	// Open srcPath before entering singleflight so the fd stays valid even if
+	// this caller cancels and unlinks its temp file while sibling callers wait
+	// on the detached singleflight upload.
+	f, err := os.Open(srcPath)
+	if err != nil {
+		return err
 	}
 	sfKey := digestKey(d)
 	resCh := c.ulGroup.DoChan(sfKey, func() (any, error) {
@@ -700,11 +757,6 @@ func (c *CAS) uploadLocalToRemote(ctx context.Context, d *re.Digest) error {
 				return nil, nil
 			}
 		}
-		f, err := os.Open(c.localBlobPath(d))
-		if err != nil {
-			return nil, err
-		}
-		defer f.Close()
 		if err := c.remote.Put(ulCtx, key, f, d.SizeBytes); err != nil {
 			return nil, err
 		}
@@ -713,11 +765,17 @@ func (c *CAS) uploadLocalToRemote(ctx context.Context, d *re.Digest) error {
 		c.casBytesUp.Add(uint64(d.SizeBytes))
 		return nil, nil
 	})
+	done := make(chan error, 1)
+	go func() {
+		r := <-resCh
+		_ = f.Close()
+		done <- r.Err
+	}()
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case r := <-resCh:
-		return r.Err
+	case err := <-done:
+		return err
 	}
 }
 
@@ -762,7 +820,7 @@ func (c *CAS) GetActionResult(ctx context.Context, instance string, actionDigest
 	return &ar, nil
 }
 
-// PutActionResult stores res in both L1 and R2 Action Cache.
+// PutActionResult stores res in R2 first (write-through) and then in L1 Action Cache.
 func (c *CAS) PutActionResult(ctx context.Context, instance string, actionDigest *re.Digest, res *re.ActionResult) error {
 	if err := ValidateDigest(actionDigest); err != nil {
 		return err
@@ -774,14 +832,14 @@ func (c *CAS) PutActionResult(ctx context.Context, instance string, actionDigest
 	if err != nil {
 		return err
 	}
-	localPath := c.localACPath(instance, actionDigest)
-	if err := c.writeLocalAC(localPath, raw); err != nil {
-		return err
-	}
 	if c.remote != nil {
 		if err := c.remote.Put(ctx, c.remoteACKey(instance, actionDigest), bytes.NewReader(raw), int64(len(raw))); err != nil {
 			return err
 		}
+	}
+	localPath := c.localACPath(instance, actionDigest)
+	if err := c.writeLocalAC(localPath, raw); err != nil {
+		return err
 	}
 	return nil
 }

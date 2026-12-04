@@ -893,3 +893,69 @@ func TestOutputPathParentTraversalInsideInputRoot(t *testing.T) {
 			badResp.GetGrpcCode(), badResp.GetGrpcMessage())
 	}
 }
+
+type failingPutStore struct {
+	*memObjectStore
+	failPut atomic.Bool
+}
+
+func (f *failingPutStore) Put(ctx context.Context, key string, body io.ReadSeeker, size int64) error {
+	if f.failPut.Load() {
+		return context.DeadlineExceeded
+	}
+	return f.memObjectStore.Put(ctx, key, body, size)
+}
+
+func TestWriteThroughCASNeverExposesUnuploadedBlobToL1(t *testing.T) {
+	ctx := context.Background()
+	store := &failingPutStore{memObjectStore: newMemObjectStore()}
+	store.failPut.Store(true)
+
+	dir := t.TempDir()
+	cas, err := NewCAS(CASConfig{Dir: dir, Remote: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	data := []byte("must-not-appear-in-l1-without-r2")
+	d := DigestBytes(data)
+	if _, err := cas.PutBytes(ctx, d, data); err == nil {
+		t.Fatalf("expected PutBytes to fail when R2 Put fails")
+	}
+	if cas.ExistsLocal(d) {
+		t.Fatalf("blob leaked into L1 despite failed R2 Put (violates write-through invariant)")
+	}
+	missing, err := cas.FindMissing(ctx, []*re.Digest{d})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(missing) != 1 {
+		t.Fatalf("expected failed-upload blob to still be reported missing, got %d", len(missing))
+	}
+
+	// Same invariant for Action Cache.
+	if err := cas.PutActionResult(ctx, "browsish", d, &re.ActionResult{ExitCode: 0}); err == nil {
+		t.Fatalf("expected PutActionResult to fail when R2 Put fails")
+	}
+	if _, err := cas.GetActionResult(ctx, "browsish", d); err == nil {
+		t.Fatalf("ActionResult leaked into L1 AC despite failed R2 Put")
+	}
+
+	// Verify startup migration clears legacy pre-writethrough L1 ghost blobs.
+	ghostDir := t.TempDir()
+	ghostPath := filepath.Join(ghostDir, "cas", "sha256", d.Hash[:2], d.Hash+"-"+stringInt(d.SizeBytes))
+	if err := os.MkdirAll(filepath.Dir(ghostPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ghostPath, data, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	store.failPut.Store(false)
+	migratedCAS, err := NewCAS(CASConfig{Dir: ghostDir, Remote: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if migratedCAS.ExistsLocal(d) {
+		t.Fatalf("expected pre-writethrough ghost blob to be wiped on startup")
+	}
+}
