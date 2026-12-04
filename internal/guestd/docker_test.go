@@ -14,10 +14,16 @@ import (
 )
 
 func TestDockerManagerOnDemandStartBridgeAndShutdown(t *testing.T) {
-	dir := t.TempDir()
-	pubSock := filepath.Join(dir, "docker.sock")
-	stateDir := filepath.Join(dir, "state")
-	cdSock := filepath.Join(dir, "containerd.sock")
+	// Use a short /tmp dir so Unix socket paths stay well below macOS's
+	// 104-byte sockaddr_un.sun_path limit (t.TempDir() embeds the full test name).
+	dir, err := os.MkdirTemp("/tmp", "hb-dock-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	pubSock := filepath.Join(dir, "d.sock")
+	stateDir := filepath.Join(dir, "st")
+	cdSock := filepath.Join(dir, "cd.sock")
 
 	var (
 		cdStarts atomic.Int32
