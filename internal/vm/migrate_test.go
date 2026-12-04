@@ -212,6 +212,9 @@ func TestManagerLiveMigrationFreezeAbortAndRestore(t *testing.T) {
 	if !rreq.GetResume() || rreq.GetRoot().GetTenant() != 1 || rreq.GetRoot().GetCell() != 50 || rreq.GetMemoryBackendSocket() == "" {
 		t.Fatalf("RestoreMachineRequest = %+v", rreq)
 	}
+	if !slices.Equal(rreq.GetVsockListenPorts(), guestd.HostBridgePorts()) {
+		t.Fatalf("RestoreMachineRequest.VsockListenPorts = %v, want %v", rreq.GetVsockListenPorts(), guestd.HostBridgePorts())
+	}
 
 	// 4. KillMigratedVM tears down source VM and deletes its memory cell.
 	if err := m.KillMigratedVM(ctx, "ws-mig"); err != nil {

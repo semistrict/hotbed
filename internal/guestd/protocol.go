@@ -35,6 +35,14 @@ const (
 	HostCID uint32 = 2
 )
 
+// HostBridgePorts returns every guest->host virtio-vsock port that
+// hotbed-guestd dials back to the host worker. VM runners (such as machined)
+// must include every port returned here in VsockListenPorts on both cold boot
+// and snapshot restore so no host bridge is silently dropped.
+func HostBridgePorts() []uint32 {
+	return []uint32{GitAuthPort, REAPIPort, CloudflareAuthPort}
+}
+
 // ShellOpenRequest is the initial JSON header sent on ShellPort.
 type ShellOpenRequest struct {
 	Argv []string `json:"argv"`

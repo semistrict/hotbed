@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	machinedv1 "github.com/semistrict/cladefs/go/machined/v1"
+	"github.com/semistrict/hotbed/internal/guestd"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -290,6 +291,9 @@ func TestMachinedBootLinuxVsDarwinSpec(t *testing.T) {
 		}
 		if spec.GetNetwork() == nil || len(spec.GetNetwork().GetEgress()) != 1 || spec.GetNetwork().GetEgress()[0].GetHost() != "*" {
 			t.Errorf("network = %+v, want allow *", spec.GetNetwork())
+		}
+		if !slices.Equal(spec.GetVsockListenPorts(), guestd.HostBridgePorts()) {
+			t.Errorf("VsockListenPorts = %v, want %v", spec.GetVsockListenPorts(), guestd.HostBridgePorts())
 		}
 
 		// Free cleans up the caller-managed memory cell.
