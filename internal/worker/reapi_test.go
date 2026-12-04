@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"io"
-	"os/user"
 	"strings"
 	"sync"
 	"testing"
@@ -69,16 +68,11 @@ func TestWorkerREAPIIntegrationAndAdmissionHold(t *testing.T) {
 	objStore := &memREAPIStore{objs: map[string][]byte{}}
 	execTrue := true
 
-	u, err := user.Current()
-	if err != nil {
-		t.Fatal(err)
-	}
 	store := storage.NewDir(dir)
 	eng, err := NewEngine(ctx, EngineConfig{
 		Dir:                 dir,
 		NodeID:              "w-reapi-test",
 		Host:                "reapi-node",
-		User:                u.Username,
 		Store:               store,
 		BaseImage:           fake.BaseImage(store),
 		System:              fake.NewSystem(),
