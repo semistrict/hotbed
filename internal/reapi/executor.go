@@ -348,14 +348,16 @@ func (e *Executor) RunAction(ctx context.Context, req *pb.RunREAPIActionRequest)
 	}
 
 	// Pre-create parent directories of every declared output per REAPI v2 spec.
+	// Output paths are relative to WorkingDirectory and may traverse upward via
+	// ".." (e.g. Chromium's "../clang-crashreports" from "out/Release") as long
+	// as the resolved path stays within inputRoot.
 	declaredOutputs := collectDeclaredOutputPaths(&cmd)
 	for _, outRel := range declaredOutputs {
-		cleanOut, err := cleanRelPath(outRel)
+		full, err := resolveOutputPath(inputRoot, hostWorkDir, outRel)
 		if err != nil {
 			e.cfg.CAS.RecordActionOutcome(true)
 			return e.infraError(codes.InvalidArgument, fmt.Sprintf("invalid output path %q: %v", outRel, err), started), nil
 		}
-		full := filepath.Join(hostWorkDir, filepath.FromSlash(cleanOut))
 		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 			e.cfg.CAS.RecordActionOutcome(true)
 			return e.infraError(codes.Internal, fmt.Sprintf("mkdir output parent for %q: %v", outRel, err), started), nil
@@ -723,16 +725,9 @@ func (e *Executor) uploadOutputs(ctx context.Context, inputRoot, hostWorkDir str
 		go func(rp string) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			cleanOut, err := cleanRelPath(rp)
+			full, err := resolveOutputPath(inputRoot, hostWorkDir, rp)
 			if err != nil {
 				recordErr(err)
-				return
-			}
-			full := filepath.Join(hostWorkDir, filepath.FromSlash(cleanOut))
-			// Ensure output stays within inputRoot.
-			relToRoot, err := filepath.Rel(inputRoot, full)
-			if err != nil || strings.HasPrefix(relToRoot, "..") {
-				recordErr(fmt.Errorf("output path %q escapes input root", rp))
 				return
 			}
 			info, err := os.Lstat(full)
@@ -900,6 +895,22 @@ func validateEntryName(name string) error {
 		return fmt.Errorf("invalid Merkle entry name %q", name)
 	}
 	return nil
+}
+
+// resolveOutputPath resolves a REAPI v2 output path (relative to hostWorkDir)
+// and verifies it remains inside inputRoot. Upward traversal such as
+// "../clang-crashreports" from working_directory "out/Release" is valid per
+// REAPI v2 as long as it resolves inside inputRoot.
+func resolveOutputPath(inputRoot, hostWorkDir, outRel string) (string, error) {
+	if outRel == "" || strings.HasPrefix(outRel, "/") || strings.ContainsRune(outRel, '\x00') {
+		return "", fmt.Errorf("output path %q must be a non-empty relative path", outRel)
+	}
+	full := filepath.Join(hostWorkDir, filepath.FromSlash(outRel))
+	relToRoot, err := filepath.Rel(inputRoot, full)
+	if err != nil || relToRoot == ".." || strings.HasPrefix(relToRoot, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("output path %q escapes input root", outRel)
+	}
+	return full, nil
 }
 
 func cleanRelPath(p string) (string, error) {

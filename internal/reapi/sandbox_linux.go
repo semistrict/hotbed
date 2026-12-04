@@ -199,8 +199,21 @@ func RunSandboxChild() error {
 		return fmt.Errorf("chdir %s: %w", workDir, err)
 	}
 
-	bin := resolveExecPath(spec.Argv[0], workDir, spec.Env)
-	return syscall.Exec(bin, spec.Argv, spec.Env)
+	env := ensureDefaultPATH(spec.Env)
+	bin := resolveExecPath(spec.Argv[0], workDir, env)
+	return syscall.Exec(bin, spec.Argv, env)
+}
+
+func ensureDefaultPATH(env []string) []string {
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "PATH=") {
+			return env
+		}
+	}
+	out := make([]string, len(env)+1)
+	copy(out, env)
+	out[len(env)] = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+	return out
 }
 
 func enterContainerRootfs(spec linuxSandboxChildSpec) (string, error) {

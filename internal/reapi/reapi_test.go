@@ -25,6 +25,8 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
+
+	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 )
 
 // memObjectStore is a thread-safe in-memory ObjectStore simulating R2.
@@ -781,5 +783,113 @@ func TestGRPCServerAcceptsKeepaliveClient(t *testing.T) {
 	capClient := re.NewCapabilitiesClient(conn)
 	if _, err := capClient.GetCapabilities(ctx, &re.GetCapabilitiesRequest{}); err != nil {
 		t.Fatalf("GetCapabilities with keepalive client: %v", err)
+	}
+}
+
+func TestOutputPathParentTraversalInsideInputRoot(t *testing.T) {
+	ctx := context.Background()
+	store := newMemObjectStore()
+	cas, err := NewCAS(CASConfig{Dir: t.TempDir(), Remote: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec, err := NewExecutor(ExecutorConfig{
+		WorkDir:        t.TempDir(),
+		CAS:            cas,
+		NodeID:         "node-rel",
+		Hostname:       "node-rel",
+		ExecuteEnabled: true,
+		DisableSandbox: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate Chromium siso layout: working_directory="out/BrowsishChrome",
+	// output_paths=["obj/foo.o", "../clang-crashreports"] (resolves to
+	// "out/clang-crashreports", inside inputRoot!).
+	script := []byte("#!/bin/sh\nset -e\necho ok > obj/foo.o\nmkdir -p ../clang-crashreports\necho diag > ../clang-crashreports/report.txt\n")
+	scriptDig, err := cas.PutBytes(ctx, nil, script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootDirRaw, _ := proto.Marshal(&re.Directory{
+		Files: []*re.FileNode{{Name: "run.sh", Digest: scriptDig, IsExecutable: true}},
+	})
+	rootDirDig, err := cas.PutBytes(ctx, nil, rootDirRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cmdRaw, _ := proto.Marshal(&re.Command{
+		Arguments:        []string{"../../run.sh"},
+		WorkingDirectory: "out/BrowsishChrome",
+		OutputPaths:      []string{"obj/foo.o", "../clang-crashreports"},
+	})
+	cmdDig, err := cas.PutBytes(ctx, nil, cmdRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actRaw, _ := proto.Marshal(&re.Action{
+		CommandDigest:   cmdDig,
+		InputRootDigest: rootDirDig,
+	})
+	actDig, err := cas.PutBytes(ctx, nil, actRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := exec.RunAction(ctx, &pb.RunREAPIActionRequest{
+		InstanceName:     "browsish",
+		ActionDigestHash: actDig.Hash,
+		ActionDigestSize: actDig.SizeBytes,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.GetGrpcCode() != 0 || resp.GetExitCode() != 0 {
+		t.Fatalf("expected success for ../clang-crashreports inside inputRoot, got grpc=%d msg=%q exit=%d",
+			resp.GetGrpcCode(), resp.GetGrpcMessage(), resp.GetExitCode())
+	}
+	var ar re.ActionResult
+	if err := proto.Unmarshal(resp.GetActionResultProto(), &ar); err != nil {
+		t.Fatal(err)
+	}
+	if len(ar.OutputFiles) != 1 || ar.OutputFiles[0].Path != "obj/foo.o" {
+		t.Fatalf("unexpected output files: %+v", ar.OutputFiles)
+	}
+	if len(ar.OutputDirectories) != 1 || ar.OutputDirectories[0].Path != "../clang-crashreports" {
+		t.Fatalf("unexpected output dirs: %+v", ar.OutputDirectories)
+	}
+
+	// Escaping ABOVE inputRoot (../../../escape from out/BrowsishChrome) must still be rejected.
+	badCmdRaw, _ := proto.Marshal(&re.Command{
+		Arguments:        []string{"../../run.sh"},
+		WorkingDirectory: "out/BrowsishChrome",
+		OutputPaths:      []string{"../../../escape.txt"},
+	})
+	badCmdDig, err := cas.PutBytes(ctx, nil, badCmdRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badActRaw, _ := proto.Marshal(&re.Action{
+		CommandDigest:   badCmdDig,
+		InputRootDigest: rootDirDig,
+	})
+	badActDig, err := cas.PutBytes(ctx, nil, badActRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badResp, err := exec.RunAction(ctx, &pb.RunREAPIActionRequest{
+		InstanceName:     "browsish",
+		ActionDigestHash: badActDig.Hash,
+		ActionDigestSize: badActDig.SizeBytes,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if badResp.GetGrpcCode() != int32(codes.InvalidArgument) {
+		t.Fatalf("expected InvalidArgument for escaping output path, got code=%d msg=%q",
+			badResp.GetGrpcCode(), badResp.GetGrpcMessage())
 	}
 }
