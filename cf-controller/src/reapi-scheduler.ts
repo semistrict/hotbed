@@ -150,7 +150,7 @@ export class REAPIScheduler {
 					);
 					continue;
 				}
-				if (resp.grpcCode !== 0 || resp.exitCode !== 0) {
+				if ((resp.grpcCode !== 0 && resp.missingBlobs.length === 0) || resp.exitCode !== 0) {
 					this.totalFailed++;
 				}
 				return resp;

@@ -44657,8 +44657,11 @@ type RunREAPIActionResponse struct {
 	WorkerHostname    string `protobuf:"bytes,5,opt,name=worker_hostname,json=workerHostname,proto3" json:"worker_hostname,omitempty"`
 	DurationMs        int64  `protobuf:"varint,6,opt,name=duration_ms,json=durationMs,proto3" json:"duration_ms,omitempty"`
 	// Non-zero gRPC status code when execution failed at the infrastructure level.
-	GrpcCode      int32  `protobuf:"varint,7,opt,name=grpc_code,json=grpcCode,proto3" json:"grpc_code,omitempty"`
-	GrpcMessage   string `protobuf:"bytes,8,opt,name=grpc_message,json=grpcMessage,proto3" json:"grpc_message,omitempty"`
+	GrpcCode    int32  `protobuf:"varint,7,opt,name=grpc_code,json=grpcCode,proto3" json:"grpc_code,omitempty"`
+	GrpcMessage string `protobuf:"bytes,8,opt,name=grpc_message,json=grpcMessage,proto3" json:"grpc_message,omitempty"`
+	// REAPI v2 PreconditionFailure MISSING subjects ("blobs/<hash>/<size>") when
+	// grpc_code == FAILED_PRECONDITION because CAS input blobs are missing.
+	MissingBlobs  []string `protobuf:"bytes,9,rep,name=missing_blobs,json=missingBlobs,proto3" json:"missing_blobs,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -44747,6 +44750,13 @@ func (x *RunREAPIActionResponse) GetGrpcMessage() string {
 		return x.GrpcMessage
 	}
 	return ""
+}
+
+func (x *RunREAPIActionResponse) GetMissingBlobs() []string {
+	if x != nil {
+		return x.MissingBlobs
+	}
+	return nil
 }
 
 type GetREAPIStatusRequest struct {
@@ -50214,7 +50224,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x0fcontainer_image\x18\b \x01(\tR\x0econtainerImage\x12'\n" +
 	"\x0ftimeout_seconds\x18\t \x01(\x05R\x0etimeoutSeconds\x12*\n" +
 	"\x11requester_node_id\x18\n" +
-	" \x01(\tR\x0frequesterNodeId\"\xba\x02\n" +
+	" \x01(\tR\x0frequesterNodeId\"\xdf\x02\n" +
 	"\x16RunREAPIActionResponse\x12.\n" +
 	"\x13action_result_proto\x18\x01 \x01(\fR\x11actionResultProto\x12#\n" +
 	"\rcached_result\x18\x02 \x01(\bR\fcachedResult\x12\x1b\n" +
@@ -50224,7 +50234,8 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\vduration_ms\x18\x06 \x01(\x03R\n" +
 	"durationMs\x12\x1b\n" +
 	"\tgrpc_code\x18\a \x01(\x05R\bgrpcCode\x12!\n" +
-	"\fgrpc_message\x18\b \x01(\tR\vgrpcMessage\"\x17\n" +
+	"\fgrpc_message\x18\b \x01(\tR\vgrpcMessage\x12#\n" +
+	"\rmissing_blobs\x18\t \x03(\tR\fmissingBlobs\"\x17\n" +
 	"\x15GetREAPIStatusRequest\"\xc2\x03\n" +
 	"\x15REAPIWorkerNodeStatus\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x1a\n" +

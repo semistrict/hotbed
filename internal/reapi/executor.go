@@ -262,6 +262,9 @@ func (e *Executor) RunAction(ctx context.Context, req *pb.RunREAPIActionRequest)
 	// Load Action and Command from CAS (L1 -> R2).
 	actionBytes, err := e.cfg.CAS.GetBytes(ctx, actionDigest)
 	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return e.missingBlobsError([]string{missingBlobSubject(actionDigest)}, started), nil
+		}
 		e.cfg.CAS.RecordActionOutcome(true)
 		return e.infraError(codes.FailedPrecondition, fmt.Sprintf("fetch Action %s/%d: %v", actionDigest.Hash, actionDigest.SizeBytes, err), started), nil
 	}
@@ -273,6 +276,9 @@ func (e *Executor) RunAction(ctx context.Context, req *pb.RunREAPIActionRequest)
 
 	cmdBytes, err := e.cfg.CAS.GetBytes(ctx, action.GetCommandDigest())
 	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return e.missingBlobsError([]string{missingBlobSubject(action.GetCommandDigest())}, started), nil
+		}
 		e.cfg.CAS.RecordActionOutcome(true)
 		return e.infraError(codes.FailedPrecondition, fmt.Sprintf("fetch Command: %v", err), started), nil
 	}
@@ -324,6 +330,10 @@ func (e *Executor) RunAction(ctx context.Context, req *pb.RunREAPIActionRequest)
 	meta.InputFetchStartTimestamp = timestamppb.Now()
 	if action.GetInputRootDigest() != nil && !IsEmptyDigest(action.GetInputRootDigest()) {
 		if err := e.materializeDirectory(ctx, action.GetInputRootDigest(), inputRoot); err != nil {
+			var missingErr *MissingBlobsError
+			if errors.As(err, &missingErr) {
+				return e.missingBlobsError(missingErr.Subjects, started), nil
+			}
 			e.cfg.CAS.RecordActionOutcome(true)
 			code := codes.Internal
 			if errors.Is(err, ErrNotFound) {
@@ -490,6 +500,49 @@ func (e *Executor) infraError(code codes.Code, msg string, started time.Time) *p
 	}
 }
 
+func (e *Executor) missingBlobsError(subjects []string, started time.Time) *pb.RunREAPIActionResponse {
+	msg := "missing CAS input blobs"
+	if len(subjects) == 1 {
+		msg = "missing CAS blob " + subjects[0]
+	} else if len(subjects) > 1 {
+		msg = fmt.Sprintf("missing %d CAS blobs (e.g. %s)", len(subjects), subjects[0])
+	}
+	return &pb.RunREAPIActionResponse{
+		WorkerNodeId:   e.cfg.NodeID,
+		WorkerHostname: e.cfg.Hostname,
+		DurationMs:     time.Since(started).Milliseconds(),
+		GrpcCode:       int32(codes.FailedPrecondition),
+		GrpcMessage:    msg,
+		MissingBlobs:   subjects,
+	}
+}
+
+// MissingBlobsError records one or more CAS digests absent during action setup
+// so the REAPI v2 Execution server can return a spec-compliant
+// PreconditionFailure (Type="MISSING", Subject="blobs/<hash>/<size>") detail,
+// allowing clients like Chromium siso to upload missing subtrees and retry.
+type MissingBlobsError struct {
+	Subjects []string
+}
+
+func (e *MissingBlobsError) Error() string {
+	if len(e.Subjects) == 0 {
+		return "missing CAS blobs"
+	}
+	return fmt.Sprintf("missing %d CAS blob(s), e.g. %s", len(e.Subjects), e.Subjects[0])
+}
+
+func (e *MissingBlobsError) Unwrap() error { return ErrNotFound }
+
+// missingBlobSubject formats d per REAPI v2 Execute PreconditionFailure spec:
+// "blobs/<hash>/<size>" (with no instance prefix and SHA-256 digest function omitted).
+func missingBlobSubject(d *re.Digest) string {
+	if d == nil {
+		return ""
+	}
+	return fmt.Sprintf("blobs/%s/%d", d.GetHash(), d.GetSizeBytes())
+}
+
 func (e *Executor) ensureContainerRootfs(ctx context.Context, imageRef string) (string, error) {
 	arch := runtime.GOARCH
 	sum := sha256.Sum256([]byte(imageRef + "\x00" + arch))
@@ -543,8 +596,9 @@ func (e *Executor) ensureContainerRootfs(ctx context.Context, imageRef string) (
 }
 
 const (
-	materializeConcurrency  = 64
-	outputUploadConcurrency = 32
+	materializeConcurrency   = 64
+	outputUploadConcurrency  = 32
+	maxMissingBlobViolations = 512
 )
 
 type fileMaterializeTask struct {
@@ -558,10 +612,24 @@ func (e *Executor) materializeDirectory(ctx context.Context, rootDigest *re.Dige
 	defer cancel()
 
 	var (
-		mu       sync.Mutex
-		firstErr error
-		tasks    []fileMaterializeTask
+		mu          sync.Mutex
+		firstErr    error
+		missingSeen = make(map[string]struct{})
+		missingList []string
+		tasks       []fileMaterializeTask
 	)
+	recordMissing := func(d *re.Digest) {
+		subj := missingBlobSubject(d)
+		if subj == "" {
+			return
+		}
+		mu.Lock()
+		if _, ok := missingSeen[subj]; !ok && len(missingList) < maxMissingBlobViolations {
+			missingSeen[subj] = struct{}{}
+			missingList = append(missingList, subj)
+		}
+		mu.Unlock()
+	}
 	recordErr := func(err error) {
 		if err == nil {
 			return
@@ -593,6 +661,10 @@ func (e *Executor) materializeDirectory(ctx context.Context, rootDigest *re.Dige
 		raw, err := e.cfg.CAS.GetBytes(mctx, d)
 		<-dirSem
 		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				recordMissing(d)
+				return
+			}
 			recordErr(fmt.Errorf("directory %s/%d: %w", d.Hash, d.SizeBytes, err))
 			return
 		}
@@ -651,6 +723,10 @@ func (e *Executor) materializeDirectory(ctx context.Context, rootDigest *re.Dige
 	if firstErr != nil {
 		return firstErr
 	}
+	if len(missingList) > 0 {
+		sort.Strings(missingList)
+		return &MissingBlobsError{Subjects: missingList}
+	}
 	if len(tasks) == 0 {
 		return nil
 	}
@@ -669,6 +745,10 @@ func (e *Executor) materializeDirectory(ctx context.Context, rootDigest *re.Dige
 					return
 				}
 				if err := e.cfg.CAS.LinkInput(mctx, t.digest, t.dstPath, t.isExecutable); err != nil {
+					if errors.Is(err, ErrNotFound) {
+						recordMissing(t.digest)
+						continue
+					}
 					recordErr(fmt.Errorf("materialize file %s (%s/%d): %w", filepath.Base(t.dstPath), t.digest.GetHash(), t.digest.GetSizeBytes(), err))
 					return
 				}
@@ -683,7 +763,14 @@ func (e *Executor) materializeDirectory(ctx context.Context, rootDigest *re.Dige
 	}
 	close(taskCh)
 	fileWG.Wait()
-	return firstErr
+	if firstErr != nil {
+		return firstErr
+	}
+	if len(missingList) > 0 {
+		sort.Strings(missingList)
+		return &MissingBlobsError{Subjects: missingList}
+	}
+	return nil
 }
 
 func (e *Executor) uploadOutputs(ctx context.Context, inputRoot, hostWorkDir string, outputPaths []string, ar *re.ActionResult) error {

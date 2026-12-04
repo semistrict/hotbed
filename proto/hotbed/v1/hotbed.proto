@@ -8776,6 +8776,9 @@ message RunREAPIActionResponse {
   // Non-zero gRPC status code when execution failed at the infrastructure level.
   int32 grpc_code = 7;
   string grpc_message = 8;
+  // REAPI v2 PreconditionFailure MISSING subjects ("blobs/<hash>/<size>") when
+  // grpc_code == FAILED_PRECONDITION because CAS input blobs are missing.
+  repeated string missing_blobs = 9;
 }
 
 message GetREAPIStatusRequest {}

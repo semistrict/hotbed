@@ -20,6 +20,7 @@ import (
 	"cloud.google.com/go/longrunning/autogen/longrunningpb"
 	"github.com/klauspost/compress/zstd"
 	"google.golang.org/genproto/googleapis/bytestream"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	rpcstatus "google.golang.org/genproto/googleapis/rpc/status"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -760,7 +761,7 @@ func (s *Server) Execute(req *re.ExecuteRequest, stream re.Execution_ExecuteServ
 	actionBytes, err := s.cas.GetBytes(ctx, actionDigest)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
-			return status.Errorf(codes.FailedPrecondition, "missing Action blob %s/%d in CAS", actionDigest.Hash, actionDigest.SizeBytes)
+			return missingBlobsGRPCError([]string{missingBlobSubject(actionDigest)}, fmt.Sprintf("missing Action blob %s/%d in CAS", actionDigest.Hash, actionDigest.SizeBytes))
 		}
 		return status.Errorf(codes.Internal, "load Action %s: %v", actionDigest.Hash, err)
 	}
@@ -786,7 +787,7 @@ func (s *Server) Execute(req *re.ExecuteRequest, stream re.Execution_ExecuteServ
 	cmdBytes, err := s.cas.GetBytes(ctx, action.GetCommandDigest())
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
-			return status.Errorf(codes.FailedPrecondition, "missing Command blob %s/%d in CAS", action.GetCommandDigest().GetHash(), action.GetCommandDigest().GetSizeBytes())
+			return missingBlobsGRPCError([]string{missingBlobSubject(action.GetCommandDigest())}, fmt.Sprintf("missing Command blob %s/%d in CAS", action.GetCommandDigest().GetHash(), action.GetCommandDigest().GetSizeBytes()))
 		}
 		return status.Errorf(codes.Internal, "load Command: %v", err)
 	}
@@ -868,6 +869,11 @@ func (s *Server) Execute(req *re.ExecuteRequest, stream re.Execution_ExecuteServ
 			Code:    resp.GetGrpcCode(),
 			Message: resp.GetGrpcMessage(),
 		}
+		if len(resp.GetMissingBlobs()) > 0 {
+			if pfAny, perr := anypb.New(buildMissingPreconditionFailure(resp.GetMissingBlobs())); perr == nil {
+				rpcErr.Details = []*anypb.Any{pfAny}
+			}
+		}
 	} else if ar.ExitCode == 0 && !action.GetDoNotCache() && !resp.GetCachedResult() {
 		_ = s.cas.PutActionResult(ctx, req.GetInstanceName(), actionDigest, &ar)
 	}
@@ -940,6 +946,28 @@ func buildStageOp(name string, actionDigest *re.Digest, stage re.ExecutionStage_
 		Metadata: meta,
 		Done:     false,
 	}, nil
+}
+
+func buildMissingPreconditionFailure(subjects []string) *errdetails.PreconditionFailure {
+	violations := make([]*errdetails.PreconditionFailure_Violation, 0, len(subjects))
+	for _, subj := range subjects {
+		if subj == "" {
+			continue
+		}
+		violations = append(violations, &errdetails.PreconditionFailure_Violation{
+			Type:    "MISSING",
+			Subject: subj,
+		})
+	}
+	return &errdetails.PreconditionFailure{Violations: violations}
+}
+
+func missingBlobsGRPCError(subjects []string, msg string) error {
+	st := status.New(codes.FailedPrecondition, msg)
+	if detailed, err := st.WithDetails(buildMissingPreconditionFailure(subjects)); err == nil {
+		return detailed.Err()
+	}
+	return st.Err()
 }
 
 func buildCompletedOp(name string, actionDigest *re.Digest, result *re.ActionResult, cached bool, execStatus *rpcstatus.Status) (*longrunningpb.Operation, error) {

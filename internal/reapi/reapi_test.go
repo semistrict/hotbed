@@ -18,6 +18,7 @@ import (
 	re "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	"github.com/klauspost/compress/zstd"
 	"google.golang.org/genproto/googleapis/bytestream"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -957,5 +958,97 @@ func TestWriteThroughCASNeverExposesUnuploadedBlobToL1(t *testing.T) {
 	}
 	if migratedCAS.ExistsLocal(d) {
 		t.Fatalf("expected pre-writethrough ghost blob to be wiped on startup")
+	}
+}
+
+func TestExecuteReturnsMissingPreconditionFailure(t *testing.T) {
+	ctx := context.Background()
+	store := newMemObjectStore()
+	cas, err := NewCAS(CASConfig{Dir: t.TempDir(), Remote: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec, err := NewExecutor(ExecutorConfig{
+		WorkDir:        t.TempDir(),
+		CAS:            cas,
+		NodeID:         "node-miss",
+		Hostname:       "node-miss",
+		ExecuteEnabled: true,
+		DisableSandbox: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := NewServer(ServerConfig{CAS: cas, Dispatcher: exec, ExecEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() { _ = srv.Serve(srvCtx, ln) }()
+
+	conn, err := grpc.NewClient(ln.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	execClient := re.NewExecutionClient(conn)
+
+	// Upload Action + Command + root Directory referencing TWO missing blobs
+	// (simulating Chromium siso's optimistic precomputed subtree execution).
+	missingSubDir := DigestBytes([]byte("not-yet-uploaded-subdir"))
+	missingFile := DigestBytes([]byte("not-yet-uploaded-header"))
+	rootRaw, _ := proto.Marshal(&re.Directory{
+		Directories: []*re.DirectoryNode{{Name: "missing_sub", Digest: missingSubDir}},
+		Files:       []*re.FileNode{{Name: "missing.h", Digest: missingFile}},
+	})
+	rootDig, err := cas.PutBytes(ctx, nil, rootRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmdRaw, _ := proto.Marshal(&re.Command{Arguments: []string{"/bin/true"}})
+	cmdDig, err := cas.PutBytes(ctx, nil, cmdRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actRaw, _ := proto.Marshal(&re.Action{CommandDigest: cmdDig, InputRootDigest: rootDig})
+	actDig, err := cas.PutBytes(ctx, nil, actRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Execute must return FailedPrecondition with PreconditionFailure(MISSING)
+	// naming the missing Directory digest so siso can upload it and retry!
+	execResp := runExecuteToDone(t, ctx, execClient, &re.ExecuteRequest{
+		InstanceName: "browsish",
+		ActionDigest: actDig,
+	})
+	if execResp.GetStatus().GetCode() != int32(codes.FailedPrecondition) {
+		t.Fatalf("expected FailedPrecondition, got code=%d msg=%q", execResp.GetStatus().GetCode(), execResp.GetStatus().GetMessage())
+	}
+	st := status.FromProto(execResp.GetStatus())
+	var pf *errdetails.PreconditionFailure
+	for _, det := range st.Details() {
+		if p, ok := det.(*errdetails.PreconditionFailure); ok {
+			pf = p
+			break
+		}
+	}
+	if pf == nil || len(pf.GetViolations()) == 0 {
+		t.Fatalf("expected PreconditionFailure detail in ExecuteResponse.Status, got details=%v", st.Details())
+	}
+	wantSubj := "blobs/" + missingSubDir.Hash + "/" + stringInt(missingSubDir.SizeBytes)
+	found := false
+	for _, v := range pf.GetViolations() {
+		if v.GetType() == "MISSING" && v.GetSubject() == wantSubj {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected MISSING violation for %q, got %+v", wantSubj, pf.GetViolations())
 	}
 }
