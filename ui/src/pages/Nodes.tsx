@@ -1,9 +1,10 @@
 import { Link } from "@tanstack/react-router";
-import { Trash2 } from "lucide-react";
+import { Plus, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { BaseState, CommandState, nodeAdmission, WorkspaceState, type Node, type ObjectStoreStats, type Snapshot } from "../api";
+import { AddWorkerDialog } from "../components/AddWorkerDialog";
 import { AdmissionBadge, PlacementList } from "../components/Admission";
 import { Meter, SegmentedBar, Sparkline } from "../components/charts/Bars";
 import { Heatmap } from "../components/charts/Heatmap";
@@ -24,6 +25,7 @@ export function NodesPage() {
   const { data: auth } = useAuthMe();
   const colors = useNodeColors(data?.nodes);
   const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null);
+  const [addWorkerOpen, setAddWorkerOpen] = useState(false);
   if (!data) return null;
   const nowMs = Number(data.now);
   const isViewer = isReadOnlyViewer(auth);
@@ -31,7 +33,18 @@ export function NodesPage() {
   const deleteTarget = deleteTargetId ? (data.nodes.find((n) => n.id === deleteTargetId) ?? null) : null;
   return (
     <div className="space-y-6">
-      <PageTitle title="Nodes" sub={`${data.nodes.filter((n) => n.online).length} of ${data.nodes.length} online · old PCs and Apple Silicon laptops on Asahi Linux`} />
+      <PageTitle
+        title="Nodes"
+        sub={`${data.nodes.filter((n) => n.online).length} of ${data.nodes.length} online · old PCs and Apple Silicon laptops on Asahi Linux`}
+        right={
+          !isViewer ? (
+            <Button type="button" size="sm" onClick={() => setAddWorkerOpen(true)} className="gap-1.5 text-[12px]">
+              <Plus className="size-3.5" />
+              Add worker
+            </Button>
+          ) : undefined
+        }
+      />
       <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
         {data.nodes.map((n, i) => (
           <NodeCard key={n.id} n={n} s={data} color={colors.get(n.id) ?? "var(--faint)"} now={nowMs} delay={i * 50} onDelete={onDelete} />
@@ -48,6 +61,7 @@ export function NodesPage() {
           if (!open) setDeleteTargetId(null);
         }}
       />
+      {!isViewer && <AddWorkerDialog open={addWorkerOpen} onOpenChange={setAddWorkerOpen} />}
     </div>
   );
 }

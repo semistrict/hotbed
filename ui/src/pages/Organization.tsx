@@ -28,6 +28,7 @@ import {
 } from "../lib/auth";
 import { useSnapshot } from "../lib/data";
 import { useProject } from "../lib/project";
+import { workerSetupCommand } from "../lib/workerSetup";
 import { PageTitle } from "../components/PageTitle";
 
 function formatDate(ms: number | string | null | undefined): string {
@@ -35,11 +36,6 @@ function formatDate(ms: number | string | null | undefined): string {
   const d = typeof ms === "number" ? new Date(ms) : new Date(ms);
   if (Number.isNaN(d.getTime())) return "—";
   return d.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
-}
-
-/** The command that sets up a fresh host as a self-upgrading worker with a freshly minted join token. */
-function joinCommand(origin: string, token: string): string {
-  return `curl -fsSL ${origin}/worker-setup.sh | sudo bash -s -- --token ${token}`;
 }
 
 const INVITE_ROLES = [
@@ -401,14 +397,14 @@ export function OrganizationPage() {
                   Copy now — shown once
                 </AlertTitle>
                 <CopyButton
-                  text={joinCommand(origin, mintedJoin.token)}
+                  text={workerSetupCommand(origin, mintedJoin.token)}
                   label="Copy join command"
                   className="shrink-0 border-primary/40 text-primary hover:bg-primary/10 hover:text-primary"
                 />
               </div>
               <AlertDescription className="mt-1.5 min-w-0">
                 <pre className="max-w-full overflow-x-auto font-mono text-[11px] text-foreground">
-                  {joinCommand(origin, mintedJoin.token)}
+                  {workerSetupCommand(origin, mintedJoin.token)}
                 </pre>
               </AlertDescription>
             </Alert>
