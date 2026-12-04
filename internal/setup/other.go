@@ -16,9 +16,14 @@ func unsupported() error {
 }
 
 // joinedController is "": worker init sets up no worker here.
-func joinedController(string) (string, error) { return "", nil }
+func joinedController(string) (string, error)    { return "", nil }
+func joinedControllerFor(string) (string, error) { return "", nil }
 
 func Setup(context.Context, Options, *http.Client, worker.Check) (Result, error) {
+	return Result{}, unsupported()
+}
+
+func Provision(context.Context, ProvisionOptions, *http.Client, worker.Check) (Result, error) {
 	return Result{}, unsupported()
 }
 

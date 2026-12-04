@@ -217,6 +217,16 @@ type EngineConfig struct {
 	// StreamKeepalive is how often a quiet FollowLog or WatchWorkspace
 	// stream sends a keepalive; zero for api.StreamKeepalive.
 	StreamKeepalive time.Duration
+	// AutoUpgradeSystem enables zero-intervention background upgrades of
+	// machined, firecracker, guest kernel, and managed systemd units on Linux.
+	AutoUpgradeSystem bool
+	// ManagedHost records managed Linux host unit settings (from hotbed worker setup).
+	ManagedHost *statedir.ManagedHostConfig
+	// SystemUpgradeMaxDefer and SystemUpgradeIdlePoll override timing in tests.
+	SystemUpgradeMaxDefer time.Duration
+	SystemUpgradeIdlePoll time.Duration
+	// SystemUpgradeArch overrides runtime.GOARCH in system auto-upgrade tests.
+	SystemUpgradeArch string
 }
 
 func (e *Engine) streamKeepalive() time.Duration {
@@ -269,6 +279,10 @@ type Engine struct {
 	// after failing to (syncCladefsSecrets).
 	cladefsSyncing     bool
 	cladefsSyncRetryAt time.Time
+	// systemSyncing is set while the worker performs an automatic background
+	// machined/firecracker/kernel/unit upgrade (syncSystemUpgrade).
+	systemSyncing     bool
+	systemSyncRetryAt time.Time
 	// pendingFreshens holds deferred low-priority optional base freshens waiting
 	// for the node to be quiet (no active user work) before running in the
 	// background. Keyed by "<runtime>:<project>".

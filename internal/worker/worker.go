@@ -361,6 +361,8 @@ func Run(ctx context.Context, dir string, cfg statedir.WorkerConfig, hc *http.Cl
 		Units: hostUnits(), System: hostSystem(effCfg.Slice),
 		DaemonLogs: dlogs, ControllerNodeID: effCfg.ControllerNodeID, RequireController: true,
 		Artifacts: artifacts, Freshen: effCfg.Freshen, REAPI: effCfg.REAPI,
+		AutoUpgradeSystem: effCfg.AutoUpgradeSystem,
+		ManagedHost:       effCfg.ManagedHost,
 	}
 	if effCfg.Bench != nil {
 		ecfg.ScratchDisk = effCfg.Bench.Disk
@@ -370,6 +372,9 @@ func Run(ctx context.Context, dir string, cfg statedir.WorkerConfig, hc *http.Cl
 	}
 	if err := vm.CheckGuestAddressSpace(); err != nil {
 		return fmt.Errorf("the VM runtime cannot run on this host: %w", err)
+	}
+	if err := reconcileManagedHost(ctx, dir, exe, effCfg.ManagedHost, *effCfg.VM); err != nil {
+		return fmt.Errorf("reconcile managed Linux host units: %w", err)
 	}
 	if updatedRemote, err := ensureLinuxMachined(ctx, cluster, dir, self.Hostname, artifacts, cachedRemote, *effCfg.VM); err != nil {
 		return fmt.Errorf("prepare Linux machined service: %w", err)

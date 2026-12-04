@@ -4,20 +4,101 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"os"
 	"runtime"
 	"strings"
 
 	"github.com/semistrict/hotbed/internal/api"
+	"github.com/semistrict/hotbed/internal/cliauth"
 	"github.com/semistrict/hotbed/internal/setup"
 	"github.com/semistrict/hotbed/internal/t3bridge"
 )
 
 type workerCmd struct {
+	Setup   workerSetupCmd   `cmd:"" help:"Fully set up this machine from scratch as a self-upgrading hotbed worker (run with sudo or as root on Linux; without sudo on macOS)."`
 	Init    workerInitCmd    `cmd:"" help:"Initialize and start a worker node on this machine in ~/.hotbed: directly on Linux; on macOS natively too, every command in a VM of machined's, which hotbed's daemon runs beside the worker."`
 	Status  workerStatusCmd  `cmd:"" help:"Show the local worker's state."`
 	Start   workerStartCmd   `cmd:"" help:"Start the local worker (its systemd service on Linux; on macOS, the worker and machined, through hotbed's daemon)."`
 	Stop    workerStopCmd    `cmd:"" help:"Gracefully stop the local worker (on macOS, machined and its VMs too, until worker start)."`
-	Destroy workerDestroyCmd `cmd:"" help:"Stop and remove the local worker setup from ~/.hotbed."`
+	Destroy workerDestroyCmd `cmd:"" help:"Stop and remove the local worker setup."`
+}
+
+type workerSetupCmd struct {
+	Controller        string   `arg:"" optional:"" env:"HOTBED_CONTROLLER" help:"The hotbed server (controller) HTTPS URL (or set HOTBED_CONTROLLER)."`
+	Token             string   `env:"HOTBED_TOKEN" help:"Bearer or org join token (hbj_...) for authenticating to the controller. If omitted and not signed in, starts one-time device login."`
+	Org               string   `name:"org" help:"Optional WorkOS organization ID to sign into when starting device login."`
+	Dir               string   `type:"path" help:"Base directory for worker state (default /var/lib/hotbed on Linux, ~/.hotbed on macOS)."`
+	User              string   `help:"Unix user commands run as (Linux default: SUDO_USER, or 'hotbed' created automatically when run as root)."`
+	DataDirs          []string `name:"data-dir" help:"Linux: cladefs data root directory (repeatable; default /var/lib/cladefsd)."`
+	FormatUnusedDisks bool     `name:"format-unused-disks" help:"Linux: format unused whole block devices as XFS under /mnt/cladefsN and add them to cladefs."`
+	SkipPackages      bool     `name:"skip-packages" help:"Linux: skip installing missing OS packages (git, xfsprogs, ca-certificates, curl)."`
+	UnitProperties    []string `name:"unit-property" help:"Linux: systemd property every command gets (repeatable)."`
+	Slice             string   `help:"Linux: systemd slice commands run in (default hotbed.slice)."`
+	Hostname          string   `help:"Linux: the node name to report for a worker already joined that records none."`
+	NoStart           bool     `name:"no-start" help:"Set up the worker without starting its services."`
+	NoAutoUpgrade     bool     `name:"no-auto-upgrade" help:"Linux: disable automatic background upgrades of machined, firecracker, guest kernel, and managed systemd units."`
+	NoLogin           bool     `name:"no-login" help:"Fail if no token or stored login is available instead of starting interactive device login."`
+}
+
+func (c *workerSetupCmd) Exec(ctx context.Context, d deps) (any, error) {
+	if strings.TrimSpace(c.Controller) == "" {
+		return nil, api.Errorf(api.CodeInvalidArgs, "controller address is required").
+			WithSuggestion("pass the hotbed server URL (`sudo hotbed worker setup https://YOUR-SERVER`) or set HOTBED_CONTROLLER")
+	}
+	// Check root before starting an interactive browser device login on Linux.
+	if runtime.GOOS == "linux" && os.Geteuid() != 0 {
+		return nil, api.Errorf(api.CodeInvalidArgs, "setting up a Linux worker requires root privileges").
+			WithSuggestion("run with sudo or as root: sudo hotbed worker setup " + c.Controller)
+	}
+	token := strings.TrimSpace(c.Token)
+	if token == "" {
+		token = controllerAuthToken(d.getenv, c.Controller)
+	}
+	if token == "" && !c.NoLogin && !setup.IsJoinedTo(c.Dir, c.Controller) {
+		base, err := api.ControllerBaseURL(c.Controller)
+		if err != nil {
+			return nil, err
+		}
+		var opener func(context.Context, string) error
+		if runtime.GOOS == "darwin" && !isSSHSession(d.getenv) {
+			opener = d.openURL
+			if opener == nil {
+				opener = openDefaultBrowser
+			}
+		}
+		resp, err := cliauth.LoginDevice(ctx, base, strings.TrimSpace(c.Org), opener, d.stderr, d.http)
+		if err != nil {
+			return nil, err
+		}
+		token = resp.AccessToken
+	}
+	res, err := setup.Provision(ctx, setup.ProvisionOptions{
+		Options: setup.Options{
+			Controller:     c.Controller,
+			Token:          token,
+			Dir:            c.Dir,
+			User:           c.User,
+			UnitProperties: c.UnitProperties,
+			Slice:          c.Slice,
+			NoStart:        c.NoStart,
+			Hostname:       c.Hostname,
+			Progress:       d.stderr,
+		},
+		DataDirs:          c.DataDirs,
+		FormatUnusedDisks: c.FormatUnusedDisks,
+		SkipPackages:      c.SkipPackages,
+		NoAutoUpgrade:     c.NoAutoUpgrade,
+	}, cmp.Or(d.stream, d.http), d.check)
+	if err != nil || runtime.GOOS != "darwin" || c.NoStart {
+		return res, err
+	}
+	if _, err := (&daemonInstallCmd{daemonCommonFlags: daemonCommonFlags{
+		Dir: c.Dir, Debounce: t3bridge.DefaultDebounce, PollInterval: t3bridge.DefaultPollInterval,
+	}}).Exec(ctx, d); err != nil {
+		return res, fmt.Errorf("install hotbed's daemon, which runs the worker: %w", err)
+	}
+	res.Next = nil
+	return res, nil
 }
 
 type workerInitCmd struct {

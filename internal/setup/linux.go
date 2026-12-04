@@ -655,7 +655,7 @@ func validateLinuxMeta(m LinuxSetupMeta, baseDir string) error {
 	return nil
 }
 
-// joinedController is the controller the worker init recorded in baseDir
+// joinedController is the controller the worker init/setup recorded in baseDir
 // joined.
 func joinedController(baseDir string) (string, error) {
 	p := linuxMetaPath(baseDir)
@@ -663,6 +663,44 @@ func joinedController(baseDir string) (string, error) {
 		p = legacyLinuxMetaPath(baseDir)
 	}
 	return controllerRecord(p)
+}
+
+func hasLinuxMeta(baseDir string) bool {
+	if _, err := os.Lstat(linuxMetaPath(baseDir)); err == nil {
+		return true
+	}
+	if _, err := os.Lstat(legacyLinuxMetaPath(baseDir)); err == nil {
+		return true
+	}
+	return false
+}
+
+// resolveExistingLinuxDir resolves dir when given, or when empty checks
+// ~/.hotbed first and falls back to /var/lib/hotbed (the default used by
+// `hotbed worker setup`).
+func resolveExistingLinuxDir(dir string) (string, error) {
+	if strings.TrimSpace(dir) != "" {
+		return ResolveDir(dir)
+	}
+	def, err := DefaultDir()
+	if err == nil && hasLinuxMeta(def) {
+		return def, nil
+	}
+	if hasLinuxMeta(DefaultLinuxSystemDir) {
+		return DefaultLinuxSystemDir, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return def, nil
+}
+
+func joinedControllerFor(dir string) (string, error) {
+	baseDir, err := resolveExistingLinuxDir(dir)
+	if err != nil {
+		return "", err
+	}
+	return joinedController(baseDir)
 }
 
 func loadLinuxMeta(baseDir string, requireRoot bool) (LinuxSetupMeta, string, error) {
@@ -697,7 +735,7 @@ func loadLinuxMeta(baseDir string, requireRoot bool) (LinuxSetupMeta, string, er
 
 // GetStatus reports the local Linux worker's status.
 func GetStatus(ctx context.Context, dir string) (Status, error) {
-	baseDir, err := ResolveDir(dir)
+	baseDir, err := resolveExistingLinuxDir(dir)
 	if err != nil {
 		return Status{}, err
 	}
@@ -705,7 +743,7 @@ func GetStatus(ctx context.Context, dir string) (Status, error) {
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return Status{}, api.Errorf(api.CodeNotInitialized, "no worker configured in %s", baseDir).
-				WithSuggestion("run `sudo hotbed worker init CONTROLLER`")
+				WithSuggestion("run `sudo hotbed worker setup CONTROLLER`")
 		}
 		return Status{}, err
 	}
@@ -727,7 +765,7 @@ func Start(ctx context.Context, dir string) (Status, error) {
 		return Status{}, api.Errorf(api.CodeInvalidArgs, "starting the Linux worker service requires root").
 			WithSuggestion("run with sudo: sudo hotbed worker start")
 	}
-	baseDir, err := ResolveDir(dir)
+	baseDir, err := resolveExistingLinuxDir(dir)
 	if err != nil {
 		return Status{}, err
 	}
@@ -747,7 +785,7 @@ func Stop(ctx context.Context, dir string) (Status, error) {
 		return Status{}, api.Errorf(api.CodeInvalidArgs, "stopping the Linux worker service requires root").
 			WithSuggestion("run with sudo: sudo hotbed worker stop")
 	}
-	baseDir, err := ResolveDir(dir)
+	baseDir, err := resolveExistingLinuxDir(dir)
 	if err != nil {
 		return Status{}, err
 	}
@@ -768,7 +806,7 @@ func Destroy(ctx context.Context, o DestroyOptions) (DestroyResult, error) {
 		return DestroyResult{}, api.Errorf(api.CodeInvalidArgs, "destroying a Linux worker requires root").
 			WithSuggestion("run with sudo: sudo hotbed worker destroy")
 	}
-	baseDir, err := ResolveDir(o.Dir)
+	baseDir, err := resolveExistingLinuxDir(o.Dir)
 	if err != nil {
 		return DestroyResult{}, err
 	}

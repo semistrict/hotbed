@@ -61,6 +61,26 @@ func (s *ArtifactStore) CachedPath(kind artifactKind, arch string, art *pb.Manag
 	return "", false
 }
 
+// EnsureCladefsd stages and SHA-256-verifies a machined/cladefsd binary in the cache.
+func (s *ArtifactStore) EnsureCladefsd(ctx context.Context, arch string, art *pb.ManagedArtifact) (string, error) {
+	return s.Ensure(ctx, artifactCladefsd, arch, art)
+}
+
+// EnsureFirecracker stages and SHA-256-verifies a Firecracker binary in the cache.
+func (s *ArtifactStore) EnsureFirecracker(ctx context.Context, arch string, art *pb.ManagedArtifact) (string, error) {
+	return s.Ensure(ctx, artifactFirecracker, arch, art)
+}
+
+// EnsureKernel stages and SHA-256-verifies a guest kernel image in the cache.
+func (s *ArtifactStore) EnsureKernel(ctx context.Context, arch string, art *pb.ManagedArtifact) (string, error) {
+	return s.Ensure(ctx, artifactKernel, arch, art)
+}
+
+// EnsureGuestd stages and SHA-256-verifies a hotbed-guestd binary in the cache.
+func (s *ArtifactStore) EnsureGuestd(ctx context.Context, arch string, art *pb.ManagedArtifact) (string, error) {
+	return s.Ensure(ctx, artifactGuestd, arch, art)
+}
+
 // Ensure downloads, verifies, and atomically installs art into the content-
 // addressed artifact cache if not already present, returning its local path.
 func (s *ArtifactStore) Ensure(ctx context.Context, kind artifactKind, arch string, art *pb.ManagedArtifact) (string, error) {
@@ -358,6 +378,12 @@ func fileMatchesSHA256(path, want string) (bool, error) {
 		fileSHA256Mu.Unlock()
 	}
 	return sum == want, nil
+}
+
+// SyncFileAtomically copies src to dst atomically if dst is missing or has a
+// different SHA-256.
+func SyncFileAtomically(src, dst, wantSHA string, mode os.FileMode) error {
+	return syncFileAtomically(src, dst, wantSHA, mode)
 }
 
 // syncFileAtomically copies src to dst atomically if dst is missing or has a

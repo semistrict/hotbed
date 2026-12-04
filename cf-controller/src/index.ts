@@ -8,6 +8,7 @@ import { handleGcRoute } from "./gc.ts";
 import { sweepReapiCache } from "./reapi-gc.ts";
 import { TenantRegistryDO } from "./tenant-registry-do.ts";
 import { WorkerDO } from "./worker-do.ts";
+import { handleWorkerSetupScript } from "./worker-setup-script.ts";
 import { clearWorkOSSessionCookie } from "./workos.ts";
 import {
 	attachInternalAuth,
@@ -115,6 +116,11 @@ export default {
 				(request.headers.get("X-Hotbed-Test-DO") ?? url.searchParams.get("__do") ?? "").trim() ||
 				"default";
 			return env.CONTROLLER.getByName(doName).handleHttpRequest(stripRequestSignal(request));
+		}
+
+		// 1.5. Public worker setup bootstrap script (`curl -fsSL <origin>/worker-setup.sh | sudo bash`).
+		if (url.pathname === "/worker-setup.sh") {
+			return handleWorkerSetupScript(request, url, env);
 		}
 
 		// 2. Authentication, WorkOS OAuth, CLI auth, and organization management routes.

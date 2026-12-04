@@ -71,6 +71,14 @@ type WorkerConfig struct {
 	Freshen *FreshenConfig `json:"freshen,omitempty"`
 	// REAPI configures distributed build (REAPI v2 + R2 CAS/AC) frontend and execution.
 	REAPI *REAPIConfig `json:"reapi,omitempty"`
+	// AutoUpgradeSystem lets a Linux worker automatically stage, wait for idle,
+	// and apply controller-pinned machined, firecracker, and guest kernel updates
+	// (and restart machined.service when managed systemd units change) without
+	// human intervention. Set by `hotbed worker setup`.
+	AutoUpgradeSystem bool `json:"autoUpgradeSystem,omitempty"`
+	// ManagedHost records host-level units and paths managed by `hotbed worker setup`
+	// so `hotbed serve` reconciles them automatically after self-upgrades.
+	ManagedHost *ManagedHostConfig `json:"managedHost,omitempty"`
 }
 
 // REAPIConfig configures distributed build (REAPI v2 + R2 CAS/AC) on a worker.
@@ -86,6 +94,17 @@ type REAPIConfig struct {
 	CacheTTLDays            *int    `json:"cacheTtlDays,omitempty"`
 	MaxActionTimeoutSeconds *int    `json:"maxActionTimeoutSeconds,omitempty"`
 	DefaultContainerImage   *string `json:"defaultContainerImage,omitempty"`
+}
+
+// ManagedHostConfig records host-level Linux systemd units and paths owned by
+// hotbed so a worker set up by `hotbed worker setup` keeps them in sync across
+// hotbed self-upgrades without human intervention.
+type ManagedHostConfig struct {
+	DataRoots      []string `json:"dataRoots,omitempty"`
+	ServiceName    string   `json:"serviceName,omitempty"`
+	CladefsdBin    string   `json:"cladefsdBin,omitempty"`
+	CladefsdSvc    string   `json:"cladefsdService,omitempty"`
+	FirecrackerBin string   `json:"firecrackerBin,omitempty"`
 }
 
 // FreshenConfig configures worker base freshen throttling and safety limits.

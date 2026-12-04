@@ -12,21 +12,23 @@ API); there is no tailnet and no controller to install on a machine.
 hotbed login https://CONTROLLER
 
 # A join token (hbj_...) comes from the cockpit's Organization page ("Mint join token").
-# Each worker (single command, sets up in ~/.hotbed; token via --token or HOTBED_TOKEN, or
-# taken from your hotbed login when you are signed in):
-# - Linux: joins the cluster in ~/.hotbed/worker (any filesystem; workspaces run in Firecracker
-#   microVMs on cladefs) and installs/starts hotbed-worker.service.
-sudo hotbed worker init https://CONTROLLER --token hbj_...
-# - macOS (Apple silicon): the worker runs natively, as you, in ~/.hotbed/worker, every
-#   workspace a VM of machined's (cladefs's VMM on Hypervisor.framework), one per workspace,
-#   booted from a cell of the cladefs daemon machined embeds, which keeps its cells in the
-#   bucket every node's are (the cloud secrets cladefsd-env and cladefs-master-key, which the
-#   controller gives the worker), its part cache capped at 10% of the disk and keeping 5% of it
-#   free, as the worker's disk hold does; free page reporting gives an idle VM's memory back to
-#   macOS. hotbed's daemon runs machined and the worker (macworker), restarting them if they
-#   end: `hotbed worker init` installs it (`hotbed daemon install`, `hotbed daemon status`).
-hotbed worker init https://CONTROLLER --token hbj_...
+# Fresh machine one-liner (downloads hotbed, verifies SHA-256, and runs `hotbed worker setup`):
+# - Linux (run with sudo or directly as root; sets up /var/lib/hotbed, cladefsd user, KVM/userfaultfd,
+#   machined, firecracker, guest kernel, hotbed-guestd, cladefs secrets, systemd units, and enables
+#   automatic zero-intervention upgrades of hotbed, hotbed-guestd, machined, firecracker, kernel & units):
+curl -fsSL https://CONTROLLER/worker-setup.sh | sudo bash -s -- --token hbj_...
+#   Or omit --token to sign in interactively via one-time device code:
+curl -fsSL https://CONTROLLER/worker-setup.sh | sudo bash
+#   Or if `hotbed` is already installed:
+sudo hotbed worker setup https://CONTROLLER --token hbj_...
+# - macOS (Apple silicon; run without sudo):
+curl -fsSL https://CONTROLLER/worker-setup.sh | bash -s -- --token hbj_...
+#   or: hotbed worker setup https://CONTROLLER --token hbj_...
 #   hotbed worker status | start | stop | destroy
+
+# Existing lower-level init (joins into ~/.hotbed without provisioning host machined/firecracker/secrets):
+sudo hotbed worker init https://CONTROLLER --token hbj_...
+hotbed worker init https://CONTROLLER --token hbj_...
 
 # Or manually on Linux (as root):
 sudo hotbed join https://CONTROLLER /var/lib/hotbed --user you --token hbj_...

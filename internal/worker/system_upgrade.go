@@ -36,6 +36,8 @@ type SystemUpgradeOps struct {
 	// CladefsdBin overrides defaultCladefsdBin for Sample's stale-binary check
 	// in tests.
 	CladefsdBin string
+	// ManagedUnitFiles overrides managedMachinedUnitFiles in tests.
+	ManagedUnitFiles []string
 }
 
 // cladefsdBinaryNewerThanService reports whether binPath on disk was written
@@ -104,7 +106,7 @@ func (e *Engine) UpgradeSystem(ctx context.Context, req *pb.WorkerUpgradeSystemR
 	e.upgradeMu.Lock()
 	defer e.upgradeMu.Unlock()
 
-	arch := goruntime.GOARCH
+	arch := cmp.Or(e.cfg.SystemUpgradeArch, goruntime.GOARCH)
 	res := &pb.NodeSystemUpgrade{
 		Node: e.cfg.Host,
 		Arch: arch,

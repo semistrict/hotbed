@@ -13,22 +13,29 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"strings"
 
+	"github.com/semistrict/hotbed/internal/api"
 	"github.com/semistrict/hotbed/internal/macworker"
+	"github.com/semistrict/hotbed/internal/statedir"
 )
 
 const (
 	// DaemonLaunchAgentLabel is the unified macOS LaunchAgent label for `hotbed daemon`.
 	DaemonLaunchAgentLabel = "com.semistrict.hotbed.daemon"
+	// DefaultLinuxSystemDir is the system-wide base directory used by
+	// `hotbed worker setup` on Linux so Firecracker (running as cladefsd) is
+	// never blocked by a 0700 user home directory.
+	DefaultLinuxSystemDir = "/var/lib/hotbed"
 )
 
 // Options configure single-command worker setup on Linux or macOS.
 type Options struct {
 	Controller     string
 	Token          string // optional bearer/join token for remote HTTPS controllers
-	Dir            string // base directory; default ~/.hotbed
-	User           string // unix user commands run as; default current/SUDO_USER
+	Dir            string // base directory; default ~/.hotbed (or /var/lib/hotbed for Provision on Linux)
+	User           string // unix user commands run as; default current/SUDO_USER (or "hotbed" for root Provision)
 	UnitProperties []string
 	Slice          string
 	NoStart        bool
@@ -40,7 +47,24 @@ type Options struct {
 	Progress io.Writer
 }
 
-// Result is returned by Setup as the CLI envelope data.
+// ProvisionOptions configure full from-scratch worker setup (`hotbed worker setup`).
+type ProvisionOptions struct {
+	Options
+	// DataDirs are the cladefs data roots on Linux (default ["/var/lib/cladefsd"]).
+	DataDirs []string
+	// FormatUnusedDisks discovers unformatted whole block devices on Linux,
+	// formats them as XFS, mounts them at /mnt/cladefsN, and adds them to
+	// /etc/fstab and cladefs [[disks]]. Off by default for safety.
+	FormatUnusedDisks bool
+	// SkipPackages skips installing missing OS packages (git, xfsprogs, curl,
+	// ca-certificates) via the system package manager.
+	SkipPackages bool
+	// NoAutoUpgrade disables automatic background upgrades of machined,
+	// firecracker, guest kernel, and managed systemd units on Linux.
+	NoAutoUpgrade bool
+}
+
+// Result is returned by Setup and Provision as the CLI envelope data.
 type Result struct {
 	Platform   string `json:"platform"` // "linux" or "darwin"
 	Dir        string `json:"dir"`
@@ -54,8 +78,15 @@ type Result struct {
 	Service    string `json:"service,omitempty"`
 	// Mac is how a Mac's worker and machined stand (hotbed's daemon runs
 	// them).
-	Mac  *macworker.State `json:"mac,omitempty"`
-	Next []string         `json:"next,omitempty"`
+	Mac                *macworker.State `json:"mac,omitempty"`
+	HotbedBuild        int64            `json:"hotbedBuild,omitempty"`
+	CladefsdVersion    string           `json:"cladefsdVersion,omitempty"`
+	FirecrackerVersion string           `json:"firecrackerVersion,omitempty"`
+	KernelVersion      string           `json:"kernelVersion,omitempty"`
+	DataRoots          []string         `json:"dataRoots,omitempty"`
+	AutoUpgrade        bool             `json:"autoUpgrade,omitempty"`
+	Warnings           []string         `json:"warnings,omitempty"`
+	Next               []string         `json:"next,omitempty"`
 }
 
 // Status describes a locally configured worker.
@@ -146,15 +177,39 @@ func ResolveDir(dir string) (string, error) {
 	return filepath.Abs(dir)
 }
 
-// JoinedController is the controller `hotbed worker init` joined this
-// machine's worker to, as it recorded it in dir (default ~/.hotbed): what
-// client commands call. It is "" when no worker was set up there.
+// JoinedController is the controller `hotbed worker init` or `hotbed worker setup`
+// joined this machine's worker to, as it recorded it in dir (default ~/.hotbed,
+// or /var/lib/hotbed on Linux when configured there): what client commands call.
+// It is "" when no worker was set up there.
 func JoinedController(dir string) (string, error) {
-	baseDir, err := ResolveDir(dir)
+	return joinedControllerFor(dir)
+}
+
+// IsJoinedTo reports whether a worker in dir (defaulting to /var/lib/hotbed on
+// Linux or ~/.hotbed on macOS) is already joined to controller.
+func IsJoinedTo(dir, controller string) bool {
+	addr, err := api.ControllerAddr(controller)
 	if err != nil {
-		return "", err
+		return false
 	}
-	return joinedController(baseDir)
+	baseDir := strings.TrimSpace(dir)
+	if baseDir == "" {
+		if runtime.GOOS == "linux" {
+			baseDir = DefaultLinuxSystemDir
+		} else {
+			baseDir, err = DefaultDir()
+			if err != nil {
+				return false
+			}
+		}
+	} else {
+		baseDir, err = ResolveDir(baseDir)
+		if err != nil {
+			return false
+		}
+	}
+	cfg, err := statedir.Load(filepath.Join(baseDir, "worker"))
+	return err == nil && cfg.Worker != nil && cfg.Worker.Controller == addr
 }
 
 // controllerRecord is the controller a worker init's record at path names:

@@ -46,6 +46,47 @@ func TestWorkerInitParsesFlags(t *testing.T) {
 	}
 }
 
+func TestWorkerSetupParsesFlags(t *testing.T) {
+	t.Parallel()
+	var c cli
+	parser, err := kong.New(&c, kong.Name("hotbed"))
+	if err != nil {
+		t.Fatalf("kong.New: %v", err)
+	}
+	kctx, err := parser.Parse([]string{
+		"--json", "worker", "setup", "https://hotbed.example.com",
+		"--token", "hbj_test",
+		"--dir", "/var/lib/hotbed",
+		"--user", "hotbed",
+		"--data-dir", "/var/lib/cladefsd",
+		"--data-dir", "/mnt/nvme0/cladefsd",
+		"--format-unused-disks",
+		"--skip-packages",
+		"--no-start",
+		"--no-auto-upgrade",
+		"--no-login",
+	})
+	if err != nil {
+		t.Fatalf("kong.Parse: %v", err)
+	}
+	if kctx.Command() != "worker setup <controller>" || !c.JSON {
+		t.Fatalf("got command=%q json=%v, want 'worker setup <controller>' json=true", kctx.Command(), c.JSON)
+	}
+	s := c.Worker.Setup
+	if s.Controller != "https://hotbed.example.com" ||
+		s.Token != "hbj_test" ||
+		s.Dir != "/var/lib/hotbed" ||
+		s.User != "hotbed" ||
+		!slices.Equal(s.DataDirs, []string{"/var/lib/cladefsd", "/mnt/nvme0/cladefsd"}) ||
+		!s.FormatUnusedDisks ||
+		!s.SkipPackages ||
+		!s.NoStart ||
+		!s.NoAutoUpgrade ||
+		!s.NoLogin {
+		t.Fatalf("parsed workerSetupCmd = %+v", s)
+	}
+}
+
 // The daemon exits for a new build only when its binary's content changed,
 // not when it is told to stop (launchctl bootout) or when another process
 // atomically rewrites the binary with the same build.

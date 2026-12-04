@@ -23,6 +23,21 @@ import (
 	"github.com/semistrict/hotbed/internal/worker"
 )
 
+// Provision sets up this Mac as a fully auto-upgrading worker node (on macOS,
+// hotbed's daemon automatically downloads and upgrades machined, its paired
+// guest kernel, and hotbed itself).
+func Provision(ctx context.Context, o ProvisionOptions, hc *http.Client, check worker.Check) (Result, error) {
+	if len(o.DataDirs) > 0 || o.FormatUnusedDisks {
+		return Result{}, api.Errorf(api.CodeInvalidArgs, "--data-dir and --format-unused-disks are Linux-only options")
+	}
+	res, err := Setup(ctx, o.Options, hc, check)
+	if err != nil {
+		return res, err
+	}
+	res.AutoUpgrade = !o.NoAutoUpgrade
+	return res, nil
+}
+
 // Setup makes this Mac a worker: it joins the controller as a worker in
 // <dir>/worker whose every workspace is a VM of machined's. hotbed's daemon
 // (hotbed daemon install) runs the worker and machined.
@@ -249,6 +264,14 @@ func LocalWorker(dir string) (LocalWorkerSocket, error) {
 		return LocalWorkerSocket{}, err
 	}
 	return LocalWorkerSocket{NodeID: cfg.Worker.NodeID, Socket: cfg.Worker.Socket}, nil
+}
+
+func joinedControllerFor(dir string) (string, error) {
+	baseDir, err := ResolveDir(dir)
+	if err != nil {
+		return "", err
+	}
+	return joinedController(baseDir)
 }
 
 // joinedController is the controller the worker in baseDir joined.

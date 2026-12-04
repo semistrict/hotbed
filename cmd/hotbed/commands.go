@@ -135,7 +135,7 @@ type cli struct {
 	MCP       mcpCmd       `cmd:"" name:"mcp" help:"Serve hotbed's commands as MCP tools on stdin and stdout, for an agent to start. The server is a session: the one HOTBED_SESSION or this T3 thread or git worktree names (reattached if live, resumed if ended), or a new one bound here; it stays alive while the server runs and follows the normal session idle TTL after exit so client restarts reattach without interrupting work."`
 	Daemon    daemonCmd    `cmd:"" name:"daemon" help:"Run or manage the local Hotbed host service (T3 Code question notifications, a Mac's worker and machined, and macOS menubar status app: run, install, uninstall, status)."`
 	Join      joinCmd      `cmd:"" help:"Join this machine to a cluster as a worker (as root)."`
-	Worker    workerCmd    `cmd:"" help:"Initialize and manage a worker node on this machine in ~/.hotbed (init, status, start, stop, trim, ssh, destroy)."`
+	Worker    workerCmd    `cmd:"" help:"Set up and manage a worker node on this machine (setup, init, status, start, stop, destroy)."`
 	Serve     serveCmd     `cmd:"" help:"Run the worker whose state is in DIR, until stopped."`
 	Skills    skillsCmd    `cmd:"" aliases:"skill" help:"Agent skills stored in hotbed (and built-in guides): add, ls, get, show, install, find, check, update, init, edit, promote, archive, restore, rm, move."`
 	Version   versionCmd   `cmd:"" help:"Show hotbed's version, OS and architecture."`

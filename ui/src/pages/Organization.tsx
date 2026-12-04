@@ -37,9 +37,9 @@ function formatDate(ms: number | string | null | undefined): string {
   return d.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
 }
 
-/** The command that joins a host to this cluster with a freshly minted join token. */
+/** The command that sets up a fresh host as a self-upgrading worker with a freshly minted join token. */
 function joinCommand(origin: string, token: string): string {
-  return `sudo hotbed join ${origin} /var/lib/hotbed --user $USER --token ${token}`;
+  return `curl -fsSL ${origin}/worker-setup.sh | sudo bash -s -- --token ${token}`;
 }
 
 const INVITE_ROLES = [
