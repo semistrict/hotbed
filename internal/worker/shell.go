@@ -283,6 +283,12 @@ func (e *Engine) shellEnv(w *workspace, extraEnv, userEnv []string, hasPTY bool)
 	env := append(shellCacheEnv(hasPTY), "XDG_RUNTIME_DIR="+runDir, "SCCACHE_SERVER_UDS="+runDir+"/sccache.sock")
 	if e.usesRuntime(ws.Id) {
 		env = append(env, e.reapiWorkspaceEnv(ws.Project)...)
+		if e.cfAuth != nil {
+			combined := make([]string, 0, len(extraEnv)+len(userEnv))
+			combined = append(combined, extraEnv...)
+			combined = append(combined, userEnv...)
+			env = append(env, e.cfAuth.WorkspaceEnv(combined)...)
+		}
 	}
 	env = append(env, "HOTBED_WORKSPACE="+ws.Id)
 	if ws.SessionId != "" {

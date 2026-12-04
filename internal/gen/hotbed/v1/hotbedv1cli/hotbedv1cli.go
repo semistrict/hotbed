@@ -48,6 +48,8 @@ type Hooks interface {
 	Seconds(ctx context.Context, c *apicmd.Call, text string) (int64, error)
 	// Size reads a param's text (schedule add).
 	Size(ctx context.Context, c *apicmd.Call, text string) (int64, error)
+	// StartCloudflareLoginInteractive runs before auth cf login, and may change its request.
+	StartCloudflareLoginInteractive(ctx context.Context, c *apicmd.Call, req *v1.CompleteCloudflareLoginRequest) error
 	// StartGitHubLoginInteractive runs before auth login, and may change its request.
 	StartGitHubLoginInteractive(ctx context.Context, c *apicmd.Call, req *v1.CompleteGitHubLoginRequest) error
 	// Where reads a param's text (review fixed).
@@ -98,6 +100,9 @@ func Table(h Hooks) apicmd.Hooks {
 	}
 	t.Parse["Size"] = func(ctx context.Context, c *apicmd.Call, text string) (any, error) {
 		return h.Size(ctx, c, text)
+	}
+	t.Before["StartCloudflareLoginInteractive"] = func(ctx context.Context, c *apicmd.Call, req proto.Message) error {
+		return h.StartCloudflareLoginInteractive(ctx, c, req.(*v1.CompleteCloudflareLoginRequest))
 	}
 	t.Before["StartGitHubLoginInteractive"] = func(ctx context.Context, c *apicmd.Call, req proto.Message) error {
 		return h.StartGitHubLoginInteractive(ctx, c, req.(*v1.CompleteGitHubLoginRequest))

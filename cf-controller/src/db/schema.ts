@@ -462,6 +462,12 @@ export const gitCredentials = sqliteTable(
 	(t) => [index("git_credentials_host").on(t.host)],
 );
 
+export const cloudflareCredentials = sqliteTable("cloudflare_credentials", {
+	name: text("name").primaryKey(),
+	doc: text("doc").notNull(),
+	secret: text("secret").notNull(),
+});
+
 /**
  * Project bases in the shared bucket, a cladefs cell each, as workers hold
  * them: one chain of bases per project, arch and runtime, which every node of

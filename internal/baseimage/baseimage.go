@@ -149,8 +149,30 @@ apt-get install -y -qq --no-install-recommends \
   bash ca-certificates coreutils curl git gh openssh-client \
   build-essential autoconf automake libtool clang ccache pkg-config python3 gzip tar xz-utils unzip jq procps iproute2 passwd \
   libseccomp-dev libssl-dev libelf-dev musl-tools sqlite3 fuse3 sudo \
+  docker.io docker-cli docker-buildx iptables uidmap \
   strace linux-perf bpftrace elfutils gdb
 rm -rf /var/lib/apt/lists/*
+# Firecracker guest kernels enable legacy iptables/MASQUERADE (CONFIG_IP_NF_IPTABLES_LEGACY
+# + CONFIG_NETFILTER_XT_TARGET_MASQUERADE) rather than nftables MASQ; point iptables
+# alternatives at legacy so Docker bridge networking and container builds work out of the box.
+if [ -x /usr/sbin/iptables-legacy ]; then
+  update-alternatives --set iptables /usr/sbin/iptables-legacy
+fi
+if [ -x /usr/sbin/ip6tables-legacy ]; then
+  update-alternatives --set ip6tables /usr/sbin/ip6tables-legacy
+fi
+mkdir -p /etc/docker /var/lib/docker
+if [ ! -f /etc/docker/daemon.json ]; then
+  cat > /etc/docker/daemon.json <<'DOCKER_CFG_EOF'
+{
+  "storage-driver": "overlay2",
+  "features": {
+    "buildkit": true
+  }
+}
+DOCKER_CFG_EOF
+  chmod 0644 /etc/docker/daemon.json
+fi
 if command -v update-ccache-symlinks >/dev/null 2>&1; then
   update-ccache-symlinks
 fi
@@ -251,6 +273,9 @@ grp="$(getent group %[3]d | cut -d: -f1)"
 if ! getent passwd %[2]d >/dev/null 2>&1; then
   useradd -M -u %[2]d -g "$grp" -d %[4]s -s /bin/bash %[1]s
 fi
+if getent group docker >/dev/null 2>&1; then
+  usermod -aG docker %[1]s
+fi
 
 mkdir -p /proc /sys /dev /run /tmp /var/tmp /etc \
   /work/.hotbed/bin /work/.hotbed/cargo /work/.hotbed/rustup \
@@ -292,7 +317,7 @@ CARGO_CFG_EOF
 
 # Fail hard if any required baseline binary or tracer is missing or unreadable.
 export PATH="/work/.hotbed/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-for bin in git curl gcc autoconf automake autoreconf pkg-config ccache sccache fusermount3 sudo strace perf bpftrace eu-stack gdb rustup cargo rustc; do
+for bin in git curl gcc autoconf automake autoreconf pkg-config ccache sccache fusermount3 sudo docker dockerd containerd runc newuidmap newgidmap strace perf bpftrace eu-stack gdb rustup cargo rustc; do
   command -v "$bin" >/dev/null 2>&1 || { echo "missing required tool in base image: $bin" >&2; exit 1; }
 done
 cargo --version && rustc --version && ccache --version | head -n 1 && sccache --version

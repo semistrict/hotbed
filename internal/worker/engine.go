@@ -19,6 +19,7 @@ import (
 
 	"github.com/semistrict/hotbed/internal/api"
 	"github.com/semistrict/hotbed/internal/baseimage"
+	"github.com/semistrict/hotbed/internal/cfauth"
 	"github.com/semistrict/hotbed/internal/cladefsconf"
 	"github.com/semistrict/hotbed/internal/cmdlog"
 	"github.com/semistrict/hotbed/internal/daemonlog"
@@ -155,7 +156,10 @@ type EngineConfig struct {
 	// GitAuth delegates centralized GitHub authentication from the controller to
 	// host git and all workspace commands (HTTPS credential helper, Git SSH
 	// protocol proxy, and worker `gh` REST/GraphQL shim).
-	GitAuth   GitAuthClient
+	GitAuth GitAuthClient
+	// CFAuth delegates centralized Cloudflare API authentication from the
+	// controller into workspace VMs over virtio-vsock port 5005 (127.0.0.1:8981).
+	CFAuth    *cfauth.Config
 	Inspector inspect.Inspector
 	Profiler  profiler.Profiler
 	Store     storage.Store
@@ -253,6 +257,7 @@ type Engine struct {
 	cred           *syscall.Credential
 	home           string
 	gitAuth        gitAuthHelpers
+	cfAuth         *cfauth.Server
 	reapi          *workerREAPI
 	containersConf string
 	// repoSteps is the steps each repo carries, by commit, and what this
@@ -801,7 +806,32 @@ func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 			e.cfg.VM.SetGitAuthHostSock(ga.SockPath())
 		}
 	}
+	if cfg.CFAuth != nil {
+		cfCfg := *cfg.CFAuth
+		if cfCfg.StateDir == "" {
+			cfCfg.StateDir = cfg.Dir
+		}
+		if cfCfg.Cred == nil {
+			cfCfg.Cred = cred
+		}
+		ca, err := cfauth.Start(cfCfg)
+		if err != nil {
+			if e.gitAuth != nil {
+				_ = e.gitAuth.Close()
+			}
+			bgCancel(nil)
+			d.close()
+			return nil, fmt.Errorf("start cf-auth helper: %w", err)
+		}
+		e.cfAuth = ca
+		if e.cfg.VM != nil {
+			e.cfg.VM.SetCFAuthHostSock(ca.SockPath())
+		}
+	}
 	if reapiSvc, err := e.startREAPI(); err != nil {
+		if e.cfAuth != nil {
+			_ = e.cfAuth.Close()
+		}
 		if e.gitAuth != nil {
 			_ = e.gitAuth.Close()
 		}
@@ -962,6 +992,9 @@ func (e *Engine) Close() error {
 	}
 	if e.reapi != nil {
 		_ = e.reapi.Close()
+	}
+	if e.cfAuth != nil {
+		_ = e.cfAuth.Close()
 	}
 	if e.gitAuth != nil {
 		_ = e.gitAuth.Close()

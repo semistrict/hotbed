@@ -6,8 +6,10 @@ import {
   type DeleteWorkerConfigRequestSchema,
   type ManagedArtifact,
   type MessageInitShape,
+  type PutCloudflareCredentialRequestSchema,
   type PutGitCredentialRequestSchema,
   type SetWorkerConfigRequestSchema,
+  type StartCloudflareLoginRequestSchema,
   type StartGitHubLoginRequestSchema,
   type WorkerConfig,
 } from "../api";
@@ -665,6 +667,51 @@ export function useCompleteGitHubLogin() {
     mutationFn: (loginId: string) => clients.gitAuth.completeGitHubLogin({ loginId }),
     onSuccess: async () => {
       await qc.invalidateQueries({ queryKey: ["git-credentials"] });
+    },
+  });
+}
+
+export function useCloudflareCredentials() {
+  return useQuery({
+    queryKey: ["cloudflare-credentials"],
+    queryFn: async () => (await clients.cfAuth.listCloudflareCredentials({})).credentials,
+  });
+}
+
+export function usePutCloudflareCredential() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (req: MessageInitShape<typeof PutCloudflareCredentialRequestSchema>) =>
+      clients.cfAuth.putCloudflareCredential(req),
+    onSuccess: async () => {
+      await qc.invalidateQueries({ queryKey: ["cloudflare-credentials"] });
+    },
+  });
+}
+
+export function useDeleteCloudflareCredential() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (name: string) => clients.cfAuth.deleteCloudflareCredential({ name }),
+    onSuccess: async () => {
+      await qc.invalidateQueries({ queryKey: ["cloudflare-credentials"] });
+    },
+  });
+}
+
+export function useStartCloudflareLogin() {
+  return useMutation({
+    mutationFn: (req: MessageInitShape<typeof StartCloudflareLoginRequestSchema>) =>
+      clients.cfAuth.startCloudflareLogin(req),
+  });
+}
+
+export function useCompleteCloudflareLogin() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (loginId: string) => clients.cfAuth.completeCloudflareLogin({ loginId }),
+    onSuccess: async () => {
+      await qc.invalidateQueries({ queryKey: ["cloudflare-credentials"] });
     },
   });
 }

@@ -24,6 +24,7 @@ const DO_PREFIXES = [
 	"/hotbed.v1.",
 	"/ws/",
 	"/proxy/",
+	"/cf-api/",
 	"/builds/",
 	"/admin/",
 	"/board/attachments/",

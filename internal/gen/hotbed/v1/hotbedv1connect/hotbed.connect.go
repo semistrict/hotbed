@@ -31,6 +31,8 @@ const (
 	ReviewServiceName = "hotbed.v1.ReviewService"
 	// GitAuthServiceName is the fully-qualified name of the GitAuthService service.
 	GitAuthServiceName = "hotbed.v1.GitAuthService"
+	// CloudflareAuthServiceName is the fully-qualified name of the CloudflareAuthService service.
+	CloudflareAuthServiceName = "hotbed.v1.CloudflareAuthService"
 	// IssueServiceName is the fully-qualified name of the IssueService service.
 	IssueServiceName = "hotbed.v1.IssueService"
 	// MemoryServiceName is the fully-qualified name of the MemoryService service.
@@ -405,6 +407,24 @@ const (
 	// GitAuthServiceProxyGitHubAPIProcedure is the procedure name of the GitAuthService's
 	// ProxyGitHubAPI RPC.
 	GitAuthServiceProxyGitHubAPIProcedure = "/hotbed.v1.GitAuthService/ProxyGitHubAPI"
+	// CloudflareAuthServiceStartCloudflareLoginProcedure is the procedure name of the
+	// CloudflareAuthService's StartCloudflareLogin RPC.
+	CloudflareAuthServiceStartCloudflareLoginProcedure = "/hotbed.v1.CloudflareAuthService/StartCloudflareLogin"
+	// CloudflareAuthServiceCompleteCloudflareLoginProcedure is the procedure name of the
+	// CloudflareAuthService's CompleteCloudflareLogin RPC.
+	CloudflareAuthServiceCompleteCloudflareLoginProcedure = "/hotbed.v1.CloudflareAuthService/CompleteCloudflareLogin"
+	// CloudflareAuthServicePutCloudflareCredentialProcedure is the procedure name of the
+	// CloudflareAuthService's PutCloudflareCredential RPC.
+	CloudflareAuthServicePutCloudflareCredentialProcedure = "/hotbed.v1.CloudflareAuthService/PutCloudflareCredential"
+	// CloudflareAuthServiceListCloudflareCredentialsProcedure is the procedure name of the
+	// CloudflareAuthService's ListCloudflareCredentials RPC.
+	CloudflareAuthServiceListCloudflareCredentialsProcedure = "/hotbed.v1.CloudflareAuthService/ListCloudflareCredentials"
+	// CloudflareAuthServiceDeleteCloudflareCredentialProcedure is the procedure name of the
+	// CloudflareAuthService's DeleteCloudflareCredential RPC.
+	CloudflareAuthServiceDeleteCloudflareCredentialProcedure = "/hotbed.v1.CloudflareAuthService/DeleteCloudflareCredential"
+	// CloudflareAuthServiceProxyCloudflareAPIProcedure is the procedure name of the
+	// CloudflareAuthService's ProxyCloudflareAPI RPC.
+	CloudflareAuthServiceProxyCloudflareAPIProcedure = "/hotbed.v1.CloudflareAuthService/ProxyCloudflareAPI"
 	// IssueServiceReportIssueProcedure is the procedure name of the IssueService's ReportIssue RPC.
 	IssueServiceReportIssueProcedure = "/hotbed.v1.IssueService/ReportIssue"
 	// MemoryServiceProposeMemoryProcedure is the procedure name of the MemoryService's ProposeMemory
@@ -6195,6 +6215,269 @@ func (h gitAuthServiceHandler) proxyGitHubAPI(ctx context.Context, _ connect.Spe
 		return err
 	}
 	res, err := h.svc.ProxyGitHubAPI(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+var (
+	cloudflareAuthServiceStartCloudflareLoginSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("CloudflareAuthService").Methods().ByName("StartCloudflareLogin"),
+			Procedure:  CloudflareAuthServiceStartCloudflareLoginProcedure,
+		}
+	})
+	cloudflareAuthServiceCompleteCloudflareLoginSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("CloudflareAuthService").Methods().ByName("CompleteCloudflareLogin"),
+			Procedure:  CloudflareAuthServiceCompleteCloudflareLoginProcedure,
+		}
+	})
+	cloudflareAuthServicePutCloudflareCredentialSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("CloudflareAuthService").Methods().ByName("PutCloudflareCredential"),
+			Procedure:  CloudflareAuthServicePutCloudflareCredentialProcedure,
+		}
+	})
+	cloudflareAuthServiceListCloudflareCredentialsSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType:       connect.StreamTypeUnary,
+			Schema:           v1.File_hotbed_v1_hotbed_proto.Services().ByName("CloudflareAuthService").Methods().ByName("ListCloudflareCredentials"),
+			Procedure:        CloudflareAuthServiceListCloudflareCredentialsProcedure,
+			IdempotencyLevel: connect.IdempotencyIdempotent,
+		}
+	})
+	cloudflareAuthServiceDeleteCloudflareCredentialSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("CloudflareAuthService").Methods().ByName("DeleteCloudflareCredential"),
+			Procedure:  CloudflareAuthServiceDeleteCloudflareCredentialProcedure,
+		}
+	})
+	cloudflareAuthServiceProxyCloudflareAPISpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("CloudflareAuthService").Methods().ByName("ProxyCloudflareAPI"),
+			Procedure:  CloudflareAuthServiceProxyCloudflareAPIProcedure,
+		}
+	})
+)
+
+// CloudflareAuthServiceClient is a client for the hotbed.v1.CloudflareAuthService service.
+type CloudflareAuthServiceClient interface {
+	// Start a Cloudflare OAuth2 Device Flow on the controller and return the
+	// one-time user code and verification URL (use with `hotbed auth cf login
+	// --login-id`, or run `hotbed auth cf login` directly for interactive login).
+	StartCloudflareLogin(context.Context, *v1.StartCloudflareLoginRequest) (*v1.CloudflareLoginChallenge, error)
+	// Log in to Cloudflare on the controller via OAuth2 Device Flow and store
+	// the refreshable credential centrally for all workers and workspaces.
+	CompleteCloudflareLogin(context.Context, *v1.CompleteCloudflareLoginRequest) (*v1.CloudflareCredential, error)
+	// Add or replace a centralized Cloudflare API token on the controller.
+	// Secrets are stored write-only and never returned by list calls.
+	PutCloudflareCredential(context.Context, *v1.PutCloudflareCredentialRequest) (*v1.CloudflareCredential, error)
+	// List centralized Cloudflare credentials configured on the controller
+	// (metadata only; secrets are never returned).
+	ListCloudflareCredentials(context.Context, *v1.ListCloudflareCredentialsRequest) (*v1.ListCloudflareCredentialsResponse, error)
+	// Delete a centralized Cloudflare credential from the controller.
+	DeleteCloudflareCredential(context.Context, *v1.DeleteCloudflareCredentialRequest) (*v1.DeleteCloudflareCredentialResponse, error)
+	// Proxy a Cloudflare v4 API request through the controller using its stored
+	// credentials so agents and scripts never need raw Cloudflare tokens.
+	ProxyCloudflareAPI(context.Context, *v1.ProxyCloudflareAPIRequest) (*v1.ProxyCloudflareAPIResponse, error)
+}
+
+// NewCloudflareAuthServiceClient constructs a client for the hotbed.v1.CloudflareAuthService
+// service. Multiple service clients may share a single connect.Client.
+func NewCloudflareAuthServiceClient(client *connect.Client) CloudflareAuthServiceClient {
+	return &cloudflareAuthServiceClient{client: client}
+}
+
+// CloudflareAuthServiceHandler is an implementation of the hotbed.v1.CloudflareAuthService service.
+type CloudflareAuthServiceHandler interface {
+	// Start a Cloudflare OAuth2 Device Flow on the controller and return the
+	// one-time user code and verification URL (use with `hotbed auth cf login
+	// --login-id`, or run `hotbed auth cf login` directly for interactive login).
+	StartCloudflareLogin(context.Context, *v1.StartCloudflareLoginRequest) (*v1.CloudflareLoginChallenge, error)
+	// Log in to Cloudflare on the controller via OAuth2 Device Flow and store
+	// the refreshable credential centrally for all workers and workspaces.
+	CompleteCloudflareLogin(context.Context, *v1.CompleteCloudflareLoginRequest) (*v1.CloudflareCredential, error)
+	// Add or replace a centralized Cloudflare API token on the controller.
+	// Secrets are stored write-only and never returned by list calls.
+	PutCloudflareCredential(context.Context, *v1.PutCloudflareCredentialRequest) (*v1.CloudflareCredential, error)
+	// List centralized Cloudflare credentials configured on the controller
+	// (metadata only; secrets are never returned).
+	ListCloudflareCredentials(context.Context, *v1.ListCloudflareCredentialsRequest) (*v1.ListCloudflareCredentialsResponse, error)
+	// Delete a centralized Cloudflare credential from the controller.
+	DeleteCloudflareCredential(context.Context, *v1.DeleteCloudflareCredentialRequest) (*v1.DeleteCloudflareCredentialResponse, error)
+	// Proxy a Cloudflare v4 API request through the controller using its stored
+	// credentials so agents and scripts never need raw Cloudflare tokens.
+	ProxyCloudflareAPI(context.Context, *v1.ProxyCloudflareAPIRequest) (*v1.ProxyCloudflareAPIResponse, error)
+}
+
+// RegisterCloudflareAuthServiceHandler registers svc as the hotbed.v1.CloudflareAuthService
+// implementation on server.
+func RegisterCloudflareAuthServiceHandler(server *connect.Server, svc CloudflareAuthServiceHandler) {
+	adapter := cloudflareAuthServiceHandler{svc: svc}
+	server.Register(
+		connect.Method{Spec: cloudflareAuthServiceStartCloudflareLoginSpec(), Handler: adapter.startCloudflareLogin},
+		connect.Method{Spec: cloudflareAuthServiceCompleteCloudflareLoginSpec(), Handler: adapter.completeCloudflareLogin},
+		connect.Method{Spec: cloudflareAuthServicePutCloudflareCredentialSpec(), Handler: adapter.putCloudflareCredential},
+		connect.Method{Spec: cloudflareAuthServiceListCloudflareCredentialsSpec(), Handler: adapter.listCloudflareCredentials},
+		connect.Method{Spec: cloudflareAuthServiceDeleteCloudflareCredentialSpec(), Handler: adapter.deleteCloudflareCredential},
+		connect.Method{Spec: cloudflareAuthServiceProxyCloudflareAPISpec(), Handler: adapter.proxyCloudflareAPI},
+	)
+}
+
+// UnimplementedCloudflareAuthServiceHandler returns CodeUnimplemented from all methods.
+type UnimplementedCloudflareAuthServiceHandler struct{}
+
+func (UnimplementedCloudflareAuthServiceHandler) StartCloudflareLogin(context.Context, *v1.StartCloudflareLoginRequest) (*v1.CloudflareLoginChallenge, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CloudflareAuthService.StartCloudflareLogin is not implemented")
+}
+
+func (UnimplementedCloudflareAuthServiceHandler) CompleteCloudflareLogin(context.Context, *v1.CompleteCloudflareLoginRequest) (*v1.CloudflareCredential, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CloudflareAuthService.CompleteCloudflareLogin is not implemented")
+}
+
+func (UnimplementedCloudflareAuthServiceHandler) PutCloudflareCredential(context.Context, *v1.PutCloudflareCredentialRequest) (*v1.CloudflareCredential, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CloudflareAuthService.PutCloudflareCredential is not implemented")
+}
+
+func (UnimplementedCloudflareAuthServiceHandler) ListCloudflareCredentials(context.Context, *v1.ListCloudflareCredentialsRequest) (*v1.ListCloudflareCredentialsResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CloudflareAuthService.ListCloudflareCredentials is not implemented")
+}
+
+func (UnimplementedCloudflareAuthServiceHandler) DeleteCloudflareCredential(context.Context, *v1.DeleteCloudflareCredentialRequest) (*v1.DeleteCloudflareCredentialResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CloudflareAuthService.DeleteCloudflareCredential is not implemented")
+}
+
+func (UnimplementedCloudflareAuthServiceHandler) ProxyCloudflareAPI(context.Context, *v1.ProxyCloudflareAPIRequest) (*v1.ProxyCloudflareAPIResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CloudflareAuthService.ProxyCloudflareAPI is not implemented")
+}
+
+type cloudflareAuthServiceClient struct {
+	client *connect.Client
+}
+
+func (c *cloudflareAuthServiceClient) StartCloudflareLogin(ctx context.Context, req *v1.StartCloudflareLoginRequest) (*v1.CloudflareLoginChallenge, error) {
+	var res v1.CloudflareLoginChallenge
+	if err := c.client.CallUnary(ctx, cloudflareAuthServiceStartCloudflareLoginSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *cloudflareAuthServiceClient) CompleteCloudflareLogin(ctx context.Context, req *v1.CompleteCloudflareLoginRequest) (*v1.CloudflareCredential, error) {
+	var res v1.CloudflareCredential
+	if err := c.client.CallUnary(ctx, cloudflareAuthServiceCompleteCloudflareLoginSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *cloudflareAuthServiceClient) PutCloudflareCredential(ctx context.Context, req *v1.PutCloudflareCredentialRequest) (*v1.CloudflareCredential, error) {
+	var res v1.CloudflareCredential
+	if err := c.client.CallUnary(ctx, cloudflareAuthServicePutCloudflareCredentialSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *cloudflareAuthServiceClient) ListCloudflareCredentials(ctx context.Context, req *v1.ListCloudflareCredentialsRequest) (*v1.ListCloudflareCredentialsResponse, error) {
+	var res v1.ListCloudflareCredentialsResponse
+	if err := c.client.CallUnary(ctx, cloudflareAuthServiceListCloudflareCredentialsSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *cloudflareAuthServiceClient) DeleteCloudflareCredential(ctx context.Context, req *v1.DeleteCloudflareCredentialRequest) (*v1.DeleteCloudflareCredentialResponse, error) {
+	var res v1.DeleteCloudflareCredentialResponse
+	if err := c.client.CallUnary(ctx, cloudflareAuthServiceDeleteCloudflareCredentialSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *cloudflareAuthServiceClient) ProxyCloudflareAPI(ctx context.Context, req *v1.ProxyCloudflareAPIRequest) (*v1.ProxyCloudflareAPIResponse, error) {
+	var res v1.ProxyCloudflareAPIResponse
+	if err := c.client.CallUnary(ctx, cloudflareAuthServiceProxyCloudflareAPISpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+type cloudflareAuthServiceHandler struct{ svc CloudflareAuthServiceHandler }
+
+func (h cloudflareAuthServiceHandler) startCloudflareLogin(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.StartCloudflareLoginRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.StartCloudflareLogin(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h cloudflareAuthServiceHandler) completeCloudflareLogin(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.CompleteCloudflareLoginRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.CompleteCloudflareLogin(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h cloudflareAuthServiceHandler) putCloudflareCredential(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.PutCloudflareCredentialRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.PutCloudflareCredential(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h cloudflareAuthServiceHandler) listCloudflareCredentials(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.ListCloudflareCredentialsRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.ListCloudflareCredentials(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h cloudflareAuthServiceHandler) deleteCloudflareCredential(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.DeleteCloudflareCredentialRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.DeleteCloudflareCredential(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h cloudflareAuthServiceHandler) proxyCloudflareAPI(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.ProxyCloudflareAPIRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.ProxyCloudflareAPI(ctx, &req)
 	if err != nil {
 		return err
 	}

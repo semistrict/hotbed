@@ -8,6 +8,7 @@ import type * as dbSchema from "../db/schema.ts";
 import { CaptureStore } from "./captures.ts";
 import { CladefsStore } from "./cladefs.ts";
 import { CloudStore } from "./cloud.ts";
+import { CloudflareCredentialStore } from "./cloudflare-credentials.ts";
 import { CommandStore } from "./commands.ts";
 import { DaemonLogStore } from "./daemon-logs.ts";
 import { FleetStore } from "./fleet.ts";
@@ -30,6 +31,10 @@ import { WorkspaceStore } from "./workspaces.ts";
 
 export { KEEP_HISTORY_MS, type CommandRoute } from "./commands.ts";
 export { KEEP_EVENTS, KEEP_PLACEMENTS_MS, type SampleRow } from "./fleet.ts";
+export type {
+	CloudflareCredentialSecret,
+	StoredCloudflareCredential,
+} from "./cloudflare-credentials.ts";
 export type { GitCredentialSecret, StoredGitCredential } from "./git-credentials.ts";
 export { LOST_DETAIL, type NodeStateView, type PushResult } from "./node-state.ts";
 export { sessionEndedError } from "./sessions.ts";
@@ -43,6 +48,7 @@ export class ControllerStore {
 	readonly daemonLogs: DaemonLogStore;
 	readonly workerConfigs: WorkerConfigStore;
 	readonly gitCredentials: GitCredentialStore;
+	readonly cloudflareCredentials: CloudflareCredentialStore;
 	readonly cloud: CloudStore;
 	readonly cladefs: CladefsStore;
 	readonly projects: ProjectStore;
@@ -68,6 +74,7 @@ export class ControllerStore {
 		this.daemonLogs = new DaemonLogStore(sql);
 		this.workerConfigs = new WorkerConfigStore(sql);
 		this.gitCredentials = new GitCredentialStore(sql);
+		this.cloudflareCredentials = new CloudflareCredentialStore(sql);
 		this.cloud = new CloudStore(sql);
 		this.cladefs = new CladefsStore(sql, this.meta);
 		this.projects = new ProjectStore(sql);

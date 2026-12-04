@@ -1839,3 +1839,11 @@ func (b *VMBackend) SetREAPIHostSock(sock string) {
 		b.mgr.SetREAPIHostSock(sock)
 	}
 }
+
+// SetCFAuthHostSock wires the worker's live Cloudflare API proxy Unix socket
+// into the VM manager for guest->host vsock port 5005 bridging.
+func (b *VMBackend) SetCFAuthHostSock(sock string) {
+	if b.mgr != nil {
+		b.mgr.SetCFAuthHostSock(sock)
+	}
+}

@@ -57,6 +57,12 @@
 | `hotbed auth rm NAME` | Remove a centralized git credential from the controller |
 | `hotbed auth token REPO_URL` | Mint a short-lived git access token from the controller (auto-refreshing expiring OAuth tokens) |
 | `hotbed auth api PATH [-X METHOD] [--body JSON]` | Proxy a GitHub REST or GraphQL API call through the controller's credentials |
+| `hotbed auth cf login [-w] [--name NAME] [--account-id ID]` | Log in to Cloudflare on the controller via OAuth2 Device Flow; proxies `cf` and `wrangler` API requests from workspaces without exposing raw tokens inside VMs |
+| `hotbed auth cf login-start [--name NAME] [--account-id ID]` | Start a Cloudflare OAuth2 Device Flow and print the one-time code and URL for `auth cf login --login-id` |
+| `hotbed auth cf set [NAME] [--token-file -] [--account-id ID]` | Store a centralized Cloudflare API token write-only on the controller (headless/CI alternative to `auth cf login`) |
+| `hotbed auth cf ls` | List centralized Cloudflare credentials configured on the controller (metadata only; secrets are never returned) |
+| `hotbed auth cf rm NAME` | Remove a centralized Cloudflare credential from the controller |
+| `hotbed auth cf api PATH [-X METHOD] [--body JSON]` | Proxy a Cloudflare v4 API call through the controller's credentials |
 | `hotbed step add\|ls\|show [-p PROJECT]` | Setup steps: `add` tries one and writes it to this checkout's `.hotbed/steps`; `ls` lists the project's (default: the session's) and this checkout's, and which each node's newest base ran. `set`/`rm` edit the project's own steps |
 | `hotbed project rebuild PROJECT` | Every node builds the project's next base from nothing |
 | `hotbed project hosts PROJECT [HOST...]` | The nodes that keep the project's bases (none: every worker) |

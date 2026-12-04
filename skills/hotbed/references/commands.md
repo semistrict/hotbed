@@ -1055,6 +1055,84 @@ Proxy a GitHub REST or GraphQL API request through the controller using its stor
 | `--body` |  | Optional request body (e.g. JSON for POST/PATCH/GraphQL). |
 | `-H`, `--header` |  | Additional request headers as "Key: Value" (Authorization/Cookie are ignored). |
 
+### `hotbed auth cf login-start`
+
+Start a Cloudflare OAuth2 Device Flow on the controller and return the one-time user code and verification URL (use with `hotbed auth cf login --login-id`, or run `hotbed auth cf login` directly for interactive login).
+
+*MCP tool: `auth_cf_login-start`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `--name` |  | Credential name to save on completion (default "cloudflare"). |
+| `--account-id` |  | Optional Cloudflare account ID to bind as default for workspaces. |
+| `--scope` |  | Optional OAuth scopes override (defaults to Workers, Containers, D1, KV, R2, Pages, DNS, Account/User). |
+| `--client-id` |  | OAuth client ID override (default: Cloudflare cf CLI public client ID). |
+| `--api-url` |  | Optional Cloudflare API v4 base URL override. |
+| `--oauth-url` |  | Optional Cloudflare OAuth base URL override (default https://dash.cloudflare.com). |
+
+### `hotbed auth cf login`
+
+Log in to Cloudflare on the controller via OAuth2 Device Flow and store the refreshable credential centrally for all workers and workspaces.
+
+*MCP tool: `auth_cf_login` · waits (no short deadline)*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `--login-id` |  | Pending login handle from `auth cf login-start` (omit for interactive login). |
+| `--name` |  | Credential name to save (local: used when starting interactive login). |
+| `--account-id` |  | Optional default account ID (local: used when starting interactive login). |
+| `--scope` |  | Optional OAuth scopes override (local: used when starting interactive login). |
+| `--client-id` |  | OAuth client ID override (local: used when starting interactive login). |
+| `--api-url` |  | Optional Cloudflare API base URL override (local: used when starting interactive login). |
+| `--oauth-url` |  | Optional Cloudflare OAuth base URL override (local: used when starting interactive login). |
+| `-w`, `--web` |  | Open the verification URL in your browser automatically. |
+
+### `hotbed auth cf set NAME`
+
+Add or replace a centralized Cloudflare API token on the controller. Secrets are stored write-only and never returned by list calls.
+
+*MCP tool: `auth_cf_set`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `NAME` |  | Unique credential name (lowercase letters, digits, dashes), e.g. cloudflare. |
+| `--token` |  | Cloudflare API token (prefer --token-file - to read from stdin). |
+| `--token-file` |  | Read `--token` from this file (`-` for stdin). |
+| `--account-id` |  | Default Cloudflare account ID (injected as CLOUDFLARE_ACCOUNT_ID in workspaces). |
+| `--account-name` |  | Optional human-readable account name for display in `auth cf ls`. |
+| `--email` |  | Optional email address for display in `auth cf ls`. |
+| `--api-url` |  | Optional Cloudflare API v4 base URL override (default https://api.cloudflare.com/client/v4). |
+
+### `hotbed auth cf ls`
+
+List centralized Cloudflare credentials configured on the controller (metadata only; secrets are never returned).
+
+*MCP tool: `auth_cf_ls`*
+
+### `hotbed auth cf rm NAME`
+
+Delete a centralized Cloudflare credential from the controller.
+
+*MCP tool: `auth_cf_rm`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `NAME` |  | Name of the Cloudflare credential to delete. |
+
+### `hotbed auth cf api PATH`
+
+Proxy a Cloudflare v4 API request through the controller using its stored credentials so agents and scripts never need raw Cloudflare tokens.
+
+*MCP tool: `auth_cf_api`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `PATH` |  | Cloudflare API v4 path starting with "/", e.g. /accounts or /user/tokens/verify. |
+| `-X`, `--method` |  | HTTP method (default GET, or POST when body is set). |
+| `--credential` |  | Optional credential name (defaults to "cloudflare" or the first configured credential). |
+| `--body` |  | Optional request body (e.g. JSON for POST/PUT/PATCH). |
+| `-H`, `--header` |  | Additional request headers as "Key: Value" (Authorization/Cookie are ignored). |
+
 ## `issue`
 
 IssueService reports problems agents and people hit with hotbed itself (a bug, a missing capability, an error that misleads) as tasks on the board of the project named hotbed (ISSUE_PROJECT in cf-controller's services/issues.ts).

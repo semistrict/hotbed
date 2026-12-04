@@ -3,6 +3,7 @@ import { clone, create, toBinary } from "@bufbuild/protobuf";
 import {
 	BaseState,
 	CladefsCellSchema,
+	CloudflareAuthStatusSchema,
 	ClusterService,
 	CladefsSecretsSchema,
 	CommandDiagnosticsSchema,
@@ -817,6 +818,15 @@ export function createClusterService(
 					}
 				}
 			}
+			const cfCred = ctrl.store.cloudflareCredentials.resolve();
+			const cloudflareAuth = cfCred
+				? create(CloudflareAuthStatusSchema, {
+						configured: true,
+						credential: cfCred.cred.name,
+						accountId: cfCred.cred.accountId,
+						accountName: cfCred.cred.accountName,
+					})
+				: create(CloudflareAuthStatusSchema, { configured: false });
 			return create(HeartbeatResponseSchema, {
 				projects,
 				release,
@@ -826,6 +836,7 @@ export function createClusterService(
 				workerConfig,
 				retireBases,
 				cladefsSecretsDigest: cluster?.secretsDigest ?? "",
+				cloudflareAuth,
 			});
 		},
 

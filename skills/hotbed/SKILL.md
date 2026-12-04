@@ -428,6 +428,12 @@ Every VM workspace automatically exposes Hotbed's native REAPI v2 gRPC endpoint 
 - **Status & GC:** `hotbed reapi status` shows cluster slots, worker admission state, action counts, Action Cache hit rates, and CAS traffic; `hotbed reapi gc [--dry-run] [--max-age-days 14]` sweeps expired `_reapi/v2/` objects from R2 (also runs automatically on the controller's 6-hour cron).
 - **Config:** tune via `hotbed config set` under `reapi` (`enabled`, `executeEnabled`, `maxConcurrency`, `maxLocalCacheBytes`, `r2Bucket`, `r2Endpoint`, `r2Prefix`, `cacheTtlDays`, `maxActionTimeoutSeconds`, `defaultContainerImage`).
 
+## Container builds (Docker + BuildKit) and Cloudflare deploys
+
+Every Linux VM workspace ships with `docker`, `docker-buildx` (BuildKit), `containerd`, `runc`, `iptables-legacy`, and `uidmap` (`newuidmap`/`newgidmap`). `hotbed-guestd` exposes `/run/docker.sock` (`/var/run/docker.sock`) with **on-demand socket activation**: `containerd` and `dockerd` consume zero RAM or boot time until the first `docker` call, use `overlay2` backed by `/var/lib/docker` on the workspace's CladeFS XFS rootfs (so BuildKit layer caches persist across runs and captured bases), and shut down cleanly before VM poweroff/capture.
+
+Centralized Cloudflare credentials are managed on the controller via `hotbed auth cf login` (OAuth2 Device Flow, auto-refreshing) or `hotbed auth cf set NAME --token-file - --account-id ID` (write-only API token), and listed with `hotbed auth cf ls`. When configured, every workspace VM automatically receives `CLOUDFLARE_API_BASE_URL=http://127.0.0.1:8981/client/v4`, `CLOUDFLARE_API_TOKEN=hotbed-proxied`, and `CLOUDFLARE_ACCOUNT_ID`: requests to `127.0.0.1:8981` stream over virtio-vsock through the worker to the controller's `/cf-api/` proxy (where the real token is injected, so no long-lived Cloudflare credential ever enters the VM), while `cf deploy` container image pushes upload layers directly from the VM to `registry.cloudflare.com` using short-lived registry credentials. Explicit `--env CLOUDFLARE_API_TOKEN=...` overrides bypass the proxy.
+
 ## poll
 
 `hotbed poll` (`--json`) returns the session's events, each with its kind's own fields:

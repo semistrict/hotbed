@@ -2,6 +2,7 @@ import type { MessageInitShape } from "@bufbuild/protobuf";
 import { createClient, type Transport } from "@connectrpc/connect";
 import {
   BoardService,
+  CloudflareAuthService,
   CloudService,
   ClusterService,
   GitAuthService,
@@ -30,6 +31,7 @@ export function createClients(transport: Transport) {
     questions: createClient(QuestionService, transport),
     reviews: createClient(ReviewService, transport),
     gitAuth: createClient(GitAuthService, transport),
+    cfAuth: createClient(CloudflareAuthService, transport),
     memories: createClient(MemoryService, transport),
     skills: createClient(SkillService, transport),
     board: createClient(BoardService, transport),

@@ -66,6 +66,7 @@ type Instance struct {
 
 	gitAuth io.Closer
 	reapi   io.Closer
+	cfAuth  io.Closer
 }
 
 // BootTimes is how long each step of a VM's boot took, from Start's call to
@@ -264,6 +265,9 @@ func (m *Manager) UpdateConfig(cfg Config) {
 	if cfg.REAPIHostSock == "" {
 		cfg.REAPIHostSock = m.cfg.REAPIHostSock
 	}
+	if cfg.CFAuthHostSock == "" {
+		cfg.CFAuthHostSock = m.cfg.CFAuthHostSock
+	}
 	cfg.DisableNetwork = m.cfg.DisableNetwork
 	if cfg.BootTimeout <= 0 {
 		cfg.BootTimeout = m.cfg.BootTimeout
@@ -406,6 +410,19 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 			return stopOnErr(fmt.Errorf("start reapi bridge: %w", err))
 		}
 	}
+	var cfAuthBridge *gitAuthBridge
+	if cfg.CFAuthHostSock != "" {
+		cfAuthBridge, err = startCFAuthBridge(b.VsockUDS, cfg.CFAuthHostSock, cfg.VMUser)
+		if err != nil {
+			if gaBridge != nil {
+				_ = gaBridge.Close()
+			}
+			if reapiBridge != nil {
+				_ = reapiBridge.Close()
+			}
+			return stopOnErr(fmt.Errorf("start cf-auth bridge: %w", err))
+		}
+	}
 
 	client := guestd.NewClient(m.dialerFn(b.VsockUDS))
 	checks, err := m.waitHealthy(ctx, mach.Unit, mach.ConsoleLog, client)
@@ -417,6 +434,9 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 		if reapiBridge != nil {
 			_ = reapiBridge.Close()
 		}
+		if cfAuthBridge != nil {
+			_ = cfAuthBridge.Close()
+		}
 		return stopOnErr(err)
 	}
 	if pin != nil {
@@ -427,6 +447,9 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 			}
 			if reapiBridge != nil {
 				_ = reapiBridge.Close()
+			}
+			if cfAuthBridge != nil {
+				_ = cfAuthBridge.Close()
 			}
 			return stopOnErr(fmt.Errorf("pin its vCPUs to measurement CPUs %s: %w", spec.BenchCPUs, err))
 		}
@@ -452,6 +475,7 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 		Boot:              boot,
 		gitAuth:           gaBridge,
 		reapi:             reapiBridge,
+		cfAuth:            cfAuthBridge,
 	}
 	slog.Info("vm booted", "vm", spec.ID, "vcpus", b.VCPUs, "mem_mib", b.MemMiB, "total", boot.Total(),
 		"prepare", boot.Prepare, "launch", boot.Launch, "guest", boot.Guest, "health_checks", boot.HealthChecks)
@@ -679,6 +703,14 @@ func (m *Manager) Reconnect(ctx context.Context) (int, error) {
 				slog.Warn("vm reconnect: reapi bridge failed", "vm", meta.ID, "err", berr)
 			}
 		}
+		var cfAuthBridge *gitAuthBridge
+		if m.cfg.CFAuthHostSock != "" {
+			if b, berr := startCFAuthBridge(meta.VsockUDS, m.cfg.CFAuthHostSock, m.cfg.VMUser); berr == nil {
+				cfAuthBridge = b
+			} else {
+				slog.Warn("vm reconnect: cf-auth bridge failed", "vm", meta.ID, "err", berr)
+			}
+		}
 
 		client := guestd.NewClient(m.dialerFn(meta.VsockUDS))
 		hctx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -707,6 +739,7 @@ func (m *Manager) Reconnect(ctx context.Context) (int, error) {
 			BenchCPUs:         meta.BenchCPUs,
 			gitAuth:           gaBridge,
 			reapi:             reapiBridge,
+			cfAuth:            cfAuthBridge,
 		}
 		m.mu.Lock()
 		m.instances[meta.ID] = inst
@@ -904,6 +937,9 @@ func (m *Manager) Stop(ctx context.Context, id string, syncFS bool) (retErr erro
 	if inst.reapi != nil {
 		_ = inst.reapi.Close()
 	}
+	if inst.cfAuth != nil {
+		_ = inst.cfAuth.Close()
+	}
 	m.vmm.Free(stopCtx, inst.machine(), inst.booted())
 	m.releaseCID(inst.ID, inst.GuestCID)
 	_ = os.RemoveAll(inst.Dir)
@@ -1078,6 +1114,14 @@ func (m *Manager) SetGitAuthHostSock(sock string) {
 func (m *Manager) SetREAPIHostSock(sock string) {
 	m.mu.Lock()
 	m.cfg.REAPIHostSock = sock
+	m.mu.Unlock()
+}
+
+// SetCFAuthHostSock sets the host Unix socket path for Cloudflare API proxy
+// vsock bridging (port 5005) for subsequently launched VMs.
+func (m *Manager) SetCFAuthHostSock(sock string) {
+	m.mu.Lock()
+	m.cfg.CFAuthHostSock = sock
 	m.mu.Unlock()
 }
 

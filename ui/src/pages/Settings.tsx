@@ -21,6 +21,7 @@ import { Textarea } from "@/components/ui/textarea";
 import type { WorkerConfig } from "../api";
 import { ArtifactEditor, ConfigFields, ConfigSection, type ConfigForm } from "../components/ConfigSection";
 import { CopyButton } from "../components/CopyButton";
+import { CloudflareAuthSettings } from "../components/CloudflareAuthSettings";
 import { CloudSecretsSettings } from "../components/CloudSecretsSettings";
 import { GitAuthSettings } from "../components/GitAuthSettings";
 import { Card } from "../components/Panel";
@@ -650,6 +651,7 @@ export function SettingsPage() {
           </TabsContent>
 
           <TabsContent value="cloud" className="space-y-5">
+            <CloudflareAuthSettings orgLabel={orgLabel} canEdit={canEdit} now={nowMs} />
             <CloudSecretsSettings orgLabel={orgLabel} canEdit={canEdit} now={nowMs} />
           </TabsContent>
 

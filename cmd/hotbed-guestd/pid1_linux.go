@@ -303,6 +303,10 @@ var guestSysctls = []struct {
 	// guard nothing here; they only made a plain `perf record -g` exit 255.
 	{"kernel/perf_event_paranoid", "-1\n"},
 	{"kernel/kptr_restrict", "0\n"},
+
+	// Networking: enable IPv4 forwarding so on-demand dockerd bridge networks
+	// can route outbound traffic during Dockerfile RUN steps.
+	{"net/ipv4/ip_forward", "1\n"},
 }
 
 func configureGuestSysctls(log *slog.Logger, procRoot string) {

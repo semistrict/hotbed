@@ -379,6 +379,9 @@ func TestSpecKeyAndDefaultProvisionScript(t *testing.T) {
 		"build-essential", "autoconf", "automake", "libtool", "autoreconf",
 		"0x46784673", "dpkg-divert --local --rename --add /usr/bin/fusermount3",
 		"/etc/containers/containers.conf.d/50-hotbed.conf", `cgroup_manager = "cgroupfs"`,
+		"docker.io", "docker-cli", "docker-buildx", "iptables", "uidmap",
+		"iptables-legacy", "/etc/docker/daemon.json", `"storage-driver": "overlay2"`,
+		"newuidmap", "newgidmap",
 		"git", " sudo ",
 	} {
 		if !strings.Contains(script, want) {

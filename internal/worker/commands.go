@@ -73,7 +73,7 @@ func cacheEnv() []string {
 var cachePath = []string{WorkPath + "/.hotbed/bin", WorkPath + "/.hotbed/cargo/bin", WorkPath + "/.hotbed/go/bin", "/usr/lib/ccache"}
 
 // Exec queues a command in a workspace; it starts once the node admits it.
-func (e *Engine) Exec(_ context.Context, req *pb.RunCommandRequest) (*pb.Command, error) {
+func (e *Engine) Exec(ctx context.Context, req *pb.RunCommandRequest) (*pb.Command, error) {
 	if len(req.Args) == 0 {
 		return nil, api.Errorf(api.CodeInvalidArgs, "no command to run")
 	}
@@ -84,6 +84,9 @@ func (e *Engine) Exec(_ context.Context, req *pb.RunCommandRequest) (*pb.Command
 		if err := validateID(req.Id); err != nil {
 			return nil, err
 		}
+	}
+	if e.cfAuth != nil {
+		e.cfAuth.RefreshIfStale(ctx, 5*time.Second)
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -1621,6 +1624,9 @@ func (e *Engine) commandEnv(c *command) []string {
 	env := append(cacheEnv(), "XDG_RUNTIME_DIR="+runDir, "SCCACHE_SERVER_UDS="+runDir+"/sccache.sock")
 	if e.runsInGuest(c) {
 		env = append(env, e.reapiWorkspaceEnv(c.rec.Project)...)
+		if e.cfAuth != nil {
+			env = append(env, e.cfAuth.WorkspaceEnv(c.rec.Env)...)
+		}
 	}
 	env = append(env, c.rec.Env...)
 	env = append(env, "HOTBED_WORKSPACE="+cmd.WorkspaceId, "HOTBED_COMMAND="+cmd.Id)

@@ -27,6 +27,9 @@ const (
 	// REAPIPort is dialed by the guest back to the host worker's REAPI v2 gRPC
 	// frontend (exposed in-guest on 127.0.0.1:8980 for siso/Bazel/Buck2).
 	REAPIPort uint32 = 5004
+	// CloudflareAuthPort is dialed by the guest back to the host worker's
+	// Cloudflare v4 API proxy (exposed in-guest on 127.0.0.1:8981 for cf/wrangler).
+	CloudflareAuthPort uint32 = 5005
 
 	// HostCID is the standard virtio-vsock context ID of the host.
 	HostCID uint32 = 2

@@ -60,6 +60,7 @@ type Config struct {
 	Nofile              uint64        // RLIMIT_NOFILE soft/hard limit inside guest VMs (0 = guestd default 65536)
 	GitAuthHostSock     string        // host path to hotbed gitAuthServer Unix socket (bridged via vsock port 5002)
 	REAPIHostSock       string        // host path to hotbed REAPI v2 gRPC Unix socket (bridged via vsock port 5004)
+	CFAuthHostSock      string        // host path to hotbed Cloudflare API proxy Unix socket (bridged via vsock port 5005)
 	BootTimeout         time.Duration // max wait for hotbed-guestd Health RPC after VM launch while the guest's console is silent
 	BootLimit           time.Duration // max wait for hotbed-guestd Health RPC after VM launch while the guest's console advances
 	ShutdownTimeout     time.Duration // max wait for clean VM exit after Shutdown RPC

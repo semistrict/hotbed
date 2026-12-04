@@ -105,6 +105,7 @@ func (f controllerClient) runner(d deps, sessions apicmd.Sessions) (*apicmd.Runn
 		cache:   d.cache,
 		stderr:  d.stderr,
 		gitAuth: hotbedv1connect.NewGitAuthServiceClient(calls),
+		cfAuth:  hotbedv1connect.NewCloudflareAuthServiceClient(calls),
 		openURL: d.openURL,
 		repo: func(ctx context.Context) (string, error) {
 			return f.resolveRepo(ctx, d, "", "", "")
@@ -144,6 +145,7 @@ type cliHooks struct {
 	cache   string // where this machine keeps cursors: each session's polls', each review's responses'
 	stderr  io.Writer
 	gitAuth hotbedv1connect.GitAuthServiceClient
+	cfAuth  hotbedv1connect.CloudflareAuthServiceClient
 	openURL func(ctx context.Context, url string) error
 	// repo is the registered repo this checkout is of.
 	repo func(ctx context.Context) (string, error)
@@ -263,6 +265,49 @@ func (h cliHooks) StartGitHubLoginInteractive(ctx context.Context, _ *apicmd.Cal
 		}
 	}
 	fmt.Fprintf(errOut, "Waiting for GitHub authorization on the controller...\n")
+	req.LoginId = ch.LoginId
+	return nil
+}
+
+// StartCloudflareLoginInteractive initiates the Cloudflare OAuth2 Device Flow
+// on the controller when `hotbed auth cf login` is called without --login-id,
+// prints the one-time code and verification URL to stderr, optionally opens a
+// browser, and populates req.LoginId for CompleteCloudflareLogin to poll.
+func (h cliHooks) StartCloudflareLoginInteractive(ctx context.Context, _ *apicmd.Call, req *pb.CompleteCloudflareLoginRequest) error {
+	if req.LoginId != "" {
+		return nil
+	}
+	ch, err := h.cfAuth.StartCloudflareLogin(ctx, &pb.StartCloudflareLoginRequest{
+		Name:      req.Name,
+		AccountId: req.AccountId,
+		Scopes:    req.Scopes,
+		ClientId:  req.ClientId,
+		ApiUrl:    req.ApiUrl,
+		OauthUrl:  req.OauthUrl,
+	})
+	if err != nil {
+		return err
+	}
+	errOut := h.stderr
+	if errOut == nil {
+		errOut = os.Stderr
+	}
+	targetURL := ch.VerificationUriComplete
+	if targetURL == "" {
+		targetURL = ch.VerificationUri
+	}
+	fmt.Fprintf(errOut, "! First copy your one-time code: %s\n", ch.UserCode)
+	fmt.Fprintf(errOut, "Open this URL in your browser to authorize Hotbed with Cloudflare: %s\n", targetURL)
+	if req.Web {
+		opener := h.openURL
+		if opener == nil {
+			opener = openDefaultBrowser
+		}
+		if oerr := opener(ctx, targetURL); oerr != nil {
+			fmt.Fprintf(errOut, "Could not open browser automatically: %v\n", oerr)
+		}
+	}
+	fmt.Fprintf(errOut, "Waiting for Cloudflare authorization on the controller...\n")
 	req.LoginId = ch.LoginId
 	return nil
 }

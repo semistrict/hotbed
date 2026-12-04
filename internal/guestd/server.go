@@ -59,7 +59,8 @@ type ServerConfig struct {
 	// Must only be enabled by the in-VM hotbed-guestd daemon (never in-process
 	// host tests running as root, which would otherwise reboot the host).
 	AllowPowerOff  bool
-	PowerOff       func() error // optional override for powerOffGuest (tests)
+	PowerOff       func() error                                          // optional override for powerOffGuest (tests)
+	BeforeSync     func(context.Context)                                 // optional hook run during Shutdown before syncFilesystems (e.g. stop dockerd)
 	ReconfigureNet func(ctx context.Context, cidr, gateway string) error // optional override for eth0 IP reconfiguration (tests)
 
 	// Optional tuning for WatchFileCache (zero values use production defaults).
@@ -82,6 +83,7 @@ type Server struct {
 	profiler      profiler.Profiler
 	allowPowerOff bool
 	powerOff      func() error
+	beforeSync    func(context.Context)
 
 	fileCacheThreshold     int64
 	fileCacheCheckInterval time.Duration
@@ -189,6 +191,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		profiler:               cfg.Profiler,
 		allowPowerOff:          cfg.AllowPowerOff,
 		powerOff:               powerOffFn,
+		beforeSync:             cfg.BeforeSync,
 		reconfigureNet:         cfg.ReconfigureNet,
 		fileCacheThreshold:     cfg.FileCacheThreshold,
 		fileCacheCheckInterval: cfg.FileCacheCheckInterval,
@@ -1037,7 +1040,7 @@ func applyEth0Network(ctx context.Context, cidr, gateway string) error {
 	return nil
 }
 
-func (s *Server) Shutdown(_ context.Context, req *guestdv1.ShutdownRequest) (*guestdv1.ShutdownResponse, error) {
+func (s *Server) Shutdown(ctx context.Context, req *guestdv1.ShutdownRequest) (*guestdv1.ShutdownResponse, error) {
 	if req.GetStopCommands() {
 		s.mu.Lock()
 		all := make([]*managedCmd, 0, len(s.cmds))
@@ -1048,6 +1051,9 @@ func (s *Server) Shutdown(_ context.Context, req *guestdv1.ShutdownRequest) (*gu
 		for _, mc := range all {
 			s.stopManagedCmd(mc, 2*time.Second)
 		}
+	}
+	if s.beforeSync != nil && (req.GetSyncFs() || req.GetPowerOff()) {
+		s.beforeSync(ctx)
 	}
 	if req.GetSyncFs() {
 		syncFilesystems()

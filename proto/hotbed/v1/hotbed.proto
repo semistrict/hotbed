@@ -3686,6 +3686,19 @@ message HeartbeatResponse {
   // empty if it has none: a worker whose daemon runs with others moves it
   // onto them (GetCladefsSecrets), as their node gets no work until then.
   string cladefs_secrets_digest = 11;
+  // Summary of the organization's centralized Cloudflare credential (no
+  // secrets), used by workers to configure the in-VM Cloudflare API proxy
+  // (CLOUDFLARE_API_BASE_URL, CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID).
+  CloudflareAuthStatus cloudflare_auth = 12;
+}
+
+// Non-secret summary of whether the organization has a centralized Cloudflare
+// credential configured on the controller.
+message CloudflareAuthStatus {
+  bool configured = 1;
+  string credential = 2;
+  string account_id = 3;
+  string account_name = 4;
 }
 
 // ---- the cockpit ----------------------------------------------------------
@@ -6729,6 +6742,219 @@ message ProxyGitHubAPIRequest {
 }
 
 message ProxyGitHubAPIResponse {
+  int32 status_code = 1;
+  // Response headers as "Key: Value".
+  repeated string headers = 2;
+  string body = 3;
+}
+
+// CloudflareAuthService stores centralized Cloudflare API tokens and
+// refreshable OAuth credentials write-only on the controller and proxies
+// Cloudflare API requests from workspaces (via local loopback + vsock + worker
+// + controller) so raw long-lived Cloudflare credentials never enter VMs.
+service CloudflareAuthService {
+  option (group) = {
+    name: "auth cf"
+    help: "Centralized Cloudflare credentials delegated to workspaces for cf deploy and wrangler (login, login-start, set, ls, rm, api)."
+  };
+  // Start a Cloudflare OAuth2 Device Flow on the controller and return the
+  // one-time user code and verification URL (use with `hotbed auth cf login
+  // --login-id`, or run `hotbed auth cf login` directly for interactive login).
+  rpc StartCloudflareLogin(StartCloudflareLoginRequest) returns (CloudflareLoginChallenge) {
+    option (command) = {
+      name: "auth cf login-start"
+      format: "code={{.userCode}}  url={{.verificationUri}}  login={{.loginId}}"
+    };
+  }
+  // Log in to Cloudflare on the controller via OAuth2 Device Flow and store
+  // the refreshable credential centrally for all workers and workspaces.
+  rpc CompleteCloudflareLogin(CompleteCloudflareLoginRequest) returns (CloudflareCredential) {
+    option (command) = {
+      name: "auth cf login"
+      before: ["StartCloudflareLoginInteractive"]
+      waits: true
+      format: "{{.name}}{{if .accountId}}  account={{.accountId}}{{end}}{{if .email}}  email={{.email}}{{end}}{{if .refreshable}}  refreshable{{end}}"
+    };
+  }
+  // Add or replace a centralized Cloudflare API token on the controller.
+  // Secrets are stored write-only and never returned by list calls.
+  rpc PutCloudflareCredential(PutCloudflareCredentialRequest) returns (CloudflareCredential) {
+    option (command) = {
+      name: "auth cf set"
+      format: "{{.name}}{{if .accountId}}  account={{.accountId}}{{end}}{{if .email}}  email={{.email}}{{end}}"
+    };
+  }
+  // List centralized Cloudflare credentials configured on the controller
+  // (metadata only; secrets are never returned).
+  rpc ListCloudflareCredentials(ListCloudflareCredentialsRequest) returns (ListCloudflareCredentialsResponse) {
+    option idempotency_level = IDEMPOTENT;
+    option (command) = {
+      name: "auth cf ls"
+      read_only: true
+      format: "{{range .credentials}}{{pad 16 .name}}  {{pad 32 .accountId}}  {{pad 24 .email}}{{if .refreshable}}  refreshable{{end}}\n{{end}}"
+    };
+  }
+  // Delete a centralized Cloudflare credential from the controller.
+  rpc DeleteCloudflareCredential(DeleteCloudflareCredentialRequest) returns (DeleteCloudflareCredentialResponse) {
+    option (command) = {
+      name: "auth cf rm"
+      destructive: true
+      format: "deleted {{.name}}"
+    };
+  }
+  // Proxy a Cloudflare v4 API request through the controller using its stored
+  // credentials so agents and scripts never need raw Cloudflare tokens.
+  rpc ProxyCloudflareAPI(ProxyCloudflareAPIRequest) returns (ProxyCloudflareAPIResponse) {
+    option (command) = {
+      name: "auth cf api"
+      format: "{{.body}}"
+    };
+  }
+}
+
+// Metadata of a centralized Cloudflare credential stored on the controller.
+// Secrets (API tokens and OAuth refresh tokens) are never included.
+message CloudflareCredential {
+  // Unique credential name (lowercase letters, digits, dashes), e.g. cloudflare.
+  string name = 1;
+  // Default Cloudflare account ID (injected as CLOUDFLARE_ACCOUNT_ID in workspaces).
+  string account_id = 2;
+  // Human-readable Cloudflare account name (populated by OAuth login or --account-name).
+  string account_name = 3;
+  // Authenticated Cloudflare user email (populated by OAuth login or --email).
+  string email = 4;
+  // Optional Cloudflare API v4 base URL override (default https://api.cloudflare.com/client/v4).
+  string api_url = 5;
+  // Optional Cloudflare OAuth base URL override (default https://dash.cloudflare.com).
+  string oauth_url = 6;
+  // Whether this credential holds an OAuth refresh token for auto-refresh.
+  bool refreshable = 7;
+  // When the current access token expires (unix ms), 0 when non-expiring.
+  int64 expires_at = 8;
+  int64 updated_at = 9;
+  string updated_by = 10;
+}
+
+message StartCloudflareLoginRequest {
+  // Credential name to save on completion (default "cloudflare").
+  string name = 1 [(param) = {default: "'cloudflare'"}];
+  // Optional Cloudflare account ID to bind as default for workspaces.
+  string account_id = 2 [(param) = {name: "account-id"}];
+  // Optional OAuth scopes override (defaults to Workers, Containers, D1, KV, R2, Pages, DNS, Account/User).
+  repeated string scopes = 3 [(param) = {name: "scope"}];
+  // OAuth client ID override (default: Cloudflare cf CLI public client ID).
+  string client_id = 4 [(param) = {name: "client-id"}];
+  // Optional Cloudflare API v4 base URL override.
+  string api_url = 5 [(param) = {name: "api-url"}];
+  // Optional Cloudflare OAuth base URL override (default https://dash.cloudflare.com).
+  string oauth_url = 6 [(param) = {name: "oauth-url"}];
+}
+
+message CloudflareLoginChallenge {
+  // Opaque login handle to pass to CompleteCloudflareLogin.
+  string login_id = 1;
+  // One-time user code to enter at verification_uri.
+  string user_code = 2;
+  // URL where the user authorizes Hotbed.
+  string verification_uri = 3;
+  // Complete verification URL with user_code prefilled, when provided.
+  string verification_uri_complete = 4;
+  // Seconds until the device code expires.
+  int32 expires_in = 5;
+  // Minimum polling interval in seconds.
+  int32 interval = 6;
+}
+
+message CompleteCloudflareLoginRequest {
+  // Pending login handle from `auth cf login-start` (omit for interactive login).
+  string login_id = 1 [(param) = {name: "login-id"}];
+  // Credential name to save (local: used when starting interactive login).
+  string name = 2 [(param) = {
+    default: "'cloudflare'"
+    local: true
+  }];
+  // Optional default account ID (local: used when starting interactive login).
+  string account_id = 3 [(param) = {
+    name: "account-id"
+    local: true
+  }];
+  // Optional OAuth scopes override (local: used when starting interactive login).
+  repeated string scopes = 4 [(param) = {
+    name: "scope"
+    local: true
+  }];
+  // OAuth client ID override (local: used when starting interactive login).
+  string client_id = 5 [(param) = {
+    name: "client-id"
+    local: true
+  }];
+  // Optional Cloudflare API base URL override (local: used when starting interactive login).
+  string api_url = 6 [(param) = {
+    name: "api-url"
+    local: true
+  }];
+  // Optional Cloudflare OAuth base URL override (local: used when starting interactive login).
+  string oauth_url = 7 [(param) = {
+    name: "oauth-url"
+    local: true
+  }];
+  // Open the verification URL in your browser automatically.
+  bool web = 8 [(param) = {
+    short: "w"
+    local: true
+  }];
+}
+
+message PutCloudflareCredentialRequest {
+  // Unique credential name (lowercase letters, digits, dashes), e.g. cloudflare.
+  string name = 1 [(param) = {
+    positional: true
+    default: "'cloudflare'"
+  }];
+  // Cloudflare API token (prefer --token-file - to read from stdin).
+  string token = 2 [(param) = {file_flag: "token-file"}];
+  // Default Cloudflare account ID (injected as CLOUDFLARE_ACCOUNT_ID in workspaces).
+  string account_id = 3 [(param) = {name: "account-id"}];
+  // Optional human-readable account name for display in `auth cf ls`.
+  string account_name = 4 [(param) = {name: "account-name"}];
+  // Optional email address for display in `auth cf ls`.
+  string email = 5;
+  // Optional Cloudflare API v4 base URL override (default https://api.cloudflare.com/client/v4).
+  string api_url = 6 [(param) = {name: "api-url"}];
+}
+
+message ListCloudflareCredentialsRequest {}
+
+message ListCloudflareCredentialsResponse {
+  repeated CloudflareCredential credentials = 1;
+}
+
+message DeleteCloudflareCredentialRequest {
+  // Name of the Cloudflare credential to delete.
+  string name = 1 [(param) = {positional: true}];
+}
+
+message DeleteCloudflareCredentialResponse {
+  string name = 1;
+}
+
+message ProxyCloudflareAPIRequest {
+  // Cloudflare API v4 path starting with "/", e.g. /accounts or /user/tokens/verify.
+  string path = 1 [(param) = {positional: true}];
+  // HTTP method (default GET, or POST when body is set).
+  string method = 2 [(param) = {short: "X"}];
+  // Optional credential name (defaults to "cloudflare" or the first configured credential).
+  string credential = 3;
+  // Optional request body (e.g. JSON for POST/PUT/PATCH).
+  string body = 4;
+  // Additional request headers as "Key: Value" (Authorization/Cookie are ignored).
+  repeated string headers = 5 [(param) = {
+    name: "header"
+    short: "H"
+  }];
+}
+
+message ProxyCloudflareAPIResponse {
   int32 status_code = 1;
   // Response headers as "Key: Value".
   repeated string headers = 2;

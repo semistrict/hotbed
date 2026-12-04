@@ -380,6 +380,9 @@ func (e *Engine) applyCladefsHeartbeat(ctx context.Context, reply *pb.HeartbeatR
 	if b := e.cladefs(); b != nil {
 		b.ApplyHeartbeat(ctx, reply.GetCladefsPeers(), reply.GetDecommissionIncarnations(), reply.GetRetireBases())
 	}
+	if e.cfAuth != nil && reply.GetCloudflareAuth() != nil {
+		e.cfAuth.SetStatus(reply.GetCloudflareAuth())
+	}
 }
 
 // ApplyWorkerConfig hot-reloads non-structural controller-managed worker

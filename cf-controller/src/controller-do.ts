@@ -31,6 +31,7 @@ import { decodePathSegment } from "./encoding.ts";
 import { connectErrorResponse, ErrorCode, fromUnknownError, HotbedError } from "./errors.ts";
 import {
 	BoardService,
+	CloudflareAuthService,
 	CloudService,
 	ClusterService,
 	DaemonLogLevel,
@@ -56,6 +57,10 @@ import {
 } from "./services/board.ts";
 import { VULTR_API_BASE, VultrProvider } from "./cloud/vultr.ts";
 import { createCloudService, workerRelay, type CloudServiceBundle } from "./services/cloud.ts";
+import {
+	createCloudflareAuthService,
+	type CloudflareAuthServiceBundle,
+} from "./services/cfauth.ts";
 import { createClusterService } from "./services/cluster.ts";
 import { createGitAuthService } from "./services/gitauth.ts";
 import { createIssueService } from "./services/issues.ts";
@@ -154,6 +159,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 	private scheduleRunner!: ScheduleRunner;
 	private boardSvc!: BoardServiceBundle;
 	private cloudSvc!: CloudServiceBundle;
+	private cfAuthSvc!: CloudflareAuthServiceBundle;
 	private reapiScheduler = new REAPIScheduler();
 	private dispatcher!: ConnectFetchDispatcher;
 	/** What /__test/* set: kept across initRuntime. */
@@ -236,6 +242,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 					this.test.vultrApiBase ?? ((this.env.VULTR_API_BASE ?? "").trim() || VULTR_API_BASE),
 				),
 		});
+		this.cfAuthSvc = createCloudflareAuthService(this.ctrl);
 		const services = {
 			cluster: createClusterService(this.ctrl, schedSvc.runner, wsSvc.helpers, () =>
 				this.reapiScheduler.onCapacityChange(),
@@ -261,6 +268,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			router.service(CloudService, this.cloudSvc.impl);
 			router.service(ScheduleService, schedSvc.impl);
 			router.service(GitAuthService, services.gitAuth);
+			router.service(CloudflareAuthService, this.cfAuthSvc.impl);
 			router.service(BoardService, this.boardSvc.impl);
 			router.service(REAPIService, services.reapi);
 		});
@@ -1024,6 +1032,13 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 		// Workspace HTTP port proxy (/proxy/{workspace}/{port}[/...])
 		if (pathname.startsWith("/proxy/")) {
 			return this.tunnel.serveProxy(request, url, this.proxyHooks());
+		}
+
+		// Streaming Cloudflare v4 API proxy for workers and workspaces (/cf-api/...)
+		if (pathname.startsWith("/cf-api/")) {
+			const caller = await this.authOr(request, 403);
+			if (caller instanceof Response) return caller;
+			return this.cfAuthSvc.handleHTTPProxy(request, caller);
 		}
 
 		// ConnectRPC endpoints (/hotbed.v1.<Service>/<Method>)
