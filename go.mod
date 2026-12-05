@@ -16,7 +16,7 @@ require (
 	github.com/klauspost/compress v1.20.4
 	github.com/modelcontextprotocol/go-sdk v1.9.0-pre.1.0.20261127161310-13d3c71f7f58
 	github.com/pressly/goose/v3 v3.30.1
-	github.com/semistrict/cladefs/go v0.0.0-20261204234555-23bfe4f7a63c
+	github.com/semistrict/cladefs/go v0.0.0-20261205051946-73ead7cf12d8
 	go.opentelemetry.io/collector/component v1.71.0
 	go.opentelemetry.io/collector/consumer/xconsumer v0.165.0
 	go.opentelemetry.io/collector/pdata/pprofile v0.165.0

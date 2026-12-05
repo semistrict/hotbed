@@ -83,9 +83,12 @@ export class REAPIScheduler {
 			throw hotbedError(ErrorCode.InvalidArgs, "invalid REAPI action digest");
 		}
 		const canDedup = !req.skipCacheLookup && !req.doNotCache;
+		const reqSite = this.requesterPeerSite(ctrl, req.requesterNodeId);
 		const packedScope = req.packedCas
 			? req.requesterPeerAddr.trim()
-				? "mesh"
+				? reqSite
+					? `site:${reqSite}`
+					: "mesh"
 				: req.requesterNodeId
 			: "";
 		const dedupKey = canDedup
@@ -250,6 +253,16 @@ export class REAPIScheduler {
 		});
 	}
 
+	private requesterPeerSite(ctrl: ControllerContext, requesterNodeId: string): string {
+		if (!requesterNodeId) return "";
+		for (const row of ctrl.store.fleet.list()) {
+			if (row.node.id === requesterNodeId) {
+				return (row.hb?.cladefsPeerSite || row.node.objectStore?.peerSite || "").trim();
+			}
+		}
+		return "";
+	}
+
 	private pickCandidate(
 		ctrl: ControllerContext,
 		req: RunREAPIActionRequest,
@@ -257,6 +270,7 @@ export class REAPIScheduler {
 	): { best: CandidateWorker | null; anyCompatible: boolean } {
 		const wantOS = normalizeOS(req.osFamily);
 		const wantISA = normalizeISA(req.isa);
+		const reqSite = this.requesterPeerSite(ctrl, req.requesterNodeId);
 		let best: CandidateWorker | null = null;
 		let anyCompatible = false;
 
@@ -278,8 +292,9 @@ export class REAPIScheduler {
 				// mesh (see cladefs topology-aware peering / cross-DC R2 visibility).
 				const reqPeer = req.requesterPeerAddr.trim();
 				const candPeer = node.objectStore?.peerAddress?.trim() ?? "";
+				const candSite = (row.hb?.cladefsPeerSite || node.objectStore?.peerSite || "").trim();
 				const candPeers = node.objectStore?.peers ?? [];
-				if (!reqPeer || !candPeer || !candPeers.includes(reqPeer)) {
+				if (!reqPeer || !candPeer || candSite !== reqSite || !candPeers.includes(reqPeer)) {
 					continue;
 				}
 			}

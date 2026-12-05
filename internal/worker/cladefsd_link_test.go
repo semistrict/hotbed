@@ -11,6 +11,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/semistrict/hotbed/internal/cladefs"
+	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/statedir"
 )
 
@@ -18,10 +19,11 @@ import (
 // restart does, and that records what the worker applies to it.
 type fakeLinkCladefsd struct {
 	cladefsdv1.CladefsdClient
-	incarnation  uint64
-	down         bool
-	setPeers     [][]string
-	decommission []uint64
+	incarnation    uint64
+	down           bool
+	setPeers       [][]string
+	setScopedPeers [][]cladefs.PeerEndpoint
+	decommission   []uint64
 }
 
 func (f *fakeLinkCladefsd) GetStats(context.Context, *cladefsdv1.GetStatsRequest, ...grpc.CallOption) (*cladefsdv1.GetStatsResponse, error) {
@@ -39,6 +41,18 @@ func (f *fakeLinkCladefsd) SetPeers(_ context.Context, req *cladefsdv1.SetPeersR
 	return &cladefsdv1.SetPeersResponse{}, nil
 }
 
+func (f *fakeLinkCladefsd) SetScopedPeers(_ context.Context, req *cladefsdv1.SetScopedPeersRequest, _ ...grpc.CallOption) (*cladefsdv1.SetPeersResponse, error) {
+	if f.down {
+		return nil, status.Error(codes.Unavailable, "connection refused")
+	}
+	eps := make([]cladefs.PeerEndpoint, 0, len(req.GetPeers()))
+	for _, p := range req.GetPeers() {
+		eps = append(eps, cladefs.PeerEndpoint{Address: p.GetAddress(), Site: p.GetSite()})
+	}
+	f.setScopedPeers = append(f.setScopedPeers, eps)
+	return &cladefsdv1.SetPeersResponse{}, nil
+}
+
 func (f *fakeLinkCladefsd) DecommissionHost(_ context.Context, req *cladefsdv1.DecommissionHostRequest, _ ...grpc.CallOption) (*cladefsdv1.DecommissionHostResponse, error) {
 	f.decommission = append(f.decommission, req.GetIncarnation())
 	return &cladefsdv1.DecommissionHostResponse{}, nil
@@ -47,8 +61,8 @@ func (f *fakeLinkCladefsd) DecommissionHost(_ context.Context, req *cladefsdv1.D
 // A cladefsd that restarts behind the worker's back (systemd after it died,
 // or an upgrade whose reconnect gave up before it answered) comes back with
 // a new incarnation and no peers: the next heartbeat must report the new
-// incarnation and apply the mesh again, and decommission again what only
-// the old daemon had done.
+// incarnation and apply the scoped peer mesh again via SetScopedPeers (never
+// legacy SetPeers), and decommission again what only the old daemon had done.
 func TestCladefsdLinkFollowsARestartedDaemon(t *testing.T) {
 	ctx := t.Context()
 	api := &fakeLinkCladefsd{incarnation: 7}
@@ -57,35 +71,68 @@ func TestCladefsdLinkFollowsARestartedDaemon(t *testing.T) {
 		t.Fatalf("NewStore: %v", err)
 	}
 	const me = "10.0.0.1:9185"
-	peers := []string{"10.0.0.2:9185", me}
-	b := newVMBackend("", statedir.VMConfig{CladefsPeerAddr: me})
+	const site = "home-lan"
+	scoped := []*pb.CladefsPeerEndpoint{
+		{Address: "10.0.0.2:9185", Site: site},
+		{Address: me, Site: site},
+	}
+	b := newVMBackend("", statedir.VMConfig{CladefsPeerAddr: me, CladefsPeerSite: site})
 	b.link = cladefsdLink{incarnation: 7}
 	b.store.Store(st)
 
-	b.ApplyHeartbeat(ctx, peers, []uint64{3}, nil)
-	b.ApplyHeartbeat(ctx, peers, []uint64{3}, nil)
-	want := [][]string{{me, "10.0.0.2:9185"}}
-	if !slices.EqualFunc(api.setPeers, want, slices.Equal) || !slices.Equal(api.decommission, []uint64{3}) {
-		t.Fatalf("before the restart: SetPeers %v, DecommissionHost %v; want %v once and [3] once", api.setPeers, api.decommission, want)
+	b.ApplyHeartbeat(ctx, scoped, nil, []uint64{3}, nil)
+	b.ApplyHeartbeat(ctx, scoped, nil, []uint64{3}, nil)
+	want := [][]cladefs.PeerEndpoint{{
+		{Address: me, Site: site},
+		{Address: "10.0.0.2:9185", Site: site},
+	}}
+	if len(api.setPeers) != 0 {
+		t.Fatalf("legacy SetPeers was called: %v; want SetScopedPeers only", api.setPeers)
+	}
+	if !slices.EqualFunc(api.setScopedPeers, want, slices.Equal) || !slices.Equal(api.decommission, []uint64{3}) {
+		t.Fatalf("before the restart: SetScopedPeers %v, DecommissionHost %v; want %v once and [3] once", api.setScopedPeers, api.decommission, want)
 	}
 
 	// Down for a while: nothing is forgotten, nothing applied.
 	api.down = true
-	b.ApplyHeartbeat(ctx, peers, nil, nil)
-	if _, inc, _, _ := b.HeartbeatMeta(); inc != 7 || len(api.setPeers) != 1 {
-		t.Fatalf("while down: incarnation %d, SetPeers %v; want 7 and no new call", inc, api.setPeers)
+	b.ApplyHeartbeat(ctx, scoped, nil, nil, nil)
+	if _, inc, _, _ := b.HeartbeatMeta(); inc != 7 || len(api.setScopedPeers) != 1 {
+		t.Fatalf("while down: incarnation %d, SetScopedPeers %v; want 7 and no new call", inc, api.setScopedPeers)
 	}
 
 	api.down, api.incarnation = false, 8
-	b.ApplyHeartbeat(ctx, peers, []uint64{3}, nil)
+	b.ApplyHeartbeat(ctx, scoped, nil, []uint64{3}, nil)
 	if _, inc, _, _ := b.HeartbeatMeta(); inc != 8 {
 		t.Fatalf("incarnation after the restart = %d, want 8", inc)
 	}
 	want = append(want, want[0])
-	if !slices.EqualFunc(api.setPeers, want, slices.Equal) || !slices.Equal(api.decommission, []uint64{3, 3}) {
-		t.Fatalf("after the restart: SetPeers %v, DecommissionHost %v; want %v and [3 3]", api.setPeers, api.decommission, want)
+	if !slices.EqualFunc(api.setScopedPeers, want, slices.Equal) || !slices.Equal(api.decommission, []uint64{3, 3}) {
+		t.Fatalf("after the restart: SetScopedPeers %v, DecommissionHost %v; want %v and [3 3]", api.setScopedPeers, api.decommission, want)
 	}
-	if got := b.link.Peers(); !slices.Equal(got, want[0]) {
-		t.Fatalf("applied peers = %v, want %v", got, want[0])
+	if got := b.link.Peers(); !slices.Equal(got, []string{me, "10.0.0.2:9185"}) {
+		t.Fatalf("applied peers = %v, want %v", got, []string{me, "10.0.0.2:9185"})
+	}
+}
+
+// Standalone zero-ingress nodes set CladefsPeerSite without CladefsPeerAddr
+// and must never invoke SetScopedPeers or SetPeers.
+func TestCladefsdLinkSkipsSetScopedPeersOnStandaloneNode(t *testing.T) {
+	ctx := t.Context()
+	api := &fakeLinkCladefsd{incarnation: 9}
+	st, err := cladefs.NewStore(ctx, cladefs.Config{CellRoot: t.TempDir()}, api, nil, nil)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	b := newVMBackend("", statedir.VMConfig{CladefsPeerSite: "vultr-cdg"})
+	b.link = cladefsdLink{incarnation: 9}
+	b.store.Store(st)
+
+	scoped := []*pb.CladefsPeerEndpoint{{Address: "10.0.0.1:9185", Site: "vultr-cdg"}}
+	b.ApplyHeartbeat(ctx, scoped, []string{"10.0.0.1:9185"}, nil, nil)
+	if len(api.setScopedPeers) != 0 || len(api.setPeers) != 0 {
+		t.Fatalf("standalone node called peer RPCs: scoped=%v legacy=%v; want none", api.setScopedPeers, api.setPeers)
+	}
+	if got := b.PeerSite(); got != "vultr-cdg" {
+		t.Fatalf("PeerSite = %q, want vultr-cdg", got)
 	}
 }

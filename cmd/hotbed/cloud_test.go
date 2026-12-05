@@ -605,12 +605,16 @@ func TestCloudNodeJoinsCladefsPeerMesh(t *testing.T) {
 		`PEER_RULE="tcp dport $PEER_PORT accept"`,
 		`${PEER_RULE:+iifname "$PUB" $PEER_RULE}`,
 		"  REAPI_DIR=/mnt/cladefs0/hotbed-reapi\n",
-		`"[peers]",`,
-		`report "configuring the worker" "" "$(under cells/hotbed)" "$PEER_ADDR" "$REAPI_DIR"`,
+		`"[peers]"`,
+		`site = {json.dumps(peer_site)}`,
+		`report "configuring the worker" "" "$(under cells/hotbed)" "$PEER_ADDR" "$REAPI_DIR" "$PEER_SITE"`,
 	} {
 		if !strings.Contains(script, want) {
 			t.Errorf("the first-boot script lacks %q", want)
 		}
+	}
+	if got := bootScriptValue(t, script, "PEER_SITE"); got != "vultr-"+made.Region {
+		t.Errorf("the first-boot script PEER_SITE is %q, want %q", got, "vultr-"+made.Region)
 	}
 	for _, secret := range []string{"TESTCA", "TESTPEER", "TESTKEY"} {
 		if strings.Contains(script, secret) {
@@ -621,10 +625,12 @@ func TestCloudNodeJoinsCladefsPeerMesh(t *testing.T) {
 
 	boot := cloudBoot{c: c, hostname: made.Hostname, token: bootScriptValue(t, script, "TOKEN")}
 	const peerAddr, reapiDir = "203.0.113.7:9185", "/mnt/cladefs0/hotbed-reapi"
+	peerSite := "vultr-" + made.Region
 	if err := boot.send(&pb.ReportCloudBootRequest{
 		Step:            "configuring the worker",
 		CellRoot:        "/var/lib/cladefsd/cells/hotbed:/mnt/cladefs0/cladefsd/cells/hotbed",
 		CladefsPeerAddr: peerAddr,
+		CladefsPeerSite: peerSite,
 		ReapiDir:        reapiDir,
 	}); err != nil {
 		t.Fatal(err)
@@ -633,6 +639,9 @@ func TestCloudNodeJoinsCladefsPeerMesh(t *testing.T) {
 	c.ok(&cfg, "config", "show", made.Hostname)
 	if got := cfg.GetEffective().GetVm().GetCladefsPeerAddr(); got != peerAddr {
 		t.Errorf("the cloud node's VM config's cladefs_peer_addr is %q, want %q", got, peerAddr)
+	}
+	if got := cfg.GetEffective().GetVm().GetCladefsPeerSite(); got != peerSite {
+		t.Errorf("the cloud node's VM config's cladefs_peer_site is %q, want %q", got, peerSite)
 	}
 	if got := cfg.GetEffective().GetReapi().GetDir(); got != reapiDir {
 		t.Errorf("the cloud node's REAPI config's dir is %q, want %q", got, reapiDir)
@@ -647,8 +656,12 @@ func TestCloudNodeJoinsCladefsPeerMesh(t *testing.T) {
 	}
 
 	beat := boot.joinAs()
-	if peers := beat(&pb.HeartbeatRequest{CladefsPeerAddr: peerAddr}).GetCladefsPeers(); !slices.Contains(peers, peerAddr) {
+	reply := beat(&pb.HeartbeatRequest{CladefsPeerAddr: peerAddr, CladefsPeerSite: peerSite})
+	if peers := reply.GetCladefsPeers(); !slices.Contains(peers, peerAddr) {
 		t.Fatalf("the heartbeat's cladefs peers %v leave out the cloud node's %s", peers, peerAddr)
+	}
+	if scoped := reply.GetCladefsScopedPeers(); len(scoped) != 1 || scoped[0].GetAddress() != peerAddr || scoped[0].GetSite() != peerSite {
+		t.Fatalf("the heartbeat's scoped peers = %+v, want [{%s %s}]", scoped, peerAddr, peerSite)
 	}
 }
 

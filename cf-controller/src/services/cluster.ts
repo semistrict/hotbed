@@ -5,6 +5,7 @@ import {
 	CladefsCellSchema,
 	CloudflareAuthStatusSchema,
 	ClusterService,
+	CladefsPeerEndpointSchema,
 	CladefsSecretsSchema,
 	CommandDiagnosticsSchema,
 	CommandState,
@@ -786,14 +787,22 @@ export function createClusterService(
 				}
 			}
 			const build = ctrl.builds.buildForNode(req.resources);
+			const reqPeerAddr = req.cladefsPeerAddr.trim();
+			const reqPeerSite = req.cladefsPeerSite.trim();
 			const peerSet = new Set<string>();
-			for (const nr of ctrl.store.fleet.list()) {
-				const peerAddr = nr.hb?.cladefsPeerAddr?.trim();
-				if (peerAddr && ctrl.withOnline(nr.node).online) {
-					peerSet.add(peerAddr);
+			if (reqPeerAddr) {
+				for (const nr of ctrl.store.fleet.list()) {
+					const peerAddr = nr.hb?.cladefsPeerAddr?.trim();
+					const peerSite = nr.hb?.cladefsPeerSite?.trim() ?? "";
+					if (peerAddr && peerSite === reqPeerSite && ctrl.withOnline(nr.node).online) {
+						peerSet.add(peerAddr);
+					}
 				}
 			}
 			const cladefsPeers = [...peerSet].sort();
+			const cladefsScopedPeers = cladefsPeers.map((address) =>
+				create(CladefsPeerEndpointSchema, { address, site: reqPeerSite }),
+			);
 			const decommissionIncarnations =
 				req.cladefsPeerAddr || req.cladefsIncarnation > 0n
 					? ctrl.store.cladefs.listPendingDecommissions(nowMs - 24 * 3600_000)
@@ -832,6 +841,7 @@ export function createClusterService(
 				release,
 				build,
 				cladefsPeers,
+				cladefsScopedPeers,
 				decommissionIncarnations,
 				workerConfig,
 				retireBases,

@@ -378,7 +378,7 @@ func (e *Engine) applyCladefsHeartbeat(ctx context.Context, reply *pb.HeartbeatR
 		return
 	}
 	if b := e.cladefs(); b != nil {
-		b.ApplyHeartbeat(ctx, reply.GetCladefsPeers(), reply.GetDecommissionIncarnations(), reply.GetRetireBases())
+		b.ApplyHeartbeat(ctx, reply.GetCladefsScopedPeers(), reply.GetCladefsPeers(), reply.GetDecommissionIncarnations(), reply.GetRetireBases())
 	}
 	if e.cfAuth != nil && reply.GetCloudflareAuth() != nil {
 		e.cfAuth.SetStatus(reply.GetCloudflareAuth())

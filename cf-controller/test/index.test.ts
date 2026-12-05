@@ -987,6 +987,69 @@ describe("Cloudflare Workers single-DO hotbed controller", () => {
 			}),
 		);
 		expect(hb2.cladefsPeers).toEqual(["100.73.156.10:9185", "100.73.156.20:9185"]);
+		expect(hb2.cladefsScopedPeers.map((p) => `${p.site}@${p.address}`)).toEqual([
+			"@100.73.156.10:9185",
+			"@100.73.156.20:9185",
+		]);
+
+		// Site-scoped peering isolates distinct DCs and gives zero-ingress standalone nodes no peers.
+		const joinSiteWorker = async (id: string, host: string) => {
+			const joined = await workerClients(JOIN_TOKEN, id, host).cluster.join({});
+			return workerClients(joined.workerToken, id, host);
+		};
+		const lanA = await joinSiteWorker("site-lan-a", "lan-a");
+		const lanB = await joinSiteWorker("site-lan-b", "lan-b");
+		const cloudC = await joinSiteWorker("site-cloud-c", "cloud-c");
+		const soloD = await joinSiteWorker("site-solo-d", "solo-d");
+		await lanA.cluster.heartbeat(
+			create(HeartbeatRequestSchema, {
+				clusterId: j1.clusterId,
+				cladefsPeerAddr: "100.73.156.10:9185",
+				cladefsPeerSite: "home-lan",
+			}),
+		);
+		const hbLanB = await lanB.cluster.heartbeat(
+			create(HeartbeatRequestSchema, {
+				clusterId: j1.clusterId,
+				cladefsPeerAddr: "100.73.156.11:9185",
+				cladefsPeerSite: "home-lan",
+			}),
+		);
+		const hbCloudC = await cloudC.cluster.heartbeat(
+			create(HeartbeatRequestSchema, {
+				clusterId: j1.clusterId,
+				cladefsPeerAddr: "198.51.100.10:9185",
+				cladefsPeerSite: "vultr-cdg",
+			}),
+		);
+		const hbSoloD = await soloD.cluster.heartbeat(
+			create(HeartbeatRequestSchema, {
+				clusterId: j1.clusterId,
+				cladefsPeerAddr: "",
+				cladefsPeerSite: "vultr-cdg",
+			}),
+		);
+		expect(hbLanB.cladefsPeers).toEqual(["100.73.156.10:9185", "100.73.156.11:9185"]);
+		expect(hbLanB.cladefsScopedPeers.map((p) => `${p.site}@${p.address}`)).toEqual([
+			"home-lan@100.73.156.10:9185",
+			"home-lan@100.73.156.11:9185",
+		]);
+		expect(hbCloudC.cladefsPeers).toEqual(["198.51.100.10:9185"]);
+		expect(hbCloudC.cladefsScopedPeers.map((p) => `${p.site}@${p.address}`)).toEqual([
+			"vultr-cdg@198.51.100.10:9185",
+		]);
+		expect(hbSoloD.cladefsPeers).toEqual([]);
+		expect(hbSoloD.cladefsScopedPeers).toEqual([]);
+
+		// Invalid cladefs_peer_site is rejected by SetWorkerConfig.
+		await expect(
+			owner.cluster.setWorkerConfig({
+				node: "lan-a",
+				config: create(WorkerConfigSchema, {
+					vm: create(WorkerVMConfigSchema, { cladefsPeerSite: "bad site/name" }),
+				}),
+			}),
+		).rejects.toThrow(/cladefs_peer_site/);
 
 		await asahi.cluster.heartbeat(
 			create(HeartbeatRequestSchema, {

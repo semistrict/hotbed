@@ -850,10 +850,31 @@ func (s *Store) ShrinkMemory(ctx context.Context, targetBytes uint64) (uint64, e
 	return resp.GetBytes(), nil
 }
 
+// PeerEndpoint is a topology-aware cladefsd peer endpoint (HOST:PORT + DC/site).
+type PeerEndpoint struct {
+	Address string
+	Site    string
+}
+
 // SetPeers updates cladefsd's peer list (HOST:PORT addresses) for LAN GetPart.
 func (s *Store) SetPeers(ctx context.Context, addrs []string) error {
 	_, err := s.api.SetPeers(ctx, &cladefsdv1.SetPeersRequest{Addresses: addrs})
 	return mapErr("set peers", err)
+}
+
+// SetScopedPeers updates cladefsd's topology-aware peer list without writing
+// to the bucket-global unscoped events object. Daemons keep only entries whose
+// site matches their own [peers].site.
+func (s *Store) SetScopedPeers(ctx context.Context, peers []PeerEndpoint) error {
+	eps := make([]*cladefsdv1.PeerEndpoint, 0, len(peers))
+	for _, p := range peers {
+		eps = append(eps, &cladefsdv1.PeerEndpoint{
+			Address: p.Address,
+			Site:    p.Site,
+		})
+	}
+	_, err := s.api.SetScopedPeers(ctx, &cladefsdv1.SetScopedPeersRequest{Peers: eps})
+	return mapErr("set scoped peers", err)
 }
 
 // ListCells lists cells currently open/served by cladefsd.

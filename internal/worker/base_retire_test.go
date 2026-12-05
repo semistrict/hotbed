@@ -252,7 +252,7 @@ func TestAdoptingSharedBaseLeavesRetiringToTheController(t *testing.T) {
 	if got.Ref.Cell != 501 {
 		t.Fatalf("adopted cell = %d, want 501", got.Ref.Cell)
 	}
-	b.ApplyHeartbeat(ctx, nil, nil, nil)
+	b.ApplyHeartbeat(ctx, nil, nil, nil, nil)
 	if len(api.createReqs) != 0 || len(api.deleteReqs) != 0 {
 		t.Fatalf("adopting deleted cells: takes=%+v deletes=%+v, want none", api.createReqs, api.deleteReqs)
 	}

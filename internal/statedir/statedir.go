@@ -129,6 +129,7 @@ type CladefsFUSEConfig struct {
 	Default            bool   `json:"default,omitempty"` // default non-bench workspaces to "cladefs"
 	CladefsControlSock string `json:"cladefsControlSock,omitempty"`
 	CladefsPeerAddr    string `json:"cladefsPeerAddr,omitempty"`
+	CladefsPeerSite    string `json:"cladefsPeerSite,omitempty"`
 	CellRoot           string `json:"cellRoot,omitempty"`
 	MountRoot          string `json:"mountRoot,omitempty"`
 	MountStoresRoot    string `json:"mountStoresRoot,omitempty"`
@@ -143,6 +144,7 @@ type VMConfig struct {
 	CladefsControlSock string   `json:"cladefsControlSock,omitempty"`
 	CladefsVMSock      string   `json:"cladefsVMSock,omitempty"`
 	CladefsPeerAddr    string   `json:"cladefsPeerAddr,omitempty"`
+	CladefsPeerSite    string   `json:"cladefsPeerSite,omitempty"`
 	CellRoot           string   `json:"cellRoot,omitempty"`
 	TenantID           uint64   `json:"tenantId,omitempty"`
 	FirecrackerBin     string   `json:"firecrackerBin,omitempty"`

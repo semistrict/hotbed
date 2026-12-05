@@ -1,13 +1,16 @@
 package worker
 
 import (
+	"cmp"
 	"context"
 	"log/slog"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/semistrict/hotbed/internal/cladefs"
+	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 )
 
 // cladefsdStartWait bounds how long an upgrade waits for a restarted
@@ -26,7 +29,7 @@ const cladefsdStartWait = 2 * time.Minute
 type cladefsdLink struct {
 	mu             sync.Mutex
 	incarnation    uint64
-	peers          []string // as last applied (SetPeers), sorted
+	peers          []cladefs.PeerEndpoint // as last applied (SetScopedPeers), sorted
 	decommissioned map[uint64]bool
 }
 
@@ -36,8 +39,22 @@ func (l *cladefsdLink) Incarnation() uint64 {
 	return l.incarnation
 }
 
-// Peers returns the peer mesh last applied to this incarnation.
+// Peers returns the peer addresses last applied to this incarnation, sorted.
 func (l *cladefsdLink) Peers() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.peers) == 0 {
+		return nil
+	}
+	out := make([]string, len(l.peers))
+	for i, p := range l.peers {
+		out[i] = p.Address
+	}
+	slices.Sort(out)
+	return out
+}
+
+func (l *cladefsdLink) scopedPeers() []cladefs.PeerEndpoint {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return slices.Clone(l.peers)
@@ -57,25 +74,66 @@ func (l *cladefsdLink) restarted(incarnation uint64) {
 	l.decommissioned = nil
 }
 
-// sync follows the daemon's incarnation, applies the controller's peer mesh
-// (when this host serves peers) if this incarnation lacks it, and
+func normalizeScopedPeers(scoped []*pb.CladefsPeerEndpoint, legacy []string, fallbackSite string) []cladefs.PeerEndpoint {
+	var out []cladefs.PeerEndpoint
+	if len(scoped) > 0 {
+		out = make([]cladefs.PeerEndpoint, 0, len(scoped))
+		for _, p := range scoped {
+			addr := strings.TrimSpace(p.GetAddress())
+			if addr == "" {
+				continue
+			}
+			out = append(out, cladefs.PeerEndpoint{
+				Address: addr,
+				Site:    strings.TrimSpace(p.GetSite()),
+			})
+		}
+	} else if len(legacy) > 0 {
+		site := strings.TrimSpace(fallbackSite)
+		out = make([]cladefs.PeerEndpoint, 0, len(legacy))
+		for _, raw := range legacy {
+			addr := strings.TrimSpace(raw)
+			if addr == "" {
+				continue
+			}
+			out = append(out, cladefs.PeerEndpoint{
+				Address: addr,
+				Site:    site,
+			})
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	slices.SortFunc(out, func(a, b cladefs.PeerEndpoint) int {
+		if c := cmp.Compare(a.Site, b.Site); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Address, b.Address)
+	})
+	return slices.Compact(out)
+}
+
+// sync follows the daemon's incarnation, applies the controller's topology-aware
+// peer mesh via SetScopedPeers (only when this host has a local [peers].address
+// listener; standalone zero-ingress nodes omit peerAddr and need no call), and
 // decommissions the retired hosts not yet done.
-func (l *cladefsdLink) sync(ctx context.Context, st *cladefs.Store, peerAddr string, peers []string, decommission []uint64) {
+func (l *cladefsdLink) sync(ctx context.Context, st *cladefs.Store, peerAddr, peerSite string, scopedPeers []*pb.CladefsPeerEndpoint, legacyPeers []string, decommission []uint64) {
 	if inc, err := st.Incarnation(ctx); err != nil {
 		slog.Warn("read cladefsd incarnation", "err", err)
 	} else {
 		l.restarted(inc)
 	}
-	if len(peers) > 0 && peerAddr != "" {
-		sorted := slices.Sorted(slices.Values(peers))
-		if !slices.Equal(l.Peers(), sorted) {
-			if err := st.SetPeers(ctx, sorted); err != nil {
-				slog.Warn("cladefsd SetPeers failed", "peers", sorted, "err", err)
+	if strings.TrimSpace(peerAddr) != "" {
+		desired := normalizeScopedPeers(scopedPeers, legacyPeers, peerSite)
+		if len(desired) > 0 && !slices.Equal(l.scopedPeers(), desired) {
+			if err := st.SetScopedPeers(ctx, desired); err != nil {
+				slog.Warn("cladefsd SetScopedPeers failed", "peers", desired, "err", err)
 			} else {
 				l.mu.Lock()
-				l.peers = sorted
+				l.peers = desired
 				l.mu.Unlock()
-				slog.Info("updated cladefsd peer mesh", "peers", sorted)
+				slog.Info("updated cladefsd scoped peer mesh", "site", peerSite, "peers", desired)
 			}
 		}
 	}

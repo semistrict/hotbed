@@ -22,7 +22,7 @@ const hostCladefsdMetricsURL = "http://127.0.0.1:9184/metrics"
 // sampleCladefsObjectStore reads store's counters and gauges, and the
 // Prometheus metrics at metricsURL unless it is empty: nil, nil without a
 // store, and GetCounters' error when cladefsd does not answer it.
-func sampleCladefsObjectStore(ctx context.Context, store *cladefs.Store, metricsURL, peerAddr string, peers []string) (*pb.ObjectStoreStats, error) {
+func sampleCladefsObjectStore(ctx context.Context, store *cladefs.Store, metricsURL, peerAddr, peerSite string, peers []string) (*pb.ObjectStoreStats, error) {
 	if store == nil {
 		return nil, nil
 	}
@@ -35,6 +35,7 @@ func sampleCladefsObjectStore(ctx context.Context, store *cladefs.Store, metrics
 	}
 	out := objectStoreStatsFromCounters(resp)
 	out.PeerAddress = peerAddr
+	out.PeerSite = peerSite
 	out.Peers = peers
 	sctx, scancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer scancel()

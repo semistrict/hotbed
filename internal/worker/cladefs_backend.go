@@ -48,10 +48,11 @@ type cladefsBackend interface {
 	// backend cannot take workspaces.
 	RuntimesForHeartbeat() []string
 	HeartbeatMeta() (peerAddr string, incarnation uint64, held []*pb.SharedBase, retired []*pb.CladefsCell)
+	PeerSite() string
 	// SampleObjectStore samples its cladefsd's counters; nil, nil before it
 	// has a cladefsd to ask, and the error when cladefsd did not answer.
 	SampleObjectStore(ctx context.Context) (*pb.ObjectStoreStats, error)
-	ApplyHeartbeat(ctx context.Context, peers []string, decommission []uint64, retire []*pb.CladefsCell)
+	ApplyHeartbeat(ctx context.Context, scopedPeers []*pb.CladefsPeerEndpoint, legacyPeers []string, decommission []uint64, retire []*pb.CladefsCell)
 	heldBases() *heldBases
 	labels() cladefsLabels
 	baseKeyFor(spec baseimage.Spec) string
@@ -210,6 +211,7 @@ type cladefsPeer interface {
 type cladefsSettings struct {
 	tenant   uint64
 	peerAddr string
+	peerSite string
 }
 
 // baseBuildTarget is the project base a build makes.
@@ -378,21 +380,28 @@ func (c *cladefsCore) HeartbeatMeta() (peerAddr string, incarnation uint64, held
 	return c.peer.settings().peerAddr, c.link.Incarnation(), held, retired
 }
 
+// PeerSite returns the cladefsd DC/site label ([peers].site) configured for this backend.
+func (c *cladefsCore) PeerSite() string {
+	return c.peer.settings().peerSite
+}
+
 // SampleObjectStore fetches cumulative cladefsd R2 object-store counters and
 // the peer mesh this worker last applied.
 func (c *cladefsCore) SampleObjectStore(ctx context.Context) (*pb.ObjectStoreStats, error) {
-	return sampleCladefsObjectStore(ctx, c.currentStore(), c.metricsURL, c.peer.settings().peerAddr, c.link.Peers())
+	s := c.peer.settings()
+	return sampleCladefsObjectStore(ctx, c.currentStore(), c.metricsURL, s.peerAddr, s.peerSite, c.link.Peers())
 }
 
-// ApplyHeartbeat reconciles cladefs peer mesh (SetPeers), retired-host
+// ApplyHeartbeat reconciles cladefs peer mesh (SetScopedPeers), retired-host
 // decommissioning (DecommissionHost) and the project base cells to retire
 // from HeartbeatResponse.
-func (c *cladefsCore) ApplyHeartbeat(ctx context.Context, peers []string, decommission []uint64, retire []*pb.CladefsCell) {
+func (c *cladefsCore) ApplyHeartbeat(ctx context.Context, scopedPeers []*pb.CladefsPeerEndpoint, legacyPeers []string, decommission []uint64, retire []*pb.CladefsCell) {
 	st := c.currentStore()
 	if st == nil {
 		return
 	}
-	c.link.sync(ctx, st, c.peer.settings().peerAddr, peers, decommission)
+	s := c.peer.settings()
+	c.link.sync(ctx, st, s.peerAddr, s.peerSite, scopedPeers, legacyPeers, decommission)
 	now := time.Now()
 	c.held.retire(ctx, st, retire, now)
 	c.retirer.sweep(ctx, st, now)

@@ -648,6 +648,7 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 				firecracker,
 				sshKeys: secret("ssh-authorized-keys"),
 				peerMesh,
+				peerSite: `${p.name}-${region}`,
 			});
 			// Recorded before it is ordered: an order whose answer is lost is
 			// found by its label, and a server no node owns is swept.
@@ -945,9 +946,10 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 							cladefsControlSock: CLADEFSD_CONTROL_SOCK,
 							cladefsVmSock: CLADEFSD_VM_SOCK,
 							cellRoot: req.cellRoot,
-							// Its worker reports it in heartbeats, which puts it
-							// among every node's cladefs peers (Heartbeat's cladefsPeers).
+							// Its worker reports addr + site in heartbeats, which scopes
+							// intra-DC peers (Heartbeat's cladefsScopedPeers).
 							cladefsPeerAddr: req.cladefsPeerAddr || undefined,
+							cladefsPeerSite: req.cladefsPeerSite || undefined,
 						}),
 						reapi: req.reapiDir
 							? create(WorkerREAPIConfigSchema, { dir: req.reapiDir })

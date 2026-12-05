@@ -24,6 +24,17 @@ const VALID_CACHE_TYPES = new Set(["", "Unsafe", "Writeback"]);
 const VALID_ARCHES = new Set(["amd64", "arm64"]);
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const SLICE_RE = /^[a-zA-Z0-9._-]+\.slice$/;
+const PEER_SITE_RE = /^[A-Za-z0-9._-]{1,64}$/;
+
+function validatePeerSite(field: string, site: string | undefined): void {
+	if (site === undefined || site === "") return;
+	if (!PEER_SITE_RE.test(site)) {
+		throw hotbedError(
+			ErrorCode.InvalidArgs,
+			`invalid ${field} "${site}" (must be 1..64 ASCII [A-Za-z0-9._-])`,
+		);
+	}
+}
 
 function validateArtifact(kind: string, arch: string, art: ManagedArtifact): void {
 	if (!VALID_ARCHES.has(arch)) {
@@ -99,12 +110,16 @@ export function validateWorkerConfig(cfg: WorkerConfig, scope = ""): void {
 				`invalid vm.cache_type "${vm.cacheType}" (want Unsafe or Writeback)`,
 			);
 		}
+		validatePeerSite("vm.cladefs_peer_site", vm.cladefsPeerSite);
 		for (const [arch, art] of Object.entries(vm.kernels)) {
 			validateArtifact("vm.kernels", arch, art);
 		}
 		for (const [arch, art] of Object.entries(vm.guestd)) {
 			validateArtifact("vm.guestd", arch, art);
 		}
+	}
+	if (cfg.cladefsFuse) {
+		validatePeerSite("cladefs_fuse.cladefs_peer_site", cfg.cladefsFuse.cladefsPeerSite);
 	}
 	if (cfg.system) {
 		const sys = cfg.system;
@@ -260,6 +275,7 @@ export function mergeWorkerVMConfig(
 	if (patch.cladefsControlSock !== undefined) out.cladefsControlSock = patch.cladefsControlSock;
 	if (patch.cladefsVmSock !== undefined) out.cladefsVmSock = patch.cladefsVmSock;
 	if (patch.cladefsPeerAddr !== undefined) out.cladefsPeerAddr = patch.cladefsPeerAddr;
+	if (patch.cladefsPeerSite !== undefined) out.cladefsPeerSite = patch.cladefsPeerSite;
 	if (patch.cellRoot !== undefined) out.cellRoot = patch.cellRoot;
 	if (patch.tenantId !== undefined) out.tenantId = patch.tenantId;
 	if (patch.firecrackerBin !== undefined) out.firecrackerBin = patch.firecrackerBin;
@@ -295,6 +311,7 @@ export function mergeWorkerCladefsFUSEConfig(
 	if (patch.defaultRuntime !== undefined) out.defaultRuntime = patch.defaultRuntime;
 	if (patch.cladefsControlSock !== undefined) out.cladefsControlSock = patch.cladefsControlSock;
 	if (patch.cladefsPeerAddr !== undefined) out.cladefsPeerAddr = patch.cladefsPeerAddr;
+	if (patch.cladefsPeerSite !== undefined) out.cladefsPeerSite = patch.cladefsPeerSite;
 	if (patch.cellRoot !== undefined) out.cellRoot = patch.cellRoot;
 	if (patch.mountRoot !== undefined) out.mountRoot = patch.mountRoot;
 	if (patch.mountStoresRoot !== undefined) out.mountStoresRoot = patch.mountStoresRoot;

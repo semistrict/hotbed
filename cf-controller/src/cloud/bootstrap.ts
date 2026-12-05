@@ -39,9 +39,13 @@ export interface BootstrapSpec {
 	/**
 	 * Whether the cluster has cladefs peer credentials, which
 	 * TakeCloudBootSecrets then gives (CladefsSecrets.peer_tls): the node
-	 * joins the peer mesh, and its first boot fails without them.
+	 * joins the intra-DC peer mesh for peerSite, and its first boot fails
+	 * without them. When false, the node runs standalone zero-ingress with
+	 * `[peers].site = peerSite` and no `:9185` listener.
 	 */
 	peerMesh: boolean;
+	/** DC/site label for cladefs.toml `[peers].site` (e.g. "vultr-cdg"). */
+	peerSite?: string;
 }
 
 /** The port a cladefs daemon serves its peers on, as the fleet's hand-set hosts do. */
@@ -85,6 +89,7 @@ ${artifactVars("FIRECRACKER", s.firecracker)}
 CMD_USER=${CLOUD_COMMAND_USER}
 SSH_KEYS=$(d '${b64(s.sshKeys.trim())}')
 PEER_MESH=${s.peerMesh ? 1 : 0}
+PEER_SITE=$(d '${b64((s.peerSite ?? "").trim())}')
 PEER_PORT=${CLADEFS_PEER_PORT}
 PEER_TLS_DIR=${CLADEFS_PEER_TLS_DIR}
 STEP=starting
@@ -95,10 +100,10 @@ call() {
   curl -fsS -m 30 --retry 5 --retry-all-errors -X POST "$CTRL/hotbed.v1.CloudService/$1" \\
     -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' --data-binary "$2"
 }
-# report STEP [ERROR [CELL_ROOT PEER_ADDR REAPI_DIR]]: tells the controller
+# report STEP [ERROR [CELL_ROOT PEER_ADDR REAPI_DIR PEER_SITE]]: tells the controller
 # how far it got (and, with CELL_ROOT, the worker's config).
 report() {
-  call ReportCloudBoot "{\\"hostname\\":$(json "$HOST"),\\"step\\":$(json "$1"),\\"error\\":$(json "\${2:-}"),\\"cellRoot\\":$(json "\${3:-}"),\\"cladefsPeerAddr\\":$(json "\${4:-}"),\\"reapiDir\\":$(json "\${5:-}")}" >/dev/null
+  call ReportCloudBoot "{\\"hostname\\":$(json "$HOST"),\\"step\\":$(json "$1"),\\"error\\":$(json "\${2:-}"),\\"cellRoot\\":$(json "\${3:-}"),\\"cladefsPeerAddr\\":$(json "\${4:-}"),\\"reapiDir\\":$(json "\${5:-}"),\\"cladefsPeerSite\\":$(json "\${6:-}")}" >/dev/null
 }
 step() { STEP=$1; echo "== $(date -Is) $1"; report "$1" || true; }
 trap 'rc=$?; report "$STEP" "exit $rc: $(tail -n 12 /var/log/hotbed-bootstrap.log | tr -d "\\r")" || true' ERR
@@ -266,7 +271,7 @@ install -m 0640 -o root -g cladefsd /dev/null /etc/cladefs/cladefs.toml
 # The secrets go from the controller's answer to their files, never to the log.
 # Also emit /etc/cladefs/cladefs.toml with [bucket].url from cladefsd.env,
 # every mounted NVMe root as a [[disks]] entry, and [peers] in the peer mesh.
-call TakeCloudBootSecrets "{\\"hostname\\":$(json "$HOST")}" | PEER_ADDR=$PEER_ADDR PEER_TLS_DIR=$PEER_TLS_DIR python3 -Ic '
+call TakeCloudBootSecrets "{\\"hostname\\":$(json "$HOST")}" | PEER_ADDR=$PEER_ADDR PEER_SITE=$PEER_SITE PEER_TLS_DIR=$PEER_TLS_DIR python3 -Ic '
 import grp, json, os, pwd, sys
 s = json.load(sys.stdin)
 env, key = s.get("cladefsdEnv", ""), s.get("masterKey", "")
@@ -276,7 +281,7 @@ with open("/etc/cladefs/cladefsd.env", "w") as f:
     f.write(env if env.endswith("\\n") else env + "\\n")
 with open("/etc/cladefs/master-key", "w") as f:
     f.write(key)
-peer_addr, tls_dir = os.environ["PEER_ADDR"], os.environ["PEER_TLS_DIR"]
+peer_addr, peer_site, tls_dir = os.environ["PEER_ADDR"], os.environ["PEER_SITE"], os.environ["PEER_TLS_DIR"]
 if peer_addr:
     tls = s.get("peerTls") or {}
     files = {"ca.crt": tls.get("caCrt", ""), "peer.crt": tls.get("peerCrt", ""), "peer.key": tls.get("peerKey", "")}
@@ -330,13 +335,16 @@ for i, r in enumerate(roots):
         f"path = {json.dumps(r)}",
         "",
     ])
-if peer_addr:
-    lines.extend([
-        "[peers]",
-        f"address = {json.dumps(peer_addr)}",
-        f"tls_dir = {json.dumps(tls_dir)}",
-        "",
-    ])
+if peer_addr or peer_site:
+    lines.append("[peers]")
+    if peer_site:
+        lines.append(f"site = {json.dumps(peer_site)}")
+    if peer_addr:
+        lines.extend([
+            f"address = {json.dumps(peer_addr)}",
+            f"tls_dir = {json.dumps(tls_dir)}",
+        ])
+    lines.append("")
 # Enable cladefsd Packed CAS (cladefs.cas.v1, board 15894) when the installed
 # machined binary includes it; older cladefsd builds reject unknown [cas].
 try:
@@ -453,7 +461,7 @@ step "joining"
 # The controller sets this node's VM config to these cells before the worker
 # first asks for it: this report has to land.
 STEP="sending its VM config"
-report "configuring the worker" "" "$(under cells/hotbed)" "$PEER_ADDR" "$REAPI_DIR"
+report "configuring the worker" "" "$(under cells/hotbed)" "$PEER_ADDR" "$REAPI_DIR" "$PEER_SITE"
 STEP=joining
 # Its state under /var/lib, as the fleet's hosts keep it: Firecracker runs as
 # cladefsd and opens its VMs' files there, which root's home (0700) would

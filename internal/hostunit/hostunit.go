@@ -240,6 +240,7 @@ type CladefsTOMLOptions struct {
 	BucketURL        string
 	DataRoots        []string // default [/var/lib/cladefsd]
 	EphemeralJournal string   // default <DataRoots[0]>/ephemeral
+	PeerSite         string
 	PeerAddress      string
 	PeerTLS          string
 	Metrics          string // default 127.0.0.1:9184
@@ -278,8 +279,11 @@ func RenderCladefsTOML(opts CladefsTOMLOptions) (string, error) {
 		fmt.Fprintf(&b, "id = \"disk-%d\"\n", i)
 		fmt.Fprintf(&b, "path = %s\n\n", strconv.Quote(r))
 	}
-	if opts.PeerAddress != "" || opts.PeerTLS != "" {
+	if opts.PeerSite != "" || opts.PeerAddress != "" || opts.PeerTLS != "" {
 		b.WriteString("[peers]\n")
+		if opts.PeerSite != "" {
+			fmt.Fprintf(&b, "site = %s\n", strconv.Quote(opts.PeerSite))
+		}
 		if opts.PeerAddress != "" {
 			fmt.Fprintf(&b, "address = %s\n", strconv.Quote(opts.PeerAddress))
 		}

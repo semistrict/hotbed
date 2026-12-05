@@ -314,7 +314,7 @@ func (b *VMBackend) configSnapshot() statedir.VMConfig {
 
 func (b *VMBackend) settings() cladefsSettings {
 	cfg := b.configSnapshot()
-	return cladefsSettings{tenant: cfg.TenantID, peerAddr: cfg.CladefsPeerAddr}
+	return cladefsSettings{tenant: cfg.TenantID, peerAddr: cfg.CladefsPeerAddr, peerSite: cfg.CladefsPeerSite}
 }
 
 // SetHostDefaults records the host's usable vCPU count and memory (MiB) to use

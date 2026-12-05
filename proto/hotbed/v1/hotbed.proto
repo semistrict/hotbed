@@ -923,10 +923,12 @@ message ObjectStoreStats {
   uint64 peer_served_parts_missing = 49;
   // Where the parts this host read, or served to peers, were found.
   PartFetches part_fetches = 56;
-  // This host's peer address (HOST:PORT), empty if it serves no peers, and
-  // the peer list it last applied (SetPeers), sorted, itself included.
+  // This host's peer address (HOST:PORT), empty if it serves no peers, its
+  // DC/site label ([peers].site), and the peer list it last applied
+  // (SetScopedPeers), sorted, itself included.
   string peer_address = 50;
   repeated string peers = 51;
+  string peer_site = 57;
   // Health of each disk (shard) of the SSD part cache.
   repeated PartCacheShard part_cache_shards = 52;
   // Bytes of cell commits pending upload to R2 across open cells.
@@ -1076,6 +1078,10 @@ message WorkerVMConfig {
   // it stops as the command ends.
   reserved 25;
   reserved "idle_suspend_seconds";
+  // DC/site label matching cladefs.toml [peers].site (1..=64 ASCII
+  // [A-Za-z0-9._-]+). Scopes intra-DC peer mesh membership and lets standalone
+  // zero-ingress nodes omit cladefs_peer_addr while ignoring bucket-global peers.
+  optional string cladefs_peer_site = 26;
 }
 
 // Controller-managed cladefs host-FUSE runtime settings.
@@ -1089,6 +1095,7 @@ message WorkerCladefsFUSEConfig {
   optional string mount_stores_root = 7;
   optional uint64 tenant_id = 8;
   optional uint64 disk_bytes = 9;
+  optional string cladefs_peer_site = 10;
 }
 
 // Controller-managed host system runtime components (cladefsd, firecracker)
@@ -3639,6 +3646,8 @@ message HeartbeatRequest {
   NodeActivity activity = 25;
   // Distributed build (REAPI v2 + R2 CAS/AC) worker status and cumulative counters.
   REAPIWorkerStatus reapi = 26;
+  // This worker's cladefsd peer site label ([peers].site, e.g. "home-lan", "vultr-cdg").
+  string cladefs_peer_site = 27;
 }
 
 // Work in flight on a node, by kind: anything above zero is work running
@@ -3661,6 +3670,12 @@ message NodeActivity {
   int32 reapi_actions = 7;
 }
 
+// A topology-aware cladefsd peer endpoint (address + DC/site) for cladefsd.SetScopedPeers.
+message CladefsPeerEndpoint {
+  string address = 1;
+  string site = 2;
+}
+
 message HeartbeatResponse {
   reserved 1;
   reserved "repos";
@@ -3674,7 +3689,8 @@ message HeartbeatResponse {
   Build build = 3;
   reserved 5, 6;
   reserved "host_usage";
-  // Online cladefs peer addresses (HOST:PORT) for cladefsd.SetPeers.
+  // Online same-site cladefs peer addresses (HOST:PORT) for older workers still
+  // calling legacy cladefsd.SetPeers.
   repeated string cladefs_peers = 7;
   // Retired cladefs host incarnations for cladefsd.DecommissionHost.
   repeated uint64 decommission_incarnations = 8;
@@ -3694,6 +3710,10 @@ message HeartbeatResponse {
   // secrets), used by workers to configure the in-VM Cloudflare API proxy
   // (CLOUDFLARE_API_BASE_URL, CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID).
   CloudflareAuthStatus cloudflare_auth = 12;
+  // Online same-site cladefs peer endpoints ({address, site}) for
+  // cladefsd.SetScopedPeers. Empty for standalone zero-ingress nodes (no
+  // cladefs_peer_addr).
+  repeated CladefsPeerEndpoint cladefs_scoped_peers = 13;
 }
 
 // Non-secret summary of whether the organization has a centralized Cloudflare
@@ -8893,6 +8913,9 @@ message ReportCloudBootRequest {
   // REAPI cache and action scratch. It becomes the node's REAPI config's
   // dir; empty keeps the default under the worker's state.
   string reapi_dir = 6;
+  // With cell_root: the node's DC/site label ([peers].site, e.g. "vultr-cdg").
+  // Becomes the node's VM config's cladefs_peer_site.
+  string cladefs_peer_site = 7;
 }
 
 message ReportCloudBootResponse {}

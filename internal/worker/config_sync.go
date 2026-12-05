@@ -118,6 +118,9 @@ func MergeWorkerConfig(local statedir.WorkerConfig, remote *pb.WorkerConfig) sta
 		if rvm.CladefsPeerAddr != nil {
 			out.VM.CladefsPeerAddr = rvm.GetCladefsPeerAddr()
 		}
+		if rvm.CladefsPeerSite != nil {
+			out.VM.CladefsPeerSite = rvm.GetCladefsPeerSite()
+		}
 		if rvm.CellRoot != nil {
 			out.VM.CellRoot = rvm.GetCellRoot()
 		}
@@ -185,6 +188,9 @@ func MergeWorkerConfig(local statedir.WorkerConfig, remote *pb.WorkerConfig) sta
 		}
 		if rfuse.CladefsPeerAddr != nil {
 			out.CladefsFUSE.CladefsPeerAddr = rfuse.GetCladefsPeerAddr()
+		}
+		if rfuse.CladefsPeerSite != nil {
+			out.CladefsFUSE.CladefsPeerSite = rfuse.GetCladefsPeerSite()
 		}
 		if rfuse.CellRoot != nil {
 			out.CladefsFUSE.CellRoot = rfuse.GetCellRoot()
@@ -564,6 +570,7 @@ func workerConfigEqual(a, b statedir.WorkerConfig) bool {
 			av.CladefsControlSock != bv.CladefsControlSock ||
 			av.CladefsVMSock != bv.CladefsVMSock ||
 			av.CladefsPeerAddr != bv.CladefsPeerAddr ||
+			av.CladefsPeerSite != bv.CladefsPeerSite ||
 			av.CellRoot != bv.CellRoot ||
 			av.TenantID != bv.TenantID ||
 			av.FirecrackerBin != bv.FirecrackerBin ||
