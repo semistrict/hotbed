@@ -9,6 +9,8 @@ import type { ControllerDO, ControllerEnv } from "../src/controller-do.ts";
 import {
 	AbortWorkspaceMigrationRequestSchema,
 	AbortWorkspaceMigrationResponseSchema,
+	AdmissionSchema,
+	AdmissionSignalSchema,
 	CheckpointSchema,
 	CloudNodeState,
 	CloudService,
@@ -278,6 +280,50 @@ describe("migration placement rules", () => {
 				live: true,
 			}).node.hostname,
 		).toBe("good-box");
+	});
+
+	it("allows migration when speculative diskRoomBytes is negative while real disk is healthy, and refuses when disk-free holds", () => {
+		const src = makeView("n1", "src");
+		const busyDiskRoom = makeView("n2", "busy-room");
+		busyDiskRoom.hb!.diskRoomBytes = -2_650_667_827n;
+		const fullDisk = makeView("n3", "full-disk");
+		fullDisk.hb!.admission = create(AdmissionSchema, {
+			holding: true,
+			signals: [create(AdmissionSignalSchema, { name: "disk-free", holding: true, detail: "low" })],
+		});
+		const roomy = makeView("n4", "roomy");
+		roomy.hb!.diskRoomBytes = 100_000_000_000n;
+
+		// Negative speculative diskRoomBytes alone must NOT block migration (e.g. pinned --to).
+		expect(
+			migrationTargetUnfit(busyDiskRoom, {
+				sourceNodeId: "n1",
+				runtime: "vm",
+				arch: "amd64",
+				live: true,
+				diskBytes: 6_546_944n,
+			}),
+		).toBe("");
+		// Real disk-free admission hold DOES refuse migration.
+		expect(
+			migrationTargetUnfit(fullDisk, {
+				sourceNodeId: "n1",
+				runtime: "vm",
+				arch: "amd64",
+				live: true,
+				diskBytes: 6_546_944n,
+			}),
+		).toContain("holding on disk-free");
+		// Automatic selection still prefers the node with positive diskRoomBytes.
+		expect(
+			chooseMigrationTarget([src, busyDiskRoom, fullDisk, roomy], {
+				sourceNodeId: "n1",
+				runtime: "vm",
+				arch: "amd64",
+				live: true,
+				diskBytes: 6_546_944n,
+			}).node.hostname,
+		).toBe("roomy");
 	});
 });
 

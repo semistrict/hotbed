@@ -824,8 +824,15 @@ export function migrationTargetUnfit(nv: NodeView, opts: MigrationTargetOptions)
 		return `${host} has ${ram} bytes of RAM, less than the ${resident} bytes resident in the VM`;
 	}
 	const diskNeed = opts.diskBytes ?? 0n;
-	if (diskNeed > 0n && nv.hb.diskRoomBytes !== undefined && nv.hb.diskRoomBytes < diskNeed) {
-		return `${host} has ${nv.hb.diskRoomBytes} bytes of disk room, less than the ${diskNeed} bytes needed`;
+	const hardHold = nv.hb.admission?.signals.find(
+		(s) => s.holding && (s.name === "cladefsd" || s.name === "disk-free" || s.name === "cladefs-disk"),
+	);
+	if (hardHold) {
+		return `${host} is holding on ${hardHold.name}${hardHold.detail ? `: ${hardHold.detail}` : ""}`;
+	}
+	const diskFree = nv.hb.disk?.freeBytes ?? 0n;
+	if (diskNeed > 0n && diskFree > 0n && diskFree < diskNeed) {
+		return `${host} has ${diskFree} bytes of free disk, less than the ${diskNeed} bytes needed`;
 	}
 	return "";
 }
@@ -842,6 +849,10 @@ function migrationTargetScore(nv: NodeView, opts: MigrationTargetOptions): numbe
 	const reserved = nv.hb?.reservedMemoryBytes ?? 0n;
 	const free = ram - (used > reserved ? used : reserved);
 	if ((opts.residentBytes ?? 0n) > 0n && free < (opts.residentBytes ?? 0n)) {
+		score += FULL_COST;
+	}
+	const diskNeed = opts.diskBytes ?? 0n;
+	if (diskNeed > 0n && nv.hb?.diskRoomBytes !== undefined && nv.hb.diskRoomBytes < diskNeed) {
 		score += FULL_COST;
 	}
 	return score;
