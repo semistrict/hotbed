@@ -83,6 +83,48 @@ if [[ -n "$(git status --porcelain)" ]]; then
   exit 1
 fi
 
+OUT_DIR=""
+LOCK_DIR="${TMPDIR:-/tmp}/hotbed-release-local.lock"
+LOCK_HELD=0
+cleanup() {
+  if [[ -n "$OUT_DIR" && -d "$OUT_DIR" ]]; then
+    rm -rf "$OUT_DIR"
+  fi
+  if [[ "$LOCK_HELD" -eq 1 ]]; then
+    rm -rf "$LOCK_DIR"
+  fi
+}
+trap cleanup EXIT
+
+acquire_local_lock() {
+  local waited=0
+  while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+    local holder=""
+    if [[ -f "$LOCK_DIR/pid" ]]; then
+      holder="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+    fi
+    if [[ "$holder" =~ ^[0-9]+$ ]] && ! kill -0 "$holder" 2>/dev/null; then
+      rm -rf "$LOCK_DIR"
+      continue
+    fi
+    if (( waited >= 180 )); then
+      echo "release-local.sh: timed out waiting for local release lock $LOCK_DIR (held by pid ${holder:-unknown})" >&2
+      exit 1
+    fi
+    if (( waited == 0 )); then
+      echo "==> Waiting for another local release (pid ${holder:-unknown}) to finish..."
+    fi
+    sleep 2
+    waited=$((waited + 2))
+  done
+  printf '%s\n' "$$" > "$LOCK_DIR/pid"
+  LOCK_HELD=1
+}
+
+if [[ "$DRY_RUN" -eq 0 ]]; then
+  acquire_local_lock
+fi
+
 SHA="$(git rev-parse HEAD)"
 SHORT_SHA="${SHA:0:12}"
 
@@ -117,9 +159,10 @@ fi
 # 2. Pick a strictly monotonic build number above live controller, R2 builds/, and local build-* tags.
 MAX_BUILD="$LIVE_BUILD"
 
-# Check existing R2 builds/<N>/ prefixes (best-effort; cf r2 objects list returns an array or object).
+# Check existing R2 builds/<N>/ prefixes (pass --per-page 1000 so pagination does
+# not hide recent builds past the default 20-object page size).
 R2_MAX="$(
-  cf r2 objects list --bucket-name "$BUCKET" --prefix "builds/" 2>/dev/null \
+  cf r2 objects list --quiet --bucket-name "$BUCKET" --prefix "builds/" --per-page 1000 2>/dev/null \
     | jq -r '(if type == "array" then . else (.objects // .result // []) end)[]? | .key // empty' \
     | sed -n 's|^builds/\([0-9][0-9]*\)/.*|\1|p' \
     | sort -n | tail -n 1 || true
@@ -137,13 +180,30 @@ if [[ "$TAG_MAX" =~ ^[0-9]+$ ]] && (( TAG_MAX > MAX_BUILD )); then
   MAX_BUILD="$TAG_MAX"
 fi
 
+r2_build_exists() {
+  local n="$1"
+  local count
+  count="$(
+    cf r2 objects list --quiet --bucket-name "$BUCKET" --prefix "builds/${n}/" --per-page 1 2>/dev/null \
+      | jq -r 'if type == "array" then length else ((.objects // .result // []) | length) end' 2>/dev/null || echo 0
+  )"
+  [[ "$count" =~ ^[0-9]+$ ]] && (( count > 0 ))
+}
+
 if [[ -n "$BUILD_NUM" ]]; then
   if ! [[ "$BUILD_NUM" =~ ^[0-9]+$ ]] || (( BUILD_NUM <= MAX_BUILD )); then
     echo "release-local.sh: --build $BUILD_NUM must be a positive integer > $MAX_BUILD" >&2
     exit 1
   fi
+  if r2_build_exists "$BUILD_NUM"; then
+    echo "release-local.sh: r2://${BUCKET}/builds/${BUILD_NUM}/ already exists; refusing to overwrite existing build assets" >&2
+    exit 1
+  fi
 else
   BUILD_NUM=$((MAX_BUILD + 1))
+  while r2_build_exists "$BUILD_NUM"; do
+    BUILD_NUM=$((BUILD_NUM + 1))
+  done
 fi
 
 echo "==> Releasing hotbed build-${BUILD_NUM} (${SHORT_SHA}) via R2 (${BUCKET}) + Worker (${WORKER})"
@@ -155,7 +215,15 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
 fi
 
 OUT_DIR="$(mktemp -d)"
-trap 'rm -rf "$OUT_DIR"' EXIT
+
+# Claim builds/${BUILD_NUM}/ immediately so concurrent releasers or CI runs
+# see the slot is taken and never overwrite our binaries or SHA256SUMS.
+CLAIM_VALUE="${SHA}:$(date -u +%s)-$$-${RANDOM}"
+printf '%s\n' "$CLAIM_VALUE" > "$OUT_DIR/.claim"
+cf r2 objects put "builds/${BUILD_NUM}/.claim" \
+  --bucket-name "$BUCKET" \
+  --content-type "text/plain" \
+  --file "$OUT_DIR/.claim" >/dev/null
 
 # 3. Cross-compile all 5 binaries in parallel.
 echo "==> Building hotbed + hotbed-guestd binaries for build ${BUILD_NUM}..."
@@ -224,12 +292,25 @@ for pid in "${upload_pids[@]}"; do
 done
 echo "==> Uploaded all 6 files to r2://${BUCKET}/builds/${BUILD_NUM}/"
 
+# Verify our claim and SHA256SUMS in R2 were not overwritten concurrently
+# before deploying cf-controller announcing this build's checksums.
+GOT_CLAIM="$(cf r2 objects get --quiet --bucket-name "$BUCKET" --text "builds/${BUILD_NUM}/.claim" 2>/dev/null | tr -d '\r\n' || true)"
+if [[ "$GOT_CLAIM" != "$CLAIM_VALUE" ]]; then
+  echo "release-local.sh: aborting deploy — r2://${BUCKET}/builds/${BUILD_NUM}/.claim changed concurrently (got '${GOT_CLAIM}', expected '${CLAIM_VALUE}')" >&2
+  exit 1
+fi
+SUMS_CONTENT="$(cat "$OUT_DIR/SHA256SUMS")"
+GOT_SUMS="$(cf r2 objects get --quiet --bucket-name "$BUCKET" --text "builds/${BUILD_NUM}/SHA256SUMS" 2>/dev/null || true)"
+if [[ "$GOT_SUMS" != "$SUMS_CONTENT" ]]; then
+  echo "release-local.sh: aborting deploy — r2://${BUCKET}/builds/${BUILD_NUM}/SHA256SUMS does not match local build" >&2
+  exit 1
+fi
+
 # 6. Deploy cf-controller with stamped build metadata and deferred DO rollout.
 echo "==> Deploying ${WORKER} announcing build-${BUILD_NUM} (${SHORT_SHA})..."
 if [[ ! -d cf-controller/node_modules ]]; then
   pnpm -C cf-controller install --frozen-lockfile
 fi
-SUMS_CONTENT="$(cat "$OUT_DIR/SHA256SUMS")"
 (
   cd cf-controller
   HOTBED_BUILD_NUMBER="${BUILD_NUM}" \

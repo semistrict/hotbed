@@ -337,6 +337,13 @@ jobs:
             echo "skip=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          R2_EXISTING=$(cf r2 objects list --quiet --bucket-name hotbed-builds --prefix "builds/${{ github.run_number }}/" --per-page 1 2>/dev/null \
+            | jq -r 'if type == "array" then length else ((.objects // .result // []) | length) end' 2>/dev/null || echo 0)
+          if [ "${R2_EXISTING:-0}" -gt 0 ]; then
+            echo "Skipping deploy: r2://hotbed-builds/builds/${{ github.run_number }}/ already exists (claimed by a local release); refusing to overwrite live build assets"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           git fetch origin main --quiet
           if git merge-base --is-ancestor "${{ github.sha }}" "$LIVE_SHA" 2>/dev/null; then
             echo "Skipping deploy: newer commit ${LIVE_SHA} is already live (this run is ${{ github.sha }})"
