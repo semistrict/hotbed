@@ -288,6 +288,7 @@ func (e *Engine) UpgradeSystem(ctx context.Context, req *pb.WorkerUpgradeSystemR
 		slog.Warn("inspect cladefs.toml peer site", "path", cladefsTOML, "err", err)
 	}
 	needRestart := (cladefsdChanged || cladefsdStale || peerSiteChanged || req.GetForce()) && (backend != nil || (e.cfg.SystemUpgradeOps != nil && e.cfg.SystemUpgradeOps.RestartService != nil))
+	needDrain := needRestart || cladefsdChanged || cladefsdStale || peerSiteChanged || req.GetForce()
 	needAnyChange := cladefsdChanged || fcChanged || kernelChanged || peerSiteChanged || needRestart
 
 	if !needAnyChange {
@@ -296,14 +297,16 @@ func (e *Engine) UpgradeSystem(ctx context.Context, req *pb.WorkerUpgradeSystemR
 	}
 
 	if req.GetDryRun() {
-		cmds, shells, wsIDs := e.snapshotActiveUpgradeTargets()
+		if needDrain {
+			cmds, shells, wsIDs := e.snapshotActiveUpgradeTargets()
+			res.StoppedCommands = int32(len(cmds))
+			res.ClosedShells = int32(len(shells))
+			res.ReleasedWorkspaces = int32(len(wsIDs))
+		}
 		res.Status = "dry-run"
 		res.CladefsdUpdated = cladefsdChanged
 		res.FirecrackerUpdated = fcChanged
 		res.KernelUpdated = kernelChanged
-		res.StoppedCommands = int32(len(cmds))
-		res.ClosedShells = int32(len(shells))
-		res.ReleasedWorkspaces = int32(len(wsIDs))
 		res.RestartedCladefsd = needRestart
 		return res, nil
 	}
@@ -311,13 +314,13 @@ func (e *Engine) UpgradeSystem(ctx context.Context, req *pb.WorkerUpgradeSystemR
 	slog.Info("starting explicit cladefs system upgrade",
 		"node", e.cfg.Host, "arch", arch,
 		"cladefsdChanged", cladefsdChanged, "firecrackerChanged", fcChanged,
-		"kernelChanged", kernelChanged, "force", req.GetForce(),
+		"kernelChanged", kernelChanged, "needDrain", needDrain, "force", req.GetForce(),
 	)
 	installFn := syncFileAtomically
 	if e.cfg.SystemUpgradeOps != nil && e.cfg.SystemUpgradeOps.InstallFile != nil {
 		installFn = e.cfg.SystemUpgradeOps.InstallFile
 	}
-	err = e.drainCladefsd(ctx, res, cladefsdService, needRestart, func() error {
+	applyFiles := func() error {
 		if cladefsdChanged {
 			if err := installFn(stagedCladefsd, cladefsdBin, res.CladefsdSha256, 0o755); err != nil {
 				return fmt.Errorf("install cladefsd to %s: %w", cladefsdBin, err)
@@ -341,7 +344,14 @@ func (e *Engine) UpgradeSystem(ctx context.Context, req *pb.WorkerUpgradeSystemR
 			}
 		}
 		return nil
-	})
+	}
+	if needDrain {
+		err = e.drainCladefsd(ctx, res, cladefsdService, needRestart, applyFiles)
+	} else {
+		// Firecracker binary rename and VM kernel path update only affect newly
+		// booted VMs and do not disturb running VMs or cladefsd, so apply live.
+		err = applyFiles()
+	}
 	if err != nil {
 		return nil, err
 	}

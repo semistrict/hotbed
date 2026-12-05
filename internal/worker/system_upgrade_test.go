@@ -501,3 +501,134 @@ func TestUpgradeSystemRestartsStaleRunningCladefsdWithoutForce(t *testing.T) {
 		t.Fatalf("second result = %+v (restarts=%d), want up-to-date with no extra restart", res, restarts.Load())
 	}
 }
+
+// Upgrading only Firecracker and/or the guest kernel (with cladefsd unchanged
+// and healthy) must apply atomically for future VMs without stopping running
+// commands, closing shells, releasing workspaces, or restarting cladefsd.
+func TestUpgradeSystemFirecrackerAndKernelOnlySkipsDrain(t *testing.T) {
+	dir := t.TempDir()
+	store := &fake.Store{Root: filepath.Join(dir, "volumes")}
+	binDir := filepath.Join(dir, "usr-local-bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cladefsdPayload := []byte("cladefsd-v1")
+	cladefsdBin := filepath.Join(binDir, "cladefsd")
+	fcBin := filepath.Join(binDir, "firecracker")
+	oldKernel := filepath.Join(dir, "old-vmlinux")
+	if err := os.WriteFile(cladefsdBin, cladefsdPayload, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fcBin, []byte("old-fc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(oldKernel, []byte("old-kernel"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	newFC := []byte("new-fc-v2")
+	newKernel := []byte("new-kernel-v2")
+	srv := newTestUpgradeServer(t, map[string][]byte{
+		"/cladefsd":    cladefsdPayload,
+		"/firecracker": newFC,
+		"/vmlinux":     newKernel,
+	})
+
+	vmb := newVMBackend(dir, statedir.VMConfig{
+		Enabled:        true,
+		Default:        true,
+		FirecrackerBin: fcBin,
+		KernelPath:     oldKernel,
+	})
+	var restarts atomic.Int32
+	eng, err := NewEngine(t.Context(), EngineConfig{
+		Dir: dir, NodeID: "n1", Host: "ubu1",
+		Store: store, BaseImage: fake.BaseImage(store), Units: &fake.Units{}, System: fake.NewSystem(),
+		VM:        vmb,
+		Artifacts: &ArtifactStore{WorkerDir: dir, DownloadClient: srv.Client()},
+		SystemUpgradeOps: &SystemUpgradeOps{
+			ServiceStartedAt: func(context.Context, string) (time.Time, error) {
+				return time.Now().Add(time.Hour), nil
+			},
+			RestartService: func(context.Context, string) error {
+				restarts.Add(1)
+				return nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { eng.Close() })
+
+	// Seed an active shell, running command, and VM workspace; none may be disrupted.
+	shellDone := make(chan struct{})
+	var shellCancelled atomic.Bool
+	eng.mu.Lock()
+	eng.shells["sh-live"] = &activeShell{
+		id:     "sh-live",
+		cancel: func() { shellCancelled.Store(true); close(shellDone) },
+		done:   shellDone,
+	}
+	eng.workspaces["ws-live"] = &workspace{rec: &pb.WorkspaceRecord{
+		Workspace: &pb.Workspace{Id: "ws-live", Project: "app", State: idle, Runtime: "vm"},
+		Volume:    "ws/ws-live",
+	}}
+	eng.commands["cmd-live"] = &command{
+		rec: &pb.CommandRecord{
+			Command: &pb.Command{Id: "cmd-live", WorkspaceId: "ws-live", State: running, Limits: &pb.CommandLimits{}},
+		},
+		out: newOutput(filepath.Join(dir, "cmd-live.log")),
+	}
+	eng.mu.Unlock()
+
+	req := &pb.WorkerUpgradeSystemRequest{
+		Cladefsd:       &pb.ManagedArtifact{Url: srv.URL + "/cladefsd", Sha256: sha256HexBytes(cladefsdPayload), Version: "v1"},
+		Firecracker:    &pb.ManagedArtifact{Url: srv.URL + "/firecracker", Sha256: sha256HexBytes(newFC), Version: "fc-v2"},
+		Kernel:         &pb.ManagedArtifact{Url: srv.URL + "/vmlinux", Sha256: sha256HexBytes(newKernel), Version: "k-v2"},
+		CladefsdBin:    cladefsdBin,
+		FirecrackerBin: fcBin,
+	}
+
+	dryReq := &pb.WorkerUpgradeSystemRequest{
+		Cladefsd:       req.Cladefsd,
+		Firecracker:    req.Firecracker,
+		Kernel:         req.Kernel,
+		CladefsdBin:    req.CladefsdBin,
+		FirecrackerBin: req.FirecrackerBin,
+		DryRun:         true,
+	}
+	dryRes, err := eng.UpgradeSystem(t.Context(), dryReq)
+	if err != nil {
+		t.Fatalf("dry-run: %v", err)
+	}
+	if dryRes.Status != "dry-run" || dryRes.CladefsdUpdated || !dryRes.FirecrackerUpdated || !dryRes.KernelUpdated ||
+		dryRes.RestartedCladefsd || dryRes.StoppedCommands != 0 || dryRes.ClosedShells != 0 || dryRes.ReleasedWorkspaces != 0 {
+		t.Fatalf("dry-run result = %+v, want zero disruption with fc+kernel updated", dryRes)
+	}
+
+	res, err := eng.UpgradeSystem(t.Context(), req)
+	if err != nil {
+		t.Fatalf("UpgradeSystem fc+kernel only: %v", err)
+	}
+	if res.Status != "upgraded" || res.CladefsdUpdated || !res.FirecrackerUpdated || !res.KernelUpdated ||
+		res.RestartedCladefsd || res.StoppedCommands != 0 || res.ClosedShells != 0 || res.ReleasedWorkspaces != 0 {
+		t.Fatalf("upgrade result = %+v, want upgraded fc+kernel with zero disruption", res)
+	}
+	if restarts.Load() != 0 || shellCancelled.Load() {
+		t.Fatalf("unexpected restart=%d or shellCancelled=%v", restarts.Load(), shellCancelled.Load())
+	}
+	eng.mu.Lock()
+	cmdState := eng.commands["cmd-live"].rec.Command.State
+	wsState := eng.workspaces["ws-live"].rec.Workspace.State
+	eng.mu.Unlock()
+	if cmdState != running || wsState != idle {
+		t.Fatalf("live work disrupted: cmd=%v ws=%v", cmdState, wsState)
+	}
+	if got, err := os.ReadFile(fcBin); err != nil || string(got) != string(newFC) {
+		t.Fatalf("installed firecracker = (%q, %v), want %q", got, err, newFC)
+	}
+	if got, err := os.ReadFile(vmb.CurrentKernelPath()); err != nil || string(got) != string(newKernel) {
+		t.Fatalf("active kernel = (%q, %v), want %q", got, err, newKernel)
+	}
+}
