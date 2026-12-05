@@ -3,7 +3,6 @@ import { describe, expect, it } from "vitest";
 import {
   ManagedArtifactSchema,
   OrgControllerConfigSchema,
-  WorkerCladefsFUSEConfigSchema,
   WorkerConfigSchema,
   WorkerFreshenConfigSchema,
   WorkerSystemConfigSchema,
@@ -64,11 +63,6 @@ describe("settings draft conversion & helpers", () => {
           }),
         },
       }),
-      cladefsFuse: create(WorkerCladefsFUSEConfigSchema, {
-        enabled: false,
-        tenantId: 42n,
-        mountRoot: "/mnt/fuse",
-      }),
       system: create(WorkerSystemConfigSchema, {
         cladefsdBin: "/usr/local/bin/cladefsd",
         cladefsdService: "cladefsd.service",
@@ -87,7 +81,6 @@ describe("settings draft conversion & helpers", () => {
     expect(draft.freshen.disableOptional).toBe("true");
     expect(draft.freshen.maxOptionalDurationSeconds).toBe("0");
     expect(draft.vm.disableDax).toBe("false");
-    expect(draft.cladefsFuse.enabled).toBe("false");
     expect(draft.controller.sessionIdleTimeoutSeconds).toBe("1800");
 
     const input = draftToWorkerConfigInput(draft, { isOrgDefaults: true });
@@ -100,8 +93,6 @@ describe("settings draft conversion & helpers", () => {
     expect(input.controller?.sessionIdleTimeoutSeconds).toBe(1800);
     expect(input.controller?.offlineGraceSeconds).toBe(43200);
     expect(input.vm?.tenantId).toBeUndefined();
-    expect(input.cladefsFuse?.tenantId).toBeUndefined();
-    expect(input.cladefsFuse?.enabled).toBe(false);
     expect(input.vm?.kernels?.amd64?.sha256).toBe(sha);
     expect(input.system?.cladefsd?.arm64?.version).toBe("0.9");
 
@@ -149,12 +140,11 @@ describe("settings draft conversion & helpers", () => {
     expect(draftRequiresRestart(base, reordered)).toBe(true);
   });
 
-  it("ignores VM and FUSE sub-fields unless both sides enable the section", () => {
+  it("ignores VM sub-fields unless both sides enable the section", () => {
     const disabled = workerConfigToDraft(undefined);
     const vmSocketChanged = structuredClone(disabled);
     vmSocketChanged.vm.cladefsControlSock = "/run/other.sock";
     vmSocketChanged.vm.bridgeName = "br9";
-    vmSocketChanged.cladefsFuse.mountRoot = "/mnt/other";
     expect(draftRequiresRestart(disabled, vmSocketChanged)).toBe(false);
 
     const vmOn = structuredClone(disabled);
@@ -162,15 +152,6 @@ describe("settings draft conversion & helpers", () => {
     const vmOnChanged = structuredClone(vmOn);
     vmOnChanged.vm.cellRoot = "/cells/other";
     expect(draftRequiresRestart(vmOn, vmOnChanged)).toBe(true);
-
-    const fuseOn = structuredClone(disabled);
-    fuseOn.cladefsFuse.enabled = "true";
-    const fuseOnChanged = structuredClone(fuseOn);
-    fuseOnChanged.cladefsFuse.mountStoresRoot = "/stores/other";
-    expect(draftRequiresRestart(fuseOn, fuseOnChanged)).toBe(true);
-    const fuseOnVmChanged = structuredClone(fuseOn);
-    fuseOnVmChanged.vm.cladefsVmSock = "/run/vm.sock";
-    expect(draftRequiresRestart(fuseOn, fuseOnVmChanged)).toBe(false);
   });
 
   it("keeps unsaved edits across a background refetch but resets on a scope switch", () => {

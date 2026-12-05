@@ -44,7 +44,7 @@ function identityColumns(showProject: boolean, showWorkspace: boolean, showNode:
 
 function runtimeSearchTerms(runtime: string): string {
   if (runtime === "vm") return "vm Firecracker microVM runtime";
-  if (runtime === "cladefs") return "cladefs host-FUSE runtime";
+  if (runtime === "host") return "host native host runtime";
   return runtime;
 }
 

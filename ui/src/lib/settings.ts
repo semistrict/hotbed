@@ -60,7 +60,7 @@ export type ArtifactMapDraft = Record<ArchKey, ArtifactDraft>;
 
 export interface SettingsDraft {
   // Runtime & systemd
-  defaultRuntime: "" | "vm" | "cladefs";
+  defaultRuntime: "" | "vm";
   slice: string;
   unitPropertiesText: string;
 
@@ -107,18 +107,6 @@ export interface SettingsDraft {
     guestdBin: string;
     kernels: ArtifactMapDraft;
     guestd: ArtifactMapDraft;
-  };
-
-  // CladeFS host-FUSE
-  cladefsFuse: {
-    enabled: TriState;
-    defaultRuntime: TriState;
-    cladefsControlSock: string;
-    cladefsPeerAddr: string;
-    cellRoot: string;
-    mountRoot: string;
-    mountStoresRoot: string;
-    diskBytes: string;
   };
 
   // Host system binaries
@@ -182,9 +170,8 @@ export function workerConfigToDraft(cfg?: WorkerConfig): SettingsDraft {
   const fr = cfg?.freshen;
   const ctrl = cfg?.controller;
   const vm = cfg?.vm;
-  const fuse = cfg?.cladefsFuse;
   const sys = cfg?.system;
-  const rt = cfg?.defaultRuntime === "vm" || cfg?.defaultRuntime === "cladefs" ? cfg.defaultRuntime : "";
+  const rt = cfg?.defaultRuntime === "vm" ? cfg.defaultRuntime : "";
   const ct = vm?.cacheType === "Unsafe" || vm?.cacheType === "Writeback" ? vm.cacheType : "";
 
   return {
@@ -229,16 +216,6 @@ export function workerConfigToDraft(cfg?: WorkerConfig): SettingsDraft {
       guestdBin: vm?.guestdBin ?? "",
       kernels: artifactMapFromProto(vm?.kernels),
       guestd: artifactMapFromProto(vm?.guestd),
-    },
-    cladefsFuse: {
-      enabled: triFromBool(fuse?.enabled),
-      defaultRuntime: triFromBool(fuse?.defaultRuntime),
-      cladefsControlSock: fuse?.cladefsControlSock ?? "",
-      cladefsPeerAddr: fuse?.cladefsPeerAddr ?? "",
-      cellRoot: fuse?.cellRoot ?? "",
-      mountRoot: fuse?.mountRoot ?? "",
-      mountStoresRoot: fuse?.mountStoresRoot ?? "",
-      diskBytes: numStr(fuse?.diskBytes),
     },
     system: {
       cladefsdBin: sys?.cladefsdBin ?? "",
@@ -391,20 +368,6 @@ export function draftToWorkerConfigInput(draft: SettingsDraft, opts: { isOrgDefa
     out.vm = vm;
   }
 
-  const cladefsFuse: NonNullable<WorkerConfigInput["cladefsFuse"]> = {
-    enabled: boolFromTri(draft.cladefsFuse.enabled),
-    defaultRuntime: boolFromTri(draft.cladefsFuse.defaultRuntime),
-    cladefsControlSock: parseOptionalString(draft.cladefsFuse.cladefsControlSock),
-    cladefsPeerAddr: parseOptionalString(draft.cladefsFuse.cladefsPeerAddr),
-    cellRoot: parseOptionalString(draft.cladefsFuse.cellRoot),
-    mountRoot: parseOptionalString(draft.cladefsFuse.mountRoot),
-    mountStoresRoot: parseOptionalString(draft.cladefsFuse.mountStoresRoot),
-    diskBytes: parseOptionalBigInt(draft.cladefsFuse.diskBytes, "FUSE disk bytes"),
-  };
-  if (hasAnyValue(cladefsFuse as Record<string, unknown>)) {
-    out.cladefsFuse = cladefsFuse;
-  }
-
   const sysCladefsd = buildArtifactMap(draft.system.cladefsd);
   const sysFc = buildArtifactMap(draft.system.firecracker);
   const system: NonNullable<WorkerConfigInput["system"]> = {
@@ -425,9 +388,9 @@ export function draftToWorkerConfigInput(draft: SettingsDraft, opts: { isOrgDefa
  * Mirrors worker's RequiresConfigRestart (internal/worker/config_sync.go):
  * indicates whether saving the diff between baseline and next changes
  * structural runtime fields (requiring a worker restart, deferred while work it would cut short runs) vs
- * hot-reloading immediately in place. Sub-fields of the VM and FUSE sections
- * only matter when both sides enable the section. The draft carries neither
- * tenantId (the UI never sets it) nor the machined fields (not in the proto).
+ * hot-reloading immediately in place. Sub-fields of the VM section only matter
+ * when both sides enable the section. The draft carries neither tenantId (the
+ * UI never sets it) nor the machined fields (not in the proto).
  */
 export function draftRequiresRestart(prev: SettingsDraft, next: SettingsDraft): boolean {
   if (prev.slice.trim() !== next.slice.trim()) return true;
@@ -440,17 +403,10 @@ export function draftRequiresRestart(prev: SettingsDraft, next: SettingsDraft): 
   if (prevVm !== nextVm) return true;
   if (prevVm && nextVm && differsTrimmed(prev.vm, next.vm, VM_STRUCTURAL_KEYS)) return true;
 
-  const prevFuse = prev.cladefsFuse.enabled === "true";
-  const nextFuse = next.cladefsFuse.enabled === "true";
-  if (prevFuse !== nextFuse) return true;
-  if (prevFuse && nextFuse && differsTrimmed(prev.cladefsFuse, next.cladefsFuse, FUSE_STRUCTURAL_KEYS)) {
-    return true;
-  }
   return false;
 }
 
 const VM_STRUCTURAL_KEYS = ["cladefsControlSock", "cladefsVmSock", "cellRoot", "bridgeName", "bridgeCidr"] as const;
-const FUSE_STRUCTURAL_KEYS = ["cladefsControlSock", "cellRoot", "mountRoot", "mountStoresRoot"] as const;
 
 function differsTrimmed<T extends object, K extends keyof T>(a: T, b: T, keys: readonly K[]): boolean {
   return keys.some((k) => String(a[k]).trim() !== String(b[k]).trim());
@@ -460,7 +416,7 @@ function differsTrimmed<T extends object, K extends keyof T>(a: T, b: T, keys: r
 type StringKeys<T> = { [K in keyof T]: T[K] extends string ? K : never }[keyof T] & string;
 
 /** The draft's nested sections. */
-type DraftSection = "freshen" | "controller" | "vm" | "cladefsFuse" | "system";
+type DraftSection = "freshen" | "controller" | "vm" | "system";
 
 /** Where one form field lives in the draft: a top-level key, or a section and a key in it. */
 export type FieldPath =
@@ -501,7 +457,6 @@ export function fieldRequiresRestart(p: FieldPath): boolean {
   if (p.length === 1) return p[0] === "slice" || p[0] === "unitPropertiesText";
   const [section, key] = p;
   if (section === "vm") return key === "enabled" || (VM_STRUCTURAL_KEYS as readonly string[]).includes(key);
-  if (section === "cladefsFuse") return key === "enabled" || (FUSE_STRUCTURAL_KEYS as readonly string[]).includes(key);
   return false;
 }
 
@@ -537,9 +492,6 @@ export function workerConfigToPrettyJson(cfg?: WorkerConfig | WorkerConfigInput)
   if (raw.vm && typeof raw.vm === "object") {
     delete (raw.vm as Record<string, unknown>).tenantId;
   }
-  if (raw.cladefsFuse && typeof raw.cladefsFuse === "object") {
-    delete (raw.cladefsFuse as Record<string, unknown>).tenantId;
-  }
   return `${JSON.stringify(raw, null, 2)}\n`;
 }
 
@@ -555,7 +507,6 @@ export function parseWorkerConfigJson(raw: string): WorkerConfigInput {
   delete copy.updatedBy;
   const msg = fromJson(WorkerConfigSchema, copy as Parameters<typeof fromJson>[1]);
   if (msg.vm) msg.vm.tenantId = undefined;
-  if (msg.cladefsFuse) msg.cladefsFuse.tenantId = undefined;
   return msg;
 }
 

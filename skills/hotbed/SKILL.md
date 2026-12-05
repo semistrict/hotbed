@@ -67,7 +67,7 @@ when it applies, and auto-binds the session so `-s` is not needed. Read a skill 
   than another, and otherwise takes the least loaded node; a node without the project's base forks
   the one another node of its arch has, from the shared bucket. Leave the choice to it, so work
   spreads over the cluster. Narrow it with requirements only when the run needs something:
-  `--arch amd64|arm64` for an architecture, `--runtime vm|cladefs|host` for a runtime (`host` runs natively on a worker host OS such as macOS), or `--bench`,
+  `--arch amd64|arm64` for an architecture, `--runtime vm|host` for a runtime (`host` runs natively on a worker host OS such as macOS), or `--bench`,
   `--vm-cpus`, and `--vm-mem` for resource requirements. `--node HOST` exists as a
   discouraged escape hatch for pinning a single machine (e.g. debugging a host-specific issue or
   comparing measurements on the exact same hardware): avoid it otherwise, since it defeats load
@@ -437,7 +437,7 @@ Centralized Cloudflare credentials are managed on the controller via `hotbed aut
 
 ## Reporting live progress (`HOTBED_PROGRESS_URL`)
 
-Every command running in Hotbed automatically receives `HOTBED_PROGRESS_URL` in its environment — a zero-credential local loopback HTTP endpoint (`127.0.0.1:8982` inside VMs, bridged over virtio-vsock to the host worker; ephemeral `127.0.0.1:<port>` on host/cladefs runtimes) uniquely scoped to that command so concurrent commands never collide.
+Every command running in Hotbed automatically receives `HOTBED_PROGRESS_URL` in its environment — a zero-credential local loopback HTTP endpoint (`127.0.0.1:8982` inside VMs, bridged over virtio-vsock to the host worker; ephemeral `127.0.0.1:<port>` on host runtime) uniquely scoped to that command so concurrent commands never collide.
 
 **Recommended for long-running commands** (builds, large test suites, data migrations, benchmarks, multi-step scripts): periodically post your current phase and completion percentage (`0`–`100`) so the user and monitoring agents can see live progress in the Cockpit UI (command page, active commands list, session view) as well as in `hotbed ps`, `hotbed session status`, and the `hotbed output` footer.
 

@@ -2,7 +2,6 @@ import { clone, create } from "@bufbuild/protobuf";
 import {
 	ManagedArtifactSchema,
 	OrgControllerConfigSchema,
-	WorkerCladefsFUSEConfigSchema,
 	WorkerConfigSchema,
 	WorkerFreshenConfigSchema,
 	WorkerREAPIConfigSchema,
@@ -10,7 +9,6 @@ import {
 	WorkerVMConfigSchema,
 	type ManagedArtifact,
 	type OrgControllerConfig,
-	type WorkerCladefsFUSEConfig,
 	type WorkerConfig,
 	type WorkerFreshenConfig,
 	type WorkerREAPIConfig,
@@ -19,7 +17,7 @@ import {
 } from "./gen/hotbed/v1/hotbed_pb.ts";
 import { ErrorCode, hotbedError } from "./errors.ts";
 
-const VALID_RUNTIMES = new Set(["", "vm", "cladefs"]);
+const VALID_RUNTIMES = new Set(["", "vm"]);
 const VALID_CACHE_TYPES = new Set(["", "Unsafe", "Writeback"]);
 const VALID_ARCHES = new Set(["amd64", "arm64"]);
 const SHA256_RE = /^[0-9a-f]{64}$/;
@@ -82,7 +80,7 @@ export function validateWorkerConfig(cfg: WorkerConfig, scope = ""): void {
 	if (cfg.defaultRuntime !== undefined && !VALID_RUNTIMES.has(cfg.defaultRuntime)) {
 		throw hotbedError(
 			ErrorCode.InvalidArgs,
-			`invalid default_runtime "${cfg.defaultRuntime}" (want vm, cladefs, or empty)`,
+			`invalid default_runtime "${cfg.defaultRuntime}" (want vm or empty)`,
 		);
 	}
 	if (cfg.slice !== undefined && cfg.slice !== "") {
@@ -117,9 +115,6 @@ export function validateWorkerConfig(cfg: WorkerConfig, scope = ""): void {
 		for (const [arch, art] of Object.entries(vm.guestd)) {
 			validateArtifact("vm.guestd", arch, art);
 		}
-	}
-	if (cfg.cladefsFuse) {
-		validatePeerSite("cladefs_fuse.cladefs_peer_site", cfg.cladefsFuse.cladefsPeerSite);
 	}
 	if (cfg.system) {
 		const sys = cfg.system;
@@ -298,28 +293,6 @@ export function mergeWorkerVMConfig(
 	return out;
 }
 
-export function mergeWorkerCladefsFUSEConfig(
-	base?: WorkerCladefsFUSEConfig,
-	patch?: WorkerCladefsFUSEConfig,
-): WorkerCladefsFUSEConfig | undefined {
-	if (!base && !patch) return undefined;
-	const out = base
-		? clone(WorkerCladefsFUSEConfigSchema, base)
-		: create(WorkerCladefsFUSEConfigSchema);
-	if (!patch) return out;
-	if (patch.enabled !== undefined) out.enabled = patch.enabled;
-	if (patch.defaultRuntime !== undefined) out.defaultRuntime = patch.defaultRuntime;
-	if (patch.cladefsControlSock !== undefined) out.cladefsControlSock = patch.cladefsControlSock;
-	if (patch.cladefsPeerAddr !== undefined) out.cladefsPeerAddr = patch.cladefsPeerAddr;
-	if (patch.cladefsPeerSite !== undefined) out.cladefsPeerSite = patch.cladefsPeerSite;
-	if (patch.cellRoot !== undefined) out.cellRoot = patch.cellRoot;
-	if (patch.mountRoot !== undefined) out.mountRoot = patch.mountRoot;
-	if (patch.mountStoresRoot !== undefined) out.mountStoresRoot = patch.mountStoresRoot;
-	if (patch.tenantId !== undefined) out.tenantId = patch.tenantId;
-	if (patch.diskBytes !== undefined) out.diskBytes = patch.diskBytes;
-	return out;
-}
-
 export function mergeWorkerSystemConfig(
 	base?: WorkerSystemConfig,
 	patch?: WorkerSystemConfig,
@@ -409,7 +382,6 @@ export function mergeWorkerConfig(base: WorkerConfig | null, patch: WorkerConfig
 	if (patch.slice !== undefined) out.slice = patch.slice;
 	if (patch.unitProperties.length > 0) out.unitProperties = [...patch.unitProperties];
 	out.vm = mergeWorkerVMConfig(out.vm, patch.vm);
-	out.cladefsFuse = mergeWorkerCladefsFUSEConfig(out.cladefsFuse, patch.cladefsFuse);
 	out.system = mergeWorkerSystemConfig(out.system, patch.system);
 	out.freshen = mergeWorkerFreshenConfig(out.freshen, patch.freshen);
 	out.controller = mergeOrgControllerConfig(out.controller, patch.controller);
@@ -429,20 +401,14 @@ export function assertNoTenantOverride(patch: WorkerConfig, assignedTenant: bigi
 			`vm.tenant_id is managed per organization (assigned tenant ${assignedTenant}) and cannot be overridden`,
 		);
 	}
-	if (patch.cladefsFuse?.tenantId !== undefined && patch.cladefsFuse.tenantId !== assignedTenant) {
-		throw hotbedError(
-			ErrorCode.InvalidArgs,
-			`cladefs_fuse.tenant_id is managed per organization (assigned tenant ${assignedTenant}) and cannot be overridden`,
-		);
-	}
 }
 
 /**
  * Stamps the organization's assigned cladefs tenant ID onto a WorkerConfig.
  *
- * - For non-zero org tenants (> 0n), always ensures `vm.tenantId` and
- *   `cladefsFuse.tenantId` carry the org's tenant ID even when no controller-side
- *   WorkerConfig has been saved yet (without setting `enabled`).
+ * - For non-zero org tenants (> 0n), always ensures `vm.tenantId` carries the
+ *   org's tenant ID even when no controller-side WorkerConfig has been saved
+ *   yet (without setting `enabled`).
  * - For tenant `0` (the legacy/default org), stamps `tenantId = 0n` only on
  *   sections already present, preserving undefined effective config when unconfigured.
  */
@@ -456,7 +422,6 @@ export function applyOrgCladefsTenant(
 		if (!cfg) return undefined;
 		const out = clone(WorkerConfigSchema, cfg);
 		if (out.vm) out.vm.tenantId = 0n;
-		if (out.cladefsFuse) out.cladefsFuse.tenantId = 0n;
 		return out;
 	}
 	const out = cfg
@@ -464,7 +429,5 @@ export function applyOrgCladefsTenant(
 		: create(WorkerConfigSchema, { node: targetNode });
 	if (!out.vm) out.vm = create(WorkerVMConfigSchema);
 	out.vm.tenantId = assignedTenant;
-	if (!out.cladefsFuse) out.cladefsFuse = create(WorkerCladefsFUSEConfigSchema);
-	out.cladefsFuse.tenantId = assignedTenant;
 	return out;
 }

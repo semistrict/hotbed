@@ -430,14 +430,8 @@ type Engine struct {
 	streamsDone chan struct{}
 }
 
-// volPath returns the host rootfs path for volume vol: a cladefs cell's
-// host mount, or else the host ZFS/btrfs Store's volume.
+// volPath returns the host rootfs path for volume vol in the host store.
 func (e *Engine) volPath(vol string) string {
-	if b := e.cladefs(); b != nil {
-		if p, ok := b.MountPath(vol); ok {
-			return p
-		}
-	}
 	return e.cfg.Store.Path(vol)
 }
 

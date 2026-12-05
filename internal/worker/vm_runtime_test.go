@@ -737,11 +737,6 @@ func TestProjectBaseRecipesAndIncrementalStepSelection(t *testing.T) {
 	if r1VM == r2VM {
 		t.Fatalf("vmProjectRecipe did not change when repo HEAD moved: %q", r1VM)
 	}
-	r1FUSE := projectRecipe(fuseFlavor.recipeTag, "base-a", proj, map[string]string{"cladefs": "aaa111"})
-	r2FUSE := projectRecipe(fuseFlavor.recipeTag, "base-a", proj, map[string]string{"cladefs": "bbb222"})
-	if r1FUSE == r2FUSE {
-		t.Fatalf("fuseProjectRecipe did not change when repo HEAD moved: %q", r1FUSE)
-	}
 
 	// Cold build runs all steps.
 	cold := selectProjectBaseSteps(proj, nil, map[string]string{"cladefs": "aaa111"})

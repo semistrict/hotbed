@@ -15,7 +15,6 @@ import {
 	ResourcesSchema,
 	SessionService,
 	SharedBaseSchema,
-	WorkerCladefsFUSEConfigSchema,
 	WorkerConfigSchema,
 	WorkerFreshenConfigSchema,
 	WorkerVMConfigSchema,
@@ -1587,7 +1586,6 @@ describe("WorkOS multi-organization, multi-user, per-org ControllerDO integratio
 		const tenantA = cfgA0.effective?.vm?.tenantId;
 		expect(tenantA).toBeDefined();
 		expect(tenantA! > 0n).toBe(true);
-		expect(cfgA0.effective?.cladefsFuse?.tenantId).toBe(tenantA);
 		expect(cfgA0.defaults?.vm?.tenantId).toBe(tenantA);
 
 		// 2. A second non-default org receiving concurrent cold-start requests must not hit
@@ -1602,7 +1600,6 @@ describe("WorkOS multi-organization, multi-user, per-org ControllerDO integratio
 		expect(tenantB).toBeDefined();
 		expect(tenantB! > 0n).toBe(true);
 		expect(tenantB).not.toBe(tenantA);
-		expect(cfgB0.effective?.cladefsFuse?.tenantId).toBe(tenantB);
 		expect(cfgB1.effective?.vm?.tenantId).toBe(tenantB);
 		expect(cfgB2.effective?.vm?.tenantId).toBe(tenantB);
 
@@ -1625,18 +1622,11 @@ describe("WorkOS multi-organization, multi-user, per-org ControllerDO integratio
 		const defCfg = await rpcDefault.getWorkerConfig({ node: "ubu-def" });
 		expect(defCfg.effective?.vm?.tenantId).toBe(0n);
 
-		// 4. Attempting to override tenant_id via SetWorkerConfig is rejected for both VM and FUSE.
+		// 4. Attempting to override tenant_id via SetWorkerConfig is rejected.
 		await expect(
 			rpcOrgA.setWorkerConfig({
 				config: create(WorkerConfigSchema, {
 					vm: create(WorkerVMConfigSchema, { tenantId: 0n }),
-				}),
-			}),
-		).rejects.toThrow(/managed per organization/);
-		await expect(
-			rpcOrgA.setWorkerConfig({
-				config: create(WorkerConfigSchema, {
-					cladefsFuse: create(WorkerCladefsFUSEConfigSchema, { tenantId: tenantB }),
 				}),
 			}),
 		).rejects.toThrow(/managed per organization/);
@@ -1703,7 +1693,6 @@ describe("WorkOS multi-organization, multi-user, per-org ControllerDO integratio
 			}),
 		);
 		expect(hb.workerConfig?.vm?.tenantId).toBe(tenantA);
-		expect(hb.workerConfig?.cladefsFuse?.tenantId).toBe(tenantA);
 
 		// 6. Verify global TenantRegistryDO state directly:
 		//    - assignments are persistent and idempotent

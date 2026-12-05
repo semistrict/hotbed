@@ -140,19 +140,13 @@ func runtimeEnabled(cfg statedir.WorkerConfig) bool {
 	return vmEnabled(cfg)
 }
 
-// workerBaseSpec is the OS base image the worker's workspaces start from.
-// Its build user is part of its key, and so of every project base's, and
-// only the host-FUSE runtime runs commands as a host user (in a cell mounted
-// on the host): in a VM the user is the guest's own. So a worker without
-// host-FUSE takes the same user as every other (baseimage.Spec's default,
-// hotbed, uid 1000), and nodes of an arch share their bases whatever user
-// their worker runs as: a cloud node's worker (hotbed, uid 1001) once built
-// every base from nothing beside ubu1's (ramon, uid 1000), its keys never
-// matching, though both bases were warm at the same commit.
-func workerBaseSpec(cfg statedir.WorkerConfig, uid, gid int) baseimage.Spec {
-	if cfg.CladefsFUSE != nil && cfg.CladefsFUSE.Enabled {
-		return baseimage.Spec{User: cfg.User, UID: uid, GID: gid}
-	}
+// workerBaseSpec is the OS base image the worker's VM workspaces start from.
+// Its build user is part of its key, and so of every project base's: in a VM
+// the user is always the guest's own (baseimage.Spec's default, hotbed, uid
+// 1000), so nodes of an arch share their bases whatever user their worker runs
+// as (a cloud node's worker running as uid 1001 once built every base from
+// nothing beside ubu1's uid 1000).
+func workerBaseSpec(_ statedir.WorkerConfig, _, _ int) baseimage.Spec {
 	return baseimage.Spec{}
 }
 

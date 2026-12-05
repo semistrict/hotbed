@@ -86,12 +86,12 @@ describe("CommandTable runtime column", () => {
         startedAt: 93_000n,
       }),
       create(CommandSchema, {
-        id: "c-fuse",
+        id: "c-host",
         nodeId: "n1",
         project: "cladefs",
-        kind: "freshen",
-        runtime: "cladefs",
-        argv: "freshen cladefs-fuse-5678",
+        kind: "build",
+        runtime: "host",
+        argv: "cargo build",
         state: CommandState.QUEUED,
         queuedAt: 94_000n,
       }),
@@ -100,7 +100,7 @@ describe("CommandTable runtime column", () => {
     const html = renderLive(<LiveCommandTable s={s} commands={commands} />);
     expect(html).toContain(">runtime<");
     expect(html).toContain("Firecracker microVM runtime");
-    expect(html).toContain("cladefs host-FUSE runtime");
+    expect(html).toContain("native host runtime");
   });
 
   it("renders the runtime column in HistoryTable using recorded runtime even after workspace release", () => {
@@ -123,15 +123,14 @@ describe("CommandTable runtime column", () => {
         seconds: 12.3,
       }),
       create(FinishedCommandSchema, {
-        id: "c-done-cladefs",
+        id: "c-done-host",
         nodeId: "n1",
-        workspaceId: "ws-bench",
+        workspaceId: "ws-host",
         sessionId: "fast-owl",
         repoId: "cladefs",
-        argv: "cargo bench",
+        argv: "cargo test",
         kind: "test",
-        runtime: "cladefs",
-        bench: true,
+        runtime: "host",
         state: CommandState.SUCCEEDED,
         endedAt: 185_000n,
         seconds: 40.0,
@@ -141,7 +140,7 @@ describe("CommandTable runtime column", () => {
     const html = renderToStaticMarkup(<HistoryTable s={s} rows={rows} />);
     expect(html).toContain(">runtime<");
     expect(html).toContain("Firecracker microVM runtime");
-    expect(html).toContain("cladefs host-FUSE runtime");
+    expect(html).toContain("native host runtime");
   });
 
   it("supports custom empty text, hideColumns, units header, workspace mobile cell, and responsive breakpoints", () => {

@@ -49,7 +49,6 @@ import {
   CONTROLLER_SECTION,
   FRESHEN_PRESETS,
   FRESHEN_SECTION,
-  FUSE_SECTION,
   RUNTIME_SECTION,
   SYSTEM_ARTIFACTS,
   SYSTEM_SECTION,
@@ -59,7 +58,7 @@ import {
 } from "../lib/settingsFields";
 import { PageTitle } from "../components/PageTitle";
 
-export type SettingsTab = "freshen" | "runtime" | "vm" | "fuse" | "system" | "git" | "cloud" | "json";
+export type SettingsTab = "freshen" | "runtime" | "vm" | "system" | "git" | "cloud" | "json";
 
 export interface SettingsSearch {
   scope?: string;
@@ -70,7 +69,6 @@ const TABS: readonly { value: SettingsTab; label: string }[] = [
   { value: "freshen", label: "Base Freshening" },
   { value: "runtime", label: "Runtime" },
   { value: "vm", label: "Firecracker VM" },
-  { value: "fuse", label: "CladeFS FUSE" },
   { value: "system", label: "System & Upgrades" },
   { value: "git", label: "Git Auth" },
   { value: "cloud", label: "Cloud" },
@@ -113,11 +111,7 @@ export function SettingsPage() {
     : savedNodeOverrides.find((n) => n.node === scope) ?? nodeCfgPlaceholderless?.nodes?.[0];
   const effectiveCfg: WorkerConfig | undefined = isOrgDefaults ? orgDefaultsCfg : nodeCfgPlaceholderless?.effective;
 
-  const tenantId =
-    effectiveCfg?.vm?.tenantId ??
-    effectiveCfg?.cladefsFuse?.tenantId ??
-    orgDefaultsCfg?.vm?.tenantId ??
-    orgDefaultsCfg?.cladefsFuse?.tenantId;
+  const tenantId = effectiveCfg?.vm?.tenantId ?? orgDefaultsCfg?.vm?.tenantId;
 
   const orgDefaultsDraft = useMemo(() => workerConfigToDraft(orgDefaultsCfg), [orgDefaultsCfg]);
   const baselineDraft = useMemo(() => workerConfigToDraft(activeScopeCfg), [activeScopeCfg]);
@@ -630,10 +624,6 @@ export function SettingsPage() {
                 <ArtifactEditor key={a.title} spec={a} form={form} />
               ))}
             </div>
-          </TabsContent>
-
-          <TabsContent value="fuse" className="space-y-5">
-            <ConfigSection section={FUSE_SECTION} form={form} right={tenantBadge} />
           </TabsContent>
 
           <TabsContent value="system" className="space-y-5">

@@ -11,14 +11,13 @@ import (
 	"github.com/semistrict/hotbed/internal/storage"
 )
 
-// Workers require the VM + cladefs runtime: a config without vm.enabled is not
-// runnable even if legacy cladefs_fuse is enabled.
+// Workers require the VM + cladefs runtime: a config without vm.enabled is not runnable.
 func TestRuntimeEnabledRequiresVM(t *testing.T) {
 	if runtimeEnabled(statedir.WorkerConfig{}) {
 		t.Fatal("empty config should not enable a runtime")
 	}
-	if runtimeEnabled(statedir.WorkerConfig{CladefsFUSE: &statedir.CladefsFUSEConfig{Enabled: true}}) {
-		t.Fatal("cladefs_fuse alone must not enable a runtime; workers require VMs + cladefs")
+	if runtimeEnabled(statedir.WorkerConfig{VM: &statedir.VMConfig{Enabled: false}}) {
+		t.Fatal("vm.enabled=false must not enable a runtime; workers require VMs + cladefs")
 	}
 	if !runtimeEnabled(statedir.WorkerConfig{VM: &statedir.VMConfig{Enabled: true}}) {
 		t.Fatal("vm.enabled=true should enable the runtime")

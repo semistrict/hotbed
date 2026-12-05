@@ -79,9 +79,9 @@ const RUNTIMES: Record<string, { label: string; title: string; className: string
     title: "Firecracker microVM runtime",
     className: "border-frost/40 bg-frost-wash text-frost",
   },
-  cladefs: {
-    label: "cladefs",
-    title: "cladefs host-FUSE runtime",
+  host: {
+    label: "host",
+    title: "native host runtime",
     className: "border-good/35 bg-good/10 text-good-ink",
   },
 };

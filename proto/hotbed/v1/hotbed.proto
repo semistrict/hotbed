@@ -309,7 +309,7 @@ service ClusterService {
     option (command) = {
       name: "config show"
       read_only: true
-      format: "{{with .defaults}}defaults  rev={{.revision}}{{with .defaultRuntime}}  runtime={{.}}{{end}}{{with .vm}}  vm(enabled={{.enabled}} vcpus={{.vcpus}} memMiB={{.memMib}}){{end}}{{with .cladefsFuse}}  fuse(enabled={{.enabled}}){{end}}\n{{end}}{{range .nodes}}{{.node}}  rev={{.revision}}{{with .defaultRuntime}}  runtime={{.}}{{end}}{{with .vm}}  vm(enabled={{.enabled}} vcpus={{.vcpus}} memMiB={{.memMib}}){{end}}{{with .cladefsFuse}}  fuse(enabled={{.enabled}}){{end}}\n{{end}}{{with .effective}}effective({{.node}})  rev={{.revision}}{{with .defaultRuntime}}  runtime={{.}}{{end}}\n{{end}}"
+      format: "{{with .defaults}}defaults  rev={{.revision}}{{with .defaultRuntime}}  runtime={{.}}{{end}}{{with .vm}}  vm(enabled={{.enabled}} vcpus={{.vcpus}} memMiB={{.memMib}}){{end}}\n{{end}}{{range .nodes}}{{.node}}  rev={{.revision}}{{with .defaultRuntime}}  runtime={{.}}{{end}}{{with .vm}}  vm(enabled={{.enabled}} vcpus={{.vcpus}} memMiB={{.memMib}}){{end}}\n{{end}}{{with .effective}}effective({{.node}})  rev={{.revision}}{{with .defaultRuntime}}  runtime={{.}}{{end}}\n{{end}}"
     };
   }
   // Set (merge or replace) organization default or per-node configuration
@@ -670,7 +670,7 @@ message Resources {
   string bench_cpus = 7;
   // The hotbed build it runs: "build 42 (0123456789ab)", or "dev (...)".
   string version = 8;
-  // Execution runtimes supported on this worker (e.g. "vm", "cladefs").
+  // Execution runtimes supported on this worker (e.g. "vm", "host").
   repeated string runtimes = 9;
   // The worker's own OS (Go's GOOS: "linux", "darwin"): which build of
   // hotbed it runs. Empty from workers before it, whose OS the controller
@@ -703,7 +703,7 @@ message CladefsCell {
   string project = 6;
   string arch = 7;
   string recipe = 8;
-  // Runtime that built this shared base cell ("vm" or "cladefs").
+  // Runtime that built this shared base cell ("vm").
   string runtime = 9;
 }
 
@@ -901,10 +901,10 @@ message ObjectStoreStats {
   uint64 host_disk_cache_bytes = 32;
   uint64 host_disk_other_bytes = 33;
   bool host_disk_pressure = 34;
-  // Open cells served by cladefsd and cells attached in host-FUSE mount.
+  // Open cells served by cladefsd.
   uint32 open_cells = 35;
   uint32 mount_cells_attached = 36;
-  // Local cells' page cache (used by host-FUSE and local cell I/O).
+  // Local cells' page cache.
   uint64 page_cache_bytes = 37;
   uint64 page_cache_dirty_bytes = 38;
   uint64 page_cache_limit_bytes = 39;
@@ -1088,23 +1088,9 @@ message WorkerVMConfig {
   optional string cladefs_peer_site = 26;
 }
 
-// Controller-managed cladefs host-FUSE runtime settings.
-message WorkerCladefsFUSEConfig {
-  optional bool enabled = 1;
-  optional bool default_runtime = 2;
-  optional string cladefs_control_sock = 3;
-  optional string cladefs_peer_addr = 4;
-  optional string cell_root = 5;
-  optional string mount_root = 6;
-  optional string mount_stores_root = 7;
-  optional uint64 tenant_id = 8;
-  optional uint64 disk_bytes = 9;
-  optional string cladefs_peer_site = 10;
-}
-
 // Controller-managed host system runtime components (cladefsd, firecracker)
 // applied only by an explicit `hotbed system upgrade` operation because
-// restarting cladefsd terminates running VMs and host-FUSE mounts.
+// restarting cladefsd terminates running VMs.
 message WorkerSystemConfig {
   // Managed cladefsd binaries keyed by GOARCH ("amd64", "arm64").
   map<string, ManagedArtifact> cladefsd = 1;
@@ -1175,14 +1161,15 @@ message OrgControllerConfig {
 message WorkerConfig {
   // Scope: empty for organization defaults, or a worker hostname for per-node overrides.
   string node = 1;
-  // Default runtime for non-bench workspaces: "vm" or "cladefs".
+  // Default runtime for non-bench workspaces: "vm".
   optional string default_runtime = 2;
   // systemd slice commands run in (e.g. "user-1000-hotbed.slice").
   optional string slice = 3;
   // systemd properties every command gets (when non-empty, replaces lower layer).
   repeated string unit_properties = 4;
   WorkerVMConfig vm = 5;
-  WorkerCladefsFUSEConfig cladefs_fuse = 6;
+  reserved 6;
+  reserved "cladefs_fuse";
   // Monotonic revision bumped on every controller write to this scope.
   int64 revision = 7;
   int64 updated_at = 8;
@@ -1563,7 +1550,7 @@ message Base {
   int64 peak_memory_bytes = 22;
   // Shared cladefsd cell version in R2 when this base is published to cladefs.
   CladefsCell cladefs_cell = 23;
-  // Runtime this base was built for: "vm" or "cladefs".
+  // Runtime this base was built for ("vm").
   string runtime = 24;
   // Why this base built from nothing when cold is true:
   // "no_previous_base", "scratch_epoch", "base_image_changed", "incremental_fork_failed".
@@ -1660,7 +1647,7 @@ message Workspace {
   string node = 25;
   // Each repo checked out, by ID.
   repeated WorkspaceRepo repos = 26;
-  // Execution runtime backing this workspace ("vm" or "cladefs").
+  // Execution runtime backing this workspace ("vm" or "host").
   string runtime = 27;
   // Cladefs cell coordinates when backed by cladefsd + Firecracker.
   CladefsCell cladefs_cell = 28;
@@ -1743,7 +1730,7 @@ message CreateWorkspaceRequest {
   string sync_host = 8;
   // Set by the controller: the session's project, for its freshen.
   HostedProject project = 11;
-  // Execution runtime requested/assigned ("vm", "cladefs", or empty for worker default).
+  // Execution runtime requested/assigned ("vm", "host", or empty for worker default).
   string runtime = 12;
   // Set by the controller: the newest base of the project for the node's
   // arch and runtime, which the node forks the workspace from, or builds the
@@ -1831,7 +1818,7 @@ message Placement {
   // The memory the run is guaranteed (memory.low): nodes with less RAM are
   // left out, and those it fits on now preferred.
   int64 memory_low_bytes = 4;
-  // Execution runtime required ("vm", "cladefs", "host", or empty for auto/default).
+  // Execution runtime required ("vm", "host", or empty for auto/default).
   string runtime = 5;
   // The vCPUs the run's VM is to have: nodes with fewer CPUs are left out.
   int32 vm_cpus = 6;
@@ -2438,7 +2425,7 @@ message Command {
   int64 dropped_output_bytes = 28;
   // Its stops, pauses and resumes by hand, oldest first.
   repeated CommandIntervention interventions = 29;
-  // Execution runtime backing this command ("vm" or "cladefs").
+  // Execution runtime backing this command ("vm" or "host").
   string runtime = 30;
   // vCPUs its VM's guest sees, as asked; 0 for the node's default.
   int32 vm_cpus = 31;
@@ -2500,7 +2487,7 @@ message FinishedCommand {
   string project = 23;
   // Its stops, pauses and resumes by hand, oldest first.
   repeated CommandIntervention interventions = 24;
-  // Execution runtime that ran this command ("vm" or "cladefs").
+  // Execution runtime that ran this command ("vm" or "host").
   string runtime = 25;
   // How many activity samples were kept of it, as Command.samples.
   int32 samples = 26;
@@ -3151,7 +3138,7 @@ message ListFreshensRequest {
   FreshenState state = 3;
   // Only currently active (in-flight) freshens.
   bool active = 4;
-  // Filter by runtime ("vm" or "cladefs").
+  // Filter by runtime ("vm" or "host").
   string runtime = 5;
   // Only cold builds from nothing.
   bool cold = 6;

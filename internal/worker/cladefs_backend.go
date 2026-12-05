@@ -33,14 +33,11 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// cladefsBackend is a node's cladefs runtime: workspaces on cells forked
-// from R2-backed project bases, built by the node or shared by the
-// cluster. *VMBackend runs each workspace in a microVM on its cell;
-// *CladefsFUSEBackend mounts the cell through cladefsd's host FUSE mount
-// and runs chrooted in it. A node runs at most one of them (Engine.cladefs).
+// cladefsBackend is a node's cladefs VM runtime: workspaces on cells forked
+// from R2-backed project bases, built by the node or shared by the cluster,
+// running each workspace in a microVM on its cell (*VMBackend).
 type cladefsBackend interface {
-	// Kind is the runtime its workspaces have (runtime.KindVM or
-	// runtime.KindCladefs).
+	// Kind is the runtime its workspaces have (runtime.KindVM).
 	Kind() string
 	DefaultRuntime() string
 	Runtimes() []string
@@ -129,9 +126,6 @@ type cladefsBackend interface {
 	// RestoreWorkspaceCell notes the cell a saved workspace record names,
 	// for a worker that restarted.
 	RestoreWorkspaceCell(wsID string, cell *pb.CladefsCell, captureBase, preserveCapture bool)
-	// MountPath is the host path of a workspace volume ("ws/<id>") mounted
-	// on the host, if it is.
-	MountPath(vol string) (string, bool)
 
 	// StopAllForUpgrade stops what uses cladefsd before it restarts;
 	// ReconnectCladefs reconnects once it is back.
@@ -141,9 +135,7 @@ type cladefsBackend interface {
 	Close() error
 }
 
-// cladefs returns the node's cladefs backend, or nil when it runs none.
-// EngineConfig's VM and CladefsFUSE are mutually exclusive (worker.Run
-// opens at most one).
+// cladefs returns the node's cladefs VM backend, or nil when it runs none.
 func (e *Engine) cladefs() cladefsBackend { return e.cfg.cladefs() }
 
 // cladefsLabels is how a backend's workspaces are described in their
@@ -176,14 +168,6 @@ var (
 		ws: cladefsLabels{
 			base: "vm-base", preparing: "preparing Firecracker VM base", created: "cladefs + Firecracker VM",
 			failed: "could not start Firecracker VM", ready: "Firecracker VM", feed: "vm",
-		},
-	}
-	fuseFlavor = cladefsFlavor{
-		kind: runtime.KindCladefs, label: "cladefs FUSE", recipeTag: "fuse-v2", baseIDTag: "fuse",
-		cacheName: "cladefs-fuse-bases", openPhase: "mount",
-		ws: cladefsLabels{
-			base: "cladefs-base", preparing: "preparing cladefs R2 base", created: "cladefs host FUSE",
-			failed: "could not prepare cladefs workspace", ready: "cladefs FUSE", feed: "cladefs",
 		},
 	}
 )
@@ -371,7 +355,6 @@ func (c *cladefsCore) GovernedDisk(ctx context.Context) (governedDisk, error) {
 
 func (c *cladefsCore) RestoreWorkspaceCell(string, *pb.CladefsCell, bool, bool) {}
 func (c *cladefsCore) SetPreserveCaptureCell(string, bool)                      {}
-func (c *cladefsCore) MountPath(string) (string, bool)                          { return "", false }
 
 // HeartbeatMeta returns the cladefs peer address, incarnation, the project
 // bases held here and the base cells retired since, for HeartbeatRequest.

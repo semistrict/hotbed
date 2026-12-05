@@ -844,7 +844,7 @@ const (
 type placementFlags struct {
 	Node    string `help:"Pin to one node by host name (discouraged: prefer --arch, --runtime, --bench, --vm-cpus, or --vm-mem so the controller can balance load and avoid offline nodes)."`
 	Arch    string `enum:",amd64,arm64" default:"" help:"Run only on nodes of this architecture: amd64 or arm64."`
-	Runtime string `enum:",vm,cladefs,host" default:"" help:"Execution runtime: vm (microVM + cladefs), cladefs (host FUSE + cladefs), or host (native worker host OS, e.g. macOS)."`
+	Runtime string `enum:",vm,host" default:"" help:"Execution runtime: vm (microVM + cladefs) or host (native worker host OS, e.g. macOS)."`
 }
 
 // warnPinned reminds callers on stderr that pinning a specific node by name is

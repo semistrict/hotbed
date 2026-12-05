@@ -63,8 +63,7 @@ export interface ArtifactSpec {
 
 export const RUNTIME_OPTIONS: readonly FieldOption[] = [
   { value: "", label: "Inherit / default" },
-  { value: "vm", label: "vm (Firecracker microVM)" },
-  { value: "cladefs", label: "cladefs (host FUSE)" },
+  { value: "vm", label: "vm (microVM + cladefs)" },
 ];
 
 export const CACHE_TYPE_OPTIONS: readonly FieldOption[] = [
@@ -273,25 +272,9 @@ export const VM_ARTIFACTS: readonly ArtifactSpec[] = [
   },
 ];
 
-export const FUSE_SECTION: SectionSpec = {
-  title: "CladeFS Host-FUSE Runtime",
-  sub: "Used on non-KVM hosts (e.g. nested VMs or --bench bare-metal runs) with R2-backed cells mounted via cladefsd.",
-  columns: 3,
-  fields: [
-    { path: ["cladefsFuse", "enabled"], id: "fuse-enabled", label: "Host-FUSE enabled", kind: "tri" },
-    { path: ["cladefsFuse", "defaultRuntime"], id: "fuse-default-rt", label: "Use FUSE as default runtime", kind: "tri" },
-    bytes(["cladefsFuse", "diskBytes"], "fuse-disk", "Cell disk size (bytes)", "bytes"),
-    text(["cladefsFuse", "cladefsPeerAddr"], "fuse-peer", "CladeFS peer address", "100.x.y.z:9185"),
-    text(["cladefsFuse", "cladefsControlSock"], "fuse-ctrl-sock", "CladeFS control socket", "/run/cladefsd/control.sock"),
-    text(["cladefsFuse", "cellRoot"], "fuse-cell-root", "Cell root", "/var/lib/cladefs/cells"),
-    text(["cladefsFuse", "mountRoot"], "fuse-mount-root", "Mount root", "/var/lib/hotbed/worker/fuse-mnt"),
-    text(["cladefsFuse", "mountStoresRoot"], "fuse-mount-stores", "Mount stores root", "/var/lib/hotbed/worker/fuse-stores"),
-  ],
-};
-
 export const SYSTEM_SECTION: SectionSpec = {
   title: "Host Paths & Service",
-  sub: "Applied only when you explicitly trigger a system upgrade (restarting cladefsd terminates live VMs and FUSE mounts).",
+  sub: "Applied only when you explicitly trigger a system upgrade (restarting cladefsd terminates live VMs).",
   columns: 3,
   fields: [
     text(["system", "cladefsdBin"], "sys-cladefsd-bin", "cladefsd install path", sys.cladefsdBin),
@@ -319,7 +302,6 @@ export const ALL_SECTIONS: readonly SectionSpec[] = [
   RUNTIME_SECTION,
   VM_COMPUTE_SECTION,
   VM_HOST_SECTION,
-  FUSE_SECTION,
   SYSTEM_SECTION,
 ];
 

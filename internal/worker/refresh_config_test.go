@@ -32,7 +32,7 @@ func (f *fakeConfigCluster) GetWorkerConfig(_ context.Context, req *pb.GetWorker
 func TestRefreshControllerConfigTurnsOnARuntime(t *testing.T) {
 	dir := t.TempDir()
 	off := false
-	if err := SaveControllerConfig(dir, &pb.WorkerConfig{CladefsFuse: &pb.WorkerCladefsFUSEConfig{Enabled: &off}}); err != nil {
+	if err := SaveControllerConfig(dir, &pb.WorkerConfig{Vm: &pb.WorkerVMConfig{Enabled: &off}}); err != nil {
 		t.Fatal(err)
 	}
 	cached, err := LoadControllerConfig(dir)

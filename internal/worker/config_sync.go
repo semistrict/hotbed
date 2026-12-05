@@ -79,10 +79,6 @@ func MergeWorkerConfig(local statedir.WorkerConfig, remote *pb.WorkerConfig) sta
 		}
 		out.VM = &v
 	}
-	if local.CladefsFUSE != nil {
-		f := *local.CladefsFUSE
-		out.CladefsFUSE = &f
-	}
 	if local.Freshen != nil {
 		out.Freshen = cloneFreshenConfig(local.Freshen)
 	}
@@ -173,41 +169,6 @@ func MergeWorkerConfig(local statedir.WorkerConfig, remote *pb.WorkerConfig) sta
 			out.VM.Nofile = rvm.GetNofile()
 		}
 	}
-	if rfuse := remote.GetCladefsFuse(); rfuse != nil {
-		if out.CladefsFUSE == nil {
-			out.CladefsFUSE = &statedir.CladefsFUSEConfig{}
-		}
-		if rfuse.Enabled != nil {
-			out.CladefsFUSE.Enabled = rfuse.GetEnabled()
-		}
-		if rfuse.DefaultRuntime != nil {
-			out.CladefsFUSE.Default = rfuse.GetDefaultRuntime()
-		}
-		if rfuse.CladefsControlSock != nil {
-			out.CladefsFUSE.CladefsControlSock = rfuse.GetCladefsControlSock()
-		}
-		if rfuse.CladefsPeerAddr != nil {
-			out.CladefsFUSE.CladefsPeerAddr = rfuse.GetCladefsPeerAddr()
-		}
-		if rfuse.CladefsPeerSite != nil {
-			out.CladefsFUSE.CladefsPeerSite = rfuse.GetCladefsPeerSite()
-		}
-		if rfuse.CellRoot != nil {
-			out.CladefsFUSE.CellRoot = rfuse.GetCellRoot()
-		}
-		if rfuse.MountRoot != nil {
-			out.CladefsFUSE.MountRoot = rfuse.GetMountRoot()
-		}
-		if rfuse.MountStoresRoot != nil {
-			out.CladefsFUSE.MountStoresRoot = rfuse.GetMountStoresRoot()
-		}
-		if rfuse.TenantId != nil {
-			out.CladefsFUSE.TenantID = rfuse.GetTenantId()
-		}
-		if rfuse.DiskBytes != nil {
-			out.CladefsFUSE.DiskBytes = rfuse.GetDiskBytes()
-		}
-	}
 	if rf := remote.GetFreshen(); rf != nil {
 		if out.Freshen == nil {
 			out.Freshen = &statedir.FreshenConfig{}
@@ -295,22 +256,9 @@ func MergeWorkerConfig(local statedir.WorkerConfig, remote *pb.WorkerConfig) sta
 		}
 	}
 	// Top-level default_runtime overrides backend-specific default flags.
-	if remote.DefaultRuntime != nil {
-		switch remote.GetDefaultRuntime() {
-		case runtime.KindVM:
-			if out.VM != nil {
-				out.VM.Default = true
-			}
-			if out.CladefsFUSE != nil {
-				out.CladefsFUSE.Default = false
-			}
-		case runtime.KindCladefs:
-			if out.VM != nil {
-				out.VM.Default = false
-			}
-			if out.CladefsFUSE != nil {
-				out.CladefsFUSE.Default = true
-			}
+	if remote.DefaultRuntime != nil && remote.GetDefaultRuntime() == runtime.KindVM {
+		if out.VM != nil {
+			out.VM.Default = true
 		}
 	}
 	return out
@@ -337,20 +285,6 @@ func RequiresConfigRestart(cur, next statedir.WorkerConfig) bool {
 			cur.VM.MachinedSock != next.VM.MachinedSock ||
 			cur.VM.MachinedImages != next.VM.MachinedImages ||
 			cur.VM.MachinedBucket != next.VM.MachinedBucket {
-			return true
-		}
-	}
-	curFuseEnabled := cur.CladefsFUSE != nil && cur.CladefsFUSE.Enabled
-	nextFuseEnabled := next.CladefsFUSE != nil && next.CladefsFUSE.Enabled
-	if curFuseEnabled != nextFuseEnabled {
-		return true
-	}
-	if curFuseEnabled && nextFuseEnabled {
-		if cur.CladefsFUSE.CladefsControlSock != next.CladefsFUSE.CladefsControlSock ||
-			cur.CladefsFUSE.CellRoot != next.CladefsFUSE.CellRoot ||
-			cur.CladefsFUSE.MountRoot != next.CladefsFUSE.MountRoot ||
-			cur.CladefsFUSE.MountStoresRoot != next.CladefsFUSE.MountStoresRoot ||
-			cur.CladefsFUSE.TenantID != next.CladefsFUSE.TenantID {
 			return true
 		}
 	}
@@ -593,12 +527,6 @@ func workerConfigEqual(a, b statedir.WorkerConfig) bool {
 			!slices.Equal(av.DNSServers, bv.DNSServers) {
 			return false
 		}
-	}
-	if (a.CladefsFUSE == nil) != (b.CladefsFUSE == nil) {
-		return false
-	}
-	if a.CladefsFUSE != nil && *a.CladefsFUSE != *b.CladefsFUSE {
-		return false
 	}
 	if !freshenConfigEqual(a.Freshen, b.Freshen) {
 		return false

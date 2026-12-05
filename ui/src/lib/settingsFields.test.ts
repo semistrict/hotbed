@@ -50,11 +50,6 @@ describe("worker config field specs", () => {
       "vm-ctrl-sock",
       "vm-vm-sock",
       "vm-cell-root",
-      "fuse-enabled",
-      "fuse-ctrl-sock",
-      "fuse-cell-root",
-      "fuse-mount-root",
-      "fuse-mount-stores",
     ]);
   });
 

@@ -62,11 +62,8 @@ type WorkerConfig struct {
 	NodeID string `json:"nodeId,omitempty"`
 	// Host is its node's name, as the controller and people know it.
 	Host string `json:"host,omitempty"`
-	// VM enables the cladefsd + Firecracker microVM runtime alongside chroot.
+	// VM enables the cladefsd + Firecracker microVM runtime.
 	VM *VMConfig `json:"vm,omitempty"`
-	// CladefsFUSE enables the cladefsd host-FUSE runtime alongside chroot
-	// (used on arm64 / non-KVM hosts such as 16 KiB Apple Silicon or QEMU VMs).
-	CladefsFUSE *CladefsFUSEConfig `json:"cladefsFuse,omitempty"`
 	// Freshen configures base freshen duty-cycle caps, cooldowns, and time limits.
 	Freshen *FreshenConfig `json:"freshen,omitempty"`
 	// REAPI configures distributed build (REAPI v2 + R2 CAS/AC) frontend and execution.
@@ -120,21 +117,6 @@ type FreshenConfig struct {
 	MaxRequiredDurationSeconds *int     `json:"maxRequiredDurationSeconds,omitempty"`
 	IdleDelaySeconds           *int     `json:"idleDelaySeconds,omitempty"`
 	DisableOptional            *bool    `json:"disableOptional,omitempty"`
-}
-
-// CladefsFUSEConfig configures a worker's cladefsd host-FUSE runtime
-// (R2-backed cells mounted via CLADEFSD_MOUNT, local SSD strictly as cache).
-type CladefsFUSEConfig struct {
-	Enabled            bool   `json:"enabled,omitempty"`
-	Default            bool   `json:"default,omitempty"` // default non-bench workspaces to "cladefs"
-	CladefsControlSock string `json:"cladefsControlSock,omitempty"`
-	CladefsPeerAddr    string `json:"cladefsPeerAddr,omitempty"`
-	CladefsPeerSite    string `json:"cladefsPeerSite,omitempty"`
-	CellRoot           string `json:"cellRoot,omitempty"`
-	MountRoot          string `json:"mountRoot,omitempty"`
-	MountStoresRoot    string `json:"mountStoresRoot,omitempty"`
-	TenantID           uint64 `json:"tenantId,omitempty"`
-	DiskBytes          uint64 `json:"diskBytes,omitempty"`
 }
 
 // VMConfig configures a worker's cladefsd + Firecracker microVM runtime.
