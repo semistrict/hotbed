@@ -69,7 +69,7 @@ const WORKFLOW_SLUG_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const MAX_CONCURRENT_JOBS_PER_RUN = 4;
 const MAX_TOTAL_CONCURRENT_CI_JOBS = 8;
 const MAX_LAUNCHES_PER_TICK = 1;
-const LAUNCH_TIMEOUT_MS = 25_000;
+const LAUNCH_TIMEOUT_MS = 120_000;
 const RETRY_BACKOFF_MS = 15_000;
 
 export interface CIRunner {
@@ -521,6 +521,7 @@ export function createCIService(
 				code === ErrorCode.NodesBusy ||
 				code === ErrorCode.WorkerUnreachable ||
 				msg.includes("is offline") ||
+				msg.includes("placement canceled") ||
 				(err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError"));
 			if (createdWsId) {
 				try {
