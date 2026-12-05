@@ -2045,12 +2045,16 @@ func (*ReconfigureNetworkResponse) Descriptor() ([]byte, []int) {
 }
 
 type ShutdownRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	SyncFs        bool                   `protobuf:"varint,1,opt,name=sync_fs,json=syncFs,proto3" json:"sync_fs,omitempty"`
-	StopCommands  bool                   `protobuf:"varint,2,opt,name=stop_commands,json=stopCommands,proto3" json:"stop_commands,omitempty"`
-	PowerOff      bool                   `protobuf:"varint,3,opt,name=power_off,json=powerOff,proto3" json:"power_off,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	SyncFs       bool                   `protobuf:"varint,1,opt,name=sync_fs,json=syncFs,proto3" json:"sync_fs,omitempty"`
+	StopCommands bool                   `protobuf:"varint,2,opt,name=stop_commands,json=stopCommands,proto3" json:"stop_commands,omitempty"`
+	PowerOff     bool                   `protobuf:"varint,3,opt,name=power_off,json=powerOff,proto3" json:"power_off,omitempty"`
+	// When true, chown any root-owned entries under /work back to the workspace
+	// user before syncing filesystems so shared bases captured from workspaces
+	// where commands or setup steps ran sudo never hand out read-only files.
+	NormalizeWorkOwner bool `protobuf:"varint,4,opt,name=normalize_work_owner,json=normalizeWorkOwner,proto3" json:"normalize_work_owner,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *ShutdownRequest) Reset() {
@@ -2100,6 +2104,13 @@ func (x *ShutdownRequest) GetStopCommands() bool {
 func (x *ShutdownRequest) GetPowerOff() bool {
 	if x != nil {
 		return x.PowerOff
+	}
+	return false
+}
+
+func (x *ShutdownRequest) GetNormalizeWorkOwner() bool {
+	if x != nil {
+		return x.NormalizeWorkOwner
 	}
 	return false
 }
@@ -2291,11 +2302,12 @@ const file_guestd_v1_guestd_proto_rawDesc = "" +
 	"\x02ip\x18\x01 \x01(\tR\x02ip\x12\x18\n" +
 	"\anetmask\x18\x02 \x01(\tR\anetmask\x12\x18\n" +
 	"\agateway\x18\x03 \x01(\tR\agateway\"\x1c\n" +
-	"\x1aReconfigureNetworkResponse\"l\n" +
+	"\x1aReconfigureNetworkResponse\"\x9e\x01\n" +
 	"\x0fShutdownRequest\x12\x17\n" +
 	"\async_fs\x18\x01 \x01(\bR\x06syncFs\x12#\n" +
 	"\rstop_commands\x18\x02 \x01(\bR\fstopCommands\x12\x1b\n" +
-	"\tpower_off\x18\x03 \x01(\bR\bpowerOff\"\x12\n" +
+	"\tpower_off\x18\x03 \x01(\bR\bpowerOff\x120\n" +
+	"\x14normalize_work_owner\x18\x04 \x01(\bR\x12normalizeWorkOwner\"\x12\n" +
 	"\x10ShutdownResponse*|\n" +
 	"\fCommandState\x12\x1d\n" +
 	"\x19COMMAND_STATE_UNSPECIFIED\x10\x00\x12\x19\n" +

@@ -98,8 +98,10 @@ type Server struct {
 	cleanFileBytes func() int64
 	reconfigureNet func(ctx context.Context, cidr, gateway string) error
 	nowFn          func() time.Time
-	passwdPath     string
-	workDirOwner   func() (int, int, bool)
+	passwdPath          string
+	workDirOwner        func() (int, int, bool)
+	workOwnerNeedsChown func(path string, st *syscall.Stat_t) bool
+	workOwnerChown      func(path string, uid, gid int) error
 
 	reclaimMu sync.Mutex
 
@@ -1059,8 +1061,17 @@ func (s *Server) Shutdown(ctx context.Context, req *guestdv1.ShutdownRequest) (*
 	if s.beforeSync != nil && (req.GetSyncFs() || req.GetPowerOff()) {
 		s.beforeSync(ctx)
 	}
+	if req.GetNormalizeWorkOwner() {
+		t0 := time.Now()
+		chowned, err := s.normalizeWorkDirOwner(ctx)
+		if err != nil {
+			s.log.Warn("normalize /work ownership before capture failed", "chowned", chowned, "elapsed", time.Since(t0).Round(time.Millisecond), "err", err)
+		} else if chowned > 0 || time.Since(t0) >= time.Second {
+			s.log.Info("normalized /work ownership before capture", "chowned", chowned, "elapsed", time.Since(t0).Round(time.Millisecond))
+		}
+	}
 	if req.GetSyncFs() {
-		syncFilesystems()
+		s.doSyncFS()
 	}
 	if req.GetPowerOff() && s.allowPowerOff {
 		go func() {

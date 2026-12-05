@@ -327,6 +327,10 @@ message ShutdownRequest {
   bool sync_fs = 1;
   bool stop_commands = 2;
   bool power_off = 3;
+  // When true, chown any root-owned entries under /work back to the workspace
+  // user before syncing filesystems so shared bases captured from workspaces
+  // where commands or setup steps ran sudo never hand out read-only files.
+  bool normalize_work_owner = 4;
 }
 
 message ShutdownResponse {}

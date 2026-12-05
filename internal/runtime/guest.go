@@ -59,6 +59,16 @@ func (g *GuestRuntime) Teardown(ctx context.Context, wsID string) error {
 	return g.vms.StopVM(ctx, wsID)
 }
 
+// TeardownForCapture stops wsID's VM with /work ownership normalization before
+// syncing filesystems so base captures never publish root-owned files under
+// /work (board 16212).
+func (g *GuestRuntime) TeardownForCapture(ctx context.Context, wsID string) error {
+	if capStopper, ok := g.vms.(interface{ StopVMForCapture(context.Context, string) error }); ok {
+		return capStopper.StopVMForCapture(ctx, wsID)
+	}
+	return g.vms.StopVM(ctx, wsID)
+}
+
 // IsVMRunning reports whether wsID currently has a live Firecracker VM process
 // attached.
 func (g *GuestRuntime) IsVMRunning(wsID string) bool {

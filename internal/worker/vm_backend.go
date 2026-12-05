@@ -679,13 +679,16 @@ func (b *VMBackend) trackBuild(vmID string) (untrack func()) {
 func (b *VMBackend) stopBuildVM(ctx context.Context, vmID string, syncFS bool) error {
 	timeout := 20 * time.Second
 	if syncFS {
-		// Allow full guest syscall.Sync() (SyncShutdownTimeout = 3m) plus
-		// poweroff and systemd unit cleanup before aborting.
+		// Allow full guest /work ownership normalization + syscall.Sync()
+		// (SyncShutdownTimeout = 3m) plus poweroff and systemd unit cleanup.
 		timeout = vm.DefaultSyncShutdownTimeout + 30*time.Second
 	}
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	defer cancel()
-	return b.mgr.Stop(sctx, vmID, syncFS)
+	if syncFS {
+		return b.mgr.StopForCapture(sctx, vmID)
+	}
+	return b.mgr.Stop(sctx, vmID, false)
 }
 
 // startBuildVM boots build VM vmID on cell.
@@ -1331,7 +1334,7 @@ func (b *VMBackend) CaptureWorkspaceBase(ctx context.Context, wsID, project stri
 		return nil, nil, fmt.Errorf("capture workspace %s: no cladefs cell recorded", wsID)
 	}
 	if b.mgr != nil && b.mgr.Get(wsID) != nil {
-		if err := b.mgr.Stop(ctx, wsID, true); err != nil {
+		if err := b.mgr.StopForCapture(ctx, wsID); err != nil {
 			return nil, nil, fmt.Errorf("stop VM %s before capture: %w", wsID, err)
 		}
 	}
@@ -1740,6 +1743,12 @@ func (b *VMBackend) VMExit(ctx context.Context, wsID string) (unit.VMExit, bool)
 // StopVM implements runtime.GuestResolver.
 func (b *VMBackend) StopVM(ctx context.Context, wsID string) error {
 	return b.mgr.StopVM(ctx, wsID)
+}
+
+// StopVMForCapture stops wsID's VM with /work ownership normalization before
+// syncing filesystems (board 16212).
+func (b *VMBackend) StopVMForCapture(ctx context.Context, wsID string) error {
+	return b.mgr.StopForCapture(ctx, wsID)
 }
 
 // ConsoleTail returns the last maxBytes of wsID's VM console log (trimmed to

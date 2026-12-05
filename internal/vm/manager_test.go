@@ -19,6 +19,9 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
+	guestdv1 "github.com/semistrict/hotbed/internal/gen/guestd/v1"
 	"github.com/semistrict/hotbed/internal/guestd"
 )
 
@@ -1236,5 +1239,80 @@ func TestUpdateConfigPreservesAllHostBridgeSocks(t *testing.T) {
 		if actual := grv.FieldByName(name).String(); actual != want {
 			t.Errorf("UpdateConfig cleared Config.%s: got %q, want %q", name, actual, want)
 		}
+	}
+}
+
+func TestManagerStopForCaptureSetsNormalizeWorkOwner(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	var gotReqs []*guestdv1.ShutdownRequest
+
+	sock := filepath.Join(shortSockDir(t), "guestd-cap.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/guestd.v1.GuestService/Health", func(w http.ResponseWriter, r *http.Request) {
+		b, _ := proto.Marshal(&guestdv1.HealthResponse{})
+		w.Header().Set("Content-Type", "application/proto")
+		_, _ = w.Write(b)
+	})
+	mux.HandleFunc("/guestd.v1.GuestService/Shutdown", func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req guestdv1.ShutdownRequest
+		_ = proto.Unmarshal(body, &req)
+		mu.Lock()
+		gotReqs = append(gotReqs, &req)
+		mu.Unlock()
+		b, _ := proto.Marshal(&guestdv1.ShutdownResponse{})
+		w.Header().Set("Content-Type", "application/proto")
+		_, _ = w.Write(b)
+	})
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		_ = ln.Close()
+	})
+	dialer := func(string) guestd.DialFunc {
+		return guestd.UnixMapDialer(map[uint32]string{guestd.ControlPort: sock})
+	}
+
+	mgr, err := NewManager(Config{
+		RunDir:              t.TempDir(),
+		DisableNetwork:      true,
+		BootTimeout:         5 * time.Second,
+		ShutdownTimeout:     100 * time.Millisecond,
+		SyncShutdownTimeout: 2 * time.Second,
+	}, WithVMM(newFakeVMM()), WithDialerFactory(dialer))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := t.Context()
+	if _, err := mgr.Start(ctx, LaunchSpec{ID: "ws-normal", CellHostPath: "0/1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Stop(ctx, "ws-normal", true); err != nil {
+		t.Fatalf("Stop(syncFS=true): %v", err)
+	}
+	if _, err := mgr.Start(ctx, LaunchSpec{ID: "ws-capture", CellHostPath: "0/2"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.StopForCapture(ctx, "ws-capture"); err != nil {
+		t.Fatalf("StopForCapture: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(gotReqs) != 2 {
+		t.Fatalf("Shutdown RPCs = %d, want 2", len(gotReqs))
+	}
+	if !gotReqs[0].GetSyncFs() || gotReqs[0].GetNormalizeWorkOwner() {
+		t.Errorf("normal Stop req = %+v, want SyncFs=true NormalizeWorkOwner=false", gotReqs[0])
+	}
+	if !gotReqs[1].GetSyncFs() || !gotReqs[1].GetNormalizeWorkOwner() {
+		t.Errorf("StopForCapture req = %+v, want SyncFs=true NormalizeWorkOwner=true", gotReqs[1])
 	}
 }

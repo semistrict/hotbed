@@ -298,13 +298,29 @@ func (e *Engine) retireVMs(ctx context.Context) {
 		}
 		e.mu.Lock()
 		why := e.retireReasonLocked(w)
+		forCapture := w.capturePending || w.promoteChecking || w.rec.CaptureBase
 		e.mu.Unlock()
 		if why == "" {
 			w.vm.Unlock()
 			continue
 		}
-		tctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		err := e.cfg.Runtime.Teardown(tctx, wsID)
+		stopTimeout := 30 * time.Second
+		if forCapture {
+			// Allow extra headroom for parallel /work ownership normalization
+			// before filesystem sync on workspaces headed for base capture.
+			stopTimeout = 2 * time.Minute
+		}
+		tctx, cancel := context.WithTimeout(ctx, stopTimeout)
+		var err error
+		if forCapture {
+			if capRT, ok := e.cfg.Runtime.(interface{ TeardownForCapture(context.Context, string) error }); ok {
+				err = capRT.TeardownForCapture(tctx, wsID)
+			} else {
+				err = e.cfg.Runtime.Teardown(tctx, wsID)
+			}
+		} else {
+			err = e.cfg.Runtime.Teardown(tctx, wsID)
+		}
 		cancel()
 		if err != nil && !vmUp(wsID) {
 			// It is gone all the same (only its guest's sync failed): the

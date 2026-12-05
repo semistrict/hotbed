@@ -1,0 +1,112 @@
+package guestd
+
+import (
+	"os"
+	"path/filepath"
+	"slices"
+	"sync"
+	"syscall"
+	"testing"
+
+	guestdv1 "github.com/semistrict/hotbed/internal/gen/guestd/v1"
+)
+
+// Regression test for board 16212: Shutdown(NormalizeWorkOwner=true) walks
+// /work in parallel before syncing filesystems, chowning only root-owned
+// entries (including nested directories, files, and symlinks without following
+// symlink targets) back to the workspace user.
+func TestShutdownNormalizeWorkOwnerChownsRootEntriesBeforeSync(t *testing.T) {
+	workDir := t.TempDir()
+	outsideDir := t.TempDir()
+
+	rootDir := filepath.Join(workDir, "cladefs", "target", "debug", "build", "cladefs_config", "hash", "fingerprint")
+	if err := os.MkdirAll(rootDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rootFile := filepath.Join(rootDir, "lib-cladefs_config")
+	if err := os.WriteFile(rootFile, []byte("fp"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	userFile := filepath.Join(workDir, "cladefs", "Cargo.toml")
+	if err := os.WriteFile(userFile, []byte("[workspace]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outsideFile := filepath.Join(outsideDir, "secret")
+	if err := os.WriteFile(outsideFile, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rootLink := filepath.Join(workDir, "cladefs", "target", "link-outside")
+	if err := os.Symlink(outsideFile, rootLink); err != nil {
+		t.Fatal(err)
+	}
+
+	rootOwned := map[string]bool{
+		rootDir:  true,
+		rootFile: true,
+		rootLink: true,
+	}
+
+	passwd := filepath.Join(t.TempDir(), "passwd")
+	if err := os.WriteFile(passwd, []byte("root:x:0:0:root:/root:/bin/bash\nhotbed:x:1001:1001::/work/.hotbed/home:/bin/bash\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var events []string
+	var chownedPaths []string
+
+	srv, err := NewServer(ServerConfig{
+		WorkDir:  workDir,
+		StateDir: t.TempDir(),
+		RunDir:   t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.passwdPath = passwd
+	srv.workOwnerNeedsChown = func(path string, _ *syscall.Stat_t) bool {
+		return rootOwned[path]
+	}
+	srv.workOwnerChown = func(path string, uid, gid int) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if uid != 1001 || gid != 1001 {
+			t.Errorf("lchown(%s) got (%d,%d), want (1001,1001)", path, uid, gid)
+		}
+		chownedPaths = append(chownedPaths, path)
+		events = append(events, "chown:"+filepath.Base(path))
+		return nil
+	}
+	srv.syncFS = func() {
+		mu.Lock()
+		defer mu.Unlock()
+		events = append(events, "syncfs")
+	}
+
+	// Normal shutdown without NormalizeWorkOwner must NOT walk/chown /work.
+	if _, err := srv.Shutdown(t.Context(), &guestdv1.ShutdownRequest{SyncFs: true}); err != nil {
+		t.Fatalf("Shutdown(SyncFs=true): %v", err)
+	}
+	if len(chownedPaths) != 0 {
+		t.Fatalf("unexpected chowns without NormalizeWorkOwner: %v", chownedPaths)
+	}
+
+	// Capture shutdown with NormalizeWorkOwner=true must chown all root-owned
+	// entries (and only those) BEFORE syncFS runs.
+	events = nil
+	if _, err := srv.Shutdown(t.Context(), &guestdv1.ShutdownRequest{
+		SyncFs:             true,
+		NormalizeWorkOwner: true,
+	}); err != nil {
+		t.Fatalf("Shutdown(NormalizeWorkOwner=true): %v", err)
+	}
+	slices.Sort(chownedPaths)
+	want := []string{rootDir, rootFile, rootLink}
+	slices.Sort(want)
+	if !slices.Equal(chownedPaths, want) {
+		t.Fatalf("chowned = %v, want %v", chownedPaths, want)
+	}
+	if len(events) == 0 || events[len(events)-1] != "syncfs" {
+		t.Fatalf("events = %v, want syncfs after all chowns", events)
+	}
+}

@@ -121,9 +121,16 @@ func isReservedRunDirName(name string) bool {
 }
 
 type stopOp struct {
-	done   chan struct{}
-	syncFS bool
-	err    error
+	done               chan struct{}
+	syncFS             bool
+	normalizeWorkOwner bool
+	err                error
+}
+
+// StopOptions configures how Manager.StopWithOptions shuts down a VM.
+type StopOptions struct {
+	SyncFS             bool
+	NormalizeWorkOwner bool
 }
 
 // Manager launches, tracks, reconnects, and tears down VMs, which its VMM
@@ -862,7 +869,19 @@ func (m *Manager) forceStopUnit(ctx context.Context, unitName string) error {
 // dirty page cache synchronously and returns an error (after still stopping and
 // cleaning up Firecracker) if the guest sync could not complete — preventing
 // callers from snapshotting a half-flushed cell to R2. Idempotent if not tracked.
-func (m *Manager) Stop(ctx context.Context, id string, syncFS bool) (retErr error) {
+func (m *Manager) Stop(ctx context.Context, id string, syncFS bool) error {
+	return m.StopWithOptions(ctx, id, StopOptions{SyncFS: syncFS})
+}
+
+// StopForCapture stops id's VM with both filesystem sync and /work ownership
+// normalization so shared bases captured from workspaces where commands or
+// setup steps ran sudo never publish root-owned files under /work (board 16212).
+func (m *Manager) StopForCapture(ctx context.Context, id string) error {
+	return m.StopWithOptions(ctx, id, StopOptions{SyncFS: true, NormalizeWorkOwner: true})
+}
+
+func (m *Manager) StopWithOptions(ctx context.Context, id string, opts StopOptions) (retErr error) {
+	syncFS := opts.SyncFS
 	m.mu.Lock()
 	if op, ok := m.stopping[id]; ok {
 		m.mu.Unlock()
@@ -874,6 +893,9 @@ func (m *Manager) Stop(ctx context.Context, id string, syncFS bool) (retErr erro
 			if syncFS && !op.syncFS {
 				return fmt.Errorf("vm %s: stopped without guest sync by concurrent stop", id)
 			}
+			if opts.NormalizeWorkOwner && !op.normalizeWorkOwner {
+				return fmt.Errorf("vm %s: stopped without /work ownership normalization by concurrent stop", id)
+			}
 			return nil
 		case <-ctx.Done():
 			return ctx.Err()
@@ -884,7 +906,7 @@ func (m *Manager) Stop(ctx context.Context, id string, syncFS bool) (retErr erro
 		m.mu.Unlock()
 		return nil
 	}
-	op := &stopOp{done: make(chan struct{}), syncFS: syncFS}
+	op := &stopOp{done: make(chan struct{}), syncFS: syncFS, normalizeWorkOwner: opts.NormalizeWorkOwner}
 	m.stopping[id] = op
 	m.mu.Unlock()
 	defer func() {
@@ -908,9 +930,10 @@ func (m *Manager) Stop(ctx context.Context, id string, syncFS bool) (retErr erro
 			rpcTimeout := max(m.cfg.SyncShutdownTimeout, m.cfg.ShutdownTimeout)
 			sctx, cancel := context.WithTimeout(ctx, rpcTimeout)
 			if err := inst.Client.Shutdown(sctx, &guestdv1.ShutdownRequest{
-				SyncFs:       true,
-				StopCommands: true,
-				PowerOff:     true,
+				SyncFs:             true,
+				StopCommands:       true,
+				PowerOff:           true,
+				NormalizeWorkOwner: opts.NormalizeWorkOwner,
 			}); err != nil {
 				syncErr = fmt.Errorf("guest shutdown/sync failed: %w", err)
 				slog.Error("vm guest sync/shutdown failed before stop", "vm", id, "timeout", rpcTimeout, "err", err)
