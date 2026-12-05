@@ -135,7 +135,8 @@ func (e *Engine) startREAPI() (*workerREAPI, error) {
 			if st == nil {
 				return nil
 			}
-			return reapi.NewCladeFSPackedCAS(st.CasClient())
+			_, inc, _, _ := b.HeartbeatMeta()
+			return reapi.NewCladeFSPackedCASWithEpoch(st.CasClient(), inc)
 		}
 	}
 	cas, err := reapi.NewCAS(reapi.CASConfig{
@@ -180,7 +181,8 @@ func (e *Engine) startREAPI() (*workerREAPI, error) {
 				if st == nil {
 					return nil
 				}
-				return cladefsEROFSAdapter{store: st}
+				_, inc, _, _ := b.HeartbeatMeta()
+				return cladefsEROFSAdapter{store: st, incarnation: inc}
 			},
 			Remote:       objStore,
 			RemotePrefix: remotePrefix,
@@ -329,12 +331,13 @@ func (e *Engine) cladefsPeerAddr() string {
 	return ""
 }
 
-// cladefsEROFSAdapter is a value-type adapter (so interface equality tracks
-// the underlying *cladefs.Store pointer across daemon reconnects) exposing
-// cladefsd's raw image import and read-only ublk MountDisk/UnmountDisk RPCs to
-// reapi.CladeFSEROFSMounter.
+// cladefsEROFSAdapter is a value-type adapter whose interface equality tracks
+// both the underlying *cladefs.Store pointer and cladefsd's incarnation epoch,
+// so a machined restart over a persistent gRPC connection invalidates stale
+// /dev/ublkbN mounts.
 type cladefsEROFSAdapter struct {
-	store *cladefs.Store
+	store       *cladefs.Store
+	incarnation uint64
 }
 
 func (a cladefsEROFSAdapter) PickRoot() string {

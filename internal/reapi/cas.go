@@ -54,11 +54,13 @@ type CAS struct {
 	remotePrefix string
 	maxBytes     uint64
 
-	packedProvider func() PackedCAS
-	packedMu       sync.Mutex
-	packedReady    PackedCAS // probed and confirmed serving cladefs.cas.v1
-	packedUnavail  PackedCAS // probed/observed Unimplemented on this daemon
-	packedWarned   bool
+	packedProvider  func() PackedCAS
+	packedMu        sync.Mutex
+	packedReady     PackedCAS // probed and confirmed serving cladefs.cas.v1
+	packedUnavail   PackedCAS // probed/observed Unimplemented on this daemon
+	packedUnavailAt time.Time
+	packedWarned    bool
+	packedRetryTTL  time.Duration // default 30s; re-probe Unimplemented even if client pointer unchanged
 
 	dlGroup   singleflight.Group
 	ulGroup   singleflight.Group
@@ -141,6 +143,7 @@ func NewCAS(cfg CASConfig) (*CAS, error) {
 		remotePrefix:   prefix,
 		maxBytes:       maxBytes,
 		packedProvider: cfg.PackedCASProvider,
+		packedRetryTTL: 30 * time.Second,
 		now:            time.Now,
 		remoteKnown:    make(map[string]time.Time, 4096),
 		touched:        make(map[string]time.Time, 4096),
@@ -169,23 +172,26 @@ func (c *CAS) livePackedCAS() PackedCAS {
 		c.packedMu.Unlock()
 		return p
 	}
-	if c.packedUnavail != nil && c.packedUnavail == p {
+	if c.packedUnavail != nil && c.packedUnavail == p && c.now().Sub(c.packedUnavailAt) < c.packedRetryTTL {
 		c.packedMu.Unlock()
 		return nil
 	}
 	if c.packedUnavail != nil && c.packedUnavail != p {
 		c.packedUnavail = nil
+		c.packedUnavailAt = time.Time{}
 		c.packedWarned = false
 	}
 	c.packedMu.Unlock()
 
-	probeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	probeCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
 	_, err := p.FindMissingBlobs(probeCtx, nil)
 	if err == nil {
 		c.packedMu.Lock()
 		c.packedReady = p
 		c.packedUnavail = nil
+		c.packedUnavailAt = time.Time{}
+		c.packedWarned = false
 		c.packedMu.Unlock()
 		return p
 	}
@@ -201,6 +207,7 @@ func (c *CAS) markPackedUnavailable(p PackedCAS, err error) {
 		c.packedReady = nil
 	}
 	c.packedUnavail = p
+	c.packedUnavailAt = c.now()
 	shouldLog := !c.packedWarned
 	c.packedWarned = true
 	c.packedMu.Unlock()

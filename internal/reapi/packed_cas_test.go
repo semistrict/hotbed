@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	re "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
@@ -679,6 +680,32 @@ func TestPackedCASFallbackAndReconnectRecovery(t *testing.T) {
 	// on daemons without [cas] before any action runs.
 	if cas.HasPackedCAS() {
 		t.Fatal("HasPackedCAS() = true on daemon returning Unimplemented, want false")
+	}
+
+	// Regression: when machined restarts over the SAME persistent Unix-socket
+	// gRPC connection with [cas] newly enabled, the Unimplemented latch must
+	// expire after packedRetryTTL and re-probe cleanly.
+	now := time.Now()
+	cas.now = func() time.Time { return now }
+	cas.packedMu.Lock()
+	cas.packedUnavailAt = now
+	cas.packedMu.Unlock()
+	oldDaemon.setUnavailable(false)
+	if cas.HasPackedCAS() {
+		t.Fatal("HasPackedCAS() = true before retry TTL elapsed, want cached false")
+	}
+	now = now.Add(cas.packedRetryTTL + time.Second)
+	if !cas.HasPackedCAS() {
+		t.Fatal("HasPackedCAS() = false after retry TTL elapsed on re-enabled daemon, want true")
+	}
+	// Reset back to unavailable to verify reconnect-driven latch clear too.
+	oldDaemon.setUnavailable(true)
+	cas.packedMu.Lock()
+	cas.packedReady = nil
+	cas.packedUnavail = nil
+	cas.packedMu.Unlock()
+	if cas.HasPackedCAS() {
+		t.Fatal("HasPackedCAS() = true after re-disabling oldDaemon, want false")
 	}
 
 	// While oldDaemon returns Unimplemented, PutBytes falls back cleanly to direct R2.

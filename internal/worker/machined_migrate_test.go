@@ -111,6 +111,7 @@ func TestPatchMachinedUnitCapabilities(t *testing.T) {
 	for _, want := range []string{
 		"User=root\n",
 		"Group=root\n",
+		"AmbientCapabilities=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_SETUID CAP_SETGID CAP_MKNOD CAP_SYS_PTRACE\n",
 		"CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_SETUID CAP_SETGID CAP_MKNOD CAP_SYS_PTRACE\n",
 		"NoNewPrivileges=yes\n",
 	} {
@@ -118,13 +119,25 @@ func TestPatchMachinedUnitCapabilities(t *testing.T) {
 			t.Fatalf("missing %q in patched unit:\n%s", want, patched)
 		}
 	}
-	for _, forbid := range []string{"User=cladefsd", "Group=cladefsd", "SupplementaryGroups=kvm", "AmbientCapabilities="} {
+	for _, forbid := range []string{"User=cladefsd", "Group=cladefsd", "SupplementaryGroups=kvm"} {
 		if strings.Contains(patched, forbid) {
 			t.Fatalf("patched unit still contains %q:\n%s", forbid, patched)
 		}
 	}
 	if again, changedAgain := patchMachinedUnitCapabilities(patched); changedAgain || again != patched {
 		t.Fatalf("expected idempotent second call, got changed=%v:\n%s", changedAgain, again)
+	}
+
+	// Regression: a User=root unit missing AmbientCapabilities (systemd 255+
+	// drops CAP_SETUID from CapEff under NoNewPrivileges + seccomp without it)
+	// must have AmbientCapabilities restored.
+	noAmbient := "[Service]\nUser=root\nGroup=root\nCapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN CAP_SETUID CAP_SETGID CAP_MKNOD CAP_SYS_PTRACE\nNoNewPrivileges=yes\n"
+	restored, changedNoAmb := patchMachinedUnitCapabilities(noAmbient)
+	if !changedNoAmb || !strings.Contains(restored, "AmbientCapabilities=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN CAP_SETUID CAP_SETGID CAP_MKNOD CAP_SYS_PTRACE\n") {
+		t.Fatalf("expected AmbientCapabilities restored (changed=%v):\n%s", changedNoAmb, restored)
+	}
+	if again, changedAgain := patchMachinedUnitCapabilities(restored); changedAgain || again != restored {
+		t.Fatalf("expected idempotent restored unit, got changed=%v:\n%s", changedAgain, again)
 	}
 
 	// A freshly rendered unit must already satisfy the patcher with changed=false.

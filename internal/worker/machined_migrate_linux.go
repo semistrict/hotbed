@@ -51,6 +51,13 @@ func ensureLinuxMachined(
 			if out, err := exec.CommandContext(ctx, "systemctl", "daemon-reload").CombinedOutput(); err != nil {
 				return remote, fmt.Errorf("systemctl daemon-reload: %w (%s)", err, strings.TrimSpace(string(out)))
 			}
+			// Never interrupt live Firecracker VMs during a worker restart: if
+			// machined is already running with live Firecracker children, defer
+			// restarting machined until the next idle restart / system upgrade.
+			if isUnixSocket(sock) && hasLiveFirecrackerProcesses(ctx) {
+				slog.Info("machined.service updated; deferring restart while Firecracker VMs are live")
+				return remote, nil
+			}
 			if out, err := exec.CommandContext(ctx, "systemctl", "restart", defaultCladefsdService).CombinedOutput(); err != nil {
 				return remote, fmt.Errorf("restart %s: %w (%s)", defaultCladefsdService, err, strings.TrimSpace(string(out)))
 			}
@@ -208,6 +215,32 @@ func ensureLinuxMachined(
 func isUnixSocket(path string) bool {
 	fi, err := os.Stat(path)
 	return err == nil && fi.Mode()&os.ModeSocket != 0
+}
+
+// hasLiveFirecrackerProcesses reports whether any Firecracker VMM process is
+// currently running on the host (checking /proc/*/comm so it matches both
+// host-path and pivot_root /firecracker binaries without spawning subprocesses).
+func hasLiveFirecrackerProcesses(_ context.Context) bool {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return true // fail safe: assume live VMs rather than restarting machined blindly
+	}
+	for _, ent := range entries {
+		if !ent.IsDir() {
+			continue
+		}
+		if _, err := strconv.Atoi(ent.Name()); err != nil {
+			continue
+		}
+		comm, err := os.ReadFile(filepath.Join("/proc", ent.Name(), "comm"))
+		if err != nil {
+			continue
+		}
+		if strings.TrimSpace(string(comm)) == "firecracker" {
+			return true
+		}
+	}
+	return false
 }
 
 func waitForUnixSocket(ctx context.Context, path string, timeout time.Duration) error {

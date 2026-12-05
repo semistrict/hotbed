@@ -165,15 +165,30 @@ func renderMachinedUnitFromLegacy(cfg legacyCladefsdConfig, sock, images, helper
 }
 
 // patchMachinedUnitCapabilities upgrades an existing Linux machined.service
-// unit to run as User=root / Group=root with the CapabilityBoundingSet
-// required by machined's per-VM Firecracker pivot_root + UID/GID jail
-// (cladefs board 15772), isolated TAP/netns, and read-only ublk devices.
-// Returns the updated unit text and whether any change was made.
+// unit to run as User=root / Group=root with both AmbientCapabilities and
+// CapabilityBoundingSet containing all hostunit.MachinedCapabilities required
+// by machined's per-VM Firecracker pivot_root + UID/GID jail (cladefs board
+// 15772), isolated TAP/netns, and read-only ublk devices. AmbientCapabilities
+// is required even for User=root on systemd 255+ when NoNewPrivileges=yes is
+// combined with seccomp directives so sd-executor does not strip CAP_SETUID
+// from CapEff. Returns the updated unit text and whether any change was made.
 func patchMachinedUnitCapabilities(unit string) (string, bool) {
 	lines := strings.Split(unit, "\n")
-	out := make([]string, 0, len(lines))
+	out := make([]string, 0, len(lines)+1)
 	changed := false
 	section := ""
+	hasAmbient := false
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+			section = trimmed
+			continue
+		}
+		if section == "[Service]" && strings.HasPrefix(trimmed, "AmbientCapabilities=") {
+			hasAmbient = true
+		}
+	}
+	section = ""
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
@@ -199,8 +214,18 @@ func patchMachinedUnitCapabilities(unit string) (string, bool) {
 				changed = true
 				continue
 			case strings.HasPrefix(trimmed, "AmbientCapabilities="):
-				changed = true
-				continue
+				have := strings.Fields(strings.SplitN(trimmed, "=", 2)[1])
+				updated := append([]string(nil), have...)
+				for _, cap := range hostunit.MachinedCapabilities {
+					if !slices.Contains(updated, cap) {
+						updated = append(updated, cap)
+						changed = true
+					}
+				}
+				if len(updated) != len(have) {
+					out = append(out, "AmbientCapabilities="+strings.Join(updated, " "))
+					continue
+				}
 			case strings.HasPrefix(trimmed, "CapabilityBoundingSet="):
 				have := strings.Fields(strings.SplitN(trimmed, "=", 2)[1])
 				updated := append([]string(nil), have...)
@@ -209,6 +234,11 @@ func patchMachinedUnitCapabilities(unit string) (string, bool) {
 						updated = append(updated, cap)
 						changed = true
 					}
+				}
+				if !hasAmbient {
+					out = append(out, "AmbientCapabilities="+strings.Join(updated, " "))
+					hasAmbient = true
+					changed = true
 				}
 				if len(updated) != len(have) {
 					out = append(out, "CapabilityBoundingSet="+strings.Join(updated, " "))

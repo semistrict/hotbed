@@ -89,18 +89,27 @@ type PackedCAS interface {
 }
 
 // CladeFSPackedCAS adapts a cladefs.cas.v1.CasClient to PackedCAS. It is a
-// value type so interface equality compares the underlying gRPC client pointer
-// across cladefsd reconnects.
+// value type whose interface equality compares both the underlying gRPC client
+// pointer and the cladefsd incarnation epoch, so a machined restart over the
+// same persistent Unix-socket ClientConn invalidates cached availability state.
 type CladeFSPackedCAS struct {
 	client casv1.CasClient
+	epoch  uint64
 }
 
 // NewCladeFSPackedCAS wraps a cladefs.cas.v1.CasClient as a PackedCAS.
 func NewCladeFSPackedCAS(client casv1.CasClient) PackedCAS {
+	return NewCladeFSPackedCASWithEpoch(client, 0)
+}
+
+// NewCladeFSPackedCASWithEpoch wraps a cladefs.cas.v1.CasClient tagged with
+// cladefsd's incarnation epoch so daemon restarts over a persistent gRPC
+// connection trigger an immediate re-probe.
+func NewCladeFSPackedCASWithEpoch(client casv1.CasClient, epoch uint64) PackedCAS {
 	if client == nil {
 		return nil
 	}
-	return CladeFSPackedCAS{client: client}
+	return CladeFSPackedCAS{client: client, epoch: epoch}
 }
 
 func toCasDigest(d *re.Digest) (*casv1.Digest, error) {

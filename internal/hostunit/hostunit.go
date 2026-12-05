@@ -177,8 +177,14 @@ func SystemdMachinedUnit(opts MachinedUnitOptions) string {
 	caps := strings.Join(MachinedCapabilities, " ")
 	if user != "root" {
 		b.WriteString("SupplementaryGroups=kvm\n")
-		fmt.Fprintf(&b, "AmbientCapabilities=%s\n", caps)
 	}
+	// AmbientCapabilities must mirror CapabilityBoundingSet even when User=root:
+	// on systemd 255+ (Ubuntu 24.04), combining NoNewPrivileges=yes with seccomp
+	// directives (ProtectKernelTunables, ProtectKernelModules, RestrictRealtime,
+	// LockPersonality) without AmbientCapabilities causes sd-executor to strip
+	// CAP_SETUID from CapEff/CapPrm, breaking machined's per-VM Firecracker
+	// setresuid() jail drop with EPERM.
+	fmt.Fprintf(&b, "AmbientCapabilities=%s\n", caps)
 	fmt.Fprintf(&b, "CapabilityBoundingSet=%s\n", caps)
 	b.WriteString("RuntimeDirectory=machined\n")
 	b.WriteString("RuntimeDirectoryMode=0750\n")
