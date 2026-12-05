@@ -367,6 +367,10 @@ func (s *Server) StartCommand(_ context.Context, req *guestdv1.StartCommandReque
 	uid, gid := s.resolveIdentity(req.GetUser(), int(req.Uid), int(req.Gid))
 	runtimeDir := s.ensureRuntimeDir(uid, gid)
 	env := s.withResolvedRuntimeEnv(req.Env, int(req.Uid), uid, runtimeDir)
+	if u := req.GetUser(); u != "" {
+		env = withEnvDefault(env, "USER", u)
+		env = withEnvDefault(env, "LOGNAME", u)
+	}
 	cmd, err := commandWithEnv(req.Argv, env)
 	if err != nil {
 		_ = logFile.Close()

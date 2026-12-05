@@ -438,3 +438,54 @@ jobs:
 		t.Fatalf("commit_count = %q, want 2", res.Outputs["commit_count"])
 	}
 }
+
+// Regression test for board 16093: USER and LOGNAME must match the process UID
+// (`id -un`) inside CI steps even when the parent environment has USER empty or
+// mismatched, so `sudo chown "$USER"` and `sudo setfacl -m "u:$USER:rw"` work.
+func TestExecuteJobSetsUserMatchingUID(t *testing.T) {
+	t.Setenv("USER", "")
+	t.Setenv("LOGNAME", "")
+	tmp := t.TempDir()
+	wfYAML := `
+name: UserCheck
+on: workflow_dispatch
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      env_user: ${{ steps.u.outputs.env_user }}
+      env_logname: ${{ steps.u.outputs.env_logname }}
+      id_user: ${{ steps.u.outputs.id_user }}
+    steps:
+      - id: u
+        run: |
+          echo "env_user=$USER" >> "$GITHUB_OUTPUT"
+          echo "env_logname=$LOGNAME" >> "$GITHUB_OUTPUT"
+          echo "id_user=$(id -un)" >> "$GITHUB_OUTPUT"
+`
+	var stdout, stderr bytes.Buffer
+	res := ExecuteJob(context.Background(), JobSpec{
+		RunID:        "ci-user-1",
+		JobID:        "ci-user-1/check",
+		JobKey:       "check",
+		Attempt:      1,
+		Repo:         "cladefs",
+		Ref:          "refs/heads/main",
+		Event:        "workflow_dispatch",
+		WorkflowYAML: wfYAML,
+		WorkDir:      tmp,
+	}, &stdout, &stderr)
+	if res.Conclusion != "success" {
+		t.Fatalf("conclusion = %q (err=%q)\nstdout:\n%s\nstderr:\n%s", res.Conclusion, res.ErrorMsg, stdout.String(), stderr.String())
+	}
+	want := res.Outputs["id_user"]
+	if want == "" {
+		t.Fatal("id -un returned empty string")
+	}
+	if got := res.Outputs["env_user"]; got != want {
+		t.Fatalf("USER = %q, want id -un %q", got, want)
+	}
+	if got := res.Outputs["env_logname"]; got != want {
+		t.Fatalf("LOGNAME = %q, want id -un %q", got, want)
+	}
+}

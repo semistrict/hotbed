@@ -23,6 +23,7 @@ import {
 	BoardService,
 	BoardTaskState,
 	CheckpointSchema,
+	CIService,
 	CladefsCellSchema,
 	ClusterService,
 	CommandChangeSchema,
@@ -139,6 +140,7 @@ function ownerClients(extraHeaders?: Record<string, string>) {
 		board: createClient(BoardService, transport),
 		schedules: createClient(ScheduleService, transport),
 		gitauth: createClient(GitAuthService, transport),
+		ci: createClient(CIService, transport),
 	};
 }
 
@@ -1222,6 +1224,67 @@ describe("Cloudflare Workers single-DO hotbed controller", () => {
 		} finally {
 			tunnel.close();
 		}
+	});
+
+	it("persists exclude_jobs on registered CI workflows and omits excluded jobs on trigger", async () => {
+		const owner = ownerClients();
+		await owner.cluster.putRepo({
+			repo: create(RepoSchema, {
+				id: "ci-exclude-demo",
+				url: "https://github.com/org/ci-exclude-demo.git",
+				branch: "main",
+			}),
+		});
+		const wfYaml = `
+name: CI
+on: workflow_dispatch
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo lint
+  test:
+    needs: lint
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo test
+  macos:
+    runs-on: macos-15
+    steps:
+      - run: echo macos
+`;
+		const reg = await owner.ci.registerCIWorkflow({
+			name: "ci",
+			project: "ci-exclude-demo",
+			repo: "ci-exclude-demo",
+			workflowYaml: wfYaml,
+		});
+		expect(reg.excludeJobs).toEqual([]);
+
+		// Unknown excluded job is rejected upfront.
+		await expect(
+			owner.ci.registerCIWorkflow({
+				name: "ci",
+				project: "ci-exclude-demo",
+				excludeJobs: ["nonexistent"],
+			}),
+		).rejects.toThrow(/excluded job "nonexistent" not found/);
+
+		// Updating exclude_jobs without re-passing workflowYaml preserves the stored YAML.
+		const updated = await owner.ci.registerCIWorkflow({
+			name: "ci",
+			project: "ci-exclude-demo",
+			excludeJobs: ["macos"],
+		});
+		expect(updated.excludeJobs).toEqual(["macos"]);
+		expect(updated.jobKeys).toEqual(["lint", "test", "macos"]);
+
+		const run = await owner.ci.triggerCIWorkflow({
+			name: "ci",
+			project: "ci-exclude-demo",
+		});
+		const detail = await owner.ci.getCIRun({ runId: run.id });
+		expect(detail.jobs.map((j) => j.jobKey)).toEqual(["lint", "test"]);
 	});
 
 	it("auto-runs Drizzle migrations on DO boot and removes retired /admin/import", async () => {

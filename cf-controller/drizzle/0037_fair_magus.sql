@@ -1,0 +1,1 @@
+ALTER TABLE `ci_workflows` ADD `exclude_jobs_json` text DEFAULT '[]' NOT NULL;

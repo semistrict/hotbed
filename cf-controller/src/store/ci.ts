@@ -169,6 +169,7 @@ export class CIStore {
 					jobCount: row.jobCount,
 					matrixJobCount: row.matrixJobCount,
 					jobKeysJson: row.jobKeysJson,
+					excludeJobsJson: row.excludeJobsJson,
 					nextAt: row.nextAt,
 					updatedAt: row.updatedAt,
 				},

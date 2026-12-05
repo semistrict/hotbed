@@ -1043,6 +1043,10 @@ func (e *Engine) admit(ctx context.Context) {
 	var ahead, holder *command
 	for _, c := range waiting {
 		e.mu.Lock()
+		if e.restarting || ctx.Err() != nil {
+			e.mu.Unlock()
+			return
+		}
 		if c.cmd().State != queued || c.stopping || c.intervening {
 			e.mu.Unlock()
 			continue // stopped meanwhile
@@ -1233,9 +1237,21 @@ func (e *Engine) admit(ctx context.Context) {
 		}
 		e.mu.Lock()
 		if err != nil {
-			slog.Error("start command", "command", cmdID, "err", err)
 			stopping := c.stopping
 			alreadyEnded := !api.Live(c.cmd().State)
+			if !alreadyEnded && !stopping && ctx.Err() != nil {
+				// The worker is shutting down (e.g. restarting for an upgrade):
+				// leave the command queued so the next worker process starts it
+				// cleanly instead of failing it with context.Canceled (#16091).
+				slog.Info("deferring command start across worker shutdown", "command", cmdID, "err", err)
+				finishAdmit()
+				e.mu.Unlock()
+				if madeTmp {
+					removeTmp(volPath, cmdID)
+				}
+				return
+			}
+			slog.Error("start command", "command", cmdID, "err", err)
 			if !alreadyEnded && !stopping {
 				wsID := c.cmd().WorkspaceId
 				if w, ok := e.workspaces[wsID]; ok && errors.Is(err, errNoWorkspaceCell) && w.ws().State != released {
@@ -1777,7 +1793,11 @@ func (e *Engine) inRootfs(spec *unit.Spec, volPath string) {
 // have them, in a rootfs or a VM: their home, and git and gh pointed at
 // the worker's git credentials at gitauth.ChrootDir.
 func (e *Engine) workspaceEnv(env, pathPrefix []string) ([]string, []string) {
+	user, _, _ := e.guestIdentity()
 	env = append(env, "HOME="+e.chrootHome())
+	if user != "" {
+		env = append(env, "USER="+user, "LOGNAME="+user)
+	}
 	if e.gitAuth != nil {
 		env = append(e.gitAuth.ChrootEnv(), env...)
 		pathPrefix = append([]string{gitauth.ChrootDir + "/bin"}, pathPrefix...)

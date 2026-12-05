@@ -1052,6 +1052,7 @@ export const ciWorkflows = sqliteTable(
 		jobCount: integer("job_count").notNull().default(0),
 		matrixJobCount: integer("matrix_job_count").notNull().default(0),
 		jobKeysJson: text("job_keys_json").notNull().default("[]"),
+		excludeJobsJson: text("exclude_jobs_json").notNull().default("[]"),
 		nextAt: integer("next_at").notNull().default(0),
 		lastRunId: text("last_run_id").notNull().default(""),
 		lastRunAt: integer("last_run_at").notNull().default(0),

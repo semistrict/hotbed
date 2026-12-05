@@ -9311,7 +9311,7 @@ service CIService {
     option (command) = {
       name: "ci register"
       session: true
-      format: "{{.project}}/{{.name}}  {{.workflowName}}  jobs={{.jobCount}} (matrix={{.matrixJobCount}}){{if .paused}}  [paused]{{end}}{{with .workflowFile}}  file={{.}}{{end}}\n"
+      format: "{{.project}}/{{.name}}  {{.workflowName}}  jobs={{.jobCount}} (matrix={{.matrixJobCount}}){{with .excludeJobs}}  exclude={{join \",\" .}}{{end}}{{if .paused}}  [paused]{{end}}{{with .workflowFile}}  file={{.}}{{end}}\n"
     };
   }
 
@@ -9322,7 +9322,7 @@ service CIService {
       name: "ci workflows"
       session: true
       read_only: true
-      format: "{{range .workflows}}{{pad 16 .name}}  {{pad 12 .project}}  {{pad 14 .workflowName}}  jobs={{.jobCount}}/{{.matrixJobCount}}  {{if .paused}}paused{{else}}active{{end}}{{with .lastRunConclusion}}  last={{.}}{{end}}\n{{end}}"
+      format: "{{range .workflows}}{{pad 16 .name}}  {{pad 12 .project}}  {{pad 14 .workflowName}}  jobs={{.jobCount}}/{{.matrixJobCount}}  {{if .paused}}paused{{else}}active{{end}}{{with .excludeJobs}}  exclude={{join \",\" .}}{{end}}{{with .lastRunConclusion}}  last={{.}}{{end}}\n{{end}}"
     };
   }
 
@@ -9509,6 +9509,8 @@ message StartCIRunRequest {
     default: "checkout_remote"
     hidden: true
   }];
+  // Job keys to skip when materializing this run (repeatable, e.g. --exclude-job macos).
+  repeated string exclude_jobs = 14 [(param) = {name: "exclude-job"}];
 }
 
 message ListCIRunsRequest {
@@ -9719,6 +9721,8 @@ message CIWorkflow {
   int64 last_run_at = 21;
   int64 created_at = 22;
   int64 updated_at = 23;
+  // Job keys excluded whenever this registered workflow runs.
+  repeated string exclude_jobs = 24;
 }
 
 message RegisterCIWorkflowRequest {
@@ -9764,6 +9768,8 @@ message RegisterCIWorkflowRequest {
     default: "checkout_remote"
     hidden: true
   }];
+  // Job keys to exclude on every triggered or scheduled run of this workflow (repeatable, e.g. --exclude-job macos).
+  repeated string exclude_jobs = 11 [(param) = {name: "exclude-job"}];
 }
 
 message ListCIWorkflowsRequest {
@@ -9819,6 +9825,8 @@ message TriggerCIWorkflowRequest {
     default: "checkout_remote"
     hidden: true
   }];
+  // Additional job keys to exclude on this run (merged with the workflow's exclude_jobs).
+  repeated string exclude_jobs = 11 [(param) = {name: "exclude-job"}];
 }
 
 message UnregisterCIWorkflowRequest {

@@ -47962,8 +47962,10 @@ type StartCIRunRequest struct {
 	KeepWorkspace  bool   `protobuf:"varint,11,opt,name=keep_workspace,json=keepWorkspace,proto3" json:"keep_workspace,omitempty"`
 	SessionId      string `protobuf:"bytes,12,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
 	CheckoutRemote string `protobuf:"bytes,13,opt,name=checkout_remote,json=checkoutRemote,proto3" json:"checkout_remote,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// Job keys to skip when materializing this run (repeatable, e.g. --exclude-job macos).
+	ExcludeJobs   []string `protobuf:"bytes,14,rep,name=exclude_jobs,json=excludeJobs,proto3" json:"exclude_jobs,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *StartCIRunRequest) Reset() {
@@ -48085,6 +48087,13 @@ func (x *StartCIRunRequest) GetCheckoutRemote() string {
 		return x.CheckoutRemote
 	}
 	return ""
+}
+
+func (x *StartCIRunRequest) GetExcludeJobs() []string {
+	if x != nil {
+		return x.ExcludeJobs
+	}
+	return nil
 }
 
 type ListCIRunsRequest struct {
@@ -49326,8 +49335,10 @@ type CIWorkflow struct {
 	LastRunAt         int64                  `protobuf:"varint,21,opt,name=last_run_at,json=lastRunAt,proto3" json:"last_run_at,omitempty"`
 	CreatedAt         int64                  `protobuf:"varint,22,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
 	UpdatedAt         int64                  `protobuf:"varint,23,opt,name=updated_at,json=updatedAt,proto3" json:"updated_at,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// Job keys excluded whenever this registered workflow runs.
+	ExcludeJobs   []string `protobuf:"bytes,24,rep,name=exclude_jobs,json=excludeJobs,proto3" json:"exclude_jobs,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *CIWorkflow) Reset() {
@@ -49521,6 +49532,13 @@ func (x *CIWorkflow) GetUpdatedAt() int64 {
 	return 0
 }
 
+func (x *CIWorkflow) GetExcludeJobs() []string {
+	if x != nil {
+		return x.ExcludeJobs
+	}
+	return nil
+}
+
 type RegisterCIWorkflowRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Short workflow slug within the project (e.g. "ci", "nightly", "hunt", "release").
@@ -49541,8 +49559,10 @@ type RegisterCIWorkflowRequest struct {
 	KeepOnFail     bool   `protobuf:"varint,8,opt,name=keep_on_fail,json=keepOnFail,proto3" json:"keep_on_fail,omitempty"`
 	SessionId      string `protobuf:"bytes,9,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
 	CheckoutRemote string `protobuf:"bytes,10,opt,name=checkout_remote,json=checkoutRemote,proto3" json:"checkout_remote,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// Job keys to exclude on every triggered or scheduled run of this workflow (repeatable, e.g. --exclude-job macos).
+	ExcludeJobs   []string `protobuf:"bytes,11,rep,name=exclude_jobs,json=excludeJobs,proto3" json:"exclude_jobs,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *RegisterCIWorkflowRequest) Reset() {
@@ -49643,6 +49663,13 @@ func (x *RegisterCIWorkflowRequest) GetCheckoutRemote() string {
 		return x.CheckoutRemote
 	}
 	return ""
+}
+
+func (x *RegisterCIWorkflowRequest) GetExcludeJobs() []string {
+	if x != nil {
+		return x.ExcludeJobs
+	}
+	return nil
 }
 
 type ListCIWorkflowsRequest struct {
@@ -49779,8 +49806,10 @@ type TriggerCIWorkflowRequest struct {
 	KeepWorkspace  bool   `protobuf:"varint,8,opt,name=keep_workspace,json=keepWorkspace,proto3" json:"keep_workspace,omitempty"`
 	SessionId      string `protobuf:"bytes,9,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
 	CheckoutRemote string `protobuf:"bytes,10,opt,name=checkout_remote,json=checkoutRemote,proto3" json:"checkout_remote,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// Additional job keys to exclude on this run (merged with the workflow's exclude_jobs).
+	ExcludeJobs   []string `protobuf:"bytes,11,rep,name=exclude_jobs,json=excludeJobs,proto3" json:"exclude_jobs,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *TriggerCIWorkflowRequest) Reset() {
@@ -49881,6 +49910,13 @@ func (x *TriggerCIWorkflowRequest) GetCheckoutRemote() string {
 		return x.CheckoutRemote
 	}
 	return ""
+}
+
+func (x *TriggerCIWorkflowRequest) GetExcludeJobs() []string {
+	if x != nil {
+		return x.ExcludeJobs
+	}
+	return nil
 }
 
 type UnregisterCIWorkflowRequest struct {
@@ -57311,7 +57347,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x04jobs\x18\x02 \x03(\v2\x10.hotbed.v1.CIJobR\x04jobs\x129\n" +
 	"\vannotations\x18\x03 \x03(\v2\x17.hotbed.v1.CIAnnotationR\vannotations\x12'\n" +
 	"\x05blobs\x18\x04 \x03(\v2\x11.hotbed.v1.CIBlobR\x05blobs\x12,\n" +
-	"\x04perf\x18\x05 \x01(\v2\x18.hotbed.v1.CIPerfSummaryR\x04perf\"\x8b\x05\n" +
+	"\x04perf\x18\x05 \x01(\v2\x18.hotbed.v1.CIPerfSummaryR\x04perf\"\xc1\x05\n" +
 	"\x11StartCIRunRequest\x125\n" +
 	"\aproject\x18\x01 \x01(\tB\x1b\x82\xb5\x18\x17\x12\x01p*\x12env:HOTBED_PROJECTR\aproject\x12,\n" +
 	"\x04repo\x18\x02 \x01(\tB\x18\x82\xb5\x18\x14\x12\x01r*\x0fenv:HOTBED_REPOR\x04repo\x12B\n" +
@@ -57334,7 +57370,9 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x0ekeep-workspaceR\rkeepWorkspace\x12.\n" +
 	"\n" +
 	"session_id\x18\f \x01(\tB\x0f\x82\xb5\x18\v*\asession8\x01R\tsessionId\x12@\n" +
-	"\x0fcheckout_remote\x18\r \x01(\tB\x17\x82\xb5\x18\x13*\x0fcheckout_remote8\x01R\x0echeckoutRemote\"\xf7\x01\n" +
+	"\x0fcheckout_remote\x18\r \x01(\tB\x17\x82\xb5\x18\x13*\x0fcheckout_remote8\x01R\x0echeckoutRemote\x124\n" +
+	"\fexclude_jobs\x18\x0e \x03(\tB\x11\x82\xb5\x18\r\n" +
+	"\vexclude-jobR\vexcludeJobs\"\xf7\x01\n" +
 	"\x11ListCIRunsRequest\x125\n" +
 	"\aproject\x18\x01 \x01(\tB\x1b\x82\xb5\x18\x17\x12\x01p*\x12env:HOTBED_PROJECTR\aproject\x12\x19\n" +
 	"\x03all\x18\x02 \x01(\bB\a\x82\xb5\x18\x03\x12\x01aR\x03all\x12\x1e\n" +
@@ -57458,7 +57496,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"object_key\x18\x04 \x01(\tR\tobjectKey\"N\n" +
 	"\x11GetCIBlobResponse\x12%\n" +
 	"\x04blob\x18\x01 \x01(\v2\x11.hotbed.v1.CIBlobR\x04blob\x12\x12\n" +
-	"\x04data\x18\x02 \x01(\fR\x04data\"\xec\x05\n" +
+	"\x04data\x18\x02 \x01(\fR\x04data\"\x8f\x06\n" +
 	"\n" +
 	"CIWorkflow\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x18\n" +
@@ -57488,7 +57526,8 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\n" +
 	"created_at\x18\x16 \x01(\x03R\tcreatedAt\x12\x1d\n" +
 	"\n" +
-	"updated_at\x18\x17 \x01(\x03R\tupdatedAt\"\xa1\x04\n" +
+	"updated_at\x18\x17 \x01(\x03R\tupdatedAt\x12!\n" +
+	"\fexclude_jobs\x18\x18 \x03(\tR\vexcludeJobs\"\xd7\x04\n" +
 	"\x19RegisterCIWorkflowRequest\x12\x1c\n" +
 	"\x04name\x18\x01 \x01(\tB\b\x82\xb5\x18\x04\x18\x01X\x01R\x04name\x125\n" +
 	"\aproject\x18\x02 \x01(\tB\x1b\x82\xb5\x18\x17\x12\x01p*\x12env:HOTBED_PROJECTR\aproject\x12,\n" +
@@ -57507,7 +57546,9 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\n" +
 	"session_id\x18\t \x01(\tB\x0f\x82\xb5\x18\v*\asession8\x01R\tsessionId\x12@\n" +
 	"\x0fcheckout_remote\x18\n" +
-	" \x01(\tB\x17\x82\xb5\x18\x13*\x0fcheckout_remote8\x01R\x0echeckoutRemote\"\xdc\x01\n" +
+	" \x01(\tB\x17\x82\xb5\x18\x13*\x0fcheckout_remote8\x01R\x0echeckoutRemote\x124\n" +
+	"\fexclude_jobs\x18\v \x03(\tB\x11\x82\xb5\x18\r\n" +
+	"\vexclude-jobR\vexcludeJobs\"\xdc\x01\n" +
 	"\x16ListCIWorkflowsRequest\x125\n" +
 	"\aproject\x18\x01 \x01(\tB\x1b\x82\xb5\x18\x17\x12\x01p*\x12env:HOTBED_PROJECTR\aproject\x12\x19\n" +
 	"\x03all\x18\x02 \x01(\bB\a\x82\xb5\x18\x03\x12\x01aR\x03all\x12.\n" +
@@ -57515,7 +57556,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"session_id\x18\x03 \x01(\tB\x0f\x82\xb5\x18\v*\asession8\x01R\tsessionId\x12@\n" +
 	"\x0fcheckout_remote\x18\x04 \x01(\tB\x17\x82\xb5\x18\x13*\x0fcheckout_remote8\x01R\x0echeckoutRemote\"N\n" +
 	"\x17ListCIWorkflowsResponse\x123\n" +
-	"\tworkflows\x18\x01 \x03(\v2\x15.hotbed.v1.CIWorkflowR\tworkflows\"\xaf\x03\n" +
+	"\tworkflows\x18\x01 \x03(\v2\x15.hotbed.v1.CIWorkflowR\tworkflows\"\xe5\x03\n" +
 	"\x18TriggerCIWorkflowRequest\x12\x1c\n" +
 	"\x04name\x18\x01 \x01(\tB\b\x82\xb5\x18\x04\x18\x01X\x01R\x04name\x125\n" +
 	"\aproject\x18\x02 \x01(\tB\x1b\x82\xb5\x18\x17\x12\x01p*\x12env:HOTBED_PROJECTR\aproject\x12\x10\n" +
@@ -57531,7 +57572,9 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\n" +
 	"session_id\x18\t \x01(\tB\x0f\x82\xb5\x18\v*\asession8\x01R\tsessionId\x12@\n" +
 	"\x0fcheckout_remote\x18\n" +
-	" \x01(\tB\x17\x82\xb5\x18\x13*\x0fcheckout_remote8\x01R\x0echeckoutRemote\"\xe4\x01\n" +
+	" \x01(\tB\x17\x82\xb5\x18\x13*\x0fcheckout_remote8\x01R\x0echeckoutRemote\x124\n" +
+	"\fexclude_jobs\x18\v \x03(\tB\x11\x82\xb5\x18\r\n" +
+	"\vexclude-jobR\vexcludeJobs\"\xe4\x01\n" +
 	"\x1bUnregisterCIWorkflowRequest\x12\x1c\n" +
 	"\x04name\x18\x01 \x01(\tB\b\x82\xb5\x18\x04\x18\x01X\x01R\x04name\x125\n" +
 	"\aproject\x18\x02 \x01(\tB\x1b\x82\xb5\x18\x17\x12\x01p*\x12env:HOTBED_PROJECTR\aproject\x12.\n" +
@@ -58526,7 +58569,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\breapi gcb\xb6\x02{{if .dryRun}}dry-run: {{end}}scanned {{.scannedObjects}} objects ({{bytes .scannedBytes}}) under {{.bucket}}/{{.prefix}} (ttl > {{.maxAgeDays}}d): {{if .dryRun}}would delete{{else}}deleted{{end}} {{.deletedObjects}} objects ({{bytes .deletedBytes}}){{if .truncated}} [truncated; run again to continue]{{end}}\n" +
 	"\x12Z\n" +
 	"\x13DispatchREAPIAction\x12 .hotbed.v1.RunREAPIActionRequest\x1a!.hotbed.v1.RunREAPIActionResponse\x1aT\x82\xb5\x18P\n" +
-	"\x05reapi\x12GDistributed builds (REAPI v2 + R2 CAS/Action Cache) status and cache GC2\xab\x16\n" +
+	"\x05reapi\x12GDistributed builds (REAPI v2 + R2 CAS/Action Cache) status and cache GC2\x93\x17\n" +
 	"\tCIService\x12\xe4\x01\n" +
 	"\n" +
 	"StartCIRun\x12\x1c.hotbed.v1.StartCIRunRequest\x1a\x10.hotbed.v1.CIRun\"\xa5\x01\x82\xb5\x18\xa0\x01\n" +
@@ -58550,12 +58593,12 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\tci outputP\x01\x90\x02\x02\x12\x9d\x03\n" +
 	"\x0eSweepCIObjects\x12 .hotbed.v1.SweepCIObjectsRequest\x1a!.hotbed.v1.SweepCIObjectsResponse\"\xc5\x02\x82\xb5\x18\xc0\x02\n" +
 	"\x05ci gcb\xb6\x02{{if .dryRun}}dry-run: {{end}}scanned {{.scannedObjects}} objects ({{bytes .scannedBytes}}) under {{.bucket}}/{{.prefix}} (ttl > {{.maxAgeDays}}d): {{if .dryRun}}would delete{{else}}deleted{{end}} {{.deletedObjects}} objects ({{bytes .deletedBytes}}){{if .truncated}} [truncated; run again to continue]{{end}}\n" +
-	"\x12\x8e\x02\n" +
-	"\x12RegisterCIWorkflow\x12$.hotbed.v1.RegisterCIWorkflowRequest\x1a\x15.hotbed.v1.CIWorkflow\"\xba\x01\x82\xb5\x18\xb5\x01\n" +
-	"\vci register\x18\x01b\xa3\x01{{.project}}/{{.name}}  {{.workflowName}}  jobs={{.jobCount}} (matrix={{.matrixJobCount}}){{if .paused}}  [paused]{{end}}{{with .workflowFile}}  file={{.}}{{end}}\n" +
-	"\x12\xd4\x02\n" +
-	"\x0fListCIWorkflows\x12!.hotbed.v1.ListCIWorkflowsRequest\x1a\".hotbed.v1.ListCIWorkflowsResponse\"\xf9\x01\x82\xb5\x18\xf1\x01\n" +
-	"\fci workflows\x18\x01P\x01b\xdc\x01{{range .workflows}}{{pad 16 .name}}  {{pad 12 .project}}  {{pad 14 .workflowName}}  jobs={{.jobCount}}/{{.matrixJobCount}}  {{if .paused}}paused{{else}}active{{end}}{{with .lastRunConclusion}}  last={{.}}{{end}}\n" +
+	"\x12\xc2\x02\n" +
+	"\x12RegisterCIWorkflow\x12$.hotbed.v1.RegisterCIWorkflowRequest\x1a\x15.hotbed.v1.CIWorkflow\"\xee\x01\x82\xb5\x18\xe9\x01\n" +
+	"\vci register\x18\x01b\xd7\x01{{.project}}/{{.name}}  {{.workflowName}}  jobs={{.jobCount}} (matrix={{.matrixJobCount}}){{with .excludeJobs}}  exclude={{join \",\" .}}{{end}}{{if .paused}}  [paused]{{end}}{{with .workflowFile}}  file={{.}}{{end}}\n" +
+	"\x12\x88\x03\n" +
+	"\x0fListCIWorkflows\x12!.hotbed.v1.ListCIWorkflowsRequest\x1a\".hotbed.v1.ListCIWorkflowsResponse\"\xad\x02\x82\xb5\x18\xa5\x02\n" +
+	"\fci workflows\x18\x01P\x01b\x90\x02{{range .workflows}}{{pad 16 .name}}  {{pad 12 .project}}  {{pad 14 .workflowName}}  jobs={{.jobCount}}/{{.matrixJobCount}}  {{if .paused}}paused{{else}}active{{end}}{{with .excludeJobs}}  exclude={{join \",\" .}}{{end}}{{with .lastRunConclusion}}  last={{.}}{{end}}\n" +
 	"{{end}}\x90\x02\x02\x12\xd4\x01\n" +
 	"\x11TriggerCIWorkflow\x12#.hotbed.v1.TriggerCIWorkflowRequest\x1a\x10.hotbed.v1.CIRun\"\x87\x01\x82\xb5\x18\x82\x01\n" +
 	"\n" +

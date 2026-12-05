@@ -286,6 +286,10 @@ type Engine struct {
 	// cladefsd back: a worker restart in one leaves the node half upgraded
 	// (restartHold).
 	systemUpgradeRuns int
+	// restarting is set atomically under e.mu once tryBeginRestart observes an
+	// empty restartHold and commits to exec'ing a new build or config, preventing
+	// admit() from starting a new command in the TOCTOU gap before ctx cancels (#16091).
+	restarting bool
 	// cladefsStore is what the node's cladefs daemon runs with
 	// (readCladefsStore), as heartbeats report it; nil with no daemon.
 	cladefsStore *pb.CladefsStore

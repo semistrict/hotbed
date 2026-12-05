@@ -474,6 +474,9 @@ func (f *Follow) toWhenSafe(ctx context.Context, eng *Engine, b *pb.Build) error
 		return nil
 	}
 	if update.Matches(f.Exe, b.Sha256) {
+		if !f.commitUpgrade(eng, b) {
+			return nil
+		}
 		f.clearDeferred()
 		slog.Info("the controller's build is already on disk: restarting as it", "build", b.Number, "was", version.String())
 		return update.ErrRestart
@@ -490,13 +493,17 @@ func (f *Follow) toWhenSafe(ctx context.Context, eng *Engine, b *pb.Build) error
 		}
 	}()
 
-	// Work may have started during the download: ask again before
-	// atomically swapping f.Exe.
-	if !f.mayUpgrade(eng, b) {
+	// Work may have started during the download: atomically commit to restarting
+	// under eng.mu before swapping f.Exe so no new command enters Start() before
+	// update.ErrRestart cancels ctx (#16091).
+	if !f.commitUpgrade(eng, b) {
 		return nil
 	}
 
 	if err := os.Rename(tmp, f.Exe); err != nil {
+		if eng != nil {
+			eng.cancelRestart()
+		}
 		slog.Error("install the controller's build", "build", b.Number, "err", err)
 		return nil
 	}

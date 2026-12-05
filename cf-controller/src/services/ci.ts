@@ -919,6 +919,7 @@ export function createCIService(
 						event: "schedule",
 						actor: "schedule",
 						jobFilter: "",
+						excludeJobs: parseJsonObject<string[]>(wf.excludeJobsJson, []),
 						extraEnv: {},
 						keepOnFail: Boolean(wf.keepOnFail),
 						keepWorkspace: false,
@@ -1103,6 +1104,7 @@ export function createCIService(
 			jobCount: row.jobCount,
 			matrixJobCount: row.matrixJobCount,
 			jobKeys: parseJsonObject<string[]>(row.jobKeysJson, []),
+			excludeJobs: parseJsonObject<string[]>(row.excludeJobsJson, []),
 			nextAt: BigInt(row.nextAt),
 			lastRunId: row.lastRunId,
 			lastRunStatus: lastRun?.status ?? "",
@@ -1111,6 +1113,26 @@ export function createCIService(
 			createdAt: BigInt(row.createdAt),
 			updatedAt: BigInt(row.updatedAt),
 		});
+	}
+
+	function normalizeExcludeJobs(plan: ParsedWorkflow, rawList: readonly string[]): string[] {
+		const seen = new Set<string>();
+		const out: string[] = [];
+		for (const item of rawList) {
+			for (const part of item.split(",")) {
+				const k = part.trim();
+				if (!k || seen.has(k)) continue;
+				if (!plan.jobs.has(k)) {
+					throw hotbedError(
+						ErrorCode.InvalidArgs,
+						`excluded job "${k}" not found in workflow "${plan.name}" (jobs: ${plan.jobOrder.join(", ")})`,
+					);
+				}
+				seen.add(k);
+				out.push(k);
+			}
+		}
+		return out;
 	}
 
 	function createAndLaunchRun(opts: {
@@ -1124,18 +1146,30 @@ export function createCIService(
 		event: string;
 		actor: string;
 		jobFilter: string;
+		excludeJobs?: readonly string[];
 		extraEnv: Record<string, string>;
 		keepOnFail: boolean;
 		keepWorkspace: boolean;
 	}): CIRunRow {
 		const { plan } = opts;
-		const allowedKeys = opts.jobFilter.trim()
-			? computeUpstreamSet(plan, opts.jobFilter.trim())
-			: new Set(plan.jobOrder);
+		const filterKey = opts.jobFilter.trim();
+		const allowedKeys = filterKey ? computeUpstreamSet(plan, filterKey) : new Set(plan.jobOrder);
 		if (allowedKeys.size === 0) {
 			throw hotbedError(
 				ErrorCode.InvalidArgs,
 				`job "${opts.jobFilter}" not found in workflow "${plan.name}"`,
+			);
+		}
+		const excluded = normalizeExcludeJobs(plan, opts.excludeJobs ?? []);
+		for (const ex of excluded) {
+			if (ex !== filterKey) {
+				allowedKeys.delete(ex);
+			}
+		}
+		if (allowedKeys.size === 0) {
+			throw hotbedError(
+				ErrorCode.InvalidArgs,
+				`all jobs in workflow "${plan.name}" were excluded (${excluded.join(", ")})`,
 			);
 		}
 
@@ -1262,6 +1296,7 @@ export function createCIService(
 				event: req.event || "workflow_dispatch",
 				actor: caller.login || "hotbed",
 				jobFilter: req.jobFilter,
+				excludeJobs: req.excludeJobs,
 				extraEnv: parseEnvKV(req.env),
 				keepOnFail: req.keepOnFail,
 				keepWorkspace: req.keepWorkspace,
@@ -1652,28 +1687,32 @@ export function createCIService(
 					`workflow name "${name}" must match ${WORKFLOW_SLUG_RE.source}`,
 				);
 			}
-			const rawYaml = req.workflowYaml.trim();
-			if (!rawYaml) {
-				throw hotbedError(
-					ErrorCode.InvalidArgs,
-					"workflow_yaml is required (on CLI pass --workflow path/to/workflow.yml)",
-				);
-			}
-			let plan: ParsedWorkflow;
-			try {
-				plan = parseWorkflowPlan(rawYaml, req.workflowFile || name);
-			} catch (err) {
-				throw hotbedError(
-					ErrorCode.InvalidArgs,
-					`invalid workflow YAML: ${fromUnknownError(err).message}`,
-				);
-			}
 			const { project, repo } = resolveProjectAndRepo(
 				req.project,
 				req.repo,
 				req.sessionId,
 				req.checkoutRemote,
 			);
+			const existing = ctrl.store.ci.tryGetWorkflow(project, name);
+			const rawYaml = req.workflowYaml.trim() || existing?.workflowYaml || "";
+			if (!rawYaml) {
+				throw hotbedError(
+					ErrorCode.InvalidArgs,
+					"workflow_yaml is required (on CLI pass --workflow path/to/workflow.yml)",
+				);
+			}
+			const workflowFile =
+				req.workflowFile || existing?.workflowFile || `.github/workflows/${name}.yml`;
+			let plan: ParsedWorkflow;
+			try {
+				plan = parseWorkflowPlan(rawYaml, workflowFile || name);
+			} catch (err) {
+				throw hotbedError(
+					ErrorCode.InvalidArgs,
+					`invalid workflow YAML: ${fromUnknownError(err).message}`,
+				);
+			}
+			const excludeJobs = normalizeExcludeJobs(plan, req.excludeJobs);
 			const nowMs = ctrl.now();
 			let nextAt = 0;
 			try {
@@ -1688,17 +1727,16 @@ export function createCIService(
 			for (const j of plan.jobs.values()) {
 				matrixJobCount += j.matrixCombos.length;
 			}
-			const existing = ctrl.store.ci.tryGetWorkflow(project, name);
 			const id = `${project}/${name}`;
 			ctrl.store.ci.upsertWorkflow({
 				id,
 				project,
 				name,
-				repo,
+				repo: repo || existing?.repo || "",
 				workflowName: plan.name,
-				workflowFile: req.workflowFile || `.github/workflows/${name}.yml`,
+				workflowFile,
 				workflowYaml: rawYaml,
-				defaultRef: req.defaultRef || "refs/heads/main",
+				defaultRef: req.defaultRef || existing?.defaultRef || "refs/heads/main",
 				pushBranchesJson: JSON.stringify(plan.triggers.pushBranches),
 				pushTagsJson: JSON.stringify(plan.triggers.pushTags),
 				pullRequest: plan.triggers.pullRequest ? 1 : 0,
@@ -1709,6 +1747,7 @@ export function createCIService(
 				jobCount: plan.jobOrder.length,
 				matrixJobCount,
 				jobKeysJson: JSON.stringify(plan.jobOrder),
+				excludeJobsJson: JSON.stringify(excludeJobs),
 				nextAt,
 				lastRunId: existing?.lastRunId ?? "",
 				lastRunAt: existing?.lastRunAt ?? 0,
@@ -1749,6 +1788,7 @@ export function createCIService(
 				event: req.event.trim() || "workflow_dispatch",
 				actor: caller.login || "hotbed",
 				jobFilter: req.jobFilter,
+				excludeJobs: [...parseJsonObject<string[]>(wf.excludeJobsJson, []), ...req.excludeJobs],
 				extraEnv: parseEnvKV(req.env),
 				keepOnFail: Boolean(wf.keepOnFail),
 				keepWorkspace: req.keepWorkspace,

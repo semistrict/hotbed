@@ -58,9 +58,14 @@ func (h restartHold) attrs() []any {
 func (e *Engine) restartHold() restartHold {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	return e.restartHoldLocked()
+}
+
+// restartHoldLocked is the work a restart would cut short now. Call with e.mu held.
+func (e *Engine) restartHoldLocked() restartHold {
 	var h restartHold
 	for _, c := range e.commands {
-		if c.admitting {
+		if c.admitting || (e.runsOnNativeHost(c) && api.Live(c.cmd().State)) {
 			h.commands++
 		}
 	}
@@ -95,6 +100,32 @@ func (e *Engine) restartHold() restartHold {
 		}
 	}
 	return h
+}
+
+// tryBeginRestart atomically checks restartHold under e.mu and, when empty,
+// latches e.restarting so admit() stops starting new commands before ctx is
+// canceled for the re-exec (#16091).
+func (e *Engine) tryBeginRestart() (restartHold, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	h := e.restartHoldLocked()
+	if !h.none() {
+		return h, false
+	}
+	e.restarting = true
+	return h, true
+}
+
+// cancelRestart clears e.restarting if a committed restart fails before
+// returning update.ErrRestart (e.g. os.Rename error) and wakes admission.
+func (e *Engine) cancelRestart() {
+	e.mu.Lock()
+	e.restarting = false
+	e.mu.Unlock()
+	select {
+	case e.kick <- struct{}{}:
+	default:
+	}
 }
 
 // outlivesWorkerLocked says whether base b's build, under way, runs on
@@ -189,8 +220,8 @@ func (f *Follow) clearDeferred() {
 	f.mu.Unlock()
 }
 
-// mayUpgrade says whether the worker may restart now to upgrade to b: once
-// nothing a restart would cut short runs on eng. Until then it remembers b.
+// mayUpgrade says whether the worker may start downloading b now: once nothing
+// a restart would cut short runs on eng. Until then it remembers b.
 func (f *Follow) mayUpgrade(eng *Engine, b *pb.Build) bool {
 	if eng == nil {
 		return true
@@ -199,6 +230,25 @@ func (f *Follow) mayUpgrade(eng *Engine, b *pb.Build) bool {
 	if h.none() {
 		return true
 	}
+	f.recordDeferredUpgrade(b, h)
+	return false
+}
+
+// commitUpgrade atomically checks restartHold and latches eng.restarting so no
+// new command can enter Start() between this check and update.ErrRestart (#16091).
+func (f *Follow) commitUpgrade(eng *Engine, b *pb.Build) bool {
+	if eng == nil {
+		return true
+	}
+	h, ok := eng.tryBeginRestart()
+	if ok {
+		return true
+	}
+	f.recordDeferredUpgrade(b, h)
+	return false
+}
+
+func (f *Follow) recordDeferredUpgrade(b *pb.Build, h restartHold) {
 	f.mu.Lock()
 	prev := f.deferredBuild
 	f.deferredBuild = b.Number
@@ -207,7 +257,6 @@ func (f *Follow) mayUpgrade(eng *Engine, b *pb.Build) bool {
 		slog.Info("deferring worker upgrade until work a restart would cut short ends",
 			append([]any{"target_build", b.Number, "was", version.String()}, h.attrs()...)...)
 	}
-	return false
 }
 
 // restartWhenSafe returns update.ErrRestart once nothing a restart would
@@ -215,7 +264,7 @@ func (f *Follow) mayUpgrade(eng *Engine, b *pb.Build) bool {
 // effect via re-exec without disrupting work.
 func (f *Follow) restartWhenSafe(eng *Engine, reason string) error {
 	if eng != nil {
-		if h := eng.restartHold(); !h.none() {
+		if h, ok := eng.tryBeginRestart(); !ok {
 			f.mu.Lock()
 			wasPending := f.wantRestart
 			f.wantRestart = true

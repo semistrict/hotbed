@@ -9,11 +9,11 @@ license: MIT
 Run `.github/workflows/*.yml` DAGs directly on hotbed's pre-built copy-on-write workspaces, with fast live log streaming, R2 object-store archival (with TTL expiration) for completed logs and large job outputs, eBPF profiling, and surgical DAG node reruns without GitHub Actions' limitations.
 
 ```sh
-hotbed ci register NAME -p PROJECT -r REPO --workflow .github/workflows/ci.yml
+hotbed ci register NAME -p PROJECT -r REPO --workflow .github/workflows/ci.yml [--exclude-job JOB_KEY ...]
 hotbed ci workflows -p PROJECT
-hotbed ci trigger NAME -p PROJECT [--job JOB_KEY] [--ref refs/heads/main]
+hotbed ci trigger NAME -p PROJECT [--job JOB_KEY] [--exclude-job JOB_KEY ...] [--ref refs/heads/main]
 hotbed ci unregister NAME -p PROJECT
-hotbed ci run -p PROJECT -r REPO --workflow .github/workflows/ci.yml
+hotbed ci run -p PROJECT -r REPO --workflow .github/workflows/ci.yml [--exclude-job JOB_KEY ...]
 hotbed ci ls -p PROJECT
 hotbed ci show RUN_ID
 hotbed ci log RUN_ID --job-id RUN_ID/test

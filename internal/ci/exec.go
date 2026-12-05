@@ -9,8 +9,10 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -1373,6 +1375,16 @@ func buildJobEnv(spec JobSpec, wfName, ghRepo, workDir, tempDir, toolCacheDir st
 	env["RUNNER_TEMP"] = tempDir
 	env["RUNNER_TOOL_CACHE"] = toolCacheDir
 	env["RUNNER_WORKSPACE"] = filepath.Dir(workDir)
+	// Ensure USER/LOGNAME match the process's actual UID (like GitHub Actions
+	// runners where $USER == id -un) so steps using `sudo chown "$USER"` or
+	// `sudo setfacl -m "u:$USER:rw"` never see an empty or mismatched $USER (#16093).
+	if u, err := user.LookupId(strconv.Itoa(os.Getuid())); err == nil && u.Username != "" {
+		env["USER"] = u.Username
+		env["LOGNAME"] = u.Username
+	} else if u, err := user.Current(); err == nil && u.Username != "" {
+		env["USER"] = u.Username
+		env["LOGNAME"] = u.Username
+	}
 	return env
 }
 
