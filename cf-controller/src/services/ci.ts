@@ -9,6 +9,7 @@ import {
 	gzipBytes,
 	sweepCIObjects,
 } from "../ci-gc.ts";
+import { signCIArtifactToken } from "../ci-artifacts-route.ts";
 import { estimateRunTiming, medianDurationMs } from "../ci-timing.ts";
 import {
 	computeCriticalPath,
@@ -189,6 +190,7 @@ export function createCIService(
 	ctrl: ControllerContext,
 	ws: WorkspaceHelpers,
 	gcBucket?: R2Bucket,
+	artifactSecret = "",
 ): { impl: ServiceImpl<typeof CIService>; runner: CIRunner } {
 	const launching = new Set<string>(); // jobId currently launching a workspace/command
 	const retryAfter = new Map<string, number>(); // jobId -> earliest retry timestamp after NodesBusy/timeout
@@ -520,6 +522,22 @@ export function createCIService(
 			);
 			createdWsId = w.id;
 
+			let artifactBaseURL = "";
+			let artifactToken = "";
+			if (gcBucket && artifactSecret) {
+				const origin = (ctrl.store.meta.get("public_origin") ?? "").replace(/\/+$/, "");
+				if (origin) {
+					const safeRun = sanitizeKey(run.id);
+					artifactBaseURL = `${origin}/ci-artifacts/${ctrl.clusterId}/${safeRun}`;
+					artifactToken = await signCIArtifactToken(
+						artifactSecret,
+						ctrl.clusterId,
+						safeRun,
+						ctrl.now() + 24 * 3600_000,
+					);
+				}
+			}
+
 			const specPayload = {
 				run_id: run.id,
 				job_id: job.id,
@@ -537,6 +555,9 @@ export function createCIService(
 				needs: needsPayload,
 				extra_env: { ...runEnv, ...overrides.extraEnv },
 				step_overrides: overrides.stepOverrides ?? {},
+				...(artifactBaseURL
+					? { artifact_base_url: artifactBaseURL, artifact_token: artifactToken }
+					: {}),
 			};
 			const specB64 = encodeBase64Utf8(JSON.stringify(specPayload));
 

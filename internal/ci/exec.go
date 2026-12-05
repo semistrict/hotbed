@@ -49,9 +49,11 @@ type JobSpec struct {
 	ExtraEnv      map[string]string            `json:"extra_env,omitempty"`
 	StepOverrides map[int]string               `json:"step_overrides,omitempty"`
 	Secrets       map[string]string            `json:"secrets,omitempty"`
-	WorkDir       string                       `json:"work_dir,omitempty"`
-	CacheDir      string                       `json:"cache_dir,omitempty"`
-	ArtifactsDir  string                       `json:"artifacts_dir,omitempty"`
+	WorkDir         string                       `json:"work_dir,omitempty"`
+	CacheDir        string                       `json:"cache_dir,omitempty"`
+	ArtifactsDir    string                       `json:"artifacts_dir,omitempty"`
+	ArtifactBaseURL string                       `json:"artifact_base_url,omitempty"`
+	ArtifactToken   string                       `json:"artifact_token,omitempty"`
 }
 
 // NeedsContext carries an upstream DAG node's conclusion and hydrated outputs.
@@ -292,6 +294,9 @@ func ExecuteJob(ctx context.Context, spec JobSpec, stdout, stderr io.Writer) Job
 		jobStatus:   "success",
 		resolvedSHA: resolvedSHA,
 	}
+	if spec.ArtifactToken != "" {
+		jr.masker.Add(spec.ArtifactToken)
+	}
 
 	for _, layer := range []map[string]string{wf.Env, jobDef.Env, spec.ExtraEnv} {
 		for k, v := range layer {
@@ -445,7 +450,7 @@ func (jr *jobRunner) runStep(ctx context.Context, idx int, step *Step) StepResul
 			ev, _ := EvalString(v, jr.evalCtx)
 			with[k] = ev
 		}
-		handled, berr := jr.tryBuiltin(stepCtx, step.Uses, with, stepOutputs)
+		handled, berr := jr.tryBuiltin(stepCtx, step.Uses, with, stepEnv, stepOutputs)
 		if handled {
 			execErr = berr
 		} else {
@@ -524,11 +529,12 @@ func (jr *jobRunner) recordStep(sr StepResult, outcome string, outputs map[strin
 	}
 }
 
-func (jr *jobRunner) tryBuiltin(ctx context.Context, uses string, with, outputs map[string]string) (bool, error) {
+func (jr *jobRunner) tryBuiltin(ctx context.Context, uses string, with, stepEnv, outputs map[string]string) (bool, error) {
 	name := uses
 	if at := strings.IndexByte(name, '@'); at > 0 {
 		name = name[:at]
 	}
+	home := stepHomeDir(stepEnv)
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "actions/checkout":
 		return true, jr.runCheckout(ctx, with)
@@ -537,7 +543,7 @@ func (jr *jobRunner) tryBuiltin(ctx context.Context, uses string, with, outputs 
 		doRestore := !strings.HasSuffix(strings.ToLower(name), "/save")
 		doSave := !strings.HasSuffix(strings.ToLower(name), "/restore")
 		key := strings.TrimSpace(with["key"])
-		paths := splitLines(with["path"])
+		paths, _ := splitActionPaths(with["path"], jr.workDir, home)
 		restoreKeys := splitLines(with["restore-keys"])
 
 		exact := false
@@ -573,19 +579,21 @@ func (jr *jobRunner) tryBuiltin(ctx context.Context, uses string, with, outputs 
 
 	case "actions/upload-artifact":
 		artName := firstNonEmpty(with["name"], "artifact")
-		paths := splitLines(with["path"])
+		includes, excludes := splitActionPaths(with["path"], jr.workDir, home)
 		dest := filepath.Join(jr.artDir, sanitizeKey(artName))
 		_ = os.RemoveAll(dest)
 		if err := os.MkdirAll(dest, 0o755); err != nil {
 			return true, err
 		}
-		for _, p := range paths {
-			src := resolveDir(jr.workDir, p)
+		for _, src := range includes {
 			matches, _ := filepath.Glob(src)
 			if len(matches) == 0 {
 				matches = []string{src}
 			}
 			for _, m := range matches {
+				if matchesAnyExclude(m, excludes) {
+					continue
+				}
 				rel, err := filepath.Rel(jr.workDir, m)
 				if err != nil || strings.HasPrefix(rel, "..") {
 					rel = filepath.Base(m)
@@ -595,18 +603,33 @@ func (jr *jobRunner) tryBuiltin(ctx context.Context, uses string, with, outputs 
 				}
 			}
 		}
-		jr.printf("[hotbed/ci/artifact] saved %q -> %s\n", artName, dest)
+		if jr.spec.ArtifactBaseURL != "" && jr.spec.ArtifactToken != "" {
+			nbytes, err := uploadRemoteArtifact(ctx, jr.spec.ArtifactBaseURL, jr.spec.ArtifactToken, artName, dest)
+			if err != nil {
+				return true, err
+			}
+			jr.printf("[hotbed/ci/artifact] uploaded %q (%d bytes) -> controller R2\n", artName, nbytes)
+		} else {
+			jr.printf("[hotbed/ci/artifact] saved %q -> %s\n", artName, dest)
+		}
 		return true, nil
 
 	case "actions/download-artifact":
 		artName := firstNonEmpty(with["name"], "artifact")
-		dest := resolveDir(jr.workDir, firstNonEmpty(with["path"], "."))
+		dest := resolveActionPath(jr.workDir, home, firstNonEmpty(with["path"], "."))
 		src := filepath.Join(jr.artDir, sanitizeKey(artName))
 		if err := os.MkdirAll(dest, 0o755); err != nil {
 			return true, err
 		}
 		entries, err := os.ReadDir(src)
 		if err != nil {
+			if jr.spec.ArtifactBaseURL != "" && jr.spec.ArtifactToken != "" {
+				if derr := downloadRemoteArtifact(ctx, jr.spec.ArtifactBaseURL, jr.spec.ArtifactToken, artName, dest); derr != nil {
+					return true, derr
+				}
+				jr.printf("[hotbed/ci/artifact] downloaded %q from controller R2 -> %s\n", artName, dest)
+				return true, nil
+			}
 			return true, fmt.Errorf("artifact %q not found: %w", artName, err)
 		}
 		for _, e := range entries {
@@ -1167,7 +1190,7 @@ func (jr *jobRunner) runCompositeAction(ctx context.Context, actionDir string, m
 				ev, _ := EvalString(v, subCtx)
 				subWith[k] = ev
 			}
-			if handled, err := jr.tryBuiltin(ctx, sub.Uses, subWith, subOut); handled {
+			if handled, err := jr.tryBuiltin(ctx, sub.Uses, subWith, subEnv, subOut); handled {
 				if err != nil && !sub.ContinueOnError {
 					return err
 				}

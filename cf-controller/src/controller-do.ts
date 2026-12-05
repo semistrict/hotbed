@@ -65,6 +65,7 @@ import {
 	type CloudflareAuthServiceBundle,
 } from "./services/cfauth.ts";
 import { createClusterService } from "./services/cluster.ts";
+import { ciArtifactSigningSecret } from "./ci-artifacts-route.ts";
 import { createCIService, type CIRunner } from "./services/ci.ts";
 import { createGitAuthService } from "./services/gitauth.ts";
 import { createIssueService } from "./services/issues.ts";
@@ -377,7 +378,12 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 		const wsSvc = createWorkspaceService(this.ctrl);
 		const schedSvc = createScheduleService(this.ctrl, wsSvc.helpers);
 		this.scheduleRunner = schedSvc.runner;
-		const ciSvc = createCIService(this.ctrl, wsSvc.helpers, this.env.GC_BUCKET);
+		const ciSvc = createCIService(
+			this.ctrl,
+			wsSvc.helpers,
+			this.env.GC_BUCKET,
+			ciArtifactSigningSecret(this.env),
+		);
 		this.ciRunner = ciSvc.runner;
 		this.ctrl.onRunsSettledFn = () => this.ciRunner.settleCI();
 		this.boardSvc = createBoardService(this.ctrl, this.ctx.storage);
@@ -1275,6 +1281,14 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 				return connectErrorResponse(err, {
 					"Hotbed-Build": String(this.builds.currentBuildNumber()),
 				});
+			}
+			const origin = url.origin;
+			if (
+				(url.protocol === "https:" || url.protocol === "http:") &&
+				!url.hostname.endsWith(".internal") &&
+				this.store.meta.get("public_origin") !== origin
+			) {
+				this.store.meta.set("public_origin", origin);
 			}
 			const res = await this.dispatcher.handle(request, caller, this.builds.currentBuildNumber());
 			if (request.method === "POST") {

@@ -2,6 +2,7 @@ import { handleAdminAgentRoute } from "./admin-agent-routes.ts";
 import { handleArtifactWriteRoute } from "./artifacts.ts";
 import { stripInternalAuthHeaders } from "./auth.ts";
 import { servePublicBuildAsset } from "./builds.ts";
+import { handleCIArtifactRoute } from "./ci-artifacts-route.ts";
 import { type CellMessage, collectCells, sweepBucket } from "./collector.ts";
 import { CommandDO } from "./command-do.ts";
 import {
@@ -207,6 +208,12 @@ export default {
 		if (url.pathname.startsWith("/artifacts/")) {
 			const artWriteRes = await handleArtifactWriteRoute(request, url, env);
 			if (artWriteRes) return artWriteRes;
+		}
+
+		// 2.8. Run-scoped HMAC-authenticated cross-job CI artifact transfer (/ci-artifacts/...).
+		if (url.pathname.startsWith("/ci-artifacts/")) {
+			const ciArtRes = await handleCIArtifactRoute(request, url, env);
+			if (ciArtRes) return ciArtRes;
 		}
 
 		// 3. Controller API, worker WebSocket tunnel, build downloads, admin endpoints, /healthz.
