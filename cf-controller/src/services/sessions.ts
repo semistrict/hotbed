@@ -158,6 +158,9 @@ export function createSessionService(ctrl: ControllerContext): ServiceImpl<typeo
 				if (!req.omitSkills) {
 					resumed.skills = ctrl.store.skills.briefing(resumed.project);
 				}
+				if (!req.omitAgents) {
+					resumed.agents = ctrl.store.agents.briefing(resumed.t3codeThreadId);
+				}
 				return resumed;
 			}
 
@@ -198,6 +201,9 @@ export function createSessionService(ctrl: ControllerContext): ServiceImpl<typeo
 			}
 			if (!req.omitSkills) {
 				sess.skills = ctrl.store.skills.briefing(project.name);
+			}
+			if (!req.omitAgents) {
+				sess.agents = ctrl.store.agents.briefing(sess.t3codeThreadId);
 			}
 			return sess;
 		},

@@ -2,6 +2,7 @@ import { Link, Outlet, useNavigate, useRouterState } from "@tanstack/react-route
 import {
   Activity,
   BookOpen,
+  Bot,
   Box,
   Brain,
   Building2,
@@ -76,6 +77,7 @@ interface NavItem {
     | "/questions"
     | "/memories"
     | "/skills"
+    | "/agents"
     | "/reviews"
     | "/sessions"
     | "/commands"
@@ -102,6 +104,7 @@ const WORKSPACE_NAV: readonly NavItem[] = [
   { to: "/questions", label: "Questions", icon: MessageCircleQuestion },
   { to: "/memories", label: "Memories", icon: Brain },
   { to: "/skills", label: "Skills", icon: BookOpen },
+  { to: "/agents", label: "Agents", icon: Bot },
   { to: "/reviews", label: "Reviews", icon: GitPullRequestDraft },
   { to: "/sessions", label: "Sessions", icon: Terminal },
   { to: "/commands", label: "Commands", icon: Cpu },

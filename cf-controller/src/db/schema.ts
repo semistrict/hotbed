@@ -1063,3 +1063,74 @@ export const ciWorkflows = sqliteTable(
 		index("ci_workflows_next").on(t.paused, t.nextAt),
 	],
 );
+
+// ---- Persistent-identity agents (cross-project, ranked, with change trail & messages) ----
+
+export const persistentAgents = sqliteTable(
+	"persistent_agents",
+	{
+		id: integer("id").primaryKey({ autoIncrement: true }),
+		projectId: integer("project_id").references(() => projects.id),
+		slug: text("slug").notNull(),
+		name: text("name").notNull(),
+		description: text("description").notNull(),
+		avatarSeed: text("avatar_seed").notNull().default(""),
+		t3codeThreadId: text("t3code_thread_id").notNull().default(""),
+		t3codeThreadUrl: text("t3code_thread_url").notNull().default(""),
+		sessionId: text("session_id").notNull().default(""),
+		state: text("state").notNull(),
+		rank: integer("rank").notNull().default(0),
+		createdAt: integer("created_at").notNull(),
+		updatedAt: integer("updated_at").notNull(),
+		searchText: text("search_text").notNull().default(""),
+		doc: text("doc").notNull(),
+	},
+	(t) => [
+		uniqueIndex("persistent_agents_active_slug")
+			.on(t.slug)
+			.where(sql`${t.state} = 'PERSISTENT_AGENT_STATE_ACTIVE'`),
+		uniqueIndex("persistent_agents_active_t3code_thread")
+			.on(t.t3codeThreadId)
+			.where(sql`${t.state} = 'PERSISTENT_AGENT_STATE_ACTIVE' AND ${t.t3codeThreadId} != ''`),
+		index("persistent_agents_state_rank").on(t.state, t.rank, t.updatedAt),
+		index("persistent_agents_project").on(t.projectId, t.state),
+	],
+);
+
+export const agentChanges = sqliteTable(
+	"agent_changes",
+	{
+		seq: integer("seq").primaryKey({ autoIncrement: true }),
+		agentId: integer("agent_id")
+			.notNull()
+			.references(() => persistentAgents.id, { onDelete: "cascade" }),
+		what: text("what").notNull(),
+		at: integer("at").notNull(),
+		session: text("session").notNull(),
+		host: text("host").notNull(),
+		reason: text("reason").notNull(),
+		doc: text("doc").notNull(),
+	},
+	(t) => [index("agent_changes_agent").on(t.agentId, t.seq)],
+);
+
+export const agentMessages = sqliteTable(
+	"agent_messages",
+	{
+		id: integer("id").primaryKey({ autoIncrement: true }),
+		agentId: integer("agent_id")
+			.notNull()
+			.references(() => persistentAgents.id, { onDelete: "cascade" }),
+		targetT3codeThreadId: text("target_t3code_thread_id").notNull().default(""),
+		senderSession: text("sender_session").notNull().default(""),
+		senderT3codeThreadId: text("sender_t3code_thread_id").notNull().default(""),
+		senderLogin: text("sender_login").notNull().default(""),
+		body: text("body").notNull(),
+		createdAt: integer("created_at").notNull(),
+		doc: text("doc").notNull(),
+	},
+	(t) => [
+		index("agent_messages_agent").on(t.agentId, t.id),
+		index("agent_messages_created").on(t.createdAt),
+	],
+);

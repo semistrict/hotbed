@@ -49,7 +49,7 @@ func builtinSkillURI(name string) string { return "skill://builtin/" + name + "/
 
 // briefingHints says how the reader loads what the briefing lists.
 type briefingHints struct {
-	skill, memory, moreMemories string
+	skill, memory, moreMemories, agentSend, moreAgents string
 	// skillURIs puts each skill's URI after it, for an MCP client to read
 	// it by.
 	skillURIs bool
@@ -60,11 +60,15 @@ var (
 		skill:        "`hotbed skills get NAME`",
 		memory:       "`hotbed memory get SLUG`",
 		moreMemories: "`hotbed memory ls`",
+		agentSend:    "`hotbed agent send SLUG \"...\"`",
+		moreAgents:   "`hotbed agent ls`",
 	}
 	mcpBriefing = briefingHints{
 		skill:        "`resources/read` of its URI, or `hotbed skills get NAME`",
 		memory:       "tool `memory_get`",
 		moreMemories: "tool `memory_ls`",
+		agentSend:    "tool `agent_send`",
+		moreAgents:   "tool `agent_ls`",
 		skillURIs:    true,
 	}
 )
@@ -124,10 +128,84 @@ func formatBriefing(sess *pb.Session, h briefingHints) string {
 		}
 		parts = append(parts, sb.String())
 	}
+	if ag := sess.GetAgents(); ag != nil {
+		if self := ag.GetSelf(); self != nil {
+			var sb strings.Builder
+			sb.WriteString("<your_persistent_identity>\n")
+			fmt.Fprintf(&sb, "You are the persistent agent **%s** (slug: `%s`", sanitizeBriefingLine(self.Name, 80), sanitizeBriefingCode(self.Slug, 64))
+			if self.Project != "" {
+				fmt.Fprintf(&sb, ", project: %s", sanitizeBriefingLine(self.Project, 120))
+			}
+			sb.WriteString(").\n")
+			fmt.Fprintf(&sb, "Description: %s\n", sanitizeBriefingLine(self.Description, 1000))
+			sb.WriteString("Other sessions and threads across all projects see your name and description and may contact you via `t3_thread_send` or `hotbed agent send`.\n")
+			sb.WriteString("</your_persistent_identity>")
+			parts = append(parts, sb.String())
+		}
+		if entries := ag.GetEntries(); len(entries) > 0 || ag.GetOmitted() > 0 {
+			var sb strings.Builder
+			sb.WriteString("<persistent_agents>\n")
+			fmt.Fprintf(&sb, "These persistent agents are available across projects in Hotbed. Each keeps ongoing context for its domain. When a task or issue falls under one of these agents' responsibilities, contact it using `t3_thread_send` with its `threadId` (if in T3 Code) or %s:\n", h.agentSend)
+			for _, a := range entries {
+				fmt.Fprintf(&sb, "\n- **%s** (slug: `%s`", sanitizeBriefingLine(a.Name, 80), sanitizeBriefingCode(a.Slug, 64))
+				if a.T3CodeThreadId != "" {
+					fmt.Fprintf(&sb, ", threadId: `%s`", sanitizeBriefingCode(a.T3CodeThreadId, 240))
+				}
+				if a.Project != "" {
+					fmt.Fprintf(&sb, ", project: %s", sanitizeBriefingLine(a.Project, 120))
+				}
+				fmt.Fprintf(&sb, "): %s", sanitizeBriefingLine(a.Description, 1000))
+			}
+			if ag.Omitted > 0 {
+				fmt.Fprintf(&sb, "\n- (+%d more persistent agents omitted; use %s to inspect all.)", ag.Omitted, h.moreAgents)
+			}
+			sb.WriteString("\n</persistent_agents>")
+			parts = append(parts, sb.String())
+		}
+	}
 	if r := sess.GetReminder(); r != "" {
 		parts = append(parts, r)
 	}
 	return strings.Join(parts, "\n\n")
+}
+
+func sanitizeBriefingLine(s string, maxRunes int) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	lastSpace := true
+	for _, r := range s {
+		switch {
+		case r < 0x20 || r == 0x7f || r == '\u2028' || r == '\u2029':
+			if !lastSpace {
+				b.WriteByte(' ')
+				lastSpace = true
+			}
+		case r == '<':
+			b.WriteString("‹")
+			lastSpace = false
+		case r == '>':
+			b.WriteString("›")
+			lastSpace = false
+		case r == ' ' || r == '\t':
+			if !lastSpace {
+				b.WriteByte(' ')
+				lastSpace = true
+			}
+		default:
+			b.WriteRune(r)
+			lastSpace = false
+		}
+	}
+	cleaned := strings.TrimSpace(b.String())
+	runes := []rune(cleaned)
+	if len(runes) > maxRunes && maxRunes > 1 {
+		return string(runes[:maxRunes-1]) + "…"
+	}
+	return cleaned
+}
+
+func sanitizeBriefingCode(s string, maxRunes int) string {
+	return sanitizeBriefingLine(strings.ReplaceAll(s, "`", "'"), maxRunes)
 }
 
 // skillRef is what `skills get` reads s by. A built-in skill's bare name

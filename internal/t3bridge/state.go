@@ -23,6 +23,8 @@ type persistedState struct {
 	Notified              map[string]int64 `json:"notified"`
 	NotifiedInterventions map[string]int64 `json:"notifiedInterventions,omitempty"`
 	NotifiedMemories      map[string]int64 `json:"notifiedMemories,omitempty"`
+	NotifiedAgents        map[string]int64 `json:"notifiedAgents,omitempty"`
+	NotifiedAgentMessages map[string]int64 `json:"notifiedAgentMessages,omitempty"`
 }
 
 // StateData holds all deduplication maps persisted by StateStore.
@@ -30,6 +32,8 @@ type StateData struct {
 	Questions     map[int32]int64
 	Interventions map[string]int64
 	Memories      map[string]int64
+	Agents        map[string]int64
+	AgentMessages map[string]int64
 }
 
 // StateStore persists notified (questionID -> revision) entries on disk so
@@ -62,6 +66,8 @@ func (s *StateStore) LoadAll() (StateData, error) {
 		Questions:     map[int32]int64{},
 		Interventions: map[string]int64{},
 		Memories:      map[string]int64{},
+		Agents:        map[string]int64{},
+		AgentMessages: map[string]int64{},
 	}
 	if s == nil || s.Path == "" {
 		return data, nil
@@ -92,6 +98,16 @@ func (s *StateStore) LoadAll() (StateData, error) {
 	for k, at := range doc.NotifiedMemories {
 		if k != "" && at > 0 {
 			data.Memories[k] = at
+		}
+	}
+	for k, at := range doc.NotifiedAgents {
+		if k != "" && at > 0 {
+			data.Agents[k] = at
+		}
+	}
+	for k, at := range doc.NotifiedAgentMessages {
+		if k != "" && at > 0 {
+			data.AgentMessages[k] = at
 		}
 	}
 	return data, nil
@@ -170,6 +186,8 @@ func (s *StateStore) SaveAll(data StateData) error {
 		Notified:              make(map[string]int64, len(ids)),
 		NotifiedInterventions: trimTimestampMap(data.Interventions, maxPersistedNotified),
 		NotifiedMemories:      trimTimestampMap(data.Memories, maxPersistedNotified),
+		NotifiedAgents:        trimTimestampMap(data.Agents, maxPersistedNotified),
+		NotifiedAgentMessages: trimTimestampMap(data.AgentMessages, maxPersistedNotified),
 	}
 	for _, id := range ids {
 		doc.Notified[strconv.Itoa(int(id))] = data.Questions[id]

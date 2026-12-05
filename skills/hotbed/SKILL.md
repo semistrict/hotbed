@@ -20,6 +20,7 @@ the rest; a session start lists them, and `hotbed skills get NAME` reads one:
 | `hotbed-questions` | You need the user's decision, or `poll` brings an answer |
 | `hotbed-reviews` | A change needs review, or you were given a review number |
 | `hotbed-memories` | A listed memory's summary applies, or a lesson has no better home |
+| `hotbed-agents` | Creating, updating, or contacting a persistent-identity agent |
 | `hotbed-skills` | Adding, installing or reading Agent Skills stored in hotbed |
 | `hotbed-board` | Coordinating with other agents through threads or a task queue |
 | `hotbed-schedules` | Work should recur on a cron schedule |

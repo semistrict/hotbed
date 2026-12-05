@@ -1605,3 +1605,142 @@ Unregister a previously registered CI workflow definition.
 | --- | --- | --- |
 | `NAME` |  | Registered workflow name to remove. |
 | `-p`, `--project` | `HOTBED_PROJECT` | Project owning the registered workflow. |
+
+## `agent`
+
+AgentService manages persistent-identity agents across all projects: long-lived named agent threads (with a name, description, procedural avatar seed, and optional project/T3 Code thread binding) that are injected into every session start briefing (like skills and memories), live-pushed to running T3 threads when changed, and directly contactable via T3 Code or `hotbed agent send`.
+
+### `hotbed agent set`
+
+Give a thread (default: this T3 Code thread) a persistent agent identity with a name and description, or update its existing active identity. ONLY invoke this when the user explicitly asks to create or update a persistent agent.
+
+*MCP tool: `agent_set` · uses `-s/--session` · also `add`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `--name` |  | Display name of the persistent agent (required when creating; max 80 chars). |
+| `-d`, `--description` |  | What this agent owns and when other agents should contact it (required when creating; max 1000 chars). |
+| `--description-file` |  | Read `--description` from this file (`-` for stdin). |
+| `--slug` |  | Lowercase kebab-case handle (optional; auto-derived from name when creating). |
+| `--avatar-seed` |  | Optional seed for deterministic procedural avatar (max 128 chars). |
+| `-p`, `--project` |  | Project this agent belongs to (default: active session or checkout project). |
+| `--global` |  | Mark as cross-project (not tied to a single project). |
+| `--t3code-thread-id` | `T3CODE_THREAD_ID` | T3 Code thread ID backing this agent (default: $T3CODE_THREAD_ID or session's thread). |
+| `--t3code-thread-url` |  | HTTPS link to the T3 Code thread (auto-detected from T3 Code when available). |
+| `--rationale` |  | Why this agent identity is being set or updated (optional metadata). |
+
+### `hotbed agent ls`
+
+List persistent agents across all projects (active by default).
+
+*MCP tool: `agent_ls` · uses `-s/--session`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `--state` |  | Filter by state (repeatable); default is active. |
+| `-p`, `--project` |  | Filter to persistent agents associated with one project (default: all projects). |
+| `-q`, `--query` |  | Case-insensitive substring search across slug, name, description, project, and thread ID. |
+| `--sort` |  | Sort order: rank, name, newest, oldest, or updated. |
+| `-n`, `--limit` |  | Maximum agents to return; 0 for all. |
+
+### `hotbed agent show [REF]`
+
+Show one persistent agent by ID, slug, or T3 thread ID (default: this T3 thread's agent), including provenance and revision history.
+
+*MCP tool: `agent_show` · uses `-s/--session`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `REF` |  | Agent ID, slug, or T3 thread ID (omit for this T3 thread's persistent agent). |
+
+### `hotbed agent edit [REF]`
+
+Edit an existing persistent agent's name, description, slug, avatar seed, project, or T3 thread binding. Omit ref to edit this T3 thread's agent.
+
+*MCP tool: `agent_edit` · uses `-s/--session`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `REF` |  | Agent ID, slug, or T3 thread ID (omit for this T3 thread's persistent agent). |
+| `--name` |  |  |
+| `-d`, `--description` |  |  |
+| `--description-file` |  | Read `--description` from this file (`-` for stdin). |
+| `--slug` |  |  |
+| `--avatar-seed` |  |  |
+| `--clear-avatar-seed` |  | Clear the custom avatar seed (reverts to default seed from thread ID / agent ID). |
+| `-p`, `--project` |  | Move agent to this project. |
+| `--global` |  | Clear the project association (cross-project). |
+| `--t3code-thread-id` |  |  |
+| `--t3code-thread-url` |  |  |
+| `--clear-t3code-thread` |  | Clear the T3 Code thread ID and URL binding. |
+| `--if-revision` |  | Refuse with CONFLICT unless the agent is at this revision. |
+| `--rationale` |  | Why this change was made (optional metadata). |
+
+### `hotbed agent archive [REF]`
+
+Archive (clear) an active persistent agent so it leaves the active roster; history is preserved and it can be restored. Omit ref for this T3 thread.
+
+*MCP tool: `agent_archive` · uses `-s/--session` · also `clear`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `REF` |  | Agent ID, slug, or T3 thread ID (omit for this T3 thread's persistent agent). |
+| `--reason` |  | Why it is being archived (optional). |
+| `--if-revision` |  |  |
+
+### `hotbed agent restore REF`
+
+Restore an archived persistent agent back to active.
+
+*MCP tool: `agent_restore` · uses `-s/--session`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `REF` |  | Archived agent ID, slug, or T3 thread ID to restore. |
+| `--if-revision` |  |  |
+
+### `hotbed agent rm REF`
+
+Permanently remove a persistent agent, its messages, and its revision history.
+
+*MCP tool: `agent_rm` · uses `-s/--session`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `REF` |  | Agent ID, slug, or T3 thread ID to permanently remove. |
+| `--if-revision` |  |  |
+
+### `hotbed agent move ID`
+
+Move an active persistent agent in the startup roster order.
+
+*MCP tool: `agent_move` · uses `-s/--session`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `ID` |  | Active persistent agent ID to move. |
+| `--before` |  | Just before this active persistent agent. |
+| `--first` |  | First. |
+| `--last` |  | Last. |
+
+### `hotbed agent send REF MESSAGE`
+
+Send a message to an active persistent agent by ID, slug, or T3 thread ID. Delivers to the agent's T3 Code thread via the local hotbed daemon bridge (waking it if idle) and records a session event for its live session if any.
+
+*MCP tool: `agent_send` · uses `-s/--session`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `REF` |  | Target persistent agent ID, slug, or T3 thread ID. |
+| `MESSAGE` |  | Message text to deliver to the persistent agent. |
+
+### `hotbed agent messages [REF]`
+
+List recent messages sent to a persistent agent through Hotbed.
+
+*MCP tool: `agent_messages` · uses `-s/--session`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `REF` |  | Persistent agent ID, slug, or T3 thread ID (omit for this T3 thread's agent). |
+| `-n`, `--limit` |  | Maximum messages to return (default 50, max 200). |

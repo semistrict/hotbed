@@ -290,3 +290,192 @@ func formatRevokedMemories(memories []*MemoryDelivery) string {
 	}
 	return b.String()
 }
+
+func sanitizeTagLine(s string, maxRunes int) string {
+	var b strings.Builder
+	lastSpace := true
+	for _, r := range s {
+		switch {
+		case r < 0x20 || r == 0x7f || r == '\u2028' || r == '\u2029':
+			if !lastSpace {
+				b.WriteByte(' ')
+				lastSpace = true
+			}
+		case r == '<':
+			b.WriteString("‹")
+			lastSpace = false
+		case r == '>':
+			b.WriteString("›")
+			lastSpace = false
+		case r == ' ' || r == '\t':
+			if !lastSpace {
+				b.WriteByte(' ')
+				lastSpace = true
+			}
+		default:
+			b.WriteRune(r)
+			lastSpace = false
+		}
+	}
+	cleaned := strings.TrimSpace(b.String())
+	runes := []rune(cleaned)
+	if len(runes) > maxRunes && maxRunes > 1 {
+		return string(runes[:maxRunes-1]) + "…"
+	}
+	return cleaned
+}
+
+func sanitizeTagCode(s string, maxRunes int) string {
+	return sanitizeTagLine(strings.ReplaceAll(s, "`", "'"), maxRunes)
+}
+
+func formatAgentBullet(a *pb.AgentIndexEntry) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "- **%s** (slug: `%s`", sanitizeTagLine(a.GetName(), 80), sanitizeTagCode(a.GetSlug(), 64))
+	if tid := strings.TrimSpace(a.GetT3CodeThreadId()); tid != "" {
+		fmt.Fprintf(&b, ", threadId: `%s`", sanitizeTagCode(tid, 240))
+	}
+	if proj := strings.TrimSpace(a.GetProject()); proj != "" {
+		fmt.Fprintf(&b, ", project: %s", sanitizeTagLine(proj, 120))
+	}
+	fmt.Fprintf(&b, "): %s", sanitizeTagLine(a.GetDescription(), 1000))
+	return b.String()
+}
+
+// FormatAgentUpdatesMessage formats persistent agent self-identity and roster
+// changes into a concise notice for a running T3 Code thread.
+func FormatAgentUpdatesMessage(updates []*AgentDelivery) string {
+	ordered := slices.Clone(updates)
+	slices.SortFunc(ordered, func(a, b *AgentDelivery) int {
+		if a.IsSelf != b.IsSelf {
+			if a.IsSelf {
+				return -1
+			}
+			return 1
+		}
+		if c := cmp.Compare(a.Agent.GetId(), b.Agent.GetId()); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Agent.GetRevision(), b.Agent.GetRevision())
+	})
+
+	var parts []string
+	var upserts, removals []*AgentDelivery
+	for _, u := range ordered {
+		if u.IsSelf {
+			var sb strings.Builder
+			sb.WriteString("<your_persistent_identity_update>\n")
+			if u.IsRemoval() {
+				name := strings.TrimSpace(u.PreviousName)
+				if name == "" {
+					name = strings.TrimSpace(u.Agent.GetName())
+				}
+				if name != "" {
+					fmt.Fprintf(&sb, "Your persistent agent identity (**%s**) has been cleared.\n", sanitizeTagLine(name, 80))
+				} else {
+					sb.WriteString("Your persistent agent identity has been cleared.\n")
+				}
+				if reason := strings.TrimSpace(u.Reason); reason != "" {
+					fmt.Fprintf(&sb, "Reason: %s\n", sanitizeTagLine(reason, 400))
+				}
+				sb.WriteString("You are now a regular thread and are no longer listed in other sessions' persistent agent roster.\n")
+			} else {
+				fmt.Fprintf(&sb, "Your persistent agent identity is now **%s** (slug: `%s`", sanitizeTagLine(u.Agent.GetName(), 80), sanitizeTagCode(u.Agent.GetSlug(), 64))
+				if proj := strings.TrimSpace(u.Agent.GetProject()); proj != "" {
+					fmt.Fprintf(&sb, ", project: %s", sanitizeTagLine(proj, 120))
+				}
+				sb.WriteString(").\n")
+				fmt.Fprintf(&sb, "Description: %s\n", sanitizeTagLine(u.Agent.GetDescription(), 1000))
+				sb.WriteString("Other sessions and threads across all projects see this name and description and may contact you via `t3_thread_send` or `hotbed agent send`.\n")
+			}
+			sb.WriteString("</your_persistent_identity_update>")
+			parts = append(parts, sb.String())
+			continue
+		}
+		if u.IsRemoval() {
+			removals = append(removals, u)
+		} else {
+			upserts = append(upserts, u)
+		}
+	}
+
+	if len(upserts) > 0 || len(removals) > 0 {
+		var sb strings.Builder
+		sb.WriteString("<persistent_agents_update>\n")
+		if len(upserts) > 0 {
+			sb.WriteString("Persistent agent available (created or updated):\n")
+			for _, u := range upserts {
+				sb.WriteString(formatAgentBullet(u.Agent))
+				sb.WriteByte('\n')
+			}
+			sb.WriteString("Contact it with `t3_thread_send` using its `threadId` or `hotbed agent send SLUG \"...\"`.\n")
+		}
+		if len(removals) > 0 {
+			if len(upserts) > 0 {
+				sb.WriteByte('\n')
+			}
+			for _, u := range removals {
+				name := strings.TrimSpace(u.PreviousName)
+				if name == "" {
+					name = strings.TrimSpace(u.Agent.GetName())
+				}
+				label := fmt.Sprintf("**%s** (slug: `%s`", sanitizeTagLine(name, 80), sanitizeTagCode(u.Agent.GetSlug(), 64))
+				if tid := strings.TrimSpace(u.Agent.GetT3CodeThreadId()); tid != "" {
+					label += fmt.Sprintf(", threadId: `%s`", sanitizeTagCode(tid, 240))
+				}
+				label += ")"
+				fmt.Fprintf(&sb, "Persistent agent no longer active: %s. Do not route new requests to it as a persistent agent.\n", label)
+			}
+		}
+		sb.WriteString("</persistent_agents_update>")
+		parts = append(parts, sb.String())
+	}
+
+	if len(parts) == 0 {
+		return ""
+	}
+	return strings.Join(parts, "\n\n") + "\nNo reply is needed unless this affects your current work.\n"
+}
+
+// FormatDirectAgentMessages formats one or more direct messages sent to a
+// persistent agent via `hotbed agent send` or the cockpit.
+func FormatDirectAgentMessages(msgs []*AgentMessageDelivery) string {
+	ordered := slices.Clone(msgs)
+	slices.SortFunc(ordered, func(a, b *AgentMessageDelivery) int {
+		return cmp.Compare(a.Message.GetId(), b.Message.GetId())
+	})
+
+	var b strings.Builder
+	if len(ordered) == 1 {
+		m := ordered[0]
+		fmt.Fprintf(&b, "[Hotbed] Message for persistent agent **%s** (`%s`):\n\n", sanitizeTagLine(m.AgentName, 80), sanitizeTagCode(m.AgentSlug, 64))
+	} else {
+		fmt.Fprintf(&b, "[Hotbed] %d messages for persistent agent **%s** (`%s`):\n\n", len(ordered), sanitizeTagLine(ordered[0].AgentName, 80), sanitizeTagCode(ordered[0].AgentSlug, 64))
+	}
+
+	for i, d := range ordered {
+		if i > 0 {
+			b.WriteString("\n---\n\n")
+		}
+		msg := d.Message
+		var fromParts []string
+		if s := strings.TrimSpace(msg.GetSenderSession()); s != "" {
+			fromParts = append(fromParts, "session `"+sanitizeTagCode(s, 64)+"`")
+		}
+		if l := strings.TrimSpace(msg.GetSenderLogin()); l != "" {
+			fromParts = append(fromParts, sanitizeTagLine(l, 80))
+		}
+		if p := strings.TrimSpace(msg.GetSenderProject()); p != "" {
+			fromParts = append(fromParts, "project "+sanitizeTagLine(p, 80))
+		}
+		if tid := strings.TrimSpace(msg.GetSenderT3CodeThreadId()); tid != "" {
+			fromParts = append(fromParts, "t3 thread `"+sanitizeTagCode(tid, 240)+"`")
+		}
+		from := "user"
+		if len(fromParts) > 0 {
+			from = strings.Join(fromParts, ", ")
+		}
+		fmt.Fprintf(&b, "**From:** %s (message #%d)\n\n%s\n", from, msg.GetId(), strings.TrimSpace(msg.GetBody()))
+	}
+	return b.String()
+}

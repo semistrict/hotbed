@@ -2911,6 +2911,10 @@ message Session {
   // its project, and the CLI's built-in ones); only set by StartSession unless
   // omit_skills is true.
   SkillBriefing skills = 18;
+  // Compact roster of active persistent agents across all projects (plus this
+  // session's own persistent identity if its T3 thread is one); only set by
+  // StartSession unless omit_agents is true.
+  AgentBriefing agents = 19;
 }
 
 message SessionWorkspace {
@@ -2950,6 +2954,8 @@ message StartSessionRequest {
   string t3code_thread_url = 9;
   // When true, do not include the active skill descriptors briefing in the response.
   bool omit_skills = 10;
+  // When true, do not include the active persistent agents briefing in the response.
+  bool omit_agents = 11;
 }
 
 message ListSessionsRequest {
@@ -3376,6 +3382,7 @@ message SessionEvent {
     QuestionUpdate question = 6;
     ReviewUpdate review = 7;
     MemoryUpdate memory = 9;
+    AgentMessageUpdate agent_message = 10;
   }
   // What happened, in a line: why a command was parked or paused, why a
   // workspace failed, the user's answer, a review's summary or response.
@@ -9838,6 +9845,483 @@ message UnregisterCIWorkflowRequest {
 message UnregisterCIWorkflowResponse {
   string project = 1;
   string name = 2;
+}
+
+// ---- persistent agents ------------------------------------------------------
+
+// AgentService manages persistent-identity agents across all projects: long-lived
+// named agent threads (with a name, description, procedural avatar seed, and
+// optional project/T3 Code thread binding) that are injected into every session
+// start briefing (like skills and memories), live-pushed to running T3 threads
+// when changed, and directly contactable via T3 Code or `hotbed agent send`.
+service AgentService {
+  // Give a thread (default: this T3 Code thread) a persistent agent identity with
+  // a name and description, or update its existing active identity. ONLY invoke
+  // this when the user explicitly asks to create or update a persistent agent.
+  rpc SetAgent(SetAgentRequest) returns (PersistentAgent) {
+    option (command) = {
+      name: "agent set"
+      aliases: ["add"]
+      session: true
+      format: "#{{.id}}  {{state .state}}  rev={{.revision}}  {{.slug}}  {{.name}}{{if .project}}  [{{.project}}]{{end}}{{if .t3codeThreadId}}  t3={{.t3codeThreadId}}{{end}}{{if .cockpitUrl}}\n{{.cockpitUrl}}{{end}}"
+    };
+  }
+  // List persistent agents across all projects (active by default).
+  rpc ListAgents(ListAgentsRequest) returns (ListAgentsResponse) {
+    option idempotency_level = IDEMPOTENT;
+    option (command) = {
+      name: "agent ls"
+      session: true
+      read_only: true
+      format: "{{range .agents}}#{{pad 4 .id}}  {{pad 8 (state .state)}}  {{pad 12 (or .project \"all\")}}  {{pad 24 .slug}}  {{pad 22 (short 22 .name)}}  {{short 56 .description}}\n{{end}}"
+    };
+  }
+  // Show one persistent agent by ID, slug, or T3 thread ID (default: this T3
+  // thread's agent), including provenance and revision history.
+  rpc ShowAgent(ShowAgentRequest) returns (PersistentAgent) {
+    option idempotency_level = IDEMPOTENT;
+    option (command) = {
+      name: "agent show"
+      session: true
+      read_only: true
+      format: "#{{.id}}  {{state .state}}  rev={{.revision}}  {{.slug}}  {{.name}}{{if .project}}  [{{.project}}]{{end}}\ndescription  {{.description}}{{if .avatarSeed}}\navatar-seed  {{.avatarSeed}}{{end}}{{if .t3codeThreadId}}\nt3-thread    {{.t3codeThreadId}}{{if .t3codeThreadUrl}} ({{.t3codeThreadUrl}}){{end}}{{end}}{{if .sessionId}}\nsession      {{.sessionId}}{{end}}{{with .archived}}{{if .reason}}\narchived     {{.reason}}{{end}}{{end}}{{if .cockpitUrl}}\ncockpit      {{.cockpitUrl}}{{end}}"
+    };
+  }
+  // Edit an existing persistent agent's name, description, slug, avatar seed,
+  // project, or T3 thread binding. Omit ref to edit this T3 thread's agent.
+  rpc EditAgent(EditAgentRequest) returns (PersistentAgent) {
+    option (command) = {
+      name: "agent edit"
+      session: true
+      format: "#{{.id}}  {{state .state}}  rev={{.revision}}  {{.slug}}  {{.name}}{{if .project}}  [{{.project}}]{{end}}"
+    };
+  }
+  // Archive (clear) an active persistent agent so it leaves the active roster;
+  // history is preserved and it can be restored. Omit ref for this T3 thread.
+  rpc ArchiveAgent(ArchiveAgentRequest) returns (PersistentAgent) {
+    option (command) = {
+      name: "agent archive"
+      aliases: ["clear"]
+      session: true
+      destructive: true
+      format: "#{{.id}}  {{state .state}}  rev={{.revision}}  {{.slug}}  {{.name}}"
+    };
+  }
+  // Restore an archived persistent agent back to active.
+  rpc RestoreAgent(RestoreAgentRequest) returns (PersistentAgent) {
+    option (command) = {
+      name: "agent restore"
+      session: true
+      format: "#{{.id}}  {{state .state}}  rev={{.revision}}  {{.slug}}  {{.name}}"
+    };
+  }
+  // Permanently remove a persistent agent, its messages, and its revision history.
+  rpc DeleteAgent(DeleteAgentRequest) returns (PersistentAgent) {
+    option (command) = {
+      name: "agent rm"
+      session: true
+      destructive: true
+      format: "#{{.id}}  removed  {{.slug}}  {{.name}}"
+    };
+  }
+  // Move an active persistent agent in the startup roster order.
+  rpc MoveAgent(MoveAgentRequest) returns (PersistentAgent) {
+    option (command) = {
+      name: "agent move"
+      session: true
+      format: "#{{.id}}  rank={{.rank}}  rev={{.revision}}"
+    };
+  }
+  // Send a message to an active persistent agent by ID, slug, or T3 thread ID.
+  // Delivers to the agent's T3 Code thread via the local hotbed daemon bridge
+  // (waking it if idle) and records a session event for its live session if any.
+  rpc SendAgentMessage(SendAgentMessageRequest) returns (SendAgentMessageResponse) {
+    option (command) = {
+      name: "agent send"
+      session: true
+      format: "msg #{{with .message}}{{.id}}{{end}} -> {{.agentSlug}} ({{.agentName}})  delivery={{.delivery}}{{if .t3codeThreadId}}  t3={{.t3codeThreadId}}{{end}}"
+    };
+  }
+  // List recent messages sent to a persistent agent through Hotbed.
+  rpc ListAgentMessages(ListAgentMessagesRequest) returns (ListAgentMessagesResponse) {
+    option idempotency_level = IDEMPOTENT;
+    option (command) = {
+      name: "agent messages"
+      session: true
+      read_only: true
+      format: "{{range .messages}}#{{pad 4 .id}}  {{pad 18 (or .senderSession (or .senderLogin \"user\"))}}  {{short 80 .body}}\n{{end}}"
+    };
+  }
+}
+
+enum PersistentAgentState {
+  PERSISTENT_AGENT_STATE_UNSPECIFIED = 0;
+  // Active and included in every session start briefing and live roster updates.
+  PERSISTENT_AGENT_STATE_ACTIVE = 1;
+  // Soft-retired; excluded from active roster, restorable.
+  PERSISTENT_AGENT_STATE_ARCHIVED = 2;
+}
+
+enum PersistentAgentOrder {
+  // User priority order (rank) for active agents; newest first otherwise.
+  PERSISTENT_AGENT_ORDER_UNSPECIFIED = 0;
+  PERSISTENT_AGENT_ORDER_RANK = 1;
+  PERSISTENT_AGENT_ORDER_NAME = 2;
+  PERSISTENT_AGENT_ORDER_NEWEST = 3;
+  PERSISTENT_AGENT_ORDER_OLDEST = 4;
+  PERSISTENT_AGENT_ORDER_UPDATED = 5;
+}
+
+message PersistentAgent {
+  int32 id = 1;
+  // Unique lowercase kebab-case handle among active agents (e.g. "storage-expert").
+  string slug = 2;
+  // Display name shown in briefings, CLI, and cockpit (max 80 chars).
+  string name = 3;
+  // Domain responsibility and when other agents should contact it (max 1000 chars).
+  string description = 4;
+  // Optional seed for deterministic procedural SVG avatar (max 128 chars).
+  string avatar_seed = 5;
+  // Optional Hotbed project this agent primarily works in; empty for cross-project.
+  string project = 6;
+  // T3 Code thread ID backing this persistent agent, if any.
+  string t3code_thread_id = 7;
+  // HTTPS link to the T3 Code thread, if known.
+  string t3code_thread_url = 8;
+  // Most recent Hotbed session associated with this agent, if any.
+  string session_id = 9;
+  PersistentAgentState state = 10;
+  // User priority order for startup roster: lower comes first.
+  int64 rank = 11;
+  // Monotonic revision, incremented on every change.
+  int64 revision = 12;
+  Stamp created = 13;
+  Stamp edited = 14;
+  Stamp archived = 15;
+  int64 updated_at = 16;
+  // Every change to this persistent agent, oldest first; populated by ShowAgent.
+  repeated AgentChange history = 17;
+  // Its page in the cockpit; filled by the CLI.
+  string cockpit_url = 18;
+}
+
+message AgentChange {
+  int64 seq = 1;
+  // created, edited, archived, restored, moved
+  string what = 2;
+  Stamp by = 3;
+  // Snapshot of the agent as the change left it, without history.
+  PersistentAgent agent = 4;
+}
+
+// Compact persistent agent entry embedded in StartSession (Session.agents) and
+// bridge notices.
+message AgentIndexEntry {
+  int32 id = 1;
+  string slug = 2;
+  string name = 3;
+  string description = 4;
+  string avatar_seed = 5;
+  string project = 6;
+  string t3code_thread_id = 7;
+  string t3code_thread_url = 8;
+  int64 revision = 9;
+  int64 updated_at = 10;
+}
+
+// Startup roster payload attached to Session by StartSession.
+message AgentBriefing {
+  // Set when the starting session's T3 thread IS an active persistent agent.
+  AgentIndexEntry self = 1;
+  // Other active persistent agents across all projects, within startup caps.
+  repeated AgentIndexEntry entries = 2;
+  // Active persistent agents omitted past the startup caps.
+  int32 omitted = 3;
+  int32 total_active = 4;
+}
+
+// One live T3 Code thread targeted by a persistent agent roster update.
+message AgentBridgeTarget {
+  string t3code_thread_id = 1;
+  // True when this target thread IS the persistent agent whose identity changed.
+  bool is_self = 2;
+}
+
+// A persistent agent roster change broadcast over /ws/questions so each host's
+// t3bridge can notify running T3 threads.
+message AgentBridgeNotice {
+  AgentIndexEntry agent = 1;
+  repeated AgentBridgeTarget targets = 2;
+  // "created", "updated", "restored", "archived", "deleted"
+  string event = 3;
+  // Previous display name (helpful when removed/cleared).
+  string previous_name = 4;
+  // Why the agent was archived, if provided.
+  string reason = 5;
+}
+
+// One durable message sent to a persistent agent through Hotbed.
+message PersistentAgentMessage {
+  int32 id = 1;
+  int32 agent_id = 2;
+  string target_t3code_thread_id = 3;
+  string sender_session = 4;
+  string sender_t3code_thread_id = 5;
+  string sender_login = 6;
+  string sender_project = 7;
+  string body = 8;
+  int64 created_at = 9;
+}
+
+// Direct message to a persistent agent broadcast over /ws/questions so the host
+// owning target_t3code_thread_id delivers it via `t3 thread send`.
+message AgentMessageBridgeNotice {
+  PersistentAgentMessage message = 1;
+  string agent_slug = 2;
+  string agent_name = 3;
+}
+
+message SetAgentRequest {
+  // Display name of the persistent agent (required when creating; max 80 chars).
+  string name = 1;
+  // What this agent owns and when other agents should contact it (required when creating; max 1000 chars).
+  string description = 2 [(param) = {
+    short: "d"
+    file_flag: "description-file"
+  }];
+  // Lowercase kebab-case handle (optional; auto-derived from name when creating).
+  string slug = 3;
+  // Optional seed for deterministic procedural avatar (max 128 chars).
+  string avatar_seed = 4 [(param) = {name: "avatar-seed"}];
+  // Project this agent belongs to (default: active session or checkout project).
+  string project = 5 [(param) = {short: "p"}];
+  // Mark as cross-project (not tied to a single project).
+  bool global = 6;
+  // T3 Code thread ID backing this agent (default: $T3CODE_THREAD_ID or session's thread).
+  string t3code_thread_id = 7 [(param) = {
+    name: "t3code-thread-id"
+    default: "env:T3CODE_THREAD_ID"
+  }];
+  // HTTPS link to the T3 Code thread (auto-detected from T3 Code when available).
+  string t3code_thread_url = 8 [(param) = {
+    name: "t3code-thread-url"
+    hook: "SetAgentT3CodeThreadURL"
+  }];
+  // Why this agent identity is being set or updated (optional metadata).
+  string rationale = 9;
+  string session_id = 10 [(param) = {
+    hidden: true
+    default: "session"
+  }];
+  string remote = 11 [(param) = {
+    hidden: true
+    default: "checkout_remote"
+  }];
+}
+
+message ListAgentsRequest {
+  // Filter by state (repeatable); default is active.
+  repeated PersistentAgentState states = 1 [(param) = {
+    name: "state"
+    every: "all"
+  }];
+  // Filter to persistent agents associated with one project (default: all projects).
+  string project = 2 [(param) = {short: "p"}];
+  // Case-insensitive substring search across slug, name, description, project, and thread ID.
+  string query = 3 [(param) = {short: "q"}];
+  // Sort order: rank, name, newest, oldest, or updated.
+  PersistentAgentOrder order = 4 [(param) = {name: "sort"}];
+  // Maximum agents to return; 0 for all.
+  int32 limit = 5 [(param) = {short: "n"}];
+  string session_id = 6 [(param) = {
+    hidden: true
+    default: "session"
+  }];
+}
+
+message ListAgentsResponse {
+  repeated PersistentAgent agents = 1;
+  int32 total = 2;
+}
+
+message ShowAgentRequest {
+  // Agent ID, slug, or T3 thread ID (omit for this T3 thread's persistent agent).
+  string ref = 1 [(param) = {
+    positional: true
+    optional: true
+  }];
+  string t3code_thread_id = 2 [(param) = {
+    hidden: true
+    default: "env:T3CODE_THREAD_ID"
+  }];
+  string session_id = 3 [(param) = {
+    hidden: true
+    default: "named_session"
+  }];
+}
+
+message EditAgentRequest {
+  // Agent ID, slug, or T3 thread ID (omit for this T3 thread's persistent agent).
+  string ref = 1 [(param) = {
+    positional: true
+    optional: true
+  }];
+  optional string name = 2;
+  optional string description = 3 [(param) = {
+    short: "d"
+    file_flag: "description-file"
+  }];
+  optional string slug = 4;
+  optional string avatar_seed = 5 [(param) = {name: "avatar-seed"}];
+  // Clear the custom avatar seed (reverts to default seed from thread ID / agent ID).
+  bool clear_avatar_seed = 6 [(param) = {name: "clear-avatar-seed"}];
+  // Move agent to this project.
+  string project = 7 [(param) = {short: "p"}];
+  // Clear the project association (cross-project).
+  bool global = 8;
+  optional string t3code_thread_id = 9 [(param) = {name: "t3code-thread-id"}];
+  optional string t3code_thread_url = 10 [(param) = {
+    name: "t3code-thread-url"
+    hook: "EditAgentT3CodeThreadURL"
+  }];
+  // Clear the T3 Code thread ID and URL binding.
+  bool clear_t3code_thread = 11 [(param) = {name: "clear-t3code-thread"}];
+  // Refuse with CONFLICT unless the agent is at this revision.
+  int64 if_revision = 12 [(param) = {name: "if-revision"}];
+  // Why this change was made (optional metadata).
+  string rationale = 13;
+  string caller_t3code_thread_id = 14 [(param) = {
+    hidden: true
+    default: "env:T3CODE_THREAD_ID"
+  }];
+  string session_id = 15 [(param) = {
+    hidden: true
+    default: "named_session"
+  }];
+}
+
+message ArchiveAgentRequest {
+  // Agent ID, slug, or T3 thread ID (omit for this T3 thread's persistent agent).
+  string ref = 1 [(param) = {
+    positional: true
+    optional: true
+  }];
+  // Why it is being archived (optional).
+  string reason = 2;
+  int64 if_revision = 3 [(param) = {name: "if-revision"}];
+  string caller_t3code_thread_id = 4 [(param) = {
+    hidden: true
+    default: "env:T3CODE_THREAD_ID"
+  }];
+  string session_id = 5 [(param) = {
+    hidden: true
+    default: "named_session"
+  }];
+}
+
+message RestoreAgentRequest {
+  // Archived agent ID, slug, or T3 thread ID to restore.
+  string ref = 1 [(param) = {
+    positional: true
+    required: true
+  }];
+  int64 if_revision = 2 [(param) = {name: "if-revision"}];
+  string session_id = 3 [(param) = {
+    hidden: true
+    default: "named_session"
+  }];
+}
+
+message DeleteAgentRequest {
+  // Agent ID, slug, or T3 thread ID to permanently remove.
+  string ref = 1 [(param) = {
+    positional: true
+    required: true
+  }];
+  int64 if_revision = 2 [(param) = {name: "if-revision"}];
+  string session_id = 3 [(param) = {
+    hidden: true
+    default: "named_session"
+  }];
+}
+
+message MoveAgentRequest {
+  // Active persistent agent ID to move.
+  int32 id = 1 [(param) = {positional: true}];
+  oneof place {
+    // Just before this active persistent agent.
+    int32 before = 2;
+    // First.
+    bool first = 4;
+    // Last.
+    bool last = 5;
+  }
+  string session_id = 3 [(param) = {
+    hidden: true
+    default: "named_session"
+  }];
+}
+
+message SendAgentMessageRequest {
+  // Target persistent agent ID, slug, or T3 thread ID.
+  string ref = 1 [(param) = {
+    positional: true
+    required: true
+  }];
+  // Message text to deliver to the persistent agent.
+  string body = 2 [(param) = {
+    positional: true
+    required: true
+    name: "message"
+  }];
+  string session_id = 3 [(param) = {
+    hidden: true
+    default: "session"
+  }];
+  string sender_t3code_thread_id = 4 [(param) = {
+    hidden: true
+    default: "env:T3CODE_THREAD_ID"
+  }];
+}
+
+message SendAgentMessageResponse {
+  PersistentAgentMessage message = 1;
+  string agent_slug = 2;
+  string agent_name = 3;
+  string t3code_thread_id = 4;
+  string t3code_thread_url = 5;
+  // "bridged" (pushed to connected t3bridge(s)), "session" (emitted to live session),
+  // "bridged+session", or "queued" (recorded for next bridge reconnect / poll).
+  string delivery = 6;
+}
+
+message ListAgentMessagesRequest {
+  // Persistent agent ID, slug, or T3 thread ID (omit for this T3 thread's agent).
+  string ref = 1 [(param) = {
+    positional: true
+    optional: true
+  }];
+  // Maximum messages to return (default 50, max 200).
+  int32 limit = 2 [(param) = {short: "n"}];
+  string caller_t3code_thread_id = 3 [(param) = {
+    hidden: true
+    default: "env:T3CODE_THREAD_ID"
+  }];
+  string session_id = 4 [(param) = {
+    hidden: true
+    default: "named_session"
+  }];
+}
+
+message ListAgentMessagesResponse {
+  repeated PersistentAgentMessage messages = 1;
+}
+
+// A message was sent to a persistent agent backed by this session.
+message AgentMessageUpdate {
+  PersistentAgentMessage message = 1;
+  string agent_slug = 2;
+  string agent_name = 3;
 }
 
 // ---- commands and tools -----------------------------------------------------

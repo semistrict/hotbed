@@ -26,6 +26,8 @@ type Hooks interface {
 	CheckoutRepo(ctx context.Context, c *apicmd.Call, req *v1.PutScheduleRequest) (string, error)
 	// Commit reads a param's text (review fixed).
 	Commit(ctx context.Context, c *apicmd.Call, text string) (string, error)
+	// EditAgentT3CodeThreadURL fills in a field (agent edit).
+	EditAgentT3CodeThreadURL(ctx context.Context, c *apicmd.Call, req *v1.EditAgentRequest) (string, error)
 	// PinReviewedVersion runs before review request, and may change its request.
 	PinReviewedVersion(ctx context.Context, c *apicmd.Call, req *v1.RequestReviewRequest) error
 	// PollCursor fills in a field (poll).
@@ -46,6 +48,8 @@ type Hooks interface {
 	SaveResponsesCursor(ctx context.Context, c *apicmd.Call, req *v1.ListResponsesRequest, res *v1.ListResponsesResponse) error
 	// Seconds reads a param's text (schedule add).
 	Seconds(ctx context.Context, c *apicmd.Call, text string) (int64, error)
+	// SetAgentT3CodeThreadURL fills in a field (agent set).
+	SetAgentT3CodeThreadURL(ctx context.Context, c *apicmd.Call, req *v1.SetAgentRequest) (string, error)
 	// Size reads a param's text (schedule add, ci rerun-node).
 	Size(ctx context.Context, c *apicmd.Call, text string) (int64, error)
 	// StartCloudflareLoginInteractive runs before auth cf login, and may change its request.
@@ -67,6 +71,9 @@ func Table(h Hooks) apicmd.Hooks {
 	}
 	t.Parse["Commit"] = func(ctx context.Context, c *apicmd.Call, text string) (any, error) {
 		return h.Commit(ctx, c, text)
+	}
+	t.Fields["EditAgentT3CodeThreadURL"] = func(ctx context.Context, c *apicmd.Call, req proto.Message) (any, error) {
+		return h.EditAgentT3CodeThreadURL(ctx, c, req.(*v1.EditAgentRequest))
 	}
 	t.Before["PinReviewedVersion"] = func(ctx context.Context, c *apicmd.Call, req proto.Message) error {
 		return h.PinReviewedVersion(ctx, c, req.(*v1.RequestReviewRequest))
@@ -97,6 +104,9 @@ func Table(h Hooks) apicmd.Hooks {
 	}
 	t.Parse["Seconds"] = func(ctx context.Context, c *apicmd.Call, text string) (any, error) {
 		return h.Seconds(ctx, c, text)
+	}
+	t.Fields["SetAgentT3CodeThreadURL"] = func(ctx context.Context, c *apicmd.Call, req proto.Message) (any, error) {
+		return h.SetAgentT3CodeThreadURL(ctx, c, req.(*v1.SetAgentRequest))
 	}
 	t.Parse["Size"] = func(ctx context.Context, c *apicmd.Call, text string) (any, error) {
 		return h.Size(ctx, c, text)

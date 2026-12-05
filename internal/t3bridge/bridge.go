@@ -29,15 +29,20 @@ const (
 	EventDisconnected
 	EventIntervention
 	EventMemory
+	EventAgent
+	EventAgentMessage
 )
 
 // Event is an input from the controller WebSocket stream into Bridge.
 type Event struct {
-	Kind         EventKind
-	EventName    string
-	Questions    []*pb.Question
-	Intervention *InterventionNotice
-	Memory       *pb.MemoryBridgeNotice
+	Kind          EventKind
+	EventName     string
+	Questions     []*pb.Question
+	AgentMessages []*pb.AgentMessageBridgeNotice
+	Intervention  *InterventionNotice
+	Memory        *pb.MemoryBridgeNotice
+	Agent         *pb.AgentBridgeNotice
+	AgentMessage  *pb.AgentMessageBridgeNotice
 }
 
 // Status summarizes live bridge state for observers such as hotbed daemon / menubar.
@@ -71,6 +76,8 @@ type Config struct {
 type threadWork struct {
 	debounceUntil       time.Time
 	memoryDebounceUntil time.Time
+	agentDebounceUntil  time.Time
+	directMessageDue    time.Time
 	timer               *time.Timer
 	timerSeq            uint64
 	inFlight            bool
@@ -97,6 +104,8 @@ type workerResult struct {
 	batch         []*pb.Question
 	interventions []*InterventionNotice
 	memories      []*MemoryDelivery
+	agents        []*AgentDelivery
+	agentMessages []*AgentMessageDelivery
 	err           error
 }
 
@@ -122,6 +131,10 @@ type Bridge struct {
 	notifiedInterventions map[string]int64
 	pendingMemories       map[string]*MemoryDelivery
 	notifiedMemories      map[string]int64
+	pendingAgents         map[string]*AgentDelivery
+	notifiedAgents        map[string]int64
+	pendingAgentMessages  map[string]*AgentMessageDelivery
+	notifiedAgentMessages map[string]int64
 	threads               map[string]*threadWork
 	lastWakeAt            time.Time
 	lastWakeThread        string
@@ -157,6 +170,8 @@ func New(cfg Config) (*Bridge, error) {
 		Questions:     map[int32]int64{},
 		Interventions: map[string]int64{},
 		Memories:      map[string]int64{},
+		Agents:        map[string]int64{},
+		AgentMessages: map[string]int64{},
 	}
 	if cfg.State != nil {
 		loaded, err := cfg.State.LoadAll()
@@ -180,6 +195,10 @@ func New(cfg Config) (*Bridge, error) {
 		notifiedInterventions: stateData.Interventions,
 		pendingMemories:       map[string]*MemoryDelivery{},
 		notifiedMemories:      stateData.Memories,
+		pendingAgents:         map[string]*AgentDelivery{},
+		notifiedAgents:        stateData.Agents,
+		pendingAgentMessages:  map[string]*AgentMessageDelivery{},
+		notifiedAgentMessages: stateData.AgentMessages,
 		threads:               map[string]*threadWork{},
 	}, nil
 }
@@ -340,6 +359,26 @@ func (b *Bridge) recordSent(res workerResult) {
 			delete(b.pendingMemories, key)
 		}
 	}
+	for _, ag := range res.agents {
+		if key := ag.Key(); key != "" {
+			at := ag.At
+			if at <= 0 {
+				at = b.now().UnixMilli()
+			}
+			b.notifiedAgents[key] = at
+			delete(b.pendingAgents, key)
+		}
+	}
+	for _, am := range res.agentMessages {
+		if key := am.Key(); key != "" {
+			at := am.Message.GetCreatedAt()
+			if at <= 0 {
+				at = b.now().UnixMilli()
+			}
+			b.notifiedAgentMessages[key] = at
+			delete(b.pendingAgentMessages, key)
+		}
+	}
 	b.persistState()
 }
 
@@ -351,6 +390,8 @@ func (b *Bridge) persistState() {
 		Questions:     b.notified,
 		Interventions: b.notifiedInterventions,
 		Memories:      b.notifiedMemories,
+		Agents:        b.notifiedAgents,
+		AgentMessages: b.notifiedAgentMessages,
 	}); err != nil {
 		b.log.Warn("t3-bridge persist notified state failed", "path", b.cfg.State.Path, "err", err)
 	}
@@ -397,6 +438,9 @@ func (b *Bridge) handleEvent(ctx context.Context, ev Event) {
 		b.outbox = nextOutbox
 		for tid := range touchedThreads {
 			b.onThreadOutboxChanged(tid, true)
+		}
+		for _, am := range ev.AgentMessages {
+			b.enqueueAgentMessage(am)
 		}
 
 	case EventUpdate:
@@ -491,9 +535,82 @@ func (b *Bridge) handleEvent(ctx context.Context, ev Event) {
 		for tid := range touched {
 			b.onThreadMemoryChanged(tid)
 		}
+
+	case EventAgent:
+		b.connected = true
+		notice := ev.Agent
+		if notice == nil || notice.GetAgent() == nil || notice.GetAgent().GetId() == 0 {
+			break
+		}
+		at := notice.GetAgent().GetUpdatedAt()
+		if at <= 0 {
+			at = b.now().UnixMilli()
+		}
+		touched := map[string]bool{}
+		for _, tgt := range notice.GetTargets() {
+			tid := strings.TrimSpace(tgt.GetT3CodeThreadId())
+			if tid == "" {
+				continue
+			}
+			d := &AgentDelivery{
+				ThreadID:     tid,
+				IsSelf:       tgt.GetIsSelf(),
+				Event:        notice.GetEvent(),
+				PreviousName: notice.GetPreviousName(),
+				Reason:       notice.GetReason(),
+				Agent:        notice.GetAgent(),
+				At:           at,
+			}
+			key := d.Key()
+			if key == "" || b.notifiedAgents[key] > 0 {
+				continue
+			}
+			// Coalesce rapid updates for the same (thread, agent, isSelf) within the debounce window.
+			cancelled := false
+			for prevKey, prev := range b.pendingAgents {
+				if prev.ThreadID == tid && prev.Agent.GetId() == d.Agent.GetId() && prev.IsSelf == d.IsSelf {
+					delete(b.pendingAgents, prevKey)
+					if prev.IsRemoval() != d.IsRemoval() && (prev.Event == "created" || prev.Event == "restored") && d.IsRemoval() {
+						cancelled = true
+					}
+				}
+			}
+			if !cancelled {
+				b.pendingAgents[key] = d
+			}
+			touched[tid] = true
+		}
+		for tid := range touched {
+			b.onThreadAgentChanged(tid)
+		}
+
+	case EventAgentMessage:
+		b.connected = true
+		b.enqueueAgentMessage(ev.AgentMessage)
 	}
 	b.reportStatus()
 	_ = ctx
+}
+
+func (b *Bridge) enqueueAgentMessage(notice *pb.AgentMessageBridgeNotice) {
+	if notice == nil || notice.GetMessage() == nil || notice.GetMessage().GetId() == 0 {
+		return
+	}
+	tid := strings.TrimSpace(notice.GetMessage().GetTargetT3CodeThreadId())
+	if tid == "" {
+		return
+	}
+	d := &AgentMessageDelivery{
+		Message:   notice.GetMessage(),
+		AgentSlug: notice.GetAgentSlug(),
+		AgentName: notice.GetAgentName(),
+	}
+	key := d.Key()
+	if key == "" || b.notifiedAgentMessages[key] > 0 {
+		return
+	}
+	b.pendingAgentMessages[key] = d
+	b.onThreadDirectMessage(tid)
 }
 
 func (b *Bridge) pendingInterventionsForThread(threadID string) []*InterventionNotice {
@@ -564,6 +681,95 @@ func (b *Bridge) dropPendingMemories(threadID string, recordNotified bool) []int
 	return droppedIDs
 }
 
+func (b *Bridge) pendingAgentsForThread(threadID string) []*AgentDelivery {
+	var out []*AgentDelivery
+	for key, a := range b.pendingAgents {
+		if a.ThreadID != threadID {
+			continue
+		}
+		if b.notifiedAgents[key] > 0 {
+			continue
+		}
+		out = append(out, a)
+	}
+	slices.SortFunc(out, func(a, c *AgentDelivery) int {
+		if a.IsSelf != c.IsSelf {
+			if a.IsSelf {
+				return -1
+			}
+			return 1
+		}
+		if d := cmp.Compare(a.Agent.GetId(), c.Agent.GetId()); d != 0 {
+			return d
+		}
+		return cmp.Compare(a.Agent.GetRevision(), c.Agent.GetRevision())
+	})
+	return out
+}
+
+func (b *Bridge) dropPendingAgents(threadID string, recordNotified bool) []int32 {
+	var droppedIDs []int32
+	changed := false
+	for key, a := range b.pendingAgents {
+		if a.ThreadID != threadID {
+			continue
+		}
+		delete(b.pendingAgents, key)
+		droppedIDs = append(droppedIDs, a.Agent.GetId())
+		if recordNotified {
+			at := a.At
+			if at <= 0 {
+				at = b.now().UnixMilli()
+			}
+			b.notifiedAgents[key] = at
+			changed = true
+		}
+	}
+	slices.Sort(droppedIDs)
+	if changed {
+		b.persistState()
+	}
+	return droppedIDs
+}
+
+func (b *Bridge) pendingAgentMessagesForThread(threadID string) []*AgentMessageDelivery {
+	var out []*AgentMessageDelivery
+	for key, m := range b.pendingAgentMessages {
+		if m.Message.GetTargetT3CodeThreadId() != threadID {
+			continue
+		}
+		if b.notifiedAgentMessages[key] > 0 {
+			continue
+		}
+		out = append(out, m)
+	}
+	slices.SortFunc(out, func(a, c *AgentMessageDelivery) int {
+		return cmp.Compare(a.Message.GetId(), c.Message.GetId())
+	})
+	return out
+}
+
+func (b *Bridge) dropPendingAgentMessages(threadID string, recordNotified bool) {
+	changed := false
+	for key, m := range b.pendingAgentMessages {
+		if m.Message.GetTargetT3CodeThreadId() != threadID {
+			continue
+		}
+		delete(b.pendingAgentMessages, key)
+		if recordNotified {
+			at := m.Message.GetCreatedAt()
+			if at <= 0 {
+				at = b.now().UnixMilli()
+			}
+			b.notifiedAgentMessages[key] = at
+			changed = true
+		}
+	}
+	if changed {
+		b.persistState()
+	}
+}
+
 func (b *Bridge) hasPendingIdleWork(threadID string) bool {
 	return len(b.pendingForThread(threadID)) > 0 || len(b.pendingInterventionsForThread(threadID)) > 0
 }
@@ -572,26 +778,43 @@ func (b *Bridge) hasPendingMemories(threadID string) bool {
 	return len(b.pendingMemoriesForThread(threadID)) > 0
 }
 
+func (b *Bridge) hasPendingAgents(threadID string) bool {
+	return len(b.pendingAgentsForThread(threadID)) > 0
+}
+
+func (b *Bridge) hasPendingAgentMessages(threadID string) bool {
+	return len(b.pendingAgentMessagesForThread(threadID)) > 0
+}
+
 func (b *Bridge) hasPendingForThread(threadID string) bool {
-	return b.hasPendingIdleWork(threadID) || b.hasPendingMemories(threadID)
+	return b.hasPendingIdleWork(threadID) ||
+		b.hasPendingMemories(threadID) ||
+		b.hasPendingAgents(threadID) ||
+		b.hasPendingAgentMessages(threadID)
 }
 
 func (b *Bridge) nextDue(threadID string, tw *threadWork) (time.Time, bool) {
-	hasIdle := b.hasPendingIdleWork(threadID)
-	hasMem := b.hasPendingMemories(threadID)
-	switch {
-	case hasIdle && hasMem:
-		if tw.memoryDebounceUntil.Before(tw.debounceUntil) {
-			return tw.memoryDebounceUntil, true
+	var earliest time.Time
+	set := false
+	consider := func(t time.Time) {
+		if !set || t.Before(earliest) {
+			earliest = t
+			set = true
 		}
-		return tw.debounceUntil, true
-	case hasIdle:
-		return tw.debounceUntil, true
-	case hasMem:
-		return tw.memoryDebounceUntil, true
-	default:
-		return time.Time{}, false
 	}
+	if b.hasPendingIdleWork(threadID) {
+		consider(tw.debounceUntil)
+	}
+	if b.hasPendingMemories(threadID) {
+		consider(tw.memoryDebounceUntil)
+	}
+	if b.hasPendingAgents(threadID) {
+		consider(tw.agentDebounceUntil)
+	}
+	if b.hasPendingAgentMessages(threadID) {
+		consider(tw.directMessageDue)
+	}
+	return earliest, set
 }
 
 func (b *Bridge) armNextTimer(threadID string, tw *threadWork) {
@@ -636,6 +859,56 @@ func (b *Bridge) onThreadMemoryChanged(threadID string) {
 		tw.memoryDebounceUntil = b.now().Add(b.cfg.Debounce)
 	}
 	if tw.ignored || !b.connected || tw.inFlight {
+		return
+	}
+	b.armNextTimer(threadID, tw)
+}
+
+func (b *Bridge) onThreadAgentChanged(threadID string) {
+	if threadID == "" {
+		return
+	}
+	if !b.hasPendingForThread(threadID) {
+		if tw, ok := b.threads[threadID]; ok {
+			if tw.timer != nil {
+				tw.timer.Stop()
+				tw.timer = nil
+			}
+			if !tw.inFlight {
+				delete(b.threads, threadID)
+			}
+		}
+		return
+	}
+	tw := b.threads[threadID]
+	if tw == nil {
+		tw = &threadWork{}
+		b.threads[threadID] = tw
+	}
+	if b.hasPendingAgents(threadID) {
+		tw.ignored = false
+		tw.errBackoff = 0
+		tw.agentDebounceUntil = b.now().Add(b.cfg.Debounce)
+	}
+	if tw.ignored || !b.connected || tw.inFlight {
+		return
+	}
+	b.armNextTimer(threadID, tw)
+}
+
+func (b *Bridge) onThreadDirectMessage(threadID string) {
+	if threadID == "" || !b.hasPendingForThread(threadID) {
+		return
+	}
+	tw := b.threads[threadID]
+	if tw == nil {
+		tw = &threadWork{}
+		b.threads[threadID] = tw
+	}
+	tw.ignored = false
+	tw.errBackoff = 0
+	tw.directMessageDue = b.now()
+	if !b.connected || tw.inFlight {
 		return
 	}
 	b.armNextTimer(threadID, tw)
@@ -789,6 +1062,8 @@ func (b *Bridge) handleWorkerResult(ctx context.Context, res workerResult) {
 		if !res.status.Exists {
 			b.log.Debug("t3-bridge skipping thread not present on this machine", "threadId", res.threadID)
 			b.dropPendingMemories(res.threadID, false)
+			b.dropPendingAgents(res.threadID, false)
+			b.dropPendingAgentMessages(res.threadID, false)
 			tw.ignored = true
 			b.reportStatus()
 			return
@@ -800,12 +1075,79 @@ func (b *Bridge) handleWorkerResult(ctx context.Context, res workerResult) {
 		pending := b.pendingForThread(res.threadID)
 		pendingIvs := b.pendingInterventionsForThread(res.threadID)
 		pendingMems := b.pendingMemoriesForThread(res.threadID)
+		pendingAgs := b.pendingAgentsForThread(res.threadID)
+		pendingDirect := b.pendingAgentMessagesForThread(res.threadID)
 		hasIdle := len(pending) > 0 || len(pendingIvs) > 0
 		hasMem := len(pendingMems) > 0
-		if !hasIdle && !hasMem {
+		hasAgent := len(pendingAgs) > 0
+		hasDirect := len(pendingDirect) > 0
+		if !hasIdle && !hasMem && !hasAgent && !hasDirect {
 			delete(b.threads, res.threadID)
 			b.reportStatus()
 			return
+		}
+
+		// Direct messages to a persistent agent (`hotbed agent send`) wake an
+		// idle thread or queue onto a running one, skipping only archived threads.
+		if hasDirect {
+			if res.status.Archived {
+				b.dropPendingAgentMessages(res.threadID, true)
+				b.log.Debug("t3-bridge skipping direct agent message for archived thread", "threadId", res.threadID)
+				if !hasIdle && !hasMem && !hasAgent {
+					delete(b.threads, res.threadID)
+					b.reportStatus()
+					return
+				}
+			} else {
+				msg := FormatDirectAgentMessages(pendingDirect)
+				tw.inFlight = true
+				b.workerWG.Add(1)
+				go func(tid string, msgs []*AgentMessageDelivery, text string) {
+					defer b.workerWG.Done()
+					err := b.cfg.T3.SendMessage(ctx, tid, text)
+					b.workerDone <- workerResult{kind: workerResSent, threadID: tid, agentMessages: msgs, err: err}
+				}(res.threadID, pendingDirect, msg)
+				return
+			}
+		}
+
+		// Persistent agent roster updates follow the same policy as memories:
+		// deliver only to currently running threads once their debounce elapses,
+		// so idle/archived/settled sessions are never woken by roster churn.
+		if hasAgent {
+			if res.status.IsRunning() {
+				if rem := tw.agentDebounceUntil.Sub(b.now()); rem <= 0 {
+					msg := FormatAgentUpdatesMessage(pendingAgs)
+					tw.inFlight = true
+					b.workerWG.Add(1)
+					go func(tid string, ags []*AgentDelivery, text string) {
+						defer b.workerWG.Done()
+						err := b.cfg.T3.SendMessage(ctx, tid, text)
+						b.workerDone <- workerResult{kind: workerResSent, threadID: tid, agents: ags, err: err}
+					}(res.threadID, pendingAgs, msg)
+					return
+				}
+				if !hasMem && !hasIdle {
+					b.armTimer(res.threadID, tw, tw.agentDebounceUntil.Sub(b.now()))
+					b.reportStatus()
+					return
+				}
+			} else {
+				dropped := b.dropPendingAgents(res.threadID, true)
+				b.log.Debug("t3-bridge skipping persistent agent update for non-running thread",
+					"threadId", res.threadID,
+					"status", res.status.Status,
+					"archived", res.status.Archived,
+					"settled", res.status.Settled,
+					"agentIds", dropped,
+				)
+				hasAgent = false
+				if !hasIdle && !hasMem {
+					delete(b.threads, res.threadID)
+					b.reportStatus()
+					return
+				}
+			}
 		}
 
 		// Memory notifications target only currently running T3 threads:
@@ -828,6 +1170,11 @@ func (b *Bridge) handleWorkerResult(ctx context.Context, res workerResult) {
 					return
 				}
 				wait := tw.memoryDebounceUntil.Sub(b.now())
+				if hasAgent {
+					if arem := tw.agentDebounceUntil.Sub(b.now()); arem < wait {
+						wait = max(0, arem)
+					}
+				}
 				if hasIdle && b.cfg.PollInterval < wait {
 					wait = b.cfg.PollInterval
 				}
@@ -843,16 +1190,32 @@ func (b *Bridge) handleWorkerResult(ctx context.Context, res workerResult) {
 				"settled", res.status.Settled,
 				"memoryIds", dropped,
 			)
-			if !hasIdle {
+			if !hasIdle && !hasAgent {
 				delete(b.threads, res.threadID)
 				b.reportStatus()
 				return
 			}
 		}
 
+		if !hasIdle {
+			if due, ok := b.nextDue(res.threadID, tw); ok {
+				b.armTimer(res.threadID, tw, max(0, due.Sub(b.now())))
+			} else {
+				delete(b.threads, res.threadID)
+			}
+			b.reportStatus()
+			return
+		}
+
 		if res.status.IsBusy() {
 			b.log.Debug("t3-bridge thread busy; waiting for idle", "threadId", res.threadID, "status", res.status.Status, "pendingRequests", res.status.PendingRequestCount)
-			b.armTimer(res.threadID, tw, b.cfg.PollInterval)
+			wait := b.cfg.PollInterval
+			if hasAgent {
+				if arem := tw.agentDebounceUntil.Sub(b.now()); arem > 0 && arem < wait {
+					wait = arem
+				}
+			}
+			b.armTimer(res.threadID, tw, wait)
 			b.reportStatus()
 			return
 		}

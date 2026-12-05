@@ -35,6 +35,7 @@ import m0032 from "./0032_tiny_natasha_romanoff.sql";
 import m0033 from "./0033_clean_nightmare.sql";
 import m0034 from "./0034_woozy_anthem.sql";
 import m0035 from "./0035_unique_magneto.sql";
+import m0036 from "./0036_lying_jack_power.sql";
 
 export default {
 	journal,
@@ -75,5 +76,6 @@ export default {
 		m0033,
 		m0034,
 		m0035,
+		m0036,
 	},
 };

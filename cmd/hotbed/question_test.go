@@ -902,9 +902,14 @@ func TestCommandsActingAsNoSessionAreRefused(t *testing.T) {
 		"ci trigger":      {"", []string{"ci"}, "project is required"},
 		"ci unregister":   {"", []string{"ci"}, "project is required"},
 	}
-	// A response with no session is the user's, by design
-	// (TestReviewRespondsAsTheUserWithoutASession).
-	asUser := map[string]bool{"review respond": true}
+	// Commands that legitimately act as the user when called outside a session
+	// (e.g. review respond, and cross-project persistent agent set/ls/send).
+	asUser := map[string]bool{
+		"review respond": true,
+		"agent set":      true,
+		"agent ls":       true,
+		"agent send":     true,
+	}
 	s, err := apiSchema()
 	if err != nil {
 		t.Fatal(err)

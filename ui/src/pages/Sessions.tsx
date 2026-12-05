@@ -12,7 +12,10 @@ import { useProject, useScopedSnapshot } from "../lib/project";
 import { idleLeftMs, SESSION_IDLE_MS, sessionState } from "../lib/sessions";
 import { SessionStateLabel } from "../components/SessionLink";
 import { PageTitle } from "../components/PageTitle";
+import { PersistentAgentAvatar } from "../components/PersistentAgentAvatar";
 import { T3ThreadTag } from "../components/T3ThreadTag";
+import { useActiveAgentsByThread } from "../lib/agents";
+import { resolvePersistentAgentAvatarSeed } from "../lib/persistentAgentAvatar";
 
 export function SessionsPage() {
   const { data: s } = useScopedSnapshot();
@@ -75,6 +78,7 @@ export function SessionTable({
   // Every project's sessions say whose they are.
   const [project] = useProject();
   const [query, setQuery] = useState("");
+  const agentsByThread = useActiveAgentsByThread();
   const workspaceIds = new Set(s.workspaces.map((w) => w.id));
   const lastColumn = mode === "live" ? "abandoned in" : mode === "ended" ? "ended" : "abandoned in · ended";
   const columns = ["session", ...(project ? [] : ["project"]), "state", "agent", "workspaces", "commands", "failed", "started", "last active", lastColumn];
@@ -126,6 +130,20 @@ export function SessionTable({
 
                   {(x.schedule || x.t3codeThreadId) && (
                     <div className="mt-1 flex flex-wrap items-center gap-2 text-[10.5px] text-muted-foreground">
+                      {x.t3codeThreadId && agentsByThread.has(x.t3codeThreadId) && (() => {
+                        const ag = agentsByThread.get(x.t3codeThreadId)!;
+                        return (
+                          <Link
+                            to="/agents/$id"
+                            params={{ id: String(ag.id) }}
+                            className="inline-flex items-center gap-1 rounded border border-border px-1.5 py-0.5 text-foreground hover:border-primary/50 hover:text-primary"
+                            title={ag.description}
+                          >
+                            <PersistentAgentAvatar seed={resolvePersistentAgentAvatarSeed(ag)} name={ag.name} size={14} />
+                            <span>{ag.name}</span>
+                          </Link>
+                        );
+                      })()}
                       {x.schedule && (
                         <Link to="/schedules" className="hover:text-primary">
                           ⟳ {x.schedule}
@@ -205,6 +223,20 @@ export function SessionTable({
                           <Link to="/sessions/$id" params={{ id: x.id }} className="display text-[16px] font-medium text-foreground hover:text-primary">
                             {x.id}
                           </Link>
+                          {x.t3codeThreadId && agentsByThread.has(x.t3codeThreadId) && (() => {
+                            const ag = agentsByThread.get(x.t3codeThreadId)!;
+                            return (
+                              <Link
+                                to="/agents/$id"
+                                params={{ id: String(ag.id) }}
+                                className="inline-flex items-center gap-1 rounded border border-border px-1.5 py-0.5 text-[10.5px] text-foreground hover:border-primary/50 hover:text-primary"
+                                title={ag.description}
+                              >
+                                <PersistentAgentAvatar seed={resolvePersistentAgentAvatarSeed(ag)} name={ag.name} size={14} />
+                                <span>{ag.name}</span>
+                              </Link>
+                            );
+                          })()}
                           {x.schedule && (
                             <Link to="/schedules" className="text-[10.5px] text-muted-foreground hover:text-primary" title="a run of this scheduled command">
                               ⟳ {x.schedule}

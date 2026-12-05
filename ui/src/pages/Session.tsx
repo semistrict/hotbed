@@ -15,7 +15,10 @@ import { commandRows, idleLeftMs, sessionCommands, type SessionCommand } from ".
 import { filesChanged } from "../lib/workspaces";
 import { NotFound } from "./NotFound";
 import { PageTitle } from "../components/PageTitle";
+import { PersistentAgentAvatar } from "../components/PersistentAgentAvatar";
 import { T3ThreadTag } from "../components/T3ThreadTag";
+import { useActiveAgentsByThread } from "../lib/agents";
+import { resolvePersistentAgentAvatarSeed } from "../lib/persistentAgentAvatar";
 import { SessionStateLabel } from "../components/SessionLink";
 import { IdleLeft } from "./Sessions";
 import { WorkspaceStateLabel } from "./Workspace";
@@ -58,6 +61,8 @@ export function SessionPage() {
 
 function SessionView({ s, session, rows, commands }: { s: Snapshot; session: Session; rows: SessionCommand[]; commands: ReactNode }) {
   const now = Number(s.now);
+  const agentsByThread = useActiveAgentsByThread();
+  const persistentAgent = session.t3codeThreadId ? agentsByThread.get(session.t3codeThreadId) : undefined;
   const [wsQuery, setWsQuery] = useState("");
   const [cmdQuery, setCmdQuery] = useState("");
   const failed = rows.filter((r) => r.state === CommandState.FAILED).length;
@@ -115,6 +120,20 @@ function SessionView({ s, session, rows, commands }: { s: Snapshot; session: Ses
             <span>
               model <span className="font-mono text-foreground/85">{session.model}</span>
             </span>
+          </>
+        )}
+        {persistentAgent && (
+          <>
+            <span>·</span>
+            <Link
+              to="/agents/$id"
+              params={{ id: String(persistentAgent.id) }}
+              className="inline-flex items-center gap-1.5 rounded-md border border-border px-2 py-0.5 font-mono text-[11.5px] text-foreground hover:border-primary/50 hover:text-primary"
+              title={persistentAgent.description}
+            >
+              <PersistentAgentAvatar seed={resolvePersistentAgentAvatarSeed(persistentAgent)} name={persistentAgent.name} size={16} />
+              <span>{persistentAgent.name}</span>
+            </Link>
           </>
         )}
         {session.t3codeThreadId && (

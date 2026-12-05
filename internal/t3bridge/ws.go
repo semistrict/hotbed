@@ -102,12 +102,85 @@ func (m *MemoryDelivery) Key() string {
 	return fmt.Sprintf("%s:%d:%d:%s", m.ThreadID, m.Memory.GetId(), m.Memory.GetRevision(), m.Event)
 }
 
+// AgentDelivery describes one persistent agent roster or self-identity update
+// targeted at a specific T3 Code thread.
+type AgentDelivery struct {
+	ThreadID     string
+	IsSelf       bool
+	Event        string
+	PreviousName string
+	Reason       string
+	Agent        *pb.AgentIndexEntry
+	At           int64
+}
+
+// IsRemoval reports whether this notice removes/clears the persistent agent.
+func (a *AgentDelivery) IsRemoval() bool {
+	if a == nil {
+		return false
+	}
+	switch a.Event {
+	case "archived", "deleted":
+		return true
+	default:
+		return false
+	}
+}
+
+// Key uniquely identifies an agent roster delivery to a specific thread, revision, and event.
+func (a *AgentDelivery) Key() string {
+	if a == nil || a.ThreadID == "" || a.Agent == nil || a.Agent.GetId() == 0 {
+		return ""
+	}
+	selfFlag := "other"
+	if a.IsSelf {
+		selfFlag = "self"
+	}
+	return fmt.Sprintf("%s:%d:%d:%s:%s", a.ThreadID, a.Agent.GetId(), a.Agent.GetRevision(), a.Event, selfFlag)
+}
+
+// AgentMessageDelivery describes one direct message sent to a persistent agent's T3 thread.
+type AgentMessageDelivery struct {
+	Message   *pb.PersistentAgentMessage
+	AgentSlug string
+	AgentName string
+}
+
+// Key uniquely identifies a direct agent message for deduplication.
+func (m *AgentMessageDelivery) Key() string {
+	if m == nil || m.Message == nil || m.Message.GetId() == 0 {
+		return ""
+	}
+	return fmt.Sprintf("msg:%d", m.Message.GetId())
+}
+
 type wireMessage struct {
-	Type         string              `json:"type"`
-	Event        string              `json:"event,omitempty"`
-	Questions    []json.RawMessage   `json:"questions,omitempty"`
-	Intervention *InterventionNotice `json:"intervention,omitempty"`
-	Memory       json.RawMessage     `json:"memory,omitempty"`
+	Type          string              `json:"type"`
+	Event         string              `json:"event,omitempty"`
+	Questions     []json.RawMessage   `json:"questions,omitempty"`
+	AgentMessages []json.RawMessage   `json:"agentMessages,omitempty"`
+	Intervention  *InterventionNotice `json:"intervention,omitempty"`
+	Memory        json.RawMessage     `json:"memory,omitempty"`
+	Agent         json.RawMessage     `json:"agent,omitempty"`
+	AgentMessage  json.RawMessage     `json:"agentMessage,omitempty"`
+}
+
+func decodeAgentMessages(raws []json.RawMessage) ([]*pb.AgentMessageBridgeNotice, error) {
+	if len(raws) == 0 {
+		return nil, nil
+	}
+	unmarshaler := protojson.UnmarshalOptions{DiscardUnknown: true}
+	out := make([]*pb.AgentMessageBridgeNotice, 0, len(raws))
+	for _, raw := range raws {
+		var m pb.AgentMessageBridgeNotice
+		if err := unmarshaler.Unmarshal(raw, &m); err != nil {
+			return nil, fmt.Errorf("decode agentMessage protojson: %w", err)
+		}
+		if m.GetMessage().GetId() != 0 && m.GetMessage().GetTargetT3CodeThreadId() != "" {
+			out = append(out, &m)
+		}
+	}
+	return out, nil
 }
 
 func decodeQuestions(raws []json.RawMessage) ([]*pb.Question, error) {
@@ -266,7 +339,11 @@ func serveWSOnce(
 				log.Warn("t3-bridge ignoring frame with undecodable question", "type", frame.Type, "err", err)
 				continue
 			}
-			emit(Event{Kind: EventSnapshot, Questions: qs})
+			ams, err := decodeAgentMessages(frame.AgentMessages)
+			if err != nil {
+				log.Warn("t3-bridge ignoring undecodable snapshot agentMessages", "err", err)
+			}
+			emit(Event{Kind: EventSnapshot, Questions: qs, AgentMessages: ams})
 		case "update":
 			qs, err := decodeQuestions(frame.Questions)
 			if err != nil {
@@ -289,6 +366,30 @@ func serveWSOnce(
 			}
 			if notice.GetMemory().GetId() != 0 && len(notice.GetTargets()) > 0 {
 				emit(Event{Kind: EventMemory, Memory: &notice})
+			}
+		case "agent":
+			if len(frame.Agent) == 0 {
+				continue
+			}
+			var notice pb.AgentBridgeNotice
+			if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(frame.Agent, &notice); err != nil {
+				log.Warn("t3-bridge ignoring frame with undecodable agent notice", "err", err)
+				continue
+			}
+			if notice.GetAgent().GetId() != 0 && len(notice.GetTargets()) > 0 {
+				emit(Event{Kind: EventAgent, Agent: &notice})
+			}
+		case "agent_message":
+			if len(frame.AgentMessage) == 0 {
+				continue
+			}
+			var notice pb.AgentMessageBridgeNotice
+			if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(frame.AgentMessage, &notice); err != nil {
+				log.Warn("t3-bridge ignoring frame with undecodable agent message notice", "err", err)
+				continue
+			}
+			if notice.GetMessage().GetId() != 0 && notice.GetMessage().GetTargetT3CodeThreadId() != "" {
+				emit(Event{Kind: EventAgentMessage, AgentMessage: &notice})
 			}
 		}
 	}

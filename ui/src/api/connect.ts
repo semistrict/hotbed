@@ -1,6 +1,7 @@
 import type { MessageInitShape } from "@bufbuild/protobuf";
 import { createClient, type Transport } from "@connectrpc/connect";
 import {
+  AgentService,
   BoardService,
   CIService,
   CloudflareAuthService,
@@ -35,6 +36,7 @@ export function createClients(transport: Transport) {
     cfAuth: createClient(CloudflareAuthService, transport),
     memories: createClient(MemoryService, transport),
     skills: createClient(SkillService, transport),
+    agents: createClient(AgentService, transport),
     board: createClient(BoardService, transport),
     cloud: createClient(CloudService, transport),
     ci: createClient(CIService, transport),

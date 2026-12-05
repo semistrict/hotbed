@@ -8,6 +8,7 @@ import {
   DaemonLogLevel,
   MemoryOrder,
   type Node,
+  PersistentAgentOrder,
   QuestionOrder,
   RunOutcome,
   SkillOrder,
@@ -53,6 +54,15 @@ export const SKILL_ORDER_FROM_SLUG: Record<SkillOrderSlug, SkillOrder> = {
   oldest: SkillOrder.OLDEST,
   updated: SkillOrder.UPDATED,
   name: SkillOrder.NAME,
+};
+
+export type AgentOrderSlug = "rank" | "name" | "newest" | "oldest" | "updated";
+export const AGENT_ORDER_FROM_SLUG: Record<AgentOrderSlug, PersistentAgentOrder> = {
+  rank: PersistentAgentOrder.RANK,
+  name: PersistentAgentOrder.NAME,
+  newest: PersistentAgentOrder.NEWEST,
+  oldest: PersistentAgentOrder.OLDEST,
+  updated: PersistentAgentOrder.UPDATED,
 };
 
 export type DaemonLogLevelSlug = "warn" | "error" | "info" | "all";

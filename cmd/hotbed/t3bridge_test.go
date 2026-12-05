@@ -429,3 +429,127 @@ func TestT3BridgeMemoryNotificationsWithControllerDO(t *testing.T) {
 	case <-time.After(200 * time.Millisecond):
 	}
 }
+
+func TestT3BridgePersistentAgentRosterAndDirectMessages(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t)
+	c.ok(nil, "project", "add", "proj-a")
+	c.ok(nil, "project", "add", "proj-b")
+
+	// Three T3-linked live sessions:
+	// - thread-agent: the persistent agent (starts idle!)
+	// - thread-running: another running thread in proj-b
+	// - thread-idle: another idle thread in proj-a (must NOT receive roster updates)
+	c.setenv("T3CODE_THREAD_ID", "thread-agent")
+	c.ok(nil, "session", "start", "s-agent", "-p", "proj-a")
+
+	c.setenv("T3CODE_THREAD_ID", "thread-running")
+	c.ok(nil, "session", "start", "s-running", "-p", "proj-b")
+
+	c.setenv("T3CODE_THREAD_ID", "thread-idle")
+	c.ok(nil, "session", "start", "s-idle", "-p", "proj-a")
+	c.setenv("T3CODE_THREAD_ID", "")
+
+	t3 := newBridgeTestT3()
+	t3.set("thread-agent", t3bridge.ThreadState{Exists: true, Status: "completed"})
+	t3.set("thread-running", t3bridge.ThreadState{Exists: true, Status: "running"})
+	t3.set("thread-idle", t3bridge.ThreadState{Exists: true, Status: "completed"})
+
+	stateFile := filepath.Join(t.TempDir(), "t3-bridge-agent-state.json")
+	store := &t3bridge.StateStore{Path: stateFile}
+
+	bridge, err := t3bridge.New(t3bridge.Config{
+		ControllerURL: c.ctrlSrv.URL,
+		TokenFunc:     func(context.Context) (string, error) { return c.harness.Token(), nil },
+		HTTPClient:    c.cli.stream,
+		T3:            t3,
+		State:         store,
+		Debounce:      60 * time.Millisecond,
+		PollInterval:  25 * time.Millisecond,
+		Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("t3bridge.New: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- bridge.Run(ctx) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("bridge.Run: %v", err)
+		}
+	}()
+
+	c.eventually("question bridge connected", func() bool {
+		var res struct {
+			Count int `json:"count"`
+		}
+		if err := c.harness.DoJSON(context.Background(), c.doName, "GET", "/__test/inspect?kind=connectedQuestionBridges", nil, &res); err != nil {
+			return false
+		}
+		return res.Count == 1
+	})
+
+	// 1. Register thread-agent as a persistent agent from s-agent ->
+	//    thread-running (running) gets <persistent_agents_update>, while
+	//    thread-idle (idle) and thread-agent (caller + idle) do not.
+	c.ok(nil, "agent", "set", "-s", "s-agent",
+		"--t3code-thread-id", "thread-agent",
+		"--name", "Storage Expert",
+		"-d", "Owns CladeFS storage and ZFS pools.",
+	)
+	select {
+	case w := <-t3.sentCh:
+		if w.ThreadID != "thread-running" {
+			t.Fatalf("expected roster update for thread-running, got %+v", w)
+		}
+		if !strings.Contains(w.Message, "<persistent_agents_update>") || !strings.Contains(w.Message, "`storage-expert`") || !strings.Contains(w.Message, "thread-agent") {
+			t.Fatalf("unexpected roster update message:\n%s", w.Message)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for persistent agent roster update")
+	}
+	select {
+	case w := <-t3.sentCh:
+		t.Fatalf("idle thread should not receive roster update: %+v", w)
+	case <-time.After(180 * time.Millisecond):
+	}
+
+	// 2. Send a direct message to storage-expert while thread-agent is IDLE ->
+	//    bridge MUST wake thread-agent and deliver the message!
+	c.ok(nil, "agent", "send", "-s", "s-running", "storage-expert", "Can you inspect pool wear on ubu1?")
+	select {
+	case w := <-t3.sentCh:
+		if w.ThreadID != "thread-agent" {
+			t.Fatalf("expected direct message for thread-agent, got %+v", w)
+		}
+		if !strings.Contains(w.Message, "Can you inspect pool wear on ubu1?") || !strings.Contains(w.Message, "s-running") {
+			t.Fatalf("unexpected direct agent message:\n%s", w.Message)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for direct agent message delivery")
+	}
+
+	// 3. Make thread-agent running, then archive it externally (no session) ->
+	//    thread-agent gets <your_persistent_identity_update> (cleared) and
+	//    thread-running gets <persistent_agents_update> (no longer active).
+	t3.set("thread-agent", t3bridge.ThreadState{Exists: true, Status: "running"})
+	c.ok(nil, "agent", "archive", "storage-expert", "--reason", "done")
+	gotArchive := map[string]string{}
+	for range 2 {
+		select {
+		case w := <-t3.sentCh:
+			gotArchive[w.ThreadID] = w.Message
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for 2 archive notifications; got %v", gotArchive)
+		}
+	}
+	if !strings.Contains(gotArchive["thread-agent"], "<your_persistent_identity_update>") || !strings.Contains(gotArchive["thread-agent"], "has been cleared") {
+		t.Fatalf("unexpected self archive notice:\n%s", gotArchive["thread-agent"])
+	}
+	if !strings.Contains(gotArchive["thread-running"], "<persistent_agents_update>") || !strings.Contains(gotArchive["thread-running"], "no longer active") {
+		t.Fatalf("unexpected other archive notice:\n%s", gotArchive["thread-running"])
+	}
+}

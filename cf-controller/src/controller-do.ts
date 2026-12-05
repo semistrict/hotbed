@@ -30,6 +30,7 @@ import {
 import { decodePathSegment } from "./encoding.ts";
 import { connectErrorResponse, ErrorCode, fromUnknownError, HotbedError } from "./errors.ts";
 import {
+	AgentService,
 	BoardService,
 	CIService,
 	CloudflareAuthService,
@@ -51,6 +52,7 @@ import { randomHex } from "./ids.ts";
 import { QuestionBridgeHub } from "./question-bridge.ts";
 import { REAPIScheduler } from "./reapi-scheduler.ts";
 import { createREAPIService } from "./services/reapi.ts";
+import { createAgentService } from "./services/agents.ts";
 import {
 	createBoardService,
 	serveBoardAttachment,
@@ -398,6 +400,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			question: createQuestionService(this.ctrl),
 			memory: createMemoryService(this.ctrl),
 			skill: createSkillService(this.ctrl),
+			agent: createAgentService(this.ctrl),
 			review: createReviewService(this.ctrl, this.boardSvc),
 			issue: createIssueService(this.ctrl, this.boardSvc),
 			gitAuth: createGitAuthService(this.ctrl),
@@ -410,6 +413,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			router.service(QuestionService, services.question);
 			router.service(MemoryService, services.memory);
 			router.service(SkillService, services.skill);
+			router.service(AgentService, services.agent);
 			router.service(ReviewService, services.review);
 			router.service(IssueService, services.issue);
 			router.service(CloudService, this.cloudSvc.impl);
@@ -514,7 +518,12 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 
 	override webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): void {
 		if (this.questionBridge.isBridgeSocket(ws)) {
-			this.questionBridge.handleMessage(ws, message, () => this.store.questions.t3Outbox());
+			this.questionBridge.handleMessage(
+				ws,
+				message,
+				() => this.store.questions.t3Outbox(),
+				() => this.store.agents.recentMessagesForBridge(this.ctrl.now() - 24 * 3600_000, 50),
+			);
 			return;
 		}
 		// Any non-bridge socket on ControllerDO is a legacy /ws/worker connection
@@ -1142,6 +1151,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 				connectedAt: this.ctrl.now(),
 			},
 			this.store.questions.t3Outbox(),
+			this.store.agents.recentMessagesForBridge(this.ctrl.now() - 24 * 3600_000, 50),
 		);
 		return new Response(null, { status: 101, webSocket: pair[0] });
 	}

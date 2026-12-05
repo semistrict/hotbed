@@ -1,8 +1,12 @@
 import { clone, toJson, type JsonValue } from "@bufbuild/protobuf";
 import {
+	AgentBridgeNoticeSchema,
+	AgentMessageBridgeNoticeSchema,
 	MemoryBridgeNoticeSchema,
 	QuestionSchema,
 	QuestionState,
+	type AgentBridgeNotice,
+	type AgentMessageBridgeNotice,
 	type MemoryBridgeNotice,
 	type Question,
 } from "./gen/hotbed/v1/hotbed_pb.ts";
@@ -45,6 +49,7 @@ export type QuestionBridgeDownMessage =
 	| {
 			type: "snapshot";
 			questions: JsonValue[];
+			agentMessages?: JsonValue[];
 	  }
 	| {
 			type: "update";
@@ -58,6 +63,14 @@ export type QuestionBridgeDownMessage =
 	| {
 			type: "memory";
 			memory: JsonValue;
+	  }
+	| {
+			type: "agent";
+			agent: JsonValue;
+	  }
+	| {
+			type: "agent_message";
+			agentMessage: JsonValue;
 	  };
 
 interface QuestionBridgeUpMessage {
@@ -89,10 +102,15 @@ export class QuestionBridgeHub {
 	}
 
 	/** Accepts an upgraded WebSocket and immediately pushes the current T3 outbox snapshot. */
-	accept(ws: WebSocket, attachment: QuestionBridgeAttachment, initialQuestions: Question[]): void {
+	accept(
+		ws: WebSocket,
+		attachment: QuestionBridgeAttachment,
+		initialQuestions: Question[],
+		initialAgentMessages: AgentMessageBridgeNotice[] = [],
+	): void {
 		this.ctx.acceptWebSocket(ws, [QUESTION_BRIDGE_TAG]);
 		ws.serializeAttachment(attachment);
-		this.sendSnapshot(ws, initialQuestions);
+		this.sendSnapshot(ws, initialQuestions, initialAgentMessages);
 	}
 
 	/** Reports whether ws belongs to the question bridge rather than the worker tunnel. */
@@ -116,12 +134,22 @@ export class QuestionBridgeHub {
 		return count;
 	}
 
-	sendSnapshot(ws: WebSocket, questions: Question[]): void {
+	sendSnapshot(
+		ws: WebSocket,
+		questions: Question[],
+		agentMessages: AgentMessageBridgeNotice[] = [],
+	): void {
 		if (ws.readyState !== WebSocket.OPEN) return;
 		const filtered = questions.filter((q) => Boolean(q.t3codeThreadId) && isOutboxState(q.state));
+		const filteredMsgs = agentMessages.filter((m) => Boolean(m.message?.targetT3codeThreadId));
 		const frame: QuestionBridgeDownMessage = {
 			type: "snapshot",
 			questions: filtered.map(serializeQuestion),
+			...(filteredMsgs.length > 0
+				? {
+						agentMessages: filteredMsgs.map((m) => toJson(AgentMessageBridgeNoticeSchema, m)),
+					}
+				: {}),
 		};
 		try {
 			ws.send(JSON.stringify(frame));
@@ -189,7 +217,50 @@ export class QuestionBridgeHub {
 		}
 	}
 
-	handleMessage(ws: WebSocket, message: string | ArrayBuffer, snapshotFn: () => Question[]): void {
+	/** Pushes a persistent agent roster update to all connected bridges so running T3 threads stay current. */
+	broadcastAgent(notice: AgentBridgeNotice): void {
+		if (!notice.agent || notice.targets.length === 0) return;
+		const sockets = this.ctx.getWebSockets(QUESTION_BRIDGE_TAG);
+		if (sockets.length === 0) return;
+		const payload = JSON.stringify({
+			type: "agent",
+			agent: toJson(AgentBridgeNoticeSchema, notice),
+		} satisfies QuestionBridgeDownMessage);
+		for (const ws of sockets) {
+			if (ws.readyState !== WebSocket.OPEN) continue;
+			try {
+				ws.send(payload);
+			} catch {
+				// Ignore broken socket so remaining bridges still receive the update.
+			}
+		}
+	}
+
+	/** Pushes a direct message for a persistent agent to all connected bridges so the owning host delivers it. */
+	broadcastAgentMessage(notice: AgentMessageBridgeNotice): void {
+		if (!notice.message?.targetT3codeThreadId) return;
+		const sockets = this.ctx.getWebSockets(QUESTION_BRIDGE_TAG);
+		if (sockets.length === 0) return;
+		const payload = JSON.stringify({
+			type: "agent_message",
+			agentMessage: toJson(AgentMessageBridgeNoticeSchema, notice),
+		} satisfies QuestionBridgeDownMessage);
+		for (const ws of sockets) {
+			if (ws.readyState !== WebSocket.OPEN) continue;
+			try {
+				ws.send(payload);
+			} catch {
+				// Ignore broken socket so remaining bridges still receive the update.
+			}
+		}
+	}
+
+	handleMessage(
+		ws: WebSocket,
+		message: string | ArrayBuffer,
+		snapshotFn: () => Question[],
+		agentMessagesFn?: () => AgentMessageBridgeNotice[],
+	): void {
 		const text =
 			typeof message === "string" ? message : new TextDecoder().decode(new Uint8Array(message));
 		if (text === "ping") {
@@ -207,7 +278,7 @@ export class QuestionBridgeHub {
 			return;
 		}
 		if (msg.type === "resync") {
-			this.sendSnapshot(ws, snapshotFn());
+			this.sendSnapshot(ws, snapshotFn(), agentMessagesFn ? agentMessagesFn() : []);
 		}
 	}
 

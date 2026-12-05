@@ -3,6 +3,7 @@ import type { CommandStateSlug } from "./api";
 import { Shell } from "./components/Shell";
 import { keepScrollWithinPage } from "./lib/scroll";
 import { AdminAgentPage } from "./pages/AdminAgent";
+import { AgentDetailPage, AgentsPage, type AgentsSearch } from "./pages/Agents";
 import { BoardPage, BoardThreadPage, type BoardSearch } from "./pages/Board";
 import { CIPage } from "./pages/CI";
 import { CIRunPage, type CIRunSearch, type CIRunTab } from "./pages/CIRun";
@@ -130,6 +131,23 @@ const skillDetail = createRoute({
   path: "/skills/$id",
   component: SkillDetailPage,
 });
+const AGENT_TABS = ["active", "archived", "all"];
+const AGENT_SORTS = ["rank", "name", "newest", "oldest", "updated"];
+const agents = createRoute({
+  getParentRoute: () => root,
+  path: "/agents",
+  component: AgentsPage,
+  validateSearch: (s: Record<string, unknown>): AgentsSearch => ({
+    tab: typeof s.tab === "string" && AGENT_TABS.includes(s.tab) ? (s.tab as AgentsSearch["tab"]) : undefined,
+    sort: typeof s.sort === "string" && AGENT_SORTS.includes(s.sort) ? (s.sort as AgentsSearch["sort"]) : undefined,
+    q: typeof s.q === "string" && s.q ? s.q : undefined,
+  }),
+});
+const agentDetail = createRoute({
+  getParentRoute: () => root,
+  path: "/agents/$id",
+  component: AgentDetailPage,
+});
 const overview = createRoute({ getParentRoute: () => root, path: "/cluster", component: OverviewPage });
 const adminExplorer = createRoute({ getParentRoute: () => root, path: "/admin-explorer", component: AdminAgentPage });
 const adminAgent = createRoute({
@@ -237,7 +255,7 @@ const history = createRoute({
   },
 });
 
-const routeTree = root.addChildren([projects, board, boardThread, tasks, sessions, session, sandboxes, questions, questionDetail, memories, memoryDetail, skills, skillDetail, reviews, review, schedules, ciRuns, ciRun, overview, adminExplorer, adminAgent, organization, settings, nodes, node, daemonLogs, workspaces, workspace, commands, command, history]);
+const routeTree = root.addChildren([projects, board, boardThread, tasks, sessions, session, sandboxes, questions, questionDetail, memories, memoryDetail, skills, skillDetail, agents, agentDetail, reviews, review, schedules, ciRuns, ciRun, overview, adminExplorer, adminAgent, organization, settings, nodes, node, daemonLogs, workspaces, workspace, commands, command, history]);
 
 export const router = createRouter({ routeTree, defaultPreload: "intent", scrollRestoration: true });
 keepScrollWithinPage(router);

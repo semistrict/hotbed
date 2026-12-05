@@ -107,6 +107,7 @@ func (f controllerClient) runner(d deps, sessions apicmd.Sessions) (*apicmd.Runn
 		gitAuth: hotbedv1connect.NewGitAuthServiceClient(calls),
 		cfAuth:  hotbedv1connect.NewCloudflareAuthServiceClient(calls),
 		openURL: d.openURL,
+		t3URL:   d.t3codeThreadURL,
 		repo: func(ctx context.Context) (string, error) {
 			return f.resolveRepo(ctx, d, "", "", "")
 		},
@@ -147,6 +148,7 @@ type cliHooks struct {
 	gitAuth hotbedv1connect.GitAuthServiceClient
 	cfAuth  hotbedv1connect.CloudflareAuthServiceClient
 	openURL func(ctx context.Context, url string) error
+	t3URL   func(ctx context.Context, threadID string) string
 	// repo is the registered repo this checkout is of.
 	repo func(ctx context.Context) (string, error)
 }
@@ -315,6 +317,24 @@ func (h cliHooks) StartCloudflareLoginInteractive(ctx context.Context, _ *apicmd
 // AskedFrom is where this agent asks from (askedFrom).
 func (h cliHooks) AskedFrom(ctx context.Context, _ *apicmd.Call) (*pb.AskedFrom, error) {
 	return h.askedFrom(ctx)
+}
+
+// SetAgentT3CodeThreadURL resolves the HTTPS link for SetAgentRequest.t3code_thread_id
+// from the local T3 Code CLI when available.
+func (h cliHooks) SetAgentT3CodeThreadURL(ctx context.Context, _ *apicmd.Call, req *pb.SetAgentRequest) (string, error) {
+	if h.t3URL == nil || req.T3CodeThreadId == "" {
+		return "", nil
+	}
+	return h.t3URL(ctx, req.T3CodeThreadId), nil
+}
+
+// EditAgentT3CodeThreadURL resolves the HTTPS link when EditAgent sets a new
+// t3code_thread_id without an explicit t3code_thread_url.
+func (h cliHooks) EditAgentT3CodeThreadURL(ctx context.Context, _ *apicmd.Call, req *pb.EditAgentRequest) (string, error) {
+	if h.t3URL == nil || req.ClearT3CodeThread || req.T3CodeThreadId == nil || *req.T3CodeThreadId == "" {
+		return "", nil
+	}
+	return h.t3URL(ctx, *req.T3CodeThreadId), nil
 }
 
 // CheckoutRepo is the registered repo this checkout is of, which a

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strings"
 	"testing"
 
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
@@ -37,5 +38,44 @@ func TestBriefingNamesScopeOnlyWhenNamesClash(t *testing.T) {
 		"  short-replies — Unique."
 	if got := formatBriefing(sess, cliBriefing); got != want {
 		t.Errorf("briefing =\n%s\nwant\n%s", got, want)
+	}
+}
+
+func TestBriefingIncludesPersistentAgentsSelfAndRoster(t *testing.T) {
+	sess := &pb.Session{
+		Agents: &pb.AgentBriefing{
+			Self: &pb.AgentIndexEntry{
+				Slug:        "storage-expert",
+				Name:        "Storage <Expert>",
+				Project:     "hotbed",
+				Description: "Owns CladeFS\nand ZFS pools.",
+			},
+			Entries: []*pb.AgentIndexEntry{
+				{
+					Slug:           "ci-watchdog",
+					Name:           "CI Watchdog",
+					T3CodeThreadId: "thread-ci-1",
+					Project:        "other",
+					Description:    "Triages flaky CI runs.",
+				},
+			},
+			Omitted:     2,
+			TotalActive: 4,
+		},
+	}
+	got := formatBriefing(sess, cliBriefing)
+	for _, wantSub := range []string{
+		"<your_persistent_identity>",
+		"You are the persistent agent **Storage ‹Expert›** (slug: `storage-expert`, project: hotbed).",
+		"Description: Owns CladeFS and ZFS pools.",
+		"</your_persistent_identity>",
+		"<persistent_agents>",
+		"- **CI Watchdog** (slug: `ci-watchdog`, threadId: `thread-ci-1`, project: other): Triages flaky CI runs.",
+		"(+2 more persistent agents omitted; use `hotbed agent ls` to inspect all.)",
+		"</persistent_agents>",
+	} {
+		if !strings.Contains(got, wantSub) {
+			t.Errorf("briefing missing %q;\ngot:\n%s", wantSub, got)
+		}
 	}
 }

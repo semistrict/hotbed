@@ -47,6 +47,8 @@ const (
 	REAPIServiceName = "hotbed.v1.REAPIService"
 	// CIServiceName is the fully-qualified name of the CIService service.
 	CIServiceName = "hotbed.v1.CIService"
+	// AgentServiceName is the fully-qualified name of the AgentService service.
+	AgentServiceName = "hotbed.v1.AgentService"
 )
 
 // These constants are the procedure names of the RPCs defined in this package. They're exposed at
@@ -635,6 +637,28 @@ const (
 	CIServicePutCIBlobProcedure = "/hotbed.v1.CIService/PutCIBlob"
 	// CIServiceGetCIBlobProcedure is the procedure name of the CIService's GetCIBlob RPC.
 	CIServiceGetCIBlobProcedure = "/hotbed.v1.CIService/GetCIBlob"
+	// AgentServiceSetAgentProcedure is the procedure name of the AgentService's SetAgent RPC.
+	AgentServiceSetAgentProcedure = "/hotbed.v1.AgentService/SetAgent"
+	// AgentServiceListAgentsProcedure is the procedure name of the AgentService's ListAgents RPC.
+	AgentServiceListAgentsProcedure = "/hotbed.v1.AgentService/ListAgents"
+	// AgentServiceShowAgentProcedure is the procedure name of the AgentService's ShowAgent RPC.
+	AgentServiceShowAgentProcedure = "/hotbed.v1.AgentService/ShowAgent"
+	// AgentServiceEditAgentProcedure is the procedure name of the AgentService's EditAgent RPC.
+	AgentServiceEditAgentProcedure = "/hotbed.v1.AgentService/EditAgent"
+	// AgentServiceArchiveAgentProcedure is the procedure name of the AgentService's ArchiveAgent RPC.
+	AgentServiceArchiveAgentProcedure = "/hotbed.v1.AgentService/ArchiveAgent"
+	// AgentServiceRestoreAgentProcedure is the procedure name of the AgentService's RestoreAgent RPC.
+	AgentServiceRestoreAgentProcedure = "/hotbed.v1.AgentService/RestoreAgent"
+	// AgentServiceDeleteAgentProcedure is the procedure name of the AgentService's DeleteAgent RPC.
+	AgentServiceDeleteAgentProcedure = "/hotbed.v1.AgentService/DeleteAgent"
+	// AgentServiceMoveAgentProcedure is the procedure name of the AgentService's MoveAgent RPC.
+	AgentServiceMoveAgentProcedure = "/hotbed.v1.AgentService/MoveAgent"
+	// AgentServiceSendAgentMessageProcedure is the procedure name of the AgentService's
+	// SendAgentMessage RPC.
+	AgentServiceSendAgentMessageProcedure = "/hotbed.v1.AgentService/SendAgentMessage"
+	// AgentServiceListAgentMessagesProcedure is the procedure name of the AgentService's
+	// ListAgentMessages RPC.
+	AgentServiceListAgentMessagesProcedure = "/hotbed.v1.AgentService/ListAgentMessages"
 )
 
 var (
@@ -9715,6 +9739,416 @@ func (h cIServiceHandler) getCIBlob(ctx context.Context, _ connect.Spec, stream 
 		return err
 	}
 	res, err := h.svc.GetCIBlob(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+var (
+	agentServiceSetAgentSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("AgentService").Methods().ByName("SetAgent"),
+			Procedure:  AgentServiceSetAgentProcedure,
+		}
+	})
+	agentServiceListAgentsSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType:       connect.StreamTypeUnary,
+			Schema:           v1.File_hotbed_v1_hotbed_proto.Services().ByName("AgentService").Methods().ByName("ListAgents"),
+			Procedure:        AgentServiceListAgentsProcedure,
+			IdempotencyLevel: connect.IdempotencyIdempotent,
+		}
+	})
+	agentServiceShowAgentSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType:       connect.StreamTypeUnary,
+			Schema:           v1.File_hotbed_v1_hotbed_proto.Services().ByName("AgentService").Methods().ByName("ShowAgent"),
+			Procedure:        AgentServiceShowAgentProcedure,
+			IdempotencyLevel: connect.IdempotencyIdempotent,
+		}
+	})
+	agentServiceEditAgentSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("AgentService").Methods().ByName("EditAgent"),
+			Procedure:  AgentServiceEditAgentProcedure,
+		}
+	})
+	agentServiceArchiveAgentSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("AgentService").Methods().ByName("ArchiveAgent"),
+			Procedure:  AgentServiceArchiveAgentProcedure,
+		}
+	})
+	agentServiceRestoreAgentSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("AgentService").Methods().ByName("RestoreAgent"),
+			Procedure:  AgentServiceRestoreAgentProcedure,
+		}
+	})
+	agentServiceDeleteAgentSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("AgentService").Methods().ByName("DeleteAgent"),
+			Procedure:  AgentServiceDeleteAgentProcedure,
+		}
+	})
+	agentServiceMoveAgentSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("AgentService").Methods().ByName("MoveAgent"),
+			Procedure:  AgentServiceMoveAgentProcedure,
+		}
+	})
+	agentServiceSendAgentMessageSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("AgentService").Methods().ByName("SendAgentMessage"),
+			Procedure:  AgentServiceSendAgentMessageProcedure,
+		}
+	})
+	agentServiceListAgentMessagesSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType:       connect.StreamTypeUnary,
+			Schema:           v1.File_hotbed_v1_hotbed_proto.Services().ByName("AgentService").Methods().ByName("ListAgentMessages"),
+			Procedure:        AgentServiceListAgentMessagesProcedure,
+			IdempotencyLevel: connect.IdempotencyIdempotent,
+		}
+	})
+)
+
+// AgentServiceClient is a client for the hotbed.v1.AgentService service.
+type AgentServiceClient interface {
+	// Give a thread (default: this T3 Code thread) a persistent agent identity with
+	// a name and description, or update its existing active identity. ONLY invoke
+	// this when the user explicitly asks to create or update a persistent agent.
+	SetAgent(context.Context, *v1.SetAgentRequest) (*v1.PersistentAgent, error)
+	// List persistent agents across all projects (active by default).
+	ListAgents(context.Context, *v1.ListAgentsRequest) (*v1.ListAgentsResponse, error)
+	// Show one persistent agent by ID, slug, or T3 thread ID (default: this T3
+	// thread's agent), including provenance and revision history.
+	ShowAgent(context.Context, *v1.ShowAgentRequest) (*v1.PersistentAgent, error)
+	// Edit an existing persistent agent's name, description, slug, avatar seed,
+	// project, or T3 thread binding. Omit ref to edit this T3 thread's agent.
+	EditAgent(context.Context, *v1.EditAgentRequest) (*v1.PersistentAgent, error)
+	// Archive (clear) an active persistent agent so it leaves the active roster;
+	// history is preserved and it can be restored. Omit ref for this T3 thread.
+	ArchiveAgent(context.Context, *v1.ArchiveAgentRequest) (*v1.PersistentAgent, error)
+	// Restore an archived persistent agent back to active.
+	RestoreAgent(context.Context, *v1.RestoreAgentRequest) (*v1.PersistentAgent, error)
+	// Permanently remove a persistent agent, its messages, and its revision history.
+	DeleteAgent(context.Context, *v1.DeleteAgentRequest) (*v1.PersistentAgent, error)
+	// Move an active persistent agent in the startup roster order.
+	MoveAgent(context.Context, *v1.MoveAgentRequest) (*v1.PersistentAgent, error)
+	// Send a message to an active persistent agent by ID, slug, or T3 thread ID.
+	// Delivers to the agent's T3 Code thread via the local hotbed daemon bridge
+	// (waking it if idle) and records a session event for its live session if any.
+	SendAgentMessage(context.Context, *v1.SendAgentMessageRequest) (*v1.SendAgentMessageResponse, error)
+	// List recent messages sent to a persistent agent through Hotbed.
+	ListAgentMessages(context.Context, *v1.ListAgentMessagesRequest) (*v1.ListAgentMessagesResponse, error)
+}
+
+// NewAgentServiceClient constructs a client for the hotbed.v1.AgentService service. Multiple
+// service clients may share a single connect.Client.
+func NewAgentServiceClient(client *connect.Client) AgentServiceClient {
+	return &agentServiceClient{client: client}
+}
+
+// AgentServiceHandler is an implementation of the hotbed.v1.AgentService service.
+type AgentServiceHandler interface {
+	// Give a thread (default: this T3 Code thread) a persistent agent identity with
+	// a name and description, or update its existing active identity. ONLY invoke
+	// this when the user explicitly asks to create or update a persistent agent.
+	SetAgent(context.Context, *v1.SetAgentRequest) (*v1.PersistentAgent, error)
+	// List persistent agents across all projects (active by default).
+	ListAgents(context.Context, *v1.ListAgentsRequest) (*v1.ListAgentsResponse, error)
+	// Show one persistent agent by ID, slug, or T3 thread ID (default: this T3
+	// thread's agent), including provenance and revision history.
+	ShowAgent(context.Context, *v1.ShowAgentRequest) (*v1.PersistentAgent, error)
+	// Edit an existing persistent agent's name, description, slug, avatar seed,
+	// project, or T3 thread binding. Omit ref to edit this T3 thread's agent.
+	EditAgent(context.Context, *v1.EditAgentRequest) (*v1.PersistentAgent, error)
+	// Archive (clear) an active persistent agent so it leaves the active roster;
+	// history is preserved and it can be restored. Omit ref for this T3 thread.
+	ArchiveAgent(context.Context, *v1.ArchiveAgentRequest) (*v1.PersistentAgent, error)
+	// Restore an archived persistent agent back to active.
+	RestoreAgent(context.Context, *v1.RestoreAgentRequest) (*v1.PersistentAgent, error)
+	// Permanently remove a persistent agent, its messages, and its revision history.
+	DeleteAgent(context.Context, *v1.DeleteAgentRequest) (*v1.PersistentAgent, error)
+	// Move an active persistent agent in the startup roster order.
+	MoveAgent(context.Context, *v1.MoveAgentRequest) (*v1.PersistentAgent, error)
+	// Send a message to an active persistent agent by ID, slug, or T3 thread ID.
+	// Delivers to the agent's T3 Code thread via the local hotbed daemon bridge
+	// (waking it if idle) and records a session event for its live session if any.
+	SendAgentMessage(context.Context, *v1.SendAgentMessageRequest) (*v1.SendAgentMessageResponse, error)
+	// List recent messages sent to a persistent agent through Hotbed.
+	ListAgentMessages(context.Context, *v1.ListAgentMessagesRequest) (*v1.ListAgentMessagesResponse, error)
+}
+
+// RegisterAgentServiceHandler registers svc as the hotbed.v1.AgentService implementation on server.
+func RegisterAgentServiceHandler(server *connect.Server, svc AgentServiceHandler) {
+	adapter := agentServiceHandler{svc: svc}
+	server.Register(
+		connect.Method{Spec: agentServiceSetAgentSpec(), Handler: adapter.setAgent},
+		connect.Method{Spec: agentServiceListAgentsSpec(), Handler: adapter.listAgents},
+		connect.Method{Spec: agentServiceShowAgentSpec(), Handler: adapter.showAgent},
+		connect.Method{Spec: agentServiceEditAgentSpec(), Handler: adapter.editAgent},
+		connect.Method{Spec: agentServiceArchiveAgentSpec(), Handler: adapter.archiveAgent},
+		connect.Method{Spec: agentServiceRestoreAgentSpec(), Handler: adapter.restoreAgent},
+		connect.Method{Spec: agentServiceDeleteAgentSpec(), Handler: adapter.deleteAgent},
+		connect.Method{Spec: agentServiceMoveAgentSpec(), Handler: adapter.moveAgent},
+		connect.Method{Spec: agentServiceSendAgentMessageSpec(), Handler: adapter.sendAgentMessage},
+		connect.Method{Spec: agentServiceListAgentMessagesSpec(), Handler: adapter.listAgentMessages},
+	)
+}
+
+// UnimplementedAgentServiceHandler returns CodeUnimplemented from all methods.
+type UnimplementedAgentServiceHandler struct{}
+
+func (UnimplementedAgentServiceHandler) SetAgent(context.Context, *v1.SetAgentRequest) (*v1.PersistentAgent, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.AgentService.SetAgent is not implemented")
+}
+
+func (UnimplementedAgentServiceHandler) ListAgents(context.Context, *v1.ListAgentsRequest) (*v1.ListAgentsResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.AgentService.ListAgents is not implemented")
+}
+
+func (UnimplementedAgentServiceHandler) ShowAgent(context.Context, *v1.ShowAgentRequest) (*v1.PersistentAgent, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.AgentService.ShowAgent is not implemented")
+}
+
+func (UnimplementedAgentServiceHandler) EditAgent(context.Context, *v1.EditAgentRequest) (*v1.PersistentAgent, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.AgentService.EditAgent is not implemented")
+}
+
+func (UnimplementedAgentServiceHandler) ArchiveAgent(context.Context, *v1.ArchiveAgentRequest) (*v1.PersistentAgent, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.AgentService.ArchiveAgent is not implemented")
+}
+
+func (UnimplementedAgentServiceHandler) RestoreAgent(context.Context, *v1.RestoreAgentRequest) (*v1.PersistentAgent, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.AgentService.RestoreAgent is not implemented")
+}
+
+func (UnimplementedAgentServiceHandler) DeleteAgent(context.Context, *v1.DeleteAgentRequest) (*v1.PersistentAgent, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.AgentService.DeleteAgent is not implemented")
+}
+
+func (UnimplementedAgentServiceHandler) MoveAgent(context.Context, *v1.MoveAgentRequest) (*v1.PersistentAgent, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.AgentService.MoveAgent is not implemented")
+}
+
+func (UnimplementedAgentServiceHandler) SendAgentMessage(context.Context, *v1.SendAgentMessageRequest) (*v1.SendAgentMessageResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.AgentService.SendAgentMessage is not implemented")
+}
+
+func (UnimplementedAgentServiceHandler) ListAgentMessages(context.Context, *v1.ListAgentMessagesRequest) (*v1.ListAgentMessagesResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.AgentService.ListAgentMessages is not implemented")
+}
+
+type agentServiceClient struct {
+	client *connect.Client
+}
+
+func (c *agentServiceClient) SetAgent(ctx context.Context, req *v1.SetAgentRequest) (*v1.PersistentAgent, error) {
+	var res v1.PersistentAgent
+	if err := c.client.CallUnary(ctx, agentServiceSetAgentSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *agentServiceClient) ListAgents(ctx context.Context, req *v1.ListAgentsRequest) (*v1.ListAgentsResponse, error) {
+	var res v1.ListAgentsResponse
+	if err := c.client.CallUnary(ctx, agentServiceListAgentsSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *agentServiceClient) ShowAgent(ctx context.Context, req *v1.ShowAgentRequest) (*v1.PersistentAgent, error) {
+	var res v1.PersistentAgent
+	if err := c.client.CallUnary(ctx, agentServiceShowAgentSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *agentServiceClient) EditAgent(ctx context.Context, req *v1.EditAgentRequest) (*v1.PersistentAgent, error) {
+	var res v1.PersistentAgent
+	if err := c.client.CallUnary(ctx, agentServiceEditAgentSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *agentServiceClient) ArchiveAgent(ctx context.Context, req *v1.ArchiveAgentRequest) (*v1.PersistentAgent, error) {
+	var res v1.PersistentAgent
+	if err := c.client.CallUnary(ctx, agentServiceArchiveAgentSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *agentServiceClient) RestoreAgent(ctx context.Context, req *v1.RestoreAgentRequest) (*v1.PersistentAgent, error) {
+	var res v1.PersistentAgent
+	if err := c.client.CallUnary(ctx, agentServiceRestoreAgentSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *agentServiceClient) DeleteAgent(ctx context.Context, req *v1.DeleteAgentRequest) (*v1.PersistentAgent, error) {
+	var res v1.PersistentAgent
+	if err := c.client.CallUnary(ctx, agentServiceDeleteAgentSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *agentServiceClient) MoveAgent(ctx context.Context, req *v1.MoveAgentRequest) (*v1.PersistentAgent, error) {
+	var res v1.PersistentAgent
+	if err := c.client.CallUnary(ctx, agentServiceMoveAgentSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *agentServiceClient) SendAgentMessage(ctx context.Context, req *v1.SendAgentMessageRequest) (*v1.SendAgentMessageResponse, error) {
+	var res v1.SendAgentMessageResponse
+	if err := c.client.CallUnary(ctx, agentServiceSendAgentMessageSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *agentServiceClient) ListAgentMessages(ctx context.Context, req *v1.ListAgentMessagesRequest) (*v1.ListAgentMessagesResponse, error) {
+	var res v1.ListAgentMessagesResponse
+	if err := c.client.CallUnary(ctx, agentServiceListAgentMessagesSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+type agentServiceHandler struct{ svc AgentServiceHandler }
+
+func (h agentServiceHandler) setAgent(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.SetAgentRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.SetAgent(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h agentServiceHandler) listAgents(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.ListAgentsRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.ListAgents(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h agentServiceHandler) showAgent(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.ShowAgentRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.ShowAgent(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h agentServiceHandler) editAgent(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.EditAgentRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.EditAgent(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h agentServiceHandler) archiveAgent(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.ArchiveAgentRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.ArchiveAgent(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h agentServiceHandler) restoreAgent(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.RestoreAgentRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.RestoreAgent(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h agentServiceHandler) deleteAgent(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.DeleteAgentRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.DeleteAgent(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h agentServiceHandler) moveAgent(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.MoveAgentRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.MoveAgent(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h agentServiceHandler) sendAgentMessage(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.SendAgentMessageRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.SendAgentMessage(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h agentServiceHandler) listAgentMessages(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.ListAgentMessagesRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.ListAgentMessages(ctx, &req)
 	if err != nil {
 		return err
 	}
