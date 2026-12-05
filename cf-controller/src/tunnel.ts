@@ -10,7 +10,11 @@ import { randomHex } from "./ids.ts";
  * worker not answering in time, as retryable as a call's own timeout;
  * anything else is the caller gone, which nobody hears.
  */
-function abortError(host: string, procedure: string, signal: AbortSignal | undefined): HotbedError {
+export function abortError(
+	host: string,
+	procedure: string,
+	signal: AbortSignal | undefined,
+): HotbedError {
 	const reason: unknown = signal?.reason;
 	if (reason instanceof ConnectError && reason.code === Code.DeadlineExceeded) {
 		return hotbedError(
@@ -29,6 +33,10 @@ export interface WorkerSocketAttachment {
 	nodeId: string;
 	hostname: string;
 	connectedAt: number;
+	/** Unique connection ID assigned per accepted socket to fence stale disconnect reports. */
+	connId?: string;
+	/** Owning ControllerDO name notified on connect/disconnect when hosted in WorkerTunnelDO. */
+	controllerDoName?: string;
 }
 
 /**
@@ -477,7 +485,94 @@ const MAX_STREAM_QUEUE_BYTES = 16 * 1024 * 1024;
 export const STREAM_WINDOW_BYTES = 8 * 1024 * 1024;
 /** Acknowledge a stream's bytes in batches of this many, not per message. */
 const STREAM_ACK_BYTES = 1024 * 1024;
-const DEFAULT_RECONNECT_WAIT_MS = 5_000;
+export const DEFAULT_RECONNECT_WAIT_MS = 5_000;
+
+/** Common interface for invoking reverse-RPCs and inspecting worker tunnel connectivity. */
+export interface WorkerTunnel {
+	reconnectWaitMs: number;
+	isConnected(nodeId: string): boolean;
+	connectedNodeIds(): Set<string>;
+	callUnary<Req extends DescMessage, Res extends DescMessage>(
+		nodeId: string,
+		host: string,
+		procedure: string,
+		reqSchema: Req,
+		reqMsg: MessageShape<Req>,
+		resSchema: Res,
+		timeoutMs?: number,
+		signal?: AbortSignal,
+	): Promise<MessageShape<Res>>;
+	callServerStream<Req extends DescMessage, Res extends DescMessage>(
+		nodeId: string,
+		host: string,
+		procedure: string,
+		reqSchema: Req,
+		reqMsg: MessageShape<Req>,
+		resSchema: Res,
+		signal?: AbortSignal,
+		onHeaders?: (headers: Record<string, string>) => void,
+	): AsyncGenerator<MessageShape<Res>>;
+	callClientStream<Req extends DescMessage, Res extends DescMessage>(
+		nodeId: string,
+		host: string,
+		procedure: string,
+		reqSchema: Req,
+		reqs: AsyncIterable<MessageShape<Req>>,
+		resSchema: Res,
+		timeoutMs: number,
+		signal?: AbortSignal,
+	): Promise<MessageShape<Res>>;
+}
+
+// Binary framing tags for streaming RPC payloads between WorkerTunnelDO and ControllerDO:
+// each frame is [1-byte tag][4-byte big-endian payload length][payload bytes].
+export const TUNNEL_FRAME_MSG = 1;
+export const TUNNEL_FRAME_HEADERS = 2;
+export const TUNNEL_FRAME_ERROR = 3;
+
+export function encodeTunnelFrame(tag: number, payload: Uint8Array): Uint8Array {
+	const out = new Uint8Array(5 + payload.byteLength);
+	out[0] = tag;
+	new DataView(out.buffer).setUint32(1, payload.byteLength, false);
+	out.set(payload, 5);
+	return out;
+}
+
+export async function* readTunnelFrames(
+	stream: ReadableStream<Uint8Array>,
+): AsyncGenerator<{ tag: number; payload: Uint8Array }> {
+	const reader = stream.getReader();
+	let buf: Uint8Array = new Uint8Array(0);
+	try {
+		while (true) {
+			while (buf.byteLength >= 5) {
+				const tag = buf[0];
+				const len = new DataView(buf.buffer, buf.byteOffset, buf.byteLength).getUint32(1, false);
+				if (buf.byteLength < 5 + len) break;
+				const payload = buf.slice(5, 5 + len);
+				buf = buf.subarray(5 + len);
+				yield { tag, payload };
+			}
+			const { done, value } = await reader.read();
+			if (done) break;
+			if (!value || value.byteLength === 0) continue;
+			if (buf.byteLength === 0) {
+				buf = value;
+			} else {
+				const merged = new Uint8Array(buf.byteLength + value.byteLength);
+				merged.set(buf, 0);
+				merged.set(value, buf.byteLength);
+				buf = merged;
+			}
+		}
+	} finally {
+		try {
+			reader.releaseLock();
+		} catch {
+			// ignore
+		}
+	}
+}
 
 type PendingCall = PendingUnary | PendingStream;
 
@@ -515,7 +610,16 @@ function workerRpcError(
 	});
 }
 
+type Uint8ArrayWithBase64 = Uint8ArrayConstructor & {
+	fromBase64?: (b64: string) => Uint8Array;
+};
+
 function encodeBase64(bytes: Uint8Array): string {
+	if (bytes.byteLength === 0) return "";
+	const native = bytes as Uint8Array & { toBase64?: () => string };
+	if (typeof native.toBase64 === "function") {
+		return native.toBase64();
+	}
 	let bin = "";
 	const chunk = 0x8000;
 	for (let i = 0; i < bytes.length; i += chunk) {
@@ -526,6 +630,10 @@ function encodeBase64(bytes: Uint8Array): string {
 
 function decodeBase64(b64: string): Uint8Array {
 	if (!b64) return new Uint8Array(0);
+	const ctor = Uint8Array as Uint8ArrayWithBase64;
+	if (typeof ctor.fromBase64 === "function") {
+		return ctor.fromBase64(b64);
+	}
 	const bin = atob(b64);
 	const out = new Uint8Array(bin.length);
 	for (let i = 0; i < bin.length; i++) {
@@ -662,6 +770,45 @@ export class WorkerTunnelHub {
 
 	isConnected(nodeId: string): boolean {
 		return this.openSocketsFor(nodeId).length > 0;
+	}
+
+	/** Returns the active socket's connection ID for nodeId, or null if disconnected. */
+	activeConnection(nodeId: string): { connected: boolean; connId: string } {
+		const sock = this.socketFor(nodeId);
+		if (!sock) return { connected: false, connId: "" };
+		return { connected: true, connId: sock.meta.connId ?? "" };
+	}
+
+	/** Reports whether nodeId still has another open socket besides excludingWs. */
+	hasOtherOpenSocket(nodeId: string, excludingWs: WebSocket): boolean {
+		for (const ws of this.ctx.getWebSockets(nodeId)) {
+			if (ws !== excludingWs && ws.readyState === WebSocket.OPEN) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/** Cancels an in-flight unary or streaming RPC by call ID. */
+	cancelCall(id: string): void {
+		const call = this.pending.get(id);
+		if (!call) return;
+		this.pending.delete(id);
+		try {
+			call.ws.send(JSON.stringify({ type: "rpc_cancel", id } satisfies TunnelDownMessage));
+		} catch {
+			// ignore
+		}
+		if (call.kind === "unary") {
+			clearTimeout(call.timer);
+			call.cleanup?.();
+			call.reject(hotbedError(ErrorCode.Internal, `${call.host}: ${call.procedure} canceled`));
+		} else {
+			call.done = true;
+			const notify = call.notify;
+			call.notify = null;
+			notify?.();
+		}
 	}
 
 	connectedNodeIds(): Set<string> {
@@ -904,10 +1051,35 @@ export class WorkerTunnelHub {
 		timeoutMs = 30_000,
 		signal?: AbortSignal,
 	): Promise<MessageShape<Res>> {
+		const bytes = await this.callUnaryRaw({
+			nodeId,
+			host,
+			procedure,
+			body: toBinary(reqSchema, reqMsg),
+			timeoutMs,
+			signal,
+		});
+		return fromBinary(resSchema, bytes);
+	}
+
+	/** Raw-bytes unary RPC over the worker WebSocket tunnel (used by WorkerTunnelDO). */
+	async callUnaryRaw(opts: {
+		id?: string;
+		nodeId: string;
+		host: string;
+		procedure: string;
+		body: Uint8Array;
+		timeoutMs?: number;
+		reconnectWaitMs?: number;
+		signal?: AbortSignal;
+	}): Promise<Uint8Array> {
+		const { nodeId, host, procedure, signal } = opts;
+		const timeoutMs = opts.timeoutMs ?? 30_000;
+		const reconnectWait = opts.reconnectWaitMs ?? this.reconnectWaitMs;
 		if (signal?.aborted) {
 			throw abortError(host, procedure, signal);
 		}
-		const waitMs = Math.min(this.reconnectWaitMs, timeoutMs);
+		const waitMs = Math.min(reconnectWait, timeoutMs);
 		let sock = await this.waitForSocket(nodeId, waitMs, signal);
 		if (signal?.aborted) {
 			throw abortError(host, procedure, signal);
@@ -922,8 +1094,8 @@ export class WorkerTunnelHub {
 				},
 			);
 		}
-		const id = randomHex(8);
-		const body = encodeBase64(toBinary(reqSchema, reqMsg));
+		const id = opts.id || randomHex(8);
+		const body = encodeBase64(opts.body);
 		const frame: TunnelDownMessage = {
 			type: "rpc_req",
 			id,
@@ -1015,8 +1187,271 @@ export class WorkerTunnelHub {
 			});
 		};
 
-		const bytes = await sendWithReconnect();
-		return fromBinary(resSchema, bytes);
+		return sendWithReconnect();
+	}
+
+	/**
+	 * Opens a raw-bytes server-streaming RPC and returns a framed ReadableStream
+	 * (`TUNNEL_FRAME_HEADERS`, `TUNNEL_FRAME_MSG`, `TUNNEL_FRAME_ERROR`) with
+	 * flow-control acks driven by the reader pulling chunks (used by WorkerTunnelDO).
+	 */
+	async openServerStreamRaw(opts: {
+		id?: string;
+		nodeId: string;
+		host: string;
+		procedure: string;
+		body: Uint8Array;
+		reconnectWaitMs?: number;
+	}): Promise<ReadableStream<Uint8Array>> {
+		const { nodeId, host, procedure } = opts;
+		const reconnectWait = opts.reconnectWaitMs ?? this.reconnectWaitMs;
+		let sock = await this.waitForSocket(nodeId, reconnectWait);
+		if (!sock) {
+			throw hotbedError(
+				ErrorCode.WorkerUnreachable,
+				`${host} has no active controller WebSocket tunnel`,
+				{ retryable: true },
+			);
+		}
+		const id = opts.id || randomHex(8);
+		const frame: TunnelDownMessage = {
+			type: "rpc_req",
+			id,
+			procedure,
+			body: encodeBase64(opts.body),
+			stream: true,
+			window: STREAM_WINDOW_BYTES,
+		};
+		const frameJSON = JSON.stringify(frame);
+		let pendingHeaders: Record<string, string> | null = null;
+		const state: PendingStream = {
+			kind: "stream",
+			nodeId,
+			host,
+			procedure,
+			ws: sock.ws,
+			queue: [],
+			queuedBytes: 0,
+			done: false,
+			error: null,
+			notify: null,
+			onHeaders: (headers) => {
+				pendingHeaders = headers;
+			},
+		};
+		this.pending.set(id, state);
+
+		let sent = false;
+		let lastSendErr: unknown = null;
+		for (let attempt = 0; attempt < 2; attempt++) {
+			try {
+				state.ws = sock.ws;
+				sock.ws.send(frameJSON);
+				sent = true;
+				break;
+			} catch (err) {
+				lastSendErr = err;
+				if (attempt === 0) {
+					const prevWs = sock.ws;
+					const next = await this.waitForSocket(nodeId, reconnectWait);
+					if (next && next.ws !== prevWs) {
+						sock = next;
+						continue;
+					}
+				}
+			}
+		}
+		if (!sent) {
+			this.pending.delete(id);
+			throw hotbedError(
+				ErrorCode.WorkerUnreachable,
+				`${host}: send over tunnel failed: ${lastSendErr instanceof Error ? lastSendErr.message : String(lastSendErr)}`,
+				{ retryable: true },
+			);
+		}
+
+		const enc = new TextEncoder();
+		let unacked = 0;
+		return new ReadableStream<Uint8Array>({
+			pull: async (controller) => {
+				while (true) {
+					if (pendingHeaders !== null) {
+						const h = pendingHeaders;
+						pendingHeaders = null;
+						controller.enqueue(
+							encodeTunnelFrame(TUNNEL_FRAME_HEADERS, enc.encode(JSON.stringify(h))),
+						);
+						return;
+					}
+					if (state.queue.length > 0) {
+						const bytes = state.queue.shift()!;
+						state.queuedBytes = Math.max(0, state.queuedBytes - bytes.byteLength);
+						controller.enqueue(encodeTunnelFrame(TUNNEL_FRAME_MSG, bytes));
+						unacked += bytes.byteLength;
+						if (unacked >= STREAM_ACK_BYTES && !state.done) {
+							try {
+								state.ws.send(
+									JSON.stringify({
+										type: "rpc_ack",
+										id,
+										bytes: unacked,
+									} satisfies TunnelDownMessage),
+								);
+							} catch {
+								// socket gone; close handler fails the stream
+							}
+							unacked = 0;
+						}
+						return;
+					}
+					if (state.error) {
+						const he = fromUnknownError(state.error);
+						controller.enqueue(
+							encodeTunnelFrame(
+								TUNNEL_FRAME_ERROR,
+								enc.encode(
+									JSON.stringify({
+										code: he.code,
+										message: he.message,
+										suggestion: he.suggestion,
+										retryable: he.retryable,
+									}),
+								),
+							),
+						);
+						controller.close();
+						return;
+					}
+					if (state.done) {
+						controller.close();
+						return;
+					}
+					await new Promise<void>((resolve) => {
+						state.notify = resolve;
+					});
+				}
+			},
+			cancel: () => {
+				state.done = true;
+				if (this.pending.delete(id)) {
+					try {
+						state.ws.send(JSON.stringify({ type: "rpc_cancel", id } satisfies TunnelDownMessage));
+					} catch {
+						// ignore
+					}
+				}
+				const notify = state.notify;
+				state.notify = null;
+				notify?.();
+			},
+		});
+	}
+
+	/** Raw-bytes client-streaming RPC reading framed `TUNNEL_FRAME_MSG` chunks (used by WorkerTunnelDO). */
+	async callClientStreamRaw(opts: {
+		id?: string;
+		nodeId: string;
+		host: string;
+		procedure: string;
+		stream: ReadableStream<Uint8Array>;
+		timeoutMs: number;
+		reconnectWaitMs?: number;
+	}): Promise<Uint8Array> {
+		const { nodeId, host, procedure, stream, timeoutMs } = opts;
+		const reconnectWait = opts.reconnectWaitMs ?? this.reconnectWaitMs;
+		const sock = await this.waitForSocket(nodeId, reconnectWait);
+		if (!sock) {
+			try {
+				await stream.cancel();
+			} catch {
+				// ignore
+			}
+			throw hotbedError(
+				ErrorCode.WorkerUnreachable,
+				`${host} has no active controller WebSocket tunnel`,
+				{
+					retryable: true,
+					suggestion: "check that the worker is running and connected to the controller",
+				},
+			);
+		}
+		const id = opts.id || randomHex(8);
+		const cancel = () => {
+			try {
+				sock.ws.send(JSON.stringify({ type: "rpc_cancel", id } satisfies TunnelDownMessage));
+			} catch {
+				// ignore
+			}
+		};
+		let settled = false;
+		const result = new Promise<Uint8Array>((resolve, reject) => {
+			const cleanup = () => {
+				settled = true;
+			};
+			const timer = setTimeout(() => {
+				cleanup();
+				this.pending.delete(id);
+				cancel();
+				reject(
+					hotbedError(ErrorCode.WorkerUnreachable, `${host}: ${procedure} timed out`, {
+						retryable: true,
+					}),
+				);
+			}, timeoutMs);
+			this.pending.set(id, {
+				kind: "unary",
+				nodeId,
+				host,
+				procedure,
+				ws: sock.ws,
+				resolve,
+				reject,
+				timer,
+				cleanup,
+			});
+		});
+		result.catch(() => {});
+		try {
+			sock.ws.send(
+				JSON.stringify({
+					type: "rpc_req",
+					id,
+					procedure,
+					body: "",
+					stream: false,
+					clientStream: true,
+				} satisfies TunnelDownMessage),
+			);
+			for await (const frame of readTunnelFrames(stream)) {
+				if (settled || !this.pending.has(id)) break;
+				if (frame.tag !== TUNNEL_FRAME_MSG) continue;
+				sock.ws.send(
+					JSON.stringify({
+						type: "rpc_send",
+						id,
+						body: encodeBase64(frame.payload),
+					} satisfies TunnelDownMessage),
+				);
+			}
+			if (this.pending.has(id)) {
+				sock.ws.send(JSON.stringify({ type: "rpc_close_send", id } satisfies TunnelDownMessage));
+			}
+		} catch (err) {
+			const call = this.pending.get(id);
+			this.pending.delete(id);
+			if (call?.kind === "unary") {
+				clearTimeout(call.timer);
+				call.cleanup?.();
+			}
+			cancel();
+			if (err instanceof HotbedError) throw err;
+			throw hotbedError(
+				ErrorCode.WorkerUnreachable,
+				`${host}: send over tunnel failed: ${err instanceof Error ? err.message : String(err)}`,
+				{ retryable: true },
+			);
+		}
+		return await result;
 	}
 
 	/** Invokes a server-streaming WorkspaceService RPC on a connected worker over its WebSocket tunnel. */
@@ -1286,8 +1721,9 @@ export class WorkerTunnelHub {
 		workspace: string,
 		port: number,
 		handlers: PipeHandlers,
+		reconnectWaitMs?: number,
 	): Promise<PipeEnd> {
-		const sock = await this.waitForSocket(nodeId, this.reconnectWaitMs);
+		const sock = await this.waitForSocket(nodeId, reconnectWaitMs ?? this.reconnectWaitMs);
 		if (!sock) {
 			throw hotbedError(
 				ErrorCode.WorkerUnreachable,
@@ -1340,7 +1776,12 @@ export class WorkerTunnelHub {
 	 * bytes; one text message, {"type":"opened"}, says the worker's end is
 	 * open; the socket closes when either end does, with why if it failed.
 	 */
-	async servePipe(request: Request, url: URL, hooks: PipeRequestHooks): Promise<Response> {
+	async servePipe(
+		request: Request,
+		url: URL,
+		hooks: PipeRequestHooks,
+		reconnectWaitMs?: number,
+	): Promise<Response> {
 		if ((request.headers.get("Upgrade") ?? "").toLowerCase() !== "websocket") {
 			return new Response("Expected Upgrade: websocket", { status: 426 });
 		}
@@ -1379,11 +1820,19 @@ export class WorkerTunnelHub {
 		};
 		let pipe: PipeEnd;
 		try {
-			pipe = await this.openPipe(nodeId, host, kind, workspace, port, {
-				onOpened: () => server.send(JSON.stringify({ type: "opened" })),
-				onData: (bytes) => server.send(bytes),
-				onClose: closeClient,
-			});
+			pipe = await this.openPipe(
+				nodeId,
+				host,
+				kind,
+				workspace,
+				port,
+				{
+					onOpened: () => server.send(JSON.stringify({ type: "opened" })),
+					onData: (bytes) => server.send(bytes),
+					onClose: closeClient,
+				},
+				reconnectWaitMs,
+			);
 		} catch (err) {
 			closeClient(fromUnknownError(err).message);
 			return new Response(null, { status: 101, webSocket: client });
@@ -1657,10 +2106,20 @@ export class WorkerTunnelHub {
 				}
 			};
 
-			let sending: Promise<void> = Promise.resolve();
+			let sending: Promise<void> | null = null;
 			server.addEventListener("message", (ev) => {
 				const data: unknown = ev.data;
-				sending = sending
+				// Fast path for non-Blob frames (interactive terminal keystrokes):
+				// forward synchronously without allocating a Promise chain per frame.
+				if (sending === null && !(data instanceof Blob)) {
+					if (typeof data === "string") sendChunkedToWorker(data);
+					else if (data instanceof ArrayBuffer) sendChunkedToWorker(new Uint8Array(data));
+					else if (ArrayBuffer.isView(data))
+						sendChunkedToWorker(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+					return;
+				}
+				const prev = sending ?? Promise.resolve();
+				const next = prev
 					.then(async () => {
 						if (typeof data === "string") sendChunkedToWorker(data);
 						else if (data instanceof ArrayBuffer) sendChunkedToWorker(new Uint8Array(data));
@@ -1676,7 +2135,11 @@ export class WorkerTunnelHub {
 						} catch {
 							// ignore
 						}
+					})
+					.finally(() => {
+						if (sending === next) sending = null;
 					});
+				sending = next;
 			});
 			const closeUpstream = (code?: number, reason?: string) => {
 				if (!this.wsProxies.delete(msg.id)) return;
@@ -1815,7 +2278,12 @@ export class WorkerTunnelHub {
 	 * WebSocket upgrades — routed over the workspace's worker tunnel to
 	 * guestd.DialTCP(port).
 	 */
-	async serveProxy(request: Request, url: URL, hooks: ProxyRequestHooks): Promise<Response> {
+	async serveProxy(
+		request: Request,
+		url: URL,
+		hooks: ProxyRequestHooks,
+		reconnectWaitMs?: number,
+	): Promise<Response> {
 		const refused = await hooks.authorize(request);
 		if (refused) return refused;
 
@@ -1852,7 +2320,7 @@ export class WorkerTunnelHub {
 			);
 		}
 
-		const sock = await this.waitForSocket(nodeId, this.reconnectWaitMs);
+		const sock = await this.waitForSocket(nodeId, reconnectWaitMs ?? this.reconnectWaitMs);
 		if (!sock) {
 			return Response.json(
 				{

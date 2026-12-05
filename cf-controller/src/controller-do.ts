@@ -76,7 +76,12 @@ import { createWorkspaceService } from "./services/workspaces.ts";
 import { ControllerStore } from "./store/index.ts";
 import type { TenantRegistryDO } from "./tenant-registry-do.ts";
 import { handleTestHarness, TestOverrides } from "./test-harness.ts";
-import { WorkerTunnelHub } from "./tunnel.ts";
+import { parseProxyPath } from "./tunnel.ts";
+import {
+	WorkerTunnelClient,
+	type TunnelPresenceRegistry,
+	type WorkerTunnelDO,
+} from "./worker-tunnel-do.ts";
 import { isWorkOSEnabled } from "./workos.ts";
 
 export interface ControllerEnv extends AuthEnv, BuildsEnv, CollectorBindings {
@@ -84,6 +89,7 @@ export interface ControllerEnv extends AuthEnv, BuildsEnv, CollectorBindings {
 	TENANT_REGISTRY?: DurableObjectNamespace<TenantRegistryDO>;
 	COMMAND: DurableObjectNamespace<CommandDO>;
 	WORKER: DurableObjectNamespace<WorkerDO>;
+	WORKER_TUNNEL: DurableObjectNamespace<WorkerTunnelDO>;
 	CLUSTER_ID?: string;
 	CONTROLLER_NAME?: string;
 	ALLOW_LOCAL_REPOS?: string;
@@ -92,6 +98,40 @@ export interface ControllerEnv extends AuthEnv, BuildsEnv, CollectorBindings {
 	/** Vultr's API, which cloud nodes are rented through (default https://api.vultr.com). */
 	VULTR_API_BASE?: string;
 }
+
+/** Lightweight request metadata forwarded from the edge to ControllerDO for auth & routing. */
+export interface EdgeAuthRequestInfo {
+	url: string;
+	method: string;
+	headers: [string, string][];
+}
+
+export interface EdgeErrorResponseDTO {
+	ok: false;
+	status: number;
+	body: string;
+	contentType?: string;
+}
+
+export type AuthorizeWorkerTunnelResult =
+	| {
+			ok: true;
+			clusterId: string;
+			nodeId: string;
+			hostname: string;
+			connectedAt: number;
+	  }
+	| EdgeErrorResponseDTO;
+
+export type ResolveWorkerTargetResult =
+	| {
+			ok: true;
+			clusterId: string;
+			nodeId: string;
+			host: string;
+			reconnectWaitMs: number;
+	  }
+	| EdgeErrorResponseDTO;
 
 export interface ControllerHealth {
 	ok: true;
@@ -149,12 +189,39 @@ const CLUSTER_ID_META_KEY = "cluster_id";
 const ORG_ID_META_KEY = "org_id";
 const CLADEFS_TENANT_ID_META_KEY = "cladefs_tenant_id";
 const CLADEFS_TENANT_ORG_KEY_META_KEY = "cladefs_tenant_org_key";
+const TUNNEL_CONNECTED_NODES_META_KEY = "tunnel_connected_nodes";
 const TENANT_REGISTRY_DO_NAME = "global";
+
+function requestFromAuthInfo(info: EdgeAuthRequestInfo): Request {
+	return new Request(info.url, {
+		method: info.method || "GET",
+		headers: new Headers(info.headers),
+	});
+}
+
+async function errorResponseDTO(res: Response): Promise<EdgeErrorResponseDTO> {
+	return {
+		ok: false,
+		status: res.status,
+		body: await res.text(),
+		contentType: res.headers.get("Content-Type") ?? undefined,
+	};
+}
+
+function jsonErrorDTO(status: number, payload: unknown): EdgeErrorResponseDTO {
+	return {
+		ok: false,
+		status,
+		body: JSON.stringify(payload),
+		contentType: "application/json",
+	};
+}
 
 export class ControllerDO extends DurableObject<ControllerEnv> {
 	private db!: DrizzleSqliteDODatabase<typeof dbSchema>;
 	private store!: ControllerStore;
-	private tunnel!: WorkerTunnelHub;
+	private tunnel!: WorkerTunnelClient;
+	private readonly connectedTunnels = new Map<string, string>();
 	private questionBridge!: QuestionBridgeHub;
 	private builds!: BuildDistributor;
 	private ctrl!: ControllerContext;
@@ -170,17 +237,83 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 
 	constructor(ctx: DurableObjectState, env: ControllerEnv) {
 		super(ctx, env);
-		void this.ctx.blockConcurrencyWhile(async () => {
-			// Auto-run bundled Drizzle Kit migrations before any request or alarm is delivered.
-			this.db = drizzle(this.ctx.storage, { schema: dbSchema });
-			await migrate(this.db, migrations);
+		let needsReconcile = false;
+		void this.ctx
+			.blockConcurrencyWhile(async () => {
+				// Auto-run bundled Drizzle Kit migrations before any request or alarm is delivered.
+				this.db = drizzle(this.ctx.storage, { schema: dbSchema });
+				await migrate(this.db, migrations);
 
-			this.store = new ControllerStore(this.ctx.storage, this.db);
-			this.store.memories.autoApproveLegacyProposed();
-			this.tunnel = new WorkerTunnelHub(this.ctx);
-			this.questionBridge = new QuestionBridgeHub(this.ctx);
-			this.initRuntime();
-		});
+				this.store = new ControllerStore(this.ctx.storage, this.db);
+				this.store.memories.autoApproveLegacyProposed();
+				this.questionBridge = new QuestionBridgeHub(this.ctx);
+				this.loadConnectedTunnels();
+				needsReconcile = this.connectedTunnels.size > 0;
+				// Auto-reply to question-bridge keepalive pings without waking ControllerDO.
+				this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
+				// Close any legacy hibernated /ws/worker sockets left on ControllerDO from
+				// before WorkerTunnelDO rollout so those workers reconnect onto WorkerTunnelDO.
+				for (const ws of this.ctx.getWebSockets()) {
+					if (!this.questionBridge.isBridgeSocket(ws)) {
+						try {
+							ws.close(1012, "tunnel moved to WorkerTunnelDO");
+						} catch {
+							// ignore already-closed socket
+						}
+					}
+				}
+				this.initRuntime();
+			})
+			.then(() => {
+				if (needsReconcile) {
+					this.ctx.waitUntil(this.tunnel.reconcileConnected());
+				}
+			});
+	}
+
+	private loadConnectedTunnels(): void {
+		this.connectedTunnels.clear();
+		const raw = this.store.meta.get(TUNNEL_CONNECTED_NODES_META_KEY);
+		if (!raw) return;
+		try {
+			const parsed = JSON.parse(raw) as Record<string, unknown>;
+			if (parsed && typeof parsed === "object") {
+				for (const [nodeId, connId] of Object.entries(parsed)) {
+					if (nodeId && typeof connId === "string" && connId) {
+						this.connectedTunnels.set(nodeId, connId);
+					}
+				}
+			}
+		} catch {
+			// Ignore malformed legacy metadata.
+		}
+	}
+
+	private persistConnectedTunnels(): void {
+		const obj: Record<string, string> = {};
+		for (const [nodeId, connId] of this.connectedTunnels) {
+			obj[nodeId] = connId;
+		}
+		this.store.meta.set(TUNNEL_CONNECTED_NODES_META_KEY, JSON.stringify(obj));
+	}
+
+	private tunnelPresenceRegistry(): TunnelPresenceRegistry {
+		return {
+			isConnected: (nodeId) => this.connectedTunnels.has(nodeId),
+			connectedNodeIds: () => new Set(this.connectedTunnels.keys()),
+			markConnected: (nodeId, connId) => {
+				if (this.connectedTunnels.get(nodeId) === connId) return;
+				this.connectedTunnels.set(nodeId, connId);
+				this.persistConnectedTunnels();
+			},
+			markDisconnected: (nodeId, connId) => {
+				const cur = this.connectedTunnels.get(nodeId);
+				if (cur === undefined) return;
+				if (connId && cur !== connId) return;
+				this.connectedTunnels.delete(nodeId);
+				this.persistConnectedTunnels();
+			},
+		};
 	}
 
 	/** (Re)builds what reads configuration: the context, the services and their router. */
@@ -206,6 +339,14 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 		const rawTenant = meta.get(CLADEFS_TENANT_ID_META_KEY);
 		const cladefsTenantId =
 			rawTenant !== null && /^\d+$/.test(rawTenant) ? BigInt(rawTenant) : null;
+
+		this.tunnel = new WorkerTunnelClient({
+			ns: this.env.WORKER_TUNNEL,
+			clusterId,
+			presence: this.tunnelPresenceRegistry(),
+			waitUntil,
+			reconnectWaitMs: this.test.reconnectWaitMs,
+		});
 
 		this.ctrl = new ControllerContext({
 			store: this.store,
@@ -376,24 +517,26 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			this.questionBridge.handleMessage(ws, message, () => this.store.questions.t3Outbox());
 			return;
 		}
-		this.tunnel.handleMessage(ws, message);
+		// Any non-bridge socket on ControllerDO is a legacy /ws/worker connection
+		// from before WorkerTunnelDO rollout; close with 1012 so it reconnects.
+		try {
+			ws.close(1012, "tunnel moved to WorkerTunnelDO");
+		} catch {
+			// ignore
+		}
 	}
 
 	override webSocketClose(ws: WebSocket, code: number, reason: string, _wasClean: boolean): void {
 		if (this.questionBridge.isBridgeSocket(ws)) {
 			this.questionBridge.handleClose(ws, code, reason);
-			return;
 		}
-		this.tunnel.handleClose(ws, code, reason);
 	}
 
 	override webSocketError(ws: WebSocket, error: unknown): void {
 		const msg = error instanceof Error ? error.message : String(error);
 		if (this.questionBridge.isBridgeSocket(ws)) {
 			this.questionBridge.handleClose(ws, 1011, msg);
-			return;
 		}
-		this.tunnel.handleClose(ws, 1011, msg);
 	}
 
 	// ---- Organization binding and authentication ------------------------------
@@ -801,113 +944,39 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 		};
 	}
 
-	// ---- HTTP -------------------------------------------------------------
+	// ---- Worker tunnel presence & edge authorization RPCs ------------------
 
-	/**
-	 * Cloudflare Workers requires WebSocket upgrade responses (101 with webSocket)
-	 * to return from DO `fetch()`. All other routes use typed Workers RPC methods
-	 * (`getHealth`, `checkSignupApproved`, `redeemSignupCode`, `consumeCliHandoff`,
-	 * `revokeUserApiTokens`, `checkApiToken`, `handleHttpRequest`).
-	 */
-	private proxyHooks() {
-		return {
-			authorize: async (req: Request) => {
-				const caller = await this.authOr(req, 403);
-				if (caller instanceof Response) return caller;
-				if (caller.role === "worker" || caller.orgRole === "viewer") {
-					return Response.json(
-						{
-							code: ErrorCode.NotAuthorized,
-							message: "a worker or a viewer cannot proxy to workspaces",
-						},
-						{ status: 403 },
-					);
-				}
-				return null;
-			},
-			locate: async (workspace: string) => {
-				await this.ctrl.awaitMigrationCutover(workspace);
-				const row = this.store.workspaces.get(workspace);
-				if (row.released) {
-					throw new HotbedError(ErrorCode.NotFound, `workspace ${workspace} was released`);
-				}
-				if (row.session) {
-					this.store.sessions.touch(row.session, this.ctrl.now());
-				}
-				const fleetRow = this.store.fleet.get(row.node);
-				const host = fleetRow.node.hostname || row.node;
-				const caps =
-					fleetRow.hb?.resources?.capabilities ?? fleetRow.node.resources?.capabilities ?? [];
-				return {
-					nodeId: row.node,
-					host,
-					supportsHttpProxy: caps.includes("http-proxy"),
-				};
-			},
-		};
+	/** Records that nodeId's WorkerTunnelDO accepted an active WebSocket tunnel. */
+	reportTunnelConnected(nodeId: string, connId: string): void {
+		if (!nodeId || !connId) return;
+		this.connectedTunnels.set(nodeId, connId);
+		this.persistConnectedTunnels();
+		this.ctrl.capacityChanges.wake("*");
+		this.reapiScheduler.onCapacityChange();
 	}
 
-	override async fetch(request: Request): Promise<Response> {
-		const url = new URL(request.url);
-		const path = url.pathname;
-		const isProxyWs =
-			path.startsWith("/proxy/") &&
-			(request.headers.get("Upgrade") ?? "").toLowerCase() === "websocket";
-		if (path !== "/ws/worker" && path !== "/ws/questions" && path !== "/ws/pipe" && !isProxyWs) {
-			return new Response("Use typed Workers RPC methods on ControllerDO", { status: 405 });
-		}
+	/** Records that nodeId's WorkerTunnelDO closed its last open WebSocket for connId. */
+	reportTunnelDisconnected(nodeId: string, connId: string): void {
+		if (!nodeId) return;
+		const cur = this.connectedTunnels.get(nodeId);
+		if (cur === undefined) return;
+		if (connId && cur !== connId) return;
+		this.connectedTunnels.delete(nodeId);
+		this.persistConnectedTunnels();
+	}
+
+	/** Authorizes a worker's `/ws/worker` upgrade so the edge can route it to WorkerTunnelDO. */
+	async authorizeWorkerTunnel(info: EdgeAuthRequestInfo): Promise<AuthorizeWorkerTunnelResult> {
+		const request = requestFromAuthInfo(info);
 		const mismatch = this.checkOrgMismatch(request);
-		if (mismatch) return mismatch;
-		if (isProxyWs) {
-			return this.tunnel.serveProxy(request, url, this.proxyHooks());
-		}
-		if (path === "/ws/pipe") {
-			return this.tunnel.servePipe(request, url, {
-				authorize: async (req) => {
-					const caller = await this.authOr(req, 403);
-					if (caller instanceof Response) return caller;
-					if (caller.role === "worker" || caller.orgRole === "viewer") {
-						return Response.json(
-							{
-								code: ErrorCode.NotAuthorized,
-								message: "a worker or a viewer opens no pipes to workspaces",
-							},
-							{ status: 403 },
-						);
-					}
-					return null;
-				},
-				locate: async (workspace) => {
-					await this.ctrl.awaitMigrationCutover(workspace);
-					const row = this.store.workspaces.get(workspace);
-					if (row.released) {
-						throw new HotbedError(ErrorCode.NotFound, `workspace ${workspace} was released`);
-					}
-					const host = this.store.fleet.get(row.node).node.hostname || row.node;
-					return { nodeId: row.node, host };
-				},
-			});
-		}
-		if ((request.headers.get("Upgrade") ?? "").toLowerCase() !== "websocket") {
-			return new Response("Expected Upgrade: websocket", { status: 426 });
-		}
+		if (mismatch) return errorResponseDTO(mismatch);
 		const caller = await this.authOr(request, 403);
-		if (caller instanceof Response) return caller;
-		return path === "/ws/worker"
-			? this.acceptWorker(request, caller)
-			: this.acceptQuestionBridge(caller);
-	}
-
-	/** /ws/worker: a worker's tunnel. */
-	private acceptWorker(request: Request, caller: CallerIdentity): Response {
+		if (caller instanceof Response) return errorResponseDTO(caller);
 		if (caller.orgRole === "viewer") {
-			return Response.json(
-				{
-					code: ErrorCode.NotAuthorized,
-					message: "viewer role is read-only and cannot connect as a worker",
-				},
-				{ status: 403 },
-			);
+			return jsonErrorDTO(403, {
+				code: ErrorCode.NotAuthorized,
+				message: "viewer role is read-only and cannot connect as a worker",
+			});
 		}
 		// Pin nodeId to the token's DB-bound identity for worker-token auth so
 		// one worker token can never hijack another node's WebSocket tunnel.
@@ -918,15 +987,138 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			? caller.hostname || nodeId
 			: header("X-Hotbed-Host") || caller.hostname || nodeId;
 		if (!nodeId) {
-			return Response.json(
-				{ code: ErrorCode.InvalidArgs, message: "X-Hotbed-Node-Id header is required" },
-				{ status: 400 },
-			);
+			return jsonErrorDTO(400, {
+				code: ErrorCode.InvalidArgs,
+				message: "X-Hotbed-Node-Id header is required",
+			});
 		}
-		const pair = new WebSocketPair();
-		this.tunnel.accept(pair[1], { nodeId, hostname, connectedAt: this.ctrl.now() });
 		this.ctx.waitUntil(this.ensureAlarm());
-		return new Response(null, { status: 101, webSocket: pair[0] });
+		return {
+			ok: true,
+			clusterId: this.ctrl.clusterId,
+			nodeId,
+			hostname,
+			connectedAt: this.ctrl.now(),
+		};
+	}
+
+	/** Authorizes and resolves `/proxy/{workspace}/{port}[/...]` to its worker's WorkerTunnelDO. */
+	async resolveProxyTarget(info: EdgeAuthRequestInfo): Promise<ResolveWorkerTargetResult> {
+		const request = requestFromAuthInfo(info);
+		const mismatch = this.checkOrgMismatch(request);
+		if (mismatch) return errorResponseDTO(mismatch);
+		const caller = await this.authOr(request, 403);
+		if (caller instanceof Response) return errorResponseDTO(caller);
+		if (caller.role === "worker" || caller.orgRole === "viewer") {
+			return jsonErrorDTO(403, {
+				code: ErrorCode.NotAuthorized,
+				message: "a worker or a viewer cannot proxy to workspaces",
+			});
+		}
+		const url = new URL(request.url);
+		const parsed = parseProxyPath(url.pathname, url.search);
+		if (!parsed) {
+			return jsonErrorDTO(400, {
+				code: ErrorCode.InvalidArgs,
+				message: "proxy path must be /proxy/{workspace}/{port}[/...]",
+			});
+		}
+		try {
+			await this.ctrl.awaitMigrationCutover(parsed.workspace);
+			const row = this.store.workspaces.get(parsed.workspace);
+			if (row.released) {
+				throw new HotbedError(ErrorCode.NotFound, `workspace ${parsed.workspace} was released`);
+			}
+			if (row.session) {
+				this.store.sessions.touch(row.session, this.ctrl.now());
+			}
+			const fleetRow = this.store.fleet.get(row.node);
+			const host = fleetRow.node.hostname || row.node;
+			const caps =
+				fleetRow.hb?.resources?.capabilities ?? fleetRow.node.resources?.capabilities ?? [];
+			if (!caps.includes("http-proxy")) {
+				return jsonErrorDTO(503, {
+					code: ErrorCode.PlatformNotSupported,
+					message: `worker ${host} does not support HTTP/WebSocket port proxying yet (upgrade worker)`,
+				});
+			}
+			return {
+				ok: true,
+				clusterId: this.ctrl.clusterId,
+				nodeId: row.node,
+				host,
+				reconnectWaitMs: this.tunnel.reconnectWaitMs,
+			};
+		} catch (err) {
+			const he = fromUnknownError(err);
+			return jsonErrorDTO(he.code === ErrorCode.NotFound ? 404 : 500, he.toJSON());
+		}
+	}
+
+	/** Authorizes and resolves `/ws/pipe` to its worker's WorkerTunnelDO. */
+	async resolvePipeTarget(info: EdgeAuthRequestInfo): Promise<ResolveWorkerTargetResult> {
+		const request = requestFromAuthInfo(info);
+		const mismatch = this.checkOrgMismatch(request);
+		if (mismatch) return errorResponseDTO(mismatch);
+		const caller = await this.authOr(request, 403);
+		if (caller instanceof Response) return errorResponseDTO(caller);
+		if (caller.role === "worker" || caller.orgRole === "viewer") {
+			return jsonErrorDTO(403, {
+				code: ErrorCode.NotAuthorized,
+				message: "a worker or a viewer opens no pipes to workspaces",
+			});
+		}
+		const url = new URL(request.url);
+		const workspace = url.searchParams.get("workspace") ?? "";
+		const kind = url.searchParams.get("kind") ?? "";
+		const port = Number(url.searchParams.get("port") ?? "0");
+		if ((kind !== "ssh" && kind !== "port") || (kind === "port" && !(port > 0 && port < 65536))) {
+			return jsonErrorDTO(400, {
+				code: ErrorCode.InvalidArgs,
+				message: "kind is ssh, or port with a port from 1 to 65535",
+			});
+		}
+		try {
+			await this.ctrl.awaitMigrationCutover(workspace);
+			const row = this.store.workspaces.get(workspace);
+			if (row.released) {
+				throw new HotbedError(ErrorCode.NotFound, `workspace ${workspace} was released`);
+			}
+			const host = this.store.fleet.get(row.node).node.hostname || row.node;
+			return {
+				ok: true,
+				clusterId: this.ctrl.clusterId,
+				nodeId: row.node,
+				host,
+				reconnectWaitMs: this.tunnel.reconnectWaitMs,
+			};
+		} catch (err) {
+			return jsonErrorDTO(404, fromUnknownError(err).toJSON());
+		}
+	}
+
+	// ---- HTTP -------------------------------------------------------------
+
+	/**
+	 * Cloudflare Workers requires WebSocket upgrade responses (101 with webSocket)
+	 * to return from DO `fetch()`. ControllerDO only terminates `/ws/questions`
+	 * WebSockets; worker tunnels (`/ws/worker`), `/proxy/`, and `/ws/pipe` run on
+	 * per-worker `WorkerTunnelDO` instances.
+	 */
+	override async fetch(request: Request): Promise<Response> {
+		const url = new URL(request.url);
+		const path = url.pathname;
+		if (path !== "/ws/questions") {
+			return new Response("Use typed Workers RPC methods on ControllerDO", { status: 405 });
+		}
+		const mismatch = this.checkOrgMismatch(request);
+		if (mismatch) return mismatch;
+		if ((request.headers.get("Upgrade") ?? "").toLowerCase() !== "websocket") {
+			return new Response("Expected Upgrade: websocket", { status: 426 });
+		}
+		const caller = await this.authOr(request, 403);
+		if (caller instanceof Response) return caller;
+		return this.acceptQuestionBridge(caller);
 	}
 
 	/** /ws/questions: the outbound T3 Code question bridge. */
@@ -1053,11 +1245,6 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 				);
 			}
 			return serveBoardAttachment(this.boardSvc.store, request, id);
-		}
-
-		// Workspace HTTP port proxy (/proxy/{workspace}/{port}[/...])
-		if (pathname.startsWith("/proxy/")) {
-			return this.tunnel.serveProxy(request, url, this.proxyHooks());
 		}
 
 		// Streaming Cloudflare v4 API proxy for workers and workspaces (/cf-api/...)

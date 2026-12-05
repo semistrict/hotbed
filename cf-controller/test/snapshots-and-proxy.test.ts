@@ -140,6 +140,22 @@ async function joinAndConnectWorker(
 	};
 }
 
+function closeSocket(ws?: WebSocket): Promise<void> {
+	if (!ws || ws.readyState === WebSocket.CLOSED) return Promise.resolve();
+	return new Promise((resolve) => {
+		const timer = setTimeout(resolve, 250);
+		ws.addEventListener(
+			"close",
+			() => {
+				clearTimeout(timer);
+				resolve();
+			},
+			{ once: true },
+		);
+		ws.close(1000, "test done");
+	});
+}
+
 describe("proxy helpers and auth header separation", () => {
 	it("parses /proxy/{workspace}/{port}[/...] paths cleanly", () => {
 		expect(parseProxyPath("/proxy/ws-1/3773", "")).toEqual({
@@ -560,7 +576,7 @@ describe("workspace snapshots, repo-less scratch projects, PutFile chunking, and
 			expect(deletedSnapCells[0].fencingToken >= (snap.cell?.fencingToken ?? 0n)).toBe(true);
 			await expect(clients.workspaces.getWorkspaceSnapshot({ id: snap.id })).rejects.toThrow();
 		} finally {
-			w1.ws.close(1000, "test done");
+			await closeSocket(w1.ws);
 		}
 	});
 
@@ -744,7 +760,7 @@ describe("workspace snapshots, repo-less scratch projects, PutFile chunking, and
 			const listedAfterDel = await clients.workspaces.listWorkspaceCaptures({ project });
 			expect(listedAfterDel.captures.map((c) => c.id)).not.toContain(capId2);
 		} finally {
-			w1.ws.close(1000, "test done");
+			await closeSocket(w1.ws);
 		}
 	});
 });

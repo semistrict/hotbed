@@ -98,9 +98,7 @@ export class QuestionBridgeHub {
 	/** Reports whether ws belongs to the question bridge rather than the worker tunnel. */
 	isBridgeSocket(ws: WebSocket): boolean {
 		try {
-			if (this.ctx.getTags(ws).includes(QUESTION_BRIDGE_TAG)) {
-				return true;
-			}
+			return this.ctx.getTags(ws).includes(QUESTION_BRIDGE_TAG);
 		} catch {
 			// Fall back to attachment inspection if tags are unavailable.
 		}

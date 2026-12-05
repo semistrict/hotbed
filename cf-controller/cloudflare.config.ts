@@ -21,6 +21,7 @@ export default defineConfig({
 			TenantRegistryDO: exports.durableObject({ storage: "sqlite" }),
 			CommandDO: exports.durableObject({ storage: "sqlite" }),
 			WorkerDO: exports.durableObject({ storage: "sqlite" }),
+			WorkerTunnelDO: exports.durableObject({ storage: "sqlite" }),
 			AdminAgentDO: exports.durableObject({ state: "deleted" }),
 		},
 		env: {
@@ -39,6 +40,10 @@ export default defineConfig({
 			WORKER: bindings.durableObject({
 				worker: "hotbed-controller",
 				exportName: "WorkerDO",
+			}),
+			WORKER_TUNNEL: bindings.durableObject({
+				worker: "hotbed-controller",
+				exportName: "WorkerTunnelDO",
 			}),
 			ASSETS: bindings.assets(),
 			OWNER_TOKEN: bindings.secret(),

@@ -104,6 +104,22 @@ async function joinWorker(
 	return { clusterId: joined.clusterId, token: joined.workerToken, cluster, ws };
 }
 
+function closeSocket(ws?: WebSocket): Promise<void> {
+	if (!ws || ws.readyState === WebSocket.CLOSED) return Promise.resolve();
+	return new Promise((resolve) => {
+		const timer = setTimeout(resolve, 250);
+		ws.addEventListener(
+			"close",
+			() => {
+				clearTimeout(timer);
+				resolve();
+			},
+			{ once: true },
+		);
+		ws.close(1000, "test done");
+	});
+}
+
 describe("EnsureOSBaseImage", () => {
 	it("dispatches raw XFS OS base import to Linux workers, skips unimplemented ones, caches in kv_meta, and supports forceRebuild", async () => {
 		const calls: Array<{ worker: string; arch: string; key: string }> = [];
@@ -256,8 +272,7 @@ describe("EnsureOSBaseImage", () => {
 				expect((err as ConnectError).code).toBe(Code.InvalidArgument);
 			}
 		} finally {
-			oldLinux.ws?.close();
-			newLinux.ws?.close();
+			await Promise.all([closeSocket(oldLinux.ws), closeSocket(newLinux.ws)]);
 		}
 	});
 });

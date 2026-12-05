@@ -20,6 +20,7 @@ import {
 	type RunREAPIActionRequest,
 	type RunREAPIActionResponse,
 } from "./gen/hotbed/v1/hotbed_pb.ts";
+import type { NodeRow } from "./placement.ts";
 import { DEFAULT_REAPI_R2_PREFIX, DEFAULT_REAPI_TTL_DAYS } from "./reapi-gc.ts";
 
 const DEFAULT_GUEST_ENDPOINT = "127.0.0.1:8980";
@@ -35,10 +36,35 @@ interface CandidateWorker {
 }
 
 interface SlotWaiter {
-	resolve: () => void;
+	ctrl: ControllerContext;
+	req: RunREAPIActionRequest;
+	exclude: Set<string>;
+	resolve: (node: Node) => void;
 	reject: (err: Error) => void;
 	timer: ReturnType<typeof setTimeout>;
 	cleanup: () => void;
+}
+
+function noCompatibleWorkerError(req: RunREAPIActionRequest): HotbedError {
+	const os = normalizeOS(req.osFamily);
+	const isa = normalizeISA(req.isa) || "any";
+	return hotbedError(
+		ErrorCode.NodesBusy,
+		`no online REAPI execution worker matches platform ${os}/${isa} without an admission hold`,
+		{
+			retryable: true,
+			suggestion: "check `hotbed reapi status` or `hotbed nodes` for worker health and slots",
+		},
+	);
+}
+
+function peerSitesFromFleet(fleet: readonly NodeRow[]): Map<string, string> {
+	const map = new Map<string, string>();
+	for (const row of fleet) {
+		const site = (row.hb?.cladefsPeerSite || row.node.objectStore?.peerSite || "").trim();
+		if (site) map.set(row.node.id, site);
+	}
+	return map;
 }
 
 function normalizeOS(raw: string): string {
@@ -62,14 +88,46 @@ export class REAPIScheduler {
 	private totalFailed = 0n;
 	private dedupHits = 0n;
 
-	/** Wakes any actions waiting for a free execution slot (called on heartbeat or completion). */
+	/**
+	 * Assigns freed execution slots directly to waiting actions in FIFO order
+	 * using a single fleet snapshot, stopping as soon as no free slots remain
+	 * across the fleet. Avoids waking every waiter on a 1-slot completion
+	 * (which previously caused an O(waiters * nodes) CPU spike in ControllerDO).
+	 */
 	onCapacityChange(): void {
 		if (this.waiters.size === 0) return;
-		const list = [...this.waiters];
-		this.waiters.clear();
-		for (const w of list) {
-			w.cleanup();
-			w.resolve();
+		const first = this.waiters.values().next().value as SlotWaiter | undefined;
+		if (!first) return;
+		const fleet = first.ctrl.store.fleet.list();
+		const peerSites = peerSitesFromFleet(fleet);
+
+		for (const waiter of this.waiters) {
+			if (!this.waiters.has(waiter)) continue;
+			const { best, anyCompatible, anyFreeSlot } = this.pickCandidateFromFleet(
+				waiter.ctrl,
+				fleet,
+				peerSites,
+				waiter.req,
+				waiter.exclude,
+			);
+			if (best) {
+				const nodeId = best.node.id;
+				this.inFlight.set(nodeId, (this.inFlight.get(nodeId) ?? 0) + 1);
+				this.waiters.delete(waiter);
+				waiter.cleanup();
+				waiter.resolve(best.node);
+				continue;
+			}
+			if (!anyCompatible) {
+				this.waiters.delete(waiter);
+				waiter.cleanup();
+				waiter.reject(noCompatibleWorkerError(waiter.req));
+				continue;
+			}
+			if (!anyFreeSlot) {
+				// No worker in the fleet has any free slot left; remaining waiters stay queued.
+				break;
+			}
 		}
 	}
 
@@ -125,10 +183,8 @@ export class REAPIScheduler {
 		let lastErr: unknown;
 
 		for (let attempt = 0; attempt < 2; attempt++) {
-			const target = await this.acquireWorker(ctrl, req, exclude, signal);
+			const target = await this.acquireSlot(ctrl, req, exclude, signal);
 			const nodeId = target.id;
-			const cur = this.inFlight.get(nodeId) ?? 0;
-			this.inFlight.set(nodeId, cur + 1);
 			this.totalDispatched++;
 
 			const timeoutMs =
@@ -137,6 +193,9 @@ export class REAPIScheduler {
 					: DEFAULT_ACTION_TIMEOUT_MS + 30_000;
 
 			try {
+				if (signal?.aborted) {
+					throw hotbedError(ErrorCode.Internal, "REAPI dispatch canceled");
+				}
 				const resp = await ctrl.tunnel.callUnary(
 					nodeId,
 					target.hostname,
@@ -192,46 +251,42 @@ export class REAPIScheduler {
 				});
 	}
 
-	private async acquireWorker(
+	private async acquireSlot(
 		ctrl: ControllerContext,
 		req: RunREAPIActionRequest,
 		exclude: Set<string>,
 		signal?: AbortSignal,
 	): Promise<Node> {
-		const deadline = Date.now() + MAX_QUEUE_WAIT_MS;
-		for (;;) {
-			if (signal?.aborted) {
-				throw hotbedError(ErrorCode.Internal, "REAPI dispatch canceled");
-			}
-			const { best, anyCompatible } = this.pickCandidate(ctrl, req, exclude);
-			if (best) {
-				return best.node;
-			}
-			if (!anyCompatible) {
-				const os = normalizeOS(req.osFamily);
-				const isa = normalizeISA(req.isa) || "any";
-				throw hotbedError(
-					ErrorCode.NodesBusy,
-					`no online REAPI execution worker matches platform ${os}/${isa} without an admission hold`,
-					{
-						retryable: true,
-						suggestion: "check `hotbed reapi status` or `hotbed nodes` for worker health and slots",
-					},
-				);
-			}
-			const waitMs = deadline - Date.now();
-			if (waitMs <= 0) {
-				throw hotbedError(
-					ErrorCode.NodesBusy,
-					"all compatible REAPI execution slots are busy; retry shortly",
-					{ retryable: true },
-				);
-			}
-			await this.waitForCapacity(waitMs, signal);
+		if (signal?.aborted) {
+			throw hotbedError(ErrorCode.Internal, "REAPI dispatch canceled");
 		}
+		const fleet = ctrl.store.fleet.list();
+		const peerSites = peerSitesFromFleet(fleet);
+		const { best, anyCompatible } = this.pickCandidateFromFleet(
+			ctrl,
+			fleet,
+			peerSites,
+			req,
+			exclude,
+		);
+		if (best) {
+			const nodeId = best.node.id;
+			this.inFlight.set(nodeId, (this.inFlight.get(nodeId) ?? 0) + 1);
+			return best.node;
+		}
+		if (!anyCompatible) {
+			throw noCompatibleWorkerError(req);
+		}
+		return this.waitForSlot(ctrl, req, exclude, MAX_QUEUE_WAIT_MS, signal);
 	}
 
-	private waitForCapacity(timeoutMs: number, signal?: AbortSignal): Promise<void> {
+	private waitForSlot(
+		ctrl: ControllerContext,
+		req: RunREAPIActionRequest,
+		exclude: Set<string>,
+		timeoutMs: number,
+		signal?: AbortSignal,
+	): Promise<Node> {
 		return new Promise((resolve, reject) => {
 			const onAbort = () => {
 				cleanup();
@@ -241,13 +296,19 @@ export class REAPIScheduler {
 			const timer = setTimeout(() => {
 				cleanup();
 				this.waiters.delete(waiter);
-				resolve();
+				reject(
+					hotbedError(
+						ErrorCode.NodesBusy,
+						"all compatible REAPI execution slots are busy; retry shortly",
+						{ retryable: true },
+					),
+				);
 			}, timeoutMs);
 			const cleanup = () => {
 				clearTimeout(timer);
 				signal?.removeEventListener("abort", onAbort);
 			};
-			const waiter: SlotWaiter = { resolve, reject, timer, cleanup };
+			const waiter: SlotWaiter = { ctrl, req, exclude, resolve, reject, timer, cleanup };
 			signal?.addEventListener("abort", onAbort, { once: true });
 			this.waiters.add(waiter);
 		});
@@ -255,35 +316,46 @@ export class REAPIScheduler {
 
 	private requesterPeerSite(ctrl: ControllerContext, requesterNodeId: string): string {
 		if (!requesterNodeId) return "";
-		for (const row of ctrl.store.fleet.list()) {
-			if (row.node.id === requesterNodeId) {
-				return (row.hb?.cladefsPeerSite || row.node.objectStore?.peerSite || "").trim();
-			}
+		try {
+			const row = ctrl.store.fleet.get(requesterNodeId);
+			return (row.hb?.cladefsPeerSite || row.node.objectStore?.peerSite || "").trim();
+		} catch {
+			return "";
 		}
-		return "";
 	}
 
-	private pickCandidate(
+	private pickCandidateFromFleet(
 		ctrl: ControllerContext,
+		fleet: readonly NodeRow[],
+		peerSites: ReadonlyMap<string, string>,
 		req: RunREAPIActionRequest,
 		exclude: Set<string>,
-	): { best: CandidateWorker | null; anyCompatible: boolean } {
+	): { best: CandidateWorker | null; anyCompatible: boolean; anyFreeSlot: boolean } {
 		const wantOS = normalizeOS(req.osFamily);
 		const wantISA = normalizeISA(req.isa);
-		const reqSite = this.requesterPeerSite(ctrl, req.requesterNodeId);
+		const reqSite = req.requesterNodeId ? (peerSites.get(req.requesterNodeId) ?? "") : "";
 		let best: CandidateWorker | null = null;
 		let anyCompatible = false;
+		let anyFreeSlot = false;
 
-		for (const row of ctrl.store.fleet.list()) {
+		for (const row of fleet) {
 			const node = ctrl.withOnline(row.node);
 			if (!node.online || node.draining) continue;
-			if (exclude.has(node.id)) continue;
 			if (!ctrl.tunnel.isConnected(node.id)) continue;
 			if (node.cladefsStore?.mismatch) continue;
 			if (node.admission?.holding) continue;
 
 			const st = node.reapi;
 			if (!st || !st.enabled || !st.executeEnabled) continue;
+
+			const maxSlots = Math.max(1, st.maxSlots || node.resources?.cpus || 1);
+			const active = Math.max(st.activeSlots, this.inFlight.get(node.id) ?? 0);
+			const freeSlots = Math.max(0, maxSlots - active);
+			if (freeSlots > 0) {
+				anyFreeSlot = true;
+			}
+
+			if (exclude.has(node.id)) continue;
 			if (Boolean(st.packedCas) !== Boolean(req.packedCas)) continue;
 			if (req.packedCas && req.requesterNodeId && node.id !== req.requesterNodeId) {
 				// Packed CAS writes buffer locally until flush_ms (2s) and remote R2
@@ -292,7 +364,7 @@ export class REAPIScheduler {
 				// mesh (see cladefs topology-aware peering / cross-DC R2 visibility).
 				const reqPeer = req.requesterPeerAddr.trim();
 				const candPeer = node.objectStore?.peerAddress?.trim() ?? "";
-				const candSite = (row.hb?.cladefsPeerSite || node.objectStore?.peerSite || "").trim();
+				const candSite = peerSites.get(node.id) ?? "";
 				const candPeers = node.objectStore?.peers ?? [];
 				if (!reqPeer || !candPeer || candSite !== reqSite || !candPeers.includes(reqPeer)) {
 					continue;
@@ -304,14 +376,11 @@ export class REAPIScheduler {
 			if (nodeOS !== wantOS) continue;
 			if (wantISA && nodeISA && nodeISA !== wantISA) continue;
 
-			const maxSlots = Math.max(1, st.maxSlots || node.resources?.cpus || 1);
 			if (!st.accepting && st.holdReason && !st.holdReason.includes("slots busy")) {
 				continue;
 			}
 			anyCompatible = true;
 
-			const active = Math.max(st.activeSlots, this.inFlight.get(node.id) ?? 0);
-			const freeSlots = Math.max(0, maxSlots - active);
 			if (freeSlots <= 0) continue;
 
 			const cpuBusy = Math.min(1, Math.max(0, node.usage?.cpuBusy ?? 0));
@@ -332,7 +401,7 @@ export class REAPIScheduler {
 			}
 		}
 
-		return { best, anyCompatible };
+		return { best, anyCompatible, anyFreeSlot };
 	}
 
 	/** Aggregates cluster-wide REAPI v2 fleet status, worker slots, and cache metrics. */

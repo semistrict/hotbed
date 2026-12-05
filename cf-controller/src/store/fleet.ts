@@ -59,12 +59,64 @@ function toClusterEvent(r: Row): ClusterEvent {
 	});
 }
 
+function applyHeartbeatFields(node: Node, hb: HeartbeatRequest): void {
+	node.resources = hb.resources;
+	node.usage = hb.usage;
+	node.diskBytes = hb.diskBytes;
+	node.disk = hb.disk;
+	node.reservedMemoryBytes = hb.reservedMemoryBytes;
+	node.storage = hb.storage;
+	node.profiler = hb.profiler;
+	node.daemonLogs = hb.daemonLogs;
+	node.admission = hb.admission;
+	node.objectStore = hb.objectStore;
+	node.cladefsStore = hb.cladefsStore;
+	node.reapi = hb.reapi;
+}
+
+function shallowCloneNodeRow(row: NodeRow): NodeRow {
+	return { node: { ...row.node }, hb: row.hb };
+}
+
 /** The worker nodes: their rows and heartbeats, the samples those leave, cluster events and placement decisions. */
 export class FleetStore {
+	/**
+	 * In-memory cache of active (non-retired) nodes and their parsed HeartbeatRequest.
+	 * FleetStore is the sole writer of node heartbeat/status columns in ControllerDO,
+	 * so caching avoids repeated SQLite reads and protobuf JSON deserialization on
+	 * hot paths (REAPI scheduling, heartbeats, proxy resolution, alarm checks).
+	 */
+	private activeListCache: NodeRow[] | null = null;
+	private activeByIdCache: Map<string, NodeRow> | null = null;
+
 	constructor(
 		private readonly sql: SqlKernel,
 		private readonly sessions: SessionStore,
 	) {}
+
+	private invalidateCache(): void {
+		this.activeListCache = null;
+		this.activeByIdCache = null;
+	}
+
+	private ensureActiveCache(): { list: NodeRow[]; byId: Map<string, NodeRow> } {
+		if (this.activeListCache !== null && this.activeByIdCache !== null) {
+			return { list: this.activeListCache, byId: this.activeByIdCache };
+		}
+		const rows = this.sql
+			.exec(
+				"SELECT id, hostname, login, joined_at, last_seen, heartbeat, draining, drain_reason FROM nodes WHERE retired_at IS NULL ORDER BY hostname, id",
+			)
+			.toArray();
+		const list = rows.map((r) => this.toNodeRow(r));
+		const byId = new Map<string, NodeRow>();
+		for (const row of list) {
+			byId.set(row.node.id, row);
+		}
+		this.activeListCache = list;
+		this.activeByIdCache = byId;
+		return { list, byId };
+	}
 
 	join(id: string, hostname: string, login: string, nowMs: number): Node {
 		this.sql.exec(
@@ -79,6 +131,7 @@ export class FleetStore {
 			login,
 			nowMs,
 		);
+		this.invalidateCache();
 		return this.get(id).node;
 	}
 
@@ -88,6 +141,7 @@ export class FleetStore {
 			// A node gone for good holds no base any more.
 			this.sql.exec("DELETE FROM shared_base_holders WHERE node_id = ?", id);
 		});
+		this.invalidateCache();
 	}
 
 	setDraining(id: string, draining: boolean, reason: string): void {
@@ -97,30 +151,28 @@ export class FleetStore {
 			draining ? reason : "",
 			id,
 		);
+		this.invalidateCache();
 	}
 
 	has(id: string): boolean {
+		if (this.activeByIdCache?.has(id)) return true;
 		return this.sql.exec("SELECT 1 FROM nodes WHERE id = ?", id).toArray().length > 0;
 	}
 
 	/** Whether id joined and was not retired since. */
 	isMember(id: string): boolean {
-		return (
-			this.sql.exec("SELECT 1 FROM nodes WHERE id = ? AND retired_at IS NULL", id).toArray()
-				.length > 0
-		);
+		return this.ensureActiveCache().byId.has(id);
 	}
 
 	list(): NodeRow[] {
-		const rows = this.sql
-			.exec(
-				"SELECT id, hostname, login, joined_at, last_seen, heartbeat, draining, drain_reason FROM nodes WHERE retired_at IS NULL ORDER BY hostname, id",
-			)
-			.toArray();
-		return rows.map((r) => this.toNodeRow(r));
+		return this.ensureActiveCache().list.map(shallowCloneNodeRow);
 	}
 
 	get(id: string): NodeRow {
+		const cached = this.ensureActiveCache().byId.get(id);
+		if (cached) {
+			return shallowCloneNodeRow(cached);
+		}
 		const rows = this.sql
 			.exec(
 				"SELECT id, hostname, login, joined_at, last_seen, heartbeat, draining, drain_reason FROM nodes WHERE id = ?",
@@ -146,28 +198,18 @@ export class FleetStore {
 		let hb: HeartbeatRequest | undefined;
 		if (typeof r.heartbeat === "string" && r.heartbeat) {
 			hb = unmarshal(HeartbeatRequestSchema, r.heartbeat);
-			node.resources = hb.resources;
-			node.usage = hb.usage;
-			node.diskBytes = hb.diskBytes;
-			node.disk = hb.disk;
-			node.reservedMemoryBytes = hb.reservedMemoryBytes;
-			node.storage = hb.storage;
-			node.profiler = hb.profiler;
-			node.daemonLogs = hb.daemonLogs;
-			node.admission = hb.admission;
-			node.objectStore = hb.objectStore;
-			node.cladefsStore = hb.cladefsStore;
-			node.reapi = hb.reapi;
+			applyHeartbeatFields(node, hb);
 		}
 		return { node, hb };
 	}
 
 	beat(nodeId: string, h: HeartbeatRequest, nowMs: number): SampleRow {
-		return this.sql.tx(() => {
+		let state!: HeartbeatRequest;
+		const sample = this.sql.tx(() => {
 			if (!this.has(nodeId)) {
 				throw hotbedError(ErrorCode.NotJoined, `node ${nodeId} has not joined this cluster`);
 			}
-			const state = clone(HeartbeatRequestSchema, h);
+			state = clone(HeartbeatRequestSchema, h);
 			state.activeSessions = [];
 			this.sql.exec(
 				"UPDATE nodes SET last_seen = ?, heartbeat = ? WHERE id = ?",
@@ -215,6 +257,13 @@ export class FleetStore {
 				peerServedBytes: Number(os?.peerServedBytes ?? 0n),
 			};
 		});
+		const cached = this.activeByIdCache?.get(nodeId);
+		if (cached) {
+			cached.node.lastSeen = BigInt(nowMs);
+			applyHeartbeatFields(cached.node, state);
+			cached.hb = state;
+		}
+		return sample;
 	}
 
 	samplesSince(sinceMs: number): SampleRow[] {

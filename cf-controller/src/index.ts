@@ -4,13 +4,28 @@ import { stripInternalAuthHeaders } from "./auth.ts";
 import { servePublicBuildAsset } from "./builds.ts";
 import { type CellMessage, collectCells, sweepBucket } from "./collector.ts";
 import { CommandDO } from "./command-do.ts";
-import { ControllerDO, type ControllerEnv } from "./controller-do.ts";
+import {
+	ControllerDO,
+	type ControllerEnv,
+	type EdgeAuthRequestInfo,
+	type EdgeErrorResponseDTO,
+} from "./controller-do.ts";
 import { connectErrorResponse, ErrorCode, fromUnknownError, hotbedError } from "./errors.ts";
 import { handleGcRoute } from "./gc.ts";
 import { sweepCIObjects } from "./ci-gc.ts";
 import { sweepReapiCache } from "./reapi-gc.ts";
 import { TenantRegistryDO } from "./tenant-registry-do.ts";
 import { WorkerDO } from "./worker-do.ts";
+import {
+	INTERNAL_TUNNEL_AUTHORIZED_HEADER,
+	INTERNAL_TUNNEL_CONNECTED_AT_HEADER,
+	INTERNAL_TUNNEL_CONTROLLER_DO_HEADER,
+	INTERNAL_TUNNEL_HOST_HEADER,
+	INTERNAL_TUNNEL_NODE_ID_HEADER,
+	INTERNAL_TUNNEL_RECONNECT_WAIT_MS_HEADER,
+	WorkerTunnelDO,
+	workerTunnelDoName,
+} from "./worker-tunnel-do.ts";
 import { handleWorkerSetupScript } from "./worker-setup-script.ts";
 import { clearWorkOSSessionCookie } from "./workos.ts";
 import {
@@ -21,7 +36,7 @@ import {
 	withSetCookie,
 } from "./workos-routes.ts";
 
-export { CommandDO, ControllerDO, TenantRegistryDO, WorkerDO };
+export { CommandDO, ControllerDO, TenantRegistryDO, WorkerDO, WorkerTunnelDO };
 
 const DO_PREFIXES = [
 	"/hotbed.v1.",
@@ -98,6 +113,40 @@ function stripRequestSignal(req: Request): Request {
 		headers: req.headers,
 		body: req.method === "GET" || req.method === "HEAD" ? undefined : req.body,
 		redirect: req.redirect,
+	});
+}
+
+function extractAuthRequestInfo(req: Request): EdgeAuthRequestInfo {
+	return {
+		url: req.url,
+		method: req.method,
+		headers: [...req.headers.entries()],
+	};
+}
+
+function responseFromErrorDTO(dto: EdgeErrorResponseDTO): Response {
+	const headers = new Headers();
+	if (dto.contentType) headers.set("Content-Type", dto.contentType);
+	return new Response(dto.body, { status: dto.status, headers });
+}
+
+function buildTunnelRequest(
+	request: Request,
+	extraHeaders: Record<string, string>,
+	stripSignal: boolean,
+): Request {
+	const headers = new Headers(request.headers);
+	for (const [k, v] of Object.entries(extraHeaders)) {
+		headers.set(k, v);
+	}
+	if (!stripSignal) {
+		return new Request(request, { headers });
+	}
+	return new Request(request.url, {
+		method: request.method,
+		headers,
+		body: request.method === "GET" || request.method === "HEAD" ? undefined : request.body,
+		redirect: request.redirect,
 	});
 }
 
@@ -192,14 +241,93 @@ export default {
 				return withSetCookie(Response.json(health), routing.setCookie);
 			}
 			const fwd = attachInternalAuth(request, routing);
+
+			// Worker tunnel (/ws/worker), workspace port proxy (/proxy/*), and byte pipes
+			// (/ws/pipe) terminate on each worker's dedicated lightweight WorkerTunnelDO so
+			// interactive terminal frames never share ControllerDO's event loop or SQLite.
+			if (url.pathname === "/ws/worker") {
+				if ((request.headers.get("Upgrade") ?? "").toLowerCase() !== "websocket") {
+					return withSetCookie(
+						new Response("Expected Upgrade: websocket", { status: 426 }),
+						routing.setCookie,
+					);
+				}
+				const auth = await stub.authorizeWorkerTunnel(extractAuthRequestInfo(fwd));
+				if (!auth.ok) {
+					return withSetCookie(responseFromErrorDTO(auth), routing.setCookie);
+				}
+				const tunnelStub = env.WORKER_TUNNEL.getByName(
+					workerTunnelDoName(auth.clusterId, auth.nodeId),
+				);
+				const tunnelReq = buildTunnelRequest(
+					request,
+					{
+						[INTERNAL_TUNNEL_AUTHORIZED_HEADER]: "1",
+						[INTERNAL_TUNNEL_NODE_ID_HEADER]: auth.nodeId,
+						[INTERNAL_TUNNEL_HOST_HEADER]: auth.hostname,
+						[INTERNAL_TUNNEL_CONTROLLER_DO_HEADER]: routing.doName,
+						[INTERNAL_TUNNEL_CONNECTED_AT_HEADER]: String(auth.connectedAt),
+					},
+					false,
+				);
+				return withSetCookie(await tunnelStub.fetch(tunnelReq), routing.setCookie);
+			}
+
+			if (url.pathname.startsWith("/proxy/")) {
+				const target = await stub.resolveProxyTarget(extractAuthRequestInfo(fwd));
+				if (!target.ok) {
+					return withSetCookie(responseFromErrorDTO(target), routing.setCookie);
+				}
+				const isProxyWs = (request.headers.get("Upgrade") ?? "").toLowerCase() === "websocket";
+				const tunnelStub = env.WORKER_TUNNEL.getByName(
+					workerTunnelDoName(target.clusterId, target.nodeId),
+				);
+				const tunnelReq = buildTunnelRequest(
+					request,
+					{
+						[INTERNAL_TUNNEL_AUTHORIZED_HEADER]: "1",
+						[INTERNAL_TUNNEL_NODE_ID_HEADER]: target.nodeId,
+						[INTERNAL_TUNNEL_HOST_HEADER]: target.host,
+						[INTERNAL_TUNNEL_RECONNECT_WAIT_MS_HEADER]: String(target.reconnectWaitMs),
+					},
+					!isProxyWs,
+				);
+				const res = isProxyWs
+					? await tunnelStub.fetch(tunnelReq)
+					: await tunnelStub.handleProxyHttpRequest(tunnelReq);
+				return withSetCookie(res, routing.setCookie);
+			}
+
+			if (url.pathname === "/ws/pipe") {
+				if ((request.headers.get("Upgrade") ?? "").toLowerCase() !== "websocket") {
+					return withSetCookie(
+						new Response("Expected Upgrade: websocket", { status: 426 }),
+						routing.setCookie,
+					);
+				}
+				const target = await stub.resolvePipeTarget(extractAuthRequestInfo(fwd));
+				if (!target.ok) {
+					return withSetCookie(responseFromErrorDTO(target), routing.setCookie);
+				}
+				const tunnelStub = env.WORKER_TUNNEL.getByName(
+					workerTunnelDoName(target.clusterId, target.nodeId),
+				);
+				const tunnelReq = buildTunnelRequest(
+					request,
+					{
+						[INTERNAL_TUNNEL_AUTHORIZED_HEADER]: "1",
+						[INTERNAL_TUNNEL_NODE_ID_HEADER]: target.nodeId,
+						[INTERNAL_TUNNEL_HOST_HEADER]: target.host,
+						[INTERNAL_TUNNEL_RECONNECT_WAIT_MS_HEADER]: String(target.reconnectWaitMs),
+					},
+					false,
+				);
+				return withSetCookie(await tunnelStub.fetch(tunnelReq), routing.setCookie);
+			}
+
 			// WebSocket upgrades (status 101 with webSocket pair) must use stub.fetch()
 			// per Cloudflare Workers runtime; all other routes use typed Workers RPC.
-			const isWsUpgrade =
-				url.pathname === "/ws/worker" ||
-				url.pathname === "/ws/questions" ||
-				url.pathname === "/ws/pipe" ||
-				(url.pathname.startsWith("/proxy/") &&
-					(request.headers.get("Upgrade") ?? "").toLowerCase() === "websocket");
+			const isWsUpgrade = url.pathname === "/ws/questions";
 			let res: Response;
 			try {
 				res = isWsUpgrade

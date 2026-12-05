@@ -22,7 +22,7 @@ import type { BoardServiceBundle } from "./services/board.ts";
 import type { CloudServiceBundle } from "./services/cloud.ts";
 import type { ScheduleRunner } from "./services/schedules.ts";
 import type { ControllerStore } from "./store/index.ts";
-import type { WorkerTunnelHub } from "./tunnel.ts";
+import type { WorkerTunnel } from "./tunnel.ts";
 
 /** What /__test/* changed, which ControllerDO keeps across restarts of its runtime. */
 export class TestOverrides {
@@ -30,6 +30,8 @@ export class TestOverrides {
 	nowOffsetMs = 0;
 	/** Caps placement's capacity waits (ControllerContext.placementWaitCapMs). */
 	placementWaitCapMs?: number;
+	/** How long a call waits for a disconnected worker (WorkerTunnel.reconnectWaitMs). */
+	reconnectWaitMs?: number;
 	allowLocalRepos?: boolean;
 	buildConfig?: TestBuildConfig;
 	/**
@@ -46,7 +48,7 @@ export class TestOverrides {
 export interface TestHarnessHost {
 	readonly overrides: TestOverrides;
 	readonly store: ControllerStore;
-	readonly tunnel: WorkerTunnelHub;
+	readonly tunnel: WorkerTunnel;
 	readonly questionBridge: QuestionBridgeHub;
 	runtime(): {
 		ctrl: ControllerContext;
@@ -163,6 +165,7 @@ async function configure(host: TestHarnessHost, b: ConfigBody) {
 		host.runtime().ctrl.placementWaitCapMs = b.wakeWaitMs;
 	}
 	if (typeof b.reconnectWaitMs === "number") {
+		o.reconnectWaitMs = b.reconnectWaitMs;
 		host.tunnel.reconnectWaitMs = b.reconnectWaitMs;
 	}
 	if (typeof b.vultrApiBase === "string") {

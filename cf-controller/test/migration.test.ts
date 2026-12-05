@@ -755,8 +755,7 @@ describe("live migration, draining, rollback, cutover proxy, and stale-event imm
 		expect(uncordoned.draining).toBe(false);
 		expect(uncordoned.drainReason).toBe("");
 
-		srcWorker.ws.close();
-		dstWorker.ws.close();
+		await Promise.all([closeSocket(srcWorker.ws), closeSocket(dstWorker.ws)]);
 	});
 
 	it("cloud destroy live-migrates workspaces before deleting the server, refuses on failure, and bypasses with --force", async () => {
@@ -1098,8 +1097,22 @@ describe("live migration, draining, rollback, cutover proxy, and stale-event imm
 		expect(migratedCountOnTarget).toBe(1); // did NOT attempt migration
 		expect(vultrDeleted).toEqual([vultrCreated[0].id, vultrCreated[1].id]);
 
-		cn1Ws.close();
-		cn2Ws.close();
-		homeWorker.ws.close();
+		await Promise.all([closeSocket(cn1Ws), closeSocket(cn2Ws), closeSocket(homeWorker.ws)]);
 	});
 });
+
+function closeSocket(ws?: WebSocket): Promise<void> {
+	if (!ws || ws.readyState === WebSocket.CLOSED) return Promise.resolve();
+	return new Promise((resolve) => {
+		const timer = setTimeout(resolve, 250);
+		ws.addEventListener(
+			"close",
+			() => {
+				clearTimeout(timer);
+				resolve();
+			},
+			{ once: true },
+		);
+		ws.close(1000, "test done");
+	});
+}

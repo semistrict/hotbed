@@ -96,6 +96,11 @@ const workerEnv = {
 		worker: "hotbed-controller",
 		exportName: "WorkerDO",
 	},
+	WORKER_TUNNEL: {
+		type: "durable-object",
+		worker: "hotbed-controller",
+		exportName: "WorkerTunnelDO",
+	},
 	OWNER_TOKEN: { type: "text", value: opts.token },
 	JOIN_TOKEN: { type: "text", value: opts.joinToken },
 	CLUSTER_OWNER: { type: "text", value: opts.owner },
@@ -127,6 +132,10 @@ const workerConfig = {
 			storage: "sqlite",
 		},
 		WorkerDO: {
+			type: "durable-object",
+			storage: "sqlite",
+		},
+		WorkerTunnelDO: {
 			type: "durable-object",
 			storage: "sqlite",
 		},

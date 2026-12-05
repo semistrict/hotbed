@@ -39,7 +39,7 @@ import {
 	sessionEndedError,
 	type WorkspaceRow,
 } from "./store/index.ts";
-import type { WorkerTunnelHub } from "./tunnel.ts";
+import type { WorkerTunnel } from "./tunnel.ts";
 import type { T3CodeThread } from "./store/sessions.ts";
 
 export const SESSION_IDLE_MS = 60 * 60_000;
@@ -119,7 +119,7 @@ export class ControllerContext {
 	readonly store: ControllerStore;
 	readonly commands: CommandStoreClient;
 	readonly workers: WorkerStoreClient;
-	readonly tunnel: WorkerTunnelHub;
+	readonly tunnel: WorkerTunnel;
 	readonly questionBridge?: QuestionBridgeHub;
 	readonly builds: BuildDistributor;
 	onRunsSettledFn?: () => Promise<void>;
@@ -193,7 +193,7 @@ export class ControllerContext {
 		store: ControllerStore;
 		commands: CommandStoreClient;
 		workers: WorkerStoreClient;
-		tunnel: WorkerTunnelHub;
+		tunnel: WorkerTunnel;
 		questionBridge?: QuestionBridgeHub;
 		builds: BuildDistributor;
 		waitUntil: (p: Promise<unknown>) => void;
