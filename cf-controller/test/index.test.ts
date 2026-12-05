@@ -43,6 +43,7 @@ import {
 	FindingVerdict,
 	FreshenPhaseSchema,
 	FreshenState,
+	GetWorkspaceRequestSchema,
 	GitAuthService,
 	HeartbeatRequestSchema,
 	InterventionKind,
@@ -1221,6 +1222,131 @@ describe("Cloudflare Workers single-DO hotbed controller", () => {
 			expect(captured[0].noCapture).toBe(true);
 			expect(captured[0].captureBase).toBe(false);
 			expect(captured[0].sharedBase).toBeUndefined();
+		} finally {
+			tunnel.close();
+		}
+	});
+
+	it("keeps host and vm session workspaces separate on the same node and validates host flags (#16187)", async () => {
+		const owner = ownerClients();
+		await owner.cluster.putRepo({
+			repo: create(RepoSchema, {
+				id: "dual-runtime-demo",
+				url: "https://github.com/org/dual-runtime-demo.git",
+				branch: "main",
+			}),
+		});
+
+		const jMac = await workerClients(JOIN_TOKEN, "node-mac-dual", "mac-dual").cluster.join({});
+		const macNode = workerClients(jMac.workerToken, "node-mac-dual", "mac-dual");
+		const createdWorkspaces: Array<MessageShape<typeof WorkspaceSchema>> = [];
+		let checkpointSeq = 0n;
+		await macNode.cluster.heartbeat(
+			create(HeartbeatRequestSchema, {
+				clusterId: jMac.clusterId,
+				resources: create(ResourcesSchema, {
+					os: "darwin",
+					arch: "arm64",
+					cpus: 14,
+					memoryBytes: BigInt(48 * 1024 ** 3),
+					runtimes: ["vm", "host"],
+				}),
+				usage: create(NodeUsageSchema, { cpuBusy: 0.02, memoryUsedBytes: BigInt(8 * 1024 ** 3) }),
+			}),
+		);
+		const pushCheckpoint = async () => {
+			checkpointSeq += 1n;
+			await macNode.cluster.pushEvents({
+				clusterId: jMac.clusterId,
+				epoch: "e-dual",
+				checkpoint: {
+					seq: checkpointSeq,
+					workspaces: createdWorkspaces,
+				},
+			});
+		};
+
+		const sess = await owner.sessions.startSession({ project: "dual-runtime-demo" });
+		const captured: Array<MessageShape<typeof CreateWorkspaceRequestSchema>> = [];
+		const tunnel = await openMockWorkerTunnel(OWNER_TOKEN, "node-mac-dual", "mac-dual", {
+			unary: {
+				"/hotbed.v1.WorkspaceService/CreateWorkspace": (reqBytes) => {
+					const req = fromBinary(CreateWorkspaceRequestSchema, reqBytes);
+					captured.push(req);
+					const rt = req.runtime || req.placement?.runtime || "vm";
+					const ws = create(WorkspaceSchema, {
+						id: req.id,
+						sessionId: req.sessionId,
+						nodeId: "node-mac-dual",
+						project: "dual-runtime-demo",
+						runtime: rt,
+						state: WorkspaceState.IDLE,
+					});
+					createdWorkspaces.push(ws);
+					return encodeProto(WorkspaceSchema, ws);
+				},
+				"/hotbed.v1.WorkspaceService/GetWorkspace": (reqBytes) => {
+					const req = fromBinary(GetWorkspaceRequestSchema, reqBytes);
+					const ws = createdWorkspaces.find((w) => w.id === req.id);
+					if (!ws) throw new Error(`workspace ${req.id} not found`);
+					return encodeProto(WorkspaceSchema, ws);
+				},
+			},
+		});
+
+		try {
+			// Incompatible flags with runtime=host are rejected immediately.
+			await expect(
+				owner.workspaces.createWorkspace({
+					sessionId: sess.id,
+					repo: "dual-runtime-demo",
+					placement: { arch: "arm64", runtime: "host", vmCpus: 4 },
+				}),
+			).rejects.toThrow(/--vm-cpus/);
+			await expect(
+				owner.workspaces.createWorkspace({
+					sessionId: sess.id,
+					repo: "dual-runtime-demo",
+					captureBase: true,
+					placement: { arch: "arm64", runtime: "host" },
+				}),
+			).rejects.toThrow(/not supported with --runtime host/);
+
+			// 1. Create a host workspace first.
+			const wsHost = await owner.workspaces.createWorkspace({
+				sessionId: sess.id,
+				repo: "dual-runtime-demo",
+				placement: { arch: "arm64", runtime: "host" },
+			});
+			expect(wsHost.runtime).toBe("host");
+
+			// 2. Subsequent runtime=host request reuses the host workspace even
+			// before a checkpoint arrives (via GetWorkspace probe).
+			const wsHostAgain = await owner.workspaces.createWorkspace({
+				sessionId: sess.id,
+				repo: "dual-runtime-demo",
+				placement: { arch: "arm64", runtime: "host" },
+			});
+			expect(wsHostAgain.id).toBe(wsHost.id);
+			await pushCheckpoint();
+
+			// 3. Default (empty runtime) request MUST NOT reuse the host workspace.
+			const wsDefault = await owner.workspaces.createWorkspace({
+				sessionId: sess.id,
+				repo: "dual-runtime-demo",
+				placement: { arch: "arm64" },
+			});
+			expect(wsDefault.id).not.toBe(wsHost.id);
+			expect(wsDefault.runtime).toBe("vm");
+			await pushCheckpoint();
+
+			// 4. Another runtime=host request still reuses wsHost (not wsDefault).
+			const wsHostThird = await owner.workspaces.createWorkspace({
+				sessionId: sess.id,
+				repo: "dual-runtime-demo",
+				placement: { arch: "arm64", runtime: "host" },
+			});
+			expect(wsHostThird.id).toBe(wsHost.id);
 		} finally {
 			tunnel.close();
 		}

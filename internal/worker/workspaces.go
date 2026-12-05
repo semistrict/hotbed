@@ -944,7 +944,8 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 	}
 	total += n
 	e.mu.Lock()
-	if w.ws().State == released || w.releasing || w.rec.Volume == "" {
+	isHost := e.isNativeHostWorkspace(h.WorkspaceId)
+	if w.ws().State == released || w.releasing || (!isHost && w.rec.Volume == "") {
 		e.mu.Unlock()
 		return nil, api.Errorf(api.CodeNotFound, "no workspace %s on this node", h.WorkspaceId)
 	}
@@ -953,8 +954,13 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 		e.mu.Unlock()
 		return nil, api.Errorf(api.CodeWorkspaceFailed, "workspace %s failed: %s", h.WorkspaceId, reason)
 	}
-	dir := filepath.Join(e.workRoot(w.rec.Volume), r.Repo)
-	volPath := e.volPath(w.rec.Volume)
+	var dir, volPath string
+	if isHost {
+		dir = filepath.Join(e.nativeHostWorkspaceDir(ws.Id), r.Repo)
+	} else {
+		dir = filepath.Join(e.workRoot(w.rec.Volume), r.Repo)
+		volPath = e.volPath(w.rec.Volume)
+	}
 	var prevTree, prevReason string
 	if n > 0 {
 		// Re-check under e.mu before setting sync-in-progress and mutating disk,
@@ -986,7 +992,9 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 	if n > 0 {
 		var c int
 		var err error
-		if e.usesRuntime(ws.Id) {
+		if isHost {
+			c, err = e.applyNativeHost(ctx, dir, f, commit, r.BaseCommit, subs)
+		} else if e.usesRuntime(ws.Id) {
 			c, err = e.applyViaRuntime(ctx, ws.Id, r.Repo, f, commit, r.BaseCommit, subs)
 		} else {
 			c, err = e.apply(ctx, volPath, dir, f, commit, r.BaseCommit, subs)
@@ -1271,7 +1279,15 @@ func (e *Engine) Files(ctx context.Context, id string) ([]*pb.FileEntry, error) 
 	if e.usesRuntime(id) {
 		return e.filesViaRuntime(ctx, id, repos)
 	}
-	workRoot, workDir, err := openWorkRoot(volPath)
+	isHost := e.isNativeHostWorkspace(id)
+	var workRoot *os.Root
+	var workDir string
+	if isHost {
+		workDir = e.nativeHostWorkspaceDir(id)
+		workRoot, err = os.OpenRoot(workDir)
+	} else {
+		workRoot, workDir, err = openWorkRoot(volPath)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("open workspace root: %w", err)
 	}
@@ -1282,7 +1298,14 @@ func (e *Engine) Files(ctx context.Context, id string) ([]*pb.FileEntry, error) 
 		if err != nil {
 			return nil, fmt.Errorf("open repo %s: %w", r.Repo, err)
 		}
-		files, err := e.repoFiles(ctx, volPath, repoRoot, dir, r.BaseCommit)
+		var files []*pb.FileEntry
+		if isHost {
+			if _, statErr := repoRoot.Stat(".git"); statErr == nil {
+				files, err = gitops.ListRepoFiles(ctx, e.nativeHostGit(dir), repoRoot, r.BaseCommit)
+			}
+		} else {
+			files, err = e.repoFiles(ctx, volPath, repoRoot, dir, r.BaseCommit)
+		}
 		repoRoot.Close()
 		if err != nil {
 			return nil, fmt.Errorf("list %s's files: %w", r.Repo, err)
@@ -1326,7 +1349,20 @@ func (e *Engine) File(ctx context.Context, id, path string) (*pb.FileContent, er
 	if err != nil {
 		return nil, err
 	}
-	repoRoot, dir, err := openRepoRoot(volPath, r.Repo)
+	isHost := e.isNativeHostWorkspace(id)
+	var repoRoot *os.Root
+	var dir string
+	if isHost {
+		wsDir := e.nativeHostWorkspaceDir(id)
+		workRoot, werr := os.OpenRoot(wsDir)
+		if werr != nil {
+			return nil, fmt.Errorf("open workspace root: %w", werr)
+		}
+		repoRoot, dir, err = openRepoFromWorkRoot(workRoot, wsDir, r.Repo)
+		workRoot.Close()
+	} else {
+		repoRoot, dir, err = openRepoRoot(volPath, r.Repo)
+	}
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, api.Errorf(api.CodeNotFound, "%s: %v", path, err)
@@ -1344,16 +1380,26 @@ func (e *Engine) File(ctx context.Context, id, path string) (*pb.FileContent, er
 		}
 		return nil, api.Errorf(api.CodeInvalidArgs, "%s: %v", path, err)
 	}
-	if err := verifyCheckoutPath(volPath, repoRoot, dir); err != nil {
-		return nil, api.Errorf(api.CodeInvalidArgs, "%s: %v", path, err)
-	}
-	g, err := e.gitIn(volPath, dir)
-	if err != nil {
-		return nil, err
-	}
-	changed, err := gitops.FileChangedLines(ctx, g, rel, r.BaseCommit, data)
-	if err != nil {
-		return nil, err
+	var changed []int32
+	if isHost {
+		if _, statErr := repoRoot.Stat(".git"); statErr == nil {
+			changed, err = gitops.FileChangedLines(ctx, e.nativeHostGit(dir), rel, r.BaseCommit, data)
+			if err != nil {
+				return nil, err
+			}
+		}
+	} else {
+		if err := verifyCheckoutPath(volPath, repoRoot, dir); err != nil {
+			return nil, api.Errorf(api.CodeInvalidArgs, "%s: %v", path, err)
+		}
+		g, err := e.gitIn(volPath, dir)
+		if err != nil {
+			return nil, err
+		}
+		changed, err = gitops.FileChangedLines(ctx, g, rel, r.BaseCommit, data)
+		if err != nil {
+			return nil, err
+		}
 	}
 	return &pb.FileContent{Path: path, Text: string(data), ChangedLines: changed}, nil
 }
@@ -1378,6 +1424,21 @@ func (e *Engine) DownloadFiles(ctx context.Context, id string, paths []string, s
 			abs[i] = s.Path
 		}
 		return e.cfg.Runtime.DownloadFiles(ctx, id, abs, send)
+	}
+	if e.isNativeHostWorkspace(id) {
+		root, err := os.OpenRoot(e.nativeHostWorkspaceDir(id))
+		if err != nil {
+			return fmt.Errorf("open host workspace %s: %w", id, err)
+		}
+		defer root.Close()
+		for i := range srcs {
+			rel, err := nativeHostRelPath(srcs[i].Path)
+			if err != nil {
+				return err
+			}
+			srcs[i].Path = rel
+		}
+		return filearchive.Stream(ctx, root, srcs, send)
 	}
 	root, err := os.OpenRoot(volPath)
 	if err != nil {
@@ -1448,12 +1509,22 @@ func (e *Engine) PutFile(ctx context.Context, req *pb.PutFileRequest) (*pb.PutFi
 	if e.usesRuntime(req.GetWorkspaceId()) {
 		return e.putFileViaRuntime(ctx, req.GetWorkspaceId(), absPath, req)
 	}
-	root, err := os.OpenRoot(volPath)
+	rootPath, rel := volPath, filearchive.RootRelative(absPath)
+	if e.isNativeHostWorkspace(req.GetWorkspaceId()) {
+		rootPath = e.nativeHostWorkspaceDir(req.GetWorkspaceId())
+		rel, err = nativeHostRelPath(absPath)
+		if err != nil {
+			return nil, err
+		}
+		if rel == "." {
+			return nil, api.Errorf(api.CodeInvalidArgs, "refusing to modify workspace root %s", WorkPath)
+		}
+	}
+	root, err := os.OpenRoot(rootPath)
 	if err != nil {
 		return nil, fmt.Errorf("open workspace %s's volume: %w", req.GetWorkspaceId(), err)
 	}
 	defer root.Close()
-	rel := filearchive.RootRelative(absPath)
 	mode := os.FileMode(req.GetMode() & 0o7777)
 	if mode == 0 {
 		mode = 0o644
@@ -1541,12 +1612,22 @@ func (e *Engine) DeleteFile(ctx context.Context, req *pb.DeleteFileRequest) (*pb
 	if e.usesRuntime(req.GetWorkspaceId()) {
 		return e.deleteFileViaRuntime(ctx, req.GetWorkspaceId(), absPath, req.GetRecursive(), req.GetForce())
 	}
-	root, err := os.OpenRoot(volPath)
+	rootPath, rel := volPath, filearchive.RootRelative(absPath)
+	if e.isNativeHostWorkspace(req.GetWorkspaceId()) {
+		rootPath = e.nativeHostWorkspaceDir(req.GetWorkspaceId())
+		rel, err = nativeHostRelPath(absPath)
+		if err != nil {
+			return nil, err
+		}
+		if rel == "." {
+			return nil, api.Errorf(api.CodeInvalidArgs, "refusing to modify workspace root %s", WorkPath)
+		}
+	}
+	root, err := os.OpenRoot(rootPath)
 	if err != nil {
 		return nil, fmt.Errorf("open workspace %s's volume: %w", req.GetWorkspaceId(), err)
 	}
 	defer root.Close()
-	rel := filearchive.RootRelative(absPath)
 	info, err := root.Lstat(rel)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {

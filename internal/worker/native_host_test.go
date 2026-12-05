@@ -1,15 +1,25 @@
 package worker
 
 import (
+	"archive/tar"
+	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"golang.org/x/crypto/ssh"
+
+	"github.com/semistrict/hotbed/internal/api"
 	"github.com/semistrict/hotbed/internal/fake"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
+	"github.com/semistrict/hotbed/internal/gitops"
 	"github.com/semistrict/hotbed/internal/runtime"
 )
 
@@ -112,5 +122,211 @@ func TestNativeHostWorkspaceRunAndRelease(t *testing.T) {
 	}
 	if _, err := os.Stat(wsDir); !os.IsNotExist(err) {
 		t.Fatalf("host workspace dir still exists after release: %v", err)
+	}
+}
+
+// Regression test for board 16187: native host workspaces support full git
+// checkout sync (initial + incremental), skip Linux repo setup steps, confine
+// file read/write/download/delete operations to /work inside the host workspace
+// directory, and reject interactive SSH shells with CodePlatformNotSupported.
+func TestNativeHostWorkspaceSyncFilesAndShell(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	store := &fake.Store{Root: filepath.Join(dir, "store")}
+	eng, err := NewEngine(ctx, EngineConfig{
+		Dir:              dir,
+		Host:             "test-mac",
+		NodeID:           "node-mac",
+		EnableNativeHost: true,
+		System:           fake.NewSystem(),
+		Store:            store,
+		Units:            &fake.Units{},
+		BaseImage:        fake.BaseImage(store),
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer eng.Close()
+
+	// Create a real source git repository with a file to sync.
+	srcRepo := filepath.Join(dir, "src-repo")
+	if err := os.MkdirAll(srcRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, "git", args...)
+		cmd.Dir = srcRepo
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init", "--quiet")
+	if err := os.WriteFile(filepath.Join(srcRepo, "hello.txt"), []byte("hello v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "hello.txt")
+	runGit("commit", "--quiet", "-m", "initial")
+
+	_, err = eng.CreateWorkspace(ctx, &pb.CreateWorkspaceRequest{
+		Id:        "ws-host-sync",
+		SessionId: "sess-sync",
+		Agent:     "agent",
+		Repo:      "app",
+		Runtime:   runtime.KindHost,
+		Project: &pb.HostedProject{
+			Name:  "app",
+			Repos: []*pb.Repo{{Id: "app", Url: "https://example.com/app.git"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateWorkspace: %v", err)
+	}
+
+	// Sync initial checkout along with a Linux setup step that MUST be skipped on host runtime.
+	snap1, err := gitops.Snapshot(ctx, srcRepo)
+	if err != nil {
+		t.Fatalf("Snapshot 1: %v", err)
+	}
+	var bundle1 bytes.Buffer
+	br1, err := gitops.BundleForSync(ctx, snap1, "", &bundle1)
+	if err != nil {
+		t.Fatalf("BundleForSync 1: %v", err)
+	}
+	stepScript := "apt-get update && exit 99"
+	syncResp1, err := eng.Sync(ctx, &pb.SyncHeader{
+		WorkspaceId: "ws-host-sync",
+		Repo:        "app",
+		Commit:      br1.Commit,
+		Tree:        snap1.Tree,
+		Steps:       []*pb.Step{{Name: "app/linux-only", Script: stepScript, Hash: api.StepHash(stepScript)}},
+	}, bytes.NewReader(bundle1.Bytes()))
+	if err != nil {
+		t.Fatalf("Sync 1: %v", err)
+	}
+	if syncResp1.GetSetupCommand() != "" {
+		t.Fatalf("host runtime started setup command %q, want empty", syncResp1.GetSetupCommand())
+	}
+
+	// Verify synced content via Files + File.
+	files, err := eng.Files(ctx, "ws-host-sync")
+	if err != nil {
+		t.Fatalf("Files: %v", err)
+	}
+	foundHello := false
+	for _, f := range files {
+		if f.GetPath() == "app/hello.txt" {
+			foundHello = true
+		}
+	}
+	if !foundHello {
+		t.Fatalf("Files = %v, want app/hello.txt", files)
+	}
+	fc, err := eng.File(ctx, "ws-host-sync", "app/hello.txt")
+	if err != nil {
+		t.Fatalf("File: %v", err)
+	}
+	if fc.GetText() != "hello v1\n" {
+		t.Fatalf("File text = %q, want %q", fc.GetText(), "hello v1\n")
+	}
+
+	// Incremental dirty sync updates the checkout.
+	if err := os.WriteFile(filepath.Join(srcRepo, "hello.txt"), []byte("hello v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	snap2, err := gitops.Snapshot(ctx, srcRepo)
+	if err != nil {
+		t.Fatalf("Snapshot 2: %v", err)
+	}
+	var bundle2 bytes.Buffer
+	br2, err := gitops.BundleForSync(ctx, snap2, br1.Commit, &bundle2)
+	if err != nil {
+		t.Fatalf("BundleForSync 2: %v", err)
+	}
+	if _, err := eng.Sync(ctx, &pb.SyncHeader{
+		WorkspaceId: "ws-host-sync",
+		Repo:        "app",
+		Commit:      br2.Commit,
+		Tree:        snap2.Tree,
+	}, bytes.NewReader(bundle2.Bytes())); err != nil {
+		t.Fatalf("Sync 2: %v", err)
+	}
+	fc2, err := eng.File(ctx, "ws-host-sync", "app/hello.txt")
+	if err != nil {
+		t.Fatalf("File after sync 2: %v", err)
+	}
+	if fc2.GetText() != "hello v2\n" {
+		t.Fatalf("File text after sync 2 = %q, want %q", fc2.GetText(), "hello v2\n")
+	}
+
+	// PutFile, DownloadFiles, DeleteFile work under /work and refuse paths outside /work.
+	if _, err := eng.PutFile(ctx, &pb.PutFileRequest{
+		WorkspaceId: "ws-host-sync",
+		Path:        "app/out.txt",
+		Data:        []byte("written\n"),
+	}); err != nil {
+		t.Fatalf("PutFile: %v", err)
+	}
+	if _, err := eng.PutFile(ctx, &pb.PutFileRequest{
+		WorkspaceId: "ws-host-sync",
+		Path:        "/etc/evil.txt",
+		Data:        []byte("nope"),
+	}); api.CodeOf(err) != api.CodeInvalidArgs {
+		t.Fatalf("PutFile(/etc/evil.txt) err = %v, want InvalidArgs", err)
+	}
+	var tarBuf bytes.Buffer
+	if err := eng.DownloadFiles(ctx, "ws-host-sync", []string{"app/out.txt"}, func(c *pb.FileArchiveChunk) error {
+		tarBuf.Write(c.GetData())
+		return nil
+	}); err != nil {
+		t.Fatalf("DownloadFiles: %v", err)
+	}
+	tr := tar.NewReader(&tarBuf)
+	hdr, err := tr.Next()
+	if err != nil {
+		t.Fatalf("tar Next: %v", err)
+	}
+	gotData, err := io.ReadAll(tr)
+	if err != nil {
+		t.Fatalf("tar ReadAll: %v", err)
+	}
+	if !strings.HasSuffix(hdr.Name, "out.txt") || string(gotData) != "written\n" {
+		t.Fatalf("downloaded tar entry (%q, %q), want out.txt / written", hdr.Name, string(gotData))
+	}
+	if err := eng.DownloadFiles(ctx, "ws-host-sync", []string{"/etc/hosts"}, func(*pb.FileArchiveChunk) error { return nil }); api.CodeOf(err) != api.CodeInvalidArgs {
+		t.Fatalf("DownloadFiles(/etc/hosts) err = %v, want InvalidArgs", err)
+	}
+	if _, err := eng.DeleteFile(ctx, &pb.DeleteFileRequest{
+		WorkspaceId: "ws-host-sync",
+		Path:        "app/out.txt",
+	}); err != nil {
+		t.Fatalf("DeleteFile: %v", err)
+	}
+	if _, err := eng.DeleteFile(ctx, &pb.DeleteFileRequest{
+		WorkspaceId: "ws-host-sync",
+		Path:        "/etc/hosts",
+	}); api.CodeOf(err) != api.CodeInvalidArgs {
+		t.Fatalf("DeleteFile(/etc/hosts) err = %v, want InvalidArgs", err)
+	}
+
+	// OpenShell rejects host-runtime workspaces cleanly.
+	eng.SetShellServer(NewShellServer(eng))
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sshPub, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.OpenShell(ctx, &pb.OpenShellRequest{
+		WorkspaceId: "ws-host-sync",
+		PublicKey:   string(ssh.MarshalAuthorizedKey(sshPub)),
+	}); api.CodeOf(err) != api.CodePlatformNotSupported {
+		t.Fatalf("OpenShell(host) err = %v, want PlatformNotSupported", err)
 	}
 }

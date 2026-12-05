@@ -487,6 +487,7 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 	 * safe to repeat.
 	 */
 	async function catchUpSetup(sess: Session, ws: Workspace): Promise<Workspace> {
+		if (ws.runtime === "host") return ws;
 		if (ws.state !== WorkspaceState.IDLE && ws.state !== WorkspaceState.ACTIVE) return ws;
 		const p = ctrl.store.projects.get(sess.project);
 		if (ws.setupRevision !== undefined && ws.setupRevision >= p.setupRevision) return ws;
@@ -710,7 +711,7 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 				);
 			}
 		}
-		ctrl.markCreatingWS(fwd.id);
+		ctrl.markCreatingWS(fwd.id, fwd.runtime);
 		return fwd;
 	}
 
@@ -973,6 +974,20 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 				ErrorCode.InvalidArgs,
 				`unknown runtime "${requestedRt}" (want vm, cladefs, or host)`,
 			).withSuggestion("use --runtime vm, --runtime cladefs, or --runtime host");
+		}
+		if (requestedRt === "host") {
+			if (reqIn.placement?.vmCpus || reqIn.placement?.vmMemoryBytes) {
+				throw hotbedError(
+					ErrorCode.InvalidArgs,
+					"--vm-cpus and --vm-mem require the vm runtime, not --runtime host",
+				).withSuggestion("drop --vm-cpus/--vm-mem for --runtime host, or run with --runtime vm");
+			}
+			if (reqIn.captureBase || reqIn.resumeCapture || reqIn.fromSnapshot) {
+				throw hotbedError(
+					ErrorCode.InvalidArgs,
+					"--capture-base, --resume-capture, and --from-snapshot are not supported with --runtime host",
+				);
+			}
 		}
 		const sess = ctrl.store.sessions.live(reqIn.sessionId, ctrl.now());
 		const req = withDiskEstimate(reqIn, ctrl.store.workspaces.diskEstimate(sess.project));
@@ -1259,7 +1274,7 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 		busyHosts?: string[];
 		err?: unknown;
 	}> {
-		const probed = new Set<string>();
+		const probed = new Map<string, Workspace | null>();
 		while (true) {
 			const step = await ctrl.withPlacementLock(() => {
 				const p = ctrl.store.projects.get(sess.project);
@@ -1272,19 +1287,29 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 						`hotbed project add ${p.name} --repo REMOTE adds the repo's remote to it; or start a session in a project that holds it (hotbed session start -p PROJECT)`,
 					);
 				}
+				const reqRuntime = req.placement?.runtime || req.runtime || "";
+				const runtimeMatches = (wsRuntime: string): boolean => {
+					if (reqRuntime === "host") return wsRuntime === "host";
+					if (!reqRuntime) return wsRuntime !== "host";
+					return wsRuntime === "" || wsRuntime === reqRuntime;
+				};
 				const held = ctrl.store.workspaces.ofSession(sess.id);
 				const nvs = ctrl.views();
 				const needRelease: WorkspaceRow[] = [];
 				const needProbe: WorkspaceRow[] = [];
 				const mine = new Map<string, string>();
 				for (const w of held) {
-					const found = findWSInViews(nvs, w.id);
+					const found = findWSInViews(nvs, w.id) ?? probed.get(w.id) ?? undefined;
 					if (found?.state === WorkspaceState.FAILED) {
 						needRelease.push(w);
 						continue;
 					}
 					if (!found && !ctrl.creatingWS.has(w.id) && !probed.has(w.id)) {
 						needProbe.push(w);
+						continue;
+					}
+					const wsRuntime = found?.runtime || ctrl.creatingWS.get(w.id)?.runtime || "";
+					if (!runtimeMatches(wsRuntime)) {
 						continue;
 					}
 					// --fresh, --from-snapshot, --resume-capture, or explicit --capture-base
@@ -1393,7 +1418,7 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 				await releaseFailedWorkspace(ctrl, w.id);
 			}
 			for (const w of step.needProbe) {
-				probed.add(w.id);
+				probed.set(w.id, null);
 				try {
 					const { host } = ensureOnlineWorker(w.node);
 					const gws = await ctrl.tunnel.callUnary(
@@ -1405,6 +1430,7 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 						WorkspaceSchema,
 						WORKER_PROBE_TIMEOUT_MS,
 					);
+					probed.set(w.id, gws);
 					if (gws.state === WorkspaceState.FAILED) {
 						await releaseFailedWorkspace(ctrl, w.id);
 					} else if (gws.state === WorkspaceState.RELEASED) {

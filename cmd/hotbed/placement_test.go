@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -476,4 +477,75 @@ func TestRunRacesWorkspaceCreationAcrossTwoHosts(t *testing.T) {
 		c.ok(ls, "workspace", "ls", "-s", S)
 		return len(ls.Workspaces) == 1 && ls.Workspaces[0].Node == "mini"
 	})
+}
+
+// Regression test for board 16187: --runtime host is accepted by CLI placement
+// flags, routes to a worker advertising host runtime, syncs dirty checkouts,
+// executes natively, keeps host workspaces distinct from default workspaces,
+// and rejects VM/capture-only flags up front.
+func TestRunRuntimeHostSyncAndFlagValidation(t *testing.T) {
+	t.Parallel()
+	c := newFleetWith(t, 2, clusterOpts{engine: []func(*worker.EngineConfig){
+		func(cfg *worker.EngineConfig) {
+			if cfg.Host == "mini" {
+				cfg.EnableNativeHost = true
+			}
+		},
+	}})
+	origin := upstream(t)
+	c.addRepo(origin)
+	const S = "host-owl"
+	c.ok(nil, "session", "start", S)
+	agent := filepath.Join(t.TempDir(), "agent")
+	gitIn(t, filepath.Dir(agent), "clone", "--quiet", origin, agent)
+	if err := os.WriteFile(filepath.Join(agent, "src", "lib.txt"), []byte("dirty-host-edit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c.chdir(agent)
+
+	// Incompatible flags with --runtime host fail cleanly up front.
+	for _, bad := range [][]string{
+		{"run", "-s", S, "--runtime", "host", "--vm-cpus", "2", "--", "true"},
+		{"run", "-s", S, "--runtime", "host", "--capture-base", "--", "true"},
+		{"run", "-s", S, "--runtime", "host", "--from-snapshot", "snap-1", "--", "true"},
+	} {
+		code, _, stderr := c.hotbed(bad...)
+		if code == 0 {
+			t.Fatalf("hotbed %v unexpectedly succeeded", bad)
+		}
+		if !strings.Contains(stderr, "host") {
+			t.Errorf("hotbed %v stderr = %q, want mention of host runtime", bad, stderr)
+		}
+	}
+
+	// Run on --runtime host: lands on mini (the node with EnableNativeHost),
+	// syncs dirty edit, and executes natively.
+	code, out, stderr := c.hotbed("run", "-s", S, "--runtime", "host", "--", "cat", "src/lib.txt")
+	if code != 0 || out != "dirty-host-edit\n" {
+		t.Fatalf("run --runtime host: exit %d, out=%q, stderr=%q", code, out, stderr)
+	}
+
+	ls := &pb.ListWorkspacesResponse{}
+	c.ok(ls, "workspace", "ls", "-s", S)
+	if len(ls.Workspaces) != 1 || ls.Workspaces[0].Runtime != "host" || ls.Workspaces[0].Node != "mini" {
+		t.Fatalf("workspaces after host run = %+v, want single host workspace on mini", ls.Workspaces)
+	}
+	hostWS := ls.Workspaces[0].Id
+
+	// Subsequent -w <hostWS> reuses the host workspace even without repeating --runtime host.
+	code, out, stderr = c.hotbed("run", "-s", S, "-w", hostWS, "--", "cat", "src/lib.txt")
+	if code != 0 || out != "dirty-host-edit\n" {
+		t.Fatalf("run -w %s: exit %d, out=%q, stderr=%q", hostWS, code, out, stderr)
+	}
+
+	// A default run (no --runtime) must NOT reuse the host workspace.
+	code, out, stderr = c.hotbed("run", "-s", S, "--", "cat", "src/lib.txt")
+	if code != 0 || out != "dirty-host-edit\n" {
+		t.Fatalf("default run after host run: exit %d, out=%q, stderr=%q", code, out, stderr)
+	}
+	ls2 := &pb.ListWorkspacesResponse{}
+	c.ok(ls2, "workspace", "ls", "-s", S)
+	if len(ls2.Workspaces) != 2 {
+		t.Fatalf("workspaces after default run = %+v, want 2 (host + default)", ls2.Workspaces)
+	}
 }

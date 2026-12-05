@@ -228,6 +228,9 @@ func (c *shellCmd) existingWorkspace(ctx context.Context, d deps, session, node 
 		if ws.State == pb.WorkspaceState_WORKSPACE_STATE_RELEASED || ws.State == pb.WorkspaceState_WORKSPACE_STATE_FAILED {
 			continue
 		}
+		if ws.Runtime == "host" {
+			continue
+		}
 		if node != "" && ws.Node != node {
 			continue
 		}

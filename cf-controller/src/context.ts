@@ -148,7 +148,10 @@ export class ControllerContext {
 		string,
 		{ threads: number; openTasks: number; readyTasks: number; blockedTasks: number }
 	>;
-	readonly creatingWS = new Map<string, { promise: Promise<void>; resolve: () => void }>();
+	readonly creatingWS = new Map<
+		string,
+		{ promise: Promise<void>; resolve: () => void; runtime: string }
+	>();
 	readonly sessionRaces = new Map<string, Promise<void>>();
 	/** Workspaces currently undergoing a migration (rejects concurrent migrations). */
 	readonly activeMigrations = new Set<string>();
@@ -332,12 +335,12 @@ export class ControllerContext {
 		}
 	}
 
-	markCreatingWS(id: string): void {
+	markCreatingWS(id: string, runtime = ""): void {
 		let resolve!: () => void;
 		const promise = new Promise<void>((r) => {
 			resolve = r;
 		});
-		this.creatingWS.set(id, { promise, resolve });
+		this.creatingWS.set(id, { promise, resolve, runtime });
 	}
 
 	unmarkCreatingWS(id: string): void {

@@ -16,6 +16,7 @@ import (
 	"github.com/semistrict/hotbed/internal/api"
 	"github.com/semistrict/hotbed/internal/cmdlog"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
+	"github.com/semistrict/hotbed/internal/gitops"
 	"github.com/semistrict/hotbed/internal/runtime"
 	"github.com/semistrict/hotbed/internal/unit"
 )
@@ -349,20 +350,7 @@ func (e *Engine) dropNativeHostWorkspace(wsID string) {
 	_ = os.RemoveAll(e.nativeHostWorkspaceDir(wsID))
 }
 
-func (e *Engine) nativeSpec(c *command) (nativeHostSpec, error) {
-	cmd := c.cmd()
-	logPath, err := e.logPath(cmd.Id)
-	if err != nil {
-		return nativeHostSpec{}, err
-	}
-	wsDir := e.nativeHostWorkspaceDir(cmd.WorkspaceId)
-	dir := wsDir
-	if cmd.Repo != "" {
-		dir = filepath.Join(wsDir, cmd.Repo)
-	}
-	tmpDir := filepath.Join(wsDir, ".tmp")
-	_ = os.MkdirAll(tmpDir, 0o755)
-
+func (e *Engine) nativeHostBaseEnv() map[string]string {
 	envMap := map[string]string{}
 	for _, kv := range os.Environ() {
 		if eq := strings.IndexByte(kv, '='); eq > 0 {
@@ -392,6 +380,58 @@ func (e *Engine) nativeSpec(c *command) (nativeHostSpec, error) {
 		}
 	}
 	envMap["PATH"] = curPath
+	return envMap
+}
+
+func mapToEnviron(envMap map[string]string) []string {
+	env := make([]string, 0, len(envMap))
+	for k, v := range envMap {
+		env = append(env, k+"="+v)
+	}
+	return env
+}
+
+func (e *Engine) nativeHostGit(dir string) gitops.Git {
+	return gitops.Git{
+		Dir: dir,
+		Env: mapToEnviron(e.nativeHostBaseEnv()),
+	}
+}
+
+func (e *Engine) applyNativeHost(ctx context.Context, dir, bundle, commit, base string, subs []gitops.SubCheckout) (int, error) {
+	return gitops.Apply(ctx, e.nativeHostGit(dir), bundle, commit, base, subs)
+}
+
+// nativeHostRelPath maps a workspace path (already cleaned and absolute,
+// e.g. "/work/repo/file") onto a path relative to the native host workspace
+// directory. Paths outside /work are rejected so file operations can never
+// escape the host workspace directory.
+func nativeHostRelPath(absPath string) (string, error) {
+	if absPath == WorkPath {
+		return ".", nil
+	}
+	prefix := WorkPath + "/"
+	if !strings.HasPrefix(absPath, prefix) {
+		return "", api.Errorf(api.CodeInvalidArgs, "path %q is outside workspace root %s (host runtime confines file access to %s)", absPath, WorkPath, WorkPath)
+	}
+	return strings.TrimPrefix(absPath, prefix), nil
+}
+
+func (e *Engine) nativeSpec(c *command) (nativeHostSpec, error) {
+	cmd := c.cmd()
+	logPath, err := e.logPath(cmd.Id)
+	if err != nil {
+		return nativeHostSpec{}, err
+	}
+	wsDir := e.nativeHostWorkspaceDir(cmd.WorkspaceId)
+	dir := wsDir
+	if cmd.Repo != "" {
+		dir = filepath.Join(wsDir, cmd.Repo)
+	}
+	tmpDir := filepath.Join(wsDir, ".tmp")
+	_ = os.MkdirAll(tmpDir, 0o755)
+
+	envMap := e.nativeHostBaseEnv()
 	envMap["TMPDIR"] = tmpDir
 	envMap["HOTBED_WORKSPACE"] = cmd.WorkspaceId
 	envMap["HOTBED_COMMAND"] = cmd.Id
@@ -400,14 +440,10 @@ func (e *Engine) nativeSpec(c *command) (nativeHostSpec, error) {
 			envMap[kv[:eq]] = kv[eq+1:]
 		}
 	}
-	env := make([]string, 0, len(envMap))
-	for k, v := range envMap {
-		env = append(env, k+"="+v)
-	}
 	return nativeHostSpec{
 		Argv:    cmd.Args,
 		Dir:     dir,
-		Env:     env,
+		Env:     mapToEnviron(envMap),
 		LogPath: logPath,
 	}, nil
 }

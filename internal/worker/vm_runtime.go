@@ -405,7 +405,7 @@ func (e *Engine) ApplyWorkerConfig(cfg statedir.WorkerConfig) {
 // usesRuntime reports whether workspace wsID is executed via cfg.Runtime
 // (e.g. a Firecracker microVM via hotbed-guestd) instead of host chroot.
 func (e *Engine) usesRuntime(wsID string) bool {
-	if e.cfg.Runtime == nil || wsID == "" {
+	if e.cfg.Runtime == nil || wsID == "" || e.isNativeHostWorkspace(wsID) {
 		return false
 	}
 	if e.cfg.RuntimeFor != nil {

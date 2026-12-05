@@ -7,6 +7,7 @@ import (
 
 	"github.com/semistrict/hotbed/internal/api"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
+	"github.com/semistrict/hotbed/internal/runtime"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -60,6 +61,8 @@ func (e *Engine) resumeWorkspace(req *pb.CreateWorkspaceRequest) (*pb.Workspace,
 	}
 	e.vouched[p.GetName()] = e.now()
 	switch {
+	case ws.Runtime == runtime.KindHost:
+		// Native host workspaces have no Linux base image and do not run project setup steps.
 	case (ws.State != idle && ws.State != activeWS) || w.rec.SetupCommand != "":
 	case ws.SetupRevision != nil && ws.GetSetupRevision() >= target:
 	case len(req.CatchUpSteps) == 0:
@@ -137,7 +140,7 @@ func checkSyncedSteps(repo string, steps []*pb.Step) error {
 // with e.mu held.
 func (e *Engine) syncedStepsLocked(w *workspace, steps []*pb.Step) (setup string, waiting []string) {
 	ws := w.ws()
-	if w.rec.SetupCommand != "" || (ws.State != idle && ws.State != activeWS) {
+	if ws.Runtime == runtime.KindHost || w.rec.SetupCommand != "" || (ws.State != idle && ws.State != activeWS) {
 		return "", nil
 	}
 	var lack []*pb.Step

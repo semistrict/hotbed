@@ -844,21 +844,22 @@ const (
 type placementFlags struct {
 	Node    string `help:"Pin to one node by host name (discouraged: prefer --arch, --runtime, --bench, --vm-cpus, or --vm-mem so the controller can balance load and avoid offline nodes)."`
 	Arch    string `enum:",amd64,arm64" default:"" help:"Run only on nodes of this architecture: amd64 or arm64."`
-	Runtime string `enum:",vm,cladefs" default:"" help:"Execution runtime: vm (Firecracker + cladefs) or cladefs (host FUSE + cladefs)."`
+	Runtime string `enum:",vm,cladefs,host" default:"" help:"Execution runtime: vm (microVM + cladefs), cladefs (host FUSE + cladefs), or host (native worker host OS, e.g. macOS)."`
 }
 
 // warnPinned reminds callers on stderr that pinning a specific node by name is
 // discouraged when they explicitly pass --node.
-// workspaceNode is the node of session's workspace id, which -w runs in:
-// one of its own, live, not a throwaway (which is gone once its command ends).
-func (c *runCmd) workspaceNode(ctx context.Context, d deps, session, id string) (string, error) {
+// workspaceNode is the node and runtime of session's workspace id, which -w
+// runs in: one of its own, live, not a throwaway (which is gone once its
+// command ends).
+func (c *runCmd) workspaceNode(ctx context.Context, d deps, session, id string) (string, string, error) {
 	cl, err := c.clients(d.http)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	list, err := cl.workspaces.ListWorkspaces(ctx, &pb.ListWorkspacesRequest{SessionId: session})
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	for _, ws := range ownWorkspaces(list.Workspaces) {
 		if ws.Id != id {
@@ -866,15 +867,15 @@ func (c *runCmd) workspaceNode(ctx context.Context, d deps, session, id string) 
 		}
 		switch {
 		case ws.Throwaway:
-			return "", api.Errorf(api.CodeInvalidArgs, "workspace %s is a throwaway (--fork): it goes once its command ends", id).
+			return "", "", api.Errorf(api.CodeInvalidArgs, "workspace %s is a throwaway (--fork): it goes once its command ends", id).
 				WithSuggestion("run in the session's workspace instead: drop --fork from the first run, then -w its workspace")
 		case ws.State == pb.WorkspaceState_WORKSPACE_STATE_RELEASED || ws.State == pb.WorkspaceState_WORKSPACE_STATE_FAILED:
-			return "", api.Errorf(api.CodeNotFound, "workspace %s is %s: %s", id, strings.ToLower(strings.TrimPrefix(ws.State.String(), "WORKSPACE_STATE_")), ws.Reason).
+			return "", "", api.Errorf(api.CodeNotFound, "workspace %s is %s: %s", id, strings.ToLower(strings.TrimPrefix(ws.State.String(), "WORKSPACE_STATE_")), ws.Reason).
 				WithSuggestion("run again without -w for a new workspace")
 		}
-		return ws.Node, nil
+		return ws.Node, ws.Runtime, nil
 	}
-	return "", api.Errorf(api.CodeNotFound, "session %s has no workspace %s", session, id).
+	return "", "", api.Errorf(api.CodeNotFound, "session %s has no workspace %s", session, id).
 		WithSuggestion("hotbed session status lists the session's workspaces")
 }
 
@@ -1077,6 +1078,15 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 			return 0, false, api.Errorf(api.CodeInvalidArgs, "--resume-capture cannot be combined with --no-capture, --bench, --fresh, or --from-snapshot")
 		}
 	}
+	if c.Runtime == "host" {
+		if req.VmCpus != 0 || req.VmMemoryBytes != 0 {
+			return 0, false, api.Errorf(api.CodeInvalidArgs, "--vm-cpus and --vm-mem require the vm runtime, not --runtime host").
+				WithSuggestion("drop --vm-cpus/--vm-mem for --runtime host, or run with --runtime vm")
+		}
+		if c.CaptureBase || c.ResumeCapture != "" || c.FromSnapshot != "" {
+			return 0, false, api.Errorf(api.CodeInvalidArgs, "--capture-base, --resume-capture, and --from-snapshot are not supported with --runtime host")
+		}
+	}
 	req.Tty = c.ttyMode()
 	session, err := c.sessionFlag.resolve(ctx, d)
 	if err != nil {
@@ -1104,9 +1114,10 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 	pl := c.placement(req)
 	pl.MemoryEstimateBytes = memEst
 	if c.Workspace != "" {
-		// A session has one workspace per node (throwaways aside): pinned to
-		// its node, the run gets that workspace, which is checked below.
-		node, err := c.workspaceNode(ctx, d, session, c.Workspace)
+		// A session has one workspace per (node, runtime) (throwaways aside):
+		// pinned to its node and runtime, the run gets that workspace, which is
+		// checked below.
+		node, wsRuntime, err := c.workspaceNode(ctx, d, session, c.Workspace)
 		if err != nil {
 			return 0, false, err
 		}
@@ -1114,7 +1125,14 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 			return 0, false, api.Errorf(api.CodeInvalidArgs, "workspace %s is on %s, not --node %s", c.Workspace, node, c.Node).
 				WithSuggestion("drop --node: -w says where it runs")
 		}
+		if c.Runtime != "" && wsRuntime != "" && c.Runtime != wsRuntime {
+			return 0, false, api.Errorf(api.CodeInvalidArgs, "workspace %s uses runtime %s, not --runtime %s", c.Workspace, wsRuntime, c.Runtime).
+				WithSuggestion("drop --runtime: -w says where it runs")
+		}
 		pl.Node = node
+		if pl.Runtime == "" && wsRuntime != "" {
+			pl.Runtime = wsRuntime
+		}
 	}
 	noCapture := c.NoCapture || c.Bench
 	req.NoCapture = noCapture
