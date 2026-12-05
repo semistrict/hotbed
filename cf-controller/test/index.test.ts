@@ -1158,6 +1158,72 @@ describe("Cloudflare Workers single-DO hotbed controller", () => {
 		await expect(owner.cluster.retireNode({ node: "clade1" })).rejects.toThrow(/is online/);
 	});
 
+	it("accepts runtime=host in CreateWorkspace and routes darwin/arm64 host jobs (#16084)", async () => {
+		const owner = ownerClients();
+		await owner.cluster.putRepo({
+			repo: create(RepoSchema, {
+				id: "macos-demo",
+				url: "https://github.com/org/macos-demo.git",
+				branch: "main",
+			}),
+		});
+
+		const jMac = await workerClients(JOIN_TOKEN, "node-mac-host", "mac-host").cluster.join({});
+		const macNode = workerClients(jMac.workerToken, "node-mac-host", "mac-host");
+		await macNode.cluster.heartbeat(
+			create(HeartbeatRequestSchema, {
+				clusterId: jMac.clusterId,
+				resources: create(ResourcesSchema, {
+					os: "darwin",
+					arch: "arm64",
+					cpus: 14,
+					memoryBytes: BigInt(48 * 1024 ** 3),
+					runtimes: ["vm", "host"],
+				}),
+				usage: create(NodeUsageSchema, { cpuBusy: 0.02, memoryUsedBytes: BigInt(8 * 1024 ** 3) }),
+			}),
+		);
+
+		const sess = await owner.sessions.startSession({ project: "macos-demo" });
+		const captured: Array<MessageShape<typeof CreateWorkspaceRequestSchema>> = [];
+		const tunnel = await openMockWorkerTunnel(OWNER_TOKEN, "node-mac-host", "mac-host", {
+			unary: {
+				"/hotbed.v1.WorkspaceService/CreateWorkspace": (reqBytes) => {
+					const req = fromBinary(CreateWorkspaceRequestSchema, reqBytes);
+					captured.push(req);
+					return encodeProto(
+						WorkspaceSchema,
+						create(WorkspaceSchema, {
+							id: req.id,
+							sessionId: req.sessionId,
+							nodeId: "node-mac-host",
+							project: "macos-demo",
+							runtime: "host",
+							state: WorkspaceState.IDLE,
+						}),
+					);
+				},
+			},
+		});
+
+		try {
+			const created = await owner.workspaces.createWorkspace({
+				sessionId: sess.id,
+				repo: "macos-demo",
+				placement: { os: "darwin", arch: "arm64", runtime: "host" },
+			});
+			expect(created.nodeId).toBe("node-mac-host");
+			expect(created.runtime).toBe("host");
+			expect(captured).toHaveLength(1);
+			expect(captured[0].runtime).toBe("host");
+			expect(captured[0].noCapture).toBe(true);
+			expect(captured[0].captureBase).toBe(false);
+			expect(captured[0].sharedBase).toBeUndefined();
+		} finally {
+			tunnel.close();
+		}
+	});
+
 	it("auto-runs Drizzle migrations on DO boot and removes retired /admin/import", async () => {
 		const res = await SELF.fetch("https://controller.test/admin/import", {
 			method: "POST",

@@ -131,7 +131,7 @@ export function shouldCaptureProjectBase(opts: {
 }): boolean {
 	const { req, hosted, latest, inFlight, captureIntervalMs, nowMs } = opts;
 	if (req.noCapture || req.placement?.bench || req.baseImage) return false;
-	if ((req.runtime || req.placement?.runtime) === "host") return false;
+	if ((req.placement?.runtime || req.runtime) === "host") return false;
 	if (req.captureBase || req.resumeCapture) return true;
 	if (req.fromSnapshot || req.throwaway) return false;
 	if (inFlight) return false;
@@ -600,7 +600,7 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 		syncHost: string,
 	): CreateWorkspaceRequest {
 		const chosenArch = node.view.hb?.resources?.arch ?? "";
-		const reqRuntime = req.placement?.runtime ?? "";
+		const reqRuntime = req.placement?.runtime || req.runtime || "";
 		const chosenRuntimes = (node.view.hb?.resources?.runtimes ?? []).filter(
 			(r) => r === "vm" || r === "cladefs",
 		);
@@ -962,12 +962,17 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 		signal?: AbortSignal,
 		queueDeadlineMs?: number,
 	): Promise<Workspace> {
-		const requestedRt = reqIn.placement?.runtime ?? reqIn.runtime ?? "";
-		if (requestedRt && requestedRt !== "vm" && requestedRt !== "cladefs") {
+		const requestedRt = reqIn.placement?.runtime || reqIn.runtime || "";
+		if (
+			requestedRt &&
+			requestedRt !== "vm" &&
+			requestedRt !== "cladefs" &&
+			requestedRt !== "host"
+		) {
 			throw hotbedError(
 				ErrorCode.InvalidArgs,
-				`unknown runtime "${requestedRt}" (want vm or cladefs)`,
-			).withSuggestion("use --runtime vm or --runtime cladefs");
+				`unknown runtime "${requestedRt}" (want vm, cladefs, or host)`,
+			).withSuggestion("use --runtime vm, --runtime cladefs, or --runtime host");
 		}
 		const sess = ctrl.store.sessions.live(reqIn.sessionId, ctrl.now());
 		const req = withDiskEstimate(reqIn, ctrl.store.workspaces.diskEstimate(sess.project));

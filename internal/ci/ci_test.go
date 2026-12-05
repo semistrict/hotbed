@@ -373,3 +373,68 @@ jobs:
 		t.Fatalf("phases.log = %q, want %q", string(got), "main\npost\n")
 	}
 }
+
+// Regression test for board 16084: actions/checkout with fetch-depth: 0 must
+// fetch full commit history, all branches under refs/remotes/origin/*, and all
+// tags so commands referencing origin/main or git history work identically to
+// GitHub Actions.
+func TestExecuteJobCheckoutFetchDepthZeroPopulatesOriginRefsAndTags(t *testing.T) {
+	repoDir, firstSHA, secondSHA := makeTestGitRepo(t)
+	// Create a second branch to verify all branches are fetched into origin/*.
+	if out, err := runGit(context.Background(), repoDir, "branch", "feature", firstSHA); err != nil {
+		t.Fatalf("git branch feature: %v\n%s", err, out)
+	}
+
+	cleanWorkDir := filepath.Join(t.TempDir(), "cladefs")
+	wfYAML := `
+name: HistoryCheck
+on: workflow_dispatch
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      origin_main: ${{ steps.s.outputs.origin_main }}
+      origin_feature: ${{ steps.s.outputs.origin_feature }}
+      tag_sha: ${{ steps.s.outputs.tag_sha }}
+      commit_count: ${{ steps.s.outputs.commit_count }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: s
+        run: |
+          echo "origin_main=$(git rev-parse origin/main)" >> "$GITHUB_OUTPUT"
+          echo "origin_feature=$(git rev-parse origin/feature)" >> "$GITHUB_OUTPUT"
+          echo "tag_sha=$(git rev-parse v1.0.0)" >> "$GITHUB_OUTPUT"
+          echo "commit_count=$(git rev-list --count HEAD)" >> "$GITHUB_OUTPUT"
+`
+	var stdout, stderr bytes.Buffer
+	res := ExecuteJob(context.Background(), JobSpec{
+		RunID:        "ci-depth0-1",
+		JobID:        "ci-depth0-1/check",
+		JobKey:       "check",
+		Attempt:      1,
+		Repo:         "cladefs",
+		RepoURL:      "file://" + repoDir,
+		Ref:          "refs/heads/main",
+		Event:        "workflow_dispatch",
+		WorkflowYAML: wfYAML,
+		WorkDir:      cleanWorkDir,
+	}, &stdout, &stderr)
+
+	if res.Conclusion != "success" {
+		t.Fatalf("conclusion = %q (err=%q)\nstdout:\n%s\nstderr:\n%s", res.Conclusion, res.ErrorMsg, stdout.String(), stderr.String())
+	}
+	if res.Outputs["origin_main"] != secondSHA {
+		t.Fatalf("origin/main = %q, want %q", res.Outputs["origin_main"], secondSHA)
+	}
+	if res.Outputs["origin_feature"] != firstSHA {
+		t.Fatalf("origin/feature = %q, want %q", res.Outputs["origin_feature"], firstSHA)
+	}
+	if res.Outputs["tag_sha"] != firstSHA {
+		t.Fatalf("v1.0.0 = %q, want %q", res.Outputs["tag_sha"], firstSHA)
+	}
+	if res.Outputs["commit_count"] != "2" {
+		t.Fatalf("commit_count = %q, want 2", res.Outputs["commit_count"])
+	}
+}
