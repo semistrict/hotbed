@@ -66,6 +66,10 @@ import type { WorkspaceHelpers } from "./workspaces.ts";
 const RESULT_MARKER = "::hotbed-ci-result::";
 const DEFAULT_TTL_MS = DEFAULT_CI_TTL_DAYS * 86_400_000;
 const WORKFLOW_SLUG_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
+const MAX_CONCURRENT_JOBS_PER_RUN = 4;
+const MAX_TOTAL_CONCURRENT_CI_JOBS = 8;
+const MAX_LAUNCHES_PER_TICK = 2;
+const LAUNCH_TIMEOUT_MS = 25_000;
 
 export interface CIRunner {
 	tickCI(): Promise<void>;
@@ -432,27 +436,21 @@ export function createCIService(
 		if (launching.has(job.id)) return;
 		launching.add(job.id);
 		const startedAt = ctrl.now();
+		let jobSessionId = "";
+		let createdWsId = "";
 		try {
-			ctrl.store.ci.updateJob(job.id, {
-				status: "running",
-				startedAt,
-				endedAt: 0,
-				durationMs: 0,
-				errorMsg: "",
-			});
-
 			const needs = parseJsonObject<string[]>(job.needsJson, []);
 			const matrix = parseJsonObject<Record<string, string>>(job.matrixJson, {});
 			const runEnv = parseJsonObject<Record<string, string>>(run.extraEnvJson, {});
 			const overrides = parseJsonObject<CIJobOverrides>(job.overridesJson, {});
 			const needsPayload = await buildNeedsPayload(run.id, needs);
 
-			const jobSessionId = createJobSession(run, job);
+			jobSessionId = createJobSession(run, job);
 			const w = await ws.createWhenFree(
 				create(CreateWorkspaceRequestSchema, {
 					sessionId: jobSessionId,
 					repo: run.repo,
-					waitForCapacity: true,
+					waitForCapacity: false,
 					placement: create(PlacementSchema, {
 						arch: overrides.arch || inferArchFromRunsOn(job.runsOn),
 						runtime: overrides.vmCpus || overrides.vmMemoryBytes ? "vm" : "",
@@ -460,7 +458,9 @@ export function createCIService(
 						vmMemoryBytes: BigInt(overrides.vmMemoryBytes ?? 0),
 					}),
 				}),
+				AbortSignal.timeout(LAUNCH_TIMEOUT_MS),
 			);
+			createdWsId = w.id;
 
 			const specPayload = {
 				run_id: run.id,
@@ -500,26 +500,61 @@ export function createCIService(
 			});
 			const cmd = await ws.runCommandInternal(cmdReq);
 			ctrl.store.ci.updateJob(job.id, {
+				status: "running",
+				startedAt,
+				endedAt: 0,
+				durationMs: 0,
+				errorMsg: "",
 				workspaceId: w.id,
 				commandId: cmd.id,
 				nodeId: w.nodeId,
 			});
 		} catch (err) {
 			const msg = fromUnknownError(err).message;
-			const endedAt = ctrl.now();
-			ctrl.store.ci.updateJob(job.id, {
-				status: "completed",
-				conclusion: "failure",
-				endedAt,
-				durationMs: Math.max(0, endedAt - startedAt),
-				errorMsg: msg,
-			});
-			ctrl.store.daemonLogs.log(
-				DaemonLogLevel.WARN,
-				"ci job launch failed",
-				{ runId: run.id, jobId: job.id, err: msg },
-				endedAt,
-			);
+			const code = codeOf(err);
+			const retryable =
+				code === ErrorCode.NodesBusy ||
+				code === ErrorCode.WorkerUnreachable ||
+				(err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError"));
+			if (createdWsId) {
+				try {
+					await ctrl.releaseWorkspace(createdWsId);
+				} catch {
+					// best effort cleanup
+				}
+			}
+			if (jobSessionId && jobSessionId !== run.sessionId) {
+				try {
+					await ctrl.endSession(
+						jobSessionId,
+						retryable ? "CI job waiting for capacity" : "CI job launch failed",
+					);
+				} catch {
+					// best effort cleanup
+				}
+			}
+			if (retryable) {
+				// Leave queued so the next controller alarm retries when capacity opens.
+				ctrl.store.ci.updateJob(job.id, {
+					status: "queued",
+					errorMsg: `waiting for capacity: ${msg}`,
+				});
+			} else {
+				const endedAt = ctrl.now();
+				ctrl.store.ci.updateJob(job.id, {
+					status: "completed",
+					conclusion: "failure",
+					endedAt,
+					durationMs: Math.max(0, endedAt - startedAt),
+					errorMsg: msg,
+				});
+				ctrl.store.daemonLogs.log(
+					DaemonLogLevel.WARN,
+					"ci job launch failed",
+					{ runId: run.id, jobId: job.id, err: msg },
+					endedAt,
+				);
+			}
 		} finally {
 			launching.delete(job.id);
 		}
@@ -611,9 +646,13 @@ export function createCIService(
 	}
 
 	async function advanceRun(run: CIRunRow): Promise<void> {
-		// 1. Settle any running CI jobs whose Hotbed Command has finished.
+		// 1. Self-heal any interrupted pre-command launches and settle running jobs whose Command finished.
 		const jobs = ctrl.store.ci.listJobs(run.id);
 		for (const job of jobs) {
+			if (job.status === "running" && !job.commandId && !launching.has(job.id)) {
+				ctrl.store.ci.updateJob(job.id, { status: "queued" });
+				continue;
+			}
 			if (job.status !== "running" || !job.commandId) continue;
 			const finished = ctrl.store.commands.finished(job.commandId);
 			if (!finished) continue;
@@ -672,11 +711,15 @@ export function createCIService(
 			}
 		}
 
-		// 2. Dispatch any queued DAG nodes whose `needs:` are now complete.
+		// 2. Dispatch queued DAG nodes whose `needs:` are now complete, paced asynchronously so DO alarms never block.
 		const updatedJobs = ctrl.store.ci.listJobs(run.id);
+		const globalRunning = ctrl.store.ci.runningJobs().length + launching.size;
+		let runningCount = updatedJobs.filter(
+			(j) => j.status === "running" || launching.has(j.id),
+		).length;
 		const toLaunch: CIJobRow[] = [];
 		for (const job of updatedJobs) {
-			if (job.status !== "queued") continue;
+			if (job.status !== "queued" || launching.has(job.id)) continue;
 			const deps = jobDepsReady(job, updatedJobs);
 			if (!deps.ready) continue;
 			if (deps.upstreamCancelled || deps.upstreamFailed) {
@@ -690,10 +733,24 @@ export function createCIService(
 				});
 				continue;
 			}
+			if (
+				globalRunning + toLaunch.length >= MAX_TOTAL_CONCURRENT_CI_JOBS ||
+				runningCount >= MAX_CONCURRENT_JOBS_PER_RUN ||
+				toLaunch.length >= MAX_LAUNCHES_PER_TICK
+			) {
+				continue;
+			}
 			toLaunch.push(job);
+			runningCount++;
 		}
 		if (toLaunch.length > 0) {
-			await Promise.all(toLaunch.map((j) => launchJob(run, j)));
+			ctrl.waitUntil(
+				(async () => {
+					for (const j of toLaunch) {
+						await launchJob(run, j);
+					}
+				})(),
+			);
 		}
 
 		// 3. Check if every node in the run has completed.
