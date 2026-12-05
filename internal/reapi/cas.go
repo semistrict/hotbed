@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,6 +23,7 @@ import (
 	re "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	"golang.org/x/sync/singleflight"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
@@ -29,6 +31,12 @@ import (
 
 // EmptyDigest is the canonical SHA-256 digest of a zero-byte blob.
 var EmptyDigest = &re.Digest{Hash: emptySHA256Hex, SizeBytes: 0}
+
+// ErrInvalidDigest marks malformed digests or content/digest mismatches so
+// gRPC handlers return InvalidArgument only for client-side digest errors and
+// preserve retryable codes (DeadlineExceeded, Unavailable, Internal) for
+// backend failures.
+var ErrInvalidDigest = errors.New("invalid digest")
 
 // CASConfig configures a two-tier (local NVMe L1 + optional cladefsd Packed CAS
 // and/or direct R2 L2) CAS and Action Cache store.
@@ -188,11 +196,19 @@ func (c *CAS) livePackedCAS() PackedCAS {
 	_, err := p.FindMissingBlobs(probeCtx, nil)
 	if err == nil {
 		c.packedMu.Lock()
+		changed := c.packedReady != p
 		c.packedReady = p
 		c.packedUnavail = nil
 		c.packedUnavailAt = time.Time{}
 		c.packedWarned = false
 		c.packedMu.Unlock()
+		if changed {
+			// A new cladefsd incarnation (or newly activated [cas]) may not hold
+			// blobs written before the restart/switch; re-verify via FindMissing.
+			c.remoteMu.Lock()
+			clear(c.remoteKnown)
+			c.remoteMu.Unlock()
+		}
 		return p
 	}
 	if errors.Is(err, ErrPackedCASUnavailable) {
@@ -270,24 +286,49 @@ func (c *CAS) MetricsSnapshot() *pb.REAPIMetrics {
 // ValidateDigest verifies that d is a well-formed SHA-256 REAPI digest.
 func ValidateDigest(d *re.Digest) error {
 	if d == nil {
-		return errors.New("nil digest")
+		return fmt.Errorf("%w: nil digest", ErrInvalidDigest)
 	}
 	if d.SizeBytes < 0 {
-		return fmt.Errorf("negative digest size %d", d.SizeBytes)
+		return fmt.Errorf("%w: negative digest size %d", ErrInvalidDigest, d.SizeBytes)
 	}
 	if len(d.Hash) != 64 {
-		return fmt.Errorf("invalid sha256 digest length %d", len(d.Hash))
+		return fmt.Errorf("%w: invalid sha256 digest length %d", ErrInvalidDigest, len(d.Hash))
 	}
 	for i := 0; i < 64; i++ {
 		ch := d.Hash[i]
 		if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')) {
-			return fmt.Errorf("invalid sha256 hex char %q in digest", ch)
+			return fmt.Errorf("%w: invalid sha256 hex char %q in digest", ErrInvalidDigest, ch)
 		}
 	}
 	if d.SizeBytes == 0 && d.Hash != emptySHA256Hex {
-		return fmt.Errorf("zero-size digest has wrong sha256 %s", d.Hash)
+		return fmt.Errorf("%w: zero-size digest has wrong sha256 %s", ErrInvalidDigest, d.Hash)
 	}
 	return nil
+}
+
+// casErrorCode classifies a CAS/storage error into the right gRPC status code.
+// Only client-side validation/digest errors map to InvalidArgument; timeouts,
+// cancellations, and backend errors stay retryable for REAPI clients like siso.
+func casErrorCode(err error) codes.Code {
+	if err == nil {
+		return codes.OK
+	}
+	if errors.Is(err, ErrInvalidDigest) {
+		return codes.InvalidArgument
+	}
+	if errors.Is(err, context.Canceled) {
+		return codes.Canceled
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return codes.DeadlineExceeded
+	}
+	if st, ok := status.FromError(err); ok {
+		switch st.Code() {
+		case codes.InvalidArgument, codes.Canceled, codes.DeadlineExceeded, codes.Unavailable, codes.ResourceExhausted, codes.FailedPrecondition:
+			return st.Code()
+		}
+	}
+	return codes.Internal
 }
 
 // IsEmptyDigest reports whether d is the canonical empty SHA-256 digest.
@@ -413,6 +454,40 @@ func (c *CAS) markRemoteKnown(d *re.Digest) {
 	c.remoteMu.Unlock()
 }
 
+// ForgetRemote evicts d from the positive remote-presence cache so the next
+// FindMissing/BatchPut re-checks and re-uploads it (e.g. after a remote worker
+// reports PreconditionFailure(MISSING) following a peer crash).
+func (c *CAS) ForgetRemote(d *re.Digest) {
+	if d == nil {
+		return
+	}
+	c.remoteMu.Lock()
+	delete(c.remoteKnown, digestKey(d))
+	c.remoteMu.Unlock()
+}
+
+// ForgetRemoteSubject parses a REAPI PreconditionFailure MISSING subject
+// ("blobs/<hash>/<size>") and evicts it from remoteKnown.
+func (c *CAS) ForgetRemoteSubject(subj string) {
+	rest, ok := strings.CutPrefix(subj, "blobs/")
+	if !ok {
+		return
+	}
+	hash, sizeStr, ok := strings.Cut(rest, "/")
+	if !ok {
+		return
+	}
+	size, err := strconv.ParseInt(sizeStr, 10, 64)
+	if err != nil || size < 0 {
+		return
+	}
+	d := &re.Digest{Hash: hash, SizeBytes: size}
+	if ValidateDigest(d) != nil {
+		return
+	}
+	c.ForgetRemote(d)
+}
+
 // ExistsLocal checks if d is present in the local NVMe L1 cache.
 func (c *CAS) ExistsLocal(d *re.Digest) bool {
 	if IsEmptyDigest(d) {
@@ -447,12 +522,19 @@ func (c *CAS) FindMissing(ctx context.Context, digests []*re.Digest) ([]*re.Dige
 			continue
 		}
 		seen[key] = struct{}{}
-		if c.ExistsLocal(d) {
-			c.casHitsLocal.Add(1)
+		if packed != nil && d.SizeBytes <= MaxPackedCASBlobBytes {
+			// Never assume a local L1 file (which may predate [cas] enablement
+			// or survive a peer crash) is present in cladefsd Packed CAS; only
+			// skip the daemon query when confirmed in remoteKnown for this epoch.
+			if c.isRemoteKnown(d) {
+				c.casHitsLocal.Add(1)
+				continue
+			}
+			checkPacked = append(checkPacked, d)
 			continue
 		}
-		if packed != nil && d.SizeBytes <= MaxPackedCASBlobBytes {
-			checkPacked = append(checkPacked, d)
+		if c.ExistsLocal(d) {
+			c.casHitsLocal.Add(1)
 			continue
 		}
 		if c.remote != nil && c.isRemoteKnown(d) {
@@ -468,6 +550,10 @@ func (c *CAS) FindMissing(ctx context.Context, digests []*re.Digest) ([]*re.Dige
 			if errors.Is(err, ErrPackedCASUnavailable) {
 				c.markPackedUnavailable(packed, err)
 				for _, d := range checkPacked {
+					if c.ExistsLocal(d) {
+						c.casHitsLocal.Add(1)
+						continue
+					}
 					if c.remote != nil && c.isRemoteKnown(d) {
 						c.casHitsR2.Add(1)
 						continue
@@ -478,6 +564,15 @@ func (c *CAS) FindMissing(ctx context.Context, digests []*re.Digest) ([]*re.Dige
 				return nil, err
 			}
 		} else {
+			missingSet := make(map[string]struct{}, len(pMissing))
+			for _, m := range pMissing {
+				missingSet[digestKey(m)] = struct{}{}
+			}
+			for _, d := range checkPacked {
+				if _, isMiss := missingSet[digestKey(d)]; !isMiss {
+					c.markRemoteKnown(d)
+				}
+			}
 			hits := len(checkPacked) - len(pMissing)
 			if hits > 0 {
 				c.casHitsR2.Add(uint64(hits))
@@ -783,7 +878,7 @@ func (c *CAS) PutBytes(ctx context.Context, d *re.Digest, data []byte) (*re.Dige
 			return nil, err
 		}
 		if d.Hash != actual.Hash || d.SizeBytes != actual.SizeBytes {
-			return nil, fmt.Errorf("digest mismatch: expected %s/%d, got %s/%d", d.Hash, d.SizeBytes, actual.Hash, actual.SizeBytes)
+			return nil, fmt.Errorf("%w: digest mismatch: expected %s/%d, got %s/%d", ErrInvalidDigest, d.Hash, d.SizeBytes, actual.Hash, actual.SizeBytes)
 		}
 	}
 	if IsEmptyDigest(actual) {
@@ -901,13 +996,7 @@ func (c *CAS) BatchPutBytes(ctx context.Context, items []PackedBlobItem) []Packe
 	for _, idx := range fallbackIdx {
 		it := items[idx]
 		if _, err := c.PutBytes(ctx, it.Digest, it.Data); err != nil {
-			code := codes.InvalidArgument
-			if errors.Is(err, context.Canceled) {
-				code = codes.Canceled
-			} else if errors.Is(err, context.DeadlineExceeded) {
-				code = codes.DeadlineExceeded
-			}
-			statuses[idx] = PackedBlobStatus{Digest: it.Digest, Code: code, Message: err.Error()}
+			statuses[idx] = PackedBlobStatus{Digest: it.Digest, Code: casErrorCode(err), Message: err.Error()}
 		} else {
 			statuses[idx] = PackedBlobStatus{Digest: it.Digest, Code: codes.OK}
 		}
@@ -988,7 +1077,7 @@ func (c *CAS) PutReader(ctx context.Context, d *re.Digest, r io.Reader) error {
 			return err
 		}
 		if n != 0 {
-			return fmt.Errorf("digest mismatch: expected empty blob, got non-empty stream")
+			return fmt.Errorf("%w: digest mismatch: expected empty blob, got non-empty stream", ErrInvalidDigest)
 		}
 		return nil
 	}
@@ -1002,7 +1091,7 @@ func (c *CAS) PutReader(ctx context.Context, d *re.Digest, r io.Reader) error {
 		}
 		got := hex.EncodeToString(h.Sum(nil))
 		if n != d.SizeBytes || got != d.Hash {
-			return fmt.Errorf("digest mismatch: expected %s/%d, got %s/%d", d.Hash, d.SizeBytes, got, n)
+			return fmt.Errorf("%w: digest mismatch: expected %s/%d, got %s/%d", ErrInvalidDigest, d.Hash, d.SizeBytes, got, n)
 		}
 		c.noteStored(d)
 		return nil
@@ -1135,7 +1224,7 @@ func (c *CAS) stageVerifiedTemp(d *re.Digest, r io.Reader) (string, error) {
 	}
 	if got.SizeBytes != d.SizeBytes || got.Hash != d.Hash {
 		_ = os.Remove(tmpName)
-		return "", fmt.Errorf("digest mismatch: expected %s/%d, got %s/%d", d.Hash, d.SizeBytes, got.Hash, got.SizeBytes)
+		return "", fmt.Errorf("%w: digest mismatch: expected %s/%d, got %s/%d", ErrInvalidDigest, d.Hash, d.SizeBytes, got.Hash, got.SizeBytes)
 	}
 	return tmpName, nil
 }

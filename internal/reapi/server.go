@@ -304,7 +304,7 @@ func (s *Server) UpdateActionResult(ctx context.Context, req *re.UpdateActionRes
 func (s *Server) FindMissingBlobs(ctx context.Context, req *re.FindMissingBlobsRequest) (*re.FindMissingBlobsResponse, error) {
 	missing, err := s.cas.FindMissing(ctx, req.GetBlobDigests())
 	if err != nil {
-		return nil, status.Errorf(codes.InvalidArgument, "find missing blobs: %v", err)
+		return nil, status.Errorf(casErrorCode(err), "find missing blobs: %v", err)
 	}
 	return &re.FindMissingBlobsResponse{MissingBlobDigests: missing}, nil
 }
@@ -800,7 +800,7 @@ func (s *Server) Write(stream bytestream.ByteStream_WriteServer) error {
 	}
 	_ = pw.Close()
 	if perr := <-errCh; perr != nil {
-		return status.Errorf(codes.InvalidArgument, "commit blob %s/%d: %v", res.digest.Hash, res.digest.SizeBytes, perr)
+		return status.Errorf(casErrorCode(perr), "commit blob %s/%d: %v", res.digest.Hash, res.digest.SizeBytes, perr)
 	}
 	committed := res.digest.SizeBytes
 	if res.compressor != re.Compressor_IDENTITY {
@@ -962,6 +962,9 @@ func (s *Server) Execute(req *re.ExecuteRequest, stream re.Execution_ExecuteServ
 			Message: resp.GetGrpcMessage(),
 		}
 		if len(resp.GetMissingBlobs()) > 0 {
+			for _, subj := range resp.GetMissingBlobs() {
+				s.cas.ForgetRemoteSubject(subj)
+			}
 			if pfAny, perr := anypb.New(buildMissingPreconditionFailure(resp.GetMissingBlobs())); perr == nil {
 				rpcErr.Details = []*anypb.Any{pfAny}
 			}

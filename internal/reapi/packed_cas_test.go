@@ -756,3 +756,161 @@ func TestPackedCASFallbackAndReconnectRecovery(t *testing.T) {
 		t.Fatalf("cross-instance AC lookup should miss, got err=%v", err)
 	}
 }
+
+type deadlinePackedCAS struct {
+	PackedCAS
+	failFindMissing atomic.Bool
+}
+
+func (d *deadlinePackedCAS) FindMissingBlobs(ctx context.Context, digests []*re.Digest) ([]*re.Digest, error) {
+	if len(digests) > 0 && d.failFindMissing.Load() {
+		return nil, context.DeadlineExceeded
+	}
+	return d.PackedCAS.FindMissingBlobs(ctx, digests)
+}
+
+// Regression for multi-node Packed CAS rollout & worker-kill recovery:
+// 1. A blob sitting in local NVMe L1 from before [cas] was enabled (or from a
+//    crashed peer pack) must STILL be reported missing by FindMissing so siso
+//    uploads it to cladefsd Packed CAS for remote workers.
+// 2. When a remote worker returns PreconditionFailure(MISSING), Server.Execute
+//    evicts the missing digest from remoteKnown so siso's immediate retry
+//    (FindMissingBlobs -> BatchUpdateBlobs -> Execute) recovers cleanly.
+// 3. A backend DeadlineExceeded from FindMissingBlobs maps to gRPC
+//    codes.DeadlineExceeded (retryable by siso), never codes.InvalidArgument.
+func TestPackedCASFindMissingIgnoresStaleLocalL1AndForgetsOnPeerLoss(t *testing.T) {
+	ctx := context.Background()
+	mesh := newFakePackedMesh()
+	nodeA := mesh.addNode("10.0.0.1:9185")
+	nodeB := mesh.addNode("10.0.0.2:9185")
+	wrappedA := &deadlinePackedCAS{PackedCAS: nodeA}
+
+	casA, err := NewCAS(CASConfig{
+		Dir:               t.TempDir(),
+		PackedCASProvider: func() PackedCAS { return wrappedA },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	casB, err := NewCAS(CASConfig{
+		Dir:               t.TempDir(),
+		PackedCASProvider: func() PackedCAS { return nodeB },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-populate stale L1 blob on Node A (as if left over from legacy direct-R2
+	// before [cas] was enabled — NOT present in cladefsd Packed CAS!).
+	staleBytes := []byte("legacy-l1-blob-not-in-packed-cas\n")
+	staleDig := DigestBytes(staleBytes)
+	if err := casA.CacheBlobLocal(staleDig, staleBytes); err != nil {
+		t.Fatal(err)
+	}
+	if !casA.ExistsLocal(staleDig) {
+		t.Fatal("expected staleDig in Node A local L1")
+	}
+
+	execB := newTestExecutor(t, ExecutorConfig{CAS: casB, NodeID: "node-b"})
+	srvA, err := NewServer(ServerConfig{
+		CAS:               casA,
+		Dispatcher:        execB,
+		RequesterNodeID:   "node-a",
+		RequesterPeerAddr: func() string { return "10.0.0.1:9185" },
+		ExecEnabled:       true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	execClient, casClient, _ := serveREAPIFull(t, srvA)
+
+	// 1. FindMissingBlobs must report staleDig as missing because Packed CAS
+	//    does not hold it, even though Node A's L1 disk cache does.
+	fmResp, err := casClient.FindMissingBlobs(ctx, &re.FindMissingBlobsRequest{
+		InstanceName: "browsish",
+		BlobDigests:  []*re.Digest{staleDig},
+	})
+	if err != nil {
+		t.Fatalf("FindMissingBlobs: %v", err)
+	}
+	if len(fmResp.MissingBlobDigests) != 1 || fmResp.MissingBlobDigests[0].Hash != staleDig.Hash {
+		t.Fatalf("expected stale L1 blob to be reported missing, got %+v", fmResp.MissingBlobDigests)
+	}
+
+	// 2. Backend DeadlineExceeded must NOT be rewritten to codes.InvalidArgument.
+	wrappedA.failFindMissing.Store(true)
+	_, err = casClient.FindMissingBlobs(ctx, &re.FindMissingBlobsRequest{
+		InstanceName: "browsish",
+		BlobDigests:  []*re.Digest{staleDig},
+	})
+	wrappedA.failFindMissing.Store(false)
+	if got := status.Code(err); got != codes.DeadlineExceeded {
+		t.Fatalf("FindMissingBlobs deadline error code = %v, want DeadlineExceeded (err=%v)", got, err)
+	}
+
+	// 3. Upload inputs + Action to Node A, then simulate Node A losing its
+	//    unflushed pack before Node B runs -> PreconditionFailure(MISSING) ->
+	//    Server.Execute forgets remoteKnown -> siso re-checks FindMissingBlobs,
+	//    re-uploads, and retries Execute cleanly!
+	rootRaw, _ := proto.Marshal(&re.Directory{Files: []*re.FileNode{{Name: "in.txt", Digest: staleDig}}})
+	rootDig := DigestBytes(rootRaw)
+	cmdRaw, _ := proto.Marshal(&re.Command{Arguments: []string{"/bin/sh", "-c", "cat in.txt > out.txt"}, OutputPaths: []string{"out.txt"}})
+	cmdDig := DigestBytes(cmdRaw)
+	actRaw, _ := proto.Marshal(&re.Action{CommandDigest: cmdDig, InputRootDigest: rootDig})
+	actDig := DigestBytes(actRaw)
+	if _, err := casClient.BatchUpdateBlobs(ctx, &re.BatchUpdateBlobsRequest{
+		InstanceName: "browsish",
+		Requests: []*re.BatchUpdateBlobsRequest_Request{
+			{Digest: staleDig, Data: staleBytes},
+			{Digest: rootDig, Data: rootRaw},
+			{Digest: cmdDig, Data: cmdRaw},
+			{Digest: actDig, Data: actRaw},
+		},
+	}); err != nil {
+		t.Fatalf("initial BatchUpdateBlobs: %v", err)
+	}
+
+	// Drop staleDig from all unflushed packed stores (simulating the holding
+	// peer crashing before R2 pack flush).
+	for _, n := range []*fakePackedNode{nodeA, nodeB} {
+		n.mu.Lock()
+		delete(n.localBlobs, digestKey(staleDig))
+		n.mu.Unlock()
+	}
+
+	resp1 := runExecuteToDone(t, ctx, execClient, &re.ExecuteRequest{
+		InstanceName: "browsish",
+		ActionDigest: actDig,
+	})
+	if codes.Code(resp1.GetStatus().GetCode()) != codes.FailedPrecondition {
+		t.Fatalf("first Execute status = %v, want FailedPrecondition", resp1.GetStatus())
+	}
+
+	// Server.Execute must have forgotten staleDig from remoteKnown so siso's
+	// immediate FindMissingBlobs sees it as missing again!
+	fmRetry, err := casClient.FindMissingBlobs(ctx, &re.FindMissingBlobsRequest{
+		InstanceName: "browsish",
+		BlobDigests:  []*re.Digest{staleDig},
+	})
+	if err != nil {
+		t.Fatalf("retry FindMissingBlobs: %v", err)
+	}
+	if len(fmRetry.MissingBlobDigests) != 1 || fmRetry.MissingBlobDigests[0].Hash != staleDig.Hash {
+		t.Fatalf("after PreconditionFailure(MISSING), FindMissingBlobs returned %+v, want [%s]", fmRetry.MissingBlobDigests, staleDig.Hash)
+	}
+
+	// Re-upload and re-execute -> succeeds with exit 0!
+	if _, err := casClient.BatchUpdateBlobs(ctx, &re.BatchUpdateBlobsRequest{
+		InstanceName: "browsish",
+		Requests:     []*re.BatchUpdateBlobsRequest_Request{{Digest: staleDig, Data: staleBytes}},
+	}); err != nil {
+		t.Fatalf("retry BatchUpdateBlobs: %v", err)
+	}
+	resp2 := runExecuteToDone(t, ctx, execClient, &re.ExecuteRequest{
+		InstanceName: "browsish",
+		ActionDigest: actDig,
+	})
+	if resp2.GetStatus().GetCode() != 0 || resp2.GetResult().GetExitCode() != 0 {
+		t.Fatalf("retry Execute failed: status=%v exit=%d", resp2.GetStatus(), resp2.GetResult().GetExitCode())
+	}
+}
