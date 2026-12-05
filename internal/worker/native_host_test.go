@@ -417,3 +417,50 @@ func TestNativeHostResolvesBareBinaryFromCommandPATH(t *testing.T) {
 		t.Fatalf("log = %q, want bare-tool-ok", string(logBytes))
 	}
 }
+
+func TestBuildNativeHostPathIncludesHomebrewRustupAndPrecedence(t *testing.T) {
+	got := buildNativeHostPath("/usr/bin:/bin:/usr/sbin:/sbin", "/Users/ramon/.local/bin", "/Users/ramon")
+	entries := filepath.SplitList(got)
+
+	indexOf := func(want string) int {
+		for i, e := range entries {
+			if e == want {
+				return i
+			}
+		}
+		return -1
+	}
+
+	// Regression test for board 16204: Macs with Homebrew keg-only rustup keep
+	// cargo/rustc shims in /opt/homebrew/opt/rustup/bin (or /usr/local/opt/rustup/bin),
+	// and user/Homebrew tool paths must precede launchd's /usr/bin:/bin.
+	for _, want := range []string{
+		"/Users/ramon/.cargo/bin",
+		"/opt/homebrew/opt/rustup/bin",
+		"/usr/local/opt/rustup/bin",
+		"/opt/homebrew/opt/openjdk/bin",
+		"/opt/homebrew/bin",
+		"/usr/bin",
+	} {
+		if indexOf(want) < 0 {
+			t.Fatalf("PATH %q missing %q", got, want)
+		}
+	}
+	if indexOf("/opt/homebrew/opt/rustup/bin") > indexOf("/usr/bin") {
+		t.Errorf("expected /opt/homebrew/opt/rustup/bin before /usr/bin in %q", got)
+	}
+	if indexOf("/Users/ramon/.cargo/bin") > indexOf("/opt/homebrew/opt/rustup/bin") {
+		t.Errorf("expected ~/.cargo/bin before /opt/homebrew/opt/rustup/bin in %q", got)
+	}
+	if indexOf("/opt/homebrew/bin") > indexOf("/usr/bin") {
+		t.Errorf("expected /opt/homebrew/bin before /usr/bin in %q", got)
+	}
+	// Ensure no duplicate entries.
+	seen := map[string]bool{}
+	for _, e := range entries {
+		if seen[e] {
+			t.Errorf("duplicate PATH entry %q in %q", e, got)
+		}
+		seen[e] = true
+	}
+}

@@ -368,30 +368,58 @@ func (e *Engine) nativeHostBaseEnv() map[string]string {
 			envMap[kv[:eq]] = kv[eq+1:]
 		}
 	}
-	// Ensure common macOS tool paths (Homebrew, Cargo/Rustup, user bin) and
-	// this worker's own hotbed binary directory are reachable on PATH.
-	var extraPaths []string
+	// Ensure user toolchains (rustup-init ~/.cargo/bin, Homebrew keg-only
+	// rustup/openjdk shims, mise shims, ~/.local/bin), Homebrew, and this
+	// worker's own hotbed binary directory come ahead of launchd's minimal
+	// /usr/bin:/bin:/usr/sbin:/sbin on PATH.
+	var exeDir string
 	if exe, err := os.Executable(); err == nil && exe != "" {
 		envMap["HOTBED_BIN"] = exe
-		extraPaths = append(extraPaths, filepath.Dir(exe))
+		exeDir = filepath.Dir(exe)
 	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		if envMap["HOME"] == "" {
-			envMap["HOME"] = home
-		}
-		extraPaths = append(extraPaths, filepath.Join(home, ".cargo", "bin"), filepath.Join(home, ".local", "bin"))
+	home, _ := os.UserHomeDir()
+	if home != "" && envMap["HOME"] == "" {
+		envMap["HOME"] = home
 	}
-	extraPaths = append(extraPaths, "/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin")
-	curPath := envMap["PATH"]
-	for _, p := range extraPaths {
-		if curPath == "" {
-			curPath = p
-		} else if !strings.Contains(":"+curPath+":", ":"+p+":") {
-			curPath += ":" + p
-		}
-	}
-	envMap["PATH"] = curPath
+	envMap["PATH"] = buildNativeHostPath(envMap["PATH"], exeDir, home)
 	return envMap
+}
+
+func buildNativeHostPath(curPath, exeDir, home string) string {
+	var parts []string
+	seen := map[string]bool{}
+	add := func(p string) {
+		if p == "" || seen[p] {
+			return
+		}
+		seen[p] = true
+		parts = append(parts, p)
+	}
+	add(exeDir)
+	if home != "" {
+		add(filepath.Join(home, ".cargo", "bin"))
+		add(filepath.Join(home, ".local", "share", "mise", "shims"))
+		add(filepath.Join(home, ".local", "bin"))
+	}
+	for _, p := range []string{
+		"/opt/homebrew/opt/rustup/bin",
+		"/usr/local/opt/rustup/bin",
+		"/opt/homebrew/opt/openjdk/bin",
+		"/usr/local/opt/openjdk/bin",
+		"/opt/homebrew/bin",
+		"/opt/homebrew/sbin",
+		"/usr/local/bin",
+		"/usr/local/sbin",
+	} {
+		add(p)
+	}
+	for _, p := range filepath.SplitList(curPath) {
+		add(p)
+	}
+	for _, p := range []string{"/usr/bin", "/bin", "/usr/sbin", "/sbin"} {
+		add(p)
+	}
+	return strings.Join(parts, string(os.PathListSeparator))
 }
 
 func mapToEnviron(envMap map[string]string) []string {
