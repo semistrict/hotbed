@@ -68,11 +68,13 @@ const DEFAULT_TTL_MS = DEFAULT_CI_TTL_DAYS * 86_400_000;
 const WORKFLOW_SLUG_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const MAX_CONCURRENT_JOBS_PER_RUN = 4;
 const MAX_TOTAL_CONCURRENT_CI_JOBS = 8;
-const MAX_LAUNCHES_PER_TICK = 2;
+const MAX_LAUNCHES_PER_TICK = 1;
 const LAUNCH_TIMEOUT_MS = 25_000;
+const RETRY_BACKOFF_MS = 15_000;
 
 export interface CIRunner {
 	tickCI(): Promise<void>;
+	settleCI(): Promise<void>;
 	hasActiveWork(): boolean;
 }
 
@@ -139,6 +141,9 @@ export function createCIService(
 	gcBucket?: R2Bucket,
 ): { impl: ServiceImpl<typeof CIService>; runner: CIRunner } {
 	const launching = new Set<string>(); // jobId currently launching a workspace/command
+	const retryAfter = new Map<string, number>(); // jobId -> earliest retry timestamp after NodesBusy/timeout
+	let tickInFlight = false;
+	let settleInFlight = false;
 
 	function sanitizeKey(s: string): string {
 		const cleaned = s.replace(/[^a-zA-Z0-9._-]+/g, "_").replace(/^[_.]+|[_.]+$/g, "");
@@ -515,6 +520,7 @@ export function createCIService(
 			const retryable =
 				code === ErrorCode.NodesBusy ||
 				code === ErrorCode.WorkerUnreachable ||
+				msg.includes("is offline") ||
 				(err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError"));
 			if (createdWsId) {
 				try {
@@ -534,7 +540,8 @@ export function createCIService(
 				}
 			}
 			if (retryable) {
-				// Leave queued so the next controller alarm retries when capacity opens.
+				// Back off before retrying on a future alarm so busy nodes never spin the DO.
+				retryAfter.set(job.id, ctrl.now() + RETRY_BACKOFF_MS);
 				ctrl.store.ci.updateJob(job.id, {
 					status: "queued",
 					errorMsg: `waiting for capacity: ${msg}`,
@@ -645,7 +652,7 @@ export function createCIService(
 		return { ready: true, upstreamFailed, upstreamCancelled };
 	}
 
-	async function advanceRun(run: CIRunRow): Promise<void> {
+	async function advanceRun(run: CIRunRow, allowLaunch = true): Promise<void> {
 		// 1. Self-heal any interrupted pre-command launches and settle running jobs whose Command finished.
 		const jobs = ctrl.store.ci.listJobs(run.id);
 		for (const job of jobs) {
@@ -713,6 +720,7 @@ export function createCIService(
 
 		// 2. Dispatch queued DAG nodes whose `needs:` are now complete, paced asynchronously so DO alarms never block.
 		const updatedJobs = ctrl.store.ci.listJobs(run.id);
+		const nowForRetry = ctrl.now();
 		const globalRunning = ctrl.store.ci.runningJobs().length + launching.size;
 		let runningCount = updatedJobs.filter(
 			(j) => j.status === "running" || launching.has(j.id),
@@ -733,6 +741,8 @@ export function createCIService(
 				});
 				continue;
 			}
+			if (!allowLaunch) continue;
+			if ((retryAfter.get(job.id) ?? 0) > nowForRetry) continue;
 			if (
 				globalRunning + toLaunch.length >= MAX_TOTAL_CONCURRENT_CI_JOBS ||
 				runningCount >= MAX_CONCURRENT_JOBS_PER_RUN ||
@@ -788,55 +798,77 @@ export function createCIService(
 		}
 	}
 
-	async function tickCI(): Promise<void> {
-		const nowMs = ctrl.now();
-		// 1. Fire any registered CI workflows whose scheduled cron slot is due.
-		for (const wf of ctrl.store.ci.dueWorkflows(nowMs)) {
-			const crons = parseJsonObject<string[]>(wf.cronsJson, []);
-			let nextAt = 0;
-			try {
-				nextAt = computeNextCronAt(crons, nowMs + 1000, Boolean(wf.paused));
-			} catch {
-				nextAt = 0;
+	async function settleCI(): Promise<void> {
+		if (settleInFlight) return;
+		settleInFlight = true;
+		try {
+			const active = ctrl.store.ci.activeRuns();
+			for (const run of active) {
+				await advanceRun(run, false);
 			}
-			// Advance nextAt before launching so a slow/failing launch never double-fires.
-			ctrl.store.ci.updateWorkflow(wf.id, { nextAt, updatedAt: nowMs });
-			try {
-				const plan = parseWorkflowPlan(wf.workflowYaml, wf.workflowFile || wf.name);
-				const run = createAndLaunchRun({
-					plan,
-					rawYaml: wf.workflowYaml,
-					project: wf.project,
-					repo: wf.repo,
-					workflowFile: wf.workflowFile,
-					ref: wf.defaultRef || "refs/heads/main",
-					sha: "",
-					event: "schedule",
-					actor: "schedule",
-					jobFilter: "",
-					extraEnv: {},
-					keepOnFail: Boolean(wf.keepOnFail),
-					keepWorkspace: false,
-				});
-				ctrl.store.ci.updateWorkflow(wf.id, {
-					lastRunId: run.id,
-					lastRunAt: nowMs,
-					updatedAt: nowMs,
-				});
-			} catch (err) {
-				ctrl.store.daemonLogs.log(
-					DaemonLogLevel.WARN,
-					"scheduled CI workflow failed to start",
-					{ workflow: `${wf.project}/${wf.name}`, err: fromUnknownError(err).message },
-					nowMs,
-				);
-			}
+		} finally {
+			settleInFlight = false;
 		}
+	}
 
-		// 2. Advance active CI runs.
-		const active = ctrl.store.ci.activeRuns();
-		for (const run of active) {
-			await advanceRun(run);
+	async function tickCI(): Promise<void> {
+		if (tickInFlight) return;
+		tickInFlight = true;
+		try {
+			const nowMs = ctrl.now();
+			// 1. Fire any registered CI workflows whose scheduled cron slot is due.
+			for (const wf of ctrl.store.ci.dueWorkflows(nowMs)) {
+				const crons = parseJsonObject<string[]>(wf.cronsJson, []);
+				let nextAt = 0;
+				try {
+					nextAt = computeNextCronAt(crons, nowMs + 1000, Boolean(wf.paused));
+				} catch {
+					nextAt = 0;
+				}
+				// Advance nextAt before launching so a slow/failing launch never double-fires.
+				ctrl.store.ci.updateWorkflow(wf.id, { nextAt, updatedAt: nowMs });
+				try {
+					const plan = parseWorkflowPlan(wf.workflowYaml, wf.workflowFile || wf.name);
+					const run = createAndLaunchRun({
+						plan,
+						rawYaml: wf.workflowYaml,
+						project: wf.project,
+						repo: wf.repo,
+						workflowFile: wf.workflowFile,
+						ref: wf.defaultRef || "refs/heads/main",
+						sha: "",
+						event: "schedule",
+						actor: "schedule",
+						jobFilter: "",
+						extraEnv: {},
+						keepOnFail: Boolean(wf.keepOnFail),
+						keepWorkspace: false,
+					});
+					ctrl.store.ci.updateWorkflow(wf.id, {
+						lastRunId: run.id,
+						lastRunAt: nowMs,
+						updatedAt: nowMs,
+					});
+				} catch (err) {
+					ctrl.store.daemonLogs.log(
+						DaemonLogLevel.WARN,
+						"scheduled CI workflow failed to start",
+						{ workflow: `${wf.project}/${wf.name}`, err: fromUnknownError(err).message },
+						nowMs,
+					);
+				}
+			}
+
+			// 2. Advance active CI runs (at most 1 launch started across all runs per alarm tick).
+			const active = ctrl.store.ci.activeRuns();
+			let launchedThisTick = false;
+			for (const run of active) {
+				const before = launching.size;
+				await advanceRun(run, !launchedThisTick);
+				if (launching.size > before) launchedThisTick = true;
+			}
+		} finally {
+			tickInFlight = false;
 		}
 	}
 
@@ -1668,6 +1700,7 @@ export function createCIService(
 		impl,
 		runner: {
 			tickCI,
+			settleCI,
 			hasActiveWork: () => ctrl.store.ci.hasActiveWork(),
 		},
 	};

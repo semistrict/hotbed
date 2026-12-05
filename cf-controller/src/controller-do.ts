@@ -236,7 +236,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 		this.scheduleRunner = schedSvc.runner;
 		const ciSvc = createCIService(this.ctrl, wsSvc.helpers, this.env.GC_BUCKET);
 		this.ciRunner = ciSvc.runner;
-		this.ctrl.onRunsSettledFn = () => this.ciRunner.tickCI();
+		this.ctrl.onRunsSettledFn = () => this.ciRunner.settleCI();
 		this.boardSvc = createBoardService(this.ctrl, this.ctx.storage);
 		this.ctrl.boardCountsFn = () => this.boardSvc.store.projectBoardCounts(this.ctrl.now());
 		const relay = workerRelay(this.ctrl);
