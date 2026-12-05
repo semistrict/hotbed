@@ -14,12 +14,24 @@ func TestPersistentAgentLifecycleBriefingAndMessaging(t *testing.T) {
 	c := newControllerOnly(t)
 	c.ok(nil, "project", "add", "other")
 
-	// Start sessions: one bound to thread-storage in project test, one in project other.
+	// Start sessions:
+	// - storage-fox: T3 Code session in project test
+	// - ci-owl: T3 Code session in project other
+	// - plain-cli: non-T3 session (must be refused for agent set / takeover)
 	c.setenv("T3CODE_THREAD_ID", "thread-storage")
 	c.ok(nil, "session", "start", "storage-fox")
 	c.setenv("T3CODE_THREAD_ID", "thread-ci")
 	c.ok(nil, "session", "start", "ci-owl", "-p", "other")
 	c.setenv("T3CODE_THREAD_ID", "")
+	c.ok(nil, "session", "start", "plain-cli")
+
+	// Creating a persistent agent outside a T3 Code session (no session or non-T3 session) is refused.
+	if _, e := c.fails("agent", "set", "--name", "Orphan", "-d", "Should fail"); e.Code != api.CodeInvalidArgs {
+		t.Fatalf("agent set without session = %v, want INVALID_ARGS", e)
+	}
+	if _, e := c.fails("agent", "set", "-s", "plain-cli", "--name", "Orphan", "-d", "Should fail"); e.Code != api.CodeInvalidArgs {
+		t.Fatalf("agent set without T3 thread = %v, want INVALID_ARGS", e)
+	}
 
 	// 1. Register a persistent agent from thread-storage (auto-slugify + cockpit_url).
 	c.setenv("T3CODE_THREAD_ID", "thread-storage")
@@ -63,7 +75,8 @@ func TestPersistentAgentLifecycleBriefingAndMessaging(t *testing.T) {
 
 	// Duplicate active slug is rejected with CONFLICT.
 	c.setenv("T3CODE_THREAD_ID", "thread-dup")
-	if _, e := c.fails("agent", "set", "--name", "Other CI", "--slug", "ci-watchdog", "-d", "dup"); e.Code != api.CodeConflict {
+	c.ok(nil, "session", "start", "dup-cat")
+	if _, e := c.fails("agent", "set", "-s", "dup-cat", "--name", "Other CI", "--slug", "ci-watchdog", "-d", "dup"); e.Code != api.CodeConflict {
 		t.Fatalf("duplicate slug err = %v, want CONFLICT", e)
 	}
 
@@ -181,7 +194,34 @@ func TestPersistentAgentLifecycleBriefingAndMessaging(t *testing.T) {
 		t.Fatalf("storage-fox poll did not receive AgentMessageUpdate; events = %+v", polled.Events)
 	}
 
-	// 8. Archive (`agent clear` alias) removes agent from active roster & briefing; restore brings it back.
+	// 8. Takeover: a new T3 Code session takes over storage-expert, preserving its
+	//    visual avatar seed, recording previous_t3code_thread_id, and rebinding session.
+	c.setenv("T3CODE_THREAD_ID", "thread-storage-v2")
+	c.ok(nil, "session", "start", "storage-fox-v2")
+	// Taking over from a non-T3 session is refused.
+	c.setenv("T3CODE_THREAD_ID", "")
+	if _, e := c.fails("agent", "takeover", "-s", "plain-cli", "storage-expert"); e.Code != api.CodeInvalidArgs {
+		t.Fatalf("takeover without T3 thread = %v, want INVALID_ARGS", e)
+	}
+	// Taking over when the calling T3 thread already holds a DIFFERENT active agent is refused.
+	c.setenv("T3CODE_THREAD_ID", "thread-ci")
+	if _, e := c.fails("agent", "takeover", "-s", "ci-owl", "storage-expert"); e.Code != api.CodeConflict {
+		t.Fatalf("takeover while holding another agent = %v, want CONFLICT", e)
+	}
+	// Takeover from fresh T3 Code session storage-fox-v2 succeeds!
+	c.setenv("T3CODE_THREAD_ID", "thread-storage-v2")
+	taken := &pb.PersistentAgent{}
+	c.ok(taken, "agent", "takeover", "-s", "storage-fox-v2", "storage-expert", "--reason", "fresh context")
+	if taken.Id != a1.Id || taken.T3CodeThreadId != "thread-storage-v2" || taken.PreviousT3CodeThreadId != "thread-storage" || taken.SessionId != "storage-fox-v2" {
+		t.Fatalf("taken = %+v", taken)
+	}
+	// Because avatarSeed was cleared in step 6, takeover freezes the old thread's default seed so the avatar stays identical.
+	if taken.AvatarSeed != "CladeFS Storage Expert:thread-storage" {
+		t.Fatalf("taken.AvatarSeed = %q, want preserved seed from prior thread", taken.AvatarSeed)
+	}
+
+	// 9. Archive (`agent clear` alias) removes agent from active roster & briefing;
+	//    restore brings it back, and takeover can also reactivate an archived agent.
 	c.setenv("T3CODE_THREAD_ID", "thread-ci")
 	archived := &pb.PersistentAgent{}
 	c.ok(archived, "agent", "clear", "--reason", "retired for now")
@@ -207,7 +247,17 @@ func TestPersistentAgentLifecycleBriefingAndMessaging(t *testing.T) {
 		t.Fatalf("restored state = %v", restored.State)
 	}
 
-	// 9. Permanent delete (`agent rm`).
+	// Archive again and verify takeover reactivates it on a new T3 Code session.
+	c.ok(nil, "agent", "archive", "ci-watchdog")
+	c.setenv("T3CODE_THREAD_ID", "thread-ci-v2")
+	c.ok(nil, "session", "start", "ci-owl-v2", "-p", "other")
+	reactivated := &pb.PersistentAgent{}
+	c.ok(reactivated, "agent", "takeover", "-s", "ci-owl-v2", "ci-watchdog")
+	if reactivated.State != pb.PersistentAgentState_PERSISTENT_AGENT_STATE_ACTIVE || reactivated.T3CodeThreadId != "thread-ci-v2" {
+		t.Fatalf("reactivated via takeover = %+v", reactivated)
+	}
+
+	// 10. Permanent delete (`agent rm`).
 	removed := &pb.PersistentAgent{}
 	c.ok(removed, "agent", "rm", fmt.Sprintf("%d", a2.Id))
 	if removed.Id != a2.Id {

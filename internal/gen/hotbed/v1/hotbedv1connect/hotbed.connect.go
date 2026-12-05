@@ -639,6 +639,8 @@ const (
 	CIServiceGetCIBlobProcedure = "/hotbed.v1.CIService/GetCIBlob"
 	// AgentServiceSetAgentProcedure is the procedure name of the AgentService's SetAgent RPC.
 	AgentServiceSetAgentProcedure = "/hotbed.v1.AgentService/SetAgent"
+	// AgentServiceTakeoverAgentProcedure is the procedure name of the AgentService's TakeoverAgent RPC.
+	AgentServiceTakeoverAgentProcedure = "/hotbed.v1.AgentService/TakeoverAgent"
 	// AgentServiceListAgentsProcedure is the procedure name of the AgentService's ListAgents RPC.
 	AgentServiceListAgentsProcedure = "/hotbed.v1.AgentService/ListAgents"
 	// AgentServiceShowAgentProcedure is the procedure name of the AgentService's ShowAgent RPC.
@@ -9753,6 +9755,13 @@ var (
 			Procedure:  AgentServiceSetAgentProcedure,
 		}
 	})
+	agentServiceTakeoverAgentSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("AgentService").Methods().ByName("TakeoverAgent"),
+			Procedure:  AgentServiceTakeoverAgentProcedure,
+		}
+	})
 	agentServiceListAgentsSpec = sync.OnceValue(func() connect.Spec {
 		return connect.Spec{
 			StreamType:       connect.StreamTypeUnary,
@@ -9823,17 +9832,25 @@ var (
 
 // AgentServiceClient is a client for the hotbed.v1.AgentService service.
 type AgentServiceClient interface {
-	// Give a thread (default: this T3 Code thread) a persistent agent identity with
-	// a name and description, or update its existing active identity. ONLY invoke
-	// this when the user explicitly asks to create or update a persistent agent.
+	// Give this T3 Code session a persistent agent identity with a name and
+	// description, or update its existing active identity. Must be called from
+	// inside a T3 Code session. ONLY invoke when the user explicitly asks to
+	// create or update a persistent agent.
 	SetAgent(context.Context, *v1.SetAgentRequest) (*v1.PersistentAgent, error)
+	// Take over the role of an existing persistent agent (active or archived)
+	// from this T3 Code session. Rebinds the agent's T3 thread and session to
+	// this thread while keeping its slug, name, description, avatar, and message
+	// history. ONLY invoke when the user explicitly asks to take over a
+	// persistent agent.
+	TakeoverAgent(context.Context, *v1.TakeoverAgentRequest) (*v1.PersistentAgent, error)
 	// List persistent agents across all projects (active by default).
 	ListAgents(context.Context, *v1.ListAgentsRequest) (*v1.ListAgentsResponse, error)
 	// Show one persistent agent by ID, slug, or T3 thread ID (default: this T3
 	// thread's agent), including provenance and revision history.
 	ShowAgent(context.Context, *v1.ShowAgentRequest) (*v1.PersistentAgent, error)
 	// Edit an existing persistent agent's name, description, slug, avatar seed,
-	// project, or T3 thread binding. Omit ref to edit this T3 thread's agent.
+	// or project. Omit ref to edit this T3 thread's agent. To move an agent to a
+	// different T3 thread, run `hotbed agent takeover REF` from the new thread.
 	EditAgent(context.Context, *v1.EditAgentRequest) (*v1.PersistentAgent, error)
 	// Archive (clear) an active persistent agent so it leaves the active roster;
 	// history is preserved and it can be restored. Omit ref for this T3 thread.
@@ -9860,17 +9877,25 @@ func NewAgentServiceClient(client *connect.Client) AgentServiceClient {
 
 // AgentServiceHandler is an implementation of the hotbed.v1.AgentService service.
 type AgentServiceHandler interface {
-	// Give a thread (default: this T3 Code thread) a persistent agent identity with
-	// a name and description, or update its existing active identity. ONLY invoke
-	// this when the user explicitly asks to create or update a persistent agent.
+	// Give this T3 Code session a persistent agent identity with a name and
+	// description, or update its existing active identity. Must be called from
+	// inside a T3 Code session. ONLY invoke when the user explicitly asks to
+	// create or update a persistent agent.
 	SetAgent(context.Context, *v1.SetAgentRequest) (*v1.PersistentAgent, error)
+	// Take over the role of an existing persistent agent (active or archived)
+	// from this T3 Code session. Rebinds the agent's T3 thread and session to
+	// this thread while keeping its slug, name, description, avatar, and message
+	// history. ONLY invoke when the user explicitly asks to take over a
+	// persistent agent.
+	TakeoverAgent(context.Context, *v1.TakeoverAgentRequest) (*v1.PersistentAgent, error)
 	// List persistent agents across all projects (active by default).
 	ListAgents(context.Context, *v1.ListAgentsRequest) (*v1.ListAgentsResponse, error)
 	// Show one persistent agent by ID, slug, or T3 thread ID (default: this T3
 	// thread's agent), including provenance and revision history.
 	ShowAgent(context.Context, *v1.ShowAgentRequest) (*v1.PersistentAgent, error)
 	// Edit an existing persistent agent's name, description, slug, avatar seed,
-	// project, or T3 thread binding. Omit ref to edit this T3 thread's agent.
+	// or project. Omit ref to edit this T3 thread's agent. To move an agent to a
+	// different T3 thread, run `hotbed agent takeover REF` from the new thread.
 	EditAgent(context.Context, *v1.EditAgentRequest) (*v1.PersistentAgent, error)
 	// Archive (clear) an active persistent agent so it leaves the active roster;
 	// history is preserved and it can be restored. Omit ref for this T3 thread.
@@ -9894,6 +9919,7 @@ func RegisterAgentServiceHandler(server *connect.Server, svc AgentServiceHandler
 	adapter := agentServiceHandler{svc: svc}
 	server.Register(
 		connect.Method{Spec: agentServiceSetAgentSpec(), Handler: adapter.setAgent},
+		connect.Method{Spec: agentServiceTakeoverAgentSpec(), Handler: adapter.takeoverAgent},
 		connect.Method{Spec: agentServiceListAgentsSpec(), Handler: adapter.listAgents},
 		connect.Method{Spec: agentServiceShowAgentSpec(), Handler: adapter.showAgent},
 		connect.Method{Spec: agentServiceEditAgentSpec(), Handler: adapter.editAgent},
@@ -9911,6 +9937,10 @@ type UnimplementedAgentServiceHandler struct{}
 
 func (UnimplementedAgentServiceHandler) SetAgent(context.Context, *v1.SetAgentRequest) (*v1.PersistentAgent, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.AgentService.SetAgent is not implemented")
+}
+
+func (UnimplementedAgentServiceHandler) TakeoverAgent(context.Context, *v1.TakeoverAgentRequest) (*v1.PersistentAgent, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.AgentService.TakeoverAgent is not implemented")
 }
 
 func (UnimplementedAgentServiceHandler) ListAgents(context.Context, *v1.ListAgentsRequest) (*v1.ListAgentsResponse, error) {
@@ -9956,6 +9986,14 @@ type agentServiceClient struct {
 func (c *agentServiceClient) SetAgent(ctx context.Context, req *v1.SetAgentRequest) (*v1.PersistentAgent, error) {
 	var res v1.PersistentAgent
 	if err := c.client.CallUnary(ctx, agentServiceSetAgentSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *agentServiceClient) TakeoverAgent(ctx context.Context, req *v1.TakeoverAgentRequest) (*v1.PersistentAgent, error) {
+	var res v1.PersistentAgent
+	if err := c.client.CallUnary(ctx, agentServiceTakeoverAgentSpec(), req, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil
@@ -10041,6 +10079,18 @@ func (h agentServiceHandler) setAgent(ctx context.Context, _ connect.Spec, strea
 		return err
 	}
 	res, err := h.svc.SetAgent(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h agentServiceHandler) takeoverAgent(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.TakeoverAgentRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.TakeoverAgent(ctx, &req)
 	if err != nil {
 		return err
 	}

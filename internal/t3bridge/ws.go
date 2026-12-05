@@ -120,7 +120,7 @@ func (a *AgentDelivery) IsRemoval() bool {
 		return false
 	}
 	switch a.Event {
-	case "archived", "deleted":
+	case "archived", "deleted", "taken_over":
 		return true
 	default:
 		return false

@@ -19,6 +19,7 @@ import { validateT3CodeThread, type ControllerContext } from "../context.ts";
 import { ErrorCode, hotbedError } from "../errors.ts";
 import { canonicalRemote } from "../gitops.ts";
 import { toAgentIndexEntry } from "../store/agents.ts";
+import { sessionEndedError } from "../store/index.ts";
 import { checkRevision } from "./project-items.ts";
 
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
@@ -218,13 +219,55 @@ export function createAgentService(ctrl: ControllerContext): ServiceImpl<typeof 
 		).withSuggestion("pass --slug SLUG explicitly");
 	}
 
-	type AgentBridgeEvent = "created" | "updated" | "restored" | "archived" | "deleted";
+	type AgentBridgeEvent =
+		| "created"
+		| "updated"
+		| "restored"
+		| "archived"
+		| "deleted"
+		| "taken_over";
+
+	function requireT3Session(opts: {
+		sessionId: string;
+		t3codeThreadId: string;
+		t3codeThreadUrl: string;
+	}) {
+		const sid = opts.sessionId.trim();
+		if (!sid) {
+			throw hotbedError(
+				ErrorCode.InvalidArgs,
+				"persistent agents can only be created or taken over from inside a T3 Code session (name the session making the change)",
+			).withSuggestion("run inside T3 Code with an active hotbed session (`hotbed session start`)");
+		}
+		const sess = ctrl.store.sessions.get(sid);
+		if (sess.endedAt !== undefined) {
+			throw sessionEndedError(sess.id, sess.endReason);
+		}
+		const reqTid = opts.t3codeThreadId.trim();
+		if (reqTid && sess.t3codeThreadId && reqTid !== sess.t3codeThreadId) {
+			throw hotbedError(
+				ErrorCode.InvalidArgs,
+				`T3CODE_THREAD_ID (${reqTid}) does not match session ${sess.id}'s T3 thread (${sess.t3codeThreadId})`,
+			);
+		}
+		const threadId = reqTid || sess.t3codeThreadId;
+		if (!threadId) {
+			throw hotbedError(
+				ErrorCode.InvalidArgs,
+				"persistent agents can only be created or taken over from inside a T3 Code session (missing T3CODE_THREAD_ID)",
+			).withSuggestion("run this command from a T3 Code thread");
+		}
+		const threadUrl = opts.t3codeThreadUrl.trim() || sess.t3codeThreadUrl;
+		const t3 = validateT3CodeThread(threadId, threadUrl);
+		return { sess, t3 };
+	}
 
 	function buildAgentBridgeNotice(
 		agent: PersistentAgent,
 		event: AgentBridgeEvent,
 		opts?: {
 			authorThreadId?: string;
+			excludeThreadIds?: Set<string>;
 			previousName?: string;
 			reason?: string;
 			overrideThreadId?: string;
@@ -244,6 +287,7 @@ export function createAgentService(ctrl: ControllerContext): ServiceImpl<typeof 
 			const tid = s.t3codeThreadId;
 			if (!tid || seen.has(tid)) continue;
 			if (opts?.onlyTargets && !opts.onlyTargets.has(tid)) continue;
+			if (opts?.excludeThreadIds?.has(tid)) continue;
 			// Skip notifying the caller thread about its own mutation (it got the RPC response),
 			// UNLESS the mutation was triggered from outside (cockpit/another thread) targeting self.
 			if (authorThreadId && tid === authorThreadId) continue;
@@ -275,6 +319,7 @@ export function createAgentService(ctrl: ControllerContext): ServiceImpl<typeof 
 		event: AgentBridgeEvent,
 		opts?: {
 			authorThreadId?: string;
+			excludeThreadIds?: Set<string>;
 			previousName?: string;
 			reason?: string;
 			overrideThreadId?: string;
@@ -291,18 +336,16 @@ export function createAgentService(ctrl: ControllerContext): ServiceImpl<typeof 
 			if (req.global && req.project.trim()) {
 				throw hotbedError(ErrorCode.InvalidArgs, "give either --global or --project, not both");
 			}
-			const { by } = ctrl.userStamp(caller, req.sessionId, req.rationale.trim());
-			const sess = req.sessionId ? ctrl.store.sessions.tryGet(req.sessionId) : undefined;
-			const rawThreadId = req.t3codeThreadId.trim() || sess?.t3codeThreadId || "";
-			let rawThreadUrl = req.t3codeThreadUrl.trim();
-			if (!rawThreadUrl && rawThreadId && sess && sess.t3codeThreadId === rawThreadId) {
-				rawThreadUrl = sess.t3codeThreadUrl;
-			}
-			const t3 = validateT3CodeThread(rawThreadId, rawThreadUrl);
-			const authorThreadId = callerThreadId("", req.sessionId);
+			const { sess, t3 } = requireT3Session({
+				sessionId: req.sessionId,
+				t3codeThreadId: req.t3codeThreadId,
+				t3codeThreadUrl: req.t3codeThreadUrl,
+			});
+			const { by } = ctrl.userStamp(caller, sess.id, req.rationale.trim());
+			const authorThreadId = t3.id;
 
 			// Upsert if this T3 Code thread already has an active persistent agent identity.
-			const existing = t3.id ? ctrl.store.agents.findActiveByT3CodeThread(t3.id) : null;
+			const existing = ctrl.store.agents.findActiveByT3CodeThread(t3.id);
 			if (existing) {
 				const prevName = existing.name;
 				const updated = ctrl.store.agents.change(existing.id, "edited", by, (a) => {
@@ -318,7 +361,7 @@ export function createAgentService(ctrl: ControllerContext): ServiceImpl<typeof 
 						a.project = p;
 					}
 					if (t3.url) a.t3codeThreadUrl = t3.url;
-					if (req.sessionId) a.sessionId = req.sessionId;
+					a.sessionId = sess.id;
 					a.edited = by;
 				});
 				broadcastAgentChange(updated, "updated", {
@@ -335,7 +378,7 @@ export function createAgentService(ctrl: ControllerContext): ServiceImpl<typeof 
 			const project = resolveOptionalProject({
 				global: req.global,
 				project: req.project,
-				sessionId: req.sessionId,
+				sessionId: sess.id,
 				remote: req.remote,
 			});
 
@@ -347,11 +390,72 @@ export function createAgentService(ctrl: ControllerContext): ServiceImpl<typeof 
 				project,
 				t3codeThreadId: t3.id,
 				t3codeThreadUrl: t3.url,
-				sessionId: req.sessionId,
+				sessionId: sess.id,
 				by,
 			});
 			broadcastAgentChange(created, "created", { authorThreadId });
 			return created;
+		},
+
+		takeoverAgent(req, ctx) {
+			const caller = getCaller(ctx.values);
+			const { sess, t3 } = requireT3Session({
+				sessionId: req.sessionId,
+				t3codeThreadId: req.t3codeThreadId,
+				t3codeThreadUrl: req.t3codeThreadUrl,
+			});
+			const reason = req.reason.trim();
+			const { by } = ctrl.userStamp(caller, sess.id, reason);
+			const target = resolveRef(req.ref, "", sess.id);
+
+			const callerExisting = ctrl.store.agents.findActiveByT3CodeThread(t3.id);
+			if (callerExisting && callerExisting.id !== target.id) {
+				throw hotbedError(
+					ErrorCode.Conflict,
+					`this T3 Code thread is already active persistent agent #${callerExisting.id} (${callerExisting.slug})`,
+				).withSuggestion(`archive it first (hotbed agent clear) before taking over ${target.slug}`);
+			}
+
+			const prevThreadId = target.t3codeThreadId;
+			const prevName = target.name;
+			const wasActive = target.state === PersistentAgentState.ACTIVE;
+			const rebindingDifferentThread = Boolean(prevThreadId && prevThreadId !== t3.id);
+
+			const taken = ctrl.store.agents.change(target.id, "takeover", by, (a) => {
+				checkAgentRevision(a, req.ifRevision);
+				// Preserve the visual avatar across handoffs if no explicit avatarSeed was set.
+				if (!a.avatarSeed && rebindingDifferentThread) {
+					a.avatarSeed = `${a.name}:${prevThreadId}`.slice(0, MAX_AVATAR_SEED_RUNES);
+				}
+				if (rebindingDifferentThread) {
+					a.previousT3codeThreadId = prevThreadId;
+				}
+				a.t3codeThreadId = t3.id;
+				a.t3codeThreadUrl = t3.url;
+				a.sessionId = sess.id;
+				if (a.state !== PersistentAgentState.ACTIVE) {
+					a.state = PersistentAgentState.ACTIVE;
+					a.rank = ctrl.store.agents.topActiveRank();
+					a.archived = undefined;
+				}
+				a.edited = by;
+			});
+
+			if (wasActive && rebindingDifferentThread) {
+				broadcastAgentChange(taken, "taken_over", {
+					authorThreadId: t3.id,
+					previousName: prevName,
+					reason,
+					overrideThreadId: prevThreadId,
+					onlyTargets: new Set([prevThreadId]),
+				});
+			}
+			broadcastAgentChange(taken, wasActive ? "updated" : "restored", {
+				authorThreadId: t3.id,
+				excludeThreadIds: rebindingDifferentThread ? new Set([prevThreadId]) : undefined,
+				previousName: prevName,
+			});
+			return taken;
 		},
 
 		listAgents(req) {
@@ -381,7 +485,6 @@ export function createAgentService(ctrl: ControllerContext): ServiceImpl<typeof 
 			const { by } = ctrl.userStamp(caller, req.sessionId, req.rationale.trim());
 			const target = resolveRef(req.ref, req.callerT3codeThreadId, req.sessionId);
 			const prevName = target.name;
-			const prevThreadId = target.t3codeThreadId;
 			const authorThreadId = callerThreadId(req.callerT3codeThreadId, req.sessionId);
 
 			const updated = ctrl.store.agents.change(target.id, "edited", by, (a) => {
@@ -401,35 +504,10 @@ export function createAgentService(ctrl: ControllerContext): ServiceImpl<typeof 
 					ctrl.store.projects.get(p);
 					a.project = p;
 				}
-				if (req.clearT3codeThread) {
-					a.t3codeThreadId = "";
-					a.t3codeThreadUrl = "";
-				} else if (req.t3codeThreadId !== undefined || req.t3codeThreadUrl !== undefined) {
-					const nextId =
-						req.t3codeThreadId !== undefined ? req.t3codeThreadId.trim() : a.t3codeThreadId;
-					let nextUrl =
-						req.t3codeThreadUrl !== undefined
-							? req.t3codeThreadUrl.trim()
-							: nextId === a.t3codeThreadId
-								? a.t3codeThreadUrl
-								: "";
-					const t3 = validateT3CodeThread(nextId, nextUrl);
-					a.t3codeThreadId = t3.id;
-					a.t3codeThreadUrl = t3.url;
-				}
 				a.edited = by;
 			});
 
 			if (updated.state === PersistentAgentState.ACTIVE) {
-				if (prevThreadId && prevThreadId !== updated.t3codeThreadId) {
-					// Tell the previous T3 thread its identity was moved/cleared.
-					broadcastAgentChange(updated, "archived", {
-						authorThreadId,
-						previousName: prevName,
-						overrideThreadId: prevThreadId,
-						onlyTargets: new Set([prevThreadId]),
-					});
-				}
 				broadcastAgentChange(updated, "updated", {
 					authorThreadId,
 					previousName: prevName,

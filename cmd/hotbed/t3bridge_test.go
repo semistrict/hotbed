@@ -495,11 +495,12 @@ func TestT3BridgePersistentAgentRosterAndDirectMessages(t *testing.T) {
 	// 1. Register thread-agent as a persistent agent from s-agent ->
 	//    thread-running (running) gets <persistent_agents_update>, while
 	//    thread-idle (idle) and thread-agent (caller + idle) do not.
+	c.setenv("T3CODE_THREAD_ID", "thread-agent")
 	c.ok(nil, "agent", "set", "-s", "s-agent",
-		"--t3code-thread-id", "thread-agent",
 		"--name", "Storage Expert",
 		"-d", "Owns CladeFS storage and ZFS pools.",
 	)
+	c.setenv("T3CODE_THREAD_ID", "")
 	select {
 	case w := <-t3.sentCh:
 		if w.ThreadID != "thread-running" {
@@ -532,22 +533,45 @@ func TestT3BridgePersistentAgentRosterAndDirectMessages(t *testing.T) {
 		t.Fatal("timed out waiting for direct agent message delivery")
 	}
 
-	// 3. Make thread-agent running, then archive it externally (no session) ->
-	//    thread-agent gets <your_persistent_identity_update> (cleared) and
-	//    thread-running gets <persistent_agents_update> (no longer active).
+	// 3. A new T3 session takes over storage-expert while thread-agent is running ->
+	//    thread-agent gets <your_persistent_identity_update> (taken over) and
+	//    thread-running gets <persistent_agents_update> pointing to thread-agent-v2.
 	t3.set("thread-agent", t3bridge.ThreadState{Exists: true, Status: "running"})
+	t3.set("thread-agent-v2", t3bridge.ThreadState{Exists: true, Status: "running"})
+	c.setenv("T3CODE_THREAD_ID", "thread-agent-v2")
+	c.ok(nil, "session", "start", "s-agent-v2", "-p", "proj-a")
+	c.ok(nil, "agent", "takeover", "-s", "s-agent-v2", "storage-expert", "--reason", "fresh session")
+	c.setenv("T3CODE_THREAD_ID", "")
+	gotTakeover := map[string]string{}
+	for range 2 {
+		select {
+		case w := <-t3.sentCh:
+			gotTakeover[w.ThreadID] = w.Message
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for 2 takeover notifications; got %v", gotTakeover)
+		}
+	}
+	if !strings.Contains(gotTakeover["thread-agent"], "<your_persistent_identity_update>") || !strings.Contains(gotTakeover["thread-agent"], "has taken over your persistent agent identity") {
+		t.Fatalf("unexpected displaced self notice:\n%s", gotTakeover["thread-agent"])
+	}
+	if !strings.Contains(gotTakeover["thread-running"], "<persistent_agents_update>") || !strings.Contains(gotTakeover["thread-running"], "thread-agent-v2") {
+		t.Fatalf("unexpected other takeover notice:\n%s", gotTakeover["thread-running"])
+	}
+
+	// 4. Archive storage-expert externally -> thread-agent-v2 gets <your_persistent_identity_update>
+	//    (cleared) and thread-running + thread-agent get <persistent_agents_update> (no longer active).
 	c.ok(nil, "agent", "archive", "storage-expert", "--reason", "done")
 	gotArchive := map[string]string{}
-	for range 2 {
+	for range 3 {
 		select {
 		case w := <-t3.sentCh:
 			gotArchive[w.ThreadID] = w.Message
 		case <-time.After(3 * time.Second):
-			t.Fatalf("timed out waiting for 2 archive notifications; got %v", gotArchive)
+			t.Fatalf("timed out waiting for 3 archive notifications; got %v", gotArchive)
 		}
 	}
-	if !strings.Contains(gotArchive["thread-agent"], "<your_persistent_identity_update>") || !strings.Contains(gotArchive["thread-agent"], "has been cleared") {
-		t.Fatalf("unexpected self archive notice:\n%s", gotArchive["thread-agent"])
+	if !strings.Contains(gotArchive["thread-agent-v2"], "<your_persistent_identity_update>") || !strings.Contains(gotArchive["thread-agent-v2"], "has been cleared") {
+		t.Fatalf("unexpected self archive notice:\n%s", gotArchive["thread-agent-v2"])
 	}
 	if !strings.Contains(gotArchive["thread-running"], "<persistent_agents_update>") || !strings.Contains(gotArchive["thread-running"], "no longer active") {
 		t.Fatalf("unexpected other archive notice:\n%s", gotArchive["thread-running"])

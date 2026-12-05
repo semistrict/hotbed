@@ -328,13 +328,13 @@ func (h cliHooks) SetAgentT3CodeThreadURL(ctx context.Context, _ *apicmd.Call, r
 	return h.t3URL(ctx, req.T3CodeThreadId), nil
 }
 
-// EditAgentT3CodeThreadURL resolves the HTTPS link when EditAgent sets a new
-// t3code_thread_id without an explicit t3code_thread_url.
-func (h cliHooks) EditAgentT3CodeThreadURL(ctx context.Context, _ *apicmd.Call, req *pb.EditAgentRequest) (string, error) {
-	if h.t3URL == nil || req.ClearT3CodeThread || req.T3CodeThreadId == nil || *req.T3CodeThreadId == "" {
+// TakeoverAgentT3CodeThreadURL resolves the HTTPS link for TakeoverAgentRequest.t3code_thread_id
+// from the local T3 Code CLI when available.
+func (h cliHooks) TakeoverAgentT3CodeThreadURL(ctx context.Context, _ *apicmd.Call, req *pb.TakeoverAgentRequest) (string, error) {
+	if h.t3URL == nil || req.T3CodeThreadId == "" {
 		return "", nil
 	}
-	return h.t3URL(ctx, *req.T3CodeThreadId), nil
+	return h.t3URL(ctx, req.T3CodeThreadId), nil
 }
 
 // CheckoutRepo is the registered repo this checkout is of, which a

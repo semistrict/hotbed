@@ -9855,15 +9855,28 @@ message UnregisterCIWorkflowResponse {
 // start briefing (like skills and memories), live-pushed to running T3 threads
 // when changed, and directly contactable via T3 Code or `hotbed agent send`.
 service AgentService {
-  // Give a thread (default: this T3 Code thread) a persistent agent identity with
-  // a name and description, or update its existing active identity. ONLY invoke
-  // this when the user explicitly asks to create or update a persistent agent.
+  // Give this T3 Code session a persistent agent identity with a name and
+  // description, or update its existing active identity. Must be called from
+  // inside a T3 Code session. ONLY invoke when the user explicitly asks to
+  // create or update a persistent agent.
   rpc SetAgent(SetAgentRequest) returns (PersistentAgent) {
     option (command) = {
       name: "agent set"
       aliases: ["add"]
       session: true
       format: "#{{.id}}  {{state .state}}  rev={{.revision}}  {{.slug}}  {{.name}}{{if .project}}  [{{.project}}]{{end}}{{if .t3codeThreadId}}  t3={{.t3codeThreadId}}{{end}}{{if .cockpitUrl}}\n{{.cockpitUrl}}{{end}}"
+    };
+  }
+  // Take over the role of an existing persistent agent (active or archived)
+  // from this T3 Code session. Rebinds the agent's T3 thread and session to
+  // this thread while keeping its slug, name, description, avatar, and message
+  // history. ONLY invoke when the user explicitly asks to take over a
+  // persistent agent.
+  rpc TakeoverAgent(TakeoverAgentRequest) returns (PersistentAgent) {
+    option (command) = {
+      name: "agent takeover"
+      session: true
+      format: "#{{.id}}  {{state .state}}  rev={{.revision}}  {{.slug}}  {{.name}}{{if .project}}  [{{.project}}]{{end}}  t3={{.t3codeThreadId}}{{if .previousT3codeThreadId}}  (from {{.previousT3codeThreadId}}){{end}}{{if .cockpitUrl}}\n{{.cockpitUrl}}{{end}}"
     };
   }
   // List persistent agents across all projects (active by default).
@@ -9884,11 +9897,12 @@ service AgentService {
       name: "agent show"
       session: true
       read_only: true
-      format: "#{{.id}}  {{state .state}}  rev={{.revision}}  {{.slug}}  {{.name}}{{if .project}}  [{{.project}}]{{end}}\ndescription  {{.description}}{{if .avatarSeed}}\navatar-seed  {{.avatarSeed}}{{end}}{{if .t3codeThreadId}}\nt3-thread    {{.t3codeThreadId}}{{if .t3codeThreadUrl}} ({{.t3codeThreadUrl}}){{end}}{{end}}{{if .sessionId}}\nsession      {{.sessionId}}{{end}}{{with .archived}}{{if .reason}}\narchived     {{.reason}}{{end}}{{end}}{{if .cockpitUrl}}\ncockpit      {{.cockpitUrl}}{{end}}"
+      format: "#{{.id}}  {{state .state}}  rev={{.revision}}  {{.slug}}  {{.name}}{{if .project}}  [{{.project}}]{{end}}\ndescription  {{.description}}{{if .avatarSeed}}\navatar-seed  {{.avatarSeed}}{{end}}{{if .t3codeThreadId}}\nt3-thread    {{.t3codeThreadId}}{{if .t3codeThreadUrl}} ({{.t3codeThreadUrl}}){{end}}{{end}}{{if .previousT3codeThreadId}}\nprev-thread  {{.previousT3codeThreadId}}{{end}}{{if .sessionId}}\nsession      {{.sessionId}}{{end}}{{with .archived}}{{if .reason}}\narchived     {{.reason}}{{end}}{{end}}{{if .cockpitUrl}}\ncockpit      {{.cockpitUrl}}{{end}}"
     };
   }
   // Edit an existing persistent agent's name, description, slug, avatar seed,
-  // project, or T3 thread binding. Omit ref to edit this T3 thread's agent.
+  // or project. Omit ref to edit this T3 thread's agent. To move an agent to a
+  // different T3 thread, run `hotbed agent takeover REF` from the new thread.
   rpc EditAgent(EditAgentRequest) returns (PersistentAgent) {
     option (command) = {
       name: "agent edit"
@@ -10003,6 +10017,9 @@ message PersistentAgent {
   repeated AgentChange history = 17;
   // Its page in the cockpit; filled by the CLI.
   string cockpit_url = 18;
+  // The previous T3 Code thread ID before the most recent takeover, if any
+  // (useful for inspecting prior context via `t3_thread_read`).
+  string previous_t3code_thread_id = 19;
 }
 
 message AgentChange {
@@ -10097,14 +10114,15 @@ message SetAgentRequest {
   string project = 5 [(param) = {short: "p"}];
   // Mark as cross-project (not tied to a single project).
   bool global = 6;
-  // T3 Code thread ID backing this agent (default: $T3CODE_THREAD_ID or session's thread).
+  // T3 Code thread ID of the calling T3 Code session (required; auto-filled
+  // from $T3CODE_THREAD_ID or the active session).
   string t3code_thread_id = 7 [(param) = {
-    name: "t3code-thread-id"
+    hidden: true
     default: "env:T3CODE_THREAD_ID"
   }];
   // HTTPS link to the T3 Code thread (auto-detected from T3 Code when available).
   string t3code_thread_url = 8 [(param) = {
-    name: "t3code-thread-url"
+    hidden: true
     hook: "SetAgentT3CodeThreadURL"
   }];
   // Why this agent identity is being set or updated (optional metadata).
@@ -10116,6 +10134,30 @@ message SetAgentRequest {
   string remote = 11 [(param) = {
     hidden: true
     default: "checkout_remote"
+  }];
+}
+
+message TakeoverAgentRequest {
+  // Existing persistent agent ID, slug, or previous T3 thread ID to take over.
+  string ref = 1 [(param) = {
+    positional: true
+    required: true
+  }];
+  // Optional reason for taking over this role (e.g. fresh thread after compaction).
+  string reason = 2;
+  // Refuse with CONFLICT unless the agent is at this revision.
+  int64 if_revision = 3 [(param) = {name: "if-revision"}];
+  string t3code_thread_id = 4 [(param) = {
+    hidden: true
+    default: "env:T3CODE_THREAD_ID"
+  }];
+  string t3code_thread_url = 5 [(param) = {
+    hidden: true
+    hook: "TakeoverAgentT3CodeThreadURL"
+  }];
+  string session_id = 6 [(param) = {
+    hidden: true
+    default: "session"
   }];
 }
 
@@ -10179,13 +10221,8 @@ message EditAgentRequest {
   string project = 7 [(param) = {short: "p"}];
   // Clear the project association (cross-project).
   bool global = 8;
-  optional string t3code_thread_id = 9 [(param) = {name: "t3code-thread-id"}];
-  optional string t3code_thread_url = 10 [(param) = {
-    name: "t3code-thread-url"
-    hook: "EditAgentT3CodeThreadURL"
-  }];
-  // Clear the T3 Code thread ID and URL binding.
-  bool clear_t3code_thread = 11 [(param) = {name: "clear-t3code-thread"}];
+  reserved 9, 10, 11;
+  reserved "t3code_thread_id", "t3code_thread_url", "clear_t3code_thread";
   // Refuse with CONFLICT unless the agent is at this revision.
   int64 if_revision = 12 [(param) = {name: "if-revision"}];
   // Why this change was made (optional metadata).

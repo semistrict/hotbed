@@ -26,8 +26,6 @@ type Hooks interface {
 	CheckoutRepo(ctx context.Context, c *apicmd.Call, req *v1.PutScheduleRequest) (string, error)
 	// Commit reads a param's text (review fixed).
 	Commit(ctx context.Context, c *apicmd.Call, text string) (string, error)
-	// EditAgentT3CodeThreadURL fills in a field (agent edit).
-	EditAgentT3CodeThreadURL(ctx context.Context, c *apicmd.Call, req *v1.EditAgentRequest) (string, error)
 	// PinReviewedVersion runs before review request, and may change its request.
 	PinReviewedVersion(ctx context.Context, c *apicmd.Call, req *v1.RequestReviewRequest) error
 	// PollCursor fills in a field (poll).
@@ -56,6 +54,8 @@ type Hooks interface {
 	StartCloudflareLoginInteractive(ctx context.Context, c *apicmd.Call, req *v1.CompleteCloudflareLoginRequest) error
 	// StartGitHubLoginInteractive runs before auth login, and may change its request.
 	StartGitHubLoginInteractive(ctx context.Context, c *apicmd.Call, req *v1.CompleteGitHubLoginRequest) error
+	// TakeoverAgentT3CodeThreadURL fills in a field (agent takeover).
+	TakeoverAgentT3CodeThreadURL(ctx context.Context, c *apicmd.Call, req *v1.TakeoverAgentRequest) (string, error)
 	// Where reads a param's text (review fixed).
 	Where(ctx context.Context, c *apicmd.Call, text string) (*v1.Location, error)
 }
@@ -71,9 +71,6 @@ func Table(h Hooks) apicmd.Hooks {
 	}
 	t.Parse["Commit"] = func(ctx context.Context, c *apicmd.Call, text string) (any, error) {
 		return h.Commit(ctx, c, text)
-	}
-	t.Fields["EditAgentT3CodeThreadURL"] = func(ctx context.Context, c *apicmd.Call, req proto.Message) (any, error) {
-		return h.EditAgentT3CodeThreadURL(ctx, c, req.(*v1.EditAgentRequest))
 	}
 	t.Before["PinReviewedVersion"] = func(ctx context.Context, c *apicmd.Call, req proto.Message) error {
 		return h.PinReviewedVersion(ctx, c, req.(*v1.RequestReviewRequest))
@@ -116,6 +113,9 @@ func Table(h Hooks) apicmd.Hooks {
 	}
 	t.Before["StartGitHubLoginInteractive"] = func(ctx context.Context, c *apicmd.Call, req proto.Message) error {
 		return h.StartGitHubLoginInteractive(ctx, c, req.(*v1.CompleteGitHubLoginRequest))
+	}
+	t.Fields["TakeoverAgentT3CodeThreadURL"] = func(ctx context.Context, c *apicmd.Call, req proto.Message) (any, error) {
+		return h.TakeoverAgentT3CodeThreadURL(ctx, c, req.(*v1.TakeoverAgentRequest))
 	}
 	t.Parse["Where"] = func(ctx context.Context, c *apicmd.Call, text string) (any, error) {
 		return h.Where(ctx, c, text)

@@ -31,7 +31,7 @@ import { T3ThreadTag } from "../components/T3ThreadTag";
 import { AGENT_TAB_STATES, type AgentTab } from "../lib/agents";
 import { ago } from "../lib/format";
 import { resolvePersistentAgentAvatarSeed } from "../lib/persistentAgentAvatar";
-import { useProject, useScopedSnapshot } from "../lib/project";
+import { useScopedSnapshot } from "../lib/project";
 import { mergeLatestByRevision, useOptimisticReorder } from "../lib/rankedList";
 import { who } from "../lib/stamps";
 
@@ -45,7 +45,8 @@ const TABS: { tab: AgentTab; label: string; empty: string }[] = [
   {
     tab: "active",
     label: "Active",
-    empty: "No active persistent agents yet. Give a T3 Code thread a persistent identity with `hotbed agent set --name ... --description ...`, or add one here.",
+    empty:
+      "No active persistent agents yet. Turn a T3 Code session into one with `hotbed agent set --name ... -d ...`, or take over an existing role with `hotbed agent takeover REF`.",
   },
   { tab: "archived", label: "Archived", empty: "No archived persistent agents." },
   { tab: "all", label: "All", empty: "No persistent agents yet." },
@@ -135,13 +136,11 @@ export function AgentDetailPage() {
 }
 
 function AgentsView({ s }: { s: Snapshot }) {
-  const [selectedProject] = useProject();
   const search = useSearch({ from: "/agents" });
   const navigate = useNavigate({ from: "/agents" });
   const tab: AgentTab = search.tab ?? "active";
   const sort: AgentOrderSlug = search.sort ?? "rank";
   const [queryText, setQueryText] = useState(search.q ?? "");
-  const [creating, setCreating] = useState(false);
 
   useEffect(() => {
     setQueryText(search.q ?? "");
@@ -195,25 +194,8 @@ function AgentsView({ s }: { s: Snapshot }) {
     <div className="space-y-6">
       <PageTitle
         title="Persistent Agents"
-        sub="Long-lived named agent threads shared across every project. Every session start lists their name, description, and thread ID so agents can route domain work straight to them."
-        right={
-          <Button size="sm" onClick={() => setCreating((v) => !v)}>
-            {creating ? "Close" : "+ New agent"}
-          </Button>
-        }
+        sub="Long-lived named T3 Code threads shared across every project. Turn a T3 Code session into a persistent agent with `hotbed agent set`, or take over an existing role with `hotbed agent takeover`."
       />
-
-      {creating && (
-        <CreateAgentForm
-          s={s}
-          defaultProject={selectedProject ?? ""}
-          onCreated={() => {
-            setCreating(false);
-            void settle();
-          }}
-          onCancel={() => setCreating(false)}
-        />
-      )}
 
       <div className="flex flex-wrap items-center justify-between gap-3">
         <Tabs value={tab} onValueChange={(v) => setSearch({ tab: v as AgentTab })}>
@@ -278,166 +260,6 @@ function AgentsView({ s }: { s: Snapshot }) {
         />
       )}
     </div>
-  );
-}
-
-function CreateAgentForm({
-  s,
-  defaultProject,
-  onCreated,
-  onCancel,
-}: {
-  s: Snapshot;
-  defaultProject: string;
-  onCreated: () => void;
-  onCancel: () => void;
-}) {
-  const [name, setName] = useState("");
-  const [slug, setSlug] = useState("");
-  const [description, setDescription] = useState("");
-  const [project, setProject] = useState(defaultProject || ALL_PROJECTS);
-  const [t3codeThreadId, setT3codeThreadId] = useState("");
-  const [t3codeThreadUrl, setT3codeThreadUrl] = useState("");
-  const [avatarSeed, setAvatarSeed] = useState("");
-
-  const previewSeed = resolvePersistentAgentAvatarSeed({
-    name: name || "New Agent",
-    slug,
-    t3codeThreadId,
-    avatarSeed,
-  });
-
-  const mut = useMutation({
-    mutationFn: () =>
-      clients.agents.setAgent({
-        name: name.trim(),
-        slug: slug.trim(),
-        description: description.trim(),
-        avatarSeed: avatarSeed.trim(),
-        global: project === ALL_PROJECTS,
-        project: project === ALL_PROJECTS ? "" : project,
-        t3codeThreadId: t3codeThreadId.trim(),
-        t3codeThreadUrl: t3codeThreadUrl.trim(),
-      }),
-    onSuccess: onCreated,
-  });
-
-  return (
-    <Card title="New persistent agent" sub="Registered across all projects and included in every session start briefing">
-      <div className="space-y-4">
-        <div className="flex flex-wrap items-start gap-4">
-          <div className="flex flex-col items-center gap-2">
-            <PersistentAgentAvatar seed={previewSeed} name={name || "Preview"} size={56} className="rounded-xl" />
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="h-7 px-2 font-mono text-[11px]"
-              onClick={() => setAvatarSeed(randomSeed())}
-            >
-              <Dices className="mr-1 size-3.5" />
-              Randomize
-            </Button>
-          </div>
-
-          <div className="min-w-64 flex-1 space-y-3">
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div className="space-y-1">
-                <label className="font-mono text-[11px] text-muted-foreground">Name *</label>
-                <Input
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  placeholder="Storage Expert"
-                  maxLength={80}
-                />
-              </div>
-              <div className="space-y-1">
-                <label className="font-mono text-[11px] text-muted-foreground">Slug (auto-derived if empty)</label>
-                <Input
-                  value={slug}
-                  onChange={(e) => setSlug(e.target.value)}
-                  placeholder="storage-expert"
-                  className="font-mono text-[12px]"
-                  maxLength={64}
-                />
-              </div>
-            </div>
-
-            <div className="space-y-1">
-              <label className="font-mono text-[11px] text-muted-foreground">
-                Description * (what this agent owns &amp; when other agents should contact it)
-              </label>
-              <Textarea
-                value={description}
-                onChange={(e) => setDescription(e.target.value)}
-                placeholder="Owns CladeFS storage, ZFS pools, and snapshot GC. Contact when investigating storage bugs, base freshen failures, or disk leaks."
-                rows={3}
-                maxLength={1000}
-              />
-            </div>
-
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-              <div className="space-y-1">
-                <label className="font-mono text-[11px] text-muted-foreground">Project</label>
-                <Select value={project} onValueChange={(v) => setProject(v ?? ALL_PROJECTS)}>
-                  <SelectTrigger className="font-mono text-[12px]">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value={ALL_PROJECTS} className="font-mono text-[12px]">
-                      all projects (cross-project)
-                    </SelectItem>
-                    {s.projects.map((p) => (
-                      <SelectItem key={p.name} value={p.name} className="font-mono text-[12px]">
-                        {p.name}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-              <div className="space-y-1">
-                <label className="font-mono text-[11px] text-muted-foreground">T3 Code Thread ID</label>
-                <Input
-                  value={t3codeThreadId}
-                  onChange={(e) => setT3codeThreadId(e.target.value)}
-                  placeholder="optional thread UUID"
-                  className="font-mono text-[12px]"
-                />
-              </div>
-              <div className="space-y-1">
-                <label className="font-mono text-[11px] text-muted-foreground">T3 Code Thread URL</label>
-                <Input
-                  value={t3codeThreadUrl}
-                  onChange={(e) => setT3codeThreadUrl(e.target.value)}
-                  placeholder="https://app.t3.codes/..."
-                  className="font-mono text-[12px]"
-                />
-              </div>
-            </div>
-          </div>
-        </div>
-
-        {mut.isError && (
-          <Alert variant="destructive">
-            <AlertDescription>{String(mut.error)}</AlertDescription>
-          </Alert>
-        )}
-
-        <div className="flex justify-end gap-2">
-          <Button type="button" variant="outline" size="sm" onClick={onCancel}>
-            Cancel
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            disabled={mut.isPending || !name.trim() || !description.trim()}
-            onClick={() => mut.mutate()}
-          >
-            {mut.isPending ? "Saving…" : "Create persistent agent"}
-          </Button>
-        </div>
-      </div>
-    </Card>
   );
 }
 
@@ -573,8 +395,6 @@ function AgentDetailCard({
   const [description, setDescription] = useState(agent.description);
   const [avatarSeed, setAvatarSeed] = useState(agent.avatarSeed);
   const [project, setProject] = useState(agent.project || ALL_PROJECTS);
-  const [t3codeThreadId, setT3codeThreadId] = useState(agent.t3codeThreadId);
-  const [t3codeThreadUrl, setT3codeThreadUrl] = useState(agent.t3codeThreadUrl);
 
   const [msgText, setMsgText] = useState("");
   const [lastDelivery, setLastDelivery] = useState<string | null>(null);
@@ -586,8 +406,6 @@ function AgentDetailCard({
       setDescription(agent.description);
       setAvatarSeed(agent.avatarSeed);
       setProject(agent.project || ALL_PROJECTS);
-      setT3codeThreadId(agent.t3codeThreadId);
-      setT3codeThreadUrl(agent.t3codeThreadUrl);
     }
   }, [agent, editing]);
 
@@ -595,7 +413,7 @@ function AgentDetailCard({
     id: agent.id,
     slug: editing ? slug : agent.slug,
     name: editing ? name : agent.name,
-    t3codeThreadId: editing ? t3codeThreadId : agent.t3codeThreadId,
+    t3codeThreadId: agent.t3codeThreadId,
     avatarSeed: editing ? avatarSeed : agent.avatarSeed,
   });
 
@@ -623,10 +441,6 @@ function AgentDetailCard({
         clearAvatarSeed: !avatarSeed.trim() && Boolean(agent.avatarSeed),
         global: project === ALL_PROJECTS,
         project: project === ALL_PROJECTS ? "" : project,
-        clearT3codeThread: !t3codeThreadId.trim() && Boolean(agent.t3codeThreadId),
-        ...(t3codeThreadId.trim()
-          ? { t3codeThreadId: t3codeThreadId.trim(), t3codeThreadUrl: t3codeThreadUrl.trim() }
-          : {}),
         ifRevision: agent.revision,
       }),
     onSuccess: () => {
@@ -683,6 +497,11 @@ function AgentDetailCard({
               {agent.sessionId && (
                 <span>
                   session <SessionLink id={agent.sessionId} />
+                </span>
+              )}
+              {agent.previousT3codeThreadId && (
+                <span>
+                  prev thread <code className="text-foreground/80">{agent.previousT3codeThreadId}</code>
                 </span>
               )}
               {agent.created && <StampLine verb="created" st={agent.created} now={now} />}
@@ -765,7 +584,7 @@ function AgentDetailCard({
               <Textarea value={description} onChange={(e) => setDescription(e.target.value)} rows={3} maxLength={1000} />
             </div>
 
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="space-y-1">
                 <label className="font-mono text-[11px] text-muted-foreground">Project</label>
                 <Select value={project} onValueChange={(v) => setProject(v ?? ALL_PROJECTS)}>
@@ -785,20 +604,10 @@ function AgentDetailCard({
                 </Select>
               </div>
               <div className="space-y-1">
-                <label className="font-mono text-[11px] text-muted-foreground">T3 Code Thread ID</label>
-                <Input
-                  value={t3codeThreadId}
-                  onChange={(e) => setT3codeThreadId(e.target.value)}
-                  className="font-mono text-[12px]"
-                />
-              </div>
-              <div className="space-y-1">
-                <label className="font-mono text-[11px] text-muted-foreground">T3 Code Thread URL</label>
-                <Input
-                  value={t3codeThreadUrl}
-                  onChange={(e) => setT3codeThreadUrl(e.target.value)}
-                  className="font-mono text-[12px]"
-                />
+                <label className="font-mono text-[11px] text-muted-foreground">Handoff to another T3 Code thread</label>
+                <p className="rounded-md border border-border/70 bg-muted/40 px-2.5 py-2 font-mono text-[11.5px] text-muted-foreground">
+                  Run <code className="text-foreground">hotbed agent takeover {agent.slug}</code> from the new T3 Code session.
+                </p>
               </div>
             </div>
 

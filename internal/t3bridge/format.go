@@ -370,7 +370,13 @@ func FormatAgentUpdatesMessage(updates []*AgentDelivery) string {
 				if name == "" {
 					name = strings.TrimSpace(u.Agent.GetName())
 				}
-				if name != "" {
+				if u.Event == "taken_over" {
+					if name != "" {
+						fmt.Fprintf(&sb, "Another T3 Code session has taken over your persistent agent identity (**%s**).\n", sanitizeTagLine(name, 80))
+					} else {
+						sb.WriteString("Another T3 Code session has taken over your persistent agent identity.\n")
+					}
+				} else if name != "" {
 					fmt.Fprintf(&sb, "Your persistent agent identity (**%s**) has been cleared.\n", sanitizeTagLine(name, 80))
 				} else {
 					sb.WriteString("Your persistent agent identity has been cleared.\n")

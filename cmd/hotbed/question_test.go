@@ -901,12 +901,13 @@ func TestCommandsActingAsNoSessionAreRefused(t *testing.T) {
 		"ci workflows":    {"", nil, "say which project"},
 		"ci trigger":      {"", []string{"ci"}, "project is required"},
 		"ci unregister":   {"", []string{"ci"}, "project is required"},
+		"agent set":       {"", []string{"--name", "Helper", "-d", "Helps out"}, "name the session making the change"},
+		"agent takeover":  {"", []string{"1"}, "name the session making the change"},
 	}
 	// Commands that legitimately act as the user when called outside a session
-	// (e.g. review respond, and cross-project persistent agent set/ls/send).
+	// (e.g. review respond, and cross-project persistent agent ls/send).
 	asUser := map[string]bool{
 		"review respond": true,
-		"agent set":      true,
 		"agent ls":       true,
 		"agent send":     true,
 	}
