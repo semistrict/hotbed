@@ -29,11 +29,18 @@ const (
 	// promoting an immutable subtree to a shared CladeFS EROFS Kind::Disk mount.
 	DefaultMinEROFSSubtreeFiles = 256
 
-	// DefaultMinSubtreeSightings gates new subtree builds on reuse so per-action
-	// volatile parent directories (e.g. third_party/ or build/ whose digest varies
-	// per .cc file) are never materialized into the subtree cache while shared
-	// subtrees (sysroot, llvm-build, libc++) are promoted on their second action.
+	// DefaultMinSubtreeSightings gates new local subtree builds on reuse so
+	// per-action volatile parent directories (e.g. third_party/ or build/ whose
+	// digest varies per .cc file) are never materialized into the subtree cache
+	// while shared subtrees are cached locally on their second action.
 	DefaultMinSubtreeSightings = 2
+
+	// DefaultMinEROFSSubtreeSightings gates cluster-shared CladeFS EROFS image
+	// publication (mkfs.erofs + ImportDisk + R2 upload + ublk slot) on sustained
+	// reuse so per-target Chromium gen/ subtrees (~2,200 files reused by only a
+	// handful of .cc files) stay in the fast local hardlink cache while hot
+	// toolchains (sysroot, llvm-build, libc++) promote to shared EROFS mounts.
+	DefaultMinEROFSSubtreeSightings = 16
 
 	// DefaultMaxActionBindMounts caps read-only bind mounts per action so small
 	// subtrees cannot bloat mount setup inside CLONE_NEWNS.
@@ -154,13 +161,14 @@ func (p *writablePlan) isWritable(relSlash string) bool {
 }
 
 type subtreeCacheConfig struct {
-	Root          string
-	MaxBytes      int64
-	MaxEntries    int
-	MinLocalFiles int
-	MinEROFSFiles int
-	MinSightings  int
-	Mounter       SubtreeMounter
+	Root              string
+	MaxBytes          int64
+	MaxEntries        int
+	MinLocalFiles     int
+	MinEROFSFiles     int
+	MinSightings      int
+	MinEROFSSightings int
+	Mounter           SubtreeMounter
 }
 
 type subtreeMeta struct {
@@ -182,13 +190,14 @@ type subtreeEntry struct {
 // directories (and delegates large subtrees to an optional SubtreeMounter such
 // as CladeFS EROFS over ublk) for O(1) read-only bind mounts per action.
 type subtreeCache struct {
-	root          string
-	maxBytes      int64
-	maxEntries    int
-	minLocalFiles int
-	minEROFSFiles int
-	minSightings  int
-	mounter       SubtreeMounter
+	root              string
+	maxBytes          int64
+	maxEntries        int
+	minLocalFiles     int
+	minEROFSFiles     int
+	minSightings      int
+	minEROFSSightings int
+	mounter           SubtreeMounter
 
 	mounterWarned atomic.Bool
 
@@ -227,14 +236,21 @@ func newSubtreeCache(cfg subtreeCacheConfig) (*subtreeCache, error) {
 	if cfg.MinSightings <= 0 {
 		cfg.MinSightings = DefaultMinSubtreeSightings
 	}
+	if cfg.MinEROFSSightings <= 0 {
+		cfg.MinEROFSSightings = DefaultMinEROFSSubtreeSightings
+	}
+	if cfg.MinEROFSSightings < cfg.MinSightings {
+		cfg.MinEROFSSightings = cfg.MinSightings
+	}
 	c := &subtreeCache{
-		root:          cfg.Root,
-		maxBytes:      cfg.MaxBytes,
-		maxEntries:    cfg.MaxEntries,
-		minLocalFiles: cfg.MinLocalFiles,
-		minEROFSFiles: cfg.MinEROFSFiles,
-		minSightings:  cfg.MinSightings,
-		mounter:       cfg.Mounter,
+		root:              cfg.Root,
+		maxBytes:          cfg.MaxBytes,
+		maxEntries:        cfg.MaxEntries,
+		minLocalFiles:     cfg.MinLocalFiles,
+		minEROFSFiles:     cfg.MinEROFSFiles,
+		minSightings:      cfg.MinSightings,
+		minEROFSSightings: cfg.MinEROFSSightings,
+		mounter:           cfg.Mounter,
 		curSightings:  make(map[string]int, 1024),
 		prevSightings: make(map[string]int),
 		order:         list.New(),
@@ -400,13 +416,10 @@ func (c *subtreeCache) TryAcquire(
 	if c == nil || d == nil || IsEmptyDigest(d) {
 		return "", nil, false, nil
 	}
-	if src, rel, _, hit := c.LookupAndPin(d); hit {
-		return src, rel, true, nil
-	}
 
-	// Fast cold-node path: if a large subtree's EROFS image already exists in
-	// CladeFS (published by another cluster node), attach it immediately even on
-	// the first sighting.
+	// Fast path for already-mounted or remote-published CladeFS EROFS images:
+	// O(1) in-memory map lookup when mounted locally, and attaches immediately
+	// on sighting #1 on cold nodes joining an active build.
 	if c.mounter != nil && stats.Files >= c.minEROFSFiles {
 		mountPath, rel, attached, aerr := c.mounter.TryAttachExisting(ctx, d)
 		if aerr == nil && attached {
@@ -418,16 +431,39 @@ func (c *subtreeCache) TryAcquire(
 	}
 
 	key := subtreeKey(d)
-	if c.observeSighting(key) < c.minSightings {
+	if src, rel, _, hit := c.LookupAndPin(d); hit {
+		if c.mounter != nil && stats.Files >= c.minEROFSFiles {
+			if c.observeSighting(key) >= c.minEROFSSightings {
+				mountPath, erel, merr := c.mounter.EnsureMounted(ctx, d, stats, materialize)
+				if merr == nil {
+					rel()
+					return mountPath, erel, true, nil
+				}
+				if errors.Is(merr, ErrSubtreeMountUnavailable) {
+					if c.mounterWarned.CompareAndSwap(false, true) {
+						slog.Info("REAPI: EROFS subtree mounter unavailable, using local immutable subtree cache", "err", merr)
+					}
+				} else {
+					rel()
+					return "", nil, false, merr
+				}
+			}
+		}
+		return src, rel, true, nil
+	}
+
+	sightings := c.observeSighting(key)
+	if sightings < c.minSightings {
 		return "", nil, false, nil
 	}
 	if stats.Files < c.minLocalFiles {
 		return "", nil, false, nil
 	}
 
-	// Large subtrees (>= 256 files): prefer CladeFS EROFS via ublk when
-	// available, falling back cleanly to the local immutable directory cache.
-	if c.mounter != nil && stats.Files >= c.minEROFSFiles {
+	// Large hot subtrees (>= 256 files and >= minEROFSSightings): promote to
+	// CladeFS EROFS via ublk when available, falling back cleanly to the local
+	// immutable directory cache.
+	if c.mounter != nil && stats.Files >= c.minEROFSFiles && sightings >= c.minEROFSSightings {
 		mountPath, rel, merr := c.mounter.EnsureMounted(ctx, d, stats, materialize)
 		if merr == nil {
 			return mountPath, rel, true, nil

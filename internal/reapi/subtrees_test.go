@@ -436,7 +436,10 @@ func TestSubtreeCacheMounterDelegationAndFallback(t *testing.T) {
 	}
 	rel()
 
-	// 2. Large subtree (>=256 files) delegates to SubtreeMounter on sighting #2.
+	// 2. Large subtree (>=256 files) stays in the fast local hardlink cache for
+	// sightings 2..DefaultMinEROFSSubtreeSightings-1 (avoiding EROFS thrashing on
+	// per-target Chromium gen/ trees) and promotes to SubtreeMounter at
+	// DefaultMinEROFSSubtreeSightings.
 	largeStats, _ := cas.GetSubtreeStats(ctx, largeDig)
 	_, _, ok1, err := exec.subtrees.TryAcquire(ctx, largeDig, largeStats, func(bctx context.Context, dst string) error {
 		return exec.materializeDirectory(bctx, largeDig, dst)
@@ -444,13 +447,25 @@ func TestSubtreeCacheMounterDelegationAndFallback(t *testing.T) {
 	if err != nil || ok1 {
 		t.Fatalf("large sighting #1: ok=%v err=%v, want false, nil", ok1, err)
 	}
-	src2, rel2, ok2, err := exec.subtrees.TryAcquire(ctx, largeDig, largeStats, func(bctx context.Context, dst string) error {
+	for i := 2; i < DefaultMinEROFSSubtreeSightings; i++ {
+		srcLocal, relLocal, okLocal, err := exec.subtrees.TryAcquire(ctx, largeDig, largeStats, func(bctx context.Context, dst string) error {
+			return exec.materializeDirectory(bctx, largeDig, dst)
+		})
+		if err != nil || !okLocal || strings.HasPrefix(srcLocal, mounter.baseDir) {
+			t.Fatalf("large sighting #%d: src=%q ok=%v err=%v, want local cache", i, srcLocal, okLocal, err)
+		}
+		relLocal()
+	}
+	if mounter.ensureCalls.Load() != 0 {
+		t.Fatalf("mounter.EnsureMounted calls before threshold = %d, want 0", mounter.ensureCalls.Load())
+	}
+	srcPromoted, relPromoted, okPromoted, err := exec.subtrees.TryAcquire(ctx, largeDig, largeStats, func(bctx context.Context, dst string) error {
 		return exec.materializeDirectory(bctx, largeDig, dst)
 	})
-	if err != nil || !ok2 || !strings.HasPrefix(src2, mounter.baseDir) {
-		t.Fatalf("large sighting #2: src=%q ok=%v err=%v", src2, ok2, err)
+	if err != nil || !okPromoted || !strings.HasPrefix(srcPromoted, mounter.baseDir) {
+		t.Fatalf("large sighting #%d: src=%q ok=%v err=%v", DefaultMinEROFSSubtreeSightings, srcPromoted, okPromoted, err)
 	}
-	rel2()
+	relPromoted()
 	if mounter.ensureCalls.Load() != 1 {
 		t.Fatalf("mounter.EnsureMounted calls = %d, want 1", mounter.ensureCalls.Load())
 	}

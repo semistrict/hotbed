@@ -378,10 +378,17 @@ func (e *Engine) reapiStatusLocked() *pb.REAPIWorkerStatus {
 }
 
 func (e *Engine) reapiActiveCount() int {
-	if e.reapi == nil || e.reapi.executor == nil {
+	if e.reapi == nil {
 		return 0
 	}
-	return int(e.reapi.executor.ActiveCount())
+	n := 0
+	if e.reapi.executor != nil {
+		n += int(e.reapi.executor.ActiveCount())
+	}
+	if e.reapi.server != nil {
+		n += e.reapi.server.ActiveOrRecent(30 * time.Second)
+	}
+	return n
 }
 
 // reapiWorkspaceEnv returns environment variables pointing Chromium siso,

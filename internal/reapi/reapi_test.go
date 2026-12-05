@@ -1082,3 +1082,47 @@ func TestExecuteReturnsMissingPreconditionFailure(t *testing.T) {
 		t.Fatalf("expected MISSING violation for %q, got %+v", wantSubj, pf.GetViolations())
 	}
 }
+
+func TestServerActiveOrRecent(t *testing.T) {
+	cas, err := NewCAS(CASConfig{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := NewServer(ServerConfig{CAS: cas, ExecEnabled: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := srv.ActiveOrRecent(30 * time.Second); got != 0 {
+		t.Fatalf("idle server ActiveOrRecent = %d, want 0", got)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = srv.Serve(ctx, ln) }()
+
+	conn, err := grpc.NewClient(ln.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	capClient := re.NewCapabilitiesClient(conn)
+	if _, err := capClient.GetCapabilities(ctx, &re.GetCapabilitiesRequest{}); err != nil {
+		t.Fatalf("GetCapabilities: %v", err)
+	}
+	if got := srv.ActiveOrRecent(30 * time.Second); got == 0 {
+		t.Fatalf("recently-used server ActiveOrRecent(30s) = 0, want > 0")
+	}
+	if got := srv.ActiveOrRecent(0); got != 0 {
+		t.Fatalf("completed RPC with grace=0 ActiveOrRecent = %d, want 0", got)
+	}
+	// Backdate lastRPCUnixNano past grace to verify clean expiry.
+	srv.lastRPCUnixNano.Store(time.Now().Add(-time.Minute).UnixNano())
+	if got := srv.ActiveOrRecent(30 * time.Second); got != 0 {
+		t.Fatalf("expired grace ActiveOrRecent(30s) = %d, want 0", got)
+	}
+}

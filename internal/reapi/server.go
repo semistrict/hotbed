@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"cloud.google.com/go/longrunning/autogen/longrunningpb"
@@ -121,6 +122,45 @@ type Server struct {
 	// passes hint_peer to cladefsd for <1ms direct peer-to-peer fetches.
 	outputPeersMu sync.RWMutex
 	outputPeers   map[string]string
+
+	// activeRPCs and lastRPCUnixNano track live requester-side gRPC traffic
+	// (e.g. Chromium siso streaming Execute / CAS / AC over vsock -> reapi.sock)
+	// so worker auto-upgrade never restarts mid-build during a brief lull.
+	activeRPCs      atomic.Int64
+	lastRPCUnixNano atomic.Int64
+}
+
+// ActiveOrRecent returns a positive count while any REAPI gRPC RPC or Execute
+// operation is in flight on this server, or while an RPC completed within grace.
+func (s *Server) ActiveOrRecent(grace time.Duration) int {
+	if s == nil {
+		return 0
+	}
+	active := int(s.activeRPCs.Load())
+	s.opsMu.Lock()
+	ops := len(s.ops)
+	s.opsMu.Unlock()
+	if ops > active {
+		active = ops
+	}
+	if active > 0 {
+		return active
+	}
+	if grace > 0 {
+		if last := s.lastRPCUnixNano.Load(); last > 0 && time.Since(time.Unix(0, last)) < grace {
+			return 1
+		}
+	}
+	return 0
+}
+
+func (s *Server) trackRPC() func() {
+	s.activeRPCs.Add(1)
+	s.lastRPCUnixNano.Store(time.Now().UnixNano())
+	return func() {
+		s.lastRPCUnixNano.Store(time.Now().UnixNano())
+		s.activeRPCs.Add(-1)
+	}
 }
 
 const maxOutputPeerEntries = 16384
@@ -186,6 +226,14 @@ func (s *Server) NewGRPCServer() *grpc.Server {
 		grpc.KeepaliveParams(keepalive.ServerParameters{
 			Time:    2 * time.Minute,
 			Timeout: 20 * time.Second,
+		}),
+		grpc.UnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+			defer s.trackRPC()()
+			return handler(ctx, req)
+		}),
+		grpc.StreamInterceptor(func(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+			defer s.trackRPC()()
+			return handler(srv, ss)
 		}),
 	)
 	re.RegisterCapabilitiesServer(gs, s)
