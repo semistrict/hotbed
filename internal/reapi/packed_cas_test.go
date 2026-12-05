@@ -19,6 +19,8 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+
+	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 )
 
 // fakePackedMesh simulates a multi-node cladefsd cladefs.cas.v1 cluster with
@@ -912,5 +914,103 @@ func TestPackedCASFindMissingIgnoresStaleLocalL1AndForgetsOnPeerLoss(t *testing.
 	})
 	if resp2.GetStatus().GetCode() != 0 || resp2.GetResult().GetExitCode() != 0 {
 		t.Fatalf("retry Execute failed: status=%v exit=%d", resp2.GetStatus(), resp2.GetResult().GetExitCode())
+	}
+}
+
+type outagePackedCAS struct {
+	PackedCAS
+	readErr  error
+	flushErr error
+}
+
+func (o *outagePackedCAS) GetBlob(ctx context.Context, d *re.Digest, hintPeer string) ([]byte, error) {
+	if o.readErr != nil {
+		return nil, o.readErr
+	}
+	return o.PackedCAS.GetBlob(ctx, d, hintPeer)
+}
+
+func (o *outagePackedCAS) GetActionResult(ctx context.Context, actionKey [32]byte) ([]byte, error) {
+	if o.readErr != nil {
+		return nil, o.readErr
+	}
+	return o.PackedCAS.GetActionResult(ctx, actionKey)
+}
+
+func (o *outagePackedCAS) Flush(ctx context.Context) error {
+	if o.flushErr != nil {
+		return o.flushErr
+	}
+	return o.PackedCAS.Flush(ctx)
+}
+
+// Verifies hardened cladefsd dc59efab error contracts:
+// - Bucket outages return codes.Unavailable (never NotFound/Internal/FailedPrecondition)
+//   across GetActionResult, BatchReadBlobs, and Executor.RunAction.
+// - Flush preserves codes.DataLoss (damaged local pack dropped blobs during salvage).
+func TestPackedCASPreservesUnavailableAndDataLoss(t *testing.T) {
+	ctx := context.Background()
+	mesh := newFakePackedMesh()
+	node := mesh.addNode("10.0.0.1:9185")
+	outage := &outagePackedCAS{
+		PackedCAS: node,
+		readErr:   status.Error(codes.Unavailable, "bucket unreachable"),
+		flushErr:  status.Error(codes.DataLoss, "damaged local pack dropped blobs"),
+	}
+
+	cas, err := NewCAS(CASConfig{
+		Dir:               t.TempDir(),
+		PackedCASProvider: func() PackedCAS { return outage },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec := newTestExecutor(t, ExecutorConfig{CAS: cas, NodeID: "node-a"})
+	srv, err := NewServer(ServerConfig{CAS: cas, Dispatcher: exec, ExecEnabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, casClient, acClient := serveREAPIFull(t, srv)
+
+	d := DigestBytes([]byte("outage-blob"))
+
+	// 1. GetActionResult preserves codes.Unavailable (retryable, not NotFound/Internal).
+	_, err = acClient.GetActionResult(ctx, &re.GetActionResultRequest{
+		InstanceName: "browsish",
+		ActionDigest: d,
+	})
+	if got := status.Code(err); got != codes.Unavailable {
+		t.Fatalf("GetActionResult during outage = %v, want Unavailable (err=%v)", got, err)
+	}
+
+	// 2. BatchReadBlobs preserves codes.Unavailable per blob item.
+	rdResp, err := casClient.BatchReadBlobs(ctx, &re.BatchReadBlobsRequest{
+		InstanceName: "browsish",
+		Digests:      []*re.Digest{d},
+	})
+	if err != nil {
+		t.Fatalf("BatchReadBlobs RPC failed: %v", err)
+	}
+	if len(rdResp.GetResponses()) != 1 || codes.Code(rdResp.Responses[0].GetStatus().GetCode()) != codes.Unavailable {
+		t.Fatalf("BatchReadBlobs status = %+v, want Unavailable", rdResp.GetResponses())
+	}
+
+	// 3. Executor.RunAction preserves codes.Unavailable (not FailedPrecondition).
+	runResp, err := exec.RunAction(ctx, &pb.RunREAPIActionRequest{
+		InstanceName:     "browsish",
+		ActionDigestHash: d.Hash,
+		ActionDigestSize: d.SizeBytes,
+	})
+	if err != nil {
+		t.Fatalf("RunAction: %v", err)
+	}
+	if got := codes.Code(runResp.GetGrpcCode()); got != codes.Unavailable {
+		t.Fatalf("RunAction during outage grpc_code = %v, want Unavailable (msg=%q)", got, runResp.GetGrpcMessage())
+	}
+
+	// 4. FlushPacked preserves codes.DataLoss (and casErrorCode maps it to DataLoss).
+	ferr := cas.FlushPacked(ctx)
+	if got := casErrorCode(ferr); got != codes.DataLoss {
+		t.Fatalf("FlushPacked DataLoss mapped to %v, want DataLoss (err=%v)", got, ferr)
 	}
 }

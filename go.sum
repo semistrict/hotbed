@@ -244,6 +244,8 @@ github.com/segmentio/encoding v0.5.4 h1:OW1VRern8Nw6ITAtwSZ7Idrl3MXCFwXHPgqESYfv
 github.com/segmentio/encoding v0.5.4/go.mod h1:HS1ZKa3kSN32ZHVZ7ZLPLXWvOVIiZtyJnO1gPH1sKt0=
 github.com/semistrict/cladefs/go v0.0.0-20261205051946-73ead7cf12d8 h1:mNAHQt6DH1IBSR566CPYa+VQrJMo2s6T50R2K78zEGw=
 github.com/semistrict/cladefs/go v0.0.0-20261205051946-73ead7cf12d8/go.mod h1:Dkanzko22daorK2VOjZmKpPDg53/4L8AgcNDP2xZJ8I=
+github.com/semistrict/cladefs/go v0.0.0-20261205055121-dc59efabefc4 h1:Pdn6DnL23ppux9EXyF60raGAa2JmUvyXS7QmXcLREsM=
+github.com/semistrict/cladefs/go v0.0.0-20261205055121-dc59efabefc4/go.mod h1:Dkanzko22daorK2VOjZmKpPDg53/4L8AgcNDP2xZJ8I=
 github.com/sethvargo/go-retry v0.5.0 h1:JYfFKmVJ8ER06GReN1efzc5cm52BrVsFVzmcHiKJwfY=
 github.com/sethvargo/go-retry v0.5.0/go.mod h1:tvsjdKG6xfiCx4LSiUZ06kcv38xvdVQwv8R6/VnnVWg=
 github.com/sirupsen/logrus v1.10.2 h1:G2SED73/qrAu6YwbdxOD6peLkCBI3z7L+ykJFTXJBBo=

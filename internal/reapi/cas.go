@@ -316,6 +316,9 @@ func casErrorCode(err error) codes.Code {
 	if errors.Is(err, ErrInvalidDigest) {
 		return codes.InvalidArgument
 	}
+	if errors.Is(err, ErrNotFound) {
+		return codes.NotFound
+	}
 	if errors.Is(err, context.Canceled) {
 		return codes.Canceled
 	}
@@ -324,7 +327,7 @@ func casErrorCode(err error) codes.Code {
 	}
 	if st, ok := status.FromError(err); ok {
 		switch st.Code() {
-		case codes.InvalidArgument, codes.Canceled, codes.DeadlineExceeded, codes.Unavailable, codes.ResourceExhausted, codes.FailedPrecondition:
+		case codes.InvalidArgument, codes.Canceled, codes.DeadlineExceeded, codes.Unavailable, codes.ResourceExhausted, codes.FailedPrecondition, codes.DataLoss:
 			return st.Code()
 		}
 	}

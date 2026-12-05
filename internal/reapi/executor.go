@@ -376,7 +376,11 @@ func (e *Executor) runInSlot(ctx context.Context, req *pb.RunREAPIActionRequest,
 				return e.missingBlobsError([]string{missingBlobSubject(actionDigest)}, started)
 			}
 			e.cfg.CAS.RecordActionOutcome(true)
-			return e.infraError(codes.FailedPrecondition, fmt.Sprintf("fetch Action %s/%d: %v", actionDigest.Hash, actionDigest.SizeBytes, err), started)
+			code := casErrorCode(err)
+			if code == codes.Internal {
+				code = codes.FailedPrecondition
+			}
+			return e.infraError(code, fmt.Sprintf("fetch Action %s/%d: %v", actionDigest.Hash, actionDigest.SizeBytes, err), started)
 		}
 	}
 	var action re.Action
@@ -396,7 +400,11 @@ func (e *Executor) runInSlot(ctx context.Context, req *pb.RunREAPIActionRequest,
 				return e.missingBlobsError([]string{missingBlobSubject(action.GetCommandDigest())}, started)
 			}
 			e.cfg.CAS.RecordActionOutcome(true)
-			return e.infraError(codes.FailedPrecondition, fmt.Sprintf("fetch Command: %v", err), started)
+			code := casErrorCode(err)
+			if code == codes.Internal {
+				code = codes.FailedPrecondition
+			}
+			return e.infraError(code, fmt.Sprintf("fetch Command: %v", err), started)
 		}
 	}
 	var cmd re.Command
@@ -489,7 +497,7 @@ func (e *Executor) runInSlot(ctx context.Context, req *pb.RunREAPIActionRequest,
 				return e.missingBlobsError(missingErr.Subjects, started)
 			}
 			e.cfg.CAS.RecordActionOutcome(true)
-			code := codes.Internal
+			code := casErrorCode(err)
 			if errors.Is(err, ErrNotFound) {
 				code = codes.FailedPrecondition
 			}

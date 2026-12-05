@@ -305,7 +305,7 @@ func (s *Server) GetActionResult(ctx context.Context, req *re.GetActionResultReq
 		if errors.Is(err, ErrNotFound) {
 			return nil, status.Error(codes.NotFound, "action result not found")
 		}
-		return nil, status.Errorf(codes.Internal, "get action result: %v", err)
+		return nil, status.Errorf(casErrorCode(err), "get action result: %v", err)
 	}
 	out := proto.Clone(ar).(*re.ActionResult)
 	if req.GetInlineStdout() && len(out.StdoutRaw) == 0 && out.StdoutDigest != nil && out.StdoutDigest.SizeBytes <= maxInlineFileBytes {
@@ -483,12 +483,8 @@ func (s *Server) BatchReadBlobs(ctx context.Context, req *re.BatchReadBlobsReque
 			if err != nil {
 				if errors.Is(err, ErrNotFound) {
 					item.Status = &rpcstatus.Status{Code: int32(codes.NotFound), Message: "blob not found"}
-				} else if errors.Is(err, context.Canceled) {
-					item.Status = &rpcstatus.Status{Code: int32(codes.Canceled), Message: err.Error()}
-				} else if errors.Is(err, context.DeadlineExceeded) {
-					item.Status = &rpcstatus.Status{Code: int32(codes.DeadlineExceeded), Message: err.Error()}
 				} else {
-					item.Status = &rpcstatus.Status{Code: int32(codes.Internal), Message: err.Error()}
+					item.Status = &rpcstatus.Status{Code: int32(casErrorCode(err)), Message: err.Error()}
 				}
 				responses[idx] = item
 				return
@@ -533,7 +529,7 @@ func (s *Server) GetTree(req *re.GetTreeRequest, stream re.ContentAddressableSto
 			if errors.Is(err, ErrInvalidDirectory) {
 				return status.Errorf(codes.DataLoss, "%v", err)
 			}
-			return status.Errorf(codes.Internal, "read directory %s: %v", cur.Hash, err)
+			return status.Errorf(casErrorCode(err), "read directory %s: %v", cur.Hash, err)
 		}
 		dirs = append(dirs, dir)
 		for _, sub := range dir.Directories {
@@ -690,7 +686,7 @@ func (s *Server) Read(req *bytestream.ReadRequest, stream bytestream.ByteStream_
 		if errors.Is(err, ErrNotFound) {
 			return status.Error(codes.NotFound, "blob not found")
 		}
-		return status.Errorf(codes.Internal, "open blob: %v", err)
+		return status.Errorf(casErrorCode(err), "open blob: %v", err)
 	}
 	defer rc.Close()
 
