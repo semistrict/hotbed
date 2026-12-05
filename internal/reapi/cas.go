@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -20,6 +21,7 @@ import (
 
 	re "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	"golang.org/x/sync/singleflight"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
 
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
@@ -28,13 +30,18 @@ import (
 // EmptyDigest is the canonical SHA-256 digest of a zero-byte blob.
 var EmptyDigest = &re.Digest{Hash: emptySHA256Hex, SizeBytes: 0}
 
-// CASConfig configures a two-tier (local NVMe L1 + optional R2 L2) CAS and
-// Action Cache store.
+// CASConfig configures a two-tier (local NVMe L1 + optional cladefsd Packed CAS
+// and/or direct R2 L2) CAS and Action Cache store.
 type CASConfig struct {
 	Dir                string
 	Remote             ObjectStore
 	RemotePrefix       string
 	MaxLocalCacheBytes uint64
+	// PackedCASProvider optionally returns the live cladefsd cladefs.cas.v1
+	// client for packed blob & post-pack-durable Action Cache operations.
+	// Blobs <= 48 MiB route through PackedCAS when available; larger blobs and
+	// hosts without [cas] enabled fall back cleanly to Remote.
+	PackedCASProvider func() PackedCAS
 }
 
 // CAS provides two-tier content-addressable blob storage and action caching.
@@ -46,6 +53,11 @@ type CAS struct {
 	remote       ObjectStore
 	remotePrefix string
 	maxBytes     uint64
+
+	packedProvider func() PackedCAS
+	packedMu       sync.Mutex
+	packedUnavail  PackedCAS // if equal to current provider result, [cas] is Unimplemented on this daemon
+	packedWarned   bool
 
 	dlGroup   singleflight.Group
 	ulGroup   singleflight.Group
@@ -120,21 +132,77 @@ func NewCAS(cfg CASConfig) (*CAS, error) {
 		maxBytes = DefaultMaxLocalCacheBytes
 	}
 	c := &CAS{
-		dir:          cfg.Dir,
-		casDir:       casDir,
-		acDir:        acDir,
-		tmpDir:       tmpDir,
-		remote:       cfg.Remote,
-		remotePrefix: prefix,
-		maxBytes:     maxBytes,
-		now:          time.Now,
-		remoteKnown:  make(map[string]time.Time, 4096),
-		touched:      make(map[string]time.Time, 4096),
-		acRemote:     make(map[string]acSighting, 1024),
-		dirs:         newDirCache(defaultDirCacheBytes),
+		dir:            cfg.Dir,
+		casDir:         casDir,
+		acDir:          acDir,
+		tmpDir:         tmpDir,
+		remote:         cfg.Remote,
+		remotePrefix:   prefix,
+		maxBytes:       maxBytes,
+		packedProvider: cfg.PackedCASProvider,
+		now:            time.Now,
+		remoteKnown:    make(map[string]time.Time, 4096),
+		touched:        make(map[string]time.Time, 4096),
+		acRemote:       make(map[string]acSighting, 1024),
+		dirs:           newDirCache(defaultDirCacheBytes),
 	}
 	c.scanLocalUsage()
 	return c, nil
+}
+
+// livePackedCAS returns the active cladefsd PackedCAS client, or nil if none is
+// configured or this daemon build/config returned Unimplemented. Reconnecting to
+// a new cladefsd client instance automatically clears any previous Unimplemented
+// latch so upgrading cladefsd activates Packed CAS without restarting the worker.
+func (c *CAS) livePackedCAS() PackedCAS {
+	if c.packedProvider == nil {
+		return nil
+	}
+	p := c.packedProvider()
+	if p == nil {
+		return nil
+	}
+	c.packedMu.Lock()
+	defer c.packedMu.Unlock()
+	if c.packedUnavail != nil && c.packedUnavail == p {
+		return nil
+	}
+	if c.packedUnavail != nil && c.packedUnavail != p {
+		c.packedUnavail = nil
+		c.packedWarned = false
+	}
+	return p
+}
+
+func (c *CAS) markPackedUnavailable(p PackedCAS, err error) {
+	c.packedMu.Lock()
+	c.packedUnavail = p
+	shouldLog := !c.packedWarned
+	c.packedWarned = true
+	c.packedMu.Unlock()
+	if shouldLog {
+		slog.Info("REAPI: cladefsd packed CAS unavailable, falling back to direct R2", "err", err)
+	}
+}
+
+// HasPackedCAS reports whether cladefsd Packed CAS is currently active.
+func (c *CAS) HasPackedCAS() bool {
+	return c.livePackedCAS() != nil
+}
+
+// FlushPacked flushes any buffered open packs in cladefsd to R2 (no-op when
+// Packed CAS is inactive).
+func (c *CAS) FlushPacked(ctx context.Context) error {
+	p := c.livePackedCAS()
+	if p == nil {
+		return nil
+	}
+	err := p.Flush(ctx)
+	if errors.Is(err, ErrPackedCASUnavailable) {
+		c.markPackedUnavailable(p, err)
+		return nil
+	}
+	return err
 }
 
 // RecordActionOutcome increments worker action execution counters.
@@ -323,12 +391,18 @@ func (c *CAS) ExistsLocal(d *re.Digest) bool {
 	return err == nil && !st.IsDir() && st.Size() == d.SizeBytes
 }
 
-// FindMissing returns the subset of digests not present in L1 or R2.
+// FindMissing returns the subset of digests not present in L1, cladefsd Packed
+// CAS (for <= 48 MiB blobs), or direct R2 (for > 48 MiB blobs or standalone).
 func (c *CAS) FindMissing(ctx context.Context, digests []*re.Digest) ([]*re.Digest, error) {
 	if len(digests) == 0 {
 		return nil, nil
 	}
-	var checkRemote []*re.Digest
+	packed := c.livePackedCAS()
+	var (
+		checkPacked []*re.Digest
+		checkRemote []*re.Digest
+		missing     []*re.Digest
+	)
 	seen := make(map[string]struct{}, len(digests))
 	for _, d := range digests {
 		if err := ValidateDigest(d); err != nil {
@@ -346,27 +420,56 @@ func (c *CAS) FindMissing(ctx context.Context, digests []*re.Digest) ([]*re.Dige
 			c.casHitsLocal.Add(1)
 			continue
 		}
+		if packed != nil && d.SizeBytes <= MaxPackedCASBlobBytes {
+			checkPacked = append(checkPacked, d)
+			continue
+		}
 		if c.remote != nil && c.isRemoteKnown(d) {
 			c.casHitsR2.Add(1)
 			continue
 		}
 		checkRemote = append(checkRemote, d)
 	}
+
+	if len(checkPacked) > 0 {
+		pMissing, err := packed.FindMissingBlobs(ctx, checkPacked)
+		if err != nil {
+			if errors.Is(err, ErrPackedCASUnavailable) {
+				c.markPackedUnavailable(packed, err)
+				for _, d := range checkPacked {
+					if c.remote != nil && c.isRemoteKnown(d) {
+						c.casHitsR2.Add(1)
+						continue
+					}
+					checkRemote = append(checkRemote, d)
+				}
+			} else {
+				return nil, err
+			}
+		} else {
+			hits := len(checkPacked) - len(pMissing)
+			if hits > 0 {
+				c.casHitsR2.Add(uint64(hits))
+			}
+			c.casMisses.Add(uint64(len(pMissing)))
+			missing = append(missing, pMissing...)
+		}
+	}
+
 	if len(checkRemote) == 0 {
-		return nil, nil
+		return missing, nil
 	}
 	if c.remote == nil {
 		c.casMisses.Add(uint64(len(checkRemote)))
-		return checkRemote, nil
+		return append(missing, checkRemote...), nil
 	}
 
 	const maxHeadConcurrency = 128
 	sem := make(chan struct{}, maxHeadConcurrency)
 	var (
-		mu      sync.Mutex
-		wg      sync.WaitGroup
-		missing []*re.Digest
-		first   error
+		mu    sync.Mutex
+		wg    sync.WaitGroup
+		first error
 	)
 	for _, d := range checkRemote {
 		select {
@@ -405,8 +508,9 @@ func (c *CAS) FindMissing(ctx context.Context, digests []*re.Digest) ([]*re.Dige
 	return missing, nil
 }
 
-// EnsureLocal makes sure d exists on local disk (pulling from R2 via
-// singleflight if needed) and returns its local path.
+// EnsureLocal makes sure d exists on local disk (pulling from cladefsd Packed
+// CAS with any peer hint on ctx, or direct R2 for > 48 MiB blobs / standalone,
+// via singleflight) and returns its local path.
 func (c *CAS) EnsureLocal(ctx context.Context, d *re.Digest) (string, error) {
 	if err := ValidateDigest(d); err != nil {
 		return "", err
@@ -420,11 +524,13 @@ func (c *CAS) EnsureLocal(ctx context.Context, d *re.Digest) (string, error) {
 		c.touchFile(p)
 		return p, nil
 	}
-	if c.remote == nil {
+	packed := c.livePackedCAS()
+	if packed == nil && c.remote == nil {
 		c.casMisses.Add(1)
 		return "", ErrNotFound
 	}
 
+	hintPeer := PeerHintFromContext(ctx)
 	sfKey := digestKey(d)
 	resCh := c.dlGroup.DoChan(sfKey, func() (any, error) {
 		if st, err := os.Stat(p); err == nil && !st.IsDir() && st.Size() == d.SizeBytes {
@@ -435,6 +541,36 @@ func (c *CAS) EnsureLocal(ctx context.Context, d *re.Digest) (string, error) {
 		dlCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sharedTransferTimeout)
 		defer cancel()
 
+		if packed != nil && d.SizeBytes <= MaxPackedCASBlobBytes {
+			data, err := packed.GetBlob(dlCtx, d, hintPeer)
+			if err == nil {
+				tmpName, serr := c.stageVerifiedTemp(d, bytes.NewReader(data))
+				if serr != nil {
+					return "", serr
+				}
+				defer func() { _ = os.Remove(tmpName) }()
+				if cerr := c.commitLocal(d, tmpName); cerr != nil {
+					return "", cerr
+				}
+				c.casHitsR2.Add(1)
+				c.casBytesDown.Add(uint64(d.SizeBytes))
+				c.maybeEvictAsync()
+				return p, nil
+			}
+			if errors.Is(err, ErrPackedCASUnavailable) {
+				c.markPackedUnavailable(packed, err)
+			} else {
+				if errors.Is(err, ErrNotFound) {
+					c.casMisses.Add(1)
+				}
+				return "", err
+			}
+		}
+
+		if c.remote == nil {
+			c.casMisses.Add(1)
+			return "", ErrNotFound
+		}
 		rc, _, err := c.remote.Get(dlCtx, c.remoteBlobKey(d))
 		if err != nil {
 			if errors.Is(err, ErrNotFound) {
@@ -455,6 +591,7 @@ func (c *CAS) EnsureLocal(ctx context.Context, d *re.Digest) (string, error) {
 		c.markRemoteKnown(d)
 		c.casHitsR2.Add(1)
 		c.casBytesDown.Add(uint64(d.SizeBytes))
+		c.maybeEvictAsync()
 		return p, nil
 	})
 	select {
@@ -606,7 +743,8 @@ func commitImmutableFile(tmpPath, dstPath string) (created bool, err error) {
 	return true, nil
 }
 
-// PutBytes verifies and stores data under d (or computes d if nil) in L1 + R2.
+// PutBytes verifies and stores data under d (or computes d if nil) in cladefsd
+// Packed CAS (<= 48 MiB, 0ms R2 wait) or direct R2, plus L1.
 func (c *CAS) PutBytes(ctx context.Context, d *re.Digest, data []byte) (*re.Digest, error) {
 	actual := DigestBytes(data)
 	if d != nil {
@@ -620,10 +758,151 @@ func (c *CAS) PutBytes(ctx context.Context, d *re.Digest, data []byte) (*re.Dige
 	if IsEmptyDigest(actual) {
 		return EmptyDigest, nil
 	}
+	if c.ExistsLocal(actual) && (c.livePackedCAS() == nil || actual.SizeBytes > MaxPackedCASBlobBytes || c.isRemoteKnown(actual)) {
+		c.noteStored(actual)
+		return actual, nil
+	}
+	if packed := c.livePackedCAS(); packed != nil && actual.SizeBytes <= MaxPackedCASBlobBytes {
+		err := packed.PutBlob(ctx, actual, data)
+		if err == nil {
+			c.markRemoteKnown(actual)
+			c.casUploads.Add(1)
+			c.casBytesUp.Add(uint64(actual.SizeBytes))
+			if err := c.commitBytesLocal(actual, data); err != nil {
+				return nil, err
+			}
+			c.maybeEvictAsync()
+			return actual, nil
+		}
+		if errors.Is(err, ErrPackedCASUnavailable) {
+			c.markPackedUnavailable(packed, err)
+		} else {
+			return nil, err
+		}
+	}
 	if err := c.PutReader(ctx, actual, bytes.NewReader(data)); err != nil {
 		return nil, err
 	}
 	return actual, nil
+}
+
+// BatchPutBytes stores multiple verified blobs, using cladefsd's group-commit
+// BatchPutBlobs RPC for <= 48 MiB blobs when Packed CAS is active.
+func (c *CAS) BatchPutBytes(ctx context.Context, items []PackedBlobItem) []PackedBlobStatus {
+	statuses := make([]PackedBlobStatus, len(items))
+	packed := c.livePackedCAS()
+	var (
+		packedIdx   []int
+		packedBatch []PackedBlobItem
+		fallbackIdx []int
+	)
+	for i, it := range items {
+		actual := DigestBytes(it.Data)
+		if it.Digest != nil {
+			if err := ValidateDigest(it.Digest); err != nil {
+				statuses[i] = PackedBlobStatus{Digest: it.Digest, Code: codes.InvalidArgument, Message: err.Error()}
+				continue
+			}
+			if it.Digest.Hash != actual.Hash || it.Digest.SizeBytes != actual.SizeBytes {
+				statuses[i] = PackedBlobStatus{
+					Digest:  it.Digest,
+					Code:    codes.InvalidArgument,
+					Message: fmt.Sprintf("digest mismatch: expected %s/%d, got %s/%d", it.Digest.Hash, it.Digest.SizeBytes, actual.Hash, actual.SizeBytes),
+				}
+				continue
+			}
+		}
+		if IsEmptyDigest(actual) {
+			statuses[i] = PackedBlobStatus{Digest: actual, Code: codes.OK}
+			continue
+		}
+		if c.ExistsLocal(actual) && (packed == nil || actual.SizeBytes > MaxPackedCASBlobBytes || c.isRemoteKnown(actual)) {
+			c.noteStored(actual)
+			statuses[i] = PackedBlobStatus{Digest: actual, Code: codes.OK}
+			continue
+		}
+		if packed != nil && actual.SizeBytes <= MaxPackedCASBlobBytes {
+			packedIdx = append(packedIdx, i)
+			packedBatch = append(packedBatch, PackedBlobItem{Digest: actual, Data: it.Data})
+		} else {
+			fallbackIdx = append(fallbackIdx, i)
+		}
+	}
+
+	if len(packedBatch) > 0 {
+		res, err := packed.BatchPutBlobs(ctx, packedBatch)
+		if err != nil {
+			if errors.Is(err, ErrPackedCASUnavailable) {
+				c.markPackedUnavailable(packed, err)
+				fallbackIdx = append(fallbackIdx, packedIdx...)
+			} else {
+				code := codes.Internal
+				if errors.Is(err, context.Canceled) {
+					code = codes.Canceled
+				} else if errors.Is(err, context.DeadlineExceeded) {
+					code = codes.DeadlineExceeded
+				}
+				for _, idx := range packedIdx {
+					statuses[idx] = PackedBlobStatus{Digest: items[idx].Digest, Code: code, Message: err.Error()}
+				}
+			}
+		} else {
+			for j, st := range res {
+				origIdx := packedIdx[j]
+				if st.Code != codes.OK {
+					statuses[origIdx] = st
+					continue
+				}
+				it := packedBatch[j]
+				c.markRemoteKnown(it.Digest)
+				c.casUploads.Add(1)
+				c.casBytesUp.Add(uint64(it.Digest.SizeBytes))
+				if err := c.commitBytesLocal(it.Digest, it.Data); err != nil {
+					statuses[origIdx] = PackedBlobStatus{Digest: it.Digest, Code: codes.Internal, Message: err.Error()}
+					continue
+				}
+				statuses[origIdx] = PackedBlobStatus{Digest: it.Digest, Code: codes.OK}
+			}
+			c.maybeEvictAsync()
+		}
+	}
+
+	for _, idx := range fallbackIdx {
+		it := items[idx]
+		if _, err := c.PutBytes(ctx, it.Digest, it.Data); err != nil {
+			code := codes.InvalidArgument
+			if errors.Is(err, context.Canceled) {
+				code = codes.Canceled
+			} else if errors.Is(err, context.DeadlineExceeded) {
+				code = codes.DeadlineExceeded
+			}
+			statuses[idx] = PackedBlobStatus{Digest: it.Digest, Code: code, Message: err.Error()}
+		} else {
+			statuses[idx] = PackedBlobStatus{Digest: it.Digest, Code: codes.OK}
+		}
+	}
+	return statuses
+}
+
+func (c *CAS) commitBytesLocal(d *re.Digest, data []byte) error {
+	tmp, err := os.CreateTemp(c.tmpDir, "blob-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer func() { _ = os.Remove(tmpName) }()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o444); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return c.commitLocal(d, tmpName)
 }
 
 // CacheBlobLocal verifies that data matches d and writes it to L1 only (without
@@ -683,7 +962,7 @@ func (c *CAS) PutReader(ctx context.Context, d *re.Digest, r io.Reader) error {
 		return nil
 	}
 
-	if c.ExistsLocal(d) {
+	if c.ExistsLocal(d) && (c.livePackedCAS() == nil || d.SizeBytes > MaxPackedCASBlobBytes || c.isRemoteKnown(d)) {
 		// Still verify the incoming stream matches d.
 		h := sha256.New()
 		n, err := io.Copy(h, r)
@@ -728,7 +1007,7 @@ func (c *CAS) PutStream(ctx context.Context, r io.Reader) (*re.Digest, error) {
 	if IsEmptyDigest(d) {
 		return EmptyDigest, nil
 	}
-	if c.ExistsLocal(d) {
+	if c.ExistsLocal(d) && (c.livePackedCAS() == nil || d.SizeBytes > MaxPackedCASBlobBytes || c.isRemoteKnown(d)) {
 		c.noteStored(d)
 		return d, nil
 	}
@@ -748,10 +1027,33 @@ func (c *CAS) noteStored(d *re.Digest) {
 }
 
 // publishStaged makes the staged, verified temp file tmpName durable as d.
-// Write-through: it uploads to R2 BEFORE publishing to L1 so concurrent
-// FindMissingBlobs or worker restarts can never observe an L1-only blob that
-// other fleet workers cannot fetch from R2.
+// For <= 48 MiB blobs when cladefsd Packed CAS is active, it writes locally to
+// cladefsd (0ms synchronous R2 wait, immediately visible via peer mesh) before
+// publishing to L1. Otherwise it uploads write-through to direct R2 first so
+// L1 never exposes blobs invisible to other workers.
 func (c *CAS) publishStaged(ctx context.Context, d *re.Digest, tmpName string) error {
+	if packed := c.livePackedCAS(); packed != nil && d.SizeBytes <= MaxPackedCASBlobBytes {
+		data, err := os.ReadFile(tmpName)
+		if err != nil {
+			return err
+		}
+		err = packed.PutBlob(ctx, d, data)
+		if err == nil {
+			c.markRemoteKnown(d)
+			c.casUploads.Add(1)
+			c.casBytesUp.Add(uint64(d.SizeBytes))
+			if err := c.commitLocal(d, tmpName); err != nil {
+				return err
+			}
+			c.maybeEvictAsync()
+			return nil
+		}
+		if errors.Is(err, ErrPackedCASUnavailable) {
+			c.markPackedUnavailable(packed, err)
+		} else {
+			return err
+		}
+	}
 	if c.remote != nil {
 		if err := c.uploadFileToRemote(ctx, d, tmpName); err != nil {
 			return err
@@ -873,7 +1175,8 @@ func (c *CAS) uploadFileToRemote(ctx context.Context, d *re.Digest, srcPath stri
 }
 
 // GetActionResult fetches a cached ActionResult for (instance, actionDigest)
-// from L1 or R2. Returns ErrNotFound on cache miss.
+// from L1, cladefsd Packed CAS (owner peer -> R2 _cas/ac/), or direct R2.
+// Returns ErrNotFound on cache miss.
 func (c *CAS) GetActionResult(ctx context.Context, instance string, actionDigest *re.Digest) (*re.ActionResult, error) {
 	if err := ValidateDigest(actionDigest); err != nil {
 		return nil, err
@@ -885,6 +1188,27 @@ func (c *CAS) GetActionResult(ctx context.Context, instance string, actionDigest
 			c.acHits.Add(1)
 			c.touchFile(localPath)
 			return &ar, nil
+		}
+	}
+	if packed := c.livePackedCAS(); packed != nil {
+		raw, err := packed.GetActionResult(ctx, packedActionKey(instance, actionDigest))
+		if err == nil {
+			var ar re.ActionResult
+			if uerr := proto.Unmarshal(raw, &ar); uerr != nil {
+				c.acMisses.Add(1)
+				return nil, ErrNotFound
+			}
+			_ = c.writeLocalAC(localPath, raw)
+			c.acHits.Add(1)
+			return &ar, nil
+		}
+		if errors.Is(err, ErrPackedCASUnavailable) {
+			c.markPackedUnavailable(packed, err)
+		} else {
+			if errors.Is(err, ErrNotFound) {
+				c.acMisses.Add(1)
+			}
+			return nil, err
 		}
 	}
 	if c.remote == nil {
@@ -914,13 +1238,25 @@ func (c *CAS) GetActionResult(ctx context.Context, instance string, actionDigest
 	return &ar, nil
 }
 
-// PutActionResult stores res in R2 first (write-through) and then in L1 Action
-// Cache. It skips the R2 write when this CAS already saw R2 hold these exact
-// bytes for the key (a repeated UpdateActionResult, or a result it fetched).
+// PutActionResult stores res through cladefsd Packed CAS (0ms R2 wait; served
+// immediately at owner peer and written to R2 only after all referenced output
+// packs land so R2 AC entries never dangle) or write-through to direct R2, plus
+// L1 Action Cache.
 func (c *CAS) PutActionResult(ctx context.Context, instance string, actionDigest *re.Digest, res *re.ActionResult) error {
 	raw, err := marshalActionResult(actionDigest, res)
 	if err != nil {
 		return err
+	}
+	if packed := c.livePackedCAS(); packed != nil {
+		err := packed.PutActionResult(ctx, packedActionKey(instance, actionDigest), raw, collectPackedActionOutputs(res))
+		if err == nil {
+			return c.writeLocalAC(c.localACPath(instance, actionDigest), raw)
+		}
+		if errors.Is(err, ErrPackedCASUnavailable) {
+			c.markPackedUnavailable(packed, err)
+		} else {
+			return err
+		}
 	}
 	if c.remote != nil {
 		key := c.remoteACKey(instance, actionDigest)

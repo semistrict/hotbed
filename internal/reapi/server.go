@@ -115,7 +115,15 @@ type Server struct {
 
 	opsMu sync.Mutex
 	ops   map[string]*inFlightOp
+
+	// outputPeers remembers the WorkerPeerAddr that produced recently returned
+	// non-inlined outputs so siso's immediate BatchReadBlobs / ByteStream.Read
+	// passes hint_peer to cladefsd for <1ms direct peer-to-peer fetches.
+	outputPeersMu sync.RWMutex
+	outputPeers   map[string]string
 }
+
+const maxOutputPeerEntries = 16384
 
 // NewServer constructs a REAPI v2 Server backed by cfg.CAS and cfg.Dispatcher.
 func NewServer(cfg ServerConfig) (*Server, error) {
@@ -129,7 +137,36 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		requesterPeerAddr: cfg.RequesterPeerAddr,
 		execEnabled:       cfg.ExecEnabled && cfg.Dispatcher != nil,
 		ops:               make(map[string]*inFlightOp),
+		outputPeers:       make(map[string]string, 1024),
 	}, nil
+}
+
+func (s *Server) rememberOutputPeers(ar *re.ActionResult, peerAddr string) {
+	if peerAddr == "" || ar == nil {
+		return
+	}
+	digests := collectPackedActionOutputs(ar)
+	if len(digests) == 0 {
+		return
+	}
+	s.outputPeersMu.Lock()
+	if len(s.outputPeers)+len(digests) > maxOutputPeerEntries {
+		clear(s.outputPeers)
+	}
+	for _, d := range digests {
+		s.outputPeers[digestKey(d)] = peerAddr
+	}
+	s.outputPeersMu.Unlock()
+}
+
+func (s *Server) lookupOutputPeer(d *re.Digest) string {
+	if d == nil {
+		return ""
+	}
+	s.outputPeersMu.RLock()
+	peer := s.outputPeers[digestKey(d)]
+	s.outputPeersMu.RUnlock()
+	return peer
 }
 
 // NewGRPCServer creates a configured gRPC server with all REAPI v2 services
@@ -278,6 +315,36 @@ func (s *Server) BatchUpdateBlobs(ctx context.Context, req *re.BatchUpdateBlobsR
 	if len(reqs) == 0 {
 		return &re.BatchUpdateBlobsResponse{Responses: responses}, nil
 	}
+	if s.cas.HasPackedCAS() {
+		// Group-commit path: decompress up front and send one batched RPC to
+		// cladefsd Packed CAS instead of N individual RPCs.
+		var (
+			items []PackedBlobItem
+			idxs  []int
+		)
+		for i, r := range reqs {
+			data, err := decompressBytes(r.GetCompressor(), r.GetData())
+			if err != nil {
+				responses[i] = &re.BatchUpdateBlobsResponse_Response{
+					Digest: r.GetDigest(),
+					Status: &rpcstatus.Status{Code: int32(codes.InvalidArgument), Message: err.Error()},
+				}
+				continue
+			}
+			items = append(items, PackedBlobItem{Digest: r.GetDigest(), Data: data})
+			idxs = append(idxs, i)
+		}
+		if len(items) > 0 {
+			sts := s.cas.BatchPutBytes(ctx, items)
+			for j, st := range sts {
+				responses[idxs[j]] = &re.BatchUpdateBlobsResponse_Response{
+					Digest: items[j].Digest,
+					Status: &rpcstatus.Status{Code: int32(st.Code), Message: st.Message},
+				}
+			}
+		}
+		return &re.BatchUpdateBlobsResponse{Responses: responses}, nil
+	}
 	workers := min(len(reqs), batchBlobConcurrency)
 	sem := make(chan struct{}, workers)
 	var wg sync.WaitGroup
@@ -360,7 +427,11 @@ func (s *Server) BatchReadBlobs(ctx context.Context, req *re.BatchReadBlobsReque
 			defer wg.Done()
 			defer func() { <-sem }()
 			item := &re.BatchReadBlobsResponse_Response{Digest: dig}
-			raw, err := s.cas.GetBytes(ctx, dig)
+			readCtx := ctx
+			if peer := s.lookupOutputPeer(dig); peer != "" {
+				readCtx = WithPeerHint(readCtx, peer)
+			}
+			raw, err := s.cas.GetBytes(readCtx, dig)
 			if err != nil {
 				if errors.Is(err, ErrNotFound) {
 					item.Status = &rpcstatus.Status{Code: int32(codes.NotFound), Message: "blob not found"}
@@ -562,7 +633,11 @@ func (s *Server) Read(req *bytestream.ReadRequest, stream bytestream.ByteStream_
 		return status.Error(codes.InvalidArgument, err.Error())
 	}
 
-	rc, err := s.cas.Open(ctx, res.digest)
+	readCtx := ctx
+	if peer := s.lookupOutputPeer(res.digest); peer != "" {
+		readCtx = WithPeerHint(readCtx, peer)
+	}
+	rc, err := s.cas.Open(readCtx, res.digest)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return status.Error(codes.NotFound, "blob not found")
@@ -891,6 +966,9 @@ func (s *Server) Execute(req *re.ExecuteRequest, stream re.Execution_ExecuteServ
 			}
 		}
 	} else if !s.executedHere(resp) {
+		if wp := resp.GetWorkerPeerAddr(); wp != "" {
+			s.rememberOutputPeers(&ar, wp)
+		}
 		// Warm requester's L1 with small outputs inlined by the executing worker
 		// so siso's immediate BatchReadBlobs/ByteStream.Read of .d and small .o
 		// files hits L1 in 0ms without a cross-region R2 round-trip.

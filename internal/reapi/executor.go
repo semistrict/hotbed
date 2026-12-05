@@ -353,6 +353,9 @@ func (e *Executor) runInSlot(ctx context.Context, req *pb.RunREAPIActionRequest,
 	}()
 
 	started := time.Now()
+	if peer := req.GetRequesterPeerAddr(); peer != "" {
+		ctx = WithPeerHint(ctx, peer)
+	}
 	meta := &re.ExecutedActionMetadata{
 		Worker:               e.workerLabel(),
 		QueuedTimestamp:      timestamppb.New(started),

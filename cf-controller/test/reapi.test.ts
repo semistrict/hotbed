@@ -64,28 +64,34 @@ describe("sweepReapiCache", () => {
 	const nowMs = Date.UTC(2026, 11, 4, 12, 0, 0);
 	const dayMs = 86_400_000;
 
-	it("sweeps only expired objects under _reapi/v2/ and leaves CladeFS cells untouched", async () => {
+	it("sweeps expired objects under _reapi/v2/ and _cas/ and leaves CladeFS cells untouched", async () => {
 		const { bucket, map, deleted } = fakeR2Bucket([
 			{ key: "_reapi/v2/cas/sha256/aa/old-100", size: 100, uploadedMs: nowMs - 20 * dayMs },
 			{ key: "_reapi/v2/ac/browsish/sha256/bb/old-50", size: 50, uploadedMs: nowMs - 15 * dayMs },
 			{ key: "_reapi/v2/cas/sha256/cc/fresh-200", size: 200, uploadedMs: nowMs - 2 * dayMs },
+			{ key: "_cas/packs/old-pack.casp", size: 400, uploadedMs: nowMs - 18 * dayMs },
+			{ key: "_cas/ac/old-ac", size: 75, uploadedMs: nowMs - 16 * dayMs },
+			{ key: "_cas/packs/fresh-pack.casp", size: 300, uploadedMs: nowMs - 1 * dayMs },
 			{ key: "00000001/00000002/cell-meta", size: 999, uploadedMs: nowMs - 90 * dayMs },
 		]);
 
 		const dry = await sweepReapiCache(bucket, { dryRun: true, maxAgeDays: 14, nowMs });
-		expect(dry.scannedObjects).toBe(3);
-		expect(dry.deletedObjects).toBe(2);
-		expect(dry.deletedBytes).toBe(150);
+		expect(dry.scannedObjects).toBe(6);
+		expect(dry.deletedObjects).toBe(4);
+		expect(dry.deletedBytes).toBe(625);
 		expect(deleted).toEqual([]);
 
 		const live = await sweepReapiCache(bucket, { dryRun: false, maxAgeDays: 14, nowMs });
-		expect(live.deletedObjects).toBe(2);
-		expect(live.deletedBytes).toBe(150);
+		expect(live.deletedObjects).toBe(4);
+		expect(live.deletedBytes).toBe(625);
 		expect(deleted.sort()).toEqual([
+			"_cas/ac/old-ac",
+			"_cas/packs/old-pack.casp",
 			"_reapi/v2/ac/browsish/sha256/bb/old-50",
 			"_reapi/v2/cas/sha256/aa/old-100",
 		]);
 		expect(map.has("_reapi/v2/cas/sha256/cc/fresh-200")).toBe(true);
+		expect(map.has("_cas/packs/fresh-pack.casp")).toBe(true);
 		expect(map.has("00000001/00000002/cell-meta")).toBe(true);
 	});
 

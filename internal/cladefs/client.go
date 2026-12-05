@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,9 +16,11 @@ import (
 	"syscall"
 	"time"
 
+	casv1 "github.com/semistrict/cladefs/go/cas/v1"
 	cladefsdv1 "github.com/semistrict/cladefs/go/cladefsd/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
 
@@ -104,15 +107,19 @@ func (r CellRef) CellID() string {
 	return FormatCellID(r.Tenant, r.Cell)
 }
 
-// Store manages hotbed cells through cladefsd's (tenant, cell) control API.
+// Store manages hotbed cells through cladefsd's (tenant, cell) control API
+// and optionally exposes cladefsd's Packed CAS service (cladefs.cas.v1) on the
+// same control socket.
 type Store struct {
-	cfg      Config
-	roots    []string
-	api      cladefsdv1.CladefsdClient
-	health   healthpb.HealthClient
-	closer   io.Closer
-	vmSock   string
-	nextRoot atomic.Uint64
+	cfg       Config
+	roots     []string
+	api       cladefsdv1.CladefsdClient
+	cas       casv1.CasClient
+	health    healthpb.HealthClient
+	closer    io.Closer
+	casCloser io.Closer
+	vmSock    string
+	nextRoot  atomic.Uint64
 }
 
 // Open connects to cladefsd at cfg.ControlSock, checks health, ensures any
@@ -138,6 +145,22 @@ func Open(ctx context.Context, cfg Config, dialOpts ...grpc.DialOption) (*Store,
 	if err != nil {
 		_ = client.Close()
 		return nil, err
+	}
+	casDial := func(dctx context.Context, _ string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(dctx, "unix", cfg.ControlSock)
+	}
+	casOpts := append([]grpc.DialOption{
+		grpc.WithContextDialer(casDial),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultCallOptions(
+			grpc.MaxCallRecvMsgSize(cladefsdv1.MaxMessageBytes),
+			grpc.MaxCallSendMsgSize(cladefsdv1.MaxMessageBytes),
+		),
+	}, dialOpts...)
+	if casConn, cerr := grpc.NewClient("passthrough:///cladefsd-cas", casOpts...); cerr == nil {
+		s.cas = casv1.NewCasClient(casConn)
+		s.casCloser = casConn
 	}
 	return s, nil
 }
@@ -200,12 +223,29 @@ func NewStore(ctx context.Context, cfg Config, api cladefsdv1.CladefsdClient, he
 	}, nil
 }
 
-// Close closes the underlying gRPC connection.
+// Close closes the underlying gRPC connections.
 func (s *Store) Close() error {
-	if s.closer != nil {
-		return s.closer.Close()
+	var firstErr error
+	if s.casCloser != nil {
+		if err := s.casCloser.Close(); err != nil {
+			firstErr = err
+		}
 	}
-	return nil
+	if s.closer != nil {
+		if err := s.closer.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// CasClient returns the cladefs.cas.v1 gRPC client connected to this daemon's
+// control socket, or nil when constructed without a CAS connection.
+func (s *Store) CasClient() casv1.CasClient {
+	if s == nil {
+		return nil
+	}
+	return s.cas
 }
 
 // VMSock returns the VM socket path Firecracker should connect to.

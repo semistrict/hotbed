@@ -337,6 +337,21 @@ if peer_addr:
         f"tls_dir = {json.dumps(tls_dir)}",
         "",
     ])
+# Enable cladefsd Packed CAS (cladefs.cas.v1, board 15894) when the installed
+# machined binary includes it; older cladefsd builds reject unknown [cas].
+try:
+    with open("/usr/local/bin/machined", "rb") as mf:
+        has_packed_cas = b"cladefs.cas.v1" in mf.read()
+except OSError:
+    has_packed_cas = False
+if has_packed_cas:
+    lines.extend([
+        "[cas]",
+        "enabled = true",
+        "disk_bytes = \\"32GiB\\"",
+        "memory_bytes = \\"512MiB\\"",
+        "",
+    ])
 lines.extend([
     "[telemetry]",
     "metrics = \\"127.0.0.1:9184\\"",

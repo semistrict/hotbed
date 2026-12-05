@@ -128,11 +128,22 @@ func (e *Engine) startREAPI() (*workerREAPI, error) {
 	if rcfg != nil && rcfg.MaxLocalCacheBytes != nil {
 		maxLocalBytes = *rcfg.MaxLocalCacheBytes
 	}
+	var packedCASProvider func() reapi.PackedCAS
+	if b := e.cladefs(); b != nil {
+		packedCASProvider = func() reapi.PackedCAS {
+			st := b.currentStore()
+			if st == nil {
+				return nil
+			}
+			return reapi.NewCladeFSPackedCAS(st.CasClient())
+		}
+	}
 	cas, err := reapi.NewCAS(reapi.CASConfig{
 		Dir:                reapiDir,
 		Remote:             objStore,
 		RemotePrefix:       remotePrefix,
 		MaxLocalCacheBytes: maxLocalBytes,
+		PackedCASProvider:  packedCASProvider,
 	})
 	if err != nil {
 		return nil, err
