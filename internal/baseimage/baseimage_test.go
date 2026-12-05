@@ -439,7 +439,9 @@ func TestRunnerSpecUbuntu2404(t *testing.T) {
 		"URIs: http://ports.ubuntu.com/ubuntu-ports/",
 		"/etc/udev/rules.d",
 		"udevadm",
-		"nodejs",
+		"rsync",
+		"node_ver=v20.20.2",
+		"node --version | grep -q '^v20\\.'",
 		"docker.io",
 		"rustup",
 	} {

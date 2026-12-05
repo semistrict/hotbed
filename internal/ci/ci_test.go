@@ -304,3 +304,72 @@ jobs:
 		t.Fatalf("version.txt output = %q, want v2", res.Outputs["ver"])
 	}
 }
+
+// Regression test for board 16082 & post-action STATE propagation:
+// RUNNER_TOOL_CACHE is populated and dual-entrypoint Node actions (like
+// pnpm/action-setup) receive STATE_* saved during main when their post hook runs.
+func TestNodeActionPostHookReceivesSavedStateAndToolCache(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not installed in test environment")
+	}
+	tmp := t.TempDir()
+	actDir := filepath.Join(tmp, ".github", "actions", "dual")
+	if err := os.MkdirAll(actDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(actDir, "action.yml"), []byte(`
+name: Dual
+runs:
+  using: node20
+  main: index.js
+  post: index.js
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(actDir, "index.js"), []byte(`
+const fs = require("fs");
+if (!process.env.RUNNER_TOOL_CACHE) {
+  console.error("missing RUNNER_TOOL_CACHE");
+  process.exit(1);
+}
+if (process.env.STATE_isPost === "true") {
+  fs.appendFileSync("phases.log", "post\n");
+} else {
+  fs.appendFileSync(process.env.GITHUB_STATE, "isPost=true\n");
+  fs.appendFileSync("phases.log", "main\n");
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wfYAML := `
+name: NodePost
+on: push
+jobs:
+  run:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: ./.github/actions/dual
+`
+	var stdout, stderr bytes.Buffer
+	res := ExecuteJob(context.Background(), JobSpec{
+		RunID:        "ci-node-1",
+		JobID:        "ci-node-1/run",
+		JobKey:       "run",
+		Attempt:      1,
+		Repo:         "semistrict/hotbed",
+		Ref:          "refs/heads/main",
+		Event:        "push",
+		WorkflowYAML: wfYAML,
+		WorkDir:      tmp,
+	}, &stdout, &stderr)
+	if res.Conclusion != "success" {
+		t.Fatalf("conclusion = %q (err=%q)\nstdout:\n%s\nstderr:\n%s", res.Conclusion, res.ErrorMsg, stdout.String(), stderr.String())
+	}
+	got, err := os.ReadFile(filepath.Join(tmp, "phases.log"))
+	if err != nil {
+		t.Fatalf("read phases.log: %v", err)
+	}
+	if string(got) != "main\npost\n" {
+		t.Fatalf("phases.log = %q, want %q", string(got), "main\npost\n")
+	}
+}

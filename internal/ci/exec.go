@@ -230,6 +230,8 @@ func ExecuteJob(ctx context.Context, spec JobSpec, stdout, stderr io.Writer) Job
 		artDir = filepath.Join(workDir, ".hotbed", "ci-artifacts", sanitizeKey(spec.RunID))
 	}
 	actionDir := filepath.Join(workDir, ".hotbed", "ci-actions")
+	toolCacheDir := filepath.Join(workDir, ".hotbed", "ci-tool-cache")
+	_ = os.MkdirAll(toolCacheDir, 0o755)
 
 	needsMap := map[string]any{}
 	for dep, nc := range spec.Needs {
@@ -239,7 +241,7 @@ func ExecuteJob(ctx context.Context, spec JobSpec, stdout, stderr io.Writer) Job
 		}
 	}
 
-	jobEnv := buildJobEnv(spec, wf.Name, ghRepo, workDir, tempDir)
+	jobEnv := buildJobEnv(spec, wf.Name, ghRepo, workDir, tempDir, toolCacheDir)
 	evalData := map[string]any{
 		"github": map[string]any{
 			"repository": ghRepo,
@@ -253,10 +255,11 @@ func ExecuteJob(ctx context.Context, spec JobSpec, stdout, stderr io.Writer) Job
 			"workspace":  workDir,
 		},
 		"runner": map[string]any{
-			"os":   runnerOS(),
-			"arch": runnerArch(),
-			"name": "hotbed",
-			"temp": tempDir,
+			"os":         runnerOS(),
+			"arch":       runnerArch(),
+			"name":       "hotbed",
+			"temp":       tempDir,
+			"tool_cache": toolCacheDir,
 		},
 		"matrix":   spec.Matrix,
 		"needs":    needsMap,
@@ -301,6 +304,9 @@ func ExecuteJob(ctx context.Context, spec JobSpec, stdout, stderr io.Writer) Job
 	if strings.TrimSpace(jobDef.If) != "" {
 		if ok, err := EvalCondition(jobDef.If, jr.evalCtx); err == nil && !ok {
 			jr.printf("[hotbed/ci] job skipped by if condition: %s\n", jobDef.If)
+			if jr.resolvedSHA == "" && spec.RepoURL != "" {
+				jr.setResolvedSHA(gitRemoteRefSHA(ctx, spec.RepoURL, spec.Ref))
+			}
 			res.Conclusion = "skipped"
 			res.SHA = jr.resolvedSHA
 			return res
@@ -859,6 +865,28 @@ func gitHeadSHA(ctx context.Context, dir string) string {
 	return ""
 }
 
+func gitRemoteRefSHA(ctx context.Context, repoURL, ref string) string {
+	repoURL = strings.TrimSpace(repoURL)
+	if repoURL == "" {
+		return ""
+	}
+	target := strings.TrimSpace(ref)
+	if target == "" {
+		target = "HEAD"
+	}
+	out, err := runGit(ctx, "", "ls-remote", repoURL, target)
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 1 && isFullCommitSHA(fields[0]) {
+			return fields[0]
+		}
+	}
+	return ""
+}
+
 func resolveGitHubRepository(spec JobSpec) string {
 	if s := strings.TrimSpace(spec.GitHubRepo); s != "" {
 		return s
@@ -1083,24 +1111,36 @@ func (jr *jobRunner) runNodeAction(ctx context.Context, actionDir string, meta *
 	}
 	env["GITHUB_ACTION_PATH"] = actionDir
 
-	runJS := func(rctx context.Context, rel string) error {
+	runJS := func(rctx context.Context, rel string, withLatestState bool) error {
 		if rel == "" {
 			return nil
 		}
+		runEnv := copyStrMap(env)
+		if withLatestState {
+			for k, v := range jr.jobEnv {
+				runEnv[k] = v
+			}
+			if len(jr.extraPath) > 0 {
+				runEnv["PATH"] = strings.Join(jr.extraPath, string(os.PathListSeparator)) + string(os.PathListSeparator) + runEnv["PATH"]
+			}
+			for k, v := range jr.stepStates {
+				runEnv["STATE_"+k] = v
+			}
+		}
 		cmd := exec.CommandContext(rctx, nodeBin, filepath.Join(actionDir, rel))
 		cmd.Dir = jr.workDir
-		return jr.runCmd(rctx, cmd, env, nil)
+		return jr.runCmd(rctx, cmd, runEnv, nil)
 	}
 	if meta.Runs.Pre != "" {
-		if err := runJS(ctx, meta.Runs.Pre); err != nil {
+		if err := runJS(ctx, meta.Runs.Pre, false); err != nil {
 			return err
 		}
 	}
 	if meta.Runs.Post != "" {
 		postRel := meta.Runs.Post
-		jr.postHooks = append(jr.postHooks, func(pctx context.Context) error { return runJS(pctx, postRel) })
+		jr.postHooks = append(jr.postHooks, func(pctx context.Context) error { return runJS(pctx, postRel, true) })
 	}
-	return runJS(ctx, meta.Runs.Main)
+	return runJS(ctx, meta.Runs.Main, false)
 }
 
 func (jr *jobRunner) runDockerAction(ctx context.Context, image string, args []string, inputs, baseEnv map[string]string) error {
@@ -1215,7 +1255,7 @@ func (jr *jobRunner) printf(format string, args ...any) {
 	_, _ = fmt.Fprint(jr.stdout, jr.masker.Mask(fmt.Sprintf(format, args...)))
 }
 
-func buildJobEnv(spec JobSpec, wfName, ghRepo, workDir, tempDir string) map[string]string {
+func buildJobEnv(spec JobSpec, wfName, ghRepo, workDir, tempDir, toolCacheDir string) map[string]string {
 	env := map[string]string{}
 	for _, kv := range os.Environ() {
 		if eq := strings.IndexByte(kv, '='); eq > 0 {
@@ -1243,6 +1283,8 @@ func buildJobEnv(spec JobSpec, wfName, ghRepo, workDir, tempDir string) map[stri
 	env["RUNNER_ARCH"] = runnerArch()
 	env["RUNNER_NAME"] = "hotbed"
 	env["RUNNER_TEMP"] = tempDir
+	env["RUNNER_TOOL_CACHE"] = toolCacheDir
+	env["RUNNER_WORKSPACE"] = filepath.Dir(workDir)
 	return env
 }
 

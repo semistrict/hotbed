@@ -94,11 +94,39 @@ apt-get update -qq
 apt-get install -y -qq --no-install-recommends \
   bash ca-certificates coreutils curl git gh openssh-client \
   build-essential autoconf automake libtool clang ccache pkg-config python3 gzip tar xz-utils zstd zip unzip jq procps iproute2 passwd \
+  rsync patch file bzip2 lsb-release dnsutils net-tools lsof gnupg software-properties-common wget less nano vim-tiny time parallel bc flex bison cpio \
   libseccomp-dev libssl-dev libelf-dev musl-tools sqlite3 fuse3 sudo udev \
-  nodejs npm docker.io iptables uidmap
+  docker.io iptables uidmap
 rm -rf /var/lib/apt/lists/*
 
 mkdir -p /etc/udev/rules.d
+
+# Install pinned Node.js 20 LTS (SHA-256 verified) into /usr/local to match
+# GitHub's ubuntu-24.04 runner (Ubuntu 24.04's apt nodejs is v18.19.1, which
+# lacks import.meta.dirname required by node20 actions such as pnpm/action-setup).
+(
+  set -euo pipefail
+  node_ver=v20.20.2
+  case "$(uname -m)" in
+    x86_64)  arch=x64;   sha=df770b2a6f130ed8627c9782c988fda9669fa23898329a61a871e32f965e007d ;;
+    aarch64) arch=arm64; sha=73093db209e4e9e09dd7d15a47aeaab1b74833830df03efa5f942a1122c5fa71 ;;
+    *) echo "unsupported arch for node: $(uname -m)" >&2; exit 1 ;;
+  esac
+  tmp="$(mktemp -d /tmp/node-install.XXXXXX)"
+  trap 'rm -rf "$tmp"' EXIT
+  tarball="node-${node_ver}-linux-${arch}.tar.xz"
+  curl --proto "=https" --tlsv1.2 -fsSL \
+    "https://nodejs.org/dist/${node_ver}/${tarball}" \
+    -o "$tmp/${tarball}"
+  printf "%%s  %%s\n" "$sha" "$tmp/${tarball}" | sha256sum -c -
+  tar -xJf "$tmp/${tarball}" -C /usr/local --strip-components=1 --no-same-owner \
+    "node-${node_ver}-linux-${arch}/bin" \
+    "node-${node_ver}-linux-${arch}/include" \
+    "node-${node_ver}-linux-${arch}/lib" \
+    "node-${node_ver}-linux-${arch}/share"
+  node --version | grep -q '^v20\.'
+  npm --version
+)
 
 if [ -x /usr/sbin/iptables-legacy ]; then
   update-alternatives --set iptables /usr/sbin/iptables-legacy
@@ -250,9 +278,10 @@ CARGO_CFG_EOF
 test -f /etc/apt/sources.list.d/ubuntu.sources
 test -d /etc/udev/rules.d
 export PATH="/work/.hotbed/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-for bin in git gh curl gcc clang autoconf automake autoreconf pkg-config ccache sccache fusermount3 sudo udevadm node npm docker dockerd rustup cargo rustc; do
+for bin in git gh curl wget rsync patch file bzip2 bc flex bison cpio gcc clang autoconf automake autoreconf pkg-config ccache sccache fusermount3 sudo udevadm node npm docker dockerd rustup cargo rustc; do
   command -v "$bin" >/dev/null 2>&1 || { echo "missing required tool in ubuntu-24.04 base image: $bin" >&2; exit 1; }
 done
-cargo --version && rustc --version && node --version
+node --version | grep -q '^v20\.'
+cargo --version && rustc --version && node --version && rsync --version | head -n 1
 %[5]s`, shellQuote(user), uid, gid, shellQuote(home), sudoers)
 }
