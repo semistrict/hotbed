@@ -243,12 +243,14 @@ func ExecuteJob(ctx context.Context, spec JobSpec, stdout, stderr io.Writer) Job
 			"name": "hotbed",
 			"temp": tempDir,
 		},
-		"matrix":  spec.Matrix,
-		"needs":   needsMap,
-		"secrets": strMapToAny(spec.Secrets),
-		"env":     strMapToAny(jobEnv),
-		"steps":   map[string]any{},
-		"job":     map[string]any{"status": "success"},
+		"matrix":   spec.Matrix,
+		"needs":    needsMap,
+		"secrets":  strMapToAny(spec.Secrets),
+		"env":      strMapToAny(jobEnv),
+		"steps":    map[string]any{},
+		"job":      map[string]any{"status": "success"},
+		"inputs":   map[string]any{},
+		"strategy": map[string]any{"job-total": max(1, len(ExpandMatrix(jobDef.Strategy)))},
 	}
 
 	jr := &jobRunner{
@@ -279,6 +281,14 @@ func ExecuteJob(ctx context.Context, spec JobSpec, stdout, stderr io.Writer) Job
 	}
 
 	jr.printf("[hotbed/ci] job %s (attempt #%d) in %s\n", spec.JobID, max32(spec.Attempt, 1), workDir)
+
+	if strings.TrimSpace(jobDef.If) != "" {
+		if ok, err := EvalCondition(jobDef.If, jr.evalCtx); err == nil && !ok {
+			jr.printf("[hotbed/ci] job skipped by if condition: %s\n", jobDef.If)
+			res.Conclusion = "skipped"
+			return res
+		}
+	}
 
 	var stepResults []StepResult
 	for i, step := range jobDef.Steps {
@@ -503,6 +513,17 @@ func (jr *jobRunner) tryBuiltin(ctx context.Context, uses string, with, outputs 
 				_ = exec.CommandContext(ctx, "git", "-C", jr.workDir, "fetch", "--depth=1", "origin", target).Run()
 				if err := exec.CommandContext(ctx, "git", "-C", jr.workDir, "checkout", "--force", target).Run(); err != nil {
 					jr.printf("[hotbed/ci/checkout] git checkout %s skipped/warn: %v\n", target, err)
+				}
+			}
+		}
+		if sub := strings.ToLower(strings.TrimSpace(with["submodules"])); sub == "true" || sub == "recursive" {
+			if _, err := os.Stat(filepath.Join(jr.workDir, ".gitmodules")); err == nil {
+				args := []string{"-C", jr.workDir, "submodule", "update", "--init"}
+				if sub == "recursive" {
+					args = append(args, "--recursive")
+				}
+				if err := exec.CommandContext(ctx, "git", args...).Run(); err != nil {
+					jr.printf("[hotbed/ci/checkout] submodule update warn: %v\n", err)
 				}
 			}
 		}

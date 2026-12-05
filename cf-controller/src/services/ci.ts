@@ -57,8 +57,9 @@ import {
 	type CIStep,
 	type CIWorkflow,
 } from "../gen/hotbed/v1/hotbed_pb.ts";
+import { canonicalRemote } from "../gitops.ts";
 import { randomHex } from "../ids.ts";
-import { listedProject } from "../project-scope.ts";
+import { hostedProject, listedProject } from "../project-scope.ts";
 import type { CIBlobRow, CIJobOverrides, CIJobRow, CIRunRow, CIWorkflowRow } from "../store/ci.ts";
 import type { WorkspaceHelpers } from "./workspaces.ts";
 
@@ -210,10 +211,24 @@ export function createCIService(
 			if (match) project = match.name;
 		}
 		let repo = reqRepo.trim();
-		if (!repo && project) {
+		if (project) {
 			try {
 				const p = ctrl.store.projects.get(project);
-				if (p.repos.length > 0) repo = p.repos[0];
+				const hosted = hostedProject(ctrl, p);
+				if (hosted.repos.length > 0) {
+					if (!repo) {
+						repo = hosted.repos[0].id;
+					} else {
+						const byId = hosted.repos.find((r) => r.id === repo);
+						if (byId) {
+							repo = byId.id;
+						} else {
+							const canon = canonicalRemote(repo);
+							const byRemote = hosted.repos.find((r) => canonicalRemote(r.url) === canon);
+							if (byRemote) repo = byRemote.id;
+						}
+					}
+				}
 			} catch {
 				// project may not exist yet
 			}
@@ -243,6 +258,27 @@ export function createCIService(
 			}
 			// If project isn't registered in projects table yet, allow session-less metadata runs.
 			return "";
+		}
+	}
+
+	function createJobSession(run: CIRunRow, job: CIJobRow): string {
+		const base = `${run.id}-${sanitizeKey(job.jobKey)}-${randomHex(2)}`
+			.toLowerCase()
+			.replace(/[^a-z0-9-]+/g, "-")
+			.replace(/-+/g, "-")
+			.replace(/^-|-$/g, "")
+			.slice(0, 32);
+		try {
+			ctrl.store.sessions.start(
+				base,
+				`ci:${run.workflowName}/${job.name}`,
+				run.project,
+				{ id: "", url: "" },
+				ctrl.now(),
+			);
+			return base;
+		} catch {
+			return run.sessionId;
 		}
 	}
 
@@ -411,9 +447,10 @@ export function createCIService(
 			const overrides = parseJsonObject<CIJobOverrides>(job.overridesJson, {});
 			const needsPayload = await buildNeedsPayload(run.id, needs);
 
+			const jobSessionId = createJobSession(run, job);
 			const w = await ws.createWhenFree(
 				create(CreateWorkspaceRequestSchema, {
-					sessionId: run.sessionId,
+					sessionId: jobSessionId,
 					repo: run.repo,
 					waitForCapacity: true,
 					placement: create(PlacementSchema, {
@@ -443,10 +480,15 @@ export function createCIService(
 			};
 			const specB64 = encodeBase64Utf8(JSON.stringify(specPayload));
 
+			const execCmd = [
+				"if [ -x /run/hotbed-tools/hotbed-guestd ]; then exec /run/hotbed-tools/hotbed-guestd __ci-exec;",
+				"elif command -v hotbed-guestd >/dev/null 2>&1; then exec hotbed-guestd __ci-exec;",
+				"else exec hotbed __ci-exec; fi",
+			].join(" ");
 			const cmdReq = create(RunCommandRequestSchema, {
 				workspaceId: w.id,
 				repo: run.repo,
-				args: ["sh", "-c", 'exec "${HOTBED_BIN:-hotbed}" __ci-exec'],
+				args: ["sh", "-c", execCmd],
 				env: [
 					`HOTBED_CI_JOB_SPEC=${specB64}`,
 					`HOTBED_CI_RUN_ID=${run.id}`,
@@ -619,7 +661,11 @@ export function createCIService(
 				(conclusion !== "success" && Boolean(run.keepOnFail));
 			if (job.workspaceId && !shouldKeep) {
 				try {
+					const wsRow = ctrl.store.workspaces.get(job.workspaceId);
 					await ctrl.releaseWorkspace(job.workspaceId);
+					if (wsRow.session && wsRow.session !== run.sessionId) {
+						await ctrl.endSession(wsRow.session, "CI job completed");
+					}
 				} catch {
 					// best effort cleanup
 				}
@@ -1190,6 +1236,17 @@ export function createCIService(
 						// best effort
 					}
 				}
+				if (job.workspaceId) {
+					try {
+						const wsRow = ctrl.store.workspaces.get(job.workspaceId);
+						await ctrl.releaseWorkspace(job.workspaceId);
+						if (wsRow.session && wsRow.session !== run.sessionId) {
+							await ctrl.endSession(wsRow.session, "CI run cancelled");
+						}
+					} catch {
+						// best effort
+					}
+				}
 				if (job.status === "queued" || job.status === "running") {
 					ctrl.store.ci.updateJob(job.id, {
 						status: "completed",
@@ -1205,6 +1262,13 @@ export function createCIService(
 				endedAt: nowMs,
 				durationMs: run.startedAt > 0 ? Math.max(0, nowMs - run.startedAt) : 0,
 			});
+			if (run.sessionId) {
+				try {
+					await ctrl.endSession(run.sessionId, "CI run cancelled");
+				} catch {
+					// best effort
+				}
+			}
 			return toProtoRun(ctrl.store.ci.getRun(run.id));
 		},
 

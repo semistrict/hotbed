@@ -17,11 +17,15 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
+	"github.com/semistrict/hotbed/internal/ci"
 	"github.com/semistrict/hotbed/internal/guestd"
 	"github.com/semistrict/hotbed/internal/profiler"
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == ci.ExecSubcommand {
+		os.Exit(ci.RunExecMain(os.Args[2:]))
+	}
 	var (
 		workDir     = flag.String("work-dir", "/work", "workspace root directory")
 		stateDir    = flag.String("state-dir", "/run/hotbed-guestd", "runtime state directory for logs and sync bundles")
