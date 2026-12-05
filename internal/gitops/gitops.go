@@ -507,8 +507,13 @@ type BundleResult struct {
 	Subs      []SubBundle
 }
 
-// BundleForSync writes a git bundle of snap to w. When base is non-empty and
-// present in snap's repo, it writes a compact incremental bundle against base.
+// BundleForSync writes a git bundle of snap to w. When base is non-empty,
+// present in snap's repo, and shares history with snap.Commit, it writes a
+// compact incremental bundle against base (HasAnchor=true). When base is an
+// orphan commit with no common ancestor (e.g. a warm base captured from an
+// earlier tree-only "hotbed sync" commit, board 15815), it writes a synthetic
+// tree-only commit parented on base and bundles only the tree diff against
+// base (HasAnchor=false) instead of shipping full repository history.
 // Otherwise (brand-new workspace without a checkout yet, or a workspace
 // captured from a commit this checkout has not fetched), it writes a
 // parentless tree-only commit of snap.Tree so sync never fails or ships full
@@ -519,7 +524,8 @@ func BundleForSync(ctx context.Context, snap Snap, base string, w io.Writer) (Bu
 		return BundleResult{}, fmt.Errorf("invalid snapshot commit: %w", err)
 	}
 	g := Git{Dir: snap.Root}
-	if base != "" && ValidateSHA(base) == nil && hasCommit(ctx, g, base) {
+	basePresent := base != "" && ValidateSHA(base) == nil && hasCommit(ctx, g, base)
+	if basePresent && hasCommonAncestor(ctx, g, snap.Commit, base) {
 		if err := bundle(ctx, g, snap.Commit, base, w); err != nil {
 			return BundleResult{}, err
 		}
@@ -537,15 +543,22 @@ func BundleForSync(ctx context.Context, snap Snap, base string, w io.Writer) (Bu
 		date = "@" + strings.TrimSpace(when) + " +0000"
 	}
 	env := append([]string{"GIT_AUTHOR_DATE=" + date, "GIT_COMMITTER_DATE=" + date}, identity...)
-	treeCommit, err := (Git{Dir: snap.Root, Env: env}).Run(ctx, "commit-tree", "--no-gpg-sign", snap.Tree, "-m", "hotbed sync")
+	commitTreeArgs := []string{"commit-tree", "--no-gpg-sign"}
+	bundleBase := ""
+	if basePresent {
+		commitTreeArgs = append(commitTreeArgs, "-p", base)
+		bundleBase = base
+	}
+	commitTreeArgs = append(commitTreeArgs, snap.Tree, "-m", "hotbed sync")
+	treeCommit, err := (Git{Dir: snap.Root, Env: env}).Run(ctx, commitTreeArgs...)
 	if err != nil {
 		return BundleResult{}, fmt.Errorf("create tree-only sync commit: %w", err)
 	}
-	if err := bundle(ctx, g, treeCommit, "", w); err != nil {
+	if err := bundle(ctx, g, treeCommit, bundleBase, w); err != nil {
 		return BundleResult{}, err
 	}
 	var subs []SubBundle
-	if err := bundleSubs(ctx, snap, "", "", &subs); err != nil {
+	if err := bundleSubs(ctx, snap, bundleBase, "", &subs); err != nil {
 		return BundleResult{}, err
 	}
 	return BundleResult{Commit: treeCommit, HasAnchor: false, Subs: subs}, nil
@@ -1046,6 +1059,17 @@ func hasCommit(ctx context.Context, g Git, commit string) bool {
 	}
 	_, err := g.Run(ctx, "cat-file", "-e", commit+"^{commit}")
 	return err == nil
+}
+
+// hasCommonAncestor reports whether a and b share at least one commit in their
+// history (false for disjoint/orphan commits such as tree-only "hotbed sync"
+// commits).
+func hasCommonAncestor(ctx context.Context, g Git, a, b string) bool {
+	if ValidateSHA(a) != nil || ValidateSHA(b) != nil {
+		return false
+	}
+	mb, err := g.Run(ctx, "merge-base", a, b)
+	return err == nil && ValidateSHA(mb) == nil
 }
 
 // gitlink is the commit that commit records for the submodule at path, or
