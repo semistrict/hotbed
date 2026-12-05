@@ -158,6 +158,10 @@ func (f *fakeMachinedClient) SnapshotMachine(_ context.Context, req *machinedv1.
 	if err := os.WriteFile(req.GetSnapshotPath(), []byte("fake-machined-vmstate"), 0o600); err != nil {
 		return nil, status.Errorf(codes.Internal, "write snapshot: %v", err)
 	}
+	// Real machined writes <snapshot_path>.machined-meta.json beside every snapshot.
+	if err := os.WriteFile(req.GetSnapshotPath()+machinedMetaSuffix, []byte(`{"version":1,"cpu_fingerprint":"test-fp"}`), 0o600); err != nil {
+		return nil, status.Errorf(codes.Internal, "write snapshot meta: %v", err)
+	}
 	return &machinedv1.SnapshotMachineResponse{
 		MemoryTenant:  1,
 		MemoryCell:    77,
@@ -186,6 +190,22 @@ func (f *fakeMachinedClient) RestoreMachine(_ context.Context, req *machinedv1.R
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, "RestoreMachine:"+req.GetName())
 	f.restoreReqs = append(f.restoreReqs, req)
+	// Real machined requires both the vmstate file and its .machined-meta.json sidecar.
+	stateBytes, err := os.ReadFile(req.GetSnapshotPath())
+	if err != nil {
+		return nil, status.Errorf(codes.FailedPrecondition, "reading snapshot state %s: %v", req.GetSnapshotPath(), err)
+	}
+	if string(stateBytes) != "fake-machined-vmstate" {
+		return nil, status.Errorf(codes.FailedPrecondition, "unexpected snapshot state %q", string(stateBytes))
+	}
+	metaPath := req.GetSnapshotPath() + machinedMetaSuffix
+	metaBytes, err := os.ReadFile(metaPath)
+	if err != nil {
+		return nil, status.Errorf(codes.FailedPrecondition, "reading snapshot metadata %s: %v", metaPath, err)
+	}
+	if string(metaBytes) != `{"version":1,"cpu_fingerprint":"test-fp"}` {
+		return nil, status.Errorf(codes.FailedPrecondition, "unexpected snapshot metadata %q", string(metaBytes))
+	}
 	f.nextPID++
 	vsock := "/tmp/fake-restored-" + req.GetName() + ".vsock"
 	if f.vsockForName != nil {

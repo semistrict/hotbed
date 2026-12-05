@@ -148,8 +148,12 @@ func TestManagerLiveMigrationFreezeAbortAndRestore(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FreezeForMigration: %v", err)
 	}
-	if string(frozen.VMStateBytes) != "fake-machined-vmstate" {
-		t.Fatalf("VMStateBytes = %q", string(frozen.VMStateBytes))
+	gotState, gotMeta := unpackMachinedSnapshot(frozen.VMStateBytes)
+	if string(gotState) != "fake-machined-vmstate" || string(gotMeta) != `{"version":1,"cpu_fingerprint":"test-fp"}` {
+		t.Fatalf("unpacked snapshot = (%q, %q)", string(gotState), string(gotMeta))
+	}
+	if entries, _ := filepath.Glob(filepath.Join(sockDir, "*machined-meta*")); len(entries) != 0 {
+		t.Fatalf("leaked snapshot metadata files in %s: %v", sockDir, entries)
 	}
 	if inst.VCPUs != 2 || inst.MemMiB != 1024 {
 		t.Fatalf("frozen inst = (%d, %d), want (2, 1024)", inst.VCPUs, inst.MemMiB)
@@ -214,6 +218,9 @@ func TestManagerLiveMigrationFreezeAbortAndRestore(t *testing.T) {
 	}
 	if !slices.Equal(rreq.GetVsockListenPorts(), guestd.HostBridgePorts()) {
 		t.Fatalf("RestoreMachineRequest.VsockListenPorts = %v, want %v", rreq.GetVsockListenPorts(), guestd.HostBridgePorts())
+	}
+	if entries, _ := filepath.Glob(filepath.Join(dstSockDir, "*machined-meta*")); len(entries) != 0 {
+		t.Fatalf("leaked restore metadata files in %s: %v", dstSockDir, entries)
 	}
 
 	// 4. KillMigratedVM tears down source VM and deletes its memory cell.

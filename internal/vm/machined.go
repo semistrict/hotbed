@@ -1,8 +1,10 @@
 package vm
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -569,13 +571,13 @@ func (d *Machined) PreCopySnapshot(ctx context.Context, m Machine, _ Booted) (Pe
 		return PersistedMemory{}, fmt.Errorf("vm %s: pause for pre-copy: %w", m.ID, err)
 	}
 	snapPath := migrationStatePath(d.memSockDir, m.Dir, m.ID, "precopy")
-	_ = os.Remove(snapPath)
+	removeMachinedSnapshot(snapPath)
 	resp, snapErr := d.client.SnapshotMachine(ctx, &machinedv1.SnapshotMachineRequest{
 		Name:         m.Unit,
 		SnapshotPath: snapPath,
 		ForMigration: true,
 	})
-	_ = os.Remove(snapPath)
+	removeMachinedSnapshot(snapPath)
 	_, resumeErr := d.client.ResumeMachine(context.WithoutCancel(ctx), &machinedv1.ResumeMachineRequest{Name: m.Unit})
 	if snapErr != nil {
 		if resumeErr != nil {
@@ -594,21 +596,28 @@ func (d *Machined) FreezeForMigration(ctx context.Context, m Machine, _ Booted) 
 		return FrozenVMState{}, fmt.Errorf("vm %s: pause for migration: %w", m.ID, err)
 	}
 	snapPath := migrationStatePath(d.memSockDir, m.Dir, m.ID, "migrate")
-	_ = os.Remove(snapPath)
+	removeMachinedSnapshot(snapPath)
 	resp, err := d.client.SnapshotMachine(ctx, &machinedv1.SnapshotMachineRequest{
 		Name:         m.Unit,
 		SnapshotPath: snapPath,
 		ForMigration: true,
 	})
 	if err != nil {
-		_ = os.Remove(snapPath)
+		removeMachinedSnapshot(snapPath)
 		if _, rerr := d.client.ResumeMachine(context.WithoutCancel(ctx), &machinedv1.ResumeMachineRequest{Name: m.Unit}); rerr != nil {
 			slog.Error("resume VM after failed migration snapshot", "vm", m.ID, "err", rerr)
 		}
 		return FrozenVMState{}, fmt.Errorf("vm %s: migration snapshot: %w", m.ID, err)
 	}
 	stateBytes, err := os.ReadFile(snapPath)
-	_ = os.Remove(snapPath)
+	var metaBytes []byte
+	if err == nil {
+		metaBytes, err = os.ReadFile(snapPath + machinedMetaSuffix)
+		if errors.Is(err, os.ErrNotExist) {
+			metaBytes, err = nil, nil
+		}
+	}
+	removeMachinedSnapshot(snapPath)
 	if err != nil {
 		if _, rerr := d.client.ResumeMachine(context.WithoutCancel(ctx), &machinedv1.ResumeMachineRequest{Name: m.Unit}); rerr != nil {
 			slog.Error("resume VM after reading migration state failed", "vm", m.ID, "err", rerr)
@@ -621,7 +630,10 @@ func (d *Machined) FreezeForMigration(ctx context.Context, m Machine, _ Booted) 
 		}
 		return FrozenVMState{}, fmt.Errorf("vm %s: release root cell on paused VM: %w", m.ID, err)
 	}
-	return FrozenVMState{VMStateBytes: stateBytes, Memory: persistedMemoryFromSnapshot(resp)}, nil
+	return FrozenVMState{
+		VMStateBytes: packMachinedSnapshot(stateBytes, metaBytes),
+		Memory:       persistedMemoryFromSnapshot(resp),
+	}, nil
 }
 
 func (d *Machined) AbortFrozenMigration(ctx context.Context, m Machine, _ Booted) error {
@@ -650,7 +662,7 @@ func (d *Machined) RestoreMigrated(ctx context.Context, m Machine, spec RestoreS
 	var memCell, memSock, statePath string
 	freeResources := func() {
 		if statePath != "" {
-			_ = os.Remove(statePath)
+			removeMachinedSnapshot(statePath)
 		}
 		wakeAndRemoveMemorySock(memSock)
 		if memCell != "" {
@@ -674,9 +686,16 @@ func (d *Machined) RestoreMigrated(ctx context.Context, m Machine, spec RestoreS
 	}
 
 	statePath = migrationStatePath(d.memSockDir, m.Dir, m.ID, "restore")
-	if err := os.WriteFile(statePath, spec.VMStateBytes, 0o644); err != nil {
+	stateBytes, metaBytes := unpackMachinedSnapshot(spec.VMStateBytes)
+	if err := os.WriteFile(statePath, stateBytes, 0o644); err != nil {
 		freeResources()
 		return Booted{}, fmt.Errorf("vm %s: write restore state: %w", m.ID, err)
+	}
+	if len(metaBytes) > 0 {
+		if err := os.WriteFile(statePath+machinedMetaSuffix, metaBytes, 0o644); err != nil {
+			freeResources()
+			return Booted{}, fmt.Errorf("vm %s: write restore snapshot metadata: %w", m.ID, err)
+		}
 	}
 
 	if err := d.Stop(ctx, m.Unit); err != nil {
@@ -697,7 +716,7 @@ func (d *Machined) RestoreMigrated(ctx context.Context, m Machine, spec RestoreS
 		req.Network = machinedDefaultNetwork()
 	}
 	restored, err := d.client.RestoreMachine(ctx, req)
-	_ = os.Remove(statePath)
+	removeMachinedSnapshot(statePath)
 	statePath = ""
 	if err != nil {
 		freeResources()
@@ -730,6 +749,50 @@ func persistedMemoryFromSnapshot(resp *machinedv1.SnapshotMachineResponse) Persi
 		Version:   resp.GetMemoryVersion(),
 		Ephemeral: resp.GetMemoryEphemeral(),
 	}
+}
+
+// machinedMetaSuffix is the snapshot metadata sidecar written beside every
+// machined SnapshotMachine output and verified by RestoreMachine.
+const machinedMetaSuffix = ".machined-meta.json"
+
+var machinedSnapshotMagic = []byte("HBMIGV1\x00")
+
+func removeMachinedSnapshot(snapPath string) {
+	if snapPath == "" {
+		return
+	}
+	_ = os.Remove(snapPath)
+	_ = os.Remove(snapPath + machinedMetaSuffix)
+}
+
+// packMachinedSnapshot bundles Firecracker's vmstate binary and machined's
+// .machined-meta.json sidecar into a single MigratedVM.vm_state_bytes blob so
+// cross-node restore receives both without changing the wire protocol.
+func packMachinedSnapshot(stateBytes, metaBytes []byte) []byte {
+	if len(metaBytes) == 0 {
+		return stateBytes
+	}
+	out := make([]byte, len(machinedSnapshotMagic)+4+len(metaBytes)+len(stateBytes))
+	n := copy(out, machinedSnapshotMagic)
+	binary.BigEndian.PutUint32(out[n:n+4], uint32(len(metaBytes)))
+	n += 4
+	n += copy(out[n:], metaBytes)
+	copy(out[n:], stateBytes)
+	return out
+}
+
+// unpackMachinedSnapshot extracts the vmstate binary and optional
+// .machined-meta.json sidecar from a blob produced by packMachinedSnapshot
+// (passing raw legacy vmstate blobs through unchanged).
+func unpackMachinedSnapshot(blob []byte) (stateBytes, metaBytes []byte) {
+	hdr := len(machinedSnapshotMagic) + 4
+	if len(blob) >= hdr && bytes.Equal(blob[:len(machinedSnapshotMagic)], machinedSnapshotMagic) {
+		metaLen := int(binary.BigEndian.Uint32(blob[len(machinedSnapshotMagic):hdr]))
+		if metaLen >= 0 && hdr+metaLen <= len(blob) {
+			return blob[hdr+metaLen:], blob[hdr : hdr+metaLen]
+		}
+	}
+	return blob, nil
 }
 
 // memoryBackendSocketPath returns a unique Unix socket path inside sockDir
