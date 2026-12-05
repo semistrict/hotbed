@@ -46,7 +46,7 @@ type Hooks interface {
 	SaveResponsesCursor(ctx context.Context, c *apicmd.Call, req *v1.ListResponsesRequest, res *v1.ListResponsesResponse) error
 	// Seconds reads a param's text (schedule add).
 	Seconds(ctx context.Context, c *apicmd.Call, text string) (int64, error)
-	// Size reads a param's text (schedule add).
+	// Size reads a param's text (schedule add, ci rerun-node).
 	Size(ctx context.Context, c *apicmd.Call, text string) (int64, error)
 	// StartCloudflareLoginInteractive runs before auth cf login, and may change its request.
 	StartCloudflareLoginInteractive(ctx context.Context, c *apicmd.Call, req *v1.CompleteCloudflareLoginRequest) error

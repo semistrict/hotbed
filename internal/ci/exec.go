@@ -1,0 +1,1142 @@
+package ci
+
+import (
+	"bufio"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"go.yaml.in/yaml/v3"
+)
+
+// ExecSubcommand is the internal worker binary subcommand run inside hotbed workspaces
+// to execute one CI DAG job node (`$HOTBED_BIN __ci-exec`).
+const ExecSubcommand = "__ci-exec"
+
+// ResultMarkerPrefix is the single-line marker written to stdout when a CI job finishes
+// so cf-controller settles step timings, annotations, outputs, and summaries without needing
+// extra credentials inside the workspace.
+const ResultMarkerPrefix = "::hotbed-ci-result::"
+
+// JobSpec is the serialized payload passed from cf-controller into `hotbed __ci-exec`.
+type JobSpec struct {
+	RunID         string                       `json:"run_id"`
+	JobID         string                       `json:"job_id"`
+	JobKey        string                       `json:"job_key"`
+	Attempt       int32                        `json:"attempt"`
+	Repo          string                       `json:"repo"`
+	Ref           string                       `json:"ref"`
+	SHA           string                       `json:"sha"`
+	Event         string                       `json:"event"`
+	Actor         string                       `json:"actor"`
+	WorkflowYAML  string                       `json:"workflow_yaml"`
+	Matrix        map[string]any               `json:"matrix,omitempty"`
+	Needs         map[string]NeedsContext      `json:"needs,omitempty"`
+	ExtraEnv      map[string]string            `json:"extra_env,omitempty"`
+	StepOverrides map[int]string               `json:"step_overrides,omitempty"`
+	Secrets       map[string]string            `json:"secrets,omitempty"`
+	WorkDir       string                       `json:"work_dir,omitempty"`
+	CacheDir      string                       `json:"cache_dir,omitempty"`
+	ArtifactsDir  string                       `json:"artifacts_dir,omitempty"`
+}
+
+// NeedsContext carries an upstream DAG node's conclusion and hydrated outputs.
+type NeedsContext struct {
+	Result  string            `json:"result"`
+	Outputs map[string]string `json:"outputs,omitempty"`
+}
+
+// StepResult captures structured timing and exit status for one step.
+type StepResult struct {
+	Index      int32  `json:"index"`
+	StepID     string `json:"step_id,omitempty"`
+	Name       string `json:"name"`
+	Uses       string `json:"uses,omitempty"`
+	Status     string `json:"status"`
+	Conclusion string `json:"conclusion"`
+	ExitCode   int32  `json:"exit_code"`
+	StartedAt  int64  `json:"started_at"`
+	EndedAt    int64  `json:"ended_at"`
+	DurationMs int64  `json:"duration_ms"`
+}
+
+// Annotation captures a parsed ::error::, ::warning::, or ::notice:: workflow command.
+type Annotation struct {
+	Level   string `json:"level"`
+	Title   string `json:"title,omitempty"`
+	Message string `json:"message"`
+	File    string `json:"file,omitempty"`
+	Line    int32  `json:"line,omitempty"`
+	Col     int32  `json:"col,omitempty"`
+}
+
+// JobResult is the structured envelope emitted at the end of `hotbed __ci-exec`.
+type JobResult struct {
+	RunID       string            `json:"run_id"`
+	JobID       string            `json:"job_id"`
+	Attempt     int32             `json:"attempt"`
+	Conclusion  string            `json:"conclusion"`
+	Outputs     map[string]string `json:"outputs,omitempty"`
+	Steps       []StepResult      `json:"steps,omitempty"`
+	Annotations []Annotation      `json:"annotations,omitempty"`
+	Summary     string            `json:"summary,omitempty"`
+	ErrorMsg    string            `json:"error_msg,omitempty"`
+}
+
+// ActionMeta models a GitHub Action's `action.yml` / `action.yaml`.
+type ActionMeta struct {
+	Name    string `yaml:"name"`
+	Inputs  map[string]struct {
+		Default string `yaml:"default"`
+	} `yaml:"inputs"`
+	Outputs map[string]struct {
+		Value string `yaml:"value"`
+	} `yaml:"outputs"`
+	Runs struct {
+		Using string            `yaml:"using"`
+		Pre   string            `yaml:"pre"`
+		Main  string            `yaml:"main"`
+		Post  string            `yaml:"post"`
+		Image string            `yaml:"image"`
+		Args  []string          `yaml:"args"`
+		Steps []*Step           `yaml:"steps"`
+	} `yaml:"runs"`
+}
+
+// RunExecMain is the CLI entrypoint for `hotbed __ci-exec`.
+func RunExecMain(args []string) int {
+	rawB64 := os.Getenv("HOTBED_CI_JOB_SPEC")
+	if len(args) >= 2 && args[0] == "--spec" {
+		rawB64 = args[1]
+	} else if len(args) >= 2 && args[0] == "--spec-file" {
+		b, err := os.ReadFile(args[1])
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "hotbed __ci-exec: read spec file: %v\n", err)
+			return 2
+		}
+		rawB64 = strings.TrimSpace(string(b))
+	}
+	if rawB64 == "" {
+		fmt.Fprintln(os.Stderr, "hotbed __ci-exec: missing HOTBED_CI_JOB_SPEC")
+		return 2
+	}
+	specBytes, err := base64.StdEncoding.DecodeString(rawB64)
+	if err != nil {
+		// Allow raw JSON directly too.
+		specBytes = []byte(rawB64)
+	}
+	var spec JobSpec
+	if err := json.Unmarshal(specBytes, &spec); err != nil {
+		fmt.Fprintf(os.Stderr, "hotbed __ci-exec: parse job spec: %v\n", err)
+		return 2
+	}
+	res := ExecuteJob(context.Background(), spec, os.Stdout, os.Stderr)
+	if encoded, err := json.Marshal(res); err == nil {
+		fmt.Fprintf(os.Stdout, "\n%s%s\n", ResultMarkerPrefix, base64.StdEncoding.EncodeToString(encoded))
+	}
+	if res.Conclusion != "success" {
+		return 1
+	}
+	return 0
+}
+
+type jobRunner struct {
+	spec       JobSpec
+	wf         *Workflow
+	jobDef     *Job
+	workDir    string
+	tempDir    string
+	cacheDir   string
+	artDir     string
+	actionDir  string
+	stdout     io.Writer
+	stderr     io.Writer
+	outMu      sync.Mutex
+	masker     *SecretMasker
+	evalCtx    *EvalContext
+	jobEnv     map[string]string
+	extraPath  []string
+	stepStates map[string]string
+	stepsData  map[string]any
+	anns       []Annotation
+	summaryBuf strings.Builder
+	postHooks  []func(context.Context) error
+	jobStatus  string
+}
+
+// ExecuteJob runs one GitHub Actions job node inside the workspace and returns its structured result.
+func ExecuteJob(ctx context.Context, spec JobSpec, stdout, stderr io.Writer) JobResult {
+	res := JobResult{
+		RunID:      spec.RunID,
+		JobID:      spec.JobID,
+		Attempt:    spec.Attempt,
+		Conclusion: "failure",
+		Outputs:    map[string]string{},
+	}
+
+	wf, err := ParseWorkflow([]byte(spec.WorkflowYAML))
+	if err != nil {
+		res.ErrorMsg = fmt.Sprintf("parse workflow: %v", err)
+		return res
+	}
+	jobDef, ok := wf.Jobs[spec.JobKey]
+	if !ok {
+		res.ErrorMsg = fmt.Sprintf("job %q not found in workflow %q", spec.JobKey, wf.Name)
+		return res
+	}
+
+	workDir := spec.WorkDir
+	if workDir == "" {
+		workDir, _ = os.Getwd()
+	}
+	tempDir, err := os.MkdirTemp("", "hotbed-ci-*")
+	if err != nil {
+		res.ErrorMsg = fmt.Sprintf("create temp dir: %v", err)
+		return res
+	}
+	defer os.RemoveAll(tempDir)
+
+	cacheDir := spec.CacheDir
+	if cacheDir == "" {
+		cacheDir = filepath.Join(workDir, ".hotbed", "ci-cache")
+	}
+	artDir := spec.ArtifactsDir
+	if artDir == "" {
+		artDir = filepath.Join(workDir, ".hotbed", "ci-artifacts", sanitizeKey(spec.RunID))
+	}
+	actionDir := filepath.Join(workDir, ".hotbed", "ci-actions")
+
+	needsMap := map[string]any{}
+	for dep, nc := range spec.Needs {
+		needsMap[dep] = map[string]any{
+			"result":  nc.Result,
+			"outputs": strMapToAny(nc.Outputs),
+		}
+	}
+
+	jobEnv := buildJobEnv(spec, wf.Name, workDir, tempDir)
+	evalData := map[string]any{
+		"github": map[string]any{
+			"repository": spec.Repo,
+			"ref":        spec.Ref,
+			"ref_name":   strings.TrimPrefix(strings.TrimPrefix(spec.Ref, "refs/heads/"), "refs/tags/"),
+			"sha":        spec.SHA,
+			"event_name": spec.Event,
+			"actor":      spec.Actor,
+			"workflow":   wf.Name,
+			"run_id":     spec.RunID,
+			"workspace":  workDir,
+		},
+		"runner": map[string]any{
+			"os":   runnerOS(),
+			"arch": runnerArch(),
+			"name": "hotbed",
+			"temp": tempDir,
+		},
+		"matrix":  spec.Matrix,
+		"needs":   needsMap,
+		"secrets": strMapToAny(spec.Secrets),
+		"env":     strMapToAny(jobEnv),
+		"steps":   map[string]any{},
+		"job":     map[string]any{"status": "success"},
+	}
+
+	jr := &jobRunner{
+		spec:       spec,
+		wf:         wf,
+		jobDef:     jobDef,
+		workDir:    workDir,
+		tempDir:    tempDir,
+		cacheDir:   cacheDir,
+		artDir:     artDir,
+		actionDir:  actionDir,
+		stdout:     stdout,
+		stderr:     stderr,
+		masker:     NewSecretMasker(spec.Secrets),
+		evalCtx:    &EvalContext{Data: evalData, WorkDir: workDir, JobStatus: "success"},
+		jobEnv:     jobEnv,
+		stepStates: map[string]string{},
+		stepsData:  evalData["steps"].(map[string]any),
+		jobStatus:  "success",
+	}
+
+	for _, layer := range []map[string]string{wf.Env, jobDef.Env, spec.ExtraEnv} {
+		for k, v := range layer {
+			ev, _ := EvalString(v, jr.evalCtx)
+			jr.jobEnv[k] = ev
+		}
+		jr.evalCtx.Data["env"] = strMapToAny(jr.jobEnv)
+	}
+
+	jr.printf("[hotbed/ci] job %s (attempt #%d) in %s\n", spec.JobID, max32(spec.Attempt, 1), workDir)
+
+	var stepResults []StepResult
+	for i, step := range jobDef.Steps {
+		if ctx.Err() != nil {
+			jr.jobStatus = "cancelled"
+			jr.evalCtx.Cancelled = true
+			jr.evalCtx.JobStatus = "cancelled"
+		}
+		effStep := step
+		if overrideRun, ok := spec.StepOverrides[i]; ok {
+			cp := *step
+			cp.Run = overrideRun
+			cp.Uses = ""
+			effStep = &cp
+			jr.printf("[hotbed/ci] step #%d command overridden\n", i)
+		}
+		sr := jr.runStep(ctx, i, effStep)
+		stepResults = append(stepResults, sr)
+		if sr.Conclusion == "failure" && !effStep.ContinueOnError {
+			jr.jobStatus = "failure"
+			jr.evalCtx.JobStatus = "failure"
+			jr.evalCtx.Data["job"] = map[string]any{"status": "failure"}
+		}
+	}
+
+	for i := len(jr.postHooks) - 1; i >= 0; i-- {
+		pctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		_ = jr.postHooks[i](pctx)
+		cancel()
+	}
+
+	for k, expr := range jobDef.Outputs {
+		if v, err := EvalString(expr, jr.evalCtx); err == nil {
+			res.Outputs[k] = v
+		}
+	}
+
+	res.Conclusion = jr.jobStatus
+	res.Steps = stepResults
+	res.Annotations = jr.anns
+	res.Summary = jr.summaryBuf.String()
+	return res
+}
+
+func (jr *jobRunner) runStep(ctx context.Context, idx int, step *Step) StepResult {
+	name := step.Name
+	if name == "" {
+		if step.Uses != "" {
+			name = step.Uses
+		} else {
+			first := strings.SplitN(strings.TrimSpace(step.Run), "\n", 2)[0]
+			if len(first) > 64 {
+				first = first[:64] + "..."
+			}
+			name = first
+		}
+	}
+	if strings.Contains(name, "${{") {
+		if v, err := EvalString(name, jr.evalCtx); err == nil {
+			name = v
+		}
+	}
+
+	sr := StepResult{
+		Index:     int32(idx),
+		StepID:    step.ID,
+		Name:      name,
+		Uses:      step.Uses,
+		StartedAt: time.Now().UnixMilli(),
+	}
+
+	ok, err := EvalCondition(step.If, jr.evalCtx)
+	if err != nil || !ok {
+		sr.Status = "completed"
+		sr.Conclusion = "skipped"
+		sr.EndedAt = time.Now().UnixMilli()
+		jr.recordStep(sr, "skipped", nil)
+		return sr
+	}
+
+	jr.printf("##[group]Step %d: %s\n", idx+1, name)
+	defer jr.printf("##[endgroup]\n")
+
+	stepCtx := ctx
+	var cancel context.CancelFunc
+	if step.TimeoutMinutes > 0 {
+		stepCtx, cancel = context.WithTimeout(ctx, time.Duration(step.TimeoutMinutes)*time.Minute)
+		defer cancel()
+	}
+
+	sf, err := CreateStepFiles(jr.tempDir, idx)
+	if err != nil {
+		sr.Status = "completed"
+		sr.Conclusion = "failure"
+		sr.ExitCode = 1
+		sr.EndedAt = time.Now().UnixMilli()
+		jr.recordStep(sr, "failure", nil)
+		return sr
+	}
+
+	stepEnv := copyStrMap(jr.jobEnv)
+	for k, v := range step.Env {
+		ev, _ := EvalString(v, jr.evalCtx)
+		stepEnv[k] = ev
+	}
+	stepEnv["GITHUB_ENV"] = sf.EnvFile
+	stepEnv["GITHUB_PATH"] = sf.PathFile
+	stepEnv["GITHUB_OUTPUT"] = sf.OutputFile
+	stepEnv["GITHUB_STATE"] = sf.StateFile
+	stepEnv["GITHUB_STEP_SUMMARY"] = sf.SummaryFile
+	if len(jr.extraPath) > 0 {
+		stepEnv["PATH"] = strings.Join(jr.extraPath, string(os.PathListSeparator)) + string(os.PathListSeparator) + stepEnv["PATH"]
+	}
+	for k, v := range jr.stepStates {
+		stepEnv["STATE_"+k] = v
+	}
+
+	stepOutputs := map[string]string{}
+	start := time.Now()
+	var execErr error
+
+	if step.Uses != "" {
+		with := map[string]string{}
+		for k, v := range step.With {
+			ev, _ := EvalString(v, jr.evalCtx)
+			with[k] = ev
+		}
+		handled, berr := jr.tryBuiltin(stepCtx, step.Uses, with, stepOutputs)
+		if handled {
+			execErr = berr
+		} else {
+			execErr = jr.runUsesAction(stepCtx, step.Uses, with, stepEnv, sf, stepOutputs)
+		}
+	} else if step.Run != "" {
+		script, err := EvalString(step.Run, jr.evalCtx)
+		if err != nil {
+			execErr = err
+		} else {
+			shell := firstNonEmpty(step.Shell, jr.jobDef.Defaults.Run.Shell, jr.wf.Defaults.Run.Shell, "bash")
+			wd := firstNonEmpty(step.WorkingDirectory, jr.jobDef.Defaults.Run.WorkingDirectory, jr.wf.Defaults.Run.WorkingDirectory)
+			if wd != "" {
+				wd, _ = EvalString(wd, jr.evalCtx)
+			}
+			execErr = jr.execShell(stepCtx, idx, script, shell, resolveDir(jr.workDir, wd), stepEnv, stepOutputs)
+		}
+	}
+
+	if envUpd, err := ParseKeyValueFile(sf.EnvFile); err == nil {
+		for k, v := range envUpd {
+			jr.jobEnv[k] = v
+		}
+		jr.evalCtx.Data["env"] = strMapToAny(jr.jobEnv)
+	}
+	if pathAdd, err := ParsePathFile(sf.PathFile); err == nil && len(pathAdd) > 0 {
+		jr.extraPath = append(pathAdd, jr.extraPath...)
+	}
+	if outUpd, err := ParseKeyValueFile(sf.OutputFile); err == nil {
+		for k, v := range outUpd {
+			stepOutputs[k] = v
+		}
+	}
+	if stUpd, err := ParseKeyValueFile(sf.StateFile); err == nil {
+		for k, v := range stUpd {
+			jr.stepStates[k] = v
+		}
+	}
+	if sumBytes, err := os.ReadFile(sf.SummaryFile); err == nil && len(sumBytes) > 0 {
+		jr.summaryBuf.Write(sumBytes)
+		jr.summaryBuf.WriteByte('\n')
+	}
+
+	outcome := "success"
+	conclusion := "success"
+	exitCode := int32(0)
+	if execErr != nil {
+		outcome = "failure"
+		conclusion = "failure"
+		exitCode = 1
+		if ee, ok := execErr.(*exec.ExitError); ok {
+			exitCode = int32(ee.ExitCode())
+		}
+		if step.ContinueOnError {
+			conclusion = "success"
+		}
+		jr.printf("[hotbed/ci] step %q failed (exit=%d): %v\n", name, exitCode, execErr)
+	}
+
+	sr.Status = "completed"
+	sr.Conclusion = conclusion
+	sr.ExitCode = exitCode
+	sr.EndedAt = time.Now().UnixMilli()
+	sr.DurationMs = time.Since(start).Milliseconds()
+	jr.recordStep(sr, outcome, stepOutputs)
+	return sr
+}
+
+func (jr *jobRunner) recordStep(sr StepResult, outcome string, outputs map[string]string) {
+	if sr.StepID != "" {
+		jr.stepsData[sr.StepID] = map[string]any{
+			"outputs":    strMapToAny(outputs),
+			"outcome":    outcome,
+			"conclusion": sr.Conclusion,
+		}
+	}
+}
+
+func (jr *jobRunner) tryBuiltin(ctx context.Context, uses string, with, outputs map[string]string) (bool, error) {
+	name := uses
+	if at := strings.IndexByte(name, '@'); at > 0 {
+		name = name[:at]
+	}
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "actions/checkout":
+		// Hotbed already forked a warm CoW workspace with the repo checked out!
+		target := with["ref"]
+		if target == "" {
+			target = jr.spec.SHA
+		}
+		if target != "" {
+			headOut, _ := exec.CommandContext(ctx, "git", "-C", jr.workDir, "rev-parse", "HEAD").Output()
+			if strings.TrimSpace(string(headOut)) != target {
+				_ = exec.CommandContext(ctx, "git", "-C", jr.workDir, "fetch", "--depth=1", "origin", target).Run()
+				if err := exec.CommandContext(ctx, "git", "-C", jr.workDir, "checkout", "--force", target).Run(); err != nil {
+					jr.printf("[hotbed/ci/checkout] git checkout %s skipped/warn: %v\n", target, err)
+				}
+			}
+		}
+		jr.printf("[hotbed/ci/checkout] workspace already warm via hotbed CoW base (%s)\n", jr.workDir)
+		return true, nil
+
+	case "actions/cache", "actions/cache/restore", "actions/cache/save":
+		doRestore := !strings.HasSuffix(strings.ToLower(name), "/save")
+		doSave := !strings.HasSuffix(strings.ToLower(name), "/restore")
+		key := strings.TrimSpace(with["key"])
+		paths := splitLines(with["path"])
+		restoreKeys := splitLines(with["restore-keys"])
+
+		exact := false
+		if doRestore && key != "" {
+			matched, isExact := jr.restoreLocalCache(ctx, key, restoreKeys, paths)
+			exact = isExact
+			if isExact {
+				outputs["cache-hit"] = "true"
+				outputs["cache-matched-key"] = matched
+				jr.printf("[hotbed/ci/cache] EXACT HIT %q\n", matched)
+			} else if matched != "" {
+				outputs["cache-hit"] = "false"
+				outputs["cache-matched-key"] = matched
+				jr.printf("[hotbed/ci/cache] RESTORE HIT %q (wanted %q)\n", matched, key)
+			} else {
+				outputs["cache-hit"] = "false"
+				jr.printf("[hotbed/ci/cache] MISS %q\n", key)
+			}
+		}
+		if doSave && !doRestore {
+			return true, jr.saveLocalCache(ctx, key, paths)
+		}
+		if doSave && !exact && key != "" && len(paths) > 0 {
+			k, ps := key, append([]string(nil), paths...)
+			jr.postHooks = append(jr.postHooks, func(pctx context.Context) error {
+				if jr.jobStatus == "success" {
+					_ = jr.saveLocalCache(pctx, k, ps)
+				}
+				return nil
+			})
+		}
+		return true, nil
+
+	case "actions/upload-artifact":
+		artName := firstNonEmpty(with["name"], "artifact")
+		paths := splitLines(with["path"])
+		dest := filepath.Join(jr.artDir, sanitizeKey(artName))
+		_ = os.RemoveAll(dest)
+		if err := os.MkdirAll(dest, 0o755); err != nil {
+			return true, err
+		}
+		for _, p := range paths {
+			src := resolveDir(jr.workDir, p)
+			matches, _ := filepath.Glob(src)
+			if len(matches) == 0 {
+				matches = []string{src}
+			}
+			for _, m := range matches {
+				rel, err := filepath.Rel(jr.workDir, m)
+				if err != nil || strings.HasPrefix(rel, "..") {
+					rel = filepath.Base(m)
+				}
+				if err := copyTreeCoW(ctx, m, filepath.Join(dest, rel)); err != nil {
+					return true, err
+				}
+			}
+		}
+		jr.printf("[hotbed/ci/artifact] saved %q -> %s\n", artName, dest)
+		return true, nil
+
+	case "actions/download-artifact":
+		artName := firstNonEmpty(with["name"], "artifact")
+		dest := resolveDir(jr.workDir, firstNonEmpty(with["path"], "."))
+		src := filepath.Join(jr.artDir, sanitizeKey(artName))
+		if err := os.MkdirAll(dest, 0o755); err != nil {
+			return true, err
+		}
+		entries, err := os.ReadDir(src)
+		if err != nil {
+			return true, fmt.Errorf("artifact %q not found: %w", artName, err)
+		}
+		for _, e := range entries {
+			if err := copyTreeCoW(ctx, filepath.Join(src, e.Name()), filepath.Join(dest, e.Name())); err != nil {
+				return true, err
+			}
+		}
+		jr.printf("[hotbed/ci/artifact] restored %q -> %s\n", artName, dest)
+		return true, nil
+	}
+	return false, nil
+}
+
+func (jr *jobRunner) restoreLocalCache(ctx context.Context, primary string, restoreKeys, paths []string) (string, bool) {
+	candidates := append([]string{primary}, restoreKeys...)
+	entries, err := os.ReadDir(jr.cacheDir)
+	if err != nil {
+		return "", false
+	}
+	for i, cand := range candidates {
+		safe := sanitizeKey(cand)
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			if (i == 0 && e.Name() == safe) || (i > 0 && strings.HasPrefix(e.Name(), safe)) {
+				base := filepath.Join(jr.cacheDir, e.Name())
+				for pi, p := range paths {
+					src := filepath.Join(base, fmt.Sprintf("p%d", pi))
+					if _, err := os.Stat(src); err == nil {
+						dst := resolveDir(jr.workDir, p)
+						_ = os.RemoveAll(dst)
+						_ = copyTreeCoW(ctx, src, dst)
+					}
+				}
+				return cand, i == 0
+			}
+		}
+	}
+	return "", false
+}
+
+func (jr *jobRunner) saveLocalCache(ctx context.Context, key string, paths []string) error {
+	if key == "" || len(paths) == 0 {
+		return nil
+	}
+	dest := filepath.Join(jr.cacheDir, sanitizeKey(key))
+	if _, err := os.Stat(dest); err == nil {
+		return nil
+	}
+	tmp := dest + ".tmp"
+	_ = os.RemoveAll(tmp)
+	if err := os.MkdirAll(tmp, 0o755); err != nil {
+		return err
+	}
+	for i, p := range paths {
+		src := resolveDir(jr.workDir, p)
+		if _, err := os.Stat(src); err == nil {
+			if err := copyTreeCoW(ctx, src, filepath.Join(tmp, fmt.Sprintf("p%d", i))); err != nil {
+				_ = os.RemoveAll(tmp)
+				return err
+			}
+		}
+	}
+	return os.Rename(tmp, dest)
+}
+
+func (jr *jobRunner) runUsesAction(ctx context.Context, uses string, with, stepEnv map[string]string, sf *StepFiles, stepOutputs map[string]string) error {
+	var dir string
+	if strings.HasPrefix(uses, "./") || strings.HasPrefix(uses, "../") {
+		dir = filepath.Join(jr.workDir, uses)
+	} else if strings.HasPrefix(uses, "docker://") {
+		img := strings.TrimPrefix(uses, "docker://")
+		return jr.runDockerAction(ctx, img, nil, with, stepEnv)
+	} else {
+		var err error
+		dir, err = jr.cloneAction(ctx, uses)
+		if err != nil {
+			return err
+		}
+	}
+
+	meta, err := loadActionMeta(dir)
+	if err != nil {
+		return err
+	}
+	inputs := map[string]string{}
+	for k, spec := range meta.Inputs {
+		if spec.Default != "" {
+			inputs[k] = spec.Default
+		}
+	}
+	for k, v := range with {
+		inputs[k] = v
+	}
+
+	using := strings.ToLower(strings.TrimSpace(meta.Runs.Using))
+	switch {
+	case using == "composite":
+		return jr.runCompositeAction(ctx, dir, meta, inputs, stepEnv, sf, stepOutputs)
+	case strings.HasPrefix(using, "node"):
+		return jr.runNodeAction(ctx, dir, meta, inputs, stepEnv)
+	case using == "docker":
+		return jr.runDockerAction(ctx, strings.TrimPrefix(meta.Runs.Image, "docker://"), meta.Runs.Args, inputs, stepEnv)
+	default:
+		return fmt.Errorf("unsupported action runs.using=%q", meta.Runs.Using)
+	}
+}
+
+func (jr *jobRunner) cloneAction(ctx context.Context, uses string) (string, error) {
+	at := strings.LastIndex(uses, "@")
+	if at <= 0 {
+		return "", fmt.Errorf("invalid action ref %q", uses)
+	}
+	repoPath, ref := uses[:at], uses[at+1:]
+	parts := strings.Split(repoPath, "/")
+	if len(parts) < 2 {
+		return "", fmt.Errorf("invalid action repo %q", uses)
+	}
+	dest := filepath.Join(jr.actionDir, sanitizeKey(parts[0]+"-"+parts[1]+"-"+ref))
+	if _, err := os.Stat(dest); err != nil {
+		_ = os.MkdirAll(jr.actionDir, 0o755)
+		url := fmt.Sprintf("https://github.com/%s/%s.git", parts[0], parts[1])
+		cmd := exec.CommandContext(ctx, "git", "clone", "--depth=1", "--branch", ref, url, dest)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return "", fmt.Errorf("clone action %s: %v (%s)", uses, err, string(out))
+		}
+	}
+	if len(parts) > 2 {
+		return filepath.Join(dest, filepath.Join(parts[2:]...)), nil
+	}
+	return dest, nil
+}
+
+func loadActionMeta(dir string) (*ActionMeta, error) {
+	for _, n := range []string{"action.yml", "action.yaml"} {
+		if data, err := os.ReadFile(filepath.Join(dir, n)); err == nil {
+			var m ActionMeta
+			if err := yaml.Unmarshal(data, &m); err != nil {
+				return nil, err
+			}
+			return &m, nil
+		}
+	}
+	return nil, fmt.Errorf("no action.yml found in %s", dir)
+}
+
+func (jr *jobRunner) runCompositeAction(ctx context.Context, actionDir string, meta *ActionMeta, inputs, parentEnv map[string]string, sf *StepFiles, stepOutputs map[string]string) error {
+	prevInputs := jr.evalCtx.Data["inputs"]
+	jr.evalCtx.Data["inputs"] = strMapToAny(inputs)
+	defer func() { jr.evalCtx.Data["inputs"] = prevInputs }()
+
+	subSteps := map[string]any{}
+	for i, sub := range meta.Runs.Steps {
+		subCtx := &EvalContext{
+			Data:      cloneAnyMap(jr.evalCtx.Data),
+			WorkDir:   jr.workDir,
+			JobStatus: jr.evalCtx.JobStatus,
+			Cancelled: jr.evalCtx.Cancelled,
+		}
+		subCtx.Data["steps"] = subSteps
+		if ok, err := EvalCondition(sub.If, subCtx); err != nil || !ok {
+			continue
+		}
+		subEnv := copyStrMap(parentEnv)
+		for k, v := range sub.Env {
+			ev, _ := EvalString(v, subCtx)
+			subEnv[k] = ev
+		}
+		subEnv["GITHUB_ACTION_PATH"] = actionDir
+		subOut := map[string]string{}
+		if sub.Run != "" {
+			script, err := EvalString(sub.Run, subCtx)
+			if err != nil {
+				return err
+			}
+			sh := firstNonEmpty(sub.Shell, "bash")
+			if err := jr.execShell(ctx, i, script, sh, resolveDir(jr.workDir, sub.WorkingDirectory), subEnv, subOut); err != nil && !sub.ContinueOnError {
+				return err
+			}
+			if outUpd, err := ParseKeyValueFile(sf.OutputFile); err == nil {
+				for k, v := range outUpd {
+					subOut[k] = v
+				}
+			}
+		} else if sub.Uses != "" {
+			subWith := map[string]string{}
+			for k, v := range sub.With {
+				ev, _ := EvalString(v, subCtx)
+				subWith[k] = ev
+			}
+			if handled, err := jr.tryBuiltin(ctx, sub.Uses, subWith, subOut); handled {
+				if err != nil && !sub.ContinueOnError {
+					return err
+				}
+			} else if err := jr.runUsesAction(ctx, sub.Uses, subWith, subEnv, sf, subOut); err != nil && !sub.ContinueOnError {
+				return err
+			}
+		}
+		if sub.ID != "" {
+			subSteps[sub.ID] = map[string]any{"outputs": strMapToAny(subOut), "outcome": "success", "conclusion": "success"}
+		}
+	}
+	outCtx := &EvalContext{Data: cloneAnyMap(jr.evalCtx.Data), WorkDir: jr.workDir, JobStatus: jr.evalCtx.JobStatus}
+	outCtx.Data["steps"] = subSteps
+	for k, spec := range meta.Outputs {
+		if spec.Value != "" {
+			v, _ := EvalString(spec.Value, outCtx)
+			stepOutputs[k] = v
+		}
+	}
+	return nil
+}
+
+func (jr *jobRunner) runNodeAction(ctx context.Context, actionDir string, meta *ActionMeta, inputs, baseEnv map[string]string) error {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		return fmt.Errorf("node binary required for action %s: %w", meta.Name, err)
+	}
+	env := copyStrMap(baseEnv)
+	for k, v := range inputs {
+		env["INPUT_"+strings.ToUpper(strings.ReplaceAll(k, " ", "_"))] = v
+	}
+	env["GITHUB_ACTION_PATH"] = actionDir
+
+	runJS := func(rctx context.Context, rel string) error {
+		if rel == "" {
+			return nil
+		}
+		cmd := exec.CommandContext(rctx, nodeBin, filepath.Join(actionDir, rel))
+		cmd.Dir = jr.workDir
+		return jr.runCmd(rctx, cmd, env, nil)
+	}
+	if meta.Runs.Pre != "" {
+		if err := runJS(ctx, meta.Runs.Pre); err != nil {
+			return err
+		}
+	}
+	if meta.Runs.Post != "" {
+		postRel := meta.Runs.Post
+		jr.postHooks = append(jr.postHooks, func(pctx context.Context) error { return runJS(pctx, postRel) })
+	}
+	return runJS(ctx, meta.Runs.Main)
+}
+
+func (jr *jobRunner) runDockerAction(ctx context.Context, image string, args []string, inputs, baseEnv map[string]string) error {
+	dockerArgs := []string{"run", "--rm", "-v", jr.workDir + ":/github/workspace", "-w", "/github/workspace"}
+	for k, v := range inputs {
+		dockerArgs = append(dockerArgs, "-e", "INPUT_"+strings.ToUpper(strings.ReplaceAll(k, " ", "_"))+"="+v)
+	}
+	dockerArgs = append(dockerArgs, image)
+	dockerArgs = append(dockerArgs, args...)
+	cmd := exec.CommandContext(ctx, "docker", dockerArgs...)
+	cmd.Dir = jr.workDir
+	return jr.runCmd(ctx, cmd, baseEnv, nil)
+}
+
+func (jr *jobRunner) execShell(ctx context.Context, idx int, script, shell, workDir string, env, stepOutputs map[string]string) error {
+	scriptPath := filepath.Join(jr.tempDir, fmt.Sprintf("run-%03d-%d.sh", idx, time.Now().UnixNano()%10000))
+	if err := os.WriteFile(scriptPath, []byte(script+"\n"), 0o700); err != nil {
+		return err
+	}
+	shellArgs := buildShellCommand(shell, scriptPath)
+	cmd := exec.CommandContext(ctx, shellArgs[0], shellArgs[1:]...)
+	cmd.Dir = workDir
+	return jr.runCmd(ctx, cmd, env, stepOutputs)
+}
+
+func (jr *jobRunner) runCmd(ctx context.Context, cmd *exec.Cmd, env, stepOutputs map[string]string) error {
+	cmd.Env = flattenEnv(env)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	stderrPipe, err := cmd.StderrPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+
+	doneWatch := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			if cmd.Process != nil {
+				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+				time.Sleep(150 * time.Millisecond)
+				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			}
+		case <-doneWatch:
+		}
+	}()
+
+	var stopToken string
+	var tokMu sync.Mutex
+	var wg sync.WaitGroup
+	pump := func(r io.Reader, dst io.Writer) {
+		defer wg.Done()
+		sc := bufio.NewScanner(r)
+		sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+		for sc.Scan() {
+			line := sc.Text()
+			tokMu.Lock()
+			if wc, isCmd := ParseWorkflowCommand(line, stopToken); isCmd {
+				switch wc.Name {
+				case "stop-commands":
+					stopToken = wc.Message
+				case "__resume-commands__":
+					stopToken = ""
+				case "add-mask":
+					jr.masker.Add(wc.Message)
+				case "save-state":
+					if n := wc.Params["name"]; n != "" {
+						jr.stepStates[n] = wc.Message
+					}
+				case "set-output":
+					if n := wc.Params["name"]; n != "" && stepOutputs != nil {
+						stepOutputs[n] = wc.Message
+					}
+				case "error", "warning", "notice":
+					jr.anns = append(jr.anns, Annotation{
+						Level:   wc.Name,
+						Title:   wc.Params["title"],
+						Message: jr.masker.Mask(wc.Message),
+						File:    wc.Params["file"],
+						Line:    parseIntParam(wc.Params, "line"),
+						Col:     parseIntParam(wc.Params, "col"),
+					})
+				}
+			}
+			tokMu.Unlock()
+
+			jr.outMu.Lock()
+			_, _ = fmt.Fprintln(dst, jr.masker.Mask(line))
+			jr.outMu.Unlock()
+		}
+	}
+	wg.Add(2)
+	go pump(stdoutPipe, jr.stdout)
+	go pump(stderrPipe, jr.stderr)
+	wg.Wait()
+
+	waitErr := cmd.Wait()
+	close(doneWatch)
+	return waitErr
+}
+
+func (jr *jobRunner) printf(format string, args ...any) {
+	jr.outMu.Lock()
+	defer jr.outMu.Unlock()
+	_, _ = fmt.Fprint(jr.stdout, jr.masker.Mask(fmt.Sprintf(format, args...)))
+}
+
+func buildJobEnv(spec JobSpec, wfName, workDir, tempDir string) map[string]string {
+	env := map[string]string{}
+	for _, kv := range os.Environ() {
+		if eq := strings.IndexByte(kv, '='); eq > 0 {
+			k := kv[:eq]
+			if k == "HOTBED_CI_JOB_SPEC" {
+				continue
+			}
+			env[k] = kv[eq+1:]
+		}
+	}
+	env["CI"] = "true"
+	env["HOTBED_CI"] = "true"
+	env["GITHUB_ACTIONS"] = "true"
+	env["GITHUB_WORKFLOW"] = wfName
+	env["GITHUB_RUN_ID"] = spec.RunID
+	env["GITHUB_JOB"] = spec.JobKey
+	env["GITHUB_REPOSITORY"] = spec.Repo
+	env["GITHUB_REF"] = spec.Ref
+	env["GITHUB_REF_NAME"] = strings.TrimPrefix(strings.TrimPrefix(spec.Ref, "refs/heads/"), "refs/tags/")
+	env["GITHUB_SHA"] = spec.SHA
+	env["GITHUB_EVENT_NAME"] = spec.Event
+	env["GITHUB_ACTOR"] = spec.Actor
+	env["GITHUB_WORKSPACE"] = workDir
+	env["RUNNER_OS"] = runnerOS()
+	env["RUNNER_ARCH"] = runnerArch()
+	env["RUNNER_NAME"] = "hotbed"
+	env["RUNNER_TEMP"] = tempDir
+	return env
+}
+
+func buildShellCommand(shell, scriptPath string) []string {
+	switch strings.ToLower(strings.TrimSpace(shell)) {
+	case "", "bash":
+		return []string{"bash", "-e", "-o", "pipefail", scriptPath}
+	case "sh":
+		return []string{"sh", "-e", scriptPath}
+	case "python", "python3":
+		return []string{"python3", scriptPath}
+	case "pwsh":
+		return []string{"pwsh", "-File", scriptPath}
+	default:
+		if strings.Contains(shell, "{0}") {
+			return strings.Fields(strings.ReplaceAll(shell, "{0}", scriptPath))
+		}
+		return []string{shell, scriptPath}
+	}
+}
+
+func copyTreeCoW(ctx context.Context, src, dst string) error {
+	info, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return err
+		}
+		return copyFile(src, dst, info.Mode())
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.CommandContext(ctx, "cp", "-cR", src, dst)
+	case "linux":
+		cmd = exec.CommandContext(ctx, "cp", "-a", "--reflink=auto", src, dst)
+	}
+	if cmd != nil && cmd.Run() == nil {
+		return nil
+	}
+	return filepath.Walk(src, func(p string, fi os.FileInfo, werr error) error {
+		if werr != nil {
+			return werr
+		}
+		rel, _ := filepath.Rel(src, p)
+		target := filepath.Join(dst, rel)
+		if fi.IsDir() {
+			return os.MkdirAll(target, fi.Mode().Perm())
+		}
+		return copyFile(p, target, fi.Mode())
+	})
+}
+
+func copyFile(src, dst string, mode os.FileMode) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode.Perm())
+	if err != nil {
+		return err
+	}
+	_, cerr := io.Copy(out, in)
+	if closeErr := out.Close(); cerr == nil {
+		return closeErr
+	}
+	return cerr
+}
+
+func splitLines(s string) []string {
+	var out []string
+	for _, l := range strings.Split(s, "\n") {
+		if t := strings.TrimSpace(l); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func sanitizeKey(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	res := strings.Trim(b.String(), "_.")
+	if res == "" {
+		return "default"
+	}
+	return res
+}
+
+func resolveDir(base, rel string) string {
+	if rel == "" {
+		return base
+	}
+	if filepath.IsAbs(rel) {
+		return rel
+	}
+	return filepath.Join(base, rel)
+}
+
+func flattenEnv(m map[string]string) []string {
+	out := make([]string, 0, len(m))
+	for k, v := range m {
+		out = append(out, k+"="+v)
+	}
+	return out
+}
+
+func copyStrMap(m map[string]string) map[string]string {
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+func strMapToAny(m map[string]string) map[string]any {
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func max32(a, b int32) int32 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func runnerOS() string {
+	switch runtime.GOOS {
+	case "darwin":
+		return "macOS"
+	case "windows":
+		return "Windows"
+	default:
+		return "Linux"
+	}
+}
+
+func runnerArch() string {
+	switch runtime.GOARCH {
+	case "amd64":
+		return "X64"
+	case "arm64":
+		return "ARM64"
+	default:
+		return strings.ToUpper(runtime.GOARCH)
+	}
+}

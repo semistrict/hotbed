@@ -895,6 +895,8 @@ func TestCommandsActingAsNoSessionAreRefused(t *testing.T) {
 		"review fixed":    {"", []string{"1", "1"}, unnamed},
 		"review invalid":  {"", []string{"1", "1", "--evidence", "not real"}, unnamed},
 		"review reopen":   {"", []string{"1", "1"}, unnamed},
+		"ci run":          {"", []string{"--workflow-yaml", "name: x\njobs:\n  a:\n    steps:\n      - run: echo hi\n"}, "project is required"},
+		"ci ls":           {"", nil, "say which project"},
 	}
 	// A response with no session is the user's, by design
 	// (TestReviewRespondsAsTheUserWithoutASession).

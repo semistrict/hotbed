@@ -7,6 +7,7 @@ import { CommandDO } from "./command-do.ts";
 import { ControllerDO, type ControllerEnv } from "./controller-do.ts";
 import { connectErrorResponse, ErrorCode, fromUnknownError, hotbedError } from "./errors.ts";
 import { handleGcRoute } from "./gc.ts";
+import { sweepCIObjects } from "./ci-gc.ts";
 import { sweepReapiCache } from "./reapi-gc.ts";
 import { TenantRegistryDO } from "./tenant-registry-do.ts";
 import { WorkerDO } from "./worker-do.ts";
@@ -290,6 +291,7 @@ export default {
 	async scheduled(_controller: ScheduledController, env: ControllerEnv): Promise<void> {
 		await sweepBucket(env);
 		await sweepReapiCache(env.GC_BUCKET);
+		await sweepCIObjects(env.GC_BUCKET);
 	},
 
 	// The only queue the controller consumes: the sweep's, a cell a message.

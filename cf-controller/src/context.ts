@@ -122,6 +122,7 @@ export class ControllerContext {
 	readonly tunnel: WorkerTunnelHub;
 	readonly questionBridge?: QuestionBridgeHub;
 	readonly builds: BuildDistributor;
+	onRunsSettledFn?: () => Promise<void>;
 	/**
 	 * Keeps the controller alive until p settles, past the request that
 	 * started it: background work a response does not wait for
@@ -782,6 +783,9 @@ export class ControllerContext {
 					this.now(),
 				);
 			}
+		}
+		if (this.onRunsSettledFn) {
+			await this.onRunsSettledFn();
 		}
 	}
 

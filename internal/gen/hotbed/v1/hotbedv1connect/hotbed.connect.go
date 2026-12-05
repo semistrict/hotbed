@@ -45,6 +45,8 @@ const (
 	CloudServiceName = "hotbed.v1.CloudService"
 	// REAPIServiceName is the fully-qualified name of the REAPIService service.
 	REAPIServiceName = "hotbed.v1.REAPIService"
+	// CIServiceName is the fully-qualified name of the CIService service.
+	CIServiceName = "hotbed.v1.CIService"
 )
 
 // These constants are the procedure names of the RPCs defined in this package. They're exposed at
@@ -599,6 +601,29 @@ const (
 	// REAPIServiceDispatchREAPIActionProcedure is the procedure name of the REAPIService's
 	// DispatchREAPIAction RPC.
 	REAPIServiceDispatchREAPIActionProcedure = "/hotbed.v1.REAPIService/DispatchREAPIAction"
+	// CIServiceStartCIRunProcedure is the procedure name of the CIService's StartCIRun RPC.
+	CIServiceStartCIRunProcedure = "/hotbed.v1.CIService/StartCIRun"
+	// CIServiceListCIRunsProcedure is the procedure name of the CIService's ListCIRuns RPC.
+	CIServiceListCIRunsProcedure = "/hotbed.v1.CIService/ListCIRuns"
+	// CIServiceGetCIRunProcedure is the procedure name of the CIService's GetCIRun RPC.
+	CIServiceGetCIRunProcedure = "/hotbed.v1.CIService/GetCIRun"
+	// CIServiceRerunCINodesProcedure is the procedure name of the CIService's RerunCINodes RPC.
+	CIServiceRerunCINodesProcedure = "/hotbed.v1.CIService/RerunCINodes"
+	// CIServiceCancelCIRunProcedure is the procedure name of the CIService's CancelCIRun RPC.
+	CIServiceCancelCIRunProcedure = "/hotbed.v1.CIService/CancelCIRun"
+	// CIServiceGetCILogProcedure is the procedure name of the CIService's GetCILog RPC.
+	CIServiceGetCILogProcedure = "/hotbed.v1.CIService/GetCILog"
+	// CIServiceGetCIOutputProcedure is the procedure name of the CIService's GetCIOutput RPC.
+	CIServiceGetCIOutputProcedure = "/hotbed.v1.CIService/GetCIOutput"
+	// CIServiceSweepCIObjectsProcedure is the procedure name of the CIService's SweepCIObjects RPC.
+	CIServiceSweepCIObjectsProcedure = "/hotbed.v1.CIService/SweepCIObjects"
+	// CIServiceReportCIJobResultProcedure is the procedure name of the CIService's ReportCIJobResult
+	// RPC.
+	CIServiceReportCIJobResultProcedure = "/hotbed.v1.CIService/ReportCIJobResult"
+	// CIServicePutCIBlobProcedure is the procedure name of the CIService's PutCIBlob RPC.
+	CIServicePutCIBlobProcedure = "/hotbed.v1.CIService/PutCIBlob"
+	// CIServiceGetCIBlobProcedure is the procedure name of the CIService's GetCIBlob RPC.
+	CIServiceGetCIBlobProcedure = "/hotbed.v1.CIService/GetCIBlob"
 )
 
 var (
@@ -9088,6 +9113,450 @@ func (h rEAPIServiceHandler) dispatchREAPIAction(ctx context.Context, _ connect.
 		return err
 	}
 	res, err := h.svc.DispatchREAPIAction(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+var (
+	cIServiceStartCIRunSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("CIService").Methods().ByName("StartCIRun"),
+			Procedure:  CIServiceStartCIRunProcedure,
+		}
+	})
+	cIServiceListCIRunsSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType:       connect.StreamTypeUnary,
+			Schema:           v1.File_hotbed_v1_hotbed_proto.Services().ByName("CIService").Methods().ByName("ListCIRuns"),
+			Procedure:        CIServiceListCIRunsProcedure,
+			IdempotencyLevel: connect.IdempotencyIdempotent,
+		}
+	})
+	cIServiceGetCIRunSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType:       connect.StreamTypeUnary,
+			Schema:           v1.File_hotbed_v1_hotbed_proto.Services().ByName("CIService").Methods().ByName("GetCIRun"),
+			Procedure:        CIServiceGetCIRunProcedure,
+			IdempotencyLevel: connect.IdempotencyIdempotent,
+		}
+	})
+	cIServiceRerunCINodesSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("CIService").Methods().ByName("RerunCINodes"),
+			Procedure:  CIServiceRerunCINodesProcedure,
+		}
+	})
+	cIServiceCancelCIRunSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("CIService").Methods().ByName("CancelCIRun"),
+			Procedure:  CIServiceCancelCIRunProcedure,
+		}
+	})
+	cIServiceGetCILogSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType:       connect.StreamTypeUnary,
+			Schema:           v1.File_hotbed_v1_hotbed_proto.Services().ByName("CIService").Methods().ByName("GetCILog"),
+			Procedure:        CIServiceGetCILogProcedure,
+			IdempotencyLevel: connect.IdempotencyIdempotent,
+		}
+	})
+	cIServiceGetCIOutputSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType:       connect.StreamTypeUnary,
+			Schema:           v1.File_hotbed_v1_hotbed_proto.Services().ByName("CIService").Methods().ByName("GetCIOutput"),
+			Procedure:        CIServiceGetCIOutputProcedure,
+			IdempotencyLevel: connect.IdempotencyIdempotent,
+		}
+	})
+	cIServiceSweepCIObjectsSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("CIService").Methods().ByName("SweepCIObjects"),
+			Procedure:  CIServiceSweepCIObjectsProcedure,
+		}
+	})
+	cIServiceReportCIJobResultSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("CIService").Methods().ByName("ReportCIJobResult"),
+			Procedure:  CIServiceReportCIJobResultProcedure,
+		}
+	})
+	cIServicePutCIBlobSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("CIService").Methods().ByName("PutCIBlob"),
+			Procedure:  CIServicePutCIBlobProcedure,
+		}
+	})
+	cIServiceGetCIBlobSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType:       connect.StreamTypeUnary,
+			Schema:           v1.File_hotbed_v1_hotbed_proto.Services().ByName("CIService").Methods().ByName("GetCIBlob"),
+			Procedure:        CIServiceGetCIBlobProcedure,
+			IdempotencyLevel: connect.IdempotencyIdempotent,
+		}
+	})
+)
+
+// CIServiceClient is a client for the hotbed.v1.CIService service.
+type CIServiceClient interface {
+	// Start a GitHub-compatible CI workflow run from a workflow YAML file.
+	StartCIRun(context.Context, *v1.StartCIRunRequest) (*v1.CIRun, error)
+	// List recent CI workflow runs for the project (or every project with --all).
+	ListCIRuns(context.Context, *v1.ListCIRunsRequest) (*v1.ListCIRunsResponse, error)
+	// Inspect a CI workflow run: DAG jobs, matrix cells, step timings, critical path,
+	// annotations, and archived R2 blob pointers.
+	GetCIRun(context.Context, *v1.GetCIRunRequest) (*v1.CIRunDetail, error)
+	// Surgically rerun an individual DAG node, single matrix cell, downstream subgraph,
+	// or failed nodes of an existing run, reusing upstream outputs and artifacts from R2.
+	RerunCINodes(context.Context, *v1.RerunCINodesRequest) (*v1.CIRunDetail, error)
+	// Cancel an active CI workflow run and stop its running workspace commands.
+	CancelCIRun(context.Context, *v1.CancelCIRunRequest) (*v1.CIRun, error)
+	// Read logs for a CI job: streams live output while running or decompresses directly
+	// from R2 object storage once archived.
+	GetCILog(context.Context, *v1.GetCILogRequest) (*v1.GetCILogResponse, error)
+	// Read hydrated job outputs for a CI job (transparently fetching large outputs
+	// offloaded to R2 object storage).
+	GetCIOutput(context.Context, *v1.GetCIOutputRequest) (*v1.GetCIOutputResponse, error)
+	// Sweep expired CI logs, large outputs, and artifacts from R2 object storage.
+	SweepCIObjects(context.Context, *v1.SweepCIObjectsRequest) (*v1.SweepCIObjectsResponse, error)
+	// Internal worker/job RPC: report structured step results, annotations, and job outputs
+	// from `hotbed __ci-exec` back to the controller.
+	ReportCIJobResult(context.Context, *v1.ReportCIJobResultRequest) (*v1.ReportCIJobResultResponse, error)
+	// Internal worker/job RPC: store an artifact or large output blob in R2 with TTL.
+	PutCIBlob(context.Context, *v1.PutCIBlobRequest) (*v1.PutCIBlobResponse, error)
+	// Internal worker/job RPC: fetch an artifact or offloaded output blob from R2.
+	GetCIBlob(context.Context, *v1.GetCIBlobRequest) (*v1.GetCIBlobResponse, error)
+}
+
+// NewCIServiceClient constructs a client for the hotbed.v1.CIService service. Multiple service
+// clients may share a single connect.Client.
+func NewCIServiceClient(client *connect.Client) CIServiceClient {
+	return &cIServiceClient{client: client}
+}
+
+// CIServiceHandler is an implementation of the hotbed.v1.CIService service.
+type CIServiceHandler interface {
+	// Start a GitHub-compatible CI workflow run from a workflow YAML file.
+	StartCIRun(context.Context, *v1.StartCIRunRequest) (*v1.CIRun, error)
+	// List recent CI workflow runs for the project (or every project with --all).
+	ListCIRuns(context.Context, *v1.ListCIRunsRequest) (*v1.ListCIRunsResponse, error)
+	// Inspect a CI workflow run: DAG jobs, matrix cells, step timings, critical path,
+	// annotations, and archived R2 blob pointers.
+	GetCIRun(context.Context, *v1.GetCIRunRequest) (*v1.CIRunDetail, error)
+	// Surgically rerun an individual DAG node, single matrix cell, downstream subgraph,
+	// or failed nodes of an existing run, reusing upstream outputs and artifacts from R2.
+	RerunCINodes(context.Context, *v1.RerunCINodesRequest) (*v1.CIRunDetail, error)
+	// Cancel an active CI workflow run and stop its running workspace commands.
+	CancelCIRun(context.Context, *v1.CancelCIRunRequest) (*v1.CIRun, error)
+	// Read logs for a CI job: streams live output while running or decompresses directly
+	// from R2 object storage once archived.
+	GetCILog(context.Context, *v1.GetCILogRequest) (*v1.GetCILogResponse, error)
+	// Read hydrated job outputs for a CI job (transparently fetching large outputs
+	// offloaded to R2 object storage).
+	GetCIOutput(context.Context, *v1.GetCIOutputRequest) (*v1.GetCIOutputResponse, error)
+	// Sweep expired CI logs, large outputs, and artifacts from R2 object storage.
+	SweepCIObjects(context.Context, *v1.SweepCIObjectsRequest) (*v1.SweepCIObjectsResponse, error)
+	// Internal worker/job RPC: report structured step results, annotations, and job outputs
+	// from `hotbed __ci-exec` back to the controller.
+	ReportCIJobResult(context.Context, *v1.ReportCIJobResultRequest) (*v1.ReportCIJobResultResponse, error)
+	// Internal worker/job RPC: store an artifact or large output blob in R2 with TTL.
+	PutCIBlob(context.Context, *v1.PutCIBlobRequest) (*v1.PutCIBlobResponse, error)
+	// Internal worker/job RPC: fetch an artifact or offloaded output blob from R2.
+	GetCIBlob(context.Context, *v1.GetCIBlobRequest) (*v1.GetCIBlobResponse, error)
+}
+
+// RegisterCIServiceHandler registers svc as the hotbed.v1.CIService implementation on server.
+func RegisterCIServiceHandler(server *connect.Server, svc CIServiceHandler) {
+	adapter := cIServiceHandler{svc: svc}
+	server.Register(
+		connect.Method{Spec: cIServiceStartCIRunSpec(), Handler: adapter.startCIRun},
+		connect.Method{Spec: cIServiceListCIRunsSpec(), Handler: adapter.listCIRuns},
+		connect.Method{Spec: cIServiceGetCIRunSpec(), Handler: adapter.getCIRun},
+		connect.Method{Spec: cIServiceRerunCINodesSpec(), Handler: adapter.rerunCINodes},
+		connect.Method{Spec: cIServiceCancelCIRunSpec(), Handler: adapter.cancelCIRun},
+		connect.Method{Spec: cIServiceGetCILogSpec(), Handler: adapter.getCILog},
+		connect.Method{Spec: cIServiceGetCIOutputSpec(), Handler: adapter.getCIOutput},
+		connect.Method{Spec: cIServiceSweepCIObjectsSpec(), Handler: adapter.sweepCIObjects},
+		connect.Method{Spec: cIServiceReportCIJobResultSpec(), Handler: adapter.reportCIJobResult},
+		connect.Method{Spec: cIServicePutCIBlobSpec(), Handler: adapter.putCIBlob},
+		connect.Method{Spec: cIServiceGetCIBlobSpec(), Handler: adapter.getCIBlob},
+	)
+}
+
+// UnimplementedCIServiceHandler returns CodeUnimplemented from all methods.
+type UnimplementedCIServiceHandler struct{}
+
+func (UnimplementedCIServiceHandler) StartCIRun(context.Context, *v1.StartCIRunRequest) (*v1.CIRun, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CIService.StartCIRun is not implemented")
+}
+
+func (UnimplementedCIServiceHandler) ListCIRuns(context.Context, *v1.ListCIRunsRequest) (*v1.ListCIRunsResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CIService.ListCIRuns is not implemented")
+}
+
+func (UnimplementedCIServiceHandler) GetCIRun(context.Context, *v1.GetCIRunRequest) (*v1.CIRunDetail, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CIService.GetCIRun is not implemented")
+}
+
+func (UnimplementedCIServiceHandler) RerunCINodes(context.Context, *v1.RerunCINodesRequest) (*v1.CIRunDetail, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CIService.RerunCINodes is not implemented")
+}
+
+func (UnimplementedCIServiceHandler) CancelCIRun(context.Context, *v1.CancelCIRunRequest) (*v1.CIRun, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CIService.CancelCIRun is not implemented")
+}
+
+func (UnimplementedCIServiceHandler) GetCILog(context.Context, *v1.GetCILogRequest) (*v1.GetCILogResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CIService.GetCILog is not implemented")
+}
+
+func (UnimplementedCIServiceHandler) GetCIOutput(context.Context, *v1.GetCIOutputRequest) (*v1.GetCIOutputResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CIService.GetCIOutput is not implemented")
+}
+
+func (UnimplementedCIServiceHandler) SweepCIObjects(context.Context, *v1.SweepCIObjectsRequest) (*v1.SweepCIObjectsResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CIService.SweepCIObjects is not implemented")
+}
+
+func (UnimplementedCIServiceHandler) ReportCIJobResult(context.Context, *v1.ReportCIJobResultRequest) (*v1.ReportCIJobResultResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CIService.ReportCIJobResult is not implemented")
+}
+
+func (UnimplementedCIServiceHandler) PutCIBlob(context.Context, *v1.PutCIBlobRequest) (*v1.PutCIBlobResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CIService.PutCIBlob is not implemented")
+}
+
+func (UnimplementedCIServiceHandler) GetCIBlob(context.Context, *v1.GetCIBlobRequest) (*v1.GetCIBlobResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CIService.GetCIBlob is not implemented")
+}
+
+type cIServiceClient struct {
+	client *connect.Client
+}
+
+func (c *cIServiceClient) StartCIRun(ctx context.Context, req *v1.StartCIRunRequest) (*v1.CIRun, error) {
+	var res v1.CIRun
+	if err := c.client.CallUnary(ctx, cIServiceStartCIRunSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *cIServiceClient) ListCIRuns(ctx context.Context, req *v1.ListCIRunsRequest) (*v1.ListCIRunsResponse, error) {
+	var res v1.ListCIRunsResponse
+	if err := c.client.CallUnary(ctx, cIServiceListCIRunsSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *cIServiceClient) GetCIRun(ctx context.Context, req *v1.GetCIRunRequest) (*v1.CIRunDetail, error) {
+	var res v1.CIRunDetail
+	if err := c.client.CallUnary(ctx, cIServiceGetCIRunSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *cIServiceClient) RerunCINodes(ctx context.Context, req *v1.RerunCINodesRequest) (*v1.CIRunDetail, error) {
+	var res v1.CIRunDetail
+	if err := c.client.CallUnary(ctx, cIServiceRerunCINodesSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *cIServiceClient) CancelCIRun(ctx context.Context, req *v1.CancelCIRunRequest) (*v1.CIRun, error) {
+	var res v1.CIRun
+	if err := c.client.CallUnary(ctx, cIServiceCancelCIRunSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *cIServiceClient) GetCILog(ctx context.Context, req *v1.GetCILogRequest) (*v1.GetCILogResponse, error) {
+	var res v1.GetCILogResponse
+	if err := c.client.CallUnary(ctx, cIServiceGetCILogSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *cIServiceClient) GetCIOutput(ctx context.Context, req *v1.GetCIOutputRequest) (*v1.GetCIOutputResponse, error) {
+	var res v1.GetCIOutputResponse
+	if err := c.client.CallUnary(ctx, cIServiceGetCIOutputSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *cIServiceClient) SweepCIObjects(ctx context.Context, req *v1.SweepCIObjectsRequest) (*v1.SweepCIObjectsResponse, error) {
+	var res v1.SweepCIObjectsResponse
+	if err := c.client.CallUnary(ctx, cIServiceSweepCIObjectsSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *cIServiceClient) ReportCIJobResult(ctx context.Context, req *v1.ReportCIJobResultRequest) (*v1.ReportCIJobResultResponse, error) {
+	var res v1.ReportCIJobResultResponse
+	if err := c.client.CallUnary(ctx, cIServiceReportCIJobResultSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *cIServiceClient) PutCIBlob(ctx context.Context, req *v1.PutCIBlobRequest) (*v1.PutCIBlobResponse, error) {
+	var res v1.PutCIBlobResponse
+	if err := c.client.CallUnary(ctx, cIServicePutCIBlobSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *cIServiceClient) GetCIBlob(ctx context.Context, req *v1.GetCIBlobRequest) (*v1.GetCIBlobResponse, error) {
+	var res v1.GetCIBlobResponse
+	if err := c.client.CallUnary(ctx, cIServiceGetCIBlobSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+type cIServiceHandler struct{ svc CIServiceHandler }
+
+func (h cIServiceHandler) startCIRun(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.StartCIRunRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.StartCIRun(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h cIServiceHandler) listCIRuns(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.ListCIRunsRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.ListCIRuns(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h cIServiceHandler) getCIRun(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.GetCIRunRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.GetCIRun(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h cIServiceHandler) rerunCINodes(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.RerunCINodesRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.RerunCINodes(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h cIServiceHandler) cancelCIRun(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.CancelCIRunRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.CancelCIRun(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h cIServiceHandler) getCILog(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.GetCILogRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.GetCILog(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h cIServiceHandler) getCIOutput(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.GetCIOutputRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.GetCIOutput(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h cIServiceHandler) sweepCIObjects(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.SweepCIObjectsRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.SweepCIObjects(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h cIServiceHandler) reportCIJobResult(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.ReportCIJobResultRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.ReportCIJobResult(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h cIServiceHandler) putCIBlob(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.PutCIBlobRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.PutCIBlob(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h cIServiceHandler) getCIBlob(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.GetCIBlobRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.GetCIBlob(ctx, &req)
 	if err != nil {
 		return err
 	}

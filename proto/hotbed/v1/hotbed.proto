@@ -9167,6 +9167,443 @@ message SweepREAPICacheResponse {
   bool truncated = 9;
 }
 
+// ---- GitHub-compatible CI workflows (DAG runs, node reruns, R2 logs/outputs) -
+
+// GitHub-compatible CI workflow runs executed on hotbed copy-on-write workspaces,
+// with surgical DAG node reruns, live streaming logs, and R2 object-store archival
+// with TTL expiration for large job logs, outputs, and artifacts.
+service CIService {
+  option (group) = {
+    name: "ci"
+    help: "GitHub-compatible CI workflow runs, surgical DAG node reruns, and R2 output/log GC"
+  };
+
+  // Start a GitHub-compatible CI workflow run from a workflow YAML file.
+  rpc StartCIRun(StartCIRunRequest) returns (CIRun) {
+    option (command) = {
+      name: "ci run"
+      session: true
+      format: "{{.id}}  {{.workflowName}}  {{.status}}{{with .conclusion}} ({{.}}){{end}}{{with .project}}  project={{.}}{{end}}{{with .repo}}  repo={{.}}{{end}}\n"
+    };
+  }
+
+  // List recent CI workflow runs for the project (or every project with --all).
+  rpc ListCIRuns(ListCIRunsRequest) returns (ListCIRunsResponse) {
+    option idempotency_level = IDEMPOTENT;
+    option (command) = {
+      name: "ci ls"
+      session: true
+      read_only: true
+      format: "{{range .runs}}{{pad 14 .id}}  {{pad 20 .workflowName}}  {{pad 12 .project}}  {{pad 10 .status}}  {{pad 10 .conclusion}}  {{.durationMs}}ms\n{{end}}"
+    };
+  }
+
+  // Inspect a CI workflow run: DAG jobs, matrix cells, step timings, critical path,
+  // annotations, and archived R2 blob pointers.
+  rpc GetCIRun(GetCIRunRequest) returns (CIRunDetail) {
+    option idempotency_level = IDEMPOTENT;
+    option (command) = {
+      name: "ci show"
+      read_only: true
+    };
+  }
+
+  // Surgically rerun an individual DAG node, single matrix cell, downstream subgraph,
+  // or failed nodes of an existing run, reusing upstream outputs and artifacts from R2.
+  rpc RerunCINodes(RerunCINodesRequest) returns (CIRunDetail) {
+    option (command) = {
+      name: "ci rerun-node"
+      format: "{{with .run}}{{.id}}  {{.workflowName}}  {{.status}}{{with .conclusion}} ({{.}}){{end}}\n{{end}}"
+    };
+  }
+
+  // Cancel an active CI workflow run and stop its running workspace commands.
+  rpc CancelCIRun(CancelCIRunRequest) returns (CIRun) {
+    option (command) = {
+      name: "ci cancel"
+      format: "{{.id}}  {{.status}}{{with .conclusion}} ({{.}}){{end}}\n"
+    };
+  }
+
+  // Read logs for a CI job: streams live output while running or decompresses directly
+  // from R2 object storage once archived.
+  rpc GetCILog(GetCILogRequest) returns (GetCILogResponse) {
+    option idempotency_level = IDEMPOTENT;
+    option (command) = {
+      name: "ci log"
+      read_only: true
+      format: "{{.text}}"
+    };
+  }
+
+  // Read hydrated job outputs for a CI job (transparently fetching large outputs
+  // offloaded to R2 object storage).
+  rpc GetCIOutput(GetCIOutputRequest) returns (GetCIOutputResponse) {
+    option idempotency_level = IDEMPOTENT;
+    option (command) = {
+      name: "ci output"
+      read_only: true
+    };
+  }
+
+  // Sweep expired CI logs, large outputs, and artifacts from R2 object storage.
+  rpc SweepCIObjects(SweepCIObjectsRequest) returns (SweepCIObjectsResponse) {
+    option (command) = {
+      name: "ci gc"
+      format: "{{if .dryRun}}dry-run: {{end}}scanned {{.scannedObjects}} objects ({{bytes .scannedBytes}}) under {{.bucket}}/{{.prefix}} (ttl > {{.maxAgeDays}}d): {{if .dryRun}}would delete{{else}}deleted{{end}} {{.deletedObjects}} objects ({{bytes .deletedBytes}}){{if .truncated}} [truncated; run again to continue]{{end}}\n"
+    };
+  }
+
+  // Internal worker/job RPC: report structured step results, annotations, and job outputs
+  // from `hotbed __ci-exec` back to the controller.
+  rpc ReportCIJobResult(ReportCIJobResultRequest) returns (ReportCIJobResultResponse);
+
+  // Internal worker/job RPC: store an artifact or large output blob in R2 with TTL.
+  rpc PutCIBlob(PutCIBlobRequest) returns (PutCIBlobResponse);
+
+  // Internal worker/job RPC: fetch an artifact or offloaded output blob from R2.
+  rpc GetCIBlob(GetCIBlobRequest) returns (GetCIBlobResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+}
+
+enum CIRerunMode {
+  CI_RERUN_MODE_UNSPECIFIED = 0;
+  CI_RERUN_MODE_SINGLE = 1;
+  CI_RERUN_MODE_DOWNSTREAM = 2;
+  CI_RERUN_MODE_FAILED = 3;
+}
+
+message CIRun {
+  string id = 1;
+  string project = 2;
+  string repo = 3;
+  string workflow_name = 4;
+  string workflow_file = 5;
+  string ref = 6;
+  string sha = 7;
+  string event = 8;
+  string actor = 9;
+  string status = 10;
+  string conclusion = 11;
+  string session_id = 12;
+  bool keep_on_fail = 13;
+  int64 started_at = 14;
+  int64 ended_at = 15;
+  int64 duration_ms = 16;
+  int64 created_at = 17;
+}
+
+message CIStep {
+  int32 index = 1;
+  string step_id = 2;
+  string name = 3;
+  string uses = 4;
+  string status = 5;
+  string conclusion = 6;
+  int32 exit_code = 7;
+  int64 started_at = 8;
+  int64 ended_at = 9;
+  int64 duration_ms = 10;
+}
+
+message CIAnnotation {
+  string job_id = 1;
+  string level = 2;
+  string title = 3;
+  string message = 4;
+  string file = 5;
+  int32 line = 6;
+  int32 col = 7;
+}
+
+message CIJob {
+  string id = 1;
+  string run_id = 2;
+  string job_key = 3;
+  string name = 4;
+  int32 attempt = 5;
+  int32 layer = 6;
+  string status = 7;
+  string conclusion = 8;
+  string runs_on = 9;
+  repeated string needs = 10;
+  map<string, string> matrix = 11;
+  string workspace_id = 12;
+  string command_id = 13;
+  string node_id = 14;
+  map<string, string> outputs = 15;
+  repeated CIStep steps = 16;
+  string summary = 17;
+  string log_object_key = 18;
+  int64 log_bytes_raw = 19;
+  int64 log_expires_at = 20;
+  bool keep_workspace = 21;
+  int64 started_at = 22;
+  int64 ended_at = 23;
+  int64 duration_ms = 24;
+  string error_msg = 25;
+}
+
+message CIBlob {
+  string kind = 1;
+  string run_id = 2;
+  string job_id = 3;
+  string name = 4;
+  string bucket = 5;
+  string object_key = 6;
+  int64 bytes_raw = 7;
+  int64 bytes_stored = 8;
+  string content_type = 9;
+  int64 created_at = 10;
+  int64 expires_at = 11;
+}
+
+message CIPerfSummary {
+  int64 wall_clock_ms = 1;
+  int64 total_job_work_ms = 2;
+  double parallelism_ratio = 3;
+  repeated string critical_path = 4;
+  int64 critical_path_ms = 5;
+}
+
+message CIRunDetail {
+  CIRun run = 1;
+  repeated CIJob jobs = 2;
+  repeated CIAnnotation annotations = 3;
+  repeated CIBlob blobs = 4;
+  CIPerfSummary perf = 5;
+}
+
+message StartCIRunRequest {
+  // Project owning the CI run (defaults to HOTBED_PROJECT or the current checkout's project).
+  string project = 1 [(param) = {
+    short: "p"
+    default: "env:HOTBED_PROJECT"
+  }];
+  // Repo ID to check out in workspaces (defaults to project's repo or checkout remote).
+  string repo = 2 [(param) = {
+    short: "r"
+    default: "env:HOTBED_REPO"
+  }];
+  // Inline GitHub Actions workflow YAML (CLI: pass --workflow PATH to read from disk).
+  string workflow_yaml = 3 [(param) = {
+    name: "workflow-yaml"
+    file_flag: "workflow"
+  }];
+  // Workflow file path label (e.g. .github/workflows/ci.yml).
+  string workflow_file = 4 [(param) = {name: "workflow-file"}];
+  // Git ref to test (default: refs/heads/main).
+  string ref = 5 [(param) = {default: "'refs/heads/main'"}];
+  // Specific git commit SHA to check out (optional).
+  string sha = 6;
+  // GitHub event name (default: workflow_dispatch).
+  string event = 7 [(param) = {default: "'workflow_dispatch'"}];
+  // Optional single job key to execute (plus its upstream needs: dependencies).
+  string job_filter = 8 [(param) = {name: "job"}];
+  // Extra KEY=VALUE environment variables injected into every job.
+  repeated string env = 9;
+  // Preserve failed workspaces for live debugging via `hotbed shell` (default: true).
+  bool keep_on_fail = 10 [(param) = {
+    name: "keep-on-fail"
+    default: "true"
+  }];
+  // Keep job workspaces alive even after passing.
+  bool keep_workspace = 11 [(param) = {name: "keep-workspace"}];
+  string session_id = 12 [(param) = {
+    default: "session"
+    hidden: true
+  }];
+  string checkout_remote = 13 [(param) = {
+    default: "checkout_remote"
+    hidden: true
+  }];
+}
+
+message ListCIRunsRequest {
+  // Project to scope runs to (omit with --all for every project).
+  string project = 1 [(param) = {
+    short: "p"
+    default: "env:HOTBED_PROJECT"
+  }];
+  // List runs across all projects.
+  bool all = 2 [(param) = {short: "a"}];
+  // Maximum runs to return (default: 50).
+  int32 limit = 3 [(param) = {default: "50"}];
+  string session_id = 4 [(param) = {
+    default: "session"
+    hidden: true
+  }];
+  string checkout_remote = 5 [(param) = {
+    default: "checkout_remote"
+    hidden: true
+  }];
+}
+
+message ListCIRunsResponse {
+  repeated CIRun runs = 1;
+}
+
+message GetCIRunRequest {
+  // Workflow run ID.
+  string run_id = 1 [(param) = {
+    positional: true
+    required: true
+  }];
+}
+
+message RerunCINodesRequest {
+  // Existing workflow run ID.
+  string run_id = 1 [(param) = {
+    positional: true
+    required: true
+  }];
+  // Rerun scope: single (default), downstream, or failed.
+  CIRerunMode mode = 2;
+  // Target job key in the DAG (e.g. "test").
+  string job_key = 3 [(param) = {name: "job"}];
+  // Optional exact matrix cell job ID (e.g. "ci-abc123/test-1") to rerun only one cell.
+  string job_id = 4 [(param) = {name: "job-id"}];
+  // Extra KEY=VALUE environment variable overrides for this rerun.
+  repeated string env = 5;
+  // Override step commands as "<0-based-index>=<shell script>".
+  repeated string step_overrides = 6 [(param) = {name: "step-override"}];
+  // Override VM vCPU count for the rerun node(s) (0 = default).
+  int32 vm_cpus = 7 [(param) = {name: "vm-cpus"}];
+  // Override VM RAM (e.g. 32G; 0 = default).
+  int64 vm_memory_bytes = 8 [(param) = {
+    name: "vm-mem"
+    parse: "Size"
+  }];
+  // Override target architecture (e.g. amd64, arm64).
+  string arch = 9;
+  // Keep workspace alive if this rerun fails (default: true).
+  bool keep_on_fail = 10 [(param) = {
+    name: "keep-on-fail"
+    default: "true"
+  }];
+  // Keep workspace alive even if this rerun succeeds.
+  bool keep_workspace = 11 [(param) = {name: "keep-workspace"}];
+}
+
+message CancelCIRunRequest {
+  // Workflow run ID to cancel.
+  string run_id = 1 [(param) = {
+    positional: true
+    required: true
+  }];
+}
+
+message GetCILogRequest {
+  // Workflow run ID.
+  string run_id = 1 [(param) = {
+    positional: true
+    required: true
+  }];
+  // Specific job ID within the run (defaults to the first job).
+  string job_id = 2 [(param) = {name: "job-id"}];
+  // Byte offset to start reading from.
+  int64 after_offset = 3 [(param) = {name: "after-offset"}];
+  // Maximum uncompressed bytes to return (default: 262144).
+  int32 max_bytes = 4 [(param) = {
+    name: "max-bytes"
+    default: "262144"
+  }];
+}
+
+message GetCILogResponse {
+  string run_id = 1;
+  string job_id = 2;
+  string source = 3; // "live" or "r2"
+  string text = 4;
+  int64 next_offset = 5;
+  bool eof = 6;
+  int64 total_bytes = 7;
+  int64 expires_at = 8;
+}
+
+message GetCIOutputRequest {
+  // Workflow run ID.
+  string run_id = 1 [(param) = {
+    positional: true
+    required: true
+  }];
+  // Job ID whose outputs to hydrate.
+  string job_id = 2 [(param) = {
+    name: "job-id"
+    required: true
+  }];
+  // Specific output key (omit to hydrate all outputs of the job).
+  string name = 3 [(param) = {name: "name"}];
+}
+
+message GetCIOutputResponse {
+  string run_id = 1;
+  string job_id = 2;
+  map<string, string> outputs = 3;
+}
+
+message SweepCIObjectsRequest {
+  // Report what would be deleted without modifying R2.
+  bool dry_run = 1 [(param) = {name: "dry-run"}];
+  // Delete CI objects older than this many days (0 = default 14d).
+  int32 max_age_days = 2 [(param) = {name: "max-age-days"}];
+  // Maximum objects to scan in this pass (0 = default 5000).
+  int32 max_objects = 3 [(param) = {name: "max-objects"}];
+}
+
+message SweepCIObjectsResponse {
+  bool dry_run = 1;
+  string bucket = 2;
+  string prefix = 3;
+  int32 max_age_days = 4;
+  uint64 scanned_objects = 5;
+  uint64 scanned_bytes = 6;
+  uint64 deleted_objects = 7;
+  uint64 deleted_bytes = 8;
+  bool truncated = 9;
+}
+
+message ReportCIJobResultRequest {
+  string run_id = 1;
+  string job_id = 2;
+  int32 attempt = 3;
+  string conclusion = 4;
+  map<string, string> outputs = 5;
+  repeated CIStep steps = 6;
+  repeated CIAnnotation annotations = 7;
+  string summary = 8;
+  string error_msg = 9;
+}
+
+message ReportCIJobResultResponse {}
+
+message PutCIBlobRequest {
+  string kind = 1; // "artifact" or "output" or "cache"
+  string run_id = 2;
+  string job_id = 3;
+  string name = 4;
+  string content_type = 5;
+  bytes data = 6;
+  int32 ttl_days = 7;
+}
+
+message PutCIBlobResponse {
+  CIBlob blob = 1;
+}
+
+message GetCIBlobRequest {
+  string kind = 1;
+  string run_id = 2;
+  string name = 3;
+  string object_key = 4;
+}
+
+message GetCIBlobResponse {
+  CIBlob blob = 1;
+  bytes data = 2;
+}
+
 // ---- commands and tools -----------------------------------------------------
 //
 // An RPC that names a command is a command of the CLI (hotbed question ls)

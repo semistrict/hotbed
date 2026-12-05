@@ -23,6 +23,7 @@ import {
   SlidersHorizontal,
   Sun,
   Terminal,
+  Workflow,
   type LucideIcon,
 } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
@@ -80,6 +81,7 @@ interface NavItem {
     | "/commands"
     | "/sandboxes"
     | "/schedules"
+    | "/ci"
     | "/cluster"
     | "/admin-explorer"
     | "/nodes"
@@ -105,6 +107,7 @@ const WORKSPACE_NAV: readonly NavItem[] = [
   { to: "/commands", label: "Commands", icon: Cpu },
   { to: "/sandboxes", label: "Sandboxes", icon: Box },
   { to: "/schedules", label: "Schedules", icon: CalendarClock },
+  { to: "/ci", label: "CI", icon: Workflow },
 ];
 
 const INFRA_NAV: readonly NavItem[] = [

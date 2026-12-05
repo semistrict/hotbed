@@ -1,0 +1,492 @@
+// Zero-dependency YAML parser and GitHub Actions workflow DAG / matrix planner
+// for the Cloudflare Worker controller.
+
+export interface ParsedWorkflowJob {
+	key: string;
+	name: string;
+	needs: string[];
+	runsOn: string[];
+	layer: number;
+	matrixCombos: Array<Record<string, string>>;
+}
+
+export interface ParsedWorkflow {
+	name: string;
+	jobOrder: string[];
+	jobs: Map<string, ParsedWorkflowJob>;
+}
+
+/**
+ * Parses a GitHub Actions workflow YAML document into its job DAG and expanded matrix cells.
+ */
+export function parseWorkflowPlan(rawYaml: string, fallbackName = "workflow"): ParsedWorkflow {
+	const root = parseSimpleYaml(rawYaml);
+	if (!root || typeof root !== "object" || Array.isArray(root)) {
+		throw new Error("workflow YAML must be a top-level mapping");
+	}
+	const rootMap = root as Record<string, unknown>;
+	const name =
+		typeof rootMap.name === "string" && rootMap.name.trim() ? rootMap.name.trim() : fallbackName;
+	const rawJobs = rootMap.jobs;
+	if (!rawJobs || typeof rawJobs !== "object" || Array.isArray(rawJobs)) {
+		throw new Error("workflow YAML has no jobs mapping");
+	}
+	const jobsObj = rawJobs as Record<string, unknown>;
+	const jobOrder = Object.keys(jobsObj);
+	if (jobOrder.length === 0) {
+		throw new Error("workflow YAML has no jobs");
+	}
+
+	const jobs = new Map<string, ParsedWorkflowJob>();
+	for (const key of jobOrder) {
+		const jRaw = jobsObj[key];
+		const jMap = (jRaw && typeof jRaw === "object" && !Array.isArray(jRaw) ? jRaw : {}) as Record<
+			string,
+			unknown
+		>;
+		const jobName = typeof jMap.name === "string" && jMap.name.trim() ? jMap.name.trim() : key;
+		const needs = toStringList(jMap.needs);
+		const runsOn = toStringList(jMap["runs-on"]);
+		const strategy =
+			jMap.strategy && typeof jMap.strategy === "object" && !Array.isArray(jMap.strategy)
+				? (jMap.strategy as Record<string, unknown>)
+				: undefined;
+		const matrixCombos = expandMatrix(strategy);
+		jobs.set(key, {
+			key,
+			name: jobName,
+			needs,
+			runsOn,
+			layer: 0,
+			matrixCombos,
+		});
+	}
+
+	// Validate needs references and detect cycles.
+	for (const [key, job] of jobs) {
+		for (const dep of job.needs) {
+			if (!jobs.has(dep)) {
+				throw new Error(`job "${key}" needs unknown job "${dep}"`);
+			}
+		}
+	}
+	const color = new Map<string, number>();
+	const dfs = (k: string): number => {
+		const c = color.get(k) ?? 0;
+		if (c === 1) throw new Error(`cyclic job dependency involving "${k}"`);
+		if (c === 2) return jobs.get(k)!.layer;
+		color.set(k, 1);
+		let maxDep = -1;
+		for (const dep of jobs.get(k)!.needs) {
+			const dl = dfs(dep);
+			if (dl > maxDep) maxDep = dl;
+		}
+		const layer = maxDep + 1;
+		jobs.get(k)!.layer = layer;
+		color.set(k, 2);
+		return layer;
+	};
+	for (const k of jobOrder) dfs(k);
+
+	return { name, jobOrder, jobs };
+}
+
+/**
+ * Returns every job key reachable downstream from `roots` via `needs:` edges (inclusive).
+ */
+export function computeDownstreamSet(plan: ParsedWorkflow, roots: string[]): Set<string> {
+	const children = new Map<string, string[]>();
+	for (const [key, job] of plan.jobs) {
+		for (const dep of job.needs) {
+			const arr = children.get(dep) ?? [];
+			arr.push(key);
+			children.set(dep, arr);
+		}
+	}
+	const out = new Set<string>();
+	const queue = [...roots];
+	while (queue.length > 0) {
+		const cur = queue.shift()!;
+		if (out.has(cur)) continue;
+		out.add(cur);
+		for (const ch of children.get(cur) ?? []) {
+			if (!out.has(ch)) queue.push(ch);
+		}
+	}
+	return out;
+}
+
+/**
+ * Returns all upstream dependencies of `target` (inclusive) for single-job `--job` filtering.
+ */
+export function computeUpstreamSet(plan: ParsedWorkflow, target: string): Set<string> {
+	const out = new Set<string>();
+	const add = (k: string) => {
+		if (out.has(k)) return;
+		const j = plan.jobs.get(k);
+		if (!j) return;
+		out.add(k);
+		for (const dep of j.needs) add(dep);
+	};
+	add(target);
+	return out;
+}
+
+/**
+ * Computes the critical path (longest dependency chain by wall duration) across jobs.
+ */
+export function computeCriticalPath(
+	jobs: Array<{ jobKey: string; needs: string[]; durationMs: number }>,
+): { path: string[]; ms: number } {
+	const durByKey = new Map<string, number>();
+	const needsByKey = new Map<string, string[]>();
+	const order: string[] = [];
+	for (const j of jobs) {
+		if (!durByKey.has(j.jobKey)) {
+			order.push(j.jobKey);
+			needsByKey.set(j.jobKey, j.needs);
+		}
+		durByKey.set(j.jobKey, Math.max(durByKey.get(j.jobKey) ?? 0, j.durationMs));
+	}
+	const memo = new Map<string, { path: string[]; ms: number }>();
+	const longest = (k: string, seen = new Set<string>()): { path: string[]; ms: number } => {
+		const cached = memo.get(k);
+		if (cached) return cached;
+		if (seen.has(k)) return { path: [k], ms: durByKey.get(k) ?? 0 };
+		seen.add(k);
+		let best: { path: string[]; ms: number } = { path: [], ms: 0 };
+		for (const dep of needsByKey.get(k) ?? []) {
+			const cand = longest(dep, seen);
+			if (cand.ms > best.ms) best = cand;
+		}
+		const res = { path: [...best.path, k], ms: best.ms + (durByKey.get(k) ?? 0) };
+		memo.set(k, res);
+		return res;
+	};
+	let best: { path: string[]; ms: number } = { path: [], ms: 0 };
+	for (const k of order) {
+		const cand = longest(k);
+		if (cand.ms > best.ms) best = cand;
+	}
+	return best;
+}
+
+export function formatMatrixLabel(matrix: Record<string, string>): string {
+	return Object.keys(matrix)
+		.sort()
+		.map((k) => `${k}=${matrix[k]}`)
+		.join(", ");
+}
+
+function expandMatrix(strategy?: Record<string, unknown>): Array<Record<string, string>> {
+	if (
+		!strategy ||
+		!strategy.matrix ||
+		typeof strategy.matrix !== "object" ||
+		Array.isArray(strategy.matrix)
+	) {
+		return [{}];
+	}
+	const mat = strategy.matrix as Record<string, unknown>;
+	const keys = Object.keys(mat)
+		.filter((k) => k !== "include" && k !== "exclude")
+		.sort();
+
+	let combos: Array<Record<string, string>> = keys.length > 0 ? [{}] : [];
+	for (const k of keys) {
+		const vals = Array.isArray(mat[k]) ? mat[k] : [];
+		if (vals.length === 0) continue;
+		const next: Array<Record<string, string>> = [];
+		for (const base of combos) {
+			for (const v of vals) {
+				next.push({ ...base, [k]: scalarString(v) });
+			}
+		}
+		combos = next;
+	}
+
+	if (Array.isArray(mat.exclude)) {
+		combos = combos.filter((c) => {
+			for (const ex of mat.exclude as unknown[]) {
+				if (!ex || typeof ex !== "object" || Array.isArray(ex)) continue;
+				const exMap = ex as Record<string, unknown>;
+				const matches = Object.entries(exMap).every(([k, v]) => c[k] === scalarString(v));
+				if (matches) return false;
+			}
+			return true;
+		});
+	}
+
+	if (Array.isArray(mat.include)) {
+		for (const inc of mat.include as unknown[]) {
+			if (!inc || typeof inc !== "object" || Array.isArray(inc)) continue;
+			const incMap = inc as Record<string, unknown>;
+			let matchedAny = false;
+			for (const c of combos) {
+				let shared = 0;
+				let matches = true;
+				for (const k of keys) {
+					if (Object.prototype.hasOwnProperty.call(incMap, k)) {
+						shared++;
+						if (c[k] !== scalarString(incMap[k])) {
+							matches = false;
+							break;
+						}
+					}
+				}
+				if (shared > 0 && matches) {
+					matchedAny = true;
+					for (const [ik, iv] of Object.entries(incMap)) {
+						c[ik] = scalarString(iv);
+					}
+				}
+			}
+			if (!matchedAny) {
+				const added: Record<string, string> = {};
+				for (const [ik, iv] of Object.entries(incMap)) {
+					added[ik] = scalarString(iv);
+				}
+				combos.push(added);
+			}
+		}
+	}
+
+	return combos.length > 0 ? combos : [{}];
+}
+
+function toStringList(v: unknown): string[] {
+	if (typeof v === "string" && v.trim()) return [v.trim()];
+	if (Array.isArray(v)) {
+		return v.map((x) => scalarString(x).trim()).filter(Boolean);
+	}
+	return [];
+}
+
+function scalarString(v: unknown): string {
+	if (v === null || v === undefined) return "";
+	if (typeof v === "string") return v;
+	if (typeof v === "number" || typeof v === "boolean") return String(v);
+	return JSON.stringify(v);
+}
+
+// ---- Minimal, standards-friendly YAML parser for GitHub workflow files ------
+
+interface YamlLine {
+	indent: number;
+	text: string;
+	raw: string;
+}
+
+export function parseSimpleYaml(src: string): unknown {
+	const rawLines = src.replace(/\r\n/g, "\n").split("\n");
+	const lines: YamlLine[] = [];
+	for (const raw of rawLines) {
+		const stripped = stripYamlComment(raw);
+		if (stripped.trim() === "" || stripped.trim() === "---") continue;
+		const indent = raw.search(/\S/);
+		lines.push({ indent: indent < 0 ? 0 : indent, text: stripped.trim(), raw });
+	}
+	if (lines.length === 0) return {};
+	let idx = 0;
+
+	const parseBlock = (minIndent: number): unknown => {
+		if (idx >= lines.length || lines[idx].indent < minIndent) return null;
+		if (lines[idx].text.startsWith("- ") || lines[idx].text === "-") {
+			return parseSequence(lines[idx].indent);
+		}
+		return parseMapping(lines[idx].indent);
+	};
+
+	const parseSequence = (seqIndent: number): unknown[] => {
+		const arr: unknown[] = [];
+		while (idx < lines.length && lines[idx].indent === seqIndent) {
+			const line = lines[idx];
+			if (!line.text.startsWith("- ") && line.text !== "-") break;
+			const rest = line.text === "-" ? "" : line.text.slice(2).trim();
+			idx++;
+			if (rest === "") {
+				arr.push(parseBlock(seqIndent + 1));
+				continue;
+			}
+			// Check for inline mapping item (`- key: val` followed by indented keys).
+			const colon = findKeyColon(rest);
+			if (colon > 0) {
+				const k = unquote(rest.slice(0, colon).trim());
+				const vStr = rest.slice(colon + 1).trim();
+				const obj: Record<string, unknown> = {};
+				if (isBlockScalarIndicator(vStr)) {
+					obj[k] = consumeBlockScalar(seqIndent + 1);
+				} else if (vStr === "") {
+					obj[k] = parseBlock(seqIndent + 2);
+				} else {
+					obj[k] = parseScalarOrFlow(vStr);
+				}
+				while (idx < lines.length && lines[idx].indent > seqIndent) {
+					const subIndent = lines[idx].indent;
+					const subLine = lines[idx];
+					const sc = findKeyColon(subLine.text);
+					if (sc <= 0) break;
+					const sk = unquote(subLine.text.slice(0, sc).trim());
+					const sv = subLine.text.slice(sc + 1).trim();
+					idx++;
+					if (isBlockScalarIndicator(sv)) {
+						obj[sk] = consumeBlockScalar(subIndent + 1);
+					} else if (sv === "") {
+						obj[sk] = parseBlock(subIndent + 1);
+					} else {
+						obj[sk] = parseScalarOrFlow(sv);
+					}
+				}
+				arr.push(obj);
+			} else {
+				arr.push(parseScalarOrFlow(rest));
+			}
+		}
+		return arr;
+	};
+
+	const parseMapping = (mapIndent: number): Record<string, unknown> => {
+		const obj: Record<string, unknown> = {};
+		while (idx < lines.length && lines[idx].indent === mapIndent) {
+			const line = lines[idx];
+			if (line.text.startsWith("- ")) break;
+			const colon = findKeyColon(line.text);
+			if (colon <= 0) {
+				idx++;
+				continue;
+			}
+			const key = unquote(line.text.slice(0, colon).trim());
+			const valStr = line.text.slice(colon + 1).trim();
+			idx++;
+			if (isBlockScalarIndicator(valStr)) {
+				obj[key] = consumeBlockScalar(mapIndent + 1);
+			} else if (valStr === "") {
+				if (idx < lines.length && lines[idx].indent > mapIndent) {
+					obj[key] = parseBlock(lines[idx].indent);
+				} else if (
+					idx < lines.length &&
+					lines[idx].indent === mapIndent &&
+					lines[idx].text.startsWith("- ")
+				) {
+					// YAML allows sequence items indented at the same level as their mapping key.
+					obj[key] = parseSequence(mapIndent);
+				} else {
+					obj[key] = null;
+				}
+			} else {
+				obj[key] = parseScalarOrFlow(valStr);
+			}
+		}
+		return obj;
+	};
+
+	const consumeBlockScalar = (minIndent: number): string => {
+		const out: string[] = [];
+		let baseIndent = -1;
+		while (idx < lines.length && lines[idx].indent >= minIndent) {
+			if (baseIndent < 0) baseIndent = lines[idx].indent;
+			out.push(lines[idx].raw.slice(Math.min(baseIndent, lines[idx].raw.length)));
+			idx++;
+		}
+		return out.join("\n");
+	};
+
+	return parseBlock(lines[0].indent);
+}
+
+function isBlockScalarIndicator(s: string): boolean {
+	return /^[|>][+-]?\d*$/.test(s);
+}
+
+function stripYamlComment(line: string): string {
+	let inSingle = false;
+	let inDouble = false;
+	for (let i = 0; i < line.length; i++) {
+		const ch = line[i];
+		if (ch === "'" && !inDouble) inSingle = !inSingle;
+		else if (ch === '"' && !inSingle && line[i - 1] !== "\\") inDouble = !inDouble;
+		else if (ch === "#" && !inSingle && !inDouble && (i === 0 || /\s/.test(line[i - 1]))) {
+			return line.slice(0, i);
+		}
+	}
+	return line;
+}
+
+function findKeyColon(text: string): number {
+	let inSingle = false;
+	let inDouble = false;
+	let depth = 0;
+	for (let i = 0; i < text.length; i++) {
+		const ch = text[i];
+		if (ch === "'" && !inDouble) inSingle = !inSingle;
+		else if (ch === '"' && !inSingle && text[i - 1] !== "\\") inDouble = !inDouble;
+		else if (!inSingle && !inDouble) {
+			if (ch === "[" || ch === "{") depth++;
+			else if (ch === "]" || ch === "}") depth = Math.max(0, depth - 1);
+			else if (ch === ":" && depth === 0 && (i + 1 === text.length || /\s/.test(text[i + 1]))) {
+				return i;
+			}
+		}
+	}
+	return -1;
+}
+
+function parseScalarOrFlow(s: string): unknown {
+	const t = s.trim();
+	if (t === "null" || t === "~") return null;
+	if (t === "true") return true;
+	if (t === "false") return false;
+	if (/^-?\d+(\.\d+)?$/.test(t)) return Number(t);
+	if (t.startsWith("[") && t.endsWith("]")) {
+		const inner = t.slice(1, -1).trim();
+		if (!inner) return [];
+		return splitFlow(inner).map((item) => parseScalarOrFlow(item));
+	}
+	if (t.startsWith("{") && t.endsWith("}")) {
+		const inner = t.slice(1, -1).trim();
+		const obj: Record<string, unknown> = {};
+		if (!inner) return obj;
+		for (const part of splitFlow(inner)) {
+			const c = findKeyColon(part);
+			if (c > 0) {
+				obj[unquote(part.slice(0, c).trim())] = parseScalarOrFlow(part.slice(c + 1));
+			}
+		}
+		return obj;
+	}
+	return unquote(t);
+}
+
+function splitFlow(s: string): string[] {
+	const parts: string[] = [];
+	let start = 0;
+	let depth = 0;
+	let inSingle = false;
+	let inDouble = false;
+	for (let i = 0; i < s.length; i++) {
+		const ch = s[i];
+		if (ch === "'" && !inDouble) inSingle = !inSingle;
+		else if (ch === '"' && !inSingle && s[i - 1] !== "\\") inDouble = !inDouble;
+		else if (!inSingle && !inDouble) {
+			if (ch === "[" || ch === "{") depth++;
+			else if (ch === "]" || ch === "}") depth--;
+			else if (ch === "," && depth === 0) {
+				parts.push(s.slice(start, i).trim());
+				start = i + 1;
+			}
+		}
+	}
+	const tail = s.slice(start).trim();
+	if (tail) parts.push(tail);
+	return parts;
+}
+
+function unquote(s: string): string {
+	if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
+		return s.slice(1, -1).replace(/\\"/g, '"').replace(/\\n/g, "\n");
+	}
+	if (s.length >= 2 && s.startsWith("'") && s.endsWith("'")) {
+		return s.slice(1, -1).replace(/''/g, "'");
+	}
+	return s;
+}

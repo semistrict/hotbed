@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/semistrict/hotbed/internal/gitauth"
+	"github.com/semistrict/hotbed/internal/ci"
 	"github.com/semistrict/hotbed/internal/gitops"
 	"github.com/semistrict/hotbed/internal/reapi"
 	"github.com/semistrict/hotbed/internal/unit"
@@ -51,6 +52,9 @@ func Main(args []string) {
 			os.Exit(126)
 		}
 		os.Exit(0)
+	}
+	if args[0] == ci.ExecSubcommand {
+		os.Exit(ci.RunExecMain(args[1:]))
 	}
 	if args[0] != syncApplyArg {
 		return

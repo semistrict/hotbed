@@ -52,6 +52,10 @@ var nodeProtocol = []string{
 	// Distributed build (REAPI v2) worker<->controller dispatch protocol.
 	"/hotbed.v1.REAPIService/DispatchREAPIAction",
 	"/hotbed.v1.WorkspaceService/RunREAPIAction",
+	// Internal worker/job CI result and R2 blob transfer RPCs.
+	"/hotbed.v1.CIService/ReportCIJobResult",
+	"/hotbed.v1.CIService/PutCIBlob",
+	"/hotbed.v1.CIService/GetCIBlob",
 }
 
 var cliCalls sync.Map // procedure -> struct{}

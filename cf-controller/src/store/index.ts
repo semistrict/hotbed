@@ -6,6 +6,7 @@
 import type { DrizzleSqliteDODatabase } from "drizzle-orm/durable-sqlite";
 import type * as dbSchema from "../db/schema.ts";
 import { CaptureStore } from "./captures.ts";
+import { CIStore } from "./ci.ts";
 import { CladefsStore } from "./cladefs.ts";
 import { CloudStore } from "./cloud.ts";
 import { CloudflareCredentialStore } from "./cloudflare-credentials.ts";
@@ -65,6 +66,7 @@ export class ControllerStore {
 	readonly skills: SkillStore;
 	readonly snapshots: SnapshotStore;
 	readonly captures: CaptureStore;
+	readonly ci: CIStore;
 
 	constructor(storage: DurableObjectStorage, db: DrizzleSqliteDODatabase<typeof dbSchema>) {
 		const sql = new SqlKernel(storage, db);
@@ -98,6 +100,7 @@ export class ControllerStore {
 		this.memories = new MemoryStore(sql, this.projects);
 		this.skills = new SkillStore(sql, this.projects);
 		this.snapshots = new SnapshotStore(sql);
+		this.ci = new CIStore(sql);
 	}
 
 	/**

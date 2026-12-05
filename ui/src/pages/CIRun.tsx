@@ -1,0 +1,600 @@
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
+import { Cpu, FastForward, RotateCcw, SlidersHorizontal, Square, Terminal } from "lucide-react";
+import { useState } from "react";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Textarea } from "@/components/ui/textarea";
+import { CIRerunMode, clients, type CIJob } from "../api";
+import { PageTitle } from "../components/PageTitle";
+import { Card, Empty, StatTile } from "../components/Panel";
+import { SessionLink } from "../components/SessionLink";
+import { bytes, duration } from "../lib/format";
+import { ciStatusVariant } from "./CI";
+
+export type CIRunTab = "dag" | "logs" | "blobs" | "annotations";
+
+export interface CIRunSearch {
+  tab?: CIRunTab;
+  job?: string;
+}
+
+export function CIRunPage() {
+  const { id } = useParams({ from: "/ci/$id" });
+  const search = useSearch({ from: "/ci/$id" });
+  const navigate = useNavigate({ from: "/ci/$id" });
+  const qc = useQueryClient();
+
+  const tab: CIRunTab = search.tab ?? "dag";
+  const [overrideTarget, setOverrideTarget] = useState<{ jobKey: string; jobId: string; label: string } | null>(null);
+  const [overrideMode, setOverrideMode] = useState<CIRerunMode>(CIRerunMode.CI_RERUN_MODE_SINGLE);
+  const [overrideCpus, setOverrideCpus] = useState("0");
+  const [overrideMemGb, setOverrideMemGb] = useState("0");
+  const [overrideArch, setOverrideArch] = useState("");
+  const [overrideEnv, setOverrideEnv] = useState("");
+  const [overrideStep, setOverrideStep] = useState("");
+  const [overrideKeepWs, setOverrideKeepWs] = useState(true);
+
+  const { data } = useQuery({
+    queryKey: ["ci-run", id],
+    queryFn: () => clients.ci.getCIRun({ runId: id }),
+    refetchInterval: (q) => (q.state.data?.run?.status === "running" ? 1500 : 5000),
+    placeholderData: keepPreviousData,
+  });
+
+  const jobs = data?.jobs ?? [];
+  const selectedJobId = search.job && jobs.some((j) => j.id === search.job) ? search.job : (jobs[0]?.id ?? "");
+  const selectedJob = jobs.find((j) => j.id === selectedJobId);
+
+  const { data: logData } = useQuery({
+    queryKey: ["ci-log", id, selectedJobId, selectedJob?.attempt ?? 1],
+    queryFn: () => clients.ci.getCILog({ runId: id, jobId: selectedJobId, afterOffset: 0n, maxBytes: 512 * 1024 }),
+    enabled: tab === "logs" && Boolean(selectedJobId),
+    refetchInterval: selectedJob?.status === "running" ? 1000 : false,
+    placeholderData: keepPreviousData,
+  });
+
+  const { data: hydratedOutputs } = useQuery({
+    queryKey: ["ci-output", id, selectedJobId, selectedJob?.attempt ?? 1],
+    queryFn: () => clients.ci.getCIOutput({ runId: id, jobId: selectedJobId }),
+    enabled: Boolean(selectedJobId && selectedJob && Object.keys(selectedJob.outputs).length > 0),
+    placeholderData: keepPreviousData,
+  });
+
+  const rerunMut = useMutation({
+    mutationFn: (opts: {
+      mode: CIRerunMode;
+      jobKey?: string;
+      jobId?: string;
+      env?: string[];
+      stepOverrides?: string[];
+      vmCpus?: number;
+      vmMemoryBytes?: bigint;
+      arch?: string;
+      keepWorkspace?: boolean;
+    }) =>
+      clients.ci.rerunCINodes({
+        runId: id,
+        mode: opts.mode,
+        jobKey: opts.jobKey ?? "",
+        jobId: opts.jobId ?? "",
+        env: opts.env ?? [],
+        stepOverrides: opts.stepOverrides ?? [],
+        vmCpus: opts.vmCpus ?? 0,
+        vmMemoryBytes: opts.vmMemoryBytes ?? 0n,
+        arch: opts.arch ?? "",
+        keepOnFail: true,
+        keepWorkspace: opts.keepWorkspace ?? false,
+      }),
+    onSuccess: async () => {
+      setOverrideTarget(null);
+      await qc.invalidateQueries({ queryKey: ["ci-run", id] });
+    },
+  });
+
+  const cancelMut = useMutation({
+    mutationFn: () => clients.ci.cancelCIRun({ runId: id }),
+    onSuccess: async () => {
+      await qc.invalidateQueries({ queryKey: ["ci-run", id] });
+    },
+  });
+
+  if (!data?.run) {
+    return (
+      <Card>
+        <Empty>Loading CI run {id}…</Empty>
+      </Card>
+    );
+  }
+
+  const run = data.run;
+  const perf = data.perf;
+  const blobs = data.blobs ?? [];
+  const annotations = data.annotations ?? [];
+  const critSet = new Set(perf?.criticalPath ?? []);
+
+  // Group jobs by topological layer -> jobKey for the interactive DAG graph.
+  const maxLayer = jobs.reduce((m, j) => Math.max(m, j.layer), 0);
+  const byLayer = new Map<number, Map<string, CIJob[]>>();
+  for (const j of jobs) {
+    let keyMap = byLayer.get(j.layer);
+    if (!keyMap) {
+      keyMap = new Map();
+      byLayer.set(j.layer, keyMap);
+    }
+    const list = keyMap.get(j.jobKey) ?? [];
+    list.push(j);
+    keyMap.set(j.jobKey, list);
+  }
+
+  const setView = (next: Partial<CIRunSearch>) => {
+    void navigate({ search: (prev) => ({ ...prev, ...next }), replace: true });
+  };
+
+  const submitOverrides = () => {
+    if (!overrideTarget) return;
+    const envLines = overrideEnv
+      .split("\n")
+      .map((l) => l.trim())
+      .filter((l) => l.includes("="));
+    const stepLines = overrideStep
+      .split("\n")
+      .map((l) => l.trim())
+      .filter((l) => l.includes("="));
+    const memGb = Number(overrideMemGb) || 0;
+    rerunMut.mutate({
+      mode: overrideMode,
+      jobKey: overrideTarget.jobKey,
+      jobId: overrideTarget.jobId,
+      env: envLines,
+      stepOverrides: stepLines,
+      vmCpus: Number(overrideCpus) || 0,
+      vmMemoryBytes: memGb > 0 ? BigInt(Math.round(memGb * 1024 * 1024 * 1024)) : 0n,
+      arch: overrideArch.trim(),
+      keepWorkspace: overrideKeepWs,
+    });
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="space-y-1.5">
+          <PageTitle
+            title={run.workflowName}
+            sub={`${run.id} · ${run.project}/${run.repo || "—"} · ${run.ref}${run.sha ? ` @${run.sha.slice(0, 8)}` : ""}`}
+          />
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <Badge variant={ciStatusVariant(run.status, run.conclusion)}>{run.conclusion || run.status}</Badge>
+            {run.sessionId && <SessionLink id={run.sessionId} />}
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => rerunMut.mutate({ mode: CIRerunMode.CI_RERUN_MODE_FAILED })}
+            disabled={rerunMut.isPending}
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+            Rerun Failed Only
+          </Button>
+          {run.status === "running" && (
+            <Button variant="destructive" size="sm" onClick={() => cancelMut.mutate()} disabled={cancelMut.isPending}>
+              <Square className="h-3.5 w-3.5" />
+              Cancel Run
+            </Button>
+          )}
+        </div>
+      </div>
+
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+        <StatTile label="Wall Clock" value={perf && perf.wallClockMs > 0n ? duration(Number(perf.wallClockMs)) : "—"} foot="end-to-end run time" />
+        <StatTile
+          label="Parallelism"
+          value={perf ? `${perf.parallelismRatio.toFixed(2)}x` : "—"}
+          foot={perf ? `total work ${duration(Number(perf.totalJobWorkMs))}` : ""}
+        />
+        <StatTile
+          label="Critical Path"
+          value={perf && perf.criticalPathMs > 0n ? duration(Number(perf.criticalPathMs)) : "—"}
+          foot={perf?.criticalPath.join(" → ") || "—"}
+        />
+        <StatTile
+          label="R2 Archived Blobs"
+          value={blobs.length}
+          foot={`${bytes(blobs.reduce((acc, b) => acc + Number(b.bytesStored), 0))} stored (14d TTL)`}
+        />
+      </div>
+
+      <Tabs value={tab} onValueChange={(v) => setView({ tab: v as CIRunTab })}>
+        <TabsList>
+          <TabsTrigger value="dag">DAG &amp; Node Reruns ({jobs.length})</TabsTrigger>
+          <TabsTrigger value="logs">Logs &amp; Outputs</TabsTrigger>
+          <TabsTrigger value="blobs">R2 Object Store ({blobs.length})</TabsTrigger>
+          <TabsTrigger value="annotations">Annotations ({annotations.length})</TabsTrigger>
+        </TabsList>
+
+        <TabsContent value="dag" className="space-y-4 pt-3">
+          <Card
+            title="Workflow DAG"
+            sub="Rerun any individual node or matrix cell in place (reusing upstream outputs & artifacts from R2), or jump straight into Hotbed's native Command eBPF profiler and live Workspace shell."
+          >
+            <div className="flex gap-4 overflow-x-auto pb-2">
+              {Array.from({ length: maxLayer + 1 }, (_, layer) => {
+                const keyMap = byLayer.get(layer);
+                if (!keyMap) return null;
+                return (
+                  <div key={layer} className="min-w-[260px] flex-1 space-y-3">
+                    <div className="font-mono text-[11px] uppercase tracking-wider text-muted-foreground">
+                      Stage {layer + 1}
+                    </div>
+                    {[...keyMap.entries()].map(([jobKey, legs]) => {
+                      const primary = legs[0];
+                      if (!primary) return null;
+                      const isCrit = critSet.has(jobKey);
+                      const aggConclusion = legs.some((l) => l.conclusion === "failure")
+                        ? "failure"
+                        : legs.some((l) => l.status === "running")
+                          ? "running"
+                          : primary.conclusion || primary.status;
+                      return (
+                        <div
+                          key={jobKey}
+                          className={`rounded-lg border p-3 ${isCrit ? "border-l-4 border-l-amber-500" : ""} ${
+                            legs.some((l) => l.id === selectedJobId) ? "border-primary bg-muted/30" : "bg-card"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <button
+                              type="button"
+                              className="text-left font-medium hover:underline"
+                              onClick={() => setView({ job: primary.id, tab: "logs" })}
+                            >
+                              {jobKey}
+                              {primary.attempt > 1 && (
+                                <span className="ml-1.5 font-mono text-xs text-muted-foreground">#{primary.attempt}</span>
+                              )}
+                            </button>
+                            <Badge variant={ciStatusVariant(primary.status, aggConclusion)}>{aggConclusion}</Badge>
+                          </div>
+                          <div className="mt-1 font-mono text-[11px] text-muted-foreground">
+                            {primary.needs.length > 0 ? `needs: ${primary.needs.join(", ")}` : "root"}
+                            {primary.durationMs > 0n ? ` · ${duration(Number(primary.durationMs))}` : ""}
+                          </div>
+                          <div className="mt-2.5 flex flex-wrap gap-1.5">
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              className="h-7 px-2 text-xs"
+                              onClick={() => rerunMut.mutate({ mode: CIRerunMode.CI_RERUN_MODE_SINGLE, jobKey })}
+                              disabled={rerunMut.isPending}
+                            >
+                              <RotateCcw className="h-3 w-3" />
+                              Node
+                            </Button>
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              className="h-7 px-2 text-xs"
+                              onClick={() => rerunMut.mutate({ mode: CIRerunMode.CI_RERUN_MODE_DOWNSTREAM, jobKey })}
+                              disabled={rerunMut.isPending}
+                            >
+                              <FastForward className="h-3 w-3" />
+                              +Downstream
+                            </Button>
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              className="h-7 px-2 text-xs"
+                              onClick={() => {
+                                setOverrideMode(CIRerunMode.CI_RERUN_MODE_SINGLE);
+                                setOverrideTarget({ jobKey, jobId: "", label: jobKey });
+                              }}
+                            >
+                              <SlidersHorizontal className="h-3 w-3" />
+                              Override
+                            </Button>
+                          </div>
+
+                          {/* Matrix cells or single-job hotbed links */}
+                          <div className="mt-2.5 space-y-1.5 border-t pt-2">
+                            {legs.map((leg) => (
+                              <div key={leg.id} className="flex flex-wrap items-center justify-between gap-1 text-xs">
+                                <button
+                                  type="button"
+                                  className="truncate font-mono hover:underline"
+                                  onClick={() => setView({ job: leg.id, tab: "logs" })}
+                                >
+                                  {legs.length > 1 ? leg.name : leg.id}
+                                  {leg.attempt > 1 ? ` (#${leg.attempt})` : ""}
+                                </button>
+                                <div className="flex items-center gap-1">
+                                  {leg.commandId && (
+                                    <Link
+                                      to="/commands/$id"
+                                      params={{ id: leg.commandId }}
+                                      className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] hover:bg-muted"
+                                      title="Open Hotbed Command page (live stream + eBPF flamegraph profiler)"
+                                    >
+                                      <Cpu className="h-3 w-3" />
+                                      Perf/Cmd
+                                    </Link>
+                                  )}
+                                  {leg.workspaceId && (
+                                    <Link
+                                      to="/workspaces/$id"
+                                      params={{ id: leg.workspaceId }}
+                                      className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] hover:bg-muted"
+                                      title="Open live CoW Workspace to inspect files or attach shell"
+                                    >
+                                      <Terminal className="h-3 w-3" />
+                                      Debug WS
+                                    </Link>
+                                  )}
+                                  {legs.length > 1 && (
+                                    <Button
+                                      variant="ghost"
+                                      size="sm"
+                                      className="h-6 px-1.5 text-[10px]"
+                                      title="Rerun ONLY this matrix cell"
+                                      onClick={() => rerunMut.mutate({ mode: CIRerunMode.CI_RERUN_MODE_SINGLE, jobKey, jobId: leg.id })}
+                                    >
+                                      <RotateCcw className="h-3 w-3" />
+                                    </Button>
+                                  )}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                );
+              })}
+            </div>
+          </Card>
+
+          {selectedJob && selectedJob.steps.length > 0 && (
+            <Card title={`Steps — ${selectedJob.name}`} sub={`attempt #${selectedJob.attempt}`}>
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>#</TableHead>
+                    <TableHead>Step</TableHead>
+                    <TableHead>Conclusion</TableHead>
+                    <TableHead className="text-right">Exit</TableHead>
+                    <TableHead className="text-right">Duration</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {selectedJob.steps.map((s) => (
+                    <TableRow key={s.index}>
+                      <TableCell className="font-mono text-xs">{s.index}</TableCell>
+                      <TableCell className="font-medium">{s.name}</TableCell>
+                      <TableCell>
+                        <Badge variant={ciStatusVariant(s.status, s.conclusion)}>{s.conclusion || s.status}</Badge>
+                      </TableCell>
+                      <TableCell className="text-right font-mono text-xs">{s.exitCode}</TableCell>
+                      <TableCell className="text-right font-mono text-xs">{duration(Number(s.durationMs))}</TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </Card>
+          )}
+        </TabsContent>
+
+        <TabsContent value="logs" className="space-y-4 pt-3">
+          <Card
+            title="Job Log Stream"
+            sub={
+              logData
+                ? `Source: ${logData.source.toUpperCase()} · ${bytes(Number(logData.totalBytes))}${
+                    logData.expiresAt > 0n ? ` · expires ${new Date(Number(logData.expiresAt)).toISOString().slice(0, 10)}` : ""
+                  }`
+                : "Select a job to stream live output or read archived logs from R2."
+            }
+            right={
+              selectedJob?.commandId ? (
+                <Link
+                  to="/commands/$id"
+                  params={{ id: selectedJob.commandId }}
+                  className="font-mono text-xs text-primary hover:underline"
+                >
+                  Open Live Command + eBPF Flamegraph →
+                </Link>
+              ) : undefined
+            }
+          >
+            <div className="mb-3 flex flex-wrap gap-1.5">
+              {jobs.map((j) => (
+                <Button
+                  key={j.id}
+                  variant={j.id === selectedJobId ? "default" : "outline"}
+                  size="sm"
+                  onClick={() => setView({ job: j.id })}
+                >
+                  {j.name}
+                  {j.attempt > 1 ? ` #${j.attempt}` : ""}
+                </Button>
+              ))}
+            </div>
+            <pre className="max-h-[520px] overflow-auto rounded-md border bg-muted/40 p-3 font-mono text-xs whitespace-pre-wrap break-words">
+              {logData?.text || "(no log output yet)"}
+            </pre>
+
+            {hydratedOutputs && Object.keys(hydratedOutputs.outputs).length > 0 && (
+              <div className="mt-4 space-y-2">
+                <div className="text-xs font-medium uppercase tracking-wider text-muted-foreground">
+                  Job Outputs (hydrated from R2 when offloaded)
+                </div>
+                <Table>
+                  <TableBody>
+                    {Object.entries(hydratedOutputs.outputs).map(([k, v]) => (
+                      <TableRow key={k}>
+                        <TableCell className="w-48 font-mono text-xs font-medium">{k}</TableCell>
+                        <TableCell className="font-mono text-xs break-all">
+                          {v.length > 500 ? `${v.slice(0, 500)}… (${bytes(v.length)})` : v}
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </div>
+            )}
+          </Card>
+        </TabsContent>
+
+        <TabsContent value="blobs" className="pt-3">
+          <Card title="R2 Object Store Blobs" sub="Completed job logs, large outputs (>4 KiB), and artifacts stored in R2 with automatic TTL expiration.">
+            {blobs.length === 0 ? (
+              <Empty>No R2 blobs archived for this run yet (live jobs stream via Command Durable Objects until completion).</Empty>
+            ) : (
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Kind</TableHead>
+                    <TableHead>Job</TableHead>
+                    <TableHead>Object Key</TableHead>
+                    <TableHead className="text-right">Raw → Stored</TableHead>
+                    <TableHead className="text-right">Expires</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {blobs.map((b) => (
+                    <TableRow key={b.objectKey}>
+                      <TableCell>
+                        <Badge variant="outline">{b.kind}</Badge>
+                      </TableCell>
+                      <TableCell className="font-mono text-xs">{b.jobId}</TableCell>
+                      <TableCell className="font-mono text-xs">{b.objectKey}</TableCell>
+                      <TableCell className="text-right font-mono text-xs">
+                        {bytes(Number(b.bytesRaw))} → {bytes(Number(b.bytesStored))}
+                      </TableCell>
+                      <TableCell className="text-right font-mono text-xs text-muted-foreground">
+                        {b.expiresAt > 0n ? new Date(Number(b.expiresAt)).toISOString().slice(0, 16).replace("T", " ") : "—"}
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            )}
+          </Card>
+        </TabsContent>
+
+        <TabsContent value="annotations" className="pt-3">
+          <Card title="Workflow Annotations">
+            {annotations.length === 0 ? (
+              <Empty>No annotations emitted in this run.</Empty>
+            ) : (
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Level</TableHead>
+                    <TableHead>Location</TableHead>
+                    <TableHead>Message</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {annotations.map((a, idx) => (
+                    <TableRow key={idx}>
+                      <TableCell>
+                        <Badge variant={a.level === "error" ? "destructive" : "outline"}>{a.level}</Badge>
+                      </TableCell>
+                      <TableCell className="font-mono text-xs">
+                        {a.file || "—"}:{a.line}
+                      </TableCell>
+                      <TableCell className="text-xs">
+                        {a.title ? <b>{a.title}: </b> : null}
+                        {a.message}
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            )}
+          </Card>
+        </TabsContent>
+      </Tabs>
+
+      <Dialog open={overrideTarget !== null} onOpenChange={(o) => !o && setOverrideTarget(null)}>
+        <DialogContent className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>Surgical DAG Rerun &amp; Overrides — {overrideTarget?.label}</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-3 py-2">
+            <div className="flex gap-2">
+              <Button
+                variant={overrideMode === CIRerunMode.CI_RERUN_MODE_SINGLE ? "default" : "outline"}
+                size="sm"
+                onClick={() => setOverrideMode(CIRerunMode.CI_RERUN_MODE_SINGLE)}
+              >
+                Single Node Only
+              </Button>
+              <Button
+                variant={overrideMode === CIRerunMode.CI_RERUN_MODE_DOWNSTREAM ? "default" : "outline"}
+                size="sm"
+                onClick={() => setOverrideMode(CIRerunMode.CI_RERUN_MODE_DOWNSTREAM)}
+              >
+                Node + Downstream
+              </Button>
+            </div>
+            <div className="grid grid-cols-3 gap-2">
+              <div className="space-y-1">
+                <Label>VM vCPUs (0=default)</Label>
+                <Input value={overrideCpus} onChange={(e) => setOverrideCpus(e.target.value)} />
+              </div>
+              <div className="space-y-1">
+                <Label>VM RAM GB (0=default)</Label>
+                <Input value={overrideMemGb} onChange={(e) => setOverrideMemGb(e.target.value)} />
+              </div>
+              <div className="space-y-1">
+                <Label>Arch</Label>
+                <Input value={overrideArch} onChange={(e) => setOverrideArch(e.target.value)} placeholder="amd64 / arm64" />
+              </div>
+            </div>
+            <div className="space-y-1">
+              <Label>Extra Env Vars (KEY=VALUE per line)</Label>
+              <Textarea
+                rows={3}
+                className="font-mono text-xs"
+                value={overrideEnv}
+                onChange={(e) => setOverrideEnv(e.target.value)}
+                placeholder={"GOFLAGS=-v\nRUST_LOG=debug"}
+              />
+            </div>
+            <div className="space-y-1">
+              <Label>Step Command Overrides (&lt;0-based-index&gt;=&lt;script&gt; per line)</Label>
+              <Textarea
+                rows={2}
+                className="font-mono text-xs"
+                value={overrideStep}
+                onChange={(e) => setOverrideStep(e.target.value)}
+                placeholder="1=go test -v ./internal/ci/..."
+              />
+            </div>
+            <label className="flex items-center gap-2 text-xs text-muted-foreground">
+              <Checkbox checked={overrideKeepWs} onCheckedChange={(v) => setOverrideKeepWs(Boolean(v))} />
+              Keep workspace alive after completion for live `hotbed shell` debugging
+            </label>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setOverrideTarget(null)}>
+              Cancel
+            </Button>
+            <Button onClick={submitOverrides} disabled={rerunMut.isPending}>
+              Rerun Now
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}

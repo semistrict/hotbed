@@ -170,12 +170,18 @@ func EnumWords(e protoreflect.EnumDescriptor) []EnumWord {
 	return out
 }
 
-// screamingSnake is QuestionState as QUESTION_STATE.
+// screamingSnake is QuestionState as QUESTION_STATE and CIRerunMode as CI_RERUN_MODE.
 func screamingSnake(name string) string {
+	rs := []rune(name)
 	var b strings.Builder
-	for i, r := range name {
+	for i, r := range rs {
 		if i > 0 && r >= 'A' && r <= 'Z' {
-			b.WriteByte('_')
+			prev := rs[i-1]
+			prevLower := prev >= 'a' && prev <= 'z'
+			nextLower := i+1 < len(rs) && rs[i+1] >= 'a' && rs[i+1] <= 'z'
+			if prevLower || nextLower {
+				b.WriteByte('_')
+			}
 		}
 		b.WriteRune(r)
 	}

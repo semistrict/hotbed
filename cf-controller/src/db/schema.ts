@@ -940,3 +940,93 @@ export const boardImportNeeds = sqliteTable(
 	},
 	(t) => [primaryKey({ columns: [t.messageId, t.needExternalId] })],
 );
+
+// ---- GitHub-compatible CI runs, DAG jobs, and R2 object pointers ------------
+
+export const ciRuns = sqliteTable(
+	"ci_runs",
+	{
+		id: text("id").primaryKey(),
+		project: text("project").notNull(),
+		repo: text("repo").notNull().default(""),
+		workflowName: text("workflow_name").notNull(),
+		workflowFile: text("workflow_file").notNull().default(""),
+		workflowYaml: text("workflow_yaml").notNull(),
+		ref: text("ref").notNull().default("refs/heads/main"),
+		sha: text("sha").notNull().default(""),
+		event: text("event").notNull().default("workflow_dispatch"),
+		actor: text("actor").notNull().default(""),
+		status: text("status").notNull(),
+		conclusion: text("conclusion").notNull().default(""),
+		sessionId: text("session_id").notNull().default(""),
+		keepOnFail: integer("keep_on_fail").notNull().default(1),
+		keepWorkspace: integer("keep_workspace").notNull().default(0),
+		extraEnvJson: text("extra_env_json").notNull().default("{}"),
+		startedAt: integer("started_at").notNull().default(0),
+		endedAt: integer("ended_at").notNull().default(0),
+		durationMs: integer("duration_ms").notNull().default(0),
+		createdAt: integer("created_at").notNull(),
+	},
+	(t) => [
+		index("ci_runs_project_created").on(t.project, t.createdAt),
+		index("ci_runs_status").on(t.status),
+	],
+);
+
+export const ciJobs = sqliteTable(
+	"ci_jobs",
+	{
+		id: text("id").primaryKey(),
+		runId: text("run_id")
+			.notNull()
+			.references(() => ciRuns.id, { onDelete: "cascade" }),
+		jobKey: text("job_key").notNull(),
+		name: text("name").notNull(),
+		attempt: integer("attempt").notNull().default(1),
+		layer: integer("layer").notNull().default(0),
+		status: text("status").notNull(),
+		conclusion: text("conclusion").notNull().default(""),
+		runsOn: text("runs_on").notNull().default(""),
+		needsJson: text("needs_json").notNull().default("[]"),
+		matrixJson: text("matrix_json").notNull().default("{}"),
+		workspaceId: text("workspace_id").notNull().default(""),
+		commandId: text("command_id").notNull().default(""),
+		nodeId: text("node_id").notNull().default(""),
+		outputsJson: text("outputs_json").notNull().default("{}"),
+		stepsJson: text("steps_json").notNull().default("[]"),
+		annotationsJson: text("annotations_json").notNull().default("[]"),
+		summary: text("summary").notNull().default(""),
+		logObjectKey: text("log_object_key").notNull().default(""),
+		logBytesRaw: integer("log_bytes_raw").notNull().default(0),
+		logExpiresAt: integer("log_expires_at").notNull().default(0),
+		keepWorkspace: integer("keep_workspace").notNull().default(0),
+		overridesJson: text("overrides_json").notNull().default("{}"),
+		startedAt: integer("started_at").notNull().default(0),
+		endedAt: integer("ended_at").notNull().default(0),
+		durationMs: integer("duration_ms").notNull().default(0),
+		errorMsg: text("error_msg").notNull().default(""),
+	},
+	(t) => [
+		index("ci_jobs_run").on(t.runId),
+		index("ci_jobs_command").on(t.commandId),
+		index("ci_jobs_status").on(t.status),
+	],
+);
+
+export const ciBlobs = sqliteTable(
+	"ci_blobs",
+	{
+		objectKey: text("object_key").primaryKey(),
+		kind: text("kind").notNull(),
+		runId: text("run_id").notNull(),
+		jobId: text("job_id").notNull().default(""),
+		name: text("name").notNull().default(""),
+		bucket: text("bucket").notNull().default(""),
+		bytesRaw: integer("bytes_raw").notNull().default(0),
+		bytesStored: integer("bytes_stored").notNull().default(0),
+		contentType: text("content_type").notNull().default("application/gzip"),
+		createdAt: integer("created_at").notNull(),
+		expiresAt: integer("expires_at").notNull(),
+	},
+	(t) => [index("ci_blobs_run").on(t.runId, t.kind), index("ci_blobs_expiry").on(t.expiresAt)],
+);

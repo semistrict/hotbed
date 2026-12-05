@@ -1434,3 +1434,117 @@ Sweep expired REAPI v2 CAS and Action Cache objects from the cluster R2 bucket.
 | `--dry-run` |  | Report what would be deleted without modifying R2. |
 | `--max-age-days` |  | Delete objects older than this many days (0 = use cluster default, 14d). |
 | `--max-objects` |  | Maximum number of objects to scan in this pass (0 = default 5000). |
+
+## `ci`
+
+GitHub-compatible CI workflow runs, surgical DAG node reruns, and R2 output/log GC
+
+### `hotbed ci run`
+
+Start a GitHub-compatible CI workflow run from a workflow YAML file.
+
+*MCP tool: `ci_run` · uses `-s/--session`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `-p`, `--project` | `HOTBED_PROJECT` | Project owning the CI run (defaults to HOTBED_PROJECT or the current checkout's project). |
+| `-r`, `--repo` | `HOTBED_REPO` | Repo ID to check out in workspaces (defaults to project's repo or checkout remote). |
+| `--workflow-yaml` |  | Inline GitHub Actions workflow YAML (CLI: pass --workflow PATH to read from disk). |
+| `--workflow` |  | Read `--workflow-yaml` from this file (`-` for stdin). |
+| `--workflow-file` |  | Workflow file path label (e.g. .github/workflows/ci.yml). |
+| `--ref` |  | Git ref to test (default: refs/heads/main). |
+| `--sha` |  | Specific git commit SHA to check out (optional). |
+| `--event` |  | GitHub event name (default: workflow_dispatch). |
+| `--job` |  | Optional single job key to execute (plus its upstream needs: dependencies). |
+| `--env` |  | Extra KEY=VALUE environment variables injected into every job. |
+| `--keep-on-fail` |  | Preserve failed workspaces for live debugging via `hotbed shell` (default: true). |
+| `--keep-workspace` |  | Keep job workspaces alive even after passing. |
+
+### `hotbed ci ls`
+
+List recent CI workflow runs for the project (or every project with --all).
+
+*MCP tool: `ci_ls` · uses `-s/--session`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `-p`, `--project` | `HOTBED_PROJECT` | Project to scope runs to (omit with --all for every project). |
+| `-a`, `--all` |  | List runs across all projects. |
+| `--limit` |  | Maximum runs to return (default: 50). |
+
+### `hotbed ci show RUN-ID`
+
+Inspect a CI workflow run: DAG jobs, matrix cells, step timings, critical path, annotations, and archived R2 blob pointers.
+
+*MCP tool: `ci_show`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `RUN-ID` |  | Workflow run ID. |
+
+### `hotbed ci rerun-node RUN-ID`
+
+Surgically rerun an individual DAG node, single matrix cell, downstream subgraph, or failed nodes of an existing run, reusing upstream outputs and artifacts from R2.
+
+*MCP tool: `ci_rerun-node`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `RUN-ID` |  | Existing workflow run ID. |
+| `--mode` |  | Rerun scope: single (default), downstream, or failed. |
+| `--job` |  | Target job key in the DAG (e.g. "test"). |
+| `--job-id` |  | Optional exact matrix cell job ID (e.g. "ci-abc123/test-1") to rerun only one cell. |
+| `--env` |  | Extra KEY=VALUE environment variable overrides for this rerun. |
+| `--step-override` |  | Override step commands as "<0-based-index>=<shell script>". |
+| `--vm-cpus` |  | Override VM vCPU count for the rerun node(s) (0 = default). |
+| `--vm-mem` |  | Override VM RAM (e.g. 32G; 0 = default). |
+| `--arch` |  | Override target architecture (e.g. amd64, arm64). |
+| `--keep-on-fail` |  | Keep workspace alive if this rerun fails (default: true). |
+| `--keep-workspace` |  | Keep workspace alive even if this rerun succeeds. |
+
+### `hotbed ci cancel RUN-ID`
+
+Cancel an active CI workflow run and stop its running workspace commands.
+
+*MCP tool: `ci_cancel`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `RUN-ID` |  | Workflow run ID to cancel. |
+
+### `hotbed ci log RUN-ID`
+
+Read logs for a CI job: streams live output while running or decompresses directly from R2 object storage once archived.
+
+*MCP tool: `ci_log`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `RUN-ID` |  | Workflow run ID. |
+| `--job-id` |  | Specific job ID within the run (defaults to the first job). |
+| `--after-offset` |  | Byte offset to start reading from. |
+| `--max-bytes` |  | Maximum uncompressed bytes to return (default: 262144). |
+
+### `hotbed ci output RUN-ID`
+
+Read hydrated job outputs for a CI job (transparently fetching large outputs offloaded to R2 object storage).
+
+*MCP tool: `ci_output`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `RUN-ID` |  | Workflow run ID. |
+| `--job-id` |  | Job ID whose outputs to hydrate. |
+| `--name` |  | Specific output key (omit to hydrate all outputs of the job). |
+
+### `hotbed ci gc`
+
+Sweep expired CI logs, large outputs, and artifacts from R2 object storage.
+
+*MCP tool: `ci_gc`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `--dry-run` |  | Report what would be deleted without modifying R2. |
+| `--max-age-days` |  | Delete CI objects older than this many days (0 = default 14d). |
+| `--max-objects` |  | Maximum objects to scan in this pass (0 = default 5000). |

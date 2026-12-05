@@ -4,6 +4,8 @@ import { Shell } from "./components/Shell";
 import { keepScrollWithinPage } from "./lib/scroll";
 import { AdminAgentPage } from "./pages/AdminAgent";
 import { BoardPage, BoardThreadPage, type BoardSearch } from "./pages/Board";
+import { CIPage } from "./pages/CI";
+import { CIRunPage, type CIRunSearch, type CIRunTab } from "./pages/CIRun";
 import { CommandPage } from "./pages/Command";
 import { CommandsPage } from "./pages/Commands";
 import { DaemonLogsPage, type DaemonLogsSearch } from "./pages/DaemonLogs";
@@ -62,6 +64,17 @@ const sandboxes = createRoute({ getParentRoute: () => root, path: "/sandboxes", 
 const reviews = createRoute({ getParentRoute: () => root, path: "/reviews", component: ReviewsPage });
 const review = createRoute({ getParentRoute: () => root, path: "/reviews/$id", component: ReviewPage });
 const schedules = createRoute({ getParentRoute: () => root, path: "/schedules", component: SchedulesPage });
+const ciRuns = createRoute({ getParentRoute: () => root, path: "/ci", component: CIPage });
+const CI_RUN_TABS: readonly CIRunTab[] = ["dag", "logs", "blobs", "annotations"];
+const ciRun = createRoute({
+  getParentRoute: () => root,
+  path: "/ci/$id",
+  component: CIRunPage,
+  validateSearch: (s: Record<string, unknown>): CIRunSearch => ({
+    tab: typeof s.tab === "string" && CI_RUN_TABS.includes(s.tab as CIRunTab) ? (s.tab as CIRunTab) : undefined,
+    job: typeof s.job === "string" && s.job ? s.job : undefined,
+  }),
+});
 const TABS = ["inbox", "outbox", "handled", "deleted", "all"];
 const SORTS = ["rank", "newest", "oldest", "updated"];
 const questions = createRoute({
@@ -224,7 +237,7 @@ const history = createRoute({
   },
 });
 
-const routeTree = root.addChildren([projects, board, boardThread, tasks, sessions, session, sandboxes, questions, questionDetail, memories, memoryDetail, skills, skillDetail, reviews, review, schedules, overview, adminExplorer, adminAgent, organization, settings, nodes, node, daemonLogs, workspaces, workspace, commands, command, history]);
+const routeTree = root.addChildren([projects, board, boardThread, tasks, sessions, session, sandboxes, questions, questionDetail, memories, memoryDetail, skills, skillDetail, reviews, review, schedules, ciRuns, ciRun, overview, adminExplorer, adminAgent, organization, settings, nodes, node, daemonLogs, workspaces, workspace, commands, command, history]);
 
 export const router = createRouter({ routeTree, defaultPreload: "intent", scrollRestoration: true });
 keepScrollWithinPage(router);

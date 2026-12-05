@@ -239,6 +239,13 @@
 			"when": 1796407506305,
 			"tag": "0033_clean_nightmare",
 			"breakpoints": true
+		},
+		{
+			"idx": 34,
+			"version": "6",
+			"when": 1796450629251,
+			"tag": "0034_woozy_anthem",
+			"breakpoints": true
 		}
 	]
 }

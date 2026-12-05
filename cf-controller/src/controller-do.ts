@@ -31,6 +31,7 @@ import { decodePathSegment } from "./encoding.ts";
 import { connectErrorResponse, ErrorCode, fromUnknownError, HotbedError } from "./errors.ts";
 import {
 	BoardService,
+	CIService,
 	CloudflareAuthService,
 	CloudService,
 	ClusterService,
@@ -62,6 +63,7 @@ import {
 	type CloudflareAuthServiceBundle,
 } from "./services/cfauth.ts";
 import { createClusterService } from "./services/cluster.ts";
+import { createCIService, type CIRunner } from "./services/ci.ts";
 import { createGitAuthService } from "./services/gitauth.ts";
 import { createIssueService } from "./services/issues.ts";
 import { createMemoryService } from "./services/memories.ts";
@@ -157,6 +159,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 	private builds!: BuildDistributor;
 	private ctrl!: ControllerContext;
 	private scheduleRunner!: ScheduleRunner;
+	private ciRunner!: CIRunner;
 	private boardSvc!: BoardServiceBundle;
 	private cloudSvc!: CloudServiceBundle;
 	private cfAuthSvc!: CloudflareAuthServiceBundle;
@@ -231,6 +234,9 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 		const wsSvc = createWorkspaceService(this.ctrl);
 		const schedSvc = createScheduleService(this.ctrl, wsSvc.helpers);
 		this.scheduleRunner = schedSvc.runner;
+		const ciSvc = createCIService(this.ctrl, wsSvc.helpers, this.env.GC_BUCKET);
+		this.ciRunner = ciSvc.runner;
+		this.ctrl.onRunsSettledFn = () => this.ciRunner.tickCI();
 		this.boardSvc = createBoardService(this.ctrl, this.ctx.storage);
 		this.ctrl.boardCountsFn = () => this.boardSvc.store.projectBoardCounts(this.ctrl.now());
 		const relay = workerRelay(this.ctrl);
@@ -271,6 +277,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			router.service(CloudflareAuthService, this.cfAuthSvc.impl);
 			router.service(BoardService, this.boardSvc.impl);
 			router.service(REAPIService, services.reapi);
+			router.service(CIService, ciSvc.impl);
 		});
 	}
 
@@ -281,7 +288,8 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			this.store.schedules.list("").some((s) => !s.paused) ||
 			this.store.sessions.liveByProject().size > 0 ||
 			this.boardSvc.store.hasPendingWork(this.ctrl.now()) ||
-			this.store.cloud.hasLive();
+			this.store.cloud.hasLive() ||
+			this.ciRunner.hasActiveWork();
 		if (hasActiveWork) return ACTIVE_ALARM_MS;
 		const hasIdleWork = this.store.fleet.list().length > 0 || this.builds.needsBackgroundRefresh();
 		return hasIdleWork ? IDLE_ALARM_MS : null;
@@ -306,6 +314,11 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 				name: "tick schedules",
 				level: DaemonLogLevel.ERROR,
 				fn: () => this.scheduleRunner.tickSchedules(),
+			},
+			{
+				name: "tick CI DAGs",
+				level: DaemonLogLevel.ERROR,
+				fn: () => this.ciRunner.tickCI(),
 			},
 			{ name: "tick board", level: DaemonLogLevel.ERROR, fn: () => this.boardSvc.tickBoard() },
 			{
