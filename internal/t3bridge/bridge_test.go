@@ -1154,23 +1154,112 @@ func TestBridgeMemoryAndQuestionCoexistOnBusyThread(t *testing.T) {
 
 func TestFormatMemoryMessage(t *testing.T) {
 	cases := []struct {
-		event string
-		want  string
+		event     string
+		reason    string
+		want      string
+		forbidGet bool
 	}{
-		{"created", "A new memory was added"},
-		{"promoted", "promoted to global"},
-		{"moved", "moved to this project"},
-		{"restored", "was restored"},
+		{"created", "", "A new memory was added", false},
+		{"promoted", "", "promoted to global", false},
+		{"moved", "", "moved to this project", false},
+		{"restored", "", "was restored", false},
+		{"archived", "bug fixed", "was archived (revoked)", true},
+		{"deleted", "", "was deleted (revoked)", true},
+		{"unscoped", "", "no longer applies to this session's project", true},
+		{"superseded", "", "was superseded and no longer applies here", true},
 	}
 	for _, tc := range cases {
 		msg := FormatMemoryMessage([]*MemoryDelivery{{
 			ThreadID: "t1",
 			Ref:      "my-slug",
 			Event:    tc.event,
+			Reason:   tc.reason,
 			Memory:   &pb.MemoryIndexEntry{Id: 7, Slug: "my-slug", Project: "hotbed", Summary: "Use this."},
 		}})
 		if !strings.Contains(msg, tc.want) {
 			t.Errorf("event=%q: missing %q in:\n%s", tc.event, tc.want, msg)
 		}
+		if tc.reason != "" && !strings.Contains(msg, "**Reason:** "+tc.reason) {
+			t.Errorf("event=%q: missing reason in:\n%s", tc.event, msg)
+		}
+		if tc.forbidGet && strings.Contains(msg, "hotbed memory get") {
+			t.Errorf("event=%q: revocation should not suggest memory get:\n%s", tc.event, msg)
+		}
 	}
+
+	// Mixed revocation + addition in one batch renders both sections cleanly.
+	mixed := FormatMemoryMessage([]*MemoryDelivery{
+		{
+			ThreadID: "t1",
+			Ref:      "old-rule",
+			Event:    "archived",
+			Reason:   "obsolete",
+			Memory:   &pb.MemoryIndexEntry{Id: 5, Slug: "old-rule", Summary: "Old summary."},
+		},
+		{
+			ThreadID: "t1",
+			Ref:      "new-rule",
+			Event:    "created",
+			Memory:   &pb.MemoryIndexEntry{Id: 9, Slug: "new-rule", Summary: "New summary."},
+		},
+	})
+	for _, want := range []string{"was archived (revoked)", "**Reason:** obsolete", "---", "A new memory was added", "`hotbed memory get new-rule`"} {
+		if !strings.Contains(mixed, want) {
+			t.Errorf("mixed message missing %q:\n%s", want, mixed)
+		}
+	}
+}
+
+func TestBridgeMemoryRevocationAndDebounceCancellation(t *testing.T) {
+	t3 := newFakeT3()
+	t3.setState("t-rev", ThreadState{Exists: true, Status: "running", ActiveRunID: "run-rev"})
+	store := &StateStore{Path: filepath.Join(t.TempDir(), "rev-state.json")}
+
+	b, ctx, _ := startTestBridge(t, Config{
+		T3:           t3,
+		State:        store,
+		Debounce:     60 * time.Millisecond,
+		PollInterval: 15 * time.Millisecond,
+	})
+	b.Enqueue(ctx, Event{Kind: EventSnapshot})
+
+	// 1. Add memory #200 at rev=1, let it deliver, then DELETE #200 at the SAME
+	// rev=1 (delete does not bump revision) -> deletion MUST still be delivered.
+	b.Enqueue(ctx, Event{
+		Kind: EventMemory,
+		Memory: memoryNotice(200, 1, "temp-rule", "", "Temporary workaround.", "created", nil,
+			&pb.MemoryBridgeTarget{T3CodeThreadId: "t-rev", Ref: "temp-rule"},
+		),
+	})
+	w1 := waitSent(t, t3, 2*time.Second)
+	if !strings.Contains(w1.Message, "A new memory was added") || !strings.Contains(w1.Message, "`temp-rule`") {
+		t.Fatalf("expected add notice, got:\n%s", w1.Message)
+	}
+
+	b.Enqueue(ctx, Event{
+		Kind: EventMemory,
+		Memory: memoryNotice(200, 1, "temp-rule", "", "Temporary workaround.", "deleted", nil,
+			&pb.MemoryBridgeTarget{T3CodeThreadId: "t-rev", Ref: "temp-rule"},
+		),
+	})
+	w2 := waitSent(t, t3, 2*time.Second)
+	if !strings.Contains(w2.Message, "was deleted (revoked)") || !strings.Contains(w2.Message, "Do not follow this memory anymore") {
+		t.Fatalf("expected delete revocation notice, got:\n%s", w2.Message)
+	}
+
+	// 2. Create #201 then immediately archive #201 within the debounce window ->
+	// they cancel each other out cleanly (zero messages sent).
+	b.Enqueue(ctx, Event{
+		Kind: EventMemory,
+		Memory: memoryNotice(201, 1, "typo-rule", "", "Mistake.", "created", nil,
+			&pb.MemoryBridgeTarget{T3CodeThreadId: "t-rev", Ref: "typo-rule"},
+		),
+	})
+	time.Sleep(15 * time.Millisecond)
+	arch := memoryNotice(201, 2, "typo-rule", "", "Mistake.", "archived", nil,
+		&pb.MemoryBridgeTarget{T3CodeThreadId: "t-rev", Ref: "typo-rule"},
+	)
+	arch.Reason = "added by mistake"
+	b.Enqueue(ctx, Event{Kind: EventMemory, Memory: arch})
+	assertNoSent(t, t3, 150*time.Millisecond)
 }

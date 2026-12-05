@@ -352,7 +352,10 @@ func TestT3BridgeMemoryNotificationsWithControllerDO(t *testing.T) {
 
 	// 3. User (no session) adds a global memory -> all three running threads
 	// (thread-a-run, thread-a-author, thread-b-run) receive it; thread-a-idle does not.
-	c.ok(nil, "memory", "add", "--global",
+	var globalMem struct {
+		Id int32 `json:"id"`
+	}
+	c.ok(&globalMem, "memory", "add", "--global",
 		"--slug", "global-rule",
 		"--summary", "Applies to every project.",
 		"--body", "Detailed global rule body.",
@@ -374,6 +377,55 @@ func TestT3BridgeMemoryNotificationsWithControllerDO(t *testing.T) {
 	select {
 	case w := <-t3.sentCh:
 		t.Fatalf("idle thread or extra thread should not be notified: %+v", w)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	// 4. Author archives global-rule with a reason -> running threads that saw
+	// it (thread-a-run and thread-b-run) get the revocation notice; author and
+	// idle thread do not.
+	c.ok(nil, "memory", "archive", "-s", "s-a-author", fmt.Sprintf("%d", globalMem.Id), "--reason", "bug is fixed")
+	gotArchive := map[string]string{}
+	for range 2 {
+		select {
+		case w := <-t3.sentCh:
+			gotArchive[w.ThreadID] = w.Message
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for 2 archive revocation notifications; got %v", gotArchive)
+		}
+	}
+	for _, tid := range []string{"thread-a-run", "thread-b-run"} {
+		msg := gotArchive[tid]
+		if !strings.Contains(msg, "was archived (revoked)") || !strings.Contains(msg, "`global-rule`") || !strings.Contains(msg, "bug is fixed") {
+			t.Fatalf("thread %s archive revocation unexpected:\n%s", tid, msg)
+		}
+	}
+	select {
+	case w := <-t3.sentCh:
+		t.Fatalf("unexpected extra archive notification: %+v", w)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	// 5. User deletes proj-a-rule (now global) -> all 3 running threads get
+	// the deletion revocation notice; idle thread does not.
+	c.ok(nil, "memory", "rm", fmt.Sprintf("%d", projMem.Id))
+	gotDelete := map[string]string{}
+	for range 3 {
+		select {
+		case w := <-t3.sentCh:
+			gotDelete[w.ThreadID] = w.Message
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for 3 delete revocation notifications; got %v", gotDelete)
+		}
+	}
+	for _, tid := range []string{"thread-a-run", "thread-a-author", "thread-b-run"} {
+		msg := gotDelete[tid]
+		if !strings.Contains(msg, "was deleted (revoked)") || !strings.Contains(msg, "`proj-a-rule`") {
+			t.Fatalf("thread %s delete revocation unexpected:\n%s", tid, msg)
+		}
+	}
+	select {
+	case w := <-t3.sentCh:
+		t.Fatalf("unexpected extra delete notification: %+v", w)
 	case <-time.After(200 * time.Millisecond):
 	}
 }

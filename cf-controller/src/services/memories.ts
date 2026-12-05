@@ -13,6 +13,7 @@ import {
 	MemoryState,
 	MemoryStateSchema,
 	type Memory,
+	type MemoryBridgeNotice,
 	type MemoryContent,
 	type MemoryIndexEntry,
 	type Project,
@@ -239,26 +240,39 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 		return ctrl.store.sessions.tryGet(sessionId)?.t3codeThreadId ?? "";
 	}
 
+	type MemoryBridgeEvent =
+		| "created"
+		| "promoted"
+		| "moved"
+		| "restored"
+		| "archived"
+		| "deleted"
+		| "unscoped"
+		| "superseded";
+
 	/**
-	 * Broadcasts a newly deliverable memory over /ws/questions to every live
-	 * T3-linked session whose startup briefing would include it (respecting
-	 * scope and startup count/byte caps), excluding the triggering thread.
+	 * Builds a MemoryBridgeNotice targeting every live T3-linked session whose
+	 * current startup briefing includes `m` (respecting scope and startup
+	 * count/byte caps), excluding the triggering thread. Call this BEFORE
+	 * revoking/moving a memory so `startupEntryFor` reflects who saw it.
 	 */
-	function notifyLiveT3Sessions(
+	function buildMemoryBridgeNotice(
 		m: Memory,
-		event: "created" | "promoted" | "moved" | "restored",
+		event: MemoryBridgeEvent,
 		opts?: {
 			authorThreadId?: string;
 			excludeProject?: string;
 			minStartedAt?: bigint;
+			reason?: string;
+			includeSupersedes?: boolean;
 		},
-	): void {
-		if (!ctrl.questionBridge || ctrl.questionBridge.connectedCount() === 0) return;
-		if (m.state !== MemoryState.APPROVED || !m.content) return;
+	): MemoryBridgeNotice | null {
+		if (!ctrl.questionBridge || ctrl.questionBridge.connectedCount() === 0) return null;
+		if (m.state !== MemoryState.APPROVED || !m.content) return null;
 
 		const filterProject = m.scope === MemoryScope.PROJECT ? m.project : "";
 		const live = ctrl.store.sessions.liveT3Sessions(filterProject);
-		if (live.length === 0) return;
+		if (live.length === 0) return null;
 
 		const authorThreadId = opts?.authorThreadId?.trim() ?? "";
 		const excludeProject = opts?.excludeProject ?? "";
@@ -277,7 +291,7 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 			}
 			list.push(s.t3codeThreadId);
 		}
-		if (byProject.size === 0) return;
+		if (byProject.size === 0) return null;
 
 		const slug = m.content.slug;
 		const qualifiedRef = `${m.scope === MemoryScope.GLOBAL ? "global" : m.project}/${slug}`;
@@ -306,19 +320,32 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 			}
 		}
 
-		if (!entry || targetRefByThread.size === 0) return;
+		if (!entry || targetRefByThread.size === 0) return null;
 
 		const targets = Array.from(targetRefByThread, ([t3codeThreadId, ref]) =>
 			create(MemoryBridgeTargetSchema, { t3codeThreadId, ref }),
 		);
-		ctrl.questionBridge.broadcastMemory(
-			create(MemoryBridgeNoticeSchema, {
-				memory: entry,
-				targets,
-				event,
-				supersedesIds: m.supersedesIds,
-			}),
-		);
+		return create(MemoryBridgeNoticeSchema, {
+			memory: entry,
+			targets,
+			event,
+			supersedesIds: opts?.includeSupersedes === false ? [] : m.supersedesIds,
+			reason: opts?.reason?.trim() ?? "",
+		});
+	}
+
+	function notifyLiveT3Sessions(
+		m: Memory,
+		event: MemoryBridgeEvent,
+		opts?: {
+			authorThreadId?: string;
+			excludeProject?: string;
+			minStartedAt?: bigint;
+			reason?: string;
+		},
+	): void {
+		const notice = buildMemoryBridgeNotice(m, event, opts);
+		if (notice) ctrl.questionBridge?.broadcastMemory(notice);
 	}
 
 	return {
@@ -363,8 +390,17 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 			const content = validateContent(req.content);
 			const supersedesIds = normalizeSupersedes(req.supersedesIds);
 
+			let t3Thread = req.t3codeThreadId.trim();
+			if (!t3Thread && req.sessionId) {
+				const sess = ctrl.store.sessions.tryGet(req.sessionId);
+				if (sess?.t3codeThreadId) t3Thread = sess.t3codeThreadId;
+			}
+
 			// A project's memory replaces only memories its project sees: global ones
 			// and its own. A global memory may replace any (consolidating upward).
+			// If a project memory supersedes a global memory, sessions in OTHER
+			// projects lose that global memory without receiving the replacement.
+			const supersededGlobalRevocations: MemoryBridgeNotice[] = [];
 			if (targetProject) {
 				for (const tid of supersedesIds) {
 					const target = ctrl.store.memories.get(tid);
@@ -374,17 +410,20 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 							`memory #${tid} is project ${target.project}'s: a memory of project ${targetProject.name} cannot supersede it`,
 						).withSuggestion(`save it for that project (-p ${target.project}) or as --global`);
 					}
+					if (target.scope === MemoryScope.GLOBAL && target.state === MemoryState.APPROVED) {
+						const notice = buildMemoryBridgeNotice(target, "superseded", {
+							authorThreadId: t3Thread,
+							excludeProject: targetProject.name,
+							includeSupersedes: false,
+						});
+						if (notice) supersededGlobalRevocations.push(notice);
+					}
 				}
 			}
 
 			const from = req.from;
 			if (from && from.dirty.length > DIRTY_KEPT) {
 				from.dirty = from.dirty.slice(0, DIRTY_KEPT);
-			}
-			let t3Thread = req.t3codeThreadId.trim();
-			if (!t3Thread && req.sessionId) {
-				const sess = ctrl.store.sessions.tryGet(req.sessionId);
-				if (sess?.t3codeThreadId) t3Thread = sess.t3codeThreadId;
 			}
 			const provenance = create(MemoryProvenanceSchema, {
 				from,
@@ -402,6 +441,13 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 				provenance,
 				by,
 			});
+			for (const revNotice of supersededGlobalRevocations) {
+				if (revNotice.memory) {
+					revNotice.memory.revision += 1n;
+					revNotice.memory.updatedAt = by.at;
+				}
+				ctrl.questionBridge?.broadcastMemory(revNotice);
+			}
 			notifyLiveT3Sessions(created, "created", { authorThreadId: t3Thread });
 			return created;
 		},
@@ -482,9 +528,15 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 				throw hotbedError(ErrorCode.InvalidArgs, "a global memory cannot be scoped to a repo");
 			}
 			const { by, project } = ctrl.userStamp(getCaller(ctx.values), req.sessionId, "");
-			const before: { scope: MemoryScope; project: string } = {
+			const authorThreadId = callerT3ThreadId(req.sessionId);
+			const before: {
+				scope: MemoryScope;
+				project: string;
+				revokeNotice: MemoryBridgeNotice | null;
+			} = {
 				scope: MemoryScope.UNSPECIFIED,
 				project: "",
+				revokeNotice: null,
 			};
 			const updated = ctrl.store.memories.change(req.id, "edited", by, (item) => {
 				if (item.scope === MemoryScope.PROJECT) {
@@ -504,6 +556,14 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 					const targetProj = ctrl.store.projects.get(req.project);
 					const projectChanged =
 						item.scope !== MemoryScope.PROJECT || item.project !== targetProj.name;
+					if (projectChanged && item.state === MemoryState.APPROVED) {
+						// Prepare pre-mutation revocation targets for sessions losing this memory.
+						before.revokeNotice = buildMemoryBridgeNotice(item, "unscoped", {
+							authorThreadId,
+							excludeProject: item.scope === MemoryScope.GLOBAL ? targetProj.name : undefined,
+							includeSupersedes: false,
+						});
+					}
 					item.scope = MemoryScope.PROJECT;
 					item.project = targetProj.name;
 					if (req.repo !== undefined) {
@@ -542,8 +602,14 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 					return "promoted";
 				}
 			});
+			if (before.revokeNotice) {
+				if (before.revokeNotice.memory) {
+					before.revokeNotice.memory.revision = updated.revision;
+					before.revokeNotice.memory.updatedAt = updated.updatedAt;
+				}
+				ctrl.questionBridge?.broadcastMemory(before.revokeNotice);
+			}
 			if (updated.state === MemoryState.APPROVED) {
-				const authorThreadId = callerT3ThreadId(req.sessionId);
 				if (before.scope === MemoryScope.PROJECT && updated.scope === MemoryScope.GLOBAL) {
 					notifyLiveT3Sessions(updated, "promoted", {
 						authorThreadId,
@@ -569,7 +635,9 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 					"give --reason explaining why this memory is being archived",
 				).withSuggestion('pass --reason "..."');
 			}
-			return ctrl.store.memories.change(req.id, "archived", by, (item) => {
+			const authorThreadId = callerT3ThreadId(req.sessionId);
+			const rev: { notice: MemoryBridgeNotice | null } = { notice: null };
+			const archived = ctrl.store.memories.change(req.id, "archived", by, (item) => {
 				if (item.scope === MemoryScope.PROJECT) {
 					inProject("memory", item.id, item.project, project, by);
 				}
@@ -580,9 +648,22 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 						`memory #${item.id} is ${enumWord(MemoryStateSchema, item.state)}; only an active memory can be archived`,
 					);
 				}
+				rev.notice = buildMemoryBridgeNotice(item, "archived", {
+					authorThreadId,
+					reason,
+					includeSupersedes: false,
+				});
 				item.state = MemoryState.ARCHIVED;
 				item.archived = by;
 			});
+			if (rev.notice) {
+				if (rev.notice.memory) {
+					rev.notice.memory.revision = archived.revision;
+					rev.notice.memory.updatedAt = archived.updatedAt;
+				}
+				ctrl.questionBridge?.broadcastMemory(rev.notice);
+			}
+			return archived;
 		},
 
 		restoreMemory(req, ctx) {
@@ -624,12 +705,25 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 
 		deleteMemory(req, ctx) {
 			const { by, project } = ctrl.userStamp(getCaller(ctx.values), req.sessionId, "");
-			return ctrl.store.memories.delete(req.id, (item) => {
+			const authorThreadId = callerT3ThreadId(req.sessionId);
+			const rev: { notice: MemoryBridgeNotice | null } = { notice: null };
+			const deleted = ctrl.store.memories.delete(req.id, (item) => {
 				if (item.scope === MemoryScope.PROJECT) {
 					inProject("memory", item.id, item.project, project, by);
 				}
 				checkMemoryRevision(item, req.ifRevision);
+				rev.notice = buildMemoryBridgeNotice(item, "deleted", {
+					authorThreadId,
+					includeSupersedes: false,
+				});
 			});
+			if (rev.notice) {
+				if (rev.notice.memory) {
+					rev.notice.memory.updatedAt = by.at;
+				}
+				ctrl.questionBridge?.broadcastMemory(rev.notice);
+			}
+			return deleted;
 		},
 
 		moveMemory(req, ctx) {

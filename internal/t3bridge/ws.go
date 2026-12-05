@@ -68,23 +68,38 @@ func (iv *InterventionNotice) Key() string {
 	return fmt.Sprintf("%s:%d", iv.CommandID, iv.Seq)
 }
 
-// MemoryDelivery describes one newly deliverable memory targeted at a specific
-// T3 Code thread, derived from a controller MemoryBridgeNotice.
+// MemoryDelivery describes one newly deliverable or revoked memory targeted at
+// a specific T3 Code thread, derived from a controller MemoryBridgeNotice.
 type MemoryDelivery struct {
 	ThreadID      string
 	Ref           string
 	Event         string
+	Reason        string
 	Memory        *pb.MemoryIndexEntry
 	SupersedesIDs []int32
 	At            int64
 }
 
-// Key uniquely identifies a memory delivery to a specific thread and revision.
+// IsRevocation reports whether this memory notice revokes a previously active
+// memory (archived, deleted, unscoped, or superseded out of this project).
+func (m *MemoryDelivery) IsRevocation() bool {
+	if m == nil {
+		return false
+	}
+	switch m.Event {
+	case "archived", "deleted", "unscoped", "superseded":
+		return true
+	default:
+		return false
+	}
+}
+
+// Key uniquely identifies a memory delivery to a specific thread, revision, and event.
 func (m *MemoryDelivery) Key() string {
 	if m == nil || m.ThreadID == "" || m.Memory == nil || m.Memory.GetId() == 0 {
 		return ""
 	}
-	return fmt.Sprintf("%s:%d:%d", m.ThreadID, m.Memory.GetId(), m.Memory.GetRevision())
+	return fmt.Sprintf("%s:%d:%d:%s", m.ThreadID, m.Memory.GetId(), m.Memory.GetRevision(), m.Event)
 }
 
 type wireMessage struct {

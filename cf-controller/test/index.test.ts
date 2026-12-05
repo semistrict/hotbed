@@ -3536,6 +3536,7 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 				targets: Array<{ t3codeThreadId: string; ref: string }>;
 				event: string;
 				supersedesIds?: number[];
+				reason?: string;
 			};
 		};
 		const memoryFrames: MemoryFrame[] = [];
@@ -3626,7 +3627,8 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 			expect(promotedTargets.has("t3-mem-a-author")).toBe(false);
 			expect(promotedTargets.has("t3-mem-a-ended")).toBe(false);
 
-			// 5. Move a proj-a memory to proj-b -> notifies ONLY mem-proj-b.
+			// 5. Move a proj-a memory to proj-b -> notifies mem-proj-a ("unscoped")
+			// AND mem-proj-b ("moved").
 			const mMovable = await owner.memories.proposeMemory({
 				project: "mem-proj-a",
 				content: create(MemoryContentSchema, {
@@ -3642,15 +3644,27 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 				project: "mem-proj-b",
 			});
 			await new Promise((r) => setTimeout(r, 25));
-			expect(memoryFrames).toHaveLength(6);
-			expect(memoryFrames[5].memory.event).toBe("moved");
-			expect(memoryFrames[5].memory.targets).toEqual([
+			expect(memoryFrames).toHaveLength(7);
+			expect(memoryFrames[5].memory.event).toBe("unscoped");
+			expect(new Set(memoryFrames[5].memory.targets.map((t) => t.t3codeThreadId))).toEqual(
+				new Set(["t3-mem-a-1", "t3-mem-a-author"]),
+			);
+			expect(memoryFrames[6].memory.event).toBe("moved");
+			expect(memoryFrames[6].memory.targets).toEqual([
 				{ t3codeThreadId: "t3-mem-b-1", ref: "movable-rule" },
 			]);
 
-			// 6. Archive & restore: a session started BEFORE archival does not get
-			// re-notified; a session started AFTER archival DOES get notified.
+			// 6. Archive & restore: archiving notifies sessions that saw it (with
+			// reason); restoring notifies only sessions started AFTER archival.
 			await owner.memories.archiveMemory({ id: mMovable.id, reason: "temporary" });
+			await new Promise((r) => setTimeout(r, 25));
+			expect(memoryFrames).toHaveLength(8);
+			expect(memoryFrames[7].memory.event).toBe("archived");
+			expect(memoryFrames[7].memory.reason).toBe("temporary");
+			expect(memoryFrames[7].memory.targets).toEqual([
+				{ t3codeThreadId: "t3-mem-b-1", ref: "movable-rule" },
+			]);
+
 			await new Promise((r) => setTimeout(r, 5));
 			await owner.sessions.startSession({
 				id: "mem-b-after-archive",
@@ -3659,13 +3673,98 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 			});
 			await owner.memories.restoreMemory({ id: mMovable.id });
 			await new Promise((r) => setTimeout(r, 25));
-			expect(memoryFrames).toHaveLength(7);
-			expect(memoryFrames[6].memory.event).toBe("restored");
-			expect(memoryFrames[6].memory.targets).toEqual([
+			expect(memoryFrames).toHaveLength(9);
+			expect(memoryFrames[8].memory.event).toBe("restored");
+			expect(memoryFrames[8].memory.targets).toEqual([
 				{ t3codeThreadId: "t3-mem-b-after-archive", ref: "movable-rule" },
 			]);
 
-			// 7. Superseding memory carries supersedesIds.
+			// 7. Delete an active memory -> notifies sessions that saw it; deleting
+			// an already-archived memory must NOT broadcast.
+			await owner.memories.deleteMemory({ id: mMovable.id });
+			await new Promise((r) => setTimeout(r, 25));
+			expect(memoryFrames).toHaveLength(10);
+			expect(memoryFrames[9].memory.event).toBe("deleted");
+			expect(new Set(memoryFrames[9].memory.targets.map((t) => t.t3codeThreadId))).toEqual(
+				new Set(["t3-mem-b-1", "t3-mem-b-after-archive"]),
+			);
+
+			const mArchThenDel = await owner.memories.proposeMemory({
+				project: "mem-proj-a",
+				content: create(MemoryContentSchema, {
+					slug: "archive-then-delete",
+					summary: "Will be archived then deleted.",
+					body: "Body",
+				}),
+			});
+			await owner.memories.archiveMemory({
+				id: mArchThenDel.id,
+				sessionId: "mem-a-author",
+				reason: "superseded manually",
+			});
+			await new Promise((r) => setTimeout(r, 25));
+			// Author excluded from archive notification.
+			const archFrame = memoryFrames[memoryFrames.length - 1];
+			expect(archFrame.memory.event).toBe("archived");
+			expect(archFrame.memory.targets).toEqual([
+				{ t3codeThreadId: "t3-mem-a-1", ref: "archive-then-delete" },
+			]);
+			const countBeforeDelArchived = memoryFrames.length;
+			await owner.memories.deleteMemory({ id: mArchThenDel.id });
+			await new Promise((r) => setTimeout(r, 25));
+			expect(memoryFrames).toHaveLength(countBeforeDelArchived);
+
+			// 8. Demote global -> project: sessions in OTHER projects get "unscoped",
+			// sessions in the narrowed project do NOT.
+			await owner.memories.reviseMemory({
+				id: mPromotable.id,
+				project: "mem-proj-b",
+			});
+			await new Promise((r) => setTimeout(r, 25));
+			const demoteFrame = memoryFrames[memoryFrames.length - 1];
+			expect(demoteFrame.memory.event).toBe("unscoped");
+			const demoteThreads = new Set(demoteFrame.memory.targets.map((t) => t.t3codeThreadId));
+			expect(demoteThreads.has("t3-mem-a-1")).toBe(true);
+			expect(demoteThreads.has("t3-mem-a-author")).toBe(true);
+			expect(demoteThreads.has("t3-mem-b-1")).toBe(false);
+
+			// 9. Project memory superseding a global memory revokes the global
+			// memory for other projects ("superseded") while delivering the
+			// replacement to the target project ("created" with supersedesIds).
+			const mGlobalToSupersede = await owner.memories.proposeMemory({
+				global: true,
+				content: create(MemoryContentSchema, {
+					slug: "global-to-narrow",
+					summary: "Global rule about to be replaced by proj-a.",
+					body: "Body",
+				}),
+			});
+			await new Promise((r) => setTimeout(r, 25));
+			const countBeforeNarrowSup = memoryFrames.length;
+			const mNarrowSup = await owner.memories.proposeMemory({
+				project: "mem-proj-a",
+				supersedesIds: [mGlobalToSupersede.id],
+				content: create(MemoryContentSchema, {
+					slug: "proj-a-replacement",
+					summary: "Replaces global-to-narrow for proj-a only.",
+					body: "New body",
+				}),
+			});
+			await new Promise((r) => setTimeout(r, 25));
+			expect(memoryFrames).toHaveLength(countBeforeNarrowSup + 2);
+			const supRevFrame = memoryFrames[countBeforeNarrowSup];
+			expect(supRevFrame.memory.event).toBe("superseded");
+			expect(supRevFrame.memory.memory.id).toBe(mGlobalToSupersede.id);
+			const supRevThreads = new Set(supRevFrame.memory.targets.map((t) => t.t3codeThreadId));
+			expect(supRevThreads.has("t3-mem-b-1")).toBe(true);
+			expect(supRevThreads.has("t3-mem-a-1")).toBe(false);
+			const supAddFrame = memoryFrames[countBeforeNarrowSup + 1];
+			expect(supAddFrame.memory.event).toBe("created");
+			expect(supAddFrame.memory.memory.id).toBe(mNarrowSup.id);
+			expect(supAddFrame.memory.supersedesIds).toEqual([mGlobalToSupersede.id]);
+
+			// 10. Superseding project memory carries supersedesIds & keeps qualified ref.
+			const countBeforeSup = memoryFrames.length;
 			const mSup = await owner.memories.proposeMemory({
 				project: "mem-proj-a",
 				supersedesIds: [mProj.id],
@@ -3676,18 +3775,18 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 				}),
 			});
 			await new Promise((r) => setTimeout(r, 25));
-			expect(memoryFrames).toHaveLength(8);
-			expect(memoryFrames[7].memory.memory.id).toBe(mSup.id);
-			expect(memoryFrames[7].memory.supersedesIds).toEqual([mProj.id]);
+			expect(memoryFrames).toHaveLength(countBeforeSup + 1);
+			expect(memoryFrames[countBeforeSup].memory.memory.id).toBe(mSup.id);
+			expect(memoryFrames[countBeforeSup].memory.supersedesIds).toEqual([mProj.id]);
 			// Still qualified as mem-proj-a/shared-slug because global/shared-slug exists!
-			expect(memoryFrames[7].memory.targets.map((t) => t.ref)).toEqual([
+			expect(memoryFrames[countBeforeSup].memory.targets.map((t) => t.ref)).toEqual([
 				"mem-proj-a/shared-slug",
 				"mem-proj-a/shared-slug",
 			]);
 
-			// 8. Startup cap ("that they would have received"): a restored memory
-			// pushed past BRIEFING_MAX_COUNT (40) is omitted from startupIndex and
-			// must NOT broadcast.
+			// 11. Startup cap ("that they would have received"): a memory pushed
+			// past BRIEFING_MAX_COUNT (40) is omitted from startupIndex and must
+			// NOT broadcast on restore OR on archive/delete.
 			await owner.cluster.addProject({ name: "mem-proj-cap" });
 			const mOld = await owner.memories.proposeMemory({
 				project: "mem-proj-cap",
@@ -3718,6 +3817,7 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 			});
 			const countBeforeRestore = memoryFrames.length;
 			await owner.memories.restoreMemory({ id: mOld.id });
+			await owner.memories.archiveMemory({ id: mOld.id, reason: "still capped" });
 			await new Promise((r) => setTimeout(r, 25));
 			expect(memoryFrames).toHaveLength(countBeforeRestore);
 		} finally {

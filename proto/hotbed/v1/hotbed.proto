@@ -7263,15 +7263,20 @@ message MemoryBridgeTarget {
   string ref = 2;
 }
 
-// A memory newly deliverable to one or more live T3 Code sessions, broadcast
-// over /ws/questions so each host's t3bridge can notify running threads.
+// A memory newly deliverable to or revoked from one or more live T3 Code
+// sessions, broadcast over /ws/questions so each host's t3bridge can notify
+// running threads.
 message MemoryBridgeNotice {
   MemoryIndexEntry memory = 1;
   repeated MemoryBridgeTarget targets = 2;
-  // What made this memory newly deliverable: "created", "promoted", "moved", or "restored".
+  // What changed for these targets:
+  // additions: "created", "promoted", "moved", "restored"
+  // revocations: "archived", "deleted", "unscoped", "superseded"
   string event = 3;
   // Existing memory IDs superseded by this memory, if any.
   repeated int32 supersedes_ids = 4;
+  // Why the memory was revoked (e.g. archive reason), if provided.
+  string reason = 5;
 }
 
 message ProposeMemoryRequest {

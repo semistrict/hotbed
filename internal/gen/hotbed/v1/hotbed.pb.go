@@ -35159,16 +35159,21 @@ func (x *MemoryBridgeTarget) GetRef() string {
 	return ""
 }
 
-// A memory newly deliverable to one or more live T3 Code sessions, broadcast
-// over /ws/questions so each host's t3bridge can notify running threads.
+// A memory newly deliverable to or revoked from one or more live T3 Code
+// sessions, broadcast over /ws/questions so each host's t3bridge can notify
+// running threads.
 type MemoryBridgeNotice struct {
 	state   protoimpl.MessageState `protogen:"open.v1"`
 	Memory  *MemoryIndexEntry      `protobuf:"bytes,1,opt,name=memory,proto3" json:"memory,omitempty"`
 	Targets []*MemoryBridgeTarget  `protobuf:"bytes,2,rep,name=targets,proto3" json:"targets,omitempty"`
-	// What made this memory newly deliverable: "created", "promoted", "moved", or "restored".
+	// What changed for these targets:
+	// additions: "created", "promoted", "moved", "restored"
+	// revocations: "archived", "deleted", "unscoped", "superseded"
 	Event string `protobuf:"bytes,3,opt,name=event,proto3" json:"event,omitempty"`
 	// Existing memory IDs superseded by this memory, if any.
 	SupersedesIds []int32 `protobuf:"varint,4,rep,packed,name=supersedes_ids,json=supersedesIds,proto3" json:"supersedes_ids,omitempty"`
+	// Why the memory was revoked (e.g. archive reason), if provided.
+	Reason        string `protobuf:"bytes,5,opt,name=reason,proto3" json:"reason,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -35229,6 +35234,13 @@ func (x *MemoryBridgeNotice) GetSupersedesIds() []int32 {
 		return x.SupersedesIds
 	}
 	return nil
+}
+
+func (x *MemoryBridgeNotice) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
 }
 
 type ProposeMemoryRequest struct {
@@ -50553,12 +50565,13 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x11pending_proposals\x18\x06 \x01(\x05R\x10pendingProposalsJ\x04\b\x01\x10\x02J\x04\b\x03\x10\x04R\x06alwaysR\x0eomitted_always\"P\n" +
 	"\x12MemoryBridgeTarget\x12(\n" +
 	"\x10t3code_thread_id\x18\x01 \x01(\tR\x0et3codeThreadId\x12\x10\n" +
-	"\x03ref\x18\x02 \x01(\tR\x03ref\"\xbf\x01\n" +
+	"\x03ref\x18\x02 \x01(\tR\x03ref\"\xd7\x01\n" +
 	"\x12MemoryBridgeNotice\x123\n" +
 	"\x06memory\x18\x01 \x01(\v2\x1b.hotbed.v1.MemoryIndexEntryR\x06memory\x127\n" +
 	"\atargets\x18\x02 \x03(\v2\x1d.hotbed.v1.MemoryBridgeTargetR\atargets\x12\x14\n" +
 	"\x05event\x18\x03 \x01(\tR\x05event\x12%\n" +
-	"\x0esupersedes_ids\x18\x04 \x03(\x05R\rsupersedesIds\"\xe2\x03\n" +
+	"\x0esupersedes_ids\x18\x04 \x03(\x05R\rsupersedesIds\x12\x16\n" +
+	"\x06reason\x18\x05 \x01(\tR\x06reason\"\xe2\x03\n" +
 	"\x14ProposeMemoryRequest\x12:\n" +
 	"\acontent\x18\x01 \x01(\v2\x18.hotbed.v1.MemoryContentB\x06\x82\xb5\x18\x02@\x01R\acontent\x12\x16\n" +
 	"\x06global\x18\x02 \x01(\bR\x06global\x12!\n" +

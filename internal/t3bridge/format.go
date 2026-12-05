@@ -156,17 +156,43 @@ func FormatWakePayload(questions []*pb.Question, ivs []*InterventionNotice) stri
 	}
 }
 
-// FormatMemoryMessage formats one or more newly deliverable memories into a
-// concise notice for a running T3 Code thread, mirroring the session-start
-// briefing (slug/ref + summary + `hotbed memory get` hint).
+// FormatMemoryMessage formats any combination of newly deliverable and revoked
+// memories into a concise notice for a running T3 Code thread.
 func FormatMemoryMessage(memories []*MemoryDelivery) string {
+	var added, revoked []*MemoryDelivery
+	for _, d := range memories {
+		if d.IsRevocation() {
+			revoked = append(revoked, d)
+		} else {
+			added = append(added, d)
+		}
+	}
+	switch {
+	case len(revoked) > 0 && len(added) > 0:
+		return formatRevokedMemories(revoked) + "\n---\n\n" + formatAddedMemories(added)
+	case len(revoked) > 0:
+		return formatRevokedMemories(revoked)
+	default:
+		return formatAddedMemories(added)
+	}
+}
+
+func sortMemoryDeliveries(memories []*MemoryDelivery) []*MemoryDelivery {
 	ordered := slices.Clone(memories)
 	slices.SortFunc(ordered, func(a, b *MemoryDelivery) int {
 		if c := cmp.Compare(a.Memory.GetId(), b.Memory.GetId()); c != 0 {
 			return c
 		}
-		return cmp.Compare(a.Memory.GetRevision(), b.Memory.GetRevision())
+		if c := cmp.Compare(a.Memory.GetRevision(), b.Memory.GetRevision()); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Event, b.Event)
 	})
+	return ordered
+}
+
+func formatAddedMemories(memories []*MemoryDelivery) string {
+	ordered := sortMemoryDeliveries(memories)
 
 	var b strings.Builder
 	if len(ordered) == 1 {
@@ -213,6 +239,54 @@ func FormatMemoryMessage(memories []*MemoryDelivery) string {
 		fmt.Fprintf(&b, "Read it with `hotbed memory get %s` if its summary applies to your current work. No reply is needed if it does not apply.\n", refs[0])
 	} else {
 		fmt.Fprintf(&b, "Read any that apply to your current work with:\n`hotbed memory get %s`\nNo reply is needed if they do not apply.\n", strings.Join(refs, " "))
+	}
+	return b.String()
+}
+
+func formatRevokedMemories(memories []*MemoryDelivery) string {
+	ordered := sortMemoryDeliveries(memories)
+
+	var b strings.Builder
+	if len(ordered) == 1 {
+		switch ordered[0].Event {
+		case "deleted":
+			b.WriteString("[Hotbed] A memory that applied to this session was deleted (revoked):\n\n")
+		case "unscoped":
+			b.WriteString("[Hotbed] A memory no longer applies to this session's project:\n\n")
+		case "superseded":
+			b.WriteString("[Hotbed] A memory that applied to this session was superseded and no longer applies here:\n\n")
+		default:
+			b.WriteString("[Hotbed] A memory that applied to this session was archived (revoked):\n\n")
+		}
+	} else {
+		fmt.Fprintf(&b, "[Hotbed] %d memories that applied to this session were revoked:\n\n", len(ordered))
+	}
+
+	for _, d := range ordered {
+		m := d.Memory
+		ref := strings.TrimSpace(d.Ref)
+		if ref == "" {
+			ref = m.GetSlug()
+		}
+		scope := "global"
+		if p := strings.TrimSpace(m.GetProject()); p != "" {
+			scope = p
+		}
+		if len(ordered) > 1 && d.Event != "" {
+			fmt.Fprintf(&b, "- **`%s`** (%s, #%d, %s) — %s\n", ref, scope, m.GetId(), d.Event, strings.TrimSpace(m.GetSummary()))
+		} else {
+			fmt.Fprintf(&b, "- **`%s`** (%s, #%d) — %s\n", ref, scope, m.GetId(), strings.TrimSpace(m.GetSummary()))
+		}
+		if reason := strings.TrimSpace(d.Reason); reason != "" {
+			fmt.Fprintf(&b, "  - **Reason:** %s\n", reason)
+		}
+	}
+
+	b.WriteString("\n")
+	if len(ordered) == 1 {
+		b.WriteString("Do not follow this memory anymore. No reply is needed unless it affects your current work.\n")
+	} else {
+		b.WriteString("Do not follow these memories anymore. No reply is needed unless they affect your current work.\n")
 	}
 	return b.String()
 }

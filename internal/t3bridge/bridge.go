@@ -463,6 +463,7 @@ func (b *Bridge) handleEvent(ctx context.Context, ev Event) {
 				ThreadID:      tid,
 				Ref:           ref,
 				Event:         notice.GetEvent(),
+				Reason:        notice.GetReason(),
 				Memory:        notice.GetMemory(),
 				SupersedesIDs: notice.GetSupersedesIds(),
 				At:            at,
@@ -471,7 +472,20 @@ func (b *Bridge) handleEvent(ctx context.Context, ev Event) {
 			if key == "" || b.notifiedMemories[key] > 0 {
 				continue
 			}
-			b.pendingMemories[key] = d
+			// If an opposite unsent notice for the same (thread, memory) is
+			// still sitting in the debounce buffer (e.g. created then archived
+			// or archived then restored within the debounce window), they
+			// cancel each other out cleanly.
+			cancelled := false
+			for prevKey, prev := range b.pendingMemories {
+				if prev.ThreadID == tid && prev.Memory.GetId() == d.Memory.GetId() && prev.IsRevocation() != d.IsRevocation() {
+					delete(b.pendingMemories, prevKey)
+					cancelled = true
+				}
+			}
+			if !cancelled {
+				b.pendingMemories[key] = d
+			}
 			touched[tid] = true
 		}
 		for tid := range touched {
@@ -596,7 +610,19 @@ func (b *Bridge) armNextTimer(threadID string, tw *threadWork) {
 }
 
 func (b *Bridge) onThreadMemoryChanged(threadID string) {
-	if threadID == "" || !b.hasPendingForThread(threadID) {
+	if threadID == "" {
+		return
+	}
+	if !b.hasPendingForThread(threadID) {
+		if tw, ok := b.threads[threadID]; ok {
+			if tw.timer != nil {
+				tw.timer.Stop()
+				tw.timer = nil
+			}
+			if !tw.inFlight {
+				delete(b.threads, threadID)
+			}
+		}
 		return
 	}
 	tw := b.threads[threadID]
@@ -604,10 +630,12 @@ func (b *Bridge) onThreadMemoryChanged(threadID string) {
 		tw = &threadWork{}
 		b.threads[threadID] = tw
 	}
-	tw.ignored = false
-	tw.errBackoff = 0
-	tw.memoryDebounceUntil = b.now().Add(b.cfg.Debounce)
-	if !b.connected || tw.inFlight {
+	if b.hasPendingMemories(threadID) {
+		tw.ignored = false
+		tw.errBackoff = 0
+		tw.memoryDebounceUntil = b.now().Add(b.cfg.Debounce)
+	}
+	if tw.ignored || !b.connected || tw.inFlight {
 		return
 	}
 	b.armNextTimer(threadID, tw)
