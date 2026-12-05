@@ -1,5 +1,7 @@
 import { handleAdminAgentRoute } from "./admin-agent-routes.ts";
+import { handleArtifactWriteRoute } from "./artifacts.ts";
 import { stripInternalAuthHeaders } from "./auth.ts";
+import { servePublicBuildAsset } from "./builds.ts";
 import { type CellMessage, collectCells, sweepBucket } from "./collector.ts";
 import { CommandDO } from "./command-do.ts";
 import { ControllerDO, type ControllerEnv } from "./controller-do.ts";
@@ -26,6 +28,7 @@ const DO_PREFIXES = [
 	"/proxy/",
 	"/cf-api/",
 	"/builds/",
+	"/artifacts/",
 	"/admin/",
 	"/board/attachments/",
 ];
@@ -119,9 +122,17 @@ export default {
 			return env.CONTROLLER.getByName(doName).handleHttpRequest(stripRequestSignal(request));
 		}
 
-		// 1.5. Public worker setup bootstrap script (`curl -fsSL <origin>/worker-setup.sh | sudo bash`).
+		// 1.5. Public worker setup bootstrap script (`curl -fsSL <origin>/worker-setup.sh | sudo bash`)
+		// and its edge-served R2 binary downloads (`/builds/public/{build}/{asset}`).
 		if (url.pathname === "/worker-setup.sh") {
 			return handleWorkerSetupScript(request, url, env);
+		}
+		if (url.pathname.startsWith("/builds/public/")) {
+			const parts = url.pathname.slice("/builds/public/".length).split("/");
+			if (parts.length !== 2 || !/^\d+$/.test(parts[0]) || !parts[1]) {
+				return new Response("Not Found", { status: 404 });
+			}
+			return servePublicBuildAsset(Number(parts[0]), parts[1], env, request.method);
 		}
 
 		// 2. Authentication, WorkOS OAuth, CLI auth, and organization management routes.
@@ -140,6 +151,12 @@ export default {
 		if (url.pathname.startsWith("/api/admin-agent/")) {
 			const adminRes = await handleAdminAgentRoute(request, url, env);
 			if (adminRes) return adminRes;
+		}
+
+		// 2.7. Admin-authenticated R2 managed artifact uploads (single PUT + multipart).
+		if (url.pathname.startsWith("/artifacts/")) {
+			const artWriteRes = await handleArtifactWriteRoute(request, url, env);
+			if (artWriteRes) return artWriteRes;
 		}
 
 		// 3. Controller API, worker WebSocket tunnel, build downloads, admin endpoints, /healthz.

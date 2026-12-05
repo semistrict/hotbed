@@ -10,13 +10,25 @@ set -euo pipefail
 
 tag=${1:?usage: update-cladefs-gc.sh TAG (a cladefs release, such as cladefs-1a2b3c4d)}
 dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/vendor/cladefs-gc"
+bucket="${HOTBED_BUILDS_BUCKET:-hotbed-builds}"
 base="https://github.com/semistrict/cladefs/releases/download/$tag"
 asset=cladefs-gc-collector.tar.gz
 
 tmp=$(mktemp -d)
 trap 'rm -r "$tmp"' EXIT
-curl -fsSL "$base/$asset" -o "$tmp/$asset"
-curl -fsSL "$base/SHA256SUMS" -o "$tmp/SHA256SUMS"
+
+fetch_asset() {
+  local name=$1 dst=$2
+  if command -v cf >/dev/null 2>&1; then
+    if cf r2 objects get "artifacts/cladefs/$tag/$name" --bucket-name "$bucket" --output "$dst" >/dev/null 2>&1; then
+      return 0
+    fi
+  fi
+  curl -fsSL "$base/$name" -o "$dst"
+}
+
+fetch_asset "$asset" "$tmp/$asset"
+fetch_asset SHA256SUMS "$tmp/SHA256SUMS"
 want=$(awk -v a="$asset" '$2 == a { print $1 }' "$tmp/SHA256SUMS")
 have=$(shasum -a 256 "$tmp/$asset" | awk '{ print $1 }')
 if [[ -z $want ]]; then

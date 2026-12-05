@@ -101,19 +101,23 @@ export interface PublicBuildManifest {
 }
 
 /**
- * Resolves direct GitHub Release download URLs and SHA-256 checksums for the
- * controller's baked CI build at the edge (zero DO wakeups, zero network calls).
- * When GITHUB_TOKEN is configured, preferAuthProxy is true so callers with a
- * bearer/join token use authenticated GetBuild + /builds/ proxying, while
- * tokenless callers can still try the public GitHub Release URL (which succeeds
- * for public repos that only set GITHUB_TOKEN for API rate limits).
+ * Resolves direct download URLs and SHA-256 checksums for the controller's
+ * baked build at the edge (zero DO wakeups, zero network calls).
+ *
+ * When BUILDS_BUCKET is bound and UPDATES_REPO is unset (R2-backed local or
+ * Worker releases), assets are served directly from the Worker's edge at
+ * `<origin>/builds/public/<build>/<asset>`. Otherwise, when UPDATES_REPO is
+ * set, public GitHub Release URLs are emitted (with preferAuthProxy when
+ * GITHUB_TOKEN is configured).
  */
-export function bakedPublicBuilds(env: BuildsEnv): PublicBuildManifest {
+export function bakedPublicBuilds(env: BuildsEnv, origin?: string): PublicBuildManifest {
 	const pinned = parsePositiveBuild(env.CONTROLLER_BUILD_NUMBER) || COMPILED_BUILD_NUMBER;
 	const sumsText = env.CONTROLLER_BUILD_SHA256SUMS ?? COMPILED_BUILD_SHA256SUMS;
 	const repo = (env.UPDATES_REPO ?? "").trim();
-	const preferAuthProxy = Boolean((env.GITHUB_TOKEN ?? "").trim());
-	if (pinned <= 0 || !sumsText.trim() || !repo) {
+	const cleanOrigin = (origin ?? "").trim().replace(/\/+$/, "");
+	const useR2Public = Boolean(env.BUILDS_BUCKET && !repo && cleanOrigin);
+	const preferAuthProxy = Boolean((env.GITHUB_TOKEN ?? "").trim()) || useR2Public;
+	if (pinned <= 0 || !sumsText.trim() || (!repo && !useR2Public)) {
 		return { buildNumber: pinned, preferAuthProxy, assets: {} };
 	}
 	const downloadBase = (env.UPDATES_DOWNLOAD_BASE ?? DEFAULT_DOWNLOAD_BASE)
@@ -126,11 +130,87 @@ export function bakedPublicBuilds(env: BuildsEnv): PublicBuildManifest {
 		const sha256 = sums.get(name);
 		if (!sha256) continue;
 		assets[`${p.os}-${p.arch}`] = {
-			url: `${downloadBase}/${repo}/releases/download/build-${pinned}/${name}`,
+			url: useR2Public
+				? `${cleanOrigin}/builds/public/${pinned}/${name}`
+				: `${downloadBase}/${repo}/releases/download/build-${pinned}/${name}`,
 			sha256,
 		};
 	}
 	return { buildNumber: pinned, preferAuthProxy, assets };
+}
+
+const ARTIFACT_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+/**
+ * Normalizes and validates a relative artifact path under /artifacts/ (such as
+ * `cladefs/cladefs-a880968f/machined-linux-amd64`), returning the validated
+ * relative key or null if invalid.
+ */
+export function normalizeArtifactKey(rawPath: string): string | null {
+	const trimmed = rawPath.replace(/^\/+/, "");
+	if (!trimmed) return null;
+	const parts = trimmed.split("/");
+	if (parts.length < 2 || parts.length > 4) return null;
+	for (const seg of parts) {
+		if (!ARTIFACT_SEGMENT_RE.test(seg) || seg === "." || seg === "..") {
+			return null;
+		}
+	}
+	return parts.join("/");
+}
+
+/**
+ * Serves one of the controller's compiled client/worker binaries for the
+ * pinned build directly from BUILDS_BUCKET at the edge (zero DO wakeups), for
+ * unauthenticated `/worker-setup.sh` bootstraps.
+ */
+export async function servePublicBuildAsset(
+	buildNum: number,
+	name: string,
+	env: BuildsEnv,
+	method: string,
+): Promise<Response> {
+	if (method !== "GET" && method !== "HEAD") {
+		return new Response("Method Not Allowed", {
+			status: 405,
+			headers: { Allow: "GET, HEAD" },
+		});
+	}
+	const pinned = parsePositiveBuild(env.CONTROLLER_BUILD_NUMBER) || COMPILED_BUILD_NUMBER;
+	const sumsText = env.CONTROLLER_BUILD_SHA256SUMS ?? COMPILED_BUILD_SHA256SUMS;
+	const isPublicPlatformAsset = SUPPORTED_PLATFORMS.some((p) => assetName(p.os, p.arch) === name);
+	if (pinned <= 0 || buildNum !== pinned || !isPublicPlatformAsset || !sumsText.trim()) {
+		return new Response("Not Found", { status: 404 });
+	}
+	const sha256 = parseSha256Sums(sumsText).get(name);
+	if (!sha256 || !env.BUILDS_BUCKET) {
+		return new Response("Not Found", { status: 404 });
+	}
+	const r2Key = `builds/${buildNum}/${name}`;
+	if (method === "HEAD") {
+		const head = await env.BUILDS_BUCKET.head(r2Key);
+		if (!head) return new Response("Not Found", { status: 404 });
+		return new Response(null, {
+			status: 200,
+			headers: {
+				"Content-Type": "application/octet-stream",
+				"Content-Length": String(head.size),
+				"Cache-Control": "public, max-age=31536000, immutable",
+				ETag: `"${sha256}"`,
+			},
+		});
+	}
+	const obj = await env.BUILDS_BUCKET.get(r2Key);
+	if (!obj) return new Response("Not Found", { status: 404 });
+	return new Response(obj.body, {
+		status: 200,
+		headers: {
+			"Content-Type": "application/octet-stream",
+			"Content-Length": String(obj.size),
+			"Cache-Control": "public, max-age=31536000, immutable",
+			ETag: `"${sha256}"`,
+		},
+	});
 }
 
 function parsePositiveBuild(raw: string | undefined): number {
@@ -596,7 +676,7 @@ export class BuildDistributor {
 		};
 	}
 
-	async serveAsset(buildNum: number, name: string): Promise<Response> {
+	async serveAsset(buildNum: number, name: string, method = "GET"): Promise<Response> {
 		const rel = this.getCachedRelease();
 		if (!rel || rel.buildNumber !== buildNum || !rel.assets[name]) {
 			return new Response(
@@ -607,10 +687,11 @@ export class BuildDistributor {
 		const asset = rel.assets[name];
 		const mockBytes = this.mockAssets.get(`${buildNum}/${name}`);
 		if (mockBytes) {
-			return new Response(mockBytes, {
+			return new Response(method === "HEAD" ? null : mockBytes, {
 				status: 200,
 				headers: {
 					"Content-Type": "application/octet-stream",
+					"Content-Length": String(mockBytes.byteLength),
 					"Cache-Control": "private, max-age=31536000, immutable",
 					ETag: `"${asset.sha256}"`,
 				},
@@ -620,16 +701,32 @@ export class BuildDistributor {
 
 		// 1. Serve from R2 cache if configured.
 		if (this.env.BUILDS_BUCKET) {
-			const obj = await this.env.BUILDS_BUCKET.get(r2Key);
-			if (obj) {
-				return new Response(obj.body, {
-					status: 200,
-					headers: {
-						"Content-Type": "application/octet-stream",
-						"Cache-Control": "private, max-age=31536000, immutable",
-						ETag: `"${asset.sha256}"`,
-					},
-				});
+			if (method === "HEAD") {
+				const head = await this.env.BUILDS_BUCKET.head(r2Key);
+				if (head) {
+					return new Response(null, {
+						status: 200,
+						headers: {
+							"Content-Type": "application/octet-stream",
+							"Content-Length": String(head.size),
+							"Cache-Control": "private, max-age=31536000, immutable",
+							ETag: `"${asset.sha256}"`,
+						},
+					});
+				}
+			} else {
+				const obj = await this.env.BUILDS_BUCKET.get(r2Key);
+				if (obj) {
+					return new Response(obj.body, {
+						status: 200,
+						headers: {
+							"Content-Type": "application/octet-stream",
+							"Content-Length": String(obj.size),
+							"Cache-Control": "private, max-age=31536000, immutable",
+							ETag: `"${asset.sha256}"`,
+						},
+					});
+				}
 			}
 		}
 
@@ -681,6 +778,44 @@ export class BuildDistributor {
 				ETag: `"${asset.sha256}"`,
 			},
 		});
+	}
+
+	/**
+	 * Serves a managed system artifact (such as `cladefs/<tag>/<asset>`) from
+	 * BUILDS_BUCKET under `artifacts/<key>`.
+	 */
+	async serveArtifact(rawPath: string, method = "GET"): Promise<Response> {
+		if (method !== "GET" && method !== "HEAD") {
+			return new Response("Method Not Allowed", {
+				status: 405,
+				headers: { Allow: "GET, HEAD" },
+			});
+		}
+		const key = normalizeArtifactKey(rawPath);
+		if (!key || !this.env.BUILDS_BUCKET) {
+			return new Response("Not Found", { status: 404 });
+		}
+		const r2Key = `artifacts/${key}`;
+		if (method === "HEAD") {
+			const head = await this.env.BUILDS_BUCKET.head(r2Key);
+			if (!head) return new Response("Not Found", { status: 404 });
+			const headers: Record<string, string> = {
+				"Content-Type": "application/octet-stream",
+				"Content-Length": String(head.size),
+				"Cache-Control": "private, max-age=31536000, immutable",
+			};
+			if (head.httpEtag) headers.ETag = head.httpEtag;
+			return new Response(null, { status: 200, headers });
+		}
+		const obj = await this.env.BUILDS_BUCKET.get(r2Key);
+		if (!obj) return new Response("Not Found", { status: 404 });
+		const headers: Record<string, string> = {
+			"Content-Type": "application/octet-stream",
+			"Content-Length": String(obj.size),
+			"Cache-Control": "private, max-age=31536000, immutable",
+		};
+		if (obj.httpEtag) headers.ETag = obj.httpEtag;
+		return new Response(obj.body, { status: 200, headers });
 	}
 }
 

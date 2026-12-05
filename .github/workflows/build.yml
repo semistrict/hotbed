@@ -294,20 +294,17 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           set -euo pipefail
-          TAG=$(gh release view --json tagName --jq '.tagName')
+          TAG=$(gh release view --json tagName --jq '.tagName' 2>/dev/null || true)
           LATEST_BUILD="${TAG#build-}"
-          test -n "$LATEST_BUILD" && [ "$LATEST_BUILD" != "$TAG" ]
-          if [ "$LATEST_BUILD" -gt "${{ github.run_number }}" ]; then
+          if [ -n "$LATEST_BUILD" ] && [ "$LATEST_BUILD" != "$TAG" ] && [ "$LATEST_BUILD" -gt "${{ github.run_number }}" ]; then
             echo "Skipping deploy: newer build-${LATEST_BUILD} is already published (this run is ${{ github.run_number }}); its run deploys the controller"
             echo "skip=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          # The live code's commit is in the message of the version CI deployed.
-          # Changing a Worker secret makes a version of its own with the same
-          # code and no message (annotation workers/triggered_by: secret), so
-          # those are skipped back to the deployment whose version carried the
-          # code; any other version without a commit fails closed.
-          LIVE_VID="" LIVE_MSG="" LIVE_SHA=""
+          # The live code's commit is in the message of the version CI (or
+          # scripts/release-local.sh) deployed. Secret-only versions are skipped
+          # back to the deployment whose version carried the code.
+          LIVE_VID="" LIVE_MSG="" LIVE_SHA="" LIVE_TAG="" LIVE_BUILD=0
           for VID in $(cf workers deployments list --worker hotbed-controller | jq -r '.deployments[].versions[0].version_id'); do
             ANN=$(curl -fsS -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
               "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/workers/scripts/hotbed-controller/versions/${VID}" \
@@ -318,20 +315,33 @@ jobs:
             fi
             LIVE_VID="$VID"
             LIVE_MSG=$(printf '%s' "$ANN" | jq -r '.["workers/message"] // ""')
+            LIVE_TAG=$(printf '%s' "$ANN" | jq -r '.["workers/tag"] // ""')
             LIVE_SHA=$(printf '%s' "$LIVE_MSG" | grep -oE '[0-9a-f]{40}' | head -n1 || true)
+            LIVE_TAG_NUM="${LIVE_TAG#build-}"
+            if [[ "$LIVE_TAG_NUM" =~ ^[0-9]+$ ]]; then
+              LIVE_BUILD="$LIVE_TAG_NUM"
+            fi
             break
           done
           if [ -z "$LIVE_SHA" ]; then
             echo "Could not determine live commit SHA from active deployment ${LIVE_VID:-none} (message: ${LIVE_MSG}); failing closed" >&2
             exit 1
           fi
-          if [ "$LIVE_SHA" != "${{ github.sha }}" ]; then
-            git fetch origin main --quiet
-            if git merge-base --is-ancestor "${{ github.sha }}" "$LIVE_SHA" 2>/dev/null; then
-              echo "Skipping deploy: newer commit ${LIVE_SHA} is already live (this run is ${{ github.sha }})"
-              echo "skip=true" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
+          if [ "$LIVE_SHA" = "${{ github.sha }}" ]; then
+            echo "Skipping deploy: commit ${LIVE_SHA} is already live (build-${LIVE_BUILD}, likely deployed via scripts/release-local.sh)"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$LIVE_BUILD" -ge "${{ github.run_number }}" ]; then
+            echo "Skipping deploy: live controller already runs newer build-${LIVE_BUILD} (this run is ${{ github.run_number }})"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git fetch origin main --quiet
+          if git merge-base --is-ancestor "${{ github.sha }}" "$LIVE_SHA" 2>/dev/null; then
+            echo "Skipping deploy: newer commit ${LIVE_SHA} is already live (this run is ${{ github.sha }})"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
           echo "skip=false" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v4
@@ -347,6 +357,24 @@ jobs:
       - name: Install cf-controller dependencies
         if: steps.guard.outputs.skip != 'true'
         run: pnpm -C cf-controller install --frozen-lockfile
+      - name: Upload release binaries to R2 (hotbed-builds)
+        if: steps.guard.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          gh release download "build-${{ github.run_number }}" -D "$tmp"
+          for f in "$tmp"/*; do
+            name=$(basename "$f")
+            cf r2 objects put "builds/${{ github.run_number }}/${name}" \
+              --bucket-name hotbed-builds \
+              --content-type "application/octet-stream" \
+              --file "$f" >/dev/null
+          done
       - name: Deploy Worker announcing this run's release
         if: steps.guard.outputs.skip != 'true'
         working-directory: cf-controller

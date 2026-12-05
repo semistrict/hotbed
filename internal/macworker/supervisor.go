@@ -22,7 +22,9 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
+	"github.com/semistrict/hotbed/internal/api"
 	"github.com/semistrict/hotbed/internal/cladefsconf"
+	"github.com/semistrict/hotbed/internal/statedir"
 )
 
 // Supervisor runs a Mac's worker for hotbed's daemon: machined, then the
@@ -318,7 +320,7 @@ func (s *Supervisor) Run(ctx context.Context) {
 			}
 			if why != "" && s.machinedUpgradeDue(ctx, &deferredSince, why) {
 				if s.Machined == "" {
-					if _, err := s.Release.Ensure(ctx, s.Paths, s.HTTP); err != nil {
+					if _, err := s.ensureRelease(ctx); err != nil {
 						s.Log.Warn("macworker: prefetch new machined release before upgrade", "want", s.Release.Tag, "err", err)
 						break
 					}
@@ -371,7 +373,7 @@ func (s *Supervisor) startMachined(ctx context.Context, cl *cladefsDaemon) (*chi
 	bin, release, kernel := s.Machined, s.wantRelease(), ""
 	if bin == "" {
 		var err error
-		if bin, err = s.Release.Ensure(ctx, s.Paths, s.HTTP); err != nil {
+		if bin, err = s.ensureRelease(ctx); err != nil {
 			return nil, "", err
 		}
 		release = s.Release.Tag
@@ -423,6 +425,35 @@ func (s *Supervisor) startMachined(ctx context.Context, cl *cladefsDaemon) (*chi
 		case <-wait.C:
 		}
 	}
+}
+
+func (s *Supervisor) ensureRelease(ctx context.Context) (string, error) {
+	ctrlBase, authHC := s.controllerArtifactClient()
+	return s.Release.EnsureFrom(ctx, s.Paths, s.HTTP, ctrlBase, authHC)
+}
+
+// controllerArtifactClient resolves the joined controller's base URL and an
+// authenticated HTTP client so macOS machined binaries and kernels can be
+// downloaded directly from the controller's R2-backed /artifacts/cladefs/
+// route without touching GitHub.
+func (s *Supervisor) controllerArtifactClient() (string, *http.Client) {
+	cfg, err := statedir.Load(s.Paths.Worker)
+	if err != nil || cfg.Worker == nil || strings.TrimSpace(cfg.Worker.Controller) == "" {
+		return "", nil
+	}
+	w := cfg.Worker
+	base, err := api.ControllerBaseURL(w.Controller)
+	if err != nil {
+		return "", nil
+	}
+	var baseClient http.Client
+	if s.HTTP != nil {
+		baseClient = *s.HTTP
+	} else {
+		baseClient = http.Client{Timeout: 10 * time.Minute}
+	}
+	baseClient.Transport = api.AuthRoundTripper(baseClient.Transport, w.Token, w.NodeID, w.Host)
+	return base, &baseClient
 }
 
 func (s *Supervisor) machinedReleasePath() string {

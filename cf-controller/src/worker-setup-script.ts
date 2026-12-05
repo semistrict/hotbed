@@ -191,7 +191,7 @@ export function handleWorkerSetupScript(request: Request, url: URL, env: BuildsE
 			headers: { Allow: "GET, HEAD" },
 		});
 	}
-	const manifest = bakedPublicBuilds(env);
+	const manifest = bakedPublicBuilds(env, url.origin);
 	const script = renderWorkerSetupScript({
 		controller: url.origin,
 		buildNumber: manifest.buildNumber,

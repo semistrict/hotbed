@@ -9,9 +9,11 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 
+	"github.com/semistrict/hotbed/internal/api"
 	"github.com/semistrict/hotbed/internal/statedir"
 )
 
@@ -134,5 +136,100 @@ func TestReleaseEnsureDownloadsPairedKernelAndEnsureConfigPersistsIt(t *testing.
 	}
 	if cfg.Worker.VM.KernelPath != kpath {
 		t.Fatalf("VM.KernelPath after empty kernelPath = %q, want %q", cfg.Worker.VM.KernelPath, kpath)
+	}
+}
+
+func TestReleaseEnsureFromPrefersControllerR2AndFallsBackOnlyOn404(t *testing.T) {
+	machBytes := []byte("#!/bin/sh\necho machined-r2\n")
+	helperBytes := []byte("#!/bin/sh\necho machined-vm-r2\n")
+	kernelBytes := []byte("arm64-kernel-r2")
+
+	var ghHits, ctrlHits atomic.Int32
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ghHits.Add(1)
+		switch r.URL.Path {
+		case "/semistrict/cladefs/releases/download/cladefs-r2test/machined-darwin-arm64":
+			_, _ = w.Write(machBytes)
+		case "/semistrict/cladefs/releases/download/cladefs-r2test/machined-vm-darwin-arm64":
+			_, _ = w.Write(helperBytes)
+		case "/semistrict/cladefs/releases/download/cladefs-r2test/Image-linux-arm64":
+			_, _ = w.Write(kernelBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ghSrv.Close()
+
+	var ctrlMode atomic.Int32 // 0=serve all, 1=404 all, 2=bad sha
+	ctrlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctrlHits.Add(1)
+		if r.Header.Get("Authorization") != "Bearer test-worker-token" {
+			http.Error(w, "unauthorized", http.StatusForbidden)
+			return
+		}
+		if ctrlMode.Load() == 1 {
+			http.NotFound(w, r)
+			return
+		}
+		if ctrlMode.Load() == 2 {
+			_, _ = w.Write([]byte("corrupted-bytes"))
+			return
+		}
+		switch r.URL.Path {
+		case "/artifacts/cladefs/cladefs-r2test/machined-darwin-arm64":
+			_, _ = w.Write(machBytes)
+		case "/artifacts/cladefs/cladefs-r2test/machined-vm-darwin-arm64":
+			_, _ = w.Write(helperBytes)
+		case "/artifacts/cladefs/cladefs-r2test/Image-linux-arm64":
+			_, _ = w.Write(kernelBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ctrlSrv.Close()
+
+	ghURL, _ := url.Parse(ghSrv.URL)
+	ghHC := &http.Client{Transport: rewriteTransport{target: ghURL, base: ghSrv.Client().Transport}}
+	authHC := &http.Client{Transport: api.AuthRoundTripper(ctrlSrv.Client().Transport, "test-worker-token", "n1", "mac")}
+
+	rel := Release{
+		Tag:      "cladefs-r2test",
+		Machined: Asset{Name: "machined-darwin-arm64", SHA256: sha256Hex(machBytes)},
+		Helper:   Asset{Name: "machined-vm-darwin-arm64", SHA256: sha256Hex(helperBytes)},
+		Kernel:   Asset{Name: "Image-linux-arm64", SHA256: sha256Hex(kernelBytes)},
+	}
+
+	// 1. Controller serves all 3 artifacts from R2 -> GitHub never hit.
+	p1 := NewPaths(t.TempDir())
+	bin, err := rel.EnsureFrom(context.Background(), p1, ghHC, ctrlSrv.URL, authHC)
+	if err != nil {
+		t.Fatalf("EnsureFrom controller hit: %v", err)
+	}
+	if got := readFile(t, bin); got != string(machBytes) {
+		t.Fatalf("machined = %q, want %q", got, machBytes)
+	}
+	if ctrlHits.Load() != 3 || ghHits.Load() != 0 {
+		t.Fatalf("hits = (ctrl=%d, gh=%d), want (3, 0)", ctrlHits.Load(), ghHits.Load())
+	}
+
+	// 2. Controller returns 404 -> falls back cleanly to GitHub.
+	ctrlMode.Store(1)
+	p2 := NewPaths(t.TempDir())
+	if _, err := rel.EnsureFrom(context.Background(), p2, ghHC, ctrlSrv.URL, authHC); err != nil {
+		t.Fatalf("EnsureFrom 404 fallback: %v", err)
+	}
+	if ghHits.Load() != 3 {
+		t.Fatalf("ghHits after 404 fallback = %d, want 3", ghHits.Load())
+	}
+
+	// 3. Controller returns wrong SHA-256 -> fails hard without falling back to GitHub.
+	ctrlMode.Store(2)
+	p3 := NewPaths(t.TempDir())
+	_, err = rel.EnsureFrom(context.Background(), p3, ghHC, ctrlSrv.URL, authHC)
+	if err == nil || !strings.Contains(err.Error(), "SHA-256") {
+		t.Fatalf("EnsureFrom corrupted controller payload = %v, want SHA-256 error", err)
+	}
+	if ghHits.Load() != 3 {
+		t.Fatalf("ghHits after checksum mismatch = %d, want 3 (must not fall back)", ghHits.Load())
 	}
 }

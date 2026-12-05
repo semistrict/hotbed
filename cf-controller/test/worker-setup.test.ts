@@ -109,6 +109,57 @@ describe("GET /worker-setup.sh", () => {
 		expect(postRes.headers.get("Allow")).toBe("GET, HEAD");
 	});
 
+	it("serves R2-backed /builds/public/ URLs when BUILDS_BUCKET is bound and UPDATES_REPO is unset", async () => {
+		const testEnv: ControllerEnv = {
+			...(env as unknown as ControllerEnv),
+			UPDATES_REPO: "",
+			GITHUB_TOKEN: "",
+			CONTROLLER_BUILD_NUMBER: "510",
+			CONTROLLER_BUILD_SHA256SUMS: SAMPLE_SUMS,
+		};
+		const bytes = new TextEncoder().encode("r2-hotbed-linux-amd64-binary");
+		await testEnv.BUILDS_BUCKET!.put("builds/510/hotbed-linux-amd64", bytes);
+
+		const scriptRes = await worker.fetch(
+			new Request("https://hotbed.example.com/worker-setup.sh"),
+			testEnv,
+		);
+		expect(scriptRes.status).toBe(200);
+		const body = await scriptRes.text();
+		expect(body).toContain("local PREFER_AUTH_BUILD=1");
+		expect(body).toContain("https://hotbed.example.com/builds/public/510/hotbed-linux-amd64");
+		expect(body).not.toContain("github.com");
+
+		const headRes = await worker.fetch(
+			new Request("https://hotbed.example.com/builds/public/510/hotbed-linux-amd64", {
+				method: "HEAD",
+			}),
+			testEnv,
+		);
+		expect(headRes.status).toBe(200);
+		expect(headRes.headers.get("Content-Length")).toBe(String(bytes.byteLength));
+		expect(headRes.headers.get("ETag")).toBe(`"${AMD64_SHA}"`);
+
+		const getRes = await worker.fetch(
+			new Request("https://hotbed.example.com/builds/public/510/hotbed-linux-amd64"),
+			testEnv,
+		);
+		expect(getRes.status).toBe(200);
+		expect(await getRes.text()).toBe("r2-hotbed-linux-amd64-binary");
+
+		// Wrong build number or non-platform asset is rejected with 404.
+		const wrongBuild = await worker.fetch(
+			new Request("https://hotbed.example.com/builds/public/509/hotbed-linux-amd64"),
+			testEnv,
+		);
+		expect(wrongBuild.status).toBe(404);
+		const guestdRes = await worker.fetch(
+			new Request("https://hotbed.example.com/builds/public/510/hotbed-guestd-linux-amd64"),
+			testEnv,
+		);
+		expect(guestdRes.status).toBe(404);
+	});
+
 	it("rejects invalid controller origins in renderWorkerSetupScript", () => {
 		expect(() =>
 			renderWorkerSetupScript({

@@ -996,14 +996,27 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 		if (admin) return admin;
 
 		// Binary build downloads (/builds/{build}/{asset})
-		if (pathname.startsWith("/builds/") && request.method === "GET") {
+		if (
+			pathname.startsWith("/builds/") &&
+			(request.method === "GET" || request.method === "HEAD")
+		) {
 			const caller = await this.authOr(request, 403, { allowJoinToken: true });
 			if (caller instanceof Response) return caller;
 			const parts = pathname.slice("/builds/".length).split("/");
 			if (parts.length !== 2 || !/^\d+$/.test(parts[0]) || !parts[1]) {
 				return new Response("Not Found", { status: 404 });
 			}
-			return this.builds.serveAsset(Number(parts[0]), parts[1]);
+			return this.builds.serveAsset(Number(parts[0]), parts[1], request.method);
+		}
+
+		// Managed artifact downloads (/artifacts/{namespace}/{tag}/{asset}, served from R2)
+		if (
+			pathname.startsWith("/artifacts/") &&
+			(request.method === "GET" || request.method === "HEAD")
+		) {
+			const caller = await this.authOr(request, 403, { allowJoinToken: true });
+			if (caller instanceof Response) return caller;
+			return this.builds.serveArtifact(pathname.slice("/artifacts/".length), request.method);
 		}
 
 		// Board attachment downloads (/board/attachments/{id})

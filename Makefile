@@ -1,5 +1,8 @@
 # The hotbed binary does not embed the UI: the cf-controller Worker serves ui/dist.
-.PHONY: build ui sqlc proto skills test dev-cockpit
+.PHONY: build ui sqlc proto skills test dev-cockpit release-local
+
+release-local:
+	./scripts/release-local.sh
 
 build:
 	go build -o bin/hotbed ./cmd/hotbed

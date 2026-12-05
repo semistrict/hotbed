@@ -1599,6 +1599,132 @@ describe("BuildDistributor pinned controller version and placement semantics", (
 		expect(privBuild?.path).toBe("/builds/172/hotbed-linux-amd64");
 		const refreshed = await priv.refreshIfStale(Date.now(), true);
 		expect(refreshed?.buildNumber).toBe(172);
+
+		// R2-backed local releases (BUILDS_BUCKET bound, UPDATES_REPO unset) omit GitHub
+		// downloadUrl and serve /builds/ and /artifacts/ straight from R2 without GitHub.
+		const r2Bucket = env.BUILDS_BUCKET;
+		const r2Bin = new TextEncoder().encode("r2-local-build-533-binary");
+		const r2Cladefs = new TextEncoder().encode("r2-cladefs-machined-binary");
+		await r2Bucket.put("builds/533/hotbed-linux-amd64", r2Bin);
+		await r2Bucket.put("artifacts/cladefs/cladefs-test1234/machined-linux-amd64", r2Cladefs);
+
+		const r2Dist = new BuildDistributor(
+			{
+				UPDATES_REPO: "",
+				BUILDS_BUCKET: r2Bucket,
+				CONTROLLER_BUILD_NUMBER: "533",
+				CONTROLLER_BUILD_SHA256SUMS: [
+					`${amd64Sum}  hotbed-linux-amd64`,
+					`${guestdSum}  hotbed-guestd-linux-arm64`,
+				].join("\n"),
+			},
+			kv,
+		);
+		const r2Build = r2Dist.buildFor("linux", "amd64");
+		expect(r2Build?.downloadUrl).toBe("");
+		expect(r2Build?.path).toBe("/builds/533/hotbed-linux-amd64");
+		expect(r2Dist.needsImmediateRefresh(Date.now())).toBe(false);
+		expect(r2Dist.needsBackgroundRefresh()).toBe(false);
+
+		const servedHead = await r2Dist.serveAsset(533, "hotbed-linux-amd64", "HEAD");
+		expect(servedHead.status).toBe(200);
+		expect(servedHead.headers.get("Content-Length")).toBe(String(r2Bin.byteLength));
+		const servedGet = await r2Dist.serveAsset(533, "hotbed-linux-amd64", "GET");
+		expect(servedGet.status).toBe(200);
+		expect(await servedGet.text()).toBe("r2-local-build-533-binary");
+
+		// /artifacts/ route requires auth (owner, worker, or join token) and validates key paths.
+		const unauthArt = await SELF.fetch(
+			"https://controller.test/artifacts/cladefs/cladefs-test1234/machined-linux-amd64",
+		);
+		expect(unauthArt.status).toBe(403);
+
+		const joinArt = await SELF.fetch(
+			"https://controller.test/artifacts/cladefs/cladefs-test1234/machined-linux-amd64",
+			{ headers: { Authorization: `Bearer ${JOIN_TOKEN}` } },
+		);
+		expect(joinArt.status).toBe(200);
+		expect(await joinArt.text()).toBe("r2-cladefs-machined-binary");
+
+		const headArt = await SELF.fetch(
+			"https://controller.test/artifacts/cladefs/cladefs-test1234/machined-linux-amd64",
+			{ method: "HEAD", headers: { Authorization: `Bearer ${OWNER_TOKEN}` } },
+		);
+		expect(headArt.status).toBe(200);
+		expect(headArt.headers.get("Content-Length")).toBe(String(r2Cladefs.byteLength));
+
+		const badPathArt = await SELF.fetch(
+			"https://controller.test/artifacts/cladefs/..%2Fsecret/machined",
+			{ headers: { Authorization: `Bearer ${OWNER_TOKEN}` } },
+		);
+		expect(badPathArt.status).toBe(404);
+
+		// /artifacts/ writes require org-admin auth (join token / unauthenticated rejected)
+		// and support both single-shot PUT and R2 multipart upload for >100 MiB binaries.
+		const joinPut = await SELF.fetch(
+			"https://controller.test/artifacts/cladefs/cladefs-test1234/uploaded.bin",
+			{
+				method: "PUT",
+				headers: { Authorization: `Bearer ${JOIN_TOKEN}` },
+				body: "nope",
+			},
+		);
+		expect(joinPut.status).toBe(401);
+
+		const singlePut = await SELF.fetch(
+			"https://controller.test/artifacts/cladefs/cladefs-test1234/uploaded.bin",
+			{
+				method: "PUT",
+				headers: { Authorization: `Bearer ${OWNER_TOKEN}` },
+				body: "single-put-payload",
+			},
+		);
+		expect(singlePut.status).toBe(201);
+		const readSingle = await SELF.fetch(
+			"https://controller.test/artifacts/cladefs/cladefs-test1234/uploaded.bin",
+			{ headers: { Authorization: `Bearer ${JOIN_TOKEN}` } },
+		);
+		expect(readSingle.status).toBe(200);
+		expect(await readSingle.text()).toBe("single-put-payload");
+
+		const startMp = await SELF.fetch(
+			"https://controller.test/artifacts/cladefs/cladefs-test1234/multipart.bin?uploads",
+			{ method: "POST", headers: { Authorization: `Bearer ${OWNER_TOKEN}` } },
+		);
+		expect(startMp.status).toBe(201);
+		const { uploadId } = (await startMp.json()) as { uploadId: string };
+		expect(uploadId).toBeTruthy();
+
+		const partRes = await SELF.fetch(
+			`https://controller.test/artifacts/cladefs/cladefs-test1234/multipart.bin?uploadId=${encodeURIComponent(uploadId)}&partNumber=1`,
+			{
+				method: "PUT",
+				headers: { Authorization: `Bearer ${OWNER_TOKEN}` },
+				body: "multipart-chunk-payload",
+			},
+		);
+		expect(partRes.status).toBe(200);
+		const partMeta = (await partRes.json()) as { partNumber: number; etag: string };
+
+		const doneMp = await SELF.fetch(
+			`https://controller.test/artifacts/cladefs/cladefs-test1234/multipart.bin?uploadId=${encodeURIComponent(uploadId)}`,
+			{
+				method: "POST",
+				headers: {
+					Authorization: `Bearer ${OWNER_TOKEN}`,
+					"Content-Type": "application/json",
+				},
+				body: JSON.stringify({ parts: [{ partNumber: partMeta.partNumber, etag: partMeta.etag }] }),
+			},
+		);
+		expect(doneMp.status).toBe(200);
+
+		const readMp = await SELF.fetch(
+			"https://controller.test/artifacts/cladefs/cladefs-test1234/multipart.bin",
+			{ headers: { Authorization: `Bearer ${JOIN_TOKEN}` } },
+		);
+		expect(readMp.status).toBe(200);
+		expect(await readMp.text()).toBe("multipart-chunk-payload");
 	});
 });
 
