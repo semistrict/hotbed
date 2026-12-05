@@ -27,6 +27,31 @@ func sha256HexBytes(b []byte) string {
 	return hex.EncodeToString(s[:])
 }
 
+func TestSetCladefsTOMLPeerSite(t *testing.T) {
+	// 1. Standalone config with no [peers] section: appends [peers] + site only (zero ingress).
+	noPeers := "[bucket]\nurl = \"s3://hotbed-cladefs\"\n"
+	got, changed := setCladefsTOMLPeerSite(noPeers, "vultr-cdg")
+	if !changed || !strings.Contains(got, "[peers]\nsite = \"vultr-cdg\"\n") || strings.Contains(got, "address =") {
+		t.Fatalf("append [peers].site = (%v):\n%s", changed, got)
+	}
+	if _, changed2 := setCladefsTOMLPeerSite(got, "vultr-cdg"); changed2 {
+		t.Fatalf("second apply should be idempotent")
+	}
+
+	// 2. Existing [peers] without site: inserts site right under [peers].
+	withPeers := "[peers]\naddress = \"100.73.156.10:9185\"\ntls_dir = \"/etc/cladefs/peer-tls\"\n"
+	got, changed = setCladefsTOMLPeerSite(withPeers, "home-lan")
+	if !changed || !strings.Contains(got, "[peers]\nsite = \"home-lan\"\naddress = \"100.73.156.10:9185\"\n") {
+		t.Fatalf("insert site into [peers] = (%v):\n%s", changed, got)
+	}
+
+	// 3. Existing [peers] with old site: replaces in place.
+	got, changed = setCladefsTOMLPeerSite(got, "home-lan-2")
+	if !changed || !strings.Contains(got, "site = \"home-lan-2\"") || strings.Contains(got, "\"home-lan\"") {
+		t.Fatalf("update existing site = (%v):\n%s", changed, got)
+	}
+}
+
 func newTestUpgradeServer(t *testing.T, files map[string][]byte) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

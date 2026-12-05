@@ -10,7 +10,9 @@ import (
 	"os/exec"
 	goruntime "runtime"
 	"sort"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/semistrict/hotbed/internal/api"
@@ -38,6 +40,8 @@ type SystemUpgradeOps struct {
 	CladefsdBin string
 	// ManagedUnitFiles overrides managedMachinedUnitFiles in tests.
 	ManagedUnitFiles []string
+	// CladefsTOML overrides /etc/cladefs/cladefs.toml in tests.
+	CladefsTOML string
 }
 
 // cladefsdBinaryNewerThanService reports whether binPath on disk was written
@@ -73,6 +77,92 @@ func (e *Engine) isSystemUpgrading() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.systemUpgrading
+}
+
+// setCladefsTOMLPeerSite ensures [peers].site = "<site>" is present in a
+// cladefs.toml document, returning the updated text and whether it changed.
+func setCladefsTOMLPeerSite(raw, site string) (string, bool) {
+	site = strings.TrimSpace(site)
+	if site == "" {
+		return raw, false
+	}
+	wantLine := "site = " + strconv.Quote(site)
+	lines := strings.Split(raw, "\n")
+	inPeers := false
+	peersHeaderIdx := -1
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") && !strings.HasPrefix(trimmed, "[[") {
+			inPeers = trimmed == "[peers]"
+			if inPeers && peersHeaderIdx < 0 {
+				peersHeaderIdx = i
+			}
+			continue
+		}
+		if !inPeers || trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if k, _, ok := strings.Cut(trimmed, "="); ok && strings.TrimSpace(k) == "site" {
+			if trimmed == wantLine {
+				return raw, false
+			}
+			lines[i] = wantLine
+			return strings.Join(lines, "\n"), true
+		}
+	}
+	if peersHeaderIdx >= 0 {
+		out := make([]string, 0, len(lines)+1)
+		out = append(out, lines[:peersHeaderIdx+1]...)
+		out = append(out, wantLine)
+		out = append(out, lines[peersHeaderIdx+1:]...)
+		return strings.Join(out, "\n"), true
+	}
+	var b strings.Builder
+	b.WriteString(raw)
+	if raw != "" && !strings.HasSuffix(raw, "\n") {
+		b.WriteByte('\n')
+	}
+	if raw != "" && !strings.HasSuffix(raw, "\n\n") {
+		b.WriteByte('\n')
+	}
+	b.WriteString("[peers]\n")
+	b.WriteString(wantLine)
+	b.WriteByte('\n')
+	return b.String(), true
+}
+
+// syncCladefsTOMLPeerSite checks (and when apply is true, atomically updates)
+// [peers].site in path while preserving file mode and ownership.
+func syncCladefsTOMLPeerSite(path, site string, apply bool) (bool, error) {
+	if strings.TrimSpace(path) == "" || strings.TrimSpace(site) == "" {
+		return false, nil
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return false, err
+	}
+	updated, changed := setCladefsTOMLPeerSite(string(raw), site)
+	if !changed || !apply {
+		return changed, nil
+	}
+	mode := info.Mode().Perm()
+	if mode == 0 {
+		mode = 0o640
+	}
+	if err := writeFileAtomic(path, []byte(updated), mode); err != nil {
+		return false, err
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		_ = os.Chown(path, int(st.Uid), int(st.Gid))
+	}
+	return true, nil
 }
 
 // UpgradeSystem executes an explicit, disruptive host cladefs/system runtime
@@ -185,8 +275,20 @@ func (e *Engine) UpgradeSystem(ctx context.Context, req *pb.WorkerUpgradeSystemR
 
 	cladefsdStale := !cladefsdChanged && stagedCladefsd != "" && e.cladefsdBinaryNewerThanService(ctx, cladefsdBin, cladefsdService)
 	backend := e.cladefs()
-	needRestart := (cladefsdChanged || cladefsdStale || req.GetForce()) && (backend != nil || (e.cfg.SystemUpgradeOps != nil && e.cfg.SystemUpgradeOps.RestartService != nil))
-	needAnyChange := cladefsdChanged || fcChanged || kernelChanged || needRestart
+	cladefsTOML := linuxCladefsTOMLPath
+	if e.cfg.SystemUpgradeOps != nil && e.cfg.SystemUpgradeOps.CladefsTOML != "" {
+		cladefsTOML = e.cfg.SystemUpgradeOps.CladefsTOML
+	}
+	wantPeerSite := ""
+	if backend != nil {
+		wantPeerSite = strings.TrimSpace(backend.PeerSite())
+	}
+	peerSiteChanged, err := syncCladefsTOMLPeerSite(cladefsTOML, wantPeerSite, false)
+	if err != nil {
+		slog.Warn("inspect cladefs.toml peer site", "path", cladefsTOML, "err", err)
+	}
+	needRestart := (cladefsdChanged || cladefsdStale || peerSiteChanged || req.GetForce()) && (backend != nil || (e.cfg.SystemUpgradeOps != nil && e.cfg.SystemUpgradeOps.RestartService != nil))
+	needAnyChange := cladefsdChanged || fcChanged || kernelChanged || peerSiteChanged || needRestart
 
 	if !needAnyChange {
 		res.Status = "up-to-date"
@@ -215,7 +317,7 @@ func (e *Engine) UpgradeSystem(ctx context.Context, req *pb.WorkerUpgradeSystemR
 	if e.cfg.SystemUpgradeOps != nil && e.cfg.SystemUpgradeOps.InstallFile != nil {
 		installFn = e.cfg.SystemUpgradeOps.InstallFile
 	}
-	err := e.drainCladefsd(ctx, res, cladefsdService, needRestart, func() error {
+	err = e.drainCladefsd(ctx, res, cladefsdService, needRestart, func() error {
 		if cladefsdChanged {
 			if err := installFn(stagedCladefsd, cladefsdBin, res.CladefsdSha256, 0o755); err != nil {
 				return fmt.Errorf("install cladefsd to %s: %w", cladefsdBin, err)
@@ -232,6 +334,11 @@ func (e *Engine) UpgradeSystem(ctx context.Context, req *pb.WorkerUpgradeSystemR
 			e.cfg.VM.SetKernelPath(stagedKernel)
 			_ = artifacts.SaveActiveKernel(arch, stagedKernel)
 			res.KernelUpdated = true
+		}
+		if peerSiteChanged {
+			if _, err := syncCladefsTOMLPeerSite(cladefsTOML, wantPeerSite, true); err != nil {
+				return fmt.Errorf("reconcile %s [peers].site: %w", cladefsTOML, err)
+			}
 		}
 		return nil
 	})
