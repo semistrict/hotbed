@@ -10021,7 +10021,7 @@ message PersistentAgent {
   // (useful for inspecting prior context via `t3_thread_read`).
   string previous_t3code_thread_id = 19;
   // Immediate follow-up instruction for the calling T3 Code thread (e.g. to
-  // rename itself to match the persistent agent's identity). Response-only.
+  // retitle itself to match the persistent agent's identity). Response-only.
   optional string reminder = 20;
 }
 

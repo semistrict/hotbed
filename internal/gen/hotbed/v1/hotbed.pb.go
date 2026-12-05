@@ -50041,7 +50041,7 @@ type PersistentAgent struct {
 	// (useful for inspecting prior context via `t3_thread_read`).
 	PreviousT3CodeThreadId string `protobuf:"bytes,19,opt,name=previous_t3code_thread_id,json=previousT3codeThreadId,proto3" json:"previous_t3code_thread_id,omitempty"`
 	// Immediate follow-up instruction for the calling T3 Code thread (e.g. to
-	// rename itself to match the persistent agent's identity). Response-only.
+	// retitle itself to match the persistent agent's identity). Response-only.
 	Reminder      *string `protobuf:"bytes,20,opt,name=reminder,proto3,oneof" json:"reminder,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

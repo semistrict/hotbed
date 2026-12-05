@@ -50,8 +50,8 @@ func TestPersistentAgentLifecycleBriefingAndMessaging(t *testing.T) {
 	if a1.CockpitUrl == "" || !strings.HasSuffix(a1.CockpitUrl, "/agents/1") {
 		t.Errorf("a1 cockpitUrl = %q, want suffix /agents/1", a1.CockpitUrl)
 	}
-	if !strings.Contains(a1.GetReminder(), "t3_thread_update") || !strings.Contains(a1.GetReminder(), `"Storage Expert"`) {
-		t.Errorf("a1 reminder = %q, want t3_thread_update rename instruction", a1.GetReminder())
+	if !strings.Contains(a1.GetReminder(), "retitle") || !strings.Contains(a1.GetReminder(), "t3_thread_update") || !strings.Contains(a1.GetReminder(), `"Storage Expert"`) {
+		t.Errorf("a1 reminder = %q, want retitle instruction with t3_thread_update", a1.GetReminder())
 	}
 
 	// Upsert via `agent set` on the same T3 thread updates in place rather than duplicating.
@@ -225,8 +225,8 @@ func TestPersistentAgentLifecycleBriefingAndMessaging(t *testing.T) {
 	if taken.AvatarSeed != "CladeFS Storage Expert:thread-storage" {
 		t.Fatalf("taken.AvatarSeed = %q, want preserved seed from prior thread", taken.AvatarSeed)
 	}
-	if !strings.Contains(taken.GetReminder(), "t3_thread_update") || !strings.Contains(taken.GetReminder(), `"CladeFS Storage Expert"`) || !strings.Contains(taken.GetReminder(), "thread-storage") {
-		t.Errorf("taken reminder = %q, want rename + previous thread handoff instructions", taken.GetReminder())
+	if !strings.Contains(taken.GetReminder(), "retitle") || !strings.Contains(taken.GetReminder(), "t3_thread_update") || !strings.Contains(taken.GetReminder(), `"CladeFS Storage Expert"`) || !strings.Contains(taken.GetReminder(), "thread-storage") {
+		t.Errorf("taken reminder = %q, want retitle + previous thread handoff instructions", taken.GetReminder())
 	}
 
 	// 9. Archive (`agent clear` alias) removes agent from active roster & briefing;

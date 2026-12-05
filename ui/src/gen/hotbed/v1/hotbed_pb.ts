@@ -26532,7 +26532,7 @@ export type PersistentAgent = Message<"hotbed.v1.PersistentAgent"> & {
 
   /**
    * Immediate follow-up instruction for the calling T3 Code thread (e.g. to
-   * rename itself to match the persistent agent's identity). Response-only.
+   * retitle itself to match the persistent agent's identity). Response-only.
    *
    * @generated from field: optional string reminder = 20;
    */
