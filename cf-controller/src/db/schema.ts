@@ -1030,3 +1030,36 @@ export const ciBlobs = sqliteTable(
 	},
 	(t) => [index("ci_blobs_run").on(t.runId, t.kind), index("ci_blobs_expiry").on(t.expiresAt)],
 );
+
+export const ciWorkflows = sqliteTable(
+	"ci_workflows",
+	{
+		id: text("id").primaryKey(),
+		project: text("project").notNull(),
+		name: text("name").notNull(),
+		repo: text("repo").notNull().default(""),
+		workflowName: text("workflow_name").notNull(),
+		workflowFile: text("workflow_file").notNull().default(""),
+		workflowYaml: text("workflow_yaml").notNull(),
+		defaultRef: text("default_ref").notNull().default("refs/heads/main"),
+		pushBranchesJson: text("push_branches_json").notNull().default("[]"),
+		pushTagsJson: text("push_tags_json").notNull().default("[]"),
+		pullRequest: integer("pull_request").notNull().default(0),
+		cronsJson: text("crons_json").notNull().default("[]"),
+		workflowDispatch: integer("workflow_dispatch").notNull().default(1),
+		paused: integer("paused").notNull().default(0),
+		keepOnFail: integer("keep_on_fail").notNull().default(1),
+		jobCount: integer("job_count").notNull().default(0),
+		matrixJobCount: integer("matrix_job_count").notNull().default(0),
+		jobKeysJson: text("job_keys_json").notNull().default("[]"),
+		nextAt: integer("next_at").notNull().default(0),
+		lastRunId: text("last_run_id").notNull().default(""),
+		lastRunAt: integer("last_run_at").notNull().default(0),
+		createdAt: integer("created_at").notNull(),
+		updatedAt: integer("updated_at").notNull(),
+	},
+	(t) => [
+		uniqueIndex("ci_workflows_project_name").on(t.project, t.name),
+		index("ci_workflows_next").on(t.paused, t.nextAt),
+	],
+);

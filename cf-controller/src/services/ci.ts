@@ -14,11 +14,13 @@ import {
 	computeDownstreamSet,
 	computeUpstreamSet,
 	formatMatrixLabel,
+	interpolateMatrixExpr,
 	parseWorkflowPlan,
 	type ParsedWorkflow,
 } from "../ci-yaml.ts";
 import { getCaller } from "../connect-adapter.ts";
 import type { ControllerContext } from "../context.ts";
+import { parseCron } from "../cron.ts";
 import { ErrorCode, codeOf, fromUnknownError, hotbedError } from "../errors.ts";
 import { GC_BUCKET_NAME } from "../gc-schedule.ts";
 import {
@@ -31,6 +33,7 @@ import {
 	CIRunSchema,
 	CIService,
 	CIStepSchema,
+	CIWorkflowSchema,
 	CommandState,
 	CreateWorkspaceRequestSchema,
 	DaemonLogLevel,
@@ -38,26 +41,30 @@ import {
 	GetCILogResponseSchema,
 	GetCIOutputResponseSchema,
 	ListCIRunsResponseSchema,
+	ListCIWorkflowsResponseSchema,
 	PlacementSchema,
 	PutCIBlobResponseSchema,
 	ReportCIJobResultResponseSchema,
 	RunCommandRequestSchema,
 	StopCommandRequestSchema,
 	SweepCIObjectsResponseSchema,
+	UnregisterCIWorkflowResponseSchema,
 	type CIAnnotation,
 	type CIBlob,
 	type CIJob,
 	type CIRun,
 	type CIRunDetail,
 	type CIStep,
+	type CIWorkflow,
 } from "../gen/hotbed/v1/hotbed_pb.ts";
 import { randomHex } from "../ids.ts";
 import { listedProject } from "../project-scope.ts";
-import type { CIBlobRow, CIJobOverrides, CIJobRow, CIRunRow } from "../store/ci.ts";
+import type { CIBlobRow, CIJobOverrides, CIJobRow, CIRunRow, CIWorkflowRow } from "../store/ci.ts";
 import type { WorkspaceHelpers } from "./workspaces.ts";
 
 const RESULT_MARKER = "::hotbed-ci-result::";
 const DEFAULT_TTL_MS = DEFAULT_CI_TTL_DAYS * 86_400_000;
+const WORKFLOW_SLUG_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 
 export interface CIRunner {
 	tickCI(): Promise<void>;
@@ -131,6 +138,36 @@ export function createCIService(
 	function sanitizeKey(s: string): string {
 		const cleaned = s.replace(/[^a-zA-Z0-9._-]+/g, "_").replace(/^[_.]+|[_.]+$/g, "");
 		return cleaned || "item";
+	}
+
+	function inferArchFromRunsOn(runsOn: string): string {
+		const low = runsOn.toLowerCase();
+		if (
+			low.includes("arm64") ||
+			low.includes("aarch64") ||
+			low.includes("-arm") ||
+			low.includes("macos") ||
+			low.includes("darwin")
+		) {
+			return "arm64";
+		}
+		if (low.includes("amd64") || low.includes("x86_64") || low.includes("ubuntu")) {
+			return "amd64";
+		}
+		return "";
+	}
+
+	function computeNextCronAt(crons: readonly string[], nowMs: number, paused: boolean): number {
+		let earliest = 0;
+		for (const expr of crons) {
+			const parsed = parseCron(expr, nowMs);
+			if (paused) continue;
+			const next = parsed.next(nowMs);
+			if (next !== null && (earliest === 0 || next < earliest)) {
+				earliest = next;
+			}
+		}
+		return paused ? 0 : earliest;
 	}
 
 	function parseEnvKV(entries: readonly string[]): Record<string, string> {
@@ -380,7 +417,7 @@ export function createCIService(
 					repo: run.repo,
 					waitForCapacity: true,
 					placement: create(PlacementSchema, {
-						arch: overrides.arch ?? "",
+						arch: overrides.arch || inferArchFromRunsOn(job.runsOn),
 						runtime: overrides.vmCpus || overrides.vmMemoryBytes ? "vm" : "",
 						vmCpus: overrides.vmCpus ?? 0,
 						vmMemoryBytes: BigInt(overrides.vmMemoryBytes ?? 0),
@@ -649,6 +686,51 @@ export function createCIService(
 	}
 
 	async function tickCI(): Promise<void> {
+		const nowMs = ctrl.now();
+		// 1. Fire any registered CI workflows whose scheduled cron slot is due.
+		for (const wf of ctrl.store.ci.dueWorkflows(nowMs)) {
+			const crons = parseJsonObject<string[]>(wf.cronsJson, []);
+			let nextAt = 0;
+			try {
+				nextAt = computeNextCronAt(crons, nowMs + 1000, Boolean(wf.paused));
+			} catch {
+				nextAt = 0;
+			}
+			// Advance nextAt before launching so a slow/failing launch never double-fires.
+			ctrl.store.ci.updateWorkflow(wf.id, { nextAt, updatedAt: nowMs });
+			try {
+				const plan = parseWorkflowPlan(wf.workflowYaml, wf.workflowFile || wf.name);
+				const run = createAndLaunchRun({
+					plan,
+					rawYaml: wf.workflowYaml,
+					project: wf.project,
+					repo: wf.repo,
+					workflowFile: wf.workflowFile,
+					ref: wf.defaultRef || "refs/heads/main",
+					sha: "",
+					event: "schedule",
+					actor: "schedule",
+					jobFilter: "",
+					extraEnv: {},
+					keepOnFail: Boolean(wf.keepOnFail),
+					keepWorkspace: false,
+				});
+				ctrl.store.ci.updateWorkflow(wf.id, {
+					lastRunId: run.id,
+					lastRunAt: nowMs,
+					updatedAt: nowMs,
+				});
+			} catch (err) {
+				ctrl.store.daemonLogs.log(
+					DaemonLogLevel.WARN,
+					"scheduled CI workflow failed to start",
+					{ workflow: `${wf.project}/${wf.name}`, err: fromUnknownError(err).message },
+					nowMs,
+				);
+			}
+		}
+
+		// 2. Advance active CI runs.
 		const active = ctrl.store.ci.activeRuns();
 		for (const run of active) {
 			await advanceRun(run);
@@ -788,6 +870,146 @@ export function createCIService(
 		});
 	}
 
+	function toProtoWorkflow(row: CIWorkflowRow): CIWorkflow {
+		const lastRun = row.lastRunId ? ctrl.store.ci.tryGetRun(row.lastRunId) : undefined;
+		return create(CIWorkflowSchema, {
+			name: row.name,
+			project: row.project,
+			repo: row.repo,
+			workflowName: row.workflowName,
+			workflowFile: row.workflowFile,
+			defaultRef: row.defaultRef,
+			pushBranches: parseJsonObject<string[]>(row.pushBranchesJson, []),
+			pushTags: parseJsonObject<string[]>(row.pushTagsJson, []),
+			pullRequest: Boolean(row.pullRequest),
+			crons: parseJsonObject<string[]>(row.cronsJson, []),
+			workflowDispatch: Boolean(row.workflowDispatch),
+			paused: Boolean(row.paused),
+			keepOnFail: Boolean(row.keepOnFail),
+			jobCount: row.jobCount,
+			matrixJobCount: row.matrixJobCount,
+			jobKeys: parseJsonObject<string[]>(row.jobKeysJson, []),
+			nextAt: BigInt(row.nextAt),
+			lastRunId: row.lastRunId,
+			lastRunStatus: lastRun?.status ?? "",
+			lastRunConclusion: lastRun?.conclusion ?? "",
+			lastRunAt: BigInt(row.lastRunAt),
+			createdAt: BigInt(row.createdAt),
+			updatedAt: BigInt(row.updatedAt),
+		});
+	}
+
+	function createAndLaunchRun(opts: {
+		plan: ParsedWorkflow;
+		rawYaml: string;
+		project: string;
+		repo: string;
+		workflowFile: string;
+		ref: string;
+		sha: string;
+		event: string;
+		actor: string;
+		jobFilter: string;
+		extraEnv: Record<string, string>;
+		keepOnFail: boolean;
+		keepWorkspace: boolean;
+	}): CIRunRow {
+		const { plan } = opts;
+		const allowedKeys = opts.jobFilter.trim()
+			? computeUpstreamSet(plan, opts.jobFilter.trim())
+			: new Set(plan.jobOrder);
+		if (allowedKeys.size === 0) {
+			throw hotbedError(
+				ErrorCode.InvalidArgs,
+				`job "${opts.jobFilter}" not found in workflow "${plan.name}"`,
+			);
+		}
+
+		const nowMs = ctrl.now();
+		const runId = `ci-${randomHex(4)}`;
+		const sessionId = createRunSession(runId, opts.project, plan.name);
+
+		const runRow: CIRunRow = {
+			id: runId,
+			project: opts.project,
+			repo: opts.repo,
+			workflowName: plan.name,
+			workflowFile: opts.workflowFile || "",
+			workflowYaml: opts.rawYaml,
+			ref: opts.ref || "refs/heads/main",
+			sha: opts.sha || "",
+			event: opts.event || "workflow_dispatch",
+			actor: opts.actor || "hotbed",
+			status: "running",
+			conclusion: "",
+			sessionId,
+			keepOnFail: opts.keepOnFail ? 1 : 0,
+			keepWorkspace: opts.keepWorkspace ? 1 : 0,
+			extraEnvJson: JSON.stringify(opts.extraEnv),
+			startedAt: nowMs,
+			endedAt: 0,
+			durationMs: 0,
+			createdAt: nowMs,
+		};
+		ctrl.store.ci.insertRun(runRow);
+
+		// Materialize every DAG node and matrix cell as a queued `ci_jobs` row.
+		for (const jobKey of plan.jobOrder) {
+			if (!allowedKeys.has(jobKey)) continue;
+			const jDef = plan.jobs.get(jobKey)!;
+			const combos = jDef.matrixCombos;
+			for (let idx = 0; idx < combos.length; idx++) {
+				const mat = combos[idx];
+				const hasMatrix = Object.keys(mat).length > 0 && combos.length > 1;
+				const jobId = hasMatrix ? `${runId}/${jobKey}-${idx}` : `${runId}/${jobKey}`;
+				const interpolated = interpolateMatrixExpr(jDef.name, mat, combos.length);
+				const displayName =
+					hasMatrix && interpolated === jDef.name
+						? `${jDef.name} (${formatMatrixLabel(mat)})`
+						: interpolated;
+				const resolvedRunsOn = jDef.runsOn
+					.map((r) => interpolateMatrixExpr(r, mat, combos.length))
+					.join(",");
+				ctrl.store.ci.upsertJob({
+					id: jobId,
+					runId,
+					jobKey,
+					name: displayName,
+					attempt: 1,
+					layer: jDef.layer,
+					status: "queued",
+					conclusion: "",
+					runsOn: resolvedRunsOn,
+					needsJson: JSON.stringify(jDef.needs),
+					matrixJson: JSON.stringify(mat),
+					workspaceId: "",
+					commandId: "",
+					nodeId: "",
+					outputsJson: "{}",
+					stepsJson: "[]",
+					annotationsJson: "[]",
+					summary: "",
+					logObjectKey: "",
+					logBytesRaw: 0,
+					logExpiresAt: 0,
+					keepWorkspace: opts.keepWorkspace ? 1 : 0,
+					overridesJson: "{}",
+					startedAt: 0,
+					endedAt: 0,
+					durationMs: 0,
+					errorMsg: "",
+				});
+			}
+		}
+
+		// Launch root DAG nodes asynchronously so the RPC returns immediately while workspaces spin up.
+		if (opts.repo && ctrl.store.fleet.list().length > 0) {
+			ctrl.waitUntil(advanceRun(runRow));
+		}
+
+		return ctrl.store.ci.getRun(runId);
+	}
+
 	const impl: ServiceImpl<typeof CIService> = {
 		async startCIRun(req, ctx) {
 			const caller = getCaller(ctx.values);
@@ -815,93 +1037,23 @@ export function createCIService(
 				req.checkoutRemote,
 			);
 
-			const allowedKeys = req.jobFilter.trim()
-				? computeUpstreamSet(plan, req.jobFilter.trim())
-				: new Set(plan.jobOrder);
-			if (allowedKeys.size === 0) {
-				throw hotbedError(
-					ErrorCode.InvalidArgs,
-					`job "${req.jobFilter}" not found in workflow "${plan.name}"`,
-				);
-			}
-
-			const nowMs = ctrl.now();
-			const runId = `ci-${randomHex(4)}`;
-			const sessionId = createRunSession(runId, project, plan.name);
-			const extraEnv = parseEnvKV(req.env);
-
-			const runRow: CIRunRow = {
-				id: runId,
+			const run = createAndLaunchRun({
+				plan,
+				rawYaml,
 				project,
 				repo,
-				workflowName: plan.name,
 				workflowFile: req.workflowFile || "",
-				workflowYaml: rawYaml,
 				ref: req.ref || "refs/heads/main",
 				sha: req.sha || "",
 				event: req.event || "workflow_dispatch",
 				actor: caller.login || "hotbed",
-				status: "running",
-				conclusion: "",
-				sessionId,
-				keepOnFail: req.keepOnFail ? 1 : 0,
-				keepWorkspace: req.keepWorkspace ? 1 : 0,
-				extraEnvJson: JSON.stringify(extraEnv),
-				startedAt: nowMs,
-				endedAt: 0,
-				durationMs: 0,
-				createdAt: nowMs,
-			};
-			ctrl.store.ci.insertRun(runRow);
+				jobFilter: req.jobFilter,
+				extraEnv: parseEnvKV(req.env),
+				keepOnFail: req.keepOnFail,
+				keepWorkspace: req.keepWorkspace,
+			});
 
-			// Materialize every DAG node and matrix cell as a queued `ci_jobs` row.
-			for (const jobKey of plan.jobOrder) {
-				if (!allowedKeys.has(jobKey)) continue;
-				const jDef = plan.jobs.get(jobKey)!;
-				const combos = jDef.matrixCombos;
-				for (let idx = 0; idx < combos.length; idx++) {
-					const mat = combos[idx];
-					const hasMatrix = Object.keys(mat).length > 0 && combos.length > 1;
-					const jobId = hasMatrix ? `${runId}/${jobKey}-${idx}` : `${runId}/${jobKey}`;
-					const displayName = hasMatrix ? `${jDef.name} (${formatMatrixLabel(mat)})` : jDef.name;
-					ctrl.store.ci.upsertJob({
-						id: jobId,
-						runId,
-						jobKey,
-						name: displayName,
-						attempt: 1,
-						layer: jDef.layer,
-						status: "queued",
-						conclusion: "",
-						runsOn: jDef.runsOn.join(","),
-						needsJson: JSON.stringify(jDef.needs),
-						matrixJson: JSON.stringify(mat),
-						workspaceId: "",
-						commandId: "",
-						nodeId: "",
-						outputsJson: "{}",
-						stepsJson: "[]",
-						annotationsJson: "[]",
-						summary: "",
-						logObjectKey: "",
-						logBytesRaw: 0,
-						logExpiresAt: 0,
-						keepWorkspace: req.keepWorkspace ? 1 : 0,
-						overridesJson: "{}",
-						startedAt: 0,
-						endedAt: 0,
-						durationMs: 0,
-						errorMsg: "",
-					});
-				}
-			}
-
-			// Launch root DAG nodes asynchronously so StartCIRun returns immediately while workspaces spin up.
-			if (repo && ctrl.store.fleet.list().length > 0) {
-				ctrl.waitUntil(advanceRun(runRow));
-			}
-
-			return toProtoRun(ctrl.store.ci.getRun(runId));
+			return toProtoRun(run);
 		},
 
 		listCIRuns(req) {
@@ -1258,6 +1410,136 @@ export function createCIService(
 				blob: toProtoBlob(meta),
 				data: plain,
 			});
+		},
+
+		registerCIWorkflow(req) {
+			const name = req.name.trim();
+			if (!name || !WORKFLOW_SLUG_RE.test(name)) {
+				throw hotbedError(
+					ErrorCode.InvalidArgs,
+					`workflow name "${name}" must match ${WORKFLOW_SLUG_RE.source}`,
+				);
+			}
+			const rawYaml = req.workflowYaml.trim();
+			if (!rawYaml) {
+				throw hotbedError(
+					ErrorCode.InvalidArgs,
+					"workflow_yaml is required (on CLI pass --workflow path/to/workflow.yml)",
+				);
+			}
+			let plan: ParsedWorkflow;
+			try {
+				plan = parseWorkflowPlan(rawYaml, req.workflowFile || name);
+			} catch (err) {
+				throw hotbedError(
+					ErrorCode.InvalidArgs,
+					`invalid workflow YAML: ${fromUnknownError(err).message}`,
+				);
+			}
+			const { project, repo } = resolveProjectAndRepo(
+				req.project,
+				req.repo,
+				req.sessionId,
+				req.checkoutRemote,
+			);
+			const nowMs = ctrl.now();
+			let nextAt = 0;
+			try {
+				nextAt = computeNextCronAt(plan.triggers.crons, nowMs, req.paused);
+			} catch (err) {
+				throw hotbedError(
+					ErrorCode.InvalidArgs,
+					`invalid schedule cron in workflow: ${fromUnknownError(err).message}`,
+				);
+			}
+			let matrixJobCount = 0;
+			for (const j of plan.jobs.values()) {
+				matrixJobCount += j.matrixCombos.length;
+			}
+			const existing = ctrl.store.ci.tryGetWorkflow(project, name);
+			const id = `${project}/${name}`;
+			ctrl.store.ci.upsertWorkflow({
+				id,
+				project,
+				name,
+				repo,
+				workflowName: plan.name,
+				workflowFile: req.workflowFile || `.github/workflows/${name}.yml`,
+				workflowYaml: rawYaml,
+				defaultRef: req.defaultRef || "refs/heads/main",
+				pushBranchesJson: JSON.stringify(plan.triggers.pushBranches),
+				pushTagsJson: JSON.stringify(plan.triggers.pushTags),
+				pullRequest: plan.triggers.pullRequest ? 1 : 0,
+				cronsJson: JSON.stringify(plan.triggers.crons),
+				workflowDispatch: plan.triggers.workflowDispatch ? 1 : 0,
+				paused: req.paused ? 1 : 0,
+				keepOnFail: req.keepOnFail ? 1 : 0,
+				jobCount: plan.jobOrder.length,
+				matrixJobCount,
+				jobKeysJson: JSON.stringify(plan.jobOrder),
+				nextAt,
+				lastRunId: existing?.lastRunId ?? "",
+				lastRunAt: existing?.lastRunAt ?? 0,
+				createdAt: existing?.createdAt ?? nowMs,
+				updatedAt: nowMs,
+			});
+			return toProtoWorkflow(ctrl.store.ci.getWorkflow(project, name));
+		},
+
+		listCIWorkflows(req) {
+			const project = req.all
+				? ""
+				: listedProject(ctrl, {
+						scope: req.project ? { case: "project", value: req.project } : { case: undefined },
+						sessionId: req.sessionId,
+						remote: req.checkoutRemote,
+					});
+			const rows = ctrl.store.ci.listWorkflows(project);
+			return create(ListCIWorkflowsResponseSchema, {
+				workflows: rows.map(toProtoWorkflow),
+			});
+		},
+
+		triggerCIWorkflow(req, ctx) {
+			const caller = getCaller(ctx.values);
+			const { project } = resolveProjectAndRepo(req.project, "", req.sessionId, req.checkoutRemote);
+			const wf = ctrl.store.ci.getWorkflow(project, req.name.trim());
+			const plan = parseWorkflowPlan(wf.workflowYaml, wf.workflowFile || wf.name);
+			const nowMs = ctrl.now();
+			const run = createAndLaunchRun({
+				plan,
+				rawYaml: wf.workflowYaml,
+				project: wf.project,
+				repo: wf.repo,
+				workflowFile: wf.workflowFile,
+				ref: req.ref.trim() || wf.defaultRef || "refs/heads/main",
+				sha: req.sha.trim(),
+				event: req.event.trim() || "workflow_dispatch",
+				actor: caller.login || "hotbed",
+				jobFilter: req.jobFilter,
+				extraEnv: parseEnvKV(req.env),
+				keepOnFail: Boolean(wf.keepOnFail),
+				keepWorkspace: req.keepWorkspace,
+			});
+			ctrl.store.ci.updateWorkflow(wf.id, {
+				lastRunId: run.id,
+				lastRunAt: nowMs,
+				updatedAt: nowMs,
+			});
+			return toProtoRun(run);
+		},
+
+		unregisterCIWorkflow(req) {
+			const { project } = resolveProjectAndRepo(req.project, "", req.sessionId, req.checkoutRemote);
+			const name = req.name.trim();
+			const deleted = ctrl.store.ci.deleteWorkflow(project, name);
+			if (!deleted) {
+				throw hotbedError(
+					ErrorCode.NotFound,
+					`registered CI workflow "${project}/${name}" not found`,
+				);
+			}
+			return create(UnregisterCIWorkflowResponseSchema, { project, name });
 		},
 	};
 

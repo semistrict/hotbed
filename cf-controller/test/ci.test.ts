@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { gunzipBytes, gzipBytes, sweepCIObjects } from "../src/ci-gc.ts";
-import { computeCriticalPath, computeDownstreamSet, parseWorkflowPlan } from "../src/ci-yaml.ts";
+import {
+	computeCriticalPath,
+	computeDownstreamSet,
+	interpolateMatrixExpr,
+	parseWorkflowPlan,
+} from "../src/ci-yaml.ts";
 
 function fakeR2Bucket(
 	entries: Array<{
@@ -124,6 +129,58 @@ jobs:
       - run: echo b
 `;
 		expect(() => parseWorkflowPlan(bad)).toThrow(/cyclic/);
+	});
+
+	it("parses cladefs-style triggers, cron schedules, block scalar comments, and matrix include expressions", () => {
+		const yml = `
+name: Nightly
+on:
+  push:
+    branches: [main]
+    tags:
+      - 'cladefs-*'
+  pull_request:
+  schedule:
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+jobs:
+  guest-build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Build
+        run: |
+          # shell comment inside block scalar should stay intact
+          echo "hello"
+  guest-suites:
+    name: guest-suites (\${{ matrix.part }}/\${{ strategy.job-total }})
+    needs: guest-build
+    runs-on: \${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - part: 1
+            runner: ubuntu-24.04
+          - part: 2
+            runner: ubuntu-24.04-arm
+    steps:
+      - run: echo run
+`;
+		const plan = parseWorkflowPlan(yml);
+		expect(plan.name).toBe("Nightly");
+		expect(plan.triggers.pushBranches).toEqual(["main"]);
+		expect(plan.triggers.pushTags).toEqual(["cladefs-*"]);
+		expect(plan.triggers.pullRequest).toBe(true);
+		expect(plan.triggers.crons).toEqual(["0 6 * * *"]);
+		expect(plan.triggers.workflowDispatch).toBe(true);
+
+		const suites = plan.jobs.get("guest-suites")!;
+		expect(suites.matrixCombos).toHaveLength(2);
+		expect(interpolateMatrixExpr(suites.name, suites.matrixCombos[0], 2)).toBe(
+			"guest-suites (1/2)",
+		);
+		expect(interpolateMatrixExpr(suites.runsOn[0], suites.matrixCombos[1], 2)).toBe(
+			"ubuntu-24.04-arm",
+		);
 	});
 });
 

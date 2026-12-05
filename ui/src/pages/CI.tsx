@@ -1,6 +1,6 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { Play, Trash2 } from "lucide-react";
+import { Clock, Play, Plus, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -10,7 +10,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
-import { clients, type CIRun } from "../api";
+import { clients, type CIRun, type CIWorkflow } from "../api";
 import { PageTitle } from "../components/PageTitle";
 import { Card, Empty, StatTile } from "../components/Panel";
 import { ProjectTag } from "../components/ProjectTag";
@@ -48,6 +48,8 @@ export function CIPage() {
   const [project] = useProject();
   const qc = useQueryClient();
   const [open, setOpen] = useState(false);
+  const [regOpen, setRegOpen] = useState(false);
+  const [regName, setRegName] = useState("ci");
   const [repo, setRepo] = useState("");
   const [wfFile, setWfFile] = useState(".github/workflows/ci.yml");
   const [wfYaml, setWfYaml] = useState(SAMPLE_WORKFLOW);
@@ -55,6 +57,17 @@ export function CIPage() {
   const [jobFilter, setJobFilter] = useState("");
   const [keepOnFail, setKeepOnFail] = useState(true);
   const [gcMsg, setGcMsg] = useState("");
+
+  const { data: wfData } = useQuery({
+    queryKey: ["ci-workflows", project ?? ""],
+    queryFn: () =>
+      clients.ci.listCIWorkflows({
+        project: project ?? "",
+        all: project === null,
+      }),
+    refetchInterval: 5000,
+    placeholderData: keepPreviousData,
+  });
 
   const { data } = useQuery({
     queryKey: ["ci-runs", project ?? ""],
@@ -66,6 +79,49 @@ export function CIPage() {
       }),
     refetchInterval: 2500,
     placeholderData: keepPreviousData,
+  });
+
+  const registerMut = useMutation({
+    mutationFn: () =>
+      clients.ci.registerCIWorkflow({
+        name: regName.trim(),
+        project: project ?? "",
+        repo: repo.trim(),
+        workflowFile: wfFile.trim(),
+        workflowYaml: wfYaml,
+        defaultRef: ref.trim() || "refs/heads/main",
+        keepOnFail,
+      }),
+    onSuccess: async () => {
+      setRegOpen(false);
+      await qc.invalidateQueries({ queryKey: ["ci-workflows"] });
+    },
+  });
+
+  const triggerMut = useMutation({
+    mutationFn: (wf: CIWorkflow) =>
+      clients.ci.triggerCIWorkflow({
+        name: wf.name,
+        project: wf.project,
+        event: "workflow_dispatch",
+      }),
+    onSuccess: async () => {
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["ci-runs"] }),
+        qc.invalidateQueries({ queryKey: ["ci-workflows"] }),
+      ]);
+    },
+  });
+
+  const unregisterMut = useMutation({
+    mutationFn: (wf: CIWorkflow) =>
+      clients.ci.unregisterCIWorkflow({
+        name: wf.name,
+        project: wf.project,
+      }),
+    onSuccess: async () => {
+      await qc.invalidateQueries({ queryKey: ["ci-workflows"] });
+    },
   });
 
   const startMut = useMutation({
@@ -94,6 +150,7 @@ export function CIPage() {
     },
   });
 
+  const workflows: CIWorkflow[] = wfData?.workflows ?? [];
   const runs: CIRun[] = data?.runs ?? [];
   const active = runs.filter((r) => r.status === "running" || r.status === "queued").length;
   const passed = runs.filter((r) => r.conclusion === "success").length;
@@ -117,6 +174,62 @@ export function CIPage() {
             <Trash2 className="h-3.5 w-3.5" />
             Sweep Expired R2
           </Button>
+          <Dialog open={regOpen} onOpenChange={setRegOpen}>
+            <DialogTrigger render={<Button variant="outline" size="sm" />}>
+              <Plus className="h-3.5 w-3.5" />
+              Register Workflow
+            </DialogTrigger>
+            <DialogContent className="sm:max-w-xl">
+              <DialogHeader>
+                <DialogTitle>Register GitHub-Compatible CI Workflow</DialogTitle>
+              </DialogHeader>
+              <div className="space-y-3 py-2">
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <Label htmlFor="ci-reg-name">Workflow Slug</Label>
+                    <Input id="ci-reg-name" value={regName} onChange={(e) => setRegName(e.target.value)} placeholder="e.g. ci, nightly, hunt" />
+                  </div>
+                  <div className="space-y-1">
+                    <Label htmlFor="ci-reg-file">Workflow File Path</Label>
+                    <Input id="ci-reg-file" value={wfFile} onChange={(e) => setWfFile(e.target.value)} />
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <Label htmlFor="ci-reg-repo">Repo (optional, defaults to project repo)</Label>
+                    <Input id="ci-reg-repo" value={repo} onChange={(e) => setRepo(e.target.value)} placeholder="e.g. cladefs" />
+                  </div>
+                  <div className="space-y-1">
+                    <Label htmlFor="ci-reg-ref">Default Ref</Label>
+                    <Input id="ci-reg-ref" value={ref} onChange={(e) => setRef(e.target.value)} />
+                  </div>
+                </div>
+                <div className="space-y-1">
+                  <Label htmlFor="ci-reg-yaml">Workflow YAML</Label>
+                  <Textarea
+                    id="ci-reg-yaml"
+                    rows={11}
+                    className="font-mono text-xs"
+                    value={wfYaml}
+                    onChange={(e) => setWfYaml(e.target.value)}
+                  />
+                </div>
+                <label className="flex items-center gap-2 text-xs text-muted-foreground">
+                  <Checkbox checked={keepOnFail} onCheckedChange={(v) => setKeepOnFail(Boolean(v))} />
+                  Keep failed workspaces alive for live shell debugging
+                </label>
+                {registerMut.isError && <p className="text-xs text-destructive">{String(registerMut.error)}</p>}
+              </div>
+              <DialogFooter>
+                <Button variant="outline" onClick={() => setRegOpen(false)}>
+                  Cancel
+                </Button>
+                <Button onClick={() => registerMut.mutate()} disabled={registerMut.isPending || !regName.trim() || !wfYaml.trim()}>
+                  Save Workflow
+                </Button>
+              </DialogFooter>
+            </DialogContent>
+          </Dialog>
           <Dialog open={open} onOpenChange={setOpen}>
             <DialogTrigger render={<Button size="sm" />}>
               <Play className="h-3.5 w-3.5" />
@@ -179,11 +292,119 @@ export function CIPage() {
       {gcMsg && <p className="font-mono text-xs text-muted-foreground">{gcMsg}</p>}
 
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+        <StatTile label="Registered Workflows" value={workflows.length} foot={`${workflows.reduce((s, w) => s + w.matrixJobCount, 0)} matrix jobs`} />
         <StatTile label="Runs" value={runs.length} foot={`${passed} passed, ${failed} failed`} />
         <StatTile label="Active" value={active} tone="ember" foot="live DAGs on fleet" />
         <StatTile label="Median Duration" value={p50 > 0 ? duration(p50) : "—"} foot="p50 completed wall time" />
-        <StatTile label="Storage" value="R2 + CoW" foot="14d TTL for archived logs & big outputs" />
       </div>
+
+      <Card title="Registered Workflows" sub="Registered GitHub Actions workflows ready for manual triggers or automatic cron schedules.">
+        {workflows.length === 0 ? (
+          <Empty>
+            No registered CI workflows in {scopeLabel}. Register one with{" "}
+            <span className="font-mono">hotbed ci register ci -p PROJECT --workflow .github/workflows/ci.yml</span>.
+          </Empty>
+        ) : (
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Workflow</TableHead>
+                <TableHead>Triggers</TableHead>
+                <TableHead>Jobs</TableHead>
+                <TableHead>Next Schedule</TableHead>
+                <TableHead>Last Run</TableHead>
+                <TableHead className="text-right">Actions</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {workflows.map((wf) => (
+                <TableRow key={`${wf.project}/${wf.name}`}>
+                  <TableCell>
+                    <div className="flex items-center gap-2">
+                      <span className="font-medium">{wf.workflowName || wf.name}</span>
+                      <span className="font-mono text-xs text-muted-foreground">{wf.name}</span>
+                      {project === null && wf.project && <ProjectTag name={wf.project} />}
+                      {wf.paused && <Badge variant="outline">paused</Badge>}
+                    </div>
+                    <div className="font-mono text-[11px] text-muted-foreground">{wf.workflowFile}</div>
+                  </TableCell>
+                  <TableCell>
+                    <div className="flex flex-wrap gap-1">
+                      {wf.pushBranches.length > 0 && (
+                        <Badge variant="outline" className="font-mono text-[10px]">
+                          push:{wf.pushBranches.join(",")}
+                        </Badge>
+                      )}
+                      {wf.pushTags.length > 0 && (
+                        <Badge variant="outline" className="font-mono text-[10px]">
+                          tag:{wf.pushTags.join(",")}
+                        </Badge>
+                      )}
+                      {wf.pullRequest && (
+                        <Badge variant="outline" className="font-mono text-[10px]">
+                          PR
+                        </Badge>
+                      )}
+                      {wf.crons.map((c) => (
+                        <Badge key={c} variant="secondary" className="font-mono text-[10px]">
+                          <Clock className="mr-1 h-2.5 w-2.5" />
+                          {c}
+                        </Badge>
+                      ))}
+                      {wf.workflowDispatch && (
+                        <Badge variant="outline" className="font-mono text-[10px]">
+                          manual
+                        </Badge>
+                      )}
+                    </div>
+                  </TableCell>
+                  <TableCell className="font-mono text-xs">
+                    {wf.jobCount} jobs ({wf.matrixJobCount} cells)
+                    <div className="max-w-xs truncate text-[10px] text-muted-foreground">{wf.jobKeys.join(", ")}</div>
+                  </TableCell>
+                  <TableCell className="font-mono text-xs text-muted-foreground">
+                    {wf.nextAt > 0n ? hhmm(Number(wf.nextAt)) : "—"}
+                  </TableCell>
+                  <TableCell>
+                    {wf.lastRunId ? (
+                      <Link to="/ci/$id" params={{ id: wf.lastRunId }} className="inline-flex items-center gap-1.5 hover:underline">
+                        <Badge variant={ciStatusVariant(wf.lastRunStatus, wf.lastRunConclusion)}>
+                          {wf.lastRunConclusion || wf.lastRunStatus || "run"}
+                        </Badge>
+                        <span className="font-mono text-xs text-primary">{wf.lastRunId}</span>
+                      </Link>
+                    ) : (
+                      <span className="text-xs text-muted-foreground">—</span>
+                    )}
+                  </TableCell>
+                  <TableCell className="text-right">
+                    <div className="inline-flex items-center gap-1.5">
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => triggerMut.mutate(wf)}
+                        disabled={triggerMut.isPending}
+                      >
+                        <Play className="h-3 w-3" />
+                        Run
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => unregisterMut.mutate(wf)}
+                        disabled={unregisterMut.isPending}
+                        aria-label={`Unregister ${wf.name}`}
+                      >
+                        <Trash2 className="h-3.5 w-3.5 text-muted-foreground" />
+                      </Button>
+                    </div>
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        )}
+      </Card>
 
       <Card title="Recent Workflow Runs" sub="Click any run to inspect its interactive DAG, rerun individual nodes or matrix cells, or debug live workspaces.">
         {runs.length === 0 ? (

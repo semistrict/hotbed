@@ -1,11 +1,12 @@
-import { desc, eq, lte, and } from "drizzle-orm";
-import { ciBlobs, ciJobs, ciRuns } from "../db/schema.ts";
+import { desc, eq, lte, gt, and, asc } from "drizzle-orm";
+import { ciBlobs, ciJobs, ciRuns, ciWorkflows } from "../db/schema.ts";
 import { ErrorCode, hotbedError } from "../errors.ts";
 import type { SqlKernel } from "./kernel.ts";
 
 export type CIRunRow = typeof ciRuns.$inferSelect;
 export type CIJobRow = typeof ciJobs.$inferSelect;
 export type CIBlobRow = typeof ciBlobs.$inferSelect;
+export type CIWorkflowRow = typeof ciWorkflows.$inferSelect;
 
 export interface CIJobOverrides {
 	extraEnv?: Record<string, string>;
@@ -146,13 +147,108 @@ export class CIStore {
 		return expired;
 	}
 
+	upsertWorkflow(row: typeof ciWorkflows.$inferInsert): void {
+		this.sql.db
+			.insert(ciWorkflows)
+			.values(row)
+			.onConflictDoUpdate({
+				target: ciWorkflows.id,
+				set: {
+					repo: row.repo,
+					workflowName: row.workflowName,
+					workflowFile: row.workflowFile,
+					workflowYaml: row.workflowYaml,
+					defaultRef: row.defaultRef,
+					pushBranchesJson: row.pushBranchesJson,
+					pushTagsJson: row.pushTagsJson,
+					pullRequest: row.pullRequest,
+					cronsJson: row.cronsJson,
+					workflowDispatch: row.workflowDispatch,
+					paused: row.paused,
+					keepOnFail: row.keepOnFail,
+					jobCount: row.jobCount,
+					matrixJobCount: row.matrixJobCount,
+					jobKeysJson: row.jobKeysJson,
+					nextAt: row.nextAt,
+					updatedAt: row.updatedAt,
+				},
+			})
+			.run();
+	}
+
+	getWorkflow(project: string, name: string): CIWorkflowRow {
+		const row = this.tryGetWorkflow(project, name);
+		if (!row) {
+			throw hotbedError(
+				ErrorCode.NotFound,
+				`registered CI workflow "${project}/${name}" not found`,
+			);
+		}
+		return row;
+	}
+
+	tryGetWorkflow(project: string, name: string): CIWorkflowRow | undefined {
+		return this.sql.db
+			.select()
+			.from(ciWorkflows)
+			.where(and(eq(ciWorkflows.project, project), eq(ciWorkflows.name, name)))
+			.get();
+	}
+
+	listWorkflows(project: string): CIWorkflowRow[] {
+		if (project) {
+			return this.sql.db
+				.select()
+				.from(ciWorkflows)
+				.where(eq(ciWorkflows.project, project))
+				.orderBy(asc(ciWorkflows.name))
+				.all();
+		}
+		return this.sql.db
+			.select()
+			.from(ciWorkflows)
+			.orderBy(asc(ciWorkflows.project), asc(ciWorkflows.name))
+			.all();
+	}
+
+	deleteWorkflow(project: string, name: string): boolean {
+		const existing = this.tryGetWorkflow(project, name);
+		if (!existing) return false;
+		this.sql.db
+			.delete(ciWorkflows)
+			.where(and(eq(ciWorkflows.project, project), eq(ciWorkflows.name, name)))
+			.run();
+		return true;
+	}
+
+	dueWorkflows(nowMs: number): CIWorkflowRow[] {
+		return this.sql.db
+			.select()
+			.from(ciWorkflows)
+			.where(
+				and(eq(ciWorkflows.paused, 0), gt(ciWorkflows.nextAt, 0), lte(ciWorkflows.nextAt, nowMs)),
+			)
+			.all();
+	}
+
+	updateWorkflow(id: string, patch: Partial<typeof ciWorkflows.$inferInsert>): void {
+		this.sql.db.update(ciWorkflows).set(patch).where(eq(ciWorkflows.id, id)).run();
+	}
+
 	hasActiveWork(): boolean {
-		const row = this.sql.db
+		const running = this.sql.db
 			.select({ id: ciRuns.id })
 			.from(ciRuns)
 			.where(eq(ciRuns.status, "running"))
 			.limit(1)
 			.get();
-		return row !== undefined;
+		if (running !== undefined) return true;
+		const scheduled = this.sql.db
+			.select({ id: ciWorkflows.id })
+			.from(ciWorkflows)
+			.where(and(eq(ciWorkflows.paused, 0), gt(ciWorkflows.nextAt, 0)))
+			.limit(1)
+			.get();
+		return scheduled !== undefined;
 	}
 }

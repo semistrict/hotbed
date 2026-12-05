@@ -9254,6 +9254,46 @@ service CIService {
     };
   }
 
+  // Register (or update) a named GitHub-compatible CI workflow for a project/repo,
+  // enabling manual triggers, cron schedule execution, and Cockpit visibility.
+  rpc RegisterCIWorkflow(RegisterCIWorkflowRequest) returns (CIWorkflow) {
+    option (command) = {
+      name: "ci register"
+      session: true
+      format: "{{.project}}/{{.name}}  {{.workflowName}}  jobs={{.jobCount}} (matrix={{.matrixJobCount}}){{if .paused}}  [paused]{{end}}{{with .workflowFile}}  file={{.}}{{end}}\n"
+    };
+  }
+
+  // List registered CI workflows for the project (or every project with --all).
+  rpc ListCIWorkflows(ListCIWorkflowsRequest) returns (ListCIWorkflowsResponse) {
+    option idempotency_level = IDEMPOTENT;
+    option (command) = {
+      name: "ci workflows"
+      session: true
+      read_only: true
+      format: "{{range .workflows}}{{pad 16 .name}}  {{pad 12 .project}}  {{pad 14 .workflowName}}  jobs={{.jobCount}}/{{.matrixJobCount}}  {{if .paused}}paused{{else}}active{{end}}{{with .lastRunConclusion}}  last={{.}}{{end}}\n{{end}}"
+    };
+  }
+
+  // Trigger a new CI run from a registered workflow definition.
+  rpc TriggerCIWorkflow(TriggerCIWorkflowRequest) returns (CIRun) {
+    option (command) = {
+      name: "ci trigger"
+      session: true
+      format: "{{.id}}  {{.workflowName}}  {{.status}}{{with .conclusion}} ({{.}}){{end}}{{with .project}}  project={{.}}{{end}}\n"
+    };
+  }
+
+  // Unregister a previously registered CI workflow definition.
+  rpc UnregisterCIWorkflow(UnregisterCIWorkflowRequest) returns (UnregisterCIWorkflowResponse) {
+    option (command) = {
+      name: "ci unregister"
+      session: true
+      destructive: true
+      format: "unregistered {{.project}}/{{.name}}\n"
+    };
+  }
+
   // Internal worker/job RPC: report structured step results, annotations, and job outputs
   // from `hotbed __ci-exec` back to the controller.
   rpc ReportCIJobResult(ReportCIJobResultRequest) returns (ReportCIJobResultResponse);
@@ -9602,6 +9642,158 @@ message GetCIBlobRequest {
 message GetCIBlobResponse {
   CIBlob blob = 1;
   bytes data = 2;
+}
+
+message CIWorkflow {
+  string name = 1;
+  string project = 2;
+  string repo = 3;
+  string workflow_name = 4;
+  string workflow_file = 5;
+  string default_ref = 6;
+  repeated string push_branches = 7;
+  repeated string push_tags = 8;
+  bool pull_request = 9;
+  repeated string crons = 10;
+  bool workflow_dispatch = 11;
+  bool paused = 12;
+  bool keep_on_fail = 13;
+  int32 job_count = 14;
+  int32 matrix_job_count = 15;
+  repeated string job_keys = 16;
+  int64 next_at = 17;
+  string last_run_id = 18;
+  string last_run_status = 19;
+  string last_run_conclusion = 20;
+  int64 last_run_at = 21;
+  int64 created_at = 22;
+  int64 updated_at = 23;
+}
+
+message RegisterCIWorkflowRequest {
+  // Short workflow slug within the project (e.g. "ci", "nightly", "hunt", "release").
+  string name = 1 [(param) = {
+    positional: true
+    required: true
+  }];
+  // Project owning the registered workflow.
+  string project = 2 [(param) = {
+    short: "p"
+    default: "env:HOTBED_PROJECT"
+  }];
+  // Canonical repo ID (defaults to project's repo or checkout remote).
+  string repo = 3 [(param) = {
+    short: "r"
+    default: "env:HOTBED_REPO"
+  }];
+  // Inline GitHub Actions workflow YAML (CLI: pass --workflow PATH to read from disk).
+  string workflow_yaml = 4 [(param) = {
+    name: "workflow-yaml"
+    file_flag: "workflow"
+  }];
+  // Workflow file path label (e.g. .github/workflows/ci.yml).
+  string workflow_file = 5 [(param) = {name: "workflow-file"}];
+  // Default git ref to run against when triggered (default: refs/heads/main).
+  string default_ref = 6 [(param) = {
+    name: "ref"
+    default: "'refs/heads/main'"
+  }];
+  // Register paused so cron schedules do not auto-fire until unpaused.
+  bool paused = 7;
+  // Preserve failed workspaces for live debugging (default: true).
+  bool keep_on_fail = 8 [(param) = {
+    name: "keep-on-fail"
+    default: "true"
+  }];
+  string session_id = 9 [(param) = {
+    default: "session"
+    hidden: true
+  }];
+  string checkout_remote = 10 [(param) = {
+    default: "checkout_remote"
+    hidden: true
+  }];
+}
+
+message ListCIWorkflowsRequest {
+  // Project to scope workflows to (omit with --all for every project).
+  string project = 1 [(param) = {
+    short: "p"
+    default: "env:HOTBED_PROJECT"
+  }];
+  // List registered workflows across all projects.
+  bool all = 2 [(param) = {short: "a"}];
+  string session_id = 3 [(param) = {
+    default: "session"
+    hidden: true
+  }];
+  string checkout_remote = 4 [(param) = {
+    default: "checkout_remote"
+    hidden: true
+  }];
+}
+
+message ListCIWorkflowsResponse {
+  repeated CIWorkflow workflows = 1;
+}
+
+message TriggerCIWorkflowRequest {
+  // Registered workflow name to trigger.
+  string name = 1 [(param) = {
+    positional: true
+    required: true
+  }];
+  // Project owning the registered workflow.
+  string project = 2 [(param) = {
+    short: "p"
+    default: "env:HOTBED_PROJECT"
+  }];
+  // Override git ref for this run (defaults to workflow's default_ref).
+  string ref = 3;
+  // Optional git commit SHA to test.
+  string sha = 4;
+  // GitHub event name (default: workflow_dispatch).
+  string event = 5 [(param) = {default: "'workflow_dispatch'"}];
+  // Optional single job key to execute (plus its upstream needs: dependencies).
+  string job_filter = 6 [(param) = {name: "job"}];
+  // Extra KEY=VALUE environment variables injected into every job.
+  repeated string env = 7;
+  // Keep job workspaces alive even after passing.
+  bool keep_workspace = 8 [(param) = {name: "keep-workspace"}];
+  string session_id = 9 [(param) = {
+    default: "session"
+    hidden: true
+  }];
+  string checkout_remote = 10 [(param) = {
+    default: "checkout_remote"
+    hidden: true
+  }];
+}
+
+message UnregisterCIWorkflowRequest {
+  // Registered workflow name to remove.
+  string name = 1 [(param) = {
+    positional: true
+    required: true
+  }];
+  // Project owning the registered workflow.
+  string project = 2 [(param) = {
+    short: "p"
+    default: "env:HOTBED_PROJECT"
+  }];
+  string session_id = 3 [(param) = {
+    default: "session"
+    hidden: true
+  }];
+  string checkout_remote = 4 [(param) = {
+    default: "checkout_remote"
+    hidden: true
+  }];
+}
+
+message UnregisterCIWorkflowResponse {
+  string project = 1;
+  string name = 2;
 }
 
 // ---- commands and tools -----------------------------------------------------

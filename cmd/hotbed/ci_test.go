@@ -91,4 +91,30 @@ jobs:
 	if cancelled.GetConclusion() != "cancelled" {
 		t.Fatalf("expected cancelled conclusion, got %q", cancelled.GetConclusion())
 	}
+
+	// Register, list, trigger, and unregister a workflow definition.
+	var reg pb.CIWorkflow
+	c.ok(&reg, "ci", "register", "ci", "-p", "demo", "--workflow", wfPath, "--workflow-file", ".github/workflows/ci.yml")
+	if reg.GetName() != "ci" || reg.GetProject() != "demo" || reg.GetJobCount() != 3 || reg.GetMatrixJobCount() != 4 {
+		t.Fatalf("ci register = %v", &reg)
+	}
+
+	var wfs pb.ListCIWorkflowsResponse
+	c.ok(&wfs, "ci", "workflows", "-p", "demo")
+	if len(wfs.GetWorkflows()) != 1 || wfs.GetWorkflows()[0].GetName() != "ci" {
+		t.Fatalf("ci workflows = %v", &wfs)
+	}
+
+	var trig pb.CIRun
+	c.ok(&trig, "ci", "trigger", "ci", "-p", "demo")
+	if trig.GetId() == "" || trig.GetWorkflowName() != "Demo CI" {
+		t.Fatalf("ci trigger = %v", &trig)
+	}
+	c.ok(nil, "ci", "cancel", trig.GetId())
+
+	var unreg pb.UnregisterCIWorkflowResponse
+	c.ok(&unreg, "ci", "unregister", "ci", "-p", "demo")
+	if unreg.GetProject() != "demo" || unreg.GetName() != "ci" {
+		t.Fatalf("ci unregister = %v", &unreg)
+	}
 }

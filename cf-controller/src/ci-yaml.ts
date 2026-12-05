@@ -1,6 +1,14 @@
 // Zero-dependency YAML parser and GitHub Actions workflow DAG / matrix planner
 // for the Cloudflare Worker controller.
 
+export interface ParsedWorkflowTriggers {
+	pushBranches: string[];
+	pushTags: string[];
+	pullRequest: boolean;
+	crons: string[];
+	workflowDispatch: boolean;
+}
+
 export interface ParsedWorkflowJob {
 	key: string;
 	name: string;
@@ -12,8 +20,29 @@ export interface ParsedWorkflowJob {
 
 export interface ParsedWorkflow {
 	name: string;
+	triggers: ParsedWorkflowTriggers;
 	jobOrder: string[];
 	jobs: Map<string, ParsedWorkflowJob>;
+}
+
+/**
+ * Resolves `${{ matrix.<k> }}` and `${{ strategy.job-total }}` placeholders in
+ * job display names and `runs-on` expressions.
+ */
+export function interpolateMatrixExpr(
+	template: string,
+	matrix: Record<string, string>,
+	jobTotal: number,
+): string {
+	return template.replace(/\$\{\{\s*([^}]+?)\s*\}\}/g, (whole, expr: string) => {
+		const trimmed = expr.trim();
+		if (trimmed === "strategy.job-total") return String(jobTotal);
+		if (trimmed.startsWith("matrix.")) {
+			const k = trimmed.slice("matrix.".length).trim();
+			if (Object.prototype.hasOwnProperty.call(matrix, k)) return matrix[k];
+		}
+		return whole;
+	});
 }
 
 /**
@@ -27,6 +56,7 @@ export function parseWorkflowPlan(rawYaml: string, fallbackName = "workflow"): P
 	const rootMap = root as Record<string, unknown>;
 	const name =
 		typeof rootMap.name === "string" && rootMap.name.trim() ? rootMap.name.trim() : fallbackName;
+	const triggers = parseTriggers(rootMap.on);
 	const rawJobs = rootMap.jobs;
 	if (!rawJobs || typeof rawJobs !== "object" || Array.isArray(rawJobs)) {
 		throw new Error("workflow YAML has no jobs mapping");
@@ -88,7 +118,62 @@ export function parseWorkflowPlan(rawYaml: string, fallbackName = "workflow"): P
 	};
 	for (const k of jobOrder) dfs(k);
 
-	return { name, jobOrder, jobs };
+	return { name, triggers, jobOrder, jobs };
+}
+
+function parseTriggers(rawOn: unknown): ParsedWorkflowTriggers {
+	const out: ParsedWorkflowTriggers = {
+		pushBranches: [],
+		pushTags: [],
+		pullRequest: false,
+		crons: [],
+		workflowDispatch: false,
+	};
+	if (typeof rawOn === "string") {
+		if (rawOn === "push") out.pushBranches = ["*"];
+		else if (rawOn === "pull_request") out.pullRequest = true;
+		else if (rawOn === "workflow_dispatch") out.workflowDispatch = true;
+		return out;
+	}
+	if (Array.isArray(rawOn)) {
+		for (const ev of rawOn) {
+			const s = scalarString(ev).trim();
+			if (s === "push") out.pushBranches = ["*"];
+			else if (s === "pull_request") out.pullRequest = true;
+			else if (s === "workflow_dispatch") out.workflowDispatch = true;
+		}
+		return out;
+	}
+	if (!rawOn || typeof rawOn !== "object") return out;
+	const onMap = rawOn as Record<string, unknown>;
+	if (Object.prototype.hasOwnProperty.call(onMap, "push")) {
+		const pushVal = onMap.push;
+		if (pushVal && typeof pushVal === "object" && !Array.isArray(pushVal)) {
+			const pm = pushVal as Record<string, unknown>;
+			out.pushBranches = toStringList(pm.branches);
+			out.pushTags = toStringList(pm.tags);
+			if (out.pushBranches.length === 0 && out.pushTags.length === 0) {
+				out.pushBranches = ["*"];
+			}
+		} else {
+			out.pushBranches = ["*"];
+		}
+	}
+	if (Object.prototype.hasOwnProperty.call(onMap, "pull_request")) {
+		out.pullRequest = true;
+	}
+	if (Object.prototype.hasOwnProperty.call(onMap, "workflow_dispatch")) {
+		out.workflowDispatch = true;
+	}
+	if (Array.isArray(onMap.schedule)) {
+		for (const item of onMap.schedule) {
+			if (item && typeof item === "object" && !Array.isArray(item)) {
+				const cron = scalarString((item as Record<string, unknown>).cron).trim();
+				if (cron) out.crons.push(cron);
+			}
+		}
+	}
+	return out;
 }
 
 /**
@@ -275,6 +360,7 @@ interface YamlLine {
 	indent: number;
 	text: string;
 	raw: string;
+	isEmptyOrComment: boolean;
 }
 
 export function parseSimpleYaml(src: string): unknown {
@@ -282,14 +368,24 @@ export function parseSimpleYaml(src: string): unknown {
 	const lines: YamlLine[] = [];
 	for (const raw of rawLines) {
 		const stripped = stripYamlComment(raw);
-		if (stripped.trim() === "" || stripped.trim() === "---") continue;
+		const trimmed = stripped.trim();
+		const isEmptyOrComment = trimmed === "" || trimmed === "---";
 		const indent = raw.search(/\S/);
-		lines.push({ indent: indent < 0 ? 0 : indent, text: stripped.trim(), raw });
+		lines.push({
+			indent: indent < 0 ? 0 : indent,
+			text: trimmed,
+			raw,
+			isEmptyOrComment,
+		});
 	}
-	if (lines.length === 0) return {};
 	let idx = 0;
 
+	const skipIgnored = (): void => {
+		while (idx < lines.length && lines[idx].isEmptyOrComment) idx++;
+	};
+
 	const parseBlock = (minIndent: number): unknown => {
+		skipIgnored();
 		if (idx >= lines.length || lines[idx].indent < minIndent) return null;
 		if (lines[idx].text.startsWith("- ") || lines[idx].text === "-") {
 			return parseSequence(lines[idx].indent);
@@ -299,7 +395,9 @@ export function parseSimpleYaml(src: string): unknown {
 
 	const parseSequence = (seqIndent: number): unknown[] => {
 		const arr: unknown[] = [];
-		while (idx < lines.length && lines[idx].indent === seqIndent) {
+		while (true) {
+			skipIgnored();
+			if (idx >= lines.length || lines[idx].indent !== seqIndent) break;
 			const line = lines[idx];
 			if (!line.text.startsWith("- ") && line.text !== "-") break;
 			const rest = line.text === "-" ? "" : line.text.slice(2).trim();
@@ -321,7 +419,9 @@ export function parseSimpleYaml(src: string): unknown {
 				} else {
 					obj[k] = parseScalarOrFlow(vStr);
 				}
-				while (idx < lines.length && lines[idx].indent > seqIndent) {
+				while (true) {
+					skipIgnored();
+					if (idx >= lines.length || lines[idx].indent <= seqIndent) break;
 					const subIndent = lines[idx].indent;
 					const subLine = lines[idx];
 					const sc = findKeyColon(subLine.text);
@@ -347,7 +447,9 @@ export function parseSimpleYaml(src: string): unknown {
 
 	const parseMapping = (mapIndent: number): Record<string, unknown> => {
 		const obj: Record<string, unknown> = {};
-		while (idx < lines.length && lines[idx].indent === mapIndent) {
+		while (true) {
+			skipIgnored();
+			if (idx >= lines.length || lines[idx].indent !== mapIndent) break;
 			const line = lines[idx];
 			if (line.text.startsWith("- ")) break;
 			const colon = findKeyColon(line.text);
@@ -361,6 +463,7 @@ export function parseSimpleYaml(src: string): unknown {
 			if (isBlockScalarIndicator(valStr)) {
 				obj[key] = consumeBlockScalar(mapIndent + 1);
 			} else if (valStr === "") {
+				skipIgnored();
 				if (idx < lines.length && lines[idx].indent > mapIndent) {
 					obj[key] = parseBlock(lines[idx].indent);
 				} else if (
@@ -383,15 +486,25 @@ export function parseSimpleYaml(src: string): unknown {
 	const consumeBlockScalar = (minIndent: number): string => {
 		const out: string[] = [];
 		let baseIndent = -1;
-		while (idx < lines.length && lines[idx].indent >= minIndent) {
-			if (baseIndent < 0) baseIndent = lines[idx].indent;
-			out.push(lines[idx].raw.slice(Math.min(baseIndent, lines[idx].raw.length)));
+		while (idx < lines.length) {
+			const line = lines[idx];
+			if (line.raw.trim() === "") {
+				out.push("");
+				idx++;
+				continue;
+			}
+			if (line.indent < minIndent) break;
+			if (baseIndent < 0) baseIndent = line.indent;
+			out.push(line.raw.slice(Math.min(baseIndent, line.raw.length)));
 			idx++;
 		}
+		while (out.length > 0 && out[out.length - 1] === "") out.pop();
 		return out.join("\n");
 	};
 
-	return parseBlock(lines[0].indent);
+	skipIgnored();
+	if (idx >= lines.length) return {};
+	return parseBlock(lines[idx].indent);
 }
 
 function isBlockScalarIndicator(s: string): boolean {

@@ -617,6 +617,17 @@ const (
 	CIServiceGetCIOutputProcedure = "/hotbed.v1.CIService/GetCIOutput"
 	// CIServiceSweepCIObjectsProcedure is the procedure name of the CIService's SweepCIObjects RPC.
 	CIServiceSweepCIObjectsProcedure = "/hotbed.v1.CIService/SweepCIObjects"
+	// CIServiceRegisterCIWorkflowProcedure is the procedure name of the CIService's RegisterCIWorkflow
+	// RPC.
+	CIServiceRegisterCIWorkflowProcedure = "/hotbed.v1.CIService/RegisterCIWorkflow"
+	// CIServiceListCIWorkflowsProcedure is the procedure name of the CIService's ListCIWorkflows RPC.
+	CIServiceListCIWorkflowsProcedure = "/hotbed.v1.CIService/ListCIWorkflows"
+	// CIServiceTriggerCIWorkflowProcedure is the procedure name of the CIService's TriggerCIWorkflow
+	// RPC.
+	CIServiceTriggerCIWorkflowProcedure = "/hotbed.v1.CIService/TriggerCIWorkflow"
+	// CIServiceUnregisterCIWorkflowProcedure is the procedure name of the CIService's
+	// UnregisterCIWorkflow RPC.
+	CIServiceUnregisterCIWorkflowProcedure = "/hotbed.v1.CIService/UnregisterCIWorkflow"
 	// CIServiceReportCIJobResultProcedure is the procedure name of the CIService's ReportCIJobResult
 	// RPC.
 	CIServiceReportCIJobResultProcedure = "/hotbed.v1.CIService/ReportCIJobResult"
@@ -9180,6 +9191,35 @@ var (
 			Procedure:  CIServiceSweepCIObjectsProcedure,
 		}
 	})
+	cIServiceRegisterCIWorkflowSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("CIService").Methods().ByName("RegisterCIWorkflow"),
+			Procedure:  CIServiceRegisterCIWorkflowProcedure,
+		}
+	})
+	cIServiceListCIWorkflowsSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType:       connect.StreamTypeUnary,
+			Schema:           v1.File_hotbed_v1_hotbed_proto.Services().ByName("CIService").Methods().ByName("ListCIWorkflows"),
+			Procedure:        CIServiceListCIWorkflowsProcedure,
+			IdempotencyLevel: connect.IdempotencyIdempotent,
+		}
+	})
+	cIServiceTriggerCIWorkflowSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("CIService").Methods().ByName("TriggerCIWorkflow"),
+			Procedure:  CIServiceTriggerCIWorkflowProcedure,
+		}
+	})
+	cIServiceUnregisterCIWorkflowSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("CIService").Methods().ByName("UnregisterCIWorkflow"),
+			Procedure:  CIServiceUnregisterCIWorkflowProcedure,
+		}
+	})
 	cIServiceReportCIJobResultSpec = sync.OnceValue(func() connect.Spec {
 		return connect.Spec{
 			StreamType: connect.StreamTypeUnary,
@@ -9226,6 +9266,15 @@ type CIServiceClient interface {
 	GetCIOutput(context.Context, *v1.GetCIOutputRequest) (*v1.GetCIOutputResponse, error)
 	// Sweep expired CI logs, large outputs, and artifacts from R2 object storage.
 	SweepCIObjects(context.Context, *v1.SweepCIObjectsRequest) (*v1.SweepCIObjectsResponse, error)
+	// Register (or update) a named GitHub-compatible CI workflow for a project/repo,
+	// enabling manual triggers, cron schedule execution, and Cockpit visibility.
+	RegisterCIWorkflow(context.Context, *v1.RegisterCIWorkflowRequest) (*v1.CIWorkflow, error)
+	// List registered CI workflows for the project (or every project with --all).
+	ListCIWorkflows(context.Context, *v1.ListCIWorkflowsRequest) (*v1.ListCIWorkflowsResponse, error)
+	// Trigger a new CI run from a registered workflow definition.
+	TriggerCIWorkflow(context.Context, *v1.TriggerCIWorkflowRequest) (*v1.CIRun, error)
+	// Unregister a previously registered CI workflow definition.
+	UnregisterCIWorkflow(context.Context, *v1.UnregisterCIWorkflowRequest) (*v1.UnregisterCIWorkflowResponse, error)
 	// Internal worker/job RPC: report structured step results, annotations, and job outputs
 	// from `hotbed __ci-exec` back to the controller.
 	ReportCIJobResult(context.Context, *v1.ReportCIJobResultRequest) (*v1.ReportCIJobResultResponse, error)
@@ -9263,6 +9312,15 @@ type CIServiceHandler interface {
 	GetCIOutput(context.Context, *v1.GetCIOutputRequest) (*v1.GetCIOutputResponse, error)
 	// Sweep expired CI logs, large outputs, and artifacts from R2 object storage.
 	SweepCIObjects(context.Context, *v1.SweepCIObjectsRequest) (*v1.SweepCIObjectsResponse, error)
+	// Register (or update) a named GitHub-compatible CI workflow for a project/repo,
+	// enabling manual triggers, cron schedule execution, and Cockpit visibility.
+	RegisterCIWorkflow(context.Context, *v1.RegisterCIWorkflowRequest) (*v1.CIWorkflow, error)
+	// List registered CI workflows for the project (or every project with --all).
+	ListCIWorkflows(context.Context, *v1.ListCIWorkflowsRequest) (*v1.ListCIWorkflowsResponse, error)
+	// Trigger a new CI run from a registered workflow definition.
+	TriggerCIWorkflow(context.Context, *v1.TriggerCIWorkflowRequest) (*v1.CIRun, error)
+	// Unregister a previously registered CI workflow definition.
+	UnregisterCIWorkflow(context.Context, *v1.UnregisterCIWorkflowRequest) (*v1.UnregisterCIWorkflowResponse, error)
 	// Internal worker/job RPC: report structured step results, annotations, and job outputs
 	// from `hotbed __ci-exec` back to the controller.
 	ReportCIJobResult(context.Context, *v1.ReportCIJobResultRequest) (*v1.ReportCIJobResultResponse, error)
@@ -9284,6 +9342,10 @@ func RegisterCIServiceHandler(server *connect.Server, svc CIServiceHandler) {
 		connect.Method{Spec: cIServiceGetCILogSpec(), Handler: adapter.getCILog},
 		connect.Method{Spec: cIServiceGetCIOutputSpec(), Handler: adapter.getCIOutput},
 		connect.Method{Spec: cIServiceSweepCIObjectsSpec(), Handler: adapter.sweepCIObjects},
+		connect.Method{Spec: cIServiceRegisterCIWorkflowSpec(), Handler: adapter.registerCIWorkflow},
+		connect.Method{Spec: cIServiceListCIWorkflowsSpec(), Handler: adapter.listCIWorkflows},
+		connect.Method{Spec: cIServiceTriggerCIWorkflowSpec(), Handler: adapter.triggerCIWorkflow},
+		connect.Method{Spec: cIServiceUnregisterCIWorkflowSpec(), Handler: adapter.unregisterCIWorkflow},
 		connect.Method{Spec: cIServiceReportCIJobResultSpec(), Handler: adapter.reportCIJobResult},
 		connect.Method{Spec: cIServicePutCIBlobSpec(), Handler: adapter.putCIBlob},
 		connect.Method{Spec: cIServiceGetCIBlobSpec(), Handler: adapter.getCIBlob},
@@ -9323,6 +9385,22 @@ func (UnimplementedCIServiceHandler) GetCIOutput(context.Context, *v1.GetCIOutpu
 
 func (UnimplementedCIServiceHandler) SweepCIObjects(context.Context, *v1.SweepCIObjectsRequest) (*v1.SweepCIObjectsResponse, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CIService.SweepCIObjects is not implemented")
+}
+
+func (UnimplementedCIServiceHandler) RegisterCIWorkflow(context.Context, *v1.RegisterCIWorkflowRequest) (*v1.CIWorkflow, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CIService.RegisterCIWorkflow is not implemented")
+}
+
+func (UnimplementedCIServiceHandler) ListCIWorkflows(context.Context, *v1.ListCIWorkflowsRequest) (*v1.ListCIWorkflowsResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CIService.ListCIWorkflows is not implemented")
+}
+
+func (UnimplementedCIServiceHandler) TriggerCIWorkflow(context.Context, *v1.TriggerCIWorkflowRequest) (*v1.CIRun, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CIService.TriggerCIWorkflow is not implemented")
+}
+
+func (UnimplementedCIServiceHandler) UnregisterCIWorkflow(context.Context, *v1.UnregisterCIWorkflowRequest) (*v1.UnregisterCIWorkflowResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CIService.UnregisterCIWorkflow is not implemented")
 }
 
 func (UnimplementedCIServiceHandler) ReportCIJobResult(context.Context, *v1.ReportCIJobResultRequest) (*v1.ReportCIJobResultResponse, error) {
@@ -9400,6 +9478,38 @@ func (c *cIServiceClient) GetCIOutput(ctx context.Context, req *v1.GetCIOutputRe
 func (c *cIServiceClient) SweepCIObjects(ctx context.Context, req *v1.SweepCIObjectsRequest) (*v1.SweepCIObjectsResponse, error) {
 	var res v1.SweepCIObjectsResponse
 	if err := c.client.CallUnary(ctx, cIServiceSweepCIObjectsSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *cIServiceClient) RegisterCIWorkflow(ctx context.Context, req *v1.RegisterCIWorkflowRequest) (*v1.CIWorkflow, error) {
+	var res v1.CIWorkflow
+	if err := c.client.CallUnary(ctx, cIServiceRegisterCIWorkflowSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *cIServiceClient) ListCIWorkflows(ctx context.Context, req *v1.ListCIWorkflowsRequest) (*v1.ListCIWorkflowsResponse, error) {
+	var res v1.ListCIWorkflowsResponse
+	if err := c.client.CallUnary(ctx, cIServiceListCIWorkflowsSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *cIServiceClient) TriggerCIWorkflow(ctx context.Context, req *v1.TriggerCIWorkflowRequest) (*v1.CIRun, error) {
+	var res v1.CIRun
+	if err := c.client.CallUnary(ctx, cIServiceTriggerCIWorkflowSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *cIServiceClient) UnregisterCIWorkflow(ctx context.Context, req *v1.UnregisterCIWorkflowRequest) (*v1.UnregisterCIWorkflowResponse, error) {
+	var res v1.UnregisterCIWorkflowResponse
+	if err := c.client.CallUnary(ctx, cIServiceUnregisterCIWorkflowSpec(), req, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil
@@ -9521,6 +9631,54 @@ func (h cIServiceHandler) sweepCIObjects(ctx context.Context, _ connect.Spec, st
 		return err
 	}
 	res, err := h.svc.SweepCIObjects(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h cIServiceHandler) registerCIWorkflow(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.RegisterCIWorkflowRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.RegisterCIWorkflow(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h cIServiceHandler) listCIWorkflows(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.ListCIWorkflowsRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.ListCIWorkflows(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h cIServiceHandler) triggerCIWorkflow(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.TriggerCIWorkflowRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.TriggerCIWorkflow(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h cIServiceHandler) unregisterCIWorkflow(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.UnregisterCIWorkflowRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.UnregisterCIWorkflow(ctx, &req)
 	if err != nil {
 		return err
 	}

@@ -1548,3 +1548,60 @@ Sweep expired CI logs, large outputs, and artifacts from R2 object storage.
 | `--dry-run` |  | Report what would be deleted without modifying R2. |
 | `--max-age-days` |  | Delete CI objects older than this many days (0 = default 14d). |
 | `--max-objects` |  | Maximum objects to scan in this pass (0 = default 5000). |
+
+### `hotbed ci register NAME`
+
+Register (or update) a named GitHub-compatible CI workflow for a project/repo, enabling manual triggers, cron schedule execution, and Cockpit visibility.
+
+*MCP tool: `ci_register` · uses `-s/--session`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `NAME` |  | Short workflow slug within the project (e.g. "ci", "nightly", "hunt", "release"). |
+| `-p`, `--project` | `HOTBED_PROJECT` | Project owning the registered workflow. |
+| `-r`, `--repo` | `HOTBED_REPO` | Canonical repo ID (defaults to project's repo or checkout remote). |
+| `--workflow-yaml` |  | Inline GitHub Actions workflow YAML (CLI: pass --workflow PATH to read from disk). |
+| `--workflow` |  | Read `--workflow-yaml` from this file (`-` for stdin). |
+| `--workflow-file` |  | Workflow file path label (e.g. .github/workflows/ci.yml). |
+| `--ref` |  | Default git ref to run against when triggered (default: refs/heads/main). |
+| `--paused` |  | Register paused so cron schedules do not auto-fire until unpaused. |
+| `--keep-on-fail` |  | Preserve failed workspaces for live debugging (default: true). |
+
+### `hotbed ci workflows`
+
+List registered CI workflows for the project (or every project with --all).
+
+*MCP tool: `ci_workflows` · uses `-s/--session`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `-p`, `--project` | `HOTBED_PROJECT` | Project to scope workflows to (omit with --all for every project). |
+| `-a`, `--all` |  | List registered workflows across all projects. |
+
+### `hotbed ci trigger NAME`
+
+Trigger a new CI run from a registered workflow definition.
+
+*MCP tool: `ci_trigger` · uses `-s/--session`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `NAME` |  | Registered workflow name to trigger. |
+| `-p`, `--project` | `HOTBED_PROJECT` | Project owning the registered workflow. |
+| `--ref` |  | Override git ref for this run (defaults to workflow's default_ref). |
+| `--sha` |  | Optional git commit SHA to test. |
+| `--event` |  | GitHub event name (default: workflow_dispatch). |
+| `--job` |  | Optional single job key to execute (plus its upstream needs: dependencies). |
+| `--env` |  | Extra KEY=VALUE environment variables injected into every job. |
+| `--keep-workspace` |  | Keep job workspaces alive even after passing. |
+
+### `hotbed ci unregister NAME`
+
+Unregister a previously registered CI workflow definition.
+
+*MCP tool: `ci_unregister` · uses `-s/--session`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `NAME` |  | Registered workflow name to remove. |
+| `-p`, `--project` | `HOTBED_PROJECT` | Project owning the registered workflow. |
