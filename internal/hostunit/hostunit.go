@@ -13,6 +13,28 @@ import (
 	"github.com/semistrict/hotbed/internal/vm"
 )
 
+// MachinedCapabilities lists the Linux capabilities machined.service retains
+// in its CapabilityBoundingSet so it can create per-VM pivot_root + UID/GID
+// Firecracker jails (cladefs board 15772), inspect/reclaim cross-UID VM peers
+// (SO_PEERPIDFD / pidfd_getfd / process_madvise via CAP_SYS_PTRACE), configure
+// isolated TAP/netns interfaces, cgroup v2 leaves, and read-only ublk devices,
+// while each Firecracker child drops permanently to a distinct unprivileged
+// per-VM UID/GID with zero capabilities.
+var MachinedCapabilities = []string{
+	"CAP_CHOWN",
+	"CAP_FOWNER",
+	"CAP_KILL",
+	"CAP_DAC_OVERRIDE",
+	"CAP_DAC_READ_SEARCH",
+	"CAP_NET_ADMIN",
+	"CAP_NET_RAW",
+	"CAP_SYS_ADMIN",
+	"CAP_SETUID",
+	"CAP_SETGID",
+	"CAP_MKNOD",
+	"CAP_SYS_PTRACE",
+}
+
 const (
 	DefaultWorkerService   = "hotbed-worker.service"
 	DefaultMachinedService = "machined.service"
@@ -97,7 +119,7 @@ type MachinedUnitOptions struct {
 	ReadOnlyPaths     []string // optional ReadOnlyPaths (e.g. /etc/cladefs/peer-tls)
 	After             []string // extra After= units (e.g. tailscaled.service, mount units)
 	RequiresMountsFor []string // optional RequiresMountsFor= paths
-	User              string   // default cladefsd
+	User              string   // default root (machined requires euid 0 for per-VM Firecracker pivot_root + UID/GID jail)
 	SetupHostBin      string   // optional root ExecStartPre=+ host setup command
 }
 
@@ -114,7 +136,7 @@ func SystemdMachinedUnit(opts MachinedUnitOptions) string {
 	envFile := cmp.Or(opts.EnvFile, DefaultCladefsEnv)
 	masterKey := cmp.Or(opts.MasterKeyFile, DefaultMasterKeyFile)
 	cgBase := cmp.Or(opts.CgroupBase, vm.DefaultLinuxMachinedCgroupBase)
-	user := cmp.Or(opts.User, vm.DefaultVMUser)
+	user := cmp.Or(opts.User, "root")
 	roots := opts.DataRoots
 	if len(roots) == 0 {
 		roots = []string{"/var/lib/cladefsd"}
@@ -152,9 +174,12 @@ func SystemdMachinedUnit(opts MachinedUnitOptions) string {
 	b.WriteString("Slice=cladefs.slice\n")
 	fmt.Fprintf(&b, "User=%s\n", user)
 	fmt.Fprintf(&b, "Group=%s\n", user)
-	b.WriteString("SupplementaryGroups=kvm\n")
-	b.WriteString("AmbientCapabilities=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN\n")
-	b.WriteString("CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN\n")
+	caps := strings.Join(MachinedCapabilities, " ")
+	if user != "root" {
+		b.WriteString("SupplementaryGroups=kvm\n")
+		fmt.Fprintf(&b, "AmbientCapabilities=%s\n", caps)
+	}
+	fmt.Fprintf(&b, "CapabilityBoundingSet=%s\n", caps)
 	b.WriteString("RuntimeDirectory=machined\n")
 	b.WriteString("RuntimeDirectoryMode=0750\n")
 	fmt.Fprintf(&b, "EnvironmentFile=%s\n", systemdQuote(envFile))

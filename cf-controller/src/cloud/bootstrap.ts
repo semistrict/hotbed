@@ -400,11 +400,9 @@ Wants=network-online.target
 [Service]
 Type=exec
 Slice=cladefs.slice
-User=cladefsd
-Group=cladefsd
-SupplementaryGroups=kvm
-AmbientCapabilities=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN
-CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN
+User=root
+Group=root
+CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN CAP_SETUID CAP_SETGID CAP_MKNOD CAP_SYS_PTRACE
 RuntimeDirectory=machined
 RuntimeDirectoryMode=0750
 EnvironmentFile=/etc/cladefs/cladefsd.env

@@ -57,7 +57,13 @@ func TestReconcileManagedHostWritesAndReloadsOnlyOnChange(t *testing.T) {
 		"ExecStartPre=+" + setupBin,
 		"--cladefs-config " + cladefsTOML,
 		"ReadWritePaths=/var/lib/cladefsd /mnt/cladefs0/cladefsd",
+		"User=root",
+		"Group=root",
 		"CAP_SYS_ADMIN",
+		"CAP_SETUID",
+		"CAP_SETGID",
+		"CAP_MKNOD",
+		"CAP_SYS_PTRACE",
 	} {
 		if !strings.Contains(string(machinedUnit), want) {
 			t.Fatalf("machined.service missing %q:\n%s", want, machinedUnit)

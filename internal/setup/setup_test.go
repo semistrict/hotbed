@@ -61,9 +61,9 @@ func TestSystemdMachinedUnit(t *testing.T) {
 	})
 	for _, want := range []string{
 		"Slice=cladefs.slice",
-		"User=cladefsd",
-		"SupplementaryGroups=kvm",
-		"CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN",
+		"User=root",
+		"Group=root",
+		"CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN CAP_SETUID CAP_SETGID CAP_MKNOD CAP_SYS_PTRACE",
 		"RuntimeDirectory=machined",
 		"ExecStartPre=-/bin/rm -f /run/machined/machined.sock",
 		"ExecStart=/usr/local/bin/machined --socket /run/machined/machined.sock --images /var/lib/machined/images --state /run/machined/state --helper /usr/local/bin/firecracker --cladefs-config /etc/cladefs/cladefs.toml --cgroup-base /sys/fs/cgroup/machined-vms",
@@ -76,7 +76,9 @@ func TestSystemdMachinedUnit(t *testing.T) {
 			t.Fatalf("machined.service lacks %q:\n%s", want, unit)
 		}
 	}
-	if strings.Contains(unit, "MemoryMax") {
-		t.Fatalf("machined.service must never set MemoryMax:\n%s", unit)
+	for _, forbid := range []string{"MemoryMax", "User=cladefsd", "AmbientCapabilities="} {
+		if strings.Contains(unit, forbid) {
+			t.Fatalf("machined.service must not contain %q:\n%s", forbid, unit)
+		}
 	}
 }

@@ -44,7 +44,7 @@ func ensureLinuxMachined(
 	sock := cmp.Or(vmCfg.MachinedSock, vm.DefaultLinuxMachinedSock)
 	if unitBytes, err := os.ReadFile(linuxMachinedServicePath); err == nil {
 		if patched, changed := patchMachinedUnitCapabilities(string(unitBytes)); changed {
-			slog.Info("patching machined.service capabilities for isolated VM netns (CAP_SYS_ADMIN)")
+			slog.Info("patching machined.service for root per-VM Firecracker isolation")
 			if err := writeFileAtomic(linuxMachinedServicePath, []byte(patched), 0o644); err != nil {
 				return remote, fmt.Errorf("update %s: %w", linuxMachinedServicePath, err)
 			}

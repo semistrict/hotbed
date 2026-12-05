@@ -70,7 +70,9 @@ Environment=CLADEFSD_DRAIN=60
 	for _, want := range []string{
 		`After=network-online.target local-fs.target tailscaled.service mnt-fxdax\x2dscratch.mount mnt-fxdax\x2dscratch\x2dnvme1.mount`,
 		`RequiresMountsFor=/mnt/fxdax-scratch /mnt/fxdax-scratch-nvme1`,
-		`CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN`,
+		`User=root`,
+		`Group=root`,
+		`CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN CAP_SETUID CAP_SETGID CAP_MKNOD CAP_SYS_PTRACE`,
 		`RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK AF_PACKET`,
 		`ReadWritePaths=/mnt/fxdax-scratch/cladefsd /mnt/fxdax-scratch-nvme1/cladefsd /run/machined /var/lib/machined/images /sys/fs/cgroup`,
 		`ReadOnlyPaths=/etc/cladefs/peer-tls`,
@@ -88,18 +90,46 @@ Environment=CLADEFSD_DRAIN=60
 }
 
 func TestPatchMachinedUnitCapabilities(t *testing.T) {
-	oldUnit := "[Service]\nAmbientCapabilities=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE CAP_NET_ADMIN CAP_NET_RAW\nCapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE CAP_NET_ADMIN CAP_NET_RAW\n"
+	oldUnit := strings.Join([]string{
+		"[Unit]",
+		"Description=cladefs microVM and extent daemon (machined)",
+		"",
+		"[Service]",
+		"Type=exec",
+		"User=cladefsd",
+		"Group=cladefsd",
+		"SupplementaryGroups=kvm",
+		"AmbientCapabilities=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN",
+		"CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN",
+		"NoNewPrivileges=yes",
+		"",
+	}, "\n")
 	patched, changed := patchMachinedUnitCapabilities(oldUnit)
 	if !changed {
 		t.Fatal("expected patchMachinedUnitCapabilities to report changed=true")
 	}
-	if !strings.Contains(patched, "AmbientCapabilities=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN\n") {
-		t.Fatalf("missing CAP_SYS_ADMIN in AmbientCapabilities:\n%s", patched)
+	for _, want := range []string{
+		"User=root\n",
+		"Group=root\n",
+		"CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_SETUID CAP_SETGID CAP_MKNOD CAP_SYS_PTRACE\n",
+		"NoNewPrivileges=yes\n",
+	} {
+		if !strings.Contains(patched, want) {
+			t.Fatalf("missing %q in patched unit:\n%s", want, patched)
+		}
 	}
-	if !strings.Contains(patched, "CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN\n") {
-		t.Fatalf("missing CAP_SYS_ADMIN in CapabilityBoundingSet:\n%s", patched)
+	for _, forbid := range []string{"User=cladefsd", "Group=cladefsd", "SupplementaryGroups=kvm", "AmbientCapabilities="} {
+		if strings.Contains(patched, forbid) {
+			t.Fatalf("patched unit still contains %q:\n%s", forbid, patched)
+		}
 	}
 	if again, changedAgain := patchMachinedUnitCapabilities(patched); changedAgain || again != patched {
 		t.Fatalf("expected idempotent second call, got changed=%v:\n%s", changedAgain, again)
+	}
+
+	// A freshly rendered unit must already satisfy the patcher with changed=false.
+	fresh := renderMachinedUnitFromLegacy(legacyCladefsdConfig{DataRoots: []string{"/var/lib/cladefsd"}}, "", "", "")
+	if again, changedFresh := patchMachinedUnitCapabilities(fresh); changedFresh || again != fresh {
+		t.Fatalf("fresh machined.service should need no patch, got changed=%v:\n%s", changedFresh, again)
 	}
 }

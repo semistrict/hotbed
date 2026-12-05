@@ -419,6 +419,18 @@ func TestCloudNodeLifecycle(t *testing.T) {
 	if !strings.Contains(script, "ExecStart=/usr/local/bin/machined --socket /run/machined/machined.sock --images /var/lib/machined/images --state /run/machined/state --helper /usr/local/bin/firecracker --cladefs-config /etc/cladefs/cladefs.toml --cgroup-base /sys/fs/cgroup/machined-vms") {
 		t.Error("the first-boot script does not launch machined with --cladefs-config /etc/cladefs/cladefs.toml")
 	}
+	for _, want := range []string{
+		"User=root\n",
+		"Group=root\n",
+		"CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN CAP_SETUID CAP_SETGID CAP_MKNOD CAP_SYS_PTRACE\n",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("the first-boot script's machined.service is missing %q", want)
+		}
+	}
+	if strings.Contains(script, "User=cladefsd") {
+		t.Error("the first-boot script must not run machined.service as User=cladefsd (cladefs board 15772 requires euid 0 for per-VM Firecracker jails)")
+	}
 	if got := bootScriptValue(t, script, "HOST"); got != host {
 		t.Errorf("the first-boot script's HOST is %q, want %q", got, host)
 	}

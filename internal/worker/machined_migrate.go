@@ -164,24 +164,62 @@ func renderMachinedUnitFromLegacy(cfg legacyCladefsdConfig, sock, images, helper
 	})
 }
 
-// patchMachinedUnitCapabilities ensures an existing machined.service unit
-// grants CAP_SYS_ADMIN (required by machined's isolated per-VM CLONE_NEWNET
-// network namespaces and Firecracker pre_exec setns/unshare). Returns the
-// updated unit text and whether any change was made.
+// patchMachinedUnitCapabilities upgrades an existing Linux machined.service
+// unit to run as User=root / Group=root with the CapabilityBoundingSet
+// required by machined's per-VM Firecracker pivot_root + UID/GID jail
+// (cladefs board 15772), isolated TAP/netns, and read-only ublk devices.
+// Returns the updated unit text and whether any change was made.
 func patchMachinedUnitCapabilities(unit string) (string, bool) {
 	lines := strings.Split(unit, "\n")
+	out := make([]string, 0, len(lines))
 	changed := false
-	for i, line := range lines {
+	section := ""
+	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "AmbientCapabilities=") || strings.HasPrefix(trimmed, "CapabilityBoundingSet=") {
-			if !slices.Contains(strings.Fields(strings.SplitN(trimmed, "=", 2)[1]), "CAP_SYS_ADMIN") {
-				lines[i] = trimmed + " CAP_SYS_ADMIN"
+		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+			section = trimmed
+			out = append(out, line)
+			continue
+		}
+		if section == "[Service]" {
+			switch {
+			case strings.HasPrefix(trimmed, "User="):
+				if strings.TrimSpace(strings.SplitN(trimmed, "=", 2)[1]) != "root" {
+					out = append(out, "User=root")
+					changed = true
+					continue
+				}
+			case strings.HasPrefix(trimmed, "Group="):
+				if strings.TrimSpace(strings.SplitN(trimmed, "=", 2)[1]) != "root" {
+					out = append(out, "Group=root")
+					changed = true
+					continue
+				}
+			case trimmed == "SupplementaryGroups=kvm":
 				changed = true
+				continue
+			case strings.HasPrefix(trimmed, "AmbientCapabilities="):
+				changed = true
+				continue
+			case strings.HasPrefix(trimmed, "CapabilityBoundingSet="):
+				have := strings.Fields(strings.SplitN(trimmed, "=", 2)[1])
+				updated := append([]string(nil), have...)
+				for _, cap := range hostunit.MachinedCapabilities {
+					if !slices.Contains(updated, cap) {
+						updated = append(updated, cap)
+						changed = true
+					}
+				}
+				if len(updated) != len(have) {
+					out = append(out, "CapabilityBoundingSet="+strings.Join(updated, " "))
+					continue
+				}
 			}
 		}
+		out = append(out, line)
 	}
 	if !changed {
 		return unit, false
 	}
-	return strings.Join(lines, "\n"), true
+	return strings.Join(out, "\n"), true
 }
