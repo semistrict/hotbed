@@ -8962,7 +8962,7 @@ service REAPIService {
     option (command) = {
       name: "reapi status"
       read_only: true
-      format: "REAPI v2 distributed builds: {{if .enabled}}enabled{{else}}disabled{{end}}\n  endpoint (in VM)  {{.guestEndpoint}}\n  r2 store          {{.r2Bucket}}/{{.r2Prefix}} (ttl {{.cacheTtlDays}}d)\n  fleet slots       {{.activeSlots}}/{{.totalSlots}} active ({{.queuedActions}} queued)\n  fleet actions     {{.totalDispatched}} dispatched, {{.totalFailed}} failed, {{.dedupHits}} deduplicated\n  action cache      {{.totalAcHits}} hits, {{.totalAcMisses}} misses\n  cas traffic       {{bytes .totalCasBytesDown}} down, {{bytes .totalCasBytesUp}} up\n{{if .workers}}\nWORKERS\n{{range .workers}}  {{pad 18 .hostname}}  {{pad 12 .platform}}  slots {{.activeSlots}}/{{.maxSlots}}  {{if not .online}}offline{{else if .draining}}draining{{else if not .executeEnabled}}cache-only{{else if not .accepting}}held ({{.holdReason}}){{else}}ready{{end}}{{if .metrics}}  exec={{.metrics.actionsExecuted}}  ac={{.metrics.acHits}}/{{.metrics.acMisses}}  l1={{bytes .metrics.localCacheBytes}}{{end}}\n{{end}}{{end}}"
+      format: "REAPI v2 distributed builds: {{if .enabled}}enabled{{else}}disabled{{end}}\n  endpoint (in VM)  {{.guestEndpoint}}\n  r2 store          {{.r2Bucket}}/{{.r2Prefix}} (ttl {{.cacheTtlDays}}d)\n  fleet slots       {{.activeSlots}}/{{.totalSlots}} active ({{.queuedActions}} queued)\n  fleet actions     {{.totalDispatched}} dispatched, {{.totalFailed}} failed, {{.dedupHits}} deduplicated\n  action cache      {{.totalAcHits}} hits, {{.totalAcMisses}} misses\n  cas traffic       {{bytes .totalCasBytesDown}} down, {{bytes .totalCasBytesUp}} up\n{{if .workers}}\nWORKERS\n{{range .workers}}  {{pad 18 .hostname}}  {{pad 12 .platform}}  slots {{.activeSlots}}/{{.maxSlots}}  {{if not .online}}offline{{else if .draining}}draining{{else if not .executeEnabled}}cache-only{{else if not .accepting}}held ({{.holdReason}}){{else}}ready{{end}}{{if .packedCas}} [packed-cas]{{end}}{{if .metrics}}  exec={{.metrics.actionsExecuted}}  ac={{.metrics.acHits}}/{{.metrics.acMisses}}  l1={{bytes .metrics.localCacheBytes}}{{end}}\n{{end}}{{end}}"
     };
   }
 
@@ -9004,6 +9004,8 @@ message REAPIWorkerStatus {
   bool accepting = 7;
   string hold_reason = 8;
   REAPIMetrics metrics = 9;
+  // True when cladefsd Packed CAS (cladefs.cas.v1) is live on this worker.
+  bool packed_cas = 10;
 }
 
 message InlineREAPIBlob {
@@ -9032,6 +9034,9 @@ message RunREAPIActionRequest {
   // executing worker skips CAS/R2 round-trips before materializing inputs.
   bytes action_proto = 12;
   bytes command_proto = 13;
+  // True when the requester uploaded inputs to cladefsd Packed CAS (_cas/),
+  // so the scheduler routes only to execution workers with Packed CAS active.
+  bool packed_cas = 14;
 }
 
 message RunREAPIActionResponse {
@@ -9072,6 +9077,7 @@ message REAPIWorkerNodeStatus {
   int32 max_slots = 11;
   int32 controller_inflight = 12;
   REAPIMetrics metrics = 13;
+  bool packed_cas = 14;
 }
 
 message GetREAPIStatusResponse {

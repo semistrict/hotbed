@@ -928,6 +928,7 @@ func (s *Server) Execute(req *re.ExecuteRequest, stream re.Execution_ExecuteServ
 		TimeoutSeconds:    timeoutSec,
 		RequesterNodeId:   s.requesterNodeID,
 		RequesterPeerAddr: reqPeerAddr,
+		PackedCas:         s.cas.HasPackedCAS(),
 	}
 	if len(actionBytes) <= maxInlineFileBytes {
 		dispatchReq.ActionProto = actionBytes

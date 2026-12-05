@@ -259,6 +259,46 @@ describe("REAPIScheduler", () => {
 		});
 		await expect(scheduler.dispatch(ctrl, req)).rejects.toThrow(/no online REAPI execution worker/);
 	});
+
+	it("isolates packed-CAS actions from legacy direct-R2 workers during rolling upgrades", async () => {
+		const scheduler = new REAPIScheduler();
+		const legacy = makeNode("n-legacy", "legacy", { maxSlots: 48, cpuBusy: 0.01 });
+		const packed = makeNode("n-packed", "packed", { maxSlots: 16, cpuBusy: 0.2 });
+		packed.reapi!.packedCas = true;
+
+		const calledOn: string[] = [];
+		const ctrl = fakeCtrl([legacy, packed], async (nodeId) => {
+			calledOn.push(nodeId);
+			return create(RunREAPIActionResponseSchema, {
+				workerNodeId: nodeId,
+				workerHostname: nodeId === "n-packed" ? "packed" : "legacy",
+				exitCode: 0,
+			});
+		});
+
+		const packedReq = create(RunREAPIActionRequestSchema, {
+			instanceName: "browsish",
+			actionDigestHash: "c".repeat(64),
+			actionDigestSize: 64n,
+			osFamily: "linux",
+			isa: "x86_64",
+			packedCas: true,
+		});
+		const legacyReq = create(RunREAPIActionRequestSchema, {
+			instanceName: "browsish",
+			actionDigestHash: "d".repeat(64),
+			actionDigestSize: 64n,
+			osFamily: "linux",
+			isa: "x86_64",
+			packedCas: false,
+		});
+
+		const r1 = await scheduler.dispatch(ctrl, packedReq);
+		const r2 = await scheduler.dispatch(ctrl, legacyReq);
+		expect(r1.workerHostname).toBe("packed");
+		expect(r2.workerHostname).toBe("legacy");
+		expect(calledOn).toEqual(["n-packed", "n-legacy"]);
+	});
 });
 
 describe("WorkerREAPIConfig validation & merge + cloud hasWork", () => {

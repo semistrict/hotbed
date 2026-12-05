@@ -56,7 +56,8 @@ type CAS struct {
 
 	packedProvider func() PackedCAS
 	packedMu       sync.Mutex
-	packedUnavail  PackedCAS // if equal to current provider result, [cas] is Unimplemented on this daemon
+	packedReady    PackedCAS // probed and confirmed serving cladefs.cas.v1
+	packedUnavail  PackedCAS // probed/observed Unimplemented on this daemon
 	packedWarned   bool
 
 	dlGroup   singleflight.Group
@@ -150,10 +151,11 @@ func NewCAS(cfg CASConfig) (*CAS, error) {
 	return c, nil
 }
 
-// livePackedCAS returns the active cladefsd PackedCAS client, or nil if none is
-// configured or this daemon build/config returned Unimplemented. Reconnecting to
-// a new cladefsd client instance automatically clears any previous Unimplemented
-// latch so upgrading cladefsd activates Packed CAS without restarting the worker.
+// livePackedCAS returns the active cladefsd PackedCAS client, probing
+// cladefs.cas.v1 once per client instance so HasPackedCAS accurately reports
+// whether [cas] is enabled from the very first heartbeat. Reconnecting to a new
+// cladefsd client instance automatically re-probes so upgrading cladefsd
+// activates Packed CAS without restarting the worker.
 func (c *CAS) livePackedCAS() PackedCAS {
 	if c.packedProvider == nil {
 		return nil
@@ -163,19 +165,41 @@ func (c *CAS) livePackedCAS() PackedCAS {
 		return nil
 	}
 	c.packedMu.Lock()
-	defer c.packedMu.Unlock()
+	if c.packedReady != nil && c.packedReady == p {
+		c.packedMu.Unlock()
+		return p
+	}
 	if c.packedUnavail != nil && c.packedUnavail == p {
+		c.packedMu.Unlock()
 		return nil
 	}
 	if c.packedUnavail != nil && c.packedUnavail != p {
 		c.packedUnavail = nil
 		c.packedWarned = false
 	}
-	return p
+	c.packedMu.Unlock()
+
+	probeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, err := p.FindMissingBlobs(probeCtx, nil)
+	if err == nil {
+		c.packedMu.Lock()
+		c.packedReady = p
+		c.packedUnavail = nil
+		c.packedMu.Unlock()
+		return p
+	}
+	if errors.Is(err, ErrPackedCASUnavailable) {
+		c.markPackedUnavailable(p, err)
+	}
+	return nil
 }
 
 func (c *CAS) markPackedUnavailable(p PackedCAS, err error) {
 	c.packedMu.Lock()
+	if c.packedReady == p {
+		c.packedReady = nil
+	}
 	c.packedUnavail = p
 	shouldLog := !c.packedWarned
 	c.packedWarned = true

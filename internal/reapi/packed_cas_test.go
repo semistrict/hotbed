@@ -675,6 +675,12 @@ func TestPackedCASFallbackAndReconnectRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// HasPackedCAS probes immediately on first call so heartbeats report false
+	// on daemons without [cas] before any action runs.
+	if cas.HasPackedCAS() {
+		t.Fatal("HasPackedCAS() = true on daemon returning Unimplemented, want false")
+	}
+
 	// While oldDaemon returns Unimplemented, PutBytes falls back cleanly to direct R2.
 	d1, err := cas.PutBytes(ctx, nil, []byte("fallback-to-direct-r2"))
 	if err != nil {
@@ -688,6 +694,9 @@ func TestPackedCASFallbackAndReconnectRecovery(t *testing.T) {
 	// Upgrade/reconnect to a new cladefsd instance with [cas] enabled -> latch clears!
 	newDaemon := mesh.addNode("10.0.0.1:9185-v2")
 	cur.Store(newDaemon)
+	if !cas.HasPackedCAS() {
+		t.Fatal("HasPackedCAS() = false after reconnect to [cas]-enabled daemon, want true")
+	}
 	d2, err := cas.PutBytes(ctx, nil, []byte("routed-to-packed-cas"))
 	if err != nil {
 		t.Fatal(err)

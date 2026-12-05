@@ -256,6 +256,7 @@ func (e *Executor) StatusWithAdmit(admitOK bool, admitReason string) *pb.REAPIWo
 		Accepting:      accepting,
 		HoldReason:     holdReason,
 		Metrics:        e.cfg.CAS.MetricsSnapshot(),
+		PackedCas:      e.cfg.CAS.HasPackedCAS(),
 	}
 }
 

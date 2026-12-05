@@ -45440,8 +45440,10 @@ type REAPIWorkerStatus struct {
 	Accepting      bool                   `protobuf:"varint,7,opt,name=accepting,proto3" json:"accepting,omitempty"`
 	HoldReason     string                 `protobuf:"bytes,8,opt,name=hold_reason,json=holdReason,proto3" json:"hold_reason,omitempty"`
 	Metrics        *REAPIMetrics          `protobuf:"bytes,9,opt,name=metrics,proto3" json:"metrics,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// True when cladefsd Packed CAS (cladefs.cas.v1) is live on this worker.
+	PackedCas     bool `protobuf:"varint,10,opt,name=packed_cas,json=packedCas,proto3" json:"packed_cas,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *REAPIWorkerStatus) Reset() {
@@ -45537,6 +45539,13 @@ func (x *REAPIWorkerStatus) GetMetrics() *REAPIMetrics {
 	return nil
 }
 
+func (x *REAPIWorkerStatus) GetPackedCas() bool {
+	if x != nil {
+		return x.PackedCas
+	}
+	return false
+}
+
 type InlineREAPIBlob struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Hash          string                 `protobuf:"bytes,1,opt,name=hash,proto3" json:"hash,omitempty"`
@@ -45616,8 +45625,11 @@ type RunREAPIActionRequest struct {
 	RequesterPeerAddr string `protobuf:"bytes,11,opt,name=requester_peer_addr,json=requesterPeerAddr,proto3" json:"requester_peer_addr,omitempty"`
 	// Optional inlined Action and Command protobuf bytes (<=256 KiB each) so the
 	// executing worker skips CAS/R2 round-trips before materializing inputs.
-	ActionProto   []byte `protobuf:"bytes,12,opt,name=action_proto,json=actionProto,proto3" json:"action_proto,omitempty"`
-	CommandProto  []byte `protobuf:"bytes,13,opt,name=command_proto,json=commandProto,proto3" json:"command_proto,omitempty"`
+	ActionProto  []byte `protobuf:"bytes,12,opt,name=action_proto,json=actionProto,proto3" json:"action_proto,omitempty"`
+	CommandProto []byte `protobuf:"bytes,13,opt,name=command_proto,json=commandProto,proto3" json:"command_proto,omitempty"`
+	// True when the requester uploaded inputs to cladefsd Packed CAS (_cas/),
+	// so the scheduler routes only to execution workers with Packed CAS active.
+	PackedCas     bool `protobuf:"varint,14,opt,name=packed_cas,json=packedCas,proto3" json:"packed_cas,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -45741,6 +45753,13 @@ func (x *RunREAPIActionRequest) GetCommandProto() []byte {
 		return x.CommandProto
 	}
 	return nil
+}
+
+func (x *RunREAPIActionRequest) GetPackedCas() bool {
+	if x != nil {
+		return x.PackedCas
+	}
+	return false
 }
 
 type RunREAPIActionResponse struct {
@@ -45926,6 +45945,7 @@ type REAPIWorkerNodeStatus struct {
 	MaxSlots           int32                  `protobuf:"varint,11,opt,name=max_slots,json=maxSlots,proto3" json:"max_slots,omitempty"`
 	ControllerInflight int32                  `protobuf:"varint,12,opt,name=controller_inflight,json=controllerInflight,proto3" json:"controller_inflight,omitempty"`
 	Metrics            *REAPIMetrics          `protobuf:"bytes,13,opt,name=metrics,proto3" json:"metrics,omitempty"`
+	PackedCas          bool                   `protobuf:"varint,14,opt,name=packed_cas,json=packedCas,proto3" json:"packed_cas,omitempty"`
 	unknownFields      protoimpl.UnknownFields
 	sizeCache          protoimpl.SizeCache
 }
@@ -46049,6 +46069,13 @@ func (x *REAPIWorkerNodeStatus) GetMetrics() *REAPIMetrics {
 		return x.Metrics
 	}
 	return nil
+}
+
+func (x *REAPIWorkerNodeStatus) GetPackedCas() bool {
+	if x != nil {
+		return x.PackedCas
+	}
+	return false
 }
 
 type GetREAPIStatusResponse struct {
@@ -51427,7 +51454,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	" \x01(\x04R\n" +
 	"casBytesUp\x12*\n" +
 	"\x11local_cache_bytes\x18\v \x01(\x04R\x0flocalCacheBytes\x12;\n" +
-	"\x1alocal_cache_capacity_bytes\x18\f \x01(\x04R\x17localCacheCapacityBytes\"\xb7\x02\n" +
+	"\x1alocal_cache_capacity_bytes\x18\f \x01(\x04R\x17localCacheCapacityBytes\"\xd6\x02\n" +
 	"\x11REAPIWorkerStatus\x12\x18\n" +
 	"\aenabled\x18\x01 \x01(\bR\aenabled\x12'\n" +
 	"\x0fexecute_enabled\x18\x02 \x01(\bR\x0eexecuteEnabled\x12\x1b\n" +
@@ -51438,12 +51465,15 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\taccepting\x18\a \x01(\bR\taccepting\x12\x1f\n" +
 	"\vhold_reason\x18\b \x01(\tR\n" +
 	"holdReason\x121\n" +
-	"\ametrics\x18\t \x01(\v2\x17.hotbed.v1.REAPIMetricsR\ametrics\"X\n" +
+	"\ametrics\x18\t \x01(\v2\x17.hotbed.v1.REAPIMetricsR\ametrics\x12\x1d\n" +
+	"\n" +
+	"packed_cas\x18\n" +
+	" \x01(\bR\tpackedCas\"X\n" +
 	"\x0fInlineREAPIBlob\x12\x12\n" +
 	"\x04hash\x18\x01 \x01(\tR\x04hash\x12\x1d\n" +
 	"\n" +
 	"size_bytes\x18\x02 \x01(\x03R\tsizeBytes\x12\x12\n" +
-	"\x04data\x18\x03 \x01(\fR\x04data\"\x8b\x04\n" +
+	"\x04data\x18\x03 \x01(\fR\x04data\"\xaa\x04\n" +
 	"\x15RunREAPIActionRequest\x12#\n" +
 	"\rinstance_name\x18\x01 \x01(\tR\finstanceName\x12,\n" +
 	"\x12action_digest_hash\x18\x02 \x01(\tR\x10actionDigestHash\x12,\n" +
@@ -51459,7 +51489,9 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	" \x01(\tR\x0frequesterNodeId\x12.\n" +
 	"\x13requester_peer_addr\x18\v \x01(\tR\x11requesterPeerAddr\x12!\n" +
 	"\faction_proto\x18\f \x01(\fR\vactionProto\x12#\n" +
-	"\rcommand_proto\x18\r \x01(\fR\fcommandProto\"\xcc\x03\n" +
+	"\rcommand_proto\x18\r \x01(\fR\fcommandProto\x12\x1d\n" +
+	"\n" +
+	"packed_cas\x18\x0e \x01(\bR\tpackedCas\"\xcc\x03\n" +
 	"\x16RunREAPIActionResponse\x12.\n" +
 	"\x13action_result_proto\x18\x01 \x01(\fR\x11actionResultProto\x12#\n" +
 	"\rcached_result\x18\x02 \x01(\bR\fcachedResult\x12\x1b\n" +
@@ -51474,7 +51506,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x10worker_peer_addr\x18\n" +
 	" \x01(\tR\x0eworkerPeerAddr\x12A\n" +
 	"\x0einline_outputs\x18\v \x03(\v2\x1a.hotbed.v1.InlineREAPIBlobR\rinlineOutputs\"\x17\n" +
-	"\x15GetREAPIStatusRequest\"\xc2\x03\n" +
+	"\x15GetREAPIStatusRequest\"\xe1\x03\n" +
 	"\x15REAPIWorkerNodeStatus\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x1a\n" +
 	"\bhostname\x18\x02 \x01(\tR\bhostname\x12\x16\n" +
@@ -51490,7 +51522,9 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	" \x01(\x05R\vactiveSlots\x12\x1b\n" +
 	"\tmax_slots\x18\v \x01(\x05R\bmaxSlots\x12/\n" +
 	"\x13controller_inflight\x18\f \x01(\x05R\x12controllerInflight\x121\n" +
-	"\ametrics\x18\r \x01(\v2\x17.hotbed.v1.REAPIMetricsR\ametrics\"\xf7\x04\n" +
+	"\ametrics\x18\r \x01(\v2\x17.hotbed.v1.REAPIMetricsR\ametrics\x12\x1d\n" +
+	"\n" +
+	"packed_cas\x18\x0e \x01(\bR\tpackedCas\"\xf7\x04\n" +
 	"\x16GetREAPIStatusResponse\x12\x18\n" +
 	"\aenabled\x18\x01 \x01(\bR\aenabled\x12%\n" +
 	"\x0eguest_endpoint\x18\x02 \x01(\tR\rguestEndpoint\x12\x1b\n" +
@@ -52274,10 +52308,10 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x11DeleteCloudSecret\x12#.hotbed.v1.DeleteCloudSecretRequest\x1a\x16.hotbed.v1.CloudSecret\"+\x82\xb5\x18'\n" +
 	"\x0fcloud rm-secretX\x01b\x12{{.name}}  removed\x12X\n" +
 	"\x0fReportCloudBoot\x12!.hotbed.v1.ReportCloudBootRequest\x1a\".hotbed.v1.ReportCloudBootResponse\x12Y\n" +
-	"\x14TakeCloudBootSecrets\x12&.hotbed.v1.TakeCloudBootSecretsRequest\x1a\x19.hotbed.v1.CladefsSecrets2\xb1\r\n" +
-	"\fREAPIService\x12\xc8\b\n" +
-	"\x0eGetREAPIStatus\x12 .hotbed.v1.GetREAPIStatusRequest\x1a!.hotbed.v1.GetREAPIStatusResponse\"\xf0\a\x82\xb5\x18\xe8\a\n" +
-	"\freapi statusP\x01b\xd5\aREAPI v2 distributed builds: {{if .enabled}}enabled{{else}}disabled{{end}}\n" +
+	"\x14TakeCloudBootSecrets\x12&.hotbed.v1.TakeCloudBootSecretsRequest\x1a\x19.hotbed.v1.CladefsSecrets2\xd6\r\n" +
+	"\fREAPIService\x12\xed\b\n" +
+	"\x0eGetREAPIStatus\x12 .hotbed.v1.GetREAPIStatusRequest\x1a!.hotbed.v1.GetREAPIStatusResponse\"\x95\b\x82\xb5\x18\x8d\b\n" +
+	"\freapi statusP\x01b\xfa\aREAPI v2 distributed builds: {{if .enabled}}enabled{{else}}disabled{{end}}\n" +
 	"  endpoint (in VM)  {{.guestEndpoint}}\n" +
 	"  r2 store          {{.r2Bucket}}/{{.r2Prefix}} (ttl {{.cacheTtlDays}}d)\n" +
 	"  fleet slots       {{.activeSlots}}/{{.totalSlots}} active ({{.queuedActions}} queued)\n" +
@@ -52286,7 +52320,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"  cas traffic       {{bytes .totalCasBytesDown}} down, {{bytes .totalCasBytesUp}} up\n" +
 	"{{if .workers}}\n" +
 	"WORKERS\n" +
-	"{{range .workers}}  {{pad 18 .hostname}}  {{pad 12 .platform}}  slots {{.activeSlots}}/{{.maxSlots}}  {{if not .online}}offline{{else if .draining}}draining{{else if not .executeEnabled}}cache-only{{else if not .accepting}}held ({{.holdReason}}){{else}}ready{{end}}{{if .metrics}}  exec={{.metrics.actionsExecuted}}  ac={{.metrics.acHits}}/{{.metrics.acMisses}}  l1={{bytes .metrics.localCacheBytes}}{{end}}\n" +
+	"{{range .workers}}  {{pad 18 .hostname}}  {{pad 12 .platform}}  slots {{.activeSlots}}/{{.maxSlots}}  {{if not .online}}offline{{else if .draining}}draining{{else if not .executeEnabled}}cache-only{{else if not .accepting}}held ({{.holdReason}}){{else}}ready{{end}}{{if .packedCas}} [packed-cas]{{end}}{{if .metrics}}  exec={{.metrics.actionsExecuted}}  ac={{.metrics.acHits}}/{{.metrics.acMisses}}  l1={{bytes .metrics.localCacheBytes}}{{end}}\n" +
 	"{{end}}{{end}}\x90\x02\x02\x12\xa3\x03\n" +
 	"\x0fSweepREAPICache\x12!.hotbed.v1.SweepREAPICacheRequest\x1a\".hotbed.v1.SweepREAPICacheResponse\"\xc8\x02\x82\xb5\x18\xc3\x02\n" +
 	"\breapi gcb\xb6\x02{{if .dryRun}}dry-run: {{end}}scanned {{.scannedObjects}} objects ({{bytes .scannedBytes}}) under {{.bucket}}/{{.prefix}} (ttl > {{.maxAgeDays}}d): {{if .dryRun}}would delete{{else}}deleted{{end}} {{.deletedObjects}} objects ({{bytes .deletedBytes}}){{if .truncated}} [truncated; run again to continue]{{end}}\n" +

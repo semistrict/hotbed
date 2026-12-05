@@ -84,7 +84,7 @@ export class REAPIScheduler {
 		}
 		const canDedup = !req.skipCacheLookup && !req.doNotCache;
 		const dedupKey = canDedup
-			? `${req.instanceName}\0${req.actionDigestHash}\0${req.actionDigestSize}\0${normalizeOS(req.osFamily)}\0${normalizeISA(req.isa)}\0${req.containerImage}`
+			? `${req.instanceName}\0${req.actionDigestHash}\0${req.actionDigestSize}\0${normalizeOS(req.osFamily)}\0${normalizeISA(req.isa)}\0${req.containerImage}\0${req.packedCas ? 1 : 0}`
 			: "";
 
 		if (dedupKey) {
@@ -265,6 +265,7 @@ export class REAPIScheduler {
 
 			const st = node.reapi;
 			if (!st || !st.enabled || !st.executeEnabled) continue;
+			if (Boolean(st.packedCas) !== Boolean(req.packedCas)) continue;
 
 			const nodeOS = normalizeOS(st.osFamily || node.resources?.os || "");
 			const nodeISA = normalizeISA(st.isa || node.resources?.arch || "");
@@ -356,6 +357,7 @@ export class REAPIScheduler {
 					maxSlots: st?.maxSlots ?? 0,
 					controllerInflight: inflight,
 					metrics,
+					packedCas: Boolean(st?.packedCas),
 				}),
 			);
 		}

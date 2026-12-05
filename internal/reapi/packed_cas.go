@@ -248,6 +248,14 @@ func (p CladeFSPackedCAS) BatchGetBlobs(ctx context.Context, digests []*re.Diges
 }
 
 func (p CladeFSPackedCAS) FindMissingBlobs(ctx context.Context, digests []*re.Digest) ([]*re.Digest, error) {
+	if len(digests) == 0 {
+		// Still issue an empty RPC so callers can probe whether cladefs.cas.v1
+		// is enabled on this daemon (Unimplemented when [cas] is disabled).
+		if _, err := p.client.FindMissingBlobs(ctx, &casv1.FindMissingBlobsRequest{}); err != nil {
+			return nil, mapPackedCASErr(err)
+		}
+		return nil, nil
+	}
 	var missing []*re.Digest
 	for start := 0; start < len(digests); start += maxPackedCASFindMissing {
 		end := min(start+maxPackedCASFindMissing, len(digests))
