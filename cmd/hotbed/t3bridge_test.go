@@ -240,3 +240,140 @@ func TestDaemonCLICommands(t *testing.T) {
 		t.Fatalf("expected --debounce validation error, got code=%d stderr=%q", code, stderr)
 	}
 }
+
+func TestT3BridgeMemoryNotificationsWithControllerDO(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t)
+	c.ok(nil, "project", "add", "proj-a")
+	c.ok(nil, "project", "add", "proj-b")
+
+	c.setenv("T3CODE_THREAD_ID", "thread-a-run")
+	c.ok(nil, "session", "start", "s-a-run", "-p", "proj-a")
+
+	c.setenv("T3CODE_THREAD_ID", "thread-a-idle")
+	c.ok(nil, "session", "start", "s-a-idle", "-p", "proj-a")
+
+	c.setenv("T3CODE_THREAD_ID", "thread-a-author")
+	c.ok(nil, "session", "start", "s-a-author", "-p", "proj-a")
+
+	c.setenv("T3CODE_THREAD_ID", "thread-b-run")
+	c.ok(nil, "session", "start", "s-b-run", "-p", "proj-b")
+
+	c.setenv("T3CODE_THREAD_ID", "")
+
+	t3 := newBridgeTestT3()
+	t3.set("thread-a-run", t3bridge.ThreadState{Exists: true, Status: "running", ActiveRunID: "run-a"})
+	t3.set("thread-a-idle", t3bridge.ThreadState{Exists: true, Status: "completed"})
+	t3.set("thread-a-author", t3bridge.ThreadState{Exists: true, Status: "running", ActiveRunID: "run-author"})
+	t3.set("thread-b-run", t3bridge.ThreadState{Exists: true, Status: "waiting", PendingBackgroundTasks: 1})
+
+	store := &t3bridge.StateStore{Path: filepath.Join(t.TempDir(), "mem-e2e-state.json")}
+	bridge, err := t3bridge.New(t3bridge.Config{
+		ControllerURL: c.ctrlSrv.URL,
+		TokenFunc:     func(context.Context) (string, error) { return c.harness.Token(), nil },
+		HTTPClient:    c.cli.stream,
+		T3:            t3,
+		State:         store,
+		Debounce:      40 * time.Millisecond,
+		PollInterval:  20 * time.Millisecond,
+		Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("t3bridge.New: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- bridge.Run(ctx) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("bridge.Run: %v", err)
+		}
+	}()
+
+	c.eventually("question bridge connected", func() bool {
+		var res struct {
+			Count int `json:"count"`
+		}
+		if err := c.harness.DoJSON(context.Background(), c.doName, "GET", "/__test/inspect?kind=connectedQuestionBridges", nil, &res); err != nil {
+			return false
+		}
+		return res.Count == 1
+	})
+
+	// 1. Author in proj-a adds a proj-a memory -> ONLY thread-a-run is notified
+	// (author thread excluded, idle thread skipped, proj-b out of scope).
+	var projMem struct {
+		Id int32 `json:"id"`
+	}
+	c.ok(&projMem, "memory", "add", "-s", "s-a-author",
+		"--slug", "proj-a-rule",
+		"--summary", "Always check proj-a invariants.",
+		"--body", "Detailed proj-a rule body.",
+		"--rationale", "learned during proj-a work",
+	)
+
+	select {
+	case w := <-t3.sentCh:
+		if w.ThreadID != "thread-a-run" {
+			t.Fatalf("project memory wake thread = %q, want thread-a-run", w.ThreadID)
+		}
+		if !strings.Contains(w.Message, "`proj-a-rule`") || !strings.Contains(w.Message, "Always check proj-a invariants.") {
+			t.Fatalf("project memory wake missing details:\n%s", w.Message)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for project memory notification on thread-a-run")
+	}
+	select {
+	case w := <-t3.sentCh:
+		t.Fatalf("unexpected extra notification for project memory: %+v", w)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	// 2. Promote proj-a-rule to global -> ONLY thread-b-run is notified (proj-a sessions already had it).
+	c.ok(nil, "memory", "promote", fmt.Sprintf("%d", projMem.Id))
+	select {
+	case w := <-t3.sentCh:
+		if w.ThreadID != "thread-b-run" {
+			t.Fatalf("promoted memory wake thread = %q, want thread-b-run", w.ThreadID)
+		}
+		if !strings.Contains(w.Message, "promoted to global") || !strings.Contains(w.Message, "`proj-a-rule`") {
+			t.Fatalf("promoted memory wake unexpected:\n%s", w.Message)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for promoted memory notification on thread-b-run")
+	}
+	select {
+	case w := <-t3.sentCh:
+		t.Fatalf("unexpected extra notification for promoted memory: %+v", w)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	// 3. User (no session) adds a global memory -> all three running threads
+	// (thread-a-run, thread-a-author, thread-b-run) receive it; thread-a-idle does not.
+	c.ok(nil, "memory", "add", "--global",
+		"--slug", "global-rule",
+		"--summary", "Applies to every project.",
+		"--body", "Detailed global rule body.",
+	)
+	got := map[string]string{}
+	for range 3 {
+		select {
+		case w := <-t3.sentCh:
+			got[w.ThreadID] = w.Message
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for 3 global memory notifications; got %v", got)
+		}
+	}
+	for _, tid := range []string{"thread-a-run", "thread-a-author", "thread-b-run"} {
+		if !strings.Contains(got[tid], "`global-rule`") {
+			t.Fatalf("thread %s missing global-rule notification; got %v", tid, got)
+		}
+	}
+	select {
+	case w := <-t3.sentCh:
+		t.Fatalf("idle thread or extra thread should not be notified: %+v", w)
+	case <-time.After(200 * time.Millisecond):
+	}
+}

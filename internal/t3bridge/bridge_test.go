@@ -716,11 +716,19 @@ if [ "$1" = "thread" ] && [ "$2" = "show" ]; then
   tid="$3"
   case "$tid" in
     idle-thread)
-      echo '{"thread":{"threadId":"idle-thread","link":"https://app.t3.codes/threads/env-1/idle-thread","status":"completed","activeRunId":null,"pendingRequestCount":0,"blockedOnThreadWait":false,"archived":false},"messages":[],"error":null}'
+      echo '{"thread":{"threadId":"idle-thread","link":"https://app.t3.codes/threads/env-1/idle-thread","status":"completed","activeRunId":null,"pendingRequestCount":0,"blockedOnThreadWait":false,"archived":false,"settled":false,"pendingBackgroundTasks":[]},"messages":[],"error":null}'
       exit 0
       ;;
     busy-thread)
-      echo '{"thread":{"threadId":"busy-thread","status":"running","activeRunId":"run-1","pendingRequestCount":1,"blockedOnThreadWait":false,"archived":false},"messages":[],"error":null}'
+      echo '{"thread":{"threadId":"busy-thread","status":"running","activeRunId":"run-1","pendingRequestCount":1,"blockedOnThreadWait":false,"archived":false,"settled":false,"pendingBackgroundTasks":[]},"messages":[],"error":null}'
+      exit 0
+      ;;
+    waiting-bg-thread)
+      echo '{"thread":{"threadId":"waiting-bg-thread","status":"waiting","activeRunId":null,"pendingRequestCount":0,"blockedOnThreadWait":false,"archived":false,"settled":false,"pendingBackgroundTasks":[{"id":"bg-1"}]},"messages":[],"error":null}'
+      exit 0
+      ;;
+    settled-thread)
+      echo '{"thread":{"threadId":"settled-thread","status":"completed","activeRunId":null,"pendingRequestCount":0,"blockedOnThreadWait":false,"archived":false,"settled":true,"pendingBackgroundTasks":[]},"messages":[],"error":null}'
       exit 0
       ;;
     missing-thread)
@@ -748,13 +756,23 @@ exit 2
 	ctx := context.Background()
 
 	st, err := cli.ThreadStatus(ctx, "idle-thread")
-	if err != nil || !st.Exists || st.IsBusy() || st.Link != "https://app.t3.codes/threads/env-1/idle-thread" {
+	if err != nil || !st.Exists || st.IsBusy() || st.IsRunning() || st.Link != "https://app.t3.codes/threads/env-1/idle-thread" {
 		t.Fatalf("idle-thread = (%+v, %v), want exists+idle with its link", st, err)
 	}
 
 	st, err = cli.ThreadStatus(ctx, "busy-thread")
-	if err != nil || !st.Exists || !st.IsBusy() || st.PendingRequestCount != 1 {
-		t.Fatalf("busy-thread = (%+v, %v), want exists+busy", st, err)
+	if err != nil || !st.Exists || !st.IsBusy() || !st.IsRunning() || st.PendingRequestCount != 1 {
+		t.Fatalf("busy-thread = (%+v, %v), want exists+busy+running", st, err)
+	}
+
+	st, err = cli.ThreadStatus(ctx, "waiting-bg-thread")
+	if err != nil || !st.Exists || !st.IsBusy() || !st.IsRunning() || st.PendingBackgroundTasks != 1 {
+		t.Fatalf("waiting-bg-thread = (%+v, %v), want exists+running with 1 bg task", st, err)
+	}
+
+	st, err = cli.ThreadStatus(ctx, "settled-thread")
+	if err != nil || !st.Exists || !st.Settled || st.IsRunning() {
+		t.Fatalf("settled-thread = (%+v, %v), want exists+settled+not running", st, err)
 	}
 
 	st, err = cli.ThreadStatus(ctx, "missing-thread")
@@ -911,4 +929,248 @@ func TestBridgeDeliversExternalInterventionImmediatelyAndDeduplicatesAcrossResta
 		<-done2
 	}()
 	assertNoSent(t, t3, 200*time.Millisecond)
+}
+
+func memoryNotice(id int32, rev int64, slug, project, summary, event string, supersedes []int32, targets ...*pb.MemoryBridgeTarget) *pb.MemoryBridgeNotice {
+	scope := pb.MemoryScope_MEMORY_SCOPE_GLOBAL
+	if project != "" {
+		scope = pb.MemoryScope_MEMORY_SCOPE_PROJECT
+	}
+	return &pb.MemoryBridgeNotice{
+		Memory: &pb.MemoryIndexEntry{
+			Id:        id,
+			Slug:      slug,
+			Scope:     scope,
+			Project:   project,
+			Summary:   summary,
+			Revision:  rev,
+			UpdatedAt: 1796400000000,
+		},
+		Targets:       targets,
+		Event:         event,
+		SupersedesIds: supersedes,
+	}
+}
+
+func TestBridgeNotifiesRunningThreadsForMemoriesAndSkipsNonRunning(t *testing.T) {
+	t3 := newFakeT3()
+	t3.setState("t-running", ThreadState{Exists: true, Status: "running", ActiveRunID: "run-1"})
+	t3.setState("t-waiting-bg", ThreadState{Exists: true, Status: "waiting", PendingBackgroundTasks: 2})
+	t3.setState("t-idle", ThreadState{Exists: true, Status: "completed"})
+	t3.setState("t-archived", ThreadState{Exists: true, Status: "running", ActiveRunID: "run-2", Archived: true})
+	t3.setState("t-settled", ThreadState{Exists: true, Status: "running", ActiveRunID: "run-3", Settled: true})
+	// t-remote is not registered -> Exists: false.
+
+	store := &StateStore{Path: filepath.Join(t.TempDir(), "mem-state.json")}
+	b, ctx, _ := startTestBridge(t, Config{
+		T3:           t3,
+		State:        store,
+		Debounce:     25 * time.Millisecond,
+		PollInterval: 15 * time.Millisecond,
+	})
+
+	b.Enqueue(ctx, Event{Kind: EventSnapshot})
+	b.Enqueue(ctx, Event{
+		Kind: EventMemory,
+		Memory: memoryNotice(
+			90, 1, "no-mac-tests", "", "Never run tests in the Mac shell.", "created", []int32{12},
+			&pb.MemoryBridgeTarget{T3CodeThreadId: "t-running", Ref: "no-mac-tests"},
+			&pb.MemoryBridgeTarget{T3CodeThreadId: "t-waiting-bg", Ref: "global/no-mac-tests"},
+			&pb.MemoryBridgeTarget{T3CodeThreadId: "t-idle", Ref: "no-mac-tests"},
+			&pb.MemoryBridgeTarget{T3CodeThreadId: "t-archived", Ref: "no-mac-tests"},
+			&pb.MemoryBridgeTarget{T3CodeThreadId: "t-settled", Ref: "no-mac-tests"},
+			&pb.MemoryBridgeTarget{T3CodeThreadId: "t-remote", Ref: "no-mac-tests"},
+		),
+	})
+
+	got := map[string]string{}
+	for range 2 {
+		w := waitSent(t, t3, 2*time.Second)
+		got[w.ThreadID] = w.Message
+	}
+	assertNoSent(t, t3, 150*time.Millisecond)
+
+	if msg, ok := got["t-running"]; !ok {
+		t.Fatalf("expected t-running to be notified; got %v", got)
+	} else {
+		for _, want := range []string{
+			"A new memory was added",
+			"`no-mac-tests`",
+			"(global, #90, supersedes #12)",
+			"Never run tests in the Mac shell.",
+			"`hotbed memory get no-mac-tests`",
+		} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("t-running message missing %q:\n%s", want, msg)
+			}
+		}
+	}
+
+	if msg, ok := got["t-waiting-bg"]; !ok {
+		t.Fatalf("expected t-waiting-bg to be notified; got %v", got)
+	} else if !strings.Contains(msg, "`hotbed memory get global/no-mac-tests`") {
+		t.Errorf("t-waiting-bg message missing qualified ref:\n%s", msg)
+	}
+}
+
+func TestBridgeMemoryCoalescesAndDeduplicatesAcrossRestart(t *testing.T) {
+	t3 := newFakeT3()
+	t3.setState("t-mem-ws", ThreadState{Exists: true, Status: "running", ActiveRunID: "run-9"})
+	storePath := filepath.Join(t.TempDir(), "mem-ws-state.json")
+
+	n1 := memoryNotice(101, 1, "rule-one", "", "First rule.", "created", nil,
+		&pb.MemoryBridgeTarget{T3CodeThreadId: "t-mem-ws", Ref: "rule-one"},
+	)
+	n2 := memoryNotice(102, 1, "rule-two", "hotbed", "Second rule.", "created", nil,
+		&pb.MemoryBridgeTarget{T3CodeThreadId: "t-mem-ws", Ref: "hotbed/rule-two"},
+	)
+	n1Raw, err := protojson.Marshal(n1)
+	if err != nil {
+		t.Fatalf("marshal n1: %v", err)
+	}
+	n2Raw, err := protojson.Marshal(n2)
+	if err != nil {
+		t.Fatalf("marshal n2: %v", err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		_ = c.Write(r.Context(), websocket.MessageText, []byte(`{"type":"snapshot","questions":[]}`))
+		for _, raw := range []json.RawMessage{n1Raw, n2Raw} {
+			frame, _ := json.Marshal(map[string]any{"type": "memory", "memory": raw})
+			_ = c.Write(r.Context(), websocket.MessageText, frame)
+		}
+		for {
+			_, data, err := c.Read(r.Context())
+			if err != nil {
+				return
+			}
+			if string(data) == "ping" {
+				_ = c.Write(r.Context(), websocket.MessageText, []byte("pong"))
+			}
+		}
+	}))
+	defer srv.Close()
+
+	runBridge := func() (*Bridge, context.CancelFunc, chan error) {
+		br, err := New(Config{
+			ControllerURL: srv.URL,
+			TokenFunc:     func(context.Context) (string, error) { return "test-tok", nil },
+			HTTPClient:    srv.Client(),
+			T3:            t3,
+			State:         &StateStore{Path: storePath},
+			Debounce:      50 * time.Millisecond,
+			PollInterval:  15 * time.Millisecond,
+			PingInterval:  100 * time.Millisecond,
+			ReadTimeout:   500 * time.Millisecond,
+			Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		if err != nil {
+			t.Fatalf("New bridge: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- br.Run(ctx) }()
+		return br, cancel, done
+	}
+
+	_, cancel1, done1 := runBridge()
+	w := waitSent(t, t3, 2*time.Second)
+	if w.ThreadID != "t-mem-ws" {
+		t.Fatalf("thread = %q, want t-mem-ws", w.ThreadID)
+	}
+	for _, want := range []string{
+		"2 new memories apply to this session:",
+		"`rule-one`",
+		"`hotbed/rule-two`",
+		"`hotbed memory get rule-one hotbed/rule-two`",
+	} {
+		if !strings.Contains(w.Message, want) {
+			t.Errorf("coalesced memory message missing %q:\n%s", want, w.Message)
+		}
+	}
+	assertNoSent(t, t3, 120*time.Millisecond)
+	cancel1()
+	<-done1
+
+	// Restarting with the same StateStore must NOT re-notify the replayed frames.
+	_, cancel2, done2 := runBridge()
+	defer func() {
+		cancel2()
+		<-done2
+	}()
+	assertNoSent(t, t3, 200*time.Millisecond)
+}
+
+func TestBridgeMemoryAndQuestionCoexistOnBusyThread(t *testing.T) {
+	t3 := newFakeT3()
+	t3.setState("t-both", ThreadState{Exists: true, Status: "running", ActiveRunID: "run-both"})
+	store := &StateStore{Path: filepath.Join(t.TempDir(), "both-state.json")}
+
+	b, ctx, _ := startTestBridge(t, Config{
+		T3:           t3,
+		State:        store,
+		Debounce:     25 * time.Millisecond,
+		PollInterval: 20 * time.Millisecond,
+	})
+
+	b.Enqueue(ctx, Event{
+		Kind: EventSnapshot,
+		Questions: []*pb.Question{
+			answeredQ(88, 2, "t-both", "DB", "Use SQLite?", []string{"Yes"}, "", ""),
+		},
+	})
+	b.Enqueue(ctx, Event{
+		Kind: EventMemory,
+		Memory: memoryNotice(
+			105, 1, "hot-rule", "hotbed", "Check this right away.", "promoted", nil,
+			&pb.MemoryBridgeTarget{T3CodeThreadId: "t-both", Ref: "hot-rule"},
+		),
+	})
+
+	// Memory must be delivered while the thread is still running, without leaking the question.
+	w1 := waitSent(t, t3, 2*time.Second)
+	if !strings.Contains(w1.Message, "promoted to global") || !strings.Contains(w1.Message, "hot-rule") {
+		t.Fatalf("expected memory notice while busy, got:\n%s", w1.Message)
+	}
+	if strings.Contains(w1.Message, "#88") {
+		t.Fatalf("memory notice should not include question #88 while busy:\n%s", w1.Message)
+	}
+
+	// Question still waits for idle.
+	assertNoSent(t, t3, 100*time.Millisecond)
+	t3.setState("t-both", ThreadState{Exists: true, Status: "completed"})
+
+	w2 := waitSent(t, t3, 2*time.Second)
+	if !strings.Contains(w2.Message, "#88") || !strings.Contains(w2.Message, "hotbed question ack 88") {
+		t.Fatalf("expected question #88 after idle, got:\n%s", w2.Message)
+	}
+	assertNoSent(t, t3, 100*time.Millisecond)
+}
+
+func TestFormatMemoryMessage(t *testing.T) {
+	cases := []struct {
+		event string
+		want  string
+	}{
+		{"created", "A new memory was added"},
+		{"promoted", "promoted to global"},
+		{"moved", "moved to this project"},
+		{"restored", "was restored"},
+	}
+	for _, tc := range cases {
+		msg := FormatMemoryMessage([]*MemoryDelivery{{
+			ThreadID: "t1",
+			Ref:      "my-slug",
+			Event:    tc.event,
+			Memory:   &pb.MemoryIndexEntry{Id: 7, Slug: "my-slug", Project: "hotbed", Summary: "Use this."},
+		}})
+		if !strings.Contains(msg, tc.want) {
+			t.Errorf("event=%q: missing %q in:\n%s", tc.event, tc.want, msg)
+		}
+	}
 }

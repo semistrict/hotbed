@@ -7255,6 +7255,25 @@ message MemoryBriefing {
   int32 pending_proposals = 6;
 }
 
+// One live T3 Code thread eligible to receive a newly added/deliverable memory.
+message MemoryBridgeTarget {
+  string t3code_thread_id = 1;
+  // Reference `hotbed memory get` resolves unambiguously for this thread's
+  // session (bare slug, or global/slug / project/slug when shared across scopes).
+  string ref = 2;
+}
+
+// A memory newly deliverable to one or more live T3 Code sessions, broadcast
+// over /ws/questions so each host's t3bridge can notify running threads.
+message MemoryBridgeNotice {
+  MemoryIndexEntry memory = 1;
+  repeated MemoryBridgeTarget targets = 2;
+  // What made this memory newly deliverable: "created", "promoted", "moved", or "restored".
+  string event = 3;
+  // Existing memory IDs superseded by this memory, if any.
+  repeated int32 supersedes_ids = 4;
+}
+
 message ProposeMemoryRequest {
   MemoryContent content = 1 [(param) = {flatten: true}];
   // Propose as a global memory (applies across all projects and machines).

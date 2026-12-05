@@ -1,5 +1,11 @@
 import { clone, toJson, type JsonValue } from "@bufbuild/protobuf";
-import { QuestionSchema, QuestionState, type Question } from "./gen/hotbed/v1/hotbed_pb.ts";
+import {
+	MemoryBridgeNoticeSchema,
+	QuestionSchema,
+	QuestionState,
+	type MemoryBridgeNotice,
+	type Question,
+} from "./gen/hotbed/v1/hotbed_pb.ts";
 
 export const QUESTION_BRIDGE_TAG = "question-bridge";
 
@@ -48,6 +54,10 @@ export type QuestionBridgeDownMessage =
 	| {
 			type: "intervention";
 			intervention: InterventionBridgeNotice;
+	  }
+	| {
+			type: "memory";
+			memory: JsonValue;
 	  };
 
 interface QuestionBridgeUpMessage {
@@ -151,6 +161,25 @@ export class QuestionBridgeHub {
 		const payload = JSON.stringify({
 			type: "intervention",
 			intervention,
+		} satisfies QuestionBridgeDownMessage);
+		for (const ws of sockets) {
+			if (ws.readyState !== WebSocket.OPEN) continue;
+			try {
+				ws.send(payload);
+			} catch {
+				// Ignore broken socket so remaining bridges still receive the update.
+			}
+		}
+	}
+
+	/** Pushes a newly deliverable memory to all connected bridges so running T3 threads are notified. */
+	broadcastMemory(notice: MemoryBridgeNotice): void {
+		if (!notice.memory || notice.targets.length === 0) return;
+		const sockets = this.ctx.getWebSockets(QUESTION_BRIDGE_TAG);
+		if (sockets.length === 0) return;
+		const payload = JSON.stringify({
+			type: "memory",
+			memory: toJson(MemoryBridgeNoticeSchema, notice),
 		} satisfies QuestionBridgeDownMessage);
 		for (const ws of sockets) {
 			if (ws.readyState !== WebSocket.OPEN) continue;

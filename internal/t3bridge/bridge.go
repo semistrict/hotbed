@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -27,6 +28,7 @@ const (
 	EventUpdate
 	EventDisconnected
 	EventIntervention
+	EventMemory
 )
 
 // Event is an input from the controller WebSocket stream into Bridge.
@@ -35,6 +37,7 @@ type Event struct {
 	EventName    string
 	Questions    []*pb.Question
 	Intervention *InterventionNotice
+	Memory       *pb.MemoryBridgeNotice
 }
 
 // Status summarizes live bridge state for observers such as hotbed daemon / menubar.
@@ -66,12 +69,13 @@ type Config struct {
 }
 
 type threadWork struct {
-	debounceUntil time.Time
-	timer         *time.Timer
-	timerSeq      uint64
-	inFlight      bool
-	ignored       bool
-	errBackoff    time.Duration
+	debounceUntil       time.Time
+	memoryDebounceUntil time.Time
+	timer               *time.Timer
+	timerSeq            uint64
+	inFlight            bool
+	ignored             bool
+	errBackoff          time.Duration
 }
 
 type timerFire struct {
@@ -92,12 +96,13 @@ type workerResult struct {
 	status        ThreadState
 	batch         []*pb.Question
 	interventions []*InterventionNotice
+	memories      []*MemoryDelivery
 	err           error
 }
 
-// Bridge tracks Hotbed question outbox updates and external command
-// interventions for T3 Code threads and delivers idle-aware, debounced,
-// deduplicated wake messages via the local T3 CLI.
+// Bridge tracks Hotbed question outbox updates, external command
+// interventions, and newly deliverable memories for T3 Code threads and
+// delivers debounced, deduplicated messages via the local T3 CLI.
 type Bridge struct {
 	cfg Config
 	log *slog.Logger
@@ -115,6 +120,8 @@ type Bridge struct {
 	notified              map[int32]int64
 	pendingInterventions  map[string]*InterventionNotice
 	notifiedInterventions map[string]int64
+	pendingMemories       map[string]*MemoryDelivery
+	notifiedMemories      map[string]int64
 	threads               map[string]*threadWork
 	lastWakeAt            time.Time
 	lastWakeThread        string
@@ -146,15 +153,17 @@ func New(cfg Config) (*Bridge, error) {
 		nowFn = time.Now
 	}
 
-	notified := map[int32]int64{}
-	notifiedIvs := map[string]int64{}
+	stateData := StateData{
+		Questions:     map[int32]int64{},
+		Interventions: map[string]int64{},
+		Memories:      map[string]int64{},
+	}
 	if cfg.State != nil {
-		loaded, loadedIvs, err := cfg.State.LoadAll()
+		loaded, err := cfg.State.LoadAll()
 		if err != nil {
 			return nil, err
 		}
-		notified = loaded
-		notifiedIvs = loadedIvs
+		stateData = loaded
 	}
 
 	return &Bridge{
@@ -166,9 +175,11 @@ func New(cfg Config) (*Bridge, error) {
 		workerDone:            make(chan workerResult, 128),
 		done:                  make(chan struct{}),
 		outbox:                map[int32]*pb.Question{},
-		notified:              notified,
+		notified:              stateData.Questions,
 		pendingInterventions:  map[string]*InterventionNotice{},
-		notifiedInterventions: notifiedIvs,
+		notifiedInterventions: stateData.Interventions,
+		pendingMemories:       map[string]*MemoryDelivery{},
+		notifiedMemories:      stateData.Memories,
 		threads:               map[string]*threadWork{},
 	}, nil
 }
@@ -319,10 +330,29 @@ func (b *Bridge) recordSent(res workerResult) {
 			delete(b.pendingInterventions, key)
 		}
 	}
-	if b.cfg.State != nil {
-		if err := b.cfg.State.SaveAll(b.notified, b.notifiedInterventions); err != nil {
-			b.log.Warn("t3-bridge persist notified state failed", "path", b.cfg.State.Path, "err", err)
+	for _, mem := range res.memories {
+		if key := mem.Key(); key != "" {
+			at := mem.At
+			if at <= 0 {
+				at = b.now().UnixMilli()
+			}
+			b.notifiedMemories[key] = at
+			delete(b.pendingMemories, key)
 		}
+	}
+	b.persistState()
+}
+
+func (b *Bridge) persistState() {
+	if b.cfg.State == nil {
+		return
+	}
+	if err := b.cfg.State.SaveAll(StateData{
+		Questions:     b.notified,
+		Interventions: b.notifiedInterventions,
+		Memories:      b.notifiedMemories,
+	}); err != nil {
+		b.log.Warn("t3-bridge persist notified state failed", "path", b.cfg.State.Path, "err", err)
 	}
 }
 
@@ -408,6 +438,45 @@ func (b *Bridge) handleEvent(ctx context.Context, ev Event) {
 				b.onThreadIntervention(iv.T3CodeThreadID)
 			}
 		}
+
+	case EventMemory:
+		b.connected = true
+		notice := ev.Memory
+		if notice == nil || notice.GetMemory() == nil || notice.GetMemory().GetId() == 0 {
+			break
+		}
+		at := notice.GetMemory().GetUpdatedAt()
+		if at <= 0 {
+			at = b.now().UnixMilli()
+		}
+		touched := map[string]bool{}
+		for _, tgt := range notice.GetTargets() {
+			tid := strings.TrimSpace(tgt.GetT3CodeThreadId())
+			if tid == "" {
+				continue
+			}
+			ref := strings.TrimSpace(tgt.GetRef())
+			if ref == "" {
+				ref = notice.GetMemory().GetSlug()
+			}
+			d := &MemoryDelivery{
+				ThreadID:      tid,
+				Ref:           ref,
+				Event:         notice.GetEvent(),
+				Memory:        notice.GetMemory(),
+				SupersedesIDs: notice.GetSupersedesIds(),
+				At:            at,
+			}
+			key := d.Key()
+			if key == "" || b.notifiedMemories[key] > 0 {
+				continue
+			}
+			b.pendingMemories[key] = d
+			touched[tid] = true
+		}
+		for tid := range touched {
+			b.onThreadMemoryChanged(tid)
+		}
 	}
 	b.reportStatus()
 	_ = ctx
@@ -436,8 +505,112 @@ func (b *Bridge) pendingInterventionsForThread(threadID string) []*InterventionN
 	return out
 }
 
-func (b *Bridge) hasPendingForThread(threadID string) bool {
+func (b *Bridge) pendingMemoriesForThread(threadID string) []*MemoryDelivery {
+	var out []*MemoryDelivery
+	for key, m := range b.pendingMemories {
+		if m.ThreadID != threadID {
+			continue
+		}
+		if b.notifiedMemories[key] > 0 {
+			continue
+		}
+		out = append(out, m)
+	}
+	slices.SortFunc(out, func(a, c *MemoryDelivery) int {
+		if d := cmp.Compare(a.Memory.GetId(), c.Memory.GetId()); d != 0 {
+			return d
+		}
+		return cmp.Compare(a.Memory.GetRevision(), c.Memory.GetRevision())
+	})
+	return out
+}
+
+func (b *Bridge) dropPendingMemories(threadID string, recordNotified bool) []int32 {
+	var droppedIDs []int32
+	changed := false
+	for key, m := range b.pendingMemories {
+		if m.ThreadID != threadID {
+			continue
+		}
+		delete(b.pendingMemories, key)
+		droppedIDs = append(droppedIDs, m.Memory.GetId())
+		if recordNotified {
+			at := m.At
+			if at <= 0 {
+				at = b.now().UnixMilli()
+			}
+			b.notifiedMemories[key] = at
+			changed = true
+		}
+	}
+	slices.Sort(droppedIDs)
+	if changed {
+		b.persistState()
+	}
+	return droppedIDs
+}
+
+func (b *Bridge) hasPendingIdleWork(threadID string) bool {
 	return len(b.pendingForThread(threadID)) > 0 || len(b.pendingInterventionsForThread(threadID)) > 0
+}
+
+func (b *Bridge) hasPendingMemories(threadID string) bool {
+	return len(b.pendingMemoriesForThread(threadID)) > 0
+}
+
+func (b *Bridge) hasPendingForThread(threadID string) bool {
+	return b.hasPendingIdleWork(threadID) || b.hasPendingMemories(threadID)
+}
+
+func (b *Bridge) nextDue(threadID string, tw *threadWork) (time.Time, bool) {
+	hasIdle := b.hasPendingIdleWork(threadID)
+	hasMem := b.hasPendingMemories(threadID)
+	switch {
+	case hasIdle && hasMem:
+		if tw.memoryDebounceUntil.Before(tw.debounceUntil) {
+			return tw.memoryDebounceUntil, true
+		}
+		return tw.debounceUntil, true
+	case hasIdle:
+		return tw.debounceUntil, true
+	case hasMem:
+		return tw.memoryDebounceUntil, true
+	default:
+		return time.Time{}, false
+	}
+}
+
+func (b *Bridge) armNextTimer(threadID string, tw *threadWork) {
+	due, ok := b.nextDue(threadID, tw)
+	if !ok {
+		return
+	}
+	delay := time.Until(due)
+	if !b.cfg.NowIsDefault() {
+		delay = due.Sub(b.now())
+	}
+	if delay < 0 {
+		delay = 0
+	}
+	b.armTimer(threadID, tw, delay)
+}
+
+func (b *Bridge) onThreadMemoryChanged(threadID string) {
+	if threadID == "" || !b.hasPendingForThread(threadID) {
+		return
+	}
+	tw := b.threads[threadID]
+	if tw == nil {
+		tw = &threadWork{}
+		b.threads[threadID] = tw
+	}
+	tw.ignored = false
+	tw.errBackoff = 0
+	tw.memoryDebounceUntil = b.now().Add(b.cfg.Debounce)
+	if !b.connected || tw.inFlight {
+		return
+	}
+	b.armNextTimer(threadID, tw)
 }
 
 func (b *Bridge) onThreadIntervention(threadID string) {
@@ -457,7 +630,7 @@ func (b *Bridge) onThreadIntervention(threadID string) {
 	if !b.connected || tw.inFlight {
 		return
 	}
-	b.armTimer(threadID, tw, 0)
+	b.armNextTimer(threadID, tw)
 }
 
 func (b *Bridge) pendingForThread(threadID string) []*pb.Question {
@@ -511,14 +684,7 @@ func (b *Bridge) onThreadOutboxChanged(threadID string, resetDebounce bool) {
 	if tw.ignored || !b.connected || tw.inFlight {
 		return
 	}
-	delay := time.Until(tw.debounceUntil)
-	if !b.cfg.NowIsDefault() {
-		delay = tw.debounceUntil.Sub(b.now())
-	}
-	if delay < 0 {
-		delay = 0
-	}
-	b.armTimer(threadID, tw, delay)
+	b.armNextTimer(threadID, tw)
 }
 
 func (c Config) NowIsDefault() bool {
@@ -548,11 +714,12 @@ func (b *Bridge) handleTimerFire(ctx context.Context, fire timerFire) {
 	if !b.connected || tw.inFlight || tw.ignored {
 		return
 	}
-	if !b.hasPendingForThread(fire.threadID) {
+	due, ok := b.nextDue(fire.threadID, tw)
+	if !ok {
 		delete(b.threads, fire.threadID)
 		return
 	}
-	if rem := tw.debounceUntil.Sub(b.now()); rem > 0 {
+	if rem := due.Sub(b.now()); rem > 0 {
 		b.armTimer(fire.threadID, tw, rem)
 		return
 	}
@@ -593,36 +760,75 @@ func (b *Bridge) handleWorkerResult(ctx context.Context, res workerResult) {
 		tw.errBackoff = 0
 		if !res.status.Exists {
 			b.log.Debug("t3-bridge skipping thread not present on this machine", "threadId", res.threadID)
+			b.dropPendingMemories(res.threadID, false)
 			tw.ignored = true
 			b.reportStatus()
 			return
 		}
-		if res.status.IsBusy() {
-			if !b.hasPendingForThread(res.threadID) {
-				delete(b.threads, res.threadID)
-				b.reportStatus()
-				return
-			}
-			if b.connected {
-				b.log.Debug("t3-bridge thread busy; waiting for idle", "threadId", res.threadID, "status", res.status.Status, "pendingRequests", res.status.PendingRequestCount)
-				b.armTimer(res.threadID, tw, b.cfg.PollInterval)
-			}
-			b.reportStatus()
-			return
-		}
-
-		// Thread is idle. Re-check live outbox state & debounce window before sending.
 		if !b.connected {
 			b.reportStatus()
 			return
 		}
 		pending := b.pendingForThread(res.threadID)
 		pendingIvs := b.pendingInterventionsForThread(res.threadID)
-		if len(pending) == 0 && len(pendingIvs) == 0 {
+		pendingMems := b.pendingMemoriesForThread(res.threadID)
+		hasIdle := len(pending) > 0 || len(pendingIvs) > 0
+		hasMem := len(pendingMems) > 0
+		if !hasIdle && !hasMem {
 			delete(b.threads, res.threadID)
 			b.reportStatus()
 			return
 		}
+
+		// Memory notifications target only currently running T3 threads:
+		// deliver them once their debounce elapses (`t3 thread send` queues on
+		// a busy thread without interrupting), and skip them for idle,
+		// archived, or settled threads so finished sessions are never woken.
+		if hasMem {
+			if res.status.IsRunning() {
+				if rem := tw.memoryDebounceUntil.Sub(b.now()); rem <= 0 {
+					msg := FormatMemoryMessage(pendingMems)
+					tw.inFlight = true
+					b.workerWG.Add(1)
+					go func(tid string, mems []*MemoryDelivery, text string) {
+						defer b.workerWG.Done()
+						err := b.cfg.T3.SendMessage(ctx, tid, text)
+						// Delivered unconditionally: RunLoop, or shutdown after it,
+						// records what was sent.
+						b.workerDone <- workerResult{kind: workerResSent, threadID: tid, memories: mems, err: err}
+					}(res.threadID, pendingMems, msg)
+					return
+				}
+				wait := tw.memoryDebounceUntil.Sub(b.now())
+				if hasIdle && b.cfg.PollInterval < wait {
+					wait = b.cfg.PollInterval
+				}
+				b.armTimer(res.threadID, tw, wait)
+				b.reportStatus()
+				return
+			}
+			dropped := b.dropPendingMemories(res.threadID, true)
+			b.log.Debug("t3-bridge skipping memory notification for non-running thread",
+				"threadId", res.threadID,
+				"status", res.status.Status,
+				"archived", res.status.Archived,
+				"settled", res.status.Settled,
+				"memoryIds", dropped,
+			)
+			if !hasIdle {
+				delete(b.threads, res.threadID)
+				b.reportStatus()
+				return
+			}
+		}
+
+		if res.status.IsBusy() {
+			b.log.Debug("t3-bridge thread busy; waiting for idle", "threadId", res.threadID, "status", res.status.Status, "pendingRequests", res.status.PendingRequestCount)
+			b.armTimer(res.threadID, tw, b.cfg.PollInterval)
+			b.reportStatus()
+			return
+		}
+
 		if rem := tw.debounceUntil.Sub(b.now()); rem > 0 {
 			b.armTimer(res.threadID, tw, rem)
 			b.reportStatus()
@@ -662,16 +868,20 @@ func (b *Bridge) handleWorkerResult(ctx context.Context, res workerResult) {
 		for _, q := range res.batch {
 			ids = append(ids, q.GetId())
 		}
+		memIDs := make([]int32, 0, len(res.memories))
+		for _, m := range res.memories {
+			memIDs = append(memIDs, m.Memory.GetId())
+		}
 		b.lastWakeAt = b.now()
 		b.lastWakeThread = res.threadID
 		b.lastWakeIDs = ids
-		b.log.Info("t3-bridge notified idle thread", "threadId", res.threadID, "questionIds", ids, "interventions", len(res.interventions))
+		b.log.Info("t3-bridge notified thread", "threadId", res.threadID, "questionIds", ids, "interventions", len(res.interventions), "memoryIds", memIDs)
 
-		// If newer questions, revisions, or interventions arrived while
-		// SendMessage was in flight, wait for the thread to settle.
-		if b.hasPendingForThread(res.threadID) {
+		// If newer questions, revisions, interventions, or memories remain or
+		// arrived while SendMessage was in flight, schedule the next check.
+		if due, ok := b.nextDue(res.threadID, tw); ok {
 			if b.connected {
-				wait := max(b.cfg.PollInterval, tw.debounceUntil.Sub(b.now()))
+				wait := max(b.cfg.PollInterval, due.Sub(b.now()))
 				b.armTimer(res.threadID, tw, wait)
 			}
 			b.reportStatus()

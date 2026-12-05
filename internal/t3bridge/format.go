@@ -155,3 +155,64 @@ func FormatWakePayload(questions []*pb.Question, ivs []*InterventionNotice) stri
 		return FormatWakeMessage(questions)
 	}
 }
+
+// FormatMemoryMessage formats one or more newly deliverable memories into a
+// concise notice for a running T3 Code thread, mirroring the session-start
+// briefing (slug/ref + summary + `hotbed memory get` hint).
+func FormatMemoryMessage(memories []*MemoryDelivery) string {
+	ordered := slices.Clone(memories)
+	slices.SortFunc(ordered, func(a, b *MemoryDelivery) int {
+		if c := cmp.Compare(a.Memory.GetId(), b.Memory.GetId()); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Memory.GetRevision(), b.Memory.GetRevision())
+	})
+
+	var b strings.Builder
+	if len(ordered) == 1 {
+		switch ordered[0].Event {
+		case "promoted":
+			b.WriteString("[Hotbed] A memory was promoted to global and now applies to this session:\n\n")
+		case "moved":
+			b.WriteString("[Hotbed] A memory was moved to this project and now applies to this session:\n\n")
+		case "restored":
+			b.WriteString("[Hotbed] A memory was restored and now applies to this session:\n\n")
+		default:
+			b.WriteString("[Hotbed] A new memory was added that applies to this session:\n\n")
+		}
+	} else {
+		fmt.Fprintf(&b, "[Hotbed] %d new memories apply to this session:\n\n", len(ordered))
+	}
+
+	refs := make([]string, 0, len(ordered))
+	for _, d := range ordered {
+		m := d.Memory
+		ref := strings.TrimSpace(d.Ref)
+		if ref == "" {
+			ref = m.GetSlug()
+		}
+		refs = append(refs, ref)
+
+		scope := "global"
+		if p := strings.TrimSpace(m.GetProject()); p != "" {
+			scope = p
+		}
+		supersedes := ""
+		if len(d.SupersedesIDs) > 0 {
+			parts := make([]string, 0, len(d.SupersedesIDs))
+			for _, id := range d.SupersedesIDs {
+				parts = append(parts, "#"+strconv.Itoa(int(id)))
+			}
+			supersedes = ", supersedes " + strings.Join(parts, ", ")
+		}
+		fmt.Fprintf(&b, "- **`%s`** (%s, #%d%s) — %s\n", ref, scope, m.GetId(), supersedes, strings.TrimSpace(m.GetSummary()))
+	}
+
+	b.WriteString("\n")
+	if len(refs) == 1 {
+		fmt.Fprintf(&b, "Read it with `hotbed memory get %s` if its summary applies to your current work. No reply is needed if it does not apply.\n", refs[0])
+	} else {
+		fmt.Fprintf(&b, "Read any that apply to your current work with:\n`hotbed memory get %s`\nNo reply is needed if they do not apply.\n", strings.Join(refs, " "))
+	}
+	return b.String()
+}

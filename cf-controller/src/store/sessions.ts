@@ -258,6 +258,33 @@ export class SessionStore {
 		return out;
 	}
 
+	/** Live sessions linked to a T3 Code thread (optionally filtered to one project). */
+	liveT3Sessions(project = ""): Array<{
+		id: string;
+		project: string;
+		t3codeThreadId: string;
+		startedAt: bigint;
+	}> {
+		const rows = this.sql
+			.exec(
+				`SELECT s.id, p.name AS project, s.t3code_thread_id, s.started_at
+				 FROM sessions s JOIN projects p ON p.id = s.project_id
+				 WHERE s.ended_at IS NULL
+				   AND s.t3code_thread_id != ''
+				   AND (? = '' OR p.name = ?)
+				 ORDER BY s.last_active_at DESC, s.id ASC`,
+				project,
+				project,
+			)
+			.toArray();
+		return rows.map((r) => ({
+			id: str(r.id),
+			project: str(r.project),
+			t3codeThreadId: str(r.t3code_thread_id),
+			startedAt: big(r.started_at),
+		}));
+	}
+
 	private hydrate(r: Row): Session {
 		const id = str(r.id);
 		const sess = create(SessionSchema, {

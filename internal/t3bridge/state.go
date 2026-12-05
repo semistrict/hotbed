@@ -22,6 +22,14 @@ type persistedState struct {
 	Version               int              `json:"version"`
 	Notified              map[string]int64 `json:"notified"`
 	NotifiedInterventions map[string]int64 `json:"notifiedInterventions,omitempty"`
+	NotifiedMemories      map[string]int64 `json:"notifiedMemories,omitempty"`
+}
+
+// StateData holds all deduplication maps persisted by StateStore.
+type StateData struct {
+	Questions     map[int32]int64
+	Interventions map[string]int64
+	Memories      map[string]int64
 }
 
 // StateStore persists notified (questionID -> revision) entries on disk so
@@ -42,51 +50,102 @@ func DefaultStateFile() (string, error) {
 // Load reads the persisted questionID -> revision map, returning an empty map
 // when the state file does not exist yet.
 func (s *StateStore) Load() (map[int32]int64, error) {
-	q, _, err := s.LoadAll()
-	return q, err
+	data, err := s.LoadAll()
+	return data.Questions, err
 }
 
-// LoadAll reads both persisted question revisions and notified command
-// intervention keys ("<commandId>:<seq>" -> timestamp ms).
-func (s *StateStore) LoadAll() (map[int32]int64, map[string]int64, error) {
-	out := map[int32]int64{}
-	ivs := map[string]int64{}
+// LoadAll reads persisted question revisions, notified command intervention
+// keys ("<commandId>:<seq>" -> timestamp ms), and notified memory keys
+// ("<threadId>:<memoryId>:<revision>" -> timestamp ms).
+func (s *StateStore) LoadAll() (StateData, error) {
+	data := StateData{
+		Questions:     map[int32]int64{},
+		Interventions: map[string]int64{},
+		Memories:      map[string]int64{},
+	}
 	if s == nil || s.Path == "" {
-		return out, ivs, nil
+		return data, nil
 	}
 	b, err := os.ReadFile(s.Path)
 	if errors.Is(err, fs.ErrNotExist) {
-		return out, ivs, nil
+		return data, nil
 	}
 	if err != nil {
-		return nil, nil, fmt.Errorf("read t3-bridge state %s: %w", s.Path, err)
+		return StateData{}, fmt.Errorf("read t3-bridge state %s: %w", s.Path, err)
 	}
 	var doc persistedState
 	if err := json.Unmarshal(b, &doc); err != nil {
-		return nil, nil, fmt.Errorf("parse t3-bridge state %s: %w", s.Path, err)
+		return StateData{}, fmt.Errorf("parse t3-bridge state %s: %w", s.Path, err)
 	}
 	for k, rev := range doc.Notified {
 		id, err := strconv.ParseInt(k, 10, 32)
 		if err != nil || id <= 0 || rev <= 0 {
 			continue
 		}
-		out[int32(id)] = rev
+		data.Questions[int32(id)] = rev
 	}
 	for k, at := range doc.NotifiedInterventions {
 		if k != "" && at > 0 {
-			ivs[k] = at
+			data.Interventions[k] = at
 		}
 	}
-	return out, ivs, nil
+	for k, at := range doc.NotifiedMemories {
+		if k != "" && at > 0 {
+			data.Memories[k] = at
+		}
+	}
+	return data, nil
 }
 
 // Save atomically persists notified (questionID -> revision) to disk.
 func (s *StateStore) Save(notified map[int32]int64) error {
-	return s.SaveAll(notified, nil)
+	return s.SaveAll(StateData{Questions: notified})
 }
 
-// SaveAll atomically persists notified questions and command interventions to disk.
-func (s *StateStore) SaveAll(notified map[int32]int64, notifiedInterventions map[string]int64) error {
+func trimTimestampMap(src map[string]int64, limit int) map[string]int64 {
+	if len(src) == 0 {
+		return nil
+	}
+	type entry struct {
+		key string
+		at  int64
+	}
+	entries := make([]entry, 0, len(src))
+	for k, at := range src {
+		if k != "" && at > 0 {
+			entries = append(entries, entry{key: k, at: at})
+		}
+	}
+	if len(entries) == 0 {
+		return nil
+	}
+	slices.SortFunc(entries, func(a, b entry) int {
+		if a.at != b.at {
+			if a.at < b.at {
+				return -1
+			}
+			return 1
+		}
+		if a.key < b.key {
+			return -1
+		}
+		if a.key > b.key {
+			return 1
+		}
+		return 0
+	})
+	if len(entries) > limit {
+		entries = entries[len(entries)-limit:]
+	}
+	out := make(map[string]int64, len(entries))
+	for _, e := range entries {
+		out[e.key] = e.at
+	}
+	return out
+}
+
+// SaveAll atomically persists notified questions, command interventions, and memories to disk.
+func (s *StateStore) SaveAll(data StateData) error {
 	if s == nil || s.Path == "" {
 		return nil
 	}
@@ -95,8 +154,8 @@ func (s *StateStore) SaveAll(notified map[int32]int64, notifiedInterventions map
 		return fmt.Errorf("create t3-bridge state dir %s: %w", dir, err)
 	}
 
-	ids := make([]int32, 0, len(notified))
-	for id, rev := range notified {
+	ids := make([]int32, 0, len(data.Questions))
+	for id, rev := range data.Questions {
 		if id > 0 && rev > 0 {
 			ids = append(ids, id)
 		}
@@ -107,45 +166,13 @@ func (s *StateStore) SaveAll(notified map[int32]int64, notifiedInterventions map
 	}
 
 	doc := persistedState{
-		Version:  stateFileVersion,
-		Notified: make(map[string]int64, len(ids)),
+		Version:               stateFileVersion,
+		Notified:              make(map[string]int64, len(ids)),
+		NotifiedInterventions: trimTimestampMap(data.Interventions, maxPersistedNotified),
+		NotifiedMemories:      trimTimestampMap(data.Memories, maxPersistedNotified),
 	}
 	for _, id := range ids {
-		doc.Notified[strconv.Itoa(int(id))] = notified[id]
-	}
-	if len(notifiedInterventions) > 0 {
-		type ivEntry struct {
-			key string
-			at  int64
-		}
-		entries := make([]ivEntry, 0, len(notifiedInterventions))
-		for k, at := range notifiedInterventions {
-			if k != "" && at > 0 {
-				entries = append(entries, ivEntry{key: k, at: at})
-			}
-		}
-		slices.SortFunc(entries, func(a, b ivEntry) int {
-			if a.at != b.at {
-				if a.at < b.at {
-					return -1
-				}
-				return 1
-			}
-			if a.key < b.key {
-				return -1
-			}
-			if a.key > b.key {
-				return 1
-			}
-			return 0
-		})
-		if len(entries) > maxPersistedNotified {
-			entries = entries[len(entries)-maxPersistedNotified:]
-		}
-		doc.NotifiedInterventions = make(map[string]int64, len(entries))
-		for _, e := range entries {
-			doc.NotifiedInterventions[e.key] = e.at
-		}
+		doc.Notified[strconv.Itoa(int(id))] = data.Questions[id]
 	}
 
 	b, err := json.MarshalIndent(doc, "", "  ")

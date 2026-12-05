@@ -68,11 +68,31 @@ func (iv *InterventionNotice) Key() string {
 	return fmt.Sprintf("%s:%d", iv.CommandID, iv.Seq)
 }
 
+// MemoryDelivery describes one newly deliverable memory targeted at a specific
+// T3 Code thread, derived from a controller MemoryBridgeNotice.
+type MemoryDelivery struct {
+	ThreadID      string
+	Ref           string
+	Event         string
+	Memory        *pb.MemoryIndexEntry
+	SupersedesIDs []int32
+	At            int64
+}
+
+// Key uniquely identifies a memory delivery to a specific thread and revision.
+func (m *MemoryDelivery) Key() string {
+	if m == nil || m.ThreadID == "" || m.Memory == nil || m.Memory.GetId() == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%s:%d:%d", m.ThreadID, m.Memory.GetId(), m.Memory.GetRevision())
+}
+
 type wireMessage struct {
 	Type         string              `json:"type"`
 	Event        string              `json:"event,omitempty"`
 	Questions    []json.RawMessage   `json:"questions,omitempty"`
 	Intervention *InterventionNotice `json:"intervention,omitempty"`
+	Memory       json.RawMessage     `json:"memory,omitempty"`
 }
 
 func decodeQuestions(raws []json.RawMessage) ([]*pb.Question, error) {
@@ -242,6 +262,18 @@ func serveWSOnce(
 		case "intervention":
 			if frame.Intervention != nil && frame.Intervention.CommandID != "" && frame.Intervention.T3CodeThreadID != "" {
 				emit(Event{Kind: EventIntervention, Intervention: frame.Intervention})
+			}
+		case "memory":
+			if len(frame.Memory) == 0 {
+				continue
+			}
+			var notice pb.MemoryBridgeNotice
+			if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(frame.Memory, &notice); err != nil {
+				log.Warn("t3-bridge ignoring frame with undecodable memory notice", "err", err)
+				continue
+			}
+			if notice.GetMemory().GetId() != 0 && len(notice.GetTargets()) > 0 {
+				emit(Event{Kind: EventMemory, Memory: &notice})
 			}
 		}
 	}

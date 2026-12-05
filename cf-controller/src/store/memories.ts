@@ -445,6 +445,16 @@ export class MemoryStore {
 		return this.startupIndex(project).budget;
 	}
 
+	/**
+	 * Returns the MemoryIndexEntry for memoryId if a new session in `project`
+	 * would receive it in its startup briefing (within the count/byte caps),
+	 * or null if it is not approved, out of scope, or omitted by the startup caps.
+	 */
+	startupEntryFor(project: string, memoryId: number): MemoryIndexEntry | null {
+		const { entries } = this.startupIndex(project);
+		return entries.find((e) => e.id === memoryId) ?? null;
+	}
+
 	briefing(project: string): MemoryBriefing {
 		const { entries, budget, totalApproved } = this.startupIndex(project);
 		const pendingProposals = num(

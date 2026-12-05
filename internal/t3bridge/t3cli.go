@@ -19,18 +19,20 @@ type ThreadState struct {
 	// Link is the thread's URL as T3 Code gives it
 	// (https://app.t3.codes/threads/ENVIRONMENT/THREAD), which opens the
 	// thread in the T3 Code app or on the web.
-	Link                string
-	Status              string
-	ActiveRunID         string
-	PendingRequestCount int
-	BlockedOnThreadWait bool
-	Archived            bool
+	Link                   string
+	Status                 string
+	ActiveRunID            string
+	PendingRequestCount    int
+	BlockedOnThreadWait    bool
+	Archived               bool
+	Settled                bool
+	PendingBackgroundTasks int
 }
 
 // IsBusy reports whether the thread is currently executing or waiting on human
 // input and should not be sent a wake message yet.
 func (s ThreadState) IsBusy() bool {
-	if s.PendingRequestCount > 0 || strings.TrimSpace(s.ActiveRunID) != "" || s.BlockedOnThreadWait {
+	if s.PendingRequestCount > 0 || strings.TrimSpace(s.ActiveRunID) != "" || s.BlockedOnThreadWait || s.PendingBackgroundTasks > 0 {
 		return true
 	}
 	switch strings.ToLower(strings.TrimSpace(s.Status)) {
@@ -39,6 +41,12 @@ func (s ThreadState) IsBusy() bool {
 	default:
 		return false
 	}
+}
+
+// IsRunning reports whether the thread exists on this machine, is neither
+// archived nor settled, and is actively executing or waiting on ongoing work.
+func (s ThreadState) IsRunning() bool {
+	return s.Exists && !s.Archived && !s.Settled && s.IsBusy()
 }
 
 // T3Client talks to the local T3 Code server.
@@ -95,13 +103,15 @@ func ResolveT3Binary(explicit string) (string, error) {
 
 type t3ThreadShowOutput struct {
 	Thread *struct {
-		ThreadID            string  `json:"threadId"`
-		Link                string  `json:"link"`
-		Status              string  `json:"status"`
-		ActiveRunID         *string `json:"activeRunId"`
-		PendingRequestCount int     `json:"pendingRequestCount"`
-		BlockedOnThreadWait bool    `json:"blockedOnThreadWait"`
-		Archived            bool    `json:"archived"`
+		ThreadID               string            `json:"threadId"`
+		Link                   string            `json:"link"`
+		Status                 string            `json:"status"`
+		ActiveRunID            *string           `json:"activeRunId"`
+		PendingRequestCount    int               `json:"pendingRequestCount"`
+		BlockedOnThreadWait    bool              `json:"blockedOnThreadWait"`
+		Archived               bool              `json:"archived"`
+		Settled                bool              `json:"settled"`
+		PendingBackgroundTasks []json.RawMessage `json:"pendingBackgroundTasks"`
 	} `json:"thread"`
 	Error *string `json:"error"`
 }
@@ -154,13 +164,15 @@ func (c *CLIClient) ThreadStatus(ctx context.Context, threadID string) (ThreadSt
 		activeRun = *parsed.Thread.ActiveRunID
 	}
 	return ThreadState{
-		Exists:              true,
-		Link:                parsed.Thread.Link,
-		Status:              parsed.Thread.Status,
-		ActiveRunID:         activeRun,
-		PendingRequestCount: parsed.Thread.PendingRequestCount,
-		BlockedOnThreadWait: parsed.Thread.BlockedOnThreadWait,
-		Archived:            parsed.Thread.Archived,
+		Exists:                 true,
+		Link:                   parsed.Thread.Link,
+		Status:                 parsed.Thread.Status,
+		ActiveRunID:            activeRun,
+		PendingRequestCount:    parsed.Thread.PendingRequestCount,
+		BlockedOnThreadWait:    parsed.Thread.BlockedOnThreadWait,
+		Archived:               parsed.Thread.Archived,
+		Settled:                parsed.Thread.Settled,
+		PendingBackgroundTasks: len(parsed.Thread.PendingBackgroundTasks),
 	}, nil
 }
 

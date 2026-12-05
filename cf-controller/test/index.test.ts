@@ -47,6 +47,7 @@ import {
 	InterventionKind,
 	ListFilesResponseSchema,
 	ManagedArtifactSchema,
+	MemoryContentSchema,
 	MemoryScope,
 	MemoryService,
 	SkillScope,
@@ -3482,6 +3483,245 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 		} finally {
 			qws.close(1000, "test done");
 			tunnel.close();
+		}
+	});
+
+	it("broadcasts newly deliverable memories over /ws/questions to live T3 sessions that would have received them", async () => {
+		const owner = ownerClients();
+		await owner.cluster.addProject({ name: "mem-proj-a" });
+		await owner.cluster.addProject({ name: "mem-proj-b" });
+
+		// Live T3 sessions across two projects, plus an ended session and a non-T3 session.
+		await owner.sessions.startSession({
+			id: "mem-a-1",
+			project: "mem-proj-a",
+			t3codeThreadId: "t3-mem-a-1",
+		});
+		await owner.sessions.startSession({
+			id: "mem-a-author",
+			project: "mem-proj-a",
+			t3codeThreadId: "t3-mem-a-author",
+		});
+		await owner.sessions.startSession({
+			id: "mem-a-plain",
+			project: "mem-proj-a",
+		});
+		await owner.sessions.startSession({
+			id: "mem-a-ended",
+			project: "mem-proj-a",
+			t3codeThreadId: "t3-mem-a-ended",
+		});
+		await owner.sessions.endSession({ id: "mem-a-ended" });
+		await owner.sessions.startSession({
+			id: "mem-b-1",
+			project: "mem-proj-b",
+			t3codeThreadId: "t3-mem-b-1",
+		});
+
+		const qRes = await SELF.fetch("https://controller.test/ws/questions", {
+			headers: {
+				Upgrade: "websocket",
+				Authorization: `Bearer ${OWNER_TOKEN}`,
+				"X-Hotbed-Host": "ramon-mac",
+			},
+		});
+		expect(qRes.status).toBe(101);
+		const qws = qRes.webSocket!;
+		qws.accept();
+
+		type MemoryFrame = {
+			type: "memory";
+			memory: {
+				memory: { id: number; slug: string; project?: string; summary: string };
+				targets: Array<{ t3codeThreadId: string; ref: string }>;
+				event: string;
+				supersedesIds?: number[];
+			};
+		};
+		const memoryFrames: MemoryFrame[] = [];
+		qws.addEventListener("message", (ev) => {
+			const raw = typeof ev.data === "string" ? ev.data : new TextDecoder().decode(ev.data);
+			const parsed = JSON.parse(raw) as { type?: string };
+			if (parsed.type === "memory") {
+				memoryFrames.push(parsed as MemoryFrame);
+			}
+		});
+
+		try {
+			// 1. Project memory added by mem-a-author -> notifies ONLY t3-mem-a-1
+			// (excludes author, ended session, non-T3 session, and mem-proj-b).
+			const mProj = await owner.memories.proposeMemory({
+				sessionId: "mem-a-author",
+				rationale: "proj-a quirk",
+				content: create(MemoryContentSchema, {
+					slug: "shared-slug",
+					summary: "Proj A version of shared-slug.",
+					body: "Body A",
+				}),
+			});
+			await new Promise((r) => setTimeout(r, 25));
+			expect(memoryFrames).toHaveLength(1);
+			expect(memoryFrames[0].memory.event).toBe("created");
+			expect(memoryFrames[0].memory.memory.id).toBe(mProj.id);
+			expect(memoryFrames[0].memory.targets).toEqual([
+				{ t3codeThreadId: "t3-mem-a-1", ref: "shared-slug" },
+			]);
+
+			// 2. Global memory with same slug ("shared-slug") added by user ->
+			// notifies all live T3 sessions, qualifying ref as global/shared-slug
+			// for mem-proj-a (which shadows it) and bare shared-slug for mem-proj-b.
+			const mGlobal = await owner.memories.proposeMemory({
+				global: true,
+				content: create(MemoryContentSchema, {
+					slug: "shared-slug",
+					summary: "Global version of shared-slug.",
+					body: "Body Global",
+				}),
+			});
+			await new Promise((r) => setTimeout(r, 25));
+			expect(memoryFrames).toHaveLength(2);
+			expect(memoryFrames[1].memory.memory.id).toBe(mGlobal.id);
+			const targetMap = new Map(
+				memoryFrames[1].memory.targets.map((t) => [t.t3codeThreadId, t.ref]),
+			);
+			expect(targetMap.get("t3-mem-a-1")).toBe("global/shared-slug");
+			expect(targetMap.get("t3-mem-a-author")).toBe("global/shared-slug");
+			expect(targetMap.get("t3-mem-b-1")).toBe("shared-slug");
+			expect(targetMap.has("t3-mem-a-ended")).toBe(false);
+
+			// 3. Plain text edit (same scope) must NOT broadcast.
+			await owner.memories.reviseMemory({
+				id: mProj.id,
+				content: create(MemoryContentSchema, {
+					summary: "Updated Proj A summary.",
+				}),
+			});
+			await new Promise((r) => setTimeout(r, 25));
+			expect(memoryFrames).toHaveLength(2);
+
+			// 4. Promote a proj-a memory to global -> notifies ONLY mem-proj-b
+			// (mem-proj-a sessions already received it).
+			const mPromotable = await owner.memories.proposeMemory({
+				project: "mem-proj-a",
+				content: create(MemoryContentSchema, {
+					slug: "promotable-rule",
+					summary: "Starts in proj A.",
+					body: "Body",
+				}),
+			});
+			await new Promise((r) => setTimeout(r, 25));
+			expect(memoryFrames).toHaveLength(3);
+			await owner.memories.reviseMemory({
+				id: mPromotable.id,
+				global: true,
+			});
+			await new Promise((r) => setTimeout(r, 25));
+			expect(memoryFrames).toHaveLength(4);
+			expect(memoryFrames[3].memory.event).toBe("promoted");
+			const promotedTargets = new Map(
+				memoryFrames[3].memory.targets.map((t) => [t.t3codeThreadId, t.ref]),
+			);
+			expect(promotedTargets.get("t3-mem-b-1")).toBe("promotable-rule");
+			expect(promotedTargets.has("t3-mem-a-1")).toBe(false);
+			expect(promotedTargets.has("t3-mem-a-author")).toBe(false);
+			expect(promotedTargets.has("t3-mem-a-ended")).toBe(false);
+
+			// 5. Move a proj-a memory to proj-b -> notifies ONLY mem-proj-b.
+			const mMovable = await owner.memories.proposeMemory({
+				project: "mem-proj-a",
+				content: create(MemoryContentSchema, {
+					slug: "movable-rule",
+					summary: "Moving to proj B.",
+					body: "Body",
+				}),
+			});
+			await new Promise((r) => setTimeout(r, 25));
+			expect(memoryFrames).toHaveLength(5);
+			await owner.memories.reviseMemory({
+				id: mMovable.id,
+				project: "mem-proj-b",
+			});
+			await new Promise((r) => setTimeout(r, 25));
+			expect(memoryFrames).toHaveLength(6);
+			expect(memoryFrames[5].memory.event).toBe("moved");
+			expect(memoryFrames[5].memory.targets).toEqual([
+				{ t3codeThreadId: "t3-mem-b-1", ref: "movable-rule" },
+			]);
+
+			// 6. Archive & restore: a session started BEFORE archival does not get
+			// re-notified; a session started AFTER archival DOES get notified.
+			await owner.memories.archiveMemory({ id: mMovable.id, reason: "temporary" });
+			await new Promise((r) => setTimeout(r, 5));
+			await owner.sessions.startSession({
+				id: "mem-b-after-archive",
+				project: "mem-proj-b",
+				t3codeThreadId: "t3-mem-b-after-archive",
+			});
+			await owner.memories.restoreMemory({ id: mMovable.id });
+			await new Promise((r) => setTimeout(r, 25));
+			expect(memoryFrames).toHaveLength(7);
+			expect(memoryFrames[6].memory.event).toBe("restored");
+			expect(memoryFrames[6].memory.targets).toEqual([
+				{ t3codeThreadId: "t3-mem-b-after-archive", ref: "movable-rule" },
+			]);
+
+			// 7. Superseding memory carries supersedesIds.
+			const mSup = await owner.memories.proposeMemory({
+				project: "mem-proj-a",
+				supersedesIds: [mProj.id],
+				content: create(MemoryContentSchema, {
+					slug: "shared-slug",
+					summary: "Supersedes old proj A memory.",
+					body: "New body",
+				}),
+			});
+			await new Promise((r) => setTimeout(r, 25));
+			expect(memoryFrames).toHaveLength(8);
+			expect(memoryFrames[7].memory.memory.id).toBe(mSup.id);
+			expect(memoryFrames[7].memory.supersedesIds).toEqual([mProj.id]);
+			// Still qualified as mem-proj-a/shared-slug because global/shared-slug exists!
+			expect(memoryFrames[7].memory.targets.map((t) => t.ref)).toEqual([
+				"mem-proj-a/shared-slug",
+				"mem-proj-a/shared-slug",
+			]);
+
+			// 8. Startup cap ("that they would have received"): a restored memory
+			// pushed past BRIEFING_MAX_COUNT (40) is omitted from startupIndex and
+			// must NOT broadcast.
+			await owner.cluster.addProject({ name: "mem-proj-cap" });
+			const mOld = await owner.memories.proposeMemory({
+				project: "mem-proj-cap",
+				content: create(MemoryContentSchema, {
+					slug: "oldest-capped",
+					summary: "Will be pushed past the 40-item startup cap.",
+					body: "Oldest body",
+				}),
+			});
+			await owner.memories.archiveMemory({ id: mOld.id, reason: "park" });
+			// Add 41 newer approved memories in mem-proj-cap: the first reuses
+			// mOld's archived rank, and the next 40 each take a strictly higher
+			// priority rank, pushing mOld past BRIEFING_MAX_COUNT (40).
+			for (let i = 0; i < 41; i++) {
+				await owner.memories.proposeMemory({
+					project: "mem-proj-cap",
+					content: create(MemoryContentSchema, {
+						slug: `cap-filler-${i}`,
+						summary: `Filler memory ${i}`,
+						body: `Body ${i}`,
+					}),
+				});
+			}
+			await owner.sessions.startSession({
+				id: "mem-cap-live",
+				project: "mem-proj-cap",
+				t3codeThreadId: "t3-mem-cap-live",
+			});
+			const countBeforeRestore = memoryFrames.length;
+			await owner.memories.restoreMemory({ id: mOld.id });
+			await new Promise((r) => setTimeout(r, 25));
+			expect(memoryFrames).toHaveLength(countBeforeRestore);
+		} finally {
+			qws.close(1000, "test done");
 		}
 	});
 

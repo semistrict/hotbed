@@ -11,7 +11,9 @@ Memories are lessons shared across every agent harness and machine. Each is like
 itself. Every `hotbed session start` (and `hotbed mcp`'s instructions) lists each active memory's
 summary under its slug (`global/SLUG` or `PROJECT/SLUG` only when two share a slug); read a body
 with `hotbed memory get` once its summary applies to what you are doing. New
-memories are approved and active at once; the user can edit any field, promote a project memory to
+memories are approved and active at once; running T3 Code sessions that would have received a new
+(or newly promoted/moved/restored) memory at startup are notified automatically via the local
+`hotbed daemon` bridge. The user can edit any field, promote a project memory to
 global, archive and restore, reorder, or remove them in the cockpit or CLI.
 
 ```sh

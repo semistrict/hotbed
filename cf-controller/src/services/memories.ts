@@ -4,6 +4,8 @@ import {
 	ActorKind,
 	GetMemoriesResponseSchema,
 	ListMemoriesResponseSchema,
+	MemoryBridgeNoticeSchema,
+	MemoryBridgeTargetSchema,
 	MemoryContentSchema,
 	MemoryProvenanceSchema,
 	MemoryScope,
@@ -12,6 +14,7 @@ import {
 	MemoryStateSchema,
 	type Memory,
 	type MemoryContent,
+	type MemoryIndexEntry,
 	type Project,
 } from "../gen/hotbed/v1/hotbed_pb.ts";
 import { enumWord } from "../enums.ts";
@@ -231,6 +234,93 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 		);
 	}
 
+	function callerT3ThreadId(sessionId: string): string {
+		if (!sessionId) return "";
+		return ctrl.store.sessions.tryGet(sessionId)?.t3codeThreadId ?? "";
+	}
+
+	/**
+	 * Broadcasts a newly deliverable memory over /ws/questions to every live
+	 * T3-linked session whose startup briefing would include it (respecting
+	 * scope and startup count/byte caps), excluding the triggering thread.
+	 */
+	function notifyLiveT3Sessions(
+		m: Memory,
+		event: "created" | "promoted" | "moved" | "restored",
+		opts?: {
+			authorThreadId?: string;
+			excludeProject?: string;
+			minStartedAt?: bigint;
+		},
+	): void {
+		if (!ctrl.questionBridge || ctrl.questionBridge.connectedCount() === 0) return;
+		if (m.state !== MemoryState.APPROVED || !m.content) return;
+
+		const filterProject = m.scope === MemoryScope.PROJECT ? m.project : "";
+		const live = ctrl.store.sessions.liveT3Sessions(filterProject);
+		if (live.length === 0) return;
+
+		const authorThreadId = opts?.authorThreadId?.trim() ?? "";
+		const excludeProject = opts?.excludeProject ?? "";
+		const minStartedAt = opts?.minStartedAt;
+
+		const byProject = new Map<string, string[]>();
+		for (const s of live) {
+			if (!s.t3codeThreadId) continue;
+			if (authorThreadId && s.t3codeThreadId === authorThreadId) continue;
+			if (excludeProject && s.project === excludeProject) continue;
+			if (minStartedAt !== undefined && s.startedAt < minStartedAt) continue;
+			let list = byProject.get(s.project);
+			if (!list) {
+				list = [];
+				byProject.set(s.project, list);
+			}
+			list.push(s.t3codeThreadId);
+		}
+		if (byProject.size === 0) return;
+
+		const slug = m.content.slug;
+		const qualifiedRef = `${m.scope === MemoryScope.GLOBAL ? "global" : m.project}/${slug}`;
+		const globalHasSameSlug =
+			m.scope === MemoryScope.PROJECT &&
+			ctrl.store.memories.findApprovedByScopeSlug("", slug) !== null;
+
+		let entry: MemoryIndexEntry | undefined;
+		const targetRefByThread = new Map<string, string>();
+		for (const [proj, threadIds] of byProject) {
+			const projEntry = ctrl.store.memories.startupEntryFor(proj, m.id);
+			if (!projEntry) continue;
+			if (!entry) entry = projEntry;
+
+			const ambiguous =
+				m.scope === MemoryScope.GLOBAL
+					? ctrl.store.memories.findApprovedByScopeSlug(proj, slug) !== null
+					: globalHasSameSlug;
+			const ref = ambiguous ? qualifiedRef : slug;
+
+			for (const tid of threadIds) {
+				const existing = targetRefByThread.get(tid);
+				if (!existing || (existing === slug && ref !== slug)) {
+					targetRefByThread.set(tid, ref);
+				}
+			}
+		}
+
+		if (!entry || targetRefByThread.size === 0) return;
+
+		const targets = Array.from(targetRefByThread, ([t3codeThreadId, ref]) =>
+			create(MemoryBridgeTargetSchema, { t3codeThreadId, ref }),
+		);
+		ctrl.questionBridge.broadcastMemory(
+			create(MemoryBridgeNoticeSchema, {
+				memory: entry,
+				targets,
+				event,
+				supersedesIds: m.supersedesIds,
+			}),
+		);
+	}
+
 	return {
 		proposeMemory(req, ctx) {
 			const caller = getCaller(ctx.values);
@@ -303,7 +393,7 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 				rationale: req.rationale.trim(),
 			});
 
-			return ctrl.store.memories.propose({
+			const created = ctrl.store.memories.propose({
 				scope,
 				project: targetProject?.name ?? "",
 				repo,
@@ -312,6 +402,8 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 				provenance,
 				by,
 			});
+			notifyLiveT3Sessions(created, "created", { authorThreadId: t3Thread });
+			return created;
 		},
 
 		listMemories(req) {
@@ -390,12 +482,18 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 				throw hotbedError(ErrorCode.InvalidArgs, "a global memory cannot be scoped to a repo");
 			}
 			const { by, project } = ctrl.userStamp(getCaller(ctx.values), req.sessionId, "");
-			return ctrl.store.memories.change(req.id, "edited", by, (item) => {
+			const before: { scope: MemoryScope; project: string } = {
+				scope: MemoryScope.UNSPECIFIED,
+				project: "",
+			};
+			const updated = ctrl.store.memories.change(req.id, "edited", by, (item) => {
 				if (item.scope === MemoryScope.PROJECT) {
 					inProject("memory", item.id, item.project, project, by);
 				}
 				checkMemoryRevision(item, req.ifRevision);
 
+				before.scope = item.scope;
+				before.project = item.project;
 				const wasProject = item.scope === MemoryScope.PROJECT;
 
 				if (req.global) {
@@ -444,6 +542,22 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 					return "promoted";
 				}
 			});
+			if (updated.state === MemoryState.APPROVED) {
+				const authorThreadId = callerT3ThreadId(req.sessionId);
+				if (before.scope === MemoryScope.PROJECT && updated.scope === MemoryScope.GLOBAL) {
+					notifyLiveT3Sessions(updated, "promoted", {
+						authorThreadId,
+						excludeProject: before.project,
+					});
+				} else if (
+					before.scope === MemoryScope.PROJECT &&
+					updated.scope === MemoryScope.PROJECT &&
+					before.project !== updated.project
+				) {
+					notifyLiveT3Sessions(updated, "moved", { authorThreadId });
+				}
+			}
+			return updated;
 		},
 
 		archiveMemory(req, ctx) {
@@ -473,7 +587,11 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 
 		restoreMemory(req, ctx) {
 			const { by, project } = ctrl.userStamp(getCaller(ctx.values), req.sessionId, "");
-			return ctrl.store.memories.change(req.id, "restored", by, (item) => {
+			const before: { state: MemoryState; archivedAt: bigint } = {
+				state: MemoryState.UNSPECIFIED,
+				archivedAt: 0n,
+			};
+			const restored = ctrl.store.memories.change(req.id, "restored", by, (item) => {
 				if (item.scope === MemoryScope.PROJECT) {
 					inProject("memory", item.id, item.project, project, by);
 				}
@@ -488,10 +606,20 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 						`memory #${item.id} is ${enumWord(MemoryStateSchema, item.state)}; only archived, rejected, or withdrawn memories can be restored`,
 					);
 				}
+				before.state = item.state;
+				before.archivedAt = item.archived?.at ?? 0n;
 				item.state = MemoryState.APPROVED;
 				item.archived = undefined;
 				item.decided = by;
 			});
+			notifyLiveT3Sessions(restored, "restored", {
+				authorThreadId: callerT3ThreadId(req.sessionId),
+				minStartedAt:
+					before.state === MemoryState.ARCHIVED && before.archivedAt > 0n
+						? before.archivedAt
+						: undefined,
+			});
+			return restored;
 		},
 
 		deleteMemory(req, ctx) {
