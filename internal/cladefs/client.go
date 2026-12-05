@@ -771,6 +771,11 @@ func (s *Store) DeleteCell(ctx context.Context, tenant, cell uint64) error {
 	return nil
 }
 
+// ErrRemovedCellKind is returned when a cell in the shared bucket uses a
+// removed cladefs cell kind (such as legacy pre-XFS fxfs) that current cladefsd
+// builds can no longer take or delete via CreateCell.
+var ErrRemovedCellKind = errors.New("cell uses a removed cladefs kind")
+
 // DeleteBucketCell deletes a cell in the shared bucket by (tenant, cellID) when
 // its local directory has already been dropped: it takes the cell and calls
 // DeleteCell. When token > 0 it takes at that fencing token so cells written or
@@ -801,9 +806,16 @@ func (s *Store) DeleteBucketCell(ctx context.Context, tenant, cellID, token uint
 		if errors.Is(err, storage.ErrExists) {
 			// Legacy pre-XFS base cells were created as CELL_KIND_FXFS; cladefsd
 			// maps bucket Error::OtherKind to EEXIST (storage.ErrExists). Drop
-			// any local remnant and retry as FXFS so retirement can delete them.
+			// any local remnant and retry as FXFS so older daemons can delete
+			// them. Current cladefsd builds removed Fxfs (mapping proto3 default
+			// CELL_KIND_FXFS to Disk on take), returning "the cell is of kind fxfs"
+			// permanently; surface ErrRemovedCellKind so callers stop retrying.
 			_ = s.DropCell(ctx, tenant, cellID)
 			err = take(cladefsdv1.CellKind_CELL_KIND_FXFS)
+			if err != nil && errors.Is(err, storage.ErrExists) && strings.Contains(err.Error(), "the cell is of kind fxfs") {
+				_ = s.DropCell(ctx, tenant, cellID)
+				return fmt.Errorf("take cell %d/%d for deletion: %w: %w", tenant, cellID, ErrRemovedCellKind, err)
+			}
 		}
 		if err != nil {
 			_ = s.DropCell(ctx, tenant, cellID)

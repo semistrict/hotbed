@@ -168,8 +168,13 @@ func (r *baseRetirer) sweep(ctx context.Context, store *cladefs.Store, now time.
 		case errors.Is(err, errDeleteDeferred):
 			continue
 		case errors.Is(err, errDeleteGivenUp):
-			slog.Error("retire superseded R2 base cell: given up; it stays in the bucket",
-				"baseId", entry.BaseID, "tenant", entry.Tenant, "cell", entry.Cell, "err", err)
+			if errors.Is(err, cladefs.ErrRemovedCellKind) {
+				slog.Warn("retire superseded R2 base cell: legacy removed cell kind; dropping from retry queue",
+					"baseId", entry.BaseID, "tenant", entry.Tenant, "cell", entry.Cell, "err", err)
+			} else {
+				slog.Error("retire superseded R2 base cell: given up; it stays in the bucket",
+					"baseId", entry.BaseID, "tenant", entry.Tenant, "cell", entry.Cell, "err", err)
+			}
 		case err != nil:
 			slog.Warn("retire superseded R2 base cell failed; will retry",
 				"baseId", entry.BaseID, "tenant", entry.Tenant, "cell", entry.Cell, "err", err)

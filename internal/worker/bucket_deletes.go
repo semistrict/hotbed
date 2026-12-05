@@ -78,6 +78,11 @@ func (d *bucketCellDeletes) delete(ctx context.Context, store *cladefs.Store, te
 		delete(d.tries, key)
 		return nil
 	}
+	if errors.Is(err, cladefs.ErrRemovedCellKind) {
+		delete(d.tries, key)
+		slog.Warn("giving up deleting a legacy removed-kind cell from the shared bucket; it stays there", "tenant", tenant, "cell", cell, "err", err)
+		return fmt.Errorf("%w: %w", errDeleteGivenUp, err)
+	}
 	t.failures++
 	if t.failures >= deleteMaxTries {
 		delete(d.tries, key)

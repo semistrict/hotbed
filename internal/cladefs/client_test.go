@@ -44,9 +44,10 @@ type fakeCladefs struct {
 	createReqs  []*cladefsdv1.CreateCellRequest
 	importReqs  []*cladefsdv1.ImportImageRequest
 	serveReqs   []*cladefsdv1.ServeMemoryRequest
-	cells       map[cellKey]bool
-	cellKinds   map[cellKey]cladefsdv1.CellKind
-	synced      map[cellKey]bool
+	cells        map[cellKey]bool
+	cellKinds    map[cellKey]cladefsdv1.CellKind
+	removedFxfs  map[cellKey]bool
+	synced       map[cellKey]bool
 	headTokens  map[cellKey]uint64
 	daemonToken uint64
 	peers       []string
@@ -59,6 +60,7 @@ func newFakeCladefs() *fakeCladefs {
 	return &fakeCladefs{
 		cells:       map[cellKey]bool{},
 		cellKinds:   map[cellKey]cladefsdv1.CellKind{},
+		removedFxfs: map[cellKey]bool{},
 		synced:      map[cellKey]bool{},
 		headTokens:  map[cellKey]uint64{},
 		daemonToken: 1,
@@ -93,6 +95,9 @@ func (f *fakeCladefs) CreateCell(_ context.Context, req *cladefsdv1.CreateCellRe
 	}
 	k := cellKey{req.Tenant, id}
 	if req.Cell != 0 {
+		if f.removedFxfs[k] {
+			return nil, status.Error(codes.AlreadyExists, "EEXIST (errno 17): the cell is of kind fxfs")
+		}
 		if wantKind, ok := f.cellKinds[k]; ok && req.Kind != wantKind {
 			return nil, status.Error(codes.AlreadyExists, "Errno(EEXIST)")
 		}
@@ -468,6 +473,14 @@ func TestDeleteBucketCellLegacyFXFSKind(t *testing.T) {
 	api.cellKinds[cellKey{0, 602}] = cladefsdv1.CellKind_CELL_KIND_MEMORY
 	if err := st.DeleteBucketCell(ctx, 0, 602, 0); !errors.Is(err, storage.ErrExists) {
 		t.Fatalf("DeleteBucketCell(MEMORY) err = %v, want ErrExists", err)
+	}
+
+	// Current cladefsd builds removed Fxfs (mapping proto3 default CELL_KIND_FXFS
+	// to Disk on take), permanently rejecting legacy fxfs cells with
+	// "the cell is of kind fxfs". DeleteBucketCell surfaces ErrRemovedCellKind.
+	api.removedFxfs[cellKey{0, 603}] = true
+	if err := st.DeleteBucketCell(ctx, 0, 603, 0); !errors.Is(err, ErrRemovedCellKind) {
+		t.Fatalf("DeleteBucketCell(removed FXFS) err = %v, want ErrRemovedCellKind", err)
 	}
 }
 

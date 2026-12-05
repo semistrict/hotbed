@@ -399,7 +399,11 @@ func (h *heldBases) retire(ctx context.Context, store *cladefs.Store, cells []*p
 		case errors.Is(err, errDeleteDeferred):
 			continue
 		case errors.Is(err, errDeleteGivenUp):
-			slog.Error("retire project base cell: given up; reporting it retired so the controller stops asking", "baseId", c.GetBaseId(), "tenant", c.GetTenant(), "cell", c.GetCell(), "err", err)
+			if errors.Is(err, cladefs.ErrRemovedCellKind) {
+				slog.Warn("retire project base cell: legacy removed cell kind; reporting it retired so the controller stops asking", "baseId", c.GetBaseId(), "tenant", c.GetTenant(), "cell", c.GetCell(), "err", err)
+			} else {
+				slog.Error("retire project base cell: given up; reporting it retired so the controller stops asking", "baseId", c.GetBaseId(), "tenant", c.GetTenant(), "cell", c.GetCell(), "err", err)
+			}
 		case err != nil:
 			slog.Warn("retire project base cell failed; the controller asks again", "baseId", c.GetBaseId(), "tenant", c.GetTenant(), "cell", c.GetCell(), "err", err)
 			continue

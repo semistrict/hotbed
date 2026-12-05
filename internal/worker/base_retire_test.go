@@ -427,3 +427,36 @@ func TestVMBackendSetsUploadIntervalOnProjectBaseBuild(t *testing.T) {
 		t.Fatalf("expected DeleteCell for 951 in DeleteBucketCell cleanup, got %+v", api2.deleteReqs)
 	}
 }
+
+func TestRetireRemovedFxfsCellGivesUpImmediately(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	api := &fakeRetireCladefsClient{
+		createErr: func(*cladefsdv1.CreateCellRequest) error {
+			return status.Error(codes.AlreadyExists, "EEXIST (errno 17): the cell is of kind fxfs")
+		},
+	}
+	store, err := cladefs.NewStore(ctx, cladefs.Config{CellRoot: filepath.Join(tmp, "cells")}, api, nil, nil)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	// 1. baseRetirer drops the cell on try #1 instead of backing off 8 times.
+	var r baseRetirer
+	r.load(filepath.Join(tmp, "bases"))
+	r.setGrace(0)
+	now := time.Now()
+	r.enqueue(0, 701, "baseimage-legacy-fxfs", now)
+	r.sweep(ctx, store, now)
+	if len(r.pending) != 0 {
+		t.Fatalf("baseRetirer.pending after 1 sweep = %+v, want empty (immediate give-up)", r.pending)
+	}
+
+	// 2. heldBases.retire reports the legacy fxfs cell retired on try #1 so the
+	//    controller stops asking on every heartbeat.
+	var h heldBases
+	h.retire(ctx, store, []*pb.CladefsCell{{BaseId: "unkernel-vm-old", Tenant: 0, Cell: 702}}, now)
+	if len(h.retired) != 1 || h.retired[0].GetCell() != 702 {
+		t.Fatalf("heldBases.retired after 1 retire = %+v, want [702]", h.retired)
+	}
+}
