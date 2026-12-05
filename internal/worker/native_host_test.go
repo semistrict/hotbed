@@ -330,3 +330,90 @@ func TestNativeHostWorkspaceSyncFilesAndShell(t *testing.T) {
 		t.Fatalf("OpenShell(host) err = %v, want PlatformNotSupported", err)
 	}
 }
+
+func TestNativeHostResolvesBareBinaryFromCommandPATH(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	customBin := filepath.Join(dir, "custom-bin")
+	if err := os.MkdirAll(customBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	toolPath := filepath.Join(customBin, "hotbed-test-bare-tool")
+	if err := os.WriteFile(toolPath, []byte("#!/bin/sh\necho bare-tool-ok\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	store := &fake.Store{Root: filepath.Join(dir, "store")}
+	eng, err := NewEngine(ctx, EngineConfig{
+		Dir:              dir,
+		Host:             "test-mac",
+		NodeID:           "node-mac",
+		EnableNativeHost: true,
+		System:           fake.NewSystem(),
+		Store:            store,
+		Units:            &fake.Units{},
+		BaseImage:        fake.BaseImage(store),
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer eng.Close()
+
+	if _, err := eng.CreateWorkspace(ctx, &pb.CreateWorkspaceRequest{
+		Id:        "ws-host-path",
+		SessionId: "sess-1",
+		Agent:     "agent",
+		Repo:      "app",
+		Runtime:   runtime.KindHost,
+		Project: &pb.HostedProject{
+			Name:  "app",
+			Repos: []*pb.Repo{{Id: "app", Url: "https://example.com/app.git"}},
+		},
+	}); err != nil {
+		t.Fatalf("CreateWorkspace(host): %v", err)
+	}
+
+	// Pass the custom bin dir only in the command's PATH (not the worker's
+	// process PATH), matching launchd-spawned macOS workers running bare
+	// binaries like `brew` or `cargo` from /opt/homebrew/bin or ~/.cargo/bin.
+	cmd, err := eng.Exec(ctx, &pb.RunCommandRequest{
+		WorkspaceId: "ws-host-path",
+		Repo:        "app",
+		Args:        []string{"hotbed-test-bare-tool"},
+		Env:         []string{"PATH=" + customBin + ":/usr/bin:/bin"},
+		Tty:         pb.TtyMode_TTY_MODE_OFF,
+	})
+	if err != nil {
+		t.Fatalf("Exec(host bare binary): %v", err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		eng.step(ctx)
+		cur, ok := eng.Command(cmd.GetId())
+		if !ok {
+			t.Fatalf("Command(%s) not found", cmd.GetId())
+		}
+		if cur.GetState() == pb.CommandState_COMMAND_STATE_SUCCEEDED {
+			break
+		}
+		if cur.GetState() == pb.CommandState_COMMAND_STATE_FAILED {
+			t.Fatalf("command failed: %+v", cur)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	finalCmd, _ := eng.Command(cmd.GetId())
+	if finalCmd.GetState() != pb.CommandState_COMMAND_STATE_SUCCEEDED {
+		t.Fatalf("final state = %v, want SUCCEEDED", finalCmd.GetState())
+	}
+	lp, err := eng.logPath(cmd.GetId())
+	if err != nil {
+		t.Fatal(err)
+	}
+	logBytes, err := os.ReadFile(lp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(logBytes), "bare-tool-ok") {
+		t.Fatalf("log = %q, want bare-tool-ok", string(logBytes))
+	}
+}

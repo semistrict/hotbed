@@ -606,6 +606,7 @@ export class WorkerTunnelClient implements WorkerTunnel {
 			res = await new Promise<TunnelRpcUnaryResult>((resolve, reject) => {
 				const onAbort = () => {
 					this.fireCancel(nodeId, id);
+					void reqStream.cancel().catch(() => {});
 					reject(abortError(host, procedure, signal));
 				};
 				signal.addEventListener("abort", onAbort, { once: true });

@@ -1,7 +1,10 @@
 package worker
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"io"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -16,6 +19,7 @@ import (
 	"github.com/semistrict/hotbed/internal/fake"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/httpx"
+	"github.com/semistrict/hotbed/internal/runtime"
 )
 
 func TestVMBackendTwoTierR2CaptureAndEphemeralSwap(t *testing.T) {
@@ -1594,4 +1598,105 @@ func TestAutoCaptureRefusesStaleEpochOrBaseKey(t *testing.T) {
 		t.Fatalf("runWorkspaceCapture should clear capturePending on stale workspace")
 	}
 	eng.mu.Unlock()
+}
+
+func TestSyncDrainsBundleBeforeCaptureWaitAndSkipsWithoutBlocking(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	store := &fake.Store{Root: filepath.Join(dir, "store")}
+	eng, err := NewEngine(ctx, EngineConfig{
+		Dir:              dir,
+		Host:             "test-node",
+		NodeID:           "node-1",
+		EnableNativeHost: true,
+		System:           fake.NewSystem(),
+		Store:            store,
+		Units:            &fake.Units{},
+		BaseImage:        fake.BaseImage(store),
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer eng.Close()
+
+	if _, err := eng.CreateWorkspace(ctx, &pb.CreateWorkspaceRequest{
+		Id:        "ws-cap-sync",
+		SessionId: "sess-1",
+		Agent:     "agent",
+		Repo:      "app",
+		Runtime:   runtime.KindHost,
+		Project: &pb.HostedProject{
+			Name:  "app",
+			Repos: []*pb.Repo{{Id: "app", Url: "https://example.com/app.git"}},
+		},
+	}); err != nil {
+		t.Fatalf("CreateWorkspace: %v", err)
+	}
+
+	// Pretend a background auto-capture is running on ws-cap-sync.
+	capDone := make(chan struct{})
+	eng.mu.Lock()
+	w := eng.workspaces["ws-cap-sync"]
+	w.capturing = true
+	w.captureDone = capDone
+	w.ws().Repos[0].Tree = "tree-same"
+	w.ws().Repos[0].Head = "commit-same"
+	eng.mu.Unlock()
+
+	// 1. A matching-tree skip sync must return immediately without blocking on captureDone.
+	res, err := eng.Sync(ctx, &pb.SyncHeader{
+		WorkspaceId: "ws-cap-sync",
+		Repo:        "app",
+		Tree:        "tree-same",
+	}, bytes.NewReader(nil))
+	if err != nil {
+		t.Fatalf("skip Sync while capturing: %v", err)
+	}
+	if !res.GetSkipped() {
+		t.Fatalf("skip Sync = %+v, want Skipped=true", res)
+	}
+
+	// 2. A bundle-bearing sync must drain the incoming bundle stream BEFORE
+	// blocking on captureDone so large bundles cannot overflow tunnelQueue.
+	drained := make(chan struct{})
+	pr, pw := io.Pipe()
+	go func() {
+		_, _ = pw.Write([]byte("not-a-real-git-bundle"))
+		_ = pw.Close()
+		close(drained)
+	}()
+
+	syncCtx, syncCancel := context.WithCancel(ctx)
+	syncDone := make(chan error, 1)
+	go func() {
+		_, serr := eng.Sync(syncCtx, &pb.SyncHeader{
+			WorkspaceId: "ws-cap-sync",
+			Repo:        "app",
+			Commit:      "commit-new",
+			Tree:        "tree-new",
+		}, pr)
+		syncDone <- serr
+	}()
+
+	select {
+	case <-drained:
+		// Bundle was completely drained even while captureDone is still open!
+	case <-time.After(3 * time.Second):
+		syncCancel()
+		close(capDone)
+		t.Fatal("Sync did not drain bundle before waiting on captureDone")
+	}
+
+	// Sync should now be waiting on captureDone; canceling syncCtx unblocks it cleanly.
+	syncCancel()
+	select {
+	case err := <-syncDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled Sync err = %v, want context.Canceled", err)
+		}
+	case <-time.After(3 * time.Second):
+		close(capDone)
+		t.Fatal("Sync did not unblock when context was canceled while waiting on captureDone")
+	}
+	close(capDone)
 }

@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"io"
 	"net"
@@ -463,5 +465,103 @@ func TestFollowLogStreamReconnectsWedgedSilentStream(t *testing.T) {
 	}
 	if resets.Load() < 1 {
 		t.Errorf("resetStream calls = %d, want >= 1", resets.Load())
+	}
+}
+
+func TestSendSyncRetriesRetryableWorkerUnreachable(t *testing.T) {
+	var syncCalls, resets atomic.Int64
+	var receivedBytes atomic.Int64
+	errInfoBytes, err := proto.Marshal(&pb.ErrorInfo{
+		Code:      string(api.CodeWorkerUnreachable),
+		Retryable: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	errInfoB64 := base64.RawStdEncoding.EncodeToString(errInfoBytes)
+	srv := startHandlerPeer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/Sync") {
+			http.NotFound(w, r)
+			return
+		}
+		n := syncCalls.Add(1)
+		// Read the Connect client-stream envelope frames to verify the full
+		// header + payload are re-streamed on retry.
+		raw, _ := io.ReadAll(r.Body)
+		var chunks int64
+		for len(raw) >= 5 {
+			size := int(binary.BigEndian.Uint32(raw[1:5]))
+			raw = raw[5:]
+			if len(raw) < size {
+				break
+			}
+			var msg pb.SyncRequest
+			if err := proto.Unmarshal(raw[:size], &msg); err == nil {
+				if c, ok := msg.Msg.(*pb.SyncRequest_Chunk); ok {
+					chunks += int64(len(c.Chunk))
+				}
+			}
+			raw = raw[size:]
+		}
+		if n == 1 {
+			w.Header().Set("Content-Type", "application/connect+proto")
+			w.WriteHeader(http.StatusOK)
+			endJSON := `{"error":{"code":"unavailable","message":"ubu2: /hotbed.v1.WorkspaceService/Sync timed out","details":[{"type":"hotbed.v1.ErrorInfo","value":"` + errInfoB64 + `"}]}}`
+			var hdr [5]byte
+			hdr[0] = 2
+			binary.BigEndian.PutUint32(hdr[1:5], uint32(len(endJSON)))
+			_, _ = w.Write(hdr[:])
+			_, _ = w.Write([]byte(endJSON))
+			return
+		}
+		receivedBytes.Store(chunks)
+		w.Header().Set("Content-Type", "application/connect+proto")
+		w.WriteHeader(http.StatusOK)
+		writeConnectStreamMsg(w, &pb.SyncResponse{
+			WorkspaceId: "e7e7ph4t",
+			Tree:        "abc123",
+			Skipped:     true,
+		})
+		writeConnectStreamEnd(w)
+	}))
+	hc := &http.Client{Timeout: 10 * time.Second}
+	conn, err := api.Dial(srv, api.DefaultPort, hc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsClient := hotbedv1connect.NewWorkspaceServiceClient(conn)
+	var stderr bytes.Buffer
+	wk := workerClients{
+		calls:       wsClient,
+		stream:      wsClient,
+		controller:  wsClient,
+		resetStream: func() { resets.Add(1) },
+		rideOut:     10 * time.Second,
+		stderr:      &stderr,
+	}
+	payload := [][]byte{[]byte("bundle-part-1"), []byte("bundle-part-2")}
+	res, err := sendSync(t.Context(), wk, &pb.SyncHeader{
+		WorkspaceId: "e7e7ph4t",
+		Repo:        "cladefs",
+		Tree:        "abc123",
+	}, payload)
+	if err != nil {
+		t.Fatalf("sendSync: %v (stderr=%q)", err, stderr.String())
+	}
+	if !res.GetSkipped() || res.GetTree() != "abc123" {
+		t.Fatalf("res = %+v, want Skipped=true Tree=abc123", res)
+	}
+	if syncCalls.Load() != 2 {
+		t.Errorf("Sync calls = %d, want 2", syncCalls.Load())
+	}
+	if resets.Load() != 1 {
+		t.Errorf("resetStream calls = %d, want 1", resets.Load())
+	}
+	wantBytes := int64(len(payload[0]) + len(payload[1]))
+	if receivedBytes.Load() != wantBytes {
+		t.Errorf("received payload bytes on retry = %d, want %d", receivedBytes.Load(), wantBytes)
+	}
+	if !strings.Contains(stderr.String(), "retrying") {
+		t.Errorf("stderr = %q, want retry notice", stderr.String())
 	}
 }

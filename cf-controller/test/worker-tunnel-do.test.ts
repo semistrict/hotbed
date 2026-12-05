@@ -27,7 +27,13 @@ import {
 import type { NodeRow } from "../src/placement.ts";
 import { QuestionBridgeHub, QUESTION_BRIDGE_TAG } from "../src/question-bridge.ts";
 import { REAPIScheduler } from "../src/reapi-scheduler.ts";
-import type { TunnelDownMessage, TunnelUpMessage } from "../src/tunnel.ts";
+import {
+	encodeTunnelFrame,
+	TUNNEL_FRAME_MSG,
+	WorkerTunnelHub,
+	type TunnelDownMessage,
+	type TunnelUpMessage,
+} from "../src/tunnel.ts";
 import {
 	INTERNAL_TUNNEL_AUTHORIZED_HEADER,
 	INTERNAL_TUNNEL_HOST_HEADER,
@@ -501,5 +507,62 @@ describe("ControllerDO CPU bottleneck regression tests", () => {
 		expect(hub.isBridgeSocket(workerWs)).toBe(false);
 		expect(hub.isBridgeSocket(bridgeWs)).toBe(true);
 		expect(deserialized).toBe(0);
+	});
+
+	it("WorkerTunnelHub.callClientStreamRaw fails promptly when socket closes without webSocketClose", async () => {
+		let readyState: number = WebSocket.OPEN;
+		let sentFrames = 0;
+		const fakeWs = {
+			get readyState() {
+				return readyState;
+			},
+			send() {
+				sentFrames++;
+			},
+			deserializeAttachment() {
+				return { nodeId: "node-ubu2", hostname: "ubu2", connectedAt: 1, connId: "c1" };
+			},
+		} as unknown as WebSocket;
+		const fakeCtx = {
+			setWebSocketAutoResponse() {},
+			getWebSockets() {
+				return [fakeWs];
+			},
+		} as unknown as DurableObjectState;
+
+		const hub = new WorkerTunnelHub(fakeCtx);
+		hub.socketLivenessPollMs = 20;
+
+		let streamCanceled = false;
+		const stream = new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(encodeTunnelFrame(TUNNEL_FRAME_MSG, new Uint8Array([1, 2, 3])));
+				// Keep the stream open without closing to verify cancellation on socket death too.
+			},
+			cancel() {
+				streamCanceled = true;
+			},
+		});
+
+		const callPromise = hub.callClientStreamRaw({
+			nodeId: "node-ubu2",
+			host: "ubu2",
+			procedure: "/hotbed.v1.WorkspaceService/Sync",
+			stream,
+			timeoutMs: 15 * 60_000,
+		});
+
+		// Simulate Cloudflare tearing down the socket on a draining isolate without
+		// delivering webSocketClose.
+		setTimeout(() => {
+			readyState = WebSocket.CLOSED;
+		}, 30);
+
+		const start = Date.now();
+		await expect(callPromise).rejects.toThrow(/ubu2 disconnected/);
+		const elapsedMs = Date.now() - start;
+		expect(elapsedMs).toBeLessThan(2_000);
+		expect(sentFrames).toBeGreaterThanOrEqual(2); // rpc_req + rpc_send
+		expect(streamCanceled).toBe(true);
 	});
 });

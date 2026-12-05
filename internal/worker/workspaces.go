@@ -816,7 +816,30 @@ func syncConflictError(wsID, sessionID string, ids []string) *api.Error {
 // bundles (the repo's, and its submodules' where they changed), in the
 // workspace's checkout of its repo. One sync per workspace
 // runs at a time.
-func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (*pb.SyncResponse, error) {
+func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (_ *pb.SyncResponse, syncErr error) {
+	syncStart := time.Now()
+	var receiveDur, captureWait, applyDur time.Duration
+	var total int64
+	var skipped bool
+	defer func() {
+		totalDur := time.Since(syncStart)
+		if totalDur >= 5*time.Second {
+			attrs := []any{
+				"workspace", h.GetWorkspaceId(),
+				"repo", h.GetRepo(),
+				"total", totalDur.Round(time.Millisecond),
+				"receive", receiveDur.Round(time.Millisecond),
+				"captureWait", captureWait.Round(time.Millisecond),
+				"apply", applyDur.Round(time.Millisecond),
+				"bundleBytes", total,
+				"skipped", skipped,
+			}
+			if syncErr != nil {
+				attrs = append(attrs, "err", syncErr)
+			}
+			slog.Warn("slow workspace sync", attrs...)
+		}
+	}()
 	if err := validateID(h.WorkspaceId); err != nil {
 		return nil, err
 	}
@@ -844,22 +867,10 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 	}
 	w.sync.Lock()
 	defer w.sync.Unlock()
-	for {
-		e.mu.Lock()
-		if w.ws().State == released || w.releasing {
-			e.mu.Unlock()
-			return nil, api.Errorf(api.CodeNotFound, "no workspace %s on this node", h.WorkspaceId)
-		}
-		cd := w.captureDone
-		if cd == nil {
-			break
-		}
+	e.mu.Lock()
+	if w.ws().State == released || w.releasing {
 		e.mu.Unlock()
-		select {
-		case <-cd:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
+		return nil, api.Errorf(api.CodeNotFound, "no workspace %s on this node", h.WorkspaceId)
 	}
 	ws := clone(w.ws())
 	e.mu.Unlock()
@@ -882,17 +893,21 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 	}
 	maxBytes := e.maxSyncBundleBytes()
 	if h.Tree != "" && h.Tree == r.Tree {
+		receiveStart := time.Now()
 		src := bundle
 		if maxBytes < math.MaxInt64 {
 			src = io.LimitReader(bundle, maxBytes+1)
 		}
 		n, err := io.Copy(io.Discard, src)
+		receiveDur = time.Since(receiveStart)
+		total = n
 		if err != nil {
 			return nil, err
 		}
 		if n > maxBytes {
 			return nil, api.Errorf(api.CodeInvalidArgs, "sync bundle exceeds maximum size of %d bytes", maxBytes)
 		}
+		skipped = true
 		res := &pb.SyncResponse{WorkspaceId: ws.Id, Head: r.Head, Tree: r.Tree, FilesChanged: r.FilesChanged, Skipped: true}
 		e.mu.Lock()
 		if w.ws().State != released && !w.releasing {
@@ -911,10 +926,13 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 		return nil, syncConflictError(ws.Id, ws.SessionId, blockers)
 	}
 	e.mu.Unlock()
+	// Drain the incoming bundle into temp files BEFORE waiting on any in-flight
+	// background auto-capture (w.captureDone) so large bundles cannot overflow
+	// the worker's tunnel receive queue while capture uploads to R2.
 	// The stream holds each submodule's bundle, its size given, then the
 	// repo's own to the end. Enforce the total byte cap across all bundles.
+	receiveStart := time.Now()
 	var subs []gitops.SubCheckout
-	var total int64
 	for _, sm := range h.Submodules {
 		if sm.BundleBytes < 0 {
 			return nil, api.Errorf(api.CodeInvalidArgs, "submodule %s has negative bundle size %d", sm.Path, sm.BundleBytes)
@@ -930,12 +948,14 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 			err = fmt.Errorf("stream ended %d bytes into submodule %s's %d", n, sm.Path, sm.BundleBytes)
 		}
 		if err != nil {
+			receiveDur = time.Since(receiveStart)
 			return nil, err
 		}
 		total += n
 		subs = append(subs, gitops.SubCheckout{Path: sm.Path, Commit: sm.Commit, Bundle: f})
 	}
 	f, n, err := e.receiveBundle(ws.Id, bundle, maxBytes-total)
+	receiveDur = time.Since(receiveStart)
 	if f != "" {
 		defer os.Remove(f)
 	}
@@ -943,6 +963,30 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 		return nil, err
 	}
 	total += n
+	if n > 0 {
+		capStart := time.Now()
+		for {
+			e.mu.Lock()
+			if w.ws().State == released || w.releasing {
+				e.mu.Unlock()
+				captureWait = time.Since(capStart)
+				return nil, api.Errorf(api.CodeNotFound, "no workspace %s on this node", h.WorkspaceId)
+			}
+			cd := w.captureDone
+			if cd == nil {
+				e.mu.Unlock()
+				break
+			}
+			e.mu.Unlock()
+			select {
+			case <-cd:
+			case <-ctx.Done():
+				captureWait = time.Since(capStart)
+				return nil, ctx.Err()
+			}
+		}
+		captureWait = time.Since(capStart)
+	}
 	e.mu.Lock()
 	isHost := e.isNativeHostWorkspace(h.WorkspaceId)
 	if w.ws().State == released || w.releasing || (!isHost && w.rec.Volume == "") {
@@ -990,6 +1034,7 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 	e.mu.Unlock()
 	commit, changed := h.Commit, 0
 	if n > 0 {
+		applyStart := time.Now()
 		var c int
 		var err error
 		if isHost {
@@ -999,6 +1044,7 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 		} else {
 			c, err = e.apply(ctx, volPath, dir, f, commit, r.BaseCommit, subs)
 		}
+		applyDur = time.Since(applyStart)
 		if err != nil {
 			var applyErr *gitops.ApplyError
 			if errors.As(err, &applyErr) && applyErr.Mutated {

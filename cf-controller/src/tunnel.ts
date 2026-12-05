@@ -540,11 +540,20 @@ export function encodeTunnelFrame(tag: number, payload: Uint8Array): Uint8Array 
 
 export async function* readTunnelFrames(
 	stream: ReadableStream<Uint8Array>,
+	signal?: AbortSignal,
 ): AsyncGenerator<{ tag: number; payload: Uint8Array }> {
 	const reader = stream.getReader();
+	const onAbort = () => {
+		void reader.cancel().catch(() => {});
+	};
+	if (signal?.aborted) {
+		onAbort();
+	} else {
+		signal?.addEventListener("abort", onAbort, { once: true });
+	}
 	let buf: Uint8Array = new Uint8Array(0);
 	try {
-		while (true) {
+		while (!signal?.aborted) {
 			while (buf.byteLength >= 5) {
 				const tag = buf[0];
 				const len = new DataView(buf.buffer, buf.byteOffset, buf.byteLength).getUint32(1, false);
@@ -566,6 +575,7 @@ export async function* readTunnelFrames(
 			}
 		}
 	} finally {
+		signal?.removeEventListener("abort", onAbort);
 		try {
 			reader.releaseLock();
 		} catch {
@@ -660,6 +670,13 @@ export class WorkerTunnelHub {
 	 * reconnectWaitMs) to measure the caller's own ride-out.
 	 */
 	reconnectWaitMs: number;
+	/**
+	 * Periodic liveness check interval for in-flight unary / client-stream RPCs.
+	 * Catches sockets that transition out of WebSocket.OPEN without delivering a
+	 * webSocketClose callback (e.g. a DO isolate draining across a deploy) so a
+	 * 15-minute Sync does not sit silent until SYNC_RPC_TIMEOUT_MS expires.
+	 */
+	socketLivenessPollMs = 5_000;
 
 	constructor(ctx: DurableObjectState, reconnectWaitMs = DEFAULT_RECONNECT_WAIT_MS) {
 		this.ctx = ctx;
@@ -1123,12 +1140,18 @@ export class WorkerTunnelHub {
 						}
 					};
 					const onAbort = () => {
+						cleanup();
 						clearTimeout(timer);
 						this.pending.delete(id);
 						sendCancel();
 						reject(abortError(host, procedure, signal));
 					};
+					let livenessTimer: ReturnType<typeof setInterval> | undefined;
 					const cleanup = () => {
+						if (livenessTimer !== undefined) {
+							clearInterval(livenessTimer);
+							livenessTimer = undefined;
+						}
 						signal?.removeEventListener("abort", onAbort);
 					};
 					const timer = setTimeout(() => {
@@ -1141,6 +1164,20 @@ export class WorkerTunnelHub {
 							}),
 						);
 					}, timeoutMs);
+					if (this.socketLivenessPollMs > 0) {
+						livenessTimer = setInterval(() => {
+							if (curSock.ws.readyState !== WebSocket.OPEN) {
+								if (!this.pending.delete(id)) return;
+								clearTimeout(timer);
+								cleanup();
+								reject(
+									hotbedError(ErrorCode.WorkerUnreachable, `${host} disconnected`, {
+										retryable: true,
+									}),
+								);
+							}
+						}, this.socketLivenessPollMs);
+					}
 					signal?.addEventListener("abort", onAbort, { once: true });
 					this.pending.set(id, {
 						kind: "unary",
@@ -1384,9 +1421,16 @@ export class WorkerTunnelHub {
 			}
 		};
 		let settled = false;
+		const stopRead = new AbortController();
 		const result = new Promise<Uint8Array>((resolve, reject) => {
+			let livenessTimer: ReturnType<typeof setInterval> | undefined;
 			const cleanup = () => {
 				settled = true;
+				if (livenessTimer !== undefined) {
+					clearInterval(livenessTimer);
+					livenessTimer = undefined;
+				}
+				stopRead.abort();
 			};
 			const timer = setTimeout(() => {
 				cleanup();
@@ -1398,6 +1442,20 @@ export class WorkerTunnelHub {
 					}),
 				);
 			}, timeoutMs);
+			if (this.socketLivenessPollMs > 0) {
+				livenessTimer = setInterval(() => {
+					if (sock.ws.readyState !== WebSocket.OPEN) {
+						if (!this.pending.delete(id)) return;
+						clearTimeout(timer);
+						cleanup();
+						reject(
+							hotbedError(ErrorCode.WorkerUnreachable, `${host} disconnected`, {
+								retryable: true,
+							}),
+						);
+					}
+				}, this.socketLivenessPollMs);
+			}
 			this.pending.set(id, {
 				kind: "unary",
 				nodeId,
@@ -1422,7 +1480,7 @@ export class WorkerTunnelHub {
 					clientStream: true,
 				} satisfies TunnelDownMessage),
 			);
-			for await (const frame of readTunnelFrames(stream)) {
+			for await (const frame of readTunnelFrames(stream, stopRead.signal)) {
 				if (settled || !this.pending.has(id)) break;
 				if (frame.tag !== TUNNEL_FRAME_MSG) continue;
 				sock.ws.send(
@@ -1437,6 +1495,9 @@ export class WorkerTunnelHub {
 				sock.ws.send(JSON.stringify({ type: "rpc_close_send", id } satisfies TunnelDownMessage));
 			}
 		} catch (err) {
+			if (settled) {
+				return await result;
+			}
 			const call = this.pending.get(id);
 			this.pending.delete(id);
 			if (call?.kind === "unary") {
@@ -1633,7 +1694,9 @@ export class WorkerTunnelHub {
 		};
 		let settled = false;
 		const result = new Promise<Uint8Array>((resolve, reject) => {
+			let livenessTimer: ReturnType<typeof setInterval> | undefined;
 			const onAbort = () => {
+				cleanup();
 				clearTimeout(timer);
 				this.pending.delete(id);
 				cancel();
@@ -1641,6 +1704,10 @@ export class WorkerTunnelHub {
 			};
 			const cleanup = () => {
 				settled = true;
+				if (livenessTimer !== undefined) {
+					clearInterval(livenessTimer);
+					livenessTimer = undefined;
+				}
 				signal?.removeEventListener("abort", onAbort);
 			};
 			const timer = setTimeout(() => {
@@ -1653,6 +1720,20 @@ export class WorkerTunnelHub {
 					}),
 				);
 			}, timeoutMs);
+			if (this.socketLivenessPollMs > 0) {
+				livenessTimer = setInterval(() => {
+					if (sock.ws.readyState !== WebSocket.OPEN) {
+						if (!this.pending.delete(id)) return;
+						clearTimeout(timer);
+						cleanup();
+						reject(
+							hotbedError(ErrorCode.WorkerUnreachable, `${host} disconnected`, {
+								retryable: true,
+							}),
+						);
+					}
+				}, this.socketLivenessPollMs);
+			}
 			signal?.addEventListener("abort", onAbort, { once: true });
 			this.pending.set(id, {
 				kind: "unary",

@@ -101,7 +101,18 @@ func (n *nativeHostExecutor) Start(_ context.Context, l launch) error {
 		logWriter = tw
 	}
 
-	cmd := exec.Command(spec.Argv[0], spec.Argv[1:]...)
+	exe, err := lookPathInEnv(spec.Argv[0], spec.Env)
+	if err != nil {
+		if tsWriter != nil {
+			_ = tsWriter.Close()
+		}
+		if logFile != nil {
+			_ = logFile.Close()
+		}
+		return fmt.Errorf("start native host command: %w", err)
+	}
+
+	cmd := exec.Command(exe, spec.Argv[1:]...)
 	cmd.Dir = spec.Dir
 	cmd.Env = spec.Env
 	cmd.Stdout = logWriter
@@ -446,4 +457,44 @@ func (e *Engine) nativeSpec(c *command) (nativeHostSpec, error) {
 		Env:     mapToEnviron(envMap),
 		LogPath: logPath,
 	}, nil
+}
+
+// lookPathInEnv resolves a bare executable name (containing no path separator)
+// against the PATH entry in env, falling back to exec.LookPath when env carries
+// no PATH. On macOS, launchd starts hotbed worker with a minimal PATH
+// (/usr/bin:/bin:/usr/sbin:/sbin), while native host commands carry a richer
+// PATH in spec.Env (including /opt/homebrew/bin and ~/.cargo/bin). Because
+// exec.Command resolves bare argv[0] against the parent's os.Getenv("PATH")
+// rather than cmd.Env, resolving against spec.Env here ensures bare commands
+// like `brew` or `cargo` work directly without wrapping in `bash -c`.
+func lookPathInEnv(file string, env []string) (string, error) {
+	if strings.ContainsRune(file, filepath.Separator) {
+		return file, nil
+	}
+	var pathVal string
+	var hasPath bool
+	for i := len(env) - 1; i >= 0; i-- {
+		if v, ok := strings.CutPrefix(env[i], "PATH="); ok {
+			pathVal = v
+			hasPath = true
+			break
+		}
+	}
+	if !hasPath {
+		return exec.LookPath(file)
+	}
+	for _, dir := range filepath.SplitList(pathVal) {
+		if dir == "" {
+			dir = "."
+		}
+		candidate := filepath.Join(dir, file)
+		info, err := os.Stat(candidate)
+		if err != nil || info.IsDir() {
+			continue
+		}
+		if info.Mode()&0o111 != 0 {
+			return candidate, nil
+		}
+	}
+	return "", &exec.Error{Name: file, Err: exec.ErrNotFound}
 }

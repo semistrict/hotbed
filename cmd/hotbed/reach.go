@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"slices"
@@ -28,6 +29,8 @@ type workerClients struct {
 	calls, stream hotbedv1connect.WorkspaceServiceClient
 	controller    hotbedv1connect.WorkspaceServiceClient
 	resetStream   func()
+	rideOut       time.Duration
+	stderr        io.Writer
 }
 
 // reach is the clients that reach node's worker: through the controller,
@@ -46,6 +49,8 @@ func (f controllerClient) reach(d deps, node string) (workerClients, error) {
 		stream:      stream.workspaces,
 		controller:  calls.workspaces,
 		resetStream: func() { api.ResetClientTransport(d.stream) },
+		rideOut:     d.rideOut,
+		stderr:      d.stderr,
 	}
 	localWorker := d.localWorker
 	if localWorker == nil {

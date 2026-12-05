@@ -18,6 +18,7 @@ import (
 
 	"github.com/semistrict/hotbed/internal/api"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
+	"github.com/semistrict/hotbed/internal/gen/hotbed/v1/hotbedv1connect"
 	"github.com/semistrict/hotbed/internal/gitops"
 	"github.com/semistrict/hotbed/internal/reposteps"
 	"github.com/semistrict/hotbed/internal/worker"
@@ -793,8 +794,50 @@ func syncTo(ctx context.Context, w workerClients, ws *pb.Workspace, repo, dir st
 }
 
 // sendSync streams a sync: its header, then each of payload's bundles.
+// Because api.RideOut skips client-streaming RPCs and Sync is idempotent
+// (re-sending an already-applied tree hits Skipped: true on the worker),
+// sendSync retries retryable transport/controller/worker-unreachable failures
+// for up to w.rideOut after recycling the streaming transport.
 func sendSync(ctx context.Context, w workerClients, header *pb.SyncHeader, payload [][]byte) (*pb.SyncResponse, error) {
-	stream, err := w.stream.Sync(ctx)
+	var since time.Time
+	var noticed bool
+	for {
+		res, err := sendSyncOnce(ctx, w.stream, header, payload)
+		if err == nil {
+			return res, nil
+		}
+		if ctx.Err() != nil || w.rideOut <= 0 {
+			return nil, err
+		}
+		ae := api.FromConnect(err)
+		if !ae.Retryable || (ae.Code != api.CodeControllerUnreachable && ae.Code != api.CodeWorkerUnreachable) {
+			return nil, err
+		}
+		if since.IsZero() {
+			since = time.Now()
+		}
+		if time.Since(since) > w.rideOut {
+			return nil, err
+		}
+		if !noticed {
+			if w.stderr != nil {
+				fmt.Fprintf(w.stderr, "hotbed: syncing %s to %s hit %s; retrying\n", header.GetRepo(), header.GetWorkspaceId(), ae.Message)
+			}
+			noticed = true
+		}
+		if w.resetStream != nil {
+			w.resetStream()
+		}
+		select {
+		case <-ctx.Done():
+			return nil, err
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+func sendSyncOnce(ctx context.Context, streamClient hotbedv1connect.WorkspaceServiceClient, header *pb.SyncHeader, payload [][]byte) (*pb.SyncResponse, error) {
+	stream, err := streamClient.Sync(ctx)
 	if err != nil {
 		return nil, err
 	}
