@@ -20,6 +20,7 @@ import (
 	"golang.org/x/sync/singleflight"
 
 	"github.com/semistrict/hotbed/internal/cladefs"
+	"github.com/semistrict/hotbed/internal/storage"
 )
 
 const (
@@ -27,6 +28,15 @@ const (
 	erofsAbsentNegativeTTL  = 30 * time.Second
 	erofsUnmountCloseBudget = 10 * time.Second
 )
+
+var erofsUnmountBusyBackoffs = []time.Duration{
+	10 * time.Millisecond,
+	25 * time.Millisecond,
+	50 * time.Millisecond,
+	100 * time.Millisecond,
+	200 * time.Millisecond,
+	400 * time.Millisecond,
+}
 
 // EROFSCellRef identifies an immutable CladeFS Kind::Disk version holding a
 // deterministic EROFS image for one REAPI Merkle Directory digest.
@@ -62,12 +72,13 @@ type CladeFSEROFSMounterConfig struct {
 	MaxMounted int
 
 	// Overridable OS hooks for unit testing without kernel ublk/mkfs.erofs.
-	canMount   func() bool
-	hasMkfs    func() bool
-	buildImage func(ctx context.Context, srcDir, imgPath string) error
-	mountFS    func(device, mountPoint string) error
-	unmountFS  func(mountPoint string, force bool) error
-	now        func() time.Time
+	canMount     func() bool
+	hasMkfs      func() bool
+	buildImage   func(ctx context.Context, srcDir, imgPath string) error
+	mountFS      func(device, mountPoint string) error
+	unmountFS    func(mountPoint string, force bool) error
+	now          func() time.Time
+	busyBackoffs []time.Duration
 }
 
 type erofsIndexRecord struct {
@@ -100,12 +111,13 @@ type CladeFSEROFSMounter struct {
 	remotePrefix  string
 	maxMounted    int
 
-	canMount   func() bool
-	hasMkfs    func() bool
-	buildImage func(ctx context.Context, srcDir, imgPath string) error
-	mountFS    func(device, mountPoint string) error
-	unmountFS  func(mountPoint string, force bool) error
-	now        func() time.Time
+	canMount     func() bool
+	hasMkfs      func() bool
+	buildImage   func(ctx context.Context, srcDir, imgPath string) error
+	mountFS      func(device, mountPoint string) error
+	unmountFS    func(mountPoint string, force bool) error
+	now          func() time.Time
+	busyBackoffs []time.Duration
 
 	unavailable atomic.Bool
 
@@ -114,6 +126,8 @@ type CladeFSEROFSMounter struct {
 	order      *list.List // front = MRU; values are *mountedEROFSEntry
 	mounted    map[string]*mountedEROFSEntry
 	absent     map[string]time.Time // negative cache for unbuilt remote index keys
+	refUsers   map[EROFSCellRef]int
+	unmounting map[EROFSCellRef]chan struct{}
 	unmountWG  sync.WaitGroup
 	attachGrp  singleflight.Group
 	buildGrp   singleflight.Group
@@ -160,6 +174,10 @@ func NewCladeFSEROFSMounter(cfg CladeFSEROFSMounterConfig) (*CladeFSEROFSMounter
 	if cfg.now == nil {
 		cfg.now = time.Now
 	}
+	busyBackoffs := cfg.busyBackoffs
+	if busyBackoffs == nil {
+		busyBackoffs = erofsUnmountBusyBackoffs
+	}
 	m := &CladeFSEROFSMounter{
 		mountRoot:     mountRoot,
 		stageRoot:     stageRoot,
@@ -173,9 +191,12 @@ func NewCladeFSEROFSMounter(cfg CladeFSEROFSMounterConfig) (*CladeFSEROFSMounter
 		mountFS:       cfg.mountFS,
 		unmountFS:     cfg.unmountFS,
 		now:           cfg.now,
+		busyBackoffs:  busyBackoffs,
 		order:         list.New(),
 		mounted:       make(map[string]*mountedEROFSEntry, 16),
 		absent:        make(map[string]time.Time, 64),
+		refUsers:      make(map[EROFSCellRef]int, 16),
+		unmounting:    make(map[EROFSCellRef]chan struct{}, 8),
 	}
 	m.sweepStale()
 	return m, nil
@@ -499,9 +520,83 @@ func (m *CladeFSEROFSMounter) fetchRemoteIndex(ctx context.Context, key string) 
 	return rec, true, nil
 }
 
+func (m *CladeFSEROFSMounter) acquireRef(ctx context.Context, ref EROFSCellRef) error {
+	for {
+		m.mu.Lock()
+		waitCh := m.unmounting[ref]
+		if waitCh == nil {
+			m.refUsers[ref]++
+			m.mu.Unlock()
+			return nil
+		}
+		m.mu.Unlock()
+		select {
+		case <-waitCh:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func (m *CladeFSEROFSMounter) releaseRef(ctx context.Context, store EROFSBlockStore, ref EROFSCellRef, force bool) error {
+	m.mu.Lock()
+	if n := m.refUsers[ref]; n > 1 {
+		m.refUsers[ref] = n - 1
+		m.mu.Unlock()
+		return nil
+	}
+	delete(m.refUsers, ref)
+	if store == nil {
+		m.mu.Unlock()
+		return nil
+	}
+	done := make(chan struct{})
+	m.unmounting[ref] = done
+	m.mu.Unlock()
+
+	defer func() {
+		m.mu.Lock()
+		delete(m.unmounting, ref)
+		close(done)
+		m.mu.Unlock()
+	}()
+
+	return m.unmountDiskWithRetry(ctx, store, ref, force)
+}
+
+func (m *CladeFSEROFSMounter) unmountDiskWithRetry(ctx context.Context, store EROFSBlockStore, ref EROFSCellRef, force bool) error {
+	err := store.UnmountDisk(ctx, ref.Tenant, ref.Cell, ref.Version, force)
+	if err == nil || force || !errors.Is(err, storage.ErrBusy) {
+		return err
+	}
+	// On Linux, umount(2) can return before the kernel finishes releasing the
+	// superblock's exclusive block-device holder (blkdev_put via task_work/RCU),
+	// causing an immediate UnmountDisk(force=false) O_EXCL check to see EBUSY.
+	for _, wait := range m.busyBackoffs {
+		if wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return err
+			}
+		}
+		err = store.UnmountDisk(ctx, ref.Tenant, ref.Cell, ref.Version, force)
+		if err == nil || !errors.Is(err, storage.ErrBusy) {
+			return err
+		}
+	}
+	return err
+}
+
 func (m *CladeFSEROFSMounter) attachCell(ctx context.Context, store EROFSBlockStore, key string, ref EROFSCellRef, files int) error {
+	if err := m.acquireRef(ctx, ref); err != nil {
+		return err
+	}
 	device, _, err := store.MountDisk(ctx, ref.Tenant, ref.Cell, ref.Version)
 	if err != nil {
+		_ = m.releaseRef(ctx, nil, ref, false)
 		if cladefs.IsNotSupported(err) {
 			m.unavailable.Store(true)
 			return fmt.Errorf("%w: cladefsd MountDisk unsupported: %v", ErrSubtreeMountUnavailable, err)
@@ -513,12 +608,12 @@ func (m *CladeFSEROFSMounter) attachCell(ctx context.Context, store EROFSBlockSt
 	// detaching mount of the same digest can never collide with a fresh mount.
 	mountPoint := filepath.Join(m.mountRoot, key+"-"+newExecID())
 	if err := os.MkdirAll(mountPoint, 0o755); err != nil {
-		_ = store.UnmountDisk(ctx, ref.Tenant, ref.Cell, ref.Version, false)
+		_ = m.releaseRef(ctx, store, ref, false)
 		return fmt.Errorf("mkdir erofs mountpoint %s: %w", mountPoint, err)
 	}
 	if err := m.mountFS(device, mountPoint); err != nil {
 		_ = os.Remove(mountPoint)
-		_ = store.UnmountDisk(ctx, ref.Tenant, ref.Cell, ref.Version, false)
+		_ = m.releaseRef(ctx, store, ref, false)
 		if errors.Is(err, ErrSubtreeMountUnavailable) {
 			m.unavailable.Store(true)
 		}
@@ -527,8 +622,10 @@ func (m *CladeFSEROFSMounter) attachCell(ctx context.Context, store EROFSBlockSt
 
 	m.mu.Lock()
 	var evicted []*mountedEROFSEntry
+	var dupMount bool
 	if ent, exists := m.mounted[key]; exists {
 		m.order.MoveToFront(ent.elem)
+		dupMount = true
 	} else {
 		ent := &mountedEROFSEntry{
 			key:        key,
@@ -543,6 +640,11 @@ func (m *CladeFSEROFSMounter) attachCell(ctx context.Context, store EROFSBlockSt
 		evicted = m.evictLocked(ent)
 	}
 	m.mu.Unlock()
+	if dupMount {
+		_ = m.unmountFS(mountPoint, false)
+		_ = os.Remove(mountPoint)
+		_ = m.releaseRef(ctx, store, ref, false)
+	}
 	m.detachEntriesAsync(store, evicted, false)
 	return nil
 }
@@ -575,10 +677,8 @@ func (m *CladeFSEROFSMounter) detachEntries(store EROFSBlockStore, entries []*mo
 			slog.Warn("REAPI: unmount EROFS subtree", "mountPoint", ent.mountPoint, "err", err)
 		}
 		_ = os.Remove(ent.mountPoint)
-		if store != nil {
-			if err := store.UnmountDisk(ctx, ent.ref.Tenant, ent.ref.Cell, ent.ref.Version, force); err != nil {
-				slog.Warn("REAPI: unmount cladefsd ublk disk", "cell", cladefs.FormatCellID(ent.ref.Tenant, ent.ref.Cell), "version", ent.ref.Version, "err", err)
-			}
+		if err := m.releaseRef(ctx, store, ent.ref, force); err != nil {
+			slog.Warn("REAPI: unmount cladefsd ublk disk", "cell", cladefs.FormatCellID(ent.ref.Tenant, ent.ref.Cell), "version", ent.ref.Version, "err", err)
 		}
 	}
 }
@@ -611,19 +711,7 @@ func (m *CladeFSEROFSMounter) Close() error {
 	m.mu.Unlock()
 
 	if len(entries) > 0 {
-		ctx, cancel := context.WithTimeout(context.Background(), erofsUnmountCloseBudget)
-		defer cancel()
-		for _, ent := range entries {
-			if err := m.unmountFS(ent.mountPoint, true); err != nil {
-				slog.Warn("REAPI: close unmount EROFS subtree", "mountPoint", ent.mountPoint, "err", err)
-			}
-			_ = os.Remove(ent.mountPoint)
-			if store != nil {
-				if err := store.UnmountDisk(ctx, ent.ref.Tenant, ent.ref.Cell, ent.ref.Version, true); err != nil {
-					slog.Warn("REAPI: close unmount cladefsd ublk disk", "cell", cladefs.FormatCellID(ent.ref.Tenant, ent.ref.Cell), "version", ent.ref.Version, "err", err)
-				}
-			}
-		}
+		m.detachEntries(store, entries, true)
 	}
 	m.unmountWG.Wait()
 	return nil

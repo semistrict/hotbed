@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	re "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 
@@ -33,14 +34,15 @@ func newFakeEROFSCluster() *fakeEROFSCluster {
 }
 
 type fakeEROFSNodeStore struct {
-	cluster     *fakeEROFSCluster
-	stageRoot   string
-	notSup      bool
-	mu          sync.Mutex
-	mounted     map[EROFSCellRef]string
-	importCalls atomic.Int32
-	mountCalls  atomic.Int32
-	unmounts    atomic.Int32
+	cluster        *fakeEROFSCluster
+	stageRoot      string
+	notSup         bool
+	mu             sync.Mutex
+	mounted        map[EROFSCellRef]string
+	unmountBusyRem int // if > 0, return storage.ErrBusy this many times on non-force UnmountDisk
+	importCalls    atomic.Int32
+	mountCalls     atomic.Int32
+	unmounts       atomic.Int32
 }
 
 func newFakeEROFSNodeStore(t *testing.T, cluster *fakeEROFSCluster) *fakeEROFSNodeStore {
@@ -94,12 +96,16 @@ func (s *fakeEROFSNodeStore) MountDisk(_ context.Context, tenant, cell, version 
 	return dev, uint64(len(raw)), nil
 }
 
-func (s *fakeEROFSNodeStore) UnmountDisk(_ context.Context, tenant, cell, version uint64, _ bool) error {
+func (s *fakeEROFSNodeStore) UnmountDisk(_ context.Context, tenant, cell, version uint64, force bool) error {
 	s.unmounts.Add(1)
 	ref := EROFSCellRef{Tenant: tenant, Cell: cell, Version: version}
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !force && s.unmountBusyRem > 0 {
+		s.unmountBusyRem--
+		return fmt.Errorf("cladefs unmount disk: %w", storage.ErrBusy)
+	}
 	delete(s.mounted, ref)
-	s.mu.Unlock()
 	return nil
 }
 
@@ -435,5 +441,138 @@ func TestCladeFSEROFSMounterFallbacksAndStaleIndexRebuild(t *testing.T) {
 	rel2()
 	if buildsOK.Load() != 1 {
 		t.Fatalf("expected 1 rebuild after stale index, got %d", buildsOK.Load())
+	}
+}
+
+func TestCladeFSEROFSMounterUnmountBusyRetryAndRefCounting(t *testing.T) {
+	ctx := context.Background()
+	cluster := newFakeEROFSCluster()
+	remote := newMemObjectStore()
+	cas := newTestCAS(t, remote)
+	dA := buildSyntheticSubtree(t, ctx, cas, "busy-a", 260)
+	dB := buildSyntheticSubtree(t, ctx, cas, "busy-b", 260)
+	statsA, _ := cas.GetSubtreeStats(ctx, dA)
+	statsB, _ := cas.GetSubtreeStats(ctx, dB)
+	exec := newTestExecutor(t, ExecutorConfig{CAS: cas})
+
+	// 1. Transient EBUSY after umount(2) (async kernel blkdev_put) is retried
+	//    until UnmountDisk succeeds instead of leaking the ublk device.
+	store1 := newFakeEROFSNodeStore(t, cluster)
+	store1.unmountBusyRem = 2
+	m1, err := NewCladeFSEROFSMounter(CladeFSEROFSMounterConfig{
+		WorkDir:       t.TempDir(),
+		StoreProvider: func() EROFSBlockStore { return fakeValueAdapter{inner: store1} },
+		Remote:        remote,
+		MaxMounted:    1,
+		canMount:      func() bool { return true },
+		hasMkfs:       func() bool { return true },
+		buildImage: func(_ context.Context, srcDir, imgPath string) error {
+			return os.WriteFile(imgPath, []byte("FAKE-EROFS:"+srcDir), 0o644)
+		},
+		mountFS:      func(_, _ string) error { return nil },
+		unmountFS:    func(_ string, _ bool) error { return nil },
+		busyBackoffs: []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, relA, err := m1.EnsureMounted(ctx, dA, statsA, func(bctx context.Context, dst string) error {
+		return exec.materializeDirectory(bctx, dA, dst)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	relA()
+	// Mounting dB evicts dA and triggers async detach with 2 transient EBUSY replies.
+	_, relB, err := m1.EnsureMounted(ctx, dB, statsB, func(bctx context.Context, dst string) error {
+		return exec.materializeDirectory(bctx, dB, dst)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	relB()
+	m1.unmountWG.Wait()
+	if got := store1.unmounts.Load(); got != 3 {
+		t.Fatalf("UnmountDisk attempts after 2 EBUSY = %d, want 3", got)
+	}
+	store1.mu.Lock()
+	remaining := len(store1.mounted)
+	store1.mu.Unlock()
+	if remaining != 1 {
+		t.Fatalf("mounted ublk disks in store = %d, want 1 (dA must not leak)", remaining)
+	}
+	if err := m1.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Evicting dA and re-attaching dA while the evicted mount's unmountFS is
+	//    still running must keep dA's ublk device mounted (0 UnmountDisk calls
+	//    while the new mount holds the ref).
+	store2 := newFakeEROFSNodeStore(t, cluster)
+	unmountStarted := make(chan struct{}, 4)
+	unmountRelease := make(chan struct{})
+	m2, err := NewCladeFSEROFSMounter(CladeFSEROFSMounterConfig{
+		WorkDir:       t.TempDir(),
+		StoreProvider: func() EROFSBlockStore { return fakeValueAdapter{inner: store2} },
+		Remote:        remote,
+		MaxMounted:    1,
+		canMount:      func() bool { return true },
+		hasMkfs:       func() bool { return false },
+		mountFS:       func(_, _ string) error { return nil },
+		unmountFS: func(_ string, force bool) error {
+			if !force {
+				select {
+				case unmountStarted <- struct{}{}:
+				default:
+				}
+				<-unmountRelease
+			}
+			return nil
+		},
+		busyBackoffs: []time.Duration{time.Millisecond},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, relA1, ok, err := m2.TryAttachExisting(ctx, dA)
+	if err != nil || !ok {
+		t.Fatalf("initial attach dA: ok=%v err=%v", ok, err)
+	}
+	relA1()
+	// Attaching dB evicts dA; its unmountFS blocks on unmountRelease.
+	_, relB2, ok, err := m2.TryAttachExisting(ctx, dB)
+	if err != nil || !ok {
+		t.Fatalf("attach dB: ok=%v err=%v", ok, err)
+	}
+	<-unmountStarted
+	// Re-attach dA while old dA's unmountFS is still blocked!
+	_, relA2, ok, err := m2.TryAttachExisting(ctx, dA)
+	if err != nil || !ok {
+		close(unmountRelease)
+		t.Fatalf("re-attach dA during eviction: ok=%v err=%v", ok, err)
+	}
+	// Release the old unmountFS and wait for the eviction goroutine to finish.
+	close(unmountRelease)
+	m2.unmountWG.Wait()
+	// Old detach MUST NOT have called UnmountDisk on dA because relA2 still holds it!
+	store2.mu.Lock()
+	mountedCount := len(store2.mounted)
+	store2.mu.Unlock()
+	if mountedCount != 2 {
+		t.Fatalf("ublk disks still mounted after overlapped re-attach = %d, want 2 (dA + dB)", mountedCount)
+	}
+	if got := store2.unmounts.Load(); got != 0 {
+		t.Fatalf("UnmountDisk called %d times while dA still active, want 0", got)
+	}
+	relA2()
+	relB2()
+	if err := m2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store2.mu.Lock()
+	afterClose := len(store2.mounted)
+	store2.mu.Unlock()
+	if afterClose != 0 {
+		t.Fatalf("ublk disks still mounted after Close = %d, want 0", afterClose)
 	}
 }
