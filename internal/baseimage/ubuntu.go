@@ -179,6 +179,11 @@ CCACHE_CFG_EOF
   install -o root -g root -m 0755 "$tmp/sccache-${sccache_ver}-${triple}/sccache" /usr/local/bin/sccache
 )
 
+# Install a tiny compiled rustc-wrapper that delegates to sccache for the
+# workspace user but bypasses sccache under root/sudo or cross-UID invocations,
+# avoiding EACCES when root builds talk to a non-root sccache daemon (#16117).
+` + hotbedRustcWrapperProvision + `
+
 # Patch fusermount3 to allow unprivileged FUSE mounts over cladefs/Fxfs.
 (
   set -euo pipefail
@@ -276,7 +281,7 @@ su -s /bin/bash %[1]s -c '
   if [ ! -f /work/.hotbed/cargo/config.toml ]; then
     cat > /work/.hotbed/cargo/config.toml <<'CARGO_CFG_EOF'
 [build]
-rustc-wrapper = "sccache"
+rustc-wrapper = "hotbed-rustc-wrapper"
 CARGO_CFG_EOF
   fi
 '
@@ -285,7 +290,7 @@ CARGO_CFG_EOF
 test -f /etc/apt/sources.list.d/ubuntu.sources
 test -d /etc/udev/rules.d
 export PATH="/work/.hotbed/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-for bin in git gh curl wget rsync patch file bzip2 lz4 pigz 7z bc flex bison cpio setfacl getfacl setfattr gcc clang cmake ninja autoconf automake autoreconf patchelf shellcheck pkg-config python python3 socat fuser strace ccache sccache fusermount3 sudo udevadm node npm docker dockerd rustup cargo rustc; do
+for bin in git gh curl wget rsync patch file bzip2 lz4 pigz 7z bc flex bison cpio setfacl getfacl setfattr gcc clang cmake ninja autoconf automake autoreconf patchelf shellcheck pkg-config python python3 socat fuser strace ccache sccache hotbed-rustc-wrapper fusermount3 sudo udevadm node npm docker dockerd rustup cargo rustc; do
   command -v "$bin" >/dev/null 2>&1 || { echo "missing required tool in ubuntu-24.04 base image: $bin" >&2; exit 1; }
 done
 node --version | grep -q '^v20\.'

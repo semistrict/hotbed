@@ -207,6 +207,11 @@ CCACHE_CFG_EOF
   install -o root -g root -m 0755 "$tmp/sccache-${sccache_ver}-${triple}/sccache" /usr/local/bin/sccache
 )
 
+# Install a tiny compiled rustc-wrapper that delegates to sccache for the
+# workspace user but bypasses sccache under root/sudo or cross-UID invocations,
+# avoiding EACCES when root builds talk to a non-root sccache daemon (#16117).
+` + hotbedRustcWrapperProvision + `
+
 # Patch fusermount3 to allow unprivileged FUSE mounts over cladefs/Fxfs
 # (magic 0x46784673), which upstream libfuse's hardcoded parent-filesystem
 # whitelist omits. Divert Debian's stock binary so apt upgrades never clobber it.
@@ -310,14 +315,14 @@ su -s /bin/bash %[1]s -c '
   if [ ! -f /work/.hotbed/cargo/config.toml ]; then
     cat > /work/.hotbed/cargo/config.toml <<'CARGO_CFG_EOF'
 [build]
-rustc-wrapper = "sccache"
+rustc-wrapper = "hotbed-rustc-wrapper"
 CARGO_CFG_EOF
   fi
 '
 
 # Fail hard if any required baseline binary or tracer is missing or unreadable.
 export PATH="/work/.hotbed/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-for bin in git curl gcc autoconf automake autoreconf pkg-config ccache sccache fusermount3 sudo docker dockerd containerd runc newuidmap newgidmap strace perf bpftrace eu-stack gdb rustup cargo rustc; do
+for bin in git curl gcc autoconf automake autoreconf pkg-config ccache sccache hotbed-rustc-wrapper fusermount3 sudo docker dockerd containerd runc newuidmap newgidmap strace perf bpftrace eu-stack gdb rustup cargo rustc; do
   command -v "$bin" >/dev/null 2>&1 || { echo "missing required tool in base image: $bin" >&2; exit 1; }
 done
 cargo --version && rustc --version && ccache --version | head -n 1 && sccache --version
