@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -1198,5 +1199,42 @@ func TestSetBridgeHostSocksAttachesToReconnectedVMs(t *testing.T) {
 	buf := make([]byte, 4)
 	if _, err := conn.Read(buf); err != nil || string(buf) != "pong" {
 		t.Fatalf("bridge read = (%q, %v), want (\"pong\", nil)", string(buf), err)
+	}
+}
+
+// TestUpdateConfigPreservesAllHostBridgeSocks guards against a hot-reloaded
+// VM config wiping any *HostSock field wired after Manager creation (such as
+// SetProgressHostSock / SetCFAuthHostSock / SetREAPIHostSock / SetGitAuthHostSock).
+func TestUpdateConfigPreservesAllHostBridgeSocks(t *testing.T) {
+	t.Parallel()
+	var initCfg Config
+	initCfg.RunDir = t.TempDir()
+	initCfg.DisableNetwork = true
+	rv := reflect.ValueOf(&initCfg).Elem()
+	rt := rv.Type()
+	wantSocks := map[string]string{}
+	for i := 0; i < rt.NumField(); i++ {
+		f := rt.Field(i)
+		if f.Type.Kind() == reflect.String && strings.HasSuffix(f.Name, "HostSock") {
+			val := "/tmp/test-" + strings.ToLower(f.Name) + ".sock"
+			rv.Field(i).SetString(val)
+			wantSocks[f.Name] = val
+		}
+	}
+	if len(wantSocks) < len(guestd.HostBridgePorts()) {
+		t.Fatalf("found %d *HostSock fields (%v), expected at least %d matching HostBridgePorts()", len(wantSocks), wantSocks, len(guestd.HostBridgePorts()))
+	}
+
+	mgr, err := NewManager(initCfg, WithVMM(newFakeVMM()))
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	mgr.UpdateConfig(Config{DefaultVCPUs: 4, DefaultMemMiB: 2048})
+	got := mgr.Config()
+	grv := reflect.ValueOf(got)
+	for name, want := range wantSocks {
+		if actual := grv.FieldByName(name).String(); actual != want {
+			t.Errorf("UpdateConfig cleared Config.%s: got %q, want %q", name, actual, want)
+		}
 	}
 }

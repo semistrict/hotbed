@@ -269,6 +269,9 @@ func (m *Manager) UpdateConfig(cfg Config) {
 	if cfg.CFAuthHostSock == "" {
 		cfg.CFAuthHostSock = m.cfg.CFAuthHostSock
 	}
+	if cfg.ProgressHostSock == "" {
+		cfg.ProgressHostSock = m.cfg.ProgressHostSock
+	}
 	cfg.DisableNetwork = m.cfg.DisableNetwork
 	if cfg.BootTimeout <= 0 {
 		cfg.BootTimeout = m.cfg.BootTimeout
