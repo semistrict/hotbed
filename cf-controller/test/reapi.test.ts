@@ -8,6 +8,7 @@ import {
 	NodeActivitySchema,
 	NodeSchema,
 	NodeUsageSchema,
+	ObjectStoreStatsSchema,
 	REAPIMetricsSchema,
 	REAPIWorkerStatusSchema,
 	ResourcesSchema,
@@ -298,6 +299,72 @@ describe("REAPIScheduler", () => {
 		expect(r1.workerHostname).toBe("packed");
 		expect(r2.workerHostname).toBe("legacy");
 		expect(calledOn).toEqual(["n-packed", "n-legacy"]);
+	});
+
+	it("keeps packed-CAS actions within the requester's cladefsd peer mesh", async () => {
+		const scheduler = new REAPIScheduler();
+		const vultr = makeNode("n-vultr", "vultr-cdg", { maxSlots: 48, cpuBusy: 0.5 });
+		vultr.reapi!.packedCas = true;
+		// Standalone cloud node (no peer mesh / zero public ingress).
+		vultr.objectStore = create(ObjectStoreStatsSchema, { peerAddress: "", peers: [] });
+
+		const ubu1 = makeNode("n-ubu1", "ubu1", { maxSlots: 16, cpuBusy: 0.01 });
+		ubu1.reapi!.packedCas = true;
+		ubu1.objectStore = create(ObjectStoreStatsSchema, {
+			peerAddress: "100.73.156.10:9185",
+			peers: ["100.73.156.10:9185", "100.73.156.20:9185"],
+		});
+
+		const ubu2 = makeNode("n-ubu2", "ubu2", { maxSlots: 8, cpuBusy: 0.01 });
+		ubu2.reapi!.packedCas = true;
+		ubu2.objectStore = create(ObjectStoreStatsSchema, {
+			peerAddress: "100.73.156.20:9185",
+			peers: ["100.73.156.10:9185", "100.73.156.20:9185"],
+		});
+
+		const calledOn: string[] = [];
+		const ctrl = fakeCtrl([vultr, ubu1, ubu2], async (nodeId) => {
+			calledOn.push(nodeId);
+			return create(RunREAPIActionResponseSchema, {
+				workerNodeId: nodeId,
+				workerHostname: nodeId,
+				exitCode: 0,
+			});
+		});
+
+		// Standalone vultr action stays on vultr despite ubu1/ubu2 being less busy.
+		const r1 = await scheduler.dispatch(
+			ctrl,
+			create(RunREAPIActionRequestSchema, {
+				instanceName: "browsish",
+				actionDigestHash: "e".repeat(64),
+				actionDigestSize: 64n,
+				osFamily: "linux",
+				isa: "x86_64",
+				packedCas: true,
+				requesterNodeId: "n-vultr",
+				requesterPeerAddr: "",
+			}),
+		);
+		expect(r1.workerNodeId).toBe("n-vultr");
+
+		// Home ubu1 (busy) can spill over to peered home ubu2, never to unpeered vultr.
+		ubu1.reapi!.activeSlots = 16;
+		const r2 = await scheduler.dispatch(
+			ctrl,
+			create(RunREAPIActionRequestSchema, {
+				instanceName: "browsish",
+				actionDigestHash: "f".repeat(64),
+				actionDigestSize: 64n,
+				osFamily: "linux",
+				isa: "x86_64",
+				packedCas: true,
+				requesterNodeId: "n-ubu1",
+				requesterPeerAddr: "100.73.156.10:9185",
+			}),
+		);
+		expect(r2.workerNodeId).toBe("n-ubu2");
+		expect(calledOn).toEqual(["n-vultr", "n-ubu2"]);
 	});
 });
 

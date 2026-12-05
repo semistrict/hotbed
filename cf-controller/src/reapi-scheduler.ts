@@ -83,8 +83,13 @@ export class REAPIScheduler {
 			throw hotbedError(ErrorCode.InvalidArgs, "invalid REAPI action digest");
 		}
 		const canDedup = !req.skipCacheLookup && !req.doNotCache;
+		const packedScope = req.packedCas
+			? req.requesterPeerAddr.trim()
+				? "mesh"
+				: req.requesterNodeId
+			: "";
 		const dedupKey = canDedup
-			? `${req.instanceName}\0${req.actionDigestHash}\0${req.actionDigestSize}\0${normalizeOS(req.osFamily)}\0${normalizeISA(req.isa)}\0${req.containerImage}\0${req.packedCas ? 1 : 0}`
+			? `${req.instanceName}\0${req.actionDigestHash}\0${req.actionDigestSize}\0${normalizeOS(req.osFamily)}\0${normalizeISA(req.isa)}\0${req.containerImage}\0${req.packedCas ? 1 : 0}\0${packedScope}`
 			: "";
 
 		if (dedupKey) {
@@ -266,6 +271,18 @@ export class REAPIScheduler {
 			const st = node.reapi;
 			if (!st || !st.enabled || !st.executeEnabled) continue;
 			if (Boolean(st.packedCas) !== Boolean(req.packedCas)) continue;
+			if (req.packedCas && req.requesterNodeId && node.id !== req.requesterNodeId) {
+				// Packed CAS writes buffer locally until flush_ms (2s) and remote R2
+				// index manifests refresh on manifest_secs (30s). Only dispatch
+				// across workers when both sides share a live same-DC cladefsd peer
+				// mesh (see cladefs topology-aware peering / cross-DC R2 visibility).
+				const reqPeer = req.requesterPeerAddr.trim();
+				const candPeer = node.objectStore?.peerAddress?.trim() ?? "";
+				const candPeers = node.objectStore?.peers ?? [];
+				if (!reqPeer || !candPeer || !candPeers.includes(reqPeer)) {
+					continue;
+				}
+			}
 
 			const nodeOS = normalizeOS(st.osFamily || node.resources?.os || "");
 			const nodeISA = normalizeISA(st.isa || node.resources?.arch || "");
