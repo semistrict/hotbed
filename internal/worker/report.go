@@ -59,7 +59,7 @@ func (e *Engine) Heartbeat(clusterID string) *pb.HeartbeatRequest {
 	for _, c := range e.commands {
 		cmd := c.cmd()
 		if api.Live(cmd.State) {
-			u := &pb.CommandUsage{Id: cmd.Id, CpuCores: cmd.CpuCores, MemoryBytes: cmd.MemoryBytes, SwapBytes: cmd.SwapBytes, DroppedOutputBytes: cmd.DroppedOutputBytes}
+			u := &pb.CommandUsage{Id: cmd.Id, CpuCores: cmd.CpuCores, MemoryBytes: cmd.MemoryBytes, SwapBytes: cmd.SwapBytes, DroppedOutputBytes: cmd.DroppedOutputBytes, Progress: clone(cmd.Progress)}
 			if cmd.State == queued {
 				u.Reason = cmd.Reason
 			}

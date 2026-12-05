@@ -5,6 +5,7 @@ import type { ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import {
+  CommandProgressSchema,
   CommandSchema,
   CommandState,
   GetSessionResponseSchema,
@@ -86,6 +87,41 @@ describe("SessionPage", () => {
     expect(html).toContain("c2");
     expect(html).toContain("Filter commands…");
     expect(html).not.toContain("Nothing run yet.");
+  });
+
+  it("renders reported command progress in SessionPage", () => {
+    const html = render((qc) => {
+      qc.setQueryData(
+        ["session", "old-otter"],
+        create(GetSessionResponseSchema, { session: old, now: BigInt(NOW) }),
+      );
+      qc.setQueryData(
+        ["session-commands", "old-otter"],
+        create(ListCommandsResponseSchema, {
+          commands: [
+            create(CommandSchema, {
+              id: "c-prog",
+              argv: "cargo test --workspace",
+              state: CommandState.RUNNING,
+              sessionId: "old-otter",
+              queuedAt: BigInt(NOW - 60_000),
+              startedAt: BigInt(NOW - 59_000),
+              progress: create(CommandProgressSchema, {
+                status: "Running shard 3/8",
+                percent: 37.5,
+                done: 3n,
+                total: 8n,
+                updatedAt: BigInt(NOW - 1_000),
+              }),
+            }),
+          ],
+        }),
+      );
+    });
+    expect(html).toContain("37.5%");
+    expect(html).toContain("(3/8)");
+    expect(html).toContain("Running shard 3/8");
+    expect(html).toContain('role="progressbar"');
   });
 
   it("says it cannot load a session rather than that none has the name", () => {

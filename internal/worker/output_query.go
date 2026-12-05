@@ -110,6 +110,7 @@ func (e *Engine) QueryOutput(ctx context.Context, req *pb.QueryOutputRequest) (*
 	}
 	if cmd, ok := e.Command(req.Id); ok {
 		out.State, out.ExitCode = cmd.State, cmd.ExitCode
+		out.Progress = clone(cmd.Progress)
 		if !api.Live(cmd.State) {
 			out.NextLine = ans.Total
 		}

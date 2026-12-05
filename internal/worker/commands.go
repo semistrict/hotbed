@@ -22,6 +22,7 @@ import (
 
 	"github.com/semistrict/hotbed/internal/api"
 	"github.com/semistrict/hotbed/internal/cmdlog"
+	"github.com/semistrict/hotbed/internal/cmdprogress"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/gitauth"
 	"github.com/semistrict/hotbed/internal/profiler"
@@ -175,7 +176,7 @@ func (e *Engine) Exec(ctx context.Context, req *pb.RunCommandRequest) (*pb.Comma
 			Timeline:  []*pb.CommandEvent{{At: now, What: "queued", Detail: "by " + w.ws().Agent}},
 		},
 		RepoId: req.Repo, Project: w.ws().Project, Agent: w.ws().Agent, Volume: w.rec.Volume,
-		Dir: dir, Env: req.Env, NoCapture: req.NoCapture,
+		Dir: dir, Env: req.Env, NoCapture: req.NoCapture, ProgressToken: cmdprogress.NewToken(),
 	})
 	if req.Port > 0 {
 		c.cmd().Url = fmt.Sprintf("http://%s:%d", e.cfg.Host, req.Port)
@@ -203,6 +204,12 @@ func (e *Engine) queueLocked(w *workspace, c *command, ch change) {
 		w.ws().State = activeWS
 	}
 	e.saveWorkspace(w, ch)
+	if c.rec.ProgressToken == "" {
+		c.rec.ProgressToken = cmdprogress.NewToken()
+	}
+	if e.progress != nil {
+		e.progress.Register(c.rec.ProgressToken, c.cmd().Id)
+	}
 	e.commands[c.cmd().Id] = c
 	e.saveCommand(c, change{what: "queued", detail: "by " + w.ws().Agent})
 	e.stepSoon()
@@ -1630,6 +1637,9 @@ func (e *Engine) commandEnv(c *command) []string {
 	}
 	env = append(env, c.rec.Env...)
 	env = append(env, "HOTBED_WORKSPACE="+cmd.WorkspaceId, "HOTBED_COMMAND="+cmd.Id)
+	if u := e.progressURL(c); u != "" {
+		env = append(env, cmdprogress.EnvVar+"="+u)
+	}
 	if mem := e.memoryBudgetBytes(e.runsInGuest(c), cmd.VmMemoryBytes, cmd.Limits.GetMemoryHighBytes()); mem > 0 {
 		env = append(env, "HOTBED_MEMORY_BYTES="+strconv.FormatInt(mem, 10))
 	}
@@ -2310,6 +2320,8 @@ func (e *Engine) end(c *command, state pb.CommandState, code *int32, why string)
 // Call with e.mu held.
 func (e *Engine) endBy(c *command, state pb.CommandState, code *int32, why string, by *byHand) {
 	cmd := c.cmd()
+	c.stopProgressTimerLocked()
+	c.progressDirty = false
 	if !api.Live(cmd.State) {
 		c.pendingThaw = nil
 		return
@@ -2407,7 +2419,7 @@ func (e *Engine) endBy(c *command, state pb.CommandState, code *int32, why strin
 		ColdSeconds: cmd.ColdSeconds, PeakMemoryBytes: c.rec.PeakMemoryBytes, Parks: c.rec.Parks,
 		SessionId: cmd.SessionId, Reason: why, Bench: cmd.Bench, Runtime: e.commandRuntime(c),
 		Samples: cmd.Samples, Estimate: clone(cmd.Estimate), Placement: clone(cmd.Placement),
-		Description: cmd.Description,
+		Description: cmd.Description, Progress: clone(cmd.Progress),
 	}
 	if len(cmd.Interventions) > 0 {
 		f.Interventions = make([]*pb.CommandIntervention, len(cmd.Interventions))

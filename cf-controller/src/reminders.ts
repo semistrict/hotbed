@@ -48,8 +48,12 @@ export function distributedBuildsReminder(): string {
 	return 'Distributed builds (REAPI v2 + CladeFS Packed CAS & EROFS): for large `siso`, `bazel`, or `buck2` builds (e.g. Chromium), use Hotbed\'s built-in REAPI v2 cluster instead of building locally inside one VM — endpoint `$HOTBED_REAPI_ADDRESS` (`127.0.0.1:8980`, zero credentials inside the VM). Pass `siso ninja -strict_remote -reapi_address "$HOTBED_REAPI_ADDRESS" -reapi_insecure -reapi_instance "$HOTBED_REAPI_INSTANCE"` for `siso`, or `bazel --bazelrc="$HOTBED_BAZELRC" build --config=hotbed //...` for Bazel; inspect fleet slots and `[packed-cas]` workers with `hotbed reapi status`.';
 }
 
+export function commandProgressReminder(): string {
+	return 'Live progress: for long-running commands (builds, large test suites, migrations, benchmarks), report live status and percent complete via `curl -fsS --max-time 2 "$HOTBED_PROGRESS_URL" -d \'{"status":"...","percent":50}\' >/dev/null 2>&1 || true` (or `?status=...&percent=50`, zero credentials, auto-scoped per command; displayed in the Cockpit UI, `hotbed ps`, `hotbed session status`, and `hotbed output`).';
+}
+
 export function sessionStartReminder(p?: Project | null): string {
-	return `${setupStepsReminder(p)}\n${compilerCacheReminder()}\n${distributedBuildsReminder()}\n${memorySavingReminder()}\n${issueReminder()}`;
+	return `${setupStepsReminder(p)}\n${compilerCacheReminder()}\n${distributedBuildsReminder()}\n${commandProgressReminder()}\n${memorySavingReminder()}\n${issueReminder()}`;
 }
 
 function reviewVersionCmd(r: Review): string {

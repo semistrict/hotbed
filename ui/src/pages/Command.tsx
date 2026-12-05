@@ -14,6 +14,7 @@ import { SpeedBars } from "../components/charts/SpeedBars";
 import { actsFor, ByHandButtons, ByHandForm, InterventionsCard, type ByHandAction } from "../components/ByHand";
 import { PlacementDetail } from "../components/Admission";
 import { CommandBlock } from "../components/CommandBlock";
+import { CommandProgressCard } from "../components/CommandProgress";
 import { TerminalView } from "../components/TerminalView";
 import { KeptSampleView, seedKeptSample, TakingView, useCommandSamples } from "../components/CommandSamples";
 import { Crumbs } from "../components/Crumbs";
@@ -128,6 +129,7 @@ function CommandView({
 
   const estimate = live?.estimate ?? done?.estimate;
   const placement = live?.placement ?? done?.placement;
+  const progress = live?.progress ?? done?.progress;
   const stats: ReactNode[] = [
     <StatTile key="took" label={ended ? "Took" : "Running for"} value={duration(took)} tone="ember" />,
   ];
@@ -308,6 +310,7 @@ function CommandView({
 
       {/* The overview stays mounted behind a sample's tab, so its log, search and panels are as left. */}
       <div hidden={view !== "overview"} className="space-y-6">
+      <CommandProgressCard progress={progress} live={running} now={now} />
       <div className={`grid grid-cols-2 gap-3 sm:grid-cols-3 ${statGridCols}`}>{stats}</div>
 
       <InterventionsCard id={id} interventions={live ? live.interventions : null} />

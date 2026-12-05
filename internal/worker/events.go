@@ -154,6 +154,11 @@ func (e *Engine) deleteWorkspace(w *workspace) {
 }
 
 func (e *Engine) deleteCommand(c *command) {
+	c.stopProgressTimerLocked()
+	c.progressDirty = false
+	if e.progress != nil && c.rec.GetProgressToken() != "" {
+		e.progress.Unregister(c.rec.GetProgressToken())
+	}
 	ev := e.newEvent(change{})
 	ev.Change = &pb.Event_Command{Command: &pb.CommandChange{What: "forgotten", Command: clone(c.cmd())}}
 	e.writeCommand(c.cmd().Id, nil, outbox{}, ev)

@@ -500,7 +500,7 @@ service WorkspaceService {
       name: "ps"
       session: true
       read_only: true
-      format: "{{range .commands}}{{pad 12 .id}}  {{pad 10 (state .state)}}  {{pad 16 .sessionId}}  {{if .description}}{{.description}} · {{short 40 .argv}}{{else}}{{short 60 .argv}}{{end}}\n{{end}}{{if .more}}(+{{.more}} older ended, not shown: --limit 0 for every one)\n{{end}}"
+      format: "{{range .commands}}{{pad 12 .id}}  {{pad 10 (state .state)}}  {{pad 16 .sessionId}}  {{if .progress}}[{{progress .progress}}]  {{end}}{{if .description}}{{.description}} · {{short 40 .argv}}{{else}}{{short 60 .argv}}{{end}}\n{{end}}{{if .more}}(+{{.more}} older ended, not shown: --limit 0 for every one)\n{{end}}"
     };
   }
   // StopCommand ends a command: a queued one never starts, a started one is
@@ -551,7 +551,7 @@ service WorkspaceService {
       name: "output"
       read_only: true
       waits: true
-      format: "{{range .lines}}{{pad 6 .number}}{{if .match}}: {{else}}  {{end}}{{.text}}\n{{end}}[{{.commandId}} {{state .state}}{{with .exitCode}} exit {{.}}{{end}} · {{or .totalLines 0}} lines{{with .matches}} · {{.}} matching{{end}}{{with .waited}} · wait {{.}}{{end}}{{with .nextLine}} · next --after {{.}}{{end}}]{{with .omitted}}\n[{{.}}]{{end}}"
+      format: "{{range .lines}}{{pad 6 .number}}{{if .match}}: {{else}}  {{end}}{{.text}}\n{{end}}[{{.commandId}} {{state .state}}{{with .exitCode}} exit {{.}}{{end}}{{with .progress}} · {{progress .}}{{end}} · {{or .totalLines 0}} lines{{with .matches}} · {{.}} matching{{end}}{{with .waited}} · wait {{.}}{{end}}{{with .nextLine}} · next --after {{.}}{{end}}]{{with .omitted}}\n[{{.}}]{{end}}"
     };
   }
   // DetachCommand lets an attached command run on with no one following
@@ -2362,6 +2362,24 @@ message CommandEvent {
   string detail = 3;
 }
 
+// Live status and completion progress reported by a running command via its
+// local HOTBED_PROGRESS_URL endpoint.
+message CommandProgress {
+  // Short human-readable status text (single line, capped at 256 runes).
+  string status = 1;
+  // Completion percentage in [0, 100]; unset when only status text was reported.
+  optional double percent = 2;
+  // Unix milliseconds when the command last reported progress.
+  int64 updated_at = 3;
+  // Optional completed item count (paired with total).
+  optional int64 done = 4;
+  // Optional total item count (when > 0 and percent is omitted, percent is
+  // derived as 100 * done / total).
+  optional int64 total = 5;
+  // Optional estimated seconds remaining.
+  optional int64 eta_seconds = 6;
+}
+
 // A command in a workspace, live or just ended.
 message Command {
   reserved 24;
@@ -2432,6 +2450,9 @@ message Command {
   // Short text description of what this command does (required for detached /
   // long-running commands; also used to generate a readable command ID slug).
   string description = 38;
+  // Latest live status text and completion percentage reported by the command
+  // via HOTBED_PROGRESS_URL.
+  CommandProgress progress = 39;
 }
 
 // A command that ended, as history keeps it.
@@ -2481,6 +2502,8 @@ message FinishedCommand {
   PlacementDecision placement = 28;
   // Short text description of what this command did.
   string description = 29;
+  // Last reported progress before the command ended, if any.
+  CommandProgress progress = 30;
 }
 
 message RunCommandRequest {
@@ -2654,6 +2677,9 @@ message OutputQuery {
   // Bytes its log dropped past its size limit: a line in the output says
   // where.
   int64 dropped_bytes = 11;
+  // Latest live status and progress reported by the command via
+  // HOTBED_PROGRESS_URL, if any.
+  CommandProgress progress = 12;
 }
 
 message DetachCommandRequest {
@@ -3577,6 +3603,9 @@ message CommandUsage {
   string reason = 5;
   // As the command's: its output its log dropped so far.
   int64 dropped_output_bytes = 6;
+  // Latest live status and progress reported by the command via
+  // HOTBED_PROGRESS_URL, if any.
+  CommandProgress progress = 7;
 }
 
 message BaseUsage {
@@ -4031,6 +4060,9 @@ message MigratedCommand {
   int64 waited_at = 13;
   int64 uncounted_wait_ms = 14;
   int64 uncounted_wait_since = 15;
+  // Per-command progress endpoint token so HOTBED_PROGRESS_URL keeps working
+  // after live migration to another worker.
+  string progress_token = 16;
 }
 
 // Full workspace + live/queued commands + optional live VM state moved between workers.

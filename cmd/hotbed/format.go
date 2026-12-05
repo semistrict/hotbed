@@ -158,6 +158,9 @@ func formatOutputQueryWithTimestamps(res *pb.OutputQuery, now time.Time) string 
 	if res.ExitCode != nil && *res.ExitCode != 0 {
 		fmt.Fprintf(&b, " exit %d", *res.ExitCode)
 	}
+	if prog := apicmd.FormatCommandProgress(res.Progress); prog != "" {
+		fmt.Fprintf(&b, " · %s", prog)
+	}
 	fmt.Fprintf(&b, " · %d lines", res.TotalLines)
 	if res.Matches != nil && *res.Matches > 0 {
 		fmt.Fprintf(&b, " · %d matching", *res.Matches)

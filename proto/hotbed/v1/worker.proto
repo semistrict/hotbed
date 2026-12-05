@@ -116,6 +116,9 @@ message CommandRecord {
   // next measurement waits for it to end, so back-to-back measurements take
   // turns with the work they hold back. Empty if it waited out none.
   string waited_out_measurement = 24;
+  // Per-command random URL token scoping HOTBED_PROGRESS_URL updates to this
+  // command across worker restarts and live migrations.
+  string progress_token = 25;
 }
 
 // BaseBuildRecord is a project base build whose freshen runs in a VM of its

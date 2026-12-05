@@ -8,6 +8,7 @@ import {
 	CommandInterventionSchema,
 	CommandLogSchema,
 	CommandProfileSchema,
+	CommandProgressSchema,
 	CommandSchema,
 	CommandEstimateSchema,
 	CommandState,
@@ -239,6 +240,7 @@ function commandOfHistory(f: FinishedCommand): Command {
 		samples: f.samples,
 		estimate: f.estimate ? clone(CommandEstimateSchema, f.estimate) : undefined,
 		placement: f.placement ? clone(PlacementDecisionSchema, f.placement) : undefined,
+		progress: f.progress ? clone(CommandProgressSchema, f.progress) : undefined,
 	});
 }
 
@@ -2581,12 +2583,17 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 			let target = resolveCommandTarget();
 			if (target.route.session) ctrl.store.sessions.touch(target.route.session, ctrl.now());
 			const backfillFinished = (out: MessageShape<typeof OutputQuerySchema>) => {
-				if (out.state === CommandState.UNSPECIFIED) {
+				if (out.state === CommandState.UNSPECIFIED || !out.progress) {
 					// Its worker has forgotten it, ended: history has how.
 					const f = ctrl.store.commands.finished(req.id);
 					if (f) {
-						out.state = f.state;
-						out.exitCode = f.exitCode;
+						if (out.state === CommandState.UNSPECIFIED) {
+							out.state = f.state;
+							out.exitCode = f.exitCode;
+						}
+						if (!out.progress && f.progress) {
+							out.progress = clone(CommandProgressSchema, f.progress);
+						}
 					}
 				}
 				return out;
@@ -2607,6 +2614,7 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 					totalBytes: 0n,
 					omitted: note,
 					waited: req.wait || req.until ? "ended" : "",
+					progress: f.progress ? clone(CommandProgressSchema, f.progress) : undefined,
 				});
 			};
 

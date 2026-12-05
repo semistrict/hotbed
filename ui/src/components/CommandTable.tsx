@@ -20,6 +20,7 @@ import { placementRequirements } from "./Admission";
 import { canStartNow, StartNowButton } from "./ByHand";
 import { Meter } from "./charts/Bars";
 import { CommandInline } from "./CommandBlock";
+import { CommandProgressInline, hasCommandProgress, progressSearchText } from "./CommandProgress";
 import { Empty } from "./Panel";
 import { ProjectTag } from "./ProjectTag";
 import { SessionLink } from "./SessionLink";
@@ -78,6 +79,7 @@ export function liveCommandSearchValues(
     c.nodeId,
     ...placementSearchTerms(c.placement),
     c.rebuilt ? `${c.rebuilt.units}/${c.rebuilt.of}` : "",
+    progressSearchText(c.progress),
     c.reason,
   ];
 }
@@ -107,6 +109,7 @@ export function finishedCommandSearchValues(
     ...placementSearchTerms(c.placement),
     c.rebuilt !== undefined ? `${c.rebuilt}/${c.of ?? 0}` : "",
     c.failure,
+    progressSearchText(c.progress),
     why,
     c.reason,
   ];
@@ -263,6 +266,10 @@ export function LiveCommandTable({
                     )}
                   </div>
 
+                  {hasCommandProgress(c.progress) && (
+                    <CommandProgressInline progress={c.progress} now={now} className="mt-2" />
+                  )}
+
                   {(c.reason || c.state === CommandState.RUNNING) && (
                     <div className="mt-1.5 font-sans text-[11px] text-muted-foreground">
                       {c.reason || `started ${ago(since, now)}`}
@@ -366,7 +373,12 @@ export function LiveCommandTable({
                         )}
                       </TableCell>
                       <TableCell className="num px-2 py-2.5 font-mono text-[11px] text-muted-foreground">{c.rebuilt ? `${c.rebuilt.units}/${c.rebuilt.of}` : "—"}</TableCell>
-                      <TableCell className="max-w-[260px] px-2 py-2.5 text-[11px] whitespace-normal text-muted-foreground">{c.reason || (c.state === CommandState.RUNNING ? `started ${ago(since, now)}` : "")}</TableCell>
+                      <TableCell className="max-w-[260px] px-2 py-2.5 text-[11px] whitespace-normal text-muted-foreground">
+                        {hasCommandProgress(c.progress) && (
+                          <CommandProgressInline progress={c.progress} now={now} className="mb-1" />
+                        )}
+                        {c.reason || (!hasCommandProgress(c.progress) && c.state === CommandState.RUNNING ? `started ${ago(since, now)}` : "")}
+                      </TableCell>
                     </TableRow>
                   );
                 })}

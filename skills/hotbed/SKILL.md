@@ -30,7 +30,7 @@ the rest; a session start lists them, and `hotbed skills get NAME` reads one:
 hotbed session start                             # lists skills and memories (one line each) & binds to T3CODE_THREAD_ID / worktree
 hotbed run -- go vet ./...                       # quick work: placed on a node, syncs your edits there, runs, prints output, exits with its status
                                                  # (125 if still running after 2 min: left running, detached; see run)
-hotbed run --detach -d "cargo nextest suite" --mem 8G -- cargo nextest run  # long work: describe it & say what it needs; prints its slug ID and returns
+hotbed run --detach -d "cargo nextest suite" --mem 8G -- cargo nextest run  # long work: describe it, say what it needs, and report live progress via $HOTBED_PROGRESS_URL
 hotbed poll                                      # what happened since the last poll: commands ended, answers, reviews (up to 2 min)
 hotbed output CMD --grep 'FAIL|panicked' -C 3    # read its output, kept whole: never filter a run's output as it runs
 hotbed session end                               # ends session and reminds you to save any lessons learned
@@ -433,6 +433,29 @@ Every VM workspace automatically exposes Hotbed's native REAPI v2 gRPC endpoint 
 Every Linux VM workspace ships with `docker`, `docker-buildx` (BuildKit), `containerd`, `runc`, `iptables-legacy`, and `uidmap` (`newuidmap`/`newgidmap`). `hotbed-guestd` exposes `/run/docker.sock` (`/var/run/docker.sock`) with **on-demand socket activation**: `containerd` and `dockerd` consume zero RAM or boot time until the first `docker` call, use `overlay2` backed by `/var/lib/docker` on the workspace's CladeFS XFS rootfs (so BuildKit layer caches persist across runs and captured bases), and shut down cleanly before VM poweroff/capture.
 
 Centralized Cloudflare credentials are managed on the controller via `hotbed auth cf login` (OAuth2 Device Flow, auto-refreshing) or `hotbed auth cf set NAME --token-file - --account-id ID` (write-only API token), and listed with `hotbed auth cf ls`. When configured, every workspace VM automatically receives `CLOUDFLARE_API_BASE_URL=http://127.0.0.1:8981/client/v4`, `CLOUDFLARE_API_TOKEN=hotbed-proxied`, and `CLOUDFLARE_ACCOUNT_ID`: requests to `127.0.0.1:8981` stream over virtio-vsock through the worker to the controller's `/cf-api/` proxy (where the real token is injected, so no long-lived Cloudflare credential ever enters the VM), while `cf deploy` container image pushes upload layers directly from the VM to `registry.cloudflare.com` using short-lived registry credentials. Explicit `--env CLOUDFLARE_API_TOKEN=...` overrides bypass the proxy.
+
+## Reporting live progress (`HOTBED_PROGRESS_URL`)
+
+Every command running in Hotbed automatically receives `HOTBED_PROGRESS_URL` in its environment — a zero-credential local loopback HTTP endpoint (`127.0.0.1:8982` inside VMs, bridged over virtio-vsock to the host worker; ephemeral `127.0.0.1:<port>` on host/cladefs runtimes) uniquely scoped to that command so concurrent commands never collide.
+
+**Recommended for long-running commands** (builds, large test suites, data migrations, benchmarks, multi-step scripts): periodically post your current phase and completion percentage (`0`–`100`) so the user and monitoring agents can see live progress in the Cockpit UI (command page, active commands list, session view) as well as in `hotbed ps`, `hotbed session status`, and the `hotbed output` footer.
+
+```sh
+# JSON body (Content-Type header optional; best-effort so progress never fails a build)
+curl -fsS --max-time 2 "$HOTBED_PROGRESS_URL" \
+  -d '{"status":"Linking chrome","percent":92}' >/dev/null 2>&1 || true
+
+# Query or form params for shell loops (done/total automatically computes percent)
+curl -fsS --max-time 2 "$HOTBED_PROGRESS_URL" \
+  --data-urlencode "status=Running test shard $i/$total" \
+  -d "done=$i" -d "total=$total" >/dev/null 2>&1 || true
+
+# One-liner with query parameters
+curl -fsS --max-time 2 -X POST "$HOTBED_PROGRESS_URL?status=Warming+cache&percent=15" >/dev/null 2>&1 || true
+```
+
+- **Fields:** `status` (string, single-line, capped at 256 chars), `percent` (number `0`–`100`, clamped; optional when updating only `status`), `done` & `total` (optional counts; derives `percent` automatically when `percent` is omitted), and `eta_seconds` (optional integer seconds remaining).
+- **Partial updates:** omitting `status` or `percent` preserves the previously reported value; `DELETE "$HOTBED_PROGRESS_URL"` clears progress; `GET "$HOTBED_PROGRESS_URL"` returns the current progress JSON.
 
 ## poll
 

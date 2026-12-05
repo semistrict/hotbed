@@ -31,8 +31,9 @@ func main() {
 		stateDir    = flag.String("state-dir", "/run/hotbed-guestd", "runtime state directory for logs and sync bundles")
 		listenDir   = flag.String("listen-dir", "", "if set, listen on Unix sockets in this directory instead of AF_VSOCK (for tests)")
 		gitAuthSock = flag.String("git-auth-sock", "/run/hotbed/git-auth/git-cred.sock", "guest Unix socket path bridged to host git-auth over vsock (empty disables)")
-		reapiAddr   = flag.String("reapi-addr", "127.0.0.1:8980", "guest TCP address bridged to host REAPI v2 gRPC frontend over vsock (empty disables)")
-		cfAuthAddr  = flag.String("cf-auth-addr", "127.0.0.1:8981", "guest TCP address bridged to host Cloudflare v4 API proxy over vsock (empty disables)")
+		reapiAddr    = flag.String("reapi-addr", "127.0.0.1:8980", "guest TCP address bridged to host REAPI v2 gRPC frontend over vsock (empty disables)")
+		cfAuthAddr   = flag.String("cf-auth-addr", "127.0.0.1:8981", "guest TCP address bridged to host Cloudflare v4 API proxy over vsock (empty disables)")
+		progressAddr = flag.String("progress-addr", "127.0.0.1:8982", "guest TCP address bridged to host command progress HTTP server over vsock (empty disables)")
 		dockerSock  = flag.String("docker-sock", guestd.DefaultDockerSock, "guest Unix socket path for on-demand socket-activated dockerd (empty disables)")
 		nofileFlag  = flag.Uint64("nofile", 0, "RLIMIT_NOFILE soft and hard limit for guestd and spawned commands (0 = HOTBED_NOFILE or default 65536)")
 		pid1        = flag.Bool("pid1", false, "mount Linux API filesystems and supervise child when running as PID 1")
@@ -157,6 +158,13 @@ func main() {
 		g.Go(func() error {
 			return guestd.StartTCPBridge(gctx, *cfAuthAddr, func() (net.Conn, error) {
 				return guestd.DialVsock(guestd.HostCID, guestd.CloudflareAuthPort)
+			})
+		})
+	}
+	if *progressAddr != "" && *listenDir == "" {
+		g.Go(func() error {
+			return guestd.StartTCPBridge(gctx, *progressAddr, func() (net.Conn, error) {
+				return guestd.DialVsock(guestd.HostCID, guestd.ProgressPort)
 			})
 		})
 	}

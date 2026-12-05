@@ -1847,3 +1847,11 @@ func (b *VMBackend) SetCFAuthHostSock(sock string) {
 		b.mgr.SetCFAuthHostSock(sock)
 	}
 }
+
+// SetProgressHostSock wires the worker's live command progress HTTP Unix socket
+// into the VM manager for guest->host vsock port 5006 bridging.
+func (b *VMBackend) SetProgressHostSock(sock string) {
+	if b.mgr != nil {
+		b.mgr.SetProgressHostSock(sock)
+	}
+}

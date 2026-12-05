@@ -145,6 +145,9 @@ func (m *Manager) KillMigratedVM(ctx context.Context, id string) error {
 	if inst.cfAuth != nil {
 		_ = inst.cfAuth.Close()
 	}
+	if inst.progress != nil {
+		_ = inst.progress.Close()
+	}
 	stopCtx, cancel := context.WithTimeout(ctx, m.stopTimeout())
 	err := m.forceStopUnit(stopCtx, inst.UnitName)
 	cancel()
@@ -279,6 +282,22 @@ func (m *Manager) RestoreMigratedVM(ctx context.Context, spec RestoreSpec) (*Ins
 			return stopOnErr(fmt.Errorf("start cf-auth bridge: %w", err))
 		}
 	}
+	var progressBridge *gitAuthBridge
+	if cfg.ProgressHostSock != "" {
+		progressBridge, err = startProgressBridge(b.VsockUDS, cfg.ProgressHostSock, cfg.VMUser)
+		if err != nil {
+			if gaBridge != nil {
+				_ = gaBridge.Close()
+			}
+			if reapiBridge != nil {
+				_ = reapiBridge.Close()
+			}
+			if cfAuthBridge != nil {
+				_ = cfAuthBridge.Close()
+			}
+			return stopOnErr(fmt.Errorf("start progress bridge: %w", err))
+		}
+	}
 
 	client := guestd.NewClient(m.dialerFn(b.VsockUDS))
 	if _, err := m.waitHealthy(ctx, mach.Unit, mach.ConsoleLog, client); err != nil {
@@ -290,6 +309,9 @@ func (m *Manager) RestoreMigratedVM(ctx context.Context, spec RestoreSpec) (*Ins
 		}
 		if cfAuthBridge != nil {
 			_ = cfAuthBridge.Close()
+		}
+		if progressBridge != nil {
+			_ = progressBridge.Close()
 		}
 		return stopOnErr(fmt.Errorf("restored guestd health check: %w", err))
 	}
@@ -313,6 +335,7 @@ func (m *Manager) RestoreMigratedVM(ctx context.Context, spec RestoreSpec) (*Ins
 		gitAuth:           gaBridge,
 		reapi:             reapiBridge,
 		cfAuth:            cfAuthBridge,
+		progress:          progressBridge,
 	}
 	slog.Info("vm live-migrated and resumed", "vm", spec.ID, "vcpus", b.VCPUs, "mem_mib", b.MemMiB)
 	m.mu.Lock()

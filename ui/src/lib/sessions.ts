@@ -1,4 +1,4 @@
-import type { Command, CommandState, FinishedCommand, Session, Snapshot } from "../api";
+import type { Command, CommandProgress, CommandState, FinishedCommand, Session, Snapshot } from "../api";
 import { isLive } from "./live";
 
 /** A session nothing touches for this long is abandoned and ends (the controller's sessionIdle). */
@@ -37,6 +37,7 @@ export interface SessionCommand {
   coldSeconds: number | null;
   /** Why it waits or sleeps, while live. */
   reason: string;
+  progress?: CommandProgress;
   url: string;
   bench: boolean;
   live: boolean;
@@ -66,6 +67,7 @@ export function sessionCommands(s: Snapshot, sessionId: string): SessionCommand[
     failure: f.failure,
     coldSeconds: f.coldSeconds ?? null,
     reason: "",
+    progress: f.progress,
     url: "",
     bench: f.bench,
     live: false,
@@ -101,6 +103,7 @@ function fromCommand(c: Command, now: number): SessionCommand {
     failure: "",
     coldSeconds: c.coldSeconds ?? null,
     reason: c.reason,
+    progress: c.progress,
     url: c.url,
     bench: c.bench,
     live: isLive(c),

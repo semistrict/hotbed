@@ -64,9 +64,10 @@ type Instance struct {
 	// reconnected after a worker restart.
 	Boot BootTimes
 
-	gitAuth *gitAuthBridge
-	reapi   *gitAuthBridge
-	cfAuth  *gitAuthBridge
+	gitAuth  *gitAuthBridge
+	reapi    *gitAuthBridge
+	cfAuth   *gitAuthBridge
+	progress *gitAuthBridge
 }
 
 // BootTimes is how long each step of a VM's boot took, from Start's call to
@@ -423,6 +424,22 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 			return stopOnErr(fmt.Errorf("start cf-auth bridge: %w", err))
 		}
 	}
+	var progressBridge *gitAuthBridge
+	if cfg.ProgressHostSock != "" {
+		progressBridge, err = startProgressBridge(b.VsockUDS, cfg.ProgressHostSock, cfg.VMUser)
+		if err != nil {
+			if gaBridge != nil {
+				_ = gaBridge.Close()
+			}
+			if reapiBridge != nil {
+				_ = reapiBridge.Close()
+			}
+			if cfAuthBridge != nil {
+				_ = cfAuthBridge.Close()
+			}
+			return stopOnErr(fmt.Errorf("start progress bridge: %w", err))
+		}
+	}
 
 	client := guestd.NewClient(m.dialerFn(b.VsockUDS))
 	checks, err := m.waitHealthy(ctx, mach.Unit, mach.ConsoleLog, client)
@@ -437,6 +454,9 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 		if cfAuthBridge != nil {
 			_ = cfAuthBridge.Close()
 		}
+		if progressBridge != nil {
+			_ = progressBridge.Close()
+		}
 		return stopOnErr(err)
 	}
 	if pin != nil {
@@ -450,6 +470,9 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 			}
 			if cfAuthBridge != nil {
 				_ = cfAuthBridge.Close()
+			}
+			if progressBridge != nil {
+				_ = progressBridge.Close()
 			}
 			return stopOnErr(fmt.Errorf("pin its vCPUs to measurement CPUs %s: %w", spec.BenchCPUs, err))
 		}
@@ -476,6 +499,7 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 		gitAuth:           gaBridge,
 		reapi:             reapiBridge,
 		cfAuth:            cfAuthBridge,
+		progress:          progressBridge,
 	}
 	slog.Info("vm booted", "vm", spec.ID, "vcpus", b.VCPUs, "mem_mib", b.MemMiB, "total", boot.Total(),
 		"prepare", boot.Prepare, "launch", boot.Launch, "guest", boot.Guest, "health_checks", boot.HealthChecks)
@@ -711,6 +735,14 @@ func (m *Manager) Reconnect(ctx context.Context) (int, error) {
 				slog.Warn("vm reconnect: cf-auth bridge failed", "vm", meta.ID, "err", berr)
 			}
 		}
+		var progressBridge *gitAuthBridge
+		if m.cfg.ProgressHostSock != "" {
+			if b, berr := startProgressBridge(meta.VsockUDS, m.cfg.ProgressHostSock, m.cfg.VMUser); berr == nil {
+				progressBridge = b
+			} else {
+				slog.Warn("vm reconnect: progress bridge failed", "vm", meta.ID, "err", berr)
+			}
+		}
 
 		client := guestd.NewClient(m.dialerFn(meta.VsockUDS))
 		hctx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -740,6 +772,7 @@ func (m *Manager) Reconnect(ctx context.Context) (int, error) {
 			gitAuth:           gaBridge,
 			reapi:             reapiBridge,
 			cfAuth:            cfAuthBridge,
+			progress:          progressBridge,
 		}
 		m.mu.Lock()
 		m.instances[meta.ID] = inst
@@ -939,6 +972,9 @@ func (m *Manager) Stop(ctx context.Context, id string, syncFS bool) (retErr erro
 	}
 	if inst.cfAuth != nil {
 		_ = inst.cfAuth.Close()
+	}
+	if inst.progress != nil {
+		_ = inst.progress.Close()
 	}
 	m.vmm.Free(stopCtx, inst.machine(), inst.booted())
 	m.releaseCID(inst.ID, inst.GuestCID)
@@ -1192,6 +1228,39 @@ func (m *Manager) SetCFAuthHostSock(sock string) {
 		m.mu.Lock()
 		if cur := m.instances[inst.ID]; cur == inst && cur.cfAuth == nil {
 			cur.cfAuth = b
+		} else {
+			_ = b.Close()
+		}
+		m.mu.Unlock()
+	}
+}
+
+// SetProgressHostSock sets the host Unix socket path for command progress
+// vsock bridging (port 5006) for subsequently launched VMs, and attaches
+// bridges to any already-running VMs (such as VMs reconnected during a worker
+// upgrade before cmdprogress started).
+func (m *Manager) SetProgressHostSock(sock string) {
+	m.mu.Lock()
+	m.cfg.ProgressHostSock = sock
+	vmUser := m.cfg.VMUser
+	var attach []*Instance
+	if sock != "" {
+		for _, inst := range m.instances {
+			if inst != nil && inst.progress == nil && inst.VsockUDS != "" {
+				attach = append(attach, inst)
+			}
+		}
+	}
+	m.mu.Unlock()
+	for _, inst := range attach {
+		b, err := startProgressBridge(inst.VsockUDS, sock, vmUser)
+		if err != nil {
+			slog.Warn("vm attach progress bridge failed", "vm", inst.ID, "err", err)
+			continue
+		}
+		m.mu.Lock()
+		if cur := m.instances[inst.ID]; cur == inst && cur.progress == nil {
+			cur.progress = b
 		} else {
 			_ = b.Close()
 		}

@@ -220,6 +220,7 @@ func (e *Engine) FreezeWorkspaceMigration(ctx context.Context, req *pb.FreezeWor
 			WaitedAt:           c.rec.WaitedAt,
 			UncountedWaitMs:    c.rec.UncountedWaitMs,
 			UncountedWaitSince: c.rec.UncountedWaitSince,
+			ProgressToken:      c.rec.ProgressToken,
 		})
 	}
 	wsSnap := proto.Clone(w.ws()).(*pb.Workspace)
@@ -440,8 +441,12 @@ func (e *Engine) ImportWorkspaceMigration(ctx context.Context, req *pb.ImportWor
 				WaitedAt:           mc.GetWaitedAt(),
 				UncountedWaitMs:    mc.GetUncountedWaitMs(),
 				UncountedWaitSince: mc.GetUncountedWaitSince(),
+				ProgressToken:      mc.GetProgressToken(),
 			},
 			lastFollow: e.now(),
+		}
+		if e.progress != nil && c.rec.ProgressToken != "" {
+			e.progress.Register(c.rec.ProgressToken, cmd.Id)
 		}
 		e.commands[cmd.Id] = c
 		e.saveCommand(c, change{what: "migrated", detail: "adopted command from live migration"})

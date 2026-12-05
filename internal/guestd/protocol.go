@@ -30,6 +30,9 @@ const (
 	// CloudflareAuthPort is dialed by the guest back to the host worker's
 	// Cloudflare v4 API proxy (exposed in-guest on 127.0.0.1:8981 for cf/wrangler).
 	CloudflareAuthPort uint32 = 5005
+	// ProgressPort is dialed by the guest back to the host worker's command
+	// progress HTTP server (exposed in-guest on 127.0.0.1:8982 for HOTBED_PROGRESS_URL).
+	ProgressPort uint32 = 5006
 
 	// HostCID is the standard virtio-vsock context ID of the host.
 	HostCID uint32 = 2
@@ -40,7 +43,7 @@ const (
 // must include every port returned here in VsockListenPorts on both cold boot
 // and snapshot restore so no host bridge is silently dropped.
 func HostBridgePorts() []uint32 {
-	return []uint32{GitAuthPort, REAPIPort, CloudflareAuthPort}
+	return []uint32{GitAuthPort, REAPIPort, CloudflareAuthPort, ProgressPort}
 }
 
 // ShellOpenRequest is the initial JSON header sent on ShellPort.

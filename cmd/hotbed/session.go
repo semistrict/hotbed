@@ -229,21 +229,45 @@ type sessionWorkspaceStatus struct {
 	Throwaway  bool                `json:"throwaway,omitempty"`
 }
 
+type sessionCommandProgress struct {
+	Status     string   `json:"status,omitempty"`
+	Percent    *float64 `json:"percent,omitempty"`
+	Done       *int64   `json:"done,omitempty"`
+	Total      *int64   `json:"total,omitempty"`
+	ETASeconds *int64   `json:"etaSeconds,omitempty"`
+	UpdatedAt  int64    `json:"updatedAt,omitempty"`
+}
+
+func commandProgressStatus(p *pb.CommandProgress) *sessionCommandProgress {
+	if p == nil {
+		return nil
+	}
+	return &sessionCommandProgress{
+		Status:     p.Status,
+		Percent:    p.Percent,
+		Done:       p.Done,
+		Total:      p.Total,
+		ETASeconds: p.EtaSeconds,
+		UpdatedAt:  p.UpdatedAt,
+	}
+}
+
 type sessionCommandStatus struct {
-	ID          string `json:"id"`
-	WorkspaceID string `json:"workspaceId"`
-	Node        string `json:"node,omitempty"`
-	Description string `json:"description,omitempty"`
-	Argv        string `json:"argv"`
-	Kind        string `json:"kind,omitempty"`
-	State       string `json:"state"`
-	ExitCode    *int32 `json:"exitCode,omitempty"`
-	URL         string `json:"url,omitempty"`
-	Reason      string `json:"reason,omitempty"`
-	QueuedAt    int64  `json:"queuedAt,omitempty"`
-	StartedAt   *int64 `json:"startedAt,omitempty"`
-	EndedAt     *int64 `json:"endedAt,omitempty"`
-	CockpitURL  string `json:"cockpitUrl,omitempty"`
+	ID          string                  `json:"id"`
+	WorkspaceID string                  `json:"workspaceId"`
+	Node        string                  `json:"node,omitempty"`
+	Description string                  `json:"description,omitempty"`
+	Argv        string                  `json:"argv"`
+	Kind        string                  `json:"kind,omitempty"`
+	State       string                  `json:"state"`
+	ExitCode    *int32                  `json:"exitCode,omitempty"`
+	URL         string                  `json:"url,omitempty"`
+	Reason      string                  `json:"reason,omitempty"`
+	Progress    *sessionCommandProgress `json:"progress,omitempty"`
+	QueuedAt    int64                   `json:"queuedAt,omitempty"`
+	StartedAt   *int64                  `json:"startedAt,omitempty"`
+	EndedAt     *int64                  `json:"endedAt,omitempty"`
+	CockpitURL  string                  `json:"cockpitUrl,omitempty"`
 }
 
 func (c *sessionStatusCmd) Exec(ctx context.Context, d deps) (any, error) {
@@ -371,6 +395,7 @@ func (c *sessionStatusCmd) Exec(ctx context.Context, d deps) (any, error) {
 			ExitCode:    cmd.ExitCode,
 			URL:         cmd.Url,
 			Reason:      cmd.Reason,
+			Progress:    commandProgressStatus(cmd.Progress),
 			QueuedAt:    cmd.QueuedAt,
 			StartedAt:   cmd.StartedAt,
 			EndedAt:     cmd.EndedAt,

@@ -1,0 +1,121 @@
+package worker
+
+import (
+	"time"
+
+	"github.com/semistrict/hotbed/internal/api"
+	"github.com/semistrict/hotbed/internal/cmdprogress"
+	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
+)
+
+// progressSaveMinInterval bounds how frequently rapid progress updates for one
+// command commit to worker.db and push events to the controller. In-memory
+// Command.Progress updates immediately; bursts coalesce into a trailing flush.
+const progressSaveMinInterval = 500 * time.Millisecond
+
+type engineProgressHandler struct {
+	e *Engine
+}
+
+func (h engineProgressHandler) GetProgress(cmdID string) (*pb.CommandProgress, bool, error) {
+	return h.e.GetCommandProgress(cmdID)
+}
+
+func (h engineProgressHandler) UpdateProgress(cmdID string, upd cmdprogress.Update) (*pb.CommandProgress, error) {
+	return h.e.UpdateCommandProgress(cmdID, upd)
+}
+
+// GetCommandProgress returns the latest progress for cmdID.
+func (e *Engine) GetCommandProgress(cmdID string) (*pb.CommandProgress, bool, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	c, ok := e.commands[cmdID]
+	if !ok {
+		return nil, false, nil
+	}
+	return clone(c.cmd().Progress), true, nil
+}
+
+// UpdateCommandProgress merges upd into cmdID's live progress, updating memory
+// immediately and coalescing durable event pushes to the controller.
+func (e *Engine) UpdateCommandProgress(cmdID string, upd cmdprogress.Update) (*pb.CommandProgress, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closing {
+		return nil, cmdprogress.ErrNotLive
+	}
+	c, ok := e.commands[cmdID]
+	if !ok {
+		return nil, cmdprogress.ErrNotFound
+	}
+	cmd := c.cmd()
+	if !api.Live(cmd.State) {
+		return nil, cmdprogress.ErrNotLive
+	}
+	now := e.now()
+	next := cmdprogress.Apply(cmd.Progress, upd, now.UnixMilli())
+	cmd.Progress = next
+
+	if c.lastProgressSave.IsZero() || now.Sub(c.lastProgressSave) >= progressSaveMinInterval {
+		c.stopProgressTimerLocked()
+		c.progressDirty = false
+		c.lastProgressSave = now
+		e.saveCommand(c, change{what: "progress"})
+	} else {
+		c.progressDirty = true
+		if c.progressFlushTimer == nil {
+			delay := progressSaveMinInterval - now.Sub(c.lastProgressSave)
+			if delay <= 0 {
+				delay = time.Millisecond
+			}
+			c.progressFlushTimer = time.AfterFunc(delay, func() {
+				e.flushCommandProgress(cmdID)
+			})
+		}
+	}
+	return clone(next), nil
+}
+
+func (e *Engine) flushCommandProgress(cmdID string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closing {
+		return
+	}
+	c, ok := e.commands[cmdID]
+	if !ok {
+		return
+	}
+	c.progressFlushTimer = nil
+	if !c.progressDirty || !api.Live(c.cmd().State) {
+		c.progressDirty = false
+		return
+	}
+	c.progressDirty = false
+	c.lastProgressSave = e.now()
+	e.saveCommand(c, change{what: "progress"})
+}
+
+func (c *command) stopProgressTimerLocked() {
+	if c.progressFlushTimer != nil {
+		c.progressFlushTimer.Stop()
+		c.progressFlushTimer = nil
+	}
+}
+
+// progressURL returns the HOTBED_PROGRESS_URL value for c, or "" if unavailable.
+// Call with e.mu held.
+func (e *Engine) progressURL(c *command) string {
+	if e.progress == nil || c.rec.ProgressToken == "" {
+		return ""
+	}
+	if e.runsInGuest(c) {
+		return e.progress.GuestURL(c.rec.ProgressToken)
+	}
+	return e.progress.HostURL(c.rec.ProgressToken)
+}
+
+// ProgressServer returns the worker's command progress HTTP server (used by tests).
+func (e *Engine) ProgressServer() *cmdprogress.Server {
+	return e.progress
+}

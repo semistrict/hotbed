@@ -34,6 +34,10 @@ func startCFAuthBridge(vsockUDS, targetHostSock, vmUser string) (*gitAuthBridge,
 	return startHostVsockBridge(vsockUDS, guestd.CloudflareAuthPort, targetHostSock, vmUser)
 }
 
+func startProgressBridge(vsockUDS, targetHostSock, vmUser string) (*gitAuthBridge, error) {
+	return startHostVsockBridge(vsockUDS, guestd.ProgressPort, targetHostSock, vmUser)
+}
+
 func startHostVsockBridge(vsockUDS string, port uint32, targetHostSock, vmUser string) (*gitAuthBridge, error) {
 	sockPath := fmt.Sprintf("%s_%d", vsockUDS, port)
 	_ = os.Remove(sockPath)

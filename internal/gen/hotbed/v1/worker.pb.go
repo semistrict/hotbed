@@ -288,8 +288,11 @@ type CommandRecord struct {
 	// next measurement waits for it to end, so back-to-back measurements take
 	// turns with the work they hold back. Empty if it waited out none.
 	WaitedOutMeasurement string `protobuf:"bytes,24,opt,name=waited_out_measurement,json=waitedOutMeasurement,proto3" json:"waited_out_measurement,omitempty"`
-	unknownFields        protoimpl.UnknownFields
-	sizeCache            protoimpl.SizeCache
+	// Per-command random URL token scoping HOTBED_PROGRESS_URL updates to this
+	// command across worker restarts and live migrations.
+	ProgressToken string `protobuf:"bytes,25,opt,name=progress_token,json=progressToken,proto3" json:"progress_token,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *CommandRecord) Reset() {
@@ -479,6 +482,13 @@ func (x *CommandRecord) GetUncountedWaitSince() int64 {
 func (x *CommandRecord) GetWaitedOutMeasurement() string {
 	if x != nil {
 		return x.WaitedOutMeasurement
+	}
+	return ""
+}
+
+func (x *CommandRecord) GetProgressToken() string {
+	if x != nil {
+		return x.ProgressToken
 	}
 	return ""
 }
@@ -683,7 +693,7 @@ const file_hotbed_v1_worker_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a?\n" +
 	"\x11PrepareHeadsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x8e\a\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xb5\a\n" +
 	"\rCommandRecord\x12,\n" +
 	"\acommand\x18\x01 \x01(\v2\x12.hotbed.v1.CommandR\acommand\x12\x17\n" +
 	"\arepo_id\x18\x02 \x01(\tR\x06repoId\x12\x18\n" +
@@ -709,7 +719,8 @@ const file_hotbed_v1_worker_proto_rawDesc = "" +
 	"\x11setup_step_hashes\x18\x14 \x03(\v2-.hotbed.v1.CommandRecord.SetupStepHashesEntryR\x0fsetupStepHashes\x12*\n" +
 	"\x11uncounted_wait_ms\x18\x16 \x01(\x03R\x0funcountedWaitMs\x120\n" +
 	"\x14uncounted_wait_since\x18\x17 \x01(\x03R\x12uncountedWaitSince\x124\n" +
-	"\x16waited_out_measurement\x18\x18 \x01(\tR\x14waitedOutMeasurement\x1aB\n" +
+	"\x16waited_out_measurement\x18\x18 \x01(\tR\x14waitedOutMeasurement\x12%\n" +
+	"\x0eprogress_token\x18\x19 \x01(\tR\rprogressToken\x1aB\n" +
 	"\x14SetupStepHashesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01J\x04\b\x15\x10\x16R\n" +

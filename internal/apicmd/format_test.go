@@ -1,6 +1,10 @@
 package apicmd
 
-import "testing"
+import (
+	"testing"
+
+	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
+)
 
 // signal reads each unit an admission signal has as a person reads it.
 func TestSignalFormat(t *testing.T) {
@@ -35,5 +39,31 @@ func TestBytesFormat(t *testing.T) {
 		if got := f(tc.v); got != tc.want {
 			t.Errorf("bytes(%v) = %q, want %q", tc.v, got, tc.want)
 		}
+	}
+}
+
+func TestProgressFormat(t *testing.T) {
+	f := formatFuncs["progress"].(func(any) string)
+	for _, tc := range []struct {
+		v    any
+		want string
+	}{
+		{map[string]any{"status": "Linking chrome", "percent": 92.0}, "92% · Linking chrome"},
+		{map[string]any{"status": "Running shard", "percent": 37.5, "done": "3", "total": "8"}, "37.5% (3/8) · Running shard"},
+		{map[string]any{"status": "Uploading", "percent": 50.0, "etaSeconds": "90"}, "50% · Uploading · ETA 1m30s"},
+		{map[string]any{"status": "Warming cache"}, "Warming cache"},
+		{map[string]any{"percent": 0.0}, "0%"},
+		{nil, ""},
+	} {
+		if got := f(tc.v); got != tc.want {
+			t.Errorf("progress(%v) = %q, want %q", tc.v, got, tc.want)
+		}
+	}
+	pct := 92.0
+	if got := FormatCommandProgress(&pb.CommandProgress{Status: "Linking chrome", Percent: &pct}); got != "92% · Linking chrome" {
+		t.Errorf("FormatCommandProgress = %q, want %q", got, "92% · Linking chrome")
+	}
+	if got := FormatCommandProgress(nil); got != "" {
+		t.Errorf("FormatCommandProgress(nil) = %q, want empty", got)
 	}
 }

@@ -4,6 +4,7 @@ import type { ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import {
+  CommandProgressSchema,
   CommandSchema,
   CommandState,
   FinishedCommandSchema,
@@ -338,5 +339,31 @@ describe("CommandTable runtime column", () => {
     expect(startsIn(row("c-bench", { bench: true }))).toBe(0);
     expect(startsIn(row("c-started", { interventions: [{ seq: 1, kind: InterventionKind.START }] }))).toBe(0);
     expect(startsIn(row("c-run", { state: CommandState.RUNNING, startedAt: 95_000n }))).toBe(0);
+  });
+
+  it("renders and filters live command progress in LiveCommandTable", () => {
+    const s = create(SnapshotSchema, {
+      now: 100_000n,
+      nodes: [create(NodeSchema, { id: "n1", hostname: "ubu1", online: true })],
+    });
+    const cmd = create(CommandSchema, {
+      id: "c-prog",
+      nodeId: "n1",
+      argv: "ninja chrome",
+      state: CommandState.RUNNING,
+      queuedAt: 80_000n,
+      startedAt: 81_000n,
+      progress: create(CommandProgressSchema, {
+        status: "Linking chrome",
+        percent: 92,
+        updatedAt: 99_000n,
+      }),
+    });
+    const html = renderLive(<LiveCommandTable s={s} commands={[cmd]} />);
+    expect(html).toContain("Linking chrome");
+    expect(html).toContain("92%");
+    expect(html).toContain('role="progressbar"');
+    const matched = filterTableRows([cmd], "Linking chrome", (c) => liveCommandSearchValues(s, c));
+    expect(matched.map((c) => c.id)).toEqual(["c-prog"]);
   });
 });

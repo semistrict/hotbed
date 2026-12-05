@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -14,6 +15,8 @@ import (
 	"github.com/itchyny/gojq"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
+
+	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 )
 
 // formatFuncs are the helper functions available in plain-text output templates.
@@ -139,6 +142,8 @@ var formatFuncs = template.FuncMap{
 	},
 	// short is v as one line of at most n runes (Short).
 	"short": func(n int, v any) string { return Short(n, fmt.Sprint(v)) },
+	// progress renders a CommandProgress JSON object concisely, e.g. "92% · Linking chrome".
+	"progress": func(v any) string { return formatProgressValue(v) },
 	// ts formats a unix-millisecond timestamp (number or protojson string) as UTC RFC3339.
 	"ts": func(v any) string {
 		var ms int64
@@ -245,6 +250,97 @@ func Short(n int, s string) string {
 		return s
 	}
 	return string(r[:n-3]) + "..."
+}
+
+// FormatCommandProgress formats a CommandProgress proto concisely for CLI
+// tables and footers (e.g. "92% · Linking chrome" or "37.5% (3/8) · Testing").
+func FormatCommandProgress(p *pb.CommandProgress) string {
+	if p == nil {
+		return ""
+	}
+	return formatProgressParts(p.Status, p.Percent, p.Done, p.Total, p.EtaSeconds)
+}
+
+func formatProgressValue(v any) string {
+	m, ok := v.(map[string]any)
+	if !ok || len(m) == 0 {
+		return ""
+	}
+	status, _ := m["status"].(string)
+	var pct *float64
+	if raw, ok := m["percent"]; ok && raw != nil {
+		if f, err := toFloat64(raw); err == nil {
+			pct = &f
+		}
+	}
+	var done, total, eta *int64
+	if raw, ok := m["done"]; ok && raw != nil {
+		if n, err := toInt64(raw); err == nil {
+			done = &n
+		}
+	}
+	if raw, ok := m["total"]; ok && raw != nil {
+		if n, err := toInt64(raw); err == nil {
+			total = &n
+		}
+	}
+	if raw, ok := m["etaSeconds"]; ok && raw != nil {
+		if n, err := toInt64(raw); err == nil {
+			eta = &n
+		}
+	}
+	return formatProgressParts(status, pct, done, total, eta)
+}
+
+func formatProgressParts(status string, pct *float64, done, total, eta *int64) string {
+	var head string
+	if pct != nil {
+		r := math.Round(*pct*10) / 10
+		if math.Trunc(r) == r {
+			head = fmt.Sprintf("%.0f%%", r)
+		} else {
+			head = fmt.Sprintf("%.1f%%", r)
+		}
+	}
+	if total != nil && *total > 0 {
+		var d int64
+		if done != nil {
+			d = *done
+		}
+		if head != "" {
+			head = fmt.Sprintf("%s (%d/%d)", head, d, *total)
+		} else {
+			head = fmt.Sprintf("%d/%d", d, *total)
+		}
+	}
+	var parts []string
+	if head != "" {
+		parts = append(parts, head)
+	}
+	if s := Short(60, status); s != "" {
+		parts = append(parts, s)
+	}
+	if eta != nil && *eta > 0 {
+		parts = append(parts, "ETA "+(time.Duration(*eta)*time.Second).String())
+	}
+	return strings.Join(parts, " · ")
+}
+
+func toFloat64(v any) (float64, error) {
+	switch x := v.(type) {
+	case float64:
+		return x, nil
+	case int64:
+		return float64(x), nil
+	case int:
+		return float64(x), nil
+	case string:
+		return strconv.ParseFloat(strings.TrimSpace(x), 64)
+	case json.Number:
+		return x.Float64()
+	default:
+		return 0, fmt.Errorf("not a number: %T", v)
+	}
 }
 
 func formatBytesShort(b int64) string {

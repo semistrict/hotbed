@@ -970,6 +970,9 @@ function overlayHeartbeat(
 			c.swapBytes = u.swapBytes;
 			c.droppedOutputBytes = u.droppedOutputBytes;
 			if (c.state === CommandState.QUEUED && u.reason) c.reason = u.reason;
+			if (u.progress && (!c.progress || u.progress.updatedAt >= c.progress.updatedAt)) {
+				c.progress = u.progress;
+			}
 		}
 	}
 	const bases = new Map(h.bases.map((u) => [u.id, u]));

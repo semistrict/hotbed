@@ -4,6 +4,7 @@ import { useState, type ReactNode } from "react";
 import { filterTableRows, Table, TableBody, TableCell, TableFilterBar, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { clients, CommandState, commandStateLabel, workspaceStateLabel, type Session, type Snapshot } from "../api";
 import { CommandInline } from "../components/CommandBlock";
+import { CommandProgressInline, hasCommandProgress, progressSearchText } from "../components/CommandProgress";
 import { FAILURE } from "../components/CommandTable";
 import { Crumbs } from "../components/Crumbs";
 import { Card, Empty, StatTile } from "../components/Panel";
@@ -96,6 +97,7 @@ function SessionView({ s, session, rows, commands }: { s: Snapshot; session: Ses
       nodeName(s, r.nodeId),
       r.nodeId,
       why,
+      progressSearchText(r.progress),
       r.reason,
       r.failure,
     ];
@@ -295,6 +297,9 @@ function SessionView({ s, session, rows, commands }: { s: Snapshot; session: Ses
                             </a>
                           )}
                         </div>
+                        {hasCommandProgress(r.progress) && (
+                          <CommandProgressInline progress={r.progress} now={now} className="mt-1.5" />
+                        )}
                         {why && <p className="mt-1 font-sans text-[11px] text-muted-foreground">{why}</p>}
                       </div>
                     );
@@ -346,6 +351,9 @@ function SessionView({ s, session, rows, commands }: { s: Snapshot; session: Ses
                           <TableCell className="px-2 py-2">{duration(r.seconds)}{r.live && <span className="text-faint"> so far</span>}</TableCell>
                           <TableCell className="px-2 py-2 text-primary">{!r.live && r.coldSeconds !== null ? speedup(r.coldSeconds, r.seconds) : "—"}</TableCell>
                           <TableCell className="max-w-[260px] px-2 py-2 font-sans whitespace-normal text-muted-foreground">
+                            {hasCommandProgress(r.progress) && (
+                              <CommandProgressInline progress={r.progress} now={now} className="mb-1" />
+                            )}
                             {r.live
                               ? r.reason
                               : r.failure

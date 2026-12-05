@@ -22,6 +22,7 @@ import (
 	"github.com/semistrict/hotbed/internal/cfauth"
 	"github.com/semistrict/hotbed/internal/cladefsconf"
 	"github.com/semistrict/hotbed/internal/cmdlog"
+	"github.com/semistrict/hotbed/internal/cmdprogress"
 	"github.com/semistrict/hotbed/internal/daemonlog"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/gen/hotbed/v1/hotbedv1connect"
@@ -259,6 +260,7 @@ type Engine struct {
 	gitAuth        gitAuthHelpers
 	cfAuth         *cfauth.Server
 	reapi          *workerREAPI
+	progress       *cmdprogress.Server
 	containersConf string
 	// repoSteps is the steps each repo carries, by commit, and what this
 	// node last read of each project's setup (repo_steps.go).
@@ -583,7 +585,10 @@ type command struct {
 	// pendingThaw holds a thaw transition while Units.Thaw is in flight so
 	// "resumed"/"thawed" is published only after Units.Thaw succeeds (or if
 	// observe sees the unit exit immediately after thawing).
-	pendingThaw *pendingThaw
+	pendingThaw        *pendingThaw
+	lastProgressSave   time.Time
+	progressDirty      bool
+	progressFlushTimer *time.Timer
 	// admitting is set while admit() is creating tmpDir and starting the unit
 	// outside e.mu; admitDone closes once admit finishes (including cleanup if
 	// Stop cancelled it mid-admit). admitStopErr records a Units.Stop failure
@@ -844,6 +849,34 @@ func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 			e.cfg.VM.SetREAPIHostSock(reapiSvc.sockPath)
 		}
 	}
+	ps, err := cmdprogress.Start(cmdprogress.Config{
+		StateDir: cfg.Dir,
+		Cred:     cred,
+		Handler:  engineProgressHandler{e: e},
+	})
+	if err != nil {
+		if e.reapi != nil {
+			_ = e.reapi.Close()
+		}
+		if e.cfAuth != nil {
+			_ = e.cfAuth.Close()
+		}
+		if e.gitAuth != nil {
+			_ = e.gitAuth.Close()
+		}
+		bgCancel(nil)
+		d.close()
+		return nil, fmt.Errorf("start command progress server: %w", err)
+	}
+	e.progress = ps
+	for _, c := range e.commands {
+		if tok := c.rec.GetProgressToken(); tok != "" {
+			e.progress.Register(tok, c.cmd().Id)
+		}
+	}
+	if e.cfg.VM != nil {
+		e.cfg.VM.SetProgressHostSock(ps.SockPath())
+	}
 	e.sweepOrphans(ctx)
 	e.startResumedBaseBuilds()
 	e.startResumedPrepares(ctx)
@@ -972,11 +1005,16 @@ func (e *Engine) Close() error {
 	}
 	var outs []*output
 	for _, c := range e.commands {
+		c.stopProgressTimerLocked()
+		c.progressDirty = false
 		if c.out != nil {
 			outs = append(outs, c.out)
 		}
 	}
 	e.mu.Unlock()
+	if e.progress != nil {
+		_ = e.progress.Close()
+	}
 	for _, o := range outs {
 		o.stopTimestampWatch()
 	}
