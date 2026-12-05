@@ -117,10 +117,10 @@ fi
 # 2. Pick a strictly monotonic build number above live controller, R2 builds/, and local build-* tags.
 MAX_BUILD="$LIVE_BUILD"
 
-# Check existing R2 builds/<N>/ prefixes (best-effort; empty bucket returns []).
+# Check existing R2 builds/<N>/ prefixes (best-effort; cf r2 objects list returns an array or object).
 R2_MAX="$(
   cf r2 objects list --bucket-name "$BUCKET" --prefix "builds/" 2>/dev/null \
-    | jq -r '(.objects // .result // [])[]? | .key // empty' \
+    | jq -r '(if type == "array" then . else (.objects // .result // []) end)[]? | .key // empty' \
     | sed -n 's|^builds/\([0-9][0-9]*\)/.*|\1|p' \
     | sort -n | tail -n 1 || true
 )"
@@ -250,11 +250,19 @@ cf workers deployments create \
   --durable-objects-code-update-mode deferred \
   --durable-objects-code-update-max-delay 30 >/dev/null
 
-# 7. Verify live /healthz and upgrade local CLI.
-echo "==> Verifying live controller..."
-NEW_HEALTH="$(curl -fsS -m 15 "${CONTROLLER_URL%/}/healthz")"
-NEW_BUILD="$(printf '%s' "$NEW_HEALTH" | jq -r '.build // 0')"
-NEW_VER="$(printf '%s' "$NEW_HEALTH" | jq -r '.version // ""')"
+# 7. Wait for deferred DO rollout (max-delay 30s) to report build-${BUILD_NUM}, then upgrade local CLI.
+echo "==> Waiting for live controller DO to roll over to build ${BUILD_NUM}..."
+NEW_BUILD=""
+NEW_VER=""
+for _ in $(seq 1 30); do
+  NEW_HEALTH="$(curl -fsS -m 15 "${CONTROLLER_URL%/}/healthz" 2>/dev/null || true)"
+  NEW_BUILD="$(printf '%s' "$NEW_HEALTH" | jq -r '.build // 0' 2>/dev/null || echo 0)"
+  NEW_VER="$(printf '%s' "$NEW_HEALTH" | jq -r '.version // ""' 2>/dev/null || true)"
+  if [[ "$NEW_BUILD" == "$BUILD_NUM" ]]; then
+    break
+  fi
+  sleep 2
+done
 echo "    Live controller: ${NEW_VER}"
 if [[ "$NEW_BUILD" != "$BUILD_NUM" ]]; then
   echo "release-local.sh: warning: /healthz reported build ${NEW_BUILD}, expected ${BUILD_NUM}" >&2

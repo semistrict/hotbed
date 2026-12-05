@@ -83,6 +83,9 @@ reuse_asset() {
   if [[ -z "$tok" && -f "${HOME}/.hotbed/auth.json" ]]; then
     tok="$(jq -r --arg c "$ctrl" '.controllers[$c].accessToken // empty' "${HOME}/.hotbed/auth.json")"
   fi
+  if [[ -z "$tok" && -f "${HOME}/.hotbed/token" ]]; then
+    tok="$(tr -d '[:space:]' < "${HOME}/.hotbed/token")"
+  fi
   if [[ -n "$tok" ]] && curl -fsSL -H "Authorization: Bearer ${tok}" "${ctrl}/artifacts/cladefs/${REUSE_FROM}/${name}" -o "$dst" 2>/dev/null; then
     echo "    reused ${name} from R2 (${REUSE_FROM})"
     return 0

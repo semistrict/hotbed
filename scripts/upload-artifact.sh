@@ -45,6 +45,9 @@ if [[ -z "$TOKEN" || -z "$CTRL" ]]; then
       TOKEN="$(jq -r --arg c "$CTRL" '.controllers[$c].accessToken // empty' "$AUTH_FILE")"
     fi
   fi
+  if [[ -z "$TOKEN" && -f "${HOME}/.hotbed/token" ]]; then
+    TOKEN="$(tr -d '[:space:]' < "${HOME}/.hotbed/token")"
+  fi
 fi
 
 CTRL="${CTRL:-https://hotbed.semistrict.com}"
