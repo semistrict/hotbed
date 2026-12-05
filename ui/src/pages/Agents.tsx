@@ -13,10 +13,13 @@ import { Textarea } from "@/components/ui/textarea";
 import {
   AGENT_ORDER_FROM_SLUG,
   clients,
+  MemoryState,
   PersistentAgentState,
   placeBefore,
   type AgentOrderSlug,
   type ListAgentsResponse,
+  type Memory,
+  type MemoryBudget,
   type PersistentAgent,
   type Snapshot,
 } from "../api";
@@ -29,7 +32,7 @@ import { SortableList } from "../components/SortableList";
 import { StampLine } from "../components/StampLine";
 import { T3ThreadTag } from "../components/T3ThreadTag";
 import { AGENT_TAB_STATES, type AgentTab } from "../lib/agents";
-import { ago } from "../lib/format";
+import { ago, kib } from "../lib/format";
 import { resolvePersistentAgentAvatarSeed } from "../lib/persistentAgentAvatar";
 import { useScopedSnapshot } from "../lib/project";
 import { mergeLatestByRevision, useOptimisticReorder } from "../lib/rankedList";
@@ -103,12 +106,17 @@ export function AgentDetailPage() {
     queryFn: () => clients.agents.listAgentMessages({ ref: id, limit: 50 }),
     refetchInterval: 4000,
   });
+  const agentMemories = useQuery({
+    queryKey: ["agent-memories", id],
+    queryFn: () => clients.memories.listMemories({ agent: id, states: [MemoryState.APPROVED] }),
+    refetchInterval: 4000,
+  });
   if (!s) return null;
   return (
     <div className="space-y-6">
       <PageTitle
         title={detail.data ? detail.data.name : `Agent #${id}`}
-        sub="Persistent agent identity, direct messaging, and revision history."
+        sub="Persistent agent identity, private memories, direct messaging, and revision history."
         right={
           <Link
             to="/agents"
@@ -127,6 +135,8 @@ export function AgentDetailPage() {
         <AgentDetailCard
           agent={detail.data}
           messages={messages.data?.messages ?? []}
+          memories={agentMemories.data?.memories ?? []}
+          memoryBudget={agentMemories.data?.budget}
           s={s}
           onDeleted={() => navigate({ to: "/agents" })}
         />
@@ -371,6 +381,8 @@ function AgentRow({
 function AgentDetailCard({
   agent,
   messages,
+  memories,
+  memoryBudget,
   s,
   onDeleted,
 }: {
@@ -384,6 +396,8 @@ function AgentDetailCard({
     body: string;
     createdAt: bigint;
   }[];
+  memories: Memory[];
+  memoryBudget?: MemoryBudget;
   s: Snapshot;
   onDeleted: () => void;
 }) {
@@ -670,6 +684,41 @@ function AgentDetailCard({
           </div>
         </Card>
       )}
+
+      <Card
+        title="Agent-scoped memories"
+        sub={
+          memoryBudget
+            ? `Private working memories for ${agent.name} (${memoryBudget.count}/${memoryBudget.maxCount} · ${kib(memoryBudget.bytes)}/${kib(memoryBudget.maxBytes)}${memoryBudget.omitted > 0 ? ` · ${memoryBudget.omitted} omitted` : ""})`
+            : `Private working memories scoped to ${agent.name} (survive compaction and takeover).`
+        }
+      >
+        {memories.length === 0 ? (
+          <Empty>
+            No agent-scoped memories yet. This agent can save them with{" "}
+            <code className="font-mono text-foreground">hotbed memory add --agent self --slug …</code>.
+          </Empty>
+        ) : (
+          <div className="space-y-2">
+            {memories.map((m) => (
+              <div key={m.id} className="rounded-lg border border-border/70 bg-background/40 px-3 py-2">
+                <div className="flex flex-wrap items-center gap-2 font-mono text-[11.5px]">
+                  <Link
+                    to="/memories/$id"
+                    params={{ id: String(m.id) }}
+                    className="font-semibold text-foreground hover:text-primary hover:underline"
+                  >
+                    {m.content?.slug ?? `#${m.id}`}
+                  </Link>
+                  <span className="text-[10.5px] text-faint">#{m.id}</span>
+                  <span className="text-[10.5px] text-muted-foreground sm:ml-auto">updated {ago(m.updatedAt, now)}</span>
+                </div>
+                {m.content?.summary && <p className="mt-1 text-[12.5px] leading-snug text-foreground/85">{m.content.summary}</p>}
+              </div>
+            ))}
+          </div>
+        )}
+      </Card>
 
       <Card title="Recent messages" sub="Messages routed to this persistent agent through Hotbed (`hotbed agent send` or Cockpit)">
         {messages.length === 0 ? (

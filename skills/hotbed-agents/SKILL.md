@@ -40,6 +40,16 @@ hotbed agent restore REF
 hotbed agent rm REF
 ```
 
-- **Taking over an existing role:** Running `hotbed agent takeover REF` from a new T3 Code session rebinds the persistent agent's T3 thread and Hotbed session to this session while preserving its slug, name, description, procedural avatar, and message history (and reactivating it if archived). The previous thread (if still running) is notified that its identity was handed off, and `previous_t3code_thread_id` is recorded so the new session can inspect prior context via `t3_thread_read` and `hotbed agent messages`.
+- **Taking over an existing role:** Running `hotbed agent takeover REF` from a new T3 Code session rebinds the persistent agent's T3 thread and Hotbed session to this session while preserving its slug, name, description, procedural avatar, **agent-scoped memories**, and message history (and reactivating it if archived). The previous thread (if still running) is notified that its identity was handed off, and `previous_t3code_thread_id` is recorded so the new session can inspect prior context via `t3_thread_read`, `hotbed memory ls --agent self`, and `hotbed agent messages`.
+- **Agent-scoped memory (USE AGGRESSIVELY):** Every persistent agent has its own private memory scope (`--agent self`, or `--agent SLUG` / `#ID`). Unlike global/project memories (which are a last resort because every session pays for them), agent-scoped memories are loaded **only** for that persistent agent (up to 80 summaries / 16 KiB in its own `<your_persistent_memories>` startup section), cost other sessions nothing, and survive context compaction, restarts, and `hotbed agent takeover`. Persistent agents should use `--agent self` **aggressively** to persist architecture maps, file/symbol pointers, debugging findings, ongoing investigations, decisions, domain-specific user preferences, runbooks, and open threads:
+  ```sh
+  hotbed memory add --agent self --slug cladefs-gc-map \
+    --summary "CladeFS snapshot GC invariants and key files: read before debugging GC leaks." \
+    --body "..."
+  hotbed memory ls --agent self
+  hotbed memory get cladefs-gc-map          # or agent/cladefs-gc-map, agent:storage-expert/cladefs-gc-map
+  hotbed memory edit ID --body "..."        # update in place, or --supersede ID
+  hotbed memory archive ID                  # prune stale notes (--reason optional for agent scope)
+  ```
 - **Contacting a persistent agent:** If you are in T3 Code and the agent lists a `threadId`, you can message it directly with `t3_thread_send` (or inspect it with `t3_thread_read`). From any machine, CLI, MCP client, or the Cockpit (`/agents`), `hotbed agent send REF "message"` (MCP: `agent_send`) persists the message, wakes/queues the agent's T3 Code thread via `hotbed daemon`, and emits an `agent_message` event to its live Hotbed session (`hotbed poll`).
 - **Cross-project by default:** Active persistent agents are visible in every project's session briefing (capped at 40 agents / 12 KiB in startup order; `hotbed agent ls` shows all). Each active agent has a unique `slug` (auto-derived from `--name` if omitted) and unique `t3code_thread_id`.

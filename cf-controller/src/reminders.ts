@@ -27,6 +27,16 @@ export const MEMORY_FIX_REMINDER = `Reminder: if this defect exposed a reusable 
 
 export const MEMORY_SESSION_END_REMINDER = `Before wrapping up: if this session taught something reusable, ${LESSON_HOMES} Archive memories it made obsolete with \`hotbed memory archive ID --reason "..."\`.`;
 
+export function persistentAgentMemoryReminder(agentSlug?: string): string {
+	const who = agentSlug ? ` (\`${agentSlug}\`)` : "";
+	return `Persistent agent memory${who} — USE AGGRESSIVELY: unlike shared global/project memories, your private agent-scoped memories (\`--agent self\`) cost other sessions nothing and survive context compaction, restarts, and \`hotbed agent takeover\`. Aggressively record domain knowledge, architecture maps, file/symbol pointers, debugging findings, ongoing investigations, decisions, user preferences for your domain, and open threads: \`hotbed memory add --agent self --slug SLUG --summary "when to read" --body "..."\` (MCP: \`memory_add\` with \`agent: "self"\`), update with \`hotbed memory edit ID\` / \`--supersede ID\`, and prune stale notes with \`hotbed memory archive ID\`.`;
+}
+
+export function persistentAgentSessionEndReminder(agentSlug?: string): string {
+	const who = agentSlug ? ` (\`${agentSlug}\`)` : "";
+	return `Before wrapping up as persistent agent${who}: AGGRESSIVELY save any new domain knowledge, architecture notes, debugging findings, decisions, or ongoing state to your private agent memory (\`hotbed memory add --agent self --slug SLUG --summary "when to read" --body "..."\` or \`hotbed memory edit ID\`) and archive stale ones (\`hotbed memory archive ID\`) so nothing is lost across compaction or takeover. For lessons shared across all sessions: ${LESSON_HOMES}`;
+}
+
 export function memorySavingReminder(): string {
 	return `Lessons: ${LESSON_HOMES} Archive obsolete memories with \`hotbed memory archive ID --reason "..."\`.`;
 }
@@ -52,8 +62,18 @@ export function commandProgressReminder(): string {
 	return 'Live progress: for long-running commands (builds, large test suites, migrations, benchmarks), report live status and percent complete via `curl -fsS --max-time 2 "$HOTBED_PROGRESS_URL" -d \'{"status":"...","percent":50}\' >/dev/null 2>&1 || true` (or `?status=...&percent=50`, zero credentials, auto-scoped per command; displayed in the Cockpit UI, `hotbed ps`, `hotbed session status`, and `hotbed output`).';
 }
 
-export function sessionStartReminder(p?: Project | null): string {
-	return `${setupStepsReminder(p)}\n${compilerCacheReminder()}\n${distributedBuildsReminder()}\n${commandProgressReminder()}\n${memorySavingReminder()}\n${issueReminder()}`;
+export function sessionStartReminder(p?: Project | null, persistentAgentSlug?: string): string {
+	const parts = [
+		setupStepsReminder(p),
+		compilerCacheReminder(),
+		distributedBuildsReminder(),
+		commandProgressReminder(),
+	];
+	if (persistentAgentSlug) {
+		parts.push(persistentAgentMemoryReminder(persistentAgentSlug));
+	}
+	parts.push(memorySavingReminder(), issueReminder());
+	return parts.join("\n");
 }
 
 function reviewVersionCmd(r: Review): string {

@@ -32,6 +32,7 @@ import {
 	MEMORY_FAILURE_REMINDER,
 	MEMORY_FEEDBACK_REMINDER,
 	MEMORY_SESSION_END_REMINDER,
+	persistentAgentSessionEndReminder,
 	sessionStartReminder,
 } from "../reminders.ts";
 import { ErrorCode, codeOf, hotbedError } from "../errors.ts";
@@ -151,9 +152,12 @@ export function createSessionService(ctrl: ControllerContext): ServiceImpl<typeo
 				}
 				const resumed = await resumeSession(req.id, req.project, t3codeThread, model);
 				const proj = ctrl.store.projects.get(resumed.project);
-				resumed.reminder = sessionStartReminder(proj);
+				const selfAgent = resumed.t3codeThreadId
+					? ctrl.store.agents.findActiveByT3CodeThread(resumed.t3codeThreadId)
+					: null;
+				resumed.reminder = sessionStartReminder(proj, selfAgent?.slug);
 				if (!req.omitMemories) {
-					resumed.memories = ctrl.store.memories.briefing(resumed.project);
+					resumed.memories = ctrl.store.memories.briefing(resumed.project, selfAgent?.id ?? 0);
 				}
 				if (!req.omitSkills) {
 					resumed.skills = ctrl.store.skills.briefing(resumed.project);
@@ -195,9 +199,12 @@ export function createSessionService(ctrl: ControllerContext): ServiceImpl<typeo
 					throw hotbedError(ErrorCode.Conflict, "could not find a free session name");
 				}
 			}
-			sess.reminder = sessionStartReminder(project);
+			const selfAgent = sess.t3codeThreadId
+				? ctrl.store.agents.findActiveByT3CodeThread(sess.t3codeThreadId)
+				: null;
+			sess.reminder = sessionStartReminder(project, selfAgent?.slug);
 			if (!req.omitMemories) {
-				sess.memories = ctrl.store.memories.briefing(project.name);
+				sess.memories = ctrl.store.memories.briefing(project.name, selfAgent?.id ?? 0);
 			}
 			if (!req.omitSkills) {
 				sess.skills = ctrl.store.skills.briefing(project.name);
@@ -360,7 +367,12 @@ export function createSessionService(ctrl: ControllerContext): ServiceImpl<typeo
 
 		async endSession(req) {
 			const sess = await ctrl.endSession(req.id, "ended by its agent", true);
-			sess.reminder = MEMORY_SESSION_END_REMINDER;
+			const selfAgent = sess.t3codeThreadId
+				? ctrl.store.agents.findActiveByT3CodeThread(sess.t3codeThreadId)
+				: null;
+			sess.reminder = selfAgent
+				? persistentAgentSessionEndReminder(selfAgent.slug)
+				: MEMORY_SESSION_END_REMINDER;
 			return sess;
 		},
 

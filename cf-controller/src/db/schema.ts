@@ -597,6 +597,7 @@ export const memories = sqliteTable(
 	{
 		id: integer("id").primaryKey({ autoIncrement: true }),
 		projectId: integer("project_id").references(() => projects.id),
+		agentId: integer("agent_id").references(() => persistentAgents.id),
 		scopeKey: text("scope_key").notNull().default(""),
 		repo: text("repo").notNull().default(""),
 		slug: text("slug").notNull(),
@@ -613,6 +614,7 @@ export const memories = sqliteTable(
 			.on(t.scopeKey, t.slug)
 			.where(sql`${t.state} = 'MEMORY_STATE_APPROVED'`),
 		index("memories_scope_state").on(t.projectId, t.state, t.rank, t.updatedAt),
+		index("memories_agent_state").on(t.agentId, t.state, t.rank, t.updatedAt),
 		index("memories_state_updated").on(t.state, t.updatedAt, t.id),
 	],
 );

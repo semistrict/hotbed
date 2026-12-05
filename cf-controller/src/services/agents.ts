@@ -101,12 +101,32 @@ function checkAgentRevision(a: PersistentAgent, want: bigint): void {
 	checkRevision(a.revision, want, `persistent agent #${a.id}`, `hotbed agent show ${a.id}`);
 }
 
-function retitleThreadReminder(agent: PersistentAgent, opts?: { takeover?: boolean }): string {
+function retitleThreadReminder(
+	agent: PersistentAgent,
+	opts?: { takeover?: boolean; renameOnly?: boolean; agentMemoryCount?: number },
+): string {
 	const retitle = `Immediately retitle this T3 Code thread to identify itself as this persistent agent: call \`t3_thread_update\` with \`action: "rename"\` and \`title: ${JSON.stringify(agent.name)}\` (omit \`threadId\` for this thread).`;
-	if (opts?.takeover && agent.previousT3codeThreadId) {
-		return `${retitle} To catch up on prior context, inspect previous thread \`${agent.previousT3codeThreadId}\` with \`t3_thread_read\` and check \`hotbed agent messages\`.`;
+	if (opts?.renameOnly) {
+		return retitle;
 	}
-	return retitle;
+	const memoryDirective =
+		'Use persistent agent-scoped memory AGGRESSIVELY to persist your domain knowledge, mental models, file/symbol pointers, debugging findings, decisions, and ongoing state across compactions and takeovers: `hotbed memory add --agent self --slug SLUG --summary "when to read" --body "..."` (MCP: `memory_add` with `agent: "self"`).';
+	if (opts?.takeover) {
+		const parts = [retitle];
+		if (opts.agentMemoryCount && opts.agentMemoryCount > 0) {
+			parts.push(
+				`You have ${opts.agentMemoryCount} saved agent-scoped ${opts.agentMemoryCount === 1 ? "memory" : "memories"} — immediately inspect them with \`hotbed memory ls --agent self\` and read relevant ones with \`hotbed memory get SLUG\`.`,
+			);
+		}
+		if (agent.previousT3codeThreadId) {
+			parts.push(
+				`To catch up on prior context, inspect previous thread \`${agent.previousT3codeThreadId}\` with \`t3_thread_read\` and check \`hotbed agent messages\`.`,
+			);
+		}
+		parts.push(memoryDirective);
+		return parts.join(" ");
+	}
+	return `${retitle} ${memoryDirective}`;
 }
 
 export function createAgentService(ctrl: ControllerContext): ServiceImpl<typeof AgentService> {
@@ -465,7 +485,8 @@ export function createAgentService(ctrl: ControllerContext): ServiceImpl<typeof 
 				excludeThreadIds: rebindingDifferentThread ? new Set([prevThreadId]) : undefined,
 				previousName: prevName,
 			});
-			taken.reminder = retitleThreadReminder(taken, { takeover: true });
+			const agentMemoryCount = ctrl.store.memories.countApprovedForAgent(taken.id);
+			taken.reminder = retitleThreadReminder(taken, { takeover: true, agentMemoryCount });
 			return taken;
 		},
 
@@ -528,7 +549,7 @@ export function createAgentService(ctrl: ControllerContext): ServiceImpl<typeof 
 					updated.t3codeThreadId === authorThreadId &&
 					updated.name !== prevName
 				) {
-					updated.reminder = retitleThreadReminder(updated);
+					updated.reminder = retitleThreadReminder(updated, { renameOnly: true });
 				}
 			}
 			return updated;

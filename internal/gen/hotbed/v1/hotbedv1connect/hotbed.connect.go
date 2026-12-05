@@ -6696,15 +6696,19 @@ var (
 type MemoryServiceClient interface {
 	// Save a new memory, or supersede/consolidate existing ones (--supersede
 	// ID). Approved and active at once. Defaults to the active session's
-	// project; pass --global for cross-project learnings. Give a --summary that
-	// says when it applies (session start lists it) and the --body/--body-file
-	// an agent reads with `hotbed memory get` once it does.
+	// project; pass --global for cross-project learnings or --agent self (or
+	// --agent SLUG) for a persistent agent's private working memory. Give a
+	// --summary that says when it applies (session start lists it) and the
+	// --body/--body-file an agent reads with `hotbed memory get` once it does.
 	ProposeMemory(context.Context, *v1.ProposeMemoryRequest) (*v1.Memory, error)
 	// List memories (compact metadata without full body). Defaults to approved
-	// memories for global + active project (or global only outside a project).
+	// memories for global + active project (+ this persistent agent's own
+	// memories when run from a persistent agent session). Pass --agent self or
+	// --agent SLUG to list only one persistent agent's memories.
 	ListMemories(context.Context, *v1.ListMemoriesRequest) (*v1.ListMemoriesResponse, error)
 	// Fetch the full markdown body of one or more memories by slug or ID
-	// (e.g. `subagent-model-neon`, `global/subagent-model-neon`, `hotbed/slug`, or `12`).
+	// (e.g. `subagent-model-neon`, `global/subagent-model-neon`, `hotbed/slug`,
+	// `agent/slug`, `agent:storage-expert/slug`, or `12`).
 	GetMemories(context.Context, *v1.GetMemoriesRequest) (*v1.GetMemoriesResponse, error)
 	// Show one memory with its full body, provenance, supersession links, and
 	// complete revision history.
@@ -6734,15 +6738,19 @@ func NewMemoryServiceClient(client *connect.Client) MemoryServiceClient {
 type MemoryServiceHandler interface {
 	// Save a new memory, or supersede/consolidate existing ones (--supersede
 	// ID). Approved and active at once. Defaults to the active session's
-	// project; pass --global for cross-project learnings. Give a --summary that
-	// says when it applies (session start lists it) and the --body/--body-file
-	// an agent reads with `hotbed memory get` once it does.
+	// project; pass --global for cross-project learnings or --agent self (or
+	// --agent SLUG) for a persistent agent's private working memory. Give a
+	// --summary that says when it applies (session start lists it) and the
+	// --body/--body-file an agent reads with `hotbed memory get` once it does.
 	ProposeMemory(context.Context, *v1.ProposeMemoryRequest) (*v1.Memory, error)
 	// List memories (compact metadata without full body). Defaults to approved
-	// memories for global + active project (or global only outside a project).
+	// memories for global + active project (+ this persistent agent's own
+	// memories when run from a persistent agent session). Pass --agent self or
+	// --agent SLUG to list only one persistent agent's memories.
 	ListMemories(context.Context, *v1.ListMemoriesRequest) (*v1.ListMemoriesResponse, error)
 	// Fetch the full markdown body of one or more memories by slug or ID
-	// (e.g. `subagent-model-neon`, `global/subagent-model-neon`, `hotbed/slug`, or `12`).
+	// (e.g. `subagent-model-neon`, `global/subagent-model-neon`, `hotbed/slug`,
+	// `agent/slug`, `agent:storage-expert/slug`, or `12`).
 	GetMemories(context.Context, *v1.GetMemoriesRequest) (*v1.GetMemoriesResponse, error)
 	// Show one memory with its full body, provenance, supersession links, and
 	// complete revision history.

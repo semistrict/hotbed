@@ -43,6 +43,17 @@ func TestBriefingNamesScopeOnlyWhenNamesClash(t *testing.T) {
 
 func TestBriefingIncludesPersistentAgentsSelfAndRoster(t *testing.T) {
 	sess := &pb.Session{
+		Memories: &pb.MemoryBriefing{
+			Entries: []*pb.MemoryIndexEntry{
+				{Slug: "ports", Summary: "Shared ports."},
+			},
+			AgentEntries: []*pb.MemoryIndexEntry{
+				{Slug: "gc-invariants", Scope: pb.MemoryScope_MEMORY_SCOPE_AGENT, AgentId: 1, AgentSlug: "storage-expert", Summary: "CladeFS GC notes."},
+				{Slug: "ports", Scope: pb.MemoryScope_MEMORY_SCOPE_AGENT, AgentId: 1, AgentSlug: "storage-expert", Summary: "Storage daemon ports."},
+			},
+			AgentOmitted:       3,
+			AgentTotalApproved: 5,
+		},
 		Agents: &pb.AgentBriefing{
 			Self: &pb.AgentIndexEntry{
 				Slug:        "storage-expert",
@@ -68,7 +79,14 @@ func TestBriefingIncludesPersistentAgentsSelfAndRoster(t *testing.T) {
 		"<your_persistent_identity>",
 		"You are the persistent agent **Storage ‹Expert›** (slug: `storage-expert`, project: hotbed).",
 		"Description: Owns CladeFS and ZFS pools.",
+		"Persistent agent memory — USE AGGRESSIVELY:",
+		"`hotbed memory add --agent self --slug SLUG --summary \"when to read\" --body \"...\"`",
 		"</your_persistent_identity>",
+		"<your_persistent_memories>",
+		"  gc-invariants — CladeFS GC notes.",
+		"  agent:storage-expert/ports — Storage daemon ports.",
+		"  (+3 more, left out for room: `hotbed memory ls --agent self`)",
+		"</your_persistent_memories>",
 		"<persistent_agents>",
 		"- **CI Watchdog** (slug: `ci-watchdog`, threadId: `thread-ci-1`, project: other): Triages flaky CI runs.",
 		"(+2 more persistent agents omitted; use `hotbed agent ls` to inspect all.)",

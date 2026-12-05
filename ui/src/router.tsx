@@ -89,7 +89,7 @@ const questions = createRoute({
 });
 const questionDetail = createRoute({ getParentRoute: () => root, path: "/questions/$id", component: QuestionDetailPage });
 const MEMORY_TABS = ["active", "history", "all"];
-const MEMORY_SCOPES = ["all", "global", "project"];
+const MEMORY_SCOPES = ["all", "global", "project", "agent"];
 const MEMORY_SORTS = ["rank", "newest", "oldest", "updated", "slug"];
 const memories = createRoute({
   getParentRoute: () => root,

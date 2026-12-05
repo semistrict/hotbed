@@ -49,7 +49,7 @@ func builtinSkillURI(name string) string { return "skill://builtin/" + name + "/
 
 // briefingHints says how the reader loads what the briefing lists.
 type briefingHints struct {
-	skill, memory, moreMemories, agentSend, moreAgents string
+	skill, memory, moreMemories, agentMemoryAdd, moreAgentMemories, agentSend, moreAgents string
 	// skillURIs puts each skill's URI after it, for an MCP client to read
 	// it by.
 	skillURIs bool
@@ -57,19 +57,23 @@ type briefingHints struct {
 
 var (
 	cliBriefing = briefingHints{
-		skill:        "`hotbed skills get NAME`",
-		memory:       "`hotbed memory get SLUG`",
-		moreMemories: "`hotbed memory ls`",
-		agentSend:    "`hotbed agent send SLUG \"...\"`",
-		moreAgents:   "`hotbed agent ls`",
+		skill:             "`hotbed skills get NAME`",
+		memory:            "`hotbed memory get SLUG`",
+		moreMemories:      "`hotbed memory ls`",
+		agentMemoryAdd:    "`hotbed memory add --agent self --slug SLUG --summary \"when to read\" --body \"...\"`",
+		moreAgentMemories: "`hotbed memory ls --agent self`",
+		agentSend:         "`hotbed agent send SLUG \"...\"`",
+		moreAgents:        "`hotbed agent ls`",
 	}
 	mcpBriefing = briefingHints{
-		skill:        "`resources/read` of its URI, or `hotbed skills get NAME`",
-		memory:       "tool `memory_get`",
-		moreMemories: "tool `memory_ls`",
-		agentSend:    "tool `agent_send`",
-		moreAgents:   "tool `agent_ls`",
-		skillURIs:    true,
+		skill:             "`resources/read` of its URI, or `hotbed skills get NAME`",
+		memory:            "tool `memory_get`",
+		moreMemories:      "tool `memory_ls`",
+		agentMemoryAdd:    "tool `memory_add` with `agent: \"self\"`",
+		moreAgentMemories: "tool `memory_ls` with `agent: \"self\"`",
+		agentSend:         "tool `agent_send`",
+		moreAgents:        "tool `agent_ls`",
+		skillURIs:         true,
 	}
 )
 
@@ -109,16 +113,16 @@ func formatBriefing(sess *pb.Session, h briefingHints) string {
 		}
 		parts = append(parts, sb.String())
 	}
+	sharedMemorySlugs := map[string]int{}
 	if m := sess.GetMemories(); len(m.GetEntries()) > 0 || m.GetOmitted() > 0 {
-		slugs := map[string]int{}
 		for _, e := range m.Entries {
-			slugs[e.Slug]++
+			sharedMemorySlugs[e.Slug]++
 		}
 		var sb strings.Builder
 		fmt.Fprintf(&sb, "Memories (read one with %s when its summary applies):", h.memory)
 		for _, e := range m.Entries {
 			ref := e.Slug
-			if slugs[e.Slug] > 1 {
+			if sharedMemorySlugs[e.Slug] > 1 {
 				ref = scopeOf(e.Project) + "/" + e.Slug
 			}
 			fmt.Fprintf(&sb, "\n  %s — %s", ref, e.Summary)
@@ -139,7 +143,29 @@ func formatBriefing(sess *pb.Session, h briefingHints) string {
 			sb.WriteString(").\n")
 			fmt.Fprintf(&sb, "Description: %s\n", sanitizeBriefingLine(self.Description, 1000))
 			sb.WriteString("Other sessions and threads across all projects see your name and description and may contact you via `t3_thread_send` or `hotbed agent send`.\n")
+			fmt.Fprintf(&sb, "Persistent agent memory — USE AGGRESSIVELY: Unlike shared global/project memories (which are a last resort), your agent-scoped memories (`--agent self`) are private to you, cost other sessions nothing, and survive context compaction, restarts, and `hotbed agent takeover`. Aggressively save and maintain your domain knowledge—architecture maps, file/symbol pointers, debugging findings, ongoing investigations, decisions, domain-specific user preferences, runbooks, and open threads—with %s. Update stale entries in place (`hotbed memory edit ID` or `--supersede ID`) and archive obsolete ones (`hotbed memory archive ID`).\n", h.agentMemoryAdd)
 			sb.WriteString("</your_persistent_identity>")
+			parts = append(parts, sb.String())
+		}
+		if m := sess.GetMemories(); len(m.GetAgentEntries()) > 0 || m.GetAgentOmitted() > 0 {
+			var sb strings.Builder
+			sb.WriteString("<your_persistent_memories>\n")
+			fmt.Fprintf(&sb, "Your private persistent-agent memories (read one with %s when its summary applies):", h.memory)
+			for _, e := range m.AgentEntries {
+				ref := e.Slug
+				if sharedMemorySlugs[e.Slug] > 0 {
+					if e.AgentSlug != "" {
+						ref = "agent:" + e.AgentSlug + "/" + e.Slug
+					} else {
+						ref = "agent/" + e.Slug
+					}
+				}
+				fmt.Fprintf(&sb, "\n  %s — %s", ref, e.Summary)
+			}
+			if m.AgentOmitted > 0 {
+				fmt.Fprintf(&sb, "\n  (+%d more, left out for room: %s)", m.AgentOmitted, h.moreAgentMemories)
+			}
+			sb.WriteString("\n</your_persistent_memories>")
 			parts = append(parts, sb.String())
 		}
 		if entries := ag.GetEntries(); len(entries) > 0 || ag.GetOmitted() > 0 {

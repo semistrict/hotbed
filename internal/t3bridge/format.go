@@ -191,20 +191,42 @@ func sortMemoryDeliveries(memories []*MemoryDelivery) []*MemoryDelivery {
 	return ordered
 }
 
+func memoryScopeLabel(m *pb.MemoryIndexEntry) string {
+	if m.GetScope() == pb.MemoryScope_MEMORY_SCOPE_AGENT {
+		if slug := strings.TrimSpace(m.GetAgentSlug()); slug != "" {
+			return "agent:" + slug
+		}
+		return fmt.Sprintf("agent:#%d", m.GetAgentId())
+	}
+	if p := strings.TrimSpace(m.GetProject()); p != "" {
+		return p
+	}
+	return "global"
+}
+
 func formatAddedMemories(memories []*MemoryDelivery) string {
 	ordered := sortMemoryDeliveries(memories)
 
 	var b strings.Builder
 	if len(ordered) == 1 {
+		isAgent := ordered[0].Memory.GetScope() == pb.MemoryScope_MEMORY_SCOPE_AGENT
 		switch ordered[0].Event {
 		case "promoted":
 			b.WriteString("[Hotbed] A memory was promoted to global and now applies to this session:\n\n")
 		case "moved":
-			b.WriteString("[Hotbed] A memory was moved to this project and now applies to this session:\n\n")
+			if isAgent {
+				b.WriteString("[Hotbed] A memory was moved to your persistent agent memory and now applies to this session:\n\n")
+			} else {
+				b.WriteString("[Hotbed] A memory was moved to this project and now applies to this session:\n\n")
+			}
 		case "restored":
 			b.WriteString("[Hotbed] A memory was restored and now applies to this session:\n\n")
 		default:
-			b.WriteString("[Hotbed] A new memory was added that applies to this session:\n\n")
+			if isAgent {
+				b.WriteString("[Hotbed] A new persistent agent memory was added for you:\n\n")
+			} else {
+				b.WriteString("[Hotbed] A new memory was added that applies to this session:\n\n")
+			}
 		}
 	} else {
 		fmt.Fprintf(&b, "[Hotbed] %d new memories apply to this session:\n\n", len(ordered))
@@ -219,10 +241,7 @@ func formatAddedMemories(memories []*MemoryDelivery) string {
 		}
 		refs = append(refs, ref)
 
-		scope := "global"
-		if p := strings.TrimSpace(m.GetProject()); p != "" {
-			scope = p
-		}
+		scope := memoryScopeLabel(m)
 		supersedes := ""
 		if len(d.SupersedesIDs) > 0 {
 			parts := make([]string, 0, len(d.SupersedesIDs))
@@ -248,11 +267,16 @@ func formatRevokedMemories(memories []*MemoryDelivery) string {
 
 	var b strings.Builder
 	if len(ordered) == 1 {
+		isAgent := ordered[0].Memory.GetScope() == pb.MemoryScope_MEMORY_SCOPE_AGENT
 		switch ordered[0].Event {
 		case "deleted":
 			b.WriteString("[Hotbed] A memory that applied to this session was deleted (revoked):\n\n")
 		case "unscoped":
-			b.WriteString("[Hotbed] A memory no longer applies to this session's project:\n\n")
+			if isAgent {
+				b.WriteString("[Hotbed] A memory was removed from your persistent agent memory:\n\n")
+			} else {
+				b.WriteString("[Hotbed] A memory no longer applies to this session's project:\n\n")
+			}
 		case "superseded":
 			b.WriteString("[Hotbed] A memory that applied to this session was superseded and no longer applies here:\n\n")
 		default:
@@ -268,10 +292,7 @@ func formatRevokedMemories(memories []*MemoryDelivery) string {
 		if ref == "" {
 			ref = m.GetSlug()
 		}
-		scope := "global"
-		if p := strings.TrimSpace(m.GetProject()); p != "" {
-			scope = p
-		}
+		scope := memoryScopeLabel(m)
 		if len(ordered) > 1 && d.Event != "" {
 			fmt.Fprintf(&b, "- **`%s`** (%s, #%d, %s) — %s\n", ref, scope, m.GetId(), d.Event, strings.TrimSpace(m.GetSummary()))
 		} else {
@@ -394,6 +415,7 @@ func FormatAgentUpdatesMessage(updates []*AgentDelivery) string {
 				fmt.Fprintf(&sb, "Description: %s\n", sanitizeTagLine(u.Agent.GetDescription(), 1000))
 				fmt.Fprintf(&sb, "Immediately retitle this T3 Code thread to match: call `t3_thread_update` with `action: \"rename\"` and `title: %q` (omit `threadId` for this thread).\n", sanitizeTagLine(u.Agent.GetName(), 80))
 				sb.WriteString("Other sessions and threads across all projects see this name and description and may contact you via `t3_thread_send` or `hotbed agent send`.\n")
+				sb.WriteString("Use persistent agent-scoped memory AGGRESSIVELY (`hotbed memory add --agent self --slug SLUG --summary \"when to read\" --body \"...\"`) to persist your domain knowledge, mental models, file/symbol pointers, debugging findings, decisions, and ongoing state across compactions and takeovers.\n")
 			}
 			sb.WriteString("</your_persistent_identity_update>")
 			parts = append(parts, sb.String())

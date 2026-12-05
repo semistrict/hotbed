@@ -1208,6 +1208,26 @@ func TestFormatMemoryMessage(t *testing.T) {
 			t.Errorf("mixed message missing %q:\n%s", want, mixed)
 		}
 	}
+
+	// Agent-scoped memory notices label scope as agent:<slug> and use agent-memory wording.
+	agentAdded := FormatMemoryMessage([]*MemoryDelivery{{
+		ThreadID: "t1",
+		Ref:      "gc-notes",
+		Event:    "created",
+		Memory: &pb.MemoryIndexEntry{
+			Id:        11,
+			Slug:      "gc-notes",
+			Scope:     pb.MemoryScope_MEMORY_SCOPE_AGENT,
+			AgentId:   1,
+			AgentSlug: "storage-expert",
+			Summary:   "GC invariants.",
+		},
+	}})
+	for _, want := range []string{"A new persistent agent memory was added for you", "(agent:storage-expert, #11)", "`hotbed memory get gc-notes`"} {
+		if !strings.Contains(agentAdded, want) {
+			t.Errorf("agent added message missing %q:\n%s", want, agentAdded)
+		}
+	}
 }
 
 func TestBridgeMemoryRevocationAndDebounceCancellation(t *testing.T) {

@@ -1155,7 +1155,7 @@ Cross-agent memories shared across sessions and machines.
 
 ### `hotbed memory add`
 
-Save a new memory, or supersede/consolidate existing ones (--supersede ID). Approved and active at once. Defaults to the active session's project; pass --global for cross-project learnings. Give a --summary that says when it applies (session start lists it) and the --body/--body-file an agent reads with `hotbed memory get` once it does.
+Save a new memory, or supersede/consolidate existing ones (--supersede ID). Approved and active at once. Defaults to the active session's project; pass --global for cross-project learnings or --agent self (or --agent SLUG) for a persistent agent's private working memory. Give a --summary that says when it applies (session start lists it) and the --body/--body-file an agent reads with `hotbed memory get` once it does.
 
 *MCP tool: `memory_add` · uses `-s/--session`*
 
@@ -1173,6 +1173,7 @@ Save a new memory, or supersede/consolidate existing ones (--supersede ID). Appr
 | `--supersede` |  | Existing approved memory IDs this proposal updates or consolidates (repeatable). |
 | `--rationale` |  | Why this learning is being added and what triggered it (required for agents; stored as metadata only, not returned when reading memories in context). |
 | `--model` |  | Exact model ID proposing this memory (optional). |
+| `-a`, `--agent` |  | Scope this memory to a persistent agent (ID, slug, T3 thread ID, or `self` for this T3 thread's active persistent agent). |
 
 ### `hotbed memory propose`
 
@@ -1194,33 +1195,35 @@ Alias for `hotbed memory add`.
 | `--supersede` |  | Existing approved memory IDs this proposal updates or consolidates (repeatable). |
 | `--rationale` |  | Why this learning is being added and what triggered it (required for agents; stored as metadata only, not returned when reading memories in context). |
 | `--model` |  | Exact model ID proposing this memory (optional). |
+| `-a`, `--agent` |  | Scope this memory to a persistent agent (ID, slug, T3 thread ID, or `self` for this T3 thread's active persistent agent). |
 
 ### `hotbed memory ls`
 
-List memories (compact metadata without full body). Defaults to approved memories for global + active project (or global only outside a project).
+List memories (compact metadata without full body). Defaults to approved memories for global + active project (+ this persistent agent's own memories when run from a persistent agent session). Pass --agent self or --agent SLUG to list only one persistent agent's memories.
 
 *MCP tool: `memory_ls` · uses `-s/--session`*
 
 | Argument / Flag | Env | Help |
 | --- | --- | --- |
 | `--state` |  | Filter by state (repeatable); default is approved. |
-| `--scope` |  | Filter by scope: global or project; omit for global + active project. |
+| `--scope` |  | Filter by scope: global, project, or agent; omit for global + active project (+ own agent memories when in a persistent agent session). |
 | `-p`, `--project` | `HOTBED_PROJECT` | Only memories for this project (with global unless --scope project). |
 | `--all-projects` |  | List memories across global and every project. |
 | `--tag` |  | Filter by tag. |
 | `-q`, `--query` |  | Case-insensitive substring search across slug, title, summary, tags, and body. |
 | `--sort` |  | Sort order: rank, newest, oldest, updated, or slug. |
 | `-n`, `--limit` |  | Maximum memories to return; 0 for all. |
+| `-a`, `--agent` |  | List memories scoped to this persistent agent (ID, slug, T3 thread ID, or `self` for this T3 thread's active persistent agent). |
 
 ### `hotbed memory get REF...`
 
-Fetch the full markdown body of one or more memories by slug or ID (e.g. `subagent-model-neon`, `global/subagent-model-neon`, `hotbed/slug`, or `12`).
+Fetch the full markdown body of one or more memories by slug or ID (e.g. `subagent-model-neon`, `global/subagent-model-neon`, `hotbed/slug`, `agent/slug`, `agent:storage-expert/slug`, or `12`).
 
 *MCP tool: `memory_get` · uses `-s/--session`*
 
 | Argument / Flag | Env | Help |
 | --- | --- | --- |
-| `REF` |  | Memory IDs or slugs (e.g. 12, subagent-model-neon, global/slug, hotbed/slug). |
+| `REF` |  | Memory IDs or slugs (e.g. 12, subagent-model-neon, global/slug, hotbed/slug, agent/slug, agent:storage-expert/slug). |
 | `-p`, `--project` | `HOTBED_PROJECT` | Project to resolve bare slugs against (default: active session or checkout project). |
 
 ### `hotbed memory show REF`
@@ -1231,7 +1234,7 @@ Show one memory with its full body, provenance, supersession links, and complete
 
 | Argument / Flag | Env | Help |
 | --- | --- | --- |
-| `REF` |  | Memory ID or slug (e.g. 12, subagent-model-neon, global/slug, hotbed/slug). |
+| `REF` |  | Memory ID or slug (e.g. 12, subagent-model-neon, global/slug, hotbed/slug, agent/slug, agent:storage-expert/slug). |
 | `-p`, `--project` | `HOTBED_PROJECT` | Project to resolve a bare slug against. |
 
 ### `hotbed memory edit ID`
@@ -1257,10 +1260,11 @@ Edit a memory in any way (slug, title, summary, body, tags, scope, repo, or rati
 | `--replace-tags` |  | Replace tags with the provided --tag list (omit --tag to clear all tags). |
 | `--repo` |  | Set or clear ("") the optional repo within a project-scoped memory. |
 | `--rationale` |  | Set or clear ("") the provenance rationale. |
+| `-a`, `--agent` |  | Change scope to this persistent agent (ID, slug, T3 thread ID, or `self`). |
 
 ### `hotbed memory promote ID`
 
-Promote a project-specific memory to a global memory shared across all projects.
+Promote a project-specific or agent-scoped memory to a global memory shared across all projects.
 
 *MCP tool: `memory_promote` · uses `-s/--session`*
 
@@ -1289,7 +1293,7 @@ Archive an active memory so it is no longer returned on session start; history i
 | Argument / Flag | Env | Help |
 | --- | --- | --- |
 | `ID` |  | Active memory ID to archive. |
-| `--reason` |  | Why it is being archived (required for agents). |
+| `--reason` |  | Why it is being archived (required for agents on shared memories; optional for agent-scoped memories). |
 | `--if-revision` |  |  |
 
 ### `hotbed memory restore ID`
@@ -1459,6 +1463,7 @@ Start a GitHub-compatible CI workflow run from a workflow YAML file.
 | `--env` |  | Extra KEY=VALUE environment variables injected into every job. |
 | `--keep-on-fail` |  | Preserve failed workspaces for live debugging via `hotbed shell` (default: true). |
 | `--keep-workspace` |  | Keep job workspaces alive even after passing. |
+| `--exclude-job` |  | Job keys to skip when materializing this run (repeatable, e.g. --exclude-job macos). |
 
 ### `hotbed ci ls`
 
@@ -1566,6 +1571,7 @@ Register (or update) a named GitHub-compatible CI workflow for a project/repo, e
 | `--ref` |  | Default git ref to run against when triggered (default: refs/heads/main). |
 | `--paused` |  | Register paused so cron schedules do not auto-fire until unpaused. |
 | `--keep-on-fail` |  | Preserve failed workspaces for live debugging (default: true). |
+| `--exclude-job` |  | Job keys to exclude on every triggered or scheduled run of this workflow (repeatable, e.g. --exclude-job macos). |
 
 ### `hotbed ci workflows`
 
@@ -1594,6 +1600,7 @@ Trigger a new CI run from a registered workflow definition.
 | `--job` |  | Optional single job key to execute (plus its upstream needs: dependencies). |
 | `--env` |  | Extra KEY=VALUE environment variables injected into every job. |
 | `--keep-workspace` |  | Keep job workspaces alive even after passing. |
+| `--exclude-job` |  | Additional job keys to exclude on this run (merged with the workflow's exclude_jobs). |
 
 ### `hotbed ci unregister NAME`
 

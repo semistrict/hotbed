@@ -324,6 +324,12 @@ export class AgentStore {
 		return this.sql.tx(() => {
 			const a = this.get(id);
 			check(a);
+			// Clean up agent-scoped memories and their audit trail before deleting the agent.
+			this.sql.exec(
+				"DELETE FROM memory_changes WHERE memory_id IN (SELECT id FROM memories WHERE agent_id = ?)",
+				id,
+			);
+			this.sql.exec("DELETE FROM memories WHERE agent_id = ?", id);
 			this.sql.exec("DELETE FROM persistent_agents WHERE id = ?", id);
 			return a;
 		});

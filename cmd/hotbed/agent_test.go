@@ -276,3 +276,162 @@ func TestPersistentAgentLifecycleBriefingAndMessaging(t *testing.T) {
 		t.Fatalf("show deleted agent = %v, want NOT_FOUND", e)
 	}
 }
+
+func TestPersistentAgentScopedMemory(t *testing.T) {
+	t.Parallel()
+	c := newControllerOnly(t)
+
+	// Start two T3 sessions and a regular session.
+	c.setenv("T3CODE_THREAD_ID", "thread-storage-mem")
+	c.ok(nil, "session", "start", "storage-fox")
+	c.setenv("T3CODE_THREAD_ID", "thread-ci-mem")
+	c.ok(nil, "session", "start", "ci-owl")
+	c.setenv("T3CODE_THREAD_ID", "thread-regular-mem")
+	c.ok(nil, "session", "start", "plain-duck")
+
+	// Register two persistent agents.
+	c.setenv("T3CODE_THREAD_ID", "thread-storage-mem")
+	a1 := &pb.PersistentAgent{}
+	c.ok(a1, "agent", "set", "-s", "storage-fox", "--name", "Storage Expert", "-d", "Owns storage.")
+	if !strings.Contains(a1.GetReminder(), "AGGRESSIVELY") || !strings.Contains(a1.GetReminder(), "--agent self") {
+		t.Errorf("agent set reminder missing aggressive memory directive: %q", a1.GetReminder())
+	}
+
+	c.setenv("T3CODE_THREAD_ID", "thread-ci-mem")
+	a2 := &pb.PersistentAgent{}
+	c.ok(a2, "agent", "set", "-s", "ci-owl", "--name", "CI Watchdog", "-d", "Owns CI.")
+
+	// Add a shared global memory with a slug we will also collide with in agent scope.
+	c.setenv("T3CODE_THREAD_ID", "")
+	sharedMem := &pb.Memory{}
+	c.ok(sharedMem, "memory", "add", "--global", "--slug", "ports", "--summary", "Shared port list", "--body", "Global ports body.")
+
+	// 1. Storage Expert adds an agent-scoped memory via --agent self (no --rationale required!).
+	c.setenv("T3CODE_THREAD_ID", "thread-storage-mem")
+	m1 := &pb.Memory{}
+	c.ok(m1, "memory", "add", "-s", "storage-fox", "--agent", "self",
+		"--slug", "cladefs-gc",
+		"--summary", "CladeFS GC invariants and key files",
+		"--body", "Check gc.go before touching refcounts.",
+	)
+	if m1.Scope != pb.MemoryScope_MEMORY_SCOPE_AGENT || m1.AgentId != a1.Id || m1.AgentSlug != "storage-expert" || m1.Project != "" {
+		t.Fatalf("m1 = %+v", m1)
+	}
+
+	// Add a second agent-scoped memory colliding on slug "ports".
+	m2 := &pb.Memory{}
+	c.ok(m2, "memory", "add", "-s", "storage-fox", "--agent", "self",
+		"--slug", "ports",
+		"--summary", "Storage daemon internal ports",
+		"--body", "Agent private ports body.",
+	)
+
+	// 2. Session start briefing:
+	// - Storage Expert receives its own agent memories + aggressive reminder.
+	selfSess := &pb.Session{}
+	c.ok(selfSess, "session", "start", "storage-fox", "--resume")
+	if selfSess.Memories == nil || len(selfSess.Memories.AgentEntries) != 2 || selfSess.Memories.AgentTotalApproved != 2 {
+		t.Fatalf("selfSess.Memories = %+v", selfSess.Memories)
+	}
+	if !strings.Contains(selfSess.GetReminder(), "USE AGGRESSIVELY") {
+		t.Errorf("persistent agent session start reminder missing USE AGGRESSIVELY: %q", selfSess.GetReminder())
+	}
+
+	// - Regular session and CI Watchdog do NOT receive Storage Expert's private memories.
+	c.setenv("T3CODE_THREAD_ID", "thread-regular-mem")
+	regSess := &pb.Session{}
+	c.ok(regSess, "session", "start", "plain-duck", "--resume")
+	if len(regSess.GetMemories().GetAgentEntries()) != 0 {
+		t.Fatalf("regular session leaked agent memories: %+v", regSess.GetMemories().GetAgentEntries())
+	}
+	c.setenv("T3CODE_THREAD_ID", "thread-ci-mem")
+	ciSess := &pb.Session{}
+	c.ok(ciSess, "session", "start", "ci-owl", "--resume")
+	if len(ciSess.GetMemories().GetAgentEntries()) != 0 {
+		t.Fatalf("ci-owl leaked storage-expert memories: %+v", ciSess.GetMemories().GetAgentEntries())
+	}
+
+	// 3. Listing & getting:
+	// - Storage Expert `memory ls --agent self` returns only its 2 private memories.
+	c.setenv("T3CODE_THREAD_ID", "thread-storage-mem")
+	ownList := &pb.ListMemoriesResponse{}
+	c.ok(ownList, "memory", "ls", "-s", "storage-fox", "--agent", "self")
+	if ownList.Total != 2 || len(ownList.Memories) != 2 {
+		t.Fatalf("ownList = %d/%d, want 2", len(ownList.Memories), ownList.Total)
+	}
+	if ownList.Budget == nil || ownList.Budget.MaxCount != 80 {
+		t.Fatalf("ownList.Budget = %+v, want agent budget maxCount=80", ownList.Budget)
+	}
+
+	// - Bare slug "ports" resolves to Storage Expert's own memory first; global/ports resolves shared.
+	gotOwn := &pb.GetMemoriesResponse{}
+	c.ok(gotOwn, "memory", "get", "-s", "storage-fox", "ports", "global/ports", "agent/cladefs-gc")
+	if len(gotOwn.Memories) != 3 || gotOwn.Memories[0].Id != m2.Id || gotOwn.Memories[1].Id != sharedMem.Id || gotOwn.Memories[2].Id != m1.Id {
+		t.Fatalf("gotOwn = %+v", gotOwn.Memories)
+	}
+
+	// - Qualified ref agent:storage-expert/cladefs-gc works from anywhere.
+	c.setenv("T3CODE_THREAD_ID", "")
+	gotQual := &pb.GetMemoriesResponse{}
+	c.ok(gotQual, "memory", "get", "agent:storage-expert/cladefs-gc")
+	if len(gotQual.Memories) != 1 || gotQual.Memories[0].Id != m1.Id {
+		t.Fatalf("gotQual = %+v", gotQual.Memories)
+	}
+
+	// 4. Isolation & superseding:
+	// - Another agent session (ci-owl) cannot edit or archive storage-expert's private memory.
+	c.setenv("T3CODE_THREAD_ID", "thread-ci-mem")
+	if _, e := c.fails("memory", "edit", "-s", "ci-owl", fmt.Sprintf("%d", m1.Id), "--summary", "hijack"); e.Code != api.CodeConflict {
+		t.Fatalf("other agent edit = %v, want CONFLICT", e)
+	}
+	if _, e := c.fails("memory", "archive", "-s", "ci-owl", fmt.Sprintf("%d", m1.Id)); e.Code != api.CodeConflict {
+		t.Fatalf("other agent archive = %v, want CONFLICT", e)
+	}
+	// - Agent memory cannot supersede a shared global memory.
+	c.setenv("T3CODE_THREAD_ID", "thread-storage-mem")
+	if _, e := c.fails("memory", "add", "-s", "storage-fox", "--agent", "self",
+		"--supersede", fmt.Sprintf("%d", sharedMem.Id),
+		"--slug", "hijack-global", "--summary", "nope", "--body", "nope"); e.Code != api.CodeConflict {
+		t.Fatalf("agent supersede global = %v, want CONFLICT", e)
+	}
+	// - Agent memory CAN supersede its own agent memory, and archive without --reason.
+	m1v2 := &pb.Memory{}
+	c.ok(m1v2, "memory", "add", "-s", "storage-fox", "--agent", "self",
+		"--supersede", fmt.Sprintf("%d", m1.Id),
+		"--slug", "cladefs-gc",
+		"--summary", "CladeFS GC invariants v2",
+		"--body", "Updated GC notes.",
+	)
+	if m1v2.Scope != pb.MemoryScope_MEMORY_SCOPE_AGENT || m1v2.AgentId != a1.Id {
+		t.Fatalf("m1v2 = %+v", m1v2)
+	}
+	c.ok(nil, "memory", "archive", "-s", "storage-fox", fmt.Sprintf("%d", m2.Id))
+
+	// 5. Takeover preserves agent-scoped memories and instructs the new thread to load them!
+	c.setenv("T3CODE_THREAD_ID", "thread-storage-mem-v2")
+	c.ok(nil, "session", "start", "storage-fox-v2")
+	taken := &pb.PersistentAgent{}
+	c.ok(taken, "agent", "takeover", "-s", "storage-fox-v2", "storage-expert")
+	if !strings.Contains(taken.GetReminder(), "1 saved agent-scoped memory") || !strings.Contains(taken.GetReminder(), "hotbed memory ls --agent self") || !strings.Contains(taken.GetReminder(), "AGGRESSIVELY") {
+		t.Errorf("takeover reminder missing agent memory handoff instructions: %q", taken.GetReminder())
+	}
+	v2Sess := &pb.Session{}
+	c.ok(v2Sess, "session", "start", "storage-fox-v2", "--resume")
+	if len(v2Sess.GetMemories().GetAgentEntries()) != 1 || v2Sess.GetMemories().GetAgentEntries()[0].Id != m1v2.Id {
+		t.Fatalf("v2Sess agent memories = %+v, want [%d]", v2Sess.GetMemories().GetAgentEntries(), m1v2.Id)
+	}
+
+	// 6. Ending a persistent agent session returns the aggressive wrap-up reminder.
+	ended := &pb.Session{}
+	c.ok(ended, "session", "end", "-s", "storage-fox-v2")
+	if !strings.Contains(ended.GetReminder(), "AGGRESSIVELY") || !strings.Contains(ended.GetReminder(), "--agent self") {
+		t.Errorf("persistent agent endSession reminder = %q", ended.GetReminder())
+	}
+
+	// 7. Deleting the persistent agent cleans up its agent-scoped memories cleanly.
+	c.setenv("T3CODE_THREAD_ID", "")
+	c.ok(nil, "agent", "rm", fmt.Sprintf("%d", a1.Id))
+	if _, e := c.fails("memory", "show", fmt.Sprintf("%d", m1v2.Id)); e.Code != api.CodeNotFound {
+		t.Fatalf("deleted agent memory show = %v, want NOT_FOUND", e)
+	}
+}

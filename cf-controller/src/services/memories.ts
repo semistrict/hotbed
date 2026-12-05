@@ -16,7 +16,9 @@ import {
 	type MemoryBridgeNotice,
 	type MemoryContent,
 	type MemoryIndexEntry,
+	type PersistentAgent,
 	type Project,
+	type Stamp,
 } from "../gen/hotbed/v1/hotbed_pb.ts";
 import { enumWord } from "../enums.ts";
 import { getCaller } from "../connect-adapter.ts";
@@ -24,6 +26,7 @@ import { listedProject } from "../project-scope.ts";
 import { inProject, type ControllerContext } from "../context.ts";
 import { ErrorCode, hotbedError } from "../errors.ts";
 import { canonicalRemote } from "../gitops.ts";
+import { agentScopeKey } from "../store/memories.ts";
 import { checkRevision, projectRepo } from "./project-items.ts";
 
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
@@ -181,8 +184,73 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 		return "";
 	}
 
-	/** Resolve a reference ("12", "#12", "global/slug", "project/slug", or bare "slug"). */
-	function resolveRef(rawRef: string, activeProject: string): Memory {
+	function resolveCallerThreadId(t3codeThreadId: string, sessionId: string): string {
+		const direct = t3codeThreadId.trim();
+		if (direct) return direct;
+		if (sessionId) {
+			return ctrl.store.sessions.tryGet(sessionId)?.t3codeThreadId ?? "";
+		}
+		return "";
+	}
+
+	function resolveCallerAgent(t3codeThreadId: string, sessionId: string): PersistentAgent | null {
+		const tid = resolveCallerThreadId(t3codeThreadId, sessionId);
+		if (!tid) return null;
+		return ctrl.store.agents.findActiveByT3CodeThread(tid);
+	}
+
+	function resolveAgentRef(
+		rawRef: string,
+		t3codeThreadId: string,
+		sessionId: string,
+	): PersistentAgent {
+		const ref = rawRef.trim();
+		if (!ref) {
+			throw hotbedError(ErrorCode.InvalidArgs, "agent reference is empty").withSuggestion(
+				"pass --agent self or --agent SLUG",
+			);
+		}
+		if (ref.toLowerCase() === "self") {
+			const self = resolveCallerAgent(t3codeThreadId, sessionId);
+			if (!self) {
+				throw hotbedError(
+					ErrorCode.NotFound,
+					"this T3 thread does not have an active persistent agent identity",
+				).withSuggestion("run `hotbed agent set` first, or pass --agent SLUG");
+			}
+			return self;
+		}
+		const bareNum = ref.startsWith("#") ? ref.slice(1) : ref;
+		if (/^\d+$/.test(bareNum)) {
+			return ctrl.store.agents.get(Number(bareNum));
+		}
+		const bySlug = ctrl.store.agents.findAnyBySlug(ref.toLowerCase());
+		if (bySlug) return bySlug;
+		const byThread = ctrl.store.agents.findAnyByT3CodeThread(ref);
+		if (byThread) return byThread;
+		throw hotbedError(
+			ErrorCode.NotFound,
+			`no persistent agent matching "${rawRef}"`,
+		).withSuggestion("hotbed agent ls");
+	}
+
+	function inAgent(item: Memory, callerAgent: PersistentAgent | null, by: Stamp): void {
+		if (item.scope !== MemoryScope.AGENT) return;
+		if (!by.session) return;
+		if (callerAgent && callerAgent.id === item.agentId) return;
+		const owner = item.agentSlug || `#${item.agentId}`;
+		throw hotbedError(
+			ErrorCode.Conflict,
+			`memory #${item.id} belongs to persistent agent ${owner}; only that persistent agent or a user can modify it`,
+		);
+	}
+
+	/** Resolve a reference ("12", "#12", "global/slug", "project/slug", "agent/slug", "agent:<agent>/slug", or bare "slug"). */
+	function resolveRef(
+		rawRef: string,
+		activeProject: string,
+		callerAgent: PersistentAgent | null,
+	): Memory {
 		const ref = rawRef.trim();
 		if (!ref) {
 			throw hotbedError(ErrorCode.InvalidArgs, "memory reference is empty");
@@ -201,6 +269,42 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 			if (!slugPart) {
 				throw hotbedError(ErrorCode.InvalidArgs, `invalid memory reference "${rawRef}"`);
 			}
+			if (scopePart === "agent") {
+				if (!callerAgent) {
+					throw hotbedError(
+						ErrorCode.NotFound,
+						`no active persistent agent for this thread to resolve "${rawRef}"`,
+					).withSuggestion(
+						`pass agent:<agent-slug>/${slugPart} or run inside a persistent agent thread`,
+					);
+				}
+				const found = ctrl.store.memories.findApprovedByScopeSlug(
+					agentScopeKey(callerAgent.id),
+					slugPart,
+				);
+				if (!found) {
+					throw hotbedError(
+						ErrorCode.NotFound,
+						`no active memory "${slugPart}" in agent ${callerAgent.slug}`,
+					).withSuggestion("hotbed memory ls --agent self");
+				}
+				return found;
+			}
+			if (scopePart.startsWith("agent:")) {
+				const agentRef = scopePart.slice("agent:".length).trim();
+				const agent = resolveAgentRef(agentRef, "", "");
+				const found = ctrl.store.memories.findApprovedByScopeSlug(
+					agentScopeKey(agent.id),
+					slugPart,
+				);
+				if (!found) {
+					throw hotbedError(
+						ErrorCode.NotFound,
+						`no active memory "${slugPart}" in agent ${agent.slug}`,
+					).withSuggestion(`hotbed memory ls --agent ${agent.slug}`);
+				}
+				return found;
+			}
 			const scopeKey = scopePart === "global" ? "" : scopePart;
 			if (scopeKey) ctrl.store.projects.get(scopeKey);
 			const found = ctrl.store.memories.findApprovedByScopeSlug(scopeKey, slugPart);
@@ -213,6 +317,13 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 			return found;
 		}
 		const slug = ref.toLowerCase();
+		if (callerAgent) {
+			const inOwnAgent = ctrl.store.memories.findApprovedByScopeSlug(
+				agentScopeKey(callerAgent.id),
+				slug,
+			);
+			if (inOwnAgent) return inOwnAgent;
+		}
 		if (activeProject) {
 			const inProj = ctrl.store.memories.findApprovedByScopeSlug(activeProject, slug);
 			if (inProj) return inProj;
@@ -223,7 +334,11 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 		const others = ctrl.store.memories.findApprovedBySlugAnyScope(slug);
 		if (others.length > 0) {
 			const hints = others
-				.map((m) => `${m.project || "global"}/${m.content?.slug ?? slug}`)
+				.map((m) =>
+					m.scope === MemoryScope.AGENT
+						? `agent:${m.agentSlug || m.agentId}/${m.content?.slug ?? slug}`
+						: `${m.project || "global"}/${m.content?.slug ?? slug}`,
+				)
 				.join(", ");
 			throw hotbedError(
 				ErrorCode.NotFound,
@@ -235,9 +350,8 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 		);
 	}
 
-	function callerT3ThreadId(sessionId: string): string {
-		if (!sessionId) return "";
-		return ctrl.store.sessions.tryGet(sessionId)?.t3codeThreadId ?? "";
+	function callerT3ThreadId(sessionId: string, explicitThreadId = ""): string {
+		return resolveCallerThreadId(explicitThreadId, sessionId);
 	}
 
 	type MemoryBridgeEvent =
@@ -270,13 +384,44 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 		if (!ctrl.questionBridge || ctrl.questionBridge.connectedCount() === 0) return null;
 		if (m.state !== MemoryState.APPROVED || !m.content) return null;
 
+		const authorThreadId = opts?.authorThreadId?.trim() ?? "";
+		const minStartedAt = opts?.minStartedAt;
+
+		if (m.scope === MemoryScope.AGENT) {
+			const agent = m.agentId > 0 ? ctrl.store.agents.tryGet(m.agentId) : null;
+			if (!agent || !agent.t3codeThreadId) return null;
+			if (authorThreadId && agent.t3codeThreadId === authorThreadId) return null;
+			const live = ctrl.store.sessions
+				.liveT3Sessions("")
+				.filter(
+					(s) =>
+						s.t3codeThreadId === agent.t3codeThreadId &&
+						(minStartedAt === undefined || s.startedAt >= minStartedAt),
+				);
+			if (live.length === 0) return null;
+			const entry = ctrl.store.memories.agentStartupEntryFor(agent.id, m.id);
+			if (!entry) return null;
+			const slug = m.content.slug;
+			const ambiguous =
+				ctrl.store.memories.findApprovedByScopeSlug("", slug) !== null ||
+				live.some(
+					(s) => s.project && ctrl.store.memories.findApprovedByScopeSlug(s.project, slug) !== null,
+				);
+			const ref = ambiguous ? `agent:${agent.slug}/${slug}` : slug;
+			return create(MemoryBridgeNoticeSchema, {
+				memory: entry,
+				targets: [create(MemoryBridgeTargetSchema, { t3codeThreadId: agent.t3codeThreadId, ref })],
+				event,
+				supersedesIds: opts?.includeSupersedes === false ? [] : m.supersedesIds,
+				reason: opts?.reason?.trim() ?? "",
+			});
+		}
+
 		const filterProject = m.scope === MemoryScope.PROJECT ? m.project : "";
 		const live = ctrl.store.sessions.liveT3Sessions(filterProject);
 		if (live.length === 0) return null;
 
-		const authorThreadId = opts?.authorThreadId?.trim() ?? "";
 		const excludeProject = opts?.excludeProject ?? "";
-		const minStartedAt = opts?.minStartedAt;
 
 		const byProject = new Map<string, string[]>();
 		for (const s of live) {
@@ -351,15 +496,30 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 	return {
 		proposeMemory(req, ctx) {
 			const caller = getCaller(ctx.values);
-			if (req.global && req.project) {
-				throw hotbedError(ErrorCode.InvalidArgs, "give either --global or --project, not both");
+			const explicitScopes = [
+				req.global ? "--global" : "",
+				req.project ? "--project" : "",
+				req.agent.trim() ? "--agent" : "",
+			].filter(Boolean);
+			if (explicitScopes.length > 1) {
+				throw hotbedError(
+					ErrorCode.InvalidArgs,
+					`give at most one of ${explicitScopes.join(", ")}`,
+				);
 			}
 			if (req.global && req.repo) {
 				throw hotbedError(ErrorCode.InvalidArgs, "a global memory cannot be scoped to a repo");
 			}
+			if (req.agent.trim() && req.repo) {
+				throw hotbedError(
+					ErrorCode.InvalidArgs,
+					"an agent-scoped memory cannot be scoped to a repo",
+				);
+			}
 			const rationale = req.rationale.trim();
 			const { by, project: sessProject } = ctrl.userStamp(caller, req.sessionId, rationale);
-			if (by.actorKind === ActorKind.AGENT && !rationale) {
+			const isAgentScoped = Boolean(req.agent.trim());
+			if (!isAgentScoped && by.actorKind === ActorKind.AGENT && !rationale) {
 				throw hotbedError(
 					ErrorCode.InvalidArgs,
 					"give --rationale explaining why you are adding this memory and what triggered it",
@@ -368,10 +528,14 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 
 			let scope = MemoryScope.PROJECT;
 			let targetProject: Project | null = null;
+			let targetAgent: PersistentAgent | null = null;
 			let repo = "";
 
 			if (req.global) {
 				scope = MemoryScope.GLOBAL;
+			} else if (isAgentScoped) {
+				scope = MemoryScope.AGENT;
+				targetAgent = resolveAgentRef(req.agent, req.t3codeThreadId, req.sessionId);
 			} else if (req.project) {
 				// Named outright, any project: a session of one project often learns
 				// what belongs to another (a cladefs session about hotbed, say).
@@ -383,8 +547,8 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 			} else {
 				throw hotbedError(
 					ErrorCode.InvalidArgs,
-					"specify --global or -p PROJECT when creating a memory outside a session",
-				).withSuggestion("pass --global, -p PROJECT, or -s SESSION");
+					"specify --global, -p PROJECT, or --agent REF when creating a memory outside a session",
+				).withSuggestion("pass --global, -p PROJECT, --agent REF, or -s SESSION");
 			}
 
 			const content = validateContent(req.content);
@@ -397,13 +561,30 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 			}
 
 			// A project's memory replaces only memories its project sees: global ones
-			// and its own. A global memory may replace any (consolidating upward).
+			// and its own. An agent's memory replaces only that same agent's memories.
+			// A global memory may replace any (consolidating upward).
 			// If a project memory supersedes a global memory, sessions in OTHER
 			// projects lose that global memory without receiving the replacement.
 			const supersededGlobalRevocations: MemoryBridgeNotice[] = [];
-			if (targetProject) {
+			if (targetAgent) {
 				for (const tid of supersedesIds) {
 					const target = ctrl.store.memories.get(tid);
+					if (target.scope !== MemoryScope.AGENT || target.agentId !== targetAgent.id) {
+						throw hotbedError(
+							ErrorCode.Conflict,
+							`memory #${tid} is not scoped to persistent agent ${targetAgent.slug}: an agent-scoped memory can only supersede memories of the same agent`,
+						);
+					}
+				}
+			} else if (targetProject) {
+				for (const tid of supersedesIds) {
+					const target = ctrl.store.memories.get(tid);
+					if (target.scope === MemoryScope.AGENT) {
+						throw hotbedError(
+							ErrorCode.Conflict,
+							`memory #${tid} is scoped to persistent agent ${target.agentSlug || `#${target.agentId}`}: a project memory cannot supersede it`,
+						);
+					}
 					if (target.scope === MemoryScope.PROJECT && target.project !== targetProject.name) {
 						throw hotbedError(
 							ErrorCode.Conflict,
@@ -435,6 +616,8 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 			const created = ctrl.store.memories.propose({
 				scope,
 				project: targetProject?.name ?? "",
+				agentId: targetAgent?.id ?? 0,
+				agentSlug: targetAgent?.slug ?? "",
 				repo,
 				content,
 				supersedesIds,
@@ -458,11 +641,32 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 			}
 			const explicitProject = req.projectScope.case === "project" ? req.projectScope.value : "";
 			const allProjects = req.projectScope.case === "allProjects" && req.projectScope.value;
+			const explicitAgentRef = req.agent.trim();
+			if (explicitAgentRef) {
+				if (req.scope === MemoryScope.GLOBAL || req.scope === MemoryScope.PROJECT) {
+					throw hotbedError(
+						ErrorCode.InvalidArgs,
+						"cannot combine --agent with --scope global or --scope project",
+					);
+				}
+				if (allProjects) {
+					throw hotbedError(ErrorCode.InvalidArgs, "cannot combine --agent with --all-projects");
+				}
+			}
 			if (req.scope === MemoryScope.GLOBAL && explicitProject) {
 				throw hotbedError(ErrorCode.InvalidArgs, "cannot combine --scope global with --project");
 			}
+			if (req.scope === MemoryScope.AGENT && explicitProject) {
+				throw hotbedError(ErrorCode.InvalidArgs, "cannot combine --scope agent with --project");
+			}
+
+			const explicitAgent = explicitAgentRef
+				? resolveAgentRef(explicitAgentRef, req.t3codeThreadId, req.sessionId)
+				: null;
+			const selfAgent = resolveCallerAgent(req.t3codeThreadId, req.sessionId);
+
 			let project = "";
-			if (req.scope === MemoryScope.GLOBAL) {
+			if (explicitAgent || req.scope === MemoryScope.GLOBAL || req.scope === MemoryScope.AGENT) {
 				if (req.sessionId) ctrl.store.sessions.get(req.sessionId);
 			} else {
 				project = listedProject(ctrl, {
@@ -473,9 +677,11 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 			}
 			const { memories, total } = ctrl.store.memories.list({
 				states: req.states,
-				scope: req.scope,
+				scope: explicitAgent ? MemoryScope.AGENT : req.scope,
 				project,
 				allProjects,
+				agentId: explicitAgent?.id,
+				selfAgentId: selfAgent?.id,
 				tag: req.tag,
 				query: req.query,
 				order: req.order,
@@ -485,7 +691,9 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 			return create(ListMemoriesResponseSchema, {
 				memories,
 				total,
-				budget: ctrl.store.memories.startupBudget(project),
+				budget: explicitAgent
+					? ctrl.store.memories.agentStartupBudget(explicitAgent.id)
+					: ctrl.store.memories.startupBudget(project),
 			});
 		},
 
@@ -497,10 +705,11 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 				).withSuggestion("hotbed memory ls");
 			}
 			const activeProject = resolveOptionalProject(req);
+			const callerAgent = resolveCallerAgent(req.t3codeThreadId, req.sessionId);
 			const memories: Memory[] = [];
 			const seen = new Set<number>();
 			for (const ref of req.refs) {
-				const m = resolveRef(ref, activeProject);
+				const m = resolveRef(ref, activeProject, callerAgent);
 				if (!seen.has(m.id)) {
 					seen.add(m.id);
 					// Justification / provenance rationale is pure metadata for humans and auditing,
@@ -515,43 +724,82 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 
 		showMemory(req) {
 			const activeProject = resolveOptionalProject(req);
-			const m = resolveRef(req.ref, activeProject);
+			const callerAgent = resolveCallerAgent(req.t3codeThreadId, req.sessionId);
+			const m = resolveRef(req.ref, activeProject, callerAgent);
 			m.history = ctrl.store.memories.history(m.id);
 			return m;
 		},
 
 		reviseMemory(req, ctx) {
-			if (req.global && req.project) {
-				throw hotbedError(ErrorCode.InvalidArgs, "give either --global or --project, not both");
+			const explicitScopes = [
+				req.global ? "--global" : "",
+				req.project ? "--project" : "",
+				req.agent.trim() ? "--agent" : "",
+			].filter(Boolean);
+			if (explicitScopes.length > 1) {
+				throw hotbedError(
+					ErrorCode.InvalidArgs,
+					`give at most one of ${explicitScopes.join(", ")}`,
+				);
 			}
 			if (req.global && req.repo !== undefined && req.repo.trim()) {
 				throw hotbedError(ErrorCode.InvalidArgs, "a global memory cannot be scoped to a repo");
 			}
+			if (req.agent.trim() && req.repo !== undefined && req.repo.trim()) {
+				throw hotbedError(
+					ErrorCode.InvalidArgs,
+					"an agent-scoped memory cannot be scoped to a repo",
+				);
+			}
 			const { by, project } = ctrl.userStamp(getCaller(ctx.values), req.sessionId, "");
-			const authorThreadId = callerT3ThreadId(req.sessionId);
+			const authorThreadId = callerT3ThreadId(req.sessionId, req.t3codeThreadId);
+			const callerAgent = resolveCallerAgent(req.t3codeThreadId, req.sessionId);
+			const targetAgent = req.agent.trim()
+				? resolveAgentRef(req.agent, req.t3codeThreadId, req.sessionId)
+				: null;
 			const before: {
 				scope: MemoryScope;
 				project: string;
+				agentId: number;
 				revokeNotice: MemoryBridgeNotice | null;
 			} = {
 				scope: MemoryScope.UNSPECIFIED,
 				project: "",
+				agentId: 0,
 				revokeNotice: null,
 			};
 			const updated = ctrl.store.memories.change(req.id, "edited", by, (item) => {
 				if (item.scope === MemoryScope.PROJECT) {
 					inProject("memory", item.id, item.project, project, by);
+				} else if (item.scope === MemoryScope.AGENT) {
+					inAgent(item, callerAgent, by);
 				}
 				checkMemoryRevision(item, req.ifRevision);
 
 				before.scope = item.scope;
 				before.project = item.project;
-				const wasProject = item.scope === MemoryScope.PROJECT;
+				before.agentId = item.agentId;
+				const wasNonGlobal = item.scope !== MemoryScope.GLOBAL;
 
 				if (req.global) {
 					item.scope = MemoryScope.GLOBAL;
 					item.project = "";
+					item.agentId = 0;
+					item.agentSlug = "";
 					item.repo = "";
+				} else if (targetAgent) {
+					const agentChanged = item.scope !== MemoryScope.AGENT || item.agentId !== targetAgent.id;
+					if (agentChanged && item.state === MemoryState.APPROVED) {
+						before.revokeNotice = buildMemoryBridgeNotice(item, "unscoped", {
+							authorThreadId,
+							includeSupersedes: false,
+						});
+					}
+					item.scope = MemoryScope.AGENT;
+					item.project = "";
+					item.repo = "";
+					item.agentId = targetAgent.id;
+					item.agentSlug = targetAgent.slug;
 				} else if (req.project) {
 					const targetProj = ctrl.store.projects.get(req.project);
 					const projectChanged =
@@ -566,17 +814,19 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 					}
 					item.scope = MemoryScope.PROJECT;
 					item.project = targetProj.name;
+					item.agentId = 0;
+					item.agentSlug = "";
 					if (req.repo !== undefined) {
 						item.repo = req.repo.trim() ? projectRepo(targetProj, req.repo.trim(), "") : "";
 					} else if (projectChanged && item.repo && !targetProj.repos.includes(item.repo)) {
 						item.repo = "";
 					}
 				} else if (req.repo !== undefined) {
-					if (item.scope === MemoryScope.GLOBAL) {
+					if (item.scope === MemoryScope.GLOBAL || item.scope === MemoryScope.AGENT) {
 						if (req.repo.trim()) {
 							throw hotbedError(
 								ErrorCode.InvalidArgs,
-								"a global memory cannot be scoped to a repo",
+								`a ${item.scope === MemoryScope.AGENT ? "persistent-agent" : "global"} memory cannot be scoped to a repo`,
 							);
 						}
 						item.repo = "";
@@ -598,7 +848,7 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 				}
 
 				item.edited = by;
-				if (wasProject && item.scope === MemoryScope.GLOBAL) {
+				if (wasNonGlobal && item.scope === MemoryScope.GLOBAL) {
 					return "promoted";
 				}
 			});
@@ -610,15 +860,21 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 				ctrl.questionBridge?.broadcastMemory(before.revokeNotice);
 			}
 			if (updated.state === MemoryState.APPROVED) {
-				if (before.scope === MemoryScope.PROJECT && updated.scope === MemoryScope.GLOBAL) {
+				if (before.scope !== MemoryScope.GLOBAL && updated.scope === MemoryScope.GLOBAL) {
 					notifyLiveT3Sessions(updated, "promoted", {
 						authorThreadId,
-						excludeProject: before.project,
+						excludeProject: before.scope === MemoryScope.PROJECT ? before.project : undefined,
 					});
 				} else if (
-					before.scope === MemoryScope.PROJECT &&
+					before.scope !== MemoryScope.GLOBAL &&
 					updated.scope === MemoryScope.PROJECT &&
-					before.project !== updated.project
+					(before.scope !== MemoryScope.PROJECT || before.project !== updated.project)
+				) {
+					notifyLiveT3Sessions(updated, "moved", { authorThreadId });
+				} else if (
+					before.scope !== MemoryScope.GLOBAL &&
+					updated.scope === MemoryScope.AGENT &&
+					(before.scope !== MemoryScope.AGENT || before.agentId !== updated.agentId)
 				) {
 					notifyLiveT3Sessions(updated, "moved", { authorThreadId });
 				}
@@ -629,17 +885,20 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 		archiveMemory(req, ctx) {
 			const reason = req.reason.trim();
 			const { by, project } = ctrl.userStamp(getCaller(ctx.values), req.sessionId, reason);
-			if (by.actorKind === ActorKind.AGENT && !reason) {
-				throw hotbedError(
-					ErrorCode.InvalidArgs,
-					"give --reason explaining why this memory is being archived",
-				).withSuggestion('pass --reason "..."');
-			}
-			const authorThreadId = callerT3ThreadId(req.sessionId);
+			const authorThreadId = callerT3ThreadId(req.sessionId, req.t3codeThreadId);
+			const callerAgent = resolveCallerAgent(req.t3codeThreadId, req.sessionId);
 			const rev: { notice: MemoryBridgeNotice | null } = { notice: null };
 			const archived = ctrl.store.memories.change(req.id, "archived", by, (item) => {
 				if (item.scope === MemoryScope.PROJECT) {
 					inProject("memory", item.id, item.project, project, by);
+				} else if (item.scope === MemoryScope.AGENT) {
+					inAgent(item, callerAgent, by);
+				}
+				if (item.scope !== MemoryScope.AGENT && by.actorKind === ActorKind.AGENT && !reason) {
+					throw hotbedError(
+						ErrorCode.InvalidArgs,
+						"give --reason explaining why this memory is being archived",
+					).withSuggestion('pass --reason "..."');
 				}
 				checkMemoryRevision(item, req.ifRevision);
 				if (item.state !== MemoryState.APPROVED) {
@@ -668,6 +927,7 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 
 		restoreMemory(req, ctx) {
 			const { by, project } = ctrl.userStamp(getCaller(ctx.values), req.sessionId, "");
+			const callerAgent = resolveCallerAgent(req.t3codeThreadId, req.sessionId);
 			const before: { state: MemoryState; archivedAt: bigint } = {
 				state: MemoryState.UNSPECIFIED,
 				archivedAt: 0n,
@@ -675,6 +935,8 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 			const restored = ctrl.store.memories.change(req.id, "restored", by, (item) => {
 				if (item.scope === MemoryScope.PROJECT) {
 					inProject("memory", item.id, item.project, project, by);
+				} else if (item.scope === MemoryScope.AGENT) {
+					inAgent(item, callerAgent, by);
 				}
 				checkMemoryRevision(item, req.ifRevision);
 				if (
@@ -694,7 +956,7 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 				item.decided = by;
 			});
 			notifyLiveT3Sessions(restored, "restored", {
-				authorThreadId: callerT3ThreadId(req.sessionId),
+				authorThreadId: callerT3ThreadId(req.sessionId, req.t3codeThreadId),
 				minStartedAt:
 					before.state === MemoryState.ARCHIVED && before.archivedAt > 0n
 						? before.archivedAt
@@ -705,11 +967,14 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 
 		deleteMemory(req, ctx) {
 			const { by, project } = ctrl.userStamp(getCaller(ctx.values), req.sessionId, "");
-			const authorThreadId = callerT3ThreadId(req.sessionId);
+			const authorThreadId = callerT3ThreadId(req.sessionId, req.t3codeThreadId);
+			const callerAgent = resolveCallerAgent(req.t3codeThreadId, req.sessionId);
 			const rev: { notice: MemoryBridgeNotice | null } = { notice: null };
 			const deleted = ctrl.store.memories.delete(req.id, (item) => {
 				if (item.scope === MemoryScope.PROJECT) {
 					inProject("memory", item.id, item.project, project, by);
+				} else if (item.scope === MemoryScope.AGENT) {
+					inAgent(item, callerAgent, by);
 				}
 				checkMemoryRevision(item, req.ifRevision);
 				rev.notice = buildMemoryBridgeNotice(item, "deleted", {
@@ -728,6 +993,7 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 
 		moveMemory(req, ctx) {
 			const { by, project } = ctrl.userStamp(getCaller(ctx.values), req.sessionId, "");
+			const callerAgent = resolveCallerAgent(req.t3codeThreadId, req.sessionId);
 			let place: { before?: number; first?: boolean } = {};
 			if (req.place.case === "before") {
 				if (req.place.value === req.id) {
@@ -745,6 +1011,8 @@ export function createMemoryService(ctrl: ControllerContext): ServiceImpl<typeof
 			return ctrl.store.memories.move(req.id, place, by, (m, before) => {
 				if (m.scope === MemoryScope.PROJECT) {
 					inProject("memory", m.id, m.project, project, by);
+				} else if (m.scope === MemoryScope.AGENT) {
+					inAgent(m, callerAgent, by);
 				}
 				if (m.state !== MemoryState.APPROVED) {
 					throw hotbedError(

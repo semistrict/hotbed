@@ -39,8 +39,31 @@ const stateName = (s: MemoryState): string => enumName(MemoryStateSchema, s);
 
 const TRAIL = { table: "memory_changes", key: "memory_id" };
 
-const MEMORY_SELECT = `SELECT m.id, m.rank, COALESCE(p.name, '') AS project, m.doc
-	 FROM memories m LEFT JOIN projects p ON p.id = m.project_id`;
+const MEMORY_SELECT = `SELECT m.id, m.rank, COALESCE(p.name, '') AS project, COALESCE(m.agent_id, 0) AS agent_id, COALESCE(a.slug, '') AS agent_slug, m.doc
+	 FROM memories m
+	 LEFT JOIN projects p ON p.id = m.project_id
+	 LEFT JOIN persistent_agents a ON a.id = m.agent_id`;
+
+export function agentScopeKey(agentId: number): string {
+	return `agent:${agentId}`;
+}
+
+function scopeKeyOf(m: { scope: MemoryScope; project: string; agentId: number }): string {
+	if (m.scope === MemoryScope.PROJECT) return m.project;
+	if (m.scope === MemoryScope.AGENT && m.agentId > 0) return agentScopeKey(m.agentId);
+	return "";
+}
+
+function scopeLabelOf(m: {
+	scope: MemoryScope;
+	project: string;
+	agentId: number;
+	agentSlug?: string;
+}): string {
+	if (m.scope === MemoryScope.AGENT) return `agent ${m.agentSlug || `#${m.agentId}`}`;
+	if (m.scope === MemoryScope.PROJECT && m.project) return `project ${m.project}`;
+	return "global";
+}
 
 function memorySearchText(c?: MemoryContent): string {
 	if (!c) return "";
@@ -76,14 +99,24 @@ export class MemoryStore {
 		return m.scope === MemoryScope.PROJECT ? this.projects.idByName(m.project) : null;
 	}
 
+	private agentIdOf(m: { scope: MemoryScope; agentId: number }): number | null {
+		return m.scope === MemoryScope.AGENT && m.agentId > 0 ? m.agentId : null;
+	}
+
 	// Every session start lists these summaries, so they bound what memory
 	// costs each session's context.
 	static readonly BRIEFING_MAX_COUNT = 40;
 	static readonly BRIEFING_MAX_BYTES = 8192;
+	// Agent-scoped memories are private to one persistent agent (costing other
+	// sessions nothing), so each persistent agent gets its own generous budget.
+	static readonly AGENT_BRIEFING_MAX_COUNT = 80;
+	static readonly AGENT_BRIEFING_MAX_BYTES = 16384;
 
 	propose(opts: {
 		scope: MemoryScope;
 		project: string;
+		agentId?: number;
+		agentSlug?: string;
 		repo: string;
 		content: MemoryContent;
 		supersedesIds: number[];
@@ -91,12 +124,17 @@ export class MemoryStore {
 		by: Stamp;
 	}): Memory {
 		return this.sql.tx(() => {
+			const agentId = opts.scope === MemoryScope.AGENT ? (opts.agentId ?? 0) : 0;
+			const agentSlug = opts.scope === MemoryScope.AGENT ? (opts.agentSlug ?? "") : "";
 			const pid = this.projectIdOf(opts);
-			const scopeKey = opts.scope === MemoryScope.PROJECT ? opts.project : "";
+			const aid = this.agentIdOf({ scope: opts.scope, agentId });
+			const scopeKey = scopeKeyOf({ scope: opts.scope, project: opts.project, agentId });
 			const top = topRank(this.sql, this.ranked);
 			const item = create(MemorySchema, {
 				scope: opts.scope,
-				project: scopeKey,
+				project: opts.scope === MemoryScope.PROJECT ? opts.project : "",
+				agentId,
+				agentSlug,
 				repo: opts.repo,
 				content: opts.content,
 				state: MemoryState.APPROVED,
@@ -124,7 +162,7 @@ export class MemoryStore {
 			// Guard against duplicate active slugs unless that memory is being superseded.
 			const existingSlug = this.findApprovedByScopeSlug(scopeKey, opts.content.slug);
 			if (existingSlug && !opts.supersedesIds.includes(existingSlug.id)) {
-				const where = scopeKey ? `project ${scopeKey}` : "global";
+				const where = scopeLabelOf(item);
 				throw hotbedError(
 					ErrorCode.Conflict,
 					`an approved memory #${existingSlug.id} already uses slug "${opts.content.slug}" in ${where}`,
@@ -136,9 +174,10 @@ export class MemoryStore {
 			// Insert initially in PROPOSED state so we obtain item.id before freeing
 			// superseded targets' slugs in the unique approved-slug index.
 			item.id = this.sql.insert(
-				`INSERT INTO memories (project_id, scope_key, repo, slug, state, rank, proposed_by, proposed_at, updated_at, search_text, doc)
-				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')`,
+				`INSERT INTO memories (project_id, agent_id, scope_key, repo, slug, state, rank, proposed_by, proposed_at, updated_at, search_text, doc)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')`,
 				pid,
+				aid,
 				scopeKey,
 				opts.repo,
 				opts.content.slug,
@@ -158,11 +197,12 @@ export class MemoryStore {
 					t.supersededBy = item.id;
 					t.updatedAt = opts.by.at;
 					const tpid = this.projectIdOf(t);
-					this.saveRow(t, tpid, "superseded", opts.by);
+					const taid = this.agentIdOf(t);
+					this.saveRow(t, tpid, taid, "superseded", opts.by);
 				}
 				item.rank = minRank;
 			}
-			this.saveRow(item, pid, "created", opts.by);
+			this.saveRow(item, pid, aid, "created", opts.by);
 			return item;
 		});
 	}
@@ -187,8 +227,9 @@ export class MemoryStore {
 			let approved = 0;
 			for (const r of rows) {
 				const item = this.decodeRow(r);
-				const scopeKey = item.scope === MemoryScope.PROJECT ? item.project : "";
+				const scopeKey = scopeKeyOf(item);
 				const pid = this.projectIdOf(item);
+				const aid = this.agentIdOf(item);
 				const by =
 					item.proposed ??
 					create(StampSchema, {
@@ -211,7 +252,8 @@ export class MemoryStore {
 					target.supersededBy = item.id;
 					target.updatedAt = by.at;
 					const tpid = this.projectIdOf(target);
-					this.saveRow(target, tpid, "superseded", by);
+					const taid = this.agentIdOf(target);
+					this.saveRow(target, tpid, taid, "superseded", by);
 				}
 				if (minRank !== null) {
 					item.rank = minRank;
@@ -232,7 +274,7 @@ export class MemoryStore {
 				item.state = MemoryState.APPROVED;
 				item.decided = by;
 				item.updatedAt = by.at;
-				this.saveRow(item, pid, "approved", by);
+				this.saveRow(item, pid, aid, "approved", by);
 				approved++;
 			}
 			return approved;
@@ -297,6 +339,8 @@ export class MemoryStore {
 		scope: MemoryScope;
 		project: string;
 		allProjects: boolean;
+		agentId?: number;
+		selfAgentId?: number;
 		tag: string;
 		query: string;
 		order: MemoryOrder;
@@ -313,8 +357,11 @@ export class MemoryStore {
 		const clauses: string[] = [`m.state IN (${ph})`];
 		const args: unknown[] = [...states];
 
-		if (filter.scope === MemoryScope.GLOBAL) {
-			clauses.push("m.project_id IS NULL");
+		if (filter.agentId && filter.agentId > 0) {
+			clauses.push("m.agent_id = ?");
+			args.push(filter.agentId);
+		} else if (filter.scope === MemoryScope.GLOBAL) {
+			clauses.push("m.project_id IS NULL AND m.agent_id IS NULL");
 		} else if (filter.scope === MemoryScope.PROJECT) {
 			if (filter.allProjects) {
 				clauses.push("m.project_id IS NOT NULL");
@@ -322,13 +369,19 @@ export class MemoryStore {
 				clauses.push("m.scope_key = ?");
 				args.push(filter.project);
 			}
+		} else if (filter.scope === MemoryScope.AGENT) {
+			clauses.push("m.agent_id IS NOT NULL");
 		} else if (!filter.allProjects) {
+			const scopeOr: string[] = ["m.scope_key = ''"];
 			if (filter.project) {
-				clauses.push("(m.scope_key = '' OR m.scope_key = ?)");
+				scopeOr.push("m.scope_key = ?");
 				args.push(filter.project);
-			} else {
-				clauses.push("m.scope_key = ''");
 			}
+			if (filter.selfAgentId && filter.selfAgentId > 0) {
+				scopeOr.push("m.agent_id = ?");
+				args.push(filter.selfAgentId);
+			}
+			clauses.push(`(${scopeOr.join(" OR ")})`);
 		}
 
 		const q = filter.query.trim().toLowerCase();
@@ -381,31 +434,19 @@ export class MemoryStore {
 		return { memories, total };
 	}
 
-	/**
-	 * The startup index for `project` (global + that project): the summaries a
-	 * session start lists under the count/byte caps, how many it omits, and
-	 * the budget those add up to. The one place the caps are applied, so the
-	 * briefing and the cockpit's budget bar cannot disagree.
-	 */
-	private startupIndex(project: string): {
+	private packStartupRows(
+		approvedRows: Row[],
+		maxCount: number,
+		maxBytes: number,
+	): {
 		entries: MemoryIndexEntry[];
 		budget: MemoryBudget;
 		totalApproved: number;
 	} {
-		const approvedRows = this.sql
-			.exec(
-				`${MEMORY_SELECT}
-				 WHERE m.state = ? AND (m.scope_key = '' OR m.scope_key = ?)
-				 ORDER BY m.rank ASC, m.updated_at DESC, m.id DESC`,
-				stateName(MemoryState.APPROVED),
-				project,
-			)
-			.toArray();
-
 		const entries: MemoryIndexEntry[] = [];
 		const budget = create(MemoryBudgetSchema, {
-			maxCount: MemoryStore.BRIEFING_MAX_COUNT,
-			maxBytes: MemoryStore.BRIEFING_MAX_BYTES,
+			maxCount,
+			maxBytes,
 		});
 		const enc = new TextEncoder();
 
@@ -427,6 +468,8 @@ export class MemoryStore {
 					slug: c.slug,
 					scope: m.scope,
 					project: m.project,
+					agentId: m.agentId,
+					agentSlug: m.agentSlug,
 					repo: m.repo,
 					summary: c.summary,
 					revision: m.revision,
@@ -440,9 +483,86 @@ export class MemoryStore {
 		return { entries, budget, totalApproved: approvedRows.length };
 	}
 
+	/**
+	 * The startup index for `project` (global + that project): the summaries a
+	 * session start lists under the count/byte caps, how many it omits, and
+	 * the budget those add up to. The one place the caps are applied, so the
+	 * briefing and the cockpit's budget bar cannot disagree.
+	 */
+	private startupIndex(project: string): {
+		entries: MemoryIndexEntry[];
+		budget: MemoryBudget;
+		totalApproved: number;
+	} {
+		const approvedRows = this.sql
+			.exec(
+				`${MEMORY_SELECT}
+				 WHERE m.state = ? AND (m.scope_key = '' OR m.scope_key = ?)
+				 ORDER BY m.rank ASC, m.updated_at DESC, m.id DESC`,
+				stateName(MemoryState.APPROVED),
+				project,
+			)
+			.toArray();
+		return this.packStartupRows(
+			approvedRows,
+			MemoryStore.BRIEFING_MAX_COUNT,
+			MemoryStore.BRIEFING_MAX_BYTES,
+		);
+	}
+
+	private agentStartupIndex(agentId: number): {
+		entries: MemoryIndexEntry[];
+		budget: MemoryBudget;
+		totalApproved: number;
+	} {
+		if (agentId <= 0) {
+			return {
+				entries: [],
+				budget: create(MemoryBudgetSchema, {
+					maxCount: MemoryStore.AGENT_BRIEFING_MAX_COUNT,
+					maxBytes: MemoryStore.AGENT_BRIEFING_MAX_BYTES,
+				}),
+				totalApproved: 0,
+			};
+		}
+		const approvedRows = this.sql
+			.exec(
+				`${MEMORY_SELECT}
+				 WHERE m.state = ? AND m.agent_id = ?
+				 ORDER BY m.rank ASC, m.updated_at DESC, m.id DESC`,
+				stateName(MemoryState.APPROVED),
+				agentId,
+			)
+			.toArray();
+		return this.packStartupRows(
+			approvedRows,
+			MemoryStore.AGENT_BRIEFING_MAX_COUNT,
+			MemoryStore.AGENT_BRIEFING_MAX_BYTES,
+		);
+	}
+
 	/** What a session start for `project` recalls, within the startup caps. */
 	startupBudget(project: string): MemoryBudget {
 		return this.startupIndex(project).budget;
+	}
+
+	/** What a persistent agent's session start recalls of its own memories. */
+	agentStartupBudget(agentId: number): MemoryBudget {
+		return this.agentStartupIndex(agentId).budget;
+	}
+
+	/** Number of active memories scoped to `agentId`. */
+	countApprovedForAgent(agentId: number): number {
+		if (agentId <= 0) return 0;
+		return num(
+			this.sql
+				.exec(
+					`SELECT COUNT(*) AS cnt FROM memories WHERE state = ? AND agent_id = ?`,
+					stateName(MemoryState.APPROVED),
+					agentId,
+				)
+				.one().cnt,
+		);
 	}
 
 	/**
@@ -455,8 +575,18 @@ export class MemoryStore {
 		return entries.find((e) => e.id === memoryId) ?? null;
 	}
 
-	briefing(project: string): MemoryBriefing {
+	/**
+	 * Returns the MemoryIndexEntry for memoryId if persistent agent `agentId`
+	 * would receive it in its startup briefing (within agent startup caps).
+	 */
+	agentStartupEntryFor(agentId: number, memoryId: number): MemoryIndexEntry | null {
+		const { entries } = this.agentStartupIndex(agentId);
+		return entries.find((e) => e.id === memoryId) ?? null;
+	}
+
+	briefing(project: string, agentId = 0): MemoryBriefing {
 		const { entries, budget, totalApproved } = this.startupIndex(project);
+		const agentIdx = this.agentStartupIndex(agentId);
 		const pendingProposals = num(
 			this.sql
 				.exec(
@@ -473,6 +603,9 @@ export class MemoryStore {
 			omitted: budget.omitted,
 			totalApproved,
 			pendingProposals,
+			agentEntries: agentIdx.entries,
+			agentOmitted: agentIdx.budget.omitted,
+			agentTotalApproved: agentIdx.totalApproved,
 		});
 	}
 
@@ -527,13 +660,14 @@ export class MemoryStore {
 	): Memory {
 		const item = this.get(id);
 		const label = edit(item) || what;
-		const scopeKey = item.scope === MemoryScope.PROJECT ? item.project : "";
+		const scopeKey = scopeKeyOf(item);
 		const pid = this.projectIdOf(item);
+		const aid = this.agentIdOf(item);
 		if (item.state === MemoryState.APPROVED) {
 			const slug = item.content?.slug ?? "";
 			const conflict = this.findApprovedByScopeSlug(scopeKey, slug);
 			if (conflict && conflict.id !== item.id) {
-				const where = scopeKey ? `project ${scopeKey}` : "global";
+				const where = scopeLabelOf(item);
 				throw hotbedError(
 					ErrorCode.Conflict,
 					`an approved memory #${conflict.id} already uses slug "${slug}" in ${where}`,
@@ -541,24 +675,32 @@ export class MemoryStore {
 			}
 		}
 		if (label !== "moved") item.updatedAt = by.at;
-		this.saveRow(item, pid, label, by);
+		this.saveRow(item, pid, aid, label, by);
 		return item;
 	}
 
-	private saveRow(item: Memory, pid: number | null, what: string, by: Stamp): void {
+	private saveRow(
+		item: Memory,
+		pid: number | null,
+		aid: number | null,
+		what: string,
+		by: Stamp,
+	): void {
 		item.revision += 1n;
-		const scopeKey = item.scope === MemoryScope.PROJECT ? item.project : "";
+		const scopeKey = scopeKeyOf(item);
 		const stored = clone(MemorySchema, item);
 		stored.rank = 0n;
 		stored.history = [];
 		stored.project = "";
+		stored.agentSlug = "";
 		stored.reminder = undefined;
 		stored.cockpitUrl = "";
 		this.sql.exec(
 			`UPDATE memories
-			 SET project_id = ?, scope_key = ?, repo = ?, slug = ?, state = ?, rank = ?, updated_at = ?, search_text = ?, doc = ?
+			 SET project_id = ?, agent_id = ?, scope_key = ?, repo = ?, slug = ?, state = ?, rank = ?, updated_at = ?, search_text = ?, doc = ?
 			 WHERE id = ?`,
 			pid,
+			aid,
 			scopeKey,
 			item.repo,
 			item.content?.slug ?? "",
@@ -571,6 +713,7 @@ export class MemoryStore {
 		);
 		stored.rank = item.rank;
 		stored.project = item.project;
+		stored.agentSlug = item.agentSlug;
 		appendAuditChange(this.sql, TRAIL, item.id, what, by, marshal(MemorySchema, stored));
 	}
 
@@ -579,6 +722,8 @@ export class MemoryStore {
 		m.id = num(r.id);
 		m.rank = big(r.rank);
 		m.project = str(r.project);
+		m.agentId = num(r.agent_id);
+		m.agentSlug = str(r.agent_slug);
 		return m;
 	}
 }

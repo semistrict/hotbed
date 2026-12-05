@@ -15,6 +15,7 @@ import {
   MEMORY_ORDER_FROM_SLUG,
   MemoryScope,
   MemoryState,
+  PersistentAgentState,
   placeBefore,
   projectScope,
   type ListMemoriesResponse,
@@ -38,7 +39,7 @@ import { PageTitle } from "../components/PageTitle";
 
 export interface MemoriesSearch {
   tab?: MemoryTab;
-  scope?: "all" | "global" | "project";
+  scope?: "all" | "global" | "project" | "agent";
   sort?: MemoryOrderSlug;
   q?: string;
 }
@@ -69,6 +70,7 @@ const STATE_TAG: Record<MemoryState, { text: string; className: string }> = {
 
 const ALL_REPOS = "__all_repos__";
 const GLOBAL = "__global__";
+const AGENT_SCOPE_PREFIX = "__agent__:";
 
 function useSettleMemories() {
   const qc = useQueryClient();
@@ -155,13 +157,20 @@ function MemoriesView({ s }: { s: Snapshot }) {
   }, [searchInput, queryText, navigate, search, tab]);
 
   const scopeFilter =
-    scopeSlug === "global" ? MemoryScope.GLOBAL : scopeSlug === "project" ? MemoryScope.PROJECT : MemoryScope.UNSPECIFIED;
+    scopeSlug === "global"
+      ? MemoryScope.GLOBAL
+      : scopeSlug === "project"
+        ? MemoryScope.PROJECT
+        : scopeSlug === "agent"
+          ? MemoryScope.AGENT
+          : MemoryScope.UNSPECIFIED;
 
   const scopeFilterItems = useMemo(
     () => [
       { value: "all", label: project ? `global + ${project}` : "all scopes" },
       { value: "global", label: "global" },
       { value: "project", label: project ?? "projects" },
+      { value: "agent", label: "persistent agents" },
     ],
     [project],
   );
@@ -179,8 +188,9 @@ function MemoriesView({ s }: { s: Snapshot }) {
     queryKey: key,
     queryFn: () =>
       clients.memories.listMemories({
-        // Global memories belong to no project.
-        projectScope: scopeFilter === MemoryScope.GLOBAL ? { case: undefined } : projectScope(project),
+        // Global and persistent-agent memories belong to no project filter.
+        projectScope:
+          scopeFilter === MemoryScope.GLOBAL || scopeFilter === MemoryScope.AGENT ? { case: undefined } : projectScope(project),
         scope: scopeFilter,
         states: MEMORY_TAB_STATES[tab],
         query: queryText,
@@ -264,7 +274,7 @@ function MemoriesView({ s }: { s: Snapshot }) {
               items={scopeFilterItems}
               value={scopeSlug}
               onValueChange={(v) =>
-                v && navigate({ search: { ...search, tab, scope: v === "all" ? undefined : (v as "global" | "project") } })
+                v && navigate({ search: { ...search, tab, scope: v === "all" ? undefined : (v as "global" | "project" | "agent") } })
               }
             >
               <SelectTrigger size="sm" aria-label="Filter by scope" className="bg-card font-mono text-[11.5px] text-foreground">
@@ -414,7 +424,8 @@ function MemoryCard({
   const busy = promote.isPending || archive.isPending || restore.isPending || remove.isPending;
   const actionError = promote.error ?? archive.error ?? restore.error ?? remove.error;
   const muted = m.state === MemoryState.ARCHIVED || m.state === MemoryState.WITHDRAWN || m.state === MemoryState.SUPERSEDED;
-  const isProjectScoped = m.scope === MemoryScope.PROJECT && m.project !== "";
+  const canPromoteToGlobal =
+    (m.scope === MemoryScope.PROJECT && m.project !== "") || (m.scope === MemoryScope.AGENT && m.agentId > 0);
 
   return (
     <Card delay={delay} className={muted ? "opacity-75" : ""}>
@@ -432,7 +443,15 @@ function MemoryCard({
               </Link>
             )}
             <span className="font-mono text-[10.5px] text-faint">#{m.id}</span>
-            {m.scope === MemoryScope.GLOBAL || !m.project ? (
+            {m.scope === MemoryScope.AGENT && m.agentId > 0 ? (
+              <Link
+                to="/agents/$id"
+                params={{ id: String(m.agentId) }}
+                className="rounded-md border border-primary/40 bg-primary/10 px-1.5 py-px font-mono text-[10px] text-primary hover:underline"
+              >
+                agent:{m.agentSlug || `#${m.agentId}`}
+              </Link>
+            ) : m.scope === MemoryScope.GLOBAL || !m.project ? (
               <span className="rounded-md border border-frost/40 bg-frost-wash px-1.5 py-px font-mono text-[10px] text-frost">global</span>
             ) : (
               <ProjectTag name={m.project} />
@@ -542,7 +561,7 @@ function MemoryCard({
 
               {m.state === MemoryState.APPROVED && (
                 <>
-                  {isProjectScoped && (
+                  {canPromoteToGlobal && (
                     <Button
                       type="button"
                       size="xs"
@@ -644,10 +663,16 @@ interface MemoryDraft {
 
 function draftOfMemory(m: Memory): MemoryDraft {
   const c = m.content;
+  const scope =
+    m.scope === MemoryScope.AGENT && m.agentId > 0
+      ? `${AGENT_SCOPE_PREFIX}${m.agentId}`
+      : m.scope === MemoryScope.GLOBAL || !m.project
+        ? GLOBAL
+        : m.project;
   return {
     slug: c?.slug ?? "",
     title: c?.title ?? "",
-    scope: m.scope === MemoryScope.GLOBAL || !m.project ? GLOBAL : m.project,
+    scope,
     repo: m.repo || ALL_REPOS,
     summary: c?.summary ?? "",
     body: c?.body ?? "",
@@ -674,8 +699,15 @@ function MemoryForm(
   const [preview, setPreview] = useState(false);
   const set = (patch: Partial<MemoryDraft>) => setD((prev) => ({ ...prev, ...patch }));
 
+  const agentsQuery = useQuery({
+    queryKey: ["agents", "memory-scope-picker"],
+    queryFn: () => clients.agents.listAgents({ states: [PersistentAgentState.ACTIVE, PersistentAgentState.ARCHIVED] }),
+  });
+
   const isGlobal = d.scope === GLOBAL;
-  const projectRepos = isGlobal ? [] : (s.projects.find((p) => p.name === d.scope)?.repos ?? []);
+  const isAgent = d.scope.startsWith(AGENT_SCOPE_PREFIX);
+  const agentRef = isAgent ? d.scope.slice(AGENT_SCOPE_PREFIX.length) : "";
+  const projectRepos = isGlobal || isAgent ? [] : (s.projects.find((p) => p.name === d.scope)?.repos ?? []);
   const maxSummary = 280;
   const summaryLen = Array.from(d.summary).length;
   const summaryTooLong = summaryLen > maxSummary;
@@ -685,7 +717,7 @@ function MemoryForm(
 
   // A repo stays chosen only while the newly chosen project still has it.
   const chooseScope = (scope: string) => {
-    const repos = scope === GLOBAL ? [] : (s.projects.find((p) => p.name === scope)?.repos ?? []);
+    const repos = scope === GLOBAL || scope.startsWith(AGENT_SCOPE_PREFIX) ? [] : (s.projects.find((p) => p.name === scope)?.repos ?? []);
     set({ scope, repo: repos.includes(d.repo) ? d.repo : ALL_REPOS });
   };
 
@@ -701,16 +733,21 @@ function MemoryForm(
           .map((t) => t.trim().toLowerCase())
           .filter(Boolean),
       };
-      const where = { global: isGlobal, project: isGlobal ? "" : d.scope, rationale: d.rationale.trim() };
+      const where = {
+        global: isGlobal,
+        project: isGlobal || isAgent ? "" : d.scope,
+        agent: isAgent ? agentRef : "",
+        rationale: d.rationale.trim(),
+      };
       const repo = d.repo === ALL_REPOS ? "" : d.repo;
       return props.mode === "create"
-        ? clients.memories.proposeMemory({ content, ...where, repo: isGlobal ? "" : repo })
+        ? clients.memories.proposeMemory({ content, ...where, repo: isGlobal || isAgent ? "" : repo })
         : clients.memories.reviseMemory({
             id: props.memory.id,
             content,
             replaceContent: true,
             ...where,
-            repo: isGlobal ? undefined : repo,
+            repo: isGlobal || isAgent ? undefined : repo,
             ifRevision: props.memory.revision,
           });
     },
@@ -718,7 +755,14 @@ function MemoryForm(
     onSettled: settle,
   });
 
-  const scopeItems = [{ value: GLOBAL, label: "Global (all projects)" }, ...s.projects.map((p) => ({ value: p.name, label: `Project: ${p.name}` }))];
+  const scopeItems = [
+    { value: GLOBAL, label: "Global (all projects)" },
+    ...s.projects.map((p) => ({ value: p.name, label: `Project: ${p.name}` })),
+    ...(agentsQuery.data?.agents ?? []).map((a) => ({
+      value: `${AGENT_SCOPE_PREFIX}${a.id}`,
+      label: `Agent: ${a.name} (${a.slug})`,
+    })),
+  ];
   const repoItems = [{ value: ALL_REPOS, label: `All repos in ${d.scope}` }, ...projectRepos.map((r) => ({ value: r, label: remoteName(r) }))];
 
   return (
