@@ -41,11 +41,15 @@ export function issueReminder(): string {
 }
 
 export function compilerCacheReminder(): string {
-	return 'Compiler caches: `ccache` (`$CCACHE_DIR=/work/.hotbed/ccache`, `/usr/lib/ccache` on `PATH`) and `sccache` (`$SCCACHE_DIR=/work/.hotbed/sccache`, wired via Cargo config) are preconfigured and shared across nodes via CladeFS base capture. Distributed builds (REAPI v2 + R2 CAS) are exposed at `$HOTBED_REAPI_ADDRESS` (`127.0.0.1:8980`, `$SISO_REAPI_ADDRESS`, `$HOTBED_BAZELRC`) for `siso`/`bazel`/`buck2` (`hotbed reapi status`). For custom/bundled toolchains (e.g. GN `cc_wrapper="ccache"`, CMake `-DCMAKE_*_COMPILER_LAUNCHER=ccache`), keep the default `$CCACHE_DIR`/`$SCCACHE_DIR`; disable per-command with `CCACHE_DISABLE=1` or `RUSTC_WRAPPER=""`, and run `hotbed workspace capture` to publish a warmed workspace immediately.';
+	return 'Compiler caches: `ccache` (`$CCACHE_DIR=/work/.hotbed/ccache`, `/usr/lib/ccache` on `PATH`) and `sccache` (`$SCCACHE_DIR=/work/.hotbed/sccache`, wired via Cargo config) are preconfigured and shared across nodes via CladeFS base capture. For custom/bundled toolchains (e.g. GN `cc_wrapper="ccache"`, CMake `-DCMAKE_*_COMPILER_LAUNCHER=ccache`), keep the default `$CCACHE_DIR`/`$SCCACHE_DIR`; disable per-command with `CCACHE_DISABLE=1` or `RUSTC_WRAPPER=""`, and run `hotbed workspace capture` to publish a warmed workspace immediately.';
+}
+
+export function distributedBuildsReminder(): string {
+	return 'Distributed builds (REAPI v2 + CladeFS Packed CAS & EROFS): for large `siso`, `bazel`, or `buck2` builds (e.g. Chromium), use Hotbed\'s built-in REAPI v2 cluster instead of building locally inside one VM — endpoint `$HOTBED_REAPI_ADDRESS` (`127.0.0.1:8980`, zero credentials inside the VM). Pass `siso ninja -strict_remote -reapi_address "$HOTBED_REAPI_ADDRESS" -reapi_insecure -reapi_instance "$HOTBED_REAPI_INSTANCE"` for `siso`, or `bazel --bazelrc="$HOTBED_BAZELRC" build --config=hotbed //...` for Bazel; inspect fleet slots and `[packed-cas]` workers with `hotbed reapi status`.';
 }
 
 export function sessionStartReminder(p?: Project | null): string {
-	return `${setupStepsReminder(p)}\n${compilerCacheReminder()}\n${memorySavingReminder()}\n${issueReminder()}`;
+	return `${setupStepsReminder(p)}\n${compilerCacheReminder()}\n${distributedBuildsReminder()}\n${memorySavingReminder()}\n${issueReminder()}`;
 }
 
 function reviewVersionCmd(r: Review): string {
