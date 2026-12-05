@@ -15,7 +15,8 @@ import { PageTitle } from "../components/PageTitle";
 import { Card, Empty, StatTile } from "../components/Panel";
 import { ProjectTag } from "../components/ProjectTag";
 import { SessionLink } from "../components/SessionLink";
-import { bytes, duration, hhmm } from "../lib/format";
+import { formatCIETA, durationMs, liveElapsedMs, useNow } from "../lib/ciTiming";
+import { bytes, hhmm } from "../lib/format";
 import { useProject } from "../lib/project";
 
 const SAMPLE_WORKFLOW = `name: CI
@@ -153,6 +154,7 @@ export function CIPage() {
   const workflows: CIWorkflow[] = wfData?.workflows ?? [];
   const runs: CIRun[] = data?.runs ?? [];
   const active = runs.filter((r) => r.status === "running" || r.status === "queued").length;
+  const nowMs = useNow(active > 0);
   const passed = runs.filter((r) => r.conclusion === "success").length;
   const failed = runs.filter((r) => r.conclusion === "failure").length;
   const completedDurs = runs
@@ -295,7 +297,7 @@ export function CIPage() {
         <StatTile label="Registered Workflows" value={workflows.length} foot={`${workflows.reduce((s, w) => s + w.matrixJobCount, 0)} matrix jobs`} />
         <StatTile label="Runs" value={runs.length} foot={`${passed} passed, ${failed} failed`} />
         <StatTile label="Active" value={active} tone="ember" foot="live DAGs on fleet" />
-        <StatTile label="Median Duration" value={p50 > 0 ? duration(p50) : "—"} foot="p50 completed wall time" />
+        <StatTile label="Median Duration" value={p50 > 0 ? durationMs(p50) : "—"} foot="p50 completed wall time" />
       </div>
 
       <Card title="Registered Workflows" sub="Registered GitHub Actions workflows ready for manual triggers or automatic cron schedules.">
@@ -361,6 +363,11 @@ export function CIPage() {
                   <TableCell className="font-mono text-xs">
                     {wf.jobCount} jobs ({wf.matrixJobCount} cells)
                     <div className="max-w-xs truncate text-[10px] text-muted-foreground">{wf.jobKeys.join(", ")}</div>
+                    {wf.excludeJobs.length > 0 && (
+                      <div className="mt-0.5 text-[10px] text-amber-600 dark:text-amber-400">
+                        excluded: {wf.excludeJobs.join(", ")}
+                      </div>
+                    )}
                   </TableCell>
                   <TableCell className="font-mono text-xs text-muted-foreground">
                     {wf.nextAt > 0n ? hhmm(Number(wf.nextAt)) : "—"}
@@ -419,42 +426,84 @@ export function CIPage() {
                 <TableHead>Run</TableHead>
                 <TableHead>Workflow</TableHead>
                 <TableHead>Status</TableHead>
+                <TableHead>Jobs</TableHead>
                 <TableHead>Session</TableHead>
                 <TableHead>Ref</TableHead>
-                <TableHead className="text-right">Duration</TableHead>
+                <TableHead className="text-right">Elapsed</TableHead>
+                <TableHead className="text-right">ETA / Ended</TableHead>
                 <TableHead className="text-right">Started</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
-              {runs.map((r) => (
-                <TableRow key={r.id}>
-                  <TableCell className="font-mono text-xs">
-                    <Link to="/ci/$id" params={{ id: r.id }} className="text-primary hover:underline">
-                      {r.id}
-                    </Link>
-                  </TableCell>
-                  <TableCell>
-                    <div className="flex items-center gap-2">
-                      <Link to="/ci/$id" params={{ id: r.id }} className="font-medium hover:underline">
-                        {r.workflowName}
+              {runs.map((r) => {
+                const elapsed = liveElapsedMs(r.status, r.startedAt, r.durationMs, nowMs);
+                const eta = formatCIETA({
+                  status: r.status,
+                  elapsedMs: elapsed,
+                  estimatedTotalMs: Number(r.estimatedDurationMs),
+                  endedAt: Number(r.endedAt),
+                  nowMs,
+                });
+                const isRunning = r.status === "running";
+                return (
+                  <TableRow key={r.id}>
+                    <TableCell className="font-mono text-xs">
+                      <Link to="/ci/$id" params={{ id: r.id }} className="text-primary hover:underline">
+                        {r.id}
                       </Link>
-                      {project === null && r.project && <ProjectTag name={r.project} />}
-                    </div>
-                  </TableCell>
-                  <TableCell>
-                    <Badge variant={ciStatusVariant(r.status, r.conclusion)}>{r.conclusion || r.status}</Badge>
-                  </TableCell>
-                  <TableCell>{r.sessionId ? <SessionLink id={r.sessionId} /> : <span className="text-muted-foreground">—</span>}</TableCell>
-                  <TableCell className="font-mono text-xs text-muted-foreground">
-                    {r.ref.replace(/^refs\/heads\//, "")}
-                    {r.sha ? ` @${r.sha.slice(0, 7)}` : ""}
-                  </TableCell>
-                  <TableCell className="text-right font-mono text-xs">{r.durationMs > 0n ? duration(Number(r.durationMs)) : "—"}</TableCell>
-                  <TableCell className="text-right font-mono text-xs text-muted-foreground">
-                    {r.startedAt > 0n ? hhmm(Number(r.startedAt)) : "—"}
-                  </TableCell>
-                </TableRow>
-              ))}
+                    </TableCell>
+                    <TableCell>
+                      <div className="flex items-center gap-2">
+                        <Link to="/ci/$id" params={{ id: r.id }} className="font-medium hover:underline">
+                          {r.workflowName}
+                        </Link>
+                        {project === null && r.project && <ProjectTag name={r.project} />}
+                      </div>
+                    </TableCell>
+                    <TableCell>
+                      <Badge variant={ciStatusVariant(r.status, r.conclusion)}>{r.conclusion || r.status}</Badge>
+                    </TableCell>
+                    <TableCell className="font-mono text-xs text-muted-foreground">
+                      {r.jobsTotal > 0 ? (
+                        <div>
+                          <span>
+                            {r.jobsCompleted}/{r.jobsTotal}
+                          </span>
+                          {r.jobsRunning > 0 && <span className="ml-1.5 text-primary">{r.jobsRunning} run</span>}
+                          {r.jobsFailed > 0 && <span className="ml-1.5 text-destructive">{r.jobsFailed} fail</span>}
+                        </div>
+                      ) : (
+                        "—"
+                      )}
+                    </TableCell>
+                    <TableCell>{r.sessionId ? <SessionLink id={r.sessionId} /> : <span className="text-muted-foreground">—</span>}</TableCell>
+                    <TableCell className="font-mono text-xs text-muted-foreground">
+                      {r.ref.replace(/^refs\/heads\//, "")}
+                      {r.sha ? ` @${r.sha.slice(0, 7)}` : ""}
+                    </TableCell>
+                    <TableCell className="text-right font-mono text-xs">
+                      <div>{elapsed > 0 ? durationMs(elapsed) : "—"}</div>
+                      {isRunning && eta.progress !== null && (
+                        <div className="ml-auto mt-1 h-1 w-20 overflow-hidden rounded-full bg-muted">
+                          <div
+                            className={`h-full transition-all ${eta.over ? "bg-amber-500" : "bg-primary"}`}
+                            style={{ width: `${Math.round(eta.progress * 100)}%` }}
+                          />
+                        </div>
+                      )}
+                    </TableCell>
+                    <TableCell className="text-right font-mono text-xs">
+                      <div className={eta.over ? "text-amber-600 dark:text-amber-400" : isRunning ? "text-foreground" : "text-muted-foreground"}>
+                        {eta.label}
+                      </div>
+                      {eta.sub && <div className="text-[10px] text-muted-foreground">{eta.sub}</div>}
+                    </TableCell>
+                    <TableCell className="text-right font-mono text-xs text-muted-foreground">
+                      {r.startedAt > 0n ? hhmm(Number(r.startedAt)) : "—"}
+                    </TableCell>
+                  </TableRow>
+                );
+              })}
             </TableBody>
           </Table>
         )}

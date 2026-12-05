@@ -47045,24 +47045,31 @@ func (x *SweepREAPICacheResponse) GetTruncated() bool {
 }
 
 type CIRun struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
-	Project       string                 `protobuf:"bytes,2,opt,name=project,proto3" json:"project,omitempty"`
-	Repo          string                 `protobuf:"bytes,3,opt,name=repo,proto3" json:"repo,omitempty"`
-	WorkflowName  string                 `protobuf:"bytes,4,opt,name=workflow_name,json=workflowName,proto3" json:"workflow_name,omitempty"`
-	WorkflowFile  string                 `protobuf:"bytes,5,opt,name=workflow_file,json=workflowFile,proto3" json:"workflow_file,omitempty"`
-	Ref           string                 `protobuf:"bytes,6,opt,name=ref,proto3" json:"ref,omitempty"`
-	Sha           string                 `protobuf:"bytes,7,opt,name=sha,proto3" json:"sha,omitempty"`
-	Event         string                 `protobuf:"bytes,8,opt,name=event,proto3" json:"event,omitempty"`
-	Actor         string                 `protobuf:"bytes,9,opt,name=actor,proto3" json:"actor,omitempty"`
-	Status        string                 `protobuf:"bytes,10,opt,name=status,proto3" json:"status,omitempty"`
-	Conclusion    string                 `protobuf:"bytes,11,opt,name=conclusion,proto3" json:"conclusion,omitempty"`
-	SessionId     string                 `protobuf:"bytes,12,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
-	KeepOnFail    bool                   `protobuf:"varint,13,opt,name=keep_on_fail,json=keepOnFail,proto3" json:"keep_on_fail,omitempty"`
-	StartedAt     int64                  `protobuf:"varint,14,opt,name=started_at,json=startedAt,proto3" json:"started_at,omitempty"`
-	EndedAt       int64                  `protobuf:"varint,15,opt,name=ended_at,json=endedAt,proto3" json:"ended_at,omitempty"`
-	DurationMs    int64                  `protobuf:"varint,16,opt,name=duration_ms,json=durationMs,proto3" json:"duration_ms,omitempty"`
-	CreatedAt     int64                  `protobuf:"varint,17,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	Id           string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Project      string                 `protobuf:"bytes,2,opt,name=project,proto3" json:"project,omitempty"`
+	Repo         string                 `protobuf:"bytes,3,opt,name=repo,proto3" json:"repo,omitempty"`
+	WorkflowName string                 `protobuf:"bytes,4,opt,name=workflow_name,json=workflowName,proto3" json:"workflow_name,omitempty"`
+	WorkflowFile string                 `protobuf:"bytes,5,opt,name=workflow_file,json=workflowFile,proto3" json:"workflow_file,omitempty"`
+	Ref          string                 `protobuf:"bytes,6,opt,name=ref,proto3" json:"ref,omitempty"`
+	Sha          string                 `protobuf:"bytes,7,opt,name=sha,proto3" json:"sha,omitempty"`
+	Event        string                 `protobuf:"bytes,8,opt,name=event,proto3" json:"event,omitempty"`
+	Actor        string                 `protobuf:"bytes,9,opt,name=actor,proto3" json:"actor,omitempty"`
+	Status       string                 `protobuf:"bytes,10,opt,name=status,proto3" json:"status,omitempty"`
+	Conclusion   string                 `protobuf:"bytes,11,opt,name=conclusion,proto3" json:"conclusion,omitempty"`
+	SessionId    string                 `protobuf:"bytes,12,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	KeepOnFail   bool                   `protobuf:"varint,13,opt,name=keep_on_fail,json=keepOnFail,proto3" json:"keep_on_fail,omitempty"`
+	StartedAt    int64                  `protobuf:"varint,14,opt,name=started_at,json=startedAt,proto3" json:"started_at,omitempty"`
+	EndedAt      int64                  `protobuf:"varint,15,opt,name=ended_at,json=endedAt,proto3" json:"ended_at,omitempty"`
+	DurationMs   int64                  `protobuf:"varint,16,opt,name=duration_ms,json=durationMs,proto3" json:"duration_ms,omitempty"`
+	CreatedAt    int64                  `protobuf:"varint,17,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
+	// Historical median duration (ms) for completed runs of this workflow (0 when unknown).
+	EstimatedDurationMs int64 `protobuf:"varint,18,opt,name=estimated_duration_ms,json=estimatedDurationMs,proto3" json:"estimated_duration_ms,omitempty"`
+	// Job counts across this run for live progress summaries.
+	JobsTotal     int32 `protobuf:"varint,19,opt,name=jobs_total,json=jobsTotal,proto3" json:"jobs_total,omitempty"`
+	JobsCompleted int32 `protobuf:"varint,20,opt,name=jobs_completed,json=jobsCompleted,proto3" json:"jobs_completed,omitempty"`
+	JobsRunning   int32 `protobuf:"varint,21,opt,name=jobs_running,json=jobsRunning,proto3" json:"jobs_running,omitempty"`
+	JobsFailed    int32 `protobuf:"varint,22,opt,name=jobs_failed,json=jobsFailed,proto3" json:"jobs_failed,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -47212,6 +47219,41 @@ func (x *CIRun) GetDurationMs() int64 {
 func (x *CIRun) GetCreatedAt() int64 {
 	if x != nil {
 		return x.CreatedAt
+	}
+	return 0
+}
+
+func (x *CIRun) GetEstimatedDurationMs() int64 {
+	if x != nil {
+		return x.EstimatedDurationMs
+	}
+	return 0
+}
+
+func (x *CIRun) GetJobsTotal() int32 {
+	if x != nil {
+		return x.JobsTotal
+	}
+	return 0
+}
+
+func (x *CIRun) GetJobsCompleted() int32 {
+	if x != nil {
+		return x.JobsCompleted
+	}
+	return 0
+}
+
+func (x *CIRun) GetJobsRunning() int32 {
+	if x != nil {
+		return x.JobsRunning
+	}
+	return 0
+}
+
+func (x *CIRun) GetJobsFailed() int32 {
+	if x != nil {
+		return x.JobsFailed
 	}
 	return 0
 }
@@ -47451,8 +47493,10 @@ type CIJob struct {
 	EndedAt       int64                  `protobuf:"varint,23,opt,name=ended_at,json=endedAt,proto3" json:"ended_at,omitempty"`
 	DurationMs    int64                  `protobuf:"varint,24,opt,name=duration_ms,json=durationMs,proto3" json:"duration_ms,omitempty"`
 	ErrorMsg      string                 `protobuf:"bytes,25,opt,name=error_msg,json=errorMsg,proto3" json:"error_msg,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// Historical median duration (ms) for this job/matrix cell (0 when unknown).
+	EstimatedDurationMs int64 `protobuf:"varint,26,opt,name=estimated_duration_ms,json=estimatedDurationMs,proto3" json:"estimated_duration_ms,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *CIJob) Reset() {
@@ -47660,6 +47704,13 @@ func (x *CIJob) GetErrorMsg() string {
 	return ""
 }
 
+func (x *CIJob) GetEstimatedDurationMs() int64 {
+	if x != nil {
+		return x.EstimatedDurationMs
+	}
+	return 0
+}
+
 type CIBlob struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Kind          string                 `protobuf:"bytes,1,opt,name=kind,proto3" json:"kind,omitempty"`
@@ -47791,8 +47842,14 @@ type CIPerfSummary struct {
 	ParallelismRatio float64                `protobuf:"fixed64,3,opt,name=parallelism_ratio,json=parallelismRatio,proto3" json:"parallelism_ratio,omitempty"`
 	CriticalPath     []string               `protobuf:"bytes,4,rep,name=critical_path,json=criticalPath,proto3" json:"critical_path,omitempty"`
 	CriticalPathMs   int64                  `protobuf:"varint,5,opt,name=critical_path_ms,json=criticalPathMs,proto3" json:"critical_path_ms,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// DAG-aware estimated total wall-clock duration (ms) from historical medians (0 when unknown).
+	EstimatedTotalMs int64 `protobuf:"varint,6,opt,name=estimated_total_ms,json=estimatedTotalMs,proto3" json:"estimated_total_ms,omitempty"`
+	// DAG-aware estimated remaining wall-clock duration (ms) for an active run (0 when done/unknown).
+	EstimatedRemainingMs int64 `protobuf:"varint,7,opt,name=estimated_remaining_ms,json=estimatedRemainingMs,proto3" json:"estimated_remaining_ms,omitempty"`
+	// Estimated completion wall-clock unix timestamp in ms (0 when done/unknown).
+	EstimatedEndAt int64 `protobuf:"varint,8,opt,name=estimated_end_at,json=estimatedEndAt,proto3" json:"estimated_end_at,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *CIPerfSummary) Reset() {
@@ -47856,6 +47913,27 @@ func (x *CIPerfSummary) GetCriticalPath() []string {
 func (x *CIPerfSummary) GetCriticalPathMs() int64 {
 	if x != nil {
 		return x.CriticalPathMs
+	}
+	return 0
+}
+
+func (x *CIPerfSummary) GetEstimatedTotalMs() int64 {
+	if x != nil {
+		return x.EstimatedTotalMs
+	}
+	return 0
+}
+
+func (x *CIPerfSummary) GetEstimatedRemainingMs() int64 {
+	if x != nil {
+		return x.EstimatedRemainingMs
+	}
+	return 0
+}
+
+func (x *CIPerfSummary) GetEstimatedEndAt() int64 {
+	if x != nil {
+		return x.EstimatedEndAt
 	}
 	return 0
 }
@@ -57231,7 +57309,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\rscanned_bytes\x18\x06 \x01(\x04R\fscannedBytes\x12'\n" +
 	"\x0fdeleted_objects\x18\a \x01(\x04R\x0edeletedObjects\x12#\n" +
 	"\rdeleted_bytes\x18\b \x01(\x04R\fdeletedBytes\x12\x1c\n" +
-	"\ttruncated\x18\t \x01(\bR\ttruncated\"\xd2\x03\n" +
+	"\ttruncated\x18\t \x01(\bR\ttruncated\"\x90\x05\n" +
 	"\x05CIRun\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x18\n" +
 	"\aproject\x18\x02 \x01(\tR\aproject\x12\x12\n" +
@@ -57257,7 +57335,14 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\vduration_ms\x18\x10 \x01(\x03R\n" +
 	"durationMs\x12\x1d\n" +
 	"\n" +
-	"created_at\x18\x11 \x01(\x03R\tcreatedAt\"\x8f\x02\n" +
+	"created_at\x18\x11 \x01(\x03R\tcreatedAt\x122\n" +
+	"\x15estimated_duration_ms\x18\x12 \x01(\x03R\x13estimatedDurationMs\x12\x1d\n" +
+	"\n" +
+	"jobs_total\x18\x13 \x01(\x05R\tjobsTotal\x12%\n" +
+	"\x0ejobs_completed\x18\x14 \x01(\x05R\rjobsCompleted\x12!\n" +
+	"\fjobs_running\x18\x15 \x01(\x05R\vjobsRunning\x12\x1f\n" +
+	"\vjobs_failed\x18\x16 \x01(\x05R\n" +
+	"jobsFailed\"\x8f\x02\n" +
 	"\x06CIStep\x12\x14\n" +
 	"\x05index\x18\x01 \x01(\x05R\x05index\x12\x17\n" +
 	"\astep_id\x18\x02 \x01(\tR\x06stepId\x12\x12\n" +
@@ -57281,7 +57366,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\amessage\x18\x04 \x01(\tR\amessage\x12\x12\n" +
 	"\x04file\x18\x05 \x01(\tR\x04file\x12\x12\n" +
 	"\x04line\x18\x06 \x01(\x05R\x04line\x12\x10\n" +
-	"\x03col\x18\a \x01(\x05R\x03col\"\x85\a\n" +
+	"\x03col\x18\a \x01(\x05R\x03col\"\xb9\a\n" +
 	"\x05CIJob\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x15\n" +
 	"\x06run_id\x18\x02 \x01(\tR\x05runId\x12\x17\n" +
@@ -57313,7 +57398,8 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\bended_at\x18\x17 \x01(\x03R\aendedAt\x12\x1f\n" +
 	"\vduration_ms\x18\x18 \x01(\x03R\n" +
 	"durationMs\x12\x1b\n" +
-	"\terror_msg\x18\x19 \x01(\tR\berrorMsg\x1a9\n" +
+	"\terror_msg\x18\x19 \x01(\tR\berrorMsg\x122\n" +
+	"\x15estimated_duration_ms\x18\x1a \x01(\x03R\x13estimatedDurationMs\x1a9\n" +
 	"\vMatrixEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a:\n" +
@@ -57335,13 +57421,16 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"created_at\x18\n" +
 	" \x01(\x03R\tcreatedAt\x12\x1d\n" +
 	"\n" +
-	"expires_at\x18\v \x01(\x03R\texpiresAt\"\xda\x01\n" +
+	"expires_at\x18\v \x01(\x03R\texpiresAt\"\xe8\x02\n" +
 	"\rCIPerfSummary\x12\"\n" +
 	"\rwall_clock_ms\x18\x01 \x01(\x03R\vwallClockMs\x12)\n" +
 	"\x11total_job_work_ms\x18\x02 \x01(\x03R\x0etotalJobWorkMs\x12+\n" +
 	"\x11parallelism_ratio\x18\x03 \x01(\x01R\x10parallelismRatio\x12#\n" +
 	"\rcritical_path\x18\x04 \x03(\tR\fcriticalPath\x12(\n" +
-	"\x10critical_path_ms\x18\x05 \x01(\x03R\x0ecriticalPathMs\"\xe9\x01\n" +
+	"\x10critical_path_ms\x18\x05 \x01(\x03R\x0ecriticalPathMs\x12,\n" +
+	"\x12estimated_total_ms\x18\x06 \x01(\x03R\x10estimatedTotalMs\x124\n" +
+	"\x16estimated_remaining_ms\x18\a \x01(\x03R\x14estimatedRemainingMs\x12(\n" +
+	"\x10estimated_end_at\x18\b \x01(\x03R\x0eestimatedEndAt\"\xe9\x01\n" +
 	"\vCIRunDetail\x12\"\n" +
 	"\x03run\x18\x01 \x01(\v2\x10.hotbed.v1.CIRunR\x03run\x12$\n" +
 	"\x04jobs\x18\x02 \x03(\v2\x10.hotbed.v1.CIJobR\x04jobs\x129\n" +

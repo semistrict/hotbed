@@ -1,4 +1,4 @@
-import { desc, eq, lte, gt, and, asc } from "drizzle-orm";
+import { desc, eq, lte, gt, and, asc, inArray, ne } from "drizzle-orm";
 import { ciBlobs, ciJobs, ciRuns, ciWorkflows } from "../db/schema.ts";
 import { ErrorCode, hotbedError } from "../errors.ts";
 import type { SqlKernel } from "./kernel.ts";
@@ -106,6 +106,98 @@ export class CIStore {
 
 	runningJobs(): CIJobRow[] {
 		return this.sql.db.select().from(ciJobs).where(eq(ciJobs.status, "running")).all();
+	}
+
+	listRunJobCounts(
+		runIds: string[],
+	): Map<string, { total: number; completed: number; running: number; failed: number }> {
+		const out = new Map<
+			string,
+			{ total: number; completed: number; running: number; failed: number }
+		>();
+		if (runIds.length === 0) return out;
+		const rows = this.sql.db
+			.select({
+				runId: ciJobs.runId,
+				status: ciJobs.status,
+				conclusion: ciJobs.conclusion,
+			})
+			.from(ciJobs)
+			.where(inArray(ciJobs.runId, runIds))
+			.all();
+		for (const r of rows) {
+			let cur = out.get(r.runId);
+			if (!cur) {
+				cur = { total: 0, completed: 0, running: 0, failed: 0 };
+				out.set(r.runId, cur);
+			}
+			cur.total++;
+			if (r.status === "completed") cur.completed++;
+			if (r.status === "running") cur.running++;
+			if (r.conclusion === "failure") cur.failed++;
+		}
+		return out;
+	}
+
+	recentCompletedRunDurations(
+		project: string,
+		workflowName: string,
+		excludeRunId = "",
+		limit = 20,
+	): Array<{ conclusion: string; durationMs: number }> {
+		const conds = [
+			eq(ciRuns.project, project),
+			eq(ciRuns.workflowName, workflowName),
+			eq(ciRuns.status, "completed"),
+			gt(ciRuns.durationMs, 0),
+		];
+		if (excludeRunId) {
+			conds.push(ne(ciRuns.id, excludeRunId));
+		}
+		return this.sql.db
+			.select({ conclusion: ciRuns.conclusion, durationMs: ciRuns.durationMs })
+			.from(ciRuns)
+			.where(and(...conds))
+			.orderBy(desc(ciRuns.createdAt))
+			.limit(limit)
+			.all();
+	}
+
+	recentCompletedJobDurations(
+		project: string,
+		workflowName: string,
+		excludeRunId = "",
+		runLimit = 10,
+	): Array<{ jobKey: string; name: string; conclusion: string; durationMs: number }> {
+		const conds = [
+			eq(ciRuns.project, project),
+			eq(ciRuns.workflowName, workflowName),
+			eq(ciRuns.status, "completed"),
+		];
+		if (excludeRunId) {
+			conds.push(ne(ciRuns.id, excludeRunId));
+		}
+		const recentRuns = this.sql.db
+			.select({ id: ciRuns.id })
+			.from(ciRuns)
+			.where(and(...conds))
+			.orderBy(desc(ciRuns.createdAt))
+			.limit(runLimit)
+			.all();
+		if (recentRuns.length === 0) return [];
+		const ids = recentRuns.map((r) => r.id);
+		return this.sql.db
+			.select({
+				jobKey: ciJobs.jobKey,
+				name: ciJobs.name,
+				conclusion: ciJobs.conclusion,
+				durationMs: ciJobs.durationMs,
+			})
+			.from(ciJobs)
+			.where(
+				and(inArray(ciJobs.runId, ids), eq(ciJobs.status, "completed"), gt(ciJobs.durationMs, 0)),
+			)
+			.all();
 	}
 
 	upsertBlob(row: typeof ciBlobs.$inferInsert): void {

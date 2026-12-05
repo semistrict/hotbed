@@ -9,6 +9,7 @@ import {
 	gzipBytes,
 	sweepCIObjects,
 } from "../ci-gc.ts";
+import { estimateRunTiming, medianDurationMs } from "../ci-timing.ts";
 import {
 	computeCriticalPath,
 	computeDownstreamSet,
@@ -952,7 +953,13 @@ export function createCIService(
 		}
 	}
 
-	function toProtoRun(row: CIRunRow): CIRun {
+	function toProtoRun(
+		row: CIRunRow,
+		meta?: {
+			estimatedDurationMs?: number;
+			counts?: { total: number; completed: number; running: number; failed: number };
+		},
+	): CIRun {
 		return create(CIRunSchema, {
 			id: row.id,
 			project: row.project,
@@ -971,10 +978,15 @@ export function createCIService(
 			endedAt: BigInt(row.endedAt),
 			durationMs: BigInt(row.durationMs),
 			createdAt: BigInt(row.createdAt),
+			estimatedDurationMs: BigInt(meta?.estimatedDurationMs ?? 0),
+			jobsTotal: meta?.counts?.total ?? 0,
+			jobsCompleted: meta?.counts?.completed ?? 0,
+			jobsRunning: meta?.counts?.running ?? 0,
+			jobsFailed: meta?.counts?.failed ?? 0,
 		});
 	}
 
-	function toProtoJob(row: CIJobRow): CIJob {
+	function toProtoJob(row: CIJobRow, estimatedDurationMs = 0): CIJob {
 		const needs = parseJsonObject<string[]>(row.needsJson, []);
 		const matrix = parseJsonObject<Record<string, string>>(row.matrixJson, {});
 		const outputs = parseJsonObject<Record<string, string>>(row.outputsJson, {});
@@ -1019,6 +1031,7 @@ export function createCIService(
 			endedAt: BigInt(row.endedAt),
 			durationMs: BigInt(row.durationMs),
 			errorMsg: row.errorMsg,
+			estimatedDurationMs: BigInt(estimatedDurationMs),
 		});
 	}
 
@@ -1068,17 +1081,56 @@ export function createCIService(
 				durationMs: j.durationMs,
 			})),
 		);
-		const wallMs = run.durationMs > 0 ? run.durationMs : Math.max(0, ctrl.now() - run.startedAt);
+		const nowMs = ctrl.now();
+		const wallMs = run.durationMs > 0 ? run.durationMs : Math.max(0, nowMs - run.startedAt);
+		const workflowMedianMs = medianDurationMs(
+			ctrl.store.ci.recentCompletedRunDurations(run.project, run.workflowName, run.id),
+		);
+		const jobSamples = ctrl.store.ci.recentCompletedJobDurations(
+			run.project,
+			run.workflowName,
+			run.id,
+		);
+		const timing = estimateRunTiming({
+			runStatus: run.status,
+			runStartedAt: run.startedAt,
+			nowMs,
+			jobs: jobs.map((j) => ({
+				id: j.id,
+				jobKey: j.jobKey,
+				name: j.name,
+				layer: j.layer,
+				status: j.status,
+				needs: parseJsonObject<string[]>(j.needsJson, []),
+				startedAt: j.startedAt,
+				durationMs: j.durationMs,
+			})),
+			jobSamples,
+			workflowMedianMs,
+			maxConcurrency: MAX_CONCURRENT_JOBS_PER_RUN,
+		});
+		const counts = {
+			total: jobs.length,
+			completed: jobs.filter((j) => j.status === "completed").length,
+			running: jobs.filter((j) => j.status === "running").length,
+			failed: jobs.filter((j) => j.conclusion === "failure").length,
+		};
 		const perf = create(CIPerfSummarySchema, {
 			wallClockMs: BigInt(wallMs),
 			totalJobWorkMs: BigInt(totalWorkMs),
 			parallelismRatio: wallMs > 0 ? totalWorkMs / wallMs : 1,
 			criticalPath: crit.path,
 			criticalPathMs: BigInt(crit.ms),
+			estimatedTotalMs: BigInt(timing.estimatedTotalMs),
+			estimatedRemainingMs: BigInt(timing.estimatedRemainingMs),
+			estimatedEndAt: BigInt(timing.estimatedEndAt),
 		});
 		return create(CIRunDetailSchema, {
-			run: toProtoRun(run),
-			jobs: jobs.map(toProtoJob),
+			run: toProtoRun(run, {
+				estimatedDurationMs: timing.estimatedTotalMs || workflowMedianMs,
+				counts,
+			}),
+			jobs: jobs.map((j) => toProtoJob(j, timing.jobEstimatedMs.get(j.id) ?? 0)),
 			annotations,
 			blobs: blobs.map(toProtoBlob),
 			perf,
@@ -1314,8 +1366,23 @@ export function createCIService(
 						remote: req.checkoutRemote,
 					});
 			const rows = ctrl.store.ci.listRuns(project, req.limit);
+			const countsByRun = ctrl.store.ci.listRunJobCounts(rows.map((r) => r.id));
+			const medianCache = new Map<string, number>();
+			const workflowMedian = (proj: string, wfName: string): number => {
+				const k = `${proj}\0${wfName}`;
+				const cached = medianCache.get(k);
+				if (cached !== undefined) return cached;
+				const m = medianDurationMs(ctrl.store.ci.recentCompletedRunDurations(proj, wfName));
+				medianCache.set(k, m);
+				return m;
+			};
 			return create(ListCIRunsResponseSchema, {
-				runs: rows.map(toProtoRun),
+				runs: rows.map((r) =>
+					toProtoRun(r, {
+						estimatedDurationMs: workflowMedian(r.project, r.workflowName),
+						counts: countsByRun.get(r.id),
+					}),
+				),
 			});
 		},
 

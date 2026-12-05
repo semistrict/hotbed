@@ -15,7 +15,8 @@ import { CIRerunMode, clients, type CIJob } from "../api";
 import { PageTitle } from "../components/PageTitle";
 import { Card, Empty, StatTile } from "../components/Panel";
 import { SessionLink } from "../components/SessionLink";
-import { bytes, duration } from "../lib/format";
+import { durationMs, formatCIETA, liveElapsedMs, useNow } from "../lib/ciTiming";
+import { bytes, hhmm } from "../lib/format";
 import { ciStatusVariant } from "./CI";
 
 export type CIRunTab = "dag" | "logs" | "blobs" | "annotations";
@@ -49,6 +50,8 @@ export function CIRunPage() {
   });
 
   const jobs = data?.jobs ?? [];
+  const isRunActive = data?.run?.status === "running" || data?.run?.status === "queued" || jobs.some((j) => j.status === "running");
+  const nowMs = useNow(isRunActive);
   const selectedJobId = search.job && jobs.some((j) => j.id === search.job) ? search.job : (jobs[0]?.id ?? "");
   const selectedJob = jobs.find((j) => j.id === selectedJobId);
 
@@ -118,6 +121,18 @@ export function CIRunPage() {
   const blobs = data.blobs ?? [];
   const annotations = data.annotations ?? [];
   const critSet = new Set(perf?.criticalPath ?? []);
+  const liveWallMs = liveElapsedMs(run.status, run.startedAt, run.durationMs || perf?.wallClockMs || 0n, nowMs);
+  const runETA = formatCIETA({
+    status: run.status,
+    elapsedMs: liveWallMs,
+    estimatedTotalMs: Number(perf?.estimatedTotalMs || run.estimatedDurationMs || 0n),
+    estimatedEndAt: Number(perf?.estimatedEndAt || 0n),
+    endedAt: Number(run.endedAt),
+    nowMs,
+  });
+  const doneCount = jobs.filter((j) => j.status === "completed").length;
+  const runningCount = jobs.filter((j) => j.status === "running").length;
+  const queuedCount = jobs.filter((j) => j.status === "queued").length;
 
   // Group jobs by topological layer -> jobKey for the interactive DAG graph.
   const maxLayer = jobs.reduce((m, j) => Math.max(m, j.layer), 0);
@@ -193,16 +208,32 @@ export function CIRunPage() {
         </div>
       </div>
 
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-        <StatTile label="Wall Clock" value={perf && perf.wallClockMs > 0n ? duration(Number(perf.wallClockMs)) : "—"} foot="end-to-end run time" />
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
+        <StatTile
+          label="Wall Clock"
+          value={liveWallMs > 0 ? durationMs(liveWallMs) : "—"}
+          foot={`${doneCount}/${jobs.length} done${runningCount > 0 ? ` · ${runningCount} running` : ""}${queuedCount > 0 ? ` · ${queuedCount} queued` : ""}`}
+        />
+        <StatTile
+          label={run.status === "completed" ? "Finished" : "Estimated End"}
+          value={runETA.label}
+          tone={runETA.over ? "ember" : undefined}
+          foot={
+            runETA.sub
+              ? `${runETA.sub}${perf && perf.estimatedTotalMs > 0n ? ` · est ${durationMs(perf.estimatedTotalMs)} total` : ""}`
+              : run.startedAt > 0n
+                ? `started ${hhmm(Number(run.startedAt))}`
+                : "—"
+          }
+        />
         <StatTile
           label="Parallelism"
           value={perf ? `${perf.parallelismRatio.toFixed(2)}x` : "—"}
-          foot={perf ? `total work ${duration(Number(perf.totalJobWorkMs))}` : ""}
+          foot={perf ? `total work ${durationMs(perf.totalJobWorkMs)}` : ""}
         />
         <StatTile
           label="Critical Path"
-          value={perf && perf.criticalPathMs > 0n ? duration(Number(perf.criticalPathMs)) : "—"}
+          value={perf && perf.criticalPathMs > 0n ? durationMs(perf.criticalPathMs) : "—"}
           foot={perf?.criticalPath.join(" → ") || "—"}
         />
         <StatTile
@@ -211,6 +242,14 @@ export function CIRunPage() {
           foot={`${bytes(blobs.reduce((acc, b) => acc + Number(b.bytesStored), 0))} stored (14d TTL)`}
         />
       </div>
+      {run.status === "running" && runETA.progress !== null && (
+        <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+          <div
+            className={`h-full transition-all ${runETA.over ? "bg-amber-500" : "bg-primary"}`}
+            style={{ width: `${Math.round(runETA.progress * 100)}%` }}
+          />
+        </div>
+      )}
 
       <Tabs value={tab} onValueChange={(v) => setView({ tab: v as CIRunTab })}>
         <TabsList>
@@ -265,7 +304,28 @@ export function CIRunPage() {
                           </div>
                           <div className="mt-1 font-mono text-[11px] text-muted-foreground">
                             {primary.needs.length > 0 ? `needs: ${primary.needs.join(", ")}` : "root"}
-                            {primary.durationMs > 0n ? ` · ${duration(Number(primary.durationMs))}` : ""}
+                            {(() => {
+                              if (legs.length > 1) {
+                                const doneLegs = legs.filter((l) => l.status === "completed").length;
+                                const runLegs = legs.filter((l) => l.status === "running").length;
+                                return ` · ${doneLegs}/${legs.length} done${runLegs > 0 ? ` · ${runLegs} run` : ""}`;
+                              }
+                              const el = liveElapsedMs(primary.status, primary.startedAt, primary.durationMs, nowMs);
+                              const est = Number(primary.estimatedDurationMs);
+                              const jEta = formatCIETA({
+                                status: primary.status,
+                                elapsedMs: el,
+                                estimatedTotalMs: est,
+                                endedAt: Number(primary.endedAt),
+                                nowMs,
+                              });
+                              if (primary.status === "running") {
+                                return ` · ${durationMs(el)}${est > 0 ? ` · ${jEta.label}` : ""}`;
+                              }
+                              if (el > 0) return ` · ${durationMs(el)}`;
+                              if (est > 0) return ` · ~${durationMs(est)} typ`;
+                              return "";
+                            })()}
                           </div>
                           <div className="mt-2.5 flex flex-wrap gap-1.5">
                             <Button
@@ -303,54 +363,95 @@ export function CIRunPage() {
                           </div>
 
                           {/* Matrix cells or single-job hotbed links */}
-                          <div className="mt-2.5 space-y-1.5 border-t pt-2">
-                            {legs.map((leg) => (
-                              <div key={leg.id} className="flex flex-wrap items-center justify-between gap-1 text-xs">
-                                <button
-                                  type="button"
-                                  className="truncate font-mono hover:underline"
-                                  onClick={() => setView({ job: leg.id, tab: "logs" })}
-                                >
-                                  {legs.length > 1 ? leg.name : leg.id}
-                                  {leg.attempt > 1 ? ` (#${leg.attempt})` : ""}
-                                </button>
-                                <div className="flex items-center gap-1">
-                                  {leg.commandId && (
-                                    <Link
-                                      to="/commands/$id"
-                                      params={{ id: leg.commandId }}
-                                      className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] hover:bg-muted"
-                                      title="Open Hotbed Command page (live stream + eBPF flamegraph profiler)"
+                          <div className="mt-2.5 space-y-2 border-t pt-2">
+                            {legs.map((leg) => {
+                              const legElapsed = liveElapsedMs(leg.status, leg.startedAt, leg.durationMs, nowMs);
+                              const legEst = Number(leg.estimatedDurationMs);
+                              const legETA = formatCIETA({
+                                status: leg.status,
+                                elapsedMs: legElapsed,
+                                estimatedTotalMs: legEst,
+                                endedAt: Number(leg.endedAt),
+                                nowMs,
+                              });
+                              return (
+                                <div key={leg.id} className="space-y-1 text-xs">
+                                  <div className="flex flex-wrap items-center justify-between gap-1">
+                                    <button
+                                      type="button"
+                                      className="flex min-w-0 items-center gap-1.5 truncate font-mono hover:underline"
+                                      onClick={() => setView({ job: leg.id, tab: "logs" })}
                                     >
-                                      <Cpu className="h-3 w-3" />
-                                      Perf/Cmd
-                                    </Link>
-                                  )}
-                                  {leg.workspaceId && (
-                                    <Link
-                                      to="/workspaces/$id"
-                                      params={{ id: leg.workspaceId }}
-                                      className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] hover:bg-muted"
-                                      title="Open live CoW Workspace to inspect files or attach shell"
-                                    >
-                                      <Terminal className="h-3 w-3" />
-                                      Debug WS
-                                    </Link>
-                                  )}
-                                  {legs.length > 1 && (
-                                    <Button
-                                      variant="ghost"
-                                      size="sm"
-                                      className="h-6 px-1.5 text-[10px]"
-                                      title="Rerun ONLY this matrix cell"
-                                      onClick={() => rerunMut.mutate({ mode: CIRerunMode.CI_RERUN_MODE_SINGLE, jobKey, jobId: leg.id })}
-                                    >
-                                      <RotateCcw className="h-3 w-3" />
-                                    </Button>
+                                      {legs.length > 1 && (
+                                        <Badge variant={ciStatusVariant(leg.status, leg.conclusion)} className="h-4 px-1 text-[10px]">
+                                          {leg.conclusion || leg.status}
+                                        </Badge>
+                                      )}
+                                      <span className="truncate">
+                                        {legs.length > 1 ? leg.name : leg.id}
+                                        {leg.attempt > 1 ? ` (#${leg.attempt})` : ""}
+                                      </span>
+                                    </button>
+                                    <div className="flex items-center gap-1">
+                                      <span
+                                        className={`font-mono text-[10px] ${
+                                          legETA.over ? "text-amber-600 dark:text-amber-400" : "text-muted-foreground"
+                                        }`}
+                                      >
+                                        {leg.status === "running"
+                                          ? `${durationMs(legElapsed)}${legEst > 0 ? ` · ${legETA.label}` : ""}`
+                                          : legElapsed > 0
+                                            ? durationMs(legElapsed)
+                                            : legEst > 0
+                                              ? `~${durationMs(legEst)} typ`
+                                              : ""}
+                                      </span>
+                                      {leg.commandId && (
+                                        <Link
+                                          to="/commands/$id"
+                                          params={{ id: leg.commandId }}
+                                          className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] hover:bg-muted"
+                                          title="Open Hotbed Command page (live stream + eBPF flamegraph profiler)"
+                                        >
+                                          <Cpu className="h-3 w-3" />
+                                          Perf/Cmd
+                                        </Link>
+                                      )}
+                                      {leg.workspaceId && (
+                                        <Link
+                                          to="/workspaces/$id"
+                                          params={{ id: leg.workspaceId }}
+                                          className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] hover:bg-muted"
+                                          title="Open live CoW Workspace to inspect files or attach shell"
+                                        >
+                                          <Terminal className="h-3 w-3" />
+                                          Debug WS
+                                        </Link>
+                                      )}
+                                      {legs.length > 1 && (
+                                        <Button
+                                          variant="ghost"
+                                          size="sm"
+                                          className="h-6 px-1.5 text-[10px]"
+                                          title="Rerun ONLY this matrix cell"
+                                          onClick={() => rerunMut.mutate({ mode: CIRerunMode.CI_RERUN_MODE_SINGLE, jobKey, jobId: leg.id })}
+                                        >
+                                          <RotateCcw className="h-3 w-3" />
+                                        </Button>
+                                      )}
+                                    </div>
+                                  </div>
+                                  {leg.status === "running" && legETA.progress !== null && (
+                                    <div className="h-1 w-full overflow-hidden rounded-full bg-muted">
+                                      <div
+                                        className={`h-full transition-all ${legETA.over ? "bg-amber-500" : "bg-primary"}`}
+                                        style={{ width: `${Math.round(legETA.progress * 100)}%` }}
+                                      />
+                                    </div>
                                   )}
                                 </div>
-                              </div>
-                            ))}
+                              );
+                            })}
                           </div>
                         </div>
                       );
@@ -382,7 +483,7 @@ export function CIRunPage() {
                         <Badge variant={ciStatusVariant(s.status, s.conclusion)}>{s.conclusion || s.status}</Badge>
                       </TableCell>
                       <TableCell className="text-right font-mono text-xs">{s.exitCode}</TableCell>
-                      <TableCell className="text-right font-mono text-xs">{duration(Number(s.durationMs))}</TableCell>
+                      <TableCell className="text-right font-mono text-xs">{durationMs(s.durationMs)}</TableCell>
                     </TableRow>
                   ))}
                 </TableBody>

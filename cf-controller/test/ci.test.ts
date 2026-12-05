@@ -1,6 +1,7 @@
 import { create } from "@bufbuild/protobuf";
 import { describe, expect, it } from "vitest";
 import { gunzipBytes, gzipBytes, sweepCIObjects } from "../src/ci-gc.ts";
+import { estimateRunTiming, medianDurationMs } from "../src/ci-timing.ts";
 import {
 	computeCriticalPath,
 	computeDownstreamSet,
@@ -404,6 +405,9 @@ describe("CI settlement output EOF barrier, SHA recording, and skipped jobs (#16
 					},
 					listRunBlobs: () => blobs,
 					runningJobs: () => [...jobs.values()].filter((j) => j.status === "running"),
+					listRunJobCounts: () => new Map(),
+					recentCompletedRunDurations: () => [],
+					recentCompletedJobDurations: () => [],
 				},
 				commands: {
 					finished: (cmdId: string) => opts.finishedByCmd.get(cmdId),
@@ -646,5 +650,116 @@ describe("CI settlement output EOF barrier, SHA recording, and skipped jobs (#16
 		expect(h.run.conclusion).toBe("success");
 		expect(h.run.sha).toBe("1111111111111111111111111111111111111111");
 		expect(h.releasedWS).toEqual(["ws-skip"]);
+	});
+});
+
+describe("CI live timing & DAG-aware ETA estimation", () => {
+	it("prefers successful runs for median duration and falls back to failed runs when none succeeded", () => {
+		expect(
+			medianDurationMs([
+				{ conclusion: "failure", durationMs: 5_000 },
+				{ conclusion: "success", durationMs: 600_000 },
+				{ conclusion: "success", durationMs: 720_000 },
+				{ conclusion: "success", durationMs: 900_000 },
+			]),
+		).toBe(720_000);
+		expect(
+			medianDurationMs([
+				{ conclusion: "failure", durationMs: 100_000 },
+				{ conclusion: "failure", durationMs: 200_000 },
+			]),
+		).toBe(150_000);
+		expect(medianDurationMs([])).toBe(0);
+	});
+
+	it("estimates remaining wall clock across running jobs, downstream DAG layers, and concurrency cap", () => {
+		const nowMs = 1_000_000;
+		const est = estimateRunTiming({
+			runStatus: "running",
+			runStartedAt: nowMs - 120_000,
+			nowMs,
+			jobs: [
+				{
+					id: "r1/build",
+					jobKey: "build",
+					name: "build",
+					layer: 0,
+					status: "completed",
+					needs: [],
+					startedAt: nowMs - 120_000,
+					durationMs: 60_000,
+				},
+				{
+					id: "r1/test-0",
+					jobKey: "test",
+					name: "test (sim)",
+					layer: 1,
+					status: "running",
+					needs: ["build"],
+					startedAt: nowMs - 60_000,
+					durationMs: 0,
+				},
+				{
+					id: "r1/test-1",
+					jobKey: "test",
+					name: "test (go)",
+					layer: 1,
+					status: "running",
+					needs: ["build"],
+					startedAt: nowMs - 60_000,
+					durationMs: 0,
+				},
+				{
+					id: "r1/deploy",
+					jobKey: "deploy",
+					name: "deploy",
+					layer: 2,
+					status: "queued",
+					needs: ["test"],
+					startedAt: 0,
+					durationMs: 0,
+				},
+			],
+			jobSamples: [
+				{ jobKey: "test", name: "test (sim)", conclusion: "success", durationMs: 180_000 },
+				{ jobKey: "test", name: "test (go)", conclusion: "success", durationMs: 90_000 },
+				{ jobKey: "deploy", name: "deploy", conclusion: "success", durationMs: 45_000 },
+			],
+			workflowMedianMs: 300_000,
+			maxConcurrency: 4,
+		});
+
+		expect(est.jobEstimatedMs.get("r1/test-0")).toBe(180_000);
+		expect(est.jobEstimatedMs.get("r1/test-1")).toBe(90_000);
+		expect(est.jobEstimatedMs.get("r1/deploy")).toBe(45_000);
+		// test (sim) has 120s left + deploy needs test (45s) => 165s remaining.
+		expect(est.estimatedRemainingMs).toBe(165_000);
+		expect(est.estimatedTotalMs).toBe(285_000);
+		expect(est.estimatedEndAt).toBe(nowMs + 165_000);
+	});
+
+	it("accounts for concurrency cap when many queued jobs exceed single-path critical time", () => {
+		const nowMs = 2_000_000;
+		const est = estimateRunTiming({
+			runStatus: "running",
+			runStartedAt: nowMs - 10_000,
+			nowMs,
+			jobs: Array.from({ length: 8 }, (_, i) => ({
+				id: `r2/test-${i}`,
+				jobKey: "test",
+				name: `test (${i})`,
+				layer: 0,
+				status: "queued",
+				needs: [],
+				startedAt: 0,
+				durationMs: 0,
+			})),
+			jobSamples: [{ jobKey: "test", name: "test (0)", conclusion: "success", durationMs: 60_000 }],
+			workflowMedianMs: 0,
+			maxConcurrency: 4,
+		});
+		// 8 queued jobs * 60s / 4 concurrent slots = 120s remaining (vs 60s single-job path).
+		expect(est.estimatedRemainingMs).toBe(120_000);
+		expect(est.estimatedEndAt).toBe(nowMs + 120_000);
 	});
 });
