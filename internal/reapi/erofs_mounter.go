@@ -227,7 +227,9 @@ func (m *CladeFSEROFSMounter) liveStore() (EROFSBlockStore, error) {
 	m.lastStore = st
 	m.mu.Unlock()
 	if len(stale) > 0 {
-		m.detachEntriesAsync(nil, stale, true)
+		// Detach pre-restart mounts synchronously (MNT_DETACH) so no stale
+		// mount can linger or race with re-mounting after daemon reconnect.
+		m.detachEntries(nil, stale, true)
 	}
 	return st, nil
 }
@@ -507,7 +509,9 @@ func (m *CladeFSEROFSMounter) attachCell(ctx context.Context, store EROFSBlockSt
 		return err
 	}
 
-	mountPoint := filepath.Join(m.mountRoot, key)
+	// Use a unique mountpoint directory per mount instance so an evicted or
+	// detaching mount of the same digest can never collide with a fresh mount.
+	mountPoint := filepath.Join(m.mountRoot, key+"-"+newExecID())
 	if err := os.MkdirAll(mountPoint, 0o755); err != nil {
 		_ = store.UnmountDisk(ctx, ref.Tenant, ref.Cell, ref.Version, false)
 		return fmt.Errorf("mkdir erofs mountpoint %s: %w", mountPoint, err)
@@ -560,6 +564,25 @@ func (m *CladeFSEROFSMounter) evictLocked(keep *mountedEROFSEntry) []*mountedERO
 	return evicted
 }
 
+func (m *CladeFSEROFSMounter) detachEntries(store EROFSBlockStore, entries []*mountedEROFSEntry, force bool) {
+	if len(entries) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), erofsUnmountCloseBudget)
+	defer cancel()
+	for _, ent := range entries {
+		if err := m.unmountFS(ent.mountPoint, force); err != nil {
+			slog.Warn("REAPI: unmount EROFS subtree", "mountPoint", ent.mountPoint, "err", err)
+		}
+		_ = os.Remove(ent.mountPoint)
+		if store != nil {
+			if err := store.UnmountDisk(ctx, ent.ref.Tenant, ent.ref.Cell, ent.ref.Version, force); err != nil {
+				slog.Warn("REAPI: unmount cladefsd ublk disk", "cell", cladefs.FormatCellID(ent.ref.Tenant, ent.ref.Cell), "version", ent.ref.Version, "err", err)
+			}
+		}
+	}
+}
+
 func (m *CladeFSEROFSMounter) detachEntriesAsync(store EROFSBlockStore, entries []*mountedEROFSEntry, force bool) {
 	if len(entries) == 0 {
 		return
@@ -567,19 +590,7 @@ func (m *CladeFSEROFSMounter) detachEntriesAsync(store EROFSBlockStore, entries 
 	m.unmountWG.Add(1)
 	go func() {
 		defer m.unmountWG.Done()
-		ctx, cancel := context.WithTimeout(context.Background(), erofsUnmountCloseBudget)
-		defer cancel()
-		for _, ent := range entries {
-			if err := m.unmountFS(ent.mountPoint, force); err != nil {
-				slog.Warn("REAPI: unmount EROFS subtree", "mountPoint", ent.mountPoint, "err", err)
-			}
-			_ = os.Remove(ent.mountPoint)
-			if store != nil {
-				if err := store.UnmountDisk(ctx, ent.ref.Tenant, ent.ref.Cell, ent.ref.Version, force); err != nil {
-					slog.Warn("REAPI: unmount cladefsd ublk disk", "cell", cladefs.FormatCellID(ent.ref.Tenant, ent.ref.Cell), "version", ent.ref.Version, "err", err)
-				}
-			}
-		}
+		m.detachEntries(store, entries, force)
 	}()
 }
 

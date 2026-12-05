@@ -312,6 +312,70 @@ func TestCladeFSEROFSMounterLRUPinsAndDaemonReconnect(t *testing.T) {
 	if unmounts.Load() <= unmountsBefore {
 		t.Fatalf("expected stale pre-reconnect mounts to be detached, unmounts=%d (was %d)", unmounts.Load(), unmountsBefore)
 	}
+
+	// Evicting a mount while async unmount is still blocked must never collide
+	// with immediately re-mounting the same digest on a fresh mountpoint.
+	unmountStarted := make(chan string, 1)
+	unmountRelease := make(chan struct{})
+	slowStore := newFakeEROFSNodeStore(t, cluster)
+	var slowPtr atomic.Pointer[fakeEROFSNodeStore]
+	slowPtr.Store(slowStore)
+	slowMounter, err := NewCladeFSEROFSMounter(CladeFSEROFSMounterConfig{
+		WorkDir: t.TempDir(),
+		StoreProvider: func() EROFSBlockStore {
+			return fakeValueAdapter{inner: slowPtr.Load()}
+		},
+		Remote:     remote,
+		MaxMounted: 1,
+		canMount:   func() bool { return true },
+		hasMkfs:    func() bool { return true },
+		buildImage: func(_ context.Context, srcDir, imgPath string) error {
+			return os.WriteFile(imgPath, []byte("FAKE:"+srcDir), 0o644)
+		},
+		mountFS: func(device, mountPoint string) error {
+			return os.WriteFile(filepath.Join(mountPoint, ".mounted-dev"), []byte(device), 0o444)
+		},
+		unmountFS: func(mountPoint string, force bool) error {
+			if !force {
+				select {
+				case unmountStarted <- mountPoint:
+				default:
+				}
+				<-unmountRelease
+			}
+			_ = os.Remove(filepath.Join(mountPoint, ".mounted-dev"))
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mpFirst, relFirst, ok, err := slowMounter.TryAttachExisting(ctx, dA)
+	if err != nil || !ok {
+		t.Fatalf("slowMounter attach dA: ok=%v err=%v", ok, err)
+	}
+	relFirst()
+	// Attaching dB evicts dA and blocks in unmountFS.
+	_, relB2, ok, err := slowMounter.TryAttachExisting(ctx, dB)
+	if err != nil || !ok {
+		t.Fatalf("slowMounter attach dB: ok=%v err=%v", ok, err)
+	}
+	evictedMP := <-unmountStarted
+	if evictedMP != mpFirst {
+		t.Fatalf("evicted %q, want %q", evictedMP, mpFirst)
+	}
+	// Re-attaching dA WHILE mpFirst is still mid-unmount must succeed on a distinct mountpoint!
+	mpSecond, relSecond, ok, err := slowMounter.TryAttachExisting(ctx, dA)
+	if err != nil || !ok || mpSecond == mpFirst {
+		close(unmountRelease)
+		t.Fatalf("re-attach dA during slow unmount: mp=%q (first=%q) ok=%v err=%v", mpSecond, mpFirst, ok, err)
+	}
+	relSecond()
+	relB2()
+	close(unmountRelease)
+	if err := slowMounter.Close(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestCladeFSEROFSMounterFallbacksAndStaleIndexRebuild(t *testing.T) {
