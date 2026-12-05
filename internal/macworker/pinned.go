@@ -5,8 +5,8 @@ package macworker
 // alongside its matching arm64 guest kernel so machined and kernel always roll
 // together.
 var Pinned = Release{
-	Tag:      "cladefs-d2da6d98",
-	Machined: Asset{Name: "machined-darwin-arm64", SHA256: "90359790c40daea2de4b63ca596b85ca1952bf961c233f4395205f187971915c"},
-	Helper:   Asset{Name: "machined-vm-darwin-arm64", SHA256: "3422d7cb73cdda25573f9ebe9f158bd6febe764913b40a6a54de6b11a7bf1460"},
+	Tag:      "cladefs-a0f7910e",
+	Machined: Asset{Name: "machined-darwin-arm64", SHA256: "573ae372e53b94cfaee1776d3c0e82454429d4c268ed8e50a1d1a7fd4641a510"},
+	Helper:   Asset{Name: "machined-vm-darwin-arm64", SHA256: "efaeec426acfbec9072ca8d2a3add1608acd1a3b8f22702e035958fef172ebf9"},
 	Kernel:   Asset{Name: "Image-linux-arm64", SHA256: "0c60f0650d6ab6952e9f840de17dccc7fafa6fc6c6dc00568d35c4d92cbfea21"},
 }
