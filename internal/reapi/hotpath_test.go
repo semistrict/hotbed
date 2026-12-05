@@ -14,7 +14,9 @@ import (
 	"time"
 
 	re "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
+	"google.golang.org/genproto/googleapis/bytestream"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
 
@@ -658,5 +660,187 @@ dd if=/dev/zero bs=1024 count=300 2>/dev/null | tr '\0' 'b' > large.o`
 	r2, err := execB.RunAction(ctx, badReq)
 	if err != nil || r2.GetGrpcCode() != 0 || r2.GetExitCode() != 0 {
 		t.Fatalf("worker failed to fall back on corrupt inline proto: err=%v resp=%v", err, r2)
+	}
+}
+
+// TestL1SurvivingR2GCRecoversExecuteOnReupload verifies board #15904: when R2
+// GC deletes a blob that still lives in node A's local L1, Execute's MISSING
+// response evicts the stale remote sighting so FindMissing, QueryWriteStatus,
+// PutReader, and PutBytes re-upload the blob to R2 and the retry succeeds
+// instead of looping on MISSING forever. It also verifies that repeated Put
+// skips do not slide remoteKnown forward past remoteKnownTTL.
+func TestL1SurvivingR2GCRecoversExecuteOnReupload(t *testing.T) {
+	ctx := context.Background()
+	store := newMemObjectStore()
+	clock := newFakeClock()
+	casA := newTestCAS(t, store)
+	casA.now = clock.Now
+	casB := newTestCAS(t, store)
+
+	execB := newTestExecutor(t, ExecutorConfig{
+		CAS:    casB,
+		NodeID: "node-b",
+	})
+	srvA, err := NewServer(ServerConfig{
+		CAS:             casA,
+		Dispatcher:      execB,
+		RequesterNodeID: "node-a",
+		ExecEnabled:     true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := serveExecution(t, srvA)
+
+	// Stage an action that reads an input file `in.txt`.
+	inputData := []byte("survives in L1 past 14d R2 GC")
+	inDig, err := casA.PutBytes(ctx, nil, inputData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootDir := &re.Directory{Files: []*re.FileNode{{Name: "in.txt", Digest: inDig}}}
+	rootBytes, err := proto.Marshal(rootDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootDig, err := casA.PutBytes(ctx, nil, rootBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := &re.Command{
+		Arguments:   []string{"/bin/sh", "-c", "cat in.txt > out.txt"},
+		OutputFiles: []string{"out.txt"},
+	}
+	cmdBytes, err := proto.Marshal(cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmdDig, err := casA.PutBytes(ctx, nil, cmdBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	act := &re.Action{CommandDigest: cmdDig, InputRootDigest: rootDig, DoNotCache: true}
+	actBytes, err := proto.Marshal(act)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actDig, err := casA.PutBytes(ctx, nil, actBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate R2 GC deleting in.txt while node A still holds it in L1.
+	if err := store.Delete(ctx, casA.remoteBlobKey(inDig)); err != nil {
+		t.Fatal(err)
+	}
+	if !casA.ExistsLocal(inDig) {
+		t.Fatal("precondition: inDig should still exist in node A L1")
+	}
+
+	// 1. First Execute fails with FailedPrecondition (MISSING) from node B, and
+	//    srvA must forget remoteKnown for inDig despite L1 still holding it.
+	resp1 := runExecuteToDone(t, ctx, client, &re.ExecuteRequest{InstanceName: "browsish", ActionDigest: actDig})
+	if codes.Code(resp1.GetStatus().GetCode()) != codes.FailedPrecondition {
+		t.Fatalf("first Execute status = %v, want FailedPrecondition (MISSING)", resp1.GetStatus())
+	}
+	if casA.IsDurablyKnown(inDig) {
+		t.Fatal("IsDurablyKnown(inDig) = true after MISSING, want false")
+	}
+	qws, err := srvA.QueryWriteStatus(ctx, &bytestream.QueryWriteStatusRequest{
+		ResourceName: "browsish/uploads/u1/blobs/" + inDig.Hash + "/" + "29",
+	})
+	if err != nil {
+		t.Fatalf("QueryWriteStatus: %v", err)
+	}
+	if qws.GetComplete() {
+		t.Fatalf("QueryWriteStatus.Complete = true for R2-deleted blob, want false")
+	}
+
+	// 2. FindMissing reports inDig missing and PutReader re-uploads it to R2.
+	missing, err := casA.FindMissing(ctx, []*re.Digest{inDig})
+	if err != nil {
+		t.Fatalf("FindMissing: %v", err)
+	}
+	if len(missing) != 1 || missing[0].Hash != inDig.Hash {
+		t.Fatalf("FindMissing = %v, want [%s]", missing, inDig.Hash)
+	}
+	if err := casA.PutReader(ctx, inDig, bytes.NewReader(inputData)); err != nil {
+		t.Fatalf("PutReader re-upload: %v", err)
+	}
+	if _, ok, err := store.Head(ctx, casA.remoteBlobKey(inDig)); err != nil || !ok {
+		t.Fatalf("inDig not restored to R2 after PutReader: ok=%v err=%v", ok, err)
+	}
+
+	// 3. Retry Execute succeeds immediately after the single client re-upload.
+	resp2 := runExecuteToDone(t, ctx, client, &re.ExecuteRequest{InstanceName: "browsish", ActionDigest: actDig})
+	if resp2.GetStatus().GetCode() != 0 || resp2.GetResult().GetExitCode() != 0 {
+		t.Fatalf("retry Execute failed: status=%v exit=%d stderr=%q", resp2.GetStatus(), resp2.GetResult().GetExitCode(), string(resp2.GetResult().GetStderrRaw()))
+	}
+
+	// 4. Repeated PutBytes within remoteKnownTTL must NOT slide remoteKnown
+	//    forward indefinitely; once remoteKnownTTL elapses from the real R2
+	//    sighting, a deleted R2 object is detected by FindMissing and re-uploaded
+	//    by PutBytes even though L1 still holds it.
+	clock.Advance(remoteKnownTTL - time.Minute)
+	if _, err := casA.PutBytes(ctx, inDig, inputData); err != nil {
+		t.Fatalf("PutBytes within TTL: %v", err)
+	}
+	if err := store.Delete(ctx, casA.remoteBlobKey(inDig)); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(2 * time.Minute)
+	missing, err = casA.FindMissing(ctx, []*re.Digest{inDig})
+	if err != nil {
+		t.Fatalf("FindMissing after TTL: %v", err)
+	}
+	if len(missing) != 1 || missing[0].Hash != inDig.Hash {
+		t.Fatalf("FindMissing after TTL = %v, want [%s] (PutBytes must not slide remoteKnownTTL)", missing, inDig.Hash)
+	}
+	if _, err := casA.PutBytes(ctx, inDig, inputData); err != nil {
+		t.Fatalf("PutBytes re-upload after TTL: %v", err)
+	}
+	if _, ok, err := store.Head(ctx, casA.remoteBlobKey(inDig)); err != nil || !ok {
+		t.Fatalf("inDig not restored to R2 after TTL PutBytes: ok=%v err=%v", ok, err)
+	}
+}
+
+// TestL1ActionCacheSurvivingR2GCExpires verifies board #15904 for Action Cache:
+// once remoteKnownTTL expires, an L1 Action Cache file whose R2 object was GC'd
+// is not served as a zombie hit and is cleaned from L1.
+func TestL1ActionCacheSurvivingR2GCExpires(t *testing.T) {
+	ctx := context.Background()
+	store := newMemObjectStore()
+	clock := newFakeClock()
+	cas := newTestCAS(t, store)
+	cas.now = clock.Now
+
+	actDig := DigestBytes([]byte("ac-gc-action"))
+	want := &re.ActionResult{ExitCode: 0, StdoutRaw: []byte("ok")}
+	if err := cas.PutActionResult(ctx, "browsish", actDig, want); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate R2 GC deleting the Action Cache entry while L1 still holds it.
+	if err := store.Delete(ctx, cas.remoteACKey("browsish", actDig)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Within remoteKnownTTL, L1 serves the hot entry without hitting R2.
+	getsBefore := store.gets.Load()
+	if got, err := cas.GetActionResult(ctx, "browsish", actDig); err != nil || string(got.StdoutRaw) != "ok" {
+		t.Fatalf("GetActionResult within TTL: got=%v err=%v", got, err)
+	}
+	if store.gets.Load() != getsBefore {
+		t.Fatalf("expected 0 R2 GETs within TTL, got %d", store.gets.Load()-getsBefore)
+	}
+
+	// Once remoteKnownTTL expires, GetActionResult must re-check R2, observe
+	// ErrNotFound, and delete the stale L1 AC file.
+	clock.Advance(remoteKnownTTL)
+	if got, err := cas.GetActionResult(ctx, "browsish", actDig); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetActionResult after TTL = (%v, %v), want ErrNotFound", got, err)
+	}
+	if _, err := os.Stat(cas.localACPath("browsish", actDig)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("stale L1 AC file was not removed: stat err=%v", err)
 	}
 }

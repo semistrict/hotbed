@@ -860,7 +860,7 @@ func (s *Server) QueryWriteStatus(_ context.Context, req *bytestream.QueryWriteS
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	if s.cas.ExistsLocal(res.digest) {
+	if s.cas.IsDurablyKnown(res.digest) {
 		committed := res.digest.SizeBytes
 		if res.compressor != re.Compressor_IDENTITY {
 			committed = -1

@@ -204,10 +204,13 @@ func (c *CAS) livePackedCAS() PackedCAS {
 		c.packedMu.Unlock()
 		if changed {
 			// A new cladefsd incarnation (or newly activated [cas]) may not hold
-			// blobs written before the restart/switch; re-verify via FindMissing.
+			// blobs or AC entries written before the restart/switch; re-verify.
 			c.remoteMu.Lock()
 			clear(c.remoteKnown)
 			c.remoteMu.Unlock()
+			c.acMu.Lock()
+			clear(c.acRemote)
+			c.acMu.Unlock()
 		}
 		return p
 	}
@@ -492,12 +495,35 @@ func (c *CAS) ForgetRemoteSubject(subj string) {
 }
 
 // ExistsLocal checks if d is present in the local NVMe L1 cache.
+// Callers deciding whether a blob is readable by other workers in the fleet
+// must use IsDurablyKnown instead: R2 GC (14-day TTL) can delete an object
+// while it still sits in local L1.
 func (c *CAS) ExistsLocal(d *re.Digest) bool {
 	if IsEmptyDigest(d) {
 		return true
 	}
 	st, err := os.Stat(c.localBlobPath(d))
 	return err == nil && !st.IsDir() && st.Size() == d.SizeBytes
+}
+
+// IsDurablyKnown reports whether d is present locally and, when a shared remote
+// tier (Packed CAS or R2) is configured, has been verified in that remote tier
+// within remoteKnownTTL (and not evicted via ForgetRemote).
+func (c *CAS) IsDurablyKnown(d *re.Digest) bool {
+	return c.isDurablyKnownWithPacked(d, c.livePackedCAS())
+}
+
+func (c *CAS) isDurablyKnownWithPacked(d *re.Digest, packed PackedCAS) bool {
+	if IsEmptyDigest(d) {
+		return true
+	}
+	if !c.ExistsLocal(d) {
+		return false
+	}
+	if c.remote == nil && packed == nil {
+		return true
+	}
+	return c.isRemoteKnown(d)
 }
 
 // FindMissing returns the subset of digests not present in L1, cladefsd Packed
@@ -536,12 +562,24 @@ func (c *CAS) FindMissing(ctx context.Context, digests []*re.Digest) ([]*re.Dige
 			checkPacked = append(checkPacked, d)
 			continue
 		}
-		if c.ExistsLocal(d) {
-			c.casHitsLocal.Add(1)
+		if c.remote == nil {
+			if c.ExistsLocal(d) {
+				c.casHitsLocal.Add(1)
+				continue
+			}
+			checkRemote = append(checkRemote, d)
 			continue
 		}
-		if c.remote != nil && c.isRemoteKnown(d) {
-			c.casHitsR2.Add(1)
+		// Never vouch for R2 presence from an L1 file alone: R2 GC deletes
+		// objects by upload age (14d) while L1 holds blobs until disk pressure.
+		// Require a fresh remoteKnown sighting (bounded by remoteKnownTTL and
+		// cleared on MISSING) before skipping R2 HEAD.
+		if c.isRemoteKnown(d) {
+			if c.ExistsLocal(d) {
+				c.casHitsLocal.Add(1)
+			} else {
+				c.casHitsR2.Add(1)
+			}
 			continue
 		}
 		checkRemote = append(checkRemote, d)
@@ -553,12 +591,20 @@ func (c *CAS) FindMissing(ctx context.Context, digests []*re.Digest) ([]*re.Dige
 			if errors.Is(err, ErrPackedCASUnavailable) {
 				c.markPackedUnavailable(packed, err)
 				for _, d := range checkPacked {
-					if c.ExistsLocal(d) {
-						c.casHitsLocal.Add(1)
+					if c.remote == nil {
+						if c.ExistsLocal(d) {
+							c.casHitsLocal.Add(1)
+							continue
+						}
+						checkRemote = append(checkRemote, d)
 						continue
 					}
-					if c.remote != nil && c.isRemoteKnown(d) {
-						c.casHitsR2.Add(1)
+					if c.isRemoteKnown(d) {
+						if c.ExistsLocal(d) {
+							c.casHitsLocal.Add(1)
+						} else {
+							c.casHitsR2.Add(1)
+						}
 						continue
 					}
 					checkRemote = append(checkRemote, d)
@@ -887,11 +933,12 @@ func (c *CAS) PutBytes(ctx context.Context, d *re.Digest, data []byte) (*re.Dige
 	if IsEmptyDigest(actual) {
 		return EmptyDigest, nil
 	}
-	if c.ExistsLocal(actual) && (c.livePackedCAS() == nil || actual.SizeBytes > MaxPackedCASBlobBytes || c.isRemoteKnown(actual)) {
-		c.noteStored(actual)
+	packed := c.livePackedCAS()
+	if c.isDurablyKnownWithPacked(actual, packed) {
+		c.touchFile(c.localBlobPath(actual))
 		return actual, nil
 	}
-	if packed := c.livePackedCAS(); packed != nil && actual.SizeBytes <= MaxPackedCASBlobBytes {
+	if packed != nil && actual.SizeBytes <= MaxPackedCASBlobBytes {
 		err := packed.PutBlob(ctx, actual, data)
 		if err == nil {
 			c.markRemoteKnown(actual)
@@ -945,8 +992,8 @@ func (c *CAS) BatchPutBytes(ctx context.Context, items []PackedBlobItem) []Packe
 			statuses[i] = PackedBlobStatus{Digest: actual, Code: codes.OK}
 			continue
 		}
-		if c.ExistsLocal(actual) && (packed == nil || actual.SizeBytes > MaxPackedCASBlobBytes || c.isRemoteKnown(actual)) {
-			c.noteStored(actual)
+		if c.isDurablyKnownWithPacked(actual, packed) {
+			c.touchFile(c.localBlobPath(actual))
 			statuses[i] = PackedBlobStatus{Digest: actual, Code: codes.OK}
 			continue
 		}
@@ -1047,7 +1094,10 @@ func (c *CAS) CacheBlobLocal(d *re.Digest, data []byte) error {
 		return fmt.Errorf("digest mismatch: expected %s/%d, got %s/%d", d.Hash, d.SizeBytes, actual.Hash, actual.SizeBytes)
 	}
 	if c.ExistsLocal(d) {
-		c.noteStored(d)
+		c.touchFile(c.localBlobPath(d))
+		if c.remote != nil {
+			c.markRemoteKnown(d)
+		}
 		return nil
 	}
 	tmpName, err := c.stageVerifiedTemp(d, bytes.NewReader(data))
@@ -1067,8 +1117,9 @@ func (c *CAS) CacheBlobLocal(d *re.Digest, data []byte) error {
 
 // PutReader streams r, verifies its SHA-256 and size match d, uploads to R2
 // first (write-through), and only then publishes the immutable blob to L1.
-// Because L1 is strictly a write-through cache of R2, ExistsLocal(d) guarantees
-// the blob is already durably readable from R2 by every other worker in the fleet.
+// Skipping the remote upload requires IsDurablyKnown(d) (both present in L1
+// and confirmed in remote within remoteKnownTTL) so a blob deleted by R2's
+// 14-day GC is re-uploaded instead of looping on MISSING.
 func (c *CAS) PutReader(ctx context.Context, d *re.Digest, r io.Reader) error {
 	if err := ValidateDigest(d); err != nil {
 		return err
@@ -1085,7 +1136,7 @@ func (c *CAS) PutReader(ctx context.Context, d *re.Digest, r io.Reader) error {
 		return nil
 	}
 
-	if c.ExistsLocal(d) && (c.livePackedCAS() == nil || d.SizeBytes > MaxPackedCASBlobBytes || c.isRemoteKnown(d)) {
+	if c.IsDurablyKnown(d) {
 		// Still verify the incoming stream matches d.
 		h := sha256.New()
 		n, err := io.Copy(h, r)
@@ -1096,7 +1147,7 @@ func (c *CAS) PutReader(ctx context.Context, d *re.Digest, r io.Reader) error {
 		if n != d.SizeBytes || got != d.Hash {
 			return fmt.Errorf("%w: digest mismatch: expected %s/%d, got %s/%d", ErrInvalidDigest, d.Hash, d.SizeBytes, got, n)
 		}
-		c.noteStored(d)
+		c.touchFile(c.localBlobPath(d))
 		return nil
 	}
 
@@ -1130,23 +1181,14 @@ func (c *CAS) PutStream(ctx context.Context, r io.Reader) (*re.Digest, error) {
 	if IsEmptyDigest(d) {
 		return EmptyDigest, nil
 	}
-	if c.ExistsLocal(d) && (c.livePackedCAS() == nil || d.SizeBytes > MaxPackedCASBlobBytes || c.isRemoteKnown(d)) {
-		c.noteStored(d)
+	if c.IsDurablyKnown(d) {
+		c.touchFile(c.localBlobPath(d))
 		return d, nil
 	}
 	if err := c.publishStaged(ctx, d, tmpName); err != nil {
 		return nil, err
 	}
 	return d, nil
-}
-
-// noteStored records a store of d that L1 already holds (and therefore, by the
-// write-through invariant, R2 too).
-func (c *CAS) noteStored(d *re.Digest) {
-	c.touchFile(c.localBlobPath(d))
-	if c.remote != nil {
-		c.markRemoteKnown(d)
-	}
 }
 
 // publishStaged makes the staged, verified temp file tmpName durable as d.
@@ -1304,16 +1346,24 @@ func (c *CAS) GetActionResult(ctx context.Context, instance string, actionDigest
 	if err := ValidateDigest(actionDigest); err != nil {
 		return nil, err
 	}
+	packed := c.livePackedCAS()
+	hasRemote := c.remote != nil || packed != nil
+	remoteKey := c.remoteACKey(instance, actionDigest)
 	localPath := c.localACPath(instance, actionDigest)
 	if raw, err := os.ReadFile(localPath); err == nil {
-		var ar re.ActionResult
-		if err := proto.Unmarshal(raw, &ar); err == nil {
-			c.acHits.Add(1)
-			c.touchFile(localPath)
-			return &ar, nil
+		// When backed by a shared remote AC, only serve L1 without re-checking
+		// remote while our remote sighting is still within remoteKnownTTL so
+		// entries deleted by R2's 14-day GC do not survive forever in L1.
+		if !hasRemote || c.acRemoteHolds(remoteKey, raw) {
+			var ar re.ActionResult
+			if err := proto.Unmarshal(raw, &ar); err == nil {
+				c.acHits.Add(1)
+				c.touchFile(localPath)
+				return &ar, nil
+			}
 		}
 	}
-	if packed := c.livePackedCAS(); packed != nil {
+	if packed != nil {
 		raw, err := packed.GetActionResult(ctx, packedActionKey(instance, actionDigest))
 		if err == nil {
 			var ar re.ActionResult
@@ -1321,6 +1371,7 @@ func (c *CAS) GetActionResult(ctx context.Context, instance string, actionDigest
 				c.acMisses.Add(1)
 				return nil, ErrNotFound
 			}
+			c.markACRemote(remoteKey, raw)
 			_ = c.writeLocalAC(localPath, raw)
 			c.acHits.Add(1)
 			return &ar, nil
@@ -1329,6 +1380,7 @@ func (c *CAS) GetActionResult(ctx context.Context, instance string, actionDigest
 			c.markPackedUnavailable(packed, err)
 		} else {
 			if errors.Is(err, ErrNotFound) {
+				_ = os.Remove(localPath)
 				c.acMisses.Add(1)
 			}
 			return nil, err
@@ -1338,9 +1390,10 @@ func (c *CAS) GetActionResult(ctx context.Context, instance string, actionDigest
 		c.acMisses.Add(1)
 		return nil, ErrNotFound
 	}
-	rc, _, err := c.remote.Get(ctx, c.remoteACKey(instance, actionDigest))
+	rc, _, err := c.remote.Get(ctx, remoteKey)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
+			_ = os.Remove(localPath)
 			c.acMisses.Add(1)
 		}
 		return nil, err
@@ -1355,7 +1408,7 @@ func (c *CAS) GetActionResult(ctx context.Context, instance string, actionDigest
 		c.acMisses.Add(1)
 		return nil, ErrNotFound
 	}
-	c.markACRemote(c.remoteACKey(instance, actionDigest), raw)
+	c.markACRemote(remoteKey, raw)
 	_ = c.writeLocalAC(localPath, raw)
 	c.acHits.Add(1)
 	return &ar, nil
@@ -1370,9 +1423,11 @@ func (c *CAS) PutActionResult(ctx context.Context, instance string, actionDigest
 	if err != nil {
 		return err
 	}
+	key := c.remoteACKey(instance, actionDigest)
 	if packed := c.livePackedCAS(); packed != nil {
 		err := packed.PutActionResult(ctx, packedActionKey(instance, actionDigest), raw, collectPackedActionOutputs(res))
 		if err == nil {
+			c.markACRemote(key, raw)
 			return c.writeLocalAC(c.localACPath(instance, actionDigest), raw)
 		}
 		if errors.Is(err, ErrPackedCASUnavailable) {
@@ -1382,7 +1437,6 @@ func (c *CAS) PutActionResult(ctx context.Context, instance string, actionDigest
 		}
 	}
 	if c.remote != nil {
-		key := c.remoteACKey(instance, actionDigest)
 		if !c.acRemoteHolds(key, raw) {
 			if err := c.remote.Put(ctx, key, bytes.NewReader(raw), int64(len(raw))); err != nil {
 				return err
@@ -1401,7 +1455,13 @@ func (c *CAS) CacheActionResultLocal(instance string, actionDigest *re.Digest, r
 	if err != nil {
 		return err
 	}
-	return c.writeLocalAC(c.localACPath(instance, actionDigest), raw)
+	if err := c.writeLocalAC(c.localACPath(instance, actionDigest), raw); err != nil {
+		return err
+	}
+	if c.remote != nil || c.livePackedCAS() != nil {
+		c.markACRemote(c.remoteACKey(instance, actionDigest), raw)
+	}
+	return nil
 }
 
 func marshalActionResult(actionDigest *re.Digest, res *re.ActionResult) ([]byte, error) {
