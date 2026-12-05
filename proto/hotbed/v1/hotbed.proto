@@ -9864,7 +9864,7 @@ service AgentService {
       name: "agent set"
       aliases: ["add"]
       session: true
-      format: "#{{.id}}  {{state .state}}  rev={{.revision}}  {{.slug}}  {{.name}}{{if .project}}  [{{.project}}]{{end}}{{if .t3codeThreadId}}  t3={{.t3codeThreadId}}{{end}}{{if .cockpitUrl}}\n{{.cockpitUrl}}{{end}}"
+      format: "#{{.id}}  {{state .state}}  rev={{.revision}}  {{.slug}}  {{.name}}{{if .project}}  [{{.project}}]{{end}}{{if .t3codeThreadId}}  t3={{.t3codeThreadId}}{{end}}{{if .cockpitUrl}}\n{{.cockpitUrl}}{{end}}{{with .reminder}}\n{{.}}{{end}}"
     };
   }
   // Take over the role of an existing persistent agent (active or archived)
@@ -9876,7 +9876,7 @@ service AgentService {
     option (command) = {
       name: "agent takeover"
       session: true
-      format: "#{{.id}}  {{state .state}}  rev={{.revision}}  {{.slug}}  {{.name}}{{if .project}}  [{{.project}}]{{end}}  t3={{.t3codeThreadId}}{{if .previousT3codeThreadId}}  (from {{.previousT3codeThreadId}}){{end}}{{if .cockpitUrl}}\n{{.cockpitUrl}}{{end}}"
+      format: "#{{.id}}  {{state .state}}  rev={{.revision}}  {{.slug}}  {{.name}}{{if .project}}  [{{.project}}]{{end}}  t3={{.t3codeThreadId}}{{if .previousT3codeThreadId}}  (from {{.previousT3codeThreadId}}){{end}}{{if .cockpitUrl}}\n{{.cockpitUrl}}{{end}}{{with .reminder}}\n{{.}}{{end}}"
     };
   }
   // List persistent agents across all projects (active by default).
@@ -9907,7 +9907,7 @@ service AgentService {
     option (command) = {
       name: "agent edit"
       session: true
-      format: "#{{.id}}  {{state .state}}  rev={{.revision}}  {{.slug}}  {{.name}}{{if .project}}  [{{.project}}]{{end}}"
+      format: "#{{.id}}  {{state .state}}  rev={{.revision}}  {{.slug}}  {{.name}}{{if .project}}  [{{.project}}]{{end}}{{with .reminder}}\n{{.}}{{end}}"
     };
   }
   // Archive (clear) an active persistent agent so it leaves the active roster;
@@ -10020,6 +10020,9 @@ message PersistentAgent {
   // The previous T3 Code thread ID before the most recent takeover, if any
   // (useful for inspecting prior context via `t3_thread_read`).
   string previous_t3code_thread_id = 19;
+  // Immediate follow-up instruction for the calling T3 Code thread (e.g. to
+  // rename itself to match the persistent agent's identity). Response-only.
+  optional string reminder = 20;
 }
 
 message AgentChange {

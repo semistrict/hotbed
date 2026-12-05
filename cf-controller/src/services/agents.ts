@@ -101,6 +101,14 @@ function checkAgentRevision(a: PersistentAgent, want: bigint): void {
 	checkRevision(a.revision, want, `persistent agent #${a.id}`, `hotbed agent show ${a.id}`);
 }
 
+function renameThreadReminder(agent: PersistentAgent, opts?: { takeover?: boolean }): string {
+	const rename = `Immediately rename this T3 Code thread to identify itself as this persistent agent: call \`t3_thread_update\` with \`action: "rename"\` and \`title: ${JSON.stringify(agent.name)}\` (omit \`threadId\` for this thread).`;
+	if (opts?.takeover && agent.previousT3codeThreadId) {
+		return `${rename} To catch up on prior context, inspect previous thread \`${agent.previousT3codeThreadId}\` with \`t3_thread_read\` and check \`hotbed agent messages\`.`;
+	}
+	return rename;
+}
+
 export function createAgentService(ctrl: ControllerContext): ServiceImpl<typeof AgentService> {
 	function resolveOptionalProject(opts: {
 		global?: boolean;
@@ -368,6 +376,7 @@ export function createAgentService(ctrl: ControllerContext): ServiceImpl<typeof 
 					authorThreadId,
 					previousName: prevName,
 				});
+				updated.reminder = renameThreadReminder(updated);
 				return updated;
 			}
 
@@ -394,6 +403,7 @@ export function createAgentService(ctrl: ControllerContext): ServiceImpl<typeof 
 				by,
 			});
 			broadcastAgentChange(created, "created", { authorThreadId });
+			created.reminder = renameThreadReminder(created);
 			return created;
 		},
 
@@ -455,6 +465,7 @@ export function createAgentService(ctrl: ControllerContext): ServiceImpl<typeof 
 				excludeThreadIds: rebindingDifferentThread ? new Set([prevThreadId]) : undefined,
 				previousName: prevName,
 			});
+			taken.reminder = renameThreadReminder(taken, { takeover: true });
 			return taken;
 		},
 
@@ -512,6 +523,13 @@ export function createAgentService(ctrl: ControllerContext): ServiceImpl<typeof 
 					authorThreadId,
 					previousName: prevName,
 				});
+				if (
+					authorThreadId &&
+					updated.t3codeThreadId === authorThreadId &&
+					updated.name !== prevName
+				) {
+					updated.reminder = renameThreadReminder(updated);
+				}
 			}
 			return updated;
 		},

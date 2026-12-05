@@ -276,6 +276,7 @@ export class AgentStore {
 
 		const stored = clone(PersistentAgentSchema, a);
 		stored.history = [];
+		stored.reminder = undefined;
 		const doc = marshal(PersistentAgentSchema, stored);
 		this.sql.exec(
 			`UPDATE persistent_agents

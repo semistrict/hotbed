@@ -50,6 +50,9 @@ func TestPersistentAgentLifecycleBriefingAndMessaging(t *testing.T) {
 	if a1.CockpitUrl == "" || !strings.HasSuffix(a1.CockpitUrl, "/agents/1") {
 		t.Errorf("a1 cockpitUrl = %q, want suffix /agents/1", a1.CockpitUrl)
 	}
+	if !strings.Contains(a1.GetReminder(), "t3_thread_update") || !strings.Contains(a1.GetReminder(), `"Storage Expert"`) {
+		t.Errorf("a1 reminder = %q, want t3_thread_update rename instruction", a1.GetReminder())
+	}
 
 	// Upsert via `agent set` on the same T3 thread updates in place rather than duplicating.
 	a1Upsert := &pb.PersistentAgent{}
@@ -118,6 +121,9 @@ func TestPersistentAgentLifecycleBriefingAndMessaging(t *testing.T) {
 	c.ok(shown, "agent", "show", "storage-expert")
 	if shown.Id != a1.Id || len(shown.History) < 2 {
 		t.Fatalf("show storage-expert = id %d history=%d", shown.Id, len(shown.History))
+	}
+	if shown.GetReminder() != "" {
+		t.Errorf("show should not carry persisted reminder, got %q", shown.GetReminder())
 	}
 	c.setenv("T3CODE_THREAD_ID", "thread-ci")
 	shownSelf := &pb.PersistentAgent{}
@@ -218,6 +224,9 @@ func TestPersistentAgentLifecycleBriefingAndMessaging(t *testing.T) {
 	// Because avatarSeed was cleared in step 6, takeover freezes the old thread's default seed so the avatar stays identical.
 	if taken.AvatarSeed != "CladeFS Storage Expert:thread-storage" {
 		t.Fatalf("taken.AvatarSeed = %q, want preserved seed from prior thread", taken.AvatarSeed)
+	}
+	if !strings.Contains(taken.GetReminder(), "t3_thread_update") || !strings.Contains(taken.GetReminder(), `"CladeFS Storage Expert"`) || !strings.Contains(taken.GetReminder(), "thread-storage") {
+		t.Errorf("taken reminder = %q, want rename + previous thread handoff instructions", taken.GetReminder())
 	}
 
 	// 9. Archive (`agent clear` alias) removes agent from active roster & briefing;

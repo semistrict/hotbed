@@ -12,6 +12,7 @@ Running T3 Code threads receive live roster updates via the local `hotbed daemon
 
 **Rules:**
 - **T3 Code session only:** Creating a persistent agent (`hotbed agent set`) or taking over an existing one (`hotbed agent takeover`) is only supported from inside an active T3 Code session (`$T3CODE_THREAD_ID` + live Hotbed session).
+- **Rename this thread immediately:** Right after calling `hotbed agent set`, `hotbed agent takeover`, or renaming your own persistent agent with `hotbed agent edit`, immediately rename this T3 Code thread to match its persistent agent name (`t3_thread_update` with `action: "rename"` and `title: "<Name>"`, omitting `threadId` for this thread).
 - **Explicit user intent only:** ONLY invoke `hotbed agent set`, `takeover`, `edit`, `archive`/`clear`, `restore`, or `rm` when the user explicitly asks to create, take over, update, or remove a persistent agent.
 
 ```sh

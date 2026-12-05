@@ -50040,8 +50040,11 @@ type PersistentAgent struct {
 	// The previous T3 Code thread ID before the most recent takeover, if any
 	// (useful for inspecting prior context via `t3_thread_read`).
 	PreviousT3CodeThreadId string `protobuf:"bytes,19,opt,name=previous_t3code_thread_id,json=previousT3codeThreadId,proto3" json:"previous_t3code_thread_id,omitempty"`
-	unknownFields          protoimpl.UnknownFields
-	sizeCache              protoimpl.SizeCache
+	// Immediate follow-up instruction for the calling T3 Code thread (e.g. to
+	// rename itself to match the persistent agent's identity). Response-only.
+	Reminder      *string `protobuf:"bytes,20,opt,name=reminder,proto3,oneof" json:"reminder,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *PersistentAgent) Reset() {
@@ -50203,6 +50206,13 @@ func (x *PersistentAgent) GetCockpitUrl() string {
 func (x *PersistentAgent) GetPreviousT3CodeThreadId() string {
 	if x != nil {
 		return x.PreviousT3CodeThreadId
+	}
+	return ""
+}
+
+func (x *PersistentAgent) GetReminder() string {
+	if x != nil && x.Reminder != nil {
+		return *x.Reminder
 	}
 	return ""
 }
@@ -57530,7 +57540,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x0fcheckout_remote\x18\x04 \x01(\tB\x17\x82\xb5\x18\x13*\x0fcheckout_remote8\x01R\x0echeckoutRemote\"L\n" +
 	"\x1cUnregisterCIWorkflowResponse\x12\x18\n" +
 	"\aproject\x18\x01 \x01(\tR\aproject\x12\x12\n" +
-	"\x04name\x18\x02 \x01(\tR\x04name\"\xb3\x05\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\"\xe1\x05\n" +
 	"\x0fPersistentAgent\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\x05R\x02id\x12\x12\n" +
 	"\x04slug\x18\x02 \x01(\tR\x04slug\x12\x12\n" +
@@ -57555,7 +57565,9 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\ahistory\x18\x11 \x03(\v2\x16.hotbed.v1.AgentChangeR\ahistory\x12\x1f\n" +
 	"\vcockpit_url\x18\x12 \x01(\tR\n" +
 	"cockpitUrl\x129\n" +
-	"\x19previous_t3code_thread_id\x18\x13 \x01(\tR\x16previousT3codeThreadId\"\x87\x01\n" +
+	"\x19previous_t3code_thread_id\x18\x13 \x01(\tR\x16previousT3codeThreadId\x12\x1f\n" +
+	"\breminder\x18\x14 \x01(\tH\x00R\breminder\x88\x01\x01B\v\n" +
+	"\t_reminder\"\x87\x01\n" +
 	"\vAgentChange\x12\x10\n" +
 	"\x03seq\x18\x01 \x01(\x03R\x03seq\x12\x12\n" +
 	"\x04what\x18\x02 \x01(\tR\x04what\x12 \n" +
@@ -58555,14 +58567,16 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x11ReportCIJobResult\x12#.hotbed.v1.ReportCIJobResultRequest\x1a$.hotbed.v1.ReportCIJobResultResponse\x12F\n" +
 	"\tPutCIBlob\x12\x1b.hotbed.v1.PutCIBlobRequest\x1a\x1c.hotbed.v1.PutCIBlobResponse\x12K\n" +
 	"\tGetCIBlob\x12\x1b.hotbed.v1.GetCIBlobRequest\x1a\x1c.hotbed.v1.GetCIBlobResponse\"\x03\x90\x02\x02\x1a\\\x82\xb5\x18X\n" +
-	"\x02ci\x12RGitHub-compatible CI workflow runs, surgical DAG node reruns, and R2 output/log GC2\xf1\x16\n" +
-	"\fAgentService\x12\xa6\x02\n" +
-	"\bSetAgent\x12\x1a.hotbed.v1.SetAgentRequest\x1a\x1a.hotbed.v1.PersistentAgent\"\xe1\x01\x82\xb5\x18\xdc\x01\n" +
-	"\tagent set\x18\x01b\xc7\x01#{{.id}}  {{state .state}}  rev={{.revision}}  {{.slug}}  {{.name}}{{if .project}}  [{{.project}}]{{end}}{{if .t3codeThreadId}}  t3={{.t3codeThreadId}}{{end}}{{if .cockpitUrl}}\n" +
-	"{{.cockpitUrl}}{{end}}z\x03add\x12\xdc\x02\n" +
-	"\rTakeoverAgent\x12\x1f.hotbed.v1.TakeoverAgentRequest\x1a\x1a.hotbed.v1.PersistentAgent\"\x8d\x02\x82\xb5\x18\x88\x02\n" +
-	"\x0eagent takeover\x18\x01b\xf3\x01#{{.id}}  {{state .state}}  rev={{.revision}}  {{.slug}}  {{.name}}{{if .project}}  [{{.project}}]{{end}}  t3={{.t3codeThreadId}}{{if .previousT3codeThreadId}}  (from {{.previousT3codeThreadId}}){{end}}{{if .cockpitUrl}}\n" +
-	"{{.cockpitUrl}}{{end}}\x12\x90\x02\n" +
+	"\x02ci\x12RGitHub-compatible CI workflow runs, surgical DAG node reruns, and R2 output/log GC2\xd1\x17\n" +
+	"\fAgentService\x12\xc5\x02\n" +
+	"\bSetAgent\x12\x1a.hotbed.v1.SetAgentRequest\x1a\x1a.hotbed.v1.PersistentAgent\"\x80\x02\x82\xb5\x18\xfb\x01\n" +
+	"\tagent set\x18\x01b\xe6\x01#{{.id}}  {{state .state}}  rev={{.revision}}  {{.slug}}  {{.name}}{{if .project}}  [{{.project}}]{{end}}{{if .t3codeThreadId}}  t3={{.t3codeThreadId}}{{end}}{{if .cockpitUrl}}\n" +
+	"{{.cockpitUrl}}{{end}}{{with .reminder}}\n" +
+	"{{.}}{{end}}z\x03add\x12\xfb\x02\n" +
+	"\rTakeoverAgent\x12\x1f.hotbed.v1.TakeoverAgentRequest\x1a\x1a.hotbed.v1.PersistentAgent\"\xac\x02\x82\xb5\x18\xa7\x02\n" +
+	"\x0eagent takeover\x18\x01b\x92\x02#{{.id}}  {{state .state}}  rev={{.revision}}  {{.slug}}  {{.name}}{{if .project}}  [{{.project}}]{{end}}  t3={{.t3codeThreadId}}{{if .previousT3codeThreadId}}  (from {{.previousT3codeThreadId}}){{end}}{{if .cockpitUrl}}\n" +
+	"{{.cockpitUrl}}{{end}}{{with .reminder}}\n" +
+	"{{.}}{{end}}\x12\x90\x02\n" +
 	"\n" +
 	"ListAgents\x12\x1c.hotbed.v1.ListAgentsRequest\x1a\x1d.hotbed.v1.ListAgentsResponse\"\xc4\x01\x82\xb5\x18\xbc\x01\n" +
 	"\bagent ls\x18\x01P\x01b\xab\x01{{range .agents}}#{{pad 4 .id}}  {{pad 8 (state .state)}}  {{pad 12 (or .project \"all\")}}  {{pad 24 .slug}}  {{pad 22 (short 22 .name)}}  {{short 56 .description}}\n" +
@@ -58576,10 +58590,11 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"prev-thread  {{.previousT3codeThreadId}}{{end}}{{if .sessionId}}\n" +
 	"session      {{.sessionId}}{{end}}{{with .archived}}{{if .reason}}\n" +
 	"archived     {{.reason}}{{end}}{{end}}{{if .cockpitUrl}}\n" +
-	"cockpit      {{.cockpitUrl}}{{end}}\x90\x02\x02\x12\xc3\x01\n" +
-	"\tEditAgent\x12\x1b.hotbed.v1.EditAgentRequest\x1a\x1a.hotbed.v1.PersistentAgent\"}\x82\xb5\x18y\n" +
+	"cockpit      {{.cockpitUrl}}{{end}}\x90\x02\x02\x12\xe5\x01\n" +
+	"\tEditAgent\x12\x1b.hotbed.v1.EditAgentRequest\x1a\x1a.hotbed.v1.PersistentAgent\"\x9e\x01\x82\xb5\x18\x99\x01\n" +
 	"\n" +
-	"agent edit\x18\x01bi#{{.id}}  {{state .state}}  rev={{.revision}}  {{.slug}}  {{.name}}{{if .project}}  [{{.project}}]{{end}}\x12\xaf\x01\n" +
+	"agent edit\x18\x01b\x88\x01#{{.id}}  {{state .state}}  rev={{.revision}}  {{.slug}}  {{.name}}{{if .project}}  [{{.project}}]{{end}}{{with .reminder}}\n" +
+	"{{.}}{{end}}\x12\xaf\x01\n" +
 	"\fArchiveAgent\x12\x1e.hotbed.v1.ArchiveAgentRequest\x1a\x1a.hotbed.v1.PersistentAgent\"c\x82\xb5\x18_\n" +
 	"\ragent archive\x18\x01X\x01bC#{{.id}}  {{state .state}}  rev={{.revision}}  {{.slug}}  {{.name}}z\x05clear\x12\xa6\x01\n" +
 	"\fRestoreAgent\x12\x1e.hotbed.v1.RestoreAgentRequest\x1a\x1a.hotbed.v1.PersistentAgent\"Z\x82\xb5\x18V\n" +
@@ -60407,6 +60422,7 @@ func file_hotbed_v1_hotbed_proto_init() {
 	file_hotbed_v1_hotbed_proto_msgTypes[464].OneofWrappers = []any{}
 	file_hotbed_v1_hotbed_proto_msgTypes[467].OneofWrappers = []any{}
 	file_hotbed_v1_hotbed_proto_msgTypes[474].OneofWrappers = []any{}
+	file_hotbed_v1_hotbed_proto_msgTypes[533].OneofWrappers = []any{}
 	file_hotbed_v1_hotbed_proto_msgTypes[546].OneofWrappers = []any{}
 	file_hotbed_v1_hotbed_proto_msgTypes[550].OneofWrappers = []any{
 		(*MoveAgentRequest_Before)(nil),

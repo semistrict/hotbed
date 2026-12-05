@@ -392,6 +392,7 @@ func FormatAgentUpdatesMessage(updates []*AgentDelivery) string {
 				}
 				sb.WriteString(").\n")
 				fmt.Fprintf(&sb, "Description: %s\n", sanitizeTagLine(u.Agent.GetDescription(), 1000))
+				fmt.Fprintf(&sb, "Immediately rename this T3 Code thread to match: call `t3_thread_update` with `action: \"rename\"` and `title: %q` (omit `threadId` for this thread).\n", sanitizeTagLine(u.Agent.GetName(), 80))
 				sb.WriteString("Other sessions and threads across all projects see this name and description and may contact you via `t3_thread_send` or `hotbed agent send`.\n")
 			}
 			sb.WriteString("</your_persistent_identity_update>")
