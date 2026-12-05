@@ -72,6 +72,9 @@ func (e *Engine) CreateWorkspace(ctx context.Context, req *pb.CreateWorkspaceReq
 	if err != nil {
 		return nil, err
 	}
+	if wsRuntime == runtime.KindHost {
+		return e.createNativeHostWorkspace(ctx, req)
+	}
 	if b := e.cladefs(); b != nil && wsRuntime == b.Kind() {
 		return e.createCladefsWorkspace(ctx, req, b)
 	}
@@ -604,7 +607,10 @@ func (e *Engine) ReleaseWorkspace(ctx context.Context, id string) (retErr error)
 		noteWorkspaceDisk(w.ws(), own)
 		e.mu.Unlock()
 	}
-	if b := e.cladefs(); b != nil && wsRT == b.Kind() {
+	if wsRT == runtime.KindHost {
+		e.dropNativeHostWorkspace(id)
+		vol = ""
+	} else if b := e.cladefs(); b != nil && wsRT == b.Kind() {
 		e.dropCladefsWorkspace(ctx, b, id)
 		vol = "" // its cladefs cell is deleted directly; it has no ZFS/btrfs volume
 	} else if e.usesRuntime(id) {

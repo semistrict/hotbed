@@ -331,6 +331,11 @@ export function candidateUnfit(
 	}
 	// Each reason a node can't take the run ends with the requirement that
 	// excludes it, so a caller can tell which to loosen.
+	const reqOS = p?.os ?? "";
+	const nodeOS = c.view.hb.resources?.os ?? "";
+	if (reqOS && nodeOS !== reqOS) {
+		return `${c.host} is ${nodeOS || "unknown OS"}, not ${reqOS} (--os)`;
+	}
 	const reqArch = p?.arch ?? "";
 	const nodeArch = c.view.hb.resources?.arch ?? "";
 	if (reqArch && nodeArch !== reqArch) {
@@ -341,18 +346,18 @@ export function candidateUnfit(
 		return `${c.host} has no measurement CPUs (--bench)`;
 	}
 	const reqRuntime = p?.runtime ?? "";
-	if (reqRuntime && reqRuntime !== "vm" && reqRuntime !== "cladefs") {
-		return `unknown runtime "${reqRuntime}" (want vm or cladefs) (--runtime)`;
+	if (reqRuntime && reqRuntime !== "vm" && reqRuntime !== "cladefs" && reqRuntime !== "host") {
+		return `unknown runtime "${reqRuntime}" (want vm, cladefs, or host) (--runtime)`;
 	}
 	const runtimes: string[] = (c.view.hb.resources?.runtimes ?? []).filter(
-		(r) => r === "vm" || r === "cladefs",
+		(r) => r === "vm" || r === "cladefs" || r === "host",
 	);
 	if (runtimes.length === 0) {
 		return `${c.host} has no available runtimes`;
 	}
 	// Its workspaces' cells would be in a bucket no other node reads.
 	const mismatch = c.view.hb.cladefsStore?.mismatch ?? "";
-	if (mismatch) {
+	if (mismatch && reqRuntime !== "host") {
 		return `${c.host} is not on the cluster's cladefs bucket: ${mismatch}`;
 	}
 	// A measurement runs in either runtime: a VM's on the measurement CPUs

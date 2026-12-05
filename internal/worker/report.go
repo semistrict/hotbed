@@ -6,12 +6,14 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"sort"
 	"strconv"
 	"syscall"
 
 	"github.com/semistrict/hotbed/internal/api"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
+	"github.com/semistrict/hotbed/internal/runtime"
 	"github.com/semistrict/hotbed/internal/sysinfo"
 	"github.com/semistrict/hotbed/internal/unit"
 )
@@ -36,7 +38,11 @@ func (e *Engine) Heartbeat(clusterID string) *pb.HeartbeatRequest {
 		h.CladefsPeerSite = b.PeerSite()
 		h.CladefsStore = clone(e.cladefsStore)
 		if h.Resources != nil {
-			h.Resources.Runtimes = runtimes
+			rts := slices.Clone(runtimes)
+			if e.native != nil && !slices.Contains(rts, runtime.KindHost) {
+				rts = append(rts, runtime.KindHost)
+			}
+			h.Resources.Runtimes = rts
 		}
 	}
 	if e.objectStore != nil {

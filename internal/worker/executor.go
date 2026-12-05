@@ -52,11 +52,12 @@ type cmdRef struct {
 }
 
 // launch is how to start a command: as a systemd unit (host) on the host,
-// or as a guest command (guest) in ref.target.
+// as a guest command (guest) in ref.target, or as a native host process (native).
 type launch struct {
-	ref   cmdRef
-	host  unit.Spec
-	guest runtime.CommandSpec
+	ref    cmdRef
+	host   unit.Spec
+	guest  runtime.CommandSpec
+	native nativeHostSpec
 }
 
 // ref names c to its executor. It reads only what never changes of c, so
@@ -65,15 +66,24 @@ func (e *Engine) ref(c *command) cmdRef {
 	return cmdRef{unit: c.unitName(), target: c.runtimeTarget(), id: c.cmd().Id}
 }
 
+// runsOnNativeHost reports whether c runs directly on the worker host OS
+// (runtime=host, e.g. macOS CI jobs on darwin workers).
+func (e *Engine) runsOnNativeHost(c *command) bool {
+	return e.native != nil && !c.isFreshen() && e.isNativeHostWorkspace(c.cmd().WorkspaceId)
+}
+
 // runsInGuest reports whether c runs in a VM, through the node's
 // WorkspaceRuntime (e.guest), rather than on the host: a command of a VM
 // workspace, or a base build's freshen in its VM.
 func (e *Engine) runsInGuest(c *command) bool {
-	return e.guest != nil && (c.isVMFreshen() || e.usesRuntime(c.runtimeTarget()))
+	return !e.runsOnNativeHost(c) && e.guest != nil && (c.isVMFreshen() || e.usesRuntime(c.runtimeTarget()))
 }
 
 // executorFor is the executor that runs c.
 func (e *Engine) executorFor(c *command) commandExecutor {
+	if e.runsOnNativeHost(c) {
+		return e.native
+	}
 	if e.runsInGuest(c) {
 		return e.guest
 	}

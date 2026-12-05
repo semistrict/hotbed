@@ -71,12 +71,14 @@ type Config struct {
 }
 
 // DefaultPortableCPUTemplate returns machined's canonical portable Firecracker
-// CPU template for a Linux architecture so newly booted VMs can live-migrate
-// across CPU generations of the same vendor (Zen+ <-> Zen 4 <-> Zen 5, etc.).
+// CPU template for a Linux architecture.
+//
+// Currently disabled (returns "") on amd64 because machined's x86-64-v3
+// template clears SVM and VMX CPUID bits, which removes /dev/kvm inside guest
+// VMs and breaks nested Firecracker / KVM workloads (board 16080). Re-enable
+// once machined's x86-64-v3 template preserves nested virtualization flags.
 func DefaultPortableCPUTemplate(goarch string) string {
 	switch goarch {
-	case "amd64":
-		return "x86-64-v3"
 	case "arm64":
 		return "armv8.0"
 	default:

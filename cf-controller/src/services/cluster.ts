@@ -1586,6 +1586,12 @@ export function createClusterService(
 				req.eof,
 				ctrl.now(),
 			);
+			if (req.eof && ctrl.onRunsSettledFn) {
+				// Wake CI settlement immediately when a finished command's final output
+				// chunks + EOF land in CommandDO so archived logs and steps are never
+				// captured before EOF (board 16078).
+				ctrl.waitUntil(ctrl.onRunsSettledFn());
+			}
 			return create(PushCommandOutputResponseSchema, { ackedOffset: BigInt(ackedOffset) });
 		},
 

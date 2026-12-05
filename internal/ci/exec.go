@@ -35,6 +35,8 @@ type JobSpec struct {
 	JobKey        string                       `json:"job_key"`
 	Attempt       int32                        `json:"attempt"`
 	Repo          string                       `json:"repo"`
+	RepoURL       string                       `json:"repo_url,omitempty"`
+	GitHubRepo    string                       `json:"github_repository,omitempty"`
 	Ref           string                       `json:"ref"`
 	SHA           string                       `json:"sha"`
 	Event         string                       `json:"event"`
@@ -86,6 +88,7 @@ type JobResult struct {
 	JobID       string            `json:"job_id"`
 	Attempt     int32             `json:"attempt"`
 	Conclusion  string            `json:"conclusion"`
+	SHA         string            `json:"sha,omitempty"`
 	Outputs     map[string]string `json:"outputs,omitempty"`
 	Steps       []StepResult      `json:"steps,omitempty"`
 	Annotations []Annotation      `json:"annotations,omitempty"`
@@ -144,7 +147,7 @@ func RunExecMain(args []string) int {
 	if encoded, err := json.Marshal(res); err == nil {
 		fmt.Fprintf(os.Stdout, "\n%s%s\n", ResultMarkerPrefix, base64.StdEncoding.EncodeToString(encoded))
 	}
-	if res.Conclusion != "success" {
+	if res.Conclusion != "success" && res.Conclusion != "skipped" {
 		return 1
 	}
 	return 0
@@ -169,9 +172,10 @@ type jobRunner struct {
 	stepStates map[string]string
 	stepsData  map[string]any
 	anns       []Annotation
-	summaryBuf strings.Builder
-	postHooks  []func(context.Context) error
-	jobStatus  string
+	summaryBuf  strings.Builder
+	postHooks   []func(context.Context) error
+	jobStatus   string
+	resolvedSHA string
 }
 
 // ExecuteJob runs one GitHub Actions job node inside the workspace and returns its structured result.
@@ -199,12 +203,23 @@ func ExecuteJob(ctx context.Context, spec JobSpec, stdout, stderr io.Writer) Job
 	if workDir == "" {
 		workDir, _ = os.Getwd()
 	}
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		res.ErrorMsg = fmt.Sprintf("create work dir: %v", err)
+		return res
+	}
 	tempDir, err := os.MkdirTemp("", "hotbed-ci-*")
 	if err != nil {
 		res.ErrorMsg = fmt.Sprintf("create temp dir: %v", err)
 		return res
 	}
 	defer os.RemoveAll(tempDir)
+
+	resolvedSHA := strings.TrimSpace(spec.SHA)
+	if resolvedSHA == "" {
+		resolvedSHA = gitHeadSHA(ctx, workDir)
+	}
+	spec.SHA = resolvedSHA
+	ghRepo := resolveGitHubRepository(spec)
 
 	cacheDir := spec.CacheDir
 	if cacheDir == "" {
@@ -224,13 +239,13 @@ func ExecuteJob(ctx context.Context, spec JobSpec, stdout, stderr io.Writer) Job
 		}
 	}
 
-	jobEnv := buildJobEnv(spec, wf.Name, workDir, tempDir)
+	jobEnv := buildJobEnv(spec, wf.Name, ghRepo, workDir, tempDir)
 	evalData := map[string]any{
 		"github": map[string]any{
-			"repository": spec.Repo,
+			"repository": ghRepo,
 			"ref":        spec.Ref,
 			"ref_name":   strings.TrimPrefix(strings.TrimPrefix(spec.Ref, "refs/heads/"), "refs/tags/"),
-			"sha":        spec.SHA,
+			"sha":        resolvedSHA,
 			"event_name": spec.Event,
 			"actor":      spec.Actor,
 			"workflow":   wf.Name,
@@ -267,9 +282,10 @@ func ExecuteJob(ctx context.Context, spec JobSpec, stdout, stderr io.Writer) Job
 		masker:     NewSecretMasker(spec.Secrets),
 		evalCtx:    &EvalContext{Data: evalData, WorkDir: workDir, JobStatus: "success"},
 		jobEnv:     jobEnv,
-		stepStates: map[string]string{},
-		stepsData:  evalData["steps"].(map[string]any),
-		jobStatus:  "success",
+		stepStates:  map[string]string{},
+		stepsData:   evalData["steps"].(map[string]any),
+		jobStatus:   "success",
+		resolvedSHA: resolvedSHA,
 	}
 
 	for _, layer := range []map[string]string{wf.Env, jobDef.Env, spec.ExtraEnv} {
@@ -286,6 +302,7 @@ func ExecuteJob(ctx context.Context, spec JobSpec, stdout, stderr io.Writer) Job
 		if ok, err := EvalCondition(jobDef.If, jr.evalCtx); err == nil && !ok {
 			jr.printf("[hotbed/ci] job skipped by if condition: %s\n", jobDef.If)
 			res.Conclusion = "skipped"
+			res.SHA = jr.resolvedSHA
 			return res
 		}
 	}
@@ -326,7 +343,11 @@ func ExecuteJob(ctx context.Context, spec JobSpec, stdout, stderr io.Writer) Job
 		}
 	}
 
+	if jr.resolvedSHA == "" {
+		jr.setResolvedSHA(gitHeadSHA(ctx, workDir))
+	}
 	res.Conclusion = jr.jobStatus
+	res.SHA = jr.resolvedSHA
 	res.Steps = stepResults
 	res.Annotations = jr.anns
 	res.Summary = jr.summaryBuf.String()
@@ -502,33 +523,7 @@ func (jr *jobRunner) tryBuiltin(ctx context.Context, uses string, with, outputs 
 	}
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "actions/checkout":
-		// Hotbed already forked a warm CoW workspace with the repo checked out!
-		target := with["ref"]
-		if target == "" {
-			target = jr.spec.SHA
-		}
-		if target != "" {
-			headOut, _ := exec.CommandContext(ctx, "git", "-C", jr.workDir, "rev-parse", "HEAD").Output()
-			if strings.TrimSpace(string(headOut)) != target {
-				_ = exec.CommandContext(ctx, "git", "-C", jr.workDir, "fetch", "--depth=1", "origin", target).Run()
-				if err := exec.CommandContext(ctx, "git", "-C", jr.workDir, "checkout", "--force", target).Run(); err != nil {
-					jr.printf("[hotbed/ci/checkout] git checkout %s skipped/warn: %v\n", target, err)
-				}
-			}
-		}
-		if sub := strings.ToLower(strings.TrimSpace(with["submodules"])); sub == "true" || sub == "recursive" {
-			if _, err := os.Stat(filepath.Join(jr.workDir, ".gitmodules")); err == nil {
-				args := []string{"-C", jr.workDir, "submodule", "update", "--init"}
-				if sub == "recursive" {
-					args = append(args, "--recursive")
-				}
-				if err := exec.CommandContext(ctx, "git", args...).Run(); err != nil {
-					jr.printf("[hotbed/ci/checkout] submodule update warn: %v\n", err)
-				}
-			}
-		}
-		jr.printf("[hotbed/ci/checkout] workspace already warm via hotbed CoW base (%s)\n", jr.workDir)
-		return true, nil
+		return true, jr.runCheckout(ctx, with)
 
 	case "actions/cache", "actions/cache/restore", "actions/cache/save":
 		doRestore := !strings.HasSuffix(strings.ToLower(name), "/save")
@@ -725,17 +720,276 @@ func (jr *jobRunner) cloneAction(ctx context.Context, uses string) (string, erro
 	}
 	dest := filepath.Join(jr.actionDir, sanitizeKey(parts[0]+"-"+parts[1]+"-"+ref))
 	if _, err := os.Stat(dest); err != nil {
-		_ = os.MkdirAll(jr.actionDir, 0o755)
+		if err := os.MkdirAll(jr.actionDir, 0o755); err != nil {
+			return "", fmt.Errorf("create action cache dir: %w", err)
+		}
 		url := fmt.Sprintf("https://github.com/%s/%s.git", parts[0], parts[1])
-		cmd := exec.CommandContext(ctx, "git", "clone", "--depth=1", "--branch", ref, url, dest)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			return "", fmt.Errorf("clone action %s: %v (%s)", uses, err, string(out))
+		if err := cloneActionRef(ctx, url, ref, dest); err != nil {
+			return "", fmt.Errorf("clone action %s: %w", uses, err)
 		}
 	}
 	if len(parts) > 2 {
 		return filepath.Join(dest, filepath.Join(parts[2:]...)), nil
 	}
 	return dest, nil
+}
+
+// cloneActionRef fetches a GitHub Action repo at ref (branch, tag, or commit SHA)
+// into a temporary sibling directory and atomically renames it to dest so a
+// failed or interrupted fetch never leaves a partial cache directory behind.
+func cloneActionRef(ctx context.Context, url, ref, dest string) error {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return fmt.Errorf("empty action ref")
+	}
+	parent := filepath.Dir(dest)
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.MkdirTemp(parent, ".clone-*")
+	if err != nil {
+		return err
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.RemoveAll(tmp)
+		}
+	}()
+
+	if isFullCommitSHA(ref) {
+		if err := gitFetchAndCheckoutSHA(ctx, url, ref, tmp); err != nil {
+			return err
+		}
+	} else {
+		// Try shallow branch/tag clone first; fall back to SHA fetch for short SHAs.
+		if out, err := runGit(ctx, "", "clone", "--depth=1", "--branch", ref, url, tmp); err != nil {
+			if !isShortCommitSHA(ref) {
+				return fmt.Errorf("%v (%s)", err, strings.TrimSpace(string(out)))
+			}
+			_ = os.RemoveAll(tmp)
+			if err := os.MkdirAll(tmp, 0o755); err != nil {
+				return err
+			}
+			if shaErr := gitFetchAndCheckoutSHA(ctx, url, ref, tmp); shaErr != nil {
+				return fmt.Errorf("%v (%s); sha fallback: %w", err, strings.TrimSpace(string(out)), shaErr)
+			}
+		}
+	}
+
+	if err := os.Rename(tmp, dest); err != nil {
+		// Another concurrent clone may have populated dest first.
+		if _, statErr := os.Stat(dest); statErr == nil {
+			return nil
+		}
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func gitFetchAndCheckoutSHA(ctx context.Context, url, ref, dir string) error {
+	if out, err := runGit(ctx, "", "init", "-q", dir); err != nil {
+		return fmt.Errorf("git init: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+	if out, err := runGit(ctx, dir, "remote", "add", "origin", url); err != nil {
+		return fmt.Errorf("git remote add: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+	// GitHub and servers with uploadpack.allowReachableSHA1InWant accept
+	// direct shallow SHA fetches; fall back to a full fetch only if the server
+	// refuses an unadvertised object or short SHA.
+	if _, err := runGit(ctx, dir, "fetch", "--depth=1", "origin", ref); err == nil {
+		if out, err := runGit(ctx, dir, "checkout", "--detach", "FETCH_HEAD"); err != nil {
+			return fmt.Errorf("git checkout FETCH_HEAD: %v (%s)", err, strings.TrimSpace(string(out)))
+		}
+		return nil
+	}
+	if out, err := runGit(ctx, dir, "fetch", "origin"); err != nil {
+		return fmt.Errorf("git fetch origin: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+	if out, err := runGit(ctx, dir, "checkout", "--detach", ref); err != nil {
+		return fmt.Errorf("git checkout %s: %v (%s)", ref, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func runGit(ctx context.Context, dir string, args ...string) ([]byte, error) {
+	fullArgs := args
+	if dir != "" {
+		fullArgs = append([]string{"-C", dir}, args...)
+	}
+	cmd := exec.CommandContext(ctx, "git", fullArgs...)
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	return cmd.CombinedOutput()
+}
+
+func isHexString(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isFullCommitSHA(ref string) bool {
+	return (len(ref) == 40 || len(ref) == 64) && isHexString(ref)
+}
+
+func isShortCommitSHA(ref string) bool {
+	return len(ref) >= 7 && len(ref) < 40 && isHexString(ref)
+}
+
+func gitHeadSHA(ctx context.Context, dir string) string {
+	if dir == "" {
+		return ""
+	}
+	out, err := runGit(ctx, dir, "rev-parse", "HEAD")
+	if err != nil {
+		return ""
+	}
+	sha := strings.TrimSpace(string(out))
+	if isFullCommitSHA(sha) {
+		return sha
+	}
+	return ""
+}
+
+func resolveGitHubRepository(spec JobSpec) string {
+	if s := strings.TrimSpace(spec.GitHubRepo); s != "" {
+		return s
+	}
+	if strings.Contains(spec.Repo, "/") {
+		return spec.Repo
+	}
+	if u := strings.TrimSpace(spec.RepoURL); u != "" {
+		trimmed := strings.TrimSuffix(u, ".git")
+		trimmed = strings.TrimSuffix(trimmed, "/")
+		for _, prefix := range []string{"https://github.com/", "http://github.com/", "git@github.com:"} {
+			if rest, ok := strings.CutPrefix(trimmed, prefix); ok && strings.Contains(rest, "/") {
+				return rest
+			}
+		}
+	}
+	return spec.Repo
+}
+
+func (jr *jobRunner) setResolvedSHA(sha string) {
+	sha = strings.TrimSpace(sha)
+	if sha == "" {
+		return
+	}
+	jr.resolvedSHA = sha
+	jr.jobEnv["GITHUB_SHA"] = sha
+	if gh, ok := jr.evalCtx.Data["github"].(map[string]any); ok {
+		gh["sha"] = sha
+	}
+}
+
+func (jr *jobRunner) runCheckout(ctx context.Context, with map[string]string) error {
+	checkoutDir := jr.workDir
+	if rel := strings.TrimSpace(with["path"]); rel != "" {
+		checkoutDir = resolveDir(jr.workDir, rel)
+	}
+	target := strings.TrimSpace(with["ref"])
+	if target == "" {
+		target = strings.TrimSpace(jr.spec.SHA)
+	}
+	if target == "" {
+		target = strings.TrimSpace(jr.spec.Ref)
+	}
+	fetchDepth := strings.TrimSpace(with["fetch-depth"])
+
+	repoURL := strings.TrimSpace(jr.spec.RepoURL)
+	if repo := strings.TrimSpace(with["repository"]); repo != "" && strings.Contains(repo, "/") {
+		repoURL = fmt.Sprintf("https://github.com/%s.git", repo)
+	}
+
+	_, gitErr := os.Stat(filepath.Join(checkoutDir, ".git"))
+	if gitErr != nil {
+		if repoURL == "" {
+			jr.printf("[hotbed/ci/checkout] workspace already prepared (%s)\n", checkoutDir)
+			return nil
+		}
+		if err := os.MkdirAll(checkoutDir, 0o755); err != nil {
+			return err
+		}
+		if out, err := runGit(ctx, "", "init", "-q", checkoutDir); err != nil {
+			return fmt.Errorf("git init %s: %v (%s)", checkoutDir, err, strings.TrimSpace(string(out)))
+		}
+		if out, err := runGit(ctx, checkoutDir, "remote", "add", "origin", repoURL); err != nil {
+			return fmt.Errorf("git remote add origin: %v (%s)", err, strings.TrimSpace(string(out)))
+		}
+		fetchArgs := []string{"fetch"}
+		if fetchDepth != "0" {
+			depth := "1"
+			if fetchDepth != "" {
+				depth = fetchDepth
+			}
+			fetchArgs = append(fetchArgs, "--depth="+depth)
+		}
+		fetchArgs = append(fetchArgs, "origin")
+		if target != "" {
+			fetchArgs = append(fetchArgs, target)
+		}
+		if out, err := runGit(ctx, checkoutDir, fetchArgs...); err != nil {
+			return fmt.Errorf("git fetch %s (%s): %v (%s)", repoURL, target, err, strings.TrimSpace(string(out)))
+		}
+		if out, err := runGit(ctx, checkoutDir, "checkout", "--force", "--detach", "FETCH_HEAD"); err != nil {
+			return fmt.Errorf("git checkout FETCH_HEAD: %v (%s)", err, strings.TrimSpace(string(out)))
+		}
+		jr.printf("[hotbed/ci/checkout] cloned %s into %s\n", repoURL, checkoutDir)
+	} else {
+		// Warm CoW workspace with .git already present.
+		if target != "" {
+			head := gitHeadSHA(ctx, checkoutDir)
+			if head != target {
+				if _, remErr := runGit(ctx, checkoutDir, "remote", "get-url", "origin"); remErr == nil {
+					fetchArgs := []string{"fetch"}
+					if fetchDepth != "0" {
+						depth := "1"
+						if fetchDepth != "" {
+							depth = fetchDepth
+						}
+						fetchArgs = append(fetchArgs, "--depth="+depth)
+					}
+					fetchArgs = append(fetchArgs, "origin", target)
+					if _, ferr := runGit(ctx, checkoutDir, fetchArgs...); ferr == nil {
+						if err := exec.CommandContext(ctx, "git", "-C", checkoutDir, "checkout", "--force", "--detach", "FETCH_HEAD").Run(); err != nil {
+							jr.printf("[hotbed/ci/checkout] git checkout FETCH_HEAD warn: %v\n", err)
+						}
+					} else if err := exec.CommandContext(ctx, "git", "-C", checkoutDir, "checkout", "--force", target).Run(); err != nil {
+						jr.printf("[hotbed/ci/checkout] git checkout %s skipped/warn: %v\n", target, err)
+					}
+				} else if err := exec.CommandContext(ctx, "git", "-C", checkoutDir, "checkout", "--force", target).Run(); err != nil {
+					jr.printf("[hotbed/ci/checkout] git checkout %s skipped/warn: %v\n", target, err)
+				}
+			}
+		}
+		jr.printf("[hotbed/ci/checkout] workspace already warm via hotbed CoW base (%s)\n", checkoutDir)
+	}
+
+	if sub := strings.ToLower(strings.TrimSpace(with["submodules"])); sub == "true" || sub == "recursive" {
+		if _, err := os.Stat(filepath.Join(checkoutDir, ".gitmodules")); err == nil {
+			args := []string{"submodule", "update", "--init"}
+			if sub == "recursive" {
+				args = append(args, "--recursive")
+			}
+			if out, err := runGit(ctx, checkoutDir, args...); err != nil {
+				jr.printf("[hotbed/ci/checkout] submodule update warn: %v (%s)\n", err, strings.TrimSpace(string(out)))
+			}
+		}
+	}
+	if checkoutDir == jr.workDir {
+		if sha := gitHeadSHA(ctx, checkoutDir); sha != "" {
+			jr.setResolvedSHA(sha)
+		}
+	}
+	return nil
 }
 
 func loadActionMeta(dir string) (*ActionMeta, error) {
@@ -961,7 +1215,7 @@ func (jr *jobRunner) printf(format string, args ...any) {
 	_, _ = fmt.Fprint(jr.stdout, jr.masker.Mask(fmt.Sprintf(format, args...)))
 }
 
-func buildJobEnv(spec JobSpec, wfName, workDir, tempDir string) map[string]string {
+func buildJobEnv(spec JobSpec, wfName, ghRepo, workDir, tempDir string) map[string]string {
 	env := map[string]string{}
 	for _, kv := range os.Environ() {
 		if eq := strings.IndexByte(kv, '='); eq > 0 {
@@ -978,7 +1232,7 @@ func buildJobEnv(spec JobSpec, wfName, workDir, tempDir string) map[string]strin
 	env["GITHUB_WORKFLOW"] = wfName
 	env["GITHUB_RUN_ID"] = spec.RunID
 	env["GITHUB_JOB"] = spec.JobKey
-	env["GITHUB_REPOSITORY"] = spec.Repo
+	env["GITHUB_REPOSITORY"] = ghRepo
 	env["GITHUB_REF"] = spec.Ref
 	env["GITHUB_REF_NAME"] = strings.TrimPrefix(strings.TrimPrefix(spec.Ref, "refs/heads/"), "refs/tags/")
 	env["GITHUB_SHA"] = spec.SHA

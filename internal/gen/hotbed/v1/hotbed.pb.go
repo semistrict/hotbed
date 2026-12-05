@@ -8323,8 +8323,12 @@ type CreateWorkspaceRequest struct {
 	// bucket-backed cladefs cell in R2 (sync + drop local copy, never delete) if
 	// this workspace fails or is released before capture completes.
 	PreserveCaptureCell bool `protobuf:"varint,31,opt,name=preserve_capture_cell,json=preserveCaptureCell,proto3" json:"preserve_capture_cell,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	// Optional OS runner base image preset (e.g. "ubuntu-24.04") for clean CI
+	// runner workspaces; forks directly from the provisioned OS base image
+	// without running project setup steps or auto-capturing a project base.
+	BaseImage     string `protobuf:"bytes,32,opt,name=base_image,json=baseImage,proto3" json:"base_image,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *CreateWorkspaceRequest) Reset() {
@@ -8546,6 +8550,13 @@ func (x *CreateWorkspaceRequest) GetPreserveCaptureCell() bool {
 	return false
 }
 
+func (x *CreateWorkspaceRequest) GetBaseImage() string {
+	if x != nil {
+		return x.BaseImage
+	}
+	return ""
+}
+
 // Placement narrows where a run may go. The controller picks among the nodes
 // left by load, preferring one where the session already has a workspace,
 // then one with a warm base of its project.
@@ -8563,7 +8574,7 @@ type Placement struct {
 	// The memory the run is guaranteed (memory.low): nodes with less RAM are
 	// left out, and those it fits on now preferred.
 	MemoryLowBytes int64 `protobuf:"varint,4,opt,name=memory_low_bytes,json=memoryLowBytes,proto3" json:"memory_low_bytes,omitempty"`
-	// Execution runtime required ("vm", "cladefs", or empty for auto/default).
+	// Execution runtime required ("vm", "cladefs", "host", or empty for auto/default).
 	Runtime string `protobuf:"bytes,5,opt,name=runtime,proto3" json:"runtime,omitempty"`
 	// The vCPUs the run's VM is to have: nodes with fewer CPUs are left out.
 	VmCpus int32 `protobuf:"varint,6,opt,name=vm_cpus,json=vmCpus,proto3" json:"vm_cpus,omitempty"`
@@ -8578,8 +8589,10 @@ type Placement struct {
 	// held (Workspace.disk_peak_bytes). A node whose room for a new workspace
 	// (HeartbeatRequest.disk_room_bytes) is short of it is not given one.
 	DiskEstimateBytes int64 `protobuf:"varint,9,opt,name=disk_estimate_bytes,json=diskEstimateBytes,proto3" json:"disk_estimate_bytes,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// Only nodes running this host OS, as Resources.os says it: linux or darwin.
+	Os            string `protobuf:"bytes,10,opt,name=os,proto3" json:"os,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Placement) Reset() {
@@ -8673,6 +8686,13 @@ func (x *Placement) GetDiskEstimateBytes() int64 {
 		return x.DiskEstimateBytes
 	}
 	return 0
+}
+
+func (x *Placement) GetOs() string {
+	if x != nil {
+		return x.Os
+	}
+	return ""
 }
 
 type GetWorkspaceRequest struct {
@@ -51176,7 +51196,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\rfiles_changed\x18\x05 \x01(\x05R\ffilesChanged\x12\x19\n" +
 	"\bsync_dir\x18\x06 \x01(\tR\asyncDir\x12(\n" +
 	"\x10base_commit_time\x18\a \x01(\x03R\x0ebaseCommitTime\x12#\n" +
-	"\ranchor_commit\x18\b \x01(\tR\fanchorCommit\"\xdb\b\n" +
+	"\ranchor_commit\x18\b \x01(\tR\fanchorCommit\"\xfa\b\n" +
 	"\x16CreateWorkspaceRequest\x12\x12\n" +
 	"\x04repo\x18\x01 \x01(\tR\x04repo\x12\x14\n" +
 	"\x05agent\x18\x02 \x01(\tR\x05agent\x122\n" +
@@ -51210,8 +51230,10 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x15resume_capture_target\x18\x1d \x01(\v2\x1b.hotbed.v1.WorkspaceCaptureR\x13resumeCaptureTarget\x12\x1d\n" +
 	"\n" +
 	"capture_id\x18\x1e \x01(\tR\tcaptureId\x122\n" +
-	"\x15preserve_capture_cell\x18\x1f \x01(\bR\x13preserveCaptureCellJ\x04\b\x03\x10\x04J\x04\b\x04\x10\x05J\x04\b\t\x10\n" +
-	"J\x04\b\r\x10\x0eR\x06branchR\x04nodeR\vrepo_config\"\xb2\x02\n" +
+	"\x15preserve_capture_cell\x18\x1f \x01(\bR\x13preserveCaptureCell\x12\x1d\n" +
+	"\n" +
+	"base_image\x18  \x01(\tR\tbaseImageJ\x04\b\x03\x10\x04J\x04\b\x04\x10\x05J\x04\b\t\x10\n" +
+	"J\x04\b\r\x10\x0eR\x06branchR\x04nodeR\vrepo_config\"\xc2\x02\n" +
 	"\tPlacement\x12\x12\n" +
 	"\x04node\x18\x01 \x01(\tR\x04node\x12\x12\n" +
 	"\x04arch\x18\x02 \x01(\tR\x04arch\x12\x14\n" +
@@ -51221,7 +51243,9 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\avm_cpus\x18\x06 \x01(\x05R\x06vmCpus\x12&\n" +
 	"\x0fvm_memory_bytes\x18\a \x01(\x03R\rvmMemoryBytes\x122\n" +
 	"\x15memory_estimate_bytes\x18\b \x01(\x03R\x13memoryEstimateBytes\x12.\n" +
-	"\x13disk_estimate_bytes\x18\t \x01(\x03R\x11diskEstimateBytes\"%\n" +
+	"\x13disk_estimate_bytes\x18\t \x01(\x03R\x11diskEstimateBytes\x12\x0e\n" +
+	"\x02os\x18\n" +
+	" \x01(\tR\x02os\"%\n" +
 	"\x13GetWorkspaceRequest\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\"'\n" +
 	"\x15WatchWorkspaceRequest\x12\x0e\n" +

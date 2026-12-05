@@ -463,11 +463,14 @@ func (e *Engine) readStates(ctx context.Context, active []*command) (states []*u
 	if len(active) == 0 {
 		return states, time.Time{}
 	}
-	var hostRefs, guestRefs []cmdRef
+	var hostRefs, guestRefs, nativeRefs []cmdRef
 	for _, c := range active {
-		if e.runsInGuest(c) {
+		switch {
+		case e.runsOnNativeHost(c):
+			nativeRefs = append(nativeRefs, e.ref(c))
+		case e.runsInGuest(c):
 			guestRefs = append(guestRefs, e.ref(c))
-		} else {
+		default:
 			hostRefs = append(hostRefs, e.ref(c))
 		}
 	}
@@ -488,6 +491,10 @@ func (e *Engine) readStates(ctx context.Context, active []*command) (states []*u
 	if len(guestRefs) > 0 {
 		read(e.guest, guestRefs)
 		sampledAt = time.Time{} // a guest's counters are read now, not when the host's were
+	}
+	if len(nativeRefs) > 0 {
+		read(e.native, nativeRefs)
+		sampledAt = time.Time{}
 	}
 	if sampledAt.IsZero() {
 		sampledAt = e.now()
@@ -1100,6 +1107,7 @@ func (e *Engine) admit(ctx context.Context) {
 		c.cmd().Reason = ""
 		x := e.executorFor(c)
 		inGuest := e.runsInGuest(c)
+		onNativeHost := e.runsOnNativeHost(c)
 		l, err := e.launch(c)
 		volPath := e.commandVolPath(c)
 		cmdID := c.cmd().Id
@@ -1135,7 +1143,7 @@ func (e *Engine) admit(ctx context.Context) {
 			}
 		}
 		madeTmp := false
-		if err == nil && !inGuest {
+		if err == nil && !inGuest && !onNativeHost {
 			if err = e.makeTmp(c); err != nil {
 				err = fmt.Errorf("make its tmp: %w", err)
 			} else {
@@ -1612,9 +1620,12 @@ func (e *Engine) roomFor(c *command, mem sysinfo.Mem, hasMem bool) (kind, reason
 func (e *Engine) launch(c *command) (launch, error) {
 	l := launch{ref: e.ref(c)}
 	var err error
-	if e.runsInGuest(c) {
+	switch {
+	case e.runsOnNativeHost(c):
+		l.native, err = e.nativeSpec(c)
+	case e.runsInGuest(c):
 		l.guest, err = e.guestSpec(c)
-	} else {
+	default:
 		l.host, err = e.unitSpec(c)
 	}
 	return l, err

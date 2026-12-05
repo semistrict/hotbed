@@ -333,7 +333,7 @@ func (e *Engine) retireVMs(ctx context.Context) {
 	}
 }
 
-// resolveWorkspaceRuntime picks "vm" or "cladefs" for a CreateWorkspaceRequest.
+// resolveWorkspaceRuntime picks "vm", "cladefs", or "host" for a CreateWorkspaceRequest.
 func (e *Engine) resolveWorkspaceRuntime(req *pb.CreateWorkspaceRequest) (string, error) {
 	rt := req.GetRuntime()
 	if rt == "" && req.GetPlacement() != nil {
@@ -366,8 +366,13 @@ func (e *Engine) resolveWorkspaceRuntime(req *pb.CreateWorkspaceRequest) (string
 			return "", api.Errorf(api.CodePlatformNotSupported, "cladefs host-FUSE runtime is not enabled on this worker")
 		}
 		return runtime.KindCladefs, nil
+	case runtime.KindHost:
+		if e.native == nil {
+			return "", api.Errorf(api.CodePlatformNotSupported, "host runtime is not enabled on this worker")
+		}
+		return runtime.KindHost, nil
 	default:
-		return "", api.Errorf(api.CodeInvalidArgs, "unknown runtime %q (want vm or cladefs)", rt)
+		return "", api.Errorf(api.CodeInvalidArgs, "unknown runtime %q (want vm, cladefs, or host)", rt)
 	}
 }
 

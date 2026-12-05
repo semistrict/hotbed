@@ -309,6 +309,21 @@ var guestSysctls = []struct {
 	{"net/ipv4/ip_forward", "1\n"},
 }
 
+// startGuestUdevd starts systemd-udevd when installed in the guest rootfs (e.g.
+// ubuntu-24.04 runner images) so /etc/udev/rules.d rules and udevadm commands
+// work inside the microVM.
+func startGuestUdevd(log *slog.Logger) {
+	for _, p := range []string{"/usr/lib/systemd/systemd-udevd", "/lib/systemd/systemd-udevd"} {
+		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			_ = os.MkdirAll("/etc/udev/rules.d", 0o755)
+			if err := exec.Command(p, "--daemon").Run(); err != nil && log != nil {
+				log.Warn("start guest systemd-udevd failed", "path", p, "err", err)
+			}
+			return
+		}
+	}
+}
+
 func configureGuestSysctls(log *slog.Logger, procRoot string) {
 	sysDir := filepath.Join(procRoot, "sys")
 	for _, s := range guestSysctls {
@@ -634,6 +649,10 @@ func runPID1Supervisor(log *slog.Logger, nofile uint64) bool {
 	// Bare devtmpfs creates /dev/fuse, /dev/userfaultfd, /dev/kvm, and
 	// /dev/net/tun as 0600 root:root (no udev); open them to workspace users.
 	fixDevPermissions(log, "/dev")
+	// Start systemd-udevd when installed in the guest rootfs (e.g. ubuntu-24.04
+	// runner images) so udevadm control --reload-rules and udevadm trigger work
+	// and rules written to /etc/udev/rules.d/ take effect.
+	startGuestUdevd(log)
 	configureGuestSysctls(log, "/proc")
 	configureGuestMGLRU(log, "/sys")
 	// Shield hotbed-guestd (PID 1 and its forked PID 2 child) from the guest

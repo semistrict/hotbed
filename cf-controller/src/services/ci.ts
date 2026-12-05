@@ -48,6 +48,7 @@ import {
 	RunCommandRequestSchema,
 	StopCommandRequestSchema,
 	SweepCIObjectsResponseSchema,
+	TtyMode,
 	UnregisterCIWorkflowResponseSchema,
 	type CIAnnotation,
 	type CIBlob,
@@ -71,6 +72,7 @@ const MAX_TOTAL_CONCURRENT_CI_JOBS = 8;
 const MAX_LAUNCHES_PER_TICK = 1;
 const LAUNCH_TIMEOUT_MS = 120_000;
 const RETRY_BACKOFF_MS = 15_000;
+const OUTPUT_EOF_GRACE_MS = 30_000;
 
 export interface CIRunner {
 	tickCI(): Promise<void>;
@@ -110,6 +112,7 @@ interface ExecResultEnvelope {
 	job_id?: string;
 	attempt?: number;
 	conclusion?: string;
+	sha?: string;
 	outputs?: Record<string, string>;
 	steps?: Array<{
 		index: number;
@@ -135,6 +138,52 @@ interface ExecResultEnvelope {
 	error_msg?: string;
 }
 
+export interface RunsOnPlacement {
+	os: string;
+	arch: string;
+	runtime: string;
+	baseImage: string;
+}
+
+/**
+ * Maps a GitHub Actions `runs-on` label (or comma-joined label list) to Hotbed
+ * workspace placement + optional runner base image preset.
+ * - `macos*` / `darwin*` -> native macOS host runtime on darwin nodes (never a Linux VM)
+ * - `ubuntu-24.04*` / `ubuntu-latest` -> Linux VM booted from the Ubuntu 24.04 runner base image
+ */
+export function placementFromRunsOn(runsOn: string): RunsOnPlacement {
+	const low = runsOn.toLowerCase();
+	if (low.includes("macos") || low.includes("darwin")) {
+		const isIntel =
+			low.includes("intel") ||
+			low.includes("amd64") ||
+			low.includes("x86_64") ||
+			low.includes("macos-13");
+		return {
+			os: "darwin",
+			arch: isIntel ? "amd64" : "arm64",
+			runtime: "host",
+			baseImage: "",
+		};
+	}
+	const isArm = low.includes("arm64") || low.includes("aarch64") || low.includes("-arm");
+	if (low.includes("ubuntu-24.04") || low.includes("ubuntu-latest")) {
+		return {
+			os: "",
+			arch: isArm ? "arm64" : "amd64",
+			runtime: "vm",
+			baseImage: "ubuntu-24.04",
+		};
+	}
+	if (isArm) {
+		return { os: "", arch: "arm64", runtime: "", baseImage: "" };
+	}
+	if (low.includes("amd64") || low.includes("x86_64") || low.includes("ubuntu")) {
+		return { os: "", arch: "amd64", runtime: "", baseImage: "" };
+	}
+	return { os: "", arch: "", runtime: "", baseImage: "" };
+}
+
 export function createCIService(
 	ctrl: ControllerContext,
 	ws: WorkspaceHelpers,
@@ -150,21 +199,15 @@ export function createCIService(
 		return cleaned || "item";
 	}
 
-	function inferArchFromRunsOn(runsOn: string): string {
-		const low = runsOn.toLowerCase();
-		if (
-			low.includes("arm64") ||
-			low.includes("aarch64") ||
-			low.includes("-arm") ||
-			low.includes("macos") ||
-			low.includes("darwin")
-		) {
-			return "arm64";
+	function resolveRepoUrl(projectName: string, repoId: string): string {
+		if (!projectName || !repoId) return "";
+		try {
+			const p = ctrl.store.projects.get(projectName);
+			const hosted = hostedProject(ctrl, p);
+			return hosted.repos.find((r) => r.id === repoId)?.url ?? "";
+		} catch {
+			return "";
 		}
-		if (low.includes("amd64") || low.includes("x86_64") || low.includes("ubuntu")) {
-			return "amd64";
-		}
-		return "";
 	}
 
 	function computeNextCronAt(crons: readonly string[], nowMs: number, paused: boolean): number {
@@ -450,15 +493,24 @@ export function createCIService(
 			const overrides = parseJsonObject<CIJobOverrides>(job.overridesJson, {});
 			const needsPayload = await buildNeedsPayload(run.id, needs);
 
+			const inferred = placementFromRunsOn(job.runsOn);
+			const runtime = overrides.vmCpus || overrides.vmMemoryBytes ? "vm" : inferred.runtime;
+			const baseImage = runtime === "host" ? "" : inferred.baseImage;
+			const repoUrl = resolveRepoUrl(run.project, run.repo);
+
 			jobSessionId = createJobSession(run, job);
 			const w = await ws.createWhenFree(
 				create(CreateWorkspaceRequestSchema, {
 					sessionId: jobSessionId,
 					repo: run.repo,
 					waitForCapacity: false,
+					fresh: Boolean(baseImage),
+					baseImage,
+					noCapture: Boolean(baseImage) || runtime === "host",
 					placement: create(PlacementSchema, {
-						arch: overrides.arch || inferArchFromRunsOn(job.runsOn),
-						runtime: overrides.vmCpus || overrides.vmMemoryBytes ? "vm" : "",
+						os: inferred.os,
+						arch: overrides.arch || inferred.arch,
+						runtime,
 						vmCpus: overrides.vmCpus ?? 0,
 						vmMemoryBytes: BigInt(overrides.vmMemoryBytes ?? 0),
 					}),
@@ -473,11 +525,13 @@ export function createCIService(
 				job_key: job.jobKey,
 				attempt: job.attempt,
 				repo: run.repo,
+				repo_url: repoUrl,
 				ref: run.ref,
 				sha: run.sha,
 				event: run.event,
 				actor: run.actor,
 				workflow_yaml: run.workflowYaml,
+				work_dir: baseImage && run.repo ? `/work/${run.repo}` : "",
 				matrix,
 				needs: needsPayload,
 				extra_env: { ...runEnv, ...overrides.extraEnv },
@@ -487,12 +541,13 @@ export function createCIService(
 
 			const execCmd = [
 				"if [ -x /run/hotbed-tools/hotbed-guestd ]; then exec /run/hotbed-tools/hotbed-guestd __ci-exec;",
+				'elif [ -n "$HOTBED_BIN" ] && [ -x "$HOTBED_BIN" ]; then exec "$HOTBED_BIN" __ci-exec;',
 				"elif command -v hotbed-guestd >/dev/null 2>&1; then exec hotbed-guestd __ci-exec;",
 				"else exec hotbed __ci-exec; fi",
 			].join(" ");
 			const cmdReq = create(RunCommandRequestSchema, {
 				workspaceId: w.id,
-				repo: run.repo,
+				repo: baseImage ? "" : run.repo,
 				args: ["sh", "-c", execCmd],
 				env: [
 					`HOTBED_CI_JOB_SPEC=${specB64}`,
@@ -501,6 +556,7 @@ export function createCIService(
 				],
 				description: `ci:${run.workflowName}/${job.name}`,
 				attached: false,
+				tty: TtyMode.OFF,
 				placement: w.placement,
 			});
 			const cmd = await ws.runCommandInternal(cmdReq);
@@ -571,6 +627,7 @@ export function createCIService(
 	async function archiveCommandLogAndExtractResult(
 		run: CIRunRow,
 		job: CIJobRow,
+		preReadStream?: Awaited<ReturnType<typeof ctrl.commands.readOutputChunks>>,
 	): Promise<{
 		envelope: ExecResultEnvelope | null;
 		logKey: string;
@@ -580,7 +637,7 @@ export function createCIService(
 		if (!job.commandId) {
 			return { envelope: null, logKey: "", bytesRaw: 0, expiresAt: 0 };
 		}
-		const stream = await ctrl.commands.readOutputChunks(job.commandId, 0);
+		const stream = preReadStream ?? (await ctrl.commands.readOutputChunks(job.commandId, 0));
 		if (!stream.hasOutput || stream.chunks.length === 0) {
 			return { envelope: null, logKey: "", bytesRaw: 0, expiresAt: 0 };
 		}
@@ -665,7 +722,28 @@ export function createCIService(
 			const finished = ctrl.store.commands.finished(job.commandId);
 			if (!finished) continue;
 
-			const archived = await archiveCommandLogAndExtractResult(run, job);
+			// Wait for the worker's outputPusher to deliver the final chunks + EOF
+			// to CommandDO before archiving the log and parsing ::hotbed-ci-result::
+			// (board 16078). Bounded by OUTPUT_EOF_GRACE_MS so a dead worker or a
+			// command that failed before starting never stalls the job forever.
+			const outputStream = await ctrl.commands.readOutputChunks(job.commandId, 0);
+			const endedAtMs = Number(finished.endedAt ?? 0n);
+			const commandStarted =
+				finished.exitCode !== undefined || finished.seconds > 0 || outputStream.hasOutput;
+			if (
+				!outputStream.eof &&
+				commandStarted &&
+				endedAtMs > 0 &&
+				ctrl.now() - endedAtMs < OUTPUT_EOF_GRACE_MS
+			) {
+				continue;
+			}
+
+			const archived = await archiveCommandLogAndExtractResult(run, job, outputStream);
+			if (archived.envelope?.sha && !run.sha) {
+				ctrl.store.ci.updateRun(run.id, { sha: archived.envelope.sha });
+				run.sha = archived.envelope.sha;
+			}
 			let conclusion = "failure";
 			if (finished.state === CommandState.SUCCEEDED) conclusion = "success";
 			else if (finished.state === CommandState.CANCELLED) conclusion = "cancelled";
@@ -701,11 +779,11 @@ export function createCIService(
 			}
 			ctrl.store.ci.updateJob(job.id, patch);
 
-			// Release passed workspaces immediately; preserve failed workspaces when keep_on_fail is set for `hotbed shell` debugging!
+			// Release passed/skipped workspaces immediately; preserve failed workspaces when keep_on_fail is set for `hotbed shell` debugging!
 			const shouldKeep =
 				Boolean(job.keepWorkspace) ||
 				Boolean(run.keepWorkspace) ||
-				(conclusion !== "success" && Boolean(run.keepOnFail));
+				(conclusion === "failure" && Boolean(run.keepOnFail));
 			if (job.workspaceId && !shouldKeep) {
 				try {
 					const wsRow = ctrl.store.workspaces.get(job.workspaceId);

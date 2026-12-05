@@ -1809,6 +1809,10 @@ message CreateWorkspaceRequest {
   // bucket-backed cladefs cell in R2 (sync + drop local copy, never delete) if
   // this workspace fails or is released before capture completes.
   bool preserve_capture_cell = 31;
+  // Optional OS runner base image preset (e.g. "ubuntu-24.04") for clean CI
+  // runner workspaces; forks directly from the provisioned OS base image
+  // without running project setup steps or auto-capturing a project base.
+  string base_image = 32;
 }
 
 // Placement narrows where a run may go. The controller picks among the nodes
@@ -1827,7 +1831,7 @@ message Placement {
   // The memory the run is guaranteed (memory.low): nodes with less RAM are
   // left out, and those it fits on now preferred.
   int64 memory_low_bytes = 4;
-  // Execution runtime required ("vm", "cladefs", or empty for auto/default).
+  // Execution runtime required ("vm", "cladefs", "host", or empty for auto/default).
   string runtime = 5;
   // The vCPUs the run's VM is to have: nodes with fewer CPUs are left out.
   int32 vm_cpus = 6;
@@ -1842,6 +1846,8 @@ message Placement {
   // held (Workspace.disk_peak_bytes). A node whose room for a new workspace
   // (HeartbeatRequest.disk_room_bytes) is short of it is not given one.
   int64 disk_estimate_bytes = 9;
+  // Only nodes running this host OS, as Resources.os says it: linux or darwin.
+  string os = 10;
 }
 
 message GetWorkspaceRequest {

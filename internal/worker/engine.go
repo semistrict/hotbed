@@ -9,6 +9,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -232,6 +234,10 @@ type EngineConfig struct {
 	SystemUpgradeIdlePoll time.Duration
 	// SystemUpgradeArch overrides runtime.GOARCH in system auto-upgrade tests.
 	SystemUpgradeArch string
+	// EnableNativeHost enables the native host runtime ("host") for tests on
+	// non-darwin hosts. On darwin it is enabled automatically so macOS workers
+	// can run native macOS CI jobs alongside machined Linux VMs.
+	EnableNativeHost bool
 }
 
 func (e *Engine) streamKeepalive() time.Duration {
@@ -266,9 +272,11 @@ type Engine struct {
 	// node last read of each project's setup (repo_steps.go).
 	repoSteps repoStepsCache
 	// host runs commands on the host; guest, when the node has a
-	// WorkspaceRuntime, runs them in VMs (executorFor).
+	// WorkspaceRuntime, runs them in VMs; native, when enabled (macOS workers),
+	// runs host-runtime commands natively on the host OS (executorFor).
 	host          unitExecutor
 	guest         *guestExecutor
+	native        *nativeHostExecutor
 	freshenBudget *freshenBudget
 
 	mu              sync.Mutex
@@ -393,6 +401,8 @@ type Engine struct {
 	// e.mu (preventing re-entrant deadlocks when callers such as endBy already
 	// hold e.mu and query usesRuntime).
 	vmWorkspaces sync.Map // workspace ID -> struct{}
+	// hostWorkspaces records workspace IDs created with runtime="host".
+	hostWorkspaces sync.Map // workspace ID -> struct{}
 	// vmCacheReclaim tracks per-VM proactive guest page-cache reclaim state
 	// (guarded by e.mu) so host memory pressure triggers bounded, non-overlapping
 	// guestd Reclaim calls.
@@ -758,7 +768,7 @@ func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 	}
 	if b := e.cladefs(); b != nil {
 		e.resources.Runtimes = b.Runtimes()
-		e.resources.Capabilities = []string{"http-proxy", "snapshots", "capture-base", "capture-resume"}
+		e.resources.Capabilities = []string{"http-proxy", "snapshots", "capture-base", "capture-resume", "base-image"}
 		if cfg.VM != nil && cfg.VM.SupportsLiveMigration() {
 			e.resources.Capabilities = append(e.resources.Capabilities, "live-migrate")
 			e.resources.CpuTemplate = cfg.VM.CPUTemplate()
@@ -769,6 +779,12 @@ func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 	} else {
 		e.resources.Runtimes = []string{runtime.KindCladefs}
 		e.resources.Capabilities = []string{"http-proxy"}
+	}
+	if cfg.EnableNativeHost || goruntime.GOOS == "darwin" {
+		e.native = newNativeHostExecutor()
+		if !slices.Contains(e.resources.Runtimes, runtime.KindHost) {
+			e.resources.Runtimes = append(e.resources.Runtimes, runtime.KindHost)
+		}
 	}
 	if cfg.Bench != nil {
 		e.resources.BenchCpus = cfg.Bench.CPUs().String()
@@ -904,6 +920,9 @@ func (e *Engine) load() error {
 		// none is taken for fresh: the next command boots its own.
 		e.workspaces[r.Workspace.Id] = &workspace{rec: r, vmUsed: r.Workspace.Runtime == runtime.KindVM,
 			vmMeasured: e.cfg.VM != nil && e.cfg.VM.MeasuredVM(r.Workspace.Id)}
+		if r.Workspace.Runtime == runtime.KindHost {
+			e.hostWorkspaces.Store(r.Workspace.Id, struct{}{})
+		}
 		if r.Workspace.Runtime == runtime.KindVM {
 			e.vmWorkspaces.Store(r.Workspace.Id, struct{}{})
 			// Every workspace not released keeps the cell its record names,
@@ -1027,6 +1046,9 @@ func (e *Engine) Close() error {
 	e.bg.Wait()
 	if e.guest != nil {
 		e.guest.Close()
+	}
+	if e.native != nil {
+		e.native.Close()
 	}
 	if e.reapi != nil {
 		_ = e.reapi.Close()

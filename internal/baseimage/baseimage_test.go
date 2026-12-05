@@ -415,6 +415,50 @@ func TestSpecKeyAndDefaultProvisionScript(t *testing.T) {
 	}
 }
 
+// Regression test for board 16076: ubuntu-24.04 runner preset must pin an
+// immutable multi-arch digest, configure GitHub's apt mirror layout and udev,
+// and pass bash -n.
+func TestRunnerSpecUbuntu2404(t *testing.T) {
+	if !strings.Contains(baseimage.Ubuntu2404Image, "@sha256:") {
+		t.Fatalf("Ubuntu2404Image %q must be pinned by @sha256 digest", baseimage.Ubuntu2404Image)
+	}
+	if _, err := name.ParseReference(baseimage.Ubuntu2404Image); err != nil {
+		t.Fatalf("name.ParseReference(Ubuntu2404Image): %v", err)
+	}
+	spec, err := baseimage.RunnerSpec(baseimage.RunnerBaseImageUbuntu2404, baseimage.Spec{Arch: "amd64"})
+	if err != nil {
+		t.Fatalf("RunnerSpec(ubuntu-24.04): %v", err)
+	}
+	if spec.Image != baseimage.Ubuntu2404Image {
+		t.Fatalf("spec.Image = %q, want %q", spec.Image, baseimage.Ubuntu2404Image)
+	}
+	for _, want := range []string{
+		"/etc/apt/apt-mirrors.txt",
+		"/etc/apt/sources.list.d/ubuntu.sources",
+		"URIs: mirror+file:/etc/apt/apt-mirrors.txt",
+		"URIs: http://ports.ubuntu.com/ubuntu-ports/",
+		"/etc/udev/rules.d",
+		"udevadm",
+		"nodejs",
+		"docker.io",
+		"rustup",
+	} {
+		if !strings.Contains(spec.Script, want) {
+			t.Errorf("Ubuntu2404ProvisionScript missing %q", want)
+		}
+	}
+	if bashPath, err := exec.LookPath("bash"); err == nil {
+		cmd := exec.Command(bashPath, "-n")
+		cmd.Stdin = strings.NewReader(spec.Script)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Errorf("Ubuntu2404ProvisionScript failed bash -n: %v\n%s", err, out)
+		}
+	}
+	if _, err := baseimage.RunnerSpec("unknown-os", baseimage.Spec{}); err == nil {
+		t.Fatal("expected error for unknown base_image preset")
+	}
+}
+
 func TestManagerEnsureCachesDeduplicatesAndRecovers(t *testing.T) {
 	store := &fake.Store{Root: t.TempDir()}
 	var pulls, provisions atomic.Int32

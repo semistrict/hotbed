@@ -1,3 +1,4 @@
+import { create } from "@bufbuild/protobuf";
 import { describe, expect, it } from "vitest";
 import { gunzipBytes, gzipBytes, sweepCIObjects } from "../src/ci-gc.ts";
 import {
@@ -6,6 +7,12 @@ import {
 	interpolateMatrixExpr,
 	parseWorkflowPlan,
 } from "../src/ci-yaml.ts";
+import { CommandState, PlacementSchema, ResourcesSchema } from "../src/gen/hotbed/v1/hotbed_pb.ts";
+import { type Candidate, candidateUnfit, chooseCandidate } from "../src/placement.ts";
+import { createCIService, placementFromRunsOn } from "../src/services/ci.ts";
+import type { ControllerContext } from "../src/context.ts";
+import type { WorkspaceHelpers } from "../src/services/workspaces.ts";
+import type { CIBlobRow, CIJobRow, CIRunRow } from "../src/store/ci.ts";
 
 function fakeR2Bucket(
 	entries: Array<{
@@ -230,5 +237,414 @@ describe("ci-gc R2 archival and TTL expiration", () => {
 		]);
 		expect(map.has("_ci/cluster-1/logs/ci-2/fresh.log.gz")).toBe(true);
 		expect(map.has("00000001/cell-keep")).toBe(true);
+	});
+});
+
+describe("CI runs-on placement (#16076, #16079)", () => {
+	function nodeCandidate(
+		host: string,
+		os: string,
+		arch: string,
+		runtimes: string[],
+		capabilities: string[] = [],
+	): Candidate {
+		const resources = create(ResourcesSchema, {
+			os,
+			arch,
+			cpus: 16,
+			memoryBytes: 32n << 30n,
+			runtimes,
+			capabilities,
+		});
+		return {
+			view: { online: true, hb: { resources }, node: { id: host } },
+			host,
+			mine: "",
+			warm: true,
+			broken: false,
+			tunnelConnected: true,
+			cpus: 16,
+			cpuBusy: 0,
+			queued: 0,
+			parked: 0,
+			ram: 32n << 30n,
+			free: 32n << 30n,
+			pressure: 0,
+		} as unknown as Candidate;
+	}
+
+	it("maps macos-15 to darwin/arm64 host runtime and ubuntu-24.04 to vm with ubuntu-24.04 baseImage", () => {
+		expect(placementFromRunsOn("macos-15")).toEqual({
+			os: "darwin",
+			arch: "arm64",
+			runtime: "host",
+			baseImage: "",
+		});
+		expect(placementFromRunsOn("macos-13")).toEqual({
+			os: "darwin",
+			arch: "amd64",
+			runtime: "host",
+			baseImage: "",
+		});
+		expect(placementFromRunsOn("ubuntu-24.04")).toEqual({
+			os: "",
+			arch: "amd64",
+			runtime: "vm",
+			baseImage: "ubuntu-24.04",
+		});
+		expect(placementFromRunsOn("ubuntu-24.04-arm")).toEqual({
+			os: "",
+			arch: "arm64",
+			runtime: "vm",
+			baseImage: "ubuntu-24.04",
+		});
+	});
+
+	it("routes macos-15 only to darwin nodes advertising host runtime, never Linux Firecracker VMs", () => {
+		const linuxArm = nodeCandidate("arm-linux", "linux", "arm64", ["vm"], ["base-image"]);
+		const macOld = nodeCandidate("mac-old", "darwin", "arm64", ["vm"], ["base-image"]);
+		const macHost = nodeCandidate(
+			"ramons-macbook-pro",
+			"darwin",
+			"arm64",
+			["vm", "host"],
+			["base-image"],
+		);
+
+		const p = placementFromRunsOn("macos-15");
+		const placement = create(PlacementSchema, {
+			os: p.os,
+			arch: p.arch,
+			runtime: p.runtime,
+		});
+		expect(candidateUnfit(linuxArm, placement, [])).toContain("is linux, not darwin");
+		expect(candidateUnfit(macOld, placement, [])).toContain("not host");
+		expect(candidateUnfit(macHost, placement, [])).toBe("");
+
+		const chosen = chooseCandidate([linuxArm, macOld, macHost], placement, [], false);
+		expect(chosen.err).toBeUndefined();
+		expect(chosen.chosen?.host).toBe("ramons-macbook-pro");
+	});
+});
+
+describe("CI settlement output EOF barrier, SHA recording, and skipped jobs (#16077, #16078)", () => {
+	function makeInMemoryR2() {
+		const store = new Map<string, Uint8Array>();
+		const bucket = {
+			async put(key: string, body: ArrayBuffer | Uint8Array) {
+				store.set(key, body instanceof Uint8Array ? body : new Uint8Array(body));
+			},
+			async get(key: string) {
+				const data = store.get(key);
+				if (!data) return null;
+				return {
+					async arrayBuffer() {
+						return data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
+					},
+				};
+			},
+		} as unknown as R2Bucket;
+		return { bucket, store };
+	}
+
+	function makeSettleHarness(opts: {
+		nowMs: number;
+		run: CIRunRow;
+		jobs: CIJobRow[];
+		finishedByCmd: Map<
+			string,
+			{ state: CommandState; exitCode?: number; seconds: number; endedAt: bigint; reason: string }
+		>;
+		streamByCmd: Map<
+			string,
+			{
+				chunks: Array<{ offset: number; nextOffset: number; receivedAt: number; data: Uint8Array }>;
+				eof: boolean;
+				hasOutput: boolean;
+			}
+		>;
+	}) {
+		let now = opts.nowMs;
+		const run = { ...opts.run };
+		const jobs = new Map(opts.jobs.map((j) => [j.id, { ...j }]));
+		const blobs: CIBlobRow[] = [];
+		const releasedWS: string[] = [];
+		const endedSessions: string[] = [];
+		const { bucket, store } = makeInMemoryR2();
+
+		const ctrl = {
+			clusterId: "test-cluster",
+			now: () => now,
+			waitUntil: (p: Promise<unknown>) => {
+				void p;
+			},
+			releaseWorkspace: async (wsId: string) => {
+				releasedWS.push(wsId);
+			},
+			endSession: async (sessId: string) => {
+				endedSessions.push(sessId);
+			},
+			commands: {
+				readOutputChunks: async (cmdId: string) =>
+					opts.streamByCmd.get(cmdId) ?? { chunks: [], eof: false, hasOutput: false },
+			},
+			store: {
+				ci: {
+					activeRuns: () => (run.status === "running" ? [run] : []),
+					getRun: () => run,
+					updateRun: (_id: string, patch: Partial<CIRunRow>) => {
+						Object.assign(run, patch);
+					},
+					listJobs: () => [...jobs.values()],
+					updateJob: (id: string, patch: Partial<CIJobRow>) => {
+						Object.assign(jobs.get(id)!, patch);
+					},
+					upsertBlob: (row: CIBlobRow) => {
+						blobs.push(row);
+					},
+					listRunBlobs: () => blobs,
+					runningJobs: () => [...jobs.values()].filter((j) => j.status === "running"),
+				},
+				commands: {
+					finished: (cmdId: string) => opts.finishedByCmd.get(cmdId),
+				},
+				workspaces: {
+					get: (wsId: string) => ({ id: wsId, session: `sess-${wsId}` }),
+				},
+			},
+		} as unknown as ControllerContext;
+
+		const { impl, runner } = createCIService(ctrl, {} as WorkspaceHelpers, bucket);
+		return {
+			impl,
+			runner,
+			run,
+			jobs,
+			store,
+			releasedWS,
+			endedSessions,
+			setNow: (ms: number) => {
+				now = ms;
+			},
+		};
+	}
+
+	function baseRun(overrides: Partial<CIRunRow> = {}): CIRunRow {
+		return {
+			id: "ci-test1",
+			project: "cladefs",
+			repo: "cladefs",
+			workflowName: "CI",
+			workflowFile: ".github/workflows/ci.yml",
+			workflowYaml: "name: CI\njobs:\n  test:\n    steps:\n      - run: echo ok\n",
+			ref: "refs/heads/main",
+			sha: "",
+			event: "workflow_dispatch",
+			actor: "ramon",
+			status: "running",
+			conclusion: "",
+			sessionId: "ci-test1",
+			keepOnFail: 1,
+			keepWorkspace: 0,
+			extraEnvJson: "{}",
+			startedAt: 1000,
+			endedAt: 0,
+			durationMs: 0,
+			createdAt: 1000,
+			...overrides,
+		};
+	}
+
+	function baseJob(overrides: Partial<CIJobRow> = {}): CIJobRow {
+		return {
+			id: "ci-test1/test",
+			runId: "ci-test1",
+			jobKey: "test",
+			name: "test",
+			attempt: 1,
+			layer: 0,
+			status: "running",
+			conclusion: "",
+			runsOn: "ubuntu-24.04",
+			needsJson: "[]",
+			matrixJson: "{}",
+			workspaceId: "ws-1",
+			commandId: "cmd-1",
+			nodeId: "node-1",
+			outputsJson: "{}",
+			stepsJson: "[]",
+			annotationsJson: "[]",
+			summary: "",
+			logObjectKey: "",
+			logBytesRaw: 0,
+			logExpiresAt: 0,
+			keepWorkspace: 0,
+			overridesJson: "{}",
+			startedAt: 1000,
+			endedAt: 0,
+			durationMs: 0,
+			errorMsg: "",
+			...overrides,
+		};
+	}
+
+	it("waits for output EOF before archiving logs, parsing steps, and recording run.sha", async () => {
+		const enc = new TextEncoder();
+		const headChunk = enc.encode("[hotbed/ci] job ci-test1/test\n##[group]Step 1: checkout\n");
+		const commitSha = "abcdef0123456789abcdef0123456789abcdef01";
+		const envelopeB64 = btoa(
+			JSON.stringify({
+				run_id: "ci-test1",
+				job_id: "ci-test1/test",
+				attempt: 1,
+				conclusion: "failure",
+				sha: commitSha,
+				steps: [
+					{
+						index: 0,
+						name: "checkout",
+						status: "completed",
+						conclusion: "success",
+						exit_code: 0,
+						started_at: 1000,
+						ended_at: 1100,
+						duration_ms: 100,
+					},
+					{
+						index: 1,
+						name: "test",
+						status: "completed",
+						conclusion: "failure",
+						exit_code: 1,
+						started_at: 1100,
+						ended_at: 2000,
+						duration_ms: 900,
+					},
+				],
+			}),
+		);
+		const tailChunk = enc.encode(
+			`##[endgroup]\n##[group]Step 2: test\nboom\n##[endgroup]\n::hotbed-ci-result::${envelopeB64}\n`,
+		);
+
+		const finishedByCmd = new Map([
+			[
+				"cmd-1",
+				{ state: CommandState.FAILED, exitCode: 1, seconds: 1, endedAt: 2000n, reason: "" },
+			],
+		]);
+		const streamByCmd = new Map([
+			[
+				"cmd-1",
+				{
+					chunks: [
+						{ offset: 0, nextOffset: headChunk.byteLength, receivedAt: 1050, data: headChunk },
+					],
+					eof: false,
+					hasOutput: true,
+				},
+			],
+		]);
+
+		const h = makeSettleHarness({
+			nowMs: 2100,
+			run: baseRun(),
+			jobs: [baseJob()],
+			finishedByCmd,
+			streamByCmd,
+		});
+
+		// Command finished 100ms ago, but outputPusher hasn't sent EOF yet:
+		// settleCI MUST NOT archive the truncated prefix!
+		await h.runner.settleCI();
+		expect(h.jobs.get("ci-test1/test")!.status).toBe("running");
+		expect(h.store.size).toBe(0);
+
+		// Now final chunks + EOF land in CommandDO.
+		streamByCmd.set("cmd-1", {
+			chunks: [
+				{ offset: 0, nextOffset: headChunk.byteLength, receivedAt: 1050, data: headChunk },
+				{
+					offset: headChunk.byteLength,
+					nextOffset: headChunk.byteLength + tailChunk.byteLength,
+					receivedAt: 2150,
+					data: tailChunk,
+				},
+			],
+			eof: true,
+			hasOutput: true,
+		});
+		h.setNow(2200);
+		await h.runner.settleCI();
+
+		const job = h.jobs.get("ci-test1/test")!;
+		expect(job.status).toBe("completed");
+		expect(job.conclusion).toBe("failure");
+		expect(h.run.sha).toBe(commitSha);
+		const steps = JSON.parse(job.stepsJson) as Array<{ name: string; conclusion: string }>;
+		expect(steps).toHaveLength(2);
+		expect(steps[1]).toMatchObject({ name: "test", conclusion: "failure" });
+
+		const rawGz = h.store.get(job.logObjectKey)!;
+		const plain = new TextDecoder().decode(await gunzipBytes(rawGz));
+		expect(plain).toContain("boom");
+		expect(plain).not.toContain("::hotbed-ci-result::");
+	});
+
+	it("settles skipped jobs as skipped (not failure) and releases their workspaces even with keepOnFail", async () => {
+		const enc = new TextEncoder();
+		const envelopeB64 = btoa(
+			JSON.stringify({
+				run_id: "ci-hunt",
+				job_id: "ci-hunt/soak",
+				attempt: 1,
+				conclusion: "skipped",
+				sha: "1111111111111111111111111111111111111111",
+			}),
+		);
+		const fullChunk = enc.encode(
+			`[hotbed/ci] job skipped by if condition\n::hotbed-ci-result::${envelopeB64}\n`,
+		);
+		const finishedByCmd = new Map([
+			[
+				"cmd-skip",
+				{ state: CommandState.SUCCEEDED, exitCode: 0, seconds: 0.2, endedAt: 1200n, reason: "" },
+			],
+		]);
+		const streamByCmd = new Map([
+			[
+				"cmd-skip",
+				{
+					chunks: [
+						{ offset: 0, nextOffset: fullChunk.byteLength, receivedAt: 1200, data: fullChunk },
+					],
+					eof: true,
+					hasOutput: true,
+				},
+			],
+		]);
+
+		const h = makeSettleHarness({
+			nowMs: 1250,
+			run: baseRun({ id: "ci-hunt", keepOnFail: 1 }),
+			jobs: [
+				baseJob({
+					id: "ci-hunt/soak",
+					runId: "ci-hunt",
+					jobKey: "soak",
+					commandId: "cmd-skip",
+					workspaceId: "ws-skip",
+				}),
+			],
+			finishedByCmd,
+			streamByCmd,
+		});
+
+		await h.runner.settleCI();
+		expect(h.jobs.get("ci-hunt/soak")!.conclusion).toBe("skipped");
+		expect(h.run.status).toBe("completed");
+		expect(h.run.conclusion).toBe("success");
+		expect(h.run.sha).toBe("1111111111111111111111111111111111111111");
+		expect(h.releasedWS).toEqual(["ws-skip"]);
 	});
 });

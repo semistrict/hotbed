@@ -1392,7 +1392,7 @@ func (e *Engine) createCladefsWorkspace(ctx context.Context, req *pb.CreateWorks
 	for _, r := range p.GetRepos() {
 		repos = append(repos, &pb.WorkspaceRepo{Repo: r.GetId()})
 	}
-	noCapture := req.GetNoCapture() || req.GetPlacement().GetBench() ||
+	noCapture := req.GetNoCapture() || req.GetPlacement().GetBench() || req.GetBaseImage() != "" ||
 		((req.GetFromSnapshot() != "" || req.GetFromSnapshotCell() != nil) && !req.GetCaptureBase())
 	w := &workspace{rec: &pb.WorkspaceRecord{
 		Workspace: &pb.Workspace{
@@ -1491,6 +1491,15 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 	if everRead {
 		baseSpec = known.Spec
 	}
+	customBaseImage := strings.TrimSpace(req.GetBaseImage())
+	var customBaseErr error
+	if customBaseImage != "" {
+		if runnerSpec, serr := baseimage.RunnerSpec(customBaseImage, e.cfg.BaseSpec); serr != nil {
+			customBaseErr = serr
+		} else {
+			baseSpec = runnerSpec
+		}
+	}
 	baseKey := b.baseKeyFor(baseSpec)
 	// p with the steps it is known to have besides, which a base it forks
 	// must have run.
@@ -1498,7 +1507,10 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 	withKnown.Steps = append(withKnown.Steps, known.Steps...)
 	held, heldFresh := b.heldBases().get(p.Name)
 	shared := sharedProjectBase(req.GetSharedBase(), b.tenantID())
-	projBase := pickAutoCaptureBase(held, shared, req.GetFresh(), heldFresh, withKnown, baseKey)
+	var projBase *projectBase
+	if customBaseImage == "" {
+		projBase = pickAutoCaptureBase(held, shared, req.GetFresh(), heldFresh, withKnown, baseKey)
+	}
 
 	var (
 		fromRef        cladefs.CellRef
@@ -1518,7 +1530,9 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 		err               error
 	)
 	initBoot, skipBoot := workspaceInitVMBoot(req)
-	if capTarget := req.GetResumeCaptureTarget(); capTarget != nil {
+	if customBaseErr != nil {
+		err = customBaseErr
+	} else if capTarget := req.GetResumeCaptureTarget(); capTarget != nil {
 		// Resume an existing persistent bucket-backed capture cell in-place.
 		// Never fall back to a fresh base if the cell is gone.
 		projBase = nil
@@ -1593,7 +1607,7 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 		// compatible warm base MUST run ensureProjectBase so setup toolchains
 		// exist and bare OS images are never auto-captured as project bases
 		// (issue #23).
-		fastPath := projBase != nil || req.GetFresh() || (!hasSteps && (req.GetSyncDir() != "" || len(p.GetRepos()) == 0))
+		fastPath := customBaseImage != "" || projBase != nil || req.GetFresh() || (!hasSteps && (req.GetSyncDir() != "" || len(p.GetRepos()) == 0))
 		if fastPath {
 			if projBase != nil {
 				fromRef = projBase.Ref

@@ -3,7 +3,10 @@ package ci
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -89,5 +92,215 @@ jobs:
 	}
 	if !strings.Contains(res.Summary, "## Summary") {
 		t.Fatalf("missing step summary: %q", res.Summary)
+	}
+}
+
+func makeTestGitRepo(t *testing.T) (repoDir, firstSHA, secondSHA string) {
+	t.Helper()
+	repoDir = t.TempDir()
+	run := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	run("init", "-q", "-b", "main")
+	run("config", "uploadpack.allowReachableSHA1InWant", "true")
+	if err := os.WriteFile(filepath.Join(repoDir, "version.txt"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run("add", "version.txt")
+	run("commit", "-q", "-m", "first")
+	firstSHA = run("rev-parse", "HEAD")
+	run("tag", "v1.0.0")
+
+	if err := os.WriteFile(filepath.Join(repoDir, "version.txt"), []byte("v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run("add", "version.txt")
+	run("commit", "-q", "-m", "second")
+	secondSHA = run("rev-parse", "HEAD")
+	return repoDir, firstSHA, secondSHA
+}
+
+// Regression test for board 16075: cloning an action pinned to a full commit
+// SHA (including non-HEAD commits) must succeed alongside tags and branches,
+// and a failed clone must not leave a partial cache directory behind.
+func TestCloneActionRefCommitSHATagAndBranch(t *testing.T) {
+	repoDir, firstSHA, secondSHA := makeTestGitRepo(t)
+	url := "file://" + repoDir
+	cacheDir := t.TempDir()
+
+	cases := []struct {
+		name    string
+		ref     string
+		wantVer string
+	}{
+		{name: "full-non-head-sha", ref: firstSHA, wantVer: "v1"},
+		{name: "full-head-sha", ref: secondSHA, wantVer: "v2"},
+		{name: "short-sha", ref: firstSHA[:12], wantVer: "v1"},
+		{name: "tag", ref: "v1.0.0", wantVer: "v1"},
+		{name: "branch", ref: "main", wantVer: "v2"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dest := filepath.Join(cacheDir, tc.name)
+			if err := cloneActionRef(context.Background(), url, tc.ref, dest); err != nil {
+				t.Fatalf("cloneActionRef(%s): %v", tc.ref, err)
+			}
+			got, err := os.ReadFile(filepath.Join(dest, "version.txt"))
+			if err != nil {
+				t.Fatalf("read version.txt: %v", err)
+			}
+			if strings.TrimSpace(string(got)) != tc.wantVer {
+				t.Fatalf("version.txt = %q, want %q", strings.TrimSpace(string(got)), tc.wantVer)
+			}
+		})
+	}
+
+	// Failed clone must not poison dest or leave temp directories behind.
+	badDest := filepath.Join(cacheDir, "bad-ref")
+	if err := cloneActionRef(context.Background(), url, "no-such-branch-xyz", badDest); err == nil {
+		t.Fatal("expected error for nonexistent ref")
+	}
+	if _, err := os.Stat(badDest); !os.IsNotExist(err) {
+		t.Fatalf("failed clone left dest behind: err=%v", err)
+	}
+}
+
+// Regression test for board 16077: a job skipped by its `if:` condition must
+// exit 0 (not 1) and emit conclusion=skipped so the controller never marks it
+// failed.
+func TestRunExecMainSkippedJobExitsZero(t *testing.T) {
+	repoDir, _, headSHA := makeTestGitRepo(t)
+	wfYAML := `
+name: Hunt
+on: workflow_dispatch
+jobs:
+  cladefsd:
+    runs-on: ubuntu-24.04
+    if: github.event_name == 'schedule' || inputs.cladefsd
+    steps:
+      - run: exit 1
+`
+	spec := JobSpec{
+		RunID:        "ci-hunt-1",
+		JobID:        "ci-hunt-1/cladefsd",
+		JobKey:       "cladefsd",
+		Attempt:      1,
+		Repo:         "cladefs",
+		Ref:          "refs/heads/main",
+		Event:        "workflow_dispatch",
+		WorkflowYAML: wfYAML,
+		WorkDir:      repoDir,
+	}
+	rawSpec, err := json.Marshal(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	specFile := filepath.Join(t.TempDir(), "spec.b64")
+	if err := os.WriteFile(specFile, []byte(base64.StdEncoding.EncodeToString(rawSpec)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Capture stdout from RunExecMain.
+	oldStdout := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+	code := RunExecMain([]string{"--spec-file", specFile})
+	_ = w.Close()
+	os.Stdout = oldStdout
+
+	var out bytes.Buffer
+	_, _ = out.ReadFrom(r)
+	_ = r.Close()
+
+	if code != 0 {
+		t.Fatalf("RunExecMain exit code = %d, want 0 for skipped job\nstdout:\n%s", code, out.String())
+	}
+	var env JobResult
+	found := false
+	for _, line := range strings.Split(out.String(), "\n") {
+		if idx := strings.Index(line, ResultMarkerPrefix); idx >= 0 {
+			decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(line[idx+len(ResultMarkerPrefix):]))
+			if err != nil {
+				t.Fatalf("decode result marker: %v", err)
+			}
+			if err := json.Unmarshal(decoded, &env); err != nil {
+				t.Fatalf("unmarshal result marker: %v", err)
+			}
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("missing %s marker in stdout:\n%s", ResultMarkerPrefix, out.String())
+	}
+	if env.Conclusion != "skipped" {
+		t.Fatalf("conclusion = %q, want skipped", env.Conclusion)
+	}
+	if env.SHA != headSHA {
+		t.Fatalf("sha = %q, want %q", env.SHA, headSHA)
+	}
+}
+
+// Regression test for board 16078 + clean runner checkout (#16076/#16079):
+// actions/checkout clones from RepoURL into a fresh workdir, resolves HEAD SHA,
+// populates GITHUB_SHA/github.sha, and reports SHA in JobResult.
+func TestExecuteJobCleanCheckoutRecordsSHA(t *testing.T) {
+	repoDir, _, headSHA := makeTestGitRepo(t)
+	cleanWorkDir := filepath.Join(t.TempDir(), "cladefs")
+	wfYAML := `
+name: CI
+on: workflow_dispatch
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.s.outputs.sha }}
+      ver: ${{ steps.s.outputs.ver }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: s
+        run: |
+          echo "sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          echo "ver=$(cat version.txt)" >> "$GITHUB_OUTPUT"
+`
+	var stdout, stderr bytes.Buffer
+	res := ExecuteJob(context.Background(), JobSpec{
+		RunID:        "ci-clean-1",
+		JobID:        "ci-clean-1/check",
+		JobKey:       "check",
+		Attempt:      1,
+		Repo:         "cladefs",
+		RepoURL:      "file://" + repoDir,
+		Ref:          "refs/heads/main",
+		Event:        "workflow_dispatch",
+		WorkflowYAML: wfYAML,
+		WorkDir:      cleanWorkDir,
+	}, &stdout, &stderr)
+
+	if res.Conclusion != "success" {
+		t.Fatalf("conclusion = %q (err=%q)\nstdout:\n%s\nstderr:\n%s", res.Conclusion, res.ErrorMsg, stdout.String(), stderr.String())
+	}
+	if res.SHA != headSHA {
+		t.Fatalf("res.SHA = %q, want %q", res.SHA, headSHA)
+	}
+	if res.Outputs["sha"] != headSHA {
+		t.Fatalf("GITHUB_SHA output = %q, want %q", res.Outputs["sha"], headSHA)
+	}
+	if res.Outputs["ver"] != "v2" {
+		t.Fatalf("version.txt output = %q, want v2", res.Outputs["ver"])
 	}
 }

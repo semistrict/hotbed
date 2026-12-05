@@ -19,6 +19,7 @@ import (
 const (
 	KindVM      = "vm"
 	KindCladefs = "cladefs"
+	KindHost    = "host"
 )
 
 // CommandSpec describes a command to run inside a workspace.

@@ -130,7 +130,8 @@ export function shouldCaptureProjectBase(opts: {
 	nowMs: number;
 }): boolean {
 	const { req, hosted, latest, inFlight, captureIntervalMs, nowMs } = opts;
-	if (req.noCapture || req.placement?.bench) return false;
+	if (req.noCapture || req.placement?.bench || req.baseImage) return false;
+	if ((req.runtime || req.placement?.runtime) === "host") return false;
 	if (req.captureBase || req.resumeCapture) return true;
 	if (req.fromSnapshot || req.throwaway) return false;
 	if (inFlight) return false;
@@ -623,7 +624,13 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 		const explicitCapture = req.captureBase || Boolean(req.resumeCapture);
 		const captureId = explicitCapture ? req.resumeCapture || req.captureId || `cap-${newId()}` : "";
 		const sharedBase =
-			req.fresh || req.fromSnapshot || req.resumeCaptureTarget ? undefined : latest?.base;
+			req.fresh ||
+			req.baseImage ||
+			reqRuntime === "host" ||
+			req.fromSnapshot ||
+			req.resumeCaptureTarget
+				? undefined
+				: latest?.base;
 		const fencingToken = ctrl.store.cladefs.nextFencingToken();
 		const fwd = create(CreateWorkspaceRequestSchema, {
 			repo: req.repo,
@@ -641,12 +648,15 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 			diskReserveBytes: req.placement?.diskEstimateBytes ?? 0n,
 			noCapture:
 				req.noCapture ||
+				Boolean(req.baseImage) ||
+				reqRuntime === "host" ||
 				(req.placement?.bench ?? false) ||
 				(Boolean(req.fromSnapshot) && !explicitCapture),
 			captureBase,
 			captureId,
 			preserveCaptureCell: explicitCapture,
 			fresh: req.fresh,
+			baseImage: req.baseImage,
 			baseCommit: req.baseCommit,
 			baseCommitTime: req.baseCommitTime,
 			fromSnapshot: req.fromSnapshot,
@@ -1309,7 +1319,9 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 					? "capture-resume"
 					: req.fromSnapshot
 						? "snapshots"
-						: undefined;
+						: req.baseImage
+							? "base-image"
+							: undefined;
 				const {
 					chosen,
 					runnerUp: rawRunnerUp,
