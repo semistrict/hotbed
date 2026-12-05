@@ -12,6 +12,7 @@ import {
 import { signCIArtifactToken } from "../ci-artifacts-route.ts";
 import { estimateRunTiming, medianDurationMs } from "../ci-timing.ts";
 import {
+	DEFAULT_CI_JOB_TIMEOUT_MINUTES,
 	computeCriticalPath,
 	computeDownstreamSet,
 	computeUpstreamSet,
@@ -733,8 +734,20 @@ export function createCIService(
 	}
 
 	async function advanceRun(run: CIRunRow, allowLaunch = true): Promise<void> {
-		// 1. Self-heal any interrupted pre-command launches and settle running jobs whose Command finished.
+		// 1. Self-heal any interrupted pre-command launches, keep active CI sessions alive,
+		// enforce job timeout-minutes (default 360m, board #16150), and settle finished commands.
 		const jobs = ctrl.store.ci.listJobs(run.id);
+		const nowMs = ctrl.now();
+		let parsedPlan: ParsedWorkflow | null = null;
+		const getPlan = (): ParsedWorkflow | null => {
+			if (parsedPlan) return parsedPlan;
+			try {
+				parsedPlan = parseWorkflowPlan(run.workflowYaml, run.workflowName);
+			} catch {
+				parsedPlan = null;
+			}
+			return parsedPlan;
+		};
 		for (const job of jobs) {
 			if (job.status === "running" && !job.commandId && !launching.has(job.id)) {
 				ctrl.store.ci.updateJob(job.id, { status: "queued" });
@@ -742,7 +755,39 @@ export function createCIService(
 			}
 			if (job.status !== "running" || !job.commandId) continue;
 			const finished = ctrl.store.commands.finished(job.commandId);
-			if (!finished) continue;
+			if (!finished) {
+				// Keep the run and job sessions alive while the job is running.
+				if (run.sessionId) {
+					ctrl.store.sessions.touch(run.sessionId, nowMs);
+				}
+				if (job.workspaceId) {
+					try {
+						const wsRow = ctrl.store.workspaces.get(job.workspaceId);
+						if (wsRow.session) ctrl.store.sessions.touch(wsRow.session, nowMs);
+					} catch {
+						// workspace record missing
+					}
+				}
+				// Controller-side backstop for job timeout-minutes (+60s grace so
+				// in-guest hotbed-guestd cancels cleanly and emits its result first).
+				const timeoutMin =
+					getPlan()?.jobs.get(job.jobKey)?.timeoutMinutes ?? DEFAULT_CI_JOB_TIMEOUT_MINUTES;
+				const deadlineMs = timeoutMin * 60_000 + 60_000;
+				if (job.startedAt > 0 && nowMs - job.startedAt >= deadlineMs) {
+					try {
+						await ws.stopCommandInternal(
+							create(StopCommandRequestSchema, {
+								id: job.commandId,
+								internal: true,
+								reason: `job exceeded timeout-minutes (${timeoutMin}m)`,
+							}),
+						);
+					} catch {
+						// best effort; will retry on next alarm tick
+					}
+				}
+				continue;
+			}
 
 			// Wait for the worker's outputPusher to deliver the final chunks + EOF
 			// to CommandDO before archiving the log and parsing ::hotbed-ci-result::

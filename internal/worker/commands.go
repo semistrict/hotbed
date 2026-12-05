@@ -60,6 +60,9 @@ func cacheEnv() []string {
 		"CCACHE_NODISABLE=1",
 		"SCCACHE_DIR=" + h + "/sccache",
 		"SCCACHE_CACHE_SIZE=20G",
+		// Keep the sccache server alive for the entire length of long jobs
+		// instead of idling out after sccache's 600s default (board #16151).
+		"SCCACHE_IDLE_TIMEOUT=0",
 		"XDG_CACHE_HOME=" + h + "/cache",
 		"XDG_DATA_HOME=" + h + "/data",
 		"XDG_STATE_HOME=" + h + "/state",

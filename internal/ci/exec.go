@@ -30,6 +30,14 @@ const ExecSubcommand = "__ci-exec"
 // extra credentials inside the workspace.
 const ResultMarkerPrefix = "::hotbed-ci-result::"
 
+// defaultJobTimeoutMinutes matches GitHub Actions' default job timeout (6 hours)
+// when a job omits `timeout-minutes` (board #16150).
+const defaultJobTimeoutMinutes = 360
+
+// jobTimeoutUnit is overridden only in unit tests so job timeout enforcement
+// can be verified without waiting real minutes.
+var jobTimeoutUnit = time.Minute
+
 // JobSpec is the serialized payload passed from cf-controller into `hotbed __ci-exec`.
 type JobSpec struct {
 	RunID         string                       `json:"run_id"`
@@ -320,9 +328,20 @@ func ExecuteJob(ctx context.Context, spec JobSpec, stdout, stderr io.Writer) Job
 		}
 	}
 
+	timeoutMin := jobDef.TimeoutMinutes
+	if timeoutMin <= 0 {
+		timeoutMin = defaultJobTimeoutMinutes
+	}
+	jobCtx, cancelJob := context.WithTimeout(ctx, time.Duration(timeoutMin)*jobTimeoutUnit)
+	defer cancelJob()
+
 	var stepResults []StepResult
 	for i, step := range jobDef.Steps {
-		if ctx.Err() != nil {
+		if jobCtx.Err() != nil {
+			if jobCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil && res.ErrorMsg == "" {
+				res.ErrorMsg = fmt.Sprintf("job exceeded timeout-minutes (%dm)", timeoutMin)
+				jr.printf("[hotbed/ci] %s; cancelling remaining steps\n", res.ErrorMsg)
+			}
 			jr.jobStatus = "cancelled"
 			jr.evalCtx.Cancelled = true
 			jr.evalCtx.JobStatus = "cancelled"
@@ -335,13 +354,22 @@ func ExecuteJob(ctx context.Context, spec JobSpec, stdout, stderr io.Writer) Job
 			effStep = &cp
 			jr.printf("[hotbed/ci] step #%d command overridden\n", i)
 		}
-		sr := jr.runStep(ctx, i, effStep)
+		sr := jr.runStep(jobCtx, i, effStep)
 		stepResults = append(stepResults, sr)
 		if sr.Conclusion == "failure" && !effStep.ContinueOnError {
 			jr.jobStatus = "failure"
 			jr.evalCtx.JobStatus = "failure"
 			jr.evalCtx.Data["job"] = map[string]any{"status": "failure"}
 		}
+	}
+	if jobCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
+		if res.ErrorMsg == "" {
+			res.ErrorMsg = fmt.Sprintf("job exceeded timeout-minutes (%dm)", timeoutMin)
+			jr.printf("[hotbed/ci] %s\n", res.ErrorMsg)
+		}
+		jr.jobStatus = "cancelled"
+		jr.evalCtx.Cancelled = true
+		jr.evalCtx.JobStatus = "cancelled"
 	}
 
 	for i := len(jr.postHooks) - 1; i >= 0; i-- {

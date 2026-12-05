@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestWorkflowExecuteJobCompositeCacheMaskingAndOverrides(t *testing.T) {
@@ -487,5 +488,51 @@ jobs:
 	}
 	if got := res.Outputs["env_logname"]; got != want {
 		t.Fatalf("LOGNAME = %q, want id -un %q", got, want)
+	}
+}
+
+// Regression test for board #16150: ExecuteJob must enforce each job's
+// `timeout-minutes` (and default to 360m when omitted), cancelling running
+// steps cleanly and reporting the timeout error rather than being killed by
+// an unrelated 60m idle limit or running forever.
+func TestExecuteJobEnforcesTimeoutMinutes(t *testing.T) {
+	origUnit := jobTimeoutUnit
+	jobTimeoutUnit = 50 * time.Millisecond
+	t.Cleanup(func() { jobTimeoutUnit = origUnit })
+
+	tmp := t.TempDir()
+	wfYAML := `
+name: TimeoutCheck
+on: workflow_dispatch
+jobs:
+  slow:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Sleep past timeout
+        run: sleep 10
+      - name: Never runs
+        run: echo SHOULD_NOT_RUN
+`
+	var stdout, stderr bytes.Buffer
+	res := ExecuteJob(context.Background(), JobSpec{
+		RunID:        "ci-timeout-1",
+		JobID:        "ci-timeout-1/slow",
+		JobKey:       "slow",
+		Attempt:      1,
+		Repo:         "cladefs",
+		Ref:          "refs/heads/main",
+		Event:        "workflow_dispatch",
+		WorkflowYAML: wfYAML,
+		WorkDir:      tmp,
+	}, &stdout, &stderr)
+	if res.Conclusion != "cancelled" {
+		t.Fatalf("conclusion = %q (err=%q), want cancelled\nstdout:\n%s\nstderr:\n%s", res.Conclusion, res.ErrorMsg, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(res.ErrorMsg, "timeout-minutes (2m)") {
+		t.Fatalf("ErrorMsg = %q, want mention of timeout-minutes (2m)", res.ErrorMsg)
+	}
+	if strings.Contains(stdout.String(), "SHOULD_NOT_RUN") {
+		t.Fatalf("subsequent step ran after job timeout:\n%s", stdout.String())
 	}
 }

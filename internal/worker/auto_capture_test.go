@@ -942,6 +942,7 @@ func TestCompilerCacheEnvAndPath(t *testing.T) {
 		"CCACHE_NODISABLE=1",
 		"SCCACHE_DIR=/work/.hotbed/sccache",
 		"SCCACHE_CACHE_SIZE=20G",
+		"SCCACHE_IDLE_TIMEOUT=0",
 	} {
 		found := false
 		for _, kv := range env {

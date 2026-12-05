@@ -804,10 +804,29 @@ export class ControllerContext {
 			if (!node.online && recent) offline.add(node.id);
 		}
 		const allViews = this.store.nodeState.allViews();
+		// Never abandon sessions belonging to active CI runs or running CI jobs;
+		// their lifetime is governed by the job's `timeout-minutes` (default 360m),
+		// not the interactive 60m session idle timeout (board #16150).
+		const activeCISessions = new Set<string>();
+		const runningCIWorkspaces = new Set<string>();
+		for (const r of this.store.ci.activeRuns()) {
+			if (r.sessionId) activeCISessions.add(r.sessionId);
+		}
+		for (const j of this.store.ci.runningJobs()) {
+			if (j.workspaceId) runningCIWorkspaces.add(j.workspaceId);
+		}
 		for (const id of ids) {
 			await this.withSessionLock(id, async () => {
 				const sess = this.store.sessions.tryGet(id);
 				if (!sess || sess.endedAt !== undefined) return;
+				if (activeCISessions.has(id)) {
+					return;
+				}
+				if (
+					sess.workspaces.some((w) => w.releasedAt === undefined && runningCIWorkspaces.has(w.id))
+				) {
+					return;
+				}
 				if (sess.workspaces.some((w) => w.releasedAt === undefined && offline.has(w.nodeId))) {
 					return;
 				}

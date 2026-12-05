@@ -9,11 +9,15 @@ export interface ParsedWorkflowTriggers {
 	workflowDispatch: boolean;
 }
 
+/** GitHub Actions default job timeout when `timeout-minutes` is omitted (6 hours). */
+export const DEFAULT_CI_JOB_TIMEOUT_MINUTES = 360;
+
 export interface ParsedWorkflowJob {
 	key: string;
 	name: string;
 	needs: string[];
 	runsOn: string[];
+	timeoutMinutes: number;
 	layer: number;
 	matrixCombos: Array<Record<string, string>>;
 }
@@ -77,6 +81,7 @@ export function parseWorkflowPlan(rawYaml: string, fallbackName = "workflow"): P
 		const jobName = typeof jMap.name === "string" && jMap.name.trim() ? jMap.name.trim() : key;
 		const needs = toStringList(jMap.needs);
 		const runsOn = toStringList(jMap["runs-on"]);
+		const timeoutMinutes = parseTimeoutMinutes(jMap["timeout-minutes"]);
 		const strategy =
 			jMap.strategy && typeof jMap.strategy === "object" && !Array.isArray(jMap.strategy)
 				? (jMap.strategy as Record<string, unknown>)
@@ -87,6 +92,7 @@ export function parseWorkflowPlan(rawYaml: string, fallbackName = "workflow"): P
 			name: jobName,
 			needs,
 			runsOn,
+			timeoutMinutes,
 			layer: 0,
 			matrixCombos,
 		});
@@ -119,6 +125,15 @@ export function parseWorkflowPlan(rawYaml: string, fallbackName = "workflow"): P
 	for (const k of jobOrder) dfs(k);
 
 	return { name, triggers, jobOrder, jobs };
+}
+
+function parseTimeoutMinutes(raw: unknown): number {
+	const n =
+		typeof raw === "number" ? raw : typeof raw === "string" ? Number(raw.trim()) : Number.NaN;
+	if (Number.isFinite(n) && n > 0) {
+		return n;
+	}
+	return DEFAULT_CI_JOB_TIMEOUT_MINUTES;
 }
 
 function parseTriggers(rawOn: unknown): ParsedWorkflowTriggers {

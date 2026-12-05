@@ -763,3 +763,24 @@ describe("CI live timing & DAG-aware ETA estimation", () => {
 		expect(est.estimatedEndAt).toBe(nowMs + 120_000);
 	});
 });
+
+describe("CI job timeout-minutes parsing (#16150)", () => {
+	it("parses explicit timeout-minutes and defaults omitted values to 360", () => {
+		const plan = parseWorkflowPlan(`
+name: Timeouts
+on: push
+jobs:
+  long-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - run: echo hi
+  default-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo hi
+`);
+		expect(plan.jobs.get("long-test")?.timeoutMinutes).toBe(90);
+		expect(plan.jobs.get("default-test")?.timeoutMinutes).toBe(360);
+	});
+});
