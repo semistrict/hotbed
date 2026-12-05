@@ -2,6 +2,7 @@ package vm
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
@@ -222,6 +223,9 @@ func (d *Machined) Boot(ctx context.Context, m Machine, spec LaunchSpec, cfg Con
 		// machined rejects nested_virtualization=true with FailedPrecondition.
 		NestedVirtualization: goos == "darwin",
 	}
+	if goos == "linux" && cfg.CPUTemplate != "" {
+		machine.CpuTemplate = cfg.CPUTemplate
+	}
 	if !cfg.DisableNetwork && !spec.DisableNet {
 		// Anywhere on the internet; hotbed's guests reach the host's
 		// services over vsock, not the network.
@@ -253,7 +257,7 @@ func (d *Machined) Boot(ctx context.Context, m Machine, spec LaunchSpec, cfg Con
 		MemoryBackendSock: memSock,
 		VCPUs:             vcpus,
 		MemMiB:            memMiB,
-		CPUTemplate:       cfg.CPUTemplate,
+		CPUTemplate:       cmp.Or(started.GetMachine().GetSpec().GetCpuTemplate(), machine.CpuTemplate),
 	}, nil
 }
 
@@ -740,7 +744,7 @@ func (d *Machined) RestoreMigrated(ctx context.Context, m Machine, spec RestoreS
 		MemoryBackendSock: memSock,
 		VCPUs:             vcpus,
 		MemMiB:            memMiB,
-		CPUTemplate:       spec.CPUTemplate,
+		CPUTemplate:       cmp.Or(rm.GetSpec().GetCpuTemplate(), spec.CPUTemplate),
 	}, nil
 }
 

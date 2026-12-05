@@ -20,7 +20,7 @@ import {
 } from "../gen/hotbed/v1/hotbed_pb.ts";
 import { WORKER_RPC_TIMEOUT_MS, type ControllerContext } from "../context.ts";
 import { ErrorCode, fromUnknownError, hotbedError } from "../errors.ts";
-import { chooseMigrationTarget, type NodeRow } from "../placement.ts";
+import { chooseMigrationTarget, nodeTemplateFingerprint, type NodeRow } from "../placement.ts";
 
 const MIGRATION_PREPARE_TIMEOUT_MS = 5 * 60_000;
 const MIGRATION_FREEZE_TIMEOUT_MS = 2 * 60_000;
@@ -124,6 +124,7 @@ export async function migrateWorkspace(
 			os: sourceView.hb.resources?.os ?? "",
 			cpuVendor: sourceView.hb.resources?.cpuVendor ?? "",
 			cpuFingerprint: sourceView.hb.resources?.cpuFingerprint ?? "",
+			cpuTemplateFingerprint: nodeTemplateFingerprint(sourceView.hb.resources),
 			live: hasRunningCmd && (wsProto?.runtime || "vm") === "vm",
 			targetNode: targetArg,
 		});

@@ -273,6 +273,7 @@ func TestMachinedBootLinuxVsDarwinSpec(t *testing.T) {
 			KernelPath:     kernelPath,
 			GuestdBin:      guestdPath,
 			DAXWindowBytes: 16 << 30, // legacy cluster setting must NOT override 0 on Linux
+			CPUTemplate:    "x86-64-v3",
 		})
 		if err != nil {
 			t.Fatalf("Boot: %v", err)
@@ -283,6 +284,9 @@ func TestMachinedBootLinuxVsDarwinSpec(t *testing.T) {
 		spec := fc.createReqs[0].GetSpec()
 		if spec.GetNestedVirtualization() {
 			t.Error("Linux MachineSpec.NestedVirtualization = true, want false")
+		}
+		if spec.GetCpuTemplate() != "x86-64-v3" || booted.CPUTemplate != "x86-64-v3" {
+			t.Errorf("Linux CpuTemplate = (spec=%q, booted=%q), want x86-64-v3", spec.GetCpuTemplate(), booted.CPUTemplate)
 		}
 		if spec.GetRootDaxWindowBytes() != 0 {
 			t.Errorf("Linux MachineSpec.RootDaxWindowBytes = %d, want 0 (auto-size)", spec.GetRootDaxWindowBytes())
@@ -342,9 +346,10 @@ func TestMachinedBootLinuxVsDarwinSpec(t *testing.T) {
 			VCPUs:        40,
 			MemMiB:       2048,
 		}, Config{
-			KernelPath: inImagesKernel,
-			GuestdBin:  guestdPath,
-			DisableDAX: true,
+			KernelPath:  inImagesKernel,
+			GuestdBin:   guestdPath,
+			DisableDAX:  true,
+			CPUTemplate: "armv8.0", // macOS HVF rejects cpu_template; Boot must omit it
 		})
 		if err != nil {
 			t.Fatalf("Boot: %v", err)
@@ -352,6 +357,9 @@ func TestMachinedBootLinuxVsDarwinSpec(t *testing.T) {
 		spec := fc.createReqs[0].GetSpec()
 		if !spec.GetNestedVirtualization() {
 			t.Error("darwin MachineSpec.NestedVirtualization = false, want true")
+		}
+		if spec.GetCpuTemplate() != "" {
+			t.Errorf("darwin MachineSpec.CpuTemplate = %q, want empty", spec.GetCpuTemplate())
 		}
 		if spec.GetVcpus() != 40 {
 			t.Errorf("darwin vcpus = %d, want 40 (unclamped)", spec.GetVcpus())

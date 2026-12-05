@@ -272,6 +272,9 @@ func (m *Manager) UpdateConfig(cfg Config) {
 	if cfg.ProgressHostSock == "" {
 		cfg.ProgressHostSock = m.cfg.ProgressHostSock
 	}
+	if cfg.CPUTemplate == "" {
+		cfg.CPUTemplate = m.cfg.CPUTemplate
+	}
 	cfg.DisableNetwork = m.cfg.DisableNetwork
 	if cfg.BootTimeout <= 0 {
 		cfg.BootTimeout = m.cfg.BootTimeout

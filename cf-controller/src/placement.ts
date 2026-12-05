@@ -767,10 +767,42 @@ export interface MigrationTargetOptions {
 	os?: string;
 	cpuVendor?: string;
 	cpuFingerprint?: string;
+	/**
+	 * Optional source portable template fingerprint used only during preflight
+	 * (before PrepareWorkspaceMigration inspects the live VM's exact machined
+	 * cpu_fingerprint): a target matches preflight if it matches either the
+	 * source's raw host fingerprint or its portable template fingerprint.
+	 */
+	cpuTemplateFingerprint?: string;
 	live: boolean;
 	residentBytes?: bigint;
 	diskBytes?: bigint;
 	targetNode?: string;
+}
+
+/**
+ * Returns the portable machined CPU fingerprint a Linux worker supports when
+ * it advertises a canonical cpuTemplate (matching machined's cpu_template.rs):
+ *   - amd64: "linux-x86_64:vendor_id=<cpuVendor>:template=<cpuTemplate>"
+ *   - arm64: "linux-aarch64:template=<cpuTemplate>"
+ */
+export function nodeTemplateFingerprint(res?: {
+	os?: string;
+	arch?: string;
+	cpuVendor?: string;
+	cpuTemplate?: string;
+}): string {
+	const tpl = res?.cpuTemplate ?? "";
+	if (!tpl) return "";
+	if (res?.os && res.os !== "linux") return "";
+	if (res?.arch === "amd64") {
+		const vendor = res.cpuVendor ?? "";
+		return vendor ? `linux-x86_64:vendor_id=${vendor}:template=${tpl}` : "";
+	}
+	if (res?.arch === "arm64") {
+		return `linux-aarch64:template=${tpl}`;
+	}
+	return "";
 }
 
 export function migrationTargetUnfit(nv: NodeView, opts: MigrationTargetOptions): string {
@@ -814,9 +846,25 @@ export function migrationTargetUnfit(nv: NodeView, opts: MigrationTargetOptions)
 		}
 	}
 	if (opts.live && opts.cpuFingerprint) {
-		const targetFp = res?.cpuFingerprint ?? "";
-		if (targetFp && targetFp !== opts.cpuFingerprint) {
-			return `${host} has CPU fingerprint ${targetFp}, incompatible with ${opts.cpuFingerprint}`;
+		const targetRawFp = res?.cpuFingerprint ?? "";
+		const targetTplFp = nodeTemplateFingerprint(res);
+		const wantFp = opts.cpuFingerprint;
+		if (wantFp.includes(":template=")) {
+			if (targetTplFp) {
+				if (targetTplFp !== wantFp) {
+					return `${host} supports CPU template ${targetTplFp}, incompatible with ${wantFp}`;
+				}
+			} else if (targetRawFp) {
+				return `${host} has no portable CPU template compatible with ${wantFp}`;
+			}
+		} else if (targetRawFp && targetRawFp !== wantFp) {
+			const preflightTemplateMatch =
+				opts.cpuTemplateFingerprint !== undefined &&
+				opts.cpuTemplateFingerprint !== "" &&
+				targetTplFp === opts.cpuTemplateFingerprint;
+			if (!preflightTemplateMatch) {
+				return `${host} has CPU fingerprint ${targetRawFp}, incompatible with ${wantFp}`;
+			}
 		}
 	}
 	if (opts.live && opts.cpuVendor) {

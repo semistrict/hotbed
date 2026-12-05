@@ -67,7 +67,21 @@ type Config struct {
 	ShutdownTimeout     time.Duration // max wait for clean VM exit after Shutdown RPC
 	SyncShutdownTimeout time.Duration // max wait for guestd Shutdown(SyncFs=true) flush before killing VM
 	DisableNetwork      bool          // omit guest network device (for isolated tests)
-	CPUTemplate         string        // optional CPU template metadata reported for live migration
+	CPUTemplate         string        // portable machined Firecracker CPU template (e.g. "x86-64-v3", "armv8.0")
+}
+
+// DefaultPortableCPUTemplate returns machined's canonical portable Firecracker
+// CPU template for a Linux architecture so newly booted VMs can live-migrate
+// across CPU generations of the same vendor (Zen+ <-> Zen 4 <-> Zen 5, etc.).
+func DefaultPortableCPUTemplate(goarch string) string {
+	switch goarch {
+	case "amd64":
+		return "x86-64-v3"
+	case "arm64":
+		return "armv8.0"
+	default:
+		return ""
+	}
 }
 
 // Normalized returns a copy of c with defaults applied.

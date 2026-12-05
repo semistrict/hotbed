@@ -164,8 +164,10 @@ func openVMBackendForOS(ctx context.Context, workerDir string, cfg statedir.VMCo
 	b.metricsURL = metricsURL
 	b.store.Store(cstore)
 	var machinedOpts []vm.MachinedOption
+	var cpuTemplate string
 	if goos == "linux" {
 		machinedOpts = append(machinedOpts, vm.WithMachinedMemoryCells(vmMemoryCellStore{b: b}, filepath.Dir(cfg.MachinedSock)))
+		cpuTemplate = vm.DefaultPortableCPUTemplate(goruntime.GOARCH)
 	}
 	vmm := vm.NewMachined(machinedv1.NewMachinedClient(conn), cfg.MachinedImages, machinedOpts...)
 	mgr, err := vm.NewManager(vm.Config{
@@ -183,6 +185,7 @@ func openVMBackendForOS(ctx context.Context, workerDir string, cfg statedir.VMCo
 		DNSServers:       cfg.DNSServers,
 		Nofile:           cfg.Nofile,
 		GitAuthHostSock:  gitAuthHostSock,
+		CPUTemplate:      cpuTemplate,
 	}, vm.WithVMM(vmm))
 	if err != nil {
 		_ = cstore.Close()

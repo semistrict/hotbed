@@ -181,6 +181,7 @@ describe("migration placement rules", () => {
 			arch: string;
 			os: string;
 			cpuVendor: string;
+			cpuTemplate: string;
 			cpuFingerprint: string;
 			runtimes: string[];
 			capabilities: string[];
@@ -191,6 +192,7 @@ describe("migration placement rules", () => {
 			arch: over?.arch ?? "amd64",
 			os: over?.os ?? "linux",
 			cpuVendor: over?.cpuVendor ?? "AuthenticAMD",
+			cpuTemplate: over?.cpuTemplate ?? "",
 			cpuFingerprint: over?.cpuFingerprint ?? "",
 			cpus: 8,
 			memoryBytes: over?.memoryBytes ?? 32n * 1024n * 1024n * 1024n,
@@ -380,6 +382,86 @@ describe("migration placement rules", () => {
 				live: true,
 			}).node.hostname,
 		).toBe("ubu3");
+	});
+
+	it("allows cross-generation live migration when both hosts support the VM's portable CPU template, while refusing pre-template raw VMs and cross-vendor targets", () => {
+		const zenPlus = "linux-x86_64:vendor_id=AuthenticAMD:cpu_family=23:model=24:stepping=1";
+		const zen4 = "linux-x86_64:vendor_id=AuthenticAMD:cpu_family=25:model=117:stepping=2";
+		const intelRaw = "linux-x86_64:vendor_id=GenuineIntel:cpu_family=6:model=143:stepping=8";
+		const amdV3 = "linux-x86_64:vendor_id=AuthenticAMD:template=x86-64-v3";
+
+		const dstZen4V3 = makeView("n2", "ubu1", {
+			cpuVendor: "AuthenticAMD",
+			cpuTemplate: "x86-64-v3",
+			cpuFingerprint: zen4,
+		});
+		const dstZen4NoTpl = makeView("n3", "ubu1-old", {
+			cpuVendor: "AuthenticAMD",
+			cpuTemplate: "",
+			cpuFingerprint: zen4,
+		});
+		const dstIntelV3 = makeView("n4", "intel1", {
+			cpuVendor: "GenuineIntel",
+			cpuTemplate: "x86-64-v3",
+			cpuFingerprint: intelRaw,
+		});
+
+		// Preflight accepts cross-generation AMD target when both advertise x86-64-v3.
+		expect(
+			migrationTargetUnfit(dstZen4V3, {
+				sourceNodeId: "n1",
+				runtime: "vm",
+				arch: "amd64",
+				cpuVendor: "AuthenticAMD",
+				cpuFingerprint: zenPlus,
+				cpuTemplateFingerprint: amdV3,
+				live: true,
+			}),
+		).toBe("");
+		// Post-prepare exact check accepts templated AMD VM on Zen 4 target supporting x86-64-v3.
+		expect(
+			migrationTargetUnfit(dstZen4V3, {
+				sourceNodeId: "n1",
+				runtime: "vm",
+				arch: "amd64",
+				cpuVendor: "AuthenticAMD",
+				cpuFingerprint: amdV3,
+				live: true,
+			}),
+		).toBe("");
+		// Post-prepare exact check still refuses an older host-passthrough VM on a different AMD generation.
+		expect(
+			migrationTargetUnfit(dstZen4V3, {
+				sourceNodeId: "n1",
+				runtime: "vm",
+				arch: "amd64",
+				cpuVendor: "AuthenticAMD",
+				cpuFingerprint: zenPlus,
+				live: true,
+			}),
+		).toContain("CPU fingerprint");
+		// Target without portable template support cannot receive a templated VM.
+		expect(
+			migrationTargetUnfit(dstZen4NoTpl, {
+				sourceNodeId: "n1",
+				runtime: "vm",
+				arch: "amd64",
+				cpuVendor: "AuthenticAMD",
+				cpuFingerprint: amdV3,
+				live: true,
+			}),
+		).toContain("no portable CPU template");
+		// Cross-vendor (AMD -> Intel) is still refused even when both support x86-64-v3.
+		expect(
+			migrationTargetUnfit(dstIntelV3, {
+				sourceNodeId: "n1",
+				runtime: "vm",
+				arch: "amd64",
+				cpuVendor: "AuthenticAMD",
+				cpuFingerprint: amdV3,
+				live: true,
+			}),
+		).toContain("incompatible");
 	});
 });
 
