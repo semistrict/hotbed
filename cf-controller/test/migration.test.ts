@@ -181,6 +181,7 @@ describe("migration placement rules", () => {
 			arch: string;
 			os: string;
 			cpuVendor: string;
+			cpuFingerprint: string;
 			runtimes: string[];
 			capabilities: string[];
 			memoryBytes: bigint;
@@ -190,6 +191,7 @@ describe("migration placement rules", () => {
 			arch: over?.arch ?? "amd64",
 			os: over?.os ?? "linux",
 			cpuVendor: over?.cpuVendor ?? "AuthenticAMD",
+			cpuFingerprint: over?.cpuFingerprint ?? "",
 			cpus: 8,
 			memoryBytes: over?.memoryBytes ?? 32n * 1024n * 1024n * 1024n,
 			runtimes: over?.runtimes ?? ["vm"],
@@ -324,6 +326,60 @@ describe("migration placement rules", () => {
 				diskBytes: 6_546_944n,
 			}).node.hostname,
 		).toBe("roomy");
+	});
+
+	it("enforces CPU fingerprint match for live migration across same-vendor generations but allows cold moves", () => {
+		const zenPlus = "linux-x86_64:vendor_id=AuthenticAMD:cpu_family=23:model=24:stepping=1";
+		const zen4 = "linux-x86_64:vendor_id=AuthenticAMD:cpu_family=25:model=117:stepping=2";
+		const src = makeView("n1", "ubu2", { cpuVendor: "AuthenticAMD", cpuFingerprint: zenPlus });
+		const otherGen = makeView("n2", "ubu1", { cpuVendor: "AuthenticAMD", cpuFingerprint: zen4 });
+		const sameGen = makeView("n3", "ubu3", { cpuVendor: "AuthenticAMD", cpuFingerprint: zenPlus });
+		const oldWorker = makeView("n4", "old-amd", { cpuVendor: "AuthenticAMD", cpuFingerprint: "" });
+
+		// Live migration refuses a different CPU generation even within the same vendor.
+		expect(
+			migrationTargetUnfit(otherGen, {
+				sourceNodeId: "n1",
+				runtime: "vm",
+				arch: "amd64",
+				cpuVendor: "AuthenticAMD",
+				cpuFingerprint: zenPlus,
+				live: true,
+			}),
+		).toContain("CPU fingerprint");
+		// Cold migration across different CPU generations is allowed.
+		expect(
+			migrationTargetUnfit(otherGen, {
+				sourceNodeId: "n1",
+				runtime: "vm",
+				arch: "amd64",
+				cpuVendor: "AuthenticAMD",
+				cpuFingerprint: zenPlus,
+				live: false,
+			}),
+		).toBe("");
+		// Rolling upgrade: an older target worker that does not report cpuFingerprint yet falls back to cpuVendor.
+		expect(
+			migrationTargetUnfit(oldWorker, {
+				sourceNodeId: "n1",
+				runtime: "vm",
+				arch: "amd64",
+				cpuVendor: "AuthenticAMD",
+				cpuFingerprint: zenPlus,
+				live: true,
+			}),
+		).toBe("");
+		// Auto-selection skips the mismatched generation and picks the matching fingerprint.
+		expect(
+			chooseMigrationTarget([src, otherGen, sameGen], {
+				sourceNodeId: "n1",
+				runtime: "vm",
+				arch: "amd64",
+				cpuVendor: "AuthenticAMD",
+				cpuFingerprint: zenPlus,
+				live: true,
+			}).node.hostname,
+		).toBe("ubu3");
 	});
 });
 

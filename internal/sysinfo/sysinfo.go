@@ -42,15 +42,67 @@ func Resources(sliceDir string) (*pb.Resources, error) {
 		return nil, fmt.Errorf("uname: %w", err)
 	}
 	return &pb.Resources{
-		Os:          runtime.GOOS,
-		Arch:        runtime.GOARCH,
-		Cpus:        int32(runtime.NumCPU()),
-		MemoryBytes: mem.Total,
-		SwapBytes:   mem.SwapTotal,
-		Kernel:      string(bytes.TrimRight(u.Release[:], "\x00")),
-		Machine:     Machine(),
-		CpuVendor:   CPUVendor(),
+		Os:             runtime.GOOS,
+		Arch:           runtime.GOARCH,
+		Cpus:           int32(runtime.NumCPU()),
+		MemoryBytes:    mem.Total,
+		SwapBytes:      mem.SwapTotal,
+		Kernel:         string(bytes.TrimRight(u.Release[:], "\x00")),
+		Machine:        Machine(),
+		CpuVendor:      CPUVendor(),
+		CpuFingerprint: CPUFingerprint(),
 	}, nil
+}
+
+// CPUFingerprint returns the host CPU compatibility fingerprint in the same
+// format machined checks on Firecracker RestoreMachine (e.g.
+// "linux-x86_64:vendor_id=AuthenticAMD:cpu_family=25:model=117:stepping=2").
+// Returns "" if /proc/cpuinfo cannot be read or lacks required fields.
+func CPUFingerprint() string {
+	b, err := os.ReadFile(path("/proc/cpuinfo"))
+	if err != nil {
+		return ""
+	}
+	return parseCPUFingerprint(runtime.GOARCH, string(b))
+}
+
+func parseCPUFingerprint(goarch, cpuinfo string) string {
+	var arch string
+	var wanted []string
+	switch goarch {
+	case "amd64":
+		arch = "x86_64"
+		wanted = []string{"vendor_id", "cpu family", "model", "stepping"}
+	case "arm64":
+		arch = "aarch64"
+		wanted = []string{"CPU implementer", "CPU architecture", "CPU variant", "CPU part", "CPU revision"}
+	default:
+		return ""
+	}
+	found := make(map[string]string, len(wanted))
+	for _, line := range strings.Split(cpuinfo, "\n") {
+		k, v, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		k = strings.TrimSpace(k)
+		if _, already := found[k]; already {
+			continue
+		}
+		if v = strings.TrimSpace(v); v != "" {
+			found[k] = v
+		}
+	}
+	parts := make([]string, 0, len(wanted)+1)
+	parts = append(parts, "linux-"+arch)
+	for _, k := range wanted {
+		v, ok := found[k]
+		if !ok {
+			return ""
+		}
+		parts = append(parts, strings.ReplaceAll(k, " ", "_")+"="+v)
+	}
+	return strings.Join(parts, ":")
 }
 
 // CPUVendor returns the host's CPU vendor identifier ("AuthenticAMD",

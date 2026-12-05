@@ -686,6 +686,10 @@ message Resources {
   // Static Firecracker CPU template applied to newly booted VMs on this node
   // (e.g. "T2A" on AMD, "T2CL" on Intel; empty for host passthrough).
   string cpu_template = 13;
+  // CPU compatibility fingerprint matching machined's snapshot compatibility
+  // check (e.g. "linux-x86_64:vendor_id=AuthenticAMD:cpu_family=25:model=117:stepping=2").
+  // Empty on older workers that do not report it yet.
+  string cpu_fingerprint = 14;
 }
 
 // CladefsCell identifies a cladefsd cell (and optionally an uploaded version)
@@ -4101,6 +4105,8 @@ message PrepareWorkspaceMigrationResponse {
   int64 disk_bytes = 8;
   int64 precopy_millis = 9;
   int32 live_commands = 10;
+  // Live VM CPU compatibility fingerprint (from machined when available, else host).
+  string cpu_fingerprint = 11;
 }
 
 message FreezeWorkspaceMigrationRequest {

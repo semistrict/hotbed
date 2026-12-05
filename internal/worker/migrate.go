@@ -75,6 +75,7 @@ func (e *Engine) PrepareWorkspaceMigration(ctx context.Context, req *pb.PrepareW
 	}
 	w.migrating = true
 	cpuVendor := e.resources.GetCpuVendor()
+	cpuFingerprint := e.resources.GetCpuFingerprint()
 	e.mu.Unlock()
 
 	rollbackFlag := func() {
@@ -95,6 +96,9 @@ func (e *Engine) PrepareWorkspaceMigration(ctx context.Context, req *pb.PrepareW
 				vmVCPUs = int32(inst.VCPUs)
 				vmMemMiB = int32(inst.MemMiB)
 				cpuTemplate = inst.CPUTemplate
+				if st.CPUFingerprint != "" {
+					cpuFingerprint = st.CPUFingerprint
+				}
 			}
 		}
 	}
@@ -156,6 +160,7 @@ func (e *Engine) PrepareWorkspaceMigration(ctx context.Context, req *pb.PrepareW
 		VmMemMib:            vmMemMiB,
 		CpuVendor:           cpuVendor,
 		CpuTemplate:         cpuTemplate,
+		CpuFingerprint:      cpuFingerprint,
 		ResidentMemoryBytes: residentBytes,
 		DiskBytes:           diskBytes,
 		PrecopyMillis:       e.now().Sub(precopyStart).Milliseconds(),

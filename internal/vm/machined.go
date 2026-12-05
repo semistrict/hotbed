@@ -478,7 +478,9 @@ func (d *Machined) Status(ctx context.Context, unit string) (ProcessStatus, erro
 	if err != nil {
 		return ProcessStatus{}, err
 	}
-	return machineStatus(got.GetMachine().GetStatus()), nil
+	st := machineStatus(got.GetMachine().GetStatus())
+	st.CPUFingerprint = got.GetMachine().GetCpuFingerprint()
+	return st, nil
 }
 
 // machineStatus is a machine's status as a VM's.

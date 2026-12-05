@@ -13,6 +13,9 @@ type ProcessStatus struct {
 	// Detail is how an exited VM ended, when its VMM says so in words
 	// (machined's); else its ExitCode is Firecracker's.
 	Detail string
+	// CPUFingerprint is the live VM's machined CPU compatibility fingerprint
+	// (e.g. "linux-x86_64:vendor_id=AuthenticAMD:cpu_family=25:model=117:stepping=2").
+	CPUFingerprint string
 }
 
 // Why is how an exited VM ended, for people.

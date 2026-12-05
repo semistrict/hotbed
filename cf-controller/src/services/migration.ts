@@ -2,6 +2,7 @@ import { create } from "@bufbuild/protobuf";
 import {
 	AbortWorkspaceMigrationRequestSchema,
 	AbortWorkspaceMigrationResponseSchema,
+	CommandState,
 	DaemonLogLevel,
 	DrainNodeResponseSchema,
 	FinalizeWorkspaceMigrationRequestSchema,
@@ -107,27 +108,25 @@ export async function migrateWorkspace(
 			);
 		}
 
-		// Fast-fail before promoting cells if a pinned target is invalid or no other node exists.
+		// Fast-fail before promoting cells or pausing a live VM when the pinned
+		// target (or every remaining node) is already incompatible (e.g. different
+		// CPU fingerprint, architecture, OS, offline, or draining).
 		const targetArg = (opts.targetNode ?? "").trim();
-		if (targetArg) {
-			const pinned = views.find((v) => v.node.hostname === targetArg || v.node.id === targetArg);
-			if (!pinned) {
-				throw hotbedError(ErrorCode.NotFound, `no node is called ${targetArg}`).withSuggestion(
-					"hotbed nodes lists the available nodes",
-				);
-			}
-			if (pinned.node.id === sourceId) {
-				throw hotbedError(
-					ErrorCode.InvalidArgs,
-					`workspace ${workspaceId} is already on ${sourceHost}`,
-				);
-			}
-		} else if (!views.some((v) => v.node.id !== sourceId)) {
-			throw hotbedError(
-				ErrorCode.Conflict,
-				"no other node in the cluster can receive migrated workspaces",
-			).withSuggestion("bring another compatible node online before migrating or draining");
-		}
+		const hasRunningCmd = sourceView.commands.some(
+			(c) =>
+				c.workspaceId === workspaceId &&
+				(c.state === CommandState.RUNNING || c.state === CommandState.PAUSED),
+		);
+		chooseMigrationTarget(views, {
+			sourceNodeId: sourceId,
+			runtime: wsProto?.runtime || "vm",
+			arch: sourceView.hb.resources?.arch ?? "",
+			os: sourceView.hb.resources?.os ?? "",
+			cpuVendor: sourceView.hb.resources?.cpuVendor ?? "",
+			cpuFingerprint: sourceView.hb.resources?.cpuFingerprint ?? "",
+			live: hasRunningCmd && (wsProto?.runtime || "vm") === "vm",
+			targetNode: targetArg,
+		});
 
 		const sourceToken = ctrl.store.cladefs.nextFencingToken();
 		const prep = await ctrl.tunnel.callUnary(
@@ -181,6 +180,7 @@ export async function migrateWorkspace(
 				arch: sourceView.hb.resources?.arch ?? "",
 				os: sourceView.hb.resources?.os ?? "",
 				cpuVendor: prep.cpuVendor || sourceView.hb.resources?.cpuVendor || "",
+				cpuFingerprint: prep.cpuFingerprint || sourceView.hb.resources?.cpuFingerprint || "",
 				live: prep.hasLiveVm,
 				residentBytes: prep.residentMemoryBytes,
 				diskBytes: prep.diskBytes,

@@ -426,3 +426,41 @@ func TestMemoryAccountsForMachinedVMCgroup(t *testing.T) {
 		t.Errorf("Memory with missing sibling total = %d, want host %d", m2.Total, int64(32<<30))
 	}
 }
+
+func TestParseCPUFingerprint(t *testing.T) {
+	amdZenPlus := strings.Join([]string{
+		"processor\t: 0",
+		"vendor_id\t: AuthenticAMD",
+		"cpu family\t: 23",
+		"model\t\t: 24",
+		"stepping\t: 1",
+		"processor\t: 1",
+		"vendor_id\t: AuthenticAMD",
+		"cpu family\t: 23",
+		"model\t\t: 24",
+		"stepping\t: 1",
+	}, "\n")
+	if got, want := parseCPUFingerprint("amd64", amdZenPlus), "linux-x86_64:vendor_id=AuthenticAMD:cpu_family=23:model=24:stepping=1"; got != want {
+		t.Errorf("amd64 fingerprint = %q, want %q", got, want)
+	}
+
+	arm64Info := strings.Join([]string{
+		"processor\t: 0",
+		"CPU implementer\t: 0x41",
+		"CPU architecture: 8",
+		"CPU variant\t: 0x3",
+		"CPU part\t: 0xd0c",
+		"CPU revision\t: 1",
+	}, "\n")
+	if got, want := parseCPUFingerprint("arm64", arm64Info), "linux-aarch64:CPU_implementer=0x41:CPU_architecture=8:CPU_variant=0x3:CPU_part=0xd0c:CPU_revision=1"; got != want {
+		t.Errorf("arm64 fingerprint = %q, want %q", got, want)
+	}
+
+	// Missing required fields must return "" rather than collapsing onto an arch-only fingerprint.
+	if got := parseCPUFingerprint("amd64", "vendor_id\t: AuthenticAMD\n"); got != "" {
+		t.Errorf("incomplete amd64 cpuinfo = %q, want empty", got)
+	}
+	if got := parseCPUFingerprint("riscv64", amdZenPlus); got != "" {
+		t.Errorf("unsupported arch = %q, want empty", got)
+	}
+}

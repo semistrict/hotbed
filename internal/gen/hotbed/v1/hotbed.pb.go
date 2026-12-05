@@ -2439,9 +2439,13 @@ type Resources struct {
 	CpuVendor string `protobuf:"bytes,12,opt,name=cpu_vendor,json=cpuVendor,proto3" json:"cpu_vendor,omitempty"`
 	// Static Firecracker CPU template applied to newly booted VMs on this node
 	// (e.g. "T2A" on AMD, "T2CL" on Intel; empty for host passthrough).
-	CpuTemplate   string `protobuf:"bytes,13,opt,name=cpu_template,json=cpuTemplate,proto3" json:"cpu_template,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	CpuTemplate string `protobuf:"bytes,13,opt,name=cpu_template,json=cpuTemplate,proto3" json:"cpu_template,omitempty"`
+	// CPU compatibility fingerprint matching machined's snapshot compatibility
+	// check (e.g. "linux-x86_64:vendor_id=AuthenticAMD:cpu_family=25:model=117:stepping=2").
+	// Empty on older workers that do not report it yet.
+	CpuFingerprint string `protobuf:"bytes,14,opt,name=cpu_fingerprint,json=cpuFingerprint,proto3" json:"cpu_fingerprint,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *Resources) Reset() {
@@ -2561,6 +2565,13 @@ func (x *Resources) GetCpuVendor() string {
 func (x *Resources) GetCpuTemplate() string {
 	if x != nil {
 		return x.CpuTemplate
+	}
+	return ""
+}
+
+func (x *Resources) GetCpuFingerprint() string {
+	if x != nil {
+		return x.CpuFingerprint
 	}
 	return ""
 }
@@ -22325,8 +22336,10 @@ type PrepareWorkspaceMigrationResponse struct {
 	DiskBytes           int64                  `protobuf:"varint,8,opt,name=disk_bytes,json=diskBytes,proto3" json:"disk_bytes,omitempty"`
 	PrecopyMillis       int64                  `protobuf:"varint,9,opt,name=precopy_millis,json=precopyMillis,proto3" json:"precopy_millis,omitempty"`
 	LiveCommands        int32                  `protobuf:"varint,10,opt,name=live_commands,json=liveCommands,proto3" json:"live_commands,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	// Live VM CPU compatibility fingerprint (from machined when available, else host).
+	CpuFingerprint string `protobuf:"bytes,11,opt,name=cpu_fingerprint,json=cpuFingerprint,proto3" json:"cpu_fingerprint,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *PrepareWorkspaceMigrationResponse) Reset() {
@@ -22427,6 +22440,13 @@ func (x *PrepareWorkspaceMigrationResponse) GetLiveCommands() int32 {
 		return x.LiveCommands
 	}
 	return 0
+}
+
+func (x *PrepareWorkspaceMigrationResponse) GetCpuFingerprint() string {
+	if x != nil {
+		return x.CpuFingerprint
+	}
+	return ""
 }
 
 type FreezeWorkspaceMigrationRequest struct {
@@ -50498,7 +50518,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\n" +
 	"suggestion\x18\x02 \x01(\tR\n" +
 	"suggestion\x12\x1c\n" +
-	"\tretryable\x18\x03 \x01(\bR\tretryable\"\xf2\x02\n" +
+	"\tretryable\x18\x03 \x01(\bR\tretryable\"\x9b\x03\n" +
 	"\tResources\x12\x12\n" +
 	"\x04arch\x18\x01 \x01(\tR\x04arch\x12\x12\n" +
 	"\x04cpus\x18\x02 \x01(\x05R\x04cpus\x12!\n" +
@@ -50516,7 +50536,8 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\fcapabilities\x18\v \x03(\tR\fcapabilities\x12\x1d\n" +
 	"\n" +
 	"cpu_vendor\x18\f \x01(\tR\tcpuVendor\x12!\n" +
-	"\fcpu_template\x18\r \x01(\tR\vcpuTemplate\"\xf1\x01\n" +
+	"\fcpu_template\x18\r \x01(\tR\vcpuTemplate\x12'\n" +
+	"\x0fcpu_fingerprint\x18\x0e \x01(\tR\x0ecpuFingerprint\"\xf1\x01\n" +
 	"\vCladefsCell\x12\x16\n" +
 	"\x06tenant\x18\x01 \x01(\x04R\x06tenant\x12\x12\n" +
 	"\x04cell\x18\x02 \x01(\x04R\x04cell\x12\x18\n" +
@@ -52539,7 +52560,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"j\n" +
 	" PrepareWorkspaceMigrationRequest\x12!\n" +
 	"\fworkspace_id\x18\x01 \x01(\tR\vworkspaceId\x12#\n" +
-	"\rfencing_token\x18\x02 \x01(\x04R\ffencingToken\"\x80\x03\n" +
+	"\rfencing_token\x18\x02 \x01(\x04R\ffencingToken\"\xa9\x03\n" +
 	"!PrepareWorkspaceMigrationResponse\x12!\n" +
 	"\fworkspace_id\x18\x01 \x01(\tR\vworkspaceId\x12\x1e\n" +
 	"\vhas_live_vm\x18\x02 \x01(\bR\thasLiveVm\x12\x19\n" +
@@ -52554,7 +52575,8 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"disk_bytes\x18\b \x01(\x03R\tdiskBytes\x12%\n" +
 	"\x0eprecopy_millis\x18\t \x01(\x03R\rprecopyMillis\x12#\n" +
 	"\rlive_commands\x18\n" +
-	" \x01(\x05R\fliveCommands\"i\n" +
+	" \x01(\x05R\fliveCommands\x12'\n" +
+	"\x0fcpu_fingerprint\x18\v \x01(\tR\x0ecpuFingerprint\"i\n" +
 	"\x1fFreezeWorkspaceMigrationRequest\x12!\n" +
 	"\fworkspace_id\x18\x01 \x01(\tR\vworkspaceId\x12#\n" +
 	"\rfencing_token\x18\x02 \x01(\x04R\ffencingToken\"~\n" +

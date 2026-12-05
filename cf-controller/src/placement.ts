@@ -766,6 +766,7 @@ export interface MigrationTargetOptions {
 	arch: string;
 	os?: string;
 	cpuVendor?: string;
+	cpuFingerprint?: string;
 	live: boolean;
 	residentBytes?: bigint;
 	diskBytes?: bigint;
@@ -812,6 +813,12 @@ export function migrationTargetUnfit(nv: NodeView, opts: MigrationTargetOptions)
 			return `${host} runs ${nodeOS}, not ${opts.os}`;
 		}
 	}
+	if (opts.live && opts.cpuFingerprint) {
+		const targetFp = res?.cpuFingerprint ?? "";
+		if (targetFp && targetFp !== opts.cpuFingerprint) {
+			return `${host} has CPU fingerprint ${targetFp}, incompatible with ${opts.cpuFingerprint}`;
+		}
+	}
 	if (opts.live && opts.cpuVendor) {
 		const targetVendor = res?.cpuVendor ?? "";
 		if (targetVendor && targetVendor !== opts.cpuVendor) {
@@ -825,7 +832,8 @@ export function migrationTargetUnfit(nv: NodeView, opts: MigrationTargetOptions)
 	}
 	const diskNeed = opts.diskBytes ?? 0n;
 	const hardHold = nv.hb.admission?.signals.find(
-		(s) => s.holding && (s.name === "cladefsd" || s.name === "disk-free" || s.name === "cladefs-disk"),
+		(s) =>
+			s.holding && (s.name === "cladefsd" || s.name === "disk-free" || s.name === "cladefs-disk"),
 	);
 	if (hardHold) {
 		return `${host} is holding on ${hardHold.name}${hardHold.detail ? `: ${hardHold.detail}` : ""}`;
