@@ -290,7 +290,7 @@ export function OrganizationPage() {
                     >
                       <div className="min-w-0">
                         <div className="truncate text-[12.5px] font-medium text-foreground">
-                          {m.you ? auth?.user.login : m.userId || "not signed in yet"}
+                          {m.login || m.userId || "not signed in yet"}
                           {m.you && (
                             <span className="ml-1.5 font-mono text-[10.5px] text-muted-foreground">(you)</span>
                           )}

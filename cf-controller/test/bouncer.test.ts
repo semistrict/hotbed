@@ -395,12 +395,12 @@ describe("sign-in with Bouncer", () => {
 		const aliceView = (await (
 			await call(testEnv, "/auth/org/members", { headers: asAlice })
 		).json()) as {
-			members: Array<{ id: string; userId: string; role: string; you: boolean }>;
+			members: Array<{ id: string; userId: string; login: string; role: string; you: boolean }>;
 			invitations: Array<{ id: string }>;
 		};
-		expect(aliceView.members.map((m) => [m.userId, m.role, m.you])).toEqual([
-			["usr_alice", "admin", true],
-			["usr_bob", "member", false],
+		expect(aliceView.members.map((m) => [m.userId, m.login, m.role, m.you])).toEqual([
+			["usr_alice", "alice", "admin", true],
+			["usr_bob", "bob", "member", false],
 		]);
 		expect(aliceView.invitations.map((i) => i.id)).toEqual([invitation.id]);
 		// Members see the members, not the pending invitations.

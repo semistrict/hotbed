@@ -650,6 +650,8 @@ async function orgRoute(request: Request, url: URL, env: ControllerEnv): Promise
 				members: members.map((m) => ({
 					id: m.id,
 					userId: m.user_sub ?? "",
+					// Their Hotbed username, once they have signed in and picked one.
+					login: m.username ?? "",
 					role: m.role.slug,
 					status: m.status,
 					you: m.user_sub === user.sub,

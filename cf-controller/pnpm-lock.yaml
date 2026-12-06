@@ -13,8 +13,8 @@ importers:
   .:
     dependencies:
       '@bouncer/client':
-        specifier: ^0.8.0
-        version: 0.8.0
+        specifier: ^0.10.0
+        version: 0.10.0
       '@bufbuild/protobuf':
         specifier: ^2.17.0
         version: 2.17.0
@@ -73,8 +73,8 @@ packages:
   '@blazediff/core@1.10.0':
     resolution: {integrity: sha512-AOQff0zgR7cGsZL+4E7hVkmujoPUpm0J9xzWGWZj5wCjd3gmxESXAPfKyuzs93VdpQNFhHlBhfOjrcZ+XTERtQ==}
 
-  '@bouncer/client@0.8.0':
-    resolution: {integrity: sha512-nihUr1Ge6v3C+p4MNeJj4Hs3JABUQyOKoT5qvESZNVqkozqQUKJq3L34yTfwlyzX7viFTEFtkhFN5gQZ/EzV8A==}
+  '@bouncer/client@0.10.0':
+    resolution: {integrity: sha512-TK0mFufh9VW2wWA1XT6whcoAO35q5Buw+sAGXZPCYnhorBkNZQXTUBw6K0CXZpfSC57o+b57zzS69GiSYIZcxw==}
 
   '@bufbuild/protobuf@2.17.0':
     resolution: {integrity: sha512-hcPkSz6D7MiTU/5VBBhK+kxaYDoOdQ6yJRFJ3kS8Nydp+VZXfg1vrpABKPNod8bXMufsVCmiUJVIKFzCzta4uw==}
@@ -2107,7 +2107,7 @@ snapshots:
 
   '@blazediff/core@1.10.0': {}
 
-  '@bouncer/client@0.8.0':
+  '@bouncer/client@0.10.0':
     dependencies:
       '@noble/post-quantum': 0.7.1
 

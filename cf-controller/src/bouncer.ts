@@ -66,6 +66,9 @@ export function bouncerClient(env: BouncerEnv): BouncerClient {
 		waitlist: true,
 		admins: bouncerAdmins(env),
 		orgs: true,
+		// Every organization is a cluster of its own: people create and join
+		// them on purpose, never one per email domain behind their back.
+		autoDomainOrgs: false,
 		roles: HOTBED_ROLES,
 		// Users are shown by a username unique within Hotbed: apps never see emails.
 		requestUsername: true,

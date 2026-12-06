@@ -208,6 +208,8 @@ export async function startFakeBouncer(origin: string): Promise<FakeBouncer> {
 		id: m.id,
 		organization_id: org.id,
 		user_sub: sub,
+		username: users.get(sub)?.username ?? null,
+		name: null,
 		status: "active",
 		role: { slug: m.role },
 		roles: [{ slug: m.role }],

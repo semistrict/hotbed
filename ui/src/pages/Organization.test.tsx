@@ -42,6 +42,7 @@ vi.mock("../lib/auth", async (importOriginal) => ({
         {
           id: "om_alice",
           userId: "usr_alice",
+          login: "alice",
           role: "admin",
           status: "active",
           you: false,
@@ -50,6 +51,7 @@ vi.mock("../lib/auth", async (importOriginal) => ({
         {
           id: "om_bob",
           userId: "usr_bob",
+          login: "bob",
           role: mockRole,
           status: "active",
           you: true,
@@ -119,10 +121,10 @@ describe("OrganizationPage RBAC gating", () => {
     expect(html.includes(">Revoke<")).toBe(false);
   });
 
-  it("shows members by login (the signed-in user) or Bouncer ID, and invitations by their masked hint", () => {
+  it("shows members by their Hotbed username, and invitations by their masked hint", () => {
     mockRole = "admin";
     const html = renderOrgPage();
-    expect(html).toContain("usr_alice");
+    expect(html).toContain("alice");
     expect(html).toContain("bob");
     expect(html).toContain("(you)");
     expect(html).toContain("c***@acme.test");

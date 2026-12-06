@@ -28,6 +28,8 @@ export interface OrgMember {
   id: string;
   /** The member's anonymous Bouncer ID (usr_...), "" until they first sign in. */
   userId: string;
+  /** Their Hotbed username, "" until they have signed in and picked one. */
+  login: string;
   role: string;
   status: string;
   /** Whether the member is the signed-in user. */
