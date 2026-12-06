@@ -1418,31 +1418,53 @@ func (e *Engine) setSpaceLocked(sp storage.Space, bases, forks int64) {
 }
 
 // cellMeasureWait bounds asking cladefsd what the workspaces' cells hold,
-// all of them at once: MeasureDisk runs in the engine's loop.
-const cellMeasureWait = 5 * time.Second
+// all of them concurrently: MeasureDisk runs in the engine's loop.
+var cellMeasureWait = 5 * time.Second
+
+const cellMeasureConcurrency = 8
 
 // measureCells asks cladefsd what each workspace's cell takes of the disk
 // (CellDiskBytes), by workspace ID; one it cannot measure is left out, and
-// the first failure logged, with how many failed.
+// the first failure logged, with how many failed. Queries run concurrently
+// (up to cellMeasureConcurrency) so a node with many workspaces does not
+// exhaust cellMeasureWait serially under heavy cladefsd I/O.
 func (e *Engine) measureCells(ctx context.Context, cells map[string]*pb.CladefsCell) map[string]int64 {
 	b := e.cladefs()
 	if b == nil || len(cells) == 0 {
 		return nil
 	}
+	return measureCellsWith(ctx, cells, b.CellDiskBytes)
+}
+
+func measureCellsWith(ctx context.Context, cells map[string]*pb.CladefsCell, stat func(context.Context, *pb.CladefsCell) (int64, error)) map[string]int64 {
 	cctx, cancel := context.WithTimeout(ctx, cellMeasureWait)
 	defer cancel()
 	out := make(map[string]int64, len(cells))
-	var failed int
-	var first error
+	var (
+		mu     sync.Mutex
+		wg     sync.WaitGroup
+		failed int
+		first  error
+	)
+	sem := make(chan struct{}, min(len(cells), cellMeasureConcurrency))
 	for id, cell := range cells {
-		own, err := b.CellDiskBytes(cctx, cell)
-		if err != nil {
-			failed++
-			first = cmp.Or(first, fmt.Errorf("workspace %s's cell %d/%d: %w", id, cell.GetTenant(), cell.GetCell(), err))
-			continue
-		}
-		out[id] = own
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(id string, cell *pb.CladefsCell) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			own, err := stat(cctx, cell)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				failed++
+				first = cmp.Or(first, fmt.Errorf("workspace %s's cell %d/%d: %w", id, cell.GetTenant(), cell.GetCell(), err))
+				return
+			}
+			out[id] = own
+		}(id, cell)
 	}
+	wg.Wait()
 	if first != nil && ctx.Err() == nil {
 		slog.Warn("measure workspace cells", "failed", failed, "of", len(cells), "err", first)
 	}
