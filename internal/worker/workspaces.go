@@ -110,7 +110,7 @@ func (e *Engine) CreateWorkspace(ctx context.Context, req *pb.CreateWorkspaceReq
 		e.mu.Unlock()
 		return nil, api.Errorf(api.CodeConflict, "workspace %s exists", req.Id)
 	}
-	if err := e.diskRoomForWorkspace(req.DiskReserveBytes); err != nil {
+	if err := e.diskRoomForWorkspaceKind(req.DiskReserveBytes, false); err != nil {
 		e.mu.Unlock()
 		return nil, err
 	}

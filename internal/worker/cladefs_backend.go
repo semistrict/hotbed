@@ -1418,7 +1418,7 @@ func (e *Engine) createCladefsWorkspace(ctx context.Context, req *pb.CreateWorks
 		e.mu.Unlock()
 		return nil, fmt.Errorf("workspace %s exists", req.Id)
 	}
-	if err := e.diskRoomForWorkspace(req.GetDiskReserveBytes()); err != nil {
+	if err := e.diskRoomForWorkspaceKind(req.GetDiskReserveBytes(), true); err != nil {
 		e.mu.Unlock()
 		return nil, err
 	}

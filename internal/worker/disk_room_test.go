@@ -2,6 +2,7 @@ package worker
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -192,5 +193,50 @@ func TestCladefsDiskGovernorLimitsANewWorkspace(t *testing.T) {
 	}
 	if s := signal(a, "cladefs-disk"); s == nil || !s.Holding || s.Value != 34<<30 || s.Limit != 34<<30 {
 		t.Errorf("cladefs-disk signal = %v, want holding at 34 GiB of 34 GiB", s)
+	}
+}
+
+// Regression test for multi-NVMe cladefs nodes (e.g. vultr-cdg-e019 with a
+// 400 GiB OS root disk vs a 3.6 TiB cladefsd pool): cladefs workspace
+// reservations must be accounted against cladefsd's governed disk pool rather
+// than subtracted from the smaller OS root filesystem, which previously caused
+// vultr-cdg-e019 to reject new workspaces with NODES_BUSY despite 3 TiB free.
+func TestMultiDiskCladefsNodeMeasuresRoomFromGovernedPool(t *testing.T) {
+	// Small OS root filesystem: 400 GiB total, 350 GiB free (20 GiB kept -> 330 GiB).
+	e, _ := diskEngine(t, 400<<30, 350<<30)
+	e.mu.Lock()
+	// Multi-NVMe cladefsd pool: 3600 GiB allowance, 600 GiB committed (3000 GiB spare).
+	e.governed = &governedDisk{allowance: 3600 << 30, committed: 600 << 30}
+	// Existing cladefs workspaces reserving 320 GiB total (more than the OS root's 330 GiB - 30 GiB!).
+	for i := range 16 {
+		id := fmt.Sprintf("ws-%d", i)
+		e.workspaces[id] = &workspace{rec: &pb.WorkspaceRecord{
+			Workspace: &pb.Workspace{
+				Id:          id,
+				Project:     "cladefs",
+				State:       activeWS,
+				Runtime:     "vm",
+				CladefsCell: &pb.CladefsCell{Tenant: 0, Cell: uint64(i + 1)},
+			},
+			DiskReserveBytes: 20 << 30,
+		}}
+	}
+	room, _, ok := e.diskRoom()
+	err := e.diskRoomForWorkspaceKind(30<<30, true)
+	// A local store workspace must NOT have cladefs workspace reservations subtracted from it either.
+	localRoom, _, localOK := e.diskRoomFor(false)
+	e.mu.Unlock()
+
+	if !ok {
+		t.Fatal("diskRoom ok = false, want true")
+	}
+	if want := int64(2680 << 30); room != want {
+		t.Fatalf("cladefs diskRoom = %d (%s), want %d (%s)", room, gib(room), want, gib(want))
+	}
+	if err != nil {
+		t.Fatalf("new 30 GiB cladefs workspace refused despite 2.68 TiB cladefs room: %v", err)
+	}
+	if !localOK || localRoom != 330<<30 {
+		t.Fatalf("local diskRoom = %d (ok=%v), want 330 GiB (cladefs reservations must not consume local root room)", localRoom, localOK)
 	}
 }
