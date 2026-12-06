@@ -342,9 +342,11 @@ func TestGuestRuntimeOOMStatusEnsureVMAndReclaim(t *testing.T) {
 			OomKilled:      true,
 			Result:         "oom-kill",
 			MemoryAnon:     0,
-			MemoryPeak:     7 << 30,
-			MemorySwapPeak: 1 << 30,
-			CpuUsec:        250000,
+			MemoryPeak:         7 << 30,
+			MemorySwapPeak:     1 << 30,
+			WorkDiskTotalBytes: 256 << 30,
+			WorkDiskAvailBytes: 512 << 20,
+			CpuUsec:            250000,
 		},
 	}
 	guestSts, err := rt.StatusMany(ctx, "ws-live", []string{"c-guest-oom"})
@@ -352,7 +354,8 @@ func TestGuestRuntimeOOMStatusEnsureVMAndReclaim(t *testing.T) {
 		t.Fatalf("StatusMany(ws-live): %v", err)
 	}
 	gst := guestSts["c-guest-oom"]
-	if !gst.Exited || !gst.OOMKilled || gst.Signal != 9 || gst.Result != "oom-kill" || gst.MemoryPeak != 7<<30 || gst.MemorySwapPeak != 1<<30 {
+	if !gst.Exited || !gst.OOMKilled || gst.Signal != 9 || gst.Result != "oom-kill" || gst.MemoryPeak != 7<<30 || gst.MemorySwapPeak != 1<<30 ||
+		gst.WorkDiskTotalBytes != 256<<30 || gst.WorkDiskAvailBytes != 512<<20 {
 		t.Fatalf("guest OOM status = %+v", gst)
 	}
 }

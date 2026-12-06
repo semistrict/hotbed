@@ -148,9 +148,11 @@ func (g *GuestRuntime) StatusMany(ctx context.Context, wsID string, ids []string
 					Cgroup:         st.Cgroup,
 					MemoryAnon:     st.MemoryAnon,
 					MemorySwap:     st.MemorySwap,
-					MemoryPeak:     st.MemoryPeak,
-					MemorySwapPeak: st.MemorySwapPeak,
-					CPUUsec:        st.CpuUsec,
+					MemoryPeak:         st.MemoryPeak,
+					MemorySwapPeak:     st.MemorySwapPeak,
+					WorkDiskTotalBytes: st.WorkDiskTotalBytes,
+					WorkDiskAvailBytes: st.WorkDiskAvailBytes,
+					CPUUsec:            st.CpuUsec,
 				}
 			}
 			return out, nil

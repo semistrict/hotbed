@@ -342,6 +342,10 @@ type State struct {
 	CPUNanos   uint64
 	Memory     int64
 	MemoryPeak int64
+	// WorkDiskTotalBytes and WorkDiskAvailBytes, when non-zero, carry the guest
+	// /work filesystem capacity and free space sampled when the command exited.
+	WorkDiskTotalBytes uint64
+	WorkDiskAvailBytes uint64
 	// MemoryUse, when non-nil, carries the unit's own anonymous + swap memory
 	// already sampled alongside Status/StatusMany (avoiding a second RPC for
 	// guest VM commands).

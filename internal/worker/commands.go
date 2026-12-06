@@ -924,10 +924,14 @@ func (e *Engine) observe(ctx context.Context, c *command, st unit.State, sampled
 		e.end(c, failed, code, oomReason(st, c.rec.PeakMemoryBytes))
 		return
 	}
+	diskNote := workDiskFullNote(st.WorkDiskTotalBytes, st.WorkDiskAvailBytes)
 	if st.Signal != 0 {
 		why := fmt.Sprintf("killed by signal %d", st.Signal)
 		if st.Result != "" && st.Result != "signal" && st.Result != "core-dump" && st.Result != "success" {
 			why = fmt.Sprintf("killed by signal %d (systemd result: %s)", st.Signal, st.Result)
+		}
+		if diskNote != "" {
+			why = fmt.Sprintf("%s (%s)", why, diskNote)
 		}
 		e.end(c, failed, nil, why)
 		return
@@ -938,10 +942,12 @@ func (e *Engine) observe(ctx context.Context, c *command, st unit.State, sampled
 		return
 	}
 	state := succeeded
+	reason := ""
 	if code != 0 {
 		state = failed
+		reason = diskNote
 	}
-	e.end(c, state, &code, "")
+	e.end(c, state, &code, reason)
 }
 
 // invalidateWorkspaceSyncLocked clears the recorded synced tree/head on wsID's
@@ -982,6 +988,40 @@ func vmExitReason(ex unit.VMExit) string {
 		return fmt.Sprintf("its VM was killed by signal %d", ex.Signal)
 	default:
 		return "its VM ended: " + vm.ProcessStatus{ExitCode: ex.ExitCode, Detail: ex.Detail}.Why()
+	}
+}
+
+// workDiskFullNote reports a full or nearly full guest /work filesystem when a
+// command fails so linker SIGBUS and compiler ENOSPC failures clearly point to
+// workspace disk exhaustion (board 16509).
+func workDiskFullNote(total, avail uint64) string {
+	if total == 0 {
+		return ""
+	}
+	if avail > 0 && avail*100 >= total*2 && (total < 10<<30 || avail >= 1<<30) {
+		return ""
+	}
+	var used uint64
+	if total > avail {
+		used = total - avail
+	}
+	label := "workspace disk nearly full"
+	if avail == 0 {
+		label = "workspace disk full"
+	}
+	return fmt.Sprintf("%s (%s / %s used, %s free on /work)", label, gib(int64(used)), gib(int64(total)), shortBytes(avail))
+}
+
+func shortBytes(b uint64) string {
+	switch {
+	case b >= 1<<30:
+		return fmt.Sprintf("%.1f GiB", float64(b)/(1<<30))
+	case b >= 1<<20:
+		return fmt.Sprintf("%.0f MiB", float64(b)/(1<<20))
+	case b >= 1<<10:
+		return fmt.Sprintf("%.0f KiB", float64(b)/(1<<10))
+	default:
+		return fmt.Sprintf("%d B", b)
 	}
 }
 

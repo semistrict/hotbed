@@ -923,3 +923,26 @@ func TestAttachedVMCommandReservesDefaultMemory(t *testing.T) {
 		t.Fatalf("attached VM reservation = %d, want defaultReservation %d (board 16511)", gotVM, defaultReservation)
 	}
 }
+
+func TestWorkDiskFullNote(t *testing.T) {
+	// Healthy disks produce no warning.
+	if got := workDiskFullNote(0, 0); got != "" {
+		t.Fatalf("zero total = %q, want empty", got)
+	}
+	if got := workDiskFullNote(256<<30, 100<<30); got != "" {
+		t.Fatalf("healthy 256G disk = %q, want empty", got)
+	}
+	if got := workDiskFullNote(4<<30, 1500<<20); got != "" {
+		t.Fatalf("small 4G test disk at 62%% = %q, want empty", got)
+	}
+
+	// 255 / 256 GiB used (1 GiB free) and 0 B free both surface clear disk-full notes.
+	nearly := workDiskFullNote(256<<30, 900<<20)
+	if !strings.Contains(nearly, "workspace disk nearly full") || !strings.Contains(nearly, "900 MiB free on /work") {
+		t.Fatalf("nearly full note = %q", nearly)
+	}
+	full := workDiskFullNote(256<<30, 0)
+	if !strings.Contains(full, "workspace disk full") || !strings.Contains(full, "0 B free on /work") {
+		t.Fatalf("full note = %q", full)
+	}
+}

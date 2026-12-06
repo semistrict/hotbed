@@ -176,6 +176,11 @@ message CommandStatus {
   string result = 15;
   int64 memory_peak = 16;
   int64 memory_swap_peak = 17;
+  // Guest /work filesystem capacity and available bytes sampled when the
+  // command exited, so disk-full failures (e.g. linker SIGBUS / ENOSPC)
+  // surface clearly even when the tool itself does not report ENOSPC.
+  uint64 work_disk_total_bytes = 18;
+  uint64 work_disk_avail_bytes = 19;
 }
 
 message StatusRequest {

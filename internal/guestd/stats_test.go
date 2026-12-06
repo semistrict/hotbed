@@ -146,7 +146,9 @@ func TestWaitCommandCapturesSignalOOMAndPeakStatsBeforeCgroupRemoval(t *testing.
 		t.Fatalf("cpu_usec = %d, want 987654", st.CpuUsec)
 	}
 
-	// Also verify a plain non-OOM signal kill via StartCommand/Status.
+	// Also verify a plain non-OOM signal kill via StartCommand/Status and
+	// capture of /work disk usage on command exit.
+	srv.workDiskUsage = func(string) (uint64, uint64) { return 256 << 30, 512 << 20 }
 	startResp, err := srv.StartCommand(context.Background(), &guestdv1.StartCommandRequest{
 		Id:   "sigterm-test",
 		Argv: []string{"/bin/sh", "-c", "sleep 30"},
@@ -165,6 +167,12 @@ func TestWaitCommandCapturesSignalOOMAndPeakStatsBeforeCgroupRemoval(t *testing.
 		if got.State == guestdv1.CommandState_COMMAND_STATE_EXITED {
 			if got.Signal != int32(syscall.SIGTERM) || got.Result != "signal" || got.OomKilled {
 				t.Fatalf("sigterm status = %+v, want signal=15 result=signal oom=false", got)
+			}
+			if got.WorkDiskTotalBytes != 256<<30 || got.WorkDiskAvailBytes != 512<<20 {
+				t.Fatalf("work disk = (%d, %d), want (%d, %d)", got.WorkDiskTotalBytes, got.WorkDiskAvailBytes, uint64(256<<30), uint64(512<<20))
+			}
+			if total, _ := readWorkDiskUsage(t.TempDir()); total == 0 {
+				t.Fatal("readWorkDiskUsage returned total=0 on live temp dir")
 			}
 			return
 		}

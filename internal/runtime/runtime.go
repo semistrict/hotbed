@@ -60,9 +60,11 @@ type CommandStatus struct {
 	Cgroup         string
 	MemoryAnon     int64
 	MemorySwap     int64
-	MemoryPeak     int64
-	MemorySwapPeak int64
-	CPUUsec        int64
+	MemoryPeak         int64
+	MemorySwapPeak     int64
+	WorkDiskTotalBytes uint64
+	WorkDiskAvailBytes uint64
+	CPUUsec            int64
 }
 
 // SyncSpec carries local bundle files to apply inside a workspace repo.

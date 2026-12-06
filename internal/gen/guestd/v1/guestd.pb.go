@@ -465,8 +465,13 @@ type CommandStatus struct {
 	Result         string                 `protobuf:"bytes,15,opt,name=result,proto3" json:"result,omitempty"`
 	MemoryPeak     int64                  `protobuf:"varint,16,opt,name=memory_peak,json=memoryPeak,proto3" json:"memory_peak,omitempty"`
 	MemorySwapPeak int64                  `protobuf:"varint,17,opt,name=memory_swap_peak,json=memorySwapPeak,proto3" json:"memory_swap_peak,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// Guest /work filesystem capacity and available bytes sampled when the
+	// command exited, so disk-full failures (e.g. linker SIGBUS / ENOSPC)
+	// surface clearly even when the tool itself does not report ENOSPC.
+	WorkDiskTotalBytes uint64 `protobuf:"varint,18,opt,name=work_disk_total_bytes,json=workDiskTotalBytes,proto3" json:"work_disk_total_bytes,omitempty"`
+	WorkDiskAvailBytes uint64 `protobuf:"varint,19,opt,name=work_disk_avail_bytes,json=workDiskAvailBytes,proto3" json:"work_disk_avail_bytes,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *CommandStatus) Reset() {
@@ -614,6 +619,20 @@ func (x *CommandStatus) GetMemoryPeak() int64 {
 func (x *CommandStatus) GetMemorySwapPeak() int64 {
 	if x != nil {
 		return x.MemorySwapPeak
+	}
+	return 0
+}
+
+func (x *CommandStatus) GetWorkDiskTotalBytes() uint64 {
+	if x != nil {
+		return x.WorkDiskTotalBytes
+	}
+	return 0
+}
+
+func (x *CommandStatus) GetWorkDiskAvailBytes() uint64 {
+	if x != nil {
+		return x.WorkDiskAvailBytes
 	}
 	return 0
 }
@@ -2187,7 +2206,7 @@ const file_guestd_v1_guestd_proto_rawDesc = "" +
 	"\x10SendInputRequest\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04data\x18\x02 \x01(\fR\x04data\"\x13\n" +
-	"\x11SendInputResponse\"\x84\x04\n" +
+	"\x11SendInputResponse\"\xea\x04\n" +
 	"\rCommandStatus\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12-\n" +
 	"\x05state\x18\x02 \x01(\x0e2\x17.guestd.v1.CommandStateR\x05state\x12\x1b\n" +
@@ -2211,7 +2230,9 @@ const file_guestd_v1_guestd_proto_rawDesc = "" +
 	"\x06result\x18\x0f \x01(\tR\x06result\x12\x1f\n" +
 	"\vmemory_peak\x18\x10 \x01(\x03R\n" +
 	"memoryPeak\x12(\n" +
-	"\x10memory_swap_peak\x18\x11 \x01(\x03R\x0ememorySwapPeak\"!\n" +
+	"\x10memory_swap_peak\x18\x11 \x01(\x03R\x0ememorySwapPeak\x121\n" +
+	"\x15work_disk_total_bytes\x18\x12 \x01(\x04R\x12workDiskTotalBytes\x121\n" +
+	"\x15work_disk_avail_bytes\x18\x13 \x01(\x04R\x12workDiskAvailBytes\"!\n" +
 	"\rStatusRequest\x12\x10\n" +
 	"\x03ids\x18\x01 \x03(\tR\x03ids\"\xac\x01\n" +
 	"\x0eStatusResponse\x12C\n" +

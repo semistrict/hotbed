@@ -461,10 +461,12 @@ func guestState(st runtime.CommandStatus, mem unit.MemoryUse) unit.State {
 		Result:     st.Result,
 		OOMKilled:  st.OOMKilled,
 		VMExit:     st.VMExit,
-		Memory:     max(st.MemoryAnon, mem.Anon),
-		MemoryPeak: st.MemoryPeak,
-		MemoryUse:  &mem,
-		CPUNanos:   uint64(max(st.CPUUsec, 0)) * 1000,
+		Memory:             max(st.MemoryAnon, mem.Anon),
+		MemoryPeak:         st.MemoryPeak,
+		MemoryUse:          &mem,
+		WorkDiskTotalBytes: st.WorkDiskTotalBytes,
+		WorkDiskAvailBytes: st.WorkDiskAvailBytes,
+		CPUNanos:           uint64(max(st.CPUUsec, 0)) * 1000,
 	}
 }
 

@@ -102,6 +102,7 @@ type Server struct {
 	workDirOwner        func() (int, int, bool)
 	workOwnerNeedsChown func(path string, st *syscall.Stat_t) bool
 	workOwnerChown      func(path string, uid, gid int) error
+	workDiskUsage       func(dir string) (total, avail uint64)
 
 	reclaimMu sync.Mutex
 
@@ -121,9 +122,11 @@ type managedCmd struct {
 	signal       int
 	oomKilled    bool
 	result       string
-	peakMem      int64
-	peakSwap     int64
-	finalCPUUsec int64
+	peakMem       int64
+	peakSwap      int64
+	finalCPUUsec  int64
+	workDiskTotal uint64
+	workDiskAvail uint64
 	mainPID      int
 	started      int64
 	exited       int64
@@ -487,6 +490,11 @@ func (s *Server) waitCommand(mc *managedCmd) {
 	mc.peakMem = max(mc.peakMem, finalStats.memPeak, finalStats.memAnon)
 	mc.peakSwap = max(mc.peakSwap, finalStats.swapPeak, finalStats.memSwap)
 	mc.finalCPUUsec = max(mc.finalCPUUsec, finalStats.cpuUsec)
+	if s.workDiskUsage != nil {
+		mc.workDiskTotal, mc.workDiskAvail = s.workDiskUsage(s.workDir)
+	} else {
+		mc.workDiskTotal, mc.workDiskAvail = readWorkDiskUsage(s.workDir)
+	}
 	mc.exited = time.Now().UnixMilli()
 	if err != nil && code == 0 && sig == 0 {
 		mc.errMsg = err.Error()
@@ -594,9 +602,11 @@ func (mc *managedCmd) snapshot() *guestdv1.CommandStatus {
 		Cgroup:         cgPath,
 		MemoryAnon:     memAnon,
 		MemorySwap:     memSwap,
-		MemoryPeak:     memPeak,
-		MemorySwapPeak: swapPeak,
-		CpuUsec:        cpuUsec,
+		MemoryPeak:         memPeak,
+		MemorySwapPeak:     swapPeak,
+		WorkDiskTotalBytes: mc.workDiskTotal,
+		WorkDiskAvailBytes: mc.workDiskAvail,
+		CpuUsec:            cpuUsec,
 		LogBytes:       logBytes,
 		StartedMs:      mc.started,
 		ExitedMs:       mc.exited,
