@@ -62,6 +62,29 @@ func MaxMachinedDiskBytesForOS(goos string) uint64 {
 
 const memoryBackendConnectDeadline = 15 * time.Second
 
+// Transient cell-busy retry budgets after a prior VM stops while cladefsd
+// finishes releasing the cell session (var so unit tests can shorten them).
+var (
+	startCellBusyTimeout        = 15 * time.Second
+	startCellBusyInitialBackoff = 100 * time.Millisecond
+	deleteMemCellTimeout        = 10 * time.Second
+	deleteMemCellInitialBackoff = 50 * time.Millisecond
+)
+
+// isStartMachineCellBusy reports whether StartMachine failed because the
+// workspace's cladefs cell is still transiently busy right after a prior VM
+// stopped (e.g. Firecracker HTTP 400 "Cannot open the cell ...: EBUSY (errno 16)").
+func isStartMachineCellBusy(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, storage.ErrBusy) || errors.Is(err, syscall.EBUSY) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "EBUSY") || strings.Contains(msg, "errno 16")
+}
+
 // MachinedOption configures optional Machined VMM behavior.
 type MachinedOption func(*Machined)
 
@@ -238,17 +261,34 @@ func (d *Machined) Boot(ctx context.Context, m Machine, spec LaunchSpec, cfg Con
 		freeMem()
 		return Booted{}, fmt.Errorf("vm %s: remove its old machine: %w", m.ID, err)
 	}
-	if _, err := d.client.CreateMachine(ctx, &machinedv1.CreateMachineRequest{Name: m.Unit, Spec: machine}); err != nil {
-		freeMem()
-		return Booted{}, fmt.Errorf("vm %s: create machine: %w", m.ID, err)
-	}
-	started, err := d.client.StartMachine(ctx, &machinedv1.StartMachineRequest{Name: m.Unit})
-	if err != nil {
+	var started *machinedv1.StartMachineResponse
+	deadline := time.Now().Add(startCellBusyTimeout)
+	backoff := startCellBusyInitialBackoff
+	for attempt := 1; ; attempt++ {
+		if _, err := d.client.CreateMachine(ctx, &machinedv1.CreateMachineRequest{Name: m.Unit, Spec: machine}); err != nil {
+			freeMem()
+			return Booted{}, fmt.Errorf("vm %s: create machine: %w", m.ID, err)
+		}
+		var err error
+		started, err = d.client.StartMachine(ctx, &machinedv1.StartMachineRequest{Name: m.Unit})
+		if err == nil {
+			break
+		}
 		if derr := d.Stop(context.WithoutCancel(ctx), m.Unit); derr != nil {
 			slog.Error("delete a machine that failed to start", "vm", m.ID, "err", derr)
 		}
-		freeMem()
-		return Booted{}, fmt.Errorf("vm %s: start machine: %w", m.ID, err)
+		if !isStartMachineCellBusy(err) || time.Now().After(deadline) {
+			freeMem()
+			return Booted{}, fmt.Errorf("vm %s: start machine: %w", m.ID, err)
+		}
+		slog.Warn("machined: root cell busy on StartMachine; retrying", "vm", m.ID, "attempt", attempt, "backoff", backoff, "err", err)
+		select {
+		case <-ctx.Done():
+			freeMem()
+			return Booted{}, fmt.Errorf("vm %s: start machine: %w", m.ID, ctx.Err())
+		case <-time.After(backoff):
+			backoff = min(backoff*2, time.Second)
+		}
 	}
 	d.copyConsole(m)
 	return Booted{
@@ -846,15 +886,16 @@ func (d *Machined) deleteMemoryCell(ctx context.Context, vmID, cellID string) {
 	if d.memCells == nil || cellID == "" {
 		return
 	}
-	backoff := 25 * time.Millisecond
+	deadline := time.Now().Add(deleteMemCellTimeout)
+	backoff := deleteMemCellInitialBackoff
 	var lastErr error
-	for attempt := range 8 {
+	for {
 		err := d.memCells.DeleteMemoryCell(ctx, cellID)
 		if err == nil {
 			return
 		}
 		lastErr = err
-		if !errors.Is(err, storage.ErrBusy) || attempt == 7 {
+		if !errors.Is(err, storage.ErrBusy) || time.Now().After(deadline) {
 			break
 		}
 		select {
@@ -862,7 +903,7 @@ func (d *Machined) deleteMemoryCell(ctx context.Context, vmID, cellID string) {
 			lastErr = ctx.Err()
 			goto logErr
 		case <-time.After(backoff):
-			backoff *= 2
+			backoff = min(backoff*2, time.Second)
 		}
 	}
 logErr:

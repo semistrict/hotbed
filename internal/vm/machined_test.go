@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	machinedv1 "github.com/semistrict/cladefs/go/machined/v1"
 	"github.com/semistrict/hotbed/internal/guestd"
@@ -41,6 +42,7 @@ type fakeMachinedClient struct {
 	calls        []string
 	nextPID      uint32
 	startErr     error
+	startErrFn   func(attempt int) error
 	vsockForName func(name string) string
 }
 
@@ -70,6 +72,11 @@ func (f *fakeMachinedClient) StartMachine(_ context.Context, req *machinedv1.Sta
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, "StartMachine:"+req.GetName())
 	f.startReqs = append(f.startReqs, req)
+	if f.startErrFn != nil {
+		if err := f.startErrFn(len(f.startReqs)); err != nil {
+			return nil, err
+		}
+	}
 	if f.startErr != nil {
 		return nil, f.startErr
 	}
@@ -430,5 +437,107 @@ func TestMachinedKillForceKillsWedgedHelperPID(t *testing.T) {
 func TestDefaultPortableCPUTemplatePreservesKVMOnAMD64(t *testing.T) {
 	if got := DefaultPortableCPUTemplate("amd64"); got != "" {
 		t.Fatalf("DefaultPortableCPUTemplate(amd64) = %q, want empty so SVM/VMX (/dev/kvm) are preserved", got)
+	}
+}
+
+// Regression test: when a prior VM just stopped and cladefsd is still releasing
+// the root cell session, Firecracker's InstanceStart returns HTTP 400 with
+// EBUSY (errno 16). Machined.Start must recreate and retry instead of failing
+// the run immediately.
+func TestMachinedStartRetriesTransientCellBusy(t *testing.T) {
+	origTimeout, origBackoff := startCellBusyTimeout, startCellBusyInitialBackoff
+	startCellBusyTimeout = 2 * time.Second
+	startCellBusyInitialBackoff = 5 * time.Millisecond
+	t.Cleanup(func() {
+		startCellBusyTimeout = origTimeout
+		startCellBusyInitialBackoff = origBackoff
+	})
+
+	extDir := t.TempDir()
+	kernelPath := filepath.Join(extDir, "vmlinux")
+	guestdPath := filepath.Join(extDir, "hotbed-guestd")
+	if err := os.WriteFile(kernelPath, []byte("fake-kernel"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(guestdPath, []byte("fake-guestd"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	fc := newFakeMachinedClient()
+	fc.startErrFn = func(attempt int) error {
+		if attempt <= 2 {
+			return status.Error(codes.InvalidArgument,
+				"Firecracker PUT /actions returned HTTP 400: Start microvm error: Cannot create extent-store device: Cannot open the cell 0/c4cp8001nm: opening cell 0/c4cp8001nm: EBUSY (errno 16)")
+		}
+		return nil
+	}
+	mem := &fakeMemMigrator{}
+	vmm := NewMachined(fc, t.TempDir(), WithMachinedGOOS("linux"), WithMachinedMemoryCells(mem, t.TempDir()))
+	vmDir := t.TempDir()
+	m := Machine{
+		ID:         "sbg67lsw",
+		Unit:       "hotbed-vm-sbg67lsw",
+		Dir:        vmDir,
+		ConsoleLog: filepath.Join(vmDir, "console.log"),
+	}
+	spec := LaunchSpec{ID: m.ID, CellHostPath: "1/42", VCPUs: 4, MemMiB: 2048}
+	cfg := Config{KernelPath: kernelPath, GuestdBin: guestdPath}
+
+	booted, err := vmm.Boot(t.Context(), m, spec, cfg)
+	if err != nil {
+		t.Fatalf("Boot with transient EBUSY: %v", err)
+	}
+	if booted.VsockUDS == "" {
+		t.Fatalf("Boot returned empty VsockUDS: %+v", booted)
+	}
+	if len(fc.startReqs) != 3 || len(fc.createReqs) != 3 {
+		t.Fatalf("createReqs=%d startReqs=%d, want 3 each (2 EBUSY retries + 1 success)", len(fc.createReqs), len(fc.startReqs))
+	}
+	if len(mem.deleted) != 0 {
+		t.Fatalf("mem.deleted = %v, want empty (memory cell kept across transient EBUSY retries)", mem.deleted)
+	}
+}
+
+func TestMachinedStartDoesNotRetryNonBusyError(t *testing.T) {
+	origTimeout, origBackoff := startCellBusyTimeout, startCellBusyInitialBackoff
+	startCellBusyTimeout = 2 * time.Second
+	startCellBusyInitialBackoff = 5 * time.Millisecond
+	t.Cleanup(func() {
+		startCellBusyTimeout = origTimeout
+		startCellBusyInitialBackoff = origBackoff
+	})
+
+	extDir := t.TempDir()
+	kernelPath := filepath.Join(extDir, "vmlinux")
+	guestdPath := filepath.Join(extDir, "hotbed-guestd")
+	if err := os.WriteFile(kernelPath, []byte("fake-kernel"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(guestdPath, []byte("fake-guestd"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	fc := newFakeMachinedClient()
+	fc.startErr = status.Error(codes.InvalidArgument, "Firecracker PUT /actions returned HTTP 400: invalid machine config")
+	mem := &fakeMemMigrator{}
+	vmm := NewMachined(fc, t.TempDir(), WithMachinedGOOS("linux"), WithMachinedMemoryCells(mem, t.TempDir()))
+	vmDir := t.TempDir()
+	m := Machine{
+		ID:         "badcfg",
+		Unit:       "hotbed-vm-badcfg",
+		Dir:        vmDir,
+		ConsoleLog: filepath.Join(vmDir, "console.log"),
+	}
+	spec := LaunchSpec{ID: m.ID, CellHostPath: "1/42", VCPUs: 4, MemMiB: 2048}
+	cfg := Config{KernelPath: kernelPath, GuestdBin: guestdPath}
+
+	if _, err := vmm.Boot(t.Context(), m, spec, cfg); err == nil {
+		t.Fatal("Boot succeeded on invalid config, want error")
+	}
+	if len(fc.startReqs) != 1 {
+		t.Fatalf("startReqs = %d, want 1 (no retry on non-EBUSY error)", len(fc.startReqs))
+	}
+	if len(mem.deleted) != 1 {
+		t.Fatalf("mem.deleted = %v, want 1 (memory cell cleaned up on fatal start error)", mem.deleted)
 	}
 }
