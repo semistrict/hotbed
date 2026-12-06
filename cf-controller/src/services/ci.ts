@@ -71,7 +71,7 @@ const RESULT_MARKER = "::hotbed-ci-result::";
 const DEFAULT_TTL_MS = DEFAULT_CI_TTL_DAYS * 86_400_000;
 const WORKFLOW_SLUG_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const MAX_CONCURRENT_JOBS_PER_RUN = 4;
-const MAX_TOTAL_CONCURRENT_CI_JOBS = 8;
+const MAX_TOTAL_CONCURRENT_CI_JOBS = 16;
 const MAX_LAUNCHES_PER_TICK = 1;
 const LAUNCH_TIMEOUT_MS = 120_000;
 const RETRY_BACKOFF_MS = 15_000;
@@ -733,7 +733,7 @@ export function createCIService(
 		return { ready: true, upstreamFailed, upstreamCancelled };
 	}
 
-	async function advanceRun(run: CIRunRow, allowLaunch = true): Promise<void> {
+	async function settleRun(run: CIRunRow): Promise<boolean> {
 		// 1. Self-heal any interrupted pre-command launches, keep active CI sessions alive,
 		// enforce job timeout-minutes (default 360m, board #16150), and settle finished commands.
 		const jobs = ctrl.store.ci.listJobs(run.id);
@@ -864,49 +864,22 @@ export function createCIService(
 			}
 		}
 
-		// 2. Dispatch queued DAG nodes whose `needs:` are now complete, paced asynchronously so DO alarms never block.
+		// 2. Skip queued DAG nodes whose upstream `needs:` failed/cancelled.
 		const updatedJobs = ctrl.store.ci.listJobs(run.id);
-		const nowForRetry = ctrl.now();
-		const globalRunning = ctrl.store.ci.runningJobs().length + launching.size;
-		let runningCount = updatedJobs.filter(
-			(j) => j.status === "running" || launching.has(j.id),
-		).length;
-		const toLaunch: CIJobRow[] = [];
 		for (const job of updatedJobs) {
 			if (job.status !== "queued" || launching.has(job.id)) continue;
 			const deps = jobDepsReady(job, updatedJobs);
 			if (!deps.ready) continue;
 			if (deps.upstreamCancelled || deps.upstreamFailed) {
-				const nowMs = ctrl.now();
+				const skipAt = ctrl.now();
 				ctrl.store.ci.updateJob(job.id, {
 					status: "completed",
 					conclusion: "skipped",
-					startedAt: nowMs,
-					endedAt: nowMs,
+					startedAt: skipAt,
+					endedAt: skipAt,
 					durationMs: 0,
 				});
-				continue;
 			}
-			if (!allowLaunch) continue;
-			if ((retryAfter.get(job.id) ?? 0) > nowForRetry) continue;
-			if (
-				globalRunning + toLaunch.length >= MAX_TOTAL_CONCURRENT_CI_JOBS ||
-				runningCount >= MAX_CONCURRENT_JOBS_PER_RUN ||
-				toLaunch.length >= MAX_LAUNCHES_PER_TICK
-			) {
-				continue;
-			}
-			toLaunch.push(job);
-			runningCount++;
-		}
-		if (toLaunch.length > 0) {
-			ctrl.waitUntil(
-				(async () => {
-					for (const j of toLaunch) {
-						await launchJob(run, j);
-					}
-				})(),
-			);
 		}
 
 		// 3. Check if every node in the run has completed.
@@ -941,6 +914,50 @@ export function createCIService(
 					// best effort
 				}
 			}
+			return false;
+		}
+		return true;
+	}
+
+	function dispatchRun(run: CIRunRow): boolean {
+		// Dispatch queued DAG nodes whose `needs:` are now complete, paced asynchronously so DO alarms never block.
+		const updatedJobs = ctrl.store.ci.listJobs(run.id);
+		const nowForRetry = ctrl.now();
+		const globalRunning = ctrl.store.ci.runningJobs().length + launching.size;
+		let runningCount = updatedJobs.filter(
+			(j) => j.status === "running" || launching.has(j.id),
+		).length;
+		const toLaunch: CIJobRow[] = [];
+		for (const job of updatedJobs) {
+			if (job.status !== "queued" || launching.has(job.id)) continue;
+			const deps = jobDepsReady(job, updatedJobs);
+			if (!deps.ready || deps.upstreamCancelled || deps.upstreamFailed) continue;
+			if ((retryAfter.get(job.id) ?? 0) > nowForRetry) continue;
+			if (
+				globalRunning + toLaunch.length >= MAX_TOTAL_CONCURRENT_CI_JOBS ||
+				runningCount >= MAX_CONCURRENT_JOBS_PER_RUN ||
+				toLaunch.length >= MAX_LAUNCHES_PER_TICK
+			) {
+				continue;
+			}
+			toLaunch.push(job);
+			runningCount++;
+		}
+		if (toLaunch.length === 0) return false;
+		ctrl.waitUntil(
+			(async () => {
+				for (const j of toLaunch) {
+					await launchJob(run, j);
+				}
+			})(),
+		);
+		return true;
+	}
+
+	async function advanceRun(run: CIRunRow, allowLaunch = true): Promise<void> {
+		const stillActive = await settleRun(run);
+		if (stillActive && allowLaunch) {
+			dispatchRun(run);
 		}
 	}
 
@@ -950,7 +967,7 @@ export function createCIService(
 		try {
 			const active = ctrl.store.ci.activeRuns();
 			for (const run of active) {
-				await advanceRun(run, false);
+				await settleRun(run);
 			}
 		} finally {
 			settleInFlight = false;
@@ -1006,13 +1023,38 @@ export function createCIService(
 				}
 			}
 
-			// 2. Advance active CI runs (at most 1 launch started across all runs per alarm tick).
+			// 2. Settle finished jobs across all active runs first so freed global slots
+			// are immediately available for dispatch in the same tick.
 			const active = ctrl.store.ci.activeRuns();
-			let launchedThisTick = false;
+			const remaining: CIRunRow[] = [];
 			for (const run of active) {
-				const before = launching.size;
-				await advanceRun(run, !launchedThisTick);
-				if (launching.size > before) launchedThisTick = true;
+				if (await settleRun(run)) {
+					remaining.push(run);
+				}
+			}
+
+			// 3. Fairly dispatch at most 1 new CI job per tick, prioritizing the active
+			// run with the fewest currently running/launching jobs (tie-breaking by
+			// createdAt) so older/longer runs cannot starve newer CI runs.
+			if (remaining.length > 0) {
+				const runLoad = new Map<string, number>();
+				for (const j of ctrl.store.ci.runningJobs()) {
+					runLoad.set(j.runId, (runLoad.get(j.runId) ?? 0) + 1);
+				}
+				for (const jobId of launching) {
+					const slash = jobId.indexOf("/");
+					if (slash > 0) {
+						const rId = jobId.slice(0, slash);
+						runLoad.set(rId, (runLoad.get(rId) ?? 0) + 1);
+					}
+				}
+				remaining.sort((a, b) => {
+					const diff = (runLoad.get(a.id) ?? 0) - (runLoad.get(b.id) ?? 0);
+					return diff !== 0 ? diff : a.createdAt - b.createdAt;
+				});
+				for (const run of remaining) {
+					if (dispatchRun(run)) break;
+				}
 			}
 		} finally {
 			tickInFlight = false;

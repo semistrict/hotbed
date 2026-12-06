@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -37,6 +38,13 @@ const defaultJobTimeoutMinutes = 360
 // jobTimeoutUnit is overridden only in unit tests so job timeout enforcement
 // can be verified without waiting real minutes.
 var jobTimeoutUnit = time.Minute
+
+// stepPipeDrainGrace bounds how long runCmd waits after a step's main process
+// exits for stdout/stderr pipes to reach EOF before closing the read ends.
+// Normal steps hit EOF immediately; this prevents orphaned background children
+// (e.g. `vmstat 60 &`) that inherited stdout/stderr from hanging a step until
+// job timeout-minutes expires.
+var stepPipeDrainGrace = 250 * time.Millisecond
 
 // JobSpec is the serialized payload passed from cf-controller into `hotbed __ci-exec`.
 type JobSpec struct {
@@ -1310,31 +1318,43 @@ func (jr *jobRunner) execShell(ctx context.Context, idx int, script, shell, work
 func (jr *jobRunner) runCmd(ctx context.Context, cmd *exec.Cmd, env, stepOutputs map[string]string) error {
 	cmd.Env = flattenEnv(env)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-
-	stdoutPipe, err := cmd.StdoutPipe()
-	if err != nil {
-		return err
-	}
-	stderrPipe, err := cmd.StderrPipe()
-	if err != nil {
-		return err
-	}
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-
-	doneWatch := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			if cmd.Process != nil {
-				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
-				time.Sleep(150 * time.Millisecond)
-				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-			}
-		case <-doneWatch:
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
 		}
-	}()
+		pgid := cmd.Process.Pid
+		_ = syscall.Kill(-pgid, syscall.SIGTERM)
+		time.Sleep(150 * time.Millisecond)
+		if err := syscall.Kill(-pgid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+			return err
+		}
+		return nil
+	}
+
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		return err
+	}
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		_ = outR.Close()
+		_ = outW.Close()
+		return err
+	}
+	cmd.Stdout = outW
+	cmd.Stderr = errW
+
+	if err := cmd.Start(); err != nil {
+		_ = outR.Close()
+		_ = outW.Close()
+		_ = errR.Close()
+		_ = errW.Close()
+		return err
+	}
+	// Close the parent's write ends immediately so pipes reach EOF as soon as
+	// the child (and any descendants holding the FDs) exit.
+	_ = outW.Close()
+	_ = errW.Close()
 
 	var stopToken string
 	var tokMu sync.Mutex
@@ -1381,12 +1401,34 @@ func (jr *jobRunner) runCmd(ctx context.Context, cmd *exec.Cmd, env, stepOutputs
 		}
 	}
 	wg.Add(2)
-	go pump(stdoutPipe, jr.stdout)
-	go pump(stderrPipe, jr.stderr)
-	wg.Wait()
+	go pump(outR, jr.stdout)
+	go pump(errR, jr.stderr)
 
+	// Wait on the direct child process first rather than pipe EOF: cmd.Stdout
+	// and cmd.Stderr are *os.File values, so Wait returns as soon as the step's
+	// main process exits even if a background descendant inherited the pipes.
 	waitErr := cmd.Wait()
-	close(doneWatch)
+
+	drained := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(drained)
+	}()
+	timer := time.NewTimer(stepPipeDrainGrace)
+	select {
+	case <-drained:
+		timer.Stop()
+	case <-timer.C:
+		// A background descendant kept stdout/stderr open past step exit.
+		// Closing the read ends wakes the netpoller-backed pipes cleanly so
+		// the pump goroutines exit without killing intentional cross-step
+		// daemons (e.g. sccache or a background test server).
+		_ = outR.Close()
+		_ = errR.Close()
+		<-drained
+	}
+	_ = outR.Close()
+	_ = errR.Close()
 	return waitErr
 }
 

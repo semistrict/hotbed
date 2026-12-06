@@ -784,3 +784,166 @@ jobs:
 		expect(plan.jobs.get("default-test")?.timeoutMinutes).toBe(360);
 	});
 });
+
+describe("CI multi-run fairness & global concurrency", () => {
+	function makeTickHarness(runs: CIRunRow[], jobs: CIJobRow[]) {
+		const runMap = new Map(runs.map((r) => [r.id, { ...r }]));
+		const jobMap = new Map(jobs.map((j) => [j.id, { ...j }]));
+		const launched: string[] = [];
+		const pending: Array<Promise<unknown>> = [];
+		const now = 10_000;
+
+		const ctrl = {
+			now: () => now,
+			waitUntil: (p: Promise<unknown>) => {
+				pending.push(p);
+			},
+			releaseWorkspace: async () => {},
+			endSession: async () => {},
+			commands: {
+				readOutputChunks: async () => ({ chunks: [], eof: true, hasOutput: false }),
+			},
+			store: {
+				ci: {
+					dueWorkflows: () => [],
+					activeRuns: () => [...runMap.values()].filter((r) => r.status === "running"),
+					getRun: (id: string) => runMap.get(id)!,
+					updateRun: (id: string, patch: Partial<CIRunRow>) => {
+						Object.assign(runMap.get(id)!, patch);
+					},
+					listJobs: (runId: string) => [...jobMap.values()].filter((j) => j.runId === runId),
+					updateJob: (id: string, patch: Partial<CIJobRow>) => {
+						Object.assign(jobMap.get(id)!, patch);
+					},
+					runningJobs: () => [...jobMap.values()].filter((j) => j.status === "running"),
+					listRunBlobs: () => [],
+					listRunJobCounts: () => new Map(),
+					recentCompletedRunDurations: () => [],
+					recentCompletedJobDurations: () => [],
+				},
+				commands: {
+					finished: () => undefined,
+				},
+				sessions: {
+					touch: () => {},
+					create: () => {},
+				},
+				workspaces: {
+					get: (wsId: string) => ({ id: wsId, session: `sess-${wsId}` }),
+				},
+				secrets: {
+					valuesForProject: () => ({}),
+				},
+				daemonLogs: {
+					log: () => {},
+				},
+			},
+		} as unknown as ControllerContext;
+
+		const ws = {
+			createWhenFree: async (req: { sessionId: string }) => {
+				launched.push(req.sessionId);
+				return { id: `ws-${launched.length}`, nodeId: "node-1" };
+			},
+			runCommandInternal: async () => ({ id: `cmd-${launched.length}` }),
+		} as unknown as WorkspaceHelpers;
+
+		const { runner } = createCIService(ctrl, ws, undefined);
+		return {
+			runner,
+			launched,
+			jobMap,
+			flush: async () => {
+				await Promise.all(pending.splice(0));
+			},
+		};
+	}
+
+	function mkRun(id: string, createdAt: number): CIRunRow {
+		return {
+			id,
+			project: "cladefs",
+			repo: "cladefs",
+			workflowName: id,
+			workflowFile: ".github/workflows/ci.yml",
+			workflowYaml: "name: CI\njobs:\n  test:\n    steps:\n      - run: echo ok\n",
+			ref: "refs/heads/main",
+			sha: "",
+			event: "workflow_dispatch",
+			actor: "ramon",
+			status: "running",
+			conclusion: "",
+			sessionId: id,
+			keepOnFail: 1,
+			keepWorkspace: 0,
+			extraEnvJson: "{}",
+			startedAt: createdAt,
+			endedAt: 0,
+			durationMs: 0,
+			createdAt,
+		};
+	}
+
+	function mkJob(runId: string, key: string, status: "queued" | "running", idx: number): CIJobRow {
+		return {
+			id: `${runId}/${key}`,
+			runId,
+			jobKey: key,
+			name: key,
+			attempt: 1,
+			layer: 0,
+			status,
+			conclusion: "",
+			runsOn: "ubuntu-24.04",
+			needsJson: "[]",
+			matrixJson: "{}",
+			workspaceId: status === "running" ? `ws-${runId}-${idx}` : "",
+			commandId: status === "running" ? `cmd-${runId}-${idx}` : "",
+			nodeId: status === "running" ? "node-1" : "",
+			outputsJson: "{}",
+			stepsJson: "[]",
+			annotationsJson: "[]",
+			summary: "",
+			logObjectKey: "",
+			logBytesRaw: 0,
+			logExpiresAt: 0,
+			keepWorkspace: 0,
+			overridesJson: "{}",
+			startedAt: status === "running" ? 1000 : 0,
+			endedAt: 0,
+			durationMs: 0,
+			errorMsg: "",
+		};
+	}
+
+	it("dispatches a newer idle run ahead of an older busy run even when 8 jobs are already running", async () => {
+		const runs = [mkRun("ci-old-1", 1000), mkRun("ci-old-2", 1500), mkRun("ci-new", 2000)];
+		const jobs: CIJobRow[] = [
+			// Two older runs already occupy 8 slots (4 + 4), and ci-old-1 still has a queued job
+			// (or 3+4 = 7 so ci-old-1 could also launch if oldest-first were used).
+			mkJob("ci-old-1", "a1", "running", 1),
+			mkJob("ci-old-1", "a2", "running", 2),
+			mkJob("ci-old-1", "a3", "running", 3),
+			mkJob("ci-old-1", "a4", "queued", 4),
+			mkJob("ci-old-2", "b1", "running", 5),
+			mkJob("ci-old-2", "b2", "running", 6),
+			mkJob("ci-old-2", "b3", "running", 7),
+			mkJob("ci-old-2", "b4", "running", 8),
+			mkJob("ci-old-2", "b5", "running", 9),
+			// Newer run has 0 running jobs and 1 queued job.
+			mkJob("ci-new", "fast", "queued", 10),
+		];
+		const h = makeTickHarness(runs, jobs);
+		await h.runner.tickCI();
+		await h.flush();
+
+		// Global cap must exceed 8 AND fairness must pick ci-new (0 running) ahead of ci-old-1 (3 running).
+		expect(h.jobMap.get("ci-new/fast")?.status).toBe("running");
+		expect(h.jobMap.get("ci-old-1/a4")?.status).toBe("queued");
+
+		// On the next tick, ci-old-1 gets its 4th job launched.
+		await h.runner.tickCI();
+		await h.flush();
+		expect(h.jobMap.get("ci-old-1/a4")?.status).toBe("running");
+	});
+});

@@ -117,6 +117,7 @@ func (n *nativeHostExecutor) Start(_ context.Context, l launch) error {
 	cmd.Env = spec.Env
 	cmd.Stdout = logWriter
 	cmd.Stderr = logWriter
+	cmd.WaitDelay = 500 * time.Millisecond
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	if err := cmd.Start(); err != nil {
@@ -150,7 +151,7 @@ func (n *nativeHostExecutor) Start(_ context.Context, l launch) error {
 		exitCode := 0
 		sig := 0
 		result := "success"
-		if waitErr != nil {
+		if waitErr != nil && !errors.Is(waitErr, exec.ErrWaitDelay) {
 			var ee *exec.ExitError
 			if errors.As(waitErr, &ee) {
 				if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {

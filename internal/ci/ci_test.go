@@ -536,3 +536,88 @@ jobs:
 		t.Fatalf("subsequent step ran after job timeout:\n%s", stdout.String())
 	}
 }
+
+// Regression test for CI step pipe hang: when a step spawns a background child
+// (such as `vmstat 60 &`) that inherits stdout/stderr and outlives the step's
+// shell, runCmd must return promptly once the step process exits rather than
+// hanging until job timeout-minutes, while still letting intentional background
+// daemons survive across steps.
+func TestExecuteJobDoesNotHangWhenBackgroundChildHoldsStdout(t *testing.T) {
+	origGrace := stepPipeDrainGrace
+	stepPipeDrainGrace = 100 * time.Millisecond
+	t.Cleanup(func() { stepPipeDrainGrace = origGrace })
+
+	tmp := t.TempDir()
+	pidFile := filepath.Join(tmp, "bg.pid")
+	daemonPidFile := filepath.Join(tmp, "daemon.pid")
+	t.Cleanup(func() {
+		for _, pf := range []string{pidFile, daemonPidFile} {
+			if data, err := os.ReadFile(pf); err == nil {
+				var pid int
+				if _, err := exec.Command("kill", "-9", strings.TrimSpace(string(data))).CombinedOutput(); err == nil {
+					_ = pid
+				}
+			}
+		}
+	})
+
+	wfYAML := `
+name: OrphanPipeCheck
+on: workflow_dispatch
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Start intentional daemon
+        run: |
+          sleep 30 </dev/null >/dev/null 2>&1 &
+          echo $! > "` + daemonPidFile + `"
+          echo "daemon-started"
+      - name: Spawn leaky background child and exit 0
+        run: |
+          echo "step2-before-bg"
+          sleep 30 &
+          echo $! > "` + pidFile + `"
+          echo "step2-after-bg"
+      - name: Verify next step runs and daemon survived
+        run: |
+          kill -0 "$(cat "` + daemonPidFile + `")"
+          kill "$(cat "` + daemonPidFile + `")"
+          kill "$(cat "` + pidFile + `")" 2>/dev/null || true
+          echo "step3-ok"
+      - name: Spawn leaky background child and exit 1
+        run: |
+          sleep 30 &
+          echo $! > "` + pidFile + `"
+          echo "step4-failing"
+          exit 7
+`
+	start := time.Now()
+	var stdout, stderr bytes.Buffer
+	res := ExecuteJob(context.Background(), JobSpec{
+		RunID:        "ci-orphan-1",
+		JobID:        "ci-orphan-1/check",
+		JobKey:       "check",
+		Attempt:      1,
+		Repo:         "cladefs",
+		Ref:          "refs/heads/main",
+		Event:        "workflow_dispatch",
+		WorkflowYAML: wfYAML,
+		WorkDir:      tmp,
+	}, &stdout, &stderr)
+	elapsed := time.Since(start)
+	if elapsed > 5*time.Second {
+		t.Fatalf("ExecuteJob hung for %v (want < 5s) when background child held stdout/stderr\nstdout:\n%s\nstderr:\n%s", elapsed, stdout.String(), stderr.String())
+	}
+	if res.Conclusion != "failure" {
+		t.Fatalf("conclusion = %q, want failure (from step 4 exit 7)\nstdout:\n%s\nstderr:\n%s", res.Conclusion, stdout.String(), stderr.String())
+	}
+	for _, want := range []string{"daemon-started", "step2-before-bg", "step2-after-bg", "step3-ok", "step4-failing"} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Fatalf("stdout missing %q:\n%s", want, stdout.String())
+		}
+	}
+	if len(res.Steps) != 4 || res.Steps[2].Conclusion != "success" || res.Steps[3].ExitCode != 7 {
+		t.Fatalf("unexpected step results: %+v", res.Steps)
+	}
+}

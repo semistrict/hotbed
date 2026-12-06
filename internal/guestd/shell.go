@@ -183,20 +183,30 @@ func (s *Server) handleShellConn(ctx context.Context, conn net.Conn) {
 		_ = send(frameError, []byte(err.Error()))
 		return
 	}
-	stdoutPipe, err := cmd.StdoutPipe()
+	outR, outW, err := os.Pipe()
 	if err != nil {
 		_ = send(frameError, []byte(err.Error()))
 		return
 	}
-	stderrPipe, err := cmd.StderrPipe()
+	errR, errW, err := os.Pipe()
 	if err != nil {
+		_ = outR.Close()
+		_ = outW.Close()
 		_ = send(frameError, []byte(err.Error()))
 		return
 	}
+	cmd.Stdout = outW
+	cmd.Stderr = errW
 	if err := cmd.Start(); err != nil {
+		_ = outR.Close()
+		_ = outW.Close()
+		_ = errR.Close()
+		_ = errW.Close()
 		_ = send(frameError, []byte("start shell: "+err.Error()))
 		return
 	}
+	_ = outW.Close()
+	_ = errW.Close()
 	group := unit.NewProcGroup(cmd)
 
 	var outWG sync.WaitGroup
@@ -216,8 +226,8 @@ func (s *Server) handleShellConn(ctx context.Context, conn net.Conn) {
 		}
 	}
 	outWG.Add(2)
-	go pump(stdoutPipe, frameData)
-	go pump(stderrPipe, frameStderr)
+	go pump(outR, frameData)
+	go pump(errR, frameStderr)
 
 	go func() {
 		for {
@@ -238,8 +248,23 @@ func (s *Server) handleShellConn(ctx context.Context, conn net.Conn) {
 		}
 	}()
 
-	outWG.Wait()
 	waitErr := group.Wait(false)
+	drained := make(chan struct{})
+	go func() {
+		outWG.Wait()
+		close(drained)
+	}()
+	timer := time.NewTimer(250 * time.Millisecond)
+	select {
+	case <-drained:
+		timer.Stop()
+	case <-timer.C:
+		_ = outR.Close()
+		_ = errR.Close()
+		<-drained
+	}
+	_ = outR.Close()
+	_ = errR.Close()
 	var code [4]byte
 	binary.BigEndian.PutUint32(code[:], uint32(int32(exitCodeOf(waitErr))))
 	_ = send(frameExit, code[:])
