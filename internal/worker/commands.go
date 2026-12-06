@@ -909,9 +909,13 @@ func (e *Engine) observe(ctx context.Context, c *command, st unit.State, sampled
 	}
 	// removeUnit has removed the unit and read the rest of its output.
 	if st.VMExit != nil {
+		ex := *st.VMExit
+		if !ex.OOMKilled && ex.Result != "oom-kill" && e.vmExitWasHostOOMLocked(c, ex) {
+			ex.OOMKilled = true
+		}
 		c.failure = "vm"
 		e.invalidateWorkspaceSyncLocked(cmd.WorkspaceId, "VM ended mid-run; sync state unknown")
-		e.end(c, failed, nil, vmExitReason(*st.VMExit))
+		e.end(c, failed, nil, vmExitReasonWithPeak(ex, c.rec.PeakMemoryBytes))
 		return
 	}
 	if st.OOMKilled || st.Result == "oom-kill" {
@@ -989,6 +993,49 @@ func vmExitReason(ex unit.VMExit) string {
 	default:
 		return "its VM ended: " + vm.ProcessStatus{ExitCode: ex.ExitCode, Detail: ex.Detail}.Why()
 	}
+}
+
+func vmExitReasonWithPeak(ex unit.VMExit, peak int64) string {
+	why := vmExitReason(ex)
+	if (ex.OOMKilled || ex.Result == "oom-kill") && peak > 0 {
+		return fmt.Sprintf("%s (peak %s)", why, gib(peak))
+	}
+	return why
+}
+
+func vmExitWasSigkill(ex unit.VMExit) bool {
+	if ex.Signal == 9 {
+		return true
+	}
+	return strings.Contains(ex.Detail, "signal: 9") || strings.Contains(ex.Detail, "SIGKILL")
+}
+
+// vmExitWasHostOOMLocked infers a host OOM kill when a VM exited with SIGKILL
+// without systemd's Result=oom-kill (e.g. machined running Firecracker under
+// Linux's kernel OOM killer or systemd-oomd). Call with e.mu held.
+func (e *Engine) vmExitWasHostOOMLocked(c *command, ex unit.VMExit) bool {
+	if !vmExitWasSigkill(ex) {
+		return false
+	}
+	if c.hasStartOOMKills {
+		cur := e.oomKills
+		if e.cfg.System != nil {
+			if n, err := e.cfg.System.OOMKills(); err == nil {
+				cur = max(cur, n)
+				e.oomKills = cur
+			}
+		}
+		if cur > c.startOOMKills {
+			return true
+		}
+	}
+	if e.memPressureHolding || e.usage.GetMemoryPressure() >= admitPressure {
+		return true
+	}
+	if swapHeld, _ := e.swapFullLocked(e.lastMem, e.lastMem.Total > 0); swapHeld {
+		return true
+	}
+	return false
 }
 
 // workDiskFullNote reports a full or nearly full guest /work filesystem when a
@@ -1262,7 +1309,12 @@ func (e *Engine) admit(ctx context.Context) {
 			}
 		}
 		var booted string
+		var startOOM int64
+		startOOMErr := errors.ErrUnsupported
 		if err == nil {
+			if e.cfg.System != nil {
+				startOOM, startOOMErr = e.cfg.System.OOMKills()
+			}
 			if isTTY && logPath != "" {
 				_ = cmdlog.WriteTTYCols(logPath, settle.ScreenCols)
 			}
@@ -1368,6 +1420,10 @@ func (e *Engine) admit(ctx context.Context) {
 		now := e.nowMs()
 		cmd.State = running
 		cmd.StartedAt = &now
+		if startOOMErr == nil {
+			c.startOOMKills = startOOM
+			c.hasStartOOMKills = true
+		}
 		if isFocusEligible(c) {
 			e.lastFocusSession = e.focusSessionLocked()
 		}

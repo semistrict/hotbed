@@ -143,11 +143,25 @@ function candidateDiskShort(c: Candidate, p?: Placement): boolean {
 }
 
 /**
+ * Usable memory headroom on c before projected utilization crosses
+ * FULL_RAM_FRAC (95%, mirroring worker admission's fullAt ceiling).
+ */
+function candidateMemoryRoom(c: Candidate): bigint {
+	if (c.ram <= 0n) return c.free;
+	const ceiling = BigInt(Math.floor(Number(c.ram) * FULL_RAM_FRAC));
+	const committed = c.ram > c.free ? c.ram - c.free : 0n;
+	const room = ceiling - committed;
+	if (room <= 0n) return 0n;
+	return room < c.free ? room : c.free;
+}
+
+/**
  * Whether the node lacks memory for a new workspace right now: RAM is full, or
- * the run's memory need exceeds free RAM while work is active (or while another
- * fit node is large enough to hold the requested estimate). An idle node that
- * is the only fit host for an oversized estimate is not marked short, so it can
- * still admit the run solo rather than waiting forever.
+ * adding the run's memory need would push projected utilization past
+ * FULL_RAM_FRAC while work is active (or while another fit node is large enough
+ * to hold the requested estimate under FULL_RAM_FRAC). An idle node that is the
+ * only fit host for an oversized estimate is not marked short, so it can still
+ * admit the run solo rather than waiting forever.
  */
 function candidateMemoryShort(c: Candidate, p: Placement | undefined, fit: Candidate[]): boolean {
 	if (c.ram > 0n) {
@@ -156,12 +170,19 @@ function candidateMemoryShort(c: Candidate, p: Placement | undefined, fit: Candi
 		if (Number(used) >= Number(c.ram) * FULL_RAM_FRAC) return true;
 	}
 	const need = candidateMemoryNeed(c, p);
-	if (need <= 0n || need <= c.free) return false;
+	const room = candidateMemoryRoom(c);
+	if (need <= 0n || need <= room) return false;
 	const hasActiveWork = (c.running ?? 0) > 0 || c.queued > 0 || c.parked > 0;
 	if (hasActiveWork) return true;
 	const memLow = p?.memoryLowBytes ?? 0n;
 	const rawNeed = memLow > 0n ? memLow : (p?.memoryEstimateBytes ?? 0n);
-	return rawNeed > 0n && fit.some((other) => other.ram === 0n || other.ram >= rawNeed);
+	return (
+		rawNeed > 0n &&
+		fit.some(
+			(other) =>
+				other !== c && (other.ram === 0n || Number(other.ram) * FULL_RAM_FRAC >= Number(rawNeed)),
+		)
+	);
 }
 
 /**
@@ -230,7 +251,7 @@ export function candidateHasCapacity(c: Candidate, p?: Placement): boolean {
 		if (Number(used) >= Number(c.ram) * FULL_RAM_FRAC) return false;
 	}
 	const need = candidateMemoryNeed(c, p);
-	if (need > 0n && need > c.free) return false;
+	if (need > 0n && need > candidateMemoryRoom(c)) return false;
 	if (candidateDiskShort(c, p)) return false;
 	return true;
 }
@@ -279,14 +300,15 @@ export function candidateParts(c: Candidate, p?: Placement, archPref?: ArchPrefe
 	}
 	const memLow = p?.memoryLowBytes ?? 0n;
 	const need = candidateMemoryNeed(c, p);
-	if (need > c.free || (c.ram > 0n && c.free <= 0n)) {
-		const avail = c.free > 0n ? c.free : 0n;
+	const room = candidateMemoryRoom(c);
+	if (need > room || (c.ram > 0n && room <= 0n)) {
+		const avail = room > 0n ? room : 0n;
 		const what =
 			memLow > 0n
-				? `the ${memLow} bytes guaranteed do not fit in the ${avail} free now`
+				? `the ${memLow} bytes guaranteed do not fit in the ${avail} usable free now`
 				: need > 0n
-					? `the ${need} bytes estimated do not fit in the ${avail} free now`
-					: `no memory headroom free now (${avail} of ${c.ram} bytes)`;
+					? `the ${need} bytes estimated do not fit in the ${avail} usable free now`
+					: `no memory headroom free now (${c.free > 0n ? c.free : 0n} of ${c.ram} bytes)`;
 		add("memory", FULL_COST, what);
 	} else if (need > 0n && c.free > 0n && need * 2n > c.free) {
 		const share = Number(need) / Number(c.free);

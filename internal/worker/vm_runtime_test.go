@@ -1463,3 +1463,80 @@ func TestVMCommandGuestOOMAndPeakMemoryTelemetry(t *testing.T) {
 		})
 	}
 }
+
+func TestObserveMachinedSigkillReportsHostOOM(t *testing.T) {
+	ctx := t.Context()
+	sigkillDetail := "machine ended: failed: firecracker exited with signal: 9 (SIGKILL)"
+
+	t.Run("kernel oom_kill counter increment", func(t *testing.T) {
+		e, _, _, now := parkEngine(t)
+		e.mu.Lock()
+		c := e.newCommand(&pb.CommandRecord{
+			Command: &pb.Command{Id: "vm-kernel-oom", WorkspaceId: "a", State: running, Kind: "run"},
+		})
+		c.startOOMKills = 2
+		c.hasStartOOMKills = true
+		c.rec.PeakMemoryBytes = 4 << 30
+		e.oomKills = 3
+		e.commands[c.cmd().Id] = c
+		e.mu.Unlock()
+
+		st := guestState(runtime.CommandStatus{
+			ID:     c.cmd().Id,
+			Exited: true,
+			VMExit: &unit.VMExit{ExitCode: 1, Result: "failed", Detail: sigkillDetail},
+		}, unit.MemoryUse{})
+		e.observe(ctx, c, st, *now)
+
+		if got, want := c.cmd().Reason, "its VM was killed by the host's OOM killer (peak 4.0 GiB)"; got != want {
+			t.Fatalf("reason = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("host memory pressure / systemd-oomd", func(t *testing.T) {
+		e, _, _, now := parkEngine(t)
+		e.mu.Lock()
+		c := e.newCommand(&pb.CommandRecord{
+			Command: &pb.Command{Id: "vm-oomd", WorkspaceId: "a", State: running, Kind: "run"},
+		})
+		c.rec.PeakMemoryBytes = 4 << 30
+		e.memPressureHolding = true
+		e.commands[c.cmd().Id] = c
+		e.mu.Unlock()
+
+		st := guestState(runtime.CommandStatus{
+			ID:     c.cmd().Id,
+			Exited: true,
+			VMExit: &unit.VMExit{ExitCode: 1, Result: "failed", Detail: sigkillDetail},
+		}, unit.MemoryUse{})
+		e.observe(ctx, c, st, *now)
+
+		if got, want := c.cmd().Reason, "its VM was killed by the host's OOM killer (peak 4.0 GiB)"; got != want {
+			t.Fatalf("reason = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("healthy host sigkill stays non-OOM", func(t *testing.T) {
+		e, _, _, now := parkEngine(t)
+		e.mu.Lock()
+		c := e.newCommand(&pb.CommandRecord{
+			Command: &pb.Command{Id: "vm-plain-kill", WorkspaceId: "a", State: running, Kind: "run"},
+		})
+		c.startOOMKills = 2
+		c.hasStartOOMKills = true
+		e.oomKills = 2
+		e.commands[c.cmd().Id] = c
+		e.mu.Unlock()
+
+		st := guestState(runtime.CommandStatus{
+			ID:     c.cmd().Id,
+			Exited: true,
+			VMExit: &unit.VMExit{ExitCode: 1, Result: "failed", Detail: sigkillDetail},
+		}, unit.MemoryUse{})
+		e.observe(ctx, c, st, *now)
+
+		if strings.Contains(c.cmd().Reason, "OOM") {
+			t.Fatalf("unexpected OOM reason on healthy host: %q", c.cmd().Reason)
+		}
+	})
+}

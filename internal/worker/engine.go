@@ -603,6 +603,11 @@ type command struct {
 	// during the stop-vs-admit race so the waiting Stop returns it.
 	admitting    bool
 	admitDone    chan struct{}
+	// startOOMKills snapshots the host /proc/vmstat oom_kill counter when the
+	// command starts so a machined Firecracker SIGKILL after a host OOM kill is
+	// reported as a host OOM kill instead of a bare signal 9.
+	startOOMKills    int64
+	hasStartOOMKills bool
 	admitStopErr error
 	// deactivating is set when systemd reports the unit loaded and not yet
 	// exited, but no longer active (ActiveState=deactivating, e.g. OOMPolicy=stop):

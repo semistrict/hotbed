@@ -979,10 +979,52 @@ describe("memory-full placement and headroom", () => {
 			free: 180n * GiB,
 		});
 
-		expect(candidateParts(ubu2Busy, p).some((pt) => pt.name === "memory-headroom")).toBe(true);
+		// 4 GiB into 4.07 GiB free on an 8.07 GiB host projects 99.1% RAM usage
+		// (> FULL_RAM_FRAC 95%), so busy ubu2 is marked out of memory capacity
+		// rather than slipping through with a 0.49 memory-headroom penalty.
+		expect(candidateHasCapacity(ubu2Busy, p)).toBe(false);
+		expect(candidateParts(ubu2Busy, p).some((pt) => pt.name === "memory")).toBe(true);
 		const chosen = chooseCandidate([ubu2Busy, ubu1, vultr], p, [], true, {
 			waitForCapacity: true,
 		});
 		expect(chosen.chosen?.host).not.toBe("ubu2");
+
+		// Even when ubu1 is memory-full and vultr is CPU-busy (84%+), a second
+		// 4 GiB VM still routes to spacious vultr (both attached and --fork)
+		// instead of co-locating at 99% projected RAM on ubu2.
+		const ubu1Full = vmNode({
+			host: "ubu1",
+			cpus: 16,
+			cpuBusy: 0.75,
+			pressure: 16,
+			running: 3,
+			ram: 18n * GiB,
+			free: 2n * GiB,
+		});
+		const vultrBusyCpu = vmNode({
+			host: "vultr-cdg-e019",
+			cpus: 48,
+			cpuBusy: 0.84,
+			pressure: 11,
+			running: 9,
+			ram: 251n * GiB,
+			free: 180n * GiB,
+		});
+		const attached = chooseCandidate([ubu2Busy, ubu1Full, vultrBusyCpu], p, [], true, {
+			waitForCapacity: true,
+		});
+		expect(attached.chosen?.host).toBe("vultr-cdg-e019");
+		expect(attached.runnerUp).toBeUndefined();
+
+		const forked = chooseCandidate([ubu2Busy, ubu1Full, vultrBusyCpu], p, [], true, {
+			waitForCapacity: false,
+		});
+		expect(forked.chosen?.host).toBe("vultr-cdg-e019");
+
+		// If busy ubu2 is the ONLY fit node, a detached fork waits at the
+		// controller instead of packing a second VM past 95% RAM.
+		const busyAlone = chooseCandidate([ubu2Busy], p, [], true, { waitForCapacity: false });
+		expect(busyAlone.allBusy).toBe(true);
+		expect(busyAlone.chosen).toBeUndefined();
 	});
 });
