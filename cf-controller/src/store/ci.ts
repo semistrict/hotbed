@@ -200,6 +200,35 @@ export class CIStore {
 			.all();
 	}
 
+	recentCompletedJobCommandIds(
+		project: string,
+		workflowName: string,
+		jobKey: string,
+		runLimit = 10,
+	): Array<{ name: string; commandId: string }> {
+		const recentRuns = this.sql.db
+			.select({ id: ciRuns.id })
+			.from(ciRuns)
+			.where(and(eq(ciRuns.project, project), eq(ciRuns.workflowName, workflowName)))
+			.orderBy(desc(ciRuns.createdAt))
+			.limit(runLimit)
+			.all();
+		if (recentRuns.length === 0) return [];
+		const ids = recentRuns.map((r) => r.id);
+		return this.sql.db
+			.select({ name: ciJobs.name, commandId: ciJobs.commandId })
+			.from(ciJobs)
+			.where(
+				and(
+					inArray(ciJobs.runId, ids),
+					eq(ciJobs.jobKey, jobKey),
+					eq(ciJobs.status, "completed"),
+					ne(ciJobs.commandId, ""),
+				),
+			)
+			.all();
+	}
+
 	upsertBlob(row: typeof ciBlobs.$inferInsert): void {
 		this.sql.db
 			.insert(ciBlobs)

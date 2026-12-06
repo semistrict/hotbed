@@ -37,6 +37,7 @@ import {
 	CIService,
 	CIStepSchema,
 	CIWorkflowSchema,
+	CommandEstimateSchema,
 	CommandState,
 	CreateWorkspaceRequestSchema,
 	DaemonLogLevel,
@@ -76,6 +77,11 @@ const MAX_LAUNCHES_PER_TICK = 1;
 const LAUNCH_TIMEOUT_MS = 120_000;
 const RETRY_BACKOFF_MS = 15_000;
 const OUTPUT_EOF_GRACE_MS = 30_000;
+// Baseline memory estimate for a fresh VM CI job with no prior finished command
+// history: small enough to fit solo on an 8 GiB node, large enough that
+// placement and worker memory-reserved admission avoid packing 3+ unknown CI
+// VMs simultaneously onto a small node when larger nodes are free.
+const DEFAULT_CI_VM_MEMORY_ESTIMATE_BYTES = 4n * 1024n * 1024n * 1024n;
 
 export interface CIRunner {
 	tickCI(): Promise<void>;
@@ -484,6 +490,42 @@ export function createCIService(
 		return new TextDecoder().decode(bytes);
 	}
 
+	function estimateJobMemoryBytes(
+		run: CIRunRow,
+		job: CIJobRow,
+		overrides: CIJobOverrides,
+		runtime: string,
+	): { memoryBytes: bigint; source: string } {
+		if (overrides.vmMemoryBytes && overrides.vmMemoryBytes > 0) {
+			return { memoryBytes: BigInt(overrides.vmMemoryBytes), source: "given" };
+		}
+		const recent = ctrl.store.ci.recentCompletedJobCommandIds?.(
+			run.project,
+			run.workflowName,
+			job.jobKey,
+		);
+		if (recent && recent.length > 0) {
+			const exact: bigint[] = [];
+			const fallback: bigint[] = [];
+			for (const r of recent) {
+				const fin = ctrl.store.commands.finished(r.commandId);
+				const peak = fin?.peakMemoryBytes ?? 0n;
+				if (peak <= 0n) continue;
+				if (r.name === job.name) exact.push(peak);
+				else fallback.push(peak);
+			}
+			const pool = exact.length > 0 ? exact : fallback;
+			if (pool.length > 0) {
+				pool.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+				return { memoryBytes: pool[Math.floor(pool.length / 2)]!, source: "history" };
+			}
+		}
+		if (runtime !== "host") {
+			return { memoryBytes: DEFAULT_CI_VM_MEMORY_ESTIMATE_BYTES, source: "default" };
+		}
+		return { memoryBytes: 0n, source: "" };
+	}
+
 	async function launchJob(run: CIRunRow, job: CIJobRow): Promise<void> {
 		if (launching.has(job.id)) return;
 		launching.add(job.id);
@@ -502,6 +544,7 @@ export function createCIService(
 			const baseImage = runtime === "host" ? "" : inferred.baseImage;
 			const repoUrl = resolveRepoUrl(run.project, run.repo);
 
+			const memEst = estimateJobMemoryBytes(run, job, overrides, runtime);
 			jobSessionId = createJobSession(run, job);
 			const w = await ws.createWhenFree(
 				create(CreateWorkspaceRequestSchema, {
@@ -517,6 +560,7 @@ export function createCIService(
 						runtime,
 						vmCpus: overrides.vmCpus ?? 0,
 						vmMemoryBytes: BigInt(overrides.vmMemoryBytes ?? 0),
+						memoryEstimateBytes: memEst.memoryBytes,
 					}),
 				}),
 				AbortSignal.timeout(LAUNCH_TIMEOUT_MS),
@@ -581,6 +625,14 @@ export function createCIService(
 				attached: false,
 				tty: TtyMode.OFF,
 				placement: w.placement,
+				...(memEst.memoryBytes > 0n
+					? {
+							estimate: create(CommandEstimateSchema, {
+								memoryBytes: memEst.memoryBytes,
+								source: memEst.source,
+							}),
+						}
+					: {}),
 			});
 			const cmd = await ws.runCommandInternal(cmdReq);
 			ctrl.store.ci.updateJob(job.id, {

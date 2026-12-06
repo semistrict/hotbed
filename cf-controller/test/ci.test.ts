@@ -946,4 +946,86 @@ describe("CI multi-run fairness & global concurrency", () => {
 		await h.flush();
 		expect(h.jobMap.get("ci-old-1/a4")?.status).toBe("running");
 	});
+
+	it("passes learned peak memory (or 4 GiB VM default) to both workspace placement and command admission", async () => {
+		const runs = [mkRun("ci-mem", 1000)];
+		const jobs: CIJobRow[] = [
+			mkJob("ci-mem", "soak", "queued", 1),
+			mkJob("ci-mem", "fresh", "queued", 2),
+		];
+		const createdPlacements: Array<{ memoryEstimateBytes?: bigint }> = [];
+		const cmdEstimates: Array<{ memoryBytes?: bigint; source?: string } | undefined> = [];
+		const pending: Array<Promise<unknown>> = [];
+		const jobMap = new Map(jobs.map((j) => [j.id, { ...j }]));
+
+		const ctrl = {
+			now: () => 10_000,
+			waitUntil: (p: Promise<unknown>) => {
+				pending.push(p);
+			},
+			releaseWorkspace: async () => {},
+			endSession: async () => {},
+			commands: {
+				readOutputChunks: async () => ({ chunks: [], eof: true, hasOutput: false }),
+			},
+			store: {
+				ci: {
+					dueWorkflows: () => [],
+					activeRuns: () => runs,
+					getRun: () => runs[0]!,
+					updateRun: () => {},
+					listJobs: () => [...jobMap.values()],
+					updateJob: (id: string, patch: Partial<CIJobRow>) => {
+						Object.assign(jobMap.get(id)!, patch);
+					},
+					runningJobs: () => [...jobMap.values()].filter((j) => j.status === "running"),
+					recentCompletedJobCommandIds: (_p: string, _w: string, jobKey: string) =>
+						jobKey === "soak"
+							? [
+									{ name: "soak", commandId: "cmd-prev-1" },
+									{ name: "soak", commandId: "cmd-prev-2" },
+								]
+							: [],
+					listRunBlobs: () => [],
+					listRunJobCounts: () => new Map(),
+					recentCompletedRunDurations: () => [],
+					recentCompletedJobDurations: () => [],
+				},
+				commands: {
+					finished: (id: string) =>
+						id === "cmd-prev-1"
+							? { peakMemoryBytes: 10n << 30n }
+							: id === "cmd-prev-2"
+								? { peakMemoryBytes: 12n << 30n }
+								: undefined,
+				},
+				sessions: { touch: () => {}, create: () => {} },
+				workspaces: { get: (wsId: string) => ({ id: wsId, session: `sess-${wsId}` }) },
+				secrets: { valuesForProject: () => ({}) },
+				daemonLogs: { log: () => {} },
+			},
+		} as unknown as ControllerContext;
+
+		const ws = {
+			createWhenFree: async (req: { placement?: { memoryEstimateBytes?: bigint } }) => {
+				createdPlacements.push({ memoryEstimateBytes: req.placement?.memoryEstimateBytes });
+				return { id: `ws-${createdPlacements.length}`, nodeId: "node-1" };
+			},
+			runCommandInternal: async (req: { estimate?: { memoryBytes?: bigint; source?: string } }) => {
+				cmdEstimates.push(req.estimate);
+				return { id: `cmd-${cmdEstimates.length}` };
+			},
+		} as unknown as WorkspaceHelpers;
+
+		const { runner } = createCIService(ctrl, ws, undefined);
+		await runner.tickCI();
+		await Promise.all(pending.splice(0));
+		await runner.tickCI();
+		await Promise.all(pending.splice(0));
+
+		expect(createdPlacements[0]?.memoryEstimateBytes).toBe(12n << 30n);
+		expect(cmdEstimates[0]).toMatchObject({ memoryBytes: 12n << 30n, source: "history" });
+		expect(createdPlacements[1]?.memoryEstimateBytes).toBe(4n << 30n);
+		expect(cmdEstimates[1]).toMatchObject({ memoryBytes: 4n << 30n, source: "default" });
+	});
 });
