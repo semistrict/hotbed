@@ -257,8 +257,13 @@ export function createBoardService(
 		return { projectName: name, projectId: ctrl.store.projects.idByName(name) };
 	}
 
+	const renewActiveSessionLeases = (nowMs: number) => {
+		store.renewSessionLeases(ctrl.activeWorkSessionIds(), nowMs, { includeDue: true });
+	};
+
 	const tickBoard = () => {
 		const nowMs = ctrl.now();
+		renewActiveSessionLeases(nowMs);
 		const woken = [...store.expireDueLeases(nowMs), ...store.tickDueSchedules(nowMs)];
 		if (woken.length > 0) wakeProjects(woken);
 	};
@@ -647,6 +652,8 @@ export function createBoardService(
 		},
 
 		listBoardTasks(req) {
+			const nowMs = ctrl.now();
+			renewActiveSessionLeases(nowMs);
 			const { projectId } = resolveScopeProjectId(req);
 			const res = store.listTasks(
 				{
@@ -662,7 +669,7 @@ export function createBoardService(
 					limit: req.limit,
 					latest: req.latest,
 				},
-				ctrl.now(),
+				nowMs,
 			);
 			return create(ListBoardTasksResponseSchema, {
 				tasks: res.tasks,
@@ -683,11 +690,13 @@ export function createBoardService(
 						"give a task ID to claim, or pass --ready to claim the next ready task",
 					);
 				}
+				const nowMs = ctrl.now();
+				renewActiveSessionLeases(nowMs);
 				const res = store.claimTaskById({
 					id: Number(req.id),
 					leaseSeconds: req.leaseSeconds,
 					identity,
-					nowMs: ctrl.now(),
+					nowMs,
 				});
 				wakeProjects([res.project]);
 				return create(BoardTaskResultSchema, {
@@ -705,13 +714,15 @@ export function createBoardService(
 			while (true) {
 				const waiter = waitMs > 0 ? ctrl.boardWakes.wait(wakeKey) : null;
 				try {
+					const nowMs = ctrl.now();
+					renewActiveSessionLeases(nowMs);
 					const found = store.claimNextReadyTask({
 						projectId,
 						labels: req.labels,
 						fromOwners: req.fromOwners,
 						leaseSeconds: req.leaseSeconds,
 						identity,
-						nowMs: ctrl.now(),
+						nowMs,
 					});
 					if (found) {
 						wakeProjects([found.project]);
@@ -741,12 +752,14 @@ export function createBoardService(
 				sessionId: req.sessionId,
 				asProfile: req.asProfile,
 			});
+			const nowMs = ctrl.now();
+			renewActiveSessionLeases(nowMs);
 			const res = store.renewTask({
 				id: Number(req.id),
 				epoch: req.epoch,
 				leaseSeconds: req.leaseSeconds,
 				identity,
-				nowMs: ctrl.now(),
+				nowMs,
 			});
 			return create(BoardTaskResultSchema, {
 				task: res.task,
@@ -761,11 +774,13 @@ export function createBoardService(
 				sessionId: req.sessionId,
 				asProfile: req.asProfile,
 			});
+			const nowMs = ctrl.now();
+			renewActiveSessionLeases(nowMs);
 			const res = store.releaseTask({
 				id: Number(req.id),
 				epoch: req.epoch,
 				identity,
-				nowMs: ctrl.now(),
+				nowMs,
 			});
 			wakeProjects([res.project]);
 			return res.task;
@@ -777,12 +792,14 @@ export function createBoardService(
 				sessionId: req.sessionId,
 				asProfile: req.asProfile,
 			});
+			const nowMs = ctrl.now();
+			renewActiveSessionLeases(nowMs);
 			const res = store.completeTask({
 				id: Number(req.id),
 				epoch: req.epoch,
 				result: req.result,
 				identity,
-				nowMs: ctrl.now(),
+				nowMs,
 			});
 			wakeProjects(res.projects);
 			return res.task;
@@ -794,12 +811,14 @@ export function createBoardService(
 				sessionId: req.sessionId,
 				asProfile: req.asProfile,
 			});
+			const nowMs = ctrl.now();
+			renewActiveSessionLeases(nowMs);
 			const res = store.failTask({
 				id: Number(req.id),
 				epoch: req.epoch,
 				reason: req.reason,
 				identity,
-				nowMs: ctrl.now(),
+				nowMs,
 			});
 			wakeProjects([res.project]);
 			return res.task;
@@ -811,13 +830,15 @@ export function createBoardService(
 				sessionId: req.sessionId,
 				asProfile: req.asProfile,
 			});
+			const nowMs = ctrl.now();
+			renewActiveSessionLeases(nowMs);
 			const res = store.blockTask({
 				id: Number(req.id),
 				epoch: req.epoch,
 				reason: req.reason,
 				kind: req.kind,
 				identity,
-				nowMs: ctrl.now(),
+				nowMs,
 			});
 			wakeProjects([res.project]);
 			return res.task;
@@ -859,12 +880,14 @@ export function createBoardService(
 				sessionId: req.sessionId,
 				asProfile: req.asProfile,
 			});
+			const nowMs = ctrl.now();
+			renewActiveSessionLeases(nowMs);
 			const res = store.assignTask({
 				id: Number(req.id),
 				forActor: req.forActor,
 				unassign: req.unassign,
 				identity,
-				nowMs: ctrl.now(),
+				nowMs,
 			});
 			wakeProjects([res.project]);
 			return res.task;

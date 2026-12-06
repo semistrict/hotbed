@@ -1,7 +1,15 @@
 import { env, runInDurableObject } from "cloudflare:test";
+import { create } from "@bufbuild/protobuf";
 import { describe, expect, it } from "vitest";
 import { INTERNAL_AUTH_HEADER, INTERNAL_ORG_HEADER, type CallerIdentity } from "../src/auth.ts";
 import type { ControllerDO, ControllerEnv } from "../src/controller-do.ts";
+import {
+	CheckpointSchema,
+	CommandSchema,
+	CommandState,
+	PushEventsRequestSchema,
+} from "../src/gen/hotbed/v1/hotbed_pb.ts";
+import type { ControllerContext } from "../src/context.ts";
 import type { TestOverrides } from "../src/test-harness.ts";
 
 function ownerCaller(login = "ramon@echophase.com", orgId = "org_board_test"): CallerIdentity {
@@ -774,5 +782,176 @@ describe("BoardService", () => {
 		);
 		expect(renewedBare.status).toBe(200);
 		expect(await readClaim(id)).toMatchObject({ sessionId: second });
+	});
+
+	it("auto-renews board task claim leases while the claiming session has live hotbed runs", async () => {
+		const doName = "board-auto-renew-session-leases";
+		await seedProject(doName, "cladefs");
+		const ramon = ownerCaller("ramon@echophase.com");
+		const alice = memberCaller("alice@echophase.com");
+
+		const sActive = (
+			await rpc<{ id: string }>(
+				doName,
+				"/hotbed.v1.SessionService/StartSession",
+				{ project: "cladefs" },
+				ramon,
+			)
+		).data.id;
+		const sIdle = (
+			await rpc<{ id: string }>(
+				doName,
+				"/hotbed.v1.SessionService/StartSession",
+				{ project: "cladefs" },
+				ramon,
+			)
+		).data.id;
+
+		// Claim two tasks with a 60s lease: one under sActive, one under sIdle.
+		const activeTask = await rpc<{
+			task: { id: string; task: { epoch: number; claim: { until: string } } };
+		}>(
+			doName,
+			"/hotbed.v1.BoardService/CreateBoardTask",
+			{
+				project: "cladefs",
+				text: "Long madsim fix",
+				claim: true,
+				leaseSeconds: 60,
+				sessionId: sActive,
+			},
+			ramon,
+		);
+		expect(activeTask.status).toBe(200);
+		const activeId = activeTask.data.task.id;
+		const initialUntil = Number(activeTask.data.task.task.claim.until);
+
+		const idleTask = await rpc<{ task: { id: string } }>(
+			doName,
+			"/hotbed.v1.BoardService/CreateBoardTask",
+			{
+				project: "cladefs",
+				text: "Idle session task",
+				claim: true,
+				leaseSeconds: 60,
+				sessionId: sIdle,
+			},
+			ramon,
+		);
+		expect(idleTask.status).toBe(200);
+		const idleId = idleTask.data.task.id;
+
+		const testEnv = env as unknown as ControllerEnv;
+		const stub = testEnv.CONTROLLER.getByName(doName);
+
+		await runInDurableObject(stub, (instance: ControllerDO) => {
+			const ctrl = (instance as unknown as { ctrl: ControllerContext }).ctrl;
+			ctrl.store.fleet.join("n-worker-1", "ubu1", "ramon@echophase.com", ctrl.now());
+		});
+
+		let seq = 0n;
+		const pushCmdState = async (state: CommandState) => {
+			seq += 1n;
+			await runInDurableObject(stub, (instance: ControllerDO) => {
+				const ctrl = (instance as unknown as { ctrl: ControllerContext }).ctrl;
+				const now = ctrl.now();
+				const res = ctrl.store.nodeState.push(
+					"n-worker-1",
+					create(PushEventsRequestSchema, {
+						epoch: "e-board-test",
+						checkpoint: create(CheckpointSchema, {
+							seq,
+							commands: [
+								create(CommandSchema, {
+									id: "cmd-long-run",
+									workspaceId: "ws-1",
+									sessionId: sActive,
+									project: "cladefs",
+									kind: "shell",
+									state,
+									queuedAt: BigInt(now),
+									startedAt: BigInt(now),
+									endedAt: state === CommandState.SUCCEEDED ? BigInt(now) : undefined,
+								}),
+							],
+						}),
+					}),
+					now,
+					new Set(),
+				);
+				expect(res.checkpointNeeded).toBe(false);
+			});
+		};
+
+		// Mark a live command running in sActive.
+		await pushCmdState(CommandState.RUNNING);
+
+		// Advance 45s (> half of 60s lease) and tick board: sActive's lease renews, sIdle's does not.
+		await advanceClock(doName, 45_000);
+		await tickBoard(doName);
+
+		const afterTick = await rpc<{
+			message: { task: { state: string; epoch: number; claim?: { until: string } } };
+		}>(doName, "/hotbed.v1.BoardService/GetBoardThread", { id: activeId }, ramon);
+		expect(afterTick.data.message.task.state).toBe("BOARD_TASK_STATE_CLAIMED");
+		expect(afterTick.data.message.task.epoch).toBe(1);
+		expect(Number(afterTick.data.message.task.claim?.until)).toBeGreaterThan(initialUntil);
+
+		// Jump another 90s (past BOTH leases even without tickBoard):
+		// Another actor calling claim --ready steals sIdle's expired task, NOT sActive's!
+		await advanceClock(doName, 90_000);
+		const stolen = await rpc<{ outcome: string; task?: { id: string } }>(
+			doName,
+			"/hotbed.v1.BoardService/ClaimBoardTask",
+			{ project: "cladefs", ready: true, asProfile: "other-agent" },
+			alice,
+		);
+		expect(stolen.status).toBe(200);
+		expect(stolen.data.outcome).toBe("claimed");
+		expect(stolen.data.task?.id).toBe(idleId);
+
+		// A second claim --ready finds nothing_ready because sActive's task is still held.
+		const noneLeft = await rpc<{ outcome: string }>(
+			doName,
+			"/hotbed.v1.BoardService/ClaimBoardTask",
+			{ project: "cladefs", ready: true, asProfile: "other-agent" },
+			alice,
+		);
+		expect(noneLeft.data.outcome).toBe("nothing_ready");
+
+		// Finish the long command and let sActive complete the task with its original epoch=1.
+		await pushCmdState(CommandState.SUCCEEDED);
+		const completed = await rpc<{ task: { state: string; epoch: number } }>(
+			doName,
+			"/hotbed.v1.BoardService/CompleteBoardTask",
+			{ id: activeId, epoch: 1, result: "done after long run", sessionId: sActive },
+			ramon,
+		);
+		expect(completed.status).toBe(200);
+		expect(completed.data.task.state).toBe("BOARD_TASK_STATE_COMPLETED");
+
+		// Once sActive has NO live commands, a newly claimed task DOES expire after its lease.
+		const idleAgain = await rpc<{ task: { id: string } }>(
+			doName,
+			"/hotbed.v1.BoardService/CreateBoardTask",
+			{
+				project: "cladefs",
+				text: "Expires once idle",
+				claim: true,
+				leaseSeconds: 60,
+				sessionId: sActive,
+			},
+			ramon,
+		);
+		expect(idleAgain.status).toBe(200);
+		await advanceClock(doName, 61_000);
+		await tickBoard(doName);
+		const expiredView = await rpc<{ message: { task: { state: string } } }>(
+			doName,
+			"/hotbed.v1.BoardService/GetBoardThread",
+			{ id: idleAgain.data.task.id },
+			ramon,
+		);
+		expect(expiredView.data.message.task.state).toBe("BOARD_TASK_STATE_READY");
 	});
 });

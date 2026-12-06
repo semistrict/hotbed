@@ -25,6 +25,7 @@ const MOVE_COST = 0.3;
 const COLD_COST = 0.5;
 const DUPLICATE_COLD_BUILD_COST = 2.5;
 const FULL_COST = 1;
+const MEMORY_HEADROOM_COST = 0.5;
 const BROKEN_COST = 10;
 const PRESSURE_COST = 1;
 const HOLDING_COST = 1;
@@ -138,22 +139,53 @@ function candidateDiskShort(c: Candidate, p?: Placement): boolean {
 }
 
 /**
+ * Whether the node lacks memory for a new workspace right now: RAM is full, or
+ * the run's memory need exceeds free RAM while work is active (or while another
+ * fit node is large enough to hold the requested estimate). An idle node that
+ * is the only fit host for an oversized estimate is not marked short, so it can
+ * still admit the run solo rather than waiting forever.
+ */
+function candidateMemoryShort(c: Candidate, p: Placement | undefined, fit: Candidate[]): boolean {
+	if (c.ram > 0n) {
+		if (c.free <= 0n) return true;
+		const used = c.view.hb?.usage?.memoryUsedBytes ?? 0n;
+		if (Number(used) >= Number(c.ram) * FULL_RAM_FRAC) return true;
+	}
+	const need = candidateMemoryNeed(c, p);
+	if (need <= 0n || need <= c.free) return false;
+	const hasActiveWork = (c.running ?? 0) > 0 || c.queued > 0 || c.parked > 0;
+	if (hasActiveWork) return true;
+	const memLow = p?.memoryLowBytes ?? 0n;
+	const rawNeed = memLow > 0n ? memLow : (p?.memoryEstimateBytes ?? 0n);
+	return rawNeed > 0n && fit.some((other) => other.ram === 0n || other.ram >= rawNeed);
+}
+
+/**
  * Whether the node lacks, for long, what a new workspace needs: its cladefs
- * daemon refuses new cells while host memory is full, cannot reach its
- * bucket or does not answer (cladefsd, issue 55), or it is short of disk.
- * None passes in the minutes the run would wait there: other workspaces must
- * end first, or someone must restart cladefsd. Such a node is never given a run to wait on;
+ * daemon refuses new cells while host memory is full, it is holding on memory
+ * (full swap, memory reservation exhaustion, or memory PSI) or short of the
+ * run's memory, its cladefsd cannot reach its bucket or does not answer
+ * (cladefsd, issue 55), or it is short of disk. None passes in the minutes the
+ * run would wait there: other workspaces or commands must end first, or someone
+ * must restart cladefsd. Such a node is never given a new workspace to wait on;
  * the run waits at the controller instead, where any node that frees up can
  * take it.
  */
-function candidateLacksRoomToFork(c: Candidate, p?: Placement): boolean {
+function candidateLacksRoomToFork(
+	c: Candidate,
+	p: Placement | undefined,
+	fit: Candidate[],
+): boolean {
 	if (c.mine) return false;
 	return (
 		candidateHoldsOn(c, "cladefs-memory") ||
+		candidateHoldsOn(c, "memory-reserved") ||
+		candidateHoldsOn(c, "memory-pressure") ||
 		candidateHoldsOn(c, "cladefsd") ||
 		candidateHoldsOn(c, "disk-free") ||
 		candidateHoldsOn(c, "cladefs-disk") ||
-		candidateDiskShort(c, p)
+		candidateDiskShort(c, p) ||
+		candidateMemoryShort(c, p, fit)
 	);
 }
 
@@ -252,6 +284,13 @@ export function candidateParts(c: Candidate, p?: Placement, archPref?: ArchPrefe
 					? `the ${need} bytes estimated do not fit in the ${avail} free now`
 					: `no memory headroom free now (${avail} of ${c.ram} bytes)`;
 		add("memory", FULL_COST, what);
+	} else if (need > 0n && c.free > 0n && need * 2n > c.free) {
+		const share = Number(need) / Number(c.free);
+		add(
+			"memory-headroom",
+			share * MEMORY_HEADROOM_COST,
+			`the ${need} bytes expected take ${Math.round(share * 100)}% of the ${c.free} free now`,
+		);
 	}
 	if (candidateDiskShort(c, p)) {
 		add(
@@ -651,11 +690,12 @@ function pickFromFit(
 		};
 	}
 	// Even on a single fit node (pinned) or a detached run (!waitForCapacity),
-	// a run whose new workspace a node lacks room for for long (its disk, or
-	// its cladefs daemon's host memory, bucket or answers) does not go there to wait out the
-	// queue limit: it goes to one that only lacks room for now, or, if every
-	// fit node lacks it, waits at the controller until any frees up.
-	const forkable = ranked.filter((c) => !candidateLacksRoomToFork(c, p));
+	// a run whose new workspace a node lacks room for for long (its disk, its
+	// memory/swap, or its cladefs daemon's host memory, bucket or answers) does
+	// not go there to wait out the queue limit: it goes to one that only lacks
+	// room for now (e.g. CPU pressure), or, if every fit node lacks it, waits at
+	// the controller until any frees up.
+	const forkable = ranked.filter((c) => !candidateLacksRoomToFork(c, p, fit));
 	if (forkable.length === 0) {
 		return {
 			allBusy: true,

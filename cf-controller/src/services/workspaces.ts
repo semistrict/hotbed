@@ -711,7 +711,7 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 				);
 			}
 		}
-		ctrl.markCreatingWS(fwd.id, fwd.runtime);
+		ctrl.markCreatingWS(fwd.id, fwd.runtime, sess.id);
 		return fwd;
 	}
 
@@ -990,6 +990,23 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 			}
 		}
 		const sess = ctrl.store.sessions.live(reqIn.sessionId, ctrl.now());
+		ctrl.noteSessionWork(sess.id);
+		const endWork = ctrl.beginActiveSessionWork(sess.id);
+		try {
+			return await createWorkspaceForSession(sess, reqIn, syncHost, signal, queueDeadlineMs);
+		} finally {
+			endWork();
+		}
+	}
+
+	async function createWorkspaceForSession(
+		sess: Session,
+		reqIn: CreateWorkspaceRequest,
+		syncHost: string,
+		signal?: AbortSignal,
+		queueDeadlineMs?: number,
+	): Promise<Workspace> {
+		const requestedRt = reqIn.placement?.runtime || reqIn.runtime || "";
 		const req = withDiskEstimate(reqIn, ctrl.store.workspaces.diskEstimate(sess.project));
 		let reusableCaptureWsId = "";
 		if (req.resumeCapture) {
@@ -1559,6 +1576,7 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 		fwd.description = desc;
 		if (!fwd.id) fwd.id = newCommandId(desc);
 		ctrl.store.commands.add(fwd.id, row.session, row.node, row.id, ctrl.now());
+		ctrl.noteSessionWork(row.session);
 		try {
 			const cmd = await ctrl.tunnel.callUnary(
 				row.node,
@@ -1752,6 +1770,8 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 			const head = first.value;
 			const header = first.value.msg.value;
 			const { host, row } = workspaceOf(header.workspaceId);
+			ctrl.noteSessionWork(row.session);
+			const endWork = ctrl.beginActiveSessionWork(row.session);
 			async function* all() {
 				yield head;
 				for (let r = await it.next(); !r.done; r = await it.next()) yield r.value;
@@ -1776,6 +1796,8 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 				return res;
 			} catch (err) {
 				throw fromWorkerError(host, err);
+			} finally {
+				endWork();
 			}
 		},
 
@@ -2474,86 +2496,99 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 			let relayed = false;
 			let failed: unknown = null;
 			let host = "";
-			for (let hops = 0; hops < 4; hops++) {
-				let currentNodeId = "";
-				try {
-					const route = commandOf(req.id);
-					currentNodeId = route.nodeId;
-					host = route.host;
-					const fwdReq =
-						nextOffset === req.offset
-							? req
-							: create(FollowLogRequestSchema, { ...req, offset: nextOffset });
-					for await (const chunk of ctrl.tunnel.callServerStream(
-						route.nodeId,
-						route.host,
-						"/hotbed.v1.WorkspaceService/FollowLog",
-						FollowLogRequestSchema,
-						fwdReq,
-						LogChunkSchema,
-						ctx.signal,
-					)) {
-						relayed = true;
-						if (chunk.nextOffset > nextOffset) {
-							nextOffset = chunk.nextOffset;
-						}
-						yield chunk;
-					}
-					return;
-				} catch (err) {
-					failed = host ? fromWorkerError(host, err) : err;
-					const code = codeOf(failed);
-					// If the command live-migrated to another node, seamlessly follow
-					// its log stream on the new owner from the last yielded offset.
-					if (
-						(code === ErrorCode.WorkerUnreachable || code === ErrorCode.NotFound) &&
-						!ctx.signal.aborted
-					) {
-						try {
-							const wsId = ctrl.store.commands.view(req.id)?.cmd.workspaceId;
-							if (wsId) {
-								await ctrl.awaitMigrationCutover(wsId);
-							}
-							const latest = ctrl.store.commands.lookup(req.id);
-							if (latest.node !== currentNodeId) {
-								continue;
-							}
-						} catch {
-							// fall through
-						}
-					}
-					if (
-						relayed ||
-						req.follow ||
-						req.wait ||
-						(code !== ErrorCode.WorkerUnreachable && code !== ErrorCode.NotFound)
-					) {
-						throw failed;
-					}
-					break;
-				}
+			let followedSession = "";
+			try {
+				followedSession = ctrl.store.commands.lookup(req.id).session;
+			} catch {
+				// Command may only be in view or history; best-effort lookup.
 			}
-			const stored = await ctrl.commands.readOutputChunks(req.id, reqOffset);
-			// When the worker is merely unreachable (e.g. restarting mid-drain),
-			// only serve from CommandDO once outputPusher has written EOF; an
-			// incomplete prefix (hasOutput && !eof) would look like clean EOF to
-			// drainLog and silently drop the command's trailing output.
-			if (!stored.hasOutput || (codeOf(failed) === ErrorCode.WorkerUnreachable && !stored.eof)) {
-				throw failed;
-			}
-			for (const c of stored.chunks) {
-				let data = c.data;
-				// If caller requested a mid-chunk offset on normal (non-marker) data, slice to reqOffset.
-				if (reqOffset > c.offset && c.nextOffset === c.offset + c.data.byteLength) {
-					const skip = reqOffset - c.offset;
-					if (skip >= data.byteLength) continue;
-					data = data.subarray(skip);
+			if (followedSession) ctrl.noteSessionWork(followedSession);
+			const endWork = ctrl.beginActiveSessionWork(followedSession);
+			try {
+				for (let hops = 0; hops < 4; hops++) {
+					let currentNodeId = "";
+					try {
+						const route = commandOf(req.id);
+						currentNodeId = route.nodeId;
+						host = route.host;
+						const fwdReq =
+							nextOffset === req.offset
+								? req
+								: create(FollowLogRequestSchema, { ...req, offset: nextOffset });
+						for await (const chunk of ctrl.tunnel.callServerStream(
+							route.nodeId,
+							route.host,
+							"/hotbed.v1.WorkspaceService/FollowLog",
+							FollowLogRequestSchema,
+							fwdReq,
+							LogChunkSchema,
+							ctx.signal,
+						)) {
+							relayed = true;
+							if (chunk.nextOffset > nextOffset) {
+								nextOffset = chunk.nextOffset;
+							}
+							yield chunk;
+						}
+						return;
+					} catch (err) {
+						failed = host ? fromWorkerError(host, err) : err;
+						const code = codeOf(failed);
+						// If the command live-migrated to another node, seamlessly follow
+						// its log stream on the new owner from the last yielded offset.
+						if (
+							(code === ErrorCode.WorkerUnreachable || code === ErrorCode.NotFound) &&
+							!ctx.signal.aborted
+						) {
+							try {
+								const wsId = ctrl.store.commands.view(req.id)?.cmd.workspaceId;
+								if (wsId) {
+									await ctrl.awaitMigrationCutover(wsId);
+								}
+								const latest = ctrl.store.commands.lookup(req.id);
+								if (latest.node !== currentNodeId) {
+									continue;
+								}
+							} catch {
+								// fall through
+							}
+						}
+						if (
+							relayed ||
+							req.follow ||
+							req.wait ||
+							(code !== ErrorCode.WorkerUnreachable && code !== ErrorCode.NotFound)
+						) {
+							throw failed;
+						}
+						break;
+					}
 				}
-				yield create(LogChunkSchema, {
-					data,
-					nextOffset: BigInt(c.nextOffset),
-					receivedAt: req.timestamps ? BigInt(c.receivedAt) : 0n,
-				});
+				const stored = await ctrl.commands.readOutputChunks(req.id, reqOffset);
+				// When the worker is merely unreachable (e.g. restarting mid-drain),
+				// only serve from CommandDO once outputPusher has written EOF; an
+				// incomplete prefix (hasOutput && !eof) would look like clean EOF to
+				// drainLog and silently drop the command's trailing output.
+				if (!stored.hasOutput || (codeOf(failed) === ErrorCode.WorkerUnreachable && !stored.eof)) {
+					throw failed;
+				}
+				for (const c of stored.chunks) {
+					let data = c.data;
+					// If caller requested a mid-chunk offset on normal (non-marker) data, slice to reqOffset.
+					if (reqOffset > c.offset && c.nextOffset === c.offset + c.data.byteLength) {
+						const skip = reqOffset - c.offset;
+						if (skip >= data.byteLength) continue;
+						data = data.subarray(skip);
+					}
+					yield create(LogChunkSchema, {
+						data,
+						nextOffset: BigInt(c.nextOffset),
+						receivedAt: req.timestamps ? BigInt(c.receivedAt) : 0n,
+					});
+				}
+			} finally {
+				endWork();
+				if (followedSession) ctrl.noteSessionWork(followedSession);
 			}
 		},
 

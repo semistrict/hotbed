@@ -388,6 +388,9 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 		this.ctrl.onRunsSettledFn = () => this.ciRunner.settleCI();
 		this.boardSvc = createBoardService(this.ctrl, this.ctx.storage);
 		this.ctrl.boardCountsFn = () => this.boardSvc.store.projectBoardCounts(this.ctrl.now());
+		this.ctrl.onSessionsWorkFn = (sessionIds) => {
+			this.boardSvc.store.renewSessionLeases(sessionIds, this.ctrl.now(), { includeDue: false });
+		};
 		const relay = workerRelay(this.ctrl);
 		this.cloudSvc = createCloudService(this.ctrl, {
 			provider: (apiKey) =>

@@ -724,6 +724,9 @@ export function createClusterService(
 				await ctrl.workers.appendEvents(caller.nodeId, caller.hostname, res.feedEvents);
 			}
 			ctrl.sessionWakes.wakeAll(res.sessions);
+			if (res.sessions.size > 0) {
+				ctrl.noteSessionsWork(res.sessions);
+			}
 			if (res.lost.length > 0) ctrl.loseRuns(res.lost);
 			if (res.finished) await ctrl.settleRuns();
 			if (res.finished || res.lost.length > 0) {

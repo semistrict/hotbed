@@ -131,6 +131,8 @@ describe("createWhenFree max queue wait", () => {
 			creatingWS: new Map(),
 			cladefsTenantId: null,
 			follows: () => 0,
+			noteSessionWork: () => {},
+			beginActiveSessionWork: () => () => {},
 			views: () => [busyNode("n1", "ubu1"), busyNode("n2", "vm1")],
 			withPlacementLock: async <T>(fn: () => T) => fn(),
 			store: {
@@ -186,6 +188,8 @@ describe("sync setupCommand registration", () => {
 		const ctrl = {
 			now: () => 42_000,
 			withOnline: (n: typeof node) => n,
+			noteSessionWork: () => {},
+			beginActiveSessionWork: () => () => {},
 			tunnel: {
 				callClientStream: async (
 					_node: string,

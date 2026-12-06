@@ -3292,6 +3292,103 @@ export class BoardStore {
 		});
 	}
 
+	/**
+	 * Renews claimed task leases whose claiming session currently has active
+	 * hotbed work (a live command, workspace creation, sync, or follow stream)
+	 * once at least half of the claim's lease has elapsed. Prevents long
+	 * `hotbed run` jobs from letting an active agent's task claim lapse.
+	 *
+	 * With `includeDue: true` (used on periodic ticks and right before board
+	 * state checks while work is live), also renews a lease that just reached
+	 * its deadline since the last tick. With `includeDue: false` (used on
+	 * discrete work transitions), skips already-lapsed claims so starting new
+	 * work never resurrects an expired claim.
+	 */
+	renewSessionLeases(
+		activeSessionIds: ReadonlySet<string>,
+		nowMs: number,
+		opts?: { includeDue?: boolean },
+	): number {
+		if (activeSessionIds.size === 0) return 0;
+		const includeDue = Boolean(opts?.includeDue);
+		const horizonMs = nowMs + Math.floor((LEASE_CAP_S * 1000) / 2);
+		const candidates = this.sql
+			.exec(
+				"SELECT id, project_id, doc FROM board_messages WHERE task_state = 'claimed' AND task_lease_until IS NOT NULL AND task_lease_until <= ?",
+				horizonMs,
+			)
+			.toArray();
+		if (candidates.length === 0) return 0;
+
+		const dueIds: number[] = [];
+		for (const r of candidates) {
+			const msg = unmarshalMsg(str(r.doc));
+			const task = msg.task;
+			const claim = task?.claim;
+			if (!task || task.state !== BoardTaskState.CLAIMED || !claim || !claim.sessionId) continue;
+			if (!activeSessionIds.has(claim.sessionId)) continue;
+			const untilMs = Number(claim.until);
+			if (!includeDue && untilMs <= nowMs) continue;
+			const leaseS = normalizeLeaseSeconds(claim.leaseSeconds);
+			const renewLeadMs = Math.floor((leaseS * 1000) / 2);
+			if (untilMs - nowMs <= renewLeadMs) {
+				dueIds.push(num(r.id));
+			}
+		}
+		if (dueIds.length === 0) return 0;
+
+		let renewed = 0;
+		this.tx(() => {
+			for (const id of dueIds) {
+				const fresh = this.getMessageRow(id);
+				const msg = fresh.msg;
+				const task = msg.task;
+				const held = task?.claim;
+				if (!task || task.state !== BoardTaskState.CLAIMED || !held || !held.sessionId) continue;
+				if (!activeSessionIds.has(held.sessionId)) continue;
+				const oldUntilMs = Number(held.until);
+				if (!includeDue && oldUntilMs <= nowMs) continue;
+				const leaseS = normalizeLeaseSeconds(held.leaseSeconds);
+				const renewLeadMs = Math.floor((leaseS * 1000) / 2);
+				if (oldUntilMs - nowMs > renewLeadMs) continue;
+
+				const untilMs = nowMs + leaseS * 1000;
+				const before = clone(BoardMessageSchema, msg);
+				task.claim = create(BoardTaskClaimViewSchema, {
+					actor: held.actor,
+					until: BigInt(untilMs),
+					leaseSeconds: leaseS,
+					sessionId: held.sessionId,
+				});
+				const actorRow = held.actor
+					? this.sql.exec("SELECT doc FROM board_actors WHERE id = ?", held.actor).toArray()[0]
+					: undefined;
+				const actor = actorRow ? unmarshalActor(str(actorRow.doc)) : undefined;
+				const seq = this.appendEvent({
+					at: nowMs,
+					projectId: fresh.projectId,
+					projectName: msg.project,
+					type: "task.renewed",
+					messageId: id,
+					threadId: id,
+					actor,
+					beforeMsg: before,
+					afterMsg: msg,
+					payload: {
+						epoch: task.epoch,
+						until: untilMs,
+						automatic: true,
+						sessionId: held.sessionId,
+					},
+				});
+				msg.version = BigInt(seq);
+				this.persistMessage(msg);
+				renewed++;
+			}
+		});
+		return renewed;
+	}
+
 	expireDueLeases(nowMs: number): string[] {
 		const expiredRows = this.sql
 			.exec(

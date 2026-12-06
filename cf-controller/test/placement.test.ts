@@ -793,3 +793,146 @@ describe("disk", () => {
 		expect(mac.duplicateColdBuild).toBe(false);
 	});
 });
+
+describe("memory-full placement and headroom", () => {
+	// Board 16149 / placement 24000: a detached --fork run with vultr disk-short
+	// and ubu1 holding on memory-reserved (swap 99% full, 2.87 GiB free for 16 GiB)
+	// was sent onto ubu1 and cancelled after 15m in ubu1's local queue instead of
+	// waiting at the controller for any node to free up.
+	it("never forks a new workspace onto a memory-holding or memory-short node", () => {
+		const p = create(PlacementSchema, {
+			memoryEstimateBytes: 16n * GiB,
+			diskEstimateBytes: 80n * GiB,
+		});
+		const vultrDiskShort = vmNode({
+			host: "vultr-cdg-e019",
+			cpus: 48,
+			cpuBusy: 0.22,
+			running: 6,
+			ram: 251n * GiB,
+			free: 200n * GiB,
+			diskRoom: 12n * GiB,
+		});
+		const ubu1SwapFull = vmNode({
+			host: "ubu1",
+			cpus: 16,
+			cpuBusy: 0.99,
+			running: 4,
+			ram: 19n * GiB,
+			free: 3n * GiB,
+			diskRoom: 300n * GiB,
+			admission: holdingOn(
+				"memory-reserved",
+				"swap 99% full (0.0 GiB free) while RAM is 90% in use",
+			),
+		});
+
+		const detached = chooseCandidate([vultrDiskShort, ubu1SwapFull], p, [], true, {
+			waitForCapacity: false,
+		});
+		expect(detached.allBusy).toBe(true);
+		expect(detached.chosen).toBeUndefined();
+		expect(detached.busyHosts).toEqual(["vultr-cdg-e019", "ubu1"]);
+
+		// Against a transient CPU-pressure hold, detached prefers CPU-holding over memory-holding.
+		const cpuBusyNode = vmNode({
+			host: "vultr-cdg-e019",
+			cpus: 48,
+			cpuBusy: 0.9,
+			pressure: 70,
+			ram: 251n * GiB,
+			free: 200n * GiB,
+			diskRoom: 300n * GiB,
+			admission: holdingOn("cpu-pressure", "CPU pressure 70%"),
+		});
+		const vsCpu = chooseCandidate([cpuBusyNode, ubu1SwapFull], p, [], true, {
+			waitForCapacity: false,
+		});
+		expect(vsCpu.allBusy).toBeUndefined();
+		expect(vsCpu.chosen?.host).toBe("vultr-cdg-e019");
+
+		// memory-pressure holding also waits rather than forking into a thrashing host.
+		const memPressure = vmNode({
+			host: "ubu1",
+			ram: 19n * GiB,
+			free: 10n * GiB,
+			admission: holdingOn("memory-pressure", "memory pressure 45%"),
+		});
+		expect(
+			chooseCandidate([memPressure], undefined, [], true, { waitForCapacity: false }).allBusy,
+		).toBe(true);
+
+		// Reusing the session's existing workspace on a memory-holding node still places there.
+		const reuse = chooseCandidate(
+			[vmNode({ ...ubu1SwapFull, mine: "ws-existing" } as Partial<Candidate>)],
+			p,
+			[],
+			true,
+			{ waitForCapacity: false },
+		);
+		expect(reuse.allBusy).toBeUndefined();
+		expect(reuse.chosen?.host).toBe("ubu1");
+	});
+
+	it("avoids an idle undersized node when a larger fit node exists, without deadlocking when pinned", () => {
+		const p = create(PlacementSchema, { memoryEstimateBytes: 16n * GiB });
+		const ubu2SmallIdle = vmNode({
+			host: "ubu2",
+			cpus: 8,
+			running: 0,
+			ram: 8n * GiB,
+			free: 7n * GiB,
+		});
+		const vultrBusy = vmNode({
+			host: "vultr-cdg-e019",
+			cpus: 48,
+			running: 4,
+			ram: 251n * GiB,
+			free: 10n * GiB, // temporarily short of 16 GiB, but has 251 GiB total
+		});
+
+		// With vultr in fit, detached waits for vultr rather than forking a 16 GiB job onto 8 GiB ubu2.
+		const multi = chooseCandidate([ubu2SmallIdle, vultrBusy], p, [], true, {
+			waitForCapacity: false,
+		});
+		expect(multi.allBusy).toBe(true);
+		expect(multi.chosen).toBeUndefined();
+
+		// When ubu2 is the ONLY fit node (e.g. pinned --node ubu2), do not deadlock an idle node.
+		const solo = chooseCandidate([ubu2SmallIdle], p, [], true, { waitForCapacity: false });
+		expect(solo.allBusy).toBeUndefined();
+		expect(solo.chosen?.host).toBe("ubu2");
+	});
+
+	// Placement 23627 (16114-verify-d3pa): a 16 GiB job chose nearly-full 18.5 GiB
+	// ubu1 over 251 GiB vultr-cdg-e019 and then got cancelled after 15m waiting for memory.
+	it("prefers a node with ample memory headroom when an estimate would consume most of a small node's free RAM", () => {
+		const p = create(PlacementSchema, { memoryEstimateBytes: 16n * GiB });
+		const ubu1Tight = vmNode({
+			host: "ubu1",
+			cpus: 16,
+			cpuBusy: 0.01,
+			running: 0,
+			ram: 19n * GiB,
+			free: 17n * GiB, // 16 / 17 = 94% of free RAM
+		});
+		const vultrSpacious = vmNode({
+			host: "vultr-cdg-e019",
+			cpus: 48,
+			cpuBusy: 0.35,
+			running: 6,
+			ram: 251n * GiB,
+			free: 200n * GiB, // 16 / 200 = 8% of free RAM
+		});
+
+		expect(candidateParts(ubu1Tight, p).some((pt) => pt.name === "memory-headroom")).toBe(true);
+		expect(candidateParts(vultrSpacious, p).some((pt) => pt.name === "memory-headroom")).toBe(
+			false,
+		);
+
+		const res = chooseCandidate([ubu1Tight, vultrSpacious], p, [], true, {
+			waitForCapacity: true,
+		});
+		expect(res.chosen?.host).toBe("vultr-cdg-e019");
+	});
+});

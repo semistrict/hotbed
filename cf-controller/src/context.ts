@@ -148,10 +148,22 @@ export class ControllerContext {
 		string,
 		{ threads: number; openTasks: number; readyTasks: number; blockedTasks: number }
 	>;
+	/**
+	 * Invoked when one or more sessions prove active hotbed work (starting or
+	 * advancing a command, syncing, or finishing a run) so board task leases
+	 * held by those sessions stay renewed.
+	 */
+	onSessionsWorkFn?: (sessionIds: ReadonlySet<string>) => void;
 	readonly creatingWS = new Map<
 		string,
-		{ promise: Promise<void>; resolve: () => void; runtime: string }
+		{ promise: Promise<void>; resolve: () => void; runtime: string; sessionId: string }
 	>();
+	/**
+	 * Ref-counted sessions with an active in-flight workspace RPC
+	 * (CreateWorkspace, Sync, FollowLog) so their board task leases are kept
+	 * alive across long waits, syncs, and attached runs.
+	 */
+	private readonly activeSessionWork = new Map<string, number>();
 	readonly sessionRaces = new Map<string, Promise<void>>();
 	/** Workspaces currently undergoing a migration (rejects concurrent migrations). */
 	readonly activeMigrations = new Set<string>();
@@ -299,6 +311,61 @@ export class ControllerContext {
 		return (this.activeWorkspaceSaves.get(wsId) ?? 0) > 0;
 	}
 
+	beginActiveSessionWork(sessionId: string): () => void {
+		if (!sessionId) return () => {};
+		this.activeSessionWork.set(sessionId, (this.activeSessionWork.get(sessionId) ?? 0) + 1);
+		let done = false;
+		return () => {
+			if (done) return;
+			done = true;
+			const next = (this.activeSessionWork.get(sessionId) ?? 1) - 1;
+			if (next <= 0) this.activeSessionWork.delete(sessionId);
+			else this.activeSessionWork.set(sessionId, next);
+		};
+	}
+
+	noteSessionWork(sessionId: string): void {
+		if (!sessionId || !this.onSessionsWorkFn) return;
+		this.onSessionsWorkFn(new Set([sessionId]));
+	}
+
+	noteSessionsWork(sessionIds: ReadonlySet<string>): void {
+		if (sessionIds.size === 0 || !this.onSessionsWorkFn) return;
+		this.onSessionsWorkFn(sessionIds);
+	}
+
+	/**
+	 * Sessions currently running or waiting on live hotbed work (queued/running/
+	 * parked commands, workspace creation, sync/follow streams, or explicit
+	 * workspace saves). Used to keep their board task claim leases renewed.
+	 */
+	activeWorkSessionIds(): Set<string> {
+		const out = new Set<string>();
+		for (const [sid, count] of this.activeSessionWork) {
+			if (sid && count > 0) out.add(sid);
+		}
+		for (const entry of this.creatingWS.values()) {
+			if (entry.sessionId) out.add(entry.sessionId);
+		}
+		for (const v of this.store.nodeState.allViews().values()) {
+			for (const c of v.commands) {
+				if (c.sessionId && c.kind !== "freshen" && isCommandLive(c.state)) {
+					out.add(c.sessionId);
+				}
+			}
+		}
+		for (const [wsId, count] of this.activeWorkspaceSaves) {
+			if (count <= 0) continue;
+			try {
+				const row = this.store.workspaces.get(wsId);
+				if (row.session) out.add(row.session);
+			} catch {
+				// Workspace row already gone.
+			}
+		}
+		return out;
+	}
+
 	/** Async mutex for placement operations. */
 	async withPlacementLock<T>(fn: () => Promise<T> | T): Promise<T> {
 		let release!: () => void;
@@ -335,12 +402,12 @@ export class ControllerContext {
 		}
 	}
 
-	markCreatingWS(id: string, runtime = ""): void {
+	markCreatingWS(id: string, runtime = "", sessionId = ""): void {
 		let resolve!: () => void;
 		const promise = new Promise<void>((r) => {
 			resolve = r;
 		});
-		this.creatingWS.set(id, { promise, resolve, runtime });
+		this.creatingWS.set(id, { promise, resolve, runtime, sessionId });
 	}
 
 	unmarkCreatingWS(id: string): void {
