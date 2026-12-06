@@ -568,6 +568,28 @@ describe("CommandDO per-command SQLite storage via typed Workers RPC", () => {
 		]);
 	});
 
+	it("checks a log stored before it was marked once, and seeks in it from then on", async () => {
+		const testEnv = env as unknown as ControllerEnv;
+		const stub = testEnv.COMMAND.getByName(commandDoName("cluster-test", "cmd-unmarked"));
+		await stub.outputStatus();
+		await runInDurableObject(stub, (_instance: CommandDO, state) => {
+			for (let i = 0; i < 1000; i++) {
+				state.storage.sql.exec(
+					"INSERT INTO command_output_chunks (offset, next_offset, received_at, data) VALUES (?, ?, 1, ?)",
+					i * 4,
+					i * 4 + 4,
+					new TextEncoder().encode("abc\n"),
+				);
+			}
+			state.storage.sql.exec("DELETE FROM command_meta WHERE key = 'output_contiguous'");
+		});
+		const first = await rowsReadBy(stub, (cmd) => cmd.readOutputChunks(3998));
+		expect(first.result.chunks.map((c) => c.offset)).toEqual([3996]);
+		const next = await rowsReadBy(stub, (cmd) => cmd.readOutputChunks(3998));
+		expect(next.result.chunks.map((c) => c.offset)).toEqual([3996]);
+		expect(next.rowsRead).toBeLessThan(6);
+	});
+
 	it("keeps output at least the retention past its latest push", async () => {
 		const testEnv = env as unknown as ControllerEnv;
 		const stub = testEnv.COMMAND.getByName(commandDoName("cluster-test", "cmd-expiry"));

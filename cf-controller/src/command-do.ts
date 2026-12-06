@@ -373,10 +373,23 @@ export class CommandDO extends DurableObject<Env> {
 	// the reads below seek by it instead of scanning the log, which holds
 	// up to 32 MiB in tens of thousands of chunks. A log begun before
 	// pushes stored only what lay past the end (5b0afba1) may hold chunks
-	// that overlap: only one begun since is marked output_contiguous, and
-	// the others are scanned, as they were, until they expire.
+	// that overlap: output_contiguous says which a log is, "1" from its
+	// first push since, and for an older log once a scan checked it ("0"
+	// keeps an overlapping one on the scanning reads it always had).
 	private contiguous(): boolean {
-		return this.getMeta("output_contiguous") === "1";
+		const known = this.getMeta("output_contiguous");
+		if (known !== null) return known === "1";
+		const overlaps =
+			this.sql
+				.exec(
+					`SELECT 1 FROM (
+					   SELECT offset, LAG(next_offset) OVER (ORDER BY offset) AS prev_end
+					   FROM command_output_chunks
+					 ) WHERE offset < prev_end LIMIT 1`,
+				)
+				.toArray().length > 0;
+		this.setMeta("output_contiguous", overlaps ? "0" : "1");
+		return !overlaps;
 	}
 
 	/** Where the stored output ends: the offset the next pushed byte has. */
