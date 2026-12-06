@@ -59,6 +59,10 @@ export function renderLoginPage(error?: string, returnTo = "/"): string {
   ${returnToInput(returnTo)}
   <input type="password" name="token" placeholder="Owner token" autocomplete="current-password" autofocus required />
   <button type="submit" class="primary">Sign in</button>
+  <div class="footer">
+    <span>hotbed cockpit</span>
+    <a href="/docs" class="logout">Docs</a>
+  </div>
 </form>`,
 	});
 }

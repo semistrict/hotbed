@@ -34,17 +34,17 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
 }
 
 /** The project shown (null: every project, or one that is gone), and how to show another. */
-export function useProject(): Choice {
+export function useProject(enabled = true): Choice {
   const [project, choose] = useContext(ProjectContext);
-  const { data } = useSnapshot();
+  const { data } = useSnapshot(enabled);
   const known = project !== null && (data === undefined || (data.projects?.some((p) => p.name === project) ?? false));
   return [known ? project : null, choose];
 }
 
 /** The snapshot as the project shown sees it. */
-export function useScopedSnapshot() {
-  const q = useSnapshot();
-  const [project] = useProject();
+export function useScopedSnapshot(enabled = true) {
+  const q = useSnapshot(enabled);
+  const [project] = useProject(enabled);
   const data = useMemo(() => (q.data ? scope(q.data, project) : undefined), [q.data, project]);
   return { ...q, data };
 }

@@ -7,11 +7,12 @@ import { cmpBig } from "./format";
 const SLOTS = 8;
 
 /** The whole cluster, refreshed every second; the last answer stays while the next loads. */
-export function useSnapshot() {
+export function useSnapshot(enabled = true) {
   return useQuery({
     queryKey: ["snapshot"],
     queryFn: () => clients.cluster.getSnapshot({}),
-    refetchInterval: 1000,
+    enabled,
+    refetchInterval: enabled ? 1000 : false,
     placeholderData: keepPreviousData,
   });
 }

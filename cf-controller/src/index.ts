@@ -72,6 +72,22 @@ function isSpaFallbackCandidate(request: Request, pathname: string): boolean {
 }
 
 /**
+ * Public documentation routes and the static bundle assets needed to render
+ * them without signing in. Every API route and every other cockpit route
+ * remains authenticated below.
+ */
+function isPublicDocsAsset(request: Request, pathname: string): boolean {
+	if (request.method !== "GET" && request.method !== "HEAD") return false;
+	return (
+		pathname === "/docs" ||
+		pathname.startsWith("/docs/") ||
+		pathname.startsWith("/assets/") ||
+		pathname === "/favicon.svg" ||
+		pathname === "/favicon.ico"
+	);
+}
+
+/**
  * Fetches static assets with SPA deep-link fallback.
  *
  * Cloudflare Workers Static Assets defaults to `html_handling: "auto-trailing-slash"`,
@@ -356,6 +372,12 @@ export default {
 				throw err;
 			}
 			return withSetCookie(res, routing.setCookie);
+		}
+
+		// 3.5. Public documentation (/docs) and static bundle assets (/assets/*, favicon)
+		// render without requiring sign-in or waking ControllerDO.
+		if (env.ASSETS && isPublicDocsAsset(request, url.pathname)) {
+			return fetchCockpitAsset(env.ASSETS, request, url);
 		}
 
 		// 4. Gate Cockpit UI static assets at the edge without waking ControllerDO.

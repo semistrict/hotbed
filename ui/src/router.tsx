@@ -10,6 +10,7 @@ import { CIRunPage, type CIRunSearch, type CIRunTab } from "./pages/CIRun";
 import { CommandPage } from "./pages/Command";
 import { CommandsPage } from "./pages/Commands";
 import { DaemonLogsPage, type DaemonLogsSearch } from "./pages/DaemonLogs";
+import { DocsPage, isDocsTab, type DocsSearch } from "./pages/Docs";
 import { NodePage } from "./pages/Node";
 import { NodesPage } from "./pages/Nodes";
 import { NotFound } from "./pages/NotFound";
@@ -158,6 +159,15 @@ const adminAgent = createRoute({
   },
 });
 const organization = createRoute({ getParentRoute: () => root, path: "/org", component: OrganizationPage });
+const docs = createRoute({
+  getParentRoute: () => root,
+  path: "/docs",
+  component: DocsPage,
+  validateSearch: (s: Record<string, unknown>): DocsSearch => ({
+    tab: isDocsTab(s.tab) ? s.tab : undefined,
+    q: typeof s.q === "string" && s.q ? s.q : undefined,
+  }),
+});
 const SETTINGS_TABS: readonly SettingsTab[] = ["freshen", "runtime", "vm", "system", "git", "cloud", "json"];
 const settings = createRoute({
   getParentRoute: () => root,
@@ -255,7 +265,7 @@ const history = createRoute({
   },
 });
 
-const routeTree = root.addChildren([projects, board, boardThread, tasks, sessions, session, sandboxes, questions, questionDetail, memories, memoryDetail, skills, skillDetail, agents, agentDetail, reviews, review, schedules, ciRuns, ciRun, overview, adminExplorer, adminAgent, organization, settings, nodes, node, daemonLogs, workspaces, workspace, commands, command, history]);
+const routeTree = root.addChildren([projects, board, boardThread, tasks, sessions, session, sandboxes, questions, questionDetail, memories, memoryDetail, skills, skillDetail, agents, agentDetail, reviews, review, schedules, ciRuns, ciRun, overview, adminExplorer, adminAgent, organization, docs, settings, nodes, node, daemonLogs, workspaces, workspace, commands, command, history]);
 
 export const router = createRouter({ routeTree, defaultPreload: "intent", scrollRestoration: true });
 keepScrollWithinPage(router);

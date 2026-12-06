@@ -23,6 +23,7 @@ describe("Shell navigation helpers", () => {
     expect(isNavActive("/logs", "/logs")).toBe(true);
     expect(isNavActive("/settings", "/settings")).toBe(true);
     expect(isNavActive("/org", "/org")).toBe(true);
+    expect(isNavActive("/docs", "/docs")).toBe(true);
     expect(isNavActive("/cluster", "/cluster")).toBe(true);
     expect(isNavActive("/admin-explorer", "/admin-explorer")).toBe(true);
   });
@@ -30,6 +31,7 @@ describe("Shell navigation helpers", () => {
   it("does not match sibling prefixes accidentally", () => {
     expect(isNavActive("/organizations", "/org")).toBe(false);
     expect(isNavActive("/clusters", "/cluster")).toBe(false);
+    expect(isNavActive("/docs-archive", "/docs")).toBe(false);
   });
 
   it("resolves human-readable header titles for every deep link", () => {
@@ -46,6 +48,7 @@ describe("Shell navigation helpers", () => {
     expect(routeTitle("/admin-explorer")).toBe("Admin Explorer");
     expect(routeTitle("/org")).toBe("Organization");
     expect(routeTitle("/org", false)).toBe("Access & Tokens");
+    expect(routeTitle("/docs")).toBe("Docs");
   });
 
   it("resolves section root links for detail routes and null for section roots", () => {
@@ -65,6 +68,7 @@ describe("Shell navigation helpers", () => {
     expect(routeParent("/reviews")).toBeNull();
     expect(routeParent("/memories")).toBeNull();
     expect(routeParent("/org")).toBeNull();
+    expect(routeParent("/docs")).toBeNull();
     expect(routeParent("/cluster")).toBeNull();
     expect(routeParent("/logs")).toBeNull();
   });

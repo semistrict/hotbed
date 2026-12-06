@@ -2,6 +2,7 @@ import { Link, Outlet, useNavigate, useRouterState } from "@tanstack/react-route
 import {
   Activity,
   BookOpen,
+  BookText,
   Bot,
   Box,
   Brain,
@@ -89,7 +90,8 @@ interface NavItem {
     | "/nodes"
     | "/logs"
     | "/settings"
-    | "/org";
+    | "/org"
+    | "/docs";
   readonly label: string;
   readonly icon: LucideIcon;
   readonly shared?: boolean;
@@ -120,6 +122,7 @@ const INFRA_NAV: readonly NavItem[] = [
   { to: "/admin-explorer", label: "Admin Explorer", icon: DatabaseZap, shared: true },
   { to: "/settings", label: "Settings", icon: SlidersHorizontal, shared: true },
   { to: "/org", label: "Organization", icon: Building2, shared: true },
+  { to: "/docs", label: "Docs", icon: BookText, shared: true },
 ];
 
 const ALL_NAV: readonly NavItem[] = [...WORKSPACE_NAV, ...INFRA_NAV];
@@ -183,19 +186,88 @@ function readInitialSidebarOpen(): boolean {
 }
 
 export function Shell() {
+  const pathname = useRouterState({ select: (s) => s.location.pathname });
+  const { data: auth, isFetched: authFetched } = useAuthMe();
+  const [theme, setTheme] = useTheme();
   const [defaultOpen] = useState(readInitialSidebarOpen);
+
+  const onDocs = isNavActive(pathname, "/docs");
+  if (onDocs && authFetched && !auth?.authenticated) {
+    return <PublicDocsShell theme={theme} setTheme={setTheme} />;
+  }
+
+  const snapshotEnabled = !onDocs || Boolean(auth?.authenticated);
   return (
     <SidebarProvider defaultOpen={defaultOpen}>
-      <ShellFrame />
+      <ShellFrame theme={theme} setTheme={setTheme} onDocs={onDocs} snapshotEnabled={snapshotEnabled} />
     </SidebarProvider>
   );
 }
 
-function ShellFrame() {
-  const { data: whole, isError, error } = useSnapshot();
-  const { data } = useScopedSnapshot();
+function PublicDocsShell({ theme, setTheme }: { theme: Theme; setTheme: (next: Theme) => void }) {
+  const activeTheme = THEME_OPTIONS.find((o) => o.value === theme) ?? THEME_OPTIONS[0]!;
+  const ActiveIcon = activeTheme.icon;
+
+  return (
+    <div className="flex min-h-dvh flex-col">
+      <header className="sticky top-0 z-30 flex h-13 shrink-0 items-center gap-3 border-b border-border bg-background/85 px-4 backdrop-blur-md sm:h-12 sm:px-6 lg:px-8">
+        <Link to="/docs" className="flex items-center gap-2.5">
+          <Logo size={24} />
+          <span className="display text-[21px] leading-none font-semibold italic">hotbed</span>
+        </Link>
+        <Badge variant="outline" className="font-mono text-[10px] text-muted-foreground">
+          docs
+        </Badge>
+
+        <div className="ml-auto flex items-center gap-2">
+          <DropdownMenu>
+            <DropdownMenuTrigger
+              render={
+                <button
+                  type="button"
+                  aria-label={`Appearance (${activeTheme.label})`}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-card/70 px-2.5 text-[12px] text-muted-foreground transition-colors hover:border-border-strong hover:text-foreground"
+                />
+              }
+            >
+              <ActiveIcon className="size-3.5" />
+              <span className="hidden sm:inline">{activeTheme.label}</span>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" sideOffset={6} className="w-40 font-sans">
+              <AppearanceMenuSection theme={theme} setTheme={setTheme} />
+            </DropdownMenuContent>
+          </DropdownMenu>
+
+          <a
+            href="/auth/login?return_to=%2F"
+            className="inline-flex h-8 items-center rounded-lg bg-primary px-3 font-mono text-[11px] font-medium text-primary-foreground transition-opacity hover:opacity-90"
+          >
+            Sign in
+          </a>
+        </div>
+      </header>
+
+      <main className="mx-auto w-full max-w-[1280px] flex-1 px-4 pt-5 pb-16 sm:px-6 sm:pt-7 lg:px-8">
+        <Outlet />
+      </main>
+    </div>
+  );
+}
+
+function ShellFrame({
+  theme,
+  setTheme,
+  onDocs,
+  snapshotEnabled,
+}: {
+  theme: Theme;
+  setTheme: (next: Theme) => void;
+  onDocs: boolean;
+  snapshotEnabled: boolean;
+}) {
+  const { data: whole, isError, error } = useSnapshot(snapshotEnabled);
+  const { data } = useScopedSnapshot(snapshotEnabled);
   const { data: auth } = useAuthMe();
-  const [theme, setTheme] = useTheme();
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const { isMobile, state, setOpenMobile } = useSidebar();
   const online = whole?.nodes.filter((n) => n.online).length ?? 0;
@@ -225,6 +297,7 @@ function ShellFrame() {
         setTheme={setTheme}
         online={online}
         orgsEnabled={orgsEnabled}
+        snapshotEnabled={snapshotEnabled}
       />
 
       <SidebarInset className="min-w-0 bg-transparent">
@@ -246,7 +319,7 @@ function ShellFrame() {
           </div>
 
           <div className="ml-auto flex shrink-0 items-center gap-2">
-            {(isMobile || state === "collapsed") && <ProjectPicker compact />}
+            {(isMobile || state === "collapsed") && <ProjectPicker compact snapshotEnabled={snapshotEnabled} />}
 
             {openQuestions > 0 && pathname !== "/questions" && (
               <Link
@@ -281,9 +354,9 @@ function ShellFrame() {
         </header>
 
         <div className="mx-auto w-full max-w-[1440px] flex-1 px-3.5 pt-4 pb-16 sm:px-6 sm:pt-6 lg:px-8">
-          {whole ? (
+          {whole || onDocs ? (
             <>
-              {isError && (
+              {isError && whole && (
                 <Alert variant="destructive" className="mb-4 rounded-xl border-critical/40 bg-card px-4 py-2.5 font-mono text-[11.5px] text-critical">
                   <AlertDescription className="text-[11.5px] text-critical">
                     Lost connection to the controller — showing last snapshot ({String(error)})
@@ -313,6 +386,7 @@ function AppSidebar({
   setTheme,
   online,
   orgsEnabled,
+  snapshotEnabled,
 }: {
   whole: Snapshot | undefined;
   scoped: Snapshot | undefined;
@@ -321,8 +395,9 @@ function AppSidebar({
   setTheme: (next: Theme) => void;
   online: number;
   orgsEnabled: boolean;
+  snapshotEnabled: boolean;
 }) {
-  const [project] = useProject();
+  const [project] = useProject(snapshotEnabled);
   const { setOpenMobile } = useSidebar();
 
   const infraNav = INFRA_NAV.map((item) =>
@@ -480,7 +555,7 @@ function AppSidebar({
 
         <div className="space-y-1.5 group-data-[collapsible=icon]:hidden">
           <OrgPicker />
-          <ProjectPicker />
+          <ProjectPicker snapshotEnabled={snapshotEnabled} />
         </div>
       </SidebarHeader>
 
@@ -732,9 +807,9 @@ function AccountMenu({ theme, setTheme }: { theme: Theme; setTheme: (next: Theme
 const ALL_PROJECTS = "__all__";
 
 /** Which project the cockpit shows: one, or every one. */
-function ProjectPicker({ compact = false }: { compact?: boolean }) {
-  const { data } = useSnapshot();
-  const [project, choose] = useProject();
+function ProjectPicker({ compact = false, snapshotEnabled = true }: { compact?: boolean; snapshotEnabled?: boolean }) {
+  const { data } = useSnapshot(snapshotEnabled);
+  const [project, choose] = useProject(snapshotEnabled);
   const { setOpenMobile } = useSidebar();
   if (!data) return null;
   const items = [

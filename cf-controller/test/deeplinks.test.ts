@@ -93,6 +93,8 @@ describe("Cockpit SPA deep links and auth return_to", () => {
 			"/logs?level=error",
 			"/cluster",
 			"/org",
+			"/docs",
+			"/docs?tab=workflows",
 		];
 
 		for (const path of deepLinks) {
@@ -175,5 +177,36 @@ describe("Cockpit SPA deep links and auth return_to", () => {
 		const evil = await loginAsOwner(testEnv, "//evil.example/steal");
 		expect(evil.status).toBe(303);
 		expect(evil.headers.get("Location")).toBe("/");
+	});
+
+	it("serves /docs and static bundle assets publicly without authentication", async () => {
+		const testEnv = makeTestEnv(makeAutoTrailingSlashAssets());
+
+		for (const path of ["/docs", "/docs?tab=workflows", "/assets/app.js", "/favicon.svg"]) {
+			const res = await worker.fetch(
+				new Request(`https://controller.test${path}`, {
+					headers: { Accept: "text/html,application/xhtml+xml,*/*" },
+				}),
+				testEnv,
+			);
+			expect(res.status, `unauthenticated GET ${path} should succeed`).toBe(200);
+		}
+
+		// Missing static assets still 404 (not SPA HTML).
+		const missing = await worker.fetch(
+			new Request("https://controller.test/assets/missing.js"),
+			testEnv,
+		);
+		expect(missing.status).toBe(404);
+
+		// Private cockpit routes remain gated behind auth.
+		const home = await worker.fetch(
+			new Request("https://controller.test/", {
+				headers: { Accept: "text/html" },
+			}),
+			testEnv,
+		);
+		expect(home.status).toBe(302);
+		expect(home.headers.get("Location")).toBe("https://controller.test/auth/login");
 	});
 });
