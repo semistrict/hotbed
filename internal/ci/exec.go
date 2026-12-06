@@ -887,14 +887,59 @@ func gitFetchAndCheckoutSHA(ctx context.Context, url, ref, dir string) error {
 	return nil
 }
 
+func gitEnv(base []string) []string {
+	env := append(append([]string(nil), base...), "GIT_TERMINAL_PROMPT=0")
+	hasLimit, hasTime := false, false
+	for _, kv := range base {
+		if strings.HasPrefix(kv, "GIT_HTTP_LOW_SPEED_LIMIT=") {
+			hasLimit = true
+		} else if strings.HasPrefix(kv, "GIT_HTTP_LOW_SPEED_TIME=") {
+			hasTime = true
+		}
+	}
+	// Abort half-open stalled HTTP fetches instead of hanging until job timeout-minutes.
+	if !hasLimit {
+		env = append(env, "GIT_HTTP_LOW_SPEED_LIMIT=1000")
+	}
+	if !hasTime {
+		env = append(env, "GIT_HTTP_LOW_SPEED_TIME=120")
+	}
+	return env
+}
+
 func runGit(ctx context.Context, dir string, args ...string) ([]byte, error) {
 	fullArgs := args
 	if dir != "" {
 		fullArgs = append([]string{"-C", dir}, args...)
 	}
 	cmd := exec.CommandContext(ctx, "git", fullArgs...)
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	cmd.Env = gitEnv(os.Environ())
 	return cmd.CombinedOutput()
+}
+
+var checkoutRetryBackoffs = []time.Duration{2 * time.Second, 5 * time.Second}
+
+func retryGitOp(ctx context.Context, backoffs []time.Duration, onRetry func(attempt int, err error), fn func() error) error {
+	var err error
+	for attempt := 0; attempt <= len(backoffs); attempt++ {
+		if err = fn(); err == nil {
+			return nil
+		}
+		if ctx.Err() != nil || attempt == len(backoffs) {
+			return err
+		}
+		if onRetry != nil {
+			onRetry(attempt+1, err)
+		}
+		timer := time.NewTimer(backoffs[attempt])
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return err
 }
 
 func isHexString(s string) bool {
@@ -1024,7 +1069,11 @@ func (jr *jobRunner) runCheckout(ctx context.Context, with map[string]string) er
 		if out, err := runGit(ctx, checkoutDir, "remote", "add", "origin", repoURL); err != nil {
 			return fmt.Errorf("git remote add origin: %v (%s)", err, strings.TrimSpace(string(out)))
 		}
-		if err := checkoutFetchAndSwitch(ctx, checkoutDir, repoURL, target, refBranch, fetchDepth); err != nil {
+		if err := retryGitOp(ctx, checkoutRetryBackoffs, func(attempt int, err error) {
+			jr.printf("[hotbed/ci/checkout] git fetch failed (attempt %d/%d): %v; retrying\n", attempt, len(checkoutRetryBackoffs)+1, err)
+		}, func() error {
+			return checkoutFetchAndSwitch(ctx, checkoutDir, repoURL, target, refBranch, fetchDepth)
+		}); err != nil {
 			return err
 		}
 		jr.printf("[hotbed/ci/checkout] cloned %s into %s\n", repoURL, checkoutDir)
@@ -1035,7 +1084,11 @@ func (jr *jobRunner) runCheckout(ctx context.Context, with map[string]string) er
 			hasOrigin = true
 		}
 		if hasOrigin && (fetchDepth == "0" || (target != "" && gitHeadSHA(ctx, checkoutDir) != target)) {
-			if err := checkoutFetchAndSwitch(ctx, checkoutDir, repoURL, target, refBranch, fetchDepth); err != nil {
+			if err := retryGitOp(ctx, checkoutRetryBackoffs, func(attempt int, err error) {
+				jr.printf("[hotbed/ci/checkout] git fetch failed (attempt %d/%d): %v; retrying\n", attempt, len(checkoutRetryBackoffs)+1, err)
+			}, func() error {
+				return checkoutFetchAndSwitch(ctx, checkoutDir, repoURL, target, refBranch, fetchDepth)
+			}); err != nil {
 				jr.printf("[hotbed/ci/checkout] git checkout %s skipped/warn: %v\n", target, err)
 			}
 		} else if !hasOrigin && target != "" && gitHeadSHA(ctx, checkoutDir) != target {
@@ -1052,8 +1105,15 @@ func (jr *jobRunner) runCheckout(ctx context.Context, with map[string]string) er
 			if sub == "recursive" {
 				args = append(args, "--recursive")
 			}
-			if out, err := runGit(ctx, checkoutDir, args...); err != nil {
-				jr.printf("[hotbed/ci/checkout] submodule update warn: %v (%s)\n", err, strings.TrimSpace(string(out)))
+			var subOut []byte
+			if err := retryGitOp(ctx, checkoutRetryBackoffs, func(attempt int, err error) {
+				jr.printf("[hotbed/ci/checkout] submodule update failed (attempt %d/%d): %v; retrying\n", attempt, len(checkoutRetryBackoffs)+1, err)
+			}, func() error {
+				var gerr error
+				subOut, gerr = runGit(ctx, checkoutDir, args...)
+				return gerr
+			}); err != nil {
+				jr.printf("[hotbed/ci/checkout] submodule update warn: %v (%s)\n", err, strings.TrimSpace(string(subOut)))
 			}
 		}
 	}

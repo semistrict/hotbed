@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -619,5 +620,62 @@ jobs:
 	}
 	if len(res.Steps) != 4 || res.Steps[2].Conclusion != "success" || res.Steps[3].ExitCode != 7 {
 		t.Fatalf("unexpected step results: %+v", res.Steps)
+	}
+}
+
+func TestGitEnvDefaultsAndOverrides(t *testing.T) {
+	got := gitEnv([]string{"PATH=/usr/bin"})
+	have := map[string]bool{}
+	for _, kv := range got {
+		have[kv] = true
+	}
+	for _, want := range []string{
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_HTTP_LOW_SPEED_LIMIT=1000",
+		"GIT_HTTP_LOW_SPEED_TIME=120",
+	} {
+		if !have[want] {
+			t.Fatalf("gitEnv missing %q: %v", want, got)
+		}
+	}
+
+	overridden := gitEnv([]string{"GIT_HTTP_LOW_SPEED_LIMIT=500", "GIT_HTTP_LOW_SPEED_TIME=30"})
+	for _, kv := range overridden {
+		if kv == "GIT_HTTP_LOW_SPEED_LIMIT=1000" || kv == "GIT_HTTP_LOW_SPEED_TIME=120" {
+			t.Fatalf("gitEnv clobbered caller override: %v", overridden)
+		}
+	}
+}
+
+func TestRetryGitOp(t *testing.T) {
+	attempts := 0
+	retries := 0
+	err := retryGitOp(context.Background(), []time.Duration{time.Millisecond, time.Millisecond}, func(int, error) {
+		retries++
+	}, func() error {
+		attempts++
+		if attempts < 3 {
+			return errors.New("transient network reset")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("retryGitOp failed after transient errors: %v", err)
+	}
+	if attempts != 3 || retries != 2 {
+		t.Fatalf("attempts=%d retries=%d, want 3 and 2", attempts, retries)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	cancelledAttempts := 0
+	if err := retryGitOp(ctx, []time.Duration{time.Second}, nil, func() error {
+		cancelledAttempts++
+		return errors.New("aborted")
+	}); err == nil {
+		t.Fatal("expected error when ctx already cancelled")
+	}
+	if cancelledAttempts != 1 {
+		t.Fatalf("cancelledAttempts = %d, want 1 (no retry after ctx cancel)", cancelledAttempts)
 	}
 }
