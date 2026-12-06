@@ -615,28 +615,35 @@ func (jr *jobRunner) tryBuiltin(ctx context.Context, uses string, with, stepEnv,
 
 	case "actions/upload-artifact":
 		artName := firstNonEmpty(with["name"], "artifact")
+		ifNoFiles := strings.ToLower(strings.TrimSpace(firstNonEmpty(with["if-no-files-found"], "warn")))
 		includes, excludes := splitActionPaths(with["path"], jr.workDir, home)
+		files, err := expandArtifactFiles(includes, excludes, jr.workDir)
+		if err != nil {
+			return true, err
+		}
+		if len(files) == 0 {
+			pathSummary := strings.Join(splitLines(with["path"]), ", ")
+			msg := fmt.Sprintf("No files were found with the provided path: %s. No artifacts will be uploaded.", pathSummary)
+			switch ifNoFiles {
+			case "error":
+				return true, errors.New(msg)
+			case "ignore":
+				jr.printf("[hotbed/ci/artifact] no files found for %q (if-no-files-found=ignore); skipping upload\n", artName)
+				return true, nil
+			default:
+				jr.anns = append(jr.anns, Annotation{Level: "warning", Message: msg})
+				jr.printf("::warning::%s\n", msg)
+				return true, nil
+			}
+		}
 		dest := filepath.Join(jr.artDir, sanitizeKey(artName))
 		_ = os.RemoveAll(dest)
 		if err := os.MkdirAll(dest, 0o755); err != nil {
 			return true, err
 		}
-		for _, src := range includes {
-			matches, _ := filepath.Glob(src)
-			if len(matches) == 0 {
-				matches = []string{src}
-			}
-			for _, m := range matches {
-				if matchesAnyExclude(m, excludes) {
-					continue
-				}
-				rel, err := filepath.Rel(jr.workDir, m)
-				if err != nil || strings.HasPrefix(rel, "..") {
-					rel = filepath.Base(m)
-				}
-				if err := copyTreeCoW(ctx, m, filepath.Join(dest, rel)); err != nil {
-					return true, err
-				}
+		for _, f := range files {
+			if err := copyTreeCoW(ctx, f.src, filepath.Join(dest, f.rel)); err != nil {
+				return true, err
 			}
 		}
 		if jr.spec.ArtifactBaseURL != "" && jr.spec.ArtifactToken != "" {
@@ -644,9 +651,9 @@ func (jr *jobRunner) tryBuiltin(ctx context.Context, uses string, with, stepEnv,
 			if err != nil {
 				return true, err
 			}
-			jr.printf("[hotbed/ci/artifact] uploaded %q (%d bytes) -> controller R2\n", artName, nbytes)
+			jr.printf("[hotbed/ci/artifact] uploaded %q (%d files, %d bytes) -> controller R2\n", artName, len(files), nbytes)
 		} else {
-			jr.printf("[hotbed/ci/artifact] saved %q -> %s\n", artName, dest)
+			jr.printf("[hotbed/ci/artifact] saved %q (%d files) -> %s\n", artName, len(files), dest)
 		}
 		return true, nil
 

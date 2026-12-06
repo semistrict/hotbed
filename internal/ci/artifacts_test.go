@@ -344,3 +344,131 @@ jobs:
 		t.Fatalf("downloaded multipart bytes mismatch: err=%v len=%d want=%d", err, len(got), len(bigBytes))
 	}
 }
+
+func TestUploadArtifactGlobstarAndIfNoFilesFound(t *testing.T) {
+	root := t.TempDir()
+	work := filepath.Join(root, "work")
+	results := filepath.Join(root, "mnt", "nightly", "results")
+	for _, d := range []string{
+		work,
+		results,
+		filepath.Join(results, "case-a"),
+		filepath.Join(results, "case-b", "nested"),
+	} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write := func(p, body string) {
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(results, "summary.txt"), "top-summary")
+	write(filepath.Join(results, "case-a", "output.log"), "case-a-log")
+	write(filepath.Join(results, "case-b", "nested", "output.log"), "case-b-log")
+	write(filepath.Join(results, "case-b", "nested", "report.txt"), "case-b-report")
+	write(filepath.Join(results, "case-b", "nested", "debug.skip.log"), "skip-me")
+
+	// 1. Multi-line ** globs outside workDir (including a pattern with 0 matches
+	// and a ** exclude) must expand recursively, preserve relative subdirs without
+	// filename collisions, and succeed.
+	wfYAML := `
+name: NightlyGlobs
+on: workflow_dispatch
+jobs:
+  guest-suites:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Upload results with globstars
+        uses: actions/upload-artifact@cf430e03
+        with:
+          name: nightly-logs
+          path: |
+            ` + results + `/**/*.txt
+            ` + results + `/**/*.log
+            ` + results + `/**/*.json
+            !` + results + `/**/*.skip.log
+      - name: Download results
+        uses: actions/download-artifact@v4
+        with:
+          name: nightly-logs
+          path: restored
+      - name: Verify nested paths preserved without collision
+        run: |
+          test "$(cat restored/summary.txt)" = "top-summary"
+          test "$(cat restored/case-a/output.log)" = "case-a-log"
+          test "$(cat restored/case-b/nested/output.log)" = "case-b-log"
+          test "$(cat restored/case-b/nested/report.txt)" = "case-b-report"
+          test ! -e restored/case-b/nested/debug.skip.log
+`
+	var stdout, stderr bytes.Buffer
+	res := ExecuteJob(context.Background(), JobSpec{
+		RunID:        "ci-glob-1",
+		JobID:        "ci-glob-1/guest-suites",
+		JobKey:       "guest-suites",
+		Attempt:      1,
+		Repo:         "cladefs",
+		Ref:          "refs/heads/main",
+		Event:        "workflow_dispatch",
+		WorkflowYAML: wfYAML,
+		WorkDir:      work,
+		ArtifactsDir: filepath.Join(root, "artifacts"),
+	}, &stdout, &stderr)
+	if res.Conclusion != "success" {
+		t.Fatalf("globstar upload conclusion = %q (err=%q)\nstdout:\n%s\nstderr:\n%s", res.Conclusion, res.ErrorMsg, stdout.String(), stderr.String())
+	}
+
+	// 2. Empty glob match defaults to if-no-files-found: warn (succeeds with warning).
+	missingBase := filepath.Join(root, "nonexistent", "results")
+	runNoMatch := func(modeLine string) JobResult {
+		wf := `
+name: NoMatch
+on: workflow_dispatch
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/upload-artifact@v7
+        with:
+          name: empty-art
+          path: |
+            ` + missingBase + `/**/*.txt
+            ` + results + `/**/*.missing
+` + modeLine
+		var out, errBuf bytes.Buffer
+		return ExecuteJob(context.Background(), JobSpec{
+			RunID:        "ci-nomatch",
+			JobID:        "ci-nomatch/check",
+			JobKey:       "check",
+			Attempt:      1,
+			Repo:         "cladefs",
+			Ref:          "refs/heads/main",
+			Event:        "workflow_dispatch",
+			WorkflowYAML: wf,
+			WorkDir:      work,
+			ArtifactsDir: filepath.Join(root, "artifacts-nomatch"),
+		}, &out, &errBuf)
+	}
+
+	warnRes := runNoMatch("")
+	if warnRes.Conclusion != "success" {
+		t.Fatalf("default if-no-files-found conclusion = %q (err=%q), want success", warnRes.Conclusion, warnRes.ErrorMsg)
+	}
+	if len(warnRes.Annotations) != 1 || warnRes.Annotations[0].Level != "warning" {
+		t.Fatalf("default if-no-files-found annotations = %+v, want 1 warning", warnRes.Annotations)
+	}
+
+	ignoreRes := runNoMatch("          if-no-files-found: ignore\n")
+	if ignoreRes.Conclusion != "success" {
+		t.Fatalf("if-no-files-found=ignore conclusion = %q (err=%q), want success", ignoreRes.Conclusion, ignoreRes.ErrorMsg)
+	}
+	if len(ignoreRes.Annotations) != 0 {
+		t.Fatalf("if-no-files-found=ignore annotations = %+v, want 0", ignoreRes.Annotations)
+	}
+
+	errRes := runNoMatch("          if-no-files-found: error\n")
+	if errRes.Conclusion != "failure" {
+		t.Fatalf("if-no-files-found=error conclusion = %q, want failure", errRes.Conclusion)
+	}
+}

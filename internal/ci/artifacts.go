@@ -7,10 +7,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -76,21 +79,235 @@ func splitActionPaths(raw, workDir, home string) (includes, excludes []string) {
 	return includes, excludes
 }
 
-func matchesAnyExclude(path string, excludes []string) bool {
+func hasGlobMeta(p string) bool {
+	return strings.ContainsAny(p, "*?[")
+}
+
+// globStaticPrefix returns the longest directory prefix of pattern that
+// contains no glob metacharacters (*, ?, [).
+func globStaticPrefix(pattern string) string {
+	slash := filepath.ToSlash(filepath.Clean(pattern))
+	abs := strings.HasPrefix(slash, "/")
+	parts := strings.Split(strings.TrimPrefix(slash, "/"), "/")
+	var static []string
+	for _, seg := range parts {
+		if hasGlobMeta(seg) {
+			break
+		}
+		static = append(static, seg)
+	}
+	if len(static) == 0 {
+		if abs {
+			return "/"
+		}
+		return "."
+	}
+	joined := strings.Join(static, "/")
+	if abs {
+		return filepath.FromSlash("/" + joined)
+	}
+	return filepath.FromSlash(joined)
+}
+
+// matchGlobPattern matches target against pattern using GitHub Actions
+// (@actions/glob) semantics where a "**" segment matches zero or more path
+// segments and other segments use standard glob matching (*, ?, [...]).
+func matchGlobPattern(pattern, target string) bool {
+	pClean := filepath.ToSlash(filepath.Clean(pattern))
+	tClean := filepath.ToSlash(filepath.Clean(target))
+	if strings.HasPrefix(pClean, "/") != strings.HasPrefix(tClean, "/") {
+		return false
+	}
+	pSegs := splitCleanSlash(strings.TrimPrefix(pClean, "/"))
+	tSegs := splitCleanSlash(strings.TrimPrefix(tClean, "/"))
+
+	// Memoized O(len(pSegs) * len(tSegs)) DP over segment indices.
+	dp := make([]int8, (len(pSegs)+1)*(len(tSegs)+1))
+	cols := len(tSegs) + 1
+	var match func(pi, ti int) bool
+	match = func(pi, ti int) bool {
+		idx := pi*cols + ti
+		if dp[idx] != 0 {
+			return dp[idx] == 1
+		}
+		var ok bool
+		switch {
+		case pi == len(pSegs) && ti == len(tSegs):
+			ok = true
+		case pi == len(pSegs):
+			ok = false
+		case pSegs[pi] == "**":
+			// "**" matches 0 segments or consumes 1 segment and stays on "**".
+			ok = match(pi+1, ti) || (ti < len(tSegs) && match(pi, ti+1))
+		case ti == len(tSegs):
+			ok = false
+		default:
+			m, err := path.Match(pSegs[pi], tSegs[ti])
+			ok = err == nil && m && match(pi+1, ti+1)
+		}
+		if ok {
+			dp[idx] = 1
+		} else {
+			dp[idx] = -1
+		}
+		return ok
+	}
+	return match(0, 0)
+}
+
+func splitCleanSlash(s string) []string {
+	if s == "" || s == "." {
+		return nil
+	}
+	return strings.Split(s, "/")
+}
+
+func matchesAnyExclude(p string, excludes []string) bool {
 	if len(excludes) == 0 {
 		return false
 	}
-	clean := filepath.Clean(path)
+	clean := filepath.Clean(p)
 	for _, ex := range excludes {
 		cleanEx := filepath.Clean(ex)
 		if clean == cleanEx || strings.HasPrefix(clean, cleanEx+string(filepath.Separator)) {
 			return true
 		}
-		if ok, _ := filepath.Match(cleanEx, clean); ok {
+		if matchGlobPattern(cleanEx, clean) {
 			return true
 		}
 	}
 	return false
+}
+
+type artifactFile struct {
+	src string
+	rel string
+}
+
+// expandArtifactFiles expands GitHub Actions upload-artifact include patterns
+// (supporting literals, directories, *, ?, [...], and ** globstars), filters
+// out `!` exclude patterns, and computes each file's destination relative path
+// preserving subdirectories for both in-workspace and external paths.
+func expandArtifactFiles(includes, excludes []string, workDir string) ([]artifactFile, error) {
+	seen := map[string]struct{}{}
+	var out []artifactFile
+
+	relPath := func(filePath, baseDir string) string {
+		if workDir != "" {
+			if r, err := filepath.Rel(workDir, filePath); err == nil && r != "." && !strings.HasPrefix(r, "..") {
+				return r
+			}
+		}
+		if baseDir != "" {
+			if r, err := filepath.Rel(baseDir, filePath); err == nil && r != "." && !strings.HasPrefix(r, "..") {
+				return r
+			}
+		}
+		return filepath.Base(filePath)
+	}
+
+	addFile := func(filePath, baseDir string) {
+		clean := filepath.Clean(filePath)
+		if matchesAnyExclude(clean, excludes) {
+			return
+		}
+		if _, dup := seen[clean]; dup {
+			return
+		}
+		seen[clean] = struct{}{}
+		out = append(out, artifactFile{src: clean, rel: relPath(clean, baseDir)})
+	}
+
+	for _, rawPat := range includes {
+		pat := filepath.Clean(rawPat)
+		if !hasGlobMeta(pat) {
+			info, err := os.Stat(pat)
+			if err != nil {
+				if os.IsNotExist(err) {
+					continue
+				}
+				return nil, err
+			}
+			if !info.IsDir() {
+				addFile(pat, filepath.Dir(pat))
+				continue
+			}
+			err = filepath.WalkDir(pat, func(p string, d fs.DirEntry, werr error) error {
+				if werr != nil {
+					if os.IsNotExist(werr) {
+						return nil
+					}
+					return werr
+				}
+				if d.IsDir() {
+					if matchesAnyExclude(p, excludes) {
+						return filepath.SkipDir
+					}
+					return nil
+				}
+				addFile(p, pat)
+				return nil
+			})
+			if err != nil {
+				return nil, err
+			}
+			continue
+		}
+
+		baseDir := globStaticPrefix(pat)
+		if _, err := os.Stat(baseDir); err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return nil, err
+		}
+		hasGlobstar := strings.Contains(filepath.ToSlash(pat), "**")
+		patDepth := len(splitCleanSlash(strings.TrimPrefix(filepath.ToSlash(pat), "/")))
+		var matchedDirPrefixes []string
+		underMatchedDir := func(p string) bool {
+			for _, prefix := range matchedDirPrefixes {
+				if p == prefix || strings.HasPrefix(p, prefix+string(filepath.Separator)) {
+					return true
+				}
+			}
+			return false
+		}
+		err := filepath.WalkDir(baseDir, func(p string, d fs.DirEntry, werr error) error {
+			if werr != nil {
+				if os.IsNotExist(werr) {
+					return nil
+				}
+				return werr
+			}
+			cleanP := filepath.Clean(p)
+			if d.IsDir() {
+				if cleanP != filepath.Clean(baseDir) && matchesAnyExclude(cleanP, excludes) {
+					return filepath.SkipDir
+				}
+				if matchGlobPattern(pat, cleanP) {
+					matchedDirPrefixes = append(matchedDirPrefixes, cleanP)
+					return nil
+				}
+				if !hasGlobstar && !underMatchedDir(cleanP) {
+					curDepth := len(splitCleanSlash(strings.TrimPrefix(filepath.ToSlash(cleanP), "/")))
+					if curDepth >= patDepth {
+						return filepath.SkipDir
+					}
+				}
+				return nil
+			}
+			if underMatchedDir(cleanP) || matchGlobPattern(pat, cleanP) {
+				addFile(cleanP, baseDir)
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	sort.Slice(out, func(i, j int) bool { return out[i].rel < out[j].rel })
+	return out, nil
 }
 
 // uploadRemoteArtifact packages dirPath into a temporary tar archive and
