@@ -20,6 +20,7 @@ import (
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/runtime"
 	"github.com/semistrict/hotbed/internal/statedir"
+	"github.com/semistrict/hotbed/internal/storage"
 	"github.com/semistrict/hotbed/internal/unit"
 )
 
@@ -81,6 +82,27 @@ func TestProjectBaseBuildRetriesABusyMakeVersion(t *testing.T) {
 				t.Fatalf("base %+v, want the cell built on at version 11", base.Ref)
 			}
 		})
+	}
+}
+
+// Regression test: versionAndSyncBusyWait must exceed cladefsd's 20s
+// wait_closed EBUSY timeout so slow R2-upload closes on macOS nodes get
+// retried instead of discarding a finished base image build after one retry.
+func TestVersionAndSyncBusyWaitExceedsSlowCloseTimeout(t *testing.T) {
+	if versionAndSyncBusyWait <= 20*time.Second {
+		t.Fatalf("versionAndSyncBusyWait = %v, must exceed cladefsd's 20s wait_closed EBUSY timeout", versionAndSyncBusyWait)
+	}
+	attempts := 0
+	ver, err := makeVersionAndSyncAfterStop(t.Context(), func(ctx context.Context) (uint64, error) {
+		attempts++
+		if attempts <= 3 {
+			time.Sleep(25 * time.Millisecond)
+			return 0, storage.ErrBusy
+		}
+		return 42, nil
+	}, 250*time.Millisecond, 5*time.Millisecond)
+	if err != nil || ver != 42 || attempts != 4 {
+		t.Fatalf("makeVersionAndSyncAfterStop = (%d, %v) after %d attempts, want (42, nil) after 4", ver, err, attempts)
 	}
 }
 

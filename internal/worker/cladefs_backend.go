@@ -514,6 +514,14 @@ func (c *cladefsCore) swapStore(st *cladefs.Store, inc uint64) {
 	}
 }
 
+// versionAndSyncBusyWait bounds retrying MakeVersion/SyncCell on storage.ErrBusy
+// right after a VM or mount stops. On slow uplinks (e.g. macOS nodes flushing
+// >1 GiB of newly provisioned base image segments to R2 on close), cladefsd's
+// own wait_closed can time out after 20s and answer EBUSY while the close is
+// still uploading; 15s was shorter than a single 20s MakeVersion call and
+// discarded finished builds after one retry.
+const versionAndSyncBusyWait = 3 * time.Minute
+
 // versionAndSync makes ref's cell's next version and syncs it to R2.
 // cladefsd tears down what used the cell (a build VM's virtio-extent
 // session, a FUSE mount) asynchronously, so MakeVersion can fail with
@@ -522,7 +530,7 @@ func (c *cladefsCore) swapStore(st *cladefs.Store, inc uint64) {
 func (c *cladefsCore) versionAndSync(ctx context.Context, ref cladefs.CellRef) (uint64, error) {
 	return makeVersionAndSyncAfterStop(ctx, func(ctx context.Context) (uint64, error) {
 		return c.currentStore().MakeVersionAndSync(ctx, ref.Tenant, ref.Cell, 2)
-	}, 15*time.Second, 100*time.Millisecond)
+	}, versionAndSyncBusyWait, 100*time.Millisecond)
 }
 
 // makeVersionAndSyncAfterStop calls makeAndSync until it does not fail with
@@ -569,7 +577,7 @@ type workspaceSnapshotResult struct {
 func (c *cladefsCore) versionAndSyncSnapshot(ctx context.Context, ref cladefs.CellRef) (uint64, error) {
 	return makeVersionAndSyncAfterStop(ctx, func(ctx context.Context) (uint64, error) {
 		return c.currentStore().MakeVersionAndSync(ctx, ref.Tenant, ref.Cell, 0)
-	}, 15*time.Second, 100*time.Millisecond)
+	}, versionAndSyncBusyWait, 100*time.Millisecond)
 }
 
 // prepareEphemeralPromotion starts background pre-copy of an ephemeral cell
