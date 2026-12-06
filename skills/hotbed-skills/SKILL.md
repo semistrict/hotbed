@@ -12,7 +12,9 @@ hotbed's own guides (`hotbed`, `hotbed-questions`, …) are **built-in skills**:
 CLI, listed first on every session start, read offline with `hotbed skills get NAME`,
 and never stored on the controller. Session start names each skill bare; only a stored skill whose
 name another shares is named `global/NAME` or `PROJECT/NAME`, the ref `hotbed skills get` takes
-(a built-in's bare name always reads the built-in). `hotbed skills show NAME` says where one is from. Their source is `skills/` in the hotbed repo.
+(a built-in's bare name always reads the built-in). `hotbed skills show NAME` says where one is from. Their source is `skills/` in the hotbed repo,
+so `npx skills` installs them too: `npx skills add semistrict/hotbed -g -s hotbed-session-start`
+(one skill, every project; `-a claude-code` picks the agent, `-s '*'` takes all of them).
 
 ```sh
 # Install from any `npx skills` source (GitHub shorthand, @skill, @ref, GitHub/GitLab/Git URL,
