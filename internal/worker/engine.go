@@ -539,6 +539,12 @@ type workspace struct {
 	// auto-capture refuses it while it has none of them (rec.StepHashes): an
 	// unstepped bare OS image is never a project base.
 	baseRequiresSteps bool
+	// workDiskTotalBytes / workDiskAvailBytes record the latest guest /work
+	// statfs reading reported by a command exit in this workspace, so
+	// automatic base promotion refuses workspaces whose /work is nearly full
+	// (board 16509). Guarded by e.mu.
+	workDiskTotalBytes uint64
+	workDiskAvailBytes uint64
 }
 
 func (w *workspace) ws() *pb.Workspace { return w.rec.Workspace }

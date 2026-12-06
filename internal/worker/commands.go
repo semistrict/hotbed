@@ -928,6 +928,12 @@ func (e *Engine) observe(ctx context.Context, c *command, st unit.State, sampled
 		e.end(c, failed, code, oomReason(st, c.rec.PeakMemoryBytes))
 		return
 	}
+	if st.WorkDiskTotalBytes > 0 {
+		if w, ok := e.workspaces[cmd.WorkspaceId]; ok {
+			w.workDiskTotalBytes = st.WorkDiskTotalBytes
+			w.workDiskAvailBytes = st.WorkDiskAvailBytes
+		}
+	}
 	diskNote := workDiskFullNote(st.WorkDiskTotalBytes, st.WorkDiskAvailBytes)
 	if st.Signal != 0 {
 		why := fmt.Sprintf("killed by signal %d", st.Signal)

@@ -1966,6 +1966,22 @@ func refreshWorkspaceCaptureMetaLocked(w *workspace) {
 	}
 }
 
+// autoCaptureMaxWorkDiskPct caps guest /work disk utilization for automatic
+// ephemeral workspace base promotion so a bloated workspace (e.g. 238/256 GiB
+// of stale target/ artifacts, board 16509) cannot poison future project forks.
+const autoCaptureMaxWorkDiskPct = 75
+
+func workDiskTooFullForAutoCapture(total, avail uint64) bool {
+	if total == 0 {
+		return false
+	}
+	var used uint64
+	if total > avail {
+		used = total - avail
+	}
+	return used*100 >= total*autoCaptureMaxWorkDiskPct
+}
+
 // maybePromoteCaptureLocked checks whether a routine ephemeral workspace w has
 // written substantial build/cache data (>= autoPromoteMinOwnBytes) and, if so,
 // schedules it for automatic retroactive promotion and capture as its project's
@@ -1984,6 +2000,12 @@ func (e *Engine) maybePromoteCaptureLocked(w *workspace) {
 		return
 	}
 	if w.baseRequiresSteps && len(w.rec.StepHashes) == 0 {
+		return
+	}
+	if workDiskTooFullForAutoCapture(w.workDiskTotalBytes, w.workDiskAvailBytes) {
+		slog.Info("skipping auto-promote: workspace /work disk too full for project base",
+			"workspace", ws.Id, "project", ws.Project,
+			"totalBytes", w.workDiskTotalBytes, "availBytes", w.workDiskAvailBytes)
 		return
 	}
 	cell := clone(ws.CladefsCell)
@@ -2135,6 +2157,15 @@ func (e *Engine) runWorkspaceCapture(ctx context.Context, w *workspace, b cladef
 		w.captureEphemeral = false
 		w.rec.CaptureBase = false
 		w.ws().CaptureBase = false
+		e.mu.Unlock()
+		return
+	}
+	if w.captureEphemeral && !w.rec.CaptureBase && workDiskTooFullForAutoCapture(w.workDiskTotalBytes, w.workDiskAvailBytes) {
+		slog.Info("skipping auto-capture: workspace /work disk too full for project base",
+			"workspace", ws.Id, "project", ws.Project,
+			"totalBytes", w.workDiskTotalBytes, "availBytes", w.workDiskAvailBytes)
+		w.capturePending = false
+		w.captureEphemeral = false
 		e.mu.Unlock()
 		return
 	}

@@ -2168,3 +2168,46 @@ func TestEphemeralAutoPromotePreCopiesAndKeepsWarmVMUntilIdle(t *testing.T) {
 		return fresh && held != nil && held.Ref.Cell == explicitCell
 	})
 }
+
+func TestWorkDiskTooFullForAutoCapture(t *testing.T) {
+	const gib = uint64(1 << 30)
+	if workDiskTooFullForAutoCapture(0, 0) {
+		t.Fatal("unknown disk size must not block auto-capture")
+	}
+	if workDiskTooFullForAutoCapture(256*gib, 100*gib) {
+		t.Fatal("156/256 GiB (61%) must allow auto-capture")
+	}
+	// Board 16509: 238/256 GiB (93%) and 192/256 GiB (75%) must be refused so
+	// bloated workspaces cannot poison future project forks.
+	if !workDiskTooFullForAutoCapture(256*gib, 18*gib) {
+		t.Fatal("238/256 GiB (93%) must block auto-capture")
+	}
+	if !workDiskTooFullForAutoCapture(256*gib, 64*gib) {
+		t.Fatal("192/256 GiB (75%) must block auto-capture")
+	}
+}
+
+func TestAutoPromoteSkipsNearlyFullWorkDisk(t *testing.T) {
+	ctx := t.Context()
+	e, _, _, _ := parkEngine(t)
+
+	capi := newStrictVMCladefsClient()
+	fl := newFakeVMLauncher()
+	vmb, _ := newTestVMBackend(t, capi, fl)
+	e.mu.Lock()
+	e.cfg.VM = vmb
+	w := e.workspaces["a"]
+	w.ws().Runtime = vmb.Kind()
+	w.ws().CladefsCell = &pb.CladefsCell{Tenant: 0, Cell: 999}
+	w.workDiskTotalBytes = 256 << 30
+	w.workDiskAvailBytes = 18 << 30 // 238/256 GiB used (93%)
+	e.maybePromoteCaptureLocked(w)
+	promoteChecking := w.promoteChecking
+	capturePending := w.capturePending
+	e.mu.Unlock()
+
+	if promoteChecking || capturePending {
+		t.Fatalf("bloated 238/256 GiB workspace scheduled auto-promote: checking=%v pending=%v", promoteChecking, capturePending)
+	}
+	_ = ctx
+}
