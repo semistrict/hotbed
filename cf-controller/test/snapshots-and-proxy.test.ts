@@ -461,7 +461,8 @@ describe("workspace snapshots, repo-less scratch projects, PutFile chunking, and
 					headers: {
 						Authorization: `Bearer ${OWNER_TOKEN}`,
 						"Accept-Encoding": "gzip, br",
-						Cookie: "hotbed_session=secret; app_cookie=keepme",
+						Cookie:
+							"hotbed_session=secret; __Host-bouncer_session=bws1.x; hotbed_wos_session=y; app_cookie=keepme",
 					},
 				},
 			);

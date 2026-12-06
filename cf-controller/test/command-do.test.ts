@@ -378,13 +378,6 @@ describe("CommandDO per-command SQLite storage via typed Workers RPC", () => {
 		expect(health.ok).toBe(true);
 		expect(health.clusterId).toBeTruthy();
 
-		// Typed signup / handoff RPCs work
-		expect(await stub.checkSignupApproved("user_unapproved")).toBe(false);
-		const handoff1 = await stub.consumeCliHandoff("jti-rpc-1", Date.now() + 60_000);
-		expect(handoff1.ok).toBe(true);
-		const handoff2 = await stub.consumeCliHandoff("jti-rpc-1", Date.now() + 60_000);
-		expect(handoff2.ok).toBe(false);
-
 		// Legacy /internal/* HTTP routes no longer exist even via handleHttpRequest
 		const internalRes = await stub.handleHttpRequest(
 			new Request("https://controller.test/internal/signup/check", {

@@ -130,7 +130,8 @@ type cli struct {
 	Login     loginCmd     `cmd:"" help:"Sign in to a Hotbed controller via one-time device code (works locally and over SSH)."`
 	Logout    logoutCmd    `cmd:"" help:"Remove locally stored credentials for a Hotbed controller."`
 	Whoami    whoamiCmd    `cmd:"" help:"Show the signed-in user, active organization, and role."`
-	Org       orgCmd       `cmd:"" help:"Manage WorkOS organizations, members, invitations, worker join tokens, and personal API tokens (ls, switch, create, members, invite, join-token, api-token)."`
+	Token     tokenCmd     `cmd:"" help:"Print the bearer token hotbed sends the controller (renewing your sign-in when due), for scripts that call its HTTP API."`
+	Org       orgCmd       `cmd:"" help:"Manage organizations, members, invitations, worker join tokens, and personal API tokens (ls, switch, create, members, invite, join-token, api-token)."`
 	Admin     adminCmd     `cmd:"" help:"Admin Explorer tools for org admins (strictly scoped to your active org): discover Durable Objects, inspect SQLite schemas, run read-only SQL, check health, and inspect tenant CladeFS GC (discover, schema, sql, health, gc)."`
 	MCP       mcpCmd       `cmd:"" name:"mcp" help:"Serve hotbed's commands as MCP tools on stdin and stdout, for an agent to start. The server is a session: the one HOTBED_SESSION or this T3 thread or git worktree names (reattached if live, resumed if ended), or a new one bound here; it stays alive while the server runs and follows the normal session idle TTL after exit so client restarts reattach without interrupting work."`
 	Daemon    daemonCmd    `cmd:"" name:"daemon" help:"Run or manage the local Hotbed host service (T3 Code question notifications, a Mac's worker and machined, and macOS menubar status app: run, install, uninstall, status)."`

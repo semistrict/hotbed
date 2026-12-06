@@ -131,10 +131,10 @@ export function isNavActive(pathname: string, to: NavItem["to"]): boolean {
   return pathname === to || pathname.startsWith(`${to}/`);
 }
 
-export function routeTitle(pathname: string, workosEnabled = true): string {
+export function routeTitle(pathname: string, orgsEnabled = true): string {
   if (pathname.startsWith("/workspaces")) return "Workspace";
   const found = ALL_NAV.find((n) => isNavActive(pathname, n.to));
-  if (found?.to === "/org" && !workosEnabled) return "Access & Tokens";
+  if (found?.to === "/org" && !orgsEnabled) return "Access & Tokens";
   return found?.label ?? "hotbed";
 }
 
@@ -199,14 +199,14 @@ function ShellFrame() {
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const { isMobile, state, setOpenMobile } = useSidebar();
   const online = whole?.nodes.filter((n) => n.online).length ?? 0;
-  const workosEnabled = Boolean(auth?.workosEnabled);
+  const orgsEnabled = Boolean(auth?.orgsEnabled);
 
   // Close the mobile navigation drawer whenever the route changes.
   useEffect(() => {
     setOpenMobile(false);
   }, [pathname, setOpenMobile]);
 
-  const currentLabel = routeTitle(pathname, workosEnabled);
+  const currentLabel = routeTitle(pathname, orgsEnabled);
   const parentTo = routeParent(pathname);
   const openQuestions = data?.openQuestions ?? 0;
   const controllerDotClass = isError
@@ -224,7 +224,7 @@ function ShellFrame() {
         theme={theme}
         setTheme={setTheme}
         online={online}
-        workosEnabled={workosEnabled}
+        orgsEnabled={orgsEnabled}
       />
 
       <SidebarInset className="min-w-0 bg-transparent">
@@ -312,7 +312,7 @@ function AppSidebar({
   theme,
   setTheme,
   online,
-  workosEnabled,
+  orgsEnabled,
 }: {
   whole: Snapshot | undefined;
   scoped: Snapshot | undefined;
@@ -320,13 +320,13 @@ function AppSidebar({
   theme: Theme;
   setTheme: (next: Theme) => void;
   online: number;
-  workosEnabled: boolean;
+  orgsEnabled: boolean;
 }) {
   const [project] = useProject();
   const { setOpenMobile } = useSidebar();
 
   const infraNav = INFRA_NAV.map((item) =>
-    item.to === "/org" && !workosEnabled ? { ...item, label: "Access & Tokens" } : item,
+    item.to === "/org" && !orgsEnabled ? { ...item, label: "Access & Tokens" } : item,
   );
 
   const reviewsToDecide = scoped
@@ -552,14 +552,14 @@ function AppearanceMenuSection({
   );
 }
 
-/** Which WorkOS organization the cockpit targets; switching moves to that org's ControllerDO. */
+/** Which organization the cockpit targets; switching moves to that org's ControllerDO. */
 function OrgPicker() {
   const { data: auth } = useAuthMe();
   const switchOrg = useSwitchOrganization();
   const navigate = useNavigate();
   const [, chooseProject] = useProject();
   const { setOpenMobile } = useSidebar();
-  if (!auth?.workosEnabled || !auth.organization) return null;
+  if (!auth?.orgsEnabled || !auth.organization) return null;
   const orgs = auth.organizations.length > 0 ? auth.organizations : [auth.organization];
   const items = [
     ...orgs.map((o) => ({ value: o.id, label: o.name })),
@@ -615,7 +615,7 @@ function AccountMenu({ theme, setTheme }: { theme: Theme; setTheme: (next: Theme
   const navigate = useNavigate();
   const { isMobile, setOpenMobile } = useSidebar();
 
-  if (!auth?.authenticated || !auth.workosEnabled) {
+  if (!auth?.authenticated || !auth.orgsEnabled) {
     const activeTheme = THEME_OPTIONS.find((o) => o.value === theme) ?? {
       value: "system" as const,
       label: "Auto",
@@ -652,7 +652,8 @@ function AccountMenu({ theme, setTheme }: { theme: Theme; setTheme: (next: Theme
     );
   }
 
-  const initials = (auth.user.name || auth.user.email || "U")
+  const orgName = auth.organization?.name ?? "";
+  const initials = (auth.user.login || "U")
     .split(/[\s@._-]+/)
     .filter(Boolean)
     .slice(0, 2)
@@ -668,7 +669,7 @@ function AccountMenu({ theme, setTheme }: { theme: Theme; setTheme: (next: Theme
               <SidebarMenuButton
                 size="lg"
                 className="h-10 rounded-lg px-2 hover:bg-sidebar-accent/80 group-data-[collapsible=icon]:size-8! group-data-[collapsible=icon]:justify-center"
-                tooltip={auth.user.email}
+                tooltip={auth.user.login}
               />
             }
           >
@@ -676,8 +677,8 @@ function AccountMenu({ theme, setTheme }: { theme: Theme; setTheme: (next: Theme
               {initials}
             </span>
             <div className="grid min-w-0 flex-1 text-left leading-tight group-data-[collapsible=icon]:hidden">
-              <span className="truncate text-[12px] font-medium text-foreground">{auth.user.name || auth.user.email}</span>
-              <span className="truncate font-mono text-[10px] text-muted-foreground">{auth.user.email}</span>
+              <span className="truncate text-[12px] font-medium text-foreground">{auth.user.login}</span>
+              <span className="truncate font-mono text-[10px] text-muted-foreground">{orgName}</span>
             </div>
             <ChevronsUpDown className="ml-auto size-3.5 shrink-0 text-faint group-data-[collapsible=icon]:hidden" />
           </DropdownMenuTrigger>
@@ -690,8 +691,8 @@ function AccountMenu({ theme, setTheme }: { theme: Theme; setTheme: (next: Theme
             <DropdownMenuGroup>
               <DropdownMenuLabel className="font-normal">
                 <div className="flex flex-col gap-0.5">
-                  <span className="truncate text-[12.5px] font-medium text-foreground">{auth.user.name || "Signed in"}</span>
-                  <span className="truncate font-mono text-[10.5px] text-muted-foreground">{auth.user.email}</span>
+                  <span className="truncate text-[12.5px] font-medium text-foreground">{auth.user.login}</span>
+                  <span className="truncate font-mono text-[10.5px] text-muted-foreground">{orgName}</span>
                 </div>
               </DropdownMenuLabel>
             </DropdownMenuGroup>
@@ -717,7 +718,7 @@ function AccountMenu({ theme, setTheme }: { theme: Theme; setTheme: (next: Theme
             <DropdownMenuSeparator />
             <AppearanceMenuSection theme={theme} setTheme={setTheme} />
             <DropdownMenuSeparator />
-            <DropdownMenuItem variant="destructive" onClick={() => void signOut()}>
+            <DropdownMenuItem variant="destructive" onClick={() => signOut()}>
               <LogOut className="size-4" />
               Sign out
             </DropdownMenuItem>

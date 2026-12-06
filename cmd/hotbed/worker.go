@@ -26,7 +26,7 @@ type workerCmd struct {
 type workerSetupCmd struct {
 	Controller        string   `arg:"" optional:"" env:"HOTBED_CONTROLLER" help:"The hotbed server (controller) HTTPS URL (or set HOTBED_CONTROLLER)."`
 	Token             string   `env:"HOTBED_TOKEN" help:"Bearer or org join token (hbj_...) for authenticating to the controller. If omitted and not signed in, starts one-time device login."`
-	Org               string   `name:"org" help:"Optional WorkOS organization ID to sign into when starting device login."`
+	Org               string   `name:"org" help:"Organization ID (org_...) the worker joins, when starting device login."`
 	Dir               string   `type:"path" help:"Base directory for worker state (default /var/lib/hotbed on Linux, ~/.hotbed on macOS)."`
 	User              string   `help:"Unix user commands run as (Linux default: SUDO_USER, or 'hotbed' created automatically when run as root)."`
 	DataDirs          []string `name:"data-dir" help:"Linux: cladefs data root directory (repeatable; default /var/lib/cladefsd)."`
@@ -59,18 +59,18 @@ func (c *workerSetupCmd) Exec(ctx context.Context, d deps) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		var opener func(context.Context, string) error
-		if runtime.GOOS == "darwin" && !isSSHSession(d.getenv) {
-			opener = d.openURL
-			if opener == nil {
-				opener = openDefaultBrowser
-			}
-		}
-		resp, err := cliauth.LoginDevice(ctx, base, strings.TrimSpace(c.Org), opener, d.stderr, d.http)
+		// Only a Mac sets itself up where its user sits; a Linux server prints the URL.
+		opener := browserOpener(d, runtime.GOOS != "darwin")
+		creds, err := cliauth.LoginDevice(ctx, base, opener, d.stderr, d.http)
 		if err != nil {
 			return nil, err
 		}
-		token = resp.AccessToken
+		if org := strings.TrimSpace(c.Org); org != "" {
+			if creds, err = cliauth.SwitchSession(ctx, base, creds.Session, org, d.http); err != nil {
+				return nil, err
+			}
+		}
+		token = creds.Session
 	}
 	res, err := setup.Provision(ctx, setup.ProvisionOptions{
 		Options: setup.Options{

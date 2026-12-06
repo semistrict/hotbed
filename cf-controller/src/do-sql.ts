@@ -24,7 +24,6 @@ export type DoSqlRpcResult = { ok: true; result: DoSqlResult } | { ok: false; er
 export const CONTROLLER_ADMIN_DENIED_TABLES: ReadonlySet<string> = new Set([
 	"git_credentials",
 	"cloudflare_credentials",
-	"signup_codes",
 	"kv_meta",
 ]);
 

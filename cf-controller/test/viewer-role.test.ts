@@ -7,26 +7,26 @@ import type { ControllerEnv } from "../src/controller-do.ts";
 function viewerCaller(orgId = "org_viewer_test"): CallerIdentity {
 	return {
 		role: "owner",
-		nodeId: "workos:user_viewer_1",
+		nodeId: "user:usr_viewer_1",
 		hostname: "viewer@acme.test",
 		login: "viewer@acme.test",
 		userId: "user_viewer_1",
 		orgId,
 		orgRole: "viewer",
-		authMethod: "workos-jwt",
+		authMethod: "bouncer-token",
 	};
 }
 
 function memberCaller(orgId = "org_viewer_test"): CallerIdentity {
 	return {
 		role: "owner",
-		nodeId: "workos:user_member_1",
+		nodeId: "user:usr_member_1",
 		hostname: "member@acme.test",
 		login: "member@acme.test",
 		userId: "user_member_1",
 		orgId,
 		orgRole: "member",
-		authMethod: "workos-jwt",
+		authMethod: "bouncer-token",
 	};
 }
 

@@ -1,5 +1,6 @@
-// The server-rendered sign-in pages (/auth/*): sign in, choose an
-// organization, enter a sign-up code. Each is one dark card on one shell.
+// The server-rendered pages under /auth that Bouncer does not serve: the
+// owner-token sign-in (a controller without Bouncer) and choosing or creating
+// an organization. Each is one dark card on one shell.
 import { escapeHtml } from "./encoding.ts";
 
 const BASE_CSS = `
@@ -46,23 +47,8 @@ function returnToInput(returnTo?: string): string {
 	return `<input type="hidden" name="return_to" value="${escapeHtml(returnTo || "/")}" />`;
 }
 
-export function renderLoginPage(error?: string, workosEnabled = false, returnTo = "/"): string {
-	if (workosEnabled) {
-		const googleHref =
-			returnTo && returnTo !== "/"
-				? `/auth/login?return_to=${encodeURIComponent(returnTo)}`
-				: "/auth/login";
-		return cardPage({
-			title: "hotbed cockpit — sign in",
-			maxWidth: 360,
-			card: `<div class="card">
-  <h1>hotbed cockpit</h1>
-  <p class="sub">Sign in with your Google account to continue.</p>
-  ${errorLine(error)}
-  <a href="${escapeHtml(googleHref)}" class="primary">Sign in with Google</a>
-</div>`,
-		});
-	}
+/** The owner-token sign-in of a controller without Bouncer. */
+export function renderLoginPage(error?: string, returnTo = "/"): string {
 	return cardPage({
 		title: "hotbed cockpit — sign in",
 		maxWidth: 360,
@@ -77,34 +63,28 @@ export function renderLoginPage(error?: string, workosEnabled = false, returnTo 
 	});
 }
 
-export function renderOrgPickerPage(opts: {
-	email: string;
-	organizations: Array<{ id: string; name: string; role?: string }>;
-	pendingSelection?: boolean;
+/**
+ * Choose one of the organizations a signed-in user belongs to (Bouncer's
+ * /auth/switch-org re-scopes the session), or create one.
+ */
+export function renderOrgsPage(opts: {
+	login: string;
+	organizations: Array<{ id: string; name: string; role: string }>;
 	error?: string;
 	returnTo?: string;
 }): string {
-	const actionPath = opts.pendingSelection ? "/auth/org/select-pending" : "/auth/org/switch";
 	const orgButtons = opts.organizations
 		.map(
-			(o) => `<form method="POST" action="${actionPath}" class="org-row">
+			(o) => `<form method="POST" action="/auth/switch-org" class="org-row">
   <input type="hidden" name="organization_id" value="${escapeHtml(o.id)}" />
   ${returnToInput(opts.returnTo)}
   <button type="submit" class="org-btn">
     <span class="org-name">${escapeHtml(o.name)}</span>
-    <span class="org-meta">${escapeHtml(o.role || "member")} · ${escapeHtml(o.id)}</span>
+    <span class="org-meta">${escapeHtml(o.role)} · ${escapeHtml(o.id)}</span>
   </button>
 </form>`,
 		)
 		.join("\n");
-	const createSection = opts.pendingSelection
-		? ""
-		: `<div class="divider"><span>or create a new organization</span></div>
-<form method="POST" action="/auth/org/create">
-  ${returnToInput(opts.returnTo)}
-  <input type="text" name="name" placeholder="Organization name (e.g. Acme)" maxlength="100" required />
-  <button type="submit" class="primary">Create organization</button>
-</form>`;
 	return cardPage({
 		title: "hotbed — select organization",
 		maxWidth: 440,
@@ -118,70 +98,16 @@ export function renderOrgPickerPage(opts: {
   .divider::before,.divider::after{content:"";flex:1;height:1px;background:#1f2430}`,
 		card: `<div class="card">
   <h1>Choose an organization</h1>
-  <p class="sub">${opts.email ? `Signed in as ${escapeHtml(opts.email)}. ` : ""}Each organization runs its own isolated hotbed cluster.</p>
+  <p class="sub">${opts.login ? `Signed in as ${escapeHtml(opts.login)}. ` : ""}Each organization runs its own isolated hotbed cluster.</p>
   ${errorLine(opts.error)}
   ${orgButtons || `<p class="sub">You don't belong to an organization yet. Create one below to start your cluster.</p>`}
-  ${createSection}
-  ${SIGN_OUT_FOOTER}
-</div>`,
-	});
-}
-
-export function renderSignupCodePage(opts: {
-	email: string;
-	error?: string;
-	returnTo?: string;
-}): string {
-	return cardPage({
-		title: "hotbed — sign-up code",
-		maxWidth: 440,
-		css: `
-  input[name=code]{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.04em}`,
-		card: `<div class="card">
-  <h1>Enter sign-up code</h1>
-  <p class="sub">${opts.email ? `Signed in with Google as ${escapeHtml(opts.email)}. ` : ""}New hotbed accounts require a sign-up code to continue.</p>
-  ${errorLine(opts.error)}
-  <form method="POST" action="/auth/signup-code">
+  <div class="divider"><span>or create a new organization</span></div>
+  <form method="POST" action="/auth/org/create">
     ${returnToInput(opts.returnTo)}
-    <input type="text" name="code" placeholder="Sign-up code" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" autofocus required />
-    <button type="submit" class="primary">Continue</button>
+    <input type="text" name="name" placeholder="Organization name (e.g. Acme)" maxlength="100" required />
+    <button type="submit" class="primary">Create organization</button>
   </form>
   ${SIGN_OUT_FOOTER}
-</div>`,
-	});
-}
-
-export function renderDeviceCodePage(opts: { code?: string; error?: string }): string {
-	return cardPage({
-		title: "hotbed — authorize CLI",
-		maxWidth: 400,
-		css: `
-  input[name=code]{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:18px;letter-spacing:.12em;text-align:center;text-transform:uppercase}`,
-		card: `<div class="card">
-  <h1>Authorize hotbed CLI</h1>
-  <p class="sub">Confirm the one-time code shown in your terminal, then sign in with Google.</p>
-  ${errorLine(opts.error)}
-  <form method="POST" action="/auth/device">
-    <input type="text" name="code" value="${escapeHtml(opts.code || "")}" placeholder="XXXX-XXXX" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" autofocus required />
-    <button type="submit" class="primary">Continue with Google</button>
-  </form>
-</div>`,
-	});
-}
-
-export function renderDeviceCompletePage(opts: {
-	email: string;
-	organizationName?: string;
-}): string {
-	const who = opts.organizationName
-		? `${escapeHtml(opts.email)} (${escapeHtml(opts.organizationName)})`
-		: escapeHtml(opts.email);
-	return cardPage({
-		title: "hotbed — CLI signed in",
-		maxWidth: 400,
-		card: `<div class="card">
-  <h1>CLI signed in</h1>
-  <p class="sub">Signed in as ${who}. You can close this tab and return to your terminal.</p>
 </div>`,
 	});
 }

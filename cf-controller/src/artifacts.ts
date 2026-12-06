@@ -1,15 +1,14 @@
 import { isOrgAdminCaller } from "./auth.ts";
 import { normalizeArtifactKey } from "./builds.ts";
 import type { ControllerEnv } from "./controller-do.ts";
-import { isWorkOSEnabled } from "./workos.ts";
-import { edgeCaller, resolveEdgeRouting, withSetCookie } from "./workos-routes.ts";
+import { edgeCaller, resolveEdgeRouting, withSetCookie } from "./auth-routes.ts";
 
 async function authorizeArtifactWrite(
 	request: Request,
 	url: URL,
 	env: ControllerEnv,
-): Promise<{ ok: true; setCookie?: string } | { ok: false; response: Response }> {
-	let setCookie: string | undefined;
+): Promise<{ ok: true; setCookie?: string[] } | { ok: false; response: Response }> {
+	let setCookie: string[] | undefined;
 	try {
 		const routing = await resolveEdgeRouting(request, url, env, {
 			allowTopLevelNavigate: false,
@@ -37,7 +36,7 @@ async function authorizeArtifactWrite(
 				),
 			};
 		}
-		if (isWorkOSEnabled(env) && routing.doName !== "default" && !routing.globalAdmin) {
+		if (routing.doName !== "default" && !routing.globalAdmin) {
 			return {
 				ok: false,
 				response: withSetCookie(

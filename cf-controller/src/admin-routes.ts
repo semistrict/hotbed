@@ -1,24 +1,16 @@
 // /admin/* REST routes, served inside ControllerDO: minting worker tokens,
-// an organization's join tokens and personal API tokens, and the default
-// organization's sign-up codes.
-import {
-	INTERNAL_DEFAULT_DO_HEADER,
-	INTERNAL_GLOBAL_ADMIN_HEADER,
-	INTERNAL_ORG_HEADER,
-	sha256Hex,
-	type CallerIdentity,
-} from "./auth.ts";
+// and an organization's join tokens and personal API tokens.
+import { sha256Hex, type CallerIdentity } from "./auth.ts";
 import { decodePathSegment } from "./encoding.ts";
 import { ErrorCode, fromUnknownError, type HotbedErrorCode } from "./errors.ts";
 import { randomHex } from "./ids.ts";
 import type { TokenStore } from "./store/tokens.ts";
-import { formatOrgToken } from "./workos.ts";
+import { formatOrgToken } from "./orgs.ts";
 
 export interface AdminRouteDeps {
 	tokens: TokenStore;
 	/** The organization the controller is bound to ("" when not yet bound). */
 	orgId(): string;
-	defaultOrgId: string;
 	now(): number;
 	authenticate(request: Request): Promise<CallerIdentity>;
 }
@@ -75,7 +67,6 @@ function matchRoute(pathname: string, method: string): Route | null {
 	for (const [prefix, route] of [
 		["/admin/join-tokens", joinTokens],
 		["/admin/api-tokens", apiTokens],
-		["/admin/signup-codes", signupCodes],
 	] as const) {
 		if (pathname === prefix || pathname.startsWith(`${prefix}/`)) return route;
 	}
@@ -219,7 +210,7 @@ async function apiTokens(
 			id,
 			name,
 			userId: caller.userId,
-			email: caller.login,
+			login: caller.login,
 			orgRole: caller.orgRole || "member",
 			createdAt: nowMs,
 			expiresAt,
@@ -241,85 +232,6 @@ async function apiTokens(
 		}
 		deps.tokens.revokeApiToken(id, deps.now());
 		return Response.json({ ok: true, id });
-	}
-	return methodNotAllowed();
-}
-
-/** GET/POST /admin/signup-codes, DELETE /admin/signup-codes/:code: the default organization's sign-up codes. */
-async function signupCodes(
-	request: Request,
-	pathname: string,
-	caller: CallerIdentity,
-	deps: AdminRouteDeps,
-): Promise<Response> {
-	const edgeGlobalAdmin = request.headers.get(INTERNAL_GLOBAL_ADMIN_HEADER) === "1";
-	const isGlobalAdmin =
-		caller.role === "owner" &&
-		(edgeGlobalAdmin ||
-			caller.authMethod === "bearer" ||
-			(Boolean(deps.defaultOrgId) &&
-				caller.orgId === deps.defaultOrgId &&
-				(caller.orgRole === "admin" || caller.orgRole === "owner")));
-	if (!isGlobalAdmin) {
-		return fail(
-			ErrorCode.NotAuthorized,
-			"cluster owner or default-organization admin required",
-			403,
-		);
-	}
-	// `/auth/signup-code` redeems codes in the default DO only; a code
-	// written to an organization's DO (OWNER_TOKEN + X-Hotbed-Org-Id)
-	// would be accepted here and never honored.
-	const isDefaultDo = request.headers.get(INTERNAL_DEFAULT_DO_HEADER) === "1";
-	const boundOrgId = deps.orgId() || (request.headers.get(INTERNAL_ORG_HEADER) ?? "").trim();
-	if (!isDefaultDo && boundOrgId) {
-		return fail(
-			ErrorCode.InvalidArgs,
-			`sign-up codes live in the default organization, not ${boundOrgId}`,
-			400,
-			"omit X-Hotbed-Org-Id when managing sign-up codes",
-		);
-	}
-	const collection = pathname === "/admin/signup-codes";
-	if (collection && request.method === "GET") {
-		return Response.json({
-			codes: deps.tokens.listSignupCodes(),
-			approvedUsersCount: deps.tokens.countApprovedUsers(),
-		});
-	}
-	if (collection && request.method === "POST") {
-		const body = await jsonBody<{ code?: string; label?: string; maxUses?: number | null }>(
-			request,
-		);
-		const code = (body.code ?? "").trim().toUpperCase();
-		if (code.length < 3 || code.length > 64 || /\s/.test(code)) {
-			return fail(
-				ErrorCode.InvalidArgs,
-				"sign-up code must be 3-64 non-whitespace characters",
-				400,
-			);
-		}
-		const label = (body.label ?? "").trim().slice(0, 100);
-		let maxUses: number | null = null;
-		if (body.maxUses !== undefined && body.maxUses !== null) {
-			if (typeof body.maxUses !== "number" || !Number.isInteger(body.maxUses) || body.maxUses < 1) {
-				return fail(ErrorCode.InvalidArgs, "maxUses must be a positive integer", 400);
-			}
-			maxUses = body.maxUses;
-		}
-		const nowMs = deps.now();
-		deps.tokens.putSignupCode({ code, label, maxUses, createdAt: nowMs });
-		return Response.json({ code, label, maxUses, createdAt: nowMs }, { status: 201 });
-	}
-	if (!collection && request.method === "DELETE") {
-		const code = decodePathSegment(pathname.slice("/admin/signup-codes/".length));
-		if (code === null || !code) {
-			return fail(ErrorCode.InvalidArgs, "valid sign-up code is required", 400);
-		}
-		if (!deps.tokens.revokeSignupCode(code, deps.now())) {
-			return fail(ErrorCode.NotFound, `no sign-up code ${code}`, 404);
-		}
-		return Response.json({ ok: true, code: code.toUpperCase() });
 	}
 	return methodNotAllowed();
 }

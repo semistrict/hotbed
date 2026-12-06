@@ -43,7 +43,7 @@ describe("TenantRegistryDO global cladefs tenant assignment", () => {
 		expect(await reg.assignTenant("default", { isDefault: true })).toBe("0");
 		expect(await reg.assignTenant("org_other", { isDefault: false })).toBe("1");
 
-		// Later WorkOS DEFAULT_ORG_ID binds the default cluster to a real org ID -> keeps tenant 0.
+		// Later DEFAULT_ORG_ID binds the default cluster to a real org ID -> keeps tenant 0.
 		expect(await reg.assignTenant("org_real_default", { isDefault: true })).toBe("0");
 		expect(await reg.getTenant("org_real_default")).toBe("0");
 		expect(await reg.getTenant("default")).toBeNull();

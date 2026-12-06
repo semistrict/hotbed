@@ -28,9 +28,9 @@ vi.mock("../lib/auth", async (importOriginal) => ({
   useAuthMe: () => ({
     data: {
       authenticated: true,
-      authMethod: "workos-cookie",
-      workosEnabled: true,
-      user: { id: "user_bob", email: "bob@acme.test", firstName: "Bob", lastName: "M", name: "Bob M" },
+      authMethod: "bouncer-cookie",
+      orgsEnabled: true,
+      user: { id: "user_bob", login: "bob", name: "bob" },
       organization: { id: "org_acme", name: "Acme", role: mockRole },
       organizations: [{ id: "org_acme", name: "Acme", role: mockRole }],
     },
@@ -40,36 +40,30 @@ vi.mock("../lib/auth", async (importOriginal) => ({
       organization: { id: "org_acme", name: "Acme", role: mockRole },
       members: [
         {
-          membershipId: "om_alice",
-          userId: "user_alice",
-          email: "alice@acme.test",
-          firstName: "Alice",
-          lastName: "A",
-          name: "Alice A",
+          id: "om_alice",
+          userId: "usr_alice",
           role: "admin",
           status: "active",
-          createdAt: "2026-01-01T00:00:00Z",
+          you: false,
+          createdAt: 1767225600000,
         },
         {
-          membershipId: "om_bob",
-          userId: "user_bob",
-          email: "bob@acme.test",
-          firstName: "Bob",
-          lastName: "M",
-          name: "Bob M",
+          id: "om_bob",
+          userId: "usr_bob",
           role: mockRole,
           status: "active",
-          createdAt: "2026-01-02T00:00:00Z",
+          you: true,
+          createdAt: 1767312000000,
         },
       ],
       invitations: [
         {
           id: "inv_1",
-          email: "cfo@acme.test",
+          hint: "c***@acme.test",
           state: "pending",
           role: "admin",
-          expiresAt: "2026-12-01T00:00:00Z",
-          createdAt: "2026-11-01T00:00:00Z",
+          expiresAt: 1796083200000,
+          createdAt: 1793491200000,
         },
       ],
     },
@@ -125,6 +119,15 @@ describe("OrganizationPage RBAC gating", () => {
     expect(html.includes(">Revoke<")).toBe(false);
   });
 
+  it("shows members by login (the signed-in user) or Bouncer ID, and invitations by their masked hint", () => {
+    mockRole = "admin";
+    const html = renderOrgPage();
+    expect(html).toContain("usr_alice");
+    expect(html).toContain("bob");
+    expect(html).toContain("(you)");
+    expect(html).toContain("c***@acme.test");
+  });
+
   it("shows invite form, remove-member, and revoke-invitation controls for org admins", () => {
     mockRole = "admin";
     const html = renderOrgPage();
@@ -138,7 +141,7 @@ describe("OrganizationPage RBAC gating", () => {
     mockRole = "viewer";
     mockJoinTokensState = {
       data: {
-        tokens: [{ id: "jt_1", label: "box", createdBy: "alice@acme.test", createdAt: 1700000000000 }],
+        tokens: [{ id: "jt_1", label: "box", createdBy: "alice", createdAt: 1700000000000 }],
       },
       isLoading: false,
       error: null,

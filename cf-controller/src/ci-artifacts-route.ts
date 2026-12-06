@@ -4,14 +4,13 @@ import type { ControllerEnv } from "./controller-do.ts";
 const SEGMENT_RE = /^[a-zA-Z0-9._-]{1,128}$/;
 const TOKEN_PREFIX = "ci-art-v1";
 
+/** The HMAC key of run-scoped CI artifact tokens: the CI_ARTIFACT_SECRET secret. */
 export function ciArtifactSigningSecret(env: {
-	WORKOS_COOKIE_PASSWORD?: string;
-	WORKOS_API_KEY?: string;
+	CI_ARTIFACT_SECRET?: string;
 	TEST_HARNESS?: string;
 }): string {
 	return (
-		(env.WORKOS_COOKIE_PASSWORD ?? "").trim() ||
-		(env.WORKOS_API_KEY ?? "").trim() ||
+		(env.CI_ARTIFACT_SECRET ?? "").trim() ||
 		(env.TEST_HARNESS === "1" ? "hotbed-ci-test-secret" : "")
 	);
 }

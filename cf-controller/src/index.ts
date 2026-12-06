@@ -1,3 +1,4 @@
+import { WELL_KNOWN_BOUNCER_PATH } from "@bouncer/client";
 import { handleAdminAgentRoute } from "./admin-agent-routes.ts";
 import { handleArtifactWriteRoute } from "./artifacts.ts";
 import { stripInternalAuthHeaders } from "./auth.ts";
@@ -28,14 +29,13 @@ import {
 	workerTunnelDoName,
 } from "./worker-tunnel-do.ts";
 import { handleWorkerSetupScript } from "./worker-setup-script.ts";
-import { clearWorkOSSessionCookie } from "./workos.ts";
 import {
 	attachInternalAuth,
 	edgeCaller,
 	handleAuthRoute,
 	resolveEdgeRouting,
 	withSetCookie,
-} from "./workos-routes.ts";
+} from "./auth-routes.ts";
 
 export { CommandDO, ControllerDO, TenantRegistryDO, WorkerDO, WorkerTunnelDO };
 
@@ -186,8 +186,9 @@ export default {
 			return servePublicBuildAsset(Number(parts[0]), parts[1], env, request.method);
 		}
 
-		// 2. Authentication, WorkOS OAuth, CLI auth, and organization management routes.
-		if (url.pathname.startsWith("/auth/")) {
+		// 2. Sign-in (Bouncer's routes and /.well-known/bouncer.json), who-am-I, and
+		// organization management.
+		if (url.pathname.startsWith("/auth/") || url.pathname === WELL_KNOWN_BOUNCER_PATH) {
 			const authRes = await handleAuthRoute(request, url, env);
 			if (authRes) return authRes;
 		}
@@ -360,14 +361,12 @@ export default {
 		// 4. Gate Cockpit UI static assets at the edge without waking ControllerDO.
 		let authed = false;
 		let needsOrgSelection = false;
-		let setCookie: string | undefined;
-		let clearWosCookie = false;
+		let setCookie: string[] = [];
 		try {
 			const routing = await resolveEdgeRouting(request, url, env, {
 				allowTopLevelNavigate: true,
 			});
 			setCookie = routing.setCookie;
-			clearWosCookie = Boolean(routing.clearWorkOSCookie);
 			needsOrgSelection = Boolean(routing.needsOrgSelection);
 			if (!needsOrgSelection) {
 				const caller = await edgeCaller(request, env, routing, { allowTopLevelNavigate: true });
@@ -393,17 +392,15 @@ export default {
 		}
 
 		if (!authed) {
-			const clearCookie = clearWosCookie
-				? clearWorkOSSessionCookie(url.protocol === "https:")
-				: undefined;
+			// setCookie clears a Bouncer session that has ended.
 			if (request.method === "GET" && acceptsHtml(request)) {
 				const loginUrl = new URL("/auth/login", url);
 				if (url.pathname !== "/" || url.search) {
 					loginUrl.searchParams.set("return_to", `${url.pathname}${url.search}`);
 				}
-				return withSetCookie(Response.redirect(loginUrl.toString(), 302), clearCookie);
+				return withSetCookie(Response.redirect(loginUrl.toString(), 302), setCookie);
 			}
-			return withSetCookie(new Response("Authentication required", { status: 401 }), clearCookie);
+			return withSetCookie(new Response("Authentication required", { status: 401 }), setCookie);
 		}
 
 		if (env.ASSETS) {

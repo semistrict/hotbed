@@ -39,6 +39,8 @@ import m0036 from "./0036_lying_jack_power.sql";
 import m0037 from "./0037_fair_magus.sql";
 import m0038 from "./0038_cooing_saracen.sql";
 import m0039 from "./0039_quiet_havok.sql";
+import m0040 from "./0040_blue_virginia_dare.sql";
+import m0041 from "./0041_api_tokens_login.sql";
 
 export default {
 	journal,
@@ -83,5 +85,7 @@ export default {
 		m0037,
 		m0038,
 		m0039,
+		m0040,
+		m0041,
 	},
 };

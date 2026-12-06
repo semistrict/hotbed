@@ -20,13 +20,13 @@ import {
 
 const caller: CallerIdentity = {
 	role: "owner",
-	nodeId: "workos:ramon@echophase.com",
+	nodeId: "user:ramon@echophase.com",
 	hostname: "ramon@echophase.com",
 	login: "ramon@echophase.com",
 	userId: "user_snapshot_cost",
 	orgId: "org_snapshot_cost",
 	orgRole: "admin",
-	authMethod: "workos-jwt",
+	authMethod: "bouncer-token",
 };
 
 /** Asks the ControllerDO for a snapshot, counting the SQLite rows each statement reads. */

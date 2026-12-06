@@ -55,7 +55,8 @@ export const apiTokens = sqliteTable(
 		tokenHash: text("token_hash").notNull().unique(),
 		name: text("name").notNull(),
 		userId: text("user_id").notNull(),
-		email: text("email").notNull(),
+		// The name the owner was shown by when they minted it (their Hotbed login).
+		login: text("login").notNull(),
 		orgRole: text("org_role").notNull().default("member"),
 		createdAt: integer("created_at").notNull(),
 		lastUsedAt: integer("last_used_at"),
@@ -691,30 +692,6 @@ export const workerConfigs = sqliteTable("worker_configs", {
 	updatedAt: integer("updated_at").notNull(),
 	updatedBy: text("updated_by").notNull().default(""),
 });
-
-export const signupCodes = sqliteTable(
-	"signup_codes",
-	{
-		code: text("code").primaryKey(),
-		label: text("label").notNull().default(""),
-		maxUses: integer("max_uses"),
-		useCount: integer("use_count").notNull().default(0),
-		createdAt: integer("created_at").notNull(),
-		revokedAt: integer("revoked_at"),
-	},
-	(t) => [index("signup_codes_created").on(t.createdAt)],
-);
-
-export const approvedUsers = sqliteTable(
-	"approved_users",
-	{
-		userId: text("user_id").primaryKey(),
-		email: text("email").notNull().default(""),
-		signupCode: text("signup_code").notNull().default(""),
-		approvedAt: integer("approved_at").notNull(),
-	},
-	(t) => [index("approved_users_at").on(t.approvedAt)],
-);
 
 export const baseFreshens = sqliteTable(
 	"base_freshens",

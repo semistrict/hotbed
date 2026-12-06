@@ -12,9 +12,9 @@ afterEach(() => vi.unstubAllGlobals());
 describe("fetchJson", () => {
   it("sends the session cookie and a JSON body, and returns the parsed answer", async () => {
     const fetchMock = respond(200, '{"ok":true}');
-    await expect(fetchJson("/auth/org/switch", { method: "POST", body: '{"id":"o1"}' })).resolves.toEqual({ ok: true });
+    await expect(fetchJson("/auth/switch-org", { method: "POST", body: '{"id":"o1"}' })).resolves.toEqual({ ok: true });
     const [path, init] = fetchMock.mock.calls[0]!;
-    expect(path).toBe("/auth/org/switch");
+    expect(path).toBe("/auth/switch-org");
     expect(init?.credentials).toBe("same-origin");
     const headers = new Headers(init?.headers);
     expect(headers.get("Accept")).toBe("application/json");

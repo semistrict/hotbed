@@ -32,17 +32,14 @@ CTRL="${HOTBED_CONTROLLER:-}"
 TOKEN="${HOTBED_TOKEN:-}"
 
 if [[ -z "$TOKEN" || -z "$CTRL" ]]; then
-  # Refresh any expiring WorkOS JWT before reading ~/.hotbed/auth.json.
+  # The bearer hotbed itself sends (HOTBED_TOKEN, the `hotbed login` session renewed when due,
+  # or ~/.hotbed/token), and the controller it goes to.
   if command -v hotbed >/dev/null 2>&1; then
-    hotbed nodes >/dev/null 2>&1 || true
-  fi
-  AUTH_FILE="${HOME}/.hotbed/auth.json"
-  if [[ -f "$AUTH_FILE" ]]; then
     if [[ -z "$CTRL" ]]; then
-      CTRL="$(jq -r '.defaultController // empty' "$AUTH_FILE")"
+      CTRL="$(hotbed token --jq .controller 2>/dev/null || true)"
     fi
-    if [[ -z "$TOKEN" && -n "$CTRL" ]]; then
-      TOKEN="$(jq -r --arg c "$CTRL" '.controllers[$c].accessToken // empty' "$AUTH_FILE")"
+    if [[ -z "$TOKEN" ]]; then
+      TOKEN="$(HOTBED_CONTROLLER="${CTRL}" hotbed token --jq .token 2>/dev/null || true)"
     fi
   fi
   if [[ -z "$TOKEN" && -f "${HOME}/.hotbed/token" ]]; then

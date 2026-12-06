@@ -1,19 +1,8 @@
-import { bytesToHex } from "./ids.ts";
+import { isBouncerEnabled, type BouncerEnv } from "./bouncer.ts";
+import { base64UrlDecode } from "./encoding.ts";
 import { ErrorCode, hotbedError } from "./errors.ts";
-import {
-	authenticateWithRefreshToken,
-	base64UrlDecode,
-	getOrganization,
-	isWorkOSEnabled,
-	makeWorkOSSessionCookie,
-	sealPayload,
-	unsealPayload,
-	verifyWorkOSAccessToken,
-	WORKOS_SESSION_COOKIE,
-	type VerifiedWorkOSClaims,
-	type WorkOSEnv,
-	type WorkOSSessionPayload,
-} from "./workos.ts";
+import { bytesToHex } from "./ids.ts";
+import type { OrgEnv } from "./orgs.ts";
 
 export interface CallerIdentity {
 	role: "owner" | "worker";
@@ -30,8 +19,8 @@ export interface CallerIdentity {
 		| "api-token"
 		| "cookie"
 		| "cf-access"
-		| "workos-jwt"
-		| "workos-cookie";
+		| "bouncer-token"
+		| "bouncer-cookie";
 	/** The org join token (jt_...) a join-token caller authenticated with. */
 	joinTokenId?: string;
 }
@@ -40,7 +29,7 @@ export interface CallerIdentity {
  * Reports whether caller is authorized to mutate organization-level settings,
  * worker configuration, host upgrades, and git credentials.
  *
- * Workers and non-admin WorkOS org members (`orgRole === "member"`) are denied;
+ * Workers and non-admin org members (`orgRole === "member"` or `"viewer"`) are denied;
  * org admins/owners and single-tenant owner callers are permitted.
  */
 export function isOrgAdminCaller(caller: CallerIdentity): boolean {
@@ -48,7 +37,7 @@ export function isOrgAdminCaller(caller: CallerIdentity): boolean {
 	return !caller.orgRole || caller.orgRole === "admin" || caller.orgRole === "owner";
 }
 
-export interface AuthEnv extends WorkOSEnv {
+export interface AuthEnv extends BouncerEnv, OrgEnv {
 	OWNER_TOKEN?: string;
 	JOIN_TOKEN?: string;
 	CLUSTER_OWNER?: string;
@@ -62,7 +51,7 @@ export interface TokenStoreLookup {
 	findApiToken?(
 		tokenHash: string,
 		nowMs: number,
-	): { id: string; name: string; userId: string; email: string; orgRole: string } | null;
+	): { id: string; name: string; userId: string; login: string; orgRole: string } | null;
 }
 
 export const NOOP_TOKEN_LOOKUP: TokenStoreLookup = {
@@ -72,8 +61,8 @@ export const NOOP_TOKEN_LOOKUP: TokenStoreLookup = {
 };
 
 /**
- * Internal headers injected by the Worker edge (`index.ts`) after cryptographic
- * WorkOS authentication and stripped from all untrusted incoming requests.
+ * Internal headers injected by the Worker edge (`index.ts`) after it verifies
+ * a Bouncer session, and stripped from all untrusted incoming requests.
  */
 export const INTERNAL_AUTH_HEADER = "X-Hotbed-Internal-Auth";
 export const INTERNAL_ORG_HEADER = "X-Hotbed-Internal-Org";
@@ -132,6 +121,33 @@ export function clearSessionCookie(secure: boolean): string {
 	return attrs.join("; ");
 }
 
+/**
+ * Whether name is one of the controller's sign-in cookies: Hotbed's own
+ * (hotbed_*) or Bouncer's (bouncer_*, maybe __Host- or __Secure- prefixed).
+ * By prefix, so a cookie the SDK or Hotbed adds later is covered too.
+ */
+export function isControllerAuthCookie(name: string): boolean {
+	const bare = name.replace(/^__(Host|Secure)-/, "");
+	return bare.startsWith("hotbed_") || bare.startsWith("bouncer_");
+}
+
+/**
+ * cookieHeader without the controller's sign-in cookies, for a request the
+ * controller forwards to a workspace (/proxy/*) on its own origin: they would
+ * let the workspace act as the user.
+ */
+export function stripControllerAuthCookies(cookieHeader: string): string {
+	const kept: string[] = [];
+	for (const part of cookieHeader.split(";")) {
+		const trimmed = part.trim();
+		if (!trimmed) continue;
+		const eq = trimmed.indexOf("=");
+		const name = (eq >= 0 ? trimmed.slice(0, eq) : trimmed).trim();
+		if (!isControllerAuthCookie(name)) kept.push(trimmed);
+	}
+	return kept.join("; ");
+}
+
 export function getCookie(req: Request, name: string): string | null {
 	const header = req.headers.get("Cookie");
 	if (!header) return null;
@@ -171,168 +187,6 @@ export function clientIp(req: Request): string | undefined {
 
 export function clientUa(req: Request): string | undefined {
 	return req.headers.get("User-Agent") ?? undefined;
-}
-
-// ---- WorkOS callers --------------------------------------------------------
-// The one place a WorkOS access token or sealed session cookie becomes a
-// CallerIdentity, for authenticateRequest inside ControllerDO and for the
-// edge (workos-routes.ts resolveEdgeRouting and the /auth/org* routes).
-
-/** Refresh a session's access token once it expires within this. */
-const REFRESH_MARGIN_MS = 60_000;
-
-/**
- * The caller verified WorkOS claims name: a member of the organization they
- * select. A token's caller (a CLI or agent) may name its node in headers; a
- * browser session's may not.
- */
-export function workosCaller(
-	req: Request,
-	claims: VerifiedWorkOSClaims,
-	how: { authMethod: "workos-jwt" | "workos-cookie"; login?: string },
-): CallerIdentity {
-	const header = (name: string) => (req.headers.get(name) ?? "").trim();
-	const login = how.login || claims.email || claims.sub;
-	const token = how.authMethod === "workos-jwt";
-	return {
-		role: "owner",
-		nodeId: (token && header("X-Hotbed-Node-Id")) || `workos:${claims.sub}`,
-		hostname: header("X-Hotbed-Host") || login,
-		login,
-		userId: claims.sub,
-		orgId: claims.orgId,
-		orgRole: claims.role || "member",
-		authMethod: how.authMethod,
-	};
-}
-
-/** Throws unless claims select an organization, and expectedOrgId's when one is given. */
-export function requireWorkOSOrg(
-	claims: VerifiedWorkOSClaims,
-	expectedOrgId: string,
-	of: "token" | "session",
-): void {
-	if (!claims.orgId) {
-		throw of === "token"
-			? hotbedError(
-					ErrorCode.NotAuthorized,
-					"this WorkOS token has no active organization selected",
-				).withSuggestion(
-					"select or create an organization: `hotbed org switch`, `hotbed org create`, or the Cockpit",
-				)
-			: hotbedError(
-					ErrorCode.NotAuthorized,
-					"no active organization selected for this session",
-				).withSuggestion("visit /auth/orgs to choose or create an organization");
-	}
-	if (expectedOrgId && claims.orgId !== expectedOrgId) {
-		throw hotbedError(
-			ErrorCode.NotAuthorized,
-			`organization mismatch: ${of} belongs to ${claims.orgId}, not ${expectedOrgId}`,
-		);
-	}
-}
-
-/**
- * The caller a WorkOS access token (a bearer) names, or null when it is no
- * valid WorkOS token. Throws when it is valid but selects no organization,
- * or another than expectedOrgId.
- */
-export async function verifyWorkOSBearer(
-	req: Request,
-	bearer: string,
-	env: WorkOSEnv,
-	opts: { nowMs?: number; expectedOrgId?: string } = {},
-): Promise<CallerIdentity | null> {
-	const claims = await verifyWorkOSAccessToken(bearer, env, opts.nowMs);
-	if (!claims) return null;
-	requireWorkOSOrg(claims, opts.expectedOrgId ?? "", "token");
-	return workosCaller(req, claims, { authMethod: "workos-jwt" });
-}
-
-export interface VerifiedWorkOSSession {
-	session: WorkOSSessionPayload;
-	claims: VerifiedWorkOSClaims;
-	/** The refreshed session's cookie, to set on the response. */
-	setCookie?: string;
-}
-
-/**
- * The request's sealed WorkOS session cookie, verified: null when there is
- * none or its access token no longer verifies. Throws on a cross-site
- * request (CSRF). With refresh, an access token that has expired or soon
- * will is refreshed, and the new session returned with its cookie.
- */
-export async function verifyWorkOSSession(
-	req: Request,
-	env: WorkOSEnv,
-	opts: { allowTopLevelNavigate?: boolean; refresh?: boolean; nowMs?: number } = {},
-): Promise<VerifiedWorkOSSession | null> {
-	if (!isWorkOSEnabled(env)) return null;
-	const raw = getCookie(req, WORKOS_SESSION_COOKIE);
-	if (!raw) return null;
-	const session = await unsealPayload<WorkOSSessionPayload>(env, "session", raw);
-	if (!session?.accessToken) return null;
-	const csrfErr = checkSameOrigin(req, { allowTopLevelNavigate: opts.allowTopLevelNavigate });
-	if (csrfErr) throw hotbedError(ErrorCode.NotAuthorized, csrfErr);
-
-	const nowMs = opts.nowMs ?? Date.now();
-	const claims = await verifyWorkOSAccessToken(session.accessToken, env, nowMs);
-	if (opts.refresh && session.refreshToken && (!claims || claims.exp - nowMs < REFRESH_MARGIN_MS)) {
-		const refreshed = await refreshWorkOSSession(req, env, session);
-		if (refreshed) {
-			const secure = new URL(req.url).protocol === "https:";
-			const sealed = await sealPayload(env, "session", refreshed.session);
-			return { ...refreshed, setCookie: makeWorkOSSessionCookie(sealed, secure) };
-		}
-	}
-	return claims ? { session, claims } : null;
-}
-
-/** session with a fresh access token, or null when WorkOS refuses its refresh token. */
-async function refreshWorkOSSession(
-	req: Request,
-	env: WorkOSEnv,
-	session: WorkOSSessionPayload,
-): Promise<{ session: WorkOSSessionPayload; claims: VerifiedWorkOSClaims } | null> {
-	try {
-		const refreshed = await authenticateWithRefreshToken(env, {
-			refreshToken: session.refreshToken,
-			organizationId: session.organizationId || undefined,
-			ipAddress: clientIp(req),
-			userAgent: clientUa(req),
-		});
-		const claims = await verifyWorkOSAccessToken(refreshed.accessToken, env, Date.now());
-		if (!claims) return null;
-		let orgName = session.organizationName;
-		if (claims.orgId && claims.orgId !== session.organizationId) {
-			try {
-				orgName = (await getOrganization(env, claims.orgId)).name;
-			} catch {
-				orgName = claims.orgId;
-			}
-		} else if (!claims.orgId) {
-			orgName = "";
-		}
-		return {
-			claims,
-			session: {
-				userId: refreshed.user.id,
-				email: refreshed.user.email,
-				firstName: refreshed.user.firstName,
-				lastName: refreshed.user.lastName,
-				organizationId: claims.orgId,
-				organizationName: orgName,
-				role: claims.role || "member",
-				sessionId: refreshed.sessionId || session.sessionId,
-				accessToken: refreshed.accessToken,
-				refreshToken: refreshed.refreshToken,
-				expiresAt: refreshed.expiresAt,
-			},
-		};
-	} catch {
-		return null;
-	}
 }
 
 interface JWKSCache {
@@ -467,16 +321,16 @@ export function checkSameOrigin(
 /**
  * Authenticates a request fail-closed.
  * Order:
- *  0. Edge-verified internal WorkOS identity header (only trusted inside ControllerDO after index.ts strips external headers)
+ *  0. Edge-verified internal identity header: a Bouncer session the edge verified (only trusted inside ControllerDO after index.ts strips external headers)
  *  1. Authorization: Bearer <token>
  *     - matches OWNER_TOKEN -> owner
  *     - matches per-org API token hash in api_tokens -> owner (org user)
  *     - matches per-worker token hash in worker_tokens -> worker (nodeId + hostname DB-bound)
  *     - matches per-org join token hash in join_tokens or JOIN_TOKEN when allowJoinToken is set -> worker
- *     - verified WorkOS JWT when WorkOS is configured -> owner (org user)
- *  2. WorkOS sealed session cookie (hotbed_wos_session) + same-origin CSRF check
- *  3. Cloudflare Access JWT (Cf-Access-Jwt-Assertion) when CF_ACCESS_AUD + CF_ACCESS_TEAM_DOMAIN are set
- *  4. Legacy session cookie (hotbed_session) + same-origin CSRF check
+ *  2. Cloudflare Access JWT (Cf-Access-Jwt-Assertion) when CF_ACCESS_AUD + CF_ACCESS_TEAM_DOMAIN are set
+ *  3. Legacy session cookie (hotbed_session) + same-origin CSRF check
+ * Bouncer sessions (a bws1. bearer or the session cookie) are verified at the
+ * edge only, which hands them on in step 0.
  */
 export async function authenticateRequest(
 	req: Request,
@@ -496,14 +350,14 @@ export async function authenticateRequest(
 	const ownerLogin = (env.CLUSTER_OWNER ?? "").trim() || "owner";
 	const accessAud = (env.CF_ACCESS_AUD ?? "").trim();
 	const accessDomain = (env.CF_ACCESS_TEAM_DOMAIN ?? "").trim();
-	const workosEnabled = isWorkOSEnabled(env);
+	const bouncerEnabled = isBouncerEnabled(env);
 
-	if (!ownerToken && !(accessAud && accessDomain) && !workosEnabled) {
+	if (!ownerToken && !(accessAud && accessDomain) && !bouncerEnabled) {
 		throw hotbedError(
 			ErrorCode.NotAuthorized,
-			"this controller has no WorkOS, OWNER_TOKEN, or Cloudflare Access configured: refusing all requests",
+			"this controller has no Bouncer, OWNER_TOKEN, or Cloudflare Access configured: refusing all requests",
 		).withSuggestion(
-			"configure WORKOS_CLIENT_ID + WORKOS_API_KEY or OWNER_TOKEN secret on the hotbed-controller Worker",
+			"configure BOUNCER_ORIGIN_SEED (sign-in with Bouncer) or the OWNER_TOKEN secret on the hotbed-controller Worker",
 		);
 	}
 
@@ -511,7 +365,7 @@ export async function authenticateRequest(
 	const headerNodeId = (req.headers.get("X-Hotbed-Node-Id") ?? "").trim();
 	const expectedOrgId = (opts?.orgId || req.headers.get(INTERNAL_ORG_HEADER) || "").trim();
 
-	// 0. Edge-verified WorkOS identity forwarded from index.ts into ControllerDO
+	// 0. Edge-verified identity forwarded from index.ts into ControllerDO
 	if (opts?.trustInternalHeader) {
 		const rawInternal = req.headers.get(INTERNAL_AUTH_HEADER);
 		if (rawInternal) {
@@ -554,9 +408,9 @@ export async function authenticateRequest(
 			if (at) {
 				return {
 					role: "owner",
-					nodeId: headerNodeId || `user:${at.userId || at.email}`,
-					hostname: headerHost || at.email,
-					login: at.email,
+					nodeId: headerNodeId || `user:${at.userId || at.login}`,
+					hostname: headerHost || at.login,
+					login: at.login,
 					userId: at.userId,
 					orgId: expectedOrgId,
 					orgRole: at.orgRole || "member",
@@ -610,25 +464,10 @@ export async function authenticateRequest(
 			}
 		}
 
-		if (workosEnabled && bearer.includes(".")) {
-			const caller = await verifyWorkOSBearer(req, bearer, env, { nowMs, expectedOrgId });
-			if (caller) return caller;
-		}
-
 		throw hotbedError(ErrorCode.NotAuthorized, "invalid bearer token");
 	}
 
-	// 2. WorkOS sealed session cookie (for Cockpit UI)
-	const wos = await verifyWorkOSSession(req, env, {
-		allowTopLevelNavigate: opts?.allowTopLevelNavigate,
-		nowMs,
-	});
-	if (wos) {
-		requireWorkOSOrg(wos.claims, expectedOrgId, "session");
-		return workosCaller(req, wos.claims, { authMethod: "workos-cookie", login: wos.session.email });
-	}
-
-	// 3. Cloudflare Access JWT
+	// 2. Cloudflare Access JWT
 	if (accessAud && accessDomain) {
 		const jwt = req.headers.get("Cf-Access-Jwt-Assertion") ?? getCookie(req, "CF_Authorization");
 		if (jwt) {
@@ -654,7 +493,7 @@ export async function authenticateRequest(
 		}
 	}
 
-	// 4. Legacy session cookie (for Cockpit UI with OWNER_TOKEN)
+	// 3. Legacy session cookie (for Cockpit UI with OWNER_TOKEN)
 	if (ownerToken) {
 		const cookie = getCookie(req, "hotbed_session");
 		if (cookie) {
@@ -681,7 +520,7 @@ export async function authenticateRequest(
 	}
 
 	throw hotbedError(ErrorCode.NotAuthorized, "authentication required").withSuggestion(
-		workosEnabled
+		bouncerEnabled
 			? "run `hotbed login` or sign in at /auth/login"
 			: "set Authorization: Bearer <OWNER_TOKEN> (or HOTBED_TOKEN in CLI) or sign in at /auth/login",
 	);

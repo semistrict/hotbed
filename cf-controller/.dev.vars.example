@@ -4,14 +4,16 @@ JOIN_TOKEN=dev-join-token-change-me
 # Optional: GitHub token for private release asset downloads
 # GITHUB_TOKEN=ghp_...
 
-# WorkOS Google-only auth (multi-organization, multi-user auth — one ControllerDO per org)
-# WORKOS_CLIENT_ID=client_...
-# WORKOS_API_KEY=sk_test_...
-# WORKOS_COOKIE_PASSWORD=change-me-at-least-32-random-characters
-# WORKOS_AUTH_PROVIDER=GoogleOAuth
-# INITIAL_SIGNUP_CODE=LC2026051
-# Optional: map an existing single-DO ("default") cluster to a specific WorkOS org ID
+# Sign-in with Bouncer (one ControllerDO per organization). Generate a seed once:
+#   node -e 'import("@bouncer/client").then(async (b) => console.log((await b.generateOriginKeyPair()).seed))'
+# A localhost origin is a Bouncer private app: no public bouncer.json needed.
+# BOUNCER_ORIGIN_SEED=bqs_...
+# BOUNCER_ORIGIN=http://localhost:8787
+# BOUNCER_ADMINS=you@example.com
+# Optional: the organization whose ControllerDO is "default", and legacy=current org ID aliases
 # DEFAULT_ORG_ID=org_...
+# ORG_ID_ALIASES=org_legacy=org_current
+# CI_ARTIFACT_SECRET=change-me
 
 # Optional Admin Agent overrides (Workers AI binding works without API keys)
 # ADMIN_AGENT_MODEL=@cf/zai-org/glm-5.3

@@ -9,7 +9,6 @@ import {
 	INTERNAL_DEFAULT_DO_HEADER,
 	INTERNAL_ORG_HEADER,
 	isOrgAdminCaller,
-	timingSafeStringEqual,
 	type AuthEnv,
 	type CallerIdentity,
 } from "./auth.ts";
@@ -85,7 +84,8 @@ import {
 	type TunnelPresenceRegistry,
 	type WorkerTunnelDO,
 } from "./worker-tunnel-do.ts";
-import { isWorkOSEnabled } from "./workos.ts";
+import { isBouncerEnabled } from "./bouncer.ts";
+import { isOrgAliasOf } from "./orgs.ts";
 
 export interface ControllerEnv extends AuthEnv, BuildsEnv, CollectorBindings {
 	CONTROLLER: DurableObjectNamespace<ControllerDO>;
@@ -141,7 +141,7 @@ export interface ControllerHealth {
 	clusterId: string;
 	orgId?: string;
 	cladefsTenantId?: number;
-	workosEnabled: boolean;
+	orgsEnabled: boolean;
 	version: string;
 	build: number;
 	commit: string;
@@ -149,10 +149,6 @@ export interface ControllerHealth {
 }
 
 type Refusal = { ok: false; code: string; message: string; status: number };
-
-export type RedeemSignupCodeResult = { ok: true; alreadyApproved?: boolean } | Refusal;
-
-export type ConsumeHandoffResult = { ok: true } | Refusal;
 
 export type RevokeUserApiTokensResult = { ok: true; revoked: number } | Refusal;
 
@@ -367,10 +363,6 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 				this.test.allowLocalRepos ?? (this.env.ALLOW_LOCAL_REPOS ?? "").trim() === "1",
 		});
 		this.ctrl.nowFn = () => Date.now() + this.test.nowOffsetMs;
-		const initialSignupCode = (this.env.INITIAL_SIGNUP_CODE ?? "").trim();
-		if (initialSignupCode) {
-			this.store.tokens.seedInitialSignupCode(initialSignupCode, this.ctrl.now());
-		}
 		if (this.test.placementWaitCapMs !== undefined) {
 			this.ctrl.placementWaitCapMs = this.test.placementWaitCapMs;
 		}
@@ -559,12 +551,19 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 
 	// ---- Organization binding and authentication ------------------------------
 
-	/** Why a request for reqOrgId may not reach this controller, or "" when it may. */
+	/**
+	 * Why a request for reqOrgId may not reach this controller, or "" when it
+	 * may. A controller bound to a legacy ID of reqOrgId (ORG_ID_ALIASES: its
+	 * organization's ID before the move to Bouncer) is rebound to reqOrgId.
+	 */
 	private orgMismatch(reqOrgId: string): string {
-		if (reqOrgId && this.ctrl.orgId && this.ctrl.orgId !== reqOrgId) {
-			return `organization mismatch: this controller DO belongs to ${this.ctrl.orgId}, not ${reqOrgId}`;
+		if (!reqOrgId || !this.ctrl.orgId || this.ctrl.orgId === reqOrgId) return "";
+		if (isOrgAliasOf(this.ctrl.orgId, reqOrgId, this.env)) {
+			this.store.meta.set(ORG_ID_META_KEY, reqOrgId);
+			this.ctrl.orgId = reqOrgId;
+			return "";
 		}
-		return "";
+		return `organization mismatch: this controller DO belongs to ${this.ctrl.orgId}, not ${reqOrgId}`;
 	}
 
 	private checkOrgMismatch(request: Request): Response | null {
@@ -674,198 +673,12 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			orgId: this.ctrl.orgId || undefined,
 			cladefsTenantId:
 				this.ctrl.cladefsTenantId !== null ? Number(this.ctrl.cladefsTenantId) : undefined,
-			workosEnabled: isWorkOSEnabled(this.env),
+			orgsEnabled: isBouncerEnabled(this.env),
 			version: this.builds.versionString(),
 			build: this.builds.currentBuildNumber(),
 			commit: this.builds.controllerCommit(),
 			connectedWorkers: this.tunnel.connectedNodeIds().size,
 		};
-	}
-
-	checkSignupApproved(userIdRaw: string): boolean {
-		const userId = userIdRaw.trim();
-		if (!userId) return false;
-		return this.store.tokens.isUserSignupApproved(userId);
-	}
-
-	async redeemSignupCode(params: {
-		userId: string;
-		email: string;
-		code: string;
-	}): Promise<RedeemSignupCodeResult> {
-		const userId = params.userId.trim();
-		const email = params.email.trim();
-		const submitted = params.code.trim().toUpperCase();
-		if (!userId) {
-			return { ok: false, code: ErrorCode.InvalidArgs, message: "userId is required", status: 400 };
-		}
-		const tokens = this.store.tokens;
-		if (tokens.isUserSignupApproved(userId)) {
-			return { ok: true, alreadyApproved: true };
-		}
-		if (!submitted) {
-			return {
-				ok: false,
-				code: ErrorCode.NotAuthorized,
-				message: "Sign-up code is required.",
-				status: 403,
-			};
-		}
-		let matchedCode = "";
-		for (const candidate of tokens.listActiveSignupCodes()) {
-			if (await timingSafeStringEqual(submitted, candidate.code)) {
-				matchedCode = candidate.code;
-			}
-		}
-		if (!matchedCode) {
-			return {
-				ok: false,
-				code: ErrorCode.NotAuthorized,
-				message: "Invalid sign-up code.",
-				status: 403,
-			};
-		}
-		tokens.recordSignupRedemption(userId, email, matchedCode, this.ctrl.now());
-		return { ok: true };
-	}
-
-	consumeCliHandoff(jtiRaw: string, expRaw: number): ConsumeHandoffResult {
-		const jti = jtiRaw.trim();
-		const exp = typeof expRaw === "number" && Number.isFinite(expRaw) ? expRaw : 0;
-		if (!jti || jti.length > 128) {
-			return { ok: false, code: ErrorCode.InvalidArgs, message: "jti is required", status: 400 };
-		}
-		const key = `cli_handoff:${jti}`;
-		if (this.store.meta.get(key) !== null) {
-			return {
-				ok: false,
-				code: ErrorCode.Conflict,
-				message: "CLI handoff code already used",
-				status: 409,
-			};
-		}
-		this.store.meta.set(key, String(Math.max(exp, this.ctrl.now() + 120_000)));
-		return { ok: true };
-	}
-
-	startCliDeviceAuth(deviceCodeRaw: string, userCodeRaw: string, expRaw: number): { ok: true } {
-		const deviceCode = deviceCodeRaw.trim();
-		const userCode = userCodeRaw.trim().toUpperCase();
-		const now = this.ctrl.now();
-		const exp = typeof expRaw === "number" && Number.isFinite(expRaw) ? expRaw : now + 600_000;
-		this.store.meta.prune(now);
-		this.store.meta.set(
-			`cli_device:${deviceCode}`,
-			JSON.stringify({ userCode, exp, status: "pending" }),
-		);
-		this.store.meta.set(`cli_device_code:${userCode}`, deviceCode);
-		return { ok: true };
-	}
-
-	checkCliDeviceCode(userCodeRaw: string): { ok: true } | { ok: false; message: string } {
-		const userCode = userCodeRaw.trim().toUpperCase();
-		const now = this.ctrl.now();
-		if (!userCode) {
-			return { ok: false, message: "Enter the code shown in your terminal." };
-		}
-		const deviceCode = this.store.meta.get(`cli_device_code:${userCode}`);
-		if (!deviceCode) {
-			return { ok: false, message: "Invalid or expired code. Run `hotbed login` again." };
-		}
-		const raw = this.store.meta.get(`cli_device:${deviceCode}`);
-		if (!raw) {
-			this.store.meta.delete(`cli_device_code:${userCode}`);
-			return { ok: false, message: "Invalid or expired code. Run `hotbed login` again." };
-		}
-		try {
-			const entry = JSON.parse(raw) as { exp?: number; status?: string };
-			if (typeof entry.exp !== "number" || entry.exp < now || entry.status !== "pending") {
-				this.store.meta.delete(`cli_device:${deviceCode}`);
-				this.store.meta.delete(`cli_device_code:${userCode}`);
-				return { ok: false, message: "That code has expired. Run `hotbed login` again." };
-			}
-		} catch {
-			return { ok: false, message: "Invalid or expired code. Run `hotbed login` again." };
-		}
-		return { ok: true };
-	}
-
-	approveCliDeviceAuth(
-		userCodeRaw: string,
-		sealedPayload: string,
-	): { ok: true } | { ok: false; message: string } {
-		const userCode = userCodeRaw.trim().toUpperCase();
-		const now = this.ctrl.now();
-		const deviceCode = this.store.meta.get(`cli_device_code:${userCode}`);
-		if (!deviceCode) {
-			return { ok: false, message: "Invalid or expired code. Run `hotbed login` again." };
-		}
-		const raw = this.store.meta.get(`cli_device:${deviceCode}`);
-		if (!raw) {
-			this.store.meta.delete(`cli_device_code:${userCode}`);
-			return { ok: false, message: "Invalid or expired code. Run `hotbed login` again." };
-		}
-		let entry: { userCode: string; exp: number; status: string };
-		try {
-			entry = JSON.parse(raw) as { userCode: string; exp: number; status: string };
-		} catch {
-			return { ok: false, message: "Invalid or expired code. Run `hotbed login` again." };
-		}
-		if (entry.exp < now || entry.status !== "pending") {
-			this.store.meta.delete(`cli_device:${deviceCode}`);
-			this.store.meta.delete(`cli_device_code:${userCode}`);
-			return { ok: false, message: "That code has expired. Run `hotbed login` again." };
-		}
-		this.store.meta.set(
-			`cli_device:${deviceCode}`,
-			JSON.stringify({
-				userCode,
-				exp: Math.max(entry.exp, now + 120_000),
-				status: "complete",
-				sealedPayload,
-			}),
-		);
-		this.store.meta.delete(`cli_device_code:${userCode}`);
-		return { ok: true };
-	}
-
-	pollCliDeviceAuth(deviceCodeRaw: string): {
-		status: "pending" | "complete" | "expired";
-		sealedPayload?: string;
-	} {
-		const deviceCode = deviceCodeRaw.trim();
-		const now = this.ctrl.now();
-		if (!deviceCode) {
-			return { status: "expired" };
-		}
-		const key = `cli_device:${deviceCode}`;
-		const raw = this.store.meta.get(key);
-		if (!raw) {
-			return { status: "expired" };
-		}
-		let entry: { userCode?: string; exp?: number; status?: string; sealedPayload?: string };
-		try {
-			entry = JSON.parse(raw) as {
-				userCode?: string;
-				exp?: number;
-				status?: string;
-				sealedPayload?: string;
-			};
-		} catch {
-			this.store.meta.delete(key);
-			return { status: "expired" };
-		}
-		if (typeof entry.exp !== "number" || entry.exp < now) {
-			this.store.meta.delete(key);
-			if (entry.userCode) this.store.meta.delete(`cli_device_code:${entry.userCode}`);
-			return { status: "expired" };
-		}
-		if (entry.status === "complete" && entry.sealedPayload) {
-			this.store.meta.delete(key);
-			if (entry.userCode) this.store.meta.delete(`cli_device_code:${entry.userCode}`);
-			return { status: "complete", sealedPayload: entry.sealedPayload };
-		}
-		return { status: "pending" };
 	}
 
 	async revokeUserApiTokens(params: {
@@ -933,7 +746,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 	/**
 	 * Read-only SQL query executed via typed Workers RPC by Admin Explorer.
 	 * Restricts tables holding plaintext secrets or active auth handoffs
-	 * (`git_credentials`, `signup_codes`, `kv_meta`).
+	 * (`git_credentials`, `cloudflare_credentials`, `kv_meta`).
 	 */
 	adminQuerySql(
 		query: string,
@@ -1213,7 +1026,6 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 		const admin = await handleAdminRoute(request, pathname, {
 			tokens: this.store.tokens,
 			orgId: () => this.ctrl.orgId,
-			defaultOrgId: (this.env.DEFAULT_ORG_ID ?? "").trim(),
 			now: () => this.ctrl.now(),
 			authenticate: (req) => this.authRequest(req),
 		});

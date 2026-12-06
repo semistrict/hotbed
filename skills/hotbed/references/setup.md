@@ -2,7 +2,7 @@
 
 The controller is a Cloudflare Worker (`cf-controller/`, deployed by CI) at an HTTPS URL; it also
 serves the cockpit. Workers listen on no network address: each connects out to the controller
-over an authenticated WebSocket tunnel, so a machine needs only outbound HTTPS. Auth is WorkOS
+over an authenticated WebSocket tunnel, so a machine needs only outbound HTTPS. Auth is Bouncer
 sign-in for people and org-scoped tokens for machines (`hbj_` join, `hbw_` worker, `hbu_` personal
 API); there is no tailnet and no controller to install on a machine.
 
@@ -130,4 +130,4 @@ directory, names its measurement CPUs under `worker.bench`; it reads it when it 
 - `disk`: a path on the disk measurements keep their stores on; other commands' IO on it is
   capped while one runs.
 
-The cockpit is at the controller's HTTPS URL (sign in with WorkOS).
+The cockpit is at the controller's HTTPS URL (sign in with Bouncer).

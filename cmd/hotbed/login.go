@@ -18,14 +18,30 @@ type loginCmd struct {
 	Controller string `arg:"" optional:"" env:"HOTBED_CONTROLLER" help:"Controller HTTPS URL (e.g. https://hotbed.semistrict.com). Defaults to HOTBED_CONTROLLER or your configured controller."`
 	Device     bool   `name:"device" hidden:"" help:"Deprecated no-op: device-code login is always used."`
 	NoOpen     bool   `name:"no-open" help:"Print the login URL and one-time code without opening a browser."`
-	Org        string `name:"org" help:"Optional WorkOS organization ID to sign directly into."`
+	Org        string `name:"org" help:"Organization ID (org_...) or name to switch into once signed in."`
 }
 
 type loginResult struct {
-	Controller    string                        `json:"controller"`
-	User          cliauth.UserInfo              `json:"user"`
-	Organization  *cliauth.OrganizationSummary  `json:"organization,omitempty"`
-	Organizations []cliauth.OrganizationSummary `json:"organizations,omitempty"`
+	Controller   string                `json:"controller"`
+	User         userView              `json:"user"`
+	Organization *cliauth.Organization `json:"organization,omitempty"`
+}
+
+// userView is a signed-in user as hotbed shows them: never an email, which
+// Bouncer does not give apps.
+type userView struct {
+	ID    string `json:"id"`
+	Login string `json:"login"`
+	Name  string `json:"name,omitempty"`
+}
+
+func viewOf(creds cliauth.Credentials) (userView, *cliauth.Organization) {
+	u := creds.User
+	view := userView{ID: u.Sub, Login: u.Login(), Name: u.Name}
+	if u.OrgID == "" {
+		return view, nil
+	}
+	return view, &cliauth.Organization{ID: u.OrgID, Name: u.OrgName, Role: u.Role}
 }
 
 func isSSHSession(getenv func(string) string) bool {
@@ -33,6 +49,18 @@ func isSSHSession(getenv func(string) string) bool {
 		return false
 	}
 	return getenv("SSH_CONNECTION") != "" || getenv("SSH_CLIENT") != "" || getenv("SSH_TTY") != ""
+}
+
+// browserOpener is how a device login shows its URL: d's opener, or none
+// (print only) with --no-open or over SSH, where no browser is at hand.
+func browserOpener(d deps, noOpen bool) func(context.Context, string) error {
+	if noOpen || isSSHSession(d.getenv) {
+		return nil
+	}
+	if d.openURL != nil {
+		return d.openURL
+	}
+	return openDefaultBrowser
 }
 
 func (c *loginCmd) Exec(ctx context.Context, d deps) (any, error) {
@@ -51,15 +79,7 @@ func (c *loginCmd) Exec(ctx context.Context, d deps) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	var opener func(context.Context, string) error
-	if !c.NoOpen && !isSSHSession(d.getenv) {
-		opener = d.openURL
-		if opener == nil {
-			opener = openDefaultBrowser
-		}
-	}
-	hc := d.http
-	resp, err := cliauth.LoginDevice(ctx, base, strings.TrimSpace(c.Org), opener, d.stderr, hc)
+	creds, err := cliauth.LoginDevice(ctx, base, browserOpener(d, c.NoOpen), d.stderr, d.http)
 	if err != nil {
 		return nil, err
 	}
@@ -67,16 +87,17 @@ func (c *loginCmd) Exec(ctx context.Context, d deps) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	creds := cliauth.CredentialsFromResponse(resp)
 	if err := cliauth.SaveCredentials(dir, base, creds, true); err != nil {
 		return nil, err
 	}
-	return loginResult{
-		Controller:    base,
-		User:          resp.User,
-		Organization:  resp.Organization,
-		Organizations: resp.Organizations,
-	}, nil
+	if org := strings.TrimSpace(c.Org); org != "" {
+		sw := orgSwitchCmd{controllerClient: controllerClient{Controller: base}, Org: org}
+		if creds, err = sw.switchTo(ctx, d, dir); err != nil {
+			return nil, err
+		}
+	}
+	user, org := viewOf(creds)
+	return loginResult{Controller: base, User: user, Organization: org}, nil
 }
 
 type logoutCmd struct {
@@ -88,7 +109,7 @@ type logoutResult struct {
 	LoggedOut  bool   `json:"loggedOut"`
 }
 
-func (c *logoutCmd) Exec(_ context.Context, d deps) (any, error) {
+func (c *logoutCmd) Exec(ctx context.Context, d deps) (any, error) {
 	ctrl := strings.TrimSpace(c.Controller)
 	if ctrl == "" && d.controller != nil {
 		if addr, err := d.controller(); err == nil {
@@ -106,20 +127,31 @@ func (c *logoutCmd) Exec(_ context.Context, d deps) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	store, err := cliauth.Load(dir)
+	if err != nil {
+		return nil, err
+	}
+	if creds := store.Controllers[cliauth.NormalizeController(base)]; creds.Session != "" {
+		// Bouncer revokes the session; signing out here completes either way.
+		if err := cliauth.Logout(ctx, base, creds.Session, d.http); err != nil && d.stderr != nil {
+			fmt.Fprintf(d.stderr, "warning: the controller did not end the session: %v\n", err)
+		}
+	}
 	if err := cliauth.DeleteCredentials(dir, base); err != nil {
 		return nil, err
 	}
 	return logoutResult{Controller: base, LoggedOut: true}, nil
 }
 
+// whoamiResponse is the controller's GET /auth/me.
 type whoamiResponse struct {
-	Authenticated bool                          `json:"authenticated"`
-	AuthMethod    string                        `json:"authMethod"`
-	WorkOSEnabled bool                          `json:"workosEnabled"`
-	User          cliauth.UserInfo              `json:"user"`
-	Organization  *cliauth.OrganizationSummary  `json:"organization"`
-	Organizations []cliauth.OrganizationSummary `json:"organizations"`
-	Controller    string                        `json:"controller,omitempty"`
+	Authenticated bool                   `json:"authenticated"`
+	AuthMethod    string                 `json:"authMethod"`
+	OrgsEnabled   bool                   `json:"orgsEnabled"`
+	User          userView               `json:"user"`
+	Organization  *cliauth.Organization  `json:"organization"`
+	Organizations []cliauth.Organization `json:"organizations"`
+	Controller    string                 `json:"controller,omitempty"`
 }
 
 type whoamiCmd struct {
@@ -135,12 +167,36 @@ func (c *whoamiCmd) Exec(ctx context.Context, d deps) (any, error) {
 	return out, nil
 }
 
+type tokenCmd struct {
+	controllerClient
+}
+
+type tokenResult struct {
+	Controller string `json:"controller"`
+	Token      string `json:"token"`
+}
+
+// Exec prints the bearer token hotbed sends the controller: HOTBED_TOKEN, else
+// the stored session (renewed first when due), else ~/.hotbed/token. For a
+// script calling the controller's HTTP API itself, as `gh auth token` is.
+func (c *tokenCmd) Exec(ctx context.Context, d deps) (any, error) {
+	tok, err := resolveControllerAuthToken(ctx, d.getenv, c.Controller, d.http)
+	if err != nil {
+		return nil, err
+	}
+	if tok == "" {
+		return nil, api.Errorf(api.CodeNotAuthorized, "not signed in to %s", c.Controller).
+			WithSuggestion("run `hotbed login`")
+	}
+	return tokenResult{Controller: cliauth.NormalizeController(c.Controller), Token: tok}, nil
+}
+
 type orgCmd struct {
 	Ls        orgLsCmd        `cmd:"" help:"List organizations you belong to."`
 	Switch    orgSwitchCmd    `cmd:"" help:"Switch your active organization (each organization has its own isolated Controller DO)."`
-	Create    orgCreateCmd    `cmd:"" help:"Create a new WorkOS organization and switch into it."`
+	Create    orgCreateCmd    `cmd:"" help:"Create a new organization and switch into it."`
 	Members   orgMembersCmd   `cmd:"" help:"List members and pending invitations in the active organization."`
-	Invite    orgInviteCmd    `cmd:"" help:"Invite a user by email to the active organization."`
+	Invite    orgInviteCmd    `cmd:"" help:"Invite a user by email to the active organization (Bouncer emails the invitation)."`
 	JoinToken orgJoinTokenCmd `cmd:"" name:"join-token" help:"Mint, list, or revoke org-scoped worker join tokens (hbj_...)."`
 	APIToken  orgAPITokenCmd  `cmd:"" name:"api-token" help:"Mint, list, or revoke org-scoped personal API tokens (hbu_...)."`
 }
@@ -150,8 +206,8 @@ type orgLsCmd struct {
 }
 
 type orgLsResult struct {
-	Active        *cliauth.OrganizationSummary  `json:"active,omitempty"`
-	Organizations []cliauth.OrganizationSummary `json:"organizations"`
+	Active        *cliauth.Organization  `json:"active,omitempty"`
+	Organizations []cliauth.Organization `json:"organizations"`
 }
 
 func (c *orgLsCmd) Exec(ctx context.Context, d deps) (any, error) {
@@ -168,7 +224,7 @@ type orgSwitchCmd struct {
 }
 
 type orgSwitchResult struct {
-	Organization cliauth.OrganizationSummary `json:"organization"`
+	Organization cliauth.Organization `json:"organization"`
 }
 
 func (c *orgSwitchCmd) Exec(ctx context.Context, d deps) (any, error) {
@@ -176,39 +232,49 @@ func (c *orgSwitchCmd) Exec(ctx context.Context, d deps) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	base, err := api.ControllerBaseURL(c.Controller)
+	creds, err := c.switchTo(ctx, d, dir)
 	if err != nil {
 		return nil, err
 	}
-	key := cliauth.NormalizeController(base)
+	_, org := viewOf(creds)
+	return orgSwitchResult{Organization: *org}, nil
+}
 
+// switchTo moves the stored session into c.Org, an organization's ID or name.
+func (c *orgSwitchCmd) switchTo(ctx context.Context, d deps, dir string) (cliauth.Credentials, error) {
 	target := strings.TrimSpace(c.Org)
 	if target == "" {
-		return nil, api.Errorf(api.CodeInvalidArgs, "organization ID or name is required")
+		return cliauth.Credentials{}, api.Errorf(api.CodeInvalidArgs, "organization ID or name is required")
 	}
-	// Resolve by name first (this may auto-refresh and rotate auth.json under lock).
 	if !strings.HasPrefix(target, "org_") {
 		var me whoamiResponse
-		if err := c.controllerJSON(ctx, d, http.MethodGet, "/auth/me", nil, &me); err == nil {
-			for _, o := range me.Organizations {
-				if strings.EqualFold(o.Name, target) || o.ID == target {
-					target = o.ID
-					break
-				}
+		if err := c.controllerJSON(ctx, d, http.MethodGet, "/auth/me", nil, &me); err != nil {
+			return cliauth.Credentials{}, err
+		}
+		found := false
+		for _, o := range me.Organizations {
+			if strings.EqualFold(o.Name, target) {
+				target, found = o.ID, true
+				break
 			}
 		}
+		if !found {
+			return cliauth.Credentials{}, api.Errorf(api.CodeNotFound, "you belong to no organization named %q", c.Org).
+				WithSuggestion("list them with `hotbed org ls`")
+		}
 	}
-
-	// Acquire auth.lock and load the current (post-/auth/me) refresh token so we
-	// never reuse a rotated token or race with concurrent CLI refreshes.
-	resp, err := cliauth.SwitchOrg(ctx, dir, key, target, d.http)
+	base, err := api.ControllerBaseURL(c.Controller)
 	if err != nil {
-		return nil, err
+		return cliauth.Credentials{}, err
 	}
-	if resp.Organization == nil {
-		return nil, api.Errorf(api.CodeInternal, "controller did not return an active organization")
+	creds, err := cliauth.SwitchOrg(ctx, dir, base, target, d.http)
+	if err != nil {
+		return cliauth.Credentials{}, err
 	}
-	return orgSwitchResult{Organization: *resp.Organization}, nil
+	if creds.User.OrgID == "" {
+		return cliauth.Credentials{}, api.Errorf(api.CodeInternal, "the controller did not switch the session into %s", target)
+	}
+	return creds, nil
 }
 
 type orgCreateCmd struct {
@@ -217,64 +283,21 @@ type orgCreateCmd struct {
 }
 
 func (c *orgCreateCmd) Exec(ctx context.Context, d deps) (any, error) {
+	var out orgSwitchResult
+	if err := c.controllerJSON(ctx, d, http.MethodPost, "/auth/org/create", map[string]string{"name": strings.TrimSpace(c.Name)}, &out); err != nil {
+		return nil, err
+	}
 	dir, err := defaultHotbedDir()
 	if err != nil {
 		return nil, err
 	}
-	base, err := api.ControllerBaseURL(c.Controller)
+	sw := orgSwitchCmd{controllerClient: c.controllerClient, Org: out.Organization.ID}
+	creds, err := sw.switchTo(ctx, d, dir)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("created organization %s, but switching into it failed: %w", out.Organization.ID, err)
 	}
-	key := cliauth.NormalizeController(base)
-	name := strings.TrimSpace(c.Name)
-
-	var out struct {
-		Organization cliauth.OrganizationSummary `json:"organization"`
-		AccessToken  string                      `json:"accessToken,omitempty"`
-		RefreshToken string                      `json:"refreshToken,omitempty"`
-		ExpiresAt    int64                       `json:"expiresAt,omitempty"`
-	}
-
-	// Coordinate token refresh, /auth/org/create, and saving the newly rotated
-	// tokens under auth.lock so we never submit a stale pre-refresh token.
-	usedLockedCreds := false
-	if err := cliauth.WithFreshCredentials(ctx, dir, key, d.http, func(creds *cliauth.Credentials) (bool, error) {
-		if creds.AccessToken == "" {
-			return false, nil
-		}
-		usedLockedCreds = true
-		payload := map[string]string{"name": name}
-		if creds.RefreshToken != "" {
-			payload["refreshToken"] = creds.RefreshToken
-		}
-		if err := c.controllerJSONWithToken(ctx, d, http.MethodPost, "/auth/org/create", creds.AccessToken, payload, &out); err != nil {
-			return false, err
-		}
-		if out.AccessToken == "" {
-			return false, nil
-		}
-		creds.AccessToken = out.AccessToken
-		if out.RefreshToken != "" {
-			creds.RefreshToken = out.RefreshToken
-		}
-		if out.ExpiresAt > 0 {
-			creds.ExpiresAt = out.ExpiresAt
-		}
-		creds.OrganizationID = out.Organization.ID
-		creds.OrganizationName = out.Organization.Name
-		creds.Role = out.Organization.Role
-		return true, nil
-	}); err != nil {
-		return nil, err
-	}
-
-	if !usedLockedCreds {
-		payload := map[string]string{"name": name}
-		if err := c.controllerJSON(ctx, d, http.MethodPost, "/auth/org/create", payload, &out); err != nil {
-			return nil, err
-		}
-	}
-	return orgSwitchResult{Organization: out.Organization}, nil
+	_, org := viewOf(creds)
+	return orgSwitchResult{Organization: *org}, nil
 }
 
 type orgMembersCmd struct {

@@ -87,10 +87,11 @@
 | `hotbed snapshot` | Everything the cockpit shows, as JSON |
 | `hotbed upgrade` | Install the controller's build over this hotbed (a CI build does it by itself) |
 | `hotbed system upgrade [HOST] [--force] [--dry-run]` | Explicitly upgrade host `cladefsd`, `firecracker`, and managed guest kernel binaries from controller config (`system.cladefsd`, `system.firecracker`, `vm.kernels`); drains and terminates live commands, shells, and workspaces on each node before restarting `cladefsd` |
-| `hotbed login [CONTROLLER] [--org ORG] [--no-open]` | Sign in to a WorkOS-enabled controller via one-time device code (works identically locally and over SSH, no localhost callback) |
-| `hotbed logout [CONTROLLER]` | Remove locally stored WorkOS credentials for a controller |
+| `hotbed login [CONTROLLER] [--org ORG] [--no-open]` | Sign in to a controller with Bouncer via one-time device code (works identically locally and over SSH, no localhost callback); `--org` switches into an organization by ID or name |
+| `hotbed logout [CONTROLLER]` | End the controller session and remove it from `~/.hotbed/auth.json` |
+| `hotbed token [--jq .token]` | Print the bearer token hotbed sends the controller (renewing the session when due), for scripts calling its HTTP API |
 | `hotbed whoami` | Show the signed-in user, active organization, role, and org memberships |
-| `hotbed org ls\|switch\|create\|members\|invite` | List, switch, or create WorkOS organizations (one isolated Controller DO per org), and view or invite org members |
+| `hotbed org ls\|switch\|create\|members\|invite` | List, switch, or create organizations (one isolated Controller DO per org), and view or invite org members (Bouncer emails invitations) |
 | `hotbed org join-token create\|ls\|rm` | Mint (`hbj_<org>.*`), list, or revoke org-scoped worker join tokens |
 | `hotbed org api-token create\|ls\|rm` | Mint (`hbu_<org>.*`), list, or revoke org-scoped personal API tokens for `HOTBED_TOKEN` |
 | `hotbed admin discover\|schema\|sql\|health\|gc` | Org-admin Explorer tools (strictly scoped to the caller's own organization): discover org Durable Objects (`discover`), inspect SQLite schemas (`schema [-b CONTROLLER\|COMMAND\|WORKER] [--name N \| --id HEX \| --command CMD]`), run read-only SQL (`sql QUERY [-p PARAM ...] [--command CMD]`), check controller health (`health`), and inspect tenant-scoped CladeFS R2 usage/GC (`gc [--action status\|dry_run_cell\|live_cell] [--cell CELL]`) |

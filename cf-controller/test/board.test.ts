@@ -15,26 +15,26 @@ import type { TestOverrides } from "../src/test-harness.ts";
 function ownerCaller(login = "ramon@echophase.com", orgId = "org_board_test"): CallerIdentity {
 	return {
 		role: "owner",
-		nodeId: `workos:${login}`,
+		nodeId: `user:${login}`,
 		hostname: login,
 		login,
 		userId: `user_${login}`,
 		orgId,
 		orgRole: "admin",
-		authMethod: "workos-jwt",
+		authMethod: "bouncer-token",
 	};
 }
 
 function memberCaller(login = "alice@echophase.com", orgId = "org_board_test"): CallerIdentity {
 	return {
 		role: "owner",
-		nodeId: `workos:${login}`,
+		nodeId: `user:${login}`,
 		hostname: login,
 		login,
 		userId: `user_${login}`,
 		orgId,
 		orgRole: "member",
-		authMethod: "workos-jwt",
+		authMethod: "bouncer-token",
 	};
 }
 

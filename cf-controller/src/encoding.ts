@@ -22,3 +22,12 @@ export function firstLine(s: string): string {
 	const nl = trimmed.indexOf("\n");
 	return nl >= 0 ? trimmed.slice(0, nl) : trimmed;
 }
+
+/** The bytes of s, base64url (RFC 4648 §5) with or without padding. */
+export function base64UrlDecode(s: string): Uint8Array {
+	const b64 = s.replace(/-/g, "+").replace(/_/g, "/");
+	const bin = atob(b64 + "=".repeat((4 - (b64.length % 4)) % 4));
+	const out = new Uint8Array(bin.length);
+	for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+	return out;
+}

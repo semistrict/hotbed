@@ -58,7 +58,7 @@ export type DoBindingName = "CONTROLLER" | "COMMAND" | "WORKER";
 export interface AdminOrgScope {
 	/** Logical ControllerDO name for this organization ("default" or "org:<org_id>"). */
 	controllerDoName: string;
-	/** WorkOS organization ID, or "" for single-tenant/default mode. */
+	/** Organization ID, or "" for single-tenant/default mode. */
 	orgId: string;
 }
 

@@ -3,224 +3,196 @@ package cliauth
 import (
 	"bytes"
 	"context"
-	"encoding/json"
-	"net/http"
+	"errors"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/semistrict/hotbed/internal/api"
+	"github.com/semistrict/hotbed/internal/cliauth/cliauthtest"
 )
 
-func TestSaveLoadAndAutoRefreshToken(t *testing.T) {
-	dir := t.TempDir()
-	var refreshCalls atomic.Int32
-	var lastOrg string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/auth/cli/refresh" || r.Method != http.MethodPost {
-			http.NotFound(w, r)
-			return
-		}
-		refreshCalls.Add(1)
-		var body struct {
-			RefreshToken   string `json:"refreshToken"`
-			OrganizationID string `json:"organizationId"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			http.Error(w, err.Error(), 400)
-			return
-		}
-		lastOrg = body.OrganizationID
-		_ = json.NewEncoder(w).Encode(TokenResponse{
-			AccessToken:  "jwt_fresh_" + body.OrganizationID,
-			RefreshToken: "rt_rotated",
-			ExpiresAt:    time.Now().Add(10 * time.Minute).UnixMilli(),
-			User:         UserInfo{ID: "user_1", Email: "alice@acme.test", Name: "Alice"},
-			Organization: &OrganizationSummary{ID: body.OrganizationID, Name: "Acme", Role: "admin"},
-		})
-	}))
-	defer srv.Close()
+func init() { devicePollMinInterval = time.Millisecond }
 
-	// Save an already-expiring token.
-	err := SaveCredentials(dir, srv.URL, Credentials{
-		AccessToken:      "jwt_old",
-		RefreshToken:     "rt_old",
-		ExpiresAt:        time.Now().Add(10 * time.Second).UnixMilli(),
-		UserID:           "user_1",
-		Email:            "alice@acme.test",
-		OrganizationID:   "org_acme",
-		OrganizationName: "Acme",
-		Role:             "admin",
-	}, true)
-	if err != nil {
-		t.Fatalf("SaveCredentials: %v", err)
-	}
-	if got := DefaultController(dir); got != srv.URL {
-		t.Fatalf("DefaultController = %q, want %q", got, srv.URL)
-	}
-
-	// ResolveToken automatically refreshes and persists the new token.
-	tok, err := ResolveToken(t.Context(), dir, srv.URL, "", srv.Client())
-	if err != nil {
-		t.Fatalf("ResolveToken: %v", err)
-	}
-	if tok != "jwt_fresh_org_acme" {
-		t.Fatalf("token = %q, want jwt_fresh_org_acme", tok)
-	}
-	if refreshCalls.Load() != 1 || lastOrg != "org_acme" {
-		t.Fatalf("refreshCalls=%d lastOrg=%q", refreshCalls.Load(), lastOrg)
-	}
-
-	// Second call reuses the fresh cached token without hitting the server again.
-	tok2, err := ResolveToken(t.Context(), dir, srv.URL, "", srv.Client())
-	if err != nil {
-		t.Fatalf("ResolveToken(2): %v", err)
-	}
-	if tok2 != "jwt_fresh_org_acme" || refreshCalls.Load() != 1 {
-		t.Fatalf("unexpected refresh on fresh token: tok=%q calls=%d", tok2, refreshCalls.Load())
-	}
-
-	// Overriding targetOrg refreshes into that org without overwriting default org in auth.json.
-	tok3, err := ResolveToken(t.Context(), dir, srv.URL, "org_beta", srv.Client())
-	if err != nil {
-		t.Fatalf("ResolveToken(org_beta): %v", err)
-	}
-	if tok3 != "jwt_fresh_org_beta" || lastOrg != "org_beta" {
-		t.Fatalf("tok3=%q lastOrg=%q", tok3, lastOrg)
-	}
-	st, err := Load(dir)
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	if st.Controllers[srv.URL].OrganizationID != "org_acme" {
-		t.Fatalf("stored org overwritten: got %q, want org_acme", st.Controllers[srv.URL].OrganizationID)
-	}
+func fakeController(t *testing.T) (*cliauthtest.Controller, *httptest.Server) {
+	t.Helper()
+	ctrl := cliauthtest.New("usr_ramon", "ramon",
+		cliauthtest.Org{ID: "org_alpha", Name: "Alpha", Role: "admin"},
+		cliauthtest.Org{ID: "org_beta", Name: "Beta", Role: "member"},
+	)
+	srv := httptest.NewServer(ctrl)
+	t.Cleanup(srv.Close)
+	return ctrl, srv
 }
 
-func TestLoginDeviceFlow(t *testing.T) {
-	origFloor := devicePollMinInterval
-	devicePollMinInterval = time.Millisecond
-	t.Cleanup(func() { devicePollMinInterval = origFloor })
-
-	var polls atomic.Int32
-	var seenOrg string
-	var openedURL string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/auth/cli/device/start":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"deviceCode":              "dev_code_123",
-				"userCode":                "ABCD-EFGH",
-				"verificationUri":         "https://auth.example/device",
-				"verificationUriComplete": "https://auth.example/device?user_code=ABCD-EFGH",
-				"expiresIn":               300,
-				"interval":                1,
-			})
-		case "/auth/cli/device/poll":
-			var body struct {
-				DeviceCode     string `json:"deviceCode"`
-				OrganizationID string `json:"organizationId"`
-			}
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-				http.Error(w, err.Error(), 400)
-				return
-			}
-			if body.DeviceCode != "dev_code_123" {
-				http.Error(w, `{"code":"NOT_AUTHORIZED","message":"bad device code"}`, 401)
-				return
-			}
-			seenOrg = body.OrganizationID
-			if polls.Add(1) == 1 {
-				_ = json.NewEncoder(w).Encode(TokenResponse{Status: "pending"})
-				return
-			}
-			_ = json.NewEncoder(w).Encode(TokenResponse{
-				Status:       "complete",
-				AccessToken:  "jwt_device_ok",
-				RefreshToken: "rt_device_ok",
-				ExpiresAt:    time.Now().Add(5 * time.Minute).UnixMilli(),
-				User:         UserInfo{ID: "user_1", Email: "ramon@echophase.test", Name: "Ramon"},
-				Organization: &OrganizationSummary{ID: "org_echo", Name: "Echophase", Role: "admin"},
-			})
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer srv.Close()
-
+func TestLoginDeviceSignsInWithTheControllersSession(t *testing.T) {
+	ctrl, srv := fakeController(t)
 	var stderr bytes.Buffer
-	openURL := func(_ context.Context, target string) error {
-		openedURL = target
-		return nil
-	}
-
-	resp, err := LoginDevice(t.Context(), srv.URL, "org_echo", openURL, &stderr, srv.Client())
+	var opened []string
+	open := func(_ context.Context, u string) error { opened = append(opened, u); return nil }
+	creds, err := LoginDevice(t.Context(), srv.URL, open, &stderr, srv.Client())
 	if err != nil {
 		t.Fatalf("LoginDevice: %v", err)
 	}
-	if resp.AccessToken != "jwt_device_ok" || resp.Organization == nil || resp.Organization.ID != "org_echo" {
-		t.Fatalf("unexpected response: %+v", resp)
+	if !strings.HasPrefix(creds.Session, "bws1.") || creds.RefreshAt <= time.Now().Unix() {
+		t.Fatalf("credentials = %+v, want a session with a future refresh_at", creds)
 	}
-	if seenOrg != "org_echo" {
-		t.Fatalf("organizationId sent to poll = %q, want org_echo", seenOrg)
+	if creds.User.Sub != "usr_ramon" || creds.User.Login() != "ramon" || creds.User.OrgID != "org_alpha" || creds.User.Role != "admin" {
+		t.Fatalf("user = %+v", creds.User)
 	}
-	if openedURL != "https://auth.example/device?user_code=ABCD-EFGH" {
-		t.Fatalf("openedURL = %q, want complete verification URI", openedURL)
+	if len(opened) != 1 || opened[0] != "https://bouncer.example/device?user_code=WXYZ-1234" {
+		t.Fatalf("opened = %v", opened)
 	}
-	if !strings.Contains(stderr.String(), "ABCD-EFGH") || !strings.Contains(stderr.String(), "https://auth.example/device?user_code=ABCD-EFGH") {
-		t.Fatalf("stderr missing code or verification URL: %s", stderr.String())
+	if !strings.Contains(stderr.String(), "WXYZ-1234") {
+		t.Fatalf("stderr lacks the one-time code: %s", stderr.String())
 	}
-}
-
-func TestResolveTokenRejectsWrongOrgWithoutRefreshToken(t *testing.T) {
-	dir := t.TempDir()
-	controller := "https://controller.test"
-	if err := SaveCredentials(dir, controller, Credentials{
-		AccessToken:    "jwt_for_org_acme",
-		RefreshToken:   "",
-		ExpiresAt:      time.Now().Add(10 * time.Minute).UnixMilli(),
-		OrganizationID: "org_acme",
-	}, true); err != nil {
-		t.Fatalf("SaveCredentials: %v", err)
-	}
-
-	tok, err := ResolveToken(t.Context(), dir, controller, "org_beta", nil)
-	if err == nil {
-		t.Fatalf("ResolveToken(targetOrg=org_beta) without refresh token returned err=nil tok=%q; want error", tok)
+	if n := ctrl.Count("POST /auth/device/poll"); n != 2 {
+		t.Fatalf("polled %d times, want 2 (pending, then approved)", n)
 	}
 }
 
-func TestResolveTokenCachesRefreshWhenTargetOrgMatchesStoredOrg(t *testing.T) {
+func TestSaveLoadAndDefaultController(t *testing.T) {
 	dir := t.TempDir()
-	var calls atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		n := calls.Add(1)
-		_ = json.NewEncoder(w).Encode(TokenResponse{
-			AccessToken:  "jwt_fresh",
-			RefreshToken: "rt_" + string(rune('0'+n+1)),
-			ExpiresAt:    time.Now().Add(10 * time.Minute).UnixMilli(),
-			User:         UserInfo{ID: "user_1", Email: "alice@acme.test"},
-			Organization: &OrganizationSummary{ID: "org_acme", Name: "Acme", Role: "admin"},
-		})
-	}))
-	defer srv.Close()
-
-	if err := SaveCredentials(dir, srv.URL, Credentials{
-		AccessToken:    "jwt_expiring",
-		RefreshToken:   "rt_1",
-		ExpiresAt:      time.Now().Add(10 * time.Second).UnixMilli(),
-		OrganizationID: "org_acme",
-	}, true); err != nil {
+	creds := Credentials{Session: "bws1.a", RefreshAt: 42, User: User{Sub: "usr_1", OrgID: "org_alpha"}}
+	if err := SaveCredentials(dir, "https://hotbed.example.com/", creds, true); err != nil {
 		t.Fatalf("SaveCredentials: %v", err)
 	}
+	fi, err := os.Stat(filepath.Join(dir, "auth.json"))
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("auth.json mode = %v (err %v), want 0600", fi.Mode().Perm(), err)
+	}
+	s, err := Load(dir)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got := s.Controllers["https://hotbed.example.com"]; got != creds {
+		t.Fatalf("stored %+v, want %+v", got, creds)
+	}
+	if got := DefaultController(dir); got != "https://hotbed.example.com" {
+		t.Fatalf("DefaultController = %q", got)
+	}
+	if err := DeleteCredentials(dir, "https://hotbed.example.com"); err != nil {
+		t.Fatalf("DeleteCredentials: %v", err)
+	}
+	if got := DefaultController(dir); got != "" {
+		t.Fatalf("DefaultController after delete = %q", got)
+	}
+}
 
-	if _, err := ResolveToken(t.Context(), dir, srv.URL, "org_acme", srv.Client()); err != nil {
-		t.Fatalf("ResolveToken(1): %v", err)
+func TestResolveTokenRenewsTheSessionBeforeItsRefreshAt(t *testing.T) {
+	ctrl, srv := fakeController(t)
+	dir := t.TempDir()
+
+	fresh := ctrl.Issue("org_alpha", time.Now().Add(5*time.Minute))
+	if err := SaveCredentials(dir, srv.URL, Credentials{Session: fresh, RefreshAt: time.Now().Add(5 * time.Minute).Unix()}, true); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := ResolveToken(t.Context(), dir, srv.URL, "org_acme", srv.Client()); err != nil {
-		t.Fatalf("ResolveToken(2): %v", err)
+	if got, err := ResolveToken(t.Context(), dir, srv.URL, srv.Client()); err != nil || got != fresh {
+		t.Fatalf("ResolveToken = %q, %v; want the stored session unrenewed", got, err)
 	}
-	if got := calls.Load(); got != 1 {
-		t.Fatalf("ResolveToken with matching targetOrg refreshed %d times; want 1", got)
+	if n := ctrl.Count("POST /auth/refresh"); n != 0 {
+		t.Fatalf("renewed a session that was not due (%d calls)", n)
+	}
+
+	due := ctrl.Issue("org_alpha", time.Now().Add(30*time.Second))
+	if err := SaveCredentials(dir, srv.URL, Credentials{Session: due, RefreshAt: time.Now().Add(30 * time.Second).Unix()}, true); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ResolveToken(t.Context(), dir, srv.URL, srv.Client())
+	if err != nil || got == due || !strings.HasPrefix(got, "bws1.") {
+		t.Fatalf("ResolveToken = %q, %v; want a renewed session", got, err)
+	}
+	s, _ := Load(dir)
+	if stored := s.Controllers[NormalizeController(srv.URL)]; stored.Session != got || stored.User.OrgID != "org_alpha" {
+		t.Fatalf("stored %+v, want the renewed session", stored)
+	}
+}
+
+// Renewing spends a session: CLI processes renewing the same one at once
+// must renew it once, or Bouncer sees its refresh token reused and ends the
+// sign-in.
+func TestConcurrentResolveTokenRenewsASessionOnce(t *testing.T) {
+	ctrl, srv := fakeController(t)
+	dir := t.TempDir()
+	due := ctrl.Issue("org_alpha", time.Now().Add(10*time.Second))
+	if err := SaveCredentials(dir, srv.URL, Credentials{Session: due, RefreshAt: time.Now().Add(10 * time.Second).Unix()}, true); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	tokens := make([]string, 8)
+	errs := make([]error, 8)
+	for i := range tokens {
+		wg.Go(func() { tokens[i], errs[i] = ResolveToken(t.Context(), dir, srv.URL, srv.Client()) })
+	}
+	// And an organization switch at the same time, which spends it too.
+	var switched Credentials
+	var switchErr error
+	wg.Go(func() { switched, switchErr = SwitchOrg(t.Context(), dir, srv.URL, "org_beta", srv.Client()) })
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("ResolveToken %d: %v", i, err)
+		}
+	}
+	if switchErr != nil || switched.User.OrgID != "org_beta" {
+		t.Fatalf("SwitchOrg = %+v, %v", switched, switchErr)
+	}
+	if ctrl.Reused() {
+		t.Fatalf("a session was spent twice, which ends the sign-in: calls %v", ctrl.Calls())
+	}
+}
+
+func TestSwitchOrgStoresTheSwitchedSession(t *testing.T) {
+	ctrl, srv := fakeController(t)
+	dir := t.TempDir()
+	session := ctrl.Issue("org_alpha", time.Now().Add(5*time.Minute))
+	if err := SaveCredentials(dir, srv.URL, Credentials{Session: session, RefreshAt: time.Now().Add(5 * time.Minute).Unix()}, true); err != nil {
+		t.Fatal(err)
+	}
+	creds, err := SwitchOrg(t.Context(), dir, srv.URL, "org_beta", srv.Client())
+	if err != nil || creds.User.OrgID != "org_beta" || creds.User.Role != "member" {
+		t.Fatalf("SwitchOrg = %+v, %v", creds, err)
+	}
+	if _, err := SwitchOrg(t.Context(), dir, srv.URL, "org_gamma", srv.Client()); err == nil {
+		t.Fatalf("SwitchOrg into an organization the user is not in succeeded")
+	}
+	s, _ := Load(dir)
+	if stored := s.Controllers[NormalizeController(srv.URL)]; stored.User.OrgID != "org_beta" {
+		t.Fatalf("stored %+v, want the org_beta session kept after a refused switch", stored)
+	}
+}
+
+func TestResolveTokenAsksToSignInAgain(t *testing.T) {
+	ctrl, srv := fakeController(t)
+	dir := t.TempDir()
+
+	// A sign-in from before hotbed signed in with Bouncer (a WorkOS token, no session).
+	legacy := `{"defaultController":"` + srv.URL + `","controllers":{"` + srv.URL + `":{"accessToken":"eyJ.old","refreshToken":"rt_1","expiresAt":1}}}`
+	if err := os.WriteFile(filepath.Join(dir, "auth.json"), []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolveToken(t.Context(), dir, srv.URL, srv.Client()); err == nil || !strings.Contains(err.Error(), "before hotbed signed in with Bouncer") {
+		t.Fatalf("ResolveToken of a pre-Bouncer sign-in = %v, want an error asking to sign in again", err)
+	}
+
+	// A session Bouncer ended (revoked, removed from the waitlist).
+	due := ctrl.Issue("org_alpha", time.Now().Add(10*time.Second))
+	if err := SaveCredentials(dir, srv.URL, Credentials{Session: due, RefreshAt: time.Now().Add(10 * time.Second).Unix()}, true); err != nil {
+		t.Fatal(err)
+	}
+	ctrl.EndSignIns()
+	_, err := ResolveToken(t.Context(), dir, srv.URL, srv.Client())
+	var ae *api.Error
+	if !errors.As(err, &ae) || !strings.Contains(ae.Message, "your session has ended") || !strings.Contains(ae.Suggestion, "hotbed login") {
+		t.Fatalf("ResolveToken of an ended session = %v", err)
+	}
+
+	// No sign-in at all: no token, and no error.
+	if got, err := ResolveToken(t.Context(), dir, "https://other.example.com", srv.Client()); got != "" || err != nil {
+		t.Fatalf("ResolveToken without a sign-in = %q, %v", got, err)
 	}
 }

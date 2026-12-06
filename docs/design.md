@@ -32,8 +32,10 @@ controller, a Cloudflare Worker.
 - **Client**: agents and people. Every command prints concise plain text by default, or one JSON
   envelope with `--json`.
 
-Auth is WorkOS. People sign in to the cockpit and `hotbed login` with WorkOS (Google), each
-WorkOS organization getting its own `ControllerDO`. Machines use organization-scoped tokens:
+Auth is Bouncer (bouncer.semistrict.com). People sign in to the cockpit and `hotbed login` (device
+login) with Bouncer, which keeps new users on a waitlist until an admin approves them and gives
+the controller no email addresses (a user is their Hotbed username). Each Bouncer organization
+gets its own `ControllerDO`. Machines use organization-scoped tokens:
 join tokens (`hbj_`) that a worker exchanges at join for its own node-bound worker token
 (`hbw_`), and personal API tokens (`hbu_`) for clients with no browser. Every request is
 checked by the controller; workers admit only the controller's tunnel (on a Mac, also its local

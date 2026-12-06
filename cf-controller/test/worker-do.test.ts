@@ -80,7 +80,7 @@ function sampleAt(t: number, i: number): WorkerSample {
 
 const OWNER_TOKEN = "test-owner-secret";
 // Dedicated org so this suite never collides with ControllerDO("default") state
-// mutated by other test files (e.g. test/workos.test.ts binding DEFAULT_ORG_ID)
+// mutated by other test files (e.g. test/bouncer.test.ts binding DEFAULT_ORG_ID)
 // when Vitest reuses a worker across files.
 const TEST_ORG_ID = "org_worker_do_test";
 const TEST_CONTROLLER_DO = `org:${TEST_ORG_ID}`;

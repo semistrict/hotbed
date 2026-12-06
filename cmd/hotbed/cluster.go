@@ -51,11 +51,10 @@ func (f *controllerClient) callController(addr string, d deps) {
 var defaultHotbedDir = setup.DefaultDir
 
 // resolveControllerAuthToken returns the bearer token for controller:
-// HOTBED_TOKEN if set, otherwise WorkOS credentials from ~/.hotbed/auth.json
-// (auto-refreshing expiring JWTs and honoring HOTBED_ORG), otherwise legacy
-// ~/.hotbed/token for HTTPS controllers when no WorkOS credentials or
-// HOTBED_ORG override are active. Refresh failures fail closed and never
-// silently fall back to legacy ~/.hotbed/token.
+// HOTBED_TOKEN if set, otherwise the Bouncer session `hotbed login` stored in
+// ~/.hotbed/auth.json (renewed when due), otherwise the legacy ~/.hotbed/token
+// for HTTPS controllers with no sign-in. A sign-in that cannot be used fails
+// closed and never falls back to ~/.hotbed/token.
 func resolveControllerAuthToken(ctx context.Context, getenv func(string) string, controller string, hc *http.Client) (string, error) {
 	if tok := strings.TrimSpace(getenv("HOTBED_TOKEN")); tok != "" {
 		return tok, nil
@@ -64,16 +63,9 @@ func resolveControllerAuthToken(ctx context.Context, getenv func(string) string,
 	if err != nil {
 		return "", nil
 	}
-	targetOrg := strings.TrimSpace(getenv("HOTBED_ORG"))
-	tok, err := cliauth.ResolveToken(ctx, dir, controller, targetOrg, hc)
-	if err != nil {
-		return "", err
-	}
-	if tok != "" {
-		return tok, nil
-	}
-	if targetOrg != "" {
-		return "", nil
+	tok, err := cliauth.ResolveToken(ctx, dir, controller, hc)
+	if err != nil || tok != "" {
+		return tok, err
 	}
 	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(controller)), "https://") {
 		return "", nil
@@ -109,8 +101,8 @@ func identify(h http.Header, tok string) {
 }
 
 // controllerAuthToken returns the bearer token for controller, failing closed
-// (returning "") if WorkOS token refresh fails rather than falling back to
-// legacy ~/.hotbed/token.
+// (returning "") if the stored sign-in cannot be used rather than falling
+// back to legacy ~/.hotbed/token.
 func controllerAuthToken(getenv func(string) string, controller string) string {
 	tok, err := resolveControllerAuthToken(context.Background(), getenv, controller, nil)
 	if err != nil {

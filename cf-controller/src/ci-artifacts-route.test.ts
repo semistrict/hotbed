@@ -113,7 +113,7 @@ describe("ci-artifacts-route", () => {
 	it("supports single-shot PUT and GET with Bearer token isolation", async () => {
 		const env = {
 			GC_BUCKET: makeMemoryR2(),
-			WORKOS_COOKIE_PASSWORD: secret,
+			CI_ARTIFACT_SECRET: secret,
 		} as unknown as ControllerEnv;
 		const token = await signCIArtifactToken(secret, "c1", "ci-123", Date.now() + 60_000);
 		const url = new URL("https://hotbed.example.com/ci-artifacts/c1/ci-123/guest-artifacts");
@@ -164,7 +164,7 @@ describe("ci-artifacts-route", () => {
 	it("supports multipart upload and GET round-trip", async () => {
 		const env = {
 			GC_BUCKET: makeMemoryR2(),
-			WORKOS_COOKIE_PASSWORD: secret,
+			CI_ARTIFACT_SECRET: secret,
 		} as unknown as ControllerEnv;
 		const token = await signCIArtifactToken(secret, "c1", "ci-mp", Date.now() + 60_000);
 		const base = "https://hotbed.example.com/ci-artifacts/c1/ci-mp/big-guest";

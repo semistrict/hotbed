@@ -52,13 +52,16 @@ export default defineConfig({
 			// The bucket collector's (src/collector.ts).
 			GC_BUCKET: bindings.r2({ name: GC_BUCKET_NAME }),
 			GC_QUEUE: bindings.queue({ name: GC_QUEUE_NAME }),
-			// WorkOS Google-only auth (multi-organization, multi-user auth; one ControllerDO per org):
-			//   Configure Worker secrets (injected onto env automatically):
-			//     WORKOS_CLIENT_ID, WORKOS_API_KEY, WORKOS_COOKIE_PASSWORD (optional), DEFAULT_ORG_ID (optional)
-			//   GoogleOAuth redirects straight to Google; non-Google authentication methods are rejected.
-			WORKOS_AUTH_PROVIDER: bindings.text("GoogleOAuth"),
-			// Initial sign-up code seeded once into the default ControllerDO for new accounts after Google auth.
-			INITIAL_SIGNUP_CODE: bindings.text("LC2026051"),
+			// Sign-in with Bouncer (src/bouncer.ts): the controller is a Bouncer web app at
+			// BOUNCER_ORIGIN, whose only secret is its origin key seed (BOUNCER_ORIGIN_SEED).
+			// Organizations get their own ControllerDO; DEFAULT_ORG_ID (a secret) names the
+			// one that owns "default", and ORG_ID_ALIASES (a secret, legacy=current,...) maps
+			// organizations' WorkOS-era IDs, still in their hbw_/hbj_/hbu_ tokens, to them.
+			BOUNCER_ORIGIN_SEED: bindings.secret(),
+			BOUNCER_ORIGIN: bindings.text("https://hotbed.semistrict.com"),
+			BOUNCER_ADMINS: bindings.text("ramon@echophase.com"),
+			// The HMAC key of run-scoped CI artifact tokens (src/ci-artifacts-route.ts).
+			CI_ARTIFACT_SECRET: bindings.secret(),
 			CLUSTER_OWNER: bindings.text("ramon@echophase.com"),
 			CONTROLLER_NAME: bindings.text("cloudflare-do"),
 			// Build & managed artifact bucket (served via /builds/ and /artifacts/ without GitHub).

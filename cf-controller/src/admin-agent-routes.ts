@@ -27,8 +27,8 @@ import {
 	validateReadOnlySql,
 	type SqlParamValue,
 } from "./do-sql.ts";
-import { parseOrgScopedToken } from "./workos.ts";
-import { edgeCaller, resolveEdgeRouting, withSetCookie } from "./workos-routes.ts";
+import { parseOrgScopedToken } from "./orgs.ts";
+import { edgeCaller, resolveEdgeRouting, withSetCookie } from "./auth-routes.ts";
 
 const VALID_BINDINGS = new Set<DoBindingName>(["CONTROLLER", "COMMAND", "WORKER"]);
 
@@ -37,10 +37,10 @@ async function authorizeAdminRequest(
 	url: URL,
 	env: ControllerEnv,
 ): Promise<
-	| { ok: true; setCookie?: string; login: string; scope: AdminOrgScope }
+	| { ok: true; setCookie?: string[]; login: string; scope: AdminOrgScope }
 	| { ok: false; response: Response }
 > {
-	let setCookie: string | undefined;
+	let setCookie: string[] | undefined;
 	try {
 		const routing = await resolveEdgeRouting(request, url, env, {
 			allowTopLevelNavigate: false,

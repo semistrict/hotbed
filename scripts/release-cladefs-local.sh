@@ -80,8 +80,8 @@ reuse_asset() {
   local ctrl="${HOTBED_CONTROLLER:-https://hotbed.semistrict.com}"
   ctrl="${ctrl%/}"
   local tok="${HOTBED_TOKEN:-}"
-  if [[ -z "$tok" && -f "${HOME}/.hotbed/auth.json" ]]; then
-    tok="$(jq -r --arg c "$ctrl" '.controllers[$c].accessToken // empty' "${HOME}/.hotbed/auth.json")"
+  if [[ -z "$tok" ]] && command -v hotbed >/dev/null 2>&1; then
+    tok="$(HOTBED_CONTROLLER="$ctrl" hotbed token --jq .token 2>/dev/null || true)"
   fi
   if [[ -z "$tok" && -f "${HOME}/.hotbed/token" ]]; then
     tok="$(tr -d '[:space:]' < "${HOME}/.hotbed/token")"

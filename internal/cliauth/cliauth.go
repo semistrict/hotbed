@@ -1,7 +1,9 @@
-// Package cliauth manages WorkOS user credentials for the hotbed CLI:
-// storing per-controller tokens in ~/.hotbed/auth.json (0600), running the
-// OAuth 2.0 Device Authorization flow against the controller, and
-// transparently refreshing expiring WorkOS JWTs.
+// Package cliauth keeps the hotbed CLI signed in to its controllers with
+// Bouncer. A controller is a Bouncer web app whose sign-in routes give the CLI
+// a session (token mode): device login (/auth/device/start, /auth/device/poll)
+// issues it, /auth/refresh renews it before its refresh_at, /auth/switch-org
+// moves it to another organization, and /auth/logout ends it. Each
+// controller's session lives in ~/.hotbed/auth.json (0600).
 package cliauth
 
 import (
@@ -22,7 +24,9 @@ import (
 )
 
 const (
-	authFileName  = "auth.json"
+	authFileName = "auth.json"
+	// refreshMargin renews a session this long before its refresh_at, after
+	// which the controller stops accepting it.
 	refreshMargin = 60 * time.Second
 )
 
@@ -34,45 +38,57 @@ type Store struct {
 	Controllers       map[string]Credentials `json:"controllers,omitempty"`
 }
 
-// Credentials are a signed-in user's WorkOS tokens and active organization for one controller.
+// Credentials are a signed-in user's Bouncer session on one controller.
 type Credentials struct {
-	AccessToken      string `json:"accessToken"`
-	RefreshToken     string `json:"refreshToken,omitempty"`
-	ExpiresAt        int64  `json:"expiresAt,omitempty"` // unix ms
-	UserID           string `json:"userId,omitempty"`
-	Email            string `json:"email,omitempty"`
-	Name             string `json:"name,omitempty"`
-	OrganizationID   string `json:"organizationId,omitempty"`
-	OrganizationName string `json:"organizationName,omitempty"`
-	Role             string `json:"role,omitempty"`
+	// Session is the bearer token (bws1....): the sealed session, which only
+	// the controller can open.
+	Session string `json:"session"`
+	// RefreshAt is when the controller stops accepting Session (unix
+	// seconds) unless it is renewed first.
+	RefreshAt int64 `json:"refreshAt"`
+	User      User  `json:"user"`
 }
 
-// OrganizationSummary describes a WorkOS organization membership.
-type OrganizationSummary struct {
-	ID           string `json:"id"`
-	Name         string `json:"name"`
-	Role         string `json:"role"`
-	MembershipID string `json:"membershipId,omitempty"`
+// User is the signed-in user as a controller's session names them.
+type User struct {
+	// Sub is the user's anonymous ID for this controller (usr_...).
+	Sub      string `json:"sub"`
+	Username string `json:"username,omitempty"`
+	Name     string `json:"name,omitempty"`
+	// Role is the user's role in OrgID.
+	Role    string `json:"role,omitempty"`
+	OrgID   string `json:"orgId,omitempty"`
+	OrgName string `json:"orgName,omitempty"`
 }
 
-// UserInfo describes a WorkOS user returned by the controller.
-type UserInfo struct {
-	ID        string `json:"id"`
-	Email     string `json:"email"`
-	FirstName string `json:"firstName,omitempty"`
-	LastName  string `json:"lastName,omitempty"`
-	Name      string `json:"name,omitempty"`
+// Login is the name the controller shows for u: their username, else their sub.
+func (u User) Login() string {
+	if u.Username != "" {
+		return u.Username
+	}
+	return u.Sub
 }
 
-// TokenResponse is returned by /auth/cli/exchange, /auth/cli/refresh, and /auth/cli/device/poll.
-type TokenResponse struct {
-	Status        string                `json:"status,omitempty"`
-	AccessToken   string                `json:"accessToken"`
-	RefreshToken  string                `json:"refreshToken"`
-	ExpiresAt     int64                 `json:"expiresAt"`
-	User          UserInfo              `json:"user"`
-	Organization  *OrganizationSummary  `json:"organization"`
-	Organizations []OrganizationSummary `json:"organizations"`
+// Organization is one of a user's organizations as /auth/me lists them.
+type Organization struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	Role string `json:"role"`
+}
+
+// sessionResponse is a controller's token-mode session: a device poll's
+// approval, /auth/refresh and /auth/switch-org all answer one.
+type sessionResponse struct {
+	User      User   `json:"user"`
+	Session   string `json:"session"`
+	RefreshAt int64  `json:"refresh_at"`
+}
+
+func (r sessionResponse) credentials() (Credentials, error) {
+	if r.Session == "" {
+		return Credentials{}, api.Errorf(api.CodeInternal, "the controller answered no session")
+	}
+	return Credentials{Session: r.Session, RefreshAt: r.RefreshAt, User: r.User}, nil
 }
 
 // NormalizeController normalizes a controller base URL key for auth.json.
@@ -193,28 +209,16 @@ func DefaultController(dir string) string {
 	return strings.TrimSpace(s.DefaultController)
 }
 
-// CredentialsFromResponse converts a TokenResponse into persisted Credentials.
-func CredentialsFromResponse(r TokenResponse) Credentials {
-	c := Credentials{
-		AccessToken:  r.AccessToken,
-		RefreshToken: r.RefreshToken,
-		ExpiresAt:    r.ExpiresAt,
-		UserID:       r.User.ID,
-		Email:        r.User.Email,
-		Name:         r.User.Name,
-	}
-	if r.Organization != nil {
-		c.OrganizationID = r.Organization.ID
-		c.OrganizationName = r.Organization.Name
-		c.Role = r.Organization.Role
-	}
-	return c
+// errSignInAgain is the error for a controller whose stored sign-in cannot be used.
+func errSignInAgain(controller, why string) error {
+	return api.Errorf(api.CodeNotAuthorized, "%s: %s", controller, why).
+		WithSuggestion("run `hotbed login " + controller + "`")
 }
 
-// ResolveToken returns a valid bearer access token for controller from
-// <dir>/auth.json, transparently refreshing via /auth/cli/refresh when the
-// stored WorkOS JWT is within 60 seconds of expiry or when targetOrg differs.
-func ResolveToken(ctx context.Context, dir, controller, targetOrg string, hc *http.Client) (string, error) {
+// ResolveToken returns the bearer token for controller from <dir>/auth.json:
+// its session, renewed first when its refresh_at is near. "" when there is
+// no sign-in for controller.
+func ResolveToken(ctx context.Context, dir, controller string, hc *http.Client) (string, error) {
 	key := NormalizeController(controller)
 	if key == "" {
 		return "", nil
@@ -224,216 +228,128 @@ func ResolveToken(ctx context.Context, dir, controller, targetOrg string, hc *ht
 		return "", err
 	}
 	creds, ok := s.Controllers[key]
-	if !ok || creds.AccessToken == "" {
+	if !ok {
 		return "", nil
 	}
-	if !needsRefresh(creds, targetOrg, time.Now()) {
-		return creds.AccessToken, nil
+	if creds.Session == "" {
+		// A sign-in from before the controller moved to Bouncer.
+		return "", errSignInAgain(key, "this sign-in is from before hotbed signed in with Bouncer")
 	}
-	if creds.RefreshToken == "" {
-		if targetOrg != "" && targetOrg != creds.OrganizationID {
-			return "", api.Errorf(api.CodeNotAuthorized, "cannot switch to organization %s without a refresh token", targetOrg).
-				WithSuggestion("run `hotbed login` to sign in again")
-		}
-		return creds.AccessToken, nil
+	if !needsRefresh(creds, time.Now()) {
+		return creds.Session, nil
 	}
-	var refreshedToken string
+	var token string
 	err = withFileLock(dir, func() error {
-		// Re-read after acquiring lock in case a sibling CLI process already refreshed.
-		s2, err := Load(dir)
+		// Re-read under the lock: a sibling CLI process may have renewed it already.
+		s, err := Load(dir)
 		if err != nil {
 			return err
 		}
-		c2, ok := s2.Controllers[key]
-		if !ok || c2.AccessToken == "" {
+		creds, ok := s.Controllers[key]
+		if !ok || creds.Session == "" {
+			return errSignInAgain(key, "signed out meanwhile")
+		}
+		if !needsRefresh(creds, time.Now()) {
+			token = creds.Session
 			return nil
 		}
-		if !needsRefresh(c2, targetOrg, time.Now()) {
-			refreshedToken = c2.AccessToken
-			return nil
-		}
-		if c2.RefreshToken == "" {
-			if targetOrg != "" && targetOrg != c2.OrganizationID {
-				return api.Errorf(api.CodeNotAuthorized, "cannot switch to organization %s without a refresh token", targetOrg).
-					WithSuggestion("run `hotbed login` to sign in again")
-			}
-			refreshedToken = c2.AccessToken
-			return nil
-		}
-		orgID := targetOrg
-		if orgID == "" {
-			orgID = c2.OrganizationID
-		}
-		resp, err := Refresh(ctx, key, c2.RefreshToken, orgID, hc)
+		next, err := Refresh(ctx, key, creds.Session, hc)
 		if err != nil {
 			return err
 		}
-		next := CredentialsFromResponse(resp)
-		// Preserve existing stored fields when only switching/refreshing.
-		if next.RefreshToken == "" {
-			next.RefreshToken = c2.RefreshToken
+		s.Controllers[key] = next
+		if err := Save(dir, s); err != nil {
+			return err
 		}
-		if targetOrg == "" || targetOrg == c2.OrganizationID {
-			s2.Controllers[key] = next
-			if err := Save(dir, s2); err != nil {
-				return err
-			}
-		} else {
-			// When HOTBED_ORG overrides org for one command, still persist the rotated
-			// refresh token so the old one is not reused and rejected by WorkOS.
-			c2.RefreshToken = next.RefreshToken
-			s2.Controllers[key] = c2
-			if err := Save(dir, s2); err != nil {
-				return err
-			}
-		}
-		refreshedToken = next.AccessToken
+		token = next.Session
 		return nil
 	})
-	if err != nil {
-		return "", err
-	}
-	return refreshedToken, nil
+	return token, err
 }
 
-// SwitchOrg atomically refreshes into targetOrg under the auth.json file lock
-// and persists the resulting credentials, preventing concurrent refresh-token
-// reuse races with sibling CLI commands.
-func SwitchOrg(ctx context.Context, dir, controller, targetOrg string, hc *http.Client) (TokenResponse, error) {
+// SwitchOrg moves controller's stored session into organization orgID and
+// stores the result, under the auth.json lock so no sibling CLI process uses
+// the session it replaces.
+func SwitchOrg(ctx context.Context, dir, controller, orgID string, hc *http.Client) (Credentials, error) {
 	key := NormalizeController(controller)
 	if key == "" {
-		return TokenResponse{}, errors.New("empty controller address")
+		return Credentials{}, errors.New("empty controller address")
 	}
-	var resp TokenResponse
+	var next Credentials
 	err := withFileLock(dir, func() error {
 		s, err := Load(dir)
 		if err != nil {
 			return err
 		}
 		creds, ok := s.Controllers[key]
-		if !ok || creds.RefreshToken == "" {
-			return api.Errorf(api.CodeNotAuthorized, "no WorkOS refresh token stored for %s", key).
-				WithSuggestion("run `hotbed login` first")
+		if !ok || creds.Session == "" {
+			return errSignInAgain(key, "not signed in")
 		}
-		r, err := Refresh(ctx, key, creds.RefreshToken, targetOrg, hc)
-		if err != nil {
+		if next, err = SwitchSession(ctx, key, creds.Session, orgID, hc); err != nil {
 			return err
-		}
-		next := CredentialsFromResponse(r)
-		if next.RefreshToken == "" {
-			next.RefreshToken = creds.RefreshToken
 		}
 		s.Controllers[key] = next
-		if err := Save(dir, s); err != nil {
-			return err
-		}
-		resp = r
-		return nil
+		return Save(dir, s)
 	})
-	if err != nil {
-		return TokenResponse{}, err
-	}
-	return resp, nil
+	return next, err
 }
 
-// WithFreshCredentials acquires the auth.json file lock, refreshes any
-// near-expiry stored WorkOS credentials for controller (persisting the rotated
-// refresh token immediately), and invokes fn with the fresh credentials. If fn
-// returns updated=true, the mutated credentials are saved before releasing the lock.
-func WithFreshCredentials(
-	ctx context.Context,
-	dir, controller string,
-	hc *http.Client,
-	fn func(creds *Credentials) (updated bool, err error),
-) error {
-	key := NormalizeController(controller)
-	if key == "" {
-		return errors.New("empty controller address")
+// SwitchSession moves session into organization orgID with POST
+// <controller>/auth/switch-org; the session it replaces must not be used again.
+func SwitchSession(ctx context.Context, controllerBaseURL, session, orgID string, hc *http.Client) (Credentials, error) {
+	var resp sessionResponse
+	endpoint := strings.TrimRight(controllerBaseURL, "/") + "/auth/switch-org"
+	if err := postJSON(ctx, hc, endpoint, session, map[string]string{"organization_id": orgID}, &resp); err != nil {
+		return Credentials{}, err
 	}
-	return withFileLock(dir, func() error {
-		s, err := Load(dir)
-		if err != nil {
-			return err
-		}
-		creds, ok := s.Controllers[key]
-		if ok && creds.AccessToken != "" && creds.RefreshToken != "" && needsRefresh(creds, "", time.Now()) {
-			resp, err := Refresh(ctx, key, creds.RefreshToken, creds.OrganizationID, hc)
-			if err != nil {
-				return err
-			}
-			next := CredentialsFromResponse(resp)
-			if next.RefreshToken == "" {
-				next.RefreshToken = creds.RefreshToken
-			}
-			s.Controllers[key] = next
-			if err := Save(dir, s); err != nil {
-				return err
-			}
-			creds = next
-		}
-		updated, err := fn(&creds)
-		if err != nil {
-			return err
-		}
-		if updated {
-			s.Controllers[key] = creds
-			return Save(dir, s)
-		}
-		return nil
-	})
+	return resp.credentials()
 }
 
-func needsRefresh(c Credentials, targetOrg string, now time.Time) bool {
-	if targetOrg != "" && targetOrg != c.OrganizationID {
-		return true
-	}
-	if c.ExpiresAt <= 0 {
-		return false
-	}
-	return now.Add(refreshMargin).UnixMilli() >= c.ExpiresAt
+func needsRefresh(c Credentials, now time.Time) bool {
+	return now.Add(refreshMargin).Unix() >= c.RefreshAt
 }
 
-// Refresh calls POST <controller>/auth/cli/refresh to obtain a new WorkOS token pair
-// (and optionally switch active organization).
-func Refresh(ctx context.Context, controllerBaseURL, refreshToken, organizationID string, hc *http.Client) (TokenResponse, error) {
-	if hc == nil {
-		hc = &http.Client{Timeout: 30 * time.Second}
+// Refresh renews session with POST <controller>/auth/refresh.
+func Refresh(ctx context.Context, controllerBaseURL, session string, hc *http.Client) (Credentials, error) {
+	base := strings.TrimRight(controllerBaseURL, "/")
+	var resp sessionResponse
+	if err := postJSON(ctx, hc, base+"/auth/refresh", session, nil, &resp); err != nil {
+		var ae *api.Error
+		if errors.As(err, &ae) && ae.Code == api.CodeNotAuthorized {
+			return Credentials{}, errSignInAgain(base, "your session has ended")
+		}
+		return Credentials{}, err
 	}
-	payload := map[string]string{"refreshToken": refreshToken}
-	if organizationID != "" {
-		payload["organizationId"] = organizationID
-	}
-	var out TokenResponse
-	if err := postJSON(ctx, hc, strings.TrimRight(controllerBaseURL, "/")+"/auth/cli/refresh", "", payload, &out); err != nil {
-		return TokenResponse{}, err
-	}
-	return out, nil
+	return resp.credentials()
 }
 
-// LoginDevice runs the OAuth 2.0 Device Authorization Grant flow via the controller's
-// /auth/cli/device/start and /auth/cli/device/poll endpoints (works identically locally
-// and over SSH without any localhost callback listener).
+// Logout ends session with POST <controller>/auth/logout: Bouncer revokes it.
+func Logout(ctx context.Context, controllerBaseURL, session string, hc *http.Client) error {
+	return postJSON(ctx, hc, strings.TrimRight(controllerBaseURL, "/")+"/auth/logout", session, nil, nil)
+}
+
+// LoginDevice signs in with device login through the controller
+// (/auth/device/start and /auth/device/poll, which keep Bouncer's device code
+// to themselves): the user approves in a browser, on this machine or another,
+// so it works the same over SSH.
 func LoginDevice(
 	ctx context.Context,
-	controllerBaseURL, organizationID string,
+	controllerBaseURL string,
 	openURL func(context.Context, string) error,
 	stderr io.Writer,
 	hc *http.Client,
-) (TokenResponse, error) {
-	if hc == nil {
-		hc = &http.Client{Timeout: 30 * time.Second}
-	}
+) (Credentials, error) {
 	base := strings.TrimRight(controllerBaseURL, "/")
 	var start struct {
-		DeviceCode              string `json:"deviceCode"`
-		UserCode                string `json:"userCode"`
-		VerificationURI         string `json:"verificationUri"`
-		VerificationURIComplete string `json:"verificationUriComplete"`
-		ExpiresIn               int    `json:"expiresIn"`
+		UserCode                string `json:"user_code"`
+		VerificationURI         string `json:"verification_uri"`
+		VerificationURIComplete string `json:"verification_uri_complete"`
+		ExpiresIn               int    `json:"expires_in"`
 		Interval                int    `json:"interval"`
+		DeviceToken             string `json:"device_token"`
 	}
-	if err := postJSON(ctx, hc, base+"/auth/cli/device/start", "", map[string]any{}, &start); err != nil {
-		return TokenResponse{}, err
+	if err := postJSON(ctx, hc, base+"/auth/device/start", "", nil, &start); err != nil {
+		return Credentials{}, err
 	}
 	verifyURL := strings.TrimSpace(start.VerificationURIComplete)
 	if verifyURL == "" {
@@ -454,55 +370,73 @@ func LoginDevice(
 		fmt.Fprintf(stderr, "Waiting for authorization...\n")
 	}
 
-	interval := 5 * time.Second
-	if start.Interval > 0 {
-		interval = time.Duration(start.Interval) * time.Second
-	}
-	if interval < devicePollMinInterval {
-		interval = devicePollMinInterval
-	}
+	interval := max(time.Duration(start.Interval)*time.Second, devicePollMinInterval)
 	deadline := time.Now().Add(time.Duration(max(start.ExpiresIn, 300)) * time.Second)
-	pollBody := map[string]string{"deviceCode": start.DeviceCode}
-	if orgID := strings.TrimSpace(organizationID); orgID != "" {
-		pollBody["organizationId"] = orgID
-	}
+	pollBody := map[string]string{"device_token": start.DeviceToken, "mode": "token"}
 	for {
 		if time.Now().After(deadline) {
-			return TokenResponse{}, api.Errorf(api.CodeNotAuthorized, "device login timed out before authorization completed")
+			return Credentials{}, api.Errorf(api.CodeNotAuthorized, "device login timed out before authorization completed").
+				WithSuggestion("run `hotbed login` again")
 		}
 		select {
 		case <-ctx.Done():
-			return TokenResponse{}, ctx.Err()
+			return Credentials{}, ctx.Err()
 		case <-time.After(interval):
 		}
-		var poll TokenResponse
-		if err := postJSON(ctx, hc, base+"/auth/cli/device/poll", "", pollBody, &poll); err != nil {
-			return TokenResponse{}, err
+		var poll struct {
+			sessionResponse
+			Status           string `json:"status"`
+			Interval         int    `json:"interval"`
+			Error            string `json:"error"`
+			ErrorDescription string `json:"error_description"`
+		}
+		if err := postJSON(ctx, hc, base+"/auth/device/poll", "", pollBody, &poll); err != nil {
+			return Credentials{}, err
 		}
 		switch poll.Status {
-		case "complete":
-			return poll, nil
-		case "slow_down":
-			interval += 5 * time.Second
 		case "pending":
-		default:
-			if poll.AccessToken != "" {
-				return poll, nil
+			if poll.Interval > 0 {
+				interval = max(time.Duration(poll.Interval)*time.Second, devicePollMinInterval)
 			}
+		case "approved":
+			return poll.credentials()
+		default:
+			return Credentials{}, api.Errorf(api.CodeNotAuthorized, "device login failed: %s", cmpOr(poll.ErrorDescription, poll.Error, poll.Status))
 		}
 	}
 }
 
+func cmpOr(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// postJSON posts reqBody (nil: no body) to endpoint with bearer (if any) and
+// decodes the JSON answer into out. An error answer is Hotbed's ({code,
+// message}) or the Bouncer SDK's ({error, error_description}).
 func postJSON(ctx context.Context, hc *http.Client, endpoint, bearer string, reqBody any, out any) error {
-	b, err := json.Marshal(reqBody)
+	if hc == nil {
+		hc = &http.Client{Timeout: 30 * time.Second}
+	}
+	var body io.Reader
+	if reqBody != nil {
+		b, err := json.Marshal(reqBody)
+		if err != nil {
+			return err
+		}
+		body = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, body)
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(b))
-	if err != nil {
-		return err
+	if reqBody != nil {
+		req.Header.Set("Content-Type", "application/json")
 	}
-	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	if bearer != "" {
 		req.Header.Set("Authorization", "Bearer "+bearer)
@@ -517,14 +451,25 @@ func postJSON(ctx context.Context, hc *http.Client, endpoint, bearer string, req
 		return err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		code := api.CodeNotAuthorized
+		if resp.StatusCode >= 500 {
+			code = api.CodeControllerUnreachable
+		}
 		var ae api.Error
 		if json.Unmarshal(raw, &ae) == nil && ae.Message != "" {
 			if ae.Code == "" {
-				ae.Code = api.CodeNotAuthorized
+				ae.Code = code
 			}
 			return &ae
 		}
-		return api.Errorf(api.CodeNotAuthorized, "POST %s: HTTP %d: %s", endpoint, resp.StatusCode, strings.TrimSpace(string(raw)))
+		var oe struct {
+			Error            string `json:"error"`
+			ErrorDescription string `json:"error_description"`
+		}
+		if json.Unmarshal(raw, &oe) == nil && oe.Error != "" {
+			return api.Errorf(code, "POST %s: %s", endpoint, cmpOr(oe.ErrorDescription, oe.Error))
+		}
+		return api.Errorf(code, "POST %s: HTTP %d: %s", endpoint, resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 	if out != nil && len(raw) > 0 {
 		return json.Unmarshal(raw, out)

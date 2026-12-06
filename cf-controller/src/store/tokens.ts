@@ -120,150 +120,12 @@ export class TokenStore {
 		return true;
 	}
 
-	// ---- signup_codes & approved_users (Drizzle ORM) --------------------
-
-	seedInitialSignupCode(rawCode: string, nowMs: number): void {
-		const normalized = rawCode.trim().toUpperCase();
-		if (!normalized) return;
-		if (this.meta.get("signup_codes_seeded") !== null) return;
-		this.sql.db
-			.insert(dbSchema.signupCodes)
-			.values({
-				code: normalized,
-				label: "initial",
-				maxUses: null,
-				useCount: 0,
-				createdAt: nowMs,
-				revokedAt: null,
-			})
-			.onConflictDoNothing()
-			.run();
-		this.meta.set("signup_codes_seeded", "1");
-	}
-
-	isUserSignupApproved(userId: string): boolean {
-		const row = this.sql.db
-			.select({ userId: dbSchema.approvedUsers.userId })
-			.from(dbSchema.approvedUsers)
-			.where(eq(dbSchema.approvedUsers.userId, userId))
-			.get();
-		return Boolean(row);
-	}
-
-	countApprovedUsers(): number {
-		return this.sql.db
-			.select({ userId: dbSchema.approvedUsers.userId })
-			.from(dbSchema.approvedUsers)
-			.all().length;
-	}
-
-	listSignupCodes(): Array<{
-		code: string;
-		label: string;
-		maxUses: number | null;
-		useCount: number;
-		createdAt: number;
-		revokedAt: number | null;
-	}> {
-		return this.sql.db
-			.select({
-				code: dbSchema.signupCodes.code,
-				label: dbSchema.signupCodes.label,
-				maxUses: dbSchema.signupCodes.maxUses,
-				useCount: dbSchema.signupCodes.useCount,
-				createdAt: dbSchema.signupCodes.createdAt,
-				revokedAt: dbSchema.signupCodes.revokedAt,
-			})
-			.from(dbSchema.signupCodes)
-			.all()
-			.sort((a, b) => b.createdAt - a.createdAt);
-	}
-
-	listActiveSignupCodes(): Array<{ code: string; maxUses: number | null; useCount: number }> {
-		return this.listSignupCodes()
-			.filter((c) => c.revokedAt === null && (c.maxUses === null || c.useCount < c.maxUses))
-			.map(({ code, maxUses, useCount }) => ({ code, maxUses, useCount }));
-	}
-
-	putSignupCode(row: {
-		code: string;
-		label: string;
-		maxUses: number | null;
-		createdAt: number;
-	}): void {
-		const normalized = row.code.trim().toUpperCase();
-		this.sql.db
-			.insert(dbSchema.signupCodes)
-			.values({
-				code: normalized,
-				label: row.label,
-				maxUses: row.maxUses,
-				useCount: 0,
-				createdAt: row.createdAt,
-				revokedAt: null,
-			})
-			.onConflictDoUpdate({
-				target: dbSchema.signupCodes.code,
-				set: {
-					label: row.label,
-					maxUses: row.maxUses,
-					revokedAt: null,
-				},
-			})
-			.run();
-	}
-
-	revokeSignupCode(rawCode: string, nowMs: number): boolean {
-		const normalized = rawCode.trim().toUpperCase();
-		const existing = this.sql.db
-			.select({ code: dbSchema.signupCodes.code, revokedAt: dbSchema.signupCodes.revokedAt })
-			.from(dbSchema.signupCodes)
-			.where(eq(dbSchema.signupCodes.code, normalized))
-			.get();
-		if (!existing) return false;
-		if (existing.revokedAt === null) {
-			this.sql.db
-				.update(dbSchema.signupCodes)
-				.set({ revokedAt: nowMs })
-				.where(eq(dbSchema.signupCodes.code, normalized))
-				.run();
-		}
-		return true;
-	}
-
-	recordSignupRedemption(userId: string, email: string, matchedCode: string, nowMs: number): void {
-		this.sql.tx(() => {
-			const codeRow = this.sql.db
-				.select({ useCount: dbSchema.signupCodes.useCount })
-				.from(dbSchema.signupCodes)
-				.where(eq(dbSchema.signupCodes.code, matchedCode))
-				.get();
-			if (codeRow) {
-				this.sql.db
-					.update(dbSchema.signupCodes)
-					.set({ useCount: codeRow.useCount + 1 })
-					.where(eq(dbSchema.signupCodes.code, matchedCode))
-					.run();
-			}
-			this.sql.db
-				.insert(dbSchema.approvedUsers)
-				.values({
-					userId,
-					email,
-					signupCode: matchedCode,
-					approvedAt: nowMs,
-				})
-				.onConflictDoNothing()
-				.run();
-		});
-	}
-
 	putApiToken(row: {
 		id: string;
 		tokenHash: string;
 		name: string;
 		userId: string;
-		email: string;
+		login: string;
 		orgRole: string;
 		createdAt: number;
 		expiresAt: number | null;
@@ -275,7 +137,7 @@ export class TokenStore {
 				tokenHash: row.tokenHash,
 				name: row.name,
 				userId: row.userId,
-				email: row.email,
+				login: row.login,
 				orgRole: row.orgRole,
 				createdAt: row.createdAt,
 				lastUsedAt: null,
@@ -288,13 +150,13 @@ export class TokenStore {
 	findApiToken(
 		tokenHash: string,
 		nowMs: number,
-	): { id: string; name: string; userId: string; email: string; orgRole: string } | null {
+	): { id: string; name: string; userId: string; login: string; orgRole: string } | null {
 		const row = this.sql.db
 			.select({
 				id: dbSchema.apiTokens.id,
 				name: dbSchema.apiTokens.name,
 				userId: dbSchema.apiTokens.userId,
-				email: dbSchema.apiTokens.email,
+				login: dbSchema.apiTokens.login,
 				orgRole: dbSchema.apiTokens.orgRole,
 				expiresAt: dbSchema.apiTokens.expiresAt,
 				revokedAt: dbSchema.apiTokens.revokedAt,
@@ -317,7 +179,7 @@ export class TokenStore {
 			id: row.id,
 			name: row.name,
 			userId: row.userId,
-			email: row.email,
+			login: row.login,
 			orgRole: row.orgRole,
 		};
 	}
@@ -326,7 +188,7 @@ export class TokenStore {
 		id: string;
 		name: string;
 		userId: string;
-		email: string;
+		login: string;
 		orgRole: string;
 		createdAt: number;
 		lastUsedAt: number | null;
@@ -338,7 +200,7 @@ export class TokenStore {
 				id: dbSchema.apiTokens.id,
 				name: dbSchema.apiTokens.name,
 				userId: dbSchema.apiTokens.userId,
-				email: dbSchema.apiTokens.email,
+				login: dbSchema.apiTokens.login,
 				orgRole: dbSchema.apiTokens.orgRole,
 				createdAt: dbSchema.apiTokens.createdAt,
 				lastUsedAt: dbSchema.apiTokens.lastUsedAt,
@@ -354,12 +216,12 @@ export class TokenStore {
 
 	getApiToken(
 		id: string,
-	): { id: string; userId: string; email: string; revokedAt: number | null } | null {
+	): { id: string; userId: string; login: string; revokedAt: number | null } | null {
 		const row = this.sql.db
 			.select({
 				id: dbSchema.apiTokens.id,
 				userId: dbSchema.apiTokens.userId,
-				email: dbSchema.apiTokens.email,
+				login: dbSchema.apiTokens.login,
 				revokedAt: dbSchema.apiTokens.revokedAt,
 			})
 			.from(dbSchema.apiTokens)

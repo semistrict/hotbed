@@ -44,7 +44,7 @@ import { parseDurationMs } from "../durations.ts";
 import { ErrorCode, HotbedError, fromUnknownError, hotbedError } from "../errors.ts";
 import { randomHex } from "../ids.ts";
 import { LIVE_CLOUD_STATES } from "../store/cloud.ts";
-import { formatOrgToken } from "../workos.ts";
+import { formatOrgToken } from "../orgs.ts";
 import { drainNode } from "./migration.ts";
 
 /** The secrets cloud nodes are made with, and what each is. */

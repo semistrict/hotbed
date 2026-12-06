@@ -1,11 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { fetchJson } from "./http";
 
+/** The signed-in user. Bouncer gives apps no email: a user is their Hotbed username (login). */
 export interface AuthUser {
   id: string;
-  email: string;
-  firstName: string;
-  lastName: string;
+  login: string;
   name: string;
 }
 
@@ -13,37 +12,38 @@ export interface AuthOrganization {
   id: string;
   name: string;
   role: string;
-  membershipId?: string;
 }
 
 export interface AuthMe {
   authenticated: boolean;
   authMethod: string;
-  workosEnabled: boolean;
+  /** Sign-in with Bouncer and its organizations; false on an owner-token controller. */
+  orgsEnabled: boolean;
   user: AuthUser;
   organization: AuthOrganization | null;
   organizations: AuthOrganization[];
 }
 
 export interface OrgMember {
-  membershipId: string;
+  id: string;
+  /** The member's anonymous Bouncer ID (usr_...), "" until they first sign in. */
   userId: string;
-  email: string;
-  firstName: string;
-  lastName: string;
-  name: string;
   role: string;
   status: string;
-  createdAt: string;
+  /** Whether the member is the signed-in user. */
+  you: boolean;
+  createdAt: number;
 }
 
 export interface OrgInvitation {
   id: string;
-  email: string;
+  /** A masked hint of the invited email (e.g. "b***@acme.com"). */
+  hint: string;
   state: string;
   role: string;
-  expiresAt: string;
-  createdAt: string;
+  expiresAt: number;
+  createdAt: number;
+  /** Returned once, when the invitation is created. */
   acceptInvitationUrl?: string;
 }
 
@@ -71,7 +71,7 @@ export interface ApiTokenMeta {
   id: string;
   name: string;
   userId: string;
-  email: string;
+  login: string;
   orgRole: string;
   createdAt: number;
   lastUsedAt: number | null;
@@ -99,15 +99,14 @@ export async function fetchAuthMe(): Promise<AuthMe | null> {
   return (await res.json()) as AuthMe;
 }
 
-/** Whether the signed-in user may change the organization: always without WorkOS, else its admins and owners. */
+/** Whether the signed-in user may change the organization: always on an owner-token controller, else its admins. */
 export function isOrgAdmin(auth: AuthMe | null | undefined): boolean {
-  if (!auth?.workosEnabled) return true;
-  const role = auth.organization?.role;
-  return role === "admin" || role === "owner";
+  if (!auth?.orgsEnabled) return true;
+  return auth.organization?.role === "admin";
 }
 
 export function isReadOnlyViewer(auth: AuthMe | null | undefined): boolean {
-  return Boolean(auth?.workosEnabled && auth.organization?.role === "viewer");
+  return Boolean(auth?.orgsEnabled && auth.organization?.role === "viewer");
 }
 
 export function useAuthMe() {
@@ -119,25 +118,31 @@ export function useAuthMe() {
   });
 }
 
+function forgetProject() {
+  try {
+    localStorage.removeItem("hotbed-project");
+  } catch {
+    // ignore storage errors
+  }
+}
+
+/** Moves the session into another organization (Bouncer's /auth/switch-org), which has its own cluster. */
 export function useSwitchOrganization() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (organizationId: string) =>
-      fetchJson<{ organization: AuthOrganization }>("/auth/org/switch", {
+      fetchJson<{ user: unknown }>("/auth/switch-org", {
         method: "POST",
-        body: JSON.stringify({ organizationId }),
+        body: JSON.stringify({ organization_id: organizationId }),
       }),
     onSuccess: async () => {
-      try {
-        localStorage.removeItem("hotbed-project");
-      } catch {
-        // ignore storage errors
-      }
+      forgetProject();
       await qc.resetQueries();
     },
   });
 }
 
+/** Creates an organization, its creator its admin; the controller moves the session into it. */
 export function useCreateOrganization() {
   const qc = useQueryClient();
   return useMutation({
@@ -147,11 +152,7 @@ export function useCreateOrganization() {
         body: JSON.stringify({ name }),
       }),
     onSuccess: async () => {
-      try {
-        localStorage.removeItem("hotbed-project");
-      } catch {
-        // ignore
-      }
+      forgetProject();
       await qc.resetQueries();
     },
   });
@@ -262,13 +263,14 @@ export function useRevokeApiToken() {
   });
 }
 
-export async function signOut(): Promise<void> {
-  try {
-    const res = await fetchJson<{ ok: boolean; logoutUrl?: string }>("/auth/logout", {
-      method: "POST",
-    });
-    window.location.href = res.logoutUrl || "/auth/login";
-  } catch {
-    window.location.href = "/auth/login";
-  }
+/**
+ * Signs out: a top-level POST to /auth/logout, which ends the session and
+ * goes through Bouncer's sign-out (a redirect a fetch could not follow).
+ */
+export function signOut(): void {
+  const form = document.createElement("form");
+  form.method = "POST";
+  form.action = "/auth/logout";
+  document.body.appendChild(form);
+  form.submit();
 }

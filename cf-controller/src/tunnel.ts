@@ -1,5 +1,6 @@
 import { fromBinary, toBinary, type DescMessage, type MessageShape } from "@bufbuild/protobuf";
 import { Code, ConnectError } from "@connectrpc/connect";
+import { stripControllerAuthCookies } from "./auth.ts";
 import { ErrorCode, fromUnknownError, HotbedError, hotbedError } from "./errors.ts";
 import { randomHex } from "./ids.ts";
 
@@ -344,22 +345,6 @@ const PROXY_STRIP_WS_HEADERS = new Set([
 	"sec-websocket-protocol",
 ]);
 
-const HOTBED_COOKIE_NAMES = new Set(["hotbed_session", "hotbed_workos_session", "hotbed_org"]);
-
-function stripHotbedCookies(cookieHeader: string): string {
-	const kept: string[] = [];
-	for (const part of cookieHeader.split(";")) {
-		const trimmed = part.trim();
-		if (!trimmed) continue;
-		const eq = trimmed.indexOf("=");
-		const name = (eq >= 0 ? trimmed.slice(0, eq) : trimmed).trim();
-		if (!HOTBED_COOKIE_NAMES.has(name)) {
-			kept.push(trimmed);
-		}
-	}
-	return kept.join("; ");
-}
-
 function sanitizeProxyHeaders(request: Request, isWs: boolean): [string, string][] {
 	const strip = isWs ? PROXY_STRIP_WS_HEADERS : PROXY_STRIP_REQ_HEADERS;
 	// If the caller authenticated to Hotbed using X-Hotbed-Authorization, pass
@@ -372,7 +357,7 @@ function sanitizeProxyHeaders(request: Request, isWs: boolean): [string, string]
 		if (strip.has(lk) || lk.startsWith("x-hotbed-internal-")) return;
 		if (lk === "authorization" && !hasExplicitHotbedAuth) return;
 		if (lk === "cookie") {
-			const cleaned = stripHotbedCookies(value);
+			const cleaned = stripControllerAuthCookies(value);
 			if (cleaned) out.push([key, cleaned]);
 			return;
 		}

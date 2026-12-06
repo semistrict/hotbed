@@ -27,13 +27,13 @@ async function makeOrgToken(
 	const stub = e.CONTROLLER.getByName(doName);
 	const caller: CallerIdentity = {
 		role: "owner",
-		nodeId: `workos:user_${orgId}_${orgRole}`,
+		nodeId: `user:usr_${orgId}_${orgRole}`,
 		hostname: email,
 		login: email,
 		userId: `user_${orgId}_${orgRole}`,
 		orgId,
 		orgRole,
-		authMethod: "workos-jwt",
+		authMethod: "bouncer-token",
 	};
 	const mintReq = new Request("https://hotbed.test/admin/api-tokens", {
 		method: "POST",
@@ -119,7 +119,7 @@ describe("Durable Object SQL & schema RPCs", () => {
 		const ctrlSchema = await ctrlStub.adminInspectSchema();
 		expect(ctrlSchema.tables.some((t) => t.name === "nodes")).toBe(true);
 		expect(ctrlSchema.tables.some((t) => t.name === "git_credentials")).toBe(false);
-		expect(ctrlSchema.tables.some((t) => t.name === "signup_codes")).toBe(false);
+		expect(ctrlSchema.tables.some((t) => t.name === "cloudflare_credentials")).toBe(false);
 		expect(ctrlSchema.tables.some((t) => t.name === "kv_meta")).toBe(false);
 		expect(ctrlSchema.clusterId).toBeTruthy();
 
@@ -129,7 +129,7 @@ describe("Durable Object SQL & schema RPCs", () => {
 			expect(ctrlSql.result.columns).toEqual(["name"]);
 		}
 
-		for (const sensitiveTable of ["git_credentials", "signup_codes", "kv_meta"]) {
+		for (const sensitiveTable of ["git_credentials", "cloudflare_credentials", "kv_meta"]) {
 			const denied = await ctrlStub.adminQuerySql(`SELECT * FROM ${sensitiveTable}`);
 			expect(denied.ok).toBe(false);
 			if (!denied.ok) {

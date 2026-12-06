@@ -35,9 +35,9 @@ vi.mock("../lib/auth", async (importOriginal) => {
     useAuthMe: () => ({
       data: {
         authenticated: true,
-        authMethod: "workos-cookie",
-        workosEnabled: true,
-        user: { id: "u1", email: "user@acme.test", firstName: "U", lastName: "S", name: "U S" },
+        authMethod: "bouncer-cookie",
+        orgsEnabled: true,
+        user: { id: "u1", login: "u1", name: "u1" },
         organization: { id: "org_1", name: "Acme", role: mockRole },
         organizations: [{ id: "org_1", name: "Acme", role: mockRole }],
       },

@@ -2,8 +2,7 @@ import { isOrgAdminCaller } from "./auth.ts";
 import { callCollector } from "./collector.ts";
 import type { ControllerEnv } from "./controller-do.ts";
 import { GC_BUCKET_NAME, GC_QUEUE_NAME, GC_SCHEDULE } from "./gc-schedule.ts";
-import { isWorkOSEnabled } from "./workos.ts";
-import { edgeCaller, resolveEdgeRouting, withSetCookie } from "./workos-routes.ts";
+import { edgeCaller, resolveEdgeRouting, withSetCookie } from "./auth-routes.ts";
 
 const BASE32_SEGMENT_RE = /^[0-9a-hjkmnp-tv-z]+$/i;
 
@@ -22,8 +21,8 @@ async function authorizeGcRequest(
 	request: Request,
 	url: URL,
 	env: ControllerEnv,
-): Promise<{ ok: true; setCookie?: string } | { ok: false; response: Response }> {
-	let setCookie: string | undefined;
+): Promise<{ ok: true; setCookie?: string[] } | { ok: false; response: Response }> {
+	let setCookie: string[] | undefined;
 	try {
 		const routing = await resolveEdgeRouting(request, url, env, {
 			allowTopLevelNavigate: false,
@@ -39,7 +38,7 @@ async function authorizeGcRequest(
 			};
 		}
 
-		// Every WorkOS user has role "owner"; cluster GC (sweeping, deleting
+		// Every signed-in user has role "owner"; cluster GC (sweeping, deleting
 		// cells) is for organization admins and the global OWNER_TOKEN alone.
 		const caller = await edgeCaller(request, env, routing, { allowTopLevelNavigate: false });
 		if (!isOrgAdminCaller(caller)) {
@@ -56,7 +55,7 @@ async function authorizeGcRequest(
 		}
 
 		// Cluster-wide R2 garbage collection belongs to the default/owner org alone.
-		if (isWorkOSEnabled(env) && routing.doName !== "default" && !routing.globalAdmin) {
+		if (routing.doName !== "default" && !routing.globalAdmin) {
 			return {
 				ok: false,
 				response: withSetCookie(

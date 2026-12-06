@@ -96,7 +96,7 @@ func TestInterruptedExits130(t *testing.T) {
 func TestLocalControllerUsesLoginDefaultWithoutWorker(t *testing.T) {
 	hotbedDir := filepath.Join(t.TempDir(), ".hotbed")
 	const want = "https://hotbed.semistrict.com"
-	if err := cliauth.SaveCredentials(hotbedDir, want, cliauth.Credentials{AccessToken: "tok-test"}, true); err != nil {
+	if err := cliauth.SaveCredentials(hotbedDir, want, cliauth.Credentials{Session: "bws1.test", RefreshAt: 1 << 40}, true); err != nil {
 		t.Fatalf("SaveCredentials: %v", err)
 	}
 	got, err := localControllerIn(func(string) string { return "" }, hotbedDir, func() (string, error) { return hotbedDir, nil })

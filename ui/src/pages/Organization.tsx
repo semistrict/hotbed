@@ -48,12 +48,12 @@ export function OrganizationPage() {
   const { data: auth } = useAuthMe();
   const { data: snap } = useSnapshot();
   const [, chooseProject] = useProject();
-  const workosEnabled = Boolean(auth?.workosEnabled);
+  const orgsEnabled = Boolean(auth?.orgsEnabled);
   const activeOrg = auth?.organization ?? null;
   const orgAdmin = isOrgAdmin(auth);
   const isViewer = isReadOnlyViewer(auth);
 
-  const { data: team, isLoading: loadingTeam, error: teamErr } = useOrgMembers(Boolean(workosEnabled && activeOrg));
+  const { data: team, isLoading: loadingTeam, error: teamErr } = useOrgMembers(Boolean(orgsEnabled && activeOrg));
   const { data: joinTokens, isLoading: loadingJoinTokens, error: joinTokensErr } = useJoinTokens();
   const { data: apiTokens, isLoading: loadingApiTokens, error: apiTokensErr } = useApiTokens();
 
@@ -142,7 +142,7 @@ export function OrganizationPage() {
         title={activeOrg ? activeOrg.name : "Organization & Access"}
         sub={
           activeOrg
-            ? `Isolated Cloudflare Durable Object · ${activeOrg.id} · cluster ${snap?.clusterId ?? "…"} · signed in as ${auth?.user.email ?? ""}`
+            ? `Isolated Cloudflare Durable Object · ${activeOrg.id} · cluster ${snap?.clusterId ?? "…"} · signed in as ${auth?.user.login ?? ""}`
             : `Cluster ${snap?.clusterId ?? "…"} · manage worker join tokens and API tokens`
         }
         right={
@@ -155,7 +155,7 @@ export function OrganizationPage() {
         }
       />
 
-      {workosEnabled && (
+      {orgsEnabled && (
         <div className="grid gap-6 lg:grid-cols-2">
           <Card
             title="Organizations"
@@ -285,26 +285,27 @@ export function OrganizationPage() {
                 <div className="space-y-1.5">
                   {(team?.members ?? []).map((m) => (
                     <div
-                      key={m.membershipId}
+                      key={m.id}
                       className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-background/40 px-3 py-2"
                     >
                       <div className="min-w-0">
                         <div className="truncate text-[12.5px] font-medium text-foreground">
-                          {m.name}
-                          {m.userId === auth?.user.id && (
+                          {m.you ? auth?.user.login : m.userId || "not signed in yet"}
+                          {m.you && (
                             <span className="ml-1.5 font-mono text-[10.5px] text-muted-foreground">(you)</span>
                           )}
                         </div>
                         <div className="truncate font-mono text-[11px] text-muted-foreground">
-                          {m.email} · {m.role}
+                          {m.role}
+                          {m.status !== "active" ? ` · ${m.status}` : ""}
                         </div>
                       </div>
-                      {orgAdmin && m.userId !== auth?.user.id && (
+                      {orgAdmin && !m.you && (
                         <Button
                           type="button"
                           variant="outline"
                           size="xs"
-                          onClick={() => removeMember.mutate(m.membershipId)}
+                          onClick={() => removeMember.mutate(m.id)}
                           className="font-mono text-[10.5px] text-muted-foreground hover:border-critical/60 hover:text-critical"
                         >
                           Remove
@@ -323,7 +324,7 @@ export function OrganizationPage() {
                         className="flex items-center justify-between gap-2 rounded-lg border border-dashed border-border px-3 py-2"
                       >
                         <div className="min-w-0">
-                          <div className="truncate text-[12px] text-foreground">{inv.email}</div>
+                          <div className="truncate text-[12px] text-foreground">{inv.hint}</div>
                           <div className="font-mono text-[10.5px] text-muted-foreground">
                             {inv.role} · expires {formatDate(inv.expiresAt)}
                           </div>
@@ -526,7 +527,7 @@ export function OrganizationPage() {
                   <div className="min-w-0">
                     <div className="truncate text-[12px] font-medium text-foreground">{t.name}</div>
                     <div className="font-mono text-[10.5px] text-muted-foreground">
-                      {t.email} · created {formatDate(t.createdAt)}
+                      {t.login} · created {formatDate(t.createdAt)}
                       {t.expiresAt ? ` · exp ${formatDate(t.expiresAt)}` : ""}
                       {t.revokedAt ? " · revoked" : ""}
                     </div>

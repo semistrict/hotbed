@@ -73,7 +73,7 @@ import type { NodeView } from "../placement.ts";
 import { isSupportedPlatform } from "../builds.ts";
 import { isOrgAdminCaller, sha256Hex } from "../auth.ts";
 import { getCaller } from "../connect-adapter.ts";
-import { formatOrgToken } from "../workos.ts";
+import { formatOrgToken } from "../orgs.ts";
 import { linkCloudNode } from "./cloud.ts";
 import { cladefsStoreMismatch } from "../cloud/cladefs-secrets.ts";
 import { ensureRepoProject, hostingFor, projectsWithCounts, repoById } from "../project-scope.ts";
