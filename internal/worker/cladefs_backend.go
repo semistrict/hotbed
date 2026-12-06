@@ -69,6 +69,7 @@ type cladefsBackend interface {
 	forgetStore()
 
 	EnsureProvisionedBaseImage(ctx context.Context, spec baseimage.Spec, prov baseimage.Provisioner) (cladefs.CellRef, error)
+	forgetBaseImage(key string, cell uint64)
 	ensureProjectBase(ctx context.Context, p *pb.HostedProject, heads map[string]string, shared *pb.SharedBase,
 		spec baseimage.Spec, prov baseimage.Provisioner, sandboxEnv []string, onBaseTarget func(baseID string),
 		runFreshen managedFreshenRunner, opts ensureBaseOpts) (ensureBaseResult, error)
@@ -241,8 +242,9 @@ type cladefsCore struct {
 	baseMu     sync.Mutex // serializes base image provisioning
 	held       heldBases  // the project bases this node hands out
 	retirer    baseRetirer
-	imagesMu   sync.Mutex
-	baseImages map[string]cladefs.CellRef // baseKey -> R2 base image cell; guarded by imagesMu
+	imagesMu      sync.Mutex
+	baseImages    map[string]cladefs.CellRef // baseKey -> R2 base image cell; guarded by imagesMu
+	baseImageMeta map[string]baseImageMeta   // baseKey -> image slot + LRU timestamp; guarded by imagesMu
 
 	promoMu        sync.Mutex
 	preparedPromo  map[promoCellKey]bool          // cells with an active cladefsd PrepareEphemeralPromotion
@@ -252,7 +254,8 @@ type cladefsCore struct {
 func newCladefsCore(flavor cladefsFlavor, peer cladefsPeer, workerDir string) cladefsCore {
 	deletes := &bucketCellDeletes{}
 	return cladefsCore{
-		cladefsFlavor: flavor, peer: peer, workerDir: workerDir, baseImages: map[string]cladefs.CellRef{},
+		cladefsFlavor: flavor, peer: peer, workerDir: workerDir,
+		baseImages: map[string]cladefs.CellRef{}, baseImageMeta: map[string]baseImageMeta{},
 		held: heldBases{deletes: deletes}, retirer: baseRetirer{deletes: deletes},
 		preparedPromo: map[promoCellKey]bool{}, preparingPromo: map[promoCellKey]chan struct{}{},
 	}
@@ -432,12 +435,22 @@ func (c *cladefsCore) loadCachedBases() {
 			slog.Warn("read cached base image", "file", ent.Name(), "err", err)
 			continue
 		}
-		var ref cladefs.CellRef
-		if json.Unmarshal(raw, &ref) == nil && ref.Cell > 0 && ref.Version > 0 && ref.Tenant == tenant {
+		var rec cachedBaseImageRecord
+		if json.Unmarshal(raw, &rec) == nil && rec.Cell > 0 && rec.Version > 0 && rec.Tenant == tenant {
 			if c.baseImages == nil {
 				c.baseImages = map[string]cladefs.CellRef{}
 			}
-			c.baseImages[strings.TrimSuffix(key, ".json")] = ref
+			if c.baseImageMeta == nil {
+				c.baseImageMeta = map[string]baseImageMeta{}
+			}
+			if rec.LastUsedAt == 0 {
+				if info, ierr := ent.Info(); ierr == nil {
+					rec.LastUsedAt = info.ModTime().UnixMilli()
+				}
+			}
+			k := strings.TrimSuffix(key, ".json")
+			c.baseImages[k] = rec.CellRef
+			c.baseImageMeta[k] = rec.baseImageMeta
 		}
 	}
 }
@@ -456,6 +469,7 @@ func (c *cladefsCore) forgetStore() {
 	c.retirer.forgetAll()
 	c.imagesMu.Lock()
 	c.baseImages = map[string]cladefs.CellRef{}
+	c.baseImageMeta = map[string]baseImageMeta{}
 	c.imagesMu.Unlock()
 	if c.workerDir == "" {
 		return
@@ -734,6 +748,25 @@ func (c *cladefsCore) DeleteSnapshotCell(ctx context.Context, cell *pb.CladefsCe
 	return nil
 }
 
+// forgetBaseImage removes a cached base image entry (and its cache file) when
+// its R2 cell is known to be gone, so the next caller re-provisions it.
+func (c *cladefsCore) forgetBaseImage(key string, cell uint64) {
+	if key == "" {
+		return
+	}
+	c.imagesMu.Lock()
+	cur, ok := c.baseImages[key]
+	removed := ok && (cell == 0 || cur.Cell == cell)
+	if removed {
+		delete(c.baseImages, key)
+		delete(c.baseImageMeta, key)
+	}
+	c.imagesMu.Unlock()
+	if removed && c.cacheDir() != "" {
+		_ = os.Remove(filepath.Join(c.cacheDir(), "baseimage-"+key+".json"))
+	}
+}
+
 // EnsureProvisionedBaseImage returns the provisioned base image cell for
 // spec, versioned and synced to R2, building it unless the node has it.
 func (c *cladefsCore) EnsureProvisionedBaseImage(ctx context.Context, spec baseimage.Spec, prov baseimage.Provisioner) (cladefs.CellRef, error) {
@@ -743,11 +776,32 @@ func (c *cladefsCore) EnsureProvisionedBaseImage(ctx context.Context, spec basei
 	c.baseMu.Lock()
 	defer c.baseMu.Unlock()
 
+	now := time.Now()
 	c.imagesMu.Lock()
 	ref, ok := c.baseImages[key]
+	var persistHit *cachedBaseImageRecord
+	if ok && ref.Cell > 0 && ref.Version > 0 {
+		if c.baseImageMeta == nil {
+			c.baseImageMeta = map[string]baseImageMeta{}
+		}
+		meta := c.baseImageMeta[key]
+		needSave := meta.Image == "" && spec.Image != ""
+		if spec.Image != "" && meta.Image == "" {
+			meta.Image = spec.Image
+		}
+		meta.LastUsedAt = now.UnixMilli()
+		c.baseImageMeta[key] = meta
+		if needSave {
+			rec := cachedBaseImageRecord{CellRef: ref, baseImageMeta: meta}
+			persistHit = &rec
+		}
+	}
 	c.imagesMu.Unlock()
 	if ok && ref.Cell > 0 && ref.Version > 0 {
-		c.retirer.sweep(ctx, c.currentStore(), time.Now())
+		if persistHit != nil {
+			c.saveCacheJSON("baseimage-"+key+".json", *persistHit)
+		}
+		c.retirer.sweep(ctx, c.currentStore(), now)
 		return ref, nil
 	}
 
@@ -768,15 +822,20 @@ func (c *cladefsCore) EnsureProvisionedBaseImage(ctx context.Context, spec basei
 	}
 	ref.Version = ver
 
+	now = time.Now()
+	meta := baseImageMeta{Image: spec.Image, LastUsedAt: now.UnixMilli()}
 	c.imagesMu.Lock()
 	if c.baseImages == nil {
 		c.baseImages = map[string]cladefs.CellRef{}
 	}
-	superseded := collectSupersededBaseImages(c.baseImages, key, ref.Cell)
+	if c.baseImageMeta == nil {
+		c.baseImageMeta = map[string]baseImageMeta{}
+	}
+	superseded := collectSupersededBaseImages(c.baseImages, c.baseImageMeta, key, spec.Image, ref.Cell, maxCachedBaseImages)
 	c.baseImages[key] = ref
+	c.baseImageMeta[key] = meta
 	c.imagesMu.Unlock()
-	c.saveCacheJSON("baseimage-"+key+".json", ref)
-	now := time.Now()
+	c.saveCacheJSON("baseimage-"+key+".json", cachedBaseImageRecord{CellRef: ref, baseImageMeta: meta})
 	retireSupersededBaseImages(c.cacheDir(), superseded, &c.retirer, now)
 	c.retirer.sweep(ctx, c.currentStore(), now)
 	slog.Info("base image provisioned and synced to R2", "runtime", c.kind, "key", key, "cell", ref.Cell, "version", ref.Version)
@@ -1001,6 +1060,9 @@ func (c *cladefsCore) buildProjectBase(
 	})
 	if err != nil {
 		if prevBase == nil {
+			if cladefs.IsGone(err) {
+				c.forgetBaseImage(baseKey, from.Cell)
+			}
 			return failPrep(time.Since(prepStart), fmt.Errorf("fork %s project base %s: %w", c.label, baseID, err))
 		}
 		if ctx.Err() != nil {
@@ -1654,6 +1716,16 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 					// remote cell can never poison this node's base cache.
 					projBase = b.heldBases().hold(p.Name, projBase, false, false)
 					e.recordWarmCladefsBase(p, projBase, goruntime.GOARCH)
+				} else if err != nil && projBase == nil && cladefs.IsGone(err) {
+					b.forgetBaseImage(baseKey, fromRef.Cell)
+					if imgRef, ierr := b.EnsureProvisionedBaseImage(forkCtx, baseSpec, prov); ierr == nil {
+						cell, err = e.prepareCladefsCell(forkCtx, w, b, req.Id, imgRef, req.GetFencingToken(), captureBase, initBoot, skipBoot)
+						if err == nil && preserveCapture {
+							b.SetPreserveCaptureCell(req.Id, true)
+						}
+					} else {
+						err = ierr
+					}
 				} else if err != nil && projBase != nil && cladefs.IsGone(err) {
 					b.heldBases().forget(p.Name, projBase.Ref)
 					projBase = nil

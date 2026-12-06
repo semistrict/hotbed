@@ -1,12 +1,14 @@
 package worker
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -201,20 +203,92 @@ func (r *baseRetirer) sweep(ctx context.Context, store *cladefs.Store, now time.
 	r.mu.Unlock()
 }
 
-type supersededBaseImage struct {
-	key string
-	ref cladefs.CellRef
+const maxCachedBaseImages = 8
+
+type baseImageMeta struct {
+	Image      string `json:"image,omitempty"`
+	LastUsedAt int64  `json:"last_used_at,omitempty"`
 }
 
-// collectSupersededBaseImages removes every cached base image other than keepKey
-// (with a distinct non-zero cell ID) from baseImages and returns them for
-// cache-file cleanup and deferred R2 retirement. Caller must hold the map lock.
-func collectSupersededBaseImages(baseImages map[string]cladefs.CellRef, keepKey string, keepCell uint64) []supersededBaseImage {
+type cachedBaseImageRecord struct {
+	cladefs.CellRef
+	baseImageMeta
+}
+
+type supersededBaseImage struct {
+	key      string
+	ref      cladefs.CellRef
+	keepFile bool // true when key itself was overwritten with a newer cell
+}
+
+// baseImageSlot groups base image keys belonging to the same logical OS image
+// tag (e.g. "public.ecr.aws/debian/debian:trixie-slim" vs
+// "public.ecr.aws/ubuntu/ubuntu:24.04") by stripping any "@sha256:..." content
+// digest. Rebuilding the same slot (digest, provisioner, DNS, or disk change)
+// retires its previous cell, while distinct OS images stay cached side by side.
+func baseImageSlot(image string) string {
+	image = strings.TrimSpace(image)
+	if i := strings.IndexByte(image, '@'); i > 0 {
+		image = image[:i]
+	}
+	return image
+}
+
+// collectSupersededBaseImages removes cached base images that are actually
+// superseded by storing keepKey (for keepImage/keepCell) and returns them for
+// cache-file cleanup and deferred R2 retirement:
+//  1. An older cell previously cached under keepKey itself.
+//  2. Any other key in the same non-empty baseImageSlot(keepImage), without
+//     evicting unrelated OS images (e.g. ubuntu:24.04 for CI vs debian:trixie
+//     for project workspaces).
+//  3. Least-recently-used entries beyond maxKeep (defaults to
+//     maxCachedBaseImages).
+//
+// Caller must hold the map lock.
+func collectSupersededBaseImages(
+	baseImages map[string]cladefs.CellRef,
+	meta map[string]baseImageMeta,
+	keepKey, keepImage string,
+	keepCell uint64,
+	maxKeep int,
+) []supersededBaseImage {
+	if maxKeep <= 0 {
+		maxKeep = maxCachedBaseImages
+	}
 	var out []supersededBaseImage
+	if oldRef, ok := baseImages[keepKey]; ok && oldRef.Cell > 0 && oldRef.Cell != keepCell {
+		out = append(out, supersededBaseImage{key: keepKey, ref: oldRef, keepFile: true})
+	}
+	keepSlot := baseImageSlot(keepImage)
+	var remaining []string
 	for oldKey, oldRef := range baseImages {
-		if oldKey != keepKey && oldRef.Cell > 0 && oldRef.Cell != keepCell {
-			out = append(out, supersededBaseImage{key: oldKey, ref: oldRef})
+		if oldKey == keepKey {
+			continue
+		}
+		if keepSlot != "" && baseImageSlot(meta[oldKey].Image) == keepSlot {
+			if oldRef.Cell > 0 && oldRef.Cell != keepCell {
+				out = append(out, supersededBaseImage{key: oldKey, ref: oldRef})
+			}
 			delete(baseImages, oldKey)
+			delete(meta, oldKey)
+			continue
+		}
+		remaining = append(remaining, oldKey)
+	}
+	if excess := len(remaining) + 1 - maxKeep; excess > 0 {
+		slices.SortFunc(remaining, func(a, b string) int {
+			if c := cmp.Compare(meta[a].LastUsedAt, meta[b].LastUsedAt); c != 0 {
+				return c
+			}
+			return cmp.Compare(a, b)
+		})
+		for _, oldKey := range remaining[:excess] {
+			oldRef := baseImages[oldKey]
+			if oldRef.Cell > 0 && oldRef.Cell != keepCell {
+				out = append(out, supersededBaseImage{key: oldKey, ref: oldRef})
+			}
+			delete(baseImages, oldKey)
+			delete(meta, oldKey)
 		}
 	}
 	return out
@@ -224,7 +298,7 @@ func collectSupersededBaseImages(baseImages map[string]cladefs.CellRef, keepKey 
 // enqueues their R2 cells for deferred deletion after the grace window.
 func retireSupersededBaseImages(cacheDir string, superseded []supersededBaseImage, retirer *baseRetirer, now time.Time) {
 	for _, old := range superseded {
-		if cacheDir != "" {
+		if cacheDir != "" && !old.keepFile {
 			_ = os.Remove(filepath.Join(cacheDir, "baseimage-"+old.key+".json"))
 		}
 		retirer.enqueue(old.ref.Tenant, old.ref.Cell, "baseimage-"+old.key, now)

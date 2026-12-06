@@ -275,10 +275,14 @@ func TestRetireSupersededBaseImagesRemovesStaleJSONAndRetiresCells(t *testing.T)
 	}
 	oldJSON := filepath.Join(cacheDir, "baseimage-old-key.json")
 	newJSON := filepath.Join(cacheDir, "baseimage-new-key.json")
+	ciJSON := filepath.Join(cacheDir, "baseimage-ubuntu-key.json")
 	if err := os.WriteFile(oldJSON, []byte(`{"cell":201,"version":1}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(newJSON, []byte(`{"cell":202,"version":2}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ciJSON, []byte(`{"cell":203,"version":1}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -289,14 +293,25 @@ func TestRetireSupersededBaseImagesRemovesStaleJSONAndRetiresCells(t *testing.T)
 	}
 
 	baseImages := map[string]cladefs.CellRef{
-		"old-key": {Tenant: 0, Cell: 201, Version: 1},
-		"new-key": {Tenant: 0, Cell: 202, Version: 2},
+		"old-key":    {Tenant: 0, Cell: 201, Version: 1},
+		"new-key":    {Tenant: 0, Cell: 202, Version: 2},
+		"ubuntu-key": {Tenant: 0, Cell: 203, Version: 1},
+	}
+	meta := map[string]baseImageMeta{
+		"old-key":    {Image: "public.ecr.aws/debian/debian:trixie-slim@sha256:old", LastUsedAt: 100},
+		"new-key":    {Image: "public.ecr.aws/debian/debian:trixie-slim@sha256:new", LastUsedAt: 200},
+		"ubuntu-key": {Image: "public.ecr.aws/ubuntu/ubuntu:24.04@sha256:u24", LastUsedAt: 150},
 	}
 	var r baseRetirer
 	r.load(cacheDir)
 	r.setGrace(0)
 
-	superseded := collectSupersededBaseImages(baseImages, "new-key", 202)
+	// Rebuilding debian:trixie-slim retires only the older debian:trixie-slim
+	// entry and leaves distinct OS images (ubuntu:24.04) intact.
+	superseded := collectSupersededBaseImages(
+		baseImages, meta,
+		"new-key", "public.ecr.aws/debian/debian:trixie-slim@sha256:new", 202, maxCachedBaseImages,
+	)
 	if len(superseded) != 1 || superseded[0].key != "old-key" || superseded[0].ref.Cell != 201 {
 		t.Fatalf("superseded = %+v, want [old-key/201]", superseded)
 	}
@@ -305,6 +320,9 @@ func TestRetireSupersededBaseImagesRemovesStaleJSONAndRetiresCells(t *testing.T)
 	}
 	if _, kept := baseImages["new-key"]; !kept {
 		t.Fatal("new-key was unexpectedly removed from baseImages map")
+	}
+	if _, kept := baseImages["ubuntu-key"]; !kept {
+		t.Fatal("distinct OS image ubuntu-key was unexpectedly evicted")
 	}
 
 	now := time.Now()
@@ -315,6 +333,9 @@ func TestRetireSupersededBaseImagesRemovesStaleJSONAndRetiresCells(t *testing.T)
 	if _, err := os.Stat(newJSON); err != nil {
 		t.Fatalf("active %s was removed: %v", newJSON, err)
 	}
+	if _, err := os.Stat(ciJSON); err != nil {
+		t.Fatalf("distinct OS image %s was removed: %v", ciJSON, err)
+	}
 
 	r.sweep(ctx, store, now)
 	if len(api.createReqs) != 1 || api.createReqs[0].GetCell() != 201 {
@@ -322,6 +343,52 @@ func TestRetireSupersededBaseImagesRemovesStaleJSONAndRetiresCells(t *testing.T)
 	}
 	if len(api.deleteReqs) != 1 {
 		t.Fatalf("expected DeleteCell for superseded baseimage 201, got %+v", api.deleteReqs)
+	}
+}
+
+func TestCollectSupersededBaseImagesLRUAndSameKeyOverwrite(t *testing.T) {
+	tmp := t.TempDir()
+	cacheDir := filepath.Join(tmp, "bases")
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	k1JSON := filepath.Join(cacheDir, "baseimage-k1.json")
+	k2JSON := filepath.Join(cacheDir, "baseimage-k2.json")
+	if err := os.WriteFile(k1JSON, []byte(`{"cell":101,"version":1}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(k2JSON, []byte(`{"cell":102,"version":1}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	baseImages := map[string]cladefs.CellRef{
+		"k1": {Tenant: 0, Cell: 101, Version: 1},
+		"k2": {Tenant: 0, Cell: 102, Version: 1},
+	}
+	meta := map[string]baseImageMeta{
+		"k1": {Image: "public.ecr.aws/debian/debian:trixie-slim@sha256:a", LastUsedAt: 10},
+		"k2": {Image: "public.ecr.aws/ubuntu/ubuntu:24.04@sha256:b", LastUsedAt: 20},
+	}
+
+	// 1. Adding a third distinct OS image with maxKeep=2 evicts only the LRU (k1).
+	evicted := collectSupersededBaseImages(baseImages, meta, "k3", "public.ecr.aws/ubuntu/ubuntu:22.04@sha256:c", 103, 2)
+	if len(evicted) != 1 || evicted[0].key != "k1" || evicted[0].ref.Cell != 101 || evicted[0].keepFile {
+		t.Fatalf("LRU evicted = %+v, want [k1/101 keepFile=false]", evicted)
+	}
+	if _, ok := baseImages["k2"]; !ok {
+		t.Fatal("newer distinct image k2 was evicted instead of LRU k1")
+	}
+
+	// 2. Overwriting k2 with a rebuilt cell retires the old cell without removing baseimage-k2.json.
+	replaced := collectSupersededBaseImages(baseImages, meta, "k2", "public.ecr.aws/ubuntu/ubuntu:24.04@sha256:b", 202, 2)
+	if len(replaced) != 1 || replaced[0].key != "k2" || replaced[0].ref.Cell != 102 || !replaced[0].keepFile {
+		t.Fatalf("same-key replaced = %+v, want [k2/102 keepFile=true]", replaced)
+	}
+	var r baseRetirer
+	r.load(cacheDir)
+	retireSupersededBaseImages(cacheDir, replaced, &r, time.Now())
+	if _, err := os.Stat(k2JSON); err != nil {
+		t.Fatalf("overwritten key cache file %s was deleted: %v", k2JSON, err)
 	}
 }
 
