@@ -516,3 +516,89 @@ func TestEnsureHostsEntry(t *testing.T) {
 		t.Fatalf("second ensureHostsEntry mutated file: %q", string(got2))
 	}
 }
+
+func TestPrepareGuestTmpDirsAtomicSwapAndAsyncCleanup(t *testing.T) {
+	root := t.TempDir()
+	tmpDir := filepath.Join(root, "tmp")
+	nested := filepath.Join(tmpDir, "big-test-dir", "sub")
+	if err := os.MkdirAll(nested, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nested, "blob"), []byte("data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a leftover stale tmp dir from a prior crashed boot.
+	priorStale := filepath.Join(root, staleTmpPrefix+"1")
+	if err := os.MkdirAll(priorStale, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(priorStale, "old"), []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Unrelated root file must remain untouched.
+	keepFile := filepath.Join(root, "keep")
+	if err := os.WriteFile(keepFile, []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	prepareGuestTmpDirs(nil, root, true)
+
+	// /tmp must immediately be empty with sticky 01777 permissions.
+	entries, err := os.ReadDir(tmpDir)
+	if err != nil {
+		t.Fatalf("ReadDir /tmp: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("/tmp entries after atomic swap = %d, want 0", len(entries))
+	}
+	st, err := os.Stat(tmpDir)
+	if err != nil {
+		t.Fatalf("Stat /tmp: %v", err)
+	}
+	if st.Mode().Perm() != 0o777 || st.Mode()&os.ModeSticky == 0 {
+		t.Fatalf("/tmp mode = %v, want 01777 (sticky + 0777)", st.Mode())
+	}
+
+	// Old /tmp contents must have been moved to a .hotbed-stale-tmp-* directory
+	// rather than deleted synchronously.
+	rootEntries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleCount := 0
+	for _, e := range rootEntries {
+		if strings.HasPrefix(e.Name(), staleTmpPrefix) {
+			staleCount++
+		}
+	}
+	if staleCount != 2 {
+		t.Fatalf("stale tmp dirs before async cleanup = %d, want 2 (prior + swapped)", staleCount)
+	}
+
+	// Async cleanup removes both stale dirs and preserves unrelated files.
+	cleanStaleTmpDirs(nil, root)
+	rootEntries, err = os.ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range rootEntries {
+		if strings.HasPrefix(e.Name(), staleTmpPrefix) {
+			t.Fatalf("stale tmp dir left behind after cleanStaleTmpDirs: %s", e.Name())
+		}
+	}
+	if _, err := os.Stat(keepFile); err != nil {
+		t.Fatalf("unrelated root file missing after cleanup: %v", err)
+	}
+
+	// Empty /tmp must not create any new stale tmp dir.
+	prepareGuestTmpDirs(nil, root, true)
+	rootEntries, err = os.ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range rootEntries {
+		if strings.HasPrefix(e.Name(), staleTmpPrefix) {
+			t.Fatalf("empty /tmp unexpectedly created stale dir: %s", e.Name())
+		}
+	}
+}

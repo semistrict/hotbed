@@ -4,6 +4,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
@@ -49,21 +50,49 @@ var pid1Mounts = []pid1Mount{
 	{"bpf", "/sys/fs/bpf", "bpf", 0, ""},
 }
 
+const staleTmpPrefix = ".hotbed-stale-tmp-"
+
+func dirNonEmpty(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	names, _ := f.Readdirnames(1)
+	return len(names) > 0
+}
+
 // prepareGuestTmpDirs ensures /tmp and /var/tmp under root exist with mode
-// 01777 and, when clearTmp is true, clears stale entries from /tmp on boot.
+// 01777 and, when clearTmp is true, clears stale entries from /tmp in O(1)
+// by atomically renaming a non-empty /tmp aside to <root>/.hotbed-stale-tmp-*
+// and creating a fresh /tmp. Callers run cleanStaleTmpDirs asynchronously after
+// guestd starts so large leftover /tmp trees never stall PID 1 past the 30s
+// silent-boot timeout.
 func prepareGuestTmpDirs(log *slog.Logger, root string, clearTmp bool) {
 	tmpDir := filepath.Join(root, "tmp")
-	if err := os.MkdirAll(tmpDir, 0o777); err != nil && log != nil {
-		log.Warn("mkdir /tmp failed", "path", tmpDir, "err", err)
-	}
-	if clearTmp {
-		if entries, err := os.ReadDir(tmpDir); err == nil {
-			for _, ent := range entries {
-				if err := os.RemoveAll(filepath.Join(tmpDir, ent.Name())); err != nil && log != nil {
-					log.Warn("clean /tmp entry failed", "name", ent.Name(), "err", err)
+	if clearTmp && dirNonEmpty(tmpDir) {
+		stalePath := filepath.Join(root, fmt.Sprintf("%s%d", staleTmpPrefix, time.Now().UnixNano()))
+		if err := os.Rename(tmpDir, stalePath); err != nil {
+			// Fallback when /tmp is a separate mountpoint (EXDEV/EBUSY):
+			// move entries into a hidden subdir inside /tmp so cleanStaleTmpDirs
+			// still removes them asynchronously without blocking boot.
+			fallbackDir := filepath.Join(tmpDir, fmt.Sprintf("%s%d", staleTmpPrefix, time.Now().UnixNano()))
+			if mkErr := os.Mkdir(fallbackDir, 0o700); mkErr == nil {
+				if entries, rerr := os.ReadDir(tmpDir); rerr == nil {
+					for _, ent := range entries {
+						if strings.HasPrefix(ent.Name(), staleTmpPrefix) {
+							continue
+						}
+						_ = os.Rename(filepath.Join(tmpDir, ent.Name()), filepath.Join(fallbackDir, ent.Name()))
+					}
 				}
+			} else if log != nil {
+				log.Warn("rename stale /tmp aside failed", "path", tmpDir, "err", err)
 			}
 		}
+	}
+	if err := os.MkdirAll(tmpDir, 0o777); err != nil && log != nil {
+		log.Warn("mkdir /tmp failed", "path", tmpDir, "err", err)
 	}
 	if err := os.Chmod(tmpDir, os.ModePerm|os.ModeSticky); err != nil && log != nil {
 		log.Warn("chmod /tmp failed", "path", tmpDir, "err", err)
@@ -75,6 +104,37 @@ func prepareGuestTmpDirs(log *slog.Logger, root string, clearTmp bool) {
 	}
 	if err := os.Chmod(varTmpDir, os.ModePerm|os.ModeSticky); err != nil && log != nil {
 		log.Warn("chmod /var/tmp failed", "path", varTmpDir, "err", err)
+	}
+}
+
+// cleanStaleTmpDirs removes any .hotbed-stale-tmp-* directories left under root
+// (or <root>/tmp when /tmp was a mountpoint) from this boot or a prior crashed
+// boot. Intended to run asynchronously in a background goroutine after PID 2
+// starts so large /tmp trees never delay VM boot readiness.
+func cleanStaleTmpDirs(log *slog.Logger, root string) {
+	t0 := time.Now()
+	removed := 0
+	for _, parent := range []string{root, filepath.Join(root, "tmp")} {
+		entries, err := os.ReadDir(parent)
+		if err != nil {
+			continue
+		}
+		for _, ent := range entries {
+			if !strings.HasPrefix(ent.Name(), staleTmpPrefix) {
+				continue
+			}
+			p := filepath.Join(parent, ent.Name())
+			if err := os.RemoveAll(p); err != nil {
+				if log != nil {
+					log.Warn("remove stale /tmp directory failed", "path", p, "err", err)
+				}
+			} else {
+				removed++
+			}
+		}
+	}
+	if removed > 0 && time.Since(t0) >= 2*time.Second && log != nil {
+		log.Info("cleaned stale /tmp directories in background", "count", removed, "elapsed", time.Since(t0).Round(time.Millisecond))
 	}
 }
 
@@ -311,12 +371,15 @@ var guestSysctls = []struct {
 
 // startGuestUdevd starts systemd-udevd when installed in the guest rootfs (e.g.
 // ubuntu-24.04 runner images) so /etc/udev/rules.d rules and udevadm commands
-// work inside the microVM.
+// work inside the microVM. Bounded to 5s so a wedged udevd never stalls boot.
 func startGuestUdevd(log *slog.Logger) {
 	for _, p := range []string{"/usr/lib/systemd/systemd-udevd", "/lib/systemd/systemd-udevd"} {
 		if st, err := os.Stat(p); err == nil && !st.IsDir() {
 			_ = os.MkdirAll("/etc/udev/rules.d", 0o755)
-			if err := exec.Command(p, "--daemon").Run(); err != nil && log != nil {
+			uctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			err := exec.CommandContext(uctx, p, "--daemon").Run()
+			cancel()
+			if err != nil && log != nil {
 				log.Warn("start guest systemd-udevd failed", "path", p, "err", err)
 			}
 			return
@@ -674,6 +737,10 @@ func runPID1Supervisor(log *slog.Logger, nofile uint64) bool {
 		return false
 	}
 	childPID := cmd.Process.Pid
+	// Reap any stale /tmp directories asynchronously after PID 2 starts so
+	// large leftover /tmp trees never block guestd boot readiness or compete
+	// with guestd startup for XFS metadata locks.
+	go cleanStaleTmpDirs(log, "/")
 
 	sigCh := make(chan os.Signal, 8)
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
