@@ -25,6 +25,7 @@ const MOVE_COST = 0.3;
 const COLD_COST = 0.5;
 const DUPLICATE_COLD_BUILD_COST = 2.5;
 const FULL_COST = 1;
+const UNDERSIZED_MEMORY_COST = 3;
 const MEMORY_HEADROOM_COST = 0.5;
 const BROKEN_COST = 10;
 const PRESSURE_COST = 1;
@@ -299,9 +300,17 @@ export function candidateParts(c: Candidate, p?: Placement, archPref?: ArchPrefe
 		);
 	}
 	const memLow = p?.memoryLowBytes ?? 0n;
+	const memEst = p?.memoryEstimateBytes ?? 0n;
+	const rawNeed = memLow > 0n ? memLow : memEst;
 	const need = candidateMemoryNeed(c, p);
 	const room = candidateMemoryRoom(c);
-	if (need > room || (c.ram > 0n && room <= 0n)) {
+	if (c.ram > 0n && rawNeed > 0n && rawNeed > c.ram) {
+		add(
+			"memory",
+			UNDERSIZED_MEMORY_COST,
+			`only ${c.ram} bytes of RAM on this node, less than the ${rawNeed} bytes estimated`,
+		);
+	} else if (need > room || (c.ram > 0n && room <= 0n)) {
 		const avail = room > 0n ? room : 0n;
 		const what =
 			memLow > 0n

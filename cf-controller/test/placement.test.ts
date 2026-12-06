@@ -1027,4 +1027,42 @@ describe("memory-full placement and headroom", () => {
 		expect(busyAlone.allBusy).toBe(true);
 		expect(busyAlone.chosen).toBeUndefined();
 	});
+
+	// Live placement 15:39:12 (clear-horse): a detached --mem 32 GiB run landed
+	// on an existing workspace on 18.5 GiB ubu1 instead of queueing behind its
+	// busy workspace on 251 GiB vultr because physically undersized RAM paid the
+	// same 1.0 cost as transient workspace-busy.
+	it("ranks a transiently busy right-sized host ahead of a physically undersized host", () => {
+		const p = create(PlacementSchema, { memoryEstimateBytes: 32n * GiB });
+		const ubu1Undersized = vmNode({
+			host: "ubu1",
+			mine: "ws-ubu1",
+			mineBusy: false,
+			cpus: 16,
+			cpuBusy: 0.2,
+			pressure: 3,
+			running: 1,
+			ram: 18n * GiB,
+			free: 14n * GiB,
+		});
+		const vultrRightSizedBusy = vmNode({
+			host: "vultr-cdg-e019",
+			mine: "ws-vultr",
+			mineBusy: true,
+			cpus: 48,
+			cpuBusy: 0.53,
+			pressure: 1,
+			running: 7,
+			ram: 251n * GiB,
+			free: 180n * GiB,
+		});
+
+		const memPart = candidateParts(ubu1Undersized, p).find((pt) => pt.name === "memory");
+		expect(memPart?.value).toBeGreaterThan(1);
+
+		const res = chooseCandidate([ubu1Undersized, vultrRightSizedBusy], p, [], true, {
+			waitForCapacity: false,
+		});
+		expect(res.chosen?.host).toBe("vultr-cdg-e019");
+	});
 });
