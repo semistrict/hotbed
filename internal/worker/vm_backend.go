@@ -54,6 +54,7 @@ type VMBackend struct {
 	wsCells      map[string]cladefs.CellRef // wsID -> forked cell ref
 	wsCapture    map[string]bool            // wsID -> true while cell is a bucket-backed uncaptured cell on cladefsd
 	wsPreserve   map[string]bool            // wsID -> true when an uncaptured bucket cell must be dropped locally (never deleted from R2) on release
+	wsNormalized map[string]uint64          // wsID -> cell ID whose /work ownership was normalized on clean StopVMForCapture (cleared on boot/normal stop/cell change)
 	activeBuilds map[string]struct{}        // in-flight base-* / prov-* VM IDs owned by this worker
 	// writes is what the VMs wrote, for VolumeWrites.
 	writes vmWrites
@@ -87,6 +88,7 @@ func newVMBackend(workerDir string, cfg statedir.VMConfig) *VMBackend {
 		wsCells:      map[string]cladefs.CellRef{},
 		wsCapture:    map[string]bool{},
 		wsPreserve:   map[string]bool{},
+		wsNormalized: map[string]uint64{},
 		activeBuilds: map[string]struct{}{},
 	}
 	b.cladefsCore = newCladefsCore(vmFlavor, b, workerDir)
@@ -1329,15 +1331,31 @@ func (b *VMBackend) CaptureWorkspaceBase(ctx context.Context, wsID, project stri
 	b.mu.Lock()
 	cellRef, ok := b.wsCells[wsID]
 	isBucket := b.wsCapture[wsID]
+	normalized := cellRef.Cell != 0 && b.wsNormalized[wsID] == cellRef.Cell
 	b.mu.Unlock()
 	if !ok || cellRef.Cell == 0 {
 		return nil, nil, fmt.Errorf("capture workspace %s: no cladefs cell recorded", wsID)
 	}
-	if b.mgr != nil && b.mgr.Get(wsID) != nil {
-		if err := b.mgr.StopForCapture(ctx, wsID); err != nil {
-			return nil, nil, fmt.Errorf("stop VM %s before capture: %w", wsID, err)
+	if b.mgr != nil {
+		if b.mgr.Get(wsID) == nil && !normalized {
+			// The VM was stopped without /work ownership normalization (e.g.
+			// normal idle retirement, worker restart, or explicit capture after
+			// a non-capturing command). Briefly boot it so StopForCapture can
+			// normalize root-owned /work entries and sync XFS cleanly before
+			// publishing a shared warm base (board 16443).
+			if _, err := b.EnsureVM(ctx, wsID, unit.VMBoot{}); err != nil {
+				return nil, nil, fmt.Errorf("boot VM %s to normalize /work ownership before capture: %w", wsID, err)
+			}
+		}
+		if b.mgr.Get(wsID) != nil {
+			if err := b.mgr.StopForCapture(ctx, wsID); err != nil {
+				return nil, nil, fmt.Errorf("stop VM %s before capture: %w", wsID, err)
+			}
 		}
 	}
+	b.mu.Lock()
+	delete(b.wsNormalized, wsID)
+	b.mu.Unlock()
 	if !isBucket {
 		if _, err := b.promoteAfterStop(ctx, cellRef.Tenant, cellRef.Cell, fencingToken); err != nil {
 			return nil, nil, fmt.Errorf("promote ephemeral cell %d/%d for workspace %s: %w", cellRef.Tenant, cellRef.Cell, wsID, err)
@@ -1602,6 +1620,7 @@ func (b *VMBackend) DeleteWorkspace(ctx context.Context, wsID string) error {
 	delete(b.wsCells, wsID)
 	delete(b.wsCapture, wsID)
 	delete(b.wsPreserve, wsID)
+	delete(b.wsNormalized, wsID)
 	b.mu.Unlock()
 	if !ok || ref.Cell == 0 {
 		if b.mgr != nil {
@@ -1645,11 +1664,15 @@ func (b *VMBackend) EnsureVM(ctx context.Context, wsID string, want unit.VMBoot)
 				return nil, fmt.Errorf("stop VM %s to boot it at %d vCPUs, %d MiB%s: %w", wsID, want.VCPUs, want.MemMiB, benchSuffix(want), err)
 			}
 		default:
+			b.mu.Lock()
+			delete(b.wsNormalized, wsID)
+			b.mu.Unlock()
 			return c, nil
 		}
 	}
 	b.mu.Lock()
 	ref, ok := b.wsCells[wsID]
+	delete(b.wsNormalized, wsID)
 	b.mu.Unlock()
 	cellPath := ""
 	if ok {
@@ -1742,13 +1765,35 @@ func (b *VMBackend) VMExit(ctx context.Context, wsID string) (unit.VMExit, bool)
 
 // StopVM implements runtime.GuestResolver.
 func (b *VMBackend) StopVM(ctx context.Context, wsID string) error {
+	b.mu.Lock()
+	delete(b.wsNormalized, wsID)
+	b.mu.Unlock()
 	return b.mgr.StopVM(ctx, wsID)
 }
 
 // StopVMForCapture stops wsID's VM with /work ownership normalization before
-// syncing filesystems (board 16212).
+// syncing filesystems (board 16212) and records the normalized cell ID so
+// CaptureWorkspaceBase can skip an extra boot only when this cell was cleanly
+// normalized on shutdown (board 16443).
 func (b *VMBackend) StopVMForCapture(ctx context.Context, wsID string) error {
-	return b.mgr.StopForCapture(ctx, wsID)
+	hadVM := b.mgr != nil && b.mgr.Get(wsID) != nil
+	if err := b.mgr.StopForCapture(ctx, wsID); err != nil {
+		b.mu.Lock()
+		delete(b.wsNormalized, wsID)
+		b.mu.Unlock()
+		return err
+	}
+	b.mu.Lock()
+	if hadVM {
+		if ref, ok := b.wsCells[wsID]; ok && ref.Cell != 0 {
+			if b.wsNormalized == nil {
+				b.wsNormalized = map[string]uint64{}
+			}
+			b.wsNormalized[wsID] = ref.Cell
+		}
+	}
+	b.mu.Unlock()
+	return nil
 }
 
 // ConsoleTail returns the last maxBytes of wsID's VM console log (trimmed to
@@ -1823,6 +1868,7 @@ func (b *VMBackend) StopAllForUpgrade(ctx context.Context) error {
 	}
 	b.mu.Lock()
 	b.wsCells = map[string]cladefs.CellRef{}
+	b.wsNormalized = map[string]uint64{}
 	b.mu.Unlock()
 	return firstErr
 }

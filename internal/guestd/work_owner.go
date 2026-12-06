@@ -1,7 +1,9 @@
 package guestd
 
 import (
+	"cmp"
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -31,11 +33,18 @@ func (s *Server) resolveWorkOwner() (uid, gid int, ok bool) {
 	return u, g, true
 }
 
+// defaultWorkOwnerNeedsChown reports whether an entry under /work still carries
+// root user or root group ownership and should be chowned back to the workspace
+// user before publishing a shared base.
+func defaultWorkOwnerNeedsChown(_ string, st *syscall.Stat_t) bool {
+	return st.Uid == 0 || st.Gid == 0
+}
+
 // normalizeWorkDirOwner walks s.workDir in parallel without crossing filesystem
-// boundaries or following symlinks, chowning any root-owned entries (uid == 0)
-// back to the workspace user. Used before base capture / freshen so commands
-// or setup steps that ran sudo never publish root-owned build artifacts into a
-// shared warm base (board 16212).
+// boundaries or following symlinks, chowning any root-owned entries (uid == 0
+// or gid == 0) back to the workspace user. Used before base capture / freshen
+// so commands or setup steps that ran sudo never publish root-owned build
+// artifacts into a shared warm base (board 16212, board 16443).
 func (s *Server) normalizeWorkDirOwner(ctx context.Context) (int, error) {
 	uid, gid, ok := s.resolveWorkOwner()
 	if !ok {
@@ -43,9 +52,7 @@ func (s *Server) normalizeWorkDirOwner(ctx context.Context) (int, error) {
 	}
 	needsChown := s.workOwnerNeedsChown
 	if needsChown == nil {
-		needsChown = func(_ string, st *syscall.Stat_t) bool {
-			return st.Uid == 0
-		}
+		needsChown = defaultWorkOwnerNeedsChown
 	}
 	lchown := s.workOwnerChown
 	if lchown == nil {
@@ -75,13 +82,26 @@ func normalizeWorkOwner(
 	rootDev := uint64(rootSt.Dev)
 
 	var chowned atomic.Int64
+	var errOnce sync.Once
+	var firstErr error
+	recordErr := func(op, path string, e error) {
+		if e == nil || os.IsNotExist(e) {
+			return
+		}
+		errOnce.Do(func() {
+			firstErr = fmt.Errorf("%s %s: %w", op, path, e)
+		})
+	}
+
 	if needsChown(workDir, rootSt) {
 		if err := lchown(workDir, uid, gid); err == nil {
 			chowned.Add(1)
+		} else {
+			recordErr("lchown", workDir, err)
 		}
 	}
 	if !rootInfo.IsDir() {
-		return int(chowned.Load()), nil
+		return int(chowned.Load()), cmp.Or(ctx.Err(), firstErr)
 	}
 
 	workers := min(max(runtime.NumCPU(), 4), 16)
@@ -117,7 +137,9 @@ func normalizeWorkOwner(
 
 				entries, err := os.ReadDir(dir)
 				var subdirs []string
-				if err == nil {
+				if err != nil {
+					recordErr("readdir", dir, err)
+				} else {
 					for _, e := range entries {
 						if ctx.Err() != nil {
 							break
@@ -125,6 +147,7 @@ func normalizeWorkOwner(
 						child := filepath.Join(dir, e.Name())
 						info, lerr := os.Lstat(child)
 						if lerr != nil {
+							recordErr("lstat", child, lerr)
 							continue
 						}
 						st, ok := info.Sys().(*syscall.Stat_t)
@@ -139,6 +162,8 @@ func normalizeWorkOwner(
 						if needsChown(child, st) {
 							if cerr := lchown(child, uid, gid); cerr == nil {
 								chowned.Add(1)
+							} else {
+								recordErr("lchown", child, cerr)
 							}
 						}
 						if info.IsDir() {
@@ -161,5 +186,5 @@ func normalizeWorkOwner(
 		}()
 	}
 	wg.Wait()
-	return int(chowned.Load()), ctx.Err()
+	return int(chowned.Load()), cmp.Or(ctx.Err(), firstErr)
 }

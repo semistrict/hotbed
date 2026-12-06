@@ -1061,11 +1061,13 @@ func (s *Server) Shutdown(ctx context.Context, req *guestdv1.ShutdownRequest) (*
 	if s.beforeSync != nil && (req.GetSyncFs() || req.GetPowerOff()) {
 		s.beforeSync(ctx)
 	}
+	var normErr error
 	if req.GetNormalizeWorkOwner() {
 		t0 := time.Now()
 		chowned, err := s.normalizeWorkDirOwner(ctx)
 		if err != nil {
 			s.log.Warn("normalize /work ownership before capture failed", "chowned", chowned, "elapsed", time.Since(t0).Round(time.Millisecond), "err", err)
+			normErr = err
 		} else if chowned > 0 || time.Since(t0) >= time.Second {
 			s.log.Info("normalized /work ownership before capture", "chowned", chowned, "elapsed", time.Since(t0).Round(time.Millisecond))
 		}
@@ -1078,6 +1080,9 @@ func (s *Server) Shutdown(ctx context.Context, req *guestdv1.ShutdownRequest) (*
 			time.Sleep(50 * time.Millisecond)
 			_ = s.powerOff()
 		}()
+	}
+	if normErr != nil {
+		return nil, connect.NewError(connect.CodeInternal, "normalize /work ownership: "+normErr.Error())
 	}
 	return &guestdv1.ShutdownResponse{}, nil
 }

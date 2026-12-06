@@ -16,6 +16,7 @@ import (
 	"github.com/semistrict/hotbed/internal/statedir"
 	"github.com/semistrict/hotbed/internal/sysinfo"
 	"github.com/semistrict/hotbed/internal/unit"
+	"github.com/semistrict/hotbed/internal/vm"
 )
 
 // isVMWorkspace reports whether workspace wsID was created with runtime="vm".
@@ -306,9 +307,10 @@ func (e *Engine) retireVMs(ctx context.Context) {
 		}
 		stopTimeout := 30 * time.Second
 		if forCapture {
-			// Allow extra headroom for parallel /work ownership normalization
-			// before filesystem sync on workspaces headed for base capture.
-			stopTimeout = 2 * time.Minute
+			// Allow full guest /work ownership normalization + syscall.Sync()
+			// (SyncShutdownTimeout = 3m) plus poweroff and systemd unit cleanup,
+			// matching stopBuildVM.
+			stopTimeout = vm.DefaultSyncShutdownTimeout + 30*time.Second
 		}
 		tctx, cancel := context.WithTimeout(ctx, stopTimeout)
 		var err error
@@ -322,6 +324,7 @@ func (e *Engine) retireVMs(ctx context.Context) {
 			err = e.cfg.Runtime.Teardown(tctx, wsID)
 		}
 		cancel()
+		teardownErr := err
 		if err != nil && !vmUp(wsID) {
 			// It is gone all the same (only its guest's sync failed): the
 			// next command boots a new one.
@@ -342,7 +345,17 @@ func (e *Engine) retireVMs(ctx context.Context) {
 		e.mu.Lock()
 		w.vmUsed, w.vmMeasured, w.vmBoot = false, false, unit.VMBoot{}
 		w.vmRetryAt = time.Time{}
-		e.maybeStartCaptureLocked(w)
+		if forCapture && teardownErr != nil {
+			// Never auto-capture a cell whose guest sync or /work ownership
+			// normalization failed (board 16443).
+			if w.capturePending || w.captureEphemeral {
+				slog.Warn("skipping auto-capture after VM teardown error", "workspace", wsID, "err", teardownErr)
+				w.capturePending = false
+				w.captureEphemeral = false
+			}
+		} else {
+			e.maybeStartCaptureLocked(w)
+		}
 		e.mu.Unlock()
 		slog.Info("stopped workspace VM", "workspace", wsID, "why", why)
 		e.stepSoon()

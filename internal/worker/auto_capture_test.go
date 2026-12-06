@@ -5,8 +5,12 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
+	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,9 +21,12 @@ import (
 	"github.com/semistrict/hotbed/internal/api"
 	"github.com/semistrict/hotbed/internal/cladefs"
 	"github.com/semistrict/hotbed/internal/fake"
+	guestdv1 "github.com/semistrict/hotbed/internal/gen/guestd/v1"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
+	"github.com/semistrict/hotbed/internal/guestd"
 	"github.com/semistrict/hotbed/internal/httpx"
 	"github.com/semistrict/hotbed/internal/runtime"
+	"github.com/semistrict/hotbed/internal/unit"
 )
 
 func TestVMBackendTwoTierR2CaptureAndEphemeralSwap(t *testing.T) {
@@ -1699,4 +1706,265 @@ func TestSyncDrainsBundleBeforeCaptureWaitAndSkipsWithoutBlocking(t *testing.T) 
 		t.Fatal("Sync did not unblock when context was canceled while waiting on captureDone")
 	}
 	close(capDone)
+}
+
+// Regression test for board 16443: CaptureWorkspaceBase must normalize /work
+// ownership even when the workspace's VM was already stopped without
+// NormalizeWorkOwner (e.g. normal idle retire or explicit capture after a
+// non-capturing command), while skipping any extra boot when StopVMForCapture
+// already normalized that exact cell.
+func TestVMBackendCaptureWorkspaceBaseNormalizesAlreadyStoppedVM(t *testing.T) {
+	ctx := t.Context()
+	capi := newStrictVMCladefsClient()
+	fl := newFakeVMLauncher()
+
+	var mu sync.Mutex
+	var shutdownReqs []*guestdv1.ShutdownRequest
+	var failShutdown bool
+
+	sockDir, err := os.MkdirTemp("/tmp", "hb-capnorm-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sock := filepath.Join(sockDir, "guestd.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/guestd.v1.GuestService/Health", func(w http.ResponseWriter, r *http.Request) {
+		b, _ := proto.Marshal(&guestdv1.HealthResponse{})
+		w.Header().Set("Content-Type", "application/proto")
+		_, _ = w.Write(b)
+	})
+	mux.HandleFunc("/guestd.v1.GuestService/Shutdown", func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req guestdv1.ShutdownRequest
+		_ = proto.Unmarshal(body, &req)
+		mu.Lock()
+		shutdownReqs = append(shutdownReqs, &req)
+		fail := failShutdown
+		mu.Unlock()
+		if fail {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"code":"internal","message":"normalize /work ownership: eperm"}`))
+			return
+		}
+		b, _ := proto.Marshal(&guestdv1.ShutdownResponse{})
+		w.Header().Set("Content-Type", "application/proto")
+		_, _ = w.Write(b)
+	})
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		_ = ln.Close()
+	})
+	dialer := func(string) guestd.DialFunc {
+		return guestd.UnixMapDialer(map[uint32]string{guestd.ControlPort: sock})
+	}
+
+	runDir, err := os.MkdirTemp("/tmp", "hb-caprun-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(runDir) })
+	b := newTestVMBackendAt(t, capi, fl, t.TempDir(), runDir, dialer)
+	baseRef := cladefs.CellRef{Tenant: 1, Cell: 100, Version: 5}
+
+	// 1. VM stopped via normal StopVM (NormalizeWorkOwner=false): CaptureWorkspaceBase
+	// must boot the VM and run StopForCapture (NormalizeWorkOwner=true) before publishing.
+	if _, err := b.PrepareWorkspace(ctx, "ws-unnorm", baseRef, 1, false); err != nil {
+		t.Fatalf("PrepareWorkspace ws-unnorm: %v", err)
+	}
+	if _, err := b.EnsureVM(ctx, "ws-unnorm", unit.VMBoot{}); err != nil {
+		t.Fatalf("EnsureVM ws-unnorm: %v", err)
+	}
+	if err := b.StopVM(ctx, "ws-unnorm"); err != nil {
+		t.Fatalf("StopVM ws-unnorm: %v", err)
+	}
+	mu.Lock()
+	if len(shutdownReqs) != 1 || shutdownReqs[0].GetNormalizeWorkOwner() {
+		mu.Unlock()
+		t.Fatalf("after normal StopVM: reqs = %+v, want 1 req with NormalizeWorkOwner=false", shutdownReqs)
+	}
+	mu.Unlock()
+
+	if _, _, err := b.CaptureWorkspaceBase(ctx, "ws-unnorm", "cladefs", 10, &projectBase{BaseKey: "k"}); err != nil {
+		t.Fatalf("CaptureWorkspaceBase ws-unnorm: %v", err)
+	}
+	mu.Lock()
+	if len(shutdownReqs) != 2 || !shutdownReqs[1].GetNormalizeWorkOwner() || !shutdownReqs[1].GetSyncFs() {
+		mu.Unlock()
+		t.Fatalf("after CaptureWorkspaceBase on un-normalized stopped VM: reqs = %+v, want second req with NormalizeWorkOwner=true SyncFs=true", shutdownReqs)
+	}
+	mu.Unlock()
+
+	// 2. VM already stopped cleanly via StopVMForCapture: CaptureWorkspaceBase
+	// must NOT boot a second VM.
+	if _, err := b.PrepareWorkspace(ctx, "ws-norm", baseRef, 2, false); err != nil {
+		t.Fatalf("PrepareWorkspace ws-norm: %v", err)
+	}
+	if _, err := b.EnsureVM(ctx, "ws-norm", unit.VMBoot{}); err != nil {
+		t.Fatalf("EnsureVM ws-norm: %v", err)
+	}
+	if err := b.StopVMForCapture(ctx, "ws-norm"); err != nil {
+		t.Fatalf("StopVMForCapture ws-norm: %v", err)
+	}
+	mu.Lock()
+	beforeCap := len(shutdownReqs)
+	mu.Unlock()
+	if _, _, err := b.CaptureWorkspaceBase(ctx, "ws-norm", "cladefs", 11, &projectBase{BaseKey: "k"}); err != nil {
+		t.Fatalf("CaptureWorkspaceBase ws-norm: %v", err)
+	}
+	mu.Lock()
+	afterCap := len(shutdownReqs)
+	mu.Unlock()
+	if afterCap != beforeCap {
+		t.Fatalf("CaptureWorkspaceBase re-booted already-normalized VM: shutdown reqs grew from %d to %d", beforeCap, afterCap)
+	}
+
+	// 3. When StopVMForCapture fails (e.g. guest normalization error), the cell
+	// must NOT be marked normalized, and CaptureWorkspaceBase must fail if
+	// normalization still fails rather than publishing an un-normalized base.
+	if _, err := b.PrepareWorkspace(ctx, "ws-fail", baseRef, 3, false); err != nil {
+		t.Fatalf("PrepareWorkspace ws-fail: %v", err)
+	}
+	if _, err := b.EnsureVM(ctx, "ws-fail", unit.VMBoot{}); err != nil {
+		t.Fatalf("EnsureVM ws-fail: %v", err)
+	}
+	mu.Lock()
+	failShutdown = true
+	mu.Unlock()
+	if err := b.StopVMForCapture(ctx, "ws-fail"); err == nil {
+		t.Fatal("StopVMForCapture with failing guestd Shutdown should fail")
+	}
+	if _, _, err := b.CaptureWorkspaceBase(ctx, "ws-fail", "cladefs", 12, &projectBase{BaseKey: "k"}); err == nil {
+		t.Fatal("CaptureWorkspaceBase must fail when guest normalization fails")
+	}
+}
+
+type failingCaptureTeardownRuntime struct {
+	runtime.WorkspaceRuntime
+	mu             sync.Mutex
+	running        bool
+	teardownCalls  int
+	teardownErr    error
+}
+
+func (f *failingCaptureTeardownRuntime) IsVMRunning(string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.running
+}
+
+func (f *failingCaptureTeardownRuntime) TeardownForCapture(context.Context, string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.teardownCalls++
+	f.running = false // VM exited even though guest sync/normalization failed
+	return f.teardownErr
+}
+
+// Regression test for board 16443: if TeardownForCapture fails while retiring
+// a workspace VM (even though the VM stopped), retireVMs must NOT proceed to
+// auto-capture the potentially un-normalized/unsynced cell.
+func TestRetireVMsSkipsAutoCaptureWhenTeardownForCaptureFails(t *testing.T) {
+	ctx := t.Context()
+	capi := newStrictVMCladefsClient()
+	fl := newFakeVMLauncher()
+	vmb, _ := newTestVMBackend(t, capi, fl)
+	baseRef := cladefs.CellRef{Tenant: 1, Cell: 100, Version: 5}
+	vmb.heldBases().hold("cladefs", &projectBase{
+		BaseID: "cladefs-vm-seed",
+		Ref:    baseRef,
+		Repos:  map[string]string{"cladefs": "1111111111111111111111111111111111111111"},
+	}, false, false)
+
+	rt := &failingCaptureTeardownRuntime{
+		WorkspaceRuntime: vmb.Runtime(),
+		running:          true,
+		teardownErr:      errors.New("guest shutdown/sync failed: normalize /work ownership: eperm"),
+	}
+	dir := t.TempDir()
+	eng, err := NewEngine(ctx, EngineConfig{
+		Dir:     dir,
+		NodeID:  "node-1",
+		Host:    "node-1",
+		Store:   &fake.Store{Root: filepath.Join(dir, "volumes")},
+		Units:   &fake.Units{},
+		System:  fake.NewSystem(),
+		VM:      vmb,
+		Runtime: rt,
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	t.Cleanup(func() { eng.Close() })
+	go eng.Run(ctx)
+
+	shared := &pb.SharedBase{
+		Cell: &pb.CladefsCell{
+			Tenant:  vmb.tenantID(),
+			Cell:    baseRef.Cell,
+			Version: baseRef.Version,
+			BaseId:  "cladefs-vm-seed",
+			Project: "cladefs",
+			Runtime: "vm",
+		},
+		BaseKey:      vmb.baseKeyFor(eng.cfg.BaseSpec),
+		ScratchEpoch: 1,
+		Repos:        map[string]string{"cladefs": "1111111111111111111111111111111111111111"},
+		CapturedAt:   1000,
+	}
+	ws, err := eng.CreateWorkspace(ctx, &pb.CreateWorkspaceRequest{
+		Id:          "ws-retire-fail",
+		SessionId:   "sess-1",
+		Agent:       "agent",
+		Repo:        "cladefs",
+		Runtime:     runtime.KindVM,
+		CaptureBase: true,
+		SharedBase:  shared,
+		Project: &pb.HostedProject{
+			Name:         "cladefs",
+			ScratchEpoch: 1,
+			Repos:        []*pb.Repo{{Id: "cladefs", Url: "https://example.com/cladefs.git"}},
+		},
+		BaseCommit:     "2222222222222222222222222222222222222222",
+		BaseCommitTime: 1700000100,
+	})
+	if err != nil {
+		t.Fatalf("CreateWorkspace: %v", err)
+	}
+	eventuallyTrue(t, "workspace ready", func() bool {
+		got, err := eng.Workspace(ws.Id)
+		return err == nil && got.State == pb.WorkspaceState_WORKSPACE_STATE_IDLE
+	})
+
+	eng.mu.Lock()
+	w := eng.workspaces[ws.Id]
+	w.vmUsed = true
+	w.capturePending = true
+	w.captureEphemeral = true
+	eng.mu.Unlock()
+
+	eng.retireVMs(ctx)
+
+	rt.mu.Lock()
+	calls := rt.teardownCalls
+	rt.mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("TeardownForCapture calls = %d, want 1", calls)
+	}
+	eng.mu.Lock()
+	pending := w.capturePending
+	capturing := w.capturing
+	eng.mu.Unlock()
+	if pending || capturing {
+		t.Fatalf("expected auto-capture skipped after TeardownForCapture error, got pending=%v capturing=%v", pending, capturing)
+	}
+	if held, fresh := vmb.heldBases().get("cladefs"); fresh || held.Ref.Cell != baseRef.Cell {
+		t.Fatalf("base should remain untouched after failed TeardownForCapture, got (%+v, fresh=%v)", held, fresh)
+	}
 }
