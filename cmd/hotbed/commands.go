@@ -95,53 +95,62 @@ type rawCommand interface {
 	Raw(ctx context.Context, d deps) (exitCode int, printed bool, err error)
 }
 
-const description = `For AI agents, read this first:
-  hotbed skills get hotbed     How to work in hotbed: sessions, run, poll, errors
-  hotbed skills install        Install the guides into ~/.claude/skills
-  hotbed COMMAND --help        Flags and arguments for one command
+const description = `Run builds, tests, and dev servers on a cluster of machines, each in a
+copy-on-write fork of a repo whose main branch is already built.
+
+For AI agents:
+  hotbed skills get hotbed     Core workflow: sessions, run, poll, errors
+  hotbed skills install        Install built-in guides into ~/.claude/skills
+  hotbed <command> --help      Subcommands and flags for one command
 
 Commands print concise plain text by default. Pass --json for one JSON
-envelope, or --jq EXPR to filter the response JSON.
+envelope, or --jq EXPR to filter the response JSON.`
 
-Run builds, tests and dev servers on a cluster of Linux machines, each in
-a fork of a repo whose main is already built.`
+type cliVersionFlag bool
+
+func (cliVersionFlag) BeforeReset(app *kong.Kong, ctx *kong.Context) error {
+	fmt.Fprintf(app.Stdout, "%s  %s/%s\n", version.String(), runtime.GOOS, runtime.GOARCH)
+	ctx.Exit(0)
+	return nil
+}
 
 type cli struct {
-	JSON bool   `name:"json" help:"Print the response as one JSON envelope."`
-	JQ   string `name:"jq" help:"Filter the response JSON with a jq expression."`
+	JSON        bool           `name:"json" help:"Print the response as one JSON envelope."`
+	JQ          string         `name:"jq" help:"Filter the response JSON with a jq expression."`
+	VersionFlag cliVersionFlag `name:"version" short:"V" help:"Show hotbed's version and exit."`
 
-	Session   sessionCmd   `cmd:"" help:"Start or end a session; everything an agent runs belongs to one."`
-	Run       runCmd       `cmd:"" help:"Run a command on the node the controller picks (--arch, --runtime narrow it), in the session's workspace there, which it gets if it has none; run from a checkout of the repo, it syncs it there first."`
-	Shell     shellCmd     `cmd:"" help:"Open an interactive shell (over SSH) in the session's workspace (reuses an existing workspace when it has one; --sync pushes local checkout edits first)."`
-	Sync      syncCmd      `cmd:"" help:"Send a checkout's state, uncommitted changes too, to every workspace the session has of its repo."`
-	Logs      logsCmd      `cmd:"" help:"Print a command's output (all of it, its last lines, or until it ends)."`
-	Stop      stopCmd      `cmd:"" help:"Stop a command; with --comment and --diagnose, the agent waiting on it is told why and how to read what it was doing."`
-	Pause     pauseCmd     `cmd:"" help:"Pause a command by hand (frozen, its memory to swap), as stop takes a comment and diagnostics; it stays paused until hotbed resume."`
+	Session   sessionCmd   `cmd:"" help:"Start, inspect, list, or end sessions."`
+	Run       runCmd       `cmd:"" help:"Run a command on a cluster node (--arch, --runtime narrow placement), syncing local checkout edits first."`
+	Shell     shellCmd     `cmd:"" help:"Open an interactive shell over SSH in the session's workspace."`
+	Sync      syncCmd      `cmd:"" help:"Sync local checkout edits to the session's workspaces."`
+	Logs      logsCmd      `cmd:"" help:"Print or follow a command's raw output."`
+	Stop      stopCmd      `cmd:"" help:"Stop a running or queued command."`
+	Pause     pauseCmd     `cmd:"" help:"Pause a running command until resumed."`
 	Resume    resumeCmd    `cmd:"" help:"Resume a paused command."`
-	Start     startCmd     `cmd:"" help:"Start a queued command now, past what holds work on its node (memory, CPU, disk); it still waits for its workspace and VM."`
-	Inspect   inspectCmd   `cmd:"" help:"Opt-in Linux inspection of a running command (procs, files, cgroup, kstack, maps, limits)."`
-	Sample    sampleCmd    `cmd:"" help:"Activity Monitor-style Linux sample of a running command: user & kernel stacks, syscalls, open files/sockets/locks, cgroup/PSI deltas, and perf hardware counters."`
-	Trace     traceCmd     `cmd:"" help:"Opt-in active Linux tracing of a running command (strace, perf, stat, stacks, bpf)."`
-	Profile   profileCmd   `cmd:"" help:"Query the always-on OpenTelemetry eBPF continuous profile for a command (live or finished) or a node (--node HOST)."`
-	Workspace workspaceCmd `cmd:"" help:"A session's workspaces (ls, show, files, file, download, release); hotbed run gives it one on each node it runs on."`
-	Step      stepCmd      `cmd:"" help:"A repo's setup steps: what brings its bases up to date (add, set, ls, show, rm)."`
-	Board     boardCmd     `cmd:"" help:"Project-scoped message board & task queue (read, post, reply, edit, delete, react, label, wait, tail, upload, download, actors, schema, schedule, task, import)."`
+	Start     startCmd     `cmd:"" help:"Start a queued command now, bypassing node holds."`
+	Inspect   inspectCmd   `cmd:"" help:"Take a non-invasive Linux snapshot of a running command."`
+	Sample    sampleCmd    `cmd:"" help:"Capture an Activity Monitor-style sample of a running command."`
+	Trace     traceCmd     `cmd:"" help:"Run an active Linux trace on a live command (strace, perf, stacks, bpf)."`
+	Profile   profileCmd   `cmd:"" help:"Query continuous eBPF profiles for a command or node."`
+	Workspace workspaceCmd `cmd:"" help:"Inspect, copy files, snapshot, capture, migrate, or release workspaces."`
+	Step      stepCmd      `cmd:"" help:"Manage repository setup steps that keep warm bases up to date."`
+	Board     boardCmd     `cmd:"" help:"Project message board and leased DAG task queue."`
 	UI        uiCmd        `cmd:"" help:"Open the controller's cockpit UI in the default browser."`
-	Login     loginCmd     `cmd:"" help:"Sign in to a Hotbed controller via one-time device code (works locally and over SSH)."`
+	Login     loginCmd     `cmd:"" help:"Sign in to a Hotbed controller via one-time device code."`
 	Logout    logoutCmd    `cmd:"" help:"Remove locally stored credentials for a Hotbed controller."`
 	Whoami    whoamiCmd    `cmd:"" help:"Show the signed-in user, active organization, and role."`
-	Token     tokenCmd     `cmd:"" help:"Print the bearer token hotbed sends the controller (renewing your sign-in when due), for scripts that call its HTTP API."`
-	Org       orgCmd       `cmd:"" help:"Manage organizations, members, invitations, worker join tokens, and personal API tokens (ls, switch, create, members, invite, join-token, api-token)."`
-	Admin     adminCmd     `cmd:"" help:"Admin Explorer tools for org admins (strictly scoped to your active org): discover Durable Objects, inspect SQLite schemas, run read-only SQL, check health, and inspect tenant CladeFS GC (discover, schema, sql, health, gc)."`
-	MCP       mcpCmd       `cmd:"" name:"mcp" help:"Serve hotbed's commands as MCP tools on stdin and stdout, for an agent to start. The server is a session: the one HOTBED_SESSION or this T3 thread or git worktree names (reattached if live, resumed if ended), or a new one bound here; it stays alive while the server runs and follows the normal session idle TTL after exit so client restarts reattach without interrupting work."`
-	Daemon    daemonCmd    `cmd:"" name:"daemon" help:"Run or manage the local Hotbed host service (T3 Code question notifications, a Mac's worker and machined, and macOS menubar status app: run, install, uninstall, status)."`
-	Join      joinCmd      `cmd:"" help:"Join this machine to a cluster as a worker (as root)."`
-	Worker    workerCmd    `cmd:"" help:"Set up and manage a worker node on this machine (setup, init, status, start, stop, destroy)."`
-	Serve     serveCmd     `cmd:"" help:"Run the worker whose state is in DIR, until stopped."`
-	Skills    skillsCmd    `cmd:"" aliases:"skill" help:"Agent skills stored in hotbed (and built-in guides): add, ls, get, show, install, find, check, update, init, edit, promote, archive, restore, rm, move."`
-	Version   versionCmd   `cmd:"" help:"Show hotbed's version, OS and architecture."`
-	Upgrade   upgradeCmd   `cmd:"" help:"Install the controller's build over this hotbed (a client on a CI build does it by itself)."`
-	API       rawAPICmd    `cmd:"" name:"api" help:"Make an authenticated HTTP or ConnectRPC request to the controller (like gh api)."`
+	Token     tokenCmd     `cmd:"" help:"Print the bearer token hotbed sends the controller."`
+	Org       orgCmd       `cmd:"" help:"Manage organizations, members, invitations, and tokens."`
+	Admin     adminCmd     `cmd:"" help:"Admin Explorer tools for Durable Objects, SQLite, and tenant GC."`
+	MCP       mcpCmd       `cmd:"" name:"mcp" help:"Serve hotbed's commands and skills as an MCP server over stdio."`
+	Daemon    daemonCmd    `cmd:"" name:"daemon" help:"Run or manage the local Hotbed background daemon."`
+	Join      joinCmd      `cmd:"" hidden:"" help:"Join this machine to a cluster as a worker (low-level; prefer hotbed worker setup)."`
+	Worker    workerCmd    `cmd:"" help:"Set up and manage a local worker node on this machine."`
+	Serve     serveCmd     `cmd:"" hidden:"" help:"Run the worker whose state is in DIR, until stopped (used by service units)."`
+	Skills    skillsCmd    `cmd:"" aliases:"skill" help:"Manage Agent Skills stored in hotbed and built-in guides."`
+	Version   versionCmd   `cmd:"" help:"Show hotbed's version, OS, and architecture."`
+	Upgrade   upgradeCmd   `cmd:"" help:"Install the controller's build over this hotbed binary."`
+	API       rawAPICmd    `cmd:"" name:"api" help:"Make an authenticated HTTP or ConnectRPC request to the controller."`
 }
 
 // exited is how parse learns that kong finished the run itself, as it does
@@ -182,12 +191,14 @@ func parseOnce(args []string, stdout io.Writer, getenv func(string) string) (cmd
 		return nil, "", outputOpts{}, nil, api.Errorf(api.CodeInternal, "%v", err)
 	}
 	var envs envFlags
+	valueFmt := func(v *kong.Value) string { return envs.helpValue(v) }
 	parser, err := kong.New(&c, append([]kong.Option{
 		kong.Name("hotbed"),
 		kong.Description(description),
 		kong.Writers(stdout, stdout),
 		kong.Exit(func(code int) { panic(exited{code}) }),
-		kong.ValueFormatter(func(v *kong.Value) string { return envs.helpValue(v) }),
+		kong.ValueFormatter(valueFmt),
+		kong.Help(helpPrinter),
 		kong.PostBuild(wholeListValues),
 	}, generated.Options()...)...)
 	if err != nil {
@@ -210,6 +221,13 @@ func parseOnce(args []string, stdout io.Writer, getenv func(string) string) (cmd
 	opts = outputOpts{JSON: c.JSON, JQ: c.JQ}
 	if perr != nil && !opts.JSON {
 		opts.JSON = slices.Contains(args, "--json")
+	}
+	var pe *kong.ParseError
+	if perr != nil && !opts.machine() && errors.As(perr, &pe) && isMissingSubcommand(pe.Context, perr) {
+		if herr := helpPrinter(kong.HelpOptions{ValueFormatter: valueFmt}, pe.Context); herr == nil {
+			code := exitOK
+			return nil, "", opts, &code, nil
+		}
 	}
 	cmd, name, err = selected(generated, kctx, perr)
 	return cmd, name, opts, nil, err

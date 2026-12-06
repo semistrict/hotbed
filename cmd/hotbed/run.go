@@ -1,0 +1,684 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/semistrict/hotbed/internal/api"
+	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
+	"github.com/semistrict/hotbed/internal/gitops"
+	"github.com/semistrict/hotbed/internal/worker"
+)
+
+// commandFlags are what a command is run with, by hotbed run and by a
+// scheduled command alike.
+type commandFlags struct {
+	Priority    string   `default:"normal" help:"Scheduling priority: low (-10), normal (0), high (10), urgent (20), or an integer from -100 to 100. Higher priority is admitted first; nothing running is preempted for it."`
+	Env         []string `help:"KEY=VALUE for the command. Repeatable."`
+	Kind        string   `enum:",build,test,check,server,shell" default:"" help:"What it is, for history and build metrics: build, test, check, server or shell (default: server when --port is set, otherwise shell; pass build, test, check or server explicitly when classifying runs)."`
+	Bench       bool     `help:"Run it as a measurement: alone among measurements on the node, once running work leaves it room, on the node's measurement CPUs, which no other command uses meanwhile, isolated for its whole run (cache, memory bandwidth, IRQs, others' clocks and disk IO where the node has them), never swapped or parked. It fails if the isolation was lost."`
+	SoftLimit   string   `help:"Pause the command (freeze it, its memory to swap) once it has run this long without ending, such as 10m: counted from its start and again each time you wait on it (attached run, hotbed logs -f), which resumes it. 0 for none (default: 10m attached, none detached, scheduled or --bench)."`
+	HardLimit   string   `help:"Stop the command this long after it started, paused or not, such as 2h; 0 for none, unless it has a soft limit (default: 2h attached or with a soft limit, else none)."`
+	KeepIdle    bool     `help:"Keep the command running while it holds over a quarter of the node's memory for work and keeps under half a core busy, which otherwise stops it as idle after 5 minutes: for one that rightly holds much memory while idle."`
+	VMCPUs      int      `name:"vm-cpus" help:"vCPUs its VM's guest sees (default: all usable host CPUs, up to 32 on Firecracker). It sizes the VM only: admission goes by what commands are measured to use. vm runtime only."`
+	VMMem       string   `name:"vm-mem" default:"0" help:"Memory its VM's guest sees, such as 16G (default: all usable host RAM). It sizes the VM only, as --vm-cpus does. vm runtime only."`
+	Description string   `name:"description" short:"d" help:"Short text description of what this command does (required for --detach / long-running commands; displayed in ps/poll/cockpit and used to generate the command's ID slug)."`
+}
+
+// The time limits of an attached hotbed run, unless it says otherwise: the
+// agent waiting on it gets control back after the soft limit, with the
+// command paused, and a command no one comes back for is stopped after the
+// hard limit.
+const (
+	defaultSoftLimit = 10 * time.Minute
+	defaultHardLimit = 2 * time.Hour
+)
+
+// placementFlags narrow where a run may go; the controller picks among
+// the nodes left.
+type placementFlags struct {
+	Node    string `help:"Pin to one node by host name (discouraged: prefer --arch, --runtime, --bench, --vm-cpus, or --vm-mem so the controller can balance load and avoid offline nodes)."`
+	Arch    string `enum:",amd64,arm64" default:"" help:"Run only on nodes of this architecture: amd64 or arm64."`
+	Runtime string `enum:",vm,host" default:"" help:"Execution runtime: vm (microVM + cladefs) or host (native worker host OS, e.g. macOS)."`
+}
+
+// workspaceNode is the node and runtime of session's workspace id, which -w
+// runs in: one of its own, live, not a throwaway (which is gone once its
+// command ends).
+func (c *runCmd) workspaceNode(ctx context.Context, d deps, session, id string) (string, string, error) {
+	cl, err := c.clients(d.http)
+	if err != nil {
+		return "", "", err
+	}
+	list, err := cl.workspaces.ListWorkspaces(ctx, &pb.ListWorkspacesRequest{SessionId: session})
+	if err != nil {
+		return "", "", err
+	}
+	for _, ws := range ownWorkspaces(list.Workspaces) {
+		if ws.Id != id {
+			continue
+		}
+		switch {
+		case ws.Throwaway:
+			return "", "", api.Errorf(api.CodeInvalidArgs, "workspace %s is a throwaway (--fork): it goes once its command ends", id).
+				WithSuggestion("run in the session's workspace instead: drop --fork from the first run, then -w its workspace")
+		case ws.State == pb.WorkspaceState_WORKSPACE_STATE_RELEASED || ws.State == pb.WorkspaceState_WORKSPACE_STATE_FAILED:
+			return "", "", api.Errorf(api.CodeNotFound, "workspace %s is %s: %s", id, strings.ToLower(strings.TrimPrefix(ws.State.String(), "WORKSPACE_STATE_")), ws.Reason).
+				WithSuggestion("run again without -w for a new workspace")
+		}
+		return ws.Node, ws.Runtime, nil
+	}
+	return "", "", api.Errorf(api.CodeNotFound, "session %s has no workspace %s", session, id).
+		WithSuggestion("hotbed session status lists the session's workspaces")
+}
+
+func (p placementFlags) warnPinned(stderr io.Writer) {
+	if p.Node != "" {
+		fmt.Fprintf(stderr, "hotbed: warning: pinning --node %s is discouraged; prefer requirements (--arch, --runtime, --bench, --vm-cpus, --vm-mem) so the controller can balance load\n", p.Node)
+	}
+}
+
+// placement is where a run of req may go, and what it needs there.
+func (p placementFlags) placement(req *pb.RunCommandRequest) *pb.Placement {
+	runtime := p.Runtime
+	if runtime == "" && (req.VmCpus != 0 || req.VmMemoryBytes != 0) {
+		runtime = "vm" // only a VM is sized
+	}
+	return &pb.Placement{
+		Node: p.Node, Arch: p.Arch, Bench: req.Bench, MemoryLowBytes: req.GetLimits().GetMemoryLowBytes(), Runtime: runtime,
+		VmCpus: req.VmCpus, VmMemoryBytes: req.VmMemoryBytes,
+	}
+}
+
+// request is the command args (kong's passthrough, with or without its
+// leading --) run with these flags, in no workspace yet. An attached one
+// has the default time limits.
+func (f commandFlags) request(args []string, example string, attached bool) (*pb.RunCommandRequest, error) {
+	if len(args) > 0 && args[0] == "--" {
+		args = args[1:]
+	}
+	if len(args) == 0 {
+		return nil, api.Errorf(api.CodeInvalidArgs, "no command to run").WithSuggestion(example)
+	}
+	if err := worker.ValidateEnv(f.Env); err != nil {
+		return nil, err
+	}
+	desc, err := worker.ValidateDescription(f.Description)
+	if err != nil {
+		return nil, err
+	}
+	if !attached && desc == "" {
+		return nil, api.Errorf(api.CodeInvalidArgs, "a detached (long-running) command needs --description (-d): a short text description of what it does").
+			WithSuggestion(`pass -d "short description" (e.g. -d "run integration tests" or -d "vite dev server")`)
+	}
+	vmMem, err := parseSize(f.VMMem)
+	if err != nil {
+		return nil, err
+	}
+	if f.VMCPUs < 0 {
+		return nil, api.Errorf(api.CodeInvalidArgs, "--vm-cpus %d: a VM needs at least 1", f.VMCPUs)
+	}
+	priority, err := parsePriority(f.Priority)
+	if err != nil {
+		return nil, err
+	}
+	var softDefault, hardDefault time.Duration
+	if attached {
+		hardDefault = defaultHardLimit
+		if !f.Bench {
+			softDefault = defaultSoftLimit
+		}
+	}
+	soft, err := parseLimit("--soft-limit", f.SoftLimit, softDefault)
+	if err != nil {
+		return nil, err
+	}
+	if soft > 0 && f.Bench {
+		return nil, api.Errorf(api.CodeInvalidArgs, "a measurement has no soft limit: pausing it would spoil its numbers").
+			WithSuggestion("drop --soft-limit, and bound it with --hard-limit")
+	}
+	if soft > 0 {
+		hardDefault = defaultHardLimit
+	}
+	hard, err := parseLimit("--hard-limit", f.HardLimit, hardDefault)
+	if err != nil {
+		return nil, err
+	}
+	if soft > 0 && hard == 0 {
+		return nil, api.Errorf(api.CodeInvalidArgs, "a command with a soft limit needs a hard limit: paused, and no one coming back for it, it would hold its swap forever").
+			WithSuggestion("give --hard-limit a duration, or drop it for the default 2h")
+	}
+	return &pb.RunCommandRequest{
+		Args: args, Env: f.Env, Kind: f.Kind, Bench: f.Bench,
+		Description: desc,
+		VmCpus:      int32(f.VMCPUs), VmMemoryBytes: vmMem,
+		Limits: &pb.CommandLimits{
+			SoftLimitSeconds: int64(soft / time.Second), HardLimitSeconds: int64(hard / time.Second),
+			Priority: priority, KeepIdle: f.KeepIdle,
+		},
+	}, nil
+}
+
+// parsePriority parses a scheduling priority: low (-10), normal (0), high (10),
+// urgent (20), or an integer in [-100, 100]. Empty defaults to 0 (normal).
+func parsePriority(s string) (int32, error) {
+	v := strings.ToLower(strings.TrimSpace(s))
+	switch v {
+	case "", "normal":
+		return 0, nil
+	case "low":
+		return -10, nil
+	case "high":
+		return 10, nil
+	case "urgent":
+		return 20, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < -100 || n > 100 {
+		return 0, api.Errorf(api.CodeInvalidArgs, "invalid --priority %q", s).
+			WithSuggestion("pass low (-10), normal (0), high (10), urgent (20), or an integer from -100 to 100")
+	}
+	return int32(n), nil
+}
+
+// parseLimit reads a time limit flag: a duration of whole seconds, 0 for
+// none, or def when it was not given.
+func parseLimit(flag, s string, def time.Duration) (time.Duration, error) {
+	if s == "" {
+		return def, nil
+	}
+	d, err := parseDuration(s)
+	if err != nil {
+		return 0, api.Errorf(api.CodeInvalidArgs, "%s %q: %v", flag, s, err).
+			WithSuggestion(flag + " takes a duration such as 30m or 2h, or 0 for none")
+	}
+	return d, nil
+}
+
+// parseDuration reads a duration of whole seconds, such as 30m or 2h.
+func parseDuration(s string) (time.Duration, error) {
+	d, err := time.ParseDuration(s)
+	if err == nil && (d < 0 || d%time.Second != 0) {
+		err = errors.New("not whole seconds")
+	}
+	return d, err
+}
+
+type runCmd struct {
+	controllerClient
+	sessionFlag
+	repoFlag
+	Args          []string `arg:"" optional:"" passthrough:"" help:"The command, after --."`
+	NoSync        bool     `help:"Do not sync the checkout this is run in: the run then stays in the workspace the session has, whose state lives on its node alone."`
+	NoCapture     bool     `name:"no-capture" xor:"capture" help:"Do not auto-capture this run's disk state as the project's shared warm base."`
+	CaptureBase   bool     `name:"capture-base" xor:"capture" help:"Start a persistent bucket-backed capture workspace that uploads incrementally to R2 and publishes its disk as the project's shared warm base once this run succeeds. If it fails or crashes partway through, prints a --resume-capture command to pick up where it left off."`
+	ResumeCapture string   `name:"resume-capture" help:"Resume an interrupted persistent capture workspace (by its capture ID, as printed on failure or listed by hotbed workspace captures) on any compatible node and capture it as the project's shared warm base once this run succeeds."`
+	Fresh         bool     `help:"Ignore the project's cached warm base and start from the bare OS base image."`
+	FromSnapshot  string   `name:"from-snapshot" help:"Fork a new ephemeral workspace from this durable workspace snapshot ID (hotbed workspace snapshots lists them)."`
+	Workspace     string   `name:"workspace" short:"w" xor:"where" help:"Run in this workspace of the session's (its ID, as hotbed run printed it): for a series of runs that must share one workspace's files, such as a test run then a fetch of its results, which placement might otherwise send to the session's workspace on another node."`
+	Fork          bool     `xor:"where" help:"Run in a throwaway workspace of its own: a new one, forked from the project's base with this checkout synced in, and deleted, with whatever the command left in it, once the command ends. It neither waits for the session's workspace nor changes it."`
+	Detach        bool     `help:"Return once the command is queued; it runs until it ends, hotbed stop, or a time limit given. For dev servers and long jobs: it needs --mem (unless an earlier run of the same command says), and runs in a terminal in a VM; read it with hotbed output."`
+	Port          int      `help:"Port a dev server listens on, for its URL."`
+	Wait          string   `help:"How long to wait on the command before leaving it running, detached (exit 125): it runs on, its output kept whole for hotbed output to read. Such as 10m; 0 to wait until it ends (default: 2m; with --soft-limit, until that pauses it)."`
+	// MaxOutput bounds what prints as the command runs.
+	MaxOutput string `name:"max-output" help:"Print at most this much of its output as it runs, such as 64K; past it, the rest is kept whole, its last lines print as it ends, and hotbed output reads all of it. 0 to print it all (default: 32K to a terminal; all of it when stdout is a pipe or file, which reads it as data)."`
+	TTY       bool   `name:"tty" xor:"tty" help:"Run it in a terminal for its input too: it reads what hotbed send types, and a prompt waits for an answer. vm runtime only. (By default a detached run in a VM gets a terminal for its output only: tools draw progress and color, hotbed output settles what they redraw, and a prompt fails at once.)"`
+	NoTTY     bool   `name:"no-tty" xor:"tty" help:"Run it without a terminal: output to a file, input from /dev/null."`
+	Mem       string `help:"The memory it is expected to hold at its peak, such as 4G: the node reserves it for it. A detached run needs it, unless an earlier run of the same command says."`
+	Expect    string `help:"How long it is expected to take, such as 20m: its end says how it compared."`
+	Ready     string `help:"With --detach, return once a line of its output matches this regular expression (it is ready): a dev server's \"listening\". Waits at most --ready-timeout."`
+	ReadyPort bool   `name:"ready-port" help:"With --detach and --port, return once its port takes connections."`
+	// ReadyTimeout bounds --ready and --ready-port.
+	ReadyTimeout string `name:"ready-timeout" default:"2m" help:"How long --ready and --ready-port wait at most."`
+	commandFlags
+	placementFlags
+}
+
+func (c *runCmd) SetDashArgs(args []string) (before []string) {
+	before, c.Args = c.Args, args
+	return before
+}
+
+// Raw asks the controller where to run, syncs the checkout it is run in
+// there, runs the command, and streams its output to stdout. Interrupting
+// stops it.
+func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
+	req, err := c.request(c.Args, "hotbed run -- cargo test", !c.Detach)
+	if err != nil {
+		return 0, false, err
+	}
+	wait, err := c.runWait()
+	if err != nil {
+		return 0, false, err
+	}
+	maxOutput, err := parseSize(c.maxOutput(d.stdout))
+	if err != nil {
+		return 0, false, err
+	}
+	readyTimeout, err := parseLimit("--ready-timeout", c.ReadyTimeout, 2*time.Minute)
+	if err != nil {
+		return 0, false, err
+	}
+	if (c.Ready != "" || c.ReadyPort) && !c.Detach {
+		return 0, false, api.Errorf(api.CodeInvalidArgs, "--ready and --ready-port wait for a detached run to be ready").
+			WithSuggestion("add --detach")
+	}
+	if c.ReadyPort && c.Port == 0 {
+		return 0, false, api.Errorf(api.CodeInvalidArgs, "--ready-port waits for --port: give the port it listens on")
+	}
+	if c.ResumeCapture != "" {
+		if c.NoCapture || c.Bench || c.Fresh || c.FromSnapshot != "" {
+			return 0, false, api.Errorf(api.CodeInvalidArgs, "--resume-capture cannot be combined with --no-capture, --bench, --fresh, or --from-snapshot")
+		}
+	}
+	if c.Runtime == "host" {
+		if req.VmCpus != 0 || req.VmMemoryBytes != 0 {
+			return 0, false, api.Errorf(api.CodeInvalidArgs, "--vm-cpus and --vm-mem require the vm runtime, not --runtime host").
+				WithSuggestion("drop --vm-cpus/--vm-mem for --runtime host, or run with --runtime vm")
+		}
+		if c.CaptureBase || c.ResumeCapture != "" || c.FromSnapshot != "" {
+			return 0, false, api.Errorf(api.CodeInvalidArgs, "--capture-base, --resume-capture, and --from-snapshot are not supported with --runtime host")
+		}
+	}
+	req.Tty = c.ttyMode()
+	session, err := c.sessionFlag.resolve(ctx, d)
+	if err != nil {
+		return 0, false, err
+	}
+	repo, err := c.runRepo(ctx, d, session)
+	if err != nil {
+		return 0, false, err
+	}
+	var dir string
+	var baseCommit string
+	var baseCommitTime int64
+	if !c.NoSync && repo != "" {
+		if dir, err = c.checkoutOf(ctx, d, session, c.Repo, repo); err != nil {
+			return 0, false, err
+		}
+		baseCommit, baseCommitTime = gitops.AnchorCommit(ctx, dir)
+	}
+	var memEst int64
+	if c.Mem != "" {
+		if memEst, err = parseSize(c.Mem); err != nil {
+			return 0, false, err
+		}
+	}
+	pl := c.placement(req)
+	pl.MemoryEstimateBytes = memEst
+	if c.Workspace != "" {
+		// A session has one workspace per (node, runtime) (throwaways aside):
+		// pinned to its node and runtime, the run gets that workspace, which is
+		// checked below.
+		node, wsRuntime, err := c.workspaceNode(ctx, d, session, c.Workspace)
+		if err != nil {
+			return 0, false, err
+		}
+		if c.Node != "" && c.Node != node {
+			return 0, false, api.Errorf(api.CodeInvalidArgs, "workspace %s is on %s, not --node %s", c.Workspace, node, c.Node).
+				WithSuggestion("drop --node: -w says where it runs")
+		}
+		if c.Runtime != "" && wsRuntime != "" && c.Runtime != wsRuntime {
+			return 0, false, api.Errorf(api.CodeInvalidArgs, "workspace %s uses runtime %s, not --runtime %s", c.Workspace, wsRuntime, c.Runtime).
+				WithSuggestion("drop --runtime: -w says where it runs")
+		}
+		pl.Node = node
+		if pl.Runtime == "" && wsRuntime != "" {
+			pl.Runtime = wsRuntime
+		}
+	}
+	noCapture := c.NoCapture || c.Bench
+	req.NoCapture = noCapture
+	ws, w, err := c.workspaceFor(ctx, d, &pb.CreateWorkspaceRequest{
+		SessionId:       session,
+		Repo:            repo,
+		Placement:       pl,
+		SyncDir:         dir,
+		Throwaway:       c.Fork,
+		WaitForCapacity: !c.Detach,
+		NoCapture:       noCapture,
+		CaptureBase:     c.CaptureBase || c.ResumeCapture != "",
+		ResumeCapture:   c.ResumeCapture,
+		Fresh:           c.Fresh,
+		FromSnapshot:    c.FromSnapshot,
+		BaseCommit:      baseCommit,
+		BaseCommitTime:  baseCommitTime,
+	})
+	if err != nil {
+		return 0, false, err
+	}
+	if c.Workspace != "" && ws.Id != c.Workspace {
+		return 0, false, api.Errorf(api.CodeConflict, "%s gave workspace %s, not %s", ws.Node, ws.Id, c.Workspace).
+			WithSuggestion("hotbed session status lists the session's workspaces")
+	}
+	c.warnPinned(d.stderr)
+	req.Placement = ws.Placement
+	if req.Placement == nil {
+		req.Placement = &pb.PlacementDecision{
+			SessionId: session,
+			Project:   ws.Project,
+			Repo:      repo,
+			NodeId:    ws.NodeId,
+			Hostname:  ws.Node,
+			Reason:    "controller unreachable; reused cached workspace",
+			Request:   pl,
+			NoSync:    dir == "",
+			Throwaway: c.Fork,
+		}
+	}
+	if req.Estimate, err = c.estimate(ctx, d, ws.Project, repo, req.Args); err != nil {
+		if ws.Throwaway {
+			c.discard(ctx, d, ws)
+		}
+		return 0, false, err
+	}
+	cmd, ws, err := c.start(ctx, d, w, ws, req, repo, dir)
+	if err != nil {
+		if ws.Throwaway {
+			c.discard(ctx, d, ws)
+		}
+		c.maybePrintCaptureResume(d.stderr, ws, req.Args)
+		return 0, false, err
+	}
+	if cmd.Project == "" {
+		cmd.Project = ws.Project
+	}
+	if c.Detach {
+		if c.Ready != "" || c.ReadyPort {
+			serving := func(ctx context.Context, workspace string, port int) bool {
+				return c.portServing(ctx, d, workspace, port)
+			}
+			if err := waitServing(ctx, w, d, cmd, c.Ready, c.ReadyPort, readyTimeout, serving); err != nil {
+				c.maybePrintCaptureResume(d.stderr, ws, req.Args)
+				return 0, false, err
+			}
+		}
+		if ws.GetCaptureId() != "" {
+			fmt.Fprintf(d.stderr, "hotbed: capture %s saving incrementally; if it fails or crashes, resume with:\n  %s\n",
+				ws.GetCaptureId(), formatCaptureResumeCmd(c, ws.GetCaptureId(), req.Args))
+		}
+		d.cockpit.fill(cmd)
+		if err := writeOutput(d.stdout, "run", c, cmd, d.output); err != nil {
+			return 0, false, err
+		}
+		return exitOK, true, nil
+	}
+	where := ws.Id
+	if ws.Throwaway {
+		where = "throwaway workspace " + ws.Id
+	}
+	capSuffix := ""
+	if ws.GetCaptureId() != "" {
+		capSuffix = "capture " + ws.GetCaptureId() + "; "
+	}
+	if cmd.Description != "" {
+		fmt.Fprintf(d.stderr, "hotbed: %s (%s) running in %s on %s (%shotbed stop -s %s %s)\n", cmd.Id, cmd.Description, where, ws.Node, capSuffix, session, cmd.Id)
+	} else {
+		fmt.Fprintf(d.stderr, "hotbed: %s running in %s on %s (%shotbed stop -s %s %s)\n", cmd.Id, where, ws.Node, capSuffix, session, cmd.Id)
+	}
+	out := &outputBudget{w: d.stdout, stderr: d.stderr, cmdID: cmd.Id, limit: maxOutput}
+	code, detached, err := attachFor(ctx, w, cmd.Id, session, wait, out, d.stderr)
+	if out.held > 0 && (err == nil || detached) {
+		tctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		if terr := printTail(tctx, w, cmd.Id, d.stdout); terr != nil {
+			fmt.Fprintf(d.stderr, "hotbed: could not read %s's last lines: %v; hotbed output %s reads them\n", cmd.Id, api.FromConnect(terr), cmd.Id)
+		}
+	}
+	if detached {
+		fmt.Fprintln(d.stderr, detachedHelp(cmd.Id, wait))
+		return exitDetached, true, nil
+	}
+	if err != nil || (code != exitOK && code != exitPaused) {
+		c.maybePrintCaptureResume(d.stderr, ws, req.Args)
+	}
+	return code, true, err
+}
+
+// maybePrintCaptureResume prints a copy-pasteable resume command to stderr when
+// a persistent capture run (--capture-base / --resume-capture) fails, crashes,
+// or is interrupted partway through.
+func (c *runCmd) maybePrintCaptureResume(stderr io.Writer, ws *pb.Workspace, args []string) {
+	if ws == nil || stderr == nil {
+		return
+	}
+	capID := ws.GetCaptureId()
+	if capID == "" {
+		capID = c.ResumeCapture
+	}
+	if capID == "" {
+		return
+	}
+	if ws.GetCladefsCell().GetCell() == 0 && c.ResumeCapture == "" {
+		return
+	}
+	printCaptureResumeHint(stderr, capID, ws.GetCladefsCell(), formatCaptureResumeCmd(c, capID, args))
+}
+
+func printCaptureResumeHint(stderr io.Writer, capID string, cell *pb.CladefsCell, resumeCmd string) {
+	if cell != nil && cell.GetCell() > 0 {
+		fmt.Fprintf(stderr, "hotbed: capture %s preserved in R2 (cell %d/%d); to resume and capture:\n  %s\n",
+			capID, cell.GetTenant(), cell.GetCell(), resumeCmd)
+		return
+	}
+	fmt.Fprintf(stderr, "hotbed: capture %s preserved in R2; to resume and capture:\n  %s\n", capID, resumeCmd)
+}
+
+func formatCaptureResumeCmd(c *runCmd, capID string, args []string) string {
+	parts := []string{"hotbed", "run", "--resume-capture", capID}
+	if c.Repo != "" {
+		parts = append(parts, "-r", shellQuoteArg(c.Repo))
+	}
+	if c.NoSync {
+		parts = append(parts, "--no-sync")
+	}
+	if c.Wait != "" {
+		parts = append(parts, "--wait", shellQuoteArg(c.Wait))
+	}
+	if c.Detach {
+		parts = append(parts, "--detach")
+		if c.Description != "" {
+			parts = append(parts, "-d", shellQuoteArg(c.Description))
+		}
+		if c.Mem != "" {
+			parts = append(parts, "--mem", shellQuoteArg(c.Mem))
+		}
+	}
+	if c.Kind != "" {
+		parts = append(parts, "--kind", shellQuoteArg(c.Kind))
+	}
+	if c.VMCPUs > 0 {
+		parts = append(parts, "--vm-cpus", strconv.Itoa(c.VMCPUs))
+	}
+	if c.VMMem != "" && c.VMMem != "0" {
+		parts = append(parts, "--vm-mem", shellQuoteArg(c.VMMem))
+	}
+	for _, e := range c.Env {
+		parts = append(parts, "--env", shellQuoteArg(e))
+	}
+	if len(args) > 0 {
+		parts = append(parts, "--")
+		for _, a := range args {
+			parts = append(parts, shellQuoteArg(a))
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+func shellQuoteArg(s string) string {
+	if s == "" {
+		return "''"
+	}
+	safe := true
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+			ch == '-' || ch == '_' || ch == '.' || ch == '/' || ch == ':' || ch == '=' || ch == '+' || ch == ',' || ch == '@') {
+			safe = false
+			break
+		}
+	}
+	if safe {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// start runs req in ws, once it is ready and dir, a checkout of repo, is
+// synced to it. It returns the updated workspace alongside the command so
+// callers see the ready workspace's cell and capture_id even on error.
+func (c *runCmd) start(ctx context.Context, d deps, w workerClients, ws *pb.Workspace, req *pb.RunCommandRequest, repo, dir string) (*pb.Command, *pb.Workspace, error) {
+	// A run waits for its workspace to be ready (its base pulled and
+	// freshened), saying so; a detached one that syncs nothing is queued
+	// in it at once instead.
+	var err error
+	if dir != "" || !c.Detach {
+		readyWS, werr := waitReady(ctx, w, ws, d.stderr)
+		if werr != nil {
+			if readyWS != nil {
+				ws = readyWS
+			}
+			return nil, ws, werr
+		}
+		ws = readyWS
+	}
+	if dir != "" {
+		// An attached run waits for the steps its sync brought, saying so;
+		// a detached one is queued behind them.
+		syncedWS, serr := syncSaying(ctx, w, ws, repo, dir, !c.Detach, d.stderr)
+		if serr != nil {
+			if syncedWS != nil {
+				ws = syncedWS
+			}
+			return nil, ws, serr
+		}
+		ws = syncedWS
+	}
+	req.WorkspaceId, req.Attached, req.Port, req.Repo = ws.Id, !c.Detach, int32(c.Port), repo
+	cmd, err := runCommandWithRetry(ctx, d, w, req)
+	return cmd, ws, err
+}
+
+// runCommandWithRetry calls RunCommand with a client-generated ID and recovers
+// from transient transport failures (such as http2: timeout awaiting response
+// headers on an idle connection after waitReady/syncTo) by recycling the HTTP
+// pool and checking whether the first attempt already landed via GetCommand
+// before retrying RunCommand with the same ID.
+func runCommandWithRetry(ctx context.Context, d deps, w workerClients, req *pb.RunCommandRequest) (*pb.Command, error) {
+	if req.Id == "" {
+		req.Id = worker.NewCommandID(req.Description)
+	}
+	var since time.Time
+	var noticed bool
+	for {
+		cmd, err := w.calls.RunCommand(ctx, req)
+		if err == nil {
+			return cmd, nil
+		}
+		if ctx.Err() != nil || d.rideOut <= 0 {
+			return nil, err
+		}
+		ae := api.FromConnect(err)
+		if ae.Code == api.CodeConflict {
+			// A prior attempt with req.Id landed on the worker before its
+			// response was lost; fetch that command instead of failing.
+			if got, gerr := w.command(ctx, req.Id); gerr == nil {
+				return got, nil
+			}
+			return nil, err
+		}
+		if !ae.Retryable || (ae.Code != api.CodeControllerUnreachable && ae.Code != api.CodeWorkerUnreachable) {
+			return nil, err
+		}
+		if since.IsZero() {
+			since = time.Now()
+		}
+		if time.Since(since) > d.rideOut {
+			return nil, err
+		}
+		if !noticed {
+			fmt.Fprintf(d.stderr, "hotbed: starting command %s hit %s; retrying\n", req.Id, ae.Message)
+			noticed = true
+		}
+		api.ResetClientTransport(d.http)
+		select {
+		case <-ctx.Done():
+			return nil, err
+		case <-time.After(time.Second):
+		}
+		// Check whether the previous attempt actually landed before resending.
+		if got, gerr := w.command(ctx, req.Id); gerr == nil {
+			return got, nil
+		}
+	}
+}
+
+// discard releases a throwaway workspace no command got to run in, which
+// its worker would otherwise keep until the session ends. It runs on after
+// an interrupt, which is what stopped the run.
+func (c *runCmd) discard(ctx context.Context, d deps, ws *pb.Workspace) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	cl, err := c.clients(d.http)
+	if err == nil {
+		_, err = cl.workspaces.ReleaseWorkspace(ctx, &pb.ReleaseWorkspaceRequest{Id: ws.Id})
+	}
+	if err != nil {
+		fmt.Fprintf(d.stderr, "hotbed: could not release throwaway workspace %s: %v; the session's end releases it\n", ws.Id, api.FromConnect(err))
+	}
+}
+
+// attach prints an attached command's output to w until it ends or is
+// paused, and returns its exit status (follow). Interrupted, it stops the
+// command, which ends with its client, and returns 130 as a shell would.
+func attach(ctx context.Context, wk workerClients, id string, w, stderr io.Writer) (int, error) {
+	code, err := follow(ctx, wk, id, w, stderr)
+	if ctx.Err() != nil {
+		stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		if _, err := wk.calls.StopCommand(stopCtx, &pb.StopCommandRequest{Id: id}); err != nil {
+			fmt.Fprintf(stderr, "hotbed: could not stop %s: %v\n", id, api.FromConnect(err))
+		}
+		return 130, nil
+	}
+	return code, err
+}
+
+func (c *runCmd) Exec(context.Context, deps) (any, error) { return nil, errors.New("run is raw") }
+
+// runRepo is the project's repo a run syncs and runs in: the one named, or
+// the one this checkout is of. Outside any checkout, with none named, it is
+// none: the run starts in /work, where every repo of the project is.
+func (c *runCmd) runRepo(ctx context.Context, d deps, session string) (string, error) {
+	if c.Repo == "" {
+		if in, err := d.inCheckout(ctx); err != nil || !in {
+			return "", err
+		}
+	}
+	return c.resolveRepo(ctx, d, session, c.Repo, "")
+}
+
+// parseSize reads 512M, 2G, 1.5G or a plain byte count.
+func parseSize(s string) (int64, error) {
+	s = strings.TrimSuffix(strings.TrimSpace(strings.ToUpper(s)), "B")
+	mult := int64(1)
+	for _, u := range []struct {
+		suffix string
+		m      int64
+	}{{"K", 1 << 10}, {"M", 1 << 20}, {"G", 1 << 30}, {"T", 1 << 40}} {
+		if v, ok := strings.CutSuffix(s, u.suffix); ok {
+			s, mult = v, u.m
+			break
+		}
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil || f < 0 {
+		return 0, api.Errorf(api.CodeInvalidArgs, "size %q is not like 512M or 2G", s)
+	}
+	return int64(f * float64(mult)), nil
+}

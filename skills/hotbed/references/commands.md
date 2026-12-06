@@ -13,9 +13,19 @@ List the cluster's workers.
 
 *MCP tool: `nodes`*
 
+## `node`
+
+List, inspect, drain, uncordon, or retire cluster worker nodes.
+
+### `hotbed node ls`
+
+List the cluster's workers.
+
+*MCP tool: `node_ls`*
+
 ## `repo`
 
-Repos the cluster keeps built bases of (add, ls, rm).
+Register, list, or remove cluster repositories.
 
 ### `hotbed repo ls`
 
@@ -52,7 +62,7 @@ Remove a repo; workers delete its bases once no workspace uses them.
 
 ## `project`
 
-Projects: what sessions work on and questions are about, each one or more repos (add, rm-repo, ls, show, bases, rebuild, hosts).
+Manage projects, their repos, warm bases, and host placement.
 
 ### `hotbed project rebuild NAME`
 
@@ -128,7 +138,7 @@ List every node's bases for a project (or every project when none is named), new
 
 ## `freshen`
 
-Inspect active and historical base freshens, phase/step timings, and latency bottlenecks (ls, show).
+Inspect active and historical base freshens and phase/step timings.
 
 ### `hotbed freshen ls [PROJECT]`
 
@@ -170,7 +180,7 @@ Everything the cockpit shows: nodes, repos, bases, workspaces, commands, session
 
 ### `hotbed diagnostics ID`
 
-GetCommandDiagnostics is the diagnostics taken of a command as someone stopped or paused it (StopCommand, PauseCommand with diagnose), oldest first, live or long ended: the controller keeps them.
+Show diagnostics captured when a command was stopped or paused.
 
 *MCP tool: `diagnostics`*
 
@@ -182,11 +192,11 @@ GetCommandDiagnostics is the diagnostics taken of a command as someone stopped o
 
 ## `samples`
 
-The controller: membership, events, repos and the cockpit's view.
+List and inspect saved command activity samples.
 
 ### `hotbed samples ls ID`
 
-ListCommandSamples is the activity samples someone took of a command (SampleCommand), oldest first, without their contents: the controller keeps them, live or long ended. GetCommandSample has each one's.
+List saved activity samples for a command.
 
 *MCP tool: `samples_ls`*
 
@@ -196,7 +206,7 @@ ListCommandSamples is the activity samples someone took of a command (SampleComm
 
 ### `hotbed samples show ID SEQ`
 
-GetCommandSample is one activity sample someone took of a command, in full.
+Show a saved activity sample in full.
 
 *MCP tool: `samples_show`*
 
@@ -207,7 +217,7 @@ GetCommandSample is one activity sample someone took of a command, in full.
 
 ## `node`
 
-Inspect, drain, uncordon, or retire individual cluster worker nodes (show, drain, uncordon, retire).
+List, inspect, drain, uncordon, or retire cluster worker nodes.
 
 ### `hotbed node show NODE`
 
@@ -283,7 +293,7 @@ The cluster's events, newest first: what workers did (admitted, held, made wait,
 
 ## `config`
 
-Centrally managed cluster and per-node worker/VM configuration (show, set, rm).
+View or update cluster and per-node worker/VM configuration.
 
 ### `hotbed config show [NODE]`
 
@@ -320,7 +330,7 @@ Remove organization-scoped configuration overrides for a node (or organization d
 
 ## `system`
 
-Explicit host system runtime operations such as upgrading cladefsd, firecracker, and guest kernels (upgrade).
+Upgrade host runtime components (cladefsd, firecracker, guest kernel).
 
 ### `hotbed system upgrade [NODE]`
 
@@ -367,7 +377,7 @@ List a session's commands, live and just ended (-p for a project, --all for ever
 
 ### `hotbed output ID`
 
-QueryOutput reads a command's output, live or ended, as its terminal shows it (settled: progress redraws collapsed to their last state, colors gone), or raw: the lines matching a pattern with context, a range of lines, its head or tail, or what came after a line already read; with until, it first waits for a matching line or the command's end. Every output is kept whole, so nothing need be filtered as it runs: read what matters once it does. Each answer is bounded and says what it left out.
+Read, search, or wait on a command's output (live or finished), settled or raw.
 
 *MCP tool: `output` · waits (no short deadline)*
 
@@ -394,7 +404,7 @@ QueryOutput reads a command's output, live or ended, as its terminal shows it (s
 
 ### `hotbed detach ID`
 
-DetachCommand lets an attached command run on with no one following it, as a detached one does: left to its hard time limit, its soft one gone. hotbed run does this when a command outlasts its --wait.
+Detach an attached command so it continues running in the background.
 
 *MCP tool: `detach` · uses `-s/--session`*
 
@@ -406,7 +416,7 @@ DetachCommand lets an attached command run on with no one following it, as a det
 
 ### `hotbed send ID TEXT`
 
-SendInput types into a command run in a terminal (tty): a prompt's answer, a key a tool waits for.
+Send text or keys to a command running in a TTY.
 
 *MCP tool: `send` · uses `-s/--session`*
 
@@ -420,7 +430,7 @@ SendInput types into a command run in a terminal (tty): a prompt's answer, a key
 
 ### `hotbed daemon-logs`
 
-GetDaemonLogs returns recent WARN and ERROR slog records from the controller, a worker, or all of them, newest first.
+Show recent WARN and ERROR logs from the controller and workers.
 
 *MCP tool: `daemon-logs`*
 
@@ -437,7 +447,7 @@ GetDaemonLogs returns recent WARN and ERROR slog records from the controller, a 
 
 ## `schedule`
 
-Scheduled commands: recurring work the controller starts by itself, such as a nightly measurement.
+Manage recurring cron-scheduled commands.
 
 ### `hotbed schedule add NAME [ARGS...]`
 
@@ -530,7 +540,7 @@ Run again, from the next slot; the slots paused through are not made up.
 
 ## `question`
 
-Questions agents ask the user: a list for each project, shared by every session that works on it, which the user answers in the cockpit whenever they like.
+Ask the user questions and read answers from the cockpit.
 
 ### `hotbed question add`
 
@@ -958,7 +968,7 @@ The responses to a review since you last asked (or --after N; --all for every on
 
 ## `auth`
 
-Centralized GitHub authentication held on the controller and delegated to every worker, session, and command (git HTTPS credential helper, git SSH protocol proxy, and worker gh REST/GraphQL proxy).
+Manage centralized GitHub and Cloudflare credentials on the controller.
 
 ### `hotbed auth login-start`
 
@@ -1135,7 +1145,7 @@ Proxy a Cloudflare v4 API request through the controller using its stored creden
 
 ## `issue`
 
-IssueService reports problems agents and people hit with hotbed itself (a bug, a missing capability, an error that misleads) as tasks on the board of the project named hotbed (ISSUE_PROJECT in cf-controller's services/issues.ts).
+Report problems with hotbed itself.
 
 ### `hotbed issue report TITLE`
 
@@ -1333,7 +1343,7 @@ Move an approved memory in the user's startup priority order.
 
 ## `cloud`
 
-Cloud nodes: workers on bare metal rented by the hour (Vultr), made and deleted from the controller, so a node costs only while it exists.
+Provision, list, update, or destroy bare-metal cloud workers.
 
 ### `hotbed cloud offers`
 
@@ -1419,7 +1429,7 @@ Remove a cloud secret.
 
 ## `reapi`
 
-Distributed builds (REAPI v2 + R2 CAS/Action Cache) status and cache GC
+Inspect and garbage-collect distributed build (REAPI v2) caches.
 
 ### `hotbed reapi status`
 
@@ -1441,7 +1451,7 @@ Sweep expired REAPI v2 CAS and Action Cache objects from the cluster R2 bucket.
 
 ## `ci`
 
-GitHub-compatible CI workflow runs, surgical DAG node reruns, and R2 output/log GC
+Run and inspect GitHub-compatible CI workflows and surgical DAG reruns.
 
 ### `hotbed ci run`
 
@@ -1615,7 +1625,7 @@ Unregister a previously registered CI workflow definition.
 
 ## `agent`
 
-AgentService manages persistent-identity agents across all projects: long-lived named agent threads (with a name, description, procedural avatar seed, and optional project/T3 Code thread binding) that are injected into every session start briefing (like skills and memories), live-pushed to running T3 threads when changed, and directly contactable via T3 Code or `hotbed agent send`.
+Manage persistent-identity agents across projects.
 
 ### `hotbed agent set`
 

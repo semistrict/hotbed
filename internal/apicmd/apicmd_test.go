@@ -109,16 +109,16 @@ func TestHotbedCommandsLoad(t *testing.T) {
 	if ls.Help == "" || ls.Tool() != "question_ls" || !ls.Session || !ls.ReadOnly {
 		t.Errorf("question ls = %+v", ls.Command)
 	}
-	if got := s.Groups["question"]; !strings.HasPrefix(got, "Questions agents ask the user") {
-		t.Errorf("question's help = %q, want QuestionService's first sentence", got)
+	if got := s.Groups["question"]; !strings.HasPrefix(got, "Ask the user questions") {
+		t.Errorf("question's help = %q, want QuestionService's group help", got)
 	}
-	if got := s.Groups["project"]; !strings.HasPrefix(got, "Projects:") {
+	if got := s.Groups["project"]; !strings.HasPrefix(got, "Manage projects") {
 		t.Errorf("project's help = %q, want ClusterService's project group help", got)
 	}
-	if got := s.Groups["repo"]; !strings.HasPrefix(got, "Repos the cluster keeps built bases of") {
+	if got := s.Groups["repo"]; !strings.HasPrefix(got, "Register, list, or remove cluster repositories") {
 		t.Errorf("repo's help = %q, want ClusterService's repo group help", got)
 	}
-	if got := s.Groups["node"]; !strings.HasPrefix(got, "Inspect, drain, uncordon, or retire individual cluster worker nodes") {
+	if got := s.Groups["node"]; !strings.HasPrefix(got, "List, inspect, drain, uncordon, or retire cluster worker nodes") {
 		t.Errorf("node's help = %q, want ClusterService's node group help", got)
 	}
 	// Migrated commands use crisp user-facing help (no Go RPC symbol prefixes).
@@ -126,7 +126,15 @@ func TestHotbedCommandsLoad(t *testing.T) {
 		cmd, badPrefix string
 	}{
 		{"nodes", "ListNodes"},
+		{"node ls", "ListNodes"},
 		{"snapshot", "GetSnapshot"},
+		{"diagnostics", "GetCommandDiagnostics"},
+		{"samples ls", "ListCommandSamples"},
+		{"samples show", "GetCommandSample"},
+		{"output", "QueryOutput"},
+		{"detach", "DetachCommand"},
+		{"send", "SendInput"},
+		{"daemon-logs", "GetDaemonLogs"},
 		{"project add", "AddProject"},
 		{"project rm-repo", "RemoveProjectRepos"},
 		{"project ls", "ListProjects"},

@@ -58189,16 +58189,18 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x1bPERSISTENT_AGENT_ORDER_NAME\x10\x02\x12!\n" +
 	"\x1dPERSISTENT_AGENT_ORDER_NEWEST\x10\x03\x12!\n" +
 	"\x1dPERSISTENT_AGENT_ORDER_OLDEST\x10\x04\x12\"\n" +
-	"\x1ePERSISTENT_AGENT_ORDER_UPDATED\x10\x052\xd8B\n" +
+	"\x1ePERSISTENT_AGENT_ORDER_UPDATED\x10\x052\xc8F\n" +
 	"\x0eClusterService\x127\n" +
 	"\x04Join\x12\x16.hotbed.v1.JoinRequest\x1a\x17.hotbed.v1.JoinResponse\x12I\n" +
 	"\n" +
 	"PushEvents\x12\x1c.hotbed.v1.PushEventsRequest\x1a\x1d.hotbed.v1.PushEventsResponse\x12F\n" +
 	"\tHeartbeat\x12\x1b.hotbed.v1.HeartbeatRequest\x1a\x1c.hotbed.v1.HeartbeatResponse\x12S\n" +
 	"\x11GetCladefsSecrets\x12#.hotbed.v1.GetCladefsSecretsRequest\x1a\x19.hotbed.v1.CladefsSecrets\x12^\n" +
-	"\x11EnsureOSBaseImage\x12#.hotbed.v1.EnsureOSBaseImageRequest\x1a$.hotbed.v1.EnsureOSBaseImageResponse\x12\x82\x03\n" +
-	"\tListNodes\x12\x1b.hotbed.v1.ListNodesRequest\x1a\x1c.hotbed.v1.ListNodesResponse\"\xb9\x02\x82\xb5\x18\xb1\x02\n" +
+	"\x11EnsureOSBaseImage\x12#.hotbed.v1.EnsureOSBaseImageRequest\x1a$.hotbed.v1.EnsureOSBaseImageResponse\x12\xba\x05\n" +
+	"\tListNodes\x12\x1b.hotbed.v1.ListNodesRequest\x1a\x1c.hotbed.v1.ListNodesResponse\"\xf1\x04\x82\xb5\x18\xb1\x02\n" +
 	"\x05nodesP\x01b\xa5\x02{{range .nodes}}{{pad 16 .hostname}}  {{with .resources}}{{pad 6 .arch}}  {{.cpus}} cpus{{else}}-       - cpus{{end}}{{if .online}}  online{{else}}  offline{{end}}{{if .draining}}  draining{{end}}{{with .cladefsStore}}{{if .mismatch}}  not on the cluster's cladefs bucket{{end}}{{end}}\n" +
+	"{{end}}\x82\xb5\x18\xb3\x02\n" +
+	"\anode lsP\x01b\xa5\x02{{range .nodes}}{{pad 16 .hostname}}  {{with .resources}}{{pad 6 .arch}}  {{.cpus}} cpus{{else}}-       - cpus{{end}}{{if .online}}  online{{else}}  offline{{end}}{{if .draining}}  draining{{end}}{{with .cladefsStore}}{{if .mismatch}}  not on the cluster's cladefs bucket{{end}}{{end}}\n" +
 	"{{end}}\x90\x02\x02\x12=\n" +
 	"\bGetBuild\x12\x1a.hotbed.v1.GetBuildRequest\x1a\x10.hotbed.v1.Build\"\x03\x90\x02\x02\x12\x8c\x01\n" +
 	"\tListRepos\x12\x1b.hotbed.v1.ListReposRequest\x1a\x1c.hotbed.v1.ListReposResponse\"D\x82\xb5\x18=\n" +
@@ -58209,11 +58211,11 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"{{.reminder}}{{end}}\x12Z\n" +
 	"\n" +
 	"DeleteRepo\x12\x1c.hotbed.v1.DeleteRepoRequest\x1a\x1d.hotbed.v1.DeleteRepoResponse\"\x0f\x82\xb5\x18\v\n" +
-	"\arepo rmX\x01\x12]\n" +
-	"\x0eRebuildProject\x12 .hotbed.v1.RebuildProjectRequest\x1a\x12.hotbed.v1.Project\"\x15\x82\xb5\x18\x11\n" +
-	"\x0fproject rebuild\x12]\n" +
-	"\x0fSetProjectHosts\x12!.hotbed.v1.SetProjectHostsRequest\x1a\x12.hotbed.v1.Project\"\x13\x82\xb5\x18\x0f\n" +
-	"\rproject hosts\x128\n" +
+	"\arepo rmX\x01\x12{\n" +
+	"\x0eRebuildProject\x12 .hotbed.v1.RebuildProjectRequest\x1a\x12.hotbed.v1.Project\"3\x82\xb5\x18/\n" +
+	"\x0fproject rebuildb\x1c{{.name}}  rebuild scheduled\x12\xa3\x01\n" +
+	"\x0fSetProjectHosts\x12!.hotbed.v1.SetProjectHostsRequest\x1a\x12.hotbed.v1.Project\"Y\x82\xb5\x18U\n" +
+	"\rproject hostsbD{{.name}}  hosts={{if .hosts}}{{join \", \" .hosts}}{{else}}all{{end}}\x128\n" +
 	"\aPutStep\x12\x19.hotbed.v1.PutStepRequest\x1a\x12.hotbed.v1.Project\x12>\n" +
 	"\n" +
 	"DeleteStep\x12\x1c.hotbed.v1.DeleteStepRequest\x1a\x12.hotbed.v1.Project\x12K\n" +
@@ -58221,9 +58223,9 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\n" +
 	"AddProject\x12\x1c.hotbed.v1.AddProjectRequest\x1a\x12.hotbed.v1.Project\"s\x82\xb5\x18o\n" +
 	"\vproject add\x18\x01b^{{.name}}{{if .repos}}  repos={{join \", \" .repos}}{{end}}{{if .reminder}}\n" +
-	"{{.reminder}}{{end}}\x12i\n" +
-	"\x12RemoveProjectRepos\x12$.hotbed.v1.RemoveProjectReposRequest\x1a\x12.hotbed.v1.Project\"\x19\x82\xb5\x18\x15\n" +
-	"\x0fproject rm-repo\x18\x01X\x01\x12\xf1\x01\n" +
+	"{{.reminder}}{{end}}\x12\xb2\x01\n" +
+	"\x12RemoveProjectRepos\x12$.hotbed.v1.RemoveProjectReposRequest\x1a\x12.hotbed.v1.Project\"b\x82\xb5\x18^\n" +
+	"\x0fproject rm-repo\x18\x01X\x01bG{{.name}}  repos={{if .repos}}{{join \", \" .repos}}{{else}}(none){{end}}\x12\xf1\x01\n" +
 	"\fListProjects\x12\x1e.hotbed.v1.ListProjectsRequest\x1a\x1f.hotbed.v1.ListProjectsResponse\"\x9f\x01\x82\xb5\x18\x97\x01\n" +
 	"\n" +
 	"project lsP\x01b\x86\x01{{range .projects}}{{pad 18 .name}}  repos={{len .repos}}  live={{.liveSessions}}  open={{.openQuestions}}  outbox={{.outbox}}\n" +
@@ -58241,17 +58243,17 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"GetFreshen\x12\x1c.hotbed.v1.GetFreshenRequest\x1a\x1d.hotbed.v1.GetFreshenResponse\"\x17\x82\xb5\x18\x10\n" +
 	"\ffreshen showP\x01\x90\x02\x02\x12V\n" +
 	"\vGetSnapshot\x12\x1d.hotbed.v1.GetSnapshotRequest\x1a\x13.hotbed.v1.Snapshot\"\x13\x82\xb5\x18\f\n" +
-	"\bsnapshotP\x01\x90\x02\x02\x12\x82\x01\n" +
-	"\x15GetCommandDiagnostics\x12'.hotbed.v1.GetCommandDiagnosticsRequest\x1a(.hotbed.v1.GetCommandDiagnosticsResponse\"\x16\x82\xb5\x18\x0f\n" +
-	"\vdiagnosticsP\x01\x90\x02\x02\x12m\n" +
-	"\x16SaveCommandDiagnostics\x12(.hotbed.v1.SaveCommandDiagnosticsRequest\x1a).hotbed.v1.SaveCommandDiagnosticsResponse\x12\x9d\x03\n" +
-	"\x12ListCommandSamples\x12$.hotbed.v1.ListCommandSamplesRequest\x1a%.hotbed.v1.ListCommandSamplesResponse\"\xb9\x02\x82\xb5\x18\xb1\x02\n" +
+	"\bsnapshotP\x01\x90\x02\x02\x12\xc3\x01\n" +
+	"\x15GetCommandDiagnostics\x12'.hotbed.v1.GetCommandDiagnosticsRequest\x1a(.hotbed.v1.GetCommandDiagnosticsResponse\"W\x82\xb5\x18P\n" +
+	"\vdiagnostics\x12?Show diagnostics captured when a command was stopped or paused.P\x01\x90\x02\x02\x12m\n" +
+	"\x16SaveCommandDiagnostics\x12(.hotbed.v1.SaveCommandDiagnosticsRequest\x1a).hotbed.v1.SaveCommandDiagnosticsResponse\x12\xc9\x03\n" +
+	"\x12ListCommandSamples\x12$.hotbed.v1.ListCommandSamplesRequest\x1a%.hotbed.v1.ListCommandSamplesResponse\"\xe5\x02\x82\xb5\x18\xdd\x02\n" +
 	"\n" +
-	"samples lsP\x01b\xa0\x02{{range .samples}}#{{pad 4 .seq}}  {{with .by}}{{ts .at}}  {{end}}{{.durationSeconds}}s  {{if .pid}}pid {{.pid}}{{else}}all pids{{end}}{{with .by}}{{if .session}}  by {{.session}}{{else if .host}}  by {{.host}}{{end}}{{end}}{{with .truncated}}  ({{.}}){{end}}\n" +
+	"samples ls\x12*List saved activity samples for a command.P\x01b\xa0\x02{{range .samples}}#{{pad 4 .seq}}  {{with .by}}{{ts .at}}  {{end}}{{.durationSeconds}}s  {{if .pid}}pid {{.pid}}{{else}}all pids{{end}}{{with .by}}{{if .session}}  by {{.session}}{{else if .host}}  by {{.host}}{{end}}{{end}}{{with .truncated}}  ({{.}}){{end}}\n" +
 	"{{else}}(no samples)\n" +
-	"{{end}}\x90\x02\x02\x12i\n" +
-	"\x10GetCommandSample\x12\".hotbed.v1.GetCommandSampleRequest\x1a\x18.hotbed.v1.CommandSample\"\x17\x82\xb5\x18\x10\n" +
-	"\fsamples showP\x01\x90\x02\x02\x12^\n" +
+	"{{end}}\x90\x02\x02\x12\x90\x01\n" +
+	"\x10GetCommandSample\x12\".hotbed.v1.GetCommandSampleRequest\x1a\x18.hotbed.v1.CommandSample\">\x82\xb5\x187\n" +
+	"\fsamples show\x12%Show a saved activity sample in full.P\x01\x90\x02\x02\x12^\n" +
 	"\x11SaveCommandSample\x12#.hotbed.v1.SaveCommandSampleRequest\x1a$.hotbed.v1.SaveCommandSampleResponse\x12c\n" +
 	"\x11PushCommandOutput\x12#.hotbed.v1.PushCommandOutputRequest\x1a$.hotbed.v1.PushCommandOutputResponse\"\x03\x90\x02\x02\x12Z\n" +
 	"\x0ePushDaemonLogs\x12 .hotbed.v1.PushDaemonLogsRequest\x1a!.hotbed.v1.PushDaemonLogsResponse\"\x03\x90\x02\x02\x12\x94\a\n" +
@@ -58296,13 +58298,14 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\tconfig rmX\x01b5{{if .node}}{{.node}}{{else}}defaults{{end}}  removed\x12\xb0\x04\n" +
 	"\rUpgradeSystem\x12\x1f.hotbed.v1.UpgradeSystemRequest\x1a .hotbed.v1.UpgradeSystemResponse\"\xdb\x03\x82\xb5\x18\xd6\x03\n" +
 	"\x0esystem upgradeH\x01X\x01b\xbf\x03{{range .nodes}}{{pad 14 .node}}  {{pad 10 .status}}{{with .cladefsdVersion}}  cladefsd={{.}}{{end}}{{if .cladefsdUpdated}}(updated){{end}}{{with .firecrackerVersion}}  firecracker={{.}}{{end}}{{if .firecrackerUpdated}}(updated){{end}}{{with .kernelVersion}}  kernel={{.}}{{end}}{{if .kernelUpdated}}(updated){{end}}  stopped={{.stoppedCommands}}  shells={{.closedShells}}  released={{.releasedWorkspaces}}{{with .error}}  err={{.}}{{end}}\n" +
-	"{{end}}\x1a\x8d\x05\x82\xb5\x18\x8c\x01\n" +
-	"\aproject\x12\x80\x01Projects: what sessions work on and questions are about, each one or more repos (add, rm-repo, ls, show, bases, rebuild, hosts).\x82\xb5\x18=\n" +
-	"\x04repo\x125Repos the cluster keeps built bases of (add, ls, rm).\x82\xb5\x18l\n" +
-	"\x04node\x12dInspect, drain, uncordon, or retire individual cluster worker nodes (show, drain, uncordon, retire).\x82\xb5\x18Y\n" +
-	"\x06config\x12OCentrally managed cluster and per-node worker/VM configuration (show, set, rm).\x82\xb5\x18w\n" +
-	"\x06system\x12mExplicit host system runtime operations such as upgrading cladefsd, firecracker, and guest kernels (upgrade).\x82\xb5\x18o\n" +
-	"\afreshen\x12dInspect active and historical base freshens, phase/step timings, and latency bottlenecks (ls, show).2\xe9\t\n" +
+	"{{end}}\x1a\x81\x04\x82\xb5\x18H\n" +
+	"\aproject\x12=Manage projects, their repos, warm bases, and host placement.\x82\xb5\x187\n" +
+	"\x04repo\x12/Register, list, or remove cluster repositories.\x82\xb5\x18G\n" +
+	"\x04node\x12?List, inspect, drain, uncordon, or retire cluster worker nodes.\x82\xb5\x18F\n" +
+	"\x06config\x12<View or update cluster and per-node worker/VM configuration.\x82\xb5\x18P\n" +
+	"\x06system\x12FUpgrade host runtime components (cladefsd, firecracker, guest kernel).\x82\xb5\x18N\n" +
+	"\afreshen\x12CInspect active and historical base freshens and phase/step timings.\x82\xb5\x18;\n" +
+	"\asamples\x120List and inspect saved command activity samples.2\xe9\t\n" +
 	"\x0eSessionService\x12B\n" +
 	"\fStartSession\x12\x1e.hotbed.v1.StartSessionRequest\x1a\x12.hotbed.v1.Session\x12N\n" +
 	"\n" +
@@ -58317,7 +58320,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"{{else}}{{if not .ended}}nothing yet ({{.live}} live)\n" +
 	"{{end}}{{end}}{{if .ended}}session ended: {{.endReason}}\n" +
 	"{{end}}{{with .reminder}}{{.}}\n" +
-	"{{end}}{{define \"event\"}}{{time .at}}  {{with .command}}{{.commandId}}  {{pad 14 (what .what)}}  {{if .description}}{{.description}} · {{short 40 .argv}}{{else}}{{short 60 .argv}}{{end}}{{end}}{{with .workspace}}{{.workspaceId}}  workspace {{what .what}}{{end}}{{with .question}}question #{{.question.id}}  {{what .what}}{{end}}{{with .review}}review #{{.reviewId}}  {{what .what}}{{end}}{{with .memory}}memory #{{.memory.id}}  {{what .what}}{{end}}{{with .detail}}  {{.}}{{end}}{{end}}\x90\x02\x022\xe8(\n" +
+	"{{end}}{{define \"event\"}}{{time .at}}  {{with .command}}{{.commandId}}  {{pad 14 (what .what)}}  {{if .description}}{{.description}} · {{short 40 .argv}}{{else}}{{short 60 .argv}}{{end}}{{end}}{{with .workspace}}{{.workspaceId}}  workspace {{what .what}}{{end}}{{with .question}}question #{{.question.id}}  {{what .what}}{{end}}{{with .review}}review #{{.reviewId}}  {{what .what}}{{end}}{{with .memory}}memory #{{.memory.id}}  {{what .what}}{{end}}{{with .detail}}  {{.}}{{end}}{{end}}\x90\x02\x022\xf6*\n" +
 	"\x10WorkspaceService\x12J\n" +
 	"\x0fCreateWorkspace\x12!.hotbed.v1.CreateWorkspaceRequest\x1a\x14.hotbed.v1.Workspace\x12I\n" +
 	"\fGetWorkspace\x12\x1e.hotbed.v1.GetWorkspaceRequest\x1a\x14.hotbed.v1.Workspace\"\x03\x90\x02\x02\x12O\n" +
@@ -58354,22 +58357,22 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\rResumeCommand\x12\x1f.hotbed.v1.ResumeCommandRequest\x1a\x12.hotbed.v1.Command\x12B\n" +
 	"\fStartCommand\x12\x1e.hotbed.v1.StartCommandRequest\x1a\x12.hotbed.v1.Command\x12D\n" +
 	"\tFollowLog\x12\x1b.hotbed.v1.FollowLogRequest\x1a\x13.hotbed.v1.LogChunk\"\x03\x90\x02\x020\x01\x12H\n" +
-	"\vGetLogLines\x12\x1d.hotbed.v1.GetLogLinesRequest\x1a\x15.hotbed.v1.CommandLog\"\x03\x90\x02\x02\x12\xdc\x03\n" +
-	"\vQueryOutput\x12\x1d.hotbed.v1.QueryOutputRequest\x1a\x16.hotbed.v1.OutputQuery\"\x95\x03\x82\xb5\x18\x8d\x03\n" +
-	"\x06outputH\x01P\x01b\xfe\x02{{range .lines}}{{pad 6 .number}}{{if .match}}: {{else}}  {{end}}{{.text}}\n" +
+	"\vGetLogLines\x12\x1d.hotbed.v1.GetLogLinesRequest\x1a\x15.hotbed.v1.CommandLog\"\x03\x90\x02\x02\x12\xad\x04\n" +
+	"\vQueryOutput\x12\x1d.hotbed.v1.QueryOutputRequest\x1a\x16.hotbed.v1.OutputQuery\"\xe6\x03\x82\xb5\x18\xde\x03\n" +
+	"\x06output\x12ORead, search, or wait on a command's output (live or finished), settled or raw.H\x01P\x01b\xfe\x02{{range .lines}}{{pad 6 .number}}{{if .match}}: {{else}}  {{end}}{{.text}}\n" +
 	"{{end}}[{{.commandId}} {{state .state}}{{with .exitCode}} exit {{.}}{{end}}{{with .progress}} · {{progress .}}{{end}} · {{or .totalLines 0}} lines{{with .matches}} · {{.}} matching{{end}}{{with .waited}} · wait {{.}}{{end}}{{with .nextLine}} · next --after {{.}}{{end}}]{{with .omitted}}\n" +
-	"[{{.}}]{{end}}\x90\x02\x02\x12y\n" +
-	"\rDetachCommand\x12\x1f.hotbed.v1.DetachCommandRequest\x1a\x12.hotbed.v1.Command\"3\x82\xb5\x18/\n" +
-	"\x06detach\x18\x01b#{{.id}}  {{state .state}}  detached\x12k\n" +
-	"\tSendInput\x12\x1b.hotbed.v1.SendInputRequest\x1a\x1c.hotbed.v1.SendInputResponse\"#\x82\xb5\x18\x1f\n" +
-	"\x04send\x18\x01b\x15sent {{.bytes}} bytes\x12Z\n" +
+	"[{{.}}]{{end}}\x90\x02\x02\x12\xc0\x01\n" +
+	"\rDetachCommand\x12\x1f.hotbed.v1.DetachCommandRequest\x1a\x12.hotbed.v1.Command\"z\x82\xb5\x18v\n" +
+	"\x06detach\x12EDetach an attached command so it continues running in the background.\x18\x01b#{{.id}}  {{state .state}}  detached\x12\x9d\x01\n" +
+	"\tSendInput\x12\x1b.hotbed.v1.SendInputRequest\x1a\x1c.hotbed.v1.SendInputResponse\"U\x82\xb5\x18Q\n" +
+	"\x04send\x120Send text or keys to a command running in a TTY.\x18\x01b\x15sent {{.bytes}} bytes\x12Z\n" +
 	"\x0eInspectCommand\x12 .hotbed.v1.InspectCommandRequest\x1a!.hotbed.v1.InspectCommandResponse\"\x03\x90\x02\x02\x12N\n" +
 	"\fTraceCommand\x12\x1e.hotbed.v1.TraceCommandRequest\x1a\x1c.hotbed.v1.TraceCommandChunk0\x01\x12Q\n" +
 	"\rSampleCommand\x12\x1f.hotbed.v1.SampleCommandRequest\x1a\x1d.hotbed.v1.SampleCommandChunk0\x01\x12J\n" +
 	"\n" +
-	"GetProfile\x12\x1c.hotbed.v1.GetProfileRequest\x1a\x19.hotbed.v1.CommandProfile\"\x03\x90\x02\x02\x12\xa1\x03\n" +
-	"\rGetDaemonLogs\x12\x1f.hotbed.v1.GetDaemonLogsRequest\x1a .hotbed.v1.GetDaemonLogsResponse\"\xcc\x02\x82\xb5\x18\xc4\x02\n" +
-	"\vdaemon-logsP\x01b\xb2\x02{{range .entries}}{{ts .at}}  {{pad 5 (upper (state .level))}}  {{pad 14 .source}}  {{.msg}}{{if .attrsJson}}  {{.attrsJson}}{{end}}{{if .sourceLoc}}  ({{.sourceLoc}}){{end}}\n" +
+	"GetProfile\x12\x1c.hotbed.v1.GetProfileRequest\x1a\x19.hotbed.v1.CommandProfile\"\x03\x90\x02\x02\x12\xe3\x03\n" +
+	"\rGetDaemonLogs\x12\x1f.hotbed.v1.GetDaemonLogsRequest\x1a .hotbed.v1.GetDaemonLogsResponse\"\x8e\x03\x82\xb5\x18\x86\x03\n" +
+	"\vdaemon-logs\x12@Show recent WARN and ERROR logs from the controller and workers.P\x01b\xb2\x02{{range .entries}}{{ts .at}}  {{pad 5 (upper (state .level))}}  {{pad 14 .source}}  {{.msg}}{{if .attrsJson}}  {{.attrsJson}}{{end}}{{if .sourceLoc}}  ({{.sourceLoc}}){{end}}\n" +
 	"{{end}}{{range .sources}}{{if not .reachable}}# {{.source}} ({{.role}}): unreachable{{if .error}}: {{.error}}{{end}}\n" +
 	"{{end}}{{end}}\x90\x02\x02\x12T\n" +
 	"\rUpgradeSystem\x12%.hotbed.v1.WorkerUpgradeSystemRequest\x1a\x1c.hotbed.v1.NodeSystemUpgrade\x12^\n" +
@@ -58380,7 +58383,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x1aFinalizeWorkspaceMigration\x12,.hotbed.v1.FinalizeWorkspaceMigrationRequest\x1a-.hotbed.v1.FinalizeWorkspaceMigrationResponse\x12p\n" +
 	"\x17AbortWorkspaceMigration\x12).hotbed.v1.AbortWorkspaceMigrationRequest\x1a*.hotbed.v1.AbortWorkspaceMigrationResponse\x12^\n" +
 	"\x11ImportOSBaseImage\x12#.hotbed.v1.ImportOSBaseImageRequest\x1a$.hotbed.v1.ImportOSBaseImageResponse\x12U\n" +
-	"\x0eRunREAPIAction\x12 .hotbed.v1.RunREAPIActionRequest\x1a!.hotbed.v1.RunREAPIActionResponse2\xdf\x10\n" +
+	"\x0eRunREAPIAction\x12 .hotbed.v1.RunREAPIActionRequest\x1a!.hotbed.v1.RunREAPIActionResponse2\xeb\x11\n" +
 	"\x0fScheduleService\x12\xf6\b\n" +
 	"\vPutSchedule\x12\x1d.hotbed.v1.PutScheduleRequest\x1a\x1b.hotbed.v1.ScheduledCommand\"\xaa\b\x82\xb5\x18\xa5\b\n" +
 	"\fschedule addb\xa6\x01{{.name}}  {{.cron}}  {{.repo}}{{if .project}}  project={{.project}}{{end}}{{if .paused}}  paused{{else}}  next={{time .nextAt}}{{end}}{{with .reminder}}\n" +
@@ -58396,12 +58399,13 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x0eDeleteSchedule\x12 .hotbed.v1.DeleteScheduleRequest\x1a!.hotbed.v1.DeleteScheduleResponse\"\x13\x82\xb5\x18\x0f\n" +
 	"\vschedule rmX\x01\x12\xc8\x01\n" +
 	"\vRunSchedule\x12\x1d.hotbed.v1.RunScheduleRequest\x1a\x17.hotbed.v1.ScheduledRun\"\x80\x01\x82\xb5\x18|\n" +
-	"\fschedule runbl#{{.id}}  {{.schedule}}  {{.outcome}}{{with .sessionId}}  session={{.}}{{end}}{{with .reason}}  {{.}}{{end}}\x12\x82\x02\n" +
-	"\rPauseSchedule\x12\x1f.hotbed.v1.PauseScheduleRequest\x1a\x1b.hotbed.v1.ScheduledCommand\"\xb2\x01\x82\xb5\x18>\n" +
+	"\fschedule runbl#{{.id}}  {{.schedule}}  {{.outcome}}{{with .sessionId}}  session={{.}}{{end}}{{with .reason}}  {{.}}{{end}}\x12\xd3\x02\n" +
+	"\rPauseSchedule\x12\x1f.hotbed.v1.PauseScheduleRequest\x1a\x1b.hotbed.v1.ScheduledCommand\"\x83\x02\x82\xb5\x18Q\n" +
 	"\x0eschedule pause\x12\x1cStart no runs until resumed.*\x0e\n" +
-	"\x06paused\x12\x04true\x82\xb5\x18l\n" +
+	"\x06paused\x12\x04trueb\x11{{.name}}  paused\x82\xb5\x18\xa9\x01\n" +
 	"\x0fschedule resume\x12HRun again, from the next slot; the slots paused through are not made up.*\x0f\n" +
-	"\x06paused\x12\x05false2\xf3\x1e\n" +
+	"\x06paused\x12\x05falseb;{{.name}}  active{{if .nextAt}}  next={{ts .nextAt}}{{end}}\x1a9\x82\xb5\x185\n" +
+	"\bschedule\x12)Manage recurring cron-scheduled commands.2\xbe\x1f\n" +
 	"\x0fQuestionService\x12\xa9\x02\n" +
 	"\fAddQuestions\x12\x1e.hotbed.v1.AddQuestionsRequest\x1a\x1f.hotbed.v1.AddQuestionsResponse\"\xd7\x01\x82\xb5\x18\xd2\x01\n" +
 	"\fquestion add\x18\x012\x00b\xbd\x01{{range .questions}}#{{.id}}  {{state .state}}  rev={{.revision}}  {{with .prompt}}{{short 72 .question}}{{end}}{{with .cockpitUrl}}\n" +
@@ -58457,7 +58461,8 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"{{.}}{{end}}\x12\xce\x01\n" +
 	"\fAckQuestions\x12\x1e.hotbed.v1.AckQuestionsRequest\x1a\x1f.hotbed.v1.AckQuestionsResponse\"}\x82\xb5\x18y\n" +
 	"\fquestion ack\x18\x01bg{{range .questions}}#{{.id}}  {{state .state}}  rev={{.revision}}\n" +
-	"{{end}}{{with .reminder}}{{.}}{{end}}2\xdb\x1d\n" +
+	"{{end}}{{with .reminder}}{{.}}{{end}}\x1aI\x82\xb5\x18E\n" +
+	"\bquestion\x129Ask the user questions and read answers from the cockpit.2\xdb\x1d\n" +
 	"\rReviewService\x12\xf6\x03\n" +
 	"\rRequestReview\x12\x1f.hotbed.v1.RequestReviewRequest\x1a\x11.hotbed.v1.Review\"\xb0\x03\x82\xb5\x18\xab\x03\n" +
 	"\x0ereview request\x18\x01:\x12PinReviewedVersionb\xe7\x02#{{.id}}  {{state .state}}  {{.title}}{{if .base}}\n" +
@@ -58515,7 +58520,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\aRespond\x12\x19.hotbed.v1.RespondRequest\x1a\x16.hotbed.v1.ReviewEvent\"\x16\x82\xb5\x18\x12\n" +
 	"\x0ereview respond\x18\x01\x12\x84\x01\n" +
 	"\rListResponses\x12\x1f.hotbed.v1.ListResponsesRequest\x1a .hotbed.v1.ListResponsesResponse\"0\x82\xb5\x18)\n" +
-	"\x10review responsesB\x13SaveResponsesCursorP\x01\x90\x02\x022\xaa\v\n" +
+	"\x10review responsesB\x13SaveResponsesCursorP\x01\x90\x02\x022\xff\v\n" +
 	"\x0eGitAuthService\x12\xb1\x01\n" +
 	"\x10StartGitHubLogin\x12\".hotbed.v1.StartGitHubLoginRequest\x1a\x1f.hotbed.v1.GitHubLoginChallenge\"X\x82\xb5\x18T\n" +
 	"\x10auth login-startb@code={{.userCode}}  url={{.verificationUri}}  login={{.loginId}}\x12\xaa\x02\n" +
@@ -58533,7 +58538,9 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\n" +
 	"auth tokenP\x01bM{{.host}}/{{.repository}}  credential={{.credential}}  expires={{.expiresAt}}\x90\x02\x02\x12p\n" +
 	"\x0eProxyGitHubAPI\x12 .hotbed.v1.ProxyGitHubAPIRequest\x1a!.hotbed.v1.ProxyGitHubAPIResponse\"\x19\x82\xb5\x18\x15\n" +
-	"\bauth apib\t{{.body}}2\xa8\v\n" +
+	"\bauth apib\t{{.body}}\x1aS\x82\xb5\x18O\n" +
+	"\x04auth\x12GManage centralized GitHub and Cloudflare credentials on the controller.2\xeb\n" +
+	"\n" +
 	"\x15CloudflareAuthService\x12\xc0\x01\n" +
 	"\x14StartCloudflareLogin\x12&.hotbed.v1.StartCloudflareLoginRequest\x1a#.hotbed.v1.CloudflareLoginChallenge\"[\x82\xb5\x18W\n" +
 	"\x13auth cf login-startb@code={{.userCode}}  url={{.verificationUri}}  login={{.loginId}}\x12\xa8\x02\n" +
@@ -58549,12 +58556,13 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\n" +
 	"auth cf rmX\x01b\x11deleted {{.name}}\x12\x7f\n" +
 	"\x12ProxyCloudflareAPI\x12$.hotbed.v1.ProxyCloudflareAPIRequest\x1a%.hotbed.v1.ProxyCloudflareAPIResponse\"\x1c\x82\xb5\x18\x18\n" +
-	"\vauth cf apib\t{{.body}}\x1a\x8d\x01\x82\xb5\x18\x88\x01\n" +
-	"\aauth cf\x12}Centralized Cloudflare credentials delegated to workspaces for cf deploy and wrangler (login, login-start, set, ls, rm, api).2\x87\x02\n" +
+	"\vauth cf apib\t{{.body}}\x1aQ\x82\xb5\x18M\n" +
+	"\aauth cf\x12BManage centralized Cloudflare credentials delegated to workspaces.2\xb9\x02\n" +
 	"\fIssueService\x12\xf6\x01\n" +
 	"\vReportIssue\x12\x1d.hotbed.v1.ReportIssueRequest\x1a\x1a.hotbed.v1.BoardTaskResult\"\xab\x01\x82\xb5\x18\xa6\x01\n" +
 	"\fissue report\x18\x01b\x93\x01{{with .task}}board #{{.id}}  {{.project}}{{with .labels}}{{with index . \"type\"}}  type={{.}}{{end}}{{end}}{{with .cockpitUrl}}\n" +
-	"{{.}}{{end}}{{end}}2\xb7\x1d\n" +
+	"{{.}}{{end}}{{end}}\x1a0\x82\xb5\x18,\n" +
+	"\x05issue\x12#Report problems with hotbed itself.2\xb7\x1d\n" +
 	"\rMemoryService\x12\x80\x05\n" +
 	"\rProposeMemory\x12\x1f.hotbed.v1.ProposeMemoryRequest\x1a\x11.hotbed.v1.Memory\"\xba\x04\x82\xb5\x18\x86\x02\n" +
 	"\n" +
@@ -58647,7 +58655,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x0fAssignBoardTask\x12!.hotbed.v1.AssignBoardTaskRequest\x1a\x17.hotbed.v1.BoardMessage\x12Q\n" +
 	"\x11SetBoardTaskNeeds\x12#.hotbed.v1.SetBoardTaskNeedsRequest\x1a\x17.hotbed.v1.BoardMessage\x12M\n" +
 	"\x0fCancelBoardTask\x12!.hotbed.v1.CancelBoardTaskRequest\x1a\x17.hotbed.v1.BoardMessage\x12L\n" +
-	"\vImportBoard\x12\x1d.hotbed.v1.ImportBoardRequest\x1a\x1e.hotbed.v1.ImportBoardResponse2\x84\x10\n" +
+	"\vImportBoard\x12\x1d.hotbed.v1.ImportBoardRequest\x1a\x1e.hotbed.v1.ImportBoardResponse2\xd0\x10\n" +
 	"\fCloudService\x12\xfd\x02\n" +
 	"\x0fListCloudOffers\x12!.hotbed.v1.ListCloudOffersRequest\x1a\".hotbed.v1.ListCloudOffersResponse\"\xa2\x02\x82\xb5\x18\x9a\x02\n" +
 	"\fcloud offersP\x01b\x87\x02{{range .offers}}{{pad 22 .plan}}  {{pad 14 .cpuModel}}  {{.cores}}c/{{.threads}}t  {{pad 6 (printf \"%.0fG\" .ramGib)}}  {{pad 18 .disks}}  ${{printf \"%.3f\" .hourlyUsd}}/h  {{join \",\" .regions}}{{if .isDefault}}  (default){{end}}\n" +
@@ -58671,7 +58679,8 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x11DeleteCloudSecret\x12#.hotbed.v1.DeleteCloudSecretRequest\x1a\x16.hotbed.v1.CloudSecret\"+\x82\xb5\x18'\n" +
 	"\x0fcloud rm-secretX\x01b\x12{{.name}}  removed\x12X\n" +
 	"\x0fReportCloudBoot\x12!.hotbed.v1.ReportCloudBootRequest\x1a\".hotbed.v1.ReportCloudBootResponse\x12Y\n" +
-	"\x14TakeCloudBootSecrets\x12&.hotbed.v1.TakeCloudBootSecretsRequest\x1a\x19.hotbed.v1.CladefsSecrets2\xd6\r\n" +
+	"\x14TakeCloudBootSecrets\x12&.hotbed.v1.TakeCloudBootSecretsRequest\x1a\x19.hotbed.v1.CladefsSecrets\x1aJ\x82\xb5\x18F\n" +
+	"\x05cloud\x12=Provision, list, update, or destroy bare-metal cloud workers.2\xcf\r\n" +
 	"\fREAPIService\x12\xed\b\n" +
 	"\x0eGetREAPIStatus\x12 .hotbed.v1.GetREAPIStatusRequest\x1a!.hotbed.v1.GetREAPIStatusResponse\"\x95\b\x82\xb5\x18\x8d\b\n" +
 	"\freapi statusP\x01b\xfa\aREAPI v2 distributed builds: {{if .enabled}}enabled{{else}}disabled{{end}}\n" +
@@ -58688,8 +58697,8 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x0fSweepREAPICache\x12!.hotbed.v1.SweepREAPICacheRequest\x1a\".hotbed.v1.SweepREAPICacheResponse\"\xc8\x02\x82\xb5\x18\xc3\x02\n" +
 	"\breapi gcb\xb6\x02{{if .dryRun}}dry-run: {{end}}scanned {{.scannedObjects}} objects ({{bytes .scannedBytes}}) under {{.bucket}}/{{.prefix}} (ttl > {{.maxAgeDays}}d): {{if .dryRun}}would delete{{else}}deleted{{end}} {{.deletedObjects}} objects ({{bytes .deletedBytes}}){{if .truncated}} [truncated; run again to continue]{{end}}\n" +
 	"\x12Z\n" +
-	"\x13DispatchREAPIAction\x12 .hotbed.v1.RunREAPIActionRequest\x1a!.hotbed.v1.RunREAPIActionResponse\x1aT\x82\xb5\x18P\n" +
-	"\x05reapi\x12GDistributed builds (REAPI v2 + R2 CAS/Action Cache) status and cache GC2\x93\x17\n" +
+	"\x13DispatchREAPIAction\x12 .hotbed.v1.RunREAPIActionRequest\x1a!.hotbed.v1.RunREAPIActionResponse\x1aM\x82\xb5\x18I\n" +
+	"\x05reapi\x12@Inspect and garbage-collect distributed build (REAPI v2) caches.2\x88\x17\n" +
 	"\tCIService\x12\xe4\x01\n" +
 	"\n" +
 	"StartCIRun\x12\x1c.hotbed.v1.StartCIRunRequest\x1a\x10.hotbed.v1.CIRun\"\xa5\x01\x82\xb5\x18\xa0\x01\n" +
@@ -58729,8 +58738,8 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x12^\n" +
 	"\x11ReportCIJobResult\x12#.hotbed.v1.ReportCIJobResultRequest\x1a$.hotbed.v1.ReportCIJobResultResponse\x12F\n" +
 	"\tPutCIBlob\x12\x1b.hotbed.v1.PutCIBlobRequest\x1a\x1c.hotbed.v1.PutCIBlobResponse\x12K\n" +
-	"\tGetCIBlob\x12\x1b.hotbed.v1.GetCIBlobRequest\x1a\x1c.hotbed.v1.GetCIBlobResponse\"\x03\x90\x02\x02\x1a\\\x82\xb5\x18X\n" +
-	"\x02ci\x12RGitHub-compatible CI workflow runs, surgical DAG node reruns, and R2 output/log GC2\xd1\x17\n" +
+	"\tGetCIBlob\x12\x1b.hotbed.v1.GetCIBlobRequest\x1a\x1c.hotbed.v1.GetCIBlobResponse\"\x03\x90\x02\x02\x1aQ\x82\xb5\x18M\n" +
+	"\x02ci\x12GRun and inspect GitHub-compatible CI workflows and surgical DAG reruns.2\x92\x18\n" +
 	"\fAgentService\x12\xc5\x02\n" +
 	"\bSetAgent\x12\x1a.hotbed.v1.SetAgentRequest\x1a\x1a.hotbed.v1.PersistentAgent\"\x80\x02\x82\xb5\x18\xfb\x01\n" +
 	"\tagent set\x18\x01b\xe6\x01#{{.id}}  {{state .state}}  rev={{.revision}}  {{.slug}}  {{.name}}{{if .project}}  [{{.project}}]{{end}}{{if .t3codeThreadId}}  t3={{.t3codeThreadId}}{{end}}{{if .cockpitUrl}}\n" +
@@ -58772,7 +58781,8 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"agent send\x18\x01b\x94\x01msg #{{with .message}}{{.id}}{{end}} -> {{.agentSlug}} ({{.agentName}})  delivery={{.delivery}}{{if .t3codeThreadId}}  t3={{.t3codeThreadId}}{{end}}\x12\xf5\x01\n" +
 	"\x11ListAgentMessages\x12#.hotbed.v1.ListAgentMessagesRequest\x1a$.hotbed.v1.ListAgentMessagesResponse\"\x94\x01\x82\xb5\x18\x8c\x01\n" +
 	"\x0eagent messages\x18\x01P\x01bv{{range .messages}}#{{pad 4 .id}}  {{pad 18 (or .senderSession (or .senderLogin \"user\"))}}  {{short 80 .body}}\n" +
-	"{{end}}\x90\x02\x02:M\n" +
+	"{{end}}\x90\x02\x02\x1a?\x82\xb5\x18;\n" +
+	"\x05agent\x122Manage persistent-identity agents across projects.:M\n" +
 	"\x05group\x12\x1f.google.protobuf.ServiceOptions\x18І\x03 \x03(\v2\x14.hotbed.v1.GroupSpecR\x05group:R\n" +
 	"\acommand\x12\x1e.google.protobuf.MethodOptions\x18І\x03 \x03(\v2\x16.hotbed.v1.CommandSpecR\acommand:K\n" +
 	"\x05param\x12\x1d.google.protobuf.FieldOptions\x18І\x03 \x01(\v2\x14.hotbed.v1.ParamSpecR\x05paramB>Z<github.com/semistrict/hotbed/internal/gen/hotbed/v1;hotbedv1b\x06proto3"

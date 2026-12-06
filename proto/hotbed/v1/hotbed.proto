@@ -15,27 +15,31 @@ option go_package = "github.com/semistrict/hotbed/internal/gen/hotbed/v1;hotbedv
 service ClusterService {
   option (group) = {
     name: "project"
-    help: "Projects: what sessions work on and questions are about, each one or more repos (add, rm-repo, ls, show, bases, rebuild, hosts)."
+    help: "Manage projects, their repos, warm bases, and host placement."
   };
   option (group) = {
     name: "repo"
-    help: "Repos the cluster keeps built bases of (add, ls, rm)."
+    help: "Register, list, or remove cluster repositories."
   };
   option (group) = {
     name: "node"
-    help: "Inspect, drain, uncordon, or retire individual cluster worker nodes (show, drain, uncordon, retire)."
+    help: "List, inspect, drain, uncordon, or retire cluster worker nodes."
   };
   option (group) = {
     name: "config"
-    help: "Centrally managed cluster and per-node worker/VM configuration (show, set, rm)."
+    help: "View or update cluster and per-node worker/VM configuration."
   };
   option (group) = {
     name: "system"
-    help: "Explicit host system runtime operations such as upgrading cladefsd, firecracker, and guest kernels (upgrade)."
+    help: "Upgrade host runtime components (cladefsd, firecracker, guest kernel)."
   };
   option (group) = {
     name: "freshen"
-    help: "Inspect active and historical base freshens, phase/step timings, and latency bottlenecks (ls, show)."
+    help: "Inspect active and historical base freshens and phase/step timings."
+  };
+  option (group) = {
+    name: "samples"
+    help: "List and inspect saved command activity samples."
   };
   // Join admits the calling node, which its join token names, as a worker.
   rpc Join(JoinRequest) returns (JoinResponse);
@@ -65,6 +69,11 @@ service ClusterService {
     option idempotency_level = IDEMPOTENT;
     option (command) = {
       name: "nodes"
+      read_only: true
+      format: "{{range .nodes}}{{pad 16 .hostname}}  {{with .resources}}{{pad 6 .arch}}  {{.cpus}} cpus{{else}}-       - cpus{{end}}{{if .online}}  online{{else}}  offline{{end}}{{if .draining}}  draining{{end}}{{with .cladefsStore}}{{if .mismatch}}  not on the cluster's cladefs bucket{{end}}{{end}}\n{{end}}"
+    };
+    option (command) = {
+      name: "node ls"
       read_only: true
       format: "{{range .nodes}}{{pad 16 .hostname}}  {{with .resources}}{{pad 6 .arch}}  {{.cpus}} cpus{{else}}-       - cpus{{end}}{{if .online}}  online{{else}}  offline{{end}}{{if .draining}}  draining{{end}}{{with .cladefsStore}}{{if .mismatch}}  not on the cluster's cladefs bucket{{end}}{{end}}\n{{end}}"
     };
@@ -104,12 +113,14 @@ service ClusterService {
   rpc RebuildProject(RebuildProjectRequest) returns (Project) {
     option (command) = {
       name: "project rebuild"
+      format: "{{.name}}  rebuild scheduled"
     };
   }
   // Say which nodes keep the project's bases; none for every worker.
   rpc SetProjectHosts(SetProjectHostsRequest) returns (Project) {
     option (command) = {
       name: "project hosts"
+      format: "{{.name}}  hosts={{if .hosts}}{{join \", \" .hosts}}{{else}}all{{end}}"
     };
   }
   // PutStep adds a setup step to a project, or replaces the one of that
@@ -138,6 +149,7 @@ service ClusterService {
       name: "project rm-repo"
       session: true
       destructive: true
+      format: "{{.name}}  repos={{if .repos}}{{join \", \" .repos}}{{else}}(none){{end}}"
     };
   }
   // List the projects, the repos each holds and their setup steps.
@@ -202,6 +214,7 @@ service ClusterService {
     option idempotency_level = IDEMPOTENT;
     option (command) = {
       name: "diagnostics"
+      help: "Show diagnostics captured when a command was stopped or paused."
       read_only: true
     };
   }
@@ -216,6 +229,7 @@ service ClusterService {
     option idempotency_level = IDEMPOTENT;
     option (command) = {
       name: "samples ls"
+      help: "List saved activity samples for a command."
       read_only: true
       format: "{{range .samples}}#{{pad 4 .seq}}  {{with .by}}{{ts .at}}  {{end}}{{.durationSeconds}}s  {{if .pid}}pid {{.pid}}{{else}}all pids{{end}}{{with .by}}{{if .session}}  by {{.session}}{{else if .host}}  by {{.host}}{{end}}{{end}}{{with .truncated}}  ({{.}}){{end}}\n{{else}}(no samples)\n{{end}}"
     };
@@ -225,6 +239,7 @@ service ClusterService {
     option idempotency_level = IDEMPOTENT;
     option (command) = {
       name: "samples show"
+      help: "Show a saved activity sample in full."
       read_only: true
     };
   }
@@ -549,6 +564,7 @@ service WorkspaceService {
     option idempotency_level = IDEMPOTENT;
     option (command) = {
       name: "output"
+      help: "Read, search, or wait on a command's output (live or finished), settled or raw."
       read_only: true
       waits: true
       format: "{{range .lines}}{{pad 6 .number}}{{if .match}}: {{else}}  {{end}}{{.text}}\n{{end}}[{{.commandId}} {{state .state}}{{with .exitCode}} exit {{.}}{{end}}{{with .progress}} · {{progress .}}{{end}} · {{or .totalLines 0}} lines{{with .matches}} · {{.}} matching{{end}}{{with .waited}} · wait {{.}}{{end}}{{with .nextLine}} · next --after {{.}}{{end}}]{{with .omitted}}\n[{{.}}]{{end}}"
@@ -560,6 +576,7 @@ service WorkspaceService {
   rpc DetachCommand(DetachCommandRequest) returns (Command) {
     option (command) = {
       name: "detach"
+      help: "Detach an attached command so it continues running in the background."
       session: true
       format: "{{.id}}  {{state .state}}  detached"
     };
@@ -569,6 +586,7 @@ service WorkspaceService {
   rpc SendInput(SendInputRequest) returns (SendInputResponse) {
     option (command) = {
       name: "send"
+      help: "Send text or keys to a command running in a TTY."
       session: true
       format: "sent {{.bytes}} bytes"
     };
@@ -602,6 +620,7 @@ service WorkspaceService {
     option idempotency_level = IDEMPOTENT;
     option (command) = {
       name: "daemon-logs"
+      help: "Show recent WARN and ERROR logs from the controller and workers."
       read_only: true
       format: "{{range .entries}}{{ts .at}}  {{pad 5 (upper (state .level))}}  {{pad 14 .source}}  {{.msg}}{{if .attrsJson}}  {{.attrsJson}}{{end}}{{if .sourceLoc}}  ({{.sourceLoc}}){{end}}\n{{end}}{{range .sources}}{{if not .reachable}}# {{.source}} ({{.role}}): unreachable{{if .error}}: {{.error}}{{end}}\n{{end}}{{end}}"
     };
@@ -4303,6 +4322,10 @@ message GetDaemonLogsResponse {
 // for the usual idle hour, so an agent can look inside. A schedule belongs
 // to a project, as its runs' sessions do.
 service ScheduleService {
+  option (group) = {
+    name: "schedule"
+    help: "Manage recurring cron-scheduled commands."
+  };
   // Schedule a command, or replace the scheduled command of that name. Each
   // run gets a session of its own and a fresh workspace of the repo at its
   // branch's head.
@@ -4386,6 +4409,7 @@ service ScheduleService {
     option (command) = {
       name: "schedule pause"
       help: "Start no runs until resumed."
+      format: "{{.name}}  paused"
       fixed: [
         {
           field: "paused"
@@ -4396,6 +4420,7 @@ service ScheduleService {
     option (command) = {
       name: "schedule resume"
       help: "Run again, from the next slot; the slots paused through are not made up."
+      format: "{{.name}}  active{{if .nextAt}}  next={{ts .nextAt}}{{end}}"
       fixed: [
         {
           field: "paused"
@@ -5099,6 +5124,10 @@ message CommandProfile {
 // every change is kept, with when it was made and by which session, or by
 // the user.
 service QuestionService {
+  option (group) = {
+    name: "question"
+    help: "Ask the user questions and read answers from the cockpit."
+  };
   // Ask the user: AskUserQuestion's JSON ({"questions": [...]}) on stdin
   // or --file. Each question is an entry of its own, at the top of the
   // user's order, on the list of the session's project, which its sessions
@@ -6560,6 +6589,10 @@ message ListResponsesResponse {
 // protocol proxy, and worker gh REST/GraphQL proxy). Workers store no GitHub
 // credentials of their own.
 service GitAuthService {
+  option (group) = {
+    name: "auth"
+    help: "Manage centralized GitHub and Cloudflare credentials on the controller."
+  };
   // Start a GitHub OAuth Device Flow on the controller and return the one-time
   // user code and verification URL (use with `hotbed auth login --login-id`,
   // or run `hotbed auth login` directly for the interactive flow).
@@ -6817,7 +6850,7 @@ message ProxyGitHubAPIResponse {
 service CloudflareAuthService {
   option (group) = {
     name: "auth cf"
-    help: "Centralized Cloudflare credentials delegated to workspaces for cf deploy and wrangler (login, login-start, set, ls, rm, api)."
+    help: "Manage centralized Cloudflare credentials delegated to workspaces."
   };
   // Start a Cloudflare OAuth2 Device Flow on the controller and return the
   // one-time user code and verification URL (use with `hotbed auth cf login
@@ -7032,6 +7065,10 @@ message ProxyCloudflareAPIResponse {
 // (hotbed board read -p hotbed --text WORD), +1 it (hotbed board react ID
 // thumbs_up), add what you saw (hotbed board reply ID), claim, settle.
 service IssueService {
+  option (group) = {
+    name: "issue"
+    help: "Report problems with hotbed itself."
+  };
   // Report a problem with hotbed itself: what you did, what happened, what
   // you expected, and the command or error. It becomes a task on the hotbed
   // project's board. Search the board first (hotbed board read -p hotbed
@@ -8732,6 +8769,10 @@ message ImportBoardResponse {
 // worker; it deletes the server when asked, or once the node has had no work
 // for its idle_destroy_after.
 service CloudService {
+  option (group) = {
+    name: "cloud"
+    help: "Provision, list, update, or destroy bare-metal cloud workers."
+  };
   // Bare-metal plans the provider has in stock, by region, with their
   // hourly prices.
   rpc ListCloudOffers(ListCloudOffersRequest) returns (ListCloudOffersResponse) {
@@ -9103,7 +9144,7 @@ message ImportOSBaseImageResponse {
 service REAPIService {
   option (group) = {
     name: "reapi"
-    help: "Distributed builds (REAPI v2 + R2 CAS/Action Cache) status and cache GC"
+    help: "Inspect and garbage-collect distributed build (REAPI v2) caches."
   };
 
   // Show distributed build (REAPI v2 + R2 CAS) fleet status, worker execution
@@ -9279,7 +9320,7 @@ message SweepREAPICacheResponse {
 service CIService {
   option (group) = {
     name: "ci"
-    help: "GitHub-compatible CI workflow runs, surgical DAG node reruns, and R2 output/log GC"
+    help: "Run and inspect GitHub-compatible CI workflows and surgical DAG reruns."
   };
 
   // Start a GitHub-compatible CI workflow run from a workflow YAML file.
@@ -9931,6 +9972,10 @@ message UnregisterCIWorkflowResponse {
 // start briefing (like skills and memories), live-pushed to running T3 threads
 // when changed, and directly contactable via T3 Code or `hotbed agent send`.
 service AgentService {
+  option (group) = {
+    name: "agent"
+    help: "Manage persistent-identity agents across projects."
+  };
   // Give this T3 Code session a persistent agent identity with a name and
   // description, or update its existing active identity. Must be called from
   // inside a T3 Code session. ONLY invoke when the user explicitly asks to

@@ -302,10 +302,13 @@ func TestRunHelpDiscouragesNodeFlag(t *testing.T) {
 	lines := strings.Split(help, "\n")
 	foundRun := false
 	for i, line := range lines {
-		if strings.TrimSpace(line) == "run [<args> ...] [flags]" {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "run" || strings.HasPrefix(trimmed, "run  ") {
 			foundRun = true
 			var block strings.Builder
-			for j := i + 1; j < len(lines) && strings.TrimSpace(lines[j]) != ""; j++ {
+			block.WriteString(line)
+			block.WriteByte('\n')
+			for j := i + 1; j < len(lines) && strings.HasPrefix(lines[j], "    "); j++ {
 				block.WriteString(lines[j])
 				block.WriteByte('\n')
 			}

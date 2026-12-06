@@ -16,7 +16,6 @@ import (
 
 type loginCmd struct {
 	Controller string `arg:"" optional:"" env:"HOTBED_CONTROLLER" help:"Controller HTTPS URL (e.g. https://hotbed.semistrict.com). Defaults to HOTBED_CONTROLLER or your configured controller."`
-	Device     bool   `name:"device" hidden:"" help:"Deprecated no-op: device-code login is always used."`
 	NoOpen     bool   `name:"no-open" help:"Print the login URL and one-time code without opening a browser."`
 	Org        string `name:"org" help:"Organization ID (org_...) or name to switch into once signed in."`
 }
