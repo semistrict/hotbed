@@ -952,6 +952,7 @@ describe("CI multi-run fairness & global concurrency", () => {
 		const jobs: CIJobRow[] = [
 			mkJob("ci-mem", "soak", "queued", 1),
 			mkJob("ci-mem", "fresh", "queued", 2),
+			mkJob("ci-mem", "sim-coverage", "queued", 3),
 		];
 		const createdPlacements: Array<{ memoryEstimateBytes?: bigint }> = [];
 		const cmdEstimates: Array<{ memoryBytes?: bigint; source?: string } | undefined> = [];
@@ -982,14 +983,27 @@ describe("CI multi-run fairness & global concurrency", () => {
 					recentCompletedJobCommandIds: (_p: string, _w: string, jobKey: string) =>
 						jobKey === "soak"
 							? [
-									{ name: "soak", commandId: "cmd-prev-1" },
-									{ name: "soak", commandId: "cmd-prev-2" },
+									{ name: "soak", commandId: "cmd-prev-1", nodeId: "n1", errorMsg: "" },
+									{ name: "soak", commandId: "cmd-prev-2", nodeId: "n1", errorMsg: "" },
 								]
-							: [],
+							: jobKey === "sim-coverage"
+								? [
+										{
+											name: "sim-coverage",
+											commandId: "cmd-oom",
+											nodeId: "ubu2",
+											errorMsg: "its VM ended: firecracker exited with signal: 9 (SIGKILL)",
+										},
+									]
+								: [],
 					listRunBlobs: () => [],
 					listRunJobCounts: () => new Map(),
 					recentCompletedRunDurations: () => [],
 					recentCompletedJobDurations: () => [],
+				},
+				fleet: {
+					get: (id: string) =>
+						id === "ubu2" ? { node: { resources: { memoryBytes: 8n << 30n } } } : undefined,
 				},
 				commands: {
 					finished: (id: string) =>
@@ -997,7 +1011,9 @@ describe("CI multi-run fairness & global concurrency", () => {
 							? { peakMemoryBytes: 10n << 30n }
 							: id === "cmd-prev-2"
 								? { peakMemoryBytes: 12n << 30n }
-								: undefined,
+								: id === "cmd-oom"
+									? { peakMemoryBytes: 0n }
+									: undefined,
 				},
 				sessions: { touch: () => {}, create: () => {} },
 				workspaces: { get: (wsId: string) => ({ id: wsId, session: `sess-${wsId}` }) },
@@ -1022,10 +1038,15 @@ describe("CI multi-run fairness & global concurrency", () => {
 		await Promise.all(pending.splice(0));
 		await runner.tickCI();
 		await Promise.all(pending.splice(0));
+		await runner.tickCI();
+		await Promise.all(pending.splice(0));
 
 		expect(createdPlacements[0]?.memoryEstimateBytes).toBe(12n << 30n);
 		expect(cmdEstimates[0]).toMatchObject({ memoryBytes: 12n << 30n, source: "history" });
 		expect(createdPlacements[1]?.memoryEstimateBytes).toBe(4n << 30n);
 		expect(cmdEstimates[1]).toMatchObject({ memoryBytes: 4n << 30n, source: "default" });
+		// Job previously SIGKILLed on 8 GiB ubu2 escalates to >= 10 GiB so placement skips small-RAM nodes.
+		expect(createdPlacements[2]?.memoryEstimateBytes).toBe(10n << 30n);
+		expect(cmdEstimates[2]).toMatchObject({ memoryBytes: 10n << 30n, source: "history" });
 	});
 });

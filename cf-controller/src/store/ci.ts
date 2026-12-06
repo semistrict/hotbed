@@ -205,7 +205,7 @@ export class CIStore {
 		workflowName: string,
 		jobKey: string,
 		runLimit = 10,
-	): Array<{ name: string; commandId: string }> {
+	): Array<{ name: string; commandId: string; nodeId: string; errorMsg: string }> {
 		const recentRuns = this.sql.db
 			.select({ id: ciRuns.id })
 			.from(ciRuns)
@@ -216,7 +216,12 @@ export class CIStore {
 		if (recentRuns.length === 0) return [];
 		const ids = recentRuns.map((r) => r.id);
 		return this.sql.db
-			.select({ name: ciJobs.name, commandId: ciJobs.commandId })
+			.select({
+				name: ciJobs.name,
+				commandId: ciJobs.commandId,
+				nodeId: ciJobs.nodeId,
+				errorMsg: ciJobs.errorMsg,
+			})
 			.from(ciJobs)
 			.where(
 				and(

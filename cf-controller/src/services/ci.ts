@@ -82,6 +82,11 @@ const OUTPUT_EOF_GRACE_MS = 30_000;
 // placement and worker memory-reserved admission avoid packing 3+ unknown CI
 // VMs simultaneously onto a small node when larger nodes are free.
 const DEFAULT_CI_VM_MEMORY_ESTIMATE_BYTES = 4n * 1024n * 1024n * 1024n;
+// Minimum memory estimate after a recent VM SIGKILL/OOM kill so retries route
+// away from small-RAM nodes (e.g. 8 GiB ubu2) onto larger hosts.
+const OOM_ESCALATED_CI_VM_MEMORY_FLOOR_BYTES = 10n * 1024n * 1024n * 1024n;
+const OOM_ESCALATED_CI_VM_MEMORY_CAP_BYTES = 64n * 1024n * 1024n * 1024n;
+const VM_OOM_KILL_RE = /\b(SIGKILL|OOM|oom-kill|out of memory)\b/i;
 
 export interface CIRunner {
 	tickCI(): Promise<void>;
@@ -499,29 +504,58 @@ export function createCIService(
 		if (overrides.vmMemoryBytes && overrides.vmMemoryBytes > 0) {
 			return { memoryBytes: BigInt(overrides.vmMemoryBytes), source: "given" };
 		}
+		const vmFloor = runtime !== "host" ? DEFAULT_CI_VM_MEMORY_ESTIMATE_BYTES : 0n;
 		const recent = ctrl.store.ci.recentCompletedJobCommandIds?.(
 			run.project,
 			run.workflowName,
 			job.jobKey,
 		);
 		if (recent && recent.length > 0) {
-			const exact: bigint[] = [];
-			const fallback: bigint[] = [];
-			for (const r of recent) {
+			const exact = recent.filter((r) => r.name === job.name);
+			const samples = exact.length > 0 ? exact : recent;
+			let maxPeak = 0n;
+			let oomKilled = false;
+			let maxKilledNodeMem = 0n;
+			for (const r of samples) {
 				const fin = ctrl.store.commands.finished(r.commandId);
 				const peak = fin?.peakMemoryBytes ?? 0n;
-				if (peak <= 0n) continue;
-				if (r.name === job.name) exact.push(peak);
-				else fallback.push(peak);
+				if (peak > maxPeak) maxPeak = peak;
+				if (fin?.failure === "oom" || (r.errorMsg && VM_OOM_KILL_RE.test(r.errorMsg))) {
+					oomKilled = true;
+					if (r.nodeId && ctrl.store.fleet?.get) {
+						try {
+							const nMem = ctrl.store.fleet.get(r.nodeId)?.node?.resources?.memoryBytes ?? 0n;
+							if (nMem > maxKilledNodeMem) maxKilledNodeMem = nMem;
+						} catch {
+							// Node may have been retired since the historical run.
+						}
+					}
+				}
 			}
-			const pool = exact.length > 0 ? exact : fallback;
-			if (pool.length > 0) {
-				pool.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-				return { memoryBytes: pool[Math.floor(pool.length / 2)]!, source: "history" };
+			if (oomKilled && runtime !== "host") {
+				let escalated = OOM_ESCALATED_CI_VM_MEMORY_FLOOR_BYTES;
+				if (maxPeak > 0n) {
+					const bumpedPeak = (maxPeak * 3n) / 2n;
+					if (bumpedPeak > escalated) escalated = bumpedPeak;
+				}
+				if (maxKilledNodeMem > 0n) {
+					const aboveNode = maxKilledNodeMem + (1n << 30n);
+					if (aboveNode > escalated) escalated = aboveNode;
+				}
+				if (escalated > OOM_ESCALATED_CI_VM_MEMORY_CAP_BYTES) {
+					escalated = OOM_ESCALATED_CI_VM_MEMORY_CAP_BYTES;
+				}
+				return { memoryBytes: escalated, source: "history" };
+			}
+			if (maxPeak > 0n) {
+				return {
+					memoryBytes: maxPeak > vmFloor ? maxPeak : vmFloor,
+					source: "history",
+				};
 			}
 		}
-		if (runtime !== "host") {
-			return { memoryBytes: DEFAULT_CI_VM_MEMORY_ESTIMATE_BYTES, source: "default" };
+		if (vmFloor > 0n) {
+			return { memoryBytes: vmFloor, source: "default" };
 		}
 		return { memoryBytes: 0n, source: "" };
 	}
