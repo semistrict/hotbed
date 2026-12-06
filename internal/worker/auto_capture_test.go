@@ -26,6 +26,7 @@ import (
 	"github.com/semistrict/hotbed/internal/guestd"
 	"github.com/semistrict/hotbed/internal/httpx"
 	"github.com/semistrict/hotbed/internal/runtime"
+	"github.com/semistrict/hotbed/internal/sysinfo"
 	"github.com/semistrict/hotbed/internal/unit"
 )
 
@@ -1111,6 +1112,13 @@ func TestEngineExplicitCaptureAndAutoPromoteEphemeralWorkspace(t *testing.T) {
 		w := eng.workspaces[ws.Id]
 		return w != nil && (w.capturePending || w.capturing || w.ws().CladefsCell.GetCell() != origCell)
 	})
+	// Advance workspace idle age past ephemeralAutoPromoteIdleGrace so retireVMs
+	// finalizes the deferred ephemeral auto-promote on an abundant-RAM host.
+	eng.mu.Lock()
+	if w := eng.workspaces[ws.Id]; w != nil {
+		w.ws().LastActiveAt = eng.now().Add(-(ephemeralAutoPromoteIdleGrace + time.Second)).UnixMilli()
+	}
+	eng.mu.Unlock()
 	eng.retireVMs(ctx)
 	eventuallyTrue(t, "ephemeral workspace auto-promoted as warm base", func() bool {
 		held, fresh := vmb.heldBases().get("browsish")
@@ -1946,7 +1954,6 @@ func TestRetireVMsSkipsAutoCaptureWhenTeardownForCaptureFails(t *testing.T) {
 	w := eng.workspaces[ws.Id]
 	w.vmUsed = true
 	w.capturePending = true
-	w.captureEphemeral = true
 	eng.mu.Unlock()
 
 	eng.retireVMs(ctx)
@@ -1967,4 +1974,197 @@ func TestRetireVMsSkipsAutoCaptureWhenTeardownForCaptureFails(t *testing.T) {
 	if held, fresh := vmb.heldBases().get("cladefs"); fresh || held.Ref.Cell != baseRef.Cell {
 		t.Fatalf("base should remain untouched after failed TeardownForCapture, got (%+v, fresh=%v)", held, fresh)
 	}
+}
+
+// Ephemeral auto-promote on an abundant-RAM host must start PrepareEphemeralPromotion
+// pre-copying in the background while keeping the VM warm for active iteration
+// (zero captureWait stall between consecutive commands), cancel deferred promote
+// if a subsequent command fails, and finalize capture once warmVMIdleTTL elapses.
+// Explicit --capture-base workspaces must still retire and capture immediately.
+func TestEphemeralAutoPromotePreCopiesAndKeepsWarmVMUntilIdle(t *testing.T) {
+	ctx := t.Context()
+	capi := newStrictVMCladefsClient()
+	fl := newFakeVMLauncher()
+	vmb, _ := newTestVMBackend(t, capi, fl)
+	guests := newGuestTable()
+	store := &fake.Store{Root: t.TempDir()}
+	units := &fake.Units{}
+	t.Cleanup(units.Close)
+
+	const hostRAM int64 = 192 << 30
+	sys := fake.NewSystem()
+	sys.CPUs = 48
+	sys.Mem = sysinfo.Mem{Total: hostRAM, Available: hostRAM - (32 << 30)}
+
+	var clockMu sync.Mutex
+	curTime := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curTime
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		curTime = curTime.Add(d)
+		clockMu.Unlock()
+	}
+
+	eng, err := NewEngine(ctx, EngineConfig{
+		Dir:              t.TempDir(),
+		NodeID:           "n-warm-promo",
+		Host:             "vm-warm-promo",
+		ControllerNodeID: "ctrl-1",
+		Store:            store,
+		VM:               vmb,
+		Runtime:          &guestRuntime{WorkspaceRuntime: vmb.Runtime(), g: guests},
+		Units:            units,
+		System:           sys,
+		Now:              nowFn,
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	t.Cleanup(func() { eng.Close() })
+	eng.Sample()
+	go eng.Run(ctx)
+
+	baseKey := vmb.baseKeyFor(eng.cfg.BaseSpec)
+	vmb.imagesMu.Lock()
+	vmb.baseImages[baseKey] = cladefs.CellRef{Tenant: vmb.tenantID(), Cell: 10, Version: 1}
+	vmb.imagesMu.Unlock()
+
+	ws, err := eng.CreateWorkspace(ctx, &pb.CreateWorkspaceRequest{
+		Id:        "ws-warm-ephem",
+		SessionId: "s-warm",
+		Agent:     "agent-1",
+		Project:   &pb.HostedProject{Name: "cladefs"},
+	})
+	if err != nil {
+		t.Fatalf("CreateWorkspace: %v", err)
+	}
+	origCell := ws.CladefsCell.GetCell()
+	capi.mu.Lock()
+	capi.cellOwn = map[uint64]uint64{origCell: 128 << 20}
+	capi.mu.Unlock()
+
+	// 1. Big build succeeds: schedules deferred ephemeral auto-promote and starts
+	// PrepareEphemeralPromotion in the background, while keeping the VM warm!
+	c1, err := eng.Exec(ctx, &pb.RunCommandRequest{
+		WorkspaceId: ws.Id,
+		Args:        []string{"sh", "-c", "true"},
+		Kind:        "build",
+	})
+	if err != nil {
+		t.Fatalf("Exec c1: %v", err)
+	}
+	eventuallyTrue(t, "c1 started", func() bool { return guests.started(ws.Id) == c1.Id })
+	guests.end(c1.Id, 0)
+	eventuallyTrue(t, "c1 succeeded and scheduled ephemeral promote", func() bool {
+		eng.mu.Lock()
+		defer eng.mu.Unlock()
+		w := eng.workspaces[ws.Id]
+		return w != nil && w.capturePending && w.captureEphemeral && !w.promoteChecking
+	})
+
+	// Background pre-copy must have been initiated before VM retirement.
+	capi.mu.Lock()
+	preCopyCount := len(capi.preparePromoReq)
+	capi.mu.Unlock()
+	if preCopyCount != 1 {
+		t.Fatalf("PrepareEphemeralPromotion count = %d, want 1", preCopyCount)
+	}
+
+	// On an abundant-RAM host, retireVMs must keep the warm VM alive (no stall!).
+	eng.retireVMs(ctx)
+	eng.mu.Lock()
+	w := eng.workspaces[ws.Id]
+	stillWarm := w.vmUsed && !w.capturing && vmb.mgr.Get(ws.Id) != nil
+	eng.mu.Unlock()
+	if !stillWarm {
+		t.Fatalf("expected warm VM kept alive for deferred ephemeral auto-promote")
+	}
+
+	// 2. A subsequent failing command cancels the deferred ephemeral auto-promote
+	// so idling out does NOT publish a broken state.
+	advance(30 * time.Second)
+	c2, err := eng.Exec(ctx, &pb.RunCommandRequest{
+		WorkspaceId: ws.Id,
+		Args:        []string{"sh", "-c", "false"},
+		Kind:        "test",
+	})
+	if err != nil {
+		t.Fatalf("Exec c2: %v", err)
+	}
+	eventuallyTrue(t, "c2 started", func() bool { return guests.started(ws.Id) == c2.Id })
+	guests.end(c2.Id, 1)
+	eventuallyTrue(t, "c2 failed", func() bool {
+		c, ok := eng.Command(c2.Id)
+		return ok && c.State == pb.CommandState_COMMAND_STATE_FAILED
+	})
+	eng.mu.Lock()
+	pendingAfterFail := w.capturePending || w.captureEphemeral
+	eng.mu.Unlock()
+	if pendingAfterFail {
+		t.Fatalf("deferred ephemeral auto-promote should clear after failing command")
+	}
+
+	// 3. Another succeeding command re-arms deferred auto-promote (pre-copy is
+	// idempotent, so still 1 RPC); once warmVMIdleTTL elapses, retireVMs stops
+	// the VM and completes capture cleanly.
+	advance(30 * time.Second)
+	c3, err := eng.Exec(ctx, &pb.RunCommandRequest{
+		WorkspaceId: ws.Id,
+		Args:        []string{"sh", "-c", "true"},
+		Kind:        "test",
+	})
+	if err != nil {
+		t.Fatalf("Exec c3: %v", err)
+	}
+	eventuallyTrue(t, "c3 started", func() bool { return guests.started(ws.Id) == c3.Id })
+	guests.end(c3.Id, 0)
+	eventuallyTrue(t, "c3 re-armed deferred promote", func() bool {
+		eng.mu.Lock()
+		defer eng.mu.Unlock()
+		return w.capturePending && w.captureEphemeral && !w.promoteChecking
+	})
+
+	advance(ephemeralAutoPromoteIdleGrace + time.Second)
+	eng.retireVMs(ctx)
+	eventuallyTrue(t, "ephemeral workspace captured after ephemeralAutoPromoteIdleGrace", func() bool {
+		held, fresh := vmb.heldBases().get("cladefs")
+		return fresh && held != nil && held.Ref.Cell == origCell
+	})
+
+	// 4. Explicit --capture-base workspace must STILL retire immediately on exit 0
+	// even when host RAM is plentiful.
+	wsExplicit, err := eng.CreateWorkspace(ctx, &pb.CreateWorkspaceRequest{
+		Id:          "ws-explicit-cap",
+		SessionId:   "s-warm",
+		Agent:       "agent-1",
+		CaptureBase: true,
+		Project:     &pb.HostedProject{Name: "browsish"},
+	})
+	if err != nil {
+		t.Fatalf("CreateWorkspace explicit: %v", err)
+	}
+	explicitCell := wsExplicit.CladefsCell.GetCell()
+	c4, err := eng.Exec(ctx, &pb.RunCommandRequest{
+		WorkspaceId: wsExplicit.Id,
+		Args:        []string{"sh", "-c", "true"},
+		Kind:        "build",
+	})
+	if err != nil {
+		t.Fatalf("Exec c4: %v", err)
+	}
+	eventuallyTrue(t, "c4 started", func() bool { return guests.started(wsExplicit.Id) == c4.Id })
+	guests.end(c4.Id, 0)
+	eventuallyTrue(t, "c4 succeeded", func() bool {
+		c, ok := eng.Command(c4.Id)
+		return ok && c.State == pb.CommandState_COMMAND_STATE_SUCCEEDED
+	})
+	eng.retireVMs(ctx)
+	eventuallyTrue(t, "explicit --capture-base captured immediately without waiting warmVMIdleTTL", func() bool {
+		held, fresh := vmb.heldBases().get("browsish")
+		return fresh && held != nil && held.Ref.Cell == explicitCell
+	})
 }

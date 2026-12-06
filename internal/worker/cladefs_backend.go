@@ -1945,16 +1945,37 @@ func (e *Engine) maybePromoteCaptureLocked(w *workspace) {
 			return
 		}
 	}
+	wsID := ws.Id
 	w.promoteChecking = true
 	if !e.startBgLocked(func(bgCtx context.Context) {
 		own, err := b.CellOwnBytes(bgCtx, cell)
 		e.mu.Lock()
-		defer e.mu.Unlock()
-		w.promoteChecking = false
 		if err != nil || own < autoPromoteMinOwnBytes {
+			w.promoteChecking = false
+			e.mu.Unlock()
 			return
 		}
 		ws := w.ws()
+		if w.releasing || w.capturing || w.snapshotting || w.capturePending || w.rec.NoCapture || ws.Throwaway ||
+			ws.State == released || ws.State == failedWS || ws.CladefsCell.GetCell() != cell.GetCell() {
+			w.promoteChecking = false
+			e.mu.Unlock()
+			return
+		}
+		e.mu.Unlock()
+
+		// Start background R2 pre-copy of sealed extents while the workspace
+		// stays warm/live so PromoteEphemeralCell finishes quickly once the VM
+		// retires instead of stalling a user's next Sync for minutes.
+		// Idempotent in cladefsCore; non-fatal if unsupported or transiently busy.
+		if _, _, perr := b.PrepareWorkspaceSnapshot(bgCtx, wsID, cell.GetFencingToken()); perr != nil {
+			slog.Debug("background ephemeral pre-copy before auto-promote failed", "workspace", wsID, "err", perr)
+		}
+
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		w.promoteChecking = false
+		ws = w.ws()
 		if w.releasing || w.capturing || w.snapshotting || w.capturePending || w.rec.NoCapture || ws.Throwaway ||
 			ws.State == released || ws.State == failedWS || ws.CladefsCell.GetCell() != cell.GetCell() {
 			return

@@ -1015,6 +1015,13 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 			e.mu.Unlock()
 			return nil, syncConflictError(ws.Id, ws.SessionId, blockers)
 		}
+		// A mutating sync changes the checkout before the next command runs:
+		// clear any deferred speculative ephemeral auto-promote so we wait for
+		// a command on the new checkout to pass before capturing.
+		if w.captureEphemeral && !w.capturing {
+			w.capturePending = false
+			w.captureEphemeral = false
+		}
 		// Persist the apply intent and invalidate the cached tree BEFORE
 		// gitops.Apply can mutate disk so a crash or restart mid-apply never
 		// leaves a stale healthy tree behind (board 8890).

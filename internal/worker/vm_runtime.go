@@ -165,6 +165,14 @@ const freshVMGrace = 30 * time.Second
 // warm between consecutive commands while the host has plentiful RAM headroom.
 const warmVMIdleTTL = 10 * time.Minute
 
+// ephemeralAutoPromoteIdleGrace is how long a warm VM with a deferred
+// speculative ephemeral auto-promote stays warm before retiring to finalize
+// capture. Long enough to avoid evicting the warm VM and stalling back-to-back
+// interactive runs while PrepareEphemeralPromotion pre-copies sealed extents to
+// R2 in the background, yet short enough to publish freshly warmed bases
+// promptly once the user pauses.
+const ephemeralAutoPromoteIdleGrace = 2 * time.Minute
+
 // warmVMMinHeadroom, warmVMMinHeadroomFloor, and warmVMMaxUsedPercent gate warm
 // VM retention so both large-RAM hosts (e.g. 188 GiB vultr-ams-9926: >=24 GiB
 // headroom) and medium-RAM hosts (e.g. 18.5 GiB ubu1 / Mac: >=25% of admit
@@ -209,10 +217,20 @@ func (e *Engine) keepWarmVMsLocked() bool {
 // reused for consecutive commands with the same VM size. Call with e.mu held.
 func (e *Engine) canKeepWarmLocked(w *workspace) bool {
 	ws := w.ws()
-	if !e.keepWarmVMsLocked() || w.vmMeasured || w.capturePending || w.capturing || w.snapshotting || ws.Throwaway {
+	// Explicit --capture-base workspaces (capturePending && !captureEphemeral)
+	// retire immediately on exit 0 so the requested base publishes promptly.
+	// Speculative ephemeral auto-promote (captureEphemeral) keeps the VM warm
+	// while the user iterates (pre-copying sealed extents to R2 in the
+	// background via PrepareEphemeralPromotion) and captures once the VM
+	// retires on idle TTL or host RAM pressure.
+	if !e.keepWarmVMsLocked() || w.vmMeasured || (w.capturePending && !w.captureEphemeral) || w.capturing || w.snapshotting || ws.Throwaway {
 		return false
 	}
-	if ws.LastActiveAt <= 0 || e.now().Sub(time.UnixMilli(ws.LastActiveAt)) >= warmVMIdleTTL {
+	idleTTL := warmVMIdleTTL
+	if w.capturePending && w.captureEphemeral {
+		idleTTL = ephemeralAutoPromoteIdleGrace
+	}
+	if ws.LastActiveAt <= 0 || e.now().Sub(time.UnixMilli(ws.LastActiveAt)) >= idleTTL {
 		return false
 	}
 	for _, c := range e.commands {

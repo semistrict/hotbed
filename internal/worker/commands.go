@@ -2528,12 +2528,20 @@ func (e *Engine) endBy(c *command, state pb.CommandState, code *int32, why strin
 			wsWhat = "preparing"
 		}
 		e.saveWorkspace(w, change{what: wsWhat, detail: cmd.Id + " ended"})
-		if state == succeeded && !c.rec.NoCapture && !cmd.Bench && cmd.Kind != "server" && !w.rec.NoCapture {
-			if w.rec.CaptureBase {
-				w.capturePending = true
-				e.maybeStartCaptureLocked(w)
-			} else if !w.ws().Throwaway {
-				e.maybePromoteCaptureLocked(w)
+		if cmd.Kind != "server" {
+			if state == succeeded && !c.rec.NoCapture && !cmd.Bench && !w.rec.NoCapture {
+				if w.rec.CaptureBase {
+					w.capturePending = true
+					e.maybeStartCaptureLocked(w)
+				} else if !w.ws().Throwaway {
+					e.maybePromoteCaptureLocked(w)
+				}
+			} else if w.captureEphemeral && !w.capturing {
+				// Latest non-server command failed, was a benchmark, or passed
+				// --no-capture: cancel any deferred ephemeral auto-promote so
+				// idling out later never captures an unverified state.
+				w.capturePending = false
+				w.captureEphemeral = false
 			}
 		}
 	}
