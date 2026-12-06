@@ -134,6 +134,13 @@ func TestLoginWhoamiOrgAndLogoutCommands(t *testing.T) {
 		t.Fatalf("org create Gamma = %+v, stored %+v", sw, s.stored())
 	}
 
+	// Setting one up for others (a cluster admin) leaves your session where it is.
+	var setUp orgSetUpResult
+	s.ok(&setUp, "org", "create", "LangChain", "--domain", "langchain.dev", "--admin", "dan@langchain.dev")
+	if setUp.Organization.ID != "org_langchain" || !setUp.AutoJoinDomains || s.stored().User.OrgID != "org_gamma" {
+		t.Fatalf("org create --domain = %+v, stored %+v", setUp, s.stored())
+	}
+
 	s.ok(nil, "org", "invite", "bob@beta.test", "--role", "member")
 	s.ok(nil, "org", "join-token", "create", "--label", "build-box")
 	s.ok(nil, "org", "api-token", "create", "ci")

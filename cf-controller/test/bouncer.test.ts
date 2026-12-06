@@ -454,6 +454,63 @@ describe("sign-in with Bouncer", () => {
 		);
 	});
 
+	it("lets the cluster's admins set up an organization that everyone at an email domain joins", async () => {
+		const testEnv = makeEnv();
+		bouncer.addUser("usr_dan", { username: "dan", email: "dan@langchain.test" });
+		bouncer.addUser("usr_eve", { username: "eve", email: "eve@langchain.test" });
+		bouncer.addUser("usr_owner", {
+			username: "owner",
+			email: "owner@example.test",
+			appAdmin: true,
+		});
+		const create = (headers: Record<string, string>, body: unknown) =>
+			call(testEnv, "/auth/org/create", {
+				method: "POST",
+				headers: { ...headers, "Content-Type": "application/json" },
+				body: JSON.stringify(body),
+			});
+		const langchain = {
+			name: "LangChain",
+			domains: ["langchain.test"],
+			admin: "dan@langchain.test",
+		};
+
+		// Only the cluster's admins set one up: not a user who is no Bouncer admin of the app.
+		const alice = await deviceLogin(testEnv, "usr_alice", "org_acme");
+		expect((await create({ Authorization: `Bearer ${alice}` }, langchain)).status).toBe(401);
+
+		// OWNER_TOKEN does, created as the app: nobody is a member until they sign in.
+		const created = await create({ Authorization: `Bearer ${OWNER_TOKEN}` }, langchain);
+		expect(created.status).toBe(201);
+		const { organization } = (await created.json()) as { organization: { id: string } };
+		expect(bouncer.org(organization.id)).toEqual({
+			name: "LangChain",
+			domains: ["langchain.test"],
+			autoJoinDomains: true,
+			adminEmail: "dan@langchain.test",
+		});
+		expect(bouncer.members(organization.id)).toEqual([]);
+
+		// Everyone at the domain lands in that same organization when they sign in, its named admin as admin.
+		const me = async (sub: string) => {
+			const session = await deviceLogin(testEnv, sub, organization.id);
+			const res = await call(testEnv, "/auth/me", {
+				headers: { Authorization: `Bearer ${session}` },
+			});
+			return ((await res.json()) as { organization: { id: string; role: string } }).organization;
+		};
+		expect(await me("usr_dan")).toMatchObject({ id: organization.id, role: "admin" });
+		expect(await me("usr_eve")).toMatchObject({ id: organization.id, role: "member" });
+
+		// A Bouncer admin of the app may set one up too, from their own session.
+		const owner = await deviceLogin(testEnv, "usr_owner");
+		const byAdmin = await create(
+			{ Authorization: `Bearer ${owner}` },
+			{ name: "Initech", domains: ["initech.test"] },
+		);
+		expect(byAdmin.status).toBe(201);
+	});
+
 	it("keeps an organization's controller, workers and tokens across the move from its legacy ID", async () => {
 		// Before: the organization is org_legacy (its WorkOS ID), and its worker joined with tokens naming it.
 		const before = makeEnv();

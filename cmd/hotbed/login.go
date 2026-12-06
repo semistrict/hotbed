@@ -279,12 +279,31 @@ func (c *orgSwitchCmd) switchTo(ctx context.Context, d deps, dir string) (cliaut
 
 type orgCreateCmd struct {
 	controllerClient
-	Name string `arg:"" help:"Name of the new organization."`
+	Name    string   `arg:"" help:"Name of the new organization."`
+	Domains []string `name:"domain" help:"Cluster admins: an email domain whose people join the organization when they sign in (repeatable). Sets it up for others instead of switching you into it."`
+	Admin   string   `name:"admin" help:"Cluster admins: the email of the organization's admin. Sets it up for others instead of switching you into it."`
+}
+
+// orgSetUpResult is an organization a cluster admin set up for others.
+type orgSetUpResult struct {
+	Organization    cliauth.Organization `json:"organization"`
+	Domains         []string             `json:"domains"`
+	AutoJoinDomains bool                 `json:"autoJoinDomains"`
 }
 
 func (c *orgCreateCmd) Exec(ctx context.Context, d deps) (any, error) {
+	body := map[string]any{"name": strings.TrimSpace(c.Name)}
+	if len(c.Domains) > 0 || strings.TrimSpace(c.Admin) != "" {
+		body["domains"] = c.Domains
+		body["admin"] = strings.TrimSpace(c.Admin)
+		var out orgSetUpResult
+		if err := c.controllerJSON(ctx, d, http.MethodPost, "/auth/org/create", body, &out); err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
 	var out orgSwitchResult
-	if err := c.controllerJSON(ctx, d, http.MethodPost, "/auth/org/create", map[string]string{"name": strings.TrimSpace(c.Name)}, &out); err != nil {
+	if err := c.controllerJSON(ctx, d, http.MethodPost, "/auth/org/create", body, &out); err != nil {
 		return nil, err
 	}
 	dir, err := defaultHotbedDir()

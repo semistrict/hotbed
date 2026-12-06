@@ -161,8 +161,15 @@ func (c *Controller) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.calls = append(c.calls, r.Method+" "+r.URL.Path)
-	var body map[string]string
-	_ = json.NewDecoder(r.Body).Decode(&body)
+	// The request's string fields (others, such as a list of domains, are only checked present).
+	var raw map[string]any
+	_ = json.NewDecoder(r.Body).Decode(&raw)
+	body := map[string]string{}
+	for k, v := range raw {
+		if s, ok := v.(string); ok {
+			body[k] = s
+		}
+	}
 
 	switch r.Method + " " + r.URL.Path {
 	case "POST /auth/device/start":
@@ -251,6 +258,15 @@ func (c *Controller) serveApp(w http.ResponseWriter, r *http.Request, s *session
 			"organizations": c.Orgs,
 		})
 	case "POST /auth/org/create":
+		if body["admin"] != "" {
+			// Set up for others: the caller does not join it.
+			writeJSON(w, 201, map[string]any{
+				"organization":    Org{ID: "org_" + strings.ToLower(body["name"]), Name: body["name"]},
+				"domains":         []string{"set"},
+				"autoJoinDomains": true,
+			})
+			return
+		}
 		org := Org{ID: "org_" + strings.ToLower(body["name"]), Name: body["name"], Role: "admin"}
 		c.Orgs = append(c.Orgs, org)
 		writeJSON(w, 201, map[string]any{"organization": org})

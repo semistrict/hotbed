@@ -577,9 +577,114 @@ async function orgsPage(request: Request, url: URL, env: ControllerEnv): Promise
 	);
 }
 
+interface OrgCreateBody {
+	name: string;
+	/** Email domains whose people join the organization when they sign in. */
+	domains: string[];
+	/** The email of the organization's admin, when the caller sets it up for someone else. */
+	admin: string;
+	returnTo: string | undefined;
+}
+
+/** POST /auth/org/create's body: JSON (the CLI and the Cockpit) or a form (the /auth/orgs page). */
+async function readOrgCreate(req: Request): Promise<OrgCreateBody> {
+	const ct = (req.headers.get("Content-Type") ?? "").toLowerCase();
+	if (ct.includes("application/json")) {
+		const raw = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+		const str = (v: unknown) => (typeof v === "string" ? v.trim() : "");
+		const list = Array.isArray(raw.domains) ? raw.domains : str(raw.domains).split(",");
+		return {
+			name: str(raw.name),
+			domains: list.map(str).filter(Boolean),
+			admin: str(raw.admin),
+			returnTo: typeof raw.return_to === "string" ? raw.return_to : undefined,
+		};
+	}
+	const form = await readBodyParams(req);
+	return { name: (form.name ?? "").trim(), domains: [], admin: "", returnTo: form.return_to };
+}
+
+/**
+ * POST /auth/org/create: a new organization. A user creates one for themselves and becomes its
+ * admin: a browser's session moves into it, a token-mode client switches with /auth/switch-org.
+ * With email domains or an admin, a cluster admin (OWNER_TOKEN, or a Bouncer admin of the app)
+ * sets one up for others instead, created as the app: whoever signs in with an address at one of
+ * its domains joins it (Bouncer's auto-join), and the admin's email, if given, administers it.
+ */
+async function createOrgRoute(request: Request, env: ControllerEnv): Promise<Response> {
+	const body = await readOrgCreate(request);
+	if (!body.name) {
+		return errorResponse(hotbedError(ErrorCode.InvalidArgs, "organization name is required"));
+	}
+	const forOthers = body.domains.length > 0 || body.admin !== "";
+	const bearer = getBearerToken(request);
+	const ownerToken = (env.OWNER_TOKEN ?? "").trim();
+	const isOwner = Boolean(
+		bearer && ownerToken && (await timingSafeStringEqual(bearer, ownerToken)),
+	);
+
+	let signedIn: SignedInUser | null = null;
+	if (!(forOthers && isOwner)) {
+		try {
+			signedIn = await signedInUser(request, env, { mutation: true });
+		} catch (err) {
+			return errorResponse(err);
+		}
+		if (!signedIn) return signInRequired();
+	}
+	const setCookie = signedIn?.setCookie ?? [];
+	const client = signedIn?.client ?? bouncerClient(env);
+	try {
+		if (forOthers) {
+			if (!isOwner && !signedIn?.user.isAdmin) {
+				throw hotbedError(
+					ErrorCode.NotAuthorized,
+					"only the cluster's admins can set up an organization with email domains or for someone else",
+				);
+			}
+			const org = await client.createOrg({
+				name: body.name,
+				domains: body.domains,
+				auto_join_domains: body.domains.length > 0,
+				...(body.admin ? { admin_email: body.admin } : {}),
+			});
+			return withSetCookie(
+				Response.json(
+					{
+						organization: { id: org.id, name: org.name, role: "" },
+						domains: org.domains,
+						autoJoinDomains: org.auto_join_domains,
+					},
+					{ status: 201 },
+				),
+				setCookie,
+			);
+		}
+		const { user, mode } = signedIn!;
+		const org = await client.createOrg({ name: body.name }, { actSub: user.sub });
+		const organization: OrgView = { id: org.id, name: org.name, role: "admin" };
+		if (mode === "token") {
+			return Response.json({ organization }, { status: 201 });
+		}
+		const switched = await client.switchOrganization(request, org.id);
+		if (!wantsJson(request)) {
+			return withSetCookie(
+				new Response(null, { status: 303, headers: { Location: isSafeReturnTo(body.returnTo) } }),
+				switched.setCookie,
+			);
+		}
+		return withSetCookie(Response.json({ organization }, { status: 201 }), switched.setCookie);
+	} catch (err) {
+		return errorResponse(err, setCookie);
+	}
+}
+
 /** The organization routes: create one, and list, invite and remove the active one's members. */
 async function orgRoute(request: Request, url: URL, env: ControllerEnv): Promise<Response> {
 	const pathname = url.pathname;
+	if (pathname === "/auth/org/create" && request.method === "POST") {
+		return createOrgRoute(request, env);
+	}
 	const mutation = request.method !== "GET";
 	let signedIn: SignedInUser | null;
 	try {
@@ -590,39 +695,6 @@ async function orgRoute(request: Request, url: URL, env: ControllerEnv): Promise
 	if (!signedIn) return signInRequired();
 	const { user, mode, client, setCookie } = signedIn;
 	const actSub = user.sub;
-
-	// POST /auth/org/create: a new organization, its creator its admin. A browser's
-	// session moves into it; a token-mode client switches with /auth/switch-org.
-	if (pathname === "/auth/org/create" && request.method === "POST") {
-		const body = await readBodyParams(request);
-		const name = (body.name ?? "").trim();
-		if (!name) {
-			return errorResponse(
-				hotbedError(ErrorCode.InvalidArgs, "organization name is required"),
-				setCookie,
-			);
-		}
-		try {
-			const org = await client.createOrg({ name }, { actSub });
-			const organization: OrgView = { id: org.id, name: org.name, role: "admin" };
-			if (mode === "token") {
-				return Response.json({ organization }, { status: 201 });
-			}
-			const switched = await client.switchOrganization(request, org.id);
-			if (!wantsJson(request)) {
-				return withSetCookie(
-					new Response(null, {
-						status: 303,
-						headers: { Location: isSafeReturnTo(body.return_to) },
-					}),
-					switched.setCookie,
-				);
-			}
-			return withSetCookie(Response.json({ organization }, { status: 201 }), switched.setCookie);
-		} catch (err) {
-			return errorResponse(err, setCookie);
-		}
-	}
 
 	if (!user.orgId) {
 		return withSetCookie(Response.json(noOrgError().toJSON(), { status: 400 }), setCookie);

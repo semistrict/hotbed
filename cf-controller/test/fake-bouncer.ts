@@ -13,6 +13,7 @@ export const FAKE_ISSUER = "https://bouncer.fake";
 interface FakeUser {
 	sub: string;
 	username: string;
+	email: string;
 	appAdmin: boolean;
 }
 
@@ -22,6 +23,11 @@ interface FakeOrg {
 	/** sub → membership. */
 	members: Map<string, { id: string; role: string }>;
 	invitations: Map<string, { id: string; email: string; role: string; state: string }>;
+	/** Email domains whose users join at sign-in (with autoJoinDomains). */
+	domains: string[];
+	autoJoinDomains: boolean;
+	/** The email the app named its admin (admin_email), who is admin once they sign in. */
+	adminEmail: string;
 }
 
 interface Grant {
@@ -32,7 +38,7 @@ interface Grant {
 export interface FakeBouncer {
 	/** The origin key seed of the controller under test (BOUNCER_ORIGIN_SEED). */
 	seed: string;
-	addUser(sub: string, opts?: { username?: string; appAdmin?: boolean }): void;
+	addUser(sub: string, opts?: { username?: string; email?: string; appAdmin?: boolean }): void;
 	addOrg(id: string, name: string, members: Record<string, string>): void;
 	/** Approves the device login whose user code is userCode as sub, signed into orgId. */
 	approveDevice(userCode: string, sub: string, orgId?: string): void;
@@ -41,6 +47,10 @@ export interface FakeBouncer {
 	/** Makes every token Bouncer mints for sub refuse (revoked, waitlisted). */
 	revoke(sub: string): void;
 	members(orgId: string): Array<{ sub: string; role: string }>;
+	/** The organization as Bouncer holds it (domains, auto-join, named admin). */
+	org(
+		orgId: string,
+	): { name: string; domains: string[]; autoJoinDomains: boolean; adminEmail: string } | undefined;
 	/** Requests the controller made, as "METHOD /path". */
 	calls: string[];
 	/** Stops intercepting fetch. */
@@ -148,8 +158,21 @@ export async function startFakeBouncer(origin: string): Promise<FakeBouncer> {
 		return `${h}.${p}.${base64UrlEncode(s)}`;
 	};
 
+	/** Bouncer's auto-join at an approved sign-in: orgs listing the user's email domain take them in. */
+	const provisionOrgs = (sub: string) => {
+		const user = users.get(sub);
+		const domain = user?.email.split("@")[1];
+		if (!user || !domain) return;
+		for (const org of orgs.values()) {
+			if (!org.autoJoinDomains || !org.domains.includes(domain) || org.members.has(sub)) continue;
+			const role = org.adminEmail === user.email ? "admin" : "member";
+			org.members.set(sub, { id: random("om_"), role });
+		}
+	};
+
 	const tokens = (grant: Grant): Response => {
 		if (revoked.has(grant.sub)) return oauthError("invalid_grant");
+		provisionOrgs(grant.sub);
 		const refreshToken = random("brt_");
 		refreshTokens.set(refreshToken, grant);
 		return json({
@@ -196,8 +219,8 @@ export async function startFakeBouncer(origin: string): Promise<FakeBouncer> {
 		id: org.id,
 		name: org.name,
 		slug: org.id,
-		domains: [],
-		auto_join_domains: false,
+		domains: org.domains,
+		auto_join_domains: org.autoJoinDomains,
 		metadata: {},
 		created_at: 0,
 		updated_at: 0,
@@ -241,9 +264,32 @@ export async function startFakeBouncer(origin: string): Promise<FakeBouncer> {
 		if (req.headers.get("Authorization") !== "Bearer bapp_fake") {
 			return json({ error: "unauthorized" }, 401);
 		}
-		const actSub = req.headers.get("Bouncer-Act-Sub") ?? "";
-		if (!actSub || !users.has(actSub)) return json({ error: "invalid_act_sub" }, 403);
+		const actSub = req.headers.get("Bouncer-Act-Sub");
+		if (actSub !== null && !users.has(actSub)) return json({ error: "invalid_act_sub" }, 403);
 		const parts = path.split("/").filter(Boolean); // ["orgs", id?, sub?, subId?]
+		// Without Bouncer-Act-Sub the call runs as the app, which may set up organizations for
+		// others (domains, auto-join, an admin's email); this fake needs no more of it.
+		if (actSub === null) {
+			if (parts.length !== 1 || req.method !== "POST") return json({ error: "not_faked" }, 501);
+			const body = (await req.json()) as {
+				name: string;
+				domains?: string[];
+				auto_join_domains?: boolean;
+				admin_email?: string;
+			};
+			const org: FakeOrg = {
+				id: random("org_").slice(0, 20).replace(/-/g, "x"),
+				name: body.name,
+				members: new Map(),
+				invitations: new Map(),
+				domains: body.domains ?? [],
+				autoJoinDomains: Boolean(body.auto_join_domains),
+				adminEmail: body.admin_email ?? "",
+			};
+			orgs.set(org.id, org);
+			return json(orgView(org), 201);
+		}
+		const actingUser = users.get(actSub)!;
 		if (parts.length === 1 && req.method === "GET") {
 			const data = [...orgs.values()]
 				.filter((o) => o.members.has(actSub))
@@ -264,12 +310,23 @@ export async function startFakeBouncer(origin: string): Promise<FakeBouncer> {
 			return json({ object: "list", data });
 		}
 		if (parts.length === 1 && req.method === "POST") {
-			const body = (await req.json()) as { name: string };
+			const body = (await req.json()) as {
+				name: string;
+				domains?: string[];
+				auto_join_domains?: boolean;
+			};
+			// Bouncer: only the app or its admins configure domains and auto-join.
+			if ((body.domains?.length || body.auto_join_domains) && !actingUser.appAdmin) {
+				return json({ error: "forbidden" }, 403);
+			}
 			const org: FakeOrg = {
 				id: random("org_").slice(0, 20).replace(/-/g, "x"),
 				name: body.name,
 				members: new Map([[actSub, { id: random("om_"), role: "admin" }]]),
 				invitations: new Map(),
+				domains: [],
+				autoJoinDomains: false,
+				adminEmail: "",
 			};
 			orgs.set(org.id, org);
 			return json(orgView(org), 201);
@@ -377,9 +434,11 @@ export async function startFakeBouncer(origin: string): Promise<FakeBouncer> {
 		seed,
 		calls,
 		addUser(sub, opts = {}) {
+			const username = opts.username ?? sub.replace(/^usr_/, "");
 			users.set(sub, {
 				sub,
-				username: opts.username ?? sub.replace(/^usr_/, ""),
+				username,
+				email: opts.email ?? `${username}@example.test`,
 				appAdmin: Boolean(opts.appAdmin),
 			});
 		},
@@ -391,6 +450,9 @@ export async function startFakeBouncer(origin: string): Promise<FakeBouncer> {
 					Object.entries(members).map(([sub, role]) => [sub, { id: `om_${id}_${sub}`, role }]),
 				),
 				invitations: new Map(),
+				domains: [],
+				autoJoinDomains: false,
+				adminEmail: "",
 			});
 		},
 		approveDevice(userCode, sub, orgId) {
@@ -408,6 +470,17 @@ export async function startFakeBouncer(origin: string): Promise<FakeBouncer> {
 			for (const [token, grant] of refreshTokens) {
 				if (grant.sub === sub) refreshTokens.delete(token);
 			}
+		},
+		org(orgId) {
+			const o = orgs.get(orgId);
+			return (
+				o && {
+					name: o.name,
+					domains: o.domains,
+					autoJoinDomains: o.autoJoinDomains,
+					adminEmail: o.adminEmail,
+				}
+			);
 		},
 		members(orgId) {
 			return [...(orgs.get(orgId)?.members ?? [])].map(([sub, m]) => ({ sub, role: m.role }));
