@@ -30,6 +30,12 @@ const KEEP_TAIL_OUTPUT_BYTES = 28 << 20;
 const DEFAULT_LOG_LINES_MAX_BYTES = 1 << 20;
 /** How many of a command's activity samples are kept: its newest. */
 const MAX_COMMAND_SAMPLES = 32;
+/**
+ * How far past the wanted expiry a write pushes the stored one: within the
+ * 30-day retention an hour is nothing, and it spares every output push of
+ * the next hour rewriting the expiry and its alarm.
+ */
+const EXPIRY_SLACK_MS = 3600_000;
 
 export interface StoredOutputLog {
 	tail: number;
@@ -141,31 +147,38 @@ export class CommandDO extends DurableObject<Env> {
 		this.schemaReady = false;
 	}
 
+	private getMeta(key: string): string | null {
+		const rows = this.sql.exec("SELECT value FROM command_meta WHERE key = ?", key).toArray();
+		return rows.length > 0 ? str(rows[0].value) : null;
+	}
+
+	private setMeta(key: string, value: string): void {
+		this.sql.exec(
+			`INSERT INTO command_meta (key, value) VALUES (?, ?)
+			 ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+			key,
+			value,
+		);
+	}
+
 	private async scheduleExpiry(nowMs: number, ttlMs = KEEP_HISTORY_MS): Promise<void> {
 		const desired = Math.max(Date.now(), nowMs) + ttlMs;
-		const rows = this.sql.exec("SELECT value FROM command_meta WHERE key = 'expires_at'").toArray();
-		const current = rows.length > 0 ? num(rows[0].value) : 0;
-		const nextExpiry = Math.max(current, desired);
-		if (nextExpiry > current) {
-			this.sql.exec(
-				`INSERT INTO command_meta (key, value) VALUES ('expires_at', ?)
-				 ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
-				String(nextExpiry),
-			);
-		}
+		const current = num(this.getMeta("expires_at") ?? 0);
+		// The alarm was set when current was stored (clear() drops both).
+		if (current >= desired) return;
+		// Pushed out a slack further than wanted, so the writes of the next
+		// while find it far enough already.
+		const next = desired + EXPIRY_SLACK_MS;
+		this.setMeta("expires_at", String(next));
 		const alarm = await this.ctx.storage.getAlarm();
-		if (alarm === null || alarm < nextExpiry) {
-			await this.ctx.storage.setAlarm(nextExpiry);
+		if (alarm === null || alarm < next) {
+			await this.ctx.storage.setAlarm(next);
 		}
 	}
 
 	async expireNowForTest(): Promise<void> {
 		const past = Date.now() - 1000;
-		this.sql.exec(
-			`INSERT INTO command_meta (key, value) VALUES ('expires_at', ?)
-			 ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
-			String(past),
-		);
+		this.setMeta("expires_at", String(past));
 		await this.ctx.storage.setAlarm(past);
 	}
 
@@ -307,7 +320,11 @@ export class CommandDO extends DurableObject<Env> {
 			// its chunks not cut where they were before (a live command's
 			// bytes wait for their timestamp; once it ended they all go), so
 			// a chunk keyed by its offset alone would lose or repeat bytes.
+			if (this.sql.exec("SELECT 1 FROM command_output_chunks LIMIT 1").toArray().length === 0) {
+				this.setMeta("output_contiguous", "1");
+			}
 			let end = this.storedOutputEnd();
+			let bytes = this.storedOutputBytes();
 			for (const c of params.chunks) {
 				if (c.offset < 0 || c.nextOffset < c.offset) continue;
 				if (c.data.byteLength === 0 && c.nextOffset === c.offset) continue;
@@ -321,35 +338,25 @@ export class CommandDO extends DurableObject<Env> {
 					}
 					offset = end;
 				}
-				this.sql.exec(
+				const inserted = this.sql.exec(
 					`INSERT OR IGNORE INTO command_output_chunks (offset, next_offset, received_at, data)
 					 VALUES (?, ?, ?, ?)`,
 					offset,
 					c.nextOffset,
 					c.receivedAt,
 					data,
-				);
+				).rowsWritten;
+				if (inserted > 0) bytes += data.byteLength;
 				end = c.nextOffset;
 			}
-			if (params.eof) {
-				this.sql.exec(
-					`INSERT INTO command_meta (key, value) VALUES ('output_eof', '1')
-					 ON CONFLICT (key) DO UPDATE SET value = '1'`,
-				);
-			}
-			this.compactOutputChunksLocked();
+			if (params.eof) this.setMeta("output_eof", "1");
+			if (bytes > MAX_STORED_OUTPUT_BYTES) bytes = this.compactOutputChunksLocked(bytes);
+			this.setMeta("output_bytes", String(bytes));
 			ackedOffset = this.storedOutputEnd();
 			if (ackedOffset > 0) {
-				const prevRows = this.sql
-					.exec("SELECT value FROM command_meta WHERE key = 'output_acked_offset'")
-					.toArray();
-				const prev = prevRows.length > 0 ? num(prevRows[0].value) : 0;
+				const prev = num(this.getMeta("output_acked_offset") ?? 0);
 				if (ackedOffset > prev) {
-					this.sql.exec(
-						`INSERT INTO command_meta (key, value) VALUES ('output_acked_offset', ?)
-						 ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
-						String(ackedOffset),
-					);
+					this.setMeta("output_acked_offset", String(ackedOffset));
 				} else {
 					ackedOffset = prev;
 				}
@@ -359,27 +366,51 @@ export class CommandDO extends DurableObject<Env> {
 		return { ackedOffset };
 	}
 
+	// Stored chunks are contiguous runs in offset order, each starting at
+	// or after where the one before ended (appendOutputChunks stores only
+	// what lies past the end; compaction swaps a run for one marker over
+	// the same range). So next_offset rises with offset, the rowid, and
+	// the reads below seek by it instead of scanning the log, which holds
+	// up to 32 MiB in tens of thousands of chunks. A log begun before
+	// pushes stored only what lay past the end (5b0afba1) may hold chunks
+	// that overlap: only one begun since is marked output_contiguous, and
+	// the others are scanned, as they were, until they expire.
+	private contiguous(): boolean {
+		return this.getMeta("output_contiguous") === "1";
+	}
+
 	/** Where the stored output ends: the offset the next pushed byte has. */
 	private storedOutputEnd(): number {
-		const rows = this.sql
-			.exec("SELECT COALESCE(MAX(next_offset), 0) AS end FROM command_output_chunks")
-			.toArray();
+		const rows = this.contiguous()
+			? this.sql
+					.exec("SELECT next_offset AS end FROM command_output_chunks ORDER BY offset DESC LIMIT 1")
+					.toArray()
+			: this.sql.exec("SELECT MAX(next_offset) AS end FROM command_output_chunks").toArray();
 		return rows.length > 0 ? num(rows[0].end) : 0;
 	}
 
-	private compactOutputChunksLocked(): void {
-		const sizeRows = this.sql
-			.exec("SELECT COALESCE(SUM(LENGTH(data)), 0) AS total FROM command_output_chunks")
-			.toArray();
-		const total = sizeRows.length > 0 ? num(sizeRows[0].total) : 0;
-		if (total <= MAX_STORED_OUTPUT_BYTES) return;
+	/**
+	 * The bytes the stored chunks hold, kept in command_meta as chunks come and
+	 * go. A log stored before the count was kept is counted once.
+	 */
+	private storedOutputBytes(): number {
+		const kept = this.getMeta("output_bytes");
+		if (kept !== null) return num(kept);
+		return num(
+			this.sql
+				.exec("SELECT COALESCE(SUM(LENGTH(data)), 0) AS total FROM command_output_chunks")
+				.one().total,
+		);
+	}
 
+	/** Drops the log's middle for a marker; returns the bytes left stored. */
+	private compactOutputChunksLocked(total: number): number {
 		const metaRows = this.sql
 			.exec(
 				"SELECT offset, next_offset, LENGTH(data) AS sz FROM command_output_chunks ORDER BY offset",
 			)
 			.toArray();
-		if (metaRows.length < 3) return;
+		if (metaRows.length < 3) return total;
 
 		let headKeepEndIdx = 0;
 		let headBytes = 0;
@@ -397,12 +428,16 @@ export class CommandDO extends DurableObject<Env> {
 			tailBytes += sz;
 			tailKeepStartIdx = i;
 		}
-		if (tailKeepStartIdx <= headKeepEndIdx + 1) return;
+		if (tailKeepStartIdx <= headKeepEndIdx + 1) return total;
 
 		const dropFromOffset = num(metaRows[headKeepEndIdx + 1].offset);
 		const dropToOffset = num(metaRows[tailKeepStartIdx - 1].offset);
 		const droppedNextOffset = num(metaRows[tailKeepStartIdx - 1].next_offset);
 		const droppedBytes = Math.max(0, droppedNextOffset - dropFromOffset);
+		let droppedStored = 0;
+		for (let i = headKeepEndIdx + 1; i < tailKeepStartIdx; i++) {
+			droppedStored += num(metaRows[i].sz);
+		}
 		this.sql.exec(
 			"DELETE FROM command_output_chunks WHERE offset >= ? AND offset <= ?",
 			dropFromOffset,
@@ -418,53 +453,70 @@ export class CommandDO extends DurableObject<Env> {
 			droppedNextOffset,
 			marker,
 		);
-		this.sql.exec(
-			`INSERT INTO command_meta (key, value) VALUES ('output_cut', '1')
-			 ON CONFLICT (key) DO UPDATE SET value = '1'`,
-		);
+		this.setMeta("output_cut", "1");
+		return total - droppedStored + marker.byteLength;
 	}
 
-	readOutputChunks(afterOffset = 0): CommandOutputStreamRead {
-		const eof =
-			this.sql.exec("SELECT 1 FROM command_meta WHERE key = 'output_eof' AND value = '1'").toArray()
-				.length > 0;
+	/** Whether any output is stored, and whether its end (EOF) has come. */
+	outputStatus(): { eof: boolean; hasOutput: boolean } {
+		const eof = this.getMeta("output_eof") === "1";
 		const anyRow =
 			this.sql.exec("SELECT 1 FROM command_output_chunks LIMIT 1").toArray().length > 0;
-		if (!eof && !anyRow) {
-			return { chunks: [], eof: false, hasOutput: false };
-		}
-		const rows = this.sql
-			.exec(
-				"SELECT offset, next_offset, received_at, data FROM command_output_chunks WHERE next_offset > ? ORDER BY offset",
-				afterOffset,
-			)
-			.toArray();
+		return { eof, hasOutput: eof || anyRow };
+	}
+
+	/**
+	 * The stored chunks holding bytes past afterOffset, in order; with
+	 * maxBytes, only until they hold that many (the last may cross it).
+	 * eof says no bytes lie past the chunks returned, nor will: the output
+	 * ended and the read was not stopped short of its end.
+	 */
+	readOutputChunks(afterOffset = 0, maxBytes = 0): CommandOutputStreamRead {
+		const { eof, hasOutput } = this.outputStatus();
+		if (!hasOutput) return { chunks: [], eof: false, hasOutput: false };
+		// From the chunk holding afterOffset (the last starting at or before
+		// it), else the first after it. The cursor reads rows as the loop
+		// asks: stopping at maxBytes leaves the rest of the log unread.
+		const rows = this.contiguous()
+			? this.sql.exec(
+					`SELECT offset, next_offset, received_at, data FROM command_output_chunks
+					 WHERE offset >= COALESCE(
+					   (SELECT offset FROM command_output_chunks WHERE offset <= ? ORDER BY offset DESC LIMIT 1), 0)
+					   AND next_offset > ?
+					 ORDER BY offset`,
+					afterOffset,
+					afterOffset,
+				)
+			: this.sql.exec(
+					"SELECT offset, next_offset, received_at, data FROM command_output_chunks WHERE next_offset > ? ORDER BY offset",
+					afterOffset,
+				);
 		const chunks: TimedOutputChunk[] = [];
-		for (const r of rows) {
-			const data = toUint8Array(r.data);
+		let bytes = 0;
+		for (let r = rows.next(); !r.done; r = rows.next()) {
+			const data = toUint8Array(r.value.data);
 			if (!data) continue;
 			chunks.push({
-				offset: num(r.offset),
-				nextOffset: num(r.next_offset),
-				receivedAt: num(r.received_at),
+				offset: num(r.value.offset),
+				nextOffset: num(r.value.next_offset),
+				receivedAt: num(r.value.received_at),
 				data,
 			});
+			bytes += data.byteLength;
+			if (maxBytes > 0 && bytes >= maxBytes) {
+				// Stopped at the budget: at the end only if no row follows.
+				return { chunks, eof: eof && rows.next().done === true, hasOutput: true };
+			}
 		}
 		return { chunks, eof, hasOutput: true };
 	}
 
 	getOutputLines(tail = 2000, maxBytes = DEFAULT_LOG_LINES_MAX_BYTES): CommandOutputLinesResult {
-		const eof =
-			this.sql.exec("SELECT 1 FROM command_meta WHERE key = 'output_eof' AND value = '1'").toArray()
-				.length > 0;
-		const anyRow =
-			this.sql.exec("SELECT 1 FROM command_output_chunks LIMIT 1").toArray().length > 0;
-		if (!eof && !anyRow) {
+		const { eof, hasOutput } = this.outputStatus();
+		if (!hasOutput) {
 			return { lines: [], lineTimestamps: [], cut: false, eof: false, hasOutput: false };
 		}
-		const alreadyCut =
-			this.sql.exec("SELECT 1 FROM command_meta WHERE key = 'output_cut' AND value = '1'").toArray()
-				.length > 0;
+		const alreadyCut = this.getMeta("output_cut") === "1";
 
 		// Read from the tail so a huge stored log never blows up DO memory.
 		const readBudget = Math.max(maxBytes * 2, 2 << 20);
@@ -508,8 +560,7 @@ export class CommandDO extends DurableObject<Env> {
 	}
 
 	override async alarm(): Promise<void> {
-		const rows = this.sql.exec("SELECT value FROM command_meta WHERE key = 'expires_at'").toArray();
-		const expiresAt = rows.length > 0 ? num(rows[0].value) : 0;
+		const expiresAt = num(this.getMeta("expires_at") ?? 0);
 		if (expiresAt > 0 && Date.now() < expiresAt) {
 			await this.ctx.storage.setAlarm(expiresAt);
 			return;
@@ -671,8 +722,16 @@ export class CommandStoreClient {
 		return this.stub(commandId).appendOutputChunks({ chunks: mapped, eof, nowMs });
 	}
 
-	async readOutputChunks(commandId: string, afterOffset = 0): Promise<CommandOutputStreamRead> {
-		return this.stub(commandId).readOutputChunks(afterOffset);
+	async readOutputChunks(
+		commandId: string,
+		afterOffset = 0,
+		maxBytes = 0,
+	): Promise<CommandOutputStreamRead> {
+		return this.stub(commandId).readOutputChunks(afterOffset, maxBytes);
+	}
+
+	async outputStatus(commandId: string): Promise<{ eof: boolean; hasOutput: boolean }> {
+		return this.stub(commandId).outputStatus();
 	}
 
 	async getOutputLines(

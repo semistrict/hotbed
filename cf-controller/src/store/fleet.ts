@@ -1,10 +1,7 @@
 import {
-	ClusterEventSchema,
-	EventRefSchema,
 	HeartbeatRequestSchema,
 	NodeSchema,
 	PlacementDecisionSchema,
-	type ClusterEvent,
 	type HeartbeatRequest,
 	type Node,
 	type PlacementDecision,
@@ -18,7 +15,6 @@ import type { SessionStore } from "./sessions.ts";
 
 export const KEEP_SAMPLES_MS = 25 * 3600_000;
 export const KEEP_PLACEMENTS_MS = 24 * 3600_000;
-export const KEEP_EVENTS = 5000;
 
 /** One node's heartbeat sample: its load and what its object store and peers moved. */
 export interface SampleRow {
@@ -43,20 +39,6 @@ export interface SampleRow {
 	peerServed: number;
 	peerGivenBytes: number;
 	peerServedBytes: number;
-}
-
-function toClusterEvent(r: Row): ClusterEvent {
-	return create(ClusterEventSchema, {
-		id: big(r.id),
-		at: big(r.at),
-		kind: str(r.kind),
-		nodeId: str(r.node_id),
-		text: str(r.text),
-		ref:
-			str(r.ref_type) || str(r.ref_id)
-				? create(EventRefSchema, { type: str(r.ref_type), id: str(r.ref_id) })
-				: undefined,
-	});
 }
 
 function applyHeartbeatFields(node: Node, hb: HeartbeatRequest): void {
@@ -266,76 +248,6 @@ export class FleetStore {
 		return sample;
 	}
 
-	samplesSince(sinceMs: number): SampleRow[] {
-		return this.sql
-			.exec(
-				"SELECT node_id, t, cpu, memory, psi, cpu_psi, holding, running, queued, parked, oom, r2_up, r2_down, r2_puts, r2_gets, r2_fails, r2_wait_ns, peer_given, peer_served, peer_given_bytes, peer_served_bytes FROM samples WHERE t >= ? ORDER BY t",
-				sinceMs,
-			)
-			.toArray()
-			.map((r) => ({
-				node: str(r.node_id),
-				t: num(r.t),
-				cpu: num(r.cpu),
-				memory: num(r.memory),
-				psi: num(r.psi),
-				cpuPsi: num(r.cpu_psi),
-				holding: num(r.holding) !== 0,
-				running: num(r.running),
-				queued: num(r.queued),
-				parked: num(r.parked),
-				oom: num(r.oom),
-				r2Up: num(r.r2_up),
-				r2Down: num(r.r2_down),
-				r2Puts: num(r.r2_puts),
-				r2Gets: num(r.r2_gets),
-				r2Fails: num(r.r2_fails),
-				r2WaitNs: num(r.r2_wait_ns),
-				peerGiven: num(r.peer_given),
-				peerServed: num(r.peer_served),
-				peerGivenBytes: num(r.peer_given_bytes),
-				peerServedBytes: num(r.peer_served_bytes),
-			}));
-	}
-
-	recordEvent(
-		nodeId: string,
-		kind: string,
-		text: string,
-		nowMs: number,
-		refType = "",
-		refId = "",
-	): void {
-		this.sql.exec(
-			"INSERT INTO events (at, kind, node_id, text, ref_type, ref_id) VALUES (?, ?, ?, ?, ?, ?)",
-			nowMs,
-			kind,
-			nodeId,
-			text,
-			refType,
-			refId,
-		);
-	}
-
-	/** A node's events, newest first, read only as far as the caller iterates. */
-	*nodeEventsNewestFirst(nodeId: string): Generator<ClusterEvent> {
-		const cursor = this.sql.exec(
-			"SELECT id, at, kind, node_id, text, ref_type, ref_id FROM events WHERE node_id = ? ORDER BY id DESC",
-			nodeId,
-		);
-		for (const r of cursor) yield toClusterEvent(r);
-	}
-
-	recentEvents(limit: number): ClusterEvent[] {
-		return this.sql
-			.exec(
-				"SELECT id, at, kind, node_id, text, ref_type, ref_id FROM events ORDER BY id DESC LIMIT ?",
-				limit,
-			)
-			.toArray()
-			.map(toClusterEvent);
-	}
-
 	addPlacement(d: PlacementDecision, nowMs: number): void {
 		d.at = BigInt(nowMs);
 		const stored = clone(PlacementDecisionSchema, d);
@@ -349,9 +261,14 @@ export class FleetStore {
 		d.id = BigInt(id);
 	}
 
-	placementsSince(sinceMs: number): PlacementDecision[] {
+	/** Placement decisions since sinceMs, newest first: at most limit of them, if given. */
+	placementsSince(sinceMs: number, limit = -1): PlacementDecision[] {
 		return this.sql
-			.exec("SELECT id, at, doc FROM placements WHERE at >= ? ORDER BY id DESC", sinceMs)
+			.exec(
+				"SELECT id, at, doc FROM placements WHERE at >= ? ORDER BY at DESC, id DESC LIMIT ?",
+				sinceMs,
+				limit,
+			)
 			.toArray()
 			.map((r) => {
 				const d = unmarshal(PlacementDecisionSchema, str(r.doc));
@@ -362,11 +279,6 @@ export class FleetStore {
 	}
 
 	prune(nowMs: number): void {
-		this.sql.exec("DELETE FROM samples WHERE t < ?", nowMs - KEEP_SAMPLES_MS);
-		this.sql.exec(
-			"DELETE FROM events WHERE id <= (SELECT MAX(e.id) FROM events e) - ?",
-			KEEP_EVENTS,
-		);
 		this.sql.exec("DELETE FROM placements WHERE at < ?", nowMs - KEEP_PLACEMENTS_MS);
 	}
 }

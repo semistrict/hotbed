@@ -3733,26 +3733,42 @@ export class BoardStore {
 			}
 			return c;
 		};
-		const rows = this.sql
+		// Each count reads its own partial index, touching only the rows it
+		// counts: the snapshot asks for them every second the cockpit is open.
+		// INDEXED BY, since the planner (no statistics) takes another index
+		// that also reads deleted threads; it fails should the index no longer
+		// match the WHERE (both in src/db/schema.ts).
+		for (const r of this.sql
 			.exec(
-				`SELECT p.name,
-				        COUNT(*) AS threads,
-				        SUM(CASE WHEN m.has_task = 1 AND m.deleted = 0 AND m.task_state IN ('waiting','ready','claimed','blocked') THEN 1 ELSE 0 END) AS open_tasks,
-				        SUM(CASE WHEN m.has_task = 1 AND m.deleted = 0 AND (m.task_state = 'ready' OR (m.task_state = 'claimed' AND m.task_lease_until IS NOT NULL AND m.task_lease_until <= ?)) THEN 1 ELSE 0 END) AS ready_tasks,
-				        SUM(CASE WHEN m.has_task = 1 AND m.deleted = 0 AND m.task_state = 'blocked' THEN 1 ELSE 0 END) AS blocked_tasks
-				 FROM board_messages m
-				 JOIN projects p ON p.id = m.project_id
-				 WHERE m.re IS NULL AND m.deleted = 0
-				 GROUP BY p.name`,
+				`SELECT p.name, t.n FROM (
+				   SELECT project_id, COUNT(*) AS n FROM board_messages INDEXED BY board_messages_live_roots
+				   WHERE re IS NULL AND deleted = 0
+				   GROUP BY project_id
+				 ) t JOIN projects p ON p.id = t.project_id`,
+			)
+			.toArray()) {
+			get(str(r.name)).threads = num(r.n);
+		}
+		for (const r of this.sql
+			.exec(
+				`SELECT p.name, t.task_state, t.lapsed, t.n FROM (
+				   SELECT project_id, task_state,
+				          (task_lease_until IS NOT NULL AND task_lease_until <= ?) AS lapsed,
+				          COUNT(*) AS n
+				   FROM board_messages INDEXED BY board_messages_open_tasks
+				   WHERE re IS NULL AND deleted = 0 AND has_task = 1
+				     AND task_state IN ('waiting','ready','claimed','blocked')
+				   GROUP BY project_id, task_state, lapsed
+				 ) t JOIN projects p ON p.id = t.project_id`,
 				nowMs,
 			)
-			.toArray();
-		for (const r of rows) {
+			.toArray()) {
 			const c = get(str(r.name));
-			c.threads = num(r.threads);
-			c.openTasks = num(r.open_tasks);
-			c.readyTasks = num(r.ready_tasks);
-			c.blockedTasks = num(r.blocked_tasks);
+			const n = num(r.n);
+			const state = str(r.task_state);
+			c.openTasks += n;
+			if (state === "blocked") c.blockedTasks += n;
+			if (state === "ready" || (state === "claimed" && num(r.lapsed) !== 0)) c.readyTasks += n;
 		}
 		return out;
 	}

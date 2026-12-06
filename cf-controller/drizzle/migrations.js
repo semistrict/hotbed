@@ -38,6 +38,7 @@ import m0035 from "./0035_unique_magneto.sql";
 import m0036 from "./0036_lying_jack_power.sql";
 import m0037 from "./0037_fair_magus.sql";
 import m0038 from "./0038_cooing_saracen.sql";
+import m0039 from "./0039_quiet_havok.sql";
 
 export default {
 	journal,
@@ -81,5 +82,6 @@ export default {
 		m0036,
 		m0037,
 		m0038,
+		m0039,
 	},
 };

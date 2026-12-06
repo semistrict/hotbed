@@ -2372,7 +2372,7 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 	});
 
 	it("computes R2 upload/download rates, 24h rollups, and restart deltas without first-sample spikes", async () => {
-		const { buildSeries } = await import("../src/services/cluster.ts");
+		const { buildSeries } = await import("../src/series.ts");
 		const now = 1_760_000_000_000;
 		const base = {
 			node: "n1",
@@ -3786,7 +3786,6 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 			(instance) => (instance as any).store as ControllerStore,
 		);
 		const listAll = vi.spyOn(store.freshens, "list");
-		const allEvents = vi.spyOn(store.fleet, "recentEvents");
 		try {
 			const byBase = await owner.cluster.getFreshen({ id: "proj-freshen-obs-g1" });
 			expect(byBase.freshen?.id).toBe("f-proj-freshen-obs-g1-aaa111");
@@ -3799,10 +3798,8 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 				"no base freshen proj-freshen-obs-g9",
 			);
 			expect(listAll).not.toHaveBeenCalled();
-			expect(allEvents).not.toHaveBeenCalled();
 		} finally {
 			listAll.mockRestore();
-			allEvents.mockRestore();
 		}
 	});
 

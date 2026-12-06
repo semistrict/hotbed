@@ -1,0 +1,233 @@
+import { env, runInDurableObject } from "cloudflare:test";
+import { describe, expect, it, vi } from "vitest";
+import { INTERNAL_AUTH_HEADER, INTERNAL_ORG_HEADER, type CallerIdentity } from "../src/auth.ts";
+import type { ControllerDO, ControllerEnv } from "../src/controller-do.ts";
+import type { ControllerStore } from "../src/store/index.ts";
+import { enumName } from "../src/enums.ts";
+import {
+	FindingDecision,
+	FindingDecisionSchema,
+	QuestionState,
+	QuestionStateSchema,
+	ReviewState,
+	ReviewStateSchema,
+} from "../src/gen/hotbed/v1/hotbed_pb.ts";
+
+// SQLite rows read are billed, and the ControllerDO's hot reads run all
+// day: what each reads must follow what it returns, never everything the
+// controller keeps. The cockpit asks for a snapshot every second it is
+// open: it shows the last day, what is live and what is still to decide.
+
+const caller: CallerIdentity = {
+	role: "owner",
+	nodeId: "workos:ramon@echophase.com",
+	hostname: "ramon@echophase.com",
+	login: "ramon@echophase.com",
+	userId: "user_snapshot_cost",
+	orgId: "org_snapshot_cost",
+	orgRole: "admin",
+	authMethod: "workos-jwt",
+};
+
+/** Asks the ControllerDO for a snapshot, counting the SQLite rows each statement reads. */
+function snapshotRowsRead(stub: DurableObjectStub<ControllerDO>): Promise<Map<string, number>> {
+	return runInDurableObject(stub, async (instance: ControllerDO, state) => {
+		const cursors: Array<[string, SqlStorageCursor<Record<string, SqlStorageValue>>]> = [];
+		const exec = state.storage.sql.exec.bind(state.storage.sql);
+		const spy = vi
+			.spyOn(state.storage.sql, "exec")
+			.mockImplementation((query: string, ...bindings: unknown[]) => {
+				const cursor = exec(query, ...bindings);
+				cursors.push([query.replace(/\s+/g, " ").trim(), cursor]);
+				return cursor;
+			});
+		try {
+			const res = await instance.handleHttpRequest(
+				new Request("https://controller.test/hotbed.v1.ClusterService/GetSnapshot", {
+					method: "POST",
+					headers: {
+						"Content-Type": "application/json",
+						[INTERNAL_AUTH_HEADER]: JSON.stringify(caller),
+						[INTERNAL_ORG_HEADER]: caller.orgId,
+					},
+					body: "{}",
+				}),
+			);
+			expect(res.status).toBe(200);
+			await res.arrayBuffer();
+			const byQuery = new Map<string, number>();
+			for (const [q, c] of cursors) byQuery.set(q, (byQuery.get(q) ?? 0) + c.rowsRead);
+			return byQuery;
+		} finally {
+			spy.mockRestore();
+		}
+	});
+}
+
+/** Runs fn in the ControllerDO, counting the SQLite rows its statements read. */
+function rowsReadBy<T>(
+	stub: DurableObjectStub<ControllerDO>,
+	fn: (store: ControllerStore) => T,
+): Promise<{ rowsRead: number; result: T }> {
+	return runInDurableObject(stub, (instance: ControllerDO, state) => {
+		const cursors: SqlStorageCursor<Record<string, SqlStorageValue>>[] = [];
+		const exec = state.storage.sql.exec.bind(state.storage.sql);
+		const spy = vi
+			.spyOn(state.storage.sql, "exec")
+			.mockImplementation((query: string, ...bindings: unknown[]) => {
+				const cursor = exec(query, ...bindings);
+				cursors.push(cursor);
+				return cursor;
+			});
+		try {
+			const result = fn((instance as unknown as { store: ControllerStore }).store);
+			return { rowsRead: cursors.reduce((n, c) => n + c.rowsRead, 0), result };
+		} finally {
+			spy.mockRestore();
+		}
+	});
+}
+
+describe("ControllerDO SQLite reads", () => {
+	it("look a command's view up by its id, whichever node holds it, without scanning node_state", async () => {
+		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName("node-state-reads");
+		await runInDurableObject(stub, (_instance: ControllerDO, state) => {
+			for (let n = 0; n < 4; n++) {
+				for (let i = 0; i < 500; i++) {
+					state.storage.sql.exec(
+						"INSERT INTO node_state (node_id, kind, id, doc) VALUES (?, 'workspace', ?, '{}')",
+						`node-${n}`,
+						`ws-${n}-${i}`,
+					);
+				}
+			}
+			state.storage.sql.exec(
+				`INSERT INTO node_state (node_id, kind, id, doc) VALUES ('node-3', 'command', 'cmd-find-me', '{"id":"cmd-find-me"}')`,
+			);
+		});
+		const { rowsRead, result } = await rowsReadBy(stub, (store) =>
+			store.commands.view("cmd-find-me"),
+		);
+		expect(result?.nodeId).toBe("node-3");
+		expect(rowsRead).toBeLessThan(4);
+	});
+
+	it("for a snapshot do not grow with the history, decided findings, replies and old rows it does not show", async () => {
+		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName("snapshot-cost");
+		await snapshotRowsRead(stub);
+		const before = await snapshotRowsRead(stub);
+
+		await runInDurableObject(stub, (_instance: ControllerDO, state) => {
+			const sql = state.storage.sql;
+			const old = Date.now() - 3 * 86400_000;
+			sql.exec("INSERT INTO projects (name, created_at) VALUES ('cost', ?)", old);
+			const pid = Number(sql.exec("SELECT id FROM projects WHERE name = 'cost'").one().id);
+			// Sessions that ended days ago, each with its released workspaces.
+			for (let i = 0; i < 1500; i++) {
+				sql.exec(
+					`INSERT INTO sessions (id, agent, project_id, started_at, last_active_at, ended_at, end_reason)
+					 VALUES (?, 'agent', ?, ?, ?, ?, 'ended')`,
+					`old-${i}`,
+					pid,
+					old,
+					old,
+					old + 1,
+				);
+				for (let w = 0; w < 2; w++) {
+					sql.exec(
+						`INSERT INTO workspaces (id, session_id, node_id, agent, created_at, released_at)
+						 VALUES (?, ?, 'node-gone', 'agent', ?, ?)`,
+						`old-${i}-ws-${w}`,
+						`old-${i}`,
+						old,
+						old + 1,
+					);
+				}
+			}
+			// Finished reviews whose findings were all decided.
+			const done = enumName(ReviewStateSchema, ReviewState.DONE);
+			const decided = JSON.stringify({
+				decision: enumName(FindingDecisionSchema, FindingDecision.FIXED),
+			});
+			for (let i = 0; i < 300; i++) {
+				const rid = Number(
+					sql
+						.exec(
+							`INSERT INTO reviews (project_id, state, requested_by, requested_at, updated_at, doc)
+							 VALUES (?, ?, 'agent', ?, ?, '{}') RETURNING id`,
+							pid,
+							done,
+							old,
+							old,
+						)
+						.one().id,
+				);
+				for (let f = 0; f < 5; f++) {
+					sql.exec("INSERT INTO review_findings (review_id, doc) VALUES (?, ?)", rid, decided);
+				}
+			}
+			// A thread's replies, and deleted threads.
+			const root = Number(
+				sql
+					.exec(
+						`INSERT INTO board_messages (project_id, by_actor, by_principal, created_at, doc)
+						 VALUES (?, 'agent', 'agent', ?, '{}') RETURNING id`,
+						pid,
+						old,
+					)
+					.one().id,
+			);
+			for (let i = 0; i < 1500; i++) {
+				sql.exec(
+					`INSERT INTO board_messages (project_id, re, by_actor, by_principal, created_at, doc)
+					 VALUES (?, ?, 'agent', 'agent', ?, '{}')`,
+					pid,
+					root,
+					old,
+				);
+				sql.exec(
+					`INSERT INTO board_messages (project_id, deleted, by_actor, by_principal, created_at, doc)
+					 VALUES (?, 1, 'agent', 'agent', ?, '{}')`,
+					pid,
+					old,
+				);
+			}
+			// Questions long handled.
+			const handled = enumName(QuestionStateSchema, QuestionState.HANDLED);
+			for (let i = 0; i < 500; i++) {
+				sql.exec(
+					`INSERT INTO questions (project_id, repo, state, rank, asked_by, asked_at, updated_at, doc)
+					 VALUES (?, '', ?, ?, 'agent', ?, ?, '{}')`,
+					pid,
+					handled,
+					i,
+					old,
+					old,
+				);
+			}
+			// Placements and finished commands from days ago.
+			for (let i = 0; i < 1500; i++) {
+				sql.exec("INSERT INTO placements (at, session_id, doc) VALUES (?, '', '{}')", old);
+				sql.exec(
+					`INSERT INTO history (id, node_id, repo_id, ended_at, doc, project_id)
+					 VALUES (?, 'node-gone', '', ?, '{}', ?)`,
+					`old-cmd-${i}`,
+					old,
+					pid,
+				);
+			}
+		});
+
+		const after = await snapshotRowsRead(stub);
+		const grown = [...after]
+			.map(([q, n]) => [q, n - (before.get(q) ?? 0)] as const)
+			.filter(([, n]) => n > 0)
+			.sort((a, b) => b[1] - a[1]);
+		// The one project and the one live thread it adds are all it shows of
+		// that; the old code read some 10k rows more.
+		expect(
+			grown.reduce((sum, [, n]) => sum + n, 0),
+			grown.map(([q, n]) => `${n}\t${q.slice(0, 160)}`).join("\n"),
+		).toBeLessThan(50);
+	});
+});

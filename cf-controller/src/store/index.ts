@@ -32,7 +32,7 @@ import { WorkerConfigStore } from "./worker-configs.ts";
 import { WorkspaceStore } from "./workspaces.ts";
 
 export { KEEP_HISTORY_MS, type CommandRoute } from "./commands.ts";
-export { KEEP_EVENTS, KEEP_PLACEMENTS_MS, type SampleRow } from "./fleet.ts";
+export { KEEP_PLACEMENTS_MS, type SampleRow } from "./fleet.ts";
 export type {
 	CloudflareCredentialSecret,
 	StoredCloudflareCredential,

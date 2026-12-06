@@ -5,6 +5,7 @@ import { createFetchClient } from "@connectrpc/connect/protocol";
 import { createTransport } from "@connectrpc/connect/protocol-connect";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { commandDoName, type CommandDO } from "../src/command-do.ts";
+import { KEEP_HISTORY_MS } from "../src/store/index.ts";
 import type { ControllerEnv } from "../src/controller-do.ts";
 import {
 	CheckpointSchema,
@@ -446,6 +447,210 @@ describe("CommandDO per-command SQLite storage via typed Workers RPC", () => {
 		expect(rowsRead).toEqual([10]);
 		expect(result.lines).toEqual(Array.from({ length: 10 }, () => "x".repeat(1023)));
 		expect(result.eof).toBe(true);
+	});
+
+	/** Runs fn in the CommandDO, counting the SQLite rows its statements read. */
+	async function rowsReadBy<T>(
+		stub: DurableObjectStub<CommandDO>,
+		fn: (instance: CommandDO) => T | Promise<T>,
+	): Promise<{ rowsRead: number; result: T }> {
+		return runInDurableObject(stub, async (instance: CommandDO, state) => {
+			const cursors: SqlStorageCursor<Record<string, SqlStorageValue>>[] = [];
+			const exec = state.storage.sql.exec.bind(state.storage.sql);
+			const spy = vi
+				.spyOn(state.storage.sql, "exec")
+				.mockImplementation((query: string, ...bindings: unknown[]) => {
+					const cursor = exec(query, ...bindings);
+					cursors.push(cursor);
+					return cursor;
+				});
+			try {
+				const result = await fn(instance);
+				return { rowsRead: cursors.reduce((n, c) => n + c.rowsRead, 0), result };
+			} finally {
+				spy.mockRestore();
+			}
+		});
+	}
+
+	it("appends to and reads a long stored log touching only the rows each call needs", async () => {
+		// Rows read are billed: a push or read that scans the log costs as
+		// many rows as it holds chunks (tens of thousands), on every call.
+		const testEnv = env as unknown as ControllerEnv;
+		const stub = testEnv.COMMAND.getByName(commandDoName("cluster-test", "cmd-long-log"));
+		const chunk = (i: number) => ({
+			offset: i * 10,
+			nextOffset: i * 10 + 10,
+			receivedAt: 1_700_000_000_000 + i,
+			data: new TextEncoder().encode(`line ${String(i).padStart(4, "0")}\n`),
+		});
+		const count = 3000;
+		for (let i = 0; i < count; i += 500) {
+			await stub.appendOutputChunks({
+				chunks: Array.from({ length: 500 }, (_, j) => chunk(i + j)),
+				eof: false,
+			});
+		}
+
+		const append = await rowsReadBy(stub, (cmd) =>
+			cmd.appendOutputChunks({ chunks: [chunk(count)], eof: false }),
+		);
+		expect(append.result.ackedOffset).toBe((count + 1) * 10);
+		expect(append.rowsRead).toBeLessThan(20);
+
+		// From mid-way through the last stored chunk but one.
+		const tail = await rowsReadBy(stub, (cmd) => cmd.readOutputChunks(count * 10 - 5));
+		expect(tail.result.chunks.map((c) => c.offset)).toEqual([(count - 1) * 10, count * 10]);
+		expect(tail.result.eof).toBe(false);
+		expect(tail.rowsRead).toBeLessThan(6);
+
+		// From the start, stopped at a byte budget: the rest is left unread.
+		const head = await rowsReadBy(stub, (cmd) => cmd.readOutputChunks(0, 25));
+		expect(head.result.chunks.map((c) => c.offset)).toEqual([0, 10, 20]);
+		expect(head.rowsRead).toBeLessThan(8);
+
+		const status = await rowsReadBy(stub, (cmd) => cmd.outputStatus());
+		expect(status.result).toEqual({ eof: false, hasOutput: true });
+		expect(status.rowsRead).toBeLessThan(4);
+	});
+
+	it("reads from any offset what lies past it, and claims EOF only for a read that reached the end", async () => {
+		const testEnv = env as unknown as ControllerEnv;
+		const stub = testEnv.COMMAND.getByName(commandDoName("cluster-test", "cmd-read-offsets"));
+		const enc = (s: string) => new TextEncoder().encode(s);
+		// Plain bytes, a gap the worker skipped, then more bytes.
+		await stub.appendOutputChunks({
+			chunks: [
+				{ offset: 0, nextOffset: 4, receivedAt: 1, data: enc("abcd") },
+				{ offset: 4, nextOffset: 8, receivedAt: 2, data: enc("efgh") },
+				{ offset: 12, nextOffset: 16, receivedAt: 3, data: enc("mnop") },
+			],
+			eof: true,
+		});
+		const offsets = async (after: number, maxBytes = 0) => {
+			const r = await stub.readOutputChunks(after, maxBytes);
+			return { at: r.chunks.map((c) => c.offset), eof: r.eof };
+		};
+		expect(await offsets(0)).toEqual({ at: [0, 4, 12], eof: true });
+		expect(await offsets(3)).toEqual({ at: [0, 4, 12], eof: true });
+		expect(await offsets(4)).toEqual({ at: [4, 12], eof: true });
+		expect(await offsets(9)).toEqual({ at: [12], eof: true });
+		expect(await offsets(16)).toEqual({ at: [], eof: true });
+		expect(await offsets(100)).toEqual({ at: [], eof: true });
+		expect(await offsets(0, 5)).toEqual({ at: [0, 4], eof: false });
+		// Stopped at the budget by the last chunk: that is the end.
+		expect(await offsets(9, 4)).toEqual({ at: [12], eof: true });
+	});
+
+	it("still reads and appends to a log stored before pushes kept chunks from overlapping", async () => {
+		// Before 5b0afba1 a retried push could store a chunk inside one
+		// already stored: such logs live on for 30 days.
+		const testEnv = env as unknown as ControllerEnv;
+		const stub = testEnv.COMMAND.getByName(commandDoName("cluster-test", "cmd-overlapping"));
+		await stub.outputStatus();
+		await runInDurableObject(stub, (_instance: CommandDO, state) => {
+			const bytes = (n: number, c: string) => new TextEncoder().encode(c.repeat(n));
+			state.storage.sql.exec(
+				"INSERT INTO command_output_chunks (offset, next_offset, received_at, data) VALUES (0, 100, 1, ?), (40, 60, 2, ?)",
+				bytes(100, "a"),
+				bytes(20, "b"),
+			);
+		});
+		const read = await stub.readOutputChunks(70);
+		expect(read.chunks.map((c) => [c.offset, c.nextOffset])).toEqual([[0, 100]]);
+		const { ackedOffset } = await stub.appendOutputChunks({
+			chunks: [
+				{
+					offset: 60,
+					nextOffset: 110,
+					receivedAt: 3,
+					data: new TextEncoder().encode("c".repeat(50)),
+				},
+			],
+			eof: true,
+		});
+		expect(ackedOffset).toBe(110);
+		expect((await stub.readOutputChunks(100)).chunks.map((c) => [c.offset, c.nextOffset])).toEqual([
+			[100, 110],
+		]);
+	});
+
+	it("keeps output at least the retention past its latest push", async () => {
+		const testEnv = env as unknown as ControllerEnv;
+		const stub = testEnv.COMMAND.getByName(commandDoName("cluster-test", "cmd-expiry"));
+		const t0 = Date.now() + 86400_000;
+		const enc = (x: string) => new TextEncoder().encode(x);
+		await stub.appendOutputChunks({
+			chunks: [{ offset: 0, nextOffset: 2, receivedAt: 1, data: enc("a\n") }],
+			eof: false,
+			nowMs: t0,
+		});
+		const later = t0 + 59 * 60_000;
+		await stub.appendOutputChunks({
+			chunks: [{ offset: 2, nextOffset: 4, receivedAt: 2, data: enc("b\n") }],
+			eof: true,
+			nowMs: later,
+		});
+		const alarm = await runInDurableObject(stub, (_instance: CommandDO, state) =>
+			state.storage.getAlarm(),
+		);
+		expect(alarm).toBeGreaterThanOrEqual(later + KEEP_HISTORY_MS);
+	});
+
+	it("keeps its count of stored bytes true through pushes, retries and compaction", async () => {
+		// The cap check reads the kept count rather than summing the log.
+		const testEnv = env as unknown as ControllerEnv;
+		const stub = testEnv.COMMAND.getByName(commandDoName("cluster-test", "cmd-byte-count"));
+		const counts = () =>
+			runInDurableObject(stub, (_instance: CommandDO, state) => ({
+				kept: Number(
+					state.storage.sql
+						.exec("SELECT value FROM command_meta WHERE key = 'output_bytes'")
+						.toArray()[0]?.value ?? -1,
+				),
+				actual: Number(
+					state.storage.sql
+						.exec("SELECT COALESCE(SUM(LENGTH(data)), 0) AS n FROM command_output_chunks")
+						.one().n,
+				),
+			}));
+		const mib = 1 << 20;
+		const line = `${"y".repeat(1023)}\n`;
+		const big = new TextEncoder().encode(line.repeat(mib / line.length));
+		const chunkAt = (i: number) => ({
+			offset: i * mib,
+			nextOffset: (i + 1) * mib,
+			receivedAt: 1_700_000_000_000 + i,
+			data: big,
+		});
+
+		await stub.appendOutputChunks({ chunks: [chunkAt(0), chunkAt(1)], eof: false });
+		expect(await counts()).toEqual({ kept: 2 * mib, actual: 2 * mib });
+		// A retried push stores nothing twice.
+		await stub.appendOutputChunks({ chunks: [chunkAt(1), chunkAt(2)], eof: false });
+		expect(await counts()).toEqual({ kept: 3 * mib, actual: 3 * mib });
+
+		// A log stored before the count was kept is counted once.
+		await runInDurableObject(stub, (_instance: CommandDO, state) => {
+			state.storage.sql.exec("DELETE FROM command_meta WHERE key = 'output_bytes'");
+		});
+		await stub.appendOutputChunks({ chunks: [chunkAt(3)], eof: false });
+		expect(await counts()).toEqual({ kept: 4 * mib, actual: 4 * mib });
+
+		// Past the 32 MiB cap the middle goes, for a marker.
+		for (let i = 4; i < 36; i += 4) {
+			await stub.appendOutputChunks({
+				chunks: [chunkAt(i), chunkAt(i + 1), chunkAt(i + 2), chunkAt(i + 3)],
+				eof: i + 4 >= 36,
+			});
+			const c = await counts();
+			expect(c.kept).toBe(c.actual);
+		}
+		const after = await counts();
+		expect(after.actual).toBeLessThanOrEqual(32 * mib);
+		const lines = await stub.getOutputLines(5);
+		expect(lines.cut).toBe(true);
+		expect(lines.eof).toBe(true);
 	});
 
 	it("keeps the longer chunk a push retried from the same offset", async () => {

@@ -8,7 +8,13 @@ import {
 	interpolateMatrixExpr,
 	parseWorkflowPlan,
 } from "../src/ci-yaml.ts";
-import { CommandState, PlacementSchema, ResourcesSchema } from "../src/gen/hotbed/v1/hotbed_pb.ts";
+import {
+	CommandState,
+	GetCILogRequestSchema,
+	type GetCILogResponse,
+	PlacementSchema,
+	ResourcesSchema,
+} from "../src/gen/hotbed/v1/hotbed_pb.ts";
 import { type Candidate, candidateUnfit, chooseCandidate } from "../src/placement.ts";
 import { createCIService, placementFromRunsOn } from "../src/services/ci.ts";
 import type { ControllerContext } from "../src/context.ts";
@@ -386,8 +392,25 @@ describe("CI settlement output EOF barrier, SHA recording, and skipped jobs (#16
 				endedSessions.push(sessId);
 			},
 			commands: {
-				readOutputChunks: async (cmdId: string) =>
-					opts.streamByCmd.get(cmdId) ?? { chunks: [], eof: false, hasOutput: false },
+				// CommandDO's contract: the chunks holding bytes past afterOffset,
+				// stopped once they hold maxBytes (and then not at EOF).
+				readOutputChunks: async (cmdId: string, afterOffset = 0, maxBytes = 0) => {
+					const s = opts.streamByCmd.get(cmdId);
+					if (!s) return { chunks: [], eof: false, hasOutput: false };
+					const chunks = [];
+					let bytes = 0;
+					for (const c of s.chunks) {
+						if (c.nextOffset <= afterOffset) continue;
+						chunks.push(c);
+						bytes += c.data.byteLength;
+						if (maxBytes > 0 && bytes >= maxBytes) return { ...s, chunks, eof: false };
+					}
+					return { ...s, chunks };
+				},
+				outputStatus: async (cmdId: string) => {
+					const s = opts.streamByCmd.get(cmdId);
+					return { eof: s?.eof ?? false, hasOutput: s?.hasOutput ?? false };
+				},
 			},
 			store: {
 				ci: {
@@ -593,6 +616,51 @@ describe("CI settlement output EOF barrier, SHA recording, and skipped jobs (#16
 		const plain = new TextDecoder().decode(await gunzipBytes(rawGz));
 		expect(plain).toContain("boom");
 		expect(plain).not.toContain("::hotbed-ci-result::");
+	});
+
+	it("pages a live job log by byte offset without repeating or dropping bytes", async () => {
+		const enc = (t: string) => new TextEncoder().encode(t);
+		const h = makeSettleHarness({
+			nowMs: 2100,
+			run: baseRun(),
+			jobs: [baseJob()],
+			finishedByCmd: new Map(),
+			streamByCmd: new Map([
+				[
+					"cmd-1",
+					{
+						chunks: [
+							{ offset: 0, nextOffset: 10, receivedAt: 1, data: enc("0123456789") },
+							// A dropped-bytes marker stands for 490 bytes.
+							{ offset: 10, nextOffset: 500, receivedAt: 2, data: enc("[dropped]") },
+							{ offset: 500, nextOffset: 510, receivedAt: 3, data: enc("abcdefghij") },
+						],
+						eof: true,
+						hasOutput: true,
+					},
+				],
+			]),
+		});
+		let text = "";
+		let afterOffset = 0n;
+		const pages: Array<{ at: bigint; eof: boolean }> = [];
+		const pageSizes: number[] = [];
+		for (let eof = false; !eof && pages.length < 20;) {
+			const res = (await h.impl.getCILog(
+				create(GetCILogRequestSchema, { runId: "ci-test1", afterOffset, maxBytes: 4 }),
+				{} as never,
+			)) as GetCILogResponse;
+			text += res.text;
+			pageSizes.push(new TextEncoder().encode(res.text).byteLength);
+			afterOffset = res.nextOffset;
+			eof = res.eof;
+			pages.push({ at: res.nextOffset, eof });
+		}
+		// The marker, longer than a page, is cut to one.
+		expect(text).toBe("0123456789[dro" + "abcdefghij");
+		expect(pages.at(-1)).toEqual({ at: 510n, eof: true });
+		expect(pages.slice(0, -1).every((p) => !p.eof)).toBe(true);
+		expect(pageSizes.every((n) => n <= 4)).toBe(true);
 	});
 
 	it("settles skipped jobs as skipped (not failure) and releases their workspaces even with keepOnFail", async () => {

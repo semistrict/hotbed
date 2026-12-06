@@ -32,11 +32,8 @@ import {
 	ListProjectsResponseSchema,
 	ListReposResponseSchema,
 	ListStepsResponseSchema,
-	LoadSampleSchema,
 	NodeBaseSchema,
 	NodeDetailSchema,
-	NodeHourSchema,
-	NodeHoursSchema,
 	NodeSystemUpgradeSchema,
 	NodeUsageSchema,
 	PushCommandOutputResponseSchema,
@@ -44,8 +41,6 @@ import {
 	PushEventsResponseSchema,
 	RepoSchema,
 	RepoSummarySchema,
-	SampleSchema,
-	SamplesSchema,
 	SaveCommandDiagnosticsResponseSchema,
 	SaveCommandSampleResponseSchema,
 	ListCommandSamplesResponseSchema,
@@ -66,14 +61,11 @@ import {
 	type FinishedCommand,
 	type HeartbeatRequest,
 	type HourBucket,
-	type LoadSample,
-	type NodeHours,
 	type NodeSystemUpgrade,
 	type PlacementDecision,
 	type ProjectSteps,
 	type Repo,
 	type RepoSummary,
-	type Samples,
 	type Step,
 	type Totals,
 } from "../gen/hotbed/v1/hotbed_pb.ts";
@@ -94,7 +86,8 @@ import { canonicalRemote, validateRepoURL } from "../gitops.ts";
 import { parseBuildNumber } from "../version.ts";
 import { stepHash } from "../ids.ts";
 import { isCommandLive } from "../wakeups.ts";
-import { KEEP_EVENTS, KEEP_PLACEMENTS_MS, type ForkRow, type SampleRow } from "../store/index.ts";
+import { KEEP_PLACEMENTS_MS, type ForkRow } from "../store/index.ts";
+import { combineSeries, dayHours, hourOf, SAMPLE_SECONDS, type R2Totals } from "../series.ts";
 import { applyOrgCladefsTenant, assertNoTenantOverride } from "../worker-config.ts";
 import { drainNode } from "./migration.ts";
 import type { ScheduleRunner } from "./schedules.ts";
@@ -178,8 +171,6 @@ function findKnownStep(steps: Step[], name: string): Step | undefined {
 	return matches.length === 1 ? matches[0] : undefined;
 }
 
-const LIVE_WINDOW_MS = 15 * 60_000;
-const SAMPLE_SECONDS = 5;
 const EVENTS_SHOWN = 80;
 const PLACEMENTS_SHOWN = 300;
 const ADMISSION_EVENTS_SHOWN = 500;
@@ -249,19 +240,6 @@ function canonicalRemotes(repos: string[]): string[] {
 	});
 }
 
-function hourOf(ms: number): number {
-	return Math.floor(ms / 3_600_000) * 3_600_000;
-}
-
-function dayHours(nowMs: number): number[] {
-	const cur = hourOf(nowMs);
-	const out: number[] = [];
-	for (let i = 0; i < 24; i++) {
-		out.push(cur - (23 - i) * 3_600_000);
-	}
-	return out;
-}
-
 function summarizeRepo(repo: Repo, bases: Base[]): RepoSummary {
 	const cleaned = repo.url.replace(/\/+$/, "");
 	const parts = cleaned.split(/[/:]/).filter(Boolean);
@@ -289,205 +267,6 @@ function summarizeRepo(repo: Repo, bases: Base[]): RepoSummary {
 	else if (checkout.toolchain.startsWith("go")) out.language = "go";
 	else if (checkout.toolchain.startsWith("node")) out.language = "typescript";
 	return out;
-}
-
-interface R2Totals {
-	up: number;
-	down: number;
-	puts: number;
-	gets: number;
-	fails: number;
-	waitNs: number;
-	// Parts got from the owning peer instead of R2, and served to peers,
-	// and their bytes.
-	peerGiven: number;
-	peerServed: number;
-	peerGivenBytes: number;
-	peerServedBytes: number;
-}
-
-function hasObjectStoreCounters(s: SampleRow): boolean {
-	return (
-		s.r2Up > 0 ||
-		s.r2Down > 0 ||
-		s.r2Puts > 0 ||
-		s.r2Gets > 0 ||
-		s.r2Fails > 0 ||
-		s.r2WaitNs > 0 ||
-		s.peerGiven > 0 ||
-		s.peerServed > 0 ||
-		s.peerGivenBytes > 0 ||
-		s.peerServedBytes > 0
-	);
-}
-
-function counterDelta(curr: number, prev: number): number {
-	return curr >= prev ? curr - prev : curr;
-}
-
-export function buildSeries(
-	samples: SampleRow[],
-	nowMs: number,
-): {
-	series: Record<string, Samples>;
-	load: LoadSample[];
-	nodeHourly: Record<string, NodeHours>;
-	hourlyR2: Map<number, { up: number; down: number }>;
-	r2Totals: R2Totals;
-} {
-	const live: Record<string, Samples> = {};
-	const bucketNodes = new Map<
-		number,
-		Map<string, { running: number; queued: number; parked: number }>
-	>();
-	const hours = new Map<
-		string,
-		Map<number, { cpu: number; mem: number; held: number; n: number; r2Up: number; r2Down: number }>
-	>();
-	const hourlyR2 = new Map<number, { up: number; down: number }>();
-	const prevR2 = new Map<string, SampleRow>();
-	const r2Totals: R2Totals = {
-		up: 0,
-		down: 0,
-		puts: 0,
-		gets: 0,
-		fails: 0,
-		waitNs: 0,
-		peerGiven: 0,
-		peerServed: 0,
-		peerGivenBytes: 0,
-		peerServedBytes: 0,
-	};
-	const since = nowMs - LIVE_WINDOW_MS;
-
-	for (const s of samples) {
-		let dUp = 0;
-		let dDown = 0;
-		let dPuts = 0;
-		let dGets = 0;
-		let dFails = 0;
-		let dWaitNs = 0;
-		let dPeerGiven = 0;
-		let dPeerServed = 0;
-		let dPeerGivenBytes = 0;
-		let dPeerServedBytes = 0;
-		let dtSec = SAMPLE_SECONDS;
-		if (hasObjectStoreCounters(s)) {
-			const prev = prevR2.get(s.node);
-			if (prev !== undefined && s.t > prev.t) {
-				dtSec = Math.max(1, (s.t - prev.t) / 1000);
-				dUp = counterDelta(s.r2Up, prev.r2Up);
-				dDown = counterDelta(s.r2Down, prev.r2Down);
-				dPuts = counterDelta(s.r2Puts, prev.r2Puts);
-				dGets = counterDelta(s.r2Gets, prev.r2Gets);
-				dFails = counterDelta(s.r2Fails, prev.r2Fails);
-				dWaitNs = counterDelta(s.r2WaitNs, prev.r2WaitNs);
-				dPeerGiven = counterDelta(s.peerGiven, prev.peerGiven);
-				dPeerServed = counterDelta(s.peerServed, prev.peerServed);
-				dPeerGivenBytes = counterDelta(s.peerGivenBytes, prev.peerGivenBytes);
-				dPeerServedBytes = counterDelta(s.peerServedBytes, prev.peerServedBytes);
-			}
-			prevR2.set(s.node, s);
-		}
-		r2Totals.up += dUp;
-		r2Totals.down += dDown;
-		r2Totals.puts += dPuts;
-		r2Totals.gets += dGets;
-		r2Totals.fails += dFails;
-		r2Totals.waitNs += dWaitNs;
-		r2Totals.peerGiven += dPeerGiven;
-		r2Totals.peerServed += dPeerServed;
-		r2Totals.peerGivenBytes += dPeerGivenBytes;
-		r2Totals.peerServedBytes += dPeerServedBytes;
-
-		if (s.t >= since) {
-			if (!live[s.node]) live[s.node] = create(SamplesSchema);
-			live[s.node].samples.push(
-				create(SampleSchema, {
-					t: BigInt(s.t),
-					cpuBusy: s.cpu,
-					memoryUsed: s.memory,
-					memoryPressure: s.psi,
-					cpuPressure: s.cpuPsi,
-					holding: s.holding,
-					uploadBytesPerSec: dUp / dtSec,
-					downloadBytesPerSec: dDown / dtSec,
-					commitWaitMsPerSec: dWaitNs / 1e6 / dtSec,
-					peerPartsGivenPerSec: dPeerGiven / dtSec,
-					peerPartsServedPerSec: dPeerServed / dtSec,
-					r2GetsPerSec: dGets / dtSec,
-					peerGivenBytesPerSec: dPeerGivenBytes / dtSec,
-					peerServedBytesPerSec: dPeerServedBytes / dtSec,
-				}),
-			);
-			const b = Math.floor(s.t / (SAMPLE_SECONDS * 1000)) * (SAMPLE_SECONDS * 1000);
-			let bn = bucketNodes.get(b);
-			if (!bn) {
-				bn = new Map();
-				bucketNodes.set(b, bn);
-			}
-			bn.set(s.node, { running: s.running, queued: s.queued, parked: s.parked });
-		}
-		let hm = hours.get(s.node);
-		if (!hm) {
-			hm = new Map();
-			hours.set(s.node, hm);
-		}
-		const h = hourOf(s.t);
-		let acc = hm.get(h);
-		if (!acc) {
-			acc = { cpu: 0, mem: 0, held: 0, n: 0, r2Up: 0, r2Down: 0 };
-			hm.set(h, acc);
-		}
-		acc.cpu += s.cpu;
-		acc.mem += s.memory;
-		if (s.holding) acc.held++;
-		acc.n++;
-		acc.r2Up += dUp;
-		acc.r2Down += dDown;
-
-		if (dUp > 0 || dDown > 0) {
-			let hr = hourlyR2.get(h);
-			if (!hr) {
-				hr = { up: 0, down: 0 };
-				hourlyR2.set(h, hr);
-			}
-			hr.up += dUp;
-			hr.down += dDown;
-		}
-	}
-
-	const load: LoadSample[] = [];
-	for (const [b, nodes] of [...bucketNodes.entries()].sort((a, b) => a[0] - b[0])) {
-		const ls = create(LoadSampleSchema, { t: BigInt(b) });
-		for (const c of nodes.values()) {
-			ls.running += c.running;
-			ls.queued += c.queued;
-			ls.parked += c.parked;
-		}
-		load.push(ls);
-	}
-
-	const dh = dayHours(nowMs);
-	const nodeHourly: Record<string, NodeHours> = {};
-	for (const [node, hm] of hours) {
-		const nh = create(NodeHoursSchema);
-		for (const h of dh) {
-			const acc = hm.get(h);
-			nh.hours.push(
-				create(NodeHourSchema, {
-					hour: BigInt(h),
-					cpuBusy: acc ? acc.cpu / acc.n : 0,
-					memoryUsed: acc ? acc.mem / acc.n : 0,
-					holding: acc ? acc.held / acc.n : 0,
-					uploadBytes: BigInt(Math.round(acc?.r2Up ?? 0)),
-					downloadBytes: BigInt(Math.round(acc?.r2Down ?? 0)),
-				}),
-			);
-		}
-		nodeHourly[node] = nh;
-	}
-	return { series: live, load, nodeHourly, hourlyR2, r2Totals };
 }
 
 function buildHourly(
@@ -527,22 +306,6 @@ function buildHourly(
 		out[i].queueWaitP95Seconds = quantile(waits[i], 0.95);
 	}
 	return out;
-}
-
-function countOomKills(samples: SampleRow[]): number {
-	const first = new Map<string, number>();
-	const last = new Map<string, number>();
-	for (const s of samples) {
-		if (!first.has(s.node)) first.set(s.node, s.oom);
-		const prev = last.get(s.node);
-		if (prev !== undefined && s.oom < prev) {
-			first.set(s.node, (first.get(s.node) ?? 0) - prev);
-		}
-		last.set(s.node, s.oom);
-	}
-	let total = 0;
-	for (const [n, l] of last) total += l - (first.get(n) ?? 0);
-	return total;
 }
 
 function buildTotals(
@@ -612,20 +375,6 @@ export function createClusterService(
 		return merged.length > limit ? merged.slice(0, limit) : merged;
 	}
 
-	function legacyFilteredEvents(nodeId: string, kinds: string[], limit: number): ClusterEvent[] {
-		const all = ctrl.store.fleet.recentEvents(KEEP_EVENTS);
-		const hosts = new Map(ctrl.store.fleet.list().map((r) => [r.node.id, r.node.hostname]));
-		const out: ClusterEvent[] = [];
-		for (const e of all) {
-			if (out.length >= limit) break;
-			if (nodeId && e.nodeId !== nodeId) continue;
-			if (kinds.length > 0 && !kinds.includes(e.kind)) continue;
-			e.hostname = hosts.get(e.nodeId) ?? "";
-			out.push(e);
-		}
-		return out;
-	}
-
 	async function filteredEvents(
 		nodeId: string,
 		kinds: string[],
@@ -638,8 +387,27 @@ export function createClusterService(
 				ctrl.workers.recentEvents(r.node.id, r.node.hostname, { kinds, limit }),
 			),
 		);
-		const legacy = legacyFilteredEvents(nodeId, kinds, limit);
-		return mergeEvents([...workerLists, legacy], limit);
+		return mergeEvents(workerLists, limit);
+	}
+
+	/**
+	 * What the snapshot shows of the workers, from their WorkerDOs: one call
+	 * each for its part of the charts, its newest events and its log summary,
+	 * which the WorkerDO keeps until its data changes.
+	 */
+	async function workerCockpits(nvs: NodeView[], nowMs: number) {
+		const eventLimit = Math.max(EVENTS_SHOWN, ADMISSION_EVENTS_SHOWN);
+		const cockpits = await Promise.all(
+			nvs.map((nv) => ctrl.workers.cockpit(nv.node.id, nv.node.hostname, nowMs, eventLimit)),
+		);
+		return {
+			...combineSeries(new Map(nvs.map((nv, i) => [nv.node.id, cockpits[i].series])), nowMs),
+			allRecentEvents: mergeEvents(
+				cockpits.map((c) => c.events),
+				eventLimit,
+			),
+			logSummaries: new Map(nvs.map((nv, i) => [nv.node.id, cockpits[i].logs])),
+		};
 	}
 
 	function filteredPlacements(nodeId: string, session: string, limit: number): PlacementDecision[] {
@@ -1398,14 +1166,7 @@ export function createClusterService(
 			const host = hostById.get(freshen.nodeId) ?? freshen.node;
 			const genPhrase =
 				freshen.generation > 0 ? `base ${freshen.project} g${freshen.generation} ` : "";
-			const workerEvs = await ctrl.workers.recentEvents(freshen.nodeId, host, { limit: 400 });
-			const legacyEvs: ClusterEvent[] = [];
-			for (const ev of ctrl.store.fleet.nodeEventsNewestFirst(freshen.nodeId)) {
-				ev.hostname = host;
-				legacyEvs.push(ev);
-				if (legacyEvs.length >= 400) break;
-			}
-			const candidates = mergeEvents([workerEvs, legacyEvs], 400);
+			const candidates = await ctrl.workers.recentEvents(freshen.nodeId, host, { limit: 400 });
 			const related: ClusterEvent[] = [];
 			for (const ev of candidates) {
 				const matches =
@@ -1431,38 +1192,12 @@ export function createClusterService(
 			const nvs = ctrl.views();
 			const repos = ctrl.store.projects.listRepos();
 			const history = ctrl.store.commands.historySince(dayMs);
-			const [workerSamplesLists, workerEventLists, workerLogSummaries] = await Promise.all([
-				Promise.all(nvs.map((nv) => ctrl.workers.samplesSince(nv.node.id, dayMs))),
-				Promise.all(
-					nvs.map((nv) =>
-						ctrl.workers.recentEvents(nv.node.id, nv.node.hostname, {
-							limit: Math.max(EVENTS_SHOWN, ADMISSION_EVENTS_SHOWN),
-						}),
-					),
-				),
-				Promise.all(nvs.map((nv) => ctrl.workers.logSummary(nv.node.id, nv.node.hostname, nowMs))),
-			]);
-			const legacySamples = ctrl.store.fleet.samplesSince(dayMs);
-			const sampleMap = new Map<string, SampleRow>();
-			for (const s of legacySamples) sampleMap.set(`${s.node}|${s.t}`, s);
-			for (const list of workerSamplesLists) {
-				for (const s of list) sampleMap.set(`${s.node}|${s.t}`, s);
-			}
-			const samples = [...sampleMap.values()].sort((a, b) => a.t - b.t);
-			const legacyEvents = ctrl.store.fleet.recentEvents(KEEP_EVENTS);
-			const hosts = new Map(nvs.map((nv) => [nv.node.id, nv.node.hostname]));
-			for (const e of legacyEvents) e.hostname = hosts.get(e.nodeId) ?? "";
-			const allRecentEvents = mergeEvents(
-				[...workerEventLists, legacyEvents],
-				Math.max(EVENTS_SHOWN, ADMISSION_EVENTS_SHOWN),
-			);
+			const { allRecentEvents, logSummaries, series, load, nodeHourly, hourlyR2, r2Totals, oom } =
+				await workerCockpits(nvs, nowMs);
 			const events = allRecentEvents.slice(0, EVENTS_SHOWN);
-			const { series, load, nodeHourly, hourlyR2, r2Totals } = buildSeries(samples, nowMs);
-			const oom = countOomKills(samples);
 			const forks = ctrl.store.workspaces.forksSince(dayMs);
 			const sessions = ctrl.store.sessions.recent(dayMs, "", "");
 			const scheds = schedules.allSchedules("");
-			const openQuestions = ctrl.store.questions.openCount();
 			const memCounts = ctrl.store.memories.pendingCounts();
 			const projects = projectsWithCounts(ctrl);
 
@@ -1477,7 +1212,7 @@ export function createClusterService(
 					node.usage = create(NodeUsageSchema);
 					node.admission = undefined;
 				}
-				const logSum = workerLogSummaries[i];
+				const logSum = logSummaries.get(node.id);
 				if (logSum?.hasStreamedLogs) {
 					node.daemonLogs = logSum.source;
 				}
@@ -1492,11 +1227,12 @@ export function createClusterService(
 			}
 			commands.sort((a, b) => (a.queuedAt < b.queuedAt ? -1 : a.queuedAt > b.queuedAt ? 1 : 0));
 
-			const placements = ctrl.store.fleet.placementsSince(dayMs).slice(0, PLACEMENTS_SHOWN);
+			const placements = ctrl.store.fleet.placementsSince(dayMs, PLACEMENTS_SHOWN);
 			const admissionEvents = allRecentEvents
 				.filter((e) => ADMISSION_KINDS.includes(e.kind))
 				.slice(0, ADMISSION_EVENTS_SHOWN);
 
+			const openQuestions = projects.reduce((sum, p) => sum + p.openQuestions, 0);
 			const openBoardTasks = projects.reduce((sum, p) => sum + p.openBoardTasks, 0);
 			const blockedBoardTasks = projects.reduce((sum, p) => sum + p.blockedBoardTasks, 0);
 

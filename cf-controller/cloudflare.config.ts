@@ -73,11 +73,17 @@ export default defineConfig({
 		},
 		observability: {
 			enabled: true,
+			// Every invocation's log, its outcome and any exception, kept whole.
 			logs: {
 				enabled: true,
+				headSamplingRate: 1,
 			},
+			// Traces carry a span per SQLite statement and RPC: kept for one
+			// request in ten, they still show where time and rows go (scale
+			// counts by ten), without being nearly all of the ingestion bill.
 			traces: {
 				enabled: true,
+				headSamplingRate: 0.1,
 			},
 		},
 	},

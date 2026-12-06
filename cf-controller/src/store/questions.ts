@@ -304,15 +304,32 @@ export class QuestionStore {
 			);
 	}
 
-	openCount(): number {
-		return num(
-			this.sql
-				.exec(
-					"SELECT COUNT(*) AS cnt FROM questions WHERE state = ?",
-					stateName(QuestionState.OPEN),
-				)
-				.one().cnt,
-		);
+	/**
+	 * Each project's open questions and outbox (answered or dismissed, not yet
+	 * handled): read off questions_project, touching only those questions.
+	 */
+	pendingByProject(): Map<string, { open: number; outbox: number }> {
+		const out = new Map<string, { open: number; outbox: number }>();
+		const open = stateName(QuestionState.OPEN);
+		for (const r of this.sql.rows(
+			`SELECT p.name, q.state, COUNT(*) AS n
+			 FROM projects p JOIN questions q ON q.project_id = p.id
+			 WHERE q.state IN (?, ?, ?)
+			 GROUP BY p.name, q.state`,
+			open,
+			stateName(QuestionState.ANSWERED),
+			stateName(QuestionState.DISMISSED),
+		)) {
+			const name = str(r.name);
+			let c = out.get(name);
+			if (!c) {
+				c = { open: 0, outbox: 0 };
+				out.set(name, c);
+			}
+			if (str(r.state) === open) c.open += num(r.n);
+			else c.outbox += num(r.n);
+		}
+		return out;
 	}
 
 	change(id: number, what: string, by: Stamp, edit: (q: Question) => void): Question {

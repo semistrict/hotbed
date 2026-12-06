@@ -1,9 +1,9 @@
-import { env, SELF } from "cloudflare:test";
+import { env, runInDurableObject, SELF } from "cloudflare:test";
 import { create } from "@bufbuild/protobuf";
 import { createClient, type Interceptor } from "@connectrpc/connect";
 import { createFetchClient } from "@connectrpc/connect/protocol";
 import { createTransport } from "@connectrpc/connect/protocol-connect";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 import {
 	AdminScopeError,
 	resolveScopedInspectableDo,
@@ -21,7 +21,62 @@ import {
 	WorkerEventSchema,
 	WorkspaceService,
 } from "../src/gen/hotbed/v1/hotbed_pb.ts";
-import { KEEP_WORKER_INFO_LOGS_MS, workerDoName } from "../src/worker-do.ts";
+import { nodeSeries } from "../src/series.ts";
+import {
+	KEEP_WORKER_INFO_LOGS_MS,
+	workerDoName,
+	type WorkerDO,
+	type WorkerSample,
+} from "../src/worker-do.ts";
+
+/** Runs fn in the WorkerDO, counting the SQLite rows its statements read. */
+function rowsReadBy<T>(
+	stub: DurableObjectStub<WorkerDO>,
+	fn: (instance: WorkerDO) => T | Promise<T>,
+): Promise<{ rowsRead: number; result: T }> {
+	return runInDurableObject(stub, async (instance: WorkerDO, state) => {
+		const cursors: SqlStorageCursor<Record<string, SqlStorageValue>>[] = [];
+		const exec = state.storage.sql.exec.bind(state.storage.sql);
+		const spy = vi
+			.spyOn(state.storage.sql, "exec")
+			.mockImplementation((query: string, ...bindings: unknown[]) => {
+				const cursor = exec(query, ...bindings);
+				cursors.push(cursor);
+				return cursor;
+			});
+		try {
+			const result = await fn(instance);
+			return { rowsRead: cursors.reduce((n, c) => n + c.rowsRead, 0), result };
+		} finally {
+			spy.mockRestore();
+		}
+	});
+}
+
+function sampleAt(t: number, i: number): WorkerSample {
+	return {
+		t,
+		cpu: (i % 10) / 10,
+		memory: 0.5,
+		psi: 0,
+		cpuPsi: 0,
+		holding: i % 3 === 0,
+		running: i % 4,
+		queued: 0,
+		parked: 0,
+		oom: Math.floor(i / 500),
+		r2Up: i * 1000,
+		r2Down: i * 10,
+		r2Puts: i,
+		r2Gets: i,
+		r2Fails: 0,
+		r2WaitNs: 0,
+		peerGiven: 0,
+		peerServed: 0,
+		peerGivenBytes: 0,
+		peerServedBytes: 0,
+	};
+}
 
 const OWNER_TOKEN = "test-owner-secret";
 // Dedicated org so this suite never collides with ControllerDO("default") state
@@ -157,12 +212,12 @@ describe("WorkerDO per-org / per-worker SQLite storage", () => {
 		});
 		expect(push2.ackedSeq).toBe(3n);
 
-		// Verify ControllerDO SQLite stayed completely free of samples and events bloat.
+		// ControllerDO keeps no samples or events of its own: those live in WorkerDOs.
 		const ctrlStub = testEnv.CONTROLLER.getByName(TEST_CONTROLLER_DO);
-		const ctrlSamples = await ctrlStub.adminQuerySql("SELECT COUNT(*) AS c FROM samples");
-		const ctrlEvents = await ctrlStub.adminQuerySql("SELECT COUNT(*) AS c FROM events");
-		expect(ctrlSamples.ok && Number(ctrlSamples.result.rows[0].c)).toBe(0);
-		expect(ctrlEvents.ok && Number(ctrlEvents.result.rows[0].c)).toBe(0);
+		const ctrlTables = await ctrlStub.adminQuerySql(
+			"SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('samples', 'events')",
+		);
+		expect(ctrlTables.ok && ctrlTables.result.rows).toEqual([]);
 
 		// Verify WorkerDO holds all 3 tables (worker_logs, worker_samples, worker_events).
 		const wStub = testEnv.WORKER.getByName(workerDoName(joined.clusterId, "node-ubu1"));
@@ -222,6 +277,110 @@ describe("WorkerDO per-org / per-worker SQLite storage", () => {
 			DaemonLogLevel.ERROR,
 			DaemonLogLevel.WARN,
 		]);
+	});
+
+	it("serves the cockpit's charts of a day of samples from memory, as SQLite holds them", async () => {
+		// The cockpit asks every second: reading a day of 5s samples (17k
+		// rows) per worker each time is what this keeps from SQLite.
+		const testEnv = env as unknown as ControllerEnv;
+		const stub = testEnv.WORKER.getByName(workerDoName("cluster-cockpit", "node-cockpit"));
+		const now = Date.now();
+		const count = 500;
+		await runInDurableObject(stub, async (w: WorkerDO) => {
+			for (let i = 0; i < count; i++) {
+				const t = now - (count - i) * 5000;
+				await w.recordSample({
+					nodeId: "node-cockpit",
+					host: "h",
+					sample: sampleAt(t, i),
+					nowMs: t,
+				});
+			}
+		});
+		// Recorded again at the same time: it replaces the one there.
+		const replaced = { ...sampleAt(now - 5000, count - 1), cpu: 0.99 };
+		await stub.recordSample({ nodeId: "node-cockpit", host: "h", sample: replaced, nowMs: now });
+
+		const fromSqlite = async () =>
+			runInDurableObject(stub, (_instance: WorkerDO, state) =>
+				state.storage.sql
+					.exec("SELECT * FROM worker_samples WHERE t >= ? ORDER BY t", now - 24 * 3600_000)
+					.toArray()
+					.map((r): WorkerSample => ({
+						t: Number(r.t),
+						cpu: Number(r.cpu),
+						memory: Number(r.memory),
+						psi: Number(r.psi),
+						cpuPsi: Number(r.cpu_psi),
+						holding: Number(r.holding) !== 0,
+						running: Number(r.running),
+						queued: Number(r.queued),
+						parked: Number(r.parked),
+						oom: Number(r.oom),
+						r2Up: Number(r.r2_up),
+						r2Down: Number(r.r2_down),
+						r2Puts: Number(r.r2_puts),
+						r2Gets: Number(r.r2_gets),
+						r2Fails: Number(r.r2_fails),
+						r2WaitNs: Number(r.r2_wait_ns),
+						peerGiven: Number(r.peer_given),
+						peerServed: Number(r.peer_served),
+						peerGivenBytes: Number(r.peer_given_bytes),
+						peerServedBytes: Number(r.peer_served_bytes),
+					})),
+			);
+
+		const first = await stub.cockpit({ nowMs: now, eventLimit: 50 });
+		expect(first.series).toEqual(nodeSeries(await fromSqlite(), now));
+		expect(first.series.live.at(-1)?.cpuBusy).toBe(0.99);
+
+		// A new sample: the next answer has it, without reading the day again.
+		await stub.recordSample({
+			nodeId: "node-cockpit",
+			host: "h",
+			sample: sampleAt(now, count),
+			nowMs: now,
+		});
+		const next = await rowsReadBy(stub, (w) => w.cockpit({ nowMs: now + 1, eventLimit: 50 }));
+		expect(next.result.series).toEqual(nodeSeries(await fromSqlite(), now + 1));
+		expect(next.rowsRead).toBeLessThan(20);
+
+		// Asked again before anything changed: answered as it was, reading nothing.
+		const again = await rowsReadBy(stub, (w) => w.cockpit({ nowMs: now + 2, eventLimit: 50 }));
+		expect(again.result).toEqual(next.result);
+		expect(again.rowsRead).toBe(0);
+	});
+
+	it("sums a worker's log for the cockpit reading only its warnings and errors", async () => {
+		const testEnv = env as unknown as ControllerEnv;
+		const stub = testEnv.WORKER.getByName(workerDoName("cluster-cockpit", "node-chatty"));
+		const now = Date.now();
+		const entry = (seq: number, level: DaemonLogLevel, at: number) => ({
+			at,
+			level,
+			msg: `m${seq}`,
+			attrsJson: "",
+			sourceLoc: "",
+			seq,
+		});
+		const entries = Array.from({ length: 3000 }, (_, i) =>
+			entry(i + 1, DaemonLogLevel.INFO, now - 3000 + i),
+		);
+		entries.push(entry(3001, DaemonLogLevel.WARN, now - 10));
+		entries.push(entry(3002, DaemonLogLevel.ERROR, now - 5));
+		entries.push(entry(3003, DaemonLogLevel.ERROR, now - 48 * 3600_000));
+		await stub.appendLogs({ nodeId: "node-chatty", host: "h", epoch: "e", entries, nowMs: now });
+
+		const { rowsRead, result } = await rowsReadBy(stub, (w) =>
+			w.cockpit({ nowMs: now, eventLimit: 10 }),
+		);
+		expect(result.logSummary).toMatchObject({
+			hasStreamedLogs: true,
+			errors24h: 1,
+			warns24h: 1,
+			lastAt: now - 5,
+		});
+		expect(rowsRead).toBeLessThan(20);
 	});
 
 	it("enforces strict per-organization scoping on Admin Agent WORKER DO access", async () => {

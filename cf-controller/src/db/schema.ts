@@ -4,7 +4,6 @@ import {
 	index,
 	integer,
 	primaryKey,
-	real,
 	sqliteTable,
 	text,
 	uniqueIndex,
@@ -105,7 +104,11 @@ export const nodeState = sqliteTable(
 		id: text("id").notNull(),
 		doc: text("doc").notNull(),
 	},
-	(t) => [primaryKey({ columns: [t.nodeId, t.kind, t.id] })],
+	(t) => [
+		primaryKey({ columns: [t.nodeId, t.kind, t.id] }),
+		// A command's or base's view looked up by its id alone, whichever node has it.
+		index("node_state_kind_id").on(t.kind, t.id),
+	],
 );
 
 export const repos = sqliteTable("repos", {
@@ -185,6 +188,8 @@ export const sessions = sqliteTable(
 	},
 	(t) => [
 		index("sessions_project").on(t.projectId, t.endedAt),
+		// The live sessions (NULL) and those ended since a time, as SessionStore.recent() reads them.
+		index("sessions_ended").on(t.endedAt),
 		index("sessions_t3code_thread_id")
 			.on(t.t3codeThreadId, t.lastActiveAt)
 			.where(sql`${t.t3codeThreadId} != ''`),
@@ -251,44 +256,6 @@ export const history = sqliteTable(
 		index("history_session").on(t.sessionId, t.endedAt),
 	],
 );
-
-export const samples = sqliteTable(
-	"samples",
-	{
-		nodeId: text("node_id").notNull(),
-		t: integer("t").notNull(),
-		cpu: real("cpu").notNull(),
-		memory: real("memory").notNull(),
-		psi: real("psi").notNull(),
-		cpuPsi: real("cpu_psi").notNull().default(0),
-		holding: integer("holding").notNull().default(0),
-		running: integer("running").notNull(),
-		queued: integer("queued").notNull(),
-		parked: integer("parked").notNull(),
-		oom: integer("oom").notNull(),
-		r2Up: integer("r2_up").notNull().default(0),
-		r2Down: integer("r2_down").notNull().default(0),
-		r2Puts: integer("r2_puts").notNull().default(0),
-		r2Gets: integer("r2_gets").notNull().default(0),
-		r2Fails: integer("r2_fails").notNull().default(0),
-		r2WaitNs: integer("r2_wait_ns").notNull().default(0),
-		peerGiven: integer("peer_given").notNull().default(0),
-		peerServed: integer("peer_served").notNull().default(0),
-		peerGivenBytes: integer("peer_given_bytes").notNull().default(0),
-		peerServedBytes: integer("peer_served_bytes").notNull().default(0),
-	},
-	(t) => [primaryKey({ columns: [t.nodeId, t.t] }), index("samples_t").on(t.t)],
-);
-
-export const events = sqliteTable("events", {
-	id: integer("id").primaryKey({ autoIncrement: true }),
-	at: integer("at").notNull(),
-	kind: text("kind").notNull(),
-	nodeId: text("node_id").notNull(),
-	text: text("text").notNull(),
-	refType: text("ref_type").notNull(),
-	refId: text("ref_id").notNull(),
-});
 
 export const placements = sqliteTable(
 	"placements",
@@ -427,7 +394,17 @@ export const reviewFindings = sqliteTable(
 			.references(() => reviews.id),
 		doc: text("doc").notNull(),
 	},
-	(t) => [index("review_findings_review").on(t.reviewId, t.id)],
+	(t) => [
+		index("review_findings_review").on(t.reviewId, t.id),
+		// The findings still to decide; ReviewStore.counts() names this WHERE
+		// exactly. Every write evaluates it: json_valid first (CASE keeps the
+		// order), as a finding is inserted with an empty doc to get its id.
+		index("review_findings_open")
+			.on(t.reviewId)
+			.where(
+				sql`CASE WHEN json_valid(${t.doc}) THEN COALESCE(json_extract(${t.doc}, '$.decision'), 'FINDING_DECISION_OPEN') ELSE '' END IN ('FINDING_DECISION_OPEN', 'FINDING_DECISION_UNSPECIFIED')`,
+			),
+	],
 );
 
 export const reviewEvents = sqliteTable(
@@ -809,6 +786,15 @@ export const boardMessages = sqliteTable(
 		index("board_messages_task_lease")
 			.on(t.taskLeaseUntil)
 			.where(sql`${t.taskState} = 'claimed' AND ${t.taskLeaseUntil} IS NOT NULL`),
+		// BoardStore.projectBoardCounts() names these two WHEREs exactly.
+		index("board_messages_live_roots")
+			.on(t.projectId)
+			.where(sql`${t.re} IS NULL AND ${t.deleted} = 0`),
+		index("board_messages_open_tasks")
+			.on(t.projectId, t.taskState, t.taskLeaseUntil)
+			.where(
+				sql`${t.re} IS NULL AND ${t.deleted} = 0 AND ${t.hasTask} = 1 AND ${t.taskState} IN ('waiting','ready','claimed','blocked')`,
+			),
 	],
 );
 

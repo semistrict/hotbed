@@ -18,8 +18,7 @@ export function projectsWithCounts(ctrl: ControllerContext): Project[] {
 	const ps = ctrl.store.projects.list();
 	const live = ctrl.store.sessions.liveByProject();
 	const scheds = ctrl.store.schedules.countByProject();
-	const qps = ctrl.store.questions.byProject();
-	const qByName = new Map(qps.map((q) => [q.name, q]));
+	const pendingQuestions = ctrl.store.questions.pendingByProject();
 	const { active, toDecide } = ctrl.store.reviews.counts();
 	const memCounts = ctrl.store.memories.pendingCounts();
 	const boardCounts = ctrl.boardCountsFn?.();
@@ -36,7 +35,7 @@ export function projectsWithCounts(ctrl: ControllerContext): Project[] {
 			p.readyBoardTasks = bc.readyTasks;
 			p.blockedBoardTasks = bc.blockedTasks;
 		}
-		const qp = qByName.get(p.name);
+		const qp = pendingQuestions.get(p.name);
 		if (qp) {
 			p.openQuestions = qp.open;
 			p.outbox = qp.outbox;

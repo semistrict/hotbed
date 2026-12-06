@@ -77,7 +77,7 @@ export class SessionStore {
 	tryGet(id: string): Session | null {
 		const rows = this.sql.exec(`${SESSION_SELECT} WHERE s.id = ?`, id).toArray();
 		if (rows.length === 0) return null;
-		return this.hydrate(rows[0]);
+		return this.hydrateAll(rows)[0];
 	}
 
 	get(id: string): Session {
@@ -204,7 +204,7 @@ export class SessionStore {
 				t3codeThreadId,
 			)
 			.toArray();
-		return rows.map((r) => this.hydrate(r));
+		return this.hydrateAll(rows);
 	}
 
 	searchByT3CodeThread(
@@ -242,7 +242,7 @@ export class SessionStore {
 				lim,
 			)
 			.toArray();
-		return { sessions: rows.map((r) => this.hydrate(r)), total };
+		return { sessions: this.hydrateAll(rows), total };
 	}
 
 	projectsFor(ids: string[]): Map<string, string> {
@@ -285,47 +285,59 @@ export class SessionStore {
 		}));
 	}
 
-	private hydrate(r: Row): Session {
-		const id = str(r.id);
-		const sess = create(SessionSchema, {
-			id,
-			agent: str(r.agent),
-			project: str(r.project),
-			t3codeThreadId: str(r.t3code_thread_id),
-			t3codeThreadUrl: str(r.t3code_thread_url),
-			model: str(r.model),
-			startedAt: big(r.started_at),
-			lastActiveAt: big(r.last_active_at),
-			endedAt: optBig(r.ended_at),
-			endReason: str(r.end_reason),
-		});
-		const schedRows = this.sql
-			.exec(
-				"SELECT schedule, (ended_at IS NULL) AS running FROM schedule_runs WHERE session_id = ? LIMIT 1",
+	/**
+	 * Sessions from their rows, with their schedules and workspaces read for
+	 * all of them at once: per session, that was two statements each (a
+	 * snapshot lists up to 500 sessions, every second the cockpit is open).
+	 */
+	private hydrateAll(rows: Row[]): Session[] {
+		const byId = new Map<string, Session>();
+		for (const r of rows) {
+			const id = str(r.id);
+			byId.set(
 				id,
-			)
-			.toArray();
-		if (schedRows.length > 0) {
-			sess.schedule = str(schedRows[0].schedule);
-			sess.scheduleRunning = num(schedRows[0].running) !== 0;
+				create(SessionSchema, {
+					id,
+					agent: str(r.agent),
+					project: str(r.project),
+					t3codeThreadId: str(r.t3code_thread_id),
+					t3codeThreadUrl: str(r.t3code_thread_url),
+					model: str(r.model),
+					startedAt: big(r.started_at),
+					lastActiveAt: big(r.last_active_at),
+					endedAt: optBig(r.ended_at),
+					endReason: str(r.end_reason),
+				}),
+			);
 		}
-		const wsRows = this.sql
-			.exec(
-				"SELECT id, node_id, created_at, released_at FROM workspaces WHERE session_id = ? ORDER BY created_at, id",
-				id,
-			)
-			.toArray();
-		for (const wr of wsRows) {
-			const sw = create(SessionWorkspaceSchema, {
-				id: str(wr.id),
-				nodeId: str(wr.node_id),
-				createdAt: big(wr.created_at),
-				releasedAt: optBig(wr.released_at),
-			});
-			if (sw.releasedAt === undefined) sess.workspaceIds.push(sw.id);
-			sess.workspaces.push(sw);
+		for (const c of idChunks([...byId.keys()])) {
+			for (const sr of this.sql.rows(
+				`SELECT session_id, schedule, (ended_at IS NULL) AS running FROM schedule_runs WHERE session_id IN (${c.ph})`,
+				...c.ids,
+			)) {
+				const sess = byId.get(str(sr.session_id));
+				if (!sess || sess.schedule) continue;
+				sess.schedule = str(sr.schedule);
+				sess.scheduleRunning = num(sr.running) !== 0;
+			}
+			for (const wr of this.sql.rows(
+				`SELECT session_id, id, node_id, created_at, released_at FROM workspaces
+				 WHERE session_id IN (${c.ph}) ORDER BY session_id, created_at, id`,
+				...c.ids,
+			)) {
+				const sess = byId.get(str(wr.session_id));
+				if (!sess) continue;
+				const sw = create(SessionWorkspaceSchema, {
+					id: str(wr.id),
+					nodeId: str(wr.node_id),
+					createdAt: big(wr.created_at),
+					releasedAt: optBig(wr.released_at),
+				});
+				if (sw.releasedAt === undefined) sess.workspaceIds.push(sw.id);
+				sess.workspaces.push(sw);
+			}
 		}
-		return sess;
+		return [...byId.values()];
 	}
 
 	// ---- session_events -------------------------------------------------

@@ -20,6 +20,7 @@ import {
 import { big, num, str } from "./sql-values.ts";
 import { KEEP_DAEMON_LOGS_MS } from "./store/daemon-logs.ts";
 import { KEEP_SAMPLES_MS, type SampleRow } from "./store/fleet.ts";
+import { nodeSeries, SAMPLE_SECONDS, type NodeSeries } from "./series.ts";
 
 /** How long INFO-level streamed slog entries are kept in each WorkerDO. */
 export const KEEP_WORKER_INFO_LOGS_MS = 48 * 3600_000;
@@ -46,7 +47,50 @@ export interface WorkerLogSummaryDTO {
 	warns24h: number;
 	lastAt: number;
 	diskBytes: number;
-	totalEntries: number;
+}
+
+/** One heartbeat sample, as this worker's WorkerDO keeps it. */
+export type WorkerSample = Omit<SampleRow, "node">;
+
+const SAMPLE_COLUMNS = `t, cpu, memory, psi, cpu_psi, holding, running, queued, parked, oom,
+	r2_up, r2_down, r2_puts, r2_gets, r2_fails, r2_wait_ns,
+	peer_given, peer_served, peer_given_bytes, peer_served_bytes`;
+
+function toWorkerSample(r: Record<string, SqlStorageValue>): WorkerSample {
+	return {
+		t: num(r.t),
+		cpu: num(r.cpu),
+		memory: num(r.memory),
+		psi: num(r.psi),
+		cpuPsi: num(r.cpu_psi),
+		holding: num(r.holding) !== 0,
+		running: num(r.running),
+		queued: num(r.queued),
+		parked: num(r.parked),
+		oom: num(r.oom),
+		r2Up: num(r.r2_up),
+		r2Down: num(r.r2_down),
+		r2Puts: num(r.r2_puts),
+		r2Gets: num(r.r2_gets),
+		r2Fails: num(r.r2_fails),
+		r2WaitNs: num(r.r2_wait_ns),
+		peerGiven: num(r.peer_given),
+		peerServed: num(r.peer_served),
+		peerGivenBytes: num(r.peer_given_bytes),
+		peerServedBytes: num(r.peer_served_bytes),
+	};
+}
+
+/** The index of the first sample at or after t in samples sorted by t. */
+function firstSampleAtOrAfter(samples: WorkerSample[], t: number): number {
+	let lo = 0;
+	let hi = samples.length;
+	while (lo < hi) {
+		const mid = (lo + hi) >>> 1;
+		if (samples[mid].t < t) lo = mid + 1;
+		else hi = mid;
+	}
+	return lo;
 }
 
 export interface WorkerLogQueryResultDTO {
@@ -54,6 +98,16 @@ export interface WorkerLogQueryResultDTO {
 	entries: WorkerLogRecord[];
 	summary: WorkerLogSummaryDTO;
 	truncated: boolean;
+}
+
+/**
+ * What a cockpit snapshot shows of one worker: its part of the charts, its
+ * newest events and its log summary.
+ */
+export interface WorkerCockpitDTO {
+	series: NodeSeries;
+	events: WorkerEventRecord[];
+	logSummary: WorkerLogSummaryDTO;
 }
 
 export interface WorkerEventRecord {
@@ -146,6 +200,25 @@ export class WorkerDO extends DurableObject<Env> {
 	private schemaReady = false;
 	private insertsSincePrune = 0;
 	private alarmScheduledUntil = 0;
+	/**
+	 * worker_meta as last read or written, so a write that would not change a
+	 * value (the node's id and hostname, on every sample) is skipped.
+	 */
+	private readonly metaSeen = new Map<string, string>();
+	/**
+	 * This worker's kept samples (KEEP_SAMPLES_MS of them, one every 5s), by
+	 * time: read from SQLite once a wake, then kept as they are recorded and
+	 * pruned. The cockpit reads a day of them on every snapshot; served from
+	 * SQLite each time, that was some 17k rows read per worker per snapshot.
+	 */
+	private samples: WorkerSample[] | null = null;
+	/** Bumped by every write, so the cockpit memo knows its data changed. */
+	private dataVersion = 0;
+	/**
+	 * The last cockpit answer: until a write, or a new sample interval (its
+	 * time windows slide), the cockpit's every-second polls get it again.
+	 */
+	private cockpitMemo: { key: string; value: WorkerCockpitDTO } | null = null;
 
 	private get sql(): SqlStorage {
 		const sql = this.ctx.storage.sql;
@@ -165,20 +238,75 @@ export class WorkerDO extends DurableObject<Env> {
 	}
 
 	private getMeta(key: string): string | null {
+		const seen = this.metaSeen.get(key);
+		if (seen !== undefined) return seen;
 		if (!this.hasTable("worker_meta")) return null;
 		const rows = this.ctx.storage.sql
 			.exec("SELECT value FROM worker_meta WHERE key = ?", key)
 			.toArray();
-		return rows.length > 0 ? str(rows[0].value) : null;
+		if (rows.length === 0) return null;
+		const value = str(rows[0].value);
+		this.metaSeen.set(key, value);
+		return value;
 	}
 
 	private setMeta(key: string, value: string): void {
+		if (this.getMeta(key) === value) return;
 		this.sql.exec(
 			`INSERT INTO worker_meta (key, value) VALUES (?, ?)
 			 ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
 			key,
 			value,
 		);
+		this.metaSeen.set(key, value);
+	}
+
+	/**
+	 * Runs fn in a SQLite transaction. One that fails is rolled back, and with
+	 * it what this instance remembers of what it wrote.
+	 */
+	private transaction(fn: () => void): void {
+		this.dataVersion++;
+		try {
+			this.ctx.storage.transactionSync(fn);
+		} catch (err) {
+			// The rollback may have taken the schema the first write created.
+			this.schemaReady = false;
+			this.metaSeen.clear();
+			this.samples = null;
+			throw err;
+		}
+	}
+
+	/** Wipes this worker's storage, and what this instance remembers of it. */
+	private async deleteAll(): Promise<void> {
+		await this.ctx.storage.deleteAll();
+		this.schemaReady = false;
+		this.metaSeen.clear();
+		this.samples = null;
+		this.dataVersion++;
+	}
+
+	private keptSamples(): WorkerSample[] {
+		if (this.samples === null) {
+			this.samples = this.hasTable("worker_samples")
+				? this.ctx.storage.sql
+						.exec(
+							`SELECT ${SAMPLE_COLUMNS} FROM worker_samples WHERE t >= ? ORDER BY t`,
+							Date.now() - KEEP_SAMPLES_MS,
+						)
+						.toArray()
+						.map(toWorkerSample)
+				: [];
+		}
+		return this.samples;
+	}
+
+	/** Drops kept samples older than the cutoff, as pruning drops their rows. */
+	private forgetSamplesBefore(cutoffMs: number): void {
+		if (this.samples === null) return;
+		const keep = firstSampleAtOrAfter(this.samples, cutoffMs);
+		if (keep > 0) this.samples.splice(0, keep);
 	}
 
 	private async ensureAlarm(): Promise<void> {
@@ -205,34 +333,37 @@ export class WorkerDO extends DurableObject<Env> {
 				warns24h: 0,
 				lastAt: 0,
 				diskBytes: 0,
-				totalEntries: 0,
 			};
 		}
+		// Each figure is read off an index (worker_logs_level_at, worker_logs_at),
+		// touching only the rows it counts: the log holds up to 150k entries.
+		const sql = this.ctx.storage.sql;
 		const since = nowMs - 24 * 3600_000;
-		const row = this.ctx.storage.sql
-			.exec(
-				`SELECT
-					SUM(CASE WHEN level = ? AND at >= ? THEN 1 ELSE 0 END) AS errs,
-					SUM(CASE WHEN level = ? AND at >= ? THEN 1 ELSE 0 END) AS warns,
-					MAX(CASE WHEN level IN (?, ?) THEN at ELSE NULL END) AS last_warn_err_at,
-					MAX(at) AS last_any_at,
-					COUNT(*) AS cnt
-				 FROM worker_logs`,
-				DaemonLogLevel.ERROR,
-				since,
-				DaemonLogLevel.WARN,
-				since,
-				DaemonLogLevel.WARN,
-				DaemonLogLevel.ERROR,
-			)
-			.one();
+		const countSince = (level: DaemonLogLevel) =>
+			num(
+				sql
+					.exec("SELECT COUNT(*) AS n FROM worker_logs WHERE level = ? AND at >= ?", level, since)
+					.one().n,
+			);
+		const newestAt = (level?: DaemonLogLevel) => {
+			const rows =
+				level === undefined
+					? sql.exec("SELECT at FROM worker_logs ORDER BY at DESC, id DESC LIMIT 1").toArray()
+					: sql
+							.exec(
+								"SELECT at FROM worker_logs WHERE level = ? ORDER BY at DESC, id DESC LIMIT 1",
+								level,
+							)
+							.toArray();
+			return rows.length > 0 ? num(rows[0].at) : 0;
+		};
+		const lastWarnOrErr = Math.max(newestAt(DaemonLogLevel.WARN), newestAt(DaemonLogLevel.ERROR));
 		return {
 			hasStreamedLogs: true,
-			errors24h: num(row.errs),
-			warns24h: num(row.warns),
-			lastAt: num(row.last_warn_err_at ?? row.last_any_at ?? 0),
-			diskBytes: this.ctx.storage.sql.databaseSize,
-			totalEntries: num(row.cnt),
+			errors24h: countSince(DaemonLogLevel.ERROR),
+			warns24h: countSince(DaemonLogLevel.WARN),
+			lastAt: lastWarnOrErr > 0 ? lastWarnOrErr : newestAt(),
+			diskBytes: sql.databaseSize,
 		};
 	}
 
@@ -245,7 +376,7 @@ export class WorkerDO extends DurableObject<Env> {
 	}): Promise<{ ackedSeq: number }> {
 		const nowMs = params.nowMs ?? Date.now();
 		let ackedSeq = 0;
-		this.ctx.storage.transactionSync(() => {
+		this.transaction(() => {
 			if (params.nodeId) this.setMeta("node_id", params.nodeId);
 			if (params.host) this.setMeta("hostname", params.host);
 			this.setMeta("has_streamed_logs", "1");
@@ -350,26 +481,31 @@ export class WorkerDO extends DurableObject<Env> {
 		return { hasStreamedLogs: true, entries, summary, truncated };
 	}
 
-	logSummary(nowMs = Date.now()): WorkerLogSummaryDTO {
-		return this.readLogSummary(nowMs);
+	cockpit(params: { nowMs: number; eventLimit: number }): WorkerCockpitDTO {
+		const key = `${this.dataVersion}:${Math.floor(params.nowMs / (SAMPLE_SECONDS * 1000))}:${params.eventLimit}`;
+		if (this.cockpitMemo?.key === key) return this.cockpitMemo.value;
+		const value: WorkerCockpitDTO = {
+			series: nodeSeries(this.samplesSince(params.nowMs - 24 * 3600_000), params.nowMs),
+			events: this.recentEvents({ limit: params.eventLimit }),
+			logSummary: this.readLogSummary(params.nowMs),
+		};
+		this.cockpitMemo = { key, value };
+		return value;
 	}
 
 	async recordSample(params: {
 		nodeId: string;
 		host: string;
-		sample: Omit<SampleRow, "node">;
+		sample: WorkerSample;
 		nowMs?: number;
 	}): Promise<void> {
 		const s = params.sample;
-		this.ctx.storage.transactionSync(() => {
+		this.transaction(() => {
 			if (params.nodeId) this.setMeta("node_id", params.nodeId);
 			if (params.host) this.setMeta("hostname", params.host);
 			this.sql.exec(
-				`INSERT OR REPLACE INTO worker_samples (
-					t, cpu, memory, psi, cpu_psi, holding, running, queued, parked, oom,
-					r2_up, r2_down, r2_puts, r2_gets, r2_fails, r2_wait_ns,
-					peer_given, peer_served, peer_given_bytes, peer_served_bytes
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				`INSERT OR REPLACE INTO worker_samples (${SAMPLE_COLUMNS})
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				s.t,
 				s.cpu,
 				s.memory,
@@ -392,42 +528,19 @@ export class WorkerDO extends DurableObject<Env> {
 				s.peerServedBytes,
 			);
 		});
+		if (this.samples !== null) {
+			// As INSERT OR REPLACE keys them: one sample per t.
+			const at = firstSampleAtOrAfter(this.samples, s.t);
+			if (this.samples[at]?.t === s.t) this.samples[at] = { ...s };
+			else this.samples.splice(at, 0, { ...s });
+			this.forgetSamplesBefore(Date.now() - KEEP_SAMPLES_MS);
+		}
 		await this.ensureAlarm();
 	}
 
-	samplesSince(sinceMs: number): Array<Omit<SampleRow, "node">> {
-		if (!this.hasTable("worker_samples")) return [];
-		return this.ctx.storage.sql
-			.exec(
-				`SELECT t, cpu, memory, psi, cpu_psi, holding, running, queued, parked, oom,
-				        r2_up, r2_down, r2_puts, r2_gets, r2_fails, r2_wait_ns,
-				        peer_given, peer_served, peer_given_bytes, peer_served_bytes
-				 FROM worker_samples WHERE t >= ? ORDER BY t`,
-				sinceMs,
-			)
-			.toArray()
-			.map((r) => ({
-				t: num(r.t),
-				cpu: num(r.cpu),
-				memory: num(r.memory),
-				psi: num(r.psi),
-				cpuPsi: num(r.cpu_psi),
-				holding: num(r.holding) !== 0,
-				running: num(r.running),
-				queued: num(r.queued),
-				parked: num(r.parked),
-				oom: num(r.oom),
-				r2Up: num(r.r2_up),
-				r2Down: num(r.r2_down),
-				r2Puts: num(r.r2_puts),
-				r2Gets: num(r.r2_gets),
-				r2Fails: num(r.r2_fails),
-				r2WaitNs: num(r.r2_wait_ns),
-				peerGiven: num(r.peer_given),
-				peerServed: num(r.peer_served),
-				peerGivenBytes: num(r.peer_given_bytes),
-				peerServedBytes: num(r.peer_served_bytes),
-			}));
+	private samplesSince(sinceMs: number): WorkerSample[] {
+		const kept = this.keptSamples();
+		return kept.slice(firstSampleAtOrAfter(kept, sinceMs));
 	}
 
 	async appendEvents(params: {
@@ -436,7 +549,7 @@ export class WorkerDO extends DurableObject<Env> {
 		events: WorkerEventRecord[];
 	}): Promise<void> {
 		if (params.events.length === 0) return;
-		this.ctx.storage.transactionSync(() => {
+		this.transaction(() => {
 			if (params.nodeId) this.setMeta("node_id", params.nodeId);
 			if (params.host) this.setMeta("hostname", params.host);
 			for (const ev of params.events) {
@@ -535,7 +648,8 @@ export class WorkerDO extends DurableObject<Env> {
 
 	pruneNow(nowMs = Date.now()): void {
 		if (!this.hasTable("worker_meta")) return;
-		this.ctx.storage.transactionSync(() => {
+		this.forgetSamplesBefore(nowMs - KEEP_SAMPLES_MS);
+		this.transaction(() => {
 			this.pruneLogsLocked(nowMs);
 			if (this.hasTable("worker_samples")) {
 				this.sql.exec("DELETE FROM worker_samples WHERE t < ?", nowMs - KEEP_SAMPLES_MS);
@@ -556,8 +670,7 @@ export class WorkerDO extends DurableObject<Env> {
 		this.pruneNow(nowMs);
 		const retiredAt = num(this.getMeta("retired_at") ?? 0);
 		if (retiredAt > 0 && nowMs - retiredAt >= KEEP_DAEMON_LOGS_MS) {
-			await this.ctx.storage.deleteAll();
-			this.schemaReady = false;
+			await this.deleteAll();
 			return;
 		}
 		const hasAnyData =
@@ -601,6 +714,25 @@ export interface WorkerLogQueryResult {
 	entries: DaemonLogEntry[];
 	source: DaemonLogSource;
 	truncated: boolean;
+}
+
+function toClusterEvents(
+	nodeId: string,
+	hostname: string,
+	rows: WorkerEventRecord[],
+): ClusterEvent[] {
+	return rows.map((r) =>
+		create(ClusterEventSchema, {
+			id: big(r.id ?? 0),
+			at: BigInt(r.at),
+			kind: r.kind,
+			nodeId,
+			hostname,
+			text: r.text,
+			ref:
+				r.refType || r.refId ? create(EventRefSchema, { type: r.refType, id: r.refId }) : undefined,
+		}),
+	);
 }
 
 function dtoToLogSource(host: string, dto: WorkerLogSummaryDTO): DaemonLogSource {
@@ -697,26 +829,31 @@ export class WorkerStoreClient {
 		};
 	}
 
-	async logSummary(
-		nodeId: string,
-		host: string,
-		nowMs = Date.now(),
-	): Promise<{ hasStreamedLogs: boolean; source: DaemonLogSource }> {
-		const dto = await this.stub(nodeId).logSummary(nowMs);
-		return {
-			hasStreamedLogs: dto.hasStreamedLogs,
-			source: dtoToLogSource(host, dto),
-		};
-	}
-
 	async recordSample(nodeId: string, host: string, sample: SampleRow): Promise<void> {
 		const { node: _node, ...rest } = sample;
 		await this.stub(nodeId).recordSample({ nodeId, host, sample: rest, nowMs: sample.t });
 	}
 
-	async samplesSince(nodeId: string, sinceMs: number): Promise<SampleRow[]> {
-		const rows = await this.stub(nodeId).samplesSince(sinceMs);
-		return rows.map((r) => ({ ...r, node: nodeId }));
+	/** What a cockpit snapshot shows of the worker. */
+	async cockpit(
+		nodeId: string,
+		hostname: string,
+		nowMs: number,
+		eventLimit: number,
+	): Promise<{
+		series: NodeSeries;
+		events: ClusterEvent[];
+		logs: { hasStreamedLogs: boolean; source: DaemonLogSource };
+	}> {
+		const res = await this.stub(nodeId).cockpit({ nowMs, eventLimit });
+		return {
+			series: res.series,
+			events: toClusterEvents(nodeId, hostname, res.events),
+			logs: {
+				hasStreamedLogs: res.logSummary.hasStreamedLogs,
+				source: dtoToLogSource(hostname, res.logSummary),
+			},
+		};
 	}
 
 	async appendEvents(nodeId: string, host: string, events: WorkerEventRecord[]): Promise<void> {
@@ -729,21 +866,7 @@ export class WorkerStoreClient {
 		hostname: string,
 		opts: { kinds?: string[]; limit: number },
 	): Promise<ClusterEvent[]> {
-		const rows = await this.stub(nodeId).recentEvents(opts);
-		return rows.map((r) =>
-			create(ClusterEventSchema, {
-				id: big(r.id ?? 0),
-				at: BigInt(r.at),
-				kind: r.kind,
-				nodeId,
-				hostname,
-				text: r.text,
-				ref:
-					r.refType || r.refId
-						? create(EventRefSchema, { type: r.refType, id: r.refId })
-						: undefined,
-			}),
-		);
+		return toClusterEvents(nodeId, hostname, await this.stub(nodeId).recentEvents(opts));
 	}
 
 	async markRetired(nodeId: string, atMs: number): Promise<void> {

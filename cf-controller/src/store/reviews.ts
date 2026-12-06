@@ -224,14 +224,18 @@ export class ReviewStore {
 			.toArray()) {
 			active.set(str(r.name), num(r.cnt));
 		}
+		// From the open findings (their partial index, which INDEXED BY names so
+		// a WHERE that drifts from it fails) to their reviews: not every finished
+		// review's every finding, each time the snapshot asks (CROSS JOIN keeps
+		// SQLite to that order).
 		for (const r of this.sql
 			.exec(
 				`SELECT p.name, COUNT(DISTINCT r.id) AS cnt
-				 FROM reviews r
+				 FROM review_findings f INDEXED BY review_findings_open
+				 CROSS JOIN reviews r ON r.id = f.review_id
 				 JOIN projects p ON p.id = r.project_id
-				 JOIN review_findings f ON f.review_id = r.id
-				 WHERE r.state = ?
-				   AND COALESCE(json_extract(f.doc, '$.decision'), 'FINDING_DECISION_OPEN') IN ('FINDING_DECISION_OPEN', 'FINDING_DECISION_UNSPECIFIED')
+				 WHERE CASE WHEN json_valid(f.doc) THEN COALESCE(json_extract(f.doc, '$.decision'), 'FINDING_DECISION_OPEN') ELSE '' END IN ('FINDING_DECISION_OPEN', 'FINDING_DECISION_UNSPECIFIED')
+				   AND r.state = ?
 				 GROUP BY p.name`,
 				stateName(ReviewState.DONE),
 			)

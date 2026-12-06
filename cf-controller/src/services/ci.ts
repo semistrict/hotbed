@@ -732,7 +732,6 @@ export function createCIService(
 	async function archiveCommandLogAndExtractResult(
 		run: CIRunRow,
 		job: CIJobRow,
-		preReadStream?: Awaited<ReturnType<typeof ctrl.commands.readOutputChunks>>,
 	): Promise<{
 		envelope: ExecResultEnvelope | null;
 		logKey: string;
@@ -742,7 +741,7 @@ export function createCIService(
 		if (!job.commandId) {
 			return { envelope: null, logKey: "", bytesRaw: 0, expiresAt: 0 };
 		}
-		const stream = preReadStream ?? (await ctrl.commands.readOutputChunks(job.commandId, 0));
+		const stream = await ctrl.commands.readOutputChunks(job.commandId, 0);
 		if (!stream.hasOutput || stream.chunks.length === 0) {
 			return { envelope: null, logKey: "", bytesRaw: 0, expiresAt: 0 };
 		}
@@ -875,12 +874,12 @@ export function createCIService(
 			// to CommandDO before archiving the log and parsing ::hotbed-ci-result::
 			// (board 16078). Bounded by OUTPUT_EOF_GRACE_MS so a dead worker or a
 			// command that failed before starting never stalls the job forever.
-			const outputStream = await ctrl.commands.readOutputChunks(job.commandId, 0);
+			const output = await ctrl.commands.outputStatus(job.commandId);
 			const endedAtMs = Number(finished.endedAt ?? 0n);
 			const commandStarted =
-				finished.exitCode !== undefined || finished.seconds > 0 || outputStream.hasOutput;
+				finished.exitCode !== undefined || finished.seconds > 0 || output.hasOutput;
 			if (
-				!outputStream.eof &&
+				!output.eof &&
 				commandStarted &&
 				endedAtMs > 0 &&
 				ctrl.now() - endedAtMs < OUTPUT_EOF_GRACE_MS
@@ -888,7 +887,7 @@ export function createCIService(
 				continue;
 			}
 
-			const archived = await archiveCommandLogAndExtractResult(run, job, outputStream);
+			const archived = await archiveCommandLogAndExtractResult(run, job);
 			if (archived.envelope?.sha && !run.sha) {
 				ctrl.store.ci.updateRun(run.id, { sha: archived.envelope.sha });
 				run.sha = archived.envelope.sha;
@@ -1771,16 +1770,40 @@ export function createCIService(
 
 			// 2. Live / ongoing job -> read fast streaming chunks directly from CommandDO!
 			if (job.commandId) {
-				const stream = await ctrl.commands.readOutputChunks(job.commandId, afterOff);
+				const stream = await ctrl.commands.readOutputChunks(job.commandId, afterOff, maxBytes);
 				let total = 0;
 				const parts: Uint8Array[] = [];
 				let nextOff = afterOff;
+				let cut = false;
 				for (const ch of stream.chunks) {
-					if (total >= maxBytes) break;
-					const take = ch.data.subarray(0, Math.min(ch.data.byteLength, maxBytes - total));
+					if (total >= maxBytes) {
+						cut = true;
+						break;
+					}
+					if (ch.nextOffset - ch.offset !== ch.data.byteLength) {
+						// A dropped-bytes marker stands for its whole range, which no
+						// offset can split: it goes on a page of its own if it does not
+						// fit this one, cut to the page should it alone be longer.
+						if (total > 0 && total + ch.data.byteLength > maxBytes) {
+							cut = true;
+							break;
+						}
+						const note = ch.data.subarray(0, maxBytes);
+						parts.push(note);
+						total += note.byteLength;
+						nextOff = ch.nextOffset;
+						continue;
+					}
+					// The chunk holding afterOff starts before it.
+					const data = ch.data.subarray(Math.max(0, nextOff - ch.offset));
+					const take = data.subarray(0, Math.min(data.byteLength, maxBytes - total));
 					parts.push(take);
 					total += take.byteLength;
-					nextOff = ch.offset + take.byteLength;
+					nextOff = Math.max(nextOff, ch.offset) + take.byteLength;
+					if (take.byteLength < data.byteLength) {
+						cut = true;
+						break;
+					}
 				}
 				const merged = new Uint8Array(total);
 				let pos = 0;
@@ -1794,7 +1817,7 @@ export function createCIService(
 					source: "live",
 					text: new TextDecoder().decode(merged),
 					nextOffset: BigInt(nextOff),
-					eof: stream.eof,
+					eof: stream.eof && !cut,
 					totalBytes: BigInt(nextOff),
 					expiresAt: 0n,
 				});
