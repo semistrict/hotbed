@@ -265,11 +265,27 @@ func Rewrite(dir string, cfg Config) error {
 	return nil
 }
 
+// notInitializedError preserves the human-readable ErrNotInitialized message
+// while also matching fs.ErrNotExist via errors.Is so callers checking either
+// sentinel treat a missing hotbed.json as uninitialized (board 16297).
+type notInitializedError struct {
+	dir string
+	err error
+}
+
+func (e notInitializedError) Error() string {
+	return e.dir + ": " + ErrNotInitialized.Error()
+}
+
+func (e notInitializedError) Unwrap() []error {
+	return []error{ErrNotInitialized, e.err}
+}
+
 // Load reads dir's config.
 func Load(dir string) (Config, error) {
 	b, err := os.ReadFile(filepath.Join(dir, configName))
 	if errors.Is(err, fs.ErrNotExist) {
-		return Config{}, fmt.Errorf("%s: %w", dir, ErrNotInitialized)
+		return Config{}, notInitializedError{dir: dir, err: err}
 	}
 	if err != nil {
 		return Config{}, fmt.Errorf("read config: %w", err)

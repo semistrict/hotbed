@@ -107,7 +107,7 @@ func GetStatus(_ context.Context, dir string) (Status, error) {
 	}
 	p := macworker.NewPaths(baseDir)
 	cfg, err := statedir.Load(p.Worker)
-	if errors.Is(err, fs.ErrNotExist) || (err == nil && cfg.Worker == nil) {
+	if errors.Is(err, statedir.ErrNotInitialized) || (err == nil && cfg.Worker == nil) {
 		return Status{}, api.Errorf(api.CodeNotInitialized, "no worker in %s", p.Worker).
 			WithSuggestion("hotbed worker init CONTROLLER")
 	}
@@ -257,7 +257,7 @@ func LocalWorker(dir string) (LocalWorkerSocket, error) {
 		return LocalWorkerSocket{}, err
 	}
 	cfg, err := statedir.Load(macworker.NewPaths(baseDir).Worker)
-	if errors.Is(err, fs.ErrNotExist) {
+	if errors.Is(err, statedir.ErrNotInitialized) {
 		return LocalWorkerSocket{}, nil
 	}
 	if err != nil || cfg.Worker == nil {
@@ -277,7 +277,7 @@ func joinedControllerFor(dir string) (string, error) {
 // joinedController is the controller the worker in baseDir joined.
 func joinedController(baseDir string) (string, error) {
 	cfg, err := statedir.Load(macworker.NewPaths(baseDir).Worker)
-	if errors.Is(err, fs.ErrNotExist) {
+	if errors.Is(err, statedir.ErrNotInitialized) {
 		return "", nil
 	}
 	if err != nil || cfg.Worker == nil {

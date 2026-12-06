@@ -5,9 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"path/filepath"
 	"testing"
 
 	"github.com/semistrict/hotbed/internal/api"
+	"github.com/semistrict/hotbed/internal/cliauth"
 	"github.com/semistrict/hotbed/internal/httpx"
 )
 
@@ -85,5 +87,23 @@ func TestInterruptedExits130(t *testing.T) {
 	}
 	if stdout.Len() != 0 || stderr.Len() != 0 {
 		t.Errorf("want no output on interrupt, got stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+}
+
+// Regression test for board 16297: when a machine has logged in via `hotbed
+// login` and has never joined as a worker, localController must fall back to
+// the login default controller instead of failing with ErrNotInitialized.
+func TestLocalControllerUsesLoginDefaultWithoutWorker(t *testing.T) {
+	hotbedDir := filepath.Join(t.TempDir(), ".hotbed")
+	const want = "https://hotbed.semistrict.com"
+	if err := cliauth.SaveCredentials(hotbedDir, want, cliauth.Credentials{AccessToken: "tok-test"}, true); err != nil {
+		t.Fatalf("SaveCredentials: %v", err)
+	}
+	got, err := localControllerIn(func(string) string { return "" }, hotbedDir, func() (string, error) { return hotbedDir, nil })
+	if err != nil {
+		t.Fatalf("localControllerIn: %v", err)
+	}
+	if got != want {
+		t.Fatalf("localControllerIn = %q, want %q", got, want)
 	}
 }

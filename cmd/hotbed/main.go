@@ -134,17 +134,21 @@ func cacheDir() string {
 // HOTBED_CONTROLLER, the controller `hotbed worker init` joined it to, or the
 // default controller recorded by `hotbed login`.
 func localController(getenv func(string) string) (string, error) {
+	return localControllerIn(getenv, "", defaultHotbedDir)
+}
+
+func localControllerIn(getenv func(string) string, workerDir string, authDir func() (string, error)) (string, error) {
 	if addr := getenv("HOTBED_CONTROLLER"); addr != "" {
 		return addr, nil
 	}
-	addr, err := setup.JoinedController("")
+	addr, err := setup.JoinedController(workerDir)
 	if err != nil {
 		return "", err
 	}
 	if addr != "" {
 		return addr, nil
 	}
-	if dir, derr := defaultHotbedDir(); derr == nil {
+	if dir, derr := authDir(); derr == nil {
 		if def := cliauth.DefaultController(dir); def != "" {
 			return def, nil
 		}
