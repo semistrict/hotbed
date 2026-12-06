@@ -903,3 +903,23 @@ func TestStartByHandGoesPastTheNodesHolds(t *testing.T) {
 		t.Errorf("starting a measurement: err = %v, want CodeConflict, a measurement", err)
 	}
 }
+
+func TestAttachedVMCommandReservesDefaultMemory(t *testing.T) {
+	e, _, _, _ := parkEngine(t)
+	e.mu.Lock()
+	e.workspaces["w-chroot"] = &workspace{rec: &pb.WorkspaceRecord{Workspace: &pb.Workspace{Id: "w-chroot", Runtime: "cladefs", State: idle}}}
+	e.workspaces["w-vm"] = &workspace{rec: &pb.WorkspaceRecord{Workspace: &pb.Workspace{Id: "w-vm", Runtime: "vm", State: idle}}}
+	e.vmWorkspaces.Store("w-vm", struct{}{})
+	attachedChroot := e.newCommand(&pb.CommandRecord{Command: &pb.Command{Id: "c-chroot", WorkspaceId: "w-chroot", Runtime: "cladefs", Attached: true, State: running}})
+	attachedVM := e.newCommand(&pb.CommandRecord{Command: &pb.Command{Id: "c-vm", WorkspaceId: "w-vm", Runtime: "vm", Attached: true, State: running}})
+	gotChroot := e.reservation(attachedChroot)
+	gotVM := e.reservation(attachedVM)
+	e.mu.Unlock()
+
+	if gotChroot != quickReservation {
+		t.Fatalf("attached chroot reservation = %d, want quickReservation %d", gotChroot, quickReservation)
+	}
+	if gotVM != defaultReservation {
+		t.Fatalf("attached VM reservation = %d, want defaultReservation %d (board 16511)", gotVM, defaultReservation)
+	}
+}

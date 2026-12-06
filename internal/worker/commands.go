@@ -697,7 +697,7 @@ func (e *Engine) reservation(c *command) int64 {
 	case base > 0:
 	case c.cmd().GetEstimate().GetMemoryBytes() > 0:
 		base = min(c.cmd().GetEstimate().GetMemoryBytes(), e.admitLimit())
-	case c.cmd().Attached:
+	case c.cmd().Attached && e.commandRuntime(c) != runtime.KindVM:
 		base = min(quickReservation, e.admitLimit())
 	default:
 		base = min(defaultReservation, e.admitLimit())

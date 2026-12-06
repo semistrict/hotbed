@@ -65,6 +65,7 @@ import {
 import { canonicalRemote } from "../gitops.ts";
 import { randomHex } from "../ids.ts";
 import { hostedProject, listedProject } from "../project-scope.ts";
+import { DEFAULT_VM_MEMORY_ESTIMATE_BYTES } from "../placement.ts";
 import type { CIBlobRow, CIJobOverrides, CIJobRow, CIRunRow, CIWorkflowRow } from "../store/ci.ts";
 import type { WorkspaceHelpers } from "./workspaces.ts";
 
@@ -77,11 +78,6 @@ const MAX_LAUNCHES_PER_TICK = 1;
 const LAUNCH_TIMEOUT_MS = 120_000;
 const RETRY_BACKOFF_MS = 15_000;
 const OUTPUT_EOF_GRACE_MS = 30_000;
-// Baseline memory estimate for a fresh VM CI job with no prior finished command
-// history: small enough to fit solo on an 8 GiB node, large enough that
-// placement and worker memory-reserved admission avoid packing 3+ unknown CI
-// VMs simultaneously onto a small node when larger nodes are free.
-const DEFAULT_CI_VM_MEMORY_ESTIMATE_BYTES = 4n * 1024n * 1024n * 1024n;
 // Minimum memory estimate after a recent VM SIGKILL/OOM kill so retries route
 // away from small-RAM nodes (e.g. 8 GiB ubu2) onto larger hosts.
 const OOM_ESCALATED_CI_VM_MEMORY_FLOOR_BYTES = 10n * 1024n * 1024n * 1024n;
@@ -504,7 +500,7 @@ export function createCIService(
 		if (overrides.vmMemoryBytes && overrides.vmMemoryBytes > 0) {
 			return { memoryBytes: BigInt(overrides.vmMemoryBytes), source: "given" };
 		}
-		const vmFloor = runtime !== "host" ? DEFAULT_CI_VM_MEMORY_ESTIMATE_BYTES : 0n;
+		const vmFloor = runtime !== "host" ? DEFAULT_VM_MEMORY_ESTIMATE_BYTES : 0n;
 		const recent = ctrl.store.ci.recentCompletedJobCommandIds?.(
 			run.project,
 			run.workflowName,

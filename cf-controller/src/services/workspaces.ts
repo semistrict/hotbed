@@ -102,6 +102,7 @@ import {
 	buildCandidates,
 	buildPlacementDecision,
 	chooseCandidate,
+	DEFAULT_VM_MEMORY_ESTIMATE_BYTES,
 	type Candidate,
 	type NodeView,
 } from "../placement.ts";
@@ -194,11 +195,22 @@ function passOver(err: unknown): boolean {
 	);
 }
 
-/** req, its placement carrying the disk a new workspace of its project is expected to need. */
-function withDiskEstimate(req: CreateWorkspaceRequest, est: bigint): CreateWorkspaceRequest {
+/** req, its placement carrying the disk and baseline VM memory a new workspace is expected to need. */
+function withWorkspaceEstimates(
+	req: CreateWorkspaceRequest,
+	diskEst: bigint,
+	defaultVMMem: bigint,
+): CreateWorkspaceRequest {
 	const out = clone(CreateWorkspaceRequestSchema, req);
 	const placement = out.placement ?? create(PlacementSchema);
-	placement.diskEstimateBytes = est;
+	placement.diskEstimateBytes = diskEst;
+	if (
+		defaultVMMem > 0n &&
+		placement.memoryLowBytes === 0n &&
+		placement.memoryEstimateBytes === 0n
+	) {
+		placement.memoryEstimateBytes = defaultVMMem;
+	}
 	out.placement = placement;
 	return out;
 }
@@ -1007,7 +1019,17 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 		queueDeadlineMs?: number,
 	): Promise<Workspace> {
 		const requestedRt = reqIn.placement?.runtime || reqIn.runtime || "";
-		const req = withDiskEstimate(reqIn, ctrl.store.workspaces.diskEstimate(sess.project));
+		const mayUseVM =
+			requestedRt === "vm" ||
+			(requestedRt === "" &&
+				(ctrl.store.fleet?.list?.() ?? []).some((nr) =>
+					(nr.hb?.resources?.runtimes ?? nr.node.resources?.runtimes ?? []).includes("vm"),
+				));
+		const req = withWorkspaceEstimates(
+			reqIn,
+			ctrl.store.workspaces.diskEstimate(sess.project),
+			mayUseVM ? DEFAULT_VM_MEMORY_ESTIMATE_BYTES : 0n,
+		);
 		let reusableCaptureWsId = "";
 		if (req.resumeCapture) {
 			if (req.noCapture || req.fresh || req.fromSnapshot || req.placement?.bench) {

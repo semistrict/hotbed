@@ -23,6 +23,7 @@ import {
 	candidateParts,
 	candidateUnfit,
 	chooseCandidate,
+	DEFAULT_VM_MEMORY_ESTIMATE_BYTES,
 	cpuCount,
 } from "../src/placement.ts";
 
@@ -934,5 +935,54 @@ describe("memory-full placement and headroom", () => {
 			waitForCapacity: true,
 		});
 		expect(res.chosen?.host).toBe("vultr-cdg-e019");
+	});
+
+	// Board 16511: an interactive VM run without --mem landed on 8.1 GiB ubu2
+	// alongside an active 4 GiB CI VM and got OOM-SIGKILLed. With the 4 GiB
+	// default VM memory estimate, idle ubu2 still takes 1 VM solo, while a busy
+	// ubu2 steers the second VM onto larger hosts.
+	it("steers a default-estimate VM away from a busy 8 GiB node onto larger hosts", () => {
+		const p = create(PlacementSchema, { memoryEstimateBytes: DEFAULT_VM_MEMORY_ESTIMATE_BYTES });
+		const ubu2Idle = vmNode({
+			host: "ubu2",
+			cpus: 8,
+			cpuBusy: 0.05,
+			running: 0,
+			ram: 8n * GiB + 70n * 1024n * 1024n,
+			free: 8n * GiB + 70n * 1024n * 1024n,
+		});
+		expect(candidateParts(ubu2Idle, p).some((pt) => pt.name === "memory-headroom")).toBe(false);
+		expect(candidateHasCapacity(ubu2Idle, p)).toBe(true);
+
+		const ubu2Busy = vmNode({
+			host: "ubu2",
+			cpus: 8,
+			cpuBusy: 0.15,
+			running: 1,
+			ram: 8n * GiB + 70n * 1024n * 1024n,
+			free: 4n * GiB + 70n * 1024n * 1024n,
+		});
+		const ubu1 = vmNode({
+			host: "ubu1",
+			cpus: 16,
+			cpuBusy: 0.37,
+			running: 1,
+			ram: 18n * GiB,
+			free: 14n * GiB,
+		});
+		const vultr = vmNode({
+			host: "vultr-cdg-e019",
+			cpus: 48,
+			cpuBusy: 0.51,
+			running: 6,
+			ram: 251n * GiB,
+			free: 180n * GiB,
+		});
+
+		expect(candidateParts(ubu2Busy, p).some((pt) => pt.name === "memory-headroom")).toBe(true);
+		const chosen = chooseCandidate([ubu2Busy, ubu1, vultr], p, [], true, {
+			waitForCapacity: true,
+		});
+		expect(chosen.chosen?.host).not.toBe("ubu2");
 	});
 });

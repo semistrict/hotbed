@@ -33,6 +33,10 @@ const RECONNECTING_COST = 5;
 const SCARCE_ARCH_COST = 1.5;
 export const FULL_RAM_FRAC = 0.95; // mirrors internal/worker/engine.go fullAt
 export const RACE_COST_MARGIN = 0.35;
+// Baseline memory estimate for a VM workspace/job when the caller omitted
+// --mem/--mem-low: fits solo on an 8 GiB host (e.g. ubu2) with zero penalty,
+// while steering a second concurrent VM onto larger hosts instead of OOMing.
+export const DEFAULT_VM_MEMORY_ESTIMATE_BYTES = 4n * 1024n * 1024n * 1024n;
 
 export interface ArchPreference {
 	arch: string;
