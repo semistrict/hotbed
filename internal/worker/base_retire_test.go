@@ -91,6 +91,10 @@ func (f *fakeRetireCladefsClient) DropCell(_ context.Context, req *cladefsdv1.Dr
 	return &cladefsdv1.DropCellResponse{}, nil
 }
 
+func (f *fakeRetireCladefsClient) AbortEphemeralPromotion(_ context.Context, _ *cladefsdv1.AbortEphemeralPromotionRequest, _ ...grpc.CallOption) (*cladefsdv1.AbortEphemeralPromotionResponse, error) {
+	return nil, status.Error(codes.NotFound, "no promotion")
+}
+
 // GetStats answers the incarnation each heartbeat follows (cladefsdLink.sync).
 func (f *fakeRetireCladefsClient) GetStats(context.Context, *cladefsdv1.GetStatsRequest, ...grpc.CallOption) (*cladefsdv1.GetStatsResponse, error) {
 	return &cladefsdv1.GetStatsResponse{}, nil

@@ -635,8 +635,10 @@ func (c *cladefsCore) takePreparedPromotion(tenant, cell uint64) bool {
 // deleteWorkspaceCell deletes a workspace's ephemeral cell, aborting any active
 // PrepareEphemeralPromotion first (cladefsd's guard_delete refuses DeleteCell
 // with EBUSY while an active promotion entry exists). If DeleteCell still hits
-// ErrBusy (e.g. worker restarted while cladefsd retained an active promotion),
-// it aborts the promotion and retries DeleteCell once.
+// deleteWorkspaceCell deletes a workspace's ephemeral cladefs cell. It aborts
+// any prepared promotion first, and retries transient storage.ErrBusy (e.g.
+// while cladefsd finishes closing the VM's cell session right after stop, or if
+// a worker restart left an active promotion).
 func (c *cladefsCore) deleteWorkspaceCell(ctx context.Context, tenant, cell uint64) error {
 	st := c.currentStore()
 	if st == nil || cell == 0 {
@@ -648,10 +650,28 @@ func (c *cladefsCore) deleteWorkspaceCell(ctx context.Context, tenant, cell uint
 			slog.Warn("abort ephemeral promotion before cell delete failed", "tenant", tenant, "cell", cell, "err", err)
 		}
 	}
-	err := st.DeleteCell(ctx, tenant, cell)
-	if errors.Is(err, storage.ErrBusy) && !wasPrepared {
-		if aerr := st.AbortEphemeralPromotion(ctx, tenant, cell); aerr == nil {
-			err = st.DeleteCell(ctx, tenant, cell)
+	aborted := wasPrepared
+	backoff := 25 * time.Millisecond
+	var err error
+	for attempt := range 8 {
+		err = st.DeleteCell(ctx, tenant, cell)
+		if err == nil || !errors.Is(err, storage.ErrBusy) {
+			return err
+		}
+		if !aborted {
+			aborted = true
+			if aerr := st.AbortEphemeralPromotion(ctx, tenant, cell); aerr == nil {
+				continue
+			}
+		}
+		if attempt == 7 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(backoff):
+			backoff *= 2
 		}
 	}
 	return err
@@ -2268,15 +2288,24 @@ func (e *Engine) CaptureWorkspaceBase(ctx context.Context, req *pb.CaptureWorksp
 }
 
 // dropCladefsWorkspace stops what runs workspace id and deletes its cell.
+// Once a workspace is committed to release/drop, cleanup detaches from caller
+// cancellation with bounded timeouts so a canceled ReleaseWorkspace RPC (e.g.
+// client timeout or tunnel reconnect during deploy) never aborts VM teardown or
+// skips DeleteWorkspace and orphans the workspace's cladefs cell.
 func (e *Engine) dropCladefsWorkspace(ctx context.Context, b cladefsBackend, id string) {
+	base := context.WithoutCancel(ctx)
 	if e.usesRuntime(id) {
-		if err := e.cfg.Runtime.Teardown(ctx, id); err != nil {
+		tctx, cancel := context.WithTimeout(base, 3*time.Minute)
+		if err := e.cfg.Runtime.Teardown(tctx, id); err != nil {
 			slog.Warn("tear down a workspace's runtime", "workspace", id, "err", err)
 		}
+		cancel()
 	}
-	if err := b.DeleteWorkspace(ctx, id); err != nil {
+	dctx, cancel := context.WithTimeout(base, 30*time.Second)
+	if err := b.DeleteWorkspace(dctx, id); err != nil {
 		slog.Warn("delete a workspace's cladefs cell", "workspace", id, "err", err)
 	}
+	cancel()
 }
 
 // PrepareSnapshot pre-copies sealed extents of a live ephemeral workspace cell

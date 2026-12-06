@@ -301,3 +301,80 @@ func TestProjectBaseIsTheNodesWhileItPrepares(t *testing.T) {
 		})
 	}
 }
+
+type ctxCheckRuntime struct {
+	*runtime.GuestRuntime
+	called      bool
+	ctxErr      error
+	hasDeadline bool
+}
+
+func (r *ctxCheckRuntime) Teardown(ctx context.Context, _ string) error {
+	r.called = true
+	r.ctxErr = ctx.Err()
+	_, r.hasDeadline = ctx.Deadline()
+	return nil
+}
+
+type ctxCheckDropBackend struct {
+	cladefsBackend
+	called      bool
+	ctxErr      error
+	hasDeadline bool
+}
+
+func (b *ctxCheckDropBackend) DeleteWorkspace(ctx context.Context, _ string) error {
+	b.called = true
+	b.ctxErr = ctx.Err()
+	_, b.hasDeadline = ctx.Deadline()
+	return nil
+}
+
+// Regression test: a canceled ReleaseWorkspace RPC context (e.g. tunnel
+// reconnect or caller timeout) must not abort VM teardown or skip deleting
+// the workspace's cladefs cell and orphan it on disk.
+func TestDropCladefsWorkspaceDetachesFromCallerCancel(t *testing.T) {
+	eng, _, _, now := newLifecycleTestEngine(t)
+	rt := &ctxCheckRuntime{GuestRuntime: runtime.NewGuestRuntime(nil)}
+	eng.cfg.Runtime = rt
+	eng.mu.Lock()
+	eng.workspaces["ws-drop"] = &workspace{rec: &pb.WorkspaceRecord{Workspace: &pb.Workspace{
+		Id: "ws-drop", Project: "demo", State: idle, Runtime: runtime.KindVM, LastActiveAt: now.UnixMilli(),
+	}}}
+	eng.mu.Unlock()
+
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	backend := &ctxCheckDropBackend{}
+	eng.dropCladefsWorkspace(canceledCtx, backend, "ws-drop")
+
+	if !rt.called || rt.ctxErr != nil || !rt.hasDeadline {
+		t.Fatalf("Teardown(called=%v, ctxErr=%v, hasDeadline=%v), want called with live bounded ctx", rt.called, rt.ctxErr, rt.hasDeadline)
+	}
+	if !backend.called || backend.ctxErr != nil || !backend.hasDeadline {
+		t.Fatalf("DeleteWorkspace(called=%v, ctxErr=%v, hasDeadline=%v), want called with live bounded ctx", backend.called, backend.ctxErr, backend.hasDeadline)
+	}
+}
+
+// Regression test: transient EBUSY right after a VM stops (while cladefsd
+// finishes closing the cell session) must be retried instead of leaking the cell.
+func TestDeleteWorkspaceCellRetriesTransientBusy(t *testing.T) {
+	attempts := 0
+	api := &fakeRetireCladefsClient{
+		deleteErr: func(*cladefsdv1.DeleteCellRequest) error {
+			attempts++
+			if attempts <= 2 {
+				return syscall.EBUSY
+			}
+			return nil
+		},
+	}
+	core := newTestCladefsCore(t, runtime.KindVM, t.TempDir(), api)
+	if err := core.deleteWorkspaceCell(t.Context(), 0, 42); err != nil {
+		t.Fatalf("deleteWorkspaceCell: %v", err)
+	}
+	if attempts != 3 {
+		t.Fatalf("DeleteCell attempts = %d, want 3 (2 EBUSY + 1 success)", attempts)
+	}
+}

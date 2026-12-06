@@ -614,9 +614,11 @@ func (e *Engine) ReleaseWorkspace(ctx context.Context, id string) (retErr error)
 		e.dropCladefsWorkspace(ctx, b, id)
 		vol = "" // its cladefs cell is deleted directly; it has no ZFS/btrfs volume
 	} else if e.usesRuntime(id) {
-		if err := e.cfg.Runtime.Teardown(ctx, id); err != nil {
+		tctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Minute)
+		if err := e.cfg.Runtime.Teardown(tctx, id); err != nil {
 			slog.Warn("teardown workspace runtime on release", "workspace", id, "err", err)
 		}
+		cancel()
 	}
 
 	freed := true
