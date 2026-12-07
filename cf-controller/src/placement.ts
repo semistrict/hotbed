@@ -443,6 +443,10 @@ export function candidateUnfit(
 	if (memLow > c.ram) {
 		return `${c.host} has ${c.ram} bytes of RAM, less than the ${memLow} guaranteed (--mem-low)`;
 	}
+	const memEst = p?.memoryEstimateBytes ?? 0n;
+	if (c.ram > 0n && memEst > c.ram) {
+		return `${c.host} has ${formatMemBytes(c.ram)} of RAM, less than the ${formatMemBytes(memEst)} requested (--mem)`;
+	}
 	const vmCpus = p?.vmCpus ?? 0;
 	if (p?.bench && vmCpus > benchCpus) {
 		return `${c.host} has ${benchCpus} measurement CPUs, fewer than the ${vmCpus} its VM asks, a vCPU on each (--bench --vm-cpus)`;
@@ -687,8 +691,59 @@ export interface ChooseResult {
 	/** True when multiple fit nodes exist, waitForCapacity is set, and all are currently saturated. */
 	allBusy?: boolean;
 	busyHosts?: string[];
+	/** Per-node explanation of why each eligible (and ruled-out) node cannot admit the run now. */
+	busyReasons?: string[];
 	why: string;
 	err?: HotbedError;
+}
+
+function formatMemBytes(bytes: bigint): string {
+	if (bytes <= 0n) return "0 B";
+	const gib = 1024 * 1024 * 1024;
+	const mib = 1024 * 1024;
+	const n = Number(bytes);
+	if (n >= gib) return `${(n / gib).toFixed(1)} GiB`;
+	if (n >= mib) return `${Math.round(n / mib)} MiB`;
+	return `${bytes} B`;
+}
+
+function candidateBusyReason(c: Candidate, p: Placement | undefined, fit: Candidate[]): string {
+	const reasons: string[] = [];
+	if (!c.tunnelConnected) {
+		reasons.push("tunnel disconnected");
+	}
+	if (c.mineBusy) {
+		reasons.push("session workspace is busy");
+	}
+	if (c.admission?.holding) {
+		for (const s of c.admission.signals) {
+			if (s.holding && (s.name !== "cpu-pressure" || !p?.bench)) {
+				reasons.push(s.detail ? `holding on ${s.name} (${s.detail})` : `holding on ${s.name}`);
+			}
+		}
+	}
+	if (c.parked > 0) {
+		reasons.push(`${c.parked} parked for memory`);
+	}
+	if (candidateMemoryShort(c, p, fit)) {
+		const need = candidateMemoryNeed(c, p);
+		const room = candidateMemoryRoom(c);
+		if (need > 0n) {
+			reasons.push(
+				`needs ${formatMemBytes(need)} memory, ${formatMemBytes(room)} usable free of ${formatMemBytes(c.ram)}`,
+			);
+		} else {
+			reasons.push(`RAM full (${formatMemBytes(c.ram)})`);
+		}
+	}
+	if (candidateDiskShort(c, p)) {
+		const need = candidateDiskNeed(c, p);
+		reasons.push(`needs ${formatMemBytes(need)} disk, ${formatMemBytes(c.diskRoom ?? 0n)} free`);
+	}
+	if (reasons.length === 0 && c.free <= 0n && c.ram > 0n) {
+		reasons.push(`RAM full (${formatMemBytes(c.ram)})`);
+	}
+	return reasons.length > 0 ? reasons.join("; ") : "currently full";
 }
 
 function pickFromFit(
@@ -721,6 +776,7 @@ function pickFromFit(
 		return {
 			allBusy: true,
 			busyHosts: ranked.map((c) => c.host),
+			busyReasons: ranked.map((c) => `${c.host}: ${candidateBusyReason(c, p, fit)}`),
 			why: "",
 		};
 	}
@@ -735,6 +791,7 @@ function pickFromFit(
 		return {
 			allBusy: true,
 			busyHosts: ranked.map((c) => c.host),
+			busyReasons: ranked.map((c) => `${c.host}: ${candidateBusyReason(c, p, fit)}`),
 			why: "",
 		};
 	}
@@ -786,7 +843,7 @@ export function chooseCandidate(
 	if (allFit.length === 0) {
 		return { why: "", err: refusal(scope, p, hosts, false, reqCap) };
 	}
-	return pickFromFit(
+	const res = pickFromFit(
 		allFit,
 		p,
 		p?.node ? "the node asked for" : "the least costly node",
@@ -794,6 +851,16 @@ export function chooseCandidate(
 		waitForCapacity,
 		archPref,
 	);
+	if (res.allBusy) {
+		const unfitReasons = scope
+			.filter((c) => !allFit.includes(c))
+			.map((c) => candidateUnfit(c, p, hosts, reqCap))
+			.filter(Boolean);
+		if (unfitReasons.length > 0) {
+			res.busyReasons = [...(res.busyReasons ?? []), ...unfitReasons];
+		}
+	}
+	return res;
 }
 
 export function buildPlacementDecision(

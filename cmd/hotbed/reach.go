@@ -159,6 +159,7 @@ var maxQueueWait = 15 * time.Minute
 // and total time spent queueing is bounded by maxQueueWait.
 func createQueued(ctx context.Context, d deps, ws hotbedv1connect.WorkspaceServiceClient, req *pb.CreateWorkspaceRequest) (*pb.Workspace, error) {
 	saidBusy := false
+	lastBusyMsg := ""
 	var queueDeadline time.Time
 	if maxQueueWait > 0 {
 		queueDeadline = time.Now().Add(maxQueueWait)
@@ -195,10 +196,11 @@ func createQueued(ctx context.Context, d deps, ws hotbedv1connect.WorkspaceServi
 		if !queueDeadline.IsZero() && !time.Now().Before(queueDeadline) {
 			return nil, api.QueueExpired("its workspace", api.QueueExpiredPrefix)
 		}
-		if !saidBusy {
-			fmt.Fprintf(d.stderr, "hotbed: %s\n", api.FromConnect(err).Message)
-			saidBusy = true
+		if msg := api.FromConnect(err).Message; msg != lastBusyMsg {
+			fmt.Fprintf(d.stderr, "hotbed: %s\n", msg)
+			lastBusyMsg = msg
 		}
+		saidBusy = true
 	}
 }
 

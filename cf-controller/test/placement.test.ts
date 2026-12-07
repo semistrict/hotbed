@@ -875,7 +875,7 @@ describe("memory-full placement and headroom", () => {
 		expect(reuse.chosen?.host).toBe("ubu1");
 	});
 
-	it("avoids an idle undersized node when a larger fit node exists, without deadlocking when pinned", () => {
+	it("rules out undersized nodes for --mem and fails fast when no node has enough RAM (board 16676)", () => {
 		const p = create(PlacementSchema, { memoryEstimateBytes: 16n * GiB });
 		const ubu2SmallIdle = vmNode({
 			host: "ubu2",
@@ -892,17 +892,26 @@ describe("memory-full placement and headroom", () => {
 			free: 10n * GiB, // temporarily short of 16 GiB, but has 251 GiB total
 		});
 
-		// With vultr in fit, detached waits for vultr rather than forking a 16 GiB job onto 8 GiB ubu2.
+		// With vultr in fit, ubu2 is unfit (8 GiB < 16 GiB) and detached waits for vultr
+		// with per-node reasons for both the temporarily full node and the ruled-out node.
 		const multi = chooseCandidate([ubu2SmallIdle, vultrBusy], p, [], true, {
 			waitForCapacity: false,
 		});
 		expect(multi.allBusy).toBe(true);
 		expect(multi.chosen).toBeUndefined();
+		expect(multi.busyHosts).toEqual(["vultr-cdg-e019"]);
+		expect(
+			multi.busyReasons?.some((r) => r.includes("vultr-cdg-e019") && r.includes("16.0 GiB")),
+		).toBe(true);
+		expect(multi.busyReasons?.some((r) => r.includes("ubu2") && r.includes("--mem"))).toBe(true);
 
-		// When ubu2 is the ONLY fit node (e.g. pinned --node ubu2), do not deadlock an idle node.
+		// When no node in the fleet has enough total RAM for --mem, fail at once instead of waiting.
 		const solo = chooseCandidate([ubu2SmallIdle], p, [], true, { waitForCapacity: false });
 		expect(solo.allBusy).toBeUndefined();
-		expect(solo.chosen?.host).toBe("ubu2");
+		expect(solo.chosen).toBeUndefined();
+		expect(solo.err?.message).toContain(
+			"ubu2 has 8.0 GiB of RAM, less than the 16.0 GiB requested (--mem)",
+		);
 	});
 
 	// Placement 23627 (16114-verify-d3pa): a 16 GiB job chose nearly-full 18.5 GiB

@@ -422,4 +422,53 @@ func TestCreateQueuedCancelsAfterMaxQueueWait(t *testing.T) {
 	if !strings.Contains(stderr.String(), "all eligible nodes are currently full") {
 		t.Errorf("stderr = %q, want busy wait notice", stderr.String())
 	}
+	if count := strings.Count(stderr.String(), "all eligible nodes are currently full"); count != 1 {
+		t.Errorf("stderr printed busy notice %d times, want 1 deduplicated notice", count)
+	}
+}
+
+type changingBusyWorkspaceClient struct {
+	hotbedv1connect.WorkspaceServiceClient
+	msgs []string
+	i    int
+}
+
+func (c *changingBusyWorkspaceClient) CreateWorkspace(context.Context, *pb.CreateWorkspaceRequest) (*pb.Workspace, error) {
+	if c.i >= len(c.msgs) {
+		return &pb.Workspace{Id: "ws-ready", NodeId: "n1", Node: "ubu1"}, nil
+	}
+	msg := c.msgs[c.i]
+	c.i++
+	return nil, api.ToConnect(&api.Error{
+		Code:      api.CodeNodesBusy,
+		Message:   msg,
+		Retryable: true,
+	})
+}
+
+func TestCreateQueuedPrintsUpdatedBusyReasons(t *testing.T) {
+	var stderr bytes.Buffer
+	client := &changingBusyWorkspaceClient{
+		msgs: []string{
+			"all eligible nodes are currently full; queued at controller, waiting for capacity:\n  mac: needs 16.0 GiB memory, 11.1 GiB usable free of 18.0 GiB",
+			"all eligible nodes are currently full; queued at controller, waiting for capacity:\n  mac: needs 16.0 GiB memory, 11.1 GiB usable free of 18.0 GiB",
+			"all eligible nodes are currently full; queued at controller, waiting for capacity:\n  mac: holding on cladefs-memory",
+		},
+	}
+	ws, err := createQueued(t.Context(), deps{stderr: &stderr}, client, &pb.CreateWorkspaceRequest{
+		SessionId: "busy-owl",
+	})
+	if err != nil {
+		t.Fatalf("createQueued failed: %v", err)
+	}
+	if ws.Id != "ws-ready" {
+		t.Fatalf("ws.Id = %q, want ws-ready", ws.Id)
+	}
+	got := stderr.String()
+	if c := strings.Count(got, "needs 16.0 GiB memory"); c != 1 {
+		t.Errorf("first busy reason printed %d times, want 1:\n%s", c, got)
+	}
+	if c := strings.Count(got, "holding on cladefs-memory"); c != 1 {
+		t.Errorf("updated busy reason printed %d times, want 1:\n%s", c, got)
+	}
 }

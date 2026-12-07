@@ -174,7 +174,7 @@ const WORKER_PROBE_TIMEOUT_MS = 5_000;
 const DAEMON_LOG_WORKER_TIMEOUT_MS = 5_000;
 const DEFAULT_DAEMON_LOG_LIMIT = 200;
 const MAX_DAEMON_LOG_LIMIT = 1000;
-const CAPACITY_WAIT_MS = 35_000;
+const CAPACITY_WAIT_MS = 5_000;
 const MAX_QUEUE_WAIT_MS = 15 * 60_000;
 const MAX_QUEUE_WAIT_ERROR = "cancelled: nothing can queue for more than 15m";
 const WORKSPACE_RACE_HEDGE_MS = 2_000;
@@ -1215,14 +1215,15 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 					throw hotbedError(ErrorCode.Internal, MAX_QUEUE_WAIT_ERROR);
 				}
 				if (nowMs >= capacityDeadline) {
-					throw hotbedError(
-						ErrorCode.NodesBusy,
-						`all eligible nodes are currently full (${hosts.join(", ")}); queued at controller, waiting for any to free up`,
-						{
-							retryable: true,
-							suggestion: "hotbed run waits automatically until a node frees up",
-						},
-					);
+					const reasons = claimed.busyReasons ?? [];
+					const msg =
+						reasons.length > 0
+							? `all eligible nodes are currently full; queued at controller, waiting for capacity:\n  ${reasons.join("\n  ")}`
+							: `all eligible nodes are currently full (${hosts.join(", ")}); queued at controller, waiting for any to free up`;
+					throw hotbedError(ErrorCode.NodesBusy, msg, {
+						retryable: true,
+						suggestion: "hotbed run waits automatically until a node frees up",
+					});
 				}
 				await waitCapacity(hosts, capacityDeadline, signal);
 				continue;
@@ -1311,6 +1312,7 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 		decision?: PlacementDecision;
 		allBusy?: boolean;
 		busyHosts?: string[];
+		busyReasons?: string[];
 		err?: unknown;
 	}> {
 		const probed = new Map<string, Workspace | null>();
@@ -1397,6 +1399,7 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 					raceImmediate,
 					allBusy,
 					busyHosts,
+					busyReasons,
 					why,
 					err,
 				} = chooseCandidate(cs, req.placement, p.hosts, req.syncDir !== "", {
@@ -1407,7 +1410,7 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 				// single persistent bucket cell owns the capture lineage.
 				const runnerUp = req.captureBase || req.resumeCapture ? undefined : rawRunnerUp;
 				if (allBusy) {
-					return { kind: "done" as const, allBusy: true, busyHosts };
+					return { kind: "done" as const, allBusy: true, busyHosts, busyReasons };
 				}
 				const waitSuffix = formatWaitSuffix(waitStartMs);
 				const d = buildPlacementDecision(
