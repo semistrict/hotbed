@@ -139,7 +139,7 @@ fi
   unset T3CODE_THREAD_ID HOTBED_SESSION
   SESS="$(hotbed session start -p cladefs --json | jq -r '.data.session // .data.id // empty')"
   trap '[[ -n "${SESS:-}" ]] && hotbed session end -s "$SESS" >/dev/null 2>&1 || true' EXIT
-  hotbed run -s "$SESS" --arch amd64 --wait 0 -- bash -c "$BUILD_CMD"
+  hotbed run -s "$SESS" --arch amd64 --wait 0 --soft-limit 45m -- bash -c "$BUILD_CMD"
   dl_tmp="$(mktemp -d)"
   hotbed workspace download -s "$SESS" cladefs/.local-release-out -o "$dl_tmp"
   for asset in cladefsd-linux-amd64 machined-linux-amd64 firecracker-linux-amd64 vmlinux-linux-amd64 cladefs-gc-collector.tar.gz; do
