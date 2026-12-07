@@ -1,6 +1,7 @@
 import { Link, useNavigate } from "@tanstack/react-router";
+import { ChevronRightIcon } from "lucide-react";
 import { useState } from "react";
-import { Input } from "@/components/ui/input";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { filterTableRows, Table, TableBody, TableCell, TableFilterBar, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { BaseState, CommandState, WorkspaceState, workspaceStateLabel, type Project, type RepoSummary, type Snapshot, type Workspace } from "../api";
 import { SessionLink } from "../components/SessionLink";
@@ -10,10 +11,11 @@ import { nodeName, useSnapshot } from "../lib/data";
 import { ago, bytes, compact, duration, percent, quantile } from "../lib/format";
 import { isLive } from "../lib/live";
 import { useProject } from "../lib/project";
-import { remoteName, scope } from "../lib/projects";
+import { baseStandings, remoteName, scope } from "../lib/projects";
 import { sessionState } from "../lib/sessions";
 import { filesChanged, filterWorkspaces } from "../lib/workspaces";
 import { PageTitle } from "../components/PageTitle";
+import { SearchBox } from "../components/ListControls";
 import { stateTone } from "./Workspace";
 
 export function ProjectsPage() {
@@ -125,13 +127,12 @@ function Projects({ s }: { s: Snapshot }) {
 
       {all.length > 0 && (
         <div className="rise flex flex-wrap items-center gap-2">
-          <Input
-            type="search"
+          <SearchBox
             value={q}
-            onChange={(e) => setQ(e.target.value)}
-            placeholder={chosen ? "filter repos, workspaces, sessions or nodes" : "filter projects, repos, workspaces, sessions or nodes"}
-            aria-label={chosen ? `Filter ${chosen} repos and workspaces` : "Filter projects and workspaces"}
-            className="w-full rounded-full bg-background/40 font-mono text-[11px] placeholder:text-faint sm:w-96"
+            onChange={setQ}
+            placeholder={chosen ? "Search repos, workspaces, sessions, nodes…" : "Search projects, repos, workspaces, sessions, nodes…"}
+            ariaLabel={chosen ? `Filter ${chosen} repos and workspaces` : "Filter projects and workspaces"}
+            className="sm:w-96"
           />
           {q && !chosen && (
             <span className="font-mono text-[11px] text-faint">
@@ -165,17 +166,25 @@ function ProjectSection({ s, a, now, q, delay }: { s: Snapshot; a: Activity; now
   const navigate = useNavigate();
   const p = a.project;
   const here = chosen === p.name;
-  const open = (to: "/sessions" | "/commands" | "/questions" | "/reviews" | "/schedules") => {
+  const go = (to: "/sessions" | "/commands" | "/questions" | "/reviews" | "/schedules") => {
     choose(p.name);
     void navigate({ to });
   };
   const projectMatches = q !== "" && p.name.toLowerCase().includes(q);
+  // A project with nothing going on shows its header only: its repos, bases
+  // and steps are a click away. One being worked on, asking something, or
+  // holding workspaces opens, as does any the viewer chose or searched for.
+  const [userOpen, setUserOpen] = useState<boolean | null>(null);
+  const open = userOpen ?? (here || q !== "" || urgency(a) > 0);
 
   return (
     <Card delay={delay} className={here ? "border-primary/50" : ""}>
-      <div className="space-y-4">
-        <header className="flex flex-col gap-3 border-b border-border pb-3 lg:flex-row lg:flex-wrap lg:items-baseline lg:gap-x-4 lg:gap-y-2">
+      <Collapsible open={open} onOpenChange={setUserOpen} className="space-y-4">
+        <header className={`flex flex-col gap-3 lg:flex-row lg:flex-wrap lg:items-baseline lg:gap-x-4 lg:gap-y-2 ${open ? "border-b border-border pb-3" : ""}`}>
           <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
+            <CollapsibleTrigger aria-label={open ? `Collapse ${p.name}` : `Expand ${p.name}`} className="group self-center text-faint hover:text-foreground">
+              <ChevronRightIcon className="size-4 transition-transform group-data-panel-open:rotate-90" />
+            </CollapsibleTrigger>
             <button
               type="button"
               onClick={() => choose(here ? null : p.name)}
@@ -188,32 +197,34 @@ function ProjectSection({ s, a, now, q, delay }: { s: Snapshot; a: Activity; now
           </div>
 
           <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] lg:ml-auto lg:gap-2.5">
-            <button type="button" onClick={() => open("/sessions")} className="rounded-md border border-border px-2.5 py-1.5 text-muted-foreground hover:border-border-strong hover:text-foreground sm:py-1">
+            <button type="button" onClick={() => go("/sessions")} className="rounded-md border border-border px-2.5 py-1.5 text-muted-foreground hover:border-border-strong hover:text-foreground sm:py-1">
               <span className={a.working > 0 ? "text-primary" : "text-foreground"}>{a.working + a.idle}</span> sessions
               {a.working > 0 && <span className="text-primary"> · {a.working} working</span>}
             </button>
-            <button type="button" onClick={() => open("/commands")} className="rounded-md border border-border px-2.5 py-1.5 text-muted-foreground hover:border-border-strong hover:text-foreground sm:py-1">
+            <button type="button" onClick={() => go("/commands")} className="rounded-md border border-border px-2.5 py-1.5 text-muted-foreground hover:border-border-strong hover:text-foreground sm:py-1">
               {a.running > 0 && <span className="text-primary">{a.running} live · </span>}
               <span className="text-foreground">{a.finished}</span> today
               {a.failed > 0 && <span className="text-critical"> · {a.failed} failed</span>}
             </button>
-            <button type="button" onClick={() => open("/questions")} className="rounded-md border border-border px-2.5 py-1.5 text-muted-foreground hover:border-border-strong hover:text-foreground sm:py-1">
+            <button type="button" onClick={() => go("/questions")} className="rounded-md border border-border px-2.5 py-1.5 text-muted-foreground hover:border-border-strong hover:text-foreground sm:py-1">
               <span className={p.openQuestions > 0 ? "text-primary" : "text-foreground"}>{p.openQuestions}</span> questions
               {p.outbox > 0 && <span className="text-frost"> · {p.outbox} outbox</span>}
             </button>
-            <button type="button" onClick={() => open("/reviews")} className="rounded-md border border-border px-2.5 py-1.5 text-muted-foreground hover:border-border-strong hover:text-foreground sm:py-1">
+            <button type="button" onClick={() => go("/reviews")} className="rounded-md border border-border px-2.5 py-1.5 text-muted-foreground hover:border-border-strong hover:text-foreground sm:py-1">
               <span className={p.activeReviews > 0 ? "text-primary" : "text-foreground"}>{p.activeReviews}</span> reviews
               {p.reviewsToDecide > 0 && <span className="text-primary"> · {p.reviewsToDecide} to decide</span>}
             </button>
-            <button type="button" onClick={() => open("/schedules")} className="rounded-md border border-border px-2.5 py-1.5 text-muted-foreground hover:border-border-strong hover:text-foreground sm:py-1">
+            <button type="button" onClick={() => go("/schedules")} className="rounded-md border border-border px-2.5 py-1.5 text-muted-foreground hover:border-border-strong hover:text-foreground sm:py-1">
               <span className="text-foreground">{p.schedules}</span> schedules
             </button>
           </div>
         </header>
 
-        <SetupSteps project={p} now={now} />
-        <ProjectBody s={s} project={p} now={now} q={projectMatches ? "" : q} />
-      </div>
+        <CollapsibleContent className="space-y-4">
+          <SetupSteps project={p} now={now} />
+          <ProjectBody s={s} project={p} now={now} q={projectMatches ? "" : q} />
+        </CollapsibleContent>
+      </Collapsible>
     </Card>
   );
 }
@@ -298,16 +309,19 @@ function RepoLine({ s, remote }: { s: Snapshot; remote: string }) {
 
 function BasesSummary({ s, bases }: { s: Snapshot; bases: Snapshot["bases"] }) {
   if (bases.length === 0) return null;
-  const warm = bases.filter((b) => b.state === BaseState.WARM);
-  const building = bases.filter((b) => b.state === BaseState.BUILDING);
-  const failed = bases.filter((b) => b.state === BaseState.FAILED);
-  const topGen = Math.max(...bases.map((b) => b.generation));
+  const st = baseStandings(bases, (id) => nodeName(s, id));
   return (
     <span className="font-mono text-[10.5px] text-faint">
-      base g{topGen}
-      {warm.length > 0 && ` warm on ${warm.map((b) => nodeName(s, b.nodeId)).join(", ")}`}
-      {building.length > 0 && <span className="text-primary"> · building {percent(building[0]?.progress ?? 0)}</span>}
-      {failed.length > 0 && <span className="text-critical"> · failed on {failed.map((b) => nodeName(s, b.nodeId)).join(", ")}</span>}
+      base g{st.generation}
+      {st.warm.length > 0 && ` warm on ${st.warm.join(", ")}`}
+      {st.building.map((b) => (
+        <span key={b.place} className="text-primary">
+          {" "}
+          · building on {b.place} {percent(b.progress)}
+        </span>
+      ))}
+      {st.failed.length > 0 && <span className="text-critical"> · newest failed on {st.failed.join(", ")}</span>}
+      {st.earlierFailures > 0 && <span> · {st.earlierFailures} earlier failed builds</span>}
     </span>
   );
 }

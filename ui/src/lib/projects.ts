@@ -1,4 +1,4 @@
-import type { Project, Snapshot } from "../api";
+import { BaseState, type Base, type Project, type Snapshot } from "../api";
 
 /** A canonical remote as people say it: github.com/semistrict/hotbed → semistrict/hotbed. */
 export function remoteName(remote: string): string {
@@ -68,4 +68,39 @@ export function commandProject(s: Snapshot, sessionId: string, repoId: string | 
     if (p) return p;
   }
   return repoProject(s, repoId);
+}
+
+/** How a project's bases stand, one place (node, and runtime when a node keeps bases in several) each. */
+export interface BaseStandings {
+  /** The newest generation of any of them. */
+  generation: number;
+  warm: string[];
+  building: { place: string; progress: number }[];
+  /** Places whose newest base failed to build. */
+  failed: string[];
+  /** Failed bases older than the newest of their place: superseded, kept as history. */
+  earlierFailures: number;
+}
+
+/**
+ * Bases summed up by where they are. A place lists once however many bases it
+ * holds: a node rebuilds its base on every pull, and listing each failed
+ * attempt named one node dozens of times.
+ */
+export function baseStandings(bases: readonly Base[], nodeName: (id: string) => string): BaseStandings {
+  const runtimes = new Map<string, Set<string>>();
+  for (const b of bases) runtimes.set(b.nodeId, (runtimes.get(b.nodeId) ?? new Set()).add(b.runtime));
+  const place = (b: Base) => ((runtimes.get(b.nodeId)?.size ?? 0) > 1 && b.runtime ? `${nodeName(b.nodeId)} (${b.runtime})` : nodeName(b.nodeId));
+  const byPlace = new Map<string, Base[]>();
+  for (const b of bases) byPlace.set(place(b), [...(byPlace.get(place(b)) ?? []), b]);
+  const out: BaseStandings = { generation: Math.max(0, ...bases.map((b) => b.generation)), warm: [], building: [], failed: [], earlierFailures: 0 };
+  for (const [where, here] of [...byPlace.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+    const newest = here.reduce((a, b) => (b.generation > a.generation ? b : a));
+    if (here.some((b) => b.state === BaseState.WARM)) out.warm.push(where);
+    const building = here.find((b) => b.state === BaseState.BUILDING);
+    if (building) out.building.push({ place: where, progress: building.progress });
+    if (newest.state === BaseState.FAILED) out.failed.push(where);
+    out.earlierFailures += here.filter((b) => b.state === BaseState.FAILED && b !== newest).length;
+  }
+  return out;
 }

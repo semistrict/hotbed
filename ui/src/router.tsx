@@ -21,14 +21,21 @@ import { MemoriesPage, MemoryDetailPage, type MemoriesSearch } from "./pages/Mem
 import { SkillDetailPage, SkillsPage, type SkillsSearch } from "./pages/Skills";
 import { QuestionDetailPage, QuestionsPage, type QuestionsSearch } from "./pages/Questions";
 import { ReviewPage } from "./pages/Review";
-import { ReviewsPage } from "./pages/Reviews";
+import { ReviewsPage, type ReviewsSearch } from "./pages/Reviews";
+import { REVIEWS_TABS, type ReviewsTab } from "./lib/reviews";
 import { SandboxesPage } from "./pages/Sandboxes";
 import { SessionPage } from "./pages/Session";
 import { SchedulesPage } from "./pages/Schedules";
-import { SessionsPage } from "./pages/Sessions";
+import { SessionsPage, type SessionsSearch } from "./pages/Sessions";
+import type { SessionStatus } from "./lib/sessions";
 import { SettingsPage, type SettingsSearch, type SettingsTab } from "./pages/Settings";
 import { TasksPage, type TasksSearch, type TasksTab } from "./pages/Tasks";
 import { WorkspacePage } from "./pages/Workspace";
+
+/** A free-text query param: its string, or undefined when absent or empty. */
+function text(v: unknown): string | undefined {
+  return typeof v === "string" && v ? v : undefined;
+}
 
 const root = createRootRoute({ component: Shell, notFoundComponent: NotFound });
 
@@ -58,12 +65,33 @@ const tasks = createRoute({
   component: TasksPage,
   validateSearch: (s: Record<string, unknown>): TasksSearch => ({
     tab: typeof s.tab === "string" && TASK_TABS.includes(s.tab as TasksTab) ? (s.tab as TasksTab) : undefined,
+    q: text(s.q),
   }),
 });
-const sessions = createRoute({ getParentRoute: () => root, path: "/sessions", component: SessionsPage });
+const SESSION_STATUSES: readonly SessionStatus[] = ["working", "idle", "abandoned", "scheduled", "ended"];
+const sessions = createRoute({
+  getParentRoute: () => root,
+  path: "/sessions",
+  component: SessionsPage,
+  validateSearch: (s: Record<string, unknown>): SessionsSearch => ({
+    q: text(s.q),
+    status: typeof s.status === "string" && SESSION_STATUSES.includes(s.status as SessionStatus) ? (s.status as SessionStatus) : undefined,
+    agent: text(s.agent),
+    model: text(s.model),
+  }),
+});
 const session = createRoute({ getParentRoute: () => root, path: "/sessions/$id", component: SessionPage });
 const sandboxes = createRoute({ getParentRoute: () => root, path: "/sandboxes", component: SandboxesPage });
-const reviews = createRoute({ getParentRoute: () => root, path: "/reviews", component: ReviewsPage });
+const reviews = createRoute({
+  getParentRoute: () => root,
+  path: "/reviews",
+  component: ReviewsPage,
+  validateSearch: (s: Record<string, unknown>): ReviewsSearch => ({
+    tab: typeof s.tab === "string" && REVIEWS_TABS.includes(s.tab as ReviewsTab) ? (s.tab as ReviewsTab) : undefined,
+    q: text(s.q),
+    model: text(s.model),
+  }),
+});
 const review = createRoute({ getParentRoute: () => root, path: "/reviews/$id", component: ReviewPage });
 const schedules = createRoute({ getParentRoute: () => root, path: "/schedules", component: SchedulesPage });
 const ciRuns = createRoute({ getParentRoute: () => root, path: "/ci", component: CIPage });

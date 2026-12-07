@@ -1,12 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import { ChevronRightIcon, FileCode2, FileText } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useMemo, useRef, useState, type ReactNode } from "react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
-import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
@@ -23,6 +22,7 @@ import {
 } from "../api";
 import { Markdown } from "../components/Markdown";
 import { PageTitle } from "../components/PageTitle";
+import { SearchBox } from "../components/ListControls";
 import { Card, Empty } from "../components/Panel";
 import { ProjectTag } from "../components/ProjectTag";
 import { SortableList } from "../components/SortableList";
@@ -143,18 +143,7 @@ function SkillsView({ s }: { s: Snapshot }) {
     search.sort && (canRank || search.sort !== "rank") ? search.sort : canRank ? "rank" : "newest";
   const queryText = search.q ?? "";
 
-  const [searchInput, setSearchInput] = useState(queryText);
-  useEffect(() => {
-    setSearchInput(queryText);
-  }, [queryText]);
-
-  useEffect(() => {
-    if (searchInput === queryText) return;
-    const t = setTimeout(() => {
-      void navigate({ search: { ...search, tab, q: searchInput || undefined }, replace: true });
-    }, 200);
-    return () => clearTimeout(t);
-  }, [searchInput, queryText, navigate, search, tab]);
+  const setQuery = useCallback((v: string) => void navigate({ search: (prev) => ({ ...prev, tab, q: v || undefined }), replace: true }), [navigate, tab]);
 
   const scopeFilter =
     scopeSlug === "global" ? SkillScope.GLOBAL : scopeSlug === "project" ? SkillScope.PROJECT : SkillScope.UNSPECIFIED;
@@ -230,14 +219,7 @@ function SkillsView({ s }: { s: Snapshot }) {
           </Tabs>
         </div>
 
-        <Input
-          type="search"
-          value={searchInput}
-          onChange={(e) => setSearchInput(e.target.value)}
-          placeholder="Search name, description, source…"
-          aria-label="Search skills"
-          className="w-full bg-card text-[12px] placeholder:text-faint sm:w-64"
-        />
+        <SearchBox value={queryText} onChange={setQuery} placeholder="Search name, description, source…" ariaLabel="Search skills" className="sm:w-64" />
 
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2 font-mono text-[11px] text-muted-foreground lg:ml-auto">
           <div className="flex items-center gap-1.5">
@@ -305,7 +287,6 @@ function SkillsView({ s }: { s: Snapshot }) {
                 variant="outline"
                 size="sm"
                 onClick={() => {
-                  setSearchInput("");
                   void navigate({ search: { ...search, tab, q: undefined, scope: undefined }, replace: true });
                 }}
                 className="font-mono text-[11.5px]"

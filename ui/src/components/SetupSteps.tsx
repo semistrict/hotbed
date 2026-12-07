@@ -23,8 +23,10 @@ const STATE_MARK: Record<StepState, string> = {
 /**
  * A project's setup steps: the bash scripts every base of it runs, in order,
  * in /work beside its repos, with how each node's newest base stands with
- * each. Defaults collapsed and auto-opens only when a step is FAILED or PENDING
- * (or when `defaultOpen` is requested).
+ * each. Defaults collapsed and opens by itself only when a step FAILED (or
+ * when `defaultOpen` asks): a step is PENDING on every node whenever a pull
+ * moved the project and its bases have yet to catch up, which is routine, and
+ * opening on it laid every step's script across the Projects page.
  */
 export function SetupSteps({
   project,
@@ -59,7 +61,7 @@ export function SetupSteps({
     (n, s) => n + s.nodes.filter((x) => x.state === StepState.PENDING).length,
     0,
   );
-  const open = userOpen ?? (hasSteps && (failed > 0 || pending > 0));
+  const open = userOpen ?? (hasSteps && failed > 0);
 
   return (
     <Collapsible

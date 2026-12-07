@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import { ChevronRightIcon } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -36,6 +36,7 @@ import { remoteName } from "../lib/projects";
 import { mergeLatestByRevision, useOptimisticReorder } from "../lib/rankedList";
 import { who } from "../lib/stamps";
 import { PageTitle } from "../components/PageTitle";
+import { SearchBox } from "../components/ListControls";
 
 export interface MemoriesSearch {
   tab?: MemoryTab;
@@ -143,18 +144,7 @@ function MemoriesView({ s }: { s: Snapshot }) {
         : "newest";
   const queryText = search.q ?? "";
 
-  const [searchInput, setSearchInput] = useState(queryText);
-  useEffect(() => {
-    setSearchInput(queryText);
-  }, [queryText]);
-
-  useEffect(() => {
-    if (searchInput === queryText) return;
-    const t = setTimeout(() => {
-      void navigate({ search: { ...search, tab, q: searchInput || undefined }, replace: true });
-    }, 200);
-    return () => clearTimeout(t);
-  }, [searchInput, queryText, navigate, search, tab]);
+  const setQuery = useCallback((v: string) => void navigate({ search: (prev) => ({ ...prev, tab, q: v || undefined }), replace: true }), [navigate, tab]);
 
   const scopeFilter =
     scopeSlug === "global"
@@ -258,14 +248,7 @@ function MemoriesView({ s }: { s: Snapshot }) {
           </Tabs>
         </div>
 
-        <Input
-          type="search"
-          value={searchInput}
-          onChange={(e) => setSearchInput(e.target.value)}
-          placeholder="Search slug, summary, body…"
-          aria-label="Search memories"
-          className="w-full bg-card text-[12px] placeholder:text-faint sm:w-56"
-        />
+        <SearchBox value={queryText} onChange={setQuery} placeholder="Search slug, summary, body…" ariaLabel="Search memories" className="sm:w-56" />
 
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2 font-mono text-[11px] text-muted-foreground lg:ml-auto">
           <div className="flex items-center gap-1.5">
@@ -329,7 +312,6 @@ function MemoriesView({ s }: { s: Snapshot }) {
                 variant="outline"
                 size="sm"
                 onClick={() => {
-                  setSearchInput("");
                   void navigate({ search: { ...search, tab, q: undefined, scope: undefined }, replace: true });
                 }}
                 className="font-mono text-[11.5px]"
@@ -431,7 +413,7 @@ function MemoryCard({
     <Card delay={delay} className={muted ? "opacity-75" : ""}>
       <div className="flex gap-2 sm:gap-3">
         {mover}
-        <div className="min-w-0 flex-1 space-y-3">
+        <div className="min-w-0 flex-1 space-y-2">
           <header className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
             {isFull ? (
               <span className="break-all font-mono text-[13px] font-semibold text-foreground">
@@ -505,27 +487,123 @@ function MemoryCard({
                 )}
               </div>
 
-              {full.provenance?.rationale && (
-                <div className="rounded-lg border border-border bg-muted/40 px-3 py-2 text-[12px] text-muted-foreground">
-                  <span className="font-mono text-[10.5px] text-foreground">Rationale: </span>
-                  {full.provenance.rationale}
-                </div>
-              )}
+              <Collapsible open={expanded} onOpenChange={setExpanded} className="space-y-2">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                  <CollapsibleTrigger className="group inline-flex cursor-pointer items-center gap-1 font-mono text-[11px] text-muted-foreground hover:text-foreground">
+                    <ChevronRightIcon className="size-3 text-faint transition-transform group-data-panel-open:rotate-90" />
+                    <span>{expanded ? "hide details" : "details · history"}</span>
+                  </CollapsibleTrigger>
+                  <div className="flex flex-wrap items-center gap-1 sm:ml-auto">
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="ghost"
+                      disabled={busy}
+                      onClick={() => {
+                        setExpanded(true);
+                        setConfirmRemove(false);
+                        setEditing(true);
+                      }}
+                      className="font-mono text-[11px] text-muted-foreground hover:text-foreground"
+                    >
+                      Edit
+                    </Button>
 
-              {full.state === MemoryState.ARCHIVED && full.archived?.reason && (
-                <div className="rounded-lg border border-border bg-muted/40 px-3 py-2 text-[12px] text-muted-foreground">
-                  <span className="font-mono text-[10.5px] text-foreground">Archive reason: </span>
-                  {full.archived.reason}
-                </div>
-              )}
+                    {m.state === MemoryState.APPROVED && (
+                      <>
+                        {canPromoteToGlobal && (
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="ghost"
+                            disabled={busy}
+                            onClick={() => promote.mutate()}
+                            className="font-mono text-[11px] text-muted-foreground hover:text-foreground"
+                            title="Make this memory global across all projects"
+                          >
+                            {promote.isPending ? "Promoting…" : "Promote to global"}
+                          </Button>
+                        )}
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="ghost"
+                          disabled={busy}
+                          onClick={() => archive.mutate()}
+                          className="font-mono text-[11px] text-muted-foreground hover:text-foreground"
+                        >
+                          {archive.isPending ? "Archiving…" : "Archive"}
+                        </Button>
+                      </>
+                    )}
 
-              <Collapsible open={expanded} onOpenChange={setExpanded}>
-                <CollapsibleTrigger className="group inline-flex cursor-pointer items-center gap-1 font-mono text-[11px] text-muted-foreground hover:text-foreground">
-                  <ChevronRightIcon className="size-3 text-faint transition-transform group-data-panel-open:rotate-90" />
-                  <span>{expanded ? "hide details" : "show details"}</span>
-                </CollapsibleTrigger>
+                    {(m.state === MemoryState.ARCHIVED || m.state === MemoryState.REJECTED || m.state === MemoryState.WITHDRAWN) && (
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="ghost"
+                        disabled={busy}
+                        onClick={() => restore.mutate()}
+                        className="font-mono text-[11px] text-muted-foreground hover:text-foreground"
+                      >
+                        {restore.isPending ? "Restoring…" : "↩ Restore"}
+                      </Button>
+                    )}
+
+                    {confirmRemove ? (
+                      <>
+                        <Button
+                          type="button"
+                          variant="destructive"
+                          size="xs"
+                          disabled={busy}
+                          onClick={() => remove.mutate()}
+                          className="border-critical/50 font-mono text-[11px] text-critical"
+                        >
+                          {remove.isPending ? "Removing…" : "Confirm remove"}
+                        </Button>
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="ghost"
+                          disabled={busy}
+                          onClick={() => setConfirmRemove(false)}
+                          className="font-mono text-[11px] text-muted-foreground hover:text-foreground"
+                        >
+                          Cancel
+                        </Button>
+                      </>
+                    ) : (
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="ghost"
+                        disabled={busy}
+                        onClick={() => setConfirmRemove(true)}
+                        className="font-mono text-[11px] text-muted-foreground hover:text-critical"
+                      >
+                        Remove
+                      </Button>
+                    )}
+                    {actionError && <span className="font-mono text-[11px] text-critical">{String(actionError)}</span>}
+                  </div>
+                </div>
                 <CollapsibleContent>
-                  <div className="mt-2 space-y-2">
+                  <div className="space-y-2">
+                    {full.provenance?.rationale && (
+                      <div className="rounded-lg border border-border bg-muted/40 px-3 py-2 text-[12px] text-muted-foreground">
+                        <span className="font-mono text-[10.5px] text-foreground">Rationale: </span>
+                        {full.provenance.rationale}
+                      </div>
+                    )}
+
+                    {full.state === MemoryState.ARCHIVED && full.archived?.reason && (
+                      <div className="rounded-lg border border-border bg-muted/40 px-3 py-2 text-[12px] text-muted-foreground">
+                        <span className="font-mono text-[10.5px] text-foreground">Archive reason: </span>
+                        {full.archived.reason}
+                      </div>
+                    )}
+
                     {detail.isLoading ? (
                       <div className="font-mono text-[11px] text-faint">loading body…</div>
                     ) : content?.body ? (
@@ -536,111 +614,12 @@ function MemoryCard({
                       <div className="font-mono text-[11px] text-faint">No extended body (inline rule only).</div>
                     )}
                     <ProvenanceLine m={full} />
+                    <MemoryHistory m={full} now={now} />
                   </div>
                 </CollapsibleContent>
               </Collapsible>
             </>
           )}
-
-          {!editing && (
-            <div className="flex flex-wrap items-center gap-1 pt-0.5">
-              <Button
-                type="button"
-                size="xs"
-                variant="ghost"
-                disabled={busy}
-                onClick={() => {
-                  setExpanded(true);
-                  setConfirmRemove(false);
-                  setEditing(true);
-                }}
-                className="font-mono text-[11px] text-muted-foreground hover:text-foreground"
-              >
-                Edit
-              </Button>
-
-              {m.state === MemoryState.APPROVED && (
-                <>
-                  {canPromoteToGlobal && (
-                    <Button
-                      type="button"
-                      size="xs"
-                      variant="ghost"
-                      disabled={busy}
-                      onClick={() => promote.mutate()}
-                      className="font-mono text-[11px] text-muted-foreground hover:text-foreground"
-                      title="Make this memory global across all projects"
-                    >
-                      {promote.isPending ? "Promoting…" : "Promote to global"}
-                    </Button>
-                  )}
-                  <Button
-                    type="button"
-                    size="xs"
-                    variant="ghost"
-                    disabled={busy}
-                    onClick={() => archive.mutate()}
-                    className="font-mono text-[11px] text-muted-foreground hover:text-foreground"
-                  >
-                    {archive.isPending ? "Archiving…" : "Archive"}
-                  </Button>
-                </>
-              )}
-
-              {(m.state === MemoryState.ARCHIVED || m.state === MemoryState.REJECTED || m.state === MemoryState.WITHDRAWN) && (
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="ghost"
-                  disabled={busy}
-                  onClick={() => restore.mutate()}
-                  className="font-mono text-[11px] text-muted-foreground hover:text-foreground"
-                >
-                  {restore.isPending ? "Restoring…" : "↩ Restore"}
-                </Button>
-              )}
-
-              {confirmRemove ? (
-                <>
-                  <Button
-                    type="button"
-                    variant="destructive"
-                    size="xs"
-                    disabled={busy}
-                    onClick={() => remove.mutate()}
-                    className="border-critical/50 font-mono text-[11px] text-critical"
-                  >
-                    {remove.isPending ? "Removing…" : "Confirm remove"}
-                  </Button>
-                  <Button
-                    type="button"
-                    size="xs"
-                    variant="ghost"
-                    disabled={busy}
-                    onClick={() => setConfirmRemove(false)}
-                    className="font-mono text-[11px] text-muted-foreground hover:text-foreground"
-                  >
-                    Cancel
-                  </Button>
-                </>
-              ) : (
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="ghost"
-                  disabled={busy}
-                  onClick={() => setConfirmRemove(true)}
-                  className="font-mono text-[11px] text-muted-foreground hover:text-critical"
-                >
-                  Remove
-                </Button>
-              )}
-
-              {actionError && <span className="font-mono text-[11px] text-critical">{String(actionError)}</span>}
-            </div>
-          )}
-
-          <MemoryHistory m={full} now={now} />
         </div>
       </div>
     </Card>

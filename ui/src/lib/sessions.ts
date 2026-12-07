@@ -1,4 +1,4 @@
-import type { Command, CommandProgress, CommandState, FinishedCommand, Session, Snapshot } from "../api";
+import type { Command, CommandProgress, CommandState, FinishedCommand, Session, SessionWorkspace, Snapshot } from "../api";
 import { isLive } from "./live";
 
 /** A session nothing touches for this long is abandoned and ends (the controller's sessionIdle). */
@@ -15,6 +15,55 @@ export function sessionState(s: Snapshot, session: Session): SessionState {
 /** How long until an untouched live session is abandoned, in ms; 0 once it is due. */
 export function idleLeftMs(session: Session, now: number | bigint): number {
   return Math.max(0, Number(session.lastActiveAt) + SESSION_IDLE_MS - Number(now));
+}
+
+/**
+ * How a session stands, finely enough to filter the sessions page by: live
+ * ones working or idle, ended ones by how they ended (abandoned after an idle
+ * hour, at the end of a scheduled run, or by their agent).
+ */
+export type SessionStatus = "working" | "idle" | "abandoned" | "scheduled" | "ended";
+
+export const SESSION_STATUS_LABEL: Record<SessionStatus, string> = {
+  working: "working",
+  idle: "idle",
+  abandoned: "abandoned",
+  scheduled: "scheduled run ended",
+  ended: "ended by its agent",
+};
+
+export function sessionStatus(s: Snapshot, session: Session): SessionStatus {
+  if (session.endedAt === undefined) return sessionState(s, session) === "working" ? "working" : "idle";
+  if (session.endReason.startsWith("abandoned")) return "abandoned";
+  return session.schedule ? "scheduled" : "ended";
+}
+
+/** The workspaces a session had on one node: those it still holds, and how many it released. */
+export interface NodeWorkspaces {
+  nodeId: string;
+  live: SessionWorkspace[];
+  released: number;
+}
+
+/**
+ * A session's workspaces by node, nodes it still holds a workspace on first,
+ * each in the order the session first used it. A long session forks many
+ * workspaces over its life, nearly all released; listed one by one they bury
+ * the few it holds.
+ */
+export function workspacesByNode(session: Session): NodeWorkspaces[] {
+  const byNode = new Map<string, NodeWorkspaces>();
+  for (const w of session.workspaces) {
+    let g = byNode.get(w.nodeId);
+    if (!g) {
+      g = { nodeId: w.nodeId, live: [], released: 0 };
+      byNode.set(w.nodeId, g);
+    }
+    if (w.releasedAt === undefined) g.live.push(w);
+    else g.released++;
+  }
+  const groups = [...byNode.values()];
+  return [...groups.filter((g) => g.live.length > 0), ...groups.filter((g) => g.live.length === 0)];
 }
 
 /** One command of a session, live or finished, as its timeline lists it. */

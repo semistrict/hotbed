@@ -1,11 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { Plus, Send } from "lucide-react";
-import { useState } from "react";
+import { useCallback, useState } from "react";
+import { filterTableRows } from "@/components/ui/table";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { BoardTaskState, clients, projectScope, type BoardThreadSummary } from "../api";
 import { Card, Empty } from "../components/Panel";
@@ -16,12 +16,16 @@ import { ago } from "../lib/format";
 import { useProject } from "../lib/project";
 import { parseLabelInput, taskStateMeta } from "./Board";
 import { PageTitle } from "../components/PageTitle";
+import { FilterBar, FilterSummary, SearchBox, SegmentTabs } from "../components/ListControls";
 
 export type TasksTab = "open" | "ready" | "claimed" | "blocked" | "waiting" | "completed" | "failed" | "canceled" | "all";
 
 export interface TasksSearch {
   tab?: TasksTab;
+  q?: string;
 }
+
+const TASK_LIMIT = 100;
 
 const TABS: { tab: TasksTab; label: string; states?: BoardTaskState[]; includeAll?: boolean }[] = [
   { tab: "open", label: "Open" },
@@ -43,6 +47,9 @@ export function TasksPage() {
   const qc = useQueryClient();
 
   const tab = search.tab ?? "open";
+  const q = search.q ?? "";
+  const setSearch = useCallback((next: Partial<TasksSearch>) => void navigate({ search: (prev) => ({ ...prev, ...next }), replace: true }), [navigate]);
+  const setQ = useCallback((v: string) => setSearch({ q: v || undefined }), [setSearch]);
   const tabDef = TABS.find((t) => t.tab === tab) ?? TABS[0]!;
 
   const [composeOpen, setComposeOpen] = useState(false);
@@ -63,7 +70,7 @@ export function TasksPage() {
         states: tabDef.states,
         includeAll: tabDef.includeAll,
         latest: tab === "completed" || tab === "failed" || tab === "canceled" || tab === "all",
-        limit: 100,
+        limit: TASK_LIMIT,
       }),
     refetchInterval: 4000,
   });
@@ -103,6 +110,7 @@ export function TasksPage() {
 
   const now = Date.now();
   const tasks = tasksQ.data?.tasks ?? [];
+  const shown = filterTableRows(tasks, q, taskSearchText);
 
   return (
     <div className="space-y-6">
@@ -177,15 +185,11 @@ export function TasksPage() {
         </Card>
       )}
 
-      <Tabs value={tab} onValueChange={(v) => navigate({ search: { tab: v as TasksTab } })}>
-        <TabsList aria-label="Tasks" className="flex-wrap border border-border bg-card/70">
-          {TABS.map((t) => (
-            <TabsTrigger key={t.tab} value={t.tab} className="px-3 text-[12px]">
-              {t.label}
-            </TabsTrigger>
-          ))}
-        </TabsList>
-      </Tabs>
+      <FilterBar>
+        <SegmentTabs ariaLabel="Tasks" value={tab} onChange={(v) => setSearch({ tab: v === "open" ? undefined : v })} items={TABS.map((t) => ({ value: t.tab, label: t.label }))} />
+        <SearchBox value={q} onChange={setQ} placeholder="Search text, labels, claimant…" ariaLabel="Search tasks" />
+        {q && <FilterSummary shown={shown.length} total={tasks.length} onClear={() => setQ("")} />}
+      </FilterBar>
 
       {tasksQ.isError && <div className="font-mono text-[11.5px] text-critical">Could not list tasks: {String(tasksQ.error)}</div>}
 
@@ -193,21 +197,39 @@ export function TasksPage() {
         <Card>
           <Empty>No {tab === "all" ? "" : `${tab} `}tasks. Create one above or with `hotbed board task create`.</Empty>
         </Card>
+      ) : tasksQ.data && shown.length === 0 ? (
+        <Card>
+          <Empty>No task matches “{q}”.</Empty>
+        </Card>
       ) : (
-        <ol className="space-y-3">
-          {tasks.map((summary) => (
-            <TaskRow
-              key={String(summary.message?.id)}
-              summary={summary}
-              now={now}
-              onUnblock={(id) => unblockMut.mutate(id)}
-              onReopen={(id) => reopenMut.mutate(id)}
-            />
-          ))}
-        </ol>
+        <Card>
+          <ol className="divide-y divide-border/70">
+            {shown.map((summary) => (
+              <TaskRow
+                key={String(summary.message?.id)}
+                summary={summary}
+                now={now}
+                onUnblock={(id) => unblockMut.mutate(id)}
+                onReopen={(id) => reopenMut.mutate(id)}
+              />
+            ))}
+          </ol>
+          {tasks.length >= TASK_LIMIT && (
+            <p className="mt-2.5 border-t border-border/70 pt-2.5 text-center font-mono text-[10.5px] text-faint">
+              the {TASK_LIMIT} newest; narrow by state to see older ones
+            </p>
+          )}
+        </Card>
       )}
     </div>
   );
+}
+
+/** What a task's search matches: its text, labels, project and who it is for or claimed by. */
+function taskSearchText(summary: BoardThreadSummary): string[] {
+  const m = summary.message;
+  if (!m) return [];
+  return [`#${String(m.id)}`, m.text, m.project, ...Object.entries(m.labels).map(([k, v]) => `${k}=${v}`), m.task?.forActor ?? "", m.task?.claim?.actor ?? "", m.task?.claim?.sessionId ?? ""];
 }
 
 function TaskRow({
@@ -227,73 +249,64 @@ function TaskRow({
   const meta = taskStateMeta(task.state);
   const title = m.text.split("\n")[0] || `Task #${String(m.id)}`;
 
+  const detail = task.needs.length > 0 || task.blocked || task.result || task.reason || task.state === BoardTaskState.BLOCKED || task.state === BoardTaskState.FAILED;
+
   return (
-    <li>
-      <Card className="transition-colors hover:border-border-strong">
-        <div className="space-y-2">
-          <div className="flex flex-wrap items-center gap-2">
-            <Link to="/board/$id" params={{ id: String(m.id) }} className="font-mono text-[11.5px] font-semibold text-primary hover:underline">
-              #{String(m.id)}
-            </Link>
-            <Badge variant="outline" className={`h-5 px-1.5 font-mono text-[10px] ${meta.className}`}>
-              {meta.label}
-            </Badge>
-            <ProjectTag name={m.project} />
-            {task.forActor && <span className="font-mono text-[11px] text-muted-foreground">for={task.forActor}</span>}
-            {task.claim && (
-              <span className="inline-flex flex-wrap items-baseline gap-1.5 font-mono text-[11px] text-sky-400">
-                claimed by {task.claim.actor}
-                <SessionLink id={task.claim.sessionId} empty={null} />
-              </span>
-            )}
-            <span className="ml-auto font-mono text-[11px] text-faint">{ago(m.createdAt, now)}</span>
-          </div>
-
-          <Link to="/board/$id" params={{ id: String(m.id) }} className="block text-[14px] font-medium text-foreground hover:text-primary">
-            {title}
-          </Link>
-
-          <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-muted-foreground">
-            {task.needs.length > 0 && (
-              <span className="inline-flex items-center gap-1 font-mono text-[11px]">
-                needs:
-                {task.needs.map((nid) => (
-                  <Link
-                    key={String(nid)}
-                    to="/board/$id"
-                    params={{ id: String(nid) }}
-                    className="rounded border border-border px-1.5 py-0.5 text-primary hover:border-border-strong"
-                  >
-                    #{String(nid)}
-                  </Link>
-                ))}
-              </span>
-            )}
-            {task.blocked && (
-              <span className="text-amber-400">
-                blocked{task.blocked.kind ? ` (${task.blocked.kind})` : ""}: {task.blocked.reason}
-              </span>
-            )}
-            {task.result && <span className="text-emerald-400">result: {task.result}</span>}
-            {task.reason && <span className="text-muted-foreground">reason: {task.reason}</span>}
-            <div className="ml-auto flex items-center gap-2">
-              <span className="font-mono text-[11px] text-faint">
-                {summary.replies} {summary.replies === 1 ? "reply" : "replies"}
-              </span>
-              {task.state === BoardTaskState.BLOCKED && (
-                <Button size="sm" variant="outline" className="h-6 px-2 text-[11px]" onClick={() => onUnblock(m.id)}>
-                  Unblock
-                </Button>
-              )}
-              {task.state === BoardTaskState.FAILED && (
-                <Button size="sm" variant="outline" className="h-6 px-2 text-[11px]" onClick={() => onReopen(m.id)}>
-                  Reopen
-                </Button>
-              )}
-            </div>
-          </div>
+    <li className="-mx-2 rounded-md px-2 py-2.5 transition-colors first:pt-0 last:pb-0 hover:bg-muted/40">
+      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+        <Link to="/board/$id" params={{ id: String(m.id) }} className="font-mono text-[11.5px] font-semibold text-primary hover:underline">
+          #{String(m.id)}
+        </Link>
+        <Badge variant="outline" className={`h-5 px-1.5 font-mono text-[10px] ${meta.className}`}>
+          {meta.label}
+        </Badge>
+        <ProjectTag name={m.project} />
+        <Link to="/board/$id" params={{ id: String(m.id) }} className="min-w-0 flex-1 basis-64 truncate text-[13.5px] font-medium text-foreground hover:text-primary" title={title}>
+          {title.replace(/^#+\s*/, "")}
+        </Link>
+        <span className="ml-auto inline-flex flex-wrap items-baseline gap-x-2.5 font-mono text-[10.5px] text-faint">
+          {task.forActor && <span className="text-muted-foreground">for {task.forActor}</span>}
+          {task.claim && (
+            <span className="inline-flex items-baseline gap-1.5 text-sky-400">
+              claimed by {task.claim.actor}
+              <SessionLink id={task.claim.sessionId} empty={null} />
+            </span>
+          )}
+          {summary.replies > 0 && <span>{summary.replies} {summary.replies === 1 ? "reply" : "replies"}</span>}
+          <span>{ago(m.createdAt, now)}</span>
+        </span>
+      </div>
+      {detail && (
+        <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11.5px] text-muted-foreground">
+          {task.needs.length > 0 && (
+            <span className="inline-flex items-center gap-1 font-mono text-[11px]">
+              needs:
+              {task.needs.map((nid) => (
+                <Link key={String(nid)} to="/board/$id" params={{ id: String(nid) }} className="rounded border border-border px-1.5 py-0.5 text-primary hover:border-border-strong">
+                  #{String(nid)}
+                </Link>
+              ))}
+            </span>
+          )}
+          {task.blocked && (
+            <span className="text-amber-400">
+              blocked{task.blocked.kind ? ` (${task.blocked.kind})` : ""}: {task.blocked.reason}
+            </span>
+          )}
+          {task.result && <span className="text-emerald-400">result: {task.result}</span>}
+          {task.reason && <span>reason: {task.reason}</span>}
+          {task.state === BoardTaskState.BLOCKED && (
+            <Button size="sm" variant="outline" className="ml-auto h-6 px-2 text-[11px]" onClick={() => onUnblock(m.id)}>
+              Unblock
+            </Button>
+          )}
+          {task.state === BoardTaskState.FAILED && (
+            <Button size="sm" variant="outline" className="ml-auto h-6 px-2 text-[11px]" onClick={() => onReopen(m.id)}>
+              Reopen
+            </Button>
+          )}
         </div>
-      </Card>
+      )}
     </li>
   );
 }

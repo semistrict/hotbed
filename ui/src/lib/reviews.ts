@@ -115,3 +115,44 @@ export function findingReviewer(r: Review, f: Finding): Reviewer | undefined {
   }
   return undefined;
 }
+
+/** The slices the reviews page lists: still open (not yet closed), ended, or every one. */
+export type ReviewsTab = "open" | "closed" | "all";
+export const REVIEWS_TABS: readonly ReviewsTab[] = ["open", "closed", "all"];
+
+/** The states each tab asks ListReviews for; none for every state. */
+export const REVIEWS_TAB_STATES: Record<ReviewsTab, ReviewState[]> = {
+  open: [ReviewState.REQUESTED, ReviewState.IN_PROGRESS, ReviewState.DONE],
+  closed: [ReviewState.CLOSED, ReviewState.FAILED, ReviewState.CANCELLED],
+  all: [],
+};
+
+/**
+ * Where an open review stands for the person reading the list, most in need
+ * of them first: findings to decide, being reviewed, waiting for a reviewer,
+ * done with nothing open (waiting to close); ended for the rest.
+ */
+export function reviewStage(r: Review): 0 | 1 | 2 | 3 | 4 {
+  switch (r.state) {
+    case ReviewState.DONE:
+      return r.open > 0 ? 0 : 3;
+    case ReviewState.IN_PROGRESS:
+      return 1;
+    case ReviewState.REQUESTED:
+    case ReviewState.UNSPECIFIED:
+      return 2;
+    default:
+      return 4;
+  }
+}
+
+/** Reviews in the order the open tab lists them: by stage, then newest first. */
+export function byStage(reviews: readonly Review[]): Review[] {
+  return [...reviews].sort((a, b) => reviewStage(a) - reviewStage(b) || b.id - a.id);
+}
+
+/** Every model a review names, implementer's and reviewers', for the model facet. */
+export function reviewModels(r: Review): string[] {
+  const impl = (r.implementerModel || r.implementer?.model || "").trim();
+  return [...new Set([...(impl ? [impl] : []), ...reviewerModels(r)])];
+}
