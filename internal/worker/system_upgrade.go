@@ -454,6 +454,9 @@ func (e *Engine) drainCladefsd(ctx context.Context, res *pb.NodeSystemUpgrade, s
 	} else if backend != nil {
 		inc, err := backend.ReconnectCladefs(ctx)
 		if err != nil {
+			if tail := serviceJournalTail(service); tail != "" {
+				return fmt.Errorf("reconnect %s cladefsd after restart: %w\nrecent %s journal:\n%s", backend.Kind(), err, service, tail)
+			}
 			return fmt.Errorf("reconnect %s cladefsd after restart: %w", backend.Kind(), err)
 		}
 		res.CladefsIncarnation = inc
@@ -493,6 +496,19 @@ func restartSystemdService(ctx context.Context, service string) error {
 		return fmt.Errorf("systemctl restart %s: %w (%s)", service, err, strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+func serviceJournalTail(service string) string {
+	if strings.TrimSpace(service) == "" {
+		return ""
+	}
+	jctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(jctx, "journalctl", "-u", service, "-n", "15", "--no-pager", "--output=short-iso").CombinedOutput()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
 }
 
 // waitForCladefsReconnect polls cladefs.Open until control.sock answers and

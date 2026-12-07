@@ -894,6 +894,14 @@ func TestReleaseWorkspaceCancelsWaiterBehindBaseBuild(t *testing.T) {
 	cell := r.buildCell(baseID)
 	r.createVMWorkspace("wsb", p, "")
 
+	// While wsb waits on the project base lock, it must immediately link to
+	// wsa's in-flight baseID so WatchWorkspace/Cockpit shows live freshen
+	// progress rather than a static "preparing Firecracker VM base" (board 16730).
+	eventuallyTrue(t, "wsb linked to in-flight base "+baseID, func() bool {
+		wsb := r.workspace("wsb")
+		return wsb.GetBaseId() == baseID && strings.Contains(wsb.GetReason(), baseID)
+	})
+
 	relCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	if err := r.eng.ReleaseWorkspace(relCtx, "wsb"); err != nil {

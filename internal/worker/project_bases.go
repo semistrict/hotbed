@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -220,9 +221,10 @@ type heldBases struct {
 	// Projects whose held base this node built since a heartbeat last told
 	// the controller of it: newer than any the controller hands out.
 	fresh   map[string]bool
-	retired []*pb.CladefsCell  // deleted as the controller asked, not yet reported
-	deletes *bucketCellDeletes // paces those deletes; shared with the baseRetirer
-	locks   sync.Map           // project -> *ctxLock, held while its base freshens
+	retired  []*pb.CladefsCell  // deleted as the controller asked, not yet reported
+	deletes  *bucketCellDeletes // paces those deletes; shared with the baseRetirer
+	building map[string]string  // project -> baseID currently being built under locks[project]
+	locks    sync.Map           // project -> *ctxLock, held while its base freshens
 }
 
 // ctxLock is a single-holder lock whose acquisition can be canceled via a
@@ -240,6 +242,16 @@ func (l *ctxLock) init() {
 func (l *ctxLock) Lock() {
 	l.init()
 	l.ch <- struct{}{}
+}
+
+func (l *ctxLock) TryLock() bool {
+	l.init()
+	select {
+	case l.ch <- struct{}{}:
+		return true
+	default:
+		return false
+	}
 }
 
 func (l *ctxLock) LockContext(ctx context.Context) error {
@@ -383,6 +395,25 @@ func (h *heldBases) holds(tenant, cell uint64) bool {
 func (h *heldBases) lock(project string) *ctxLock {
 	mu, _ := h.locks.LoadOrStore(project, &ctxLock{})
 	return mu.(*ctxLock)
+}
+
+func (h *heldBases) setBuilding(project, baseID string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if baseID == "" {
+		delete(h.building, project)
+		return
+	}
+	if h.building == nil {
+		h.building = map[string]string{}
+	}
+	h.building[project] = baseID
+}
+
+func (h *heldBases) buildingBase(project string) string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.building[project]
 }
 
 // report returns the bases held, as rt's, and the cells retired and not yet reported.
@@ -634,8 +665,19 @@ func (h *heldBases) ensureOnce(ctx context.Context, r baseRequest) (ensureBaseRe
 	}
 
 	lock := h.lock(name)
-	if err := lock.LockContext(ctx); err != nil {
-		return ensureBaseResult{}, err
+	if ctx.Err() != nil {
+		return ensureBaseResult{}, context.Cause(ctx)
+	}
+	if !lock.TryLock() {
+		// Link a waiting workspace to the in-flight base build right away so
+		// WatchWorkspace/Cockpit shows live freshen progress and queue reasons
+		// instead of a static "preparing Firecracker VM base" (board 16730).
+		if r.onBaseTarget != nil {
+			r.onBaseTarget(cmp.Or(h.buildingBase(name), r.baseID))
+		}
+		if err := lock.LockContext(ctx); err != nil {
+			return ensureBaseResult{}, err
+		}
 	}
 	defer lock.Unlock()
 
@@ -680,6 +722,8 @@ func (h *heldBases) ensureOnce(ctx context.Context, r baseRequest) (ensureBaseRe
 	if r.onBaseTarget != nil {
 		r.onBaseTarget(r.baseID)
 	}
+	h.setBuilding(name, r.baseID)
+	defer h.setBuilding(name, "")
 	built, err := r.build(ctx, plan)
 	// A base to build on that cannot be forked is gone (retired while this
 	// node still had it to hand): build on the held base instead, if that is
@@ -784,6 +828,8 @@ func (h *heldBases) settle(ctx context.Context, r baseRequest, plan basePlan, fa
 // fall back on, since no caller waits on it now (a workspace that waited
 // asks again). Call with r.project's lock held.
 func (h *heldBases) resume(ctx context.Context, r baseRequest, plan basePlan, run func(context.Context) (builtBase, error)) (ensureBaseResult, error) {
+	h.setBuilding(r.project.GetName(), plan.baseID)
+	defer h.setBuilding(r.project.GetName(), "")
 	built, err := run(ctx)
 	return h.settle(ctx, r, plan, nil, built, err)
 }
