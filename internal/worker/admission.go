@@ -157,6 +157,13 @@ func (e *Engine) diskLow() bool {
 	return e.diskBytes > 0 && e.disk.GetFreeBytes() < e.minFreeBytes()
 }
 
+// idleDiskReserveTTL is how long an idle workspace (no running command) keeps
+// its unallocated DiskReserveBytes growth headroom. After this window its
+// actual bytes on disk (ExclusiveBytes) remain accounted for in free/governed
+// disk, while stale reservations from an earlier larger estimate no longer
+// lock out the node (board #16822).
+const idleDiskReserveTTL = 5 * time.Minute
+
 // reservedDiskByStorage splits the disk kept for workspaces to grow into
 // between workspaces on the local worker store filesystem and workspaces
 // backed by cladefs cells (which grow on cladefsd's governed disks, often
@@ -164,15 +171,20 @@ func (e *Engine) diskLow() bool {
 // Call with e.mu held.
 func (e *Engine) reservedDiskByStorage() (local, cladefs int64) {
 	b := e.cladefs()
+	nowMs := e.nowMs()
 	for _, w := range e.workspaces {
-		if st := w.ws().State; st == released || st == failedWS {
+		ws := w.ws()
+		if st := ws.State; st == released || st == failedWS {
 			continue
 		}
-		rem := max(0, w.rec.DiskReserveBytes-w.ws().ExclusiveBytes)
+		if ws.State == idle && ws.LastActiveAt > 0 && time.Duration(nowMs-ws.LastActiveAt)*time.Millisecond >= idleDiskReserveTTL {
+			continue
+		}
+		rem := max(0, w.rec.DiskReserveBytes-ws.ExclusiveBytes)
 		if rem == 0 {
 			continue
 		}
-		if w.ws().GetCladefsCell() != nil || (b != nil && w.ws().Runtime == b.Kind()) {
+		if ws.GetCladefsCell() != nil || (b != nil && ws.Runtime == b.Kind()) {
 			cladefs += rem
 		} else {
 			local += rem

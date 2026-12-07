@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/semistrict/hotbed/internal/api"
 	"github.com/semistrict/hotbed/internal/fake"
@@ -238,5 +239,61 @@ func TestMultiDiskCladefsNodeMeasuresRoomFromGovernedPool(t *testing.T) {
 	}
 	if !localOK || localRoom != 330<<30 {
 		t.Fatalf("local diskRoom = %d (ok=%v), want 330 GiB (cladefs reservations must not consume local root room)", localRoom, localOK)
+	}
+}
+
+// Stale DiskReserveBytes on idle workspaces must expire after idleDiskReserveTTL
+// so an idle workspace created under an earlier larger estimate does not lock
+// out the node (board #16822).
+func TestStaleDiskReserveExpiresWhenIdle(t *testing.T) {
+	e, _ := diskEngine(t, 400<<30, 350<<30)
+	now := e.nowMs()
+	e.mu.Lock()
+	e.governed = &governedDisk{allowance: 200 << 30, committed: 1 << 30}
+	// Stale workspace created under an old 195 GiB estimate, idle for 10 minutes.
+	e.workspaces["old-idle"] = &workspace{rec: &pb.WorkspaceRecord{
+		Workspace: &pb.Workspace{
+			Id:           "old-idle",
+			Project:      "cladefs",
+			State:        idle,
+			Runtime:      "vm",
+			LastActiveAt: now - int64((10*time.Minute)/time.Millisecond),
+			CladefsCell:  &pb.CladefsCell{Tenant: 0, Cell: 1},
+		},
+		DiskReserveBytes: 195 << 30,
+	}}
+	// Freshly idle workspace (1 minute ago) keeps its 32 GiB reserve.
+	e.workspaces["fresh-idle"] = &workspace{rec: &pb.WorkspaceRecord{
+		Workspace: &pb.Workspace{
+			Id:           "fresh-idle",
+			Project:      "cladefs",
+			State:        idle,
+			Runtime:      "vm",
+			LastActiveAt: now - int64((1*time.Minute)/time.Millisecond),
+			CladefsCell:  &pb.CladefsCell{Tenant: 0, Cell: 2},
+		},
+		DiskReserveBytes: 32 << 30,
+	}}
+	// Active workspace keeps its reserve regardless of age.
+	e.workspaces["old-active"] = &workspace{rec: &pb.WorkspaceRecord{
+		Workspace: &pb.Workspace{
+			Id:           "old-active",
+			Project:      "cladefs",
+			State:        activeWS,
+			Runtime:      "vm",
+			LastActiveAt: now - int64((10*time.Minute)/time.Millisecond),
+			CladefsCell:  &pb.CladefsCell{Tenant: 0, Cell: 3},
+		},
+		DiskReserveBytes: 20 << 30,
+	}}
+	// Only fresh-idle (32 GiB) + old-active (20 GiB) = 52 GiB are reserved; old-idle's 195 GiB expired.
+	if got := e.reservedDisk(); got != 52<<30 {
+		e.mu.Unlock()
+		t.Fatalf("reservedDisk = %s, want 52.0 GiB", gib(got))
+	}
+	room, _, ok := e.diskRoom()
+	e.mu.Unlock()
+	if !ok || room != (200-1-52)<<30 {
+		t.Fatalf("diskRoom = %s (ok=%v), want 147.0 GiB", gib(room), ok)
 	}
 }
