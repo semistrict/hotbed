@@ -1413,16 +1413,28 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 				}
 				const filtered = nvs.filter((nv) => !skip.has(nv.node.id));
 				const reqRuntimeForWarm = req.placement?.runtime ?? "";
-				const cs = buildCandidates(filtered, p.name, mine, (arch, runtimes) => {
-					const targetRuntimes = reqRuntimeForWarm
-						? runtimes.includes(reqRuntimeForWarm)
-							? [reqRuntimeForWarm]
-							: []
-						: runtimes;
-					return targetRuntimes.some((rt) =>
-						ctrl.store.cladefs.hasSharedBase(p.name, arch, ctrl.cladefsTenantId, rt),
-					);
-				});
+				const cs = buildCandidates(
+					filtered,
+					p.name,
+					mine,
+					(arch, runtimes) => {
+						const targetRuntimes = reqRuntimeForWarm
+							? runtimes.includes(reqRuntimeForWarm)
+								? [reqRuntimeForWarm]
+								: []
+							: runtimes;
+						return targetRuntimes.some((rt) =>
+							ctrl.store.cladefs.hasSharedBase(
+								p.name,
+								arch,
+								ctrl.cladefsTenantId,
+								rt,
+								p.scratchEpoch,
+							),
+						);
+					},
+					p.scratchEpoch,
+				);
 				const requiredCapability = req.resumeCaptureTarget
 					? "capture-resume"
 					: req.fromSnapshot

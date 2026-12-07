@@ -5,6 +5,7 @@ import {
 	AdmissionSignalSchema,
 	BaseSchema,
 	BaseState,
+	CladefsCellSchema,
 	CladefsStoreSchema,
 	CommandSchema,
 	CommandState,
@@ -13,6 +14,7 @@ import {
 	NodeUsageSchema,
 	PlacementSchema,
 	ResourcesSchema,
+	SharedBaseSchema,
 } from "../src/gen/hotbed/v1/hotbed_pb.ts";
 import {
 	type Candidate,
@@ -1073,5 +1075,85 @@ describe("memory-full placement and headroom", () => {
 			waitForCapacity: false,
 		});
 		expect(res.chosen?.host).toBe("vultr-cdg-e019");
+	});
+
+	it("scores a node with only a pre-rebuild scratchEpoch local base as cold", () => {
+		const macStale = {
+			online: true,
+			tunnelConnected: true,
+			node: create(NodeSchema, { id: "n-mac", hostname: "ramons-macbook-pro" }),
+			hb: create(HeartbeatRequestSchema, {
+				resources: create(ResourcesSchema, {
+					arch: "arm64",
+					cpus: 15,
+					memoryBytes: 48n * GiB,
+					runtimes: ["vm"],
+				}),
+				heldBases: [
+					create(SharedBaseSchema, {
+						cell: create(CladefsCellSchema, {
+							project: "cladefs",
+							baseId: "cladefs-vm-cap-old",
+							arch: "arm64",
+							runtime: "vm",
+						}),
+						scratchEpoch: 2n,
+					}),
+				],
+			}),
+			bases: [
+				create(BaseSchema, {
+					id: "cladefs-vm-cap-old",
+					project: "cladefs",
+					state: BaseState.WARM,
+					generation: 1,
+				}),
+			],
+			workspaces: [],
+			commands: [],
+		};
+		const ubuWarm = {
+			online: true,
+			tunnelConnected: true,
+			node: create(NodeSchema, { id: "n-ubu", hostname: "ubu1" }),
+			hb: create(HeartbeatRequestSchema, {
+				resources: create(ResourcesSchema, {
+					arch: "amd64",
+					cpus: 16,
+					memoryBytes: 18n * GiB,
+					runtimes: ["vm"],
+				}),
+				heldBases: [
+					create(SharedBaseSchema, {
+						cell: create(CladefsCellSchema, {
+							project: "cladefs",
+							baseId: "cladefs-vm-cap-new",
+							arch: "amd64",
+							runtime: "vm",
+						}),
+						scratchEpoch: 8n,
+					}),
+				],
+			}),
+			bases: [
+				create(BaseSchema, {
+					id: "cladefs-vm-cap-new",
+					project: "cladefs",
+					state: BaseState.WARM,
+					generation: 2,
+				}),
+			],
+			workspaces: [],
+			commands: [],
+		};
+
+		const cs = buildCandidates([macStale, ubuWarm], "cladefs", new Map(), undefined, 8n);
+		const macCand = cs.find((c) => c.host === "ramons-macbook-pro")!;
+		const ubuCand = cs.find((c) => c.host === "ubu1")!;
+		expect(macCand.warm).toBe(false);
+		expect(ubuCand.warm).toBe(true);
+
+		const res = chooseCandidate(cs, undefined, [], true, { waitForCapacity: false });
+		expect(res.chosen?.host).toBe("ubu1");
 	});
 });

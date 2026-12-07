@@ -494,6 +494,7 @@ export function buildCandidates(
 	project: string,
 	mine: Map<string, string>,
 	sharedWarm?: (arch: string, runtimes: string[], os: string) => boolean,
+	projectScratchEpoch = 0n,
 ): Candidate[] {
 	// Track active cold base builds per (arch, runtime) across healthy online
 	// nodes so sibling nodes don't look "warm" via an obsolete shared base and
@@ -529,6 +530,19 @@ export function buildCandidates(
 		const arch = res?.arch ?? "";
 		const nodeRuntimes = (res?.runtimes ?? []).filter((r) => r === "vm" || r === "cladefs");
 
+		// Map held base IDs -> scratchEpoch reported in the node's heartbeat so a
+		// node holding only a pre-rebuild (scratchEpoch < projectScratchEpoch)
+		// local base is NOT scored as warm (which otherwise sends runs to cold
+		// nodes only to lose the hedged race and cancel a cold freshen every time).
+		const heldEpochs = new Map<string, bigint>();
+		let anyHeldCurrentEpoch = false;
+		for (const hb of nv.hb?.heldBases ?? []) {
+			const cell = hb.cell;
+			if (!cell || cell.project !== project || !cell.baseId) continue;
+			heldEpochs.set(cell.baseId, hb.scratchEpoch);
+			if (hb.scratchEpoch >= projectScratchEpoch) anyHeldCurrentEpoch = true;
+		}
+
 		let localWarm = false;
 		let localWarmBuiltAt = 0n;
 		let coldBuilding = false;
@@ -536,8 +550,19 @@ export function buildCandidates(
 		for (const b of nv.bases) {
 			if (b.project !== project) continue;
 			if (b.state === BaseState.WARM) {
-				localWarm = true;
-				if ((b.builtAt ?? 0n) > localWarmBuiltAt) localWarmBuiltAt = b.builtAt ?? 0n;
+				let staleEpoch = false;
+				if (projectScratchEpoch > 0n) {
+					const ep = heldEpochs.get(b.id);
+					if (ep !== undefined) {
+						staleEpoch = ep < projectScratchEpoch;
+					} else if (heldEpochs.size > 0 && !anyHeldCurrentEpoch) {
+						staleEpoch = true;
+					}
+				}
+				if (!staleEpoch) {
+					localWarm = true;
+					if ((b.builtAt ?? 0n) > localWarmBuiltAt) localWarmBuiltAt = b.builtAt ?? 0n;
+				}
 			}
 			if (b.state === BaseState.BUILDING && b.cold) coldBuilding = true;
 			if (!newest || b.generation > newest.generation) newest = b;

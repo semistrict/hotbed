@@ -263,8 +263,13 @@ export class CladefsStore {
 		arch: string,
 		allowedTenant: bigint | null | undefined,
 		runtime: string,
+		minScratchEpoch = 0n,
 	): boolean {
-		return this.sharedBaseRows(project, arch, allowedTenant, runtime, "1").length > 0;
+		if (minScratchEpoch <= 0n) {
+			return this.sharedBaseRows(project, arch, allowedTenant, runtime, "1").length > 0;
+		}
+		const latest = this.latestSharedBase(project, arch, allowedTenant, runtime);
+		return Boolean(latest && latest.scratchEpoch >= minScratchEpoch);
 	}
 
 	private sharedBaseRows(
