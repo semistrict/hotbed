@@ -25,6 +25,10 @@ import { KEEP_HISTORY_MS } from "./store/index.ts";
 // Bounded per-CommandDO output storage: keep up to 32 MiB total (2 MiB head + 30 MiB tail)
 // so a runaway command can never exhaust a Durable Object's SQLite quota.
 const MAX_STORED_OUTPUT_BYTES = 32 << 20;
+// Cloudflare Workers DO RPC limits serialized return values to 32 MiB. A full
+// 32 MiB stored log + chunk metadata serializes to ~34.3 MiB, so cap each
+// single RPC page at 16 MiB and paginate in CommandStore.readOutputChunks.
+export const MAX_RPC_OUTPUT_BYTES = 16 << 20;
 const KEEP_HEAD_OUTPUT_BYTES = 2 << 20;
 const KEEP_TAIL_OUTPUT_BYTES = 28 << 20;
 const DEFAULT_LOG_LINES_MAX_BYTES = 1 << 20;
@@ -53,6 +57,7 @@ export interface CommandOutputStreamRead {
 	chunks: TimedOutputChunk[];
 	eof: boolean;
 	hasOutput: boolean;
+	hasMore?: boolean;
 }
 
 export interface CommandOutputLinesResult {
@@ -504,11 +509,18 @@ export class CommandDO extends DurableObject<Env> {
 					"SELECT offset, next_offset, received_at, data FROM command_output_chunks WHERE next_offset > ? ORDER BY offset",
 					afterOffset,
 				);
+		const rpcBudget =
+			maxBytes > 0 ? Math.min(maxBytes, MAX_RPC_OUTPUT_BYTES) : MAX_RPC_OUTPUT_BYTES;
 		const chunks: TimedOutputChunk[] = [];
 		let bytes = 0;
 		for (let r = rows.next(); !r.done; r = rows.next()) {
 			const data = toUint8Array(r.value.data);
 			if (!data) continue;
+			if (chunks.length > 0 && bytes + data.byteLength > MAX_RPC_OUTPUT_BYTES) {
+				// Current row would cross the per-RPC cap: stop before it so the
+				// caller can paginate from the last returned chunk's nextOffset.
+				return { chunks, eof: false, hasOutput: true, hasMore: true };
+			}
 			chunks.push({
 				offset: num(r.value.offset),
 				nextOffset: num(r.value.next_offset),
@@ -516,12 +528,16 @@ export class CommandDO extends DurableObject<Env> {
 				data,
 			});
 			bytes += data.byteLength;
-			if (maxBytes > 0 && bytes >= maxBytes) {
-				// Stopped at the budget: at the end only if no row follows.
-				return { chunks, eof: eof && rows.next().done === true, hasOutput: true };
+			if (bytes >= rpcBudget) {
+				// Stopped at the budget: only peek the next row when eof is true
+				// or we hit the per-RPC cap (so CommandStoreClient knows whether
+				// to paginate), avoiding an extra row read on bounded live reads.
+				const hitRpcCap = maxBytes === 0 || maxBytes > MAX_RPC_OUTPUT_BYTES;
+				const hasMore = eof || hitRpcCap ? rows.next().done !== true : true;
+				return { chunks, eof: eof && !hasMore, hasOutput: true, hasMore };
 			}
 		}
-		return { chunks, eof, hasOutput: true };
+		return { chunks, eof, hasOutput: true, hasMore: false };
 	}
 
 	getOutputLines(tail = 2000, maxBytes = DEFAULT_LOG_LINES_MAX_BYTES): CommandOutputLinesResult {
@@ -740,7 +756,42 @@ export class CommandStoreClient {
 		afterOffset = 0,
 		maxBytes = 0,
 	): Promise<CommandOutputStreamRead> {
-		return this.stub(commandId).readOutputChunks(afterOffset, maxBytes);
+		const stub = this.stub(commandId);
+		if (maxBytes > 0 && maxBytes <= MAX_RPC_OUTPUT_BYTES) {
+			return stub.readOutputChunks(afterOffset, maxBytes);
+		}
+		const allChunks: TimedOutputChunk[] = [];
+		let cursor = afterOffset;
+		let totalBytes = 0;
+		let hasOutput = false;
+		let eof = false;
+		for (;;) {
+			const pageBudget =
+				maxBytes > 0 ? Math.min(maxBytes - totalBytes, MAX_RPC_OUTPUT_BYTES) : MAX_RPC_OUTPUT_BYTES;
+			const page = await stub.readOutputChunks(cursor, pageBudget);
+			if (!page.hasOutput) {
+				return hasOutput ? { chunks: allChunks, eof, hasOutput: true, hasMore: false } : page;
+			}
+			hasOutput = true;
+			eof = page.eof;
+			if (page.chunks.length === 0) {
+				return { chunks: allChunks, eof, hasOutput: true, hasMore: false };
+			}
+			for (const c of page.chunks) {
+				allChunks.push(c);
+				totalBytes += c.data.byteLength;
+			}
+			const lastNext = page.chunks[page.chunks.length - 1]!.nextOffset;
+			if (!page.hasMore || eof || lastNext <= cursor || (maxBytes > 0 && totalBytes >= maxBytes)) {
+				return {
+					chunks: allChunks,
+					eof,
+					hasOutput: true,
+					hasMore: Boolean(page.hasMore) && maxBytes > 0 && totalBytes >= maxBytes,
+				};
+			}
+			cursor = lastNext;
+		}
 	}
 
 	async outputStatus(commandId: string): Promise<{ eof: boolean; hasOutput: boolean }> {

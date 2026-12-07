@@ -4,7 +4,12 @@ import { createClient, type Interceptor } from "@connectrpc/connect";
 import { createFetchClient } from "@connectrpc/connect/protocol";
 import { createTransport } from "@connectrpc/connect/protocol-connect";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { commandDoName, type CommandDO } from "../src/command-do.ts";
+import {
+	CommandStoreClient,
+	commandDoName,
+	MAX_RPC_OUTPUT_BYTES,
+	type CommandDO,
+} from "../src/command-do.ts";
 import { KEEP_HISTORY_MS } from "../src/store/index.ts";
 import type { ControllerEnv } from "../src/controller-do.ts";
 import {
@@ -1014,6 +1019,56 @@ describe("CommandDO per-command SQLite storage via typed Workers RPC", () => {
 			expect(decoded).toBe("after\n");
 		} finally {
 			ws.close(1000, "test done");
+		}
+	});
+
+	it("paginates readOutputChunks past MAX_RPC_OUTPUT_BYTES without exceeding DO RPC limits", async () => {
+		const cmdId = "c-large-rpc-output";
+		const clusterId = "test-large-rpc";
+		const testEnv = env as unknown as ControllerEnv;
+		const store = new CommandStoreClient(testEnv.COMMAND, clusterId);
+		const stub = testEnv.COMMAND.getByName(commandDoName(clusterId, cmdId));
+
+		// Push 5 × 4 MiB = 20 MiB (> 16 MiB MAX_RPC_OUTPUT_BYTES, < 32 MiB stored cap).
+		const chunkSize = 4 << 20;
+		const totalChunks = 5;
+		for (let i = 0; i < totalChunks; i++) {
+			const data = new Uint8Array(chunkSize);
+			data.fill(0x41 + i);
+			await stub.appendOutputChunks({
+				chunks: [
+					{
+						offset: i * chunkSize,
+						nextOffset: (i + 1) * chunkSize,
+						receivedAt: 1_700_000_000_000 + i,
+						data,
+					},
+				],
+				eof: i === totalChunks - 1,
+				nowMs: 1_700_000_000_000 + i,
+			});
+		}
+
+		// Direct DO RPC caps a single return at MAX_RPC_OUTPUT_BYTES (16 MiB) and signals hasMore.
+		const singlePage = await stub.readOutputChunks(0, 0);
+		expect(singlePage.hasOutput).toBe(true);
+		expect(singlePage.hasMore).toBe(true);
+		expect(singlePage.eof).toBe(false);
+		const singlePageBytes = singlePage.chunks.reduce((sum, c) => sum + c.data.byteLength, 0);
+		expect(singlePageBytes).toBeLessThanOrEqual(MAX_RPC_OUTPUT_BYTES);
+		expect(singlePage.chunks.length).toBe(4);
+
+		// CommandStoreClient paginates transparently and reassembles all 20 MiB in order.
+		const full = await store.readOutputChunks(cmdId, 0, 0);
+		expect(full.hasOutput).toBe(true);
+		expect(full.eof).toBe(true);
+		expect(full.hasMore).toBe(false);
+		expect(full.chunks.length).toBe(totalChunks);
+		for (let i = 0; i < totalChunks; i++) {
+			expect(full.chunks[i]!.offset).toBe(i * chunkSize);
+			expect(full.chunks[i]!.nextOffset).toBe((i + 1) * chunkSize);
+			expect(full.chunks[i]!.data.byteLength).toBe(chunkSize);
+			expect(full.chunks[i]!.data[0]).toBe(0x41 + i);
 		}
 	});
 });
