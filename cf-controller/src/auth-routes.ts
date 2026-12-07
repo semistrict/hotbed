@@ -378,6 +378,19 @@ export async function handleAuthRoute(
 	if (pathname.startsWith("/auth/org/")) {
 		return orgRoute(request, url, env);
 	}
+	// Pre-Bouncer CLIs call /auth/cli/refresh and /auth/cli/device/{start,poll};
+	// answer with a structured api.Error (which old postJSON renders directly)
+	// instead of a bare 404 so users know to update and re-login (board 16654).
+	if (pathname === "/auth/cli" || pathname.startsWith("/auth/cli/")) {
+		return Response.json(
+			{
+				code: ErrorCode.NotAuthorized,
+				message: "this hotbed CLI predates Bouncer sign-in",
+				suggestion: "update hotbed (`hotbed upgrade` or reinstall) and run `hotbed login`",
+			},
+			{ status: 410 },
+		);
+	}
 	return new Response("Not Found", { status: 404 });
 }
 

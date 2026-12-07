@@ -612,4 +612,22 @@ describe("sign-in with Bouncer", () => {
 		expect(res?.status).toBe(200);
 		expect(await testEnv.GC_BUCKET.head(stray)).toBeNull();
 	});
+
+	// Board 16654: CLIs built before the Bouncer switch hit removed /auth/cli/*
+	// endpoints and should see a clear update-and-login error instead of a bare 404.
+	it("answers removed pre-Bouncer /auth/cli/* routes with 410 and an update suggestion", async () => {
+		const testEnv = makeEnv();
+		for (const path of ["/auth/cli/refresh", "/auth/cli/device/start", "/auth/cli/device/poll"]) {
+			const res = await call(testEnv, path, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: "{}",
+			});
+			expect(res.status, path).toBe(410);
+			const body = (await res.json()) as { code: string; message: string; suggestion: string };
+			expect(body.code).toBe("NOT_AUTHORIZED");
+			expect(body.message).toContain("predates Bouncer sign-in");
+			expect(body.suggestion).toContain("hotbed login");
+		}
+	});
 });
