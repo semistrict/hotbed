@@ -270,6 +270,43 @@ func RunTimed(src TimedSource, q Query) (Answer, error) {
 	return q.plain(src)
 }
 
+// tailRing keeps the last cap items in insertion order using O(cap) memory
+// without leaking backing-array prefix slices.
+type tailRing[T any] struct {
+	buf  []T
+	cap  int
+	next int
+	full bool
+}
+
+func (r *tailRing[T]) push(v T) {
+	if r.cap <= 0 {
+		return
+	}
+	if len(r.buf) < r.cap {
+		r.buf = append(r.buf, v)
+		if len(r.buf) == r.cap {
+			r.full = true
+		}
+		return
+	}
+	r.buf[r.next] = v
+	r.next++
+	if r.next == r.cap {
+		r.next = 0
+	}
+}
+
+func (r *tailRing[T]) items() []T {
+	if !r.full || r.next == 0 {
+		return r.buf
+	}
+	out := make([]T, len(r.buf))
+	n := copy(out, r.buf[r.next:])
+	copy(out[n:], r.buf[:r.next])
+	return out
+}
+
 // plain answers a query with no pattern: its range's head, its tail, or by
 // default the last lines that fit.
 func (q *Query) plain(src TimedSource) (Answer, error) {
@@ -286,6 +323,7 @@ func (q *Query) plain(src TimedSource) (Answer, error) {
 	}
 	take := min(want, max)
 	var picked []*pb.OutputLine
+	tail := tailRing[*pb.OutputLine]{cap: take}
 	var inRange int64
 	var all int64
 	total, final, err := q.lines(src, func(n int64, text string, ts int64, sinceLine int64) {
@@ -299,16 +337,16 @@ func (q *Query) plain(src TimedSource) (Answer, error) {
 		inRange++
 		l := &pb.OutputLine{Number: n, Text: clip(text), ReceivedAt: ts}
 		if fromEnd {
-			picked = append(picked, l)
-			if len(picked) > take {
-				picked = picked[1:]
-			}
+			tail.push(l)
 		} else if len(picked) < take {
 			picked = append(picked, l)
 		}
 	})
 	if err != nil {
 		return Answer{}, err
+	}
+	if fromEnd {
+		picked = tail.items()
 	}
 	a := Answer{Lines: picked, Total: total, Final: final, InRange: all}
 	if left := inRange - int64(len(picked)); left > 0 {
@@ -346,8 +384,12 @@ func (q *Query) grep(src TimedSource) (Answer, error) {
 	case q.Tail > 0:
 		want, fromEnd = q.Tail, true
 	}
-	// First pass: which matches to show, and how many there are.
+	// First pass: which matches to show, and how many there are. Bound kept
+	// match indexes by max (the response can hold at most max lines) and use a
+	// fixed-size ring for --tail so huge --head/--tail values stay O(max).
+	take := min(want, max)
 	var chosen []int64
+	tail := tailRing[int64]{cap: take}
 	var matches, all int64
 	total, final, err := q.lines(src, func(n int64, text string, _ int64, sinceLine int64) {
 		if !q.inRange(n, sinceLine) {
@@ -360,12 +402,9 @@ func (q *Query) grep(src TimedSource) (Answer, error) {
 		matches++
 		switch {
 		case fromEnd:
-			chosen = append(chosen, n)
-			if len(chosen) > want {
-				chosen = chosen[1:]
-			}
-		case want > 0:
-			if len(chosen) < want {
+			tail.push(n)
+		case take > 0:
+			if len(chosen) < take {
 				chosen = append(chosen, n)
 			}
 		default:
@@ -378,6 +417,9 @@ func (q *Query) grep(src TimedSource) (Answer, error) {
 	if err != nil {
 		return Answer{}, err
 	}
+	if fromEnd {
+		chosen = tail.items()
+	}
 	a := Answer{Total: total, Final: final, Matches: matches, InRange: all}
 	if len(chosen) == 0 {
 		return a, nil
@@ -388,7 +430,7 @@ func (q *Query) grep(src TimedSource) (Answer, error) {
 		isMatch[m] = true
 	}
 	ci := 0 // the first chosen match not yet past
-	cut := false
+	cut := want > max && matches > int64(max)
 	_, _, err = q.lines(src, func(n int64, text string, ts int64, sinceLine int64) {
 		for ci < len(chosen) && chosen[ci]+int64(q.Context) < n {
 			ci++

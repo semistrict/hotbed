@@ -300,3 +300,36 @@ func TestTTYColsClipMatchAndRawGrepPast256KiB(t *testing.T) {
 		t.Fatalf("raw grep missed match past 256 KiB: matches=%d lines=%+v", a.Matches, a.Lines)
 	}
 }
+
+func TestGrepLargeHeadTailBoundedByMax(t *testing.T) {
+	var b strings.Builder
+	for i := 1; i <= 50; i++ {
+		fmt.Fprintf(&b, "hit %d\n", i)
+	}
+	out := b.String()
+	re := regexp.MustCompile("hit")
+
+	// --tail larger than Max keeps only the last Max matches and marks the answer capped.
+	tailAns := run(t, out, Query{Grep: re, Tail: 100_000, Max: 5})
+	if tailAns.Matches != 50 || len(tailAns.Lines) != 5 {
+		t.Fatalf("large tail = matches %d len %d, want 50 and 5", tailAns.Matches, len(tailAns.Lines))
+	}
+	if tailAns.Lines[0].Number != 46 || tailAns.Lines[4].Number != 50 {
+		t.Fatalf("large tail lines = %d..%d, want 46..50", tailAns.Lines[0].Number, tailAns.Lines[4].Number)
+	}
+	if !strings.Contains(tailAns.Omitted, "an answer holds at most 5 lines") {
+		t.Fatalf("large tail omitted = %q, want max-lines notice", tailAns.Omitted)
+	}
+
+	// --head larger than Max keeps only the first Max matches and marks the answer capped.
+	headAns := run(t, out, Query{Grep: re, Head: 100_000, Max: 5})
+	if headAns.Matches != 50 || len(headAns.Lines) != 5 {
+		t.Fatalf("large head = matches %d len %d, want 50 and 5", headAns.Matches, len(headAns.Lines))
+	}
+	if headAns.Lines[0].Number != 1 || headAns.Lines[4].Number != 5 {
+		t.Fatalf("large head lines = %d..%d, want 1..5", headAns.Lines[0].Number, headAns.Lines[4].Number)
+	}
+	if !strings.Contains(headAns.Omitted, "an answer holds at most 5 lines") {
+		t.Fatalf("large head omitted = %q, want max-lines notice", headAns.Omitted)
+	}
+}
