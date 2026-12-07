@@ -21,6 +21,31 @@ func TestDarwinSystemCPU(t *testing.T) {
 	if _, err := sys.Pressure("cpu"); !errors.Is(err, errors.ErrUnsupported) {
 		t.Fatalf("darwinSystem.Pressure(cpu) err = %v, want ErrUnsupported", err)
 	}
+	memP, err := sys.Pressure("memory")
+	if err != nil {
+		t.Fatalf("darwinSystem.Pressure(memory) err = %v, want nil", err)
+	}
+	if memP < 0 || memP > 100 || math.IsNaN(memP) {
+		t.Fatalf("darwinSystem.Pressure(memory) = %v, want in [0, 100]", memP)
+	}
+}
+
+func TestDarwinMemoryPressurePercent(t *testing.T) {
+	if got := darwinMemoryPressurePercent(1, 78, true); got != 0 {
+		t.Fatalf("normal/78 = %v, want 0", got)
+	}
+	if got := darwinMemoryPressurePercent(1, 28, true); got != 7 {
+		t.Fatalf("normal/28 = %v, want 7 (triggers proactive reclaim without holding)", got)
+	}
+	if got := darwinMemoryPressurePercent(1, 10, true); got != 10 {
+		t.Fatalf("normal/10 = %v, want 10 (capped below memPressureResumeAt)", got)
+	}
+	if got := darwinMemoryPressurePercent(2, 20, true); got != 30 {
+		t.Fatalf("warn = %v, want 30 (>= admitPressure)", got)
+	}
+	if got := darwinMemoryPressurePercent(4, 5, true); got != 80 {
+		t.Fatalf("critical = %v, want 80", got)
+	}
 }
 
 func TestParseDarwinLoadavg(t *testing.T) {

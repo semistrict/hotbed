@@ -37,10 +37,11 @@ func hostUnits() Units { return nil }
 // hostSystem measures the Mac through sysctl(3).
 func hostSystem(string) System { return darwinSystem{} }
 
-// darwinSystem measures a Mac. macOS has no pressure stall information or
-// OOM kill count (errors.ErrUnsupported); CPU load comes from sysctl
-// vm.loadavg divided by logical CPUs (clamped to [0, 1]) so placement sees
-// host and VM load without requiring cgo/Mach traps.
+// darwinSystem measures a Mac. CPU load comes from sysctl vm.loadavg divided
+// by logical CPUs (clamped to [0, 1]), and memory pressure comes from macOS's
+// kern.memorystatus_vm_pressure_level / kern.memorystatus_level sysctls, so
+// placement and admission see host load and memory pressure without cgo.
+// CPU PSI and OOM kill counts remain errors.ErrUnsupported.
 type darwinSystem struct{}
 
 func (darwinSystem) Resources() (*pb.Resources, error) {
@@ -68,10 +69,48 @@ func (darwinSystem) Resources() (*pb.Resources, error) {
 	}, nil
 }
 
-func (darwinSystem) Meminfo() (sysinfo.Mem, error)    { return darwinMemory() }
-func (darwinSystem) Pressure(string) (float64, error) { return 0, errors.ErrUnsupported }
-func (darwinSystem) CPU() (sysinfo.CPUShare, error)   { return darwinCPU() }
-func (darwinSystem) OOMKills() (int64, error)         { return 0, errors.ErrUnsupported }
+func (darwinSystem) Meminfo() (sysinfo.Mem, error) { return darwinMemory() }
+func (darwinSystem) Pressure(resource string) (float64, error) {
+	if resource == "memory" {
+		return darwinMemoryPressure()
+	}
+	return 0, errors.ErrUnsupported
+}
+func (darwinSystem) CPU() (sysinfo.CPUShare, error) { return darwinCPU() }
+func (darwinSystem) OOMKills() (int64, error)       { return 0, errors.ErrUnsupported }
+
+// darwinMemoryPressure reads macOS's kernel memory-pressure state via sysctl
+// and maps it onto the 0..100 percentage scale used by worker admission
+// (guestCacheReclaimPressure=5%, memPressureResumeAt=12%, admitPressure=22%).
+func darwinMemoryPressure() (float64, error) {
+	vmLevel, err := unix.SysctlUint32("kern.memorystatus_vm_pressure_level")
+	if err != nil {
+		return 0, fmt.Errorf("sysctl kern.memorystatus_vm_pressure_level: %w", err)
+	}
+	memLevel, memErr := unix.SysctlUint32("kern.memorystatus_level")
+	return darwinMemoryPressurePercent(vmLevel, memLevel, memErr == nil), nil
+}
+
+// darwinMemoryPressurePercent maps macOS kern.memorystatus_vm_pressure_level
+// (1=normal, 2=warn, 4=critical) and kern.memorystatus_level (0..100 free %)
+// into the worker's memory-pressure percentage:
+//   - CRITICAL (>=4): 80% (holds admission & triggers guest cache reclaim)
+//   - WARN     (>=2): 30% (holds admission & triggers guest cache reclaim)
+//   - NORMAL   (1):   0% while free level >= 35%; ramps 1..10% as free level
+//     drops from 34%..25% so proactive guest page-cache reclaim (>=5%) fires
+//     before macOS enters WARN, without holding admission (<12%).
+func darwinMemoryPressurePercent(vmLevel, memLevel uint32, hasMemLevel bool) float64 {
+	switch {
+	case vmLevel >= 4:
+		return 80
+	case vmLevel >= 2:
+		return 30
+	case hasMemLevel && memLevel < 35:
+		return min(10, float64(35-memLevel))
+	default:
+		return 0
+	}
+}
 
 // darwinCPU estimates host CPU utilization from the 1-minute load average
 // (sysctl vm.loadavg) divided by logical CPU count, clamped to [0, 1].

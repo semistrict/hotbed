@@ -355,7 +355,7 @@ func (e *Engine) admission() *pb.Admission {
 	if e.cladefsd.sampled() {
 		a.Signals = append(a.Signals, e.cladefsd.signal(now, waiting["cladefsd"]))
 	}
-	if os := e.objectStore; os != nil && (os.GetMemoryFull() || os.GetExtentCacheFloorBytes() > 0) {
+	if os := e.objectStore; os != nil && (os.GetMemoryFull() || os.GetMemoryPressure() || os.GetExtentCacheFloorBytes() > 0) {
 		cladefsHeld, _ := e.cladefsMemoryStarved()
 		val := float64(os.GetExtentCacheLimitBytes())
 		if val == 0 {
