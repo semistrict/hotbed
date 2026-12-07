@@ -843,8 +843,8 @@ export function notifyMentionedPersistentAgents(
 		"",
 		snippet,
 		"",
-		`Inspect: \`hotbed board thread ${threadId}\``,
-		`Reply: \`hotbed board post --re ${threadId} "..."\``,
+		`Inspect: \`hotbed board read ${threadId}\``,
+		`Reply: \`hotbed board reply ${threadId} "..."\``,
 	].join("\n");
 
 	for (const agent of activeAgents) {

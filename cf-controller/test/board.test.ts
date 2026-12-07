@@ -1069,7 +1069,8 @@ describe("BoardService", () => {
 		expect(msgs.data.messages).toHaveLength(3);
 		const bodies = msgs.data.messages.map((m) => m.body).join("\n===\n");
 		expect(bodies).toContain(`message #${postRes.data.message.id}`);
-		expect(bodies).toContain(`hotbed board thread ${postRes.data.message.id}`);
+		expect(bodies).toContain(`hotbed board read ${postRes.data.message.id}`);
+		expect(bodies).toContain(`hotbed board reply ${postRes.data.message.id}`);
 		expect(bodies).toContain(`task #${taskRes.data.task.id}`);
 		expect(bodies).toContain(`issue #${issueRes.data.task.id}`);
 		expect(bodies).not.toContain("Self note");
