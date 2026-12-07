@@ -295,9 +295,26 @@ func TestSessionStartReplacesOnlyWhenTold(t *testing.T) {
 	}
 
 	c.ok(nil, "session", "start", "one-fox")
+
+	// Seed a global and a project memory, then run plain `hotbed session start`
+	// on the already-bound T3 thread: it must idempotently reuse one-fox AND
+	// print the full startup briefing including both memories (board #16844).
+	c.ok(nil, "memory", "add", "--global", "--slug", "global-rule", "--summary", "Always check global rule.", "--body", "global body", "--rationale", "test")
+	c.ok(nil, "memory", "add", "--slug", "proj-rule", "--summary", "Always check project rule.", "--body", "project body", "--rationale", "test")
+	code, reusedOut, stderr := c.hotbed("session", "start")
+	if code != 0 {
+		t.Fatalf("idempotent session start failed (exit %d): stdout=%q stderr=%q", code, reusedOut, stderr)
+	}
+	for _, want := range []string{"one-fox", "global-rule", "proj-rule", "Skills ("} {
+		if !strings.Contains(reusedOut, want) {
+			t.Fatalf("idempotent session start briefing missing %q;\ngot:\n%s", want, reusedOut)
+		}
+	}
+	current("one-fox")
+
 	_, e := c.fails("session", "start", "two-fox")
 	if e.Code != api.CodeConflict || e.Message != "T3 thread thread-replace is bound to session one-fox, which is live" ||
-		e.Suggestion != "keep using one-fox (hotbed session status), end it first (hotbed session end), or pass --replace to end it and start a new one" {
+		e.Suggestion != "run `hotbed session start` to resume one-fox with its briefing (or `hotbed memory ls`), end it first (`hotbed session end`), or pass --replace to end it and start a new one" {
 		t.Fatalf("second start = %+v, want CONFLICT naming one-fox", e)
 	}
 	if _, e := c.fails("session", "status", "-s", "two-fox"); e.Code != api.CodeNotFound {

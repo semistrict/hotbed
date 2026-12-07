@@ -71,6 +71,7 @@ func (c *sessionStartCmd) start(ctx context.Context, d deps) (*pb.Session, error
 	// prevBound is whatever was bound here before StartSession; replaced is the
 	// live session bound here that the new one replaces.
 	var prevBound, replaced string
+	reqID, reqResume := c.Name, c.Resume
 	if binds {
 		prevBound = m.bound(place)
 		if prevBound != "" && !(c.Resume && prevBound == c.Name) {
@@ -79,22 +80,30 @@ func (c *sessionStartCmd) start(ctx context.Context, d deps) (*pb.Session, error
 				return nil, err
 			}
 			if live && !c.Replace {
-				return nil, api.Errorf(api.CodeConflict, "%s is bound to session %s, which is live", place, prevBound).
-					WithSuggestion(fmt.Sprintf("keep using %s (hotbed session status), end it first (hotbed session end), or pass --replace to end it and start a new one", prevBound))
+				if c.Name == "" || c.Name == prevBound {
+					// Idempotently resume the already-bound live session so the
+					// caller receives the full startup briefing (memories, skills,
+					// persistent agents, reminders) instead of failing (board #16844).
+					reqID = prevBound
+					reqResume = true
+				} else {
+					return nil, api.Errorf(api.CodeConflict, "%s is bound to session %s, which is live", place, prevBound).
+						WithSuggestion(fmt.Sprintf("run `hotbed session start` to resume %s with its briefing (or `hotbed memory ls`), end it first (`hotbed session end`), or pass --replace to end it and start a new one", prevBound))
+				}
 			}
-			if live {
+			if live && c.Replace {
 				replaced = prevBound
 			}
 		}
 	}
 	tid := strings.TrimSpace(c.T3CodeThreadID)
 	sess, err := cl.sessions.StartSession(ctx, &pb.StartSessionRequest{
-		Id:              c.Name,
+		Id:              reqID,
 		Agent:           c.Agent,
 		Model:           strings.TrimSpace(c.Model),
 		Project:         c.Project,
 		Remote:          remote,
-		Resume:          c.Resume,
+		Resume:          reqResume,
 		T3CodeThreadId:  tid,
 		T3CodeThreadUrl: d.t3codeThreadURL(ctx, tid),
 		OmitMemories:    c.OmitMemories,
