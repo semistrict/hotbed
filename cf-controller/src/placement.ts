@@ -53,11 +53,21 @@ export interface ArchPreference {
  */
 export function preferredArchFor(fit: Candidate[], p?: Placement): ArchPreference | undefined {
 	if (p?.arch || p?.node) return undefined;
+	// If at least one architecture has a warm, non-broken base for this project,
+	// never prefer an architecture with zero warm bases (which would penalize
+	// warm nodes by SCARCE_ARCH_COST and route runs into long cold builds).
+	const warmArches = new Set<string>();
+	for (const c of fit) {
+		if (!c.tunnelConnected || c.broken || !c.warm) continue;
+		const arch = c.view.hb?.resources?.arch ?? "";
+		if (arch) warmArches.add(arch);
+	}
 	const archCpus = new Map<string, number>();
 	for (const c of fit) {
-		if (!c.tunnelConnected) continue;
+		if (!c.tunnelConnected || c.broken) continue;
 		const arch = c.view.hb?.resources?.arch ?? "";
 		if (!arch) continue;
+		if (warmArches.size > 0 && !warmArches.has(arch)) continue;
 		archCpus.set(arch, (archCpus.get(arch) ?? 0) + Math.max(c.cpus, 0));
 	}
 	if (archCpus.size < 2) return undefined;
@@ -211,7 +221,8 @@ function candidateLacksRoomToFork(
 		candidateHoldsOn(c, "disk-free") ||
 		candidateHoldsOn(c, "cladefs-disk") ||
 		candidateDiskShort(c, p) ||
-		candidateMemoryShort(c, p, fit)
+		candidateMemoryShort(c, p, fit) ||
+		(c.broken && fit.some((other) => !other.broken))
 	);
 }
 
@@ -243,6 +254,7 @@ function candidateMemoryNeed(c: Candidate, p?: Placement): bigint {
 
 export function candidateHasCapacity(c: Candidate, p?: Placement): boolean {
 	if (!c.tunnelConnected) return false;
+	if (c.broken && !c.mine) return false;
 	if (c.mineBusy) return false;
 	if (candidateHolds(c, p)) return false;
 	if (c.parked > 0) return false;
@@ -528,7 +540,7 @@ export function buildCandidates(
 		let localWarm = false;
 		let localWarmBuiltAt = 0n;
 		let coldBuilding = false;
-		let newest: Base | undefined;
+		let newestFinished: Base | undefined;
 		for (const b of nv.bases) {
 			if (b.project !== project) continue;
 			if (b.state === BaseState.WARM) {
@@ -536,7 +548,12 @@ export function buildCandidates(
 				if ((b.builtAt ?? 0n) > localWarmBuiltAt) localWarmBuiltAt = b.builtAt ?? 0n;
 			}
 			if (b.state === BaseState.BUILDING && b.cold) coldBuilding = true;
-			if (!newest || b.generation > newest.generation) newest = b;
+			if (
+				(b.state === BaseState.WARM || b.state === BaseState.FAILED) &&
+				(!newestFinished || b.generation > newestFinished.generation)
+			) {
+				newestFinished = b;
+			}
 		}
 		let otherColdBuildAt: bigint | undefined;
 		if (!coldBuilding && arch && nodeRuntimes.length > 0) {
@@ -565,7 +582,7 @@ export function buildCandidates(
 		) {
 			warm = true;
 		}
-		const broken = !warm && !coldBuilding && !!newest && newest.state === BaseState.FAILED;
+		const broken = !warm && !!newestFinished && newestFinished.state === BaseState.FAILED;
 
 		let cpus = 0;
 		let cpuBusy = 0;
