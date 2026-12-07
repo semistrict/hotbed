@@ -1967,9 +1967,11 @@ func refreshWorkspaceCaptureMetaLocked(w *workspace) {
 }
 
 // autoCaptureMaxWorkDiskPct caps guest /work disk utilization for automatic
-// ephemeral workspace base promotion so a bloated workspace (e.g. 238/256 GiB
-// of stale target/ artifacts, board 16509) cannot poison future project forks.
-const autoCaptureMaxWorkDiskPct = 75
+// ephemeral workspace base promotion so a nearly-full workspace (e.g.
+// 238/256 GiB = 93% full with 18 GiB free, board 16509) cannot poison future
+// project forks, while still allowing legitimately large multi-toolchain caches
+// (e.g. Cargo + Bazel/V8 at ~78-85% / 40-55 GiB free on a 256 GiB disk).
+const autoCaptureMaxWorkDiskPct = 90
 
 func workDiskTooFullForAutoCapture(total, avail uint64) bool {
 	if total == 0 {

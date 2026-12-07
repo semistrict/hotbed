@@ -2174,16 +2174,16 @@ func TestWorkDiskTooFullForAutoCapture(t *testing.T) {
 	if workDiskTooFullForAutoCapture(0, 0) {
 		t.Fatal("unknown disk size must not block auto-capture")
 	}
-	if workDiskTooFullForAutoCapture(256*gib, 100*gib) {
-		t.Fatal("156/256 GiB (61%) must allow auto-capture")
+	if workDiskTooFullForAutoCapture(256*gib, 55*gib) {
+		t.Fatal("201/256 GiB (78%, 55 GiB free) must allow auto-capture")
 	}
-	// Board 16509: 238/256 GiB (93%) and 192/256 GiB (75%) must be refused so
-	// bloated workspaces cannot poison future project forks.
+	// Board 16509: 238/256 GiB (93%) and 231/256 GiB (90%) must be refused so
+	// nearly-full workspaces cannot poison future project forks.
 	if !workDiskTooFullForAutoCapture(256*gib, 18*gib) {
 		t.Fatal("238/256 GiB (93%) must block auto-capture")
 	}
-	if !workDiskTooFullForAutoCapture(256*gib, 64*gib) {
-		t.Fatal("192/256 GiB (75%) must block auto-capture")
+	if !workDiskTooFullForAutoCapture(256*gib, 25*gib) {
+		t.Fatal("231/256 GiB (90%) must block auto-capture")
 	}
 }
 
