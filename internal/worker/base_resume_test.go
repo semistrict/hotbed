@@ -850,6 +850,63 @@ func TestAWaiterForAProjectsLockAsTheWorkerStopsPlansNothing(t *testing.T) {
 	}
 }
 
+// Canceling a workspace's context while it waits for another workspace's
+// in-flight base build must unblock ensure immediately without waiting for the
+// lock holder to finish (otherwise ReleaseWorkspace times out).
+func TestEnsureCancelsWhileWaitingForProjectLock(t *testing.T) {
+	var h heldBases
+	p := stepProject()
+	ctx, cancel := context.WithCancel(context.Background())
+	lock := h.lock(p.Name)
+	lock.Lock()
+	defer lock.Unlock()
+
+	out := make(chan error, 1)
+	go func() {
+		_, err := h.ensure(ctx, baseRequest{
+			project: p, runtime: runtime.KindVM, recipe: "r1", baseID: "demo-vm-r1",
+			build: func(context.Context, basePlan) (builtBase, error) {
+				t.Error("canceled waiter unexpectedly entered build")
+				return builtBase{}, nil
+			},
+		})
+		out <- err
+	}()
+
+	cancel()
+	select {
+	case err := <-out:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("ensure err = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("ensure blocked on project lock after context cancellation")
+	}
+}
+
+// Releasing a second workspace that is queued behind another workspace's
+// in-flight base freshen must succeed immediately instead of timing out.
+func TestReleaseWorkspaceCancelsWaiterBehindBaseBuild(t *testing.T) {
+	r := newRestartRig(t)
+	p := stepProject()
+	r.createVMWorkspace("wsa", p, "")
+	baseID, freshen := r.freshening(p)
+	cell := r.buildCell(baseID)
+	r.createVMWorkspace("wsb", p, "")
+
+	relCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := r.eng.ReleaseWorkspace(relCtx, "wsb"); err != nil {
+		t.Fatalf("ReleaseWorkspace(wsb) while wsa holds base lock = %v, want nil", err)
+	}
+
+	// wsa's base build continues unaffected and completes normally.
+	r.guests.write(freshen, "::hotbed:: step 1/1 build\n::hotbed:: step-done build 1000\n")
+	r.guests.end(freshen, 0)
+	r.wantBuilt(p, baseID, cell)
+	r.wantReady("wsa", baseID)
+}
+
 // Two runs waiting for the same base both ride out a restart: the second
 // waits for the build the first's restart left running.
 func TestTwoWorkspacesWaitingForOneBaseRideOutARestart(t *testing.T) {

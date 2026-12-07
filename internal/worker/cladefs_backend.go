@@ -239,7 +239,7 @@ type cladefsCore struct {
 	// none serves one (machined embeds its daemon; tests run none).
 	metricsURL string
 
-	baseMu     sync.Mutex // serializes base image provisioning
+	baseMu     ctxLock   // serializes base image provisioning (context-cancelable)
 	held       heldBases  // the project bases this node hands out
 	retirer    baseRetirer
 	imagesMu      sync.Mutex
@@ -773,7 +773,9 @@ func (c *cladefsCore) EnsureProvisionedBaseImage(ctx context.Context, spec basei
 	spec = spec.Normalized()
 	key := c.peer.baseKey(spec)
 
-	c.baseMu.Lock()
+	if err := c.baseMu.LockContext(ctx); err != nil {
+		return cladefs.CellRef{}, err
+	}
 	defer c.baseMu.Unlock()
 
 	now := time.Now()

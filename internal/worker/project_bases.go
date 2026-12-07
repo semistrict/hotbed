@@ -222,7 +222,46 @@ type heldBases struct {
 	fresh   map[string]bool
 	retired []*pb.CladefsCell  // deleted as the controller asked, not yet reported
 	deletes *bucketCellDeletes // paces those deletes; shared with the baseRetirer
-	locks   sync.Map           // project -> *sync.Mutex, held while its base freshens
+	locks   sync.Map           // project -> *ctxLock, held while its base freshens
+}
+
+// ctxLock is a single-holder lock whose acquisition can be canceled via a
+// context. Used for long-held per-project base-build and base-image locks so
+// ReleaseWorkspace cancels a waiting prepare immediately instead of timing out.
+type ctxLock struct {
+	once sync.Once
+	ch   chan struct{}
+}
+
+func (l *ctxLock) init() {
+	l.once.Do(func() { l.ch = make(chan struct{}, 1) })
+}
+
+func (l *ctxLock) Lock() {
+	l.init()
+	l.ch <- struct{}{}
+}
+
+func (l *ctxLock) LockContext(ctx context.Context) error {
+	l.init()
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	select {
+	case l.ch <- struct{}{}:
+		if ctx.Err() != nil {
+			<-l.ch
+			return context.Cause(ctx)
+		}
+		return nil
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	}
+}
+
+func (l *ctxLock) Unlock() {
+	l.init()
+	<-l.ch
 }
 
 // load reads the bases cached in dir, keeping tenant's, and keeps them there from now on.
@@ -341,9 +380,9 @@ func (h *heldBases) holds(tenant, cell uint64) bool {
 	return false
 }
 
-func (h *heldBases) lock(project string) *sync.Mutex {
-	mu, _ := h.locks.LoadOrStore(project, &sync.Mutex{})
-	return mu.(*sync.Mutex)
+func (h *heldBases) lock(project string) *ctxLock {
+	mu, _ := h.locks.LoadOrStore(project, &ctxLock{})
+	return mu.(*ctxLock)
 }
 
 // report returns the bases held, as rt's, and the cells retired and not yet reported.
@@ -595,15 +634,10 @@ func (h *heldBases) ensureOnce(ctx context.Context, r baseRequest) (ensureBaseRe
 	}
 
 	lock := h.lock(name)
-	lock.Lock()
-	defer lock.Unlock()
-	// The lock's last holder may have let it go because ctx ended (the
-	// worker stopping leaves its build for the next worker): nothing is to
-	// be planned on a context that ended, least of all a build of the base
-	// that build makes, which would take its record over.
-	if ctx.Err() != nil {
-		return ensureBaseResult{}, context.Cause(ctx)
+	if err := lock.LockContext(ctx); err != nil {
+		return ensureBaseResult{}, err
 	}
+	defer lock.Unlock()
 
 	fallback := pick()
 	if fallback.usable() && fallback.Recipe == r.recipe {
