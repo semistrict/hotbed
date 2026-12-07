@@ -413,7 +413,8 @@ func TestReviewFindingsNoneFound(t *testing.T) {
 	if len(r.Findings) != 0 || r.Report != "" {
 		t.Errorf("review = %v, want no findings and no report", r)
 	}
-	want := []string{"requested by brave-otter", "started by calm-heron", "found none by calm-heron", "finished by calm-heron"}
+	// Done with nothing to resolve, it closed by itself as it finished.
+	want := []string{"requested by brave-otter", "started by calm-heron", "found none by calm-heron", "finished by calm-heron", "closed by calm-heron"}
 	if got := reviewWhats(r); !slices.Equal(got, want) {
 		t.Errorf("events = %v\nwant %v", got, want)
 	}
@@ -776,19 +777,26 @@ func TestReviewPreExistingDeferredToBoardOnClose(t *testing.T) {
 	if dec.Findings[0].Decision != pb.FindingDecision_FINDING_DECISION_DEFERRED || dec.Findings[0].BoardTaskId != 0 {
 		t.Fatalf("deferred finding before close = %v", dec.Findings[0])
 	}
-	c.ok(nil, "review", "invalid", "1", "3", "-s", "brave-otter", "--evidence", "old.go:2 guards nil")
-
-	// Before closing, no board task exists yet.
+	// Before the last finding is decided, no board task exists yet.
 	tasksBefore := &pb.ListBoardTasksResponse{}
 	c.ok(tasksBefore, "board", "task", "ls", "-s", "brave-otter")
 	if len(tasksBefore.Tasks) != 0 {
 		t.Fatalf("board tasks before close = %d, want 0", len(tasksBefore.Tasks))
 	}
 
-	// Closing submits the deferred finding as a normal board issue and links it back.
+	// Deciding the last finding resolves every one: the review closes by
+	// itself, submitting the deferred finding as a normal board issue.
+	last := &pb.DecideFindingsResponse{}
+	c.ok(last, "review", "invalid", "1", "3", "-s", "brave-otter", "--evidence", "old.go:2 guards nil")
+	if !last.ReviewClosed {
+		t.Fatalf("deciding the last finding = %v, want the review closed", last)
+	}
+
+	// Closing by hand, as agents used to have to, returns it closed as it is.
 	closed := &pb.Review{}
 	c.ok(closed, "review", "close", "1", "-s", "brave-otter", "--reason", "triaged all findings")
-	if closed.State != pb.ReviewState_REVIEW_STATE_CLOSED || closed.Closed.GetSession() != "brave-otter" {
+	if closed.State != pb.ReviewState_REVIEW_STATE_CLOSED || closed.Closed.GetSession() != "brave-otter" ||
+		closed.Closed.GetReason() != "closed by itself: every finding resolved" {
 		t.Fatalf("closed review = %v", closed)
 	}
 	if closed.Findings[0].BoardTaskId != 0 || closed.Findings[2].BoardTaskId != 0 {
@@ -815,12 +823,14 @@ func TestReviewPreExistingDeferredToBoardOnClose(t *testing.T) {
 		t.Fatalf("filed board thread = %+v", thread.Message)
 	}
 
-	// Post-close: cannot defer/reopen or close again.
+	// Post-close: cannot defer/reopen; closing again changes nothing.
 	if _, e := c.fails("review", "reopen", "1", "2", "-s", "brave-otter"); e.Code != api.CodeConflict {
 		t.Errorf("reopen after close = %v, want CONFLICT", e)
 	}
-	if _, e := c.fails("review", "close", "1", "-s", "brave-otter"); e.Code != api.CodeConflict {
-		t.Errorf("close twice = %v, want CONFLICT", e)
+	again := &pb.Review{}
+	c.ok(again, "review", "close", "1", "-s", "brave-otter")
+	if again.Closed.GetAt() != closed.Closed.GetAt() {
+		t.Errorf("close twice = %v, want the close as it was", again.Closed)
 	}
 }
 
