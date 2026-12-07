@@ -387,11 +387,16 @@ export function candidateParts(
 	const nodeArch = c.view.hb?.resources?.arch ?? "";
 	if (archPref && nodeArch && nodeArch !== archPref.arch) {
 		const myCpus = archPref.archCpus.get(nodeArch) ?? c.cpus;
-		add(
-			"arch-capacity",
-			SCARCE_ARCH_COST,
-			`${nodeArch} has less cluster capacity than ${archPref.arch} (${myCpus} vs ${archPref.cpus} CPUs)`,
-		);
+		// Only penalize an arch that is genuinely scarce (< 75% of the largest
+		// arch's online CPU capacity), avoiding a sharp +1.5 flip when two
+		// arches have nearly equal capacity (e.g. 24 vs 26 CPUs).
+		if (myCpus * 4 < archPref.cpus * 3) {
+			add(
+				"arch-capacity",
+				SCARCE_ARCH_COST,
+				`${nodeArch} has less cluster capacity than ${archPref.arch} (${myCpus} vs ${archPref.cpus} CPUs)`,
+			);
+		}
 	}
 	if (maxCpus > 0 && c.cpus > 0 && c.cpus * 2 <= maxCpus) {
 		add(
@@ -814,7 +819,18 @@ function pickFromFit(
 	maxCpus = 0,
 ): ChooseResult {
 	const ranked = rankCandidates(fit, p, archPref, maxCpus);
-	const withCap = ranked.filter((c) => candidateHasCapacity(c, p));
+	let withCap = ranked.filter((c) => candidateHasCapacity(c, p));
+	if (!pinned && waitForCapacity && withCap.length > 0) {
+		const healthy = withCap.filter((c) => !c.broken && !c.duplicateColdBuild);
+		if (healthy.length > 0) {
+			withCap = healthy;
+		} else if (ranked.some((c) => !c.broken && !c.duplicateColdBuild)) {
+			// Only broken or duplicate-cold-build nodes have capacity right now,
+			// while healthy nodes exist: wait briefly for a healthy node to free up
+			// instead of immediately jumping onto a broken/duplicate cold build.
+			withCap = [];
+		}
+	}
 	if (withCap.length > 0) {
 		const primary = withCap[0];
 		let runnerUp: Candidate | undefined;

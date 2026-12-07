@@ -14,10 +14,11 @@ const inController = <T>(fn: (store: ControllerStore) => T) =>
 const MiB = 1n << 20n;
 
 describe("WorkspaceStore.diskEstimate", () => {
-	// Issue 44: what a project's new workspace is expected to need is the
-	// most one of its five newest released workspaces held, as their nodes
-	// said: a quick check in the newest says little of what a build needs.
-	it("is the most of the project's five newest released workspaces' peaks", async () => {
+	// Issue 44 + outlier resistance: what a project's new workspace is expected
+	// to need is the second-highest peak among its seven newest released
+	// workspaces (or max when fewer than 3 exist), so a single extreme outlier
+	// cannot lock out healthy nodes while repeated real builds still set it.
+	it("uses the second-highest of the newest released workspaces and ignores a single outlier", async () => {
 		const est = await inController((store) => {
 			store.projects.add("disk-proj", [], create(StampSchema, { at: 1n, host: "test" }));
 			store.projects.add("other-proj", [], create(StampSchema, { at: 1n, host: "test" }));
@@ -38,24 +39,29 @@ describe("WorkspaceStore.diskEstimate", () => {
 						lastActiveAt: BigInt(releasedAt ?? 0),
 					}),
 				);
-			// Oldest first: a 90 MiB build, then five small ones; a live
+			// Oldest first: two 90 MiB builds, then seven small ones; a live
 			// workspace and another project's say nothing of it.
-			note("w-big", "disk-sess", 90n * MiB, 10);
-			for (let i = 0; i < 5; i++) note(`w-small-${i}`, "disk-sess", BigInt(i + 1) * MiB, 20 + i);
+			note("w-big-a", "disk-sess", 90n * MiB, 10);
+			note("w-big-b", "disk-sess", 90n * MiB, 11);
+			for (let i = 0; i < 7; i++) note(`w-small-${i}`, "disk-sess", BigInt(i + 1) * MiB, 20 + i);
 			note("w-live", "disk-sess", 500n * MiB);
 			note("w-other", "other-sess", 700n * MiB, 30);
 			out.past = store.workspaces.diskEstimate("disk-proj");
 			// A peak only grows: a later, smaller report leaves it.
-			note("w-small-4", "disk-sess", 1n * MiB, 24);
+			note("w-small-6", "disk-sess", 1n * MiB, 26);
 			out.kept = store.workspaces.diskEstimate("disk-proj");
-			// The big build within the five newest again: it counts.
-			note("w-big-2", "disk-sess", 60n * MiB, 40);
+			// A single extreme outlier (e.g. 209 GiB stress test) does not poison the estimate.
+			note("w-outlier", "disk-sess", 209_000n * MiB, 40);
+			out.outlier = store.workspaces.diskEstimate("disk-proj");
+			// A second real build at 60 MiB raises the estimate to 60 MiB (still ignoring the 209 GiB spike).
+			note("w-build-2", "disk-sess", 60n * MiB, 41);
 			out.recent = store.workspaces.diskEstimate("disk-proj");
 			return out;
 		});
 		expect(est.none).toBe(0n);
-		expect(est.past).toBe(5n * MiB); // w-big is the sixth newest
-		expect(est.kept).toBe(5n * MiB);
+		expect(est.past).toBe(6n * MiB); // second-highest of 1..7 MiB; w-big-a/b aged out
+		expect(est.kept).toBe(6n * MiB);
+		expect(est.outlier).toBe(7n * MiB); // single 209 GiB spike does not override 1..7 MiB
 		expect(est.recent).toBe(60n * MiB);
 	});
 });

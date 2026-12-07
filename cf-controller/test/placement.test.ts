@@ -1213,4 +1213,86 @@ describe("memory-full placement and headroom", () => {
 		});
 		expect(local.chosen?.host).toBe("ubu2");
 	});
+
+	it("does not apply arch-capacity when arches are within 75% of max capacity (e.g. 24 vs 26 CPUs)", () => {
+		const archNode = (
+			host: string,
+			arch: string,
+			cpus: number,
+			overrides: Partial<Candidate> = {},
+		) => {
+			const resources = create(ResourcesSchema, {
+				arch,
+				cpus,
+				memoryBytes: 64n * GiB,
+				runtimes: ["vm"],
+			});
+			return vmNode({
+				host,
+				cpus,
+				ram: 64n * GiB,
+				free: 48n * GiB,
+				view: { online: true, hb: { resources }, node: { id: host } },
+				...overrides,
+			} as unknown as Partial<Candidate>);
+		};
+		// amd64: 16 + 8 = 24 CPUs; arm64: 15 + 11 = 26 CPUs (24/26 = 92.3% >= 75%).
+		const ubu1 = archNode("ubu1", "amd64", 16, { cpuBusy: 0.1, warm: true });
+		const ubu2 = archNode("ubu2", "amd64", 8, { cpuBusy: 0.1, warm: true });
+		const mbp = archNode("ramons-macbook-pro", "arm64", 15, { cpuBusy: 0.2, warm: false });
+		const mac = archNode("mac", "arm64", 11, { cpuBusy: 0.2, warm: false });
+
+		const picked = chooseCandidate([ubu1, ubu2, mbp, mac], undefined, [], true, {
+			waitForCapacity: true,
+		});
+		expect(picked.chosen?.host).toBe("ubu1");
+		const dec = buildPlacementDecision(
+			[ubu1, ubu2, mbp, mac],
+			undefined,
+			[],
+			picked.chosen,
+			picked.why,
+			undefined,
+		);
+		expect(
+			dec.candidates
+				.find((c) => c.hostname === "ubu1")
+				?.parts.some((pt) => pt.name === "arch-capacity"),
+		).toBe(false);
+	});
+
+	it("waits for capacity instead of immediately picking a broken or duplicate-cold-build node", () => {
+		const warmBusy = vmNode({
+			host: "ubu1",
+			cpus: 16,
+			warm: true,
+			broken: false,
+			ram: 32n * GiB,
+			free: 2n * GiB,
+			running: 2,
+		});
+		const brokenCold = vmNode({
+			host: "mac",
+			cpus: 11,
+			warm: false,
+			broken: true,
+			duplicateColdBuild: true,
+			ram: 64n * GiB,
+			free: 48n * GiB,
+		});
+		const p = create(PlacementSchema, { memoryEstimateBytes: 6n * GiB });
+
+		// With waitForCapacity=true, waits for healthy ubu1 rather than immediately jumping to broken mac.
+		const waiting = chooseCandidate([warmBusy, brokenCold], p, [], true, {
+			waitForCapacity: true,
+		});
+		expect(waiting.allBusy).toBe(true);
+		expect(waiting.chosen).toBeUndefined();
+
+		// Once waitForCapacity expires (false), falls back to forkable brokenCold rather than hanging forever.
+		const fallback = chooseCandidate([warmBusy, brokenCold], p, [], true, {
+			waitForCapacity: false,
+		});
+		expect(fallback.chosen?.host).toBe("mac");
+	});
 });
