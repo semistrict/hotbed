@@ -170,3 +170,11 @@ func TestHearKeepalivesCountsOnlyTimeSpentWaiting(t *testing.T) {
 		t.Fatalf("FollowLog after a slow caller: %d more messages, then %v; want more, then its clean end", n, err)
 	}
 }
+
+func TestFromConnectTreatsNetworkConnectionLostAsRetryable(t *testing.T) {
+	err := connect.NewError(connect.CodeUnknown, "Network connection lost.")
+	got := api.FromConnect(err)
+	if got.Code != api.CodeControllerUnreachable || !got.Retryable {
+		t.Fatalf("FromConnect(Network connection lost) = %+v, want retryable CONTROLLER_UNREACHABLE", got)
+	}
+}

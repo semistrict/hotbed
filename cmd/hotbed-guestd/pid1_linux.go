@@ -690,6 +690,7 @@ func runPID1Supervisor(log *slog.Logger, nofile uint64) bool {
 	_ = os.Unsetenv("HOTBED_VCPUS")
 	prepareGuestTmpDirs(log, "/", true)
 	ensureBootRuntimeDirs(log, "/etc/passwd", "/run")
+	ensureProfilePath(log, "/etc/profile.d/hotbed-path.sh")
 	if hostname, err := os.Hostname(); err == nil {
 		ensureHostsEntry(log, "/etc/hosts", hostname)
 	}
@@ -885,5 +886,30 @@ func ensureHostsEntry(log *slog.Logger, hostsPath, hostname string) {
 	fmt.Fprintf(&b, "127.0.0.1\t%s\n", hostname)
 	if err := os.WriteFile(hostsPath, []byte(b.String()), 0o644); err != nil && log != nil {
 		log.Warn("update hosts file failed", "path", hostsPath, "hostname", hostname, "err", err)
+	}
+}
+
+const guestProfilePathScript = `# Managed by hotbed-guestd: preserve workspace tool directories in login shells (bash -lc, sh -lc).
+case ":$PATH:" in
+  *:/work/.hotbed/bin:*) ;;
+  *) export PATH="/work/.hotbed/bin:/work/.hotbed/cargo/bin:/work/.hotbed/go/bin:/usr/lib/ccache:$PATH" ;;
+esac
+`
+
+// ensureProfilePath writes /etc/profile.d/hotbed-path.sh at VM boot so login
+// shells (bash -lc, sh -lc), which reset PATH in /etc/profile, keep Hotbed's
+// workspace tool directories (/work/.hotbed/bin, cargo/go bins, ccache).
+func ensureProfilePath(log *slog.Logger, profilePath string) {
+	if existing, err := os.ReadFile(profilePath); err == nil && string(existing) == guestProfilePathScript {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(profilePath), 0o755); err != nil {
+		if log != nil {
+			log.Warn("create profile.d dir failed", "path", profilePath, "err", err)
+		}
+		return
+	}
+	if err := os.WriteFile(profilePath, []byte(guestProfilePathScript), 0o644); err != nil && log != nil {
+		log.Warn("write profile.d path script failed", "path", profilePath, "err", err)
 	}
 }

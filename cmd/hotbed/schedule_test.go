@@ -339,6 +339,11 @@ func TestScheduledSizedRunNeedsAVMNode(t *testing.T) {
 	if sc.Command.VmCpus != 2 || sc.Command.VmMemoryBytes != 2<<30 {
 		t.Fatalf("schedule add --vm-cpus 2 --vm-mem 2G = %v", sc.Command)
 	}
+	scMem := &pb.ScheduledCommand{}
+	c.ok(scMem, "schedule", "add", "with-mem", "-r", "app", "--cron", nightly, "--mem", "10G", "--", "true")
+	if scMem.Command.GetEstimate().GetMemoryBytes() != 10<<30 {
+		t.Fatalf("schedule add --mem 10G estimate = %v, want 10 GiB", scMem.Command.GetEstimate())
+	}
 	run := &pb.ScheduledRun{}
 	c.ok(run, "schedule", "run", "big")
 	if run.Outcome != pb.RunOutcome_RUN_OUTCOME_NOT_STARTED || run.Reason != "no node can take the run: asahimbp offers the cladefs runtime, not vm (--runtime)" {

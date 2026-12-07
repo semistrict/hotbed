@@ -343,6 +343,14 @@ export function createScheduleService(
 			sc.command.id = "";
 			sc.command.attached = false;
 			sc.command.port = 0;
+			if (sc.command.estimate) {
+				if (sc.command.estimate.memoryBytes < 0n) {
+					throw hotbedError(ErrorCode.InvalidArgs, "--mem must not be negative");
+				}
+				if (sc.command.estimate.memoryBytes > 0n && !sc.command.estimate.source) {
+					sc.command.estimate.source = "given";
+				}
+			}
 
 			const nowBig = BigInt(ctrl.now());
 			sc.createdAt = nowBig;

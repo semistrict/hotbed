@@ -13144,7 +13144,7 @@ func (x *RunCommandRequest) GetDescription() string {
 // What a long command is expected to need.
 type CommandEstimate struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Memory it holds at its peak: reserved for it as it is admitted.
+	// Memory it holds at its peak, such as 10G: reserved for it as it is admitted.
 	MemoryBytes int64 `protobuf:"varint,1,opt,name=memory_bytes,json=memoryBytes,proto3" json:"memory_bytes,omitempty"`
 	// How long it should take.
 	Seconds int64 `protobuf:"varint,2,opt,name=seconds,proto3" json:"seconds,omitempty"`
@@ -53875,7 +53875,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\r_cold_secondsB\n" +
 	"\n" +
 	"\b_rebuiltB\x05\n" +
-	"\x03_of\"\xf6\x04\n" +
+	"\x03_of\"\xfe\x04\n" +
 	"\x11RunCommandRequest\x12!\n" +
 	"\fworkspace_id\x18\x01 \x01(\tR\vworkspaceId\x12\x1c\n" +
 	"\x04args\x18\x02 \x03(\tB\b\x82\xb5\x18\x04\x18\x01x\x01R\x04args\x12\x10\n" +
@@ -53891,17 +53891,18 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\avm_cpus\x18\v \x01(\x05R\x06vmCpus\x12:\n" +
 	"\x0fvm_memory_bytes\x18\f \x01(\x03B\x12\x82\xb5\x18\x0e\n" +
 	"\x06vm-memr\x04SizeR\rvmMemoryBytes\x12$\n" +
-	"\x03tty\x18\r \x01(\x0e2\x12.hotbed.v1.TtyModeR\x03tty\x126\n" +
-	"\bestimate\x18\x0e \x01(\v2\x1a.hotbed.v1.CommandEstimateR\bestimate\x12:\n" +
+	"\x03tty\x18\r \x01(\x0e2\x12.hotbed.v1.TtyModeR\x03tty\x12>\n" +
+	"\bestimate\x18\x0e \x01(\v2\x1a.hotbed.v1.CommandEstimateB\x06\x82\xb5\x18\x02@\x01R\bestimate\x12:\n" +
 	"\tplacement\x18\x0f \x01(\v2\x1c.hotbed.v1.PlacementDecisionR\tplacement\x12/\n" +
 	"\n" +
 	"no_capture\x18\x10 \x01(\bB\x10\x82\xb5\x18\f\n" +
 	"\n" +
 	"no-captureR\tnoCapture\x126\n" +
 	"\vdescription\x18\x11 \x01(\tB\x14\x82\xb5\x18\x10\n" +
-	"\vdescription\x12\x01dR\vdescription\"f\n" +
-	"\x0fCommandEstimate\x12!\n" +
-	"\fmemory_bytes\x18\x01 \x01(\x03R\vmemoryBytes\x12\x18\n" +
+	"\vdescription\x12\x01dR\vdescription\"w\n" +
+	"\x0fCommandEstimate\x122\n" +
+	"\fmemory_bytes\x18\x01 \x01(\x03B\x0f\x82\xb5\x18\v\n" +
+	"\x03memr\x04SizeR\vmemoryBytes\x12\x18\n" +
 	"\aseconds\x18\x02 \x01(\x03R\aseconds\x12\x16\n" +
 	"\x06source\x18\x03 \x01(\tR\x06source\"\x88\x04\n" +
 	"\x12QueryOutputRequest\x12\x18\n" +
@@ -58383,11 +58384,11 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x1aFinalizeWorkspaceMigration\x12,.hotbed.v1.FinalizeWorkspaceMigrationRequest\x1a-.hotbed.v1.FinalizeWorkspaceMigrationResponse\x12p\n" +
 	"\x17AbortWorkspaceMigration\x12).hotbed.v1.AbortWorkspaceMigrationRequest\x1a*.hotbed.v1.AbortWorkspaceMigrationResponse\x12^\n" +
 	"\x11ImportOSBaseImage\x12#.hotbed.v1.ImportOSBaseImageRequest\x1a$.hotbed.v1.ImportOSBaseImageResponse\x12U\n" +
-	"\x0eRunREAPIAction\x12 .hotbed.v1.RunREAPIActionRequest\x1a!.hotbed.v1.RunREAPIActionResponse2\xeb\x11\n" +
-	"\x0fScheduleService\x12\xf6\b\n" +
-	"\vPutSchedule\x12\x1d.hotbed.v1.PutScheduleRequest\x1a\x1b.hotbed.v1.ScheduledCommand\"\xaa\b\x82\xb5\x18\xa5\b\n" +
+	"\x0eRunREAPIAction\x12 .hotbed.v1.RunREAPIActionRequest\x1a!.hotbed.v1.RunREAPIActionResponse2\x95\x12\n" +
+	"\x0fScheduleService\x12\xa0\t\n" +
+	"\vPutSchedule\x12\x1d.hotbed.v1.PutScheduleRequest\x1a\x1b.hotbed.v1.ScheduledCommand\"\xd4\b\x82\xb5\x18\xcf\b\n" +
 	"\fschedule addb\xa6\x01{{.name}}  {{.cron}}  {{.repo}}{{if .project}}  project={{.project}}{{end}}{{if .paused}}  paused{{else}}  next={{time .nextAt}}{{end}}{{with .reminder}}\n" +
-	"{{.}}{{end}}j\x13schedule.created_atj\x13schedule.updated_atj\x10schedule.next_atj\rschedule.runsj\x11schedule.reminderj\x1dschedule.command.workspace_idj\x19schedule.command.attachedj\x15schedule.command.portj\x13schedule.command.idj\x15schedule.command.repoj\x14schedule.command.ttyj\x19schedule.command.estimatej\x1aschedule.command.placementj\"schedule.command.limits.cpu_weightj(schedule.command.limits.memory_low_bytesj)schedule.command.limits.memory_high_bytesr\xcb\x02\n" +
+	"{{.}}{{end}}j\x13schedule.created_atj\x13schedule.updated_atj\x10schedule.next_atj\rschedule.runsj\x11schedule.reminderj\x1dschedule.command.workspace_idj\x19schedule.command.attachedj\x15schedule.command.portj\x13schedule.command.idj\x15schedule.command.repoj\x14schedule.command.ttyj!schedule.command.estimate.secondsj schedule.command.estimate.sourcej\x1aschedule.command.placementj\"schedule.command.limits.cpu_weightj(schedule.command.limits.memory_low_bytesj)schedule.command.limits.memory_high_bytesr\xcb\x02\n" +
 	"\rschedule.cron\x1a\xb7\x02When it runs: five-field cron (minute hour day-of-month month day-of-week) in the controller's time zone, such as '0 2 * * *'; CRON_TZ=ZONE in front for another zone. A slot that passes while the controller is down is missed, not run late, and a slot that comes while the previous run is in progress is skipped. \x01rZ\n" +
 	"\x15schedule.command.args\x1aAThe command, after --; it runs at /work/REPO, as with hotbed run.r!\n" +
 	"\x0fschedule.paused\x1a\x0eAdd it paused.\x12\xb1\x02\n" +

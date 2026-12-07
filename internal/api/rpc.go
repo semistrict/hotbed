@@ -236,11 +236,15 @@ func FromConnect(err error) *Error {
 }
 
 // brokenConnection says whether err is a connection that broke under a
-// call: reset, aborted, closed mid-write, or ended before its answer.
+// call: reset, aborted, closed mid-write, or ended before its answer (including
+// Cloudflare Workers' "Network connection lost." on Durable Object restarts).
 func brokenConnection(err error) bool {
-	return errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) ||
+	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) ||
 		errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNABORTED) ||
-		errors.Is(err, io.ErrUnexpectedEOF)
+		errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	return err != nil && strings.Contains(err.Error(), "Network connection lost")
 }
 
 func connectCode(c Code) connect.Code {

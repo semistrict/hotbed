@@ -2561,7 +2561,7 @@ message RunCommandRequest {
   TtyMode tty = 13;
   // What it is expected to need: the memory it holds is reserved for it,
   // and its end says how it compared.
-  CommandEstimate estimate = 14;
+  CommandEstimate estimate = 14 [(param) = {flatten: true}];
   // The placement decision that put this run on this node (what it asked for,
   // every node weighed, and why this node won), from CreateWorkspace.
   PlacementDecision placement = 15;
@@ -2595,8 +2595,11 @@ enum TtyMode {
 
 // What a long command is expected to need.
 message CommandEstimate {
-  // Memory it holds at its peak: reserved for it as it is admitted.
-  int64 memory_bytes = 1;
+  // Memory it holds at its peak, such as 10G: reserved for it as it is admitted.
+  int64 memory_bytes = 1 [(param) = {
+    name: "mem"
+    parse: "Size"
+  }];
   // How long it should take.
   int64 seconds = 2;
   // Where the estimate came from: "given", or "history" (an earlier run of
@@ -4344,7 +4347,8 @@ service ScheduleService {
         "schedule.command.id",
         "schedule.command.repo",
         "schedule.command.tty",
-        "schedule.command.estimate",
+        "schedule.command.estimate.seconds",
+        "schedule.command.estimate.source",
         "schedule.command.placement",
         "schedule.command.limits.cpu_weight",
         "schedule.command.limits.memory_low_bytes",

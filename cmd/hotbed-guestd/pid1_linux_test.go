@@ -602,3 +602,21 @@ func TestPrepareGuestTmpDirsAtomicSwapAndAsyncCleanup(t *testing.T) {
 		}
 	}
 }
+
+func TestEnsureProfilePath(t *testing.T) {
+	dst := filepath.Join(t.TempDir(), "etc", "profile.d", "hotbed-path.sh")
+	ensureProfilePath(nil, dst)
+	got, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatalf("read %s: %v", dst, err)
+	}
+	if !strings.Contains(string(got), "/work/.hotbed/bin") || !strings.Contains(string(got), "/work/.hotbed/cargo/bin") {
+		t.Fatalf("profile.d script = %q, want /work/.hotbed/bin and /work/.hotbed/cargo/bin", string(got))
+	}
+	// Idempotent second call leaves the file unchanged.
+	ensureProfilePath(nil, dst)
+	got2, err := os.ReadFile(dst)
+	if err != nil || string(got2) != string(got) {
+		t.Fatalf("second ensureProfilePath changed file: err=%v", err)
+	}
+}
