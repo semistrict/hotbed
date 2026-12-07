@@ -250,7 +250,11 @@ func jsonValue(p *spec.Param, v json.RawMessage) (any, error) {
 		return one(v)
 	}
 	var items []json.RawMessage
-	if err := json.Unmarshal(v, &items); err != nil {
+	if trimmed := bytes.TrimSpace(v); len(trimmed) > 0 && trimmed[0] != '[' {
+		// One value for a list: a field that took one value before it
+		// was made repeatable (output's grep) keeps taking it so.
+		items = []json.RawMessage{v}
+	} else if err := json.Unmarshal(v, &items); err != nil {
 		return nil, err
 	}
 	if kind == protoreflect.EnumKind || kind == protoreflect.StringKind {

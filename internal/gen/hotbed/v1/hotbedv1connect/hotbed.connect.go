@@ -3083,7 +3083,7 @@ type WorkspaceServiceClient interface {
 	// with until, it first waits for a matching line or the command's end.
 	// Every output is kept whole, so nothing need be filtered as it runs:
 	// a run given a filter (RunCommandRequest.filter) is read filtered by it
-	// unless the query is unfiltered or gives a filter of its own. Each
+	// unless the query is unfiltered or raw or gives a filter of its own. Each
 	// answer is bounded and says what it left out, and what its filter
 	// matched none of.
 	QueryOutput(context.Context, *v1.QueryOutputRequest) (*v1.OutputQuery, error)
@@ -3389,7 +3389,7 @@ type WorkspaceServiceHandler interface {
 	// with until, it first waits for a matching line or the command's end.
 	// Every output is kept whole, so nothing need be filtered as it runs:
 	// a run given a filter (RunCommandRequest.filter) is read filtered by it
-	// unless the query is unfiltered or gives a filter of its own. Each
+	// unless the query is unfiltered or raw or gives a filter of its own. Each
 	// answer is bounded and says what it left out, and what its filter
 	// matched none of.
 	QueryOutput(context.Context, *v1.QueryOutputRequest) (*v1.OutputQuery, error)

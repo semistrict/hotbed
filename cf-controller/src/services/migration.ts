@@ -112,6 +112,13 @@ export async function migrateWorkspace(
 		// target (or every remaining node) is already incompatible (e.g. different
 		// CPU fingerprint, architecture, OS, offline, or draining).
 		const targetArg = (opts.targetNode ?? "").trim();
+		// A command run with a filter needs a worker that keeps it: an older
+		// one would drop it and show all of its output.
+		const requiredCapabilities = sourceView.commands.some(
+			(c) => c.workspaceId === workspaceId && c.filter !== undefined,
+		)
+			? ["output-filter"]
+			: [];
 		const hasRunningCmd = sourceView.commands.some(
 			(c) =>
 				c.workspaceId === workspaceId &&
@@ -127,6 +134,7 @@ export async function migrateWorkspace(
 			cpuTemplateFingerprint: nodeTemplateFingerprint(sourceView.hb.resources),
 			live: hasRunningCmd && (wsProto?.runtime || "vm") === "vm",
 			targetNode: targetArg,
+			requiredCapabilities,
 		});
 
 		const sourceToken = ctrl.store.cladefs.nextFencingToken();
@@ -186,6 +194,7 @@ export async function migrateWorkspace(
 				residentBytes: prep.residentMemoryBytes,
 				diskBytes: prep.diskBytes,
 				targetNode: targetArg,
+				requiredCapabilities,
 			});
 		} catch (err) {
 			await abortSource(false);

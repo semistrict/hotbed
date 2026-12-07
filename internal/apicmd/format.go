@@ -175,18 +175,11 @@ var formatFuncs = template.FuncMap{
 		}
 		return time.UnixMilli(ms).UTC().Format("2006-01-02T15:04:05.000Z")
 	},
-	// filter renders an OutputFilter as the flags that give it (such as
-	// "--grep 'FAIL' --tail 40"), as outq.DescribeFilter does.
-	"filter": func(v any) string {
-		b, err := json.Marshal(v)
-		if err != nil {
-			return fmt.Sprint(v)
-		}
-		var f pb.OutputFilter
-		if err := protojson.Unmarshal(b, &f); err != nil {
-			return fmt.Sprint(v)
-		}
-		return outq.DescribeFilter(&f)
+	// filterNote is an OutputQuery's note of the filter it applied and
+	// the run's (OutputFilterNote); empty when neither.
+	"filterNote": func(v any) string {
+		m, _ := v.(map[string]any)
+		return OutputFilterNote(filterOf(m["filter"]), filterOf(m["runFilter"]))
 	},
 	// placementReq summarizes what a PlacementDecision asked for (e.g.
 	// "--node ubu1 --mem-low 4.0 GiB"), "any node" when unconstrained, or ""
@@ -241,6 +234,42 @@ var formatFuncs = template.FuncMap{
 		}
 		return strings.Join(parts, " ")
 	},
+}
+
+// filterOf is an OutputFilter as protojson rendered it into a template's
+// data; nil for none.
+func filterOf(v any) *pb.OutputFilter {
+	if v == nil {
+		return nil
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return nil
+	}
+	var f pb.OutputFilter
+	if protojson.Unmarshal(b, &f) != nil {
+		return nil
+	}
+	return &f
+}
+
+// OutputFilterNote says which filter an answer of a command's output
+// applied (applied, nil for none) beside the run's own (run, nil for none):
+// "filter: --grep 'FAIL' (the run's; --unfiltered for all)", or
+// "unfiltered (the run's filter: ...)"; empty when neither has one.
+func OutputFilterNote(applied, run *pb.OutputFilter) string {
+	a, r := outq.DescribeFilter(applied), outq.DescribeFilter(run)
+	switch {
+	case a != "" && r == "":
+		return "filter: " + a
+	case a != "" && a == r:
+		return "filter: " + a + " (the run's; --unfiltered for all)"
+	case a != "":
+		return "filter: " + a + " (the run's: " + r + ")"
+	case r != "":
+		return "unfiltered (the run's filter: " + r + ")"
+	}
+	return ""
 }
 
 // Clock renders unix milliseconds as local wall time: 15:04:05 today, Jan 2

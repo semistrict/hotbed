@@ -1332,6 +1332,14 @@ func (e *Engine) admit(ctx context.Context) {
 				err = fmt.Errorf("isolate the node: %w", err)
 			}
 		}
+		if err == nil && outFilter != nil && logPath != "" {
+			// Queries read it filtered once the engine forgets the command:
+			// one whose filter is not recorded would then read unfiltered, so
+			// it does not start.
+			if werr := cmdlog.WriteFilter(logPath, outFilter); werr != nil {
+				err = fmt.Errorf("record its output filter: %w", werr)
+			}
+		}
 		var booted string
 		var startOOM int64
 		startOOMErr := errors.ErrUnsupported
@@ -1341,12 +1349,6 @@ func (e *Engine) admit(ctx context.Context) {
 			}
 			if isTTY && logPath != "" {
 				_ = cmdlog.WriteTTYCols(logPath, settle.ScreenCols)
-			}
-			if outFilter != nil && logPath != "" {
-				// Queries read it filtered after the engine forgets the command.
-				if werr := cmdlog.WriteFilter(logPath, outFilter); werr != nil {
-					slog.Warn("record a command's output filter", "command", cmdID, "err", werr)
-				}
 			}
 			startCall := time.Now()
 			err = x.Start(ctx, l)

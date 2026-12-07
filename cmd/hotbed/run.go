@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -46,6 +47,14 @@ type filterFlags struct {
 
 // filter is the filter the flags give; nil for none.
 func (f filterFlags) filter() (*pb.OutputFilter, error) {
+	for _, n := range []struct {
+		flag string
+		v    int
+	}{{"--context", f.Context}, {"--head", f.Head}, {"--tail", f.Tail}} {
+		if n.v < 0 || n.v > math.MaxInt32 {
+			return nil, api.Errorf(api.CodeInvalidArgs, "%s %d: give a count from 0 to %d", n.flag, n.v, math.MaxInt32)
+		}
+	}
 	out := &pb.OutputFilter{
 		Grep: f.Grep, Exclude: f.Exclude, IgnoreCase: f.IgnoreCase,
 		Context: int32(f.Context), Head: int32(f.Head), Tail: int32(f.Tail),
@@ -658,7 +667,28 @@ func (c *runCmd) start(ctx context.Context, d deps, w workerClients, ws *pb.Work
 	}
 	req.WorkspaceId, req.Attached, req.Port, req.Repo = ws.Id, !c.Detach, int32(c.Port), repo
 	cmd, err := runCommandWithRetry(ctx, d, w, req)
+	if err == nil {
+		err = keptFilter(ctx, w, req, cmd, ws.Node, d.stderr)
+	}
 	return cmd, ws, err
+}
+
+// keptFilter fails a run whose worker did not keep its filter: one built
+// before output filters ignores the field, and would show all of the
+// output as if filtered. The controller refuses such a worker; this machine's
+// own worker, called directly, is checked here by what it answered. The
+// command, queued, is stopped first.
+func keptFilter(ctx context.Context, w workerClients, req *pb.RunCommandRequest, cmd *pb.Command, node string, stderr io.Writer) error {
+	if req.Filter == nil || cmd.Filter != nil {
+		return nil
+	}
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if _, err := w.calls.StopCommand(sctx, &pb.StopCommandRequest{Id: cmd.Id}); err != nil {
+		fmt.Fprintf(stderr, "hotbed: could not stop %s: %v\n", cmd.Id, api.FromConnect(err))
+	}
+	return api.Errorf(api.CodePlatformNotSupported, "worker %s does not support output filters yet: it ignored --grep/--exclude/--head/--tail, so %s was stopped before it ran", node, cmd.Id).
+		WithSuggestion("wait for the worker to auto-upgrade to the controller's build (hotbed nodes), or run without the filter")
 }
 
 // runCommandWithRetry calls RunCommand with a client-generated ID and recovers

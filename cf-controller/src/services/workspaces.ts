@@ -2703,21 +2703,23 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 		},
 
 		async queryOutput(req, ctx) {
+			// Each time the command's worker is looked up (again on a retry,
+			// which follows a migrated command), it must take what is asked.
 			const resolveCommandTarget = () => {
 				const r = ctrl.store.commands.lookup(req.id);
 				const { host } = ensureOnlineWorker(r.node);
+				if (req.exclude.length > 0 || req.grep.length > 1) {
+					requireCapability(
+						r.node,
+						host,
+						OUTPUT_FILTER_CAPABILITY,
+						"--exclude or more than one --grep",
+					);
+				}
 				return { route: r, nodeId: r.node, host };
 			};
 			let target = resolveCommandTarget();
 			if (target.route.session) ctrl.store.sessions.touch(target.route.session, ctrl.now());
-			if (req.exclude.length > 0 || req.grep.length > 1) {
-				requireCapability(
-					target.nodeId,
-					target.host,
-					OUTPUT_FILTER_CAPABILITY,
-					"--exclude or more than one --grep",
-				);
-			}
 			const backfillFinished = (out: MessageShape<typeof OutputQuerySchema>) => {
 				if (out.state === CommandState.UNSPECIFIED || !out.progress) {
 					// Its worker has forgotten it, ended: history has how.

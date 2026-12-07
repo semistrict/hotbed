@@ -559,17 +559,17 @@ service WorkspaceService {
   // with until, it first waits for a matching line or the command's end.
   // Every output is kept whole, so nothing need be filtered as it runs:
   // a run given a filter (RunCommandRequest.filter) is read filtered by it
-  // unless the query is unfiltered or gives a filter of its own. Each
+  // unless the query is unfiltered or raw or gives a filter of its own. Each
   // answer is bounded and says what it left out, and what its filter
   // matched none of.
   rpc QueryOutput(QueryOutputRequest) returns (OutputQuery) {
     option idempotency_level = IDEMPOTENT;
     option (command) = {
       name: "output"
-      help: "Read, search, or wait on a command's output (live or finished), settled or raw, filtered by its run's filter unless --unfiltered."
+      help: "Read, search, or wait on a command's output (live or finished), settled or raw, filtered by its run's filter unless --unfiltered or --raw."
       read_only: true
       waits: true
-      format: "{{range .lines}}{{pad 6 .number}}{{if .match}}: {{else}}  {{end}}{{.text}}\n{{end}}[{{.commandId}} {{state .state}}{{with .exitCode}} exit {{.}}{{end}}{{with .progress}} · {{progress .}}{{end}} · {{or .totalLines 0}} lines{{with .matches}} · {{.}} matching{{end}}{{with .waited}} · wait {{.}}{{end}}{{with .nextLine}} · next --after {{.}}{{end}}]{{with .filter}}\n[filter: {{filter .}}{{if $.runFilter}}{{if eq (filter .) (filter $.runFilter)}} (the run's; --unfiltered for all){{else}} (the run's: {{filter $.runFilter}}){{end}}{{end}}]{{else}}{{with .runFilter}}\n[unfiltered (the run's filter: {{filter .}})]{{end}}{{end}}{{with .omitted}}\n[{{.}}]{{end}}"
+      format: "{{range .lines}}{{pad 6 .number}}{{if .match}}: {{else}}  {{end}}{{.text}}\n{{end}}[{{.commandId}} {{state .state}}{{with .exitCode}} exit {{.}}{{end}}{{with .progress}} · {{progress .}}{{end}} · {{or .totalLines 0}} lines{{with .matches}} · {{.}} matching{{end}}{{with .waited}} · wait {{.}}{{end}}{{with .nextLine}} · next --after {{.}}{{end}}]{{with filterNote .}}\n[{{.}}]{{end}}{{with .omitted}}\n[{{.}}]{{end}}"
     };
   }
   // DetachCommand lets an attached command run on with no one following
@@ -2685,7 +2685,9 @@ message QueryOutputRequest {
   // How long --until or --wait waits at most, in seconds (default 60, at
   // most 600).
   int32 timeout_seconds = 13 [(param) = {name: "timeout"}];
-  // Lines as written, escape sequences and redraws included, not settled.
+  // Lines as written, escape sequences and redraws included, not settled:
+  // all of them, as unfiltered reads them, unless the query gives a filter
+  // of its own.
   bool raw = 14;
   // At most this many lines in the answer (default 200, at most 5000).
   int32 max_lines = 15 [(param) = {name: "max"}];

@@ -10,8 +10,10 @@ import (
 	"time"
 
 	"github.com/semistrict/hotbed/internal/api"
+	"github.com/semistrict/hotbed/internal/cmdlog"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/runtime"
+	"github.com/semistrict/hotbed/internal/settle"
 	"github.com/semistrict/hotbed/internal/unit"
 	"github.com/semistrict/hotbed/internal/vm"
 	"google.golang.org/protobuf/proto"
@@ -415,6 +417,28 @@ func (e *Engine) ImportWorkspaceMigration(ctx context.Context, req *pb.ImportWor
 		logPath string
 	}
 	var pumps []pumpTarget
+
+	// The records its log keeps beside it on the source node, whose log
+	// goes on here: queries read a command's filter and terminal width from
+	// them once the engine forgets it.
+	for _, mc := range payload.GetCommands() {
+		cmd := mc.GetCommand()
+		if cmd == nil || (cmd.Filter == nil && !cmd.Tty) {
+			continue
+		}
+		lp, err := e.logPath(cmd.Id)
+		if err != nil {
+			return nil, err
+		}
+		if err := cmdlog.WriteFilter(lp, cmd.Filter); err != nil {
+			return nil, fmt.Errorf("record migrated command %s's output filter: %w", cmd.Id, err)
+		}
+		if cmd.Tty {
+			if err := cmdlog.WriteTTYCols(lp, settle.ScreenCols); err != nil {
+				return nil, fmt.Errorf("record migrated command %s's terminal width: %w", cmd.Id, err)
+			}
+		}
+	}
 
 	e.mu.Lock()
 	e.workspaces[wsID] = w

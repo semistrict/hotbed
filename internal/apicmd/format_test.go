@@ -67,3 +67,22 @@ func TestProgressFormat(t *testing.T) {
 		t.Errorf("FormatCommandProgress(nil) = %q, want empty", got)
 	}
 }
+
+func TestOutputFilterNoteNamesTheFilterAndTheRuns(t *testing.T) {
+	run := &pb.OutputFilter{Grep: []string{"FAIL"}, Tail: 40}
+	own := &pb.OutputFilter{Exclude: []string{"noise"}}
+	for _, tc := range []struct {
+		applied, run *pb.OutputFilter
+		want         string
+	}{
+		{nil, nil, ""},
+		{run, run, "filter: --grep 'FAIL' --tail 40 (the run's; --unfiltered for all)"},
+		{own, run, "filter: --exclude 'noise' (the run's: --grep 'FAIL' --tail 40)"},
+		{own, nil, "filter: --exclude 'noise'"},
+		{nil, run, "unfiltered (the run's filter: --grep 'FAIL' --tail 40)"},
+	} {
+		if got := OutputFilterNote(tc.applied, tc.run); got != tc.want {
+			t.Errorf("OutputFilterNote(%v, %v) = %q, want %q", tc.applied, tc.run, got, tc.want)
+		}
+	}
+}

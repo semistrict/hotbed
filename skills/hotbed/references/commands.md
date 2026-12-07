@@ -377,7 +377,7 @@ List a session's commands, live and just ended (-p for a project, --all for ever
 
 ### `hotbed output ID`
 
-Read, search, or wait on a command's output (live or finished), settled or raw, filtered by its run's filter unless --unfiltered.
+Read, search, or wait on a command's output (live or finished), settled or raw, filtered by its run's filter unless --unfiltered or --raw.
 
 *MCP tool: `output` · waits (no short deadline)*
 
@@ -396,7 +396,7 @@ Read, search, or wait on a command's output (live or finished), settled or raw, 
 | `--until` |  | Wait, first, until a line (after --after) matches this RE2 regular expression or the command ends; then answer, the matching lines marked. |
 | `--wait` |  | Wait, first, until the command ends. |
 | `--timeout` |  | How long --until or --wait waits at most, in seconds (default 60, at most 600). |
-| `--raw` |  | Lines as written, escape sequences and redraws included, not settled. |
+| `--raw` |  | Lines as written, escape sequences and redraws included, not settled: all of them, as unfiltered reads them, unless the query gives a filter of its own. |
 | `--max` |  | At most this many lines in the answer (default 200, at most 5000). |
 | `-t`, `--timestamps` |  | Prefix each line with the local time it was received (HH:MM:SS.mmm) in plain-text output. JSON output always includes received_at. |
 | `--exclude` |  | Not lines matching one of these RE2 regular expressions, as grep -v: never shown, as matches or as context. Repeatable. |

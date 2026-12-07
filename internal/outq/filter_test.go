@@ -157,3 +157,67 @@ func TestEmbeddedFiltersFindsPipesToFilteringPrograms(t *testing.T) {
 		}
 	}
 }
+
+// A live command's last line, redrawn between the two passes a grep reads,
+// is shown only as it now stands: never as a match it no longer is, nor
+// past an exclude.
+func TestGrepRechecksALineRedrawnBetweenItsPasses(t *testing.T) {
+	reads := 0
+	src := func(fn func(off int64, chunk []byte) error) error {
+		reads++
+		out := "ok\nFAIL a\n"
+		if reads > 1 {
+			out = "ok\nFAIL a (expected)\n"
+		}
+		return fn(0, []byte(out))
+	}
+	var q Query
+	if err := q.ApplyFilter(&pb.OutputFilter{Grep: []string{"FAIL"}, Exclude: []string{"expected"}}, false); err != nil {
+		t.Fatal(err)
+	}
+	q.SinceOffset = -1
+	a, err := Run(src, q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := show(a); strings.Contains(got, "expected") {
+		t.Errorf("an excluded line, redrawn, was shown:\n%s", got)
+	}
+}
+
+// Raw, an exclude sees a long line whole, as a grep does: one past the
+// usual cut is still excluded.
+func TestRawExcludeSeesALongLineWhole(t *testing.T) {
+	long := strings.Repeat("x", 3*maxRawLine) + " NOISE\nkeep\n"
+	a := run(t, long, func() Query {
+		var q Query
+		if err := q.ApplyFilter(&pb.OutputFilter{Exclude: []string{"NOISE"}}, false); err != nil {
+			t.Fatal(err)
+		}
+		q.Raw = true
+		return q
+	}())
+	if got := show(a); got != "2 keep\n" {
+		t.Errorf("got\n%.200s\nwant only line 2", got)
+	}
+}
+
+// Patterns are joined as parsed, so each matches as it would alone: \Q
+// quoting to the end, flags, alternations of their own, and case folding.
+func TestFilterJoinsPatternsAsParsed(t *testing.T) {
+	var q Query
+	if err := q.ApplyFilter(&pb.OutputFilter{Grep: []string{`\Qa(b`, `x|y$`, `(?i)caps`}}, false); err != nil {
+		t.Fatalf("valid patterns refused: %v", err)
+	}
+	for line, want := range map[string]bool{"a(b": true, "zzx": true, "y": true, "y!": false, "CAPS": true, "ab": false} {
+		if got := q.Grep.MatchString(line); got != want {
+			t.Errorf("%q matched %v, want %v", line, got, want)
+		}
+	}
+	if err := q.ApplyFilter(&pb.OutputFilter{Grep: []string{"fail"}, Exclude: []string{`\Qnoise(`}, IgnoreCase: true}, false); err != nil {
+		t.Fatal(err)
+	}
+	if !q.Grep.MatchString("FAIL") || !q.Exclude.MatchString("NOISE(1") {
+		t.Error("ignore-case did not fold every pattern")
+	}
+}

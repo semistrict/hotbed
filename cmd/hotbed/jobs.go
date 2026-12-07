@@ -259,10 +259,19 @@ func printTail(ctx context.Context, wk workerClients, id string, w io.Writer) er
 			return err
 		}
 	}
-	if _, err := fmt.Fprintf(w, "[hotbed: all %d lines are kept: hotbed output %s --grep PATTERN (or --from N --to M, --head N, --tail N)]\n", q.TotalLines, id); err != nil {
+	if _, err := fmt.Fprintf(w, "[hotbed: %s: hotbed output %s --grep PATTERN (or --from N --to M, --head N, --tail N)]\n", keptNote(q), id); err != nil {
 		return err
 	}
 	return nil
+}
+
+// keptNote says what of an output answered by q is kept to read again: all
+// of it, or, past its log's limit, its first and last bytes.
+func keptNote(q *pb.OutputQuery) string {
+	if q.DroppedBytes > 0 {
+		return fmt.Sprintf("its %d lines are kept but for %s its log dropped past its limit, from the middle (a line in it says where)", q.TotalLines, formatBytes(q.DroppedBytes))
+	}
+	return fmt.Sprintf("all %d lines are kept", q.TotalLines)
 }
 
 // printFiltered prints command id's output as its run's filter shows it,
@@ -285,7 +294,7 @@ func printFiltered(ctx context.Context, wk workerClients, id string, w io.Writer
 	if q.Omitted != "" {
 		fmt.Fprintf(&b, "[hotbed: %s]\n", q.Omitted)
 	}
-	fmt.Fprintf(&b, "[hotbed: all %d lines are kept: hotbed output %s --unfiltered reads them, or --grep PATTERN filters them differently]\n", q.TotalLines, id)
+	fmt.Fprintf(&b, "[hotbed: %s: hotbed output %s --unfiltered reads them, or --grep PATTERN filters them differently]\n", keptNote(q), id)
 	_, err = w.Write(b.Bytes())
 	return err
 }

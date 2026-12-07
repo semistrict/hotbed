@@ -255,6 +255,25 @@ describe("migration placement rules", () => {
 		).toBe("intel-box");
 	});
 
+	it("moves a workspace whose commands have output filters only to a worker that keeps them", () => {
+		const opts = {
+			sourceNodeId: "n1",
+			runtime: "vm",
+			arch: "amd64",
+			live: true,
+			requiredCapabilities: ["output-filter"],
+		};
+		const old = makeView("n2", "old-worker", { capabilities: ["live-migrate"] });
+		const upgraded = makeView("n3", "new-worker", {
+			capabilities: ["live-migrate", "output-filter"],
+		});
+		expect(migrationTargetUnfit(old, opts)).toContain("does not support output-filter");
+		expect(migrationTargetUnfit(upgraded, opts)).toBe("");
+		expect(chooseMigrationTarget([old, upgraded], opts).node.hostname).toBe("new-worker");
+		// A workspace with no filtered command may still go to the older one.
+		expect(migrationTargetUnfit(old, { ...opts, requiredCapabilities: [] })).toBe("");
+	});
+
 	it("requires live-migrate capability and excludes draining targets", () => {
 		const src = makeView("n1", "src");
 		const old = makeView("n2", "old-worker", { capabilities: ["snapshots"] });

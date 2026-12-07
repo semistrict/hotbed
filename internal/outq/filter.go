@@ -6,11 +6,12 @@ import (
 	"fmt"
 	"path"
 	"regexp"
+	"regexp/syntax"
 	"slices"
 	"strconv"
 	"strings"
 
-	"mvdan.cc/sh/v3/syntax"
+	shsyntax "mvdan.cc/sh/v3/syntax"
 
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/shell"
@@ -70,27 +71,37 @@ func (e *PatternError) Unwrap() error { return e.Err }
 
 // anyOf compiles pats into one regular expression matching a line any of
 // them matches; nil for none. flag names them in what it says of one that
-// does not compile.
+// does not compile. They are joined as parsed, not as text: wrapping one's
+// text in a group can break it (\Qa(b quotes to its end, the group's close
+// included).
 func anyOf(flag string, pats []string, ignoreCase bool) (*regexp.Regexp, error) {
 	if len(pats) == 0 {
 		return nil, nil
 	}
-	alts := make([]string, len(pats))
-	for i, p := range pats {
+	flags := syntax.Perl // as regexp.Compile parses
+	if ignoreCase {
+		flags |= syntax.FoldCase
+	}
+	alt := &syntax.Regexp{Op: syntax.OpAlternate, Flags: flags}
+	for _, p := range pats {
 		if p == "" {
 			return nil, &PatternError{Flag: flag, Err: errors.New("an empty pattern matches every line")}
 		}
-		// Each alone, so the one at fault is named.
-		if _, err := regexp.Compile(p); err != nil {
+		re, err := syntax.Parse(p, flags)
+		if err != nil {
 			return nil, &PatternError{Flag: flag, Pattern: p, Err: err}
 		}
-		alts[i] = "(?:" + p + ")"
+		alt.Sub = append(alt.Sub, re)
 	}
-	all := strings.Join(alts, "|")
-	if ignoreCase {
-		all = "(?i)" + all
+	all := alt
+	if len(alt.Sub) == 1 {
+		all = alt.Sub[0]
 	}
-	return regexp.Compile(all)
+	re, err := regexp.Compile(all.String())
+	if err != nil {
+		return nil, &PatternError{Flag: flag, Pattern: strings.Join(pats, " | "), Err: err}
+	}
+	return re, nil
 }
 
 // DescribeFilter is f as the flags that give it, such as
@@ -152,7 +163,7 @@ func EmbeddedFilters(args []string) []string {
 	if !ok {
 		return nil
 	}
-	f, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(script), "")
+	f, err := shsyntax.NewParser(shsyntax.Variant(shsyntax.LangBash)).Parse(strings.NewReader(script), "")
 	if err != nil {
 		return nil
 	}
@@ -161,22 +172,22 @@ func EmbeddedFilters(args []string) []string {
 		tool string
 	}
 	var tools []found
-	syntax.Walk(f, func(n syntax.Node) bool {
-		b, ok := n.(*syntax.BinaryCmd)
-		if !ok || b.Op != syntax.Pipe && b.Op != syntax.PipeAll {
+	shsyntax.Walk(f, func(n shsyntax.Node) bool {
+		b, ok := n.(*shsyntax.BinaryCmd)
+		if !ok || b.Op != shsyntax.Pipe && b.Op != shsyntax.PipeAll {
 			return true
 		}
 		// What is piped to: the first command of the right side (in
 		// a | b | c, each pipe's own right side; the parser nests them).
 		to := b.Y
 		for {
-			inner, ok := to.Cmd.(*syntax.BinaryCmd)
-			if !ok || inner.Op != syntax.Pipe && inner.Op != syntax.PipeAll {
+			inner, ok := to.Cmd.(*shsyntax.BinaryCmd)
+			if !ok || inner.Op != shsyntax.Pipe && inner.Op != shsyntax.PipeAll {
 				break
 			}
 			to = inner.X
 		}
-		if call, ok := to.Cmd.(*syntax.CallExpr); ok && len(call.Args) > 0 {
+		if call, ok := to.Cmd.(*shsyntax.CallExpr); ok && len(call.Args) > 0 {
 			if tool := path.Base(call.Args[0].Lit()); filterTools[tool] {
 				tools = append(tools, found{call.Args[0].Pos().Offset(), tool})
 			}

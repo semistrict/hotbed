@@ -336,7 +336,8 @@ says what it left out and how to get it; it ends with the command's state and th
 `--after`:
 
 - A run given a filter (`hotbed run --grep …`) reads filtered by it, its footer naming it
-  (`[filter: … (the run's; --unfiltered for all)]`); `--unfiltered` reads all of it, and any of
+  (`[filter: … (the run's; --unfiltered for all)]`); `--unfiltered` (or `--raw`, as written) reads
+  all of it, and any of
   `--grep`, `--exclude`, `-C`, `--head`, `--tail` filters it your way instead of the run's.
 - `--grep PATTERN -C 3` (RE2, repeatable: any of them; `-i` to ignore case): the matching lines with
   context; `--exclude PATTERN` (repeatable) drops lines; `--head N` / `--tail N` take the first or

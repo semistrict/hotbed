@@ -74,13 +74,13 @@ func requestFilter(req *pb.QueryOutputRequest) *pb.OutputFilter {
 }
 
 // appliedFilter is the filter that answers req of a command whose run gave
-// run (nil for none): req's own, else, unless req is unfiltered, the run's,
-// its ignore_case widened by req's.
+// run (nil for none): req's own, else, unless req is unfiltered or raw (its
+// output as written, all of it), the run's, its ignore_case widened by req's.
 func appliedFilter(req *pb.QueryOutputRequest, run *pb.OutputFilter) *pb.OutputFilter {
 	if own := requestFilter(req); own != nil {
 		return own
 	}
-	if req.Unfiltered || run == nil {
+	if req.Unfiltered || req.Raw || run == nil {
 		return nil
 	}
 	f := clone(run)

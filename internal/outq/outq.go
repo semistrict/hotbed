@@ -128,7 +128,9 @@ func (q *Query) lines(src TimedSource, fn func(n int64, text string, ts int64, s
 	}
 	if q.Raw {
 		rawCap := maxRawLine
-		if q.Grep != nil {
+		if q.Grep != nil || q.Exclude != nil {
+			// A pattern sees the line whole, however long: one cut would
+			// miss what it looks for past the cut.
 			rawCap = maxRawGrepLine
 		}
 		var partial []byte
@@ -392,6 +394,11 @@ func (q *Query) grep(src TimedSource) (Answer, error) {
 			ci++
 		}
 		if ci == len(chosen) || n < chosen[ci]-int64(q.Context) {
+			return
+		}
+		if isMatch[n] && (!q.kept(n, text, sinceLine) || !q.Grep.MatchString(text)) {
+			// Redrawn since the first pass (a live command's last rows):
+			// no longer a line to show.
 			return
 		}
 		if !isMatch[n] && !q.kept(n, text, sinceLine) {

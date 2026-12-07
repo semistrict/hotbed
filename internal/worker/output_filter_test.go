@@ -6,11 +6,13 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 
 	"github.com/semistrict/hotbed/internal/api"
 	"github.com/semistrict/hotbed/internal/cmdlog"
+	"github.com/semistrict/hotbed/internal/fake"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 )
 
@@ -40,6 +42,8 @@ func TestQueryOutputReadsTheRunsFilter(t *testing.T) {
 		{"its own", &pb.QueryOutputRequest{Grep: []string{"ok"}}, ":ok a|:ok b", &pb.OutputFilter{Grep: []string{"ok"}}},
 		{"its own exclude", &pb.QueryOutputRequest{Exclude: []string{"FAIL"}}, " ok a| ok b", &pb.OutputFilter{Exclude: []string{"FAIL"}}},
 		{"unfiltered with its own", &pb.QueryOutputRequest{Unfiltered: true, Head: 1}, " ok a", &pb.OutputFilter{Head: 1}},
+		{"raw: as written, all of it", &pb.QueryOutputRequest{Raw: true}, " ok a| FAIL x| ok b| FAIL y", nil},
+		{"raw with its own", &pb.QueryOutputRequest{Raw: true, Grep: []string{"x$"}}, ":FAIL x", &pb.OutputFilter{Grep: []string{"x$"}}},
 		{"ignore-case widens the run's", &pb.QueryOutputRequest{IgnoreCase: true}, ":FAIL y", &pb.OutputFilter{Grep: []string{"FAIL"}, Tail: 1, IgnoreCase: true}},
 		{"a range within the run's", &pb.QueryOutputRequest{To: 3}, ":FAIL x", run},
 	} {
@@ -185,6 +189,30 @@ func TestFinishedCommandCarriesTheFilter(t *testing.T) {
 	}
 	if finished == nil || !proto.Equal(finished.Filter, run) {
 		t.Errorf("finished %v, want its filter %v", finished, run)
+	}
+}
+
+// A command whose filter cannot be recorded beside its log does not start:
+// once the engine forgot it, its output would read unfiltered.
+func TestCommandWhoseFilterCannotBeRecordedFails(t *testing.T) {
+	now := time.Unix(1795300000, 0)
+	units, store := &fake.Units{}, &fake.Store{Root: t.TempDir()}
+	e := newInterventionEngine(t, t.TempDir(), store, units, nil, &now)
+	path, err := e.logPath("c-norec")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(path+".filter", 0o755); err != nil { // no file can be written there
+		t.Fatal(err)
+	}
+	startTestCommand(t, e, "c-norec", withFilter(&pb.OutputFilter{Grep: []string{"FAIL"}}))
+	eventuallyTrue(t, "the command to fail", func() bool {
+		c, ok := e.Command("c-norec")
+		return ok && !api.Live(c.State)
+	})
+	c, _ := e.Command("c-norec")
+	if c.State != failed || !strings.Contains(c.Reason, "record its output filter") {
+		t.Errorf("command %v: %q, want failed for its filter", c.State, c.Reason)
 	}
 }
 

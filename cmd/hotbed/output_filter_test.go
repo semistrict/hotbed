@@ -1,11 +1,13 @@
 package main
 
 import (
+	"context"
 	"strings"
 	"testing"
 
 	"github.com/semistrict/hotbed/internal/api"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
+	"github.com/semistrict/hotbed/internal/gen/hotbed/v1/hotbedv1connect"
 )
 
 // runID is the command ID an attached run's stderr names.
@@ -66,6 +68,14 @@ func TestRunFilterShowsWhatItMatchesAndKeepsAll(t *testing.T) {
 	if code != exitOK || !strings.HasPrefix(text, "1     : ok 1\n") || strings.Contains(text, "ok 2") ||
 		!strings.Contains(text, "[filter: --grep '^ok' --exclude '2$' (the run's: --grep 'FAIL' --grep 'panicked, here')]") {
 		t.Errorf("output --grep --exclude:\n%s", text)
+	}
+	code, text, _ = c.hotbed("output", id, "--timestamps")
+	if code != exitOK || !strings.Contains(text, "\n[filter: --grep 'FAIL' --grep 'panicked, here' (the run's; --unfiltered for all)]\n") {
+		t.Errorf("output --timestamps does not name the filter:\n%s", text)
+	}
+	code, text, _ = c.hotbed("output", id, "--raw")
+	if code != exitOK || !strings.Contains(text, "ok 2") || !strings.Contains(text, "[unfiltered (the run's filter:") {
+		t.Errorf("output --raw: want all of it, as written:\n%s", text)
 	}
 	if code, e := c.fails("output", id, "--exclude", "("); code != exitError || e.Code != api.CodeInvalidArgs || !strings.Contains(e.Message, `--exclude "(" is not a regular expression`) {
 		t.Errorf("output --exclude '(': exit %d, %+v; want INVALID_ARGS naming it", code, e)
@@ -160,6 +170,7 @@ func TestRunRefusesAFilterItCannotApply(t *testing.T) {
 		{[]string{"--head", "1", "--tail", "1"}, "--head and --tail ask for both ends"},
 		{[]string{"-i"}, "--ignore-case widens --grep and --exclude"},
 		{[]string{"--grep", "x", "--max-output", "1K"}, "--max-output bounds unfiltered output"},
+		{[]string{"--tail", "4294967297"}, "--tail 4294967297: give a count from 0"},
 	} {
 		args := append(append([]string{"run", "-s", "bad-owl", "-r", "app"}, tc.args...), "--", "true")
 		code, e := c.fails(args...)
@@ -196,8 +207,69 @@ func TestMCPOutputTakesFilters(t *testing.T) {
 	if len(q.Lines) != 4 || q.Filter != nil {
 		t.Errorf("output tool unfiltered = %v, want all 4 lines", &q)
 	}
+	// One pattern as a string, as grep took before it was repeatable.
+	m.call(&q, "output", map[string]any{"id": id, "unfiltered": true, "grep": "warn"})
+	if len(q.Lines) != 1 || q.Lines[0].Text != "warn b" {
+		t.Errorf("output tool with grep as one string = %v, want warn b", &q)
+	}
 	m.call(&q, "output", map[string]any{"id": id, "grep": []any{"FAIL", "warn"}, "exclude": []any{"c$"}})
 	if got := len(q.Lines); got != 2 || q.Lines[0].Text != "FAIL a" || q.Lines[1].Text != "warn b" {
 		t.Errorf("output tool grep+exclude = %v, want FAIL a and warn b", &q)
+	}
+}
+
+// stopRecorder is a worker client that records the commands it is asked to
+// stop.
+type stopRecorder struct {
+	hotbedv1connect.WorkspaceServiceClient
+	stopped []string
+}
+
+func (s *stopRecorder) StopCommand(_ context.Context, req *pb.StopCommandRequest) (*pb.Command, error) {
+	s.stopped = append(s.stopped, req.Id)
+	return &pb.Command{Id: req.Id}, nil
+}
+
+// A worker that answers a filtered run without its filter (one built before
+// output filters, called directly as this machine's own worker is) would
+// show all of the output as if filtered: the run fails, its command
+// stopped.
+func TestRunFailsWhenItsWorkerDropsTheFilter(t *testing.T) {
+	rec := &stopRecorder{}
+	w := workerClients{calls: rec}
+	req := &pb.RunCommandRequest{Filter: &pb.OutputFilter{Grep: []string{"FAIL"}}}
+	var stderr strings.Builder
+	err := keptFilter(t.Context(), w, req, &pb.Command{Id: "c-old"}, "laptop", &stderr)
+	if api.CodeOf(err) != api.CodePlatformNotSupported || !strings.Contains(err.Error(), "worker laptop does not support output filters") {
+		t.Fatalf("keptFilter = %v, want PLATFORM_NOT_SUPPORTED naming the worker", err)
+	}
+	if len(rec.stopped) != 1 || rec.stopped[0] != "c-old" {
+		t.Errorf("stopped %q, want c-old", rec.stopped)
+	}
+	// It kept it, or there was none to keep: nothing to do.
+	for _, tc := range []struct {
+		req *pb.RunCommandRequest
+		cmd *pb.Command
+	}{
+		{req, &pb.Command{Id: "c-new", Filter: req.Filter}},
+		{&pb.RunCommandRequest{}, &pb.Command{Id: "c-plain"}},
+	} {
+		if err := keptFilter(t.Context(), w, tc.req, tc.cmd, "laptop", &stderr); err != nil {
+			t.Errorf("keptFilter(%v) = %v", tc.cmd, err)
+		}
+	}
+	if len(rec.stopped) != 1 {
+		t.Errorf("stopped %q, want only c-old", rec.stopped)
+	}
+}
+
+// What a run says is kept is what is kept: past its log's limit, not all.
+func TestKeptNoteSaysWhatTheLogDropped(t *testing.T) {
+	if got := keptNote(&pb.OutputQuery{TotalLines: 40}); got != "all 40 lines are kept" {
+		t.Errorf("whole log: %q", got)
+	}
+	got := keptNote(&pb.OutputQuery{TotalLines: 40, DroppedBytes: 3 << 20})
+	if strings.HasPrefix(got, "all") || !strings.Contains(got, "dropped past its limit") {
+		t.Errorf("compacted log: %q", got)
 	}
 }

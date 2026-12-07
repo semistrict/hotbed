@@ -13373,7 +13373,9 @@ type QueryOutputRequest struct {
 	// How long --until or --wait waits at most, in seconds (default 60, at
 	// most 600).
 	TimeoutSeconds int32 `protobuf:"varint,13,opt,name=timeout_seconds,json=timeoutSeconds,proto3" json:"timeout_seconds,omitempty"`
-	// Lines as written, escape sequences and redraws included, not settled.
+	// Lines as written, escape sequences and redraws included, not settled:
+	// all of them, as unfiltered reads them, unless the query gives a filter
+	// of its own.
 	Raw bool `protobuf:"varint,14,opt,name=raw,proto3" json:"raw,omitempty"`
 	// At most this many lines in the answer (default 200, at most 5000).
 	MaxLines int32 `protobuf:"varint,15,opt,name=max_lines,json=maxLines,proto3" json:"max_lines,omitempty"`
@@ -58537,7 +58539,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"{{else}}{{if not .ended}}nothing yet ({{.live}} live)\n" +
 	"{{end}}{{end}}{{if .ended}}session ended: {{.endReason}}\n" +
 	"{{end}}{{with .reminder}}{{.}}\n" +
-	"{{end}}{{define \"event\"}}{{time .at}}  {{with .command}}{{.commandId}}  {{pad 14 (what .what)}}  {{if .description}}{{.description}} · {{short 40 .argv}}{{else}}{{short 60 .argv}}{{end}}{{end}}{{with .workspace}}{{.workspaceId}}  workspace {{what .what}}{{end}}{{with .question}}question #{{.question.id}}  {{what .what}}{{end}}{{with .review}}review #{{.reviewId}}  {{what .what}}{{end}}{{with .memory}}memory #{{.memory.id}}  {{what .what}}{{end}}{{with .detail}}  {{.}}{{end}}{{end}}\x90\x02\x022\xbe-\n" +
+	"{{end}}{{define \"event\"}}{{time .at}}  {{with .command}}{{.commandId}}  {{pad 14 (what .what)}}  {{if .description}}{{.description}} · {{short 40 .argv}}{{else}}{{short 60 .argv}}{{end}}{{end}}{{with .workspace}}{{.workspaceId}}  workspace {{what .what}}{{end}}{{with .question}}question #{{.question.id}}  {{what .what}}{{end}}{{with .review}}review #{{.reviewId}}  {{what .what}}{{end}}{{with .memory}}memory #{{.memory.id}}  {{what .what}}{{end}}{{with .detail}}  {{.}}{{end}}{{end}}\x90\x02\x022\xd6+\n" +
 	"\x10WorkspaceService\x12J\n" +
 	"\x0fCreateWorkspace\x12!.hotbed.v1.CreateWorkspaceRequest\x1a\x14.hotbed.v1.Workspace\x12I\n" +
 	"\fGetWorkspace\x12\x1e.hotbed.v1.GetWorkspaceRequest\x1a\x14.hotbed.v1.Workspace\"\x03\x90\x02\x02\x12O\n" +
@@ -58574,12 +58576,11 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\rResumeCommand\x12\x1f.hotbed.v1.ResumeCommandRequest\x1a\x12.hotbed.v1.Command\x12B\n" +
 	"\fStartCommand\x12\x1e.hotbed.v1.StartCommandRequest\x1a\x12.hotbed.v1.Command\x12D\n" +
 	"\tFollowLog\x12\x1b.hotbed.v1.FollowLogRequest\x1a\x13.hotbed.v1.LogChunk\"\x03\x90\x02\x020\x01\x12H\n" +
-	"\vGetLogLines\x12\x1d.hotbed.v1.GetLogLinesRequest\x1a\x15.hotbed.v1.CommandLog\"\x03\x90\x02\x02\x12\xf5\x06\n" +
-	"\vQueryOutput\x12\x1d.hotbed.v1.QueryOutputRequest\x1a\x16.hotbed.v1.OutputQuery\"\xae\x06\x82\xb5\x18\xa6\x06\n" +
-	"\x06output\x12\x81\x01Read, search, or wait on a command's output (live or finished), settled or raw, filtered by its run's filter unless --unfiltered.H\x01P\x01b\x93\x05{{range .lines}}{{pad 6 .number}}{{if .match}}: {{else}}  {{end}}{{.text}}\n" +
-	"{{end}}[{{.commandId}} {{state .state}}{{with .exitCode}} exit {{.}}{{end}}{{with .progress}} · {{progress .}}{{end}} · {{or .totalLines 0}} lines{{with .matches}} · {{.}} matching{{end}}{{with .waited}} · wait {{.}}{{end}}{{with .nextLine}} · next --after {{.}}{{end}}]{{with .filter}}\n" +
-	"[filter: {{filter .}}{{if $.runFilter}}{{if eq (filter .) (filter $.runFilter)}} (the run's; --unfiltered for all){{else}} (the run's: {{filter $.runFilter}}){{end}}{{end}}]{{else}}{{with .runFilter}}\n" +
-	"[unfiltered (the run's filter: {{filter .}})]{{end}}{{end}}{{with .omitted}}\n" +
+	"\vGetLogLines\x12\x1d.hotbed.v1.GetLogLinesRequest\x1a\x15.hotbed.v1.CommandLog\"\x03\x90\x02\x02\x12\x8d\x05\n" +
+	"\vQueryOutput\x12\x1d.hotbed.v1.QueryOutputRequest\x1a\x16.hotbed.v1.OutputQuery\"\xc6\x04\x82\xb5\x18\xbe\x04\n" +
+	"\x06output\x12\x8a\x01Read, search, or wait on a command's output (live or finished), settled or raw, filtered by its run's filter unless --unfiltered or --raw.H\x01P\x01b\xa2\x03{{range .lines}}{{pad 6 .number}}{{if .match}}: {{else}}  {{end}}{{.text}}\n" +
+	"{{end}}[{{.commandId}} {{state .state}}{{with .exitCode}} exit {{.}}{{end}}{{with .progress}} · {{progress .}}{{end}} · {{or .totalLines 0}} lines{{with .matches}} · {{.}} matching{{end}}{{with .waited}} · wait {{.}}{{end}}{{with .nextLine}} · next --after {{.}}{{end}}]{{with filterNote .}}\n" +
+	"[{{.}}]{{end}}{{with .omitted}}\n" +
 	"[{{.}}]{{end}}\x90\x02\x02\x12\xc0\x01\n" +
 	"\rDetachCommand\x12\x1f.hotbed.v1.DetachCommandRequest\x1a\x12.hotbed.v1.Command\"z\x82\xb5\x18v\n" +
 	"\x06detach\x12EDetach an attached command so it continues running in the background.\x18\x01b#{{.id}}  {{state .state}}  detached\x12\x9d\x01\n" +

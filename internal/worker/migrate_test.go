@@ -3,11 +3,15 @@ package worker
 import (
 	"testing"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/semistrict/hotbed/internal/api"
 	"github.com/semistrict/hotbed/internal/baseimage"
 	"github.com/semistrict/hotbed/internal/cladefs"
+	"github.com/semistrict/hotbed/internal/cmdlog"
 	"github.com/semistrict/hotbed/internal/fake"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
+	"github.com/semistrict/hotbed/internal/settle"
 )
 
 func TestEngineColdWorkspaceMigrationAndAbort(t *testing.T) {
@@ -132,12 +136,27 @@ func TestEngineColdWorkspaceMigrationAndAbort(t *testing.T) {
 		t.Fatalf("FreezeWorkspaceMigration payload missing DiskCell: %+v", frozen.Payload)
 	}
 
+	// A command it ran with a filter, in a terminal: what its log kept
+	// beside it on the source must be kept beside it on the target, where
+	// queries read it once the engine forgets the command.
+	filter := &pb.OutputFilter{Grep: []string{"FAIL"}, Tail: 5}
+	frozen.Payload.Commands = append(frozen.Payload.Commands, &pb.MigratedCommand{Command: &pb.Command{
+		Id: "c-mig-f", WorkspaceId: "ws-mig-1", State: succeeded, Tty: true, Filter: filter,
+	}})
+
 	imported, err := dstEng.ImportWorkspaceMigration(ctx, &pb.ImportWorkspaceMigrationRequest{
 		Payload:      frozen.Payload,
 		FencingToken: 22,
 	})
 	if err != nil {
 		t.Fatalf("ImportWorkspaceMigration: %v", err)
+	}
+	if lp, err := dstEng.logPath("c-mig-f"); err != nil {
+		t.Fatal(err)
+	} else if got, err := cmdlog.ReadFilter(lp); err != nil || !proto.Equal(got, filter) {
+		t.Errorf("migrated command's filter on the target = %v (%v), want %v", got, err, filter)
+	} else if cols := cmdlog.ReadTTYCols(lp); cols != settle.ScreenCols {
+		t.Errorf("migrated command's terminal width on the target = %d, want %d", cols, settle.ScreenCols)
 	}
 	if imported.Workspace == nil || imported.Workspace.Id != "ws-mig-1" {
 		t.Fatalf("imported workspace = %+v, want ws-mig-1", imported.Workspace)

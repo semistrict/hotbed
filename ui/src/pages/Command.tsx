@@ -461,6 +461,9 @@ function readTimestampsPref(): boolean {
 
 type LogCardView = "filtered" | "lines" | "terminal";
 
+/** How often a live command's Filtered view reads what its filter shows. */
+const FILTERED_POLL_MS = 5000;
+
 /**
  * A command's output: for one run with a filter, by default, what its
  * filter shows (the answer hotbed output gives); its lines as its terminal
@@ -475,9 +478,23 @@ export function LogCard({ id, live, tty, filter }: { id: string; live: boolean; 
     queryKey: ["output-filtered", id],
     queryFn: () => clients.workspaces.queryOutput({ id }),
     enabled: filtered && view === "filtered",
-    refetchInterval: live && view === "filtered" ? 1000 : false,
+    // Each read filters the whole output on its worker: less often than
+    // the lines, which read only its tail.
+    refetchInterval: live && view === "filtered" ? FILTERED_POLL_MS : false,
     placeholderData: keepPreviousData,
   });
+  // Polling stops as the command ends: read once more, so what it wrote
+  // after the last poll shows.
+  const wasLive = useRef(live);
+  const { refetch: refetchLines } = log;
+  const { refetch: refetchFiltered } = filteredOutput;
+  useEffect(() => {
+    if (wasLive.current && !live) {
+      if (view === "filtered") void refetchFiltered();
+      else if (view === "lines") void refetchLines();
+    }
+    wasLive.current = live;
+  }, [live, view, refetchLines, refetchFiltered]);
   const [query, setQuery] = useState("");
   const [showTimestamps, setShowTimestamps] = useState<boolean>(readTimestampsPref);
   const toggleTimestamps = (checked: boolean) => {

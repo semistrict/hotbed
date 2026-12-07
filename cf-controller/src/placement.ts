@@ -925,6 +925,12 @@ export interface MigrationTargetOptions {
 	residentBytes?: bigint;
 	diskBytes?: bigint;
 	targetNode?: string;
+	/**
+	 * Capabilities the workspace's commands need of the node they move to,
+	 * beyond live-migrate: "output-filter" for a command run with a filter,
+	 * which an older worker would drop.
+	 */
+	requiredCapabilities?: string[];
 }
 
 /**
@@ -976,6 +982,11 @@ export function migrationTargetUnfit(nv: NodeView, opts: MigrationTargetOptions)
 	const caps = res?.capabilities ?? [];
 	if (!caps.includes("live-migrate")) {
 		return `${host} does not support workspace migration yet (worker upgrade pending)`;
+	}
+	for (const cap of opts.requiredCapabilities ?? []) {
+		if (!caps.includes(cap)) {
+			return `${host} does not support ${cap}, which the workspace's commands need, yet (worker upgrade pending)`;
+		}
 	}
 	const wantRuntime = opts.runtime || "vm";
 	const runtimes: string[] = (res?.runtimes ?? []).filter((r) => r === "vm" || r === "cladefs");
