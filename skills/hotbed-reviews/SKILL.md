@@ -43,6 +43,10 @@ asked for a different provider or model:
        fenced block if hotbed is unreachable from the sub-agent).
    - Both `hotbed review request` and `hotbed review start` return these instructions in `reminder`
      with the review's exact ID, commit range, and round number.
+   - **Codex cyber-risk filter on browser/C++ reviews:** `gpt-6.2-astra` delegations can be refused
+     immediately by OpenAI's cyber-risk filter when the brief stresses security, path traversal, or
+     use-after-free in browser C++ (e.g. Chromium). Phrase the brief around correctness and object
+     lifetimes instead, or fall back to a Claude code-reviewer.
 
 3. **Limit review rounds (max 4) and converge**:
    - Run **at most 4 review rounds** for a change.

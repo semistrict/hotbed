@@ -67,11 +67,8 @@ when it applies, and auto-binds the session so `-s` is not needed. Read a skill 
   than another, and otherwise takes the least loaded node; a node without the project's base forks
   the one another node of its arch has, from the shared bucket. Leave the choice to it, so work
   spreads over the cluster. Narrow it with requirements only when the run needs something:
-  `--arch amd64|arm64` for an architecture, `--runtime vm|host` for a runtime (`host` runs natively on a worker host OS such as macOS), or `--bench`,
-  `--vm-cpus`, and `--vm-mem` for resource requirements. `--node HOST` exists as a
-  discouraged escape hatch for pinning a single machine (e.g. debugging a host-specific issue or
-  comparing measurements on the exact same hardware): avoid it otherwise, since it defeats load
-  balancing and fails if that node is offline or busy. stderr says where it ran.
+  `--arch amd64|arm64` for an architecture, `--runtime vm|host` for a runtime (`host` runs natively on a worker host OS such as macOS), or `--bench`, `--mem`,
+  `--vm-cpus`, and `--vm-mem` for resource requirements. **Never pass `--node HOST`** for builds, tests, or to work around a failing node — express requirements and let the controller place work and balance load (reserve `--node` strictly for apples-to-apples `--bench` comparisons on identical hardware). stderr says where it ran.
   Runs that must share one workspace's files (a test run, then a fetch of its results) pass
   `-w ID`, the workspace the first one printed: a session with workspaces on several nodes
   otherwise may send the next run to another.
@@ -110,6 +107,9 @@ when it applies, and auto-binds the session so `-s` is not needed. Read a skill 
   project does not hold is refused: add its remote with `hotbed project add PROJECT --repo REMOTE`.
   In the workspace your checkout's state is a `hotbed sync` commit at `HEAD`, over the base's
   commit: to compare with the base, use `git show HEAD~1:PATH` or a SHA, never `HEAD:PATH`.
+  Until board `#12637` is resolved, guard important test runs by starting with a quick `grep` for a
+  string your uncommitted edit adds (exiting non-zero if absent) so a failed sync can never silently
+  test the stale base.
 - **Without a checkout** (`-r REPO` elsewhere, or `--no-sync`) a run changes only what its
   workspace holds, so it stays in the session's workspace, as over ssh: `hotbed run -r ratel --
   git checkout -b fix`, `hotbed run -r ratel -- sed -i ...`, `git commit`, `git push`. If that
@@ -212,8 +212,12 @@ workers keep running meanwhile, and what happened reaches `poll` once the contro
   `0` for all) its output stops printing as it runs;
   its last lines print as it ends. Either way **all of it is kept**: read it with `hotbed output`.
   So **never pipe a run through `grep`, `tail` or `head`**: what you filter out is what you need
-  when it fails. An attached run is admitted ahead of detached work and charged little memory
-  (512 MiB, or what it holds): the fast lane.
+  when it fails. **Write test results to stdout, not `/tmp` files**: once an attached run detaches
+  after 2 min (exit 125), a follow-up `hotbed run` may land in another VM or workspace whose `/tmp`
+  is gone — read the detached run with `hotbed output CMD --wait` instead (for long suites, start
+  with `--detach -d '...' --mem 8G` and wait with `hotbed output CMD --wait --timeout N`). An
+  attached run is admitted ahead of detached work and charged little memory (512 MiB, or what it
+  holds): the fast lane.
 - `--detach` is for **long** work and dev servers: it prints the command (with its ID) as an
   envelope and returns at once. It requires `--description` (`-d`, a short single-line description
   of what it does, displayed in `ps`, `poll`, and the cockpit and used to generate the command's
@@ -247,7 +251,9 @@ workers keep running meanwhile, and what happened reaches `poll` once the contro
   matches or is unspecified) run concurrently inside the same live VM without tearing it down when
   they exit. `--vm-cpus N` and `--vm-mem 16G` optionally override the VM's size (and filter
   placement to nodes that have at least that much); they size the VM only, and the node reserves
-  nothing for them. These flags send the run to a vm-runtime node.
+  nothing for them. These flags send the run to a vm-runtime node. **Don't cap build parallelism**
+  (`CARGO_BUILD_JOBS`, `make -j`, `CLADEFS_GUEST_KERNEL_JOBS`): the workspace VM already bounds
+  parallelism to its vCPUs, and manual caps leave multi-vCPU VMs underutilized.
 - `hotbed run --fork` runs in a throwaway workspace of its own: a new one, forked from the
   project's base with your checkout synced in, deleted with whatever the command left in it once
   the command ends. It neither waits for your session's workspace nor changes it, so use it to run
@@ -281,6 +287,13 @@ workers keep running meanwhile, and what happened reaches `poll` once the contro
   commit what its disk governor allows them, counting three times what they hold unframed or in
   open extents, so a build can run out of disk with tens of GiB free. `hotbed node show HOST`
   shows it as the `cladefs-disk` signal; at its limit the node holds new work.
+- **No guest page cache on `/` (CladeFS DAX):** a `vm`-runtime workspace's `/` is CladeFS mounted
+  with DAX (mapped directly from host memory with no guest page cache), so page-cache experiments
+  (`mincore`, `Shared_Clean` in `smaps`, nested-VM page sharing) on `/` or `/work` are meaningless.
+  Put experiment files on XFS over a loop device instead (sparse file on `/work`,
+  `losetup --direct-io=on`, `mkfs.xfs`, `mount`; `/dev/kvm`, `sudo`, `loop`, and XFS are built in;
+  see `writeable-pmem-test` `scripts/hostfs.sh`). Memory-heavy, low-CPU runs (e.g. idle nested VMs)
+  need `--keep-idle` or hotbed stops them after 5 minutes.
 - Time limits: see below. Otherwise commands run until they end or `hotbed stop CMD`.
 - `--bench` runs it as a **measurement**, for numbers you will compare (benchmarks, timings). It
   waits for any other measurement on the node to end and for running work to fit beside it, then
