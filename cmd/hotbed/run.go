@@ -666,6 +666,11 @@ func (c *runCmd) start(ctx context.Context, d deps, w workerClients, ws *pb.Work
 		ws = syncedWS
 	}
 	req.WorkspaceId, req.Attached, req.Port, req.Repo = ws.Id, !c.Detach, int32(c.Port), repo
+	if req.Filter != nil && w.direct {
+		if err := c.requireOutputFilters(ctx, d, ws); err != nil {
+			return nil, ws, err
+		}
+	}
 	cmd, err := runCommandWithRetry(ctx, d, w, req)
 	if err == nil {
 		err = keptFilter(ctx, w, req, cmd, ws.Node, d.stderr)
@@ -673,11 +678,43 @@ func (c *runCmd) start(ctx context.Context, d deps, w workerClients, ws *pb.Work
 	return cmd, ws, err
 }
 
+// requireOutputFilters refuses a filtered run on this machine's own worker,
+// called directly past the controller (which refuses the others), unless
+// its build keeps output filters, as the controller lists it: checked before
+// the run, since a worker that ignores the filter may start the command at
+// once.
+func (c *runCmd) requireOutputFilters(ctx context.Context, d deps, ws *pb.Workspace) error {
+	cl, err := c.clients(d.http)
+	if err != nil {
+		return err
+	}
+	nodes, err := cl.cluster.ListNodes(ctx, &pb.ListNodesRequest{})
+	if err != nil {
+		return err
+	}
+	if keepsOutputFilters(nodes.Nodes, ws) {
+		return nil
+	}
+	return api.Errorf(api.CodePlatformNotSupported, "worker %s does not support output filters (--grep, --exclude, --head, --tail) yet", ws.Node).
+		WithSuggestion("wait for the worker to auto-upgrade to the controller's build (hotbed nodes), or run without the filter")
+}
+
+// keepsOutputFilters says whether ws's node, among nodes, advertises output
+// filters; a node not listed does not.
+func keepsOutputFilters(nodes []*pb.Node, ws *pb.Workspace) bool {
+	for _, n := range nodes {
+		if n.Id == ws.NodeId || (ws.NodeId == "" && n.Hostname == ws.Node) {
+			return slices.Contains(n.GetResources().GetCapabilities(), worker.CapOutputFilter)
+		}
+	}
+	return false
+}
+
 // keptFilter fails a run whose worker did not keep its filter: one built
 // before output filters ignores the field, and would show all of the
-// output as if filtered. The controller refuses such a worker; this machine's
-// own worker, called directly, is checked here by what it answered. The
-// command, queued, is stopped first.
+// output as if filtered. The controller, and requireOutputFilters for this
+// machine's own worker, refuse such a worker before the run; this is what
+// catches one that slipped past them. The command is stopped first.
 func keptFilter(ctx context.Context, w workerClients, req *pb.RunCommandRequest, cmd *pb.Command, node string, stderr io.Writer) error {
 	if req.Filter == nil || cmd.Filter != nil {
 		return nil
@@ -687,7 +724,7 @@ func keptFilter(ctx context.Context, w workerClients, req *pb.RunCommandRequest,
 	if _, err := w.calls.StopCommand(sctx, &pb.StopCommandRequest{Id: cmd.Id}); err != nil {
 		fmt.Fprintf(stderr, "hotbed: could not stop %s: %v\n", cmd.Id, api.FromConnect(err))
 	}
-	return api.Errorf(api.CodePlatformNotSupported, "worker %s does not support output filters yet: it ignored --grep/--exclude/--head/--tail, so %s was stopped before it ran", node, cmd.Id).
+	return api.Errorf(api.CodePlatformNotSupported, "worker %s does not support output filters yet: it ignored --grep/--exclude/--head/--tail, so %s was stopped", node, cmd.Id).
 		WithSuggestion("wait for the worker to auto-upgrade to the controller's build (hotbed nodes), or run without the filter")
 }
 

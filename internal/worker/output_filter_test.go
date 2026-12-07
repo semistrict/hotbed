@@ -218,7 +218,7 @@ func TestCommandWhoseFilterCannotBeRecordedFails(t *testing.T) {
 
 func TestWorkerAdvertisesOutputFilters(t *testing.T) {
 	e := jobEngine(t, "c-cap", "")
-	if !slices.Contains(e.resources.Capabilities, capOutputFilter) {
-		t.Errorf("capabilities %q lack %q: the controller would refuse every filter", e.resources.Capabilities, capOutputFilter)
+	if !slices.Contains(e.resources.Capabilities, CapOutputFilter) {
+		t.Errorf("capabilities %q lack %q: the controller would refuse every filter", e.resources.Capabilities, CapOutputFilter)
 	}
 }

@@ -31,6 +31,9 @@ type workerClients struct {
 	resetStream   func()
 	rideOut       time.Duration
 	stderr        io.Writer
+	// direct: calls and stream reach this machine's own worker over its
+	// socket, past the controller and the checks it makes of a worker.
+	direct bool
 }
 
 // reach is the clients that reach node's worker: through the controller,
@@ -70,6 +73,7 @@ func (f controllerClient) reach(d deps, node string) (workerClients, error) {
 		return workerClients{}, err
 	}
 	w.calls, w.stream = hotbedv1connect.NewWorkspaceServiceClient(uc), hotbedv1connect.NewWorkspaceServiceClient(us)
+	w.direct = true
 	return w, nil
 }
 

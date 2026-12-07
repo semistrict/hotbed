@@ -54,6 +54,7 @@ import {
 	migrationTargetUnfit,
 	type NodeView,
 } from "../src/placement.ts";
+import { capabilitiesCommandsNeed } from "../src/services/migration.ts";
 import type { TunnelDownMessage, TunnelUpMessage } from "../src/tunnel.ts";
 
 const OWNER_TOKEN = "test-owner-secret";
@@ -253,6 +254,17 @@ describe("migration placement rules", () => {
 				live: false,
 			}).node.hostname,
 		).toBe("intel-box");
+	});
+
+	it("says a command run with an output filter needs output-filter of the node it moves to", () => {
+		expect(capabilitiesCommandsNeed([])).toEqual([]);
+		expect(capabilitiesCommandsNeed([create(CommandSchema, { id: "plain" })])).toEqual([]);
+		expect(
+			capabilitiesCommandsNeed([
+				create(CommandSchema, { id: "plain" }),
+				create(CommandSchema, { id: "sifted", filter: { grep: ["FAIL"] } }),
+			]),
+		).toEqual(["output-filter"]);
 	});
 
 	it("moves a workspace whose commands have output filters only to a worker that keeps them", () => {

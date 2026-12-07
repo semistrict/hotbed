@@ -8,6 +8,7 @@ import (
 	"github.com/semistrict/hotbed/internal/api"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/gen/hotbed/v1/hotbedv1connect"
+	"github.com/semistrict/hotbed/internal/worker"
 )
 
 // runID is the command ID an attached run's stderr names.
@@ -271,5 +272,28 @@ func TestKeptNoteSaysWhatTheLogDropped(t *testing.T) {
 	got := keptNote(&pb.OutputQuery{TotalLines: 40, DroppedBytes: 3 << 20})
 	if strings.HasPrefix(got, "all") || !strings.Contains(got, "dropped past its limit") {
 		t.Errorf("compacted log: %q", got)
+	}
+}
+
+// A filtered run on this machine's own worker, called past the controller,
+// is refused before it runs unless the controller lists that worker as
+// keeping output filters.
+func TestKeepsOutputFiltersReadsTheWorkspacesNode(t *testing.T) {
+	nodes := []*pb.Node{
+		{Id: "n-old", Hostname: "old", Resources: &pb.Resources{Capabilities: []string{"http-proxy"}}},
+		{Id: "n-new", Hostname: "new", Resources: &pb.Resources{Capabilities: []string{"http-proxy", worker.CapOutputFilter}}},
+	}
+	for _, tc := range []struct {
+		ws   *pb.Workspace
+		want bool
+	}{
+		{&pb.Workspace{NodeId: "n-new", Node: "new"}, true},
+		{&pb.Workspace{NodeId: "n-old", Node: "old"}, false},
+		{&pb.Workspace{Node: "new"}, true},
+		{&pb.Workspace{NodeId: "n-gone", Node: "gone"}, false},
+	} {
+		if got := keepsOutputFilters(nodes, tc.ws); got != tc.want {
+			t.Errorf("keepsOutputFilters(%v) = %v, want %v", tc.ws, got, tc.want)
+		}
 	}
 }

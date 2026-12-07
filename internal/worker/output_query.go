@@ -33,11 +33,11 @@ const (
 	waitedTimeout = "timeout"
 )
 
-// capOutputFilter is the capability of a worker that keeps a run's output
+// CapOutputFilter is the capability of a worker that keeps a run's output
 // filter and reads its output by it, and takes a query's exclude and more
 // than one grep: the controller sends neither to a worker without it, which
 // would ignore them and show what they leave out.
-const capOutputFilter = "output-filter"
+const CapOutputFilter = "output-filter"
 
 // checkFilter is a run's filter f as the command keeps it: nil when it
 // filters nothing, refused when a query could not apply it.

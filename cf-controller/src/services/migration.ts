@@ -15,6 +15,7 @@ import {
 	PrepareWorkspaceMigrationRequestSchema,
 	PrepareWorkspaceMigrationResponseSchema,
 	WorkspaceState,
+	type Command,
 	type DrainNodeResponse,
 	type MigratedWorkspace,
 } from "../gen/hotbed/v1/hotbed_pb.ts";
@@ -112,13 +113,9 @@ export async function migrateWorkspace(
 		// target (or every remaining node) is already incompatible (e.g. different
 		// CPU fingerprint, architecture, OS, offline, or draining).
 		const targetArg = (opts.targetNode ?? "").trim();
-		// A command run with a filter needs a worker that keeps it: an older
-		// one would drop it and show all of its output.
-		const requiredCapabilities = sourceView.commands.some(
-			(c) => c.workspaceId === workspaceId && c.filter !== undefined,
-		)
-			? ["output-filter"]
-			: [];
+		const requiredCapabilities = capabilitiesCommandsNeed(
+			sourceView.commands.filter((c) => c.workspaceId === workspaceId),
+		);
 		const hasRunningCmd = sourceView.commands.some(
 			(c) =>
 				c.workspaceId === workspaceId &&
@@ -228,6 +225,25 @@ export async function migrateWorkspace(
 					ErrorCode.Internal,
 					`${sourceHost} returned an empty migration payload for ${workspaceId}`,
 				);
+			}
+			// What the frozen workspace's commands need, now final (one may
+			// have been queued since the target was chosen): a target without
+			// it aborts the migration, and the source resumes.
+			const targetCaps =
+				ctrl.views().find((v) => v.node.id === targetId)?.hb?.resources?.capabilities ?? [];
+			for (const cap of capabilitiesCommandsNeed(
+				freezeRes.payload.commands.flatMap((mc) => (mc.command ? [mc.command] : [])),
+			)) {
+				if (!targetCaps.includes(cap)) {
+					throw hotbedError(
+						ErrorCode.PlatformNotSupported,
+						`${targetHost} does not support ${cap}, which workspace ${workspaceId}'s commands need, yet (worker upgrade pending): migration aborted, the workspace stays on ${sourceHost}`,
+						{
+							suggestion:
+								"wait for the worker to auto-upgrade to the controller's build (hotbed nodes), or name another --target-node",
+						},
+					);
+				}
 			}
 			const targetToken = ctrl.store.cladefs.nextFencingToken();
 			imported = await ctrl.tunnel.callUnary(
@@ -386,4 +402,13 @@ export async function drainNode(
 		failedCount,
 		workspaces: results,
 	});
+}
+
+/**
+ * The worker capabilities beyond live-migrate that commands need of the
+ * node they move to: "output-filter" for one run with a filter, which an
+ * older worker would drop, showing all of its output.
+ */
+export function capabilitiesCommandsNeed(commands: Command[]): string[] {
+	return commands.some((c) => c.filter !== undefined) ? ["output-filter"] : [];
 }
