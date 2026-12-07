@@ -1156,4 +1156,61 @@ describe("memory-full placement and headroom", () => {
 		const res = chooseCandidate(cs, undefined, [], true, { waitForCapacity: false });
 		expect(res.chosen?.host).toBe("ubu1");
 	});
+
+	it("prefers a lightly loaded 48-CPU host over an idle 8-CPU host for new workspaces, while keeping locality and overflow", () => {
+		const ubu2Idle = vmNode({
+			host: "ubu2",
+			cpus: 8,
+			cpuBusy: 0.006,
+			pressure: 1.4,
+			running: 0,
+			ram: 8n * GiB,
+			free: 6n * GiB,
+		});
+		const vultrLight = vmNode({
+			host: "vultr-ams-b0c0",
+			cpus: 48,
+			cpuBusy: 0.075,
+			pressure: 0,
+			running: 1,
+			ram: 251n * GiB,
+			free: 200n * GiB,
+		});
+
+		// New/throwaway workspace: 48-CPU vultr (93% idle) beats 8-CPU ubu2 (99% idle).
+		const newWs = chooseCandidate([ubu2Idle, vultrLight], undefined, [], true, {
+			waitForCapacity: false,
+		});
+		expect(newWs.chosen?.host).toBe("vultr-ams-b0c0");
+
+		// Decision records the cpu-capacity cost part on the smaller node.
+		const dec = buildPlacementDecision(
+			[ubu2Idle, vultrLight],
+			undefined,
+			[],
+			newWs.chosen,
+			newWs.why,
+			undefined,
+		);
+		const ubu2Dec = dec.candidates.find((c) => c.hostname === "ubu2")!;
+		expect(ubu2Dec.parts.some((pt) => pt.name === "cpu-capacity" && pt.value > 0.2)).toBe(true);
+
+		// Overflow: once vultr is heavily busy (>30%), idle ubu2 absorbs new work.
+		const vultrBusy = vmNode({
+			...vultrLight,
+			cpuBusy: 0.45,
+			running: 4,
+		});
+		const overflow = chooseCandidate([ubu2Idle, vultrBusy], undefined, [], true, {
+			waitForCapacity: false,
+		});
+		expect(overflow.chosen?.host).toBe("ubu2");
+
+		// Locality: an existing idle workspace on ubu2 still stays on ubu2 (cpu-capacity < MOVE_COST).
+		const ubu2Mine = vmNode({ ...ubu2Idle, mine: "ws-ubu2" });
+		const local = chooseCandidate([ubu2Mine, vultrLight], undefined, [], true, {
+			waitForCapacity: false,
+		});
+		expect(local.chosen?.host).toBe("ubu2");
+	});
 });

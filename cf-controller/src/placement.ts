@@ -32,6 +32,12 @@ const PRESSURE_COST = 1;
 const HOLDING_COST = 1;
 const RECONNECTING_COST = 5;
 const SCARCE_ARCH_COST = 1.5;
+// Mild preference for higher-core nodes when choosing where to place a run
+// across heterogeneous hosts (e.g. 48-CPU vultr at 7% busy beats 8-CPU ubu2 at
+// 1% busy, while staying strictly below MOVE_COST=0.30 so an existing idle
+// workspace on ubu2 still keeps locality, and ubu2 absorbs overflow once the
+// large host exceeds ~25% load).
+const SMALL_NODE_COST = 0.25;
 export const FULL_RAM_FRAC = 0.95; // mirrors internal/worker/engine.go fullAt
 export const RACE_COST_MARGIN = 0.35;
 // Baseline memory estimate for a VM workspace/job when the caller omitted
@@ -75,6 +81,15 @@ export function preferredArchFor(fit: Candidate[], p?: Placement): ArchPreferenc
 	}
 	if (tied || bestCpus <= 0) return undefined;
 	return { arch: bestArch, cpus: bestCpus, archCpus };
+}
+
+function maxFitCpus(fit: Candidate[]): number {
+	let best = 0;
+	for (const c of fit) {
+		if (!c.tunnelConnected) continue;
+		if (c.cpus > best) best = c.cpus;
+	}
+	return best;
 }
 
 export interface NodeRow {
@@ -257,7 +272,12 @@ export function candidateHasCapacity(c: Candidate, p?: Placement): boolean {
 	return true;
 }
 
-export function candidateParts(c: Candidate, p?: Placement, archPref?: ArchPreference): CostPart[] {
+export function candidateParts(
+	c: Candidate,
+	p?: Placement,
+	archPref?: ArchPreference,
+	maxCpus = 0,
+): CostPart[] {
 	const out: CostPart[] = [
 		create(CostPartSchema, {
 			name: "cpu-busy",
@@ -373,11 +393,23 @@ export function candidateParts(c: Candidate, p?: Placement, archPref?: ArchPrefe
 			`${nodeArch} has less cluster capacity than ${archPref.arch} (${myCpus} vs ${archPref.cpus} CPUs)`,
 		);
 	}
+	if (maxCpus > 0 && c.cpus > 0 && c.cpus * 2 <= maxCpus) {
+		add(
+			"cpu-capacity",
+			SMALL_NODE_COST * (1 - c.cpus / maxCpus),
+			`${c.cpus} CPUs vs ${maxCpus} on largest fit node`,
+		);
+	}
 	return out;
 }
 
-export function candidateCost(c: Candidate, p?: Placement, archPref?: ArchPreference): number {
-	return candidateParts(c, p, archPref).reduce((sum, part) => sum + part.value, 0);
+export function candidateCost(
+	c: Candidate,
+	p?: Placement,
+	archPref?: ArchPreference,
+	maxCpus = 0,
+): number {
+	return candidateParts(c, p, archPref, maxCpus).reduce((sum, part) => sum + part.value, 0);
 }
 
 export function candidateUnfit(
@@ -666,10 +698,11 @@ export function rankCandidates(
 	cs: Candidate[],
 	p?: Placement,
 	archPref?: ArchPreference,
+	maxCpus = 0,
 ): Candidate[] {
 	return [...cs].sort((a, b) => {
-		const ca = candidateCost(a, p, archPref);
-		const cb = candidateCost(b, p, archPref);
+		const ca = candidateCost(a, p, archPref, maxCpus);
+		const cb = candidateCost(b, p, archPref, maxCpus);
 		if (ca !== cb) return ca < cb ? -1 : 1;
 		if (a.free !== b.free) return a.free > b.free ? -1 : 1;
 		return a.host < b.host ? -1 : a.host > b.host ? 1 : 0;
@@ -778,8 +811,9 @@ function pickFromFit(
 	pinned: boolean,
 	waitForCapacity: boolean,
 	archPref?: ArchPreference,
+	maxCpus = 0,
 ): ChooseResult {
-	const ranked = rankCandidates(fit, p, archPref);
+	const ranked = rankCandidates(fit, p, archPref, maxCpus);
 	const withCap = ranked.filter((c) => candidateHasCapacity(c, p));
 	if (withCap.length > 0) {
 		const primary = withCap[0];
@@ -791,7 +825,8 @@ function pickFromFit(
 				.find((c) => !c.mine && c.tunnelConnected && !c.duplicateColdBuild);
 			if (runnerUp) {
 				raceImmediate =
-					candidateCost(runnerUp, p, archPref) - candidateCost(primary, p, archPref) <=
+					candidateCost(runnerUp, p, archPref, maxCpus) -
+						candidateCost(primary, p, archPref, maxCpus) <=
 					RACE_COST_MARGIN;
 			}
 		}
@@ -847,6 +882,7 @@ export function chooseCandidate(
 	const fits = (c: Candidate) => candidateUnfit(c, p, hosts, reqCap) === "";
 	const allFit = scope.filter(fits);
 	const archPref = preferredArchFor(allFit, p);
+	const maxCpus = maxFitCpus(allFit);
 	const held = scope.filter((c) => c.mine !== "");
 	if (!syncs && held.length > 0) {
 		const fit = held.filter(fits);
@@ -858,6 +894,7 @@ export function chooseCandidate(
 				Boolean(p?.node) || fit.length <= 1,
 				waitForCapacity,
 				archPref,
+				maxCpus,
 			);
 		}
 		const away = held.filter((c) => !c.view.online && fitsOnline(c, p, hosts, reqCap));
@@ -875,6 +912,7 @@ export function chooseCandidate(
 		Boolean(p?.node) || allFit.length <= 1,
 		waitForCapacity,
 		archPref,
+		maxCpus,
 	);
 	if (res.allBusy) {
 		const unfitReasons = scope
@@ -898,10 +936,11 @@ export function buildPlacementDecision(
 	opts?: { noSync?: boolean; throwaway?: boolean; requiredCapability?: string },
 ): PlacementDecision {
 	const reqCap = opts?.requiredCapability;
-	const archPref = preferredArchFor(
-		cs.filter((c) => (!p?.node || c.host === p.node) && candidateUnfit(c, p, hosts, reqCap) === ""),
-		p,
+	const fitForDecision = cs.filter(
+		(c) => (!p?.node || c.host === p.node) && candidateUnfit(c, p, hosts, reqCap) === "",
 	);
+	const archPref = preferredArchFor(fitForDecision, p);
+	const maxCpus = maxFitCpus(fitForDecision);
 	const d = create(PlacementDecisionSchema, {
 		nodeId: err ? "" : (chosen?.view.node.id ?? ""),
 		hostname: err ? "" : (chosen?.host ?? ""),
@@ -924,8 +963,8 @@ export function buildPlacementDecision(
 			unfit,
 		});
 		if (!unfit) {
-			pc.parts = candidateParts(c, p, archPref);
-			pc.cost = candidateCost(c, p, archPref);
+			pc.parts = candidateParts(c, p, archPref, maxCpus);
+			pc.cost = candidateCost(c, p, archPref, maxCpus);
 		}
 		d.candidates.push(pc);
 	}
