@@ -687,6 +687,9 @@ export function createBoardService(
 						itemId: item.id,
 						threadId: item.re > 0n ? item.re : item.id,
 						kind: "task",
+						// Notify project-scoped agents only when batching a single task or explicitly mentioned,
+						// avoiding N-message spam for multi-task DAG plans.
+						notifyProjectAgents: res.tasks.length === 1,
 						senderSession: req.sessionId,
 						senderT3codeThreadId: identity.author.t3codeThreadId,
 						senderLogin: caller.login || caller.hostname || "",

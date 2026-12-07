@@ -792,7 +792,9 @@ const MAX_BOARD_MENTION_SNIPPET_CHARS = 1500;
 
 /**
  * Wake active persistent agents mentioned by `@<slug>` in a board post/reply/task/issue
- * (or targeted by `forActor` on a task). Skips self-mentions.
+ * (or targeted by `forActor` on a task), and—for new tasks/issues—any active
+ * persistent agent scoped to that project. Skips self-authored items and
+ * delivers at most one notification per agent.
  */
 export function notifyMentionedPersistentAgents(
 	ctrl: ControllerContext,
@@ -803,6 +805,7 @@ export function notifyMentionedPersistentAgents(
 		itemId: bigint | number;
 		threadId: bigint | number;
 		kind: "message" | "reply" | "task" | "issue";
+		notifyProjectAgents?: boolean;
 		senderSession?: string;
 		senderT3codeThreadId?: string;
 		senderLogin?: string;
@@ -822,7 +825,8 @@ export function notifyMentionedPersistentAgents(
 			slugs.add(normalized);
 		}
 	}
-	if (slugs.size === 0) return;
+	const notifyProject = opts.notifyProjectAgents ?? (opts.kind === "task" || opts.kind === "issue");
+	if (slugs.size === 0 && !notifyProject) return;
 
 	const { agents: activeAgents } = ctrl.store.agents.list({
 		states: [PersistentAgentState.ACTIVE],
@@ -838,17 +842,11 @@ export function notifyMentionedPersistentAgents(
 		threadId !== itemId
 			? `project ${opts.project}, ${opts.kind} #${itemId} in thread #${threadId}`
 			: `project ${opts.project}, ${opts.kind} #${itemId}`;
-	const body = [
-		`Mentioned on board (${location}):`,
-		"",
-		snippet,
-		"",
-		`Inspect: \`hotbed board read ${threadId}\``,
-		`Reply: \`hotbed board reply ${threadId} "..."\``,
-	].join("\n");
 
 	for (const agent of activeAgents) {
-		if (!slugs.has(agent.slug.toLowerCase())) continue;
+		const mentioned = slugs.has(agent.slug.toLowerCase());
+		const projectMatch = notifyProject && Boolean(opts.project) && agent.project === opts.project;
+		if (!mentioned && !projectMatch) continue;
 		if (
 			opts.senderT3codeThreadId &&
 			agent.t3codeThreadId &&
@@ -859,6 +857,17 @@ export function notifyMentionedPersistentAgents(
 		if (opts.senderSession && agent.sessionId && opts.senderSession === agent.sessionId) {
 			continue;
 		}
+		const heading = mentioned
+			? `Mentioned on board (${location}):`
+			: `New ${opts.kind} on board (${location}):`;
+		const body = [
+			heading,
+			"",
+			snippet,
+			"",
+			`Inspect: \`hotbed board read ${threadId}\``,
+			`Reply: \`hotbed board reply ${threadId} "..."\``,
+		].join("\n");
 		deliverAgentMessage(ctrl, {
 			agent,
 			body,
