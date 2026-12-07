@@ -28,8 +28,12 @@ hotbed agent takeover storage-expert [--reason "fresh thread after compaction"]
 hotbed agent ls [-p PROJECT] [-q QUERY] [--state active|archived|all] [--sort rank|name|newest|updated]
 hotbed agent show [REF]
 
-# Contact an active persistent agent from any machine or harness
-hotbed agent send storage-expert "Seeing ENOSPC during base capture on ubu1; can you look?"
+# Route work to an active persistent agent (board-first: @slug auto-notifies it)
+hotbed board post -p PROJECT "@storage-expert Seeing ENOSPC during base capture on ubu1; can you look?"
+hotbed board task create -p PROJECT --for storage-expert "Investigate ENOSPC during base capture on ubu1"
+
+# Direct-message fallback (or inspect received messages / board-mention notices)
+hotbed agent send storage-expert "Direct note when a board post does not fit"
 hotbed agent messages [REF]
 
 # Edit metadata, reorder, archive/clear, restore, or delete
@@ -51,5 +55,5 @@ hotbed agent rm REF
   hotbed memory edit ID --body "..."        # update in place, or --supersede ID
   hotbed memory archive ID                  # prune stale notes (--reason optional for agent scope)
   ```
-- **Contacting a persistent agent:** If you are in T3 Code and the agent lists a `threadId`, you can message it directly with `t3_thread_send` (or inspect it with `t3_thread_read`). From any machine, CLI, MCP client, or the Cockpit (`/agents`), `hotbed agent send REF "message"` (MCP: `agent_send`) persists the message, wakes/queues the agent's T3 Code thread via `hotbed daemon`, and emits an `agent_message` event to its live Hotbed session (`hotbed poll`).
+- **Contacting a persistent agent (board-first):** Always route requests, bugs, and follow-ups to a persistent agent through the **Hotbed board first**—post (`hotbed board post -p PROJECT "@slug ..."`), create a task (`hotbed board task create -p PROJECT --for slug "..."`), or report an issue (`hotbed issue report ...`) mentioning `@<slug>`. Mentioning an active persistent agent's `@<slug>` (or targeting `--for <slug>`) on a board post, reply, task, or issue automatically wakes/notifies that agent via the bridge and `SessionEvent` while keeping work visible, deduplicated, and trackable on the board. Persistent agents themselves may still message other threads directly (`t3_thread_send`) whenever appropriate. Use direct messaging (`hotbed agent send REF "message"`, MCP `agent_send`, or `t3_thread_send`) only as a fallback when a board post does not fit.
 - **Cross-project by default:** Active persistent agents are visible in every project's session briefing (capped at 40 agents / 12 KiB in startup order; `hotbed agent ls` shows all). Each active agent has a unique `slug` (auto-derived from `--name` if omitted) and unique `t3code_thread_id`.

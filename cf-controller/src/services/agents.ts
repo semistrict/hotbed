@@ -13,7 +13,9 @@ import {
 	SessionEventSchema,
 	type AgentBridgeNotice,
 	type PersistentAgent,
+	type PersistentAgentMessage,
 } from "../gen/hotbed/v1/hotbed_pb.ts";
+import { extractMentions } from "../board/mentions.ts";
 import { getCaller } from "../connect-adapter.ts";
 import { validateT3CodeThread, type ControllerContext } from "../context.ts";
 import { ErrorCode, hotbedError } from "../errors.ts";
@@ -668,80 +670,14 @@ export function createAgentService(ctrl: ControllerContext): ServiceImpl<typeof 
 			const sess = req.sessionId ? ctrl.store.sessions.tryGet(req.sessionId) : undefined;
 			const senderThreadId = req.senderT3codeThreadId.trim() || sess?.t3codeThreadId || "";
 			const senderProject = sess?.project ?? "";
-			const createdAt = BigInt(ctrl.now());
-
-			const msg = ctrl.store.agents.addMessage({
-				agentId: agent.id,
-				targetT3codeThreadId: agent.t3codeThreadId,
+			const { message: msg, delivery } = deliverAgentMessage(ctrl, {
+				agent,
+				body,
 				senderSession: req.sessionId,
 				senderT3codeThreadId: senderThreadId,
 				senderLogin: caller.login || caller.hostname || "",
 				senderProject,
-				body,
-				createdAt,
 			});
-
-			let bridged = false;
-			if (agent.t3codeThreadId && ctrl.questionBridge && ctrl.questionBridge.connectedCount() > 0) {
-				const notice = create(AgentMessageBridgeNoticeSchema, {
-					message: msg,
-					agentSlug: agent.slug,
-					agentName: agent.name,
-				});
-				ctrl.questionBridge.broadcastAgentMessage(notice);
-				bridged = true;
-			}
-
-			// Also emit a SessionEvent to any live session backing this persistent agent so
-			// non-T3 agents polling `hotbed poll` receive the message immediately.
-			const targetSessionIds = new Set<string>();
-			if (agent.t3codeThreadId) {
-				for (const s of ctrl.store.sessions.liveT3Sessions("")) {
-					if (s.t3codeThreadId === agent.t3codeThreadId) {
-						targetSessionIds.add(s.id);
-					}
-				}
-			}
-			if (agent.sessionId) {
-				const s = ctrl.store.sessions.tryGet(agent.sessionId);
-				if (s && s.endedAt === undefined) {
-					targetSessionIds.add(s.id);
-				}
-			}
-			let deliveredToSession = false;
-			const senderLabel = req.sessionId || msg.senderLogin || "user";
-			const preview = body.length > 140 ? `${body.slice(0, 137)}...` : body;
-			for (const sid of targetSessionIds) {
-				if (
-					ctrl.store.sessions.tell(
-						sid,
-						createdAt,
-						create(SessionEventSchema, {
-							event: {
-								case: "agentMessage",
-								value: create(AgentMessageUpdateSchema, {
-									message: msg,
-									agentSlug: agent.slug,
-									agentName: agent.name,
-								}),
-							},
-							detail: `message #${msg.id} to @${agent.slug} from ${senderLabel}: ${preview}`,
-						}),
-					)
-				) {
-					ctrl.sessionWakes.wake(sid);
-					deliveredToSession = true;
-				}
-			}
-
-			const delivery =
-				bridged && deliveredToSession
-					? "bridged+session"
-					: bridged
-						? "bridged"
-						: deliveredToSession
-							? "session"
-							: "queued";
 
 			return create(SendAgentMessageResponseSchema, {
 				message: msg,
@@ -759,4 +695,178 @@ export function createAgentService(ctrl: ControllerContext): ServiceImpl<typeof 
 			return create(ListAgentMessagesResponseSchema, { messages });
 		},
 	};
+}
+
+export function deliverAgentMessage(
+	ctrl: ControllerContext,
+	opts: {
+		agent: PersistentAgent;
+		body: string;
+		senderSession?: string;
+		senderT3codeThreadId?: string;
+		senderLogin?: string;
+		senderProject?: string;
+		nowMs?: number;
+	},
+): { message: PersistentAgentMessage; delivery: string } {
+	const { agent, body } = opts;
+	const createdAt = BigInt(opts.nowMs ?? ctrl.now());
+	const senderSession = opts.senderSession ?? "";
+	const msg = ctrl.store.agents.addMessage({
+		agentId: agent.id,
+		targetT3codeThreadId: agent.t3codeThreadId,
+		senderSession,
+		senderT3codeThreadId: opts.senderT3codeThreadId ?? "",
+		senderLogin: opts.senderLogin ?? "",
+		senderProject: opts.senderProject ?? "",
+		body,
+		createdAt,
+	});
+
+	let bridged = false;
+	if (agent.t3codeThreadId && ctrl.questionBridge && ctrl.questionBridge.connectedCount() > 0) {
+		const notice = create(AgentMessageBridgeNoticeSchema, {
+			message: msg,
+			agentSlug: agent.slug,
+			agentName: agent.name,
+		});
+		ctrl.questionBridge.broadcastAgentMessage(notice);
+		bridged = true;
+	}
+
+	// Also emit a SessionEvent to any live session backing this persistent agent so
+	// non-T3 agents polling `hotbed poll` receive the message immediately.
+	const targetSessionIds = new Set<string>();
+	if (agent.t3codeThreadId) {
+		for (const s of ctrl.store.sessions.liveT3Sessions("")) {
+			if (s.t3codeThreadId === agent.t3codeThreadId) {
+				targetSessionIds.add(s.id);
+			}
+		}
+	}
+	if (agent.sessionId) {
+		const s = ctrl.store.sessions.tryGet(agent.sessionId);
+		if (s && s.endedAt === undefined) {
+			targetSessionIds.add(s.id);
+		}
+	}
+	let deliveredToSession = false;
+	const senderLabel = senderSession || msg.senderLogin || "user";
+	const preview = body.length > 140 ? `${body.slice(0, 137)}...` : body;
+	for (const sid of targetSessionIds) {
+		if (
+			ctrl.store.sessions.tell(
+				sid,
+				createdAt,
+				create(SessionEventSchema, {
+					event: {
+						case: "agentMessage",
+						value: create(AgentMessageUpdateSchema, {
+							message: msg,
+							agentSlug: agent.slug,
+							agentName: agent.name,
+						}),
+					},
+					detail: `message #${msg.id} to @${agent.slug} from ${senderLabel}: ${preview}`,
+				}),
+			)
+		) {
+			ctrl.sessionWakes.wake(sid);
+			deliveredToSession = true;
+		}
+	}
+
+	const delivery =
+		bridged && deliveredToSession
+			? "bridged+session"
+			: bridged
+				? "bridged"
+				: deliveredToSession
+					? "session"
+					: "queued";
+
+	return { message: msg, delivery };
+}
+
+const MAX_BOARD_MENTION_SNIPPET_CHARS = 1500;
+
+/**
+ * Wake active persistent agents mentioned by `@<slug>` in a board post/reply/task/issue
+ * (or targeted by `forActor` on a task). Skips self-mentions.
+ */
+export function notifyMentionedPersistentAgents(
+	ctrl: ControllerContext,
+	opts: {
+		text: string;
+		forActor?: string;
+		project: string;
+		itemId: bigint | number;
+		threadId: bigint | number;
+		kind: "message" | "reply" | "task" | "issue";
+		senderSession?: string;
+		senderT3codeThreadId?: string;
+		senderLogin?: string;
+		senderProject?: string;
+		nowMs?: number;
+	},
+): void {
+	const slugs = new Set<string>();
+	for (const token of extractMentions(opts.text)) {
+		if (token.kind === "handle" && !token.handle.includes("/")) {
+			slugs.add(token.handle.toLowerCase());
+		}
+	}
+	if (opts.forActor) {
+		const normalized = opts.forActor.trim().replace(/^@+/, "").toLowerCase();
+		if (normalized && !normalized.includes("/")) {
+			slugs.add(normalized);
+		}
+	}
+	if (slugs.size === 0) return;
+
+	const { agents: activeAgents } = ctrl.store.agents.list({
+		states: [PersistentAgentState.ACTIVE],
+	});
+	const trimmed = opts.text.trim();
+	const snippet =
+		trimmed.length > MAX_BOARD_MENTION_SNIPPET_CHARS
+			? `${trimmed.slice(0, MAX_BOARD_MENTION_SNIPPET_CHARS - 3)}...`
+			: trimmed;
+	const itemId = String(opts.itemId);
+	const threadId = String(opts.threadId || opts.itemId);
+	const location =
+		threadId !== itemId
+			? `project ${opts.project}, ${opts.kind} #${itemId} in thread #${threadId}`
+			: `project ${opts.project}, ${opts.kind} #${itemId}`;
+	const body = [
+		`Mentioned on board (${location}):`,
+		"",
+		snippet,
+		"",
+		`Inspect: \`hotbed board thread ${threadId}\``,
+		`Reply: \`hotbed board post --re ${threadId} "..."\``,
+	].join("\n");
+
+	for (const agent of activeAgents) {
+		if (!slugs.has(agent.slug.toLowerCase())) continue;
+		if (
+			opts.senderT3codeThreadId &&
+			agent.t3codeThreadId &&
+			opts.senderT3codeThreadId === agent.t3codeThreadId
+		) {
+			continue;
+		}
+		if (opts.senderSession && agent.sessionId && opts.senderSession === agent.sessionId) {
+			continue;
+		}
+		deliverAgentMessage(ctrl, {
+			agent,
+			body,
+			senderSession: opts.senderSession,
+			senderT3codeThreadId: opts.senderT3codeThreadId,
+			senderLogin: opts.senderLogin,
+			senderProject: opts.senderProject,
+			nowMs: opts.nowMs,
+		});
+	}
 }

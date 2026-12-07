@@ -414,7 +414,7 @@ func FormatAgentUpdatesMessage(updates []*AgentDelivery) string {
 				sb.WriteString(").\n")
 				fmt.Fprintf(&sb, "Description: %s\n", sanitizeTagLine(u.Agent.GetDescription(), 1000))
 				fmt.Fprintf(&sb, "Immediately retitle this T3 Code thread to match: call `t3_thread_update` with `action: \"rename\"` and `title: %q` (omit `threadId` for this thread).\n", sanitizeTagLine(u.Agent.GetName(), 80))
-				sb.WriteString("Other sessions and threads across all projects see this name and description and may contact you via `t3_thread_send` or `hotbed agent send`.\n")
+				fmt.Fprintf(&sb, "Other sessions across all projects see this name and description and route requests to you **board-first** by posting or creating tasks on the Hotbed board and mentioning `@%s` (which automatically notifies you). Monitor and reply/settle incoming requests on the board; you may still message other threads directly (`t3_thread_send`) when appropriate.\n", sanitizeTagCode(u.Agent.GetSlug(), 64))
 				sb.WriteString("Use persistent agent-scoped memory AGGRESSIVELY (`hotbed memory add --agent self --slug SLUG --summary \"when to read\" --body \"...\"`) to persist your domain knowledge, mental models, file/symbol pointers, debugging findings, decisions, and ongoing state across compactions and takeovers.\n")
 			}
 			sb.WriteString("</your_persistent_identity_update>")
@@ -437,7 +437,7 @@ func FormatAgentUpdatesMessage(updates []*AgentDelivery) string {
 				sb.WriteString(formatAgentBullet(u.Agent))
 				sb.WriteByte('\n')
 			}
-			sb.WriteString("Contact it with `t3_thread_send` using its `threadId` or `hotbed agent send SLUG \"...\"`.\n")
+			sb.WriteString("Route work to it **board-first** by posting or creating a task on its project's Hotbed board and mentioning `@<slug>` (which automatically notifies/wakes it). Use direct messaging (`t3_thread_send` or `hotbed agent send SLUG \"...\"`) only as a fallback.\n")
 		}
 		if len(removals) > 0 {
 			if len(upserts) > 0 {

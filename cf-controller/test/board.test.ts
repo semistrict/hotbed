@@ -954,4 +954,124 @@ describe("BoardService", () => {
 		);
 		expect(expiredView.data.message.task.state).toBe("BOARD_TASK_STATE_READY");
 	});
+
+	it("wakes active persistent agents mentioned by @slug on board posts, tasks, and issues (skipping self-mentions and replays)", async () => {
+		const doName = "board-agent-mentions-test";
+		await seedProject(doName, "hotbed");
+		const ramon = ownerCaller("ramon@echophase.com");
+
+		const agentSess = await rpc<{ id: string }>(
+			doName,
+			"/hotbed.v1.SessionService/StartSession",
+			{ project: "hotbed", t3codeThreadId: "thread-fixer" },
+			ramon,
+		);
+		expect(agentSess.status).toBe(200);
+		const callerSess = await rpc<{ id: string }>(
+			doName,
+			"/hotbed.v1.SessionService/StartSession",
+			{ project: "hotbed", t3codeThreadId: "thread-caller" },
+			ramon,
+		);
+		expect(callerSess.status).toBe(200);
+
+		const setRes = await rpc(
+			doName,
+			"/hotbed.v1.AgentService/SetAgent",
+			{
+				sessionId: agentSess.data.id,
+				name: "Hotbed Fixer",
+				slug: "hotbed-fixer",
+				description: "Owns Hotbed bugs.",
+				project: "hotbed",
+				t3codeThreadId: "thread-fixer",
+			},
+			ramon,
+		);
+		expect(setRes.status).toBe(200);
+
+		// 1. Board post mentioning @hotbed-fixer from another session delivers an agent message.
+		const postRes = await rpc<{ message: { id: string } }>(
+			doName,
+			"/hotbed.v1.BoardService/PostBoardMessage",
+			{
+				project: "hotbed",
+				text: "Hey @hotbed-fixer please check placement latency on ubu1",
+				sessionId: callerSess.data.id,
+				idempotencyKey: "k-post-1",
+			},
+			ramon,
+		);
+		expect(postRes.status).toBe(200);
+
+		// Replaying the same idempotent post must not double-notify.
+		const postReplay = await rpc<{ outcome: string }>(
+			doName,
+			"/hotbed.v1.BoardService/PostBoardMessage",
+			{
+				project: "hotbed",
+				text: "Hey @hotbed-fixer please check placement latency on ubu1",
+				sessionId: callerSess.data.id,
+				idempotencyKey: "k-post-1",
+			},
+			ramon,
+		);
+		expect(postReplay.status).toBe(200);
+		expect(postReplay.data.outcome).toBe("posted");
+
+		// 2. Self-mention from the persistent agent's own session/thread must be skipped.
+		const selfPost = await rpc(
+			doName,
+			"/hotbed.v1.BoardService/PostBoardMessage",
+			{
+				project: "hotbed",
+				text: "Self note for @hotbed-fixer",
+				sessionId: agentSess.data.id,
+			},
+			ramon,
+		);
+		expect(selfPost.status).toBe(200);
+
+		// 3. Task targeted with forActor: "hotbed-fixer" delivers an agent message.
+		const taskRes = await rpc<{ task: { id: string } }>(
+			doName,
+			"/hotbed.v1.BoardService/CreateBoardTask",
+			{
+				project: "hotbed",
+				text: "Investigate freshen timeout",
+				forActor: "hotbed-fixer",
+				sessionId: callerSess.data.id,
+			},
+			ramon,
+		);
+		expect(taskRes.status).toBe(200);
+
+		// 4. Issue report mentioning @hotbed-fixer delivers an agent message.
+		const issueRes = await rpc<{ task: { id: string } }>(
+			doName,
+			"/hotbed.v1.IssueService/ReportIssue",
+			{
+				title: "Worker reconnect stall",
+				body: "cc @hotbed-fixer on ubu2",
+				sessionId: callerSess.data.id,
+			},
+			ramon,
+		);
+		expect(issueRes.status).toBe(200);
+
+		const msgs = await rpc<{ messages: { body: string; senderSession: string }[] }>(
+			doName,
+			"/hotbed.v1.AgentService/ListAgentMessages",
+			{ ref: "hotbed-fixer", limit: 10 },
+			ramon,
+		);
+		expect(msgs.status).toBe(200);
+		expect(msgs.data.messages).toHaveLength(3);
+		const bodies = msgs.data.messages.map((m) => m.body).join("\n===\n");
+		expect(bodies).toContain(`message #${postRes.data.message.id}`);
+		expect(bodies).toContain(`hotbed board thread ${postRes.data.message.id}`);
+		expect(bodies).toContain(`task #${taskRes.data.task.id}`);
+		expect(bodies).toContain(`issue #${issueRes.data.task.id}`);
+		expect(bodies).not.toContain("Self note");
+	});
 });

@@ -1155,7 +1155,13 @@ export class BoardStore {
 		identity: BoardIdentity;
 		nowMs: number;
 		schedule?: { id: number; n: number };
-	}): { message: BoardMessage; mentions: BoardMention[]; outcome: string; project: string } {
+	}): {
+		message: BoardMessage;
+		mentions: BoardMention[];
+		outcome: string;
+		project: string;
+		replayed?: boolean;
+	} {
 		const idempKey = opts.idempotencyKey.trim();
 		if (idempKey.length > 200) {
 			throw hotbedError(ErrorCode.InvalidArgs, "idempotency_key is at most 200 characters");
@@ -1216,7 +1222,13 @@ export class BoardStore {
 						Number(existing.re) === (rootId ?? 0) &&
 						existing.text === opts.text
 					) {
-						return { message: existing, mentions: [], outcome: "posted", project: projectName };
+						return {
+							message: existing,
+							mentions: [],
+							outcome: "posted",
+							project: projectName,
+							replayed: true,
+						};
 					}
 					throw hotbedError(
 						ErrorCode.Conflict,
@@ -1320,7 +1332,13 @@ export class BoardStore {
 		ifRevision: bigint;
 		identity: BoardIdentity;
 		nowMs: number;
-	}): { message: BoardMessage; mentions: BoardMention[]; outcome: string; project: string } {
+	}): {
+		message: BoardMessage;
+		mentions: BoardMention[];
+		outcome: string;
+		project: string;
+		replayed?: boolean;
+	} {
 		return this.tx(() => {
 			this.upsertActor(opts.identity.actor, opts.nowMs);
 			const row = this.getMessageRow(opts.id);
@@ -2270,6 +2288,7 @@ export class BoardStore {
 		mentions: BoardMention[];
 		outcome: string;
 		project: string;
+		replayed?: boolean;
 	} {
 		const assigned = this.resolveAssignee(opts.identity.author.principal, opts.forActor);
 		if (opts.claim) normalizeLeaseSeconds(opts.leaseSeconds);
@@ -2362,7 +2381,13 @@ export class BoardStore {
 				row = this.getMessageRow(Number(posted.message.id));
 				// Idempotent retry: already a task
 				if (row.msg.task) {
-					return { task: row.msg, mentions, outcome: "created", project: row.msg.project };
+					return {
+						task: row.msg,
+						mentions,
+						outcome: "created",
+						project: row.msg.project,
+						replayed: true,
+					};
 				}
 				const before = clone(BoardMessageSchema, row.msg);
 				row.msg.task = create(BoardTaskSchema, {
@@ -2404,7 +2429,7 @@ export class BoardStore {
 		idempotencyKey: string;
 		identity: BoardIdentity;
 		nowMs: number;
-	}): { tasks: BoardMessage[]; project: string } {
+	}): { tasks: BoardMessage[]; project: string; replayed?: boolean } {
 		if (opts.tasks.length === 0) {
 			throw hotbedError(ErrorCode.InvalidArgs, "batch needs at least 1 task");
 		}
@@ -2530,6 +2555,7 @@ export class BoardStore {
 					return {
 						tasks: ids.map((id) => this.getMessageRow(id).msg),
 						project: opts.project,
+						replayed: true,
 					};
 				}
 			}
