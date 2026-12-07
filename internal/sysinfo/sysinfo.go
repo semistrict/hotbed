@@ -44,7 +44,7 @@ func Resources(sliceDir string) (*pb.Resources, error) {
 	return &pb.Resources{
 		Os:             runtime.GOOS,
 		Arch:           runtime.GOARCH,
-		Cpus:           int32(runtime.NumCPU()),
+		Cpus:           int32(OnlineCPUs()),
 		MemoryBytes:    mem.Total,
 		SwapBytes:      mem.SwapTotal,
 		Kernel:         string(bytes.TrimRight(u.Release[:], "\x00")),
@@ -52,6 +52,49 @@ func Resources(sliceDir string) (*pb.Resources, error) {
 		CpuVendor:      CPUVendor(),
 		CpuFingerprint: CPUFingerprint(),
 	}, nil
+}
+
+// OnlineCPUs returns the host's total online CPU count from
+// /sys/devices/system/cpu/online, falling back to runtime.NumCPU() if sysfs is
+// unreadable. Reading sysfs instead of runtime.NumCPU() (sched_getaffinity)
+// prevents a worker restarted while a --bench hold restricts AllowedCPUs from
+// reporting halved host CPUs until its next restart (board 16690).
+func OnlineCPUs() int {
+	if b, err := os.ReadFile(path("/sys/devices/system/cpu/online")); err == nil {
+		if n := parseCPUListCount(string(b)); n > 0 {
+			return n
+		}
+	}
+	return runtime.NumCPU()
+}
+
+func parseCPUListCount(s string) int {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0
+	}
+	total := 0
+	for _, part := range strings.Split(s, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if loStr, hiStr, ok := strings.Cut(part, "-"); ok {
+			lo, err1 := strconv.Atoi(strings.TrimSpace(loStr))
+			hi, err2 := strconv.Atoi(strings.TrimSpace(hiStr))
+			if err1 != nil || err2 != nil || lo < 0 || hi < lo {
+				return 0
+			}
+			total += hi - lo + 1
+		} else {
+			n, err := strconv.Atoi(part)
+			if err != nil || n < 0 {
+				return 0
+			}
+			total++
+		}
+	}
+	return total
 }
 
 // CPUFingerprint returns the host CPU compatibility fingerprint in the same

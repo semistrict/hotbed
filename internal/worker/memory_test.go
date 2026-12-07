@@ -946,3 +946,58 @@ func TestWorkDiskFullNote(t *testing.T) {
 		t.Fatalf("full note = %q", full)
 	}
 }
+
+// Board 16689: when 6 freshly-admitted VM commands ([2G, 4G, 4G, 4G, 4G, 6G])
+// all started with PeakHeldBytes == 0 after a --bench hold lifted on 18.48 GiB
+// ubu1, pooling 100% of their estimates under sqrt() computed 10.20 GiB and
+// admitted all 6 VMs in 19s, thrashing host swap for 25 minutes. Charging a
+// linear steady-state baseline for VM commands prevents the burst stampede.
+func TestVMAdmissionChargesLinearSteadyStateBaseline(t *testing.T) {
+	e, _, _, _ := parkEngine(t)
+	const gib = int64(1 << 30)
+	limit := 18*gib + 492<<20 // ~18.48 GiB (ubu1's admitLimit)
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.resources.MemoryBytes = limit
+
+	mkVM := func(id string, estGiB int64, st pb.CommandState) *command {
+		ws := "ws-" + id
+		e.workspaces[ws] = &workspace{rec: &pb.WorkspaceRecord{Workspace: &pb.Workspace{Id: ws, Runtime: "vm", State: idle}}}
+		e.vmWorkspaces.Store(ws, struct{}{})
+		var est *pb.CommandEstimate
+		if estGiB > 0 {
+			est = &pb.CommandEstimate{MemoryBytes: estGiB * gib}
+		}
+		return e.newCommand(&pb.CommandRecord{Command: &pb.Command{
+			Id: id, WorkspaceId: ws, Runtime: "vm", State: st, Estimate: est,
+		}})
+	}
+
+	for _, spec := range []struct {
+		id  string
+		est int64
+	}{
+		{"c1", 0}, // 2G default
+		{"c2", 4},
+		{"c3", 4},
+		{"c4", 4},
+		{"c5", 4},
+	} {
+		c := mkVM(spec.id, spec.est, running)
+		e.commands[c.cmd().Id] = c
+	}
+	sixth := mkVM("c6", 6, queued)
+	withSixth := e.reservedWith(sixth)
+	if withSixth <= limit {
+		t.Fatalf("reservedWith(6th VM) = %s <= limit %s; VM steady-state baseline must prevent 6-VM burst stampede", gibStr(withSixth), gibStr(limit))
+	}
+
+	// Single VM alone still reserves exactly its estimate (owed + growth == r).
+	o, g := e.charge(sixth)
+	if o != 6*gib*vmSteadyStateBaselinePct/100 || o+g != 6*gib {
+		t.Fatalf("charge(6G VM) = (%d, %d), want owed=%d total=%d", o, g, 6*gib*vmSteadyStateBaselinePct/100, 6*gib)
+	}
+}
+
+func gibStr(b int64) string { return gib(b) }

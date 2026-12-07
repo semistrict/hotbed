@@ -426,11 +426,17 @@ func (g *guestExecutor) vmAdjustedMemory(wsID string, guestAnon, guestSwap int64
 	if hasHost {
 		hostAnon := max(hostMem.Anon, 0)
 		hostHeld := max(hostMem.Held(), 0)
+		nLive := int64(g.liveCountInVM(wsID))
 		if anon > hostAnon {
 			swap += anon - hostAnon
 			anon = hostAnon
+		} else if hostSwap := max(hostMem.Swap, 0) / nLive; hostSwap > swap {
+			// Surface host-level VM swap (board 16691) when the host swaps out
+			// Firecracker guest RAM while guest-internal swap is 0 and
+			// guestAnon <= hostAnon (so the branch above did not already shift
+			// evicted anon into swap).
+			swap = hostSwap
 		}
-		nLive := int64(g.liveCountInVM(wsID))
 		// When the host VM process holds more RAM than the guest command's
 		// cgroup reports (e.g. guest tmpfs or guest kernel/page cache),
 		// attribute the VM's excess host footprint above

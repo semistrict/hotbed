@@ -705,12 +705,25 @@ func (e *Engine) reservation(c *command) int64 {
 	return max(base, c.rec.PeakHeldBytes)
 }
 
+// vmSteadyStateBaselinePct is the fraction of a VM command's memory estimate
+// charged linearly as owed steady-state memory even before its guest RSS has
+// been sampled (board 16689). Unlike host chroot processes, each VM starts
+// with a real non-pooled working set (~60% of estimate in production), so
+// pooling 100% of freshly-admitted VM estimates under sqrt() let 6 VMs
+// stampede onto 18.5 GiB ubu1 in 19s after a --bench hold lifted.
+const vmSteadyStateBaselinePct = 65
+
 // charge splits c's reservation into what is owed in full, its guarantee or
-// what it has held, and the growth its estimate (or a default) still expects
-// past that. Call with e.mu held.
+// what it has held (plus a linear steady-state baseline for VM commands), and
+// the growth its estimate (or a default) still expects past that. Call with
+// e.mu held.
 func (e *Engine) charge(c *command) (owed, growth int64) {
 	r := e.reservation(c)
-	owed = min(r, max(c.cmd().Limits.GetMemoryLowBytes(), c.rec.PeakHeldBytes))
+	owed = max(c.cmd().Limits.GetMemoryLowBytes(), c.rec.PeakHeldBytes)
+	if e.commandRuntime(c) == runtime.KindVM {
+		owed = max(owed, r*vmSteadyStateBaselinePct/100)
+	}
+	owed = min(r, owed)
 	return owed, r - owed
 }
 

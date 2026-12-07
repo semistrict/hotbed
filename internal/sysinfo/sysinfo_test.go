@@ -62,6 +62,37 @@ func TestFixtures(t *testing.T) {
 	}
 }
 
+// Board 16690: OnlineCPUs reads /sys/devices/system/cpu/online instead of
+// runtime.NumCPU() (sched_getaffinity), so a worker restarted during a --bench
+// AllowedCPUs hold still reports all online host CPUs.
+func TestOnlineCPUsReadsSysfsOnline(t *testing.T) {
+	tmp := t.TempDir()
+	prev := Root
+	Root = tmp
+	t.Cleanup(func() { Root = prev })
+
+	onlinePath := filepath.Join(tmp, "sys", "devices", "system", "cpu", "online")
+	if err := os.MkdirAll(filepath.Dir(onlinePath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		raw  string
+		want int
+	}{
+		{"0-15\n", 16},
+		{"0-3,8-11\n", 8},
+		{"0\n", 1},
+		{"0,2,4-7\n", 6},
+	} {
+		if err := os.WriteFile(onlinePath, []byte(tc.raw), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got := OnlineCPUs(); got != tc.want {
+			t.Errorf("OnlineCPUs(%q) = %d, want %d", tc.raw, got, tc.want)
+		}
+	}
+}
+
 // Commands in a slice under a capped user.slice get its memory, when it is
 // fuller than the host's.
 func TestMemoryOfTheTightestDomain(t *testing.T) {

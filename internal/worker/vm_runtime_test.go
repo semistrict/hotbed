@@ -1540,3 +1540,22 @@ func TestObserveMachinedSigkillReportsHostOOM(t *testing.T) {
 		}
 	})
 }
+
+// Board 16691: when the host swaps out Firecracker guest pages while guest
+// swap is 0, vmAdjustedMemory must surface hostMem.Swap / nLive even when
+// guestAnon sits near hostAnon or within vmHostMinResidentBytes.
+func TestVMAdjustedMemorySurfacesHostSwap(t *testing.T) {
+	ru := newGuestExecutor(t.Context(), &reclaimSpyRuntime{}, &fake.Units{}, 0, 0)
+	ru.mu.Lock()
+	ru.cmds["hotbed-c1"] = &rtCmd{wsID: "ws-1", cmdID: "c1"}
+	ru.cmds["hotbed-c2"] = &rtCmd{wsID: "ws-1", cmdID: "c2"}
+	ru.mu.Unlock()
+
+	// Two live commands in ws-1: host has 2.5 GiB anon + 1.0 GiB swap;
+	// guest reports 2.48 GiB anon and 0 swap (within vmHostMinResidentBytes of hostAnon).
+	got := ru.vmAdjustedMemory("ws-1", 2480<<20, 0, unit.MemoryUse{Anon: 2500 << 20, Swap: 1000 << 20}, true)
+	wantSwap := int64(500 << 20)
+	if got.Swap != wantSwap {
+		t.Fatalf("vmAdjustedMemory Swap = %d, want %d (hostMem.Swap / nLive)", got.Swap, wantSwap)
+	}
+}
