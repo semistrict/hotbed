@@ -127,15 +127,21 @@ export const REVIEWS_TAB_STATES: Record<ReviewsTab, ReviewState[]> = {
   all: [],
 };
 
+/** Findings a done review still waits on: undecided, or accepted and not yet resolved. */
+export function toResolve(r: Review): number {
+  return r.state === ReviewState.DONE ? r.open + r.accepted : 0;
+}
+
 /**
  * Where an open review stands for the person reading the list, most in need
- * of them first: findings to decide, being reviewed, waiting for a reviewer,
- * done with nothing open (waiting to close); ended for the rest.
+ * of them first: findings to resolve (undecided, or accepted and never marked
+ * fixed), being reviewed, waiting for a reviewer, done with nothing left (it
+ * closes by itself, so only briefly); ended for the rest.
  */
 export function reviewStage(r: Review): 0 | 1 | 2 | 3 | 4 {
   switch (r.state) {
     case ReviewState.DONE:
-      return r.open > 0 ? 0 : 3;
+      return toResolve(r) > 0 ? 0 : 3;
     case ReviewState.IN_PROGRESS:
       return 1;
     case ReviewState.REQUESTED:

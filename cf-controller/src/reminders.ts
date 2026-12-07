@@ -1,5 +1,6 @@
 // The reminders the controller appends to its answers to agents.
 import type { Project, Review, Reviewer } from "./gen/hotbed/v1/hotbed_pb.ts";
+import type { UnresolvedReview } from "./store/reviews.ts";
 import { ISSUE_PROJECT } from "./services/issues.ts";
 
 export const DEFAULT_REVIEW_PROVIDER = "codex";
@@ -84,7 +85,7 @@ function reviewVersionCmd(r: Review): string {
 }
 
 function reviewRoundsGuidance(round?: number): string {
-	const core = `Limit reviews to at most ${MAX_REVIEW_ROUNDS} rounds. In later rounds (rounds 3–${MAX_REVIEW_ROUNDS}), explicitly instruct the reviewer sub-agent to focus only on extremely important issues that truly must be fixed now and cannot be deferred (skip nits, polish, and deferrable cleanups). Every fix can introduce new bugs—do not get trapped in an endless fix/re-review cycle; defer non-critical issues (\`hotbed review defer\`) so \`hotbed review close\` files them as board issues, or mark intentional tradeoffs \`wont-fix\`.`;
+	const core = `Limit reviews to at most ${MAX_REVIEW_ROUNDS} rounds. In later rounds (rounds 3–${MAX_REVIEW_ROUNDS}), explicitly instruct the reviewer sub-agent to focus only on extremely important issues that truly must be fixed now and cannot be deferred (skip nits, polish, and deferrable cleanups). Every fix can introduce new bugs—do not get trapped in an endless fix/re-review cycle; defer non-critical issues (\`hotbed review defer\`) so closing the review files them as board issues, or mark intentional tradeoffs \`wont-fix\`.`;
 	if (!round || round <= 0) return `Review rounds: ${core}`;
 	if (round >= MAX_REVIEW_ROUNDS) {
 		return `Review round ${round} of ${MAX_REVIEW_ROUNDS} (final round on this base): explicitly instruct the reviewer sub-agent to focus ONLY on extremely important, non-deferrable blockers (critical correctness, crashes, data loss, security). Remember that every fix can introduce new bugs and we must not enter an endless cycle—defer anything non-critical with \`hotbed review defer\` and do not start further review rounds after this one.`;
@@ -102,7 +103,7 @@ export function reviewRequestReminder(r: Review, round?: number): string {
 		`Next: conduct review #${r.id} using the T3 Code orchestrator sub-agent facility (default reviewer: Codex \`${DEFAULT_REVIEW_MODEL}\`, unless the user asked for a different provider/model).`,
 		`1. Call \`orchestrator_capabilities\` (e.g. \`search: "${DEFAULT_REVIEW_PROVIDER}"\`) to confirm available providers/models, then launch a reviewer sub-agent with \`delegate_task\` (via \`tool_search\` + \`tool_call\` if deferred, or \`acp-mcp-call delegate_task\` if T3 MCP tools are absent; never use native sub-agent tools for another provider/model): \`role: "review"\`, \`mode: "async"\`, \`target: { providerInstanceId: "${DEFAULT_REVIEW_PROVIDER}", model: "${DEFAULT_REVIEW_MODEL}" }\` (keep default \`isolation: "shared"\` so the reviewer can read the pinned commits in this checkout).`,
 		`2. In \`task\`, give the reviewer review #${r.id}, this checkout path, the exact version to inspect (\`${version}\`)${instructionsNote}, and tell it to: inspect read-only (never edit files), run \`hotbed review start ${r.id} --model ${DEFAULT_REVIEW_MODEL}\`, report findings with \`hotbed review findings ${r.id}\` (JSON \`{"findings": [...]}\` with \`locations\` + \`excerpt\`; flag real out-of-diff bugs with \`severity: "pre_existing"\`; \`{"findings": []}\` if clean — or if hotbed is unreachable, end its report with a \`\`\`json hotbed-findings fenced block so you can submit it via \`--from-report\`), and finish with \`hotbed review finish ${r.id} --summary "..."\` (or \`hotbed review fail ${r.id} --reason "..."\`).`,
-		`3. When the delegated reviewer completes, inspect \`hotbed review show ${r.id}\`, verify and triage every finding (\`fixed\`, \`defer\`, \`invalid\`, \`wont-fix\`, \`dismiss\`), close with \`hotbed review close ${r.id}\`, and share \`hotbed review link ${r.id}\`.`,
+		`3. When the delegated reviewer completes, inspect \`hotbed review show ${r.id}\`, verify and triage every finding (\`fixed\`, \`defer\`, \`invalid\`, \`wont-fix\`, \`dismiss\`; an \`accept\`ed one still waits on \`fixed\` or another of those), and share \`hotbed review link ${r.id}\`. The review closes by itself once no finding is left open or accepted, filing deferred ones as board issues.`,
 		reviewRoundsGuidance(round),
 	].join("\n");
 }
@@ -120,5 +121,30 @@ export function reviewStartReminder(r: Review, rv?: Reviewer, round?: number): s
 		`- Orchestrating from a parent thread: conduct this review using the T3 Code orchestrator sub-agent facility — call \`orchestrator_capabilities\` (e.g. \`search: "${DEFAULT_REVIEW_PROVIDER}"\`), then \`delegate_task\` (via \`tool_search\` + \`tool_call\` if deferred, or \`acp-mcp-call delegate_task\` if T3 MCP tools are absent; never use native sub-agent tools for another provider/model) with \`role: "review"\`, \`mode: "async"\`, \`target: { providerInstanceId: "${DEFAULT_REVIEW_PROVIDER}", model: "${DEFAULT_REVIEW_MODEL}" }\` (or the requested provider/model; keep default \`isolation: "shared"\` so the reviewer can read the pinned commits in this checkout). Give the child review #${r.id}, this checkout path, \`${version}\`, and any review instructions. If the child cannot reach hotbed directly, tell it to end its report with a \`\`\`json hotbed-findings fenced block and submit it from the parent via \`hotbed review findings ${r.id}${reviewerFlag} --from-report REPORT\` and \`hotbed review finish ${r.id}${reviewerFlag} --summary "..."\`.`,
 		`- Already the delegated reviewer sub-agent: do the review yourself (do not spawn nested sub-agents). Inspect \`${version}\` and surrounding code read-only (never edit files), report findings with \`hotbed review findings ${r.id}${reviewerFlag}\` (\`{"findings": [...]}\` with \`locations\` + \`excerpt\`; flag real out-of-diff bugs with \`severity: "pre_existing"\`; \`{"findings": []}\` if clean), and end with \`hotbed review finish ${r.id}${reviewerFlag} --summary "..."\` (or \`hotbed review fail ${r.id}${reviewerFlag} --reason "..."\`).`,
 		reviewRoundsGuidance(round),
+	].join("\n");
+}
+
+/** At most this many reviews in the reminder of the reviews a session has yet to finish with. */
+export const UNRESOLVED_REVIEWS_SHOWN = 5;
+
+/**
+ * The done reviews a session (or its T3 Code thread) requested and has yet to
+ * finish with, as session start and every poll say them until it does:
+ * findings left undecided, and findings it accepted but never marked fixed,
+ * which keep a review open. Undefined when there are none.
+ */
+export function unresolvedReviewsReminder(items: readonly UnresolvedReview[]): string | undefined {
+	if (items.length === 0) return undefined;
+	const ids = (xs: number[]) => xs.map((x) => `#${x}`).join(", ");
+	const lines = items.map(({ review: r, open, accepted }) => {
+		const parts: string[] = [];
+		if (accepted.length > 0) parts.push(`accepted, not yet resolved: ${ids(accepted)}`);
+		if (open.length > 0) parts.push(`undecided: ${ids(open)}`);
+		return `- review ${r.id} (${r.title}): ${parts.join("; ")}`;
+	});
+	return [
+		"Reminder: reviews you requested are done but wait on you; each closes by itself once no finding is left open or accepted:",
+		...lines,
+		"Once a finding is fixed: `hotbed review fixed ID FINDING --commit SHA`; otherwise `hotbed review defer` (filed as a board issue when the review closes), `wont-fix`, `invalid` or `dismiss`. `hotbed review show ID` lists them.",
 	].join("\n");
 }

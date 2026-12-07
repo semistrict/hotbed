@@ -31,6 +31,29 @@ import type { SessionStore } from "./sessions.ts";
 
 const stateName = (s: ReviewState): string => enumName(ReviewStateSchema, s);
 
+/**
+ * A finding still to resolve: undecided, or accepted and not yet fixed (or
+ * deferred, won't fix...). The WHERE of the review_findings_unresolved
+ * partial index, word for word (src/db/schema.ts), so INDEXED BY can name it.
+ */
+const UNRESOLVED_FINDING = `CASE WHEN json_valid(f.doc) THEN COALESCE(json_extract(f.doc, '$.decision'), 'FINDING_DECISION_OPEN') ELSE '' END IN ('FINDING_DECISION_OPEN', 'FINDING_DECISION_UNSPECIFIED', 'FINDING_DECISION_ACCEPTED')`;
+
+/** Whether a finding still needs its implementer: undecided, or accepted and not yet resolved. */
+export function isUnresolved(f: Finding): boolean {
+	return (
+		f.decision === FindingDecision.OPEN ||
+		f.decision === FindingDecision.UNSPECIFIED ||
+		f.decision === FindingDecision.ACCEPTED
+	);
+}
+
+/** A done review its requester has yet to finish with, and the findings it has to resolve. */
+export interface UnresolvedReview {
+	review: Review;
+	open: number[];
+	accepted: number[];
+}
+
 function isUserStamp(by?: Stamp): boolean {
 	if (!by) return true;
 	if (by.actorKind === ActorKind.USER) return true;
@@ -224,17 +247,17 @@ export class ReviewStore {
 			.toArray()) {
 			active.set(str(r.name), num(r.cnt));
 		}
-		// From the open findings (their partial index, which INDEXED BY names so
-		// a WHERE that drifts from it fails) to their reviews: not every finished
-		// review's every finding, each time the snapshot asks (CROSS JOIN keeps
-		// SQLite to that order).
+		// From the unresolved findings (their partial index, which INDEXED BY
+		// names so a WHERE that drifts from it fails) to their reviews: not every
+		// finished review's every finding, each time the snapshot asks (CROSS
+		// JOIN keeps SQLite to that order).
 		for (const r of this.sql
 			.exec(
 				`SELECT p.name, COUNT(DISTINCT r.id) AS cnt
-				 FROM review_findings f INDEXED BY review_findings_open
+				 FROM review_findings f INDEXED BY review_findings_unresolved
 				 CROSS JOIN reviews r ON r.id = f.review_id
 				 JOIN projects p ON p.id = r.project_id
-				 WHERE CASE WHEN json_valid(f.doc) THEN COALESCE(json_extract(f.doc, '$.decision'), 'FINDING_DECISION_OPEN') ELSE '' END IN ('FINDING_DECISION_OPEN', 'FINDING_DECISION_UNSPECIFIED')
+				 WHERE ${UNRESOLVED_FINDING}
 				   AND r.state = ?
 				 GROUP BY p.name`,
 				stateName(ReviewState.DONE),
@@ -243,6 +266,48 @@ export class ReviewStore {
 			toDecide.set(str(r.name), num(r.cnt));
 		}
 		return { active, toDecide };
+	}
+
+	/**
+	 * The done reviews any of these sessions requested that still have findings
+	 * to resolve, oldest first, at most limit: what session start and poll
+	 * remind the requester of. Reads the sessions' done reviews (their index)
+	 * and, of each, only its unresolved findings (theirs).
+	 */
+	unresolvedFor(sessionIds: readonly string[], limit: number): UnresolvedReview[] {
+		const ids = [...new Set(sessionIds.filter(Boolean))];
+		if (ids.length === 0) return [];
+		const rows = this.sql
+			.exec(
+				`SELECT r.id, p.name AS project, r.doc FROM reviews r INDEXED BY reviews_requester
+				 JOIN projects p ON p.id = r.project_id
+				 WHERE r.requested_by IN (${ids.map(() => "?").join(",")}) AND r.state = ?
+				   AND EXISTS (SELECT 1 FROM review_findings f INDEXED BY review_findings_unresolved
+				               WHERE f.review_id = r.id AND ${UNRESOLVED_FINDING})
+				 ORDER BY r.id LIMIT ?`,
+				...ids,
+				stateName(ReviewState.DONE),
+				limit,
+			)
+			.toArray();
+		return rows.map((row) => {
+			const review = unmarshal(ReviewSchema, str(row.doc));
+			review.id = num(row.id);
+			review.project = str(row.project);
+			const open: number[] = [];
+			const accepted: number[] = [];
+			for (const fr of this.sql
+				.exec(
+					`SELECT f.id, f.doc FROM review_findings f INDEXED BY review_findings_unresolved
+					 WHERE f.review_id = ? AND ${UNRESOLVED_FINDING} ORDER BY f.id`,
+					review.id,
+				)
+				.toArray()) {
+				const f = unmarshal(FindingSchema, str(fr.doc));
+				(f.decision === FindingDecision.ACCEPTED ? accepted : open).push(num(fr.id));
+			}
+			return { review, open, accepted };
+		});
 	}
 
 	change(
@@ -479,6 +544,7 @@ export class ReviewStore {
 		let preExisting = 0;
 		let nits = 0;
 		let open = 0;
+		let accepted = 0;
 		const byReviewer = new Map<number, number>();
 		for (const fr of fRows) {
 			const f = unmarshal(FindingSchema, str(fr.doc));
@@ -488,6 +554,7 @@ export class ReviewStore {
 			else if (f.severity === FindingSeverity.PRE_EXISTING) preExisting++;
 			else if (f.severity === FindingSeverity.NIT) nits++;
 			if (f.decision === FindingDecision.OPEN || f.decision === FindingDecision.UNSPECIFIED) open++;
+			else if (f.decision === FindingDecision.ACCEPTED) accepted++;
 			const rvid = f.reviewerId || (r.reviewers.length === 1 ? r.reviewers[0].id : 0);
 			if (rvid > 0) {
 				byReviewer.set(rvid, (byReviewer.get(rvid) ?? 0) + 1);
@@ -517,6 +584,7 @@ export class ReviewStore {
 		r.preExisting = preExisting;
 		r.nits = nits;
 		r.open = open;
+		r.accepted = accepted;
 		r.responses = responses;
 		if (withDetail) {
 			for (const f of findings) {
@@ -543,6 +611,7 @@ export class ReviewStore {
 		stored.preExisting = 0;
 		stored.nits = 0;
 		stored.open = 0;
+		stored.accepted = 0;
 		stored.responses = 0;
 		stored.reminder = undefined;
 		for (const rv of stored.reviewers) rv.findingsCount = 0;

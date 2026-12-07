@@ -1,0 +1,3 @@
+DROP INDEX `review_findings_open`;--> statement-breakpoint
+CREATE INDEX `review_findings_unresolved` ON `review_findings` (`review_id`) WHERE CASE WHEN json_valid("review_findings"."doc") THEN COALESCE(json_extract("review_findings"."doc", '$.decision'), 'FINDING_DECISION_OPEN') ELSE '' END IN ('FINDING_DECISION_OPEN', 'FINDING_DECISION_UNSPECIFIED', 'FINDING_DECISION_ACCEPTED');--> statement-breakpoint
+CREATE INDEX `reviews_requester` ON `reviews` (`requested_by`,`state`);

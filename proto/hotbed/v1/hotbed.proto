@@ -5846,10 +5846,13 @@ service ReviewService {
       session: true
     };
   }
-  // Close a finished review after every finding has been decided. Any
-  // deferred findings (such as pre-existing / out-of-diff issues acknowledged
-  // by the implementer) are submitted as normal board issues in the review's
-  // project and linked back to each finding.
+  // Close a finished review after every finding has been resolved. A review
+  // closes by itself when it finishes with nothing to resolve or when its last
+  // open or accepted finding is resolved, so this is for closing by hand; on a
+  // review already closed it returns it as it is. Any deferred findings (such
+  // as pre-existing / out-of-diff issues acknowledged by the implementer) are
+  // submitted as normal board issues in the review's project and linked back
+  // to each finding.
   rpc CloseReview(CloseReviewRequest) returns (Review) {
     option (command) = {
       name: "review close"
@@ -6214,7 +6217,9 @@ message Review {
   // From GetReview, oldest first.
   repeated Finding findings = 16;
   repeated ReviewEvent events = 17;
-  // Counts, set when listed: findings by severity, still open, and responses.
+  // Counts, set when listed: findings by severity, still open (undecided),
+  // accepted but not yet resolved, and responses. A done review closes by
+  // itself once open and accepted are both zero.
   int32 important = 18;
   int32 pre_existing = 19;
   int32 nits = 20;
@@ -6236,13 +6241,17 @@ message Review {
   // Its page in the cockpit. The CLI and its MCP tools fill it from the
   // controller they call (cmd/hotbed/cockpit.go); the API leaves it empty.
   string cockpit_url = 28;
-  // Closed by the implementer or user after every finding was decided; unset
-  // until closed.
+  // Closed after every finding was resolved: by itself, when the last one
+  // was, or by the implementer or user; unset until closed.
   Stamp closed = 29;
   // Instructions/reminder for the agent calling the RPC (e.g. how to
   // conduct the review using T3 Code's orchestrator sub-agent facility);
   // transient and not persisted in storage.
   optional string reminder = 30;
+  // Findings an agent accepted and has yet to resolve: it agreed to fix them,
+  // and the review stays open until each is marked fixed, deferred, won't fix,
+  // invalid or dismissed.
+  int32 accepted = 31;
 }
 
 // Something that happened to a review: a change, or a response.
@@ -6525,6 +6534,10 @@ message DecideFindingsResponse {
   repeated Finding findings = 1;
   // Contextual reminder when findings are marked fixed.
   optional string reminder = 2;
+  // The decision resolved the done review's last open or accepted finding, so
+  // the review closed (filing its deferred findings as board issues): there is
+  // no hotbed review close left to run.
+  bool review_closed = 3;
 }
 
 message RespondRequest {

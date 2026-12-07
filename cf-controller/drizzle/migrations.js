@@ -41,6 +41,7 @@ import m0038 from "./0038_cooing_saracen.sql";
 import m0039 from "./0039_quiet_havok.sql";
 import m0040 from "./0040_blue_virginia_dare.sql";
 import m0041 from "./0041_api_tokens_login.sql";
+import m0042 from "./0042_fat_shiva.sql";
 
 export default {
 	journal,
@@ -87,5 +88,6 @@ export default {
 		m0039,
 		m0040,
 		m0041,
+		m0042,
 	},
 };

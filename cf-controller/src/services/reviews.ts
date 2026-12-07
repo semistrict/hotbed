@@ -46,8 +46,9 @@ import {
 import { ErrorCode, hotbedError } from "../errors.ts";
 import { canonicalRemote } from "../gitops.ts";
 import { firstLine } from "../encoding.ts";
-import { fitBoardText, LABEL_VALUE_MAX } from "../board/store.ts";
+import { fitBoardText, LABEL_VALUE_MAX, type BoardIdentity } from "../board/store.ts";
 import { resolveBoardIdentity, type BoardServiceBundle } from "./board.ts";
+import { isUnresolved } from "../store/reviews.ts";
 
 const MAX_TITLE = 60;
 const COMMIT_RE = /^[0-9a-f]{7,64}$/;
@@ -459,6 +460,74 @@ export function createReviewService(
 	ctrl: ControllerContext,
 	board: Pick<BoardServiceBundle, "store" | "wakeProjects">,
 ): ServiceImpl<typeof ReviewService> {
+	/**
+	 * Closes a done review whose findings are all resolved, inside the store's
+	 * close: files each deferred finding not yet filed as a board issue and
+	 * marks the review closed with stamp. The caller has checked it may.
+	 */
+	function closeSettled(
+		r: Review,
+		findings: Finding[],
+		saveFinding: (f: Finding, what: string, stamp: Stamp, eventText?: string) => void,
+		stamp: Stamp,
+		identity: BoardIdentity,
+	): string {
+		if (!identity.author.model && stamp.model) identity.author.model = stamp.model;
+		let filedProject = "";
+		for (const f of findings) {
+			if (f.decision === FindingDecision.DEFERRED && f.boardTaskId === 0n) {
+				const created = board.store.createTask({
+					project: r.project,
+					re: 0,
+					text: formatDeferredFindingTaskText(r, f),
+					labels: deferredFindingLabels(r, f),
+					attachmentIds: [],
+					idempotencyKey: `review-finding:${r.id}:${f.id}`,
+					needs: [],
+					forActor: "",
+					claim: false,
+					leaseSeconds: 0,
+					identity,
+					nowMs: Number(stamp.at),
+				});
+				f.boardTaskId = created.task.id;
+				saveFinding(f, "filed", stamp, `board #${created.task.id}`);
+				filedProject = created.project;
+			}
+		}
+		r.state = ReviewState.CLOSED;
+		r.closed = stamp;
+		return filedProject;
+	}
+
+	/**
+	 * Closes a review by itself when it is done and nothing in it is left to
+	 * resolve: when it finishes with no findings, or when its last open or
+	 * accepted finding is resolved. Closing by hand was a step agents forgot,
+	 * and done reviews with every finding decided piled up open (189 of them
+	 * once). by is whoever made it so; the close records why. Returns whether
+	 * it closed the review.
+	 */
+	function closeIfSettled(
+		id: number,
+		by: Stamp,
+		why: string,
+		identity: () => BoardIdentity,
+	): boolean {
+		const r = ctrl.store.reviews.get(id, true);
+		if (r.state !== ReviewState.DONE || r.findings.some(isUnresolved)) return false;
+		const closer = clone(StampSchema, by);
+		closer.reason = why;
+		let filedProject = "";
+		ctrl.store.reviews.close(id, closer, (rev, findings, saveFinding) => {
+			const stamp = enrichImplementerStamp(rev, closer);
+			filedProject = closeSettled(rev, findings, saveFinding, stamp, identity());
+			return { stamp };
+		});
+		if (filedProject) board.wakeProjects([filedProject]);
+		return true;
+	}
+
 	return {
 		requestReview(req, ctx) {
 			if (!COMMIT_RE.test(req.head)) {
@@ -722,7 +791,13 @@ export function createReviewService(
 				rev.state = anyDone ? ReviewState.DONE : ReviewState.FAILED;
 				rev.summary = req.summary;
 				rev.ended = stamp;
-				const word = rev.state === ReviewState.DONE ? "is done" : "failed";
+				// Done with nothing to resolve, it closes right after this (closeIfSettled).
+				const word =
+					rev.state !== ReviewState.DONE
+						? "failed"
+						: rev.open + rev.accepted === 0
+							? "is done and closed itself, with nothing to resolve"
+							: "is done";
 				let line = `review ${rev.id} (${rev.title}) ${word}`;
 				if (rev.summary) line += `: ${firstLine(rev.summary)}`;
 				return {
@@ -737,6 +812,19 @@ export function createReviewService(
 					},
 				};
 			});
+			if (r.state === ReviewState.DONE) {
+				closeIfSettled(
+					req.id,
+					by,
+					"closed by itself: the review left nothing to resolve",
+					() =>
+						resolveBoardIdentity(ctrl, getCaller(ctx.values), {
+							sessionId: req.sessionId,
+							model: req.model,
+							t3codeThreadId: req.t3codeThreadId,
+						}).identity,
+				);
+			}
 			if (r.requested?.session) ctrl.sessionWakes.wake(r.requested.session);
 			return ctrl.store.reviews.get(req.id, true);
 		},
@@ -778,6 +866,14 @@ export function createReviewService(
 						subagent: req.subagent,
 						t3codeThreadId: req.t3codeThreadId,
 					});
+			// A review closes by itself once nothing in it is left to resolve, so
+			// an agent closing one by hand, as it used to have to, finds it closed:
+			// that is what it asked for.
+			const current = ctrl.store.reviews.get(req.id, true);
+			if (current.state === ReviewState.CLOSED) {
+				inProject("review", current.id, current.project, project, by);
+				return current;
+			}
 			const { identity: boardIdentity } = resolveBoardIdentity(ctrl, caller, {
 				sessionId: isUser ? "" : req.sessionId,
 				model: req.model,
@@ -787,12 +883,6 @@ export function createReviewService(
 			let filedProject = "";
 			ctrl.store.reviews.close(req.id, by, (r, findings, saveFinding) => {
 				inProject("review", r.id, r.project, project, by);
-				if (r.state === ReviewState.CLOSED) {
-					throw hotbedError(
-						ErrorCode.Conflict,
-						`review ${r.id} is closed already, ${stamped(r.closed ?? r.ended)}`,
-					);
-				}
 				if (r.state === ReviewState.REQUESTED || r.state === ReviewState.IN_PROGRESS) {
 					throw hotbedError(
 						ErrorCode.Conflict,
@@ -830,34 +920,8 @@ export function createReviewService(
 						`hotbed review fixed ${r.id} ${acceptedIds[0]} --commit HEAD (or review defer / wont-fix / invalid / dismiss)`,
 					);
 				}
-
 				const stamp = enrichImplementerStamp(r, by);
-				if (!boardIdentity.author.model && stamp.model) {
-					boardIdentity.author.model = stamp.model;
-				}
-				for (const f of findings) {
-					if (f.decision === FindingDecision.DEFERRED && f.boardTaskId === 0n) {
-						const created = board.store.createTask({
-							project: r.project,
-							re: 0,
-							text: formatDeferredFindingTaskText(r, f),
-							labels: deferredFindingLabels(r, f),
-							attachmentIds: [],
-							idempotencyKey: `review-finding:${r.id}:${f.id}`,
-							needs: [],
-							forActor: "",
-							claim: false,
-							leaseSeconds: 0,
-							identity: boardIdentity,
-							nowMs: Number(stamp.at),
-						});
-						f.boardTaskId = created.task.id;
-						saveFinding(f, "filed", stamp, `board #${created.task.id}`);
-						filedProject = created.project;
-					}
-				}
-				r.state = ReviewState.CLOSED;
-				r.closed = stamp;
+				filedProject = closeSettled(r, findings, saveFinding, stamp, boardIdentity);
 				return { stamp };
 			});
 			if (filedProject) {
@@ -949,8 +1013,20 @@ export function createReviewService(
 					return stamp;
 				},
 			);
+			const reviewClosed = closeIfSettled(
+				req.reviewId,
+				by,
+				"closed by itself: every finding resolved",
+				() =>
+					resolveBoardIdentity(ctrl, caller, {
+						sessionId: req.actorKind === ActorKind.USER ? "" : req.sessionId,
+						model: req.model,
+						t3codeThreadId: req.t3codeThreadId,
+					}).identity,
+			);
 			return create(DecideFindingsResponseSchema, {
 				findings,
+				reviewClosed,
 				...(req.decision === FindingDecision.FIXED ? { reminder: MEMORY_FIX_REMINDER } : {}),
 			});
 		},

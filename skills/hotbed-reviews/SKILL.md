@@ -55,10 +55,10 @@ asked for a different provider or model:
      correctness, crashes, data loss, security — skip nits, polish, and deferrable cleanups).
    - Remember that **every fix can introduce new bugs** — do not get pulled into an endless
      fix-and-re-review cycle. Defer non-critical or out-of-scope issues with `hotbed review defer`
-     (filed as board issues on `hotbed review close`) or mark intentional tradeoffs `wont-fix`, and
+     (filed as board issues when the review closes) or mark intentional tradeoffs `wont-fix`, and
      stop after at most 4 rounds.
 
-4. **Triage findings, close, and share the link**:
+4. **Triage findings and share the link** (the review closes by itself):
 
    ```sh
    hotbed poll                      # each reviewer's end arrives as an event; keep working meanwhile
@@ -74,8 +74,13 @@ asked for a different provider or model:
                                     # the user can respond to it no more (reopen if the fix fails)
    hotbed review invalid 7 3 --evidence "expiry checks the clock under the lock (lease.go:41)"
                                     # not a real defect, with Markdown evidence; the user may dispute it
-   hotbed review close 7            # once every finding is decided (none open or accepted), close the
-                                    # review and submit every deferred finding as a normal board issue
+                                    # once no finding is left open or accepted, the review closes by
+                                    # itself (an accepted one waits on fixed, defer, wont-fix...) and
+                                    # submits every deferred finding as a normal board issue; one that
+                                    # finishes with no findings closes at once. Until then session start
+                                    # and every poll remind you of its open and accepted findings.
+                                    # (hotbed review close 7 still closes by hand, and on a closed review
+                                    # returns it as it is.)
    hotbed review link 7             # the review's page in the cockpit: send it to the user
    hotbed review responses 7        # the responses since you last read them (poll says when one comes)
    ```
@@ -106,7 +111,7 @@ hotbed review finish 7 [--reviewer 1] --summary "One race, one nit."   # or: hot
   lines in `excerpt`: the cockpit shows them without the code. Flag real **pre-existing**
   (out-of-diff) issues noticed in surrounding code with `severity: "pre_existing"` — after the
   implementer triages them (marking real out-of-scope ones `hotbed review defer`, false positives
-  `invalid`, etc.), closing the review (`hotbed review close ID`) automatically submits every
+  `invalid`, etc.), the review, closing by itself once none is left open or accepted, submits every
   deferred finding as a normal board issue (ready task) in the project and links it back to the
   finding. Found nothing? Report `{"findings": []}`: the review's events say so.
 - A reviewer that cannot reach hotbed (e.g. in a network-isolated sandbox) ends its report with its

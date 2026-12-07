@@ -207,6 +207,25 @@ export class SessionStore {
 		return this.hydrateAll(rows);
 	}
 
+	/**
+	 * The sessions of a T3 Code thread, most recently active first, at most
+	 * limit: their IDs alone, from the thread's index, for what follows the
+	 * thread across its sessions (the reviews it has to finish).
+	 */
+	idsInThread(threadId: string, limit: number): string[] {
+		if (!threadId) return [];
+		return this.sql
+			.exec(
+				`SELECT id FROM sessions INDEXED BY sessions_t3code_thread_id
+				 WHERE t3code_thread_id = ? AND t3code_thread_id != ''
+				 ORDER BY last_active_at DESC LIMIT ?`,
+				threadId,
+				limit,
+			)
+			.toArray()
+			.map((r) => str(r.id));
+	}
+
 	searchByT3CodeThread(
 		threadId: string,
 		project: string,

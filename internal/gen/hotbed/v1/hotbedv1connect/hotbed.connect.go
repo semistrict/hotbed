@@ -5602,10 +5602,13 @@ type ReviewServiceClient interface {
 	FinishReview(context.Context, *v1.FinishReviewRequest) (*v1.Review, error)
 	// Withdraw a review that has not ended.
 	CancelReview(context.Context, *v1.CancelReviewRequest) (*v1.Review, error)
-	// Close a finished review after every finding has been decided. Any
-	// deferred findings (such as pre-existing / out-of-diff issues acknowledged
-	// by the implementer) are submitted as normal board issues in the review's
-	// project and linked back to each finding.
+	// Close a finished review after every finding has been resolved. A review
+	// closes by itself when it finishes with nothing to resolve or when its last
+	// open or accepted finding is resolved, so this is for closing by hand; on a
+	// review already closed it returns it as it is. Any deferred findings (such
+	// as pre-existing / out-of-diff issues acknowledged by the implementer) are
+	// submitted as normal board issues in the review's project and linked back
+	// to each finding.
 	CloseReview(context.Context, *v1.CloseReviewRequest) (*v1.Review, error)
 	// DecideFindings accepts or dismisses findings, defers them for board issue
 	// filing on close, marks them won't fix, fixed (with the commit) or invalid
@@ -5664,10 +5667,13 @@ type ReviewServiceHandler interface {
 	FinishReview(context.Context, *v1.FinishReviewRequest) (*v1.Review, error)
 	// Withdraw a review that has not ended.
 	CancelReview(context.Context, *v1.CancelReviewRequest) (*v1.Review, error)
-	// Close a finished review after every finding has been decided. Any
-	// deferred findings (such as pre-existing / out-of-diff issues acknowledged
-	// by the implementer) are submitted as normal board issues in the review's
-	// project and linked back to each finding.
+	// Close a finished review after every finding has been resolved. A review
+	// closes by itself when it finishes with nothing to resolve or when its last
+	// open or accepted finding is resolved, so this is for closing by hand; on a
+	// review already closed it returns it as it is. Any deferred findings (such
+	// as pre-existing / out-of-diff issues acknowledged by the implementer) are
+	// submitted as normal board issues in the review's project and linked back
+	// to each finding.
 	CloseReview(context.Context, *v1.CloseReviewRequest) (*v1.Review, error)
 	// DecideFindings accepts or dismisses findings, defers them for board issue
 	// filing on close, marks them won't fix, fixed (with the commit) or invalid

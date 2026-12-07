@@ -363,12 +363,12 @@ export const WORKFLOW_GUIDES: readonly WorkflowGuide[] = [
       "Both review request and review start print built-in orchestrator instructions so any thread — with zero prior context — delegates a read-only reviewer sub-agent on another harness/model (defaulting to Codex gpt-6.2-astra via T3 Code's delegate_task).",
       "The reviewer submits structured findings (important, pre_existing, or nit, with file/line excerpts and CONFIRMED/PLAUSIBLE verdicts). The implementer triages every single finding with a recorded decision: fixed --commit HEAD, invalid --evidence '...', wont-fix, dismiss, or defer.",
       "Rounds are hard-capped at 4. In rounds 3–4, the reviewer is explicitly told to flag only critical, non-deferrable issues (correctness, crashes, data loss, security) because every extra fix risks introducing new bugs.",
-      "Closing the review (hotbed review close ID) automatically converts every deferred finding (especially real pre_existing issues spotted in surrounding code) into a ready Board task linked back to the review. You get a direct Cockpit link to inspect or click Verify / Fix if verified / Won't fix.",
+      "The review closes by itself once no finding is left open or accepted (until then session start and every poll remind the implementer), converting every deferred finding (especially real pre_existing issues spotted in surrounding code) into a ready Board task linked back to the review. You get a direct Cockpit link to inspect or click Verify / Fix if verified / Won't fix.",
     ],
     commands: [
       {
-        label: "Request a review, triage findings, and close",
-        code: `hotbed review request --title "Impersonation guards" --instructions "check auth boundaries"\n# -> Follow the printed orchestrator instructions to delegate Codex reviewer\n\nhotbed review show 827\nhotbed review fixed 827 1 --commit HEAD --where auth.ts:44-68 --notes "enforced tenant check"\nhotbed review defer 827 2 --reason "pre-existing outside this diff; track separately"\nhotbed review invalid 827 3 --evidence "caller already validates scope at router.ts:112"\nhotbed review close 827\nhotbed review link 827`,
+        label: "Request a review and triage its findings",
+        code: `hotbed review request --title "Impersonation guards" --instructions "check auth boundaries"\n# -> Follow the printed orchestrator instructions to delegate Codex reviewer\n\nhotbed review show 827\nhotbed review fixed 827 1 --commit HEAD --where auth.ts:44-68 --notes "enforced tenant check"\nhotbed review defer 827 2 --reason "pre-existing outside this diff; track separately"\nhotbed review invalid 827 3 --evidence "caller already validates scope at router.ts:112"\n# the review closes by itself once no finding is open or accepted\nhotbed review link 827`,
       },
     ],
     habits: [
@@ -630,8 +630,8 @@ export const REFERENCE_GROUPS: readonly ReferenceGroup[] = [
       },
       {
         job: "Start a cross-model review",
-        command: "hotbed review request --title '...' && hotbed review close ID",
-        detail: "Pins commits, instructs Codex delegation (max 4 rounds), auto-files deferred findings on close.",
+        command: "hotbed review request --title '...'",
+        detail: "Pins commits, instructs Codex delegation (max 4 rounds), closes itself once every finding is resolved, filing deferred ones.",
         route: { to: "/reviews", label: "Reviews" },
       },
       {

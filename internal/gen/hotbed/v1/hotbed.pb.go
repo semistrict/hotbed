@@ -31259,7 +31259,9 @@ type Review struct {
 	// From GetReview, oldest first.
 	Findings []*Finding     `protobuf:"bytes,16,rep,name=findings,proto3" json:"findings,omitempty"`
 	Events   []*ReviewEvent `protobuf:"bytes,17,rep,name=events,proto3" json:"events,omitempty"`
-	// Counts, set when listed: findings by severity, still open, and responses.
+	// Counts, set when listed: findings by severity, still open (undecided),
+	// accepted but not yet resolved, and responses. A done review closes by
+	// itself once open and accepted are both zero.
 	Important   int32 `protobuf:"varint,18,opt,name=important,proto3" json:"important,omitempty"`
 	PreExisting int32 `protobuf:"varint,19,opt,name=pre_existing,json=preExisting,proto3" json:"pre_existing,omitempty"`
 	Nits        int32 `protobuf:"varint,20,opt,name=nits,proto3" json:"nits,omitempty"`
@@ -31281,13 +31283,17 @@ type Review struct {
 	// Its page in the cockpit. The CLI and its MCP tools fill it from the
 	// controller they call (cmd/hotbed/cockpit.go); the API leaves it empty.
 	CockpitUrl string `protobuf:"bytes,28,opt,name=cockpit_url,json=cockpitUrl,proto3" json:"cockpit_url,omitempty"`
-	// Closed by the implementer or user after every finding was decided; unset
-	// until closed.
+	// Closed after every finding was resolved: by itself, when the last one
+	// was, or by the implementer or user; unset until closed.
 	Closed *Stamp `protobuf:"bytes,29,opt,name=closed,proto3" json:"closed,omitempty"`
 	// Instructions/reminder for the agent calling the RPC (e.g. how to
 	// conduct the review using T3 Code's orchestrator sub-agent facility);
 	// transient and not persisted in storage.
-	Reminder      *string `protobuf:"bytes,30,opt,name=reminder,proto3,oneof" json:"reminder,omitempty"`
+	Reminder *string `protobuf:"bytes,30,opt,name=reminder,proto3,oneof" json:"reminder,omitempty"`
+	// Findings an agent accepted and has yet to resolve: it agreed to fix them,
+	// and the review stays open until each is marked fixed, deferred, won't fix,
+	// invalid or dismissed.
+	Accepted      int32 `protobuf:"varint,31,opt,name=accepted,proto3" json:"accepted,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -31530,6 +31536,13 @@ func (x *Review) GetReminder() string {
 		return *x.Reminder
 	}
 	return ""
+}
+
+func (x *Review) GetAccepted() int32 {
+	if x != nil {
+		return x.Accepted
+	}
+	return 0
 }
 
 // Something that happened to a review: a change, or a response.
@@ -32700,7 +32713,11 @@ type DecideFindingsResponse struct {
 	state    protoimpl.MessageState `protogen:"open.v1"`
 	Findings []*Finding             `protobuf:"bytes,1,rep,name=findings,proto3" json:"findings,omitempty"`
 	// Contextual reminder when findings are marked fixed.
-	Reminder      *string `protobuf:"bytes,2,opt,name=reminder,proto3,oneof" json:"reminder,omitempty"`
+	Reminder *string `protobuf:"bytes,2,opt,name=reminder,proto3,oneof" json:"reminder,omitempty"`
+	// The decision resolved the done review's last open or accepted finding, so
+	// the review closed (filing its deferred findings as board issues): there is
+	// no hotbed review close left to run.
+	ReviewClosed  bool `protobuf:"varint,3,opt,name=review_closed,json=reviewClosed,proto3" json:"review_closed,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -32747,6 +32764,13 @@ func (x *DecideFindingsResponse) GetReminder() string {
 		return *x.Reminder
 	}
 	return ""
+}
+
+func (x *DecideFindingsResponse) GetReviewClosed() bool {
+	if x != nil {
+		return x.ReviewClosed
+	}
+	return false
 }
 
 type RespondRequest struct {
@@ -55718,7 +55742,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\tlocations\x18\x02 \x03(\v2\x13.hotbed.v1.LocationB\x12\x82\xb5\x18\x0e\n" +
 	"\x05wherer\x05WhereR\tlocations\x12&\n" +
 	"\x05notes\x18\x03 \x01(\tB\x10\x82\xb5\x18\fj\n" +
-	"notes-fileR\x05notes\"\xee\a\n" +
+	"notes-fileR\x05notes\"\x8a\b\n" +
 	"\x06Review\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\x05R\x02id\x12\x18\n" +
 	"\aproject\x18\x02 \x01(\tR\aproject\x12\x12\n" +
@@ -55753,7 +55777,8 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\vcockpit_url\x18\x1c \x01(\tR\n" +
 	"cockpitUrl\x12(\n" +
 	"\x06closed\x18\x1d \x01(\v2\x10.hotbed.v1.StampR\x06closed\x12\x1f\n" +
-	"\breminder\x18\x1e \x01(\tH\x00R\breminder\x88\x01\x01B\v\n" +
+	"\breminder\x18\x1e \x01(\tH\x00R\breminder\x88\x01\x01\x12\x1a\n" +
+	"\baccepted\x18\x1f \x01(\x05R\bacceptedB\v\n" +
 	"\t_reminder\"\xf6\x01\n" +
 	"\vReviewEvent\x12\x10\n" +
 	"\x03seq\x18\x01 \x01(\x03R\x03seq\x12\x1b\n" +
@@ -55876,10 +55901,11 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	" \x01(\tB\x1c\x82\xb5\x18\x18*\x14env:T3CODE_THREAD_ID8\x01R\x0et3codeThreadId\x12T\n" +
 	"\n" +
 	"actor_kind\x18\v \x01(\x0e2\x14.hotbed.v1.ActorKindB\x1f\x82\xb5\x18\x1b\n" +
-	"\aas-user\x82\x01\x0fACTOR_KIND_USERR\tactorKind\"v\n" +
+	"\aas-user\x82\x01\x0fACTOR_KIND_USERR\tactorKind\"\x9b\x01\n" +
 	"\x16DecideFindingsResponse\x12.\n" +
 	"\bfindings\x18\x01 \x03(\v2\x12.hotbed.v1.FindingR\bfindings\x12\x1f\n" +
-	"\breminder\x18\x02 \x01(\tH\x00R\breminder\x88\x01\x01B\v\n" +
+	"\breminder\x18\x02 \x01(\tH\x00R\breminder\x88\x01\x01\x12#\n" +
+	"\rreview_closed\x18\x03 \x01(\bR\freviewClosedB\v\n" +
 	"\t_reminder\"\xf5\x03\n" +
 	"\x0eRespondRequest\x12'\n" +
 	"\treview_id\x18\x01 \x01(\x05B\n" +

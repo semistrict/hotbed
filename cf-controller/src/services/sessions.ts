@@ -34,12 +34,23 @@ import {
 	MEMORY_SESSION_END_REMINDER,
 	persistentAgentSessionEndReminder,
 	sessionStartReminder,
+	UNRESOLVED_REVIEWS_SHOWN,
+	unresolvedReviewsReminder,
 } from "../reminders.ts";
 import { ErrorCode, codeOf, hotbedError } from "../errors.ts";
 import { waitAtMost } from "../waits.ts";
 import { canonicalRemote } from "../gitops.ts";
 import { generatePetname } from "../ids.ts";
 import { isCommandLive } from "../wakeups.ts";
+
+/** How many of a T3 Code thread's sessions the reviews reminder follows the thread across. */
+const THREAD_SESSIONS = 20;
+
+/** Reminders joined one after another, leaving out the absent; undefined when none is left. */
+function joinReminders(...parts: (string | undefined)[]): string | undefined {
+	const present = parts.filter((p): p is string => Boolean(p));
+	return present.length > 0 ? present.join("\n\n") : undefined;
+}
 
 const SESSION_NAME_RE = /^[a-z][a-z0-9]*(-[a-z0-9]+)+$/;
 const DEFAULT_SESSION_SEARCH_LIMIT = 50;
@@ -82,6 +93,17 @@ function pollMemoryReminder(events: SessionEvent[]): string | undefined {
 }
 
 export function createSessionService(ctrl: ControllerContext): ServiceImpl<typeof SessionService> {
+	/**
+	 * The reminder of done reviews this session, or another session of its
+	 * T3 Code thread, requested and has yet to finish with.
+	 */
+	function unresolvedReviews(sessionId: string, t3codeThreadId: string): string | undefined {
+		const ids = [sessionId, ...ctrl.store.sessions.idsInThread(t3codeThreadId, THREAD_SESSIONS)];
+		return unresolvedReviewsReminder(
+			ctrl.store.reviews.unresolvedFor(ids, UNRESOLVED_REVIEWS_SHOWN),
+		);
+	}
+
 	async function resumeSession(
 		id: string,
 		project: string,
@@ -155,7 +177,10 @@ export function createSessionService(ctrl: ControllerContext): ServiceImpl<typeo
 				const selfAgent = resumed.t3codeThreadId
 					? ctrl.store.agents.findActiveByT3CodeThread(resumed.t3codeThreadId)
 					: null;
-				resumed.reminder = sessionStartReminder(proj, selfAgent?.slug);
+				resumed.reminder = joinReminders(
+					sessionStartReminder(proj, selfAgent?.slug),
+					unresolvedReviews(resumed.id, resumed.t3codeThreadId),
+				);
 				if (!req.omitMemories) {
 					resumed.memories = ctrl.store.memories.briefing(resumed.project, selfAgent?.id ?? 0);
 				}
@@ -202,7 +227,10 @@ export function createSessionService(ctrl: ControllerContext): ServiceImpl<typeo
 			const selfAgent = sess.t3codeThreadId
 				? ctrl.store.agents.findActiveByT3CodeThread(sess.t3codeThreadId)
 				: null;
-			sess.reminder = sessionStartReminder(project, selfAgent?.slug);
+			sess.reminder = joinReminders(
+				sessionStartReminder(project, selfAgent?.slug),
+				unresolvedReviews(sess.id, sess.t3codeThreadId),
+			);
 			if (!req.omitMemories) {
 				sess.memories = ctrl.store.memories.briefing(project.name, selfAgent?.id ?? 0);
 			}
@@ -419,7 +447,10 @@ export function createSessionService(ctrl: ControllerContext): ServiceImpl<typeo
 					"name the session to poll: its events are what happened to its commands, questions and reviews",
 				).withSuggestion("pass -s SESSION, set HOTBED_SESSION, or run `hotbed session start`");
 			}
-			ctrl.store.sessions.live(req.sessionId, ctrl.now());
+			const polled = ctrl.store.sessions.live(req.sessionId, ctrl.now());
+			// Read when the poll answers, not while it waits: a review settled
+			// meanwhile drops out.
+			const reviewsDue = () => unresolvedReviews(polled.id, polled.t3codeThreadId);
 			const waitMs =
 				req.timeoutSeconds > 0 && req.timeoutSeconds * 1000 < MAX_WAIT_MS
 					? req.timeoutSeconds * 1000
@@ -430,19 +461,18 @@ export function createSessionService(ctrl: ControllerContext): ServiceImpl<typeo
 				const waiter = ctrl.sessionWakes.wait(req.sessionId);
 				try {
 					const res = sessionState(req.sessionId, req.after);
-					if (res.events.length > 0 || res.ended) {
-						res.reminder = pollMemoryReminder(res.events);
+					if (res.events.length > 0 || res.ended || deadline - Date.now() <= 0) {
+						res.reminder = joinReminders(pollMemoryReminder(res.events), reviewsDue());
 						return res;
 					}
 					const remaining = deadline - Date.now();
-					if (remaining <= 0) return res;
 					await waitAtMost(waiter.promise, remaining, ctx.signal);
 				} finally {
 					waiter.cancel();
 				}
 			}
 			const finalRes = sessionState(req.sessionId, req.after);
-			finalRes.reminder = pollMemoryReminder(finalRes.events);
+			finalRes.reminder = joinReminders(pollMemoryReminder(finalRes.events), reviewsDue());
 			return finalRes;
 		},
 	};

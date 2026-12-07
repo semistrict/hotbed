@@ -887,7 +887,8 @@ describe("Cloudflare Workers single-DO hotbed controller", () => {
 			sessionId: sess.id,
 			summary: "All findings addressed",
 		});
-		expect(finished.state).toBe(ReviewState.DONE);
+		// Its one finding was fixed while it ran: done with nothing to resolve, it closes by itself.
+		expect(finished.state).toBe(ReviewState.CLOSED);
 
 		// Schedules + DO alarm
 		const sched = await owner.schedules.putSchedule({
@@ -4394,15 +4395,26 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 			/accepted findings not yet resolved/,
 		);
 
-		// Mark fInDiff fixed, then close the review.
-		await owner.reviews.decideFindings({
+		// Until fInDiff is resolved, session start and poll remind the requester of it.
+		const pollBefore = await owner.sessions.poll({ sessionId: sess.id, timeoutSeconds: 1 });
+		expect(pollBefore.reminder).toContain(
+			`review ${rev.id} (Tighten lease renewal): accepted, not yet resolved: #${fInDiff.id}`,
+		);
+
+		// Marking the last accepted finding fixed resolves every finding: the
+		// review closes by itself and files the deferred one.
+		const decided = await owner.reviews.decideFindings({
 			reviewId: rev.id,
 			findingIds: [fInDiff.id],
 			decision: FindingDecision.FIXED,
 			sessionId: sess.id,
 			fix: { commit: "c".repeat(40), locations: [], notes: "hold lock across write" },
 		});
+		expect(decided.reviewClosed).toBe(true);
+		const pollAfter = await owner.sessions.poll({ sessionId: sess.id, timeoutSeconds: 1 });
+		expect(pollAfter.reminder ?? "").not.toContain(`review ${rev.id} `);
 
+		// Closing by hand, as agents used to have to, finds it closed and returns it.
 		const closed = await owner.reviews.closeReview({
 			id: rev.id,
 			sessionId: sess.id,
@@ -4410,7 +4422,7 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 		});
 		expect(closed.state).toBe(ReviewState.CLOSED);
 		expect(closed.closed?.session).toBe(sess.id);
-		expect(closed.closed?.reason).toBe("all findings triaged");
+		expect(closed.closed?.reason).toBe("closed by itself: every finding resolved");
 
 		const closedInDiff = closed.findings.find((f) => f.id === fInDiff.id)!;
 		const closedPreReal = closed.findings.find((f) => f.id === fPreReal.id)!;
@@ -4440,10 +4452,10 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 		expect(boardMsg.text).toContain("confirmed outside this diff; needs separate PR");
 		expect(boardMsg.text).toContain(`review #${rev.id}`);
 
-		// Post-close guards: cannot close again, start another reviewer, change decisions, or respond on filed finding.
-		await expect(owner.reviews.closeReview({ id: rev.id, sessionId: sess.id })).rejects.toThrow(
-			/closed already/,
-		);
+		// Post-close guards: closing again changes nothing; cannot start another reviewer, change decisions, or respond on filed finding.
+		const again = await owner.reviews.closeReview({ id: rev.id, sessionId: sess.id });
+		expect(again.closed).toEqual(closed.closed);
+		expect(tasksAfter.tasks).toHaveLength(1);
 		await expect(
 			owner.reviews.startReview({ id: rev.id, sessionId: sess.id, model: "gpt-5.5-codex" }),
 		).rejects.toThrow(/closed review cannot be started/);
@@ -4464,7 +4476,7 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 			}),
 		).rejects.toThrow(new RegExp(`board issue #${closedPreReal.boardTaskId}`));
 
-		// Zero-finding review closes cleanly without creating board tasks.
+		// A review that finishes with no findings closes by itself, without board tasks.
 		const cleanRev = await owner.reviews.requestReview({
 			sessionId: sess.id,
 			model: "claude-opus-5-5",
@@ -4477,17 +4489,92 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 			sessionId: sess.id,
 			model: "gemini-4-neon",
 		});
-		await owner.reviews.finishReview({
+		const finished = await owner.reviews.finishReview({
 			id: cleanRev.id,
 			sessionId: sess.id,
 			summary: "LGTM",
 		});
-		const closedClean = await owner.reviews.closeReview({
-			id: cleanRev.id,
-			actorKind: ActorKind.USER,
+		expect(finished.state).toBe(ReviewState.CLOSED);
+		expect(finished.closed?.reason).toBe("closed by itself: the review left nothing to resolve");
+		const cleanTasks = await owner.board.listBoardTasks({
+			scope: { case: "project", value: "proj-rev-close" },
 		});
-		expect(closedClean.state).toBe(ReviewState.CLOSED);
-		expect(closedClean.closed?.actorKind).toBe(ActorKind.USER);
+		expect(cleanTasks.tasks).toHaveLength(1);
+	});
+
+	it("reminds a T3 Code thread's next session of the reviews an earlier one left accepted findings in", async () => {
+		const owner = ownerClients();
+		await owner.cluster.addProject({ name: "proj-rev-remind" });
+		const first = await owner.sessions.startSession({
+			id: "rev-remind-one",
+			agent: "test",
+			project: "proj-rev-remind",
+			t3codeThreadId: "t3-rev-remind",
+		});
+		const rev = await owner.reviews.requestReview({
+			sessionId: first.id,
+			model: "claude-opus-5-5",
+			title: "Remind me",
+			base: "a".repeat(40),
+			head: "b".repeat(40),
+		});
+		await owner.reviews.startReview({ id: rev.id, sessionId: first.id, model: "gpt-6.2-astra" });
+		const { findings } = await owner.reviews.addFindings({
+			reviewId: rev.id,
+			sessionId: first.id,
+			findings: [
+				{ shortSummary: "A", summary: "a", severity: "important", file: "a.go", line: 1 },
+				{ shortSummary: "B", summary: "b", severity: "nit", file: "b.go", line: 2 },
+			],
+		});
+		await owner.reviews.finishReview({ id: rev.id, sessionId: first.id, summary: "two" });
+		await owner.reviews.decideFindings({
+			reviewId: rev.id,
+			findingIds: [findings[0].id],
+			decision: FindingDecision.ACCEPTED,
+			sessionId: first.id,
+			reason: "will fix",
+		});
+		await owner.sessions.endSession({ id: first.id });
+
+		const second = await owner.sessions.startSession({
+			agent: "test",
+			project: "proj-rev-remind",
+			t3codeThreadId: "t3-rev-remind",
+		});
+		expect(second.reminder).toContain(
+			`review ${rev.id} (Remind me): accepted, not yet resolved: #${findings[0].id}; undecided: #${findings[1].id}`,
+		);
+		// A session of another thread is not reminded of it.
+		const stranger = await owner.sessions.startSession({
+			agent: "test",
+			project: "proj-rev-remind",
+		});
+		expect(stranger.reminder ?? "").not.toContain(`review ${rev.id} `);
+
+		// Deciding one leaves the review open; resolving the last closes it.
+		const one = await owner.reviews.decideFindings({
+			reviewId: rev.id,
+			findingIds: [findings[1].id],
+			decision: FindingDecision.WONT_FIX,
+			actorKind: ActorKind.USER,
+			reason: "fine as is",
+		});
+		expect(one.reviewClosed).toBe(false);
+		const last = await owner.reviews.decideFindings({
+			reviewId: rev.id,
+			findingIds: [findings[0].id],
+			decision: FindingDecision.FIXED,
+			actorKind: ActorKind.USER,
+			fix: { commit: "d".repeat(40), locations: [], notes: "" },
+		});
+		expect(last.reviewClosed).toBe(true);
+		const third = await owner.sessions.startSession({
+			agent: "test",
+			project: "proj-rev-remind",
+			t3codeThreadId: "t3-rev-remind",
+		});
+		expect(third.reminder ?? "").not.toContain(`review ${rev.id} `);
 	});
 
 	it("returns T3 Code orchestrator instructions (default Codex gpt-6.2-astra) and 4-round convergence guidance on requestReview and startReview without persisting reminder", async () => {

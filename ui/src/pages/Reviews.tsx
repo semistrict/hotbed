@@ -10,7 +10,7 @@ import { Card, Empty, StatTile } from "../components/Panel";
 import { ago } from "../lib/format";
 import { useProject, useScopedSnapshot } from "../lib/project";
 import { remoteName } from "../lib/projects";
-import { byStage, reviewerModels, reviewModels, REVIEWS_TAB_STATES, versionLine, type ReviewsTab } from "../lib/reviews";
+import { byStage, reviewerModels, reviewModels, REVIEWS_TAB_STATES, toResolve, versionLine, type ReviewsTab } from "../lib/reviews";
 import { PageTitle } from "../components/PageTitle";
 
 export interface ReviewsSearch {
@@ -56,7 +56,7 @@ function Reviews({ s }: { s: Snapshot }) {
   const now = Number(s.now);
   const openReviews = open.data ?? [];
   const underWay = openReviews.filter((r) => r.state === ReviewState.REQUESTED || r.state === ReviewState.IN_PROGRESS);
-  const toDecide = openReviews.filter((r) => r.state === ReviewState.DONE && r.open > 0);
+  const toDecide = openReviews.filter((r) => toResolve(r) > 0);
   const reviews = tab === "open" ? byStage(openReviews) : (rest.data ?? []);
 
   const models = facetCounts(reviews.flatMap(reviewModels), (m) => m);
@@ -73,7 +73,7 @@ function Reviews({ s }: { s: Snapshot }) {
       />
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
         <StatTile label="Under way" value={underWay.length} tone="ember" foot={`${underWay.filter((r) => r.state === ReviewState.REQUESTED).length} waiting for a reviewer`} />
-        <StatTile label="To decide" value={toDecide.length} foot="done, with findings still open" />
+        <StatTile label="To resolve" value={toDecide.length} foot="done, with findings undecided or accepted and not yet fixed" />
         <StatTile label="Important" value={openReviews.reduce((n, r) => n + r.important, 0)} foot="findings in open reviews" />
         <StatTile label="Responses" value={openReviews.reduce((n, r) => n + r.responses, 0)} foot="in open reviews, yours and the agents'" />
       </div>
@@ -155,7 +155,7 @@ function ReviewTable({ reviews, now, showProject }: { reviews: Review[]; now: nu
                 <span className="text-faint">#{r.id}</span>
                 {showProject && <ProjectTag name={r.project} />}
                 <span className={st.className}>{st.text}</span>
-                {r.open > 0 && r.state === ReviewState.DONE && <span className="ml-auto text-primary">{r.open} open</span>}
+                {toResolve(r) > 0 && <span className="ml-auto text-primary"><OpenCounts r={r} /></span>}
               </div>
               <Link to="/reviews/$id" params={{ id: String(r.id) }} className="mt-1.5 block font-sans text-[14.5px] leading-snug font-medium text-foreground hover:text-primary">
                 {r.title}
@@ -193,7 +193,7 @@ function ReviewTable({ reviews, now, showProject }: { reviews: Review[]; now: nu
         <Table filterable={false} className="text-[12px]">
           <TableHeader className="eyebrow">
             <TableRow className="border-border hover:bg-transparent">
-              {["review", ...(showProject ? ["project"] : []), "state", "findings", "open", "responses", "implementer · reviewers"].map((h) => (
+              {["review", ...(showProject ? ["project"] : []), "state", "findings", "to resolve", "responses", "implementer · reviewers"].map((h) => (
                 <TableHead key={h} className="h-auto px-2 py-2 font-normal text-muted-foreground">
                   {h}
                 </TableHead>
@@ -227,7 +227,7 @@ function ReviewTable({ reviews, now, showProject }: { reviews: Review[]; now: nu
                   <TableCell className="px-2 py-2.5">
                     <SeverityCounts r={r} stacked />
                   </TableCell>
-                  <TableCell className={`px-2 py-2.5 ${r.open > 0 && r.state === ReviewState.DONE ? "text-primary" : "text-faint"}`}>{r.open}</TableCell>
+                  <TableCell className={`px-2 py-2.5 ${toResolve(r) > 0 ? "text-primary" : "text-faint"}`}>{toResolve(r) > 0 ? <OpenCounts r={r} stacked /> : 0}</TableCell>
                   <TableCell className="px-2 py-2.5 text-muted-foreground">{r.responses}</TableCell>
                   <TableCell className="px-2 py-2.5 text-muted-foreground">
                     {r.requested && (
@@ -261,6 +261,16 @@ export function SeverityCounts({ r, stacked = false }: { r: Review; stacked?: bo
       {important > 0 && <span className="text-critical">{important} important</span>}
       {preExisting > 0 && <span className="text-warning-ink">{preExisting} pre-existing</span>}
       {nits > 0 && <span className="text-muted-foreground">{nits} nit{nits > 1 ? "s" : ""}</span>}
+    </span>
+  );
+}
+
+/** A done review's findings still to resolve: undecided ("open") and accepted but not yet fixed. */
+function OpenCounts({ r, stacked = false }: { r: Review; stacked?: boolean }) {
+  return (
+    <span className={stacked ? "flex flex-col" : "inline-flex gap-2"}>
+      {r.open > 0 && <span>{r.open} open</span>}
+      {r.accepted > 0 && <span title="accepted, not yet marked fixed, deferred or won't fix">{r.accepted} accepted</span>}
     </span>
   );
 }

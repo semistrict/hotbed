@@ -383,7 +383,12 @@ export const reviews = sqliteTable(
 		updatedAt: integer("updated_at").notNull(),
 		doc: text("doc").notNull(),
 	},
-	(t) => [index("reviews_project").on(t.projectId, t.state)],
+	(t) => [
+		index("reviews_project").on(t.projectId, t.state),
+		// A session's reviews in a state: the done ones it still has findings to
+		// resolve in, which session start and poll remind it of.
+		index("reviews_requester").on(t.requestedBy, t.state),
+	],
 );
 
 export const reviewFindings = sqliteTable(
@@ -397,13 +402,15 @@ export const reviewFindings = sqliteTable(
 	},
 	(t) => [
 		index("review_findings_review").on(t.reviewId, t.id),
-		// The findings still to decide; ReviewStore.counts() names this WHERE
-		// exactly. Every write evaluates it: json_valid first (CASE keeps the
-		// order), as a finding is inserted with an empty doc to get its id.
-		index("review_findings_open")
+		// The findings still to resolve: undecided, or accepted and not yet
+		// fixed (or otherwise settled). ReviewStore names this WHERE exactly
+		// (UNRESOLVED_FINDING). Every write evaluates it: json_valid first (CASE
+		// keeps the order), as a finding is inserted with an empty doc to get
+		// its id.
+		index("review_findings_unresolved")
 			.on(t.reviewId)
 			.where(
-				sql`CASE WHEN json_valid(${t.doc}) THEN COALESCE(json_extract(${t.doc}, '$.decision'), 'FINDING_DECISION_OPEN') ELSE '' END IN ('FINDING_DECISION_OPEN', 'FINDING_DECISION_UNSPECIFIED')`,
+				sql`CASE WHEN json_valid(${t.doc}) THEN COALESCE(json_extract(${t.doc}, '$.decision'), 'FINDING_DECISION_OPEN') ELSE '' END IN ('FINDING_DECISION_OPEN', 'FINDING_DECISION_UNSPECIFIED', 'FINDING_DECISION_ACCEPTED')`,
 			),
 	],
 );

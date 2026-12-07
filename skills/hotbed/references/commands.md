@@ -472,6 +472,7 @@ Schedule a command, or replace the scheduled command of that name. Each run gets
 | `--bench` |  | Run it as a measurement: alone among measurements on the node, once running work leaves it room, on CPUs no other command uses, isolated for its whole run, never swapped or parked. |
 | `--vm-cpus` |  | vCPUs its VM's guest sees; 0 for all usable host CPUs (up to 32 on Firecracker). It sizes the VM only: admission goes by what commands are measured to use. vm runtime only. |
 | `--vm-mem` |  | Memory its VM's guest sees, such as 16G; 0 for all usable host RAM. It sizes the VM only, as vm_cpus does. vm runtime only. |
+| `--mem` |  | Memory it holds at its peak, such as 10G: reserved for it as it is admitted. |
 | `--no-capture` |  | Opt this command out of triggering an auto-capture of its workspace as the project's shared base. |
 | `-d`, `--description` |  | Short text description of what this command does (required for detached / long-running commands; also used to generate a readable command ID slug). |
 | `--paused` |  | Add it paused. |
@@ -817,7 +818,7 @@ Withdraw a review that has not ended.
 
 ### `hotbed review close ID`
 
-Close a finished review after every finding has been decided. Any deferred findings (such as pre-existing / out-of-diff issues acknowledged by the implementer) are submitted as normal board issues in the review's project and linked back to each finding.
+Close a finished review after every finding has been resolved. A review closes by itself when it finishes with nothing to resolve or when its last open or accepted finding is resolved, so this is for closing by hand; on a review already closed it returns it as it is. Any deferred findings (such as pre-existing / out-of-diff issues acknowledged by the implementer) are submitted as normal board issues in the review's project and linked back to each finding.
 
 *MCP tool: `review_close` · uses `-s/--session`*
 

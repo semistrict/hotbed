@@ -320,7 +320,7 @@ function CloseReviewBar({ r }: { r: Review }) {
       </Button>
       {unresolved.length > 0 && (
         <span className="font-mono text-[11px] text-muted-foreground">
-          {unresolved.length} finding{unresolved.length === 1 ? "" : "s"} still undecided or accepted
+          {unresolved.length} finding{unresolved.length === 1 ? "" : "s"} still undecided or accepted; the review closes by itself once none is
         </span>
       )}
       {close.error && <span className="font-mono text-[11px] text-critical">{String(close.error)}</span>}

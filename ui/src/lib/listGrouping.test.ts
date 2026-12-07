@@ -51,3 +51,11 @@ describe("review stages", () => {
     expect(reviewModels(r)).toEqual(["claude-opus-5-5", "gpt-6.2-astra"]);
   });
 });
+
+describe("toResolve", () => {
+  it("counts a done review's accepted findings as well as its undecided ones", () => {
+    const done = create(ReviewSchema, { id: 1, state: ReviewState.DONE, open: 0, accepted: 2 });
+    expect(reviewStage(done)).toBe(0);
+    expect(byStage([create(ReviewSchema, { id: 2, state: ReviewState.IN_PROGRESS }), done]).map((r) => r.id)).toEqual([1, 2]);
+  });
+});

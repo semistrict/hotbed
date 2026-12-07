@@ -112,6 +112,73 @@ describe("ControllerDO SQLite reads", () => {
 		expect(rowsRead).toBeLessThan(4);
 	});
 
+	it("for the reviews a session has yet to finish read its done reviews and their unresolved findings only", async () => {
+		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName("unresolved-reviews");
+		await runInDurableObject(stub, (_instance: ControllerDO, state) => {
+			const sql = state.storage.sql;
+			sql.exec("INSERT INTO projects (name, created_at) VALUES ('rv', 0)");
+			const pid = Number(sql.exec("SELECT id FROM projects WHERE name = 'rv'").one().id);
+			const done = enumName(ReviewStateSchema, ReviewState.DONE);
+			const closed = enumName(ReviewStateSchema, ReviewState.CLOSED);
+			const decision = (d: FindingDecision) =>
+				JSON.stringify({ decision: enumName(FindingDecisionSchema, d) });
+			const review = (by: string, st: string) =>
+				Number(
+					sql
+						.exec(
+							`INSERT INTO reviews (project_id, state, requested_by, requested_at, updated_at, doc)
+							 VALUES (?, ?, ?, 0, 0, '{"title":"t"}') RETURNING id`,
+							pid,
+							st,
+							by,
+						)
+						.one().id,
+				);
+			// Other sessions' reviews, closed ones, and decided findings: none of it read.
+			for (let i = 0; i < 300; i++) {
+				const rid = review(`other-${i % 30}`, i % 2 ? done : closed);
+				for (let f = 0; f < 5; f++) {
+					sql.exec(
+						"INSERT INTO review_findings (review_id, doc) VALUES (?, ?)",
+						rid,
+						decision(FindingDecision.ACCEPTED),
+					);
+				}
+			}
+			for (let i = 0; i < 50; i++) {
+				const rid = review("me", closed);
+				for (let f = 0; f < 5; f++) {
+					sql.exec(
+						"INSERT INTO review_findings (review_id, doc) VALUES (?, ?)",
+						rid,
+						decision(FindingDecision.FIXED),
+					);
+				}
+			}
+			const mine = review("me", done);
+			sql.exec(
+				"INSERT INTO review_findings (review_id, doc) VALUES (?, ?)",
+				mine,
+				decision(FindingDecision.FIXED),
+			);
+			sql.exec(
+				"INSERT INTO review_findings (review_id, doc) VALUES (?, ?)",
+				mine,
+				decision(FindingDecision.ACCEPTED),
+			);
+			sql.exec(
+				"INSERT INTO review_findings (review_id, doc) VALUES (?, ?)",
+				mine,
+				decision(FindingDecision.OPEN),
+			);
+		});
+		const { rowsRead, result } = await rowsReadBy(stub, (store) =>
+			store.reviews.unresolvedFor(["me", "nobody"], 5),
+		);
+		expect(result.map((u) => [u.open.length, u.accepted.length])).toEqual([[1, 1]]);
+		expect(rowsRead).toBeLessThan(12);
+	});
+
 	it("for a snapshot do not grow with the history, decided findings, replies and old rows it does not show", async () => {
 		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName("snapshot-cost");
 		await snapshotRowsRead(stub);
