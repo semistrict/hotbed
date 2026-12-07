@@ -1,4 +1,4 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
@@ -7,7 +7,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { clients, CommandState, type Command, type CommandEvent, type CommandLimits, type FinishedCommand, type Snapshot } from "../api";
+import { clients, CommandState, type Command, type CommandEvent, type CommandLimits, type FinishedCommand, type OutputFilter, type OutputQuery, type Snapshot } from "../api";
 import { SessionLink } from "../components/SessionLink";
 import { Meter } from "../components/charts/Bars";
 import { SpeedBars } from "../components/charts/SpeedBars";
@@ -30,6 +30,7 @@ import { ago, bytes, duration, hhmmss, hhmmssms, limit, speedup } from "../lib/f
 import type { CommandSearch } from "../router";
 import { isLive } from "../lib/live";
 import { searchLog, type LogMatch } from "../lib/logsearch";
+import { describeOutputFilter, hasOutputFilter } from "../lib/outputFilter";
 import { samplings, useTaking } from "../lib/sampling";
 import { NotFound } from "./NotFound";
 
@@ -336,7 +337,7 @@ function CommandView({
       {/* minmax(0,…) keeps long log lines from widening the column past the page: the log scrolls in its own box.
           The log keeps its place in the tree as the command ends, so its search and scroll stay. */}
       <div className={`grid grid-cols-[minmax(0,1fr)] gap-4 ${live ? "lg:grid-cols-[minmax(0,1fr)_320px]" : ""}`}>
-        <LogCard id={id} live={running} tty={Boolean(live?.tty)} />
+        <LogCard id={id} live={running} tty={Boolean(live?.tty)} filter={live?.filter ?? done?.filter} />
         {live && (
           <div className="space-y-4">
             {live.limits &&
@@ -458,14 +459,25 @@ function readTimestampsPref(): boolean {
   }
 }
 
+type LogCardView = "filtered" | "lines" | "terminal";
+
 /**
- * A command's output: its lines as its terminal shows them (settled,
- * searchable), or, for one run in a terminal by default, the terminal
- * itself, replaying what it wrote as written.
+ * A command's output: for one run with a filter, by default, what its
+ * filter shows (the answer hotbed output gives); its lines as its terminal
+ * shows them (settled, searchable, unfiltered); or, by default for one run
+ * in a terminal, the terminal itself, replaying what it wrote as written.
  */
-export function LogCard({ id, live, tty }: { id: string; live: boolean; tty: boolean }) {
-  const [view, setView] = useState<"lines" | "terminal">(tty ? "terminal" : "lines");
-  const log = useQuery({ queryKey: ["log", id], queryFn: () => clients.workspaces.getLogLines({ id, tail: 2000 }), refetchInterval: live && view === "lines" ? 1000 : false });
+export function LogCard({ id, live, tty, filter }: { id: string; live: boolean; tty: boolean; filter?: OutputFilter }) {
+  const filtered = hasOutputFilter(filter);
+  const [view, setView] = useState<LogCardView>(filtered ? "filtered" : tty ? "terminal" : "lines");
+  const log = useQuery({ queryKey: ["log", id], queryFn: () => clients.workspaces.getLogLines({ id, tail: 2000 }), enabled: view !== "filtered", refetchInterval: live && view === "lines" ? 1000 : false });
+  const filteredOutput = useQuery({
+    queryKey: ["output-filtered", id],
+    queryFn: () => clients.workspaces.queryOutput({ id }),
+    enabled: filtered && view === "filtered",
+    refetchInterval: live && view === "filtered" ? 1000 : false,
+    placeholderData: keepPreviousData,
+  });
   const [query, setQuery] = useState("");
   const [showTimestamps, setShowTimestamps] = useState<boolean>(readTimestampsPref);
   const toggleTimestamps = (checked: boolean) => {
@@ -489,18 +501,28 @@ export function LogCard({ id, live, tty }: { id: string; live: boolean; tty: boo
   return (
     <Card
       title="Output"
-      sub={[
-        log.isLoading ? "Loading" : log.isError ? "Unavailable" : searching ? `${matches.length} of ${lines.length} lines match` : live ? "Live" : "Captured",
-        log.data?.cut ? `the last ${lines.length} lines that fit` : null,
-      ]
-        .filter(Boolean)
-        .join(" · ")}
+      sub={
+        view === "filtered"
+          ? filteredSub(filteredOutput.data, filteredOutput.isLoading, filteredOutput.isError, live)
+          : [
+              log.isLoading ? "Loading" : log.isError ? "Unavailable" : searching ? `${matches.length} of ${lines.length} lines match` : live ? "Live" : "Captured",
+              log.data?.cut ? `the last ${lines.length} lines that fit` : null,
+              filtered ? "unfiltered" : null,
+            ]
+              .filter(Boolean)
+              .join(" · ")
+      }
       right={
         <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
-          <Tabs value={view} onValueChange={(v) => setView(v as "lines" | "terminal")}>
+          <Tabs value={view} onValueChange={(v) => setView(v as LogCardView)}>
             <TabsList className="h-7 border border-border font-mono text-[11px]">
-              <TabsTrigger value="lines" className="px-2 font-mono text-[11px]">
-                Lines
+              {filtered && (
+                <TabsTrigger value="filtered" className="px-2 font-mono text-[11px]" title={`What its run's filter shows: ${describeOutputFilter(filter)}`}>
+                  Filtered
+                </TabsTrigger>
+              )}
+              <TabsTrigger value="lines" className="px-2 font-mono text-[11px]" title={filtered ? "All of its output, unfiltered" : undefined}>
+                {filtered ? "All lines" : "Lines"}
               </TabsTrigger>
               <TabsTrigger value="terminal" className="px-2 font-mono text-[11px]" title="What it wrote, as written: colors and redraws included">
                 Terminal
@@ -529,7 +551,9 @@ export function LogCard({ id, live, tty }: { id: string; live: boolean; tty: boo
         </div>
       }
     >
-      {view === "terminal" ? (
+      {view === "filtered" && filtered ? (
+        <FilteredOutput filter={filter} answer={filteredOutput.data} error={filteredOutput.isError ? String(filteredOutput.error) : null} live={live} />
+      ) : view === "terminal" ? (
         <TerminalView id={id} live={live} />
       ) : log.isLoading ? (
         <div className={`${logBox} text-faint`}>loading output…</div>
@@ -543,6 +567,48 @@ export function LogCard({ id, live, tty }: { id: string; live: boolean; tty: boo
         <LogView lines={timedLines} showTimestamps={showTimestampGutter} live={live} />
       )}
     </Card>
+  );
+}
+
+/** The Output card's subtitle in the Filtered view: what the filter matched of how much. */
+function filteredSub(q: OutputQuery | undefined, loading: boolean, error: boolean, live: boolean): string {
+  if (!q) return loading ? "Loading" : error ? "Unavailable" : "";
+  const of = `${q.totalLines} lines`;
+  const shown = q.matches !== undefined ? `${q.matches} of ${of} match` : `${q.lines.length} of ${of} shown`;
+  return [shown, live ? "Live" : "Captured"].join(" · ");
+}
+
+/**
+ * A command's output as its run's filter shows it, numbered by where each
+ * line sits in the whole output, matches marked; the filter it ran with
+ * above, and what the answer left out (or that the filter matched none)
+ * below.
+ */
+export function FilteredOutput({ filter, answer, error, live }: { filter: OutputFilter; answer: OutputQuery | undefined; error: string | null; live: boolean }) {
+  return (
+    <div className="space-y-2">
+      <div className="font-mono text-[11px] text-muted-foreground">
+        filter <code className="rounded-sm bg-muted px-1 py-0.5 text-foreground">{describeOutputFilter(filter)}</code>
+        <span className="text-faint"> · all of its output is kept: All lines shows it unfiltered</span>
+      </div>
+      {error ? (
+        <div className={`${logBox} text-critical`}>Cannot read its filtered output: {error}</div>
+      ) : !answer ? (
+        <div className={`${logBox} text-faint`}>loading output…</div>
+      ) : answer.lines.length === 0 ? (
+        <div className={`${logBox} text-faint`}>{answer.omitted || (live ? "Nothing matches yet." : "No output captured.")}</div>
+      ) : (
+        <div className={logBox}>
+          {answer.lines.map((l) => (
+            <div key={String(l.number)} className={`flex gap-3 whitespace-pre ${tone(l.text)} ${l.match ? "font-semibold" : ""}`}>
+              <span className="num inline-flex min-w-[4ch] shrink-0 items-center justify-end text-[10.5px] text-faint/80 select-none">{String(l.number)}</span>
+              <span>{l.text || " "}</span>
+            </div>
+          ))}
+          {answer.omitted && <div className="mt-2 text-faint">[{answer.omitted}]</div>}
+        </div>
+      )}
+    </div>
   );
 }
 

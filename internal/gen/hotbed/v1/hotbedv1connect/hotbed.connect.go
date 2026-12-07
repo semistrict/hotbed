@@ -3082,8 +3082,10 @@ type WorkspaceServiceClient interface {
 	// of lines, its head or tail, or what came after a line already read;
 	// with until, it first waits for a matching line or the command's end.
 	// Every output is kept whole, so nothing need be filtered as it runs:
-	// read what matters once it does. Each answer is bounded and says what
-	// it left out.
+	// a run given a filter (RunCommandRequest.filter) is read filtered by it
+	// unless the query is unfiltered or gives a filter of its own. Each
+	// answer is bounded and says what it left out, and what its filter
+	// matched none of.
 	QueryOutput(context.Context, *v1.QueryOutputRequest) (*v1.OutputQuery, error)
 	// DetachCommand lets an attached command run on with no one following
 	// it, as a detached one does: left to its hard time limit, its soft one
@@ -3386,8 +3388,10 @@ type WorkspaceServiceHandler interface {
 	// of lines, its head or tail, or what came after a line already read;
 	// with until, it first waits for a matching line or the command's end.
 	// Every output is kept whole, so nothing need be filtered as it runs:
-	// read what matters once it does. Each answer is bounded and says what
-	// it left out.
+	// a run given a filter (RunCommandRequest.filter) is read filtered by it
+	// unless the query is unfiltered or gives a filter of its own. Each
+	// answer is bounded and says what it left out, and what its filter
+	// matched none of.
 	QueryOutput(context.Context, *v1.QueryOutputRequest) (*v1.OutputQuery, error)
 	// DetachCommand lets an attached command run on with no one following
 	// it, as a detached one does: left to its hard time limit, its soft one

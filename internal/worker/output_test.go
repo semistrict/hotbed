@@ -260,7 +260,7 @@ func TestQueryOutputUsesTTYSidecarAfterCommandForgotten(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	q, err := e.QueryOutput(t.Context(), &pb.QueryOutputRequest{Id: "c-tty", Grep: "FAIL"})
+	q, err := e.QueryOutput(t.Context(), &pb.QueryOutputRequest{Id: "c-tty", Grep: []string{"FAIL"}})
 	if err != nil {
 		t.Fatalf("QueryOutput: %v", err)
 	}

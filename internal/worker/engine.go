@@ -777,17 +777,17 @@ func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 	}
 	if b := e.cladefs(); b != nil {
 		e.resources.Runtimes = b.Runtimes()
-		e.resources.Capabilities = []string{"http-proxy", "snapshots", "capture-base", "capture-resume", "base-image"}
+		e.resources.Capabilities = []string{"http-proxy", "snapshots", "capture-base", "capture-resume", "base-image", capOutputFilter}
 		if cfg.VM != nil && cfg.VM.SupportsLiveMigration() {
 			e.resources.Capabilities = append(e.resources.Capabilities, "live-migrate")
 			e.resources.CpuTemplate = cfg.VM.CPUTemplate()
 		}
 	} else if cfg.Runtime != nil {
 		e.resources.Runtimes = []string{cfg.Runtime.Kind()}
-		e.resources.Capabilities = []string{"http-proxy"}
+		e.resources.Capabilities = []string{"http-proxy", capOutputFilter}
 	} else {
 		e.resources.Runtimes = []string{runtime.KindCladefs}
-		e.resources.Capabilities = []string{"http-proxy"}
+		e.resources.Capabilities = []string{"http-proxy", capOutputFilter}
 	}
 	if cfg.EnableNativeHost || goruntime.GOOS == "darwin" {
 		e.native = newNativeHostExecutor()

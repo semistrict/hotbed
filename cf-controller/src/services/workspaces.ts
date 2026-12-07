@@ -35,6 +35,7 @@ import {
 	LogChunkSchema,
 	QueryOutputRequestSchema,
 	OutputQuerySchema,
+	OutputFilterSchema,
 	DetachCommandRequestSchema,
 	SendInputRequestSchema,
 	SendInputResponseSchema,
@@ -82,6 +83,7 @@ import {
 	type DaemonLogSource,
 	type FinishedCommand,
 	type Node,
+	type OutputFilter,
 	type PlacementDecision,
 	type Project,
 	type RunCommandRequest,
@@ -254,7 +256,22 @@ function commandOfHistory(f: FinishedCommand): Command {
 		estimate: f.estimate ? clone(CommandEstimateSchema, f.estimate) : undefined,
 		placement: f.placement ? clone(PlacementDecisionSchema, f.placement) : undefined,
 		progress: f.progress ? clone(CommandProgressSchema, f.progress) : undefined,
+		filter: f.filter ? clone(OutputFilterSchema, f.filter) : undefined,
 	});
+}
+
+/**
+ * The capability of a worker that keeps a run's output filter and takes a
+ * query's exclude and repeated grep (internal/worker/output_query.go).
+ */
+const OUTPUT_FILTER_CAPABILITY = "output-filter";
+
+/** Whether f filters anything (outq.FilterEmpty's opposite). */
+function hasOutputFilter(f: OutputFilter | undefined): boolean {
+	return (
+		f !== undefined &&
+		(f.grep.length > 0 || f.exclude.length > 0 || f.context !== 0 || f.head !== 0 || f.tail !== 0)
+	);
 }
 
 export interface WorkspaceHelpers {
@@ -366,6 +383,26 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 		const sess = ctrl.store.sessions.live(row.session, ctrl.now());
 		const { host } = ensureOnlineWorker(row.node);
 		return { host, row, project: sess.project };
+	}
+
+	/**
+	 * Refuses a call that needs `cap` of node `nodeId`'s worker (at `host`)
+	 * when its build does not advertise it: an older worker would ignore
+	 * what the call asks and do something else (Resources.capabilities).
+	 */
+	function requireCapability(nodeId: string, host: string, cap: string, what: string): void {
+		const nv = ctrl.views().find((v) => v.node.id === nodeId);
+		const caps = nv?.hb?.resources?.capabilities ?? nv?.node.resources?.capabilities ?? [];
+		if (!caps.includes(cap)) {
+			throw hotbedError(
+				ErrorCode.PlatformNotSupported,
+				`worker ${host} does not support ${what} yet (upgrade worker)`,
+				{
+					suggestion:
+						"wait for the worker to auto-upgrade to the controller's build (hotbed nodes)",
+				},
+			);
+		}
 	}
 
 	function commandOf(id: string): { host: string; nodeId: string; session: string } {
@@ -1578,6 +1615,14 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 
 	async function runCommandInternal(req: RunCommandRequest): Promise<Command> {
 		const { host, row, project } = workspaceOf(req.workspaceId);
+		if (hasOutputFilter(req.filter)) {
+			requireCapability(
+				row.node,
+				host,
+				OUTPUT_FILTER_CAPABILITY,
+				"output filters (--grep, --exclude, --head, --tail)",
+			);
+		}
 		const fwd = clone(RunCommandRequestSchema, req);
 		const desc = fwd.description.trim();
 		if (desc) {
@@ -1941,14 +1986,7 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 
 		async prepareSnapshot(req) {
 			const { host, row } = workspaceOf(req.workspaceId);
-			const nv = ctrl.views().find((v) => v.node.id === row.node);
-			const caps = nv?.hb?.resources?.capabilities ?? nv?.node.resources?.capabilities ?? [];
-			if (!caps.includes("snapshots")) {
-				throw hotbedError(
-					ErrorCode.PlatformNotSupported,
-					`worker ${host} does not support workspace snapshots yet (upgrade worker)`,
-				);
-			}
+			requireCapability(row.node, host, "snapshots", "workspace snapshots");
 			const fwd = create(PrepareSnapshotRequestSchema, {
 				workspaceId: req.workspaceId,
 				fencingToken: ctrl.store.cladefs.nextFencingToken(),
@@ -1974,14 +2012,7 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 
 		async snapshotWorkspace(req) {
 			const { host, row } = workspaceOf(req.workspaceId);
-			const nv = ctrl.views().find((v) => v.node.id === row.node);
-			const caps = nv?.hb?.resources?.capabilities ?? nv?.node.resources?.capabilities ?? [];
-			if (!caps.includes("snapshots")) {
-				throw hotbedError(
-					ErrorCode.PlatformNotSupported,
-					`worker ${host} does not support workspace snapshots yet (upgrade worker)`,
-				);
-			}
+			requireCapability(row.node, host, "snapshots", "workspace snapshots");
 			const snapshotId = `snap-${newId()}`;
 			const fwd = create(SnapshotWorkspaceRequestSchema, {
 				workspaceId: req.workspaceId,
@@ -2109,14 +2140,7 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 
 		async captureWorkspaceBase(req) {
 			const { host, row } = workspaceOf(req.workspaceId);
-			const nv = ctrl.views().find((v) => v.node.id === row.node);
-			const caps = nv?.hb?.resources?.capabilities ?? nv?.node.resources?.capabilities ?? [];
-			if (!caps.includes("capture-base")) {
-				throw hotbedError(
-					ErrorCode.PlatformNotSupported,
-					`worker ${host} does not support explicit workspace base capture yet (upgrade worker)`,
-				);
-			}
+			requireCapability(row.node, host, "capture-base", "explicit workspace base capture");
 			const fwd = create(CaptureWorkspaceBaseRequestSchema, {
 				workspaceId: req.workspaceId,
 				stopCommands: req.stopCommands,
@@ -2143,6 +2167,7 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 			if (base.cell && base.cell.fencingToken === 0n) {
 				base.cell.fencingToken = fwd.fencingToken;
 			}
+			const nv = ctrl.views().find((v) => v.node.id === row.node);
 			const arch = nv?.hb?.resources?.arch ?? nv?.node.resources?.arch ?? "";
 			const recorded = ctrl.store.cladefs.recordCapturedBase(
 				row.node,
@@ -2685,6 +2710,14 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 			};
 			let target = resolveCommandTarget();
 			if (target.route.session) ctrl.store.sessions.touch(target.route.session, ctrl.now());
+			if (req.exclude.length > 0 || req.grep.length > 1) {
+				requireCapability(
+					target.nodeId,
+					target.host,
+					OUTPUT_FILTER_CAPABILITY,
+					"--exclude or more than one --grep",
+				);
+			}
 			const backfillFinished = (out: MessageShape<typeof OutputQuerySchema>) => {
 				if (out.state === CommandState.UNSPECIFIED || !out.progress) {
 					// Its worker has forgotten it, ended: history has how.

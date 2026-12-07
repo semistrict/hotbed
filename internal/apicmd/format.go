@@ -17,6 +17,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
+	"github.com/semistrict/hotbed/internal/outq"
 )
 
 // formatFuncs are the helper functions available in plain-text output templates.
@@ -173,6 +174,19 @@ var formatFuncs = template.FuncMap{
 			return "-"
 		}
 		return time.UnixMilli(ms).UTC().Format("2006-01-02T15:04:05.000Z")
+	},
+	// filter renders an OutputFilter as the flags that give it (such as
+	// "--grep 'FAIL' --tail 40"), as outq.DescribeFilter does.
+	"filter": func(v any) string {
+		b, err := json.Marshal(v)
+		if err != nil {
+			return fmt.Sprint(v)
+		}
+		var f pb.OutputFilter
+		if err := protojson.Unmarshal(b, &f); err != nil {
+			return fmt.Sprint(v)
+		}
+		return outq.DescribeFilter(&f)
 	},
 	// placementReq summarizes what a PlacementDecision asked for (e.g.
 	// "--node ubu1 --mem-low 4.0 GiB"), "any node" when unconstrained, or ""

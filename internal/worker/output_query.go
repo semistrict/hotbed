@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"regexp"
@@ -32,8 +33,75 @@ const (
 	waitedTimeout = "timeout"
 )
 
+// capOutputFilter is the capability of a worker that keeps a run's output
+// filter and reads its output by it, and takes a query's exclude and more
+// than one grep: the controller sends neither to a worker without it, which
+// would ignore them and show what they leave out.
+const capOutputFilter = "output-filter"
+
+// checkFilter is a run's filter f as the command keeps it: nil when it
+// filters nothing, refused when a query could not apply it.
+func checkFilter(f *pb.OutputFilter) (*pb.OutputFilter, error) {
+	if outq.FilterEmpty(f) {
+		return nil, nil
+	}
+	if err := outq.CheckFilter(f); err != nil {
+		return nil, filterError(err)
+	}
+	return clone(f), nil
+}
+
+// filterError is what a filter that cannot be applied says to its caller.
+func filterError(err error) *api.Error {
+	e := api.Errorf(api.CodeInvalidArgs, "%v", err)
+	if _, ok := errors.AsType[*outq.PatternError](err); ok {
+		e = e.WithSuggestion("it takes RE2 syntax (https://github.com/google/re2/wiki/Syntax)")
+	}
+	return e
+}
+
+// requestFilter is the filter req gives of its own: nil when it gives none
+// (ignore_case alone filters nothing: it widens what does).
+func requestFilter(req *pb.QueryOutputRequest) *pb.OutputFilter {
+	f := &pb.OutputFilter{
+		Grep: req.Grep, Exclude: req.Exclude, IgnoreCase: req.IgnoreCase,
+		Context: req.Context, Head: req.Head, Tail: req.Tail,
+	}
+	if outq.FilterEmpty(f) {
+		return nil
+	}
+	return f
+}
+
+// appliedFilter is the filter that answers req of a command whose run gave
+// run (nil for none): req's own, else, unless req is unfiltered, the run's,
+// its ignore_case widened by req's.
+func appliedFilter(req *pb.QueryOutputRequest, run *pb.OutputFilter) *pb.OutputFilter {
+	if own := requestFilter(req); own != nil {
+		return own
+	}
+	if req.Unfiltered || run == nil {
+		return nil
+	}
+	f := clone(run)
+	f.IgnoreCase = f.IgnoreCase || req.IgnoreCase
+	return f
+}
+
+// runFilter is the filter command id's run gave its output, logged at path:
+// as the engine has it, else as its log records it once the engine has
+// forgotten it.
+func (e *Engine) runFilter(id, path string) (*pb.OutputFilter, error) {
+	if cmd, ok := e.Command(id); ok {
+		return clone(cmd.Filter), nil
+	}
+	return cmdlog.ReadFilter(path)
+}
+
 // QueryOutput answers req of command req.Id's output (internal/outq),
-// waiting first, with until or wait, for a matching line or its end.
+// waiting first, with until or wait, for a matching line or its end. It
+// reads it filtered by the run's filter unless req is unfiltered or gives
+// a filter of its own, and says so when a filter leaves no line.
 func (e *Engine) QueryOutput(ctx context.Context, req *pb.QueryOutputRequest) (*pb.OutputQuery, error) {
 	if err := validateID(req.Id); err != nil {
 		return nil, err
@@ -41,9 +109,10 @@ func (e *Engine) QueryOutput(ctx context.Context, req *pb.QueryOutputRequest) (*
 	if req.Timestamps {
 		return nil, api.Errorf(api.CodeInvalidArgs, "timestamps is a client-only formatting option")
 	}
-	q, until, err := outputQuery(req)
-	if err != nil {
-		return nil, err
+	if own := requestFilter(req); own != nil {
+		if err := outq.CheckFilter(own); err != nil {
+			return nil, filterError(err)
+		}
 	}
 	timeout := defaultOutputWait
 	if req.TimeoutSeconds < 0 {
@@ -57,6 +126,15 @@ func (e *Engine) QueryOutput(ctx context.Context, req *pb.QueryOutputRequest) (*
 		return nil, err
 	}
 	defer done()
+	run, err := e.runFilter(req.Id, path)
+	if err != nil {
+		return nil, err
+	}
+	filter := appliedFilter(req, run)
+	q, until, err := outputQuery(req, filter)
+	if err != nil {
+		return nil, err
+	}
 	cols := e.logTTYCols(req.Id, path)
 	q.Cols = cols
 	after := req.After
@@ -94,9 +172,14 @@ func (e *Engine) QueryOutput(ctx context.Context, req *pb.QueryOutputRequest) (*
 		Lines:     ans.Lines,
 		Omitted:   ans.Omitted,
 		Waited:    waited,
+		Filter:    filter,
+		RunFilter: run,
 	}
 	if q.Grep != nil {
 		out.Matches = &ans.Matches
+	}
+	if filter != nil && len(ans.Lines) == 0 && ans.InRange > 0 && out.Omitted == "" {
+		out.Omitted = noneMatched(filter, ans.InRange, ans.Total)
 	}
 	out.TotalLines = ans.Total
 	// Read on after the lines that can no longer change: a row still being
@@ -120,37 +203,43 @@ func (e *Engine) QueryOutput(ctx context.Context, req *pb.QueryOutputRequest) (*
 	return out, nil
 }
 
-// outputQuery is req as an outq.Query, and the pattern it waits until.
-func outputQuery(req *pb.QueryOutputRequest) (outq.Query, *regexp.Regexp, error) {
-	compile := func(flag, pat string) (*regexp.Regexp, error) {
-		if pat == "" {
-			return nil, nil
-		}
+// noneMatched is what an answer says when filter left none of the inRange
+// lines it chose from (total in all): so an empty answer is never taken for
+// an output with nothing in it.
+func noneMatched(filter *pb.OutputFilter, inRange, total int64) string {
+	of := fmt.Sprintf("its %d lines", total)
+	if inRange != total {
+		of = fmt.Sprintf("the %d lines in range (%d in all)", inRange, total)
+	}
+	return fmt.Sprintf("the filter %s matched none of %s: --unfiltered reads them all; --grep, --exclude, --head or --tail filters them differently",
+		outq.DescribeFilter(filter), of)
+}
+
+// outputQuery is req, filtered by filter (nil for none), as an outq.Query,
+// and the pattern it waits until.
+func outputQuery(req *pb.QueryOutputRequest, filter *pb.OutputFilter) (outq.Query, *regexp.Regexp, error) {
+	var until *regexp.Regexp
+	if req.Until != "" {
+		pat := req.Until
 		if req.IgnoreCase {
 			pat = "(?i)" + pat
 		}
-		re, err := regexp.Compile(pat)
-		if err != nil {
-			return nil, api.Errorf(api.CodeInvalidArgs, "--%s %q is not a regular expression: %v", flag, pat, err).
-				WithSuggestion("it takes RE2 syntax (https://github.com/google/re2/wiki/Syntax)")
+		var err error
+		if until, err = regexp.Compile(pat); err != nil {
+			return outq.Query{}, nil, filterError(&outq.PatternError{Flag: "until", Pattern: req.Until, Err: err})
 		}
-		return re, nil
-	}
-	grep, err := compile("grep", req.Grep)
-	if err != nil {
-		return outq.Query{}, nil, err
-	}
-	until, err := compile("until", req.Until)
-	if err != nil {
-		return outq.Query{}, nil, err
 	}
 	q := outq.Query{
-		Grep: grep, Context: int(req.Context),
-		Head: int(req.Head), Tail: int(req.Tail),
 		From: req.From, To: req.To, After: req.After,
 		SinceOffset: -1,
 		Raw:         req.Raw,
 		Max:         int(req.MaxLines),
+	}
+	if err := q.ApplyFilter(filter, false); err != nil {
+		return outq.Query{}, nil, filterError(err)
+	}
+	if q.Max == 0 {
+		q.Max = outq.FilterMax(filter)
 	}
 	if err := q.Check(); err != nil {
 		return outq.Query{}, nil, api.Errorf(api.CodeInvalidArgs, "%v", err)

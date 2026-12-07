@@ -558,16 +558,18 @@ service WorkspaceService {
   // of lines, its head or tail, or what came after a line already read;
   // with until, it first waits for a matching line or the command's end.
   // Every output is kept whole, so nothing need be filtered as it runs:
-  // read what matters once it does. Each answer is bounded and says what
-  // it left out.
+  // a run given a filter (RunCommandRequest.filter) is read filtered by it
+  // unless the query is unfiltered or gives a filter of its own. Each
+  // answer is bounded and says what it left out, and what its filter
+  // matched none of.
   rpc QueryOutput(QueryOutputRequest) returns (OutputQuery) {
     option idempotency_level = IDEMPOTENT;
     option (command) = {
       name: "output"
-      help: "Read, search, or wait on a command's output (live or finished), settled or raw."
+      help: "Read, search, or wait on a command's output (live or finished), settled or raw, filtered by its run's filter unless --unfiltered."
       read_only: true
       waits: true
-      format: "{{range .lines}}{{pad 6 .number}}{{if .match}}: {{else}}  {{end}}{{.text}}\n{{end}}[{{.commandId}} {{state .state}}{{with .exitCode}} exit {{.}}{{end}}{{with .progress}} · {{progress .}}{{end}} · {{or .totalLines 0}} lines{{with .matches}} · {{.}} matching{{end}}{{with .waited}} · wait {{.}}{{end}}{{with .nextLine}} · next --after {{.}}{{end}}]{{with .omitted}}\n[{{.}}]{{end}}"
+      format: "{{range .lines}}{{pad 6 .number}}{{if .match}}: {{else}}  {{end}}{{.text}}\n{{end}}[{{.commandId}} {{state .state}}{{with .exitCode}} exit {{.}}{{end}}{{with .progress}} · {{progress .}}{{end}} · {{or .totalLines 0}} lines{{with .matches}} · {{.}} matching{{end}}{{with .waited}} · wait {{.}}{{end}}{{with .nextLine}} · next --after {{.}}{{end}}]{{with .filter}}\n[filter: {{filter .}}{{if $.runFilter}}{{if eq (filter .) (filter $.runFilter)}} (the run's; --unfiltered for all){{else}} (the run's: {{filter $.runFilter}}){{end}}{{end}}]{{else}}{{with .runFilter}}\n[unfiltered (the run's filter: {{filter .}})]{{end}}{{end}}{{with .omitted}}\n[{{.}}]{{end}}"
     };
   }
   // DetachCommand lets an attached command run on with no one following
@@ -696,7 +698,7 @@ message Resources {
   // reads from kernel (a Mac's is "Darwin <release>").
   string os = 10;
   // Optional feature capabilities advertised by this worker build (e.g.
-  // "snapshots", "http-proxy", "live-migrate") so the controller never sends
+  // "snapshots", "http-proxy", "live-migrate", "output-filter") so the controller never sends
   // features an older worker build would silently ignore during rolling deploys.
   repeated string capabilities = 11;
   // Host CPU vendor string (e.g. "AuthenticAMD", "GenuineIntel", "Apple") used
@@ -2469,6 +2471,8 @@ message Command {
   // Latest live status text and completion percentage reported by the command
   // via HOTBED_PROGRESS_URL.
   CommandProgress progress = 39;
+  // What of its output is shown (RunCommandRequest.filter); unset for all of it.
+  OutputFilter filter = 40;
 }
 
 // A command that ended, as history keeps it.
@@ -2520,6 +2524,8 @@ message FinishedCommand {
   string description = 29;
   // Last reported progress before the command ended, if any.
   CommandProgress progress = 30;
+  // What of its output is shown, as Command.filter.
+  OutputFilter filter = 31;
 }
 
 message RunCommandRequest {
@@ -2574,6 +2580,37 @@ message RunCommandRequest {
     name: "description"
     short: "d"
   }];
+  // What of its output is shown: its whole output is kept all the same.
+  OutputFilter filter = 18 [(param) = {flatten: true}];
+}
+
+// A filter of a command's output, given beside the command rather than
+// piped inside it: the command runs as written and its whole output is
+// kept, and what reads the output shows it filtered (the run's attached
+// output and the lines it prints as it ends, hotbed output and the output
+// MCP tool, the cockpit). Reading it unfiltered, or filtered differently,
+// reads the kept output again, so a filter that missed costs a re-read,
+// never a rerun. It never changes whether the command passed.
+//
+// It is RE2 patterns the worker that keeps the output applies, not a shell
+// pipeline: a pipeline would run the agent's code on the worker's host,
+// outside the workspace's VM, or else need the workspace, which a
+// throwaway run's end takes with it (dead-ends/shell-output-filters.md).
+message OutputFilter {
+  // Only lines matching one of these RE2 regular expressions, with
+  // --context lines around each. Repeatable.
+  repeated string grep = 1;
+  // Not lines matching one of these RE2 regular expressions, as grep -v:
+  // never shown, as matches or as context. Repeatable.
+  repeated string exclude = 2;
+  // Match grep and exclude ignoring case.
+  bool ignore_case = 3 [(param) = {name: "ignore-case"}];
+  // Lines of context around each grep match.
+  int32 context = 4;
+  // Only the first N lines (or, with grep, matches).
+  int32 head = 5;
+  // Only the last N lines (or, with grep, matches).
+  int32 tail = 6;
 }
 
 // Whether a command runs in a terminal (a pseudo-terminal), as in a
@@ -2613,19 +2650,21 @@ message QueryOutputRequest {
     positional: true
     required: true
   }];
-  // Only lines matching this RE2 regular expression, with --context lines
-  // around each.
-  string grep = 2 [(param) = {short: "g"}];
-  // Match grep and until ignoring case.
+  // Only lines matching one of these RE2 regular expressions, with
+  // --context lines around each. Repeatable. Grep, exclude, context, head
+  // and tail are a filter of the output (OutputFilter): giving any of them
+  // reads it filtered so instead of by the run's own filter.
+  repeated string grep = 2 [(param) = {short: "g"}];
+  // Match grep, exclude and until ignoring case.
   bool ignore_case = 3 [(param) = {
     short: "i"
     name: "ignore-case"
   }];
   // Lines of context around each grep match.
   int32 context = 4 [(param) = {short: "C"}];
-  // Its first N lines.
+  // Its first N lines (or, with grep, matches).
   int32 head = 5;
-  // Its last N lines.
+  // Its last N lines (or, with grep, matches).
   int32 tail = 6 [(param) = {short: "n"}];
   // Lines from this line number on (1 is the first).
   int64 from = 7;
@@ -2656,6 +2695,12 @@ message QueryOutputRequest {
     short: "t"
     local: true
   }];
+  // Not lines matching one of these RE2 regular expressions, as grep -v:
+  // never shown, as matches or as context. Repeatable.
+  repeated string exclude = 17;
+  // Not by the run's own filter (hotbed run --grep and the like): all of
+  // its output, or filtered by grep, exclude, head or tail as given.
+  bool unfiltered = 18;
 }
 
 // A line of a command's output.
@@ -2699,6 +2744,11 @@ message OutputQuery {
   // Latest live status and progress reported by the command via
   // HOTBED_PROGRESS_URL, if any.
   CommandProgress progress = 12;
+  // The filter this answer applied: the request's, or else the run's own;
+  // unset when it applied none.
+  OutputFilter filter = 13;
+  // The run's own filter, when it has one, applied or not.
+  OutputFilter run_filter = 14;
 }
 
 message DetachCommandRequest {

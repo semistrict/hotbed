@@ -33,7 +33,8 @@ hotbed run -- go vet ./...                       # quick work: placed on a node,
                                                  # (125 if still running after 2 min: left running, detached; see run)
 hotbed run --detach -d "cargo nextest suite" --mem 8G -- cargo nextest run  # long work: describe it, say what it needs, and report live progress via $HOTBED_PROGRESS_URL
 hotbed poll                                      # what happened since the last poll: commands ended, answers, reviews (up to 2 min)
-hotbed output CMD --grep 'FAIL|panicked' -C 3    # read its output, kept whole: never filter a run's output as it runs
+hotbed run --grep 'FAIL|panicked|test result' --tail 40 -- cargo test   # want a summary back? give hotbed the filter: never pipe through rg/head inside the command
+hotbed output CMD --grep 'FAIL|panicked' -C 3    # read its output, kept whole: --unfiltered for all of a filtered run's
 hotbed session end                               # ends session and reminds you to save any lessons learned
 ```
 
@@ -211,13 +212,26 @@ workers keep running meanwhile, and what happened reaches `poll` once the contro
   it. Past `--max-output` (default **32K** to a terminal; all of it when stdout is a pipe or file;
   `0` for all) its output stops printing as it runs;
   its last lines print as it ends. Either way **all of it is kept**: read it with `hotbed output`.
-  So **never pipe a run through `grep`, `tail` or `head`**: what you filter out is what you need
-  when it fails. **Write test results to stdout, not `/tmp` files**: once an attached run detaches
+  **Write test results to stdout, not `/tmp` files**: once an attached run detaches
   after 2 min (exit 125), a follow-up `hotbed run` may land in another VM or workspace whose `/tmp`
   is gone — read the detached run with `hotbed output CMD --wait` instead (for long suites, start
   with `--detach -d '...' --mem 8G` and wait with `hotbed output CMD --wait --timeout N`). An
   attached run is admitted ahead of detached work and charged little memory (512 MiB, or what it
   holds): the fast lane.
+- **Filters: give hotbed the filter, never put it in the command.** `hotbed run --grep 'FAIL|panicked'
+  --tail 40 -- bazel test //...` runs the command as written, keeps **all** of its output, and shows
+  it filtered: an attached run prints what the filter shows as it ends, pauses or detaches (nothing
+  as it runs), then `filter … · N of its M lines matched`; `hotbed output CMD`, the `output` MCP
+  tool and the cockpit read it filtered by default. The filter never changes the exit status, and
+  one that matches nothing says `the filter … matched none of its M lines` rather than look empty.
+  Flags: `--grep RE` (RE2, repeatable: any of them), `--exclude RE` (repeatable, as `grep -v`:
+  never shown, as matches or context), `-i`, `--context N` (`-C`), and `--head N` or `--tail N`
+  (`-n`; with `--grep`, the first or last N matches). A filter that missed costs a re-read, never a
+  rerun: `hotbed output CMD --unfiltered`, or `hotbed output CMD --grep OTHER`.
+  **Never** write `hotbed run -- bash -c 'cmd 2>&1 | rg FAIL | head -30'`: what the pipe drops is
+  gone, and a pattern that misses (the tool's format differs) leaves an empty, "successful" run to
+  repeat. `hotbed run` warns when it sees a command piping its output through `grep`, `rg`, `head`
+  or `tail` like this. Scheduled commands take the same flags (`hotbed schedule add … --grep …`).
 - `--detach` is for **long** work and dev servers: it prints the command (with its ID) as an
   envelope and returns at once. It requires `--description` (`-d`, a short single-line description
   of what it does, displayed in `ps`, `poll`, and the cockpit and used to generate the command's
@@ -321,8 +335,12 @@ for it as written). Every answer is bounded (`--max`, default 200 lines), number
 says what it left out and how to get it; it ends with the command's state and the line to read on
 `--after`:
 
-- `--grep PATTERN -C 3` (RE2, `-i` to ignore case): the matching lines with context; `--head N` /
-  `--tail N` take the first or last N matches.
+- A run given a filter (`hotbed run --grep …`) reads filtered by it, its footer naming it
+  (`[filter: … (the run's; --unfiltered for all)]`); `--unfiltered` reads all of it, and any of
+  `--grep`, `--exclude`, `-C`, `--head`, `--tail` filters it your way instead of the run's.
+- `--grep PATTERN -C 3` (RE2, repeatable: any of them; `-i` to ignore case): the matching lines with
+  context; `--exclude PATTERN` (repeatable) drops lines; `--head N` / `--tail N` take the first or
+  last N matches.
 - `--tail N`, `--head N`, `--from N --to M`: lines by place (the default is its last lines).
 - `--after N`: only what came after line N (each answer's `next --after N`).
 - `--until PATTERN --timeout 600`: first wait for a line matching it (or the command's end), then
@@ -333,7 +351,8 @@ says what it left out and how to get it; it ends with the command's state and th
 `hotbed detach CMD` lets an attached command run on with no one waiting (as `run` does after
 `--wait`); `hotbed send CMD TEXT` types into one run with `--tty` (a newline follows unless
 `--no-newline`). The cockpit's command page shows the output as lines and, for one in a
-terminal, the terminal itself.
+terminal, the terminal itself; for a run given a filter it opens on **Filtered** (what the filter
+shows, the filter named), beside **All lines**.
 
 ## Getting files out: workspace download
 

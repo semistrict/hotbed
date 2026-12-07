@@ -164,6 +164,10 @@ func (e *Engine) Exec(ctx context.Context, req *pb.RunCommandRequest) (*pb.Comma
 	if err != nil {
 		return nil, err
 	}
+	filter, err := checkFilter(req.Filter)
+	if err != nil {
+		return nil, err
+	}
 	now := e.nowMs()
 	c := e.newCommand(&pb.CommandRecord{
 		Command: &pb.Command{
@@ -173,7 +177,7 @@ func (e *Engine) Exec(ctx context.Context, req *pb.RunCommandRequest) (*pb.Comma
 			State:       queued, QueuedAt: now, Limits: limits, Attached: req.Attached,
 			SessionId: w.ws().SessionId, Bench: req.Bench, Repo: req.Repo,
 			VmCpus: req.VmCpus, VmMemoryBytes: req.VmMemoryBytes,
-			Tty: tty, TtyInput: ttyInput, Estimate: estimate,
+			Tty: tty, TtyInput: ttyInput, Estimate: estimate, Filter: filter,
 			Placement: clone(req.Placement),
 			Runtime:   e.workspaceRuntime(w),
 			Timeline:  []*pb.CommandEvent{{At: now, What: "queued", Detail: "by " + w.ws().Agent}},
@@ -1226,6 +1230,7 @@ func (e *Engine) admit(ctx context.Context) {
 		cmdID := c.cmd().Id
 		isBench := c.cmd().Bench
 		isTTY := c.cmd().Tty
+		outFilter := c.cmd().Filter
 		logPath, _ := e.logPath(cmdID)
 		if w, ok := e.workspaces[c.runtimeTarget()]; ok && inGuest {
 			w.vmUsed = true
@@ -1336,6 +1341,12 @@ func (e *Engine) admit(ctx context.Context) {
 			}
 			if isTTY && logPath != "" {
 				_ = cmdlog.WriteTTYCols(logPath, settle.ScreenCols)
+			}
+			if outFilter != nil && logPath != "" {
+				// Queries read it filtered after the engine forgets the command.
+				if werr := cmdlog.WriteFilter(logPath, outFilter); werr != nil {
+					slog.Warn("record a command's output filter", "command", cmdID, "err", werr)
+				}
 			}
 			startCall := time.Now()
 			err = x.Start(ctx, l)
@@ -2568,7 +2579,7 @@ func (e *Engine) endBy(c *command, state pb.CommandState, code *int32, why strin
 		ColdSeconds: cmd.ColdSeconds, PeakMemoryBytes: c.rec.PeakMemoryBytes, Parks: c.rec.Parks,
 		SessionId: cmd.SessionId, Reason: why, Bench: cmd.Bench, Runtime: e.commandRuntime(c),
 		Samples: cmd.Samples, Estimate: clone(cmd.Estimate), Placement: clone(cmd.Placement),
-		Description: cmd.Description, Progress: clone(cmd.Progress),
+		Description: cmd.Description, Progress: clone(cmd.Progress), Filter: clone(cmd.Filter),
 	}
 	if len(cmd.Interventions) > 0 {
 		f.Interventions = make([]*pb.CommandIntervention, len(cmd.Interventions))

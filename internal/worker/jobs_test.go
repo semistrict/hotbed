@@ -62,7 +62,7 @@ func texts(q *pb.OutputQuery) []string {
 
 func TestQueryOutput(t *testing.T) {
 	e := jobEngine(t, "c-q", "compile a\n\x1b[31merror\x1b[0m: one\ncompile b\n")
-	q, err := e.QueryOutput(t.Context(), &pb.QueryOutputRequest{Id: "c-q", Grep: "^error", Context: 1})
+	q, err := e.QueryOutput(t.Context(), &pb.QueryOutputRequest{Id: "c-q", Grep: []string{"^error"}, Context: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,7 +72,7 @@ func TestQueryOutput(t *testing.T) {
 	if q.State != running || q.TotalBytes == 0 {
 		t.Errorf("state %v, %d bytes; want running and its log's size", q.State, q.TotalBytes)
 	}
-	if _, err := e.QueryOutput(t.Context(), &pb.QueryOutputRequest{Id: "c-q", Grep: "("}); api.CodeOf(err) != api.CodeInvalidArgs {
+	if _, err := e.QueryOutput(t.Context(), &pb.QueryOutputRequest{Id: "c-q", Grep: []string{"("}}); api.CodeOf(err) != api.CodeInvalidArgs {
 		t.Errorf("a bad pattern: %v, want INVALID_ARGS", err)
 	}
 	if _, err := e.QueryOutput(t.Context(), &pb.QueryOutputRequest{Id: "c-q", Head: 1, Tail: 1}); api.CodeOf(err) != api.CodeInvalidArgs {

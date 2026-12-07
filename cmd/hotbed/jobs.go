@@ -18,6 +18,7 @@ import (
 	"github.com/semistrict/hotbed/internal/api"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/gen/hotbed/v1/hotbedv1connect"
+	"github.com/semistrict/hotbed/internal/outq"
 	"github.com/semistrict/hotbed/internal/shell"
 )
 
@@ -262,6 +263,31 @@ func printTail(ctx context.Context, wk workerClients, id string, w io.Writer) er
 		return err
 	}
 	return nil
+}
+
+// printFiltered prints command id's output as its run's filter shows it,
+// what the filter matched (or that it matched none), and how to read the
+// rest: the run's output having been held back as it ran.
+func printFiltered(ctx context.Context, wk workerClients, id string, w io.Writer) error {
+	q, err := wk.calls.QueryOutput(ctx, &pb.QueryOutputRequest{Id: id})
+	if err != nil {
+		return err
+	}
+	var b bytes.Buffer
+	for _, l := range q.Lines {
+		fmt.Fprintln(&b, l.Text)
+	}
+	shown := fmt.Sprintf("%d of its %d lines shown", len(q.Lines), q.TotalLines)
+	if q.Matches != nil {
+		shown = fmt.Sprintf("%d of its %d lines matched", *q.Matches, q.TotalLines)
+	}
+	fmt.Fprintf(&b, "[hotbed: filter %s · %s]\n", outq.DescribeFilter(q.Filter), shown)
+	if q.Omitted != "" {
+		fmt.Fprintf(&b, "[hotbed: %s]\n", q.Omitted)
+	}
+	fmt.Fprintf(&b, "[hotbed: all %d lines are kept: hotbed output %s --unfiltered reads them, or --grep PATTERN filters them differently]\n", q.TotalLines, id)
+	_, err = w.Write(b.Bytes())
+	return err
 }
 
 // detachedHelp is what a run says when it left its command running.

@@ -30,6 +30,8 @@ type Query struct {
 	// Grep selects the lines it matches, with Context lines around each.
 	Grep    *regexp.Regexp
 	Context int
+	// Exclude drops the lines it matches, as matches and as context.
+	Exclude *regexp.Regexp
 	// Head and Tail take the first or last N lines (or, with Grep, matches).
 	Head, Tail int
 	// From and To bound the lines by number (0 for no bound); After takes
@@ -55,6 +57,9 @@ type Answer struct {
 	// (raw), which a program still writing may yet redraw.
 	Final   int64
 	Matches int64 // lines in range that Grep matched
+	// InRange is how many lines are in the range asked for, before Exclude
+	// and Grep: what a filter that left none had to choose from.
+	InRange int64
 	Omitted string
 }
 
@@ -241,6 +246,12 @@ func (q *Query) inRange(n, sinceLine int64) bool {
 	return true
 }
 
+// kept says whether line n, text, is one q may show: in range and not
+// excluded.
+func (q *Query) kept(n int64, text string, sinceLine int64) bool {
+	return q.inRange(n, sinceLine) && (q.Exclude == nil || !q.Exclude.MatchString(text))
+}
+
 // Run answers q of src.
 func Run(src Source, q Query) (Answer, error) {
 	return RunTimed(untimed(src), q)
@@ -274,8 +285,13 @@ func (q *Query) plain(src TimedSource) (Answer, error) {
 	take := min(want, max)
 	var picked []*pb.OutputLine
 	var inRange int64
+	var all int64
 	total, final, err := q.lines(src, func(n int64, text string, ts int64, sinceLine int64) {
 		if !q.inRange(n, sinceLine) {
+			return
+		}
+		all++
+		if q.Exclude != nil && q.Exclude.MatchString(text) {
 			return
 		}
 		inRange++
@@ -292,7 +308,7 @@ func (q *Query) plain(src TimedSource) (Answer, error) {
 	if err != nil {
 		return Answer{}, err
 	}
-	a := Answer{Lines: picked, Total: total, Final: final}
+	a := Answer{Lines: picked, Total: total, Final: final, InRange: all}
 	if left := inRange - int64(len(picked)); left > 0 {
 		// The answer's bound, not what was asked, left lines out.
 		capped := take == max && want >= max
@@ -330,9 +346,13 @@ func (q *Query) grep(src TimedSource) (Answer, error) {
 	}
 	// First pass: which matches to show, and how many there are.
 	var chosen []int64
-	var matches int64
+	var matches, all int64
 	total, final, err := q.lines(src, func(n int64, text string, _ int64, sinceLine int64) {
-		if !q.inRange(n, sinceLine) || !q.Grep.MatchString(text) {
+		if !q.inRange(n, sinceLine) {
+			return
+		}
+		all++
+		if !q.kept(n, text, sinceLine) || !q.Grep.MatchString(text) {
 			return
 		}
 		matches++
@@ -356,7 +376,7 @@ func (q *Query) grep(src TimedSource) (Answer, error) {
 	if err != nil {
 		return Answer{}, err
 	}
-	a := Answer{Total: total, Final: final, Matches: matches}
+	a := Answer{Total: total, Final: final, Matches: matches, InRange: all}
 	if len(chosen) == 0 {
 		return a, nil
 	}
@@ -374,8 +394,8 @@ func (q *Query) grep(src TimedSource) (Answer, error) {
 		if ci == len(chosen) || n < chosen[ci]-int64(q.Context) {
 			return
 		}
-		if !q.inRange(n, sinceLine) && !isMatch[n] {
-			// Context stops at the range's edge.
+		if !isMatch[n] && !q.kept(n, text, sinceLine) {
+			// Context stops at the range's edge, and shows no line excluded.
 			return
 		}
 		if len(a.Lines) == max {

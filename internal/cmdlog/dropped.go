@@ -43,14 +43,19 @@ func ReadDropped(path string) (Dropped, error) {
 	return d, nil
 }
 
-// Remove removes the log at path and its sidecar records (.dropped, .ts, .tty).
+// Sidecars are the suffixes of the records a log at path keeps beside it,
+// at path+suffix: what it dropped, when each chunk came, its terminal's
+// width, its run's filter.
+var Sidecars = []string{".dropped", ".ts", ".tty", ".filter"}
+
+// Remove removes the log at path and its sidecar records (Sidecars).
 func Remove(path string) error {
 	err := os.Remove(path)
 	if errors.Is(err, os.ErrNotExist) {
 		err = nil
 	}
-	for _, sidecar := range []string{droppedPath(path), tsPath(path), ttyPath(path)} {
-		if serr := os.Remove(sidecar); serr != nil && !errors.Is(serr, os.ErrNotExist) {
+	for _, suffix := range Sidecars {
+		if serr := os.Remove(path + suffix); serr != nil && !errors.Is(serr, os.ErrNotExist) {
 			err = errors.Join(err, serr)
 		}
 	}

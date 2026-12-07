@@ -113,19 +113,23 @@ func (e *Engine) pruneLogsTo(keep time.Duration, budget int64) {
 }
 
 // leftover says whether the logs dir's entry name, of those in names, is
-// left by what did not finish: a log's dropped record whose log is gone, or,
-// an hour on, a record half written or a check of the filesystem.
+// left by what did not finish, an hour on: a log's sidecar record whose log
+// is gone, a record half written, or a check of the filesystem. A sidecar
+// gets the hour too because it may be written before its log's first byte:
+// a VM command's log begins as its guest streams, after its terminal's
+// width and its filter are recorded.
 func (e *Engine) leftover(name string, names map[string]bool, ent os.DirEntry) bool {
-	if log, ok := strings.CutSuffix(name, ".log.dropped"); ok {
-		return !names[log+".log"]
+	sidecar := false
+	for _, suffix := range cmdlog.Sidecars {
+		if log, ok := strings.CutSuffix(name, ".log"+suffix); ok {
+			if names[log+".log"] {
+				return false
+			}
+			sidecar = true
+			break
+		}
 	}
-	if log, ok := strings.CutSuffix(name, ".log.ts"); ok {
-		return !names[log+".log"]
-	}
-	if log, ok := strings.CutSuffix(name, ".log.tty"); ok {
-		return !names[log+".log"]
-	}
-	if !strings.Contains(name, ".log.dropped.") && !strings.HasPrefix(name, ".punch-check.") {
+	if !sidecar && !strings.Contains(name, ".log.dropped.") && !strings.HasPrefix(name, ".punch-check.") {
 		return false
 	}
 	info, err := ent.Info()

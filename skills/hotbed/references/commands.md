@@ -377,18 +377,18 @@ List a session's commands, live and just ended (-p for a project, --all for ever
 
 ### `hotbed output ID`
 
-Read, search, or wait on a command's output (live or finished), settled or raw.
+Read, search, or wait on a command's output (live or finished), settled or raw, filtered by its run's filter unless --unfiltered.
 
 *MCP tool: `output` · waits (no short deadline)*
 
 | Argument / Flag | Env | Help |
 | --- | --- | --- |
 | `ID` |  | The command's ID. |
-| `-g`, `--grep` |  | Only lines matching this RE2 regular expression, with --context lines around each. |
-| `-i`, `--ignore-case` |  | Match grep and until ignoring case. |
+| `-g`, `--grep` |  | Only lines matching one of these RE2 regular expressions, with --context lines around each. Repeatable. Grep, exclude, context, head and tail are a filter of the output (OutputFilter): giving any of them reads it filtered so instead of by the run's own filter. |
+| `-i`, `--ignore-case` |  | Match grep, exclude and until ignoring case. |
 | `-C`, `--context` |  | Lines of context around each grep match. |
-| `--head` |  | Its first N lines. |
-| `-n`, `--tail` |  | Its last N lines. |
+| `--head` |  | Its first N lines (or, with grep, matches). |
+| `-n`, `--tail` |  | Its last N lines (or, with grep, matches). |
 | `--from` |  | Lines from this line number on (1 is the first). |
 | `--to` |  | Lines up to and including this line number. |
 | `--after` |  | Only lines after this line number: what came since an earlier answer's next line. |
@@ -399,6 +399,8 @@ Read, search, or wait on a command's output (live or finished), settled or raw.
 | `--raw` |  | Lines as written, escape sequences and redraws included, not settled. |
 | `--max` |  | At most this many lines in the answer (default 200, at most 5000). |
 | `-t`, `--timestamps` |  | Prefix each line with the local time it was received (HH:MM:SS.mmm) in plain-text output. JSON output always includes received_at. |
+| `--exclude` |  | Not lines matching one of these RE2 regular expressions, as grep -v: never shown, as matches or as context. Repeatable. |
+| `--unfiltered` |  | Not by the run's own filter (hotbed run --grep and the like): all of its output, or filtered by grep, exclude, head or tail as given. |
 
 ## `detach`
 
@@ -475,6 +477,12 @@ Schedule a command, or replace the scheduled command of that name. Each run gets
 | `--mem` |  | Memory it holds at its peak, such as 10G: reserved for it as it is admitted. |
 | `--no-capture` |  | Opt this command out of triggering an auto-capture of its workspace as the project's shared base. |
 | `-d`, `--description` |  | Short text description of what this command does (required for detached / long-running commands; also used to generate a readable command ID slug). |
+| `--grep` |  | Only lines matching one of these RE2 regular expressions, with --context lines around each. Repeatable. |
+| `--exclude` |  | Not lines matching one of these RE2 regular expressions, as grep -v: never shown, as matches or as context. Repeatable. |
+| `--ignore-case` |  | Match grep and exclude ignoring case. |
+| `--context` |  | Lines of context around each grep match. |
+| `--head` |  | Only the first N lines (or, with grep, matches). |
+| `--tail` |  | Only the last N lines (or, with grep, matches). |
 | `--paused` |  | Add it paused. |
 | `-p`, `--project` | `HOTBED_PROJECT` | The project its runs' sessions work on: the one named when it was added (default: HOTBED_PROJECT), or else the one that holds its repo. |
 

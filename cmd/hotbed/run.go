@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/semistrict/hotbed/internal/api"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/gitops"
+	"github.com/semistrict/hotbed/internal/outq"
 	"github.com/semistrict/hotbed/internal/worker"
 )
 
@@ -28,6 +30,75 @@ type commandFlags struct {
 	VMCPUs      int      `name:"vm-cpus" help:"vCPUs its VM's guest sees (default: all usable host CPUs, up to 32 on Firecracker). It sizes the VM only: admission goes by what commands are measured to use. vm runtime only."`
 	VMMem       string   `name:"vm-mem" default:"0" help:"Memory its VM's guest sees, such as 16G (default: all usable host RAM). It sizes the VM only, as --vm-cpus does. vm runtime only."`
 	Description string   `name:"description" short:"d" help:"Short text description of what this command does (required for --detach / long-running commands; displayed in ps/poll/cockpit and used to generate the command's ID slug)."`
+}
+
+// filterFlags are a run's output filter (pb.OutputFilter), given beside
+// the command, never piped inside it: the command runs as written, all of
+// its output is kept, and what reads it shows it filtered.
+type filterFlags struct {
+	Grep       []string `short:"g" sep:"none" help:"Show only the lines of its output matching this RE2 regular expression (repeatable: any of them), with --context lines around each. All of its output is kept: hotbed output ID --unfiltered reads it, or filters it again."`
+	Exclude    []string `sep:"none" help:"Never show the lines of its output matching this RE2 regular expression, as matches or context (repeatable), as grep -v."`
+	IgnoreCase bool     `name:"ignore-case" short:"i" help:"Match --grep and --exclude ignoring case."`
+	Context    int      `short:"C" help:"Lines of context to show around each --grep match."`
+	Head       int      `help:"Show only the first N lines of its output (or, with --grep, matches)."`
+	Tail       int      `short:"n" help:"Show only the last N lines of its output (or, with --grep, matches)."`
+}
+
+// filter is the filter the flags give; nil for none.
+func (f filterFlags) filter() (*pb.OutputFilter, error) {
+	out := &pb.OutputFilter{
+		Grep: f.Grep, Exclude: f.Exclude, IgnoreCase: f.IgnoreCase,
+		Context: int32(f.Context), Head: int32(f.Head), Tail: int32(f.Tail),
+	}
+	if outq.FilterEmpty(out) {
+		if f.IgnoreCase {
+			return nil, api.Errorf(api.CodeInvalidArgs, "--ignore-case widens --grep and --exclude: give one")
+		}
+		return nil, nil
+	}
+	if err := outq.CheckFilter(out); err != nil {
+		return nil, api.Errorf(api.CodeInvalidArgs, "%v", err).
+			WithSuggestion("--grep and --exclude take RE2 regular expressions (https://github.com/google/re2/wiki/Syntax); --head and --tail one count")
+	}
+	return out, nil
+}
+
+// args are the flags that give the filter again, for a command line to
+// copy.
+func (f filterFlags) args() []string {
+	var parts []string
+	for _, g := range f.Grep {
+		parts = append(parts, "--grep", g)
+	}
+	for _, x := range f.Exclude {
+		parts = append(parts, "--exclude", x)
+	}
+	if f.IgnoreCase {
+		parts = append(parts, "-i")
+	}
+	for _, n := range []struct {
+		flag string
+		v    int
+	}{{"--context", f.Context}, {"--head", f.Head}, {"--tail", f.Tail}} {
+		if n.v != 0 {
+			parts = append(parts, n.flag, strconv.Itoa(n.v))
+		}
+	}
+	return parts
+}
+
+// warnEmbeddedFilter says, when the command pipes its own output through
+// grep, rg, head or tail inside a shell script, to give hotbed the filter
+// instead: what such a pipe drops is gone, and one that misses leaves an
+// empty output and a rerun. The command still runs as written.
+func warnEmbeddedFilter(stderr io.Writer, args []string) {
+	tools := outq.EmbeddedFilters(args)
+	if len(tools) == 0 {
+		return
+	}
+	fmt.Fprintf(stderr, "hotbed: warning: the command pipes its output through %s inside its script: what that drops is gone for good, and a pattern that misses leaves nothing to read but a rerun. "+
+		"Run the command bare and give hotbed the filter: hotbed run --grep PATTERN [--exclude PATTERN] [--tail N] -- CMD (all of its output is kept: hotbed output ID --unfiltered)\n",
+		strings.Join(slices.Compact(tools), ", "))
 }
 
 // The time limits of an attached hotbed run, unless it says otherwise: the
@@ -237,6 +308,7 @@ type runCmd struct {
 	ReadyTimeout string `name:"ready-timeout" default:"2m" help:"How long --ready and --ready-port wait at most."`
 	commandFlags
 	placementFlags
+	filterFlags
 }
 
 func (c *runCmd) SetDashArgs(args []string) (before []string) {
@@ -271,6 +343,14 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 	if c.ReadyPort && c.Port == 0 {
 		return 0, false, api.Errorf(api.CodeInvalidArgs, "--ready-port waits for --port: give the port it listens on")
 	}
+	if req.Filter, err = c.filter(); err != nil {
+		return 0, false, err
+	}
+	if req.Filter != nil && c.MaxOutput != "" {
+		return 0, false, api.Errorf(api.CodeInvalidArgs, "--max-output bounds unfiltered output as it prints: a filtered run prints what its filter shows as it ends").
+			WithSuggestion("drop --max-output, or the filter")
+	}
+	warnEmbeddedFilter(d.stderr, req.Args)
 	if c.ResumeCapture != "" {
 		if c.NoCapture || c.Bench || c.Fresh || c.FromSnapshot != "" {
 			return 0, false, api.Errorf(api.CodeInvalidArgs, "--resume-capture cannot be combined with --no-capture, --bench, --fresh, or --from-snapshot")
@@ -422,12 +502,26 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 		fmt.Fprintf(d.stderr, "hotbed: %s running in %s on %s (%shotbed stop -s %s %s)\n", cmd.Id, where, ws.Node, capSuffix, session, cmd.Id)
 	}
 	out := &outputBudget{w: d.stdout, stderr: d.stderr, cmdID: cmd.Id, limit: maxOutput}
-	code, detached, err := attachFor(ctx, w, cmd.Id, session, wait, out, d.stderr)
-	if out.held > 0 && (err == nil || detached) {
+	var sink io.Writer = out
+	if req.Filter != nil {
+		// Followed all the same: an attached command stops when no one does.
+		sink = io.Discard
+		fmt.Fprintf(d.stderr, "hotbed: %s's output is filtered (%s): what the filter shows prints as it ends, pauses or detaches; all of it is kept (hotbed output %s --unfiltered)\n",
+			cmd.Id, outq.DescribeFilter(req.Filter), cmd.Id)
+	}
+	code, detached, err := attachFor(ctx, w, cmd.Id, session, wait, sink, d.stderr)
+	if err == nil || detached {
 		tctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
-		if terr := printTail(tctx, w, cmd.Id, d.stdout); terr != nil {
-			fmt.Fprintf(d.stderr, "hotbed: could not read %s's last lines: %v; hotbed output %s reads them\n", cmd.Id, api.FromConnect(terr), cmd.Id)
+		switch {
+		case req.Filter != nil:
+			if terr := printFiltered(tctx, w, cmd.Id, d.stdout); terr != nil {
+				fmt.Fprintf(d.stderr, "hotbed: could not read %s's filtered output: %v; hotbed output %s reads it\n", cmd.Id, api.FromConnect(terr), cmd.Id)
+			}
+		case out.held > 0:
+			if terr := printTail(tctx, w, cmd.Id, d.stdout); terr != nil {
+				fmt.Fprintf(d.stderr, "hotbed: could not read %s's last lines: %v; hotbed output %s reads them\n", cmd.Id, api.FromConnect(terr), cmd.Id)
+			}
 		}
 	}
 	if detached {
@@ -500,6 +594,9 @@ func formatCaptureResumeCmd(c *runCmd, capID string, args []string) string {
 	}
 	for _, e := range c.Env {
 		parts = append(parts, "--env", shellQuoteArg(e))
+	}
+	for _, a := range c.filterFlags.args() {
+		parts = append(parts, shellQuoteArg(a))
 	}
 	if len(args) > 0 {
 		parts = append(parts, "--")

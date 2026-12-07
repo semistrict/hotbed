@@ -50,7 +50,8 @@ func logsLeft(t *testing.T, e *Engine) []string {
 
 // Logs of forgotten commands go after their retention, and the oldest
 // past the budget; a command the engine still has keeps its log however
-// old, and a pruned log's reader hears why it is gone.
+// old, and a pruned log's reader hears why it is gone. A sidecar whose log
+// is gone goes an hour on: one may be written before its log begins.
 func TestPruneLogs(t *testing.T) {
 	e, _ := outputEngine(t, cmdlog.Limit{})
 	now := time.Now()
@@ -61,7 +62,10 @@ func TestPruneLogs(t *testing.T) {
 	writeLogAt(t, e, "kept", 10, now.Add(-8*24*time.Hour))
 	e.commands["kept"] = e.newCommand(&pb.CommandRecord{Command: &pb.Command{Id: "kept", State: running}})
 	for name, at := range map[string]time.Time{
-		"gone.log.dropped":       now,                     // its log is gone
+		"gone.log.dropped":       now.Add(-2 * time.Hour), // its log is gone
+		"gone.log.filter":        now.Add(-2 * time.Hour), // every sidecar alike
+		"early.log.filter":       now,                     // written before its log's first byte
+		"early.log.tty":          now,
 		"newest.log.dropped.123": now,                     // being written
 		"oldest.log.dropped.456": now.Add(-2 * time.Hour), // left half written
 		".punch-check.789":       now.Add(-2 * time.Hour),
@@ -84,7 +88,7 @@ func TestPruneLogs(t *testing.T) {
 	}
 
 	e.pruneLogsTo(7*24*time.Hour, 2<<20+1<<19)
-	want := []string{"compacted.log", "compacted.log.dropped", "kept.log", "newest.log", "newest.log.dropped.123", "older.log"}
+	want := []string{"compacted.log", "compacted.log.dropped", "early.log.filter", "early.log.tty", "kept.log", "newest.log", "newest.log.dropped.123", "older.log"}
 	if got := logsLeft(t, e); !slices.Equal(got, want) {
 		t.Errorf("logs left %q, want %q", got, want)
 	}

@@ -1,8 +1,10 @@
+import { create } from "@bufbuild/protobuf";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { hhmmssms } from "../lib/format";
-import { LogCard, LogView } from "./Command";
+import { OutputFilterSchema, OutputLineSchema, OutputQuerySchema, type OutputFilter } from "../api";
+import { FilteredOutput, LogCard, LogView } from "./Command";
 
 describe("Command output timestamps", () => {
   it("renders a Timestamps checkbox in the Output header when viewing lines", () => {
@@ -33,5 +35,50 @@ describe("Command output timestamps", () => {
     expect(hiddenHtml).not.toContain(hhmmssms(t1));
     expect(hiddenHtml).toContain("info: syncing channel updates");
     expect(hiddenHtml).not.toContain("border-r");
+  });
+});
+
+describe("Command output filters", () => {
+  const render = (filter?: OutputFilter) => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    return renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <LogCard id="c-test" live={false} tty={false} filter={filter} />
+      </QueryClientProvider>,
+    );
+  };
+
+  it("opens on the Filtered view, naming the filter, when the run gave one", () => {
+    const html = render(create(OutputFilterSchema, { grep: ["FAIL", "it's"], tail: 40 }));
+    expect(html).toMatch(/<button[^>]*aria-selected="true"[^>]*>Filtered<\/button>/);
+    expect(html).toContain("All lines");
+    expect(html).toContain("--grep &#x27;FAIL&#x27; --grep &#x27;it&#x27;\\&#x27;&#x27;s&#x27; --tail 40");
+  });
+
+  it("shows no Filtered view, and all lines by default, when the run gave none", () => {
+    for (const filter of [undefined, create(OutputFilterSchema, { ignoreCase: true })]) {
+      const html = render(filter);
+      expect(html).not.toContain("Filtered");
+      expect(html).toMatch(/<button[^>]*aria-selected="true"[^>]*>Lines<\/button>/);
+    }
+  });
+
+  it("numbers filtered lines by their place in the output, marks matches, and says what the filter matched none of", () => {
+    const filter = create(OutputFilterSchema, { grep: ["FAIL"] });
+    const answer = create(OutputQuerySchema, {
+      totalLines: 12n,
+      matches: 1n,
+      lines: [create(OutputLineSchema, { number: 7n, text: "FAIL a", match: true })],
+      omitted: "showing 1 of 3 matching lines",
+    });
+    const html = renderToStaticMarkup(<FilteredOutput filter={filter} answer={answer} error={null} live={false} />);
+    expect(html).toContain(">7<");
+    expect(html).toContain("FAIL a");
+    expect(html).toContain("font-semibold");
+    expect(html).toContain("[showing 1 of 3 matching lines]");
+
+    const none = create(OutputQuerySchema, { totalLines: 12n, matches: 0n, omitted: "the filter --grep 'FAIL' matched none of its 12 lines: --unfiltered reads them all" });
+    const noneHtml = renderToStaticMarkup(<FilteredOutput filter={filter} answer={none} error={null} live={false} />);
+    expect(noneHtml).toContain("matched none of its 12 lines");
   });
 });
