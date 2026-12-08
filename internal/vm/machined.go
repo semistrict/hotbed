@@ -71,6 +71,12 @@ var (
 	deleteMemCellInitialBackoff = 50 * time.Millisecond
 )
 
+// ErrCellBusy is wrapped into StartMachine errors when the workspace's root
+// cladefs cell stays EBUSY past startCellBusyTimeout (e.g. a wedged cell
+// handle in cladefsd, cladefs #16683). Callers retire the workspace so the
+// session's next run gets a fresh one instead of looping on the dead cell.
+var ErrCellBusy = errors.New("cladefs root cell busy (EBUSY)")
+
 // isStartMachineCellBusy reports whether StartMachine failed because the
 // workspace's cladefs cell is still transiently busy right after a prior VM
 // stopped (e.g. Firecracker HTTP 400 "Cannot open the cell ...: EBUSY (errno 16)").
@@ -277,9 +283,13 @@ func (d *Machined) Boot(ctx context.Context, m Machine, spec LaunchSpec, cfg Con
 		if derr := d.Stop(context.WithoutCancel(ctx), m.Unit); derr != nil {
 			slog.Error("delete a machine that failed to start", "vm", m.ID, "err", derr)
 		}
-		if !isStartMachineCellBusy(err) || time.Now().After(deadline) {
+		if !isStartMachineCellBusy(err) {
 			freeMem()
 			return Booted{}, fmt.Errorf("vm %s: start machine: %w", m.ID, err)
+		}
+		if time.Now().After(deadline) {
+			freeMem()
+			return Booted{}, fmt.Errorf("vm %s: start machine: %w: %w", m.ID, ErrCellBusy, err)
 		}
 		slog.Warn("machined: root cell busy on StartMachine; retrying", "vm", m.ID, "attempt", attempt, "backoff", backoff, "err", err)
 		select {

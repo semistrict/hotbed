@@ -2,6 +2,7 @@ package vm
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -539,5 +540,50 @@ func TestMachinedStartDoesNotRetryNonBusyError(t *testing.T) {
 	}
 	if len(mem.deleted) != 1 {
 		t.Fatalf("mem.deleted = %v, want 1 (memory cell cleaned up on fatal start error)", mem.deleted)
+	}
+}
+
+func TestMachinedStartExhaustedBusyReturnsErrCellBusy(t *testing.T) {
+	origTimeout, origBackoff := startCellBusyTimeout, startCellBusyInitialBackoff
+	startCellBusyTimeout = 25 * time.Millisecond
+	startCellBusyInitialBackoff = 5 * time.Millisecond
+	t.Cleanup(func() {
+		startCellBusyTimeout = origTimeout
+		startCellBusyInitialBackoff = origBackoff
+	})
+
+	extDir := t.TempDir()
+	kernelPath := filepath.Join(extDir, "vmlinux")
+	guestdPath := filepath.Join(extDir, "hotbed-guestd")
+	if err := os.WriteFile(kernelPath, []byte("fake-kernel"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(guestdPath, []byte("fake-guestd"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	fc := newFakeMachinedClient()
+	fc.startErr = status.Error(codes.FailedPrecondition, "inspecting root cell 0/dg5ya001z3: Errno(EBUSY)")
+	mem := &fakeMemMigrator{}
+	vmm := NewMachined(fc, t.TempDir(), WithMachinedGOOS("linux"), WithMachinedMemoryCells(mem, t.TempDir()))
+	vmDir := t.TempDir()
+	m := Machine{
+		ID:         "wedged",
+		Unit:       "hotbed-vm-wedged",
+		Dir:        vmDir,
+		ConsoleLog: filepath.Join(vmDir, "console.log"),
+	}
+	spec := LaunchSpec{ID: m.ID, CellHostPath: "0/dg5ya001z3", VCPUs: 4, MemMiB: 2048}
+	cfg := Config{KernelPath: kernelPath, GuestdBin: guestdPath}
+
+	_, err := vmm.Boot(t.Context(), m, spec, cfg)
+	if !errors.Is(err, ErrCellBusy) {
+		t.Fatalf("Boot error = %v, want errors.Is(_, ErrCellBusy)", err)
+	}
+	if len(fc.startReqs) < 2 {
+		t.Fatalf("startReqs = %d, want >= 2 (retried before giving up)", len(fc.startReqs))
+	}
+	if len(mem.deleted) != 1 {
+		t.Fatalf("mem.deleted = %v, want 1 (memory cell cleaned up after exhausted EBUSY)", mem.deleted)
 	}
 }

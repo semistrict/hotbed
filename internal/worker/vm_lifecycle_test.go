@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -18,6 +19,7 @@ import (
 	"github.com/semistrict/hotbed/internal/runtime"
 	"github.com/semistrict/hotbed/internal/sysinfo"
 	"github.com/semistrict/hotbed/internal/unit"
+	"github.com/semistrict/hotbed/internal/vm"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -39,6 +41,8 @@ type lifecycleTestResolver struct {
 	// cellLost names workspaces whose cell this node no longer knows, which
 	// EnsureVM refuses as VMBackend's does.
 	cellLost map[string]bool
+	// cellBusy names workspaces whose cladefs cell is permanently wedged EBUSY.
+	cellBusy map[string]bool
 }
 
 func newLifecycleTestResolver() *lifecycleTestResolver {
@@ -49,6 +53,7 @@ func newLifecycleTestResolver() *lifecycleTestResolver {
 		stopCount: map[string]int{},
 		sizes:     map[string]unit.VMBoot{},
 		cellLost:  map[string]bool{},
+		cellBusy:  map[string]bool{},
 	}
 }
 
@@ -58,6 +63,9 @@ func (r *lifecycleTestResolver) EnsureVM(_ context.Context, wsID string, size un
 	r.sizes[wsID] = size
 	if r.cellLost[wsID] {
 		return nil, fmt.Errorf("vm %s: %w", wsID, errNoWorkspaceCell)
+	}
+	if r.cellBusy[wsID] {
+		return nil, fmt.Errorf("vm %s: start machine: %w: inspecting root cell: Errno(EBUSY)", wsID, vm.ErrCellBusy)
 	}
 	if r.stopped[wsID] {
 		delete(r.stopped, wsID)
@@ -1152,6 +1160,60 @@ func TestLostWorkspaceCellFailsTheWorkspace(t *testing.T) {
 	}
 	if ws.State != failedWS || ws.Reason != why {
 		t.Fatalf("workspace = %v (%q), want failed (%q)", ws.State, ws.Reason, why)
+	}
+}
+
+func TestWedgedCellBusyFailsTheWorkspace(t *testing.T) {
+	eng, resolver, _, now := newLifecycleTestEngine(t)
+	seedTestVMWorkspace(t, eng, resolver, "ws-busy", *now)
+	resolver.mu.Lock()
+	resolver.cellBusy["ws-busy"] = true
+	resolver.mu.Unlock()
+	ctx := t.Context()
+
+	run, err := eng.Exec(ctx, &pb.RunCommandRequest{Id: "cmd-busy", WorkspaceId: "ws-busy", Args: []string{"/bin/sh", "-c", "true"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForCommandState(t, eng, run.Id, failed)
+
+	ws, err := eng.Workspace("ws-busy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ws.State != failedWS || !strings.Contains(ws.Reason, "EBUSY") {
+		t.Fatalf("workspace = %v (%q), want failed with EBUSY reason", ws.State, ws.Reason)
+	}
+
+	// Sync hitting vm.ErrCellBusy on a separate workspace also retires it immediately
+	// with an actionable suggestion so the session's next run gets a fresh workspace.
+	seedTestVMWorkspace(t, eng, resolver, "ws-busy-sync", *now)
+	eng.mu.Lock()
+	eng.workspaces["ws-busy-sync"].rec.Workspace.Repos = []*pb.WorkspaceRepo{{Repo: "app"}}
+	eng.mu.Unlock()
+	resolver.mu.Lock()
+	resolver.cellBusy["ws-busy-sync"] = true
+	resolver.mu.Unlock()
+
+	_, err = eng.Sync(ctx, &pb.SyncHeader{
+		WorkspaceId: "ws-busy-sync",
+		Repo:        "app",
+		Tree:        "deadbeef",
+		Commit:      "deadbeef",
+	}, strings.NewReader("fake-bundle"))
+	if err == nil {
+		t.Fatal("Sync succeeded on wedged EBUSY workspace, want error")
+	}
+	var ae *api.Error
+	if !errors.As(err, &ae) || !strings.Contains(ae.Suggestion, "retired") {
+		t.Fatalf("Sync error = %v (suggestion=%q), want *api.Error with retired suggestion", err, ae.Suggestion)
+	}
+	wsSync, err := eng.Workspace("ws-busy-sync")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wsSync.State != failedWS || !strings.Contains(wsSync.Reason, "EBUSY") {
+		t.Fatalf("workspace after Sync EBUSY = %v (%q), want failed with EBUSY reason", wsSync.State, wsSync.Reason)
 	}
 }
 

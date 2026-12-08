@@ -1381,14 +1381,25 @@ func (e *Engine) admit(ctx context.Context) {
 			slog.Error("start command", "command", cmdID, "err", err)
 			if !alreadyEnded && !stopping {
 				wsID := c.cmd().WorkspaceId
-				if w, ok := e.workspaces[wsID]; ok && errors.Is(err, errNoWorkspaceCell) && w.ws().State != released {
-					// Nothing boots it again: it fails, and c with the rest
-					// queued in it, so the session's next run gets a new
-					// workspace in its place.
-					e.failWorkspaceLocked(w, fmt.Sprintf("this node lost the cladefs cell of workspace %s, so nothing can run in it again", wsID))
-					finishAdmit()
-					e.mu.Unlock()
-					continue
+				if w, ok := e.workspaces[wsID]; ok && w.ws().State != released {
+					if errors.Is(err, errNoWorkspaceCell) {
+						// Nothing boots it again: it fails, and c with the rest
+						// queued in it, so the session's next run gets a new
+						// workspace in its place.
+						e.failWorkspaceLocked(w, fmt.Sprintf("this node lost the cladefs cell of workspace %s, so nothing can run in it again", wsID))
+						finishAdmit()
+						e.mu.Unlock()
+						continue
+					}
+					if errors.Is(err, vm.ErrCellBusy) {
+						// Cell stayed EBUSY past machined's retry window (cladefs #16683):
+						// retire the workspace so the next run gets a fresh one instead of
+						// wedging the session on the same dead cell.
+						e.failWorkspaceLocked(w, fmt.Sprintf("workspace %s's cladefs cell is wedged EBUSY; rerun to get a fresh workspace (%v)", wsID, err))
+						finishAdmit()
+						e.mu.Unlock()
+						continue
+					}
 				}
 				e.end(c, failed, nil, "could not start: "+err.Error())
 				finishAdmit()

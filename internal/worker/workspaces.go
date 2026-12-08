@@ -22,6 +22,7 @@ import (
 	"github.com/semistrict/hotbed/internal/gitops"
 	"github.com/semistrict/hotbed/internal/runtime"
 	"github.com/semistrict/hotbed/internal/storage"
+	"github.com/semistrict/hotbed/internal/vm"
 )
 
 const released = pb.WorkspaceState_WORKSPACE_STATE_RELEASED
@@ -1055,6 +1056,19 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 		}
 		applyDur = time.Since(applyStart)
 		if err != nil {
+			if errors.Is(err, vm.ErrCellBusy) || errors.Is(err, errNoWorkspaceCell) {
+				e.mu.Lock()
+				if w.ws().State != released {
+					why := fmt.Sprintf("workspace %s's cladefs cell is wedged EBUSY; rerun to get a fresh workspace (%v)", ws.Id, err)
+					if errors.Is(err, errNoWorkspaceCell) {
+						why = fmt.Sprintf("this node lost the cladefs cell of workspace %s, so nothing can run in it again", ws.Id)
+					}
+					e.failWorkspaceLocked(w, why)
+				}
+				e.mu.Unlock()
+				return nil, api.Errorf(api.CodeSyncRefused, "apply sync: %v", err).
+					WithSuggestion(fmt.Sprintf("workspace %s has been retired; rerun your command to get a fresh workspace", ws.Id))
+			}
 			var applyErr *gitops.ApplyError
 			if errors.As(err, &applyErr) && applyErr.Mutated {
 				e.recordFailedSync(w, r.Repo, prevReason, applyErr)
