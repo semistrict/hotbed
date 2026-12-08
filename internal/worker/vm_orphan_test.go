@@ -757,3 +757,22 @@ func TestEngineRestartBootsSavedVMWorkspaceOnItsCell(t *testing.T) {
 		t.Fatalf("EnsureVM on a released workspace = %v, want %v", err, errNoWorkspaceCell)
 	}
 }
+
+func TestVMBackendPrepareWorkspaceWithBootBoundsHungFork(t *testing.T) {
+	orig := cladefsForkTimeout
+	cladefsForkTimeout = 40 * time.Millisecond
+	t.Cleanup(func() { cladefsForkTimeout = orig })
+
+	api := newStrictVMCladefsClient()
+	api.forkHook = func(ctx context.Context, _ *cladefsdv1.ForkCellRequest) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	fl := newFakeVMLauncher()
+	b, _ := newTestVMBackend(t, api, fl)
+
+	_, err := b.PrepareWorkspaceWithBoot(context.Background(), "hungws", cladefs.CellRef{Tenant: 1, Cell: 100, Version: 5}, 1, false, unit.VMBoot{}, true)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("PrepareWorkspaceWithBoot error = %v, want context.DeadlineExceeded", err)
+	}
+}

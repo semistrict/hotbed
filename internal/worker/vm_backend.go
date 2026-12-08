@@ -1132,6 +1132,11 @@ func (b *VMBackend) PrepareWorkspace(ctx context.Context, wsID string, baseRef c
 // PrepareWorkspaceWithBoot is like PrepareWorkspace, booting the VM directly at
 // initBoot (so custom --vm-cpus / --vm-mem runs do not double-boot) or skipping
 // eager VM boot when skipBoot is true (e.g. unsynced --bench runs).
+// cladefsForkTimeout bounds a single metadata-only cladefsd ForkVersion RPC
+// during workspace creation so a wedged/swapping cladefsd never leaves a
+// workspace stuck in "preparing" indefinitely (#16912). Overridden in tests.
+var cladefsForkTimeout = 60 * time.Second
+
 func (b *VMBackend) PrepareWorkspaceWithBoot(ctx context.Context, wsID string, baseRef cladefs.CellRef, fencingToken uint64, captureBase bool, initBoot unit.VMBoot, skipBoot bool) (*pb.CladefsCell, error) {
 	if b.mgr != nil {
 		if err := b.mgr.EnsureNotRunning(ctx, wsID); err != nil {
@@ -1159,7 +1164,9 @@ func (b *VMBackend) PrepareWorkspaceWithBoot(ctx context.Context, wsID string, b
 	// An ephemeral cell is one the daemon never uploads to the bucket, kept
 	// in its ephemeral cell directory; a workspace that may be captured runs
 	// on a bucket-backed one with incremental uploads.
-	wsRef, err := b.currentStore().ForkVersion(ctx, baseRef, !captureBase)
+	forkCtx, forkCancel := context.WithTimeout(ctx, cladefsForkTimeout)
+	wsRef, err := b.currentStore().ForkVersion(forkCtx, baseRef, !captureBase)
+	forkCancel()
 	if err != nil {
 		return nil, fmt.Errorf("fork cladefs workspace %s: %w", wsID, err)
 	}

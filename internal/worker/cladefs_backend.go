@@ -1696,6 +1696,13 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 				baseSetupHash = projBase.SetupHash
 				baseStepHashes = maps.Clone(projBase.StepHashes)
 				baseSetupRevision = clonePtr(projBase.SetupRevision)
+				reason := fmt.Sprintf("forking workspace from %s", baseID)
+				e.mu.Lock()
+				if w.ws().State == preparing && !w.releasing && w.ws().Reason != reason {
+					w.ws().Reason = reason
+					e.saveWorkspace(w, change{what: "forking", detail: reason})
+				}
+				e.mu.Unlock()
 			} else {
 				fromRef, err = b.EnsureProvisionedBaseImage(forkCtx, baseSpec, prov)
 				baseID = "baseimage-" + baseKey
