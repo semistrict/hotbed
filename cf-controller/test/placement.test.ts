@@ -18,6 +18,7 @@ import {
 } from "../src/gen/hotbed/v1/hotbed_pb.ts";
 import {
 	type Candidate,
+	type NodeView,
 	buildCandidates,
 	buildPlacementDecision,
 	candidateCost,
@@ -1294,5 +1295,55 @@ describe("memory-full placement and headroom", () => {
 			waitForCapacity: false,
 		});
 		expect(fallback.chosen?.host).toBe("mac");
+	});
+
+	it("accounts for queued commands and in-flight freshen memory in buildCandidates so bursts spill to idle siblings (#16856)", () => {
+		const mkNode = (
+			id: string,
+			cpus: number,
+			ramGiB: bigint,
+			commands: { state: CommandState; memoryLowBytes: bigint }[],
+		): NodeView => ({
+			node: { id, hostname: id, draining: false, drainReason: "" } as NodeView["node"],
+			online: true,
+			tunnelConnected: true,
+			hb: create(HeartbeatRequestSchema, {
+				resources: create(ResourcesSchema, {
+					arch: "amd64",
+					cpus,
+					memoryBytes: ramGiB * GiB,
+					runtimes: ["vm"],
+				}),
+				usage: { cpuBusy: 0.05, memoryUsedBytes: 2n * GiB, cpuPressure: 0 } as NonNullable<
+					NodeView["hb"]
+				>["usage"],
+				reservedMemoryBytes: 0n,
+			}),
+			bases: [{ id: "base-1", project: "cladefs", state: BaseState.WARM } as NodeView["bases"][0]],
+			workspaces: [],
+			commands: commands.map((c, i) => ({
+				id: `cmd-${i}`,
+				workspaceId: `ws-${i}`,
+				state: c.state,
+				memoryBytes: 0n,
+				limits: { memoryLowBytes: c.memoryLowBytes },
+			})) as NodeView["commands"],
+		});
+
+		// ubu1 (16 CPUs, 18 GiB RAM) has an in-flight 15 GiB freshen + queued 4 GiB job,
+		// while heartbeat reservedMemoryBytes hasn't updated yet; ubu2 (8 CPUs, 18 GiB) is idle.
+		const ubu1 = mkNode("ubu1", 16, 18n, [
+			{ state: CommandState.RUNNING, memoryLowBytes: 15n * GiB },
+			{ state: CommandState.QUEUED, memoryLowBytes: 4n * GiB },
+		]);
+		const ubu2 = mkNode("ubu2", 8, 18n, []);
+
+		const cands = buildCandidates([ubu1, ubu2], "cladefs", new Map());
+		const cUbu1 = cands.find((c) => c.host === "ubu1")!;
+		expect(cUbu1.free).toBe(0n);
+
+		const p = create(PlacementSchema, { memoryEstimateBytes: 4n * GiB });
+		const picked = chooseCandidate(cands, p, [], true, { waitForCapacity: true });
+		expect(picked.chosen?.host).toBe("ubu2");
 	});
 });

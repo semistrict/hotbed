@@ -641,27 +641,28 @@ export function buildCandidates(
 		let free = 0n;
 		let diskRoom: bigint | undefined;
 
-		if (nv.hb) {
-			cpus = nv.hb.resources?.cpus ?? 0;
-			cpuBusy = nv.hb.usage?.cpuBusy ?? 0;
-			pressure = nv.hb.usage?.cpuPressure ?? 0;
-			admission = nv.hb.admission;
-			ram = nv.hb.resources?.memoryBytes ?? 0n;
-			const used = nv.hb.usage?.memoryUsedBytes ?? 0n;
-			const reserved = nv.hb.reservedMemoryBytes;
-			free = ram - (used > reserved ? used : reserved);
-			diskRoom = nv.hb.diskRoomBytes;
-		}
-
 		const mineId = mine.get(nv.node.id) ?? "";
 		let mineBusy = false;
 		let running = 0;
 		let queued = 0;
 		let parked = 0;
+		let knownRunningMem = 0n;
+		let queuedMem = 0n;
+		const isVMNode = nodeRuntimes.includes("vm");
 		for (const cmd of nv.commands) {
-			if (cmd.state === CommandState.RUNNING) running++;
-			else if (cmd.state === CommandState.QUEUED) queued++;
-			else if (cmd.state === CommandState.PARKED) parked++;
+			const memLow = cmd.limits?.memoryLowBytes ?? 0n;
+			if (cmd.state === CommandState.RUNNING) {
+				running++;
+				const need = memLow > cmd.memoryBytes ? memLow : cmd.memoryBytes;
+				if (need > 0n) knownRunningMem += need;
+			} else if (cmd.state === CommandState.QUEUED) {
+				queued++;
+				queuedMem += memLow > 0n ? memLow : isVMNode ? DEFAULT_VM_MEMORY_ESTIMATE_BYTES : 0n;
+			} else if (cmd.state === CommandState.PARKED) {
+				parked++;
+				const need = memLow > cmd.memoryBytes ? memLow : cmd.memoryBytes;
+				if (need > 0n) knownRunningMem += need;
+			}
 			if (
 				mineId &&
 				cmd.workspaceId === mineId &&
@@ -672,6 +673,24 @@ export function buildCandidates(
 			) {
 				mineBusy = true;
 			}
+		}
+
+		if (nv.hb) {
+			cpus = nv.hb.resources?.cpus ?? 0;
+			cpuBusy = nv.hb.usage?.cpuBusy ?? 0;
+			pressure = nv.hb.usage?.cpuPressure ?? 0;
+			admission = nv.hb.admission;
+			ram = nv.hb.resources?.memoryBytes ?? 0n;
+			const used = nv.hb.usage?.memoryUsedBytes ?? 0n;
+			const reserved =
+				nv.hb.reservedMemoryBytes > knownRunningMem ? nv.hb.reservedMemoryBytes : knownRunningMem;
+			// Account for queued commands' memory reservations on top of running/used
+			// memory so concurrent CI/scheduled bursts spill onto idle siblings
+			// instead of packing past the node's memory limit before the next
+			// heartbeat (board #16856).
+			const committed = (used > reserved ? used : reserved) + queuedMem;
+			free = ram > committed ? ram - committed : 0n;
+			diskRoom = nv.hb.diskRoomBytes;
 		}
 
 		out.push({

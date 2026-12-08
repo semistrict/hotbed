@@ -2062,10 +2062,10 @@ func (e *Engine) reap(ctx context.Context) {
 
 // uncountedWait reports whether queued c, blocked as kind, waits on
 // something whose own time limit bounds the wait, so that it does not count
-// against maxQueueWait: a measurement, or its workspace's setup command,
-// which runs the steps it lacks under a base build's hard limit and can take
-// longer than maxQueueWait (a cladefs guest kernel alone is ~20m). Call with
-// e.mu held.
+// against maxQueueWait: a measurement, its workspace's setup command, or an
+// active base freshen for its workspace's base — all of which run under their
+// own hard limits and can take longer than maxQueueWait (e.g. a cladefs
+// freshen or guest kernel build, board #16856). Call with e.mu held.
 func (e *Engine) uncountedWait(c *command, kind string) bool {
 	if waitsOnMeasurement(kind) {
 		return true
@@ -2074,11 +2074,20 @@ func (e *Engine) uncountedWait(c *command, kind string) bool {
 		return false
 	}
 	w, ok := e.workspaces[c.cmd().WorkspaceId]
-	if !ok || w.rec.SetupCommand == "" {
+	if !ok {
 		return false
 	}
-	setup, ok := e.commands[w.rec.SetupCommand]
-	return ok && (setup.cmd().State == queued || started(setup.cmd().State))
+	if w.rec.SetupCommand != "" {
+		if setup, ok := e.commands[w.rec.SetupCommand]; ok && (setup.cmd().State == queued || started(setup.cmd().State)) {
+			return true
+		}
+	}
+	if baseID := w.ws().BaseId; baseID != "" {
+		if b, ok := e.bases[baseID]; ok && b.State == building {
+			return true
+		}
+	}
+	return false
 }
 
 // noteUncountedWait starts or stops the part of queued c's wait that does not

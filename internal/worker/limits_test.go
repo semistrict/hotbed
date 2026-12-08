@@ -506,7 +506,27 @@ func TestQueuedBehindItsWorkspaceSetupIsNotCancelledAt15Minutes(t *testing.T) {
 		}
 	}
 
-	// Preparing for anything else (no setup command) counts as before.
+	// Waiting for an actively building base freshen also does not count against
+	// maxQueueWait (board #16856).
+	e.mu.Lock()
+	e.bases["base-freshening"] = &pb.Base{Id: "base-freshening", Project: "app", State: building}
+	e.workspaces["w-freshen"] = &workspace{rec: &pb.WorkspaceRecord{
+		Workspace: &pb.Workspace{Id: "w-freshen", Project: "app", BaseId: "base-freshening", State: preparing, Reason: "waiting for base base-freshening to freshen"},
+	}}
+	e.mu.Unlock()
+	if _, err := e.Exec(t.Context(), &pb.RunCommandRequest{Id: "c-freshen", WorkspaceId: "w-freshen", Args: []string{"echo", "hi"}}); err != nil {
+		t.Fatal(err)
+	}
+	for at := time.Minute; at <= 30*time.Minute; at += time.Minute {
+		now = now.Add(time.Minute)
+		e.admit(t.Context())
+		e.limit(t.Context())
+		if got, _ := e.Command("c-freshen"); got.State != queued {
+			t.Fatalf("c-freshen %s into its base freshen: %v (%s), want still queued", at, got.State, got.Reason)
+		}
+	}
+
+	// Preparing for anything else (no setup command or building base) counts as before.
 	e.mu.Lock()
 	e.workspaces["w"].ws().State, e.workspaces["w"].ws().Reason = preparing, "forking its base"
 	e.mu.Unlock()
