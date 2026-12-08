@@ -43,6 +43,8 @@ describe("settings draft conversion & helpers", () => {
       controller: create(OrgControllerConfigSchema, {
         sessionIdleTimeoutSeconds: 1800,
         offlineGraceSeconds: 43200,
+        defaultReviewProvider: "codex",
+        defaultReviewModel: "gpt-6.2-astra",
       }),
       vm: create(WorkerVMConfigSchema, {
         enabled: true,
@@ -82,6 +84,8 @@ describe("settings draft conversion & helpers", () => {
     expect(draft.freshen.maxOptionalDurationSeconds).toBe("0");
     expect(draft.vm.disableDax).toBe("false");
     expect(draft.controller.sessionIdleTimeoutSeconds).toBe("1800");
+    expect(draft.controller.defaultReviewProvider).toBe("codex");
+    expect(draft.controller.defaultReviewModel).toBe("gpt-6.2-astra");
 
     const input = draftToWorkerConfigInput(draft, { isOrgDefaults: true });
     expect(input.defaultRuntime).toBe("vm");
@@ -92,6 +96,8 @@ describe("settings draft conversion & helpers", () => {
     expect(input.freshen?.disableOptional).toBe(true);
     expect(input.controller?.sessionIdleTimeoutSeconds).toBe(1800);
     expect(input.controller?.offlineGraceSeconds).toBe(43200);
+    expect(input.controller?.defaultReviewProvider).toBe("codex");
+    expect(input.controller?.defaultReviewModel).toBe("gpt-6.2-astra");
     expect(input.vm?.tenantId).toBeUndefined();
     expect(input.vm?.kernels?.amd64?.sha256).toBe(sha);
     expect(input.system?.cladefsd?.arm64?.version).toBe("0.9");

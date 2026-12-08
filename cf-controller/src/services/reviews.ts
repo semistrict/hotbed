@@ -600,7 +600,11 @@ export function createReviewService(
 				implementerModel,
 			});
 			const created = ctrl.store.reviews.add(project.name, review);
-			created.reminder = reviewRequestReminder(created, ctrl.store.reviews.roundNumber(created));
+			created.reminder = reviewRequestReminder(
+				created,
+				ctrl.store.reviews.roundNumber(created),
+				ctrl.reviewDefaults(),
+			);
 			return created;
 		},
 
@@ -619,13 +623,14 @@ export function createReviewService(
 		},
 
 		startReview(req, ctx) {
+			const defaults = ctrl.reviewDefaults();
 			const model = req.model.trim();
 			if (!model) {
 				throw hotbedError(
 					ErrorCode.InvalidArgs,
 					`starting review ${req.id} names no model`,
 				).withSuggestion(
-					`pass the reviewer's exact model ID, as its provider names it: hotbed review start ${req.id} --model ${DEFAULT_REVIEW_MODEL}`,
+					`pass the reviewer's exact model ID, as its provider names it: hotbed review start ${req.id} --model ${defaults.model}`,
 				);
 			}
 			const caller = getCaller(ctx.values);
@@ -650,7 +655,12 @@ export function createReviewService(
 						);
 						if (same) {
 							const full = ctrl.store.reviews.get(req.id, true);
-							full.reminder = reviewStartReminder(full, same, ctrl.store.reviews.roundNumber(full));
+							full.reminder = reviewStartReminder(
+								full,
+								same,
+								ctrl.store.reviews.roundNumber(full),
+								defaults,
+							);
 							return full;
 						}
 					}
@@ -697,6 +707,7 @@ export function createReviewService(
 				full,
 				startedReviewer,
 				ctrl.store.reviews.roundNumber(full),
+				defaults,
 			);
 			return full;
 		},

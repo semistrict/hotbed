@@ -4693,6 +4693,54 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 		});
 		expect(whole.reminder).toContain(`git show ${"9".repeat(40)}`);
 		expect(whole.reminder).toContain("at most 4 rounds");
+
+		// OrgControllerConfig overrides the default reviewer provider/model immediately with no code change.
+		await owner.cluster.setWorkerConfig({
+			config: {
+				controller: {
+					defaultReviewProvider: "codex",
+					defaultReviewModel: "gpt-6.2-astra",
+				},
+			},
+		});
+		const overridden = await owner.reviews.requestReview({
+			sessionId: sess.id,
+			title: "Overridden reviewer",
+			repo: "https://github.com/example/proj-rev-instr.git",
+			base,
+			head: "a".repeat(40),
+		});
+		expect(overridden.reminder).toContain("default reviewer: Codex `gpt-6.2-astra`");
+		expect(overridden.reminder).toContain('search: "codex"');
+		expect(overridden.reminder).toContain(
+			'target: { providerInstanceId: "codex", model: "gpt-6.2-astra" }',
+		);
+		const overriddenStart = await owner.reviews.startReview({
+			id: overridden.id,
+			sessionId: sess.id,
+			model: "gpt-6.2-astra",
+		});
+		expect(overriddenStart.reminder).toContain("default reviewer: Codex `gpt-6.2-astra`");
+		expect(overriddenStart.reminder).toContain('providerInstanceId: "codex"');
+
+		// Clearing the override resets back to the built-in default (Claude claude-opus-5-5).
+		await owner.cluster.setWorkerConfig({
+			config: {
+				controller: {
+					defaultReviewProvider: "",
+					defaultReviewModel: "",
+				},
+			},
+		});
+		const resetRev = await owner.reviews.requestReview({
+			sessionId: sess.id,
+			title: "Reset reviewer",
+			repo: "https://github.com/example/proj-rev-instr.git",
+			base,
+			head: "b".repeat(40),
+		});
+		expect(resetRev.reminder).toContain("default reviewer: Claude `claude-opus-5-5`");
+		expect(resetRev.reminder).toContain('providerInstanceId: "claudeAgent"');
 	});
 });
 

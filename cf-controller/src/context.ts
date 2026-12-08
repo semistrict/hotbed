@@ -32,6 +32,7 @@ import type { WorkerStoreClient } from "./worker-do.ts";
 import { ErrorCode, codeOf, hotbedError } from "./errors.ts";
 import type { NodeRow, NodeView } from "./placement.ts";
 import type { QuestionBridgeHub } from "./question-bridge.ts";
+import { DEFAULT_REVIEW_MODEL, DEFAULT_REVIEW_PROVIDER, type ReviewDefaults } from "./reminders.ts";
 import { ONLINE_WINDOW_MS, Wakeups, isCommandLive } from "./wakeups.ts";
 import {
 	ControllerStore,
@@ -252,6 +253,15 @@ export class ControllerContext {
 			return secs * 1000;
 		}
 		return OFFLINE_GRACE_MS;
+	}
+
+	/** Per-org default reviewer provider and model for T3 Code review delegation. */
+	reviewDefaults(): ReviewDefaults {
+		const cfg = this.store.workerConfigs.get("")?.controller;
+		return {
+			provider: cfg?.defaultReviewProvider?.trim() || DEFAULT_REVIEW_PROVIDER,
+			model: cfg?.defaultReviewModel?.trim() || DEFAULT_REVIEW_MODEL,
+		};
 	}
 
 	/** Minimum interval between automatic R2 base captures per (project, arch, runtime). */

@@ -1174,6 +1174,14 @@ message OrgControllerConfig {
   // setup steps kept there rather than in its repos, run in /work before the
   // repos' own). Empty for none.
   optional string config_repo = 3;
+  // Default T3 Code providerInstanceId for delegated review sub-agents
+  // (e.g. "claudeAgent", "codex", "antigravity"). Default: "claudeAgent".
+  // Empty string resets to the built-in default.
+  optional string default_review_provider = 4;
+  // Default exact model ID for delegated review sub-agents
+  // (e.g. "claude-opus-5-5", "gpt-6.2-astra"). Default: "claude-opus-5-5".
+  // Empty string resets to the built-in default.
+  optional string default_review_model = 5;
 }
 
 // Organization-scoped worker and controller configuration: either organization
@@ -5791,7 +5799,8 @@ service ReviewService {
   // refs/hotbed/reviews so git keeps it. Names the implementer's exact
   // model (--model, or inherited from the session). Prints the review and
   // instructions to conduct it using T3 Code's orchestrator sub-agent
-  // facility (default reviewer: Claude claude-opus-5-5).
+  // facility (default reviewer configured in OrgControllerConfig / Settings,
+  // built-in default: Claude claude-opus-5-5).
   rpc RequestReview(RequestReviewRequest) returns (Review) {
     option (command) = {
       name: "review request"
@@ -5831,8 +5840,8 @@ service ReviewService {
   // Reviewer: claim or join a review with your exact model (--model);
   // several reviewers (and sub-agents in the same session) may review the
   // same review. Returns the review with instructions for conducting it via
-  // T3 Code's orchestrator sub-agent facility (default: Claude claude-opus-5-5)
-  // or directly as a delegated reviewer sub-agent.
+  // T3 Code's orchestrator sub-agent facility (default configured in
+  // OrgControllerConfig / Settings) or directly as a delegated reviewer sub-agent.
   rpc StartReview(StartReviewRequest) returns (Review) {
     option (command) = {
       name: "review start"

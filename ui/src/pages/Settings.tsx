@@ -606,7 +606,12 @@ export function SettingsPage() {
                   <span className="text-foreground">
                     {secondsLabel(orgDefaultsCfg?.controller?.offlineGraceSeconds ?? BUILTIN_DEFAULTS.controller.offlineGraceSeconds)}
                   </span>{" "}
-                  offline grace). Switch scope to Org defaults to change.
+                  offline grace · default reviewer{" "}
+                  <span className="text-foreground">
+                    {orgDefaultsCfg?.controller?.defaultReviewProvider || BUILTIN_DEFAULTS.controller.defaultReviewProvider}/
+                    {orgDefaultsCfg?.controller?.defaultReviewModel || BUILTIN_DEFAULTS.controller.defaultReviewModel}
+                  </span>
+                  ). Switch scope to Org defaults to change.
                 </p>
               )}
             </Card>

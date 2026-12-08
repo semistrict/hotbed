@@ -3,9 +3,28 @@ import type { Project, Review, Reviewer } from "./gen/hotbed/v1/hotbed_pb.ts";
 import type { UnresolvedReview } from "./store/reviews.ts";
 import { ISSUE_PROJECT } from "./services/issues.ts";
 
+export interface ReviewDefaults {
+	provider: string;
+	model: string;
+}
+
 export const DEFAULT_REVIEW_PROVIDER = "claudeAgent";
 export const DEFAULT_REVIEW_MODEL = "claude-opus-5-5";
 export const MAX_REVIEW_ROUNDS = 4;
+
+function reviewProviderLabel(provider: string): string {
+	const p = provider.trim().toLowerCase();
+	if (p === "claudeagent" || p.startsWith("claude")) return "Claude";
+	if (p === "codex") return "Codex";
+	if (p === "antigravity") return "Antigravity";
+	return provider;
+}
+
+function reviewProviderSearchHint(provider: string): string {
+	const p = provider.trim().toLowerCase();
+	if (p === "claudeagent" || p.startsWith("claude")) return "claude";
+	return provider;
+}
 
 export function setupStepsReminder(p?: Project | null): string {
 	// A repo's steps live in its .hotbed/steps, which the controller never
@@ -96,29 +115,46 @@ function reviewRoundsGuidance(round?: number): string {
 	return `Review round ${round} of ${MAX_REVIEW_ROUNDS}: ${core}`;
 }
 
-export function reviewRequestReminder(r: Review, round?: number): string {
+export function reviewRequestReminder(
+	r: Review,
+	round?: number,
+	defaults: ReviewDefaults = { provider: DEFAULT_REVIEW_PROVIDER, model: DEFAULT_REVIEW_MODEL },
+): string {
 	const version = reviewVersionCmd(r);
 	const instructionsNote = r.instructions.trim() ? " and the review instructions" : "";
+	const defProvider = defaults.provider.trim() || DEFAULT_REVIEW_PROVIDER;
+	const defModel = defaults.model.trim() || DEFAULT_REVIEW_MODEL;
+	const label = reviewProviderLabel(defProvider);
+	const searchHint = reviewProviderSearchHint(defProvider);
 	return [
-		`Next: conduct review #${r.id} using the T3 Code orchestrator sub-agent facility (default reviewer: Claude \`${DEFAULT_REVIEW_MODEL}\`, unless the user asked for a different provider/model).`,
-		`1. Call \`orchestrator_capabilities\` (e.g. \`search: "claude"\`) to confirm available providers/models, then launch a reviewer sub-agent with \`delegate_task\` (via \`tool_search\` + \`tool_call\` if deferred, or \`acp-mcp-call delegate_task\` if T3 MCP tools are absent; never use native sub-agent tools for another provider/model): \`role: "review"\`, \`mode: "async"\`, \`target: { providerInstanceId: "${DEFAULT_REVIEW_PROVIDER}", model: "${DEFAULT_REVIEW_MODEL}" }\` (keep default \`isolation: "shared"\` so the reviewer can read the pinned commits in this checkout).`,
-		`2. In \`task\`, give the reviewer review #${r.id}, this checkout path, the exact version to inspect (\`${version}\`)${instructionsNote}, and tell it to: inspect read-only (never edit files), run \`hotbed review start ${r.id} --model ${DEFAULT_REVIEW_MODEL}\`, report findings with \`hotbed review findings ${r.id}\` (JSON \`{"findings": [...]}\` with \`locations\` + \`excerpt\`; flag real out-of-diff bugs with \`severity: "pre_existing"\`; \`{"findings": []}\` if clean — or if hotbed is unreachable, end its report with a \`\`\`json hotbed-findings fenced block so you can submit it via \`--from-report\`), and finish with \`hotbed review finish ${r.id} --summary "..."\` (or \`hotbed review fail ${r.id} --reason "..."\`).`,
+		`Next: conduct review #${r.id} using the T3 Code orchestrator sub-agent facility (default reviewer: ${label} \`${defModel}\`, unless the user asked for a different provider/model).`,
+		`1. Call \`orchestrator_capabilities\` (e.g. \`search: "${searchHint}"\`) to confirm available providers/models, then launch a reviewer sub-agent with \`delegate_task\` (via \`tool_search\` + \`tool_call\` if deferred, or \`acp-mcp-call delegate_task\` if T3 MCP tools are absent; never use native sub-agent tools for another provider/model): \`role: "review"\`, \`mode: "async"\`, \`target: { providerInstanceId: "${defProvider}", model: "${defModel}" }\` (keep default \`isolation: "shared"\` so the reviewer can read the pinned commits in this checkout).`,
+		`2. In \`task\`, give the reviewer review #${r.id}, this checkout path, the exact version to inspect (\`${version}\`)${instructionsNote}, and tell it to: inspect read-only (never edit files), run \`hotbed review start ${r.id} --model ${defModel}\`, report findings with \`hotbed review findings ${r.id}\` (JSON \`{"findings": [...]}\` with \`locations\` + \`excerpt\`; flag real out-of-diff bugs with \`severity: "pre_existing"\`; \`{"findings": []}\` if clean — or if hotbed is unreachable, end its report with a \`\`\`json hotbed-findings fenced block so you can submit it via \`--from-report\`), and finish with \`hotbed review finish ${r.id} --summary "..."\` (or \`hotbed review fail ${r.id} --reason "..."\`).`,
 		`3. When the delegated reviewer completes, inspect \`hotbed review show ${r.id}\`, verify and triage every finding (\`fixed\`, \`defer\`, \`invalid\`, \`wont-fix\`, \`dismiss\`; an \`accept\`ed one still waits on \`fixed\` or another of those), and share \`hotbed review link ${r.id}\`. The review closes by itself once no finding is left open or accepted, filing deferred ones as board issues.`,
 		reviewRoundsGuidance(round),
 	].join("\n");
 }
 
-export function reviewStartReminder(r: Review, rv?: Reviewer, round?: number): string {
+export function reviewStartReminder(
+	r: Review,
+	rv?: Reviewer,
+	round?: number,
+	defaults: ReviewDefaults = { provider: DEFAULT_REVIEW_PROVIDER, model: DEFAULT_REVIEW_MODEL },
+): string {
 	const version = reviewVersionCmd(r);
 	const reviewerFlag = rv && rv.id > 0 ? ` --reviewer ${rv.id}` : "";
-	const model = rv?.model?.trim() || DEFAULT_REVIEW_MODEL;
+	const defProvider = defaults.provider.trim() || DEFAULT_REVIEW_PROVIDER;
+	const defModel = defaults.model.trim() || DEFAULT_REVIEW_MODEL;
+	const label = reviewProviderLabel(defProvider);
+	const searchHint = reviewProviderSearchHint(defProvider);
+	const model = rv?.model?.trim() || defModel;
 	const targetNote =
-		model === DEFAULT_REVIEW_MODEL
-			? `default reviewer: Claude \`${DEFAULT_REVIEW_MODEL}\` (\`target: { providerInstanceId: "${DEFAULT_REVIEW_PROVIDER}", model: "${DEFAULT_REVIEW_MODEL}" }\`)`
-			: `default reviewer: Claude \`${DEFAULT_REVIEW_MODEL}\` (\`target: { providerInstanceId: "${DEFAULT_REVIEW_PROVIDER}", model: "${DEFAULT_REVIEW_MODEL}" }\`); this reviewer pass${rv?.id ? ` (#${rv.id})` : ""} is registered for \`${model}\``;
+		model === defModel
+			? `default reviewer: ${label} \`${defModel}\` (\`target: { providerInstanceId: "${defProvider}", model: "${defModel}" }\`)`
+			: `default reviewer: ${label} \`${defModel}\` (\`target: { providerInstanceId: "${defProvider}", model: "${defModel}" }\`); this reviewer pass${rv?.id ? ` (#${rv.id})` : ""} is registered for \`${model}\``;
 	return [
 		`Review #${r.id} started (${targetNote}).`,
-		`- Orchestrating from a parent thread: conduct this review using the T3 Code orchestrator sub-agent facility — call \`orchestrator_capabilities\` (e.g. \`search: "claude"\`), then \`delegate_task\` (via \`tool_search\` + \`tool_call\` if deferred, or \`acp-mcp-call delegate_task\` if T3 MCP tools are absent; never use native sub-agent tools for another provider/model) with \`role: "review"\`, \`mode: "async"\`, \`target: { providerInstanceId: "${DEFAULT_REVIEW_PROVIDER}", model: "${DEFAULT_REVIEW_MODEL}" }\` (or the requested provider/model; keep default \`isolation: "shared"\` so the reviewer can read the pinned commits in this checkout). Give the child review #${r.id}, this checkout path, \`${version}\`, and any review instructions. If the child cannot reach hotbed directly, tell it to end its report with a \`\`\`json hotbed-findings fenced block and submit it from the parent via \`hotbed review findings ${r.id}${reviewerFlag} --from-report REPORT\` and \`hotbed review finish ${r.id}${reviewerFlag} --summary "..."\`.`,
+		`- Orchestrating from a parent thread: conduct this review using the T3 Code orchestrator sub-agent facility — call \`orchestrator_capabilities\` (e.g. \`search: "${searchHint}"\`), then \`delegate_task\` (via \`tool_search\` + \`tool_call\` if deferred, or \`acp-mcp-call delegate_task\` if T3 MCP tools are absent; never use native sub-agent tools for another provider/model) with \`role: "review"\`, \`mode: "async"\`, \`target: { providerInstanceId: "${defProvider}", model: "${defModel}" }\` (or the requested provider/model; keep default \`isolation: "shared"\` so the reviewer can read the pinned commits in this checkout). Give the child review #${r.id}, this checkout path, \`${version}\`, and any review instructions. If the child cannot reach hotbed directly, tell it to end its report with a \`\`\`json hotbed-findings fenced block and submit it from the parent via \`hotbed review findings ${r.id}${reviewerFlag} --from-report REPORT\` and \`hotbed review finish ${r.id}${reviewerFlag} --summary "..."\`.`,
 		`- Already the delegated reviewer sub-agent: do the review yourself (do not spawn nested sub-agents). Inspect \`${version}\` and surrounding code read-only (never edit files), report findings with \`hotbed review findings ${r.id}${reviewerFlag}\` (\`{"findings": [...]}\` with \`locations\` + \`excerpt\`; flag real out-of-diff bugs with \`severity: "pre_existing"\`; \`{"findings": []}\` if clean), and end with \`hotbed review finish ${r.id}${reviewerFlag} --summary "..."\` (or \`hotbed review fail ${r.id}${reviewerFlag} --reason "..."\`).`,
 		reviewRoundsGuidance(round),
 	].join("\n");

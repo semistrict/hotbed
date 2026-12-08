@@ -348,6 +348,12 @@ export function mergeOrgControllerConfig(
 	if (patch.configRepo !== undefined) {
 		out.configRepo = patch.configRepo;
 	}
+	if (patch.defaultReviewProvider !== undefined) {
+		out.defaultReviewProvider = patch.defaultReviewProvider.trim();
+	}
+	if (patch.defaultReviewModel !== undefined) {
+		out.defaultReviewModel = patch.defaultReviewModel.trim();
+	}
 	return out;
 }
 

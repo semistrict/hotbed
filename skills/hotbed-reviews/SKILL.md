@@ -1,6 +1,6 @@
 ---
 name: hotbed-reviews
-description: Ask reviewer agents (and the user) to review an exact version of a change through hotbed, conduct a review via T3 Code's orchestrator sub-agent facility (default Claude claude-opus-5-5, max 4 rounds), review one as a reviewer, and record each finding's decision. Use when asked to do a hotbed review, when a change needs review, or when given a hotbed review number.
+description: Ask reviewer agents (and the user) to review an exact version of a change through hotbed, conduct a review via T3 Code's orchestrator sub-agent facility (cluster-configured default reviewer, max 4 rounds), review one as a reviewer, and record each finding's decision. Use when asked to do a hotbed review, when a change needs review, or when given a hotbed review number.
 license: MIT
 ---
 
@@ -13,8 +13,10 @@ sub-agents sharing one session) can review the same review.
 ## Doing a hotbed review (default workflow)
 
 When asked to do a hotbed review, request the review in the checkout and conduct it using **T3
-Code's orchestrator sub-agent facility**, defaulting to **Claude `claude-opus-5-5`** unless the user
-asked for a different provider or model:
+Code's orchestrator sub-agent facility**, using the **cluster's configured default reviewer** printed
+in `hotbed review request`'s `reminder` (configurable without code changes in Cockpit Settings →
+Controller or `hotbed config set`; built-in default: `claudeAgent` / `claude-opus-5-5`) unless the
+user asked for a different provider or model:
 
 1. **Request the review** in the checkout to review (pins `base..head` under `refs/hotbed/reviews/`):
 
@@ -27,17 +29,18 @@ asked for a different provider or model:
 
 2. **Delegate the review via T3 Code's orchestrator sub-agent facility** (never use native sub-agent
    tools for another provider/model):
-   - Call `orchestrator_capabilities` (e.g. `search: "claude"`) to verify available providers/models.
+   - Follow the `providerInstanceId` and `model` printed in `hotbed review request`'s `reminder`
+     (or the user-requested provider/model).
+   - Call `orchestrator_capabilities` to verify available providers/models.
    - Call `delegate_task` (via `tool_search` + `tool_call` if deferred, or `acp-mcp-call delegate_task`
      if T3 MCP tools are absent) with:
      - `role: "review"`
      - `mode: "async"`
-     - `target: { providerInstanceId: "claudeAgent", model: "claude-opus-5-5" }` (or the user-requested
-       provider/model; keep default `isolation: "shared"` so the reviewer can read the pinned commits
-       in this checkout)
+     - `target: { providerInstanceId: "<from reminder>", model: "<from reminder>" }` (keep default
+       `isolation: "shared"` so the reviewer can read the pinned commits in this checkout)
      - `task`: give the reviewer sub-agent the review `#ID`, the checkout path, the exact version
        (`git diff BASE HEAD`, or tree at `HEAD` for `--whole`), any review `--instructions`, and
-       instructions to run `hotbed review start ID --model claude-opus-5-5`, inspect read-only without
+       instructions to run `hotbed review start ID --model <model>`, inspect read-only without
        editing files, report findings with `hotbed review findings ID`, and finish with
        `hotbed review finish ID --summary "..."` (or end its report with a ` ```json hotbed-findings `
        fenced block if hotbed is unreachable from the sub-agent).

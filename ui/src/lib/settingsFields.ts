@@ -132,8 +132,8 @@ export const FRESHEN_SECTION: SectionSpec = {
 
 /** Org-wide only: a node override shows these read-only. */
 export const CONTROLLER_SECTION: SectionSpec = {
-  title: "Controller & Session Lifecycle",
-  sub: "Per-organization session reaping timeouts enforced by this organization's Cloudflare Durable Object.",
+  title: "Controller, Sessions & Reviews",
+  sub: "Per-organization lifecycle timeouts and default reviewer settings enforced by this organization's Cloudflare Durable Object. Hot-reloads with zero restart.",
   columns: 2,
   fields: [
     {
@@ -153,6 +153,22 @@ export const CONTROLLER_SECTION: SectionSpec = {
       ctl.offlineGraceSeconds,
       "wait before reaping sessions on an offline node",
     ),
+    {
+      path: ["controller", "defaultReviewProvider"],
+      id: "ctrl-review-provider",
+      label: "Default reviewer provider",
+      kind: "text",
+      placeholder: ctl.defaultReviewProvider,
+      note: `T3 Code providerInstanceId for review delegation (default: ${ctl.defaultReviewProvider}; e.g. claudeAgent, codex, antigravity).`,
+    },
+    {
+      path: ["controller", "defaultReviewModel"],
+      id: "ctrl-review-model",
+      label: "Default reviewer model",
+      kind: "text",
+      placeholder: ctl.defaultReviewModel,
+      note: `Exact model ID for review delegation (default: ${ctl.defaultReviewModel}; e.g. claude-opus-5-5, gpt-6.2-astra).`,
+    },
   ],
 };
 

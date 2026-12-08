@@ -706,7 +706,7 @@ Reviews of an exact version by reviewer agents.
 
 ### `hotbed review request`
 
-Ask for a review of this checkout's exact version: from --base (default: where it left the remote's default branch) to --head (default: HEAD, or a snapshot of uncommitted changes), pinned under refs/hotbed/reviews so git keeps it. Names the implementer's exact model (--model, or inherited from the session). Prints the review and instructions to conduct it using T3 Code's orchestrator sub-agent facility (default reviewer: Claude claude-opus-5-5).
+Ask for a review of this checkout's exact version: from --base (default: where it left the remote's default branch) to --head (default: HEAD, or a snapshot of uncommitted changes), pinned under refs/hotbed/reviews so git keeps it. Names the implementer's exact model (--model, or inherited from the session). Prints the review and instructions to conduct it using T3 Code's orchestrator sub-agent facility (default reviewer configured in OrgControllerConfig / Settings, built-in default: Claude claude-opus-5-5).
 
 *MCP tool: `review_request` · uses `-s/--session`*
 
@@ -757,7 +757,7 @@ The review's page in the cockpit, to send the user.
 
 ### `hotbed review start ID`
 
-Reviewer: claim or join a review with your exact model (--model); several reviewers (and sub-agents in the same session) may review the same review. Returns the review with instructions for conducting it via T3 Code's orchestrator sub-agent facility (default: Claude claude-opus-5-5) or directly as a delegated reviewer sub-agent.
+Reviewer: claim or join a review with your exact model (--model); several reviewers (and sub-agents in the same session) may review the same review. Returns the review with instructions for conducting it via T3 Code's orchestrator sub-agent facility (default configured in OrgControllerConfig / Settings) or directly as a delegated reviewer sub-agent.
 
 *MCP tool: `review_start` · uses `-s/--session`*
 

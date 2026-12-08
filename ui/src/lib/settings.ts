@@ -37,6 +37,8 @@ export const BUILTIN_DEFAULTS = {
   controller: {
     sessionIdleTimeoutSeconds: 3600,
     offlineGraceSeconds: 86400,
+    defaultReviewProvider: "claudeAgent",
+    defaultReviewModel: "claude-opus-5-5",
   },
   vm: {
     cacheType: "Unsafe",
@@ -80,6 +82,8 @@ export interface SettingsDraft {
   controller: {
     sessionIdleTimeoutSeconds: string;
     offlineGraceSeconds: string;
+    defaultReviewProvider: string;
+    defaultReviewModel: string;
   };
 
   // Firecracker VM
@@ -191,6 +195,8 @@ export function workerConfigToDraft(cfg?: WorkerConfig): SettingsDraft {
     controller: {
       sessionIdleTimeoutSeconds: numStr(ctrl?.sessionIdleTimeoutSeconds),
       offlineGraceSeconds: numStr(ctrl?.offlineGraceSeconds),
+      defaultReviewProvider: ctrl?.defaultReviewProvider ?? "",
+      defaultReviewModel: ctrl?.defaultReviewModel ?? "",
     },
     vm: {
       enabled: triFromBool(vm?.enabled),
@@ -330,6 +336,8 @@ export function draftToWorkerConfigInput(draft: SettingsDraft, opts: { isOrgDefa
     const controller: NonNullable<WorkerConfigInput["controller"]> = {
       sessionIdleTimeoutSeconds: parseOptionalInt(draft.controller.sessionIdleTimeoutSeconds, "Session idle timeout", 60),
       offlineGraceSeconds: parseOptionalInt(draft.controller.offlineGraceSeconds, "Offline node grace", 0),
+      defaultReviewProvider: parseOptionalString(draft.controller.defaultReviewProvider),
+      defaultReviewModel: parseOptionalString(draft.controller.defaultReviewModel),
     };
     if (hasAnyValue(controller as Record<string, unknown>)) {
       out.controller = controller;
