@@ -81,6 +81,9 @@ func (s *Server) Sync(ctx context.Context, stream guestdv1connect.GuestServiceSy
 		declaredSubBytes += sm.BundleBytes
 	}
 
+	if err := os.MkdirAll(s.syncDir, 0o755); err != nil {
+		return nil, connect.NewError(connect.CodeInternal, "create sync dir: "+err.Error())
+	}
 	tmpDir, err := os.MkdirTemp(s.syncDir, "apply-*")
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, "create sync tmp dir: "+err.Error())

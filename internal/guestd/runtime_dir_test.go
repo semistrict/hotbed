@@ -218,3 +218,64 @@ func TestGuestdResolvesCommandAndShellUsingRequestEnvPATH(t *testing.T) {
 		t.Fatalf("StartShell output = %q, want %q", got, "from-req-path:shell-ok")
 	}
 }
+
+func TestStartCommandRecreatesMissingStateDirs(t *testing.T) {
+	workDir := t.TempDir()
+	stateDir := filepath.Join(t.TempDir(), "state")
+	runDir := t.TempDir()
+
+	sockDir, err := os.MkdirTemp("", "gd-state-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+
+	srv, err := guestd.NewServer(guestd.ServerConfig{
+		WorkDir:  workDir,
+		StateDir: stateDir,
+		RunDir:   runDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	sockPath := filepath.Join(sockDir, "p5000.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() { _ = srv.ServeControl(ctx, ln) }()
+
+	client := guestd.NewClient(guestd.UnixMapDialer(map[uint32]string{
+		guestd.ControlPort: sockPath,
+	}))
+	if _, err := client.WaitReady(ctx); err != nil {
+		t.Fatalf("WaitReady: %v", err)
+	}
+
+	// Simulate a guest command or tmpfs remount wiping /run/hotbed-guestd after boot.
+	if err := os.RemoveAll(stateDir); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := client.StartCommand(ctx, &guestdv1.StartCommandRequest{
+		Id:   "cmd-after-wipe",
+		Argv: []string{"/bin/sh", "-c", "printf recovered"},
+		Dir:  workDir,
+		Uid:  int32(os.Getuid()),
+		Gid:  int32(os.Getgid()),
+	}); err != nil {
+		t.Fatalf("StartCommand after stateDir wipe: %v", err)
+	}
+	var out bytes.Buffer
+	if _, err := client.StreamLogs(ctx, "cmd-after-wipe", 0, true, &out); err != nil {
+		t.Fatalf("StreamLogs: %v", err)
+	}
+	if got := out.String(); got != "recovered" {
+		t.Fatalf("StartCommand output = %q, want %q", got, "recovered")
+	}
+}

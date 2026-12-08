@@ -361,6 +361,10 @@ func (s *Server) StartCommand(_ context.Context, req *guestdv1.StartCommandReque
 		return existing.snapshot(), nil
 	}
 
+	if err := os.MkdirAll(s.logDir, 0o755); err != nil {
+		s.mu.Unlock()
+		return nil, connect.NewError(connect.CodeInternal, "create log dir: "+err.Error())
+	}
 	logPath := filepath.Join(s.logDir, req.Id+".log")
 	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
