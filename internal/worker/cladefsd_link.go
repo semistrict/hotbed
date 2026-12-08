@@ -18,7 +18,16 @@ import (
 // control socket: 32s on vm1 (2026-11-26). It only bounds what the upgrade
 // reports: a daemon that answers later is still picked up, since every
 // heartbeat follows its incarnation (cladefsdLink.sync).
-const cladefsdStartWait = 2 * time.Minute
+const (
+	cladefsdStartWait         = 2 * time.Minute
+	decommissionRetryInitial  = 30 * time.Second
+	decommissionRetryMax      = 15 * time.Minute
+)
+
+type decommissionRetry struct {
+	nextAttempt time.Time
+	backoff     time.Duration
+}
 
 // cladefsdLink is a worker's view of the cladefsd it talks to: the daemon's
 // incarnation, the peer mesh applied to it, and the retired hosts it has
@@ -27,10 +36,19 @@ const cladefsdStartWait = 2 * time.Minute
 // sync reads the incarnation on every heartbeat and starts afresh on a
 // change. Its zero value is a link to a daemon of incarnation 0.
 type cladefsdLink struct {
-	mu             sync.Mutex
-	incarnation    uint64
-	peers          []cladefs.PeerEndpoint // as last applied (SetScopedPeers), sorted
-	decommissioned map[uint64]bool
+	mu                  sync.Mutex
+	incarnation         uint64
+	peers               []cladefs.PeerEndpoint // as last applied (SetScopedPeers), sorted
+	decommissioned      map[uint64]bool
+	decommissionBackoff map[uint64]decommissionRetry
+	now                 func() time.Time
+}
+
+func (l *cladefsdLink) nowTime() time.Time {
+	if l.now != nil {
+		return l.now()
+	}
+	return time.Now()
 }
 
 func (l *cladefsdLink) Incarnation() uint64 {
@@ -72,6 +90,7 @@ func (l *cladefsdLink) restarted(incarnation uint64) {
 	l.incarnation = incarnation
 	l.peers = nil
 	l.decommissioned = nil
+	l.decommissionBackoff = nil
 }
 
 func normalizeScopedPeers(scoped []*pb.CladefsPeerEndpoint, legacy []string, fallbackSite string) []cladefs.PeerEndpoint {
@@ -138,25 +157,43 @@ func (l *cladefsdLink) sync(ctx context.Context, st *cladefs.Store, peerAddr, pe
 		}
 	}
 	for _, inc := range decommission {
+		now := l.nowTime()
 		l.mu.Lock()
-		skip := inc == 0 || inc == l.incarnation || l.decommissioned[inc]
+		retry := l.decommissionBackoff[inc]
+		skip := inc == 0 || inc == l.incarnation || l.decommissioned[inc] || (!retry.nextAttempt.IsZero() && now.Before(retry.nextAttempt))
 		l.mu.Unlock()
 		if skip {
 			continue
 		}
 		retired, left, err := st.DecommissionHost(ctx, inc)
 		if err != nil {
-			slog.Warn("cladefsd DecommissionHost failed", "incarnation", inc, "err", err)
+			l.mu.Lock()
+			if l.decommissionBackoff == nil {
+				l.decommissionBackoff = map[uint64]decommissionRetry{}
+			}
+			nextBackoff := retry.backoff * 2
+			if nextBackoff <= 0 {
+				nextBackoff = decommissionRetryInitial
+			} else if nextBackoff > decommissionRetryMax {
+				nextBackoff = decommissionRetryMax
+			}
+			l.decommissionBackoff[inc] = decommissionRetry{
+				nextAttempt: l.nowTime().Add(nextBackoff),
+				backoff:     nextBackoff,
+			}
+			l.mu.Unlock()
+			slog.Warn("cladefsd DecommissionHost failed", "incarnation", inc, "retryIn", nextBackoff, "err", err)
 			continue
 		}
 		slog.Info("decommissioned retired cladefs host", "incarnation", inc, "retired", retired, "left", left)
+		l.mu.Lock()
+		delete(l.decommissionBackoff, inc)
 		if left == 0 {
-			l.mu.Lock()
 			if l.decommissioned == nil {
 				l.decommissioned = map[uint64]bool{}
 			}
 			l.decommissioned[inc] = true
-			l.mu.Unlock()
 		}
+		l.mu.Unlock()
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"testing"
+	"time"
 
 	cladefsdv1 "github.com/semistrict/cladefs/go/cladefsd/v1"
 	"google.golang.org/grpc"
@@ -19,11 +20,12 @@ import (
 // restart does, and that records what the worker applies to it.
 type fakeLinkCladefsd struct {
 	cladefsdv1.CladefsdClient
-	incarnation    uint64
-	down           bool
-	setPeers       [][]string
-	setScopedPeers [][]cladefs.PeerEndpoint
-	decommission   []uint64
+	incarnation     uint64
+	down            bool
+	decommissionErr error
+	setPeers        [][]string
+	setScopedPeers  [][]cladefs.PeerEndpoint
+	decommission    []uint64
 }
 
 func (f *fakeLinkCladefsd) GetStats(context.Context, *cladefsdv1.GetStatsRequest, ...grpc.CallOption) (*cladefsdv1.GetStatsResponse, error) {
@@ -55,6 +57,9 @@ func (f *fakeLinkCladefsd) SetScopedPeers(_ context.Context, req *cladefsdv1.Set
 
 func (f *fakeLinkCladefsd) DecommissionHost(_ context.Context, req *cladefsdv1.DecommissionHostRequest, _ ...grpc.CallOption) (*cladefsdv1.DecommissionHostResponse, error) {
 	f.decommission = append(f.decommission, req.GetIncarnation())
+	if f.decommissionErr != nil {
+		return nil, f.decommissionErr
+	}
 	return &cladefsdv1.DecommissionHostResponse{}, nil
 }
 
@@ -134,5 +139,48 @@ func TestCladefsdLinkSkipsSetScopedPeersOnStandaloneNode(t *testing.T) {
 	}
 	if got := b.PeerSite(); got != "vultr-cdg" {
 		t.Fatalf("PeerSite = %q, want vultr-cdg", got)
+	}
+}
+
+func TestCladefsdLinkBacksOffFailedDecommissionHost(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 12, 8, 21, 0, 0, 0, time.UTC)
+	api := &fakeLinkCladefsd{
+		incarnation:     10,
+		decommissionErr: status.Error(codes.DeadlineExceeded, "context deadline exceeded"),
+	}
+	st, err := cladefs.NewStore(ctx, cladefs.Config{CellRoot: t.TempDir()}, api, nil, nil)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	b := newVMBackend("", statedir.VMConfig{})
+	b.link = cladefsdLink{incarnation: 10, now: func() time.Time { return now }}
+	b.store.Store(st)
+
+	// First failure triggers initial 30s backoff; heartbeats within 30s skip it.
+	b.ApplyHeartbeat(ctx, nil, nil, []uint64{42}, nil)
+	now = now.Add(10 * time.Second)
+	b.ApplyHeartbeat(ctx, nil, nil, []uint64{42}, nil)
+	if len(api.decommission) != 1 {
+		t.Fatalf("decommission calls during 30s backoff = %v, want 1 call", api.decommission)
+	}
+
+	// Past 30s: retried once, then backed off for 60s.
+	now = now.Add(25 * time.Second)
+	b.ApplyHeartbeat(ctx, nil, nil, []uint64{42}, nil)
+	now = now.Add(45 * time.Second)
+	b.ApplyHeartbeat(ctx, nil, nil, []uint64{42}, nil)
+	if len(api.decommission) != 2 {
+		t.Fatalf("decommission calls during 60s backoff = %v, want 2 calls", api.decommission)
+	}
+
+	// Past 60s and daemon recovers: succeeds and marks incarnation decommissioned.
+	api.decommissionErr = nil
+	now = now.Add(20 * time.Second)
+	b.ApplyHeartbeat(ctx, nil, nil, []uint64{42}, nil)
+	now = now.Add(time.Hour)
+	b.ApplyHeartbeat(ctx, nil, nil, []uint64{42}, nil)
+	if len(api.decommission) != 3 {
+		t.Fatalf("decommission calls after recovery = %v, want 3 calls", api.decommission)
 	}
 }
