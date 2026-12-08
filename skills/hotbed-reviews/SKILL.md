@@ -1,6 +1,6 @@
 ---
 name: hotbed-reviews
-description: Ask reviewer agents (and the user) to review an exact version of a change through hotbed, conduct a review via T3 Code's orchestrator sub-agent facility (default Codex gpt-6.2-astra, max 4 rounds), review one as a reviewer, and record each finding's decision. Use when asked to do a hotbed review, when a change needs review, or when given a hotbed review number.
+description: Ask reviewer agents (and the user) to review an exact version of a change through hotbed, conduct a review via T3 Code's orchestrator sub-agent facility (default Claude claude-opus-5-5, max 4 rounds), review one as a reviewer, and record each finding's decision. Use when asked to do a hotbed review, when a change needs review, or when given a hotbed review number.
 license: MIT
 ---
 
@@ -13,7 +13,7 @@ sub-agents sharing one session) can review the same review.
 ## Doing a hotbed review (default workflow)
 
 When asked to do a hotbed review, request the review in the checkout and conduct it using **T3
-Code's orchestrator sub-agent facility**, defaulting to **Codex `gpt-6.2-astra`** unless the user
+Code's orchestrator sub-agent facility**, defaulting to **Claude `claude-opus-5-5`** unless the user
 asked for a different provider or model:
 
 1. **Request the review** in the checkout to review (pins `base..head` under `refs/hotbed/reviews/`):
@@ -27,17 +27,17 @@ asked for a different provider or model:
 
 2. **Delegate the review via T3 Code's orchestrator sub-agent facility** (never use native sub-agent
    tools for another provider/model):
-   - Call `orchestrator_capabilities` (e.g. `search: "codex"`) to verify available providers/models.
+   - Call `orchestrator_capabilities` (e.g. `search: "claude"`) to verify available providers/models.
    - Call `delegate_task` (via `tool_search` + `tool_call` if deferred, or `acp-mcp-call delegate_task`
      if T3 MCP tools are absent) with:
      - `role: "review"`
      - `mode: "async"`
-     - `target: { providerInstanceId: "codex", model: "gpt-6.2-astra" }` (or the user-requested
+     - `target: { providerInstanceId: "claudeAgent", model: "claude-opus-5-5" }` (or the user-requested
        provider/model; keep default `isolation: "shared"` so the reviewer can read the pinned commits
        in this checkout)
      - `task`: give the reviewer sub-agent the review `#ID`, the checkout path, the exact version
        (`git diff BASE HEAD`, or tree at `HEAD` for `--whole`), any review `--instructions`, and
-       instructions to run `hotbed review start ID --model gpt-6.2-astra`, inspect read-only without
+       instructions to run `hotbed review start ID --model claude-opus-5-5`, inspect read-only without
        editing files, report findings with `hotbed review findings ID`, and finish with
        `hotbed review finish ID --summary "..."` (or end its report with a ` ```json hotbed-findings `
        fenced block if hotbed is unreachable from the sub-agent).
@@ -91,7 +91,7 @@ Each reviewer (in its own session, or as a sub-agent sharing the parent session)
 itself without spawning nested sub-agents:
 
 ```sh
-hotbed review start 7 --model gpt-6.2-astra [--subagent round-one]
+hotbed review start 7 --model claude-opus-5-5 [--subagent round-one]
                                  # claim/join the review, naming your exact model ID (required);
                                  # multiple models or sub-agents may start on the same review
 git diff BASE HEAD               # the commits are in the requester's checkout (refs/hotbed/reviews/HEAD)
@@ -121,9 +121,9 @@ hotbed review finish 7 [--reviewer 1] --summary "One race, one nit."   # or: hot
   cockpit:
 
   ```sh
-  hotbed review start 7 --model gpt-6.2-astra --subagent codex-review
-  hotbed review findings 7 --model gpt-6.2-astra --from-report report.md
-  hotbed review finish 7 --model gpt-6.2-astra --summary "$(head -1 report.md)"
+  hotbed review start 7 --model claude-opus-5-5 --subagent claude-review
+  hotbed review findings 7 --model claude-opus-5-5 --from-report report.md
+  hotbed review finish 7 --model claude-opus-5-5 --summary "$(head -1 report.md)"
   ```
 - Every decision and response explicitly records `actor_kind` (`USER` vs `AGENT`) plus the agent's
   exact `model`, `session`, optional `subagent`, and `t3code_thread_id`. `hotbed review respond`

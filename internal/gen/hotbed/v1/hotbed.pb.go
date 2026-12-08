@@ -32207,7 +32207,7 @@ type StartReviewRequest struct {
 	Id        int32  `protobuf:"varint,1,opt,name=id,proto3" json:"id,omitempty"`
 	SessionId string `protobuf:"bytes,2,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
 	// The exact model doing the review, as its provider names it
-	// (gpt-6.2-astra, claude-opus-4-6), not its family.
+	// (claude-opus-5-5, gpt-6.2-astra), not its family.
 	Model string `protobuf:"bytes,3,opt,name=model,proto3" json:"model,omitempty"`
 	// Optional sub-agent label/role when running as a sub-agent inside a session
 	// (e.g. verifying-reviewer, codex-exec).

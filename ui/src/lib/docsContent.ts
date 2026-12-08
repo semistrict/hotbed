@@ -356,11 +356,11 @@ export const WORKFLOW_GUIDES: readonly WorkflowGuide[] = [
     number: "04",
     category: "Verification",
     title: "Cross-model recorded reviews (max 4 rounds)",
-    tagline: "Say \"do a hotbed review\" in any thread to pin an immutable diff, delegate a different model (Codex) to audit it, and auto-file deferred findings.",
-    observedIn: "Bouncer, cladefs Batch AT/AV, and hotbed controller reviews (Claude/Gemini implementer -> Codex gpt-6.2-astra reviewer)",
+    tagline: "Say \"do a hotbed review\" in any thread to pin an immutable diff, delegate a different model (Claude Opus 5.5) to audit it, and auto-file deferred findings.",
+    observedIn: "Bouncer, cladefs Batch AT/AV, and hotbed controller reviews (defaulting to Claude claude-opus-5-5 reviewer)",
     howItWorks: [
       "The implementing agent runs hotbed review request in its worktree. Hotbed pins an immutable commit range under refs/hotbed/reviews/ (creating a snapshot commit if there are uncommitted edits) and records the implementer's exact model.",
-      "Both review request and review start print built-in orchestrator instructions so any thread — with zero prior context — delegates a read-only reviewer sub-agent on another harness/model (defaulting to Codex gpt-6.2-astra via T3 Code's delegate_task).",
+      "Both review request and review start print built-in orchestrator instructions so any thread — with zero prior context — delegates a read-only reviewer sub-agent on another harness/model (defaulting to Claude claude-opus-5-5 via T3 Code's delegate_task).",
       "The reviewer submits structured findings (important, pre_existing, or nit, with file/line excerpts and CONFIRMED/PLAUSIBLE verdicts). The implementer triages every single finding with a recorded decision: fixed --commit HEAD, invalid --evidence '...', wont-fix, dismiss, or defer.",
       "Rounds are hard-capped at 4. In rounds 3–4, the reviewer is explicitly told to flag only critical, non-deferrable issues (correctness, crashes, data loss, security) because every extra fix risks introducing new bugs.",
       "The review closes by itself once no finding is left open or accepted (until then session start and every poll remind the implementer), converting every deferred finding (especially real pre_existing issues spotted in surrounding code) into a ready Board task linked back to the review. You get a direct Cockpit link to inspect or click Verify / Fix if verified / Won't fix.",
@@ -368,11 +368,11 @@ export const WORKFLOW_GUIDES: readonly WorkflowGuide[] = [
     commands: [
       {
         label: "Request a review and triage its findings",
-        code: `hotbed review request --title "Impersonation guards" --instructions "check auth boundaries"\n# -> Follow the printed orchestrator instructions to delegate Codex reviewer\n\nhotbed review show 827\nhotbed review fixed 827 1 --commit HEAD --where auth.ts:44-68 --notes "enforced tenant check"\nhotbed review defer 827 2 --reason "pre-existing outside this diff; track separately"\nhotbed review invalid 827 3 --evidence "caller already validates scope at router.ts:112"\n# the review closes by itself once no finding is open or accepted\nhotbed review link 827`,
+        code: `hotbed review request --title "Impersonation guards" --instructions "check auth boundaries"\n# -> Follow the printed orchestrator instructions to delegate Claude reviewer\n\nhotbed review show 827\nhotbed review fixed 827 1 --commit HEAD --where auth.ts:44-68 --notes "enforced tenant check"\nhotbed review defer 827 2 --reason "pre-existing outside this diff; track separately"\nhotbed review invalid 827 3 --evidence "caller already validates scope at router.ts:112"\n# the review closes by itself once no finding is open or accepted\nhotbed review link 827`,
       },
     ],
     habits: [
-      "Always run reviews on a different model family than the implementer when possible (e.g. Codex reviewing Claude or Gemini).",
+      "Always run reviews on a different model family than the implementer when possible (e.g. Claude Opus 5.5 reviewing Gemini or Codex).",
       "Never let a review loop past 4 rounds — defer non-blocking cleanups so they land on the Board instead of churning a working diff.",
       "Include exact commit SHAs on fixed and line-level proof on invalid so the audit trail in /reviews stays trustworthy.",
     ],

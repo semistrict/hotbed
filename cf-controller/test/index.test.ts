@@ -4577,7 +4577,7 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 		expect(third.reminder ?? "").not.toContain(`review ${rev.id} `);
 	});
 
-	it("returns T3 Code orchestrator instructions (default Codex gpt-6.2-astra) and 4-round convergence guidance on requestReview and startReview without persisting reminder", async () => {
+	it("returns T3 Code orchestrator instructions (default Claude claude-opus-5-5) and 4-round convergence guidance on requestReview and startReview without persisting reminder", async () => {
 		const owner = ownerClients();
 		await owner.cluster.putRepo({
 			repo: create(RepoSchema, {
@@ -4599,12 +4599,12 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 				head: String(n).repeat(40),
 			});
 
-		// Round 1: requestReview and startReview return T3 Code orchestrator instructions defaulting to Codex gpt-6.2-astra.
+		// Round 1: requestReview and startReview return T3 Code orchestrator instructions defaulting to Claude claude-opus-5-5.
 		const r1 = await reqForHead(1);
 		expect(r1.reminder).toContain("orchestrator_capabilities");
 		expect(r1.reminder).toContain("delegate_task");
-		expect(r1.reminder).toContain('"codex"');
-		expect(r1.reminder).toContain("gpt-6.2-astra");
+		expect(r1.reminder).toContain('"claudeAgent"');
+		expect(r1.reminder).toContain("claude-opus-5-5");
 		expect(r1.reminder).toContain(`git diff ${base} ${"1".repeat(40)}`);
 		expect(r1.reminder).toContain("Review round 1 of 4");
 		expect(r1.reminder).toContain("Every fix can introduce new bugs");
@@ -4612,12 +4612,12 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 		const s1 = await owner.reviews.startReview({
 			id: r1.id,
 			sessionId: sess.id,
-			model: "gpt-6.2-astra",
+			model: "claude-opus-5-5",
 		});
 		expect(s1.reminder).toContain("orchestrator_capabilities");
 		expect(s1.reminder).toContain("delegate_task");
-		expect(s1.reminder).toContain('"codex"');
-		expect(s1.reminder).toContain("gpt-6.2-astra");
+		expect(s1.reminder).toContain('"claudeAgent"');
+		expect(s1.reminder).toContain("claude-opus-5-5");
 		expect(s1.reminder).toContain(`--reviewer 1`);
 		expect(s1.reminder).toContain("do not spawn nested sub-agents");
 		expect(s1.reminder).toContain("Review round 1 of 4");
@@ -4626,18 +4626,18 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 		const s1Again = await owner.reviews.startReview({
 			id: r1.id,
 			sessionId: sess.id,
-			model: "gpt-6.2-astra",
+			model: "claude-opus-5-5",
 		});
 		expect(s1Again.reminder).toBe(s1.reminder);
 
-		// Non-default model still names the default Codex gpt-6.2-astra and the registered model.
+		// Non-default model still names the default Claude claude-opus-5-5 and the registered model.
 		const s1Other = await owner.reviews.startReview({
 			id: r1.id,
 			sessionId: sess.id,
-			model: "claude-opus-4-6",
+			model: "gpt-6.2-astra",
 		});
+		expect(s1Other.reminder).toContain("claude-opus-5-5");
 		expect(s1Other.reminder).toContain("gpt-6.2-astra");
-		expect(s1Other.reminder).toContain("claude-opus-4-6");
 		expect(s1Other.reminder).toContain("--reviewer 2");
 
 		// Transient reminder is never persisted into getReview or listReviews.
@@ -4668,7 +4668,7 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 		const s3 = await owner.reviews.startReview({
 			id: r3.id,
 			sessionId: sess.id,
-			model: "gpt-6.2-astra",
+			model: "claude-opus-5-5",
 		});
 		expect(s3.reminder).toContain("Review round 3 of 4 (late round");
 
@@ -4680,7 +4680,7 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 		const s4 = await owner.reviews.startReview({
 			id: r4.id,
 			sessionId: sess.id,
-			model: "gpt-6.2-astra",
+			model: "claude-opus-5-5",
 		});
 		expect(s4.reminder).toContain("Review round 4 of 4 (final round");
 

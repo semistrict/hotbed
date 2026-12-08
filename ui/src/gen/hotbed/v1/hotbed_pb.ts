@@ -16992,7 +16992,7 @@ export type StartReviewRequest = Message<"hotbed.v1.StartReviewRequest"> & {
 
   /**
    * The exact model doing the review, as its provider names it
-   * (gpt-6.2-astra, claude-opus-4-6), not its family.
+   * (claude-opus-5-5, gpt-6.2-astra), not its family.
    *
    * @generated from field: string model = 3;
    */
@@ -31002,7 +31002,7 @@ export const ReviewService: GenService<{
    * refs/hotbed/reviews so git keeps it. Names the implementer's exact
    * model (--model, or inherited from the session). Prints the review and
    * instructions to conduct it using T3 Code's orchestrator sub-agent
-   * facility (default reviewer: Codex gpt-6.2-astra).
+   * facility (default reviewer: Claude claude-opus-5-5).
    *
    * @generated from rpc hotbed.v1.ReviewService.RequestReview
    */
@@ -31038,7 +31038,7 @@ export const ReviewService: GenService<{
    * Reviewer: claim or join a review with your exact model (--model);
    * several reviewers (and sub-agents in the same session) may review the
    * same review. Returns the review with instructions for conducting it via
-   * T3 Code's orchestrator sub-agent facility (default: Codex gpt-6.2-astra)
+   * T3 Code's orchestrator sub-agent facility (default: Claude claude-opus-5-5)
    * or directly as a delegated reviewer sub-agent.
    *
    * @generated from rpc hotbed.v1.ReviewService.StartReview

@@ -836,7 +836,7 @@ func TestReviewPreExistingDeferredToBoardOnClose(t *testing.T) {
 
 // Both `review request` and `review start` return plain-text and JSON
 // instructions to conduct the review via T3 Code's orchestrator sub-agent
-// facility (defaulting to Codex gpt-6.2-astra, capped at 4 rounds with
+// facility (defaulting to Claude claude-opus-5-5, capped at 4 rounds with
 // late-round convergence guidance), while `review show` does not persist it.
 func TestReviewRequestAndStartReturnOrchestratorInstructions(t *testing.T) {
 	t.Parallel()
@@ -851,7 +851,7 @@ func TestReviewRequestAndStartReturnOrchestratorInstructions(t *testing.T) {
 		v.main + ".." + v.head,
 		"orchestrator_capabilities",
 		"delegate_task",
-		"gpt-6.2-astra",
+		"claude-opus-5-5",
 		"Review round 1 of 4",
 	} {
 		if !strings.Contains(stdout, want) {
@@ -859,7 +859,7 @@ func TestReviewRequestAndStartReturnOrchestratorInstructions(t *testing.T) {
 		}
 	}
 
-	code, stdout, stderr = c.hotbed("review", "start", "1", "-s", "calm-heron", "--model", "gpt-6.2-astra")
+	code, stdout, stderr = c.hotbed("review", "start", "1", "-s", "calm-heron", "--model", "claude-opus-5-5")
 	if code != 0 {
 		t.Fatalf("review start plain: exit %d, stderr=%q", code, stderr)
 	}
@@ -868,7 +868,7 @@ func TestReviewRequestAndStartReturnOrchestratorInstructions(t *testing.T) {
 		"in-progress",
 		"orchestrator_capabilities",
 		"delegate_task",
-		"gpt-6.2-astra",
+		"claude-opus-5-5",
 		"--reviewer 1",
 		"do not spawn nested sub-agents",
 		"Review round 1 of 4",
@@ -891,7 +891,7 @@ func TestReviewRequestAndStartReturnOrchestratorInstructions(t *testing.T) {
 		t.Errorf("round 3 request reminder = %q, want late-round convergence guidance", r3.GetReminder())
 	}
 	s3 := &pb.Review{}
-	c.ok(s3, "review", "start", "3", "-s", "calm-heron", "--model", "gpt-6.2-astra")
+	c.ok(s3, "review", "start", "3", "-s", "calm-heron", "--model", "claude-opus-5-5")
 	if !strings.Contains(s3.GetReminder(), "Review round 3 of 4 (late round") || !strings.Contains(s3.GetReminder(), "cannot be deferred") {
 		t.Errorf("round 3 start reminder = %q, want late-round convergence guidance", s3.GetReminder())
 	}
