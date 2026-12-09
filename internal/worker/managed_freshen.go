@@ -253,8 +253,21 @@ func (e *Engine) recordWarmCladefsBase(p *pb.HostedProject, pbBase *projectBase,
 			Runtime: cladefsBaseRuntimeKind(pbBase.BaseID),
 		},
 	}
-	for _, r := range p.GetRepos() {
+	repoSpecs := p.GetRepos()
+	if len(repoSpecs) == 0 {
+		if proj := e.projects[p.Name]; proj != nil {
+			repoSpecs = proj.GetRepos()
+		}
+	}
+	seenRepos := make(map[string]bool, len(repoSpecs)+len(pbBase.Repos))
+	for _, r := range repoSpecs {
+		seenRepos[r.GetId()] = true
 		b.Repos = append(b.Repos, &pb.BaseRepo{Repo: r.GetId(), Commit: pbBase.Repos[r.GetId()]})
+	}
+	for _, id := range slices.Sorted(maps.Keys(pbBase.Repos)) {
+		if !seenRepos[id] {
+			b.Repos = append(b.Repos, &pb.BaseRepo{Repo: id, Commit: pbBase.Repos[id]})
+		}
 	}
 	// The steps it ran, as it recorded them: p's in p's order, then any
 	// others (a repo's that p, unresolved here, does not list).

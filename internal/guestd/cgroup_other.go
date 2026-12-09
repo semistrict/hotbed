@@ -36,5 +36,7 @@ func (c *cmdCgroup) stats() cmdCgroupStats {
 func setCmdOOMScoreAdj(int, int) {}
 
 func syncFilesystems()      {}
+func quiesceRootFS() func() { return nil }
+func rebootGuest() error    { return errors.New("poweroff requires Linux") }
 func powerOffGuest() error  { return errors.New("poweroff requires Linux") }
 func kernelRelease() string { return "" }

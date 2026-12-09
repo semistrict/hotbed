@@ -60,6 +60,7 @@ type ServerConfig struct {
 	// host tests running as root, which would otherwise reboot the host).
 	AllowPowerOff  bool
 	PowerOff       func() error                                          // optional override for powerOffGuest (tests)
+	QuiesceFS      func() func()                                         // optional override for quiesceRootFS (tests)
 	BeforeSync     func(context.Context)                                 // optional hook run during Shutdown before syncFilesystems (e.g. stop dockerd)
 	ReconfigureNet func(ctx context.Context, cidr, gateway string) error // optional override for eth0 IP reconfiguration (tests)
 
@@ -83,6 +84,8 @@ type Server struct {
 	profiler      profiler.Profiler
 	allowPowerOff bool
 	powerOff      func() error
+	customPower   bool
+	quiesceFS     func() func()
 	beforeSync    func(context.Context)
 
 	fileCacheThreshold     int64
@@ -182,8 +185,13 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		return nil, fmt.Errorf("create guestd sync dir: %w", err)
 	}
 	powerOffFn := cfg.PowerOff
+	customPower := powerOffFn != nil
 	if powerOffFn == nil {
 		powerOffFn = powerOffGuest
+	}
+	quiesceFn := cfg.QuiesceFS
+	if quiesceFn == nil {
+		quiesceFn = quiesceRootFS
 	}
 	return &Server{
 		workDir:                cfg.WorkDir,
@@ -196,6 +204,8 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		profiler:               cfg.Profiler,
 		allowPowerOff:          cfg.AllowPowerOff,
 		powerOff:               powerOffFn,
+		customPower:            customPower,
+		quiesceFS:              quiesceFn,
 		beforeSync:             cfg.BeforeSync,
 		reconfigureNet:         cfg.ReconfigureNet,
 		fileCacheThreshold:     cfg.FileCacheThreshold,
@@ -1089,10 +1099,29 @@ func (s *Server) Shutdown(ctx context.Context, req *guestdv1.ShutdownRequest) (*
 	if req.GetSyncFs() {
 		s.doSyncFS()
 	}
+	// Quiesce the root XFS filesystem (MS_REMOUNT|MS_RDONLY or FIFREEZE)
+	// synchronously BEFORE returning ShutdownResponse so the flush runs inside
+	// the host's 3m SyncShutdownTimeout rather than racing the 5s post-RPC
+	// ShutdownTimeout (board 16942). Only quiesce when powering off cleanly
+	// without a normalization error so a failed capture leaves the guest live.
+	var thaw func()
+	quiesced := false
+	if req.GetSyncFs() && req.GetPowerOff() && s.allowPowerOff && normErr == nil {
+		thaw = s.quiesceFS()
+		quiesced = true
+	}
 	if req.GetPowerOff() && s.allowPowerOff {
 		go func() {
 			time.Sleep(50 * time.Millisecond)
-			_ = s.powerOff()
+			if quiesced && !s.customPower {
+				if err := rebootGuest(); err != nil && thaw != nil {
+					thaw()
+				}
+				return
+			}
+			if err := s.powerOff(); err != nil && thaw != nil {
+				thaw()
+			}
 		}()
 	}
 	if normErr != nil {

@@ -177,3 +177,41 @@ func TestShutdownNormalizeWorkOwnerPropagatesLchownErrorAfterSync(t *testing.T) 
 		t.Fatal("Shutdown skipped syncFS when ownership normalization failed")
 	}
 }
+
+// Regression test for board 16942: Shutdown(SyncFs=true, PowerOff=true) must
+// quiesce the root filesystem synchronously BEFORE returning ShutdownResponse
+// so the XFS flush runs inside the host's 3m SyncShutdownTimeout instead of
+// racing the 5s post-RPC ShutdownTimeout and getting SIGKILLed mid-quiesce.
+func TestShutdownSyncPowerOffQuiescesBeforeReturning(t *testing.T) {
+	quiesced := false
+	powerOffCh := make(chan struct{}, 1)
+	srv, err := NewServer(ServerConfig{
+		WorkDir:       t.TempDir(),
+		StateDir:      t.TempDir(),
+		RunDir:        t.TempDir(),
+		AllowPowerOff: true,
+		QuiesceFS: func() func() {
+			quiesced = true
+			return nil
+		},
+		PowerOff: func() error {
+			powerOffCh <- struct{}{}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.syncFS = func() {}
+
+	if _, err := srv.Shutdown(t.Context(), &guestdv1.ShutdownRequest{
+		SyncFs:   true,
+		PowerOff: true,
+	}); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	if !quiesced {
+		t.Fatal("Shutdown returned before QuiesceFS ran")
+	}
+	<-powerOffCh
+}

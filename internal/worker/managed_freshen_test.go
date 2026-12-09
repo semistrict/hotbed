@@ -696,3 +696,26 @@ func TestAdoptedBaseRecordsTheStepsItRan(t *testing.T) {
 		t.Fatalf("adopted base's steps = %v, want %v", got, want)
 	}
 }
+
+// Regression test for board 16942: auto-capture calls recordWarmCladefsBase
+// with a minimal HostedProject{Name, ScratchEpoch} whose Repos slice is empty.
+// recordWarmCladefsBase must still populate b.Repos from pbBase.Repos so
+// `hotbed project bases` shows repo@commit instead of a blank commit field.
+func TestRecordWarmCladefsBasePreservesCapturedRepoCommits(t *testing.T) {
+	now := time.Unix(1795300000, 0)
+	e := limited(t, &now)
+	e.recordWarmCladefsBase(&pb.HostedProject{Name: "cladefs", ScratchEpoch: 1}, &projectBase{
+		BaseID: "cladefs-vm-cap-h5ouajkg",
+		Ref:    cladefs.CellRef{Tenant: 1, Cell: 9, Version: 4},
+		Repos:  map[string]string{"cladefs": "9569084abcdef1234567890abcdef1234567890a"},
+	}, "amd64")
+	e.mu.Lock()
+	b := clone(e.bases["cladefs-vm-cap-h5ouajkg"])
+	e.mu.Unlock()
+	if b == nil {
+		t.Fatal("base not recorded")
+	}
+	if len(b.Repos) != 1 || b.Repos[0].Repo != "cladefs" || b.Repos[0].Commit != "9569084abcdef1234567890abcdef1234567890a" {
+		t.Fatalf("captured base repos = %+v, want [cladefs@9569084...]", b.Repos)
+	}
+}

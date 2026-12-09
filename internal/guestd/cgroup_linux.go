@@ -389,18 +389,29 @@ func syncFilesystems() {
 	syscall.Sync()
 }
 
-func powerOffGuest() error {
-	thaw := QuiesceRootFS()
+func quiesceRootFS() (thaw func()) {
+	return QuiesceRootFS()
+}
+
+func rebootGuest() error {
 	// Firecracker x86_64 exits cleanly with status 0 on keyboard-controller
 	// reset (reboot=k -> LINUX_REBOOT_CMD_RESTART), whereas POWER_OFF halts
 	// the vCPU without exiting the VMM.
 	if err := syscall.Reboot(syscall.LINUX_REBOOT_CMD_RESTART); err != nil {
 		if err2 := syscall.Reboot(syscall.LINUX_REBOOT_CMD_POWER_OFF); err2 != nil {
-			if thaw != nil {
-				thaw()
-			}
 			return fmt.Errorf("reboot(RESTART/POWER_OFF): %w / %v", err, err2)
 		}
+	}
+	return nil
+}
+
+func powerOffGuest() error {
+	thaw := QuiesceRootFS()
+	if err := rebootGuest(); err != nil {
+		if thaw != nil {
+			thaw()
+		}
+		return err
 	}
 	return nil
 }
