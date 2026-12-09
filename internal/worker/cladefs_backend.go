@@ -1841,6 +1841,11 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 			e.cladefsd.noteWireMismatch(now, err)
 			e.weighHold(now)
 			w.ws().Suggestion = fmt.Sprintf("cladefsd and Firecracker on %s speak different wire versions: run `hotbed system upgrade %s` to restart cladefsd", e.cfg.Host, e.cfg.Host)
+		} else if isForkTimeout(err) {
+			now := e.now()
+			e.cladefsd.noteForkTimeout(now, err)
+			e.weighHold(now)
+			w.ws().Suggestion = fmt.Sprintf("cladefsd on %s timed out forking the workspace; rerun to place on another node", e.cfg.Host)
 		} else if cladefs.IsUnavailable(err) {
 			w.ws().Suggestion = fmt.Sprintf("cladefsd on %s does not answer: check it (systemctl status cladefsd, journalctl -u cladefsd), then run again", e.cfg.Host)
 		}
@@ -1899,9 +1904,10 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 		w.vmBoot = initBoot
 	}
 	w.ws().LastActiveAt = e.nowMs()
-	if !e.cladefsd.wireMismatchSince.IsZero() {
+	if !e.cladefsd.wireMismatchSince.IsZero() || e.cladefsd.forkTimeoutCount > 0 || !e.cladefsd.forkStalledUntil.IsZero() {
 		now := e.now()
 		e.cladefsd.clearWireMismatch(now)
+		e.cladefsd.clearForkStalled(now)
 		e.weighHold(now)
 	}
 	e.saveWorkspace(w, change{

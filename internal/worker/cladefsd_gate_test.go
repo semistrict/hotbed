@@ -285,3 +285,37 @@ func TestCladefsdStaleBinaryAndWireMismatchHoldNewWork(t *testing.T) {
 		t.Fatalf("admission after cladefsd counters reset = %+v, want unheld", a)
 	}
 }
+
+func TestCladefsdGateHoldsAfterConsecutiveForkTimeouts(t *testing.T) {
+	var g cladefsdGate
+	now := time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC)
+
+	// One fork timeout does not hold (avoids false positives on one-cell blips).
+	if g.noteForkTimeout(now, context.DeadlineExceeded) {
+		t.Fatal("single fork timeout held node, want unheld")
+	}
+
+	// Second consecutive fork timeout holds new work for cladefsdForkHoldTTL.
+	now = now.Add(30 * time.Second)
+	if !g.noteForkTimeout(now, errors.New("rpc error: code = Canceled desc = Timeout expired")) {
+		t.Fatal("second consecutive fork timeout did not hold node")
+	}
+	if r := g.reason(now); !strings.Contains(r, "2 consecutive workspace forks") {
+		t.Fatalf("reason = %q, want consecutive workspace forks message", r)
+	}
+
+	// Hold expires automatically after cladefsdForkHoldTTL so the node can be probed again.
+	if g.recomputeHolding(now.Add(cladefsdForkHoldTTL)) {
+		t.Fatal("fork stall hold did not expire after cladefsdForkHoldTTL")
+	}
+
+	// Successful fork immediately clears an active hold.
+	g.noteForkTimeout(now, context.DeadlineExceeded)
+	g.noteForkTimeout(now.Add(time.Second), context.DeadlineExceeded)
+	if !g.holding {
+		t.Fatal("expected hold after 2 consecutive fork timeouts")
+	}
+	if g.clearForkStalled(now.Add(2 * time.Second)) {
+		t.Fatal("clearForkStalled left node held")
+	}
+}

@@ -1,6 +1,8 @@
 package worker
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -15,7 +17,11 @@ import (
 // nothing; short enough that a cladefsd that cannot reach its bucket stops
 // taking work minutes after it starts failing, not an hour later, as ubu1's
 // did on 2026-11-29.
-const cladefsdWindow = 3 * time.Minute
+const (
+	cladefsdWindow               = 3 * time.Minute
+	cladefsdForkHoldTTL          = 5 * time.Minute
+	cladefsdForkTimeoutThreshold = 2
+)
 
 // cladefsdGate holds new work while the node's cladefsd cannot do its job:
 // every workspace is a cell it forks, from parts in the bucket it reaches,
@@ -82,6 +88,28 @@ type cladefsdGate struct {
 	// restarts, a system upgrade finishes, or a VM boots cleanly.
 	wireMismatchSince  time.Time
 	wireMismatchDetail string
+	// forkTimeoutCount tracks consecutive new-workspace ForkVersion timeouts
+	// within cladefsdForkHoldTTL. Reaching cladefsdForkTimeoutThreshold holds
+	// admissions for cladefsdForkHoldTTL so placement steers new runs to
+	// healthy nodes instead of piling onto a wedged cladefsd (#16930).
+	forkTimeoutCount  int
+	forkTimeoutLast   time.Time
+	forkStalledSince  time.Time
+	forkStalledUntil  time.Time
+	forkStalledDetail string
+}
+
+// isForkTimeout reports whether err is a cladefsd ForkVersion timeout
+// (DeadlineExceeded or gRPC Canceled: Timeout expired).
+func isForkTimeout(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "DeadlineExceeded") || strings.Contains(msg, "Timeout expired")
 }
 
 // isWireVersionMismatch reports whether err is a cladefsd/Firecracker wire
@@ -96,11 +124,51 @@ func isWireVersionMismatch(err error) bool {
 }
 
 func (g *cladefsdGate) recomputeHolding(now time.Time) bool {
+	if !g.forkStalledUntil.IsZero() && !now.Before(g.forkStalledUntil) {
+		g.forkTimeoutCount = 0
+		g.forkTimeoutLast = time.Time{}
+		g.forkStalledSince = time.Time{}
+		g.forkStalledUntil = time.Time{}
+		g.forkStalledDetail = ""
+	}
 	g.holding = !g.binaryStaleSince.IsZero() ||
 		!g.wireMismatchSince.IsZero() ||
+		(!g.forkStalledUntil.IsZero() && now.Before(g.forkStalledUntil)) ||
 		g.bucketHolds() ||
 		(!g.unansweredSince.IsZero() && now.Sub(g.unansweredSince) >= cladefsdWindow)
 	return g.holding
+}
+
+// noteForkTimeout records a new-workspace ForkVersion timeout; once
+// cladefsdForkTimeoutThreshold consecutive timeouts occur within
+// cladefsdForkHoldTTL, the node holds new work for cladefsdForkHoldTTL.
+func (g *cladefsdGate) noteForkTimeout(now time.Time, err error) bool {
+	if !g.forkTimeoutLast.IsZero() && now.Sub(g.forkTimeoutLast) > cladefsdForkHoldTTL {
+		g.forkTimeoutCount = 0
+	}
+	g.forkTimeoutCount++
+	g.forkTimeoutLast = now
+	if g.forkTimeoutCount >= cladefsdForkTimeoutThreshold {
+		if g.forkStalledSince.IsZero() {
+			g.forkStalledSince = now
+		}
+		g.forkStalledUntil = now.Add(cladefsdForkHoldTTL)
+		if err != nil {
+			g.forkStalledDetail = err.Error()
+		}
+	}
+	return g.recomputeHolding(now)
+}
+
+// clearForkStalled clears any consecutive fork-timeout hold once a workspace
+// forks cleanly or cladefsd restarts.
+func (g *cladefsdGate) clearForkStalled(now time.Time) bool {
+	g.forkTimeoutCount = 0
+	g.forkTimeoutLast = time.Time{}
+	g.forkStalledSince = time.Time{}
+	g.forkStalledUntil = time.Time{}
+	g.forkStalledDetail = ""
+	return g.recomputeHolding(now)
 }
 
 // weighBinaryStale records whether cladefsd's on-disk binary is newer than the
@@ -170,8 +238,13 @@ func (g *cladefsdGate) weigh(now time.Time, s *pb.ObjectStoreStats, err error) b
 		// A first sample, or a cladefsd started again: nothing to compare.
 		g.failingSince = time.Time{}
 		if had {
-			// cladefsd restarted; any prior wire mismatch may now be resolved.
+			// cladefsd restarted; any prior wire mismatch or fork stall may now be resolved.
 			g.wireMismatchSince, g.wireMismatchDetail = time.Time{}, ""
+			g.forkTimeoutCount = 0
+			g.forkTimeoutLast = time.Time{}
+			g.forkStalledSince = time.Time{}
+			g.forkStalledUntil = time.Time{}
+			g.forkStalledDetail = ""
 		}
 	case c.moved > prev.moved:
 		// The bucket answered.
@@ -202,7 +275,7 @@ func (g *cladefsdGate) bucketHolds() bool {
 
 // sampled says whether the gate has weighed any sample of cladefsd.
 func (g *cladefsdGate) sampled() bool {
-	return g.have || !g.unansweredSince.IsZero() || !g.binaryStaleSince.IsZero() || !g.wireMismatchSince.IsZero()
+	return g.have || !g.unansweredSince.IsZero() || !g.binaryStaleSince.IsZero() || !g.wireMismatchSince.IsZero() || !g.forkStalledSince.IsZero()
 }
 
 // failing is how long the sign that holds, or comes nearest to holding, has
@@ -221,6 +294,9 @@ func (g *cladefsdGate) failing(now time.Time) time.Duration {
 	if !g.wireMismatchSince.IsZero() {
 		d = max(d, now.Sub(g.wireMismatchSince))
 	}
+	if !g.forkStalledSince.IsZero() {
+		d = max(d, now.Sub(g.forkStalledSince))
+	}
 	return d
 }
 
@@ -233,6 +309,9 @@ func (g *cladefsdGate) reason(now time.Time) string {
 		return "cladefsd refused Firecracker's wire version (EPROTONOSUPPORT); run `hotbed system upgrade` to align cladefsd and Firecracker"
 	case !g.binaryStaleSince.IsZero():
 		return g.binaryStaleDetail
+	case !g.forkStalledUntil.IsZero() && now.Before(g.forkStalledUntil):
+		return fmt.Sprintf("cladefsd timed out %d consecutive workspace forks (%s); holding new work for %s until it recovers or restarts",
+			g.forkTimeoutCount, g.forkStalledDetail, g.forkStalledUntil.Sub(now).Round(time.Second))
 	case !g.unansweredSince.IsZero() && now.Sub(g.unansweredSince) >= cladefsdWindow:
 		return fmt.Sprintf("cladefsd has not answered for %s (%v); new work starts again once it does", now.Sub(g.unansweredSince).Round(time.Second), g.unanswered)
 	}
@@ -248,6 +327,8 @@ func (g *cladefsdGate) signal(now time.Time, waiting int32) *pb.AdmissionSignal 
 		detail = "refused Firecracker's wire version (EPROTONOSUPPORT); run hotbed system upgrade"
 	case !g.binaryStaleSince.IsZero():
 		detail = g.binaryStaleDetail
+	case !g.forkStalledUntil.IsZero() && now.Before(g.forkStalledUntil):
+		detail = fmt.Sprintf("timed out %d consecutive workspace forks (retrying in %s)", g.forkTimeoutCount, g.forkStalledUntil.Sub(now).Round(time.Second))
 	case !g.unansweredSince.IsZero():
 		detail = fmt.Sprintf("not answering since %s: %v", now.Sub(g.unansweredSince).Round(time.Second), g.unanswered)
 	case !g.failingSince.IsZero():
