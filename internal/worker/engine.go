@@ -503,6 +503,11 @@ type workspace struct {
 	// size reuse the warm VM while a different size triggers a clean reboot.
 	// Guarded by e.mu.
 	vmBoot unit.VMBoot
+	// bootTimeouts counts consecutive ErrGuestdBootTimeout failures on this
+	// workspace (guarded by e.mu). Reset on any successful start or sync;
+	// reaching workspaceBootTimeoutRetireThreshold retires the workspace so a
+	// stuck guest (e.g. hung XFS log recovery) does not wedge the session.
+	bootTimeouts int
 	// vmRetryAt is when to try again to stop its VM after stopping failed.
 	// Guarded by e.mu.
 	vmRetryAt time.Time

@@ -1122,6 +1122,9 @@ func TestManagerStartFailsOnAGuestWhoseConsoleIsSilent(t *testing.T) {
 	if err == nil {
 		t.Fatal("Start of a hung guest succeeded, want a timeout")
 	}
+	if !errors.Is(err, ErrGuestdBootTimeout) {
+		t.Fatalf("Start of a hung guest err = %v, want errors.Is(_, ErrGuestdBootTimeout)", err)
+	}
 	msg := err.Error()
 	if !strings.Contains(msg, "timed out waiting for hotbed-guestd: the guest's console has been silent for 1s") ||
 		!strings.Contains(msg, "console tail:\n[    0.000000] Linux version\n[    1.200000] stuck waiting for /dev/vext0") {

@@ -43,17 +43,20 @@ type lifecycleTestResolver struct {
 	cellLost map[string]bool
 	// cellBusy names workspaces whose cladefs cell is permanently wedged EBUSY.
 	cellBusy map[string]bool
+	// bootTimeout names workspaces whose VM times out waiting for hotbed-guestd.
+	bootTimeout map[string]bool
 }
 
 func newLifecycleTestResolver() *lifecycleTestResolver {
 	return &lifecycleTestResolver{
-		clients:   map[string]*guestd.Client{},
-		stopped:   map[string]bool{},
-		bootCount: map[string]int{},
-		stopCount: map[string]int{},
-		sizes:     map[string]unit.VMBoot{},
-		cellLost:  map[string]bool{},
-		cellBusy:  map[string]bool{},
+		clients:     map[string]*guestd.Client{},
+		stopped:     map[string]bool{},
+		bootCount:   map[string]int{},
+		stopCount:   map[string]int{},
+		sizes:       map[string]unit.VMBoot{},
+		cellLost:    map[string]bool{},
+		cellBusy:    map[string]bool{},
+		bootTimeout: map[string]bool{},
 	}
 }
 
@@ -66,6 +69,9 @@ func (r *lifecycleTestResolver) EnsureVM(_ context.Context, wsID string, size un
 	}
 	if r.cellBusy[wsID] {
 		return nil, fmt.Errorf("vm %s: start machine: %w: inspecting root cell: Errno(EBUSY)", wsID, vm.ErrCellBusy)
+	}
+	if r.bootTimeout[wsID] {
+		return nil, fmt.Errorf("vm %s: %w: the guest's console has been silent for 30s", wsID, vm.ErrGuestdBootTimeout)
 	}
 	if r.stopped[wsID] {
 		delete(r.stopped, wsID)
@@ -1214,6 +1220,43 @@ func TestWedgedCellBusyFailsTheWorkspace(t *testing.T) {
 	}
 	if wsSync.State != failedWS || !strings.Contains(wsSync.Reason, "EBUSY") {
 		t.Fatalf("workspace after Sync EBUSY = %v (%q), want failed with EBUSY reason", wsSync.State, wsSync.Reason)
+	}
+}
+
+func TestConsecutiveGuestdBootTimeoutsRetireWorkspace(t *testing.T) {
+	eng, resolver, _, now := newLifecycleTestEngine(t)
+	seedTestVMWorkspace(t, eng, resolver, "ws-hung", *now)
+	resolver.mu.Lock()
+	resolver.bootTimeout["ws-hung"] = true
+	resolver.mu.Unlock()
+	ctx := t.Context()
+
+	// 1st boot timeout fails the command but leaves the workspace alive for a retry.
+	run1, err := eng.Exec(ctx, &pb.RunCommandRequest{Id: "cmd-hung-1", WorkspaceId: "ws-hung", Args: []string{"/bin/sh", "-c", "true"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForCommandState(t, eng, run1.Id, failed)
+	ws, err := eng.Workspace("ws-hung")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ws.State == failedWS {
+		t.Fatalf("workspace retired after 1st boot timeout (%q), want alive for retry", ws.Reason)
+	}
+
+	// 2nd consecutive boot timeout retires the workspace so the next run gets a fresh one.
+	run2, err := eng.Exec(ctx, &pb.RunCommandRequest{Id: "cmd-hung-2", WorkspaceId: "ws-hung", Args: []string{"/bin/sh", "-c", "true"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForCommandState(t, eng, run2.Id, failed)
+	ws, err = eng.Workspace("ws-hung")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ws.State != failedWS || !strings.Contains(ws.Reason, "failed to boot 2 times in a row") {
+		t.Fatalf("workspace after 2nd boot timeout = %v (%q), want failed with boot-timeout reason", ws.State, ws.Reason)
 	}
 }
 

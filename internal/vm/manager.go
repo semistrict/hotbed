@@ -606,11 +606,11 @@ func (m *Manager) waitHealthy(ctx context.Context, unitName, consoleLog string, 
 		console.advanced(now)
 		switch {
 		case now.Sub(console.at) >= m.cfg.BootTimeout:
-			return checks, formatBootFailure(fmt.Sprintf("timed out waiting for hotbed-guestd: the guest's console has been silent for %s, %s into its boot (last err: %v)",
-				now.Sub(console.at).Round(time.Second), now.Sub(start).Round(time.Second), lastErr), consoleLog)
+			return checks, formatBootFailureErr(fmt.Errorf("%w: the guest's console has been silent for %s, %s into its boot (last err: %v)",
+				ErrGuestdBootTimeout, now.Sub(console.at).Round(time.Second), now.Sub(start).Round(time.Second), lastErr), consoleLog)
 		case now.After(limit):
-			return checks, formatBootFailure(fmt.Sprintf("timed out waiting for hotbed-guestd after %s, while the guest's console still advanced (last err: %v)",
-				m.cfg.BootLimit, lastErr), consoleLog)
+			return checks, formatBootFailureErr(fmt.Errorf("%w after %s, while the guest's console still advanced (last err: %v)",
+				ErrGuestdBootTimeout, m.cfg.BootLimit, lastErr), consoleLog)
 		}
 		select {
 		case <-ctx.Done():
@@ -639,14 +639,21 @@ func (c *consoleProgress) advanced(now time.Time) {
 	}
 }
 
+// ErrGuestdBootTimeout is wrapped by waitForGuestd when a VM fails to bring
+// hotbed-guestd up before the boot timeout or limit expires (e.g. a wedged
+// guest XFS log recovery). Callers can match it with errors.Is to retire a
+// workspace that repeatedly fails to boot.
+var ErrGuestdBootTimeout = errors.New("timed out waiting for hotbed-guestd")
+
 func formatBootFailure(base, consoleLog string) error {
-	var b strings.Builder
-	b.WriteString(base)
+	return formatBootFailureErr(errors.New(base), consoleLog)
+}
+
+func formatBootFailureErr(base error, consoleLog string) error {
 	if tail := readTail(consoleLog, 2048); tail != "" {
-		b.WriteString("\nconsole tail:\n")
-		b.WriteString(tail)
+		return fmt.Errorf("%w\nconsole tail:\n%s", base, tail)
 	}
-	return errors.New(b.String())
+	return base
 }
 
 // Reconnect scans cfg.RunDir for VMs that survived a hotbed-worker

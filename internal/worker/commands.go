@@ -1436,6 +1436,15 @@ func (e *Engine) admit(ctx context.Context) {
 						e.mu.Unlock()
 						continue
 					}
+					if errors.Is(err, vm.ErrGuestdBootTimeout) {
+						w.bootTimeouts++
+						if w.bootTimeouts >= workspaceBootTimeoutRetireThreshold {
+							e.failWorkspaceLocked(w, fmt.Sprintf("workspace %s failed to boot %d times in a row (hotbed-guestd timed out); rerun to get a fresh workspace (%v)", wsID, w.bootTimeouts, err))
+							finishAdmit()
+							e.mu.Unlock()
+							continue
+						}
+					}
 				}
 				e.end(c, failed, nil, "could not start: "+err.Error())
 				finishAdmit()
@@ -1457,6 +1466,9 @@ func (e *Engine) admit(ctx context.Context) {
 			continue
 		}
 		cmd := c.cmd()
+		if w, ok := e.workspaces[cmd.WorkspaceId]; ok {
+			w.bootTimeouts = 0
+		}
 		if cmd.State != queued || c.stopping {
 			// Stopped while it started.
 			e.mu.Unlock()

@@ -659,6 +659,8 @@ func (e *Engine) ReleaseWorkspace(ctx context.Context, id string) (retErr error)
 	return nil
 }
 
+const workspaceBootTimeoutRetireThreshold = 2
+
 const syncInProgressPrefix = "syncing "
 
 func syncInProgressReason(repo string) string { return syncInProgressPrefix + repo }
@@ -1073,6 +1075,22 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 				return nil, api.Errorf(api.CodeSyncRefused, "apply sync: %v", err).
 					WithSuggestion(fmt.Sprintf("workspace %s has been retired; rerun your command to get a fresh workspace", ws.Id))
 			}
+			if errors.Is(err, vm.ErrGuestdBootTimeout) {
+				e.mu.Lock()
+				retired := false
+				if w.ws().State != released {
+					w.bootTimeouts++
+					if w.bootTimeouts >= workspaceBootTimeoutRetireThreshold {
+						e.failWorkspaceLocked(w, fmt.Sprintf("workspace %s failed to boot %d times in a row (hotbed-guestd timed out); rerun to get a fresh workspace (%v)", ws.Id, w.bootTimeouts, err))
+						retired = true
+					}
+				}
+				e.mu.Unlock()
+				if retired {
+					return nil, api.Errorf(api.CodeSyncRefused, "apply sync: %v", err).
+						WithSuggestion(fmt.Sprintf("workspace %s has been retired after repeated boot timeouts; rerun your command to get a fresh workspace", ws.Id))
+				}
+			}
 			var applyErr *gitops.ApplyError
 			if errors.As(err, &applyErr) && applyErr.Mutated {
 				e.recordFailedSync(w, r.Repo, prevReason, applyErr)
@@ -1105,6 +1123,7 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 		cur.BaseCommitTime = h.AnchorCommitTime
 	}
 	if n > 0 {
+		w.bootTimeouts = 0
 		w.ws().Reason = prevReason
 	}
 	w.ws().LastActiveAt = e.nowMs()
