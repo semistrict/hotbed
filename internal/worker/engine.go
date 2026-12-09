@@ -624,11 +624,15 @@ type command struct {
 	// tmpGone closes once its temporary directory is removed; nil until it
 	// ends in this worker's life.
 	tmpGone chan struct{}
-	// lastFreshenStep, lastFreshenDone, and lastFreshenGitDone track the last
-	// step/phase progress broadcast for a freshen command.
-	lastFreshenStep    int
-	lastFreshenDone    bool
-	lastFreshenGitDone bool
+	// lastFreshenStep, lastFreshenDone, lastFreshenGitDone, and
+	// lastFreshenGitStatus track the last step/phase progress broadcast for a
+	// freshen command.
+	lastFreshenStep      int
+	lastFreshenDone      bool
+	lastFreshenGitDone   bool
+	lastFreshenGitStatus string
+	lastFreshenGitPct    float64
+	lastFreshenHasGitPct bool
 	// managedFreshen is non-nil for VM / cladefs-FUSE base builds scheduled
 	// through Engine admission control and finalized by EnsureProjectBase.
 	managedFreshen *managedFreshen

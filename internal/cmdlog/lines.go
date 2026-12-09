@@ -15,14 +15,32 @@ import (
 // dropped.
 const MaxLine = 64 << 10
 
+// maxCarriageLine bounds the latest carriage-return-updated progress segment
+// retained for an incomplete line (e.g. git --progress before its final \n).
+const maxCarriageLine = 512
+
 // Lines reads a growing log line by line, each call from where the last one
 // stopped, in memory bounded by MaxLine however long the log or its lines.
 // It is not safe for concurrent use.
 type Lines struct {
-	path string
-	off  int64  // bytes read from the log
-	part []byte // the line being read, up to MaxLine
-	buf  []byte
+	path   string
+	off    int64  // bytes read from the log
+	part   []byte // the line being read, up to MaxLine
+	crCur  []byte // current incomplete \r-delimited segment, up to maxCarriageLine
+	crLast []byte // latest non-empty \r-delimited segment on the current line
+	buf    []byte
+}
+
+// CarriageLine returns the latest non-empty carriage-return-delimited segment
+// observed on the current incomplete line (empty once a newline completes the
+// line). This lets callers observe live \r progress updates (such as git
+// --progress) before the trailing \n arrives, even when the line exceeds
+// MaxLine.
+func (l *Lines) CarriageLine() string {
+	if len(l.crCur) > 0 {
+		return string(l.crCur)
+	}
+	return string(l.crLast)
 }
 
 // NewLines reads the log at path from its start.
@@ -102,9 +120,11 @@ func (l *Lines) feed(data []byte, fn func([]byte)) {
 			chunk = data[:i]
 		}
 		if room := MaxLine - len(l.part); len(chunk) > room {
-			chunk = chunk[:room]
+			l.part = append(l.part, chunk[:room]...)
+		} else {
+			l.part = append(l.part, chunk...)
 		}
-		l.part = append(l.part, chunk...)
+		l.trackCR(chunk)
 		if i < 0 {
 			return
 		}
@@ -113,7 +133,32 @@ func (l *Lines) feed(data []byte, fn func([]byte)) {
 	}
 }
 
+func (l *Lines) trackCR(chunk []byte) {
+	for len(chunk) > 0 {
+		i := bytes.IndexByte(chunk, '\r')
+		seg := chunk
+		if i >= 0 {
+			seg = chunk[:i]
+		}
+		if room := maxCarriageLine - len(l.crCur); len(seg) > room {
+			l.crCur = append(l.crCur, seg[:room]...)
+		} else {
+			l.crCur = append(l.crCur, seg...)
+		}
+		if i < 0 {
+			return
+		}
+		if len(l.crCur) > 0 {
+			l.crLast = append(l.crLast[:0], l.crCur...)
+			l.crCur = l.crCur[:0]
+		}
+		chunk = chunk[i+1:]
+	}
+}
+
 func (l *Lines) emit(fn func([]byte)) {
 	fn(bytes.TrimSuffix(l.part, []byte("\r")))
 	l.part = l.part[:0]
+	l.crCur = l.crCur[:0]
+	l.crLast = l.crLast[:0]
 }

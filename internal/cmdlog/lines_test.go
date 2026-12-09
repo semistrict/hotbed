@@ -74,6 +74,53 @@ func TestLinesReadsABigLogInBoundedMemory(t *testing.T) {
 	}
 }
 
+func TestLinesCarriageLine(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "git.log")
+	l := NewLines(path)
+
+	appendBytes := func(s string) {
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteString(s); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Carriage-return updates before a newline expose the latest segment.
+	appendBytes("Receiving objects:  12% (12/100)\rReceiving objects:  42% (42/100)\r")
+	if err := l.Read(func([]byte) {}, 0); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := l.CarriageLine(), "Receiving objects:  42% (42/100)"; got != want {
+		t.Fatalf("CarriageLine = %q, want %q", got, want)
+	}
+
+	// Even after > MaxLine bytes of \r updates without a newline, CarriageLine
+	// still tracks the newest segment.
+	appendBytes(strings.Repeat("Receiving objects:  50% (50/100)\r", (MaxLine/30)+10))
+	appendBytes("Receiving objects:  91% (91/100)\r")
+	if err := l.Read(func([]byte) {}, 0); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := l.CarriageLine(), "Receiving objects:  91% (91/100)"; got != want {
+		t.Fatalf("CarriageLine after >MaxLine = %q, want %q", got, want)
+	}
+
+	// A newline clears CarriageLine once the line completes.
+	appendBytes("Receiving objects: 100% (100/100), done.\n")
+	if err := l.Read(func([]byte) {}, 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := l.CarriageLine(); got != "" {
+		t.Fatalf("CarriageLine after newline = %q, want empty", got)
+	}
+}
+
 func short(lines []string) []string {
 	out := make([]string, len(lines))
 	for i, s := range lines {

@@ -1219,7 +1219,7 @@ func Apply(ctx context.Context, g Git, bundle, commit, base string, subs []SubCh
 		}
 		done = append(done, s.Path)
 	}
-	if _, err := g.Run(ctx, "submodule", "update", "--quiet", "--init", "--recursive", "--force"); err != nil {
+	if _, err := g.Run(ctx, "submodule", "update", "--quiet", "--init", "--recursive", "--force", "--filter=blob:none", "--jobs=8"); err != nil {
 		return failAfterMutation(err)
 	}
 	diffFrom := ""

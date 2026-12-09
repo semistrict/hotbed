@@ -568,9 +568,21 @@ func (e *Engine) step(ctx context.Context) {
 		if st := states[i]; st != nil {
 			if c.isFreshen() {
 				step, steps, stepName, startMs, done, gitSec, gitDone := c.out.freshenLive()
+				gitStatus, gitPct, hasGitPct := c.out.gitLive()
+				var (
+					pushGitProg  bool
+					clearGitProg bool
+					gitUpd       cmdprogress.Update
+				)
 				e.mu.Lock()
 				if step != c.lastFreshenStep || done != c.lastFreshenDone || gitDone != c.lastFreshenGitDone {
 					c.lastFreshenStep, c.lastFreshenDone, c.lastFreshenGitDone = step, done, gitDone
+					if c.lastFreshenGitStatus != "" && (gitDone || step > 0 || done) {
+						c.lastFreshenGitStatus = ""
+						c.lastFreshenGitPct = 0
+						c.lastFreshenHasGitPct = false
+						clearGitProg = true
+					}
 					if b, ok := e.bases[c.rec.BaseId]; ok && b.State == building && b.Command == c.cmd().Id {
 						b.Steps = c.out.snapshotLive(b.Steps)
 						if steps > 0 {
@@ -600,8 +612,32 @@ func (e *Engine) step(ctx context.Context) {
 					} else {
 						e.notify()
 					}
+				} else if step == 0 && !done && !gitDone && gitStatus != "" &&
+					(gitStatus != c.lastFreshenGitStatus || hasGitPct != c.lastFreshenHasGitPct || gitPct != c.lastFreshenGitPct) {
+					c.lastFreshenGitStatus = gitStatus
+					c.lastFreshenGitPct = gitPct
+					c.lastFreshenHasGitPct = hasGitPct
+					pushGitProg = true
+					gitUpd = cmdprogress.Update{
+						HasStatus: true,
+						Status:    gitStatus,
+					}
+					if hasGitPct {
+						pct := gitPct
+						gitUpd.HasPercent = true
+						gitUpd.Percent = &pct
+					} else {
+						// Clear any percentage left over from a previous git sub-phase.
+						gitUpd.HasPercent = true
+					}
+					e.notify()
 				}
 				e.mu.Unlock()
+				if clearGitProg {
+					_, _ = e.UpdateCommandProgress(c.cmd().Id, cmdprogress.Update{Clear: true})
+				} else if pushGitProg {
+					_, _ = e.UpdateCommandProgress(c.cmd().Id, gitUpd)
+				}
 			}
 			e.observe(ctx, c, *st, sampledAt)
 		}

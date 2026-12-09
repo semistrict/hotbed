@@ -316,6 +316,10 @@ func (e *Engine) workspaceView(w *workspace) *pb.Workspace {
 			ws.Reason = fmt.Sprintf("snapshotting base %s", ws.BaseId)
 		case step > 0:
 			ws.Reason = fmt.Sprintf("freshening base %s: step %d/%d %s", ws.BaseId, step, steps, name)
+		default:
+			if gs, _, _ := c.out.gitLive(); gs != "" {
+				ws.Reason = fmt.Sprintf("freshening base %s: %s", ws.BaseId, gs)
+			}
 		}
 	}
 	return ws

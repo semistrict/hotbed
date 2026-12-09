@@ -75,10 +75,11 @@ func TestFreshenScriptChecksOutEveryRepoInWork(t *testing.T) {
 	got := freshenScript(repos, heads{"app": "a1", "lib": "l1"}, []string{"app", "gone", "../etc"}, []*pb.Step{{Name: "build", Script: "make"}})
 	for _, want := range []string{
 		"mkdir -p '/work'\nrm -rf '/work/gone'\n",
-		"cd '/work'\nif [ ! -d 'app'/.git ]; then git clone --quiet --filter=blob:none --no-checkout -- 'https://example.com/app.git' 'app'; fi\ncd 'app'\n",
-		"git checkout --quiet --detach --force 'a1'\n",
-		"cd '/work'\nif [ ! -d 'lib'/.git ]; then git clone --quiet --filter=blob:none --no-checkout -- 'https://example.com/lib.git' 'lib'; fi\ncd 'lib'\n",
-		"git checkout --quiet --detach --force 'l1'\n",
+		"cd '/work'\nif [ ! -d 'app'/.git ]; then printf '::hotbed:: git-phase %s\\n' 'cloning app'; git clone --progress --filter=blob:none --no-checkout -- 'https://example.com/app.git' 'app'; fi\ncd 'app'\n",
+		"git checkout --progress --detach --force 'a1'\n",
+		"git submodule update --progress --init --recursive --force --filter=blob:none --jobs=8",
+		"cd '/work'\nif [ ! -d 'lib'/.git ]; then printf '::hotbed:: git-phase %s\\n' 'cloning lib'; git clone --progress --filter=blob:none --no-checkout -- 'https://example.com/lib.git' 'lib'; fi\ncd 'lib'\n",
+		"git checkout --progress --detach --force 'l1'\n",
 		"cd '/work'\necho '::hotbed:: step 1/1 build'\n",
 	} {
 		if !strings.Contains(got, want) {
@@ -238,5 +239,49 @@ func TestStepsScriptQuotesMetacharacterStepNames(t *testing.T) {
 	settled := o.settle([]*pb.AppliedStep{{Name: "build", Hash: "h1", Ran: true}})
 	if len(settled) != 1 || !settled[0].Ok {
 		t.Errorf("normal step failed to settle from stepsScript output: %+v\noutput:\n%s", settled, stdout)
+	}
+}
+
+func TestOutputParsesGitPhaseAndCarriageProgress(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "freshen.log")
+	o := newOutput(path)
+
+	appendLog := func(s string) {
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteString(s); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		o.catchUp()
+	}
+
+	appendLog("::hotbed:: git-phase cloning rust\n")
+	if status, _, hasPct := o.gitLive(); status != "cloning rust" || hasPct {
+		t.Fatalf("after git-phase: got (%q, hasPct=%v), want (%q, false)", status, hasPct, "cloning rust")
+	}
+
+	// Carriage-return progress before newline updates live status and percent.
+	appendLog("Receiving objects:  10% (1000/10000)\rReceiving objects:  42% (4200/10000), 140.20 MiB | 38.40 MiB/s\r")
+	status, pct, hasPct := o.gitLive()
+	want := "cloning rust — Receiving objects:  42% (4200/10000), 140.20 MiB | 38.40 MiB/s"
+	if status != want || !hasPct || pct != 42 {
+		t.Fatalf("during clone: got (%q, %.0f, %v), want (%q, 42, true)", status, pct, hasPct, want)
+	}
+
+	// Switching sub-phase clears stale progress and percent.
+	appendLog("Receiving objects: 100% (10000/10000), done.\n::hotbed:: git-phase updating submodules of rust\n")
+	if status, _, hasPct := o.gitLive(); status != "updating submodules of rust" || hasPct {
+		t.Fatalf("after submodule phase: got (%q, hasPct=%v), want (%q, false)", status, hasPct, "updating submodules of rust")
+	}
+
+	// Finishing the git phase clears live git status.
+	appendLog("::hotbed:: phase-done git 1234567\n")
+	if status, _, hasPct := o.gitLive(); status != "" || hasPct {
+		t.Fatalf("after phase-done git: got (%q, hasPct=%v), want empty", status, hasPct)
 	}
 }

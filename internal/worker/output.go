@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -44,6 +45,10 @@ type found struct {
 	done        map[string]float64 // seconds each finished freshen step took
 	phaseDone   map[string]float64 // seconds each finished freshen phase took (e.g. "git")
 	repoHeads   map[string]string  // repo -> commit SHA from ::hotbed-head:: lines
+	gitPhase    string             // current git sub-phase from ::hotbed:: git-phase
+	gitProgress string             // latest git --progress line during the git phase
+	gitPct      float64            // latest percentage parsed from gitProgress
+	hasGitPct   bool
 }
 
 func newOutput(path string) *output { return &output{lines: cmdlog.NewLines(path)} }
@@ -55,6 +60,7 @@ var (
 	stepStart   = regexp.MustCompile(`^::hotbed:: step (\d+)/(\d+) (\S+)$`)
 	stepDone    = regexp.MustCompile(`^::hotbed:: step-done (\S+) (\d+)$`)
 	phaseDone   = regexp.MustCompile(`^::hotbed:: phase-done (\S+) (\d+)$`)
+	gitPctRe    = regexp.MustCompile(`\b(\d{1,3})%`)
 	stepsDone   = []byte("::hotbed:: steps done")
 )
 
@@ -174,6 +180,11 @@ func (o *output) readLines(max int64) {
 	if err := o.lines.Read(o.add, max); err != nil {
 		slog.Error("read command output", "err", err)
 	}
+	if cr := o.lines.CarriageLine(); cr != "" {
+		o.mu.Lock()
+		o.found.observeGitProgress(cr)
+		o.mu.Unlock()
+	}
 	if o.lines.Offset() > 0 {
 		_, _ = cmdlog.RecordIfGrown(path, time.Now().UnixMilli())
 	}
@@ -228,6 +239,29 @@ func (o *output) freshenLive() (step, steps int, name string, startMs int64, all
 	defer o.mu.Unlock()
 	gitSec, gitDone = o.found.phaseDone["git"]
 	return o.found.step, o.found.steps, o.found.stepName, o.found.stepStartMs, o.found.allDone, gitSec, gitDone
+}
+
+// gitLive reports the current live git phase/progress string and optional
+// completion percentage (0..100) while a freshen is in its git phase.
+func (o *output) gitLive() (status string, pct float64, hasPct bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.found.step > 0 || o.found.allDone {
+		return "", 0, false
+	}
+	if _, done := o.found.phaseDone["git"]; done {
+		return "", 0, false
+	}
+	switch {
+	case o.found.gitPhase != "" && o.found.gitProgress != "":
+		return o.found.gitPhase + " — " + o.found.gitProgress, o.found.gitPct, o.found.hasGitPct
+	case o.found.gitPhase != "":
+		return o.found.gitPhase, o.found.gitPct, o.found.hasGitPct
+	case o.found.gitProgress != "":
+		return o.found.gitProgress, o.found.gitPct, o.found.hasGitPct
+	default:
+		return "", 0, false
+	}
 }
 
 // gitSeconds returns the elapsed seconds reported by ::hotbed:: phase-done git.
@@ -326,6 +360,13 @@ func (f *found) line(l []byte) {
 		}
 		return
 	}
+	if bytes.HasPrefix(l, []byte("::hotbed:: git-phase ")) {
+		f.gitPhase = strings.TrimSpace(string(l[len("::hotbed:: git-phase "):]))
+		f.gitProgress = ""
+		f.gitPct = 0
+		f.hasGitPct = false
+		return
+	}
 	if bytes.HasPrefix(l, []byte("::hotbed:: phase-done ")) {
 		if m := phaseDone.FindSubmatch(l); m != nil {
 			us, _ := strconv.ParseInt(string(m[2]), 10, 64)
@@ -333,10 +374,21 @@ func (f *found) line(l []byte) {
 				f.phaseDone = map[string]float64{}
 			}
 			f.phaseDone[string(m[1])] = float64(us) / 1e6
+			if string(m[1]) == "git" {
+				f.gitPhase = ""
+				f.gitProgress = ""
+				f.gitPct = 0
+				f.hasGitPct = false
+			}
 		}
 		return
 	}
 	if !bytes.HasPrefix(l, []byte("::hotbed:: step")) {
+		if f.step == 0 {
+			if _, done := f.phaseDone["git"]; !done {
+				f.observeGitProgress(lastCarriageSegment(l))
+			}
+		}
 		return
 	}
 	if bytes.Equal(l, stepsDone) {
@@ -348,6 +400,10 @@ func (f *found) line(l []byte) {
 		f.steps, _ = strconv.Atoi(string(m[2]))
 		f.stepName = string(m[3])
 		f.stepStartMs = time.Now().UnixMilli()
+		f.gitPhase = ""
+		f.gitProgress = ""
+		f.gitPct = 0
+		f.hasGitPct = false
 		if f.started == nil {
 			f.started = map[string]bool{}
 		}
@@ -359,6 +415,66 @@ func (f *found) line(l []byte) {
 		}
 		f.done[string(m[1])] = float64(us) / 1e6
 	}
+}
+
+func lastCarriageSegment(l []byte) string {
+	for len(l) > 0 {
+		i := bytes.LastIndexByte(l, '\r')
+		if i < 0 {
+			return strings.TrimSpace(string(l))
+		}
+		if seg := strings.TrimSpace(string(l[i+1:])); seg != "" {
+			return seg
+		}
+		l = l[:i]
+	}
+	return ""
+}
+
+func (f *found) observeGitProgress(seg string) {
+	if f.step > 0 || f.allDone {
+		return
+	}
+	if _, done := f.phaseDone["git"]; done {
+		return
+	}
+	seg = strings.TrimSpace(seg)
+	if seg == "" {
+		return
+	}
+	if !isGitProgressLine(seg) {
+		return
+	}
+	if len(seg) > 120 {
+		seg = seg[:120]
+	}
+	f.gitProgress = seg
+	if m := gitPctRe.FindStringSubmatch(seg); m != nil {
+		if v, err := strconv.Atoi(m[1]); err == nil && v >= 0 && v <= 100 {
+			f.gitPct = float64(v)
+			f.hasGitPct = true
+		}
+	}
+}
+
+func isGitProgressLine(s string) bool {
+	for _, prefix := range []string{
+		"Cloning into ",
+		"remote: Counting objects:",
+		"remote: Compressing objects:",
+		"remote: Enumerating objects:",
+		"Receiving objects:",
+		"Resolving deltas:",
+		"Updating files:",
+		"Filtering content:",
+		"Checking out files:",
+		"Submodule ",
+	} {
+		if strings.HasPrefix(s, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // failure sorts how a command that ended in state failed into a kind people

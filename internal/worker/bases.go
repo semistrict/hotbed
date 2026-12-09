@@ -518,11 +518,14 @@ func freshenScript(repos []*pb.Repo, h heads, had []string, run []*pb.Step) stri
 		fmt.Fprintf(&b, "cd %s\n", q(WorkPath))
 		// Blobless: a base needs the files of the commits it checks out, not every version of
 		// every file (cladefs's history is 2.5 GiB of packs); git fetches others when asked for.
-		fmt.Fprintf(&b, "if [ ! -d %s/.git ]; then git clone --quiet --filter=blob:none --no-checkout -- %s %s; fi\n", id, q(r.GetUrl()), id)
+		// --progress streams live object/checkout counts into the freshen log so workspace
+		// status and Cockpit show progress on huge monorepos (board 16940).
+		fmt.Fprintf(&b, "if [ ! -d %s/.git ]; then printf '::hotbed:: git-phase %%s\\n' %s; git clone --progress --filter=blob:none --no-checkout -- %s %s; fi\n", id, q("cloning "+r.GetId()), q(r.GetUrl()), id)
 		fmt.Fprintf(&b, "cd %s\n", id)
-		fmt.Fprintf(&b, "git cat-file -e %s 2>/dev/null || git fetch --quiet --force origin %s || git fetch --quiet --force origin\n", q(h[r.GetId()]+"^{commit}"), commit)
-		fmt.Fprintf(&b, "git checkout --quiet --detach --force %s\n", commit)
-		b.WriteString("if [ -f .gitmodules ]; then git submodule update --quiet --init --recursive --force; fi\n")
+		fmt.Fprintf(&b, "if ! git cat-file -e %s 2>/dev/null; then printf '::hotbed:: git-phase %%s\\n' %s; git fetch --progress --force origin %s || git fetch --progress --force origin; fi\n", q(h[r.GetId()]+"^{commit}"), q("fetching "+r.GetId()), commit)
+		fmt.Fprintf(&b, "printf '::hotbed:: git-phase %%s\\n' %s\n", q("checking out "+r.GetId()))
+		fmt.Fprintf(&b, "git checkout --progress --detach --force %s\n", commit)
+		fmt.Fprintf(&b, "if [ -f .gitmodules ]; then printf '::hotbed:: git-phase %%s\\n' %s; git submodule update --progress --init --recursive --force --filter=blob:none --jobs=8; fi\n", q("updating submodules of "+r.GetId()))
 		// A workspace's own toolchain home starts empty; give rustup a default
 		// when the repo does not pin one.
 		b.WriteString(`if [ -f Cargo.toml ] && [ ! -f rust-toolchain.toml ] && [ ! -f rust-toolchain ] && command -v rustup >/dev/null; then rustup show active-toolchain >/dev/null 2>&1 || rustup default stable; fi` + "\n")
