@@ -17,6 +17,8 @@ export interface HotbedEnvironment {
   readonly storage: HotbedStorage;
   /** Platform-specific sign-out handler. */
   readonly signOut: () => void | Promise<void>;
+  /** Called when a token-mode route (e.g. /auth/switch-org) issues a replacement Bouncer session token. */
+  readonly onSessionRotated?: (next: { sessionToken: string; refreshAt: number | null }) => void | Promise<void>;
 }
 
 const memoryStorageMap = new Map<string, string>();
@@ -73,7 +75,9 @@ export interface CreateHotbedEnvironmentOptions {
   baseUrl: string;
   /** Optional relative HTTP base ("" on same-origin web so relative "/auth/me" works). */
   httpBaseUrl?: string;
-  getToken?: () => string | null | undefined;
+  getToken?: () => string | null | undefined | Promise<string | null | undefined>;
+  onAuthError?: (failedToken: string | null) => Promise<string | null>;
+  onSessionRotated?: (next: { sessionToken: string; refreshAt: number | null }) => void | Promise<void>;
   fetch?: typeof globalThis.fetch;
   useBinaryFormat?: boolean;
   storage?: HotbedStorage;
@@ -84,6 +88,7 @@ export function createHotbedEnvironment(opts: CreateHotbedEnvironmentOptions): H
   const transport = createHotbedTransport({
     baseUrl: opts.baseUrl,
     getToken: opts.getToken,
+    onAuthError: opts.onAuthError,
     fetch: opts.fetch,
     useBinaryFormat: opts.useBinaryFormat,
   });
@@ -92,6 +97,7 @@ export function createHotbedEnvironment(opts: CreateHotbedEnvironmentOptions): H
   const http = createHotbedHttp({
     baseUrl: opts.httpBaseUrl ?? opts.baseUrl,
     getToken: opts.getToken,
+    onAuthError: opts.onAuthError,
     fetch: opts.fetch,
   });
   return {
@@ -101,6 +107,7 @@ export function createHotbedEnvironment(opts: CreateHotbedEnvironmentOptions): H
     http,
     storage: opts.storage ?? memoryStorage,
     signOut: opts.signOut ?? (() => {}),
+    onSessionRotated: opts.onSessionRotated,
   };
 }
 

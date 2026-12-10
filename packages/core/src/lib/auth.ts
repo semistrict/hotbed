@@ -121,15 +121,25 @@ export function useAuthMe(enabled = true) {
 
 /** Moves the session into another organization (Bouncer's /auth/switch-org), which has its own cluster. */
 export function useSwitchOrganization() {
-  const { http, storage } = useHotbedEnv();
+  const { http, storage, onSessionRotated } = useHotbedEnv();
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (organizationId: string) =>
-      http.fetchJson<{ user: unknown; session_token?: string }>("/auth/switch-org", {
-        method: "POST",
-        body: JSON.stringify({ organization_id: organizationId }),
-      }),
-    onSuccess: async () => {
+      http.fetchJson<{ user: unknown; session?: string; session_token?: string; refresh_at?: number }>(
+        "/auth/switch-org",
+        {
+          method: "POST",
+          body: JSON.stringify({ organization_id: organizationId }),
+        },
+      ),
+    onSuccess: async (res) => {
+      const nextToken = (res.session ?? res.session_token ?? "").trim();
+      if (nextToken && onSessionRotated) {
+        await onSessionRotated({
+          sessionToken: nextToken,
+          refreshAt: typeof res.refresh_at === "number" && res.refresh_at > 0 ? res.refresh_at : null,
+        });
+      }
       try {
         storage.removeItem(PROJECT_STORAGE_KEY);
       } catch {

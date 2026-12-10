@@ -12,14 +12,17 @@ export interface DeviceLoginStart {
   deviceToken: string;
 }
 
+export interface RefreshedSession {
+  sessionToken: string;
+  /** Unix timestamp (seconds) after which the controller requires a refresh. */
+  refreshAt: number | null;
+  user?: { id: string; login: string; name: string };
+  organization?: { id: string; name: string; role: string } | null;
+}
+
 export type DevicePollResult =
   | { status: "pending"; interval?: number }
-  | {
-      status: "approved";
-      sessionToken: string;
-      user?: { id: string; login: string; name: string };
-      organization?: { id: string; name: string; role: string } | null;
-    }
+  | ({ status: "approved" } & RefreshedSession)
   | { status: "failed"; error: string };
 
 export interface ControllerHealth {
@@ -80,6 +83,34 @@ export async function startDeviceLogin(
   };
 }
 
+function parseSessionPayload(raw: Record<string, unknown>): RefreshedSession | null {
+  const sessionToken = String(raw.session_token ?? raw.token ?? raw.session ?? "").trim();
+  if (!sessionToken) return null;
+  const rawRefresh = raw.refresh_at;
+  const refreshAt =
+    typeof rawRefresh === "number" && Number.isFinite(rawRefresh) && rawRefresh > 0 ? rawRefresh : null;
+  const rawUser = raw.user as Record<string, unknown> | undefined;
+  const rawOrg = raw.organization as Record<string, unknown> | null | undefined;
+  return {
+    sessionToken,
+    refreshAt,
+    user: rawUser
+      ? {
+          id: String(rawUser.sub ?? rawUser.id ?? ""),
+          login: String(rawUser.username ?? rawUser.login ?? rawUser.sub ?? ""),
+          name: String(rawUser.name ?? rawUser.username ?? ""),
+        }
+      : undefined,
+    organization: rawOrg
+      ? {
+          id: String(rawOrg.id ?? ""),
+          name: String(rawOrg.name ?? ""),
+          role: String(rawOrg.role ?? "member"),
+        }
+      : null,
+  };
+}
+
 export async function pollDeviceLogin(
   baseUrl: string,
   deviceToken: string,
@@ -100,35 +131,40 @@ export async function pollDeviceLogin(
     };
   }
   if (status === "approved") {
-    const sessionToken = String(raw.session_token ?? raw.token ?? raw.session ?? "").trim();
-    if (!sessionToken) {
+    const parsed = parseSessionPayload(raw);
+    if (!parsed) {
       return { status: "failed", error: "Approved response did not contain a session token" };
     }
-    const rawUser = raw.user as Record<string, unknown> | undefined;
-    const rawOrg = raw.organization as Record<string, unknown> | null | undefined;
     return {
       status: "approved",
-      sessionToken,
-      user: rawUser
-        ? {
-            id: String(rawUser.sub ?? rawUser.id ?? ""),
-            login: String(rawUser.username ?? rawUser.login ?? rawUser.sub ?? ""),
-            name: String(rawUser.name ?? rawUser.username ?? ""),
-          }
-        : undefined,
-      organization: rawOrg
-        ? {
-            id: String(rawOrg.id ?? ""),
-            name: String(rawOrg.name ?? ""),
-            role: String(rawOrg.role ?? "member"),
-          }
-        : null,
+      ...parsed,
     };
   }
   return {
     status: "failed",
     error: String(raw.error_description ?? raw.error ?? (status || "Device authorization failed")),
   };
+}
+
+/** Renews a Bouncer token-mode session (`bws1....`) via POST /auth/refresh. */
+export async function refreshSessionToken(
+  baseUrl: string,
+  currentToken: string,
+  fetchImpl: typeof globalThis.fetch = globalThis.fetch,
+): Promise<RefreshedSession> {
+  const raw = await postAuthJson<Record<string, unknown>>(baseUrl, "/auth/refresh", undefined, currentToken, fetchImpl);
+  const parsed = parseSessionPayload(raw);
+  if (!parsed) {
+    throw new Error("Controller did not return a refreshed session token");
+  }
+  return parsed;
+}
+
+/** Whether a Bouncer token-mode session should be renewed proactively (60s margin, matching internal/cliauth). */
+export function sessionNeedsRefresh(token: string | null | undefined, refreshAtSec: number | null | undefined, nowMs = Date.now()): boolean {
+  if (!token?.startsWith("bws1.")) return false;
+  if (!refreshAtSec || !Number.isFinite(refreshAtSec)) return false;
+  return nowMs / 1000 + 60 >= refreshAtSec;
 }
 
 export async function logoutSessionToken(

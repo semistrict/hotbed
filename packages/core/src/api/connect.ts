@@ -1,5 +1,5 @@
 import type { MessageInitShape } from "@bufbuild/protobuf";
-import { createClient, type Interceptor, type Transport } from "@connectrpc/connect";
+import { Code, ConnectError, createClient, type Interceptor, type Transport } from "@connectrpc/connect";
 import { createConnectTransport } from "@connectrpc/connect-web";
 import {
   AgentService,
@@ -48,8 +48,13 @@ export type Clients = ReturnType<typeof createClients>;
 
 export interface HotbedTransportOptions {
   baseUrl: string;
-  /** Optional Bearer token provider (used by native/mobile clients). */
-  getToken?: () => string | null | undefined;
+  /** Optional Bearer token provider (sync or async; used by native/mobile clients). */
+  getToken?: () => string | null | undefined | Promise<string | null | undefined>;
+  /**
+   * Called when an RPC fails with PermissionDenied/Unauthenticated (e.g. an
+   * expired Bouncer `bws1.` token). Returns a refreshed token to retry once, or null.
+   */
+  onAuthError?: (failedToken: string | null) => Promise<string | null>;
   /** Optional custom fetch (e.g. `expo/fetch` on React Native for streaming support). */
   fetch?: typeof globalThis.fetch;
   /** Use JSON wire format instead of binary protobuf (useful if a runtime lacks binary stream support). */
@@ -61,12 +66,27 @@ export function createHotbedTransport(opts: HotbedTransportOptions): Transport {
   const interceptors: Interceptor[] = [];
   if (opts.getToken) {
     const getToken = opts.getToken;
+    const onAuthError = opts.onAuthError;
     interceptors.push((next) => async (req) => {
-      const token = getToken()?.trim();
+      const token = (await getToken())?.trim() || null;
       if (token && !req.header.has("Authorization")) {
         req.header.set("Authorization", `Bearer ${token}`);
       }
-      return next(req);
+      try {
+        return await next(req);
+      } catch (err) {
+        if (onAuthError && !req.stream) {
+          const ce = ConnectError.from(err);
+          if (ce.code === Code.PermissionDenied || ce.code === Code.Unauthenticated) {
+            const refreshed = (await onAuthError(token))?.trim() || null;
+            if (refreshed && refreshed !== token) {
+              req.header.set("Authorization", `Bearer ${refreshed}`);
+              return await next(req);
+            }
+          }
+        }
+        throw err;
+      }
     });
   }
   return createConnectTransport({

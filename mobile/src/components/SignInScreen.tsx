@@ -60,7 +60,7 @@ export function SignInScreen() {
         if (res.status === "approved") {
           setDevice(null);
           await WebBrowser.dismissBrowser().catch(() => {});
-          await signIn(baseUrl, res.sessionToken);
+          await signIn(baseUrl, res.sessionToken, res.refreshAt);
           return;
         }
         throw new Error(res.error);
