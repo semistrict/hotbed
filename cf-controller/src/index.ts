@@ -30,6 +30,7 @@ import {
 	workerTunnelDoName,
 } from "./worker-tunnel-do.ts";
 import { handleWorkerSetupScript } from "./worker-setup-script.ts";
+import { resolveUiMode, withVary } from "./mobile-web.ts";
 import { handleUniversalLinksRoute } from "./universal-links.ts";
 import {
 	attachInternalAuth,
@@ -68,10 +69,12 @@ function acceptsHtml(req: Request): boolean {
 
 function isSpaFallbackCandidate(request: Request, pathname: string): boolean {
 	if (request.method !== "GET" && request.method !== "HEAD") return false;
-	if (pathname.startsWith("/assets/")) return false;
+	if (pathname.startsWith("/assets/") || pathname.startsWith("/_expo/")) return false;
 	if (STATIC_ASSET_EXT_RE.test(pathname)) return false;
 	return true;
 }
+
+const UI_VARY_HEADERS = ["User-Agent", "Sec-CH-UA-Mobile", "Cookie"] as const;
 
 /**
  * Public documentation routes and the static bundle assets needed to render
@@ -89,6 +92,24 @@ function isPublicDocsAsset(request: Request, pathname: string): boolean {
 	);
 }
 
+async function fetchMobileIndexAsset(
+	assets: Fetcher,
+	request: Request,
+	url: URL,
+): Promise<Response | null> {
+	const mobileRoot = new URL("/mobile/", url);
+	const rootRes = await assets.fetch(new Request(mobileRoot.toString(), request));
+	if (rootRes.status !== 404) {
+		return rootRes;
+	}
+	const mobileIndex = new URL("/mobile/index.html", url);
+	const indexRes = await assets.fetch(new Request(mobileIndex.toString(), request));
+	if (indexRes.status !== 404) {
+		return indexRes;
+	}
+	return null;
+}
+
 /**
  * Fetches static assets with SPA deep-link fallback.
  *
@@ -96,20 +117,38 @@ function isPublicDocsAsset(request: Request, pathname: string): boolean {
  * which responds to `/index.html` with a `307 Temporary Redirect` to `/`. Fetching `/`
  * directly returns `200 OK` with `index.html` so deep links stay at their requested URL
  * instead of redirecting browsers back to the root `/` page.
+ *
+ * When `preferMobile` is true and the request is an SPA navigation, serves the bundled
+ * React Native Web shell from `/mobile/` (falling back to desktop `/` if mobile assets
+ * are not bundled in the current environment).
  */
-async function fetchCockpitAsset(assets: Fetcher, request: Request, url: URL): Promise<Response> {
+async function fetchCockpitAsset(
+	assets: Fetcher,
+	request: Request,
+	url: URL,
+	preferMobile = false,
+): Promise<Response> {
+	const isSpaNav = isSpaFallbackCandidate(request, url.pathname);
+	if (preferMobile && isSpaNav) {
+		const mobileRes = await fetchMobileIndexAsset(assets, request, url);
+		if (mobileRes) {
+			return withVary(mobileRes, UI_VARY_HEADERS);
+		}
+	}
+
 	const assetRes = await assets.fetch(request);
-	if (assetRes.status !== 404 || !isSpaFallbackCandidate(request, url.pathname)) {
-		return assetRes;
+	if (assetRes.status !== 404 || !isSpaNav) {
+		return isSpaNav ? withVary(assetRes, UI_VARY_HEADERS) : assetRes;
 	}
 	const rootUrl = new URL("/", url);
 	const rootRes = await assets.fetch(new Request(rootUrl.toString(), request));
 	if (rootRes.status !== 404) {
-		return rootRes;
+		return withVary(rootRes, UI_VARY_HEADERS);
 	}
 	// Fallback for environments configured with html_handling: "none".
 	const indexUrl = new URL("/index.html", url);
-	return assets.fetch(new Request(indexUrl.toString(), request));
+	const indexRes = await assets.fetch(new Request(indexUrl.toString(), request));
+	return withVary(indexRes, UI_VARY_HEADERS);
 }
 
 function sanitizeIncomingRequest(request: Request): Request {
@@ -503,8 +542,15 @@ export default {
 		}
 
 		if (env.ASSETS) {
-			const assetRes = await fetchCockpitAsset(env.ASSETS, request, url);
-			return withSetCookie(assetRes, setCookie);
+			const uiDecision = resolveUiMode(request, url);
+			const assetRes = await fetchCockpitAsset(
+				env.ASSETS,
+				request,
+				url,
+				uiDecision.mode === "mobile",
+			);
+			const cookies = uiDecision.setCookie ? [...setCookie, uiDecision.setCookie] : setCookie;
+			return withSetCookie(assetRes, cookies);
 		}
 
 		return withSetCookie(

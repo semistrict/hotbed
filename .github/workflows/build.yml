@@ -365,8 +365,8 @@ jobs:
       - name: Build UI assets
         if: steps.guard.outputs.skip != 'true'
         run: |
-          pnpm install --frozen-lockfile --filter @hotbed/ui...
-          pnpm --filter @hotbed/ui build
+          pnpm install --frozen-lockfile --filter @hotbed/ui... --filter @hotbed/mobile...
+          node scripts/bundle-web-assets.mjs
       - name: Install cf-controller dependencies
         if: steps.guard.outputs.skip != 'true'
         run: pnpm -C cf-controller install --frozen-lockfile

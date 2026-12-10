@@ -9,7 +9,7 @@ interface WebGlobals {
     setItem(key: string, value: string): void;
     removeItem(key: string): void;
   };
-  location?: { origin?: string };
+  location?: { origin?: string; assign?: (url: string) => void };
   document?: {
     documentElement?: { style?: { backgroundColor?: string; colorScheme?: string } };
     body?: { style?: { backgroundColor?: string; color?: string } };
@@ -103,6 +103,23 @@ export function getWebOrigin(): string | null {
     return origin.replace(/\/+$/, "");
   }
   return null;
+}
+
+/** Navigates the current browser tab on web. No-op on native. */
+export function navigateWeb(url: string): void {
+  if (!isWeb) return;
+  webGlobals().location?.assign?.(url);
+}
+
+/** Appends `?ui=desktop` (or `&ui=desktop`) so desktop cockpit routes open without mobile auto-redirect. */
+export function withDesktopUiParam(url: string): string {
+  try {
+    const parsed = new URL(url);
+    parsed.searchParams.set("ui", "desktop");
+    return parsed.toString();
+  } catch {
+    return url.includes("?") ? `${url}&ui=desktop` : `${url}?ui=desktop`;
+  }
 }
 
 /** Syncs the HTML page background and color-scheme on web to match the active Hotbed palette. */

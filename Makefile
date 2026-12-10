@@ -11,8 +11,8 @@ dev-cockpit:
 	go run ./cmd/dev-cockpit
 
 ui:
-	pnpm install --frozen-lockfile --filter @hotbed/ui...
-	pnpm --filter @hotbed/ui build
+	pnpm install --frozen-lockfile --filter @hotbed/ui... --filter @hotbed/mobile...
+	node scripts/bundle-web-assets.mjs
 
 sqlc:
 	sqlc generate

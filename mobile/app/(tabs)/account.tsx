@@ -21,7 +21,7 @@ import {
   SectionHeader,
   SegmentedControl,
 } from "../../src/components/ui";
-import { confirmAction } from "../../src/platform";
+import { confirmAction, isWeb, navigateWeb, withDesktopUiParam } from "../../src/platform";
 import { useTheme } from "../../src/theme/ThemeProvider";
 
 export default function AccountTabScreen() {
@@ -111,9 +111,16 @@ export default function AccountTabScreen() {
         <SectionHeader title="Full Web Cockpit" subtitle="Open desktop-only views (Admin Explorer, Settings, Docs, Schedules)" />
         <Card style={{ gap: 8 }}>
           <Button
-            label="Open Cockpit in Browser"
+            label={isWeb ? "Switch to Desktop Cockpit" : "Open Cockpit in Browser"}
             variant="secondary"
-            onPress={() => void WebBrowser.openBrowserAsync(controllerUrl)}
+            onPress={() => {
+              const desktopUrl = withDesktopUiParam(`${controllerUrl}/`);
+              if (isWeb) {
+                navigateWeb(desktopUrl);
+              } else {
+                void WebBrowser.openBrowserAsync(desktopUrl);
+              }
+            }}
           />
           <Button label="Sign out" variant="destructive" onPress={confirmSignOut} />
         </Card>

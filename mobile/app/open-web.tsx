@@ -3,6 +3,7 @@ import { Stack, useLocalSearchParams, useRouter } from "expo-router";
 import * as WebBrowser from "expo-web-browser";
 import { useMobileSession } from "../src/auth/SessionProvider";
 import { Button, Card, MONO_FONT } from "../src/components/ui";
+import { isWeb, navigateWeb, withDesktopUiParam } from "../src/platform";
 import { useTheme } from "../src/theme/ThemeProvider";
 
 /**
@@ -14,7 +15,8 @@ export default function OpenWebScreen() {
   const { controllerUrl } = useMobileSession();
   const router = useRouter();
   const { url, path } = useLocalSearchParams<{ url?: string; path?: string }>();
-  const targetUrl = url || `${controllerUrl}${path || ""}`;
+  const rawTarget = url || `${controllerUrl}${path || ""}`;
+  const targetUrl = withDesktopUiParam(rawTarget);
 
   return (
     <>
@@ -28,7 +30,16 @@ export default function OpenWebScreen() {
           <Text style={[styles.urlText, { color: palette.frost }]} selectable>
             {targetUrl}
           </Text>
-          <Button label="Open in Browser" onPress={() => void WebBrowser.openBrowserAsync(targetUrl)} />
+          <Button
+            label={isWeb ? "Open Desktop View" : "Open in Browser"}
+            onPress={() => {
+              if (isWeb) {
+                navigateWeb(targetUrl);
+              } else {
+                void WebBrowser.openBrowserAsync(targetUrl);
+              }
+            }}
+          />
           <Button label="Back to Questions" variant="ghost" onPress={() => router.replace("/(tabs)/questions")} />
         </Card>
       </View>

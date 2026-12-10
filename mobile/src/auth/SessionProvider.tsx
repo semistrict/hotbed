@@ -13,7 +13,7 @@ import {
 } from "@hotbed/core/api";
 import { fetchAuthMeWith } from "@hotbed/core/lib/auth";
 import { PROJECT_STORAGE_KEY } from "@hotbed/core/lib/project";
-import { getWebOrigin, isWeb, kvDelete, kvGet, kvSet, platformFetch } from "../platform";
+import { getWebOrigin, isWeb, kvDelete, kvGet, kvSet, navigateWeb, platformFetch } from "../platform";
 
 const KEY_URL = "hotbed_controller_url";
 const KEY_TOKEN = "hotbed_auth_token";
@@ -158,15 +158,19 @@ export function MobileSessionProvider({ children }: { children: ReactNode }) {
 
   const signOut = useCallback(async () => {
     const curToken = tokenRef.current;
+    const wasCookie = !curToken && cookieSignedIn;
     if (curToken?.startsWith("bws1.")) {
       await logoutSessionToken(urlRef.current, curToken, platformFetch);
-    } else if (!curToken && cookieSignedIn) {
+    } else if (wasCookie) {
       await platformFetch(`${urlRef.current.replace(/\/+$/, "")}/auth/logout`, {
         method: "POST",
         credentials: "same-origin",
       }).catch(() => {});
     }
     await clearLocalSession();
+    if (isWeb && wasCookie) {
+      navigateWeb("/auth/login");
+    }
   }, [clearLocalSession, cookieSignedIn]);
 
   /**

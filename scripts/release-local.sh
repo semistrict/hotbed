@@ -262,13 +262,13 @@ done
 echo "==> Built binaries:"
 ls -lh "$OUT_DIR"
 
-# 4. Build cockpit UI assets.
+# 4. Build cockpit UI + mobile React Native Web assets into ui/dist.
 if [[ "$SKIP_UI" -eq 0 ]]; then
-  echo "==> Building ui/dist..."
-  if [[ ! -d node_modules || ! -d ui/node_modules ]]; then
-    pnpm install --frozen-lockfile --filter @hotbed/ui...
+  echo "==> Building ui/dist (desktop + mobile web)..."
+  if [[ ! -d node_modules || ! -d ui/node_modules || ! -d mobile/node_modules ]]; then
+    pnpm install --frozen-lockfile --filter @hotbed/ui... --filter @hotbed/mobile...
   fi
-  pnpm --filter @hotbed/ui build
+  node scripts/bundle-web-assets.mjs
 elif [[ ! -d ui/dist ]]; then
   echo "release-local.sh: --skip-ui set but ui/dist does not exist" >&2
   exit 1
