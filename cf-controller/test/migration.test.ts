@@ -299,6 +299,22 @@ describe("migration placement rules", () => {
 				live: true,
 			}),
 		).toContain("does not support workspace migration yet");
+		// A different-arch/OS node (e.g. macOS arm64) without live-migrate must
+		// report its arch/OS mismatch rather than a misleading "worker upgrade pending".
+		const mac = makeView("n5", "mac", {
+			arch: "arm64",
+			os: "darwin",
+			capabilities: ["snapshots"],
+		});
+		expect(
+			migrationTargetUnfit(mac, {
+				sourceNodeId: "n1",
+				runtime: "vm",
+				arch: "amd64",
+				os: "linux",
+				live: true,
+			}),
+		).toBe("mac is arm64, not amd64");
 		expect(
 			migrationTargetUnfit(draining, {
 				sourceNodeId: "n1",

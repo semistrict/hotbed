@@ -378,6 +378,17 @@ describe("ControllerDO SQLite writes", () => {
 		expect(steady.rowsWritten).toBe(0);
 		expect(steady.result).toBe(7000n);
 
+		// Calling setDraining on another node invalidates FleetStore's cache;
+		// node-1 must keep its fresh in-memory lastSeen (7000) rather than
+		// regressing to SQLite's stale 2000 and appearing offline during drain.
+		await runInDurableObject(stub, (instance: ControllerDO) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			store.fleet.join("node-2", "host-2", "ramon", 1000);
+			store.fleet.setDraining("node-2", true, "cloud node shutting down");
+			expect(store.fleet.get("node-1").node.lastSeen).toBe(7000n);
+			expect(store.fleet.list().find((n) => n.node.id === "node-1")?.node.lastSeen).toBe(7000n);
+		});
+
 		// Dropping one base only deletes that holder row (not all holders).
 		const dropped = await rowsWrittenBy(stub, (store) => {
 			store.cladefs.recordHeldBases("node-1", "amd64", [base1], [], 12000, 0n);

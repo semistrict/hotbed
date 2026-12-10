@@ -73,6 +73,10 @@ export class FleetStore {
 	private activeListCache: NodeRow[] | null = null;
 	private activeByIdCache: Map<string, NodeRow> | null = null;
 	private readonly lastPersistedBeatAt = new Map<string, number>();
+	// In-memory latest heartbeat per node so cache invalidations (e.g.
+	// setDraining / join / retire) never regress nodes to a 60s-stale SQLite
+	// last_seen and falsely mark online workers offline.
+	private readonly liveBeats = new Map<string, { lastSeen: bigint; hb: HeartbeatRequest }>();
 
 	constructor(
 		private readonly sql: SqlKernel,
@@ -94,7 +98,16 @@ export class FleetStore {
 				"SELECT id, hostname, login, joined_at, last_seen, heartbeat, draining, drain_reason FROM nodes WHERE retired_at IS NULL ORDER BY hostname, id",
 			)
 			.toArray();
-		const list = rows.map((r) => this.toNodeRow(r));
+		const list = rows.map((r) => {
+			const row = this.toNodeRow(r);
+			const live = this.liveBeats.get(row.node.id);
+			if (live && live.lastSeen > (row.node.lastSeen ?? 0n)) {
+				row.node.lastSeen = live.lastSeen;
+				applyHeartbeatFields(row.node, live.hb);
+				row.hb = live.hb;
+			}
+			return row;
+		});
 		const byId = new Map<string, NodeRow>();
 		for (const row of list) {
 			byId.set(row.node.id, row);
@@ -128,6 +141,7 @@ export class FleetStore {
 			this.sql.exec("DELETE FROM shared_base_holders WHERE node_id = ?", id);
 		});
 		this.lastPersistedBeatAt.delete(id);
+		this.liveBeats.delete(id);
 		this.invalidateCache();
 		this.onNodeRetired?.(id);
 	}
@@ -261,6 +275,7 @@ export class FleetStore {
 				peerServedBytes: Number(os?.peerServedBytes ?? 0n),
 			};
 		});
+		this.liveBeats.set(nodeId, { lastSeen: BigInt(nowMs), hb: state });
 		if (prev) {
 			prev.node.lastSeen = BigInt(nowMs);
 			applyHeartbeatFields(prev.node, state);

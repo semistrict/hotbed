@@ -1078,15 +1078,6 @@ export function migrationTargetUnfit(nv: NodeView, opts: MigrationTargetOptions)
 		return `${host} is not on the cluster's cladefs bucket: ${mismatch}`;
 	}
 	const res = nv.hb.resources;
-	const caps = res?.capabilities ?? [];
-	if (!caps.includes("live-migrate")) {
-		return `${host} does not support workspace migration yet (worker upgrade pending)`;
-	}
-	for (const cap of opts.requiredCapabilities ?? []) {
-		if (!caps.includes(cap)) {
-			return `${host} does not support ${cap}, which the workspace's commands need, yet (worker upgrade pending)`;
-		}
-	}
 	const wantRuntime = opts.runtime || "vm";
 	const runtimes: string[] = (res?.runtimes ?? []).filter((r) => r === "vm" || r === "cladefs");
 	if (!runtimes.includes(wantRuntime)) {
@@ -1100,6 +1091,15 @@ export function migrationTargetUnfit(nv: NodeView, opts: MigrationTargetOptions)
 		const nodeOS = res?.os ?? "";
 		if (nodeOS && nodeOS !== opts.os) {
 			return `${host} runs ${nodeOS}, not ${opts.os}`;
+		}
+	}
+	const caps = res?.capabilities ?? [];
+	if (!caps.includes("live-migrate")) {
+		return `${host} does not support workspace migration yet (worker upgrade pending)`;
+	}
+	for (const cap of opts.requiredCapabilities ?? []) {
+		if (!caps.includes(cap)) {
+			return `${host} does not support ${cap}, which the workspace's commands need, yet (worker upgrade pending)`;
 		}
 	}
 	if (opts.live && opts.cpuFingerprint) {
