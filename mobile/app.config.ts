@@ -9,8 +9,10 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
   slug: "hotbed",
   version: "0.1.0",
   orientation: "portrait",
+  icon: "./assets/icon.png",
   scheme: "hotbed",
   userInterfaceStyle: "automatic",
+  backgroundColor: "#0e0b09",
   ios: {
     supportsTablet: true,
     bundleIdentifier: BUNDLE_ID,
