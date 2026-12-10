@@ -38,6 +38,11 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
       },
     ],
   },
+  web: {
+    bundler: "metro",
+    output: "single",
+    favicon: "./assets/icon.png",
+  },
   plugins: [
     [
       "expo-router",

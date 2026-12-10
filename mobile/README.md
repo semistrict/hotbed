@@ -6,9 +6,12 @@ React Native (Expo Router) mobile app for Hotbed, sharing protobuf types, Connec
 
 ```sh
 pnpm install
-pnpm mobile:start      # Expo dev server
-pnpm mobile:ios        # Prebuild & run on iOS simulator / device
-pnpm mobile:android    # Prebuild & run on Android emulator / device
+pnpm mobile:start        # Expo dev server
+pnpm mobile:web          # Expo dev server in web mode (React Native Web)
+pnpm mobile:build:web    # Export static React Native Web SPA to mobile/dist
+pnpm mobile:preview:web  # Serve mobile/dist on 127.0.0.1:8089 with same-origin Hotbed proxy
+pnpm mobile:ios          # Prebuild & run on iOS simulator / device
+pnpm mobile:android      # Prebuild & run on Android emulator / device
 ```
 
 ## iOS Universal Links

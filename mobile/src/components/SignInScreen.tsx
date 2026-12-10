@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from "react";
 import { KeyboardAvoidingView, Platform, ScrollView, StyleSheet, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import * as WebBrowser from "expo-web-browser";
-import { fetch as expoFetch } from "expo/fetch";
 import {
   createHotbedHttp,
   fetchAuthMeWith,
@@ -11,6 +10,7 @@ import {
   type DeviceLoginStart,
 } from "@hotbed/core";
 import { DEFAULT_CONTROLLER_URL, useMobileSession } from "../auth/SessionProvider";
+import { isWeb, platformFetch } from "../platform";
 import { useTheme } from "../theme/ThemeProvider";
 import { Button, Card, ErrorBanner, MONO_FONT, TextInputField } from "./ui";
 
@@ -38,7 +38,7 @@ export function SignInScreen() {
     setBusy(true);
     cancelPollRef.current = false;
     const baseUrl = url.trim().replace(/\/+$/, "") || DEFAULT_CONTROLLER_URL;
-    const f = expoFetch as unknown as typeof globalThis.fetch;
+    const f = platformFetch;
 
     try {
       const challenge = await startDeviceLogin(baseUrl, f);
@@ -59,7 +59,9 @@ export function SignInScreen() {
         }
         if (res.status === "approved") {
           setDevice(null);
-          await WebBrowser.dismissBrowser().catch(() => {});
+          if (!isWeb) {
+            await WebBrowser.dismissBrowser().catch(() => {});
+          }
           await signIn(baseUrl, res.sessionToken, res.refreshAt);
           return;
         }
@@ -98,7 +100,7 @@ export function SignInScreen() {
       const http = createHotbedHttp({
         baseUrl: cleanUrl,
         getToken: () => cleanToken,
-        fetch: expoFetch as unknown as typeof globalThis.fetch,
+        fetch: platformFetch,
       });
       const me = await fetchAuthMeWith(http);
       if (!me?.authenticated) {

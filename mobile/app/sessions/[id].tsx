@@ -1,4 +1,4 @@
-import { Alert, ScrollView, StyleSheet, Text, View } from "react-native";
+import { ScrollView, StyleSheet, Text, View } from "react-native";
 import { Stack, useLocalSearchParams, useRouter } from "expo-router";
 import * as WebBrowser from "expo-web-browser";
 import {
@@ -24,6 +24,7 @@ import {
   StatTile,
   type Tone,
 } from "../../src/components/ui";
+import { confirmAction } from "../../src/platform";
 import { useTheme } from "../../src/theme/ThemeProvider";
 
 function cmdTone(s: CommandState): Tone {
@@ -50,10 +51,9 @@ export default function SessionDetailScreen() {
   const vm = useSessionDetailViewModel(id ?? "");
 
   const confirmEnd = () => {
-    Alert.alert("End session?", `End session ${id}? Its workspaces will be released.`, [
-      { text: "Cancel", style: "cancel" },
-      { text: "End session", style: "destructive", onPress: () => vm.endSession.mutate() },
-    ]);
+    confirmAction("End session?", `End session ${id}? Its workspaces will be released.`, "End session", () =>
+      vm.endSession.mutate(),
+    );
   };
 
   return (

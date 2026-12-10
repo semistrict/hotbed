@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { View } from "react-native";
 import { Stack } from "expo-router";
 import { StatusBar } from "expo-status-bar";
 import { SafeAreaProvider } from "react-native-safe-area-context";
@@ -14,7 +15,7 @@ function AppShell() {
   const { hydrated, isSignedIn } = useMobileSession();
 
   return (
-    <>
+    <View style={{ flex: 1, backgroundColor: palette.background }}>
       <StatusBar style={isDark ? "light" : "dark"} />
       {!hydrated ? (
         <LoadingView label="Starting Hotbed…" />
@@ -43,7 +44,7 @@ function AppShell() {
           </Stack>
         </ProjectProvider>
       )}
-    </>
+    </View>
   );
 }
 

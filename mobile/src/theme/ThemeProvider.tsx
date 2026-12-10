@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { useColorScheme } from "react-native";
-import * as SecureStore from "expo-secure-store";
 import { resolvePalette, type HotbedPalette, type ThemeMode } from "@hotbed/core/theme";
+import { kvGet, kvSet, syncWebDocumentTheme } from "../platform";
 
 const THEME_KEY = "hotbed_theme_mode";
 
@@ -24,21 +24,24 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   const [mode, setModeState] = useState<ThemeMode>("system");
 
   useEffect(() => {
-    void SecureStore.getItemAsync(THEME_KEY)
-      .then((saved) => {
-        if (saved === "light" || saved === "dark" || saved === "system") {
-          setModeState(saved);
-        }
-      })
-      .catch(() => {});
+    void kvGet(THEME_KEY).then((saved) => {
+      if (saved === "light" || saved === "dark" || saved === "system") {
+        setModeState(saved);
+      }
+    });
   }, []);
 
   const setMode = useCallback((next: ThemeMode) => {
     setModeState(next);
-    void SecureStore.setItemAsync(THEME_KEY, next).catch(() => {});
+    void kvSet(THEME_KEY, next).catch(() => {});
   }, []);
 
   const palette = useMemo(() => resolvePalette(mode, systemScheme), [mode, systemScheme]);
+
+  useEffect(() => {
+    syncWebDocumentTheme(palette.background, palette.foreground, palette.scheme);
+  }, [palette.background, palette.foreground, palette.scheme]);
+
   const value = useMemo<ThemeContextValue>(
     () => ({ mode, setMode, palette, isDark: palette.scheme === "dark" }),
     [mode, setMode, palette],

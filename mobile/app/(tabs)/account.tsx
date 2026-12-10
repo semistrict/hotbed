@@ -1,4 +1,4 @@
-import { Alert, ScrollView, StyleSheet, Text, View } from "react-native";
+import { ScrollView, StyleSheet, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import * as WebBrowser from "expo-web-browser";
 import {
@@ -21,6 +21,7 @@ import {
   SectionHeader,
   SegmentedControl,
 } from "../../src/components/ui";
+import { confirmAction } from "../../src/platform";
 import { useTheme } from "../../src/theme/ThemeProvider";
 
 export default function AccountTabScreen() {
@@ -32,10 +33,12 @@ export default function AccountTabScreen() {
   const { data: snapshot } = useSnapshot();
 
   const confirmSignOut = () => {
-    Alert.alert("Sign out of Hotbed?", "Your session token will be removed from this device.", [
-      { text: "Cancel", style: "cancel" },
-      { text: "Sign out", style: "destructive", onPress: () => void signOut() },
-    ]);
+    confirmAction(
+      "Sign out of Hotbed?",
+      "Your session token will be removed from this device.",
+      "Sign out",
+      () => void signOut(),
+    );
   };
 
   return (

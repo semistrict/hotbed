@@ -1,4 +1,4 @@
-import { Alert, RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
+import { RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
 import { Stack, useLocalSearchParams, useRouter } from "expo-router";
 import * as WebBrowser from "expo-web-browser";
 import {
@@ -22,6 +22,7 @@ import {
   ProgressBar,
   SectionHeader,
 } from "../../src/components/ui";
+import { confirmAction } from "../../src/platform";
 import { useTheme } from "../../src/theme/ThemeProvider";
 
 export default function NodeDetailScreen() {
@@ -32,14 +33,9 @@ export default function NodeDetailScreen() {
   const vm = useNodeDetailViewModel(hostname ?? "");
 
   const confirmRetire = () => {
-    Alert.alert("Retire node?", `Retire offline node ${hostname} from the cluster?`, [
-      { text: "Cancel", style: "cancel" },
-      {
-        text: "Retire",
-        style: "destructive",
-        onPress: () => vm.retire.mutate(hostname ?? "", { onSuccess: () => router.back() }),
-      },
-    ]);
+    confirmAction("Retire node?", `Retire offline node ${hostname} from the cluster?`, "Retire", () =>
+      vm.retire.mutate(hostname ?? "", { onSuccess: () => router.back() }),
+    );
   };
 
   return (

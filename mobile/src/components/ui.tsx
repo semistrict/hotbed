@@ -12,10 +12,15 @@ import {
   type TextInputProps,
   type ViewStyle,
 } from "react-native";
-import * as Haptics from "expo-haptics";
+import { hapticImpact, hapticSelection } from "../platform";
 import { useTheme } from "../theme/ThemeProvider";
 
-export const MONO_FONT = Platform.select({ ios: "Menlo", android: "monospace", default: "monospace" });
+export const MONO_FONT = Platform.select({
+  ios: "Menlo",
+  android: "monospace",
+  web: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
+  default: "monospace",
+});
 
 export type Tone = "default" | "primary" | "ember" | "frost" | "good" | "warning" | "critical" | "muted";
 
@@ -59,7 +64,7 @@ export function Card({
     return (
       <Pressable
         onPress={() => {
-          void Haptics.selectionAsync().catch(() => {});
+          hapticSelection();
           onPress();
         }}
         style={({ pressed }) => [cardStyle, pressed && { opacity: 0.85, borderColor: palette.borderStrong }]}
@@ -157,7 +162,7 @@ export function Chip({
   return (
     <Pressable
       onPress={() => {
-        void Haptics.selectionAsync().catch(() => {});
+        hapticSelection();
         onPress();
       }}
       style={[
@@ -196,7 +201,7 @@ export function SegmentedControl<T extends string>({
           <Pressable
             key={item.value}
             onPress={() => {
-              void Haptics.selectionAsync().catch(() => {});
+              hapticSelection();
               onChange(item.value);
             }}
             style={[
@@ -262,7 +267,7 @@ export function Button({
     <Pressable
       disabled={disabled || loading}
       onPress={() => {
-        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+        hapticImpact();
         onPress();
       }}
       style={({ pressed }) => [
@@ -369,6 +374,7 @@ export function ChipRow({ children }: { children: ReactNode }) {
   return (
     <ScrollView
       horizontal
+      style={{ flexGrow: 0 }}
       showsHorizontalScrollIndicator={false}
       contentContainerStyle={styles.chipRow}
     >

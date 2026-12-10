@@ -1,10 +1,9 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import Constants from "expo-constants";
-import * as SecureStore from "expo-secure-store";
-import { fetch as expoFetch } from "expo/fetch";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   createHotbedEnvironment,
+  createHotbedHttp,
   HotbedProvider,
   logoutSessionToken,
   refreshSessionToken,
@@ -12,7 +11,9 @@ import {
   type HotbedEnvironment,
   type HotbedStorage,
 } from "@hotbed/core/api";
+import { fetchAuthMeWith } from "@hotbed/core/lib/auth";
 import { PROJECT_STORAGE_KEY } from "@hotbed/core/lib/project";
+import { getWebOrigin, isWeb, kvDelete, kvGet, kvSet, platformFetch } from "../platform";
 
 const KEY_URL = "hotbed_controller_url";
 const KEY_TOKEN = "hotbed_auth_token";
@@ -20,7 +21,9 @@ const KEY_REFRESH_AT = "hotbed_auth_refresh_at";
 const KEY_PROJECT = "hotbed_selected_project";
 
 export const DEFAULT_CONTROLLER_URL =
-  (Constants.expoConfig?.extra?.defaultControllerUrl as string | undefined) ?? "https://hotbed.semistrict.com";
+  getWebOrigin() ??
+  (Constants.expoConfig?.extra?.defaultControllerUrl as string | undefined) ??
+  "https://hotbed.semistrict.com";
 
 interface MobileSessionContextValue {
   hydrated: boolean;
@@ -40,7 +43,7 @@ const MobileSessionContext = createContext<MobileSessionContextValue>({
   signOut: async () => {},
 });
 
-/** Sync-cached storage backed by expo-secure-store so @hotbed/core's ProjectProvider works seamlessly. */
+/** Sync-cached storage backed by SecureStore (native) or localStorage (web) so @hotbed/core's ProjectProvider works seamlessly. */
 function createSecureCacheStorage(initial: Record<string, string | null>): HotbedStorage {
   const cache = new Map<string, string>();
   for (const [k, v] of Object.entries(initial)) {
@@ -51,11 +54,11 @@ function createSecureCacheStorage(initial: Record<string, string | null>): Hotbe
     getItem: (key) => cache.get(key) ?? null,
     setItem: (key, value) => {
       cache.set(key, value);
-      void SecureStore.setItemAsync(mapKey(key), value).catch(() => {});
+      void kvSet(mapKey(key), value).catch(() => {});
     },
     removeItem: (key) => {
       cache.delete(key);
-      void SecureStore.deleteItemAsync(mapKey(key)).catch(() => {});
+      void kvDelete(mapKey(key)).catch(() => {});
     },
   };
 }
@@ -65,6 +68,7 @@ export function MobileSessionProvider({ children }: { children: ReactNode }) {
   const [hydrated, setHydrated] = useState(false);
   const [controllerUrl, setControllerUrl] = useState(DEFAULT_CONTROLLER_URL);
   const [token, setToken] = useState<string | null>(null);
+  const [cookieSignedIn, setCookieSignedIn] = useState(false);
   const [storage, setStorage] = useState<HotbedStorage>(() => createSecureCacheStorage({}));
 
   const tokenRef = useRef<string | null>(null);
@@ -79,39 +83,52 @@ export function MobileSessionProvider({ children }: { children: ReactNode }) {
     tokenRef.current = nextToken;
     refreshAtRef.current = nextRefreshAt;
     setToken(nextToken);
-    await SecureStore.setItemAsync(KEY_TOKEN, nextToken);
+    setCookieSignedIn(false);
+    await kvSet(KEY_TOKEN, nextToken);
     if (nextRefreshAt && Number.isFinite(nextRefreshAt)) {
-      await SecureStore.setItemAsync(KEY_REFRESH_AT, String(nextRefreshAt));
+      await kvSet(KEY_REFRESH_AT, String(nextRefreshAt));
     } else {
-      await SecureStore.deleteItemAsync(KEY_REFRESH_AT).catch(() => {});
+      await kvDelete(KEY_REFRESH_AT);
     }
   }, []);
 
   useEffect(() => {
     let active = true;
-    void Promise.all([
-      SecureStore.getItemAsync(KEY_URL).catch(() => null),
-      SecureStore.getItemAsync(KEY_TOKEN).catch(() => null),
-      SecureStore.getItemAsync(KEY_REFRESH_AT).catch(() => null),
-      SecureStore.getItemAsync(KEY_PROJECT).catch(() => null),
-    ]).then(([savedUrl, savedToken, savedRefreshAt, savedProject]) => {
-      if (!active) return;
-      if (savedUrl?.trim()) {
-        const clean = savedUrl.trim().replace(/\/+$/, "");
-        urlRef.current = clean;
-        setControllerUrl(clean);
-      }
-      if (savedToken?.trim()) {
-        tokenRef.current = savedToken.trim();
-        setToken(savedToken.trim());
-      }
-      if (savedRefreshAt) {
-        const parsed = Number(savedRefreshAt);
-        refreshAtRef.current = Number.isFinite(parsed) && parsed > 0 ? parsed : null;
-      }
-      setStorage(createSecureCacheStorage({ [PROJECT_STORAGE_KEY]: savedProject }));
-      setHydrated(true);
-    });
+    void Promise.all([kvGet(KEY_URL), kvGet(KEY_TOKEN), kvGet(KEY_REFRESH_AT), kvGet(KEY_PROJECT)]).then(
+      async ([savedUrl, savedToken, savedRefreshAt, savedProject]) => {
+        if (!active) return;
+        let effectiveUrl = DEFAULT_CONTROLLER_URL;
+        if (savedUrl?.trim()) {
+          effectiveUrl = savedUrl.trim().replace(/\/+$/, "");
+          urlRef.current = effectiveUrl;
+          setControllerUrl(effectiveUrl);
+        }
+        const trimmedToken = savedToken?.trim() || null;
+        if (trimmedToken) {
+          tokenRef.current = trimmedToken;
+          setToken(trimmedToken);
+        }
+        if (savedRefreshAt) {
+          const parsed = Number(savedRefreshAt);
+          refreshAtRef.current = Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+        }
+        setStorage(createSecureCacheStorage({ [PROJECT_STORAGE_KEY]: savedProject }));
+
+        // On web, if no Bearer token is stored, probe same-origin cookie/proxy auth.
+        if (isWeb && !trimmedToken) {
+          try {
+            const http = createHotbedHttp({ baseUrl: effectiveUrl, fetch: platformFetch });
+            const me = await fetchAuthMeWith(http);
+            if (active && me?.authenticated) {
+              setCookieSignedIn(true);
+            }
+          } catch {
+            // Fall through to the sign-in screen.
+          }
+        }
+        if (active) setHydrated(true);
+      },
+    );
     return () => {
       active = false;
     };
@@ -123,7 +140,7 @@ export function MobileSessionProvider({ children }: { children: ReactNode }) {
       const cleanToken = rawToken.trim();
       urlRef.current = cleanUrl;
       setControllerUrl(cleanUrl);
-      await SecureStore.setItemAsync(KEY_URL, cleanUrl);
+      await kvSet(KEY_URL, cleanUrl);
       await persistSession(cleanToken, refreshAt);
       await qc.resetQueries();
     },
@@ -134,20 +151,23 @@ export function MobileSessionProvider({ children }: { children: ReactNode }) {
     tokenRef.current = null;
     refreshAtRef.current = null;
     setToken(null);
-    await Promise.all([
-      SecureStore.deleteItemAsync(KEY_TOKEN).catch(() => {}),
-      SecureStore.deleteItemAsync(KEY_REFRESH_AT).catch(() => {}),
-    ]);
+    setCookieSignedIn(false);
+    await Promise.all([kvDelete(KEY_TOKEN), kvDelete(KEY_REFRESH_AT)]);
     qc.clear();
   }, [qc]);
 
   const signOut = useCallback(async () => {
     const curToken = tokenRef.current;
     if (curToken?.startsWith("bws1.")) {
-      await logoutSessionToken(urlRef.current, curToken, expoFetch as unknown as typeof globalThis.fetch);
+      await logoutSessionToken(urlRef.current, curToken, platformFetch);
+    } else if (!curToken && cookieSignedIn) {
+      await platformFetch(`${urlRef.current.replace(/\/+$/, "")}/auth/logout`, {
+        method: "POST",
+        credentials: "same-origin",
+      }).catch(() => {});
     }
     await clearLocalSession();
-  }, [clearLocalSession]);
+  }, [clearLocalSession, cookieSignedIn]);
 
   /**
    * Single-flight refresh for Bouncer token-mode sessions (`bws1....`).
@@ -168,11 +188,7 @@ export function MobileSessionProvider({ children }: { children: ReactNode }) {
         const toRefresh = current;
         inflightRefreshRef.current = (async () => {
           try {
-            const renewed = await refreshSessionToken(
-              urlRef.current,
-              toRefresh,
-              expoFetch as unknown as typeof globalThis.fetch,
-            );
+            const renewed = await refreshSessionToken(urlRef.current, toRefresh, platformFetch);
             await persistSession(renewed.sessionToken, renewed.refreshAt);
             return renewed.sessionToken;
           } catch (err) {
@@ -213,7 +229,7 @@ export function MobileSessionProvider({ children }: { children: ReactNode }) {
         onSessionRotated: async ({ sessionToken, refreshAt }) => {
           await persistSession(sessionToken, refreshAt);
         },
-        fetch: expoFetch as unknown as typeof globalThis.fetch,
+        fetch: platformFetch,
         // JSON wire format avoids binary framing quirks across RN engines while keeping full Connect parity.
         useBinaryFormat: false,
         storage,
@@ -225,13 +241,13 @@ export function MobileSessionProvider({ children }: { children: ReactNode }) {
   const value = useMemo<MobileSessionContextValue>(
     () => ({
       hydrated,
-      isSignedIn: Boolean(token),
+      isSignedIn: Boolean(token) || cookieSignedIn,
       controllerUrl,
       token,
       signIn,
       signOut,
     }),
-    [hydrated, token, controllerUrl, signIn, signOut],
+    [hydrated, token, cookieSignedIn, controllerUrl, signIn, signOut],
   );
 
   return (
