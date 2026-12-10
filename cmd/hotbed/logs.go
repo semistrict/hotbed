@@ -166,7 +166,7 @@ func followStatus(id string, c *pb.Command, stderr io.Writer) (int, error) {
 			fmt.Fprintf(stderr, "hotbed: %s: %s\n", id, c.Reason)
 		}
 		return int(*c.ExitCode), nil
-	case c.State == pb.CommandState_COMMAND_STATE_CANCELLED && strings.HasPrefix(c.Reason, api.QueueExpiredPrefix):
+	case c.State == pb.CommandState_COMMAND_STATE_CANCELLED && api.IsQueueExpiredReason(c.Reason):
 		return 0, api.QueueExpired(id, c.Reason)
 	case c.State == pb.CommandState_COMMAND_STATE_CANCELLED:
 		return 0, api.Errorf(api.CodeInternal, "%s was cancelled: %s", id, c.Reason)

@@ -124,13 +124,20 @@ func (w workerClients) command(ctx context.Context, id string) (*pb.Command, err
 // "" for none; req.SyncDir is its checkout, which the run syncs first, ""
 // for none.
 func (f controllerClient) workspaceFor(ctx context.Context, d deps, req *pb.CreateWorkspaceRequest) (*pb.Workspace, workerClients, error) {
+	return f.workspaceForWait(ctx, d, req, 0)
+}
+
+// workspaceForWait is workspaceFor with an explicit controller-queue wait
+// budget: 0 uses maxQueueWait (15m), >maxQueueWait extends the wait (e.g.
+// --wait 90m), and <0 fails fast on NODES_BUSY without retrying (--detach).
+func (f controllerClient) workspaceForWait(ctx context.Context, d deps, req *pb.CreateWorkspaceRequest, queueWait time.Duration) (*pb.Workspace, workerClients, error) {
 	// CreateWorkspace can legitimately take longer than d.http's 60s timeout
 	// while preparing a base or under heavy worker load (board 7957).
 	cl, err := f.clients(d.stream)
 	if err != nil {
 		return nil, workerClients{}, err
 	}
-	ws, err := createQueued(ctx, d, cl.workspaces, req)
+	ws, err := createQueuedWithWait(ctx, d, cl.workspaces, req, queueWait)
 	if err != nil {
 		return nil, workerClients{}, err
 	}
@@ -162,18 +169,33 @@ var maxQueueWait = 15 * time.Minute
 // is bounded by createWorkspaceTimeout so a stuck controller fails promptly,
 // and total time spent queueing is bounded by maxQueueWait.
 func createQueued(ctx context.Context, d deps, ws hotbedv1connect.WorkspaceServiceClient, req *pb.CreateWorkspaceRequest) (*pb.Workspace, error) {
+	return createQueuedWithWait(ctx, d, ws, req, 0)
+}
+
+func createQueuedWithWait(ctx context.Context, d deps, ws hotbedv1connect.WorkspaceServiceClient, req *pb.CreateWorkspaceRequest, queueWait time.Duration) (*pb.Workspace, error) {
 	saidBusy := false
 	lastBusyMsg := ""
+	limit := maxQueueWait
+	if queueWait > limit {
+		limit = queueWait
+	}
 	var queueDeadline time.Time
-	if maxQueueWait > 0 {
-		queueDeadline = time.Now().Add(maxQueueWait)
+	if queueWait >= 0 && limit > 0 {
+		queueDeadline = time.Now().Add(limit)
+	}
+	expired := func() error {
+		reason := api.QueueExpiredPrefix
+		if limit > maxQueueWait {
+			reason = api.QueueExpiredReasonFor(limit, "")
+		}
+		return api.QueueExpired("its workspace", reason)
 	}
 	for {
 		timeout := createWorkspaceTimeout
 		if saidBusy && !queueDeadline.IsZero() {
 			rem := time.Until(queueDeadline)
 			if rem <= 0 {
-				return nil, api.QueueExpired("its workspace", api.QueueExpiredPrefix)
+				return nil, expired()
 			}
 			if timeout <= 0 || rem < timeout {
 				timeout = rem
@@ -193,19 +215,50 @@ func createQueued(ctx context.Context, d deps, ws hotbedv1connect.WorkspaceServi
 		}
 		if api.CodeOf(err) != api.CodeNodesBusy {
 			if err != nil && saidBusy && !queueDeadline.IsZero() && !time.Now().Before(queueDeadline) {
-				return nil, api.QueueExpired("its workspace", api.QueueExpiredPrefix)
+				return nil, expired()
 			}
 			return w, err
 		}
-		if !queueDeadline.IsZero() && !time.Now().Before(queueDeadline) {
-			return nil, api.QueueExpired("its workspace", api.QueueExpiredPrefix)
+		if queueWait < 0 {
+			busy := api.FromConnect(err)
+			out := api.Errorf(api.CodeNodesBusy, "%s", busy.Message).
+				WithSuggestion("no node currently has room to create and sync a workspace for --detach: retry once a node frees up, or drop --detach and pass --wait 60m to wait for capacity (hotbed node show says what holds a node)")
+			out.Retryable = true
+			return nil, out
 		}
-		if msg := api.FromConnect(err).Message; msg != lastBusyMsg {
+		if !queueDeadline.IsZero() && !time.Now().Before(queueDeadline) {
+			return nil, expired()
+		}
+		if msg := api.FromConnect(err).Message; busyMsgKey(msg) != lastBusyMsg {
 			fmt.Fprintf(d.stderr, "hotbed: %s\n", msg)
-			lastBusyMsg = msg
+			lastBusyMsg = busyMsgKey(msg)
 		}
 		saidBusy = true
 	}
+}
+
+// busyMsgKey normalizes fluctuating numeric values (like free GiB) in
+// NODES_BUSY messages so createQueued does not spam stderr every 5s when free
+// memory shifts by 0.1 GiB, while still printing when the wait reason changes.
+func busyMsgKey(msg string) string {
+	var b strings.Builder
+	b.Grow(len(msg))
+	inNum := false
+	for i := 0; i < len(msg); i++ {
+		c := msg[i]
+		isDigit := c >= '0' && c <= '9'
+		isDot := c == '.' && inNum && i+1 < len(msg) && msg[i+1] >= '0' && msg[i+1] <= '9'
+		if isDigit || isDot {
+			if !inNum {
+				b.WriteByte('#')
+				inNum = true
+			}
+			continue
+		}
+		inNum = false
+		b.WriteByte(c)
+	}
+	return b.String()
 }
 
 // onWorker is the workspace found, as its worker has it now.

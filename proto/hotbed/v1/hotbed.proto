@@ -2234,6 +2234,12 @@ message CommandLimits {
   // after five minutes: for a command that rightly holds much memory while
   // idle.
   bool keep_idle = 7;
+  // How long the command may stay queued waiting for capacity before it is
+  // cancelled, such as 90m; 0 uses the default (15m).
+  int64 queue_limit_seconds = 8 [(param) = {
+    name: "queue-limit"
+    parse: "Seconds"
+  }];
 }
 
 message Rebuilt {

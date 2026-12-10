@@ -3,6 +3,7 @@ package api
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	hotbedv1 "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 )
@@ -145,26 +146,54 @@ func sessionFlag(c *hotbedv1.Command) string {
 	return " -s " + c.SessionId
 }
 
-// QueueExpiredPrefix begins the reason of a command cancelled for waiting
-// queued past the queue limit (the worker's maxQueueWait): no room came for
-// it in time. That is the cluster being busy, not hotbed failing, so the
-// client reports it as QueueExpired says.
-const QueueExpiredPrefix = "nothing can queue for more than 15m"
+// QueueExpiredPrefixBase begins every queue-expiry cancellation reason,
+// regardless of whether the default 15m limit or a longer --wait limit applied.
+const QueueExpiredPrefixBase = "nothing can queue for more than "
 
-// QueueExpiredReason is the reason of a command cancelled so, naming its last
-// wait when there was one.
-func QueueExpiredReason(lastWait string) string {
-	if lastWait != "" {
-		return QueueExpiredPrefix + " (last wait: " + lastWait + ")"
+// QueueExpiredPrefix begins the reason of a command cancelled for waiting
+// queued past the default 15m queue limit (the worker's maxQueueWait): no room
+// came for it in time. That is the cluster being busy, not hotbed failing, so
+// the client reports it as QueueExpired says.
+const QueueExpiredPrefix = QueueExpiredPrefixBase + "15m"
+
+// IsQueueExpiredReason reports whether reason indicates a command or workspace
+// was cancelled for exceeding its queue wait limit.
+func IsQueueExpiredReason(reason string) bool {
+	return strings.HasPrefix(reason, QueueExpiredPrefixBase)
+}
+
+func formatQueueLimit(d time.Duration) string {
+	s := d.String()
+	if strings.HasSuffix(s, "m0s") {
+		s = strings.TrimSuffix(s, "0s")
+		if strings.HasSuffix(s, "h0m") {
+			s = strings.TrimSuffix(s, "0m")
+		}
 	}
-	return QueueExpiredPrefix
+	return s
+}
+
+// QueueExpiredReasonFor is the reason of a command cancelled after waiting
+// queued past limit, naming its last wait when there was one.
+func QueueExpiredReasonFor(limit time.Duration, lastWait string) string {
+	prefix := QueueExpiredPrefixBase + formatQueueLimit(limit)
+	if lastWait != "" {
+		return prefix + " (last wait: " + lastWait + ")"
+	}
+	return prefix
+}
+
+// QueueExpiredReason is the reason of a command cancelled past the default 15m
+// queue limit, naming its last wait when there was one.
+func QueueExpiredReason(lastWait string) string {
+	return QueueExpiredReasonFor(15*time.Minute, lastWait)
 }
 
 // QueueExpired is how waiting on a run ends when it queued past the queue
 // limit: NODES_BUSY, retryable, as the cluster had no room for it in time.
 func QueueExpired(what, reason string) *Error {
 	err := Errorf(CodeNodesBusy, "%s was cancelled: %s", what, reason).
-		WithSuggestion("no node had room for it in time: run it again, or with --detach to queue it without waiting (hotbed node show says what holds a node)")
+		WithSuggestion("no node had room for it in time: run it again with a longer --wait (e.g. --wait 60m), or with --detach once a node has room to fork (hotbed node show says what holds a node)")
 	err.Retryable = true
 	return err
 }

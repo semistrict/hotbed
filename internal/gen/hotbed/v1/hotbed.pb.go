@@ -11136,9 +11136,12 @@ type CommandLimits struct {
 	// work and keeps under half a core busy, which otherwise stops it as idle
 	// after five minutes: for a command that rightly holds much memory while
 	// idle.
-	KeepIdle      bool `protobuf:"varint,7,opt,name=keep_idle,json=keepIdle,proto3" json:"keep_idle,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	KeepIdle bool `protobuf:"varint,7,opt,name=keep_idle,json=keepIdle,proto3" json:"keep_idle,omitempty"`
+	// How long the command may stay queued waiting for capacity before it is
+	// cancelled, such as 90m; 0 uses the default (15m).
+	QueueLimitSeconds int64 `protobuf:"varint,8,opt,name=queue_limit_seconds,json=queueLimitSeconds,proto3" json:"queue_limit_seconds,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *CommandLimits) Reset() {
@@ -11218,6 +11221,13 @@ func (x *CommandLimits) GetKeepIdle() bool {
 		return x.KeepIdle
 	}
 	return false
+}
+
+func (x *CommandLimits) GetQueueLimitSeconds() int64 {
+	if x != nil {
+		return x.QueueLimitSeconds
+	}
+	return 0
 }
 
 type Rebuilt struct {
@@ -53915,7 +53925,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x04cell\x18\x02 \x01(\v2\x16.hotbed.v1.CladefsCellR\x04cell\"J\n" +
 	"\x1eDeleteWorkspaceCaptureResponse\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x18\n" +
-	"\adeleted\x18\x02 \x01(\bR\adeleted\"\x95\x03\n" +
+	"\adeleted\x18\x02 \x01(\bR\adeleted\"\xe1\x03\n" +
 	"\rCommandLimits\x12(\n" +
 	"\n" +
 	"cpu_weight\x18\x01 \x01(\x05B\t\x82\xb5\x18\x05*\x03100R\tcpuWeight\x12=\n" +
@@ -53931,7 +53941,9 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"hard-limitr\aSecondsR\x10hardLimitSeconds\x12*\n" +
 	"\bpriority\x18\x06 \x01(\x05B\x0e\x82\xb5\x18\n" +
 	"r\bPriorityR\bpriority\x12\x1b\n" +
-	"\tkeep_idle\x18\a \x01(\bR\bkeepIdle\"/\n" +
+	"\tkeep_idle\x18\a \x01(\bR\bkeepIdle\x12J\n" +
+	"\x13queue_limit_seconds\x18\b \x01(\x03B\x1a\x82\xb5\x18\x16\n" +
+	"\vqueue-limitr\aSecondsR\x11queueLimitSeconds\"/\n" +
 	"\aRebuilt\x12\x14\n" +
 	"\x05units\x18\x01 \x01(\x05R\x05units\x12\x0e\n" +
 	"\x02of\x18\x02 \x01(\x05R\x02of\"\xdf\x01\n" +

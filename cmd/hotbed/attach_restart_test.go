@@ -374,4 +374,14 @@ func TestQueueExpiredRunIsBusyNotInternal(t *testing.T) {
 	if e.Code != api.CodeNodesBusy || !e.Retryable || e.Message != "c1 was cancelled: nothing can queue for more than 15m (last wait: waiting for memory: needs 12.0 GiB)" || !strings.Contains(e.Suggestion, "--detach") {
 		t.Fatalf("followStatus of a queue-expired run = %+v, want retryable NODES_BUSY with a suggestion", e)
 	}
+
+	// Custom queue limit from --wait 90m is also recognized as retryable NODES_BUSY.
+	_, err = followStatus("c2", &pb.Command{
+		State:  pb.CommandState_COMMAND_STATE_CANCELLED,
+		Reason: api.QueueExpiredReasonFor(90*time.Minute, "waiting for memory: needs 8.0 GiB"),
+	}, &stderr)
+	e = api.FromConnect(err)
+	if e.Code != api.CodeNodesBusy || !e.Retryable || e.Message != "c2 was cancelled: nothing can queue for more than 1h30m (last wait: waiting for memory: needs 8.0 GiB)" {
+		t.Fatalf("followStatus of a custom queue-expired run = %+v, want retryable NODES_BUSY", e)
+	}
 }

@@ -451,7 +451,7 @@ func TestCreateQueuedPrintsUpdatedBusyReasons(t *testing.T) {
 	client := &changingBusyWorkspaceClient{
 		msgs: []string{
 			"all eligible nodes are currently full; queued at controller, waiting for capacity:\n  mac: needs 16.0 GiB memory, 11.1 GiB usable free of 18.0 GiB",
-			"all eligible nodes are currently full; queued at controller, waiting for capacity:\n  mac: needs 16.0 GiB memory, 11.1 GiB usable free of 18.0 GiB",
+			"all eligible nodes are currently full; queued at controller, waiting for capacity:\n  mac: needs 16.0 GiB memory, 11.2 GiB usable free of 18.0 GiB",
 			"all eligible nodes are currently full; queued at controller, waiting for capacity:\n  mac: holding on cladefs-memory",
 		},
 	}
@@ -470,5 +470,56 @@ func TestCreateQueuedPrintsUpdatedBusyReasons(t *testing.T) {
 	}
 	if c := strings.Count(got, "holding on cladefs-memory"); c != 1 {
 		t.Errorf("updated busy reason printed %d times, want 1:\n%s", c, got)
+	}
+}
+
+func TestCreateQueuedWithWaitDetachedFailsFastOnNodesBusy(t *testing.T) {
+	var stderr bytes.Buffer
+	client := &busyWorkspaceClient{delay: 5 * time.Millisecond}
+	_, err := createQueuedWithWait(t.Context(), deps{stderr: &stderr}, client, &pb.CreateWorkspaceRequest{
+		SessionId:       "detach-fox",
+		WaitForCapacity: false,
+	}, -1)
+	if err == nil {
+		t.Fatal("createQueuedWithWait(detach) succeeded while nodes busy, want NODES_BUSY")
+	}
+	e := api.FromConnect(err)
+	if e.Code != api.CodeNodesBusy || !e.Retryable {
+		t.Fatalf("createQueuedWithWait(detach) error = %+v, want retryable NODES_BUSY", e)
+	}
+	if client.calls != 1 {
+		t.Errorf("createQueuedWithWait(detach) calls = %d, want 1 (fail fast)", client.calls)
+	}
+	if !strings.Contains(e.Suggestion, "--wait") {
+		t.Errorf("suggestion = %q, want mention of --wait", e.Suggestion)
+	}
+	if stderr.Len() != 0 {
+		t.Errorf("stderr = %q, want empty on fail-fast detach", stderr.String())
+	}
+}
+
+func TestCreateQueuedWithWaitExtendsPastDefault15m(t *testing.T) {
+	prev := maxQueueWait
+	maxQueueWait = 30 * time.Millisecond
+	t.Cleanup(func() { maxQueueWait = prev })
+
+	var stderr bytes.Buffer
+	client := &busyWorkspaceClient{delay: 20 * time.Millisecond}
+	_, err := createQueuedWithWait(t.Context(), deps{stderr: &stderr}, client, &pb.CreateWorkspaceRequest{
+		SessionId:       "wait-fox",
+		WaitForCapacity: true,
+	}, 90*time.Millisecond)
+	if err == nil {
+		t.Fatal("createQueuedWithWait succeeded while nodes stayed busy past extended wait, want cancellation error")
+	}
+	e := api.FromConnect(err)
+	if e.Code != api.CodeNodesBusy || !e.Retryable {
+		t.Fatalf("createQueuedWithWait error = %+v, want retryable NODES_BUSY", e)
+	}
+	if !strings.Contains(e.Message, "nothing can queue for more than 90ms") {
+		t.Fatalf("error = %q, want mention of extended 90ms limit", e.Message)
+	}
+	if client.calls < 4 {
+		t.Errorf("calls = %d, want >= 4 retries across 90ms extended wait", client.calls)
 	}
 }

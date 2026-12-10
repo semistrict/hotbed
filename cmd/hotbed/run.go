@@ -423,7 +423,20 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 	}
 	noCapture := c.NoCapture || c.Bench
 	req.NoCapture = noCapture
-	ws, w, err := c.workspaceFor(ctx, d, &pb.CreateWorkspaceRequest{
+	var queueWait time.Duration
+	if c.Detach {
+		// --detach returns once the command is queued; when no node can even
+		// fork a workspace right now, fail fast with NODES_BUSY instead of
+		// blocking for 15m without returning a command ID.
+		queueWait = -1
+	} else if wait > maxQueueWait {
+		queueWait = wait
+		if req.Limits == nil {
+			req.Limits = &pb.CommandLimits{}
+		}
+		req.Limits.QueueLimitSeconds = int64(wait / time.Second)
+	}
+	ws, w, err := c.workspaceForWait(ctx, d, &pb.CreateWorkspaceRequest{
 		SessionId:       session,
 		Repo:            repo,
 		Placement:       pl,
@@ -437,7 +450,7 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 		FromSnapshot:    c.FromSnapshot,
 		BaseCommit:      baseCommit,
 		BaseCommitTime:  baseCommitTime,
-	})
+	}, queueWait)
 	if err != nil {
 		return 0, false, err
 	}

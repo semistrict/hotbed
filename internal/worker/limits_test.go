@@ -446,6 +446,35 @@ func TestQueuedCommandCancelledAfter15Minutes(t *testing.T) {
 		}
 	})
 
+	t.Run("explicit QueueLimitSeconds extends worker queue limit past 15m", func(t *testing.T) {
+		now := time.Unix(1795300000, 0)
+		e := limited(t, &now)
+		sys := e.cfg.System.(*fake.System)
+		sys.SetCPUPressure(70)
+		e.Sample()
+
+		if _, err := e.Exec(t.Context(), &pb.RunCommandRequest{
+			Id:          "c-q90",
+			WorkspaceId: "w",
+			Args:        []string{"echo", "hi"},
+			Limits:      &pb.CommandLimits{QueueLimitSeconds: 90 * 60},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(30 * time.Minute)
+		e.limit(t.Context())
+		if got, _ := e.Command("c-q90"); got.State != queued {
+			t.Fatalf("c-q90 at 30m: state=%v reason=%q, want still queued", got.State, got.Reason)
+		}
+
+		now = now.Add(60 * time.Minute)
+		e.limit(t.Context())
+		got, _ := e.Command("c-q90")
+		if got.State != cancelled || got.Reason != "nothing can queue for more than 1h30m" {
+			t.Fatalf("c-q90 at 90m: state=%v reason=%q, want cancelled with 1h30m error", got.State, got.Reason)
+		}
+	})
+
 	t.Run("deferred optional freshen is dropped after 15m even while node is busy", func(t *testing.T) {
 		now := time.Unix(1795300000, 0)
 		e := limited(t, &now)

@@ -1206,7 +1206,7 @@ func (e *Engine) admit(ctx context.Context) {
 			continue
 		}
 		if e.queueExpiredLocked(c, e.nowMs()) {
-			e.end(c, cancelled, nil, queueExpiredReason(c.cmd().Reason))
+			e.end(c, cancelled, nil, queueExpiredReason(c.cmd(), c.cmd().Reason))
 			e.mu.Unlock()
 			continue
 		}
@@ -2174,18 +2174,31 @@ func queueCountedMs(c *command, nowMs int64) int64 {
 	return waited
 }
 
-// queueExpiredLocked reports whether a queued command has waited at least
-// maxQueueWait without starting, its uncounted waits aside (queueCountedMs).
+// commandQueueLimit returns how long cmd may stay queued before cancellation:
+// maxQueueWait (15m) by default, or its explicit QueueLimitSeconds when longer.
+func commandQueueLimit(cmd *pb.Command) time.Duration {
+	if secs := cmd.GetLimits().GetQueueLimitSeconds(); secs > 0 {
+		if d := time.Duration(secs) * time.Second; d > maxQueueWait {
+			return d
+		}
+	}
+	return maxQueueWait
+}
+
+// queueExpiredLocked reports whether a queued command has waited at least its
+// queue limit without starting, its uncounted waits aside (queueCountedMs).
 // Call with e.mu held.
 func (e *Engine) queueExpiredLocked(c *command, nowMs int64) bool {
 	cmd := c.cmd()
-	return cmd.State == queued && cmd.QueuedAt > 0 && queueCountedMs(c, nowMs) >= maxQueueWait.Milliseconds()
+	return cmd.State == queued && cmd.QueuedAt > 0 && queueCountedMs(c, nowMs) >= commandQueueLimit(cmd).Milliseconds()
 }
 
-func queueExpiredReason(lastWait string) string { return api.QueueExpiredReason(lastWait) }
+func queueExpiredReason(cmd *pb.Command, lastWait string) string {
+	return api.QueueExpiredReasonFor(commandQueueLimit(cmd), lastWait)
+}
 
 // limit holds commands to their time limits. A queued command that waits past
-// maxQueueWait is cancelled. One past its hard limit is
+// its queue limit is cancelled. One past its hard limit is
 // stopped (even if a hand intervention or diagnostic capture is in flight:
 // hard-limit expiry takes precedence and cancels in-flight diagnostics). One
 // that ran its soft limit without ending, counted from its start or from when
@@ -2200,7 +2213,7 @@ func (e *Engine) limit(ctx context.Context) {
 		cmd := c.cmd()
 		if cmd.State == queued {
 			if !c.stopping && !c.admitting && !c.intervening && e.queueExpiredLocked(c, now) {
-				e.end(c, cancelled, nil, queueExpiredReason(cmd.Reason))
+				e.end(c, cancelled, nil, queueExpiredReason(cmd, cmd.Reason))
 			}
 			continue
 		}
