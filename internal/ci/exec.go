@@ -338,7 +338,7 @@ func ExecuteJob(ctx context.Context, spec JobSpec, stdout, stderr io.Writer) Job
 		}
 	}
 
-	timeoutMin := jobDef.TimeoutMinutes
+	timeoutMin := jobDef.TimeoutMinutes.Eval(jr.evalCtx)
 	if timeoutMin <= 0 {
 		timeoutMin = defaultJobTimeoutMinutes
 	}
@@ -366,7 +366,7 @@ func ExecuteJob(ctx context.Context, spec JobSpec, stdout, stderr io.Writer) Job
 		}
 		sr := jr.runStep(jobCtx, i, effStep)
 		stepResults = append(stepResults, sr)
-		if sr.Conclusion == "failure" && !effStep.ContinueOnError {
+		if sr.Conclusion == "failure" && !effStep.ContinueOnError.Eval(jr.evalCtx, false) {
 			jr.jobStatus = "failure"
 			jr.evalCtx.JobStatus = "failure"
 			jr.evalCtx.Data["job"] = map[string]any{"status": "failure"}
@@ -446,8 +446,8 @@ func (jr *jobRunner) runStep(ctx context.Context, idx int, step *Step) StepResul
 
 	stepCtx := ctx
 	var cancel context.CancelFunc
-	if step.TimeoutMinutes > 0 {
-		stepCtx, cancel = context.WithTimeout(ctx, time.Duration(step.TimeoutMinutes)*time.Minute)
+	if stepTimeoutMin := step.TimeoutMinutes.Eval(jr.evalCtx); stepTimeoutMin > 0 {
+		stepCtx, cancel = context.WithTimeout(ctx, time.Duration(stepTimeoutMin)*time.Minute)
 		defer cancel()
 	}
 
@@ -542,7 +542,7 @@ func (jr *jobRunner) runStep(ctx context.Context, idx int, step *Step) StepResul
 		if ee, ok := execErr.(*exec.ExitError); ok {
 			exitCode = int32(ee.ExitCode())
 		}
-		if step.ContinueOnError {
+		if step.ContinueOnError.Eval(jr.evalCtx, false) {
 			conclusion = "success"
 		}
 		jr.printf("[hotbed/ci] step %q failed (exit=%d): %v\n", name, exitCode, execErr)
@@ -1387,7 +1387,8 @@ func (jr *jobRunner) runCompositeAction(ctx context.Context, actionDir string, m
 				return err
 			}
 			sh := firstNonEmpty(sub.Shell, "bash")
-			if err := jr.execShell(ctx, i, script, sh, resolveDir(jr.workDir, sub.WorkingDirectory), subEnv, subOut); err != nil && !sub.ContinueOnError {
+			subContinue := sub.ContinueOnError.Eval(subCtx, false)
+			if err := jr.execShell(ctx, i, script, sh, resolveDir(jr.workDir, sub.WorkingDirectory), subEnv, subOut); err != nil && !subContinue {
 				return err
 			}
 			if outUpd, err := ParseKeyValueFile(sf.OutputFile); err == nil {
@@ -1401,11 +1402,12 @@ func (jr *jobRunner) runCompositeAction(ctx context.Context, actionDir string, m
 				ev, _ := EvalString(v, subCtx)
 				subWith[k] = ev
 			}
+			subContinue := sub.ContinueOnError.Eval(subCtx, false)
 			if handled, err := jr.tryBuiltin(ctx, sub.Uses, subWith, subEnv, subOut); handled {
-				if err != nil && !sub.ContinueOnError {
+				if err != nil && !subContinue {
 					return err
 				}
-			} else if err := jr.runUsesAction(ctx, sub.Uses, subWith, subEnv, sf, subOut); err != nil && !sub.ContinueOnError {
+			} else if err := jr.runUsesAction(ctx, sub.Uses, subWith, subEnv, sf, subOut); err != nil && !subContinue {
 				return err
 			}
 		}

@@ -802,3 +802,88 @@ jobs:
 		t.Fatalf("expected SHA mismatch to fail, but got success")
 	}
 }
+
+func TestParseWorkflowBoolAndIntExpressions(t *testing.T) {
+	wfYAML := `
+name: CI
+on: [push, pull_request]
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    continue-on-error: ${{ matrix.experimental }}
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: ${{ github.event_name != 'schedule' }}
+      max-parallel: ${{ matrix.parallel }}
+      matrix:
+        experimental: [false, true]
+    steps:
+      - name: allow failure expr
+        continue-on-error: ${{ github.event_name == 'pull_request' }}
+        timeout-minutes: ${{ matrix.step_timeout }}
+        run: echo ok
+`
+	wf, err := ParseWorkflow([]byte(wfYAML))
+	if err != nil {
+		t.Fatalf("ParseWorkflow with expression bool/int fields failed: %v", err)
+	}
+	if wf.Concurrency == nil {
+		t.Fatal("Concurrency is nil")
+	}
+	if wf.Concurrency.CancelInProgress.Expr != "${{ github.event_name == 'pull_request' }}" {
+		t.Fatalf("CancelInProgress.Expr = %q", wf.Concurrency.CancelInProgress.Expr)
+	}
+	prCtx := &EvalContext{Data: map[string]any{
+		"github": map[string]any{"event_name": "pull_request"},
+		"matrix": map[string]any{"experimental": true, "timeout": "45", "parallel": "4", "step_timeout": "10"},
+	}}
+	pushCtx := &EvalContext{Data: map[string]any{
+		"github": map[string]any{"event_name": "push"},
+		"matrix": map[string]any{"experimental": false, "timeout": "15", "parallel": "2", "step_timeout": "5"},
+	}}
+	if !wf.Concurrency.CancelInProgress.Eval(prCtx, false) {
+		t.Error("CancelInProgress.Eval(pull_request) = false, want true")
+	}
+	if wf.Concurrency.CancelInProgress.Eval(pushCtx, true) {
+		t.Error("CancelInProgress.Eval(push) = true, want false")
+	}
+	job := wf.Jobs["test"]
+	if !job.ContinueOnError.Eval(prCtx, false) || job.ContinueOnError.Eval(pushCtx, true) {
+		t.Error("job.ContinueOnError.Eval mismatch")
+	}
+	if got := job.TimeoutMinutes.Eval(prCtx); got != 45 {
+		t.Errorf("job.TimeoutMinutes.Eval = %d, want 45", got)
+	}
+	if got := job.Strategy.MaxParallel.Eval(prCtx); got != 4 {
+		t.Errorf("job.Strategy.MaxParallel.Eval = %d, want 4", got)
+	}
+	if !job.Strategy.FailFast.Eval(prCtx, false) {
+		t.Error("job.Strategy.FailFast.Eval(pull_request) = false, want true")
+	}
+	if !job.Steps[0].ContinueOnError.Eval(prCtx, false) || job.Steps[0].ContinueOnError.Eval(pushCtx, true) {
+		t.Error("step.ContinueOnError.Eval mismatch")
+	}
+	if got := job.Steps[0].TimeoutMinutes.Eval(prCtx); got != 10 {
+		t.Errorf("step.TimeoutMinutes.Eval = %d, want 10", got)
+	}
+
+	// Non-expression garbage strings must still fail to parse.
+	badYAML := `
+name: Bad
+on: push
+concurrency:
+  group: ci
+  cancel-in-progress: not-a-bool
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+`
+	if _, err := ParseWorkflow([]byte(badYAML)); err == nil {
+		t.Fatal("expected invalid non-expression bool string to fail ParseWorkflow")
+	}
+}

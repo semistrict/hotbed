@@ -1,9 +1,11 @@
 package ci
 
 import (
+	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"go.yaml.in/yaml/v3"
@@ -102,10 +104,127 @@ type RunDefaults struct {
 	WorkingDirectory string `yaml:"working-directory" json:"working_directory,omitempty"`
 }
 
+// BoolOrExpr unmarshals a GitHub Actions boolean field (such as
+// concurrency.cancel-in-progress, continue-on-error, or strategy.fail-fast)
+// that may be either a YAML bool literal or a `${{ ... }}` expression string.
+type BoolOrExpr struct {
+	Set  bool
+	Val  bool
+	Expr string
+}
+
+func (b *BoolOrExpr) UnmarshalYAML(value *yaml.Node) error {
+	if value.Kind == 0 || value.Tag == "!!null" {
+		*b = BoolOrExpr{}
+		return nil
+	}
+	if value.Kind != yaml.ScalarNode {
+		return fmt.Errorf("line %d: expected bool or expression string, got YAML kind %d", value.Line, value.Kind)
+	}
+	raw := strings.TrimSpace(value.Value)
+	switch strings.ToLower(raw) {
+	case "true":
+		*b = BoolOrExpr{Set: true, Val: true}
+		return nil
+	case "false":
+		*b = BoolOrExpr{Set: true, Val: false}
+		return nil
+	}
+	if strings.Contains(raw, "${{") {
+		*b = BoolOrExpr{Set: true, Expr: value.Value}
+		return nil
+	}
+	return fmt.Errorf("line %d: cannot unmarshal %s `%s` into bool or expression", value.Line, value.Tag, value.Value)
+}
+
+func (b BoolOrExpr) MarshalJSON() ([]byte, error) {
+	if b.Expr != "" {
+		return json.Marshal(b.Expr)
+	}
+	return json.Marshal(b.Val)
+}
+
+// Eval evaluates b against ctx, returning defaultVal when unset or if
+// expression evaluation fails without a context.
+func (b BoolOrExpr) Eval(ctx *EvalContext, defaultVal bool) bool {
+	if !b.Set {
+		return defaultVal
+	}
+	if b.Expr != "" {
+		if ctx == nil {
+			return defaultVal
+		}
+		ok, err := EvalCondition(b.Expr, ctx)
+		if err != nil {
+			return defaultVal
+		}
+		return ok
+	}
+	return b.Val
+}
+
+// IntOrExpr unmarshals a GitHub Actions integer field (such as
+// timeout-minutes or strategy.max-parallel) that may be either a YAML integer
+// or a `${{ ... }}` expression string.
+type IntOrExpr struct {
+	Set  bool
+	Val  int
+	Expr string
+}
+
+func (n *IntOrExpr) UnmarshalYAML(value *yaml.Node) error {
+	if value.Kind == 0 || value.Tag == "!!null" {
+		*n = IntOrExpr{}
+		return nil
+	}
+	if value.Kind != yaml.ScalarNode {
+		return fmt.Errorf("line %d: expected int or expression string, got YAML kind %d", value.Line, value.Kind)
+	}
+	raw := strings.TrimSpace(value.Value)
+	if v, err := strconv.Atoi(raw); err == nil {
+		*n = IntOrExpr{Set: true, Val: v}
+		return nil
+	}
+	if strings.Contains(raw, "${{") {
+		*n = IntOrExpr{Set: true, Expr: value.Value}
+		return nil
+	}
+	return fmt.Errorf("line %d: cannot unmarshal %s `%s` into int or expression", value.Line, value.Tag, value.Value)
+}
+
+func (n IntOrExpr) MarshalJSON() ([]byte, error) {
+	if n.Expr != "" {
+		return json.Marshal(n.Expr)
+	}
+	return json.Marshal(n.Val)
+}
+
+// Eval evaluates n against ctx, returning 0 when unset or unparseable.
+func (n IntOrExpr) Eval(ctx *EvalContext) int {
+	if !n.Set {
+		return 0
+	}
+	if n.Expr != "" {
+		if ctx == nil {
+			return 0
+		}
+		s, err := EvalString(n.Expr, ctx)
+		if err != nil {
+			return 0
+		}
+		v, err := strconv.Atoi(strings.TrimSpace(s))
+		if err != nil {
+			return 0
+		}
+		return v
+	}
+	return n.Val
+}
+
 // Concurrency controls mutual exclusion and in-progress cancellation across runs/jobs.
 type Concurrency struct {
-	Group            string `yaml:"group" json:"group"`
-	CancelInProgress bool   `yaml:"cancel-in-progress" json:"cancel_in_progress"`
+	Group            string     `yaml:"group" json:"group"`
+	CancelInProgress BoolOrExpr `yaml:"cancel-in-progress" json:"cancel_in_progress"`
 }
 
 func (c *Concurrency) UnmarshalYAML(value *yaml.Node) error {
@@ -133,8 +252,8 @@ type Job struct {
 	Env             map[string]string         `yaml:"env" json:"env,omitempty"`
 	Defaults        Defaults                  `yaml:"defaults" json:"defaults,omitempty"`
 	Outputs         map[string]string         `yaml:"outputs" json:"outputs,omitempty"`
-	TimeoutMinutes  int                       `yaml:"timeout-minutes" json:"timeout_minutes,omitempty"`
-	ContinueOnError bool                      `yaml:"continue-on-error" json:"continue_on_error,omitempty"`
+	TimeoutMinutes  IntOrExpr                 `yaml:"timeout-minutes" json:"timeout_minutes,omitempty"`
+	ContinueOnError BoolOrExpr                `yaml:"continue-on-error" json:"continue_on_error,omitempty"`
 	Strategy        *Strategy                 `yaml:"strategy" json:"strategy,omitempty"`
 	Container       *ContainerSpec            `yaml:"container" json:"container,omitempty"`
 	Services        map[string]*ContainerSpec `yaml:"services" json:"services,omitempty"`
@@ -144,16 +263,16 @@ type Job struct {
 // Strategy defines matrix fan-out and parallelism limits for a job.
 type Strategy struct {
 	Matrix      map[string]any `yaml:"matrix" json:"matrix,omitempty"`
-	FailFast    *bool          `yaml:"fail-fast" json:"fail_fast,omitempty"`
-	MaxParallel int            `yaml:"max-parallel" json:"max_parallel,omitempty"`
+	FailFast    BoolOrExpr     `yaml:"fail-fast" json:"fail_fast,omitempty"`
+	MaxParallel IntOrExpr      `yaml:"max-parallel" json:"max_parallel,omitempty"`
 }
 
 // IsFailFast returns true unless explicitly set to false.
 func (s *Strategy) IsFailFast() bool {
-	if s == nil || s.FailFast == nil {
+	if s == nil {
 		return true
 	}
-	return *s.FailFast
+	return s.FailFast.Eval(nil, true)
 }
 
 // ContainerSpec describes a job `container:` or `services.<name>:` definition.
@@ -190,8 +309,8 @@ type Step struct {
 	WorkingDirectory string            `yaml:"working-directory" json:"working_directory,omitempty"`
 	With             map[string]string `yaml:"with" json:"with,omitempty"`
 	Env              map[string]string `yaml:"env" json:"env,omitempty"`
-	ContinueOnError  bool              `yaml:"continue-on-error" json:"continue_on_error,omitempty"`
-	TimeoutMinutes   int               `yaml:"timeout-minutes" json:"timeout_minutes,omitempty"`
+	ContinueOnError  BoolOrExpr        `yaml:"continue-on-error" json:"continue_on_error,omitempty"`
+	TimeoutMinutes   IntOrExpr         `yaml:"timeout-minutes" json:"timeout_minutes,omitempty"`
 }
 
 // ParseWorkflow parses workflow YAML bytes, preserves job declaration order, and validates the DAG.
