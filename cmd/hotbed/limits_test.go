@@ -74,7 +74,7 @@ func TestSoftLimitPausesAndWaitingResumes(t *testing.T) {
 	}
 	id := m[1]
 	if want := "hotbed: " + id + " is paused: it ran 1s, its soft limit, without ending. To wait on it 1s more, which resumes it: hotbed logs -f -s slow-ox " + id +
-		" (its hard limit stops it 2h0m0s after it started). To end it: hotbed stop -s slow-ox " + id + "\n"; code != exitPaused || stdout != "start\n" || !strings.HasSuffix(stderr, want) {
+		" (its hard limit stops it 2h0m0s after it started). To end it: hotbed stop -s slow-ox " + id + ". For future runs, raise or disable with --soft-limit (e.g. --soft-limit 1h or --soft-limit 0)\n"; code != exitPaused || stdout != "start\n" || !strings.HasSuffix(stderr, want) {
 		t.Fatalf("run past its soft limit: exit %d, stdout %q, stderr %q; want exit 124, start, and stderr ending %q", code, stdout, stderr, want)
 	}
 	cmd := c.commandOf("slow-ox", id)
@@ -629,5 +629,68 @@ func TestPerCommandCPUMemoryLimitFlagsRemoved(t *testing.T) {
 		if code == 0 || !strings.Contains(stderr, "unknown flag") {
 			t.Errorf("schedule add %v: exit %d, stderr %q; want unknown flag error", pair, code, stderr)
 		}
+	}
+}
+
+func TestExpectAndWaitRaiseDefaultSoftLimit(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name     string
+		cmd      runCmd
+		wantSoft int64
+		wantHard int64
+	}{
+		{
+			name:     "expect 60m raises default 10m soft limit to 60m",
+			cmd:      runCmd{Expect: "60m"},
+			wantSoft: 60 * 60,
+			wantHard: 2 * 60 * 60,
+		},
+		{
+			name:     "wait 90m with expect 60m raises default soft limit to 90m",
+			cmd:      runCmd{Wait: "90m", Expect: "60m"},
+			wantSoft: 90 * 60,
+			wantHard: 2 * 60 * 60,
+		},
+		{
+			name:     "expect 3h raises both default soft and default hard limit to 3h",
+			cmd:      runCmd{Expect: "3h"},
+			wantSoft: 3 * 60 * 60,
+			wantHard: 3 * 60 * 60,
+		},
+		{
+			name:     "explicit soft-limit is not overridden by expect or wait",
+			cmd:      runCmd{Wait: "90m", Expect: "60m", commandFlags: commandFlags{SoftLimit: "5m"}},
+			wantSoft: 5 * 60,
+			wantHard: 2 * 60 * 60,
+		},
+		{
+			name:     "short expect and default wait keep 10m soft limit",
+			cmd:      runCmd{Expect: "3m"},
+			wantSoft: 10 * 60,
+			wantHard: 2 * 60 * 60,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.cmd.VMMem = "0"
+			req, err := tc.cmd.request([]string{"true"}, "hotbed run -- true", !tc.cmd.Detach)
+			if err != nil {
+				t.Fatalf("request: %v", err)
+			}
+			wait, err := tc.cmd.runWait()
+			if err != nil {
+				t.Fatalf("runWait: %v", err)
+			}
+			if err := tc.cmd.applyExpectedSoftLimit(req, wait); err != nil {
+				t.Fatalf("applyExpectedSoftLimit: %v", err)
+			}
+			if got := req.Limits.SoftLimitSeconds; got != tc.wantSoft {
+				t.Errorf("SoftLimitSeconds = %d, want %d", got, tc.wantSoft)
+			}
+			if got := req.Limits.HardLimitSeconds; got != tc.wantHard {
+				t.Errorf("HardLimitSeconds = %d, want %d", got, tc.wantHard)
+			}
+		})
 	}
 }

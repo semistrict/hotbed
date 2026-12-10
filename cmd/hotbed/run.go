@@ -25,7 +25,7 @@ type commandFlags struct {
 	Env         []string `help:"KEY=VALUE for the command. Repeatable."`
 	Kind        string   `enum:",build,test,check,server,shell" default:"" help:"What it is, for history and build metrics: build, test, check, server or shell (default: server when --port is set, otherwise shell; pass build, test, check or server explicitly when classifying runs)."`
 	Bench       bool     `help:"Run it as a measurement: alone among measurements on the node, once running work leaves it room, on the node's measurement CPUs, which no other command uses meanwhile, isolated for its whole run (cache, memory bandwidth, IRQs, others' clocks and disk IO where the node has them), never swapped or parked. It fails if the isolation was lost."`
-	SoftLimit   string   `help:"Pause the command (freeze it, its memory to swap) once it has run this long without ending, such as 10m: counted from its start and again each time you wait on it (attached run, hotbed logs -f), which resumes it. 0 for none (default: 10m attached, none detached, scheduled or --bench)."`
+	SoftLimit   string   `help:"Pause the command (freeze it, its memory to swap) once it has run this long without ending, such as 10m: counted from its start and again each time you wait on it (attached run, hotbed logs -f), which resumes it. 0 for none (default: 10m attached — raised to at least --expect/--wait when longer — none detached, scheduled or --bench)."`
 	HardLimit   string   `help:"Stop the command this long after it started, paused or not, such as 2h; 0 for none, unless it has a soft limit (default: 2h attached or with a soft limit, else none)."`
 	KeepIdle    bool     `help:"Keep the command running while it holds over a quarter of the node's memory for work and keeps under half a core busy, which otherwise stops it as idle after 5 minutes: for one that rightly holds much memory while idle."`
 	VMCPUs      int      `name:"vm-cpus" help:"vCPUs its VM's guest sees (default: all usable host CPUs, up to 32 on Firecracker). It sizes the VM only: admission goes by what commands are measured to use. vm runtime only."`
@@ -337,6 +337,9 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 	if err != nil {
 		return 0, false, err
 	}
+	if err := c.applyExpectedSoftLimit(req, wait); err != nil {
+		return 0, false, err
+	}
 	maxOutput, err := parseSize(c.maxOutput(d.stdout))
 	if err != nil {
 		return 0, false, err
@@ -554,6 +557,36 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 		c.maybePrintCaptureResume(d.stderr, ws, req.Args)
 	}
 	return code, true, err
+}
+
+// applyExpectedSoftLimit raises the default attached soft limit (10m) to at
+// least --expect and --wait when the caller didn't pass --soft-limit explicitly,
+// so long runs like `--wait 90m --expect 60m` do not pause at 10m.
+func (c *runCmd) applyExpectedSoftLimit(req *pb.RunCommandRequest, wait time.Duration) error {
+	if c.SoftLimit != "" || c.Detach || c.Bench || req.Limits == nil || req.Limits.SoftLimitSeconds <= 0 {
+		return nil
+	}
+	var expect time.Duration
+	if c.Expect != "" {
+		var err error
+		if expect, err = parseLimit("--expect", c.Expect, 0); err != nil {
+			return err
+		}
+	}
+	soft := time.Duration(req.Limits.SoftLimitSeconds) * time.Second
+	if expect > soft {
+		soft = expect
+	}
+	if wait > soft {
+		soft = wait
+	}
+	if secs := int64(soft / time.Second); secs > req.Limits.SoftLimitSeconds {
+		req.Limits.SoftLimitSeconds = secs
+		if c.HardLimit == "" && req.Limits.HardLimitSeconds > 0 && secs > req.Limits.HardLimitSeconds {
+			req.Limits.HardLimitSeconds = secs
+		}
+	}
+	return nil
 }
 
 // maybePrintCaptureResume prints a copy-pasteable resume command to stderr when

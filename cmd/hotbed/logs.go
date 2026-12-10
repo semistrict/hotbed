@@ -183,7 +183,8 @@ func pausedHelp(c *pb.Command) string {
 		stops = fmt.Sprintf("its hard limit stops it %s after it started", time.Duration(hard)*time.Second)
 	}
 	return fmt.Sprintf("%s is paused: it ran %s, its soft limit, without ending. "+
-		"To wait on it %s more, which resumes it: hotbed logs -f -s %s %s (%s). To end it: hotbed stop -s %s %s",
+		"To wait on it %s more, which resumes it: hotbed logs -f -s %s %s (%s). "+
+		"To end it: hotbed stop -s %s %s. For future runs, raise or disable with --soft-limit (e.g. --soft-limit 1h or --soft-limit 0)",
 		c.Id, soft, soft, c.SessionId, c.Id, stops, c.SessionId, c.Id)
 }
 
