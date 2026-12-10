@@ -24,31 +24,14 @@ import { ago } from "../lib/format";
 import { useProject } from "../lib/project";
 import { PageTitle } from "../components/PageTitle";
 
+import { emojiDisplay, parseLabelFilters, parseLabelInput, QUICK_REACTIONS } from "@hotbed/core/lib/board";
+
+export { emojiDisplay, parseLabelInput };
+
 export interface BoardSearch {
   q?: string;
   label?: string;
   by?: string;
-}
-
-const EMOJI_GLYPHS: Record<string, string> = {
-  thumbs_up: "👍",
-  thumbs_down: "👎",
-  eyes: "👀",
-  tada: "🎉",
-  rocket: "🚀",
-  heart: "❤️",
-  fire: "🔥",
-  check_mark: "✅",
-  white_check_mark: "✅",
-  thinking: "🤔",
-  wave: "👋",
-  sparkles: "✨",
-};
-
-const QUICK_REACTIONS = ["thumbs_up", "eyes", "tada", "rocket"] as const;
-
-export function emojiDisplay(canonical: string): string {
-  return EMOJI_GLYPHS[canonical] ?? `:${canonical}:`;
 }
 
 export function taskStateMeta(state: BoardTaskState): { label: string; className: string } {
@@ -70,41 +53,6 @@ export function taskStateMeta(state: BoardTaskState): { label: string; className
     default:
       return { label: "unknown", className: "border-border text-muted-foreground" };
   }
-}
-
-export function parseLabelInput(raw: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const part of raw.split(/[\s,]+/)) {
-    const trimmed = part.trim();
-    if (!trimmed) continue;
-    const eq = trimmed.indexOf("=");
-    if (eq > 0) {
-      out[trimmed.slice(0, eq).trim()] = trimmed.slice(eq + 1).trim();
-    }
-  }
-  return out;
-}
-
-function parseLabelFilters(raw: string | undefined): { key: string; values?: string[] }[] {
-  if (!raw?.trim()) return [];
-  const out: { key: string; values?: string[] }[] = [];
-  for (const part of raw.split(/\s+/)) {
-    const trimmed = part.trim();
-    if (!trimmed) continue;
-    const eq = trimmed.indexOf("=");
-    if (eq > 0) {
-      out.push({
-        key: trimmed.slice(0, eq),
-        values: trimmed
-          .slice(eq + 1)
-          .split(",")
-          .filter(Boolean),
-      });
-    } else {
-      out.push({ key: trimmed });
-    }
-  }
-  return out;
 }
 
 function AuthorTag({ msg, now }: { msg: BoardMessage; now: number }) {

@@ -30,6 +30,7 @@ import {
 	workerTunnelDoName,
 } from "./worker-tunnel-do.ts";
 import { handleWorkerSetupScript } from "./worker-setup-script.ts";
+import { handleUniversalLinksRoute } from "./universal-links.ts";
 import {
 	attachInternalAuth,
 	edgeCaller,
@@ -257,8 +258,11 @@ export default {
 			return env.CONTROLLER.getByName(doName).handleHttpRequest(stripRequestSignal(request));
 		}
 
-		// 1.5. Public worker setup bootstrap script (`curl -fsSL <origin>/worker-setup.sh | sudo bash`)
-		// and its edge-served R2 binary downloads (`/builds/public/{build}/{asset}`).
+		// 1.5. Public worker setup bootstrap script (`curl -fsSL <origin>/worker-setup.sh | sudo bash`),
+		// its edge-served R2 binary downloads (`/builds/public/{build}/{asset}`), and
+		// mobile Universal Links metadata (`/.well-known/apple-app-site-association`).
+		const universalLinksRes = handleUniversalLinksRoute(request, url, env);
+		if (universalLinksRes) return universalLinksRes;
 		if (url.pathname === "/worker-setup.sh") {
 			return handleWorkerSetupScript(request, url, env);
 		}

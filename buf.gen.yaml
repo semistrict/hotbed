@@ -11,12 +11,12 @@ plugins:
     opt: paths=source_relative
     exclude_types:
       - guestd.v1
-  - local: ui/node_modules/.bin/protoc-gen-es
-    out: ui/src/gen
+  - local: packages/core/node_modules/.bin/protoc-gen-es
+    out: packages/core/src/gen
     opt: target=ts
     exclude_types:
       - guestd.v1
-  - local: ui/node_modules/.bin/protoc-gen-es
+  - local: packages/core/node_modules/.bin/protoc-gen-es
     out: cf-controller/src/gen
     opt: target=ts
     exclude_types:

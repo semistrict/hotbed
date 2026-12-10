@@ -1,0 +1,39 @@
+{
+  "name": "@hotbed/core",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./api": "./src/api/index.ts",
+    "./api/context": "./src/api/context.tsx",
+    "./api/*": "./src/api/*.ts",
+    "./gen/*": "./src/gen/*.ts",
+    "./lib/project": "./src/lib/project.tsx",
+    "./lib/*": "./src/lib/*.ts",
+    "./theme": "./src/theme/palette.ts",
+    "./routing": "./src/routing/links.ts",
+    "./viewmodels": "./src/viewmodels/index.ts",
+    "./viewmodels/*": "./src/viewmodels/*.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@bufbuild/protobuf": "^2.17.0",
+    "@connectrpc/connect": "^2.3.0",
+    "@connectrpc/connect-web": "^2.3.0"
+  },
+  "peerDependencies": {
+    "@tanstack/react-query": "^5.0.0",
+    "react": "^19.0.0"
+  },
+  "devDependencies": {
+    "@bufbuild/protoc-gen-es": "^2.17.0",
+    "@tanstack/react-query": "^5.108.2",
+    "@types/react": "^19.3.0",
+    "react": "^19.3.1",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.1"
+  }
+}

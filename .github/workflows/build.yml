@@ -169,12 +169,16 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - name: Check, test, and build UI assets
+      - name: Check, test, and build shared core, web UI, and mobile app
         run: |
-          pnpm -C ui install --frozen-lockfile
-          pnpm -C ui test
-          pnpm -C ui typecheck
-          pnpm -C ui build
+          pnpm install --frozen-lockfile
+          pnpm --filter @hotbed/core test
+          pnpm --filter @hotbed/core typecheck
+          pnpm --filter @hotbed/ui test
+          pnpm --filter @hotbed/ui typecheck
+          pnpm --filter @hotbed/ui build
+          pnpm --filter @hotbed/mobile test
+          pnpm --filter @hotbed/mobile typecheck
       - name: Check and test cf-controller
         run: |
           pnpm -C cf-controller install --frozen-lockfile
@@ -361,8 +365,8 @@ jobs:
       - name: Build UI assets
         if: steps.guard.outputs.skip != 'true'
         run: |
-          pnpm -C ui install --frozen-lockfile
-          pnpm -C ui build
+          pnpm install --frozen-lockfile --filter @hotbed/ui...
+          pnpm --filter @hotbed/ui build
       - name: Install cf-controller dependencies
         if: steps.guard.outputs.skip != 'true'
         run: pnpm -C cf-controller install --frozen-lockfile

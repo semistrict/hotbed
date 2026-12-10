@@ -68,6 +68,8 @@ export default defineConfig({
 			BUILDS_BUCKET: bindings.r2({ name: "hotbed-builds" }),
 			// Optional GitHub repo fallback for releases not published directly to BUILDS_BUCKET.
 			UPDATES_REPO: bindings.text(""),
+			// iOS Universal Links: comma-separated `<APPLE_TEAM_ID>.com.semistrict.hotbed` entries.
+			IOS_APP_IDS: bindings.text(""),
 			// Optional Cloudflare Access vars:
 			//   CF_ACCESS_AUD, CF_ACCESS_TEAM_DOMAIN
 		},

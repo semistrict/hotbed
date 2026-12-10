@@ -1,28 +1,23 @@
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { useCallback } from "react";
-import { filterTableRows, Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { CommandState, WorkspaceState, type Session, type Snapshot } from "../api";
+import { useSessionsViewModel } from "@hotbed/core/viewmodels";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { CommandState, type Session, type Snapshot } from "../api";
 import { ProjectTag } from "../components/ProjectTag";
 import { Meter } from "../components/charts/Bars";
 import { Card, Empty, StatTile } from "../components/Panel";
 import { nodeName } from "../lib/data";
-import { ago, cmpBig, duration } from "../lib/format";
+import { ago, duration } from "../lib/format";
 import { isLive } from "../lib/live";
-import { useProject, useScopedSnapshot } from "../lib/project";
-import { idleLeftMs, SESSION_IDLE_MS, SESSION_STATUS_LABEL, sessionState, sessionStatus, workspacesByNode, type SessionStatus } from "../lib/sessions";
-import { facetCounts, FacetSelect, FilterBar, FilterBarEnd, FilterSummary, SearchBox, ShowMore, usePaged } from "../components/ListControls";
+import { useProject } from "../lib/project";
+import { idleLeftMs, SESSION_IDLE_MS, workspacesByNode, type SessionStatus } from "../lib/sessions";
+import { FacetSelect, FilterBar, FilterBarEnd, FilterSummary, SearchBox, ShowMore, usePaged } from "../components/ListControls";
 import { SessionStateLabel } from "../components/SessionLink";
 import { PageTitle } from "../components/PageTitle";
 import { PersistentAgentAvatar } from "../components/PersistentAgentAvatar";
 import { T3ThreadTag } from "../components/T3ThreadTag";
 import { useActiveAgentsByThread } from "../lib/agents";
 import { resolvePersistentAgentAvatarSeed } from "../lib/persistentAgentAvatar";
-
-export function SessionsPage() {
-  const { data: s } = useScopedSnapshot();
-  if (!s) return null;
-  return <Sessions s={s} />;
-}
 
 export interface SessionsSearch {
   q?: string;
@@ -33,27 +28,17 @@ export interface SessionsSearch {
 
 const ENDED_PAGE = 25;
 
-function Sessions({ s }: { s: Snapshot }) {
+export function SessionsPage() {
   const search = useSearch({ from: "/sessions" });
   const navigate = useNavigate({ from: "/sessions" });
   const setSearch = useCallback((next: Partial<SessionsSearch>) => void navigate({ search: (prev) => ({ ...prev, ...next }), replace: true }), [navigate]);
   const setQ = useCallback((v: string) => setSearch({ q: v || undefined }), [setSearch]);
   const q = search.q ?? "";
+  const { derived } = useSessionsViewModel(search);
+  const endedPage = usePaged(derived?.shownEnded ?? [], ENDED_PAGE, JSON.stringify(search));
+  if (!derived) return null;
 
-  const now = Number(s.now);
-  const live = s.sessions.filter((x) => x.endedAt === undefined);
-  const ended = s.sessions.filter((x) => x.endedAt !== undefined).sort((a, b) => cmpBig(b.endedAt ?? 0n, a.endedAt ?? 0n));
-  const working = live.filter((x) => sessionState(s, x) === "working").length;
-  const abandoned = ended.filter((x) => x.endReason.startsWith("abandoned")).length;
-  const failedToday = s.history.filter((c) => c.state === CommandState.FAILED).length;
-
-  const keep = (x: Session) =>
-    (!search.status || sessionStatus(s, x) === search.status) && (!search.agent || x.agent === search.agent) && (!search.model || x.model === search.model);
-  const shownLive = filterTableRows(live.filter(keep), q, (x) => sessionSearchText(s, x));
-  const shownEnded = filterTableRows(ended.filter(keep), q, (x) => sessionSearchText(s, x));
-  const filtering = q !== "" || Boolean(search.status || search.agent || search.model);
-  const endedPage = usePaged(shownEnded, ENDED_PAGE, JSON.stringify(search));
-  const statuses = facetCounts(s.sessions, (x) => sessionStatus(s, x)).map((f) => ({ ...f, value: f.value as SessionStatus, label: SESSION_STATUS_LABEL[f.value as SessionStatus] }));
+  const { s, now, live, ended, shownLive, shownEnded, working, abandoned, failedToday, runningNow, activeWorkspaces, agentHosts, filtering, statuses, agents, models } = derived;
 
   return (
     <div className="space-y-6">
@@ -65,9 +50,9 @@ function Sessions({ s }: { s: Snapshot }) {
         <StatTile label="Live" value={live.length} tone="ember" foot={`${working} working, ${live.length - working} idle`} />
         <StatTile label="Ended today" value={ended.length} foot={`${abandoned} abandoned`} />
         <StatTile label="Commands today" value={s.history.length} foot={`${failedToday} failed`} />
-        <StatTile label="Running now" value={s.commands.filter(isLive).length} foot="across live sessions" />
-        <StatTile label="Workspaces" value={s.workspaces.filter((w) => w.state !== WorkspaceState.RELEASED).length} foot="forks held by sessions" />
-        <StatTile label="Agents" value={new Set(live.map((x) => x.agent)).size} foot="machines with live sessions" />
+        <StatTile label="Running now" value={runningNow} foot="across live sessions" />
+        <StatTile label="Workspaces" value={activeWorkspaces} foot="forks held by sessions" />
+        <StatTile label="Agents" value={agentHosts} foot="machines with live sessions" />
       </div>
       <FilterBar>
         <SearchBox value={q} onChange={setQ} placeholder="Search session, thread, node, workspace…" ariaLabel="Search sessions" />
@@ -80,8 +65,8 @@ function Sessions({ s }: { s: Snapshot }) {
         )}
         <FilterBarEnd>
           <FacetSelect label="state" allLabel="any state" value={search.status} items={statuses} onChange={(status) => setSearch({ status })} />
-          <FacetSelect label="agent" allLabel="any agent" value={search.agent} items={facetCounts(s.sessions, (x) => x.agent)} onChange={(agent) => setSearch({ agent })} />
-          <FacetSelect label="model" allLabel="any model" value={search.model} items={facetCounts(s.sessions, (x) => x.model)} onChange={(model) => setSearch({ model })} />
+          <FacetSelect label="agent" allLabel="any agent" value={search.agent} items={agents} onChange={(agent) => setSearch({ agent })} />
+          <FacetSelect label="model" allLabel="any model" value={search.model} items={models} onChange={(model) => setSearch({ model })} />
         </FilterBarEnd>
       </FilterBar>
       <Card title={`Live${filtering ? ` · ${shownLive.length} of ${live.length}` : ""}`} sub="Working sessions first, then idle ones by how soon they would be abandoned">
@@ -90,7 +75,7 @@ function Sessions({ s }: { s: Snapshot }) {
         ) : shownLive.length === 0 ? (
           <Empty>No live session matches these filters.</Empty>
         ) : (
-          <SessionTable s={s} sessions={[...shownLive].sort((a, b) => rank(s, a) - rank(s, b) || cmpBig(a.lastActiveAt, b.lastActiveAt))} now={now} mode="live" />
+          <SessionTable s={s} sessions={shownLive} now={now} mode="live" />
         )}
       </Card>
       <Card title={`Ended in the last day${filtering ? ` · ${shownEnded.length} of ${ended.length}` : ""}`} sub="Newest first: by their agent, abandoned, or at the end of their scheduled run" delay={60}>
@@ -107,26 +92,6 @@ function Sessions({ s }: { s: Snapshot }) {
       </Card>
     </div>
   );
-}
-
-/** What a session's search matches: its name, thread, project, who ran it, and where. */
-function sessionSearchText(s: Snapshot, x: Session): string[] {
-  return [
-    x.id,
-    x.schedule,
-    x.t3codeThreadId,
-    x.project,
-    SESSION_STATUS_LABEL[sessionStatus(s, x)],
-    x.agent,
-    x.model,
-    ...x.workspaces.flatMap((w) => [w.id, nodeName(s, w.nodeId)]),
-    x.endReason,
-  ];
-}
-
-// Working first; then, idle ones least recently touched, which are abandoned soonest.
-function rank(s: Snapshot, x: Session): number {
-  return sessionState(s, x) === "working" ? 0 : 1;
 }
 
 /** A session's commands today: running now, ended, and how many of those failed. */

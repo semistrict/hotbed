@@ -1,24 +1,22 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { Plus, Send } from "lucide-react";
 import { useCallback, useState } from "react";
-import { filterTableRows } from "@/components/ui/table";
+import { TASKS_TABS, type TasksTab } from "@hotbed/core/lib/board";
+import { useTasksViewModel } from "@hotbed/core/viewmodels";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
-import { BoardTaskState, clients, projectScope, type BoardThreadSummary } from "../api";
+import { BoardTaskState, type BoardThreadSummary } from "../api";
 import { Card, Empty } from "../components/Panel";
 import { ProjectTag } from "../components/ProjectTag";
 import { SessionLink } from "../components/SessionLink";
-import { useSnapshot } from "../lib/data";
 import { ago } from "../lib/format";
-import { useProject } from "../lib/project";
-import { parseLabelInput, taskStateMeta } from "./Board";
+import { taskStateMeta } from "./Board";
 import { PageTitle } from "../components/PageTitle";
 import { FilterBar, FilterSummary, SearchBox, SegmentTabs } from "../components/ListControls";
 
-export type TasksTab = "open" | "ready" | "claimed" | "blocked" | "waiting" | "completed" | "failed" | "canceled" | "all";
+export type { TasksTab };
 
 export interface TasksSearch {
   tab?: TasksTab;
@@ -27,30 +25,17 @@ export interface TasksSearch {
 
 const TASK_LIMIT = 100;
 
-const TABS: { tab: TasksTab; label: string; states?: BoardTaskState[]; includeAll?: boolean }[] = [
-  { tab: "open", label: "Open" },
-  { tab: "ready", label: "Ready", states: [BoardTaskState.READY] },
-  { tab: "claimed", label: "Claimed", states: [BoardTaskState.CLAIMED] },
-  { tab: "blocked", label: "Blocked", states: [BoardTaskState.BLOCKED] },
-  { tab: "waiting", label: "Waiting", states: [BoardTaskState.WAITING] },
-  { tab: "completed", label: "Completed", states: [BoardTaskState.COMPLETED] },
-  { tab: "failed", label: "Failed", states: [BoardTaskState.FAILED] },
-  { tab: "canceled", label: "Canceled", states: [BoardTaskState.CANCELED] },
-  { tab: "all", label: "All", includeAll: true },
-];
-
 export function TasksPage() {
-  const [selectedProject] = useProject();
-  const snap = useSnapshot();
   const search = useSearch({ from: "/tasks" });
   const navigate = useNavigate({ from: "/tasks" });
-  const qc = useQueryClient();
 
   const tab = search.tab ?? "open";
   const q = search.q ?? "";
   const setSearch = useCallback((next: Partial<TasksSearch>) => void navigate({ search: (prev) => ({ ...prev, ...next }), replace: true }), [navigate]);
   const setQ = useCallback((v: string) => setSearch({ q: v || undefined }), [setSearch]);
-  const tabDef = TABS.find((t) => t.tab === tab) ?? TABS[0]!;
+
+  const vm = useTasksViewModel({ tab, q, limit: TASK_LIMIT });
+  const { selectedProject, projects, query: tasksQ, allTasks: tasks, tasks: shown, now, unblock: unblockMut, reopen: reopenMut, create: createMut } = vm;
 
   const [composeOpen, setComposeOpen] = useState(false);
   const [composeProject, setComposeProject] = useState("");
@@ -59,58 +44,21 @@ export function TasksPage() {
   const [forActor, setForActor] = useState("");
   const [needsText, setNeedsText] = useState("");
 
-  const projects = snap.data?.projects ?? [];
   const effectiveProject = selectedProject ?? (composeProject || projects[0]?.name || "");
-
-  const tasksQ = useQuery({
-    queryKey: ["board", "tasks", selectedProject, tab],
-    queryFn: () =>
-      clients.board.listBoardTasks({
-        scope: projectScope(selectedProject),
-        states: tabDef.states,
-        includeAll: tabDef.includeAll,
-        latest: tab === "completed" || tab === "failed" || tab === "canceled" || tab === "all",
-        limit: TASK_LIMIT,
-      }),
-    refetchInterval: 4000,
-  });
-
-  const refresh = () => {
-    void qc.invalidateQueries({ queryKey: ["board"] });
-    void qc.invalidateQueries({ queryKey: ["snapshot"] });
+  const submitCreate = () => {
+    createMut.mutate(
+      { project: effectiveProject, text, labels, forActor, needs: needsText },
+      {
+        onSuccess: () => {
+          setText("");
+          setLabels("");
+          setForActor("");
+          setNeedsText("");
+          setComposeOpen(false);
+        },
+      },
+    );
   };
-
-  const createMut = useMutation({
-    mutationFn: () => {
-      const needs = needsText
-        .split(/[\s,]+/)
-        .map((s) => s.replace(/^#/, "").trim())
-        .filter((s) => /^\d+$/.test(s))
-        .map((s) => BigInt(s));
-      return clients.board.createBoardTask({
-        project: effectiveProject,
-        text,
-        labels: parseLabelInput(labels),
-        forActor: forActor.trim(),
-        needs,
-      });
-    },
-    onSuccess: () => {
-      setText("");
-      setLabels("");
-      setForActor("");
-      setNeedsText("");
-      setComposeOpen(false);
-      refresh();
-    },
-  });
-
-  const unblockMut = useMutation({ mutationFn: (id: bigint) => clients.board.unblockBoardTask({ id }), onSuccess: refresh });
-  const reopenMut = useMutation({ mutationFn: (id: bigint) => clients.board.reopenBoardTask({ id }), onSuccess: refresh });
-
-  const now = Date.now();
-  const tasks = tasksQ.data?.tasks ?? [];
-  const shown = filterTableRows(tasks, q, taskSearchText);
 
   return (
     <div className="space-y-6">
@@ -177,7 +125,7 @@ export function TasksPage() {
             <Button variant="ghost" size="sm" onClick={() => setComposeOpen(false)}>
               Cancel
             </Button>
-            <Button size="sm" disabled={createMut.isPending || !effectiveProject || !text.trim()} onClick={() => createMut.mutate()}>
+            <Button size="sm" disabled={createMut.isPending || !effectiveProject || !text.trim()} onClick={submitCreate}>
               <Send className="mr-1.5 size-3.5" />
               Create task
             </Button>
@@ -186,7 +134,7 @@ export function TasksPage() {
       )}
 
       <FilterBar>
-        <SegmentTabs ariaLabel="Tasks" value={tab} onChange={(v) => setSearch({ tab: v === "open" ? undefined : v })} items={TABS.map((t) => ({ value: t.tab, label: t.label }))} />
+        <SegmentTabs ariaLabel="Tasks" value={tab} onChange={(v) => setSearch({ tab: v === "open" ? undefined : v })} items={TASKS_TABS.map((t) => ({ value: t.tab, label: t.label }))} />
         <SearchBox value={q} onChange={setQ} placeholder="Search text, labels, claimant…" ariaLabel="Search tasks" />
         {q && <FilterSummary shown={shown.length} total={tasks.length} onClear={() => setQ("")} />}
       </FilterBar>
@@ -223,13 +171,6 @@ export function TasksPage() {
       )}
     </div>
   );
-}
-
-/** What a task's search matches: its text, labels, project and who it is for or claimed by. */
-function taskSearchText(summary: BoardThreadSummary): string[] {
-  const m = summary.message;
-  if (!m) return [];
-  return [`#${String(m.id)}`, m.text, m.project, ...Object.entries(m.labels).map(([k, v]) => `${k}=${v}`), m.task?.forActor ?? "", m.task?.claim?.actor ?? "", m.task?.claim?.sessionId ?? ""];
 }
 
 function TaskRow({

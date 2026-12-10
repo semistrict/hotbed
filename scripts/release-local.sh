@@ -265,10 +265,10 @@ ls -lh "$OUT_DIR"
 # 4. Build cockpit UI assets.
 if [[ "$SKIP_UI" -eq 0 ]]; then
   echo "==> Building ui/dist..."
-  if [[ ! -d ui/node_modules ]]; then
-    pnpm -C ui install --frozen-lockfile
+  if [[ ! -d node_modules || ! -d ui/node_modules ]]; then
+    pnpm install --frozen-lockfile --filter @hotbed/ui...
   fi
-  pnpm -C ui build
+  pnpm --filter @hotbed/ui build
 elif [[ ! -d ui/dist ]]; then
   echo "release-local.sh: --skip-ui set but ui/dist does not exist" >&2
   exit 1

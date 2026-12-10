@@ -1,7 +1,12 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import { ChevronRightIcon } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
+import {
+  QUESTION_TABS,
+  useQuestionDetailViewModel,
+  useQuestionsViewModel,
+} from "@hotbed/core/viewmodels";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -12,25 +17,19 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import {
   clients,
-  placeBefore,
-  projectScope,
-  QUESTION_ORDER_FROM_SLUG,
   QuestionState,
-  type ListQuestionsResponse,
   type PromptOption,
   type Question,
   type QuestionOrderSlug,
-  type Snapshot,
 } from "../api";
 import { InlineMarkdown, Markdown } from "../components/Markdown";
 import { Card, Empty } from "../components/Panel";
 import { ProjectTag } from "../components/ProjectTag";
 import { SortableList } from "../components/SortableList";
 import { FromLine, StampLine } from "../components/StampLine";
-import { useProject, useScopedSnapshot } from "../lib/project";
+import { useProject } from "../lib/project";
 import { remoteName } from "../lib/projects";
-import { chooseOption, chooseOwnWords, draftAnswer, draftOf, draftReady, EMPTY_DRAFT, responseLine, TAB_STATES, type Draft, type QuestionTab } from "../lib/questions";
-import { mergeLatestByRevision, useOptimisticReorder } from "../lib/rankedList";
+import { chooseOption, chooseOwnWords, draftAnswer, draftOf, draftReady, EMPTY_DRAFT, responseLine, type Draft, type QuestionTab } from "../lib/questions";
 import { who } from "../lib/stamps";
 import { PageTitle } from "../components/PageTitle";
 import { T3ThreadTag } from "../components/T3ThreadTag";
@@ -40,71 +39,14 @@ export interface QuestionsSearch {
   sort?: QuestionOrderSlug;
 }
 
-const TABS: { tab: QuestionTab; label: string; empty: string }[] = [
-  { tab: "inbox", label: "Inbox", empty: "No questions wait for you. An agent asks with hotbed question add." },
-  { tab: "outbox", label: "Outbox", empty: "Every answer has been picked up by an agent." },
-  { tab: "handled", label: "Handled", empty: "No agent has acknowledged an answer yet." },
-  { tab: "deleted", label: "Deleted", empty: "No question has been deleted." },
-  { tab: "all", label: "All", empty: "No questions yet." },
-];
-
-const SORTS: { sort: QuestionOrderSlug; label: string }[] = [
-  { sort: "rank", label: "your order" },
-  { sort: "newest", label: "newest" },
-  { sort: "oldest", label: "oldest" },
-  { sort: "updated", label: "recently changed" },
-];
-
 export function QuestionsPage() {
-  const { data: s } = useScopedSnapshot();
-  if (!s) return null;
-  return <Questions s={s} />;
-}
-
-function Questions({ s }: { s: Snapshot }) {
   const search = useSearch({ from: "/questions" });
   const navigate = useNavigate({ from: "/questions" });
-  const tab = search.tab ?? "inbox";
-  const canRank = tab === "inbox";
-  const availableSorts = useMemo(() => (canRank ? SORTS : SORTS.filter((o) => o.sort !== "rank")), [canRank]);
-  const sortItems = useMemo(() => availableSorts.map((o) => ({ value: o.sort, label: o.label })), [availableSorts]);
-  // The inbox is in the user's order, which puts new questions on top: newest first until reordered.
-  const sort: QuestionOrderSlug =
-    search.sort && (canRank || search.sort !== "rank")
-      ? search.sort
-      : canRank
-        ? "rank"
-        : "newest";
-  const [project] = useProject();
-  const key = ["questions", project, tab, sort] as const;
-  const move = useOptimisticReorder<"questions", ListQuestionsResponse>({
-    key,
-    field: "questions",
-    mutationKey: ["move-question"],
-    move: (id, before) => clients.questions.moveQuestion({ id, place: placeBefore(before) }),
-    invalidate: ["questions"],
-  });
-  const list = useQuery({
-    queryKey: key,
-    queryFn: () => clients.questions.listQuestions({ scope: projectScope(project), states: TAB_STATES[tab], order: QUESTION_ORDER_FROM_SLUG[sort] }),
-    refetchInterval: move.moving ? false : 2000,
-    // Only reuse previous data while staying within the same project scope;
-    // switching projects must not render another project's actionable questions.
-    placeholderData: (prev, prevQuery) => (prevQuery?.queryKey[1] === project ? prev : undefined),
-  });
-  const outbox = useQuery({ queryKey: ["questions", project, "outbox", "count"], queryFn: () => clients.questions.listQuestions({ scope: projectScope(project), states: TAB_STATES.outbox, order: QUESTION_ORDER_FROM_SLUG.newest }), refetchInterval: 2000 });
-  const now = Number(s.now);
-  const movable = canRank && sort === "rank";
-  const seenRef = useRef<{ project: string | null; map: Map<number, Question> }>({ project, map: new Map() });
-  const rawQuestions = list.data?.questions;
-  const questions = useMemo(() => {
-    if (seenRef.current.project !== project) {
-      seenRef.current = { project, map: new Map() };
-    }
-    const inProject = project ? (q: Question) => q.project === project : undefined;
-    return rawQuestions ? mergeLatestByRevision(seenRef.current.map, rawQuestions, TAB_STATES[tab], inProject) : [];
-  }, [rawQuestions, tab, project]);
-  const counts: Partial<Record<QuestionTab, number>> = { inbox: s.openQuestions, outbox: outbox.data?.total };
+  const vm = useQuestionsViewModel({ tab: search.tab, sort: search.sort });
+  const sortItems = useMemo(() => vm.availableSorts.map((o) => ({ value: o.sort, label: o.label })), [vm.availableSorts]);
+  if (!vm.snapshot) return null;
+
+  const { project, tab, sort, availableSorts, movable, questions, counts, now, list, move } = vm;
 
   return (
     <div className="space-y-6 [overflow-anchor:auto]">
@@ -116,7 +58,7 @@ function Questions({ s }: { s: Snapshot }) {
         <div className="max-w-full overflow-x-auto no-scrollbar">
           <Tabs value={tab} onValueChange={(v) => navigate({ search: { tab: v as QuestionTab } })}>
             <TabsList aria-label="Questions" className="border border-border bg-card/70">
-              {TABS.map((t) => (
+              {QUESTION_TABS.map((t) => (
                 <TabsTrigger key={t.tab} value={t.tab} className="px-2.5 text-[12px] sm:px-3 sm:text-[12.5px]">
                   {t.label}
                   {counts[t.tab] ? <span className={`ml-1 font-mono text-[10.5px] ${t.tab === "inbox" ? "text-primary" : "text-muted-foreground"}`}>{counts[t.tab]}</span> : null}
@@ -153,7 +95,7 @@ function Questions({ s }: { s: Snapshot }) {
       )}
       {list.data && !list.isPlaceholderData && questions.length === 0 ? (
         <Card>
-          <Empty>{TABS.find((t) => t.tab === tab)?.empty}</Empty>
+          <Empty>{vm.emptyMessage}</Empty>
         </Card>
       ) : (
         <SortableList
@@ -173,9 +115,7 @@ function Questions({ s }: { s: Snapshot }) {
 /** One question on a page of its own: where a link an agent sends leads. */
 export function QuestionDetailPage() {
   const { id } = useParams({ from: "/questions/$id" });
-  const { data: s } = useScopedSnapshot();
-  // Under ["questions"], so what an answer refreshes includes it.
-  const q = useQuery({ queryKey: ["questions", "one", id], queryFn: () => clients.questions.getQuestion({ id: Number(id) }), refetchInterval: 2000 });
+  const { snapshot: s, query: q } = useQuestionDetailViewModel(Number(id));
   if (!s) return null;
   return (
     <div className="space-y-6">

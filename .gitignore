@@ -3,3 +3,6 @@
 *.test
 *.out
 /hotbed
+node_modules/
+*.tsbuildinfo
+.expo/

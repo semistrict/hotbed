@@ -91,8 +91,9 @@ import {
 } from "./worker-tunnel-do.ts";
 import { isBouncerEnabled } from "./bouncer.ts";
 import { isOrgAliasOf } from "./orgs.ts";
+import type { UniversalLinksEnv } from "./universal-links.ts";
 
-export interface ControllerEnv extends AuthEnv, BuildsEnv, CollectorBindings {
+export interface ControllerEnv extends AuthEnv, BuildsEnv, CollectorBindings, UniversalLinksEnv {
 	CONTROLLER: DurableObjectNamespace<ControllerDO>;
 	TENANT_REGISTRY?: DurableObjectNamespace<TenantRegistryDO>;
 	COMMAND: DurableObjectNamespace<CommandDO>;

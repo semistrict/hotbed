@@ -1,16 +1,15 @@
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { useCallback } from "react";
-import { filterTableRows, Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { clients, projectScope, ReviewState, type Review, type Snapshot } from "../api";
+import { useReviewsViewModel } from "@hotbed/core/viewmodels";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { ReviewState, type Review } from "../api";
 import { SessionLink } from "../components/SessionLink";
 import { ProjectTag } from "../components/ProjectTag";
-import { FacetSelect, FilterBar, FilterBarEnd, FilterSummary, SearchBox, SegmentTabs, ShowMore, usePaged, facetCounts } from "../components/ListControls";
+import { FacetSelect, FilterBar, FilterBarEnd, FilterSummary, SearchBox, SegmentTabs, ShowMore, usePaged } from "../components/ListControls";
 import { Card, Empty, StatTile } from "../components/Panel";
 import { ago } from "../lib/format";
-import { useProject, useScopedSnapshot } from "../lib/project";
 import { remoteName } from "../lib/projects";
-import { byStage, reviewerModels, reviewModels, REVIEWS_TAB_STATES, toResolve, versionLine, type ReviewsTab } from "../lib/reviews";
+import { reviewerModels, toResolve, versionLine, type ReviewsTab } from "../lib/reviews";
 import { PageTitle } from "../components/PageTitle";
 
 export interface ReviewsSearch {
@@ -22,13 +21,6 @@ export interface ReviewsSearch {
 const PAGE = 40;
 
 export function ReviewsPage() {
-  const { data: s } = useScopedSnapshot();
-  if (!s) return null;
-  return <Reviews s={s} />;
-}
-
-function Reviews({ s }: { s: Snapshot }) {
-  const [project] = useProject();
   const search = useSearch({ from: "/reviews" });
   const navigate = useNavigate({ from: "/reviews" });
   const tab: ReviewsTab = search.tab ?? "open";
@@ -36,34 +28,12 @@ function Reviews({ s }: { s: Snapshot }) {
   const setSearch = useCallback((next: Partial<ReviewsSearch>) => void navigate({ search: (prev) => ({ ...prev, ...next }), replace: true }), [navigate]);
   const setQ = useCallback((v: string) => setSearch({ q: v || undefined }), [setSearch]);
 
-  // The open reviews are few and change by the second: the tiles and the open
-  // tab follow them closely. The ended ones are most of the list and do not
-  // change, so they are fetched only for a tab that shows them, and slowly.
-  const open = useQuery({
-    queryKey: ["reviews", project, "open"],
-    queryFn: async () => (await clients.reviews.listReviews({ scope: projectScope(project), states: REVIEWS_TAB_STATES.open })).reviews,
-    refetchInterval: 2000,
-    placeholderData: (prev, prevQuery) => (prevQuery?.queryKey[1] === project ? prev : undefined),
-  });
-  const rest = useQuery({
-    queryKey: ["reviews", project, tab],
-    queryFn: async () => (await clients.reviews.listReviews({ scope: projectScope(project), states: REVIEWS_TAB_STATES[tab] })).reviews,
-    enabled: tab !== "open",
-    refetchInterval: 15_000,
-    placeholderData: keepPreviousData,
-  });
-  const list = tab === "open" ? open : rest;
-  const now = Number(s.now);
-  const openReviews = open.data ?? [];
-  const underWay = openReviews.filter((r) => r.state === ReviewState.REQUESTED || r.state === ReviewState.IN_PROGRESS);
-  const toDecide = openReviews.filter((r) => toResolve(r) > 0);
-  const reviews = tab === "open" ? byStage(openReviews) : (rest.data ?? []);
+  const vm = useReviewsViewModel({ tab, q, model: search.model });
+  const { project, list, derived } = vm;
+  const paged = usePaged(derived.filtered, PAGE, `${project}|${tab}|${q}|${search.model}`);
+  if (!vm.snapshot) return null;
 
-  const models = facetCounts(reviews.flatMap(reviewModels), (m) => m);
-  const narrowed = search.model ? reviews.filter((r) => reviewModels(r).includes(search.model!)) : reviews;
-  const filtered = filterTableRows(narrowed, q, reviewSearchText);
-  const filtering = q !== "" || search.model !== undefined;
-  const paged = usePaged(filtered, PAGE, `${project}|${tab}|${q}|${search.model}`);
+  const { now, openReviews, underWay, waitingForReviewer, toDecide, importantCount, responsesCount, reviews, models, filtered, filtering } = derived;
 
   return (
     <div className="space-y-6">
@@ -72,10 +42,10 @@ function Reviews({ s }: { s: Snapshot }) {
         sub={`Reviews of an exact version by reviewer agents, in ${project ?? "every project"}. The agent that asked decides each finding; respond to any of them, and it reads what you said.`}
       />
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-        <StatTile label="Under way" value={underWay.length} tone="ember" foot={`${underWay.filter((r) => r.state === ReviewState.REQUESTED).length} waiting for a reviewer`} />
+        <StatTile label="Under way" value={underWay.length} tone="ember" foot={`${waitingForReviewer} waiting for a reviewer`} />
         <StatTile label="To resolve" value={toDecide.length} foot="done, with findings undecided or accepted and not yet fixed" />
-        <StatTile label="Important" value={openReviews.reduce((n, r) => n + r.important, 0)} foot="findings in open reviews" />
-        <StatTile label="Responses" value={openReviews.reduce((n, r) => n + r.responses, 0)} foot="in open reviews, yours and the agents'" />
+        <StatTile label="Important" value={importantCount} foot="findings in open reviews" />
+        <StatTile label="Responses" value={responsesCount} foot="in open reviews, yours and the agents'" />
       </div>
       <FilterBar>
         <SegmentTabs
@@ -111,26 +81,6 @@ function Reviews({ s }: { s: Snapshot }) {
       </Card>
     </div>
   );
-}
-
-/** What a review's search matches: its title, where it is, its state and who worked on it. */
-function reviewSearchText(r: Review): (string | number)[] {
-  const st = REVIEW_STATE[r.state] ?? REVIEW_STATE[ReviewState.REQUESTED];
-  return [
-    `#${r.id}`,
-    r.title,
-    r.repo ? remoteName(r.repo) : "",
-    r.repo,
-    r.branch,
-    r.base,
-    r.head,
-    versionLine(r),
-    r.snapshotOf ? "uncommitted" : "",
-    r.project,
-    st.text,
-    r.implementer?.session || r.requested?.session || "",
-    ...reviewModels(r),
-  ];
 }
 
 export const REVIEW_STATE: Record<ReviewState, { text: string; className: string }> = {

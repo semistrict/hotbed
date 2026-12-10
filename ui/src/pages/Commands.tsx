@@ -1,70 +1,46 @@
 import { Link, useSearch } from "@tanstack/react-router";
 import { useState, type ReactNode } from "react";
-import { COMMAND_STATE_FROM_SLUG, CommandState, type CommandStateSlug, type FinishedCommand, type Snapshot } from "../api";
+import {
+  COMMAND_STATE_FILTERS,
+  INITIAL_COMMAND_HISTORY,
+  useCommandsViewModel,
+} from "@hotbed/core/viewmodels";
+import { CommandState, type FinishedCommand, type Snapshot } from "../api";
 import { FAILURE, HistoryTable, LiveCommandTable } from "../components/CommandTable";
 import { Columns } from "../components/charts/Columns";
 import { Card, Empty, StatTile } from "../components/Panel";
-import { bytes, cmpBig, compact, duration, percent, quantile } from "../lib/format";
-import { isLive } from "../lib/live";
-import { useScopedSnapshot } from "../lib/project";
-import { d7Sandboxes, nonD7Commands, nonD7History } from "../lib/sandboxes";
-import { clusterNow, compiled, failureRate, savings } from "../lib/stats";
+import { bytes, compact, duration, percent, quantile } from "../lib/format";
+import { compiled, failureRate } from "../lib/stats";
 import type { CommandsSearch } from "../router";
 import { PageTitle } from "../components/PageTitle";
 
-const STATES: { id: CommandStateSlug | "live"; label: string }[] = [
-  { id: "live", label: "all live" },
-  { id: "running", label: "running" },
-  { id: "queued", label: "queued" },
-  { id: "parked", label: "parked" },
-  { id: "paused", label: "paused" },
-];
-
-const INITIAL_HISTORY = 20;
-const MAX_HISTORY = 200;
-
 export function CommandsPage() {
   const { state = "live", node, repo, outcome } = useSearch({ from: "/commands" });
-  const { data: s } = useScopedSnapshot();
   const [showAll, setShowAll] = useState(false);
-  if (!s) return null;
+  const { derived } = useCommandsViewModel({ state, node, repo, outcome, showAll });
+  if (!derived) return null;
 
-  const commands = nonD7Commands(s);
-  const history = nonD7History(s);
-  const d7LiveCount = d7Sandboxes(s).live.length;
-
-  const now = clusterNow(s);
-  const running = commands.filter((c) => c.state === CommandState.RUNNING).length;
-  const waiting = commands.filter((c) => c.state === CommandState.QUEUED);
-  const parked = commands.filter((c) => c.state === CommandState.PARKED || c.state === CommandState.PAUSED).length;
-  const servers = commands.filter((c) => c.kind === "server" && c.state === CommandState.RUNNING).length;
-
-  const live = commands
-    .filter((c) => (state === "live" ? isLive(c) : c.state === COMMAND_STATE_FROM_SLUG[state]))
-    .filter((c) => !node || c.nodeId === node)
-    .filter((c) => !repo || c.repo === repo)
-    .sort((a, b) => order(a.state) - order(b.state) || cmpBig(a.queuedAt, b.queuedAt));
-
-  const scopedHistory = history.filter((c) => (!repo || c.repoId === repo) && (!node || c.nodeId === node));
-  const outcomeState = outcome ? COMMAND_STATE_FROM_SLUG[outcome] : undefined;
-  const ended = scopedHistory.filter((c) => outcomeState === undefined || c.state === outcomeState).reverse();
-  const day = savings(scopedHistory);
-  const times = compiled(scopedHistory).map((c) => c.seconds);
-
-  const reserved = s.nodes.reduce((n, x) => n + Number(x.reservedMemoryBytes), 0);
+  const {
+    s,
+    now,
+    d7LiveCount,
+    running,
+    waiting,
+    parked,
+    servers,
+    live,
+    scopedHistory,
+    ended,
+    limit,
+    day,
+    times,
+    reserved,
+    oomKills,
+    repoFailureCols,
+    historyToggleLabel,
+    queueP95Label,
+  } = derived;
   const baseSearch: CommandsSearch = { state: state === "live" ? undefined : state, node, repo, outcome };
-  const limit = showAll ? MAX_HISTORY : INITIAL_HISTORY;
-  // The cluster's OOM total is counted from node samples and cannot be narrowed
-  // to a node or repo; a filtered view counts the OOM-killed commands it shows.
-  const oomKills = node || repo ? scopedHistory.filter((c) => c.failure === "oom").length : (s.totals24h?.oomKills ?? 0);
-  const repoFailureCols = s.repos
-    .filter((r) => scopedHistory.some((c) => c.repoId === r.id))
-    .map((r) => ({ key: r.id, label: r.id, values: [failureRate(scopedHistory.filter((c) => c.repoId === r.id)) * 100] }));
-  const historyToggleLabel = showAll
-    ? `show latest ${INITIAL_HISTORY}`
-    : ended.length > MAX_HISTORY
-      ? `show latest ${MAX_HISTORY}`
-      : `show all ${ended.length}`;
 
   return (
     <div className="space-y-6">
@@ -79,12 +55,12 @@ export function CommandsPage() {
         <StatTile label="Parked ❄" value={parked} tone="frost" foot={`${bytes(now.swapUsed)} in swap`} />
         <StatTile label="Dev servers" value={servers} foot="no time limit" />
         <StatTile label="Guaranteed" value={bytes(reserved)} foot={`of ${bytes(now.memory)} RAM online`} />
-        <StatTile label="Queue p95" value={duration(s.hourly[s.hourly.length - 1]?.queueWaitP95Seconds ?? 0)} foot="this hour" />
+        <StatTile label="Queue p95" value={queueP95Label} foot="this hour" />
       </div>
 
       <div className="rise flex flex-wrap items-center gap-2">
         <div className="flex flex-wrap items-center gap-1.5">
-          {STATES.map((x) => (
+          {COMMAND_STATE_FILTERS.map((x) => (
             <Chip key={x.id} active={state === x.id} search={{ ...baseSearch, state: x.id === "live" ? undefined : x.id }}>
               {x.label}
             </Chip>
@@ -159,7 +135,7 @@ export function CommandsPage() {
           title={`${ended.length} ended`}
           sub="Last 24 hours, newest first"
           right={
-            ended.length > INITIAL_HISTORY ? (
+            ended.length > INITIAL_COMMAND_HISTORY ? (
               <button
                 type="button"
                 onClick={() => setShowAll((v) => !v)}
@@ -253,20 +229,6 @@ function Chip({ active, search, children }: { active: boolean; search: CommandsS
       {children}
     </Link>
   );
-}
-
-function order(s: CommandState): number {
-  const map: Record<CommandState, number> = {
-    [CommandState.RUNNING]: 0,
-    [CommandState.PARKED]: 1,
-    [CommandState.PAUSED]: 2,
-    [CommandState.QUEUED]: 3,
-    [CommandState.SUCCEEDED]: 4,
-    [CommandState.FAILED]: 5,
-    [CommandState.CANCELLED]: 6,
-    [CommandState.UNSPECIFIED]: 7,
-  };
-  return map[s] ?? 7;
 }
 
 function perHour(s: Snapshot, rows: FinishedCommand[]) {

@@ -1,4 +1,4 @@
-import { BaseState, type Snapshot } from "../api";
+import { useClusterViewModel, type ProjectBaseRow } from "@hotbed/core/viewmodels";
 import { Meter, SegmentedBar } from "../components/charts/Bars";
 import { Heatmap } from "../components/charts/Heatmap";
 import { LineChart } from "../components/charts/LineChart";
@@ -7,20 +7,24 @@ import { EventFeed } from "../components/EventFeed";
 import { ClusterGcSection } from "../components/GcPanel";
 import { ClusterObjectStoreSection } from "../components/ObjectStorePanel";
 import { Card, Empty, StatTile } from "../components/Panel";
-import { useNodeColors, useSnapshot } from "../lib/data";
+import { useNodeColors } from "../lib/data";
 import { bytes, compact, percent, speedup } from "../lib/format";
-import { clusterNow, storage } from "../lib/stats";
 
 export function OverviewPage() {
-  const { data } = useSnapshot();
-  const colors = useNodeColors(data?.nodes);
-  if (!data) return null;
-  return <Overview s={data} colors={colors} />;
+  const { derived } = useClusterViewModel();
+  const colors = useNodeColors(derived?.s.nodes);
+  if (!derived) return null;
+  return <Overview derived={derived} colors={colors} />;
 }
 
-function Overview({ s, colors }: { s: Snapshot; colors: Map<string, string> }) {
-  const now = clusterNow(s);
-  const store = storage(s);
+function Overview({
+  derived,
+  colors,
+}: {
+  derived: NonNullable<ReturnType<typeof useClusterViewModel>["derived"]>;
+  colors: Map<string, string>;
+}) {
+  const { s, now, store, arm64Count, amd64Count, oomKills24h, parks24h, medianForkMillis, forks24h, baseRows } = derived;
   const live = s.nodes.filter((n) => n.online && colors.has(n.id));
   const hourLabel = (t: number | bigint) => String(new Date(Number(t)).getHours()).padStart(2, "0");
   const lines = (pick: (v: { cpuBusy: number; memoryUsed: number; memoryPressure: number }) => number) =>
@@ -34,14 +38,14 @@ function Overview({ s, colors }: { s: Snapshot; colors: Map<string, string> }) {
   return (
     <div className="grid grid-cols-12 gap-4">
       <div className="col-span-12 grid grid-cols-2 gap-3 sm:grid-cols-4 xl:grid-cols-8">
-        <StatTile label="Nodes" value={now.online} unit={`/ ${now.nodes}`} foot={`${s.nodes.filter((n) => n.resources?.arch === "arm64").length} Apple Silicon · ${s.nodes.filter((n) => n.resources?.arch === "amd64").length} x86`} delay={80} />
+        <StatTile label="Nodes" value={now.online} unit={`/ ${now.nodes}`} foot={`${arm64Count} Apple Silicon · ${amd64Count} x86`} delay={80} />
         <StatTile label="Cores busy" value={now.coresBusy.toFixed(0)} unit={`/ ${now.cores}`} trend={<Meter value={now.cores > 0 ? now.coresBusy / now.cores : 0} />} delay={100} />
         <StatTile label="Memory" value={(now.memoryUsed / 1024 ** 3).toFixed(0)} unit="GiB" trend={<Meter value={now.memory > 0 ? now.memoryUsed / now.memory : 0} />} foot={`of ${bytes(now.memory)}`} delay={120} />
         <StatTile label="Running" value={now.running} tone="ember" foot={`${now.servers} dev servers`} delay={140} />
         <StatTile label="Queued" value={now.queued} foot="waiting for room" delay={160} />
-        <StatTile label="Parked" value={now.parked} tone="frost" foot={`${bytes(now.swapUsed)} in swap · ${s.totals24h?.parks ?? 0} today`} delay={180} />
-        <StatTile label="OOM kills" value={s.totals24h?.oomKills ?? 0} tone="good" foot="frozen instead of killed" delay={200} />
-        <StatTile label="Median fork" value={Number(s.totals24h?.medianForkMillis ?? 0n)} unit="ms" foot={`${compact(s.totals24h?.forks ?? 0)} forks today`} delay={220} />
+        <StatTile label="Parked" value={now.parked} tone="frost" foot={`${bytes(now.swapUsed)} in swap · ${parks24h} today`} delay={180} />
+        <StatTile label="OOM kills" value={oomKills24h} tone="good" foot="frozen instead of killed" delay={200} />
+        <StatTile label="Median fork" value={medianForkMillis} unit="ms" foot={`${compact(forks24h)} forks today`} delay={220} />
       </div>
 
       <Card className="col-span-12 lg:col-span-6" title="CPU busy" sub="Share of each node's cores, last 15 minutes, on one scale" delay={240}>
@@ -119,31 +123,19 @@ function Overview({ s, colors }: { s: Snapshot; colors: Map<string, string> }) {
         <EventFeed events={s.events} limit={20} />
       </Card>
       <Card className="col-span-12 lg:col-span-5" title="Bases" sub="Main, built and kept warm on each node that hosts the repo" delay={420}>
-        <BaseList s={s} />
+        <BaseList rows={baseRows} />
       </Card>
     </div>
   );
 }
 
-function BaseList({ s }: { s: Snapshot }) {
-  const rows = s.projects
-    .map((p) => {
-      const bases = s.bases.filter((b) => b.project === p.name && b.state !== BaseState.STALE);
-      return {
-        p,
-        warm: bases.filter((b) => b.state === BaseState.WARM).length,
-        building: bases.filter((b) => b.state === BaseState.BUILDING),
-        failed: bases.filter((b) => b.state === BaseState.FAILED).length,
-        gen: Math.max(0, ...bases.map((b) => b.generation)),
-      };
-    })
-    .filter((row) => row.gen > 0);
+function BaseList({ rows }: { rows: ProjectBaseRow[] }) {
   if (rows.length === 0) return <Empty>No warm bases yet.</Empty>;
   return (
     <ul className="divide-y divide-border text-[12px]">
-      {rows.map(({ p, warm, building, failed, gen }) => (
-        <li key={p.name} className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2">
-          <span className="font-mono text-foreground">{p.name}</span>
+      {rows.map(({ project, warm, building, failed, generation: gen }) => (
+        <li key={project} className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2">
+          <span className="font-mono text-foreground">{project}</span>
           <span className="num font-mono text-faint">g{gen}</span>
           <span className="ml-auto text-muted-foreground">
             <span className="num font-mono text-foreground">{warm}</span> warm

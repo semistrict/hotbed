@@ -1,0 +1,21 @@
+{
+  "name": "@hotbed/workspace",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.34.0",
+  "scripts": {
+    "core:test": "pnpm --filter @hotbed/core test",
+    "core:typecheck": "pnpm --filter @hotbed/core typecheck",
+    "ui:dev": "pnpm --filter @hotbed/ui dev",
+    "ui:build": "pnpm --filter @hotbed/ui build",
+    "ui:test": "pnpm --filter @hotbed/ui test",
+    "ui:typecheck": "pnpm --filter @hotbed/ui typecheck",
+    "mobile:start": "pnpm --filter @hotbed/mobile start",
+    "mobile:ios": "pnpm --filter @hotbed/mobile ios",
+    "mobile:android": "pnpm --filter @hotbed/mobile android",
+    "mobile:typecheck": "pnpm --filter @hotbed/mobile typecheck",
+    "mobile:test": "pnpm --filter @hotbed/mobile test",
+    "test:js": "pnpm --filter @hotbed/core test && pnpm --filter @hotbed/ui test && pnpm --filter @hotbed/mobile test",
+    "typecheck:js": "pnpm --filter @hotbed/core typecheck && pnpm --filter @hotbed/ui typecheck && pnpm --filter @hotbed/mobile typecheck"
+  }
+}

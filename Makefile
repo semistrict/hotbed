@@ -11,8 +11,8 @@ dev-cockpit:
 	go run ./cmd/dev-cockpit
 
 ui:
-	pnpm -C ui install --frozen-lockfile
-	pnpm -C ui build
+	pnpm install --frozen-lockfile --filter @hotbed/ui...
+	pnpm --filter @hotbed/ui build
 
 sqlc:
 	sqlc generate
@@ -30,5 +30,9 @@ test:
 	go test -race ./...
 	pnpm -C cf-controller run check
 	pnpm -C cf-controller test
-	pnpm -C ui test
-	pnpm -C ui typecheck
+	pnpm --filter @hotbed/core test
+	pnpm --filter @hotbed/core typecheck
+	pnpm --filter @hotbed/ui test
+	pnpm --filter @hotbed/ui typecheck
+	pnpm --filter @hotbed/mobile test
+	pnpm --filter @hotbed/mobile typecheck
