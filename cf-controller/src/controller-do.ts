@@ -65,7 +65,12 @@ import {
 } from "./services/cfauth.ts";
 import { createClusterService } from "./services/cluster.ts";
 import { ciArtifactSigningSecret } from "./ci-artifacts-route.ts";
-import { createCIService, type CIRunner } from "./services/ci.ts";
+import {
+	createCIService,
+	type CIRunner,
+	type GitHubWebhookDeliveryInput,
+	type GitHubWebhookDeliveryResult,
+} from "./services/ci.ts";
 import { createGitAuthService } from "./services/gitauth.ts";
 import { createIssueService } from "./services/issues.ts";
 import { createMemoryService } from "./services/memories.ts";
@@ -773,6 +778,18 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			cladefsTenantId:
 				this.ctrl.cladefsTenantId !== null ? this.ctrl.cladefsTenantId.toString() : null,
 		};
+	}
+
+	/** Processes a verified-by-HMAC GitHub CI webhook delivery via typed Workers RPC. */
+	async handleGitHubWebhook(
+		webhookId: string,
+		delivery: GitHubWebhookDeliveryInput,
+	): Promise<GitHubWebhookDeliveryResult> {
+		const res = await this.ciRunner.handleGitHubWebhook(webhookId, delivery);
+		if (res.triggeredRuns && res.triggeredRuns > 0) {
+			this.ctx.waitUntil(this.ensureAlarm());
+		}
+		return res;
 	}
 
 	// ---- Worker tunnel presence & edge authorization RPCs ------------------

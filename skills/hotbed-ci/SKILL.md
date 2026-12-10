@@ -23,9 +23,15 @@ hotbed ci rerun-node RUN_ID --mode downstream --job build --step-override "1=go 
 hotbed ci rerun-node RUN_ID --mode failed
 hotbed ci cancel RUN_ID
 hotbed ci gc [--dry-run] [--max-age-days 14]
+hotbed ci webhook add -p PROJECT [--github-repo OWNER/REPO] [--install] [--report-mode auto|status|check_run|none] [--app-id ID --installation-id ID --app-private-key-file app.pem] [--allow-fork-prs]
+hotbed ci webhook ls -p PROJECT [--all]
+hotbed ci webhook show WEBHOOK_ID
+hotbed ci webhook update WEBHOOK_ID [--active=false] [--allow-fork-prs=true] [--report-mode status|check_run|auto|none] [--rotate-secret]
+hotbed ci webhook rm WEBHOOK_ID [--uninstall]
 ```
 
 - **Registered workflows**: `hotbed ci register` stores a project's GitHub Actions workflow YAML in the controller, extracts `push`/`pull_request`/`schedule`/`workflow_dispatch` triggers, automatically runs `on.schedule` cron entries on the controller alarm loop, and exposes one-click triggers in the Cockpit (`/ci`).
+- **GitHub webhooks & PR checkmarks**: `hotbed ci webhook add --install` creates an HMAC-SHA256-authenticated `/webhooks/github/{org}/{id}` endpoint and installs it on GitHub via stored `hotbed auth` credentials. Incoming `push` (matching `pushBranches`/`pushTags` globs), `pull_request` (`opened`/`synchronize`/`reopened`/`ready_for_review`, cancelling superseded in-progress PR runs and blocking untrusted fork PRs unless `--allow-fork-prs` is set), and `check_run` (`rerequested`) events trigger matching registered workflows (fetching the workflow YAML at the commit SHA when present). Checkmarks and Cockpit deep links are reported back to GitHub automatically via Commit Statuses (using `hotbed auth` credentials) or via the Checks API with inline annotations when GitHub App credentials (`--app-id`, `--installation-id`, `--app-private-key-file`) are configured.
 
 - **Surgical DAG reruns**: `--mode single` reruns only one job or one specific matrix cell (`--job-id`), transparently reusing upstream `needs:` outputs (including large R2-offloaded outputs) and artifacts. `--mode downstream` reruns a node and all transitive downstream dependents. `--mode failed` reruns failed/cancelled nodes and their dependents.
 - **Live debugging**: `--keep-on-fail` (default `true`) keeps failed workspaces alive so you can jump straight into the workspace via `hotbed shell -w WS_ID` or inspect live eBPF flamegraphs on the job's command page in the Cockpit (`/ci/RUN_ID`).

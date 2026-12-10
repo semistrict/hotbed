@@ -15,6 +15,7 @@ import {
 import { connectErrorResponse, ErrorCode, fromUnknownError, hotbedError } from "./errors.ts";
 import { handleGcRoute } from "./gc.ts";
 import { sweepCIObjects } from "./ci-gc.ts";
+import { doNameForOrg, isValidOrgId } from "./orgs.ts";
 import { sweepReapiCache } from "./reapi-gc.ts";
 import { TenantRegistryDO } from "./tenant-registry-do.ts";
 import { WorkerDO } from "./worker-do.ts";
@@ -174,6 +175,73 @@ function isRetryableDOError(err: unknown): boolean {
 	return /durable object.*(reset|code has been updated|overloaded|restarted)/i.test(msg);
 }
 
+const MAX_GITHUB_WEBHOOK_BYTES = 5 * 1024 * 1024;
+const WEBHOOK_ID_RE = /^[a-zA-Z0-9._-]{4,64}$/;
+
+async function handleGitHubWebhookRoute(
+	request: Request,
+	url: URL,
+	env: ControllerEnv,
+	testHarness: boolean,
+): Promise<Response> {
+	if (request.method !== "POST") {
+		return Response.json({ ok: false, error: "method not allowed" }, { status: 405 });
+	}
+	const rest = url.pathname.slice("/webhooks/github/".length);
+	const parts = rest.split("/").filter(Boolean);
+	if (parts.length !== 2) {
+		return Response.json(
+			{ ok: false, error: "expected /webhooks/github/{org}/{webhookId}" },
+			{ status: 404 },
+		);
+	}
+	const orgSegment = decodeURIComponent(parts[0]);
+	const webhookId = decodeURIComponent(parts[1]);
+	if (!WEBHOOK_ID_RE.test(webhookId)) {
+		return Response.json({ ok: false, error: "invalid webhook id" }, { status: 400 });
+	}
+	let doName: string;
+	if (testHarness) {
+		const testOverride = (
+			request.headers.get("X-Hotbed-Test-DO") ??
+			url.searchParams.get("__do") ??
+			""
+		).trim();
+		if (testOverride) {
+			doName = testOverride;
+		} else if (orgSegment === "default") {
+			doName = "default";
+		} else if (isValidOrgId(orgSegment)) {
+			doName = doNameForOrg(orgSegment, env);
+		} else {
+			return Response.json({ ok: false, error: "invalid organization segment" }, { status: 400 });
+		}
+	} else if (orgSegment === "default") {
+		doName = "default";
+	} else if (isValidOrgId(orgSegment)) {
+		doName = doNameForOrg(orgSegment, env);
+	} else {
+		return Response.json({ ok: false, error: "invalid organization segment" }, { status: 400 });
+	}
+
+	const rawBuf = await request.arrayBuffer();
+	if (rawBuf.byteLength > MAX_GITHUB_WEBHOOK_BYTES) {
+		return Response.json({ ok: false, error: "webhook payload too large" }, { status: 413 });
+	}
+	const body = new TextDecoder().decode(rawBuf);
+	const res = await env.CONTROLLER.getByName(doName).handleGitHubWebhook(webhookId, {
+		event: request.headers.get("X-GitHub-Event") ?? "",
+		deliveryId: request.headers.get("X-GitHub-Delivery") ?? "",
+		signature256: request.headers.get("X-Hub-Signature-256") ?? "",
+		body,
+		origin: url.origin,
+	});
+	return new Response(res.bodyJson, {
+		status: res.status,
+		headers: { "Content-Type": "application/json" },
+	});
+}
+
 export default {
 	async fetch(rawRequest: Request, env: ControllerEnv): Promise<Response> {
 		// Strip any untrusted client-supplied X-Hotbed-Internal-* headers before routing.
@@ -231,6 +299,11 @@ export default {
 		if (url.pathname.startsWith("/ci-artifacts/")) {
 			const ciArtRes = await handleCIArtifactRoute(request, url, env);
 			if (ciArtRes) return ciArtRes;
+		}
+
+		// 2.9. HMAC-SHA256 authenticated GitHub CI webhooks (/webhooks/github/{org}/{webhookId}).
+		if (url.pathname.startsWith("/webhooks/github/")) {
+			return handleGitHubWebhookRoute(request, url, env, testHarness);
 		}
 
 		// 3. Controller API, worker WebSocket tunnel, build downloads, admin endpoints, /healthz.

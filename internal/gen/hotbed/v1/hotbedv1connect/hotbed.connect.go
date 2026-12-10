@@ -630,6 +630,16 @@ const (
 	// CIServiceUnregisterCIWorkflowProcedure is the procedure name of the CIService's
 	// UnregisterCIWorkflow RPC.
 	CIServiceUnregisterCIWorkflowProcedure = "/hotbed.v1.CIService/UnregisterCIWorkflow"
+	// CIServiceCreateCIWebhookProcedure is the procedure name of the CIService's CreateCIWebhook RPC.
+	CIServiceCreateCIWebhookProcedure = "/hotbed.v1.CIService/CreateCIWebhook"
+	// CIServiceListCIWebhooksProcedure is the procedure name of the CIService's ListCIWebhooks RPC.
+	CIServiceListCIWebhooksProcedure = "/hotbed.v1.CIService/ListCIWebhooks"
+	// CIServiceGetCIWebhookProcedure is the procedure name of the CIService's GetCIWebhook RPC.
+	CIServiceGetCIWebhookProcedure = "/hotbed.v1.CIService/GetCIWebhook"
+	// CIServiceUpdateCIWebhookProcedure is the procedure name of the CIService's UpdateCIWebhook RPC.
+	CIServiceUpdateCIWebhookProcedure = "/hotbed.v1.CIService/UpdateCIWebhook"
+	// CIServiceDeleteCIWebhookProcedure is the procedure name of the CIService's DeleteCIWebhook RPC.
+	CIServiceDeleteCIWebhookProcedure = "/hotbed.v1.CIService/DeleteCIWebhook"
 	// CIServiceReportCIJobResultProcedure is the procedure name of the CIService's ReportCIJobResult
 	// RPC.
 	CIServiceReportCIJobResultProcedure = "/hotbed.v1.CIService/ReportCIJobResult"
@@ -9266,6 +9276,43 @@ var (
 			Procedure:  CIServiceUnregisterCIWorkflowProcedure,
 		}
 	})
+	cIServiceCreateCIWebhookSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("CIService").Methods().ByName("CreateCIWebhook"),
+			Procedure:  CIServiceCreateCIWebhookProcedure,
+		}
+	})
+	cIServiceListCIWebhooksSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType:       connect.StreamTypeUnary,
+			Schema:           v1.File_hotbed_v1_hotbed_proto.Services().ByName("CIService").Methods().ByName("ListCIWebhooks"),
+			Procedure:        CIServiceListCIWebhooksProcedure,
+			IdempotencyLevel: connect.IdempotencyIdempotent,
+		}
+	})
+	cIServiceGetCIWebhookSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType:       connect.StreamTypeUnary,
+			Schema:           v1.File_hotbed_v1_hotbed_proto.Services().ByName("CIService").Methods().ByName("GetCIWebhook"),
+			Procedure:        CIServiceGetCIWebhookProcedure,
+			IdempotencyLevel: connect.IdempotencyIdempotent,
+		}
+	})
+	cIServiceUpdateCIWebhookSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("CIService").Methods().ByName("UpdateCIWebhook"),
+			Procedure:  CIServiceUpdateCIWebhookProcedure,
+		}
+	})
+	cIServiceDeleteCIWebhookSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("CIService").Methods().ByName("DeleteCIWebhook"),
+			Procedure:  CIServiceDeleteCIWebhookProcedure,
+		}
+	})
 	cIServiceReportCIJobResultSpec = sync.OnceValue(func() connect.Spec {
 		return connect.Spec{
 			StreamType: connect.StreamTypeUnary,
@@ -9321,6 +9368,19 @@ type CIServiceClient interface {
 	TriggerCIWorkflow(context.Context, *v1.TriggerCIWorkflowRequest) (*v1.CIRun, error)
 	// Unregister a previously registered CI workflow definition.
 	UnregisterCIWorkflow(context.Context, *v1.UnregisterCIWorkflowRequest) (*v1.UnregisterCIWorkflowResponse, error)
+	// Create a GitHub webhook for a project so GitHub push, pull_request, and
+	// check_run events trigger matching registered CI workflows and report status
+	// checkmarks (Commit Statuses or GitHub App Check Runs) back to GitHub.
+	CreateCIWebhook(context.Context, *v1.CreateCIWebhookRequest) (*v1.CreateCIWebhookResponse, error)
+	// List configured GitHub CI webhooks for the project (or all projects with --all).
+	ListCIWebhooks(context.Context, *v1.ListCIWebhooksRequest) (*v1.ListCIWebhooksResponse, error)
+	// Show a GitHub CI webhook's URL, status, and latest delivery diagnostics.
+	GetCIWebhook(context.Context, *v1.GetCIWebhookRequest) (*v1.CIWebhook, error)
+	// Update a GitHub CI webhook's active state, reporting mode, GitHub App credentials,
+	// fork PR policy, or rotate its signing secret.
+	UpdateCIWebhook(context.Context, *v1.UpdateCIWebhookRequest) (*v1.UpdateCIWebhookResponse, error)
+	// Remove a GitHub CI webhook (and optionally uninstall it from GitHub with --uninstall).
+	DeleteCIWebhook(context.Context, *v1.DeleteCIWebhookRequest) (*v1.DeleteCIWebhookResponse, error)
 	// Internal worker/job RPC: report structured step results, annotations, and job outputs
 	// from `hotbed __ci-exec` back to the controller.
 	ReportCIJobResult(context.Context, *v1.ReportCIJobResultRequest) (*v1.ReportCIJobResultResponse, error)
@@ -9367,6 +9427,19 @@ type CIServiceHandler interface {
 	TriggerCIWorkflow(context.Context, *v1.TriggerCIWorkflowRequest) (*v1.CIRun, error)
 	// Unregister a previously registered CI workflow definition.
 	UnregisterCIWorkflow(context.Context, *v1.UnregisterCIWorkflowRequest) (*v1.UnregisterCIWorkflowResponse, error)
+	// Create a GitHub webhook for a project so GitHub push, pull_request, and
+	// check_run events trigger matching registered CI workflows and report status
+	// checkmarks (Commit Statuses or GitHub App Check Runs) back to GitHub.
+	CreateCIWebhook(context.Context, *v1.CreateCIWebhookRequest) (*v1.CreateCIWebhookResponse, error)
+	// List configured GitHub CI webhooks for the project (or all projects with --all).
+	ListCIWebhooks(context.Context, *v1.ListCIWebhooksRequest) (*v1.ListCIWebhooksResponse, error)
+	// Show a GitHub CI webhook's URL, status, and latest delivery diagnostics.
+	GetCIWebhook(context.Context, *v1.GetCIWebhookRequest) (*v1.CIWebhook, error)
+	// Update a GitHub CI webhook's active state, reporting mode, GitHub App credentials,
+	// fork PR policy, or rotate its signing secret.
+	UpdateCIWebhook(context.Context, *v1.UpdateCIWebhookRequest) (*v1.UpdateCIWebhookResponse, error)
+	// Remove a GitHub CI webhook (and optionally uninstall it from GitHub with --uninstall).
+	DeleteCIWebhook(context.Context, *v1.DeleteCIWebhookRequest) (*v1.DeleteCIWebhookResponse, error)
 	// Internal worker/job RPC: report structured step results, annotations, and job outputs
 	// from `hotbed __ci-exec` back to the controller.
 	ReportCIJobResult(context.Context, *v1.ReportCIJobResultRequest) (*v1.ReportCIJobResultResponse, error)
@@ -9392,6 +9465,11 @@ func RegisterCIServiceHandler(server *connect.Server, svc CIServiceHandler) {
 		connect.Method{Spec: cIServiceListCIWorkflowsSpec(), Handler: adapter.listCIWorkflows},
 		connect.Method{Spec: cIServiceTriggerCIWorkflowSpec(), Handler: adapter.triggerCIWorkflow},
 		connect.Method{Spec: cIServiceUnregisterCIWorkflowSpec(), Handler: adapter.unregisterCIWorkflow},
+		connect.Method{Spec: cIServiceCreateCIWebhookSpec(), Handler: adapter.createCIWebhook},
+		connect.Method{Spec: cIServiceListCIWebhooksSpec(), Handler: adapter.listCIWebhooks},
+		connect.Method{Spec: cIServiceGetCIWebhookSpec(), Handler: adapter.getCIWebhook},
+		connect.Method{Spec: cIServiceUpdateCIWebhookSpec(), Handler: adapter.updateCIWebhook},
+		connect.Method{Spec: cIServiceDeleteCIWebhookSpec(), Handler: adapter.deleteCIWebhook},
 		connect.Method{Spec: cIServiceReportCIJobResultSpec(), Handler: adapter.reportCIJobResult},
 		connect.Method{Spec: cIServicePutCIBlobSpec(), Handler: adapter.putCIBlob},
 		connect.Method{Spec: cIServiceGetCIBlobSpec(), Handler: adapter.getCIBlob},
@@ -9447,6 +9525,26 @@ func (UnimplementedCIServiceHandler) TriggerCIWorkflow(context.Context, *v1.Trig
 
 func (UnimplementedCIServiceHandler) UnregisterCIWorkflow(context.Context, *v1.UnregisterCIWorkflowRequest) (*v1.UnregisterCIWorkflowResponse, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CIService.UnregisterCIWorkflow is not implemented")
+}
+
+func (UnimplementedCIServiceHandler) CreateCIWebhook(context.Context, *v1.CreateCIWebhookRequest) (*v1.CreateCIWebhookResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CIService.CreateCIWebhook is not implemented")
+}
+
+func (UnimplementedCIServiceHandler) ListCIWebhooks(context.Context, *v1.ListCIWebhooksRequest) (*v1.ListCIWebhooksResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CIService.ListCIWebhooks is not implemented")
+}
+
+func (UnimplementedCIServiceHandler) GetCIWebhook(context.Context, *v1.GetCIWebhookRequest) (*v1.CIWebhook, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CIService.GetCIWebhook is not implemented")
+}
+
+func (UnimplementedCIServiceHandler) UpdateCIWebhook(context.Context, *v1.UpdateCIWebhookRequest) (*v1.UpdateCIWebhookResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CIService.UpdateCIWebhook is not implemented")
+}
+
+func (UnimplementedCIServiceHandler) DeleteCIWebhook(context.Context, *v1.DeleteCIWebhookRequest) (*v1.DeleteCIWebhookResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CIService.DeleteCIWebhook is not implemented")
 }
 
 func (UnimplementedCIServiceHandler) ReportCIJobResult(context.Context, *v1.ReportCIJobResultRequest) (*v1.ReportCIJobResultResponse, error) {
@@ -9556,6 +9654,46 @@ func (c *cIServiceClient) TriggerCIWorkflow(ctx context.Context, req *v1.Trigger
 func (c *cIServiceClient) UnregisterCIWorkflow(ctx context.Context, req *v1.UnregisterCIWorkflowRequest) (*v1.UnregisterCIWorkflowResponse, error) {
 	var res v1.UnregisterCIWorkflowResponse
 	if err := c.client.CallUnary(ctx, cIServiceUnregisterCIWorkflowSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *cIServiceClient) CreateCIWebhook(ctx context.Context, req *v1.CreateCIWebhookRequest) (*v1.CreateCIWebhookResponse, error) {
+	var res v1.CreateCIWebhookResponse
+	if err := c.client.CallUnary(ctx, cIServiceCreateCIWebhookSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *cIServiceClient) ListCIWebhooks(ctx context.Context, req *v1.ListCIWebhooksRequest) (*v1.ListCIWebhooksResponse, error) {
+	var res v1.ListCIWebhooksResponse
+	if err := c.client.CallUnary(ctx, cIServiceListCIWebhooksSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *cIServiceClient) GetCIWebhook(ctx context.Context, req *v1.GetCIWebhookRequest) (*v1.CIWebhook, error) {
+	var res v1.CIWebhook
+	if err := c.client.CallUnary(ctx, cIServiceGetCIWebhookSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *cIServiceClient) UpdateCIWebhook(ctx context.Context, req *v1.UpdateCIWebhookRequest) (*v1.UpdateCIWebhookResponse, error) {
+	var res v1.UpdateCIWebhookResponse
+	if err := c.client.CallUnary(ctx, cIServiceUpdateCIWebhookSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *cIServiceClient) DeleteCIWebhook(ctx context.Context, req *v1.DeleteCIWebhookRequest) (*v1.DeleteCIWebhookResponse, error) {
+	var res v1.DeleteCIWebhookResponse
+	if err := c.client.CallUnary(ctx, cIServiceDeleteCIWebhookSpec(), req, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil
@@ -9725,6 +9863,66 @@ func (h cIServiceHandler) unregisterCIWorkflow(ctx context.Context, _ connect.Sp
 		return err
 	}
 	res, err := h.svc.UnregisterCIWorkflow(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h cIServiceHandler) createCIWebhook(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.CreateCIWebhookRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.CreateCIWebhook(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h cIServiceHandler) listCIWebhooks(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.ListCIWebhooksRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.ListCIWebhooks(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h cIServiceHandler) getCIWebhook(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.GetCIWebhookRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.GetCIWebhook(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h cIServiceHandler) updateCIWebhook(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.UpdateCIWebhookRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.UpdateCIWebhook(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h cIServiceHandler) deleteCIWebhook(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.DeleteCIWebhookRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.DeleteCIWebhook(ctx, &req)
 	if err != nil {
 		return err
 	}

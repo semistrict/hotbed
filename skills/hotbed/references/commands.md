@@ -471,6 +471,7 @@ Schedule a command, or replace the scheduled command of that name. Each run gets
 | `--hard-limit` |  | How long after its start it is stopped, paused or not, such as 2h; 0 for none. |
 | `--priority` |  | Scheduling priority: low (-10), normal (0), high (10), urgent (20), or an integer from -100 to 100. Higher is admitted first; nothing running is preempted for it. |
 | `--keep-idle` |  | Keep it running while it holds over a quarter of the node's memory for work and keeps under half a core busy, which otherwise stops it as idle after five minutes: for a command that rightly holds much memory while idle. |
+| `--queue-limit` |  | How long the command may stay queued waiting for capacity before it is cancelled, such as 90m; 0 uses the default (15m). |
 | `--bench` |  | Run it as a measurement: alone among measurements on the node, once running work leaves it room, on CPUs no other command uses, isolated for its whole run, never swapped or parked. |
 | `--vm-cpus` |  | vCPUs its VM's guest sees; 0 for all usable host CPUs (up to 32 on Firecracker). It sizes the VM only: admission goes by what commands are measured to use. vm runtime only. |
 | `--vm-mem` |  | Memory its VM's guest sees, such as 16G; 0 for all usable host RAM. It sizes the VM only, as vm_cpus does. vm runtime only. |
@@ -1631,6 +1632,78 @@ Unregister a previously registered CI workflow definition.
 | --- | --- | --- |
 | `NAME` |  | Registered workflow name to remove. |
 | `-p`, `--project` | `HOTBED_PROJECT` | Project owning the registered workflow. |
+
+### `hotbed ci webhook add`
+
+Create a GitHub webhook for a project so GitHub push, pull_request, and check_run events trigger matching registered CI workflows and report status checkmarks (Commit Statuses or GitHub App Check Runs) back to GitHub.
+
+*MCP tool: `ci_webhook_add` · uses `-s/--session`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `-p`, `--project` | `HOTBED_PROJECT` | Project owning the webhook (defaults to HOTBED_PROJECT or checkout project). |
+| `-r`, `--repo` | `HOTBED_REPO` | Repo ID within the project (defaults to the project's primary repo). |
+| `--github-repo` |  | GitHub "owner/repo" (inferred from the project's repo URL when omitted). |
+| `--github-host` |  | GitHub hostname (default: github.com). |
+| `--report-mode` |  | Check reporting mode: "auto" (Check Runs if App configured, else Commit Statuses), "status", "check_run", or "none". |
+| `--secret` |  | Custom HMAC-SHA256 webhook signing secret (randomly generated when omitted). |
+| `--app-id` |  | Optional GitHub App ID for Check Runs API reporting and inline annotations. |
+| `--installation-id` |  | Optional GitHub App Installation ID (also auto-detected from webhook deliveries). |
+| `--app-private-key` |  | Optional GitHub App RSA private key PEM (PKCS#1 or PKCS#8). |
+| `--app-private-key-file` |  | Read `--app-private-key` from this file (`-` for stdin). |
+| `--allow-fork-prs` |  | Allow pull_request webhooks from forks to trigger runs (default: false). |
+| `--install` |  | Automatically install the webhook on GitHub via stored git credentials. |
+
+### `hotbed ci webhook ls`
+
+List configured GitHub CI webhooks for the project (or all projects with --all).
+
+*MCP tool: `ci_webhook_ls` · uses `-s/--session`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `-p`, `--project` | `HOTBED_PROJECT` | Project to filter by (defaults to HOTBED_PROJECT or checkout project). |
+| `--all` |  | List webhooks across all projects. |
+
+### `hotbed ci webhook show ID`
+
+Show a GitHub CI webhook's URL, status, and latest delivery diagnostics.
+
+*MCP tool: `ci_webhook_show`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `ID` |  | Webhook ID. |
+
+### `hotbed ci webhook update ID`
+
+Update a GitHub CI webhook's active state, reporting mode, GitHub App credentials, fork PR policy, or rotate its signing secret.
+
+*MCP tool: `ci_webhook_update`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `ID` |  | Webhook ID to update. |
+| `--active` |  | Enable or pause webhook delivery handling. |
+| `--allow-fork-prs` |  | Allow or block pull_request webhooks from forks. |
+| `--report-mode` |  | Change reporting mode ("auto", "status", "check_run", or "none"). |
+| `--app-id` |  | Set or replace the GitHub App ID. |
+| `--installation-id` |  | Set or replace the GitHub App Installation ID. |
+| `--app-private-key` |  | Set or replace the GitHub App RSA private key PEM (PKCS#1 or PKCS#8). |
+| `--app-private-key-file` |  | Read `--app-private-key` from this file (`-` for stdin). |
+| `--rotate-secret` |  | Rotate the webhook signing secret (returns the new secret in the response). |
+| `--secret` |  | Set a specific custom webhook signing secret. |
+
+### `hotbed ci webhook rm ID`
+
+Remove a GitHub CI webhook (and optionally uninstall it from GitHub with --uninstall).
+
+*MCP tool: `ci_webhook_rm`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `ID` |  | Webhook ID to remove. |
+| `--uninstall` |  | Also delete the webhook from GitHub using stored git credentials (when github_hook_id is recorded). |
 
 ## `agent`
 

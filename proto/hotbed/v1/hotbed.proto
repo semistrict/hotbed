@@ -9523,6 +9523,56 @@ service CIService {
     };
   }
 
+  // Create a GitHub webhook for a project so GitHub push, pull_request, and
+  // check_run events trigger matching registered CI workflows and report status
+  // checkmarks (Commit Statuses or GitHub App Check Runs) back to GitHub.
+  rpc CreateCIWebhook(CreateCIWebhookRequest) returns (CreateCIWebhookResponse) {
+    option (command) = {
+      name: "ci webhook add"
+      session: true
+      format: "{{with .webhook}}id={{.id}}  project={{.project}}  repo={{.githubRepo}}  mode={{.reportMode}}{{if .githubHookId}}  github_hook_id={{.githubHookId}}{{end}}\nurl={{.webhookUrl}}\n{{end}}{{with .secret}}secret={{.}}\n{{end}}"
+    };
+  }
+
+  // List configured GitHub CI webhooks for the project (or all projects with --all).
+  rpc ListCIWebhooks(ListCIWebhooksRequest) returns (ListCIWebhooksResponse) {
+    option idempotency_level = IDEMPOTENT;
+    option (command) = {
+      name: "ci webhook ls"
+      session: true
+      read_only: true
+      format: "{{range .webhooks}}{{pad 16 .id}}  {{pad 14 .project}}  {{pad 28 .githubRepo}}  {{pad 10 .reportMode}}  {{if .active}}active{{else}}paused{{end}}{{with .lastEvent}}  last={{.}}{{end}}\n{{end}}"
+    };
+  }
+
+  // Show a GitHub CI webhook's URL, status, and latest delivery diagnostics.
+  rpc GetCIWebhook(GetCIWebhookRequest) returns (CIWebhook) {
+    option idempotency_level = IDEMPOTENT;
+    option (command) = {
+      name: "ci webhook show"
+      read_only: true
+      format: "id={{.id}}  project={{.project}}  repo={{.githubRepo}}  mode={{.reportMode}}  {{if .active}}active{{else}}paused{{end}}{{if .hasAppCredentials}}  app={{.appId}}{{end}}{{if .allowForkPrs}}  allow_fork_prs=true{{end}}\nurl={{.webhookUrl}}\n{{with .lastEvent}}last_event={{.}}{{with $.lastDeliveryId}}  delivery={{.}}{{end}}\n{{end}}{{with .lastError}}last_error={{.}}\n{{end}}"
+    };
+  }
+
+  // Update a GitHub CI webhook's active state, reporting mode, GitHub App credentials,
+  // fork PR policy, or rotate its signing secret.
+  rpc UpdateCIWebhook(UpdateCIWebhookRequest) returns (UpdateCIWebhookResponse) {
+    option (command) = {
+      name: "ci webhook update"
+      format: "{{with .webhook}}updated {{.id}}  project={{.project}}  repo={{.githubRepo}}  mode={{.reportMode}}  {{if .active}}active{{else}}paused{{end}}\n{{end}}{{with .secret}}secret={{.}}\n{{end}}"
+    };
+  }
+
+  // Remove a GitHub CI webhook (and optionally uninstall it from GitHub with --uninstall).
+  rpc DeleteCIWebhook(DeleteCIWebhookRequest) returns (DeleteCIWebhookResponse) {
+    option (command) = {
+      name: "ci webhook rm"
+      destructive: true
+      format: "removed webhook {{.id}}{{if .uninstalledFromGithub}} (uninstalled from GitHub){{end}}\n"
+    };
+  }
+
   // Internal worker/job RPC: report structured step results, annotations, and job outputs
   // from `hotbed __ci-exec` back to the controller.
   rpc ReportCIJobResult(ReportCIJobResultRequest) returns (ReportCIJobResultResponse);
@@ -9568,6 +9618,12 @@ message CIRun {
   int32 jobs_completed = 20;
   int32 jobs_running = 21;
   int32 jobs_failed = 22;
+  // Webhook that triggered this run (empty for manual/scheduled runs).
+  string webhook_id = 23;
+  // GitHub owner/repo associated with this run (empty when not GitHub-linked).
+  string github_repo = 24;
+  // Pull request number when triggered by a GitHub pull_request event (0 otherwise).
+  int32 github_pr_number = 25;
 }
 
 message CIStep {
@@ -9621,6 +9677,8 @@ message CIJob {
   string error_msg = 25;
   // Historical median duration (ms) for this job/matrix cell (0 when unknown).
   int64 estimated_duration_ms = 26;
+  // GitHub Check Run ID when reported via the Checks API (empty otherwise).
+  string github_check_run_id = 27;
 }
 
 message CIBlob {
@@ -10046,6 +10104,162 @@ message UnregisterCIWorkflowRequest {
 message UnregisterCIWorkflowResponse {
   string project = 1;
   string name = 2;
+}
+
+message CIWebhook {
+  string id = 1;
+  string project = 2;
+  string repo = 3;
+  string github_repo = 4;
+  string github_host = 5;
+  string webhook_url = 6;
+  // Reporting mode: "auto", "status", "check_run", or "none".
+  string report_mode = 7;
+  string app_id = 8;
+  string app_installation_id = 9;
+  bool has_app_credentials = 10;
+  bool allow_fork_prs = 11;
+  string github_hook_id = 12;
+  bool active = 13;
+  int64 last_delivery_at = 14;
+  string last_delivery_id = 15;
+  string last_event = 16;
+  string last_error = 17;
+  int64 created_at = 18;
+  int64 updated_at = 19;
+}
+
+message CreateCIWebhookRequest {
+  // Project owning the webhook (defaults to HOTBED_PROJECT or checkout project).
+  string project = 1 [(param) = {
+    short: "p"
+    default: "env:HOTBED_PROJECT"
+  }];
+  // Repo ID within the project (defaults to the project's primary repo).
+  string repo = 2 [(param) = {
+    short: "r"
+    default: "env:HOTBED_REPO"
+  }];
+  // GitHub "owner/repo" (inferred from the project's repo URL when omitted).
+  string github_repo = 3 [(param) = {name: "github-repo"}];
+  // GitHub hostname (default: github.com).
+  string github_host = 4 [(param) = {
+    name: "github-host"
+    default: "'github.com'"
+  }];
+  // Check reporting mode: "auto" (Check Runs if App configured, else Commit Statuses),
+  // "status", "check_run", or "none".
+  string report_mode = 5 [(param) = {
+    name: "report-mode"
+    default: "'auto'"
+  }];
+  // Custom HMAC-SHA256 webhook signing secret (randomly generated when omitted).
+  string secret = 6;
+  // Optional GitHub App ID for Check Runs API reporting and inline annotations.
+  string app_id = 7 [(param) = {name: "app-id"}];
+  // Optional GitHub App Installation ID (also auto-detected from webhook deliveries).
+  string app_installation_id = 8 [(param) = {name: "installation-id"}];
+  // Optional GitHub App RSA private key PEM (PKCS#1 or PKCS#8).
+  string app_private_key_pem = 9 [(param) = {
+    name: "app-private-key"
+    file_flag: "app-private-key-file"
+  }];
+  // Allow pull_request webhooks from forks to trigger runs (default: false).
+  bool allow_fork_prs = 10 [(param) = {name: "allow-fork-prs"}];
+  // Automatically install the webhook on GitHub via stored git credentials.
+  bool install = 11;
+  string session_id = 12 [(param) = {
+    default: "session"
+    hidden: true
+  }];
+  string checkout_remote = 13 [(param) = {
+    default: "checkout_remote"
+    hidden: true
+  }];
+}
+
+message CreateCIWebhookResponse {
+  CIWebhook webhook = 1;
+  // Webhook HMAC-SHA256 signing secret (returned only on creation or rotation).
+  string secret = 2;
+}
+
+message ListCIWebhooksRequest {
+  // Project to filter by (defaults to HOTBED_PROJECT or checkout project).
+  string project = 1 [(param) = {
+    short: "p"
+    default: "env:HOTBED_PROJECT"
+  }];
+  // List webhooks across all projects.
+  bool all = 2;
+  string session_id = 3 [(param) = {
+    default: "session"
+    hidden: true
+  }];
+  string checkout_remote = 4 [(param) = {
+    default: "checkout_remote"
+    hidden: true
+  }];
+}
+
+message ListCIWebhooksResponse {
+  repeated CIWebhook webhooks = 1;
+}
+
+message GetCIWebhookRequest {
+  // Webhook ID.
+  string id = 1 [(param) = {
+    positional: true
+    required: true
+  }];
+}
+
+message UpdateCIWebhookRequest {
+  // Webhook ID to update.
+  string id = 1 [(param) = {
+    positional: true
+    required: true
+  }];
+  // Enable or pause webhook delivery handling.
+  optional bool active = 2;
+  // Allow or block pull_request webhooks from forks.
+  optional bool allow_fork_prs = 3 [(param) = {name: "allow-fork-prs"}];
+  // Change reporting mode ("auto", "status", "check_run", or "none").
+  string report_mode = 4 [(param) = {name: "report-mode"}];
+  // Set or replace the GitHub App ID.
+  string app_id = 5 [(param) = {name: "app-id"}];
+  // Set or replace the GitHub App Installation ID.
+  string app_installation_id = 6 [(param) = {name: "installation-id"}];
+  // Set or replace the GitHub App RSA private key PEM (PKCS#1 or PKCS#8).
+  string app_private_key_pem = 7 [(param) = {
+    name: "app-private-key"
+    file_flag: "app-private-key-file"
+  }];
+  // Rotate the webhook signing secret (returns the new secret in the response).
+  bool rotate_secret = 8 [(param) = {name: "rotate-secret"}];
+  // Set a specific custom webhook signing secret.
+  string secret = 9;
+}
+
+message UpdateCIWebhookResponse {
+  CIWebhook webhook = 1;
+  // Newly rotated signing secret (populated only when secret was rotated/changed).
+  string secret = 2;
+}
+
+message DeleteCIWebhookRequest {
+  // Webhook ID to remove.
+  string id = 1 [(param) = {
+    positional: true
+    required: true
+  }];
+  // Also delete the webhook from GitHub using stored git credentials (when github_hook_id is recorded).
+  bool uninstall = 2;
+}
+
+message DeleteCIWebhookResponse {
+  string id = 1;
+  bool uninstalled_from_github = 2;
 }
 
 // ---- persistent agents ------------------------------------------------------

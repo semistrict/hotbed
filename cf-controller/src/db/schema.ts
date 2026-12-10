@@ -934,6 +934,10 @@ export const ciRuns = sqliteTable(
 		keepOnFail: integer("keep_on_fail").notNull().default(1),
 		keepWorkspace: integer("keep_workspace").notNull().default(0),
 		extraEnvJson: text("extra_env_json").notNull().default("{}"),
+		webhookId: text("webhook_id").notNull().default(""),
+		githubRepo: text("github_repo").notNull().default(""),
+		githubPrNumber: integer("github_pr_number").notNull().default(0),
+		githubDeliveryId: text("github_delivery_id").notNull().default(""),
 		startedAt: integer("started_at").notNull().default(0),
 		endedAt: integer("ended_at").notNull().default(0),
 		durationMs: integer("duration_ms").notNull().default(0),
@@ -942,6 +946,9 @@ export const ciRuns = sqliteTable(
 	(t) => [
 		index("ci_runs_project_created").on(t.project, t.createdAt),
 		index("ci_runs_status").on(t.status),
+		index("ci_runs_github_delivery")
+			.on(t.githubDeliveryId)
+			.where(sql`${t.githubDeliveryId} != ''`),
 	],
 );
 
@@ -973,6 +980,7 @@ export const ciJobs = sqliteTable(
 		logExpiresAt: integer("log_expires_at").notNull().default(0),
 		keepWorkspace: integer("keep_workspace").notNull().default(0),
 		overridesJson: text("overrides_json").notNull().default("{}"),
+		githubCheckRunId: text("github_check_run_id").notNull().default(""),
 		startedAt: integer("started_at").notNull().default(0),
 		endedAt: integer("ended_at").notNull().default(0),
 		durationMs: integer("duration_ms").notNull().default(0),
@@ -982,6 +990,9 @@ export const ciJobs = sqliteTable(
 		index("ci_jobs_run").on(t.runId),
 		index("ci_jobs_command").on(t.commandId),
 		index("ci_jobs_status").on(t.status),
+		index("ci_jobs_github_check_run")
+			.on(t.githubCheckRunId)
+			.where(sql`${t.githubCheckRunId} != ''`),
 	],
 );
 
@@ -1034,6 +1045,35 @@ export const ciWorkflows = sqliteTable(
 	(t) => [
 		uniqueIndex("ci_workflows_project_name").on(t.project, t.name),
 		index("ci_workflows_next").on(t.paused, t.nextAt),
+	],
+);
+
+export const ciGithubWebhooks = sqliteTable(
+	"ci_github_webhooks",
+	{
+		id: text("id").primaryKey(),
+		project: text("project").notNull(),
+		repo: text("repo").notNull().default(""),
+		githubRepo: text("github_repo").notNull(),
+		githubHost: text("github_host").notNull().default("github.com"),
+		secret: text("secret").notNull(),
+		reportMode: text("report_mode").notNull().default("auto"),
+		appId: text("app_id").notNull().default(""),
+		appInstallationId: text("app_installation_id").notNull().default(""),
+		appPrivateKeyPem: text("app_private_key_pem").notNull().default(""),
+		allowForkPrs: integer("allow_fork_prs").notNull().default(0),
+		githubHookId: text("github_hook_id").notNull().default(""),
+		active: integer("active").notNull().default(1),
+		lastDeliveryAt: integer("last_delivery_at").notNull().default(0),
+		lastDeliveryId: text("last_delivery_id").notNull().default(""),
+		lastEvent: text("last_event").notNull().default(""),
+		lastError: text("last_error").notNull().default(""),
+		createdAt: integer("created_at").notNull(),
+		updatedAt: integer("updated_at").notNull(),
+	},
+	(t) => [
+		index("ci_github_webhooks_project").on(t.project),
+		index("ci_github_webhooks_repo").on(t.githubRepo),
 	],
 );
 

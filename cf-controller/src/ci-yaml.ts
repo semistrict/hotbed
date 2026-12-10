@@ -5,6 +5,7 @@ export interface ParsedWorkflowTriggers {
 	pushBranches: string[];
 	pushTags: string[];
 	pullRequest: boolean;
+	pullRequestBranches: string[];
 	crons: string[];
 	workflowDispatch: boolean;
 }
@@ -141,6 +142,7 @@ function parseTriggers(rawOn: unknown): ParsedWorkflowTriggers {
 		pushBranches: [],
 		pushTags: [],
 		pullRequest: false,
+		pullRequestBranches: [],
 		crons: [],
 		workflowDispatch: false,
 	};
@@ -176,6 +178,11 @@ function parseTriggers(rawOn: unknown): ParsedWorkflowTriggers {
 	}
 	if (Object.prototype.hasOwnProperty.call(onMap, "pull_request")) {
 		out.pullRequest = true;
+		const prVal = onMap.pull_request;
+		if (prVal && typeof prVal === "object" && !Array.isArray(prVal)) {
+			const pm = prVal as Record<string, unknown>;
+			out.pullRequestBranches = toStringList(pm.branches);
+		}
 	}
 	if (Object.prototype.hasOwnProperty.call(onMap, "workflow_dispatch")) {
 		out.workflowDispatch = true;

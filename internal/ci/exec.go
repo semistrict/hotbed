@@ -1038,9 +1038,13 @@ func (jr *jobRunner) runCheckout(ctx context.Context, with map[string]string) er
 	}
 	target := strings.TrimSpace(with["ref"])
 	refBranch := ""
+	explicitRef := ""
 	if target == "" {
-		if b, ok := strings.CutPrefix(strings.TrimSpace(jr.spec.Ref), "refs/heads/"); ok {
+		rawRef := strings.TrimSpace(jr.spec.Ref)
+		if b, ok := strings.CutPrefix(rawRef, "refs/heads/"); ok {
 			refBranch = b
+		} else if strings.HasPrefix(rawRef, "refs/") {
+			explicitRef = rawRef
 		}
 		target = strings.TrimSpace(jr.spec.SHA)
 	}
@@ -1072,7 +1076,7 @@ func (jr *jobRunner) runCheckout(ctx context.Context, with map[string]string) er
 		if err := retryGitOp(ctx, checkoutRetryBackoffs, func(attempt int, err error) {
 			jr.printf("[hotbed/ci/checkout] git fetch failed (attempt %d/%d): %v; retrying\n", attempt, len(checkoutRetryBackoffs)+1, err)
 		}, func() error {
-			return checkoutFetchAndSwitch(ctx, checkoutDir, repoURL, target, refBranch, fetchDepth)
+			return checkoutFetchAndSwitch(ctx, checkoutDir, repoURL, target, refBranch, explicitRef, fetchDepth)
 		}); err != nil {
 			return err
 		}
@@ -1087,7 +1091,7 @@ func (jr *jobRunner) runCheckout(ctx context.Context, with map[string]string) er
 			if err := retryGitOp(ctx, checkoutRetryBackoffs, func(attempt int, err error) {
 				jr.printf("[hotbed/ci/checkout] git fetch failed (attempt %d/%d): %v; retrying\n", attempt, len(checkoutRetryBackoffs)+1, err)
 			}, func() error {
-				return checkoutFetchAndSwitch(ctx, checkoutDir, repoURL, target, refBranch, fetchDepth)
+				return checkoutFetchAndSwitch(ctx, checkoutDir, repoURL, target, refBranch, explicitRef, fetchDepth)
 			}); err != nil {
 				jr.printf("[hotbed/ci/checkout] git checkout %s skipped/warn: %v\n", target, err)
 			}
@@ -1128,7 +1132,7 @@ func (jr *jobRunner) runCheckout(ctx context.Context, with map[string]string) er
 // checkoutFetchAndSwitch fetches from origin into checkoutDir, populating
 // refs/remotes/origin/* (and all tags when fetchDepth == "0") just like
 // GitHub's actions/checkout, then detaches HEAD at target.
-func checkoutFetchAndSwitch(ctx context.Context, checkoutDir, repoURL, target, refBranch, fetchDepth string) error {
+func checkoutFetchAndSwitch(ctx context.Context, checkoutDir, repoURL, target, refBranch, explicitRef, fetchDepth string) error {
 	if fetchDepth == "0" {
 		args := []string{"fetch", "--prune", "--tags"}
 		if _, err := os.Stat(filepath.Join(checkoutDir, ".git", "shallow")); err == nil {
@@ -1144,10 +1148,18 @@ func checkoutFetchAndSwitch(ctx context.Context, checkoutDir, repoURL, target, r
 		coRef := resolveCheckoutTarget(ctx, checkoutDir, target)
 		if coRef == "" && target != "" {
 			// Target may be an unadvertised/PR commit SHA not on refs/heads/*.
-			if out, err := runGit(ctx, checkoutDir, "fetch", "origin", target); err != nil {
-				return fmt.Errorf("git fetch %s (%s): %v (%s)", repoURL, target, err, strings.TrimSpace(string(out)))
+			if _, err := runGit(ctx, checkoutDir, "fetch", "origin", target); err != nil {
+				if explicitRef != "" {
+					if out, ferr := runGit(ctx, checkoutDir, "fetch", "origin", explicitRef); ferr != nil {
+						return fmt.Errorf("git fetch %s (%s): %v (%s)", repoURL, explicitRef, ferr, strings.TrimSpace(string(out)))
+					}
+					coRef = target
+				} else {
+					return fmt.Errorf("git fetch %s (%s): %v", repoURL, target, err)
+				}
+			} else {
+				coRef = "FETCH_HEAD"
 			}
-			coRef = "FETCH_HEAD"
 		}
 		if coRef == "" {
 			coRef = "FETCH_HEAD"
@@ -1190,6 +1202,16 @@ func checkoutFetchAndSwitch(ctx context.Context, checkoutDir, repoURL, target, r
 			}
 		}
 		if _, err := runGit(ctx, checkoutDir, "fetch", "--depth="+depth, "origin", target); err != nil {
+			if explicitRef != "" {
+				if _, perr := runGit(ctx, checkoutDir, "fetch", "--depth="+depth, "origin", explicitRef); perr == nil {
+					if out, cerr := runGit(ctx, checkoutDir, "checkout", "--force", "--detach", target); cerr == nil {
+						return nil
+					} else if out2, cerr2 := runGit(ctx, checkoutDir, "checkout", "--force", "--detach", "FETCH_HEAD"); cerr2 != nil {
+						return fmt.Errorf("git checkout %s: %v (%s / %s)", target, cerr2, strings.TrimSpace(string(out)), strings.TrimSpace(string(out2)))
+					}
+					return nil
+				}
+			}
 			if out, ferr := runGit(ctx, checkoutDir, "fetch", "origin"); ferr != nil {
 				return fmt.Errorf("git fetch %s (%s): %v (%s)", repoURL, target, ferr, strings.TrimSpace(string(out)))
 			}

@@ -1,5 +1,19 @@
 import { create } from "@bufbuild/protobuf";
 import type { ServiceImpl } from "@connectrpc/connect";
+import { isOrgAdminCaller } from "../auth.ts";
+import {
+	fetchGitHubFileAtRef,
+	getGitHubAppInstallationToken,
+	githubApiBaseForHost,
+	installGitHubRepoWebhook,
+	matchesGitHubRefPatterns,
+	parseGitHubOwnerRepo,
+	parsePemPrivateKeyToPkcs8,
+	reportGitHubCommitStatus,
+	uninstallGitHubRepoWebhook,
+	upsertGitHubCheckRun,
+	verifyGitHubWebhookSignature,
+} from "../ci-github.ts";
 import {
 	CI_OUTPUT_INLINE_MAX_BYTES,
 	CI_R2_OUTPUT_PREFIX,
@@ -36,15 +50,19 @@ import {
 	CIRunSchema,
 	CIService,
 	CIStepSchema,
+	CIWebhookSchema,
 	CIWorkflowSchema,
 	CommandEstimateSchema,
 	CommandState,
+	CreateCIWebhookResponseSchema,
 	CreateWorkspaceRequestSchema,
 	DaemonLogLevel,
+	DeleteCIWebhookResponseSchema,
 	GetCIBlobResponseSchema,
 	GetCILogResponseSchema,
 	GetCIOutputResponseSchema,
 	ListCIRunsResponseSchema,
+	ListCIWebhooksResponseSchema,
 	ListCIWorkflowsResponseSchema,
 	PlacementSchema,
 	PutCIBlobResponseSchema,
@@ -54,19 +72,29 @@ import {
 	SweepCIObjectsResponseSchema,
 	TtyMode,
 	UnregisterCIWorkflowResponseSchema,
+	UpdateCIWebhookResponseSchema,
 	type CIAnnotation,
 	type CIBlob,
 	type CIJob,
 	type CIRun,
 	type CIRunDetail,
 	type CIStep,
+	type CIWebhook,
 	type CIWorkflow,
 } from "../gen/hotbed/v1/hotbed_pb.ts";
 import { canonicalRemote } from "../gitops.ts";
 import { randomHex } from "../ids.ts";
 import { hostedProject, listedProject } from "../project-scope.ts";
 import { DEFAULT_VM_MEMORY_ESTIMATE_BYTES } from "../placement.ts";
-import type { CIBlobRow, CIJobOverrides, CIJobRow, CIRunRow, CIWorkflowRow } from "../store/ci.ts";
+import type {
+	CIBlobRow,
+	CIGithubWebhookRow,
+	CIJobOverrides,
+	CIJobRow,
+	CIRunRow,
+	CIWorkflowRow,
+} from "../store/ci.ts";
+import { resolveGitHubApiToken } from "./gitauth.ts";
 import type { WorkspaceHelpers } from "./workspaces.ts";
 
 const RESULT_MARKER = "::hotbed-ci-result::";
@@ -78,16 +106,37 @@ const MAX_LAUNCHES_PER_TICK = 1;
 const LAUNCH_TIMEOUT_MS = 120_000;
 const RETRY_BACKOFF_MS = 15_000;
 const OUTPUT_EOF_GRACE_MS = 30_000;
+const VALID_WEBHOOK_REPORT_MODES = new Set(["auto", "status", "check_run", "none"]);
+const MAX_PER_JOB_GITHUB_STATUSES = 30;
+const ZERO_SHA = "0000000000000000000000000000000000000000";
 // Minimum memory estimate after a recent VM SIGKILL/OOM kill so retries route
 // away from small-RAM nodes (e.g. 8 GiB ubu2) onto larger hosts.
 const OOM_ESCALATED_CI_VM_MEMORY_FLOOR_BYTES = 10n * 1024n * 1024n * 1024n;
 const OOM_ESCALATED_CI_VM_MEMORY_CAP_BYTES = 64n * 1024n * 1024n * 1024n;
 const VM_OOM_KILL_RE = /\b(SIGKILL|OOM|oom-kill|out of memory)\b/i;
 
+export interface GitHubWebhookDeliveryInput {
+	event: string;
+	deliveryId: string;
+	signature256: string;
+	body: string;
+	origin?: string;
+}
+
+export interface GitHubWebhookDeliveryResult {
+	status: number;
+	bodyJson: string;
+	triggeredRuns?: number;
+}
+
 export interface CIRunner {
 	tickCI(): Promise<void>;
 	settleCI(): Promise<void>;
 	hasActiveWork(): boolean;
+	handleGitHubWebhook(
+		webhookId: string,
+		delivery: GitHubWebhookDeliveryInput,
+	): Promise<GitHubWebhookDeliveryResult>;
 }
 
 interface StoredStep {
@@ -202,8 +251,277 @@ export function createCIService(
 ): { impl: ServiceImpl<typeof CIService>; runner: CIRunner } {
 	const launching = new Set<string>(); // jobId currently launching a workspace/command
 	const retryAfter = new Map<string, number>(); // jobId -> earliest retry timestamp after NodesBusy/timeout
+	// Resolved GitHub App installation tokens cached by webhookId (never caches in-flight Promises).
+	const appTokenCache = new Map<string, { token: string; expiresAtMs: number }>();
 	let tickInFlight = false;
 	let settleInFlight = false;
+
+	function formatDurationShort(ms: number): string {
+		if (!ms || ms <= 0) return "";
+		const secs = Math.max(1, Math.round(ms / 1000));
+		if (secs < 60) return `${secs}s`;
+		const mins = Math.floor(secs / 60);
+		const rem = secs % 60;
+		return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`;
+	}
+
+	function webhookPublicUrl(webhookId: string, originOverride = ""): string {
+		const origin = (originOverride || ctrl.store.meta.get("public_origin") || "").replace(
+			/\/+$/,
+			"",
+		);
+		const orgSeg = ctrl.orgId.trim() || "default";
+		const path = `/webhooks/github/${encodeURIComponent(orgSeg)}/${encodeURIComponent(webhookId)}`;
+		return origin ? `${origin}${path}` : path;
+	}
+
+	function validateReportMode(raw: string): string {
+		const mode = raw.trim().toLowerCase() || "auto";
+		if (!VALID_WEBHOOK_REPORT_MODES.has(mode)) {
+			throw hotbedError(
+				ErrorCode.InvalidArgs,
+				`report_mode "${raw}" must be one of: auto, status, check_run, none`,
+			);
+		}
+		return mode;
+	}
+
+	async function resolveWebhookApiAuth(
+		webhook: CIGithubWebhookRow,
+		opts?: { preferApp?: boolean },
+	): Promise<{ mode: "check_run" | "status"; token: string; apiBase: string } | null> {
+		const mode = webhook.reportMode || "auto";
+		if (mode === "none" && !opts?.preferApp) return null;
+		const parsed = parseGitHubOwnerRepo(webhook.githubRepo, webhook.githubHost || "github.com");
+		if (!parsed) return null;
+		const hasApp = Boolean(webhook.appId && webhook.appInstallationId && webhook.appPrivateKeyPem);
+		const useApp =
+			mode === "check_run" || (mode === "auto" && hasApp) || (opts?.preferApp && hasApp);
+		if (useApp) {
+			if (!hasApp) {
+				throw new Error(
+					`webhook ${webhook.id} uses report_mode=check_run but is missing app_id, app_installation_id, or app_private_key_pem`,
+				);
+			}
+			const apiBase = githubApiBaseForHost(webhook.githubHost || parsed.host);
+			const nowMs = ctrl.now();
+			const cached = appTokenCache.get(webhook.id);
+			if (cached && cached.expiresAtMs > nowMs + 120_000) {
+				return { mode: "check_run", token: cached.token, apiBase };
+			}
+			const minted = await getGitHubAppInstallationToken({
+				apiBase,
+				appId: webhook.appId,
+				installationId: webhook.appInstallationId,
+				privateKeyPem: webhook.appPrivateKeyPem,
+			});
+			appTokenCache.set(webhook.id, minted);
+			return { mode: "check_run", token: minted.token, apiBase };
+		}
+		if (mode === "none") return null;
+		const cred = await resolveGitHubApiToken(
+			ctrl,
+			webhook.githubHost || parsed.host,
+			parsed.owner,
+			parsed.repo,
+		);
+		return { mode: "status", token: cred.token, apiBase: cred.apiBase };
+	}
+
+	function describeJobForGitHub(job: CIJobRow): {
+		status: "queued" | "in_progress" | "completed";
+		conclusion?: "success" | "failure" | "cancelled" | "skipped";
+		commitState: "pending" | "success" | "failure" | "error";
+		title: string;
+		description: string;
+	} {
+		if (job.status === "completed") {
+			const dur = formatDurationShort(job.durationMs);
+			const durSuffix = dur ? ` in ${dur}` : "";
+			if (job.conclusion === "success") {
+				return {
+					status: "completed",
+					conclusion: "success",
+					commitState: "success",
+					title: `Passed${durSuffix}`,
+					description: `Passed${durSuffix}`,
+				};
+			}
+			if (job.conclusion === "skipped") {
+				return {
+					status: "completed",
+					conclusion: "skipped",
+					commitState: "success",
+					title: "Skipped",
+					description: "Skipped (upstream job did not succeed)",
+				};
+			}
+			if (job.conclusion === "cancelled") {
+				return {
+					status: "completed",
+					conclusion: "cancelled",
+					commitState: "error",
+					title: `Cancelled${durSuffix}`,
+					description: `Cancelled${durSuffix}`,
+				};
+			}
+			const errPart = job.errorMsg ? `: ${job.errorMsg}` : "";
+			return {
+				status: "completed",
+				conclusion: "failure",
+				commitState: "failure",
+				title: `Failed${durSuffix}`,
+				description: `Failed${durSuffix}${errPart}`.slice(0, 140),
+			};
+		}
+		if (job.status === "running") {
+			const where = job.nodeId ? ` on ${job.nodeId}` : "";
+			return {
+				status: "in_progress",
+				commitState: "pending",
+				title: `Running${where}`,
+				description: `Running${where}`,
+			};
+		}
+		return {
+			status: "queued",
+			commitState: "pending",
+			title: "Queued on Hotbed",
+			description: "Queued on Hotbed",
+		};
+	}
+
+	async function syncJobsToGitHub(runId: string, jobIds?: string[]): Promise<void> {
+		const run = ctrl.store.ci.tryGetRun(runId);
+		if (!run || !run.webhookId || !run.githubRepo || !run.sha) return;
+		const webhook = ctrl.store.ci.tryGetWebhook(run.webhookId);
+		if (!webhook || webhook.reportMode === "none") return;
+		const parsed = parseGitHubOwnerRepo(run.githubRepo, webhook.githubHost || "github.com");
+		if (!parsed) return;
+
+		let auth: { mode: "check_run" | "status"; token: string; apiBase: string } | null;
+		try {
+			auth = await resolveWebhookApiAuth(webhook);
+		} catch (err) {
+			const msg = fromUnknownError(err).message;
+			ctrl.store.ci.updateWebhook(webhook.id, { lastError: msg, updatedAt: ctrl.now() });
+			ctrl.store.daemonLogs.log(
+				DaemonLogLevel.WARN,
+				"ci github auth failed while reporting status",
+				{ webhookId: webhook.id, runId: run.id, err: msg },
+				ctrl.now(),
+			);
+			return;
+		}
+		if (!auth) return;
+
+		const origin = (ctrl.store.meta.get("public_origin") ?? "").replace(/\/+$/, "");
+		const detailsUrl = origin ? `${origin}/ci/${encodeURIComponent(run.id)}` : "";
+		const allJobs = ctrl.store.ci.listJobs(run.id);
+
+		// For huge matrices in Commit Status mode, report a single aggregate status per run.
+		if (auth.mode === "status" && allJobs.length > MAX_PER_JOB_GITHUB_STATUSES) {
+			let state: "pending" | "success" | "failure" | "error" = "pending";
+			let description = `Running (${allJobs.filter((j) => j.status === "completed").length}/${allJobs.length} jobs done)`;
+			if (run.status === "completed") {
+				const dur = formatDurationShort(run.durationMs);
+				if (run.conclusion === "success") {
+					state = "success";
+					description = `All ${allJobs.length} jobs passed${dur ? ` in ${dur}` : ""}`;
+				} else if (run.conclusion === "cancelled") {
+					state = "error";
+					description = `Cancelled${dur ? ` after ${dur}` : ""}`;
+				} else {
+					const failed = allJobs.filter((j) => j.conclusion === "failure").length;
+					state = "failure";
+					description = `${failed}/${allJobs.length} jobs failed${dur ? ` in ${dur}` : ""}`;
+				}
+			}
+			try {
+				await reportGitHubCommitStatus({
+					apiBase: auth.apiBase,
+					token: auth.token,
+					owner: parsed.owner,
+					repo: parsed.repo,
+					sha: run.sha,
+					state,
+					context: `hotbed / ${run.workflowName}`,
+					description,
+					targetUrl: detailsUrl || undefined,
+				});
+			} catch (err) {
+				const msg = fromUnknownError(err).message;
+				ctrl.store.ci.updateWebhook(webhook.id, { lastError: msg, updatedAt: ctrl.now() });
+			}
+			return;
+		}
+
+		const targets =
+			jobIds && jobIds.length > 0 ? allJobs.filter((j) => jobIds.includes(j.id)) : allJobs;
+		for (const job of targets) {
+			const desc = describeJobForGitHub(job);
+			try {
+				if (auth.mode === "check_run") {
+					const anns = parseJsonObject<StoredAnnotation[]>(job.annotationsJson, []);
+					const summaryParts: string[] = [];
+					if (job.summary) summaryParts.push(job.summary);
+					if (job.errorMsg && !job.summary.includes(job.errorMsg)) {
+						summaryParts.push(`Error: ${job.errorMsg}`);
+					}
+					if (detailsUrl) {
+						summaryParts.push(`[View live logs & flamegraphs in Hotbed Cockpit](${detailsUrl})`);
+					}
+					const checkRunId = await upsertGitHubCheckRun({
+						apiBase: auth.apiBase,
+						token: auth.token,
+						owner: parsed.owner,
+						repo: parsed.repo,
+						checkRunId: job.githubCheckRunId || undefined,
+						name: `${run.workflowName} / ${job.name}`,
+						headSha: run.sha,
+						externalId: job.id,
+						detailsUrl: detailsUrl || undefined,
+						status: desc.status,
+						conclusion: desc.conclusion,
+						startedAtMs: job.startedAt || undefined,
+						completedAtMs: job.endedAt || undefined,
+						title: desc.title,
+						summary: summaryParts.join("\n\n") || desc.description,
+						annotations: anns,
+					});
+					if (checkRunId && checkRunId !== job.githubCheckRunId) {
+						ctrl.store.ci.updateJob(job.id, { githubCheckRunId: checkRunId });
+					}
+				} else {
+					await reportGitHubCommitStatus({
+						apiBase: auth.apiBase,
+						token: auth.token,
+						owner: parsed.owner,
+						repo: parsed.repo,
+						sha: run.sha,
+						state: desc.commitState,
+						context: `hotbed / ${run.workflowName} / ${job.name}`,
+						description: desc.description,
+						targetUrl: detailsUrl || undefined,
+					});
+				}
+			} catch (err) {
+				const msg = fromUnknownError(err).message;
+				ctrl.store.ci.updateWebhook(webhook.id, { lastError: msg, updatedAt: ctrl.now() });
+				ctrl.store.daemonLogs.log(
+					DaemonLogLevel.WARN,
+					"ci github check report failed",
+					{ webhookId: webhook.id, runId: run.id, jobId: job.id, err: msg },
+					ctrl.now(),
+				);
+			}
+		}
+	}
+
+	function scheduleGitHubSync(run: CIRunRow, jobIds?: string[]): void {
+		if (!run.webhookId || !run.githubRepo || !run.sha) return;
+		ctrl.waitUntil(syncJobsToGitHub(run.id, jobIds));
+	}
 
 	function sanitizeKey(s: string): string {
 		const cleaned = s.replace(/[^a-zA-Z0-9._-]+/g, "_").replace(/^[_.]+|[_.]+$/g, "");
@@ -675,6 +993,7 @@ export function createCIService(
 				commandId: cmd.id,
 				nodeId: w.nodeId,
 			});
+			scheduleGitHubSync(run, [job.id]);
 		} catch (err) {
 			const msg = fromUnknownError(err).message;
 			const code = codeOf(err);
@@ -717,6 +1036,7 @@ export function createCIService(
 					durationMs: Math.max(0, endedAt - startedAt),
 					errorMsg: msg,
 				});
+				scheduleGitHubSync(run, [job.id]);
 				ctrl.store.daemonLogs.log(
 					DaemonLogLevel.WARN,
 					"ci job launch failed",
@@ -818,6 +1138,7 @@ export function createCIService(
 		// 1. Self-heal any interrupted pre-command launches, keep active CI sessions alive,
 		// enforce job timeout-minutes (default 360m, board #16150), and settle finished commands.
 		const jobs = ctrl.store.ci.listJobs(run.id);
+		const changedGitHubJobs: string[] = [];
 		const nowMs = ctrl.now();
 		let parsedPlan: ParsedWorkflow | null = null;
 		const getPlan = (): ParsedWorkflow | null => {
@@ -926,6 +1247,7 @@ export function createCIService(
 				patch.summary = archived.envelope.summary;
 			}
 			ctrl.store.ci.updateJob(job.id, patch);
+			changedGitHubJobs.push(job.id);
 
 			// Release passed/skipped workspaces immediately; preserve failed workspaces when keep_on_fail is set for `hotbed shell` debugging!
 			const shouldKeep =
@@ -960,6 +1282,7 @@ export function createCIService(
 					endedAt: skipAt,
 					durationMs: 0,
 				});
+				changedGitHubJobs.push(job.id);
 			}
 		}
 
@@ -982,6 +1305,7 @@ export function createCIService(
 				endedAt,
 				durationMs: run.startedAt > 0 ? Math.max(0, endedAt - run.startedAt) : 0,
 			});
+			scheduleGitHubSync(run, changedGitHubJobs.length > 0 ? changedGitHubJobs : undefined);
 			// End session automatically only when all jobs succeeded and no workspace was kept.
 			if (
 				run.sessionId &&
@@ -996,6 +1320,9 @@ export function createCIService(
 				}
 			}
 			return false;
+		}
+		if (changedGitHubJobs.length > 0) {
+			scheduleGitHubSync(run, changedGitHubJobs);
 		}
 		return true;
 	}
@@ -1172,6 +1499,9 @@ export function createCIService(
 			jobsCompleted: meta?.counts?.completed ?? 0,
 			jobsRunning: meta?.counts?.running ?? 0,
 			jobsFailed: meta?.counts?.failed ?? 0,
+			webhookId: row.webhookId,
+			githubRepo: row.githubRepo,
+			githubPrNumber: row.githubPrNumber,
 		});
 	}
 
@@ -1221,6 +1551,7 @@ export function createCIService(
 			durationMs: BigInt(row.durationMs),
 			errorMsg: row.errorMsg,
 			estimatedDurationMs: BigInt(estimatedDurationMs),
+			githubCheckRunId: row.githubCheckRunId,
 		});
 	}
 
@@ -1376,6 +1707,30 @@ export function createCIService(
 		return out;
 	}
 
+	function toProtoWebhook(row: CIGithubWebhookRow, originOverride = ""): CIWebhook {
+		return create(CIWebhookSchema, {
+			id: row.id,
+			project: row.project,
+			repo: row.repo,
+			githubRepo: row.githubRepo,
+			githubHost: row.githubHost,
+			webhookUrl: webhookPublicUrl(row.id, originOverride),
+			reportMode: row.reportMode,
+			appId: row.appId,
+			appInstallationId: row.appInstallationId,
+			hasAppCredentials: Boolean(row.appId && row.appPrivateKeyPem),
+			allowForkPrs: Boolean(row.allowForkPrs),
+			githubHookId: row.githubHookId,
+			active: Boolean(row.active),
+			lastDeliveryAt: BigInt(row.lastDeliveryAt),
+			lastDeliveryId: row.lastDeliveryId,
+			lastEvent: row.lastEvent,
+			lastError: row.lastError,
+			createdAt: BigInt(row.createdAt),
+			updatedAt: BigInt(row.updatedAt),
+		});
+	}
+
 	function createAndLaunchRun(opts: {
 		plan: ParsedWorkflow;
 		rawYaml: string;
@@ -1391,6 +1746,10 @@ export function createCIService(
 		extraEnv: Record<string, string>;
 		keepOnFail: boolean;
 		keepWorkspace: boolean;
+		webhookId?: string;
+		githubRepo?: string;
+		githubPrNumber?: number;
+		githubDeliveryId?: string;
 	}): CIRunRow {
 		const { plan } = opts;
 		const filterKey = opts.jobFilter.trim();
@@ -1435,6 +1794,10 @@ export function createCIService(
 			keepOnFail: opts.keepOnFail ? 1 : 0,
 			keepWorkspace: opts.keepWorkspace ? 1 : 0,
 			extraEnvJson: JSON.stringify(opts.extraEnv),
+			webhookId: opts.webhookId || "",
+			githubRepo: opts.githubRepo || "",
+			githubPrNumber: opts.githubPrNumber ?? 0,
+			githubDeliveryId: opts.githubDeliveryId || "",
 			startedAt: nowMs,
 			endedAt: 0,
 			durationMs: 0,
@@ -1483,6 +1846,7 @@ export function createCIService(
 					logExpiresAt: 0,
 					keepWorkspace: opts.keepWorkspace ? 1 : 0,
 					overridesJson: "{}",
+					githubCheckRunId: "",
 					startedAt: 0,
 					endedAt: 0,
 					durationMs: 0,
@@ -1491,12 +1855,465 @@ export function createCIService(
 			}
 		}
 
+		// Report initial queued/pending state to GitHub before launching jobs.
+		scheduleGitHubSync(runRow);
+
 		// Launch root DAG nodes asynchronously so the RPC returns immediately while workspaces spin up.
 		if (opts.repo && ctrl.store.fleet.list().length > 0) {
 			ctrl.waitUntil(advanceRun(runRow));
 		}
 
 		return ctrl.store.ci.getRun(runId);
+	}
+
+	async function cancelRunInternal(runId: string, reason = "CI run cancelled"): Promise<CIRunRow> {
+		const run = ctrl.store.ci.getRun(runId);
+		const jobs = ctrl.store.ci.listJobs(run.id);
+		const nowMs = ctrl.now();
+		const cancelledJobIds: string[] = [];
+		for (const job of jobs) {
+			if (job.status === "running" && job.commandId) {
+				try {
+					await ws.stopCommandInternal(
+						create(StopCommandRequestSchema, {
+							id: job.commandId,
+							internal: true,
+							reason,
+						}),
+					);
+				} catch {
+					// best effort
+				}
+			}
+			if (job.workspaceId) {
+				try {
+					const wsRow = ctrl.store.workspaces.get(job.workspaceId);
+					await ctrl.releaseWorkspace(job.workspaceId);
+					if (wsRow.session && wsRow.session !== run.sessionId) {
+						await ctrl.endSession(wsRow.session, reason);
+					}
+				} catch {
+					// best effort
+				}
+			}
+			if (job.status === "queued" || job.status === "running") {
+				ctrl.store.ci.updateJob(job.id, {
+					status: "completed",
+					conclusion: "cancelled",
+					endedAt: nowMs,
+					durationMs: job.startedAt > 0 ? Math.max(0, nowMs - job.startedAt) : 0,
+				});
+				cancelledJobIds.push(job.id);
+			}
+		}
+		ctrl.store.ci.updateRun(run.id, {
+			status: "completed",
+			conclusion: "cancelled",
+			endedAt: nowMs,
+			durationMs: run.startedAt > 0 ? Math.max(0, nowMs - run.startedAt) : 0,
+		});
+		if (cancelledJobIds.length > 0) {
+			scheduleGitHubSync(run, cancelledJobIds);
+		}
+		if (run.sessionId) {
+			try {
+				await ctrl.endSession(run.sessionId, reason);
+			} catch {
+				// best effort
+			}
+		}
+		return ctrl.store.ci.getRun(run.id);
+	}
+
+	async function fetchWorkflowYamlFromGitHub(
+		webhook: CIGithubWebhookRow,
+		workflowFile: string,
+		sha: string,
+	): Promise<string | null> {
+		if (!workflowFile || !sha) return null;
+		const parsed = parseGitHubOwnerRepo(webhook.githubRepo, webhook.githubHost || "github.com");
+		if (!parsed) return null;
+		try {
+			const auth = await resolveWebhookApiAuth(webhook, { preferApp: true });
+			if (!auth) return null;
+			return await fetchGitHubFileAtRef({
+				apiBase: auth.apiBase,
+				token: auth.token,
+				owner: parsed.owner,
+				repo: parsed.repo,
+				path: workflowFile,
+				ref: sha,
+			});
+		} catch {
+			return null;
+		}
+	}
+
+	async function handleGitHubWebhook(
+		webhookId: string,
+		delivery: GitHubWebhookDeliveryInput,
+	): Promise<GitHubWebhookDeliveryResult> {
+		const jsonRes = (
+			status: number,
+			body: Record<string, unknown>,
+			triggeredRuns?: number,
+		): GitHubWebhookDeliveryResult => ({
+			status,
+			bodyJson: JSON.stringify(body),
+			...(triggeredRuns !== undefined ? { triggeredRuns } : {}),
+		});
+		const webhook = ctrl.store.ci.tryGetWebhook(webhookId);
+		if (!webhook) {
+			return jsonRes(404, { ok: false, error: `webhook "${webhookId}" not found` });
+		}
+		const validSig = await verifyGitHubWebhookSignature(
+			webhook.secret,
+			delivery.body,
+			delivery.signature256,
+		);
+		if (!validSig) {
+			return jsonRes(401, { ok: false, error: "invalid webhook signature" });
+		}
+
+		const nowMs = ctrl.now();
+		if (delivery.origin && !ctrl.store.meta.get("public_origin")) {
+			ctrl.store.meta.set("public_origin", delivery.origin.replace(/\/+$/, ""));
+		}
+
+		const event = delivery.event.trim().toLowerCase();
+		const deliveryId = delivery.deliveryId.trim();
+		ctrl.store.ci.updateWebhook(webhook.id, {
+			lastDeliveryAt: nowMs,
+			lastDeliveryId: deliveryId,
+			lastEvent: event,
+			lastError: "",
+			updatedAt: nowMs,
+		});
+
+		if (!webhook.active) {
+			return jsonRes(200, { ok: true, ignored: "webhook is paused" });
+		}
+
+		let payload: Record<string, unknown>;
+		try {
+			const parsed = JSON.parse(delivery.body) as unknown;
+			if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+				throw new Error("payload must be a JSON object");
+			}
+			payload = parsed as Record<string, unknown>;
+		} catch (err) {
+			const msg = fromUnknownError(err).message;
+			ctrl.store.ci.updateWebhook(webhook.id, { lastError: msg, updatedAt: ctrl.now() });
+			return jsonRes(400, { ok: false, error: `invalid JSON payload: ${msg}` });
+		}
+
+		// Auto-capture GitHub App installation ID from incoming App webhook deliveries.
+		const instObj =
+			payload.installation && typeof payload.installation === "object"
+				? (payload.installation as { id?: number | string })
+				: undefined;
+		if (instObj?.id !== undefined && webhook.appId && !webhook.appInstallationId) {
+			const instId = String(instObj.id);
+			ctrl.store.ci.updateWebhook(webhook.id, { appInstallationId: instId, updatedAt: ctrl.now() });
+			webhook.appInstallationId = instId;
+		}
+
+		if (event === "ping") {
+			return jsonRes(200, { ok: true, pong: true, webhookId: webhook.id });
+		}
+
+		const repoObj =
+			payload.repository && typeof payload.repository === "object"
+				? (payload.repository as { full_name?: string; default_branch?: string })
+				: undefined;
+		if (
+			repoObj?.full_name &&
+			repoObj.full_name.toLowerCase() !== webhook.githubRepo.toLowerCase()
+		) {
+			return jsonRes(403, {
+				ok: false,
+				error: `webhook is bound to ${webhook.githubRepo}, not ${repoObj.full_name}`,
+			});
+		}
+
+		if (deliveryId) {
+			const dup = ctrl.store.ci.findRunByDeliveryId(deliveryId);
+			if (dup) {
+				return jsonRes(200, { ok: true, duplicate: true, runId: dup.id });
+			}
+		}
+
+		// Handle GitHub PR UI "Re-run" button on a Hotbed Check Run.
+		if (event === "check_run") {
+			const action = typeof payload.action === "string" ? payload.action : "";
+			if (action !== "rerequested") {
+				return jsonRes(200, { ok: true, ignored: `check_run.${action}` });
+			}
+			const cr =
+				payload.check_run && typeof payload.check_run === "object"
+					? (payload.check_run as { id?: number | string; external_id?: string })
+					: undefined;
+			const crId = cr?.id !== undefined ? String(cr.id) : "";
+			let job = crId ? ctrl.store.ci.findJobByCheckRunId(crId) : undefined;
+			if (!job && cr?.external_id) {
+				try {
+					job = ctrl.store.ci.getJob(cr.external_id);
+				} catch {
+					job = undefined;
+				}
+			}
+			if (!job) {
+				return jsonRes(200, { ok: true, ignored: "check_run not owned by Hotbed" });
+			}
+			const run = ctrl.store.ci.tryGetRun(job.runId);
+			if (!run || run.project !== webhook.project) {
+				return jsonRes(200, { ok: true, ignored: "check_run belongs to another project" });
+			}
+			ctrl.store.ci.updateJob(job.id, {
+				attempt: job.attempt + 1,
+				status: "queued",
+				conclusion: "",
+				workspaceId: "",
+				commandId: "",
+				nodeId: "",
+				stepsJson: "[]",
+				annotationsJson: "[]",
+				summary: "",
+				startedAt: 0,
+				endedAt: 0,
+				durationMs: 0,
+				errorMsg: "",
+			});
+			ctrl.store.ci.updateRun(run.id, { status: "running", conclusion: "" });
+			const refreshed = ctrl.store.ci.getRun(run.id);
+			scheduleGitHubSync(refreshed, [job.id]);
+			if (refreshed.repo && ctrl.store.fleet.list().length > 0) {
+				ctrl.waitUntil(advanceRun(refreshed));
+			}
+			return jsonRes(200, { ok: true, rerun: { runId: run.id, jobId: job.id } }, 1);
+		}
+
+		const sender =
+			payload.sender && typeof payload.sender === "object"
+				? String((payload.sender as { login?: string }).login ?? "")
+				: "";
+		const workflows = ctrl.store.ci
+			.listWorkflows(webhook.project)
+			.filter((wf) => !wf.paused && (!webhook.repo || !wf.repo || wf.repo === webhook.repo));
+
+		if (event === "push") {
+			const deleted = Boolean(payload.deleted);
+			const sha = typeof payload.after === "string" ? payload.after.trim() : "";
+			const ref = typeof payload.ref === "string" ? payload.ref.trim() : "";
+			if (deleted || !sha || sha === ZERO_SHA || !ref) {
+				return jsonRes(200, { ok: true, ignored: "branch/tag deletion or empty push" });
+			}
+			const pusherName =
+				payload.pusher && typeof payload.pusher === "object"
+					? String((payload.pusher as { name?: string }).name ?? "")
+					: "";
+			const actor = sender || pusherName || "github";
+			const isBranch = ref.startsWith("refs/heads/");
+			const isTag = ref.startsWith("refs/tags/");
+			const shortName = isBranch
+				? ref.slice("refs/heads/".length)
+				: isTag
+					? ref.slice("refs/tags/".length)
+					: ref;
+			const isDefaultBranch = Boolean(
+				isBranch && repoObj?.default_branch && shortName === repoObj.default_branch,
+			);
+
+			const triggeredRuns: string[] = [];
+			for (const wf of workflows) {
+				const pushBranches = parseJsonObject<string[]>(wf.pushBranchesJson, []);
+				const pushTags = parseJsonObject<string[]>(wf.pushTagsJson, []);
+				const matched =
+					(isBranch && matchesGitHubRefPatterns(shortName, pushBranches)) ||
+					(isTag && matchesGitHubRefPatterns(shortName, pushTags));
+				if (!matched) continue;
+
+				let rawYaml = wf.workflowYaml;
+				let plan: ParsedWorkflow;
+				const fetchedYaml = await fetchWorkflowYamlFromGitHub(webhook, wf.workflowFile, sha);
+				if (fetchedYaml) {
+					try {
+						plan = parseWorkflowPlan(fetchedYaml, wf.workflowFile || wf.name);
+						rawYaml = fetchedYaml;
+						if (isDefaultBranch) {
+							let matrixJobCount = 0;
+							for (const j of plan.jobs.values()) matrixJobCount += j.matrixCombos.length;
+							ctrl.store.ci.updateWorkflow(wf.id, {
+								workflowName: plan.name,
+								workflowYaml: rawYaml,
+								pushBranchesJson: JSON.stringify(plan.triggers.pushBranches),
+								pushTagsJson: JSON.stringify(plan.triggers.pushTags),
+								pullRequest: plan.triggers.pullRequest ? 1 : 0,
+								cronsJson: JSON.stringify(plan.triggers.crons),
+								workflowDispatch: plan.triggers.workflowDispatch ? 1 : 0,
+								jobCount: plan.jobOrder.length,
+								matrixJobCount,
+								jobKeysJson: JSON.stringify(plan.jobOrder),
+								updatedAt: nowMs,
+							});
+						}
+					} catch {
+						plan = parseWorkflowPlan(wf.workflowYaml, wf.workflowFile || wf.name);
+					}
+				} else {
+					plan = parseWorkflowPlan(wf.workflowYaml, wf.workflowFile || wf.name);
+				}
+
+				const run = createAndLaunchRun({
+					plan,
+					rawYaml,
+					project: wf.project,
+					repo: wf.repo || webhook.repo,
+					workflowFile: wf.workflowFile,
+					ref,
+					sha,
+					event: "push",
+					actor,
+					jobFilter: "",
+					excludeJobs: parseJsonObject<string[]>(wf.excludeJobsJson, []),
+					extraEnv: {},
+					keepOnFail: Boolean(wf.keepOnFail),
+					keepWorkspace: false,
+					webhookId: webhook.id,
+					githubRepo: webhook.githubRepo,
+					githubPrNumber: 0,
+					githubDeliveryId: triggeredRuns.length === 0 ? deliveryId : "",
+				});
+				ctrl.store.ci.updateWorkflow(wf.id, {
+					lastRunId: run.id,
+					lastRunAt: nowMs,
+					updatedAt: nowMs,
+				});
+				triggeredRuns.push(run.id);
+			}
+			return jsonRes(
+				200,
+				{ ok: true, event: "push", ref, sha, triggeredRuns },
+				triggeredRuns.length,
+			);
+		}
+
+		if (event === "pull_request") {
+			const action = typeof payload.action === "string" ? payload.action : "";
+			if (!["opened", "synchronize", "reopened", "ready_for_review"].includes(action)) {
+				return jsonRes(200, { ok: true, ignored: `pull_request.${action}` });
+			}
+			const pr =
+				payload.pull_request && typeof payload.pull_request === "object"
+					? (payload.pull_request as {
+							number?: number;
+							draft?: boolean;
+							user?: { login?: string };
+							head?: { sha?: string; ref?: string; repo?: { full_name?: string } | null };
+							base?: { ref?: string; repo?: { full_name?: string } | null };
+						})
+					: undefined;
+			const prNumber = Number(pr?.number ?? payload.number ?? 0);
+			const sha = (pr?.head?.sha ?? "").trim();
+			const baseBranch = (pr?.base?.ref ?? "").trim();
+			if (!prNumber || !sha) {
+				return jsonRes(400, {
+					ok: false,
+					error: "pull_request payload missing number or head.sha",
+				});
+			}
+
+			const headRepoName = (pr?.head?.repo?.full_name ?? "").toLowerCase();
+			const baseRepoName = (pr?.base?.repo?.full_name ?? webhook.githubRepo).toLowerCase();
+			const isFork = !headRepoName || headRepoName !== baseRepoName;
+			if (isFork && !webhook.allowForkPrs) {
+				return jsonRes(200, {
+					ok: true,
+					ignored: "fork pull request blocked (enable --allow-fork-prs to run)",
+					prNumber,
+				});
+			}
+
+			const ref = `refs/pull/${prNumber}/head`;
+			const actor = sender || pr?.user?.login || "github";
+			const triggeredRuns: string[] = [];
+
+			for (const wf of workflows) {
+				if (!wf.pullRequest) continue;
+
+				let rawYaml = wf.workflowYaml;
+				let plan: ParsedWorkflow;
+				const fetchedYaml = await fetchWorkflowYamlFromGitHub(webhook, wf.workflowFile, sha);
+				if (fetchedYaml) {
+					try {
+						plan = parseWorkflowPlan(fetchedYaml, wf.workflowFile || wf.name);
+						rawYaml = fetchedYaml;
+					} catch {
+						plan = parseWorkflowPlan(wf.workflowYaml, wf.workflowFile || wf.name);
+					}
+				} else {
+					plan = parseWorkflowPlan(wf.workflowYaml, wf.workflowFile || wf.name);
+				}
+
+				if (
+					plan.triggers.pullRequestBranches.length > 0 &&
+					baseBranch &&
+					!matchesGitHubRefPatterns(baseBranch, plan.triggers.pullRequestBranches)
+				) {
+					continue;
+				}
+
+				// Cancel superseded in-progress runs for the same PR when new commits arrive.
+				if (action === "synchronize") {
+					const stale = ctrl.store.ci.activeRunsForPR(wf.project, plan.name, prNumber);
+					for (const oldRun of stale) {
+						await cancelRunInternal(
+							oldRun.id,
+							`Superseded by new commit ${sha.slice(0, 7)} on PR #${prNumber}`,
+						);
+					}
+				}
+
+				const run = createAndLaunchRun({
+					plan,
+					rawYaml,
+					project: wf.project,
+					repo: wf.repo || webhook.repo,
+					workflowFile: wf.workflowFile,
+					ref,
+					sha,
+					event: "pull_request",
+					actor,
+					jobFilter: "",
+					excludeJobs: parseJsonObject<string[]>(wf.excludeJobsJson, []),
+					extraEnv: {
+						GITHUB_BASE_REF: baseBranch,
+						GITHUB_HEAD_REF: pr?.head?.ref ?? "",
+						GITHUB_PR_NUMBER: String(prNumber),
+					},
+					keepOnFail: Boolean(wf.keepOnFail),
+					keepWorkspace: false,
+					webhookId: webhook.id,
+					githubRepo: webhook.githubRepo,
+					githubPrNumber: prNumber,
+					githubDeliveryId: triggeredRuns.length === 0 ? deliveryId : "",
+				});
+				ctrl.store.ci.updateWorkflow(wf.id, {
+					lastRunId: run.id,
+					lastRunAt: nowMs,
+					updatedAt: nowMs,
+				});
+				triggeredRuns.push(run.id);
+			}
+
+			return jsonRes(
+				200,
+				{ ok: true, event: "pull_request", action, prNumber, sha, triggeredRuns },
+				triggeredRuns.length,
+			);
+		}
+
+		return jsonRes(200, { ok: true, ignored: `unsupported event "${event}"` });
 	}
 
 	const impl: ServiceImpl<typeof CIService> = {
@@ -1640,6 +2457,7 @@ export function createCIService(
 
 			// Reset ONLY the selected nodes (or single matrix cell!) to queued with incremented attempt,
 			// preserving all untouched upstream/sibling nodes and their outputs!
+			const rerunJobIds: string[] = [];
 			for (const job of existingJobs) {
 				if (!targetKeys.has(job.jobKey)) continue;
 				if (targetLeg && job.jobKey === targetLeg.jobKey && job.id !== targetLeg.id) {
@@ -1662,6 +2480,7 @@ export function createCIService(
 					durationMs: 0,
 					errorMsg: "",
 				});
+				rerunJobIds.push(job.id);
 			}
 
 			ctrl.store.ci.updateRun(run.id, {
@@ -1671,6 +2490,9 @@ export function createCIService(
 			});
 
 			const refreshedRun = ctrl.store.ci.getRun(run.id);
+			if (rerunJobIds.length > 0) {
+				scheduleGitHubSync(refreshedRun, rerunJobIds);
+			}
 			if (refreshedRun.repo && ctrl.store.fleet.list().length > 0) {
 				ctrl.waitUntil(advanceRun(refreshedRun));
 			}
@@ -1678,57 +2500,8 @@ export function createCIService(
 		},
 
 		async cancelCIRun(req) {
-			const run = ctrl.store.ci.getRun(req.runId);
-			const jobs = ctrl.store.ci.listJobs(run.id);
-			const nowMs = ctrl.now();
-			for (const job of jobs) {
-				if (job.status === "running" && job.commandId) {
-					try {
-						await ws.stopCommandInternal(
-							create(StopCommandRequestSchema, {
-								id: job.commandId,
-								internal: true,
-								reason: "CI run cancelled",
-							}),
-						);
-					} catch {
-						// best effort
-					}
-				}
-				if (job.workspaceId) {
-					try {
-						const wsRow = ctrl.store.workspaces.get(job.workspaceId);
-						await ctrl.releaseWorkspace(job.workspaceId);
-						if (wsRow.session && wsRow.session !== run.sessionId) {
-							await ctrl.endSession(wsRow.session, "CI run cancelled");
-						}
-					} catch {
-						// best effort
-					}
-				}
-				if (job.status === "queued" || job.status === "running") {
-					ctrl.store.ci.updateJob(job.id, {
-						status: "completed",
-						conclusion: "cancelled",
-						endedAt: nowMs,
-						durationMs: job.startedAt > 0 ? Math.max(0, nowMs - job.startedAt) : 0,
-					});
-				}
-			}
-			ctrl.store.ci.updateRun(run.id, {
-				status: "completed",
-				conclusion: "cancelled",
-				endedAt: nowMs,
-				durationMs: run.startedAt > 0 ? Math.max(0, nowMs - run.startedAt) : 0,
-			});
-			if (run.sessionId) {
-				try {
-					await ctrl.endSession(run.sessionId, "CI run cancelled");
-				} catch {
-					// best effort
-				}
-			}
-			return toProtoRun(ctrl.store.ci.getRun(run.id));
+			const cancelled = await cancelRunInternal(req.runId, "CI run cancelled");
+			return toProtoRun(cancelled);
 		},
 
 		async getCILog(req) {
@@ -2093,6 +2866,253 @@ export function createCIService(
 			}
 			return create(UnregisterCIWorkflowResponseSchema, { project, name });
 		},
+
+		async createCIWebhook(req, ctx) {
+			const caller = getCaller(ctx.values);
+			if (!isOrgAdminCaller(caller)) {
+				throw hotbedError(
+					ErrorCode.NotAuthorized,
+					"only organization admins may create CI webhooks",
+				);
+			}
+			const { project, repo } = resolveProjectAndRepo(
+				req.project,
+				req.repo,
+				req.sessionId,
+				req.checkoutRemote,
+			);
+			const reportMode = validateReportMode(req.reportMode);
+			let projectFirstRemote = "";
+			try {
+				projectFirstRemote = ctrl.store.projects.get(project).repos[0] ?? "";
+			} catch {
+				projectFirstRemote = "";
+			}
+			const rawRepo =
+				req.githubRepo.trim() ||
+				resolveRepoUrl(project, repo) ||
+				projectFirstRemote ||
+				req.checkoutRemote.trim();
+			const parsed = parseGitHubOwnerRepo(rawRepo, req.githubHost || "github.com");
+			if (!parsed) {
+				throw hotbedError(
+					ErrorCode.InvalidArgs,
+					`github_repo "${rawRepo}" must be a valid "owner/repo" (pass --github-repo owner/repo or attach a GitHub repo to the project)`,
+				);
+			}
+			const githubHost = (req.githubHost.trim() || parsed.host || "github.com").toLowerCase();
+			const appId = req.appId.trim();
+			const appInstallationId = req.appInstallationId.trim();
+			const appPrivateKeyPem = req.appPrivateKeyPem.trim();
+			if (appPrivateKeyPem) {
+				try {
+					parsePemPrivateKeyToPkcs8(appPrivateKeyPem);
+				} catch (err) {
+					throw hotbedError(
+						ErrorCode.InvalidArgs,
+						`invalid app_private_key_pem: ${fromUnknownError(err).message}`,
+					);
+				}
+			}
+			if (reportMode === "check_run" && (!appId || !appPrivateKeyPem)) {
+				throw hotbedError(
+					ErrorCode.InvalidArgs,
+					"report_mode=check_run requires --app-id and --app-private-key-file (GitHub Checks API requires a GitHub App)",
+				);
+			}
+			const secret = req.secret.trim() || `whsec_${randomHex(24)}`;
+			if (/[\r\n\0]/.test(secret) || secret.length < 12) {
+				throw hotbedError(
+					ErrorCode.InvalidArgs,
+					"webhook secret must be at least 12 characters with no control characters",
+				);
+			}
+			const id = `ghw_${randomHex(6)}`;
+			const url = webhookPublicUrl(id);
+			let githubHookId = "";
+			if (req.install) {
+				if (!/^https?:\/\//i.test(url)) {
+					throw hotbedError(
+						ErrorCode.InvalidArgs,
+						`cannot auto-install webhook on GitHub: controller public origin is not known yet (got "${url}")`,
+					);
+				}
+				const cred = await resolveGitHubApiToken(ctrl, githubHost, parsed.owner, parsed.repo);
+				try {
+					githubHookId = await installGitHubRepoWebhook({
+						apiBase: cred.apiBase,
+						token: cred.token,
+						owner: parsed.owner,
+						repo: parsed.repo,
+						webhookUrl: url,
+						secret,
+					});
+				} catch (err) {
+					throw hotbedError(ErrorCode.Internal, fromUnknownError(err).message);
+				}
+			}
+			const nowMs = ctrl.now();
+			const row: CIGithubWebhookRow = {
+				id,
+				project,
+				repo,
+				githubRepo: parsed.fullName,
+				githubHost,
+				secret,
+				reportMode,
+				appId,
+				appInstallationId,
+				appPrivateKeyPem,
+				allowForkPrs: req.allowForkPrs ? 1 : 0,
+				githubHookId,
+				active: 1,
+				lastDeliveryAt: 0,
+				lastDeliveryId: "",
+				lastEvent: "",
+				lastError: "",
+				createdAt: nowMs,
+				updatedAt: nowMs,
+			};
+			ctrl.store.ci.insertWebhook(row);
+			return create(CreateCIWebhookResponseSchema, {
+				webhook: toProtoWebhook(row),
+				secret,
+			});
+		},
+
+		listCIWebhooks(req) {
+			const project = req.all
+				? ""
+				: listedProject(ctrl, {
+						scope: req.project ? { case: "project", value: req.project } : { case: undefined },
+						sessionId: req.sessionId,
+						remote: req.checkoutRemote,
+					});
+			const rows = ctrl.store.ci.listWebhooks(project);
+			return create(ListCIWebhooksResponseSchema, {
+				webhooks: rows.map((r) => toProtoWebhook(r)),
+			});
+		},
+
+		getCIWebhook(req) {
+			const row = ctrl.store.ci.getWebhook(req.id.trim());
+			return toProtoWebhook(row);
+		},
+
+		updateCIWebhook(req, ctx) {
+			const caller = getCaller(ctx.values);
+			if (!isOrgAdminCaller(caller)) {
+				throw hotbedError(
+					ErrorCode.NotAuthorized,
+					"only organization admins may update CI webhooks",
+				);
+			}
+			const existing = ctrl.store.ci.getWebhook(req.id.trim());
+			const patch: Partial<CIGithubWebhookRow> = { updatedAt: ctrl.now() };
+			if (req.active !== undefined) {
+				patch.active = req.active ? 1 : 0;
+			}
+			if (req.allowForkPrs !== undefined) {
+				patch.allowForkPrs = req.allowForkPrs ? 1 : 0;
+			}
+			if (req.reportMode.trim()) {
+				patch.reportMode = validateReportMode(req.reportMode);
+			}
+			if (req.appId.trim()) {
+				patch.appId = req.appId.trim();
+				appTokenCache.delete(existing.id);
+			}
+			if (req.appInstallationId.trim()) {
+				patch.appInstallationId = req.appInstallationId.trim();
+				appTokenCache.delete(existing.id);
+			}
+			if (req.appPrivateKeyPem.trim()) {
+				const pem = req.appPrivateKeyPem.trim();
+				try {
+					parsePemPrivateKeyToPkcs8(pem);
+				} catch (err) {
+					throw hotbedError(
+						ErrorCode.InvalidArgs,
+						`invalid app_private_key_pem: ${fromUnknownError(err).message}`,
+					);
+				}
+				patch.appPrivateKeyPem = pem;
+				appTokenCache.delete(existing.id);
+			}
+			let newSecret = "";
+			if (req.secret.trim()) {
+				const s = req.secret.trim();
+				if (/[\r\n\0]/.test(s) || s.length < 12) {
+					throw hotbedError(
+						ErrorCode.InvalidArgs,
+						"webhook secret must be at least 12 characters with no control characters",
+					);
+				}
+				patch.secret = s;
+				newSecret = s;
+			} else if (req.rotateSecret) {
+				newSecret = `whsec_${randomHex(24)}`;
+				patch.secret = newSecret;
+			}
+			const nextMode = patch.reportMode ?? existing.reportMode;
+			const nextAppId = patch.appId ?? existing.appId;
+			const nextPem = patch.appPrivateKeyPem ?? existing.appPrivateKeyPem;
+			if (nextMode === "check_run" && (!nextAppId || !nextPem)) {
+				throw hotbedError(
+					ErrorCode.InvalidArgs,
+					"report_mode=check_run requires --app-id and --app-private-key-file",
+				);
+			}
+			ctrl.store.ci.updateWebhook(existing.id, patch);
+			const updated = ctrl.store.ci.getWebhook(existing.id);
+			return create(UpdateCIWebhookResponseSchema, {
+				webhook: toProtoWebhook(updated),
+				secret: newSecret,
+			});
+		},
+
+		async deleteCIWebhook(req, ctx) {
+			const caller = getCaller(ctx.values);
+			if (!isOrgAdminCaller(caller)) {
+				throw hotbedError(
+					ErrorCode.NotAuthorized,
+					"only organization admins may delete CI webhooks",
+				);
+			}
+			const existing = ctrl.store.ci.getWebhook(req.id.trim());
+			let uninstalledFromGithub = false;
+			if (req.uninstall && existing.githubHookId) {
+				const parsed = parseGitHubOwnerRepo(
+					existing.githubRepo,
+					existing.githubHost || "github.com",
+				);
+				if (parsed) {
+					const cred = await resolveGitHubApiToken(
+						ctrl,
+						existing.githubHost || parsed.host,
+						parsed.owner,
+						parsed.repo,
+					);
+					try {
+						uninstalledFromGithub = await uninstallGitHubRepoWebhook({
+							apiBase: cred.apiBase,
+							token: cred.token,
+							owner: parsed.owner,
+							repo: parsed.repo,
+							hookId: existing.githubHookId,
+						});
+					} catch (err) {
+						throw hotbedError(ErrorCode.Internal, fromUnknownError(err).message);
+					}
+				}
+			}
+			appTokenCache.delete(existing.id);
+			ctrl.store.ci.deleteWebhook(existing.id);
+			return create(DeleteCIWebhookResponseSchema, {
+				id: existing.id,
+				uninstalledFromGithub,
+			});
+		},
 	};
 
 	return {
@@ -2101,6 +3121,7 @@ export function createCIService(
 			tickCI,
 			settleCI,
 			hasActiveWork: () => ctrl.store.ci.hasActiveWork(),
+			handleGitHubWebhook,
 		},
 	};
 }

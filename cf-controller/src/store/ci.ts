@@ -1,5 +1,5 @@
 import { desc, eq, lte, gt, and, asc, inArray, ne } from "drizzle-orm";
-import { ciBlobs, ciJobs, ciRuns, ciWorkflows } from "../db/schema.ts";
+import { ciBlobs, ciGithubWebhooks, ciJobs, ciRuns, ciWorkflows } from "../db/schema.ts";
 import { ErrorCode, hotbedError } from "../errors.ts";
 import type { SqlKernel } from "./kernel.ts";
 
@@ -7,6 +7,7 @@ export type CIRunRow = typeof ciRuns.$inferSelect;
 export type CIJobRow = typeof ciJobs.$inferSelect;
 export type CIBlobRow = typeof ciBlobs.$inferSelect;
 export type CIWorkflowRow = typeof ciWorkflows.$inferSelect;
+export type CIGithubWebhookRow = typeof ciGithubWebhooks.$inferSelect;
 
 export interface CIJobOverrides {
 	extraEnv?: Record<string, string>;
@@ -360,6 +361,85 @@ export class CIStore {
 
 	updateWorkflow(id: string, patch: Partial<typeof ciWorkflows.$inferInsert>): void {
 		this.sql.db.update(ciWorkflows).set(patch).where(eq(ciWorkflows.id, id)).run();
+	}
+
+	findRunByDeliveryId(deliveryId: string): CIRunRow | undefined {
+		if (!deliveryId) return undefined;
+		return this.sql.db
+			.select()
+			.from(ciRuns)
+			.where(eq(ciRuns.githubDeliveryId, deliveryId))
+			.limit(1)
+			.get();
+	}
+
+	activeRunsForPR(project: string, workflowName: string, prNumber: number): CIRunRow[] {
+		if (prNumber <= 0) return [];
+		return this.sql.db
+			.select()
+			.from(ciRuns)
+			.where(
+				and(
+					eq(ciRuns.project, project),
+					eq(ciRuns.workflowName, workflowName),
+					eq(ciRuns.githubPrNumber, prNumber),
+					eq(ciRuns.status, "running"),
+				),
+			)
+			.all();
+	}
+
+	findJobByCheckRunId(checkRunId: string): CIJobRow | undefined {
+		if (!checkRunId) return undefined;
+		return this.sql.db
+			.select()
+			.from(ciJobs)
+			.where(eq(ciJobs.githubCheckRunId, checkRunId))
+			.limit(1)
+			.get();
+	}
+
+	insertWebhook(row: typeof ciGithubWebhooks.$inferInsert): void {
+		this.sql.db.insert(ciGithubWebhooks).values(row).run();
+	}
+
+	updateWebhook(id: string, patch: Partial<typeof ciGithubWebhooks.$inferInsert>): void {
+		this.sql.db.update(ciGithubWebhooks).set(patch).where(eq(ciGithubWebhooks.id, id)).run();
+	}
+
+	getWebhook(id: string): CIGithubWebhookRow {
+		const row = this.tryGetWebhook(id);
+		if (!row) {
+			throw hotbedError(ErrorCode.NotFound, `CI webhook "${id}" not found`);
+		}
+		return row;
+	}
+
+	tryGetWebhook(id: string): CIGithubWebhookRow | undefined {
+		return this.sql.db.select().from(ciGithubWebhooks).where(eq(ciGithubWebhooks.id, id)).get();
+	}
+
+	listWebhooks(project: string): CIGithubWebhookRow[] {
+		if (project) {
+			return this.sql.db
+				.select()
+				.from(ciGithubWebhooks)
+				.where(eq(ciGithubWebhooks.project, project))
+				.orderBy(desc(ciGithubWebhooks.createdAt))
+				.all();
+		}
+		return this.sql.db
+			.select()
+			.from(ciGithubWebhooks)
+			.orderBy(asc(ciGithubWebhooks.project), desc(ciGithubWebhooks.createdAt))
+			.all();
+	}
+
+	deleteWebhook(id: string): boolean {
+		const existing = this.tryGetWebhook(id);
+		if (!existing) return false;
+		this.sql.db.delete(ciGithubWebhooks).where(eq(ciGithubWebhooks.id, id)).run();
+		return true;
 	}
 
 	hasActiveWork(): boolean {

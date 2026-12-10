@@ -1,8 +1,15 @@
 package main
 
 import (
+	"bytes"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
@@ -116,5 +123,114 @@ jobs:
 	c.ok(&unreg, "ci", "unregister", "ci", "-p", "demo")
 	if unreg.GetProject() != "demo" || unreg.GetName() != "ci" {
 		t.Fatalf("ci unregister = %v", &unreg)
+	}
+}
+
+func TestCIWebhooksCLIAndDelivery(t *testing.T) {
+	t.Parallel()
+	c := newControllerOnly(t)
+	c.ok(nil, "project", "add", "whdemo", "--repo", "https://github.com/acme/whdemo.git")
+
+	wfPath := filepath.Join(t.TempDir(), "ci.yml")
+	wfYAML := `name: PR Check
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+`
+	if err := os.WriteFile(wfPath, []byte(wfYAML), 0o644); err != nil {
+		t.Fatalf("write workflow: %v", err)
+	}
+	c.ok(nil, "ci", "register", "pr-check", "-p", "whdemo", "--workflow", wfPath, "--workflow-file", ".github/workflows/ci.yml")
+
+	var created pb.CreateCIWebhookResponse
+	c.ok(&created, "ci", "webhook", "add", "-p", "whdemo", "--report-mode", "none")
+	wh := created.GetWebhook()
+	if wh.GetId() == "" || wh.GetGithubRepo() != "acme/whdemo" || created.GetSecret() == "" {
+		t.Fatalf("ci webhook add = %v", &created)
+	}
+	if !strings.Contains(wh.GetWebhookUrl(), "/webhooks/github/") {
+		t.Fatalf("unexpected webhook url: %q", wh.GetWebhookUrl())
+	}
+
+	var listed pb.ListCIWebhooksResponse
+	c.ok(&listed, "ci", "webhook", "ls", "-p", "whdemo")
+	if len(listed.GetWebhooks()) != 1 || listed.GetWebhooks()[0].GetId() != wh.GetId() {
+		t.Fatalf("ci webhook ls = %v", &listed)
+	}
+
+	var shown pb.CIWebhook
+	c.ok(&shown, "ci", "webhook", "show", wh.GetId())
+	if shown.GetId() != wh.GetId() || !shown.GetActive() {
+		t.Fatalf("ci webhook show = %v", &shown)
+	}
+
+	// Send a real signed GitHub pull_request webhook POST to the live test controller.
+	payloadBytes, _ := json.Marshal(map[string]any{
+		"action":     "opened",
+		"number":     19,
+		"repository": map[string]any{"full_name": "acme/whdemo"},
+		"sender":     map[string]any{"login": "ramon"},
+		"pull_request": map[string]any{
+			"number": 19,
+			"head": map[string]any{
+				"sha":  "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+				"ref":  "feat/webhooks",
+				"repo": map[string]any{"full_name": "acme/whdemo"},
+			},
+			"base": map[string]any{
+				"ref":  "main",
+				"repo": map[string]any{"full_name": "acme/whdemo"},
+			},
+		},
+	})
+	mac := hmac.New(sha256.New, []byte(created.GetSecret()))
+	mac.Write(payloadBytes)
+	sig := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+
+	req, err := http.NewRequest(http.MethodPost, wh.GetWebhookUrl(), bytes.NewReader(payloadBytes))
+	if err != nil {
+		t.Fatalf("new webhook request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-GitHub-Event", "pull_request")
+	req.Header.Set("X-GitHub-Delivery", "go-test-deliv-19")
+	req.Header.Set("X-Hub-Signature-256", sig)
+	if c.doName != "" {
+		req.Header.Set("X-Hotbed-Test-DO", c.doName)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("post webhook: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("webhook POST status = %d, want 200", resp.StatusCode)
+	}
+
+	var runs pb.ListCIRunsResponse
+	c.ok(&runs, "ci", "ls", "-p", "whdemo")
+	if len(runs.GetRuns()) != 1 {
+		t.Fatalf("expected 1 webhook-triggered run, got %d (%v)", len(runs.GetRuns()), &runs)
+	}
+	if got := runs.GetRuns()[0]; got.GetGithubPrNumber() != 19 || got.GetWebhookId() != wh.GetId() || got.GetSha() != "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
+		t.Fatalf("unexpected webhook run metadata: %v", got)
+	}
+
+	var updated pb.UpdateCIWebhookResponse
+	c.ok(&updated, "ci", "webhook", "update", wh.GetId(), "--allow-fork-prs", "--rotate-secret")
+	if !updated.GetWebhook().GetAllowForkPrs() || updated.GetSecret() == "" || updated.GetSecret() == created.GetSecret() {
+		t.Fatalf("ci webhook update = %v", &updated)
+	}
+
+	var removed pb.DeleteCIWebhookResponse
+	c.ok(&removed, "ci", "webhook", "rm", wh.GetId())
+	if removed.GetId() != wh.GetId() {
+		t.Fatalf("ci webhook rm = %v", &removed)
 	}
 }
