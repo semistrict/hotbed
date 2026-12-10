@@ -9412,7 +9412,9 @@ service CIService {
     option (command) = {
       name: "ci run"
       session: true
-      format: "{{.id}}  {{.workflowName}}  {{.status}}{{with .conclusion}} ({{.}}){{end}}{{with .project}}  project={{.}}{{end}}{{with .repo}}  repo={{.}}{{end}}\n"
+      before: ["PrepareLocalCIRun"]
+      omit: ["local_git_bundle", "dirty"]
+      format: "{{.id}}  {{.workflowName}}  {{.status}}{{with .conclusion}} ({{.}}){{end}}{{with .project}}  project={{.}}{{end}}{{with .repo}}  repo={{.}}{{end}}{{if .jobsReused}}  reused={{.jobsReused}}/{{.jobsTotal}}{{end}}\n"
     };
   }
 
@@ -9509,7 +9511,9 @@ service CIService {
     option (command) = {
       name: "ci trigger"
       session: true
-      format: "{{.id}}  {{.workflowName}}  {{.status}}{{with .conclusion}} ({{.}}){{end}}{{with .project}}  project={{.}}{{end}}\n"
+      before: ["PrepareLocalCITrigger"]
+      omit: ["local_git_bundle", "dirty"]
+      format: "{{.id}}  {{.workflowName}}  {{.status}}{{with .conclusion}} ({{.}}){{end}}{{with .project}}  project={{.}}{{end}}{{if .jobsReused}}  reused={{.jobsReused}}/{{.jobsTotal}}{{end}}\n"
     };
   }
 
@@ -9624,6 +9628,10 @@ message CIRun {
   string github_repo = 24;
   // Pull request number when triggered by a GitHub pull_request event (0 otherwise).
   int32 github_pr_number = 25;
+  // True when this run tested a clean committed SHA with no custom env/overrides (eligible for SHA reuse).
+  bool clean = 26;
+  // Number of jobs in this run satisfied by reusing prior passing results for the same SHA + spec hash.
+  int32 jobs_reused = 27;
 }
 
 message CIStep {
@@ -9679,6 +9687,14 @@ message CIJob {
   int64 estimated_duration_ms = 26;
   // GitHub Check Run ID when reported via the Checks API (empty otherwise).
   string github_check_run_id = 27;
+  // Merkle-DAG SHA-256 fingerprint of the job's YAML spec, matrix cell, and upstream needs specs.
+  string spec_hash = 28;
+  // True when this job's passing result is eligible for SHA-keyed reuse by future runs.
+  bool reusable = 29;
+  // Source job ID when this job's result was reused from a prior passing run of the same SHA.
+  string reused_from_job_id = 30;
+  // Source run ID when this job's result was reused from a prior passing run of the same SHA.
+  string reused_from_run_id = 31;
 }
 
 message CIBlob {
@@ -9762,6 +9778,12 @@ message StartCIRunRequest {
   }];
   // Job keys to skip when materializing this run (repeatable, e.g. --exclude-job macos).
   repeated string exclude_jobs = 14 [(param) = {name: "exclude-job"}];
+  // Bypass SHA-keyed reuse of prior passing job results and run every job fresh.
+  bool fresh = 15;
+  // Optional git bundle for an unpushed local commit uploaded by the CLI.
+  bytes local_git_bundle = 16;
+  // Marks a run with uncommitted local state (ineligible for SHA-keyed reuse).
+  bool dirty = 17;
 }
 
 message ListCIRunsRequest {
@@ -9782,6 +9804,8 @@ message ListCIRunsRequest {
     default: "checkout_remote"
     hidden: true
   }];
+  // Optional git commit SHA (full or prefix) to filter runs by.
+  string sha = 6;
 }
 
 message ListCIRunsResponse {
@@ -10078,6 +10102,12 @@ message TriggerCIWorkflowRequest {
   }];
   // Additional job keys to exclude on this run (merged with the workflow's exclude_jobs).
   repeated string exclude_jobs = 11 [(param) = {name: "exclude-job"}];
+  // Bypass SHA-keyed reuse of prior passing job results and run every job fresh.
+  bool fresh = 12;
+  // Optional git bundle for an unpushed local commit uploaded by the CLI.
+  bytes local_git_bundle = 13;
+  // Marks a run with uncommitted local state (ineligible for SHA-keyed reuse).
+  bool dirty = 14;
 }
 
 message UnregisterCIWorkflowRequest {

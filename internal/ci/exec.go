@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/user"
@@ -70,6 +71,7 @@ type JobSpec struct {
 	ArtifactsDir    string                       `json:"artifacts_dir,omitempty"`
 	ArtifactBaseURL string                       `json:"artifact_base_url,omitempty"`
 	ArtifactToken   string                       `json:"artifact_token,omitempty"`
+	GitBundleURL    string                       `json:"git_bundle_url,omitempty"`
 }
 
 // NeedsContext carries an upstream DAG node's conclusion and hydrated outputs.
@@ -1073,12 +1075,23 @@ func (jr *jobRunner) runCheckout(ctx context.Context, with map[string]string) er
 		if out, err := runGit(ctx, checkoutDir, "remote", "add", "origin", repoURL); err != nil {
 			return fmt.Errorf("git remote add origin: %v (%s)", err, strings.TrimSpace(string(out)))
 		}
-		if err := retryGitOp(ctx, checkoutRetryBackoffs, func(attempt int, err error) {
-			jr.printf("[hotbed/ci/checkout] git fetch failed (attempt %d/%d): %v; retrying\n", attempt, len(checkoutRetryBackoffs)+1, err)
-		}, func() error {
-			return checkoutFetchAndSwitch(ctx, checkoutDir, repoURL, target, refBranch, explicitRef, fetchDepth)
-		}); err != nil {
-			return err
+		checkedOutFromBundle := false
+		if jr.spec.GitBundleURL != "" && isFullCommitSHA(target) {
+			if berr := jr.fetchAndCheckoutBundle(ctx, checkoutDir, target); berr == nil {
+				checkedOutFromBundle = true
+				jr.printf("[hotbed/ci/checkout] checked out unpushed commit %s from uploaded git bundle\n", target)
+			} else if strings.Contains(berr.Error(), "does not match requested SHA") {
+				return berr
+			}
+		}
+		if !checkedOutFromBundle {
+			if err := retryGitOp(ctx, checkoutRetryBackoffs, func(attempt int, err error) {
+				jr.printf("[hotbed/ci/checkout] git fetch failed (attempt %d/%d): %v; retrying\n", attempt, len(checkoutRetryBackoffs)+1, err)
+			}, func() error {
+				return checkoutFetchAndSwitch(ctx, checkoutDir, repoURL, target, refBranch, explicitRef, fetchDepth)
+			}); err != nil {
+				return err
+			}
 		}
 		jr.printf("[hotbed/ci/checkout] cloned %s into %s\n", repoURL, checkoutDir)
 	} else {
@@ -1088,15 +1101,36 @@ func (jr *jobRunner) runCheckout(ctx context.Context, with map[string]string) er
 			hasOrigin = true
 		}
 		if hasOrigin && (fetchDepth == "0" || (target != "" && gitHeadSHA(ctx, checkoutDir) != target)) {
-			if err := retryGitOp(ctx, checkoutRetryBackoffs, func(attempt int, err error) {
-				jr.printf("[hotbed/ci/checkout] git fetch failed (attempt %d/%d): %v; retrying\n", attempt, len(checkoutRetryBackoffs)+1, err)
-			}, func() error {
-				return checkoutFetchAndSwitch(ctx, checkoutDir, repoURL, target, refBranch, explicitRef, fetchDepth)
-			}); err != nil {
-				jr.printf("[hotbed/ci/checkout] git checkout %s skipped/warn: %v\n", target, err)
+			// If a local git bundle was attached for an unpushed pre-PR commit, try it first
+			// so we don't wait on a guaranteed-to-fail origin fetch.
+			checkedOutFromBundle := false
+			if jr.spec.GitBundleURL != "" && isFullCommitSHA(target) {
+				if berr := jr.fetchAndCheckoutBundle(ctx, checkoutDir, target); berr == nil {
+					checkedOutFromBundle = true
+					jr.printf("[hotbed/ci/checkout] checked out unpushed commit %s from uploaded git bundle\n", target)
+				} else if strings.Contains(berr.Error(), "does not match requested SHA") {
+					return berr
+				} else {
+					jr.printf("[hotbed/ci/checkout] git bundle fetch note: %v (falling back to origin)\n", berr)
+				}
+			}
+			if !checkedOutFromBundle {
+				if err := retryGitOp(ctx, checkoutRetryBackoffs, func(attempt int, err error) {
+					jr.printf("[hotbed/ci/checkout] git fetch failed (attempt %d/%d): %v; retrying\n", attempt, len(checkoutRetryBackoffs)+1, err)
+				}, func() error {
+					return checkoutFetchAndSwitch(ctx, checkoutDir, repoURL, target, refBranch, explicitRef, fetchDepth)
+				}); err != nil {
+					if isFullCommitSHA(target) {
+						return fmt.Errorf("git checkout target commit %s failed: %w", target, err)
+					}
+					jr.printf("[hotbed/ci/checkout] git checkout %s skipped/warn: %v\n", target, err)
+				}
 			}
 		} else if !hasOrigin && target != "" && gitHeadSHA(ctx, checkoutDir) != target {
-			if err := exec.CommandContext(ctx, "git", "-C", checkoutDir, "checkout", "--force", target).Run(); err != nil {
+			if out, err := runGit(ctx, checkoutDir, "checkout", "--force", target); err != nil {
+				if isFullCommitSHA(target) {
+					return fmt.Errorf("git checkout target commit %s failed: %v (%s)", target, err, strings.TrimSpace(string(out)))
+				}
 				jr.printf("[hotbed/ci/checkout] git checkout %s skipped/warn: %v\n", target, err)
 			}
 		}
@@ -1125,6 +1159,58 @@ func (jr *jobRunner) runCheckout(ctx context.Context, with map[string]string) er
 		if sha := gitHeadSHA(ctx, checkoutDir); sha != "" {
 			jr.setResolvedSHA(sha)
 		}
+	}
+	return nil
+}
+
+// fetchAndCheckoutBundle downloads a run-scoped git bundle (uploaded by `hotbed ci run`/`trigger`
+// for an unpushed local commit), fetches HEAD from it, verifies the commit SHA matches target
+// byte-for-byte, and detaches HEAD at target.
+func (jr *jobRunner) fetchAndCheckoutBundle(ctx context.Context, checkoutDir, target string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, jr.spec.GitBundleURL, nil)
+	if err != nil {
+		return err
+	}
+	if jr.spec.ArtifactToken != "" {
+		req.Header.Set("Authorization", "Bearer "+jr.spec.ArtifactToken)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("GET git bundle HTTP %d", resp.StatusCode)
+	}
+	bundleFile := filepath.Join(jr.tempDir, "local-commit.bundle")
+	f, err := os.Create(bundleFile)
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(f, resp.Body)
+	closeErr := f.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	// If the checkout lacks the bundle's prerequisite commits, fetch origin first.
+	if _, err := runGit(ctx, checkoutDir, "fetch", bundleFile, "HEAD"); err != nil {
+		_, _ = runGit(ctx, checkoutDir, "fetch", "origin")
+		if out, ferr := runGit(ctx, checkoutDir, "fetch", bundleFile, "HEAD"); ferr != nil {
+			return fmt.Errorf("git fetch bundle: %v (%s)", ferr, strings.TrimSpace(string(out)))
+		}
+	}
+	fetchedSHA, err := runGit(ctx, checkoutDir, "rev-parse", "FETCH_HEAD")
+	if err != nil {
+		return fmt.Errorf("resolve bundle FETCH_HEAD: %w", err)
+	}
+	if !strings.EqualFold(strings.TrimSpace(string(fetchedSHA)), strings.TrimSpace(target)) {
+		return fmt.Errorf("git bundle HEAD %s does not match requested SHA %s", strings.TrimSpace(string(fetchedSHA)), target)
+	}
+	if out, err := runGit(ctx, checkoutDir, "checkout", "--force", "--detach", target); err != nil {
+		return fmt.Errorf("git checkout %s from bundle: %v (%s)", target, err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }

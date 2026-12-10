@@ -1,0 +1,800 @@
+import { SELF } from "cloudflare:test";
+import { create } from "@bufbuild/protobuf";
+import {
+	createClient,
+	createContextValues,
+	type HandlerContext,
+	type Interceptor,
+} from "@connectrpc/connect";
+import { createFetchClient } from "@connectrpc/connect/protocol";
+import { createTransport } from "@connectrpc/connect/protocol-connect";
+import { describe, expect, it } from "vite-plus/test";
+import { signGitHubWebhookBody } from "../src/ci-github.ts";
+import { canonicalJson, computeJobSpecHashes, parseWorkflowPlan } from "../src/ci-yaml.ts";
+import { CALLER_KEY } from "../src/connect-adapter.ts";
+import type { ControllerContext } from "../src/context.ts";
+import {
+	CIRerunMode,
+	CIService,
+	ClusterService,
+	RerunCINodesRequestSchema,
+	StartCIRunRequestSchema,
+} from "../src/gen/hotbed/v1/hotbed_pb.ts";
+import { createCIService } from "../src/services/ci.ts";
+import type { WorkspaceHelpers } from "../src/services/workspaces.ts";
+import type {
+	CIBlobRow,
+	CIGithubWebhookRow,
+	CIJobRow,
+	CIRunRow,
+	CIWorkflowRow,
+} from "../src/store/ci.ts";
+
+const OWNER_TOKEN = "test-owner-secret";
+
+function makeFakeHandlerCtx(): HandlerContext {
+	const values = createContextValues().set(CALLER_KEY, {
+		role: "owner",
+		nodeId: "node-macbook",
+		hostname: "macbook",
+		login: "ramon",
+		userId: "user-ramon",
+		orgId: "default",
+		orgRole: "owner",
+		authMethod: "bearer",
+	});
+	return { values } as unknown as HandlerContext;
+}
+
+function makeClients() {
+	const authInterceptor: Interceptor = (next) => async (req) => {
+		req.header.set("Authorization", `Bearer ${OWNER_TOKEN}`);
+		req.header.set("X-Hotbed-Host", "macbook");
+		return next(req);
+	};
+	const transport = createTransport({
+		httpClient: createFetchClient((input, init) => SELF.fetch(input, init)),
+		baseUrl: "https://controller.test",
+		useBinaryFormat: true,
+		interceptors: [authInterceptor],
+		sendCompression: null,
+		acceptCompression: [],
+		compressMinBytes: 0,
+		readMaxBytes: 0xffffffff,
+		writeMaxBytes: 0xffffffff,
+	});
+	return {
+		cluster: createClient(ClusterService, transport),
+		ci: createClient(CIService, transport),
+	};
+}
+
+function makeMemoryR2() {
+	const objects = new Map<
+		string,
+		{
+			bytes: Uint8Array;
+			httpMetadata?: Record<string, string>;
+			customMetadata?: Record<string, string>;
+		}
+	>();
+	const bucket = {
+		async put(
+			key: string,
+			value: Uint8Array | ArrayBuffer | ReadableStream<Uint8Array> | string,
+			opts?: {
+				httpMetadata?: Record<string, string>;
+				customMetadata?: Record<string, string>;
+			},
+		) {
+			let bytes: Uint8Array;
+			if (value instanceof Uint8Array) {
+				bytes = new Uint8Array(value);
+			} else if (value instanceof ArrayBuffer) {
+				bytes = new Uint8Array(value);
+			} else if (typeof value === "string") {
+				bytes = new TextEncoder().encode(value);
+			} else {
+				const reader = value.getReader();
+				const chunks: Uint8Array[] = [];
+				let total = 0;
+				for (;;) {
+					const { done, value: ch } = await reader.read();
+					if (done) break;
+					chunks.push(ch);
+					total += ch.byteLength;
+				}
+				bytes = new Uint8Array(total);
+				let off = 0;
+				for (const ch of chunks) {
+					bytes.set(ch, off);
+					off += ch.byteLength;
+				}
+			}
+			objects.set(key, {
+				bytes,
+				httpMetadata: opts?.httpMetadata,
+				customMetadata: opts?.customMetadata,
+			});
+			return { key, size: bytes.byteLength };
+		},
+		async get(key: string) {
+			const hit = objects.get(key);
+			if (!hit) return null;
+			return {
+				key,
+				size: hit.bytes.byteLength,
+				httpMetadata: hit.httpMetadata,
+				customMetadata: hit.customMetadata,
+				body: new ReadableStream<Uint8Array>({
+					start(controller) {
+						controller.enqueue(new Uint8Array(hit.bytes));
+						controller.close();
+					},
+				}),
+				async arrayBuffer() {
+					return hit.bytes.slice().buffer;
+				},
+			};
+		},
+		async list(opts?: { prefix?: string; limit?: number }) {
+			const prefix = opts?.prefix ?? "";
+			const limit = opts?.limit ?? 1000;
+			const matching = [...objects.entries()]
+				.filter(([k]) => k.startsWith(prefix))
+				.sort(([a], [b]) => a.localeCompare(b))
+				.slice(0, limit);
+			return {
+				objects: matching.map(([key, v]) => ({
+					key,
+					size: v.bytes.byteLength,
+					uploaded: new Date(10_000),
+					customMetadata: v.customMetadata,
+				})),
+				truncated: false,
+				delimitedPrefixes: [],
+			};
+		},
+	} as unknown as R2Bucket;
+	return { bucket, objects };
+}
+
+function makeInMemoryCIHarness() {
+	let clock = 10_000;
+	const runs = new Map<string, CIRunRow>();
+	const jobs = new Map<string, CIJobRow>();
+	const blobs = new Map<string, CIBlobRow>();
+	const webhooks = new Map<string, CIGithubWebhookRow>();
+	const workflows = new Map<string, CIWorkflowRow>();
+	const stoppedCommands: Array<{ id: string; reason: string }> = [];
+	const releasedWorkspaces: string[] = [];
+	const endedSessions: Array<{ id: string; reason: string }> = [];
+	const r2 = makeMemoryR2();
+
+	const ctrl = {
+		clusterId: "cluster-test",
+		orgId: "default",
+		now: () => {
+			clock += 10;
+			return clock;
+		},
+		waitUntil: () => {},
+		releaseWorkspace: async (wsId: string) => {
+			releasedWorkspaces.push(wsId);
+		},
+		endSession: async (sessId: string, reason: string) => {
+			endedSessions.push({ id: sessId, reason });
+		},
+		store: {
+			meta: {
+				get: () => "https://hotbed.test",
+				set: () => {},
+			},
+			projects: {
+				list: () => [{ name: "demo", repos: ["https://github.com/acme/demo.git"] }],
+				get: () => ({ name: "demo", repos: ["https://github.com/acme/demo.git"] }),
+			},
+			repos: {
+				list: () => [],
+				byUrl: () => undefined,
+			},
+			fleet: {
+				list: () => [],
+			},
+			sessions: {
+				tryGet: () => undefined,
+				start: () => {},
+				touch: () => {},
+			},
+			workspaces: {
+				get: (wsId: string) => ({ id: wsId, session: `sess-${wsId}` }),
+			},
+			secrets: {
+				valuesForProject: () => ({}),
+			},
+			daemonLogs: {
+				log: () => {},
+			},
+			ci: {
+				insertRun: (row: CIRunRow) => {
+					runs.set(row.id, { ...row });
+				},
+				getRun: (id: string) => {
+					const r = runs.get(id);
+					if (!r) throw new Error(`run ${id} not found`);
+					return { ...r };
+				},
+				tryGetRun: (id: string) => {
+					const r = runs.get(id);
+					return r ? { ...r } : undefined;
+				},
+				updateRun: (id: string, patch: Partial<CIRunRow>) => {
+					const cur = runs.get(id);
+					if (cur) Object.assign(cur, patch);
+				},
+				listRuns: (project: string, limit: number, sha = "") => {
+					const normSha = sha.trim().toLowerCase();
+					return [...runs.values()]
+						.filter(
+							(r) =>
+								(!project || r.project === project) &&
+								(!normSha || r.sha.toLowerCase().startsWith(normSha)),
+						)
+						.sort((a, b) => b.createdAt - a.createdAt)
+						.slice(0, limit || 50)
+						.map((r) => ({ ...r }));
+				},
+				upsertJob: (row: CIJobRow) => {
+					jobs.set(row.id, { ...row });
+				},
+				listJobs: (runId: string) =>
+					[...jobs.values()]
+						.filter((j) => j.runId === runId)
+						.sort((a, b) => (a.layer !== b.layer ? a.layer - b.layer : a.id.localeCompare(b.id)))
+						.map((j) => ({ ...j })),
+				updateJob: (id: string, patch: Partial<CIJobRow>) => {
+					const cur = jobs.get(id);
+					if (cur) Object.assign(cur, patch);
+				},
+				findReusablePassingJob: (project: string, repo: string, sha: string, specHash: string) => {
+					const normSha = sha.trim().toLowerCase();
+					const matches = [...jobs.values()]
+						.filter((j) => {
+							if (j.status !== "completed" || j.conclusion !== "success") return false;
+							if (!j.reusable || j.sha.toLowerCase() !== normSha || j.specHash !== specHash)
+								return false;
+							const r = runs.get(j.runId);
+							return Boolean(r && r.project === project && r.repo === repo && r.clean);
+						})
+						.sort((a, b) => b.endedAt - a.endedAt);
+					return matches[0] ? { ...matches[0] } : undefined;
+				},
+				findActiveCleanRunForSHA: (
+					project: string,
+					repo: string,
+					workflowName: string,
+					sha: string,
+				) => {
+					const normSha = sha.trim().toLowerCase();
+					const matches = [...runs.values()]
+						.filter(
+							(r) =>
+								r.project === project &&
+								r.repo === repo &&
+								r.workflowName === workflowName &&
+								r.sha.toLowerCase() === normSha &&
+								r.clean &&
+								(r.status === "queued" || r.status === "running"),
+						)
+						.sort((a, b) => b.createdAt - a.createdAt);
+					return matches[0] ? { ...matches[0] } : undefined;
+				},
+				listRunJobCounts: (runIds: string[]) => {
+					const out = new Map<
+						string,
+						{ total: number; completed: number; running: number; failed: number; reused: number }
+					>();
+					for (const id of runIds) {
+						const c = { total: 0, completed: 0, running: 0, failed: 0, reused: 0 };
+						for (const j of jobs.values()) {
+							if (j.runId !== id) continue;
+							c.total++;
+							if (j.status === "completed") c.completed++;
+							if (j.status === "running") c.running++;
+							if (j.conclusion === "failure") c.failed++;
+							if (j.reusedFromJobId) c.reused++;
+						}
+						out.set(id, c);
+					}
+					return out;
+				},
+				upsertBlob: (row: CIBlobRow) => {
+					blobs.set(row.objectKey, { ...row });
+				},
+				listRunBlobs: (runId: string) => [...blobs.values()].filter((b) => b.runId === runId),
+				recentCompletedRunDurations: () => [],
+				recentCompletedJobDurations: () => [],
+				tryGetWebhook: (id: string) => webhooks.get(id),
+				updateWebhook: (id: string, patch: Partial<CIGithubWebhookRow>) => {
+					const cur = webhooks.get(id);
+					if (cur) Object.assign(cur, patch);
+				},
+				listWorkflows: (project: string) =>
+					[...workflows.values()].filter((w) => !project || w.project === project),
+				updateWorkflow: (id: string, patch: Partial<CIWorkflowRow>) => {
+					const cur = workflows.get(id);
+					if (cur) Object.assign(cur, patch);
+				},
+				findRunByDeliveryId: (deliveryId: string) =>
+					[...runs.values()].find((r) => r.githubDeliveryId === deliveryId),
+				activeRunsForPR: (project: string, workflowName: string, prNumber: number) =>
+					[...runs.values()].filter(
+						(r) =>
+							r.project === project &&
+							r.workflowName === workflowName &&
+							r.githubPrNumber === prNumber &&
+							(r.status === "queued" || r.status === "running"),
+					),
+			},
+		},
+	} as unknown as ControllerContext;
+
+	const ws = {
+		stopCommandInternal: async (req: { id: string; reason: string }) => {
+			stoppedCommands.push({ id: req.id, reason: req.reason });
+			return {};
+		},
+	} as unknown as WorkspaceHelpers;
+
+	const service = createCIService(ctrl, ws, r2.bucket, "test-artifact-secret");
+	return {
+		...service,
+		runs,
+		jobs,
+		webhooks,
+		workflows,
+		r2,
+		stoppedCommands,
+		releasedWorkspaces,
+		endedSessions,
+	};
+}
+
+describe("computeJobSpecHashes (Merkle DAG job identity)", () => {
+	it("is invariant to cosmetic job name changes and unrelated matrix additions, but propagates upstream edits", async () => {
+		const baseYaml = `
+name: CI
+on: [push, pull_request]
+env:
+  GO_ENV: prod
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-24.04
+    steps:
+      - run: go vet ./...
+  build:
+    name: Build
+    runs-on: ubuntu-24.04
+    steps:
+      - run: go build ./...
+  test:
+    needs: build
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        slot: [a, b]
+    steps:
+      - run: go test -run \${{ matrix.slot }} ./...
+`;
+		const cosmeticYaml = baseYaml
+			.replace("name: Lint", "name: Static Lint (renamed)")
+			.replace("slot: [a, b]", "slot: [a, b, c]");
+
+		const upstreamChangedYaml = baseYaml.replace("go build ./...", "go build -tags extra ./...");
+
+		const hBase = await computeJobSpecHashes(parseWorkflowPlan(baseYaml));
+		const hCosmetic = await computeJobSpecHashes(parseWorkflowPlan(cosmeticYaml));
+		const hUpstream = await computeJobSpecHashes(parseWorkflowPlan(upstreamChangedYaml));
+
+		const emptyKey = (k: string) => `${k}\0${canonicalJson({})}`;
+		const matKey = (k: string, slot: string) => `${k}\0${canonicalJson({ slot })}`;
+
+		// Cosmetic rename & added matrix leg 'c' must NOT invalidate lint, build, or test(a)/test(b).
+		expect(hCosmetic.get(emptyKey("lint"))).toBe(hBase.get(emptyKey("lint")));
+		expect(hCosmetic.get(emptyKey("build"))).toBe(hBase.get(emptyKey("build")));
+		expect(hCosmetic.get(matKey("test", "a"))).toBe(hBase.get(matKey("test", "a")));
+		expect(hCosmetic.get(matKey("test", "b"))).toBe(hBase.get(matKey("test", "b")));
+		expect(hCosmetic.get(matKey("test", "c"))).toBeTruthy();
+		expect(hCosmetic.get(matKey("test", "c"))).not.toBe(hCosmetic.get(matKey("test", "a")));
+
+		// Editing `build` invalidates `build` and downstream `test`, but leaves independent `lint` untouched.
+		expect(hUpstream.get(emptyKey("lint"))).toBe(hBase.get(emptyKey("lint")));
+		expect(hUpstream.get(emptyKey("build"))).not.toBe(hBase.get(emptyKey("build")));
+		expect(hUpstream.get(matKey("test", "a"))).not.toBe(hBase.get(matKey("test", "a")));
+	});
+});
+
+describe("SHA-keyed CI reuse and safe mid-run reruns", () => {
+	const shaA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+	const shaB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+	const wfYaml = `
+name: CI
+on: [push, pull_request]
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo build
+  test:
+    needs: build
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        slot: [a, b, c]
+    steps:
+      - run: echo test \${{ matrix.slot }}
+  deploy:
+    needs: test
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo deploy
+`;
+
+	it("reuses clean passing jobs across runs for the same SHA, copies R2 artifacts, and respects --fresh/dirty/env/schedule", async () => {
+		const h = makeInMemoryCIHarness();
+
+		// 1. Clean pre-PR run on shaA with a local git bundle.
+		const run1 = await h.impl.startCIRun(
+			create(StartCIRunRequestSchema, {
+				project: "demo",
+				repo: "demo",
+				workflowYaml: wfYaml,
+				workflowFile: ".github/workflows/ci.yml",
+				sha: shaA,
+				ref: "refs/heads/feat/sha",
+				event: "workflow_dispatch",
+				localGitBundle: new Uint8Array([1, 2, 3, 4]),
+			}),
+			makeFakeHandlerCtx(),
+		);
+		const run1Id = run1.id!;
+		expect(run1.clean).toBe(true);
+		expect(run1.jobsReused).toBe(0);
+		expect(h.runs.get(run1Id)?.bundleObjectKey).toContain("__git_bundle__.tar");
+
+		// Simulate build + test-0..2 + deploy all completing successfully with outputs and an R2 artifact.
+		for (const j of h.jobs.values()) {
+			if (j.runId !== run1Id) continue;
+			j.status = "completed";
+			j.conclusion = "success";
+			j.durationMs = 1500;
+			j.endedAt = 20_000;
+			if (j.jobKey === "build") {
+				j.outputsJson = JSON.stringify({ binary_sha: "deadbeef" });
+			}
+		}
+		h.runs.get(run1Id)!.status = "completed";
+		h.runs.get(run1Id)!.conclusion = "success";
+		await h.r2.bucket.put(
+			`_ci/cluster-test/artifacts/${run1Id}/dist.tar`,
+			new Uint8Array([9, 8, 7]),
+		);
+
+		// 2. Full reuse: a PR run for the same SHA & identical YAML completes immediately with 100% reuse.
+		const run2 = await h.impl.startCIRun(
+			create(StartCIRunRequestSchema, {
+				project: "demo",
+				repo: "demo",
+				workflowYaml: wfYaml,
+				workflowFile: ".github/workflows/ci.yml",
+				sha: shaA,
+				ref: "refs/pull/12/head",
+				event: "pull_request",
+			}),
+			makeFakeHandlerCtx(),
+		);
+		expect(run2.status).toBe("completed");
+		expect(run2.conclusion).toBe("success");
+		expect(run2.jobsTotal).toBe(5);
+		expect(run2.jobsReused).toBe(5);
+		const run2Jobs = [...h.jobs.values()].filter((j) => j.runId === run2.id);
+		expect(run2Jobs.every((j) => j.reusedFromRunId === run1.id)).toBe(true);
+		expect(run2Jobs.find((j) => j.jobKey === "build")?.outputsJson).toContain("deadbeef");
+
+		// 3. Partial reuse: edit `deploy` step -> build + test(a,b,c) are reused, deploy runs, R2 artifact copied (not __git_bundle__).
+		const editedYaml = wfYaml.replace("echo deploy", "echo deploy-v2");
+		const run3 = await h.impl.startCIRun(
+			create(StartCIRunRequestSchema, {
+				project: "demo",
+				repo: "demo",
+				workflowYaml: editedYaml,
+				workflowFile: ".github/workflows/ci.yml",
+				sha: shaA,
+				ref: "refs/pull/12/head",
+				event: "pull_request",
+			}),
+			makeFakeHandlerCtx(),
+		);
+		expect(run3.status).toBe("running");
+		expect(run3.jobsTotal).toBe(5);
+		expect(run3.jobsReused).toBe(4);
+		const run3Deploy = [...h.jobs.values()].find(
+			(j) => j.runId === run3.id && j.jobKey === "deploy",
+		);
+		expect(run3Deploy?.status).toBe("queued");
+		expect(run3Deploy?.reusedFromRunId).toBe("");
+		expect(h.r2.objects.has(`_ci/cluster-test/artifacts/${run3.id}/dist.tar`)).toBe(true);
+		expect(h.r2.objects.has(`_ci/cluster-test/artifacts/${run3.id}/__git_bundle__.tar`)).toBe(
+			false,
+		);
+
+		// 4. --fresh bypasses reuse completely.
+		const runFresh = await h.impl.startCIRun(
+			create(StartCIRunRequestSchema, {
+				project: "demo",
+				repo: "demo",
+				workflowYaml: wfYaml,
+				sha: shaA,
+				fresh: true,
+			}),
+			makeFakeHandlerCtx(),
+		);
+		expect(runFresh.status).toBe("running");
+		expect(runFresh.jobsReused).toBe(0);
+
+		// 5. Dirty, custom-env, and schedule runs are marked clean=false / reusable=0 and never seed reuse.
+		const dirtyRun = await h.impl.startCIRun(
+			create(StartCIRunRequestSchema, {
+				project: "demo",
+				repo: "demo",
+				workflowYaml: wfYaml,
+				sha: shaB,
+				dirty: true,
+			}),
+			makeFakeHandlerCtx(),
+		);
+		const customEnvRun = await h.impl.startCIRun(
+			create(StartCIRunRequestSchema, {
+				project: "demo",
+				repo: "demo",
+				workflowYaml: wfYaml,
+				sha: shaB,
+				env: ["DEBUG=1"],
+			}),
+			makeFakeHandlerCtx(),
+		);
+		const schedRun = await h.impl.startCIRun(
+			create(StartCIRunRequestSchema, {
+				project: "demo",
+				repo: "demo",
+				workflowYaml: wfYaml,
+				sha: shaB,
+				event: "schedule",
+			}),
+			makeFakeHandlerCtx(),
+		);
+		for (const r of [dirtyRun, customEnvRun, schedRun]) {
+			expect(r.clean).toBe(false);
+			for (const j of h.jobs.values()) {
+				if (j.runId === r.id) {
+					expect(j.reusable).toBe(0);
+					j.status = "completed";
+					j.conclusion = "success";
+					j.endedAt = 30_000;
+				}
+			}
+		}
+		// Clean run on shaB must NOT reuse any of those non-reusable runs!
+		const cleanB = await h.impl.startCIRun(
+			create(StartCIRunRequestSchema, {
+				project: "demo",
+				repo: "demo",
+				workflowYaml: wfYaml,
+				sha: shaB,
+				event: "pull_request",
+			}),
+			makeFakeHandlerCtx(),
+		);
+		expect(cleanB.clean).toBe(true);
+		expect(cleanB.jobsReused).toBe(0);
+	});
+
+	it("safely reruns failed or targeted jobs mid-run without clobbering running/queued/passed siblings", async () => {
+		const h = makeInMemoryCIHarness();
+		const run = await h.impl.startCIRun(
+			create(StartCIRunRequestSchema, {
+				project: "demo",
+				repo: "demo",
+				workflowYaml: wfYaml,
+				sha: shaA,
+			}),
+			makeFakeHandlerCtx(),
+		);
+
+		// Put run into an active mid-run state:
+		// - build: completed / success
+		// - test-0: completed / failure
+		// - test-1: running (cmd-test-1, ws-test-1)
+		// - test-2: completed / success
+		// - deploy: queued (waiting on test)
+		const buildJob = h.jobs.get(`${run.id}/build`)!;
+		buildJob.status = "completed";
+		buildJob.conclusion = "success";
+
+		const test0 = h.jobs.get(`${run.id}/test-0`)!;
+		test0.status = "completed";
+		test0.conclusion = "failure";
+		test0.errorMsg = "flaky timeout";
+
+		const test1 = h.jobs.get(`${run.id}/test-1`)!;
+		test1.status = "running";
+		test1.commandId = "cmd-test-1";
+		test1.workspaceId = "ws-test-1";
+
+		const test2 = h.jobs.get(`${run.id}/test-2`)!;
+		test2.status = "completed";
+		test2.conclusion = "success";
+
+		// 1. Rerun FAILED mid-run: ONLY test-0 resets; test-1 keeps running, test-2 stays passed, deploy stays queued!
+		await h.impl.rerunCINodes(
+			create(RerunCINodesRequestSchema, {
+				runId: run.id,
+				mode: CIRerunMode.CI_RERUN_MODE_FAILED,
+			}),
+			makeFakeHandlerCtx(),
+		);
+		expect(h.jobs.get(`${run.id}/test-0`)).toMatchObject({
+			status: "queued",
+			attempt: 2,
+			conclusion: "",
+		});
+		expect(h.jobs.get(`${run.id}/test-1`)).toMatchObject({
+			status: "running",
+			attempt: 1,
+			commandId: "cmd-test-1",
+			workspaceId: "ws-test-1",
+		});
+		expect(h.jobs.get(`${run.id}/test-2`)).toMatchObject({
+			status: "completed",
+			conclusion: "success",
+			attempt: 1,
+		});
+		expect(h.jobs.get(`${run.id}/build`)).toMatchObject({
+			status: "completed",
+			conclusion: "success",
+			attempt: 1,
+		});
+		expect(h.jobs.get(`${run.id}/deploy`)).toMatchObject({ status: "queued", attempt: 1 });
+		expect(h.stoppedCommands).toHaveLength(0);
+		expect(h.releasedWorkspaces).toHaveLength(0);
+
+		// 2. Explicitly rerun the STILL-RUNNING job test-1 with custom --env DEBUG=1:
+		// must stop cmd-test-1, release ws-test-1, bump attempt to 2, and mark reusable=0.
+		await h.impl.rerunCINodes(
+			create(RerunCINodesRequestSchema, {
+				runId: run.id,
+				mode: CIRerunMode.CI_RERUN_MODE_SINGLE,
+				jobId: `${run.id}/test-1`,
+				env: ["DEBUG=1"],
+			}),
+			makeFakeHandlerCtx(),
+		);
+		expect(h.stoppedCommands).toEqual([
+			{ id: "cmd-test-1", reason: `CI node rerun (${run.id}/test-1)` },
+		]);
+		expect(h.releasedWorkspaces).toEqual(["ws-test-1"]);
+		expect(h.jobs.get(`${run.id}/test-1`)).toMatchObject({
+			status: "queued",
+			attempt: 2,
+			commandId: "",
+			workspaceId: "",
+			reusable: 0,
+		});
+		// Sibling test-2 is still untouched!
+		expect(h.jobs.get(`${run.id}/test-2`)).toMatchObject({
+			status: "completed",
+			conclusion: "success",
+			attempt: 1,
+		});
+	});
+});
+
+describe("ControllerDO SHA adoption and --sha filtering", () => {
+	it("adopts an active clean pre-PR run on pull_request webhook and filters runs by --sha prefix", async () => {
+		const { cluster, ci } = makeClients();
+		const proj = `sha-adopt-${crypto.randomUUID().slice(0, 6)}`;
+
+		await cluster.addProject({
+			name: proj,
+			repos: ["https://github.com/acme/adopt.git"],
+		});
+
+		const wfYaml = `name: Adopt CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo ok
+`;
+		await ci.registerCIWorkflow({
+			project: proj,
+			name: "adopt-ci",
+			workflowFile: ".github/workflows/ci.yml",
+			workflowYaml: wfYaml,
+		});
+
+		const created = await ci.createCIWebhook({
+			project: proj,
+			githubRepo: "acme/adopt",
+			reportMode: "none",
+		});
+		const wh = created.webhook!;
+
+		const sha = "c0ffee1234567890c0ffee1234567890c0ffee12";
+		// Agent runs CI interactively BEFORE pushing/opening PR.
+		const prePrRun = await ci.startCIRun({
+			project: proj,
+			workflowYaml: wfYaml,
+			workflowFile: ".github/workflows/ci.yml",
+			sha,
+			ref: "refs/heads/feat/adopt",
+			event: "workflow_dispatch",
+		});
+		expect(prePrRun.clean).toBe(true);
+		expect(prePrRun.githubPrNumber).toBe(0);
+
+		// Oversized local bundle (> 16 MiB) is rejected cleanly.
+		await expect(
+			ci.startCIRun({
+				project: proj,
+				workflowYaml: wfYaml,
+				sha,
+				localGitBundle: new Uint8Array(16 * 1024 * 1024 + 1),
+			}),
+		).rejects.toThrow(/exceeds maximum/);
+
+		// PR opens with the exact same SHA -> webhook adopts the in-flight pre-PR run instead of creating a duplicate!
+		const payload = JSON.stringify({
+			action: "opened",
+			number: 99,
+			repository: { full_name: "acme/adopt" },
+			sender: { login: "ramon" },
+			pull_request: {
+				number: 99,
+				head: { sha, ref: "feat/adopt", repo: { full_name: "acme/adopt" } },
+				base: { ref: "main", repo: { full_name: "acme/adopt" } },
+			},
+		});
+		const sig = await signGitHubWebhookBody(created.secret, payload);
+		const res = await SELF.fetch(wh.webhookUrl, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				"X-GitHub-Event": "pull_request",
+				"X-GitHub-Delivery": "deliv-adopt-1",
+				"X-Hub-Signature-256": sig,
+			},
+			body: payload,
+		});
+		expect(res.status).toBe(200);
+		const body = (await res.json()) as { triggeredRuns: string[] };
+		expect(body.triggeredRuns).toEqual([prePrRun.id]);
+
+		// Verify run now carries PR #99 and webhook linkage, and only 1 run exists for this SHA.
+		const listedByPrefix = await ci.listCIRuns({ project: proj, sha: "c0ffee12" });
+		expect(listedByPrefix.runs).toHaveLength(1);
+		expect(listedByPrefix.runs[0].id).toBe(prePrRun.id);
+		expect(listedByPrefix.runs[0].githubPrNumber).toBe(99);
+		expect(listedByPrefix.runs[0].webhookId).toBe(wh.id);
+		expect(listedByPrefix.runs[0].githubRepo).toBe("acme/adopt");
+
+		const listedMismatch = await ci.listCIRuns({ project: proj, sha: "deadbeef" });
+		expect(listedMismatch.runs).toHaveLength(0);
+	}, 30_000);
+});

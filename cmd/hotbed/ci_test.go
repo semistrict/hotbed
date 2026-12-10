@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -232,5 +233,80 @@ jobs:
 	c.ok(&removed, "ci", "webhook", "rm", wh.GetId())
 	if removed.GetId() != wh.GetId() {
 		t.Fatalf("ci webhook rm = %v", &removed)
+	}
+}
+
+func TestCILocalSHADetectionBundleAndFilter(t *testing.T) {
+	t.Parallel()
+	c := newControllerOnly(t)
+	c.ok(nil, "project", "add", "localci", "--repo", "https://github.com/acme/localci.git")
+
+	repoDir := t.TempDir()
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("init", "-q", "-b", "feat/pre-pr")
+	runGit("remote", "add", "origin", "https://github.com/acme/localci.git")
+	wfPath := filepath.Join(repoDir, ".github", "workflows", "ci.yml")
+	if err := os.MkdirAll(filepath.Dir(wfPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wfYAML := `name: Local CI
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo ok
+`
+	if err := os.WriteFile(wfPath, []byte(wfYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("commit", "-q", "-m", "unpushed pre-PR commit")
+	headSHA := runGit("rev-parse", "HEAD")
+
+	c.chdir(repoDir)
+
+	// Clean checkout with unpushed commit: PrepareLocalCIRun attaches HEAD SHA, branch ref, and bundle.
+	var cleanRun pb.CIRun
+	c.ok(&cleanRun, "ci", "run", "-p", "localci", "--workflow", wfPath)
+	if cleanRun.GetSha() != headSHA {
+		t.Fatalf("cleanRun.Sha = %q, want %q", cleanRun.GetSha(), headSHA)
+	}
+	if cleanRun.GetRef() != "refs/heads/feat/pre-pr" {
+		t.Fatalf("cleanRun.Ref = %q, want refs/heads/feat/pre-pr", cleanRun.GetRef())
+	}
+	if !cleanRun.GetClean() {
+		t.Fatalf("expected cleanRun.Clean=true")
+	}
+
+	// Filter runs by --sha prefix.
+	var bySha pb.ListCIRunsResponse
+	c.ok(&bySha, "ci", "ls", "-p", "localci", "--sha", headSHA[:10])
+	if len(bySha.GetRuns()) != 1 || bySha.GetRuns()[0].GetId() != cleanRun.GetId() {
+		t.Fatalf("ci ls --sha = %v, want [%s]", &bySha, cleanRun.GetId())
+	}
+
+	// Dirty working tree: PrepareLocalCIRun refuses to attach the clean local SHA.
+	if err := os.WriteFile(filepath.Join(repoDir, "dirty.txt"), []byte("uncommitted\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var dirtyRun pb.CIRun
+	c.ok(&dirtyRun, "ci", "run", "-p", "localci", "--workflow", wfPath)
+	if dirtyRun.GetSha() != "" {
+		t.Fatalf("dirty working tree should not attach local SHA, got %q", dirtyRun.GetSha())
 	}
 }

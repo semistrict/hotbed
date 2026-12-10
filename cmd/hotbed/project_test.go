@@ -530,6 +530,8 @@ func TestSetupStepsReminder(t *testing.T) {
 		"HOTBED_REAPI_ADDRESS",
 		"-strict_remote",
 		"hotbed reapi status",
+		"CI (SHA-keyed & mid-run reruns):",
+		"hotbed ci rerun-node",
 	} {
 		if !strings.Contains(stdout, want) {
 			t.Errorf("session start (plain) missing reminder %q in %q", want, stdout)

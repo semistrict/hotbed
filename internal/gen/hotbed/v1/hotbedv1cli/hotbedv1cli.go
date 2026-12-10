@@ -30,6 +30,10 @@ type Hooks interface {
 	PinReviewedVersion(ctx context.Context, c *apicmd.Call, req *v1.RequestReviewRequest) error
 	// PollCursor fills in a field (poll).
 	PollCursor(ctx context.Context, c *apicmd.Call, req *v1.PollRequest) (int64, error)
+	// PrepareLocalCIRun runs before ci run, and may change its request.
+	PrepareLocalCIRun(ctx context.Context, c *apicmd.Call, req *v1.StartCIRunRequest) error
+	// PrepareLocalCITrigger runs before ci trigger, and may change its request.
+	PrepareLocalCITrigger(ctx context.Context, c *apicmd.Call, req *v1.TriggerCIWorkflowRequest) error
 	// Priority reads a param's text (schedule add).
 	Priority(ctx context.Context, c *apicmd.Call, text string) (int32, error)
 	// Prompt reads the JSON of question edit, question revise.
@@ -77,6 +81,12 @@ func Table(h Hooks) apicmd.Hooks {
 	}
 	t.Fields["PollCursor"] = func(ctx context.Context, c *apicmd.Call, req proto.Message) (any, error) {
 		return h.PollCursor(ctx, c, req.(*v1.PollRequest))
+	}
+	t.Before["PrepareLocalCIRun"] = func(ctx context.Context, c *apicmd.Call, req proto.Message) error {
+		return h.PrepareLocalCIRun(ctx, c, req.(*v1.StartCIRunRequest))
+	}
+	t.Before["PrepareLocalCITrigger"] = func(ctx context.Context, c *apicmd.Call, req proto.Message) error {
+		return h.PrepareLocalCITrigger(ctx, c, req.(*v1.TriggerCIWorkflowRequest))
 	}
 	t.Parse["Priority"] = func(ctx context.Context, c *apicmd.Call, text string) (any, error) {
 		return h.Priority(ctx, c, text)

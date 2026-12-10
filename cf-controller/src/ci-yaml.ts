@@ -21,6 +21,7 @@ export interface ParsedWorkflowJob {
 	timeoutMinutes: number;
 	layer: number;
 	matrixCombos: Array<Record<string, string>>;
+	rawJob: Record<string, unknown>;
 }
 
 export interface ParsedWorkflow {
@@ -28,6 +29,87 @@ export interface ParsedWorkflow {
 	triggers: ParsedWorkflowTriggers;
 	jobOrder: string[];
 	jobs: Map<string, ParsedWorkflowJob>;
+	workflowEnv: unknown;
+	workflowDefaults: unknown;
+}
+
+/** Deterministic canonical JSON serialization with sorted object keys. */
+export function canonicalJson(val: unknown): string {
+	if (val === null || typeof val !== "object") {
+		return JSON.stringify(val);
+	}
+	if (Array.isArray(val)) {
+		return `[${val.map((v) => canonicalJson(v)).join(",")}]`;
+	}
+	const obj = val as Record<string, unknown>;
+	const keys = Object.keys(obj).sort();
+	const parts: string[] = [];
+	for (const k of keys) {
+		if (obj[k] === undefined) continue;
+		parts.push(`${JSON.stringify(k)}:${canonicalJson(obj[k])}`);
+	}
+	return `{${parts.join(",")}}`;
+}
+
+/**
+ * Computes a Merkle-DAG SHA-256 spec hash for every expanded `(jobKey, matrixCombo)` cell.
+ * Key format in the returned map: `${jobKey}\0${canonicalJson(matrixCombo)}`.
+ *
+ * Includes workflow-level `env`/`defaults`, the job's execution fields (omitting cosmetic `name`
+ * and `strategy` so adding a new matrix leg doesn't invalidate sibling legs), the expanded
+ * `matrixCombo` and interpolated `runs-on`, plus the sorted spec hashes of all upstream `needs:`
+ * cells (so modifying an upstream build job invalidates downstream test jobs).
+ */
+export async function computeJobSpecHashes(plan: ParsedWorkflow): Promise<Map<string, string>> {
+	const enc = new TextEncoder();
+	const sha256Hex = async (input: string): Promise<string> => {
+		const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(input)));
+		let hex = "";
+		for (let i = 0; i < 16; i++) {
+			hex += digest[i].toString(16).padStart(2, "0");
+		}
+		return hex;
+	};
+
+	// Sort job keys by topological layer so upstream needs hashes are computed first.
+	const byLayer = [...plan.jobOrder].sort(
+		(a, b) => (plan.jobs.get(a)?.layer ?? 0) - (plan.jobs.get(b)?.layer ?? 0),
+	);
+	const cellHashes = new Map<string, string>();
+	const jobAggregateHashes = new Map<string, string>();
+
+	for (const key of byLayer) {
+		const job = plan.jobs.get(key)!;
+		const strippedJob: Record<string, unknown> = {};
+		for (const [k, v] of Object.entries(job.rawJob)) {
+			if (k === "name" || k === "strategy" || k === "runs-on") continue;
+			strippedJob[k] = v;
+		}
+		const upstreamHashes = [...job.needs]
+			.sort()
+			.map((dep) => `${dep}:${jobAggregateHashes.get(dep) ?? ""}`);
+
+		const legDigests: string[] = [];
+		for (const combo of job.matrixCombos) {
+			const resolvedRunsOn = job.runsOn.map((r) =>
+				interpolateMatrixExpr(r, combo, job.matrixCombos.length),
+			);
+			const payload = canonicalJson({
+				v: 1,
+				workflowEnv: plan.workflowEnv ?? null,
+				workflowDefaults: plan.workflowDefaults ?? null,
+				job: strippedJob,
+				runsOn: resolvedRunsOn,
+				matrix: combo,
+				upstream: upstreamHashes,
+			});
+			const h = await sha256Hex(payload);
+			cellHashes.set(`${key}\0${canonicalJson(combo)}`, h);
+			legDigests.push(h);
+		}
+		jobAggregateHashes.set(key, await sha256Hex(legDigests.sort().join(",")));
+	}
+	return cellHashes;
 }
 
 /**
@@ -96,6 +178,7 @@ export function parseWorkflowPlan(rawYaml: string, fallbackName = "workflow"): P
 			timeoutMinutes,
 			layer: 0,
 			matrixCombos,
+			rawJob: jMap,
 		});
 	}
 
@@ -125,7 +208,14 @@ export function parseWorkflowPlan(rawYaml: string, fallbackName = "workflow"): P
 	};
 	for (const k of jobOrder) dfs(k);
 
-	return { name, triggers, jobOrder, jobs };
+	return {
+		name,
+		triggers,
+		jobOrder,
+		jobs,
+		workflowEnv: rootMap.env ?? null,
+		workflowDefaults: rootMap.defaults ?? null,
+	};
 }
 
 function parseTimeoutMinutes(raw: unknown): number {

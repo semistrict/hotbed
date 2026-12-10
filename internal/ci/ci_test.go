@@ -6,6 +6,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -677,5 +679,126 @@ func TestRetryGitOp(t *testing.T) {
 	}
 	if cancelledAttempts != 1 {
 		t.Fatalf("cancelledAttempts = %d, want 1 (no retry after ctx cancel)", cancelledAttempts)
+	}
+}
+
+func TestExecuteJobWithGitBundleURL(t *testing.T) {
+	originDir, baseSHA, _ := makeTestGitRepo(t)
+	// Clone at baseSHA into the simulated CI job workdir (as a pre-warmed base image would have).
+	workDir := filepath.Join(t.TempDir(), "work")
+	if out, err := exec.Command("git", "clone", "-q", originDir, workDir).CombinedOutput(); err != nil {
+		t.Fatalf("git clone: %v\n%s", err, out)
+	}
+	if out, err := exec.Command("git", "-C", workDir, "checkout", "-q", baseSHA).CombinedOutput(); err != nil {
+		t.Fatalf("git checkout base: %v\n%s", err, out)
+	}
+
+	// Create a new unpushed commit in a separate local checkout and bundle it against baseSHA.
+	localDir := filepath.Join(t.TempDir(), "local")
+	if out, err := exec.Command("git", "clone", "-q", originDir, localDir).CombinedOutput(); err != nil {
+		t.Fatalf("git clone local: %v\n%s", err, out)
+	}
+	runLocal := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", localDir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runLocal("checkout", "-q", "-b", "feat/unpushed", baseSHA)
+	if err := os.WriteFile(filepath.Join(localDir, "pre_pr.txt"), []byte("from-bundle\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runLocal("add", "pre_pr.txt")
+	runLocal("commit", "-q", "-m", "unpushed pre-PR change")
+	unpushedSHA := runLocal("rev-parse", "HEAD")
+
+	bundlePath := filepath.Join(t.TempDir(), "commit.bundle")
+	runLocal("bundle", "create", bundlePath, "HEAD", "^"+baseSHA)
+	bundleBytes, err := os.ReadFile(bundlePath)
+	if err != nil {
+		t.Fatalf("read bundle: %v", err)
+	}
+
+	const wantToken = "ci-art-test-token"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+wantToken {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write(bundleBytes)
+	}))
+	defer srv.Close()
+
+	wfYAML := `
+name: Bundle Test
+on: workflow_dispatch
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    outputs:
+      head: ${{ steps.check.outputs.head }}
+      content: ${{ steps.check.outputs.content }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: check
+        run: |
+          echo "head=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "content=$(cat pre_pr.txt)" >> "$GITHUB_OUTPUT"
+`
+	var stdout, stderr bytes.Buffer
+	res := ExecuteJob(context.Background(), JobSpec{
+		RunID:         "ci-bundle-1",
+		JobID:         "ci-bundle-1/verify",
+		JobKey:        "verify",
+		Attempt:       1,
+		Repo:          "acme/localci",
+		Ref:           "refs/heads/feat/unpushed",
+		SHA:           unpushedSHA,
+		GitBundleURL:  srv.URL + "/__git_bundle__",
+		ArtifactToken: wantToken,
+		Event:         "workflow_dispatch",
+		WorkflowYAML:  wfYAML,
+		WorkDir:       workDir,
+	}, &stdout, &stderr)
+	if res.Conclusion != "success" {
+		t.Fatalf("ExecuteJob with bundle failed: conclusion=%s err=%s\nstdout:\n%s\nstderr:\n%s",
+			res.Conclusion, res.ErrorMsg, stdout.String(), stderr.String())
+	}
+	if res.Outputs["head"] != unpushedSHA {
+		t.Fatalf("checked-out HEAD = %q, want %q", res.Outputs["head"], unpushedSHA)
+	}
+	if res.Outputs["content"] != "from-bundle" {
+		t.Fatalf("pre_pr.txt content = %q, want from-bundle", res.Outputs["content"])
+	}
+
+	// Tampered/mismatched target SHA must fail hard!
+	stdout.Reset()
+	stderr.Reset()
+	badRes := ExecuteJob(context.Background(), JobSpec{
+		RunID:         "ci-bundle-2",
+		JobID:         "ci-bundle-2/verify",
+		JobKey:        "verify",
+		Attempt:       1,
+		Repo:          "acme/localci",
+		Ref:           "refs/heads/feat/unpushed",
+		SHA:           "0000000000000000000000000000000000000000",
+		GitBundleURL:  srv.URL + "/__git_bundle__",
+		ArtifactToken: wantToken,
+		Event:         "workflow_dispatch",
+		WorkflowYAML:  wfYAML,
+		WorkDir:       workDir,
+	}, &stdout, &stderr)
+	if badRes.Conclusion == "success" {
+		t.Fatalf("expected SHA mismatch to fail, but got success")
 	}
 }

@@ -406,6 +406,16 @@ export function CIRunPage() {
                                               ? `~${durationMs(legEst)} typ`
                                               : ""}
                                       </span>
+                                      {leg.reusedFromRunId && (
+                                        <Link
+                                          to="/ci/$id"
+                                          params={{ id: leg.reusedFromRunId }}
+                                          className="inline-flex items-center gap-1 rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300"
+                                          title={`Reused passing result from ${leg.reusedFromJobId || leg.reusedFromRunId} for this git SHA`}
+                                        >
+                                          reused {leg.reusedFromRunId}
+                                        </Link>
+                                      )}
                                       {leg.commandId && (
                                         <Link
                                           to="/commands/$id"

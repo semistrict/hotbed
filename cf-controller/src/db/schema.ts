@@ -938,6 +938,8 @@ export const ciRuns = sqliteTable(
 		githubRepo: text("github_repo").notNull().default(""),
 		githubPrNumber: integer("github_pr_number").notNull().default(0),
 		githubDeliveryId: text("github_delivery_id").notNull().default(""),
+		clean: integer("clean").notNull().default(1),
+		bundleObjectKey: text("bundle_object_key").notNull().default(""),
 		startedAt: integer("started_at").notNull().default(0),
 		endedAt: integer("ended_at").notNull().default(0),
 		durationMs: integer("duration_ms").notNull().default(0),
@@ -946,6 +948,9 @@ export const ciRuns = sqliteTable(
 	(t) => [
 		index("ci_runs_project_created").on(t.project, t.createdAt),
 		index("ci_runs_status").on(t.status),
+		index("ci_runs_project_sha")
+			.on(t.project, t.sha, t.createdAt)
+			.where(sql`${t.sha} != ''`),
 		index("ci_runs_github_delivery")
 			.on(t.githubDeliveryId)
 			.where(sql`${t.githubDeliveryId} != ''`),
@@ -981,6 +986,11 @@ export const ciJobs = sqliteTable(
 		keepWorkspace: integer("keep_workspace").notNull().default(0),
 		overridesJson: text("overrides_json").notNull().default("{}"),
 		githubCheckRunId: text("github_check_run_id").notNull().default(""),
+		specHash: text("spec_hash").notNull().default(""),
+		sha: text("sha").notNull().default(""),
+		reusable: integer("reusable").notNull().default(0),
+		reusedFromJobId: text("reused_from_job_id").notNull().default(""),
+		reusedFromRunId: text("reused_from_run_id").notNull().default(""),
 		startedAt: integer("started_at").notNull().default(0),
 		endedAt: integer("ended_at").notNull().default(0),
 		durationMs: integer("duration_ms").notNull().default(0),
@@ -993,6 +1003,9 @@ export const ciJobs = sqliteTable(
 		index("ci_jobs_github_check_run")
 			.on(t.githubCheckRunId)
 			.where(sql`${t.githubCheckRunId} != ''`),
+		index("ci_jobs_sha_spec")
+			.on(t.sha, t.specHash, t.status)
+			.where(sql`${t.sha} != '' AND ${t.specHash} != '' AND ${t.reusable} = 1`),
 	],
 );
 

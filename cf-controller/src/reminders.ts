@@ -82,12 +82,17 @@ export function commandProgressReminder(): string {
 	return 'Live progress: for long-running commands (builds, large test suites, migrations, benchmarks), report live status and percent complete via `curl -fsS --max-time 2 "$HOTBED_PROGRESS_URL" -d \'{"status":"...","percent":50}\' >/dev/null 2>&1 || true` (or `?status=...&percent=50`, zero credentials, auto-scoped per command; displayed in the Cockpit UI, `hotbed ps`, `hotbed session status`, and `hotbed output`).';
 }
 
+export function ciReminder(): string {
+	return "CI (SHA-keyed & mid-run reruns): Hotbed CI tracks passing jobs by git commit SHA + job spec hash, not by PR. Before pushing or opening a PR, commit clean changes and run `hotbed ci trigger NAME` (or `--job KEY` for specific jobs) — unpushed clean commits are bundled automatically, and passing jobs are reused (reporting green GitHub PR checks immediately) when you push/open the PR as long as the SHA and job YAML are unchanged (`--fresh` bypasses reuse; dirty trees never count). While a run is active, `hotbed ci rerun-node RUN_ID --mode failed|single|downstream` safely reruns failed/targeted jobs or matrix cells without disturbing sibling jobs still running.";
+}
+
 export function sessionStartReminder(p?: Project | null, persistentAgentSlug?: string): string {
 	const parts = [
 		setupStepsReminder(p),
 		compilerCacheReminder(),
 		distributedBuildsReminder(),
 		commandProgressReminder(),
+		ciReminder(),
 	];
 	if (persistentAgentSlug) {
 		parts.push(persistentAgentMemoryReminder(persistentAgentSlug));

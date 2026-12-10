@@ -1,4 +1,4 @@
-import { desc, eq, lte, gt, and, asc, inArray, ne } from "drizzle-orm";
+import { desc, eq, lte, gt, and, asc, inArray, ne, like } from "drizzle-orm";
 import { ciBlobs, ciGithubWebhooks, ciJobs, ciRuns, ciWorkflows } from "../db/schema.ts";
 import { ErrorCode, hotbedError } from "../errors.ts";
 import type { SqlKernel } from "./kernel.ts";
@@ -38,13 +38,19 @@ export class CIStore {
 		return this.sql.db.select().from(ciRuns).where(eq(ciRuns.id, id)).get();
 	}
 
-	listRuns(project: string, limit = 50): CIRunRow[] {
+	listRuns(project: string, limit = 50, shaFilter = ""): CIRunRow[] {
 		const cap = Math.max(1, Math.min(200, limit || 50));
-		if (project) {
+		const conds = [];
+		if (project) conds.push(eq(ciRuns.project, project));
+		const sha = shaFilter.trim().toLowerCase();
+		if (sha) {
+			conds.push(sha.length === 40 ? eq(ciRuns.sha, sha) : like(ciRuns.sha, `${sha}%`));
+		}
+		if (conds.length > 0) {
 			return this.sql.db
 				.select()
 				.from(ciRuns)
-				.where(eq(ciRuns.project, project))
+				.where(and(...conds))
 				.orderBy(desc(ciRuns.createdAt))
 				.limit(cap)
 				.all();
@@ -82,6 +88,12 @@ export class CIStore {
 					logExpiresAt: row.logExpiresAt,
 					keepWorkspace: row.keepWorkspace,
 					overridesJson: row.overridesJson,
+					githubCheckRunId: row.githubCheckRunId,
+					specHash: row.specHash,
+					sha: row.sha,
+					reusable: row.reusable,
+					reusedFromJobId: row.reusedFromJobId,
+					reusedFromRunId: row.reusedFromRunId,
 					startedAt: row.startedAt,
 					endedAt: row.endedAt,
 					durationMs: row.durationMs,
@@ -111,10 +123,13 @@ export class CIStore {
 
 	listRunJobCounts(
 		runIds: string[],
-	): Map<string, { total: number; completed: number; running: number; failed: number }> {
+	): Map<
+		string,
+		{ total: number; completed: number; running: number; failed: number; reused: number }
+	> {
 		const out = new Map<
 			string,
-			{ total: number; completed: number; running: number; failed: number }
+			{ total: number; completed: number; running: number; failed: number; reused: number }
 		>();
 		if (runIds.length === 0) return out;
 		const rows = this.sql.db
@@ -122,6 +137,7 @@ export class CIStore {
 				runId: ciJobs.runId,
 				status: ciJobs.status,
 				conclusion: ciJobs.conclusion,
+				reusedFromJobId: ciJobs.reusedFromJobId,
 			})
 			.from(ciJobs)
 			.where(inArray(ciJobs.runId, runIds))
@@ -129,15 +145,82 @@ export class CIStore {
 		for (const r of rows) {
 			let cur = out.get(r.runId);
 			if (!cur) {
-				cur = { total: 0, completed: 0, running: 0, failed: 0 };
+				cur = { total: 0, completed: 0, running: 0, failed: 0, reused: 0 };
 				out.set(r.runId, cur);
 			}
 			cur.total++;
 			if (r.status === "completed") cur.completed++;
 			if (r.status === "running") cur.running++;
 			if (r.conclusion === "failure") cur.failed++;
+			if (r.reusedFromJobId) cur.reused++;
 		}
 		return out;
+	}
+
+	/**
+	 * Finds the most recent clean, reusable passing job matching `(project, repo, sha, specHash)`.
+	 * Bounded query over the partial `(sha, spec_hash, status)` index.
+	 */
+	findReusablePassingJob(
+		project: string,
+		repo: string,
+		sha: string,
+		specHash: string,
+	): CIJobRow | undefined {
+		if (!sha || !specHash) return undefined;
+		const candidates = this.sql.db
+			.select()
+			.from(ciJobs)
+			.where(
+				and(
+					eq(ciJobs.sha, sha),
+					eq(ciJobs.specHash, specHash),
+					eq(ciJobs.reusable, 1),
+					eq(ciJobs.status, "completed"),
+					eq(ciJobs.conclusion, "success"),
+				),
+			)
+			.orderBy(desc(ciJobs.endedAt))
+			.limit(10)
+			.all();
+		for (const job of candidates) {
+			const parent = this.tryGetRun(job.runId);
+			if (!parent || !parent.clean) continue;
+			if (parent.project !== project) continue;
+			if (repo && parent.repo && parent.repo !== repo) continue;
+			return job;
+		}
+		return undefined;
+	}
+
+	/**
+	 * Finds an active clean run for the same `(project, repo, workflowName, sha)`
+	 * so a newly arrived PR/push webhook can adopt an in-flight pre-PR run instead of duplicating it.
+	 */
+	findActiveCleanRunForSHA(
+		project: string,
+		repo: string,
+		workflowName: string,
+		sha: string,
+	): CIRunRow | undefined {
+		if (!project || !sha) return undefined;
+		const rows = this.sql.db
+			.select()
+			.from(ciRuns)
+			.where(
+				and(
+					eq(ciRuns.project, project),
+					eq(ciRuns.sha, sha),
+					eq(ciRuns.status, "running"),
+					eq(ciRuns.clean, 1),
+				),
+			)
+			.orderBy(desc(ciRuns.createdAt))
+			.limit(10)
+			.all();
+		return rows.find(
+			(r) => r.workflowName === workflowName && (!repo || !r.repo || r.repo === repo),
+		);
 	}
 
 	recentCompletedRunDurations(
