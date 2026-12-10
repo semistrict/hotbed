@@ -90,11 +90,20 @@ export function TerminalView({ id, live }: { id: string; live: boolean }) {
         readAgain = false;
         return read();
       }
-      if (liveRef.current) timer = setTimeout(read, POLL_MS);
+      if (liveRef.current && !document.hidden) timer = setTimeout(read, POLL_MS);
     };
+    const onVisibility = () => {
+      if (document.hidden) {
+        clearTimeout(timer);
+      } else if (liveRef.current && !ac.signal.aborted) {
+        void read();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
     pollNow.current = () => void read();
-    void read();
+    if (!document.hidden) void read();
     return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
       pollNow.current = null;
       ac.abort();
       clearTimeout(timer);

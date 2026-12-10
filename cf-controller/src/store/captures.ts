@@ -17,6 +17,9 @@ import { marshal, unmarshal, type SqlKernel } from "./kernel.ts";
  * session end until either captured into shared_bases or explicitly deleted.
  */
 export class CaptureStore {
+	/** Cached presence of active (non-deleted) capture rows to avoid per-heartbeat DELETE scans. */
+	private hasActive: boolean | null = null;
+
 	constructor(private readonly sql: SqlKernel) {}
 
 	put(cap: WorkspaceCapture): void {
@@ -58,6 +61,7 @@ export class CaptureStore {
 			updatedAt,
 			marshal(WorkspaceCaptureSchema, cap),
 		);
+		this.hasActive = true;
 	}
 
 	get(id: string): WorkspaceCapture | null {
@@ -172,21 +176,32 @@ export class CaptureStore {
 	/** Removes a pending capture row once its cell has been published as a SharedBase. */
 	completeByCell(tenant: bigint, cell: bigint): boolean {
 		if (cell === 0n) return false;
+		if (this.hasActive === false) return false;
+		if (this.hasActive === null) {
+			const any =
+				this.sql.exec("SELECT 1 FROM workspace_captures WHERE deleted_at IS NULL LIMIT 1").toArray()
+					.length > 0;
+			this.hasActive = any;
+			if (!any) return false;
+		}
 		const cur = this.sql.exec(
 			"DELETE FROM workspace_captures WHERE deleted_at IS NULL AND tenant = ? AND cell = ?",
 			tenant.toString(),
 			cell.toString(),
 		);
+		if (cur.rowsWritten > 0) this.hasActive = null;
 		return cur.rowsWritten > 0;
 	}
 
 	/** Removes a pending capture row once its workspace reports capture completion. */
 	completeByWorkspace(workspaceId: string): boolean {
 		if (!workspaceId) return false;
+		if (this.hasActive === false) return false;
 		const cur = this.sql.exec(
 			"DELETE FROM workspace_captures WHERE deleted_at IS NULL AND workspace_id = ?",
 			workspaceId,
 		);
+		if (cur.rowsWritten > 0) this.hasActive = null;
 		return cur.rowsWritten > 0;
 	}
 
@@ -197,6 +212,7 @@ export class CaptureStore {
 			"DELETE FROM workspace_captures WHERE id = ? AND cell = '0' AND deleted_at IS NULL",
 			id,
 		);
+		if (cur.rowsWritten > 0) this.hasActive = null;
 		return cur.rowsWritten > 0;
 	}
 
@@ -206,11 +222,13 @@ export class CaptureStore {
 			nowMs,
 			id,
 		);
+		if (cur.rowsWritten > 0) this.hasActive = null;
 		return cur.rowsWritten > 0;
 	}
 
 	remove(id: string): boolean {
 		const cur = this.sql.exec("DELETE FROM workspace_captures WHERE id = ?", id);
+		if (cur.rowsWritten > 0) this.hasActive = null;
 		return cur.rowsWritten > 0;
 	}
 

@@ -49,7 +49,7 @@ describe("the controller's bucket collector", () => {
 			body: {
 				bucket: "hotbed-cladefs",
 				queue: "hotbed-gc-cells",
-				schedule: "0 */6 * * *",
+				schedule: "0 4 * * *",
 				healthy: true,
 				cells: 0,
 				measuredCells: 0,

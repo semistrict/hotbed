@@ -17,10 +17,27 @@ export interface SharedBaseWithMeta {
 
 /** cladefs coordination: fencing tokens, the shared bucket's project bases and retired worker incarnations. */
 export class CladefsStore {
+	/**
+	 * Per-node held `(tenant, cell)` keys as last synced to `shared_base_holders`.
+	 * Heartbeats fire every 5s per worker; skipping no-op DELETE+INSERT cycles
+	 * eliminates millions of redundant DO SQLite writes per day.
+	 */
+	private readonly heldByNode = new Map<string, Set<string>>();
+	/** `(tenant, cell)` keys known to exist in `shared_bases`. */
+	private readonly knownCells = new Set<string>();
+	/** False until we have reassigned any `shared_bases` rows owned by retired nodes. */
+	private retiredNodesReassigned = false;
+
 	constructor(
 		private readonly sql: SqlKernel,
 		private readonly meta: MetaStore,
 	) {}
+
+	/** Clears cached holder state for a retired node so its bases are reassigned on the next heartbeat. */
+	invalidateNode(nodeId: string): void {
+		this.heldByNode.delete(nodeId);
+		this.retiredNodesReassigned = false;
+	}
 
 	currentFencingToken(): bigint {
 		const cur = this.meta.get("cladefs_fencing_token");
@@ -54,77 +71,154 @@ export class CladefsStore {
 		nowMs: number,
 		allowedTenant?: bigint | null,
 	): RecordedSharedBaseKey[] {
+		const nextHeld = new Map<
+			string,
+			{ b: SharedBase; tenant: string; cell: string; cellArch: string }
+		>();
+		for (const b of held) {
+			const c = b.cell;
+			if (!c?.project || c.cell === 0n || c.version === 0n) continue;
+			if (c.runtime !== "vm" && c.runtime !== "cladefs") continue;
+			if (allowedTenant !== undefined && allowedTenant !== null && c.tenant !== allowedTenant) {
+				continue;
+			}
+			const cellArch = c.arch || arch;
+			if (!cellArch) continue;
+			const tenant = c.tenant.toString();
+			const cell = c.cell.toString();
+			const key = `${tenant}\0${cell}`;
+			if (!nextHeld.has(key)) {
+				nextHeld.set(key, { b, tenant, cell, cellArch });
+			}
+		}
+
+		const prevKeys = this.heldByNode.get(nodeId);
+		if (
+			retired.length === 0 &&
+			this.retiredNodesReassigned &&
+			prevKeys !== undefined &&
+			prevKeys.size === nextHeld.size
+		) {
+			let same = true;
+			for (const key of nextHeld.keys()) {
+				if (!prevKeys.has(key) || !this.knownCells.has(key)) {
+					same = false;
+					break;
+				}
+			}
+			if (same) {
+				return [];
+			}
+		}
+
 		const recorded: RecordedSharedBaseKey[] = [];
+		const nextKeys = new Set<string>(nextHeld.keys());
 		this.sql.tx(() => {
 			for (const c of retired) {
-				this.sql.exec(
-					"DELETE FROM shared_bases WHERE tenant = ? AND cell = ? AND node_id = ?",
-					c.tenant.toString(),
-					c.cell.toString(),
-					nodeId,
-				);
-			}
-			this.sql.exec("DELETE FROM shared_base_holders WHERE node_id = ?", nodeId);
-			for (const b of held) {
-				const c = b.cell;
-				if (!c?.project || c.cell === 0n || c.version === 0n) continue;
-				if (c.runtime !== "vm" && c.runtime !== "cladefs") continue;
-				if (allowedTenant !== undefined && allowedTenant !== null && c.tenant !== allowedTenant) {
-					continue;
-				}
-				const cellArch = c.arch || arch;
-				if (!cellArch) continue;
 				const tenant = c.tenant.toString();
 				const cell = c.cell.toString();
-				const known =
-					this.sql
-						.exec("SELECT 1 FROM shared_bases WHERE tenant = ? AND cell = ?", tenant, cell)
-						.toArray().length > 0;
-				if (!known) {
-					this.sql.exec(
-						`UPDATE shared_bases SET replaced_at = ?
-						 WHERE project = ? AND arch = ? AND runtime = ? AND tenant = ? AND replaced_at IS NULL`,
-						nowMs,
-						c.project,
-						cellArch,
-						c.runtime,
-						tenant,
-					);
-					this.sql.exec(
-						`INSERT INTO shared_bases (tenant, cell, project, arch, runtime, seen_at, base, node_id)
-						 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-						tenant,
-						cell,
-						c.project,
-						cellArch,
-						c.runtime,
-						nowMs,
-						marshal(SharedBaseSchema, b),
-						nodeId,
-					);
-					recorded.push({ project: c.project, arch: cellArch, runtime: c.runtime, tenant });
-				}
 				this.sql.exec(
-					"INSERT OR IGNORE INTO shared_base_holders (node_id, tenant, cell) VALUES (?, ?, ?)",
-					nodeId,
+					"DELETE FROM shared_bases WHERE tenant = ? AND cell = ? AND node_id = ?",
 					tenant,
 					cell,
+					nodeId,
+				);
+				this.knownCells.delete(`${tenant}\0${cell}`);
+			}
+
+			// Diff against the node's currently stored holders so we only DELETE
+			// removed rows and INSERT newly added ones instead of rewriting every row.
+			let currentKeys: Set<string>;
+			if (prevKeys !== undefined) {
+				currentKeys = prevKeys;
+			} else {
+				currentKeys = new Set<string>();
+				for (const r of this.sql
+					.exec("SELECT tenant, cell FROM shared_base_holders WHERE node_id = ?", nodeId)
+					.toArray()) {
+					currentKeys.add(`${str(r.tenant)}\0${str(r.cell)}`);
+				}
+			}
+
+			let holdersChanged = prevKeys === undefined;
+			for (const key of currentKeys) {
+				if (!nextKeys.has(key)) {
+					const sep = key.indexOf("\0");
+					this.sql.exec(
+						"DELETE FROM shared_base_holders WHERE node_id = ? AND tenant = ? AND cell = ?",
+						nodeId,
+						key.slice(0, sep),
+						key.slice(sep + 1),
+					);
+					holdersChanged = true;
+				}
+			}
+
+			for (const [key, { b, tenant, cell, cellArch }] of nextHeld) {
+				const c = b.cell!;
+				if (!this.knownCells.has(key)) {
+					const known =
+						this.sql
+							.exec("SELECT 1 FROM shared_bases WHERE tenant = ? AND cell = ?", tenant, cell)
+							.toArray().length > 0;
+					if (!known) {
+						this.sql.exec(
+							`UPDATE shared_bases SET replaced_at = ?
+							 WHERE project = ? AND arch = ? AND runtime = ? AND tenant = ? AND replaced_at IS NULL`,
+							nowMs,
+							c.project,
+							cellArch,
+							c.runtime,
+							tenant,
+						);
+						this.sql.exec(
+							`INSERT INTO shared_bases (tenant, cell, project, arch, runtime, seen_at, base, node_id)
+							 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+							tenant,
+							cell,
+							c.project,
+							cellArch,
+							c.runtime,
+							nowMs,
+							marshal(SharedBaseSchema, b),
+							nodeId,
+						);
+						recorded.push({ project: c.project, arch: cellArch, runtime: c.runtime, tenant });
+						holdersChanged = true;
+					}
+					this.knownCells.add(key);
+				}
+				if (!currentKeys.has(key)) {
+					this.sql.exec(
+						"INSERT OR IGNORE INTO shared_base_holders (node_id, tenant, cell) VALUES (?, ?, ?)",
+						nodeId,
+						tenant,
+						cell,
+					);
+					holdersChanged = true;
+				}
+			}
+
+			if (!this.retiredNodesReassigned) {
+				this.sql.exec(
+					"UPDATE shared_bases SET node_id = ? WHERE node_id IN (SELECT id FROM nodes WHERE retired_at IS NOT NULL)",
+					nodeId,
+				);
+				this.retiredNodesReassigned = true;
+			}
+			if (holdersChanged || retired.length > 0) {
+				const isHeld = `EXISTS (SELECT 1 FROM shared_base_holders h
+					WHERE h.tenant = shared_bases.tenant AND h.cell = shared_bases.cell)`;
+				this.sql.exec(
+					`UPDATE shared_bases SET unheld_since = NULL WHERE unheld_since IS NOT NULL AND ${isHeld}`,
+				);
+				this.sql.exec(
+					`UPDATE shared_bases SET unheld_since = ? WHERE unheld_since IS NULL AND NOT ${isHeld}`,
+					nowMs,
 				);
 			}
-			this.sql.exec(
-				"UPDATE shared_bases SET node_id = ? WHERE node_id IN (SELECT id FROM nodes WHERE retired_at IS NOT NULL)",
-				nodeId,
-			);
-			const isHeld = `EXISTS (SELECT 1 FROM shared_base_holders h
-				WHERE h.tenant = shared_bases.tenant AND h.cell = shared_bases.cell)`;
-			this.sql.exec(
-				`UPDATE shared_bases SET unheld_since = NULL WHERE unheld_since IS NOT NULL AND ${isHeld}`,
-			);
-			this.sql.exec(
-				`UPDATE shared_bases SET unheld_since = ? WHERE unheld_since IS NULL AND NOT ${isHeld}`,
-				nowMs,
-			);
 		});
+		this.heldByNode.set(nodeId, nextKeys);
 		return recorded;
 	}
 
@@ -192,6 +286,9 @@ export class CladefsStore {
 				cell,
 			);
 		});
+		const key = `${tenant}\0${cell}`;
+		this.knownCells.add(key);
+		this.heldByNode.get(nodeId)?.add(key);
 		return recorded;
 	}
 

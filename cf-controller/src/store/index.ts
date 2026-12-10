@@ -86,7 +86,9 @@ export class ControllerStore {
 		this.sessions = new SessionStore(sql, this.projects, this.workspaces);
 		this.freshens = new FreshenStore(sql);
 		this.commands = new CommandStore(sql, this.freshens);
-		this.fleet = new FleetStore(sql, this.sessions);
+		this.fleet = new FleetStore(sql, this.sessions, (nodeId) =>
+			this.cladefs.invalidateNode(nodeId),
+		);
 		this.captures = new CaptureStore(sql);
 		this.nodeState = new NodeStateStore(
 			sql,

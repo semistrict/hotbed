@@ -132,6 +132,7 @@ function createSchema(sql: SqlStorage): void {
  */
 export class CommandDO extends DurableObject<Env> {
 	private schemaReady = false;
+	private cachedExpiresAt = 0;
 
 	/**
 	 * The command's SQLite, its tables created on first use: after a cold
@@ -150,6 +151,7 @@ export class CommandDO extends DurableObject<Env> {
 	private async deleteAll(): Promise<void> {
 		await this.ctx.storage.deleteAll();
 		this.schemaReady = false;
+		this.cachedExpiresAt = 0;
 	}
 
 	private getMeta(key: string): string | null {
@@ -168,13 +170,18 @@ export class CommandDO extends DurableObject<Env> {
 
 	private async scheduleExpiry(nowMs: number, ttlMs = KEEP_HISTORY_MS): Promise<void> {
 		const desired = Math.max(Date.now(), nowMs) + ttlMs;
+		if (this.cachedExpiresAt >= desired) return;
 		const current = num(this.getMeta("expires_at") ?? 0);
 		// The alarm was set when current was stored (clear() drops both).
-		if (current >= desired) return;
+		if (current >= desired) {
+			this.cachedExpiresAt = current;
+			return;
+		}
 		// Pushed out a slack further than wanted, so the writes of the next
 		// while find it far enough already.
 		const next = desired + EXPIRY_SLACK_MS;
 		this.setMeta("expires_at", String(next));
+		this.cachedExpiresAt = next;
 		const alarm = await this.ctx.storage.getAlarm();
 		if (alarm === null || alarm < next) {
 			await this.ctx.storage.setAlarm(next);
@@ -329,7 +336,9 @@ export class CommandDO extends DurableObject<Env> {
 				this.setMeta("output_contiguous", "1");
 			}
 			let end = this.storedOutputEnd();
-			let bytes = this.storedOutputBytes();
+			const prevBytes = this.storedOutputBytes();
+			let bytes = prevBytes;
+			let insertedAny = false;
 			for (const c of params.chunks) {
 				if (c.offset < 0 || c.nextOffset < c.offset) continue;
 				if (c.data.byteLength === 0 && c.nextOffset === c.offset) continue;
@@ -351,14 +360,23 @@ export class CommandDO extends DurableObject<Env> {
 					c.receivedAt,
 					data,
 				).rowsWritten;
-				if (inserted > 0) bytes += data.byteLength;
+				if (inserted > 0) {
+					bytes += data.byteLength;
+					insertedAny = true;
+				}
 				end = c.nextOffset;
 			}
 			if (params.eof) this.setMeta("output_eof", "1");
-			if (bytes > MAX_STORED_OUTPUT_BYTES) bytes = this.compactOutputChunksLocked(bytes);
-			this.setMeta("output_bytes", String(bytes));
-			ackedOffset = this.storedOutputEnd();
-			if (ackedOffset > 0) {
+			let compacted = false;
+			if (bytes > MAX_STORED_OUTPUT_BYTES) {
+				bytes = this.compactOutputChunksLocked(bytes);
+				compacted = true;
+			}
+			if (insertedAny || compacted || this.getMeta("output_bytes") === null) {
+				this.setMeta("output_bytes", String(bytes));
+			}
+			ackedOffset = Math.max(end, this.storedOutputEnd());
+			if (params.eof && ackedOffset > 0) {
 				const prev = num(this.getMeta("output_acked_offset") ?? 0);
 				if (ackedOffset > prev) {
 					this.setMeta("output_acked_offset", String(ackedOffset));

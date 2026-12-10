@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	outputPushPollInterval = 250 * time.Millisecond
+	outputPushPollInterval = 2 * time.Second
 	outputPushBatchBytes   = 256 << 10
 	outputPushMaxChunks    = 256
 	outputPushRPCTimeout   = 15 * time.Second

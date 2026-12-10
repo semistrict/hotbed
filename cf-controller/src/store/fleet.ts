@@ -15,6 +15,8 @@ import type { SessionStore } from "./sessions.ts";
 
 export const KEEP_SAMPLES_MS = 25 * 3600_000;
 export const KEEP_PLACEMENTS_MS = 24 * 3600_000;
+/** Minimum interval between SQLite `nodes.heartbeat` flushes when structural fields are unchanged. */
+const HEARTBEAT_PERSIST_INTERVAL_MS = 60_000;
 
 /** One node's heartbeat sample: its load and what its object store and peers moved. */
 export interface SampleRow {
@@ -70,10 +72,12 @@ export class FleetStore {
 	 */
 	private activeListCache: NodeRow[] | null = null;
 	private activeByIdCache: Map<string, NodeRow> | null = null;
+	private readonly lastPersistedBeatAt = new Map<string, number>();
 
 	constructor(
 		private readonly sql: SqlKernel,
 		private readonly sessions: SessionStore,
+		private readonly onNodeRetired?: (nodeId: string) => void,
 	) {}
 
 	private invalidateCache(): void {
@@ -123,7 +127,9 @@ export class FleetStore {
 			// A node gone for good holds no base any more.
 			this.sql.exec("DELETE FROM shared_base_holders WHERE node_id = ?", id);
 		});
+		this.lastPersistedBeatAt.delete(id);
 		this.invalidateCache();
+		this.onNodeRetired?.(id);
 	}
 
 	setDraining(id: string, draining: boolean, reason: string): void {
@@ -186,19 +192,35 @@ export class FleetStore {
 	}
 
 	beat(nodeId: string, h: HeartbeatRequest, nowMs: number): SampleRow {
-		let state!: HeartbeatRequest;
+		const { byId } = this.ensureActiveCache();
+		const prev = byId.get(nodeId);
+		const state = clone(HeartbeatRequestSchema, h);
+		state.activeSessions = [];
+		const lastPersisted = this.lastPersistedBeatAt.get(nodeId);
+		const structuralChange =
+			!prev?.hb ||
+			prev.hb.resources?.version !== h.resources?.version ||
+			prev.hb.cladefsStore?.mismatch !== h.cladefsStore?.mismatch ||
+			Boolean(prev.hb.admission?.holding) !== Boolean(h.admission?.holding);
+		const shouldPersist =
+			lastPersisted === undefined ||
+			nowMs - lastPersisted >= HEARTBEAT_PERSIST_INTERVAL_MS ||
+			nowMs < lastPersisted ||
+			structuralChange;
+
 		const sample = this.sql.tx(() => {
-			if (!this.has(nodeId)) {
+			if (!prev && !this.has(nodeId)) {
 				throw hotbedError(ErrorCode.NotJoined, `node ${nodeId} has not joined this cluster`);
 			}
-			state = clone(HeartbeatRequestSchema, h);
-			state.activeSessions = [];
-			this.sql.exec(
-				"UPDATE nodes SET last_seen = ?, heartbeat = ? WHERE id = ?",
-				nowMs,
-				marshal(HeartbeatRequestSchema, state),
-				nodeId,
-			);
+			if (shouldPersist) {
+				this.sql.exec(
+					"UPDATE nodes SET last_seen = ?, heartbeat = ? WHERE id = ?",
+					nowMs,
+					marshal(HeartbeatRequestSchema, state),
+					nodeId,
+				);
+				this.lastPersistedBeatAt.set(nodeId, nowMs);
+			}
 			const counts = this.sql
 				.exec(
 					`SELECT
@@ -239,11 +261,10 @@ export class FleetStore {
 				peerServedBytes: Number(os?.peerServedBytes ?? 0n),
 			};
 		});
-		const cached = this.activeByIdCache?.get(nodeId);
-		if (cached) {
-			cached.node.lastSeen = BigInt(nowMs);
-			applyHeartbeatFields(cached.node, state);
-			cached.hb = state;
+		if (prev) {
+			prev.node.lastSeen = BigInt(nowMs);
+			applyHeartbeatFields(prev.node, state);
+			prev.hb = state;
 		}
 		return sample;
 	}

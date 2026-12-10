@@ -1116,10 +1116,13 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 				});
 			}
 			const origin = url.origin;
+			const curOrigin = this.store.meta.get("public_origin") ?? "";
+			const isWorkersDev = url.hostname.endsWith(".workers.dev");
 			if (
 				(url.protocol === "https:" || url.protocol === "http:") &&
 				!url.hostname.endsWith(".internal") &&
-				this.store.meta.get("public_origin") !== origin
+				curOrigin !== origin &&
+				!(isWorkersDev && curOrigin !== "" && !curOrigin.endsWith(".workers.dev"))
 			) {
 				this.store.meta.set("public_origin", origin);
 			}

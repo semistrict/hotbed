@@ -6,8 +6,8 @@ import { cmpBig } from "./format";
 
 const SLOTS = 8;
 
-/** The whole cluster, refreshed every second; the last answer stays while the next loads. */
-export function useSnapshot(enabled = true, refetchIntervalMs = 1000) {
+/** The whole cluster, refreshed every 3 seconds; the last answer stays while the next loads. */
+export function useSnapshot(enabled = true, refetchIntervalMs = 3000) {
   const clients = useHotbedClients();
   return useQuery({
     queryKey: ["snapshot"],

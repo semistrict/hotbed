@@ -21,9 +21,13 @@ export interface T3CodeThread {
 
 const SESSION_SELECT = `SELECT s.id, s.agent, p.name AS project, s.t3code_thread_id, s.t3code_thread_url, s.model, s.started_at, s.last_active_at, s.ended_at, s.end_reason
 	FROM sessions s JOIN projects p ON p.id = s.project_id`;
+/** Throttle `sessions.last_active_at` SQLite updates (idle reaping is 1h). */
+const SESSION_TOUCH_THROTTLE_MS = 60_000;
 
 /** Agent sessions and the events each is told about. */
 export class SessionStore {
+	private readonly lastTouchedAt = new Map<string, number>();
+
 	constructor(
 		private readonly sql: SqlKernel,
 		private readonly projects: ProjectStore,
@@ -71,6 +75,7 @@ export class SessionStore {
 			}
 			throw err;
 		}
+		this.lastTouchedAt.set(id, nowMs);
 		return this.get(id);
 	}
 
@@ -102,11 +107,16 @@ export class SessionStore {
 
 	touch(id: string, atMs: number): void {
 		if (!id) return;
+		const prev = this.lastTouchedAt.get(id);
+		if (prev !== undefined && atMs >= prev && atMs - prev < SESSION_TOUCH_THROTTLE_MS) {
+			return;
+		}
 		this.sql.exec(
 			"UPDATE sessions SET last_active_at = MAX(last_active_at, ?) WHERE id = ? AND ended_at IS NULL",
 			atMs,
 			id,
 		);
+		this.lastTouchedAt.set(id, atMs);
 	}
 
 	/**
@@ -140,9 +150,11 @@ export class SessionStore {
 			nowMs,
 			id,
 		);
+		this.lastTouchedAt.set(id, nowMs);
 	}
 
 	endAndWorkspaces(id: string, reason: string, nowMs: number): WorkspaceRow[] {
+		this.lastTouchedAt.delete(id);
 		return this.sql.tx(() => {
 			this.sql.exec(
 				"UPDATE sessions SET ended_at = ?, end_reason = ? WHERE id = ? AND ended_at IS NULL",
@@ -169,6 +181,7 @@ export class SessionStore {
 				cutoffMs,
 			);
 			if (res.rowsWritten === 0) return { ended: false, workspaces: [] };
+			this.lastTouchedAt.delete(id);
 			return { ended: true, workspaces: this.workspaces.ofSession(id) };
 		});
 	}

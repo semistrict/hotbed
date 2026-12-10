@@ -4,13 +4,18 @@ import { INTERNAL_AUTH_HEADER, INTERNAL_ORG_HEADER, type CallerIdentity } from "
 import type { ControllerDO, ControllerEnv } from "../src/controller-do.ts";
 import type { ControllerStore } from "../src/store/index.ts";
 import { enumName } from "../src/enums.ts";
+import { create } from "@bufbuild/protobuf";
 import {
+	CladefsCellSchema,
 	FindingDecision,
 	FindingDecisionSchema,
+	HeartbeatRequestSchema,
 	QuestionState,
 	QuestionStateSchema,
 	ReviewState,
 	ReviewStateSchema,
+	SharedBaseSchema,
+	StampSchema,
 } from "../src/gen/hotbed/v1/hotbed_pb.ts";
 
 // SQLite rows read are billed, and the ControllerDO's hot reads run all
@@ -296,5 +301,120 @@ describe("ControllerDO SQLite reads", () => {
 			grown.reduce((sum, [, n]) => sum + n, 0),
 			grown.map(([q, n]) => `${n}\t${q.slice(0, 160)}`).join("\n"),
 		).toBeLessThan(50);
+	});
+});
+
+function rowsWrittenBy<T>(
+	stub: DurableObjectStub<ControllerDO>,
+	fn: (store: ControllerStore) => T,
+): Promise<{ rowsWritten: number; result: T }> {
+	return runInDurableObject(stub, (instance: ControllerDO, state) => {
+		const cursors: SqlStorageCursor<Record<string, SqlStorageValue>>[] = [];
+		const exec = state.storage.sql.exec.bind(state.storage.sql);
+		const spy = vi
+			.spyOn(state.storage.sql, "exec")
+			.mockImplementation((query: string, ...bindings: unknown[]) => {
+				const cursor = exec(query, ...bindings);
+				cursors.push(cursor);
+				return cursor;
+			});
+		try {
+			const result = fn((instance as unknown as { store: ControllerStore }).store);
+			return { rowsWritten: cursors.reduce((n, c) => n + c.rowsWritten, 0), result };
+		} finally {
+			spy.mockRestore();
+		}
+	});
+}
+
+describe("ControllerDO SQLite writes", () => {
+	it("skips no-op shared_base_holders, node heartbeat, and session touch writes on repeated 5s heartbeats", async () => {
+		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName("heartbeat-write-cost");
+		const base1 = create(SharedBaseSchema, {
+			cell: create(CladefsCellSchema, {
+				tenant: 0n,
+				cell: 1001n,
+				version: 1n,
+				project: "hotbed",
+				arch: "amd64",
+				runtime: "vm",
+			}),
+		});
+		const base2 = create(SharedBaseSchema, {
+			cell: create(CladefsCellSchema, {
+				tenant: 0n,
+				cell: 1002n,
+				version: 1n,
+				project: "bouncer",
+				arch: "amd64",
+				runtime: "vm",
+			}),
+		});
+		const hb = create(HeartbeatRequestSchema, {
+			clusterId: "test",
+			activeSessions: ["sess-1"],
+		});
+
+		await runInDurableObject(stub, (instance: ControllerDO) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			store.projects.add(
+				"hotbed",
+				[],
+				create(StampSchema, { at: 1000n, session: "", host: "h", reason: "" }),
+			);
+			store.sessions.start("sess-1", "agent", "hotbed", { id: "", url: "" }, 1000);
+			store.fleet.join("node-1", "host-1", "ramon", 1000);
+			store.fleet.beat("node-1", hb, 2000);
+			store.cladefs.recordHeldBases("node-1", "amd64", [base1, base2], [], 2000, 0n);
+		});
+
+		// Second heartbeat 5s later with unchanged held bases and active session:
+		// zero SQLite writes to shared_base_holders, nodes, or sessions.
+		const steady = await rowsWrittenBy(stub, (store) => {
+			store.fleet.beat("node-1", hb, 7000);
+			store.cladefs.recordHeldBases("node-1", "amd64", [base1, base2], [], 7000, 0n);
+			return store.fleet.get("node-1").node.lastSeen;
+		});
+		expect(steady.rowsWritten).toBe(0);
+		expect(steady.result).toBe(7000n);
+
+		// Dropping one base only deletes that holder row (not all holders).
+		const dropped = await rowsWrittenBy(stub, (store) => {
+			store.cladefs.recordHeldBases("node-1", "amd64", [base1], [], 12000, 0n);
+		});
+		expect(dropped.rowsWritten).toBeGreaterThan(0);
+		expect(dropped.rowsWritten).toBeLessThanOrEqual(4);
+	});
+
+	it("does not overwrite a custom domain public_origin with workers.dev", async () => {
+		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName("public-origin-sticky");
+		await runInDurableObject(stub, async (instance: ControllerDO) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			const headers = {
+				"Content-Type": "application/json",
+				[INTERNAL_AUTH_HEADER]: JSON.stringify(caller),
+				[INTERNAL_ORG_HEADER]: caller.orgId,
+			};
+			await instance.handleHttpRequest(
+				new Request("https://hotbed.semistrict.com/hotbed.v1.ClusterService/ListNodes", {
+					method: "POST",
+					headers,
+					body: "{}",
+				}),
+			);
+			expect(store.meta.get("public_origin")).toBe("https://hotbed.semistrict.com");
+
+			await instance.handleHttpRequest(
+				new Request(
+					"https://hotbed-controller.example.workers.dev/hotbed.v1.ClusterService/ListNodes",
+					{
+						method: "POST",
+						headers,
+						body: "{}",
+					},
+				),
+			);
+			expect(store.meta.get("public_origin")).toBe("https://hotbed.semistrict.com");
+		});
 	});
 });
