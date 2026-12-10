@@ -311,15 +311,23 @@ echo "==> Deploying ${WORKER} announcing build-${BUILD_NUM} (${SHORT_SHA})..."
 if [[ ! -d cf-controller/node_modules ]]; then
   pnpm -C cf-controller install --frozen-lockfile
 fi
+DEPLOY_OUT="$(mktemp)"
 (
   cd cf-controller
   HOTBED_BUILD_NUMBER="${BUILD_NUM}" \
   HOTBED_GIT_COMMIT="${SHA}" \
   HOTBED_BUILD_SHA256SUMS="${SUMS_CONTENT}" \
     cf deploy --force --tag "build-${BUILD_NUM}" --message "build-${BUILD_NUM} (${SHA})"
-)
+) | tee "$DEPLOY_OUT"
 
-VID="$(cf workers deployments list --worker "$WORKER" | jq -r '.deployments[0].versions[0].version_id')"
+# Parse the newly uploaded Version ID directly from `cf deploy` output so we
+# never race Cloudflare's eventually-consistent `deployments list` and roll back
+# to the previous build.
+VID="$(sed -n 's/.*Current Version ID:[[:space:]]*\([0-9a-f-]\{36\}\).*/\1/p' "$DEPLOY_OUT" | tail -n 1)"
+rm -f "$DEPLOY_OUT"
+if [[ -z "$VID" ]]; then
+  VID="$(cf workers deployments list --worker "$WORKER" | jq -r '.deployments[0].versions[0].version_id')"
+fi
 if [[ -z "$VID" || "$VID" == "null" ]]; then
   echo "release-local.sh: failed to resolve deployed version_id for ${WORKER}" >&2
   exit 1
