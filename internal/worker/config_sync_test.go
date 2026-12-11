@@ -672,19 +672,3 @@ func TestFileMatchesSHA256StatCache(t *testing.T) {
 		t.Fatalf("hashes after atomic replace = %d, want 2", hashes)
 	}
 }
-
-// A cloud node's controller-set REAPI dir reaches the worker's config, and a
-// change to it restarts the worker (startREAPI reads it once).
-func TestControllerREAPIDirMergesAndRestarts(t *testing.T) {
-	dir := "/mnt/cladefs0/hotbed-reapi"
-	merged := MergeWorkerConfig(statedir.WorkerConfig{}, &pb.WorkerConfig{Reapi: &pb.WorkerREAPIConfig{Dir: &dir}})
-	if merged.REAPI == nil || merged.REAPI.Dir == nil || *merged.REAPI.Dir != dir {
-		t.Fatalf("merged REAPI config %+v, want dir %s", merged.REAPI, dir)
-	}
-	if !RequiresConfigRestart(statedir.WorkerConfig{}, merged) {
-		t.Fatal("a new REAPI dir does not restart the worker")
-	}
-	if RequiresConfigRestart(merged, MergeWorkerConfig(statedir.WorkerConfig{}, &pb.WorkerConfig{Reapi: &pb.WorkerREAPIConfig{Dir: &dir}})) {
-		t.Fatal("an unchanged REAPI dir restarts the worker")
-	}
-}

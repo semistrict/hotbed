@@ -474,19 +474,18 @@ export const WORKFLOW_GUIDES: readonly WorkflowGuide[] = [
     number: "08",
     category: "Performance, Containers & Scale",
     title: "Isolated benchmarks, live diagnostics, containers & cloud burst",
-    tagline: "Measure latency on pinned CPUs, build Docker images with proxied Cloudflare deploys, distribute C++/Bazel via REAPI v2, and burst onto Vultr bare metal.",
+    tagline: "Measure latency on pinned CPUs, build Docker images with proxied Cloudflare deploys, and burst onto Vultr bare metal.",
     observedIn: "cladefs S3 latency & Firecracker density benchmarks, browsish container deploys, and Vultr 48-core burst builds",
     howItWorks: [
       "Benchmarks (--bench): runs exclusively on the node's isolated benchCpus with L3 cache/memory-bandwidth partitioning and quiet disks so timings are reproducible across commits. Inside VMs, perf record -g works without sudo.",
       "Live diagnostics: when a command stalls or burns CPU unexpectedly, sample it live from the Cockpit command page (eBPF flamegraphs, thread stacks, open FDs) or stop/pause it with hotbed stop --diagnose -m '...' CMD and read the full bundle via hotbed diagnostics CMD.",
       "Containers & Cloudflare deploys: every Linux VM ships with socket-activated /run/docker.sock (zero RAM until first docker call; BuildKit layers persist in CladeFS bases) and zero-secret proxied Cloudflare auth on 127.0.0.1:8981.",
-      "Distributed builds (REAPI v2): every VM automatically exposes 127.0.0.1:8980 ($HOTBED_REAPI_ADDRESS, $HOTBED_BAZELRC) backed by CladeFS Packed CAS and shared EROFS mounts for Bazel and Chromium siso.",
       "Elastic cloud burst & live migration: spin up a 24–48 core Vultr bare-metal server whenever work backs up (hotbed cloud create). Before shutting down or maintaining a node, hotbed node drain (and hotbed cloud destroy) live-migrates active VMs and workspaces onto healthy nodes without dropping running work.",
     ],
     commands: [
       {
-        label: "Isolated benchmark, live diagnostics, and REAPI status",
-        code: `hotbed run --bench --arch amd64 -- cargo test --release --test fork_latency -- --nocapture\nhotbed stop --diagnose -m "stalled >5m" my-cmd-id\nhotbed diagnostics my-cmd-id\nhotbed reapi status`,
+        label: "Isolated benchmark and live diagnostics",
+        code: `hotbed run --bench --arch amd64 -- cargo test --release --test fork_latency -- --nocapture\nhotbed stop --diagnose -m "stalled >5m" my-cmd-id\nhotbed diagnostics my-cmd-id`,
       },
       {
         label: "Cloud burst, live migration, and local fast release",
@@ -708,7 +707,7 @@ export const REFERENCE_GROUPS: readonly ReferenceGroup[] = [
 ];
 
 export const BUILTIN_SKILLS: readonly BuiltinSkillRow[] = [
-  { name: "hotbed", when: "Core loop: sessions, runs, output, poll, workspaces, REAPI, Docker, and progress URLs.", route: { to: "/commands", label: "Commands" } },
+  { name: "hotbed", when: "Core loop: sessions, runs, output, poll, workspaces, Docker, and progress URLs.", route: { to: "/commands", label: "Commands" } },
   { name: "hotbed-setup-steps", when: "Adding committed .hotbed/steps scripts, inspecting or rebuilding warm bases.", route: { to: "/", label: "Projects" } },
   { name: "hotbed-board", when: "Coordinating via project Board threads, labels, reactions, and leased DAG Tasks.", route: { to: "/board", label: "Board" } },
   { name: "hotbed-reviews", when: "Requesting, delegating (Codex), triaging, and closing recorded cross-model reviews.", route: { to: "/reviews", label: "Reviews" } },

@@ -1,6 +1,5 @@
 // R2 Object Store archival and TTL expiration for Hotbed CI logs, large job outputs,
-// and artifacts stored under `_ci/` (disjoint from CladeFS Crockford base32 cell prefixes
-// and `_reapi/v2` / `_cas`).
+// and artifacts stored under `_ci/` (disjoint from CladeFS Crockford base32 cell prefixes).
 
 export const DEFAULT_CI_R2_PREFIX = "_ci";
 export const DEFAULT_CI_TTL_DAYS = 14;

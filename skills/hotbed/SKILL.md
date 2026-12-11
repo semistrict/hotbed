@@ -452,16 +452,6 @@ disk. It still waits for its workspace and VM, and for a measurement keeping its
 measurement cannot be started so. It overcommits the node, so start one only when you know it is
 small or urgent, never to jump the queue as a habit.
 
-## Distributed builds (REAPI v2 + CladeFS Packed CAS & EROFS)
-
-Every VM workspace automatically exposes Hotbed's native REAPI v2 gRPC endpoint on loopback (`127.0.0.1:8980`, bridged over virtio-vsock to the host worker with zero credentials inside the VM). Actions execute in isolated Linux sandboxes with **CladeFS Packed CAS** (`cladefs.cas.v1`, compressed zstd packs + Action Cache under `_cas/` in R2, with fallback to direct R2 under `_reapi/v2/` for `>48 MiB` blobs and legacy workers) and **shared read-only EROFS `ublk` mounts** for hot immutable toolchains (`sysroot`, `llvm-build`, `libc++`, promoted at 16 sightings and attached on sighting #1 across nodes).
-
-- Preconfigured workspace environment variables: `HOTBED_REAPI_ADDRESS=127.0.0.1:8980`, `HOTBED_REAPI_INSTANCE=<project>`, `SISO_REAPI_ADDRESS`, `SISO_REAPI_INSTANCE`, `SISO_REAPI_INSECURE=true`, `RBE_service`, `RBE_instance`, `RBE_service_no_security=true`, `RBE_use_application_default_credentials=false`, and `HOTBED_BAZELRC=/run/hotbed/reapi/bazelrc`.
-- **Chromium `siso`:** enable `use_remoteexec = true` (or `use_siso = true`) and run `siso ninja -C out/Release -strict_remote -reapi_address "$HOTBED_REAPI_ADDRESS" -reapi_insecure -reapi_instance "$HOTBED_REAPI_INSTANCE" chrome` (set `-remote_jobs` to match available fleet slots from `hotbed reapi status`).
-- **Bazel:** `bazel --bazelrc="$HOTBED_BAZELRC" build --config=hotbed //...` (or `--remote_executor=grpc://$HOTBED_REAPI_ADDRESS --remote_instance_name="$HOTBED_REAPI_INSTANCE"`).
-- **Status & GC:** `hotbed reapi status` shows cluster slots, worker admission state, `[packed-cas]` capability, action counts, Action Cache hit rates, and CAS traffic; `hotbed reapi gc [--dry-run] [--max-age-days 14]` sweeps expired `_reapi/v2/` and `_cas/` objects from R2 (also runs automatically on the controller's 6-hour cron).
-- **Config:** tune via `hotbed config set` under `reapi` (`enabled`, `executeEnabled`, `maxConcurrency`, `maxLocalCacheBytes`, `r2Bucket`, `r2Endpoint`, `r2Prefix`, `cacheTtlDays`, `maxActionTimeoutSeconds`, `defaultContainerImage`, `dir`: where the L1 cache and action scratch live, default `<worker state>/reapi`; cloud nodes put it on their NVMe).
-
 ## Container builds (Docker + BuildKit) and Cloudflare deploys
 
 Every Linux VM workspace ships with `docker`, `docker-buildx` (BuildKit), `containerd`, `runc`, `iptables-legacy`, and `uidmap` (`newuidmap`/`newgidmap`). `hotbed-guestd` exposes `/run/docker.sock` (`/var/run/docker.sock`) with **on-demand socket activation**: `containerd` and `dockerd` consume zero RAM or boot time until the first `docker` call, use `overlay2` backed by `/var/lib/docker` on the workspace's CladeFS XFS rootfs (so BuildKit layer caches persist across runs and captured bases), and shut down cleanly before VM poweroff/capture.

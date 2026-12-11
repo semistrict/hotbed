@@ -55,7 +55,6 @@ function applyHeartbeatFields(node: Node, hb: HeartbeatRequest): void {
 	node.admission = hb.admission;
 	node.objectStore = hb.objectStore;
 	node.cladefsStore = hb.cladefsStore;
-	node.reapi = hb.reapi;
 }
 
 function shallowCloneNodeRow(row: NodeRow): NodeRow {
@@ -68,7 +67,7 @@ export class FleetStore {
 	 * In-memory cache of active (non-retired) nodes and their parsed HeartbeatRequest.
 	 * FleetStore is the sole writer of node heartbeat/status columns in ControllerDO,
 	 * so caching avoids repeated SQLite reads and protobuf JSON deserialization on
-	 * hot paths (REAPI scheduling, heartbeats, proxy resolution, alarm checks).
+	 * hot paths (heartbeats, proxy resolution, alarm checks).
 	 */
 	private activeListCache: NodeRow[] | null = null;
 	private activeByIdCache: Map<string, NodeRow> | null = null;

@@ -4,18 +4,12 @@ import { createClient, type Interceptor } from "@connectrpc/connect";
 import { createFetchClient } from "@connectrpc/connect/protocol";
 import { createTransport } from "@connectrpc/connect/protocol-connect";
 import { describe, expect, it } from "vite-plus/test";
-import type { ControllerContext } from "../src/context.ts";
 import type { ControllerEnv } from "../src/controller-do.ts";
 import {
 	ClusterService,
 	CreateWorkspaceRequestSchema,
 	HeartbeatRequestSchema,
-	NodeSchema,
-	NodeUsageSchema,
-	REAPIWorkerStatusSchema,
 	ResourcesSchema,
-	RunREAPIActionRequestSchema,
-	RunREAPIActionResponseSchema,
 	SessionService,
 	SyncHeaderSchema,
 	SyncRequestSchema,
@@ -24,9 +18,7 @@ import {
 	WorkspaceService,
 	WorkspaceState,
 } from "../src/gen/hotbed/v1/hotbed_pb.ts";
-import type { NodeRow } from "../src/placement.ts";
 import { QuestionBridgeHub, QUESTION_BRIDGE_TAG } from "../src/question-bridge.ts";
-import { REAPIScheduler } from "../src/reapi-scheduler.ts";
 import {
 	encodeTunnelFrame,
 	TUNNEL_FRAME_MSG,
@@ -376,111 +368,6 @@ describe("WorkerTunnelDO per-worker isolation, routing, and security", () => {
 });
 
 describe("ControllerDO CPU bottleneck regression tests", () => {
-	it("REAPIScheduler assigns freed slots in FIFO order without thundering-herd fleet scans", async () => {
-		const scheduler = new REAPIScheduler();
-		const nowMs = Date.now();
-		let fleetListCalls = 0;
-
-		const nodeRow: NodeRow = {
-			node: create(NodeSchema, {
-				id: "node-reapi-1",
-				hostname: "ubu1",
-				lastSeen: BigInt(nowMs),
-				resources: create(ResourcesSchema, { os: "linux", arch: "amd64", cpus: 2 }),
-				usage: create(NodeUsageSchema, { cpuBusy: 0.1 }),
-				reapi: create(REAPIWorkerStatusSchema, {
-					enabled: true,
-					executeEnabled: true,
-					accepting: true,
-					osFamily: "linux",
-					isa: "x86_64",
-					maxSlots: 2,
-					activeSlots: 0,
-				}),
-			}),
-		};
-
-		let maxConcurrent = 0;
-		let active = 0;
-		const resolvers: Array<() => void> = [];
-		const startedOrder: string[] = [];
-
-		const ctrl = {
-			now: () => nowMs,
-			withOnline: (n: typeof nodeRow.node) => {
-				n.online = true;
-				return n;
-			},
-			store: {
-				fleet: {
-					list: () => {
-						fleetListCalls++;
-						return [{ node: { ...nodeRow.node }, hb: nodeRow.hb }];
-					},
-					get: () => ({ node: { ...nodeRow.node }, hb: nodeRow.hb }),
-				},
-			},
-			tunnel: {
-				isConnected: () => true,
-				callUnary: async (
-					_nodeId: string,
-					_host: string,
-					_proc: string,
-					_rs: unknown,
-					req: unknown,
-				) => {
-					const r = req as { actionDigestHash: string };
-					startedOrder.push(r.actionDigestHash);
-					active++;
-					if (active > maxConcurrent) maxConcurrent = active;
-					await new Promise<void>((resolve) => {
-						resolvers.push(resolve);
-					});
-					active--;
-					return create(RunREAPIActionResponseSchema, { exitCode: 0 });
-				},
-			},
-		} as unknown as ControllerContext;
-
-		// Queue 20 distinct actions against a 2-slot worker (2 running, 18 queued).
-		const jobs = Array.from({ length: 20 }, (_, i) =>
-			scheduler.dispatch(
-				ctrl,
-				create(RunREAPIActionRequestSchema, {
-					actionDigestHash: `act-${i}`,
-					actionDigestSize: 10n,
-					osFamily: "linux",
-					isa: "x86_64",
-				}),
-			),
-		);
-
-		// Wait until the first 2 slots are occupied.
-		await Promise.resolve();
-		expect(resolvers).toHaveLength(2);
-		expect(maxConcurrent).toBe(2);
-
-		const listCallsBeforeDrain = fleetListCalls;
-		// Drain all 20 actions one completion at a time.
-		let completed = 0;
-		while (completed < 20) {
-			const next = resolvers.shift();
-			if (next) {
-				next();
-				completed++;
-			}
-			await new Promise((r) => setTimeout(r, 0));
-		}
-		await Promise.all(jobs);
-
-		const listCallsDuringDrain = fleetListCalls - listCallsBeforeDrain;
-		// Previously: each of the 18 completions woke ALL remaining waiters (sum 1..18 * 2 = ~342 fleet.list() calls).
-		// Now: at most 1 fleet.list() snapshot per onCapacityChange() call (<= 20 total).
-		expect(listCallsDuringDrain).toBeLessThanOrEqual(20);
-		expect(maxConcurrent).toBe(2);
-		expect(startedOrder).toEqual(Array.from({ length: 20 }, (_, i) => `act-${i}`));
-	});
-
 	it("QuestionBridgeHub.isBridgeSocket returns false via tags without calling deserializeAttachment", () => {
 		let deserialized = 0;
 		const fakeCtx = {

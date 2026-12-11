@@ -66,8 +66,6 @@ type WorkerConfig struct {
 	VM *VMConfig `json:"vm,omitempty"`
 	// Freshen configures base freshen duty-cycle caps, cooldowns, and time limits.
 	Freshen *FreshenConfig `json:"freshen,omitempty"`
-	// REAPI configures distributed build (REAPI v2 + R2 CAS/AC) frontend and execution.
-	REAPI *REAPIConfig `json:"reapi,omitempty"`
 	// AutoUpgradeSystem lets a Linux worker automatically stage, wait for idle,
 	// and apply controller-pinned machined, firecracker, and guest kernel updates
 	// (and restart machined.service when managed systemd units change) without
@@ -76,23 +74,6 @@ type WorkerConfig struct {
 	// ManagedHost records host-level units and paths managed by `hotbed worker setup`
 	// so `hotbed serve` reconciles them automatically after self-upgrades.
 	ManagedHost *ManagedHostConfig `json:"managedHost,omitempty"`
-}
-
-// REAPIConfig configures distributed build (REAPI v2 + R2 CAS/AC) on a worker.
-// Pointer fields distinguish explicitly set zeros/false from unset defaults.
-type REAPIConfig struct {
-	Enabled                 *bool   `json:"enabled,omitempty"`
-	ExecuteEnabled          *bool   `json:"executeEnabled,omitempty"`
-	MaxConcurrency          *int    `json:"maxConcurrency,omitempty"`
-	MaxLocalCacheBytes      *uint64 `json:"maxLocalCacheBytes,omitempty"`
-	R2Bucket                *string `json:"r2Bucket,omitempty"`
-	R2Endpoint              *string `json:"r2Endpoint,omitempty"`
-	R2Prefix                *string `json:"r2Prefix,omitempty"`
-	CacheTTLDays            *int    `json:"cacheTtlDays,omitempty"`
-	MaxActionTimeoutSeconds *int    `json:"maxActionTimeoutSeconds,omitempty"`
-	DefaultContainerImage   *string `json:"defaultContainerImage,omitempty"`
-	// Dir holds the L1 CAS, action scratch and images (default <state>/reapi).
-	Dir *string `json:"dir,omitempty"`
 }
 
 // ManagedHostConfig records host-level Linux systemd units and paths owned by

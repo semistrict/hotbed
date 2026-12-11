@@ -24,7 +24,6 @@ import {
 	ReportCloudBootResponseSchema,
 	StampSchema,
 	WorkerConfigSchema,
-	WorkerREAPIConfigSchema,
 	WorkerVMConfigSchema,
 	WorkspaceState,
 	BaseState,
@@ -147,10 +146,7 @@ function artifact(what: string, a: ManagedArtifact | undefined): BootArtifact {
  */
 export function hasWork(ctrl: ControllerContext, nodeId: string, hb?: HeartbeatRequest): boolean {
 	const a = hb?.activity;
-	if (
-		a &&
-		a.commands + a.shells + a.bases + a.freshens + a.forks + a.captures + a.reapiActions > 0
-	) {
+	if (a && a.commands + a.shells + a.bases + a.freshens + a.forks + a.captures > 0) {
 		return true;
 	}
 	const v = ctrl.store.nodeState.view(nodeId);
@@ -951,9 +947,6 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 							cladefsPeerAddr: req.cladefsPeerAddr || undefined,
 							cladefsPeerSite: req.cladefsPeerSite || undefined,
 						}),
-						reapi: req.reapiDir
-							? create(WorkerREAPIConfigSchema, { dir: req.reapiDir })
-							: undefined,
 					}),
 					{ replace: true, ifRevision: 0n, updatedBy: n.hostname, nowMs: ctrl.now() },
 				);

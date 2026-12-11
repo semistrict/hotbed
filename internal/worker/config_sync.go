@@ -82,9 +82,6 @@ func MergeWorkerConfig(local statedir.WorkerConfig, remote *pb.WorkerConfig) sta
 	if local.Freshen != nil {
 		out.Freshen = cloneFreshenConfig(local.Freshen)
 	}
-	if local.REAPI != nil {
-		out.REAPI = cloneREAPIConfig(local.REAPI)
-	}
 	if remote == nil {
 		return out
 	}
@@ -206,55 +203,6 @@ func MergeWorkerConfig(local statedir.WorkerConfig, remote *pb.WorkerConfig) sta
 			out.Freshen.DisableOptional = &v
 		}
 	}
-	if rr := remote.GetReapi(); rr != nil {
-		if out.REAPI == nil {
-			out.REAPI = &statedir.REAPIConfig{}
-		}
-		if rr.Enabled != nil {
-			v := rr.GetEnabled()
-			out.REAPI.Enabled = &v
-		}
-		if rr.ExecuteEnabled != nil {
-			v := rr.GetExecuteEnabled()
-			out.REAPI.ExecuteEnabled = &v
-		}
-		if rr.MaxConcurrency != nil {
-			v := int(rr.GetMaxConcurrency())
-			out.REAPI.MaxConcurrency = &v
-		}
-		if rr.MaxLocalCacheBytes != nil {
-			v := rr.GetMaxLocalCacheBytes()
-			out.REAPI.MaxLocalCacheBytes = &v
-		}
-		if rr.R2Bucket != nil {
-			v := rr.GetR2Bucket()
-			out.REAPI.R2Bucket = &v
-		}
-		if rr.R2Endpoint != nil {
-			v := rr.GetR2Endpoint()
-			out.REAPI.R2Endpoint = &v
-		}
-		if rr.R2Prefix != nil {
-			v := rr.GetR2Prefix()
-			out.REAPI.R2Prefix = &v
-		}
-		if rr.CacheTtlDays != nil {
-			v := int(rr.GetCacheTtlDays())
-			out.REAPI.CacheTTLDays = &v
-		}
-		if rr.MaxActionTimeoutSeconds != nil {
-			v := int(rr.GetMaxActionTimeoutSeconds())
-			out.REAPI.MaxActionTimeoutSeconds = &v
-		}
-		if rr.DefaultContainerImage != nil {
-			v := rr.GetDefaultContainerImage()
-			out.REAPI.DefaultContainerImage = &v
-		}
-		if rr.Dir != nil {
-			v := rr.GetDir()
-			out.REAPI.Dir = &v
-		}
-	}
 	// Top-level default_runtime overrides backend-specific default flags.
 	if remote.DefaultRuntime != nil && remote.GetDefaultRuntime() == runtime.KindVM {
 		if out.VM != nil {
@@ -287,9 +235,6 @@ func RequiresConfigRestart(cur, next statedir.WorkerConfig) bool {
 			cur.VM.MachinedBucket != next.VM.MachinedBucket {
 			return true
 		}
-	}
-	if !reapiConfigEqual(cur.REAPI, next.REAPI) {
-		return true
 	}
 	return false
 }
@@ -531,9 +476,6 @@ func workerConfigEqual(a, b statedir.WorkerConfig) bool {
 	if !freshenConfigEqual(a.Freshen, b.Freshen) {
 		return false
 	}
-	if !reapiConfigEqual(a.REAPI, b.REAPI) {
-		return false
-	}
 	return true
 }
 
@@ -599,76 +541,4 @@ func freshenConfigEqual(a, b *statedir.FreshenConfig) bool {
 		ptrEqual(a.MaxRequiredDurationSeconds, b.MaxRequiredDurationSeconds) &&
 		ptrEqual(a.IdleDelaySeconds, b.IdleDelaySeconds) &&
 		ptrEqual(a.DisableOptional, b.DisableOptional)
-}
-
-func cloneREAPIConfig(in *statedir.REAPIConfig) *statedir.REAPIConfig {
-	if in == nil {
-		return nil
-	}
-	out := &statedir.REAPIConfig{}
-	if in.Enabled != nil {
-		v := *in.Enabled
-		out.Enabled = &v
-	}
-	if in.ExecuteEnabled != nil {
-		v := *in.ExecuteEnabled
-		out.ExecuteEnabled = &v
-	}
-	if in.MaxConcurrency != nil {
-		v := *in.MaxConcurrency
-		out.MaxConcurrency = &v
-	}
-	if in.MaxLocalCacheBytes != nil {
-		v := *in.MaxLocalCacheBytes
-		out.MaxLocalCacheBytes = &v
-	}
-	if in.R2Bucket != nil {
-		v := *in.R2Bucket
-		out.R2Bucket = &v
-	}
-	if in.R2Endpoint != nil {
-		v := *in.R2Endpoint
-		out.R2Endpoint = &v
-	}
-	if in.R2Prefix != nil {
-		v := *in.R2Prefix
-		out.R2Prefix = &v
-	}
-	if in.CacheTTLDays != nil {
-		v := *in.CacheTTLDays
-		out.CacheTTLDays = &v
-	}
-	if in.MaxActionTimeoutSeconds != nil {
-		v := *in.MaxActionTimeoutSeconds
-		out.MaxActionTimeoutSeconds = &v
-	}
-	if in.DefaultContainerImage != nil {
-		v := *in.DefaultContainerImage
-		out.DefaultContainerImage = &v
-	}
-	if in.Dir != nil {
-		v := *in.Dir
-		out.Dir = &v
-	}
-	return out
-}
-
-func reapiConfigEqual(a, b *statedir.REAPIConfig) bool {
-	if (a == nil) != (b == nil) {
-		return false
-	}
-	if a == nil {
-		return true
-	}
-	return ptrEqual(a.Enabled, b.Enabled) &&
-		ptrEqual(a.ExecuteEnabled, b.ExecuteEnabled) &&
-		ptrEqual(a.MaxConcurrency, b.MaxConcurrency) &&
-		ptrEqual(a.MaxLocalCacheBytes, b.MaxLocalCacheBytes) &&
-		ptrEqual(a.R2Bucket, b.R2Bucket) &&
-		ptrEqual(a.R2Endpoint, b.R2Endpoint) &&
-		ptrEqual(a.R2Prefix, b.R2Prefix) &&
-		ptrEqual(a.CacheTTLDays, b.CacheTTLDays) &&
-		ptrEqual(a.MaxActionTimeoutSeconds, b.MaxActionTimeoutSeconds) &&
-		ptrEqual(a.DefaultContainerImage, b.DefaultContainerImage) &&
-		ptrEqual(a.Dir, b.Dir)
 }

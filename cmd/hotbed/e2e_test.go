@@ -452,9 +452,13 @@ func TestSessionWithSyncedCheckout(t *testing.T) {
 	if _, e := c.fails("stop", "-s", "quiet-heron", srv.Id); e.Code != api.CodeNotFound {
 		t.Errorf("stop from another session: %+v", e)
 	}
+	// From outside the worktree bound to quiet-heron, starting the same name conflicts
+	// (inside the bound worktree, `session start quiet-heron` idempotently resumes it).
+	c.chdir(t.TempDir())
 	if _, e := c.fails("session", "start", "quiet-heron"); e.Code != api.CodeConflict {
 		t.Errorf("start of a taken name: %+v", e)
 	}
+	c.chdir(agent)
 
 	// The cockpit sees it all.
 	snap := &pb.Snapshot{}

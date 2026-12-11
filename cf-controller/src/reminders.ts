@@ -74,10 +74,6 @@ export function compilerCacheReminder(): string {
 	return 'Compiler caches: `ccache` (`$CCACHE_DIR=/work/.hotbed/ccache`, `/usr/lib/ccache` on `PATH`) and `sccache` (`$SCCACHE_DIR=/work/.hotbed/sccache`, wired via Cargo config) are preconfigured and shared across nodes via CladeFS base capture. For custom/bundled toolchains (e.g. GN `cc_wrapper="ccache"`, CMake `-DCMAKE_*_COMPILER_LAUNCHER=ccache`), keep the default `$CCACHE_DIR`/`$SCCACHE_DIR`; disable per-command with `CCACHE_DISABLE=1` or `RUSTC_WRAPPER=""`, and run `hotbed workspace capture` to publish a warmed workspace immediately.';
 }
 
-export function distributedBuildsReminder(): string {
-	return 'Distributed builds (REAPI v2 + CladeFS Packed CAS & EROFS): for large `siso`, `bazel`, or `buck2` builds (e.g. Chromium), use Hotbed\'s built-in REAPI v2 cluster instead of building locally inside one VM — endpoint `$HOTBED_REAPI_ADDRESS` (`127.0.0.1:8980`, zero credentials inside the VM). Pass `siso ninja -strict_remote -reapi_address "$HOTBED_REAPI_ADDRESS" -reapi_insecure -reapi_instance "$HOTBED_REAPI_INSTANCE"` for `siso`, or `bazel --bazelrc="$HOTBED_BAZELRC" build --config=hotbed //...` for Bazel; inspect fleet slots and `[packed-cas]` workers with `hotbed reapi status`.';
-}
-
 export function commandProgressReminder(): string {
 	return 'Live progress: for long-running commands (builds, large test suites, migrations, benchmarks), report live status and percent complete via `curl -fsS --max-time 2 "$HOTBED_PROGRESS_URL" -d \'{"status":"...","percent":50}\' >/dev/null 2>&1 || true` (or `?status=...&percent=50`, zero credentials, auto-scoped per command; displayed in the Cockpit UI, `hotbed ps`, `hotbed session status`, and `hotbed output`).';
 }
@@ -90,7 +86,6 @@ export function sessionStartReminder(p?: Project | null, persistentAgentSlug?: s
 	const parts = [
 		setupStepsReminder(p),
 		compilerCacheReminder(),
-		distributedBuildsReminder(),
 		commandProgressReminder(),
 		ciReminder(),
 	];

@@ -17,7 +17,6 @@ import (
 	"github.com/semistrict/hotbed/internal/gitauth"
 	"github.com/semistrict/hotbed/internal/ci"
 	"github.com/semistrict/hotbed/internal/gitops"
-	"github.com/semistrict/hotbed/internal/reapi"
 	"github.com/semistrict/hotbed/internal/unit"
 )
 
@@ -45,13 +44,6 @@ const syncApplyArg = "__sync-apply"
 func Main(args []string) {
 	if len(args) == 0 {
 		return
-	}
-	if args[0] == reapi.SandboxSubcommand {
-		if err := reapi.RunSandboxChild(); err != nil {
-			fmt.Fprintf(os.Stderr, "hotbed reapi-sandbox: %v\n", err)
-			os.Exit(126)
-		}
-		os.Exit(0)
 	}
 	if args[0] == ci.ExecSubcommand {
 		os.Exit(ci.RunExecMain(args[1:]))

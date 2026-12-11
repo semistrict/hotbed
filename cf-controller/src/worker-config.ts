@@ -4,14 +4,12 @@ import {
 	OrgControllerConfigSchema,
 	WorkerConfigSchema,
 	WorkerFreshenConfigSchema,
-	WorkerREAPIConfigSchema,
 	WorkerSystemConfigSchema,
 	WorkerVMConfigSchema,
 	type ManagedArtifact,
 	type OrgControllerConfig,
 	type WorkerConfig,
 	type WorkerFreshenConfig,
-	type WorkerREAPIConfig,
 	type WorkerSystemConfig,
 	type WorkerVMConfig,
 } from "./gen/hotbed/v1/hotbed_pb.ts";
@@ -189,47 +187,6 @@ export function validateWorkerConfig(cfg: WorkerConfig, scope = ""): void {
 			);
 		}
 	}
-	if (cfg.reapi) {
-		const r = cfg.reapi;
-		if (r.maxConcurrency !== undefined && r.maxConcurrency < 0) {
-			throw hotbedError(
-				ErrorCode.InvalidArgs,
-				`reapi.max_concurrency must be >= 0 (got ${r.maxConcurrency})`,
-			);
-		}
-		if (r.cacheTtlDays !== undefined && r.cacheTtlDays < 0) {
-			throw hotbedError(
-				ErrorCode.InvalidArgs,
-				`reapi.cache_ttl_days must be >= 0 (got ${r.cacheTtlDays})`,
-			);
-		}
-		if (r.maxActionTimeoutSeconds !== undefined && r.maxActionTimeoutSeconds < 0) {
-			throw hotbedError(
-				ErrorCode.InvalidArgs,
-				`reapi.max_action_timeout_seconds must be >= 0 (got ${r.maxActionTimeoutSeconds})`,
-			);
-		}
-		if (r.dir && !r.dir.startsWith("/")) {
-			throw hotbedError(
-				ErrorCode.InvalidArgs,
-				`reapi.dir must be an absolute path (got "${r.dir}")`,
-			);
-		}
-		if (r.r2Endpoint) {
-			let parsed: URL;
-			try {
-				parsed = new URL(r.r2Endpoint.trim());
-			} catch {
-				throw hotbedError(ErrorCode.InvalidArgs, `invalid reapi.r2_endpoint "${r.r2Endpoint}"`);
-			}
-			if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-				throw hotbedError(
-					ErrorCode.InvalidArgs,
-					`reapi.r2_endpoint "${r.r2Endpoint}" must use http or https`,
-				);
-			}
-		}
-	}
 }
 
 function normalizeArtifactMap(
@@ -357,31 +314,6 @@ export function mergeOrgControllerConfig(
 	return out;
 }
 
-export function mergeWorkerREAPIConfig(
-	base?: WorkerREAPIConfig,
-	patch?: WorkerREAPIConfig,
-): WorkerREAPIConfig | undefined {
-	if (!base && !patch) return undefined;
-	const out = base ? clone(WorkerREAPIConfigSchema, base) : create(WorkerREAPIConfigSchema);
-	if (!patch) return out;
-	if (patch.enabled !== undefined) out.enabled = patch.enabled;
-	if (patch.executeEnabled !== undefined) out.executeEnabled = patch.executeEnabled;
-	if (patch.maxConcurrency !== undefined) out.maxConcurrency = patch.maxConcurrency;
-	if (patch.maxLocalCacheBytes !== undefined) out.maxLocalCacheBytes = patch.maxLocalCacheBytes;
-	if (patch.r2Bucket !== undefined) out.r2Bucket = patch.r2Bucket;
-	if (patch.r2Endpoint !== undefined) out.r2Endpoint = patch.r2Endpoint;
-	if (patch.r2Prefix !== undefined) out.r2Prefix = patch.r2Prefix;
-	if (patch.cacheTtlDays !== undefined) out.cacheTtlDays = patch.cacheTtlDays;
-	if (patch.maxActionTimeoutSeconds !== undefined) {
-		out.maxActionTimeoutSeconds = patch.maxActionTimeoutSeconds;
-	}
-	if (patch.defaultContainerImage !== undefined) {
-		out.defaultContainerImage = patch.defaultContainerImage;
-	}
-	if (patch.dir !== undefined) out.dir = patch.dir;
-	return out;
-}
-
 export function mergeWorkerConfig(base: WorkerConfig | null, patch: WorkerConfig): WorkerConfig {
 	const out = base ? clone(WorkerConfigSchema, base) : create(WorkerConfigSchema);
 	if (patch.defaultRuntime !== undefined) out.defaultRuntime = patch.defaultRuntime;
@@ -391,7 +323,6 @@ export function mergeWorkerConfig(base: WorkerConfig | null, patch: WorkerConfig
 	out.system = mergeWorkerSystemConfig(out.system, patch.system);
 	out.freshen = mergeWorkerFreshenConfig(out.freshen, patch.freshen);
 	out.controller = mergeOrgControllerConfig(out.controller, patch.controller);
-	out.reapi = mergeWorkerREAPIConfig(out.reapi, patch.reapi);
 	return out;
 }
 

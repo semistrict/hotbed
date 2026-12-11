@@ -43,8 +43,6 @@ const (
 	BoardServiceName = "hotbed.v1.BoardService"
 	// CloudServiceName is the fully-qualified name of the CloudService service.
 	CloudServiceName = "hotbed.v1.CloudService"
-	// REAPIServiceName is the fully-qualified name of the REAPIService service.
-	REAPIServiceName = "hotbed.v1.REAPIService"
 	// CIServiceName is the fully-qualified name of the CIService service.
 	CIServiceName = "hotbed.v1.CIService"
 	// AgentServiceName is the fully-qualified name of the AgentService service.
@@ -308,9 +306,6 @@ const (
 	// WorkspaceServiceImportOSBaseImageProcedure is the procedure name of the WorkspaceService's
 	// ImportOSBaseImage RPC.
 	WorkspaceServiceImportOSBaseImageProcedure = "/hotbed.v1.WorkspaceService/ImportOSBaseImage"
-	// WorkspaceServiceRunREAPIActionProcedure is the procedure name of the WorkspaceService's
-	// RunREAPIAction RPC.
-	WorkspaceServiceRunREAPIActionProcedure = "/hotbed.v1.WorkspaceService/RunREAPIAction"
 	// ScheduleServicePutScheduleProcedure is the procedure name of the ScheduleService's PutSchedule
 	// RPC.
 	ScheduleServicePutScheduleProcedure = "/hotbed.v1.ScheduleService/PutSchedule"
@@ -600,15 +595,6 @@ const (
 	// CloudServiceTakeCloudBootSecretsProcedure is the procedure name of the CloudService's
 	// TakeCloudBootSecrets RPC.
 	CloudServiceTakeCloudBootSecretsProcedure = "/hotbed.v1.CloudService/TakeCloudBootSecrets"
-	// REAPIServiceGetREAPIStatusProcedure is the procedure name of the REAPIService's GetREAPIStatus
-	// RPC.
-	REAPIServiceGetREAPIStatusProcedure = "/hotbed.v1.REAPIService/GetREAPIStatus"
-	// REAPIServiceSweepREAPICacheProcedure is the procedure name of the REAPIService's SweepREAPICache
-	// RPC.
-	REAPIServiceSweepREAPICacheProcedure = "/hotbed.v1.REAPIService/SweepREAPICache"
-	// REAPIServiceDispatchREAPIActionProcedure is the procedure name of the REAPIService's
-	// DispatchREAPIAction RPC.
-	REAPIServiceDispatchREAPIActionProcedure = "/hotbed.v1.REAPIService/DispatchREAPIAction"
 	// CIServiceStartCIRunProcedure is the procedure name of the CIService's StartCIRun RPC.
 	CIServiceStartCIRunProcedure = "/hotbed.v1.CIService/StartCIRun"
 	// CIServiceListCIRunsProcedure is the procedure name of the CIService's ListCIRuns RPC.
@@ -2984,13 +2970,6 @@ var (
 			Procedure:  WorkspaceServiceImportOSBaseImageProcedure,
 		}
 	})
-	workspaceServiceRunREAPIActionSpec = sync.OnceValue(func() connect.Spec {
-		return connect.Spec{
-			StreamType: connect.StreamTypeUnary,
-			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("WorkspaceService").Methods().ByName("RunREAPIAction"),
-			Procedure:  WorkspaceServiceRunREAPIActionProcedure,
-		}
-	})
 )
 
 // WorkspaceServiceClient is a client for the hotbed.v1.WorkspaceService service.
@@ -3152,11 +3131,6 @@ type WorkspaceServiceClient interface {
 	// syncs it to the shared bucket, and returns the resulting CladefsCell.
 	// Called only by the controller on behalf of ClusterService.EnsureOSBaseImage.
 	ImportOSBaseImage(context.Context, *v1.ImportOSBaseImageRequest) (*v1.ImportOSBaseImageResponse, error)
-	// RunREAPIAction executes one REAPI v2 build action on this worker (fetching
-	// inputs from L1/R2 CAS, running in a hermetic sandbox under hotbed.slice,
-	// uploading outputs to CAS, and returning the serialized ActionResult).
-	// Called only by the controller on behalf of REAPIService.DispatchREAPIAction.
-	RunREAPIAction(context.Context, *v1.RunREAPIActionRequest) (*v1.RunREAPIActionResponse, error)
 }
 
 // NewWorkspaceServiceClient constructs a client for the hotbed.v1.WorkspaceService service.
@@ -3458,11 +3432,6 @@ type WorkspaceServiceHandler interface {
 	// syncs it to the shared bucket, and returns the resulting CladefsCell.
 	// Called only by the controller on behalf of ClusterService.EnsureOSBaseImage.
 	ImportOSBaseImage(context.Context, *v1.ImportOSBaseImageRequest) (*v1.ImportOSBaseImageResponse, error)
-	// RunREAPIAction executes one REAPI v2 build action on this worker (fetching
-	// inputs from L1/R2 CAS, running in a hermetic sandbox under hotbed.slice,
-	// uploading outputs to CAS, and returning the serialized ActionResult).
-	// Called only by the controller on behalf of REAPIService.DispatchREAPIAction.
-	RunREAPIAction(context.Context, *v1.RunREAPIActionRequest) (*v1.RunREAPIActionResponse, error)
 }
 
 // RegisterWorkspaceServiceHandler registers svc as the hotbed.v1.WorkspaceService implementation on
@@ -3516,7 +3485,6 @@ func RegisterWorkspaceServiceHandler(server *connect.Server, svc WorkspaceServic
 		connect.Method{Spec: workspaceServiceFinalizeWorkspaceMigrationSpec(), Handler: adapter.finalizeWorkspaceMigration},
 		connect.Method{Spec: workspaceServiceAbortWorkspaceMigrationSpec(), Handler: adapter.abortWorkspaceMigration},
 		connect.Method{Spec: workspaceServiceImportOSBaseImageSpec(), Handler: adapter.importOSBaseImage},
-		connect.Method{Spec: workspaceServiceRunREAPIActionSpec(), Handler: adapter.runREAPIAction},
 	)
 }
 
@@ -3799,10 +3767,6 @@ func (UnimplementedWorkspaceServiceHandler) AbortWorkspaceMigration(context.Cont
 
 func (UnimplementedWorkspaceServiceHandler) ImportOSBaseImage(context.Context, *v1.ImportOSBaseImageRequest) (*v1.ImportOSBaseImageResponse, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.WorkspaceService.ImportOSBaseImage is not implemented")
-}
-
-func (UnimplementedWorkspaceServiceHandler) RunREAPIAction(context.Context, *v1.RunREAPIActionRequest) (*v1.RunREAPIActionResponse, error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.WorkspaceService.RunREAPIAction is not implemented")
 }
 
 type workspaceServiceClient struct {
@@ -4172,14 +4136,6 @@ func (c *workspaceServiceClient) AbortWorkspaceMigration(ctx context.Context, re
 func (c *workspaceServiceClient) ImportOSBaseImage(ctx context.Context, req *v1.ImportOSBaseImageRequest) (*v1.ImportOSBaseImageResponse, error) {
 	var res v1.ImportOSBaseImageResponse
 	if err := c.client.CallUnary(ctx, workspaceServiceImportOSBaseImageSpec(), req, &res); err != nil {
-		return nil, err
-	}
-	return &res, nil
-}
-
-func (c *workspaceServiceClient) RunREAPIAction(ctx context.Context, req *v1.RunREAPIActionRequest) (*v1.RunREAPIActionResponse, error) {
-	var res v1.RunREAPIActionResponse
-	if err := c.client.CallUnary(ctx, workspaceServiceRunREAPIActionSpec(), req, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil
@@ -4709,18 +4665,6 @@ func (h workspaceServiceHandler) importOSBaseImage(ctx context.Context, _ connec
 		return err
 	}
 	res, err := h.svc.ImportOSBaseImage(ctx, &req)
-	if err != nil {
-		return err
-	}
-	return stream.Send(res)
-}
-
-func (h workspaceServiceHandler) runREAPIAction(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
-	var req v1.RunREAPIActionRequest
-	if err := stream.Receive(&req); err != nil {
-		return err
-	}
-	res, err := h.svc.RunREAPIAction(ctx, &req)
 	if err != nil {
 		return err
 	}
@@ -9121,152 +9065,6 @@ func (h cloudServiceHandler) takeCloudBootSecrets(ctx context.Context, _ connect
 		return err
 	}
 	res, err := h.svc.TakeCloudBootSecrets(ctx, &req)
-	if err != nil {
-		return err
-	}
-	return stream.Send(res)
-}
-
-var (
-	rEAPIServiceGetREAPIStatusSpec = sync.OnceValue(func() connect.Spec {
-		return connect.Spec{
-			StreamType:       connect.StreamTypeUnary,
-			Schema:           v1.File_hotbed_v1_hotbed_proto.Services().ByName("REAPIService").Methods().ByName("GetREAPIStatus"),
-			Procedure:        REAPIServiceGetREAPIStatusProcedure,
-			IdempotencyLevel: connect.IdempotencyIdempotent,
-		}
-	})
-	rEAPIServiceSweepREAPICacheSpec = sync.OnceValue(func() connect.Spec {
-		return connect.Spec{
-			StreamType: connect.StreamTypeUnary,
-			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("REAPIService").Methods().ByName("SweepREAPICache"),
-			Procedure:  REAPIServiceSweepREAPICacheProcedure,
-		}
-	})
-	rEAPIServiceDispatchREAPIActionSpec = sync.OnceValue(func() connect.Spec {
-		return connect.Spec{
-			StreamType: connect.StreamTypeUnary,
-			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("REAPIService").Methods().ByName("DispatchREAPIAction"),
-			Procedure:  REAPIServiceDispatchREAPIActionProcedure,
-		}
-	})
-)
-
-// REAPIServiceClient is a client for the hotbed.v1.REAPIService service.
-type REAPIServiceClient interface {
-	// Show distributed build (REAPI v2 + R2 CAS) fleet status, worker execution
-	// slots, and cache metrics.
-	GetREAPIStatus(context.Context, *v1.GetREAPIStatusRequest) (*v1.GetREAPIStatusResponse, error)
-	// Sweep expired REAPI v2 CAS and Action Cache objects from the cluster R2 bucket.
-	SweepREAPICache(context.Context, *v1.SweepREAPICacheRequest) (*v1.SweepREAPICacheResponse, error)
-	// Worker-to-controller RPC: dispatch a REAPI v2 action across the fleet to an
-	// eligible execution worker.
-	DispatchREAPIAction(context.Context, *v1.RunREAPIActionRequest) (*v1.RunREAPIActionResponse, error)
-}
-
-// NewREAPIServiceClient constructs a client for the hotbed.v1.REAPIService service. Multiple
-// service clients may share a single connect.Client.
-func NewREAPIServiceClient(client *connect.Client) REAPIServiceClient {
-	return &rEAPIServiceClient{client: client}
-}
-
-// REAPIServiceHandler is an implementation of the hotbed.v1.REAPIService service.
-type REAPIServiceHandler interface {
-	// Show distributed build (REAPI v2 + R2 CAS) fleet status, worker execution
-	// slots, and cache metrics.
-	GetREAPIStatus(context.Context, *v1.GetREAPIStatusRequest) (*v1.GetREAPIStatusResponse, error)
-	// Sweep expired REAPI v2 CAS and Action Cache objects from the cluster R2 bucket.
-	SweepREAPICache(context.Context, *v1.SweepREAPICacheRequest) (*v1.SweepREAPICacheResponse, error)
-	// Worker-to-controller RPC: dispatch a REAPI v2 action across the fleet to an
-	// eligible execution worker.
-	DispatchREAPIAction(context.Context, *v1.RunREAPIActionRequest) (*v1.RunREAPIActionResponse, error)
-}
-
-// RegisterREAPIServiceHandler registers svc as the hotbed.v1.REAPIService implementation on server.
-func RegisterREAPIServiceHandler(server *connect.Server, svc REAPIServiceHandler) {
-	adapter := rEAPIServiceHandler{svc: svc}
-	server.Register(
-		connect.Method{Spec: rEAPIServiceGetREAPIStatusSpec(), Handler: adapter.getREAPIStatus},
-		connect.Method{Spec: rEAPIServiceSweepREAPICacheSpec(), Handler: adapter.sweepREAPICache},
-		connect.Method{Spec: rEAPIServiceDispatchREAPIActionSpec(), Handler: adapter.dispatchREAPIAction},
-	)
-}
-
-// UnimplementedREAPIServiceHandler returns CodeUnimplemented from all methods.
-type UnimplementedREAPIServiceHandler struct{}
-
-func (UnimplementedREAPIServiceHandler) GetREAPIStatus(context.Context, *v1.GetREAPIStatusRequest) (*v1.GetREAPIStatusResponse, error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.REAPIService.GetREAPIStatus is not implemented")
-}
-
-func (UnimplementedREAPIServiceHandler) SweepREAPICache(context.Context, *v1.SweepREAPICacheRequest) (*v1.SweepREAPICacheResponse, error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.REAPIService.SweepREAPICache is not implemented")
-}
-
-func (UnimplementedREAPIServiceHandler) DispatchREAPIAction(context.Context, *v1.RunREAPIActionRequest) (*v1.RunREAPIActionResponse, error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.REAPIService.DispatchREAPIAction is not implemented")
-}
-
-type rEAPIServiceClient struct {
-	client *connect.Client
-}
-
-func (c *rEAPIServiceClient) GetREAPIStatus(ctx context.Context, req *v1.GetREAPIStatusRequest) (*v1.GetREAPIStatusResponse, error) {
-	var res v1.GetREAPIStatusResponse
-	if err := c.client.CallUnary(ctx, rEAPIServiceGetREAPIStatusSpec(), req, &res); err != nil {
-		return nil, err
-	}
-	return &res, nil
-}
-
-func (c *rEAPIServiceClient) SweepREAPICache(ctx context.Context, req *v1.SweepREAPICacheRequest) (*v1.SweepREAPICacheResponse, error) {
-	var res v1.SweepREAPICacheResponse
-	if err := c.client.CallUnary(ctx, rEAPIServiceSweepREAPICacheSpec(), req, &res); err != nil {
-		return nil, err
-	}
-	return &res, nil
-}
-
-func (c *rEAPIServiceClient) DispatchREAPIAction(ctx context.Context, req *v1.RunREAPIActionRequest) (*v1.RunREAPIActionResponse, error) {
-	var res v1.RunREAPIActionResponse
-	if err := c.client.CallUnary(ctx, rEAPIServiceDispatchREAPIActionSpec(), req, &res); err != nil {
-		return nil, err
-	}
-	return &res, nil
-}
-
-type rEAPIServiceHandler struct{ svc REAPIServiceHandler }
-
-func (h rEAPIServiceHandler) getREAPIStatus(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
-	var req v1.GetREAPIStatusRequest
-	if err := stream.Receive(&req); err != nil {
-		return err
-	}
-	res, err := h.svc.GetREAPIStatus(ctx, &req)
-	if err != nil {
-		return err
-	}
-	return stream.Send(res)
-}
-
-func (h rEAPIServiceHandler) sweepREAPICache(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
-	var req v1.SweepREAPICacheRequest
-	if err := stream.Receive(&req); err != nil {
-		return err
-	}
-	res, err := h.svc.SweepREAPICache(ctx, &req)
-	if err != nil {
-		return err
-	}
-	return stream.Send(res)
-}
-
-func (h rEAPIServiceHandler) dispatchREAPIAction(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
-	var req v1.RunREAPIActionRequest
-	if err := stream.Receive(&req); err != nil {
-		return err
-	}
-	res, err := h.svc.DispatchREAPIAction(ctx, &req)
 	if err != nil {
 		return err
 	}

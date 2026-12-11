@@ -526,10 +526,6 @@ func TestSetupStepsReminder(t *testing.T) {
 		"CCACHE_DIR=/work/.hotbed/ccache",
 		"SCCACHE_DIR=/work/.hotbed/sccache",
 		"hotbed workspace capture",
-		"Distributed builds (REAPI v2 + CladeFS Packed CAS & EROFS):",
-		"HOTBED_REAPI_ADDRESS",
-		"-strict_remote",
-		"hotbed reapi status",
 		"CI (SHA-keyed & mid-run reruns):",
 		"hotbed ci rerun-node",
 	} {

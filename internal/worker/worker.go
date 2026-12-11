@@ -343,12 +343,6 @@ func Run(ctx context.Context, dir string, cfg statedir.WorkerConfig, hc *http.Cl
 	gitAuth := hotbedv1connect.NewGitAuthServiceClient(ctrlConn)
 	cfAuthClient := hotbedv1connect.NewCloudflareAuthServiceClient(ctrlConn)
 	cfAuthHTTP := &http.Client{Transport: followTransport, Timeout: 5 * time.Minute}
-	reapiHTTP := &http.Client{Transport: hc.Transport, Timeout: 20 * time.Minute}
-	reapiConn, err := api.Dial(effCfg.Controller, api.DefaultPort, reapiHTTP, ctrlInterceptors...)
-	if err != nil {
-		return err
-	}
-	reapiClient := hotbedv1connect.NewREAPIServiceClient(reapiConn)
 
 	ecfg := EngineConfig{
 		Dir: dir, NodeID: self.NodeID, Host: self.Hostname, User: effCfg.User,
@@ -359,11 +353,10 @@ func Run(ctx context.Context, dir string, cfg statedir.WorkerConfig, hc *http.Cl
 			HTTPClient:        cfAuthHTTP,
 			Client:            cfAuthClient,
 		},
-		REAPIClient: reapiClient,
 		Inspector: inspector, Profiler: prof,
 		Units: hostUnits(), System: hostSystem(effCfg.Slice),
 		DaemonLogs: dlogs, ControllerNodeID: effCfg.ControllerNodeID, RequireController: true,
-		Artifacts: artifacts, Freshen: effCfg.Freshen, REAPI: effCfg.REAPI,
+		Artifacts: artifacts, Freshen: effCfg.Freshen,
 		AutoUpgradeSystem: effCfg.AutoUpgradeSystem,
 		ManagedHost:       effCfg.ManagedHost,
 	}

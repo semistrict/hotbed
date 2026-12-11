@@ -26,10 +26,6 @@ func startGitAuthBridge(vsockUDS, targetHostSock, vmUser string) (*gitAuthBridge
 	return startHostVsockBridge(vsockUDS, guestd.GitAuthPort, targetHostSock, vmUser)
 }
 
-func startREAPIBridge(vsockUDS, targetHostSock, vmUser string) (*gitAuthBridge, error) {
-	return startHostVsockBridge(vsockUDS, guestd.REAPIPort, targetHostSock, vmUser)
-}
-
 func startCFAuthBridge(vsockUDS, targetHostSock, vmUser string) (*gitAuthBridge, error) {
 	return startHostVsockBridge(vsockUDS, guestd.CloudflareAuthPort, targetHostSock, vmUser)
 }

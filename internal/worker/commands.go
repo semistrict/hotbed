@@ -1847,7 +1847,6 @@ func (e *Engine) commandEnv(c *command) []string {
 	}
 	env := append(cacheEnv(), "XDG_RUNTIME_DIR="+runDir, "SCCACHE_SERVER_UDS="+runDir+"/sccache.sock")
 	if e.runsInGuest(c) {
-		env = append(env, e.reapiWorkspaceEnv(c.rec.Project)...)
 		if e.cfAuth != nil {
 			env = append(env, e.cfAuth.WorkspaceEnv(c.rec.Env)...)
 		}

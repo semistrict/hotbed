@@ -16,8 +16,7 @@
 // other daemons: the credentials go to /etc/cladefs/peer-tls, cladefs.toml
 // gets [peers] at its public address, the guard opens that one port (every
 // call on it mutually authenticated by the hosts' CA), and its worker reports
-// the address so the controller adds it to every node's peers. Its worker's
-// REAPI cache and action scratch go on its first data NVMe when it has one.
+// the address so the controller adds it to every node's peers.
 
 /** A binary the script downloads: from url, or from the controller's path with the join token. */
 export interface BootArtifact {
@@ -52,8 +51,6 @@ export interface BootstrapSpec {
 export const CLADEFS_PEER_PORT = 9185;
 /** Where a node keeps the peer credentials ([peers].tls_dir). */
 export const CLADEFS_PEER_TLS_DIR = "/etc/cladefs/peer-tls";
-/** The REAPI directory under a node's first data disk's mount. */
-export const REAPI_DIR_ON_NVME = "/mnt/cladefs0/hotbed-reapi";
 
 /** The unprivileged user its commands run as. */
 export const CLOUD_COMMAND_USER = "hotbed";
@@ -100,10 +97,10 @@ call() {
   curl -fsS -m 30 --retry 5 --retry-all-errors -X POST "$CTRL/hotbed.v1.CloudService/$1" \\
     -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' --data-binary "$2"
 }
-# report STEP [ERROR [CELL_ROOT PEER_ADDR REAPI_DIR PEER_SITE]]: tells the controller
+# report STEP [ERROR [CELL_ROOT PEER_ADDR PEER_SITE]]: tells the controller
 # how far it got (and, with CELL_ROOT, the worker's config).
 report() {
-  call ReportCloudBoot "{\\"hostname\\":$(json "$HOST"),\\"step\\":$(json "$1"),\\"error\\":$(json "\${2:-}"),\\"cellRoot\\":$(json "\${3:-}"),\\"cladefsPeerAddr\\":$(json "\${4:-}"),\\"reapiDir\\":$(json "\${5:-}"),\\"cladefsPeerSite\\":$(json "\${6:-}")}" >/dev/null
+  call ReportCloudBoot "{\\"hostname\\":$(json "$HOST"),\\"step\\":$(json "$1"),\\"error\\":$(json "\${2:-}"),\\"cellRoot\\":$(json "\${3:-}"),\\"cladefsPeerAddr\\":$(json "\${4:-}"),\\"cladefsPeerSite\\":$(json "\${5:-}")}" >/dev/null
 }
 step() { STEP=$1; echo "== $(date -Is) $1"; report "$1" || true; }
 trap 'rc=$?; report "$STEP" "exit $rc: $(tail -n 12 /var/log/hotbed-bootstrap.log | tr -d "\\r")" || true' ERR
@@ -147,10 +144,7 @@ export DEBIAN_FRONTEND=noninteractive
 # linux-generic-hwe-24.04 upgrades Vultr's Ubuntu 24.04 GA 6.8 kernel to 6.9+
 # (7.0 HWE), which provides pidfs for cladefsd's ServeMemory Mappings backend.
 apt-get -o DPkg::Lock::Timeout=900 update -qq
-apt-get -o DPkg::Lock::Timeout=900 install -y -qq git xfsprogs erofs-utils nftables ca-certificates curl python3 linux-generic-hwe-24.04
-printf 'ublk_drv\nerofs\n' > /etc/modules-load.d/hotbed-reapi.conf
-modprobe ublk_drv || true
-modprobe erofs || true
+apt-get -o DPkg::Lock::Timeout=900 install -y -qq git xfsprogs nftables ca-certificates curl python3 linux-generic-hwe-24.04
 
 step "guarding the public network"
 # Workers listen on nothing: drop what comes in on the public interface but
@@ -233,14 +227,6 @@ for dev in $(lsblk -dnpo NAME,TYPE | awk '$2 == "disk" && $1 !~ /zram|loop/ {pri
   mount "$mnt"
   roots+=("$mnt/cladefsd")
 done
-# The worker's REAPI cache and action scratch go on the first data disk, not
-# the OS disk: actions hardlink their inputs from the cache, thousands a second.
-if [[ $n -gt 0 ]]; then
-  REAPI_DIR=${REAPI_DIR_ON_NVME}
-  install -d -m 0755 "$REAPI_DIR"
-else
-  REAPI_DIR=""
-fi
 join() { local IFS=:; echo "$*"; }
 under() { local out=() r; for r in "\${roots[@]}"; do out+=("$r/$1"); done; join "\${out[@]}"; }
 
@@ -345,21 +331,6 @@ if peer_addr or peer_site:
             f"tls_dir = {json.dumps(tls_dir)}",
         ])
     lines.append("")
-# Enable cladefsd Packed CAS (cladefs.cas.v1, board 15894) when the installed
-# machined binary includes it; older cladefsd builds reject unknown [cas].
-try:
-    with open("/usr/local/bin/machined", "rb") as mf:
-        has_packed_cas = b"cladefs.cas.v1" in mf.read()
-except OSError:
-    has_packed_cas = False
-if has_packed_cas:
-    lines.extend([
-        "[cas]",
-        "enabled = true",
-        "disk_bytes = \\"32GiB\\"",
-        "memory_bytes = \\"512MiB\\"",
-        "",
-    ])
 lines.extend([
     "[telemetry]",
     "metrics = \\"127.0.0.1:9184\\"",
@@ -461,7 +432,7 @@ step "joining"
 # The controller sets this node's VM config to these cells before the worker
 # first asks for it: this report has to land.
 STEP="sending its VM config"
-report "configuring the worker" "" "$(under cells/hotbed)" "$PEER_ADDR" "$REAPI_DIR" "$PEER_SITE"
+report "configuring the worker" "" "$(under cells/hotbed)" "$PEER_ADDR" "$PEER_SITE"
 STEP=joining
 # Its state under /var/lib, as the fleet's hosts keep it: Firecracker runs as
 # cladefsd and opens its VMs' files there, which root's home (0700) would

@@ -40,7 +40,6 @@ import {
 	IssueService,
 	MemoryService,
 	QuestionService,
-	REAPIService,
 	ReviewService,
 	ScheduleService,
 	SessionService,
@@ -49,8 +48,6 @@ import {
 } from "./gen/hotbed/v1/hotbed_pb.ts";
 import { randomHex } from "./ids.ts";
 import { QuestionBridgeHub } from "./question-bridge.ts";
-import { REAPIScheduler } from "./reapi-scheduler.ts";
-import { createREAPIService } from "./services/reapi.ts";
 import { createAgentService } from "./services/agents.ts";
 import {
 	createBoardService,
@@ -235,7 +232,6 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 	private boardSvc!: BoardServiceBundle;
 	private cloudSvc!: CloudServiceBundle;
 	private cfAuthSvc!: CloudflareAuthServiceBundle;
-	private reapiScheduler = new REAPIScheduler();
 	private dispatcher!: ConnectFetchDispatcher;
 	/** What /__test/* set: kept across initRuntime. */
 	private readonly test = new TestOverrides();
@@ -400,9 +396,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 		});
 		this.cfAuthSvc = createCloudflareAuthService(this.ctrl);
 		const services = {
-			cluster: createClusterService(this.ctrl, schedSvc.runner, wsSvc.helpers, () =>
-				this.reapiScheduler.onCapacityChange(),
-			),
+			cluster: createClusterService(this.ctrl, schedSvc.runner, wsSvc.helpers),
 			session: createSessionService(this.ctrl),
 			question: createQuestionService(this.ctrl),
 			memory: createMemoryService(this.ctrl),
@@ -411,7 +405,6 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			review: createReviewService(this.ctrl, this.boardSvc),
 			issue: createIssueService(this.ctrl, this.boardSvc),
 			gitAuth: createGitAuthService(this.ctrl),
-			reapi: createREAPIService(this.ctrl, this.reapiScheduler, this.env.GC_BUCKET),
 		};
 		this.dispatcher = createConnectFetchDispatcher((router) => {
 			router.service(ClusterService, services.cluster);
@@ -428,7 +421,6 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			router.service(GitAuthService, services.gitAuth);
 			router.service(CloudflareAuthService, this.cfAuthSvc.impl);
 			router.service(BoardService, this.boardSvc.impl);
-			router.service(REAPIService, services.reapi);
 			router.service(CIService, ciSvc.impl);
 		});
 	}
@@ -917,7 +909,6 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 		this.connectedTunnels.set(nodeId, connId);
 		this.persistConnectedTunnels();
 		this.ctrl.capacityChanges.wake("*");
-		this.reapiScheduler.onCapacityChange();
 	}
 
 	/** Records that nodeId's WorkerTunnelDO closed its last open WebSocket for connId. */

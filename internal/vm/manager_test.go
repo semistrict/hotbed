@@ -1142,7 +1142,7 @@ func TestSetBridgeHostSocksAttachesToReconnectedVMs(t *testing.T) {
 	dialer := startTestGuestd(t)
 
 	// Launch a VM before any host socks are configured (simulating a VM that
-	// survives a worker upgrade and gets reconnected before startREAPI /
+	// survives a worker upgrade and gets reconnected before startCFAuth /
 	// startGitAuth wire the host sockets).
 	mgr1, err := NewManager(Config{
 		RunDir:          runDir,
@@ -1158,7 +1158,7 @@ func TestSetBridgeHostSocksAttachesToReconnectedVMs(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 
-	// Simulate worker restart: new Manager reconnects BEFORE SetREAPIHostSock /
+	// Simulate worker restart: new Manager reconnects BEFORE SetCFAuthHostSock /
 	// SetGitAuthHostSock are called.
 	mgr2, err := NewManager(Config{
 		RunDir:          runDir,
@@ -1175,12 +1175,12 @@ func TestSetBridgeHostSocksAttachesToReconnectedVMs(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = mgr2.Stop(context.Background(), "ws-survive", false) })
 
-	// Start a dummy host REAPI echo socket and wire it via SetREAPIHostSock.
+	// Start a dummy host CF-auth echo socket and wire it via SetCFAuthHostSock.
 	sockDir := shortSockDir(t)
-	reapiTarget := filepath.Join(sockDir, "reapi.sock")
-	ln, err := net.Listen("unix", reapiTarget)
+	cfAuthTarget := filepath.Join(sockDir, "cfauth.sock")
+	ln, err := net.Listen("unix", cfAuthTarget)
 	if err != nil {
-		t.Fatalf("listen reapi target: %v", err)
+		t.Fatalf("listen cf-auth target: %v", err)
 	}
 	t.Cleanup(func() { _ = ln.Close() })
 	go func() {
@@ -1194,12 +1194,12 @@ func TestSetBridgeHostSocksAttachesToReconnectedVMs(t *testing.T) {
 		}
 	}()
 
-	mgr2.SetREAPIHostSock(reapiTarget)
+	mgr2.SetCFAuthHostSock(cfAuthTarget)
 
-	bridgePath := fmt.Sprintf("%s_%d", inst1.VsockUDS, guestd.REAPIPort)
+	bridgePath := fmt.Sprintf("%s_%d", inst1.VsockUDS, guestd.CloudflareAuthPort)
 	conn, err := net.DialTimeout("unix", bridgePath, 2*time.Second)
 	if err != nil {
-		t.Fatalf("dial reconnected REAPI vsock bridge %s: %v", bridgePath, err)
+		t.Fatalf("dial reconnected CF-auth vsock bridge %s: %v", bridgePath, err)
 	}
 	defer conn.Close()
 	buf := make([]byte, 4)
@@ -1210,7 +1210,7 @@ func TestSetBridgeHostSocksAttachesToReconnectedVMs(t *testing.T) {
 
 // TestUpdateConfigPreservesAllHostBridgeSocks guards against a hot-reloaded
 // VM config wiping any *HostSock field wired after Manager creation (such as
-// SetProgressHostSock / SetCFAuthHostSock / SetREAPIHostSock / SetGitAuthHostSock).
+// SetProgressHostSock / SetCFAuthHostSock / SetGitAuthHostSock).
 func TestUpdateConfigPreservesAllHostBridgeSocks(t *testing.T) {
 	t.Parallel()
 	var initCfg Config

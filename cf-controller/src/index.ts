@@ -16,7 +16,6 @@ import { connectErrorResponse, ErrorCode, fromUnknownError, hotbedError } from "
 import { handleGcRoute } from "./gc.ts";
 import { sweepCIObjects } from "./ci-gc.ts";
 import { doNameForOrg, isValidOrgId } from "./orgs.ts";
-import { sweepReapiCache } from "./reapi-gc.ts";
 import { TenantRegistryDO } from "./tenant-registry-do.ts";
 import { WorkerDO } from "./worker-do.ts";
 import {
@@ -564,10 +563,9 @@ export default {
 	},
 
 	// The controller's only cron trigger: the bucket collector's sweep (collector.ts)
-	// plus TTL cleanup of expired REAPI v2 CAS/Action Cache objects in R2.
+	// and CI R2 object TTL cleanup.
 	async scheduled(_controller: ScheduledController, env: ControllerEnv): Promise<void> {
 		await sweepBucket(env);
-		await sweepReapiCache(env.GC_BUCKET);
 		await sweepCIObjects(env.GC_BUCKET);
 	},
 

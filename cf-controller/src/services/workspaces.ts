@@ -3237,15 +3237,6 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 			);
 		},
 
-		runREAPIAction() {
-			throw hotbedError(
-				ErrorCode.NotAuthorized,
-				"WorkspaceService.RunREAPIAction is an internal controller-to-worker RPC",
-			).withSuggestion(
-				"workers dispatch REAPI v2 actions across the fleet through REAPIService.DispatchREAPIAction",
-			);
-		},
-
 		async migrateWorkspace(req, ctx) {
 			const caller = getCaller(ctx.values);
 			if (caller.role === "worker" || caller.orgRole === "viewer") {

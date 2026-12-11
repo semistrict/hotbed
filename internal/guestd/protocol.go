@@ -24,9 +24,7 @@ const (
 	// TCPProxyPort accepts host-initiated TCP forwarding requests for guest
 	// dev servers (--port).
 	TCPProxyPort uint32 = 5003
-	// REAPIPort is dialed by the guest back to the host worker's REAPI v2 gRPC
-	// frontend (exposed in-guest on 127.0.0.1:8980 for siso/Bazel/Buck2).
-	REAPIPort uint32 = 5004
+	// Port 5004 was formerly REAPIPort (removed).
 	// CloudflareAuthPort is dialed by the guest back to the host worker's
 	// Cloudflare v4 API proxy (exposed in-guest on 127.0.0.1:8981 for cf/wrangler).
 	CloudflareAuthPort uint32 = 5005
@@ -43,7 +41,7 @@ const (
 // must include every port returned here in VsockListenPorts on both cold boot
 // and snapshot restore so no host bridge is silently dropped.
 func HostBridgePorts() []uint32 {
-	return []uint32{GitAuthPort, REAPIPort, CloudflareAuthPort, ProgressPort}
+	return []uint32{GitAuthPort, CloudflareAuthPort, ProgressPort}
 }
 
 // ShellOpenRequest is the initial JSON header sent on ShellPort.

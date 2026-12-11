@@ -80,22 +80,6 @@ export function NodePage() {
                 {n.profiler.active ? `OTel eBPF · ${n.profiler.sampleHz} Hz` : "OTel eBPF off"}
               </span>
             )}
-            {n.reapi?.enabled && (
-              <span
-                title={
-                  n.reapi.executeEnabled
-                    ? `REAPI v2 ${n.reapi.osFamily}/${n.reapi.isa} · ${n.reapi.activeSlots}/${n.reapi.maxSlots} slots${n.reapi.holdReason ? ` (${n.reapi.holdReason})` : ""}`
-                    : "REAPI v2 CAS/Action Cache frontend (cache-only)"
-                }
-                className={`rounded-full px-2.5 py-0.5 font-mono text-[10.5px] ${
-                  n.reapi.accepting ? "bg-ember-wash text-primary" : "bg-muted text-muted-foreground"
-                }`}
-              >
-                {n.reapi.executeEnabled
-                  ? `REAPI · ${n.reapi.activeSlots}/${n.reapi.maxSlots} slots`
-                  : "REAPI · cache-only"}
-              </span>
-            )}
             <AdmissionBadge a={admission} now={now} />
             <ArchBadge arch={res?.arch ?? ""} />
             <OnlineBadge online={n.online} />
@@ -212,50 +196,6 @@ export function NodePage() {
           <LineChart series={line("psi", (p) => p.memoryPressure)} format={(v) => `${v.toFixed(0)}%`} thresholds={[{ v: 22, label: "hold new work" }]} height={150} />
         </Card>
       </div>
-
-      {n.reapi?.enabled && (
-        <section className="space-y-3">
-          <h2 className="eyebrow">Distributed builds · REAPI v2 + R2 CAS</h2>
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-6">
-            <StatTile
-              label="REAPI slots"
-              value={n.reapi.executeEnabled ? `${n.reapi.activeSlots}/${n.reapi.maxSlots}` : "cache-only"}
-              foot={n.reapi.accepting ? `${n.reapi.osFamily}/${n.reapi.isa} · ready` : n.reapi.holdReason || "not executing"}
-            />
-            <StatTile
-              label="Actions run"
-              value={compact(Number(n.reapi.metrics?.actionsExecuted ?? 0n))}
-              foot={`${compact(Number(n.reapi.metrics?.actionsFailed ?? 0n))} failed`}
-            />
-            <StatTile
-              label="Action Cache"
-              value={(() => {
-                const hits = Number(n.reapi.metrics?.acHits ?? 0n);
-                const total = hits + Number(n.reapi.metrics?.acMisses ?? 0n);
-                return total > 0 ? percent(hits / total) : "—";
-              })()}
-              tone="ember"
-              foot={`${compact(Number(n.reapi.metrics?.acHits ?? 0n))} hits · ${compact(Number(n.reapi.metrics?.acMisses ?? 0n))} misses`}
-            />
-            <StatTile
-              label="L1 NVMe CAS"
-              value={bytes(n.reapi.metrics?.localCacheBytes ?? 0n)}
-              unit={`/ ${bytes(n.reapi.metrics?.localCacheCapacityBytes ?? 0n)}`}
-              foot={`${compact(Number(n.reapi.metrics?.casHitsLocal ?? 0n))} local hits`}
-            />
-            <StatTile
-              label="R2 CAS down"
-              value={bytes(n.reapi.metrics?.casBytesDown ?? 0n)}
-              foot={`${compact(Number(n.reapi.metrics?.casHitsR2 ?? 0n))} R2 hits`}
-            />
-            <StatTile
-              label="R2 CAS up"
-              value={bytes(n.reapi.metrics?.casBytesUp ?? 0n)}
-              foot={`${compact(Number(n.reapi.metrics?.casUploads ?? 0n))} uploads`}
-            />
-          </div>
-        </section>
-      )}
 
       <section className="space-y-4">
         <h2 className="eyebrow">Admission · how this node decides whether to start new work</h2>

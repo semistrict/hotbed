@@ -579,7 +579,7 @@ const (
 // node joins the peer mesh: its first boot takes the credentials, opens the
 // peer port alone, writes [peers] at its public address, and reports that
 // address, which becomes its VM config and, once its worker beats with it,
-// every node's cladefs peer. Its REAPI cache goes on its first data NVMe.
+// every node's cladefs peer.
 func TestCloudNodeJoinsCladefsPeerMesh(t *testing.T) {
 	c, vultr := newCloudCluster(t)
 	c.setCloudSecrets()
@@ -604,10 +604,9 @@ func TestCloudNodeJoinsCladefsPeerMesh(t *testing.T) {
 		"\nPEER_TLS_DIR=/etc/cladefs/peer-tls\n",
 		`PEER_RULE="tcp dport $PEER_PORT accept"`,
 		`${PEER_RULE:+iifname "$PUB" $PEER_RULE}`,
-		"  REAPI_DIR=/mnt/cladefs0/hotbed-reapi\n",
 		`"[peers]"`,
 		`site = {json.dumps(peer_site)}`,
-		`report "configuring the worker" "" "$(under cells/hotbed)" "$PEER_ADDR" "$REAPI_DIR" "$PEER_SITE"`,
+		`report "configuring the worker" "" "$(under cells/hotbed)" "$PEER_ADDR" "$PEER_SITE"`,
 	} {
 		if !strings.Contains(script, want) {
 			t.Errorf("the first-boot script lacks %q", want)
@@ -624,14 +623,13 @@ func TestCloudNodeJoinsCladefsPeerMesh(t *testing.T) {
 	checkBootPython(t, script)
 
 	boot := cloudBoot{c: c, hostname: made.Hostname, token: bootScriptValue(t, script, "TOKEN")}
-	const peerAddr, reapiDir = "203.0.113.7:9185", "/mnt/cladefs0/hotbed-reapi"
+	const peerAddr = "203.0.113.7:9185"
 	peerSite := "vultr-" + made.Region
 	if err := boot.send(&pb.ReportCloudBootRequest{
 		Step:            "configuring the worker",
 		CellRoot:        "/var/lib/cladefsd/cells/hotbed:/mnt/cladefs0/cladefsd/cells/hotbed",
 		CladefsPeerAddr: peerAddr,
 		CladefsPeerSite: peerSite,
-		ReapiDir:        reapiDir,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -642,9 +640,6 @@ func TestCloudNodeJoinsCladefsPeerMesh(t *testing.T) {
 	}
 	if got := cfg.GetEffective().GetVm().GetCladefsPeerSite(); got != peerSite {
 		t.Errorf("the cloud node's VM config's cladefs_peer_site is %q, want %q", got, peerSite)
-	}
-	if got := cfg.GetEffective().GetReapi().GetDir(); got != reapiDir {
-		t.Errorf("the cloud node's REAPI config's dir is %q, want %q", got, reapiDir)
 	}
 
 	taken, err := boot.takeSecrets()

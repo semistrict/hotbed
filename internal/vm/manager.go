@@ -65,7 +65,6 @@ type Instance struct {
 	Boot BootTimes
 
 	gitAuth  *gitAuthBridge
-	reapi    *gitAuthBridge
 	cfAuth   *gitAuthBridge
 	progress *gitAuthBridge
 }
@@ -270,9 +269,6 @@ func (m *Manager) UpdateConfig(cfg Config) {
 	if cfg.GitAuthHostSock == "" {
 		cfg.GitAuthHostSock = m.cfg.GitAuthHostSock
 	}
-	if cfg.REAPIHostSock == "" {
-		cfg.REAPIHostSock = m.cfg.REAPIHostSock
-	}
 	if cfg.CFAuthHostSock == "" {
 		cfg.CFAuthHostSock = m.cfg.CFAuthHostSock
 	}
@@ -414,25 +410,12 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 			return stopOnErr(fmt.Errorf("start git-auth bridge: %w", err))
 		}
 	}
-	var reapiBridge *gitAuthBridge
-	if cfg.REAPIHostSock != "" {
-		reapiBridge, err = startREAPIBridge(b.VsockUDS, cfg.REAPIHostSock, cfg.VMUser)
-		if err != nil {
-			if gaBridge != nil {
-				_ = gaBridge.Close()
-			}
-			return stopOnErr(fmt.Errorf("start reapi bridge: %w", err))
-		}
-	}
 	var cfAuthBridge *gitAuthBridge
 	if cfg.CFAuthHostSock != "" {
 		cfAuthBridge, err = startCFAuthBridge(b.VsockUDS, cfg.CFAuthHostSock, cfg.VMUser)
 		if err != nil {
 			if gaBridge != nil {
 				_ = gaBridge.Close()
-			}
-			if reapiBridge != nil {
-				_ = reapiBridge.Close()
 			}
 			return stopOnErr(fmt.Errorf("start cf-auth bridge: %w", err))
 		}
@@ -443,9 +426,6 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 		if err != nil {
 			if gaBridge != nil {
 				_ = gaBridge.Close()
-			}
-			if reapiBridge != nil {
-				_ = reapiBridge.Close()
 			}
 			if cfAuthBridge != nil {
 				_ = cfAuthBridge.Close()
@@ -461,9 +441,6 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 		if gaBridge != nil {
 			_ = gaBridge.Close()
 		}
-		if reapiBridge != nil {
-			_ = reapiBridge.Close()
-		}
 		if cfAuthBridge != nil {
 			_ = cfAuthBridge.Close()
 		}
@@ -477,9 +454,6 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 		if err := pin(ctx, mach.Unit, b.VCPUs); err != nil {
 			if gaBridge != nil {
 				_ = gaBridge.Close()
-			}
-			if reapiBridge != nil {
-				_ = reapiBridge.Close()
 			}
 			if cfAuthBridge != nil {
 				_ = cfAuthBridge.Close()
@@ -510,7 +484,6 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 		BenchCPUs:         spec.BenchCPUs,
 		Boot:              boot,
 		gitAuth:           gaBridge,
-		reapi:             reapiBridge,
 		cfAuth:            cfAuthBridge,
 		progress:          progressBridge,
 	}
@@ -739,14 +712,6 @@ func (m *Manager) Reconnect(ctx context.Context) (int, error) {
 				slog.Warn("vm reconnect: git-auth bridge failed", "vm", meta.ID, "err", berr)
 			}
 		}
-		var reapiBridge *gitAuthBridge
-		if m.cfg.REAPIHostSock != "" {
-			if b, berr := startREAPIBridge(meta.VsockUDS, m.cfg.REAPIHostSock, m.cfg.VMUser); berr == nil {
-				reapiBridge = b
-			} else {
-				slog.Warn("vm reconnect: reapi bridge failed", "vm", meta.ID, "err", berr)
-			}
-		}
 		var cfAuthBridge *gitAuthBridge
 		if m.cfg.CFAuthHostSock != "" {
 			if b, berr := startCFAuthBridge(meta.VsockUDS, m.cfg.CFAuthHostSock, m.cfg.VMUser); berr == nil {
@@ -790,7 +755,6 @@ func (m *Manager) Reconnect(ctx context.Context) (int, error) {
 			CPUTemplate:       meta.CPUTemplate,
 			BenchCPUs:         meta.BenchCPUs,
 			gitAuth:           gaBridge,
-			reapi:             reapiBridge,
 			cfAuth:            cfAuthBridge,
 			progress:          progressBridge,
 		}
@@ -1003,9 +967,6 @@ func (m *Manager) StopWithOptions(ctx context.Context, id string, opts StopOptio
 	if inst.gitAuth != nil {
 		_ = inst.gitAuth.Close()
 	}
-	if inst.reapi != nil {
-		_ = inst.reapi.Close()
-	}
 	if inst.cfAuth != nil {
 		_ = inst.cfAuth.Close()
 	}
@@ -1198,39 +1159,6 @@ func (m *Manager) SetGitAuthHostSock(sock string) {
 		m.mu.Lock()
 		if cur := m.instances[inst.ID]; cur == inst && cur.gitAuth == nil {
 			cur.gitAuth = b
-		} else {
-			_ = b.Close()
-		}
-		m.mu.Unlock()
-	}
-}
-
-// SetREAPIHostSock sets the host Unix socket path for REAPI v2 gRPC vsock
-// bridging (port 5004) for subsequently launched VMs, and attaches bridges to
-// any already-running VMs (such as VMs reconnected during a worker upgrade
-// before startREAPI ran).
-func (m *Manager) SetREAPIHostSock(sock string) {
-	m.mu.Lock()
-	m.cfg.REAPIHostSock = sock
-	vmUser := m.cfg.VMUser
-	var attach []*Instance
-	if sock != "" {
-		for _, inst := range m.instances {
-			if inst != nil && inst.reapi == nil && inst.VsockUDS != "" {
-				attach = append(attach, inst)
-			}
-		}
-	}
-	m.mu.Unlock()
-	for _, inst := range attach {
-		b, err := startREAPIBridge(inst.VsockUDS, sock, vmUser)
-		if err != nil {
-			slog.Warn("vm attach reapi bridge failed", "vm", inst.ID, "err", err)
-			continue
-		}
-		m.mu.Lock()
-		if cur := m.instances[inst.ID]; cur == inst && cur.reapi == nil {
-			cur.reapi = b
 		} else {
 			_ = b.Close()
 		}

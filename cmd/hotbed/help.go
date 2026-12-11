@@ -30,7 +30,7 @@ var topLevelSections = []commandSection{
 	},
 	{
 		title:    "Projects, bases & CI",
-		commands: []string{"project", "repo", "step", "freshen", "schedule", "ci", "reapi"},
+		commands: []string{"project", "repo", "step", "freshen", "schedule", "ci"},
 	},
 	{
 		title:    "Collaboration & knowledge",

@@ -1897,14 +1897,6 @@ func (b *VMBackend) SetGitAuthHostSock(sock string) {
 	}
 }
 
-// SetREAPIHostSock wires the worker's live REAPI v2 gRPC Unix socket into the
-// Firecracker VM manager for guest->host vsock port 5004 bridging.
-func (b *VMBackend) SetREAPIHostSock(sock string) {
-	if b.mgr != nil {
-		b.mgr.SetREAPIHostSock(sock)
-	}
-}
-
 // SetCFAuthHostSock wires the worker's live Cloudflare API proxy Unix socket
 // into the VM manager for guest->host vsock port 5005 bridging.
 func (b *VMBackend) SetCFAuthHostSock(sock string) {

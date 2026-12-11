@@ -1469,28 +1469,6 @@ Remove a cloud secret.
 | --- | --- | --- |
 | `NAME` |  |  |
 
-## `reapi`
-
-Inspect and garbage-collect distributed build (REAPI v2) caches.
-
-### `hotbed reapi status`
-
-Show distributed build (REAPI v2 + R2 CAS) fleet status, worker execution slots, and cache metrics.
-
-*MCP tool: `reapi_status`*
-
-### `hotbed reapi gc`
-
-Sweep expired REAPI v2 CAS and Action Cache objects from the cluster R2 bucket.
-
-*MCP tool: `reapi_gc`*
-
-| Argument / Flag | Env | Help |
-| --- | --- | --- |
-| `--dry-run` |  | Report what would be deleted without modifying R2. |
-| `--max-age-days` |  | Delete objects older than this many days (0 = use cluster default, 14d). |
-| `--max-objects` |  | Maximum number of objects to scan in this pass (0 = default 5000). |
-
 ## `ci`
 
 Run and inspect GitHub-compatible CI workflows and surgical DAG reruns.
