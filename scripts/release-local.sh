@@ -280,10 +280,20 @@ upload_pids=()
 for f in "$OUT_DIR"/*; do
   name="$(basename "$f")"
   (
-    cf r2 objects put "builds/${BUILD_NUM}/${name}" \
-      --bucket-name "$BUCKET" \
-      --content-type "application/octet-stream" \
-      --file "$f" >/dev/null
+    attempt=1
+    while true; do
+      if cf r2 objects put "builds/${BUILD_NUM}/${name}" \
+        --bucket-name "$BUCKET" \
+        --content-type "application/octet-stream" \
+        --file "$f" >/dev/null; then
+        break
+      fi
+      if (( attempt >= 4 )); then
+        exit 1
+      fi
+      sleep $((attempt * 2))
+      attempt=$((attempt + 1))
+    done
   ) &
   upload_pids+=($!)
 done
