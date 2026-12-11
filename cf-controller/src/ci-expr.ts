@@ -16,7 +16,7 @@ export interface JobIfContext {
 		workflow: string;
 	};
 	needs: Record<string, { result: string; outputs: Record<string, string> }>;
-	matrix: Record<string, string>;
+	matrix: Record<string, unknown>;
 	env: Record<string, string>;
 	inputs: Record<string, string>;
 	upstreamFailed: boolean;
@@ -449,6 +449,25 @@ function unwrapExpr(raw: string): string {
 		}
 	}
 	return s;
+}
+
+/**
+ * Evaluates a GitHub Actions expression and returns its raw value (array,
+ * object, string, number, boolean, or null). Returns `undefined` when the
+ * expression uses unsupported syntax/context or fails to parse.
+ */
+export function evalExprValue(rawExpr: string, ctx: JobIfContext): unknown {
+	const expr = unwrapExpr(rawExpr);
+	if (!expr || expr.includes("${{")) {
+		return undefined;
+	}
+	try {
+		const toks = tokenize(expr);
+		const parser = new Parser(toks, ctx);
+		return parser.parse();
+	} catch {
+		return undefined;
+	}
 }
 
 /**

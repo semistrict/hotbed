@@ -1,7 +1,7 @@
 import { create } from "@bufbuild/protobuf";
 import type { ServiceImpl } from "@connectrpc/connect";
 import { isOrgAdminCaller } from "../auth.ts";
-import { evalJobIf } from "../ci-expr.ts";
+import { evalExprValue, evalJobIf, type JobIfContext } from "../ci-expr.ts";
 import {
 	fetchGitHubFileAtRef,
 	getGitHubAppInstallationToken,
@@ -33,6 +33,7 @@ import {
 	computeDownstreamSet,
 	computeJobSpecHashes,
 	computeUpstreamSet,
+	expandDynamicMatrix,
 	formatMatrixLabel,
 	interpolateMatrixExpr,
 	parseWorkflowPlan,
@@ -474,6 +475,8 @@ export function createCIService(
 		const targets =
 			jobIds && jobIds.length > 0 ? allJobs.filter((j) => jobIds.includes(j.id)) : allJobs;
 		for (const job of targets) {
+			// Skip unexpanded dynamic-matrix placeholders until settleRun expands or skips them.
+			if (job.status === "queued" && job.name.includes("${{ matrix.")) continue;
 			const desc = describeJobForGitHub(job);
 			try {
 				if (auth.mode === "check_run") {
@@ -933,7 +936,7 @@ export function createCIService(
 		let createdWsId = "";
 		try {
 			const needs = parseJsonObject<string[]>(job.needsJson, []);
-			const matrix = parseJsonObject<Record<string, string>>(job.matrixJson, {});
+			const matrix = parseJsonObject<Record<string, unknown>>(job.matrixJson, {});
 			const runEnv = parseJsonObject<Record<string, string>>(run.extraEnvJson, {});
 			const overrides = parseJsonObject<CIJobOverrides>(job.overridesJson, {});
 			const needsPayload = await buildNeedsPayload(run.id, needs);
@@ -1223,20 +1226,16 @@ export function createCIService(
 		return out;
 	}
 
-	async function evaluateJobIfCondition(
+	async function buildJobEvalContext(
 		run: CIRunRow,
 		job: CIJobRow,
 		plan: ParsedWorkflow | null,
 		deps: { upstreamFailed: boolean; upstreamCancelled: boolean; upstreamSkipped: boolean },
-	): Promise<boolean | null> {
+	): Promise<JobIfContext> {
 		const jobDef = plan?.jobs.get(job.jobKey);
-		const ifExpr = jobDef?.ifExpr ?? "";
-		if (!ifExpr) {
-			return !deps.upstreamFailed && !deps.upstreamCancelled && !deps.upstreamSkipped;
-		}
 		const needs = parseJsonObject<string[]>(job.needsJson, []);
 		const needsPayload = await buildNeedsPayload(run.id, needs);
-		const matrix = parseJsonObject<Record<string, string>>(job.matrixJson, {});
+		const matrix = parseJsonObject<Record<string, unknown>>(job.matrixJson, {});
 		const runEnv = parseJsonObject<Record<string, string>>(run.extraEnvJson, {});
 		const overrides = parseJsonObject<CIJobOverrides>(job.overridesJson, {});
 		const env: Record<string, string> = {
@@ -1246,7 +1245,7 @@ export function createCIService(
 			...overrides.extraEnv,
 		};
 		const refName = run.ref.replace(/^refs\/(heads|tags)\//, "");
-		return evalJobIf(ifExpr, {
+		return {
 			github: {
 				event_name: run.event,
 				ref: run.ref,
@@ -1263,7 +1262,22 @@ export function createCIService(
 			upstreamFailed: deps.upstreamFailed,
 			upstreamCancelled: deps.upstreamCancelled,
 			upstreamSkipped: deps.upstreamSkipped,
-		});
+		};
+	}
+
+	async function evaluateJobIfCondition(
+		run: CIRunRow,
+		job: CIJobRow,
+		plan: ParsedWorkflow | null,
+		deps: { upstreamFailed: boolean; upstreamCancelled: boolean; upstreamSkipped: boolean },
+	): Promise<boolean | null> {
+		const jobDef = plan?.jobs.get(job.jobKey);
+		const ifExpr = jobDef?.ifExpr ?? "";
+		if (!ifExpr) {
+			return !deps.upstreamFailed && !deps.upstreamCancelled && !deps.upstreamSkipped;
+		}
+		const ctx = await buildJobEvalContext(run, job, plan, deps);
+		return evalJobIf(ifExpr, ctx);
 	}
 
 	async function settleRun(run: CIRunRow): Promise<boolean> {
@@ -1406,14 +1420,15 @@ export function createCIService(
 			}
 		}
 
-		// 2. Evaluate job-level `if:` expressions and upstream failure/cancellation/skip
-		// propagation before workspace creation or node placement (board #16994).
-		// Loop to a fixed point so skipping an upstream job immediately cascades to
-		// downstream jobs in the same settle pass.
+		// 2. Evaluate job-level `if:` expressions, upstream failure/cancellation/skip
+		// propagation (board #16994), and dynamic `fromJson(...)` matrix expansion
+		// (board #17003) before workspace creation or node placement.
+		// Loop to a fixed point so skipping or expanding an upstream job immediately
+		// cascades in the same settle pass.
 		const planForIf = getPlan();
-		let skippedAny = true;
-		while (skippedAny) {
-			skippedAny = false;
+		let mutatedAny = true;
+		while (mutatedAny) {
+			mutatedAny = false;
 			const updatedJobs = ctrl.store.ci.listJobs(run.id);
 			for (const job of updatedJobs) {
 				if (job.status !== "queued" || launching.has(job.id)) continue;
@@ -1434,7 +1449,68 @@ export function createCIService(
 						durationMs: 0,
 					});
 					changedGitHubJobs.push(job.id);
-					skippedAny = true;
+					mutatedAny = true;
+					continue;
+				}
+				// Expand dynamic strategy.matrix (e.g. `include: ${{ fromJson(needs.changes.outputs.linux) }}`)
+				// once upstream `needs:` are complete. The unexpanded placeholder always has
+				// id `${run.id}/${job.jobKey}` and expanded legs always get `-0`, `-1`, ...
+				// so a job is expanded at most once.
+				const jobDef = planForIf?.jobs.get(job.jobKey);
+				if (
+					jobDef?.hasDynamicMatrix &&
+					job.id === `${run.id}/${job.jobKey}` &&
+					job.matrixJson === "{}"
+				) {
+					const strategy =
+						jobDef.rawJob.strategy &&
+						typeof jobDef.rawJob.strategy === "object" &&
+						!Array.isArray(jobDef.rawJob.strategy)
+							? (jobDef.rawJob.strategy as Record<string, unknown>)
+							: undefined;
+					if (strategy) {
+						const evalCtx = await buildJobEvalContext(run, job, planForIf, deps);
+						const combos = expandDynamicMatrix(strategy, (expr) => evalExprValue(expr, evalCtx));
+						if (combos !== null) {
+							if (combos.length === 0) {
+								const skipAt = ctrl.now();
+								ctrl.store.ci.updateJob(job.id, {
+									status: "completed",
+									conclusion: "skipped",
+									startedAt: skipAt,
+									endedAt: skipAt,
+									durationMs: 0,
+								});
+								changedGitHubJobs.push(job.id);
+								mutatedAny = true;
+								break;
+							}
+							ctrl.store.ci.deleteJob(job.id);
+							for (let i = 0; i < combos.length; i++) {
+								const mat = combos[i]!;
+								const legId = `${run.id}/${job.jobKey}-${i}`;
+								const interpolated = interpolateMatrixExpr(jobDef.name, mat, combos.length);
+								const displayName =
+									Object.keys(mat).length > 0 && interpolated === jobDef.name
+										? `${jobDef.name} (${formatMatrixLabel(mat)})`
+										: interpolated;
+								const resolvedRunsOn = jobDef.runsOn
+									.map((r) => interpolateMatrixExpr(r, mat, combos.length))
+									.join(",");
+								ctrl.store.ci.upsertJob({
+									...job,
+									id: legId,
+									name: displayName,
+									runsOn: resolvedRunsOn,
+									matrixJson: JSON.stringify(mat),
+									githubCheckRunId: "",
+								});
+								changedGitHubJobs.push(legId);
+							}
+							mutatedAny = true;
+							break;
+						}
+					}
 				}
 			}
 		}
@@ -1683,7 +1759,15 @@ export function createCIService(
 
 	function toProtoJob(row: CIJobRow, estimatedDurationMs = 0): CIJob {
 		const needs = parseJsonObject<string[]>(row.needsJson, []);
-		const matrix = parseJsonObject<Record<string, string>>(row.matrixJson, {});
+		const rawMatrix = parseJsonObject<Record<string, unknown>>(row.matrixJson, {});
+		const matrix: Record<string, string> = {};
+		for (const [k, v] of Object.entries(rawMatrix)) {
+			if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
+				matrix[k] = String(v);
+			} else if (v !== null && v !== undefined) {
+				matrix[k] = JSON.stringify(v);
+			}
+		}
 		const outputs = parseJsonObject<Record<string, string>>(row.outputsJson, {});
 		const rawSteps = parseJsonObject<StoredStep[]>(row.stepsJson, []);
 		const steps: CIStep[] = rawSteps.map((s) =>
@@ -2138,7 +2222,7 @@ export function createCIService(
 				const specHash = specHashes.get(`${jobKey}\0${canonicalJson(mat)}`) ?? "";
 
 				const reused =
-					canReuse && specHash
+					canReuse && specHash && !jDef.hasDynamicMatrix
 						? ctrl.store.ci.findReusablePassingJob(opts.project, opts.repo, normSha, specHash)
 						: undefined;
 

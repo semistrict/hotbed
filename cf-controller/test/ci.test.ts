@@ -1341,4 +1341,243 @@ describe("CI multi-run fairness & global concurrency", () => {
 		// `test` (if true) and `gate` (!failure() && !cancelled() with skipped soak) were launched.
 		expect(launchedDescriptions.sort()).toEqual(["ci:CI/gate", "ci:CI/test"]);
 	});
+
+	it("expands dynamic fromJson() strategy.matrix.include after needs complete and preserves boolean/number types (board #17003)", async () => {
+		const workflowYaml = [
+			"name: CI",
+			"on: [pull_request]",
+			"jobs:",
+			"  changes:",
+			"    runs-on: ubuntu-24.04",
+			"    steps:",
+			"      - run: echo changes",
+			"  test:",
+			"    name: test (${{ matrix.name }})",
+			"    needs: changes",
+			"    if: needs.changes.outputs.has_linux == 'true'",
+			"    runs-on: ubuntu-24.04",
+			"    strategy:",
+			"      fail-fast: false",
+			"      matrix:",
+			"        include: ${{ fromJson(needs.changes.outputs.linux) }}",
+			"    steps:",
+			"      - run: echo test",
+			"  test-macos:",
+			"    name: test (${{ matrix.name }})",
+			"    needs: changes",
+			"    runs-on: macos-15",
+			"    strategy:",
+			"      matrix:",
+			"        include: ${{ fromJson(needs.changes.outputs.macos) }}",
+			"    steps:",
+			"      - run: echo macos",
+		].join("\n");
+
+		const runs: CIRunRow[] = [
+			{
+				id: "ci-dyn",
+				project: "cladefs",
+				workflowName: "CI",
+				workflowFile: ".github/workflows/ci.yml",
+				workflowYaml,
+				repo: "cladefs",
+				ref: "refs/pull/52/head",
+				sha: "1ad6698be5",
+				event: "pull_request",
+				actor: "ramon",
+				status: "running",
+				conclusion: "",
+				sessionId: "sess-dyn",
+				keepWorkspace: 0,
+				keepOnFail: 0,
+				extraEnvJson: "{}",
+				bundleObjectKey: "",
+				webhookId: "",
+				githubRepo: "semistrict/cladefs",
+				githubPrNumber: 52,
+				githubDeliveryId: "",
+				clean: 1,
+				startedAt: 1000,
+				endedAt: 0,
+				durationMs: 0,
+				createdAt: 1000,
+			},
+		];
+
+		const linuxMatrix = [
+			{ name: "unit (core)", parts: "unit", use_bazel: true, skip_cocci: false, madsim_seeds: 20 },
+			{ name: "scripts", parts: "scripts", use_bazel: false, skip_cocci: true, madsim_seeds: 0 },
+		];
+
+		const mkJobRow = (
+			id: string,
+			jobKey: string,
+			name: string,
+			needs: string[],
+			status: string,
+			conclusion = "",
+			outputsJson = "{}",
+		): CIJobRow => ({
+			id,
+			runId: "ci-dyn",
+			jobKey,
+			name,
+			attempt: 1,
+			layer: needs.length === 0 ? 0 : 1,
+			status,
+			conclusion,
+			runsOn: "ubuntu-24.04",
+			needsJson: JSON.stringify(needs),
+			matrixJson: "{}",
+			workspaceId: "",
+			commandId: "",
+			nodeId: "",
+			outputsJson,
+			stepsJson: "[]",
+			annotationsJson: "[]",
+			summary: "",
+			logObjectKey: "",
+			logBytesRaw: 0,
+			logExpiresAt: 0,
+			keepWorkspace: 0,
+			overridesJson: "{}",
+			githubCheckRunId: "",
+			specHash: "",
+			sha: "1ad6698be5",
+			reusable: 1,
+			reusedFromJobId: "",
+			reusedFromRunId: "",
+			startedAt: status === "completed" ? 1000 : 0,
+			endedAt: status === "completed" ? 2000 : 0,
+			durationMs: status === "completed" ? 1000 : 0,
+			errorMsg: "",
+		});
+
+		const jobMap = new Map<string, CIJobRow>([
+			[
+				"ci-dyn/changes",
+				mkJobRow(
+					"ci-dyn/changes",
+					"changes",
+					"changes",
+					[],
+					"completed",
+					"success",
+					JSON.stringify({
+						has_linux: "true",
+						linux: JSON.stringify(linuxMatrix),
+						macos: "[]",
+					}),
+				),
+			],
+			[
+				"ci-dyn/test",
+				mkJobRow("ci-dyn/test", "test", "test (${{ matrix.name }})", ["changes"], "queued"),
+			],
+			[
+				"ci-dyn/test-macos",
+				mkJobRow(
+					"ci-dyn/test-macos",
+					"test-macos",
+					"test (${{ matrix.name }})",
+					["changes"],
+					"queued",
+				),
+			],
+		]);
+
+		const launched: Array<{ description: string; spec: Record<string, unknown> }> = [];
+		const pending: Array<Promise<unknown>> = [];
+
+		const ctrl = {
+			now: () => 5000,
+			waitUntil: (p: Promise<unknown>) => {
+				pending.push(p);
+			},
+			releaseWorkspace: async () => {},
+			endSession: async () => {},
+			commands: {
+				readOutputChunks: async () => ({ chunks: [], eof: true, hasOutput: false }),
+			},
+			store: {
+				ci: {
+					dueWorkflows: () => [],
+					activeRuns: () => runs,
+					getRun: () => runs[0]!,
+					updateRun: () => {},
+					listJobs: () => [...jobMap.values()],
+					updateJob: (id: string, patch: Partial<CIJobRow>) => {
+						Object.assign(jobMap.get(id)!, patch);
+					},
+					upsertJob: (row: CIJobRow) => {
+						jobMap.set(row.id, { ...row });
+					},
+					deleteJob: (id: string) => {
+						jobMap.delete(id);
+					},
+					runningJobs: () => [...jobMap.values()].filter((j) => j.status === "running"),
+					recentCompletedJobCommandIds: () => [],
+					listRunBlobs: () => [],
+					listRunJobCounts: () => new Map(),
+					recentCompletedRunDurations: () => [],
+					recentCompletedJobDurations: () => [],
+				},
+				fleet: { get: () => undefined },
+				commands: { finished: () => undefined },
+				sessions: { touch: () => {}, start: () => {} },
+				workspaces: { get: (wsId: string) => ({ id: wsId, session: `sess-${wsId}` }) },
+				secrets: { valuesForProject: () => ({}) },
+				daemonLogs: { log: () => {} },
+			},
+		} as unknown as ControllerContext;
+
+		const ws = {
+			createWhenFree: async () => ({ id: `ws-${launched.length + 1}`, nodeId: "ubu1" }),
+			runCommandInternal: async (req: { description?: string; env?: string[] }) => {
+				const specEnv = (req.env ?? []).find((e) => e.startsWith("HOTBED_CI_JOB_SPEC=")) ?? "";
+				const specJson = atob(specEnv.slice("HOTBED_CI_JOB_SPEC=".length));
+				launched.push({
+					description: req.description ?? "",
+					spec: JSON.parse(specJson) as Record<string, unknown>,
+				});
+				return { id: `cmd-${launched.length}` };
+			},
+		} as unknown as WorkspaceHelpers;
+
+		const { runner } = createCIService(ctrl, ws, undefined);
+		await runner.tickCI();
+		await Promise.all(pending.splice(0));
+		await runner.tickCI();
+		await Promise.all(pending.splice(0));
+
+		// Placeholder `ci-dyn/test` was replaced by two expanded legs; empty `test-macos` was skipped.
+		expect(jobMap.has("ci-dyn/test")).toBe(false);
+		expect(jobMap.get("ci-dyn/test-0")?.name).toBe("test (unit (core))");
+		expect(jobMap.get("ci-dyn/test-1")?.name).toBe("test (scripts)");
+		expect(jobMap.get("ci-dyn/test-macos")).toMatchObject({
+			status: "completed",
+			conclusion: "skipped",
+			durationMs: 0,
+		});
+
+		expect(launched.map((l) => l.description)).toEqual([
+			"ci:CI/test (unit (core))",
+			"ci:CI/test (scripts)",
+		]);
+		// Native booleans and numbers must be preserved in specPayload.matrix.
+		expect(launched[0]?.spec.matrix).toEqual({
+			name: "unit (core)",
+			parts: "unit",
+			use_bazel: true,
+			skip_cocci: false,
+			madsim_seeds: 20,
+		});
+		expect(launched[1]?.spec.matrix).toEqual({
+			name: "scripts",
+			parts: "scripts",
+			use_bazel: false,
+			skip_cocci: true,
+			madsim_seeds: 0,
+		});
+	});
 });

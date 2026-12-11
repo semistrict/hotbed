@@ -107,6 +107,10 @@ export class CIStore {
 		this.sql.db.update(ciJobs).set(patch).where(eq(ciJobs.id, id)).run();
 	}
 
+	deleteJob(id: string): void {
+		this.sql.db.delete(ciJobs).where(eq(ciJobs.id, id)).run();
+	}
+
 	getJob(id: string): CIJobRow {
 		const row = this.sql.db.select().from(ciJobs).where(eq(ciJobs.id, id)).get();
 		if (!row) throw hotbedError(ErrorCode.NotFound, `CI job "${id}" not found`);

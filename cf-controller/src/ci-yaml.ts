@@ -19,6 +19,7 @@ export interface ParsedWorkflowJob {
 	needs: string[];
 	runsOn: string[];
 	ifExpr: string;
+	hasDynamicMatrix: boolean;
 	timeoutMinutes: number;
 	layer: number;
 	matrixCombos: Array<Record<string, string>>;
@@ -119,7 +120,7 @@ export async function computeJobSpecHashes(plan: ParsedWorkflow): Promise<Map<st
  */
 export function interpolateMatrixExpr(
 	template: string,
-	matrix: Record<string, string>,
+	matrix: Record<string, unknown>,
 	jobTotal: number,
 ): string {
 	return template.replace(/\$\{\{\s*([^}]+?)\s*\}\}/g, (whole, expr: string) => {
@@ -127,7 +128,7 @@ export function interpolateMatrixExpr(
 		if (trimmed === "strategy.job-total") return String(jobTotal);
 		if (trimmed.startsWith("matrix.")) {
 			const k = trimmed.slice("matrix.".length).trim();
-			if (Object.prototype.hasOwnProperty.call(matrix, k)) return matrix[k];
+			if (Object.prototype.hasOwnProperty.call(matrix, k)) return scalarString(matrix[k]);
 		}
 		return whole;
 	});
@@ -176,13 +177,15 @@ export function parseWorkflowPlan(rawYaml: string, fallbackName = "workflow"): P
 			jMap.strategy && typeof jMap.strategy === "object" && !Array.isArray(jMap.strategy)
 				? (jMap.strategy as Record<string, unknown>)
 				: undefined;
-		const matrixCombos = expandMatrix(strategy);
+		const hasDynamicMatrix = strategyHasDynamicMatrix(strategy);
+		const matrixCombos = hasDynamicMatrix ? [{}] : expandMatrix(strategy);
 		jobs.set(key, {
 			key,
 			name: jobName,
 			needs,
 			runsOn,
 			ifExpr,
+			hasDynamicMatrix,
 			timeoutMinutes,
 			layer: 0,
 			matrixCombos,
@@ -376,11 +379,128 @@ export function computeCriticalPath(
 	return best;
 }
 
-export function formatMatrixLabel(matrix: Record<string, string>): string {
+export function formatMatrixLabel(matrix: Record<string, unknown>): string {
 	return Object.keys(matrix)
 		.sort()
-		.map((k) => `${k}=${matrix[k]}`)
+		.map((k) => `${k}=${scalarString(matrix[k])}`)
 		.join(", ");
+}
+
+function isExprString(v: unknown): v is string {
+	return typeof v === "string" && v.includes("${{");
+}
+
+function strategyHasDynamicMatrix(strategy?: Record<string, unknown>): boolean {
+	if (!strategy || strategy.matrix === undefined) return false;
+	if (isExprString(strategy.matrix)) return true;
+	if (!strategy.matrix || typeof strategy.matrix !== "object" || Array.isArray(strategy.matrix)) {
+		return false;
+	}
+	const mat = strategy.matrix as Record<string, unknown>;
+	for (const v of Object.values(mat)) {
+		if (isExprString(v)) return true;
+	}
+	return false;
+}
+
+/**
+ * Expands a dynamic `strategy.matrix` using `evalExpr` once upstream `needs:`
+ * outputs are available (board #17003). Preserves native JSON types (booleans,
+ * numbers, strings, arrays, objects) in each returned combo so downstream
+ * `if:` / `env:` expressions see true booleans rather than truthy `"false"`
+ * strings. Returns `null` if any expression cannot be evaluated, or `[]` if
+ * the evaluated matrix has zero combinations.
+ */
+export function expandDynamicMatrix(
+	strategy: Record<string, unknown>,
+	evalExpr: (expr: string) => unknown,
+): Array<Record<string, unknown>> | null {
+	let rawMatrix: unknown = strategy.matrix;
+	if (isExprString(rawMatrix)) {
+		rawMatrix = evalExpr(rawMatrix);
+		if (rawMatrix === undefined) return null;
+	}
+	if (!rawMatrix || typeof rawMatrix !== "object" || Array.isArray(rawMatrix)) {
+		return null;
+	}
+	const mat = rawMatrix as Record<string, unknown>;
+	const resolveVal = (v: unknown): unknown => (isExprString(v) ? evalExpr(v) : v);
+
+	const keys = Object.keys(mat)
+		.filter((k) => k !== "include" && k !== "exclude")
+		.sort();
+
+	let combos: Array<Record<string, unknown>> = keys.length > 0 ? [{}] : [];
+	for (const k of keys) {
+		const resolved = resolveVal(mat[k]);
+		if (resolved === undefined) return null;
+		const vals = Array.isArray(resolved) ? resolved : [];
+		if (vals.length === 0) {
+			combos = [];
+			break;
+		}
+		const next: Array<Record<string, unknown>> = [];
+		for (const base of combos) {
+			for (const v of vals) {
+				next.push({ ...base, [k]: v });
+			}
+		}
+		combos = next;
+	}
+
+	if (mat.exclude !== undefined) {
+		const resolvedExclude = resolveVal(mat.exclude);
+		if (resolvedExclude === undefined) return null;
+		if (Array.isArray(resolvedExclude)) {
+			combos = combos.filter((c) => {
+				for (const ex of resolvedExclude) {
+					if (!ex || typeof ex !== "object" || Array.isArray(ex)) continue;
+					const exMap = ex as Record<string, unknown>;
+					const matches = Object.entries(exMap).every(
+						([k, v]) => scalarString(c[k]) === scalarString(v),
+					);
+					if (matches) return false;
+				}
+				return true;
+			});
+		}
+	}
+
+	if (mat.include !== undefined) {
+		const resolvedInclude = resolveVal(mat.include);
+		if (resolvedInclude === undefined) return null;
+		if (Array.isArray(resolvedInclude)) {
+			for (const inc of resolvedInclude) {
+				if (!inc || typeof inc !== "object" || Array.isArray(inc)) continue;
+				const incMap = inc as Record<string, unknown>;
+				let matchedAny = false;
+				for (const c of combos) {
+					let shared = 0;
+					let matches = true;
+					for (const k of keys) {
+						if (Object.prototype.hasOwnProperty.call(incMap, k)) {
+							shared++;
+							if (scalarString(c[k]) !== scalarString(incMap[k])) {
+								matches = false;
+								break;
+							}
+						}
+					}
+					if (shared > 0 && matches) {
+						matchedAny = true;
+						for (const [ik, iv] of Object.entries(incMap)) {
+							c[ik] = iv;
+						}
+					}
+				}
+				if (!matchedAny) {
+					combos.push({ ...incMap });
+				}
+			}
+		}
+	}
+
+	return combos;
 }
 
 function expandMatrix(strategy?: Record<string, unknown>): Array<Record<string, string>> {
