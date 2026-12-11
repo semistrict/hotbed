@@ -1055,6 +1055,24 @@ export function createReviewService(
 			if (req.walkthroughStep < 0) {
 				throw hotbedError(ErrorCode.InvalidArgs, "walkthrough step must be >= 0");
 			}
+			const lineSide = req.lineSide.trim();
+			if (lineSide && lineSide !== "additions" && lineSide !== "deletions") {
+				throw hotbedError(
+					ErrorCode.InvalidArgs,
+					`line_side must be "additions" or "deletions", got "${lineSide}"`,
+				);
+			}
+			if (req.startLine < 0 || req.endLine < 0) {
+				throw hotbedError(ErrorCode.InvalidArgs, "line numbers must be >= 0");
+			}
+			const startLine = req.startLine;
+			const endLine = startLine > 0 && req.endLine === 0 ? startLine : req.endLine;
+			if (endLine > 0 && endLine < startLine) {
+				throw hotbedError(
+					ErrorCode.InvalidArgs,
+					`end_line (${endLine}) must be >= start_line (${startLine})`,
+				);
+			}
 			const { by, project } = ctrl.makeStamp(getCaller(ctx.values), {
 				sessionId: req.sessionId,
 				actorKind: req.actorKind,
@@ -1071,27 +1089,36 @@ export function createReviewService(
 				text: req.text,
 				walkthroughStep: req.walkthroughStep,
 				hunkId: req.hunkId.trim(),
+				path: req.path.trim(),
+				lineSide: lineSide || (startLine > 0 ? "additions" : ""),
+				startLine,
+				endLine,
 			});
-			const saved = ctrl.store.reviews.addResponse(ev, req.after, (r, f) => {
-				inProject("review", r.id, r.project, project, by);
-				if (f?.decision === FindingDecision.FIXED) {
-					throw hotbedError(
-						ErrorCode.Conflict,
-						`finding ${f.id} is fixed, in ${f.fix?.commit ?? ""}: it is handled, and takes no more responses`,
-					).withSuggestion(
-						`hotbed review reopen ${r.id} ${f.id}, if the fix did not hold; or respond to the review as a whole`,
-					);
-				}
-				if (f?.decision === FindingDecision.DEFERRED && f.boardTaskId > 0n) {
-					throw hotbedError(
-						ErrorCode.Conflict,
-						`finding ${f.id} was filed as board issue #${f.boardTaskId}: comment on the board issue instead`,
-					).withSuggestion(`hotbed board reply ${f.boardTaskId} "..."`);
-				}
-				ev.by = enrichImplementerStamp(r, by);
-			});
-			const r = ctrl.store.reviews.get(req.reviewId, false);
-			if (r.requested?.session) ctrl.sessionWakes.wake(r.requested.session);
+			const { event: saved, notifiedSessions } = ctrl.store.reviews.addResponse(
+				ev,
+				req.after,
+				(r, f) => {
+					inProject("review", r.id, r.project, project, by);
+					if (f?.decision === FindingDecision.FIXED) {
+						throw hotbedError(
+							ErrorCode.Conflict,
+							`finding ${f.id} is fixed, in ${f.fix?.commit ?? ""}: it is handled, and takes no more responses`,
+						).withSuggestion(
+							`hotbed review reopen ${r.id} ${f.id}, if the fix did not hold; or respond to the review as a whole`,
+						);
+					}
+					if (f?.decision === FindingDecision.DEFERRED && f.boardTaskId > 0n) {
+						throw hotbedError(
+							ErrorCode.Conflict,
+							`finding ${f.id} was filed as board issue #${f.boardTaskId}: comment on the board issue instead`,
+						).withSuggestion(`hotbed board reply ${f.boardTaskId} "..."`);
+					}
+					ev.by = enrichImplementerStamp(r, by);
+				},
+			);
+			for (const sid of notifiedSessions) {
+				ctrl.sessionWakes.wake(sid);
+			}
 			return saved;
 		},
 

@@ -1,14 +1,16 @@
+import type { DiffLineAnnotation, SelectedLineRange } from "@pierre/diffs";
+import { FileDiff } from "@pierre/diffs/react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
   ArrowRightLeft,
   ChevronDown,
   ChevronRight,
-  ChevronsUpDown,
   MessageSquarePlus,
   Sparkles,
+  X,
 } from "lucide-react";
-import { useMemo, useState, type CSSProperties } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
@@ -24,29 +26,20 @@ import {
   type ReviewEvent,
   type StepHunk,
 } from "../api";
-import type { Token } from "../lib/highlight";
 import {
-  applyHunkFolds,
   filterKindLabel,
   findingsForHunk,
-  parseHunkRows,
+  lineAnchoredComments,
+  parseHunkFileDiff,
+  resolveAnchorLineInHunk,
   splitPath,
   stepHunkDelta,
   walkthroughComments,
   type FileStepRef,
 } from "../lib/walkthrough";
-import { useHighlighter } from "./CodeLines";
 import { Markdown } from "./Markdown";
+import { PIERRE_THEME, useCockpitThemeType } from "./PierreDiffProvider";
 import { StampLine } from "./StampLine";
-
-function tokenStyle(color?: string, fontStyle = 0): CSSProperties {
-  return {
-    ...(color ? { color } : {}),
-    ...(fontStyle & 1 ? { fontStyle: "italic" } : {}),
-    ...(fontStyle & 2 ? { fontWeight: 600 } : {}),
-    ...(fontStyle & 4 ? { textDecoration: "underline" } : {}),
-  };
-}
 
 const FILTER_BADGE_TONE: Record<DiffFilterKind, string> = {
   [DiffFilterKind.UNSPECIFIED]: "border-border text-muted-foreground",
@@ -58,11 +51,32 @@ const FILTER_BADGE_TONE: Record<DiffFilterKind, string> = {
 };
 
 const SEVERITY_BORDER: Record<FindingSeverity, string> = {
-  [FindingSeverity.UNSPECIFIED]: "border-border",
+  [FindingSeverity.UNSPECIFIED]: "border-border bg-card",
   [FindingSeverity.IMPORTANT]: "border-critical/60 bg-critical/5",
   [FindingSeverity.PRE_EXISTING]: "border-warning/60 bg-warning/5",
   [FindingSeverity.NIT]: "border-border bg-muted/30",
 };
+
+const PIERRE_UNSAFE_CSS = `
+  :host {
+    --diffs-font-family: "Martian Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    --diffs-font-size: 11.5px;
+    --diffs-line-height: 1.65;
+  }
+`;
+
+export type DiffLayoutStyle = "unified" | "split";
+
+type DraftLineComment = {
+  readonly side: "additions" | "deletions";
+  readonly startLine: number;
+  readonly endLine: number;
+};
+
+type DiffAnnotationData =
+  | { readonly kind: "finding"; readonly finding: Finding }
+  | { readonly kind: "comment"; readonly event: ReviewEvent }
+  | { readonly kind: "composer"; readonly draft: DraftLineComment };
 
 export interface DiffHunkViewProps {
   reviewId: number;
@@ -79,8 +93,10 @@ export interface DiffHunkViewProps {
   findings: readonly Finding[];
   events: readonly ReviewEvent[];
   now: number;
-  /** Start collapsed (used for noisy generated/imports hunks inside Other changes). */
+  /** Start collapsed (used for noisy generated/large hunks inside Other changes). */
   defaultCollapsed?: boolean;
+  /** Unified or side-by-side split layout in @pierre/diffs. */
+  diffStyle?: DiffLayoutStyle;
   onJumpStep?: (stepIndex: number) => void;
   onJumpFinding?: (findingId: number) => void;
 }
@@ -88,7 +104,6 @@ export interface DiffHunkViewProps {
 export function DiffHunkView({
   reviewId,
   hunk,
-  language,
   stepHunk,
   stepIndex = 0,
   fileSteps = [],
@@ -97,38 +112,29 @@ export function DiffHunkView({
   events,
   now,
   defaultCollapsed = false,
+  diffStyle = "unified",
   onJumpStep,
   onJumpFinding,
 }: DiffHunkViewProps) {
-  const highlighter = useHighlighter();
+  const themeType = useCockpitThemeType();
   const [collapsed, setCollapsed] = useState(defaultCollapsed);
   const [showRaw, setShowRaw] = useState(false);
-  const [expandedFolds, setExpandedFolds] = useState<ReadonlySet<string>>(() => new Set());
   const [commentOpen, setCommentOpen] = useState(false);
+  const [selectedLines, setSelectedLines] = useState<SelectedLineRange | null>(null);
+  const [draftComment, setDraftComment] = useState<DraftLineComment | null>(null);
 
   const slice =
     stepHunk && (stepHunk.lineStart > 0 || stepHunk.lineEnd > 0)
       ? { lineStart: stepHunk.lineStart, lineEnd: stepHunk.lineEnd }
       : undefined;
 
-  const rows = useMemo(() => parseHunkRows(hunk, slice), [hunk, slice?.lineStart, slice?.lineEnd]);
   const folds = stepHunk?.folds ?? [];
-  const items = useMemo(
-    () => applyHunkFolds(rows, folds, expandedFolds, showRaw),
-    [rows, folds, expandedFolds, showRaw],
-  );
+  const hasFolds = folds.length > 0;
 
-  const highlightedBySliceIndex = useMemo(() => {
-    const map = new Map<number, readonly Token[]>();
-    if (rows.length === 0) return map;
-    const joined = rows.map((r) => r.text).join("\n");
-    const tokenized = highlighter ? highlighter.highlightLines(joined, language) : null;
-    for (let i = 0; i < rows.length; i++) {
-      const r = rows[i]!;
-      map.set(r.sliceIndex, tokenized?.[i] ?? [{ content: r.text }]);
-    }
-    return map;
-  }, [highlighter, rows, language]);
+  const fileDiff = useMemo(
+    () => parseHunkFileDiff(hunk, slice, folds, new Set(), showRaw),
+    [hunk, slice?.lineStart, slice?.lineEnd, folds, showRaw],
+  );
 
   const delta = useMemo(
     () => (stepHunk ? stepHunkDelta(stepHunk, hunk) : { additions: hunk.additions, deletions: hunk.deletions }),
@@ -140,9 +146,82 @@ export function DiffHunkView({
     [findings, hunk, slice?.lineStart, slice?.lineEnd],
   );
 
+  const lineComments = useMemo(
+    () => lineAnchoredComments(events, hunk, slice),
+    [events, hunk, slice?.lineStart, slice?.lineEnd],
+  );
+
   const hunkComments = useMemo(
     () => walkthroughComments(events, stepIndex, hunk.id),
     [events, stepIndex, hunk.id],
+  );
+
+  const totalCommentCount = lineComments.length + hunkComments.length;
+
+  const handleGutterUtilityClick = useCallback((range: SelectedLineRange) => {
+    const startLine = Math.min(range.start, range.end);
+    const endLine = Math.max(range.start, range.end);
+    const side: "additions" | "deletions" = range.side === "deletions" ? "deletions" : "additions";
+    setDraftComment({ side, startLine, endLine });
+    setSelectedLines({ start: startLine, end: endLine, side, endSide: side });
+  }, []);
+
+  const lineAnnotations = useMemo<DiffLineAnnotation<DiffAnnotationData>[]>(() => {
+    const out: DiffLineAnnotation<DiffAnnotationData>[] = [];
+
+    for (const f of matchedFindings) {
+      const loc = f.locations.find((l) => l.path === hunk.path || l.path === hunk.oldPath) ?? f.locations[0];
+      const targetLine = loc ? (loc.endLine >= loc.startLine && loc.endLine > 0 ? loc.endLine : loc.startLine) : 0;
+      const anchor = resolveAnchorLineInHunk(hunk, slice, "additions", targetLine);
+      if (anchor) {
+        out.push({
+          side: anchor.side,
+          lineNumber: anchor.lineNumber,
+          metadata: { kind: "finding", finding: f },
+        });
+      }
+    }
+
+    for (const ev of lineComments) {
+      const preferredSide: "additions" | "deletions" = ev.lineSide === "deletions" ? "deletions" : "additions";
+      const targetLine = ev.endLine >= ev.startLine && ev.endLine > 0 ? ev.endLine : ev.startLine;
+      const anchor = resolveAnchorLineInHunk(hunk, slice, preferredSide, targetLine);
+      if (anchor) {
+        out.push({
+          side: anchor.side,
+          lineNumber: anchor.lineNumber,
+          metadata: { kind: "comment", event: ev },
+        });
+      }
+    }
+
+    if (draftComment) {
+      out.push({
+        side: draftComment.side,
+        lineNumber: draftComment.endLine,
+        metadata: { kind: "composer", draft: draftComment },
+      });
+    }
+
+    return out;
+  }, [matchedFindings, lineComments, draftComment, hunk, slice?.lineStart, slice?.lineEnd]);
+
+  const diffOptions = useMemo(
+    () => ({
+      theme: PIERRE_THEME,
+      themeType,
+      diffStyle,
+      diffIndicators: "classic" as const,
+      lineDiffType: "word-alt" as const,
+      overflow: "scroll" as const,
+      disableFileHeader: true,
+      enableGutterUtility: true,
+      enableLineSelection: true,
+      onGutterUtilityClick: handleGutterUtilityClick,
+      onLineSelected: setSelectedLines,
+      unsafeCSS: PIERRE_UNSAFE_CSS,
+    }),
+    [themeType, diffStyle, handleGutterUtilityClick],
   );
 
   const { dir, base } = splitPath(hunk.path);
@@ -151,13 +230,134 @@ export function DiffHunkView({
     stepHunk && stepHunk.filterKind !== DiffFilterKind.UNSPECIFIED ? stepHunk.filterKind : hunk.filterKind;
   const filterReason = stepHunk?.filterReason || hunk.filterReason;
   const showFilterBadge = filterKind !== DiffFilterKind.UNSPECIFIED && filterKind !== DiffFilterKind.ESSENTIAL;
-  const hasFolds = folds.length > 0;
+
+  const renderAnnotation = useCallback(
+    (annotation: DiffLineAnnotation<DiffAnnotationData>) => {
+      const data = annotation.metadata;
+      if (data.kind === "finding") {
+        const f = data.finding;
+        return (
+          <div className="my-1.5 px-3 font-sans">
+            <div
+              className={`rounded-lg border border-border/70 border-l-3 px-3 py-2 text-[12.5px] shadow-xs ${SEVERITY_BORDER[f.severity]}`}
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                <AlertTriangle
+                  className={`size-3.5 shrink-0 ${
+                    f.severity === FindingSeverity.IMPORTANT
+                      ? "text-critical"
+                      : f.severity === FindingSeverity.PRE_EXISTING
+                        ? "text-warning-ink"
+                        : "text-muted-foreground"
+                  }`}
+                />
+                <span className="font-mono text-[10.5px] text-faint">finding #{f.id}</span>
+                <span className="font-semibold text-foreground">{f.title}</span>
+                {f.decision !== FindingDecision.OPEN && f.decision !== FindingDecision.UNSPECIFIED && (
+                  <Badge variant="outline" className="h-auto rounded px-1.5 py-0.5 font-mono text-[10px] font-normal">
+                    {f.decision === FindingDecision.FIXED
+                      ? "fixed"
+                      : f.decision === FindingDecision.DEFERRED
+                        ? "deferred"
+                        : f.decision === FindingDecision.ACCEPTED
+                          ? "accepted"
+                          : f.decision === FindingDecision.INVALID
+                            ? "invalid"
+                            : f.decision === FindingDecision.WONT_FIX
+                              ? "won't fix"
+                              : "dismissed"}
+                  </Badge>
+                )}
+                {onJumpFinding && (
+                  <button
+                    type="button"
+                    onClick={() => onJumpFinding(f.id)}
+                    className="ml-auto font-mono text-[10.5px] text-frost hover:underline"
+                  >
+                    triage finding →
+                  </button>
+                )}
+              </div>
+              <Markdown className="mt-1 text-[12px] leading-relaxed text-foreground/90">{f.summary}</Markdown>
+            </div>
+          </div>
+        );
+      }
+
+      if (data.kind === "comment") {
+        const ev = data.event;
+        const lineLabel =
+          ev.endLine > ev.startLine ? `L${ev.startLine}–${ev.endLine}` : `L${ev.startLine}`;
+        return (
+          <div className="my-1.5 px-3 font-sans">
+            <div className="rounded-lg border border-primary/30 border-l-3 border-l-primary bg-card px-3 py-2 text-[12.5px] shadow-xs">
+              <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
+                {ev.by && <StampLine actor st={ev.by} now={now} />}
+                <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                  {lineLabel}
+                  {ev.lineSide === "deletions" ? " (old)" : ""}
+                </span>
+              </div>
+              <Markdown className="mt-1 leading-relaxed text-foreground">{ev.text}</Markdown>
+            </div>
+          </div>
+        );
+      }
+
+      const { draft } = data;
+      const rangeLabel =
+        draft.endLine > draft.startLine
+          ? `${base}:${draft.startLine}–${draft.endLine}`
+          : `${base}:${draft.startLine}`;
+      return (
+        <div className="my-1.5 px-3 font-sans">
+          <div className="space-y-2 rounded-lg border border-primary/45 bg-card p-3 shadow-sm">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-mono text-[11px] text-foreground">
+                Comment on <strong className="font-semibold text-primary">{rangeLabel}</strong>
+                {draft.side === "deletions" ? " (old)" : ""}
+                <span className="ml-2 text-[10px] text-faint">delivered via hotbed poll</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setDraftComment(null);
+                  setSelectedLines(null);
+                }}
+                className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+                title="Cancel comment"
+              >
+                <X className="size-3.5" />
+              </button>
+            </div>
+            <InlineCommentComposer
+              reviewId={reviewId}
+              stepIndex={stepIndex}
+              hunkId={hunk.id}
+              path={hunk.path}
+              lineSide={draft.side}
+              startLine={draft.startLine}
+              endLine={draft.endLine}
+              autoFocus
+              placeholder={`Leave a comment on ${rangeLabel} for the agent…`}
+              onCancel={() => {
+                setDraftComment(null);
+                setSelectedLines(null);
+              }}
+              onSubmitted={() => {
+                setDraftComment(null);
+                setSelectedLines(null);
+              }}
+            />
+          </div>
+        </div>
+      );
+    },
+    [base, hunk.id, hunk.path, now, onJumpFinding, reviewId, stepIndex],
+  );
 
   return (
-    <article
-      id={`hunk-${hunk.id}`}
-      className="overflow-hidden rounded-xl border border-border bg-card shadow-xs"
-    >
+    <article id={`hunk-${hunk.id}`} className="overflow-hidden rounded-xl border border-border bg-card shadow-xs">
       {/* Hunk Header */}
       <header className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 border-b border-border bg-muted/40 px-3 py-2">
         <button
@@ -166,7 +366,11 @@ export function DiffHunkView({
           className="inline-flex items-center gap-1.5 text-left hover:text-primary"
           aria-expanded={!collapsed}
         >
-          {collapsed ? <ChevronRight className="size-3.5 text-muted-foreground" /> : <ChevronDown className="size-3.5 text-muted-foreground" />}
+          {collapsed ? (
+            <ChevronRight className="size-3.5 text-muted-foreground" />
+          ) : (
+            <ChevronDown className="size-3.5 text-muted-foreground" />
+          )}
           <span className="font-mono text-[11.5px]">
             {dir && <span className="text-muted-foreground">{dir}</span>}
             <span className="font-semibold text-foreground">{base}</span>
@@ -183,15 +387,32 @@ export function DiffHunkView({
         </span>
 
         {slice && (
-          <Badge variant="outline" className="h-auto rounded px-1.5 py-0.5 font-mono text-[10px] font-normal text-primary border-primary/40 bg-ember-wash">
+          <Badge
+            variant="outline"
+            className="h-auto rounded border-primary/40 bg-ember-wash px-1.5 py-0.5 font-mono text-[10px] font-normal text-primary"
+          >
             slice L{slice.lineStart}–{slice.lineEnd}
           </Badge>
         )}
 
         {showFilterBadge && (
-          <Badge variant="outline" className={`h-auto rounded px-1.5 py-0.5 font-mono text-[10px] font-normal ${FILTER_BADGE_TONE[filterKind]}`} title={filterReason || undefined}>
+          <Badge
+            variant="outline"
+            className={`h-auto rounded px-1.5 py-0.5 font-mono text-[10px] font-normal ${FILTER_BADGE_TONE[filterKind]}`}
+            title={filterReason || undefined}
+          >
             {filterKindLabel(filterKind)}
             {filterReason ? ` · ${filterReason}` : ""}
+          </Badge>
+        )}
+
+        {collapsed && matchedFindings.length > 0 && (
+          <Badge
+            variant="outline"
+            className="h-auto gap-1 rounded border-critical/40 bg-critical/10 px-1.5 py-0.5 font-mono text-[10px] font-normal text-critical"
+          >
+            <AlertTriangle className="size-2.5" />
+            {matchedFindings.length}
           </Badge>
         )}
 
@@ -239,10 +460,10 @@ export function DiffHunkView({
             variant="ghost"
             onClick={() => setCommentOpen((v) => !v)}
             className="h-6 gap-1 px-2 font-mono text-[10px] text-muted-foreground hover:text-foreground"
-            title="Comment on this hunk"
+            title="Add a hunk comment (or hover any line's + button to comment on specific lines)"
           >
             <MessageSquarePlus className="size-3" />
-            {hunkComments.length > 0 ? `${hunkComments.length}` : "Comment"}
+            {totalCommentCount > 0 ? `${totalCommentCount}` : "Comment"}
           </Button>
         </div>
       </header>
@@ -282,146 +503,20 @@ export function DiffHunkView({
         </div>
       )}
 
-      {/* Unified diff lines */}
-      {!collapsed && (
-        <div className="overflow-x-auto bg-background/50">
-          <table className="w-full border-collapse font-mono text-[11.5px] leading-[1.6]">
-            <tbody>
-              {items.map((item) => {
-                if (item.type === "fold") {
-                  return (
-                    <tr key={`fold-${item.key}`} className="border-y border-border/60 bg-muted/45 hover:bg-muted/75">
-                      <td colSpan={4} className="p-0">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setExpandedFolds((prev) => {
-                              const next = new Set(prev);
-                              next.add(item.key);
-                              return next;
-                            })
-                          }
-                          className="flex w-full items-center gap-2 px-3 py-1.5 text-left font-mono text-[11px] text-muted-foreground hover:text-foreground"
-                        >
-                          <ChevronsUpDown className="size-3.5 shrink-0 text-primary" />
-                          <span>
-                            ⋯ {item.rows.length} line{item.rows.length === 1 ? "" : "s"} abridged
-                            {item.reason ? ` — ${item.reason}` : ""}
-                          </span>
-                          <span className="ml-auto text-[10px] text-faint">
-                            {item.additions > 0 && <span className="text-good-ink">+{item.additions}</span>}
-                            {item.additions > 0 && item.deletions > 0 && " "}
-                            {item.deletions > 0 && <span className="text-critical">-{item.deletions}</span>}
-                            {" · click to expand"}
-                          </span>
-                        </button>
-                      </td>
-                    </tr>
-                  );
-                }
-
-                const { row } = item;
-                const tokens = highlightedBySliceIndex.get(row.sliceIndex) ?? [{ content: row.text }];
-                const rowClass =
-                  row.kind === "add"
-                    ? "bg-good/10"
-                    : row.kind === "del"
-                      ? "bg-critical/10"
-                      : row.kind === "meta"
-                        ? "bg-muted/30 text-faint italic"
-                        : "";
-                const gutterBorder =
-                  row.kind === "add"
-                    ? "border-l-2 border-good/70"
-                    : row.kind === "del"
-                      ? "border-l-2 border-critical/70"
-                      : "border-l-2 border-transparent";
-                const marker = row.kind === "add" ? "+" : row.kind === "del" ? "-" : row.kind === "meta" ? "" : " ";
-                const markerClass =
-                  row.kind === "add"
-                    ? "text-good-ink font-semibold"
-                    : row.kind === "del"
-                      ? "text-critical font-semibold"
-                      : "text-faint";
-
-                return (
-                  <tr key={row.bodyIndex} className={rowClass}>
-                    <td className={`w-10 shrink-0 px-2 text-right text-[10px] text-faint select-none num ${gutterBorder}`}>
-                      {row.oldLine ?? ""}
-                    </td>
-                    <td className="w-10 shrink-0 border-r border-border/50 px-2 text-right text-[10px] text-faint select-none num">
-                      {row.newLine ?? ""}
-                    </td>
-                    <td className={`w-5 shrink-0 px-1.5 text-center select-none ${markerClass}`}>{marker}</td>
-                    <td className="pr-3 whitespace-pre">
-                      {tokens.length === 0 || (tokens.length === 1 && tokens[0]!.content === "")
-                        ? " "
-                        : tokens.map((t, i) => (
-                            <span key={i} style={tokenStyle(t.color, t.fontStyle)}>
-                              {t.content}
-                            </span>
-                          ))}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+      {/* @pierre/diffs interactive diff with built-in gutter commenting & inline annotations */}
+      {!collapsed && fileDiff && (
+        <div className="pierre-diff-host bg-background/40">
+          <FileDiff<DiffAnnotationData>
+            fileDiff={fileDiff}
+            options={diffOptions}
+            selectedLines={selectedLines}
+            lineAnnotations={lineAnnotations}
+            renderAnnotation={renderAnnotation}
+          />
         </div>
       )}
 
-      {/* Inline Findings anchored to this hunk (Bug Catcher integration) */}
-      {matchedFindings.length > 0 && (
-        <div className="space-y-2 border-t border-border bg-muted/20 p-3">
-          {matchedFindings.map((f) => (
-            <div
-              key={f.id}
-              className={`rounded-lg border-l-3 border border-border/70 px-3 py-2 text-[12.5px] ${SEVERITY_BORDER[f.severity]}`}
-            >
-              <div className="flex flex-wrap items-center gap-2">
-                <AlertTriangle
-                  className={`size-3.5 shrink-0 ${
-                    f.severity === FindingSeverity.IMPORTANT
-                      ? "text-critical"
-                      : f.severity === FindingSeverity.PRE_EXISTING
-                        ? "text-warning-ink"
-                        : "text-muted-foreground"
-                  }`}
-                />
-                <span className="font-mono text-[10.5px] text-faint">finding #{f.id}</span>
-                <span className="font-semibold text-foreground">{f.title}</span>
-                {f.decision !== FindingDecision.OPEN && f.decision !== FindingDecision.UNSPECIFIED && (
-                  <Badge variant="outline" className="h-auto rounded px-1.5 py-0.5 font-mono text-[10px] font-normal">
-                    {f.decision === FindingDecision.FIXED
-                      ? "fixed"
-                      : f.decision === FindingDecision.DEFERRED
-                        ? "deferred"
-                        : f.decision === FindingDecision.ACCEPTED
-                          ? "accepted"
-                          : f.decision === FindingDecision.INVALID
-                            ? "invalid"
-                            : f.decision === FindingDecision.WONT_FIX
-                              ? "won't fix"
-                              : "dismissed"}
-                  </Badge>
-                )}
-                {onJumpFinding && (
-                  <button
-                    type="button"
-                    onClick={() => onJumpFinding(f.id)}
-                    className="ml-auto font-mono text-[10.5px] text-frost hover:underline"
-                  >
-                    triage finding →
-                  </button>
-                )}
-              </div>
-              <Markdown className="mt-1 text-[12px] leading-relaxed text-foreground/90">{f.summary}</Markdown>
-            </div>
-          ))}
-        </div>
-      )}
-
-      {/* Inline Hunk Comments & Composer */}
+      {/* Hunk-level Comments & Composer (for comments not anchored to a specific line) */}
       {(hunkComments.length > 0 || commentOpen) && (
         <div className="space-y-2.5 border-t border-border bg-muted/25 px-3 py-2.5">
           {hunkComments.length > 0 && (
@@ -443,7 +538,9 @@ export function DiffHunkView({
               reviewId={reviewId}
               stepIndex={stepIndex}
               hunkId={hunk.id}
+              path={hunk.path}
               placeholder={`Comment on ${base} (${hunk.id}) for the agent…`}
+              onCancel={() => setCommentOpen(false)}
               onSubmitted={() => setCommentOpen(false)}
             />
           )}
@@ -457,13 +554,25 @@ export function InlineCommentComposer({
   reviewId,
   stepIndex,
   hunkId,
+  path = "",
+  lineSide = "",
+  startLine = 0,
+  endLine = 0,
+  autoFocus = false,
   placeholder,
+  onCancel,
   onSubmitted,
 }: {
   reviewId: number;
   stepIndex: number;
   hunkId: string;
+  path?: string;
+  lineSide?: "additions" | "deletions" | "";
+  startLine?: number;
+  endLine?: number;
+  autoFocus?: boolean;
   placeholder: string;
+  onCancel?: () => void;
   onSubmitted?: () => void;
 }) {
   const qc = useQueryClient();
@@ -478,6 +587,10 @@ export function InlineCommentComposer({
         actorKind: ActorKind.USER,
         walkthroughStep: stepIndex,
         hunkId,
+        path,
+        lineSide,
+        startLine,
+        endLine,
       }),
     onSuccess: () => {
       setText("");
@@ -494,8 +607,15 @@ export function InlineCommentComposer({
     <div className="space-y-1.5">
       <Textarea
         rows={2}
+        autoFocus={autoFocus}
         value={text}
         onChange={(e) => setText(e.target.value)}
+        onKeyDown={(e) => {
+          if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && text.trim() !== "" && !send.isPending) {
+            e.preventDefault();
+            send.mutate();
+          }
+        }}
         placeholder={placeholder}
         className="min-h-14 bg-background/80 text-[12px] placeholder:text-faint"
       />
@@ -509,6 +629,12 @@ export function InlineCommentComposer({
         >
           {send.isPending ? "Sending…" : "Send comment"}
         </Button>
+        {onCancel && (
+          <Button type="button" size="sm" variant="ghost" onClick={onCancel} className="h-7 text-[11.5px]">
+            Cancel
+          </Button>
+        )}
+        <span className="hidden font-mono text-[10px] text-faint sm:inline">⌘↵ to send</span>
         {send.error && <span className="font-mono text-[11px] text-critical">{String(send.error)}</span>}
       </div>
     </div>

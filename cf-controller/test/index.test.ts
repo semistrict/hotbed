@@ -954,10 +954,85 @@ describe("Cloudflare Workers single-DO hotbed controller", () => {
 			findingId: 0,
 			walkthroughStep: 1,
 			hunkId: "H1",
-			text: "Nice gate placement",
+			path: "auth.ts",
+			lineSide: "additions",
+			startLine: 2,
+			endLine: 3,
+			text: "Nice gate placement\nAlso add a unit test.",
 		});
 		expect(stepResp.walkthroughStep).toBe(1);
 		expect(stepResp.hunkId).toBe("H1");
+		expect(stepResp.path).toBe("auth.ts");
+		expect(stepResp.lineSide).toBe("additions");
+		expect(stepResp.startLine).toBe(2);
+		expect(stepResp.endLine).toBe(3);
+
+		// Poll delivers the full user comment (including line anchor and multi-line text) directly.
+		const polledReviewComments = await owner.sessions.poll({
+			sessionId: sess.id,
+			timeoutSeconds: 1,
+		});
+		const commentUpdate = polledReviewComments.events.find(
+			(ev) =>
+				ev.event.case === "review" &&
+				ev.event.value.reviewId === rev.id &&
+				ev.event.value.response?.seq === stepResp.seq,
+		);
+		expect(commentUpdate).toBeDefined();
+		expect(commentUpdate?.detail).toContain("auth.ts:2-3");
+		expect(commentUpdate?.detail).toContain("Also add a unit test.");
+		if (commentUpdate?.event.case === "review") {
+			expect(commentUpdate.event.value.response?.text).toBe(
+				"Nice gate placement\nAlso add a unit test.",
+			);
+			expect(commentUpdate.event.value.response?.path).toBe("auth.ts");
+			expect(commentUpdate.event.value.response?.startLine).toBe(2);
+			expect(commentUpdate.event.value.response?.endLine).toBe(3);
+		}
+
+		// A new live session in the same T3 Code thread also receives user comments via poll.
+		const threadId = "11111111-2222-4333-8444-555555555555";
+		const sessOrig = await owner.sessions.startSession({
+			project: "proj-q",
+			t3codeThreadId: threadId,
+		});
+		const revThread = await owner.reviews.requestReview({
+			sessionId: sessOrig.id,
+			title: "Thread poll review",
+			head: "c".repeat(40),
+			model: "claude-opus-4-6",
+			t3codeThreadId: threadId,
+		});
+		await owner.sessions.endSession({ id: sessOrig.id });
+		const sessFollowup = await owner.sessions.startSession({
+			project: "proj-q",
+			t3codeThreadId: threadId,
+		});
+		const threadComment = await owner.reviews.respond({
+			reviewId: revThread.id,
+			findingId: 0,
+			path: "handler.ts",
+			lineSide: "deletions",
+			startLine: 18,
+			text: "Do not drop this guard",
+		});
+		const followupPoll = await owner.sessions.poll({
+			sessionId: sessFollowup.id,
+			timeoutSeconds: 1,
+		});
+		const deliveredToFollowup = followupPoll.events.find(
+			(ev) =>
+				ev.event.case === "review" &&
+				ev.event.value.reviewId === revThread.id &&
+				ev.event.value.response?.seq === threadComment.seq,
+		);
+		expect(deliveredToFollowup).toBeDefined();
+		if (deliveredToFollowup?.event.case === "review") {
+			expect(deliveredToFollowup.event.value.response?.text).toBe("Do not drop this guard");
+			expect(deliveredToFollowup.event.value.response?.lineSide).toBe("deletions");
+			expect(deliveredToFollowup.event.value.response?.startLine).toBe(18);
+			expect(deliveredToFollowup.event.value.response?.endLine).toBe(18);
+		}
 
 		// Schedules + DO alarm
 		const sched = await owner.schedules.putSchedule({

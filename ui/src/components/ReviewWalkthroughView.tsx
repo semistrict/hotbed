@@ -9,10 +9,12 @@ import {
   ChevronsDownUp,
   ChevronsUpDown,
   Circle,
+  Columns2,
   Filter,
   GitCommitHorizontal,
   Layers,
   ListTree,
+  Rows3,
   Sparkles,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -43,7 +45,7 @@ import {
   walkthroughComments,
   type OtherCategoryGroup,
 } from "../lib/walkthrough";
-import { DiffHunkView, InlineCommentComposer } from "./DiffHunkView";
+import { DiffHunkView, InlineCommentComposer, type DiffLayoutStyle } from "./DiffHunkView";
 import { Markdown } from "./Markdown";
 import { Card } from "./Panel";
 import { StampLine } from "./StampLine";
@@ -112,6 +114,8 @@ export interface ReviewWalkthroughViewProps {
   walkthrough: ReviewWalkthrough;
   activeStep: number;
   now: number;
+  diffStyle: DiffLayoutStyle;
+  onDiffStyleChange: (next: DiffLayoutStyle) => void;
   onSelectStep: (stepIndex: number) => void;
   onJumpFinding: (findingId: number) => void;
   onOpenFiles: () => void;
@@ -122,6 +126,8 @@ export function ReviewWalkthroughView({
   walkthrough,
   activeStep,
   now,
+  diffStyle,
+  onDiffStyleChange,
   onSelectStep,
   onJumpFinding,
   onOpenFiles,
@@ -291,6 +297,30 @@ export function ReviewWalkthroughView({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex rounded-md border border-border bg-background/70 p-0.5 font-mono text-[10.5px]">
+                <button
+                  type="button"
+                  onClick={() => onDiffStyleChange("unified")}
+                  className={`inline-flex items-center gap-1 rounded px-2 py-0.5 transition-colors ${
+                    diffStyle === "unified" ? "bg-muted text-foreground font-medium" : "text-muted-foreground hover:text-foreground"
+                  }`}
+                  title="Unified inline diff"
+                >
+                  <Rows3 className="size-3" />
+                  Unified
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onDiffStyleChange("split")}
+                  className={`inline-flex items-center gap-1 rounded px-2 py-0.5 transition-colors ${
+                    diffStyle === "split" ? "bg-muted text-foreground font-medium" : "text-muted-foreground hover:text-foreground"
+                  }`}
+                  title="Side-by-side split diff"
+                >
+                  <Columns2 className="size-3" />
+                  Split
+                </button>
+              </div>
               <Button
                 type="button"
                 size="sm"
@@ -687,6 +717,7 @@ export function ReviewWalkthroughView({
                         fileSteps={fileSteps}
                         hunkSteps={hunkSteps}
                         now={now}
+                        diffStyle={diffStyle}
                         onJumpStep={(idxTarget) => {
                           setReadAll(false);
                           onSelectStep(idxTarget);
@@ -714,6 +745,7 @@ export function ReviewWalkthroughView({
                           events={review.events}
                           now={now}
                           defaultCollapsed={false}
+                          diffStyle={diffStyle}
                           onJumpStep={(idxTarget) => {
                             setReadAll(false);
                             onSelectStep(idxTarget);
@@ -820,6 +852,7 @@ function OtherCategorySection({
   fileSteps,
   hunkSteps,
   now,
+  diffStyle,
   onJumpStep,
   onJumpFinding,
 }: {
@@ -833,6 +866,7 @@ function OtherCategorySection({
   fileSteps: ReadonlyMap<string, readonly { readonly stepIndex: number; readonly stepTitle: string; readonly isOther: boolean }[]>;
   hunkSteps: ReadonlyMap<string, readonly { readonly stepIndex: number; readonly stepTitle: string; readonly isOther: boolean }[]>;
   now: number;
+  diffStyle: DiffLayoutStyle;
   onJumpStep: (stepIndex: number) => void;
   onJumpFinding: (findingId: number) => void;
 }) {
@@ -950,6 +984,7 @@ function OtherCategorySection({
                   events={review.events}
                   now={now}
                   defaultCollapsed={startCollapsed}
+                  diffStyle={diffStyle}
                   onJumpStep={onJumpStep}
                   onJumpFinding={onJumpFinding}
                 />

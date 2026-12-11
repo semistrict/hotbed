@@ -434,6 +434,10 @@ export const reviewEvents = sqliteTable(
 		reviewerId: integer("reviewer_id").notNull().default(0),
 		walkthroughStep: integer("walkthrough_step").notNull().default(0),
 		hunkId: text("hunk_id").notNull().default(""),
+		path: text("path").notNull().default(""),
+		lineSide: text("line_side").notNull().default(""),
+		startLine: integer("start_line").notNull().default(0),
+		endLine: integer("end_line").notNull().default(0),
 	},
 	(t) => [index("review_events_review").on(t.reviewId, t.seq)],
 );

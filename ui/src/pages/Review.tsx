@@ -24,7 +24,9 @@ import {
   type Snapshot,
 } from "../api";
 import { CopyButton } from "../components/CopyButton";
+import type { DiffLayoutStyle } from "../components/DiffHunkView";
 import { Markdown } from "../components/Markdown";
+import { PierreDiffProvider } from "../components/PierreDiffProvider";
 import { ProjectTag } from "../components/ProjectTag";
 import { ReviewFilesView } from "../components/ReviewFilesView";
 import { ReviewWalkthroughView } from "../components/ReviewWalkthroughView";
@@ -144,6 +146,8 @@ function ReviewView({
     [onSearch],
   );
 
+  const [diffStyle, setDiffStyle] = useState<DiffLayoutStyle>("unified");
+
   const jumpToStep = useCallback(
     (stepIndex: number) => {
       onSearch({ view: "walkthrough", step: stepIndex });
@@ -220,15 +224,19 @@ function ReviewView({
 
       {activeView === "walkthrough" ? (
         walkthrough ? (
-          <ReviewWalkthroughView
-            review={r}
-            walkthrough={walkthrough}
-            activeStep={activeStep}
-            now={now}
-            onSelectStep={jumpToStep}
-            onJumpFinding={jumpToFinding}
-            onOpenFiles={() => onSearch({ view: "files" })}
-          />
+          <PierreDiffProvider>
+            <ReviewWalkthroughView
+              review={r}
+              walkthrough={walkthrough}
+              activeStep={activeStep}
+              now={now}
+              diffStyle={diffStyle}
+              onDiffStyleChange={setDiffStyle}
+              onSelectStep={jumpToStep}
+              onJumpFinding={jumpToFinding}
+              onOpenFiles={() => onSearch({ view: "files" })}
+            />
+          </PierreDiffProvider>
         ) : walkthroughLoading ? (
           <Card>
             <div className="py-12 text-center font-mono text-[12px] text-muted-foreground">loading PR walkthrough…</div>
@@ -240,15 +248,19 @@ function ReviewView({
         )
       ) : activeView === "files" ? (
         walkthrough ? (
-          <ReviewFilesView
-            review={r}
-            walkthrough={walkthrough}
-            selectedFile={search.file}
-            now={now}
-            onSelectFile={(file) => onSearch({ view: "files", file })}
-            onJumpStep={jumpToStep}
-            onJumpFinding={jumpToFinding}
-          />
+          <PierreDiffProvider>
+            <ReviewFilesView
+              review={r}
+              walkthrough={walkthrough}
+              selectedFile={search.file}
+              now={now}
+              diffStyle={diffStyle}
+              onDiffStyleChange={setDiffStyle}
+              onSelectFile={(file) => onSearch({ view: "files", file })}
+              onJumpStep={jumpToStep}
+              onJumpFinding={jumpToFinding}
+            />
+          </PierreDiffProvider>
         ) : walkthroughLoading ? (
           <Card>
             <div className="py-12 text-center font-mono text-[12px] text-muted-foreground">loading diff files…</div>
@@ -804,11 +816,15 @@ function Timeline({ r, now }: { r: Review; now: number }) {
               <span className="font-mono text-[11px] text-foreground">{e.what}</span>
               {e.reviewerId !== 0 && <span className="font-mono text-faint"> rev#{e.reviewerId}</span>}
               {e.findingId !== 0 && <span className="font-mono text-faint"> #{e.findingId}</span>}
-              {(e.walkthroughStep > 0 || e.hunkId) && (
+              {(e.walkthroughStep > 0 || e.hunkId || e.path) && (
                 <span className="font-mono text-faint">
                   {" "}
-                  {e.walkthroughStep > 0 ? `step#${e.walkthroughStep}` : "walkthrough"}
-                  {e.hunkId ? `:${e.hunkId}` : ""}
+                  {e.path
+                    ? `${e.path}${e.startLine > 0 ? `:${e.startLine}${e.endLine > e.startLine ? `-${e.endLine}` : ""}` : ""}`
+                    : e.walkthroughStep > 0
+                      ? `step#${e.walkthroughStep}`
+                      : "walkthrough"}
+                  {e.hunkId ? ` (${e.hunkId})` : ""}
                 </span>
               )}{" "}
               {e.by && (

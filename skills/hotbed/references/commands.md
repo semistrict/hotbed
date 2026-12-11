@@ -965,6 +965,10 @@ Respond to a finding, or the review as a whole: a quick response, a comment, or 
 | `--subagent` |  | Optional sub-agent label/role of the responding agent. |
 | `--step` |  | Optional 1-based walkthrough step index this response is anchored to. |
 | `--hunk` |  | Optional DiffHunk.id this response is anchored to (e.g. H3). |
+| `--path` |  | Optional file path in the reviewed diff this response is anchored to. |
+| `--side` |  | Optional diff side ("additions" or "deletions") when line-anchored. |
+| `--line` |  | Optional 1-based start line on line_side when line-anchored. |
+| `--end-line` |  | Optional 1-based inclusive end line on line_side (defaults to start_line). |
 
 ### `hotbed review responses ID`
 

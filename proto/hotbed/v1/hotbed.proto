@@ -3531,6 +3531,11 @@ message ReviewUpdate {
   }
   What what = 1;
   int32 review_id = 2;
+  // Present when what == WHAT_RESPONDED: the full response/comment event
+  // (author, full text, quick action, finding_id, walkthrough_step, hunk_id,
+  // path, line_side, start_line, end_line) so `hotbed poll` returns user
+  // comments directly.
+  ReviewEvent response = 3;
 }
 
 // The user approved or rejected a memory the session proposed.
@@ -6372,6 +6377,15 @@ message ReviewEvent {
   int32 walkthrough_step = 9;
   // Optional DiffHunk.id when a response is anchored to a specific diff hunk.
   string hunk_id = 10;
+  // Optional file path when a response is anchored to a file or line in the diff.
+  string path = 11;
+  // Optional diff side ("additions" or "deletions") when line-anchored.
+  string line_side = 12;
+  // Optional 1-based start line on line_side; 0 when not line-anchored.
+  int32 start_line = 13;
+  // Optional 1-based inclusive end line on line_side (equals start_line for a
+  // single-line comment); 0 when not line-anchored.
+  int32 end_line = 14;
 }
 
 message RequestReviewRequest {
@@ -6679,6 +6693,14 @@ message RespondRequest {
   int32 walkthrough_step = 11 [(param) = {name: "step"}];
   // Optional DiffHunk.id this response is anchored to (e.g. H3).
   string hunk_id = 12 [(param) = {name: "hunk"}];
+  // Optional file path in the reviewed diff this response is anchored to.
+  string path = 13;
+  // Optional diff side ("additions" or "deletions") when line-anchored.
+  string line_side = 14 [(param) = {name: "side"}];
+  // Optional 1-based start line on line_side when line-anchored.
+  int32 start_line = 15 [(param) = {name: "line"}];
+  // Optional 1-based inclusive end line on line_side (defaults to start_line).
+  int32 end_line = 16;
 }
 
 message ListResponsesRequest {

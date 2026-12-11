@@ -81,8 +81,29 @@ function reviewResponseOn(about: string, e: ReviewEvent): string {
 						: "won't fix";
 		parts.push(word);
 	}
-	if (e.text) parts.push(JSON.stringify(firstLine(e.text)));
+	const trimmed = e.text.trim();
+	if (trimmed) parts.push(JSON.stringify(trimmed));
 	return `${who} on ${about}: ${parts.join("; ")}`;
+}
+
+function responseTargetLabel(r: Review, f: Finding | null, e: ReviewEvent): string {
+	if (f) return `finding ${f.id} (${f.title}) of review ${r.id}`;
+	if (e.path) {
+		let loc = e.path;
+		if (e.startLine > 0) {
+			loc += e.endLine > e.startLine ? `:${e.startLine}-${e.endLine}` : `:${e.startLine}`;
+		}
+		const ctxParts: string[] = [];
+		if (e.lineSide === "deletions") ctxParts.push("old");
+		if (e.walkthroughStep > 0) ctxParts.push(`step ${e.walkthroughStep}`);
+		if (e.hunkId) ctxParts.push(e.hunkId);
+		const ctx = ctxParts.length > 0 ? ` (${ctxParts.join(", ")})` : "";
+		return `${loc}${ctx} of review ${r.id}`;
+	}
+	if (e.hunkId)
+		return `walkthrough step ${e.walkthroughStep || "?"} (${e.hunkId}) of review ${r.id}`;
+	if (e.walkthroughStep > 0) return `walkthrough step ${e.walkthroughStep} of review ${r.id}`;
+	return `review ${r.id}`;
 }
 
 /** Code reviews, their findings and their event log, telling the requesting session of changes. */
@@ -118,13 +139,21 @@ export class ReviewStore {
 		what: ReviewUpdate_What,
 		reviewId: number,
 		detail: string,
+		response?: ReviewEvent,
 	): void {
 		this.sessions.tell(
 			session,
 			at,
 			create(SessionEventSchema, {
 				detail,
-				event: { case: "review", value: create(ReviewUpdateSchema, { what, reviewId }) },
+				event: {
+					case: "review",
+					value: create(ReviewUpdateSchema, {
+						what,
+						reviewId,
+						...(response ? { response: clone(ReviewEventSchema, response) } : {}),
+					}),
+				},
 			}),
 		);
 	}
@@ -450,7 +479,7 @@ export class ReviewStore {
 		e: ReviewEvent,
 		afterSeq: bigint,
 		check: (r: Review, f: Finding | null) => void,
-	): ReviewEvent {
+	): { event: ReviewEvent; notifiedSessions: string[] } {
 		return this.sql.tx(() => {
 			const r = this.get(e.reviewId, false);
 			const f = e.findingId !== 0 ? this.getFinding(r.id, e.findingId) : null;
@@ -471,13 +500,7 @@ export class ReviewStore {
 					).withSuggestion(`hotbed review responses ${r.id}`);
 				}
 			}
-			const about = f
-				? `finding ${f.id} (${f.title}) of review ${r.id}`
-				: e.hunkId
-					? `walkthrough step ${e.walkthroughStep || "?"} (${e.hunkId}) of review ${r.id}`
-					: e.walkthroughStep > 0
-						? `walkthrough step ${e.walkthroughStep} of review ${r.id}`
-						: `review ${r.id}`;
+			const about = responseTargetLabel(r, f, e);
 			e.what = "responded";
 			e.seq = this.insertEvent(e, "");
 			this.sql.exec(
@@ -485,17 +508,53 @@ export class ReviewStore {
 				e.by?.at ?? 0n,
 				r.id,
 			);
+
+			// Notify the requesting session AND any live sessions in the same
+			// T3 Code thread (or the walkthrough author's live session), so
+			// `hotbed poll` delivers user comments even after a session restarts
+			// within the thread.
+			const authorSession = e.by?.session ?? "";
+			const targets = new Set<string>();
 			const requester = r.requested?.session ?? "";
-			if (requester && requester !== (e.by?.session ?? "")) {
-				this.tellRequester(
-					requester,
-					e.by?.at ?? 0n,
-					ReviewUpdate_What.RESPONDED,
-					r.id,
-					reviewResponseOn(about, e),
-				);
+			if (requester && requester !== authorSession) {
+				targets.add(requester);
 			}
-			return e;
+			const threadIds = new Set<string>();
+			if (r.requested?.t3codeThreadId) threadIds.add(r.requested.t3codeThreadId);
+			if (r.implementer?.t3codeThreadId) threadIds.add(r.implementer.t3codeThreadId);
+
+			const wtRows = this.sql
+				.exec("SELECT doc FROM review_walkthroughs WHERE review_id = ?", r.id)
+				.toArray();
+			if (wtRows.length > 0) {
+				try {
+					const wt = unmarshal(ReviewWalkthroughSchema, str(wtRows[0].doc));
+					if (wt.authored?.t3codeThreadId) threadIds.add(wt.authored.t3codeThreadId);
+					if (wt.authored?.session && wt.authored.session !== authorSession) {
+						const liveRow = this.sql
+							.exec(
+								"SELECT id FROM sessions WHERE id = ? AND ended_at IS NULL",
+								wt.authored.session,
+							)
+							.toArray();
+						if (liveRow.length > 0) targets.add(wt.authored.session);
+					}
+				} catch {
+					// ignore malformed walkthrough doc when resolving notification recipients
+				}
+			}
+			for (const tid of threadIds) {
+				for (const sid of this.sessions.liveIdsInThread(tid, 10)) {
+					if (sid !== authorSession) targets.add(sid);
+				}
+			}
+
+			const detail = reviewResponseOn(about, e);
+			const notifiedSessions = [...targets];
+			for (const sid of notifiedSessions) {
+				this.tellRequester(sid, e.by?.at ?? 0n, ReviewUpdate_What.RESPONDED, r.id, detail, e);
+			}
+			return { event: e, notifiedSessions };
 		});
 	}
 
@@ -563,7 +622,7 @@ export class ReviewStore {
 	eventsAfter(reviewId: number, afterSeq: bigint): ReviewEvent[] {
 		return this.sql
 			.exec(
-				"SELECT seq, finding_id, what, at, session, host, quick, text, by_doc, reviewer_id, walkthrough_step, hunk_id FROM review_events WHERE review_id = ? AND seq > ? ORDER BY seq",
+				"SELECT seq, finding_id, what, at, session, host, quick, text, by_doc, reviewer_id, walkthrough_step, hunk_id, path, line_side, start_line, end_line FROM review_events WHERE review_id = ? AND seq > ? ORDER BY seq",
 				reviewId,
 				afterSeq,
 			)
@@ -593,6 +652,10 @@ export class ReviewStore {
 					reviewerId: num(row.reviewer_id),
 					walkthroughStep: num(row.walkthrough_step),
 					hunkId: str(row.hunk_id),
+					path: str(row.path),
+					lineSide: str(row.line_side),
+					startLine: num(row.start_line),
+					endLine: num(row.end_line),
 				});
 			});
 	}
@@ -732,7 +795,7 @@ export class ReviewStore {
 	private insertEvent(e: ReviewEvent, doc: string): bigint {
 		const byDoc = e.by ? marshal(StampSchema, e.by) : "";
 		const seq = this.sql.insert(
-			"INSERT INTO review_events (review_id, finding_id, what, at, session, host, quick, text, doc, by_doc, reviewer_id, walkthrough_step, hunk_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+			"INSERT INTO review_events (review_id, finding_id, what, at, session, host, quick, text, doc, by_doc, reviewer_id, walkthrough_step, hunk_id, path, line_side, start_line, end_line) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 			e.reviewId,
 			e.findingId,
 			e.what,
@@ -746,6 +809,10 @@ export class ReviewStore {
 			e.reviewerId,
 			e.walkthroughStep,
 			e.hunkId,
+			e.path,
+			e.lineSide,
+			e.startLine,
+			e.endLine,
 		);
 		return BigInt(seq);
 	}

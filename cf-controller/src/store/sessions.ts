@@ -239,6 +239,21 @@ export class SessionStore {
 			.map((r) => str(r.id));
 	}
 
+	/** Live (unended) sessions bound to the same T3 Code thread, most recent first. */
+	liveIdsInThread(threadId: string, limit: number): string[] {
+		if (!threadId) return [];
+		return this.sql
+			.exec(
+				`SELECT id FROM sessions INDEXED BY sessions_t3code_thread_id
+				 WHERE t3code_thread_id = ? AND t3code_thread_id != '' AND ended_at IS NULL
+				 ORDER BY last_active_at DESC LIMIT ?`,
+				threadId,
+				limit,
+			)
+			.toArray()
+			.map((r) => str(r.id));
+	}
+
 	searchByT3CodeThread(
 		threadId: string,
 		project: string,

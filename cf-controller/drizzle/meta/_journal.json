@@ -323,6 +323,13 @@
 			"when": 1797003789111,
 			"tag": "0045_perfect_ben_parker",
 			"breakpoints": true
+		},
+		{
+			"idx": 46,
+			"version": "6",
+			"when": 1797014661635,
+			"tag": "0046_illegal_tinkerer",
+			"breakpoints": true
 		}
 	]
 }

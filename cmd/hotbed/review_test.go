@@ -989,15 +989,31 @@ func TestReviewWalkthroughRoundTrip(t *testing.T) {
 		t.Errorf("review walkthrough metadata = (%d, %d), want non-zero updated_at and 3 steps", rev.WalkthroughUpdatedAt, rev.WalkthroughSteps)
 	}
 
-	// 5. Step/hunk-anchored response round-trips through review respond + review responses.
+	// 5. Line/step/hunk-anchored user comment round-trips through review respond,
+	// review responses, AND hotbed poll (returning full ReviewUpdate.response).
 	ev := &pb.ReviewEvent{}
-	c.ok(ev, "review", "respond", "1", "--as-user", "--step", "1", "--hunk", aHunkID, "--comment", "Why fmt.Println instead of slog?")
-	if ev.WalkthroughStep != 1 || ev.HunkId != aHunkID {
-		t.Errorf("respond event = %+v, want step=1 hunk=%s", ev, aHunkID)
+	c.ok(ev, "review", "respond", "1", "--as-user", "--step", "1", "--hunk", aHunkID, "--path", "a.go", "--side", "additions", "--line", "7", "--end-line", "9", "--comment", "Why fmt.Println instead of slog?")
+	if ev.WalkthroughStep != 1 || ev.HunkId != aHunkID || ev.Path != "a.go" || ev.LineSide != "additions" || ev.StartLine != 7 || ev.EndLine != 9 {
+		t.Errorf("respond event = %+v, want step=1 hunk=%s path=a.go side=additions 7..9", ev, aHunkID)
 	}
 	resps := &pb.ListResponsesResponse{}
 	c.ok(resps, "review", "responses", "1", "--all")
-	if len(resps.Responses) != 1 || resps.Responses[0].WalkthroughStep != 1 || resps.Responses[0].HunkId != aHunkID {
+	if len(resps.Responses) != 1 || resps.Responses[0].WalkthroughStep != 1 || resps.Responses[0].HunkId != aHunkID || resps.Responses[0].Path != "a.go" || resps.Responses[0].StartLine != 7 || resps.Responses[0].EndLine != 9 {
 		t.Errorf("list responses = %+v", resps.Responses)
+	}
+	polled := &pb.SessionEvents{}
+	c.ok(polled, "poll", "-s", "brave-otter", "--timeout", "1")
+	foundComment := false
+	for _, pe := range polled.Events {
+		ru := pe.GetReview()
+		if ru != nil && ru.GetWhat() == pb.ReviewUpdate_WHAT_RESPONDED && ru.GetReviewId() == 1 && ru.GetResponse() != nil {
+			resp := ru.GetResponse()
+			if resp.Text == "Why fmt.Println instead of slog?" && resp.Path == "a.go" && resp.StartLine == 7 && resp.EndLine == 9 && resp.HunkId == aHunkID {
+				foundComment = true
+			}
+		}
+	}
+	if !foundComment {
+		t.Errorf("poll did not return line-anchored user comment in ReviewUpdate.response: %+v", polled.Events)
 	}
 }

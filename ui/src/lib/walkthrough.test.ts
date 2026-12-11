@@ -8,6 +8,7 @@ import {
   FindingSeverity,
   HunkFoldSchema,
   LocationSchema,
+  ReviewEventSchema,
   ReviewWalkthroughSchema,
   StepHunkSchema,
   WalkthroughStatsSchema,
@@ -18,11 +19,16 @@ import {
   applyHunkFolds,
   buildFileStepsIndex,
   buildFileTree,
+  buildHunkPatch,
   findingsForHunk,
   formatCount,
   groupOtherHunksByCategory,
+  lineAnchoredComments,
   noiseReductionPercent,
+  parseHunkFileDiff,
   parseHunkRows,
+  resolveAnchorLineInHunk,
+  walkthroughComments,
 } from "./walkthrough";
 
 describe("walkthrough helpers", () => {
@@ -210,5 +216,64 @@ describe("walkthrough helpers", () => {
       files: ["ui/src/pages/Review.tsx"],
     });
     expect(formatCount(6302)).toBe("6,302");
+  });
+
+  it("builds valid unified patches for Pierre Diff from full hunks, slices, and folds", () => {
+    const patch = buildHunkPatch(sampleHunk);
+    expect(patch).toContain("--- a/pkg/auth/token.go");
+    expect(patch).toContain("+++ b/pkg/auth/token.go");
+    expect(patch).toContain("@@ -10,3 +10,5 @@");
+
+    const fileDiff = parseHunkFileDiff(sampleHunk);
+    expect(fileDiff).toBeDefined();
+    expect(fileDiff?.name).toBe("pkg/auth/token.go");
+    expect(fileDiff?.hunks).toHaveLength(1);
+    expect(fileDiff?.hunks[0]?.additionStart).toBe(10);
+
+    // Sub-hunk slice produces accurate file line coordinates for Pierre Diff.
+    const slicedDiff = parseHunkFileDiff(sampleHunk, { lineStart: 3, lineEnd: 5 });
+    expect(slicedDiff?.hunks).toHaveLength(1);
+    expect(slicedDiff?.hunks[0]?.additionStart).toBe(11);
+    expect(slicedDiff?.hunks[0]?.additionLines).toBe(3);
+
+    // Folds split the patch into multiple hunks unless showRaw is enabled.
+    const folds = [create(HunkFoldSchema, { startLine: 3, endLine: 4, reason: "boilerplate" })];
+    const foldedDiff = parseHunkFileDiff(sampleHunk, undefined, folds, new Set(), false);
+    expect(foldedDiff?.hunks).toHaveLength(2);
+    const rawDiff = parseHunkFileDiff(sampleHunk, undefined, folds, new Set(), true);
+    expect(rawDiff?.hunks).toHaveLength(1);
+  });
+
+  it("separates line-anchored comments from hunk-level comments and resolves anchor lines", () => {
+    const lineEv = create(ReviewEventSchema, {
+      seq: 10n,
+      what: "responded",
+      walkthroughStep: 1,
+      hunkId: "H1",
+      path: "pkg/auth/token.go",
+      lineSide: "additions",
+      startLine: 11,
+      endLine: 13,
+      text: "Check rand.Read error",
+    });
+    const hunkEv = create(ReviewEventSchema, {
+      seq: 11n,
+      what: "responded",
+      walkthroughStep: 1,
+      hunkId: "H1",
+      path: "pkg/auth/token.go",
+      text: "General hunk comment",
+    });
+
+    expect(lineAnchoredComments([lineEv, hunkEv], sampleHunk).map((e) => e.seq)).toEqual([10n]);
+    expect(walkthroughComments([lineEv, hunkEv], 1, "H1").map((e) => e.seq)).toEqual([11n]);
+    expect(resolveAnchorLineInHunk(sampleHunk, undefined, "additions", 12)).toEqual({
+      side: "additions",
+      lineNumber: 12,
+    });
+    expect(resolveAnchorLineInHunk(sampleHunk, undefined, "deletions", 11)).toEqual({
+      side: "deletions",
+      lineNumber: 11,
+    });
   });
 });

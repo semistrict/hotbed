@@ -1,3 +1,4 @@
+import { parsePatchFiles, type FileDiffMetadata } from "@pierre/diffs";
 import {
   DiffFilterKind,
   WalkthroughStepKind,
@@ -273,14 +274,194 @@ export function findingsForHunk(
   );
 }
 
-/** Responses anchored to a specific walkthrough step (and optionally a specific hunk). */
+/**
+ * Builds a valid unified git patch string for a DiffHunk (or sub-hunk slice),
+ * optionally splitting around unexpanded HunkFolds so @pierre/diffs renders
+ * accurate file line numbers, syntax highlighting, word diffs, and split/unified
+ * layouts.
+ */
+export function buildHunkPatch(
+  hunk: DiffHunk,
+  slice?: { lineStart: number; lineEnd: number },
+  folds: readonly HunkFold[] = [],
+  expandedFolds: ReadonlySet<string> = new Set(),
+  showRaw = false,
+): string {
+  const rows = parseHunkRows(hunk, slice);
+  if (rows.length === 0) return "";
+
+  const items = applyHunkFolds(rows, folds, expandedFolds, showRaw);
+  const segments: DiffRow[][] = [];
+  let current: DiffRow[] = [];
+  for (const item of items) {
+    if (item.type === "row") {
+      current.push(item.row);
+    } else if (current.length > 0) {
+      segments.push(current);
+      current = [];
+    }
+  }
+  if (current.length > 0) segments.push(current);
+  if (segments.length === 0) return "";
+
+  const oldPath = hunk.oldPath || hunk.path;
+  const newPath = hunk.path || oldPath;
+  const out: string[] = [
+    `diff --git a/${oldPath} b/${newPath}`,
+    `--- a/${oldPath}`,
+    `+++ b/${newPath}`,
+  ];
+
+  for (let s = 0; s < segments.length; s++) {
+    const seg = segments[s]!;
+    let oldStart = 0;
+    let oldCount = 0;
+    let newStart = 0;
+    let newCount = 0;
+    const body: string[] = [];
+
+    for (const r of seg) {
+      if (r.kind === "add") {
+        if (newStart === 0 && r.newLine !== null) newStart = r.newLine;
+        newCount++;
+        body.push(`+${r.text}`);
+      } else if (r.kind === "del") {
+        if (oldStart === 0 && r.oldLine !== null) oldStart = r.oldLine;
+        oldCount++;
+        body.push(`-${r.text}`);
+      } else if (r.kind === "meta") {
+        body.push(r.text);
+      } else {
+        if (oldStart === 0 && r.oldLine !== null) oldStart = r.oldLine;
+        if (newStart === 0 && r.newLine !== null) newStart = r.newLine;
+        oldCount++;
+        newCount++;
+        body.push(` ${r.text}`);
+      }
+    }
+
+    if (oldStart === 0) oldStart = Math.max(0, hunk.oldStart);
+    if (newStart === 0) newStart = Math.max(0, hunk.newStart);
+    const ctx = s === 0 && hunk.headerContext ? ` ${hunk.headerContext}` : "";
+    out.push(`@@ -${oldStart},${oldCount} +${newStart},${newCount} @@${ctx}`);
+    out.push(...body);
+  }
+
+  return `${out.join("\n")}\n`;
+}
+
+/**
+ * Parses a DiffHunk (or slice + folds) into a @pierre/diffs FileDiffMetadata
+ * object with a stable cacheKey for worker-pool highlighting reuse.
+ */
+export function parseHunkFileDiff(
+  hunk: DiffHunk,
+  slice?: { lineStart: number; lineEnd: number },
+  folds: readonly HunkFold[] = [],
+  expandedFolds: ReadonlySet<string> = new Set(),
+  showRaw = false,
+): FileDiffMetadata | undefined {
+  const patch = buildHunkPatch(hunk, slice, folds, expandedFolds, showRaw);
+  if (!patch) return undefined;
+  const cacheKeyPrefix = [
+    hunk.id,
+    slice ? `${slice.lineStart}-${slice.lineEnd}` : "full",
+    showRaw ? "raw" : [...expandedFolds].sort().join(","),
+  ].join(":");
+  const parsed = parsePatchFiles(patch, { cacheKeyPrefix });
+  return parsed[0]?.files[0];
+}
+
+/**
+ * Resolves a line number on a diff side ("additions" | "deletions") to a
+ * guaranteed rendered line inside the hunk/slice so @pierre/diffs always
+ * attaches the annotation visibly even if a finding spans past a hunk edge.
+ */
+export function resolveAnchorLineInHunk(
+  hunk: DiffHunk,
+  slice: { lineStart: number; lineEnd: number } | undefined,
+  preferredSide: "additions" | "deletions",
+  targetLine: number,
+): { side: "additions" | "deletions"; lineNumber: number } | null {
+  const rows = parseHunkRows(hunk, slice);
+  const addLines: number[] = [];
+  const delLines: number[] = [];
+  for (const r of rows) {
+    if (r.newLine !== null) addLines.push(r.newLine);
+    if (r.oldLine !== null) delLines.push(r.oldLine);
+  }
+  const pickNearest = (lines: number[]) => {
+    if (lines.length === 0) return null;
+    if (targetLine <= 0) return lines[0]!;
+    let best = lines[0]!;
+    let bestDist = Math.abs(best - targetLine);
+    for (const ln of lines) {
+      const dist = Math.abs(ln - targetLine);
+      if (dist < bestDist) {
+        best = ln;
+        bestDist = dist;
+      }
+    }
+    return best;
+  };
+  if (preferredSide === "deletions") {
+    const ln = pickNearest(delLines);
+    if (ln !== null) return { side: "deletions", lineNumber: ln };
+    const fallback = pickNearest(addLines);
+    return fallback !== null ? { side: "additions", lineNumber: fallback } : null;
+  }
+  const ln = pickNearest(addLines);
+  if (ln !== null) return { side: "additions", lineNumber: ln };
+  const fallback = pickNearest(delLines);
+  return fallback !== null ? { side: "deletions", lineNumber: fallback } : null;
+}
+
+/**
+ * Line-anchored comments (startLine > 0) belonging to this hunk/slice, matched
+ * either by explicit hunkId or by path + line range overlap.
+ */
+export function lineAnchoredComments(
+  events: readonly ReviewEvent[],
+  hunk: DiffHunk,
+  slice?: { lineStart: number; lineEnd: number },
+): ReviewEvent[] {
+  const rows = parseHunkRows(hunk, slice);
+  let minNew = Infinity;
+  let maxNew = -Infinity;
+  let minOld = Infinity;
+  let maxOld = -Infinity;
+  for (const r of rows) {
+    if (r.newLine !== null) {
+      if (r.newLine < minNew) minNew = r.newLine;
+      if (r.newLine > maxNew) maxNew = r.newLine;
+    }
+    if (r.oldLine !== null) {
+      if (r.oldLine < minOld) minOld = r.oldLine;
+      if (r.oldLine > maxOld) maxOld = r.oldLine;
+    }
+  }
+  return events.filter((e) => {
+    if (e.what !== "responded" || e.findingId !== 0 || e.startLine <= 0) return false;
+    if (e.hunkId && e.hunkId !== hunk.id) return false;
+    if (e.path && e.path !== hunk.path && e.path !== hunk.oldPath) return false;
+    const end = e.endLine >= e.startLine ? e.endLine : e.startLine;
+    if (e.lineSide === "deletions") {
+      if (maxOld >= 0 && e.startLine <= maxOld && end >= minOld) return true;
+      return Boolean(e.hunkId && e.hunkId === hunk.id && !slice);
+    }
+    if (maxNew >= 0 && e.startLine <= maxNew && end >= minNew) return true;
+    return Boolean(e.hunkId && e.hunkId === hunk.id && !slice);
+  });
+}
+
+/** Responses anchored to a specific walkthrough step (and optionally a specific hunk, excluding line-anchored comments). */
 export function walkthroughComments(events: readonly ReviewEvent[], stepIndex: number, hunkId?: string): ReviewEvent[] {
   return events.filter((e) => {
     if (e.what !== "responded" || e.findingId !== 0) return false;
     if (hunkId !== undefined) {
-      return e.hunkId === hunkId && (e.walkthroughStep === stepIndex || e.walkthroughStep === 0);
+      return e.hunkId === hunkId && e.startLine === 0 && (e.walkthroughStep === stepIndex || e.walkthroughStep === 0);
     }
-    return e.walkthroughStep === stepIndex && e.hunkId === "";
+    return e.walkthroughStep === stepIndex && e.hunkId === "" && e.startLine === 0;
   });
 }
 

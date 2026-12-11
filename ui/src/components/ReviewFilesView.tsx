@@ -1,4 +1,4 @@
-import { AlertTriangle, ChevronDown, ChevronRight, FileCode2, Folder, Sparkles } from "lucide-react";
+import { AlertTriangle, ChevronDown, ChevronRight, Columns2, FileCode2, Folder, Rows3, Sparkles } from "lucide-react";
 import { useMemo, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -13,7 +13,7 @@ import {
   type FileStepRef,
   type FileTreeNode,
 } from "../lib/walkthrough";
-import { DiffHunkView } from "./DiffHunkView";
+import { DiffHunkView, type DiffLayoutStyle } from "./DiffHunkView";
 import { Card, Empty } from "./Panel";
 
 const STATUS_BADGE: Record<string, { letter: string; className: string }> = {
@@ -29,6 +29,8 @@ export interface ReviewFilesViewProps {
   walkthrough: ReviewWalkthrough;
   selectedFile?: string;
   now: number;
+  diffStyle: DiffLayoutStyle;
+  onDiffStyleChange: (next: DiffLayoutStyle) => void;
   onSelectFile: (path: string | undefined) => void;
   onJumpStep: (stepIndex: number) => void;
   onJumpFinding: (findingId: number) => void;
@@ -39,6 +41,8 @@ export function ReviewFilesView({
   walkthrough,
   selectedFile,
   now,
+  diffStyle,
+  onDiffStyleChange,
   onSelectFile,
   onJumpStep,
   onJumpFinding,
@@ -131,6 +135,31 @@ export function ReviewFilesView({
           aria-label="Filter files"
           className="h-8 max-w-xs bg-card text-[12px]"
         />
+
+        <div className="inline-flex rounded-lg border border-border bg-card p-0.5 font-mono text-[11px] sm:ml-auto">
+          <button
+            type="button"
+            onClick={() => onDiffStyleChange("unified")}
+            className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 transition-colors ${
+              diffStyle === "unified" ? "bg-muted text-foreground font-medium" : "text-muted-foreground hover:text-foreground"
+            }`}
+            title="Unified inline diff"
+          >
+            <Rows3 className="size-3" />
+            Unified
+          </button>
+          <button
+            type="button"
+            onClick={() => onDiffStyleChange("split")}
+            className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 transition-colors ${
+              diffStyle === "split" ? "bg-muted text-foreground font-medium" : "text-muted-foreground hover:text-foreground"
+            }`}
+            title="Side-by-side split diff"
+          >
+            <Columns2 className="size-3" />
+            Split
+          </button>
+        </div>
 
         {selectedFile && (
           <Button
@@ -249,6 +278,7 @@ export function ReviewFilesView({
                           findings={review.findings}
                           events={review.events}
                           now={now}
+                          diffStyle={diffStyle}
                           onJumpStep={onJumpStep}
                           onJumpFinding={onJumpFinding}
                         />
