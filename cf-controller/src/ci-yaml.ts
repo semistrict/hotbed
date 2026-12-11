@@ -18,6 +18,7 @@ export interface ParsedWorkflowJob {
 	name: string;
 	needs: string[];
 	runsOn: string[];
+	ifExpr: string;
 	timeoutMinutes: number;
 	layer: number;
 	matrixCombos: Array<Record<string, string>>;
@@ -164,6 +165,12 @@ export function parseWorkflowPlan(rawYaml: string, fallbackName = "workflow"): P
 		const jobName = typeof jMap.name === "string" && jMap.name.trim() ? jMap.name.trim() : key;
 		const needs = toStringList(jMap.needs);
 		const runsOn = toStringList(jMap["runs-on"]);
+		const ifExpr =
+			typeof jMap.if === "string"
+				? jMap.if.trim()
+				: typeof jMap.if === "boolean"
+					? String(jMap.if)
+					: "";
 		const timeoutMinutes = parseTimeoutMinutes(jMap["timeout-minutes"]);
 		const strategy =
 			jMap.strategy && typeof jMap.strategy === "object" && !Array.isArray(jMap.strategy)
@@ -175,6 +182,7 @@ export function parseWorkflowPlan(rawYaml: string, fallbackName = "workflow"): P
 			name: jobName,
 			needs,
 			runsOn,
+			ifExpr,
 			timeoutMinutes,
 			layer: 0,
 			matrixCombos,

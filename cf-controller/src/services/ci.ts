@@ -1,6 +1,7 @@
 import { create } from "@bufbuild/protobuf";
 import type { ServiceImpl } from "@connectrpc/connect";
 import { isOrgAdminCaller } from "../auth.ts";
+import { evalJobIf } from "../ci-expr.ts";
 import {
 	fetchGitHubFileAtRef,
 	getGitHubAppInstallationToken,
@@ -788,15 +789,18 @@ export function createCIService(
 		for (const depKey of needs) {
 			const depLegs = allJobs.filter((j) => j.jobKey === depKey);
 			let depResult = "success";
+			let allSkipped = depLegs.length > 0;
 			const merged: Record<string, string> = {};
 			for (const leg of depLegs) {
 				const legOut = parseJsonObject<Record<string, string>>(leg.outputsJson, {});
 				Object.assign(merged, legOut);
+				if (leg.conclusion !== "skipped") allSkipped = false;
 				if (leg.conclusion === "failure") depResult = "failure";
 				else if (leg.conclusion === "cancelled" && depResult === "success") {
 					depResult = "cancelled";
 				}
 			}
+			if (allSkipped) depResult = "skipped";
 			out[depKey] = {
 				result: depResult,
 				outputs: await hydrateOutputs(merged),
@@ -1130,28 +1134,100 @@ export function createCIService(
 	function jobDepsReady(
 		job: CIJobRow,
 		allJobs: CIJobRow[],
-	): { ready: boolean; upstreamFailed: boolean; upstreamCancelled: boolean } {
+	): {
+		ready: boolean;
+		upstreamFailed: boolean;
+		upstreamCancelled: boolean;
+		upstreamSkipped: boolean;
+	} {
 		const needs = parseJsonObject<string[]>(job.needsJson, []);
 		if (needs.length === 0) {
-			return { ready: true, upstreamFailed: false, upstreamCancelled: false };
+			return {
+				ready: true,
+				upstreamFailed: false,
+				upstreamCancelled: false,
+				upstreamSkipped: false,
+			};
 		}
 		let upstreamFailed = false;
 		let upstreamCancelled = false;
+		let upstreamSkipped = false;
 		for (const depKey of needs) {
 			const depLegs = allJobs.filter((j) => j.jobKey === depKey);
 			if (depLegs.length === 0) continue;
 			for (const leg of depLegs) {
 				if (leg.status !== "completed") {
-					return { ready: false, upstreamFailed: false, upstreamCancelled: false };
+					return {
+						ready: false,
+						upstreamFailed: false,
+						upstreamCancelled: false,
+						upstreamSkipped: false,
+					};
 				}
-				if (leg.conclusion === "failure" || leg.conclusion === "skipped") {
+				if (leg.conclusion === "failure") {
 					upstreamFailed = true;
 				} else if (leg.conclusion === "cancelled") {
 					upstreamCancelled = true;
+				} else if (leg.conclusion === "skipped") {
+					upstreamSkipped = true;
 				}
 			}
 		}
-		return { ready: true, upstreamFailed, upstreamCancelled };
+		return { ready: true, upstreamFailed, upstreamCancelled, upstreamSkipped };
+	}
+
+	function toStringEnvMap(raw: unknown): Record<string, string> {
+		if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+		const out: Record<string, string> = {};
+		for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+			if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
+				out[k] = String(v);
+			}
+		}
+		return out;
+	}
+
+	async function evaluateJobIfCondition(
+		run: CIRunRow,
+		job: CIJobRow,
+		plan: ParsedWorkflow | null,
+		deps: { upstreamFailed: boolean; upstreamCancelled: boolean; upstreamSkipped: boolean },
+	): Promise<boolean | null> {
+		const jobDef = plan?.jobs.get(job.jobKey);
+		const ifExpr = jobDef?.ifExpr ?? "";
+		if (!ifExpr) {
+			return !deps.upstreamFailed && !deps.upstreamCancelled && !deps.upstreamSkipped;
+		}
+		const needs = parseJsonObject<string[]>(job.needsJson, []);
+		const needsPayload = await buildNeedsPayload(run.id, needs);
+		const matrix = parseJsonObject<Record<string, string>>(job.matrixJson, {});
+		const runEnv = parseJsonObject<Record<string, string>>(run.extraEnvJson, {});
+		const overrides = parseJsonObject<CIJobOverrides>(job.overridesJson, {});
+		const env: Record<string, string> = {
+			...toStringEnvMap(plan?.workflowEnv),
+			...toStringEnvMap(jobDef?.rawJob.env),
+			...runEnv,
+			...overrides.extraEnv,
+		};
+		const refName = run.ref.replace(/^refs\/(heads|tags)\//, "");
+		return evalJobIf(ifExpr, {
+			github: {
+				event_name: run.event,
+				ref: run.ref,
+				ref_name: refName,
+				sha: run.sha,
+				actor: run.actor,
+				repository: run.githubRepo || run.repo,
+				workflow: run.workflowName,
+			},
+			needs: needsPayload,
+			matrix,
+			env,
+			inputs: {},
+			upstreamFailed: deps.upstreamFailed,
+			upstreamCancelled: deps.upstreamCancelled,
+			upstreamSkipped: deps.upstreamSkipped,
+		});
 	}
 
 	async function settleRun(run: CIRunRow): Promise<boolean> {
@@ -1294,22 +1370,36 @@ export function createCIService(
 			}
 		}
 
-		// 2. Skip queued DAG nodes whose upstream `needs:` failed/cancelled.
-		const updatedJobs = ctrl.store.ci.listJobs(run.id);
-		for (const job of updatedJobs) {
-			if (job.status !== "queued" || launching.has(job.id)) continue;
-			const deps = jobDepsReady(job, updatedJobs);
-			if (!deps.ready) continue;
-			if (deps.upstreamCancelled || deps.upstreamFailed) {
-				const skipAt = ctrl.now();
-				ctrl.store.ci.updateJob(job.id, {
-					status: "completed",
-					conclusion: "skipped",
-					startedAt: skipAt,
-					endedAt: skipAt,
-					durationMs: 0,
-				});
-				changedGitHubJobs.push(job.id);
+		// 2. Evaluate job-level `if:` expressions and upstream failure/cancellation/skip
+		// propagation before workspace creation or node placement (board #16994).
+		// Loop to a fixed point so skipping an upstream job immediately cascades to
+		// downstream jobs in the same settle pass.
+		const planForIf = getPlan();
+		let skippedAny = true;
+		while (skippedAny) {
+			skippedAny = false;
+			const updatedJobs = ctrl.store.ci.listJobs(run.id);
+			for (const job of updatedJobs) {
+				if (job.status !== "queued" || launching.has(job.id)) continue;
+				const deps = jobDepsReady(job, updatedJobs);
+				if (!deps.ready) continue;
+				const cond = await evaluateJobIfCondition(run, job, planForIf, deps);
+				const shouldSkip =
+					cond === false ||
+					(cond === null &&
+						(deps.upstreamCancelled || deps.upstreamFailed || deps.upstreamSkipped));
+				if (shouldSkip) {
+					const skipAt = ctrl.now();
+					ctrl.store.ci.updateJob(job.id, {
+						status: "completed",
+						conclusion: "skipped",
+						startedAt: skipAt,
+						endedAt: skipAt,
+						durationMs: 0,
+					});
+					changedGitHubJobs.push(job.id);
+					skippedAny = true;
+				}
 			}
 		}
 
@@ -1363,10 +1453,24 @@ export function createCIService(
 			(j) => j.status === "running" || launching.has(j.id),
 		).length;
 		const toLaunch: CIJobRow[] = [];
+		let parsedPlan: ParsedWorkflow | null | undefined;
+		const getDispatchPlan = (): ParsedWorkflow | null => {
+			if (parsedPlan !== undefined) return parsedPlan;
+			try {
+				parsedPlan = parseWorkflowPlan(run.workflowYaml, run.workflowName);
+			} catch {
+				parsedPlan = null;
+			}
+			return parsedPlan;
+		};
 		for (const job of updatedJobs) {
 			if (job.status !== "queued" || launching.has(job.id)) continue;
 			const deps = jobDepsReady(job, updatedJobs);
-			if (!deps.ready || deps.upstreamCancelled || deps.upstreamFailed) continue;
+			if (!deps.ready) continue;
+			if (deps.upstreamCancelled || deps.upstreamFailed || deps.upstreamSkipped) {
+				const ifExpr = getDispatchPlan()?.jobs.get(job.jobKey)?.ifExpr ?? "";
+				if (!ifExpr) continue;
+			}
 			if ((retryAfter.get(job.id) ?? 0) > nowForRetry) continue;
 			if (
 				globalRunning + toLaunch.length >= MAX_TOTAL_CONCURRENT_CI_JOBS ||

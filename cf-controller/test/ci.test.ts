@@ -1141,4 +1141,204 @@ describe("CI multi-run fairness & global concurrency", () => {
 		expect(createdPlacements[2]?.memoryEstimateBytes).toBe(10n << 30n);
 		expect(cmdEstimates[2]).toMatchObject({ memoryBytes: 10n << 30n, source: "history" });
 	});
+
+	it("evaluates job-level if: before workspace creation and cascades skips (board #16994)", async () => {
+		const workflowYaml = [
+			"name: CI",
+			"on: [pull_request]",
+			"jobs:",
+			"  changes:",
+			"    runs-on: ubuntu-latest",
+			"    steps:",
+			"      - run: echo changes",
+			"  soak:",
+			"    needs: changes",
+			"    if: needs.changes.outputs.run_soak == 'true'",
+			"    runs-on: ubuntu-latest",
+			"    steps:",
+			"      - run: echo soak",
+			"  after-soak:",
+			"    needs: soak",
+			"    runs-on: ubuntu-latest",
+			"    steps:",
+			"      - run: echo after-soak",
+			"  test:",
+			"    needs: changes",
+			"    if: needs.changes.outputs.run_test == 'true'",
+			"    runs-on: ubuntu-latest",
+			"    steps:",
+			"      - run: echo test",
+			"  gate:",
+			"    needs: [changes, soak]",
+			"    if: '!failure() && !cancelled()'",
+			"    runs-on: ubuntu-latest",
+			"    steps:",
+			"      - run: echo gate",
+		].join("\n");
+
+		const runs: CIRunRow[] = [
+			{
+				id: "ci-if-test",
+				project: "cladefs",
+				workflowName: "CI",
+				workflowFile: ".github/workflows/ci.yml",
+				workflowYaml,
+				repo: "cladefs",
+				ref: "refs/heads/main",
+				sha: "deadbeef",
+				event: "pull_request",
+				actor: "ramon",
+				status: "running",
+				conclusion: "",
+				sessionId: "sess-if",
+				keepWorkspace: 0,
+				keepOnFail: 0,
+				extraEnvJson: "{}",
+				bundleObjectKey: "",
+				webhookId: "",
+				githubRepo: "echophase/cladefs",
+				githubPrNumber: 51,
+				githubDeliveryId: "",
+				clean: 1,
+				startedAt: 1000,
+				endedAt: 0,
+				durationMs: 0,
+				createdAt: 1000,
+			},
+		];
+
+		const baseJob = (
+			id: string,
+			jobKey: string,
+			needs: string[],
+			status: string,
+			conclusion = "",
+			outputsJson = "{}",
+		): CIJobRow => ({
+			id,
+			runId: "ci-if-test",
+			jobKey,
+			name: jobKey,
+			attempt: 1,
+			layer: needs.length === 0 ? 0 : 1,
+			status,
+			conclusion,
+			runsOn: "ubuntu-latest",
+			needsJson: JSON.stringify(needs),
+			matrixJson: "{}",
+			workspaceId: "",
+			commandId: "",
+			nodeId: "",
+			outputsJson,
+			stepsJson: "[]",
+			annotationsJson: "[]",
+			summary: "",
+			logObjectKey: "",
+			logBytesRaw: 0,
+			logExpiresAt: 0,
+			keepWorkspace: 0,
+			overridesJson: "{}",
+			githubCheckRunId: "",
+			specHash: "",
+			sha: "",
+			reusable: 0,
+			reusedFromJobId: "",
+			reusedFromRunId: "",
+			startedAt: status === "completed" ? 1000 : 0,
+			endedAt: status === "completed" ? 2000 : 0,
+			durationMs: status === "completed" ? 1000 : 0,
+			errorMsg: "",
+		});
+
+		const jobs: CIJobRow[] = [
+			baseJob(
+				"j-changes",
+				"changes",
+				[],
+				"completed",
+				"success",
+				JSON.stringify({ run_soak: "false", run_test: "true" }),
+			),
+			baseJob("j-soak", "soak", ["changes"], "queued"),
+			baseJob("j-after-soak", "after-soak", ["soak"], "queued"),
+			baseJob("j-test", "test", ["changes"], "queued"),
+			baseJob("j-gate", "gate", ["changes", "soak"], "queued"),
+		];
+
+		const launchedDescriptions: string[] = [];
+		const pending: Array<Promise<unknown>> = [];
+		const jobMap = new Map(jobs.map((j) => [j.id, { ...j }]));
+
+		const ctrl = {
+			now: () => 5000,
+			waitUntil: (p: Promise<unknown>) => {
+				pending.push(p);
+			},
+			releaseWorkspace: async () => {},
+			endSession: async () => {},
+			commands: {
+				readOutputChunks: async () => ({ chunks: [], eof: true, hasOutput: false }),
+			},
+			store: {
+				ci: {
+					dueWorkflows: () => [],
+					activeRuns: () => runs,
+					getRun: () => runs[0]!,
+					updateRun: () => {},
+					listJobs: () => [...jobMap.values()],
+					updateJob: (id: string, patch: Partial<CIJobRow>) => {
+						Object.assign(jobMap.get(id)!, patch);
+					},
+					runningJobs: () => [...jobMap.values()].filter((j) => j.status === "running"),
+					recentCompletedJobCommandIds: () => [],
+					listRunBlobs: () => [],
+					listRunJobCounts: () => new Map(),
+					recentCompletedRunDurations: () => [],
+					recentCompletedJobDurations: () => [],
+				},
+				fleet: { get: () => undefined },
+				commands: { finished: () => undefined },
+				sessions: { touch: () => {}, start: () => {} },
+				workspaces: { get: (wsId: string) => ({ id: wsId, session: `sess-${wsId}` }) },
+				secrets: { valuesForProject: () => ({}) },
+				daemonLogs: { log: () => {} },
+			},
+		} as unknown as ControllerContext;
+
+		const ws = {
+			createWhenFree: async () => ({
+				id: `ws-${launchedDescriptions.length + 1}`,
+				nodeId: "node-1",
+			}),
+			runCommandInternal: async (req: { description?: string }) => {
+				launchedDescriptions.push(req.description ?? "");
+				return { id: `cmd-${launchedDescriptions.length}` };
+			},
+		} as unknown as WorkspaceHelpers;
+
+		const { runner } = createCIService(ctrl, ws, undefined);
+		await runner.tickCI();
+		await Promise.all(pending.splice(0));
+
+		// `soak` and its downstream `after-soak` skipped immediately on the first tick with 0ms duration and zero workspace allocation.
+		expect(jobMap.get("j-soak")).toMatchObject({
+			status: "completed",
+			conclusion: "skipped",
+			durationMs: 0,
+			workspaceId: "",
+		});
+		expect(jobMap.get("j-after-soak")).toMatchObject({
+			status: "completed",
+			conclusion: "skipped",
+			durationMs: 0,
+			workspaceId: "",
+		});
+
+		// Second tick launches the second runnable job (MAX_LAUNCHES_PER_TICK paces 1 launch per tick).
+		await runner.tickCI();
+		await Promise.all(pending.splice(0));
+
+		// `test` (if true) and `gate` (!failure() && !cancelled() with skipped soak) were launched.
+		expect(launchedDescriptions.sort()).toEqual(["ci:CI/gate", "ci:CI/test"]);
+	});
 });
