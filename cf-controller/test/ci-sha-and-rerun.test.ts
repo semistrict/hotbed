@@ -852,6 +852,15 @@ jobs:
 			await h.runner.tickCI();
 			await h.flush();
 
+			// In Commit Status mode, queued jobs (like `soak` waiting on `needs: [changes]`)
+			// must NOT be posted as `pending` (which GitHub/T3 renders as "Running"), while
+			// the run-level status (`hotbed / CI`) is `pending` and `changes` (which launched) is posted.
+			expect(postedStatuses.some((s) => s.context === "hotbed / CI" && s.state === "pending")).toBe(
+				true,
+			);
+			expect(postedStatuses.some((s) => s.context === "hotbed / CI / changes")).toBe(true);
+			expect(postedStatuses.some((s) => s.context === "hotbed / CI / soak")).toBe(false);
+
 			// Complete `changes` with 2 linux legs, has_macos=false (so `macos` skips!), run_soak=false, and 2 plain legs.
 			const changes1 = h.jobs.get(`${run1Id}/changes`)!;
 			changes1.status = "completed";
@@ -870,20 +879,36 @@ jobs:
 			await h.runner.tickCI();
 			await h.flush();
 
+			// Expanded dynamic jobs are created with interpolated names, and stay `queued`
+			// until a worker starts them — so Commit Status mode must NOT falsely post them
+			// as `pending` ("Running") while queued.
+			const leg0 = h.jobs.get(`${run1Id}/test-0`)!;
+			const leg1 = h.jobs.get(`${run1Id}/test-1`)!;
+			const plain0 = h.jobs.get(`${run1Id}/plain-0`)!;
+			const plain1 = h.jobs.get(`${run1Id}/plain-1`)!;
+			expect(leg0.name).toBe("test (unit (core))");
+			expect(leg1.name).toBe("test (scripts)");
+			expect(plain0.name).toBe("plain (slot=a)");
+			expect(plain1.name).toBe("plain (slot=b)");
+
 			const contexts = postedStatuses.map((s) => s.context);
-			expect(contexts).toContain("hotbed / CI / test (unit (core))");
-			expect(contexts).toContain("hotbed / CI / test (scripts)");
-			expect(contexts).toContain("hotbed / CI / plain (slot=a)");
-			expect(contexts).toContain("hotbed / CI / plain (slot=b)");
+			expect(postedStatuses.some((s) => s.description === "Queued on Hotbed")).toBe(false);
+			for (const j of [leg0, leg1, plain0, plain1]) {
+				const ctxName = `hotbed / CI / ${j.name}`;
+				if (j.status === "queued") {
+					expect(contexts).not.toContain(ctxName);
+				} else {
+					expect(contexts).toContain(ctxName);
+				}
+			}
 			expect(contexts.some((c) => c.includes("${{"))).toBe(false);
 			expect(contexts).not.toContain("hotbed / CI / plain");
 
-			const soakStatus = postedStatuses.find((s) => s.context === "hotbed / CI / soak");
-			expect(soakStatus).toMatchObject({ state: "success", description: "Skipped" });
+			const soakStatuses = postedStatuses.filter((s) => s.context === "hotbed / CI / soak");
+			expect(soakStatuses).toHaveLength(1);
+			expect(soakStatuses[0]).toMatchObject({ state: "success", description: "Skipped" });
 
 			// 2. Expanded dynamic legs have distinct specHashes and support SHA-keyed reuse on a second run!
-			const leg0 = h.jobs.get(`${run1Id}/test-0`)!;
-			const leg1 = h.jobs.get(`${run1Id}/test-1`)!;
 			expect(leg0.specHash).toBeTruthy();
 			expect(leg1.specHash).toBeTruthy();
 			expect(leg0.specHash).not.toBe(leg1.specHash);

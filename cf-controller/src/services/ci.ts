@@ -478,10 +478,19 @@ export function createCIService(
 			? [...plan.jobs.values()].some((j) => j.hasDynamicMatrix)
 			: false;
 
-		// For huge matrices in Commit Status mode, report a single aggregate status per run.
-		if (auth.mode === "status" && reportableJobs.length > MAX_PER_JOB_GITHUB_STATUSES) {
+		// In Commit Status mode, GitHub has no distinct "queued" state (any `pending`
+		// status renders as "Running"). Always maintain one run-level status so PRs
+		// stay pending across queued/between-wave windows, and only post per-job commit
+		// statuses once a job is actually `running` or `completed`.
+		if (auth.mode === "status") {
 			let state: "pending" | "success" | "failure" | "error" = "pending";
-			let description = `Running (${reportableJobs.filter((j) => j.status === "completed").length}/${reportableJobs.length} jobs done)`;
+			const runningCount = reportableJobs.filter((j) => j.status === "running").length;
+			const queuedCount = reportableJobs.filter((j) => j.status === "queued").length;
+			const doneCount = reportableJobs.filter((j) => j.status === "completed").length;
+			let description =
+				runningCount === 0 && doneCount === 0
+					? `Queued on Hotbed (${queuedCount} ${queuedCount === 1 ? "job" : "jobs"})`
+					: `${runningCount} running, ${queuedCount} queued (${doneCount}/${reportableJobs.length} done)`;
 			if (run.status === "completed") {
 				const dur = formatDurationShort(run.durationMs);
 				if (run.conclusion === "success") {
@@ -512,43 +521,24 @@ export function createCIService(
 				const msg = fromUnknownError(err).message;
 				ctrl.store.ci.updateWebhook(webhook.id, { lastError: msg, updatedAt: ctrl.now() });
 			}
-			// If a workflow started below MAX_PER_JOB_GITHUB_STATUSES and crossed it only after
-			// dynamic matrix expansion, keep updating the static non-dynamic jobs that were
-			// already posted as pending so none are stranded pending on GitHub.
-			if (!workflowHasDynamicMatrix) {
+			// For huge matrices in Commit Status mode, skip per-job statuses except
+			// static non-dynamic jobs that may have already been posted before expansion.
+			if (reportableJobs.length > MAX_PER_JOB_GITHUB_STATUSES && !workflowHasDynamicMatrix) {
 				return;
 			}
-			const staticTargets = (
-				jobIds && jobIds.length > 0
-					? reportableJobs.filter((j) => jobIds.includes(j.id))
-					: reportableJobs
-			).filter((j) => !plan?.jobs.get(j.jobKey)?.hasDynamicMatrix);
-			for (const job of staticTargets) {
-				const desc = describeJobForGitHub(job);
-				try {
-					await reportGitHubCommitStatus({
-						apiBase: auth.apiBase,
-						token: auth.token,
-						owner: parsed.owner,
-						repo: parsed.repo,
-						sha: run.sha,
-						state: desc.commitState,
-						context: `hotbed / ${run.workflowName} / ${job.name}`,
-						description: desc.description,
-						targetUrl: detailsUrl || undefined,
-					});
-				} catch (err) {
-					const msg = fromUnknownError(err).message;
-					ctrl.store.ci.updateWebhook(webhook.id, { lastError: msg, updatedAt: ctrl.now() });
-				}
-			}
-			return;
 		}
 
-		const targets =
+		const isHugeStatusMatrix =
+			auth.mode === "status" && reportableJobs.length > MAX_PER_JOB_GITHUB_STATUSES;
+		const targets = (
 			jobIds && jobIds.length > 0
 				? reportableJobs.filter((j) => jobIds.includes(j.id))
-				: reportableJobs;
+				: reportableJobs
+		).filter((j) => {
+			if (auth.mode === "status" && j.status === "queued") return false;
+			if (isHugeStatusMatrix && plan?.jobs.get(j.jobKey)?.hasDynamicMatrix) return false;
+			return true;
+		});
 		for (const job of targets) {
 			const desc = describeJobForGitHub(job);
 			try {
