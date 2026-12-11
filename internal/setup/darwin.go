@@ -173,6 +173,10 @@ func setRunning(ctx context.Context, dir string, on bool) (Status, error) {
 		if st.Mac.State == want {
 			return st, nil
 		}
+		if on && st.Mac.State == "waiting" {
+			return st, api.Errorf(api.CodeNotReady, "the worker is waiting for CladeFS.app: %s", st.Mac.Detail).
+				WithSuggestion("open CladeFS.app and ensure its service is running")
+		}
 		if on && st.Mac.State == "error" {
 			return st, api.Errorf(api.CodeInternal, "the worker failed to start: %s", st.Mac.Detail)
 		}

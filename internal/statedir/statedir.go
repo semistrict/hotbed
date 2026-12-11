@@ -125,25 +125,27 @@ type VMConfig struct {
 	BridgeCIDR         string   `json:"bridgeCIDR,omitempty"`
 	DNSServers         []string `json:"dnsServers,omitempty"`
 	Nofile             uint64   `json:"nofile,omitempty"`
-	// MachinedSock is machined's API socket (macOS workers): machined's
-	// machines then run the VMs, and the cladefs daemon it embeds, whose
-	// Cladefsd service it serves on the same socket, holds their cells, in
-	// place of Firecracker and cladefsd. The cladefsd, Firecracker, TAP and
-	// tenant settings above are then unused.
+	// MachinedSock is machined's API socket (macOS and Linux workers): machined's
+	// machines run the VMs. When CladefsControlSock is also set (macOS sharing
+	// CladeFS.app's ~/.cladefs/cladefsd.sock), the worker dials CladefsControlSock
+	// for Cladefsd RPCs and MachinedSock for Machined RPCs; otherwise machined's
+	// embedded cladefs daemon serves Cladefsd on MachinedSock.
 	MachinedSock string `json:"machinedSock,omitempty"`
 	// MachinedImages is machined's images directory (its --images), which
 	// KernelPath must be in; the initramfses guestd boots from are made in
 	// it.
 	MachinedImages string `json:"machinedImages,omitempty"`
-	// MachinedBucket is the bucket the cladefs daemon machined embeds keeps
-	// its cells in (its CLADEFSD_BUCKET), as hotbed's daemon configured it:
-	// the one every node's cells are in. A worker on machined refuses to run
-	// without it, as a machined started without it keeps its cells in a
-	// bucket of its own, which no other node reads and no collector sweeps.
+	// MachinedBucket is the bucket the Mac worker's cladefs daemon keeps its
+	// cells in (CladeFS.app's [bucket].url / CLADEFSD_BUCKET), as hotbed's
+	// daemon configured it: the one every node's cells are in. A worker on
+	// machined refuses to run without it, as a machined started without it
+	// keeps its cells in a bucket of its own, which no other node reads and no
+	// collector sweeps.
 	MachinedBucket string `json:"machinedBucket,omitempty"`
-	// MachinedSecrets are the files the cladefs secrets machined's daemon
-	// runs with are kept in, as hotbed's daemon wrote them: the worker
-	// reports what they say (HeartbeatRequest.cladefs_store).
+	// MachinedSecrets are the files the Mac worker's cladefs daemon's secrets
+	// are kept in (~/.cladefs/secrets/{cladefsd.env,master-key} plus
+	// ~/.cladefs/cladefsd.toml): the worker reports what they say
+	// (HeartbeatRequest.cladefs_store).
 	MachinedSecrets *cladefsconf.Files `json:"machinedSecrets,omitempty"`
 }
 

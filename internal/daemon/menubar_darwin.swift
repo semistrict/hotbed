@@ -226,6 +226,7 @@ final class HotbedMenubarDelegate: NSObject, NSApplicationDelegate {
                 case "running": return ("Worker: Running", .systemGreen)
                 case "starting": return ("Worker: Starting…", .systemYellow)
                 case "stopping": return ("Worker: Stopping…", .systemYellow)
+                case "waiting": return ("Worker: Waiting for CladeFS", .systemOrange)
                 case "error": return ("Worker: Error", .systemRed)
                 default: return ("Worker: Stopped", .systemGray)
                 }
@@ -235,10 +236,10 @@ final class HotbedMenubarDelegate: NSObject, NSApplicationDelegate {
                 menu.addItem(infoItem("machined \(release)"))
             }
             if let detail = w.detail, !detail.isEmpty {
-                menu.addItem(infoItem(truncate(detail, maxLen: 48)))
+                menu.addItem(infoItem(truncate(detail, maxLen: 56)))
             }
 
-            if w.state == "running" || w.state == "error" {
+            if w.state == "running" || w.state == "waiting" || w.state == "error" {
                 let stopItem = NSMenuItem(title: "Stop Worker", action: #selector(stopWorker), keyEquivalent: "")
                 stopItem.target = self
                 menu.addItem(stopItem)

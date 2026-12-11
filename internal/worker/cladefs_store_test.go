@@ -44,6 +44,14 @@ func TestMachinedVMConfigDisablesDAXOnlyOnDarwin(t *testing.T) {
 	if storeCfg.ControlSock != vm.DefaultLinuxMachinedSock || storeCfg.VMSock != vm.DefaultLinuxMachinedSock {
 		t.Fatalf("machinedStoreConfig(linux) socks = (%q, %q), want %q", storeCfg.ControlSock, storeCfg.VMSock, vm.DefaultLinuxMachinedSock)
 	}
+	extCfg := machinedStoreConfig(t.TempDir(), statedir.VMConfig{
+		Enabled:            true,
+		MachinedSock:       "/tmp/machined.sock",
+		CladefsControlSock: "/Users/u/.cladefs/cladefsd.sock",
+	}, "darwin")
+	if extCfg.ControlSock != "/Users/u/.cladefs/cladefsd.sock" || extCfg.VMSock != "/tmp/machined.sock" {
+		t.Fatalf("machinedStoreConfig(darwin external) socks = (%q, %q), want (/Users/u/.cladefs/cladefsd.sock, /tmp/machined.sock)", extCfg.ControlSock, extCfg.VMSock)
+	}
 	darwinCfg := machinedVMConfig(statedir.VMConfig{Enabled: true, DiskBytes: 256 << 30}, "darwin")
 	if !darwinCfg.DisableDAX {
 		t.Fatal("machinedVMConfig(darwin) must set DisableDAX = true")
@@ -63,10 +71,11 @@ func TestMachinedVMConfigDisablesDAXOnlyOnDarwin(t *testing.T) {
 
 func TestVMBackendUpdateConfigPreservesMachinedPaths(t *testing.T) {
 	b := newVMBackend(t.TempDir(), statedir.VMConfig{
-		Enabled:        true,
-		MachinedSock:   "/custom/machined.sock",
-		MachinedImages: "/custom/images",
-		MachinedBucket: "s3://cluster-bucket",
+		Enabled:            true,
+		CladefsControlSock: "/Users/u/.cladefs/cladefsd.sock",
+		MachinedSock:       "/custom/machined.sock",
+		MachinedImages:     "/custom/images",
+		MachinedBucket:     "s3://cluster-bucket",
 	})
 	// Controller hot-reload supplies VM tuning without node-local machined fields.
 	b.UpdateConfig(statedir.VMConfig{
@@ -75,6 +84,9 @@ func TestVMBackendUpdateConfigPreservesMachinedPaths(t *testing.T) {
 		DiskBytes: 48 << 30,
 	})
 	got := b.configSnapshot()
+	if got.CladefsControlSock != "/Users/u/.cladefs/cladefsd.sock" {
+		t.Fatalf("UpdateConfig wiped CladefsControlSock: got %q, want /Users/u/.cladefs/cladefsd.sock", got.CladefsControlSock)
+	}
 	if got.MachinedSock != "/custom/machined.sock" {
 		t.Fatalf("UpdateConfig wiped MachinedSock: got %q, want /custom/machined.sock", got.MachinedSock)
 	}

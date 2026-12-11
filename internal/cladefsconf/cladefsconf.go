@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
@@ -156,11 +157,16 @@ func Merge(local, cluster string) string {
 }
 
 // Files are where a daemon's secrets are kept: a Linux host's cladefsd.service
-// reads /etc/cladefs (DefaultFiles); a Mac's machined, the files hotbed's
-// daemon writes for it.
+// reads /etc/cladefs (DefaultFiles); on macOS, CladeFS.app keeps them under
+// ~/.cladefs/ (cladefsd.toml + secrets/{cladefsd.env,master-key}).
 type Files struct {
 	Env       string `json:"env"`
 	MasterKey string `json:"masterKey"`
+	// Config is an optional cladefsd.toml whose [bucket].url, [daemon].token,
+	// and [kms].master_key_file supplement Env and MasterKey when Env omits
+	// them (CladeFS.app keeps token in cladefsd.toml and strips CLADEFSD_TOKEN
+	// from secrets/cladefsd.env).
+	Config string `json:"config,omitempty"`
 }
 
 // DefaultFiles are the files a Linux host's cladefsd.service runs with
@@ -168,17 +174,197 @@ type Files struct {
 // runs on, installed by hand or by a cloud node's first boot.
 var DefaultFiles = Files{Env: "/etc/cladefs/cladefsd.env", MasterKey: "/etc/cladefs/master-key"}
 
-// Read reads the secrets kept in f.
+// TOMLInfo holds the subset of cladefsd.toml fields hotbed inspects.
+type TOMLInfo struct {
+	BucketURL     string
+	Token         string
+	MasterKeyFile string
+}
+
+// ParseTOML extracts [bucket].url, [daemon].token, and [kms].master_key_file
+// from a cladefsd.toml document.
+func ParseTOML(text string) TOMLInfo {
+	var info TOMLInfo
+	section := ""
+	sc := bufio.NewScanner(strings.NewReader(text))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") {
+			if strings.HasPrefix(line, "[[") {
+				section = ""
+				continue
+			}
+			if end := strings.IndexByte(line, ']'); end > 1 {
+				section = strings.TrimSpace(line[1:end])
+			} else {
+				section = ""
+			}
+			continue
+		}
+		key, rawVal, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		key = strings.TrimSpace(key)
+		switch section {
+		case "bucket":
+			if key == "url" {
+				if v, ok := parseTOMLString(rawVal); ok {
+					info.BucketURL = v
+				}
+			}
+		case "daemon":
+			if key == "token" {
+				if v, ok := parseTOMLUint(rawVal); ok {
+					info.Token = v
+				}
+			}
+		case "kms":
+			if key == "master_key_file" {
+				if v, ok := parseTOMLString(rawVal); ok {
+					info.MasterKeyFile = v
+				}
+			}
+		}
+	}
+	return info
+}
+
+func parseTOMLUint(raw string) (string, bool) {
+	if i := strings.IndexByte(raw, '#'); i >= 0 {
+		raw = raw[:i]
+	}
+	s := strings.ReplaceAll(strings.TrimSpace(raw), "_", "")
+	if s == "" {
+		return "", false
+	}
+	n, err := strconv.ParseUint(s, 10, 64)
+	if err != nil {
+		return "", false
+	}
+	return strconv.FormatUint(n, 10), true
+}
+
+func parseTOMLString(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if len(s) < 2 {
+		return "", false
+	}
+	if s[0] == '\'' {
+		end := strings.IndexByte(s[1:], '\'')
+		if end < 0 {
+			return "", false
+		}
+		return s[1 : 1+end], true
+	}
+	if s[0] != '"' {
+		return "", false
+	}
+	var b strings.Builder
+	for i := 1; i < len(s); i++ {
+		switch s[i] {
+		case '"':
+			return b.String(), true
+		case '\\':
+			i++
+			if i >= len(s) {
+				return "", false
+			}
+			switch s[i] {
+			case '"', '\\':
+				b.WriteByte(s[i])
+			case 'n':
+				b.WriteByte('\n')
+			case 'r':
+				b.WriteByte('\r')
+			case 't':
+				b.WriteByte('\t')
+			case 'b':
+				b.WriteByte('\b')
+			case 'f':
+				b.WriteByte('\f')
+			case 'u':
+				if i+4 >= len(s) {
+					return "", false
+				}
+				v, err := strconv.ParseUint(s[i+1:i+5], 16, 32)
+				if err != nil {
+					return "", false
+				}
+				b.WriteRune(rune(v))
+				i += 4
+			case 'U':
+				if i+8 >= len(s) {
+					return "", false
+				}
+				v, err := strconv.ParseUint(s[i+1:i+9], 16, 32)
+				if err != nil {
+					return "", false
+				}
+				b.WriteRune(rune(v))
+				i += 8
+			default:
+				return "", false
+			}
+		default:
+			b.WriteByte(s[i])
+		}
+	}
+	return "", false
+}
+
+// Read reads the secrets kept in f. When f.Config is set, [bucket].url,
+// [daemon].token, and [kms].master_key_file from that cladefsd.toml fill in
+// fields omitted from f.Env / f.MasterKey.
 func (f Files) Read() (Secrets, error) {
-	env, err := os.ReadFile(f.Env)
+	var tomlInfo TOMLInfo
+	if f.Config != "" {
+		cfgBytes, err := os.ReadFile(f.Config)
+		if err != nil {
+			return Secrets{}, err
+		}
+		tomlInfo = ParseTOML(string(cfgBytes))
+	}
+	var envText string
+	if f.Env != "" {
+		raw, err := os.ReadFile(f.Env)
+		if err != nil {
+			if !(f.Config != "" && errors.Is(err, fs.ErrNotExist)) {
+				return Secrets{}, err
+			}
+		} else {
+			envText = string(raw)
+		}
+	}
+	if f.Config != "" {
+		parsed, err := ParseEnv(envText)
+		if err != nil {
+			return Secrets{}, err
+		}
+		var extra strings.Builder
+		if envText != "" && !strings.HasSuffix(envText, "\n") {
+			extra.WriteByte('\n')
+		}
+		if parsed.Get("CLADEFSD_BUCKET") == "" && tomlInfo.BucketURL != "" {
+			fmt.Fprintf(&extra, "CLADEFSD_BUCKET=%s\n", tomlInfo.BucketURL)
+		}
+		if parsed.Get("CLADEFSD_TOKEN") == "" && tomlInfo.Token != "" {
+			fmt.Fprintf(&extra, "CLADEFSD_TOKEN=%s\n", tomlInfo.Token)
+		}
+		envText += extra.String()
+	}
+	masterKeyPath := f.MasterKey
+	if masterKeyPath == "" {
+		masterKeyPath = tomlInfo.MasterKeyFile
+	}
+	key, err := os.ReadFile(masterKeyPath)
 	if err != nil {
 		return Secrets{}, err
 	}
-	key, err := os.ReadFile(f.MasterKey)
-	if err != nil {
-		return Secrets{}, err
-	}
-	return Secrets{Env: string(env), MasterKey: key}, nil
+	return Secrets{Env: envText, MasterKey: key}, nil
 }
 
 // Write replaces the files with s, each atomically: a reader sees the old

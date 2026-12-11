@@ -31,7 +31,7 @@ var nodeProtocol = []string{
 	"/hotbed.v1.ClusterService/SaveCommandSample",
 	"/hotbed.v1.ClusterService/PushCommandOutput",
 	"/hotbed.v1.ClusterService/PushDaemonLogs",
-	// A Mac's daemon asks for them, as its worker, before starting machined (internal/macworker/cladefs.go).
+	// Linux workers and cloud hosts fetch cluster cladefs secrets (internal/worker/connect.go, internal/setup/provision_linux.go).
 	"/hotbed.v1.ClusterService/GetCladefsSecrets",
 	// macOS workers request Linux-formatted XFS OS base cells through the controller.
 	"/hotbed.v1.ClusterService/EnsureOSBaseImage",

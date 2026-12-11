@@ -1,8 +1,8 @@
 // Package macworker runs a Mac's hotbed worker: the worker itself (hotbed
 // serve), natively, as the Mac's user, and machined, whose machines are its
-// VMs, one per workspace, booted from cells of the cladefs daemon machined
-// embeds. hotbed's daemon supervises both (Supervisor); hotbed worker init
-// makes the worker's state (setup).
+// VMs, one per workspace, backed by CladeFS.app's single shared cladefsd
+// service (~/.cladefs/cladefsd.sock). hotbed's daemon supervises both
+// (Supervisor); hotbed worker init makes the worker's state (setup).
 package macworker
 
 import (
@@ -20,22 +20,25 @@ import (
 )
 
 // Paths are where a Mac's worker keeps what it keeps, under hotbed's base
-// directory (~/.hotbed).
+// directory (~/.hotbed), plus the CladeFS.app directory (~/.cladefs) whose
+// single cladefsd daemon and cache the worker shares.
 type Paths struct {
 	Base string
 	// Worker is the worker's state directory (hotbed serve's).
 	Worker string
 	// Machined holds machined: its binaries (bin/<release>/), its API
-	// socket, its state (its machines' vsock sockets), its cladefs daemon
-	// (Cladefs) and its log.
+	// socket, its state (its machines' vsock sockets) and its log.
 	Machined string
-	// Socket is machined's API socket: Machined, and Cladefsd.
+	// Socket is machined's API socket (Machined service).
 	Socket string
-	// Cladefs is the cladefs daemon machined embeds: its configuration
-	// (cladefsd.toml), the cluster's cladefs secrets it runs with
-	// (secrets/), its disk (its cells and part cache), its ephemeral cells'
-	// journal and its tenants' sockets (cladefs.go).
+	// Cladefs is the legacy directory where older daemons kept an embedded
+	// cladefsd's configuration, secrets, and duplicate part cache; removed
+	// once machined runs against CladeFS.app.
 	Cladefs string
+	// CladefsApp is CladeFS.app's canonical configuration and cache directory
+	// (default ~/.cladefs), containing cladefsd.sock, cladefsd.toml, and
+	// secrets/{cladefsd.env,master-key}.
+	CladefsApp string
 	// WorkerSocket is where the worker serves its API for clients on this
 	// Mac (statedir.WorkerConfig.Socket).
 	WorkerSocket string
@@ -55,6 +58,14 @@ type Paths struct {
 	Logs string
 }
 
+func defaultCladefsAppDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".cladefs")
+}
+
 // NewPaths are the paths of the worker under base.
 func NewPaths(base string) Paths {
 	m := filepath.Join(base, "machined")
@@ -65,6 +76,7 @@ func NewPaths(base string) Paths {
 		Machined:     m,
 		Socket:       filepath.Join(m, "machined.sock"),
 		Cladefs:      filepath.Join(m, "cladefs"),
+		CladefsApp:   defaultCladefsAppDir(),
 		WorkerSocket: filepath.Join(w, "worker.sock"),
 		State:        filepath.Join(m, "state"),
 		Images:       filepath.Join(w, "artifacts"),
@@ -74,24 +86,52 @@ func NewPaths(base string) Paths {
 	}
 }
 
-func (p Paths) cladefsConfig() string    { return filepath.Join(p.Cladefs, "cladefsd.toml") }
-func (p Paths) cladefsSecrets() string   { return filepath.Join(p.Cladefs, "secrets") }
-func (p Paths) cladefsEnv() string       { return filepath.Join(p.cladefsSecrets(), "cladefsd.env") }
-func (p Paths) cladefsMasterKey() string { return filepath.Join(p.cladefsSecrets(), "master-key") }
-func (p Paths) cladefsDisk() string      { return filepath.Join(p.Cladefs, "disk") }
-func (p Paths) cladefsEphemeral() string { return filepath.Join(p.Cladefs, "ephemeral") }
-func (p Paths) cladefsTenants() string   { return filepath.Join(p.Cladefs, "tenants") }
-
-// ownBucket is where a machined started without --cladefs-config, as an
-// older daemon started it, keeps its cladefs daemon's disk and bucket of
-// its own (machined's Config::default_cladefs: <state>/cladefs).
-func (p Paths) ownBucket() string { return filepath.Join(p.State, "cladefs") }
-
-// secretsFiles are the files the cladefs secrets machined runs with are kept
-// in, which prepareCladefs writes.
-func (p Paths) secretsFiles() cladefsconf.Files {
-	return cladefsconf.Files{Env: p.cladefsEnv(), MasterKey: p.cladefsMasterKey()}
+func (p Paths) cladefsAppSocket() string {
+	if p.CladefsApp == "" {
+		return ""
+	}
+	return filepath.Join(p.CladefsApp, "cladefsd.sock")
 }
+
+func (p Paths) cladefsAppConfig() string {
+	if p.CladefsApp == "" {
+		return ""
+	}
+	return filepath.Join(p.CladefsApp, "cladefsd.toml")
+}
+
+func (p Paths) cladefsAppEnv() string {
+	if p.CladefsApp == "" {
+		return ""
+	}
+	return filepath.Join(p.CladefsApp, "secrets", "cladefsd.env")
+}
+
+func (p Paths) cladefsAppMasterKey() string {
+	if p.CladefsApp == "" {
+		return ""
+	}
+	return filepath.Join(p.CladefsApp, "secrets", "master-key")
+}
+
+// cladefsAppSecrets returns the Files pointing at CladeFS.app's secrets and
+// cladefsd.toml so the worker reports HeartbeatRequest.cladefs_store.
+func (p Paths) cladefsAppSecrets(masterKeyFile string) cladefsconf.Files {
+	if masterKeyFile == "" {
+		masterKeyFile = p.cladefsAppMasterKey()
+	}
+	return cladefsconf.Files{
+		Env:       p.cladefsAppEnv(),
+		MasterKey: masterKeyFile,
+		Config:    p.cladefsAppConfig(),
+	}
+}
+
+// ownBucket is where a machined started without --cladefs-config or
+// --cladefs-socket, as an older daemon started it, keeps its cladefs daemon's
+// disk and bucket of its own (machined's Config::default_cladefs:
+// <state>/cladefs).
+func (p Paths) ownBucket() string { return filepath.Join(p.State, "cladefs") }
 
 // Configured reports whether p holds a worker's state: hotbed worker init
 // made it.
@@ -101,22 +141,39 @@ func (p Paths) Configured() bool {
 }
 
 // VMConfig is the worker's VM config: every workspace a VM of machined's,
-// whose cladefs daemon keeps its cells in bucket ("" before machined first
-// started: the daemon gives it as it starts the worker).
+// whose cells are served by CladeFS.app's single cladefsd service in bucket
+// ("" before machined first started: the daemon gives it as it starts the
+// worker).
 func (p Paths) VMConfig(bucket string) *statedir.VMConfig {
-	vm := &statedir.VMConfig{Enabled: true, Default: true, MachinedSock: p.Socket, MachinedImages: p.Images, MachinedBucket: bucket}
+	return p.vmConfig(bucket, nil)
+}
+
+func (p Paths) vmConfig(bucket string, secrets *cladefsconf.Files) *statedir.VMConfig {
+	vm := &statedir.VMConfig{
+		Enabled:            true,
+		Default:            true,
+		CladefsControlSock: p.cladefsAppSocket(),
+		MachinedSock:       p.Socket,
+		MachinedImages:     p.Images,
+		MachinedBucket:     bucket,
+	}
 	if bucket != "" {
-		f := p.secretsFiles()
-		vm.MachinedSecrets = &f
+		if secrets != nil {
+			f := *secrets
+			vm.MachinedSecrets = &f
+		} else if p.CladefsApp != "" {
+			f := p.cladefsAppSecrets("")
+			vm.MachinedSecrets = &f
+		}
 	}
 	return vm
 }
 
 // ensureConfig gives the worker's config what a Mac's worker runs with
-// (VMConfig's machined, on bucket, its Unix socket, and machined's paired
-// guest kernel when known), as hotbed worker init writes it: a worker joined
-// by an older build gets them as the daemon starts it.
-func (p Paths) ensureConfig(bucket, kernelPath string) error {
+// (VMConfig's machined and CladeFS.app sockets, bucket, secrets, and machined's
+// paired guest kernel when known), as hotbed worker init writes it: a worker
+// joined by an older build gets them as the daemon starts it.
+func (p Paths) ensureConfig(bucket, kernelPath string, secrets *cladefsconf.Files) error {
 	cfg, err := statedir.Load(p.Worker)
 	if err != nil {
 		return err
@@ -125,7 +182,7 @@ func (p Paths) ensureConfig(bucket, kernelPath string) error {
 	if w == nil {
 		return fmt.Errorf("%s holds no worker", p.Worker)
 	}
-	want := p.VMConfig(bucket)
+	want := p.vmConfig(bucket, secrets)
 	if kernelPath != "" {
 		want.KernelPath = kernelPath
 	}
@@ -134,10 +191,11 @@ func (p Paths) ensureConfig(bucket, kernelPath string) error {
 	if w.VM == nil {
 		w.VM, changed = want, true
 	} else {
-		if w.VM.MachinedSock != want.MachinedSock || w.VM.MachinedImages != want.MachinedImages || w.VM.MachinedBucket != want.MachinedBucket ||
+		if w.VM.CladefsControlSock != want.CladefsControlSock || w.VM.MachinedSock != want.MachinedSock ||
+			w.VM.MachinedImages != want.MachinedImages || w.VM.MachinedBucket != want.MachinedBucket ||
 			!reflect.DeepEqual(w.VM.MachinedSecrets, want.MachinedSecrets) || !w.VM.Enabled {
-			w.VM.Enabled, w.VM.MachinedSock, w.VM.MachinedImages, w.VM.MachinedBucket, w.VM.MachinedSecrets, changed =
-				true, want.MachinedSock, want.MachinedImages, want.MachinedBucket, want.MachinedSecrets, true
+			w.VM.Enabled, w.VM.CladefsControlSock, w.VM.MachinedSock, w.VM.MachinedImages, w.VM.MachinedBucket, w.VM.MachinedSecrets, changed =
+				true, want.CladefsControlSock, want.MachinedSock, want.MachinedImages, want.MachinedBucket, want.MachinedSecrets, true
 		}
 		if kernelPath != "" && w.VM.KernelPath != kernelPath {
 			w.VM.KernelPath, changed = kernelPath, true
@@ -156,8 +214,10 @@ type State struct {
 	// Autostart: the daemon starts it whenever it runs, unless it was
 	// stopped (hotbed worker stop).
 	Autostart bool `json:"autostart"`
-	// State is "unconfigured", "stopped", "starting", "running", "stopping"
-	// or "error".
+	// State is "unconfigured", "stopped", "waiting", "starting", "running",
+	// "stopping" or "error". "waiting" means the worker is configured and
+	// enabled, waiting for CladeFS.app's cladefsd service to be installed,
+	// configured, and running.
 	State  string `json:"state"`
 	Detail string `json:"detail,omitempty"`
 	// MachinedPID and WorkerPID are their processes', while they run.

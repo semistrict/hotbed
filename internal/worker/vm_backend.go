@@ -96,11 +96,13 @@ func newVMBackend(workerDir string, cfg statedir.VMConfig) *VMBackend {
 	return b
 }
 
-// machinedStoreConfig is how a worker reaches machined's embedded cladefs
-// daemon holding its VMs' cells. On macOS, image tars for ImportImage are
-// staged inside workerDir (machined runs as the worker's user). On Linux,
-// machined.service runs as User=cladefsd with ProtectSystem=strict, so image
-// tars are staged under cfg.CellRoot or <machinedImages>/hotbed.
+// machinedStoreConfig is how a worker reaches the cladefs daemon holding its
+// VMs' cells: CladefsControlSock when set (e.g. macOS sharing CladeFS.app's
+// ~/.cladefs/cladefsd.sock), else machined's own socket (embedded cladefsd).
+// On macOS, image tars for ImportImage are staged inside workerDir (machined
+// and CladeFS.app run as the worker's user). On Linux, machined.service runs
+// as User=cladefsd with ProtectSystem=strict, so image tars are staged under
+// cfg.CellRoot or <machinedImages>/hotbed.
 func machinedStoreConfig(workerDir string, cfg statedir.VMConfig, goos string) cladefs.Config {
 	cfg = machinedVMConfig(cfg, goos)
 	cellRoot := filepath.Join(workerDir, "cells")
@@ -108,7 +110,7 @@ func machinedStoreConfig(workerDir string, cfg statedir.VMConfig, goos string) c
 		cellRoot = cmp.Or(cfg.CellRoot, filepath.Join(cfg.MachinedImages, "hotbed"))
 	}
 	return cladefs.Config{
-		ControlSock: cfg.MachinedSock,
+		ControlSock: cmp.Or(cfg.CladefsControlSock, cfg.MachinedSock),
 		VMSock:      cfg.MachinedSock,
 		CellRoot:    cellRoot,
 		TenantID:    cfg.TenantID,
@@ -371,9 +373,13 @@ func (b *VMBackend) pushManagerConfig(cfg statedir.VMConfig, vcpus, memMiB int) 
 // are preserved when omitted from remote controller config updates.
 func (b *VMBackend) UpdateConfig(cfg statedir.VMConfig) {
 	b.mu.Lock()
+	cfg.CladefsControlSock = cmp.Or(cfg.CladefsControlSock, b.cfg.CladefsControlSock)
 	cfg.MachinedSock = cmp.Or(cfg.MachinedSock, b.cfg.MachinedSock)
 	cfg.MachinedImages = cmp.Or(cfg.MachinedImages, b.cfg.MachinedImages)
 	cfg.MachinedBucket = cmp.Or(cfg.MachinedBucket, b.cfg.MachinedBucket)
+	if cfg.MachinedSecrets == nil {
+		cfg.MachinedSecrets = b.cfg.MachinedSecrets
+	}
 	if b.machined != nil {
 		cfg = machinedVMConfig(cfg, goruntime.GOOS)
 	} else if maxDisk := vm.MaxMachinedDiskBytesForOS(goruntime.GOOS); cfg.DiskBytes > maxDisk {

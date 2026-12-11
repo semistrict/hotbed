@@ -154,3 +154,75 @@ func TestWriteUpdatesSiblingTOMLBucketURL(t *testing.T) {
 		t.Errorf("cladefs.toml mode %v, want 0640", st.Mode().Perm())
 	}
 }
+
+func TestReadSupplementsEnvFromTOML(t *testing.T) {
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "master-key")
+	envPath := filepath.Join(dir, "cladefsd.env")
+	tomlPath := filepath.Join(dir, "cladefsd.toml")
+	if err := os.WriteFile(keyPath, []byte(vectorKey), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// CladeFS.app strips CLADEFSD_TOKEN from secrets/cladefsd.env and keeps
+	// [daemon].token and [bucket].url in cladefsd.toml.
+	envWithoutToken := "AWS_ENDPOINT=\"https://acct.r2.example\"\nAWS_SECRET_ACCESS_KEY=s3cr=t\n"
+	if err := os.WriteFile(envPath, []byte(envWithoutToken), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tomlText := "[daemon]\ntoken = 7 # monotonic\n\n[bucket]\nurl = \"s3://cells\"\n\n[kms]\nmaster_key_file = \"" + keyPath + "\"\n\n[[disks]]\npath = \"/tmp/disk\"\n"
+	if err := os.WriteFile(tomlPath, []byte(tomlText), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := (Files{Env: envPath, Config: tomlPath}).Read()
+	if err != nil {
+		t.Fatalf("Read with Config: %v", err)
+	}
+	st, err := got.Store()
+	if err != nil {
+		t.Fatalf("Store: %v", err)
+	}
+	if st.GetBucket() != "s3://cells" || st.GetSecretsDigest() != digestVector {
+		t.Fatalf("Store = %+v, want bucket s3://cells and digest %s", st, digestVector)
+	}
+
+	// Missing cladefsd.env is allowed when Config provides [bucket].url and [daemon].token.
+	if err := os.Remove(envPath); err != nil {
+		t.Fatal(err)
+	}
+	gotNoEnv, err := (Files{Env: envPath, Config: tomlPath}).Read()
+	if err != nil {
+		t.Fatalf("Read without env file: %v", err)
+	}
+	stNoEnv, err := gotNoEnv.Store()
+	if err != nil {
+		t.Fatalf("Store without env file: %v", err)
+	}
+	if stNoEnv.GetBucket() != "s3://cells" {
+		t.Fatalf("Store without env file bucket = %q, want s3://cells", stNoEnv.GetBucket())
+	}
+}
+
+func TestParseTOML(t *testing.T) {
+	text := `
+# comment
+[daemon] # header comment
+token = 1_000 # inline comment
+
+[buckets.other]
+url = "s3://wrong"
+
+[bucket]
+url = "s3://right/path"
+
+[kms]
+master_key_file = '/Users/u/.cladefs/secrets/master-key'
+
+[[disks]]
+url = "s3://ignored"
+`
+	got := ParseTOML(text)
+	if got.Token != "1000" || got.BucketURL != "s3://right/path" || got.MasterKeyFile != "/Users/u/.cladefs/secrets/master-key" {
+		t.Fatalf("ParseTOML = %+v", got)
+	}
+}

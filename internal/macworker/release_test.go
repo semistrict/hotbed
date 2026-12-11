@@ -117,7 +117,7 @@ func TestReleaseEnsureDownloadsPairedKernelAndEnsureConfigPersistsIt(t *testing.
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.ensureConfig("s3://cells/v1", kpath); err != nil {
+	if err := p.ensureConfig("s3://cells/v1", kpath, nil); err != nil {
 		t.Fatalf("ensureConfig with kernel: %v", err)
 	}
 	cfg, err := statedir.Load(p.Worker)
@@ -127,7 +127,7 @@ func TestReleaseEnsureDownloadsPairedKernelAndEnsureConfigPersistsIt(t *testing.
 	if cfg.Worker.VM == nil || cfg.Worker.VM.KernelPath != kpath {
 		t.Fatalf("VM.KernelPath = %+v, want %q", cfg.Worker.VM, kpath)
 	}
-	if err := p.ensureConfig("s3://cells/v1", ""); err != nil {
+	if err := p.ensureConfig("s3://cells/v1", "", nil); err != nil {
 		t.Fatalf("ensureConfig with empty kernel: %v", err)
 	}
 	cfg, err = statedir.Load(p.Worker)

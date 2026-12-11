@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -27,14 +28,15 @@ import (
 	"github.com/semistrict/hotbed/internal/statedir"
 )
 
-// Supervisor runs a Mac's worker for hotbed's daemon: machined, then the
-// worker (hotbed serve) once machined serves, each started again when it
-// ends (a machined that ends takes the worker's VMs with it, so the worker
-// is restarted beside the new one), and both stopped while the worker is to
-// stay stopped (Paths.Stop) or unconfigured, and when Run returns — unless
-// PreserveOnExit reports a daemon restart handoff, in which case machined
-// and the worker stay running for the next daemon to adopt so active VMs
-// survive hotbed upgrades.
+// Supervisor runs a Mac's worker for hotbed's daemon: machined (connected to
+// CladeFS.app's shared cladefsd at ~/.cladefs/cladefsd.sock), then the worker
+// (hotbed serve) once machined serves. Whenever CladeFS.app is not running or
+// starts draining, both the worker and machined are stopped cleanly and the
+// Supervisor waits in the "waiting" state until CladeFS.app is serving again.
+// Both are also stopped while the worker is held stopped (Paths.Stop) or
+// unconfigured, and when Run returns — unless PreserveOnExit reports a daemon
+// restart handoff, in which case machined and the worker stay running for the
+// next daemon to adopt so active VMs survive hotbed upgrades.
 type Supervisor struct {
 	Paths   Paths
 	Release Release
@@ -49,13 +51,8 @@ type Supervisor struct {
 	Machined string
 	// Poll is how often it checks whether the worker is to run; 2 s if 0.
 	Poll time.Duration
-	// SecretsPoll is how often it asks the controller whether the cluster's
-	// cladefs secrets are still the ones machined runs with:
-	// DefaultSecretsPoll if 0.
-	SecretsPoll time.Duration
 	// MachinedStop and WorkerStop are how long each may take to stop on
-	// SIGTERM before it is killed: 90 s and 30 s if 0. machined drains
-	// its cladefs daemon, its machines stopped, in up to a minute.
+	// SIGTERM before it is killed: 90 s and 30 s if 0.
 	MachinedStop, WorkerStop time.Duration
 	// PreserveOnExit, when it returns true as Run exits, leaves machined
 	// and the worker running for the restarted daemon to adopt rather than
@@ -69,6 +66,8 @@ type Supervisor struct {
 	// machined's VMs to end before it stops them: DefaultMachinedMaxDefer
 	// if 0.
 	MachinedMaxDefer time.Duration
+	// CladefsAppInstalled overrides CladeFS.app bundle detection (tests).
+	CladefsAppInstalled func() bool
 }
 
 // DefaultMachinedMaxDefer caps how long a newly pinned machined waits for
@@ -80,13 +79,6 @@ type Supervisor struct {
 // upgrade cap stops its work (hotbed question 630).
 const DefaultMachinedMaxDefer = 10 * time.Minute
 
-// DefaultSecretsPoll is how often a Mac's daemon asks whether the cluster's
-// cladefs secrets changed: machined runs with the ones it was started with,
-// and the controller gives the node no work while they are not the
-// cluster's, so a Mac moves onto new ones within this, once its VMs end (or
-// MachinedMaxDefer passes).
-const DefaultSecretsPoll = 5 * time.Minute
-
 // child is a process the Supervisor started or adopted from a prior daemon.
 type child struct {
 	name    string
@@ -96,13 +88,15 @@ type child struct {
 	done    chan struct{}
 	err     error // how it ended, once done is closed
 	log     string
-	// bucket is, for machined, the bucket its cladefs daemon keeps its cells
-	// in: "" for one an older daemon started without the cluster's, which
-	// keeps them in a bucket of its own (Config::default_cladefs).
+	// externalCladefs is true for a machined connected to CladeFS.app via
+	// --cladefs-socket (false for a legacy embedded-cladefsd machined adopted
+	// from an older daemon).
+	externalCladefs bool
+	cladefsSocket   string
+	// bucket is the bucket CladeFS.app's daemon keeps its cells in.
 	bucket string
-	// digest is, for machined, its cladefs secrets' digest
-	// (cladefsconf.Digest), "" if the daemon cannot tell.
-	digest string
+	// secrets points at CladeFS.app's secrets + cladefsd.toml.
+	secrets *cladefsconf.Files
 	// kernel is, for machined started from Release, the paired guest kernel
 	// path under p.Images; "" for an adopted machined or custom binary.
 	kernel string
@@ -127,29 +121,41 @@ func (s *Supervisor) Run(ctx context.Context) {
 		mach, work  *child
 		machAdopted bool
 		// When the running machined first waited for its VMs to end to
-		// move to the pinned release; zero while it does not wait.
+		// move to the pinned release or external CladeFS.app; zero while it
+		// does not wait.
 		deferredSince time.Time
 		backoff       time.Duration
 		retryAt       time.Time
 		last          State
-		detail        string // why the last start failed or a process ended
+		detail        string // why the last start failed, waits, or ended
 		release       string
 		since         time.Time // when the worker last started
-		// prepared is the cladefs configuration made, before a running
-		// machined was stopped, for the next one to start on.
-		prepared *cladefsDaemon
-		// When the cluster's cladefs secrets were last compared with the
-		// running machined's, and why they are not its, once they are not.
-		secretsChecked time.Time
-		secretsStale   string
-		// The machined whose bucket the worker's config was last made for.
+		// The machined whose config the worker was last written for.
 		configured *child
+		// Health/Watch subscription on CladeFS.app while mach runs against it.
+		cladefsWatchCancel context.CancelFunc
+		cladefsDown        <-chan string
 	)
-	// watchCtx bounds poll goroutines monitoring adopted processes; cancelled
-	// AFTER the shutdown/handoff defer runs (LIFO) so stopAll can still wait on
-	// adopted children's done channels during full shutdown.
+	// watchCtx bounds poll goroutines monitoring adopted processes and
+	// CladeFS.app health; cancelled AFTER the shutdown/handoff defer runs
+	// (LIFO) so stopAll can still wait on adopted children's done channels
+	// during full shutdown.
 	watchCtx, watchCancel := context.WithCancel(context.Background())
 	defer watchCancel()
+
+	stopCladefsWatch := func() {
+		if cladefsWatchCancel != nil {
+			cladefsWatchCancel()
+			cladefsWatchCancel = nil
+		}
+		cladefsDown = nil
+	}
+	startCladefsWatch := func(socket string) {
+		stopCladefsWatch()
+		wctx, wcancel := context.WithCancel(watchCtx)
+		cladefsWatchCancel = wcancel
+		cladefsDown = watchCladefsHealth(wctx, socket)
+	}
 
 	report := func(state string) {
 		st := State{
@@ -185,7 +191,27 @@ func (s *Supervisor) Run(ctx context.Context) {
 		detail = fmt.Sprintf("%s: %v", what, err)
 		s.Log.Error("macworker: "+what, "err", err, "retryIn", backoff)
 	}
-	stopAll := func() {
+	stopAll := func(parallel bool) {
+		stopCladefsWatch()
+		if parallel && work != nil && mach != nil {
+			w, m := work, mach
+			work, mach = nil, nil
+			machAdopted = false
+			deferredSince = time.Time{}
+			configured = nil
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				s.stop(w, cmpOr(s.WorkerStop, 30*time.Second))
+			}()
+			go func() {
+				defer wg.Done()
+				s.stop(m, cmpOr(s.MachinedStop, 90*time.Second))
+			}()
+			wg.Wait()
+			return
+		}
 		if work != nil {
 			s.stop(work, cmpOr(s.WorkerStop, 30*time.Second))
 			work = nil
@@ -195,9 +221,27 @@ func (s *Supervisor) Run(ctx context.Context) {
 			mach = nil
 			machAdopted = false
 			deferredSince = time.Time{}
+			configured = nil
 		}
 	}
+	stopForCladefs := func(why string) {
+		if mach != nil || work != nil {
+			detail = why
+			report("stopping")
+			stopAll(true)
+		}
+		backoff = 0
+		retryAt = time.Time{}
+		if _, waitWhy, _ := s.probeCladefs(ctx); waitWhy != "" {
+			detail = waitWhy
+		} else {
+			detail = why
+		}
+		report("waiting")
+	}
+
 	defer func() {
+		stopCladefsWatch()
 		if s.PreserveOnExit != nil && s.PreserveOnExit() && s.Paths.Configured() && !s.Paths.stopped() && (mach != nil || work != nil) {
 			var mpid, wpid int
 			if mach != nil {
@@ -212,45 +256,93 @@ func (s *Supervisor) Run(ctx context.Context) {
 		if mach != nil || work != nil {
 			report("stopping")
 		}
-		stopAll()
+		stopAll(false)
+		detail = ""
 		report("stopped")
 	}()
 
 	for {
 		switch {
 		case !s.Paths.Configured():
-			stopAll()
+			stopAll(false)
 			detail = ""
 			report("unconfigured")
 		case s.Paths.stopped():
 			if mach != nil || work != nil {
 				report("stopping")
 			}
-			stopAll()
-			detail, backoff = "", 0
+			stopAll(false)
+			detail, backoff, retryAt = "", 0, time.Time{}
 			report("stopped")
 		case time.Now().Before(retryAt):
 			report("error")
 		case mach == nil:
 			if m, rel := s.adoptMachined(watchCtx, poll); m != nil {
-				mach, release, machAdopted = m, rel, true
-				s.Log.Info("macworker: adopted running machined", "pid", m.pidNum, "release", rel)
+				if m.externalCladefs {
+					ext, waitWhy, err := s.probeCladefs(ctx)
+					if err != nil {
+						if ctx.Err() != nil {
+							return
+						}
+						failed("check CladeFS.app", err)
+						report("error")
+						break
+					}
+					if waitWhy != "" {
+						// CladeFS.app stopped while the daemon was restarting;
+						// clean up any adopted machined/worker cleanly.
+						mach = m
+						work = s.adoptWorker(watchCtx, poll)
+						stopForCladefs(waitWhy)
+						break
+					}
+					sec := ext.secrets
+					m.bucket = ext.bucket
+					m.secrets = &sec
+					mach, release, machAdopted = m, rel, true
+					startCladefsWatch(m.cladefsSocket)
+					s.removeOwnBucket()
+					s.removeLegacyCladefs()
+					s.Log.Info("macworker: adopted running machined", "pid", m.pidNum, "release", rel)
+				} else {
+					mach, release, machAdopted = m, rel, true
+					s.Log.Info("macworker: adopted legacy embedded machined", "pid", m.pidNum, "release", rel)
+				}
 			} else {
-				report("starting")
-				m, rel, err := s.startMachined(ctx, prepared)
-				prepared = nil
+				ext, waitWhy, err := s.probeCladefs(ctx)
 				if err != nil {
 					if ctx.Err() != nil {
 						return
+					}
+					failed("check CladeFS.app", err)
+					report("error")
+					break
+				}
+				if waitWhy != "" {
+					detail, backoff, retryAt = waitWhy, 0, time.Time{}
+					report("waiting")
+					break
+				}
+				detail = ""
+				report("starting")
+				m, rel, err := s.startMachined(ctx, ext)
+				if err != nil {
+					if ctx.Err() != nil {
+						return
+					}
+					if _, w, _ := s.probeCladefs(ctx); w != "" {
+						detail, backoff, retryAt = w, 0, time.Time{}
+						report("waiting")
+						break
 					}
 					failed("start machined", err)
 					report("error")
 					break
 				}
 				mach, release, machAdopted = m, rel, false
-			}
-			if mach.bucket != "" {
+				startCladefsWatch(m.cladefsSocket)
 				s.removeOwnBucket()
+				s.removeLegacyCladefs()
 			}
 			fallthrough
 		case work == nil:
@@ -263,24 +355,15 @@ func (s *Supervisor) Run(ctx context.Context) {
 					break
 				}
 			}
-			if mach.bucket == "" {
-				// An older daemon's machined, on a bucket of its own, with no
-				// worker of its: no worker runs on it (OpenVMBackend refuses
-				// one), so it starts again on the cluster's, its machines
-				// ending, as no worker serves them.
-				cl, err := s.prepareCladefs(ctx)
-				if err != nil {
-					// It stays until the next one has its bucket to start on.
-					failed("configure machined's cladefs", err)
-					report("error")
-					break
-				}
-				s.Log.Warn("macworker: restarting machined, which an older daemon started on a cladefs bucket of its own, on the cluster's", "pid", mach.pidNum)
-				stopAll()
-				prepared = &cl
+			if !mach.externalCladefs {
+				// A legacy embedded-cladefsd machined with no worker beside it:
+				// stop it right away and let the next iteration attach to
+				// CladeFS.app (or wait for it).
+				s.Log.Warn("macworker: stopping legacy embedded machined with no worker", "pid", mach.pidNum)
+				stopAll(false)
 				continue
 			}
-			if err := s.Paths.ensureConfig(mach.bucket, mach.kernel); err != nil {
+			if err := s.Paths.ensureConfig(mach.bucket, mach.kernel, mach.secrets); err != nil {
 				failed("configure the worker", err)
 				report("error")
 				break
@@ -292,7 +375,7 @@ func (s *Supervisor) Run(ctx context.Context) {
 				report("error")
 				break
 			}
-			work, since = w, time.Now()
+			work, since, configured = w, time.Now(), mach
 			report("running")
 		default:
 			// Up a while: the next failure backs off from the start.
@@ -303,21 +386,14 @@ func (s *Supervisor) Run(ctx context.Context) {
 			// A worker it adopted, or one that installed a newer build over
 			// itself in place, was started on a config an older daemon wrote:
 			// it reads this one as it next starts (its next build).
-			if configured != mach {
-				if err := s.Paths.ensureConfig(mach.bucket, mach.kernel); err != nil {
+			if configured != mach && mach.externalCladefs {
+				if err := s.Paths.ensureConfig(mach.bucket, mach.kernel, mach.secrets); err != nil {
 					s.Log.Warn("macworker: configure the running worker's next start", "err", err)
 				} else {
 					configured = mach
 				}
 			}
 			why := machinedOutdated(mach, release, s.wantRelease())
-			if why == "" && secretsStale == "" && time.Since(secretsChecked) >= cmpOr(s.SecretsPoll, DefaultSecretsPoll) {
-				secretsChecked = time.Now()
-				secretsStale = s.secretsOutdated(ctx, mach)
-			}
-			if why == "" {
-				why = secretsStale
-			}
 			if why != "" && s.machinedUpgradeDue(ctx, &deferredSince, why) {
 				if s.Machined == "" {
 					if _, err := s.ensureRelease(ctx); err != nil {
@@ -325,16 +401,7 @@ func (s *Supervisor) Run(ctx context.Context) {
 						break
 					}
 				}
-				// The next one's cladefs configuration before this one stops:
-				// without the secrets, this one keeps running.
-				cl, err := s.prepareCladefs(ctx)
-				if err != nil {
-					s.Log.Warn("macworker: configure the next machined's cladefs before upgrade", "why", why, "err", err)
-					break
-				}
-				stopAll()
-				prepared = &cl
-				secretsStale = ""
+				stopAll(false)
 				continue
 			}
 		}
@@ -350,26 +417,50 @@ func (s *Supervisor) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
+		case why := <-cladefsDown:
+			s.Log.Info("macworker: CladeFS.app stopped; stopping worker and machined", "reason", why)
+			stopForCladefs(why)
 		case <-machDone:
+			wasExternal := mach.externalCladefs
+			err := endedHow(mach)
+			mach = nil
+			machAdopted = false
+			deferredSince = time.Time{}
+			configured = nil
+			stopCladefsWatch()
+			if wasExternal {
+				if _, waitWhy, _ := s.probeCladefs(ctx); waitWhy != "" {
+					s.Log.Info("macworker: machined stopped with CladeFS.app", "reason", waitWhy)
+					stopForCladefs(waitWhy)
+					continue
+				}
+			}
 			// Its machines, the worker's VMs, ended with it: the worker
 			// starts again beside the next machined, taking none back.
-			failed("machined ended", endedHow(mach))
-			mach = nil
+			failed("machined ended", err)
 			if work != nil {
 				s.stop(work, cmpOr(s.WorkerStop, 30*time.Second))
 				work = nil
 			}
 		case <-workDone:
-			failed("the worker ended", endedHow(work))
+			err := endedHow(work)
 			work = nil
+			if mach != nil && mach.externalCladefs {
+				if _, waitWhy, _ := s.probeCladefs(ctx); waitWhy != "" {
+					s.Log.Info("macworker: worker stopped with CladeFS.app", "reason", waitWhy)
+					stopForCladefs(waitWhy)
+					continue
+				}
+			}
+			failed("the worker ended", err)
 		}
 	}
 }
 
-// startMachined starts machined, its release's binaries fetched if they are
-// not there yet, on cl, or on a cladefs configuration it makes if cl is nil,
-// and returns once it serves its socket.
-func (s *Supervisor) startMachined(ctx context.Context, cl *cladefsDaemon) (*child, string, error) {
+// startMachined starts machined connected to CladeFS.app's external cladefsd
+// socket (--cladefs-socket), fetching its release's binaries if needed, and
+// returns once machined serves its socket.
+func (s *Supervisor) startMachined(ctx context.Context, ext externalCladefs) (*child, string, error) {
 	bin, release, kernel := s.Machined, s.wantRelease(), ""
 	if bin == "" {
 		var err error
@@ -384,31 +475,25 @@ func (s *Supervisor) startMachined(ctx context.Context, cl *cladefsDaemon) (*chi
 			return nil, "", err
 		}
 	}
-	if cl == nil {
-		made, err := s.prepareCladefs(ctx)
-		if err != nil {
-			return nil, "", err
-		}
-		cl = &made
-	}
 	// machined refuses a socket that is there: one a machined left that is
 	// not running (stopStale stopped any that was).
 	if err := os.Remove(s.Paths.Socket); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, "", err
 	}
 	c, err := s.start(ctx, "machined", filepath.Join(s.Paths.Logs, "machined.log"),
-		filepath.Join(s.Paths.Machined, "machined.pid"), bin, cl.env,
+		filepath.Join(s.Paths.Machined, "machined.pid"), bin, nil,
 		"--socket", s.Paths.Socket, "--images", s.Paths.Images, "--state", s.Paths.State,
-		"--cladefs-config", cl.config)
+		"--cladefs-socket", ext.socket)
 	if err != nil {
 		return nil, "", err
 	}
-	c.bucket, c.digest, c.kernel = cl.bucket, cl.digest, kernel
-	// No deadline: machined serves only once its cladefs daemon has opened
-	// its part cache, which reads every cached part on a filesystem whose
-	// holes it can't find (APFS), minutes for a Mac's hundreds of GiB. A
-	// deadline killed it mid-boot, forever (issue 33's rollout); a machined
-	// that fails ends, and the worker's state says it is starting meanwhile.
+	sec := ext.secrets
+	c.externalCladefs = true
+	c.cladefsSocket = ext.socket
+	c.bucket = ext.bucket
+	c.secrets = &sec
+	c.kernel = kernel
+
 	wait := time.NewTicker(20 * time.Millisecond)
 	defer wait.Stop()
 	for {
@@ -549,66 +634,24 @@ func (s *Supervisor) adoptMachined(watchCtx context.Context, poll time.Duration)
 	}
 	rel := s.adoptedMachinedRelease(args)
 	c := watchAdopted(watchCtx, "machined", pid, pidPath, filepath.Join(s.Paths.Logs, "machined.log"), poll)
-	c.bucket, c.digest = s.adoptedMachinedStore(args)
+	if sock := s.Paths.cladefsAppSocket(); sock != "" && strings.Contains(args, "--cladefs-socket "+sock) {
+		c.externalCladefs = true
+		c.cladefsSocket = sock
+	}
 	return c, rel
 }
 
-// adoptedMachinedStore is the bucket the machined running args keeps its
-// cells in, and its cladefs secrets' digest: the ones its cladefs
-// configuration's secrets name, which the daemon that started it wrote then,
-// or "" for one started without the cluster's (by a daemon before
-// cladefs.go).
-func (s *Supervisor) adoptedMachinedStore(args string) (bucket, digest string) {
-	if !strings.Contains(args, "--cladefs-config "+s.Paths.cladefsConfig()) {
-		return "", ""
-	}
-	sec, err := s.Paths.secretsFiles().Read()
-	if err != nil {
-		s.Log.Warn("macworker: read the cladefs secrets the running machined was started with", "err", err)
-		return "", ""
-	}
-	st, err := sec.Store()
-	if err != nil {
-		s.Log.Warn("macworker: read the cladefs secrets the running machined was started with", "err", err)
-		return "", ""
-	}
-	return st.GetBucket(), st.GetSecretsDigest()
-}
-
 // machinedOutdated says why mach, of release, is to make way for another:
-// one of want, or, off the cluster's cladefs bucket, one on it; "" if it is
-// not.
+// a legacy embedded-cladefsd machined moving onto CladeFS.app, or one of
+// release != want; "" if it is current.
 func machinedOutdated(mach *child, release, want string) string {
 	switch {
+	case !mach.externalCladefs:
+		return "it runs an embedded cladefsd instead of sharing CladeFS.app"
 	case want != "" && release != want:
 		return fmt.Sprintf("it runs release %s, not %s", release, want)
-	case mach.bucket == "":
-		return "it keeps its cells in a cladefs bucket of its own, not the cluster's"
 	}
 	return ""
-}
-
-// secretsOutdated says why mach is to make way for a machined on the
-// cluster's cladefs secrets, when the controller gives others than the ones
-// it runs with; "" when it gives the same, or cannot be asked (machined
-// keeps running on the ones it has).
-func (s *Supervisor) secretsOutdated(ctx context.Context, mach *child) string {
-	sec, err := s.fetchCladefsSecrets(ctx)
-	if err != nil {
-		if ctx.Err() == nil {
-			s.Log.Warn("macworker: ask the controller whether the cluster's cladefs secrets changed", "err", err)
-		}
-		return ""
-	}
-	st, err := (cladefsconf.Secrets{Env: sec.GetCladefsdEnv(), MasterKey: []byte(sec.GetMasterKey())}).Store()
-	if err != nil {
-		s.Log.Warn("macworker: the controller's cladefs secrets", "err", err)
-		return ""
-	}
-	if st.GetSecretsDigest() == mach.digest {
-		return ""
-	}
-	return fmt.Sprintf("it runs with other cladefs secrets (bucket %s) than the cluster's now (bucket %s)", mach.bucket, st.GetBucket())
 }
 
 func (s *Supervisor) adoptedMachinedRelease(args string) string {
