@@ -1580,4 +1580,184 @@ describe("CI multi-run fairness & global concurrency", () => {
 			madsim_seeds: 0,
 		});
 	});
+
+	it("does not cross-contaminate OOM escalation across matrix legs or exceed largest compatible node RAM (board #17011)", async () => {
+		const ubu1Mem = 18n * (1n << 30n) + (512n << 20n); // 18.5 GiB
+		const ubu2Mem = 8n << 30n;
+		const peak59 = 5n * (1n << 30n) + (900n << 20n);
+		const peak16 = 16n << 30n;
+
+		const runs: CIRunRow[] = [
+			{
+				id: "ci-oom-cap",
+				project: "cladefs",
+				workflowName: "CI",
+				workflowFile: ".github/workflows/ci.yml",
+				workflowYaml:
+					"name: CI\njobs:\n  test:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo ok\n  heavy:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo ok\n",
+				repo: "cladefs",
+				ref: "refs/heads/main",
+				sha: "c67dc9949b",
+				event: "pull_request",
+				actor: "ramon",
+				status: "running",
+				conclusion: "",
+				sessionId: "sess-oom",
+				keepWorkspace: 0,
+				keepOnFail: 0,
+				extraEnvJson: "{}",
+				bundleObjectKey: "",
+				webhookId: "",
+				githubRepo: "semistrict/cladefs",
+				githubPrNumber: 52,
+				githubDeliveryId: "",
+				clean: 1,
+				startedAt: 1000,
+				endedAt: 0,
+				durationMs: 0,
+				createdAt: 1000,
+			},
+		];
+
+		const mkJob = (id: string, jobKey: string, name: string): CIJobRow => ({
+			id,
+			runId: "ci-oom-cap",
+			jobKey,
+			name,
+			attempt: 1,
+			layer: 0,
+			status: "queued",
+			conclusion: "",
+			runsOn: "ubuntu-24.04",
+			needsJson: "[]",
+			matrixJson: "{}",
+			workspaceId: "",
+			commandId: "",
+			nodeId: "",
+			outputsJson: "{}",
+			stepsJson: "[]",
+			annotationsJson: "[]",
+			summary: "",
+			logObjectKey: "",
+			logBytesRaw: 0,
+			logExpiresAt: 0,
+			keepWorkspace: 0,
+			overridesJson: "{}",
+			githubCheckRunId: "",
+			specHash: "",
+			sha: "c67dc9949b",
+			reusable: 1,
+			reusedFromJobId: "",
+			reusedFromRunId: "",
+			startedAt: 0,
+			endedAt: 0,
+			durationMs: 0,
+			errorMsg: "",
+		});
+
+		const jobMap = new Map<string, CIJobRow>([
+			["ci-oom-cap/test-4", mkJob("ci-oom-cap/test-4", "test", "test (clippy (extra))")],
+			["ci-oom-cap/test-0", mkJob("ci-oom-cap/test-0", "test", "test (unit (core))")],
+			["ci-oom-cap/heavy", mkJob("ci-oom-cap/heavy", "heavy", "heavy")],
+		]);
+
+		const estimates = new Map<string, bigint>();
+		const pending: Array<Promise<unknown>> = [];
+
+		const fleetNodes = [
+			{ node: { id: "ubu1", resources: { os: "linux", arch: "amd64", memoryBytes: ubu1Mem } } },
+			{ node: { id: "ubu2", resources: { os: "linux", arch: "amd64", memoryBytes: ubu2Mem } } },
+			{ node: { id: "mac", resources: { os: "darwin", arch: "arm64", memoryBytes: 64n << 30n } } },
+		];
+
+		const ctrl = {
+			now: () => 5000,
+			waitUntil: (p: Promise<unknown>) => {
+				pending.push(p);
+			},
+			releaseWorkspace: async () => {},
+			endSession: async () => {},
+			commands: {
+				readOutputChunks: async () => ({ chunks: [], eof: true, hasOutput: false }),
+			},
+			store: {
+				ci: {
+					dueWorkflows: () => [],
+					activeRuns: () => runs,
+					getRun: () => runs[0]!,
+					updateRun: () => {},
+					listJobs: () => [...jobMap.values()],
+					updateJob: (id: string, patch: Partial<CIJobRow>) => {
+						Object.assign(jobMap.get(id)!, patch);
+					},
+					runningJobs: () => [...jobMap.values()].filter((j) => j.status === "running"),
+					recentCompletedJobCommandIds: (_p: string, _w: string, jobKey: string) =>
+						jobKey === "test"
+							? [
+									{
+										name: "test (unit (core))",
+										commandId: "cmd-test0-oom",
+										nodeId: "ubu1",
+										errorMsg: "its VM was killed by the host's OOM killer (peak 5.9 GiB)",
+									},
+								]
+							: jobKey === "heavy"
+								? [
+										{
+											name: "heavy",
+											commandId: "cmd-heavy-oom",
+											nodeId: "ubu1",
+											errorMsg: "its VM was killed by the host's OOM killer (peak 16.0 GiB)",
+										},
+									]
+								: [],
+					listRunBlobs: () => [],
+					listRunJobCounts: () => new Map(),
+					recentCompletedRunDurations: () => [],
+					recentCompletedJobDurations: () => [],
+				},
+				fleet: {
+					get: (id: string) => fleetNodes.find((n) => n.node.id === id),
+					list: () => fleetNodes,
+				},
+				commands: {
+					finished: (id: string) =>
+						id === "cmd-test0-oom"
+							? { failure: "oom", peakMemoryBytes: peak59 }
+							: id === "cmd-heavy-oom"
+								? { failure: "oom", peakMemoryBytes: peak16 }
+								: undefined,
+				},
+				sessions: { touch: () => {}, start: () => {} },
+				workspaces: { get: (wsId: string) => ({ id: wsId, session: `sess-${wsId}` }) },
+				secrets: { valuesForProject: () => ({}) },
+				daemonLogs: { log: () => {} },
+			},
+		} as unknown as ControllerContext;
+
+		let wsCounter = 0;
+		const ws = {
+			createWhenFree: async () => ({ id: `ws-${++wsCounter}`, nodeId: "ubu1" }),
+			runCommandInternal: async (req: {
+				description?: string;
+				estimate?: { memoryBytes?: bigint };
+			}) => {
+				estimates.set(req.description ?? "", req.estimate?.memoryBytes ?? 0n);
+				return { id: `cmd-${wsCounter}` };
+			},
+		} as unknown as WorkspaceHelpers;
+
+		const { runner } = createCIService(ctrl, ws, undefined);
+		for (let i = 0; i < 3; i++) {
+			await runner.tickCI();
+			await Promise.all(pending.splice(0));
+		}
+
+		// Sibling leg `clippy (extra)` does not inherit `unit (core)`'s OOM escalation.
+		expect(estimates.get("ci:CI/test (clippy (extra))")).toBe(peak59);
+		// Low-peak (5.9 GiB) co-tenancy OOM on 18.5 GiB ubu1 escalates to 10 GiB floor, NOT 19.5 GiB.
+		expect(estimates.get("ci:CI/test (unit (core))")).toBe(10n << 30n);
+		// High-peak (16 GiB) OOM on 18.5 GiB ubu1 caps at ubu1's 18.5 GiB (ignoring 64 GiB arm64 mac).
+		expect(estimates.get("ci:CI/heavy")).toBe(ubu1Mem);
+	});
 });

@@ -892,6 +892,8 @@ export function createCIService(
 		job: CIJobRow,
 		overrides: CIJobOverrides,
 		runtime: string,
+		targetOs = "",
+		targetArch = "",
 	): { memoryBytes: bigint; source: string } {
 		if (overrides.vmMemoryBytes && overrides.vmMemoryBytes > 0) {
 			return { memoryBytes: BigInt(overrides.vmMemoryBytes), source: "given" };
@@ -905,6 +907,7 @@ export function createCIService(
 		if (recent && recent.length > 0) {
 			const exact = recent.filter((r) => r.name === job.name);
 			const samples = exact.length > 0 ? exact : recent;
+			const allowOomEscalation = exact.length > 0;
 			let maxPeak = 0n;
 			let oomKilled = false;
 			let maxKilledNodeMem = 0n;
@@ -912,7 +915,10 @@ export function createCIService(
 				const fin = ctrl.store.commands.finished(r.commandId);
 				const peak = fin?.peakMemoryBytes ?? 0n;
 				if (peak > maxPeak) maxPeak = peak;
-				if (fin?.failure === "oom" || (r.errorMsg && VM_OOM_KILL_RE.test(r.errorMsg))) {
+				if (
+					allowOomEscalation &&
+					(fin?.failure === "oom" || (r.errorMsg && VM_OOM_KILL_RE.test(r.errorMsg)))
+				) {
 					oomKilled = true;
 					if (r.nodeId && ctrl.store.fleet?.get) {
 						try {
@@ -930,12 +936,32 @@ export function createCIService(
 					const bumpedPeak = (maxPeak * 3n) / 2n;
 					if (bumpedPeak > escalated) escalated = bumpedPeak;
 				}
-				if (maxKilledNodeMem > 0n) {
+				// Only bump above the killed node's RAM when the VM actually grew near
+				// that node's memory (or peak wasn't recorded). A low-peak OOM on a
+				// large node (e.g. 5.9 GiB peak on 18.5 GiB ubu1) is co-tenancy OOM,
+				// not a job requiring >18.5 GiB (board #17011).
+				if (maxKilledNodeMem > 0n && (maxPeak === 0n || maxPeak * 2n >= maxKilledNodeMem)) {
 					const aboveNode = maxKilledNodeMem + (1n << 30n);
 					if (aboveNode > escalated) escalated = aboveNode;
 				}
 				if (escalated > OOM_ESCALATED_CI_VM_MEMORY_CAP_BYTES) {
 					escalated = OOM_ESCALATED_CI_VM_MEMORY_CAP_BYTES;
+				}
+				// Never let automatic OOM escalation exceed the largest compatible
+				// node in the fleet; capping at its RAM lets the job run solo there
+				// instead of failing every run in 0ms as permanently unschedulable.
+				if (ctrl.store.fleet?.list) {
+					let maxCompatMem = 0n;
+					for (const nr of ctrl.store.fleet.list()) {
+						const res = nr.node?.resources;
+						if (!res?.memoryBytes) continue;
+						if (targetOs && res.os && res.os !== targetOs) continue;
+						if (targetArch && res.arch && res.arch !== targetArch) continue;
+						if (res.memoryBytes > maxCompatMem) maxCompatMem = res.memoryBytes;
+					}
+					if (maxCompatMem > 0n && escalated > maxCompatMem) {
+						escalated = maxCompatMem;
+					}
 				}
 				return { memoryBytes: escalated, source: "history" };
 			}
@@ -1003,7 +1029,8 @@ export function createCIService(
 			const baseImage = runtime === "host" ? "" : inferred.baseImage;
 			const repoUrl = resolveRepoUrl(run.project, run.repo);
 
-			const memEst = estimateJobMemoryBytes(run, job, overrides, runtime);
+			const targetArch = overrides.arch || inferred.arch;
+			const memEst = estimateJobMemoryBytes(run, job, overrides, runtime, inferred.os, targetArch);
 			jobSessionId = createJobSession(run, job);
 			const w = await ws.createWhenFree(
 				create(CreateWorkspaceRequestSchema, {
