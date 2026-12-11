@@ -120,6 +120,7 @@ export class ControllerStore {
 		this.daemonLogs.prune(nowMs);
 		this.sessions.prune(nowMs);
 		this.cladefs.prune(nowMs);
+		this.captures.pruneAbandoned(nowMs);
 		this.meta.prune(nowMs);
 	}
 }

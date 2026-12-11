@@ -26,7 +26,7 @@ import {
 	type DoSqlRpcResult,
 	type SqlParamValue,
 } from "./do-sql.ts";
-import { decodePathSegment } from "./encoding.ts";
+import { decodeCrockfordBase32, decodePathSegment, encodeCrockfordBase32 } from "./encoding.ts";
 import { connectErrorResponse, ErrorCode, fromUnknownError, HotbedError } from "./errors.ts";
 import {
 	AgentService,
@@ -803,6 +803,106 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			this.ctx.waitUntil(this.ensureAlarm());
 		}
 		return res;
+	}
+
+	/**
+	 * Lists every live CladeFS cell ID (`<base32-tenant>/<base32-cell>`) referenced
+	 * by ControllerDO across `shared_bases`, `workspace_snapshots`, `workspace_captures`,
+	 * `node_state` (bases & workspaces), and OS base images in `kv_meta`.
+	 */
+	listLiveCladefsCells(): string[] {
+		const out = new Set<string>();
+		const toBigInt = (v: unknown): bigint | null => {
+			if (typeof v === "bigint") return v;
+			if (typeof v === "number" && Number.isFinite(v)) return BigInt(Math.trunc(v));
+			if (typeof v === "string" && /^\d+$/.test(v.trim())) return BigInt(v.trim());
+			return null;
+		};
+		const add = (tenantRaw: unknown, cellRaw: unknown) => {
+			const tenant = toBigInt(tenantRaw);
+			const cell = toBigInt(cellRaw);
+			if (tenant !== null && cell !== null && cell > 0n) {
+				out.add(`${encodeCrockfordBase32(tenant)}/${encodeCrockfordBase32(cell)}`);
+			}
+		};
+		const sql = this.ctx.storage.sql;
+		for (const r of sql.exec("SELECT tenant, cell FROM shared_bases").toArray()) {
+			add(r.tenant, r.cell);
+		}
+		for (const r of sql
+			.exec("SELECT tenant, cell FROM workspace_snapshots WHERE deleted_at IS NULL")
+			.toArray()) {
+			add(r.tenant, r.cell);
+		}
+		for (const r of sql
+			.exec("SELECT tenant, cell FROM workspace_captures WHERE deleted_at IS NULL AND cell != '0'")
+			.toArray()) {
+			add(r.tenant, r.cell);
+		}
+		for (const r of sql
+			.exec(
+				`SELECT json_extract(doc, '$.cladefsCell.tenant') AS tenant,
+				        json_extract(doc, '$.cladefsCell.cell') AS cell
+				 FROM node_state
+				 WHERE kind IN ('base', 'workspace')
+				   AND json_extract(doc, '$.cladefsCell.cell') IS NOT NULL`,
+			)
+			.toArray()) {
+			add(r.tenant, r.cell);
+		}
+		for (const r of sql
+			.exec("SELECT value FROM kv_meta WHERE key LIKE 'os-base-image:%'")
+			.toArray()) {
+			if (typeof r.value !== "string") continue;
+			try {
+				const parsed = JSON.parse(r.value) as {
+					tenant?: string | number;
+					cell?: string | number;
+				};
+				add(parsed?.tenant ?? 0, parsed?.cell);
+			} catch {
+				// Ignore malformed OS base image entry.
+			}
+		}
+		return [...out].sort();
+	}
+
+	/**
+	 * Queues verified orphaned leaf cells (`<base32-tenant>/<base32-cell>`) to be
+	 * retired via worker `DeleteCell` on upcoming heartbeats. Re-checks live roots
+	 * so no referenced root cell can ever be queued.
+	 */
+	enqueueOrphanRetires(cellIds: string[]): {
+		queued: number;
+		skippedLive: number;
+		invalid: number;
+		pendingTotal: number;
+	} {
+		const live = new Set(this.listLiveCladefsCells());
+		const toQueue: Array<{ tenant: bigint; cell: bigint }> = [];
+		let skippedLive = 0;
+		let invalid = 0;
+		for (const raw of cellIds) {
+			const trimmed = raw.trim().toLowerCase();
+			if (live.has(trimmed)) {
+				skippedLive++;
+				continue;
+			}
+			const parts = trimmed.split("/");
+			if (parts.length !== 2) {
+				invalid++;
+				continue;
+			}
+			const tenant = decodeCrockfordBase32(parts[0]);
+			const cell = decodeCrockfordBase32(parts[1]);
+			if (tenant === null || cell === null || cell <= 0n) {
+				invalid++;
+				continue;
+			}
+			toQueue.push({ tenant, cell });
+		}
+		const res = this.store.cladefs.enqueueOrphanRetires(toQueue);
+		return { queued: res.queued, skippedLive, invalid, pendingTotal: res.pendingTotal };
 	}
 
 	// ---- Worker tunnel presence & edge authorization RPCs ------------------

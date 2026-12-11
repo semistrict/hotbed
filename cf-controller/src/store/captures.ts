@@ -10,6 +10,9 @@ import {
 import { str } from "../sql-values.ts";
 import { marshal, unmarshal, type SqlKernel } from "./kernel.ts";
 
+/** How long an uncompleted `--capture-base` row is kept before auto-retiring its R2 cell. */
+export const ABANDONED_CAPTURE_TTL_MS = 48 * 3600_000;
+
 /**
  * Durable in-progress resumable workspace captures (--capture-base).
  * Each row tracks a bucket-backed CladeFS cell that uploads incrementally
@@ -258,5 +261,29 @@ export class CaptureStore {
 				);
 			}
 		});
+	}
+
+	/**
+	 * Auto-expires abandoned captures older than `ttlMs`: unallocated stubs are
+	 * deleted immediately, while bucket-backed cells get `deleted_at` set so
+	 * `deletedCellsToRetire` drains them on the next online worker heartbeat.
+	 */
+	pruneAbandoned(nowMs: number, ttlMs = ABANDONED_CAPTURE_TTL_MS): number {
+		if (this.hasActive === false) return 0;
+		const cutoff = nowMs - ttlMs;
+		let expired = 0;
+		this.sql.tx(() => {
+			expired += this.sql.exec(
+				"DELETE FROM workspace_captures WHERE deleted_at IS NULL AND cell = '0' AND updated_at < ?",
+				cutoff,
+			).rowsWritten;
+			expired += this.sql.exec(
+				"UPDATE workspace_captures SET deleted_at = ? WHERE deleted_at IS NULL AND cell != '0' AND updated_at < ?",
+				nowMs,
+				cutoff,
+			).rowsWritten;
+		});
+		if (expired > 0) this.hasActive = null;
+		return expired;
 	}
 }

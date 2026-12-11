@@ -1,7 +1,15 @@
-import { SharedBaseSchema, type CladefsCell, type SharedBase } from "../gen/hotbed/v1/hotbed_pb.ts";
+import { create } from "@bufbuild/protobuf";
+import {
+	CladefsCellSchema,
+	SharedBaseSchema,
+	type CladefsCell,
+	type SharedBase,
+} from "../gen/hotbed/v1/hotbed_pb.ts";
 import { num, str } from "../sql-values.ts";
 import { marshal, unmarshal, type SqlKernel } from "./kernel.ts";
 import type { MetaStore } from "./meta.ts";
+
+const ORPHAN_RETIRES_META_KEY = "cladefs_orphan_retires";
 
 export interface RecordedSharedBaseKey {
 	project: string;
@@ -27,6 +35,8 @@ export class CladefsStore {
 	private readonly knownCells = new Set<string>();
 	/** False until we have reassigned any `shared_bases` rows owned by retired nodes. */
 	private retiredNodesReassigned = false;
+	/** Cached queue of orphaned leaf cells awaiting worker `DeleteCell` retirement. */
+	private orphanRetiresCache: Map<string, { tenant: string; cell: string }> | null = null;
 
 	constructor(
 		private readonly sql: SqlKernel,
@@ -432,5 +442,91 @@ export class CladefsStore {
 			"DELETE FROM cladefs_retired_incarnations WHERE retired_at < ?",
 			nowMs - 7 * 24 * 3600_000,
 		);
+	}
+
+	private loadOrphanRetires(): Map<string, { tenant: string; cell: string }> {
+		if (this.orphanRetiresCache !== null) return this.orphanRetiresCache;
+		const map = new Map<string, { tenant: string; cell: string }>();
+		const raw = this.meta.get(ORPHAN_RETIRES_META_KEY);
+		if (raw) {
+			try {
+				const arr = JSON.parse(raw) as Array<{ tenant?: string; cell?: string }>;
+				if (Array.isArray(arr)) {
+					for (const item of arr) {
+						if (item?.tenant && item?.cell) {
+							map.set(`${item.tenant}\0${item.cell}`, { tenant: item.tenant, cell: item.cell });
+						}
+					}
+				}
+			} catch {
+				// Ignore malformed legacy metadata.
+			}
+		}
+		this.orphanRetiresCache = map;
+		return map;
+	}
+
+	private saveOrphanRetires(map: Map<string, { tenant: string; cell: string }>): void {
+		this.meta.set(ORPHAN_RETIRES_META_KEY, JSON.stringify([...map.values()]));
+	}
+
+	/** Enqueues verified orphaned leaf cells to be retired by online workers via `DeleteCell`. */
+	enqueueOrphanRetires(cells: Array<{ tenant: bigint; cell: bigint }>): {
+		queued: number;
+		pendingTotal: number;
+	} {
+		const map = this.loadOrphanRetires();
+		let queued = 0;
+		for (const c of cells) {
+			if (c.cell <= 0n) continue;
+			const tenant = c.tenant.toString();
+			const cell = c.cell.toString();
+			const key = `${tenant}\0${cell}`;
+			if (!map.has(key)) {
+				map.set(key, { tenant, cell });
+				queued++;
+			}
+		}
+		if (queued > 0) {
+			this.saveOrphanRetires(map);
+		}
+		return { queued, pendingTotal: map.size };
+	}
+
+	/** Returns up to `limit` queued orphaned leaf cells for an online worker to retire. */
+	orphanRetiresToDrain(allowedTenant: bigint | null | undefined, limit = 50): CladefsCell[] {
+		const map = this.loadOrphanRetires();
+		if (map.size === 0) return [];
+		const out: CladefsCell[] = [];
+		const allowed =
+			allowedTenant !== undefined && allowedTenant !== null ? allowedTenant.toString() : null;
+		for (const item of map.values()) {
+			if (allowed !== null && item.tenant !== allowed) continue;
+			out.push(
+				create(CladefsCellSchema, {
+					tenant: BigInt(item.tenant),
+					cell: BigInt(item.cell),
+				}),
+			);
+			if (out.length >= limit) break;
+		}
+		return out;
+	}
+
+	/** Removes orphaned cells confirmed retired by a worker heartbeat. */
+	confirmOrphanRetired(retired: CladefsCell[]): void {
+		if (retired.length === 0) return;
+		const map = this.loadOrphanRetires();
+		if (map.size === 0) return;
+		let removed = 0;
+		for (const c of retired) {
+			if (c.cell === 0n) continue;
+			if (map.delete(`${c.tenant.toString()}\0${c.cell.toString()}`)) {
+				removed++;
+			}
+		}
+		if (removed > 0) {
+			this.saveOrphanRetires(map);
+		}
 	}
 }

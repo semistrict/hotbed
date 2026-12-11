@@ -1,5 +1,5 @@
 import { isOrgAdminCaller } from "./auth.ts";
-import { callCollector } from "./collector.ts";
+import { callCollector, inspectCellsPage } from "./collector.ts";
 import type { ControllerEnv } from "./controller-do.ts";
 import { GC_BUCKET_NAME, GC_QUEUE_NAME, GC_SCHEDULE } from "./gc-schedule.ts";
 import { edgeCaller, resolveEdgeRouting, withSetCookie } from "./auth-routes.ts";
@@ -141,6 +141,38 @@ export async function handleGcRoute(
 
 	if (request.method === "POST" && sub === "/sweep") {
 		return forward("POST", "/sweep");
+	}
+
+	if (request.method === "GET" && sub === "/orphans") {
+		const offset = Number(url.searchParams.get("offset") ?? "0") || 0;
+		const limit = Number(url.searchParams.get("limit") ?? "300") || 300;
+		const includeRoots = offset === 0 || url.searchParams.get("roots") === "1";
+		const [page, liveRoots] = await Promise.all([
+			inspectCellsPage(env, { tenant: "0", offset, limit }),
+			includeRoots
+				? env.CONTROLLER.getByName("default").listLiveCladefsCells()
+				: Promise.resolve(undefined),
+		]);
+		return reply({
+			...page,
+			...(liveRoots !== undefined ? { liveRootsCount: liveRoots.length, liveRoots } : {}),
+		});
+	}
+
+	if (request.method === "POST" && sub === "/orphans/retire") {
+		let body: { cells?: unknown } = {};
+		try {
+			body = (await request.json()) as { cells?: unknown };
+		} catch {
+			return reply({ message: "invalid JSON body" }, 400);
+		}
+		if (!Array.isArray(body.cells) || body.cells.some((c) => typeof c !== "string")) {
+			return reply({ message: "cells must be an array of '<tenant>/<cell>' strings" }, 400);
+		}
+		const res = await env.CONTROLLER.getByName("default").enqueueOrphanRetires(
+			body.cells as string[],
+		);
+		return reply(res);
 	}
 
 	for (const [method, kind] of [

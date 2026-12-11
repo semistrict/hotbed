@@ -10,13 +10,103 @@ import {
 	collectBatch,
 	handle,
 	sweep,
+	type CellEntry,
 	type CellMessage,
+	type CellUsageResult,
 	type CollectorEnv,
+	type LiveCellResult,
 	type SweepResult,
 } from "../vendor/cladefs-gc/collector.ts";
 import type { ControllerEnv } from "./controller-do.ts";
+import { probedBridge } from "../vendor/cladefs-gc/r2-bridge.ts";
+import { cellUsage, initSync, listCells, liveCell } from "../vendor/cladefs-gc/wasm/gc_wasm.js";
+import wasmModule from "../vendor/cladefs-gc/wasm/gc_wasm_bg.wasm";
 
 export type { CellMessage };
+
+let wasmReady = false;
+function ensureCollectorWasm(): void {
+	if (!wasmReady) {
+		initSync({ module: wasmModule });
+		wasmReady = true;
+	}
+}
+
+export interface CellAuditEntry {
+	id: string;
+	tenant: string;
+	cell: string;
+	live: boolean;
+	originParent?: string;
+	bytes: number | null;
+	objects: number | null;
+	measuredUnixMs: number | null;
+}
+
+export interface CellAuditPage {
+	totalCells: number;
+	offset: number;
+	limit: number;
+	nextOffset: number | null;
+	cells: CellAuditEntry[];
+}
+
+/**
+ * Inspects a bounded page of cells for a single tenant (default `"0"`), reading
+ * each cell's head (`liveCell`: live status + `originParent`) and GC lease usage
+ * (`cellUsage`: bytes/objects/measuredUnixMs). Bounded to stay safely below
+ * Cloudflare Workers' per-request subrequest limit.
+ */
+export async function inspectCellsPage(
+	env: ControllerEnv,
+	opts: { tenant?: string; offset?: number; limit?: number } = {},
+): Promise<CellAuditPage> {
+	ensureCollectorWasm();
+	const tenant = (opts.tenant ?? "0").trim().toLowerCase() || "0";
+	const offset = Math.max(0, Math.floor(opts.offset ?? 0));
+	const limit = Math.max(1, Math.min(350, Math.floor(opts.limit ?? 300)));
+	const bridge = await probedBridge(env.GC_BUCKET);
+	const allCells = (JSON.parse(await listCells(bridge)) as CellEntry[]).filter(
+		(c) => c.tenant.toLowerCase() === tenant,
+	);
+	const slice = allCells.slice(offset, offset + limit);
+	const results: CellAuditEntry[] = Array.from({ length: slice.length });
+	let cursor = 0;
+	const concurrency = Math.min(16, slice.length);
+	await Promise.all(
+		Array.from({ length: concurrency }, async () => {
+			for (;;) {
+				const i = cursor++;
+				if (i >= slice.length) break;
+				const entry = slice[i];
+				const [liveRaw, usageRaw] = await Promise.all([
+					liveCell(bridge, entry.id),
+					cellUsage(bridge, entry.id),
+				]);
+				const live = JSON.parse(liveRaw) as LiveCellResult;
+				const usage = JSON.parse(usageRaw) as CellUsageResult;
+				results[i] = {
+					id: entry.id,
+					tenant: entry.tenant,
+					cell: entry.cell,
+					live: Boolean(live.live),
+					originParent: live.originParent,
+					bytes: usage.bytes,
+					objects: usage.objects,
+					measuredUnixMs: usage.measuredUnixMs,
+				};
+			}
+		}),
+	);
+	const nextOffset = offset + slice.length < allCells.length ? offset + slice.length : null;
+	return {
+		totalCells: allCells.length,
+		offset,
+		limit,
+		nextOffset,
+		cells: results,
+	};
+}
 
 /** What the collector's bindings are on the controller's env. */
 export interface CollectorBindings {

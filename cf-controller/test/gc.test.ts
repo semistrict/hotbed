@@ -116,4 +116,35 @@ describe("the controller's bucket collector", () => {
 		expect(answers).toEqual(["ack 0/1"]);
 		expect(await controllerEnv.GC_BUCKET.head(STRAY)).toBeNull();
 	});
+
+	it("returns paginated orphan audit data and enqueues orphan retires", async () => {
+		const res = await gc("/api/gc/orphans?offset=0&limit=50");
+		expect(res.status).toBe(200);
+		expect(res.body).toMatchObject({
+			totalCells: 0,
+			offset: 0,
+			limit: 50,
+			nextOffset: null,
+			cells: [],
+		});
+
+		const retire = await worker.fetch(
+			new Request("https://hotbed.test/api/gc/orphans/retire", {
+				method: "POST",
+				headers: {
+					...OWNER_AUTH,
+					"Content-Type": "application/json",
+				},
+				body: JSON.stringify({ cells: ["0/1", "bad-id"] }),
+			}),
+			controllerEnv,
+		);
+		expect(retire.status).toBe(200);
+		expect(await retire.json()).toEqual({
+			queued: 1,
+			skippedLive: 0,
+			invalid: 1,
+			pendingTotal: 1,
+		});
+	});
 });

@@ -31,3 +31,33 @@ export function base64UrlDecode(s: string): Uint8Array {
 	for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
 	return out;
 }
+
+const CROCKFORD_ALPHABET = "0123456789abcdefghjkmnpqrstvwxyz";
+const CROCKFORD_DECODE = new Map<string, bigint>(
+	CROCKFORD_ALPHABET.split("").map((ch, idx) => [ch, BigInt(idx)]),
+);
+
+/** Encodes a non-negative integer as lowercase Crockford base32 (CladeFS cell/tenant segments). */
+export function encodeCrockfordBase32(n: bigint): string {
+	if (n <= 0n) return "0";
+	let v = n;
+	const chars: string[] = [];
+	while (v > 0n) {
+		chars.push(CROCKFORD_ALPHABET[Number(v & 31n)]);
+		v >>= 5n;
+	}
+	return chars.reverse().join("");
+}
+
+/** Decodes a Crockford base32 segment into a non-negative bigint, or null when malformed. */
+export function decodeCrockfordBase32(raw: string): bigint | null {
+	const s = raw.trim().toLowerCase();
+	if (!s || s.length > 16) return null;
+	let out = 0n;
+	for (const ch of s) {
+		const digit = CROCKFORD_DECODE.get(ch);
+		if (digit === undefined) return null;
+		out = (out << 5n) | digit;
+	}
+	return out;
+}
