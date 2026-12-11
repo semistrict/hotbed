@@ -829,6 +829,9 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 		for (const r of sql.exec("SELECT tenant, cell FROM shared_bases").toArray()) {
 			add(r.tenant, r.cell);
 		}
+		for (const r of sql.exec("SELECT tenant, cell FROM shared_base_holders").toArray()) {
+			add(r.tenant, r.cell);
+		}
 		for (const r of sql
 			.exec("SELECT tenant, cell FROM workspace_snapshots WHERE deleted_at IS NULL")
 			.toArray()) {
@@ -848,7 +851,8 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 				   AND json_extract(doc, '$.cladefsCell.cell') IS NOT NULL`,
 			)
 			.toArray()) {
-			add(r.tenant, r.cell);
+			// Proto3 JSON omits default uint64 value 0, so cladefsCell.tenant is NULL for tenant 0.
+			add(r.tenant ?? 0, r.cell);
 		}
 		for (const r of sql
 			.exec("SELECT value FROM kv_meta WHERE key LIKE 'os-base-image:%'")

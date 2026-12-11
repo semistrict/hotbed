@@ -1,4 +1,4 @@
-import { env } from "cloudflare:test";
+import { env, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
 import type { CellMessage } from "../src/collector.ts";
 import type { ControllerEnv } from "../src/controller-do.ts";
@@ -118,6 +118,18 @@ describe("the controller's bucket collector", () => {
 	});
 
 	it("returns paginated orphan audit data and enqueues orphan retires", async () => {
+		// Seed a node_state workspace whose proto3 JSON omits default uint64 tenant=0.
+		const stub = controllerEnv.CONTROLLER.getByName("default");
+		await runInDurableObject(stub, (_instance, state) => {
+			state.storage.sql.exec(
+				`INSERT OR REPLACE INTO node_state (node_id, kind, id, doc) VALUES (?, ?, ?, ?)`,
+				"node-1",
+				"workspace",
+				"ws-live-1",
+				JSON.stringify({ id: "ws-live-1", cladefsCell: { cell: "42", version: "1" } }),
+			);
+		});
+
 		const res = await gc("/api/gc/orphans?offset=0&limit=50");
 		expect(res.status).toBe(200);
 		expect(res.body).toMatchObject({
@@ -126,6 +138,7 @@ describe("the controller's bucket collector", () => {
 			limit: 50,
 			nextOffset: null,
 			cells: [],
+			liveRoots: expect.arrayContaining(["0/1a"]),
 		});
 
 		const retire = await worker.fetch(
@@ -135,14 +148,14 @@ describe("the controller's bucket collector", () => {
 					...OWNER_AUTH,
 					"Content-Type": "application/json",
 				},
-				body: JSON.stringify({ cells: ["0/1", "bad-id"] }),
+				body: JSON.stringify({ cells: ["0/1", "0/1a", "bad-id"] }),
 			}),
 			controllerEnv,
 		);
 		expect(retire.status).toBe(200);
 		expect(await retire.json()).toEqual({
 			queued: 1,
-			skippedLive: 0,
+			skippedLive: 1,
 			invalid: 1,
 			pendingTotal: 1,
 		});
