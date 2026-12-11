@@ -892,6 +892,39 @@ export function createCIService(
 		return { memoryBytes: 0n, source: "" };
 	}
 
+	function buildEventPayload(
+		run: CIRunRow,
+		runEnv: Record<string, string>,
+	): Record<string, unknown> {
+		if (run.event === "pull_request") {
+			const prNum = run.githubPrNumber || Number(runEnv.GITHUB_PR_NUMBER || 0);
+			return {
+				action: runEnv.GITHUB_EVENT_ACTION || "synchronize",
+				number: prNum,
+				pull_request: {
+					number: prNum,
+					draft: runEnv.GITHUB_PR_DRAFT === "true",
+					base: {
+						ref: runEnv.GITHUB_BASE_REF || "",
+						sha: runEnv.GITHUB_BASE_SHA || "",
+					},
+					head: {
+						ref: runEnv.GITHUB_HEAD_REF || "",
+						sha: runEnv.GITHUB_HEAD_SHA || run.sha || "",
+					},
+				},
+			};
+		}
+		if (run.event === "push") {
+			return {
+				ref: run.ref,
+				before: runEnv.GITHUB_EVENT_BEFORE || "",
+				after: run.sha || "",
+			};
+		}
+		return {};
+	}
+
 	async function launchJob(run: CIRunRow, job: CIJobRow): Promise<void> {
 		if (launching.has(job.id)) return;
 		launching.add(job.id);
@@ -949,6 +982,7 @@ export function createCIService(
 				}
 			}
 
+			const eventPayload = buildEventPayload(run, runEnv);
 			const specPayload = {
 				run_id: run.id,
 				job_id: job.id,
@@ -956,9 +990,11 @@ export function createCIService(
 				attempt: job.attempt,
 				repo: run.repo,
 				repo_url: repoUrl,
+				github_repository: run.githubRepo || "",
 				ref: run.ref,
 				sha: run.sha,
 				event: run.event,
+				event_payload: eventPayload,
 				actor: run.actor,
 				workflow_yaml: run.workflowYaml,
 				work_dir: baseImage && run.repo ? `/work/${run.repo}` : "",
@@ -2530,6 +2566,7 @@ export function createCIService(
 				isBranch && repoObj?.default_branch && shortName === repoObj.default_branch,
 			);
 
+			const beforeSha = typeof payload.before === "string" ? payload.before.trim() : "";
 			const triggeredRuns: string[] = [];
 			for (const wf of workflows) {
 				const pushBranches = parseJsonObject<string[]>(wf.pushBranchesJson, []);
@@ -2596,7 +2633,7 @@ export function createCIService(
 						actor,
 						jobFilter: "",
 						excludeJobs: wfExcludeJobs,
-						extraEnv: {},
+						extraEnv: beforeSha ? { GITHUB_EVENT_BEFORE: beforeSha } : {},
 						hasCustomEnv: false,
 						keepOnFail: Boolean(wf.keepOnFail),
 						keepWorkspace: false,
@@ -2631,12 +2668,13 @@ export function createCIService(
 							draft?: boolean;
 							user?: { login?: string };
 							head?: { sha?: string; ref?: string; repo?: { full_name?: string } | null };
-							base?: { ref?: string; repo?: { full_name?: string } | null };
+							base?: { sha?: string; ref?: string; repo?: { full_name?: string } | null };
 						})
 					: undefined;
 			const prNumber = Number(pr?.number ?? payload.number ?? 0);
 			const sha = (pr?.head?.sha ?? "").trim();
 			const baseBranch = (pr?.base?.ref ?? "").trim();
+			const baseSha = (pr?.base?.sha ?? "").trim();
 			if (!prNumber || !sha) {
 				return jsonRes(400, {
 					ok: false,
@@ -2726,8 +2764,12 @@ export function createCIService(
 						excludeJobs: wfExcludeJobs,
 						extraEnv: {
 							GITHUB_BASE_REF: baseBranch,
+							GITHUB_BASE_SHA: baseSha,
 							GITHUB_HEAD_REF: pr?.head?.ref ?? "",
+							GITHUB_HEAD_SHA: sha,
 							GITHUB_PR_NUMBER: String(prNumber),
+							GITHUB_EVENT_ACTION: action,
+							GITHUB_PR_DRAFT: pr?.draft ? "true" : "false",
 						},
 						hasCustomEnv: false,
 						keepOnFail: Boolean(wf.keepOnFail),

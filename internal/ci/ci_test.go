@@ -887,3 +887,74 @@ jobs:
 		t.Fatal("expected invalid non-expression bool string to fail ParseWorkflow")
 	}
 }
+
+func TestRunJobPopulatesGitHubPullRequestEventContext(t *testing.T) {
+	t.Parallel()
+	workDir := t.TempDir()
+	wfYAML := `
+name: CI
+on: [pull_request]
+jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    outputs:
+      base_sha: ${{ steps.check.outputs.base_sha }}
+      head_sha: ${{ steps.check.outputs.head_sha }}
+      base_ref: ${{ steps.check.outputs.base_ref }}
+      head_ref: ${{ steps.check.outputs.head_ref }}
+      event_file_ok: ${{ steps.check.outputs.event_file_ok }}
+    steps:
+      - id: check
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          echo "base_sha=$BASE" >> "$GITHUB_OUTPUT"
+          echo "head_sha=$HEAD" >> "$GITHUB_OUTPUT"
+          echo "base_ref=$BASE_REF" >> "$GITHUB_OUTPUT"
+          echo "head_ref=$HEAD_REF" >> "$GITHUB_OUTPUT"
+          test -s "$GITHUB_EVENT_PATH" && echo "event_file_ok=true" >> "$GITHUB_OUTPUT"
+`
+	var outBuf bytes.Buffer
+	res := ExecuteJob(t.Context(), JobSpec{
+		RunID:        "ci-pr-event-test",
+		JobID:        "ci-pr-event-test/changes",
+		JobKey:       "changes",
+		Attempt:      1,
+		Repo:         "cladefs",
+		GitHubRepo:   "semistrict/cladefs",
+		Ref:          "refs/pull/52/head",
+		SHA:          "5892f9d3e086975023ac243bf9af8b1d5868f7af",
+		Event:        "pull_request",
+		Actor:        "semistrict",
+		WorkflowYAML: wfYAML,
+		WorkDir:      workDir,
+		ExtraEnv: map[string]string{
+			"GITHUB_BASE_REF":  "main",
+			"GITHUB_BASE_SHA":  "1111111111111111111111111111111111111111",
+			"GITHUB_HEAD_REF":  "feature/tla-fix",
+			"GITHUB_HEAD_SHA":  "5892f9d3e086975023ac243bf9af8b1d5868f7af",
+			"GITHUB_PR_NUMBER": "52",
+		},
+	}, &outBuf, &outBuf)
+	if res.Conclusion != "success" {
+		t.Fatalf("Conclusion = %q, err = %q, output:\n%s", res.Conclusion, res.ErrorMsg, outBuf.String())
+	}
+	if res.Outputs["base_sha"] != "1111111111111111111111111111111111111111" {
+		t.Errorf("base_sha = %q", res.Outputs["base_sha"])
+	}
+	if res.Outputs["head_sha"] != "5892f9d3e086975023ac243bf9af8b1d5868f7af" {
+		t.Errorf("head_sha = %q", res.Outputs["head_sha"])
+	}
+	if res.Outputs["base_ref"] != "main" {
+		t.Errorf("base_ref = %q", res.Outputs["base_ref"])
+	}
+	if res.Outputs["head_ref"] != "feature/tla-fix" {
+		t.Errorf("head_ref = %q", res.Outputs["head_ref"])
+	}
+	if res.Outputs["event_file_ok"] != "true" {
+		t.Errorf("event_file_ok = %q", res.Outputs["event_file_ok"])
+	}
+}

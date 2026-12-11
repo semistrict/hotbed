@@ -59,6 +59,7 @@ type JobSpec struct {
 	Ref           string                       `json:"ref"`
 	SHA           string                       `json:"sha"`
 	Event         string                       `json:"event"`
+	EventPayload  map[string]any               `json:"event_payload,omitempty"`
 	Actor         string                       `json:"actor"`
 	WorkflowYAML  string                       `json:"workflow_yaml"`
 	Matrix        map[string]any               `json:"matrix,omitempty"`
@@ -263,14 +264,24 @@ func ExecuteJob(ctx context.Context, spec JobSpec, stdout, stderr io.Writer) Job
 		}
 	}
 
-	jobEnv := buildJobEnv(spec, wf.Name, ghRepo, workDir, tempDir, toolCacheDir)
+	eventMap := buildGitHubEvent(spec, resolvedSHA)
+	eventPath := filepath.Join(tempDir, "event.json")
+	if eventBytes, merr := json.Marshal(eventMap); merr == nil {
+		_ = os.WriteFile(eventPath, eventBytes, 0o644)
+	}
+
+	jobEnv := buildJobEnv(spec, wf.Name, ghRepo, workDir, tempDir, toolCacheDir, eventPath)
 	evalData := map[string]any{
 		"github": map[string]any{
 			"repository": ghRepo,
 			"ref":        spec.Ref,
 			"ref_name":   strings.TrimPrefix(strings.TrimPrefix(spec.Ref, "refs/heads/"), "refs/tags/"),
+			"base_ref":   spec.ExtraEnv["GITHUB_BASE_REF"],
+			"head_ref":   spec.ExtraEnv["GITHUB_HEAD_REF"],
 			"sha":        resolvedSHA,
 			"event_name": spec.Event,
+			"event":      eventMap,
+			"event_path": eventPath,
 			"actor":      spec.Actor,
 			"workflow":   wf.Name,
 			"run_id":     spec.RunID,
@@ -1615,7 +1626,46 @@ func (jr *jobRunner) printf(format string, args ...any) {
 	_, _ = fmt.Fprint(jr.stdout, jr.masker.Mask(fmt.Sprintf(format, args...)))
 }
 
-func buildJobEnv(spec JobSpec, wfName, ghRepo, workDir, tempDir, toolCacheDir string) map[string]string {
+func buildGitHubEvent(spec JobSpec, resolvedSHA string) map[string]any {
+	out := map[string]any{}
+	for k, v := range spec.EventPayload {
+		out[k] = v
+	}
+	if spec.Event == "pull_request" {
+		if _, ok := out["pull_request"]; !ok {
+			prNum, _ := strconv.Atoi(spec.ExtraEnv["GITHUB_PR_NUMBER"])
+			headSHA := spec.ExtraEnv["GITHUB_HEAD_SHA"]
+			if headSHA == "" {
+				headSHA = resolvedSHA
+			}
+			action := spec.ExtraEnv["GITHUB_EVENT_ACTION"]
+			if action == "" {
+				action = "synchronize"
+			}
+			out["action"] = action
+			out["number"] = prNum
+			out["pull_request"] = map[string]any{
+				"number": prNum,
+				"draft":  spec.ExtraEnv["GITHUB_PR_DRAFT"] == "true",
+				"base": map[string]any{
+					"ref": spec.ExtraEnv["GITHUB_BASE_REF"],
+					"sha": spec.ExtraEnv["GITHUB_BASE_SHA"],
+				},
+				"head": map[string]any{
+					"ref": spec.ExtraEnv["GITHUB_HEAD_REF"],
+					"sha": headSHA,
+				},
+			}
+		}
+	} else if spec.Event == "push" && len(out) == 0 {
+		out["ref"] = spec.Ref
+		out["before"] = spec.ExtraEnv["GITHUB_EVENT_BEFORE"]
+		out["after"] = resolvedSHA
+	}
+	return out
+}
+
+func buildJobEnv(spec JobSpec, wfName, ghRepo, workDir, tempDir, toolCacheDir, eventPath string) map[string]string {
 	env := map[string]string{}
 	for _, kv := range os.Environ() {
 		if eq := strings.IndexByte(kv, '='); eq > 0 {
@@ -1637,6 +1687,7 @@ func buildJobEnv(spec JobSpec, wfName, ghRepo, workDir, tempDir, toolCacheDir st
 	env["GITHUB_REF_NAME"] = strings.TrimPrefix(strings.TrimPrefix(spec.Ref, "refs/heads/"), "refs/tags/")
 	env["GITHUB_SHA"] = spec.SHA
 	env["GITHUB_EVENT_NAME"] = spec.Event
+	env["GITHUB_EVENT_PATH"] = eventPath
 	env["GITHUB_ACTOR"] = spec.Actor
 	env["GITHUB_WORKSPACE"] = workDir
 	env["RUNNER_OS"] = runnerOS()
