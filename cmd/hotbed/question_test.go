@@ -911,6 +911,7 @@ func TestCommandsActingAsNoSessionAreRefused(t *testing.T) {
 	// (e.g. review respond, and cross-project persistent agent ls/send).
 	asUser := map[string]bool{
 		"review respond": true,
+		"review submit":  true,
 		"agent ls":       true,
 		"agent send":     true,
 	}

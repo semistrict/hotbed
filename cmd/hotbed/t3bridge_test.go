@@ -577,3 +577,112 @@ func TestT3BridgePersistentAgentRosterAndDirectMessages(t *testing.T) {
 		t.Fatalf("unexpected other archive notice:\n%s", gotArchive["thread-running"])
 	}
 }
+
+func TestT3BridgeReviewSubmitWakesThreadWithControllerDO(t *testing.T) {
+	t.Parallel()
+	c, _, _ := reviewCluster(t)
+	c.setenv("T3CODE_THREAD_ID", "thread-pr-owner")
+	c.ok(nil, "session", "start", "pr-author")
+	c.ok(nil, "review", "request", "-s", "pr-author", "--model", "gemini-4-neon", "--title", "Unified PR review wakeup")
+	c.setenv("T3CODE_THREAD_ID", "")
+
+	t3 := newBridgeTestT3()
+	t3.set("thread-pr-owner", t3bridge.ThreadState{Exists: true, Status: "completed"})
+
+	store := &t3bridge.StateStore{Path: filepath.Join(t.TempDir(), "review-e2e-state.json")}
+	bridge, err := t3bridge.New(t3bridge.Config{
+		ControllerURL: c.ctrlSrv.URL,
+		TokenFunc:     func(context.Context) (string, error) { return c.harness.Token(), nil },
+		HTTPClient:    c.cli.stream,
+		T3:            t3,
+		State:         store,
+		Debounce:      5 * time.Second,
+		PollInterval:  20 * time.Millisecond,
+		Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("t3bridge.New: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- bridge.Run(ctx) }()
+	stop1 := func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("bridge.Run: %v", err)
+		}
+	}
+	stopped := false
+	defer func() {
+		if !stopped {
+			stop1()
+		}
+	}()
+
+	c.eventually("question bridge connected", func() bool {
+		var res struct {
+			Count int `json:"count"`
+		}
+		if err := c.harness.DoJSON(context.Background(), c.doName, "GET", "/__test/inspect?kind=connectedQuestionBridges", nil, &res); err != nil {
+			return false
+		}
+		return res.Count == 1
+	})
+
+	commentsJSON := `[{"path":"a.go","line_side":"additions","start_line":2,"end_line":4,"walkthrough_step":1,"text":"Rename helper for clarity."}]`
+	c.ok(nil, "review", "submit", "1", "--as-user", "--verdict", "request_changes", "--comment", "Ready once this helper is renamed.", "--comments-json", commentsJSON)
+
+	select {
+	case w := <-t3.sentCh:
+		if w.ThreadID != "thread-pr-owner" {
+			t.Fatalf("wake thread = %q, want thread-pr-owner", w.ThreadID)
+		}
+		for _, want := range []string{
+			"PR review feedback on **#1** (Request changes)",
+			"Unified PR review wakeup",
+			"Ready once this helper is renamed.",
+			"`a.go:2-4` (step 1)",
+			"Rename helper for clarity.",
+		} {
+			if !strings.Contains(w.Message, want) {
+				t.Errorf("review wake message missing %q:\n%s", want, w.Message)
+			}
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for PR review wakeup on thread-pr-owner")
+	}
+
+	// Restart bridge with same persisted StateStore -> snapshot replay must NOT double-send.
+	stopped = true
+	stop1()
+
+	t3Restart := newBridgeTestT3()
+	t3Restart.set("thread-pr-owner", t3bridge.ThreadState{Exists: true, Status: "completed"})
+	bridge2, err := t3bridge.New(t3bridge.Config{
+		ControllerURL: c.ctrlSrv.URL,
+		TokenFunc:     func(context.Context) (string, error) { return c.harness.Token(), nil },
+		HTTPClient:    c.cli.stream,
+		T3:            t3Restart,
+		State:         store,
+		Debounce:      40 * time.Millisecond,
+		PollInterval:  20 * time.Millisecond,
+		Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("t3bridge.New (restart): %v", err)
+	}
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	done2 := make(chan error, 1)
+	go func() { done2 <- bridge2.Run(ctx2) }()
+	defer func() {
+		cancel2()
+		<-done2
+	}()
+
+	select {
+	case w := <-t3Restart.sentCh:
+		t.Fatalf("unexpected duplicate review notification after restart: %+v", w)
+	case <-time.After(250 * time.Millisecond):
+	}
+}

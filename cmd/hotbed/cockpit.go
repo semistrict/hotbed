@@ -62,6 +62,7 @@ var pages = map[protoreflect.FullName]struct{ kind, key protoreflect.Name }{
 	fullName(&pb.PersistentAgent{}):  {"agents", "id"},
 	fullName(&pb.Question{}):          {"questions", "id"},
 	fullName(&pb.Review{}):            {"reviews", "id"},
+	fullName(&pb.ReviewBatch{}):       {"reviews", "review_id"},
 	fullName(&pb.ReviewWalkthrough{}): {"reviews", "review_id"},
 	fullName(&pb.BoardMessage{}):      {"board", "id"},
 }

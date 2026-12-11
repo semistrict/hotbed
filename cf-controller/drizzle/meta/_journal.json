@@ -330,6 +330,13 @@
 			"when": 1797014661635,
 			"tag": "0046_illegal_tinkerer",
 			"breakpoints": true
+		},
+		{
+			"idx": 47,
+			"version": "6",
+			"when": 1797018639555,
+			"tag": "0047_aberrant_lionheart",
+			"breakpoints": true
 		}
 	]
 }

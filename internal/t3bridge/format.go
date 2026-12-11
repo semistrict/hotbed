@@ -508,3 +508,146 @@ func FormatDirectAgentMessages(msgs []*AgentMessageDelivery) string {
 	}
 	return b.String()
 }
+
+func reviewVerdictLabel(v pb.ReviewVerdict) string {
+	switch v {
+	case pb.ReviewVerdict_REVIEW_VERDICT_APPROVE:
+		return "Approved"
+	case pb.ReviewVerdict_REVIEW_VERDICT_REQUEST_CHANGES:
+		return "Request changes"
+	default:
+		return "Comment"
+	}
+}
+
+func reviewQuickLabel(q pb.QuickResponse) string {
+	switch q {
+	case pb.QuickResponse_QUICK_RESPONSE_VERIFY:
+		return "verify"
+	case pb.QuickResponse_QUICK_RESPONSE_FIX_IF_VERIFIED:
+		return "fix if verified"
+	case pb.QuickResponse_QUICK_RESPONSE_FILE_ISSUE:
+		return "file issue"
+	case pb.QuickResponse_QUICK_RESPONSE_WONT_FIX:
+		return "won't fix"
+	default:
+		return ""
+	}
+}
+
+func reviewCommentAnchor(ev *pb.ReviewEvent) string {
+	if ev.GetFindingId() != 0 {
+		return fmt.Sprintf("Finding #%d", ev.GetFindingId())
+	}
+	if p := strings.TrimSpace(ev.GetPath()); p != "" {
+		loc := p
+		if ev.GetStartLine() > 0 {
+			if ev.GetEndLine() > ev.GetStartLine() {
+				loc = fmt.Sprintf("%s:%d-%d", p, ev.GetStartLine(), ev.GetEndLine())
+			} else {
+				loc = fmt.Sprintf("%s:%d", p, ev.GetStartLine())
+			}
+		}
+		var ctx []string
+		if ev.GetLineSide() == "deletions" {
+			ctx = append(ctx, "old")
+		}
+		if ev.GetWalkthroughStep() > 0 {
+			ctx = append(ctx, fmt.Sprintf("step %d", ev.GetWalkthroughStep()))
+		}
+		if len(ctx) > 0 {
+			return fmt.Sprintf("`%s` (%s)", loc, strings.Join(ctx, ", "))
+		}
+		return fmt.Sprintf("`%s`", loc)
+	}
+	if ev.GetWalkthroughStep() > 0 {
+		if h := strings.TrimSpace(ev.GetHunkId()); h != "" {
+			return fmt.Sprintf("Step %d (`%s`)", ev.GetWalkthroughStep(), h)
+		}
+		return fmt.Sprintf("Step %d", ev.GetWalkthroughStep())
+	}
+	if h := strings.TrimSpace(ev.GetHunkId()); h != "" {
+		return fmt.Sprintf("Hunk `%s`", h)
+	}
+	return "General"
+}
+
+// FormatReviewBatchMessage formats one or more submitted PR review batches
+// (verdict, overall comment, and inline comments) into a clear, actionable
+// wake message for the owning T3 Code thread.
+func FormatReviewBatchMessage(deliveries []*ReviewDelivery) string {
+	ordered := slices.Clone(deliveries)
+	slices.SortFunc(ordered, func(a, c *ReviewDelivery) int {
+		return cmp.Compare(a.Batch.GetId(), c.Batch.GetId())
+	})
+
+	var b strings.Builder
+	if len(ordered) == 1 {
+		rb := ordered[0].Batch
+		title := strings.TrimSpace(rb.GetReviewTitle())
+		verdict := reviewVerdictLabel(rb.GetVerdict())
+		if title != "" {
+			fmt.Fprintf(&b, "[Hotbed] PR review feedback on **#%d** (%s) — %s\n\n", rb.GetReviewId(), verdict, sanitizeTagLine(title, 120))
+		} else {
+			fmt.Fprintf(&b, "[Hotbed] PR review feedback on **#%d** (%s)\n\n", rb.GetReviewId(), verdict)
+		}
+	} else {
+		fmt.Fprintf(&b, "[Hotbed] %d PR review feedback submissions:\n\n", len(ordered))
+	}
+
+	reviewIDs := make([]int32, 0, len(ordered))
+	seenReview := map[int32]bool{}
+	for i, d := range ordered {
+		if i > 0 {
+			b.WriteString("\n---\n\n")
+		}
+		rb := d.Batch
+		if !seenReview[rb.GetReviewId()] {
+			seenReview[rb.GetReviewId()] = true
+			reviewIDs = append(reviewIDs, rb.GetReviewId())
+		}
+		if len(ordered) > 1 {
+			title := strings.TrimSpace(rb.GetReviewTitle())
+			verdict := reviewVerdictLabel(rb.GetVerdict())
+			if title != "" {
+				fmt.Fprintf(&b, "### Review #%d (%s) — %s\n\n", rb.GetReviewId(), verdict, sanitizeTagLine(title, 120))
+			} else {
+				fmt.Fprintf(&b, "### Review #%d (%s)\n\n", rb.GetReviewId(), verdict)
+			}
+		}
+		if u := strings.TrimSpace(rb.GetCockpitUrl()); u != "" {
+			fmt.Fprintf(&b, "**Review:** %s\n", u)
+		}
+		if body := strings.TrimSpace(rb.GetBody()); body != "" {
+			fmt.Fprintf(&b, "\n**Overall comment:**\n%s\n", body)
+		}
+		if comments := rb.GetComments(); len(comments) > 0 {
+			fmt.Fprintf(&b, "\n**Inline comments (%d):**\n", len(comments))
+			for _, ev := range comments {
+				anchor := reviewCommentAnchor(ev)
+				var textParts []string
+				if q := reviewQuickLabel(ev.GetQuick()); q != "" {
+					textParts = append(textParts, "["+q+"]")
+				}
+				if t := strings.TrimSpace(ev.GetText()); t != "" {
+					textParts = append(textParts, t)
+				}
+				text := strings.Join(textParts, " ")
+				if text == "" {
+					text = "(empty)"
+				}
+				// Indent multi-line comment bodies cleanly under the bullet.
+				text = strings.ReplaceAll(text, "\n", "\n  ")
+				fmt.Fprintf(&b, "- %s: %s\n", anchor, text)
+			}
+		}
+	}
+
+	b.WriteString("\nPlease review and address this feedback.")
+	if len(reviewIDs) == 1 {
+		fmt.Fprintf(&b, " Inspect full thread with `hotbed review responses %d` or reply with `hotbed review respond %d \"...\"`.\n", reviewIDs[0], reviewIDs[0])
+	} else {
+		b.WriteByte('\n')
+	}
+	return b.String()
+}

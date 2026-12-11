@@ -23,6 +23,7 @@ import {
 	ReviewState,
 	ReviewStateSchema,
 	ReviewUpdate_What,
+	ReviewVerdict,
 	StampSchema,
 	type AddFindingsRequest,
 	type DecideFindingsRequest,
@@ -1094,30 +1095,34 @@ export function createReviewService(
 				startLine,
 				endLine,
 			});
-			const { event: saved, notifiedSessions } = ctrl.store.reviews.addResponse(
-				ev,
-				req.after,
-				(r, f) => {
-					inProject("review", r.id, r.project, project, by);
-					if (f?.decision === FindingDecision.FIXED) {
-						throw hotbedError(
-							ErrorCode.Conflict,
-							`finding ${f.id} is fixed, in ${f.fix?.commit ?? ""}: it is handled, and takes no more responses`,
-						).withSuggestion(
-							`hotbed review reopen ${r.id} ${f.id}, if the fix did not hold; or respond to the review as a whole`,
-						);
-					}
-					if (f?.decision === FindingDecision.DEFERRED && f.boardTaskId > 0n) {
-						throw hotbedError(
-							ErrorCode.Conflict,
-							`finding ${f.id} was filed as board issue #${f.boardTaskId}: comment on the board issue instead`,
-						).withSuggestion(`hotbed board reply ${f.boardTaskId} "..."`);
-					}
-					ev.by = enrichImplementerStamp(r, by);
-				},
-			);
+			const publicOrigin = ctrl.store.meta.get("public_origin") ?? "";
+			const {
+				event: saved,
+				notifiedSessions,
+				bridgeNotice,
+			} = ctrl.store.reviews.addResponse(ev, req.after, publicOrigin, (r, f) => {
+				inProject("review", r.id, r.project, project, by);
+				if (f?.decision === FindingDecision.FIXED) {
+					throw hotbedError(
+						ErrorCode.Conflict,
+						`finding ${f.id} is fixed, in ${f.fix?.commit ?? ""}: it is handled, and takes no more responses`,
+					).withSuggestion(
+						`hotbed review reopen ${r.id} ${f.id}, if the fix did not hold; or respond to the review as a whole`,
+					);
+				}
+				if (f?.decision === FindingDecision.DEFERRED && f.boardTaskId > 0n) {
+					throw hotbedError(
+						ErrorCode.Conflict,
+						`finding ${f.id} was filed as board issue #${f.boardTaskId}: comment on the board issue instead`,
+					).withSuggestion(`hotbed board reply ${f.boardTaskId} "..."`);
+				}
+				ev.by = enrichImplementerStamp(r, by);
+			});
 			for (const sid of notifiedSessions) {
 				ctrl.sessionWakes.wake(sid);
+			}
+			if (bridgeNotice) {
+				ctrl.questionBridge?.broadcastReview(bridgeNotice);
 			}
 			return saved;
 		},
@@ -1187,6 +1192,103 @@ export function createReviewService(
 
 		getWalkthrough(req) {
 			return ctrl.store.reviews.getWalkthrough(req.reviewId);
+		},
+
+		submitReviewComments(req, ctx) {
+			const verdict =
+				req.verdict === ReviewVerdict.UNSPECIFIED ? ReviewVerdict.COMMENT : req.verdict;
+			const body = req.body.trim();
+			if (!body && req.comments.length === 0 && verdict === ReviewVerdict.COMMENT) {
+				throw hotbedError(
+					ErrorCode.InvalidArgs,
+					"a review submission needs an overall comment, at least one inline comment, or an approve/request_changes verdict",
+				);
+			}
+			const commentEvents = req.comments.map((c, idx) => {
+				if (c.quick === QuickResponse.UNSPECIFIED && !c.text.trim()) {
+					throw hotbedError(
+						ErrorCode.InvalidArgs,
+						`comment #${idx + 1} needs a comment text or quick response`,
+					);
+				}
+				if (c.quick !== QuickResponse.UNSPECIFIED && c.findingId === 0) {
+					throw hotbedError(
+						ErrorCode.InvalidArgs,
+						`comment #${idx + 1}: quick response requires finding_id`,
+					);
+				}
+				if (c.walkthroughStep < 0) {
+					throw hotbedError(ErrorCode.InvalidArgs, "walkthrough step must be >= 0");
+				}
+				const lineSide = c.lineSide.trim();
+				if (lineSide && lineSide !== "additions" && lineSide !== "deletions") {
+					throw hotbedError(
+						ErrorCode.InvalidArgs,
+						`line_side must be "additions" or "deletions", got "${lineSide}"`,
+					);
+				}
+				if (c.startLine < 0 || c.endLine < 0) {
+					throw hotbedError(ErrorCode.InvalidArgs, "line numbers must be >= 0");
+				}
+				const startLine = c.startLine;
+				const endLine = startLine > 0 && c.endLine === 0 ? startLine : c.endLine;
+				if (endLine > 0 && endLine < startLine) {
+					throw hotbedError(
+						ErrorCode.InvalidArgs,
+						`end_line (${endLine}) must be >= start_line (${startLine})`,
+					);
+				}
+				return create(ReviewEventSchema, {
+					reviewId: req.reviewId,
+					findingId: c.findingId,
+					quick: c.quick,
+					text: c.text.trim(),
+					walkthroughStep: c.walkthroughStep,
+					hunkId: c.hunkId.trim(),
+					path: c.path.trim(),
+					lineSide: lineSide || (startLine > 0 ? "additions" : ""),
+					startLine,
+					endLine,
+				});
+			});
+
+			const { by, project } = ctrl.makeStamp(getCaller(ctx.values), {
+				sessionId: req.sessionId,
+				actorKind: req.actorKind,
+				reason: "",
+				model: req.model,
+				subagent: req.subagent,
+				t3codeThreadId: req.t3codeThreadId,
+			});
+
+			const publicOrigin = ctrl.store.meta.get("public_origin") ?? "";
+			const { batch, notice, notifiedSessions } = ctrl.store.reviews.submitReviewBatch(
+				req.reviewId,
+				verdict,
+				body,
+				commentEvents,
+				by,
+				publicOrigin,
+				(r, getFinding) => {
+					inProject("review", r.id, r.project, project, by);
+					for (const ce of commentEvents) {
+						if (ce.findingId === 0) continue;
+						const f = getFinding(ce.findingId);
+						if (f.decision === FindingDecision.FIXED) {
+							throw hotbedError(
+								ErrorCode.Conflict,
+								`finding ${f.id} is fixed: it takes no more responses`,
+							);
+						}
+					}
+					return enrichImplementerStamp(r, by);
+				},
+			);
+			for (const sid of notifiedSessions) {
+				ctrl.sessionWakes.wake(sid);
+			}
+			ctrl.questionBridge?.broadcastReview(notice);
+			return batch;
 		},
 	};
 }

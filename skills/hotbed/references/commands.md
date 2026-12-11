@@ -1008,6 +1008,23 @@ Fetch the narrative PR walkthrough attached to a review.
 | --- | --- | --- |
 | `ID` |  | The review's number. |
 
+### `hotbed review submit ID`
+
+Submit a batched PR review (optional verdict, optional overall comment, and any number of pending line/hunk/step/finding comments) atomically, notifying both the owning T3 Code thread (via hotbed daemon / t3bridge) and active sessions (via hotbed poll).
+
+*MCP tool: `review_submit` · uses `-s/--session`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `ID` |  | The review's number. |
+| `--verdict` |  | Overall review verdict (comment, request_changes, approve). |
+| `--comment` |  | Overall review comment / summary (optional when inline comments or a verdict are given). |
+| `--comments-json` |  | Local CLI/MCP: JSON array of ReviewCommentInput objects to submit in one batch. |
+| `--comments-file` |  | Read `--comments-json` from this file (`-` for stdin). |
+| `--as-user` |  | Explicitly mark USER vs AGENT; --as-user records the review as the human user's. |
+| `--model` | `HOTBED_MODEL` |  |
+| `--subagent` |  |  |
+
 ## `auth`
 
 Manage centralized GitHub and Cloudflare credentials on the controller.

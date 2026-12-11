@@ -534,6 +534,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 				message,
 				() => this.store.questions.t3Outbox(),
 				() => this.store.agents.recentMessagesForBridge(this.ctrl.now() - 24 * 3600_000, 50),
+				() => this.store.reviews.recentBatchesForBridge(this.ctrl.now() - 24 * 3600_000, 50),
 			);
 			return;
 		}
@@ -1099,6 +1100,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			},
 			this.store.questions.t3Outbox(),
 			this.store.agents.recentMessagesForBridge(this.ctrl.now() - 24 * 3600_000, 50),
+			this.store.reviews.recentBatchesForBridge(this.ctrl.now() - 24 * 3600_000, 50),
 		);
 		return new Response(null, { status: 101, webSocket: pair[0] });
 	}

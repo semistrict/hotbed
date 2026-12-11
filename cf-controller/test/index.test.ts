@@ -68,6 +68,8 @@ import {
 	ResourcesSchema,
 	ReviewService,
 	ReviewState,
+	ReviewUpdate_What,
+	ReviewVerdict,
 	RunCommandRequestSchema,
 	ScheduledCommandSchema,
 	ScheduleService,
@@ -5257,5 +5259,148 @@ describe("workspace setup revisions", () => {
 		await expect(
 			owner.cluster.deleteStep({ project: "proj-reposteps", name: "05-central" }),
 		).rejects.toThrow(/cluster config repo at projects\/proj-reposteps\/steps\/05-central\.sh/);
+	});
+
+	it("submits batched PR review comments, delivers unified ReviewUpdate via poll, and broadcasts over /ws/questions", async () => {
+		const owner = ownerClients();
+		const sessId = "pr-review-sess";
+		const threadId = "t3-thread-pr-review-1";
+
+		await owner.cluster.addProject({ name: "proj-pr-batch" });
+		await owner.sessions.startSession({
+			id: sessId,
+			project: "proj-pr-batch",
+			model: "gemini-4-neon",
+			t3codeThreadId: threadId,
+		});
+
+		const rev = await owner.reviews.requestReview({
+			sessionId: sessId,
+			title: "PR walkthrough batch review",
+			base: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+			model: "gemini-4-neon",
+			t3codeThreadId: threadId,
+		});
+
+		const qRes = await SELF.fetch("https://controller.test/ws/questions", {
+			headers: {
+				Upgrade: "websocket",
+				Authorization: `Bearer ${OWNER_TOKEN}`,
+				"X-Hotbed-Host": "ramon-mac",
+			},
+		});
+		expect(qRes.status).toBe(101);
+		const qws = qRes.webSocket!;
+		qws.accept();
+
+		type ReviewBridgeFrame = {
+			type: "review";
+			review: {
+				batch: {
+					id: string;
+					reviewId: number;
+					verdict: string;
+					body: string;
+					comments: Array<{ path?: string; startLine?: number; endLine?: number; text: string }>;
+				};
+				targetT3codeThreadIds: string[];
+			};
+		};
+		const reviewFrames: ReviewBridgeFrame[] = [];
+		qws.addEventListener("message", (ev) => {
+			const raw = typeof ev.data === "string" ? ev.data : new TextDecoder().decode(ev.data);
+			const parsed = JSON.parse(raw) as { type?: string };
+			if (parsed.type === "review") {
+				reviewFrames.push(parsed as ReviewBridgeFrame);
+			}
+		});
+
+		try {
+			const batch = await owner.reviews.submitReviewComments({
+				reviewId: rev.id,
+				verdict: ReviewVerdict.REQUEST_CHANGES,
+				body: "Overall looks great — please address the two inline items.",
+				actorKind: ActorKind.USER,
+				comments: [
+					{
+						path: "ui/src/pages/Review.tsx",
+						lineSide: "additions",
+						startLine: 40,
+						endLine: 44,
+						walkthroughStep: 1,
+						hunkId: "H1",
+						text: "Avoid resetting scroll on search update.",
+					},
+					{
+						walkthroughStep: 2,
+						text: "Can we share this helper across views?",
+					},
+				],
+			});
+
+			expect(batch.id).toBeGreaterThan(0n);
+			expect(batch.reviewId).toBe(rev.id);
+			expect(batch.verdict).toBe(ReviewVerdict.REQUEST_CHANGES);
+			expect(batch.comments).toHaveLength(2);
+			expect(batch.t3codeThreadId).toBe(threadId);
+
+			// 1. Live /ws/questions broadcast delivered to the Mac daemon bridge.
+			await new Promise((r) => setTimeout(r, 25));
+			expect(reviewFrames).toHaveLength(1);
+			expect(reviewFrames[0].review.targetT3codeThreadIds).toEqual([threadId]);
+			expect(reviewFrames[0].review.batch.reviewId).toBe(rev.id);
+			expect(reviewFrames[0].review.batch.verdict).toBe("REVIEW_VERDICT_REQUEST_CHANGES");
+			expect(reviewFrames[0].review.batch.comments).toHaveLength(2);
+
+			// 2. Unified delivery via hotbed poll (SessionService.Poll).
+			const polled = await owner.sessions.poll({ sessionId: sessId, timeoutSeconds: 1 });
+			const reviewEv = polled.events.find(
+				(e) =>
+					e.event.case === "review" &&
+					e.event.value.what === ReviewUpdate_What.RESPONDED &&
+					e.event.value.batch !== undefined,
+			);
+			expect(reviewEv).toBeDefined();
+			if (reviewEv?.event.case === "review") {
+				expect(reviewEv.event.value.reviewId).toBe(rev.id);
+				expect(reviewEv.event.value.batch?.verdict).toBe(ReviewVerdict.REQUEST_CHANGES);
+				expect(reviewEv.event.value.batch?.comments).toHaveLength(2);
+			}
+
+			// 3. Reconnect snapshot includes recent reviewBatches so a restarting daemon catches up.
+			const qRes2 = await SELF.fetch("https://controller.test/ws/questions", {
+				headers: {
+					Upgrade: "websocket",
+					Authorization: `Bearer ${OWNER_TOKEN}`,
+					"X-Hotbed-Host": "ramon-mac",
+				},
+			});
+			expect(qRes2.status).toBe(101);
+			const qws2 = qRes2.webSocket!;
+			qws2.accept();
+			const snap = await new Promise<{
+				type: string;
+				reviewBatches?: Array<{ batch?: { reviewId?: number }; targetT3codeThreadIds?: string[] }>;
+			}>((resolve) => {
+				qws2.addEventListener(
+					"message",
+					(ev) => {
+						const raw = typeof ev.data === "string" ? ev.data : new TextDecoder().decode(ev.data);
+						resolve(JSON.parse(raw));
+					},
+					{ once: true },
+				);
+			});
+			expect(snap.type).toBe("snapshot");
+			expect(
+				snap.reviewBatches?.some(
+					(rb) => rb.batch?.reviewId === rev.id && rb.targetT3codeThreadIds?.includes(threadId),
+				),
+			).toBe(true);
+			qws2.close(1000, "done");
+		} finally {
+			qws.close(1000, "test done");
+		}
 	});
 });

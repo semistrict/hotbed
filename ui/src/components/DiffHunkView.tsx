@@ -7,7 +7,9 @@ import {
   ChevronDown,
   ChevronRight,
   MessageSquarePlus,
+  Pencil,
   Sparkles,
+  Trash2,
   X,
 } from "lucide-react";
 import { useCallback, useMemo, useState } from "react";
@@ -26,6 +28,12 @@ import {
   type ReviewEvent,
   type StepHunk,
 } from "../api";
+import {
+  pendingHunkComments,
+  pendingLineCommentsForHunk,
+  type NewPendingReviewComment,
+  type PendingReviewComment,
+} from "../lib/pendingReview";
 import {
   filterKindLabel,
   findingsForHunk,
@@ -76,6 +84,7 @@ type DraftLineComment = {
 type DiffAnnotationData =
   | { readonly kind: "finding"; readonly finding: Finding }
   | { readonly kind: "comment"; readonly event: ReviewEvent }
+  | { readonly kind: "pending"; readonly comment: PendingReviewComment }
   | { readonly kind: "composer"; readonly draft: DraftLineComment };
 
 export interface DiffHunkViewProps {
@@ -92,11 +101,15 @@ export interface DiffHunkViewProps {
   hunkSteps?: ReadonlyMap<string, readonly FileStepRef[]>;
   findings: readonly Finding[];
   events: readonly ReviewEvent[];
+  pendingComments?: readonly PendingReviewComment[];
   now: number;
   /** Start collapsed (used for noisy generated/large hunks inside Other changes). */
   defaultCollapsed?: boolean;
   /** Unified or side-by-side split layout in @pierre/diffs. */
   diffStyle?: DiffLayoutStyle;
+  onAddPending?: (input: NewPendingReviewComment) => void;
+  onUpdatePending?: (id: string, text: string) => void;
+  onDeletePending?: (id: string) => void;
   onJumpStep?: (stepIndex: number) => void;
   onJumpFinding?: (findingId: number) => void;
 }
@@ -110,9 +123,13 @@ export function DiffHunkView({
   hunkSteps,
   findings,
   events,
+  pendingComments = [],
   now,
   defaultCollapsed = false,
   diffStyle = "unified",
+  onAddPending,
+  onUpdatePending,
+  onDeletePending,
   onJumpStep,
   onJumpFinding,
 }: DiffHunkViewProps) {
@@ -156,7 +173,18 @@ export function DiffHunkView({
     [events, stepIndex, hunk.id],
   );
 
-  const totalCommentCount = lineComments.length + hunkComments.length;
+  const pendingLine = useMemo(
+    () => pendingLineCommentsForHunk(pendingComments, hunk, slice),
+    [pendingComments, hunk, slice?.lineStart, slice?.lineEnd],
+  );
+
+  const pendingHunk = useMemo(
+    () => pendingHunkComments(pendingComments, stepIndex, hunk.id),
+    [pendingComments, stepIndex, hunk.id],
+  );
+
+  const totalCommentCount =
+    lineComments.length + hunkComments.length + pendingLine.length + pendingHunk.length;
 
   const handleGutterUtilityClick = useCallback((range: SelectedLineRange) => {
     const startLine = Math.min(range.start, range.end);
@@ -195,6 +223,20 @@ export function DiffHunkView({
       }
     }
 
+    for (const pc of pendingLine) {
+      const preferredSide: "additions" | "deletions" =
+        pc.lineSide === "deletions" ? "deletions" : "additions";
+      const targetLine = pc.endLine >= pc.startLine && pc.endLine > 0 ? pc.endLine : pc.startLine;
+      const anchor = resolveAnchorLineInHunk(hunk, slice, preferredSide, targetLine);
+      if (anchor) {
+        out.push({
+          side: anchor.side,
+          lineNumber: anchor.lineNumber,
+          metadata: { kind: "pending", comment: pc },
+        });
+      }
+    }
+
     if (draftComment) {
       out.push({
         side: draftComment.side,
@@ -204,7 +246,7 @@ export function DiffHunkView({
     }
 
     return out;
-  }, [matchedFindings, lineComments, draftComment, hunk, slice?.lineStart, slice?.lineEnd]);
+  }, [matchedFindings, lineComments, pendingLine, draftComment, hunk, slice?.lineStart, slice?.lineEnd]);
 
   const diffOptions = useMemo(
     () => ({
@@ -304,6 +346,22 @@ export function DiffHunkView({
         );
       }
 
+      if (data.kind === "pending") {
+        const pc = data.comment;
+        const lineLabel =
+          pc.endLine > pc.startLine ? `L${pc.startLine}–${pc.endLine}` : `L${pc.startLine}`;
+        return (
+          <div className="my-1.5 px-3 font-sans">
+            <PendingCommentCard
+              comment={pc}
+              lineLabel={`${lineLabel}${pc.lineSide === "deletions" ? " (old)" : ""}`}
+              onUpdate={onUpdatePending}
+              onDelete={onDeletePending}
+            />
+          </div>
+        );
+      }
+
       const { draft } = data;
       const rangeLabel =
         draft.endLine > draft.startLine
@@ -316,7 +374,9 @@ export function DiffHunkView({
               <span className="font-mono text-[11px] text-foreground">
                 Comment on <strong className="font-semibold text-primary">{rangeLabel}</strong>
                 {draft.side === "deletions" ? " (old)" : ""}
-                <span className="ml-2 text-[10px] text-faint">delivered via hotbed poll</span>
+                <span className="ml-2 text-[10px] text-faint">
+                  {onAddPending ? "staged until Finish review" : "wakes T3 thread & hotbed poll"}
+                </span>
               </span>
               <button
                 type="button"
@@ -338,6 +398,21 @@ export function DiffHunkView({
               lineSide={draft.side}
               startLine={draft.startLine}
               endLine={draft.endLine}
+              pendingCount={pendingComments.length}
+              onAddPending={
+                onAddPending
+                  ? (text) =>
+                      onAddPending({
+                        text,
+                        walkthroughStep: stepIndex,
+                        hunkId: hunk.id,
+                        path: hunk.path,
+                        lineSide: draft.side,
+                        startLine: draft.startLine,
+                        endLine: draft.endLine,
+                      })
+                  : undefined
+              }
               autoFocus
               placeholder={`Leave a comment on ${rangeLabel} for the agent…`}
               onCancel={() => {
@@ -353,7 +428,19 @@ export function DiffHunkView({
         </div>
       );
     },
-    [base, hunk.id, hunk.path, now, onJumpFinding, reviewId, stepIndex],
+    [
+      base,
+      hunk.id,
+      hunk.path,
+      now,
+      onAddPending,
+      onDeletePending,
+      onJumpFinding,
+      onUpdatePending,
+      pendingComments.length,
+      reviewId,
+      stepIndex,
+    ],
   );
 
   return (
@@ -517,7 +604,7 @@ export function DiffHunkView({
       )}
 
       {/* Hunk-level Comments & Composer (for comments not anchored to a specific line) */}
-      {(hunkComments.length > 0 || commentOpen) && (
+      {(hunkComments.length > 0 || pendingHunk.length > 0 || commentOpen) && (
         <div className="space-y-2.5 border-t border-border bg-muted/25 px-3 py-2.5">
           {hunkComments.length > 0 && (
             <ol className="space-y-2 border-l-2 border-primary/40 pl-3">
@@ -533,12 +620,39 @@ export function DiffHunkView({
               ))}
             </ol>
           )}
+          {pendingHunk.length > 0 && (
+            <div className="space-y-2">
+              {pendingHunk.map((pc) => (
+                <PendingCommentCard
+                  key={pc.id}
+                  comment={pc}
+                  onUpdate={onUpdatePending}
+                  onDelete={onDeletePending}
+                />
+              ))}
+            </div>
+          )}
           {commentOpen && (
             <InlineCommentComposer
               reviewId={reviewId}
               stepIndex={stepIndex}
               hunkId={hunk.id}
               path={hunk.path}
+              pendingCount={pendingComments.length}
+              onAddPending={
+                onAddPending
+                  ? (text) =>
+                      onAddPending({
+                        text,
+                        walkthroughStep: stepIndex,
+                        hunkId: hunk.id,
+                        path: hunk.path,
+                        lineSide: "",
+                        startLine: 0,
+                        endLine: 0,
+                      })
+                  : undefined
+              }
               placeholder={`Comment on ${base} (${hunk.id}) for the agent…`}
               onCancel={() => setCommentOpen(false)}
               onSubmitted={() => setCommentOpen(false)}
@@ -550,6 +664,105 @@ export function DiffHunkView({
   );
 }
 
+export function PendingCommentCard({
+  comment,
+  lineLabel,
+  onUpdate,
+  onDelete,
+}: {
+  comment: PendingReviewComment;
+  lineLabel?: string;
+  onUpdate?: (id: string, text: string) => void;
+  onDelete?: (id: string) => void;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(comment.text);
+
+  const saveEdit = () => {
+    const trimmed = draft.trim();
+    if (!trimmed) return;
+    onUpdate?.(comment.id, trimmed);
+    setEditing(false);
+  };
+
+  return (
+    <div className="rounded-lg border border-warning/45 border-l-3 border-l-warning bg-warning/5 px-3 py-2 text-[12.5px] shadow-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Badge
+            variant="outline"
+            className="h-auto rounded border-warning/50 bg-warning/15 px-1.5 py-0.5 font-mono text-[10px] font-medium text-warning-ink"
+          >
+            Pending
+          </Badge>
+          {lineLabel && (
+            <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+              {lineLabel}
+            </span>
+          )}
+          <span className="font-mono text-[10px] text-faint">not sent until Finish review</span>
+        </div>
+        {!editing && (
+          <div className="flex items-center gap-1">
+            {onUpdate && (
+              <button
+                type="button"
+                onClick={() => {
+                  setDraft(comment.text);
+                  setEditing(true);
+                }}
+                className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
+                title="Edit pending comment"
+              >
+                <Pencil className="size-3" />
+              </button>
+            )}
+            {onDelete && (
+              <button
+                type="button"
+                onClick={() => onDelete(comment.id)}
+                className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-critical"
+                title="Remove pending comment"
+              >
+                <Trash2 className="size-3" />
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+      {editing ? (
+        <div className="mt-2 space-y-1.5">
+          <Textarea
+            rows={2}
+            autoFocus
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && draft.trim() !== "") {
+                e.preventDefault();
+                saveEdit();
+              } else if (e.key === "Escape") {
+                setEditing(false);
+              }
+            }}
+            className="min-h-14 bg-background/90 text-[12px]"
+          />
+          <div className="flex items-center gap-2">
+            <Button type="button" size="sm" disabled={draft.trim() === ""} onClick={saveEdit} className="h-7 text-[11px]">
+              Save
+            </Button>
+            <Button type="button" size="sm" variant="ghost" onClick={() => setEditing(false)} className="h-7 text-[11px]">
+              Cancel
+            </Button>
+          </div>
+        </div>
+      ) : (
+        <Markdown className="mt-1 leading-relaxed text-foreground">{comment.text}</Markdown>
+      )}
+    </div>
+  );
+}
+
 export function InlineCommentComposer({
   reviewId,
   stepIndex,
@@ -558,6 +771,8 @@ export function InlineCommentComposer({
   lineSide = "",
   startLine = 0,
   endLine = 0,
+  pendingCount = 0,
+  onAddPending,
   autoFocus = false,
   placeholder,
   onCancel,
@@ -570,6 +785,8 @@ export function InlineCommentComposer({
   lineSide?: "additions" | "deletions" | "";
   startLine?: number;
   endLine?: number;
+  pendingCount?: number;
+  onAddPending?: (text: string) => void;
   autoFocus?: boolean;
   placeholder: string;
   onCancel?: () => void;
@@ -603,6 +820,18 @@ export function InlineCommentComposer({
       ]),
   });
 
+  const handlePrimary = () => {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    if (onAddPending) {
+      onAddPending(trimmed);
+      setText("");
+      onSubmitted?.();
+      return;
+    }
+    if (!send.isPending) send.mutate();
+  };
+
   return (
     <div className="space-y-1.5">
       <Textarea
@@ -611,30 +840,51 @@ export function InlineCommentComposer({
         value={text}
         onChange={(e) => setText(e.target.value)}
         onKeyDown={(e) => {
-          if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && text.trim() !== "" && !send.isPending) {
+          if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && text.trim() !== "") {
             e.preventDefault();
-            send.mutate();
+            handlePrimary();
           }
         }}
         placeholder={placeholder}
         className="min-h-14 bg-background/80 text-[12px] placeholder:text-faint"
       />
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <Button
           type="button"
           size="sm"
           disabled={text.trim() === "" || send.isPending}
-          onClick={() => send.mutate()}
+          onClick={handlePrimary}
           className="h-7 text-[11.5px]"
         >
-          {send.isPending ? "Sending…" : "Send comment"}
+          {onAddPending
+            ? pendingCount > 0
+              ? "Add review comment"
+              : "Start a review"
+            : send.isPending
+              ? "Sending…"
+              : "Send comment"}
         </Button>
+        {onAddPending && (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={text.trim() === "" || send.isPending}
+            onClick={() => send.mutate()}
+            className="h-7 text-[11.5px]"
+            title="Send immediately as a standalone comment (wakes T3 thread right away)"
+          >
+            {send.isPending ? "Posting…" : "Post single comment"}
+          </Button>
+        )}
         {onCancel && (
           <Button type="button" size="sm" variant="ghost" onClick={onCancel} className="h-7 text-[11.5px]">
             Cancel
           </Button>
         )}
-        <span className="hidden font-mono text-[10px] text-faint sm:inline">⌘↵ to send</span>
+        <span className="hidden font-mono text-[10px] text-faint sm:inline">
+          ⌘↵ {onAddPending ? "to add" : "to send"}
+        </span>
         {send.error && <span className="font-mono text-[11px] text-critical">{String(send.error)}</span>}
       </div>
     </div>

@@ -5,6 +5,8 @@ import {
 	FindingSeverity,
 	QuickResponse,
 	QuickResponseSchema,
+	ReviewBatchSchema,
+	ReviewBridgeNoticeSchema,
 	ReviewEventSchema,
 	ReviewerSchema,
 	ReviewerState,
@@ -13,11 +15,14 @@ import {
 	ReviewStateSchema,
 	ReviewUpdate_What,
 	ReviewUpdateSchema,
+	ReviewVerdict,
 	ReviewWalkthroughSchema,
 	SessionEventSchema,
 	StampSchema,
 	type Finding,
 	type Review,
+	type ReviewBatch,
+	type ReviewBridgeNotice,
 	type ReviewEvent,
 	type ReviewWalkthrough,
 	type Stamp,
@@ -140,6 +145,7 @@ export class ReviewStore {
 		reviewId: number,
 		detail: string,
 		response?: ReviewEvent,
+		batch?: ReviewBatch,
 	): void {
 		this.sessions.tell(
 			session,
@@ -152,10 +158,114 @@ export class ReviewStore {
 						what,
 						reviewId,
 						...(response ? { response: clone(ReviewEventSchema, response) } : {}),
+						...(batch ? { batch: clone(ReviewBatchSchema, batch) } : {}),
 					}),
 				},
 			}),
 		);
+	}
+
+	private resolveNotificationTargets(
+		r: Review,
+		authorSession: string,
+	): { threadIds: string[]; sessions: string[] } {
+		const threadIds = new Set<string>();
+		const sessionCandidates = new Set<string>();
+		const targets = new Set<string>();
+
+		const requester = r.requested?.session ?? "";
+		if (requester) {
+			sessionCandidates.add(requester);
+			if (requester !== authorSession) targets.add(requester);
+		}
+		if (r.requested?.t3codeThreadId) threadIds.add(r.requested.t3codeThreadId);
+		if (r.implementer?.t3codeThreadId) threadIds.add(r.implementer.t3codeThreadId);
+		if (r.implementer?.session) sessionCandidates.add(r.implementer.session);
+
+		const wtRows = this.sql
+			.exec("SELECT doc FROM review_walkthroughs WHERE review_id = ?", r.id)
+			.toArray();
+		if (wtRows.length > 0) {
+			try {
+				const wt = unmarshal(ReviewWalkthroughSchema, str(wtRows[0].doc));
+				if (wt.authored?.t3codeThreadId) threadIds.add(wt.authored.t3codeThreadId);
+				if (wt.authored?.session) {
+					sessionCandidates.add(wt.authored.session);
+					if (wt.authored.session !== authorSession) {
+						const liveRow = this.sql
+							.exec(
+								"SELECT id FROM sessions WHERE id = ? AND ended_at IS NULL",
+								wt.authored.session,
+							)
+							.toArray();
+						if (liveRow.length > 0) targets.add(wt.authored.session);
+					}
+				}
+			} catch {
+				// ignore malformed walkthrough doc when resolving notification recipients
+			}
+		}
+
+		// Fall back to looking up the session's bound T3 Code thread in SQLite when
+		// the stamp itself did not record t3codeThreadId.
+		for (const sid of sessionCandidates) {
+			const rows = this.sql
+				.exec("SELECT t3code_thread_id FROM sessions WHERE id = ? AND t3code_thread_id != ''", sid)
+				.toArray();
+			for (const row of rows) {
+				const tid = str(row.t3code_thread_id);
+				if (tid) threadIds.add(tid);
+			}
+		}
+
+		for (const tid of threadIds) {
+			for (const sid of this.sessions.liveIdsInThread(tid, 10)) {
+				if (sid !== authorSession) targets.add(sid);
+			}
+		}
+
+		return { threadIds: [...threadIds], sessions: [...targets] };
+	}
+
+	private persistBridgeBatch(
+		r: Review,
+		verdict: ReviewVerdict,
+		body: string,
+		by: Stamp | undefined,
+		comments: ReviewEvent[],
+		threadIds: string[],
+		publicOrigin: string,
+	): { batch: ReviewBatch; notice: ReviewBridgeNotice } {
+		const at = by?.at ?? 0n;
+		const cleanOrigin = publicOrigin.replace(/\/+$/, "");
+		const cockpitUrl = cleanOrigin ? `${cleanOrigin}/reviews/${r.id}` : "";
+		const batch = create(ReviewBatchSchema, {
+			reviewId: r.id,
+			verdict,
+			body,
+			by: by ? clone(StampSchema, by) : undefined,
+			comments: comments.map((c) => clone(ReviewEventSchema, c)),
+			t3codeThreadId: threadIds[0] ?? "",
+			reviewTitle: r.title,
+			project: r.project,
+			cockpitUrl,
+		});
+		const notice = create(ReviewBridgeNoticeSchema, {
+			batch,
+			targetT3codeThreadIds: threadIds,
+		});
+		const batchId = this.sql.insert(
+			"INSERT INTO review_batches (review_id, created_at, doc) VALUES (?, ?, '')",
+			r.id,
+			at,
+		);
+		batch.id = BigInt(batchId);
+		this.sql.exec(
+			"UPDATE review_batches SET doc = ? WHERE id = ?",
+			marshal(ReviewBridgeNoticeSchema, notice),
+			batchId,
+		);
+		return { batch, notice };
 	}
 
 	private normalizeLegacy(r: Review): void {
@@ -478,8 +588,9 @@ export class ReviewStore {
 	addResponse(
 		e: ReviewEvent,
 		afterSeq: bigint,
+		publicOrigin: string,
 		check: (r: Review, f: Finding | null) => void,
-	): { event: ReviewEvent; notifiedSessions: string[] } {
+	): { event: ReviewEvent; notifiedSessions: string[]; bridgeNotice?: ReviewBridgeNotice } {
 		return this.sql.tx(() => {
 			const r = this.get(e.reviewId, false);
 			const f = e.findingId !== 0 ? this.getFinding(r.id, e.findingId) : null;
@@ -509,53 +620,149 @@ export class ReviewStore {
 				r.id,
 			);
 
-			// Notify the requesting session AND any live sessions in the same
-			// T3 Code thread (or the walkthrough author's live session), so
-			// `hotbed poll` delivers user comments even after a session restarts
-			// within the thread.
 			const authorSession = e.by?.session ?? "";
-			const targets = new Set<string>();
-			const requester = r.requested?.session ?? "";
-			if (requester && requester !== authorSession) {
-				targets.add(requester);
-			}
-			const threadIds = new Set<string>();
-			if (r.requested?.t3codeThreadId) threadIds.add(r.requested.t3codeThreadId);
-			if (r.implementer?.t3codeThreadId) threadIds.add(r.implementer.t3codeThreadId);
+			const { threadIds, sessions: notifiedSessions } = this.resolveNotificationTargets(
+				r,
+				authorSession,
+			);
 
-			const wtRows = this.sql
-				.exec("SELECT doc FROM review_walkthroughs WHERE review_id = ?", r.id)
-				.toArray();
-			if (wtRows.length > 0) {
-				try {
-					const wt = unmarshal(ReviewWalkthroughSchema, str(wtRows[0].doc));
-					if (wt.authored?.t3codeThreadId) threadIds.add(wt.authored.t3codeThreadId);
-					if (wt.authored?.session && wt.authored.session !== authorSession) {
-						const liveRow = this.sql
-							.exec(
-								"SELECT id FROM sessions WHERE id = ? AND ended_at IS NULL",
-								wt.authored.session,
-							)
-							.toArray();
-						if (liveRow.length > 0) targets.add(wt.authored.session);
-					}
-				} catch {
-					// ignore malformed walkthrough doc when resolving notification recipients
-				}
-			}
-			for (const tid of threadIds) {
-				for (const sid of this.sessions.liveIdsInThread(tid, 10)) {
-					if (sid !== authorSession) targets.add(sid);
-				}
+			let bridgeNotice: ReviewBridgeNotice | undefined;
+			if (isUserStamp(e.by) && threadIds.length > 0) {
+				const persisted = this.persistBridgeBatch(
+					r,
+					ReviewVerdict.COMMENT,
+					"",
+					e.by,
+					[e],
+					threadIds,
+					publicOrigin,
+				);
+				bridgeNotice = persisted.notice;
 			}
 
 			const detail = reviewResponseOn(about, e);
-			const notifiedSessions = [...targets];
 			for (const sid of notifiedSessions) {
 				this.tellRequester(sid, e.by?.at ?? 0n, ReviewUpdate_What.RESPONDED, r.id, detail, e);
 			}
-			return { event: e, notifiedSessions };
+			return { event: e, notifiedSessions, bridgeNotice };
 		});
+	}
+
+	submitReviewBatch(
+		reviewId: number,
+		verdict: ReviewVerdict,
+		body: string,
+		comments: ReviewEvent[],
+		by: Stamp,
+		publicOrigin: string,
+		check: (r: Review, getFinding: (id: number) => Finding) => Stamp,
+	): { batch: ReviewBatch; notice: ReviewBridgeNotice; notifiedSessions: string[] } {
+		return this.sql.tx(() => {
+			const r = this.get(reviewId, false);
+			const stamp = check(r, (fid) => this.getFinding(r.id, fid));
+			const at = stamp.at;
+
+			const savedComments: ReviewEvent[] = [];
+			for (const ce of comments) {
+				ce.reviewId = r.id;
+				ce.what = "responded";
+				ce.by = stamp;
+				ce.seq = this.insertEvent(ce, "");
+				savedComments.push(ce);
+			}
+
+			const trimmedBody = body.trim();
+			const verdictPrefix =
+				verdict === ReviewVerdict.APPROVE
+					? "[Approved]"
+					: verdict === ReviewVerdict.REQUEST_CHANGES
+						? "[Request changes]"
+						: "";
+			if (trimmedBody || verdictPrefix) {
+				const summaryText = verdictPrefix
+					? trimmedBody
+						? `${verdictPrefix} ${trimmedBody}`
+						: verdictPrefix
+					: trimmedBody;
+				const topEv = create(ReviewEventSchema, {
+					reviewId: r.id,
+					what: "responded",
+					by: stamp,
+					text: summaryText,
+				});
+				topEv.seq = this.insertEvent(topEv, "");
+			}
+
+			this.sql.exec("UPDATE reviews SET updated_at = MAX(updated_at, ?) WHERE id = ?", at, r.id);
+
+			const authorSession = stamp.session ?? "";
+			const { threadIds, sessions: notifiedSessions } = this.resolveNotificationTargets(
+				r,
+				authorSession,
+			);
+			const senderThread = isUserStamp(stamp) ? "" : (stamp.t3codeThreadId ?? "");
+			const targetThreads = senderThread
+				? threadIds.filter((tid) => tid !== senderThread)
+				: threadIds;
+
+			const { batch, notice } = this.persistBridgeBatch(
+				r,
+				verdict,
+				trimmedBody,
+				stamp,
+				savedComments,
+				targetThreads,
+				publicOrigin,
+			);
+
+			const who = isUserStamp(stamp) ? "the user" : stamp.session || "an agent";
+			const verdictWord =
+				verdict === ReviewVerdict.APPROVE
+					? "approved"
+					: verdict === ReviewVerdict.REQUEST_CHANGES
+						? "requested changes on"
+						: "commented on";
+			const parts: string[] = [];
+			if (savedComments.length > 0) {
+				parts.push(
+					`${savedComments.length} inline comment${savedComments.length === 1 ? "" : "s"}`,
+				);
+			}
+			if (trimmedBody) {
+				parts.push(JSON.stringify(trimmedBody));
+			}
+			const suffix = parts.length > 0 ? `: ${parts.join("; ")}` : "";
+			const detail = `${who} ${verdictWord} review ${r.id}${suffix}`;
+
+			for (const sid of notifiedSessions) {
+				this.tellRequester(sid, at, ReviewUpdate_What.RESPONDED, r.id, detail, undefined, batch);
+			}
+			return { batch, notice, notifiedSessions };
+		});
+	}
+
+	recentBatchesForBridge(sinceMs: number, limit = 50): ReviewBridgeNotice[] {
+		const rows = this.sql
+			.exec(
+				"SELECT id, doc FROM review_batches WHERE created_at >= ? ORDER BY id DESC LIMIT ?",
+				BigInt(Math.max(0, Math.floor(sinceMs))),
+				limit,
+			)
+			.toArray();
+		const out: ReviewBridgeNotice[] = [];
+		for (const row of rows) {
+			try {
+				const notice = unmarshal(ReviewBridgeNoticeSchema, str(row.doc));
+				if (notice.batch && notice.targetT3codeThreadIds.length > 0) {
+					if (notice.batch.id === 0n) notice.batch.id = big(row.id);
+					out.push(notice);
+				}
+			} catch {
+				// ignore malformed persisted bridge batch
+			}
+		}
+		out.reverse();
+		return out;
 	}
 
 	getWalkthrough(reviewId: number): ReviewWalkthrough {

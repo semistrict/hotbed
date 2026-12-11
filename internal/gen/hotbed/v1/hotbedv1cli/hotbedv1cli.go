@@ -22,6 +22,8 @@ var Descriptors []byte
 type Hooks interface {
 	// AskedFrom fills in a field (question add, memory add, memory propose).
 	AskedFrom(ctx context.Context, c *apicmd.Call) (*v1.AskedFrom, error)
+	// BuildReviewBatch runs before review submit, and may change its request.
+	BuildReviewBatch(ctx context.Context, c *apicmd.Call, req *v1.SubmitReviewCommentsRequest) error
 	// BuildWalkthrough runs before review walkthrough, and may change its request.
 	BuildWalkthrough(ctx context.Context, c *apicmd.Call, req *v1.SetWalkthroughRequest) error
 	// CheckoutRepo fills in a field (schedule add).
@@ -71,6 +73,9 @@ func Table(h Hooks) apicmd.Hooks {
 	t := apicmd.NewHooks()
 	t.Fields["AskedFrom"] = func(ctx context.Context, c *apicmd.Call, _ proto.Message) (any, error) {
 		return h.AskedFrom(ctx, c)
+	}
+	t.Before["BuildReviewBatch"] = func(ctx context.Context, c *apicmd.Call, req proto.Message) error {
+		return h.BuildReviewBatch(ctx, c, req.(*v1.SubmitReviewCommentsRequest))
 	}
 	t.Before["BuildWalkthrough"] = func(ctx context.Context, c *apicmd.Call, req proto.Message) error {
 		return h.BuildWalkthrough(ctx, c, req.(*v1.SetWalkthroughRequest))

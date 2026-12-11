@@ -1,7 +1,7 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import { ChevronRightIcon, FileCode2, Flag, Sparkles } from "lucide-react";
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -18,6 +18,7 @@ import {
   type Finding,
   type Location,
   type Review,
+  type ReviewBatch,
   type Reviewer,
   type ReviewEvent,
   type ReviewWalkthrough,
@@ -29,6 +30,12 @@ import { Markdown } from "../components/Markdown";
 import { PierreDiffProvider } from "../components/PierreDiffProvider";
 import { ProjectTag } from "../components/ProjectTag";
 import { ReviewFilesView } from "../components/ReviewFilesView";
+import {
+  FinishReviewButton,
+  FinishReviewDialog,
+  PendingReviewDock,
+  SubmittedReviewBanner,
+} from "../components/ReviewSubmitBar";
 import { ReviewWalkthroughView } from "../components/ReviewWalkthroughView";
 import { SessionLink } from "../components/SessionLink";
 import { StampLine } from "../components/StampLine";
@@ -36,6 +43,13 @@ import { T3ThreadTag } from "../components/T3ThreadTag";
 import { Card, Empty } from "../components/Panel";
 import { useSnapshot } from "../lib/data";
 import { ago, shortSha } from "../lib/format";
+import {
+  createPendingComment,
+  loadPendingComments,
+  savePendingComments,
+  type NewPendingReviewComment,
+  type PendingReviewComment,
+} from "../lib/pendingReview";
 import { remoteName } from "../lib/projects";
 import { actorSummary, isUserActor } from "../lib/stamps";
 import {
@@ -147,10 +161,76 @@ function ReviewView({
   );
 
   const [diffStyle, setDiffStyle] = useState<DiffLayoutStyle>("unified");
+  const [pendingComments, setPendingComments] = useState<PendingReviewComment[]>(() =>
+    loadPendingComments(r.id),
+  );
+  const [finishOpen, setFinishOpen] = useState(false);
+  const [lastSubmittedBatch, setLastSubmittedBatch] = useState<ReviewBatch | null>(null);
+
+  useEffect(() => {
+    setPendingComments(loadPendingComments(r.id));
+    setFinishOpen(false);
+    setLastSubmittedBatch(null);
+  }, [r.id]);
+
+  const addPendingComment = useCallback(
+    (input: NewPendingReviewComment) => {
+      setPendingComments((prev) => {
+        const next = [...prev, createPendingComment(input)];
+        savePendingComments(r.id, next);
+        return next;
+      });
+    },
+    [r.id],
+  );
+
+  const updatePendingComment = useCallback(
+    (commentId: string, text: string) => {
+      setPendingComments((prev) => {
+        const next = prev.map((c) => (c.id === commentId ? { ...c, text } : c));
+        savePendingComments(r.id, next);
+        return next;
+      });
+    },
+    [r.id],
+  );
+
+  const deletePendingComment = useCallback(
+    (commentId: string) => {
+      setPendingComments((prev) => {
+        const next = prev.filter((c) => c.id !== commentId);
+        savePendingComments(r.id, next);
+        return next;
+      });
+    },
+    [r.id],
+  );
+
+  const discardPendingComments = useCallback(() => {
+    setPendingComments([]);
+    savePendingComments(r.id, []);
+  }, [r.id]);
 
   const jumpToStep = useCallback(
     (stepIndex: number) => {
       onSearch({ view: "walkthrough", step: stepIndex });
+    },
+    [onSearch],
+  );
+
+  const jumpToPendingComment = useCallback(
+    (comment: PendingReviewComment) => {
+      if (comment.walkthroughStep > 0) {
+        onSearch({ view: "walkthrough", step: comment.walkthroughStep });
+        requestAnimationFrame(() => {
+          const targetId = comment.hunkId ? `hunk-${comment.hunkId}` : `step-${comment.walkthroughStep}`;
+          document.getElementById(targetId)?.scrollIntoView({ behavior: "smooth", block: "center" });
+        });
+        return;
+      }
+      if (comment.path) {
+        onSearch({ view: "files", file: comment.path });
+      }
     },
     [onSearch],
   );
@@ -220,7 +300,19 @@ function ReviewView({
             <span className="text-[10px] opacity-80">({r.findings.length})</span>
           </button>
         </div>
+
+        <FinishReviewButton
+          pendingCount={pendingComments.length}
+          onClick={() => setFinishOpen(true)}
+        />
       </div>
+
+      {lastSubmittedBatch && (
+        <SubmittedReviewBanner
+          batch={lastSubmittedBatch}
+          onDismiss={() => setLastSubmittedBatch(null)}
+        />
+      )}
 
       {activeView === "walkthrough" ? (
         walkthrough ? (
@@ -231,6 +323,10 @@ function ReviewView({
               activeStep={activeStep}
               now={now}
               diffStyle={diffStyle}
+              pendingComments={pendingComments}
+              onAddPending={addPendingComment}
+              onUpdatePending={updatePendingComment}
+              onDeletePending={deletePendingComment}
               onDiffStyleChange={setDiffStyle}
               onSelectStep={jumpToStep}
               onJumpFinding={jumpToFinding}
@@ -255,6 +351,10 @@ function ReviewView({
               selectedFile={search.file}
               now={now}
               diffStyle={diffStyle}
+              pendingComments={pendingComments}
+              onAddPending={addPendingComment}
+              onUpdatePending={updatePendingComment}
+              onDeletePending={deletePendingComment}
               onDiffStyleChange={setDiffStyle}
               onSelectFile={(file) => onSearch({ view: "files", file })}
               onJumpStep={jumpToStep}
@@ -269,6 +369,27 @@ function ReviewView({
           <WalkthroughEmptyState reviewId={r.id} />
         )
       ) : null}
+
+      <FinishReviewDialog
+        review={r}
+        open={finishOpen}
+        pendingComments={pendingComments}
+        onClose={() => setFinishOpen(false)}
+        onRemovePending={deletePendingComment}
+        onDiscardAll={discardPendingComments}
+        onJumpToComment={jumpToPendingComment}
+        onSubmitted={(batch) => {
+          discardPendingComments();
+          setLastSubmittedBatch(batch);
+        }}
+      />
+
+      {!finishOpen && (
+        <PendingReviewDock
+          pendingCount={pendingComments.length}
+          onOpenFinish={() => setFinishOpen(true)}
+        />
+      )}
 
       <Card>
         <dl className="grid gap-x-8 gap-y-3 text-[12px] sm:grid-cols-2 lg:grid-cols-4">

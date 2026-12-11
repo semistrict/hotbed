@@ -3497,6 +3497,10 @@ message ReviewUpdate {
   // path, line_side, start_line, end_line) so `hotbed poll` returns user
   // comments directly.
   ReviewEvent response = 3;
+  // Present when what == WHAT_RESPONDED for a batched PR review submission
+  // (SubmitReviewComments): the full review batch (verdict, overall comment,
+  // and all inline comments).
+  ReviewBatch batch = 4;
 }
 
 // The user approved or rejected a memory the session proposed.
@@ -6050,6 +6054,19 @@ service ReviewService {
       read_only: true
     };
   }
+  // Submit a batched PR review (optional verdict, optional overall comment,
+  // and any number of pending line/hunk/step/finding comments) atomically,
+  // notifying both the owning T3 Code thread (via hotbed daemon / t3bridge)
+  // and active sessions (via hotbed poll).
+  rpc SubmitReviewComments(SubmitReviewCommentsRequest) returns (ReviewBatch) {
+    option (command) = {
+      name: "review submit"
+      session: true
+      before: ["BuildReviewBatch"]
+      omit: ["comments"]
+      format: "submitted review #{{.reviewId}}  batch=#{{.id}}  verdict={{state .verdict}}  comments={{len .comments}}{{with .cockpitUrl}}\nlink     {{.}}{{end}}{{with .body}}\n{{.}}{{end}}"
+    };
+  }
 }
 
 enum ReviewState {
@@ -6893,6 +6910,93 @@ message GetWalkthroughRequest {
   int32 review_id = 1 [(param) = {
     positional: true
     name: "id"
+  }];
+}
+
+// Overall verdict on a submitted PR review batch.
+enum ReviewVerdict {
+  REVIEW_VERDICT_UNSPECIFIED = 0;
+  // General comments or questions without blocking.
+  REVIEW_VERDICT_COMMENT = 1;
+  // Changes requested before landing.
+  REVIEW_VERDICT_REQUEST_CHANGES = 2;
+  // Approved / LGTM.
+  REVIEW_VERDICT_APPROVE = 3;
+}
+
+// One pending inline/hunk/step/finding comment inside a SubmitReviewComments batch.
+message ReviewCommentInput {
+  int32 finding_id = 1;
+  QuickResponse quick = 2;
+  string text = 3;
+  int32 walkthrough_step = 4;
+  string hunk_id = 5;
+  string path = 6;
+  string line_side = 7;
+  int32 start_line = 8;
+  int32 end_line = 9;
+}
+
+// One submitted PR review batch (overall comment + verdict + all inline comments).
+message ReviewBatch {
+  int64 id = 1;
+  int32 review_id = 2;
+  ReviewVerdict verdict = 3;
+  // Optional overall review comment.
+  string body = 4;
+  Stamp by = 5;
+  // All persisted individual comments submitted in this batch.
+  repeated ReviewEvent comments = 6;
+  // Primary owning T3 Code thread ID for this review, if any.
+  string t3code_thread_id = 7;
+  string review_title = 8;
+  string project = 9;
+  // Cockpit page URL for this review.
+  string cockpit_url = 10;
+}
+
+// A submitted user PR review batch (or standalone user comment) broadcast over
+// /ws/questions so the host's hotbed daemon (t3bridge) wakes the owning T3 Code
+// thread directly.
+message ReviewBridgeNotice {
+  ReviewBatch batch = 1;
+  // All candidate T3 Code thread IDs owning this review (deduplicated).
+  repeated string target_t3code_thread_ids = 2;
+}
+
+message SubmitReviewCommentsRequest {
+  // The review's number.
+  int32 review_id = 1 [(param) = {
+    positional: true
+    name: "id"
+  }];
+  // Overall review verdict (comment, request_changes, approve).
+  ReviewVerdict verdict = 2;
+  // Overall review comment / summary (optional when inline comments or a verdict are given).
+  string body = 3 [(param) = {name: "comment"}];
+  // Pending inline/hunk/step/finding comments submitted together in this review.
+  repeated ReviewCommentInput comments = 4;
+  // Local CLI/MCP: JSON array of ReviewCommentInput objects to submit in one batch.
+  string comments_json = 5 [(param) = {
+    local: true
+    file_flag: "comments-file"
+  }];
+  // Set when an agent submits; empty for the user.
+  string session_id = 6 [(param) = {
+    hidden: true
+    default: "session"
+    unless: "actor_kind"
+  }];
+  // Explicitly mark USER vs AGENT; --as-user records the review as the human user's.
+  ActorKind actor_kind = 7 [(param) = {
+    name: "as-user"
+    switch_value: "ACTOR_KIND_USER"
+  }];
+  string model = 8 [(param) = {default: "env:HOTBED_MODEL"}];
+  string subagent = 9;
+  string t3code_thread_id = 10 [(param) = {
+    hidden: true
+    default: "env:T3CODE_THREAD_ID"
   }];
 }
 

@@ -1283,3 +1283,148 @@ func TestBridgeMemoryRevocationAndDebounceCancellation(t *testing.T) {
 	b.Enqueue(ctx, Event{Kind: EventMemory, Memory: arch})
 	assertNoSent(t, t3, 150*time.Millisecond)
 }
+
+func TestBridgeDeliversReviewBatchOverWSAndDeduplicatesAcrossRestart(t *testing.T) {
+	t3 := newFakeT3()
+	t3.setState("t-rev-idle", ThreadState{Exists: true, Status: "completed"})
+	t3.setState("t-rev-running", ThreadState{Exists: true, Status: "running", ActiveRunID: "run-1"})
+	t3.setState("t-rev-archived", ThreadState{Exists: true, Status: "completed", Archived: true})
+	// t-rev-remote does not exist on this machine -> skipped without persisting notified.
+
+	storePath := filepath.Join(t.TempDir(), "review-ws-state.json")
+	notice := &pb.ReviewBridgeNotice{
+		Batch: &pb.ReviewBatch{
+			Id:             7,
+			ReviewId:       1043,
+			Verdict:        pb.ReviewVerdict_REVIEW_VERDICT_REQUEST_CHANGES,
+			Body:           "Please tighten error handling and avoid double-notifying.",
+			By:             &pb.Stamp{At: 1796500000000, ActorKind: pb.ActorKind_ACTOR_KIND_USER},
+			T3CodeThreadId: "t-rev-idle",
+			ReviewTitle:    "Batched PR review commenting",
+			Project:        "hotbed",
+			CockpitUrl:     "https://hotbed.semistrict.com/reviews/1043",
+			Comments: []*pb.ReviewEvent{
+				{
+					Seq:             11,
+					ReviewId:        1043,
+					Path:            "internal/t3bridge/bridge.go",
+					LineSide:        "additions",
+					StartLine:       42,
+					EndLine:         48,
+					WalkthroughStep: 2,
+					Text:            "Check archived threads here before sending.",
+				},
+				{
+					Seq:       12,
+					ReviewId:  1043,
+					Path:      "internal/t3bridge/ws.go",
+					LineSide:  "deletions",
+					StartLine: 19,
+					EndLine:   19,
+					Text:      "Keep backwards-compatible snapshot decoding.",
+				},
+			},
+		},
+		TargetT3CodeThreadIds: []string{"t-rev-idle", "t-rev-running", "t-rev-archived", "t-rev-remote"},
+	}
+	rawNotice, err := protojson.Marshal(notice)
+	if err != nil {
+		t.Fatalf("marshal review notice: %v", err)
+	}
+
+	var connects atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		if connects.Add(1) == 1 {
+			_ = c.Write(r.Context(), websocket.MessageText, []byte(`{"type":"snapshot","questions":[]}`))
+			frame, _ := json.Marshal(map[string]any{"type": "review", "review": json.RawMessage(rawNotice)})
+			_ = c.Write(r.Context(), websocket.MessageText, frame)
+		} else {
+			// On reconnect/restart, controller replays the recent batch in snapshot.
+			snap, _ := json.Marshal(map[string]any{
+				"type":          "snapshot",
+				"questions":     []any{},
+				"reviewBatches": []json.RawMessage{rawNotice},
+			})
+			_ = c.Write(r.Context(), websocket.MessageText, snap)
+		}
+		for {
+			_, data, err := c.Read(r.Context())
+			if err != nil {
+				return
+			}
+			if string(data) == "ping" {
+				_ = c.Write(r.Context(), websocket.MessageText, []byte("pong"))
+			}
+		}
+	}))
+	defer srv.Close()
+
+	runBridge := func() (context.CancelFunc, chan error) {
+		br, err := New(Config{
+			ControllerURL: srv.URL,
+			TokenFunc:     func(context.Context) (string, error) { return "test-tok", nil },
+			HTTPClient:    srv.Client(),
+			T3:            t3,
+			State:         &StateStore{Path: storePath},
+			Debounce:      5 * time.Second, // Reviews must deliver immediately, NOT wait for 5s debounce.
+			PollInterval:  15 * time.Millisecond,
+			PingInterval:  100 * time.Millisecond,
+			ReadTimeout:   500 * time.Millisecond,
+			Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		if err != nil {
+			t.Fatalf("New bridge: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- br.Run(ctx) }()
+		return cancel, done
+	}
+
+	cancel1, done1 := runBridge()
+	got := map[string]string{}
+	for range 2 {
+		w := waitSent(t, t3, 2*time.Second)
+		got[w.ThreadID] = w.Message
+	}
+	assertNoSent(t, t3, 150*time.Millisecond)
+
+	for _, tid := range []string{"t-rev-idle", "t-rev-running"} {
+		msg, ok := got[tid]
+		if !ok {
+			t.Fatalf("expected review delivery to %s; got %v", tid, got)
+		}
+		for _, want := range []string{
+			"PR review feedback on **#1043** (Request changes)",
+			"Batched PR review commenting",
+			"https://hotbed.semistrict.com/reviews/1043",
+			"Please tighten error handling and avoid double-notifying.",
+			"Inline comments (2):",
+			"`internal/t3bridge/bridge.go:42-48` (step 2)",
+			"Check archived threads here before sending.",
+			"`internal/t3bridge/ws.go:19` (old)",
+			"Keep backwards-compatible snapshot decoding.",
+			"`hotbed review responses 1043`",
+		} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("%s message missing %q:\n%s", tid, want, msg)
+			}
+		}
+	}
+	cancel1()
+	<-done1
+
+	// Restart bridge with the same StateStore: replayed snapshot MUST NOT re-send
+	// to t-rev-idle, t-rev-running, or t-rev-archived.
+	cancel2, done2 := runBridge()
+	defer func() {
+		cancel2()
+		<-done2
+	}()
+	assertNoSent(t, t3, 200*time.Millisecond)
+}

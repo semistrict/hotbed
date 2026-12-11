@@ -1016,4 +1016,32 @@ func TestReviewWalkthroughRoundTrip(t *testing.T) {
 	if !foundComment {
 		t.Errorf("poll did not return line-anchored user comment in ReviewUpdate.response: %+v", polled.Events)
 	}
+
+	// 6. Batched PR review submission (`hotbed review submit`) persists multiple
+	// inline comments + overall comment + verdict and delivers a unified
+	// ReviewUpdate.batch to `hotbed poll`.
+	batch := &pb.ReviewBatch{}
+	commentsJSON := fmt.Sprintf(`[
+		{"path":"a.go","line_side":"additions","start_line":3,"end_line":5,"walkthrough_step":1,"hunk_id":%q,"text":"Extract helper here."},
+		{"walkthrough_step":2,"text":"Add a regression test for empty input."}
+	]`, aHunkID)
+	c.ok(batch, "review", "submit", "1", "--as-user", "--verdict", "request_changes", "--comment", "Two small fixes before merge.", "--comments-json", commentsJSON)
+	if batch.Id <= 0 || batch.ReviewId != 1 || batch.Verdict != pb.ReviewVerdict_REVIEW_VERDICT_REQUEST_CHANGES || len(batch.Comments) != 2 || !strings.Contains(batch.CockpitUrl, "/reviews/1") {
+		t.Fatalf("review submit batch = %+v", batch)
+	}
+	polled2 := &pb.SessionEvents{}
+	c.ok(polled2, "poll", "-s", "brave-otter", "--timeout", "1")
+	foundBatch := false
+	for _, pe := range polled2.Events {
+		ru := pe.GetReview()
+		if ru != nil && ru.GetWhat() == pb.ReviewUpdate_WHAT_RESPONDED && ru.GetReviewId() == 1 && ru.GetBatch() != nil {
+			b := ru.GetBatch()
+			if b.Id == batch.Id && b.Verdict == pb.ReviewVerdict_REVIEW_VERDICT_REQUEST_CHANGES && len(b.Comments) == 2 && b.Body == "Two small fixes before merge." {
+				foundBatch = true
+			}
+		}
+	}
+	if !foundBatch {
+		t.Errorf("poll did not return batched review in ReviewUpdate.batch: %+v", polled2.Events)
+	}
 }

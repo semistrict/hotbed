@@ -2,10 +2,13 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"google.golang.org/protobuf/encoding/protojson"
 
 	"github.com/semistrict/hotbed/internal/api"
 	"github.com/semistrict/hotbed/internal/apicmd"
@@ -130,6 +133,29 @@ func (h cliHooks) BuildWalkthrough(ctx context.Context, _ *apicmd.Call, req *pb.
 		req.Walkthrough = wt
 		return nil
 	}
+	return nil
+}
+
+// BuildReviewBatch decodes --comments-json / --comments-file into
+// SubmitReviewCommentsRequest.Comments before calling the controller.
+func (cliHooks) BuildReviewBatch(_ context.Context, _ *apicmd.Call, req *pb.SubmitReviewCommentsRequest) error {
+	raw := strings.TrimSpace(req.CommentsJson)
+	if raw == "" {
+		return nil
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &items); err != nil {
+		return api.Errorf(api.CodeInvalidArgs, "--comments-json must be a JSON array of comments: %v", err)
+	}
+	u := protojson.UnmarshalOptions{DiscardUnknown: false}
+	for i, item := range items {
+		c := &pb.ReviewCommentInput{}
+		if err := u.Unmarshal(item, c); err != nil {
+			return api.Errorf(api.CodeInvalidArgs, "--comments-json[%d]: %v", i, err)
+		}
+		req.Comments = append(req.Comments, c)
+	}
+	req.CommentsJson = ""
 	return nil
 }
 

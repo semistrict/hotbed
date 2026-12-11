@@ -453,6 +453,24 @@ export const reviewWalkthroughs = sqliteTable("review_walkthroughs", {
 	doc: text("doc").notNull(),
 });
 
+// Submitted PR review batches (overall verdict/comment + grouped inline comments),
+// persisted so /ws/questions reconnect snapshots never drop user review wakeups.
+export const reviewBatches = sqliteTable(
+	"review_batches",
+	{
+		id: integer("id").primaryKey({ autoIncrement: true }),
+		reviewId: integer("review_id")
+			.notNull()
+			.references(() => reviews.id),
+		createdAt: integer("created_at").notNull(),
+		doc: text("doc").notNull(),
+	},
+	(t) => [
+		index("review_batches_created_at").on(t.createdAt),
+		index("review_batches_review").on(t.reviewId, t.id),
+	],
+);
+
 export const gitCredentials = sqliteTable(
 	"git_credentials",
 	{

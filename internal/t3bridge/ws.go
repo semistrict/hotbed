@@ -154,15 +154,50 @@ func (m *AgentMessageDelivery) Key() string {
 	return fmt.Sprintf("msg:%d", m.Message.GetId())
 }
 
+// ReviewDelivery describes one submitted PR review batch targeted at a specific
+// T3 Code thread.
+type ReviewDelivery struct {
+	ThreadID string
+	Batch    *pb.ReviewBatch
+}
+
+// Key uniquely identifies a review batch delivery to a specific thread.
+func (r *ReviewDelivery) Key() string {
+	if r == nil || r.ThreadID == "" || r.Batch == nil || r.Batch.GetId() == 0 {
+		return ""
+	}
+	return fmt.Sprintf("review:%d:batch:%d:%s", r.Batch.GetReviewId(), r.Batch.GetId(), r.ThreadID)
+}
+
 type wireMessage struct {
 	Type          string              `json:"type"`
 	Event         string              `json:"event,omitempty"`
 	Questions     []json.RawMessage   `json:"questions,omitempty"`
 	AgentMessages []json.RawMessage   `json:"agentMessages,omitempty"`
+	ReviewBatches []json.RawMessage   `json:"reviewBatches,omitempty"`
 	Intervention  *InterventionNotice `json:"intervention,omitempty"`
 	Memory        json.RawMessage     `json:"memory,omitempty"`
 	Agent         json.RawMessage     `json:"agent,omitempty"`
 	AgentMessage  json.RawMessage     `json:"agentMessage,omitempty"`
+	Review        json.RawMessage     `json:"review,omitempty"`
+}
+
+func decodeReviewBatches(raws []json.RawMessage) ([]*pb.ReviewBridgeNotice, error) {
+	if len(raws) == 0 {
+		return nil, nil
+	}
+	unmarshaler := protojson.UnmarshalOptions{DiscardUnknown: true}
+	out := make([]*pb.ReviewBridgeNotice, 0, len(raws))
+	for _, raw := range raws {
+		var n pb.ReviewBridgeNotice
+		if err := unmarshaler.Unmarshal(raw, &n); err != nil {
+			return nil, fmt.Errorf("decode reviewBatch protojson: %w", err)
+		}
+		if n.GetBatch().GetId() != 0 && len(n.GetTargetT3CodeThreadIds()) > 0 {
+			out = append(out, &n)
+		}
+	}
+	return out, nil
 }
 
 func decodeAgentMessages(raws []json.RawMessage) ([]*pb.AgentMessageBridgeNotice, error) {
@@ -343,7 +378,11 @@ func serveWSOnce(
 			if err != nil {
 				log.Warn("t3-bridge ignoring undecodable snapshot agentMessages", "err", err)
 			}
-			emit(Event{Kind: EventSnapshot, Questions: qs, AgentMessages: ams})
+			rbs, err := decodeReviewBatches(frame.ReviewBatches)
+			if err != nil {
+				log.Warn("t3-bridge ignoring undecodable snapshot reviewBatches", "err", err)
+			}
+			emit(Event{Kind: EventSnapshot, Questions: qs, AgentMessages: ams, ReviewBatches: rbs})
 		case "update":
 			qs, err := decodeQuestions(frame.Questions)
 			if err != nil {
@@ -390,6 +429,18 @@ func serveWSOnce(
 			}
 			if notice.GetMessage().GetId() != 0 && notice.GetMessage().GetTargetT3CodeThreadId() != "" {
 				emit(Event{Kind: EventAgentMessage, AgentMessage: &notice})
+			}
+		case "review":
+			if len(frame.Review) == 0 {
+				continue
+			}
+			var notice pb.ReviewBridgeNotice
+			if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(frame.Review, &notice); err != nil {
+				log.Warn("t3-bridge ignoring frame with undecodable review notice", "err", err)
+				continue
+			}
+			if notice.GetBatch().GetId() != 0 && len(notice.GetTargetT3CodeThreadIds()) > 0 {
+				emit(Event{Kind: EventReview, Review: &notice})
 			}
 		}
 	}

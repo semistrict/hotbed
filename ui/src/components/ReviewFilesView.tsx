@@ -5,6 +5,10 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { DiffFilterKind, type DiffFile, type Review, type ReviewWalkthrough } from "../api";
 import {
+  type NewPendingReviewComment,
+  type PendingReviewComment,
+} from "../lib/pendingReview";
+import {
   buildFileStepsIndex,
   buildFileTree,
   buildHunkStepsIndex,
@@ -30,6 +34,10 @@ export interface ReviewFilesViewProps {
   selectedFile?: string;
   now: number;
   diffStyle: DiffLayoutStyle;
+  pendingComments?: readonly PendingReviewComment[];
+  onAddPending?: (input: NewPendingReviewComment) => void;
+  onUpdatePending?: (id: string, text: string) => void;
+  onDeletePending?: (id: string) => void;
   onDiffStyleChange: (next: DiffLayoutStyle) => void;
   onSelectFile: (path: string | undefined) => void;
   onJumpStep: (stepIndex: number) => void;
@@ -42,6 +50,10 @@ export function ReviewFilesView({
   selectedFile,
   now,
   diffStyle,
+  pendingComments = [],
+  onAddPending,
+  onUpdatePending,
+  onDeletePending,
   onDiffStyleChange,
   onSelectFile,
   onJumpStep,
@@ -277,8 +289,12 @@ export function ReviewFilesView({
                           hunkSteps={hunkSteps}
                           findings={review.findings}
                           events={review.events}
+                          pendingComments={pendingComments}
                           now={now}
                           diffStyle={diffStyle}
+                          onAddPending={onAddPending}
+                          onUpdatePending={onUpdatePending}
+                          onDeletePending={onDeletePending}
                           onJumpStep={onJumpStep}
                           onJumpFinding={onJumpFinding}
                         />

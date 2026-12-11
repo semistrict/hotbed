@@ -5,10 +5,12 @@ import {
 	MemoryBridgeNoticeSchema,
 	QuestionSchema,
 	QuestionState,
+	ReviewBridgeNoticeSchema,
 	type AgentBridgeNotice,
 	type AgentMessageBridgeNotice,
 	type MemoryBridgeNotice,
 	type Question,
+	type ReviewBridgeNotice,
 } from "./gen/hotbed/v1/hotbed_pb.ts";
 
 export const QUESTION_BRIDGE_TAG = "question-bridge";
@@ -50,6 +52,7 @@ export type QuestionBridgeDownMessage =
 			type: "snapshot";
 			questions: JsonValue[];
 			agentMessages?: JsonValue[];
+			reviewBatches?: JsonValue[];
 	  }
 	| {
 			type: "update";
@@ -71,6 +74,10 @@ export type QuestionBridgeDownMessage =
 	| {
 			type: "agent_message";
 			agentMessage: JsonValue;
+	  }
+	| {
+			type: "review";
+			review: JsonValue;
 	  };
 
 interface QuestionBridgeUpMessage {
@@ -107,10 +114,11 @@ export class QuestionBridgeHub {
 		attachment: QuestionBridgeAttachment,
 		initialQuestions: Question[],
 		initialAgentMessages: AgentMessageBridgeNotice[] = [],
+		initialReviewBatches: ReviewBridgeNotice[] = [],
 	): void {
 		this.ctx.acceptWebSocket(ws, [QUESTION_BRIDGE_TAG]);
 		ws.serializeAttachment(attachment);
-		this.sendSnapshot(ws, initialQuestions, initialAgentMessages);
+		this.sendSnapshot(ws, initialQuestions, initialAgentMessages, initialReviewBatches);
 	}
 
 	/** Reports whether ws belongs to the question bridge rather than the worker tunnel. */
@@ -138,16 +146,25 @@ export class QuestionBridgeHub {
 		ws: WebSocket,
 		questions: Question[],
 		agentMessages: AgentMessageBridgeNotice[] = [],
+		reviewBatches: ReviewBridgeNotice[] = [],
 	): void {
 		if (ws.readyState !== WebSocket.OPEN) return;
 		const filtered = questions.filter((q) => Boolean(q.t3codeThreadId) && isOutboxState(q.state));
 		const filteredMsgs = agentMessages.filter((m) => Boolean(m.message?.targetT3codeThreadId));
+		const filteredReviews = reviewBatches.filter(
+			(rb) => Boolean(rb.batch) && rb.targetT3codeThreadIds.length > 0,
+		);
 		const frame: QuestionBridgeDownMessage = {
 			type: "snapshot",
 			questions: filtered.map(serializeQuestion),
 			...(filteredMsgs.length > 0
 				? {
 						agentMessages: filteredMsgs.map((m) => toJson(AgentMessageBridgeNoticeSchema, m)),
+					}
+				: {}),
+			...(filteredReviews.length > 0
+				? {
+						reviewBatches: filteredReviews.map((rb) => toJson(ReviewBridgeNoticeSchema, rb)),
 					}
 				: {}),
 		};
@@ -255,11 +272,31 @@ export class QuestionBridgeHub {
 		}
 	}
 
+	/** Pushes a submitted PR review batch (or standalone user review comment) to all connected bridges so the owning T3 Code thread wakes up immediately. */
+	broadcastReview(notice: ReviewBridgeNotice): void {
+		if (!notice.batch || notice.targetT3codeThreadIds.length === 0) return;
+		const sockets = this.ctx.getWebSockets(QUESTION_BRIDGE_TAG);
+		if (sockets.length === 0) return;
+		const payload = JSON.stringify({
+			type: "review",
+			review: toJson(ReviewBridgeNoticeSchema, notice),
+		} satisfies QuestionBridgeDownMessage);
+		for (const ws of sockets) {
+			if (ws.readyState !== WebSocket.OPEN) continue;
+			try {
+				ws.send(payload);
+			} catch {
+				// Ignore broken socket so remaining bridges still receive the update.
+			}
+		}
+	}
+
 	handleMessage(
 		ws: WebSocket,
 		message: string | ArrayBuffer,
 		snapshotFn: () => Question[],
 		agentMessagesFn?: () => AgentMessageBridgeNotice[],
+		reviewBatchesFn?: () => ReviewBridgeNotice[],
 	): void {
 		const text =
 			typeof message === "string" ? message : new TextDecoder().decode(new Uint8Array(message));
@@ -278,7 +315,12 @@ export class QuestionBridgeHub {
 			return;
 		}
 		if (msg.type === "resync") {
-			this.sendSnapshot(ws, snapshotFn(), agentMessagesFn ? agentMessagesFn() : []);
+			this.sendSnapshot(
+				ws,
+				snapshotFn(),
+				agentMessagesFn ? agentMessagesFn() : [],
+				reviewBatchesFn ? reviewBatchesFn() : [],
+			);
 		}
 	}
 

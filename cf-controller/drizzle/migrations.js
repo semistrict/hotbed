@@ -46,6 +46,7 @@ import m0043 from "./0043_conscious_proemial_gods.sql";
 import m0044 from "./0044_chubby_maverick.sql";
 import m0045 from "./0045_perfect_ben_parker.sql";
 import m0046 from "./0046_illegal_tinkerer.sql";
+import m0047 from "./0047_aberrant_lionheart.sql";
 
 export default {
 	journal,
@@ -97,5 +98,6 @@ export default {
 		m0044,
 		m0045,
 		m0046,
+		m0047,
 	},
 };

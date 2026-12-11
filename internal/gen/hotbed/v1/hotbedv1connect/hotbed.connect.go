@@ -391,6 +391,9 @@ const (
 	// ReviewServiceGetWalkthroughProcedure is the procedure name of the ReviewService's GetWalkthrough
 	// RPC.
 	ReviewServiceGetWalkthroughProcedure = "/hotbed.v1.ReviewService/GetWalkthrough"
+	// ReviewServiceSubmitReviewCommentsProcedure is the procedure name of the ReviewService's
+	// SubmitReviewComments RPC.
+	ReviewServiceSubmitReviewCommentsProcedure = "/hotbed.v1.ReviewService/SubmitReviewComments"
 	// GitAuthServiceStartGitHubLoginProcedure is the procedure name of the GitAuthService's
 	// StartGitHubLogin RPC.
 	GitAuthServiceStartGitHubLoginProcedure = "/hotbed.v1.GitAuthService/StartGitHubLogin"
@@ -5542,6 +5545,13 @@ var (
 			IdempotencyLevel: connect.IdempotencyIdempotent,
 		}
 	})
+	reviewServiceSubmitReviewCommentsSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("ReviewService").Methods().ByName("SubmitReviewComments"),
+			Procedure:  ReviewServiceSubmitReviewCommentsProcedure,
+		}
+	})
 )
 
 // ReviewServiceClient is a client for the hotbed.v1.ReviewService service.
@@ -5610,6 +5620,11 @@ type ReviewServiceClient interface {
 	SetWalkthrough(context.Context, *v1.SetWalkthroughRequest) (*v1.ReviewWalkthrough, error)
 	// Fetch the narrative PR walkthrough attached to a review.
 	GetWalkthrough(context.Context, *v1.GetWalkthroughRequest) (*v1.ReviewWalkthrough, error)
+	// Submit a batched PR review (optional verdict, optional overall comment,
+	// and any number of pending line/hunk/step/finding comments) atomically,
+	// notifying both the owning T3 Code thread (via hotbed daemon / t3bridge)
+	// and active sessions (via hotbed poll).
+	SubmitReviewComments(context.Context, *v1.SubmitReviewCommentsRequest) (*v1.ReviewBatch, error)
 }
 
 // NewReviewServiceClient constructs a client for the hotbed.v1.ReviewService service. Multiple
@@ -5684,6 +5699,11 @@ type ReviewServiceHandler interface {
 	SetWalkthrough(context.Context, *v1.SetWalkthroughRequest) (*v1.ReviewWalkthrough, error)
 	// Fetch the narrative PR walkthrough attached to a review.
 	GetWalkthrough(context.Context, *v1.GetWalkthroughRequest) (*v1.ReviewWalkthrough, error)
+	// Submit a batched PR review (optional verdict, optional overall comment,
+	// and any number of pending line/hunk/step/finding comments) atomically,
+	// notifying both the owning T3 Code thread (via hotbed daemon / t3bridge)
+	// and active sessions (via hotbed poll).
+	SubmitReviewComments(context.Context, *v1.SubmitReviewCommentsRequest) (*v1.ReviewBatch, error)
 }
 
 // RegisterReviewServiceHandler registers svc as the hotbed.v1.ReviewService implementation on
@@ -5704,6 +5724,7 @@ func RegisterReviewServiceHandler(server *connect.Server, svc ReviewServiceHandl
 		connect.Method{Spec: reviewServiceListResponsesSpec(), Handler: adapter.listResponses},
 		connect.Method{Spec: reviewServiceSetWalkthroughSpec(), Handler: adapter.setWalkthrough},
 		connect.Method{Spec: reviewServiceGetWalkthroughSpec(), Handler: adapter.getWalkthrough},
+		connect.Method{Spec: reviewServiceSubmitReviewCommentsSpec(), Handler: adapter.submitReviewComments},
 	)
 }
 
@@ -5760,6 +5781,10 @@ func (UnimplementedReviewServiceHandler) SetWalkthrough(context.Context, *v1.Set
 
 func (UnimplementedReviewServiceHandler) GetWalkthrough(context.Context, *v1.GetWalkthroughRequest) (*v1.ReviewWalkthrough, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.ReviewService.GetWalkthrough is not implemented")
+}
+
+func (UnimplementedReviewServiceHandler) SubmitReviewComments(context.Context, *v1.SubmitReviewCommentsRequest) (*v1.ReviewBatch, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.ReviewService.SubmitReviewComments is not implemented")
 }
 
 type reviewServiceClient struct {
@@ -5865,6 +5890,14 @@ func (c *reviewServiceClient) SetWalkthrough(ctx context.Context, req *v1.SetWal
 func (c *reviewServiceClient) GetWalkthrough(ctx context.Context, req *v1.GetWalkthroughRequest) (*v1.ReviewWalkthrough, error) {
 	var res v1.ReviewWalkthrough
 	if err := c.client.CallUnary(ctx, reviewServiceGetWalkthroughSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *reviewServiceClient) SubmitReviewComments(ctx context.Context, req *v1.SubmitReviewCommentsRequest) (*v1.ReviewBatch, error) {
+	var res v1.ReviewBatch
+	if err := c.client.CallUnary(ctx, reviewServiceSubmitReviewCommentsSpec(), req, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil
@@ -6022,6 +6055,18 @@ func (h reviewServiceHandler) getWalkthrough(ctx context.Context, _ connect.Spec
 		return err
 	}
 	res, err := h.svc.GetWalkthrough(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h reviewServiceHandler) submitReviewComments(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.SubmitReviewCommentsRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.SubmitReviewComments(ctx, &req)
 	if err != nil {
 		return err
 	}

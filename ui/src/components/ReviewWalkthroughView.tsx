@@ -27,6 +27,11 @@ import {
   type ReviewWalkthrough,
 } from "../api";
 import { ago, shortSha } from "../lib/format";
+import {
+  pendingHunkComments,
+  type NewPendingReviewComment,
+  type PendingReviewComment,
+} from "../lib/pendingReview";
 import { commitUrl } from "../lib/reviews";
 import {
   buildFileStepsIndex,
@@ -42,7 +47,7 @@ import {
   walkthroughComments,
   type OtherCategoryGroup,
 } from "../lib/walkthrough";
-import { DiffHunkView, InlineCommentComposer, type DiffLayoutStyle } from "./DiffHunkView";
+import { DiffHunkView, InlineCommentComposer, PendingCommentCard, type DiffLayoutStyle } from "./DiffHunkView";
 import { Markdown } from "./Markdown";
 import { Card } from "./Panel";
 import { StampLine } from "./StampLine";
@@ -112,6 +117,10 @@ export interface ReviewWalkthroughViewProps {
   activeStep: number;
   now: number;
   diffStyle: DiffLayoutStyle;
+  pendingComments?: readonly PendingReviewComment[];
+  onAddPending?: (input: NewPendingReviewComment) => void;
+  onUpdatePending?: (id: string, text: string) => void;
+  onDeletePending?: (id: string) => void;
   onDiffStyleChange: (next: DiffLayoutStyle) => void;
   onSelectStep: (stepIndex: number) => void;
   onJumpFinding: (findingId: number) => void;
@@ -124,6 +133,10 @@ export function ReviewWalkthroughView({
   activeStep,
   now,
   diffStyle,
+  pendingComments = [],
+  onAddPending,
+  onUpdatePending,
+  onDeletePending,
   onDiffStyleChange,
   onSelectStep,
   onJumpFinding,
@@ -569,6 +582,8 @@ export function ReviewWalkthroughView({
             const sStats = stepSummaryStats(step, hunkById);
             const commitHref = step.commit ? commitUrl(review.repo, step.commit) : null;
             const stepCommentEvents = walkthroughComments(review.events, step.index);
+            const stepPendingComments = pendingHunkComments(pendingComments, step.index);
+            const stepCommentTotal = stepCommentEvents.length + stepPendingComments.length;
             const commentComposerOpen = openStepComments.has(step.index);
             const stepGroups = isOther
               ? groupOtherHunksByCategory(step, hunkById, walkthrough.stats?.totalChangedLines)
@@ -654,7 +669,7 @@ export function ReviewWalkthroughView({
                           title={`Comment on Step ${step.index}`}
                         >
                           <MessageSquarePlus className="size-3.5" />
-                          {stepCommentEvents.length > 0 ? `${stepCommentEvents.length}` : "Comment"}
+                          {stepCommentTotal > 0 ? `${stepCommentTotal}` : "Comment"}
                         </Button>
                         <Button
                           type="button"
@@ -738,6 +753,10 @@ export function ReviewWalkthroughView({
                           hunkSteps={hunkSteps}
                           now={now}
                           diffStyle={diffStyle}
+                          pendingComments={pendingComments}
+                          onAddPending={onAddPending}
+                          onUpdatePending={onUpdatePending}
+                          onDeletePending={onDeletePending}
                           onJumpStep={scrollToStep}
                           onJumpFinding={onJumpFinding}
                         />
@@ -761,9 +780,13 @@ export function ReviewWalkthroughView({
                           hunkSteps={hunkSteps}
                           findings={review.findings}
                           events={review.events}
+                          pendingComments={pendingComments}
                           now={now}
                           defaultCollapsed={false}
                           diffStyle={diffStyle}
+                          onAddPending={onAddPending}
+                          onUpdatePending={onUpdatePending}
+                          onDeletePending={onDeletePending}
                           onJumpStep={scrollToStep}
                           onJumpFinding={onJumpFinding}
                         />
@@ -773,8 +796,8 @@ export function ReviewWalkthroughView({
                 )}
 
                 {/* Step-level discussion (compact on continuous page: shown when comments exist or composer toggled open) */}
-                {(stepCommentEvents.length > 0 || commentComposerOpen) && (
-                  <Card title={`Comments on Step ${step.index}`} sub="Delivered to the implementer via hotbed poll">
+                {(stepCommentTotal > 0 || commentComposerOpen) && (
+                  <Card title={`Comments on Step ${step.index}`} sub="Wakes the agent's T3 thread & hotbed poll">
                     <div className="space-y-3">
                       {stepCommentEvents.length > 0 && (
                         <ol className="space-y-2 border-l-2 border-border pl-3">
@@ -790,11 +813,38 @@ export function ReviewWalkthroughView({
                           ))}
                         </ol>
                       )}
+                      {stepPendingComments.length > 0 && (
+                        <div className="space-y-2">
+                          {stepPendingComments.map((pc) => (
+                            <PendingCommentCard
+                              key={pc.id}
+                              comment={pc}
+                              onUpdate={onUpdatePending}
+                              onDelete={onDeletePending}
+                            />
+                          ))}
+                        </div>
+                      )}
                       {commentComposerOpen && (
                         <InlineCommentComposer
                           reviewId={review.id}
                           stepIndex={step.index}
                           hunkId=""
+                          pendingCount={pendingComments.length}
+                          onAddPending={
+                            onAddPending
+                              ? (text) =>
+                                  onAddPending({
+                                    text,
+                                    walkthroughStep: step.index,
+                                    hunkId: "",
+                                    path: "",
+                                    lineSide: "",
+                                    startLine: 0,
+                                    endLine: 0,
+                                  })
+                              : undefined
+                          }
                           autoFocus
                           placeholder={`Ask a question or leave feedback on Step ${step.index}…`}
                           onCancel={() => toggleStepComment(step.index)}
@@ -825,6 +875,10 @@ function OtherCategorySection({
   hunkSteps,
   now,
   diffStyle,
+  pendingComments = [],
+  onAddPending,
+  onUpdatePending,
+  onDeletePending,
   onJumpStep,
   onJumpFinding,
 }: {
@@ -839,6 +893,10 @@ function OtherCategorySection({
   hunkSteps: ReadonlyMap<string, readonly { readonly stepIndex: number; readonly stepTitle: string; readonly isOther: boolean }[]>;
   now: number;
   diffStyle: DiffLayoutStyle;
+  pendingComments?: readonly PendingReviewComment[];
+  onAddPending?: (input: NewPendingReviewComment) => void;
+  onUpdatePending?: (id: string, text: string) => void;
+  onDeletePending?: (id: string) => void;
   onJumpStep: (stepIndex: number) => void;
   onJumpFinding: (findingId: number) => void;
 }) {
@@ -954,9 +1012,13 @@ function OtherCategorySection({
                   hunkSteps={hunkSteps}
                   findings={review.findings}
                   events={review.events}
+                  pendingComments={pendingComments}
                   now={now}
                   defaultCollapsed={startCollapsed}
                   diffStyle={diffStyle}
+                  onAddPending={onAddPending}
+                  onUpdatePending={onUpdatePending}
+                  onDeletePending={onDeletePending}
                   onJumpStep={onJumpStep}
                   onJumpFinding={onJumpFinding}
                 />

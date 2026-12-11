@@ -199,6 +199,12 @@ lockfiles, exact code moves, and demoted boilerplate) automatically separated in
 - Any hunk (or unclaimed changed lines of a split hunk) not placed in steps 1..N is automatically
   swept into the final **"Other changes (non-essential)"** step, so nothing in the diff is ever
   silently dropped and the model never rewrites diff lines wholesale.
-- Comments left on a walkthrough step or hunk (`hotbed review respond 7 --step 2 --hunk H3 --comment "..."`,
-  or inline from the Cockpit Walkthrough/Files view) arrive in `hotbed poll` and
-  `hotbed review responses 7` just like finding comments.
+- **Batched PR review comments & T3 thread wakeup:** Reviewers in the Cockpit stage multiple inline
+  line/range, hunk, or step comments and finish with an overall comment and verdict (`Comment`,
+  `Request changes`, or `Approve`), or run `hotbed review submit ID --verdict request_changes --comment "..." --comments-file comments.json`.
+  Submitting a review (or posting a standalone user comment) both wakes/notifies the owning T3 Code
+  thread directly via the local `hotbed daemon` bridge AND delivers the same `ReviewUpdate` (`batch`)
+  to `hotbed poll` so polling agents and live T3 threads stay unified.
+- Standalone comments left on a walkthrough step, hunk, or line (`hotbed review respond 7 --step 2 --hunk H3 --comment "..."`,
+  or via "Post single comment" in the Cockpit) arrive in `hotbed poll`, `hotbed review responses 7`,
+  and the owning T3 Code thread just like batched reviews.
