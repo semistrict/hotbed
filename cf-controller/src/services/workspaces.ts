@@ -761,6 +761,12 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 			}
 		}
 		ctrl.markCreatingWS(fwd.id, fwd.runtime, sess.id);
+		const memClaim =
+			(req.placement?.memoryLowBytes ?? 0n) > 0n
+				? req.placement!.memoryLowBytes
+				: (req.placement?.memoryEstimateBytes ?? 0n);
+		const diskClaim = req.placement?.diskEstimateBytes ?? 0n;
+		ctrl.reserveNodeClaim(fwd.id, node.view.node.id, memClaim, diskClaim, nowMs);
 		return fwd;
 	}
 
@@ -1413,6 +1419,7 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 				}
 				const filtered = nvs.filter((nv) => !skip.has(nv.node.id));
 				const reqRuntimeForWarm = req.placement?.runtime ?? "";
+				const pendingByNode = ctrl.pendingNodeResources?.(filtered, ctrl.now());
 				const cs = buildCandidates(
 					filtered,
 					p.name,
@@ -1434,6 +1441,7 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 						);
 					},
 					p.scratchEpoch,
+					pendingByNode,
 				);
 				const requiredCapability = req.resumeCaptureTarget
 					? "capture-resume"
@@ -1560,6 +1568,7 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 					signal,
 				);
 			} catch (err) {
+				ctrl.releaseNodeClaim(fwd.id);
 				ctrl.clearBaseCaptureForWorkspace(fwd.id);
 				if (fwd.captureId && !fwd.resumeCaptureTarget) {
 					ctrl.store.captures.removeUnallocated(fwd.captureId);
@@ -1591,6 +1600,7 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 					// Worker's next heartbeat picks up the released workspace row via toRelease().
 				}
 				ctrl.store.workspaces.release(fwd.id, ctrl.now());
+				ctrl.releaseNodeClaim(fwd.id);
 				if (sessNow && sessNow.endedAt !== undefined) {
 					throw sessionEndedError(sess.id, sessNow.endReason);
 				}
@@ -1617,7 +1627,13 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 			try {
 				return await createWorkspaceInternal(req, "", signal, queueDeadline);
 			} catch (err) {
-				if (signal?.aborted || codeOf(err) !== ErrorCode.NodesBusy) throw err;
+				// Non-blocking callers (e.g. CI dispatch with waitForCapacity: false) manage
+				// their own persistent queue + alarm backoff; return NodesBusy immediately
+				// instead of parking for minutes until signal abort ("placement canceled")
+				// and starving smaller queued jobs behind them (board #17013).
+				if (!req.waitForCapacity || signal?.aborted || codeOf(err) !== ErrorCode.NodesBusy) {
+					throw err;
+				}
 				if (Date.now() >= queueDeadline) {
 					throw hotbedError(ErrorCode.Internal, MAX_QUEUE_WAIT_ERROR);
 				}

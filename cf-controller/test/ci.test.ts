@@ -1760,4 +1760,146 @@ describe("CI multi-run fairness & global concurrency", () => {
 		// High-peak (16 GiB) OOM on 18.5 GiB ubu1 caps at ubu1's 18.5 GiB (ignoring 64 GiB arm64 mac).
 		expect(estimates.get("ci:CI/heavy")).toBe(ubu1Mem);
 	});
+
+	it("isolates matrix legs with matrixJson from sibling leg peak memory (board #17013)", async () => {
+		const ubu1Mem = 18n * (1n << 30n) + (1n << 29n);
+		const ubu2Mem = 8n * (1n << 30n);
+		const peak98 = 9n * (1n << 30n) + 800n * (1n << 20n);
+		const run: CIRunRow = {
+			id: "ci-mat-iso",
+			project: "cladefs",
+			repo: "cladefs",
+			workflowName: "CI",
+			workflowFile: ".github/workflows/ci.yml",
+			workflowYaml:
+				"name: CI\non: [pull_request]\njobs:\n  test:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo ok\n",
+			ref: "refs/pull/52/head",
+			sha: "c67dc9949b",
+			event: "pull_request",
+			actor: "semistrict",
+			status: "running",
+			conclusion: "",
+			sessionId: "ci-mat-iso",
+			keepOnFail: 1,
+			keepWorkspace: 0,
+			extraEnvJson: "{}",
+			webhookId: "",
+			githubRepo: "",
+			githubPrNumber: 52,
+			githubDeliveryId: "",
+			clean: 1,
+			bundleObjectKey: "",
+			startedAt: 1000,
+			endedAt: 0,
+			durationMs: 0,
+			createdAt: 1000,
+		};
+		const jobMap = new Map<string, CIJobRow>([
+			[
+				"ci-mat-iso/test-8",
+				{
+					id: "ci-mat-iso/test-8",
+					runId: "ci-mat-iso",
+					jobKey: "test",
+					name: "test (scripts)",
+					attempt: 1,
+					layer: 0,
+					status: "queued",
+					conclusion: "",
+					runsOn: "ubuntu-24.04",
+					needsJson: "[]",
+					matrixJson: JSON.stringify({ name: "scripts", parts: "scripts" }),
+					workspaceId: "",
+					commandId: "",
+					nodeId: "",
+					outputsJson: "{}",
+					stepsJson: "[]",
+					annotationsJson: "[]",
+					summary: "",
+					logObjectKey: "",
+					logBytesRaw: 0,
+					logExpiresAt: 0,
+					keepWorkspace: 0,
+					overridesJson: "{}",
+					githubCheckRunId: "",
+					specHash: "",
+					sha: "c67dc9949b",
+					reusable: 1,
+					reusedFromJobId: "",
+					reusedFromRunId: "",
+					startedAt: 0,
+					endedAt: 0,
+					durationMs: 0,
+					errorMsg: "",
+				},
+			],
+		]);
+		const estimates = new Map<string, bigint>();
+		const pending: Array<Promise<unknown>> = [];
+		const fleetNodes = [
+			{ node: { id: "ubu1", resources: { os: "linux", arch: "amd64", memoryBytes: ubu1Mem } } },
+			{ node: { id: "ubu2", resources: { os: "linux", arch: "amd64", memoryBytes: ubu2Mem } } },
+		];
+		const ctrl = {
+			now: () => 5000,
+			waitUntil: (p: Promise<unknown>) => pending.push(p),
+			releaseWorkspace: async () => {},
+			endSession: async () => {},
+			commands: { readOutputChunks: async () => ({ chunks: [], eof: true, hasOutput: false }) },
+			store: {
+				ci: {
+					dueWorkflows: () => [],
+					activeRuns: () => [run],
+					getRun: () => run,
+					updateRun: () => {},
+					listJobs: () => [...jobMap.values()],
+					updateJob: (id: string, patch: Partial<CIJobRow>) => {
+						Object.assign(jobMap.get(id)!, patch);
+					},
+					runningJobs: () => [...jobMap.values()].filter((j) => j.status === "running"),
+					recentCompletedJobCommandIds: () => [
+						{
+							name: "test (clippy (core))",
+							commandId: "cmd-clippy-98",
+							nodeId: "ubu1",
+							errorMsg: "",
+						},
+					],
+					listRunBlobs: () => [],
+					listRunJobCounts: () => new Map(),
+					recentCompletedRunDurations: () => [],
+					recentCompletedJobDurations: () => [],
+				},
+				fleet: {
+					get: (id: string) => fleetNodes.find((n) => n.node.id === id),
+					list: () => fleetNodes,
+				},
+				commands: {
+					finished: (id: string) =>
+						id === "cmd-clippy-98" ? { failure: "", peakMemoryBytes: peak98 } : undefined,
+				},
+				sessions: { touch: () => {}, start: () => {} },
+				workspaces: { get: (wsId: string) => ({ id: wsId, session: `sess-${wsId}` }) },
+				secrets: { valuesForProject: () => ({}) },
+				daemonLogs: { log: () => {} },
+			},
+		} as unknown as ControllerContext;
+		const ws = {
+			createWhenFree: async () => ({ id: "ws-1", nodeId: "ubu2" }),
+			runCommandInternal: async (req: {
+				description?: string;
+				estimate?: { memoryBytes?: bigint };
+			}) => {
+				estimates.set(req.description ?? "", req.estimate?.memoryBytes ?? 0n);
+				return { id: "cmd-1" };
+			},
+		} as unknown as WorkspaceHelpers;
+
+		const { runner } = createCIService(ctrl, ws, undefined);
+		await runner.tickCI();
+		await Promise.all(pending.splice(0));
+
+		// `test (scripts)` must NOT inherit `test (clippy (core))`'s 9.8 GiB peak (which locks it off 8.1 GiB ubu2).
+		expect(estimates.get("ci:CI/test (scripts)")).toBe(4n << 30n);
+	});
 });

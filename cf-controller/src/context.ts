@@ -160,6 +160,17 @@ export class ControllerContext {
 		{ promise: Promise<void>; resolve: () => void; runtime: string; sessionId: string }
 	>();
 	/**
+	 * Controller-side pending node memory/disk reservations for workspaces allocated
+	 * under `withPlacementLock` until the worker's heartbeat reflects the workspace's
+	 * running/queued command (or the workspace is released / creation fails). Prevents
+	 * concurrent placement bursts (e.g. CI jobs waking together) from double-packing
+	 * multiple heavy VMs onto the same node before the next heartbeat (board #17013).
+	 */
+	readonly pendingNodeClaims = new Map<
+		string,
+		{ nodeId: string; memoryBytes: bigint; diskBytes: bigint; expiresAtMs: number }
+	>();
+	/**
 	 * Ref-counted sessions with an active in-flight workspace RPC
 	 * (CreateWorkspace, Sync, FollowLog) so their board task leases are kept
 	 * alive across long waits, syncs, and attached runs.
@@ -426,6 +437,74 @@ export class ControllerContext {
 			this.creatingWS.delete(id);
 			entry.resolve();
 		}
+		// Keep a short post-create bridge reservation until the command starts and the
+		// worker's next heartbeat accounts for its reserved memory.
+		const claim = this.pendingNodeClaims.get(id);
+		if (claim) {
+			const bridgeUntil = this.now() + 15_000;
+			if (bridgeUntil < claim.expiresAtMs) {
+				claim.expiresAtMs = bridgeUntil;
+			}
+		}
+	}
+
+	reserveNodeClaim(
+		wsId: string,
+		nodeId: string,
+		memoryBytes: bigint,
+		diskBytes: bigint,
+		nowMs = this.now(),
+	): void {
+		if (!wsId || !nodeId) return;
+		this.pendingNodeClaims.set(wsId, {
+			nodeId,
+			memoryBytes: memoryBytes > 0n ? memoryBytes : 0n,
+			diskBytes: diskBytes > 0n ? diskBytes : 0n,
+			expiresAtMs: nowMs + 120_000,
+		});
+	}
+
+	releaseNodeClaim(wsId: string): void {
+		this.pendingNodeClaims.delete(wsId);
+	}
+
+	pendingNodeResources(
+		views: readonly NodeView[],
+		nowMs = this.now(),
+	): Map<string, { memoryBytes: bigint; diskBytes: bigint; count: number }> {
+		const out = new Map<string, { memoryBytes: bigint; diskBytes: bigint; count: number }>();
+		if (this.pendingNodeClaims.size === 0) return out;
+		const cmdsByNode = new Map<string, NodeView["commands"]>();
+		for (const nv of views) {
+			cmdsByNode.set(nv.node.id, nv.commands);
+		}
+		for (const [wsId, claim] of this.pendingNodeClaims) {
+			if (!this.creatingWS.has(wsId)) {
+				if (nowMs >= claim.expiresAtMs) {
+					this.pendingNodeClaims.delete(wsId);
+					continue;
+				}
+				const cmds = cmdsByNode.get(claim.nodeId);
+				if (cmds?.some((c) => c.workspaceId === wsId)) {
+					// Worker heartbeat now accounts for this workspace's command directly.
+					this.pendingNodeClaims.delete(wsId);
+					continue;
+				}
+			}
+			const cur = out.get(claim.nodeId);
+			if (cur) {
+				cur.memoryBytes += claim.memoryBytes;
+				cur.diskBytes += claim.diskBytes;
+				cur.count += 1;
+			} else {
+				out.set(claim.nodeId, {
+					memoryBytes: claim.memoryBytes,
+					diskBytes: claim.diskBytes,
+					count: 1,
+				});
+			}
+		}
+		return out;
 	}
 
 	creatingWorkspacesSet(): Set<string> {
@@ -768,6 +847,7 @@ export class ControllerContext {
 		}
 		this.store.workspaces.release(id, this.now());
 		this.clearBaseCaptureForWorkspace(id);
+		this.releaseNodeClaim(id);
 	}
 
 	async endSession(id: string, reason: string, requireLive = false): Promise<Session> {

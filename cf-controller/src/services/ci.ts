@@ -899,14 +899,34 @@ export function createCIService(
 			return { memoryBytes: BigInt(overrides.vmMemoryBytes), source: "given" };
 		}
 		const vmFloor = runtime !== "host" ? DEFAULT_VM_MEMORY_ESTIMATE_BYTES : 0n;
+		const maxCompatibleNodeRam = (): bigint => {
+			if (!ctrl.store.fleet?.list) return 0n;
+			let maxCompatMem = 0n;
+			for (const nr of ctrl.store.fleet.list()) {
+				const res = nr.node?.resources;
+				if (!res?.memoryBytes) continue;
+				if (targetOs && res.os && res.os !== targetOs) continue;
+				if (targetArch && res.arch && res.arch !== targetArch) continue;
+				if (res.memoryBytes > maxCompatMem) maxCompatMem = res.memoryBytes;
+			}
+			return maxCompatMem;
+		};
+		const capToFleet = (bytes: bigint): bigint => {
+			const maxCompatMem = maxCompatibleNodeRam();
+			return maxCompatMem > 0n && bytes > maxCompatMem ? maxCompatMem : bytes;
+		};
 		const recent = ctrl.store.ci.recentCompletedJobCommandIds?.(
 			run.project,
 			run.workflowName,
 			job.jobKey,
 		);
 		if (recent && recent.length > 0) {
+			const isMatrixLeg = job.matrixJson !== "" && job.matrixJson !== "{}";
 			const exact = recent.filter((r) => r.name === job.name);
-			const samples = exact.length > 0 ? exact : recent;
+			// Matrix legs under the same jobKey (e.g. `test (clippy (core))` at 9.8 GiB vs
+			// `test (scripts)` at 200 MiB) have unrelated footprints: never let one leg's
+			// peak memory or OOM lock sibling legs out of smaller nodes (board #17013).
+			const samples = exact.length > 0 ? exact : isMatrixLeg ? [] : recent;
 			const allowOomEscalation = exact.length > 0;
 			let maxPeak = 0n;
 			let oomKilled = false;
@@ -950,24 +970,12 @@ export function createCIService(
 				// Never let automatic OOM escalation exceed the largest compatible
 				// node in the fleet; capping at its RAM lets the job run solo there
 				// instead of failing every run in 0ms as permanently unschedulable.
-				if (ctrl.store.fleet?.list) {
-					let maxCompatMem = 0n;
-					for (const nr of ctrl.store.fleet.list()) {
-						const res = nr.node?.resources;
-						if (!res?.memoryBytes) continue;
-						if (targetOs && res.os && res.os !== targetOs) continue;
-						if (targetArch && res.arch && res.arch !== targetArch) continue;
-						if (res.memoryBytes > maxCompatMem) maxCompatMem = res.memoryBytes;
-					}
-					if (maxCompatMem > 0n && escalated > maxCompatMem) {
-						escalated = maxCompatMem;
-					}
-				}
-				return { memoryBytes: escalated, source: "history" };
+				return { memoryBytes: capToFleet(escalated), source: "history" };
 			}
 			if (maxPeak > 0n) {
+				const est = maxPeak > vmFloor ? maxPeak : vmFloor;
 				return {
-					memoryBytes: maxPeak > vmFloor ? maxPeak : vmFloor,
+					memoryBytes: capToFleet(est),
 					source: "history",
 				};
 			}

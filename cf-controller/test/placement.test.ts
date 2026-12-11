@@ -1346,4 +1346,45 @@ describe("memory-full placement and headroom", () => {
 		const picked = chooseCandidate(cands, p, [], true, { waitForCapacity: true });
 		expect(picked.chosen?.host).toBe("ubu2");
 	});
+
+	it("accounts for controller-side pending workspace claims before the next heartbeat so bursts cannot double-pack ubu2 or stampede ubu1 (board #17013)", () => {
+		const GiB = 1024n * 1024n * 1024n;
+		const ubu2: NodeView = {
+			node: create(NodeSchema, { id: "n-ubu2", hostname: "ubu2", online: true }),
+			online: true,
+			tunnelConnected: true,
+			hb: create(HeartbeatRequestSchema, {
+				resources: create(ResourcesSchema, {
+					arch: "amd64",
+					os: "linux",
+					cpus: 8,
+					memoryBytes: 8n * GiB,
+					runtimes: ["vm"],
+				}),
+				usage: create(NodeUsageSchema, {
+					memoryUsedBytes: 1500n * 1024n * 1024n,
+				}),
+				diskRoomBytes: 40n * GiB,
+			}),
+			bases: [],
+			workspaces: [],
+			commands: [],
+		};
+
+		// First 4 GiB VM fits cleanly on idle 8 GiB ubu2.
+		const p4 = create(PlacementSchema, { memoryEstimateBytes: 4n * GiB });
+		const first = chooseCandidate(buildCandidates([ubu2], "cladefs", new Map()), p4, [], false, {
+			waitForCapacity: false,
+		});
+		expect(first.chosen?.host).toBe("ubu2");
+
+		// Second 4 GiB VM arriving before ubu2's next heartbeat sees the pending 4 GiB claim
+		// and does NOT double-pack onto 8 GiB ubu2.
+		const pending = new Map([["n-ubu2", { memoryBytes: 4n * GiB, diskBytes: 7n * GiB, count: 1 }]]);
+		const secondCands = buildCandidates([ubu2], "cladefs", new Map(), undefined, 0n, pending);
+		expect(secondCands[0].queued).toBe(1);
+		const second = chooseCandidate(secondCands, p4, [], false, { waitForCapacity: false });
+		expect(second.allBusy).toBe(true);
+		expect(second.chosen).toBeUndefined();
+	});
 });

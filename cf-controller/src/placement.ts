@@ -526,12 +526,19 @@ function fitsOnline(
 	return candidateUnfit(synth, p, hosts, requiredCapability) === "";
 }
 
+export interface PendingNodeResources {
+	memoryBytes: bigint;
+	diskBytes: bigint;
+	count: number;
+}
+
 export function buildCandidates(
 	nvs: NodeView[],
 	project: string,
 	mine: Map<string, string>,
 	sharedWarm?: (arch: string, runtimes: string[], os: string) => boolean,
 	projectScratchEpoch = 0n,
+	pendingByNode?: ReadonlyMap<string, PendingNodeResources>,
 ): Candidate[] {
 	// Track active cold base builds per (arch, runtime) across healthy online
 	// nodes so sibling nodes don't look "warm" via an obsolete shared base and
@@ -675,6 +682,10 @@ export function buildCandidates(
 			}
 		}
 
+		const pending = pendingByNode?.get(nv.node.id);
+		if (pending && pending.count > 0) {
+			queued += pending.count;
+		}
 		if (nv.hb) {
 			cpus = nv.hb.resources?.cpus ?? 0;
 			cpuBusy = nv.hb.usage?.cpuBusy ?? 0;
@@ -684,13 +695,21 @@ export function buildCandidates(
 			const used = nv.hb.usage?.memoryUsedBytes ?? 0n;
 			const reserved =
 				nv.hb.reservedMemoryBytes > knownRunningMem ? nv.hb.reservedMemoryBytes : knownRunningMem;
-			// Account for queued commands' memory reservations on top of running/used
-			// memory so concurrent CI/scheduled bursts spill onto idle siblings
-			// instead of packing past the node's memory limit before the next
-			// heartbeat (board #16856).
-			const committed = (used > reserved ? used : reserved) + queuedMem;
+			// Account for queued commands and controller-side in-flight workspace claims on
+			// top of running/used memory so concurrent CI/scheduled bursts spill onto idle
+			// siblings instead of packing past the node's memory limit before the next
+			// heartbeat (boards #16856, #17013).
+			const pendingMem = pending?.memoryBytes ?? 0n;
+			const committed = (used > reserved ? used : reserved) + queuedMem + pendingMem;
 			free = ram > committed ? ram - committed : 0n;
-			diskRoom = nv.hb.diskRoomBytes;
+			const pendingDisk = pending?.diskBytes ?? 0n;
+			const rawDiskRoom = nv.hb.diskRoomBytes;
+			diskRoom =
+				rawDiskRoom !== undefined && pendingDisk > 0n
+					? rawDiskRoom > pendingDisk
+						? rawDiskRoom - pendingDisk
+						: 0n
+					: rawDiskRoom;
 		}
 
 		out.push({

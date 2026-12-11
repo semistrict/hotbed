@@ -8,6 +8,7 @@ import {
 	CreateWorkspaceRequestSchema,
 	HeartbeatRequestSchema,
 	NodeSchema,
+	PlacementSchema,
 	ProjectSchema,
 	RepoSchema,
 	ResourcesSchema,
@@ -171,6 +172,75 @@ describe("createWhenFree max queue wait", () => {
 				}),
 			),
 		).rejects.toThrow(/nothing can queue for more than 15m/);
+	});
+
+	it("returns NodesBusy immediately without looping when waitForCapacity is false (board #17013)", async () => {
+		const GiB = 1024n ** 3n;
+		const fullNode = {
+			node: create(NodeSchema, { id: "n1", hostname: "ubu1", online: true }),
+			online: true,
+			tunnelConnected: true,
+			hb: create(HeartbeatRequestSchema, {
+				resources: create(ResourcesSchema, {
+					arch: "amd64",
+					cpus: 16,
+					memoryBytes: 18n * GiB,
+					runtimes: ["vm"],
+				}),
+				reservedMemoryBytes: 12n * GiB,
+				admission: create(AdmissionSchema, {
+					holding: true,
+					reason: "memory reserved",
+					signals: [create(AdmissionSignalSchema, { name: "memory-reserved", holding: true })],
+				}),
+			}),
+			commands: [],
+			bases: [],
+			workspaces: [],
+		};
+		const ctrl = {
+			now: () => 10_000,
+			placementWaitCapMs: 15,
+			maxQueueWaitMs: 60_000,
+			nodeChanges: new Wakeups(),
+			capacityChanges: new Wakeups(),
+			sessionRaces: new Map(),
+			creatingWS: new Map(),
+			cladefsTenantId: null,
+			follows: () => 0,
+			noteSessionWork: () => {},
+			beginActiveSessionWork: () => () => {},
+			views: () => [fullNode],
+			withPlacementLock: async <T>(fn: () => T) => fn(),
+			store: {
+				fleet: { addPlacement: () => {} },
+				sessions: {
+					live: (id: string) => create(SessionSchema, { id, project: "cladefs", agent: "agent" }),
+				},
+				projects: {
+					get: (name: string) =>
+						create(ProjectSchema, { name, repos: ["github.com/semistrict/cladefs"] }),
+					listRepos: () => [
+						create(RepoSchema, { id: "cladefs", url: "https://github.com/semistrict/cladefs.git" }),
+					],
+				},
+				workspaces: { ofSession: () => [], diskEstimate: () => 0n },
+				cladefs: { hasSharedBase: () => false },
+				workerConfigs: { get: () => null },
+			},
+		} as unknown as ControllerContext;
+
+		const { helpers } = createWorkspaceService(ctrl);
+		await expect(
+			helpers.createWhenFree(
+				create(CreateWorkspaceRequestSchema, {
+					sessionId: "ci-job-sess",
+					waitForCapacity: false,
+					placement: create(PlacementSchema, { arch: "amd64", memoryEstimateBytes: 10n * GiB }),
+				}),
+				AbortSignal.timeout(5_000),
+			),
+		).rejects.toThrow(/all eligible nodes are currently full/);
 	});
 });
 
