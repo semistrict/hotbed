@@ -67,7 +67,7 @@ export function memorySavingReminder(): string {
  */
 export function issueReminder(): string {
 	const p = ISSUE_PROJECT;
-	return `Hotbed itself failing you (a bug, a missing capability, a misleading error)? Search its board first: \`hotbed board read -p ${p} --text WORD\`. Hit one already there: +1 it (\`hotbed board react ID thumbs_up\`) and reply what you saw if it adds anything (\`hotbed board reply ID "..."\`). Else \`hotbed issue report TITLE -m DETAILS\` (a task on the ${p} board).`;
+	return `Hotbed infra failing, wedging, stalling, or forcing a workaround (stuck draining, memory holds, timeouts, refused placements, setup-step failures, bugs, or misleading errors)? Report it AUTOMATICALLY without waiting for the user to ask — never silently work around it: search \`hotbed board read -p ${p} --text WORD\` first; if already filed, +1 it (\`hotbed board react ID thumbs_up\`) and reply with your details (\`hotbed board reply ID "..."\`); otherwise run \`hotbed issue report TITLE -m DETAILS\` (files a task on the ${p} board).`;
 }
 
 export function compilerCacheReminder(): string {
