@@ -432,9 +432,22 @@ export const reviewEvents = sqliteTable(
 		doc: text("doc").notNull(),
 		byDoc: text("by_doc").notNull().default(""),
 		reviewerId: integer("reviewer_id").notNull().default(0),
+		walkthroughStep: integer("walkthrough_step").notNull().default(0),
+		hunkId: text("hunk_id").notNull().default(""),
 	},
 	(t) => [index("review_events_review").on(t.reviewId, t.seq)],
 );
+
+// PR walkthrough payload per review (immutable diff files/hunks + ordered
+// narrative steps + meat.dev stats), kept out of reviews.doc so ListReviews
+// and the 2s GetReview poll never pay for reading or serializing large diffs.
+export const reviewWalkthroughs = sqliteTable("review_walkthroughs", {
+	reviewId: integer("review_id")
+		.primaryKey()
+		.references(() => reviews.id),
+	updatedAt: integer("updated_at").notNull(),
+	doc: text("doc").notNull(),
+});
 
 export const gitCredentials = sqliteTable(
 	"git_credentials",

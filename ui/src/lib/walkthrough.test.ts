@@ -1,0 +1,139 @@
+import { create } from "@bufbuild/protobuf";
+import { describe, expect, it } from "vitest";
+import {
+  DiffFileSchema,
+  DiffFilterKind,
+  DiffHunkSchema,
+  FindingSchema,
+  FindingSeverity,
+  HunkFoldSchema,
+  LocationSchema,
+  ReviewWalkthroughSchema,
+  StepHunkSchema,
+  WalkthroughStatsSchema,
+  WalkthroughStepKind,
+  WalkthroughStepSchema,
+} from "../api";
+import {
+  applyHunkFolds,
+  buildFileStepsIndex,
+  buildFileTree,
+  findingsForHunk,
+  meatReductionPercent,
+  parseHunkRows,
+} from "./walkthrough";
+
+describe("walkthrough helpers", () => {
+  const sampleHunk = create(DiffHunkSchema, {
+    id: "H1",
+    path: "pkg/auth/token.go",
+    oldStart: 10,
+    oldCount: 4,
+    newStart: 10,
+    newCount: 6,
+    additions: 3,
+    deletions: 1,
+    content: [
+      " func Token() string {",
+      "-  return old()",
+      "+  b := make([]byte, 16)",
+      "+  rand.Read(b)",
+      "+  return hex.EncodeToString(b)",
+      " }",
+    ].join("\n"),
+  });
+
+  it("parses full hunk and sub-hunk slices with accurate line numbers", () => {
+    const full = parseHunkRows(sampleHunk);
+    expect(full).toHaveLength(6);
+    expect(full[0]).toMatchObject({ oldLine: 10, newLine: 10, kind: "ctx", sliceIndex: 1 });
+    expect(full[1]).toMatchObject({ oldLine: 11, newLine: null, kind: "del", sliceIndex: 2 });
+    expect(full[2]).toMatchObject({ oldLine: null, newLine: 11, kind: "add", sliceIndex: 3 });
+    expect(full[4]).toMatchObject({ oldLine: null, newLine: 13, kind: "add", sliceIndex: 5 });
+
+    // Sub-hunk slice starting at body line 3 preserves exact file line numbers (newLine=11).
+    const sliced = parseHunkRows(sampleHunk, { lineStart: 3, lineEnd: 5 });
+    expect(sliced).toHaveLength(3);
+    expect(sliced[0]).toMatchObject({ sliceIndex: 1, bodyIndex: 3, newLine: 11, kind: "add" });
+    expect(sliced[2]).toMatchObject({ sliceIndex: 3, bodyIndex: 5, newLine: 13, kind: "add" });
+  });
+
+  it("applies meat.dev folds and expands individual folds or raw mode", () => {
+    const rows = parseHunkRows(sampleHunk);
+    const folds = [create(HunkFoldSchema, { startLine: 3, endLine: 4, reason: "crypto boilerplate" })];
+
+    const abridged = applyHunkFolds(rows, folds, new Set(), false);
+    expect(abridged).toHaveLength(5);
+    expect(abridged[2]).toMatchObject({
+      type: "fold",
+      key: "3-4",
+      reason: "crypto boilerplate",
+      additions: 2,
+      deletions: 0,
+    });
+
+    const expanded = applyHunkFolds(rows, folds, new Set(["3-4"]), false);
+    expect(expanded).toHaveLength(6);
+    expect(expanded.every((item) => item.type === "row")).toBe(true);
+
+    const raw = applyHunkFolds(rows, folds, new Set(), true);
+    expect(raw).toHaveLength(6);
+  });
+
+  it("matches findings to hunks by file and line range", () => {
+    const f1 = create(FindingSchema, {
+      id: 1,
+      title: "Unchecked rand.Read error",
+      severity: FindingSeverity.IMPORTANT,
+      locations: [create(LocationSchema, { path: "pkg/auth/token.go", startLine: 12 })],
+    });
+    const f2 = create(FindingSchema, {
+      id: 2,
+      title: "Far away line",
+      severity: FindingSeverity.NIT,
+      locations: [create(LocationSchema, { path: "pkg/auth/token.go", startLine: 200 })],
+    });
+    expect(findingsForHunk([f1, f2], sampleHunk).map((f) => f.id)).toEqual([1]);
+  });
+
+  it("maps files across multiple narrative steps and compresses file tree directories", () => {
+    const wt = create(ReviewWalkthroughSchema, {
+      hunks: [sampleHunk],
+      files: [
+        create(DiffFileSchema, { path: "cf-controller/src/services/reviews.ts", status: "modified", filterKind: DiffFilterKind.ESSENTIAL }),
+        create(DiffFileSchema, { path: "cf-controller/src/services/board.ts", status: "modified", filterKind: DiffFilterKind.ESSENTIAL }),
+      ],
+      steps: [
+        create(WalkthroughStepSchema, {
+          index: 1,
+          title: "Step 1",
+          kind: WalkthroughStepKind.CORE,
+          hunks: [create(StepHunkSchema, { hunkId: "H1", lineStart: 1, lineEnd: 3 })],
+        }),
+        create(WalkthroughStepSchema, {
+          index: 2,
+          title: "Step 2",
+          kind: WalkthroughStepKind.SUPPORTING,
+          hunks: [create(StepHunkSchema, { hunkId: "H1", lineStart: 4, lineEnd: 6 })],
+        }),
+      ],
+    });
+
+    const idx = buildFileStepsIndex(wt);
+    expect(idx.get("pkg/auth/token.go")?.map((s) => s.stepIndex)).toEqual([1, 2]);
+
+    const tree = buildFileTree(wt.files);
+    expect(tree).toHaveLength(1);
+    expect(tree[0]!.name).toBe("cf-controller/src/services");
+    expect(tree[0]!.children.map((c) => c.name)).toEqual(["board.ts", "reviews.ts"]);
+  });
+
+  it("computes meat reduction percentage including folded lines", () => {
+    const stats = create(WalkthroughStatsSchema, {
+      totalChangedLines: 100,
+      essentialChangedLines: 40,
+      foldedChangedLines: 10,
+    });
+    expect(meatReductionPercent(stats)).toBe(70);
+  });
+});

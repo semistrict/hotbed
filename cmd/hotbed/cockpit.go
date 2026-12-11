@@ -60,9 +60,10 @@ var pages = map[protoreflect.FullName]struct{ kind, key protoreflect.Name }{
 	fullName(&pb.Memory{}):           {"memories", "id"},
 	fullName(&pb.Skill{}):            {"skills", "id"},
 	fullName(&pb.PersistentAgent{}):  {"agents", "id"},
-	fullName(&pb.Question{}):         {"questions", "id"},
-	fullName(&pb.Review{}):           {"reviews", "id"},
-	fullName(&pb.BoardMessage{}):     {"board", "id"},
+	fullName(&pb.Question{}):          {"questions", "id"},
+	fullName(&pb.Review{}):            {"reviews", "id"},
+	fullName(&pb.ReviewWalkthrough{}): {"reviews", "review_id"},
+	fullName(&pb.BoardMessage{}):      {"board", "id"},
 }
 
 func fullName(m proto.Message) protoreflect.FullName { return m.ProtoReflect().Descriptor().FullName() }

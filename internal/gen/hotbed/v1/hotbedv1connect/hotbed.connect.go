@@ -390,6 +390,12 @@ const (
 	// ReviewServiceListResponsesProcedure is the procedure name of the ReviewService's ListResponses
 	// RPC.
 	ReviewServiceListResponsesProcedure = "/hotbed.v1.ReviewService/ListResponses"
+	// ReviewServiceSetWalkthroughProcedure is the procedure name of the ReviewService's SetWalkthrough
+	// RPC.
+	ReviewServiceSetWalkthroughProcedure = "/hotbed.v1.ReviewService/SetWalkthrough"
+	// ReviewServiceGetWalkthroughProcedure is the procedure name of the ReviewService's GetWalkthrough
+	// RPC.
+	ReviewServiceGetWalkthroughProcedure = "/hotbed.v1.ReviewService/GetWalkthrough"
 	// GitAuthServiceStartGitHubLoginProcedure is the procedure name of the GitAuthService's
 	// StartGitHubLogin RPC.
 	GitAuthServiceStartGitHubLoginProcedure = "/hotbed.v1.GitAuthService/StartGitHubLogin"
@@ -5577,6 +5583,21 @@ var (
 			IdempotencyLevel: connect.IdempotencyIdempotent,
 		}
 	})
+	reviewServiceSetWalkthroughSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("ReviewService").Methods().ByName("SetWalkthrough"),
+			Procedure:  ReviewServiceSetWalkthroughProcedure,
+		}
+	})
+	reviewServiceGetWalkthroughSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType:       connect.StreamTypeUnary,
+			Schema:           v1.File_hotbed_v1_hotbed_proto.Services().ByName("ReviewService").Methods().ByName("GetWalkthrough"),
+			Procedure:        ReviewServiceGetWalkthroughProcedure,
+			IdempotencyLevel: connect.IdempotencyIdempotent,
+		}
+	})
 )
 
 // ReviewServiceClient is a client for the hotbed.v1.ReviewService service.
@@ -5637,6 +5658,14 @@ type ReviewServiceClient interface {
 	// The responses to a review since you last asked (or --after N; --all
 	// for every one), the user's above all.
 	ListResponses(context.Context, *v1.ListResponsesRequest) (*v1.ListResponsesResponse, error)
+	// Attach or replace the narrative PR walkthrough for a review.
+	// Organizes the review's immutable base..head diff into ordered hunk-based
+	// narrative steps, with meat.dev-style noise filtering (imports, generated
+	// files, exact moves, and demoted boilerplate) gathered into the final
+	// "Other changes" step so 100% of the diff remains auditable.
+	SetWalkthrough(context.Context, *v1.SetWalkthroughRequest) (*v1.ReviewWalkthrough, error)
+	// Fetch the narrative PR walkthrough attached to a review.
+	GetWalkthrough(context.Context, *v1.GetWalkthroughRequest) (*v1.ReviewWalkthrough, error)
 }
 
 // NewReviewServiceClient constructs a client for the hotbed.v1.ReviewService service. Multiple
@@ -5703,6 +5732,14 @@ type ReviewServiceHandler interface {
 	// The responses to a review since you last asked (or --after N; --all
 	// for every one), the user's above all.
 	ListResponses(context.Context, *v1.ListResponsesRequest) (*v1.ListResponsesResponse, error)
+	// Attach or replace the narrative PR walkthrough for a review.
+	// Organizes the review's immutable base..head diff into ordered hunk-based
+	// narrative steps, with meat.dev-style noise filtering (imports, generated
+	// files, exact moves, and demoted boilerplate) gathered into the final
+	// "Other changes" step so 100% of the diff remains auditable.
+	SetWalkthrough(context.Context, *v1.SetWalkthroughRequest) (*v1.ReviewWalkthrough, error)
+	// Fetch the narrative PR walkthrough attached to a review.
+	GetWalkthrough(context.Context, *v1.GetWalkthroughRequest) (*v1.ReviewWalkthrough, error)
 }
 
 // RegisterReviewServiceHandler registers svc as the hotbed.v1.ReviewService implementation on
@@ -5721,6 +5758,8 @@ func RegisterReviewServiceHandler(server *connect.Server, svc ReviewServiceHandl
 		connect.Method{Spec: reviewServiceDecideFindingsSpec(), Handler: adapter.decideFindings},
 		connect.Method{Spec: reviewServiceRespondSpec(), Handler: adapter.respond},
 		connect.Method{Spec: reviewServiceListResponsesSpec(), Handler: adapter.listResponses},
+		connect.Method{Spec: reviewServiceSetWalkthroughSpec(), Handler: adapter.setWalkthrough},
+		connect.Method{Spec: reviewServiceGetWalkthroughSpec(), Handler: adapter.getWalkthrough},
 	)
 }
 
@@ -5769,6 +5808,14 @@ func (UnimplementedReviewServiceHandler) Respond(context.Context, *v1.RespondReq
 
 func (UnimplementedReviewServiceHandler) ListResponses(context.Context, *v1.ListResponsesRequest) (*v1.ListResponsesResponse, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.ReviewService.ListResponses is not implemented")
+}
+
+func (UnimplementedReviewServiceHandler) SetWalkthrough(context.Context, *v1.SetWalkthroughRequest) (*v1.ReviewWalkthrough, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.ReviewService.SetWalkthrough is not implemented")
+}
+
+func (UnimplementedReviewServiceHandler) GetWalkthrough(context.Context, *v1.GetWalkthroughRequest) (*v1.ReviewWalkthrough, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.ReviewService.GetWalkthrough is not implemented")
 }
 
 type reviewServiceClient struct {
@@ -5858,6 +5905,22 @@ func (c *reviewServiceClient) Respond(ctx context.Context, req *v1.RespondReques
 func (c *reviewServiceClient) ListResponses(ctx context.Context, req *v1.ListResponsesRequest) (*v1.ListResponsesResponse, error) {
 	var res v1.ListResponsesResponse
 	if err := c.client.CallUnary(ctx, reviewServiceListResponsesSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *reviewServiceClient) SetWalkthrough(ctx context.Context, req *v1.SetWalkthroughRequest) (*v1.ReviewWalkthrough, error) {
+	var res v1.ReviewWalkthrough
+	if err := c.client.CallUnary(ctx, reviewServiceSetWalkthroughSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *reviewServiceClient) GetWalkthrough(ctx context.Context, req *v1.GetWalkthroughRequest) (*v1.ReviewWalkthrough, error) {
+	var res v1.ReviewWalkthrough
+	if err := c.client.CallUnary(ctx, reviewServiceGetWalkthroughSpec(), req, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil
@@ -5991,6 +6054,30 @@ func (h reviewServiceHandler) listResponses(ctx context.Context, _ connect.Spec,
 		return err
 	}
 	res, err := h.svc.ListResponses(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h reviewServiceHandler) setWalkthrough(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.SetWalkthroughRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.SetWalkthrough(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h reviewServiceHandler) getWalkthrough(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.GetWalkthroughRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.GetWalkthrough(ctx, &req)
 	if err != nil {
 		return err
 	}

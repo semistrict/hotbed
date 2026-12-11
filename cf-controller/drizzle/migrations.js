@@ -44,6 +44,7 @@ import m0041 from "./0041_api_tokens_login.sql";
 import m0042 from "./0042_fat_shiva.sql";
 import m0043 from "./0043_conscious_proemial_gods.sql";
 import m0044 from "./0044_chubby_maverick.sql";
+import m0045 from "./0045_perfect_ben_parker.sql";
 
 export default {
 	journal,
@@ -93,5 +94,6 @@ export default {
 		m0042,
 		m0043,
 		m0044,
+		m0045,
 	},
 };

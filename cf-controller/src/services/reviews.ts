@@ -1052,6 +1052,9 @@ export function createReviewService(
 			if (req.quick !== QuickResponse.UNSPECIFIED && req.findingId === 0) {
 				throw hotbedError(ErrorCode.InvalidArgs, "a quick response is to a finding: name it");
 			}
+			if (req.walkthroughStep < 0) {
+				throw hotbedError(ErrorCode.InvalidArgs, "walkthrough step must be >= 0");
+			}
 			const { by, project } = ctrl.makeStamp(getCaller(ctx.values), {
 				sessionId: req.sessionId,
 				actorKind: req.actorKind,
@@ -1066,6 +1069,8 @@ export function createReviewService(
 				by,
 				quick: req.quick,
 				text: req.text,
+				walkthroughStep: req.walkthroughStep,
+				hunkId: req.hunkId.trim(),
 			});
 			const saved = ctrl.store.reviews.addResponse(ev, req.after, (r, f) => {
 				inProject("review", r.id, r.project, project, by);
@@ -1104,6 +1109,57 @@ export function createReviewService(
 				cursor,
 				...(responses.length > 0 ? { reminder: MEMORY_FEEDBACK_REMINDER } : {}),
 			});
+		},
+
+		setWalkthrough(req, ctx) {
+			const wt = req.walkthrough;
+			if (!wt) {
+				throw hotbedError(ErrorCode.InvalidArgs, "walkthrough payload is required").withSuggestion(
+					`hotbed review walkthrough ${req.reviewId} --from-commits (or --from-diff / --plan-file FILE)`,
+				);
+			}
+			if (wt.steps.length === 0 && wt.files.length === 0 && wt.hunks.length === 0) {
+				throw hotbedError(
+					ErrorCode.InvalidArgs,
+					"walkthrough must include at least one step, file, or hunk",
+				);
+			}
+			const hunkIds = new Set(wt.hunks.map((h) => h.id));
+			for (const step of wt.steps) {
+				if (!step.title.trim()) {
+					throw hotbedError(
+						ErrorCode.InvalidArgs,
+						`walkthrough step ${step.index || "?"} is missing a title`,
+					);
+				}
+				for (const sh of step.hunks) {
+					if (!sh.hunkId || !hunkIds.has(sh.hunkId)) {
+						throw hotbedError(
+							ErrorCode.InvalidArgs,
+							`walkthrough step "${step.title}" references unknown hunk_id "${sh.hunkId}"`,
+						);
+					}
+				}
+			}
+			const { by, project } = ctrl.agentStamp(getCaller(ctx.values), req.sessionId, "", {
+				model: req.model,
+				subagent: req.subagent,
+				t3codeThreadId: req.t3codeThreadId,
+			});
+			return ctrl.store.reviews.setWalkthrough(req.reviewId, wt, by, (r) => {
+				inProject("review", r.id, r.project, project, by);
+				if (r.state === ReviewState.CANCELLED) {
+					throw hotbedError(
+						ErrorCode.Conflict,
+						`review ${r.id} is cancelled, ${stamped(r.ended)}: cannot attach a walkthrough`,
+					);
+				}
+				return enrichImplementerStamp(r, by);
+			});
+		},
+
+		getWalkthrough(req) {
+			return ctrl.store.reviews.getWalkthrough(req.reviewId);
 		},
 	};
 }

@@ -13,11 +13,13 @@ import {
 	ReviewStateSchema,
 	ReviewUpdate_What,
 	ReviewUpdateSchema,
+	ReviewWalkthroughSchema,
 	SessionEventSchema,
 	StampSchema,
 	type Finding,
 	type Review,
 	type ReviewEvent,
+	type ReviewWalkthrough,
 	type Stamp,
 } from "../gen/hotbed/v1/hotbed_pb.ts";
 import { enumFromName, enumName } from "../enums.ts";
@@ -30,6 +32,10 @@ import type { ProjectStore } from "./projects.ts";
 import type { SessionStore } from "./sessions.ts";
 
 const stateName = (s: ReviewState): string => enumName(ReviewStateSchema, s);
+
+// Cloudflare Durable Object SQLite rows cap at 2 MiB; leave headroom for UTF-8
+// encoding and JSON overhead.
+const MAX_WALKTHROUGH_DOC_BYTES = 1_500_000;
 
 /**
  * A finding still to resolve: undecided, or accepted and not yet fixed (or
@@ -465,7 +471,13 @@ export class ReviewStore {
 					).withSuggestion(`hotbed review responses ${r.id}`);
 				}
 			}
-			const about = f ? `finding ${f.id} (${f.title}) of review ${r.id}` : `review ${r.id}`;
+			const about = f
+				? `finding ${f.id} (${f.title}) of review ${r.id}`
+				: e.hunkId
+					? `walkthrough step ${e.walkthroughStep || "?"} (${e.hunkId}) of review ${r.id}`
+					: e.walkthroughStep > 0
+						? `walkthrough step ${e.walkthroughStep} of review ${r.id}`
+						: `review ${r.id}`;
 			e.what = "responded";
 			e.seq = this.insertEvent(e, "");
 			this.sql.exec(
@@ -487,10 +499,71 @@ export class ReviewStore {
 		});
 	}
 
+	getWalkthrough(reviewId: number): ReviewWalkthrough {
+		// Verify the review exists so missing review vs missing walkthrough have
+		// distinct, actionable error messages.
+		const rev = this.sql.exec("SELECT id FROM reviews WHERE id = ?", reviewId).toArray();
+		if (rev.length === 0) throw hotbedError(ErrorCode.NotFound, `no review ${reviewId}`);
+		const rows = this.sql
+			.exec("SELECT doc FROM review_walkthroughs WHERE review_id = ?", reviewId)
+			.toArray();
+		if (rows.length === 0) {
+			throw hotbedError(
+				ErrorCode.NotFound,
+				`review ${reviewId} has no walkthrough yet`,
+			).withSuggestion(
+				`hotbed review walkthrough ${reviewId} --from-commits (or --from-diff / --plan-file FILE)`,
+			);
+		}
+		const wt = unmarshal(ReviewWalkthroughSchema, str(rows[0].doc));
+		wt.reviewId = reviewId;
+		return wt;
+	}
+
+	setWalkthrough(
+		reviewId: number,
+		walkthrough: ReviewWalkthrough,
+		by: Stamp,
+		check: (r: Review) => Stamp | void,
+	): ReviewWalkthrough {
+		return this.sql.tx(() => {
+			const r = this.get(reviewId, false);
+			const stamp = check(r) ?? by;
+			const stored = clone(ReviewWalkthroughSchema, walkthrough);
+			stored.reviewId = reviewId;
+			stored.authored = stamp;
+			stored.cockpitUrl = "";
+			const doc = marshal(ReviewWalkthroughSchema, stored);
+			if (new TextEncoder().encode(doc).byteLength > MAX_WALKTHROUGH_DOC_BYTES) {
+				throw hotbedError(
+					ErrorCode.InvalidArgs,
+					`walkthrough for review ${reviewId} exceeds the ${(MAX_WALKTHROUGH_DOC_BYTES / 1_000_000).toFixed(1)} MB storage limit`,
+				).withSuggestion("exclude or summarize large generated files, or narrow the diff range");
+			}
+			this.sql.exec(
+				`INSERT INTO review_walkthroughs (review_id, updated_at, doc) VALUES (?, ?, ?)
+				 ON CONFLICT(review_id) DO UPDATE SET updated_at = excluded.updated_at, doc = excluded.doc`,
+				reviewId,
+				stamp.at,
+				doc,
+			);
+			r.walkthroughUpdatedAt = stamp.at;
+			r.walkthroughSteps = stored.steps.length;
+			r.updatedAt = stamp.at;
+			const eventStamp = clone(StampSchema, stamp);
+			const st = stored.stats;
+			eventStamp.reason = st
+				? `${stored.steps.length} steps (${st.essentialChangedLines}/${st.totalChangedLines} essential lines)`
+				: `${stored.steps.length} steps`;
+			this.save(r, "walkthrough", eventStamp);
+			return stored;
+		});
+	}
+
 	eventsAfter(reviewId: number, afterSeq: bigint): ReviewEvent[] {
 		return this.sql
 			.exec(
-				"SELECT seq, finding_id, what, at, session, host, quick, text, by_doc, reviewer_id FROM review_events WHERE review_id = ? AND seq > ? ORDER BY seq",
+				"SELECT seq, finding_id, what, at, session, host, quick, text, by_doc, reviewer_id, walkthrough_step, hunk_id FROM review_events WHERE review_id = ? AND seq > ? ORDER BY seq",
 				reviewId,
 				afterSeq,
 			)
@@ -518,6 +591,8 @@ export class ReviewStore {
 					quick: enumFromName(QuickResponseSchema, str(row.quick)),
 					text: str(row.text),
 					reviewerId: num(row.reviewer_id),
+					walkthroughStep: num(row.walkthrough_step),
+					hunkId: str(row.hunk_id),
 				});
 			});
 	}
@@ -657,7 +732,7 @@ export class ReviewStore {
 	private insertEvent(e: ReviewEvent, doc: string): bigint {
 		const byDoc = e.by ? marshal(StampSchema, e.by) : "";
 		const seq = this.sql.insert(
-			"INSERT INTO review_events (review_id, finding_id, what, at, session, host, quick, text, doc, by_doc, reviewer_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+			"INSERT INTO review_events (review_id, finding_id, what, at, session, host, quick, text, doc, by_doc, reviewer_id, walkthrough_step, hunk_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 			e.reviewId,
 			e.findingId,
 			e.what,
@@ -669,6 +744,8 @@ export class ReviewStore {
 			doc,
 			byDoc,
 			e.reviewerId,
+			e.walkthroughStep,
+			e.hunkId,
 		);
 		return BigInt(seq);
 	}

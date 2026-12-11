@@ -20,7 +20,7 @@ import { ProjectsPage } from "./pages/Projects";
 import { MemoriesPage, MemoryDetailPage, type MemoriesSearch } from "./pages/Memories";
 import { SkillDetailPage, SkillsPage, type SkillsSearch } from "./pages/Skills";
 import { QuestionDetailPage, QuestionsPage, type QuestionsSearch } from "./pages/Questions";
-import { ReviewPage } from "./pages/Review";
+import { ReviewPage, type ReviewSearch, type ReviewViewMode } from "./pages/Review";
 import { ReviewsPage, type ReviewsSearch } from "./pages/Reviews";
 import { REVIEWS_TABS, type ReviewsTab } from "./lib/reviews";
 import { SandboxesPage } from "./pages/Sandboxes";
@@ -92,7 +92,17 @@ const reviews = createRoute({
     model: text(s.model),
   }),
 });
-const review = createRoute({ getParentRoute: () => root, path: "/reviews/$id", component: ReviewPage });
+const REVIEW_VIEWS: readonly ReviewViewMode[] = ["walkthrough", "files", "findings"];
+const review = createRoute({
+  getParentRoute: () => root,
+  path: "/reviews/$id",
+  component: ReviewPage,
+  validateSearch: (s: Record<string, unknown>): ReviewSearch => ({
+    view: typeof s.view === "string" && REVIEW_VIEWS.includes(s.view as ReviewViewMode) ? (s.view as ReviewViewMode) : undefined,
+    step: positive(s.step),
+    file: text(s.file),
+  }),
+});
 const schedules = createRoute({ getParentRoute: () => root, path: "/schedules", component: SchedulesPage });
 const ciRuns = createRoute({ getParentRoute: () => root, path: "/ci", component: CIPage });
 const CI_RUN_TABS: readonly CIRunTab[] = ["dag", "logs", "blobs", "annotations"];

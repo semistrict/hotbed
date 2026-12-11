@@ -1,7 +1,7 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useParams } from "@tanstack/react-router";
-import { ChevronRightIcon } from "lucide-react";
-import { useState } from "react";
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
+import { ChevronRightIcon, FileCode2, Flag, Sparkles } from "lucide-react";
+import { useCallback, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -20,10 +20,14 @@ import {
   type Review,
   type Reviewer,
   type ReviewEvent,
+  type ReviewWalkthrough,
   type Snapshot,
 } from "../api";
+import { CopyButton } from "../components/CopyButton";
 import { Markdown } from "../components/Markdown";
 import { ProjectTag } from "../components/ProjectTag";
+import { ReviewFilesView } from "../components/ReviewFilesView";
+import { ReviewWalkthroughView } from "../components/ReviewWalkthroughView";
 import { SessionLink } from "../components/SessionLink";
 import { StampLine } from "../components/StampLine";
 import { T3ThreadTag } from "../components/T3ThreadTag";
@@ -47,14 +51,53 @@ import {
 } from "../lib/reviews";
 import { REVIEW_STATE, SeverityCounts } from "./Reviews";
 
+export type ReviewViewMode = "walkthrough" | "files" | "findings";
+
+export interface ReviewSearch {
+  view?: ReviewViewMode;
+  step?: number;
+  file?: string;
+}
+
 export function ReviewPage() {
   const { id } = useParams({ from: "/reviews/$id" });
+  const search = useSearch({ from: "/reviews/$id" });
+  const navigate = useNavigate({ from: "/reviews/$id" });
   const { data: s } = useSnapshot();
-  const review = useQuery({ queryKey: ["review", Number(id)], queryFn: () => clients.reviews.getReview({ id: Number(id) }), refetchInterval: 2000 });
+  const reviewId = Number(id);
+  const review = useQuery({
+    queryKey: ["review", reviewId],
+    queryFn: () => clients.reviews.getReview({ id: reviewId }),
+    refetchInterval: 2000,
+    placeholderData: keepPreviousData,
+  });
+  const walkthroughUpdatedAt = review.data?.walkthroughUpdatedAt ?? 0n;
+  const walkthrough = useQuery({
+    queryKey: ["review-walkthrough", reviewId, String(walkthroughUpdatedAt)],
+    queryFn: () => clients.reviews.getWalkthrough({ reviewId }),
+    enabled: walkthroughUpdatedAt > 0n,
+    placeholderData: keepPreviousData,
+  });
+
+  const setSearch = useCallback(
+    (next: Partial<ReviewSearch>) => void navigate({ search: (prev) => ({ ...prev, ...next }), replace: true }),
+    [navigate],
+  );
+
   if (!s) return null;
   if (review.isError) return <div className="rounded-xl border border-critical/40 bg-card p-6 font-mono text-[12px] text-critical">{String(review.error)}</div>;
   if (!review.data) return <div className="py-24 text-center font-mono text-[12px] text-muted-foreground">loading review {id}…</div>;
-  return <ReviewView s={s} r={review.data} />;
+  return (
+    <ReviewView
+      s={s}
+      r={review.data}
+      walkthrough={walkthroughUpdatedAt > 0n ? walkthrough.data : undefined}
+      walkthroughLoading={walkthroughUpdatedAt > 0n && walkthrough.isPending && !walkthrough.data}
+      walkthroughError={walkthroughUpdatedAt > 0n && walkthrough.isError ? walkthrough.error : undefined}
+      search={search}
+      onSearch={setSearch}
+    />
+  );
 }
 
 const REVIEWER_STATE: Record<ReviewerState, { text: string; className: string }> = {
@@ -64,13 +107,49 @@ const REVIEWER_STATE: Record<ReviewerState, { text: string; className: string }>
   [ReviewerState.FAILED]: { text: "✕ failed", className: "text-critical" },
 };
 
-function ReviewView({ s, r }: { s: Snapshot; r: Review }) {
+function ReviewView({
+  s,
+  r,
+  walkthrough,
+  walkthroughLoading,
+  walkthroughError,
+  search,
+  onSearch,
+}: {
+  s: Snapshot;
+  r: Review;
+  walkthrough?: ReviewWalkthrough;
+  walkthroughLoading: boolean;
+  walkthroughError?: unknown;
+  search: ReviewSearch;
+  onSearch: (next: Partial<ReviewSearch>) => void;
+}) {
   const now = Number(s.now);
   const groups = bySeverity(r.findings);
   const state = REVIEW_STATE[r.state] ?? REVIEW_STATE[ReviewState.REQUESTED];
   const implStamp = r.implementer ?? r.requested;
   const implModel = r.implementerModel || implStamp?.model || "";
   const separateRequester = r.implementer && r.requested && r.implementer.session !== r.requested.session;
+  const hasWalkthrough = r.walkthroughUpdatedAt > 0n;
+  const activeView: ReviewViewMode = search.view ?? (hasWalkthrough ? "walkthrough" : "findings");
+  const activeStep = search.step ?? 1;
+
+  const jumpToFinding = useCallback(
+    (findingId: number) => {
+      onSearch({ view: "findings" });
+      requestAnimationFrame(() => {
+        document.getElementById(`finding-${findingId}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
+    },
+    [onSearch],
+  );
+
+  const jumpToStep = useCallback(
+    (stepIndex: number) => {
+      onSearch({ view: "walkthrough", step: stepIndex });
+    },
+    [onSearch],
+  );
 
   return (
     <div className="space-y-6">
@@ -85,9 +164,100 @@ function ReviewView({ s, r }: { s: Snapshot; r: Review }) {
           <ProjectTag name={r.project} />
           <span className={`font-mono text-[11px] ${state.className}`}>{state.text}</span>
           <SeverityCounts r={r} />
+          {hasWalkthrough && (
+            <Badge variant="outline" className="h-auto rounded-md border-primary/40 bg-ember-wash px-1.5 py-0.5 font-mono text-[10.5px] font-normal text-primary">
+              walkthrough · {r.walkthroughSteps} step{r.walkthroughSteps === 1 ? "" : "s"}
+            </Badge>
+          )}
         </div>
         <h1 className="display text-[26px] leading-tight font-semibold text-balance sm:text-[34px] lg:text-[38px]">{r.title}</h1>
       </header>
+
+      {/* Primary View Switcher: Walkthrough (Guide View) · Files (File Tree) · Findings */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div role="tablist" aria-label="Review view" className="inline-flex rounded-xl border border-border bg-card p-1 font-mono text-[11.5px]">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeView === "walkthrough"}
+            onClick={() => onSearch({ view: "walkthrough" })}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 transition-colors ${
+              activeView === "walkthrough" ? "bg-ember-wash text-primary font-semibold" : "text-muted-foreground hover:text-foreground"
+            }`}
+          >
+            <Sparkles className="size-3.5" />
+            <span>Walkthrough</span>
+            {r.walkthroughSteps > 0 && <span className="text-[10px] opacity-80">({r.walkthroughSteps})</span>}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeView === "files"}
+            onClick={() => onSearch({ view: "files" })}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 transition-colors ${
+              activeView === "files" ? "bg-ember-wash text-primary font-semibold" : "text-muted-foreground hover:text-foreground"
+            }`}
+          >
+            <FileCode2 className="size-3.5" />
+            <span>Files</span>
+            {walkthrough && <span className="text-[10px] opacity-80">({walkthrough.files.length})</span>}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeView === "findings"}
+            onClick={() => onSearch({ view: "findings" })}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 transition-colors ${
+              activeView === "findings" ? "bg-ember-wash text-primary font-semibold" : "text-muted-foreground hover:text-foreground"
+            }`}
+          >
+            <Flag className="size-3.5" />
+            <span>Findings</span>
+            <span className="text-[10px] opacity-80">({r.findings.length})</span>
+          </button>
+        </div>
+      </div>
+
+      {activeView === "walkthrough" ? (
+        walkthrough ? (
+          <ReviewWalkthroughView
+            review={r}
+            walkthrough={walkthrough}
+            activeStep={activeStep}
+            now={now}
+            onSelectStep={jumpToStep}
+            onJumpFinding={jumpToFinding}
+            onOpenFiles={() => onSearch({ view: "files" })}
+          />
+        ) : walkthroughLoading ? (
+          <Card>
+            <div className="py-12 text-center font-mono text-[12px] text-muted-foreground">loading PR walkthrough…</div>
+          </Card>
+        ) : walkthroughError ? (
+          <div className="rounded-xl border border-critical/40 bg-card p-6 font-mono text-[12px] text-critical">{String(walkthroughError)}</div>
+        ) : (
+          <WalkthroughEmptyState reviewId={r.id} />
+        )
+      ) : activeView === "files" ? (
+        walkthrough ? (
+          <ReviewFilesView
+            review={r}
+            walkthrough={walkthrough}
+            selectedFile={search.file}
+            now={now}
+            onSelectFile={(file) => onSearch({ view: "files", file })}
+            onJumpStep={jumpToStep}
+            onJumpFinding={jumpToFinding}
+          />
+        ) : walkthroughLoading ? (
+          <Card>
+            <div className="py-12 text-center font-mono text-[12px] text-muted-foreground">loading diff files…</div>
+          </Card>
+        ) : (
+          <WalkthroughEmptyState reviewId={r.id} />
+        )
+      ) : null}
+
       <Card>
         <dl className="grid gap-x-8 gap-y-3 text-[12px] sm:grid-cols-2 lg:grid-cols-4">
           <Fact label="version">
@@ -164,33 +334,35 @@ function ReviewView({ s, r }: { s: Snapshot; r: Review }) {
         {r.reviewers.length === 0 && r.report && <Report text={r.report} />}
       </Card>
 
-      {r.findings.length === 0 ? (
-        <Card>
-          <Empty>
-            {r.state === ReviewState.DONE || r.state === ReviewState.CLOSED
-              ? "The reviewer found nothing."
-              : ended(r.state)
-                ? "No findings."
-                : "No findings yet; the page follows the review as it goes."}
-          </Empty>
-        </Card>
-      ) : (
-        groups.map((g) => {
-          const sev = SEVERITIES.find((x) => x.severity === g.severity);
-          return (
-            <section key={g.severity} className="space-y-3">
-              <h2 className="rise flex items-baseline gap-2">
-                <span className={`display text-[22px] font-medium ${SEVERITY_TONE[g.severity]}`}>{sev?.label}</span>
-                <span className="font-mono text-[11px] text-muted-foreground">
-                  {g.findings.length} · {sev?.hint}
-                </span>
-              </h2>
-              {g.findings.map((f, i) => (
-                <FindingCard key={f.id} r={r} f={f} now={now} delay={40 * Math.min(i, 6)} />
-              ))}
-            </section>
-          );
-        })
+      {activeView === "findings" && (
+        r.findings.length === 0 ? (
+          <Card>
+            <Empty>
+              {r.state === ReviewState.DONE || r.state === ReviewState.CLOSED
+                ? "The reviewer found nothing."
+                : ended(r.state)
+                  ? "No findings."
+                  : "No findings yet; the page follows the review as it goes."}
+            </Empty>
+          </Card>
+        ) : (
+          groups.map((g) => {
+            const sev = SEVERITIES.find((x) => x.severity === g.severity);
+            return (
+              <section key={g.severity} className="space-y-3">
+                <h2 className="rise flex items-baseline gap-2">
+                  <span className={`display text-[22px] font-medium ${SEVERITY_TONE[g.severity]}`}>{sev?.label}</span>
+                  <span className="font-mono text-[11px] text-muted-foreground">
+                    {g.findings.length} · {sev?.hint}
+                  </span>
+                </h2>
+                {g.findings.map((f, i) => (
+                  <FindingCard key={f.id} r={r} f={f} now={now} delay={40 * Math.min(i, 6)} />
+                ))}
+              </section>
+            );
+          })
+        )
       )}
 
       <Card title="On the review as a whole" sub="Comments for the implementer">
@@ -199,6 +371,42 @@ function ReviewView({ s, r }: { s: Snapshot; r: Review }) {
       </Card>
       <Timeline r={r} now={now} />
     </div>
+  );
+}
+
+function WalkthroughEmptyState({ reviewId }: { reviewId: number }) {
+  const fromCommits = `hotbed review walkthrough ${reviewId} --from-commits`;
+  const fromDiff = `hotbed review walkthrough ${reviewId} --from-diff`;
+  const fromPlan = `hotbed review walkthrough ${reviewId} --plan-file plan.json`;
+
+  return (
+    <Card
+      title="No PR walkthrough attached yet"
+      sub="Organize this review's immutable diff into hunk-based narrative steps with meat.dev-style noise filtering."
+    >
+      <div className="space-y-3 text-[12.5px] text-muted-foreground">
+        <p>
+          Attach a walkthrough from the checkout holding this review&apos;s pinned commits. Imports, generated files, lockfiles, and exact
+          moved blocks are separated automatically into the final <strong className="text-foreground">Other changes</strong> step so 100% of
+          the diff remains auditable without drowning the story.
+        </p>
+        <div className="space-y-2">
+          {[
+            { label: "One step per commit + Other changes", cmd: fromCommits },
+            { label: "Auto-filtered diff baseline + hunk IDs", cmd: fromDiff },
+            { label: "Custom hunk-level narrative plan", cmd: fromPlan },
+          ].map((item) => (
+            <div key={item.cmd} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-background/60 px-3 py-2">
+              <div className="min-w-0">
+                <div className="eyebrow">{item.label}</div>
+                <code className="mt-0.5 block font-mono text-[11.5px] text-foreground break-all">{item.cmd}</code>
+              </div>
+              <CopyButton text={item.cmd} />
+            </div>
+          ))}
+        </div>
+      </div>
+    </Card>
   );
 }
 
@@ -501,11 +709,15 @@ function Thread({ events, now }: { events: ReviewEvent[]; now: number }) {
     <ol className="space-y-2 border-l-2 border-border pl-3">
       {events.map((e) => (
         <li key={String(e.seq)} className="space-y-1 text-[12.5px]">
-          {e.by && (
-            <div className="text-[11px] text-muted-foreground">
-              <StampLine actor st={e.by} now={now} />
-            </div>
-          )}
+          <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+            {e.by && <StampLine actor st={e.by} now={now} />}
+            {(e.walkthroughStep > 0 || e.hunkId) && (
+              <span className="rounded border border-border bg-muted/50 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                {e.walkthroughStep > 0 ? `Step ${e.walkthroughStep}` : "Walkthrough"}
+                {e.hunkId ? ` · ${e.hunkId}` : ""}
+              </span>
+            )}
+          </div>
           {e.quick !== QuickResponse.UNSPECIFIED && (
             <div>
               <span className="rounded-md bg-ember-wash px-1.5 py-0.5 font-mono text-[10.5px] text-primary">{quickLabel(e.quick)}</span>
@@ -591,7 +803,14 @@ function Timeline({ r, now }: { r: Review; now: number }) {
             <li key={String(e.seq)} className="text-[11.5px] text-muted-foreground">
               <span className="font-mono text-[11px] text-foreground">{e.what}</span>
               {e.reviewerId !== 0 && <span className="font-mono text-faint"> rev#{e.reviewerId}</span>}
-              {e.findingId !== 0 && <span className="font-mono text-faint"> #{e.findingId}</span>}{" "}
+              {e.findingId !== 0 && <span className="font-mono text-faint"> #{e.findingId}</span>}
+              {(e.walkthroughStep > 0 || e.hunkId) && (
+                <span className="font-mono text-faint">
+                  {" "}
+                  {e.walkthroughStep > 0 ? `step#${e.walkthroughStep}` : "walkthrough"}
+                  {e.hunkId ? `:${e.hunkId}` : ""}
+                </span>
+              )}{" "}
               {e.by && (
                 <>
                   by <StampLine actor st={e.by} now={now} />

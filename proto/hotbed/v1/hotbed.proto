@@ -6062,6 +6062,28 @@ service ReviewService {
       after: ["SaveResponsesCursor"]
     };
   }
+  // Attach or replace the narrative PR walkthrough for a review.
+  // Organizes the review's immutable base..head diff into ordered hunk-based
+  // narrative steps, with meat.dev-style noise filtering (imports, generated
+  // files, exact moves, and demoted boilerplate) gathered into the final
+  // "Other changes" step so 100% of the diff remains auditable.
+  rpc SetWalkthrough(SetWalkthroughRequest) returns (ReviewWalkthrough) {
+    option (command) = {
+      name: "review walkthrough"
+      session: true
+      before: ["BuildWalkthrough"]
+      omit: ["walkthrough"]
+      format: "walkthrough for review #{{.reviewId}}  steps={{len .steps}}{{with .stats}}  essential={{.essentialChangedLines}}/{{.totalChangedLines}} lines ({{.essentialHunks}}/{{.totalHunks}} hunks){{end}}{{with .cockpitUrl}}\nlink     {{.}}{{end}}{{range .steps}}\n  {{.index}}. [{{state .kind}}] {{.title}} ({{len .hunks}} hunks){{end}}"
+    };
+  }
+  // Fetch the narrative PR walkthrough attached to a review.
+  rpc GetWalkthrough(GetWalkthroughRequest) returns (ReviewWalkthrough) {
+    option idempotency_level = IDEMPOTENT;
+    option (command) = {
+      name: "review walkthrough-show"
+      read_only: true
+    };
+  }
 }
 
 enum ReviewState {
@@ -6319,6 +6341,11 @@ message Review {
   // and the review stays open until each is marked fixed, deferred, won't fix,
   // invalid or dismissed.
   int32 accepted = 31;
+  // Unix ms when the review's PR walkthrough was last updated; 0 if none attached.
+  int64 walkthrough_updated_at = 32;
+  // Number of steps in the attached PR walkthrough (including the final Other
+  // changes step, if present); 0 if no walkthrough is attached.
+  int32 walkthrough_steps = 33;
 }
 
 // Something that happened to a review: a change, or a response.
@@ -6330,7 +6357,7 @@ message ReviewEvent {
   int32 finding_id = 3;
   // requested, started, found, found none, reported, finished, failed,
   // cancelled, accepted, dismissed, wont_fix, deferred, fixed, invalid,
-  // reopened, filed, closed, responded
+  // reopened, filed, closed, responded, walkthrough
   string what = 4;
   Stamp by = 5;
   // A response's quick response, if it gave one.
@@ -6340,6 +6367,11 @@ message ReviewEvent {
   // 1-based Reviewer.id within this review when the event belongs to a
   // specific reviewer (started, reported, found, found none, finished, failed).
   int32 reviewer_id = 8;
+  // Optional 1-based walkthrough step index when a response is anchored to a
+  // walkthrough step or hunk; 0 otherwise.
+  int32 walkthrough_step = 9;
+  // Optional DiffHunk.id when a response is anchored to a specific diff hunk.
+  string hunk_id = 10;
 }
 
 message RequestReviewRequest {
@@ -6643,6 +6675,10 @@ message RespondRequest {
     hidden: true
     default: "env:T3CODE_THREAD_ID"
   }];
+  // Optional 1-based walkthrough step index this response is anchored to.
+  int32 walkthrough_step = 11 [(param) = {name: "step"}];
+  // Optional DiffHunk.id this response is anchored to (e.g. H3).
+  string hunk_id = 12 [(param) = {name: "hunk"}];
 }
 
 message ListResponsesRequest {
@@ -6664,6 +6700,217 @@ message ListResponsesResponse {
   int64 cursor = 2;
   // Contextual reminder when new responses are returned.
   optional string reminder = 3;
+}
+
+// Classification of a hunk or file in a review walkthrough (meat.dev-style
+// noise filtering so reviewers focus on substantive architecture and logic).
+enum DiffFilterKind {
+  DIFF_FILTER_KIND_UNSPECIFIED = 0;
+  // Substantive change kept in the narrative walkthrough.
+  DIFF_FILTER_KIND_ESSENTIAL = 1;
+  // Pure import / include / use / require churn (auto-detected).
+  DIFF_FILTER_KIND_IMPORTS = 2;
+  // Generated code, lockfiles, vendored or snapshot artifacts.
+  DIFF_FILTER_KIND_GENERATED = 3;
+  // Exact code relocation / move detected across hunks or files.
+  DIFF_FILTER_KIND_MOVED = 4;
+  // Non-essential boilerplate, formatting, wiring, or mechanical changes
+  // demoted into the final "Other changes" step.
+  DIFF_FILTER_KIND_BOILERPLATE = 5;
+}
+
+// Role of a walkthrough step in the PR narrative.
+enum WalkthroughStepKind {
+  WALKTHROUGH_STEP_KIND_UNSPECIFIED = 0;
+  // Core architecture, schema, algorithm, or behavioral change.
+  WALKTHROUGH_STEP_KIND_CORE = 1;
+  // Supporting plumbing, API/wiring, or consumer integration.
+  WALKTHROUGH_STEP_KIND_SUPPORTING = 2;
+  // Tests, fixtures, docs, or verification.
+  WALKTHROUGH_STEP_KIND_TESTS = 3;
+  // Final meat.dev-style "Other / non-essential changes" step holding all
+  // filtered or unassigned hunks so 100% of the diff remains auditable.
+  WALKTHROUGH_STEP_KIND_OTHER = 4;
+}
+
+// A file present in the reviewed diff.
+message DiffFile {
+  string path = 1;
+  // Previous path when renamed; empty otherwise.
+  string old_path = 2;
+  // added, modified, deleted, renamed, binary
+  string status = 3;
+  int32 additions = 4;
+  int32 deletions = 5;
+  // Language hint for syntax highlighting (e.g. go, tsx, proto, sql).
+  string language = 6;
+  // Automatic classification when the whole file is generated/binary/noise.
+  DiffFilterKind filter_kind = 7;
+  string filter_reason = 8;
+}
+
+// A line fold inside a hunk (meat.dev-style abridgement): collapses 1-based
+// inclusive line indices within DiffHunk.content into one expandable "..." row
+// while keeping the full immutable hunk text intact.
+message HunkFold {
+  // 1-based line index within DiffHunk.content (inclusive).
+  int32 start_line = 1;
+  int32 end_line = 2;
+  // Short label shown on the collapsed fold row (e.g. "repetitive assertions").
+  string reason = 3;
+}
+
+// An exact code relocation link between a deleted span and an added span.
+message MoveRef {
+  string peer_hunk_id = 1;
+  string peer_path = 2;
+  int32 peer_start_line = 3;
+  int32 peer_end_line = 4;
+  // "from" when this hunk is the destination, "to" when this hunk is the source.
+  string direction = 5;
+}
+
+// One immutable unified diff hunk extracted from base..head.
+message DiffHunk {
+  // Stable identifier within this walkthrough (e.g. "H1", "H2").
+  string id = 1;
+  // Path in the new tree (or old_path when deleted).
+  string path = 2;
+  string old_path = 3;
+  // Standard @@ -old_start,old_count +new_start,new_count @@ coordinates.
+  int32 old_start = 4;
+  int32 old_count = 5;
+  int32 new_start = 6;
+  int32 new_count = 7;
+  // Optional function/section context from the @@ header.
+  string header_context = 8;
+  // Raw unified diff body lines (each prefixed with ' ', '+', or '-'),
+  // without the @@ header line itself. Immutable from git diff.
+  string content = 9;
+  int32 additions = 10;
+  int32 deletions = 11;
+  // Automatic meat.dev-style classification.
+  DiffFilterKind filter_kind = 12;
+  string filter_reason = 13;
+  // Exact cross-hunk move links detected in the diff.
+  repeated MoveRef moves = 14;
+}
+
+// Placement of a hunk (or sub-hunk line slice) into a walkthrough step.
+message StepHunk {
+  // Matches DiffHunk.id.
+  string hunk_id = 1;
+  // Optional commentary explaining this hunk's role in the step.
+  string note = 2;
+  // Optional meat.dev-style folds collapsing noisy interior lines by default.
+  repeated HunkFold folds = 3;
+  // Optional 1-based inclusive slice within DiffHunk.content lines when a
+  // single git hunk is split across multiple walkthrough steps (0 = whole hunk).
+  int32 line_start = 4;
+  int32 line_end = 5;
+  // Filter classification/reason (especially for hunks in the OTHER step).
+  DiffFilterKind filter_kind = 6;
+  string filter_reason = 7;
+}
+
+// One chapter/step in the PR narrative walkthrough (like a clean logical commit).
+message WalkthroughStep {
+  // 1-based step number in reading order.
+  int32 index = 1;
+  // Short commit-subject style title.
+  string title = 2;
+  // Markdown narrative explaining what this step does and why.
+  string narrative = 3;
+  WalkthroughStepKind kind = 4;
+  // Ordered hunks (possibly from multiple files, or sub-ranges of files)
+  // composing this step.
+  repeated StepHunk hunks = 5;
+  // Optional commit SHA when generated from commits.
+  string commit = 6;
+}
+
+// Meat.dev-style noise-reduction and coverage statistics for the walkthrough.
+message WalkthroughStats {
+  int32 total_files = 1;
+  int32 essential_files = 2;
+  int32 total_hunks = 3;
+  int32 essential_hunks = 4;
+  int32 other_hunks = 5;
+  int32 total_changed_lines = 6;
+  int32 essential_changed_lines = 7;
+  int32 folded_changed_lines = 8;
+  int32 imports_lines = 9;
+  int32 generated_lines = 10;
+  int32 moved_lines = 11;
+  int32 boilerplate_lines = 12;
+}
+
+// Complete PR walkthrough attached to a review.
+message ReviewWalkthrough {
+  int32 review_id = 1;
+  // Executive overview / narrative abstract of the PR (Markdown).
+  string overview = 2;
+  // Concise summary of what was filtered/set aside into "Other changes".
+  string other_summary = 3;
+  // Exact commits the diff was extracted from.
+  string base = 4;
+  string head = 5;
+  // Ordered narrative steps; the last step is WALKTHROUGH_STEP_KIND_OTHER
+  // whenever any non-essential or unassigned hunks exist.
+  repeated WalkthroughStep steps = 6;
+  // Complete file index for the diff (powers the File Tree view).
+  repeated DiffFile files = 7;
+  // Immutable hunk store referenced by steps (stored once, never duplicated).
+  repeated DiffHunk hunks = 8;
+  // Precomputed meat.dev reduction statistics.
+  WalkthroughStats stats = 9;
+  // Who authored/uploaded this walkthrough.
+  Stamp authored = 10;
+  // Cockpit page URL (filled by the CLI; empty from the API).
+  string cockpit_url = 11;
+}
+
+message SetWalkthroughRequest {
+  // The review's number.
+  int32 review_id = 1 [(param) = {
+    positional: true
+    name: "id"
+  }];
+  string session_id = 2 [(param) = {
+    hidden: true
+    default: "session"
+  }];
+  // Exact model ID authoring the walkthrough.
+  string model = 3 [(param) = {default: "env:HOTBED_MODEL"}];
+  // Optional sub-agent label/role.
+  string subagent = 4;
+  string t3code_thread_id = 5 [(param) = {
+    hidden: true
+    default: "env:T3CODE_THREAD_ID"
+  }];
+  // Compiled walkthrough payload sent over the wire.
+  ReviewWalkthrough walkthrough = 6;
+  // Local CLI/MCP: JSON narrative plan (steps with hunk_ids, notes, folds,
+  // and demoted hunks) compiled against the review's immutable base..head diff.
+  string plan = 7 [(param) = {
+    local: true
+    file_flag: "plan-file"
+  }];
+  // Local CLI/MCP: build steps from each commit in base..head, moving all
+  // meat.dev-filtered non-essential changes into the final "Other changes" step.
+  bool from_commits = 8 [(param) = {local: true}];
+  // Local CLI/MCP: extract the immutable base..head diff with deterministic
+  // meat.dev filtering (imports, generated files, exact moves -> final "Other
+  // changes" step) as an immediate walkthrough and indexed hunk manifest.
+  bool from_diff = 9 [(param) = {local: true}];
+}
+
+message GetWalkthroughRequest {
+  // The review's number.
+  int32 review_id = 1 [(param) = {
+    positional: true
+    name: "id"
+  }];
 }
 
 // ---- git authentication -----------------------------------------------------

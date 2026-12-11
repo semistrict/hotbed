@@ -136,3 +136,69 @@ hotbed review finish 7 [--reviewer 1] --summary "One race, one nit."   # or: hot
 - `hotbed review ls` lists the project's reviews (the session's, or the one holding this checkout's
   repo); `review cancel` withdraws one; `review reopen`
   makes a decided finding open again. Nothing is removed: `review show` has every event.
+
+## PR Walkthroughs (Devin Review + meat.dev style)
+
+Attach a hunk-composed narrative PR walkthrough to any review so humans can read the change as a
+guided story in the Cockpit (`/reviews/ID`), with non-essential noise (imports, generated files,
+lockfiles, exact code moves, and demoted boilerplate) automatically separated into the final
+**"Other changes (non-essential)"** step while keeping 100% of the diff auditable:
+
+1. **Multi-commit PRs** — turn each commit in `base..head` into a narrative step and sweep all
+   non-essential changes into the final "Other changes" step:
+
+   ```sh
+   hotbed review walkthrough 7 --from-commits
+   ```
+
+2. **Auto-filtered diff baseline & hunk manifest** — extract the immutable `base..head` diff with
+   deterministic meat.dev filtering (imports, generated files, exact cross-hunk moves) and inspect
+   its addressable hunk IDs (`H1`, `H2`, ...):
+
+   ```sh
+   hotbed review walkthrough 7 --from-diff
+   hotbed review walkthrough-show 7 --json   # inspect hunk IDs, line counts, and move links
+   ```
+
+3. **Custom hunk-level narrative plan** — compose ordered story steps out of hunks (splitting
+   different hunks or line slices of the same file across different steps, adding per-hunk
+   commentary and meat.dev line folds, and demoting boilerplate into "Other changes"):
+
+   ```sh
+   hotbed review walkthrough 7 --plan-file - <<'EOF'
+   {
+     "overview": "Adds PR walkthroughs with meat.dev noise filtering.",
+     "other_summary": "Protobuf codegen, Drizzle snapshots, and import churn.",
+     "steps": [
+       {
+         "title": "Define walkthrough schema and storage",
+         "kind": "core",
+         "narrative": "Stores walkthroughs in a dedicated table so the 2s poll stays cheap.",
+         "hunks": [
+           {"hunk_id": "H1", "note": "Protobuf messages and RPCs"},
+           {"hunk_id": "H3", "line_start": 1, "line_end": 24, "folds": [{"start_line": 10, "end_line": 18, "reason": "repetitive field comments"}]}
+         ]
+       },
+       {
+         "title": "Wire Cockpit walkthrough and file tree views",
+         "kind": "supporting",
+         "narrative": "Renders Guide View and File Tree View with inline findings.",
+         "hunks": [
+           {"hunk_id": "H3", "line_start": 25, "line_end": 48},
+           {"hunk_id": "H7"}
+         ]
+       }
+     ],
+     "demoted": [
+       {"hunk_id": "H9", "reason": "mechanical test fixture plumbing"}
+     ]
+   }
+   EOF
+   ```
+
+- Any hunk (or unclaimed changed lines of a split hunk) not placed in steps 1..N is automatically
+  swept into the final **"Other changes (non-essential)"** step, so nothing in the diff is ever
+  silently dropped and the model never rewrites diff lines wholesale.
+- Comments left on a walkthrough step or hunk (`hotbed review respond 7 --step 2 --hunk H3 --comment "..."`,
+  or inline from the Cockpit Walkthrough/Files view) arrive in `hotbed poll` and
+  `hotbed review responses 7` just like finding comments.

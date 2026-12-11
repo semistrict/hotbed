@@ -106,6 +106,7 @@ func (f controllerClient) runner(d deps, sessions apicmd.Sessions) (*apicmd.Runn
 		stderr:  d.stderr,
 		gitAuth: hotbedv1connect.NewGitAuthServiceClient(calls),
 		cfAuth:  hotbedv1connect.NewCloudflareAuthServiceClient(calls),
+		reviews: hotbedv1connect.NewReviewServiceClient(calls),
 		openURL: d.openURL,
 		t3URL:   d.t3codeThreadURL,
 		repo: func(ctx context.Context) (string, error) {
@@ -147,6 +148,7 @@ type cliHooks struct {
 	stderr  io.Writer
 	gitAuth hotbedv1connect.GitAuthServiceClient
 	cfAuth  hotbedv1connect.CloudflareAuthServiceClient
+	reviews hotbedv1connect.ReviewServiceClient
 	openURL func(ctx context.Context, url string) error
 	t3URL   func(ctx context.Context, threadID string) string
 	// repo is the registered repo this checkout is of.

@@ -890,6 +890,75 @@ describe("Cloudflare Workers single-DO hotbed controller", () => {
 		// Its one finding was fixed while it ran: done with nothing to resolve, it closes by itself.
 		expect(finished.state).toBe(ReviewState.CLOSED);
 
+		// Review walkthrough lifecycle (setWalkthrough / getWalkthrough + step/hunk response)
+		const savedWt = await owner.reviews.setWalkthrough({
+			reviewId: rev.id,
+			sessionId: sess.id,
+			model: "claude-opus-4-6",
+			walkthrough: {
+				overview: "Adds fail-closed auth gate.",
+				otherSummary: "Import churn.",
+				base: "a".repeat(40),
+				head: "b".repeat(40),
+				files: [
+					{
+						path: "auth.ts",
+						status: "modified",
+						additions: 3,
+						deletions: 1,
+						language: "ts",
+					},
+				],
+				hunks: [
+					{
+						id: "H1",
+						path: "auth.ts",
+						oldStart: 1,
+						oldCount: 2,
+						newStart: 1,
+						newCount: 4,
+						content: " const x = 1\n-old()\n+checkAuth()\n+next()",
+						additions: 2,
+						deletions: 1,
+					},
+				],
+				steps: [
+					{
+						index: 1,
+						title: "Enforce auth gate",
+						narrative: "Calls checkAuth before next.",
+						hunks: [{ hunkId: "H1", note: "Core gate" }],
+					},
+				],
+				stats: {
+					totalFiles: 1,
+					essentialFiles: 1,
+					totalHunks: 1,
+					essentialHunks: 1,
+					totalChangedLines: 3,
+					essentialChangedLines: 3,
+				},
+			},
+		});
+		expect(savedWt.reviewId).toBe(rev.id);
+		expect(savedWt.steps.length).toBe(1);
+		expect(savedWt.authored?.model).toBe("claude-opus-4-6");
+		const fetchedWt = await owner.reviews.getWalkthrough({ reviewId: rev.id });
+		expect(fetchedWt.overview).toBe("Adds fail-closed auth gate.");
+		const revWithWt = await owner.reviews.getReview({ id: rev.id });
+		expect(revWithWt.walkthroughSteps).toBe(1);
+		expect(revWithWt.walkthroughUpdatedAt).toBeGreaterThan(0n);
+
+		const stepResp = await owner.reviews.respond({
+			reviewId: rev.id,
+			findingId: 0,
+			walkthroughStep: 1,
+			hunkId: "H1",
+			text: "Nice gate placement",
+		});
+		expect(stepResp.walkthroughStep).toBe(1);
+		expect(stepResp.hunkId).toBe("H1");
+
 		// Schedules + DO alarm
 		const sched = await owner.schedules.putSchedule({
 			schedule: create(ScheduledCommandSchema, {

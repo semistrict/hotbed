@@ -11,6 +11,7 @@ import (
 	"github.com/semistrict/hotbed/internal/apicmd"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/gitops"
+	"github.com/semistrict/hotbed/internal/walkthrough"
 )
 
 // Reviews of an exact version by reviewer agents: the review commands are
@@ -25,6 +26,110 @@ func (h cliHooks) PinReviewedVersion(ctx context.Context, _ *apicmd.Call, req *p
 		return err
 	}
 	req.Repo, req.Base, req.Head, req.Branch, req.SnapshotOf = v.remote, v.base, v.head, v.branch, v.snapshotOf
+	return nil
+}
+
+// gitEmptyTreeSHA is git's well-known empty tree object hash, used to produce
+// a unified diff for --whole reviews where base is empty.
+const gitEmptyTreeSHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+// BuildWalkthrough compiles a ReviewWalkthrough locally from the review's
+// pinned base..head git diff in this checkout, using one of --plan/--plan-file,
+// --from-commits, or --from-diff.
+func (h cliHooks) BuildWalkthrough(ctx context.Context, _ *apicmd.Call, req *pb.SetWalkthroughRequest) error {
+	if req.SessionId == "" {
+		return api.Errorf(api.CodeInvalidArgs, "name the session making the change").
+			WithSuggestion("run hotbed session start, set HOTBED_SESSION, or pass -s SESSION")
+	}
+	hasPlan := strings.TrimSpace(req.Plan) != ""
+	modes := 0
+	if hasPlan {
+		modes++
+	}
+	if req.FromCommits {
+		modes++
+	}
+	if req.FromDiff {
+		modes++
+	}
+	if modes > 1 {
+		return api.Errorf(api.CodeInvalidArgs, "give only one of --plan/--plan-file, --from-commits, or --from-diff")
+	}
+	if modes == 0 {
+		if req.Walkthrough != nil {
+			return nil
+		}
+		return api.Errorf(api.CodeInvalidArgs, "walkthrough requires --plan/--plan-file, --from-commits, or --from-diff").
+			WithSuggestion(fmt.Sprintf("hotbed review walkthrough %d --from-commits (or --from-diff / --plan-file plan.json)", req.ReviewId))
+	}
+
+	rev, err := h.reviews.GetReview(ctx, &pb.GetReviewRequest{Id: req.ReviewId})
+	if err != nil {
+		return err
+	}
+	root, err := h.checkoutRoot(ctx)
+	if err != nil {
+		return api.Errorf(api.CodeInvalidArgs, "building a walkthrough needs the git checkout holding %s", rev.Head).
+			WithSuggestion("run hotbed review walkthrough in the reviewed checkout")
+	}
+	g := gitops.Git{Dir: root}
+	baseRef := rev.Base
+	if baseRef == "" {
+		baseRef = gitEmptyTreeSHA
+	}
+	rawDiff, err := g.Raw(ctx, "diff", "-U3", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", baseRef, rev.Head)
+	if err != nil {
+		return api.Errorf(api.CodeInvalidArgs, "could not extract git diff %s..%s: %v", baseRef, rev.Head, err).
+			WithSuggestion("ensure this checkout holds the commits pinned by the review")
+	}
+	parsed := walkthrough.ParseUnifiedDiff(rawDiff)
+
+	switch {
+	case req.FromDiff:
+		req.Walkthrough = walkthrough.BuildFromDiff(parsed, req.ReviewId, rev.Title, rev.Base, rev.Head)
+		return nil
+
+	case req.FromCommits:
+		var commits []walkthrough.CommitDiff
+		if rev.Base != "" {
+			revList, err := g.Run(ctx, "rev-list", "--reverse", "--first-parent", rev.Base+".."+rev.Head)
+			if err != nil {
+				return api.Errorf(api.CodeInvalidArgs, "could not list commits %s..%s: %v", rev.Base, rev.Head, err)
+			}
+			for _, sha := range strings.Fields(revList) {
+				meta, err := g.Raw(ctx, "show", "-s", "--format=%s%x00%b", sha)
+				if err != nil {
+					return api.Errorf(api.CodeInvalidArgs, "could not read commit %s: %v", sha, err)
+				}
+				subj, body, _ := strings.Cut(meta, "\x00")
+				cdiff, err := g.Raw(ctx, "diff-tree", "--first-parent", "-m", "-p", "--no-commit-id", "--root", "-U3", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", sha)
+				if err != nil {
+					return api.Errorf(api.CodeInvalidArgs, "could not diff commit %s: %v", sha, err)
+				}
+				commits = append(commits, walkthrough.CommitDiff{
+					SHA:     sha,
+					Subject: strings.TrimSpace(subj),
+					Body:    strings.TrimSpace(body),
+					Diff:    cdiff,
+				})
+			}
+		}
+		req.Walkthrough = walkthrough.BuildFromCommits(commits, parsed, req.ReviewId, rev.Title, rev.Base, rev.Head)
+		return nil
+
+	case hasPlan:
+		plan, err := walkthrough.ParsePlan([]byte(req.Plan))
+		if err != nil {
+			return api.Errorf(api.CodeInvalidArgs, "%v", err)
+		}
+		wt, err := walkthrough.CompilePlan(parsed, plan, req.ReviewId, rev.Base, rev.Head)
+		if err != nil {
+			return api.Errorf(api.CodeInvalidArgs, "%v", err).
+				WithSuggestion(fmt.Sprintf("run hotbed review walkthrough %d --from-diff --json to inspect exact hunk IDs and line counts", req.ReviewId))
+		}
+		req.Walkthrough = wt
+		return nil
+	}
 	return nil
 }
 

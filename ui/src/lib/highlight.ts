@@ -1,4 +1,4 @@
-// Syntax highlighting for shell and Python scripts. Loaded lazily (see
+// Syntax highlighting for scripts and review diff hunks. Loaded lazily (see
 // useHighlighter) so the grammars stay out of the main bundle.
 //
 // Shiki's JavaScript regex engine, not its Oniguruma WASM one: the cockpit's
@@ -8,8 +8,27 @@
 
 import { createCssVariablesTheme, createHighlighterCoreSync } from "shiki/core";
 import { createJavaScriptRegexEngine } from "shiki/engine/javascript";
+import c from "shiki/langs/c.mjs";
+import cpp from "shiki/langs/cpp.mjs";
+import css from "shiki/langs/css.mjs";
+import docker from "shiki/langs/docker.mjs";
+import go from "shiki/langs/go.mjs";
+import html from "shiki/langs/html.mjs";
+import javascript from "shiki/langs/javascript.mjs";
+import json from "shiki/langs/json.mjs";
+import jsx from "shiki/langs/jsx.mjs";
+import make from "shiki/langs/make.mjs";
+import markdown from "shiki/langs/markdown.mjs";
+import nix from "shiki/langs/nix.mjs";
+import proto from "shiki/langs/proto.mjs";
 import python from "shiki/langs/python.mjs";
+import rust from "shiki/langs/rust.mjs";
 import shellscript from "shiki/langs/shellscript.mjs";
+import sql from "shiki/langs/sql.mjs";
+import toml from "shiki/langs/toml.mjs";
+import tsx from "shiki/langs/tsx.mjs";
+import typescript from "shiki/langs/typescript.mjs";
+import yaml from "shiki/langs/yaml.mjs";
 import type { ScriptLanguage } from "./command";
 import { embeddedScripts, type EmbeddedScript } from "./shell";
 
@@ -26,11 +45,64 @@ const theme = createCssVariablesTheme({ name: "cockpit", variablePrefix: "--shik
 
 const highlighter = createHighlighterCoreSync({
   themes: [theme],
-  langs: [shellscript, python],
+  langs: [
+    shellscript,
+    python,
+    go,
+    typescript,
+    tsx,
+    javascript,
+    jsx,
+    rust,
+    proto,
+    sql,
+    json,
+    yaml,
+    toml,
+    css,
+    html,
+    markdown,
+    c,
+    cpp,
+    make,
+    docker,
+    nix,
+  ],
   engine: createJavaScriptRegexEngine(),
 });
 
 const GRAMMAR: Record<ScriptLanguage, string> = { bash: "shellscript", python: "python" };
+
+const CODE_GRAMMARS: Record<string, string> = {
+  go: "go",
+  ts: "typescript",
+  typescript: "typescript",
+  tsx: "tsx",
+  js: "javascript",
+  javascript: "javascript",
+  jsx: "jsx",
+  rust: "rust",
+  rs: "rust",
+  python: "python",
+  py: "python",
+  proto: "proto",
+  sql: "sql",
+  json: "json",
+  yaml: "yaml",
+  yml: "yaml",
+  toml: "toml",
+  css: "css",
+  html: "html",
+  markdown: "markdown",
+  md: "markdown",
+  bash: "shellscript",
+  sh: "shellscript",
+  c: "c",
+  cpp: "cpp",
+  makefile: "make",
+  dockerfile: "docker",
+  nix: "nix",
+};
 
 interface Style {
   readonly color?: string;
@@ -41,18 +113,37 @@ interface Style {
 export function highlight(code: string, language: ScriptLanguage): Token[][] {
   // One style per character, so an embedded script can repaint its span.
   const styles = Array.from<Style | undefined>({ length: code.length });
-  for (const t of tokenize(code, language)) styles.fill(t, t.offset, t.offset + t.content.length);
+  for (const t of tokenize(code, GRAMMAR[language])) styles.fill(t, t.offset, t.offset + t.content.length);
   // embeddedScripts lists a nested script after the one holding it, so inner ones paint last.
   if (language === "bash") for (const script of embeddedScripts(code)) paint(styles, script);
   return splitLines(code, styles);
 }
 
-function tokenize(code: string, language: ScriptLanguage): Array<{ offset: number; content: string } & Style> {
-  return highlighter.codeToTokens(code, { lang: GRAMMAR[language], theme: "cockpit" }).tokens.flat();
+/** Syntax-highlight arbitrary source lines for review diff hunks; falls back to plain tokens when language is unknown. */
+export function highlightLines(code: string, language: string): Token[][] {
+  const grammar = CODE_GRAMMARS[language.toLowerCase()];
+  if (!grammar) {
+    return code.split("\n").map((content) => [{ content }]);
+  }
+  try {
+    return highlighter.codeToTokens(code, { lang: grammar, theme: "cockpit" }).tokens.map((line) =>
+      line.map((t) => ({
+        content: t.content,
+        ...(t.color ? { color: t.color } : {}),
+        ...(t.fontStyle ? { fontStyle: t.fontStyle } : {}),
+      })),
+    );
+  } catch {
+    return code.split("\n").map((content) => [{ content }]);
+  }
+}
+
+function tokenize(code: string, grammar: string): Array<{ offset: number; content: string } & Style> {
+  return highlighter.codeToTokens(code, { lang: grammar, theme: "cockpit" }).tokens.flat();
 }
 
 function paint(styles: Array<Style | undefined>, script: EmbeddedScript) {
-  for (const t of tokenize(script.text, script.language)) {
+  for (const t of tokenize(script.text, GRAMMAR[script.language])) {
     if (t.content === "") continue;
     styles.fill(t, script.starts[t.offset], script.ends[t.offset + t.content.length - 1]);
   }

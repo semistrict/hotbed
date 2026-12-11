@@ -128,6 +128,7 @@ export const VIEWER_ALLOWED_PROCEDURES = new Set([
 	"/hotbed.v1.ReviewService/ListReviews",
 	"/hotbed.v1.ReviewService/GetReview",
 	"/hotbed.v1.ReviewService/ListResponses",
+	"/hotbed.v1.ReviewService/GetWalkthrough",
 	// GitAuthService (read-only metadata)
 	"/hotbed.v1.GitAuthService/ListGitCredentials",
 	// MemoryService (read-only)

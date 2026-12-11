@@ -115,6 +115,7 @@ function ReviewTable({ reviews, now, showProject }: { reviews: Review[]; now: nu
                 {r.branch && <span>{r.branch} · </span>}
                 {versionLine(r)}
                 {r.snapshotOf && <span className="text-warning-ink"> · uncommitted</span>}
+                {r.walkthroughSteps > 0 && <span className="text-primary"> · walkthrough ({r.walkthroughSteps})</span>}
               </div>
               <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2 text-[10.5px]">
                 <SeverityCounts r={r} />
@@ -166,6 +167,7 @@ function ReviewTable({ reviews, now, showProject }: { reviews: Review[]; now: nu
                       {r.branch && <span>{r.branch} · </span>}
                       {versionLine(r)}
                       {r.snapshotOf && <span className="text-warning-ink"> · uncommitted</span>}
+                      {r.walkthroughSteps > 0 && <span className="text-primary"> · walkthrough ({r.walkthroughSteps})</span>}
                     </div>
                   </TableCell>
                   {showProject && (
