@@ -1,7 +1,5 @@
 import {
   AlertTriangle,
-  ArrowLeft,
-  ArrowRight,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -12,12 +10,12 @@ import {
   Columns2,
   Filter,
   GitCommitHorizontal,
-  Layers,
   ListTree,
+  MessageSquarePlus,
   Rows3,
   Sparkles,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -27,7 +25,6 @@ import {
   type DiffHunk,
   type Review,
   type ReviewWalkthrough,
-  type WalkthroughStep,
 } from "../api";
 import { ago, shortSha } from "../lib/format";
 import { commitUrl } from "../lib/reviews";
@@ -132,15 +129,19 @@ export function ReviewWalkthroughView({
   onJumpFinding,
   onOpenFiles,
 }: ReviewWalkthroughViewProps) {
-  const [readAll, setReadAll] = useState(false);
   // All set-aside categories start collapsed by default so reviewers see the
   // line-count breakdown at a glance before opting to inspect a category.
   const [expandedCategories, setExpandedCategories] = useState<ReadonlySet<DiffFilterKind>>(() => new Set());
+  const [openStepComments, setOpenStepComments] = useState<ReadonlySet<number>>(() => new Set());
   const [reviewed, setReviewed] = useState<Set<number>>(() => loadReviewedSteps(review.id, review.walkthroughUpdatedAt));
+  const [visibleStep, setVisibleStep] = useState<number>(() => activeStep || walkthrough.steps[0]?.index || 1);
+  const lastScrolledActiveStep = useRef<number | null>(null);
 
   useEffect(() => {
     setReviewed(loadReviewedSteps(review.id, review.walkthroughUpdatedAt));
     setExpandedCategories(new Set());
+    setOpenStepComments(new Set());
+    lastScrolledActiveStep.current = null;
   }, [review.id, review.walkthroughUpdatedAt]);
 
   const hunkById = useMemo(() => new Map(walkthrough.hunks.map((h) => [h.id, h])), [walkthrough.hunks]);
@@ -161,6 +162,63 @@ export function ReviewWalkthroughView({
     [otherStep, hunkById, walkthrough.stats?.totalChangedLines],
   );
 
+  const scrollToElement = useCallback((id: string) => {
+    if (typeof document === "undefined") return;
+    requestAnimationFrame(() => {
+      document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  }, []);
+
+  const scrollToStep = useCallback(
+    (stepIndex: number) => {
+      setVisibleStep(stepIndex);
+      lastScrolledActiveStep.current = stepIndex;
+      onSelectStep(stepIndex);
+      scrollToElement(`step-${stepIndex}`);
+    },
+    [onSelectStep, scrollToElement],
+  );
+
+  // Scroll to a deep-linked or File-Tree-jumped ?step=N section (step > 1).
+  useEffect(() => {
+    if (!activeStep || activeStep <= 1) return;
+    if (lastScrolledActiveStep.current === activeStep) return;
+    lastScrolledActiveStep.current = activeStep;
+    setVisibleStep(activeStep);
+    scrollToElement(`step-${activeStep}`);
+  }, [activeStep, scrollToElement]);
+
+  // Scroll-spy: highlight whichever section the user is currently reading in the sticky outline.
+  useEffect(() => {
+    if (typeof document === "undefined" || typeof IntersectionObserver === "undefined") return;
+    const elements = walkthrough.steps
+      .map((s) => ({ index: s.index, el: document.getElementById(`step-${s.index}`) }))
+      .filter((x): x is { index: number; el: HTMLElement } => x.el !== null);
+    if (elements.length === 0) return;
+
+    const intersecting = new Map<number, number>();
+    const obs = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          const idx = Number(entry.target.getAttribute("data-step-index"));
+          if (!Number.isFinite(idx)) continue;
+          if (entry.isIntersecting) {
+            intersecting.set(idx, entry.boundingClientRect.top);
+          } else {
+            intersecting.delete(idx);
+          }
+        }
+        if (intersecting.size > 0) {
+          const topMost = [...intersecting.entries()].sort((a, b) => a[1] - b[1])[0]![0];
+          setVisibleStep(topMost);
+        }
+      },
+      { rootMargin: "-8% 0px -65% 0px", threshold: 0 },
+    );
+    for (const { el } of elements) obs.observe(el);
+    return () => obs.disconnect();
+  }, [walkthrough.steps]);
+
   const toggleCategory = useCallback((kind: DiffFilterKind) => {
     setExpandedCategories((prev) => {
       const next = new Set(prev);
@@ -170,10 +228,20 @@ export function ReviewWalkthroughView({
     });
   }, []);
 
+  const toggleStepComment = useCallback((stepIndex: number) => {
+    setOpenStepComments((prev) => {
+      const next = new Set(prev);
+      if (next.has(stepIndex)) next.delete(stepIndex);
+      else next.add(stepIndex);
+      return next;
+    });
+  }, []);
+
   const jumpToOtherCategory = useCallback(
     (kind?: DiffFilterKind) => {
       if (!otherStep) return;
-      setReadAll(false);
+      setVisibleStep(otherStep.index);
+      lastScrolledActiveStep.current = otherStep.index;
       onSelectStep(otherStep.index);
       if (kind !== undefined) {
         setExpandedCategories((prev) => {
@@ -181,9 +249,12 @@ export function ReviewWalkthroughView({
           next.add(kind);
           return next;
         });
+        scrollToElement(`other-cat-${kind}`);
+      } else {
+        scrollToElement(`step-${otherStep.index}`);
       }
     },
-    [otherStep, onSelectStep],
+    [otherStep, onSelectStep, scrollToElement],
   );
 
   // Findings count per step so the sidebar badges where bugs live.
@@ -204,10 +275,6 @@ export function ReviewWalkthroughView({
     return counts;
   }, [walkthrough.steps, hunkById, review.findings]);
 
-  const currentStep = useMemo(() => {
-    return walkthrough.steps.find((s) => s.index === activeStep) ?? walkthrough.steps[0];
-  }, [walkthrough.steps, activeStep]);
-
   const toggleReviewed = useCallback(
     (stepIndex: number) => {
       setReviewed((prev) => {
@@ -221,52 +288,9 @@ export function ReviewWalkthroughView({
     [review.id, review.walkthroughUpdatedAt],
   );
 
-  const markReviewedAndNext = useCallback(
-    (step: WalkthroughStep) => {
-      setReviewed((prev) => {
-        const next = new Set(prev);
-        next.add(step.index);
-        saveReviewedSteps(review.id, review.walkthroughUpdatedAt, next);
-        return next;
-      });
-      const pos = walkthrough.steps.findIndex((s) => s.index === step.index);
-      if (pos >= 0 && pos + 1 < walkthrough.steps.length) {
-        onSelectStep(walkthrough.steps[pos + 1]!.index);
-      }
-    },
-    [review.id, review.walkthroughUpdatedAt, walkthrough.steps, onSelectStep],
-  );
-
-  // Keyboard navigation (←/→ for prev/next step, m to toggle reviewed) when not typing in an input.
-  useEffect(() => {
-    if (readAll || !currentStep) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)) {
-        return;
-      }
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
-      const pos = walkthrough.steps.findIndex((s) => s.index === currentStep.index);
-      if (e.key === "ArrowRight" && pos >= 0 && pos + 1 < walkthrough.steps.length) {
-        e.preventDefault();
-        onSelectStep(walkthrough.steps[pos + 1]!.index);
-      } else if (e.key === "ArrowLeft" && pos > 0) {
-        e.preventDefault();
-        onSelectStep(walkthrough.steps[pos - 1]!.index);
-      } else if (e.key === "m") {
-        e.preventDefault();
-        toggleReviewed(currentStep.index);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [readAll, currentStep, walkthrough.steps, onSelectStep, toggleReviewed]);
-
   const stats = walkthrough.stats;
   const noisePct = noiseReductionPercent(stats);
   const reviewedNarrativeCount = narrativeSteps.filter((s) => reviewed.has(s.index)).length;
-
-  const visibleSteps = readAll ? walkthrough.steps : currentStep ? [currentStep] : [];
 
   return (
     <div className="space-y-5">
@@ -321,16 +345,6 @@ export function ReviewWalkthroughView({
                   Split
                 </button>
               </div>
-              <Button
-                type="button"
-                size="sm"
-                variant={readAll ? "default" : "outline"}
-                onClick={() => setReadAll((v) => !v)}
-                className="h-7 gap-1.5 font-mono text-[11px]"
-              >
-                <Layers className="size-3.5" />
-                {readAll ? "All steps" : "Step by step"}
-              </Button>
               <Button
                 type="button"
                 size="sm"
@@ -425,21 +439,16 @@ export function ReviewWalkthroughView({
 
       {/* Main Two-Column Walkthrough Stage */}
       <div className="grid gap-6 lg:grid-cols-[270px_minmax(0,1fr)] lg:items-start">
-        {/* Left Sticky Step Navigator (Virtual Commit Stack) */}
-        <aside className="space-y-3 lg:sticky lg:top-4">
+        {/* Left Sticky Table of Contents (Scroll-Spy Outline) */}
+        <aside className="space-y-3 lg:sticky lg:top-4 lg:max-h-[calc(100vh-2rem)] lg:overflow-y-auto">
           <div className="rounded-xl border border-border bg-card p-3">
             <div className="mb-2 flex items-center justify-between">
-              <span className="eyebrow">Story steps ({narrativeSteps.length})</span>
-              {!readAll && (
-                <span className="hidden font-mono text-[9.5px] text-faint lg:inline" title="Use Left/Right arrows to step, M to mark reviewed">
-                  ←/→ · m
-                </span>
-              )}
+              <span className="eyebrow">Outline ({narrativeSteps.length})</span>
             </div>
 
             <ol className="space-y-1">
               {narrativeSteps.map((step) => {
-                const isActive = !readAll && currentStep?.index === step.index;
+                const isActive = visibleStep === step.index;
                 const isDone = reviewed.has(step.index);
                 const sStats = stepSummaryStats(step, hunkById);
                 const fCount = findingsCountByStep.get(step.index) ?? 0;
@@ -448,10 +457,7 @@ export function ReviewWalkthroughView({
                   <li key={step.index}>
                     <button
                       type="button"
-                      onClick={() => {
-                        setReadAll(false);
-                        onSelectStep(step.index);
-                      }}
+                      onClick={() => scrollToStep(step.index)}
                       className={`group flex w-full items-start gap-2 rounded-lg px-2.5 py-2 text-left transition-colors ${
                         isActive
                           ? "bg-ember-wash text-foreground ring-1 ring-primary/40"
@@ -501,7 +507,7 @@ export function ReviewWalkthroughView({
                   <span>Set aside</span>
                 </div>
                 {(() => {
-                  const isActive = !readAll && currentStep?.index === otherStep.index;
+                  const isActive = visibleStep === otherStep.index;
                   const sStats = stepSummaryStats(otherStep, hunkById);
                   const totalOtherLines = sStats.additions + sStats.deletions;
                   return (
@@ -555,17 +561,15 @@ export function ReviewWalkthroughView({
           </div>
         </aside>
 
-        {/* Right Walkthrough Content Pane */}
-        <div className="min-w-0 space-y-8">
-          {visibleSteps.map((step) => {
+        {/* Right Continuous Walkthrough Diff Stream */}
+        <div className="min-w-0 space-y-10">
+          {walkthrough.steps.map((step) => {
             const isOther = step.kind === WalkthroughStepKind.OTHER;
             const isDone = reviewed.has(step.index);
             const sStats = stepSummaryStats(step, hunkById);
-            const stepPos = walkthrough.steps.findIndex((s) => s.index === step.index);
-            const prevStep = stepPos > 0 ? walkthrough.steps[stepPos - 1] : undefined;
-            const nextStep = stepPos >= 0 && stepPos + 1 < walkthrough.steps.length ? walkthrough.steps[stepPos + 1] : undefined;
             const commitHref = step.commit ? commitUrl(review.repo, step.commit) : null;
             const stepCommentEvents = walkthroughComments(review.events, step.index);
+            const commentComposerOpen = openStepComments.has(step.index);
             const stepGroups = isOther
               ? groupOtherHunksByCategory(step, hunkById, walkthrough.stats?.totalChangedLines)
               : [];
@@ -573,7 +577,12 @@ export function ReviewWalkthroughView({
               stepGroups.length > 0 && stepGroups.every((g) => expandedCategories.has(g.kind));
 
             return (
-              <section key={step.index} className="space-y-4">
+              <section
+                key={step.index}
+                id={`step-${step.index}`}
+                data-step-index={step.index}
+                className="scroll-mt-6 space-y-4"
+              >
                 <Card>
                   <div className="space-y-3">
                     <div className="flex flex-wrap items-start justify-between gap-3">
@@ -636,6 +645,17 @@ export function ReviewWalkthroughView({
                             )}
                           </Button>
                         )}
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => toggleStepComment(step.index)}
+                          className="h-8 gap-1.5 font-mono text-[11px] text-muted-foreground hover:text-foreground"
+                          title={`Comment on Step ${step.index}`}
+                        >
+                          <MessageSquarePlus className="size-3.5" />
+                          {stepCommentEvents.length > 0 ? `${stepCommentEvents.length}` : "Comment"}
+                        </Button>
                         <Button
                           type="button"
                           size="sm"
@@ -705,25 +725,23 @@ export function ReviewWalkthroughView({
                 {isOther ? (
                   <div className="space-y-3">
                     {stepGroups.map((group) => (
-                      <OtherCategorySection
-                        key={group.kind}
-                        group={group}
-                        open={expandedCategories.has(group.kind)}
-                        onOpenChange={() => toggleCategory(group.kind)}
-                        review={review}
-                        stepIndex={step.index}
-                        hunkById={hunkById}
-                        langByPath={langByPath}
-                        fileSteps={fileSteps}
-                        hunkSteps={hunkSteps}
-                        now={now}
-                        diffStyle={diffStyle}
-                        onJumpStep={(idxTarget) => {
-                          setReadAll(false);
-                          onSelectStep(idxTarget);
-                        }}
-                        onJumpFinding={onJumpFinding}
-                      />
+                      <div key={group.kind} id={`other-cat-${group.kind}`} className="scroll-mt-6">
+                        <OtherCategorySection
+                          group={group}
+                          open={expandedCategories.has(group.kind)}
+                          onOpenChange={() => toggleCategory(group.kind)}
+                          review={review}
+                          stepIndex={step.index}
+                          hunkById={hunkById}
+                          langByPath={langByPath}
+                          fileSteps={fileSteps}
+                          hunkSteps={hunkSteps}
+                          now={now}
+                          diffStyle={diffStyle}
+                          onJumpStep={scrollToStep}
+                          onJumpFinding={onJumpFinding}
+                        />
+                      </div>
                     ))}
                   </div>
                 ) : (
@@ -746,10 +764,7 @@ export function ReviewWalkthroughView({
                           now={now}
                           defaultCollapsed={false}
                           diffStyle={diffStyle}
-                          onJumpStep={(idxTarget) => {
-                            setReadAll(false);
-                            onSelectStep(idxTarget);
-                          }}
+                          onJumpStep={scrollToStep}
                           onJumpFinding={onJumpFinding}
                         />
                       );
@@ -757,80 +772,37 @@ export function ReviewWalkthroughView({
                   </div>
                 )}
 
-                {/* Step-level discussion */}
-                <Card title={`Comments on Step ${step.index}`} sub="Delivered to the implementer via hotbed poll">
-                  <div className="space-y-3">
-                    {stepCommentEvents.length > 0 && (
-                      <ol className="space-y-2 border-l-2 border-border pl-3">
-                        {stepCommentEvents.map((ev) => (
-                          <li key={String(ev.seq)} className="space-y-0.5 text-[12.5px]">
-                            {ev.by && (
-                              <div className="text-[11px] text-muted-foreground">
-                                <StampLine actor st={ev.by} now={now} />
-                              </div>
-                            )}
-                            <Markdown className="leading-relaxed text-foreground">{ev.text}</Markdown>
-                          </li>
-                        ))}
-                      </ol>
-                    )}
-                    <InlineCommentComposer
-                      reviewId={review.id}
-                      stepIndex={step.index}
-                      hunkId=""
-                      placeholder={`Ask a question or leave feedback on Step ${step.index}…`}
-                    />
-                  </div>
-                </Card>
-
-                {/* Step Footer Navigation (when in step-by-step focus mode) */}
-                {!readAll && (
-                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card px-4 py-3">
-                    {prevStep ? (
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        onClick={() => onSelectStep(prevStep.index)}
-                        className="gap-1.5 text-[12px]"
-                      >
-                        <ArrowLeft className="size-3.5" />
-                        <span>
-                          {prevStep.index}. {prevStep.title}
-                        </span>
-                      </Button>
-                    ) : (
-                      <span className="font-mono text-[11px] text-faint">Start of walkthrough</span>
-                    )}
-
-                    {nextStep ? (
-                      <Button
-                        type="button"
-                        size="sm"
-                        onClick={() => markReviewedAndNext(step)}
-                        className="gap-1.5 text-[12px]"
-                      >
-                        <span>
-                          {isDone ? "Next:" : "Reviewed & Next:"}{" "}
-                          {nextStep.kind === WalkthroughStepKind.OTHER
-                            ? "Other changes"
-                            : `${nextStep.index}. ${nextStep.title}`}
-                        </span>
-                        <ArrowRight className="size-3.5" />
-                      </Button>
-                    ) : (
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant={isDone ? "outline" : "default"}
-                        onClick={() => toggleReviewed(step.index)}
-                        className="gap-1.5 text-[12px]"
-                      >
-                        <Check className="size-3.5" />
-                        {isDone ? "Walkthrough reviewed" : "Mark final step reviewed"}
-                      </Button>
-                    )}
-                  </div>
+                {/* Step-level discussion (compact on continuous page: shown when comments exist or composer toggled open) */}
+                {(stepCommentEvents.length > 0 || commentComposerOpen) && (
+                  <Card title={`Comments on Step ${step.index}`} sub="Delivered to the implementer via hotbed poll">
+                    <div className="space-y-3">
+                      {stepCommentEvents.length > 0 && (
+                        <ol className="space-y-2 border-l-2 border-border pl-3">
+                          {stepCommentEvents.map((ev) => (
+                            <li key={String(ev.seq)} className="space-y-0.5 text-[12.5px]">
+                              {ev.by && (
+                                <div className="text-[11px] text-muted-foreground">
+                                  <StampLine actor st={ev.by} now={now} />
+                                </div>
+                              )}
+                              <Markdown className="leading-relaxed text-foreground">{ev.text}</Markdown>
+                            </li>
+                          ))}
+                        </ol>
+                      )}
+                      {commentComposerOpen && (
+                        <InlineCommentComposer
+                          reviewId={review.id}
+                          stepIndex={step.index}
+                          hunkId=""
+                          autoFocus
+                          placeholder={`Ask a question or leave feedback on Step ${step.index}…`}
+                          onCancel={() => toggleStepComment(step.index)}
+                          onSubmitted={() => toggleStepComment(step.index)}
+                        />
+                      )}
+                    </div>
+                  </Card>
                 )}
               </section>
             );
