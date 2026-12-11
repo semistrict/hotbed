@@ -1238,6 +1238,17 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 			}
 			if (claimed.allBusy) {
 				const hosts = claimed.busyHosts ?? [];
+				const reasons = claimed.busyReasons ?? [];
+				const busyMsg =
+					reasons.length > 0
+						? `all eligible nodes are currently full; queued at controller, waiting for capacity:\n  ${reasons.join("\n  ")}`
+						: `all eligible nodes are currently full (${hosts.join(", ")}); queued at controller, waiting for any to free up`;
+				if (!req.waitForCapacity) {
+					throw hotbedError(ErrorCode.NodesBusy, busyMsg, {
+						retryable: true,
+						suggestion: "hotbed run waits automatically until a node frees up",
+					});
+				}
 				const nowMs = Date.now();
 				if (capacityWaitStartedAt === 0) {
 					capacityWaitStartedAt = nowMs;
@@ -1258,12 +1269,7 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 					throw hotbedError(ErrorCode.Internal, MAX_QUEUE_WAIT_ERROR);
 				}
 				if (nowMs >= capacityDeadline) {
-					const reasons = claimed.busyReasons ?? [];
-					const msg =
-						reasons.length > 0
-							? `all eligible nodes are currently full; queued at controller, waiting for capacity:\n  ${reasons.join("\n  ")}`
-							: `all eligible nodes are currently full (${hosts.join(", ")}); queued at controller, waiting for any to free up`;
-					throw hotbedError(ErrorCode.NodesBusy, msg, {
+					throw hotbedError(ErrorCode.NodesBusy, busyMsg, {
 						retryable: true,
 						suggestion: "hotbed run waits automatically until a node frees up",
 					});

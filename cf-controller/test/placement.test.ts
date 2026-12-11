@@ -1387,4 +1387,47 @@ describe("memory-full placement and headroom", () => {
 		expect(second.allBusy).toBe(true);
 		expect(second.chosen).toBeUndefined();
 	});
+
+	it("floors running VM commands at DEFAULT_VM_MEMORY_ESTIMATE_BYTES so 8 GiB nodes never co-locate two VMs (#17013)", () => {
+		const ubu2WithOneVm: NodeView = {
+			node: { id: "ubu2", hostname: "ubu2", draining: false, drainReason: "" } as NodeView["node"],
+			online: true,
+			tunnelConnected: true,
+			hb: create(HeartbeatRequestSchema, {
+				resources: create(ResourcesSchema, {
+					arch: "amd64",
+					cpus: 8,
+					memoryBytes: 8n * GiB + 100n * 1024n * 1024n, // 8.1 GiB
+					runtimes: ["vm"],
+				}),
+				usage: {
+					cpuBusy: 0.1,
+					memoryUsedBytes: 1n * GiB,
+					cpuPressure: 0,
+				} as NonNullable<NodeView["hb"]>["usage"],
+				reservedMemoryBytes: 0n,
+			}),
+			bases: [{ id: "base-1", project: "cladefs", state: BaseState.WARM } as NodeView["bases"][0]],
+			workspaces: [],
+			commands: [
+				{
+					id: "cmd-running-1",
+					workspaceId: "ws-1",
+					state: CommandState.RUNNING,
+					memoryBytes: 300n * 1024n * 1024n, // 300 MiB during early checkout
+					limits: { memoryLowBytes: 0n },
+				},
+			] as NodeView["commands"],
+		};
+
+		const cands = buildCandidates([ubu2WithOneVm], "cladefs", new Map());
+		const cUbu2 = cands[0]!;
+		// Running VM reserves at least 4 GiB even before heartbeat updates, leaving ~4.1 GiB free
+		// (~3.7 GiB usable under FULL_RAM_FRAC 95%), so a second 4 GiB VM cannot co-locate on ubu2.
+		expect(cUbu2.free).toBeLessThanOrEqual(4n * GiB + 100n * 1024n * 1024n);
+		const p = create(PlacementSchema, { memoryEstimateBytes: DEFAULT_VM_MEMORY_ESTIMATE_BYTES });
+		const picked = chooseCandidate(cands, p, [], true, { waitForCapacity: false });
+		expect(picked.allBusy).toBe(true);
+		expect(picked.chosen).toBeUndefined();
+	});
 });

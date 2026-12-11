@@ -656,18 +656,21 @@ export function buildCandidates(
 		let knownRunningMem = 0n;
 		let queuedMem = 0n;
 		const isVMNode = nodeRuntimes.includes("vm");
+		const vmFloor = isVMNode ? DEFAULT_VM_MEMORY_ESTIMATE_BYTES : 0n;
 		for (const cmd of nv.commands) {
 			const memLow = cmd.limits?.memoryLowBytes ?? 0n;
 			if (cmd.state === CommandState.RUNNING) {
 				running++;
-				const need = memLow > cmd.memoryBytes ? memLow : cmd.memoryBytes;
+				let need = memLow > cmd.memoryBytes ? memLow : cmd.memoryBytes;
+				if (vmFloor > need) need = vmFloor;
 				if (need > 0n) knownRunningMem += need;
 			} else if (cmd.state === CommandState.QUEUED) {
 				queued++;
-				queuedMem += memLow > 0n ? memLow : isVMNode ? DEFAULT_VM_MEMORY_ESTIMATE_BYTES : 0n;
+				queuedMem += memLow > 0n ? memLow : vmFloor;
 			} else if (cmd.state === CommandState.PARKED) {
 				parked++;
-				const need = memLow > cmd.memoryBytes ? memLow : cmd.memoryBytes;
+				let need = memLow > cmd.memoryBytes ? memLow : cmd.memoryBytes;
+				if (vmFloor > need) need = vmFloor;
 				if (need > 0n) knownRunningMem += need;
 			}
 			if (
