@@ -10,10 +10,16 @@ import { createFetchClient } from "@connectrpc/connect/protocol";
 import { createTransport } from "@connectrpc/connect/protocol-connect";
 import { describe, expect, it } from "vite-plus/test";
 import { signGitHubWebhookBody } from "../src/ci-github.ts";
-import { canonicalJson, computeJobSpecHashes, parseWorkflowPlan } from "../src/ci-yaml.ts";
+import {
+	canonicalJson,
+	computeJobSpecHashes,
+	interpolateMatrixExpr,
+	parseWorkflowPlan,
+} from "../src/ci-yaml.ts";
 import { CALLER_KEY } from "../src/connect-adapter.ts";
 import type { ControllerContext } from "../src/context.ts";
 import {
+	CancelCIRunRequestSchema,
 	CIRerunMode,
 	CIService,
 	ClusterService,
@@ -169,6 +175,7 @@ function makeInMemoryCIHarness() {
 	const stoppedCommands: Array<{ id: string; reason: string }> = [];
 	const releasedWorkspaces: string[] = [];
 	const endedSessions: Array<{ id: string; reason: string }> = [];
+	const pending: Array<Promise<unknown>> = [];
 	const r2 = makeMemoryR2();
 
 	const ctrl = {
@@ -178,7 +185,9 @@ function makeInMemoryCIHarness() {
 			clock += 10;
 			return clock;
 		},
-		waitUntil: () => {},
+		waitUntil: (p: Promise<unknown>) => {
+			pending.push(p);
+		},
 		releaseWorkspace: async (wsId: string) => {
 			releasedWorkspaces.push(wsId);
 		},
@@ -189,6 +198,19 @@ function makeInMemoryCIHarness() {
 			meta: {
 				get: () => "https://hotbed.test",
 				set: () => {},
+			},
+			gitCredentials: {
+				byHost: (host: string) => [
+					{
+						cred: {
+							name: "gh-test",
+							host,
+							repos: ["acme/demo"],
+							apiUrl: "",
+						},
+						secret: { token: "gho_test_token" },
+					},
+				],
 			},
 			projects: {
 				list: () => [{ name: "demo", repos: ["https://github.com/acme/demo.git"] }],
@@ -216,6 +238,13 @@ function makeInMemoryCIHarness() {
 				log: () => {},
 			},
 			ci: {
+				dueWorkflows: () => [],
+				activeRuns: () =>
+					[...runs.values()].filter((r) => r.status === "queued" || r.status === "running"),
+				runningJobs: () => [...jobs.values()].filter((j) => j.status === "running"),
+				deleteJob: (id: string) => {
+					jobs.delete(id);
+				},
 				insertRun: (row: CIRunRow) => {
 					runs.set(row.id, { ...row });
 				},
@@ -357,6 +386,11 @@ function makeInMemoryCIHarness() {
 		stoppedCommands,
 		releasedWorkspaces,
 		endedSessions,
+		flush: async () => {
+			while (pending.length > 0) {
+				await Promise.all(pending.splice(0));
+			}
+		},
 	};
 }
 
@@ -698,6 +732,226 @@ jobs:
 			conclusion: "success",
 			attempt: 1,
 		});
+	});
+
+	it("expands matrix expressions in job names and never leaks unexpanded dynamic placeholders to GitHub statuses", async () => {
+		expect(
+			interpolateMatrixExpr(
+				"test (${{ matrix.cfg.name }} / ${{ matrix['slot'] }} #${{ strategy.job-index }}/${{ strategy.job-total }})",
+				{ cfg: { name: "unit" }, slot: "core" },
+				4,
+				1,
+			),
+		).toBe("test (unit / core #1/4)");
+		expect(
+			interpolateMatrixExpr("run (${{ matrix.label || matrix.name }})", { name: "scripts" }, 2, 0),
+		).toBe("run (scripts)");
+		expect(interpolateMatrixExpr("test (${{ matrix.name }})", {}, 1, 0)).toBe(
+			"test (${{ matrix.name }})",
+		);
+
+		const h = makeInMemoryCIHarness();
+		h.webhooks.set("ghw_dyn", {
+			id: "ghw_dyn",
+			project: "demo",
+			repo: "demo",
+			githubRepo: "acme/demo",
+			githubHost: "github.com",
+			secret: "whsec_dyn",
+			reportMode: "status",
+			appId: "",
+			appInstallationId: "",
+			appPrivateKeyPem: "",
+			allowForkPrs: 0,
+			githubHookId: "",
+			active: 1,
+			lastDeliveryAt: 0,
+			lastDeliveryId: "",
+			lastEvent: "",
+			lastError: "",
+			createdAt: 1000,
+			updatedAt: 1000,
+		});
+
+		const postedStatuses: Array<{ context: string; state: string; description: string }> = [];
+		const origFetch = globalThis.fetch;
+		globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
+			const rawBody = typeof init?.body === "string" ? init.body : "{}";
+			const body = JSON.parse(rawBody) as {
+				context: string;
+				state: string;
+				description: string;
+			};
+			postedStatuses.push(body);
+			return Response.json({ id: postedStatuses.length }, { status: 201 });
+		}) as typeof fetch;
+
+		try {
+			const dynYaml = `
+name: CI
+on: [push, pull_request]
+jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo changes
+  test:
+    name: test (\${{ matrix.name }})
+    needs: [changes]
+    if: needs.changes.outputs.has_linux == 'true'
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        include: \${{ fromJson(needs.changes.outputs.linux) }}
+    steps:
+      - run: echo \${{ matrix.name }}
+  macos:
+    name: macos (\${{matrix.name}})
+    needs: [changes]
+    if: needs.changes.outputs.has_macos == 'true'
+    runs-on: macos-15
+    strategy:
+      matrix:
+        include: \${{ fromJson(needs.changes.outputs.macos) }}
+    steps:
+      - run: echo macos
+  plain:
+    needs: [changes]
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        include: \${{ fromJson(needs.changes.outputs.plain) }}
+    steps:
+      - run: echo plain
+  soak:
+    needs: [changes]
+    if: needs.changes.outputs.run_soak == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo soak
+`;
+			// 1. Trigger a PR-linked run via webhook metadata: initial sync must NOT post any
+			// unexpanded dynamic-matrix placeholders (neither `${{ matrix.name }}`, `${{matrix.name}}`, nor `plain`).
+			const run1 = await h.impl.startCIRun(
+				create(StartCIRunRequestSchema, {
+					project: "demo",
+					repo: "demo",
+					workflowYaml: dynYaml,
+					sha: shaA,
+					ref: "refs/pull/52/head",
+					event: "pull_request",
+				}),
+				makeFakeHandlerCtx(),
+			);
+			const run1Id = run1.id!;
+			h.runs.get(run1Id)!.webhookId = "ghw_dyn";
+			h.runs.get(run1Id)!.githubRepo = "acme/demo";
+			h.runs.get(run1Id)!.githubPrNumber = 52;
+
+			// Simulate initial GitHub sync before `changes` finishes.
+			await h.runner.tickCI();
+			await h.flush();
+
+			// Complete `changes` with 2 linux legs, has_macos=false (so `macos` skips!), run_soak=false, and 2 plain legs.
+			const changes1 = h.jobs.get(`${run1Id}/changes`)!;
+			changes1.status = "completed";
+			changes1.conclusion = "success";
+			changes1.outputsJson = JSON.stringify({
+				has_linux: "true",
+				has_macos: "false",
+				run_soak: "false",
+				linux: JSON.stringify([
+					{ name: "unit (core)", parts: "unit", use_bazel: true },
+					{ name: "scripts", parts: "scripts", use_bazel: false },
+				]),
+				macos: "[]",
+				plain: JSON.stringify([{ slot: "a" }, { slot: "b" }]),
+			});
+			await h.runner.tickCI();
+			await h.flush();
+
+			const contexts = postedStatuses.map((s) => s.context);
+			expect(contexts).toContain("hotbed / CI / test (unit (core))");
+			expect(contexts).toContain("hotbed / CI / test (scripts)");
+			expect(contexts).toContain("hotbed / CI / plain (slot=a)");
+			expect(contexts).toContain("hotbed / CI / plain (slot=b)");
+			expect(contexts.some((c) => c.includes("${{"))).toBe(false);
+			expect(contexts).not.toContain("hotbed / CI / plain");
+
+			const soakStatus = postedStatuses.find((s) => s.context === "hotbed / CI / soak");
+			expect(soakStatus).toMatchObject({ state: "success", description: "Skipped" });
+
+			// 2. Expanded dynamic legs have distinct specHashes and support SHA-keyed reuse on a second run!
+			const leg0 = h.jobs.get(`${run1Id}/test-0`)!;
+			const leg1 = h.jobs.get(`${run1Id}/test-1`)!;
+			expect(leg0.specHash).toBeTruthy();
+			expect(leg1.specHash).toBeTruthy();
+			expect(leg0.specHash).not.toBe(leg1.specHash);
+
+			leg0.status = "completed";
+			leg0.conclusion = "success";
+			leg0.endedAt = 40_000;
+			leg0.durationMs = 2000;
+
+			const run2 = await h.impl.startCIRun(
+				create(StartCIRunRequestSchema, {
+					project: "demo",
+					repo: "demo",
+					workflowYaml: dynYaml,
+					sha: shaA,
+					ref: "refs/pull/52/head",
+					event: "pull_request",
+				}),
+				makeFakeHandlerCtx(),
+			);
+			const run2Id = run2.id!;
+			const changes2 = h.jobs.get(`${run2Id}/changes`)!;
+			changes2.status = "completed";
+			changes2.conclusion = "success";
+			changes2.outputsJson = changes1.outputsJson;
+			await h.runner.tickCI();
+			await h.flush();
+
+			// leg0 ("unit (core)") was reused from run1; leg1 ("scripts") had not completed so stays queued!
+			expect(h.jobs.get(`${run2Id}/test-0`)).toMatchObject({
+				name: "test (unit (core))",
+				status: "completed",
+				conclusion: "success",
+				reusedFromRunId: run1Id,
+				reusedFromJobId: leg0.id,
+			});
+			expect(h.jobs.get(`${run2Id}/test-1`)).toMatchObject({
+				name: "test (scripts)",
+				status: "queued",
+				reusedFromRunId: "",
+			});
+
+			// 3. Cancelling a run before dynamic expansion must NEVER post `${{ matrix.name }}` either.
+			postedStatuses.length = 0;
+			const run3 = await h.impl.startCIRun(
+				create(StartCIRunRequestSchema, {
+					project: "demo",
+					repo: "demo",
+					workflowYaml: dynYaml,
+					sha: shaB,
+					ref: "refs/pull/53/head",
+					event: "pull_request",
+				}),
+				makeFakeHandlerCtx(),
+			);
+			const run3Id = run3.id!;
+			h.runs.get(run3Id)!.webhookId = "ghw_dyn";
+			h.runs.get(run3Id)!.githubRepo = "acme/demo";
+			await h.impl.cancelCIRun(
+				create(CancelCIRunRequestSchema, { runId: run3Id }),
+				makeFakeHandlerCtx(),
+			);
+			await h.flush();
+			expect(postedStatuses.some((s) => s.context.includes("${{"))).toBe(false);
+			expect(postedStatuses.map((s) => s.context)).not.toContain("hotbed / CI / plain");
+		} finally {
+			globalThis.fetch = origFetch;
+		}
 	});
 });
 

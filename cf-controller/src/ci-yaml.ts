@@ -1,6 +1,8 @@
 // Zero-dependency YAML parser and GitHub Actions workflow DAG / matrix planner
 // for the Cloudflare Worker controller.
 
+import { evalExprValue } from "./ci-expr.ts";
+
 export interface ParsedWorkflowTriggers {
 	pushBranches: string[];
 	pushTags: string[];
@@ -53,26 +55,32 @@ export function canonicalJson(val: unknown): string {
 	return `{${parts.join(",")}}`;
 }
 
-/**
- * Computes a Merkle-DAG SHA-256 spec hash for every expanded `(jobKey, matrixCombo)` cell.
- * Key format in the returned map: `${jobKey}\0${canonicalJson(matrixCombo)}`.
- *
- * Includes workflow-level `env`/`defaults`, the job's execution fields (omitting cosmetic `name`
- * and `strategy` so adding a new matrix leg doesn't invalidate sibling legs), the expanded
- * `matrixCombo` and interpolated `runs-on`, plus the sorted spec hashes of all upstream `needs:`
- * cells (so modifying an upstream build job invalidates downstream test jobs).
- */
-export async function computeJobSpecHashes(plan: ParsedWorkflow): Promise<Map<string, string>> {
-	const enc = new TextEncoder();
-	const sha256Hex = async (input: string): Promise<string> => {
-		const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(input)));
-		let hex = "";
-		for (let i = 0; i < 16; i++) {
-			hex += digest[i].toString(16).padStart(2, "0");
-		}
-		return hex;
-	};
+const specHashEncoder = new TextEncoder();
 
+async function sha256Hex16(input: string): Promise<string> {
+	const digest = new Uint8Array(
+		await crypto.subtle.digest("SHA-256", specHashEncoder.encode(input)),
+	);
+	let hex = "";
+	for (let i = 0; i < 16; i++) {
+		hex += digest[i].toString(16).padStart(2, "0");
+	}
+	return hex;
+}
+
+function stripJobForSpecHash(rawJob: Record<string, unknown>): Record<string, unknown> {
+	const stripped: Record<string, unknown> = {};
+	for (const [k, v] of Object.entries(rawJob)) {
+		if (k === "name" || k === "strategy" || k === "runs-on") continue;
+		stripped[k] = v;
+	}
+	return stripped;
+}
+
+async function computePlanSpecHashMaps(plan: ParsedWorkflow): Promise<{
+	cellHashes: Map<string, string>;
+	jobAggregateHashes: Map<string, string>;
+}> {
 	// Sort job keys by topological layer so upstream needs hashes are computed first.
 	const byLayer = [...plan.jobOrder].sort(
 		(a, b) => (plan.jobs.get(a)?.layer ?? 0) - (plan.jobs.get(b)?.layer ?? 0),
@@ -82,19 +90,16 @@ export async function computeJobSpecHashes(plan: ParsedWorkflow): Promise<Map<st
 
 	for (const key of byLayer) {
 		const job = plan.jobs.get(key)!;
-		const strippedJob: Record<string, unknown> = {};
-		for (const [k, v] of Object.entries(job.rawJob)) {
-			if (k === "name" || k === "strategy" || k === "runs-on") continue;
-			strippedJob[k] = v;
-		}
+		const strippedJob = stripJobForSpecHash(job.rawJob);
 		const upstreamHashes = [...job.needs]
 			.sort()
 			.map((dep) => `${dep}:${jobAggregateHashes.get(dep) ?? ""}`);
 
 		const legDigests: string[] = [];
-		for (const combo of job.matrixCombos) {
+		for (let idx = 0; idx < job.matrixCombos.length; idx++) {
+			const combo = job.matrixCombos[idx]!;
 			const resolvedRunsOn = job.runsOn.map((r) =>
-				interpolateMatrixExpr(r, combo, job.matrixCombos.length),
+				interpolateMatrixExpr(r, combo, job.matrixCombos.length, idx),
 			);
 			const payload = canonicalJson({
 				v: 1,
@@ -105,30 +110,122 @@ export async function computeJobSpecHashes(plan: ParsedWorkflow): Promise<Map<st
 				matrix: combo,
 				upstream: upstreamHashes,
 			});
-			const h = await sha256Hex(payload);
+			const h = await sha256Hex16(payload);
 			cellHashes.set(`${key}\0${canonicalJson(combo)}`, h);
 			legDigests.push(h);
 		}
-		jobAggregateHashes.set(key, await sha256Hex(legDigests.sort().join(",")));
+		jobAggregateHashes.set(key, await sha256Hex16(legDigests.sort().join(",")));
 	}
-	return cellHashes;
+	return { cellHashes, jobAggregateHashes };
 }
 
 /**
- * Resolves `${{ matrix.<k> }}` and `${{ strategy.job-total }}` placeholders in
- * job display names and `runs-on` expressions.
+ * Computes a Merkle-DAG SHA-256 spec hash for every expanded `(jobKey, matrixCombo)` cell.
+ * Key format in the returned map: `${jobKey}\0${canonicalJson(matrixCombo)}`.
+ *
+ * Includes workflow-level `env`/`defaults`, the job's execution fields (omitting cosmetic `name`
+ * and `strategy` so adding a new matrix leg doesn't invalidate sibling legs), the expanded
+ * `matrixCombo` and interpolated `runs-on`, plus the sorted spec hashes of all upstream `needs:`
+ * cells (so modifying an upstream build job invalidates downstream test jobs).
+ */
+export async function computeJobSpecHashes(plan: ParsedWorkflow): Promise<Map<string, string>> {
+	return (await computePlanSpecHashMaps(plan)).cellHashes;
+}
+
+/**
+ * Computes distinct Merkle-DAG SHA-256 spec hashes for dynamically expanded matrix legs
+ * (after `expandDynamicMatrix` resolves `fromJson(needs.*.outputs.*)`).
+ */
+export async function computeDynamicJobLegSpecHashes(
+	plan: ParsedWorkflow,
+	jobKey: string,
+	combos: Array<Record<string, unknown>>,
+): Promise<string[]> {
+	const job = plan.jobs.get(jobKey);
+	if (!job) return combos.map(() => "");
+	const { jobAggregateHashes } = await computePlanSpecHashMaps(plan);
+	const strippedJob = stripJobForSpecHash(job.rawJob);
+	const upstreamHashes = [...job.needs]
+		.sort()
+		.map((dep) => `${dep}:${jobAggregateHashes.get(dep) ?? ""}`);
+	const out: string[] = [];
+	for (let idx = 0; idx < combos.length; idx++) {
+		const combo = combos[idx]!;
+		const resolvedRunsOn = job.runsOn.map((r) =>
+			interpolateMatrixExpr(r, combo, combos.length, idx),
+		);
+		const payload = canonicalJson({
+			v: 1,
+			workflowEnv: plan.workflowEnv ?? null,
+			workflowDefaults: plan.workflowDefaults ?? null,
+			job: strippedJob,
+			runsOn: resolvedRunsOn,
+			matrix: combo,
+			upstream: upstreamHashes,
+		});
+		out.push(await sha256Hex16(payload));
+	}
+	return out;
+}
+
+/**
+ * Resolves `${{ matrix.* }}`, `${{ strategy.job-total }}`, and `${{ strategy.job-index }}`
+ * placeholders in job display names and `runs-on` expressions.
  */
 export function interpolateMatrixExpr(
 	template: string,
 	matrix: Record<string, unknown>,
 	jobTotal: number,
+	jobIndex = 0,
 ): string {
+	const hasMatrixValues = Object.keys(matrix).length > 0;
 	return template.replace(/\$\{\{\s*([^}]+?)\s*\}\}/g, (whole, expr: string) => {
 		const trimmed = expr.trim();
 		if (trimmed === "strategy.job-total") return String(jobTotal);
+		if (trimmed === "strategy.job-index") return String(jobIndex);
+		if (!hasMatrixValues) return whole;
 		if (trimmed.startsWith("matrix.")) {
-			const k = trimmed.slice("matrix.".length).trim();
-			if (Object.prototype.hasOwnProperty.call(matrix, k)) return scalarString(matrix[k]);
+			const path = trimmed.slice("matrix.".length).trim();
+			if (Object.prototype.hasOwnProperty.call(matrix, path)) {
+				return scalarString(matrix[path]);
+			}
+			// Nested property path like `matrix.cfg.name`.
+			let cur: unknown = matrix;
+			let ok = true;
+			for (const seg of path.split(".")) {
+				if (
+					cur !== null &&
+					typeof cur === "object" &&
+					!Array.isArray(cur) &&
+					Object.prototype.hasOwnProperty.call(cur, seg)
+				) {
+					cur = (cur as Record<string, unknown>)[seg];
+				} else {
+					ok = false;
+					break;
+				}
+			}
+			if (ok) return scalarString(cur);
+		}
+		if (/\bmatrix\b/.test(trimmed)) {
+			const val = evalExprValue(trimmed, {
+				github: {
+					event_name: "",
+					ref: "",
+					ref_name: "",
+					sha: "",
+					actor: "",
+					repository: "",
+					workflow: "",
+				},
+				needs: {},
+				matrix,
+				env: {},
+				inputs: {},
+				upstreamFailed: false,
+				upstreamCancelled: false,
+			});
+			if (val !== undefined) return scalarString(val);
 		}
 		return whole;
 	});

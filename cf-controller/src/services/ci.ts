@@ -31,6 +31,7 @@ import {
 	canonicalJson,
 	computeCriticalPath,
 	computeDownstreamSet,
+	computeDynamicJobLegSpecHashes,
 	computeJobSpecHashes,
 	computeUpstreamSet,
 	expandDynamicMatrix,
@@ -369,7 +370,7 @@ export function createCIService(
 					conclusion: "skipped",
 					commitState: "success",
 					title: "Skipped",
-					description: "Skipped (upstream job did not succeed)",
+					description: "Skipped",
 				};
 			}
 			if (job.conclusion === "cancelled") {
@@ -407,6 +408,20 @@ export function createCIService(
 		};
 	}
 
+	function isUnexpandedDynamicMatrixPlaceholder(
+		plan: ParsedWorkflow | null,
+		runId: string,
+		job: CIJobRow,
+	): boolean {
+		if (job.id !== `${runId}/${job.jobKey}` || job.matrixJson !== "{}") {
+			return false;
+		}
+		if (plan?.jobs.get(job.jobKey)?.hasDynamicMatrix) {
+			return true;
+		}
+		return /\$\{\{\s*(?:matrix|strategy)\./.test(job.name);
+	}
+
 	async function syncJobsToGitHub(runId: string, jobIds?: string[]): Promise<void> {
 		const run = ctrl.store.ci.tryGetRun(runId);
 		if (!run || !run.webhookId || !run.githubRepo || !run.sha) return;
@@ -434,23 +449,35 @@ export function createCIService(
 		const origin = (ctrl.store.meta.get("public_origin") ?? "").replace(/\/+$/, "");
 		const detailsUrl = origin ? `${origin}/ci/${encodeURIComponent(run.id)}` : "";
 		const allJobs = ctrl.store.ci.listJobs(run.id);
+		let plan: ParsedWorkflow | null = null;
+		try {
+			plan = parseWorkflowPlan(run.workflowYaml, run.workflowName);
+		} catch {
+			// Best-effort; placeholder fallback still checks template syntax.
+		}
+		const reportableJobs = allJobs.filter(
+			(j) => !isUnexpandedDynamicMatrixPlaceholder(plan, run.id, j),
+		);
+		const workflowHasDynamicMatrix = plan
+			? [...plan.jobs.values()].some((j) => j.hasDynamicMatrix)
+			: false;
 
 		// For huge matrices in Commit Status mode, report a single aggregate status per run.
-		if (auth.mode === "status" && allJobs.length > MAX_PER_JOB_GITHUB_STATUSES) {
+		if (auth.mode === "status" && reportableJobs.length > MAX_PER_JOB_GITHUB_STATUSES) {
 			let state: "pending" | "success" | "failure" | "error" = "pending";
-			let description = `Running (${allJobs.filter((j) => j.status === "completed").length}/${allJobs.length} jobs done)`;
+			let description = `Running (${reportableJobs.filter((j) => j.status === "completed").length}/${reportableJobs.length} jobs done)`;
 			if (run.status === "completed") {
 				const dur = formatDurationShort(run.durationMs);
 				if (run.conclusion === "success") {
 					state = "success";
-					description = `All ${allJobs.length} jobs passed${dur ? ` in ${dur}` : ""}`;
+					description = `All ${reportableJobs.length} jobs passed${dur ? ` in ${dur}` : ""}`;
 				} else if (run.conclusion === "cancelled") {
 					state = "error";
 					description = `Cancelled${dur ? ` after ${dur}` : ""}`;
 				} else {
-					const failed = allJobs.filter((j) => j.conclusion === "failure").length;
+					const failed = reportableJobs.filter((j) => j.conclusion === "failure").length;
 					state = "failure";
-					description = `${failed}/${allJobs.length} jobs failed${dur ? ` in ${dur}` : ""}`;
+					description = `${failed}/${reportableJobs.length} jobs failed${dur ? ` in ${dur}` : ""}`;
 				}
 			}
 			try {
@@ -469,14 +496,44 @@ export function createCIService(
 				const msg = fromUnknownError(err).message;
 				ctrl.store.ci.updateWebhook(webhook.id, { lastError: msg, updatedAt: ctrl.now() });
 			}
+			// If a workflow started below MAX_PER_JOB_GITHUB_STATUSES and crossed it only after
+			// dynamic matrix expansion, keep updating the static non-dynamic jobs that were
+			// already posted as pending so none are stranded pending on GitHub.
+			if (!workflowHasDynamicMatrix) {
+				return;
+			}
+			const staticTargets = (
+				jobIds && jobIds.length > 0
+					? reportableJobs.filter((j) => jobIds.includes(j.id))
+					: reportableJobs
+			).filter((j) => !plan?.jobs.get(j.jobKey)?.hasDynamicMatrix);
+			for (const job of staticTargets) {
+				const desc = describeJobForGitHub(job);
+				try {
+					await reportGitHubCommitStatus({
+						apiBase: auth.apiBase,
+						token: auth.token,
+						owner: parsed.owner,
+						repo: parsed.repo,
+						sha: run.sha,
+						state: desc.commitState,
+						context: `hotbed / ${run.workflowName} / ${job.name}`,
+						description: desc.description,
+						targetUrl: detailsUrl || undefined,
+					});
+				} catch (err) {
+					const msg = fromUnknownError(err).message;
+					ctrl.store.ci.updateWebhook(webhook.id, { lastError: msg, updatedAt: ctrl.now() });
+				}
+			}
 			return;
 		}
 
 		const targets =
-			jobIds && jobIds.length > 0 ? allJobs.filter((j) => jobIds.includes(j.id)) : allJobs;
+			jobIds && jobIds.length > 0
+				? reportableJobs.filter((j) => jobIds.includes(j.id))
+				: reportableJobs;
 		for (const job of targets) {
-			// Skip unexpanded dynamic-matrix placeholders until settleRun expands or skips them.
-			if (job.status === "queued" && job.name.includes("${{ matrix.")) continue;
 			const desc = describeJobForGitHub(job);
 			try {
 				if (auth.mode === "check_run") {
@@ -1485,27 +1542,89 @@ export function createCIService(
 								mutatedAny = true;
 								break;
 							}
+							const legSpecHashes = await computeDynamicJobLegSpecHashes(
+								planForIf!,
+								job.jobKey,
+								combos,
+							);
+							const normSha = run.sha.trim().toLowerCase();
+							const canReuseDynamic = Boolean(
+								run.clean && job.reusable && FULL_SHA_RE.test(normSha),
+							);
+							const reusedSourceRuns = new Set<string>();
+							const expandNow = ctrl.now();
 							ctrl.store.ci.deleteJob(job.id);
 							for (let i = 0; i < combos.length; i++) {
 								const mat = combos[i]!;
 								const legId = `${run.id}/${job.jobKey}-${i}`;
-								const interpolated = interpolateMatrixExpr(jobDef.name, mat, combos.length);
+								const interpolated = interpolateMatrixExpr(jobDef.name, mat, combos.length, i);
 								const displayName =
 									Object.keys(mat).length > 0 && interpolated === jobDef.name
 										? `${jobDef.name} (${formatMatrixLabel(mat)})`
 										: interpolated;
 								const resolvedRunsOn = jobDef.runsOn
-									.map((r) => interpolateMatrixExpr(r, mat, combos.length))
+									.map((r) => interpolateMatrixExpr(r, mat, combos.length, i))
 									.join(",");
-								ctrl.store.ci.upsertJob({
-									...job,
-									id: legId,
-									name: displayName,
-									runsOn: resolvedRunsOn,
-									matrixJson: JSON.stringify(mat),
-									githubCheckRunId: "",
-								});
+								const legSpecHash = legSpecHashes[i] ?? "";
+								const reused =
+									canReuseDynamic && legSpecHash
+										? ctrl.store.ci.findReusablePassingJob?.(
+												run.project,
+												run.repo,
+												normSha,
+												legSpecHash,
+											)
+										: undefined;
+								if (reused) {
+									reusedSourceRuns.add(reused.runId);
+									ctrl.store.ci.upsertJob({
+										...job,
+										id: legId,
+										name: displayName,
+										status: "completed",
+										conclusion: "success",
+										runsOn: resolvedRunsOn,
+										matrixJson: JSON.stringify(mat),
+										workspaceId: "",
+										commandId: "",
+										nodeId: reused.nodeId,
+										outputsJson: reused.outputsJson,
+										stepsJson: reused.stepsJson,
+										annotationsJson: reused.annotationsJson,
+										summary:
+											reused.summary ||
+											`Reused passing result from ${reused.runId} (${normSha.slice(0, 8)})`,
+										logObjectKey: reused.logObjectKey,
+										logBytesRaw: reused.logBytesRaw,
+										logExpiresAt: reused.logExpiresAt,
+										keepWorkspace: 0,
+										githubCheckRunId: "",
+										specHash: legSpecHash,
+										sha: normSha,
+										reusable: 1,
+										reusedFromJobId: reused.id,
+										reusedFromRunId: reused.runId,
+										startedAt: expandNow,
+										endedAt: expandNow,
+										durationMs: reused.durationMs,
+										errorMsg: "",
+									});
+								} else {
+									ctrl.store.ci.upsertJob({
+										...job,
+										id: legId,
+										name: displayName,
+										runsOn: resolvedRunsOn,
+										matrixJson: JSON.stringify(mat),
+										githubCheckRunId: "",
+										specHash: legSpecHash,
+										sha: normSha || job.sha,
+									});
+								}
 								changedGitHubJobs.push(legId);
+							}
+							if (reusedSourceRuns.size > 0 && gcBucket) {
+								await copyReusedArtifacts(reusedSourceRuns, run.id);
 							}
 							mutatedAny = true;
 							break;
@@ -2059,12 +2178,33 @@ export function createCIService(
 		const specHashes = await computeJobSpecHashes(opts.plan);
 		const activeJobs = ctrl.store.ci.listJobs(active.id);
 		const activeBySpec = new Map<string, CIJobRow>();
+		const activeJobKeys = new Set<string>();
 		for (const j of activeJobs) {
+			activeJobKeys.add(j.jobKey);
 			if (j.specHash) activeBySpec.set(`${j.jobKey}\0${j.specHash}`, j);
+		}
+		let activePlan: ParsedWorkflow | null = null;
+		try {
+			activePlan = parseWorkflowPlan(active.workflowYaml, active.workflowName);
+		} catch {
+			// Best-effort; fall back to exact specHash matching below.
 		}
 		for (const jobKey of opts.plan.jobOrder) {
 			if (excluded.has(jobKey)) continue;
 			const jDef = opts.plan.jobs.get(jobKey)!;
+			if (jDef.hasDynamicMatrix) {
+				// Dynamic matrix placeholders may already have expanded into per-leg spec hashes;
+				// verify the job key is present in the active run and its YAML definition matches.
+				const activeDef = activePlan?.jobs.get(jobKey);
+				if (
+					!activeJobKeys.has(jobKey) ||
+					!activeDef ||
+					canonicalJson(activeDef.rawJob) !== canonicalJson(jDef.rawJob)
+				) {
+					return null;
+				}
+				continue;
+			}
 			for (const mat of jDef.matrixCombos) {
 				const sh = specHashes.get(`${jobKey}\0${canonicalJson(mat)}`) ?? "";
 				if (!sh || !activeBySpec.has(`${jobKey}\0${sh}`)) {
@@ -2211,13 +2351,13 @@ export function createCIService(
 				const mat = combos[idx];
 				const hasMatrix = Object.keys(mat).length > 0 && combos.length > 1;
 				const jobId = hasMatrix ? `${runId}/${jobKey}-${idx}` : `${runId}/${jobKey}`;
-				const interpolated = interpolateMatrixExpr(jDef.name, mat, combos.length);
+				const interpolated = interpolateMatrixExpr(jDef.name, mat, combos.length, idx);
 				const displayName =
 					hasMatrix && interpolated === jDef.name
 						? `${jDef.name} (${formatMatrixLabel(mat)})`
 						: interpolated;
 				const resolvedRunsOn = jDef.runsOn
-					.map((r) => interpolateMatrixExpr(r, mat, combos.length))
+					.map((r) => interpolateMatrixExpr(r, mat, combos.length, idx))
 					.join(",");
 				const specHash = specHashes.get(`${jobKey}\0${canonicalJson(mat)}`) ?? "";
 
