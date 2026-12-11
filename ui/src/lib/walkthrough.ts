@@ -96,7 +96,7 @@ export function parseHunkRows(hunk: DiffHunk, slice?: { lineStart: number; lineE
 }
 
 /**
- * Applies meat.dev-style HunkFolds to parsed diff rows unless disabled or
+ * Applies HunkFolds to parsed diff rows unless disabled or
  * individually expanded by the viewer.
  */
 export function applyHunkFolds(
@@ -285,11 +285,152 @@ export function walkthroughComments(events: readonly ReviewEvent[], stepIndex: n
 }
 
 /** Percentage of changed lines removed/folded as non-essential noise (0..100). */
-export function meatReductionPercent(stats?: WalkthroughStats): number {
+export function noiseReductionPercent(stats?: WalkthroughStats): number {
   if (!stats || stats.totalChangedLines <= 0) return 0;
   const visibleEssential = Math.max(0, stats.essentialChangedLines - stats.foldedChangedLines);
   const removed = Math.max(0, stats.totalChangedLines - visibleEssential);
   return Math.min(100, Math.round((removed / stats.totalChangedLines) * 100));
+}
+
+export interface OtherCategoryGroup {
+  readonly kind: DiffFilterKind;
+  readonly label: string;
+  readonly shortLabel: string;
+  readonly description: string;
+  readonly hunks: readonly StepHunk[];
+  readonly files: readonly string[];
+  readonly additions: number;
+  readonly deletions: number;
+  readonly changedLines: number;
+  readonly percentOfOther: number;
+  readonly percentOfTotal: number;
+}
+
+const OTHER_CATEGORY_META: Record<
+  DiffFilterKind,
+  { label: string; shortLabel: string; description: string; tieBreak: number }
+> = {
+  [DiffFilterKind.GENERATED]: {
+    label: "Generated & lockfiles",
+    shortLabel: "Generated",
+    description: "Auto-generated code, protobuf bindings, snapshots, and lockfiles",
+    tieBreak: 0,
+  },
+  [DiffFilterKind.BOILERPLATE]: {
+    label: "Non-essential & boilerplate",
+    shortLabel: "Non-essential",
+    description: "Mechanical wiring, formatting, or low-signal edits set aside from the story",
+    tieBreak: 1,
+  },
+  [DiffFilterKind.MOVED]: {
+    label: "Moved code",
+    shortLabel: "Moved",
+    description: "Code relocated verbatim across hunks or files",
+    tieBreak: 2,
+  },
+  [DiffFilterKind.IMPORTS]: {
+    label: "Imports & includes",
+    shortLabel: "Imports",
+    description: "Pure import, include, or dependency declaration churn",
+    tieBreak: 3,
+  },
+  [DiffFilterKind.ESSENTIAL]: {
+    label: "Other changes",
+    shortLabel: "Other",
+    description: "Changes set aside from the primary narrative steps",
+    tieBreak: 4,
+  },
+  [DiffFilterKind.UNSPECIFIED]: {
+    label: "Other changes",
+    shortLabel: "Other",
+    description: "Changes set aside from the primary narrative steps",
+    tieBreak: 5,
+  },
+};
+
+function effectiveOtherFilterKind(sh: StepHunk, hunk: DiffHunk): DiffFilterKind {
+  const raw = sh.filterKind !== DiffFilterKind.UNSPECIFIED ? sh.filterKind : hunk.filterKind;
+  if (raw === DiffFilterKind.UNSPECIFIED || raw === DiffFilterKind.ESSENTIAL) {
+    return DiffFilterKind.BOILERPLATE;
+  }
+  return raw;
+}
+
+/**
+ * Groups hunks in the final "Other changes" step by noise category, computing
+ * per-category line counts, file counts, and percentages so reviewers can see
+ * at a glance how many lines belong to generated code, imports, moves, or
+ * boilerplate before expanding anything. Sorted largest-first by changed lines.
+ */
+export function groupOtherHunksByCategory(
+  step: WalkthroughStep | undefined,
+  hunkById: ReadonlyMap<string, DiffHunk>,
+  totalChangedLines?: number,
+): OtherCategoryGroup[] {
+  if (!step || step.hunks.length === 0) return [];
+
+  const buckets = new Map<
+    DiffFilterKind,
+    { hunks: StepHunk[]; files: string[]; seenFiles: Set<string>; additions: number; deletions: number }
+  >();
+
+  let otherTotalLines = 0;
+
+  for (const sh of step.hunks) {
+    const h = hunkById.get(sh.hunkId);
+    if (!h) continue;
+    const kind = effectiveOtherFilterKind(sh, h);
+    let bucket = buckets.get(kind);
+    if (!bucket) {
+      bucket = { hunks: [], files: [], seenFiles: new Set(), additions: 0, deletions: 0 };
+      buckets.set(kind, bucket);
+    }
+    const delta = stepHunkDelta(sh, h);
+    bucket.hunks.push(sh);
+    bucket.additions += delta.additions;
+    bucket.deletions += delta.deletions;
+    otherTotalLines += delta.additions + delta.deletions;
+    if (!bucket.seenFiles.has(h.path)) {
+      bucket.seenFiles.add(h.path);
+      bucket.files.push(h.path);
+    }
+  }
+
+  const groups: OtherCategoryGroup[] = [];
+  for (const [kind, bucket] of buckets) {
+    const meta = OTHER_CATEGORY_META[kind] ?? OTHER_CATEGORY_META[DiffFilterKind.BOILERPLATE];
+    const changedLines = bucket.additions + bucket.deletions;
+    const percentOfOther = otherTotalLines > 0 ? Math.round((changedLines / otherTotalLines) * 100) : 0;
+    const percentOfTotal =
+      totalChangedLines && totalChangedLines > 0 ? Math.round((changedLines / totalChangedLines) * 100) : 0;
+    groups.push({
+      kind,
+      label: meta.label,
+      shortLabel: meta.shortLabel,
+      description: meta.description,
+      hunks: bucket.hunks,
+      files: bucket.files,
+      additions: bucket.additions,
+      deletions: bucket.deletions,
+      changedLines,
+      percentOfOther,
+      percentOfTotal,
+    });
+  }
+
+  groups.sort((a, b) => {
+    if (b.changedLines !== a.changedLines) return b.changedLines - a.changedLines;
+    const ta = OTHER_CATEGORY_META[a.kind]?.tieBreak ?? 99;
+    const tb = OTHER_CATEGORY_META[b.kind]?.tieBreak ?? 99;
+    return ta - tb;
+  });
+
+  return groups;
+}
+
+/** Deterministic comma-separated count for line/hunk totals (e.g. 6,302). */
+export function formatCount(n: number): string {
+  return n.toLocaleString("en-US");
 }
 
 export function filterKindLabel(kind: DiffFilterKind): string {

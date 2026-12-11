@@ -980,7 +980,7 @@ The responses to a review since you last asked (or --after N; --all for every on
 
 ### `hotbed review walkthrough ID`
 
-Attach or replace the narrative PR walkthrough for a review. Organizes the review's immutable base..head diff into ordered hunk-based narrative steps, with meat.dev-style noise filtering (imports, generated files, exact moves, and demoted boilerplate) gathered into the final "Other changes" step so 100% of the diff remains auditable.
+Attach or replace the narrative PR walkthrough for a review. Organizes the review's immutable base..head diff into ordered hunk-based narrative steps, with automatic noise filtering (imports, generated files, exact moves, and demoted boilerplate) gathered into the final "Other changes" step so 100% of the diff remains auditable.
 
 *MCP tool: `review_walkthrough` · uses `-s/--session`*
 
@@ -991,8 +991,8 @@ Attach or replace the narrative PR walkthrough for a review. Organizes the revie
 | `--subagent` |  | Optional sub-agent label/role. |
 | `--plan` |  | Local CLI/MCP: JSON narrative plan (steps with hunk_ids, notes, folds, and demoted hunks) compiled against the review's immutable base..head diff. |
 | `--plan-file` |  | Read `--plan` from this file (`-` for stdin). |
-| `--from-commits` |  | Local CLI/MCP: build steps from each commit in base..head, moving all meat.dev-filtered non-essential changes into the final "Other changes" step. |
-| `--from-diff` |  | Local CLI/MCP: extract the immutable base..head diff with deterministic meat.dev filtering (imports, generated files, exact moves -> final "Other changes" step) as an immediate walkthrough and indexed hunk manifest. |
+| `--from-commits` |  | Local CLI/MCP: build steps from each commit in base..head, moving all filtered non-essential changes into the final "Other changes" step. |
+| `--from-diff` |  | Local CLI/MCP: extract the immutable base..head diff with deterministic noise filtering (imports, generated files, exact moves -> final "Other changes" step) as an immediate walkthrough and indexed hunk manifest. |
 
 ### `hotbed review walkthrough-show ID`
 

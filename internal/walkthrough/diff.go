@@ -1,5 +1,5 @@
 // Package walkthrough parses immutable unified git diffs into addressable hunks,
-// applies deterministic meat.dev-style noise filters (generated files, lockfiles,
+// applies deterministic noise filters (generated files, lockfiles,
 // import-only hunks, and exact cross-hunk code moves), and compiles hunk-based
 // PR narrative walkthroughs with a final "Other changes (non-essential)" step
 // so 100% of the diff remains auditable.
@@ -78,7 +78,7 @@ type ParsedDiff struct {
 }
 
 // ParseUnifiedDiff parses standard `git diff --src-prefix=a/ --dst-prefix=b/`
-// output into addressable files and hunks and runs deterministic meat.dev-style
+// output into addressable files and hunks and runs deterministic
 // noise classification (generated files, imports, exact cross-hunk moves).
 func ParseUnifiedDiff(raw string) *ParsedDiff {
 	return parseUnifiedDiffWithPrefix(raw, "H")
@@ -286,7 +286,7 @@ func parseUnifiedDiffWithPrefix(raw string, idPrefix string) *ParsedDiff {
 		}
 	}
 
-	// Run deterministic meat.dev-style filters on hunks:
+	// Run deterministic noise filters on hunks:
 	// 1. Import-only hunks
 	for i := range out.Hunks {
 		h := &out.Hunks[i]
@@ -299,7 +299,7 @@ func parseUnifiedDiffWithPrefix(raw string, idPrefix string) *ParsedDiff {
 		}
 	}
 
-	// 2. Exact cross-hunk move detection (meat.dev moves.go + Devin Review)
+	// 2. Exact cross-hunk move detection
 	detectAndAnnotateMoves(out)
 
 	// 3. Default remaining hunks and files to essential.

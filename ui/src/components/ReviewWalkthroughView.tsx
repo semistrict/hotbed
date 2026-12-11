@@ -4,6 +4,10 @@ import {
   ArrowRight,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
   Circle,
   Filter,
   GitCommitHorizontal,
@@ -14,6 +18,7 @@ import {
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import {
   DiffFilterKind,
   WalkthroughStepKind,
@@ -27,13 +32,16 @@ import { commitUrl } from "../lib/reviews";
 import {
   buildFileStepsIndex,
   buildHunkStepsIndex,
-  filterKindLabel,
   findingsForHunk,
-  meatReductionPercent,
+  formatCount,
+  groupOtherHunksByCategory,
+  noiseReductionPercent,
   splitPath,
+  stepHunkDelta,
   stepKindLabel,
   stepSummaryStats,
   walkthroughComments,
+  type OtherCategoryGroup,
 } from "../lib/walkthrough";
 import { DiffHunkView, InlineCommentComposer } from "./DiffHunkView";
 import { Markdown } from "./Markdown";
@@ -46,6 +54,33 @@ const STEP_KIND_BADGE: Record<WalkthroughStepKind, string> = {
   [WalkthroughStepKind.SUPPORTING]: "border-frost/40 bg-frost-wash text-frost",
   [WalkthroughStepKind.TESTS]: "border-good/40 bg-good/10 text-good-ink",
   [WalkthroughStepKind.OTHER]: "border-border bg-muted/60 text-muted-foreground",
+};
+
+const CATEGORY_DOT: Record<DiffFilterKind, string> = {
+  [DiffFilterKind.UNSPECIFIED]: "bg-muted-foreground/45",
+  [DiffFilterKind.ESSENTIAL]: "bg-primary",
+  [DiffFilterKind.GENERATED]: "bg-faint/55",
+  [DiffFilterKind.BOILERPLATE]: "bg-warning/75",
+  [DiffFilterKind.MOVED]: "bg-frost/75",
+  [DiffFilterKind.IMPORTS]: "bg-muted-foreground/50",
+};
+
+const CATEGORY_BAR: Record<DiffFilterKind, string> = {
+  [DiffFilterKind.UNSPECIFIED]: "bg-muted-foreground/35",
+  [DiffFilterKind.ESSENTIAL]: "bg-primary",
+  [DiffFilterKind.GENERATED]: "bg-faint/45",
+  [DiffFilterKind.BOILERPLATE]: "bg-warning/65",
+  [DiffFilterKind.MOVED]: "bg-frost/65",
+  [DiffFilterKind.IMPORTS]: "bg-muted-foreground/45",
+};
+
+const CATEGORY_BADGE: Record<DiffFilterKind, string> = {
+  [DiffFilterKind.UNSPECIFIED]: "border-border bg-muted/40 text-muted-foreground",
+  [DiffFilterKind.ESSENTIAL]: "border-primary/40 bg-ember-wash text-primary",
+  [DiffFilterKind.GENERATED]: "border-border bg-muted/55 text-muted-foreground",
+  [DiffFilterKind.BOILERPLATE]: "border-warning/40 bg-warning/10 text-warning-ink",
+  [DiffFilterKind.MOVED]: "border-frost/40 bg-frost-wash text-frost",
+  [DiffFilterKind.IMPORTS]: "border-border bg-muted/40 text-muted-foreground",
 };
 
 function storageKey(reviewId: number, updatedAt: bigint) {
@@ -92,11 +127,14 @@ export function ReviewWalkthroughView({
   onOpenFiles,
 }: ReviewWalkthroughViewProps) {
   const [readAll, setReadAll] = useState(false);
-  const [otherCategory, setOtherCategory] = useState<DiffFilterKind | "all">("all");
+  // All set-aside categories start collapsed by default so reviewers see the
+  // line-count breakdown at a glance before opting to inspect a category.
+  const [expandedCategories, setExpandedCategories] = useState<ReadonlySet<DiffFilterKind>>(() => new Set());
   const [reviewed, setReviewed] = useState<Set<number>>(() => loadReviewedSteps(review.id, review.walkthroughUpdatedAt));
 
   useEffect(() => {
     setReviewed(loadReviewedSteps(review.id, review.walkthroughUpdatedAt));
+    setExpandedCategories(new Set());
   }, [review.id, review.walkthroughUpdatedAt]);
 
   const hunkById = useMemo(() => new Map(walkthrough.hunks.map((h) => [h.id, h])), [walkthrough.hunks]);
@@ -111,6 +149,35 @@ export function ReviewWalkthroughView({
   const otherStep = useMemo(
     () => walkthrough.steps.find((s) => s.kind === WalkthroughStepKind.OTHER),
     [walkthrough.steps],
+  );
+  const otherGroups = useMemo(
+    () => groupOtherHunksByCategory(otherStep, hunkById, walkthrough.stats?.totalChangedLines),
+    [otherStep, hunkById, walkthrough.stats?.totalChangedLines],
+  );
+
+  const toggleCategory = useCallback((kind: DiffFilterKind) => {
+    setExpandedCategories((prev) => {
+      const next = new Set(prev);
+      if (next.has(kind)) next.delete(kind);
+      else next.add(kind);
+      return next;
+    });
+  }, []);
+
+  const jumpToOtherCategory = useCallback(
+    (kind?: DiffFilterKind) => {
+      if (!otherStep) return;
+      setReadAll(false);
+      onSelectStep(otherStep.index);
+      if (kind !== undefined) {
+        setExpandedCategories((prev) => {
+          const next = new Set(prev);
+          next.add(kind);
+          return next;
+        });
+      }
+    },
+    [otherStep, onSelectStep],
   );
 
   // Findings count per step so the sidebar badges where bugs live.
@@ -190,14 +257,14 @@ export function ReviewWalkthroughView({
   }, [readAll, currentStep, walkthrough.steps, onSelectStep, toggleReviewed]);
 
   const stats = walkthrough.stats;
-  const noisePct = meatReductionPercent(stats);
+  const noisePct = noiseReductionPercent(stats);
   const reviewedNarrativeCount = narrativeSteps.filter((s) => reviewed.has(s.index)).length;
 
   const visibleSteps = readAll ? walkthrough.steps : currentStep ? [currentStep] : [];
 
   return (
     <div className="space-y-5">
-      {/* Executive Overview & Meat.dev Noise Reduction Meter */}
+      {/* Executive Overview & Signal-to-Noise Meter */}
       <Card>
         <div className="space-y-4">
           <div className="flex flex-wrap items-start justify-between gap-3">
@@ -247,80 +314,74 @@ export function ReviewWalkthroughView({
             </div>
           </div>
 
-          {/* Meat.dev Signal-to-Noise Breakdown Bar */}
+          {/* Signal-to-Noise Breakdown Bar */}
           {stats && stats.totalChangedLines > 0 && (
             <div className="space-y-1.5 rounded-lg border border-border/70 bg-background/50 px-3 py-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
                 <span className="text-foreground">
-                  <strong className="font-semibold text-primary num">{stats.essentialChangedLines}</strong> essential lines across{" "}
+                  <strong className="font-semibold text-primary num">{formatCount(stats.essentialChangedLines)}</strong> essential lines across{" "}
                   <strong className="font-semibold num">{narrativeSteps.length}</strong> step{narrativeSteps.length === 1 ? "" : "s"} ({stats.essentialHunks} hunks, {stats.essentialFiles} files)
                 </span>
                 <span className="text-muted-foreground num">
                   {stats.totalChangedLines - stats.essentialChangedLines > 0
-                    ? `${stats.totalChangedLines - stats.essentialChangedLines} non-essential lines in Other`
+                    ? `${formatCount(stats.totalChangedLines - stats.essentialChangedLines)} lines set aside`
                     : "all lines essential"}
-                  {stats.foldedChangedLines > 0 ? ` · ${stats.foldedChangedLines} folded` : ""}
+                  {stats.foldedChangedLines > 0 ? ` · ${formatCount(stats.foldedChangedLines)} folded` : ""}
                 </span>
               </div>
               <div className="flex h-1.5 w-full overflow-hidden rounded-full bg-muted">
                 <div
                   className="bg-primary transition-all"
                   style={{ width: `${Math.max(2, Math.round((stats.essentialChangedLines / stats.totalChangedLines) * 100))}%` }}
-                  title={`Essential: ${stats.essentialChangedLines} lines`}
+                  title={`Essential: ${formatCount(stats.essentialChangedLines)} lines`}
                 />
                 {stats.boilerplateLines > 0 && (
                   <div
-                    className="bg-warning/70"
+                    className={CATEGORY_BAR[DiffFilterKind.BOILERPLATE]}
                     style={{ width: `${Math.round((stats.boilerplateLines / stats.totalChangedLines) * 100)}%` }}
-                    title={`Non-essential / boilerplate: ${stats.boilerplateLines} lines`}
+                    title={`Non-essential & boilerplate: ${formatCount(stats.boilerplateLines)} lines`}
                   />
                 )}
                 {stats.movedLines > 0 && (
                   <div
-                    className="bg-frost/70"
+                    className={CATEGORY_BAR[DiffFilterKind.MOVED]}
                     style={{ width: `${Math.round((stats.movedLines / stats.totalChangedLines) * 100)}%` }}
-                    title={`Moved code: ${stats.movedLines} lines`}
+                    title={`Moved code: ${formatCount(stats.movedLines)} lines`}
                   />
                 )}
                 {stats.importsLines > 0 && (
                   <div
-                    className="bg-muted-foreground/45"
+                    className={CATEGORY_BAR[DiffFilterKind.IMPORTS]}
                     style={{ width: `${Math.round((stats.importsLines / stats.totalChangedLines) * 100)}%` }}
-                    title={`Imports: ${stats.importsLines} lines`}
+                    title={`Imports & includes: ${formatCount(stats.importsLines)} lines`}
                   />
                 )}
                 {stats.generatedLines > 0 && (
                   <div
-                    className="bg-faint/40"
+                    className={CATEGORY_BAR[DiffFilterKind.GENERATED]}
                     style={{ width: `${Math.round((stats.generatedLines / stats.totalChangedLines) * 100)}%` }}
-                    title={`Generated / lockfiles: ${stats.generatedLines} lines`}
+                    title={`Generated & lockfiles: ${formatCount(stats.generatedLines)} lines`}
                   />
                 )}
               </div>
               <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[10px] text-muted-foreground">
                 <span className="inline-flex items-center gap-1">
-                  <span className="size-2 rounded-full bg-primary" /> essential ({stats.essentialChangedLines})
+                  <span className="size-2 rounded-full bg-primary" /> essential ({formatCount(stats.essentialChangedLines)})
                 </span>
-                {stats.boilerplateLines > 0 && (
-                  <span className="inline-flex items-center gap-1">
-                    <span className="size-2 rounded-full bg-warning/70" /> non-essential ({stats.boilerplateLines})
-                  </span>
-                )}
-                {stats.movedLines > 0 && (
-                  <span className="inline-flex items-center gap-1">
-                    <span className="size-2 rounded-full bg-frost/70" /> moved ({stats.movedLines})
-                  </span>
-                )}
-                {stats.importsLines > 0 && (
-                  <span className="inline-flex items-center gap-1">
-                    <span className="size-2 rounded-full bg-muted-foreground/45" /> imports ({stats.importsLines})
-                  </span>
-                )}
-                {stats.generatedLines > 0 && (
-                  <span className="inline-flex items-center gap-1">
-                    <span className="size-2 rounded-full bg-faint/40" /> generated ({stats.generatedLines})
-                  </span>
-                )}
+                {otherGroups.map((group) => (
+                  <button
+                    key={group.kind}
+                    type="button"
+                    onClick={() => jumpToOtherCategory(group.kind)}
+                    className="inline-flex items-center gap-1 rounded px-1 -mx-1 hover:bg-muted/70 hover:text-foreground transition-colors"
+                    title={`Inspect ${group.label} (${formatCount(group.changedLines)} lines across ${group.files.length} files)`}
+                  >
+                    <span className={`size-2 rounded-full ${CATEGORY_DOT[group.kind]}`} />
+                    <span>
+                      {group.shortLabel.toLowerCase()} ({formatCount(group.changedLines)})
+                    </span>
+                  </button>
+                ))}
                 {narrativeSteps.length > 0 && (
                   <span className="ml-auto text-good-ink">
                     {reviewedNarrativeCount}/{narrativeSteps.length} core steps reviewed
@@ -402,39 +463,61 @@ export function ReviewWalkthroughView({
               })}
             </ol>
 
-            {/* Final meat.dev "Other changes (non-essential)" step */}
+            {/* Final "Other changes (non-essential)" set-aside section with at-a-glance category breakdown */}
             {otherStep && (
               <div className="mt-3 border-t border-border pt-2.5">
                 <div className="eyebrow mb-1.5 flex items-center gap-1">
                   <Filter className="size-3" />
-                  <span>Set aside (meat.dev)</span>
+                  <span>Set aside</span>
                 </div>
                 {(() => {
                   const isActive = !readAll && currentStep?.index === otherStep.index;
                   const sStats = stepSummaryStats(otherStep, hunkById);
+                  const totalOtherLines = sStats.additions + sStats.deletions;
                   return (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setReadAll(false);
-                        onSelectStep(otherStep.index);
-                      }}
-                      className={`flex w-full items-start gap-2 rounded-lg px-2.5 py-2 text-left transition-colors ${
-                        isActive
-                          ? "bg-muted text-foreground ring-1 ring-border-strong"
-                          : "hover:bg-muted/60 text-muted-foreground hover:text-foreground"
-                      }`}
-                    >
-                      <Circle className="mt-0.5 size-3.5 shrink-0 text-faint" />
-                      <span className="min-w-0 flex-1">
-                        <span className="block text-[12px] font-medium leading-snug">{otherStep.title}</span>
-                        <span className="mt-0.5 flex flex-wrap items-center gap-x-2 font-mono text-[10px] text-faint num">
-                          <span>{otherStep.hunks.length} hunks</span>
-                          {sStats.additions > 0 && <span>+{sStats.additions}</span>}
-                          {sStats.deletions > 0 && <span>-{sStats.deletions}</span>}
+                    <div className="space-y-1.5">
+                      <button
+                        type="button"
+                        onClick={() => jumpToOtherCategory()}
+                        className={`flex w-full items-start gap-2 rounded-lg px-2.5 py-2 text-left transition-colors ${
+                          isActive
+                            ? "bg-muted text-foreground ring-1 ring-border-strong"
+                            : "hover:bg-muted/60 text-muted-foreground hover:text-foreground"
+                        }`}
+                      >
+                        <Circle className="mt-0.5 size-3.5 shrink-0 text-faint" />
+                        <span className="min-w-0 flex-1">
+                          <span className="block text-[12px] font-medium leading-snug">{otherStep.title}</span>
+                          <span className="mt-0.5 flex flex-wrap items-center gap-x-2 font-mono text-[10px] text-faint num">
+                            <span>{formatCount(totalOtherLines)} lines</span>
+                            <span>{otherStep.hunks.length}h</span>
+                          </span>
                         </span>
-                      </span>
-                    </button>
+                      </button>
+
+                      {otherGroups.length > 0 && (
+                        <ul className="space-y-0.5 pl-2">
+                          {otherGroups.map((group) => (
+                            <li key={group.kind}>
+                              <button
+                                type="button"
+                                onClick={() => jumpToOtherCategory(group.kind)}
+                                className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1 text-left font-mono text-[10.5px] text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
+                                title={`${group.label}: ${formatCount(group.changedLines)} lines across ${group.files.length} file${group.files.length === 1 ? "" : "s"}`}
+                              >
+                                <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
+                                  <span className={`size-1.5 shrink-0 rounded-full ${CATEGORY_DOT[group.kind]}`} />
+                                  <span className="truncate">{group.shortLabel}</span>
+                                </span>
+                                <span className="shrink-0 text-faint num">
+                                  {formatCount(group.changedLines)}L
+                                </span>
+                              </button>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
                   );
                 })()}
               </div>
@@ -453,14 +536,11 @@ export function ReviewWalkthroughView({
             const nextStep = stepPos >= 0 && stepPos + 1 < walkthrough.steps.length ? walkthrough.steps[stepPos + 1] : undefined;
             const commitHref = step.commit ? commitUrl(review.repo, step.commit) : null;
             const stepCommentEvents = walkthroughComments(review.events, step.index);
-
-            const displayedHunks = isOther && otherCategory !== "all"
-              ? step.hunks.filter((sh) => {
-                  const h = hunkById.get(sh.hunkId);
-                  const fk = sh.filterKind !== DiffFilterKind.UNSPECIFIED ? sh.filterKind : h?.filterKind ?? DiffFilterKind.BOILERPLATE;
-                  return fk === otherCategory;
-                })
-              : step.hunks;
+            const stepGroups = isOther
+              ? groupOtherHunksByCategory(step, hunkById, walkthrough.stats?.totalChangedLines)
+              : [];
+            const allGroupsExpanded =
+              stepGroups.length > 0 && stepGroups.every((g) => expandedCategories.has(g.kind));
 
             return (
               <section key={step.index} className="space-y-4">
@@ -488,9 +568,9 @@ export function ReviewWalkthroughView({
                             </span>
                           )}
                           <span className="num">
-                            {sStats.additions > 0 && <span className="text-good-ink">+{sStats.additions}</span>}
+                            {sStats.additions > 0 && <span className="text-good-ink">+{formatCount(sStats.additions)}</span>}
                             {sStats.additions > 0 && sStats.deletions > 0 && " "}
-                            {sStats.deletions > 0 && <span className="text-critical">-{sStats.deletions}</span>}
+                            {sStats.deletions > 0 && <span className="text-critical">-{formatCount(sStats.deletions)}</span>}
                           </span>
                         </div>
                         <h2 className="display text-[22px] leading-snug font-semibold text-foreground sm:text-[26px]">
@@ -498,24 +578,53 @@ export function ReviewWalkthroughView({
                         </h2>
                       </div>
 
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant={isDone ? "default" : "outline"}
-                        onClick={() => toggleReviewed(step.index)}
-                        className={`h-8 gap-1.5 text-[12px] ${isDone ? "bg-good-ink text-white hover:bg-good-ink/90" : ""}`}
-                      >
-                        <Check className="size-3.5" />
-                        {isDone ? "Reviewed" : "Mark reviewed"}
-                      </Button>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {isOther && stepGroups.length > 0 && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            onClick={() => {
+                              if (allGroupsExpanded) {
+                                setExpandedCategories(new Set());
+                              } else {
+                                setExpandedCategories(new Set(stepGroups.map((g) => g.kind)));
+                              }
+                            }}
+                            className="h-8 gap-1.5 font-mono text-[11px]"
+                          >
+                            {allGroupsExpanded ? (
+                              <>
+                                <ChevronsDownUp className="size-3.5" />
+                                Collapse all
+                              </>
+                            ) : (
+                              <>
+                                <ChevronsUpDown className="size-3.5" />
+                                Expand all
+                              </>
+                            )}
+                          </Button>
+                        )}
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant={isDone ? "default" : "outline"}
+                          onClick={() => toggleReviewed(step.index)}
+                          className={`h-8 gap-1.5 text-[12px] ${isDone ? "bg-good-ink text-white hover:bg-good-ink/90" : ""}`}
+                        >
+                          <Check className="size-3.5" />
+                          {isDone ? "Reviewed" : "Mark reviewed"}
+                        </Button>
+                      </div>
                     </div>
 
                     {step.narrative && (
                       <Markdown className="text-[13.5px] leading-relaxed text-foreground/95">{step.narrative}</Markdown>
                     )}
 
-                    {/* Files touched in this step */}
-                    {sStats.files.length > 0 && (
+                    {/* Files touched in this narrative step (for Other changes, files are summarized per category below) */}
+                    {!isOther && sStats.files.length > 0 && (
                       <div className="flex flex-wrap items-center gap-1.5 border-t border-border/60 pt-2.5">
                         <span className="eyebrow mr-1">Hunks in:</span>
                         {sStats.files.map((p) => {
@@ -535,49 +644,86 @@ export function ReviewWalkthroughView({
                       </div>
                     )}
 
-                    {/* Category filter pills inside the final "Other changes" step */}
-                    {isOther && (
-                      <OtherCategoryFilter
-                        hunks={step.hunks}
-                        hunkById={hunkById}
-                        value={otherCategory}
-                        onChange={setOtherCategory}
-                      />
+                    {/* At-a-glance category breakdown bar for set-aside changes */}
+                    {isOther && stepGroups.length > 0 && (
+                      <div className="space-y-2 border-t border-border/60 pt-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-muted-foreground">
+                          <span>
+                            <strong className="font-semibold text-foreground num">
+                              {formatCount(sStats.additions + sStats.deletions)}
+                            </strong>{" "}
+                            set-aside lines across {stepGroups.length} categor{stepGroups.length === 1 ? "y" : "ies"} — collapsed by default
+                          </span>
+                          <span>Click any category below to inspect</span>
+                        </div>
+                        <div className="flex h-2 w-full overflow-hidden rounded-full bg-muted">
+                          {stepGroups.map((group) => (
+                            <div
+                              key={group.kind}
+                              className={`${CATEGORY_BAR[group.kind]} transition-all`}
+                              style={{ width: `${Math.max(2, group.percentOfOther)}%` }}
+                              title={`${group.label}: ${formatCount(group.changedLines)} lines (${group.percentOfOther}% of set-aside)`}
+                            />
+                          ))}
+                        </div>
+                      </div>
                     )}
                   </div>
                 </Card>
 
-                {/* Hunks composing this step */}
-                <div className="space-y-4">
-                  {displayedHunks.map((sh, idx) => {
-                    const hunk = hunkById.get(sh.hunkId);
-                    if (!hunk) return null;
-                    const fk = sh.filterKind !== DiffFilterKind.UNSPECIFIED ? sh.filterKind : hunk.filterKind;
-                    const startCollapsed =
-                      isOther && (fk === DiffFilterKind.GENERATED || fk === DiffFilterKind.IMPORTS);
-                    return (
-                      <DiffHunkView
-                        key={`${step.index}-${sh.hunkId}-${sh.lineStart}-${idx}`}
-                        reviewId={review.id}
-                        hunk={hunk}
-                        language={langByPath.get(hunk.path) ?? "text"}
-                        stepHunk={sh}
+                {/* Hunks composing this step: grouped into collapsible categories for "Other changes", flat for narrative steps */}
+                {isOther ? (
+                  <div className="space-y-3">
+                    {stepGroups.map((group) => (
+                      <OtherCategorySection
+                        key={group.kind}
+                        group={group}
+                        open={expandedCategories.has(group.kind)}
+                        onOpenChange={() => toggleCategory(group.kind)}
+                        review={review}
                         stepIndex={step.index}
-                        fileSteps={fileSteps.get(hunk.path) ?? []}
+                        hunkById={hunkById}
+                        langByPath={langByPath}
+                        fileSteps={fileSteps}
                         hunkSteps={hunkSteps}
-                        findings={review.findings}
-                        events={review.events}
                         now={now}
-                        defaultCollapsed={startCollapsed}
                         onJumpStep={(idxTarget) => {
                           setReadAll(false);
                           onSelectStep(idxTarget);
                         }}
                         onJumpFinding={onJumpFinding}
                       />
-                    );
-                  })}
-                </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="space-y-4">
+                    {step.hunks.map((sh, idx) => {
+                      const hunk = hunkById.get(sh.hunkId);
+                      if (!hunk) return null;
+                      return (
+                        <DiffHunkView
+                          key={`${step.index}-${sh.hunkId}-${sh.lineStart}-${idx}`}
+                          reviewId={review.id}
+                          hunk={hunk}
+                          language={langByPath.get(hunk.path) ?? "text"}
+                          stepHunk={sh}
+                          stepIndex={step.index}
+                          fileSteps={fileSteps.get(hunk.path) ?? []}
+                          hunkSteps={hunkSteps}
+                          findings={review.findings}
+                          events={review.events}
+                          now={now}
+                          defaultCollapsed={false}
+                          onJumpStep={(idxTarget) => {
+                            setReadAll(false);
+                            onSelectStep(idxTarget);
+                          }}
+                          onJumpFinding={onJumpFinding}
+                        />
+                      );
+                    })}
+                  </div>
+                )}
 
                 {/* Step-level discussion */}
                 <Card title={`Comments on Step ${step.index}`} sub="Delivered to the implementer via hotbed poll">
@@ -663,59 +809,155 @@ export function ReviewWalkthroughView({
   );
 }
 
-function OtherCategoryFilter({
-  hunks,
+function OtherCategorySection({
+  group,
+  open,
+  onOpenChange,
+  review,
+  stepIndex,
   hunkById,
-  value,
-  onChange,
+  langByPath,
+  fileSteps,
+  hunkSteps,
+  now,
+  onJumpStep,
+  onJumpFinding,
 }: {
-  hunks: WalkthroughStep["hunks"];
+  group: OtherCategoryGroup;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  review: Review;
+  stepIndex: number;
   hunkById: ReadonlyMap<string, DiffHunk>;
-  value: DiffFilterKind | "all";
-  onChange: (next: DiffFilterKind | "all") => void;
+  langByPath: ReadonlyMap<string, string>;
+  fileSteps: ReadonlyMap<string, readonly { readonly stepIndex: number; readonly stepTitle: string; readonly isOther: boolean }[]>;
+  hunkSteps: ReadonlyMap<string, readonly { readonly stepIndex: number; readonly stepTitle: string; readonly isOther: boolean }[]>;
+  now: number;
+  onJumpStep: (stepIndex: number) => void;
+  onJumpFinding: (findingId: number) => void;
 }) {
-  const counts = useMemo(() => {
-    const map = new Map<DiffFilterKind, number>();
-    for (const sh of hunks) {
+  const findingCount = useMemo(() => {
+    const ids = new Set<number>();
+    for (const sh of group.hunks) {
       const h = hunkById.get(sh.hunkId);
-      const fk = sh.filterKind !== DiffFilterKind.UNSPECIFIED ? sh.filterKind : h?.filterKind ?? DiffFilterKind.BOILERPLATE;
-      map.set(fk, (map.get(fk) ?? 0) + 1);
+      if (!h) continue;
+      const slice = sh.lineStart > 0 || sh.lineEnd > 0 ? { lineStart: sh.lineStart, lineEnd: sh.lineEnd } : undefined;
+      for (const f of findingsForHunk(review.findings, h, slice)) {
+        ids.add(f.id);
+      }
     }
-    return map;
-  }, [hunks, hunkById]);
+    return ids.size;
+  }, [group.hunks, hunkById, review.findings]);
 
-  const categories: DiffFilterKind[] = [
-    DiffFilterKind.BOILERPLATE,
-    DiffFilterKind.MOVED,
-    DiffFilterKind.IMPORTS,
-    DiffFilterKind.GENERATED,
-  ].filter((k) => (counts.get(k) ?? 0) > 0);
-
-  if (categories.length <= 1) return null;
+  const previewFiles = group.files.slice(0, 4).map((p) => splitPath(p).base);
+  const remainingFiles = Math.max(0, group.files.length - previewFiles.length);
 
   return (
-    <div className="flex flex-wrap items-center gap-1.5 border-t border-border/60 pt-2.5 font-mono text-[10.5px]">
-      <button
-        type="button"
-        onClick={() => onChange("all")}
-        className={`rounded-md border px-2 py-0.5 ${
-          value === "all" ? "border-primary/50 bg-ember-wash text-primary" : "border-border text-muted-foreground hover:text-foreground"
-        }`}
-      >
-        all ({hunks.length})
-      </button>
-      {categories.map((cat) => (
-        <button
-          key={cat}
-          type="button"
-          onClick={() => onChange(cat)}
-          className={`rounded-md border px-2 py-0.5 ${
-            value === cat ? "border-primary/50 bg-ember-wash text-primary" : "border-border text-muted-foreground hover:text-foreground"
-          }`}
-        >
-          {filterKindLabel(cat)} ({counts.get(cat) ?? 0})
-        </button>
-      ))}
-    </div>
+    <Collapsible
+      open={open}
+      onOpenChange={onOpenChange}
+      className="overflow-hidden rounded-xl border border-border bg-card shadow-xs"
+    >
+      <CollapsibleTrigger className="group block w-full cursor-pointer text-left transition-colors hover:bg-muted/35">
+        <div className="space-y-2 px-4 py-3">
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5">
+            <span className="inline-flex items-center gap-2">
+              {open ? (
+                <ChevronDown className="size-4 text-muted-foreground" />
+              ) : (
+                <ChevronRight className="size-4 text-muted-foreground" />
+              )}
+              <span className={`size-2.5 shrink-0 rounded-full ${CATEGORY_DOT[group.kind]}`} />
+              <span className="text-[14px] font-semibold text-foreground">{group.label}</span>
+            </span>
+
+            <Badge
+              variant="outline"
+              className={`h-auto rounded-md px-2 py-0.5 font-mono text-[11px] font-semibold num ${CATEGORY_BADGE[group.kind]}`}
+            >
+              {formatCount(group.changedLines)} line{group.changedLines === 1 ? "" : "s"}
+              {group.percentOfTotal > 0 ? ` · ${group.percentOfTotal}% of diff` : ""}
+            </Badge>
+
+            {findingCount > 0 && (
+              <Badge
+                variant="outline"
+                className="h-auto gap-1 rounded-md border-critical/40 bg-critical/10 px-1.5 py-0.5 font-mono text-[10px] font-normal text-critical"
+              >
+                <AlertTriangle className="size-3" />
+                {findingCount} finding{findingCount === 1 ? "" : "s"}
+              </Badge>
+            )}
+
+            <span className="flex flex-wrap items-center gap-x-2.5 font-mono text-[11px] text-muted-foreground sm:ml-auto num">
+              <span>
+                {group.hunks.length} hunk{group.hunks.length === 1 ? "" : "s"} · {group.files.length} file
+                {group.files.length === 1 ? "" : "s"}
+              </span>
+              <span>
+                {group.additions > 0 && <span className="text-good-ink">+{formatCount(group.additions)}</span>}
+                {group.additions > 0 && group.deletions > 0 && " "}
+                {group.deletions > 0 && <span className="text-critical">-{formatCount(group.deletions)}</span>}
+              </span>
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pl-6 text-[12px] text-muted-foreground">
+            <span>{group.description}</span>
+            {previewFiles.length > 0 && (
+              <span className="font-mono text-[10.5px] text-faint">
+                {previewFiles.join(", ")}
+                {remainingFiles > 0 ? ` +${remainingFiles} more` : ""}
+              </span>
+            )}
+          </div>
+
+          {/* Proportional weight bar inside the collapsed header */}
+          <div className="pl-6">
+            <div className="h-1 w-full overflow-hidden rounded-full bg-muted/80">
+              <div
+                className={`h-full rounded-full ${CATEGORY_BAR[group.kind]}`}
+                style={{ width: `${Math.max(2, group.percentOfOther)}%` }}
+              />
+            </div>
+          </div>
+        </div>
+      </CollapsibleTrigger>
+
+      <CollapsibleContent>
+        {open && (
+          <div className="space-y-3 border-t border-border bg-background/40 p-3 sm:p-4">
+            {group.hunks.map((sh, idx) => {
+              const hunk = hunkById.get(sh.hunkId);
+              if (!hunk) return null;
+              const delta = stepHunkDelta(sh, hunk);
+              const hunkLines = delta.additions + delta.deletions;
+              // Generated hunks and very large hunks start collapsed inside the
+              // expanded category so opening "Generated & lockfiles" shows a fast
+              // per-file breakdown instead of rendering thousands of diff lines at once.
+              const startCollapsed = group.kind === DiffFilterKind.GENERATED || hunkLines > 250;
+              return (
+                <DiffHunkView
+                  key={`${stepIndex}-${group.kind}-${sh.hunkId}-${sh.lineStart}-${idx}`}
+                  reviewId={review.id}
+                  hunk={hunk}
+                  language={langByPath.get(hunk.path) ?? "text"}
+                  stepHunk={sh}
+                  stepIndex={stepIndex}
+                  fileSteps={fileSteps.get(hunk.path) ?? []}
+                  hunkSteps={hunkSteps}
+                  findings={review.findings}
+                  events={review.events}
+                  now={now}
+                  defaultCollapsed={startCollapsed}
+                  onJumpStep={onJumpStep}
+                  onJumpFinding={onJumpFinding}
+                />
+              );
+            })}
+          </div>
+        )}
+      </CollapsibleContent>
+    </Collapsible>
   );
 }

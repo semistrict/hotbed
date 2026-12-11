@@ -1311,7 +1311,7 @@ func (QuickResponse) EnumDescriptor() ([]byte, []int) {
 	return file_hotbed_v1_hotbed_proto_rawDescGZIP(), []int{20}
 }
 
-// Classification of a hunk or file in a review walkthrough (meat.dev-style
+// Classification of a hunk or file in a review walkthrough (automatic
 // noise filtering so reviewers focus on substantive architecture and logic).
 type DiffFilterKind int32
 
@@ -1388,8 +1388,8 @@ const (
 	WalkthroughStepKind_WALKTHROUGH_STEP_KIND_SUPPORTING WalkthroughStepKind = 2
 	// Tests, fixtures, docs, or verification.
 	WalkthroughStepKind_WALKTHROUGH_STEP_KIND_TESTS WalkthroughStepKind = 3
-	// Final meat.dev-style "Other / non-essential changes" step holding all
-	// filtered or unassigned hunks so 100% of the diff remains auditable.
+	// Final "Other / non-essential changes" step holding all filtered or
+	// unassigned hunks so 100% of the diff remains auditable.
 	WalkthroughStepKind_WALKTHROUGH_STEP_KIND_OTHER WalkthroughStepKind = 4
 )
 
@@ -33521,7 +33521,7 @@ func (x *DiffFile) GetFilterReason() string {
 	return ""
 }
 
-// A line fold inside a hunk (meat.dev-style abridgement): collapses 1-based
+// A line fold inside a hunk (abridged reading diff): collapses 1-based
 // inclusive line indices within DiffHunk.content into one expandable "..." row
 // while keeping the full immutable hunk text intact.
 type HunkFold struct {
@@ -33684,7 +33684,7 @@ type DiffHunk struct {
 	Content   string `protobuf:"bytes,9,opt,name=content,proto3" json:"content,omitempty"`
 	Additions int32  `protobuf:"varint,10,opt,name=additions,proto3" json:"additions,omitempty"`
 	Deletions int32  `protobuf:"varint,11,opt,name=deletions,proto3" json:"deletions,omitempty"`
-	// Automatic meat.dev-style classification.
+	// Automatic noise-filter classification.
 	FilterKind   DiffFilterKind `protobuf:"varint,12,opt,name=filter_kind,json=filterKind,proto3,enum=hotbed.v1.DiffFilterKind" json:"filter_kind,omitempty"`
 	FilterReason string         `protobuf:"bytes,13,opt,name=filter_reason,json=filterReason,proto3" json:"filter_reason,omitempty"`
 	// Exact cross-hunk move links detected in the diff.
@@ -33828,7 +33828,7 @@ type StepHunk struct {
 	HunkId string `protobuf:"bytes,1,opt,name=hunk_id,json=hunkId,proto3" json:"hunk_id,omitempty"`
 	// Optional commentary explaining this hunk's role in the step.
 	Note string `protobuf:"bytes,2,opt,name=note,proto3" json:"note,omitempty"`
-	// Optional meat.dev-style folds collapsing noisy interior lines by default.
+	// Optional line folds collapsing noisy interior lines by default.
 	Folds []*HunkFold `protobuf:"bytes,3,rep,name=folds,proto3" json:"folds,omitempty"`
 	// Optional 1-based inclusive slice within DiffHunk.content lines when a
 	// single git hunk is split across multiple walkthrough steps (0 = whole hunk).
@@ -34011,7 +34011,7 @@ func (x *WalkthroughStep) GetCommit() string {
 	return ""
 }
 
-// Meat.dev-style noise-reduction and coverage statistics for the walkthrough.
+// Noise-reduction and coverage statistics for the walkthrough.
 type WalkthroughStats struct {
 	state                 protoimpl.MessageState `protogen:"open.v1"`
 	TotalFiles            int32                  `protobuf:"varint,1,opt,name=total_files,json=totalFiles,proto3" json:"total_files,omitempty"`
@@ -34162,7 +34162,7 @@ type ReviewWalkthrough struct {
 	Files []*DiffFile `protobuf:"bytes,7,rep,name=files,proto3" json:"files,omitempty"`
 	// Immutable hunk store referenced by steps (stored once, never duplicated).
 	Hunks []*DiffHunk `protobuf:"bytes,8,rep,name=hunks,proto3" json:"hunks,omitempty"`
-	// Precomputed meat.dev reduction statistics.
+	// Precomputed noise-reduction statistics.
 	Stats *WalkthroughStats `protobuf:"bytes,9,opt,name=stats,proto3" json:"stats,omitempty"`
 	// Who authored/uploaded this walkthrough.
 	Authored *Stamp `protobuf:"bytes,10,opt,name=authored,proto3" json:"authored,omitempty"`
@@ -34295,10 +34295,10 @@ type SetWalkthroughRequest struct {
 	// and demoted hunks) compiled against the review's immutable base..head diff.
 	Plan string `protobuf:"bytes,7,opt,name=plan,proto3" json:"plan,omitempty"`
 	// Local CLI/MCP: build steps from each commit in base..head, moving all
-	// meat.dev-filtered non-essential changes into the final "Other changes" step.
+	// filtered non-essential changes into the final "Other changes" step.
 	FromCommits bool `protobuf:"varint,8,opt,name=from_commits,json=fromCommits,proto3" json:"from_commits,omitempty"`
 	// Local CLI/MCP: extract the immutable base..head diff with deterministic
-	// meat.dev filtering (imports, generated files, exact moves -> final "Other
+	// noise filtering (imports, generated files, exact moves -> final "Other
 	// changes" step) as an immediate walkthrough and indexed hunk manifest.
 	FromDiff      bool `protobuf:"varint,9,opt,name=from_diff,json=fromDiff,proto3" json:"from_diff,omitempty"`
 	unknownFields protoimpl.UnknownFields

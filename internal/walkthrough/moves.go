@@ -7,9 +7,9 @@ import (
 	"unicode"
 )
 
-// Conservative exact-move thresholds modeled after meat.dev's moves.go:
-// require at least 3 substantive lines and 48 non-space bytes so routine
-// one-liners like `if err != nil { return err }` never create false moves.
+// Conservative exact-move thresholds: require at least 3 substantive lines
+// and 48 non-space bytes so routine one-liners like
+// `if err != nil { return err }` never create false moves.
 const (
 	minMoveSubstantiveRows = 3
 	minMoveNonspaceBytes   = 48

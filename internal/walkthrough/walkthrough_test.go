@@ -69,7 +69,7 @@ diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
 +importers: {}
 `
 
-func TestParseAndMeatFilter(t *testing.T) {
+func TestParseAndNoiseFilter(t *testing.T) {
 	d := ParseUnifiedDiff(sampleMultiFileDiff)
 	if len(d.Files) != 5 {
 		t.Fatalf("files = %d, want 5", len(d.Files))

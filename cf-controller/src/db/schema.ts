@@ -439,7 +439,7 @@ export const reviewEvents = sqliteTable(
 );
 
 // PR walkthrough payload per review (immutable diff files/hunks + ordered
-// narrative steps + meat.dev stats), kept out of reviews.doc so ListReviews
+// narrative steps + noise-reduction stats), kept out of reviews.doc so ListReviews
 // and the 2s GetReview poll never pay for reading or serializing large diffs.
 export const reviewWalkthroughs = sqliteTable("review_walkthroughs", {
 	reviewId: integer("review_id")

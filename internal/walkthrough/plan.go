@@ -28,7 +28,7 @@ type PlanStep struct {
 }
 
 // PlanStepHunk places one hunk (or sub-hunk slice) into a step with optional
-// commentary and meat.dev-style folds.
+// commentary and interior line folds.
 type PlanStepHunk struct {
 	HunkID    string     `json:"hunk_id"`
 	Note      string     `json:"note,omitempty"`
@@ -264,7 +264,7 @@ func CompilePlan(diff *ParsedDiff, plan *Plan, reviewID int32, base, head string
 	return wt, nil
 }
 
-// BuildFromDiff creates an immediate deterministic meat.dev-filtered
+// BuildFromDiff creates an immediate deterministically filtered
 // walkthrough from a unified diff: Step 1 holds all essential hunks, and
 // Step 2 ("Other changes (non-essential)") holds imports, generated files, and
 // exact moved code.
@@ -297,7 +297,7 @@ func BuildFromDiff(diff *ParsedDiff, reviewID int32, title, base, head string) *
 		steps = append(steps, &pb.WalkthroughStep{
 			Index:     1,
 			Title:     "Essential changes",
-			Narrative: "Substantive changes after deterministic meat.dev filtering (imports, generated files, and pure code moves set aside into Other changes).",
+			Narrative: "Substantive changes after deterministic noise filtering (imports, generated files, and pure code moves set aside into Other changes).",
 			Kind:      pb.WalkthroughStepKind_WALKTHROUGH_STEP_KIND_CORE,
 			Hunks:     essential,
 		})
@@ -325,7 +325,7 @@ func BuildFromDiff(diff *ParsedDiff, reviewID int32, title, base, head string) *
 
 // BuildFromCommits turns an ordered commit sequence (oldest first, as from
 // `git rev-list --reverse base..head`) into a commit-by-commit walkthrough
-// where each commit's essential hunks form one step and all meat.dev-filtered
+// where each commit's essential hunks form one step and all filtered
 // non-essential hunks across all commits are swept into the final "Other
 // changes (non-essential)" step.
 func BuildFromCommits(commits []CommitDiff, fullDiff *ParsedDiff, reviewID int32, title, base, head string) *pb.ReviewWalkthrough {

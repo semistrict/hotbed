@@ -137,7 +137,7 @@ hotbed review finish 7 [--reviewer 1] --summary "One race, one nit."   # or: hot
   repo); `review cancel` withdraws one; `review reopen`
   makes a decided finding open again. Nothing is removed: `review show` has every event.
 
-## PR Walkthroughs (Devin Review + meat.dev style)
+## PR Walkthroughs
 
 Attach a hunk-composed narrative PR walkthrough to any review so humans can read the change as a
 guided story in the Cockpit (`/reviews/ID`), with non-essential noise (imports, generated files,
@@ -152,7 +152,7 @@ lockfiles, exact code moves, and demoted boilerplate) automatically separated in
    ```
 
 2. **Auto-filtered diff baseline & hunk manifest** — extract the immutable `base..head` diff with
-   deterministic meat.dev filtering (imports, generated files, exact cross-hunk moves) and inspect
+   deterministic noise filtering (imports, generated files, exact cross-hunk moves) and inspect
    its addressable hunk IDs (`H1`, `H2`, ...):
 
    ```sh
@@ -162,12 +162,12 @@ lockfiles, exact code moves, and demoted boilerplate) automatically separated in
 
 3. **Custom hunk-level narrative plan** — compose ordered story steps out of hunks (splitting
    different hunks or line slices of the same file across different steps, adding per-hunk
-   commentary and meat.dev line folds, and demoting boilerplate into "Other changes"):
+   commentary and interior line folds, and demoting boilerplate into "Other changes"):
 
    ```sh
    hotbed review walkthrough 7 --plan-file - <<'EOF'
    {
-     "overview": "Adds PR walkthroughs with meat.dev noise filtering.",
+     "overview": "Adds PR walkthroughs with automatic noise filtering.",
      "other_summary": "Protobuf codegen, Drizzle snapshots, and import churn.",
      "steps": [
        {

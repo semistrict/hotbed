@@ -6,7 +6,7 @@ import (
 )
 
 // Generated / lockfile names that carry mechanical churn rather than
-// human-authored design intent (meat.dev-style noise elimination).
+// human-authored design intent.
 var lockfileBasenames = map[string]string{
 	"pnpm-lock.yaml":    "lockfile",
 	"package-lock.json": "lockfile",
@@ -112,9 +112,9 @@ func isGeneratedHeaderComment(line string) bool {
 }
 
 // classifyImportOnlyHunk conservatively detects hunks whose changed lines are
-// purely import / include / use / require declarations (inspired by meat.dev's
-// mandatory import pass). Any hunk with even one non-import changed line stays
-// essential so behavioral code is never silently swept into imports.
+// purely import / include / use / require declarations. Any hunk with even one
+// non-import changed line stays essential so behavioral code is never silently
+// swept into imports.
 func classifyImportOnlyHunk(h *ParsedHunk) (string, bool) {
 	lang := DetectLanguage(h.Path)
 	inGoImportBlock := false

@@ -5660,7 +5660,7 @@ type ReviewServiceClient interface {
 	ListResponses(context.Context, *v1.ListResponsesRequest) (*v1.ListResponsesResponse, error)
 	// Attach or replace the narrative PR walkthrough for a review.
 	// Organizes the review's immutable base..head diff into ordered hunk-based
-	// narrative steps, with meat.dev-style noise filtering (imports, generated
+	// narrative steps, with automatic noise filtering (imports, generated
 	// files, exact moves, and demoted boilerplate) gathered into the final
 	// "Other changes" step so 100% of the diff remains auditable.
 	SetWalkthrough(context.Context, *v1.SetWalkthroughRequest) (*v1.ReviewWalkthrough, error)
@@ -5734,7 +5734,7 @@ type ReviewServiceHandler interface {
 	ListResponses(context.Context, *v1.ListResponsesRequest) (*v1.ListResponsesResponse, error)
 	// Attach or replace the narrative PR walkthrough for a review.
 	// Organizes the review's immutable base..head diff into ordered hunk-based
-	// narrative steps, with meat.dev-style noise filtering (imports, generated
+	// narrative steps, with automatic noise filtering (imports, generated
 	// files, exact moves, and demoted boilerplate) gathered into the final
 	// "Other changes" step so 100% of the diff remains auditable.
 	SetWalkthrough(context.Context, *v1.SetWalkthroughRequest) (*v1.ReviewWalkthrough, error)

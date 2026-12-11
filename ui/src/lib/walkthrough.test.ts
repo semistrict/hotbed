@@ -19,7 +19,9 @@ import {
   buildFileStepsIndex,
   buildFileTree,
   findingsForHunk,
-  meatReductionPercent,
+  formatCount,
+  groupOtherHunksByCategory,
+  noiseReductionPercent,
   parseHunkRows,
 } from "./walkthrough";
 
@@ -58,7 +60,7 @@ describe("walkthrough helpers", () => {
     expect(sliced[2]).toMatchObject({ sliceIndex: 3, bodyIndex: 5, newLine: 13, kind: "add" });
   });
 
-  it("applies meat.dev folds and expands individual folds or raw mode", () => {
+  it("applies interior folds and expands individual folds or raw mode", () => {
     const rows = parseHunkRows(sampleHunk);
     const folds = [create(HunkFoldSchema, { startLine: 3, endLine: 4, reason: "crypto boilerplate" })];
 
@@ -128,12 +130,85 @@ describe("walkthrough helpers", () => {
     expect(tree[0]!.children.map((c) => c.name)).toEqual(["board.ts", "reviews.ts"]);
   });
 
-  it("computes meat reduction percentage including folded lines", () => {
+  it("computes noise reduction percentage including folded lines", () => {
     const stats = create(WalkthroughStatsSchema, {
       totalChangedLines: 100,
       essentialChangedLines: 40,
       foldedChangedLines: 10,
     });
-    expect(meatReductionPercent(stats)).toBe(70);
+    expect(noiseReductionPercent(stats)).toBe(70);
+  });
+
+  it("groups set-aside hunks by category sorted by line count descending", () => {
+    const hGen1 = create(DiffHunkSchema, {
+      id: "H1",
+      path: "internal/gen/hotbed.pb.go",
+      additions: 800,
+      deletions: 200,
+      filterKind: DiffFilterKind.GENERATED,
+    });
+    const hGen2 = create(DiffHunkSchema, {
+      id: "H2",
+      path: "internal/gen/hotbed.pb.go",
+      additions: 150,
+      deletions: 50,
+      filterKind: DiffFilterKind.GENERATED,
+    });
+    const hImp = create(DiffHunkSchema, {
+      id: "H3",
+      path: "ui/src/pages/Review.tsx",
+      additions: 12,
+      deletions: 2,
+      filterKind: DiffFilterKind.IMPORTS,
+    });
+    const hBoiler = create(DiffHunkSchema, {
+      id: "H4",
+      path: "cmd/hotbed/api.go",
+      additions: 40,
+      deletions: 10,
+      filterKind: DiffFilterKind.ESSENTIAL,
+    });
+
+    const otherStep = create(WalkthroughStepSchema, {
+      index: 4,
+      title: "Other changes (non-essential)",
+      kind: WalkthroughStepKind.OTHER,
+      hunks: [
+        create(StepHunkSchema, { hunkId: "H3", filterKind: DiffFilterKind.IMPORTS }),
+        create(StepHunkSchema, { hunkId: "H1", filterKind: DiffFilterKind.GENERATED }),
+        create(StepHunkSchema, { hunkId: "H2", filterKind: DiffFilterKind.GENERATED }),
+        // Demoted boilerplate whose underlying hunk was essential falls into BOILERPLATE.
+        create(StepHunkSchema, { hunkId: "H4", filterKind: DiffFilterKind.BOILERPLATE }),
+      ],
+    });
+
+    const hunkById = new Map([hGen1, hGen2, hImp, hBoiler].map((h) => [h.id, h]));
+    const groups = groupOtherHunksByCategory(otherStep, hunkById, 2000);
+
+    expect(groups.map((g) => g.kind)).toEqual([
+      DiffFilterKind.GENERATED,
+      DiffFilterKind.BOILERPLATE,
+      DiffFilterKind.IMPORTS,
+    ]);
+    expect(groups[0]).toMatchObject({
+      label: "Generated & lockfiles",
+      changedLines: 1200,
+      additions: 950,
+      deletions: 250,
+      files: ["internal/gen/hotbed.pb.go"],
+      percentOfTotal: 60,
+    });
+    expect(groups[0]!.hunks).toHaveLength(2);
+    expect(groups[1]).toMatchObject({
+      label: "Non-essential & boilerplate",
+      changedLines: 50,
+      files: ["cmd/hotbed/api.go"],
+    });
+    expect(groups[2]).toMatchObject({
+      label: "Imports & includes",
+      changedLines: 14,
+      files: ["ui/src/pages/Review.tsx"],
+    });
+    expect(formatCount(6302)).toBe("6,302");
   });
 });

@@ -226,7 +226,7 @@ export function DiffHunkView({
               variant="outline"
               onClick={() => setShowRaw((v) => !v)}
               className="h-6 gap-1 px-2 font-mono text-[10px]"
-              title="Toggle between meat.dev abridged reading diff and raw hunk"
+              title="Toggle between abridged reading diff and raw hunk"
             >
               <Sparkles className="size-3" />
               {showRaw ? "Abridged" : "Raw hunk"}
@@ -247,7 +247,7 @@ export function DiffHunkView({
         </div>
       </header>
 
-      {/* Move links bar (Devin Review / meat.dev move detection) */}
+      {/* Move links bar (cross-hunk move detection) */}
       {hunk.moves.length > 0 && (
         <div className="flex flex-wrap items-center gap-2 border-b border-border/70 bg-frost-wash/50 px-3 py-1.5 font-mono text-[11px] text-frost">
           <ArrowRightLeft className="size-3.5 shrink-0" />

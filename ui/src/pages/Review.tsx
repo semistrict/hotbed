@@ -382,7 +382,7 @@ function WalkthroughEmptyState({ reviewId }: { reviewId: number }) {
   return (
     <Card
       title="No PR walkthrough attached yet"
-      sub="Organize this review's immutable diff into hunk-based narrative steps with meat.dev-style noise filtering."
+      sub="Organize this review's immutable diff into hunk-based narrative steps with automatic noise filtering."
     >
       <div className="space-y-3 text-[12.5px] text-muted-foreground">
         <p>

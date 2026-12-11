@@ -17701,7 +17701,7 @@ export const DiffFileSchema: GenMessage<DiffFile> = /*@__PURE__*/
   messageDesc(file_hotbed_v1_hotbed, 336);
 
 /**
- * A line fold inside a hunk (meat.dev-style abridgement): collapses 1-based
+ * A line fold inside a hunk (abridged reading diff): collapses 1-based
  * inclusive line indices within DiffHunk.content into one expandable "..." row
  * while keeping the full immutable hunk text intact.
  *
@@ -17849,7 +17849,7 @@ export type DiffHunk = Message<"hotbed.v1.DiffHunk"> & {
   deletions: number;
 
   /**
-   * Automatic meat.dev-style classification.
+   * Automatic noise-filter classification.
    *
    * @generated from field: hotbed.v1.DiffFilterKind filter_kind = 12;
    */
@@ -17896,7 +17896,7 @@ export type StepHunk = Message<"hotbed.v1.StepHunk"> & {
   note: string;
 
   /**
-   * Optional meat.dev-style folds collapsing noisy interior lines by default.
+   * Optional line folds collapsing noisy interior lines by default.
    *
    * @generated from field: repeated hotbed.v1.HunkFold folds = 3;
    */
@@ -17991,7 +17991,7 @@ export const WalkthroughStepSchema: GenMessage<WalkthroughStep> = /*@__PURE__*/
   messageDesc(file_hotbed_v1_hotbed, 341);
 
 /**
- * Meat.dev-style noise-reduction and coverage statistics for the walkthrough.
+ * Noise-reduction and coverage statistics for the walkthrough.
  *
  * @generated from message hotbed.v1.WalkthroughStats
  */
@@ -18124,7 +18124,7 @@ export type ReviewWalkthrough = Message<"hotbed.v1.ReviewWalkthrough"> & {
   hunks: DiffHunk[];
 
   /**
-   * Precomputed meat.dev reduction statistics.
+   * Precomputed noise-reduction statistics.
    *
    * @generated from field: hotbed.v1.WalkthroughStats stats = 9;
    */
@@ -18204,7 +18204,7 @@ export type SetWalkthroughRequest = Message<"hotbed.v1.SetWalkthroughRequest"> &
 
   /**
    * Local CLI/MCP: build steps from each commit in base..head, moving all
-   * meat.dev-filtered non-essential changes into the final "Other changes" step.
+   * filtered non-essential changes into the final "Other changes" step.
    *
    * @generated from field: bool from_commits = 8;
    */
@@ -18212,7 +18212,7 @@ export type SetWalkthroughRequest = Message<"hotbed.v1.SetWalkthroughRequest"> &
 
   /**
    * Local CLI/MCP: extract the immutable base..head diff with deterministic
-   * meat.dev filtering (imports, generated files, exact moves -> final "Other
+   * noise filtering (imports, generated files, exact moves -> final "Other
    * changes" step) as an immediate walkthrough and indexed hunk manifest.
    *
    * @generated from field: bool from_diff = 9;
@@ -30363,7 +30363,7 @@ export const QuickResponseSchema: GenEnum<QuickResponse> = /*@__PURE__*/
   enumDesc(file_hotbed_v1_hotbed, 20);
 
 /**
- * Classification of a hunk or file in a review walkthrough (meat.dev-style
+ * Classification of a hunk or file in a review walkthrough (automatic
  * noise filtering so reviewers focus on substantive architecture and logic).
  *
  * @generated from enum hotbed.v1.DiffFilterKind
@@ -30450,8 +30450,8 @@ export enum WalkthroughStepKind {
   TESTS = 3,
 
   /**
-   * Final meat.dev-style "Other / non-essential changes" step holding all
-   * filtered or unassigned hunks so 100% of the diff remains auditable.
+   * Final "Other / non-essential changes" step holding all filtered or
+   * unassigned hunks so 100% of the diff remains auditable.
    *
    * @generated from enum value: WALKTHROUGH_STEP_KIND_OTHER = 4;
    */
@@ -32493,7 +32493,7 @@ export const ReviewService: GenService<{
   /**
    * Attach or replace the narrative PR walkthrough for a review.
    * Organizes the review's immutable base..head diff into ordered hunk-based
-   * narrative steps, with meat.dev-style noise filtering (imports, generated
+   * narrative steps, with automatic noise filtering (imports, generated
    * files, exact moves, and demoted boilerplate) gathered into the final
    * "Other changes" step so 100% of the diff remains auditable.
    *

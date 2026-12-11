@@ -6064,7 +6064,7 @@ service ReviewService {
   }
   // Attach or replace the narrative PR walkthrough for a review.
   // Organizes the review's immutable base..head diff into ordered hunk-based
-  // narrative steps, with meat.dev-style noise filtering (imports, generated
+  // narrative steps, with automatic noise filtering (imports, generated
   // files, exact moves, and demoted boilerplate) gathered into the final
   // "Other changes" step so 100% of the diff remains auditable.
   rpc SetWalkthrough(SetWalkthroughRequest) returns (ReviewWalkthrough) {
@@ -6702,7 +6702,7 @@ message ListResponsesResponse {
   optional string reminder = 3;
 }
 
-// Classification of a hunk or file in a review walkthrough (meat.dev-style
+// Classification of a hunk or file in a review walkthrough (automatic
 // noise filtering so reviewers focus on substantive architecture and logic).
 enum DiffFilterKind {
   DIFF_FILTER_KIND_UNSPECIFIED = 0;
@@ -6728,8 +6728,8 @@ enum WalkthroughStepKind {
   WALKTHROUGH_STEP_KIND_SUPPORTING = 2;
   // Tests, fixtures, docs, or verification.
   WALKTHROUGH_STEP_KIND_TESTS = 3;
-  // Final meat.dev-style "Other / non-essential changes" step holding all
-  // filtered or unassigned hunks so 100% of the diff remains auditable.
+  // Final "Other / non-essential changes" step holding all filtered or
+  // unassigned hunks so 100% of the diff remains auditable.
   WALKTHROUGH_STEP_KIND_OTHER = 4;
 }
 
@@ -6749,7 +6749,7 @@ message DiffFile {
   string filter_reason = 8;
 }
 
-// A line fold inside a hunk (meat.dev-style abridgement): collapses 1-based
+// A line fold inside a hunk (abridged reading diff): collapses 1-based
 // inclusive line indices within DiffHunk.content into one expandable "..." row
 // while keeping the full immutable hunk text intact.
 message HunkFold {
@@ -6789,7 +6789,7 @@ message DiffHunk {
   string content = 9;
   int32 additions = 10;
   int32 deletions = 11;
-  // Automatic meat.dev-style classification.
+  // Automatic noise-filter classification.
   DiffFilterKind filter_kind = 12;
   string filter_reason = 13;
   // Exact cross-hunk move links detected in the diff.
@@ -6802,7 +6802,7 @@ message StepHunk {
   string hunk_id = 1;
   // Optional commentary explaining this hunk's role in the step.
   string note = 2;
-  // Optional meat.dev-style folds collapsing noisy interior lines by default.
+  // Optional line folds collapsing noisy interior lines by default.
   repeated HunkFold folds = 3;
   // Optional 1-based inclusive slice within DiffHunk.content lines when a
   // single git hunk is split across multiple walkthrough steps (0 = whole hunk).
@@ -6829,7 +6829,7 @@ message WalkthroughStep {
   string commit = 6;
 }
 
-// Meat.dev-style noise-reduction and coverage statistics for the walkthrough.
+// Noise-reduction and coverage statistics for the walkthrough.
 message WalkthroughStats {
   int32 total_files = 1;
   int32 essential_files = 2;
@@ -6862,7 +6862,7 @@ message ReviewWalkthrough {
   repeated DiffFile files = 7;
   // Immutable hunk store referenced by steps (stored once, never duplicated).
   repeated DiffHunk hunks = 8;
-  // Precomputed meat.dev reduction statistics.
+  // Precomputed noise-reduction statistics.
   WalkthroughStats stats = 9;
   // Who authored/uploaded this walkthrough.
   Stamp authored = 10;
@@ -6897,10 +6897,10 @@ message SetWalkthroughRequest {
     file_flag: "plan-file"
   }];
   // Local CLI/MCP: build steps from each commit in base..head, moving all
-  // meat.dev-filtered non-essential changes into the final "Other changes" step.
+  // filtered non-essential changes into the final "Other changes" step.
   bool from_commits = 8 [(param) = {local: true}];
   // Local CLI/MCP: extract the immutable base..head diff with deterministic
-  // meat.dev filtering (imports, generated files, exact moves -> final "Other
+  // noise filtering (imports, generated files, exact moves -> final "Other
   // changes" step) as an immediate walkthrough and indexed hunk manifest.
   bool from_diff = 9 [(param) = {local: true}];
 }
