@@ -47,9 +47,10 @@ type strictVMCladefsClient struct {
 	dropped         []uint64
 	nextCellID      uint64
 	nextVersion     uint64
-	forkHook        func(context.Context, *cladefsdv1.ForkCellRequest) error
-	// versionHook and dropHook, when set, run before MakeVersion and
-	// DropCell; an error they return is the call's.
+	forkHook func(context.Context, *cladefsdv1.ForkCellRequest) error
+	// createHook, versionHook and dropHook, when set, run before CreateCell,
+	// MakeVersion and DropCell; an error they return is the call's.
+	createHook  func(context.Context, *cladefsdv1.CreateCellRequest) error
 	versionHook func(context.Context, *cladefsdv1.MakeVersionRequest) error
 	dropHook    func(context.Context, *cladefsdv1.DropCellRequest) error
 }
@@ -81,7 +82,15 @@ func (c *strictVMCladefsClient) ForkCell(ctx context.Context, req *cladefsdv1.Fo
 	return &cladefsdv1.ForkCellResponse{Tenant: req.GetTenant(), Cell: c.nextCellID}, nil
 }
 
-func (c *strictVMCladefsClient) CreateCell(_ context.Context, req *cladefsdv1.CreateCellRequest, _ ...grpc.CallOption) (*cladefsdv1.CreateCellResponse, error) {
+func (c *strictVMCladefsClient) CreateCell(ctx context.Context, req *cladefsdv1.CreateCellRequest, _ ...grpc.CallOption) (*cladefsdv1.CreateCellResponse, error) {
+	c.mu.Lock()
+	hook := c.createHook
+	c.mu.Unlock()
+	if hook != nil {
+		if err := hook(ctx, req); err != nil {
+			return nil, err
+		}
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.createReqs = append(c.createReqs, req)

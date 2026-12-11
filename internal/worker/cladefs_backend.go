@@ -743,6 +743,10 @@ func (c *cladefsCore) DeleteSnapshotCell(ctx context.Context, cell *pb.CladefsCe
 		if cladefs.IsGone(err) {
 			return nil
 		}
+		if errors.Is(err, cladefs.ErrRemovedCellKind) {
+			slog.Warn("giving up deleting a legacy removed-kind snapshot cell from the shared bucket; it stays there", "tenant", tenant, "cell", cell.GetCell(), "err", err)
+			return nil
+		}
 		return fmt.Errorf("delete snapshot bucket cell %d/%d: %w", tenant, cell.GetCell(), err)
 	}
 	return nil

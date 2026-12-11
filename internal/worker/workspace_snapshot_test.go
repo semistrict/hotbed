@@ -228,6 +228,24 @@ func TestEngineSnapshotFromSnapshotAndScratchWorkspace(t *testing.T) {
 	if resp, err := svc.DeleteWorkspaceSnapshot(ctrlCtx, &pb.DeleteWorkspaceSnapshotRequest{Id: snap.Id, Cell: snap.Cell}); err != nil || !resp.Deleted {
 		t.Fatalf("controller DeleteWorkspaceSnapshot = %+v, %v", resp, err)
 	}
+
+	// 6. Legacy removed-kind (fxfs) snapshot/capture cells must be given up cleanly
+	// instead of returning an error that retries forever.
+	capi.mu.Lock()
+	capi.createHook = func(_ context.Context, req *cladefsdv1.CreateCellRequest) error {
+		if req.GetCell() == 77777 {
+			return status.Error(codes.AlreadyExists, "EEXIST (errno 17): the cell is of kind fxfs")
+		}
+		return nil
+	}
+	capi.mu.Unlock()
+	legacyCell := &pb.CladefsCell{Tenant: 1, Cell: 77777, Version: 1}
+	if resp, err := svc.DeleteWorkspaceSnapshot(ctrlCtx, &pb.DeleteWorkspaceSnapshotRequest{Id: "snap-legacy-fxfs", Cell: legacyCell}); err != nil || !resp.Deleted {
+		t.Fatalf("DeleteWorkspaceSnapshot(legacy fxfs) = %+v, %v; want Deleted=true, nil err", resp, err)
+	}
+	if resp, err := eng.DeleteWorkspaceCapture(ctx, &pb.DeleteWorkspaceCaptureRequest{Id: "cap-legacy-fxfs", Cell: legacyCell}); err != nil || !resp.Deleted {
+		t.Fatalf("DeleteWorkspaceCapture(legacy fxfs) = %+v, %v; want Deleted=true, nil err", resp, err)
+	}
 }
 
 func hasCap(caps []string, want string) bool {
