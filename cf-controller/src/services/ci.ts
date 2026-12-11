@@ -257,12 +257,28 @@ export function createCIService(
 	gcBucket?: R2Bucket,
 	artifactSecret = "",
 ): { impl: ServiceImpl<typeof CIService>; runner: CIRunner } {
-	const launching = new Set<string>(); // jobId currently launching a workspace/command
+	const launching = new Map<string, number>(); // jobId -> startedAtMs while launching a workspace/command
 	const retryAfter = new Map<string, number>(); // jobId -> earliest retry timestamp after NodesBusy/timeout
 	// Resolved GitHub App installation tokens cached by webhookId (never caches in-flight Promises).
 	const appTokenCache = new Map<string, { token: string; expiresAtMs: number }>();
-	let tickInFlight = false;
-	let settleInFlight = false;
+	const TICK_STALE_MS = 60_000;
+	const LAUNCHING_STALE_MS = LAUNCH_TIMEOUT_MS + 30_000;
+	let tickStartedAt = 0;
+	let settleStartedAt = 0;
+
+	function pruneStaleLaunching(nowMs: number): void {
+		for (const [jobId, startedAt] of launching) {
+			if (nowMs - startedAt >= LAUNCHING_STALE_MS) {
+				launching.delete(jobId);
+				ctrl.store.daemonLogs.log(
+					DaemonLogLevel.WARN,
+					"expired stale CI launching guard",
+					{ jobId, ageMs: nowMs - startedAt },
+					nowMs,
+				);
+			}
+		}
+	}
 
 	function formatDurationShort(ms: number): string {
 		if (!ms || ms <= 0) return "";
@@ -1020,9 +1036,10 @@ export function createCIService(
 	}
 
 	async function launchJob(run: CIRunRow, job: CIJobRow): Promise<void> {
-		if (launching.has(job.id)) return;
-		launching.add(job.id);
 		const startedAt = ctrl.now();
+		pruneStaleLaunching(startedAt);
+		if (launching.has(job.id)) return;
+		launching.set(job.id, startedAt);
 		let jobSessionId = "";
 		let createdWsId = "";
 		try {
@@ -1500,15 +1517,21 @@ export function createCIService(
 				Boolean(run.keepWorkspace) ||
 				(conclusion === "failure" && Boolean(run.keepOnFail));
 			if (job.workspaceId && !shouldKeep) {
-				try {
-					const wsRow = ctrl.store.workspaces.get(job.workspaceId);
-					await ctrl.releaseWorkspace(job.workspaceId);
-					if (wsRow.session && wsRow.session !== run.sessionId) {
-						await ctrl.endSession(wsRow.session, "CI job completed");
-					}
-				} catch {
-					// best effort cleanup
-				}
+				const wsId = job.workspaceId;
+				const runSessionId = run.sessionId;
+				ctrl.waitUntil(
+					(async () => {
+						try {
+							const wsRow = ctrl.store.workspaces.get(wsId);
+							await ctrl.releaseWorkspace(wsId);
+							if (wsRow.session && wsRow.session !== runSessionId) {
+								await ctrl.endSession(wsRow.session, "CI job completed");
+							}
+						} catch {
+							// best effort cleanup
+						}
+					})(),
+				);
 			}
 		}
 
@@ -1714,6 +1737,7 @@ export function createCIService(
 		// Dispatch queued DAG nodes whose `needs:` are now complete, paced asynchronously so DO alarms never block.
 		const updatedJobs = ctrl.store.ci.listJobs(run.id);
 		const nowForRetry = ctrl.now();
+		pruneStaleLaunching(nowForRetry);
 		const globalRunning = ctrl.store.ci.runningJobs().length + launching.size;
 		let runningCount = updatedJobs.filter(
 			(j) => j.status === "running" || launching.has(j.id),
@@ -1767,23 +1791,53 @@ export function createCIService(
 	}
 
 	async function settleCI(): Promise<void> {
-		if (settleInFlight) return;
-		settleInFlight = true;
+		const nowMs = ctrl.now();
+		if (settleStartedAt > 0 && nowMs - settleStartedAt < TICK_STALE_MS) return;
+		if (settleStartedAt > 0) {
+			ctrl.store.daemonLogs.log(
+				DaemonLogLevel.WARN,
+				"recovering stale CI settle lock",
+				{ ageMs: nowMs - settleStartedAt },
+				nowMs,
+			);
+		}
+		const myStart = nowMs;
+		settleStartedAt = myStart;
 		try {
+			pruneStaleLaunching(nowMs);
 			const active = ctrl.store.ci.activeRuns();
 			for (const run of active) {
-				await settleRun(run);
+				try {
+					await settleRun(run);
+				} catch (err) {
+					ctrl.store.daemonLogs.log(
+						DaemonLogLevel.WARN,
+						"ci settleRun failed",
+						{ runId: run.id, err: fromUnknownError(err).message },
+						ctrl.now(),
+					);
+				}
 			}
 		} finally {
-			settleInFlight = false;
+			if (settleStartedAt === myStart) settleStartedAt = 0;
 		}
 	}
 
 	async function tickCI(): Promise<void> {
-		if (tickInFlight) return;
-		tickInFlight = true;
+		const nowMs = ctrl.now();
+		if (tickStartedAt > 0 && nowMs - tickStartedAt < TICK_STALE_MS) return;
+		if (tickStartedAt > 0) {
+			ctrl.store.daemonLogs.log(
+				DaemonLogLevel.WARN,
+				"recovering stale CI tick lock",
+				{ ageMs: nowMs - tickStartedAt },
+				nowMs,
+			);
+		}
+		const myStart = nowMs;
+		tickStartedAt = myStart;
 		try {
-			const nowMs = ctrl.now();
+			pruneStaleLaunching(nowMs);
 			// 1. Fire any registered CI workflows whose scheduled cron slot is due.
 			for (const wf of ctrl.store.ci.dueWorkflows(nowMs)) {
 				const crons = parseJsonObject<string[]>(wf.cronsJson, []);
@@ -1834,7 +1888,17 @@ export function createCIService(
 			const active = ctrl.store.ci.activeRuns();
 			const remaining: CIRunRow[] = [];
 			for (const run of active) {
-				if (await settleRun(run)) {
+				try {
+					if (await settleRun(run)) {
+						remaining.push(run);
+					}
+				} catch (err) {
+					ctrl.store.daemonLogs.log(
+						DaemonLogLevel.WARN,
+						"ci settleRun failed",
+						{ runId: run.id, err: fromUnknownError(err).message },
+						ctrl.now(),
+					);
 					remaining.push(run);
 				}
 			}
@@ -1847,7 +1911,7 @@ export function createCIService(
 				for (const j of ctrl.store.ci.runningJobs()) {
 					runLoad.set(j.runId, (runLoad.get(j.runId) ?? 0) + 1);
 				}
-				for (const jobId of launching) {
+				for (const jobId of launching.keys()) {
 					const slash = jobId.indexOf("/");
 					if (slash > 0) {
 						const rId = jobId.slice(0, slash);
@@ -1863,7 +1927,7 @@ export function createCIService(
 				}
 			}
 		} finally {
-			tickInFlight = false;
+			if (tickStartedAt === myStart) tickStartedAt = 0;
 		}
 	}
 

@@ -496,9 +496,19 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 				fn: () => this.ctrl.maybePrune(),
 			},
 		];
+		const MAINTENANCE_STEP_TIMEOUT_MS = 45_000;
 		for (const step of steps) {
+			let timer: ReturnType<typeof setTimeout> | undefined;
 			try {
-				await step.fn();
+				await Promise.race([
+					Promise.resolve().then(() => step.fn()),
+					new Promise<never>((_, reject) => {
+						timer = setTimeout(
+							() => reject(new Error(`timed out after ${MAINTENANCE_STEP_TIMEOUT_MS}ms`)),
+							MAINTENANCE_STEP_TIMEOUT_MS,
+						);
+					}),
+				]);
 			} catch (err) {
 				this.store.daemonLogs.log(
 					step.level,
@@ -506,6 +516,8 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 					{ err: err instanceof Error ? err.message : String(err) },
 					this.ctrl.now(),
 				);
+			} finally {
+				if (timer !== undefined) clearTimeout(timer);
 			}
 		}
 	}

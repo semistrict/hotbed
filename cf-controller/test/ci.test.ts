@@ -1902,4 +1902,153 @@ describe("CI multi-run fairness & global concurrency", () => {
 		// `test (scripts)` must NOT inherit `test (clippy (core))`'s 9.8 GiB peak (which locks it off 8.1 GiB ubu2).
 		expect(estimates.get("ci:CI/test (scripts)")).toBe(4n << 30n);
 	});
+
+	it("recovers stale tickCI and launching locks so hung calls cannot permanently stall CI dispatch", async () => {
+		let nowMs = 10_000;
+		const runs: CIRunRow[] = [
+			{
+				id: "ci-stale-lock",
+				project: "cladefs",
+				workflowName: "CI",
+				workflowFile: ".github/workflows/ci.yml",
+				workflowYaml:
+					"name: CI\njobs:\n  a:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo a\n",
+				repo: "cladefs",
+				ref: "refs/heads/main",
+				sha: "deadbeef",
+				event: "pull_request",
+				actor: "ramon",
+				status: "running",
+				conclusion: "",
+				sessionId: "sess-stale",
+				keepWorkspace: 0,
+				keepOnFail: 0,
+				extraEnvJson: "{}",
+				bundleObjectKey: "",
+				webhookId: "",
+				githubRepo: "semistrict/cladefs",
+				githubPrNumber: 54,
+				githubDeliveryId: "",
+				clean: 1,
+				startedAt: 1000,
+				endedAt: 0,
+				durationMs: 0,
+				createdAt: 1000,
+			},
+		];
+		const jobMap = new Map<string, CIJobRow>([
+			[
+				"ci-stale-lock/a",
+				{
+					id: "ci-stale-lock/a",
+					runId: "ci-stale-lock",
+					jobKey: "a",
+					name: "a",
+					attempt: 1,
+					layer: 0,
+					status: "queued",
+					conclusion: "",
+					runsOn: "ubuntu-24.04",
+					needsJson: "[]",
+					matrixJson: "{}",
+					workspaceId: "",
+					commandId: "",
+					nodeId: "",
+					outputsJson: "{}",
+					stepsJson: "[]",
+					annotationsJson: "[]",
+					summary: "",
+					logObjectKey: "",
+					logBytesRaw: 0,
+					logExpiresAt: 0,
+					keepWorkspace: 0,
+					overridesJson: "{}",
+					githubCheckRunId: "",
+					specHash: "",
+					sha: "deadbeef",
+					reusable: 1,
+					reusedFromJobId: "",
+					reusedFromRunId: "",
+					startedAt: 0,
+					endedAt: 0,
+					durationMs: 0,
+					errorMsg: "",
+				},
+			],
+		]);
+
+		let createAttempts = 0;
+		const pending: Array<Promise<unknown>> = [];
+		const warnings: string[] = [];
+
+		const ctrl = {
+			now: () => nowMs,
+			waitUntil: (p: Promise<unknown>) => {
+				pending.push(p);
+			},
+			releaseWorkspace: async () => {},
+			endSession: async () => {},
+			commands: {
+				readOutputChunks: async () => ({ chunks: [], eof: true, hasOutput: false }),
+			},
+			store: {
+				ci: {
+					dueWorkflows: () => [],
+					activeRuns: () => runs,
+					getRun: () => runs[0]!,
+					updateRun: () => {},
+					listJobs: () => [...jobMap.values()],
+					updateJob: (id: string, patch: Partial<CIJobRow>) => {
+						Object.assign(jobMap.get(id)!, patch);
+					},
+					runningJobs: () => [...jobMap.values()].filter((j) => j.status === "running"),
+					recentCompletedJobCommandIds: () => [],
+					listRunBlobs: () => [],
+					listRunJobCounts: () => new Map(),
+					recentCompletedRunDurations: () => [],
+					recentCompletedJobDurations: () => [],
+				},
+				fleet: { get: () => undefined, list: () => [] },
+				commands: { finished: () => undefined },
+				sessions: { touch: () => {}, start: () => {} },
+				workspaces: { get: (wsId: string) => ({ id: wsId, session: `sess-${wsId}` }) },
+				secrets: { valuesForProject: () => ({}) },
+				daemonLogs: {
+					log: (_lvl: unknown, msg: string) => {
+						warnings.push(msg);
+					},
+				},
+			},
+		} as unknown as ControllerContext;
+
+		const ws = {
+			createWhenFree: async () => {
+				createAttempts++;
+				if (createAttempts === 1) {
+					return await new Promise<never>(() => {});
+				}
+				return { id: "ws-recovered", nodeId: "ubu1" };
+			},
+			runCommandInternal: async () => ({ id: "cmd-recovered" }),
+		} as unknown as WorkspaceHelpers;
+
+		const { runner } = createCIService(ctrl, ws, undefined);
+		await runner.tickCI();
+		expect(createAttempts).toBe(1);
+		expect(jobMap.get("ci-stale-lock/a")?.status).toBe("queued");
+
+		nowMs += 30_000;
+		await runner.tickCI();
+		expect(createAttempts).toBe(1);
+
+		nowMs += 130_000;
+		await runner.tickCI();
+		await pending[pending.length - 1];
+		expect(createAttempts).toBe(2);
+		expect(warnings).toContain("expired stale CI launching guard");
+		expect(jobMap.get("ci-stale-lock/a")).toMatchObject({
+			status: "running",
+			commandId: "cmd-recovered",
+		});
+	});
 });
