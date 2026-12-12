@@ -17,6 +17,13 @@ function sqlRawPlugin() {
 }
 
 export default defineConfig({
+	test: {
+		// Each Vitest worker boots its own workerd/Miniflare instance and runs
+		// SQLite DO migrations; unbounded worker counts on high-core hosts
+		// (16-48 CPUs) spawn 30-45 workerd processes at once and thrash CPU/I/O
+		// past the 5s default test timeout (board #14582).
+		maxWorkers: 2,
+	},
 	define: {
 		__HOTBED_BUILD_NUMBER__: JSON.stringify(0),
 		__HOTBED_GIT_COMMIT__: JSON.stringify(""),
