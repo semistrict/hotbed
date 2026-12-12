@@ -2,6 +2,7 @@ package gitops
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -9,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/semistrict/hotbed/internal/api"
 )
@@ -849,5 +851,98 @@ func TestApplyRejectsBundleCommitMismatchEvenWhenCommitExistsLocally(t *testing.
 	}
 	if got := readFile(t, filepath.Join(ws, "lib/a.txt")); got != "lib B\n" {
 		t.Errorf("lib/a.txt after submodule mismatch rollback = %q, want %q", got, "lib B\n")
+	}
+}
+
+// board #17044: Apply must not run `git submodule update --force` on submodules
+// already initialized at the exact target commit (which would otherwise re-walk
+// tens of thousands of files such as vendor/unkernel on every sync), while
+// still updating submodules whose commit actually changed even if a tracked
+// file in the changing submodule was dirtied.
+func TestApplySkipsForceCheckoutOnUnchangedSubmodule(t *testing.T) {
+	p := submoduleProject(t)
+	agent := clone(t, p.app)
+	ws := clone(t, p.app)
+	base := subGit(t, ws, "rev-parse", "HEAD")
+
+	// Set a distinct historical mtime on a file inside the unchanged submodule
+	// lib; if Apply ran `git submodule update --force`, git would rewrite it.
+	subFile := filepath.Join(ws, "lib", "a.txt")
+	oldTime := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
+	if err := os.Chtimes(subFile, oldTime, oldTime); err != nil {
+		t.Fatalf("Chtimes: %v", err)
+	}
+
+	// Edit only the top-level repo (leaving lib at the exact same commit).
+	write(t, filepath.Join(agent, "main.txt"), "top-only edit\n")
+	snap, err := Snapshot(t.Context(), agent)
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	var buf bytes.Buffer
+	br, err := BundleForSync(t.Context(), snap, base, &buf)
+	if err != nil {
+		t.Fatalf("BundleForSync: %v", err)
+	}
+	if len(br.Subs) != 0 {
+		t.Fatalf("expected 0 submodule bundles for top-only edit, got %d", len(br.Subs))
+	}
+	bundlePath := writeBundle(t, buf.Bytes())
+
+	// Count `git submodule update` invocations via a custom Git.Command wrapper.
+	var submoduleUpdates int
+	g := Git{
+		Dir: ws,
+		Env: identity,
+		Command: func(ctx context.Context, dir string, args []string) (*exec.Cmd, error) {
+			if len(args) >= 2 && args[0] == "submodule" && args[1] == "update" {
+				submoduleUpdates++
+			}
+			cmd := exec.CommandContext(ctx, "git", args...)
+			cmd.Dir = dir
+			return cmd, nil
+		},
+	}
+	if _, err := Apply(t.Context(), g, bundlePath, br.Commit, base, nil); err != nil {
+		t.Fatalf("Apply top-only: %v", err)
+	}
+	if submoduleUpdates != 0 {
+		t.Fatalf("Apply ran `git submodule update` %d times when all submodules were already clean at target commit, want 0", submoduleUpdates)
+	}
+	fi, err := os.Stat(subFile)
+	if err != nil {
+		t.Fatalf("Stat subFile: %v", err)
+	}
+	if !fi.ModTime().Equal(oldTime) {
+		t.Fatalf("unchanged submodule file mtime changed from %v to %v", oldTime, fi.ModTime())
+	}
+
+	// Now advance lib to a new commit on its origin AND dirty lib/a.txt in ws
+	// so non-force update hits a conflict and must fall back to --force cleanly.
+	write(t, filepath.Join(p.lib, "a.txt"), "lib updated upstream\n")
+	subGit(t, p.lib, "add", "a.txt")
+	subGit(t, p.lib, "commit", "--quiet", "-m", "advance lib")
+	subGit(t, filepath.Join(agent, "lib"), "fetch", "--quiet", "origin")
+	subGit(t, filepath.Join(agent, "lib"), "checkout", "--quiet", "--detach", "FETCH_HEAD")
+	subGit(t, agent, "add", "lib")
+	subGit(t, agent, "commit", "--quiet", "-m", "bump lib")
+	write(t, subFile, "dirty local edit in ws\n")
+
+	snap2, err := Snapshot(t.Context(), agent)
+	if err != nil {
+		t.Fatalf("Snapshot 2: %v", err)
+	}
+	buf.Reset()
+	br2, err := BundleForSync(t.Context(), snap2, base, &buf)
+	if err != nil {
+		t.Fatalf("BundleForSync 2: %v", err)
+	}
+	bundlePath2 := writeBundle(t, buf.Bytes())
+	_, subs2 := fileBundles(t, br2.Subs)
+	if _, err := Apply(t.Context(), Git{Dir: ws, Env: identity}, bundlePath2, br2.Commit, base, subs2); err != nil {
+		t.Fatalf("Apply with dirty changing submodule: %v", err)
+	}
+	if got := readFile(t, subFile); got != "lib updated upstream\n" {
+		t.Fatalf("lib/a.txt after submodule bump = %q, want %q", got, "lib updated upstream\n")
 	}
 }

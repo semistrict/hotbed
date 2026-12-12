@@ -1219,7 +1219,7 @@ func Apply(ctx context.Context, g Git, bundle, commit, base string, subs []SubCh
 		}
 		done = append(done, s.Path)
 	}
-	if _, err := g.Run(ctx, "submodule", "update", "--quiet", "--init", "--recursive", "--force", "--filter=blob:none", "--jobs=8"); err != nil {
+	if err := updateSubmodules(ctx, g); err != nil {
 		return failAfterMutation(err)
 	}
 	diffFrom := ""
@@ -1240,6 +1240,40 @@ func Apply(ctx context.Context, g Git, bundle, commit, base string, subs []SubCh
 		return failAfterMutation(err)
 	}
 	return len(names), nil
+}
+
+// updateSubmodules brings any uninitialized or out-of-step submodules to the
+// commit recorded in g's index without running `git checkout --force` inside
+// submodules that are already initialized at the exact target commit (which
+// would otherwise re-walk tens of thousands of files such as vendor/unkernel
+// on every sync; board #17044).
+func updateSubmodules(ctx context.Context, g Git) error {
+	if _, err := os.Stat(filepath.Join(g.Dir, ".gitmodules")); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	status, err := g.Lines(ctx, "submodule", "status", "--recursive")
+	if err == nil {
+		allClean := true
+		for _, line := range status {
+			if !strings.HasPrefix(line, " ") {
+				allClean = false
+				break
+			}
+		}
+		if allClean {
+			return nil
+		}
+	}
+	// At least one submodule is uninitialized or at a different commit: run
+	// update without --force first so submodules already at their target commit
+	// are skipped instead of forced through a full working-tree checkout.
+	// Fall back to --force only if a dirty tracked file in a changing submodule
+	// blocks checkout.
+	if _, err := g.Run(ctx, "submodule", "update", "--quiet", "--init", "--recursive", "--filter=blob:none", "--jobs=8"); err == nil {
+		return nil
+	}
+	_, err = g.Run(ctx, "submodule", "update", "--quiet", "--init", "--recursive", "--force", "--filter=blob:none", "--jobs=8")
+	return err
 }
 
 // rollbackApply restores g.Dir and its submodules to prevHead after a failed

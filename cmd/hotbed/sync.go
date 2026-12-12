@@ -9,6 +9,7 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/semistrict/hotbed/internal/api"
@@ -178,12 +179,51 @@ func syncTo(ctx context.Context, w workerClients, ws *pb.Workspace, repo, dir st
 	return sendSync(ctx, w, header, payload)
 }
 
+var (
+	syncProgressInitial = 5 * time.Second
+	syncProgressEvery   = 15 * time.Second
+)
+
 // sendSync streams a sync: its header, then each of payload's bundles.
 // Because api.RideOut skips client-streaming RPCs and Sync is idempotent
 // (re-sending an already-applied tree hits Skipped: true on the worker),
 // sendSync retries retryable transport/controller/worker-unreachable failures
 // for up to w.rideOut after recycling the streaming transport.
 func sendSync(ctx context.Context, w workerClients, header *pb.SyncHeader, payload [][]byte) (*pb.SyncResponse, error) {
+	var totalBytes int64
+	for _, b := range payload {
+		totalBytes += int64(len(b))
+	}
+	var stderrMu sync.Mutex
+	var stopProgress func()
+	if w.stderr != nil {
+		done := make(chan struct{})
+		started := time.Now()
+		go func() {
+			timer := time.NewTimer(syncProgressInitial)
+			defer timer.Stop()
+			for {
+				select {
+				case <-done:
+					return
+				case <-ctx.Done():
+					return
+				case <-timer.C:
+					elapsed := time.Since(started).Round(time.Second)
+					stderrMu.Lock()
+					if totalBytes > 0 {
+						fmt.Fprintf(w.stderr, "hotbed: syncing %s to %s (%s, %s)...\n", header.GetRepo(), header.GetWorkspaceId(), formatBytes(totalBytes), elapsed)
+					} else {
+						fmt.Fprintf(w.stderr, "hotbed: syncing %s to %s (%s)...\n", header.GetRepo(), header.GetWorkspaceId(), elapsed)
+					}
+					stderrMu.Unlock()
+					timer.Reset(syncProgressEvery)
+				}
+			}
+		}()
+		stopProgress = func() { close(done) }
+		defer stopProgress()
+	}
 	var since time.Time
 	var noticed bool
 	for {
@@ -206,7 +246,9 @@ func sendSync(ctx context.Context, w workerClients, header *pb.SyncHeader, paylo
 		}
 		if !noticed {
 			if w.stderr != nil {
+				stderrMu.Lock()
 				fmt.Fprintf(w.stderr, "hotbed: syncing %s to %s hit %s; retrying\n", header.GetRepo(), header.GetWorkspaceId(), ae.Message)
+				stderrMu.Unlock()
 			}
 			noticed = true
 		}
