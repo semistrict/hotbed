@@ -164,6 +164,7 @@ export class CIStore {
 					specHash: row.specHash,
 					sha: row.sha,
 					reusable: row.reusable,
+					mergeGroup: row.mergeGroup,
 					reusedFromJobId: row.reusedFromJobId,
 					reusedFromRunId: row.reusedFromRunId,
 					startedAt: row.startedAt,
@@ -179,16 +180,26 @@ export class CIStore {
 		this.sql.db.update(ciJobs).set(patch).where(eq(ciJobs.id, id)).run();
 		if (patch.status !== "completed") return;
 		const job = this.getJob(id);
-		if (job.reusedFromJobId || job.conclusion === "skipped") return;
+		if (job.mergeGroup || job.reusedFromJobId || job.conclusion === "skipped") return;
 		const run = this.getRun(job.runId);
+		this.recordAttempt(run, job, run.treeSha || job.sha);
+	}
+
+	// Record only the command owner's trial. The temporary commit may have
+	// failed before checkout, in which case it has no source SHA at all.
+	recordMergeAttempt(run: CIRunRow, job: CIJobRow, testedSha: string): void {
+		this.recordAttempt(run, { ...job, reusable: 0 }, testedSha);
+	}
+
+	private recordAttempt(run: CIRunRow, job: CIJobRow, source: string): void {
 		this.sql.db
 			.insert(ciAttempts)
 			.values({
 				project: run.project,
 				repo: run.repo,
-				source: run.treeSha || job.sha,
+				source,
 				specHash: job.specHash,
-				jobId: id,
+				jobId: job.id,
 				attempt: job.attempt,
 				conclusion: job.conclusion,
 				reusable: run.clean && job.reusable ? 1 : 0,

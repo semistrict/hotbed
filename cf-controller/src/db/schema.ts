@@ -1049,6 +1049,7 @@ export const ciJobs = sqliteTable(
 		specHash: text("spec_hash").notNull().default(""),
 		sha: text("sha").notNull().default(""),
 		reusable: integer("reusable").notNull().default(0),
+		mergeGroup: text("merge_group").notNull().default(""),
 		reusedFromJobId: text("reused_from_job_id").notNull().default(""),
 		reusedFromRunId: text("reused_from_run_id").notNull().default(""),
 		startedAt: integer("started_at").notNull().default(0),

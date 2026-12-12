@@ -1,7 +1,7 @@
 import type { ControllerEnv } from "../src/controller-do.ts";
 import type { ControllerStore } from "../src/store/index.ts";
 import { env, runInDurableObject, SELF } from "cloudflare:test";
-import { create } from "@bufbuild/protobuf";
+import { create, fromJsonString } from "@bufbuild/protobuf";
 import {
 	createClient,
 	createContextValues,
@@ -22,6 +22,9 @@ import { CALLER_KEY } from "../src/connect-adapter.ts";
 import type { ControllerContext } from "../src/context.ts";
 import {
 	CancelCIRunRequestSchema,
+	CIMergeSpecSchema,
+	GetCILogRequestSchema,
+	CommandState,
 	CIRerunMode,
 	CIService,
 	ClusterService,
@@ -167,7 +170,7 @@ function makeMemoryR2() {
 	return { bucket, objects };
 }
 
-function makeInMemoryCIHarness() {
+function makeInMemoryCIHarness(placement?: Promise<void>) {
 	let clock = 10_000;
 	const runs = new Map<string, CIRunRow>();
 	const jobs = new Map<string, CIJobRow>();
@@ -179,8 +182,18 @@ function makeInMemoryCIHarness() {
 	const endedSessions: Array<{ id: string; reason: string }> = [];
 	const pending: Array<Promise<unknown>> = [];
 	const r2 = makeMemoryR2();
+	const launched: string[][] = [];
+	const trials: CIJobRow[] = [];
+	const results = new Map<string, { state: CommandState; text: string }>();
 
 	const ctrl = {
+		commands: {
+			outputStatus: async () => ({ eof: true, hasOutput: true }),
+			readOutputChunks: async (id: string) => {
+				const data = new TextEncoder().encode(results.get(id)?.text ?? `streaming ${id}`);
+				return { hasOutput: true, chunks: [{ data, offset: 0, nextOffset: data.byteLength }] };
+			},
+		},
 		clusterId: "cluster-test",
 		orgId: "default",
 		now: () => {
@@ -197,6 +210,7 @@ function makeInMemoryCIHarness() {
 			endedSessions.push({ id: sessId, reason });
 		},
 		store: {
+			commands: { finished: (id: string) => results.get(id) },
 			meta: {
 				get: () => "https://hotbed.test",
 				set: () => {},
@@ -244,6 +258,8 @@ function makeInMemoryCIHarness() {
 				activeRuns: () =>
 					[...runs.values()].filter((r) => r.status === "queued" || r.status === "running"),
 				runningJobs: () => [...jobs.values()].filter((j) => j.status === "running"),
+				getJob: (id: string) => ({ ...jobs.get(id)! }),
+				recordMergeAttempt: (_run: CIRunRow, job: CIJobRow) => trials.push(job),
 				deleteJob: (id: string) => {
 					jobs.delete(id);
 				},
@@ -371,6 +387,11 @@ function makeInMemoryCIHarness() {
 	} as unknown as ControllerContext;
 
 	const ws = {
+		createWhenFree: async () => {
+			await placement;
+			return { id: "ws-" + launched.length, nodeId: "node" };
+		},
+		runCommandInternal: async (req: { env: string[] }) => ({ id: "cmd-" + launched.push(req.env) }),
 		stopCommandInternal: async (req: { id: string; reason: string }) => {
 			stoppedCommands.push({ id: req.id, reason: req.reason });
 			return {};
@@ -380,6 +401,27 @@ function makeInMemoryCIHarness() {
 	const service = createCIService(ctrl, ws, r2.bucket, "test-artifact-secret");
 	return {
 		...service,
+		elapse: (ms: number) => {
+			clock += ms;
+		},
+		launched,
+		trials,
+		finish: (j: CIJobRow, conclusion: string) => {
+			const marker = btoa(
+				JSON.stringify({
+					run_id: j.runId,
+					job_id: j.id,
+					attempt: j.attempt,
+					conclusion,
+					sha: "c".repeat(40),
+				}),
+			);
+			results.set(j.commandId, {
+				state: conclusion === "failure" ? CommandState.FAILED : CommandState.SUCCEEDED,
+				text:
+					conclusion === "missing marker" ? "truncated" : `log\n::hotbed-ci-result::${marker}\n`,
+			});
+		},
 		runs,
 		jobs,
 		webhooks,
@@ -395,6 +437,191 @@ function makeInMemoryCIHarness() {
 		},
 	};
 }
+
+describe("automatic branch merge queue", () => {
+	const workflowYaml = `name: branch checks
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: go test ./...
+`;
+	const ctx = makeFakeHandlerCtx();
+	async function start(
+		h: ReturnType<typeof makeInMemoryCIHarness>,
+		branch: string,
+		yaml = workflowYaml,
+		fresh = false,
+	) {
+		const run = await h.impl.startCIRun(
+			create(StartCIRunRequestSchema, {
+				project: "demo",
+				repo: "demo",
+				ref: `refs/heads/${branch}`,
+				sha: branch.repeat(40),
+				workflowYaml: yaml,
+				localGitBundle: new Uint8Array([1]),
+				fresh,
+			}),
+			ctx,
+		);
+		return h.jobs.get(`${run.id}/check`)!;
+	}
+
+	async function batch() {
+		const h = makeInMemoryCIHarness();
+		const a = await start(h, "a");
+		const b = await start(h, "b");
+		await h.runner.tickCI();
+		await h.flush();
+		expect(h.launched).toHaveLength(0);
+		h.elapse(5000);
+		await h.runner.tickCI();
+		await h.flush();
+		expect(h.launched).toHaveLength(1);
+		expect(a.status).toBe("running");
+		expect(b.mergeGroup).toBeTruthy();
+		expect(b.mergeGroup).toBe(a.mergeGroup);
+		return { h, a, b };
+	}
+
+	it("runs one pinned merge, shares logs and checks, and never caches the merge for a branch", async () => {
+		const { h, a, b } = await batch();
+		const env = h.launched[0];
+		expect(env.some((e) => e.startsWith("HOTBED_CI_JOB_SPEC="))).toBe(false);
+		const spec = fromJsonString(
+			CIMergeSpecSchema,
+			env.find((e) => e.startsWith("HOTBED_CI_MERGE_SPEC="))!.split(/=(.*)/s)[1],
+		);
+		expect(spec.group?.members.map((m) => m.sha)).toEqual([a.sha, b.sha]);
+		for (const j of [a, b]) {
+			expect(spec.bundles[j.id].url).toBe(
+				`https://hotbed.test/ci-artifacts/cluster-test/${j.runId}/__git_bundle__`,
+			);
+		}
+		await h.runner.tickCI();
+		await h.flush();
+		expect(h.launched).toHaveLength(1);
+		const live = await h.impl.getCILog(
+			create(GetCILogRequestSchema, { runId: b.runId, jobId: b.id }),
+			ctx,
+		);
+		expect(live.text).toBe(`streaming ${a.commandId}`);
+		h.finish(a, "success");
+		await h.runner.settleCI();
+		await h.flush();
+		for (const j of [a, b]) {
+			expect(h.runs.get(j.runId)).toMatchObject({ sha: j.sha, conclusion: "success" });
+			expect(j).toMatchObject({ conclusion: "success", reusable: 0 });
+			expect(j.summary).toContain("c".repeat(40));
+			expect(j.logObjectKey).toBeTruthy();
+			expect(j.logObjectKey).toBe(a.logObjectKey);
+		}
+		expect(h.trials).toMatchObject([{ id: a.id, attempt: 1, conclusion: "success", reusable: 0 }]);
+		expect((await start(h, "b")).status).toBe("queued");
+	});
+
+	it.each(["failure", "missing marker", "cancelled follower"])(
+		"retries surviving branches separately after %s",
+		async (mode) => {
+			const { h, a, b } = await batch();
+			if (mode === "cancelled follower") {
+				await h.impl.cancelCIRun(create(CancelCIRunRequestSchema, { runId: b.runId }), ctx);
+			}
+			h.finish(a, mode === "cancelled follower" ? "success" : mode);
+			await h.runner.settleCI();
+			await h.flush();
+			expect(h.releasedWorkspaces).toHaveLength(1);
+			expect(h.trials).toMatchObject([
+				{ id: a.id, attempt: 1, conclusion: mode === "cancelled follower" ? "success" : "failure" },
+			]);
+			expect(a).toMatchObject({ attempt: 2, mergeGroup: "", status: "queued", commandId: "" });
+			if (mode === "cancelled follower") expect(b.conclusion).toBe("cancelled");
+			else expect(b).toMatchObject({ attempt: 2, mergeGroup: "", status: "queued" });
+			await h.runner.tickCI();
+			await h.flush();
+			expect(h.launched[1].some((e) => e.startsWith("HOTBED_CI_JOB_SPEC="))).toBe(true);
+		},
+	);
+
+	it("unblocks the follower when the command owner cancels", async () => {
+		const { h, a, b } = await batch();
+		await h.impl.cancelCIRun(create(CancelCIRunRequestSchema, { runId: a.runId }), ctx);
+		await h.runner.settleCI();
+		expect(b).toMatchObject({ attempt: 2, mergeGroup: "", status: "queued" });
+		expect(a.conclusion).toBe("cancelled");
+	});
+
+	it("drops a cancelled member during placement before invoking the runner", async () => {
+		const placement = Promise.withResolvers<void>();
+		const h = makeInMemoryCIHarness(placement.promise);
+		const a = await start(h, "a");
+		const b = await start(h, "b");
+		h.elapse(5000);
+		await h.runner.tickCI();
+		expect(a.mergeGroup).toBeTruthy();
+		await h.impl.cancelCIRun(create(CancelCIRunRequestSchema, { runId: b.runId }), ctx);
+		placement.resolve();
+		await h.flush();
+		expect(h.launched).toHaveLength(0);
+		expect(h.releasedWorkspaces).toHaveLength(1);
+		expect(b.conclusion).toBe("cancelled");
+		expect(a).toMatchObject({ attempt: 2, mergeGroup: "", status: "queued" });
+	});
+
+	it("groups trusted PRs on one pinned base, leaving a different base alone", async () => {
+		const h = makeInMemoryCIHarness();
+		const a = await start(h, "a");
+		const b = await start(h, "b");
+		const c = await start(h, "c");
+		for (const j of [a, b, c])
+			Object.assign(h.runs.get(j.runId)!, {
+				event: "pull_request",
+				extraEnvJson: JSON.stringify({
+					GITHUB_PR_IS_FORK: "false",
+					GITHUB_BASE_SHA: (j === c ? "e" : "d").repeat(40),
+				}),
+			});
+		h.elapse(5000);
+		await h.runner.tickCI();
+		await h.flush();
+		expect(a.mergeGroup).toContain("d".repeat(40));
+		expect(b.mergeGroup).toBe(a.mergeGroup);
+		expect(c.mergeGroup).toBe("");
+	});
+
+	it("keeps fresh, fork, context-sensitive and custom checkout jobs separate", async () => {
+		for (const kind of ["fresh", "fork", "context", "checkout", "artifact", "environment"]) {
+			const h = makeInMemoryCIHarness();
+			let yaml = workflowYaml;
+			if (kind === "context") yaml = yaml.replace("go test ./...", "echo $GITHUB_REF");
+			if (kind === "checkout")
+				yaml = yaml.replace("checkout@v4", "checkout@v4\n        with:\n          ref: main");
+			if (kind === "artifact") yaml += "      - uses: actions/upload-artifact@v4\n";
+			if (kind === "environment")
+				yaml = yaml.replace("steps:", "environment: production\n    steps:");
+			const a = await start(h, "a", yaml);
+			const b = await start(h, "b", yaml, kind === "fresh");
+			if (kind === "fork") {
+				for (const j of [a, b])
+					Object.assign(h.runs.get(j.runId)!, {
+						event: "pull_request",
+						extraEnvJson: JSON.stringify({
+							GITHUB_PR_IS_FORK: String(j === b),
+							GITHUB_BASE_SHA: "d".repeat(40),
+						}),
+					});
+			}
+			h.elapse(5000);
+			await h.runner.tickCI();
+			await h.flush();
+			expect(a.status, kind).toBe("running");
+			expect(a.mergeGroup, kind).toBe("");
+			expect(b.mergeGroup, kind).toBe("");
+		}
+	});
+});
 
 describe("computeJobSpecHashes (Merkle DAG job identity)", () => {
 	it("is invariant to cosmetic job name changes and unrelated matrix additions, but propagates upstream edits", async () => {

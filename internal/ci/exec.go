@@ -20,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -49,30 +50,31 @@ var stepPipeDrainGrace = 250 * time.Millisecond
 
 // JobSpec is the serialized payload passed from cf-controller into `hotbed __ci-exec`.
 type JobSpec struct {
-	RunID         string                       `json:"run_id"`
-	JobID         string                       `json:"job_id"`
-	JobKey        string                       `json:"job_key"`
-	Attempt       int32                        `json:"attempt"`
-	Repo          string                       `json:"repo"`
-	RepoURL       string                       `json:"repo_url,omitempty"`
-	GitHubRepo    string                       `json:"github_repository,omitempty"`
-	Ref           string                       `json:"ref"`
-	SHA           string                       `json:"sha"`
-	Event         string                       `json:"event"`
-	EventPayload  map[string]any               `json:"event_payload,omitempty"`
-	Actor         string                       `json:"actor"`
-	WorkflowYAML  string                       `json:"workflow_yaml"`
-	Matrix        map[string]any               `json:"matrix,omitempty"`
-	Needs         map[string]NeedsContext      `json:"needs,omitempty"`
-	ExtraEnv      map[string]string            `json:"extra_env,omitempty"`
-	StepOverrides map[int]string               `json:"step_overrides,omitempty"`
-	Secrets       map[string]string            `json:"secrets,omitempty"`
-	WorkDir         string                       `json:"work_dir,omitempty"`
-	CacheDir        string                       `json:"cache_dir,omitempty"`
-	ArtifactsDir    string                       `json:"artifacts_dir,omitempty"`
-	ArtifactBaseURL string                       `json:"artifact_base_url,omitempty"`
-	ArtifactToken   string                       `json:"artifact_token,omitempty"`
-	GitBundleURL    string                       `json:"git_bundle_url,omitempty"`
+	merge           *pb.CIMergeSpec
+	RunID           string                  `json:"run_id"`
+	JobID           string                  `json:"job_id"`
+	JobKey          string                  `json:"job_key"`
+	Attempt         int32                   `json:"attempt"`
+	Repo            string                  `json:"repo"`
+	RepoURL         string                  `json:"repo_url,omitempty"`
+	GitHubRepo      string                  `json:"github_repository,omitempty"`
+	Ref             string                  `json:"ref"`
+	SHA             string                  `json:"sha"`
+	Event           string                  `json:"event"`
+	EventPayload    map[string]any          `json:"event_payload,omitempty"`
+	Actor           string                  `json:"actor"`
+	WorkflowYAML    string                  `json:"workflow_yaml"`
+	Matrix          map[string]any          `json:"matrix,omitempty"`
+	Needs           map[string]NeedsContext `json:"needs,omitempty"`
+	ExtraEnv        map[string]string       `json:"extra_env,omitempty"`
+	StepOverrides   map[int]string          `json:"step_overrides,omitempty"`
+	Secrets         map[string]string       `json:"secrets,omitempty"`
+	WorkDir         string                  `json:"work_dir,omitempty"`
+	CacheDir        string                  `json:"cache_dir,omitempty"`
+	ArtifactsDir    string                  `json:"artifacts_dir,omitempty"`
+	ArtifactBaseURL string                  `json:"artifact_base_url,omitempty"`
+	ArtifactToken   string                  `json:"artifact_token,omitempty"`
+	GitBundleURL    string                  `json:"git_bundle_url,omitempty"`
 }
 
 // NeedsContext carries an upstream DAG node's conclusion and hydrated outputs.
@@ -121,27 +123,35 @@ type JobResult struct {
 
 // ActionMeta models a GitHub Action's `action.yml` / `action.yaml`.
 type ActionMeta struct {
-	Name    string `yaml:"name"`
-	Inputs  map[string]struct {
+	Name   string `yaml:"name"`
+	Inputs map[string]struct {
 		Default string `yaml:"default"`
 	} `yaml:"inputs"`
 	Outputs map[string]struct {
 		Value string `yaml:"value"`
 	} `yaml:"outputs"`
 	Runs struct {
-		Using string            `yaml:"using"`
-		Pre   string            `yaml:"pre"`
-		Main  string            `yaml:"main"`
-		Post  string            `yaml:"post"`
-		Image string            `yaml:"image"`
-		Args  []string          `yaml:"args"`
-		Steps []*Step           `yaml:"steps"`
+		Using string   `yaml:"using"`
+		Pre   string   `yaml:"pre"`
+		Main  string   `yaml:"main"`
+		Post  string   `yaml:"post"`
+		Image string   `yaml:"image"`
+		Args  []string `yaml:"args"`
+		Steps []*Step  `yaml:"steps"`
 	} `yaml:"runs"`
 }
 
 // RunExecMain is the CLI entrypoint for `hotbed __ci-exec`.
 func RunExecMain(args []string) int {
 	rawB64 := os.Getenv("HOTBED_CI_JOB_SPEC")
+	merge, err := readMergeSpec()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "hotbed __ci-exec: parse merge spec: %v\n", err)
+		return 2
+	}
+	if merge != nil {
+		rawB64 = merge.JobSpecBase64
+	}
 	if len(args) >= 2 && args[0] == "--spec" {
 		rawB64 = args[1]
 	} else if len(args) >= 2 && args[0] == "--spec-file" {
@@ -166,6 +176,7 @@ func RunExecMain(args []string) int {
 		fmt.Fprintf(os.Stderr, "hotbed __ci-exec: parse job spec: %v\n", err)
 		return 2
 	}
+	spec.merge = merge
 	res := ExecuteJob(context.Background(), spec, os.Stdout, os.Stderr)
 	if encoded, err := json.Marshal(res); err == nil {
 		fmt.Fprintf(os.Stdout, "\n%s%s\n", ResultMarkerPrefix, base64.StdEncoding.EncodeToString(encoded))
@@ -177,24 +188,24 @@ func RunExecMain(args []string) int {
 }
 
 type jobRunner struct {
-	spec       JobSpec
-	wf         *Workflow
-	jobDef     *Job
-	workDir    string
-	tempDir    string
-	cacheDir   string
-	artDir     string
-	actionDir  string
-	stdout     io.Writer
-	stderr     io.Writer
-	outMu      sync.Mutex
-	masker     *SecretMasker
-	evalCtx    *EvalContext
-	jobEnv     map[string]string
-	extraPath  []string
-	stepStates map[string]string
-	stepsData  map[string]any
-	anns       []Annotation
+	spec        JobSpec
+	wf          *Workflow
+	jobDef      *Job
+	workDir     string
+	tempDir     string
+	cacheDir    string
+	artDir      string
+	actionDir   string
+	stdout      io.Writer
+	stderr      io.Writer
+	outMu       sync.Mutex
+	masker      *SecretMasker
+	evalCtx     *EvalContext
+	jobEnv      map[string]string
+	extraPath   []string
+	stepStates  map[string]string
+	stepsData   map[string]any
+	anns        []Annotation
 	summaryBuf  strings.Builder
 	postHooks   []func(context.Context) error
 	jobStatus   string
@@ -306,19 +317,19 @@ func ExecuteJob(ctx context.Context, spec JobSpec, stdout, stderr io.Writer) Job
 	}
 
 	jr := &jobRunner{
-		spec:       spec,
-		wf:         wf,
-		jobDef:     jobDef,
-		workDir:    workDir,
-		tempDir:    tempDir,
-		cacheDir:   cacheDir,
-		artDir:     artDir,
-		actionDir:  actionDir,
-		stdout:     stdout,
-		stderr:     stderr,
-		masker:     NewSecretMasker(spec.Secrets),
-		evalCtx:    &EvalContext{Data: evalData, WorkDir: workDir, JobStatus: "success"},
-		jobEnv:     jobEnv,
+		spec:        spec,
+		wf:          wf,
+		jobDef:      jobDef,
+		workDir:     workDir,
+		tempDir:     tempDir,
+		cacheDir:    cacheDir,
+		artDir:      artDir,
+		actionDir:   actionDir,
+		stdout:      stdout,
+		stderr:      stderr,
+		masker:      NewSecretMasker(spec.Secrets),
+		evalCtx:     &EvalContext{Data: evalData, WorkDir: workDir, JobStatus: "success"},
+		jobEnv:      jobEnv,
 		stepStates:  map[string]string{},
 		stepsData:   evalData["steps"].(map[string]any),
 		jobStatus:   "success",
@@ -356,6 +367,14 @@ func ExecuteJob(ctx context.Context, spec JobSpec, stdout, stderr io.Writer) Job
 	}
 	jobCtx, cancelJob := context.WithTimeout(ctx, time.Duration(timeoutMin)*jobTimeoutUnit)
 	defer cancelJob()
+
+	if spec.merge != nil {
+		if err := jr.checkoutMerge(jobCtx); err != nil {
+			res.ErrorMsg = fmt.Sprintf("merge group checkout: %v", err)
+			jr.printf("[hotbed/ci/merge] %s\n", res.ErrorMsg)
+			return res
+		}
+	}
 
 	var stepResults []StepResult
 	for i, step := range jobDef.Steps {
@@ -1073,7 +1092,12 @@ func (jr *jobRunner) runCheckout(ctx context.Context, with map[string]string) er
 	}
 
 	_, gitErr := os.Stat(filepath.Join(checkoutDir, ".git"))
-	if gitErr != nil {
+	if jr.spec.merge != nil {
+		// The group checkout already ran before any workflow code.
+		if checkoutDir != jr.workDir || with["ref"] != "" || with["repository"] != "" || gitHeadSHA(ctx, checkoutDir) != jr.resolvedSHA {
+			return fmt.Errorf("checkout would replace the merge group")
+		}
+	} else if gitErr != nil {
 		if repoURL == "" {
 			jr.printf("[hotbed/ci/checkout] workspace already prepared (%s)\n", checkoutDir)
 			return nil
@@ -1179,12 +1203,22 @@ func (jr *jobRunner) runCheckout(ctx context.Context, with map[string]string) er
 // for an unpushed local commit), fetches HEAD from it, verifies the commit SHA matches target
 // byte-for-byte, and detaches HEAD at target.
 func (jr *jobRunner) fetchAndCheckoutBundle(ctx context.Context, checkoutDir, target string) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, jr.spec.GitBundleURL, nil)
+	if err := jr.fetchBundle(ctx, checkoutDir, target, jr.spec.GitBundleURL, jr.spec.ArtifactToken); err != nil {
+		return err
+	}
+	if out, err := runGit(ctx, checkoutDir, "checkout", "--force", "--detach", target); err != nil {
+		return fmt.Errorf("git checkout %s from bundle: %v (%s)", target, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func (jr *jobRunner) fetchBundle(ctx context.Context, checkoutDir, target, url, token string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return err
 	}
-	if jr.spec.ArtifactToken != "" {
-		req.Header.Set("Authorization", "Bearer "+jr.spec.ArtifactToken)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -1220,9 +1254,6 @@ func (jr *jobRunner) fetchAndCheckoutBundle(ctx context.Context, checkoutDir, ta
 	}
 	if !strings.EqualFold(strings.TrimSpace(string(fetchedSHA)), strings.TrimSpace(target)) {
 		return fmt.Errorf("git bundle HEAD %s does not match requested SHA %s", strings.TrimSpace(string(fetchedSHA)), target)
-	}
-	if out, err := runGit(ctx, checkoutDir, "checkout", "--force", "--detach", target); err != nil {
-		return fmt.Errorf("git checkout %s from bundle: %v (%s)", target, err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }

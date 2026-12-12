@@ -1,0 +1,1 @@
+ALTER TABLE `ci_jobs` ADD `merge_group` text DEFAULT '' NOT NULL;

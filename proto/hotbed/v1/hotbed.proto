@@ -9855,6 +9855,8 @@ message CIJob {
   string reused_from_job_id = 30;
   // Source run ID when this job's result was reused from a prior passing run of the same SHA.
   string reused_from_run_id = 31;
+  // Temporary checkout shared across branch checks. The run SHA stays pinned.
+  CIMergeGroup merge_group = 32;
 }
 
 message CIBlob {
@@ -9938,7 +9940,7 @@ message StartCIRunRequest {
   }];
   // Job keys to skip when materializing this run (repeatable, e.g. --exclude-job macos).
   repeated string exclude_jobs = 14 [(param) = {name: "exclude-job"}];
-  // Bypass source-based reuse of prior passing job results and run every job fresh.
+  // Run independently, bypassing branch batching and reuse of prior passing results.
   bool fresh = 15;
   // Optional git bundle for an unpushed local commit uploaded by the CLI.
   bytes local_git_bundle = 16;
@@ -10264,7 +10266,7 @@ message TriggerCIWorkflowRequest {
   }];
   // Additional job keys to exclude on this run (merged with the workflow's exclude_jobs).
   repeated string exclude_jobs = 11 [(param) = {name: "exclude-job"}];
-  // Bypass source-based reuse of prior passing job results and run every job fresh.
+  // Run independently, bypassing branch batching and reuse of prior passing results.
   bool fresh = 12;
   // Optional git bundle for an unpushed local commit uploaded by the CLI.
   bytes local_git_bundle = 13;
@@ -11151,4 +11153,28 @@ message CIFailureBridgeNotice {
   string job_id = 8;
   string job_name = 9;
   int32 attempt = 10;
+}
+
+message CIMergeGroup {
+  message Member {
+    string job_id = 1;
+    string ref = 2;
+    string sha = 3;
+  }
+  // The first member owns the command. All members retain their own checks.
+  repeated Member members = 1;
+  string base_sha = 2;
+  string tested_sha = 3;
+}
+
+// Passed only to the runner. Older runners require HOTBED_CI_JOB_SPEC and
+// therefore cannot accidentally execute a single head for a whole group.
+message CIMergeSpec {
+  message Bundle {
+    string url = 1;
+    string token = 2;
+  }
+  CIMergeGroup group = 1;
+  map<string, Bundle> bundles = 2;
+  string job_spec_base64 = 3;
 }

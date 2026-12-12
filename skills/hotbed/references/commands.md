@@ -1511,7 +1511,7 @@ Start a GitHub-compatible CI workflow run from a workflow YAML file.
 | `--keep-on-fail` |  | Preserve failed workspaces for live debugging via `hotbed shell` (default: true). |
 | `--keep-workspace` |  | Keep job workspaces alive even after passing. |
 | `--exclude-job` |  | Job keys to skip when materializing this run (repeatable, e.g. --exclude-job macos). |
-| `--fresh` |  | Bypass source-based reuse of prior passing job results and run every job fresh. |
+| `--fresh` |  | Run independently, bypassing branch batching and reuse of prior passing results. |
 
 ### `hotbed ci ls`
 
@@ -1650,7 +1650,7 @@ Trigger a new CI run from a registered workflow definition.
 | `--env` |  | Extra KEY=VALUE environment variables injected into every job. |
 | `--keep-workspace` |  | Keep job workspaces alive even after passing. |
 | `--exclude-job` |  | Additional job keys to exclude on this run (merged with the workflow's exclude_jobs). |
-| `--fresh` |  | Bypass source-based reuse of prior passing job results and run every job fresh. |
+| `--fresh` |  | Run independently, bypassing branch batching and reuse of prior passing results. |
 
 ### `hotbed ci unregister NAME`
 

@@ -1,4 +1,4 @@
-import { create } from "@bufbuild/protobuf";
+import { create, toJsonString } from "@bufbuild/protobuf";
 import type { ServiceImpl } from "@connectrpc/connect";
 import { isOrgAdminCaller } from "../auth.ts";
 import { evalExprValue, evalJobIf, type JobIfContext } from "../ci-expr.ts";
@@ -25,6 +25,7 @@ import {
 	sweepCIObjects,
 } from "../ci-gc.ts";
 import { signCIArtifactToken } from "../ci-artifacts-route.ts";
+import { currentMembers, mergeGroup, reserveCheck, splitChecks } from "../ci-merge.ts";
 import { estimateRunTiming, medianDurationMs } from "../ci-timing.ts";
 import {
 	DEFAULT_CI_JOB_TIMEOUT_MINUTES,
@@ -49,6 +50,9 @@ import {
 	CIAnnotationSchema,
 	CIBlobSchema,
 	CIJobSchema,
+	CIMergeGroupSchema,
+	CIMergeSpecSchema,
+	CIMergeSpec_BundleSchema,
 	CIPerfSummarySchema,
 	CIRerunMode,
 	CIRunDetailSchema,
@@ -361,7 +365,9 @@ export function createCIService(
 	} {
 		if (job.status === "completed") {
 			const dur = formatDurationShort(job.durationMs);
-			const durSuffix = dur ? ` in ${dur}` : "";
+			const durSuffix =
+				(dur ? ` in ${dur}` : "") +
+				(job.mergeGroup ? ` on merge ${mergeGroup(job)?.testedSha.slice(0, 8)}` : "");
 			if (job.conclusion === "success") {
 				if (job.reusedFromRunId) {
 					return {
@@ -1175,6 +1181,27 @@ export function createCIService(
 					: {}),
 			};
 			const specB64 = encodeBase64Utf8(JSON.stringify(specPayload));
+			let specEnv = `HOTBED_CI_JOB_SPEC=${specB64}`;
+			const group = mergeGroup(job);
+			if (group) {
+				const spec = create(CIMergeSpecSchema, { group, jobSpecBase64: specB64 });
+				for (const member of group.members) {
+					const source = ctrl.store.ci.getRun(ctrl.store.ci.getJob(member.jobId).runId);
+					if (!source.bundleObjectKey) continue;
+					if (!artifactBaseURL || !artifactSecret)
+						throw new Error("merge group requires CI artifact storage");
+					const safeRun = sanitizeKey(source.id);
+					const token = await signCIArtifactToken(
+						artifactSecret,
+						ctrl.clusterId,
+						safeRun,
+						ctrl.now() + 24 * 3600_000,
+					);
+					const url = new URL(`${safeRun}/${GIT_BUNDLE_ARTIFACT_NAME}`, artifactBaseURL).href;
+					spec.bundles[member.jobId] = create(CIMergeSpec_BundleSchema, { url, token });
+				}
+				specEnv = `HOTBED_CI_MERGE_SPEC=${toJsonString(CIMergeSpecSchema, spec)}`;
+			}
 
 			const execCmd = [
 				"if [ -x /run/hotbed-tools/hotbed-guestd ]; then exec /run/hotbed-tools/hotbed-guestd __ci-exec;",
@@ -1186,11 +1213,7 @@ export function createCIService(
 				workspaceId: w.id,
 				repo: baseImage ? "" : run.repo,
 				args: ["sh", "-c", execCmd],
-				env: [
-					`HOTBED_CI_JOB_SPEC=${specB64}`,
-					`HOTBED_CI_RUN_ID=${run.id}`,
-					`HOTBED_CI_JOB_ID=${job.id}`,
-				],
+				env: [specEnv, `HOTBED_CI_RUN_ID=${run.id}`, `HOTBED_CI_JOB_ID=${job.id}`],
 				description: `ci:${run.workflowName}/${job.name}`,
 				attached: false,
 				tty: TtyMode.OFF,
@@ -1204,7 +1227,13 @@ export function createCIService(
 						}
 					: {}),
 			});
+			if (group && currentMembers(ctrl.store.ci, job).length !== group.members.length)
+				throw new Error("merge group changed during placement");
 			const cmd = await ws.runCommandInternal(cmdReq);
+			if (group && !currentMembers(ctrl.store.ci, job).some((m) => m.id === job.id)) {
+				// Cancellation or a rerun won the race with placement.
+				throw new Error("merge group leader changed during launch");
+			}
 			ctrl.store.ci.updateJob(job.id, {
 				status: "running",
 				startedAt,
@@ -1240,6 +1269,13 @@ export function createCIService(
 					);
 				} catch {
 					// best effort cleanup
+				}
+			}
+			if (job.mergeGroup) {
+				const members = currentMembers(ctrl.store.ci, job);
+				if (!retryable || !members.some((m) => m.id === job.id)) {
+					splitChecks(ctrl.store.ci, members, msg);
+					return;
 				}
 			}
 			if (retryable) {
@@ -1457,6 +1493,16 @@ export function createCIService(
 			return parsedPlan;
 		};
 		for (const job of jobs) {
+			if (job.status === "queued" && job.mergeGroup) {
+				const leader = ctrl.store.ci.getJob(mergeGroup(job)!.members[0].jobId);
+				if (leader.mergeGroup !== job.mergeGroup || leader.status === "completed") {
+					// Another settle may already have delivered the result while
+					// this pass was archiving an earlier sibling's output.
+					const current = ctrl.store.ci.getJob(job.id);
+					if (current.status === "queued" && current.mergeGroup === job.mergeGroup)
+						splitChecks(ctrl.store.ci, [current], "merge group leader changed");
+				}
+			}
 			if (job.status === "running" && !job.commandId && !launching.has(job.id)) {
 				ctrl.store.ci.updateJob(job.id, { status: "queued" });
 				continue;
@@ -1559,15 +1605,54 @@ export function createCIService(
 			if (archived.envelope?.summary) {
 				patch.summary = archived.envelope.summary;
 			}
-			ctrl.store.ci.updateJob(job.id, patch);
-			if (conclusion === "failure") notifyFailure({ jobId: job.id });
+			const group = mergeGroup(job);
+			if (group) {
+				const members = currentMembers(ctrl.store.ci, job);
+				const leader = members.find((m) => m.id === job.id);
+				if (!leader || leader.commandId !== job.commandId) continue;
+				const result = archived.envelope;
+				const testedSha =
+					result?.job_id === job.id &&
+					result.run_id === run.id &&
+					result.attempt === job.attempt &&
+					result.sha &&
+					FULL_SHA_RE.test(result.sha)
+						? result.sha
+						: "";
+				const passed = Boolean(
+					testedSha &&
+					finished.state === CommandState.SUCCEEDED &&
+					result?.conclusion === "success",
+				);
+				ctrl.store.ci.recordMergeAttempt(
+					run,
+					{ ...job, ...patch, conclusion: passed ? "success" : "failure" },
+					testedSha,
+				);
+				if (members.length === group.members.length && passed) {
+					group.testedSha = testedSha;
+					patch.mergeGroup = toJsonString(CIMergeGroupSchema, group);
+					patch.startedAt = job.startedAt;
+					patch.nodeId = job.nodeId;
+					patch.summary = `Tested merge ${testedSha} of ${group.members.map((m) => m.ref).join(", ")}\n${patch.summary ?? ""}`;
+					for (const m of members) ctrl.store.ci.updateJob(m.id, patch);
+					for (const m of members) {
+						if (m.id !== job.id) scheduleGitHubSync(ctrl.store.ci.getRun(m.runId), [m.id]);
+					}
+				} else {
+					splitChecks(ctrl.store.ci, members, patch.errorMsg || "merge group did not pass intact");
+				}
+			} else {
+				ctrl.store.ci.updateJob(job.id, patch);
+				if (conclusion === "failure") notifyFailure({ jobId: job.id });
+			}
 			changedGitHubJobs.push(job.id);
 
 			// Release passed/skipped workspaces immediately; preserve failed workspaces when keep_on_fail is set for `hotbed shell` debugging!
 			const shouldKeep =
 				Boolean(job.keepWorkspace) ||
 				Boolean(run.keepWorkspace) ||
-				(conclusion === "failure" && Boolean(run.keepOnFail));
+				(!group && conclusion === "failure" && Boolean(run.keepOnFail));
 			if (job.workspaceId && !shouldKeep) {
 				const wsId = job.workspaceId;
 				const runSessionId = run.sessionId;
@@ -1786,7 +1871,7 @@ export function createCIService(
 		return true;
 	}
 
-	function dispatchRun(run: CIRunRow): boolean {
+	function dispatchRun(run: CIRunRow, candidates?: readonly CIRunRow[]): boolean {
 		// Dispatch queued DAG nodes whose `needs:` are now complete, paced asynchronously so DO alarms never block.
 		const updatedJobs = ctrl.store.ci.listJobs(run.id);
 		const nowForRetry = ctrl.now();
@@ -1822,6 +1907,18 @@ export function createCIService(
 			) {
 				continue;
 			}
+			if (
+				!reserveCheck(
+					ctrl.store.ci,
+					run,
+					job,
+					getDispatchPlan()?.jobs.get(job.jobKey),
+					nowForRetry,
+					(id) => launching.has(id) || (retryAfter.get(id) ?? 0) > nowForRetry,
+					candidates,
+				)
+			)
+				continue;
 			toLaunch.push(job);
 			runningCount++;
 		}
@@ -1976,7 +2073,7 @@ export function createCIService(
 					return diff !== 0 ? diff : a.createdAt - b.createdAt;
 				});
 				for (const run of remaining) {
-					if (dispatchRun(run)) break;
+					if (dispatchRun(run, remaining)) break;
 				}
 			}
 		} finally {
@@ -2088,6 +2185,7 @@ export function createCIService(
 			reusable: Boolean(row.reusable),
 			reusedFromJobId: row.reusedFromJobId,
 			reusedFromRunId: row.reusedFromRunId,
+			mergeGroup: mergeGroup(row),
 		});
 	}
 
@@ -2603,6 +2701,7 @@ export function createCIService(
 					specHash,
 					sha: normSha,
 					reusable: isClean ? 1 : 0,
+					mergeGroup: "",
 					reusedFromJobId: "",
 					reusedFromRunId: "",
 					startedAt: 0,
@@ -2699,7 +2798,11 @@ export function createCIService(
 			summary: "",
 			keepWorkspace: opts.keepWorkspace ? 1 : 0,
 			overridesJson: JSON.stringify(overrides),
+			logObjectKey: "",
+			logBytesRaw: 0,
+			logExpiresAt: 0,
 			reusable: run.clean && !hasBehaviorOverride ? 1 : 0,
+			mergeGroup: "",
 			reusedFromJobId: "",
 			reusedFromRunId: "",
 			startedAt: 0,
@@ -3467,8 +3570,13 @@ export function createCIService(
 			}
 
 			// 2. Live / ongoing job -> read fast streaming chunks directly from CommandDO!
-			if (job.commandId) {
-				const stream = await ctrl.commands.readOutputChunks(job.commandId, afterOff, maxBytes);
+			let commandId = job.commandId;
+			if (!commandId && job.mergeGroup && job.status === "queued") {
+				const owner = ctrl.store.ci.getJob(mergeGroup(job)!.members[0].jobId);
+				if (owner.mergeGroup === job.mergeGroup) commandId = owner.commandId;
+			}
+			if (commandId) {
+				const stream = await ctrl.commands.readOutputChunks(commandId, afterOff, maxBytes);
 				let total = 0;
 				const parts: Uint8Array[] = [];
 				let nextOff = afterOff;
