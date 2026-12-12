@@ -271,6 +271,7 @@ func TestSecondCommandInWorkspaceWaitsAndGetsAVMOfItsOwn(t *testing.T) {
 		t.Fatalf("Stop c1: %v", err)
 	}
 	waitForCommandState(t, eng, c2.Id, succeeded)
+	waitForVMRetireIdle(t, eng)
 
 	resolver.mu.Lock()
 	stops, boots := resolver.stopCount["ws-shared"], resolver.bootCount["ws-shared"]
@@ -284,6 +285,22 @@ func TestSecondCommandInWorkspaceWaitsAndGetsAVMOfItsOwn(t *testing.T) {
 	if got, _ := os.ReadFile(logPath); !strings.Contains(string(got), "SECOND_VM") {
 		t.Fatalf("cmd-2 log = %q, want SECOND_VM", got)
 	}
+}
+
+// waitForVMRetireIdle waits for any asynchronous retireOneVM goroutines
+// dispatched by Engine.step to finish.
+func waitForVMRetireIdle(t *testing.T, eng *Engine) {
+	t.Helper()
+	eventuallyTrue(t, "in-flight VM retirements finished", func() bool {
+		eng.mu.Lock()
+		defer eng.mu.Unlock()
+		for _, w := range eng.workspaces {
+			if w.vmRetiring {
+				return false
+			}
+		}
+		return true
+	})
 }
 
 // waitForCommandState steps eng until command id is in state want.
@@ -324,12 +341,14 @@ func TestFreshVMStopsAfterGraceAndEachCommandStopsItsVM(t *testing.T) {
 	}
 	*now = now.Add(2 * time.Second)
 	eng.step(ctx)
+	waitForVMRetireIdle(t, eng)
 	if n := stops(); n != 1 {
 		t.Fatalf("fresh ws-idle stopped %d times past freshVMGrace, want 1", n)
 	}
 	// A stopped VM is not stopped again.
 	*now = now.Add(time.Minute)
 	eng.step(ctx)
+	waitForVMRetireIdle(t, eng)
 	if n := stops(); n != 1 {
 		t.Fatalf("stopped ws-idle stopped %d times, want still 1", n)
 	}
@@ -341,6 +360,7 @@ func TestFreshVMStopsAfterGraceAndEachCommandStopsItsVM(t *testing.T) {
 		t.Fatalf("Exec: %v", err)
 	}
 	waitForCommandState(t, eng, cmd.Id, succeeded)
+	waitForVMRetireIdle(t, eng)
 	resolver.mu.Lock()
 	boots := resolver.bootCount["ws-idle"]
 	resolver.mu.Unlock()
@@ -399,6 +419,7 @@ func TestVMStopFailureReclaimsHostRAMAndRetries(t *testing.T) {
 	eng.mu.Unlock()
 
 	eng.step(ctx)
+	waitForVMRetireIdle(t, eng)
 	inner.mu.Lock()
 	calls := len(inner.reclaimCalls)
 	reclaimed := int64(0)
@@ -417,6 +438,7 @@ func TestVMStopFailureReclaimsHostRAMAndRetries(t *testing.T) {
 	resolver.mu.Unlock()
 	now = now.Add(30 * time.Second)
 	eng.step(ctx)
+	waitForVMRetireIdle(t, eng)
 	resolver.mu.Lock()
 	stops := resolver.stopCount["ws-stuck"]
 	resolver.mu.Unlock()
@@ -425,6 +447,7 @@ func TestVMStopFailureReclaimsHostRAMAndRetries(t *testing.T) {
 	}
 	now = now.Add(31 * time.Second)
 	eng.step(ctx)
+	waitForVMRetireIdle(t, eng)
 	resolver.mu.Lock()
 	stops = resolver.stopCount["ws-stuck"]
 	resolver.mu.Unlock()
@@ -567,6 +590,7 @@ func TestBenchCommandBootsItsVMOnTheMeasurementCPUs(t *testing.T) {
 		}
 		_, _ = eng.Stop(ctx, c.Id, "done")
 		eng.step(ctx)
+		waitForVMRetireIdle(t, eng)
 	}
 
 	seedTestVMWorkspace(t, eng, resolver, "ws-many", *now)
@@ -620,6 +644,7 @@ func TestMeasuredVMStopsBeforeAnotherMeasurement(t *testing.T) {
 	resolver.mu.Unlock()
 	*now = now.Add(61 * time.Second)
 	eng.step(ctx)
+	waitForVMRetireIdle(t, eng)
 	eng.step(ctx)
 	resolver.mu.Lock()
 	stops := resolver.stopCount["ws-a"]
@@ -677,6 +702,7 @@ func TestVMInUseIsNotStopped(t *testing.T) {
 	}
 	release()
 	eng.step(t.Context())
+	waitForVMRetireIdle(t, eng)
 	if n := stops(); n != 1 {
 		t.Fatalf("ws-use stopped %d times once let go, want 1", n)
 	}
@@ -751,6 +777,7 @@ func TestVMGoneDespiteStopErrorCountsAsStopped(t *testing.T) {
 	eng.mu.Unlock()
 
 	eng.step(t.Context())
+	waitForVMRetireIdle(t, eng)
 	eng.mu.Lock()
 	used, retryAt := eng.workspaces["ws-err"].vmUsed, eng.workspaces["ws-err"].vmRetryAt
 	eng.mu.Unlock()
@@ -791,6 +818,7 @@ func TestFailedWorkspaceVMStops(t *testing.T) {
 	eng.workspaces["ws-failed"].ws().State = failedWS
 	eng.mu.Unlock()
 	eng.step(t.Context())
+	waitForVMRetireIdle(t, eng)
 	resolver.mu.Lock()
 	stops := resolver.stopCount["ws-failed"]
 	resolver.mu.Unlock()
@@ -1328,6 +1356,7 @@ func TestWarmVMReusedAcrossCommandsWhenRAMPlentifulAndEvictedUnderPressure(t *te
 	// Past warmVMIdleTTL idle -> VM retires cleanly.
 	*now = now.Add(warmVMIdleTTL + time.Second)
 	eng.step(ctx)
+	waitForVMRetireIdle(t, eng)
 	if stops, _ := counts(); stops != 1 {
 		t.Fatalf("after warmVMIdleTTL idle: stops=%d, want 1", stops)
 	}
@@ -1349,6 +1378,7 @@ func TestWarmVMReusedAcrossCommandsWhenRAMPlentifulAndEvictedUnderPressure(t *te
 	eng.cfg.System.(*fake.System).Mem = sysinfo.Mem{Total: hostRAM, Available: hostRAM / 5}
 	eng.Sample()
 	eng.step(ctx)
+	waitForVMRetireIdle(t, eng)
 	if stops, _ := counts(); stops != 2 {
 		t.Fatalf("after host RAM tightened: stops=%d, want 2 (immediate eviction)", stops)
 	}
@@ -1447,7 +1477,83 @@ func TestWarmVMReusedOnMediumRAMHostLikeUbu1(t *testing.T) {
 	eng.cfg.System.(*fake.System).Mem = sysinfo.Mem{Total: hostRAM, Available: 6 << 30}
 	eng.Sample()
 	eng.step(ctx)
-	if stops, _ := counts(); stops != 1 {
-		t.Fatalf("after 24 GiB host tightened to 75%% used: stops=%d, want 1", stops)
+	eventuallyTrue(t, "ws-ubu1 warm VM evicted after host tightened to 75% used", func() bool {
+		stops, _ := counts()
+		return stops == 1
+	})
+}
+
+// A slow or hanging VM teardown (e.g., a 3-minute guest sync/shutdown before
+// base capture) must not freeze Engine.step() for other workspaces, nor allow a
+// new command on the retiring workspace to race Teardown (board #17038).
+func TestSlowRetireVMDoesNotBlockStepForOtherWorkspaces(t *testing.T) {
+	eng, resolver, _, now := newLifecycleTestEngine(t)
+	ctx := t.Context()
+	seedTestVMWorkspace(t, eng, resolver, "ws-slow-retire", *now)
+	seedTestVMWorkspace(t, eng, resolver, "ws-other", *now)
+
+	eng.mu.Lock()
+	eng.workspaces["ws-slow-retire"].vmUsed = true
+	eng.mu.Unlock()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enteredOnce sync.Once
+	resolver.mu.Lock()
+	resolver.onStop = func(id string) {
+		if id != "ws-slow-retire" {
+			return
+		}
+		enteredOnce.Do(func() {
+			close(entered)
+			<-release
+		})
 	}
+	resolver.mu.Unlock()
+
+	// Kick off retirement of ws-slow-retire. Engine.step must return promptly
+	// even while ws-slow-retire's Teardown is blocked.
+	stepDone := make(chan struct{})
+	go func() {
+		defer close(stepDone)
+		eng.step(ctx)
+	}()
+	select {
+	case <-stepDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Engine.step blocked on slow VM teardown of ws-slow-retire")
+	}
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ws-slow-retire never entered Teardown")
+	}
+
+	// A command queued on the retiring workspace itself must wait cleanly with
+	// an explicit reason rather than racing Teardown.
+	cSlow, err := eng.Exec(ctx, &pb.RunCommandRequest{
+		Id: "cmd-on-retiring", WorkspaceId: "ws-slow-retire", Args: []string{"/bin/sh", "-c", "echo AFTER_RETIRE"},
+	})
+	if err != nil {
+		t.Fatalf("Exec cSlow: %v", err)
+	}
+
+	// Meanwhile, another workspace must continue to admit and complete commands
+	// immediately while ws-slow-retire is still stuck in Teardown.
+	cOther, err := eng.Exec(ctx, &pb.RunCommandRequest{
+		Id: "cmd-on-other", WorkspaceId: "ws-other", Args: []string{"/bin/sh", "-c", "echo OTHER_OK"},
+	})
+	if err != nil {
+		t.Fatalf("Exec cOther: %v", err)
+	}
+	waitForCommandState(t, eng, cOther.Id, succeeded)
+
+	if cur, _ := eng.Command(cSlow.Id); cur.State != queued || cur.Reason != "waiting for its workspace: the VM an earlier command ran in is stopping" {
+		t.Fatalf("cmd-on-retiring while ws-slow-retire is stopping = %v (%q), want queued waiting for stopping VM", cur.State, cur.Reason)
+	}
+
+	// Unblock ws-slow-retire's teardown: its queued command must now boot a
+	// fresh VM and succeed.
+	close(release)
+	waitForCommandState(t, eng, cSlow.Id, succeeded)
 }

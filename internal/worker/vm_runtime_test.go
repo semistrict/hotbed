@@ -89,6 +89,12 @@ func (tr *trackingRuntime) Teardown(ctx context.Context, wsID string) error {
 	return nil
 }
 
+func (tr *trackingRuntime) tornCount(wsID string) int {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	return tr.torn[wsID]
+}
+
 func runGitTest(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 	cmd := exec.Command("git", args...)
@@ -331,9 +337,9 @@ func TestEngineWithGuestRuntimeEndToEnd(t *testing.T) {
 		t.Fatalf("host log missing guest output: %q", string(logBytes))
 	}
 	// Its VM stopped as it ended: the next command boots a new one.
-	if rt.torn[wsID] != 1 {
-		t.Fatalf("Teardown count after the command ended = %d, want 1", rt.torn[wsID])
-	}
+	eventuallyTrue(t, "Teardown count after command ended", func() bool {
+		return rt.tornCount(wsID) == 1
+	})
 
 	// 3b. A detached command runs in a terminal by default: it sees one,
 	// reads what hotbed send types, and its output reads settled.
@@ -492,8 +498,8 @@ func TestEngineWithGuestRuntimeEndToEnd(t *testing.T) {
 		t.Fatalf("ReleaseWorkspace: %v", err)
 	}
 	// One for each command's VM that ran, and one for the release.
-	if rt.torn[wsID] != 4 {
-		t.Fatalf("Teardown count after release = %d, want 4", rt.torn[wsID])
+	if n := rt.tornCount(wsID); n != 4 {
+		t.Fatalf("Teardown count after release = %d, want 4", n)
 	}
 }
 

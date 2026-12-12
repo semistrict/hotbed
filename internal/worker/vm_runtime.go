@@ -128,6 +128,9 @@ func (e *Engine) vmBlockerLocked(c *command, w *workspace) string {
 	if w.snapshotting {
 		return "waiting for its workspace: snapshotting workspace"
 	}
+	if w.vmRetiring {
+		return "waiting for its workspace: the VM an earlier command ran in is stopping"
+	}
 	if other := e.commandInVMLocked(w.ws().Id, c); other != nil {
 		wantBoot := e.vmBoot(c)
 		if !c.cmd().Bench && !w.vmMeasured && e.hasRunningServerInVMLocked(w.ws().Id, c) {
@@ -248,7 +251,7 @@ func (e *Engine) canKeepWarmLocked(w *workspace) bool {
 // when no command has run in it. Call with e.mu held.
 func (e *Engine) retireReasonLocked(w *workspace) string {
 	ws := w.ws()
-	if !e.usesRuntime(ws.Id) || (!vmWorkspaceSettled(w) && ws.State != failedWS) || w.releasing || w.forking {
+	if !e.usesRuntime(ws.Id) || (!vmWorkspaceSettled(w) && ws.State != failedWS) || w.releasing || w.forking || w.vmRetiring {
 		return ""
 	}
 	if !w.vmRetryAt.IsZero() && e.now().Before(w.vmRetryAt) {
@@ -318,66 +321,93 @@ func (e *Engine) retireVMs(ctx context.Context) {
 		e.mu.Lock()
 		why := e.retireReasonLocked(w)
 		forCapture := w.capturePending || w.promoteChecking || w.rec.CaptureBase
-		e.mu.Unlock()
 		if why == "" {
+			e.mu.Unlock()
 			w.vm.Unlock()
 			continue
 		}
-		stopTimeout := 30 * time.Second
-		if forCapture {
-			// Allow full guest /work ownership normalization + syscall.Sync()
-			// (SyncShutdownTimeout = 3m) plus poweroff and systemd unit cleanup,
-			// matching stopBuildVM.
-			stopTimeout = vm.DefaultSyncShutdownTimeout + 30*time.Second
+		// Run VM teardown in a tracked background goroutine while holding w.vm
+		// so a slow guest sync/shutdown (up to 3.5m for capture-eligible VMs)
+		// never freezes Engine.step() for other workspaces (board #17038).
+		w.vmRetiring = true
+		started := e.startBgLocked(func(bgCtx context.Context) {
+			retireCtx, cancel := context.WithCancel(bgCtx)
+			defer cancel()
+			stop := context.AfterFunc(ctx, cancel)
+			defer stop()
+			e.retireOneVM(retireCtx, w, wsID, why, forCapture, vmUp)
+		})
+		if !started {
+			w.vmRetiring = false
 		}
-		tctx, cancel := context.WithTimeout(ctx, stopTimeout)
-		var err error
-		if forCapture {
-			if capRT, ok := e.cfg.Runtime.(interface{ TeardownForCapture(context.Context, string) error }); ok {
-				err = capRT.TeardownForCapture(tctx, wsID)
-			} else {
-				err = e.cfg.Runtime.Teardown(tctx, wsID)
-			}
+		e.mu.Unlock()
+		if !started {
+			w.vm.Unlock()
+			return
+		}
+	}
+}
+
+// retireOneVM tears down a single workspace VM in the background while holding
+// w.vm exclusively, then clears w.vmRetiring and wakes Engine.step().
+func (e *Engine) retireOneVM(ctx context.Context, w *workspace, wsID, why string, forCapture bool, vmUp func(string) bool) {
+	defer w.vm.Unlock()
+	stopTimeout := 30 * time.Second
+	if forCapture {
+		// Allow full guest /work ownership normalization + syscall.Sync()
+		// (SyncShutdownTimeout = 3m) plus poweroff and systemd unit cleanup,
+		// matching stopBuildVM.
+		stopTimeout = vm.DefaultSyncShutdownTimeout + 30*time.Second
+	}
+	tctx, cancel := context.WithTimeout(ctx, stopTimeout)
+	var err error
+	if forCapture {
+		if capRT, ok := e.cfg.Runtime.(interface{ TeardownForCapture(context.Context, string) error }); ok {
+			err = capRT.TeardownForCapture(tctx, wsID)
 		} else {
 			err = e.cfg.Runtime.Teardown(tctx, wsID)
 		}
-		cancel()
-		teardownErr := err
-		if err != nil && !vmUp(wsID) {
-			// It is gone all the same (only its guest's sync failed): the
-			// next command boots a new one.
-			slog.Warn("workspace VM stopped with an error", "workspace", wsID, "why", why, "err", err)
-			err = nil
-		}
-		w.vm.Unlock()
-		if err != nil {
-			slog.Error("stop workspace VM", "workspace", wsID, "why", why, "err", err, "retryIn", time.Minute)
-			// Until it stops, at least give back the RAM it holds.
-			e.guest.reclaimIdleVM(ctx, wsID)
-			e.mu.Lock()
-			w.vmRetryAt = e.now().Add(time.Minute)
-			e.mu.Unlock()
-			continue
-		}
-		e.guest.forgetVMCgroup(wsID)
-		e.mu.Lock()
-		w.vmUsed, w.vmMeasured, w.vmBoot = false, false, unit.VMBoot{}
-		w.vmRetryAt = time.Time{}
-		if forCapture && teardownErr != nil {
-			// Never auto-capture a cell whose guest sync or /work ownership
-			// normalization failed (board 16443).
-			if w.capturePending || w.captureEphemeral {
-				slog.Warn("skipping auto-capture after VM teardown error", "workspace", wsID, "err", teardownErr)
-				w.capturePending = false
-				w.captureEphemeral = false
-			}
-		} else {
-			e.maybeStartCaptureLocked(w)
-		}
-		e.mu.Unlock()
-		slog.Info("stopped workspace VM", "workspace", wsID, "why", why)
-		e.stepSoon()
+	} else {
+		err = e.cfg.Runtime.Teardown(tctx, wsID)
 	}
+	cancel()
+	teardownErr := err
+	if err != nil && !vmUp(wsID) {
+		// It is gone all the same (only its guest's sync failed): the
+		// next command boots a new one.
+		slog.Warn("workspace VM stopped with an error", "workspace", wsID, "why", why, "err", err)
+		err = nil
+	}
+	if err != nil {
+		slog.Error("stop workspace VM", "workspace", wsID, "why", why, "err", err, "retryIn", time.Minute)
+		// Until it stops, at least give back the RAM it holds.
+		e.guest.reclaimIdleVM(ctx, wsID)
+		e.mu.Lock()
+		w.vmRetiring = false
+		w.vmRetryAt = e.now().Add(time.Minute)
+		e.mu.Unlock()
+		e.stepSoon()
+		return
+	}
+	e.guest.forgetVMCgroup(wsID)
+	e.mu.Lock()
+	w.vmRetiring = false
+	w.vmUsed, w.vmMeasured, w.vmBoot = false, false, unit.VMBoot{}
+	w.vmRetryAt = time.Time{}
+	if forCapture && teardownErr != nil {
+		// Never auto-capture a cell whose guest sync or /work ownership
+		// normalization failed (board 16443).
+		if w.capturePending || w.captureEphemeral {
+			slog.Warn("skipping auto-capture after VM teardown error", "workspace", wsID, "err", teardownErr)
+			w.capturePending = false
+			w.captureEphemeral = false
+		}
+	} else {
+		e.maybeStartCaptureLocked(w)
+	}
+	e.mu.Unlock()
+	slog.Info("stopped workspace VM", "workspace", wsID, "why", why)
+	e.stepSoon()
 }
 
 // resolveWorkspaceRuntime picks "vm", "cladefs", or "host" for a CreateWorkspaceRequest.

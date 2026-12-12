@@ -481,6 +481,9 @@ type workspace struct {
 	// vmUsed says a command has started in the workspace's current VM.
 	// Guarded by e.mu.
 	vmUsed bool
+	// vmRetiring says a background retireOneVM goroutine is currently stopping
+	// this workspace's VM while holding w.vm exclusively. Guarded by e.mu.
+	vmRetiring bool
 	// vmMeasured says a measurement started in the workspace's current VM,
 	// which runs in the measurement's slice, its vCPUs pinned to the
 	// measurement CPUs: it stops once nothing runs in it, a shell open in

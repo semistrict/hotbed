@@ -1958,12 +1958,15 @@ func TestRetireVMsSkipsAutoCaptureWhenTeardownForCaptureFails(t *testing.T) {
 
 	eng.retireVMs(ctx)
 
-	rt.mu.Lock()
-	calls := rt.teardownCalls
-	rt.mu.Unlock()
-	if calls != 1 {
-		t.Fatalf("TeardownForCapture calls = %d, want 1", calls)
-	}
+	eventuallyTrue(t, "TeardownForCapture completed and skipped auto-capture", func() bool {
+		rt.mu.Lock()
+		calls := rt.teardownCalls
+		rt.mu.Unlock()
+		eng.mu.Lock()
+		retiring := w.vmRetiring
+		eng.mu.Unlock()
+		return calls == 1 && !retiring
+	})
 	eng.mu.Lock()
 	pending := w.capturePending
 	capturing := w.capturing
