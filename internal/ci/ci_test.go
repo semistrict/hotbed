@@ -958,3 +958,56 @@ jobs:
 		t.Errorf("event_file_ok = %q", res.Outputs["event_file_ok"])
 	}
 }
+
+func TestExecuteJobGitHubToken(t *testing.T) {
+	workDir := t.TempDir()
+	wfYAML := `name: CI
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SECRET_TOK: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Verify token and masking
+        run: |
+          if [ "$GH_TOKEN" != "$SECRET_TOK" ]; then
+            echo "mismatch between github.token and secrets.GITHUB_TOKEN" >&2
+            exit 1
+          fi
+          printf '%s' "$GH_TOKEN" | wc -c | tr -d ' ' > token_len.txt
+          echo "leaked=$GH_TOKEN"
+          echo "expr_leaked=${{ github.token }}"
+`
+	const tok = "ghs_test_github_token_1234567890"
+	var stdout, stderr bytes.Buffer
+	res := ExecuteJob(t.Context(), JobSpec{
+		RunID:        "ci-gh-tok",
+		JobID:        "ci-gh-tok/check",
+		JobKey:       "check",
+		Attempt:      1,
+		Repo:         "cladefs",
+		GitHubRepo:   "semistrict/cladefs",
+		Ref:          "refs/pull/76/head",
+		Event:        "pull_request",
+		WorkflowYAML: wfYAML,
+		WorkDir:      workDir,
+		Secrets:      map[string]string{"GITHUB_TOKEN": tok},
+	}, &stdout, &stderr)
+	if res.Conclusion != "success" {
+		t.Fatalf("Conclusion = %q, err = %q\nstdout:\n%s\nstderr:\n%s", res.Conclusion, res.ErrorMsg, stdout.String(), stderr.String())
+	}
+	gotLen, err := os.ReadFile(filepath.Join(workDir, "token_len.txt"))
+	if err != nil {
+		t.Fatalf("read token_len.txt: %v", err)
+	}
+	if strings.TrimSpace(string(gotLen)) != "32" {
+		t.Fatalf("GH_TOKEN length = %q, want 32", strings.TrimSpace(string(gotLen)))
+	}
+	if strings.Contains(stdout.String(), tok) || strings.Contains(stderr.String(), tok) {
+		t.Fatalf("github.token leaked in output:\nstdout:\n%s\nstderr:\n%s", stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "leaked=***") || !strings.Contains(stdout.String(), "expr_leaked=***") {
+		t.Fatalf("expected masked token in stdout, got:\n%s", stdout.String())
+	}
+}

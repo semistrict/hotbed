@@ -1032,6 +1032,57 @@ export function createCIService(
 		return {};
 	}
 
+	async function resolveJobGitHubToken(
+		run: CIRunRow,
+		repoUrl: string,
+		runEnv: Record<string, string>,
+	): Promise<string> {
+		// Never expose org or installation tokens to untrusted fork pull requests.
+		if (runEnv.GITHUB_PR_IS_FORK === "true") return "";
+		if (run.webhookId) {
+			try {
+				const webhook = ctrl.store.ci.tryGetWebhook?.(run.webhookId);
+				if (webhook) {
+					const auth = await resolveWebhookApiAuth(webhook, { preferApp: true });
+					if (auth?.token) return auth.token;
+				}
+			} catch {
+				// Fall through to repo webhook / org git credential lookup.
+			}
+		}
+		const parsed = parseGitHubOwnerRepo(run.githubRepo || repoUrl);
+		if (!parsed) return "";
+		// Prefer a short-lived GitHub App installation token if a webhook for this
+		// repo has one configured, then fall back to stored org git credentials.
+		try {
+			const webhooks = ctrl.store.ci.listWebhooks?.(run.project) ?? [];
+			for (const wh of webhooks) {
+				if (!wh.appId || !wh.appInstallationId || !wh.appPrivateKeyPem) continue;
+				const whParsed = parseGitHubOwnerRepo(wh.githubRepo, wh.githubHost || "github.com");
+				if (
+					whParsed &&
+					whParsed.host === parsed.host &&
+					whParsed.fullName.toLowerCase() === parsed.fullName.toLowerCase()
+				) {
+					try {
+						const auth = await resolveWebhookApiAuth(wh, { preferApp: true });
+						if (auth?.token) return auth.token;
+					} catch {
+						// Try next webhook or org git credential.
+					}
+				}
+			}
+		} catch {
+			// Fall through to org git credential lookup.
+		}
+		try {
+			const cred = await resolveGitHubApiToken(ctrl, parsed.host, parsed.owner, parsed.repo);
+			return cred.token;
+		} catch {
+			return "";
+		}
+	}
+
 	async function launchJob(run: CIRunRow, job: CIJobRow): Promise<void> {
 		const startedAt = ctrl.now();
 		pruneStaleLaunching(startedAt);
@@ -1092,6 +1143,7 @@ export function createCIService(
 			}
 
 			const eventPayload = buildEventPayload(run, runEnv);
+			const githubToken = await resolveJobGitHubToken(run, repoUrl, runEnv);
 			const specPayload = {
 				run_id: run.id,
 				job_id: job.id,
@@ -1111,6 +1163,7 @@ export function createCIService(
 				needs: needsPayload,
 				extra_env: { ...runEnv, ...overrides.extraEnv },
 				step_overrides: overrides.stepOverrides ?? {},
+				...(githubToken ? { secrets: { GITHUB_TOKEN: githubToken } } : {}),
 				...(artifactBaseURL
 					? {
 							artifact_base_url: artifactBaseURL,
@@ -3142,6 +3195,7 @@ export function createCIService(
 							GITHUB_PR_NUMBER: String(prNumber),
 							GITHUB_EVENT_ACTION: action,
 							GITHUB_PR_DRAFT: pr?.draft ? "true" : "false",
+							GITHUB_PR_IS_FORK: isFork ? "true" : "false",
 						},
 						hasCustomEnv: false,
 						keepOnFail: Boolean(wf.keepOnFail),

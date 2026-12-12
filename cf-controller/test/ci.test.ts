@@ -2065,4 +2065,164 @@ describe("CI multi-run fairness & global concurrency", () => {
 			commandId: "cmd-recovered",
 		});
 	});
+
+	it("injects GITHUB_TOKEN into CI job spec secrets for trusted runs and omits it for fork PRs (board #17232)", async () => {
+		const runNormal: CIRunRow = {
+			id: "ci-tok-normal",
+			project: "cladefs",
+			repo: "cladefs",
+			workflowName: "CI",
+			workflowFile: ".github/workflows/ci.yml",
+			workflowYaml:
+				"name: CI\njobs:\n  fwd:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+			ref: "refs/pull/76/head",
+			sha: "9c8f719fc376",
+			treeSha: "",
+			event: "pull_request",
+			actor: "ramon",
+			status: "running",
+			conclusion: "",
+			sessionId: "sess-tok-normal",
+			keepWorkspace: 0,
+			keepOnFail: 0,
+			extraEnvJson: JSON.stringify({ GITHUB_PR_IS_FORK: "false" }),
+			bundleObjectKey: "",
+			fresh: 0,
+			webhookId: "",
+			githubRepo: "semistrict/cladefs",
+			githubPrNumber: 76,
+			githubDeliveryId: "",
+			clean: 1,
+			startedAt: 1000,
+			endedAt: 0,
+			durationMs: 0,
+			createdAt: 1000,
+		};
+		const runFork: CIRunRow = {
+			...runNormal,
+			id: "ci-tok-fork",
+			sessionId: "sess-tok-fork",
+			extraEnvJson: JSON.stringify({ GITHUB_PR_IS_FORK: "true" }),
+		};
+		const runs = [runNormal, runFork];
+		const baseJob: CIJobRow = {
+			id: "ci-tok-normal/fwd",
+			runId: "ci-tok-normal",
+			jobKey: "fwd",
+			name: "firecracker-forward",
+			attempt: 1,
+			layer: 0,
+			status: "queued",
+			conclusion: "",
+			runsOn: "ubuntu-latest",
+			needsJson: "[]",
+			matrixJson: "{}",
+			workspaceId: "",
+			commandId: "",
+			nodeId: "",
+			outputsJson: "{}",
+			stepsJson: "[]",
+			annotationsJson: "[]",
+			summary: "",
+			logObjectKey: "",
+			logBytesRaw: 0,
+			logExpiresAt: 0,
+			keepWorkspace: 0,
+			overridesJson: "{}",
+			githubCheckRunId: "",
+			specHash: "",
+			sha: "9c8f719fc376",
+			reusable: 1,
+			reusedFromJobId: "",
+			reusedFromRunId: "",
+			startedAt: 0,
+			endedAt: 0,
+			durationMs: 0,
+			errorMsg: "",
+		};
+		const jobMap = new Map<string, CIJobRow>([
+			["ci-tok-normal/fwd", { ...baseJob }],
+			["ci-tok-fork/fwd", { ...baseJob, id: "ci-tok-fork/fwd", runId: "ci-tok-fork" }],
+		]);
+
+		const pending: Promise<unknown>[] = [];
+		const launchedSpecs = new Map<string, Record<string, unknown>>();
+		const ctrl = {
+			orgId: "default",
+			clusterId: "cluster-1",
+			now: () => 2000,
+			waitUntil: (p: Promise<unknown>) => pending.push(p),
+			scheduleAlarm: () => {},
+			store: {
+				meta: { get: () => undefined },
+				projects: {
+					tryGet: () => ({
+						name: "cladefs",
+						repos: [{ name: "cladefs", url: "https://github.com/semistrict/cladefs.git" }],
+					}),
+				},
+				gitCredentials: {
+					byHost: (host: string) =>
+						host === "github.com"
+							? [
+									{
+										cred: {
+											name: "github",
+											host: "github.com",
+											apiUrl: "",
+											repos: ["semistrict/*"],
+										},
+										secret: { token: "ghs_org_token_secret" },
+									},
+								]
+							: [],
+				},
+				ci: {
+					dueWorkflows: () => [],
+					activeRuns: () => runs,
+					getRun: (id: string) => runs.find((r) => r.id === id)!,
+					updateRun: () => {},
+					listJobs: (runId: string) => [...jobMap.values()].filter((j) => j.runId === runId),
+					updateJob: (id: string, patch: Partial<CIJobRow>) => {
+						Object.assign(jobMap.get(id)!, patch);
+					},
+					runningJobs: () => [...jobMap.values()].filter((j) => j.status === "running"),
+					recentCompletedJobCommandIds: () => [],
+					listRunBlobs: () => [],
+					listRunJobCounts: () => new Map(),
+					recentCompletedRunDurations: () => [],
+					recentCompletedJobDurations: () => [],
+					listWebhooks: () => [],
+				},
+				fleet: { get: () => undefined, list: () => [] },
+				commands: { finished: () => undefined },
+				sessions: { touch: () => {}, start: () => {} },
+				workspaces: { get: (wsId: string) => ({ id: wsId, session: `sess-${wsId}` }) },
+				secrets: { valuesForProject: () => ({}) },
+				daemonLogs: { log: () => {} },
+			},
+		} as unknown as ControllerContext;
+
+		const ws = {
+			createWhenFree: async () => ({ id: `ws-${launchedSpecs.size + 1}`, nodeId: "ubu1" }),
+			runCommandInternal: async (req: { env?: string[] }) => {
+				const specEnv = (req.env ?? []).find((e) => e.startsWith("HOTBED_CI_JOB_SPEC=")) ?? "";
+				const spec = JSON.parse(atob(specEnv.slice("HOTBED_CI_JOB_SPEC=".length))) as Record<
+					string,
+					unknown
+				>;
+				launchedSpecs.set(String(spec.job_id), spec);
+				return { id: `cmd-${launchedSpecs.size}` };
+			},
+		} as unknown as WorkspaceHelpers;
+
+		const { runner } = createCIService(ctrl, ws, undefined);
+		await runner.tickCI();
+		await Promise.all(pending.splice(0));
+
+		expect(launchedSpecs.get("ci-tok-normal/fwd")?.secrets).toEqual({
+			GITHUB_TOKEN: "ghs_org_token_secret",
+		});
+		expect(launchedSpecs.get("ci-tok-fork/fwd")?.secrets).toBeUndefined();
+	});
 });

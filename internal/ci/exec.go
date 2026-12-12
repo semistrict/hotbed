@@ -286,6 +286,7 @@ func ExecuteJob(ctx context.Context, spec JobSpec, stdout, stderr io.Writer) Job
 			"workflow":   wf.Name,
 			"run_id":     spec.RunID,
 			"workspace":  workDir,
+			"token":      spec.Secrets["GITHUB_TOKEN"],
 		},
 		"runner": map[string]any{
 			"os":         runnerOS(),
