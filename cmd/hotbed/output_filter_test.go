@@ -155,6 +155,40 @@ func TestRunWarnsOfAFilterInsideTheCommand(t *testing.T) {
 	}
 }
 
+func TestWarnCrossNodePlacement(t *testing.T) {
+	t.Parallel()
+	ws := &pb.Workspace{
+		Id:   "j3wuttqh",
+		Node: "ubu2",
+		Placement: &pb.PlacementDecision{
+			NodeId:   "n2",
+			Hostname: "ubu2",
+			Candidates: []*pb.PlacementCandidate{
+				{NodeId: "n1", Hostname: "ubu1", Mine: true, Chosen: false},
+				{NodeId: "n2", Hostname: "ubu2", Mine: false, Chosen: true},
+			},
+		},
+	}
+	var buf strings.Builder
+	warnCrossNodePlacement(&buf, ws, false)
+	if got := buf.String(); !strings.Contains(got, "fresh workspace j3wuttqh on ubu2") || !strings.Contains(got, "ubu1") {
+		t.Fatalf("warnCrossNodePlacement = %q, want warning naming j3wuttqh, ubu2, and ubu1", got)
+	}
+	// Explicit --fresh/--fork/-w suppresses the warning.
+	buf.Reset()
+	warnCrossNodePlacement(&buf, ws, true)
+	if buf.Len() != 0 {
+		t.Fatalf("explicitFresh=true should not warn, got %q", buf.String())
+	}
+	// Reusing an existing workspace on the chosen node does not warn.
+	ws.Placement.Candidates[1].Mine = true
+	buf.Reset()
+	warnCrossNodePlacement(&buf, ws, false)
+	if buf.Len() != 0 {
+		t.Fatalf("chosenMine=true should not warn, got %q", buf.String())
+	}
+}
+
 // A filter that cannot be applied is refused before anything runs.
 func TestRunRefusesAFilterItCannotApply(t *testing.T) {
 	t.Parallel()

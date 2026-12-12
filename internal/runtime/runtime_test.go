@@ -210,11 +210,42 @@ func (o *oomVMResolver) EnsureVM(ctx context.Context, wsID string, _ unit.VMBoot
 	return o.fakeResolver.EnsureVM(ctx, wsID, unit.VMBoot{})
 }
 
-func (o *oomVMResolver) VMExit(_ context.Context, wsID string) (unit.VMExit, bool) {
+func (o *oomVMResolver) VMExit(ctx context.Context, wsID string) (unit.VMExit, bool) {
+	if ctx.Err() != nil {
+		return unit.VMExit{}, false
+	}
 	if wsID == "ws-oom" {
 		return unit.VMExit{Signal: 9, Result: "oom-kill", OOMKilled: true}, true
 	}
 	return unit.VMExit{}, false
+}
+
+// TestGuestRuntimeStatusManyDetectsOOMAfterGuestDeadlineExceeded guards against
+// #17032: when guestd's vsock StatusMany hangs until the caller's 3s deadline
+// expires (e.g. host OOM-killed Firecracker), vmExit must NOT inherit the
+// expired context or the command stays "running" forever until hotbed stop.
+func TestGuestRuntimeStatusManyDetectsOOMAfterGuestDeadlineExceeded(t *testing.T) {
+	// A dialer that blocks until ctx expires, mimicking a wedged/dead vsock
+	// after Firecracker is killed.
+	hangingClient := guestd.NewClient(func(ctx context.Context, _ uint32) (net.Conn, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	base := &fakeResolver{clients: map[string]*guestd.Client{"ws-oom": hangingClient}}
+	res := &oomVMResolver{fakeResolver: base}
+	rt := runtime.NewGuestRuntime(res)
+
+	shortCtx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+
+	got, err := rt.StatusMany(shortCtx, "ws-oom", []string{"cmd-oom"})
+	if err != nil {
+		t.Fatalf("StatusMany after guestd timeout returned err = %v, want VMExit OOMKilled", err)
+	}
+	st, ok := got["cmd-oom"]
+	if !ok || !st.Exited || st.VMExit == nil || !st.VMExit.OOMKilled {
+		t.Fatalf("StatusMany = %+v, want Exited with VMExit.OOMKilled=true", st)
+	}
 }
 
 type fakeGuestHandler struct {

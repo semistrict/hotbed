@@ -147,6 +147,15 @@ func TestEmbeddedFiltersFindsPipesToFilteringPrograms(t *testing.T) {
 		{[]string{"bash", "-c", "make || grep -r x ."}, nil},
 		{[]string{"bash", "-c", "make 2>&1 | tee build.log"}, nil},
 		{[]string{"bash", "-c", "grep FAIL log.txt"}, nil},
+		// Internal script logic (variable capture, conditions, quiet checks,
+		// process substitution, file redirects) must not trigger false positives (#17034).
+		{[]string{"bash", "-c", `VAR=$(ls -t | head -n 1); echo "$VAR"`}, nil},
+		{[]string{"bash", "-c", `if ! cat foo | grep -q "PyRuntime"; then echo missing; fi`}, nil},
+		{[]string{"bash", "-c", `cmd | grep -iq pattern && echo ok`}, nil},
+		{[]string{"bash", "-c", `diff <(sort a | grep x) <(sort b | head -5)`}, nil},
+		{[]string{"bash", "-c", `make 2>&1 | grep WARN > warns.log`}, nil},
+		// Still warns on top-level output pipes inside an if body.
+		{[]string{"bash", "-c", `if true; then make 2>&1 | tail -n 20; fi`}, []string{"tail"}},
 		// Not a shell script.
 		{[]string{"cargo", "test", "|", "grep", "x"}, nil},
 		{[]string{"bash", "script.sh"}, nil},

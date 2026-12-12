@@ -172,34 +172,100 @@ func EmbeddedFilters(args []string) []string {
 		tool string
 	}
 	var tools []found
-	shsyntax.Walk(f, func(n shsyntax.Node) bool {
-		b, ok := n.(*shsyntax.BinaryCmd)
-		if !ok || b.Op != shsyntax.Pipe && b.Op != shsyntax.PipeAll {
+	var walk func(n shsyntax.Node)
+	walk = func(n shsyntax.Node) {
+		if n == nil {
+			return
+		}
+		shsyntax.Walk(n, func(cur shsyntax.Node) bool {
+			switch x := cur.(type) {
+			case *shsyntax.CmdSubst, *shsyntax.ProcSubst:
+				// Variable capture ($(... | head -n 1)) and process substitution
+				// (<(... | grep ...)) are internal script logic, not discarding stdout (#17034).
+				return false
+			case *shsyntax.IfClause:
+				// Skip x.Cond (e.g. `if cmd | grep -q pat; then ...`), still inspect body/else.
+				for _, s := range x.Then {
+					walk(s)
+				}
+				if x.Else != nil {
+					walk(x.Else)
+				}
+				return false
+			case *shsyntax.WhileClause:
+				// Skip x.Cond, still inspect loop body.
+				for _, s := range x.Do {
+					walk(s)
+				}
+				return false
+			case *shsyntax.BinaryCmd:
+				if x.Op != shsyntax.Pipe && x.Op != shsyntax.PipeAll {
+					return true
+				}
+				// What is piped to: the first command of the right side (in
+				// a | b | c, each pipe's own right side; the parser nests them).
+				to := x.Y
+				for {
+					inner, ok := to.Cmd.(*shsyntax.BinaryCmd)
+					if !ok || inner.Op != shsyntax.Pipe && inner.Op != shsyntax.PipeAll {
+						break
+					}
+					to = inner.X
+				}
+				if hasStdoutRedirect(to.Redirs) {
+					return true
+				}
+				if call, ok := to.Cmd.(*shsyntax.CallExpr); ok && len(call.Args) > 0 {
+					tool := path.Base(call.Args[0].Lit())
+					if filterTools[tool] && !isQuietFilterCall(tool, call.Args[1:]) {
+						tools = append(tools, found{call.Args[0].Pos().Offset(), tool})
+					}
+				}
+				return true
+			}
 			return true
-		}
-		// What is piped to: the first command of the right side (in
-		// a | b | c, each pipe's own right side; the parser nests them).
-		to := b.Y
-		for {
-			inner, ok := to.Cmd.(*shsyntax.BinaryCmd)
-			if !ok || inner.Op != shsyntax.Pipe && inner.Op != shsyntax.PipeAll {
-				break
-			}
-			to = inner.X
-		}
-		if call, ok := to.Cmd.(*shsyntax.CallExpr); ok && len(call.Args) > 0 {
-			if tool := path.Base(call.Args[0].Lit()); filterTools[tool] {
-				tools = append(tools, found{call.Args[0].Pos().Offset(), tool})
-			}
-		}
-		return true
-	})
+		})
+	}
+	walk(f)
 	slices.SortFunc(tools, func(a, b found) int { return cmp.Compare(a.at, b.at) })
 	var names []string
 	for _, t := range slices.CompactFunc(tools, func(a, b found) bool { return a.at == b.at }) {
 		names = append(names, t.tool)
 	}
 	return names
+}
+
+func hasStdoutRedirect(redirs []*shsyntax.Redirect) bool {
+	for _, r := range redirs {
+		switch r.Op {
+		case shsyntax.RdrOut, shsyntax.AppOut, shsyntax.ClbOut, shsyntax.RdrAll, shsyntax.AppAll:
+			if r.N == nil || r.N.Value == "1" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isQuietFilterCall(tool string, args []*shsyntax.Word) bool {
+	switch tool {
+	case "grep", "egrep", "fgrep", "rg":
+	default:
+		return false
+	}
+	for _, w := range args {
+		lit := w.Lit()
+		if lit == "--" {
+			return false
+		}
+		if lit == "--quiet" || lit == "--silent" {
+			return true
+		}
+		if strings.HasPrefix(lit, "-") && !strings.HasPrefix(lit, "--") && strings.Contains(lit[1:], "q") {
+			return true
+		}
+	}
+	return false
 }
 
 // shellScript is the script of a command that runs one in a shell:

@@ -123,7 +123,14 @@ type VMExitReporter interface {
 
 func (g *GuestRuntime) vmExit(ctx context.Context, wsID string) (unit.VMExit, bool) {
 	if r, ok := g.vms.(VMExitReporter); ok {
-		return r.VMExit(ctx, wsID)
+		// The failed guestd RPC that led here (e.g. a 3s vsock StatusMany call
+		// against an OOM-killed or wedged VM) has often already consumed ctx's
+		// deadline. Detach from that expired deadline with a fresh bounded
+		// timeout so host-side VM status inspection still succeeds immediately
+		// instead of failing with DeadlineExceeded on every poll tick (#17032).
+		exitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+		return r.VMExit(exitCtx, wsID)
 	}
 	return unit.VMExit{}, false
 }

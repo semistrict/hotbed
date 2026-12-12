@@ -163,6 +163,33 @@ func (p placementFlags) warnPinned(stderr io.Writer) {
 	}
 }
 
+// warnCrossNodePlacement warns when a session that already holds a workspace on
+// another node is placed into a fresh workspace elsewhere (e.g. because the
+// original node was busy/held), so callers know untracked/gitignored build
+// artifacts and system-level installs won't be present (#17033).
+func warnCrossNodePlacement(stderr io.Writer, ws *pb.Workspace, explicitFresh bool) {
+	if explicitFresh || ws == nil || ws.GetPlacement() == nil {
+		return
+	}
+	var chosenMine bool
+	var otherNodes []string
+	for _, c := range ws.GetPlacement().GetCandidates() {
+		if c.GetChosen() {
+			chosenMine = c.GetMine()
+			continue
+		}
+		if c.GetMine() && c.GetHostname() != "" {
+			otherNodes = append(otherNodes, c.GetHostname())
+		}
+	}
+	if chosenMine || len(otherNodes) == 0 {
+		return
+	}
+	others := strings.Join(otherNodes, ", ")
+	fmt.Fprintf(stderr, "hotbed: warning: placed in a fresh workspace %s on %s (session already has a workspace on %s); untracked/gitignored build outputs and installed packages from %s are not carried over — pass -w WORKSPACE_ID (see `hotbed session status`) to reuse it\n",
+		ws.GetId(), ws.GetNode(), others, others)
+}
+
 // placement is where a run of req may go, and what it needs there.
 func (p placementFlags) placement(req *pb.RunCommandRequest) *pb.Placement {
 	runtime := p.Runtime
@@ -462,6 +489,7 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 			WithSuggestion("hotbed session status lists the session's workspaces")
 	}
 	c.warnPinned(d.stderr)
+	warnCrossNodePlacement(d.stderr, ws, c.Fork || c.Fresh || c.Workspace != "")
 	req.Placement = ws.Placement
 	if req.Placement == nil {
 		req.Placement = &pb.PlacementDecision{
