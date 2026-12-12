@@ -17,6 +17,7 @@ import (
 	"github.com/semistrict/hotbed/internal/cmdlog"
 	"github.com/semistrict/hotbed/internal/runtime"
 	"github.com/semistrict/hotbed/internal/unit"
+	"github.com/semistrict/hotbed/internal/vm"
 )
 
 // commandExecutor runs the engine's commands, and reads and controls them,
@@ -222,10 +223,14 @@ func (u unitExecutor) StartShell(ctx context.Context, s unit.Spec, sio unit.Shel
 // reads as not loaded, and nothing it asks of rt for it boots a VM.
 type guestExecutor struct {
 	rt runtime.WorkspaceRuntime
-	// host reads the memory of the systemd units that run the VMs
-	// themselves (hotbed-vm-<id>), and pushes it to swap; nil where VMs
-	// are not systemd units (machined's).
+	// host reads the memory of the host cgroups that run the VMs themselves
+	// (machined's /sys/fs/cgroup/machined-vms/machined-vm-hotbed-vm-<id>-* or
+	// legacy systemd hotbed-vm-<id> units), and pushes idle/paused memory to swap.
 	host Units
+	// cgroupRoot and machinedCgroupBase locate machined's direct VM cgroups
+	// under /sys/fs/cgroup/machined-vms; overridable in tests.
+	cgroupRoot         string
+	machinedCgroupBase string
 	// isVMQuiescent reports whether nothing runs in a VM now, so all its
 	// host memory above vmHostMinResidentBytes may go to swap.
 	isVMQuiescent func(target string) bool
@@ -256,14 +261,16 @@ type rtCmd struct {
 func newGuestExecutor(ctx context.Context, rt runtime.WorkspaceRuntime, host Units, uid, gid int) *guestExecutor {
 	pumpCtx, stop := context.WithCancel(ctx)
 	return &guestExecutor{
-		rt:        rt,
-		host:      host,
-		uid:       uid,
-		gid:       gid,
-		pumpCtx:   pumpCtx,
-		stopPumps: stop,
-		cmds:      map[string]*rtCmd{},
-		vmCgroups: map[string]string{},
+		rt:                 rt,
+		host:               host,
+		cgroupRoot:         "/sys/fs/cgroup",
+		machinedCgroupBase: vm.DefaultLinuxMachinedCgroupBase,
+		uid:                uid,
+		gid:                gid,
+		pumpCtx:            pumpCtx,
+		stopPumps:          stop,
+		cmds:               map[string]*rtCmd{},
+		vmCgroups:          map[string]string{},
 	}
 }
 
@@ -599,8 +606,9 @@ func (g *guestExecutor) Wait(ctx context.Context, r cmdRef) error {
 	}
 }
 
-// vmCgroup is the host cgroup of the systemd unit running target's VM, or
-// "" where there is none.
+// vmCgroup is the host cgroup path (relative to /sys/fs/cgroup) of target's
+// VM, checking machined's direct VM cgroup tree first and falling back to a
+// legacy systemd hotbed-vm-<id> unit.
 func (g *guestExecutor) vmCgroup(ctx context.Context, wsID string) string {
 	if g.host == nil || wsID == "" {
 		return ""
@@ -611,6 +619,12 @@ func (g *guestExecutor) vmCgroup(ctx context.Context, wsID string) string {
 	if cg != "" {
 		return cg
 	}
+	if cg := g.findMachinedVMCgroup(wsID); cg != "" {
+		g.mu.Lock()
+		g.vmCgroups[wsID] = cg
+		g.mu.Unlock()
+		return cg
+	}
 	st, err := g.host.Status(ctx, "hotbed-vm-"+wsID)
 	if err != nil || !st.Loaded || st.Cgroup == "" {
 		return ""
@@ -619,6 +633,37 @@ func (g *guestExecutor) vmCgroup(ctx context.Context, wsID string) string {
 	g.vmCgroups[wsID] = st.Cgroup
 	g.mu.Unlock()
 	return st.Cgroup
+}
+
+// findMachinedVMCgroup looks up machined's direct VM cgroup directory
+// (<machinedCgroupBase>/machined-vm-hotbed-vm-<wsID>-<pid>-<seq>) and returns
+// its path relative to cgroupRoot (e.g. "/machined-vms/machined-vm-...").
+func (g *guestExecutor) findMachinedVMCgroup(wsID string) string {
+	if g.machinedCgroupBase == "" || g.cgroupRoot == "" {
+		return ""
+	}
+	entries, err := os.ReadDir(g.machinedCgroupBase)
+	if err != nil {
+		return ""
+	}
+	prefix := "machined-vm-hotbed-vm-" + wsID + "-"
+	relBase, err := filepath.Rel(g.cgroupRoot, g.machinedCgroupBase)
+	if err != nil || strings.HasPrefix(relBase, "..") {
+		return ""
+	}
+	var fallback string
+	for _, ent := range entries {
+		if !ent.IsDir() || !strings.HasPrefix(ent.Name(), prefix) {
+			continue
+		}
+		rel := "/" + filepath.ToSlash(filepath.Join(relBase, ent.Name()))
+		procs, err := os.ReadFile(filepath.Join(g.machinedCgroupBase, ent.Name(), "cgroup.procs"))
+		if err == nil && strings.TrimSpace(string(procs)) != "" {
+			return rel
+		}
+		fallback = rel
+	}
+	return fallback
 }
 
 func (g *guestExecutor) forgetVMCgroup(wsID string) {

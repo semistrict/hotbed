@@ -1565,3 +1565,94 @@ func TestVMAdjustedMemorySurfacesHostSwap(t *testing.T) {
 		t.Fatalf("vmAdjustedMemory Swap = %d, want %d (hostMem.Swap / nLive)", got.Swap, wantSwap)
 	}
 }
+
+type strictMemUnits struct {
+	*hostVMReclaimUnits
+}
+
+func (s strictMemUnits) Memory(cg string) (unit.MemoryUse, error) {
+	s.mu.Lock()
+	m, ok := s.vmMem[cg]
+	s.mu.Unlock()
+	if !ok {
+		return unit.MemoryUse{}, os.ErrNotExist
+	}
+	return m, nil
+}
+
+// Board 14974: machined places Firecracker VMs in direct cgroups under
+// /sys/fs/cgroup/machined-vms/machined-vm-hotbed-vm-<wsID>-<pid>-<seq> rather
+// than systemd hotbed-vm-<wsID> units. guestExecutor must discover those
+// cgroups so host VM memory/swap accounting and reclaim work on machined nodes.
+func TestGuestExecutorDiscoversMachinedVMCgroup(t *testing.T) {
+	cgRoot := t.TempDir()
+	machinedBase := filepath.Join(cgRoot, "machined-vms")
+	cg1Name := "machined-vm-hotbed-vm-ws-mac1-2113456-941"
+	cg1Dir := filepath.Join(machinedBase, cg1Name)
+	if err := os.MkdirAll(cg1Dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cg1Dir, "cgroup.procs"), []byte("2631993\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cg1Rel := "/machined-vms/" + cg1Name
+
+	inner := &hostVMReclaimUnits{
+		Units: &fake.Units{},
+		// No systemd unit for hotbed-vm-ws-mac1 (matches real machined hosts).
+		vmMem: map[string]unit.MemoryUse{
+			cg1Rel: {Anon: 6 << 30, Swap: 2 << 30},
+		},
+	}
+	spy := &reclaimSpyRuntime{
+		statuses: map[string]map[string]runtime.CommandStatus{
+			"ws-mac1": {
+				"cmd-1": {ID: "cmd-1", Running: true, MemoryAnon: 1 << 30, MemorySwap: 0},
+			},
+		},
+	}
+	ru := newGuestExecutor(t.Context(), spy, strictMemUnits{inner}, 0, 0)
+	ru.cgroupRoot = cgRoot
+	ru.machinedCgroupBase = machinedBase
+	t.Cleanup(ru.Close)
+
+	// Memory() must discover the machined cgroup and surface host anon + swap.
+	mem, err := ru.Memory(t.Context(), cmdRef{target: "ws-mac1", id: "cmd-1"})
+	if err != nil {
+		t.Fatalf("Memory: %v", err)
+	}
+	if wantHeld := int64(8<<30) - vmHostMinResidentBytes; mem.Held() < wantHeld {
+		t.Fatalf("Memory.Held() = %d, want >= %d (anon=%d swap=%d)", mem.Held(), wantHeld, mem.Anon, mem.Swap)
+	}
+
+	// Reclaim() must write to the discovered machined cgroup.
+	ru.isVMQuiescent = func(string) bool { return true }
+	if err := ru.Reclaim(t.Context(), cmdRef{target: "ws-mac1", id: "cmd-1"}, 1<<30); err != nil {
+		t.Fatalf("Reclaim: %v", err)
+	}
+	if len(inner.reclaimCalls) != 1 || inner.reclaimCalls[0].cg != cg1Rel {
+		t.Fatalf("reclaimCalls = %+v, want 1 call targeting %s", inner.reclaimCalls, cg1Rel)
+	}
+
+	// After VM restart under a new seq, stale cgroup returns ErrNotExist and
+	// vmHostMemory re-discovers the new machined cgroup automatically.
+	if err := os.RemoveAll(cg1Dir); err != nil {
+		t.Fatal(err)
+	}
+	delete(inner.vmMem, cg1Rel)
+	cg2Name := "machined-vm-hotbed-vm-ws-mac1-2113456-999"
+	cg2Dir := filepath.Join(machinedBase, cg2Name)
+	if err := os.MkdirAll(cg2Dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cg2Dir, "cgroup.procs"), []byte("2639999\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cg2Rel := "/machined-vms/" + cg2Name
+	inner.vmMem[cg2Rel] = unit.MemoryUse{Anon: 4 << 30, Swap: 1 << 30}
+
+	gotCG, gotMem, ok := ru.vmHostMemory(t.Context(), "ws-mac1")
+	if !ok || gotCG != cg2Rel || gotMem.Held() != 5<<30 {
+		t.Fatalf("vmHostMemory after restart = (%q, %+v, %v), want (%q, 5GiB, true)", gotCG, gotMem, ok, cg2Rel)
+	}
+}
