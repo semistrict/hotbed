@@ -146,12 +146,15 @@ func TestMCPServerIsASession(t *testing.T) {
 		params = append(params, k)
 	}
 	slices.Sort(params)
-	if !slices.Equal(params, []string{"answered", "questions", "repo"}) {
-		t.Errorf("question_add takes %v, want [answered questions repo]: no session, the server is the session", params)
+	if !slices.Equal(params, []string{"answered", "no_answer_wake", "questions", "repo"}) {
+		t.Errorf("question_add takes %v, want [answered no_answer_wake questions repo]: no session, the server is the session", params)
 	}
 
 	added := &pb.AddQuestionsResponse{}
-	m.call(added, "question_add", storeQuestionArgs)
+	m.call(added, "question_add", map[string]any{"questions": storeQuestionArgs["questions"], "no_answer_wake": true})
+	if !added.Questions[0].NoAnswerWake {
+		t.Fatal("question_add lost the daemon answer wake opt-out")
+	}
 	session := added.Questions[0].Asked.Session
 	if session == "" || added.Questions[0].Project != "test" {
 		t.Fatalf("question asked as %q in project %q, want the server's session in the tests' project", session, added.Questions[0].Project)

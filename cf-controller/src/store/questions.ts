@@ -107,6 +107,7 @@ export class QuestionStore {
 		by: Stamp,
 		from?: AskedFrom,
 		t3codeThreadId = "",
+		noAnswerWake = false,
 	): Question[] {
 		return this.sql.tx(() => {
 			const pid = this.projects.idByName(project);
@@ -124,6 +125,7 @@ export class QuestionStore {
 					project,
 					repo,
 					t3codeThreadId,
+					noAnswerWake,
 				});
 				item.id = this.sql.insert(
 					"INSERT INTO questions (project_id, repo, state, rank, asked_by, t3code_thread_id, asked_at, updated_at, doc) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '')",
@@ -167,6 +169,42 @@ export class QuestionStore {
 				question: unmarshal(QuestionSchema, c.doc),
 			}),
 		);
+	}
+
+	/** Position immediately before a replay window, or the current end for a new watch. */
+	answerPosition(id: number, before?: number): number {
+		const row =
+			before === undefined
+				? this.sql.first(
+						`SELECT seq FROM question_changes INDEXED BY question_answers_seq
+				 WHERE question_id = ? AND what = 'answered' ORDER BY seq DESC LIMIT 1`,
+						id,
+					)
+				: this.sql.first(
+						`SELECT seq FROM question_changes INDEXED BY question_answers_at
+				 WHERE question_id = ? AND what = 'answered' AND at < ?
+				 ORDER BY at DESC, seq DESC LIMIT 1`,
+						id,
+						before,
+					);
+		return num(row?.seq);
+	}
+
+	/** Each answer has its own immutable snapshot, even after a correction, ack or reopen. */
+	answersAfter(id: number, after: number, limit: number) {
+		return this.sql
+			.rows(
+				`SELECT seq, at, doc FROM question_changes INDEXED BY question_answers_seq
+			 WHERE question_id = ? AND what = 'answered' AND seq > ? ORDER BY seq LIMIT ?`,
+				id,
+				after,
+				limit,
+			)
+			.map((row) => ({
+				seq: num(row.seq),
+				at: num(row.at),
+				question: unmarshal(QuestionSchema, str(row.doc)),
+			}));
 	}
 
 	list(filter: {

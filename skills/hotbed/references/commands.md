@@ -562,6 +562,7 @@ Ask the user: AskUserQuestion's JSON ({"questions": [...]}) on stdin or --file. 
 | --- | --- | --- |
 | `--repo` |  | The repo of the session's project they are about, as a git remote in any form (default: the checkout's asked from, if the project holds it, or else the project as a whole). |
 | `--answered` |  | The questions record decisions the asking agent already took: each marks what it decided as implemented, and is kept answered with those options, by the asking session, and handled, never waiting in the outbox. The user reopens one to overturn it. |
+| `--no-answer-wake` |  | Skip the daemon's answer wake for these questions when using MCP Events. Dismissals and the asking session's poll are unchanged. |
 
 ### `hotbed question edit ID`
 

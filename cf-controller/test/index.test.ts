@@ -3232,6 +3232,227 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 		}
 	});
 
+	// D7 sends each request independently, with no initialize or session exchange.
+	function mcpRequest(
+		method: string,
+		params: Record<string, unknown>,
+		token = OWNER_TOKEN,
+		headers = {},
+	) {
+		const version = "2026-07-28";
+		return SELF.fetch("https://controller.test/mcp", {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Accept: "application/json, text/event-stream",
+				...(token ? { Authorization: "Bearer " + token } : {}),
+				"Mcp-Protocol-Version": version,
+				"Mcp-Method": method,
+				...(typeof params.name === "string" ? { "Mcp-Name": params.name } : {}),
+				...headers,
+			},
+			body: JSON.stringify({
+				jsonrpc: "2.0",
+				id: 1,
+				method,
+				params: {
+					...params,
+					_meta: {
+						"io.modelcontextprotocol/protocolVersion": version,
+						"io.modelcontextprotocol/clientCapabilities": {
+							extensions: { "io.modelcontextprotocol/events": {} },
+						},
+						"io.modelcontextprotocol/clientInfo": { name: "T3 Code", version: "1.0.0" },
+					},
+				},
+			}),
+		});
+	}
+
+	it("replays and resumes MCP answer events by question across corrections, ack and controller restart", async () => {
+		const owner = ownerClients();
+		const name = "question.answered";
+		const discovery = await mcpRequest("server/discover", {});
+		expect(await discovery.json()).toMatchObject({
+			result: {
+				supportedVersions: ["2026-07-28"],
+				capabilities: { extensions: { "io.modelcontextprotocol/events": {} } },
+			},
+		});
+		const catalog = await mcpRequest("events/list", {});
+		expect(await catalog.json()).toMatchObject({
+			jsonrpc: "2.0",
+			id: 1,
+			result: {
+				events: [
+					{
+						name,
+						delivery: ["poll"],
+						inputSchema: { required: ["questionId"] },
+						payloadSchema: { type: "object" },
+					},
+				],
+			},
+		});
+		await owner.cluster.addProject({ name: "events", repos: ["github.com/semistrict/events"] });
+		const sessionId = "plain-events";
+		await owner.sessions.startSession({ id: sessionId, project: "events" });
+		const prompt = {
+			question: "Pick a store?",
+			header: "Store",
+			options: [
+				{ label: "A", description: "First" },
+				{ label: "B", description: "Second" },
+			],
+		};
+		const {
+			questions: [first, second],
+		} = await owner.questions.addQuestions({ sessionId, questions: [prompt, prompt] });
+		const id = first.id;
+		const poll = async (start: Record<string, unknown>) => {
+			const res = await mcpRequest("events/poll", {
+				name,
+				arguments: { questionId: id },
+				maxEvents: 20,
+				...start,
+			});
+			expect(res.status).toBe(200);
+			const rpc = await res.json<{
+				result: {
+					events: { eventId: string; timestamp: string }[];
+					cursor: string;
+					truncated: boolean;
+					hasMore: boolean;
+				};
+			}>();
+			expect(rpc).toMatchObject({
+				id: 1,
+				jsonrpc: "2.0",
+				result: {
+					cursor: expect.any(String),
+					truncated: false,
+					nextPollMs: 5000,
+				},
+			});
+			return rpc.result;
+		};
+		const initial = await poll({ cursor: null });
+		expect(initial.events).toEqual([]);
+		await owner.questions.answerQuestion({ id: second.id, answer: { other: "unrelated" } });
+		const a = await owner.questions.answerQuestion({
+			id,
+			answer: { picked: ["A"], notes: "original" },
+		});
+		await owner.questions.answerQuestion({ id, answer: { other: "corrected" } });
+		await owner.questions.ackQuestions({ ids: [id], sessionId });
+		await owner.questions.reopenQuestion({ id });
+		await owner.questions.dismissQuestion({ id, reason: "later" });
+
+		expect((await poll({ cursor: null })).events).toEqual([]);
+		const replay = await poll({ maxAgeMs: 60000, maxEvents: 1 });
+		expect(replay.hasMore).toBe(true);
+		expect(replay.events).toEqual([
+			{
+				eventId: expect.any(String),
+				name,
+				timestamp: new Date(Number(a.answered!.at)).toISOString(),
+				data: {
+					questionId: id,
+					revision: String(a.revision),
+					answer: { picked: ["A"], other: "", notes: "original" },
+				},
+			},
+		]);
+		const restart = () =>
+			runInDurableObject(env.CONTROLLER.getByName("default"), (instance) => {
+				(instance as unknown as { initRuntime(): void }).initRuntime();
+			});
+		await restart();
+		const resumed = await poll({ cursor: replay.cursor });
+		expect(resumed.events).toMatchObject([{ name, data: { answer: { other: "corrected" } } }]);
+		expect(resumed.hasMore).toBe(false);
+		expect(resumed.events[0].eventId).not.toBe(replay.events[0].eventId);
+		expect((await poll({ cursor: initial.cursor })).events).toEqual([
+			...replay.events,
+			...resumed.events,
+		]);
+		expect(await poll({ cursor: resumed.cursor })).toMatchObject({
+			events: [],
+			cursor: resumed.cursor,
+		});
+		await owner.questions.answerQuestion({ id, answer: { other: "corrected" } });
+		const repeated = await poll({ cursor: resumed.cursor });
+		expect(repeated.events).toHaveLength(1);
+		expect(repeated.events[0].eventId).not.toBe(resumed.events[0].eventId);
+		// All events in this burst share a clock tick. A time-only cursor would
+		// drop the second page. A large answer must not stall the watch.
+		try {
+			await runInDurableObject(env.CONTROLLER.getByName("default"), (instance) => {
+				const fixed = Date.now() + 120000;
+				(instance as unknown as { ctrl: { nowFn: () => number } }).ctrl.nowFn = () => fixed;
+			});
+			for (let i = 0; i < 21; i++) {
+				await owner.questions.answerQuestion({
+					id,
+					answer: { other: i === 20 ? "x".repeat(50000) : String(i) },
+				});
+			}
+			const burst = await poll({ maxAgeMs: 1000, maxEvents: 100 });
+			expect(burst.hasMore).toBe(true);
+			expect(burst.events).toHaveLength(20);
+			expect(new Set(burst.events.map((e) => e.eventId)).size).toBe(20);
+			expect(burst.events[0]).toMatchObject({ data: { answer: { other: "0" } } });
+			const tail = await poll({ cursor: burst.cursor });
+			expect(tail.events).toMatchObject([{ data: { answerOmitted: true } }]);
+			expect(tail.hasMore).toBe(false);
+			const gap = await mcpRequest("events/poll", {
+				name,
+				arguments: { questionId: id },
+				cursor: initial.cursor,
+				maxAgeMs: 1000,
+				maxEvents: 1,
+			});
+			expect(await gap.json()).toMatchObject({
+				result: { truncated: true, events: [burst.events[0]] },
+			});
+		} finally {
+			// The runtime (including its clock) survives the test's SQLite rollback.
+			await restart();
+		}
+		for (const invalid of [
+			{ arguments: { questionId: second.id }, cursor: replay.cursor },
+			{ arguments: {} },
+			{ arguments: { questionId: "1" } },
+			{ arguments: { questionId: id, unknown: 1 } },
+			{ maxAgeMs: -1 },
+			{ maxEvents: 0 },
+			{ cursor: "bad" },
+		]) {
+			const response = await mcpRequest("events/poll", {
+				name,
+				arguments: { questionId: id },
+				...invalid,
+			});
+			expect(await response.json()).toMatchObject({ error: { code: -32602 } });
+		}
+	});
+
+	it("requires user access and matching MCP routing headers for events", async () => {
+		const params = { name: "question.answered", arguments: { questionId: 1 }, cursor: null };
+		const joined = await workerClients(JOIN_TOKEN, "events-worker", "events-host").cluster.join({});
+		for (const method of ["events/list", "events/poll"]) {
+			expect((await mcpRequest(method, params, "")).status).toBe(401);
+			expect((await mcpRequest(method, params, joined.workerToken)).status).toBe(403);
+		}
+		for (const headers of [
+			{ "Mcp-Name": "wrong" },
+			{ "Mcp-Method": "events/list" },
+			{ "Mcp-Protocol-Version": "2025-11-25" },
+		]) {
+			expect((await mcpRequest("events/poll", params, OWNER_TOKEN, headers)).status).toBe(400);
+		}
+	});
+
 	it("streams T3-linked question outbox snapshots and live updates over /ws/questions", async () => {
 		const owner = ownerClients();
 
@@ -3468,6 +3689,30 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 			expect(delEv.event).toBe("deleted");
 			expect(delEv.questions?.[0].id).toBe(q2);
 			expect(delEv.questions?.[0].state).toBe("QUESTION_STATE_DELETED");
+
+			// A migrated question still delivers dismissals. Replacing a dismissal
+			// with an answer evicts the pending wake, also on resync/reconnect.
+			const migrated = await owner.questions.addQuestions({
+				sessionId: t3Sess.id,
+				questions: [promptA],
+				noAnswerWake: true,
+			});
+			const id = migrated.questions[0].id;
+			await owner.questions.dismissQuestion({ id, reason: "later" });
+			expect(await bridge.next()).toMatchObject({
+				event: "dismissed",
+				questions: [{ id, t3codeThreadId: "thread-bridge-1" }],
+			});
+			await owner.questions.answerQuestion({ id, answer: { picked: ["SSE"] } });
+			expect(((await bridge.next()) as BridgeMsg).questions).toEqual([{ id }]);
+			const answerPage = await mcpRequest("events/poll", {
+				name: "question.answered",
+				arguments: { questionId: id },
+				maxAgeMs: 60000,
+			});
+			expect(await answerPage.json()).toMatchObject({
+				result: { events: [{ data: { questionId: id, answer: { picked: ["SSE"] } } }] },
+			});
 
 			// Explicit resync returns an empty snapshot now that q1 is handled and q2 is deleted.
 			bridge.ws.send(JSON.stringify({ type: "resync" }));

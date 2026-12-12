@@ -47,6 +47,7 @@ import {
 	WorkspaceService,
 } from "./gen/hotbed/v1/hotbed_pb.ts";
 import { randomHex } from "./ids.ts";
+import { handleMcpEvents } from "./mcp-events.ts";
 import { QuestionBridgeHub } from "./question-bridge.ts";
 import { createAgentService } from "./services/agents.ts";
 import {
@@ -1146,6 +1147,16 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 		// (without mutating SQLite; org_id is only persisted after authRequest succeeds).
 		const mismatch = this.checkOrgMismatch(request);
 		if (mismatch) return mismatch;
+
+		if (pathname === "/mcp") {
+			const caller = await this.authOr(request, 401);
+			if (caller instanceof Response) return caller;
+			// Same read access as GetQuestion, including organization viewers.
+			if (caller.role !== "owner") return new Response("Forbidden", { status: 403 });
+			return handleMcpEvents(request, this.store.questions, this.ctx.id.toString(), () =>
+				this.ctrl.now(),
+			);
+		}
 
 		// Cockpit cookie auth (/auth/login, /auth/logout) is served at the edge by
 		// handleAuthRoute; only the session check reaches the DO.

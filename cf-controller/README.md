@@ -23,6 +23,42 @@ This directory is the `hotbed` controller running on **Cloudflare Workers** back
   - Optional **Cloudflare Access** JWT verification (`Cf-Access-Jwt-Assertion`) when `CF_ACCESS_AUD` and `CF_ACCESS_TEAM_DOMAIN` are configured.
 - **Self-Known Version & R2-Backed Worker Updates (`BUILDS_BUCKET`):** `scripts/release-local.sh` (or CI) stamps `HOTBED_BUILD_NUMBER`, `HOTBED_GIT_COMMIT`, and `HOTBED_BUILD_SHA256SUMS` into the Worker bundle at deploy time and uploads the 5 platform binaries to R2 (`hotbed-builds/builds/<N>/`) before deploying. Workers and CLIs running an older build fetch directly from the Worker's `/builds/{build}/{asset}` (authenticated) or `/builds/public/{build}/{asset}` (edge-served for `/worker-setup.sh`), verify SHA-256, atomically replace their binary, and `execve` themselves (newer workers are never downgraded). Managed system artifacts (such as `cladefs` binaries, Firecracker, and guest kernels) are stored in R2 under `artifacts/cladefs/<tag>/<asset>`, uploaded via `/artifacts/{key}` (single PUT or multipart), and served to workers and macOS daemons via authenticated `GET /artifacts/{key}`.
 
+## HTTP MCP Events
+
+`POST /mcp` serves the polling extension of MCP 2026-07-28. It uses normal organization
+routing and the same read access as `GetQuestion`, including viewers. Worker and join tokens
+cannot read questions. No new service or daemon is required. See the
+[question guide](../skills/hotbed-questions/SKILL.md#answer-notifications-in-d7) for token
+setup, D7 subscription examples and migration from the daemon.
+
+Send JSON-RPC 2.0 as `application/json` with `Mcp-Method`, `Mcp-Protocol-Version: 2026-07-28`
+and the matching `params._meta["io.modelcontextprotocol/protocolVersion"]`. Use
+`server/discover` for capabilities or `events/list` for the catalog. For `events/poll`, set
+`Mcp-Name: question.answered` and include the following parameters alongside `_meta`.
+
+```json
+{
+	"name": "question.answered",
+	"arguments": { "questionId": 123 },
+	"maxAgeMs": 300000,
+	"maxEvents": 20
+}
+```
+
+Each recorded answer (including an already decided question) has a stable event ID and UTC
+timestamp. The payload carries `questionId`, the decimal `revision` and `answer` with
+`picked`, `other` and `notes`. If the encoded answer exceeds 48,000 bytes, `answerOmitted`
+is true instead. Read that revision in the history from `hotbed question show 123 --json`.
+Edits, dismissals, acknowledgments and reopening generate no answer events.
+
+A null cursor without an age starts at the end. Save the returned cursor after processing
+each page and send it in place of `maxAgeMs` on subsequent requests, including after restart.
+Cursors are specific to the organization and question. Combining a cursor with a shorter
+age window can skip older events and sets `truncated` when it does. Pages contain at most
+20 events. Continue immediately while `hasMore`, otherwise wait `nextPollMs`. Deduplicate
+retries by `eventId`. The event source is the durable question audit trail. Polling is
+read-only and independent of the session event cursor.
+
 ## Local Development & Testing
 
 ```sh

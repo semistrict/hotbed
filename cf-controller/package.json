@@ -16,7 +16,9 @@
 		"@bouncer/client": "^0.10.0",
 		"@bufbuild/protobuf": "^2.17.0",
 		"@connectrpc/connect": "^2.3.0",
-		"drizzle-orm": "^0.45.4"
+		"@modelcontextprotocol/server": "^2.5.0",
+		"drizzle-orm": "^0.45.4",
+		"zod": "^4.6.7"
 	},
 	"devDependencies": {
 		"@cloudflare/vite-plugin": "^2.0.0-rc.0",

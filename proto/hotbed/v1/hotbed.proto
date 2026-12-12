@@ -5477,6 +5477,8 @@ message Question {
   // MCP tools fill it from the controller they call (cmd/hotbed/cockpit.go);
   // the API leaves it empty.
   string cockpit_url = 20;
+  // Omit answer notifications from the legacy daemon bridge.
+  bool no_answer_wake = 21;
 }
 
 // One change to a question, as its history keeps it.
@@ -5517,6 +5519,9 @@ message AddQuestionsRequest {
     hidden: true
     default: "env:T3CODE_THREAD_ID"
   }];
+  // Skip the daemon's answer wake for these questions when using MCP Events.
+  // Dismissals and the asking session's poll are unchanged.
+  bool no_answer_wake = 7;
 }
 
 message AddQuestionsResponse {

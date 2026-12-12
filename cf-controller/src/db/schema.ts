@@ -339,7 +339,15 @@ export const questionChanges = sqliteTable(
 		reason: text("reason").notNull(),
 		doc: text("doc").notNull(),
 	},
-	(t) => [index("question_changes_question").on(t.questionId, t.seq)],
+	(t) => [
+		index("question_changes_question").on(t.questionId, t.seq),
+		index("question_answers_seq")
+			.on(t.questionId, t.seq)
+			.where(sql`${t.what} = 'answered'`),
+		index("question_answers_at")
+			.on(t.questionId, t.at, t.seq)
+			.where(sql`${t.what} = 'answered'`),
+	],
 );
 
 // Workers on rented servers (CloudService): doc is the CloudNode as protobuf

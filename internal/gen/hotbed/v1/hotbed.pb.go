@@ -29288,7 +29288,9 @@ type Question struct {
 	// Its page in the cockpit, where the user answers it. The CLI and its
 	// MCP tools fill it from the controller they call (cmd/hotbed/cockpit.go);
 	// the API leaves it empty.
-	CockpitUrl    string `protobuf:"bytes,20,opt,name=cockpit_url,json=cockpitUrl,proto3" json:"cockpit_url,omitempty"`
+	CockpitUrl string `protobuf:"bytes,20,opt,name=cockpit_url,json=cockpitUrl,proto3" json:"cockpit_url,omitempty"`
+	// Omit answer notifications from the legacy daemon bridge.
+	NoAnswerWake  bool `protobuf:"varint,21,opt,name=no_answer_wake,json=noAnswerWake,proto3" json:"no_answer_wake,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -29463,6 +29465,13 @@ func (x *Question) GetCockpitUrl() string {
 	return ""
 }
 
+func (x *Question) GetNoAnswerWake() bool {
+	if x != nil {
+		return x.NoAnswerWake
+	}
+	return false
+}
+
 // One change to a question, as its history keeps it.
 type QuestionChange struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -29554,8 +29563,11 @@ type AddQuestionsRequest struct {
 	// Stored on each question and backfilled onto the asking session if it has
 	// none yet.
 	T3CodeThreadId string `protobuf:"bytes,6,opt,name=t3code_thread_id,json=t3codeThreadId,proto3" json:"t3code_thread_id,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// Skip the daemon's answer wake for these questions when using MCP Events.
+	// Dismissals and the asking session's poll are unchanged.
+	NoAnswerWake  bool `protobuf:"varint,7,opt,name=no_answer_wake,json=noAnswerWake,proto3" json:"no_answer_wake,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *AddQuestionsRequest) Reset() {
@@ -29628,6 +29640,13 @@ func (x *AddQuestionsRequest) GetT3CodeThreadId() string {
 		return x.T3CodeThreadId
 	}
 	return ""
+}
+
+func (x *AddQuestionsRequest) GetNoAnswerWake() bool {
+	if x != nil {
+		return x.NoAnswerWake
+	}
+	return false
 }
 
 type AddQuestionsResponse struct {
@@ -57569,7 +57588,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x04head\x18\x04 \x01(\tR\x04head\x12\x1f\n" +
 	"\vdirty_files\x18\x05 \x01(\x05R\n" +
 	"dirtyFiles\x12\x14\n" +
-	"\x05dirty\x18\x06 \x03(\tR\x05dirty\"\x88\x06\n" +
+	"\x05dirty\x18\x06 \x03(\tR\x05dirty\"\xae\x06\n" +
 	"\bQuestion\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\x05R\x02id\x12)\n" +
 	"\x06prompt\x18\x02 \x01(\v2\x11.hotbed.v1.PromptR\x06prompt\x12.\n" +
@@ -57594,13 +57613,14 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\breminder\x18\x12 \x01(\tH\x00R\breminder\x88\x01\x01\x12(\n" +
 	"\x10t3code_thread_id\x18\x13 \x01(\tR\x0et3codeThreadId\x12\x1f\n" +
 	"\vcockpit_url\x18\x14 \x01(\tR\n" +
-	"cockpitUrlB\v\n" +
+	"cockpitUrl\x12$\n" +
+	"\x0eno_answer_wake\x18\x15 \x01(\bR\fnoAnswerWakeB\v\n" +
 	"\t_reminder\"\x89\x01\n" +
 	"\x0eQuestionChange\x12\x10\n" +
 	"\x03seq\x18\x01 \x01(\x03R\x03seq\x12\x12\n" +
 	"\x04what\x18\x02 \x01(\tR\x04what\x12 \n" +
 	"\x02by\x18\x03 \x01(\v2\x10.hotbed.v1.StampR\x02by\x12/\n" +
-	"\bquestion\x18\x04 \x01(\v2\x13.hotbed.v1.QuestionR\bquestion\"\xb6\x02\n" +
+	"\bquestion\x18\x04 \x01(\v2\x13.hotbed.v1.QuestionR\bquestion\"\xdc\x02\n" +
 	"\x13AddQuestionsRequest\x12/\n" +
 	"\tquestions\x18\x01 \x03(\v2\x11.hotbed.v1.PromptR\tquestions\x12.\n" +
 	"\n" +
@@ -57609,7 +57629,8 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"asked_from\x18\x03 \x01(\v2\x14.hotbed.v1.AskedFromB\x11\x82\xb5\x18\r2\tAskedFrom8\x01R\taskedFrom\x12\x12\n" +
 	"\x04repo\x18\x04 \x01(\tR\x04repo\x12\x1a\n" +
 	"\banswered\x18\x05 \x01(\bR\banswered\x12F\n" +
-	"\x10t3code_thread_id\x18\x06 \x01(\tB\x1c\x82\xb5\x18\x18*\x14env:T3CODE_THREAD_ID8\x01R\x0et3codeThreadId\"w\n" +
+	"\x10t3code_thread_id\x18\x06 \x01(\tB\x1c\x82\xb5\x18\x18*\x14env:T3CODE_THREAD_ID8\x01R\x0et3codeThreadId\x12$\n" +
+	"\x0eno_answer_wake\x18\a \x01(\bR\fnoAnswerWake\"w\n" +
 	"\x14AddQuestionsResponse\x121\n" +
 	"\tquestions\x18\x01 \x03(\v2\x13.hotbed.v1.QuestionR\tquestions\x12\x1f\n" +
 	"\breminder\x18\x02 \x01(\tH\x00R\breminder\x88\x01\x01B\v\n" +

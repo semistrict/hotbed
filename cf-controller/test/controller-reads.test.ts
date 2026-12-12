@@ -94,6 +94,34 @@ function rowsReadBy<T>(
 }
 
 describe("ControllerDO SQLite reads", () => {
+	it("seeks to the answer window and cursor even with a long audit trail", async () => {
+		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName("answer-reads");
+		await runInDurableObject(stub, (_instance, state) => {
+			const sql = state.storage.sql;
+			sql.exec("INSERT INTO projects (id, name, created_at) VALUES (1, 'app', 0)");
+			sql.exec(`INSERT INTO questions (id, project_id, repo, state, rank, asked_by, asked_at, updated_at, doc)
+				VALUES (1, 1, '', 'open', 1, 'agent', 0, 0, '{}')`);
+			for (let i = 1; i <= 1000; i++) {
+				sql.exec(
+					`INSERT INTO question_changes (question_id, what, at, session, host, reason, doc)
+					VALUES (1, ?, ?, '', '', '', '{}')`,
+					i <= 500 || i === 1000 ? "answered" : "edited",
+					i,
+				);
+			}
+		});
+		const { result, rowsRead } = await rowsReadBy(stub, ({ questions }) => {
+			const after = questions.answerPosition(1, 501);
+			return [
+				questions.answerPosition(1),
+				after,
+				...questions.answersAfter(1, after, 21).map((row) => row.seq),
+			];
+		});
+		expect(result).toEqual([1000, 500, 1000]);
+		expect(rowsRead).toBeLessThan(12);
+	});
+
 	it("replays only recent failed PR attempts and looks up project threads without scanning history", async () => {
 		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName("ci-bridge-reads");
 		await runInDurableObject(stub, (instance: ControllerDO, state) => {

@@ -25,8 +25,8 @@ hotbed question ack 12           # you read it and acted on it: it is handled
 - **Send the user its link.** Each question `question add` returns carries its cockpit page
   (`cockpitUrl`, printed under it), where the user answers it: when you want an answer, put the
   link and the question in plain words in your reply, not just its number.
-- **Poll before you assume no answer.** The user answers whenever they like; an answer reaches
-  you only through `hotbed poll`. Before you end your turn, commit, or conclude the user has not
+- **Poll before you assume no answer.** The user answers whenever they like; the asking session
+  receives answers through `hotbed poll`. Before you end your turn, commit, or conclude the user has not
   answered, poll. Every question command's response carries a `reminder` saying so.
 - **Say what you went ahead with.** Mark the option you built `"implemented": true`: going ahead
   and marking it is the norm, so the user sees what changes if they answer otherwise. Mark
@@ -69,3 +69,51 @@ hotbed question ack 12           # you read it and acted on it: it is handled
   ID --reason WHY`; `question reopen` and `question revise` likewise only at the user's word.
   `question move ID --first|--last|--before ID` reorders the user's list within the question's
   project. `question projects` counts every project's open and outbox questions.
+
+## Answer notifications in D7
+
+An active, independent D7 thread can watch **one question ID** from any asking client in its
+Hotbed organization. The asking session can end. Keep the local `hotbed mcp` stdio server for
+tools and skills. Enable the MCP gateway in D7 Settings → Labs and add a separate enabled HTTP
+server named `hotbed-events` available to the thread.
+
+- Use `https://hotbed.semistrict.com/mcp` (or your controller's HTTPS origin plus `/mcp`).
+- Create a personal API token in the cockpit's Organization page or with
+  `hotbed org api-token create d7-events`. Configure the sensitive HTTP header
+  `Authorization` with value `Bearer ${HOTBED_TOKEN}` if that variable is available to D7,
+  or store the bearer value in D7's secret store. The token has your organization access.
+  Keep it out of thread messages and subscription arguments.
+- Call D7's `t3_mcp_events` with `{"action":"discover","server":"hotbed-events"}` and
+  check for `question.answered` before switching delivery.
+
+For a new question the same thread will watch, ask with `hotbed question add --no-answer-wake`
+or pass `"no_answer_wake": true` to the stdio `question_add` tool. This turns off the daemon's
+automatic answer notification for that question, including reconnects. It preserves dismissals,
+the outbox and session poll. It does **not** create a subscription. With the default settings,
+the daemon continues waking the original thread. For existing questions already routed there,
+avoid adding a second watch in that thread. A different thread can watch either kind.
+
+Pass the returned numeric ID to `t3_mcp_events` in the receiving thread, once per question.
+
+```json
+{
+  "action": "subscribe",
+  "server": "hotbed-events",
+  "event": "question.answered",
+  "arguments": { "questionId": 123 },
+  "replayMs": 300000,
+  "once": true
+}
+```
+
+Choose a replay interval covering the time since asking (up to 86400000 ms). Without replay
+D7 starts at the current position. A one-shot watch delivers the first matching answer, possibly
+immediately. End the turn to wait for a wake. Omit `once` for corrections and later answers
+after reopening. Check `hotbed question show 123` before acting on a replay. A wake never
+acknowledges a question. Coordinate who acts and runs `hotbed question ack 123`.
+
+Use `{"action":"list"}` for watches and errors, then `{"action":"unsubscribe","id":"..."}`
+to stop a thread watch. Persistent agents can inherit a recurring watch through D7's
+`eventSubscriptions` using the same `server`, `event` and `arguments` fields. Configure each
+watch on either the identity or the thread to avoid duplicate delivery. D7 owns those watches,
+their checkpoints, inheritance and routing.

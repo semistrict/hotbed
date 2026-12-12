@@ -166,6 +166,10 @@ It also advertises the **MCP Skills Extension (`io.modelcontextprotocol/skills`,
 `session start` lists (skills, hotbed's built-in ones first, and memories) in
 `InitializeResult.instructions`. A built-in skill is `skill://builtin/NAME/SKILL.md`.
 
+For HTTP MCP Events, configure the controller's `/mcp` endpoint separately. See
+`hotbed skills get hotbed-questions` for watching answers by question ID in D7, including
+replay and migration from automatic daemon notifications.
+
 ## Waiting: poll
 
 Everything that happens in your session later reaches you through **one call, `hotbed poll`**:

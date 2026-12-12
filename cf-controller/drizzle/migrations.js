@@ -50,6 +50,7 @@ import m0047 from "./0047_aberrant_lionheart.sql";
 import m0048 from "./0048_gorgeous_texas_twister.sql";
 import m0049 from "./0049_mixed_mattie_franklin.sql";
 import m0050 from "./0050_nappy_gauntlet.sql";
+import m0051 from "./0051_gorgeous_infant_terrible.sql";
 
 export default {
 	journal,
@@ -105,5 +106,6 @@ export default {
 		m0048,
 		m0049,
 		m0050,
+		m0051,
 	},
 };

@@ -56,7 +56,7 @@ const STATIC_ASSET_EXT_RE =
 	/\.(?:js|mjs|cjs|css|map|svg|png|jpe?g|gif|webp|avif|ico|woff2?|ttf|otf|eot|json|txt|xml|webmanifest|wasm)$/i;
 
 function isControllerRoute(pathname: string, testHarness: boolean): boolean {
-	if (pathname === "/healthz") return true;
+	if (pathname === "/healthz" || pathname === "/mcp") return true;
 	if (testHarness && pathname.startsWith("/__test/")) return true;
 	return DO_PREFIXES.some((p) => pathname.startsWith(p));
 }

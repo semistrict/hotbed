@@ -29,7 +29,7 @@ const MAX_OPTIONS = 4;
 const DIRTY_KEPT = 20;
 
 const POLL_REMINDER =
-	"Reminder: the user answers questions in the cockpit whenever they like, and answers reach you only through `hotbed poll` (MCP: `poll`). " +
+	"Reminder: the user answers questions in the cockpit whenever they like, and the asking session receives answers through `hotbed poll` (MCP: `poll`). " +
 	"Before you end your turn, commit, or conclude the user has not answered, run `hotbed poll`; " +
 	"act on each answer it returns, then `hotbed question ack ID`.";
 
@@ -244,6 +244,7 @@ export function createQuestionService(
 				by,
 				req.askedFrom,
 				effectiveT3,
+				req.noAnswerWake,
 			);
 			return create(AddQuestionsResponseSchema, { questions: qs, reminder: POLL_REMINDER });
 		},

@@ -1,0 +1,2 @@
+CREATE INDEX `question_answers_seq` ON `question_changes` (`question_id`,`seq`) WHERE "question_changes"."what" = 'answered';--> statement-breakpoint
+CREATE INDEX `question_answers_at` ON `question_changes` (`question_id`,`at`,`seq`) WHERE "question_changes"."what" = 'answered';

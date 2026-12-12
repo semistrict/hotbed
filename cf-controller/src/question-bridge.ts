@@ -93,6 +93,9 @@ function isOutboxState(state: QuestionState): boolean {
 }
 
 function serializeQuestion(q: Question): JsonValue {
+	// An answer can replace a dismissal already queued by a daemon. An id-only
+	// update evicts it from old and new daemons without scheduling another wake.
+	if (q.noAnswerWake && q.state === QuestionState.ANSWERED) return { id: q.id };
 	const copy = clone(QuestionSchema, q);
 	copy.history = [];
 	copy.reminder = undefined;
@@ -155,7 +158,12 @@ export class QuestionBridgeHub {
 		ciFailures: CIFailureBridgeNotice[] = [],
 	): void {
 		if (ws.readyState !== WebSocket.OPEN) return;
-		const filtered = questions.filter((q) => Boolean(q.t3codeThreadId) && isOutboxState(q.state));
+		const filtered = questions.filter(
+			(q) =>
+				Boolean(q.t3codeThreadId) &&
+				isOutboxState(q.state) &&
+				!(q.noAnswerWake && q.state === QuestionState.ANSWERED),
+		);
 		const filteredMsgs = agentMessages.filter((m) => Boolean(m.message?.targetT3codeThreadId));
 		const filteredReviews = reviewBatches.filter(
 			(rb) => Boolean(rb.batch) && rb.targetT3codeThreadIds.length > 0,

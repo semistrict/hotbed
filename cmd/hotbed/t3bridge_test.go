@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/semistrict/hotbed/internal/daemon"
+	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/t3bridge"
 )
 
@@ -89,6 +90,12 @@ func TestT3BridgeEndToEndWithControllerDO(t *testing.T) {
 	qRemote := addQ("s-remote", "Remote", "Hosted elsewhere?")
 	qPlain := addQ("s-plain", "Plain", "No T3 thread?")
 
+	// A single thread can migrate one question while keeping the old bridge
+	// for the rest. Replacing a queued dismissal must also remove its wake.
+	var migrated pb.AddQuestionsResponse
+	c.okIn(storeQuestion, &migrated, "question", "add", "-s", "s-t3", "--no-answer-wake")
+	watched := fmt.Sprint(migrated.Questions[0].Id)
+
 	t3 := newBridgeTestT3()
 	// thread-e2e-1 starts busy; thread-e2e-remote does not exist on this machine.
 	t3.set("thread-e2e-1", t3bridge.ThreadState{Exists: true, Status: "running"})
@@ -135,6 +142,9 @@ func TestT3BridgeEndToEndWithControllerDO(t *testing.T) {
 		return res.Count == 1
 	})
 
+	c.ok(nil, "question", "dismiss", watched, "--reason", "later")
+	c.ok(nil, "question", "answer", watched, "--pick", "SQLite")
+
 	// 1. Answer q1, q2, qRemote, and qPlain while thread-e2e-1 is busy.
 	c.ok(nil, "question", "answer", fmt.Sprintf("%d", q1), "--pick", "Yes", "--notes", "ship it")
 	c.ok(nil, "question", "dismiss", fmt.Sprintf("%d", q2), "--reason", "handled differently")
@@ -162,6 +172,9 @@ func TestT3BridgeEndToEndWithControllerDO(t *testing.T) {
 		}
 		if !strings.Contains(w.Message, fmt.Sprintf("#%d (DB)", q1)) || !strings.Contains(w.Message, "ship it") {
 			t.Fatalf("wake message missing q1 details:\n%s", w.Message)
+		}
+		if strings.Contains(w.Message, "#"+watched) {
+			t.Fatalf("daemon also woke for a question using MCP Events:\n%s", w.Message)
 		}
 		if strings.Contains(w.Message, fmt.Sprintf("#%d", q2)) {
 			t.Fatalf("wake message should have suppressed acked q2:\n%s", w.Message)
