@@ -1430,4 +1430,82 @@ describe("memory-full placement and headroom", () => {
 		expect(picked.allBusy).toBe(true);
 		expect(picked.chosen).toBeUndefined();
 	});
+
+	it("penalizes nodes whose older warm base has a newer failed freshen (#17067)", () => {
+		const macStale: NodeView = {
+			node: { id: "n-mac", hostname: "mac", draining: false, drainReason: "" } as NodeView["node"],
+			online: true,
+			tunnelConnected: true,
+			hb: create(HeartbeatRequestSchema, {
+				resources: create(ResourcesSchema, {
+					arch: "arm64",
+					cpus: 11,
+					memoryBytes: 18n * GiB,
+					runtimes: ["vm"],
+				}),
+				usage: { cpuBusy: 0, memoryUsedBytes: 2n * GiB, cpuPressure: 0 } as NonNullable<
+					NodeView["hb"]
+				>["usage"],
+			}),
+			bases: [
+				{
+					id: "cladefs-vm-old",
+					project: "cladefs",
+					state: BaseState.WARM,
+					generation: 10,
+				} as NodeView["bases"][0],
+				{
+					id: "cladefs-vm-failed",
+					project: "cladefs",
+					state: BaseState.FAILED,
+					generation: 11,
+				} as NodeView["bases"][0],
+			],
+			workspaces: [],
+			commands: [],
+		};
+		const ubu1Fresh: NodeView = {
+			node: {
+				id: "n-ubu1",
+				hostname: "ubu1",
+				draining: false,
+				drainReason: "",
+			} as NodeView["node"],
+			online: true,
+			tunnelConnected: true,
+			hb: create(HeartbeatRequestSchema, {
+				resources: create(ResourcesSchema, {
+					arch: "amd64",
+					cpus: 16,
+					memoryBytes: 24n * GiB,
+					runtimes: ["vm"],
+				}),
+				usage: { cpuBusy: 0.4, memoryUsedBytes: 6n * GiB, cpuPressure: 0 } as NonNullable<
+					NodeView["hb"]
+				>["usage"],
+			}),
+			bases: [
+				{
+					id: "cladefs-vm-fresh",
+					project: "cladefs",
+					state: BaseState.WARM,
+					generation: 20,
+				} as NodeView["bases"][0],
+			],
+			workspaces: [],
+			commands: [],
+		};
+
+		const cands = buildCandidates([macStale, ubu1Fresh], "cladefs", new Map());
+		expect(cands[0]?.freshenFailed).toBe(true);
+		expect(cands[1]?.freshenFailed).toBe(false);
+
+		// Arch-agnostic placement must prefer fresh ubu1 over idle-but-stale mac.
+		const picked = chooseCandidate(cands, undefined, [], false);
+		expect(picked.chosen?.host).toBe("ubu1");
+
+		// Explicit --arch arm64 still places on mac rather than failing.
+		const arm64 = chooseCandidate(cands, create(PlacementSchema, { arch: "arm64" }), [], false);
+		expect(arm64.chosen?.host).toBe("mac");
+	});
 });

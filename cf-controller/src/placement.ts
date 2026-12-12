@@ -23,6 +23,7 @@ import { ErrorCode, HotbedError, hotbedError } from "./errors.ts";
 
 const MOVE_COST = 0.3;
 const COLD_COST = 0.5;
+const STALE_FRESHEN_COST = 2;
 const DUPLICATE_COLD_BUILD_COST = 2.5;
 const FULL_COST = 1;
 const UNDERSIZED_MEMORY_COST = 3;
@@ -114,6 +115,12 @@ export interface Candidate {
 	/** True when this session's workspace on this node already has a live command. */
 	mineBusy?: boolean;
 	warm: boolean;
+	/**
+	 * True when this node has an older local warm base but a newer freshen of
+	 * the project failed, so new workspaces forked here will have to re-run
+	 * missing setup steps (board #10478, #17067).
+	 */
+	freshenFailed?: boolean;
 	/** True when this node is already running a cold base build for the project. */
 	coldBuilding?: boolean;
 	/**
@@ -373,6 +380,13 @@ export function candidateParts(
 		if (!c.warm) {
 			add("cold", COLD_COST, "no warm base of the project here");
 		}
+		if (c.freshenFailed) {
+			add(
+				"stale-freshen",
+				STALE_FRESHEN_COST,
+				"its newest base freshen of the project failed; its warm base is stale",
+			);
+		}
 		if (c.duplicateColdBuild) {
 			add(
 				"duplicate-cold-build",
@@ -589,6 +603,7 @@ export function buildCandidates(
 
 		let localWarm = false;
 		let localWarmBuiltAt = 0n;
+		let localWarmGen = 0;
 		let coldBuilding = false;
 		let newest: Base | undefined;
 		for (const b of nv.bases) {
@@ -606,6 +621,7 @@ export function buildCandidates(
 				if (!staleEpoch) {
 					localWarm = true;
 					if ((b.builtAt ?? 0n) > localWarmBuiltAt) localWarmBuiltAt = b.builtAt ?? 0n;
+					if (b.generation > localWarmGen) localWarmGen = b.generation;
 				}
 			}
 			if (b.state === BaseState.BUILDING && b.cold) coldBuilding = true;
@@ -639,6 +655,13 @@ export function buildCandidates(
 			warm = true;
 		}
 		const broken = !warm && !coldBuilding && !!newest && newest.state === BaseState.FAILED;
+		const freshenFailed =
+			localWarm &&
+			!coldBuilding &&
+			!duplicateColdBuild &&
+			!!newest &&
+			newest.state === BaseState.FAILED &&
+			newest.generation > localWarmGen;
 
 		let cpus = 0;
 		let cpuBusy = 0;
@@ -721,6 +744,7 @@ export function buildCandidates(
 			mine: mineId,
 			mineBusy,
 			warm,
+			freshenFailed,
 			coldBuilding,
 			duplicateColdBuild,
 			broken,
