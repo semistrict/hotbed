@@ -253,8 +253,11 @@ func writeProcVM(path, val string) error {
 	return err
 }
 
-func dropPageCaches() error {
-	return writeProcVM("/proc/sys/vm/drop_caches", "3\n")
+func dropPageCaches(includeSlab bool) error {
+	if includeSlab {
+		return writeProcVM("/proc/sys/vm/drop_caches", "3\n")
+	}
+	return writeProcVM("/proc/sys/vm/drop_caches", "1\n")
 }
 
 func compactMemory() error {

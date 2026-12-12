@@ -64,10 +64,12 @@ func TestFileCacheWatcherThresholdCooldownAndSync(t *testing.T) {
 
 	var clean atomic.Int64
 	var syncs, drops, compacts atomic.Int32
+	var lastIncludeSlab atomic.Bool
 	srv.cleanFileBytes = func() int64 { return clean.Load() }
 	srv.syncFS = func() { syncs.Add(1) }
-	srv.dropCaches = func() error {
+	srv.dropCaches = func(includeSlab bool) error {
 		drops.Add(1)
+		lastIncludeSlab.Store(includeSlab)
 		// Simulate dropping most clean file cache down to 200 MiB.
 		clean.Store(200 << 20)
 		return nil
@@ -89,7 +91,7 @@ func TestFileCacheWatcherThresholdCooldownAndSync(t *testing.T) {
 		t.Fatalf("drops = %d, want 0", drops.Load())
 	}
 
-	// Active running command + above threshold: drops and compacts, skips sync.
+	// Active running command + above threshold: drops pagecache only (includeSlab=false) and compacts, skips sync.
 	srv.mu.Lock()
 	srv.cmds["c1"] = &managedCmd{id: "c1", state: guestdv1.CommandState_COMMAND_STATE_RUNNING}
 	srv.mu.Unlock()
@@ -98,8 +100,8 @@ func TestFileCacheWatcherThresholdCooldownAndSync(t *testing.T) {
 	if !w.step(t0.Add(10 * time.Second)) {
 		t.Fatal("expected reclaim above threshold")
 	}
-	if drops.Load() != 1 || compacts.Load() != 1 || syncs.Load() != 0 {
-		t.Fatalf("drops=%d compacts=%d syncs=%d, want 1/1/0", drops.Load(), compacts.Load(), syncs.Load())
+	if drops.Load() != 1 || compacts.Load() != 1 || syncs.Load() != 0 || lastIncludeSlab.Load() {
+		t.Fatalf("drops=%d compacts=%d syncs=%d includeSlab=%v, want 1/1/0/false", drops.Load(), compacts.Load(), syncs.Load(), lastIncludeSlab.Load())
 	}
 
 	// Within 30s cooldown: even if cache spikes again, wait for cooldown.
@@ -111,7 +113,7 @@ func TestFileCacheWatcherThresholdCooldownAndSync(t *testing.T) {
 		t.Fatalf("drops = %d, want 1 during cooldown", drops.Load())
 	}
 
-	// Idle VM after cooldown expires: syncs, drops, compacts.
+	// Idle VM after cooldown expires: syncs, drops including slab, compacts.
 	srv.mu.Lock()
 	srv.cmds["c1"].state = guestdv1.CommandState_COMMAND_STATE_EXITED
 	srv.mu.Unlock()
@@ -119,8 +121,8 @@ func TestFileCacheWatcherThresholdCooldownAndSync(t *testing.T) {
 	if !w.step(t0.Add(40 * time.Second)) {
 		t.Fatal("expected reclaim after cooldown elapsed")
 	}
-	if drops.Load() != 2 || compacts.Load() != 2 || syncs.Load() != 1 {
-		t.Fatalf("drops=%d compacts=%d syncs=%d, want 2/2/1", drops.Load(), compacts.Load(), syncs.Load())
+	if drops.Load() != 2 || compacts.Load() != 2 || syncs.Load() != 1 || !lastIncludeSlab.Load() {
+		t.Fatalf("drops=%d compacts=%d syncs=%d includeSlab=%v, want 2/2/1/true", drops.Load(), compacts.Load(), syncs.Load(), lastIncludeSlab.Load())
 	}
 }
 
@@ -146,7 +148,7 @@ func TestFileCacheWatcherPinnedBackoffAndGrowthOverride(t *testing.T) {
 	var drops, compacts atomic.Int32
 	srv.cleanFileBytes = func() int64 { return clean.Load() }
 	srv.syncFS = func() {}
-	srv.dropCaches = func() error {
+	srv.dropCaches = func(bool) error {
 		drops.Add(1)
 		clean.Add(-dropFreed.Load())
 		return nil
@@ -200,7 +202,7 @@ func TestFileCacheWatcherSkipsWhenReclaimLocked(t *testing.T) {
 	}
 	var drops atomic.Int32
 	srv.cleanFileBytes = func() int64 { return 2 << 30 }
-	srv.dropCaches = func() error { drops.Add(1); return nil }
+	srv.dropCaches = func(bool) error { drops.Add(1); return nil }
 
 	w := srv.newFileCacheWatcher()
 	srv.reclaimMu.Lock()
@@ -211,5 +213,70 @@ func TestFileCacheWatcherSkipsWhenReclaimLocked(t *testing.T) {
 	}
 	if drops.Load() != 0 {
 		t.Fatalf("drops = %d, want 0", drops.Load())
+	}
+}
+
+// board #17086: proactive Reclaim while a command is actively running must
+// write drop_caches=1 (pagecache only, preserving dentry/inode caches and
+// avoiding synchronize_rcu_normal storms) and skip compact_memory unless at
+// least defaultFileCacheMinFreed was actually freed.
+func TestReclaimActiveCommandDropsPageCacheOnlyAndSkipsFutileCompact(t *testing.T) {
+	srv, err := NewServer(ServerConfig{
+		WorkDir:  t.TempDir(),
+		StateDir: t.TempDir(),
+		RunDir:   t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	srv.mu.Lock()
+	srv.cmds["c1"] = &managedCmd{id: "c1", state: guestdv1.CommandState_COMMAND_STATE_RUNNING}
+	srv.mu.Unlock()
+
+	var clean, freed atomic.Int64
+	var syncs, drops, compacts atomic.Int32
+	var lastSlab atomic.Bool
+	srv.cleanFileBytes = func() int64 { return clean.Load() }
+	srv.syncFS = func() { syncs.Add(1) }
+	srv.dropCaches = func(includeSlab bool) error {
+		drops.Add(1)
+		lastSlab.Store(includeSlab)
+		clean.Add(-freed.Load())
+		return nil
+	}
+	srv.compactMem = func() error {
+		compacts.Add(1)
+		return nil
+	}
+
+	// Active command with <64 MiB freed: pagecache-only drop, no sync, no compact.
+	clean.Store(500 << 20)
+	freed.Store(8 << 20)
+	if _, err := srv.Reclaim(t.Context(), &guestdv1.ReclaimRequest{}); err != nil {
+		t.Fatalf("Reclaim active small: %v", err)
+	}
+	if drops.Load() != 1 || compacts.Load() != 0 || syncs.Load() != 0 || lastSlab.Load() {
+		t.Fatalf("active small: drops=%d compacts=%d syncs=%d slab=%v, want 1/0/0/false", drops.Load(), compacts.Load(), syncs.Load(), lastSlab.Load())
+	}
+
+	// Active command with >=64 MiB freed: pagecache-only drop, no sync, compacts.
+	freed.Store(128 << 20)
+	if _, err := srv.Reclaim(t.Context(), &guestdv1.ReclaimRequest{}); err != nil {
+		t.Fatalf("Reclaim active large: %v", err)
+	}
+	if drops.Load() != 2 || compacts.Load() != 1 || syncs.Load() != 0 || lastSlab.Load() {
+		t.Fatalf("active large: drops=%d compacts=%d syncs=%d slab=%v, want 2/1/0/false", drops.Load(), compacts.Load(), syncs.Load(), lastSlab.Load())
+	}
+
+	// Quiescent VM (no running command): syncs, drops slab+pagecache, compacts.
+	srv.mu.Lock()
+	srv.cmds["c1"].state = guestdv1.CommandState_COMMAND_STATE_EXITED
+	srv.mu.Unlock()
+	freed.Store(0)
+	if _, err := srv.Reclaim(t.Context(), &guestdv1.ReclaimRequest{}); err != nil {
+		t.Fatalf("Reclaim idle: %v", err)
+	}
+	if drops.Load() != 3 || compacts.Load() != 2 || syncs.Load() != 1 || !lastSlab.Load() {
+		t.Fatalf("idle: drops=%d compacts=%d syncs=%d slab=%v, want 3/2/1/true", drops.Load(), compacts.Load(), syncs.Load(), lastSlab.Load())
 	}
 }

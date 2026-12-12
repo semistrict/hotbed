@@ -96,7 +96,7 @@ type Server struct {
 
 	// Optional test hooks overriding Linux /proc & syscall operations.
 	syncFS         func()
-	dropCaches     func() error
+	dropCaches     func(includeSlab bool) error
 	compactMem     func() error
 	cleanFileBytes func() int64
 	reconfigureNet func(ctx context.Context, cidr, gateway string) error
@@ -782,11 +782,11 @@ func (s *Server) doSyncFS() {
 	syncFilesystems()
 }
 
-func (s *Server) doDropCaches() error {
+func (s *Server) doDropCaches(includeSlab bool) error {
 	if s.dropCaches != nil {
-		return s.dropCaches()
+		return s.dropCaches(includeSlab)
 	}
-	return dropPageCaches()
+	return dropPageCaches(includeSlab)
 }
 
 func (s *Server) doCompactMemory() error {
@@ -814,22 +814,32 @@ func (s *Server) Reclaim(_ context.Context, req *guestdv1.ReclaimRequest) (*gues
 	s.reclaimMu.Lock()
 	defer s.reclaimMu.Unlock()
 
-	// Flush dirty pages only when the VM is quiescent (idle or all commands
-	// frozen/exited): calling a global sync() during a proactive sweep while a
-	// build is actively writing blocks behind every dirty cladefs write and
-	// hits the worker's 10s RPC timeout. Boot writeback sysctls (64 MiB / 5s)
-	// already keep old build outputs flushed asynchronously so drop_caches
-	// drops them without stalling active writers.
-	if !s.hasRunningCommand() {
+	// Flush dirty pages, drop slab/dentry/inode caches (drop_caches=3), and
+	// run unconditional memory compaction only when the VM is quiescent (idle
+	// or all commands frozen/exited). While a build/test is actively running:
+	// - global sync() blocks behind active cladefs writers;
+	// - drop_caches=3 evicts dentry/inode caches and invokes synchronize_rcu_normal,
+	//   colliding with stat-heavy workloads (e.g. Bazel action cache checks)
+	//   and causing kernel spin storms under vCPU overcommit (board #17086);
+	// - unconditional compact_memory=1 triggers synchronous multi-vCPU page
+	//   migration even when no clean page cache was freed.
+	running := s.hasRunningCommand()
+	if !running {
 		s.doSyncFS()
 	}
-	_ = s.doDropCaches()
+	var before int64
+	if running {
+		before = s.readCleanFileBytes()
+	}
+	_ = s.doDropCaches(!running)
 	if req.GetId() != "" && req.GetBytes() > 0 {
 		if mc, ok := s.getCmd(req.GetId()); ok && mc.cg != nil {
 			_ = mc.cg.reclaim(req.GetBytes())
 		}
 	}
-	_ = s.doCompactMemory()
+	if !running || before-s.readCleanFileBytes() >= defaultFileCacheMinFreed {
+		_ = s.doCompactMemory()
+	}
 	return &guestdv1.ReclaimResponse{}, nil
 }
 

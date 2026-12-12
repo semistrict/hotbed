@@ -99,10 +99,13 @@ func (w *fileCacheWatcher) step(now time.Time) bool {
 	}
 	defer w.srv.reclaimMu.Unlock()
 
-	if !w.srv.hasRunningCommand() {
+	running := w.srv.hasRunningCommand()
+	if !running {
 		w.srv.doSyncFS()
 	}
-	_ = w.srv.doDropCaches()
+	// Only drop clean file pagecache (drop_caches=1) while a command is running
+	// so dentry/inode caches stay hot and VFS/RCU locks are not thrashed (#17086).
+	_ = w.srv.doDropCaches(!running)
 	after := w.srv.readCleanFileBytes()
 	freed := before - after
 	if freed < 0 {
