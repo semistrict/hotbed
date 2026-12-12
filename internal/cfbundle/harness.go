@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -55,7 +56,7 @@ type HarnessOptions struct {
 	// Persist is a directory the Worker's Durable Objects keep their state in,
 	// so it outlives the harness. Empty keeps state in memory.
 	Persist string
-	// ReadyTimeout bounds the wait for the harness to come up. Zero is 30s.
+	// ReadyTimeout bounds the wait for the harness to come up. Zero is 90s.
 	ReadyTimeout time.Duration
 }
 
@@ -83,12 +84,13 @@ func (o HarnessOptions) args(bundleDir string) []string {
 // process. Every Durable Object in it is reached through the X-Hotbed-Test-DO
 // header, so one Harness serves many isolated clusters.
 type Harness struct {
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	done   chan struct{} // closed once the process has exited
-	stderr *lockedBuffer
-	url    string
-	token  string
+	cmd              *exec.Cmd
+	stdin            io.WriteCloser
+	done             chan struct{} // closed once the process has exited
+	stderr           *lockedBuffer
+	url              string
+	token            string
+	ephemeralPersist string // removed after process exit when created automatically in /dev/shm
 }
 
 // StartHarness builds the cf-controller bundle if it is missing or stale, then
@@ -113,22 +115,49 @@ func StartHarness(ctx context.Context, opts HarnessOptions) (*Harness, error) {
 func startHarness(ctx context.Context, root, bundleDir string, opts HarnessOptions) (*Harness, error) {
 	timeout := opts.ReadyTimeout
 	if timeout == 0 {
-		timeout = 30 * time.Second
+		timeout = 90 * time.Second
 	}
+	// When no explicit persistence directory is requested, put ephemeral DO
+	// SQLite storage on /dev/shm (tmpfs) when available so parallel test suites
+	// do not block workerd's single event loop on disk fsyncs (board #17239).
+	var ephemeralPersist string
+	if opts.Persist == "" {
+		if fi, err := os.Stat("/dev/shm"); err == nil && fi.IsDir() {
+			if dir, err := os.MkdirTemp("/dev/shm", "hotbed-cfbundle-*"); err == nil {
+				ephemeralPersist = dir
+				opts.Persist = dir
+			}
+		}
+	}
+	cleanupEphemeral := func() {
+		if ephemeralPersist != "" {
+			_ = os.RemoveAll(ephemeralPersist)
+		}
+	}
+
 	ready := newReadyLine()
 	stderr := &lockedBuffer{}
 	cmd := exec.Command("node", append([]string{filepath.Join(root, harnessScript)}, opts.args(bundleDir)...)...)
 	cmd.Dir = filepath.Join(root, "cf-controller")
 	cmd.Stdout = ready
 	cmd.Stderr = stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
+		cleanupEphemeral()
 		return nil, err
 	}
 	if err := cmd.Start(); err != nil {
+		cleanupEphemeral()
 		return nil, fmt.Errorf("start the cf-controller harness: %w", err)
 	}
-	h := &Harness{cmd: cmd, stdin: stdin, done: make(chan struct{}), stderr: stderr}
+	h := &Harness{
+		cmd:              cmd,
+		stdin:            stdin,
+		done:             make(chan struct{}),
+		stderr:           stderr,
+		ephemeralPersist: ephemeralPersist,
+	}
 	var waitErr error
 	go func() {
 		waitErr = cmd.Wait()
@@ -148,6 +177,7 @@ func startHarness(ctx context.Context, root, bundleDir string, opts HarnessOptio
 		h.url, h.token = r.URL, r.Token
 		return h, nil
 	case <-h.done:
+		cleanupEphemeral()
 		return nil, fmt.Errorf("the cf-controller harness exited before it was ready (%v): %s", waitErr, stderr)
 	case <-time.After(timeout):
 		h.kill()
@@ -218,6 +248,7 @@ func (h *Harness) Close() error {
 	}
 	select {
 	case <-h.done:
+		h.removeEphemeralPersist()
 	case <-time.After(closeTimeout):
 		h.kill()
 	}
@@ -225,8 +256,20 @@ func (h *Harness) Close() error {
 }
 
 func (h *Harness) kill() {
-	_ = h.cmd.Process.Kill()
+	if h.cmd.Process != nil {
+		// Kill the whole process group (node + workerd child) so a timed-out
+		// harness never leaves an orphaned workerd burning CPU/I/O.
+		_ = syscall.Kill(-h.cmd.Process.Pid, syscall.SIGKILL)
+		_ = h.cmd.Process.Kill()
+	}
 	<-h.done
+	h.removeEphemeralPersist()
+}
+
+func (h *Harness) removeEphemeralPersist() {
+	if h.ephemeralPersist != "" {
+		_ = os.RemoveAll(h.ephemeralPersist)
+	}
 }
 
 // readyLine is an io.Writer that keeps the first line written to it and

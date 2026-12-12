@@ -63,6 +63,11 @@ func TestHarnessServesTestEndpointsAndAssetsThenCloses(t *testing.T) {
 	if err := h.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
+	if h.ephemeralPersist != "" {
+		if _, err := os.Stat(h.ephemeralPersist); !os.IsNotExist(err) {
+			t.Errorf("ephemeral persist dir %q still exists after Close: %v", h.ephemeralPersist, err)
+		}
+	}
 	select {
 	case <-h.done:
 	default:

@@ -161,6 +161,9 @@ const mfOpts = {
 };
 if (opts.persist) {
 	mfOpts.resourcePersistencePath = opts.persist;
+	const tmpDir = path.join(opts.persist, "tmp");
+	fs.mkdirSync(tmpDir, { recursive: true });
+	mfOpts.resourceTmpPath = tmpDir;
 }
 
 const mf = new Miniflare(mfOpts);

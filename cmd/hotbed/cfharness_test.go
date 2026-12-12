@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,37 +24,92 @@ import (
 	"github.com/semistrict/hotbed/internal/update"
 )
 
-// The cf-controller harness: one local Miniflare (workerd) instance shared
-// across the test binary, giving each cluster its own isolated SQLite Durable
-// Object via the X-Hotbed-Test-DO header.
+// The cf-controller harness pool: a small pool of local Miniflare (workerd)
+// instances shared across the test binary, giving each cluster its own
+// isolated SQLite Durable Object via the X-Hotbed-Test-DO header while
+// bounding active clusters per workerd event loop so high-core hosts do not
+// stall workerd under parallel -race runs (board #17239).
+const clustersPerHarness = 3
+
+type harnessSlot struct {
+	mu   sync.Mutex
+	inst *cfbundle.Harness
+	err  error
+}
+
 var (
-	harnessMu   sync.Mutex
-	harnessInst *cfbundle.Harness
-	harnessErr  error
-	harnessSeq  atomic.Int64
+	harnessPoolOnce sync.Once
+	harnessBootMu   sync.Mutex // serialize workerd launches so cold page-ins do not thrash
+	harnessPool     []*harnessSlot
+	harnessSlotCh   chan *harnessSlot
+	harnessSeq      atomic.Int64
 )
 
-func getCFHarness() (*cfbundle.Harness, error) {
-	harnessMu.Lock()
-	defer harnessMu.Unlock()
-	if harnessInst != nil || harnessErr != nil {
-		return harnessInst, harnessErr
+func initHarnessPool() {
+	harnessPoolOnce.Do(func() {
+		n := min(max(goruntime.GOMAXPROCS(0)/4, 1), 4)
+		harnessPool = make([]*harnessSlot, n)
+		for i := range n {
+			harnessPool[i] = &harnessSlot{}
+		}
+		harnessSlotCh = make(chan *harnessSlot, n*clustersPerHarness)
+		// Interleave slots so concurrent tests spread evenly across harnesses
+		// while sequential tests only boot harness 0.
+		for range clustersPerHarness {
+			for _, s := range harnessPool {
+				harnessSlotCh <- s
+			}
+		}
+	})
+}
+
+func (s *harnessSlot) get() (*cfbundle.Harness, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.inst != nil || s.err != nil {
+		return s.inst, s.err
 	}
-	harnessInst, harnessErr = cfbundle.StartHarness(context.Background(), cfbundle.HarnessOptions{})
-	return harnessInst, harnessErr
+	harnessBootMu.Lock()
+	defer harnessBootMu.Unlock()
+	s.inst, s.err = cfbundle.StartHarness(context.Background(), cfbundle.HarnessOptions{})
+	return s.inst, s.err
+}
+
+// acquireCFHarness checks out one cluster slot on a pooled workerd harness.
+// The caller must invoke the returned release func after the cluster stops.
+func acquireCFHarness() (*cfbundle.Harness, func(), error) {
+	initHarnessPool()
+	slot := <-harnessSlotCh
+	h, err := slot.get()
+	if err != nil {
+		harnessSlotCh <- slot
+		return nil, nil, err
+	}
+	var once sync.Once
+	return h, func() {
+		once.Do(func() { harnessSlotCh <- slot })
+	}, nil
 }
 
 func stopCFHarness() {
-	harnessMu.Lock()
-	h := harnessInst
-	harnessInst = nil
-	harnessMu.Unlock()
-	if h == nil {
-		return
+	var wg sync.WaitGroup
+	for _, s := range harnessPool {
+		s.mu.Lock()
+		h := s.inst
+		s.inst = nil
+		s.mu.Unlock()
+		if h == nil {
+			continue
+		}
+		wg.Add(1)
+		go func(h *cfbundle.Harness) {
+			defer wg.Done()
+			if err := h.Close(); err != nil {
+				fmt.Fprintf(os.Stderr, "stop the cf-controller harness: %v\n", err)
+			}
+		}(h)
 	}
-	if err := h.Close(); err != nil {
-		fmt.Fprintf(os.Stderr, "stop the cf-controller harness: %v\n", err)
-	}
+	wg.Wait()
 }
 
 // testServerConfig replaces controller.ServerConfig in clusterOpts.server.

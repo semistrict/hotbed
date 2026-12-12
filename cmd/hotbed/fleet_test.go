@@ -190,10 +190,13 @@ type clusterOpts struct {
 
 func newFleetWith(t *testing.T, n int, opts clusterOpts) *cluster {
 	t.Helper()
-	h, err := getCFHarness()
+	h, releaseHarness, err := acquireCFHarness()
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Registered first so LIFO cleanup releases the harness slot only after all
+	// worker engines, tunnels, and proxy servers for this cluster have stopped.
+	t.Cleanup(releaseHarness)
 	doName := fmt.Sprintf("test-%d-%d", os.Getpid(), harnessSeq.Add(1))
 
 	c := &cluster{
