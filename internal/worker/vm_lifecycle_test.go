@@ -634,6 +634,7 @@ func TestMeasuredVMStopsBeforeAnotherMeasurement(t *testing.T) {
 		t.Fatal(err)
 	}
 	eng.step(ctx)
+	waitForVMRetireIdle(t, eng)
 	want := "waiting for the VM a measurement ran in, workspace ws-a's, to stop"
 	if cur, _ := eng.Command(second.Id); cur.State != queued || cur.Reason != want {
 		t.Fatalf("m-b = %v (%q), want queued: %q", cur.State, cur.Reason, want)
