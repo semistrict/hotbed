@@ -303,7 +303,12 @@ export function createScheduleService(
 			}
 		}
 
-		await Promise.all(toLaunch.map((p) => finishStart(p.sc, p.run, p.key, p.abort)));
+		// Launch in waitUntil so workspace creation / capacity waits cannot block
+		// ControllerDO.runMaintenance() (or trip its 45s step timeout); ctrl.startingRuns
+		// already tracks each in-flight launch across subsequent alarms.
+		for (const p of toLaunch) {
+			ctrl.waitUntil(finishStart(p.sc, p.run, p.key, p.abort));
+		}
 	}
 
 	const impl: ServiceImpl<typeof ScheduleService> = {
