@@ -504,6 +504,66 @@ func TestSupervisorMigratesLegacyEmbeddedMachinedToCladefsApp(t *testing.T) {
 	}
 }
 
+// An adopted legacy embedded-cladefsd machined + worker stays running while
+// CladeFS.app is not installed or not serving (even when VMs are idle), so
+// upgrading hotbed never takes a working Mac offline before CladeFS.app is
+// ready; once CladeFS.app starts serving, it migrates onto --cladefs-socket
+// and cleans up ~/.hotbed/machined/cladefs.
+func TestSupervisorKeepsAdoptedLegacyMachinedRunningUntilCladefsAppReady(t *testing.T) {
+	base, err := os.MkdirTemp("/tmp", "hbmw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(base) })
+	p := NewPaths(base)
+	p.CladefsApp = filepath.Join(base, "cladefs-app")
+	machined, hotbed := makeFakeBinaries(t, base)
+	joinWorker(t, p, "https://controller.example.test")
+	makeOwnBucket(t, p)
+	makeLegacyCladefs(t, p)
+	oldMachined := startLegacyEmbeddedMachined(t, p, machined)
+	oldWorker := startProcess(t, hotbed, filepath.Join(p.Base, "worker.pid"), "serve", p.Worker)
+
+	seen := make(states, 64)
+	sup := &Supervisor{
+		Paths: p, Release: Release{Tag: "cladefs-v1"}, Exe: hotbed, Machined: machined,
+		Poll: 20 * time.Millisecond, MachinedStop: 5 * time.Second, WorkerStop: 5 * time.Second,
+		MachinedIdle:        func(context.Context) (bool, error) { return true, nil },
+		MachinedMaxDefer:    50 * time.Millisecond,
+		CladefsAppInstalled: func() bool { return false },
+		OnState:             func(st State) { seen <- st },
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { sup.Run(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+
+	adopted := seen.await(t, running, "adopted legacy embedded machined")
+	if adopted.MachinedPID != oldMachined || adopted.WorkerPID != oldWorker {
+		t.Fatalf("adopted (%d, %d), want (%d, %d)", adopted.MachinedPID, adopted.WorkerPID, oldMachined, oldWorker)
+	}
+	// Even past MachinedMaxDefer with idle VMs, the legacy worker stays up
+	// while CladeFS.app is unavailable.
+	time.Sleep(200 * time.Millisecond)
+	if !alive(oldMachined) || !alive(oldWorker) {
+		t.Fatalf("legacy machined (%d) or worker (%d) was stopped before CladeFS.app was ready", oldMachined, oldWorker)
+	}
+	if !dirExists(t, p.Cladefs) {
+		t.Fatalf("legacy dir %s deleted while still in use", p.Cladefs)
+	}
+
+	// Now start CladeFS.app: migration proceeds cleanly.
+	app := startFakeCladefsApp(t, p.CladefsApp, "s3://cells/v1")
+	defer app.stop()
+	migrated := seen.await(t, func(st State) bool { return running(st) && st.MachinedPID != oldMachined }, "migrated once CladeFS.app started")
+	if alive(oldMachined) || alive(oldWorker) {
+		t.Fatalf("legacy machined (%d) or worker (%d) survived migration to %+v", oldMachined, oldWorker, migrated)
+	}
+	if dirExists(t, p.Cladefs) || dirExists(t, p.ownBucket()) {
+		t.Fatalf("legacy dirs (%s, %s) outlived migration", p.Cladefs, p.ownBucket())
+	}
+}
+
 // A legacy embedded-cladefsd machined with no worker beside it stops right
 // away; if CladeFS.app is not running yet, the Supervisor enters "waiting" and
 // preserves ~/.hotbed/machined/cladefs so the user can import it into CladeFS.app.

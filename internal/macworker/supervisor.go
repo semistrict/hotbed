@@ -394,15 +394,29 @@ func (s *Supervisor) Run(ctx context.Context) {
 				}
 			}
 			why := machinedOutdated(mach, release, s.wantRelease())
-			if why != "" && s.machinedUpgradeDue(ctx, &deferredSince, why) {
-				if s.Machined == "" {
-					if _, err := s.ensureRelease(ctx); err != nil {
-						s.Log.Warn("macworker: prefetch new machined release before upgrade", "want", s.Release.Tag, "err", err)
-						break
+			if why != "" {
+				// Never tear down a running legacy embedded machined (or a
+				// running release upgrade) before CladeFS.app is actually
+				// serving — otherwise upgrading hotbed on a Mac without
+				// CladeFS.app takes a working node offline into "waiting".
+				if _, waitWhy, err := s.probeCladefs(ctx); err != nil || waitWhy != "" {
+					if !mach.externalCladefs {
+						// Reset deferral so once CladeFS.app becomes ready,
+						// active VMs still get a full deferral window.
+						deferredSince = time.Time{}
 					}
+					break
 				}
-				stopAll(false)
-				continue
+				if s.machinedUpgradeDue(ctx, &deferredSince, why) {
+					if s.Machined == "" {
+						if _, err := s.ensureRelease(ctx); err != nil {
+							s.Log.Warn("macworker: prefetch new machined release before upgrade", "want", s.Release.Tag, "err", err)
+							break
+						}
+					}
+					stopAll(false)
+					continue
+				}
 			}
 		}
 

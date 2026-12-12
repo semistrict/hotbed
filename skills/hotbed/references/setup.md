@@ -102,10 +102,11 @@ worker (root) moves its `cladefsd.service` onto the cluster's secrets itself: it
 `/etc/cladefs/cladefsd.env` (keeping the host's own variables, those other than `CLADEFSD_BUCKET`,
 `CLADEFSD_TOKEN` and `AWS_*`) and `master-key`, waits up to 10 minutes for its commands to end, and
 restarts cladefsd. On macOS, the worker shares `CladeFS.app`'s single `cladefsd` service and cache
-under `~/.cladefs/` (`~/.cladefs/cladefsd.sock`) — updating `CladeFS.app`'s config restarts the Mac
-worker against it automatically, and stopping `CladeFS.app` cleanly stops the Mac worker until
-`CladeFS.app` runs again. Changing a secret moves every Linux node; the cells a node recorded in the
-bucket it left are forgotten, none deleted.
+under `~/.cladefs/` (`~/.cladefs/cladefsd.sock`): stopping `CladeFS.app` cleanly stops the Mac
+worker until `CladeFS.app` runs again, and saving a new config in `CladeFS.app` (which drains and
+relaunches its daemon) brings the Mac worker back up on the new config; `hotbed node show NAME`
+reports any bucket or secrets mismatch against the cluster. Changing a secret moves every Linux
+node; the cells a node recorded in the bucket it left are forgotten, none deleted.
 
 Vultr refuses every request from Cloudflare Workers (an nginx 403 at its edge, whatever the key),
 so the controller makes its Vultr calls through an online worker that is no cloud node

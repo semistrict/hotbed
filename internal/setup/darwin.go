@@ -164,7 +164,9 @@ func setRunning(ctx context.Context, dir string, on bool) (Status, error) {
 			WithSuggestion("hotbed daemon install")
 	}
 	// The daemon's macOS supervisor stops machined in up to 90 s.
-	deadline := time.Now().Add(2 * time.Minute)
+	startedAt := time.Now()
+	const waitingConfirmGrace = 3 * time.Second
+	deadline := startedAt.Add(2 * time.Minute)
 	for {
 		st, err := GetStatus(ctx, dir)
 		if err != nil {
@@ -173,11 +175,11 @@ func setRunning(ctx context.Context, dir string, on bool) (Status, error) {
 		if st.Mac.State == want {
 			return st, nil
 		}
-		if on && st.Mac.State == "waiting" {
+		if on && st.Mac.State == "waiting" && startStateObserved(*st.Mac, startedAt, time.Now(), waitingConfirmGrace) {
 			return st, api.Errorf(api.CodeNotReady, "the worker is waiting for CladeFS.app: %s", st.Mac.Detail).
 				WithSuggestion("open CladeFS.app and ensure its service is running")
 		}
-		if on && st.Mac.State == "error" {
+		if on && st.Mac.State == "error" && startStateObserved(*st.Mac, startedAt, time.Now(), waitingConfirmGrace) {
 			return st, api.Errorf(api.CodeInternal, "the worker failed to start: %s", st.Mac.Detail)
 		}
 		if time.Now().After(deadline) {
@@ -288,6 +290,13 @@ func joinedController(baseDir string) (string, error) {
 		return "", err
 	}
 	return cfg.Worker.Controller, nil
+}
+
+// startStateObserved reports whether a "waiting" or "error" status read during
+// Start reflects the supervisor's observation after Start ran (rather than a
+// stale pre-Start status written before the user opened CladeFS.app).
+func startStateObserved(st macworker.State, startedAt, now time.Time, grace time.Duration) bool {
+	return st.UpdatedAt.After(startedAt) || now.Sub(startedAt) >= grace
 }
 
 // daemonLoaded reports whether launchd runs hotbed's daemon.

@@ -40,9 +40,12 @@ func TestMachinedVMConfigDisablesDAXOnlyOnDarwin(t *testing.T) {
 	if linuxCfg.MachinedImages != vm.DefaultLinuxMachinedImages {
 		t.Fatalf("machinedVMConfig(linux) MachinedImages = %q, want %q", linuxCfg.MachinedImages, vm.DefaultLinuxMachinedImages)
 	}
-	storeCfg := machinedStoreConfig(t.TempDir(), statedir.VMConfig{Enabled: true}, "linux")
+	storeCfg := machinedStoreConfig(t.TempDir(), statedir.VMConfig{
+		Enabled:            true,
+		CladefsControlSock: "/run/cladefsd/control.sock",
+	}, "linux")
 	if storeCfg.ControlSock != vm.DefaultLinuxMachinedSock || storeCfg.VMSock != vm.DefaultLinuxMachinedSock {
-		t.Fatalf("machinedStoreConfig(linux) socks = (%q, %q), want %q", storeCfg.ControlSock, storeCfg.VMSock, vm.DefaultLinuxMachinedSock)
+		t.Fatalf("machinedStoreConfig(linux) socks = (%q, %q), want %q (must ignore stale CladefsControlSock)", storeCfg.ControlSock, storeCfg.VMSock, vm.DefaultLinuxMachinedSock)
 	}
 	extCfg := machinedStoreConfig(t.TempDir(), statedir.VMConfig{
 		Enabled:            true,

@@ -97,20 +97,25 @@ func newVMBackend(workerDir string, cfg statedir.VMConfig) *VMBackend {
 }
 
 // machinedStoreConfig is how a worker reaches the cladefs daemon holding its
-// VMs' cells: CladefsControlSock when set (e.g. macOS sharing CladeFS.app's
-// ~/.cladefs/cladefsd.sock), else machined's own socket (embedded cladefsd).
-// On macOS, image tars for ImportImage are staged inside workerDir (machined
-// and CladeFS.app run as the worker's user). On Linux, machined.service runs
-// as User=cladefsd with ProtectSystem=strict, so image tars are staged under
-// cfg.CellRoot or <machinedImages>/hotbed.
+// VMs' cells: on macOS, CladefsControlSock when set (sharing CladeFS.app's
+// ~/.cladefs/cladefsd.sock), else machined's own socket. On Linux, machined
+// always embeds cladefsd and serves Cladefsd on MachinedSock (never
+// CladefsControlSock, which could hold a stale /run/cladefsd/control.sock from
+// a pre-machined controller config). On macOS, image tars for ImportImage are
+// staged inside workerDir (machined and CladeFS.app run as the worker's user).
+// On Linux, machined.service runs as User=cladefsd with ProtectSystem=strict,
+// so image tars are staged under cfg.CellRoot or <machinedImages>/hotbed.
 func machinedStoreConfig(workerDir string, cfg statedir.VMConfig, goos string) cladefs.Config {
 	cfg = machinedVMConfig(cfg, goos)
 	cellRoot := filepath.Join(workerDir, "cells")
+	controlSock := cfg.MachinedSock
 	if goos == "linux" {
 		cellRoot = cmp.Or(cfg.CellRoot, filepath.Join(cfg.MachinedImages, "hotbed"))
+	} else if goos == "darwin" && cfg.CladefsControlSock != "" {
+		controlSock = cfg.CladefsControlSock
 	}
 	return cladefs.Config{
-		ControlSock: cmp.Or(cfg.CladefsControlSock, cfg.MachinedSock),
+		ControlSock: controlSock,
 		VMSock:      cfg.MachinedSock,
 		CellRoot:    cellRoot,
 		TenantID:    cfg.TenantID,
