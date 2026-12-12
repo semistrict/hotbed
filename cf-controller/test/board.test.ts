@@ -1125,4 +1125,60 @@ describe("BoardService", () => {
 		expect(globalMsgs.status).toBe(200);
 		expect(globalMsgs.data.messages ?? []).toHaveLength(0);
 	});
+
+	it("handles long --text queries with underscores/wildcards without SQLITE_ERROR (#17114)", async () => {
+		const doName = "board-long-text-query-test";
+		await seedProject(doName, "cladefs");
+		const owner = ownerCaller("ramon@echophase.com");
+		const longSymbol = "a_boots_control_rpcs_meet_their_budgets_at_ordered";
+		const veryLongQuery = `${longSymbol}_with_extra_100_percent_%_wildcard_padding_beyond_sqlite_50_byte_like_limit`;
+
+		const posted = await rpc<{ message: { id: string } }>(
+			doName,
+			"/hotbed.v1.BoardService/PostBoardMessage",
+			{
+				project: "cladefs",
+				text: `Test failure in ${veryLongQuery.toUpperCase()} during CI`,
+			},
+			owner,
+		);
+		expect(posted.status).toBe(200);
+
+		const hit = await rpc<{ threads?: { message: { id: string } }[] }>(
+			doName,
+			"/hotbed.v1.BoardService/ListBoardThreads",
+			{ project: "cladefs", text: longSymbol },
+			owner,
+		);
+		expect(hit.status).toBe(200);
+		expect(hit.data.threads?.map((t) => t.message.id)).toEqual([posted.data.message.id]);
+
+		const veryLongHit = await rpc<{ threads?: { message: { id: string } }[] }>(
+			doName,
+			"/hotbed.v1.BoardService/ListBoardThreads",
+			{ project: "cladefs", text: veryLongQuery },
+			owner,
+		);
+		expect(veryLongHit.status).toBe(200);
+		expect(veryLongHit.data.threads?.map((t) => t.message.id)).toEqual([posted.data.message.id]);
+
+		const miss = await rpc<{ threads?: { message: { id: string } }[] }>(
+			doName,
+			"/hotbed.v1.BoardService/ListBoardThreads",
+			{ project: "cladefs", text: `${veryLongQuery}_nonexistent` },
+			owner,
+		);
+		expect(miss.status).toBe(200);
+		expect(miss.data.threads ?? []).toHaveLength(0);
+
+		// Same class of bug on ListAgents search query.
+		const agentSearch = await rpc<{ agents?: unknown[] }>(
+			doName,
+			"/hotbed.v1.AgentService/ListAgents",
+			{ query: veryLongQuery },
+			owner,
+		);
+		expect(agentSearch.status).toBe(200);
+		expect(agentSearch.data.agents ?? []).toHaveLength(0);
+	});
 });

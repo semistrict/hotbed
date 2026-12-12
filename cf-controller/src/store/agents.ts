@@ -368,14 +368,10 @@ export class AgentStore {
 			bindings.push(pid);
 		}
 		if (opts.query?.trim()) {
-			where.push("a.search_text LIKE ? ESCAPE '\\'");
-			const escaped = opts.query
-				.trim()
-				.toLowerCase()
-				.replaceAll("\\", "\\\\")
-				.replaceAll("%", "\\%")
-				.replaceAll("_", "\\_");
-			bindings.push(`%${escaped}%`);
+			// Use instr() rather than LIKE to avoid SQLite's 50-byte
+			// SQLITE_MAX_LIKE_PATTERN_LENGTH limit on long queries (#17114).
+			where.push("instr(a.search_text, ?) > 0");
+			bindings.push(opts.query.trim().toLowerCase());
 		}
 
 		const orderBy = (() => {

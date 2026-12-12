@@ -438,10 +438,6 @@ function unmarshalEvent(doc: string): BoardEvent {
 	return fromJsonString(BoardEventSchema, doc || "{}", { ignoreUnknownFields: true });
 }
 
-function likeEscape(text: string): string {
-	return text.replace(/[\\%_]/g, (c) => `\\${c}`);
-}
-
 function actorKindWord(k: BoardActorKind): string {
 	switch (k) {
 		case BoardActorKind.PERSON:
@@ -554,11 +550,13 @@ export class BoardStore {
 			if (!q.includes("+")) principals.add(q);
 		}
 		const lower = q.toLowerCase();
+		const prefix = `${lower}/`;
 		const rows = this.sql
 			.exec(
-				"SELECT id, handle_lower, doc FROM board_actors WHERE handle_lower = ? OR handle_lower LIKE ?",
+				"SELECT id, handle_lower, doc FROM board_actors WHERE handle_lower = ? OR substr(handle_lower, 1, length(?)) = ?",
 				lower,
-				`${lower}/%`,
+				prefix,
+				prefix,
 			)
 			.toArray();
 		for (const r of rows) {
@@ -1692,8 +1690,11 @@ export class BoardStore {
 			);
 		}
 		if (opts.text.trim()) {
-			msgWhere.push("m.text_lower LIKE ? ESCAPE '\\'");
-			msgVals.push(`%${likeEscape(opts.text.trim().toLowerCase())}%`);
+			// Use instr() rather than LIKE: Cloudflare DO SQLite enforces a
+			// 50-byte SQLITE_MAX_LIKE_PATTERN_LENGTH limit that rejects long
+			// queries or queries with many escaped underscores (board #17114).
+			msgWhere.push("instr(m.text_lower, ?) > 0");
+			msgVals.push(opts.text.trim().toLowerCase());
 		}
 		for (const lf of opts.labels) {
 			if (lf.values.length === 0) {
@@ -2688,12 +2689,12 @@ export class BoardStore {
 			const f = opts.forActor.trim();
 			const res = this.resolveByTarget(f);
 			const candidates = new Set([f, ...res.actors]);
-			// Also match suffix +profile
-			const suffix = f.toLowerCase();
+			// Also match suffix +profile without LIKE pattern length limits or wildcard escapes.
+			const suffix = `+${f.toLowerCase()}`;
 			where.push(
-				`(r.task_for IN (${[...candidates].map(() => "?").join(",")}) OR lower(r.task_for) LIKE ?)`,
+				`(r.task_for IN (${[...candidates].map(() => "?").join(",")}) OR substr(lower(r.task_for), -length(?)) = ?)`,
 			);
-			vals.push(...candidates, `%+${suffix}`);
+			vals.push(...candidates, suffix, suffix);
 		}
 		if (opts.needs > 0) {
 			where.push(
