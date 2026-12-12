@@ -1594,10 +1594,11 @@ export function createCIService(
 								planForIf!,
 								job.jobKey,
 								combos,
+								run.id,
 							);
 							const normSha = run.sha.trim().toLowerCase();
 							const canReuseDynamic = Boolean(
-								run.clean && job.reusable && FULL_SHA_RE.test(normSha),
+								!run.fresh && run.clean && job.reusable && FULL_SHA_RE.test(normSha),
 							);
 							const reusedSourceRuns = new Set<string>();
 							const expandNow = ctrl.now();
@@ -1619,7 +1620,7 @@ export function createCIService(
 										? ctrl.store.ci.findReusablePassingJob?.(
 												run.project,
 												run.repo,
-												normSha,
+												run.treeSha || normSha,
 												legSpecHash,
 											)
 										: undefined;
@@ -1641,7 +1642,7 @@ export function createCIService(
 										annotationsJson: reused.annotationsJson,
 										summary:
 											reused.summary ||
-											`Reused passing result from ${reused.runId} (${normSha.slice(0, 8)})`,
+											`Reused passing result from ${reused.runId} (${reused.sha.slice(0, 8)})`,
 										logObjectKey: reused.logObjectKey,
 										logBytesRaw: reused.logBytesRaw,
 										logExpiresAt: reused.logExpiresAt,
@@ -1942,6 +1943,7 @@ export function createCIService(
 			workflowFile: row.workflowFile,
 			ref: row.ref,
 			sha: row.sha,
+			treeSha: row.treeSha,
 			event: row.event,
 			actor: row.actor,
 			status: row.status,
@@ -2335,6 +2337,7 @@ export function createCIService(
 		keepOnFail: boolean;
 		keepWorkspace: boolean;
 		fresh?: boolean;
+		treeSha?: string;
 		dirty?: boolean;
 		localGitBundle?: Uint8Array;
 		webhookId?: string;
@@ -2377,8 +2380,12 @@ export function createCIService(
 		const normSha = opts.sha.trim().toLowerCase();
 		const hasCustomEnv = opts.hasCustomEnv ?? Object.keys(opts.extraEnv).length > 0;
 		const isClean = !opts.dirty && !hasCustomEnv && opts.event !== "schedule";
+		const treeSha =
+			FULL_SHA_RE.test(normSha) && opts.treeSha && FULL_SHA_RE.test(opts.treeSha)
+				? opts.treeSha.toLowerCase()
+				: "";
 		const canReuse = !opts.fresh && isClean && FULL_SHA_RE.test(normSha);
-		const specHashes = await computeJobSpecHashes(plan);
+		const specHashes = await computeJobSpecHashes(plan, runId);
 
 		let bundleObjectKey = "";
 		if (bundle && bundle.byteLength > 0 && gcBucket) {
@@ -2405,6 +2412,8 @@ export function createCIService(
 			workflowYaml: opts.rawYaml,
 			ref: opts.ref || "refs/heads/main",
 			sha: normSha,
+			treeSha,
+			fresh: opts.fresh ? 1 : 0,
 			event: opts.event || "workflow_dispatch",
 			actor: opts.actor || "hotbed",
 			status: "running",
@@ -2452,7 +2461,12 @@ export function createCIService(
 
 				const reused =
 					canReuse && specHash && !jDef.hasDynamicMatrix
-						? ctrl.store.ci.findReusablePassingJob(opts.project, opts.repo, normSha, specHash)
+						? ctrl.store.ci.findReusablePassingJob(
+								opts.project,
+								opts.repo,
+								treeSha || normSha,
+								specHash,
+							)
 						: undefined;
 
 				if (reused) {
@@ -2478,7 +2492,7 @@ export function createCIService(
 						annotationsJson: reused.annotationsJson,
 						summary:
 							reused.summary ||
-							`Reused passing result from ${reused.runId} (${normSha.slice(0, 8)})`,
+							`Reused passing result from ${reused.runId} (${reused.sha.slice(0, 8)})`,
 						logObjectKey: reused.logObjectKey,
 						logBytesRaw: reused.logBytesRaw,
 						logExpiresAt: reused.logExpiresAt,
@@ -2691,6 +2705,33 @@ export function createCIService(
 		return ctrl.store.ci.getRun(run.id);
 	}
 
+	// A signed push normally includes the root tree. PRs supply only the head
+	// commit. Resolve it once per delivery and never guess from a moving ref.
+	async function resolveTree(webhook: CIGithubWebhookRow, sha: string): Promise<string> {
+		const parsed = parseGitHubOwnerRepo(webhook.githubRepo, webhook.githubHost || "github.com");
+		if (!parsed || !FULL_SHA_RE.test(sha)) return "";
+		try {
+			const auth = await resolveWebhookApiAuth(webhook, { preferApp: true });
+			if (!auth) return "";
+			const response = await fetch(
+				`${auth.apiBase.replace(/\/+$/, "")}/repos/${parsed.fullName}/git/commits/${sha}`,
+				{
+					headers: {
+						Authorization: `Bearer ${auth.token}`,
+						"User-Agent": "hotbed-cf-controller",
+						Accept: "application/vnd.github+json",
+					},
+				},
+			);
+			if (!response.ok) return "";
+			const commit = await response.json<{ sha?: string; tree?: { sha?: string } }>();
+			if (commit.sha?.toLowerCase() === sha.toLowerCase()) return commit.tree?.sha ?? "";
+		} catch {
+			// Without a verified tree only the exact commit is eligible.
+		}
+		return "";
+	}
+
 	async function fetchWorkflowYamlFromGitHub(
 		webhook: CIGithubWebhookRow,
 		workflowFile: string,
@@ -2879,6 +2920,11 @@ export function createCIService(
 				isBranch && repoObj?.default_branch && shortName === repoObj.default_branch,
 			);
 
+			const head = payload.head_commit as { id?: string; tree_id?: string } | undefined;
+			let treeSha =
+				head?.id === sha && head.tree_id && FULL_SHA_RE.test(head.tree_id)
+					? head.tree_id
+					: undefined;
 			const beforeSha = typeof payload.before === "string" ? payload.before.trim() : "";
 			const triggeredRuns: string[] = [];
 			for (const wf of workflows) {
@@ -2942,6 +2988,7 @@ export function createCIService(
 						workflowFile: wf.workflowFile,
 						ref,
 						sha,
+						treeSha: (treeSha ??= await resolveTree(webhook, sha)),
 						event: "push",
 						actor,
 						jobFilter: "",
@@ -3008,6 +3055,7 @@ export function createCIService(
 
 			const ref = `refs/pull/${prNumber}/head`;
 			const actor = sender || pr?.user?.login || "github";
+			let treeSha: string | undefined;
 			const triggeredRuns: string[] = [];
 
 			for (const wf of workflows) {
@@ -3071,6 +3119,7 @@ export function createCIService(
 						workflowFile: wf.workflowFile,
 						ref,
 						sha,
+						treeSha: (treeSha ??= await resolveTree(webhook, sha)),
 						event: "pull_request",
 						actor,
 						jobFilter: "",
@@ -3155,6 +3204,7 @@ export function createCIService(
 				keepOnFail: req.keepOnFail,
 				keepWorkspace: req.keepWorkspace,
 				fresh: req.fresh,
+				treeSha: req.treeSha,
 				dirty: req.dirty,
 				localGitBundle: req.localGitBundle.byteLength > 0 ? req.localGitBundle : undefined,
 			});
@@ -3659,6 +3709,7 @@ export function createCIService(
 				keepOnFail: Boolean(wf.keepOnFail),
 				keepWorkspace: req.keepWorkspace,
 				fresh: req.fresh,
+				treeSha: req.treeSha,
 				dirty: req.dirty,
 				localGitBundle: req.localGitBundle.byteLength > 0 ? req.localGitBundle : undefined,
 			});

@@ -77,7 +77,35 @@ function stripJobForSpecHash(rawJob: Record<string, unknown>): Record<string, un
 	return stripped;
 }
 
-async function computePlanSpecHashMaps(plan: ParsedWorkflow): Promise<{
+// GitHub context and runner variables are inputs outside the source tree.
+// Bind explicit references to this run. Its digest also reaches every dependent.
+function jobSpec(
+	plan: ParsedWorkflow,
+	job: ParsedWorkflowJob,
+	runId: string,
+	aggregates: Map<string, string>,
+) {
+	const inputs = JSON.stringify([plan.workflowEnv, plan.workflowDefaults, job.rawJob]);
+	return {
+		v: 2,
+		workflowEnv: plan.workflowEnv ?? null,
+		workflowDefaults: plan.workflowDefaults ?? null,
+		jobKey: job.key,
+		job: stripJobForSpecHash(job.rawJob),
+		context:
+			/\bgithub\s*(?:\[|\.(?!com\b))|\bGITHUB_(?:SHA|REF|EVENT|ACTOR|HEAD|BASE|PR|RUN|WORKFLOW|REPOSITORY)(?:_\w+)?\b|\btoJSON\(\s*github\s*\)/i.test(
+				inputs,
+			)
+				? runId
+				: "",
+		upstream: [...job.needs].sort().map((dep) => `${dep}:${aggregates.get(dep) ?? ""}`),
+	};
+}
+
+async function computePlanSpecHashMaps(
+	plan: ParsedWorkflow,
+	runId: string,
+): Promise<{
 	cellHashes: Map<string, string>;
 	jobAggregateHashes: Map<string, string>;
 }> {
@@ -90,10 +118,7 @@ async function computePlanSpecHashMaps(plan: ParsedWorkflow): Promise<{
 
 	for (const key of byLayer) {
 		const job = plan.jobs.get(key)!;
-		const strippedJob = stripJobForSpecHash(job.rawJob);
-		const upstreamHashes = [...job.needs]
-			.sort()
-			.map((dep) => `${dep}:${jobAggregateHashes.get(dep) ?? ""}`);
+		const spec = jobSpec(plan, job, runId, jobAggregateHashes);
 
 		const legDigests: string[] = [];
 		for (let idx = 0; idx < job.matrixCombos.length; idx++) {
@@ -101,15 +126,7 @@ async function computePlanSpecHashMaps(plan: ParsedWorkflow): Promise<{
 			const resolvedRunsOn = job.runsOn.map((r) =>
 				interpolateMatrixExpr(r, combo, job.matrixCombos.length, idx),
 			);
-			const payload = canonicalJson({
-				v: 1,
-				workflowEnv: plan.workflowEnv ?? null,
-				workflowDefaults: plan.workflowDefaults ?? null,
-				job: strippedJob,
-				runsOn: resolvedRunsOn,
-				matrix: combo,
-				upstream: upstreamHashes,
-			});
+			const payload = canonicalJson({ ...spec, runsOn: resolvedRunsOn, matrix: combo });
 			const h = await sha256Hex16(payload);
 			cellHashes.set(`${key}\0${canonicalJson(combo)}`, h);
 			legDigests.push(h);
@@ -128,8 +145,11 @@ async function computePlanSpecHashMaps(plan: ParsedWorkflow): Promise<{
  * `matrixCombo` and interpolated `runs-on`, plus the sorted spec hashes of all upstream `needs:`
  * cells (so modifying an upstream build job invalidates downstream test jobs).
  */
-export async function computeJobSpecHashes(plan: ParsedWorkflow): Promise<Map<string, string>> {
-	return (await computePlanSpecHashMaps(plan)).cellHashes;
+export async function computeJobSpecHashes(
+	plan: ParsedWorkflow,
+	runId = "",
+): Promise<Map<string, string>> {
+	return (await computePlanSpecHashMaps(plan, runId)).cellHashes;
 }
 
 /**
@@ -140,29 +160,19 @@ export async function computeDynamicJobLegSpecHashes(
 	plan: ParsedWorkflow,
 	jobKey: string,
 	combos: Array<Record<string, unknown>>,
+	runId = "",
 ): Promise<string[]> {
 	const job = plan.jobs.get(jobKey);
 	if (!job) return combos.map(() => "");
-	const { jobAggregateHashes } = await computePlanSpecHashMaps(plan);
-	const strippedJob = stripJobForSpecHash(job.rawJob);
-	const upstreamHashes = [...job.needs]
-		.sort()
-		.map((dep) => `${dep}:${jobAggregateHashes.get(dep) ?? ""}`);
+	const { jobAggregateHashes } = await computePlanSpecHashMaps(plan, runId);
+	const spec = jobSpec(plan, job, runId, jobAggregateHashes);
 	const out: string[] = [];
 	for (let idx = 0; idx < combos.length; idx++) {
 		const combo = combos[idx]!;
 		const resolvedRunsOn = job.runsOn.map((r) =>
 			interpolateMatrixExpr(r, combo, combos.length, idx),
 		);
-		const payload = canonicalJson({
-			v: 1,
-			workflowEnv: plan.workflowEnv ?? null,
-			workflowDefaults: plan.workflowDefaults ?? null,
-			job: strippedJob,
-			runsOn: resolvedRunsOn,
-			matrix: combo,
-			upstream: upstreamHashes,
-		});
+		const payload = canonicalJson({ ...spec, runsOn: resolvedRunsOn, matrix: combo });
 		out.push(await sha256Hex16(payload));
 	}
 	return out;

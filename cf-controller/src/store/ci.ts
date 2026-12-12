@@ -1,5 +1,12 @@
 import { desc, eq, lte, gt, and, asc, inArray, ne, like } from "drizzle-orm";
-import { ciBlobs, ciGithubWebhooks, ciJobs, ciRuns, ciWorkflows } from "../db/schema.ts";
+import {
+	ciAttempts,
+	ciBlobs,
+	ciGithubWebhooks,
+	ciJobs,
+	ciRuns,
+	ciWorkflows,
+} from "../db/schema.ts";
 import { ErrorCode, hotbedError } from "../errors.ts";
 import type { SqlKernel } from "./kernel.ts";
 
@@ -105,6 +112,27 @@ export class CIStore {
 
 	updateJob(id: string, patch: Partial<typeof ciJobs.$inferInsert>): void {
 		this.sql.db.update(ciJobs).set(patch).where(eq(ciJobs.id, id)).run();
+		if (patch.status !== "completed") return;
+		const job = this.getJob(id);
+		if (job.reusedFromJobId || job.conclusion === "skipped") return;
+		const run = this.getRun(job.runId);
+		this.sql.db
+			.insert(ciAttempts)
+			.values({
+				project: run.project,
+				repo: run.repo,
+				source: run.treeSha || job.sha,
+				specHash: job.specHash,
+				jobId: id,
+				attempt: job.attempt,
+				conclusion: job.conclusion,
+				reusable: run.clean && job.reusable ? 1 : 0,
+				endedAt: job.endedAt,
+				durationMs: job.durationMs,
+				commandId: job.commandId,
+			})
+			.onConflictDoNothing()
+			.run();
 	}
 
 	deleteJob(id: string): void {
@@ -161,39 +189,40 @@ export class CIStore {
 		return out;
 	}
 
-	/**
-	 * Finds the most recent clean, reusable passing job matching `(project, repo, sha, specHash)`.
-	 * Bounded query over the partial `(sha, spec_hash, status)` index.
-	 */
+	// Read one execution, never a chain of copied results. A newer failure
+	// supersedes a pass. An in-place retry may have replaced its outputs.
 	findReusablePassingJob(
 		project: string,
 		repo: string,
-		sha: string,
+		source: string,
 		specHash: string,
 	): CIJobRow | undefined {
-		if (!sha || !specHash) return undefined;
-		const candidates = this.sql.db
+		if (!source || !specHash) return undefined;
+		const last = this.sql.db
 			.select()
-			.from(ciJobs)
+			.from(ciAttempts)
 			.where(
 				and(
-					eq(ciJobs.sha, sha),
-					eq(ciJobs.specHash, specHash),
-					eq(ciJobs.reusable, 1),
-					eq(ciJobs.status, "completed"),
-					eq(ciJobs.conclusion, "success"),
+					eq(ciAttempts.project, project),
+					eq(ciAttempts.repo, repo),
+					eq(ciAttempts.source, source),
+					eq(ciAttempts.specHash, specHash),
+					eq(ciAttempts.reusable, 1),
 				),
 			)
-			.orderBy(desc(ciJobs.endedAt))
-			.limit(10)
-			.all();
-		for (const job of candidates) {
-			const parent = this.tryGetRun(job.runId);
-			if (!parent || !parent.clean) continue;
-			if (parent.project !== project) continue;
-			if (repo && parent.repo && parent.repo !== repo) continue;
+			.orderBy(desc(ciAttempts.id))
+			.limit(1)
+			.get();
+		if (last?.conclusion !== "success") return undefined;
+		const job = this.sql.db.select().from(ciJobs).where(eq(ciJobs.id, last.jobId)).get();
+		if (
+			job?.attempt === last.attempt &&
+			job.status === "completed" &&
+			job.conclusion === "success" &&
+			job.reusable &&
+			!job.reusedFromJobId
+		)
 			return job;
-		}
 		return undefined;
 	}
 

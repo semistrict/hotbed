@@ -20,21 +20,36 @@ const maxLocalCIGitBundleBytes = 16 * 1024 * 1024
 // tracked by commit SHA and reused when the commit is later pushed / opened as a PR.
 func (h cliHooks) PrepareLocalCIRun(ctx context.Context, _ *apicmd.Call, req *pb.StartCIRunRequest) error {
 	if strings.TrimSpace(req.Sha) != "" {
+		req.TreeSha = h.localCITree(ctx, req.Sha)
 		return nil
 	}
 	if r := strings.TrimSpace(req.Ref); r != "" && r != "refs/heads/main" {
 		return nil
 	}
-	return h.prepareLocalCICommit(ctx, req.Project, req.CheckoutRemote, &req.Ref, &req.Sha, &req.LocalGitBundle)
+	return h.prepareLocalCICommit(ctx, req.Project, req.CheckoutRemote, &req.Ref, &req.Sha, &req.TreeSha, &req.LocalGitBundle)
 }
 
 // PrepareLocalCITrigger populates req.Sha, req.Ref, and (for unpushed clean commits)
 // req.LocalGitBundle from the current checkout when neither --sha nor --ref was passed.
 func (h cliHooks) PrepareLocalCITrigger(ctx context.Context, _ *apicmd.Call, req *pb.TriggerCIWorkflowRequest) error {
 	if strings.TrimSpace(req.Sha) != "" || strings.TrimSpace(req.Ref) != "" {
+		req.TreeSha = h.localCITree(ctx, req.Sha)
 		return nil
 	}
-	return h.prepareLocalCICommit(ctx, req.Project, req.CheckoutRemote, &req.Ref, &req.Sha, &req.LocalGitBundle)
+	return h.prepareLocalCICommit(ctx, req.Project, req.CheckoutRemote, &req.Ref, &req.Sha, &req.TreeSha, &req.LocalGitBundle)
+}
+
+// Resolve the pinned object, even when HEAD moves during preparation.
+func (h cliHooks) localCITree(ctx context.Context, sha string) string {
+	if len(sha) != 40 || strings.Trim(sha, "0123456789abcdefABCDEF") != "" {
+		return ""
+	}
+	wd, err := h.here.getwd()
+	if err != nil {
+		return ""
+	}
+	tree, _ := gitOutputQuiet(ctx, wd, "--no-replace-objects", "rev-parse", "--verify", sha+"^{tree}")
+	return tree
 }
 
 func (h cliHooks) prepareLocalCICommit(
@@ -42,7 +57,7 @@ func (h cliHooks) prepareLocalCICommit(
 	project string,
 	checkoutRemote string,
 	refOut *string,
-	shaOut *string,
+	shaOut, treeOut *string,
 	bundleOut *[]byte,
 ) error {
 	wd, err := h.here.getwd()
@@ -76,13 +91,14 @@ func (h cliHooks) prepareLocalCICommit(
 	}
 	if statusOut != "" {
 		if h.stderr != nil {
-			fmt.Fprintf(h.stderr, "hotbed ci: working tree has uncommitted changes; running remote ref instead (commit changes for SHA-reusable pre-PR CI)\n")
+			fmt.Fprintf(h.stderr, "hotbed ci: working tree has uncommitted changes; running remote ref instead (commit changes for reusable pre-PR CI)\n")
 		}
 		return nil
 	}
 
 	// Clean committed checkout! Attach its exact SHA and current branch ref.
 	*shaOut = headSHA
+	*treeOut = h.localCITree(ctx, headSHA)
 	if sym, ok := gitOutputQuiet(ctx, top, "symbolic-ref", "-q", "HEAD"); ok && strings.HasPrefix(sym, "refs/heads/") {
 		*refOut = sym
 	}
@@ -125,7 +141,7 @@ func (h cliHooks) prepareLocalCICommit(
 	}
 	*bundleOut = data
 	if h.stderr != nil {
-		fmt.Fprintf(h.stderr, "hotbed ci: attached unpushed local commit %s (%.1f KiB bundle) for SHA-reusable pre-PR CI\n",
+		fmt.Fprintf(h.stderr, "hotbed ci: attached unpushed local commit %s (%.1f KiB bundle) for reusable pre-PR CI\n",
 			headSHA[:8], float64(len(data))/1024)
 	}
 	return nil

@@ -286,6 +286,15 @@ jobs:
 	if cleanRun.GetSha() != headSHA {
 		t.Fatalf("cleanRun.Sha = %q, want %q", cleanRun.GetSha(), headSHA)
 	}
+	if tree := runGit("rev-parse", "HEAD^{tree}"); cleanRun.GetTreeSha() != tree {
+		t.Fatalf("tree = %q, want %q", cleanRun.GetTreeSha(), tree)
+	}
+	runGit("commit", "--amend", "-q", "-m", "new history")
+	var amended pb.CIRun
+	c.ok(&amended, "ci", "run", "-p", "localci", "--workflow", wfPath)
+	if amended.Sha == headSHA || amended.TreeSha != cleanRun.TreeSha {
+		t.Fatalf("amend changed source identity or retained commit: %v", &amended)
+	}
 	if cleanRun.GetRef() != "refs/heads/feat/pre-pr" {
 		t.Fatalf("cleanRun.Ref = %q, want refs/heads/feat/pre-pr", cleanRun.GetRef())
 	}

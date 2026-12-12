@@ -47810,7 +47810,9 @@ type CIRun struct {
 	// True when this run tested a clean committed SHA with no custom env/overrides (eligible for SHA reuse).
 	Clean bool `protobuf:"varint,26,opt,name=clean,proto3" json:"clean,omitempty"`
 	// Number of jobs in this run satisfied by reusing prior passing results for the same SHA + spec hash.
-	JobsReused    int32 `protobuf:"varint,27,opt,name=jobs_reused,json=jobsReused,proto3" json:"jobs_reused,omitempty"`
+	JobsReused int32 `protobuf:"varint,27,opt,name=jobs_reused,json=jobsReused,proto3" json:"jobs_reused,omitempty"`
+	// Root Git tree for the pinned commit, independent of its parents and metadata.
+	TreeSha       string `protobuf:"bytes,28,opt,name=tree_sha,json=treeSha,proto3" json:"tree_sha,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -48032,6 +48034,13 @@ func (x *CIRun) GetJobsReused() int32 {
 		return x.JobsReused
 	}
 	return 0
+}
+
+func (x *CIRun) GetTreeSha() string {
+	if x != nil {
+		return x.TreeSha
+	}
+	return ""
 }
 
 type CIStep struct {
@@ -48275,7 +48284,7 @@ type CIJob struct {
 	GithubCheckRunId string `protobuf:"bytes,27,opt,name=github_check_run_id,json=githubCheckRunId,proto3" json:"github_check_run_id,omitempty"`
 	// Merkle-DAG SHA-256 fingerprint of the job's YAML spec, matrix cell, and upstream needs specs.
 	SpecHash string `protobuf:"bytes,28,opt,name=spec_hash,json=specHash,proto3" json:"spec_hash,omitempty"`
-	// True when this job's passing result is eligible for SHA-keyed reuse by future runs.
+	// True when this job's passing result is eligible for source-based reuse by future runs.
 	Reusable bool `protobuf:"varint,29,opt,name=reusable,proto3" json:"reusable,omitempty"`
 	// Source job ID when this job's result was reused from a prior passing run of the same SHA.
 	ReusedFromJobId string `protobuf:"bytes,30,opt,name=reused_from_job_id,json=reusedFromJobId,proto3" json:"reused_from_job_id,omitempty"`
@@ -48863,12 +48872,14 @@ type StartCIRunRequest struct {
 	CheckoutRemote string `protobuf:"bytes,13,opt,name=checkout_remote,json=checkoutRemote,proto3" json:"checkout_remote,omitempty"`
 	// Job keys to skip when materializing this run (repeatable, e.g. --exclude-job macos).
 	ExcludeJobs []string `protobuf:"bytes,14,rep,name=exclude_jobs,json=excludeJobs,proto3" json:"exclude_jobs,omitempty"`
-	// Bypass SHA-keyed reuse of prior passing job results and run every job fresh.
+	// Bypass source-based reuse of prior passing job results and run every job fresh.
 	Fresh bool `protobuf:"varint,15,opt,name=fresh,proto3" json:"fresh,omitempty"`
 	// Optional git bundle for an unpushed local commit uploaded by the CLI.
 	LocalGitBundle []byte `protobuf:"bytes,16,opt,name=local_git_bundle,json=localGitBundle,proto3" json:"local_git_bundle,omitempty"`
-	// Marks a run with uncommitted local state (ineligible for SHA-keyed reuse).
-	Dirty         bool `protobuf:"varint,17,opt,name=dirty,proto3" json:"dirty,omitempty"`
+	// Marks a run with uncommitted local state (ineligible for source-based reuse).
+	Dirty bool `protobuf:"varint,17,opt,name=dirty,proto3" json:"dirty,omitempty"`
+	// Root Git tree for the pinned commit, independent of its parents and metadata.
+	TreeSha       string `protobuf:"bytes,18,opt,name=tree_sha,json=treeSha,proto3" json:"tree_sha,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -49020,6 +49031,13 @@ func (x *StartCIRunRequest) GetDirty() bool {
 		return x.Dirty
 	}
 	return false
+}
+
+func (x *StartCIRunRequest) GetTreeSha() string {
+	if x != nil {
+		return x.TreeSha
+	}
+	return ""
 }
 
 type ListCIRunsRequest struct {
@@ -50743,12 +50761,14 @@ type TriggerCIWorkflowRequest struct {
 	CheckoutRemote string `protobuf:"bytes,10,opt,name=checkout_remote,json=checkoutRemote,proto3" json:"checkout_remote,omitempty"`
 	// Additional job keys to exclude on this run (merged with the workflow's exclude_jobs).
 	ExcludeJobs []string `protobuf:"bytes,11,rep,name=exclude_jobs,json=excludeJobs,proto3" json:"exclude_jobs,omitempty"`
-	// Bypass SHA-keyed reuse of prior passing job results and run every job fresh.
+	// Bypass source-based reuse of prior passing job results and run every job fresh.
 	Fresh bool `protobuf:"varint,12,opt,name=fresh,proto3" json:"fresh,omitempty"`
 	// Optional git bundle for an unpushed local commit uploaded by the CLI.
 	LocalGitBundle []byte `protobuf:"bytes,13,opt,name=local_git_bundle,json=localGitBundle,proto3" json:"local_git_bundle,omitempty"`
-	// Marks a run with uncommitted local state (ineligible for SHA-keyed reuse).
-	Dirty         bool `protobuf:"varint,14,opt,name=dirty,proto3" json:"dirty,omitempty"`
+	// Marks a run with uncommitted local state (ineligible for source-based reuse).
+	Dirty bool `protobuf:"varint,14,opt,name=dirty,proto3" json:"dirty,omitempty"`
+	// Root Git tree for the pinned commit, independent of its parents and metadata.
+	TreeSha       string `protobuf:"bytes,15,opt,name=tree_sha,json=treeSha,proto3" json:"tree_sha,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -50879,6 +50899,13 @@ func (x *TriggerCIWorkflowRequest) GetDirty() bool {
 		return x.Dirty
 	}
 	return false
+}
+
+func (x *TriggerCIWorkflowRequest) GetTreeSha() string {
+	if x != nil {
+		return x.TreeSha
+	}
+	return ""
 }
 
 type UnregisterCIWorkflowRequest struct {
@@ -59059,7 +59086,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"disk_bytes\x18\x05 \x01(\x04R\tdiskBytes\x12\x16\n" +
 	"\x06tenant\x18\x06 \x01(\x04R\x06tenant\"G\n" +
 	"\x19ImportOSBaseImageResponse\x12*\n" +
-	"\x04cell\x18\x01 \x01(\v2\x16.hotbed.v1.CladefsCellR\x04cell\"\xb1\x06\n" +
+	"\x04cell\x18\x01 \x01(\v2\x16.hotbed.v1.CladefsCellR\x04cell\"\xcc\x06\n" +
 	"\x05CIRun\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x18\n" +
 	"\aproject\x18\x02 \x01(\tR\aproject\x12\x12\n" +
@@ -59100,7 +59127,8 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x10github_pr_number\x18\x19 \x01(\x05R\x0egithubPrNumber\x12\x14\n" +
 	"\x05clean\x18\x1a \x01(\bR\x05clean\x12\x1f\n" +
 	"\vjobs_reused\x18\x1b \x01(\x05R\n" +
-	"jobsReused\"\x8f\x02\n" +
+	"jobsReused\x12\x19\n" +
+	"\btree_sha\x18\x1c \x01(\tR\atreeSha\"\x8f\x02\n" +
 	"\x06CIStep\x12\x14\n" +
 	"\x05index\x18\x01 \x01(\x05R\x05index\x12\x17\n" +
 	"\astep_id\x18\x02 \x01(\tR\x06stepId\x12\x12\n" +
@@ -59199,7 +59227,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x04jobs\x18\x02 \x03(\v2\x10.hotbed.v1.CIJobR\x04jobs\x129\n" +
 	"\vannotations\x18\x03 \x03(\v2\x17.hotbed.v1.CIAnnotationR\vannotations\x12'\n" +
 	"\x05blobs\x18\x04 \x03(\v2\x11.hotbed.v1.CIBlobR\x05blobs\x12,\n" +
-	"\x04perf\x18\x05 \x01(\v2\x18.hotbed.v1.CIPerfSummaryR\x04perf\"\x97\x06\n" +
+	"\x04perf\x18\x05 \x01(\v2\x18.hotbed.v1.CIPerfSummaryR\x04perf\"\xb2\x06\n" +
 	"\x11StartCIRunRequest\x125\n" +
 	"\aproject\x18\x01 \x01(\tB\x1b\x82\xb5\x18\x17\x12\x01p*\x12env:HOTBED_PROJECTR\aproject\x12,\n" +
 	"\x04repo\x18\x02 \x01(\tB\x18\x82\xb5\x18\x14\x12\x01r*\x0fenv:HOTBED_REPOR\x04repo\x12B\n" +
@@ -59227,7 +59255,8 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\vexclude-jobR\vexcludeJobs\x12\x14\n" +
 	"\x05fresh\x18\x0f \x01(\bR\x05fresh\x12(\n" +
 	"\x10local_git_bundle\x18\x10 \x01(\fR\x0elocalGitBundle\x12\x14\n" +
-	"\x05dirty\x18\x11 \x01(\bR\x05dirty\"\x89\x02\n" +
+	"\x05dirty\x18\x11 \x01(\bR\x05dirty\x12\x19\n" +
+	"\btree_sha\x18\x12 \x01(\tR\atreeSha\"\x89\x02\n" +
 	"\x11ListCIRunsRequest\x125\n" +
 	"\aproject\x18\x01 \x01(\tB\x1b\x82\xb5\x18\x17\x12\x01p*\x12env:HOTBED_PROJECTR\aproject\x12\x19\n" +
 	"\x03all\x18\x02 \x01(\bB\a\x82\xb5\x18\x03\x12\x01aR\x03all\x12\x1e\n" +
@@ -59412,7 +59441,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"session_id\x18\x03 \x01(\tB\x0f\x82\xb5\x18\v*\asession8\x01R\tsessionId\x12@\n" +
 	"\x0fcheckout_remote\x18\x04 \x01(\tB\x17\x82\xb5\x18\x13*\x0fcheckout_remote8\x01R\x0echeckoutRemote\"N\n" +
 	"\x17ListCIWorkflowsResponse\x123\n" +
-	"\tworkflows\x18\x01 \x03(\v2\x15.hotbed.v1.CIWorkflowR\tworkflows\"\xbb\x04\n" +
+	"\tworkflows\x18\x01 \x03(\v2\x15.hotbed.v1.CIWorkflowR\tworkflows\"\xd6\x04\n" +
 	"\x18TriggerCIWorkflowRequest\x12\x1c\n" +
 	"\x04name\x18\x01 \x01(\tB\b\x82\xb5\x18\x04\x18\x01X\x01R\x04name\x125\n" +
 	"\aproject\x18\x02 \x01(\tB\x1b\x82\xb5\x18\x17\x12\x01p*\x12env:HOTBED_PROJECTR\aproject\x12\x10\n" +
@@ -59433,7 +59462,8 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\vexclude-jobR\vexcludeJobs\x12\x14\n" +
 	"\x05fresh\x18\f \x01(\bR\x05fresh\x12(\n" +
 	"\x10local_git_bundle\x18\r \x01(\fR\x0elocalGitBundle\x12\x14\n" +
-	"\x05dirty\x18\x0e \x01(\bR\x05dirty\"\xe4\x01\n" +
+	"\x05dirty\x18\x0e \x01(\bR\x05dirty\x12\x19\n" +
+	"\btree_sha\x18\x0f \x01(\tR\atreeSha\"\xe4\x01\n" +
 	"\x1bUnregisterCIWorkflowRequest\x12\x1c\n" +
 	"\x04name\x18\x01 \x01(\tB\b\x82\xb5\x18\x04\x18\x01X\x01R\x04name\x125\n" +
 	"\aproject\x18\x02 \x01(\tB\x1b\x82\xb5\x18\x17\x12\x01p*\x12env:HOTBED_PROJECTR\aproject\x12.\n" +
@@ -60545,12 +60575,12 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x0fcloud rm-secretX\x01b\x12{{.name}}  removed\x12X\n" +
 	"\x0fReportCloudBoot\x12!.hotbed.v1.ReportCloudBootRequest\x1a\".hotbed.v1.ReportCloudBootResponse\x12Y\n" +
 	"\x14TakeCloudBootSecrets\x12&.hotbed.v1.TakeCloudBootSecretsRequest\x1a\x19.hotbed.v1.CladefsSecrets\x1aJ\x82\xb5\x18F\n" +
-	"\x05cloud\x12=Provision, list, update, or destroy bare-metal cloud workers.2\xc5%\n" +
-	"\tCIService\x12\xd0\x02\n" +
+	"\x05cloud\x12=Provision, list, update, or destroy bare-metal cloud workers.2\xd9%\n" +
+	"\tCIService\x12\xda\x02\n" +
 	"\n" +
-	"StartCIRun\x12\x1c.hotbed.v1.StartCIRunRequest\x1a\x10.hotbed.v1.CIRun\"\x91\x02\x82\xb5\x18\x8c\x02\n" +
+	"StartCIRun\x12\x1c.hotbed.v1.StartCIRunRequest\x1a\x10.hotbed.v1.CIRun\"\x9b\x02\x82\xb5\x18\x96\x02\n" +
 	"\x06ci run\x18\x01:\x11PrepareLocalCIRunb\xd3\x01{{.id}}  {{.workflowName}}  {{.status}}{{with .conclusion}} ({{.}}){{end}}{{with .project}}  project={{.}}{{end}}{{with .repo}}  repo={{.}}{{end}}{{if .jobsReused}}  reused={{.jobsReused}}/{{.jobsTotal}}{{end}}\n" +
-	"j\x10local_git_bundlej\x05dirty\x12\xf5\x01\n" +
+	"j\x10local_git_bundlej\x05dirtyj\btree_sha\x12\xf5\x01\n" +
 	"\n" +
 	"ListCIRuns\x12\x1c.hotbed.v1.ListCIRunsRequest\x1a\x1d.hotbed.v1.ListCIRunsResponse\"\xa9\x01\x82\xb5\x18\xa1\x01\n" +
 	"\x05ci ls\x18\x01P\x01b\x93\x01{{range .runs}}{{pad 14 .id}}  {{pad 20 .workflowName}}  {{pad 12 .project}}  {{pad 10 .status}}  {{pad 10 .conclusion}}  {{.durationMs}}ms\n" +
@@ -60575,11 +60605,11 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x12\x88\x03\n" +
 	"\x0fListCIWorkflows\x12!.hotbed.v1.ListCIWorkflowsRequest\x1a\".hotbed.v1.ListCIWorkflowsResponse\"\xad\x02\x82\xb5\x18\xa5\x02\n" +
 	"\fci workflows\x18\x01P\x01b\x90\x02{{range .workflows}}{{pad 16 .name}}  {{pad 12 .project}}  {{pad 14 .workflowName}}  jobs={{.jobCount}}/{{.matrixJobCount}}  {{if .paused}}paused{{else}}active{{end}}{{with .excludeJobs}}  exclude={{join \",\" .}}{{end}}{{with .lastRunConclusion}}  last={{.}}{{end}}\n" +
-	"{{end}}\x90\x02\x02\x12\xc5\x02\n" +
-	"\x11TriggerCIWorkflow\x12#.hotbed.v1.TriggerCIWorkflowRequest\x1a\x10.hotbed.v1.CIRun\"\xf8\x01\x82\xb5\x18\xf3\x01\n" +
+	"{{end}}\x90\x02\x02\x12\xcf\x02\n" +
+	"\x11TriggerCIWorkflow\x12#.hotbed.v1.TriggerCIWorkflowRequest\x1a\x10.hotbed.v1.CIRun\"\x82\x02\x82\xb5\x18\xfd\x01\n" +
 	"\n" +
 	"ci trigger\x18\x01:\x15PrepareLocalCITriggerb\xb2\x01{{.id}}  {{.workflowName}}  {{.status}}{{with .conclusion}} ({{.}}){{end}}{{with .project}}  project={{.}}{{end}}{{if .jobsReused}}  reused={{.jobsReused}}/{{.jobsTotal}}{{end}}\n" +
-	"j\x10local_git_bundlej\x05dirty\x12\xa6\x01\n" +
+	"j\x10local_git_bundlej\x05dirtyj\btree_sha\x12\xa6\x01\n" +
 	"\x14UnregisterCIWorkflow\x12&.hotbed.v1.UnregisterCIWorkflowRequest\x1a'.hotbed.v1.UnregisterCIWorkflowResponse\"=\x82\xb5\x189\n" +
 	"\rci unregister\x18\x01X\x01b$unregistered {{.project}}/{{.name}}\n" +
 	"\x12\xcf\x02\n" +

@@ -94,6 +94,41 @@ function rowsReadBy<T>(
 }
 
 describe("ControllerDO SQLite reads", () => {
+	it("seeks to the latest eligible CI attempt even after many reruns", async () => {
+		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName("ci-attempt-reads");
+		await runInDurableObject(stub, (instance: ControllerDO) => {
+			const { ci } = (instance as unknown as { store: ControllerStore }).store;
+			ci.insertRun({
+				id: "run",
+				project: "app",
+				repo: "repo",
+				workflowName: "CI",
+				workflowYaml: "",
+				treeSha: "tree",
+				status: "running",
+				createdAt: 1,
+			});
+			for (let attempt = 1; attempt <= 100; attempt++) {
+				ci.upsertJob({
+					id: "job",
+					runId: "run",
+					jobKey: "test",
+					name: "test",
+					specHash: "spec",
+					status: "running",
+					attempt,
+					reusable: 1,
+				});
+				ci.updateJob("job", { status: "completed", conclusion: "success" });
+			}
+		});
+		const { rowsRead, result } = await rowsReadBy(stub, (store) =>
+			store.ci.findReusablePassingJob("app", "repo", "tree", "spec"),
+		);
+		expect(result?.attempt).toBe(100);
+		expect(rowsRead).toBeLessThan(5);
+	});
+
 	it("look a command's view up by its id, whichever node holds it, without scanning node_state", async () => {
 		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName("node-state-reads");
 		await runInDurableObject(stub, (_instance: ControllerDO, state) => {

@@ -337,6 +337,13 @@
 			"when": 1797018639555,
 			"tag": "0047_aberrant_lionheart",
 			"breakpoints": true
+		},
+		{
+			"idx": 48,
+			"version": "6",
+			"when": 1797091253419,
+			"tag": "0048_gorgeous_texas_twister",
+			"breakpoints": true
 		}
 	]
 }

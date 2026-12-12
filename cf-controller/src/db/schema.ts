@@ -961,6 +961,8 @@ export const ciRuns = sqliteTable(
 		workflowYaml: text("workflow_yaml").notNull(),
 		ref: text("ref").notNull().default("refs/heads/main"),
 		sha: text("sha").notNull().default(""),
+		treeSha: text("tree_sha").notNull().default(""),
+		fresh: integer("fresh").notNull().default(0),
 		event: text("event").notNull().default("workflow_dispatch"),
 		actor: text("actor").notNull().default(""),
 		status: text("status").notNull(),
@@ -989,6 +991,29 @@ export const ciRuns = sqliteTable(
 		index("ci_runs_github_delivery")
 			.on(t.githubDeliveryId)
 			.where(sql`${t.githubDeliveryId} != ''`),
+	],
+);
+
+// ci_jobs holds the current attempt. Preserve each execution across in-place retries.
+export const ciAttempts = sqliteTable(
+	"ci_attempts",
+	{
+		id: integer("id").primaryKey({ autoIncrement: true }),
+		project: text("project").notNull(),
+		repo: text("repo").notNull(),
+		source: text("source").notNull(),
+		specHash: text("spec_hash").notNull(),
+		jobId: text("job_id").notNull(),
+		attempt: integer("attempt").notNull(),
+		conclusion: text("conclusion").notNull(),
+		reusable: integer("reusable").notNull(),
+		endedAt: integer("ended_at").notNull(),
+		durationMs: integer("duration_ms").notNull(),
+		commandId: text("command_id").notNull(),
+	},
+	(t) => [
+		uniqueIndex("ci_attempts_job").on(t.jobId, t.attempt),
+		index("ci_attempts_source").on(t.project, t.repo, t.source, t.specHash, t.reusable, t.id),
 	],
 );
 
@@ -1038,9 +1063,6 @@ export const ciJobs = sqliteTable(
 		index("ci_jobs_github_check_run")
 			.on(t.githubCheckRunId)
 			.where(sql`${t.githubCheckRunId} != ''`),
-		index("ci_jobs_sha_spec")
-			.on(t.sha, t.specHash, t.status)
-			.where(sql`${t.sha} != '' AND ${t.specHash} != '' AND ${t.reusable} = 1`),
 	],
 );
 

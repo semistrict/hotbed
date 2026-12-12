@@ -1,4 +1,6 @@
-import { SELF } from "cloudflare:test";
+import type { ControllerEnv } from "../src/controller-do.ts";
+import type { ControllerStore } from "../src/store/index.ts";
+import { env, runInDurableObject, SELF } from "cloudflare:test";
 import { create } from "@bufbuild/protobuf";
 import {
 	createClient,
@@ -427,6 +429,13 @@ jobs:
 
 		const upstreamChangedYaml = baseYaml.replace("go build ./...", "go build -tags extra ./...");
 
+		const contextual = parseWorkflowPlan(
+			baseYaml.replace("go build ./...", "echo ${{ github.sha }}"),
+		);
+		const first = await computeJobSpecHashes(contextual, "first");
+		const second = await computeJobSpecHashes(contextual, "second");
+		for (const [key, digest] of first)
+			expect(second.get(key) === digest).toBe(key.startsWith("lint\0"));
 		const hBase = await computeJobSpecHashes(parseWorkflowPlan(baseYaml));
 		const hCosmetic = await computeJobSpecHashes(parseWorkflowPlan(cosmeticYaml));
 		const hUpstream = await computeJobSpecHashes(parseWorkflowPlan(upstreamChangedYaml));
@@ -981,6 +990,88 @@ jobs:
 });
 
 describe("ControllerDO SHA adoption and --sha filtering", () => {
+	it("reuses a tested tree on a squash push and preserves attempts across retries", async () => {
+		const { cluster, ci } = makeClients();
+		const project = "squash-ci";
+		await cluster.addProject({ name: project, repos: ["https://github.com/acme/squash-ci.git"] });
+		const workflowYaml = `name: Squash
+on:
+  push:
+    branches: [main]
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        shard: [a, b]
+    steps:
+      - run: echo ok
+`;
+		await ci.registerCIWorkflow({
+			project,
+			name: "squash",
+			workflowFile: ".github/workflows/ci.yml",
+			workflowYaml,
+		});
+		const hook = await ci.createCIWebhook({
+			project,
+			githubRepo: "acme/squash-ci",
+			reportMode: "none",
+		});
+		const treeSha = "c".repeat(40);
+		const original = await ci.triggerCIWorkflow({
+			project,
+			name: "squash",
+			sha: "a".repeat(40),
+			treeSha,
+		});
+		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName("default");
+		await runInDurableObject(stub, (instance) => {
+			const store = (instance as unknown as { store: ControllerStore }).store.ci;
+			for (const job of store.listJobs(original.id))
+				store.updateJob(job.id, { status: "completed", conclusion: "success", endedAt: 10 });
+			store.updateRun(original.id, { status: "completed", conclusion: "success" });
+		});
+		const sha = "b".repeat(40);
+		const body = JSON.stringify({
+			after: sha,
+			ref: "refs/heads/main",
+			head_commit: { id: sha, tree_id: treeSha },
+			repository: { full_name: "acme/squash-ci" },
+		});
+		const response = await SELF.fetch(hook.webhook!.webhookUrl, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				"X-GitHub-Event": "push",
+				"X-GitHub-Delivery": "squash-push",
+				"X-Hub-Signature-256": await signGitHubWebhookBody(hook.secret, body),
+			},
+			body,
+		});
+		expect(response.status).toBe(200);
+		const [push] = (await ci.listCIRuns({ project, sha })).runs;
+		expect(push).toMatchObject({ sha, treeSha, jobsReused: 2, conclusion: "success" });
+		const trigger = { project, name: "squash", sha: "d".repeat(40), treeSha };
+		expect((await ci.triggerCIWorkflow({ ...trigger, treeSha: "e".repeat(40) })).jobsReused).toBe(
+			0,
+		);
+		const fresh = await ci.triggerCIWorkflow({ ...trigger, fresh: true });
+		expect(fresh.jobsReused).toBe(0);
+		await runInDurableObject(stub, (instance, state) => {
+			const store = (instance as unknown as { store: ControllerStore }).store.ci;
+			const [job] = store.listJobs(fresh.id);
+			store.updateJob(job.id, { status: "completed", conclusion: "failure" });
+			store.updateJob(job.id, { status: "queued", attempt: 2, conclusion: "" });
+			store.updateJob(job.id, { status: "completed", conclusion: "failure" });
+			expect(
+				state.storage.sql
+					.exec("SELECT attempt FROM ci_attempts WHERE job_id=? ORDER BY attempt", job.id)
+					.toArray(),
+			).toEqual([{ attempt: 1 }, { attempt: 2 }]);
+		});
+		expect((await ci.triggerCIWorkflow(trigger)).jobsReused).toBe(1);
+	});
 	it("adopts an active clean pre-PR run on pull_request webhook and filters runs by --sha prefix", async () => {
 		const { cluster, ci } = makeClients();
 		const proj = `sha-adopt-${crypto.randomUUID().slice(0, 6)}`;

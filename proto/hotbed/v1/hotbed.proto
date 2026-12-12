@@ -9571,7 +9571,7 @@ service CIService {
       name: "ci run"
       session: true
       before: ["PrepareLocalCIRun"]
-      omit: ["local_git_bundle", "dirty"]
+      omit: ["local_git_bundle", "dirty", "tree_sha"]
       format: "{{.id}}  {{.workflowName}}  {{.status}}{{with .conclusion}} ({{.}}){{end}}{{with .project}}  project={{.}}{{end}}{{with .repo}}  repo={{.}}{{end}}{{if .jobsReused}}  reused={{.jobsReused}}/{{.jobsTotal}}{{end}}\n"
     };
   }
@@ -9670,7 +9670,7 @@ service CIService {
       name: "ci trigger"
       session: true
       before: ["PrepareLocalCITrigger"]
-      omit: ["local_git_bundle", "dirty"]
+      omit: ["local_git_bundle", "dirty", "tree_sha"]
       format: "{{.id}}  {{.workflowName}}  {{.status}}{{with .conclusion}} ({{.}}){{end}}{{with .project}}  project={{.}}{{end}}{{if .jobsReused}}  reused={{.jobsReused}}/{{.jobsTotal}}{{end}}\n"
     };
   }
@@ -9790,6 +9790,8 @@ message CIRun {
   bool clean = 26;
   // Number of jobs in this run satisfied by reusing prior passing results for the same SHA + spec hash.
   int32 jobs_reused = 27;
+  // Root Git tree for the pinned commit, independent of its parents and metadata.
+  string tree_sha = 28;
 }
 
 message CIStep {
@@ -9847,7 +9849,7 @@ message CIJob {
   string github_check_run_id = 27;
   // Merkle-DAG SHA-256 fingerprint of the job's YAML spec, matrix cell, and upstream needs specs.
   string spec_hash = 28;
-  // True when this job's passing result is eligible for SHA-keyed reuse by future runs.
+  // True when this job's passing result is eligible for source-based reuse by future runs.
   bool reusable = 29;
   // Source job ID when this job's result was reused from a prior passing run of the same SHA.
   string reused_from_job_id = 30;
@@ -9936,12 +9938,14 @@ message StartCIRunRequest {
   }];
   // Job keys to skip when materializing this run (repeatable, e.g. --exclude-job macos).
   repeated string exclude_jobs = 14 [(param) = {name: "exclude-job"}];
-  // Bypass SHA-keyed reuse of prior passing job results and run every job fresh.
+  // Bypass source-based reuse of prior passing job results and run every job fresh.
   bool fresh = 15;
   // Optional git bundle for an unpushed local commit uploaded by the CLI.
   bytes local_git_bundle = 16;
-  // Marks a run with uncommitted local state (ineligible for SHA-keyed reuse).
+  // Marks a run with uncommitted local state (ineligible for source-based reuse).
   bool dirty = 17;
+  // Root Git tree for the pinned commit, independent of its parents and metadata.
+  string tree_sha = 18;
 }
 
 message ListCIRunsRequest {
@@ -10260,12 +10264,14 @@ message TriggerCIWorkflowRequest {
   }];
   // Additional job keys to exclude on this run (merged with the workflow's exclude_jobs).
   repeated string exclude_jobs = 11 [(param) = {name: "exclude-job"}];
-  // Bypass SHA-keyed reuse of prior passing job results and run every job fresh.
+  // Bypass source-based reuse of prior passing job results and run every job fresh.
   bool fresh = 12;
   // Optional git bundle for an unpushed local commit uploaded by the CLI.
   bytes local_git_bundle = 13;
-  // Marks a run with uncommitted local state (ineligible for SHA-keyed reuse).
+  // Marks a run with uncommitted local state (ineligible for source-based reuse).
   bool dirty = 14;
+  // Root Git tree for the pinned commit, independent of its parents and metadata.
+  string tree_sha = 15;
 }
 
 message UnregisterCIWorkflowRequest {

@@ -526,7 +526,7 @@ func TestSetupStepsReminder(t *testing.T) {
 		"CCACHE_DIR=/work/.hotbed/ccache",
 		"SCCACHE_DIR=/work/.hotbed/sccache",
 		"hotbed workspace capture",
-		"CI (SHA-keyed & mid-run reruns):",
+		"CI (source reuse & mid-run reruns):",
 		"hotbed ci rerun-node",
 	} {
 		if !strings.Contains(stdout, want) {
