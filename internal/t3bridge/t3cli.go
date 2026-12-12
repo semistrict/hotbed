@@ -27,6 +27,7 @@ type ThreadState struct {
 	Archived               bool
 	Settled                bool
 	PendingBackgroundTasks int
+	PullRequests           []PullRequest
 }
 
 // IsBusy reports whether the thread is currently executing or waiting on human
@@ -101,8 +102,19 @@ func ResolveT3Binary(explicit string) (string, error) {
 	return "", errors.New("could not find `t3` CLI on PATH or in ~/.t3/bin/t3 (pass --t3-bin or set T3_BIN)")
 }
 
+// PullRequest is a PR explicitly associated with a T3 thread.
+type PullRequest struct {
+	Host       string `json:"host"`
+	Repository string `json:"repository"`
+	Number     int32  `json:"number"`
+	State      string `json:"state"`
+	URL        string `json:"url"`
+}
+
 type t3ThreadShowOutput struct {
 	Thread *struct {
+		PullRequests           []PullRequest     `json:"pullRequests"`
+		LinkedPullRequest      *PullRequest      `json:"linkedPullRequest"`
 		ThreadID               string            `json:"threadId"`
 		Link                   string            `json:"link"`
 		Status                 string            `json:"status"`
@@ -159,12 +171,17 @@ func (c *CLIClient) ThreadStatus(ctx context.Context, threadID string) (ThreadSt
 		}
 		return ThreadState{}, fmt.Errorf("t3 thread show %s returned no thread object", threadID)
 	}
+	prs := parsed.Thread.PullRequests
+	if link := parsed.Thread.LinkedPullRequest; link != nil {
+		prs = append(prs, *link)
+	}
 	activeRun := ""
 	if parsed.Thread.ActiveRunID != nil {
 		activeRun = *parsed.Thread.ActiveRunID
 	}
 	return ThreadState{
 		Exists:                 true,
+		PullRequests:           prs,
 		Link:                   parsed.Thread.Link,
 		Status:                 parsed.Thread.Status,
 		ActiveRunID:            activeRun,

@@ -180,6 +180,8 @@ type wireMessage struct {
 	Agent         json.RawMessage     `json:"agent,omitempty"`
 	AgentMessage  json.RawMessage     `json:"agentMessage,omitempty"`
 	Review        json.RawMessage     `json:"review,omitempty"`
+	CIFailure     json.RawMessage     `json:"ciFailure,omitempty"`
+	CIFailures    []json.RawMessage   `json:"ciFailures,omitempty"`
 }
 
 func decodeReviewBatches(raws []json.RawMessage) ([]*pb.ReviewBridgeNotice, error) {
@@ -383,6 +385,11 @@ func serveWSOnce(
 				log.Warn("t3-bridge ignoring undecodable snapshot reviewBatches", "err", err)
 			}
 			emit(Event{Kind: EventSnapshot, Questions: qs, AgentMessages: ams, ReviewBatches: rbs})
+			for _, raw := range frame.CIFailures {
+				emitCIFailure(raw, emit, log)
+			}
+		case "ci_failure":
+			emitCIFailure(frame.CIFailure, emit, log)
 		case "update":
 			qs, err := decodeQuestions(frame.Questions)
 			if err != nil {
@@ -444,4 +451,13 @@ func serveWSOnce(
 			}
 		}
 	}
+}
+
+func emitCIFailure(raw json.RawMessage, emit func(Event), log *slog.Logger) {
+	var n pb.CIFailureBridgeNotice
+	if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(raw, &n); err != nil {
+		log.Warn("t3-bridge ignoring undecodable CI failure", "err", err)
+		return
+	}
+	emit(Event{Kind: EventCIFailure, CIFailure: &n})
 }

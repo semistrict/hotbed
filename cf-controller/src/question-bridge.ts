@@ -1,6 +1,8 @@
 import { clone, toJson, type JsonValue } from "@bufbuild/protobuf";
 import {
 	AgentBridgeNoticeSchema,
+	CIFailureBridgeNoticeSchema,
+	type CIFailureBridgeNotice,
 	AgentMessageBridgeNoticeSchema,
 	MemoryBridgeNoticeSchema,
 	QuestionSchema,
@@ -53,6 +55,7 @@ export type QuestionBridgeDownMessage =
 			questions: JsonValue[];
 			agentMessages?: JsonValue[];
 			reviewBatches?: JsonValue[];
+			ciFailures?: JsonValue[];
 	  }
 	| {
 			type: "update";
@@ -75,6 +78,7 @@ export type QuestionBridgeDownMessage =
 			type: "agent_message";
 			agentMessage: JsonValue;
 	  }
+	| { type: "ci_failure"; ciFailure: JsonValue }
 	| {
 			type: "review";
 			review: JsonValue;
@@ -115,10 +119,11 @@ export class QuestionBridgeHub {
 		initialQuestions: Question[],
 		initialAgentMessages: AgentMessageBridgeNotice[] = [],
 		initialReviewBatches: ReviewBridgeNotice[] = [],
+		ciFailures: CIFailureBridgeNotice[] = [],
 	): void {
 		this.ctx.acceptWebSocket(ws, [QUESTION_BRIDGE_TAG]);
 		ws.serializeAttachment(attachment);
-		this.sendSnapshot(ws, initialQuestions, initialAgentMessages, initialReviewBatches);
+		this.sendSnapshot(ws, initialQuestions, initialAgentMessages, initialReviewBatches, ciFailures);
 	}
 
 	/** Reports whether ws belongs to the question bridge rather than the worker tunnel. */
@@ -147,6 +152,7 @@ export class QuestionBridgeHub {
 		questions: Question[],
 		agentMessages: AgentMessageBridgeNotice[] = [],
 		reviewBatches: ReviewBridgeNotice[] = [],
+		ciFailures: CIFailureBridgeNotice[] = [],
 	): void {
 		if (ws.readyState !== WebSocket.OPEN) return;
 		const filtered = questions.filter((q) => Boolean(q.t3codeThreadId) && isOutboxState(q.state));
@@ -157,6 +163,9 @@ export class QuestionBridgeHub {
 		const frame: QuestionBridgeDownMessage = {
 			type: "snapshot",
 			questions: filtered.map(serializeQuestion),
+			...(ciFailures.length
+				? { ciFailures: ciFailures.map((f) => toJson(CIFailureBridgeNoticeSchema, f)) }
+				: {}),
 			...(filteredMsgs.length > 0
 				? {
 						agentMessages: filteredMsgs.map((m) => toJson(AgentMessageBridgeNoticeSchema, m)),
@@ -179,108 +188,63 @@ export class QuestionBridgeHub {
 	broadcastUpdate(event: QuestionBridgeEvent, questions: Question[]): void {
 		const relevant = questions.filter((q) => Boolean(q.t3codeThreadId));
 		if (relevant.length === 0) return;
-		const sockets = this.ctx.getWebSockets(QUESTION_BRIDGE_TAG);
-		if (sockets.length === 0) return;
-		const payload = JSON.stringify({
+		this.broadcast({
 			type: "update",
 			event,
 			questions: relevant.map(serializeQuestion),
-		} satisfies QuestionBridgeDownMessage);
-		for (const ws of sockets) {
-			if (ws.readyState !== WebSocket.OPEN) continue;
-			try {
-				ws.send(payload);
-			} catch {
-				// Ignore broken socket so remaining bridges still receive the update.
-			}
-		}
+		});
 	}
 
 	/** Pushes an external command intervention (stop/pause by a user or another session) to all connected bridges. */
 	broadcastIntervention(intervention: InterventionBridgeNotice): void {
 		if (!intervention.t3codeThreadId) return;
-		const sockets = this.ctx.getWebSockets(QUESTION_BRIDGE_TAG);
-		if (sockets.length === 0) return;
-		const payload = JSON.stringify({
+		this.broadcast({
 			type: "intervention",
 			intervention,
-		} satisfies QuestionBridgeDownMessage);
-		for (const ws of sockets) {
-			if (ws.readyState !== WebSocket.OPEN) continue;
-			try {
-				ws.send(payload);
-			} catch {
-				// Ignore broken socket so remaining bridges still receive the update.
-			}
-		}
+		});
 	}
 
 	/** Pushes a newly deliverable memory to all connected bridges so running T3 threads are notified. */
 	broadcastMemory(notice: MemoryBridgeNotice): void {
 		if (!notice.memory || notice.targets.length === 0) return;
-		const sockets = this.ctx.getWebSockets(QUESTION_BRIDGE_TAG);
-		if (sockets.length === 0) return;
-		const payload = JSON.stringify({
+		this.broadcast({
 			type: "memory",
 			memory: toJson(MemoryBridgeNoticeSchema, notice),
-		} satisfies QuestionBridgeDownMessage);
-		for (const ws of sockets) {
-			if (ws.readyState !== WebSocket.OPEN) continue;
-			try {
-				ws.send(payload);
-			} catch {
-				// Ignore broken socket so remaining bridges still receive the update.
-			}
-		}
+		});
 	}
 
 	/** Pushes a persistent agent roster update to all connected bridges so running T3 threads stay current. */
 	broadcastAgent(notice: AgentBridgeNotice): void {
 		if (!notice.agent || notice.targets.length === 0) return;
-		const sockets = this.ctx.getWebSockets(QUESTION_BRIDGE_TAG);
-		if (sockets.length === 0) return;
-		const payload = JSON.stringify({
+		this.broadcast({
 			type: "agent",
 			agent: toJson(AgentBridgeNoticeSchema, notice),
-		} satisfies QuestionBridgeDownMessage);
-		for (const ws of sockets) {
-			if (ws.readyState !== WebSocket.OPEN) continue;
-			try {
-				ws.send(payload);
-			} catch {
-				// Ignore broken socket so remaining bridges still receive the update.
-			}
-		}
+		});
 	}
 
 	/** Pushes a direct message for a persistent agent to all connected bridges so the owning host delivers it. */
 	broadcastAgentMessage(notice: AgentMessageBridgeNotice): void {
 		if (!notice.message?.targetT3codeThreadId) return;
-		const sockets = this.ctx.getWebSockets(QUESTION_BRIDGE_TAG);
-		if (sockets.length === 0) return;
-		const payload = JSON.stringify({
+		this.broadcast({
 			type: "agent_message",
 			agentMessage: toJson(AgentMessageBridgeNoticeSchema, notice),
-		} satisfies QuestionBridgeDownMessage);
-		for (const ws of sockets) {
-			if (ws.readyState !== WebSocket.OPEN) continue;
-			try {
-				ws.send(payload);
-			} catch {
-				// Ignore broken socket so remaining bridges still receive the update.
-			}
-		}
+		});
 	}
 
 	/** Pushes a submitted PR review batch (or standalone user review comment) to all connected bridges so the owning T3 Code thread wakes up immediately. */
 	broadcastReview(notice: ReviewBridgeNotice): void {
 		if (!notice.batch || notice.targetT3codeThreadIds.length === 0) return;
+		this.broadcast({ type: "review", review: toJson(ReviewBridgeNoticeSchema, notice) });
+	}
+
+	broadcastCIFailure(notice: CIFailureBridgeNotice): void {
+		this.broadcast({ type: "ci_failure", ciFailure: toJson(CIFailureBridgeNoticeSchema, notice) });
+	}
+
+	private broadcast(frame: QuestionBridgeDownMessage): void {
 		const sockets = this.ctx.getWebSockets(QUESTION_BRIDGE_TAG);
-		if (sockets.length === 0) return;
-		const payload = JSON.stringify({
-			type: "review",
-			review: toJson(ReviewBridgeNoticeSchema, notice),
-		} satisfies QuestionBridgeDownMessage);
+		if (!sockets.length) return;
+		const payload = JSON.stringify(frame);
 		for (const ws of sockets) {
 			if (ws.readyState !== WebSocket.OPEN) continue;
 			try {
@@ -297,6 +261,7 @@ export class QuestionBridgeHub {
 		snapshotFn: () => Question[],
 		agentMessagesFn?: () => AgentMessageBridgeNotice[],
 		reviewBatchesFn?: () => ReviewBridgeNotice[],
+		ciFailuresFn?: () => CIFailureBridgeNotice[],
 	): void {
 		const text =
 			typeof message === "string" ? message : new TextDecoder().decode(new Uint8Array(message));
@@ -320,6 +285,7 @@ export class QuestionBridgeHub {
 				snapshotFn(),
 				agentMessagesFn ? agentMessagesFn() : [],
 				reviewBatchesFn ? reviewBatchesFn() : [],
+				ciFailuresFn?.(),
 			);
 		}
 	}

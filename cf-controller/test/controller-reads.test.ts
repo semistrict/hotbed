@@ -94,6 +94,88 @@ function rowsReadBy<T>(
 }
 
 describe("ControllerDO SQLite reads", () => {
+	it("replays only recent failed PR attempts and looks up project threads without scanning history", async () => {
+		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName("ci-bridge-reads");
+		await runInDurableObject(stub, (instance: ControllerDO, state) => {
+			const { ci, sessions } = (instance as unknown as { store: ControllerStore }).store;
+			state.storage.sql.exec(
+				"INSERT INTO projects (name, created_at) VALUES ('app', 0), ('other', 0)",
+			);
+			ci.insertWebhook({
+				id: "hook",
+				project: "app",
+				githubRepo: "a/app",
+				secret: "unused",
+				createdAt: 1,
+				updatedAt: 1,
+			});
+			ci.insertRun({
+				id: "run",
+				project: "app",
+				workflowName: "CI",
+				workflowYaml: "",
+				status: "running",
+				createdAt: 1_000_000,
+				webhookId: "hook",
+				githubRepo: "a/app",
+				githubPrNumber: 12,
+				sha: "abc",
+			});
+			for (let i = 0; i < 150; i++) {
+				ci.upsertJob({
+					id: String(i),
+					runId: "run",
+					jobKey: "job",
+					name: "job",
+					status: "completed",
+					conclusion: "failure",
+					endedAt: i,
+				});
+				state.storage.sql.exec(
+					"INSERT INTO sessions (id, agent, project_id, started_at,last_active_at,ended_at,t3code_thread_id) SELECT ?, '', id, 0, 1, 1, 'old' FROM projects WHERE name='app'",
+					String(i),
+				);
+			}
+			for (const [id, conclusion] of [
+				["failed", "failure"],
+				["passed", "success"],
+				["skipped", "skipped"],
+				["cancelled", "cancelled"],
+			]) {
+				ci.upsertJob({
+					id,
+					runId: "run",
+					jobKey: id,
+					name: id,
+					status: "completed",
+					conclusion,
+					endedAt: 1_001_000,
+					attempt: 2,
+				});
+			}
+			sessions.start("active", "", "app", { id: "thread", url: "" }, 1_000_000);
+			sessions.start("other", "", "other", { id: "different", url: "" }, 1_000_000);
+			sessions.start("ended", "", "app", { id: "recent", url: "" }, 999_000);
+			sessions.endAndWorkspaces("ended", "done", 1_000_100);
+		});
+		for (const filter of [{ since: 1_000_000 }, { jobId: "failed" }]) {
+			const { rowsRead, result } = await rowsReadBy(stub, (store) =>
+				store.ci.failuresForBridge(filter),
+			);
+			expect(result).toMatchObject([
+				{
+					jobId: "failed",
+					attempt: 2,
+					githubHost: "github.com",
+					githubRepo: "a/app",
+					githubPrNumber: 12,
+					candidateThreadIds: ["recent", "thread"],
+				},
+			]);
+			expect(rowsRead).toBeLessThan(25);
+		}
+	});
+
 	it("seeks to the latest eligible CI attempt even after many reruns", async () => {
 		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName("ci-attempt-reads");
 		await runInDurableObject(stub, (instance: ControllerDO) => {

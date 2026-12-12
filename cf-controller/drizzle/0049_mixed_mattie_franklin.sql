@@ -1,0 +1,1 @@
+CREATE INDEX `ci_jobs_failed_ended` ON `ci_jobs` (`ended_at`) WHERE "ci_jobs"."conclusion" = 'failure';

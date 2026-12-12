@@ -32,6 +32,7 @@ const (
 	EventAgent
 	EventAgentMessage
 	EventReview
+	EventCIFailure
 )
 
 // Event is an input from the controller WebSocket stream into Bridge.
@@ -46,6 +47,7 @@ type Event struct {
 	Agent         *pb.AgentBridgeNotice
 	AgentMessage  *pb.AgentMessageBridgeNotice
 	Review        *pb.ReviewBridgeNotice
+	CIFailure     *pb.CIFailureBridgeNotice
 }
 
 // Status summarizes live bridge state for observers such as hotbed daemon / menubar.
@@ -82,6 +84,8 @@ type threadWork struct {
 	agentDebounceUntil  time.Time
 	directMessageDue    time.Time
 	reviewDue           time.Time
+	ciDue               time.Time
+	ci                  map[string]pendingCIFailure
 	timer               *time.Timer
 	timerSeq            uint64
 	inFlight            bool
@@ -111,6 +115,8 @@ type workerResult struct {
 	agents        []*AgentDelivery
 	agentMessages []*AgentMessageDelivery
 	reviews       []*ReviewDelivery
+	ci            []*pb.CIFailureBridgeNotice
+	ciSkipped     bool
 	err           error
 }
 
@@ -142,6 +148,7 @@ type Bridge struct {
 	notifiedAgentMessages map[string]int64
 	pendingReviews        map[string]*ReviewDelivery
 	notifiedReviews       map[string]int64
+	notifiedCI            map[string]int64
 	threads               map[string]*threadWork
 	lastWakeAt            time.Time
 	lastWakeThread        string
@@ -180,6 +187,7 @@ func New(cfg Config) (*Bridge, error) {
 		Agents:        map[string]int64{},
 		AgentMessages: map[string]int64{},
 		Reviews:       map[string]int64{},
+		CI:            map[string]int64{},
 	}
 	if cfg.State != nil {
 		loaded, err := cfg.State.LoadAll()
@@ -209,6 +217,7 @@ func New(cfg Config) (*Bridge, error) {
 		notifiedAgentMessages: stateData.AgentMessages,
 		pendingReviews:        map[string]*ReviewDelivery{},
 		notifiedReviews:       stateData.Reviews,
+		notifiedCI:            stateData.CI,
 		threads:               map[string]*threadWork{},
 	}, nil
 }
@@ -344,6 +353,18 @@ func (b *Bridge) recordSent(res workerResult) {
 	if res.kind != workerResSent || res.err != nil {
 		return
 	}
+	if len(res.ci) > 0 {
+		tw := b.threads[res.threadID]
+		for _, f := range res.ci {
+			key := ciKey(res.threadID, f)
+			delete(tw.ci, key)
+			b.notifiedCI[key] = b.now().UnixMilli()
+		}
+		// Failures received in flight belong to the next rate-limit window.
+		if len(tw.ci) > 0 {
+			tw.ciDue = b.now().Add(ciWindow)
+		}
+	}
 	for _, q := range res.batch {
 		if q.GetRevision() > b.notified[q.GetId()] {
 			b.notified[q.GetId()] = q.GetRevision()
@@ -413,6 +434,7 @@ func (b *Bridge) persistState() {
 		Agents:        b.notifiedAgents,
 		AgentMessages: b.notifiedAgentMessages,
 		Reviews:       b.notifiedReviews,
+		CI:            b.notifiedCI,
 	}); err != nil {
 		b.log.Warn("t3-bridge persist notified state failed", "path", b.cfg.State.Path, "err", err)
 	}
@@ -436,6 +458,11 @@ func (b *Bridge) handleEvent(ctx context.Context, ev Event) {
 
 	case EventSnapshot:
 		b.connected = true
+		for tid, tw := range b.threads {
+			if len(tw.ci) > 0 && !tw.inFlight {
+				b.armNextTimer(tid, tw)
+			}
+		}
 		nextOutbox := make(map[int32]*pb.Question, len(ev.Questions))
 		touchedThreads := map[string]bool{}
 		for _, q := range ev.Questions {
@@ -611,6 +638,9 @@ func (b *Bridge) handleEvent(ctx context.Context, ev Event) {
 	case EventAgentMessage:
 		b.connected = true
 		b.enqueueAgentMessage(ev.AgentMessage)
+
+	case EventCIFailure:
+		b.enqueueCIFailure(ev.CIFailure)
 
 	case EventReview:
 		b.connected = true
@@ -879,7 +909,8 @@ func (b *Bridge) hasPendingReviews(threadID string) bool {
 }
 
 func (b *Bridge) hasPendingForThread(threadID string) bool {
-	return b.hasPendingIdleWork(threadID) ||
+	tw := b.threads[threadID]
+	return (tw != nil && len(tw.ci) > 0) || b.hasPendingIdleWork(threadID) ||
 		b.hasPendingMemories(threadID) ||
 		b.hasPendingAgents(threadID) ||
 		b.hasPendingAgentMessages(threadID) ||
@@ -894,6 +925,9 @@ func (b *Bridge) nextDue(threadID string, tw *threadWork) (time.Time, bool) {
 			earliest = t
 			set = true
 		}
+	}
+	if len(tw.ci) > 0 {
+		consider(tw.ciDue)
 	}
 	if b.hasPendingIdleWork(threadID) {
 		consider(tw.debounceUntil)
@@ -916,6 +950,7 @@ func (b *Bridge) nextDue(threadID string, tw *threadWork) (time.Time, bool) {
 func (b *Bridge) armNextTimer(threadID string, tw *threadWork) {
 	due, ok := b.nextDue(threadID, tw)
 	if !ok {
+		delete(b.threads, threadID)
 		return
 	}
 	delay := time.Until(due)
@@ -1179,12 +1214,16 @@ func (b *Bridge) handleWorkerResult(ctx context.Context, res workerResult) {
 			b.dropPendingAgents(res.threadID, false)
 			b.dropPendingAgentMessages(res.threadID, false)
 			b.dropPendingReviews(res.threadID, false)
+			tw.ci = nil
 			tw.ignored = true
 			b.reportStatus()
 			return
 		}
 		if !b.connected {
 			b.reportStatus()
+			return
+		}
+		if b.startCISend(ctx, tw, res.threadID, res.status) {
 			return
 		}
 		pending := b.pendingForThread(res.threadID)
@@ -1199,7 +1238,7 @@ func (b *Bridge) handleWorkerResult(ctx context.Context, res workerResult) {
 		hasDirect := len(pendingDirect) > 0
 		hasReview := len(pendingReviews) > 0
 		if !hasIdle && !hasMem && !hasAgent && !hasDirect && !hasReview {
-			delete(b.threads, res.threadID)
+			b.armNextTimer(res.threadID, tw)
 			b.reportStatus()
 			return
 		}
@@ -1211,7 +1250,7 @@ func (b *Bridge) handleWorkerResult(ctx context.Context, res workerResult) {
 				b.dropPendingReviews(res.threadID, true)
 				b.log.Debug("t3-bridge skipping PR review feedback for archived thread", "threadId", res.threadID)
 				if !hasIdle && !hasMem && !hasAgent && !hasDirect {
-					delete(b.threads, res.threadID)
+					b.armNextTimer(res.threadID, tw)
 					b.reportStatus()
 					return
 				}
@@ -1235,7 +1274,7 @@ func (b *Bridge) handleWorkerResult(ctx context.Context, res workerResult) {
 				b.dropPendingAgentMessages(res.threadID, true)
 				b.log.Debug("t3-bridge skipping direct agent message for archived thread", "threadId", res.threadID)
 				if !hasIdle && !hasMem && !hasAgent {
-					delete(b.threads, res.threadID)
+					b.armNextTimer(res.threadID, tw)
 					b.reportStatus()
 					return
 				}
@@ -1269,7 +1308,7 @@ func (b *Bridge) handleWorkerResult(ctx context.Context, res workerResult) {
 					return
 				}
 				if !hasMem && !hasIdle {
-					b.armTimer(res.threadID, tw, tw.agentDebounceUntil.Sub(b.now()))
+					b.armPollTimer(res.threadID, tw, tw.agentDebounceUntil.Sub(b.now()))
 					b.reportStatus()
 					return
 				}
@@ -1284,7 +1323,7 @@ func (b *Bridge) handleWorkerResult(ctx context.Context, res workerResult) {
 				)
 				hasAgent = false
 				if !hasIdle && !hasMem {
-					delete(b.threads, res.threadID)
+					b.armNextTimer(res.threadID, tw)
 					b.reportStatus()
 					return
 				}
@@ -1319,7 +1358,7 @@ func (b *Bridge) handleWorkerResult(ctx context.Context, res workerResult) {
 				if hasIdle && b.cfg.PollInterval < wait {
 					wait = b.cfg.PollInterval
 				}
-				b.armTimer(res.threadID, tw, wait)
+				b.armPollTimer(res.threadID, tw, wait)
 				b.reportStatus()
 				return
 			}
@@ -1332,18 +1371,14 @@ func (b *Bridge) handleWorkerResult(ctx context.Context, res workerResult) {
 				"memoryIds", dropped,
 			)
 			if !hasIdle && !hasAgent {
-				delete(b.threads, res.threadID)
+				b.armNextTimer(res.threadID, tw)
 				b.reportStatus()
 				return
 			}
 		}
 
 		if !hasIdle {
-			if due, ok := b.nextDue(res.threadID, tw); ok {
-				b.armTimer(res.threadID, tw, max(0, due.Sub(b.now())))
-			} else {
-				delete(b.threads, res.threadID)
-			}
+			b.armNextTimer(res.threadID, tw)
 			b.reportStatus()
 			return
 		}
@@ -1356,13 +1391,13 @@ func (b *Bridge) handleWorkerResult(ctx context.Context, res workerResult) {
 					wait = arem
 				}
 			}
-			b.armTimer(res.threadID, tw, wait)
+			b.armPollTimer(res.threadID, tw, wait)
 			b.reportStatus()
 			return
 		}
 
 		if rem := tw.debounceUntil.Sub(b.now()); rem > 0 {
-			b.armTimer(res.threadID, tw, rem)
+			b.armPollTimer(res.threadID, tw, rem)
 			b.reportStatus()
 			return
 		}
@@ -1396,6 +1431,10 @@ func (b *Bridge) handleWorkerResult(ctx context.Context, res workerResult) {
 		b.lastError = ""
 		tw.errBackoff = 0
 		b.recordSent(res)
+		if res.ciSkipped {
+			b.armNextTimer(res.threadID, tw)
+			return
+		}
 		ids := make([]int32, 0, len(res.batch))
 		for _, q := range res.batch {
 			ids = append(ids, q.GetId())
@@ -1407,7 +1446,7 @@ func (b *Bridge) handleWorkerResult(ctx context.Context, res workerResult) {
 		b.lastWakeAt = b.now()
 		b.lastWakeThread = res.threadID
 		b.lastWakeIDs = ids
-		b.log.Info("t3-bridge notified thread", "threadId", res.threadID, "questionIds", ids, "interventions", len(res.interventions), "memoryIds", memIDs, "reviews", len(res.reviews))
+		b.log.Info("t3-bridge notified thread", "threadId", res.threadID, "questionIds", ids, "interventions", len(res.interventions), "memoryIds", memIDs, "reviews", len(res.reviews), "ciFailures", len(res.ci))
 
 		// If newer questions, revisions, interventions, or memories remain or
 		// arrived while SendMessage was in flight, schedule the next check.

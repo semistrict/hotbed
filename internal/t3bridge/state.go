@@ -25,6 +25,7 @@ type persistedState struct {
 	NotifiedMemories      map[string]int64 `json:"notifiedMemories,omitempty"`
 	NotifiedAgents        map[string]int64 `json:"notifiedAgents,omitempty"`
 	NotifiedAgentMessages map[string]int64 `json:"notifiedAgentMessages,omitempty"`
+	NotifiedCI            map[string]int64 `json:"notifiedCI,omitempty"`
 	NotifiedReviews       map[string]int64 `json:"notifiedReviews,omitempty"`
 }
 
@@ -36,6 +37,7 @@ type StateData struct {
 	Agents        map[string]int64
 	AgentMessages map[string]int64
 	Reviews       map[string]int64
+	CI            map[string]int64
 }
 
 // StateStore persists notified (questionID -> revision) entries on disk so
@@ -71,6 +73,7 @@ func (s *StateStore) LoadAll() (StateData, error) {
 		Agents:        map[string]int64{},
 		AgentMessages: map[string]int64{},
 		Reviews:       map[string]int64{},
+		CI:            map[string]int64{},
 	}
 	if s == nil || s.Path == "" {
 		return data, nil
@@ -111,6 +114,11 @@ func (s *StateStore) LoadAll() (StateData, error) {
 	for k, at := range doc.NotifiedAgentMessages {
 		if k != "" && at > 0 {
 			data.AgentMessages[k] = at
+		}
+	}
+	for k, at := range doc.NotifiedCI {
+		if k != "" && at > 0 {
+			data.CI[k] = at
 		}
 	}
 	for k, at := range doc.NotifiedReviews {
@@ -197,6 +205,7 @@ func (s *StateStore) SaveAll(data StateData) error {
 		NotifiedAgents:        trimTimestampMap(data.Agents, maxPersistedNotified),
 		NotifiedAgentMessages: trimTimestampMap(data.AgentMessages, maxPersistedNotified),
 		NotifiedReviews:       trimTimestampMap(data.Reviews, maxPersistedNotified),
+		NotifiedCI:            trimTimestampMap(data.CI, maxPersistedNotified),
 	}
 	for _, id := range ids {
 		doc.Notified[strconv.Itoa(int(id))] = data.Questions[id]

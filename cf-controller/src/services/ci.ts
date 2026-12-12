@@ -599,6 +599,13 @@ export function createCIService(
 		}
 	}
 
+	function notifyFailure(filter: { jobId: string } | { runId: string }): void {
+		if (!ctrl.questionBridge?.connectedCount()) return;
+		for (const failure of ctrl.store.ci.failuresForBridge(filter)) {
+			ctrl.questionBridge.broadcastCIFailure(failure);
+		}
+	}
+
 	function scheduleGitHubSync(run: CIRunRow, jobIds?: string[]): void {
 		if (!run.webhookId || !run.githubRepo || !run.sha) return;
 		ctrl.waitUntil(syncJobsToGitHub(run.id, jobIds));
@@ -1198,6 +1205,7 @@ export function createCIService(
 					durationMs: Math.max(0, endedAt - startedAt),
 					errorMsg: msg,
 				});
+				notifyFailure({ jobId: job.id });
 				scheduleGitHubSync(run, [job.id]);
 				ctrl.store.daemonLogs.log(
 					DaemonLogLevel.WARN,
@@ -1499,6 +1507,7 @@ export function createCIService(
 				patch.summary = archived.envelope.summary;
 			}
 			ctrl.store.ci.updateJob(job.id, patch);
+			if (conclusion === "failure") notifyFailure({ jobId: job.id });
 			changedGitHubJobs.push(job.id);
 
 			// Release passed/skipped workspaces immediately; preserve failed workspaces when keep_on_fail is set for `hotbed shell` debugging!
@@ -2316,6 +2325,7 @@ export function createCIService(
 			ctrl.store.ci.updateRun(active.id, patch);
 		}
 		const updated = ctrl.store.ci.getRun(active.id);
+		if (patch.githubPrNumber) notifyFailure({ runId: updated.id });
 		scheduleGitHubSync(updated);
 		return updated;
 	}

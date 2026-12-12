@@ -1087,6 +1087,10 @@ on:
     branches: [main]
   pull_request:
 jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo lint
   test:
     runs-on: ubuntu-24.04
     steps:
@@ -1129,6 +1133,31 @@ jobs:
 			}),
 		).rejects.toThrow(/exceeds maximum/);
 
+		// A job can fail before the PR webhook adopts this still-running workflow.
+		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName("default");
+		await runInDurableObject(stub, (instance) => {
+			const { ci, sessions } = (instance as unknown as { store: ControllerStore }).store;
+			sessions.start("adopter", "", proj, { id: "adopter-thread", url: "" }, Date.now());
+			ci.updateJob(prePrRun.id + "/lint", {
+				status: "completed",
+				conclusion: "failure",
+				endedAt: Date.now(),
+			});
+			expect(ci.failuresForBridge({ runId: prePrRun.id })).toEqual([]);
+		});
+		const bridge = await SELF.fetch("https://controller.test/ws/questions", {
+			headers: {
+				Upgrade: "websocket",
+				Authorization: "Bearer " + OWNER_TOKEN,
+				"X-Hotbed-Host": "macbook",
+			},
+		});
+		const socket = bridge.webSocket!;
+		socket.accept();
+		const frames: unknown[] = [];
+		socket.addEventListener("message", (ev) => {
+			frames.push(JSON.parse(String(ev.data)));
+		});
 		// PR opens with the exact same SHA -> webhook adopts the in-flight pre-PR run instead of creating a duplicate!
 		const payload = JSON.stringify({
 			action: "opened",
@@ -1155,6 +1184,22 @@ jobs:
 		expect(res.status).toBe(200);
 		const body = (await res.json()) as { triggeredRuns: string[] };
 		expect(body.triggeredRuns).toEqual([prePrRun.id]);
+
+		await expect
+			.poll(() => frames)
+			.toContainEqual(
+				expect.objectContaining({
+					type: "ci_failure",
+					ciFailure: expect.objectContaining({
+						githubPrNumber: 99,
+						githubRepo: "acme/adopt",
+						jobId: prePrRun.id + "/lint",
+						candidateThreadIds: ["adopter-thread"],
+						sha,
+					}),
+				}),
+			);
+		socket.close();
 
 		// Verify run now carries PR #99 and webhook linkage, and only 1 run exists for this SHA.
 		const listedByPrefix = await ci.listCIRuns({ project: proj, sha: "c0ffee12" });

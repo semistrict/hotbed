@@ -1060,6 +1060,9 @@ export const ciJobs = sqliteTable(
 		index("ci_jobs_run").on(t.runId),
 		index("ci_jobs_command").on(t.commandId),
 		index("ci_jobs_status").on(t.status),
+		index("ci_jobs_failed_ended")
+			.on(t.endedAt)
+			.where(sql`${t.conclusion} = 'failure'`),
 		index("ci_jobs_github_check_run")
 			.on(t.githubCheckRunId)
 			.where(sql`${t.githubCheckRunId} != ''`),

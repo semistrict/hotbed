@@ -48,6 +48,7 @@ import m0045 from "./0045_perfect_ben_parker.sql";
 import m0046 from "./0046_illegal_tinkerer.sql";
 import m0047 from "./0047_aberrant_lionheart.sql";
 import m0048 from "./0048_gorgeous_texas_twister.sql";
+import m0049 from "./0049_mixed_mattie_franklin.sql";
 
 export default {
 	journal,
@@ -101,5 +102,6 @@ export default {
 		m0046,
 		m0047,
 		m0048,
+		m0049,
 	},
 };

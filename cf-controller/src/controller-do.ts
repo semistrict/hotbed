@@ -535,6 +535,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 				() => this.store.questions.t3Outbox(),
 				() => this.store.agents.recentMessagesForBridge(this.ctrl.now() - 24 * 3600_000, 50),
 				() => this.store.reviews.recentBatchesForBridge(this.ctrl.now() - 24 * 3600_000, 50),
+				() => this.recentCIFailures(),
 			);
 			return;
 		}
@@ -1078,6 +1079,10 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 		return this.acceptQuestionBridge(caller);
 	}
 
+	private recentCIFailures() {
+		return this.store.ci.failuresForBridge({ since: this.ctrl.now() - 5 * 60_000 });
+	}
+
 	/** /ws/questions: the outbound T3 Code question bridge. */
 	private acceptQuestionBridge(caller: CallerIdentity): Response {
 		if (caller.role !== "owner") {
@@ -1101,6 +1106,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			this.store.questions.t3Outbox(),
 			this.store.agents.recentMessagesForBridge(this.ctrl.now() - 24 * 3600_000, 50),
 			this.store.reviews.recentBatchesForBridge(this.ctrl.now() - 24 * 3600_000, 50),
+			this.recentCIFailures(),
 		);
 		return new Response(null, { status: 101, webSocket: pair[0] });
 	}

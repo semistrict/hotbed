@@ -1,3 +1,9 @@
+import { create } from "@bufbuild/protobuf";
+import {
+	CIFailureBridgeNoticeSchema,
+	type CIFailureBridgeNotice,
+} from "../gen/hotbed/v1/hotbed_pb.ts";
+import { num, str } from "../sql-values.ts";
 import { desc, eq, lte, gt, and, asc, inArray, ne, like } from "drizzle-orm";
 import {
 	ciAttempts,
@@ -26,6 +32,65 @@ export interface CIJobOverrides {
 
 export class CIStore {
 	constructor(private readonly sql: SqlKernel) {}
+
+	// Live completions, a run just adopted by a PR, or a bounded replay on reconnect.
+	// Only T3 knows which of these project threads actually owns the PR.
+	failuresForBridge(
+		filter: { jobId: string } | { runId: string } | { since: number },
+	): CIFailureBridgeNotice[] {
+		const replay = "since" in filter;
+		const rows = this.sql.rows(
+			`SELECT j.id, j.name, j.attempt, r.id AS run_id, r.workflow_name, r.sha,
+			        r.github_repo, r.github_pr_number, w.github_host, p.id AS project_id, r.created_at
+			   FROM ci_jobs j ${replay ? "INDEXED BY ci_jobs_failed_ended" : ""}
+			   JOIN ci_runs r ON r.id = j.run_id
+			   JOIN ci_github_webhooks w ON w.id = r.webhook_id
+			   JOIN projects p ON p.name = r.project
+			  WHERE j.conclusion = 'failure' AND j.status = 'completed'
+			    AND r.github_pr_number > 0 AND r.conclusion != 'cancelled'
+			    AND ${replay ? "j.ended_at >= ? ORDER BY j.ended_at DESC LIMIT 500" : "jobId" in filter ? "j.id = ?" : "j.run_id = ?"}`,
+			replay ? filter.since : "jobId" in filter ? filter.jobId : filter.runId,
+		);
+		const threads = new Map<string, string[]>();
+		const notices: CIFailureBridgeNotice[] = [];
+		for (const row of rows) {
+			const runId = str(row.run_id);
+			let ids = threads.get(runId);
+			if (!ids) {
+				// The agent may end its Hotbed session just after pushing, before
+				// the webhook arrives, or while the jobs are running.
+				const pid = num(row.project_id);
+				ids = this.sql
+					.rows(
+						`SELECT t3code_thread_id FROM sessions INDEXED BY sessions_project
+					   WHERE project_id = ? AND ended_at IS NULL AND t3code_thread_id != ''
+					 UNION SELECT t3code_thread_id FROM sessions INDEXED BY sessions_project
+					   WHERE project_id = ? AND ended_at >= ? AND t3code_thread_id != ''`,
+						pid,
+						pid,
+						num(row.created_at) - 5 * 60_000,
+					)
+					.map((r) => str(r.t3code_thread_id));
+				threads.set(runId, ids);
+			}
+			if (ids.length)
+				notices.push(
+					create(CIFailureBridgeNoticeSchema, {
+						candidateThreadIds: ids,
+						githubHost: str(row.github_host),
+						githubRepo: str(row.github_repo),
+						githubPrNumber: num(row.github_pr_number),
+						sha: str(row.sha),
+						runId,
+						workflowName: str(row.workflow_name),
+						jobId: str(row.id),
+						jobName: str(row.name),
+						attempt: num(row.attempt),
+					}),
+				);
+		}
+		return notices;
+	}
 
 	insertRun(row: typeof ciRuns.$inferInsert): void {
 		this.sql.db.insert(ciRuns).values(row).run();
