@@ -812,6 +812,10 @@ func TestRunBPFTraceArgsAndErrorPropagation(t *testing.T) {
 	relCG := strings.TrimPrefix(selfCG, "/sys/fs/cgroup")
 
 	t.Run("passes -B none and tightens timeout on Attached banner", func(t *testing.T) {
+		origHeadroom := bpfStartupHeadroom
+		bpfStartupHeadroom = 25 * time.Second
+		t.Cleanup(func() { bpfStartupHeadroom = origHeadroom })
+
 		binDir := t.TempDir()
 		argLog := filepath.Join(binDir, "args.log")
 		fakeBPF := fmt.Sprintf(`#!/bin/sh
@@ -845,8 +849,11 @@ sleep 30
 		if err != nil {
 			t.Fatalf("runBPFTrace: %v", err)
 		}
-		if elapsed > 6*time.Second {
-			t.Fatalf("runBPFTrace took %v (expected tightened deadline ~3s, not 11s outer timeout)", elapsed)
+		// Tightened deadline is dur+2s (~3s); allow generous scheduling headroom
+		// under heavy -race contention while still separating clearly from the
+		// 26s outer timeout (dur + bpfStartupHeadroom).
+		if elapsed > 15*time.Second {
+			t.Fatalf("runBPFTrace took %v (expected tightened deadline ~3s, not 26s outer timeout)", elapsed)
 		}
 		if final == nil || !strings.Contains(final.Raw, "@[kprobe:vfs_read, sh]: 7") {
 			t.Fatalf("unexpected summary: %+v", final)
