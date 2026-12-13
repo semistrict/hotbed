@@ -155,6 +155,15 @@ var fleetPeers = []httpx.Peer{
 	{NodeID: "nOldpc", Hostname: "oldpc", Login: "ramon@"},
 }
 
+// The test worker also advertises the native host executor on macOS.
+func noVMNodeReason() string {
+	runtimes := "cladefs"
+	if goruntime.GOOS == "darwin" {
+		runtimes += " and host"
+	}
+	return "no node can take the run: asahimbp offers the " + runtimes + " runtime, not vm (--runtime)"
+}
+
 // newCluster is a controller with one worker, asahimbp.
 func newCluster(t *testing.T, with ...func(*worker.EngineConfig)) *cluster {
 	t.Helper()

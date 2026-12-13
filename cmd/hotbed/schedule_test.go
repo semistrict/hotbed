@@ -346,7 +346,7 @@ func TestScheduledSizedRunNeedsAVMNode(t *testing.T) {
 	}
 	run := &pb.ScheduledRun{}
 	c.ok(run, "schedule", "run", "big")
-	if run.Outcome != pb.RunOutcome_RUN_OUTCOME_NOT_STARTED || run.Reason != "no node can take the run: asahimbp offers the cladefs runtime, not vm (--runtime)" {
+	if run.Outcome != pb.RunOutcome_RUN_OUTCOME_NOT_STARTED || run.Reason != noVMNodeReason() {
 		t.Errorf("sized run with no vm node = %v", run)
 	}
 }
