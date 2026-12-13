@@ -127,11 +127,12 @@ import type { WorkspaceHelpers } from "./workspaces.ts";
 const RESULT_MARKER = "::hotbed-ci-result::";
 const DEFAULT_TTL_MS = DEFAULT_CI_TTL_DAYS * 86_400_000;
 const WORKFLOW_SLUG_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
-const MAX_CONCURRENT_JOBS_PER_RUN = 8;
+const MAX_CONCURRENT_JOBS_PER_RUN = 16;
 const MAX_TOTAL_CONCURRENT_CI_JOBS = 32;
-const MAX_LAUNCHES_PER_TICK = 4;
+const MAX_LAUNCHES_PER_TICK = 12;
 const LAUNCH_TIMEOUT_MS = 120_000;
 const RETRY_BACKOFF_MS = 15_000;
+const RETRY_BACKOFF_MAX_MS = 120_000;
 const OUTPUT_EOF_GRACE_MS = 30_000;
 const VALID_WEBHOOK_REPORT_MODES = new Set(["auto", "status", "check_run", "none"]);
 const MAX_PER_JOB_GITHUB_STATUSES = 30;
@@ -308,6 +309,7 @@ export function createCIService(
 ): { impl: ServiceImpl<typeof CIService>; runner: CIRunner } {
 	const launching = new Map<string, number>(); // jobId -> startedAtMs while launching a workspace/command
 	const retryAfter = new Map<string, number>(); // jobId -> earliest retry timestamp after NodesBusy/timeout
+	const retryCount = new Map<string, number>(); // jobId -> consecutive retryable launch failures
 	// Resolved GitHub App installation tokens cached by webhookId (never caches in-flight Promises).
 	const appTokenCache = new Map<string, { token: string; expiresAtMs: number }>();
 	const TICK_STALE_MS = 60_000;
@@ -1005,6 +1007,7 @@ export function createCIService(
 			}
 		}
 		retryAfter.delete(job.id);
+		retryCount.delete(job.id);
 		ctrl.store.ci.updateJob(job.id, {
 			status: "completed",
 			conclusion: "skipped",
@@ -1465,6 +1468,8 @@ export function createCIService(
 				// Cancellation or a rerun won the race with placement.
 				throw new Error("merge group leader changed during launch");
 			}
+			retryAfter.delete(job.id);
+			retryCount.delete(job.id);
 			ctrl.store.ci.updateJob(job.id, {
 				status: "running",
 				startedAt,
@@ -1515,13 +1520,21 @@ export function createCIService(
 				}
 			}
 			if (retryable) {
-				// Back off before retrying on a future alarm so busy nodes never spin the DO.
-				retryAfter.set(job.id, ctrl.now() + RETRY_BACKOFF_MS);
+				// Exponentially back off before retrying on a future alarm so busy/offline
+				// targets never spin the DO or starve placeable runs on other arches.
+				const attempt = (retryCount.get(job.id) ?? 0) + 1;
+				retryCount.set(job.id, attempt);
+				const backoffMs = Math.min(
+					RETRY_BACKOFF_MS * (1 << Math.min(attempt - 1, 3)),
+					RETRY_BACKOFF_MAX_MS,
+				);
+				retryAfter.set(job.id, ctrl.now() + backoffMs);
 				ctrl.store.ci.updateJob(job.id, {
 					status: "queued",
 					errorMsg: `waiting for capacity: ${msg}`,
 				});
 			} else {
+				retryCount.delete(job.id);
 				const endedAt = ctrl.now();
 				ctrl.store.ci.updateJob(job.id, {
 					status: "completed",
@@ -2291,6 +2304,38 @@ export function createCIService(
 		return overrides.arch || placementFromRunsOn(job.runsOn).arch;
 	}
 
+	/**
+	 * Fast synchronous pre-check before spending a MAX_LAUNCHES_PER_TICK slot:
+	 * returns false when fleet nodes exist and NONE of the online, non-draining
+	 * nodes can satisfy the job's required os/arch/runtime/node. This prevents
+	 * jobs targeting an offline architecture (e.g. offline `mac` for darwin/arm64)
+	 * from consuming every launch slot on every tick and starving placeable runs.
+	 */
+	function hasCapableOnlineNode(job: CIJobRow): boolean {
+		if (!ctrl.store.fleet?.list || typeof ctrl.withOnline !== "function") return true;
+		const rows = ctrl.store.fleet.list();
+		if (rows.length === 0) return true;
+		const overrides = parseJsonObject<CIJobOverrides>(job.overridesJson, {});
+		const base = placementFromRunsOn(job.runsOn);
+		const reqOS = base.os;
+		const reqArch = overrides.arch || base.arch;
+		const reqRuntime = base.runtime;
+		for (const nr of rows) {
+			const node = ctrl.withOnline(nr.node);
+			// Minimal mock nodes in unit tests omit id/hostname/online; treat as capable.
+			if (!node.id && !node.hostname) return true;
+			if (!node.online || node.draining) continue;
+			const res = node.resources;
+			if (res) {
+				if (reqOS && res.os && res.os !== reqOS) continue;
+				if (reqArch && res.arch && res.arch !== reqArch) continue;
+				if (reqRuntime && res.runtimes?.length > 0 && !res.runtimes.includes(reqRuntime)) continue;
+			}
+			return true;
+		}
+		return false;
+	}
+
 	interface DispatchTick {
 		runs: CIRunRow[];
 		launched: Set<string>;
@@ -2340,6 +2385,7 @@ export function createCIService(
 			}
 			if (launching.has(job.id) || batchSet.has(job.id)) continue;
 			if ((retryAfter.get(job.id) ?? 0) > nowForRetry) continue;
+			if (!hasCapableOnlineNode(job)) continue;
 			if (
 				globalRunning + toLaunch.length >= MAX_TOTAL_CONCURRENT_CI_JOBS ||
 				runningCount >= MAX_CONCURRENT_JOBS_PER_RUN ||
@@ -3333,6 +3379,7 @@ export function createCIService(
 			}
 		}
 		retryAfter.delete(job.id);
+		retryCount.delete(job.id);
 		const overrides = opts.overrides ?? {};
 		const hasBehaviorOverride =
 			Object.keys(overrides.extraEnv ?? {}).length > 0 ||

@@ -171,7 +171,16 @@ function makeMemoryR2() {
 	return { bucket, objects };
 }
 
-function makeInMemoryCIHarness(placement?: Promise<void>) {
+function makeInMemoryCIHarness(
+	placement?: Promise<void>,
+	fleetNodes?: Array<{
+		id: string;
+		hostname: string;
+		online: boolean;
+		draining?: boolean;
+		resources?: { os?: string; arch?: string; runtimes: string[] };
+	}>,
+) {
 	const worker = { online: false, busy: false };
 	let clock = 10_000;
 	const runs = new Map<string, CIRunRow>();
@@ -205,6 +214,7 @@ function makeInMemoryCIHarness(placement?: Promise<void>) {
 		waitUntil: (p: Promise<unknown>) => {
 			pending.push(p);
 		},
+		withOnline: <T>(node: T): T => node,
 		releaseWorkspace: async (wsId: string) => {
 			releasedWorkspaces.push(wsId);
 		},
@@ -239,7 +249,8 @@ function makeInMemoryCIHarness(placement?: Promise<void>) {
 				byUrl: () => undefined,
 			},
 			fleet: {
-				list: () => (worker.online ? [{ node: {} }] : []),
+				list: () =>
+					fleetNodes ? fleetNodes.map((node) => ({ node })) : worker.online ? [{ node: {} }] : [],
 			},
 			sessions: {
 				tryGet: () => undefined,
@@ -1851,5 +1862,106 @@ jobs:
 			);
 			expect(clippyHist.map((r) => r.commandId)).toEqual(["cmd-clippy-hist"]);
 		});
+	});
+});
+
+describe("offline-architecture head-of-line starvation and retry backoff", () => {
+	it("skips queued jobs with no capable online node so older darwin/arm64 runs never starve newer amd64 runs", async () => {
+		const h = makeInMemoryCIHarness(undefined, [
+			{
+				id: "node-mac",
+				hostname: "mac",
+				online: false,
+				resources: { os: "darwin", arch: "arm64", runtimes: ["host", "vm"] },
+			},
+			{
+				id: "node-ubu1",
+				hostname: "ubu1",
+				online: true,
+				resources: { os: "linux", arch: "amd64", runtimes: ["host", "vm"] },
+			},
+		]);
+
+		// Queue 15 older runs (> MAX_LAUNCHES_PER_TICK=12) targeting offline mac/arm64.
+		const unplaceableJobIds: string[] = [];
+		for (let i = 0; i < 15; i++) {
+			const runsOn = i % 2 === 0 ? "macos-latest" : "ubuntu-24.04-arm";
+			const run = await h.impl.startCIRun(
+				create(StartCIRunRequestSchema, {
+					project: "demo",
+					repo: "demo",
+					event: "pull_request",
+					fresh: true,
+					workflowYaml: `name: mac-${i}\njobs:\n  build:\n    runs-on: ${runsOn}\n    steps:\n      - run: echo ok\n`,
+				}),
+				makeFakeHandlerCtx(),
+			);
+			unplaceableJobIds.push(`${run.id}/build`);
+		}
+
+		// Queue a newer amd64 run.
+		const amd64Run = await h.impl.startCIRun(
+			create(StartCIRunRequestSchema, {
+				project: "demo",
+				repo: "demo",
+				event: "pull_request",
+				fresh: true,
+				workflowYaml:
+					"name: linux-amd64\njobs:\n  test:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo ok\n",
+			}),
+			makeFakeHandlerCtx(),
+		);
+		await h.flush();
+
+		// The amd64 job must launch immediately without being starved by the 15 older mac/arm64 runs.
+		expect(h.jobs.get(`${amd64Run.id}/test`)?.status).toBe("running");
+		expect(h.launched).toHaveLength(1);
+		for (const id of unplaceableJobIds) {
+			expect(h.jobs.get(id)?.status).toBe("queued");
+		}
+	});
+
+	it("backs off exponentially on repeated retryable launch failures", async () => {
+		const h = makeInMemoryCIHarness();
+		h.worker.online = true;
+		h.worker.busy = true;
+
+		const run = await h.impl.startCIRun(
+			create(StartCIRunRequestSchema, {
+				project: "demo",
+				repo: "demo",
+				event: "pull_request",
+				fresh: true,
+				workflowYaml:
+					"name: backoff\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+			}),
+			makeFakeHandlerCtx(),
+		);
+		await h.flush();
+		const jobId = `${run.id}/check`;
+		// Attempt 1 failed -> 15s backoff.
+		expect(h.jobs.get(jobId)?.status).toBe("queued");
+		expect(h.jobs.get(jobId)?.errorMsg).toContain("worker full");
+
+		// After 16s, attempt 2 runs and fails -> 30s backoff.
+		h.elapse(16_000);
+		await h.runner.tickCI();
+		await h.flush();
+		expect(h.jobs.get(jobId)?.status).toBe("queued");
+
+		// Worker becomes free; 16s later is still within the 30s backoff window -> must not launch yet.
+		h.worker.busy = false;
+		h.elapse(16_000);
+		await h.runner.tickCI();
+		await h.flush();
+		expect(h.jobs.get(jobId)?.status).toBe("queued");
+		expect(h.launched).toHaveLength(0);
+
+		// Another 16s (32s total > 30s) -> launches now.
+		h.elapse(16_000);
+		await h.runner.tickCI();
+		await h.flush();
+		expect(h.jobs.get(jobId)?.status).toBe("running");
+		expect(h.launched).toHaveLength(1);
 	});
 });
