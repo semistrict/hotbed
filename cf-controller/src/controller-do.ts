@@ -47,7 +47,8 @@ import {
 	WorkspaceService,
 } from "./gen/hotbed/v1/hotbed_pb.ts";
 import { randomHex } from "./ids.ts";
-import { handleMcpEvents } from "./mcp-events.ts";
+import { controllerCall } from "./mcp-tools.ts";
+import { handleMcp } from "./mcp-events.ts";
 import { QuestionBridgeHub } from "./question-bridge.ts";
 import { createAgentService } from "./services/agents.ts";
 import {
@@ -1153,8 +1154,12 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			if (caller instanceof Response) return caller;
 			// Same read access as GetQuestion, including organization viewers.
 			if (caller.role !== "owner") return new Response("Forbidden", { status: 403 });
-			return handleMcpEvents(request, this.store.questions, this.ctx.id.toString(), () =>
-				this.ctrl.now(),
+			return handleMcp(
+				request,
+				this.store.questions,
+				this.ctx.id.toString(),
+				() => this.ctrl.now(),
+				controllerCall(request, this.dispatcher, caller, this.builds.currentBuildNumber()),
 			);
 		}
 

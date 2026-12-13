@@ -80,7 +80,7 @@ function normalizeRelativeFilePath(raw: string): string {
 	return parts.join("/");
 }
 
-function isBinaryBytes(bytes: Uint8Array): boolean {
+export function isBinaryBytes(bytes: Uint8Array): boolean {
 	for (let i = 0; i < bytes.byteLength; i++) {
 		if (bytes[i] === 0) return true;
 	}
@@ -92,7 +92,7 @@ function isBinaryBytes(bytes: Uint8Array): boolean {
 	}
 }
 
-function inferMimeType(path: string, binary: boolean): string {
+export function inferMimeType(path: string, binary: boolean): string {
 	const lower = path.toLowerCase();
 	if (lower.endsWith(".md") || lower.endsWith(".markdown") || lower.endsWith(".mdx")) {
 		return "text/markdown";
@@ -123,7 +123,7 @@ function inferMimeType(path: string, binary: boolean): string {
 	return binary ? "application/octet-stream" : "text/plain";
 }
 
-async function sha256Digest(bytes: Uint8Array): Promise<string> {
+export async function sha256Digest(bytes: Uint8Array): Promise<string> {
 	const buf = await crypto.subtle.digest("SHA-256", bytes);
 	const hex = Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, "0")).join("");
 	return `sha256:${hex}`;
@@ -135,7 +135,7 @@ async function sha256Digest(bytes: Uint8Array): Promise<string> {
  * Agent Skills frontmatter (scalars, quoted strings, folded/literal blocks,
  * and nested string maps like `metadata:`).
  */
-function parseSimpleFrontmatter(raw: string): Record<string, unknown> {
+export function parseSimpleFrontmatter(raw: string): Record<string, unknown> {
 	const normalized = raw.replace(/\r\n/g, "\n");
 	if (!normalized.startsWith("---\n")) {
 		throw hotbedError(ErrorCode.InvalidArgs, "SKILL.md must begin with YAML frontmatter (---)");

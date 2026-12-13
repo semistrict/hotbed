@@ -142,7 +142,7 @@ type cli struct {
 	Token     tokenCmd     `cmd:"" help:"Print the bearer token hotbed sends the controller."`
 	Org       orgCmd       `cmd:"" help:"Manage organizations, members, invitations, and tokens."`
 	Admin     adminCmd     `cmd:"" help:"Admin Explorer tools for Durable Objects, SQLite, and tenant GC."`
-	MCP       mcpCmd       `cmd:"" name:"mcp" help:"Serve hotbed's commands and skills as an MCP server over stdio."`
+	MCP       mcpCmd       `cmd:"" name:"mcp" help:"Serve Hotbed tools, skills and events over MCP stdio."`
 	Daemon    daemonCmd    `cmd:"" name:"daemon" help:"Run or manage the local Hotbed background daemon."`
 	Join      joinCmd      `cmd:"" hidden:"" help:"Join this machine to a cluster as a worker (low-level; prefer hotbed worker setup)."`
 	Worker    workerCmd    `cmd:"" help:"Set up and manage a local worker node on this machine."`

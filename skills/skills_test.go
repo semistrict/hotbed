@@ -1,6 +1,7 @@
 package skills
 
 import (
+	"bytes"
 	"io/fs"
 	"os"
 	"path"
@@ -10,16 +11,22 @@ import (
 	"testing"
 
 	"github.com/semistrict/hotbed/internal/apicmd"
-	"github.com/semistrict/hotbed/internal/apicmd/spec"
 	"github.com/semistrict/hotbed/internal/gen/hotbed/v1/hotbedv1cli"
 )
 
 func TestGeneratedCommandsReferenceIsUpToDate(t *testing.T) {
-	s, err := spec.Load(hotbedv1cli.Descriptors)
+	s, err := apicmd.Load(hotbedv1cli.Descriptors)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := apicmd.RenderCommandReference(s)
+	catalog, err := s.HostedCatalog()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile("../cf-controller/src/gen/mcp-tools.json"); err != nil || !bytes.Equal(catalog, got) {
+		t.Fatal("hosted MCP tools are out of date with hotbed.proto; run go generate ./skills")
+	}
+	want := apicmd.RenderCommandReference(s.Schema)
 	got, err := Get("hotbed/references/commands.md")
 	if err != nil {
 		t.Fatalf("missing generated reference: %v (run `go generate ./skills`)", err)

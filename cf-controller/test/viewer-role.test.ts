@@ -36,7 +36,7 @@ async function doFetch(doName: string, path: string, init: RequestInit = {}): Pr
 	return stub.handleHttpRequest(new Request(`https://controller.test${path}`, init));
 }
 
-function connectHeaders(caller: CallerIdentity): HeadersInit {
+function connectHeaders(caller: CallerIdentity) {
 	return {
 		"Content-Type": "application/json",
 		[INTERNAL_AUTH_HEADER]: JSON.stringify(caller),
@@ -88,6 +88,39 @@ describe("viewer role enforcement", () => {
 			});
 			expect(res.status, `${proc} should not be forbidden for viewer`).not.toBe(403);
 		}
+	});
+
+	it("enforces the same viewer restrictions on MCP tools", async () => {
+		const response = await doFetch(doName, "/mcp", {
+			method: "POST",
+			headers: {
+				...connectHeaders(viewerCaller()),
+				Accept: "application/json, text/event-stream",
+				"Mcp-Protocol-Version": "2026-07-28",
+				"Mcp-Method": "tools/call",
+				"Mcp-Name": "session_start",
+			},
+			body: JSON.stringify({
+				jsonrpc: "2.0",
+				id: 1,
+				method: "tools/call",
+				params: {
+					name: "session_start",
+					arguments: { project: "example" },
+					_meta: {
+						"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+						"io.modelcontextprotocol/clientInfo": { name: "test", version: "1" },
+						"io.modelcontextprotocol/clientCapabilities": {},
+					},
+				},
+			}),
+		});
+		expect(await response.json()).toMatchObject({
+			result: {
+				isError: true,
+				content: [{ text: expect.stringContaining("viewer role is read-only") }],
+			},
+		});
 	});
 
 	it("denies mutating ConnectRPC calls for viewer", async () => {

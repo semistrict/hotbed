@@ -45,6 +45,11 @@ func (c *cluster) mcp() *mcpClient {
 		done <- code
 	}()
 	client := mcp.NewClient(&mcp.Implementation{Name: "test-agent", Version: "1"}, nil)
+	for _, method := range []string{"events/list", "events/poll"} {
+		if err := mcp.AddSendingCustomMethod[*eventParams, *testEvents](client, method); err != nil {
+			c.t.Fatal(err)
+		}
+	}
 	sess, err := client.Connect(c.t.Context(), &mcp.IOTransport{Reader: clientIn, Writer: clientOut}, nil)
 	if err != nil {
 		c.t.Fatalf("connect to hotbed mcp: %v (stderr %q)", err, stderr.String())
@@ -500,4 +505,60 @@ func mustBuiltin(t *testing.T, name string) skills.Skill {
 	}
 	t.Fatalf("no built-in skill %s", name)
 	return skills.Skill{}
+}
+
+type testEvents struct {
+	mcp.ResultBase
+	Events []struct {
+		Name string `json:"name"`
+		Data struct {
+			QuestionID int32 `json:"questionId"`
+			Answer     struct {
+				Picked []string `json:"picked"`
+			} `json:"answer"`
+		} `json:"data"`
+	} `json:"events"`
+	Cursor string `json:"cursor"`
+}
+
+func TestMCPAnswerEvents(t *testing.T) {
+	t.Parallel()
+	c := newControllerOnly(t)
+	m := c.mcp()
+	defer m.stop()
+	call := func(method string, p *eventParams) *testEvents {
+		t.Helper()
+		r, err := mcp.CallCustomMethod[*eventParams, *testEvents](t.Context(), m.ClientSession, method, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	const name = "question.answered"
+	if list := call("events/list", &eventParams{}); len(list.Events) == 0 || list.Events[0].Name != name {
+		t.Fatalf("missing answer event: %+v", list)
+	}
+	added := &pb.AddQuestionsResponse{}
+	m.call(added, "question_add", map[string]any{"questions": storeQuestionArgs["questions"], "no_answer_wake": true})
+	id := added.Questions[0].Id
+	args, _ := json.Marshal(map[string]any{"questionId": id})
+	poll := func(cursor string) *testEvents {
+		raw, _ := json.Marshal(cursor)
+		if cursor == "" {
+			raw = nil
+		}
+		return call("events/poll", &eventParams{Name: name, Arguments: args, Cursor: raw})
+	}
+	start := poll("")
+	if len(start.Events) != 0 || start.Cursor == "" {
+		t.Fatalf("start: %+v", start)
+	}
+	c.ok(nil, "question", "answer", fmt.Sprint(id), "--pick", "SQLite")
+	answer := poll(start.Cursor)
+	if len(answer.Events) != 1 || answer.Events[0].Data.QuestionID != id || !slices.Equal(answer.Events[0].Data.Answer.Picked, []string{"SQLite"}) || answer.Cursor == start.Cursor {
+		t.Fatalf("answer: %+v", answer)
+	}
+	if next := poll(answer.Cursor); len(next.Events) != 0 {
+		t.Fatalf("repeated answer: %+v", next)
+	}
 }

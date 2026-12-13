@@ -149,7 +149,15 @@ So never write a keep-alive loop. `hotbed poll` counts too: an agent polling for
 session. A detached command nothing polls or waits on is what the hour is for: an agent that went
 away leaves no dev server behind.
 
-## hotbed as MCP tools & skills
+## hotbed as MCP tools, skills and events
+
+Use either `hotbed mcp` over stdio or the controller's HTTPS `/mcp` endpoint for tools,
+skills and [answer events](../hotbed-questions/SKILL.md#answer-notifications-in-d7).
+With HTTP, use a personal API token as a bearer token. Set `?project=NAME` for project
+skills and the default project for `session_start`. Without a URL default, specify `project`
+when starting a session. Pass its ID as `session` where requested.
+Hosted tools have no local checkout. Supply their file contents or project inputs directly.
+Use `session_end` to release the session when done.
 
 `hotbed mcp` serves hotbed's commands as MCP tools over stdin and stdout (`question add` is the tool
 `question_add`, its flags and arguments the tool's parameters), for an agent to start as a local

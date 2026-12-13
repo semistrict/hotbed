@@ -23,7 +23,14 @@ This directory is the `hotbed` controller running on **Cloudflare Workers** back
   - Optional **Cloudflare Access** JWT verification (`Cf-Access-Jwt-Assertion`) when `CF_ACCESS_AUD` and `CF_ACCESS_TEAM_DOMAIN` are configured.
 - **Self-Known Version & R2-Backed Worker Updates (`BUILDS_BUCKET`):** `scripts/release-local.sh` (or CI) stamps `HOTBED_BUILD_NUMBER`, `HOTBED_GIT_COMMIT`, and `HOTBED_BUILD_SHA256SUMS` into the Worker bundle at deploy time and uploads the 5 platform binaries to R2 (`hotbed-builds/builds/<N>/`) before deploying. Workers and CLIs running an older build fetch directly from the Worker's `/builds/{build}/{asset}` (authenticated) or `/builds/public/{build}/{asset}` (edge-served for `/worker-setup.sh`), verify SHA-256, atomically replace their binary, and `execve` themselves (newer workers are never downgraded). Managed system artifacts (such as `cladefs` binaries, Firecracker, and guest kernels) are stored in R2 under `artifacts/cladefs/<tag>/<asset>`, uploaded via `/artifacts/{key}` (single PUT or multipart), and served to workers and macOS daemons via authenticated `GET /artifacts/{key}`.
 
-## HTTP MCP Events
+## HTTP MCP
+
+The same endpoint serves tools, skills (including resources) and events. Tool definitions are
+generated from the CLI command descriptors with `go generate ./skills`. Calls use the regular
+Connect dispatcher and the caller's organization role. Use `?project=NAME` for project skills
+and the default project for `session_start`. Pass the returned session ID to tools that take one.
+
+### Answer events
 
 `POST /mcp` serves the polling extension of MCP 2026-07-28. It uses normal organization
 routing and the same read access as `GetQuestion`, including viewers. Worker and join tokens

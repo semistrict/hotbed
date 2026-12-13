@@ -115,6 +115,7 @@ func (s *mcpServer) serve(ctx context.Context, t mcp.Transport) error {
 		Tools:     &mcp.ToolCapabilities{},
 		Resources: &mcp.ResourceCapabilities{},
 	}
+	caps.AddExtension("io.modelcontextprotocol/events", map[string]any{})
 	caps.AddExtension(mcpskills.ExtensionID, map[string]any{"directoryRead": true})
 
 	server := mcp.NewServer(
@@ -134,6 +135,9 @@ func (s *mcpServer) serve(ctx context.Context, t mcp.Transport) error {
 		})
 	}
 
+	if err := s.registerEvents(server); err != nil {
+		return err
+	}
 	if err := s.registerSkills(server, started.GetSkills()); err != nil {
 		return err
 	}

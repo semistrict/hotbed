@@ -26,7 +26,7 @@ export default defineConfig({
 	},
 	plugins: [sqlRawPlugin(), cloudflare()],
 	// vendor/: a cladefs release's collector, as released (scripts/update-cladefs-gc.sh).
-	fmt: { useTabs: true, ignorePatterns: ["vendor/**"] },
+	fmt: { useTabs: true, ignorePatterns: ["vendor/**", "src/gen/mcp-tools.json"] },
 	lint: {
 		ignorePatterns: ["vendor/**"],
 		options: { typeAware: true, typeCheck: true },

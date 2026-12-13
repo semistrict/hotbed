@@ -1648,7 +1648,7 @@ jobs:
 		expect(all.budget).toEqual(global.budget);
 	});
 
-	it("refuses to list built-in skills, which only the CLI has", async () => {
+	it("keeps built-in skills out of the stored skills RPC", async () => {
 		await expect(ownerClients().skills.listSkills({ scope: SkillScope.BUILTIN })).rejects.toThrow(
 			"built-in skills are compiled into the hotbed CLI, not stored on the controller",
 		);
@@ -3238,36 +3238,130 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 		params: Record<string, unknown>,
 		token = OWNER_TOKEN,
 		headers = {},
+		project = "",
 	) {
 		const version = "2026-07-28";
-		return SELF.fetch("https://controller.test/mcp", {
-			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				Accept: "application/json, text/event-stream",
-				...(token ? { Authorization: "Bearer " + token } : {}),
-				"Mcp-Protocol-Version": version,
-				"Mcp-Method": method,
-				...(typeof params.name === "string" ? { "Mcp-Name": params.name } : {}),
-				...headers,
-			},
-			body: JSON.stringify({
-				jsonrpc: "2.0",
-				id: 1,
-				method,
-				params: {
-					...params,
-					_meta: {
-						"io.modelcontextprotocol/protocolVersion": version,
-						"io.modelcontextprotocol/clientCapabilities": {
-							extensions: { "io.modelcontextprotocol/events": {} },
-						},
-						"io.modelcontextprotocol/clientInfo": { name: "T3 Code", version: "1.0.0" },
-					},
+		return SELF.fetch(
+			"https://controller.test/mcp" + (project ? "?project=" + encodeURIComponent(project) : ""),
+			{
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Accept: "application/json, text/event-stream",
+					...(token ? { Authorization: "Bearer " + token } : {}),
+					"Mcp-Protocol-Version": version,
+					"Mcp-Method": method,
+					...(typeof params.name === "string"
+						? { "Mcp-Name": params.name }
+						: method === "resources/read"
+							? { "Mcp-Name": String(params.uri) }
+							: {}),
+					...headers,
 				},
-			}),
-		});
+				body: JSON.stringify({
+					jsonrpc: "2.0",
+					id: 1,
+					method,
+					params: {
+						...params,
+						_meta: {
+							"io.modelcontextprotocol/protocolVersion": version,
+							"io.modelcontextprotocol/clientCapabilities": {
+								extensions: { "io.modelcontextprotocol/events": {} },
+							},
+							"io.modelcontextprotocol/clientInfo": { name: "T3 Code", version: "1.0.0" },
+						},
+					},
+				}),
+			},
+		);
 	}
+
+	it("serves MCP tools, skills and resource files on the same endpoint as events", async () => {
+		const owner = ownerClients();
+		await owner.cluster.addProject({ name: "mcp", repos: ["github.com/semistrict/mcp"] });
+		const request = async (method: string, params: Record<string, unknown>) => {
+			const response = await mcpRequest(method, params, OWNER_TOKEN, {}, "mcp");
+			const body = await response.json<{ result: Record<string, unknown> }>();
+			expect(body).toHaveProperty("result");
+			return body.result;
+		};
+		const tools = await request("tools/list", {});
+		expect(tools.tools).toContainEqual(expect.objectContaining({ name: "question_add" }));
+		const call = (name: string, args: Record<string, unknown>) =>
+			request("tools/call", { name, arguments: args });
+		const started = await call("session_start", {});
+		expect(started).toMatchObject({
+			structuredContent: { project: "mcp", id: expect.any(String) },
+		});
+		const session = (started.structuredContent as { id: string }).id;
+		const added = await call("question_add", {
+			session,
+			no_answer_wake: true,
+			questions: [
+				{
+					question: "Pick one?",
+					header: "Choice",
+					options: [
+						{ label: "A", description: "First" },
+						{ label: "B", description: "Second" },
+					],
+				},
+			],
+		});
+		expect(added).toMatchObject({
+			structuredContent: { questions: [{ project: "mcp", id: expect.any(Number) }] },
+		});
+		const id = (added.structuredContent as { questions: { id: number }[] }).questions[0].id;
+		expect(await call("question_show", { id })).toMatchObject({ structuredContent: { id } });
+		expect(await call("question_show", {})).toMatchObject({ isError: true });
+		const poll = { name: "question.answered", arguments: { questionId: id } };
+		const { cursor } = await request("events/poll", poll);
+		expect(await call("question_answer", { id, pick: ["B"] })).toMatchObject({
+			structuredContent: { id },
+		});
+		expect(await request("events/poll", { ...poll, cursor })).toMatchObject({
+			events: [{ data: { questionId: id, answer: { picked: ["B"] } } }],
+		});
+
+		const text = "---\nname: smoke-guide\ndescription: A project guide.\n---\nRead this first.";
+		const stored = await owner.skills.putSkill({
+			project: "mcp",
+			sessionId: session,
+			files: [{ path: "SKILL.md", content: new TextEncoder().encode(text) }],
+		});
+		expect((await request("skills/list", {})).skills).toContainEqual(
+			expect.objectContaining({ uri: stored.uri }),
+		);
+		expect(await request("skills/get", { uri: stored.uri })).toMatchObject({
+			skill: { uri: stored.uri, frontmatter: { name: "smoke-guide" } },
+		});
+		expect(await request("resources/read", { uri: stored.uri })).toMatchObject({
+			contents: [{ uri: stored.uri, text }],
+		});
+		const globalList = await mcpRequest("skills/list", {});
+		expect(await globalList.text()).not.toContain(stored.uri);
+
+		const uri = "skill://builtin/hotbed/SKILL.md";
+		expect((await request("skills/list", {})).skills).toContainEqual(
+			expect.objectContaining({ uri }),
+		);
+		expect(await request("skills/get", { uri })).toMatchObject({
+			skill: { uri, frontmatter: { name: "hotbed" } },
+		});
+		expect((await request("resources/list", {})).resources).toContainEqual(
+			expect.objectContaining({ uri }),
+		);
+		expect(await request("resources/read", { uri })).toMatchObject({
+			contents: [{ uri, text: expect.stringContaining("name: hotbed") }],
+		});
+		expect(
+			(await request("resources/directory/read", { uri: "skill://builtin/hotbed" })).resources,
+		).toContainEqual(expect.objectContaining({ name: "references", mimeType: "inode/directory" }));
+		expect(await call("session_end", { id: session })).toMatchObject({
+			structuredContent: { id: session },
+		});
+	});
 
 	it("replays and resumes MCP answer events by question across corrections, ack and controller restart", async () => {
 		const owner = ownerClients();
@@ -3276,7 +3370,14 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 		expect(await discovery.json()).toMatchObject({
 			result: {
 				supportedVersions: ["2026-07-28"],
-				capabilities: { extensions: { "io.modelcontextprotocol/events": {} } },
+				capabilities: {
+					tools: {},
+					resources: {},
+					extensions: {
+						"io.modelcontextprotocol/events": {},
+						"io.modelcontextprotocol/skills": { directoryRead: true },
+					},
+				},
 			},
 		});
 		const catalog = await mcpRequest("events/list", {});

@@ -5,6 +5,8 @@ import {
 	ProtocolErrorCode,
 	type ServerExtension,
 } from "@modelcontextprotocol/server";
+import { skillExtension } from "./mcp-skills.ts";
+import { registerTools, type Call } from "./mcp-tools.ts";
 import { z } from "zod";
 import type { QuestionStore } from "./store/questions.ts";
 
@@ -109,11 +111,12 @@ function poll(
 }
 
 /** Stateless HTTP MCP. The controller holds history, never a subscription or a delivery target. */
-export async function handleMcpEvents(
+export async function handleMcp(
 	request: Request,
 	questions: QuestionStore,
 	org: string,
 	now: () => number,
+	call: Call,
 ): Promise<Response> {
 	if (
 		request.headers.has("Origin") &&
@@ -141,8 +144,17 @@ export async function handleMcpEvents(
 		},
 	};
 	const handler = createMcpHandler(
-		() => new McpServer({ name: "hotbed", version: "1.0.0" }, { extensions: [events] }),
-		{ legacy: "reject", maxRequestBodySize: 64 * 1024 },
+		() => {
+			const project = new URL(request.url).searchParams.get("project")?.trim() || null;
+			const skills = skillExtension(call, project);
+			const server = new McpServer(
+				{ name: "hotbed", version: "1.0.0" },
+				{ extensions: [events, skills] },
+			);
+			registerTools(server, call, project);
+			return server;
+		},
+		{ legacy: "stateless", maxRequestBodySize: 24 * 1024 * 1024 },
 	);
 	const response = await handler.fetch(request);
 	const headers = new Headers(response.headers);
