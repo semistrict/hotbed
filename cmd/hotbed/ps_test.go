@@ -47,7 +47,8 @@ func TestPsSearchesHistory(t *testing.T) {
 		})
 	})
 	live := &pb.Command{}
-	c.ok(live, "run", "-s", "calm-yak", "-r", "app", "--detach", "-d", "test job", "--mem", "1G", "--", "sh", "-c", "sleep 30; echo alpha-live")
+	// Long sleep so the live command stays running under heavy CI -race load; t.Cleanup stops it.
+	c.ok(live, "run", "-s", "calm-yak", "-r", "app", "--detach", "-d", "test job", "--mem", "1G", "--", "sh", "-c", "sleep 600; echo alpha-live")
 	t.Cleanup(func() { c.hotbed("stop", "-s", "calm-yak", live.Id) })
 
 	ps := func(args ...string) ([]string, int32) {
