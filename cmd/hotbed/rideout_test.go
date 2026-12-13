@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"google.golang.org/protobuf/encoding/protojson"
@@ -564,4 +565,41 @@ func TestSendSyncRetriesRetryableWorkerUnreachable(t *testing.T) {
 	if !strings.Contains(stderr.String(), "retrying") {
 		t.Errorf("stderr = %q, want retry notice", stderr.String())
 	}
+}
+
+// Finish the RPC exactly when a progress write is in flight (#17277).
+type blockedSyncProgress struct {
+	hotbedv1connect.WorkspaceServiceClient
+	writing, release chan struct{}
+}
+
+func (s *blockedSyncProgress) Sync(context.Context) (hotbedv1connect.WorkspaceServiceSyncClientStream, error) {
+	<-s.writing
+	return hotbedv1connect.WorkspaceServiceSyncClientStream{}, context.Canceled
+}
+
+func (s *blockedSyncProgress) Write(p []byte) (int, error) {
+	close(s.writing)
+	<-s.release
+	return len(p), nil
+}
+
+func TestSyncWaitsForProgressBeforeReturningStderr(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := &blockedSyncProgress{writing: make(chan struct{}), release: make(chan struct{})}
+		returned := make(chan struct{})
+		go func() {
+			defer close(returned)
+			_, _ = sendSync(t.Context(), workerClients{stream: s, stderr: s}, &pb.SyncHeader{}, nil)
+		}()
+		time.Sleep(syncProgressInitial)
+		synctest.Wait()
+		select {
+		case <-returned:
+			t.Error("sync returned while its progress reporter was still writing to stderr")
+		default:
+		}
+		close(s.release)
+		<-returned
+	})
 }

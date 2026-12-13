@@ -195,11 +195,11 @@ func sendSync(ctx context.Context, w workerClients, header *pb.SyncHeader, paylo
 		totalBytes += int64(len(b))
 	}
 	var stderrMu sync.Mutex
-	var stopProgress func()
 	if w.stderr != nil {
 		done := make(chan struct{})
 		started := time.Now()
-		go func() {
+		var progress sync.WaitGroup
+		progress.Go(func() {
 			timer := time.NewTimer(syncProgressInitial)
 			defer timer.Stop()
 			for {
@@ -220,9 +220,13 @@ func sendSync(ctx context.Context, w workerClients, header *pb.SyncHeader, paylo
 					timer.Reset(syncProgressEvery)
 				}
 			}
+		})
+		// Return ownership of stderr only after any in-flight write has
+		// finished. The caller may immediately write to the same buffer.
+		defer func() {
+			close(done)
+			progress.Wait()
 		}()
-		stopProgress = func() { close(done) }
-		defer stopProgress()
 	}
 	var since time.Time
 	var noticed bool
