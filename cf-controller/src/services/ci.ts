@@ -2286,16 +2286,26 @@ export function createCIService(
 		};
 	}
 
-	function dispatchRun(
-		run: CIRunRow,
-		candidates?: readonly CIRunRow[],
-		launchedThisTick?: Set<string>,
-	): boolean {
+	function jobArch(job: CIJobRow): string {
+		const overrides = parseJsonObject<CIJobOverrides>(job.overridesJson, {});
+		return overrides.arch || placementFromRunsOn(job.runsOn).arch;
+	}
+
+	interface DispatchTick {
+		runs: CIRunRow[];
+		launched: Set<string>;
+		pendingPRArches?: Set<string>;
+	}
+
+	function dispatchRun(run: CIRunRow, tick?: DispatchTick): boolean {
+		// Eager starts (including cron runs, reruns and skips) don't
+		// see competing workflows. Only admit scheduled jobs in the global pass.
+		if (run.event === "schedule" && !tick) return false;
 		// Dispatch queued DAG nodes whose `needs:` are now complete, paced asynchronously so DO alarms never block.
 		const updatedJobs = ctrl.store.ci.listJobs(run.id);
 		const nowForRetry = ctrl.now();
 		pruneStaleLaunching(nowForRetry);
-		const batchSet = launchedThisTick ?? new Set<string>();
+		const batchSet = tick?.launched ?? new Set<string>();
 		const globalRunning = ctrl.store.ci.runningJobs().length + launching.size + batchSet.size;
 		let runningCount = updatedJobs.filter(
 			(j) => j.status === "running" || launching.has(j.id) || batchSet.has(j.id),
@@ -2312,13 +2322,23 @@ export function createCIService(
 			return parsedPlan;
 		};
 		for (const job of updatedJobs) {
-			if (job.status !== "queued" || launching.has(job.id) || batchSet.has(job.id)) continue;
+			if (job.status !== "queued") continue;
+			if (job.mergeGroup && mergeGroup(job)?.members[0].jobId !== job.id) continue;
 			const deps = jobDepsReady(job, updatedJobs);
 			if (!deps.ready) continue;
 			if (deps.upstreamCancelled || deps.upstreamFailed || deps.upstreamSkipped) {
 				const ifExpr = getDispatchPlan()?.jobs.get(job.jobKey)?.ifExpr ?? "";
 				if (!ifExpr) continue;
 			}
+			// A busy PR keeps its place through retry backoff and asynchronous
+			// placement. Sorting alone would let a smaller nightly job grab the
+			// newly freed worker before the PR could retry. Empty arch matches all.
+			if (run.event === "pull_request") tick?.pendingPRArches?.add(jobArch(job));
+			if (run.event === "schedule" && tick?.pendingPRArches?.size) {
+				const arch = jobArch(job);
+				if (!arch || tick.pendingPRArches.has("") || tick.pendingPRArches.has(arch)) continue;
+			}
+			if (launching.has(job.id) || batchSet.has(job.id)) continue;
 			if ((retryAfter.get(job.id) ?? 0) > nowForRetry) continue;
 			if (
 				globalRunning + toLaunch.length >= MAX_TOTAL_CONCURRENT_CI_JOBS ||
@@ -2336,7 +2356,7 @@ export function createCIService(
 					updatedJobs,
 					nowForRetry,
 					(id) => launching.has(id) || batchSet.has(id) || (retryAfter.get(id) ?? 0) > nowForRetry,
-					candidates,
+					tick?.runs,
 				)
 			)
 				continue;
@@ -2490,15 +2510,28 @@ export function createCIService(
 							runLoad.set(rId, (runLoad.get(rId) ?? 0) + 1);
 						}
 					}
-					const launchedThisTick = new Set<string>();
+					// A round reaches schedules only after trying all PRs, so we
+					// know which architectures they need without rereading job rows.
+					const prioritizePRs =
+						dispatchable.some((run) => run.event === "schedule") &&
+						dispatchable.some((run) => run.event === "pull_request");
+					const tick: DispatchTick = {
+						runs: dispatchable,
+						launched: new Set(),
+						pendingPRArches: prioritizePRs ? new Set() : undefined,
+					};
 					for (let round = 0; round < MAX_LAUNCHES_PER_TICK; round++) {
 						dispatchable.sort((a, b) => {
+							if (prioritizePRs) {
+								const priority = Number(a.event === "schedule") - Number(b.event === "schedule");
+								if (priority) return priority;
+							}
 							const diff = (runLoad.get(a.id) ?? 0) - (runLoad.get(b.id) ?? 0);
 							return diff !== 0 ? diff : a.createdAt - b.createdAt;
 						});
 						let launchedAny = false;
 						for (const run of dispatchable) {
-							if (dispatchRun(run, dispatchable, launchedThisTick)) {
+							if (dispatchRun(run, tick)) {
 								runLoad.set(run.id, (runLoad.get(run.id) ?? 0) + 1);
 								launchedAny = true;
 								break;
@@ -3254,7 +3287,12 @@ export function createCIService(
 		scheduleGitHubSync(runRow);
 
 		// Launch root DAG nodes asynchronously so the RPC returns immediately while workspaces spin up.
-		if (opts.repo && ctrl.store.fleet.list().length > 0 && !blockedRunIds.has(runId)) {
+		if (
+			runRow.event !== "schedule" &&
+			opts.repo &&
+			ctrl.store.fleet.list().length > 0 &&
+			!blockedRunIds.has(runId)
+		) {
 			ctrl.waitUntil(advanceRun(runRow));
 		}
 

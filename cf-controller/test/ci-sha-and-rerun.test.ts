@@ -20,6 +20,7 @@ import {
 } from "../src/ci-yaml.ts";
 import { CALLER_KEY } from "../src/connect-adapter.ts";
 import type { ControllerContext } from "../src/context.ts";
+import { ErrorCode, HotbedError } from "../src/errors.ts";
 import {
 	CancelCIRunRequestSchema,
 	CIMergeSpecSchema,
@@ -171,6 +172,7 @@ function makeMemoryR2() {
 }
 
 function makeInMemoryCIHarness(placement?: Promise<void>) {
+	const worker = { online: false, busy: false };
 	let clock = 10_000;
 	const runs = new Map<string, CIRunRow>();
 	const jobs = new Map<string, CIJobRow>();
@@ -237,7 +239,7 @@ function makeInMemoryCIHarness(placement?: Promise<void>) {
 				byUrl: () => undefined,
 			},
 			fleet: {
-				list: () => [],
+				list: () => (worker.online ? [{ node: {} }] : []),
 			},
 			sessions: {
 				tryGet: () => undefined,
@@ -388,6 +390,7 @@ function makeInMemoryCIHarness(placement?: Promise<void>) {
 
 	const ws = {
 		createWhenFree: async () => {
+			if (worker.busy) throw new HotbedError(ErrorCode.NodesBusy, "worker full");
 			await placement;
 			return { id: "ws-" + launched.length, nodeId: "node" };
 		},
@@ -401,6 +404,7 @@ function makeInMemoryCIHarness(placement?: Promise<void>) {
 	const service = createCIService(ctrl, ws, r2.bucket, "test-artifact-secret");
 	return {
 		...service,
+		worker,
 		elapse: (ms: number) => {
 			clock += ms;
 		},
@@ -438,6 +442,68 @@ function makeInMemoryCIHarness(placement?: Promise<void>) {
 		},
 	};
 }
+
+describe("PR priority over scheduled workflows", () => {
+	async function start(h: ReturnType<typeof makeInMemoryCIHarness>, event: string, jobs: string) {
+		const run = await h.impl.startCIRun(
+			create(StartCIRunRequestSchema, {
+				project: "demo",
+				repo: "demo",
+				event,
+				fresh: true,
+				workflowYaml: `name: ${event}\njobs:\n${jobs}`,
+			}),
+			makeFakeHandlerCtx(),
+		);
+		await h.flush();
+		return (key: string) => h.jobs.get(`${run.id}/${key}`)!;
+	}
+	const check = "  check:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n";
+
+	it("keeps the next slot for a PR during capacity backoff, including a new cron run", async () => {
+		const h = makeInMemoryCIHarness();
+		h.worker.online = true;
+		h.worker.busy = true;
+		const pr = await start(h, "pull_request", check);
+		expect(pr("check").errorMsg).toContain("worker full");
+		h.worker.busy = false;
+		const nightly = await start(h, "schedule", check);
+		expect(nightly("check").status).toBe("queued");
+		await h.runner.tickCI();
+		await h.flush();
+		expect(h.launched).toHaveLength(0);
+
+		h.elapse(16_000);
+		await h.runner.tickCI();
+		await h.flush();
+		expect(pr("check").status).toBe("running");
+		expect(nightly("check").status).toBe("queued");
+		await h.runner.tickCI();
+		await h.flush();
+		expect(nightly("check").status).toBe("running");
+	});
+
+	it("lets unrelated scheduled work run while a newer PR takes the contested architecture", async () => {
+		const h = makeInMemoryCIHarness();
+		const nightly = await start(
+			h,
+			"schedule",
+			check +
+				`
+  other:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - run: echo ok
+`,
+		);
+		const pr = await start(h, "pull_request", check);
+		await h.runner.tickCI();
+		await h.flush();
+		expect(pr("check").status).toBe("running");
+		expect(nightly("check").status).toBe("queued");
+		expect(nightly("other").status).toBe("running");
+	});
+});
 
 describe("automatic branch merge queue", () => {
 	const workflowYaml = `name: branch checks
