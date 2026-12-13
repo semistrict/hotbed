@@ -99,7 +99,7 @@ func TestScheduledCommandRunsInItsOwnSession(t *testing.T) {
 	c.tick()
 	run := c.schedule("nightly").Runs[0]
 	wantSession := "nightly-" + slot.Format("20060102-1504")
-	if run.SessionId != wantSession || run.GetSlotAt() != slot.UnixMilli() || run.CommandId == "" || run.WorkspaceId == "" {
+	if run.SessionId != wantSession || run.GetSlotAt() != slot.UnixMilli() {
 		t.Fatalf("run = %v, want one in session %s", run, wantSession)
 	}
 	if s := c.session(wantSession); s.Schedule != "nightly" || s.Agent != "schedule:nightly" {
@@ -112,7 +112,8 @@ func TestScheduledCommandRunsInItsOwnSession(t *testing.T) {
 	})
 	sc = c.schedule("nightly")
 	run = sc.Runs[0]
-	if run.GetExitCode() != 0 || run.EndedAt == nil || len(sc.Runs) != 1 {
+	// The tick reserves the session and slot. The asynchronous launch fills in both IDs.
+	if run.CommandId == "" || run.WorkspaceId == "" || run.GetExitCode() != 0 || run.EndedAt == nil || len(sc.Runs) != 1 {
 		t.Errorf("settled run = %v", run)
 	}
 	if sc.GetNextAt() != slot.AddDate(0, 0, 1).UnixMilli() {
