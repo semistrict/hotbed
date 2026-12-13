@@ -1011,3 +1011,225 @@ jobs:
 		t.Fatalf("expected masked token in stdout, got:\n%s", stdout.String())
 	}
 }
+
+// Regression test for board #17263: pull_request default actions/checkout must
+// merge PR head into github.event.pull_request.base.sha (matching GitHub
+// Actions' refs/pull/<N>/merge) rather than checking out unmerged PR head,
+// while honoring explicit with.ref overrides and failing hard on conflicts.
+func TestCheckoutPullRequestMergesIntoBaseSHA(t *testing.T) {
+	run := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v in %s: %v\n%s", args, dir, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	remote := t.TempDir()
+	run(remote, "init", "--bare", "--initial-branch=main")
+
+	seed := t.TempDir()
+	run(seed, "init", "--initial-branch=main")
+	run(seed, "remote", "add", "origin", remote)
+	if err := os.WriteFile(filepath.Join(seed, "vendor.txt"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(seed, "app.txt"), []byte("a1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run(seed, "add", ".")
+	run(seed, "commit", "-m", "initial")
+	baseAnchor := run(seed, "rev-parse", "HEAD")
+
+	// PR branch from baseAnchor: touches only app.txt (never vendor.txt).
+	run(seed, "checkout", "-b", "pr-78", baseAnchor)
+	if err := os.WriteFile(filepath.Join(seed, "app.txt"), []byte("a2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run(seed, "add", "app.txt")
+	run(seed, "commit", "-m", "pr change")
+	headSHA := run(seed, "rev-parse", "HEAD")
+
+	// Conflicting PR branch from baseAnchor: edits vendor.txt to v-pr.
+	run(seed, "checkout", "-b", "pr-conflict", baseAnchor)
+	if err := os.WriteFile(filepath.Join(seed, "vendor.txt"), []byte("v-pr\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run(seed, "add", "vendor.txt")
+	run(seed, "commit", "-m", "conflicting pr change")
+	conflictHeadSHA := run(seed, "rev-parse", "HEAD")
+
+	// Meanwhile main advances vendor.txt from v1 to v2.
+	run(seed, "checkout", "main")
+	if err := os.WriteFile(filepath.Join(seed, "vendor.txt"), []byte("v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run(seed, "add", "vendor.txt")
+	run(seed, "commit", "-m", "advance vendor to v2")
+	baseSHA := run(seed, "rev-parse", "HEAD")
+
+	run(seed, "push", "origin", "main")
+	run(seed, "push", "origin", headSHA+":refs/pull/78/head")
+	run(seed, "push", "origin", conflictHeadSHA+":refs/pull/79/head")
+
+	wfYAML := `
+name: CI
+on: [pull_request]
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      vendor: ${{ steps.inspect.outputs.vendor }}
+      app: ${{ steps.inspect.outputs.app }}
+      vendor_diff: ${{ steps.inspect.outputs.vendor_diff }}
+      app_diff: ${{ steps.inspect.outputs.app_diff }}
+      head_eq_github_sha: ${{ steps.inspect.outputs.head_eq_github_sha }}
+      pr_head_sha: ${{ steps.inspect.outputs.pr_head_sha }}
+      pr_base_sha: ${{ steps.inspect.outputs.pr_base_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: inspect
+        run: |
+          BASE="${{ github.event.pull_request.base.sha }}"
+          HEAD_NOW="$(git rev-parse HEAD)"
+          echo "vendor=$(cat vendor.txt)" >> "$GITHUB_OUTPUT"
+          echo "app=$(cat app.txt)" >> "$GITHUB_OUTPUT"
+          echo "vendor_diff=$(git diff --name-only "$BASE..HEAD" -- vendor.txt)" >> "$GITHUB_OUTPUT"
+          echo "app_diff=$(git diff --name-only "$BASE..HEAD" -- app.txt)" >> "$GITHUB_OUTPUT"
+          if [ "$HEAD_NOW" = "${{ github.sha }}" ]; then
+            echo "head_eq_github_sha=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "head_eq_github_sha=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "pr_head_sha=${{ github.event.pull_request.head.sha }}" >> "$GITHUB_OUTPUT"
+          echo "pr_base_sha=${{ github.event.pull_request.base.sha }}" >> "$GITHUB_OUTPUT"
+`
+
+	// 1. Default pull_request checkout merges headSHA into baseSHA.
+	var stdout, stderr bytes.Buffer
+	res := ExecuteJob(t.Context(), JobSpec{
+		RunID:        "ci-pr-merge",
+		JobID:        "ci-pr-merge/check",
+		JobKey:       "check",
+		Attempt:      1,
+		Repo:         "cladefs",
+		RepoURL:      remote,
+		Ref:          "refs/pull/78/merge",
+		SHA:          headSHA,
+		Event:        "pull_request",
+		WorkflowYAML: wfYAML,
+		WorkDir:      t.TempDir(),
+		ExtraEnv: map[string]string{
+			"GITHUB_BASE_SHA":  baseSHA,
+			"GITHUB_HEAD_SHA":  headSHA,
+			"GITHUB_PR_NUMBER": "78",
+		},
+	}, &stdout, &stderr)
+	if res.Conclusion != "success" {
+		t.Fatalf("PR merge checkout failed: %q err=%q\nstdout:\n%s\nstderr:\n%s", res.Conclusion, res.ErrorMsg, stdout.String(), stderr.String())
+	}
+	if res.Outputs["vendor"] != "v2" {
+		t.Errorf("vendor.txt = %q, want v2 (base branch update preserved)", res.Outputs["vendor"])
+	}
+	if res.Outputs["app"] != "a2" {
+		t.Errorf("app.txt = %q, want a2 (PR change preserved)", res.Outputs["app"])
+	}
+	if res.Outputs["vendor_diff"] != "" {
+		t.Errorf("vendor_diff = %q, want empty (PR did not touch vendor.txt)", res.Outputs["vendor_diff"])
+	}
+	if res.Outputs["app_diff"] != "app.txt" {
+		t.Errorf("app_diff = %q, want app.txt", res.Outputs["app_diff"])
+	}
+	if res.Outputs["head_eq_github_sha"] != "true" {
+		t.Errorf("head_eq_github_sha = %q, want true", res.Outputs["head_eq_github_sha"])
+	}
+	if res.Outputs["pr_head_sha"] != headSHA {
+		t.Errorf("pr_head_sha = %q, want %q", res.Outputs["pr_head_sha"], headSHA)
+	}
+	if res.Outputs["pr_base_sha"] != baseSHA {
+		t.Errorf("pr_base_sha = %q, want %q", res.Outputs["pr_base_sha"], baseSHA)
+	}
+
+	// 2. Explicit with.ref override checks out unmerged headSHA.
+	overrideYAML := `
+name: CI
+on: [pull_request]
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      vendor: ${{ steps.inspect.outputs.vendor }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - id: inspect
+        run: echo "vendor=$(cat vendor.txt)" >> "$GITHUB_OUTPUT"
+`
+	stdout.Reset()
+	stderr.Reset()
+	resOverride := ExecuteJob(t.Context(), JobSpec{
+		RunID:        "ci-pr-override",
+		JobID:        "ci-pr-override/check",
+		JobKey:       "check",
+		Attempt:      1,
+		Repo:         "cladefs",
+		RepoURL:      remote,
+		Ref:          "refs/pull/78/merge",
+		SHA:          headSHA,
+		Event:        "pull_request",
+		WorkflowYAML: overrideYAML,
+		WorkDir:      t.TempDir(),
+		ExtraEnv: map[string]string{
+			"GITHUB_BASE_SHA":  baseSHA,
+			"GITHUB_HEAD_SHA":  headSHA,
+			"GITHUB_PR_NUMBER": "78",
+		},
+	}, &stdout, &stderr)
+	if resOverride.Conclusion != "success" {
+		t.Fatalf("explicit ref override failed: %q err=%q\nstdout:\n%s", resOverride.Conclusion, resOverride.ErrorMsg, stdout.String())
+	}
+	if resOverride.Outputs["vendor"] != "v1" {
+		t.Errorf("explicit ref override vendor.txt = %q, want v1", resOverride.Outputs["vendor"])
+	}
+
+	// 3. Merge conflict fails hard rather than silently checking out unmerged head.
+	stdout.Reset()
+	stderr.Reset()
+	resConflict := ExecuteJob(t.Context(), JobSpec{
+		RunID:        "ci-pr-conflict",
+		JobID:        "ci-pr-conflict/check",
+		JobKey:       "check",
+		Attempt:      1,
+		Repo:         "cladefs",
+		RepoURL:      remote,
+		Ref:          "refs/pull/79/merge",
+		SHA:          conflictHeadSHA,
+		Event:        "pull_request",
+		WorkflowYAML: wfYAML,
+		WorkDir:      t.TempDir(),
+		ExtraEnv: map[string]string{
+			"GITHUB_BASE_SHA":  baseSHA,
+			"GITHUB_HEAD_SHA":  conflictHeadSHA,
+			"GITHUB_PR_NUMBER": "79",
+		},
+	}, &stdout, &stderr)
+	if resConflict.Conclusion != "failure" {
+		t.Fatalf("merge conflict conclusion = %q, want failure", resConflict.Conclusion)
+	}
+	combined := resConflict.ErrorMsg + "\n" + stdout.String() + "\n" + stderr.String()
+	if !strings.Contains(combined, "git merge pull request head") {
+		t.Errorf("merge conflict output missing merge failure message:\n%s", combined)
+	}
+}

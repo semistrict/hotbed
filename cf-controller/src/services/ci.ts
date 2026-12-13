@@ -3366,7 +3366,7 @@ export function createCIService(
 				});
 			}
 
-			const ref = `refs/pull/${prNumber}/head`;
+			const ref = `refs/pull/${prNumber}/merge`;
 			const actor = sender || pr?.user?.login || "github";
 			let treeSha: string | undefined;
 			const triggeredRuns: string[] = [];

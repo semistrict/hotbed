@@ -464,7 +464,7 @@ jobs:
 		expect(secondDetail.run?.githubPrNumber).toBe(42);
 		expect(secondDetail.run?.githubRepo).toBe("acme/widgets");
 		expect(secondDetail.run?.webhookId).toBe(wh.id);
-		expect(secondDetail.run?.ref).toBe("refs/pull/42/head");
+		expect(secondDetail.run?.ref).toBe("refs/pull/42/merge");
 		expect(secondDetail.run?.sha).toBe("6666666666666666666666666666666666666666");
 
 		// check_run rerequested bumps the targeted job attempt.

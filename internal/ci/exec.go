@@ -1188,11 +1188,37 @@ func (jr *jobRunner) runCheckout(ctx context.Context, with map[string]string) er
 		repoURL = fmt.Sprintf("https://github.com/%s.git", repo)
 	}
 
+	// For default pull_request checkouts (no explicit ref/repository override),
+	// match GitHub Actions' refs/pull/<N>/merge semantics by merging PR head
+	// into GITHUB_BASE_SHA so diffs against github.event.pull_request.base.sha
+	// only reflect the PR's changes and never regress base-branch advances.
+	prBaseSHA := ""
+	prHeadRef := ""
+	if strings.TrimSpace(with["ref"]) == "" &&
+		strings.TrimSpace(with["repository"]) == "" &&
+		jr.spec.Event == "pull_request" &&
+		isFullCommitSHA(target) {
+		if b := strings.TrimSpace(jr.spec.ExtraEnv["GITHUB_BASE_SHA"]); isFullCommitSHA(b) && !strings.EqualFold(b, target) {
+			prBaseSHA = b
+			if prNum := strings.TrimSpace(jr.spec.ExtraEnv["GITHUB_PR_NUMBER"]); prNum != "" {
+				prHeadRef = "refs/pull/" + prNum + "/head"
+			} else if strings.HasPrefix(explicitRef, "refs/pull/") {
+				if parts := strings.Split(explicitRef, "/"); len(parts) >= 3 {
+					prHeadRef = "refs/pull/" + parts[2] + "/head"
+				}
+			}
+		}
+	}
+
 	_, gitErr := os.Stat(filepath.Join(checkoutDir, ".git"))
 	if jr.spec.merge != nil {
 		// The group checkout already ran before any workflow code.
 		if checkoutDir != jr.workDir || with["ref"] != "" || with["repository"] != "" || gitHeadSHA(ctx, checkoutDir) != jr.resolvedSHA {
 			return fmt.Errorf("checkout would replace the merge group")
+		}
+	} else if prBaseSHA != "" {
+		if err := jr.checkoutPRMerge(ctx, checkoutDir, repoURL, prBaseSHA, target, prHeadRef, fetchDepth); err != nil {
+			return err
 		}
 	} else if gitErr != nil {
 		if repoURL == "" {
@@ -1293,6 +1319,128 @@ func (jr *jobRunner) runCheckout(ctx context.Context, with map[string]string) er
 			jr.setResolvedSHA(sha)
 		}
 	}
+	return nil
+}
+
+// checkoutPRMerge synthesizes the PR merge commit (merging headSHA into baseSHA)
+// in checkoutDir, matching GitHub Actions' default refs/pull/<N>/merge checkout
+// for pull_request events while staying pinned to the exact webhook base/head SHAs.
+func (jr *jobRunner) checkoutPRMerge(ctx context.Context, checkoutDir, repoURL, baseSHA, headSHA, prHeadRef, fetchDepth string) error {
+	if _, gitErr := os.Stat(filepath.Join(checkoutDir, ".git")); gitErr != nil {
+		if repoURL == "" {
+			jr.printf("[hotbed/ci/checkout] workspace already prepared (%s)\n", checkoutDir)
+			return nil
+		}
+		if err := os.MkdirAll(checkoutDir, 0o755); err != nil {
+			return err
+		}
+		if out, err := runGit(ctx, "", "init", "-q", checkoutDir); err != nil {
+			return fmt.Errorf("git init %s: %v (%s)", checkoutDir, err, strings.TrimSpace(string(out)))
+		}
+		if out, err := runGit(ctx, checkoutDir, "remote", "add", "origin", repoURL); err != nil {
+			return fmt.Errorf("git remote add origin: %v (%s)", err, strings.TrimSpace(string(out)))
+		}
+	}
+
+	hasOrigin := false
+	if _, remErr := runGit(ctx, checkoutDir, "remote", "get-url", "origin"); remErr == nil {
+		hasOrigin = true
+	}
+
+	if hasOrigin {
+		if fetchDepth == "0" {
+			args := []string{"fetch", "--prune", "--tags"}
+			if _, err := os.Stat(filepath.Join(checkoutDir, ".git", "shallow")); err == nil {
+				args = append(args, "--unshallow")
+			}
+			args = append(args, "origin", "+refs/heads/*:refs/remotes/origin/*")
+			if err := retryGitOp(ctx, checkoutRetryBackoffs, func(attempt int, err error) {
+				jr.printf("[hotbed/ci/checkout] git fetch failed (attempt %d/%d): %v; retrying\n", attempt, len(checkoutRetryBackoffs)+1, err)
+			}, func() error {
+				out, err := runGit(ctx, checkoutDir, args...)
+				if err != nil {
+					return fmt.Errorf("git fetch %s (full): %v (%s)", repoURL, err, strings.TrimSpace(string(out)))
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+		} else if _, err := os.Stat(filepath.Join(checkoutDir, ".git", "shallow")); err == nil {
+			// A shallow checkout cannot reliably find the merge-base between baseSHA and headSHA.
+			if err := retryGitOp(ctx, checkoutRetryBackoffs, func(attempt int, err error) {
+				jr.printf("[hotbed/ci/checkout] git unshallow failed (attempt %d/%d): %v; retrying\n", attempt, len(checkoutRetryBackoffs)+1, err)
+			}, func() error {
+				out, err := runGit(ctx, checkoutDir, "fetch", "--unshallow", "origin")
+				if err != nil {
+					return fmt.Errorf("git fetch --unshallow %s: %v (%s)", repoURL, err, strings.TrimSpace(string(out)))
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
+
+		ensureCommit := func(sha, fallbackRef string) error {
+			if _, err := runGit(ctx, checkoutDir, "cat-file", "-e", sha+"^{commit}"); err == nil {
+				return nil
+			}
+			_ = retryGitOp(ctx, checkoutRetryBackoffs, func(attempt int, err error) {
+				jr.printf("[hotbed/ci/checkout] git fetch %s failed (attempt %d/%d): %v; retrying\n", sha[:7], attempt, len(checkoutRetryBackoffs)+1, err)
+			}, func() error {
+				if _, err := runGit(ctx, checkoutDir, "fetch", "origin", sha); err == nil {
+					return nil
+				}
+				if fallbackRef != "" {
+					if _, ferr := runGit(ctx, checkoutDir, "fetch", "origin", fallbackRef); ferr == nil {
+						return nil
+					}
+				}
+				out, ferr := runGit(ctx, checkoutDir, "fetch", "origin", "+refs/heads/*:refs/remotes/origin/*")
+				if ferr != nil {
+					return fmt.Errorf("git fetch %s (%s): %v (%s)", repoURL, sha, ferr, strings.TrimSpace(string(out)))
+				}
+				return nil
+			})
+			if _, err := runGit(ctx, checkoutDir, "cat-file", "-e", sha+"^{commit}"); err != nil {
+				return fmt.Errorf("commit %s not available after fetching %s", sha, repoURL)
+			}
+			return nil
+		}
+
+		if err := ensureCommit(baseSHA, ""); err != nil {
+			return err
+		}
+		if jr.spec.GitBundleURL != "" {
+			if berr := jr.fetchBundle(ctx, checkoutDir, headSHA, jr.spec.GitBundleURL, jr.spec.ArtifactToken); berr != nil && strings.Contains(berr.Error(), "does not match requested SHA") {
+				return berr
+			}
+		}
+		if err := ensureCommit(headSHA, prHeadRef); err != nil {
+			return err
+		}
+	} else {
+		for _, sha := range []string{baseSHA, headSHA} {
+			if _, err := runGit(ctx, checkoutDir, "cat-file", "-e", sha+"^{commit}"); err != nil {
+				return fmt.Errorf("commit %s not found in local checkout %s", sha, checkoutDir)
+			}
+		}
+	}
+
+	if out, err := runGit(ctx, checkoutDir, "checkout", "--force", "--detach", baseSHA); err != nil {
+		return fmt.Errorf("git checkout PR base %s: %v (%s)", baseSHA, err, strings.TrimSpace(string(out)))
+	}
+	if out, err := runGit(ctx, checkoutDir,
+		"-c", "user.name=Hotbed CI",
+		"-c", "user.email=ci@hotbed.invalid",
+		"-c", "commit.gpgSign=false",
+		"-c", "rerere.enabled=false",
+		"merge", "--no-edit", "--no-ff", "--no-verify", headSHA,
+	); err != nil {
+		_, _ = runGit(ctx, checkoutDir, "merge", "--abort")
+		return fmt.Errorf("git merge pull request head %s into base %s: %v (%s)", headSHA, baseSHA, err, strings.TrimSpace(string(out)))
+	}
+	head := gitHeadSHA(ctx, checkoutDir)
+	jr.printf("[hotbed/ci/checkout] merged PR head %s into base %s (HEAD=%s)\n", headSHA, baseSHA, head)
 	return nil
 }
 
