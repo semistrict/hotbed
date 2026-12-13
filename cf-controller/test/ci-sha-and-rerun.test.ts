@@ -1530,4 +1530,119 @@ jobs:
 		const resAll = await ci.listCIRuns({ all: true, limit: 200 });
 		expect(resAll.runs.length).toBeGreaterThanOrEqual(160);
 	}, 30_000);
+
+	it("recentCompletedJobCommandIds finds completed matrix legs behind >10 newer running/cancelled runs (#14974)", async () => {
+		const proj = `hist-mem-${crypto.randomUUID().slice(0, 6)}`;
+		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName("default");
+		await runInDurableObject(stub, (instance) => {
+			const store = (instance as unknown as { store: ControllerStore }).store.ci;
+			const now = Date.now();
+			const baseRun = (id: string, createdAt: number, status: string) => ({
+				id,
+				project: proj,
+				repo: "cladefs",
+				workflowName: "CI",
+				workflowFile: ".github/workflows/ci.yml",
+				ref: "refs/heads/main",
+				sha: "a".repeat(40),
+				treeSha: "",
+				event: "pull_request",
+				actor: "tester",
+				status,
+				conclusion: status === "completed" ? "success" : "",
+				sessionId: id,
+				workflowYaml: "name: CI\non: [pull_request]\njobs: {}",
+				extraEnvJson: "{}",
+				keepOnFail: 0,
+				keepWorkspace: 0,
+				clean: 1,
+				fresh: 0,
+				githubRepo: "",
+				githubPrNumber: 0,
+				githubDeliveryId: "",
+				webhookId: "",
+				bundleObjectKey: "",
+				createdAt,
+				startedAt: createdAt,
+				endedAt: status === "completed" ? createdAt + 1000 : 0,
+				durationMs: status === "completed" ? 1000 : 0,
+			});
+			const baseJob = (
+				runId: string,
+				id: string,
+				name: string,
+				status: string,
+				commandId: string,
+				endedAt: number,
+			) => ({
+				id,
+				runId,
+				jobKey: "test",
+				name,
+				layer: 1,
+				attempt: 1,
+				status,
+				conclusion: status === "completed" ? "success" : "",
+				runsOn: "ubuntu-latest",
+				needsJson: "[]",
+				matrixJson: `{"leg":${JSON.stringify(name)}}`,
+				workspaceId: "",
+				commandId,
+				nodeId: "n1",
+				outputsJson: "{}",
+				stepsJson: "[]",
+				annotationsJson: "[]",
+				summary: "",
+				logObjectKey: "",
+				logBytesRaw: 0,
+				logExpiresAt: 0,
+				keepWorkspace: 0,
+				overridesJson: "{}",
+				githubCheckRunId: "",
+				specHash: "h1",
+				sha: "a".repeat(40),
+				reusable: 1,
+				reusedFromJobId: "",
+				reusedFromRunId: "",
+				startedAt: endedAt ? endedAt - 500 : 0,
+				endedAt,
+				durationMs: endedAt ? 500 : 0,
+				errorMsg: "",
+			});
+
+			// Older completed run with historical memory-heavy leg.
+			const oldRunId = `${proj}-old`;
+			store.insertRun(baseRun(oldRunId, now - 100_000, "completed"));
+			store.upsertJob(
+				baseJob(
+					oldRunId,
+					`${oldRunId}/clippy`,
+					"test (clippy (core))",
+					"completed",
+					"cmd-clippy-hist",
+					now - 99_000,
+				),
+			);
+
+			// 15 newer running/cancelled runs where clippy hasn't completed (only a sibling leg completed).
+			for (let i = 0; i < 15; i++) {
+				const runId = `${proj}-new-${i}`;
+				const ts = now - (15 - i) * 1000;
+				store.insertRun(baseRun(runId, ts, i % 2 === 0 ? "running" : "completed"));
+				store.upsertJob(baseJob(runId, `${runId}/clippy`, "test (clippy (core))", "queued", "", 0));
+				store.upsertJob(
+					baseJob(runId, `${runId}/scripts`, "test (scripts)", "completed", `cmd-scripts-${i}`, ts),
+				);
+			}
+
+			const clippyHist = store.recentCompletedJobCommandIds(
+				proj,
+				"CI",
+				"test",
+				10,
+				"test (clippy (core))",
+			);
+			expect(clippyHist.map((r) => r.commandId)).toEqual(["cmd-clippy-hist"]);
+		});
+	});
 });

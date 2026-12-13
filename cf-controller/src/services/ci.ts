@@ -940,13 +940,15 @@ export function createCIService(
 			const maxCompatMem = maxCompatibleNodeRam();
 			return maxCompatMem > 0n && bytes > maxCompatMem ? maxCompatMem : bytes;
 		};
+		const isMatrixLeg = job.matrixJson !== "" && job.matrixJson !== "{}";
 		const recent = ctrl.store.ci.recentCompletedJobCommandIds?.(
 			run.project,
 			run.workflowName,
 			job.jobKey,
+			10,
+			isMatrixLeg ? job.name : undefined,
 		);
 		if (recent && recent.length > 0) {
-			const isMatrixLeg = job.matrixJson !== "" && job.matrixJson !== "{}";
 			const exact = recent.filter((r) => r.name === job.name);
 			// Matrix legs under the same jobKey (e.g. `test (clippy (core))` at 9.8 GiB vs
 			// `test (scripts)` at 200 MiB) have unrelated footprints: never let one leg's

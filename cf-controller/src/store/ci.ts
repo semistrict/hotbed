@@ -408,39 +408,32 @@ export class CIStore {
 		project: string,
 		workflowName: string,
 		jobKey: string,
-		runLimit = 10,
+		limit = 10,
+		jobName?: string,
 	): Array<{ name: string; commandId: string; nodeId: string; errorMsg: string }> {
-		const recentRuns = this.sql.db
-			.select({ id: ciRuns.id })
-			.from(ciRuns)
-			.where(and(eq(ciRuns.project, project), eq(ciRuns.workflowName, workflowName)))
-			.orderBy(desc(ciRuns.createdAt))
-			.limit(runLimit)
-			.all();
-		if (recentRuns.length === 0) return [];
-		const out: Array<{ name: string; commandId: string; nodeId: string; errorMsg: string }> = [];
-		for (const chunk of idChunks(recentRuns.map((r) => r.id))) {
-			out.push(
-				...this.sql.db
-					.select({
-						name: ciJobs.name,
-						commandId: ciJobs.commandId,
-						nodeId: ciJobs.nodeId,
-						errorMsg: ciJobs.errorMsg,
-					})
-					.from(ciJobs)
-					.where(
-						and(
-							inArray(ciJobs.runId, chunk.ids),
-							eq(ciJobs.jobKey, jobKey),
-							eq(ciJobs.status, "completed"),
-							ne(ciJobs.commandId, ""),
-						),
-					)
-					.all(),
-			);
+		const filters = [
+			eq(ciRuns.project, project),
+			eq(ciRuns.workflowName, workflowName),
+			eq(ciJobs.jobKey, jobKey),
+			eq(ciJobs.status, "completed"),
+			ne(ciJobs.commandId, ""),
+		];
+		if (jobName) {
+			filters.push(eq(ciJobs.name, jobName));
 		}
-		return out;
+		return this.sql.db
+			.select({
+				name: ciJobs.name,
+				commandId: ciJobs.commandId,
+				nodeId: ciJobs.nodeId,
+				errorMsg: ciJobs.errorMsg,
+			})
+			.from(ciJobs)
+			.innerJoin(ciRuns, eq(ciJobs.runId, ciRuns.id))
+			.where(and(...filters))
+			.orderBy(desc(ciJobs.endedAt), desc(ciRuns.createdAt))
+			.limit(limit)
+			.all();
 	}
 
 	upsertBlob(row: typeof ciBlobs.$inferInsert): void {
