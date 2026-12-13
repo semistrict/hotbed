@@ -1,7 +1,13 @@
 import { create, toJsonString } from "@bufbuild/protobuf";
 import type { ServiceImpl } from "@connectrpc/connect";
 import { isOrgAdminCaller } from "../auth.ts";
-import { evalExprValue, evalJobIf, type JobIfContext } from "../ci-expr.ts";
+import {
+	evalBoolExpr,
+	evalExprTemplate,
+	evalExprValue,
+	evalJobIf,
+	type JobIfContext,
+} from "../ci-expr.ts";
 import {
 	fetchGitHubFileAtRef,
 	getGitHubAppInstallationToken,
@@ -109,9 +115,9 @@ import type { WorkspaceHelpers } from "./workspaces.ts";
 const RESULT_MARKER = "::hotbed-ci-result::";
 const DEFAULT_TTL_MS = DEFAULT_CI_TTL_DAYS * 86_400_000;
 const WORKFLOW_SLUG_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
-const MAX_CONCURRENT_JOBS_PER_RUN = 4;
-const MAX_TOTAL_CONCURRENT_CI_JOBS = 16;
-const MAX_LAUNCHES_PER_TICK = 1;
+const MAX_CONCURRENT_JOBS_PER_RUN = 8;
+const MAX_TOTAL_CONCURRENT_CI_JOBS = 32;
+const MAX_LAUNCHES_PER_TICK = 4;
 const LAUNCH_TIMEOUT_MS = 120_000;
 const RETRY_BACKOFF_MS = 15_000;
 const OUTPUT_EOF_GRACE_MS = 30_000;
@@ -1871,14 +1877,126 @@ export function createCIService(
 		return true;
 	}
 
-	function dispatchRun(run: CIRunRow, candidates?: readonly CIRunRow[]): boolean {
+	function resolveRunConcurrency(
+		run: CIRunRow,
+		plan?: ParsedWorkflow | null,
+	): { group: string; cancelInProgress: boolean } | null {
+		let p = plan;
+		if (p === undefined) {
+			try {
+				p = parseWorkflowPlan(run.workflowYaml, run.workflowName);
+			} catch {
+				p = null;
+			}
+		}
+		const conc = p?.concurrency;
+		if (!conc) return null;
+		const ctx: JobIfContext = {
+			github: {
+				event_name: run.event || "workflow_dispatch",
+				ref: run.ref || "",
+				ref_name: (run.ref || "").replace(/^refs\/heads\//, "").replace(/^refs\/tags\//, ""),
+				sha: run.sha || "",
+				actor: run.actor || "",
+				repository: run.githubRepo || run.repo || "",
+				workflow: run.workflowName || "",
+			},
+			needs: {},
+			matrix: {},
+			env: parseJsonObject<Record<string, string>>(run.extraEnvJson, {}),
+			inputs: {},
+			upstreamFailed: false,
+			upstreamCancelled: false,
+		};
+		const group = evalExprTemplate(conc.group, ctx)?.trim();
+		if (!group) return null;
+		const cancelInProgress = evalBoolExpr(conc.cancelInProgress, ctx) ?? false;
+		return { group, cancelInProgress };
+	}
+
+	/**
+	 * Enforces GitHub Actions workflow-level `concurrency:` groups across active
+	 * runs (board #17256):
+	 * - `cancel-in-progress: true`: cancels all older active runs in the group.
+	 * - `cancel-in-progress: false`: keeps the oldest active run executing,
+	 *   cancels intermediate pending runs so at most 1 latest pending run waits,
+	 *   and returns that pending run ID in `blockedRunIds` so it does not launch
+	 *   jobs until the active run in its group completes.
+	 */
+	async function enforceConcurrencyForActiveRuns(
+		activeRuns: readonly CIRunRow[],
+	): Promise<{ active: CIRunRow[]; blockedRunIds: Set<string> }> {
+		const groups = new Map<
+			string,
+			Array<{ run: CIRunRow; group: string; cancelInProgress: boolean }>
+		>();
+		for (const run of activeRuns) {
+			const c = resolveRunConcurrency(run);
+			if (!c) continue;
+			const key = `${run.project}\0${c.group.toLowerCase()}`;
+			let arr = groups.get(key);
+			if (!arr) {
+				arr = [];
+				groups.set(key, arr);
+			}
+			arr.push({ run, group: c.group, cancelInProgress: c.cancelInProgress });
+		}
+		const cancelledIds = new Set<string>();
+		const blockedRunIds = new Set<string>();
+		for (const entries of groups.values()) {
+			if (entries.length <= 1) continue;
+			entries.sort((a, b) => a.run.createdAt - b.run.createdAt || a.run.id.localeCompare(b.run.id));
+			const newest = entries[entries.length - 1];
+			if (newest.cancelInProgress) {
+				for (let i = 0; i < entries.length - 1; i++) {
+					const stale = entries[i].run;
+					cancelledIds.add(stale.id);
+					try {
+						await cancelRunInternal(
+							stale.id,
+							`Superseded by newer run ${newest.run.id} in concurrency group "${newest.group}"`,
+						);
+					} catch {
+						// best effort
+					}
+				}
+			} else {
+				// Keep entries[0] running and entries[last] pending (blocked until entries[0] completes).
+				// Cancel any intermediate queued runs between them (GitHub Actions concurrency semantics).
+				for (let i = 1; i < entries.length - 1; i++) {
+					const mid = entries[i].run;
+					cancelledIds.add(mid.id);
+					try {
+						await cancelRunInternal(
+							mid.id,
+							`Superseded while queued by newer run ${newest.run.id} in concurrency group "${newest.group}"`,
+						);
+					} catch {
+						// best effort
+					}
+				}
+				blockedRunIds.add(newest.run.id);
+			}
+		}
+		return {
+			active: activeRuns.filter((r) => !cancelledIds.has(r.id)),
+			blockedRunIds,
+		};
+	}
+
+	function dispatchRun(
+		run: CIRunRow,
+		candidates?: readonly CIRunRow[],
+		launchedThisTick?: Set<string>,
+	): boolean {
 		// Dispatch queued DAG nodes whose `needs:` are now complete, paced asynchronously so DO alarms never block.
 		const updatedJobs = ctrl.store.ci.listJobs(run.id);
 		const nowForRetry = ctrl.now();
 		pruneStaleLaunching(nowForRetry);
-		const globalRunning = ctrl.store.ci.runningJobs().length + launching.size;
+		const batchSet = launchedThisTick ?? new Set<string>();
+		const globalRunning = ctrl.store.ci.runningJobs().length + launching.size + batchSet.size;
 		let runningCount = updatedJobs.filter(
-			(j) => j.status === "running" || launching.has(j.id),
+			(j) => j.status === "running" || launching.has(j.id) || batchSet.has(j.id),
 		).length;
 		const toLaunch: CIJobRow[] = [];
 		let parsedPlan: ParsedWorkflow | null | undefined;
@@ -1892,7 +2010,7 @@ export function createCIService(
 			return parsedPlan;
 		};
 		for (const job of updatedJobs) {
-			if (job.status !== "queued" || launching.has(job.id)) continue;
+			if (job.status !== "queued" || launching.has(job.id) || batchSet.has(job.id)) continue;
 			const deps = jobDepsReady(job, updatedJobs);
 			if (!deps.ready) continue;
 			if (deps.upstreamCancelled || deps.upstreamFailed || deps.upstreamSkipped) {
@@ -1903,7 +2021,7 @@ export function createCIService(
 			if (
 				globalRunning + toLaunch.length >= MAX_TOTAL_CONCURRENT_CI_JOBS ||
 				runningCount >= MAX_CONCURRENT_JOBS_PER_RUN ||
-				toLaunch.length >= MAX_LAUNCHES_PER_TICK
+				toLaunch.length >= 1
 			) {
 				continue;
 			}
@@ -1914,22 +2032,19 @@ export function createCIService(
 					job,
 					getDispatchPlan()?.jobs.get(job.jobKey),
 					nowForRetry,
-					(id) => launching.has(id) || (retryAfter.get(id) ?? 0) > nowForRetry,
+					(id) => launching.has(id) || batchSet.has(id) || (retryAfter.get(id) ?? 0) > nowForRetry,
 					candidates,
 				)
 			)
 				continue;
 			toLaunch.push(job);
+			batchSet.add(job.id);
 			runningCount++;
 		}
 		if (toLaunch.length === 0) return false;
-		ctrl.waitUntil(
-			(async () => {
-				for (const j of toLaunch) {
-					await launchJob(run, j);
-				}
-			})(),
-		);
+		for (const j of toLaunch) {
+			ctrl.waitUntil(launchJob(run, j));
+		}
 		return true;
 	}
 
@@ -2053,27 +2168,41 @@ export function createCIService(
 				}
 			}
 
-			// 3. Fairly dispatch at most 1 new CI job per tick, prioritizing the active
-			// run with the fewest currently running/launching jobs (tie-breaking by
-			// createdAt) so older/longer runs cannot starve newer CI runs.
+			// 3. Enforce workflow-level concurrency groups, then fairly dispatch up to
+			// MAX_LAUNCHES_PER_TICK new CI jobs per tick in round-robin order
+			// prioritizing active runs with the fewest running/launching jobs.
 			if (remaining.length > 0) {
-				const runLoad = new Map<string, number>();
-				for (const j of ctrl.store.ci.runningJobs()) {
-					runLoad.set(j.runId, (runLoad.get(j.runId) ?? 0) + 1);
-				}
-				for (const jobId of launching.keys()) {
-					const slash = jobId.indexOf("/");
-					if (slash > 0) {
-						const rId = jobId.slice(0, slash);
-						runLoad.set(rId, (runLoad.get(rId) ?? 0) + 1);
+				const { active: surviving, blockedRunIds } =
+					await enforceConcurrencyForActiveRuns(remaining);
+				const dispatchable = surviving.filter((r) => !blockedRunIds.has(r.id));
+				if (dispatchable.length > 0) {
+					const runLoad = new Map<string, number>();
+					for (const j of ctrl.store.ci.runningJobs()) {
+						runLoad.set(j.runId, (runLoad.get(j.runId) ?? 0) + 1);
 					}
-				}
-				remaining.sort((a, b) => {
-					const diff = (runLoad.get(a.id) ?? 0) - (runLoad.get(b.id) ?? 0);
-					return diff !== 0 ? diff : a.createdAt - b.createdAt;
-				});
-				for (const run of remaining) {
-					if (dispatchRun(run, remaining)) break;
+					for (const jobId of launching.keys()) {
+						const slash = jobId.indexOf("/");
+						if (slash > 0) {
+							const rId = jobId.slice(0, slash);
+							runLoad.set(rId, (runLoad.get(rId) ?? 0) + 1);
+						}
+					}
+					const launchedThisTick = new Set<string>();
+					for (let round = 0; round < MAX_LAUNCHES_PER_TICK; round++) {
+						dispatchable.sort((a, b) => {
+							const diff = (runLoad.get(a.id) ?? 0) - (runLoad.get(b.id) ?? 0);
+							return diff !== 0 ? diff : a.createdAt - b.createdAt;
+						});
+						let launchedAny = false;
+						for (const run of dispatchable) {
+							if (dispatchRun(run, dispatchable, launchedThisTick)) {
+								runLoad.set(run.id, (runLoad.get(run.id) ?? 0) + 1);
+								launchedAny = true;
+								break;
+							}
+						}
+						if (!launchedAny) break;
+					}
 				}
 			}
 		} finally {
@@ -2737,11 +2866,14 @@ export function createCIService(
 			await copyReusedArtifacts(reusedSourceRuns, runId);
 		}
 
+		// Enforce workflow-level concurrency groups immediately on run creation.
+		const { blockedRunIds } = await enforceConcurrencyForActiveRuns(ctrl.store.ci.activeRuns());
+
 		// Report initial state to GitHub (reused jobs turn green immediately, remaining jobs queued).
 		scheduleGitHubSync(runRow);
 
 		// Launch root DAG nodes asynchronously so the RPC returns immediately while workspaces spin up.
-		if (opts.repo && ctrl.store.fleet.list().length > 0) {
+		if (opts.repo && ctrl.store.fleet.list().length > 0 && !blockedRunIds.has(runId)) {
 			ctrl.waitUntil(advanceRun(runRow));
 		}
 

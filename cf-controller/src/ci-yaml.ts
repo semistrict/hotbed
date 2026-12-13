@@ -28,6 +28,11 @@ export interface ParsedWorkflowJob {
 	rawJob: Record<string, unknown>;
 }
 
+export interface ParsedWorkflowConcurrency {
+	group: string;
+	cancelInProgress: string | boolean;
+}
+
 export interface ParsedWorkflow {
 	name: string;
 	triggers: ParsedWorkflowTriggers;
@@ -35,6 +40,7 @@ export interface ParsedWorkflow {
 	jobs: Map<string, ParsedWorkflowJob>;
 	workflowEnv: unknown;
 	workflowDefaults: unknown;
+	concurrency?: ParsedWorkflowConcurrency;
 }
 
 /** Deterministic canonical JSON serialization with sorted object keys. */
@@ -333,7 +339,23 @@ export function parseWorkflowPlan(rawYaml: string, fallbackName = "workflow"): P
 		jobs,
 		workflowEnv: rootMap.env ?? null,
 		workflowDefaults: rootMap.defaults ?? null,
+		concurrency: parseConcurrency(rootMap.concurrency),
 	};
+}
+
+function parseConcurrency(raw: unknown): ParsedWorkflowConcurrency | undefined {
+	if (typeof raw === "string") {
+		const group = raw.trim();
+		return group ? { group, cancelInProgress: false } : undefined;
+	}
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+	const obj = raw as Record<string, unknown>;
+	const group = typeof obj.group === "string" ? obj.group.trim() : "";
+	if (!group) return undefined;
+	const cipRaw = obj["cancel-in-progress"];
+	const cancelInProgress =
+		typeof cipRaw === "boolean" ? cipRaw : typeof cipRaw === "string" ? cipRaw.trim() : false;
+	return { group, cancelInProgress };
 }
 
 function parseTimeoutMinutes(raw: unknown): number {

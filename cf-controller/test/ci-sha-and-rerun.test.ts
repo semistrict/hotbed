@@ -1173,7 +1173,7 @@ jobs:
 			await h.runner.tickCI();
 			await h.flush();
 
-			// leg0 ("unit (core)") was reused from run1; leg1 ("scripts") had not completed so stays queued!
+			// leg0 ("unit (core)") was reused from run1; leg1 ("scripts") had not completed so is NOT reused (runs fresh).
 			expect(h.jobs.get(`${run2Id}/test-0`)).toMatchObject({
 				name: "test (unit (core))",
 				status: "completed",
@@ -1183,7 +1183,7 @@ jobs:
 			});
 			expect(h.jobs.get(`${run2Id}/test-1`)).toMatchObject({
 				name: "test (scripts)",
-				status: "queued",
+				status: "running",
 				reusedFromRunId: "",
 			});
 

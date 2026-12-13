@@ -471,6 +471,56 @@ export function evalExprValue(rawExpr: string, ctx: JobIfContext): unknown {
 }
 
 /**
+ * Evaluates a string that may contain one or more `${{ ... }}` expressions
+ * (e.g. `concurrency.group: ci-${{ github.ref }}`). Returns `null` if any
+ * embedded expression is indeterminate.
+ */
+export function evalExprTemplate(raw: string, ctx: JobIfContext): string | null {
+	if (!raw.includes("${{")) return raw;
+	let out = "";
+	let pos = 0;
+	while (pos < raw.length) {
+		const start = raw.indexOf("${{", pos);
+		if (start < 0) {
+			out += raw.slice(pos);
+			break;
+		}
+		out += raw.slice(pos, start);
+		const end = raw.indexOf("}}", start + 3);
+		if (end < 0) return null;
+		const expr = raw.slice(start + 3, end).trim();
+		const val = evalExprValue(expr, ctx);
+		if (val === undefined) return null;
+		out +=
+			val === null
+				? ""
+				: typeof val === "string"
+					? val
+					: typeof val === "number" || typeof val === "boolean"
+						? String(val)
+						: JSON.stringify(val);
+		pos = end + 2;
+	}
+	return out;
+}
+
+/**
+ * Evaluates a boolean field that may be a literal boolean or a `${{ ... }}`
+ * expression (e.g. `concurrency.cancel-in-progress`). Returns `null` if
+ * indeterminate.
+ */
+export function evalBoolExpr(raw: string | boolean, ctx: JobIfContext): boolean | null {
+	if (typeof raw === "boolean") return raw;
+	const trimmed = raw.trim();
+	if (!trimmed) return false;
+	if (trimmed === "true") return true;
+	if (trimmed === "false") return false;
+	const val = evalExprValue(trimmed, ctx);
+	if (val === undefined) return null;
+	return toBool(val);
+}
+
+/**
  * Evaluates a GitHub Actions job-level `if:` condition.
  *
  * Returns `true` if the job should run, `false` if it should be skipped, or

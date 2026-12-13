@@ -1035,14 +1035,130 @@ describe("CI multi-run fairness & global concurrency", () => {
 		await h.runner.tickCI();
 		await h.flush();
 
-		// Global cap must exceed 8 AND fairness must pick ci-new (0 running) ahead of ci-old-1 (3 running).
+		// Global cap must exceed 8 AND fairness must pick ci-new (0 running) FIRST ahead of ci-old-1 (3 running).
 		expect(h.jobMap.get("ci-new/fast")?.status).toBe("running");
-		expect(h.jobMap.get("ci-old-1/a4")?.status).toBe("queued");
-
-		// On the next tick, ci-old-1 gets its 4th job launched.
-		await h.runner.tickCI();
-		await h.flush();
 		expect(h.jobMap.get("ci-old-1/a4")?.status).toBe("running");
+		expect(h.launched[0]).toContain("ci-new");
+		expect(h.launched[1]).toContain("ci-old-1");
+	});
+
+	it("enforces workflow concurrency groups for both cancel-in-progress=true (PR) and false (main) (board #17256)", async () => {
+		const concYaml = [
+			"name: CI",
+			"on: [push, pull_request]",
+			"concurrency:",
+			"  group: ci-${{ github.ref }}",
+			"  cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
+			"jobs:",
+			"  test:",
+			"    runs-on: ubuntu-24.04",
+			"    steps:",
+			"      - run: echo ok",
+			"",
+		].join("\n");
+
+		const runPrOld: CIRunRow = {
+			...mkRun("ci-pr-old", 1000),
+			workflowYaml: concYaml,
+			ref: "refs/pull/64/head",
+			event: "pull_request",
+		};
+		const runPrNew: CIRunRow = {
+			...mkRun("ci-pr-new", 2000),
+			workflowYaml: concYaml,
+			ref: "refs/pull/64/head",
+			event: "pull_request",
+		};
+		const runMain1: CIRunRow = {
+			...mkRun("ci-main-1", 1000),
+			workflowYaml: concYaml,
+			ref: "refs/heads/main",
+			event: "push",
+		};
+		const runMain2: CIRunRow = {
+			...mkRun("ci-main-2", 2000),
+			workflowYaml: concYaml,
+			ref: "refs/heads/main",
+			event: "push",
+		};
+		const runMain3: CIRunRow = {
+			...mkRun("ci-main-3", 3000),
+			workflowYaml: concYaml,
+			ref: "refs/heads/main",
+			event: "push",
+		};
+
+		const runs = [runPrOld, runPrNew, runMain1, runMain2, runMain3];
+		const runMap = new Map(runs.map((r) => [r.id, r]));
+		const jobs: CIJobRow[] = [
+			mkJob("ci-pr-old", "test", "queued", 1),
+			mkJob("ci-pr-new", "test", "queued", 2),
+			mkJob("ci-main-1", "test", "running", 3),
+			mkJob("ci-main-2", "test", "queued", 4),
+			mkJob("ci-main-3", "test", "queued", 5),
+		];
+		const jobMap = new Map(jobs.map((j) => [j.id, { ...j }]));
+		const pending: Array<Promise<unknown>> = [];
+		const ctrl = {
+			now: () => 5000,
+			waitUntil: (p: Promise<unknown>) => pending.push(p),
+			releaseWorkspace: async () => {},
+			endSession: async () => {},
+			store: {
+				meta: { get: () => undefined },
+				projects: {
+					tryGet: () => ({ name: "cladefs", repos: [{ name: "cladefs", url: "" }] }),
+				},
+				ci: {
+					dueWorkflows: () => [],
+					activeRuns: () => [...runMap.values()].filter((r) => r.status === "running"),
+					getRun: (id: string) => runMap.get(id)!,
+					tryGetRun: (id: string) => runMap.get(id),
+					updateRun: (id: string, patch: Partial<CIRunRow>) => {
+						Object.assign(runMap.get(id)!, patch);
+					},
+					listJobs: (runId: string) => [...jobMap.values()].filter((j) => j.runId === runId),
+					updateJob: (id: string, patch: Partial<CIJobRow>) => {
+						Object.assign(jobMap.get(id)!, patch);
+					},
+					runningJobs: () => [...jobMap.values()].filter((j) => j.status === "running"),
+					recentCompletedJobCommandIds: () => [],
+					listRunBlobs: () => [],
+					listRunJobCounts: () => new Map(),
+					recentCompletedRunDurations: () => [],
+					recentCompletedJobDurations: () => [],
+					listWebhooks: () => [],
+				},
+				fleet: { get: () => undefined, list: () => [] },
+				commands: { finished: () => undefined },
+				sessions: { touch: () => {}, start: () => {} },
+				workspaces: { get: (wsId: string) => ({ id: wsId, session: `sess-${wsId}` }) },
+				secrets: { valuesForProject: () => ({}) },
+				daemonLogs: { log: () => {} },
+			},
+		} as unknown as ControllerContext;
+
+		const ws = {
+			createWhenFree: async () => ({
+				id: `ws-${Math.random().toString(36).slice(2, 8)}`,
+				nodeId: "n1",
+			}),
+			runCommandInternal: async () => ({ id: `cmd-${Math.random().toString(36).slice(2, 8)}` }),
+		} as unknown as WorkspaceHelpers;
+
+		const { runner } = createCIService(ctrl, ws, undefined);
+		await runner.tickCI();
+		await Promise.all(pending.splice(0));
+
+		// PR concurrency (cancel-in-progress: true): older PR run cancelled, newer PR run launched.
+		expect(runMap.get("ci-pr-old")).toMatchObject({ status: "completed", conclusion: "cancelled" });
+		expect(jobMap.get("ci-pr-new/test")?.status).toBe("running");
+
+		// main concurrency (cancel-in-progress: false): oldest stays running, middle cancelled, newest stays queued.
+		expect(runMap.get("ci-main-1")?.status).toBe("running");
+		expect(runMap.get("ci-main-2")).toMatchObject({ status: "completed", conclusion: "cancelled" });
+		expect(runMap.get("ci-main-3")?.status).toBe("running");
+		expect(jobMap.get("ci-main-3/test")?.status).toBe("queued");
 	});
 
 	it("passes learned peak memory (or 4 GiB VM default) to both workspace placement and command admission", async () => {
