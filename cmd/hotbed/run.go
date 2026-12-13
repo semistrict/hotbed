@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"github.com/semistrict/hotbed/internal/gitops"
 	"github.com/semistrict/hotbed/internal/outq"
 	"github.com/semistrict/hotbed/internal/worker"
+	"golang.org/x/sys/unix"
 )
 
 // commandFlags are what a command is run with, by hotbed run and by a
@@ -353,10 +355,45 @@ func (c *runCmd) SetDashArgs(args []string) (before []string) {
 	return before
 }
 
+// warnRedirectedStdin warns when hotbed run is invoked with a non-empty
+// redirected file or pipe on stdin, since hotbed run does not forward local
+// stdin to the remote command (#17317).
+func warnRedirectedStdin(stdin io.Reader, stderr io.Writer) {
+	f, ok := stdin.(*os.File)
+	if !ok || stderr == nil {
+		return
+	}
+	st, err := f.Stat()
+	if err != nil {
+		return
+	}
+	switch {
+	case st.Mode().IsRegular() && st.Size() > 0:
+		fmt.Fprintf(stderr, "hotbed: warning: stdin is a redirected file (%s) and is not forwarded by hotbed run; use `hotbed workspace put -f FILE DEST` to upload files\n", formatBytes(st.Size()))
+	case st.Mode()&os.ModeNamedPipe != 0 && pipeHasReadableBytes(f):
+		fmt.Fprintf(stderr, "hotbed: warning: stdin is a pipe with buffered input and is not forwarded by hotbed run; use `hotbed workspace put -f - DEST` to upload piped data\n")
+	}
+}
+
+func pipeHasReadableBytes(f *os.File) bool {
+	sc, err := f.SyscallConn()
+	if err != nil {
+		return false
+	}
+	var ready bool
+	_ = sc.Control(func(fd uintptr) {
+		fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+		n, perr := unix.Poll(fds, 0)
+		ready = perr == nil && n > 0 && fds[0].Revents&unix.POLLIN != 0
+	})
+	return ready
+}
+
 // Raw asks the controller where to run, syncs the checkout it is run in
 // there, runs the command, and streams its output to stdout. Interrupting
 // stops it.
 func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
+	warnRedirectedStdin(d.stdin, d.stderr)
 	req, err := c.request(c.Args, "hotbed run -- cargo test", !c.Detach)
 	if err != nil {
 		return 0, false, err

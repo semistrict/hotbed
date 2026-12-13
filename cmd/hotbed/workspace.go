@@ -3,8 +3,11 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 
@@ -18,7 +21,7 @@ type workspaceCmd struct {
 	Show            workspaceShowCmd            `cmd:"" help:"Show a session's workspace, as its worker has it now."`
 	Files           workspaceFilesCmd           `cmd:"" help:"List the files of every repo in a session's workspace (each path starts with its repo), and how each differs from its base."`
 	File            workspaceFileCmd            `cmd:"" help:"Print a file in a session's workspace, by its path below /work (hotbed/go.mod), with the lines it changed against its base."`
-	Put             workspacePutCmd             `cmd:"" help:"Write or append a file in a live workspace, by its path below /work or absolute."`
+	Put             workspacePutCmd             `cmd:"" aliases:"upload" help:"Write a file or upload a local file or directory into a live workspace, by its path below /work or absolute."`
 	Rm              workspaceRmCmd              `cmd:"" help:"Delete a file or directory in a live workspace, by its path below /work or absolute."`
 	Download        workspaceDownloadCmd        `cmd:"" help:"Copy files and directories out of a session's workspace into a local directory, any size, byte for byte, with their modes and symlinks."`
 	PrepareSnapshot workspacePrepareSnapshotCmd `cmd:"" name:"prepare-snapshot" help:"Pre-copy sealed extents of a live workspace's ephemeral cell to object storage ahead of a snapshot."`
@@ -225,15 +228,25 @@ type workspacePutCmd struct {
 	workspaceOfSession
 	Path         string `arg:"" help:"Destination path in the workspace: below /work (hotbed/foo.txt) or absolute (/var/lib/app.conf)."`
 	Text         string `xor:"source" help:"UTF-8 text content to write."`
-	File         string `short:"f" xor:"source" help:"Local file path to upload ('-' reads stdin)."`
+	File         string `short:"f" xor:"source" help:"Local file or directory path to upload ('-' reads stdin)."`
 	Stdin        bool   `xor:"source" help:"Read raw file bytes from stdin."`
-	Mode         string `help:"Octal POSIX permission bits (e.g. 0644 or 0755; default 0644)."`
+	Mode         string `help:"Octal POSIX permission bits (e.g. 0644 or 0755; default 0644, or local file mode for directory uploads)."`
 	MkdirParents bool   `name:"mkdir" help:"Create missing parent directories."`
 	Append       bool   `help:"Append to the file instead of atomically replacing it."`
 }
 
 func (c *workspacePutCmd) Exec(ctx context.Context, d deps) (any, error) {
+	var mode uint32
+	if c.Mode != "" {
+		v, err := strconv.ParseUint(c.Mode, 8, 32)
+		if err != nil {
+			return nil, api.Errorf(api.CodeInvalidArgs, "invalid --mode %q (want octal like 0644): %v", c.Mode, err)
+		}
+		mode = uint32(v)
+	}
+
 	var data []byte
+	var localDir string
 	var err error
 	switch {
 	case c.File != "":
@@ -246,7 +259,16 @@ func (c *workspacePutCmd) Exec(ctx context.Context, d deps) (any, error) {
 					p = filepath.Join(wd, p)
 				}
 			}
-			data, err = os.ReadFile(p)
+			var st os.FileInfo
+			st, err = os.Stat(p)
+			if err == nil && st.IsDir() {
+				if c.Append {
+					return nil, api.Errorf(api.CodeInvalidArgs, "--append cannot be used when uploading a directory (%s)", p)
+				}
+				localDir = p
+			} else if err == nil {
+				data, err = os.ReadFile(p)
+			}
 		}
 		if err != nil {
 			return nil, api.Errorf(api.CodeInvalidArgs, "read input: %v", err)
@@ -259,17 +281,13 @@ func (c *workspacePutCmd) Exec(ctx context.Context, d deps) (any, error) {
 	default:
 		data = []byte(c.Text)
 	}
-	var mode uint32
-	if c.Mode != "" {
-		v, err := strconv.ParseUint(c.Mode, 8, 32)
-		if err != nil {
-			return nil, api.Errorf(api.CodeInvalidArgs, "invalid --mode %q (want octal like 0644): %v", c.Mode, err)
-		}
-		mode = uint32(v)
-	}
+
 	ws, w, err := c.locate(ctx, d)
 	if err != nil {
 		return nil, err
+	}
+	if localDir != "" {
+		return putLocalDir(ctx, w, ws.Id, localDir, c.Path, mode, d.stderr)
 	}
 	return w.calls.PutFile(ctx, &pb.PutFileRequest{
 		WorkspaceId:  ws.Id,
@@ -279,6 +297,63 @@ func (c *workspacePutCmd) Exec(ctx context.Context, d deps) (any, error) {
 		MkdirParents: c.MkdirParents,
 		Append:       c.Append,
 	})
+}
+
+// putLocalDir recursively uploads all regular files under localDir into
+// destPath in workspace wsID, preserving local POSIX file modes unless
+// explicitMode is non-zero (#17317).
+func putLocalDir(ctx context.Context, w workerClients, wsID, localDir, destPath string, explicitMode uint32, stderr io.Writer) (*pb.PutFileResponse, error) {
+	var files int
+	var totalBytes int64
+	err := filepath.WalkDir(localDir, func(src string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(localDir, src)
+		if err != nil {
+			return err
+		}
+		if !entry.Type().IsRegular() {
+			if stderr != nil {
+				fmt.Fprintf(stderr, "hotbed: skipping non-regular file %s (%s)\n", rel, entry.Type())
+			}
+			return nil
+		}
+		data, err := os.ReadFile(src)
+		if err != nil {
+			return api.Errorf(api.CodeInvalidArgs, "read %s: %v", src, err)
+		}
+		fileMode := explicitMode
+		if fileMode == 0 {
+			if info, ierr := entry.Info(); ierr == nil {
+				fileMode = uint32(info.Mode().Perm())
+			}
+		}
+		dst := path.Join(destPath, filepath.ToSlash(rel))
+		res, err := w.calls.PutFile(ctx, &pb.PutFileRequest{
+			WorkspaceId:  wsID,
+			Path:         dst,
+			Data:         data,
+			Mode:         fileMode,
+			MkdirParents: true,
+		})
+		if err != nil {
+			return err
+		}
+		files++
+		totalBytes += res.GetSizeBytes()
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if stderr != nil {
+		fmt.Fprintf(stderr, "hotbed: uploaded %d files (%s) to %s\n", files, formatBytes(totalBytes), destPath)
+	}
+	return &pb.PutFileResponse{Path: destPath, SizeBytes: totalBytes}, nil
 }
 
 type workspaceRmCmd struct {
