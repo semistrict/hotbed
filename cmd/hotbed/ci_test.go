@@ -319,3 +319,129 @@ jobs:
 		t.Fatalf("dirty working tree should not attach local SHA, got %q", dirtyRun.GetSha())
 	}
 }
+
+func TestCISkipCommandsAndLocalCheckoutBinding(t *testing.T) {
+	t.Parallel()
+	c := newControllerOnly(t)
+	c.ok(nil, "project", "add", "skipci", "--repo", "https://github.com/acme/skipci.git")
+
+	repoDir := t.TempDir()
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("init", "-q", "-b", "feat/docs")
+	runGit("remote", "add", "origin", "https://github.com/acme/skipci.git")
+	wfPath := filepath.Join(repoDir, ".github", "workflows", "ci.yml")
+	if err := os.MkdirAll(filepath.Dir(wfPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wfYAML := `name: Skip CI
+on: [push, pull_request]
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo lint
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo test
+`
+	if err := os.WriteFile(wfPath, []byte(wfYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("commit", "-q", "-m", "initial commit")
+	headSHA := runGit("rev-parse", "HEAD")
+	treeSHA := runGit("rev-parse", "HEAD^{tree}")
+
+	c.chdir(repoDir)
+
+	// Record a pre-push skip for `test` on the clean local HEAD commit/tree.
+	var skipResp pb.SkipCIJobsResponse
+	c.ok(&skipResp, "ci", "skip", "-p", "skipci", "--job", "test", "--reason", "docs-only change")
+	if skipResp.GetSkip().GetId() == "" || skipResp.GetSkip().GetSha() != headSHA || skipResp.GetSkip().GetTreeSha() != treeSHA {
+		t.Fatalf("ci skip = %v", &skipResp)
+	}
+
+	// List recorded skips.
+	var skips pb.ListCISkipsResponse
+	c.ok(&skips, "ci", "skips", "-p", "skipci", "--sha", headSHA[:8])
+	if len(skips.GetSkips()) != 1 || skips.GetSkips()[0].GetId() != skipResp.GetSkip().GetId() {
+		t.Fatalf("ci skips = %v", &skips)
+	}
+
+	// Starting a run on this commit immediately skips `test` while leaving `lint` queued.
+	var run1 pb.CIRun
+	c.ok(&run1, "ci", "run", "-p", "skipci", "--workflow", wfPath)
+	if run1.GetJobsSkipped() != 1 || run1.GetStatus() != "running" {
+		t.Fatalf("expected 1 skipped job and running status, got %v", &run1)
+	}
+	var detail1 pb.CIRunDetail
+	c.ok(&detail1, "ci", "show", run1.GetId())
+	byKey := map[string]*pb.CIJob{}
+	for _, j := range detail1.GetJobs() {
+		byKey[j.GetJobKey()] = j
+	}
+	if byKey["test"].GetConclusion() != "skipped" || byKey["test"].GetSkipReason() != "docs-only change" {
+		t.Fatalf("expected test skipped with reason, got %v", byKey["test"])
+	}
+	if byKey["lint"].GetStatus() != "queued" {
+		t.Fatalf("expected lint queued, got %v", byKey["lint"])
+	}
+
+	// Skipping the remaining job mid-run completes the run immediately!
+	var midSkip pb.SkipCIJobsResponse
+	c.ok(&midSkip, "ci", "skip", "--run", run1.GetId(), "--job", "lint", "--reason", "trivial rebase")
+	if len(midSkip.GetSkippedJobIds()) != 1 || len(midSkip.GetAffectedRunIds()) != 1 {
+		t.Fatalf("expected mid-run skip to apply immediately, got %v", &midSkip)
+	}
+	var detailAfter pb.CIRunDetail
+	c.ok(&detailAfter, "ci", "show", run1.GetId())
+	if detailAfter.GetRun().GetStatus() != "completed" || detailAfter.GetRun().GetConclusion() != "success" || detailAfter.GetRun().GetJobsSkipped() != 2 {
+		t.Fatalf("expected run completed/success with 2 skipped jobs, got %v", detailAfter.GetRun())
+	}
+
+	// Amending commit message keeps identical treeSha -> still skips both jobs on a new run!
+	runGit("commit", "--amend", "-q", "-m", "reworded commit message")
+	var runAmended pb.CIRun
+	c.ok(&runAmended, "ci", "run", "-p", "skipci", "--workflow", wfPath)
+	if runAmended.GetStatus() != "completed" || runAmended.GetConclusion() != "success" || runAmended.GetJobsSkipped() != 2 {
+		t.Fatalf("expected amended commit with same tree to complete immediately as skipped, got %v", &runAmended)
+	}
+
+	// Removing both skips via `ci unskip` restores normal queueing.
+	var un1 pb.DeleteCISkipResponse
+	c.ok(&un1, "ci", "unskip", skipResp.GetSkip().GetId())
+	if un1.GetId() != skipResp.GetSkip().GetId() {
+		t.Fatalf("ci unskip = %v", &un1)
+	}
+	c.ok(nil, "ci", "unskip", midSkip.GetSkip().GetId())
+
+	var runFresh pb.CIRun
+	c.ok(&runFresh, "ci", "run", "-p", "skipci", "--workflow", wfPath)
+	if runFresh.GetJobsSkipped() != 0 || runFresh.GetStatus() != "running" {
+		t.Fatalf("expected unskipped run to queue all jobs, got %v", &runFresh)
+	}
+	c.ok(nil, "ci", "cancel", runFresh.GetId())
+
+	// Dirty working tree must fail hard on `ci skip` without --sha/--run.
+	if err := os.WriteFile(filepath.Join(repoDir, "dirty.txt"), []byte("uncommitted"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, stderr := c.hotbed("ci", "skip", "-p", "skipci", "--all", "--reason", "should fail"); code == 0 || !strings.Contains(stderr, "uncommitted changes") {
+		t.Fatalf("expected dirty checkout ci skip to fail with uncommitted changes error, got code=%d stderr=%q", code, stderr)
+	}
+}

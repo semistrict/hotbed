@@ -1060,6 +1060,9 @@ export const ciJobs = sqliteTable(
 		mergeGroup: text("merge_group").notNull().default(""),
 		reusedFromJobId: text("reused_from_job_id").notNull().default(""),
 		reusedFromRunId: text("reused_from_run_id").notNull().default(""),
+		skipReason: text("skip_reason").notNull().default(""),
+		skippedBy: text("skipped_by").notNull().default(""),
+		skipId: text("skip_id").notNull().default(""),
 		startedAt: integer("started_at").notNull().default(0),
 		endedAt: integer("ended_at").notNull().default(0),
 		durationMs: integer("duration_ms").notNull().default(0),
@@ -1156,6 +1159,30 @@ export const ciGithubWebhooks = sqliteTable(
 	(t) => [
 		index("ci_github_webhooks_project").on(t.project),
 		index("ci_github_webhooks_repo").on(t.githubRepo),
+	],
+);
+
+export const ciJobSkips = sqliteTable(
+	"ci_job_skips",
+	{
+		id: text("id").primaryKey(),
+		project: text("project").notNull(),
+		repo: text("repo").notNull().default(""),
+		sha: text("sha").notNull().default(""),
+		treeSha: text("tree_sha").notNull().default(""),
+		workflowName: text("workflow_name").notNull().default(""),
+		allJobs: integer("all_jobs").notNull().default(0),
+		jobSelectorsJson: text("job_selectors_json").notNull().default("[]"),
+		reason: text("reason").notNull(),
+		actor: text("actor").notNull().default(""),
+		sessionId: text("session_id").notNull().default(""),
+		t3codeThreadId: text("t3code_thread_id").notNull().default(""),
+		createdAt: integer("created_at").notNull(),
+	},
+	(t) => [
+		index("ci_job_skips_project_sha").on(t.project, t.sha),
+		index("ci_job_skips_project_tree").on(t.project, t.treeSha),
+		index("ci_job_skips_project_created").on(t.project, t.createdAt),
 	],
 );
 

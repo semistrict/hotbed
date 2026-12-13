@@ -471,6 +471,7 @@ export function CIPage() {
                           </span>
                           {r.jobsRunning > 0 && <span className="ml-1.5 text-primary">{r.jobsRunning} run</span>}
                           {r.jobsFailed > 0 && <span className="ml-1.5 text-destructive">{r.jobsFailed} fail</span>}
+                          {r.jobsSkipped > 0 && <span className="ml-1.5 text-amber-600 dark:text-amber-400">{r.jobsSkipped} skip</span>}
                         </div>
                       ) : (
                         "—"

@@ -4,11 +4,12 @@ import {
 	type CIFailureBridgeNotice,
 } from "../gen/hotbed/v1/hotbed_pb.ts";
 import { num, str } from "../sql-values.ts";
-import { desc, eq, lte, gt, and, asc, inArray, ne, like } from "drizzle-orm";
+import { desc, eq, lte, gt, and, asc, inArray, ne, like, or } from "drizzle-orm";
 import {
 	ciAttempts,
 	ciBlobs,
 	ciGithubWebhooks,
+	ciJobSkips,
 	ciJobs,
 	ciRuns,
 	ciWorkflows,
@@ -21,6 +22,7 @@ export type CIJobRow = typeof ciJobs.$inferSelect;
 export type CIBlobRow = typeof ciBlobs.$inferSelect;
 export type CIWorkflowRow = typeof ciWorkflows.$inferSelect;
 export type CIGithubWebhookRow = typeof ciGithubWebhooks.$inferSelect;
+export type CIJobSkipRow = typeof ciJobSkips.$inferSelect;
 
 export interface CIJobOverrides {
 	extraEnv?: Record<string, string>;
@@ -167,6 +169,9 @@ export class CIStore {
 					mergeGroup: row.mergeGroup,
 					reusedFromJobId: row.reusedFromJobId,
 					reusedFromRunId: row.reusedFromRunId,
+					skipReason: row.skipReason,
+					skippedBy: row.skippedBy,
+					skipId: row.skipId,
 					startedAt: row.startedAt,
 					endedAt: row.endedAt,
 					durationMs: row.durationMs,
@@ -229,15 +234,27 @@ export class CIStore {
 		return this.sql.db.select().from(ciJobs).where(eq(ciJobs.status, "running")).all();
 	}
 
-	listRunJobCounts(
-		runIds: string[],
-	): Map<
+	listRunJobCounts(runIds: string[]): Map<
 		string,
-		{ total: number; completed: number; running: number; failed: number; reused: number }
+		{
+			total: number;
+			completed: number;
+			running: number;
+			failed: number;
+			reused: number;
+			skipped: number;
+		}
 	> {
 		const out = new Map<
 			string,
-			{ total: number; completed: number; running: number; failed: number; reused: number }
+			{
+				total: number;
+				completed: number;
+				running: number;
+				failed: number;
+				reused: number;
+				skipped: number;
+			}
 		>();
 		if (runIds.length === 0) return out;
 		for (const chunk of idChunks(runIds)) {
@@ -254,7 +271,7 @@ export class CIStore {
 			for (const r of rows) {
 				let cur = out.get(r.runId);
 				if (!cur) {
-					cur = { total: 0, completed: 0, running: 0, failed: 0, reused: 0 };
+					cur = { total: 0, completed: 0, running: 0, failed: 0, reused: 0, skipped: 0 };
 					out.set(r.runId, cur);
 				}
 				cur.total++;
@@ -262,6 +279,7 @@ export class CIStore {
 				if (r.status === "running") cur.running++;
 				if (r.conclusion === "failure") cur.failed++;
 				if (r.reusedFromJobId) cur.reused++;
+				if (r.conclusion === "skipped") cur.skipped++;
 			}
 		}
 		return out;
@@ -640,6 +658,69 @@ export class CIStore {
 		const existing = this.tryGetWebhook(id);
 		if (!existing) return false;
 		this.sql.db.delete(ciGithubWebhooks).where(eq(ciGithubWebhooks.id, id)).run();
+		return true;
+	}
+
+	insertSkip(row: typeof ciJobSkips.$inferInsert): void {
+		this.sql.db.insert(ciJobSkips).values(row).run();
+	}
+
+	tryGetSkip(id: string): CIJobSkipRow | undefined {
+		return this.sql.db.select().from(ciJobSkips).where(eq(ciJobSkips.id, id)).get();
+	}
+
+	listSkips(project: string, limit = 50, shaFilter = ""): CIJobSkipRow[] {
+		const cap = Math.max(1, Math.min(200, limit || 50));
+		const conds = [];
+		if (project) conds.push(eq(ciJobSkips.project, project));
+		const sha = shaFilter.trim().toLowerCase();
+		if (sha) {
+			const match =
+				sha.length === 40
+					? or(eq(ciJobSkips.sha, sha), eq(ciJobSkips.treeSha, sha))
+					: or(like(ciJobSkips.sha, `${sha}%`), like(ciJobSkips.treeSha, `${sha}%`));
+			if (match) conds.push(match);
+		}
+		if (conds.length > 0) {
+			return this.sql.db
+				.select()
+				.from(ciJobSkips)
+				.where(and(...conds))
+				.orderBy(desc(ciJobSkips.createdAt))
+				.limit(cap)
+				.all();
+		}
+		return this.sql.db
+			.select()
+			.from(ciJobSkips)
+			.orderBy(desc(ciJobSkips.createdAt))
+			.limit(cap)
+			.all();
+	}
+
+	findMatchingSkips(project: string, repo: string, sha: string, treeSha: string): CIJobSkipRow[] {
+		if (!project) return [];
+		const normSha = sha.trim().toLowerCase();
+		const normTree = treeSha.trim().toLowerCase();
+		if (!normSha && !normTree) return [];
+		const sourceConds = [];
+		if (normSha) sourceConds.push(eq(ciJobSkips.sha, normSha));
+		if (normTree) sourceConds.push(eq(ciJobSkips.treeSha, normTree));
+		const sourceMatch = sourceConds.length === 1 ? sourceConds[0] : or(...sourceConds);
+		if (!sourceMatch) return [];
+		const rows = this.sql.db
+			.select()
+			.from(ciJobSkips)
+			.where(and(eq(ciJobSkips.project, project), sourceMatch))
+			.orderBy(desc(ciJobSkips.createdAt))
+			.all();
+		return rows.filter((r) => !repo || !r.repo || r.repo === repo);
+	}
+
+	deleteSkip(id: string): boolean {
+		const existing = this.tryGetSkip(id);
+		if (!existing) return false;
+		this.sql.db.delete(ciJobSkips).where(eq(ciJobSkips.id, id)).run();
 		return true;
 	}
 

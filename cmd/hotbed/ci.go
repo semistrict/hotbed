@@ -39,6 +39,54 @@ func (h cliHooks) PrepareLocalCITrigger(ctx context.Context, _ *apicmd.Call, req
 	return h.prepareLocalCICommit(ctx, req.Project, req.CheckoutRemote, &req.Ref, &req.Sha, &req.TreeSha, &req.LocalGitBundle)
 }
 
+// PrepareLocalCISkip populates req.Sha and req.TreeSha from a clean local git
+// checkout when neither --sha nor --run was given, and resolves req.TreeSha
+// when --sha was passed explicitly. Refuses a dirty working tree so a skip
+// never silently binds to the previous commit instead of uncommitted edits.
+func (h cliHooks) PrepareLocalCISkip(ctx context.Context, _ *apicmd.Call, req *pb.SkipCIJobsRequest) error {
+	if sha := strings.TrimSpace(req.Sha); sha != "" {
+		if strings.TrimSpace(req.TreeSha) == "" {
+			req.TreeSha = h.localCITree(ctx, sha)
+		}
+		return nil
+	}
+	if strings.TrimSpace(req.RunId) != "" {
+		return nil
+	}
+	wd, err := h.here.getwd()
+	if err != nil || wd == "" {
+		return nil
+	}
+	top, ok := gitOutputQuiet(ctx, wd, "rev-parse", "--show-toplevel")
+	if !ok || top == "" {
+		return nil
+	}
+	if p := strings.TrimSpace(req.Project); p != "" && req.CheckoutRemote != "" {
+		repoTail := req.CheckoutRemote
+		if idx := strings.LastIndex(repoTail, "/"); idx >= 0 {
+			repoTail = repoTail[idx+1:]
+		}
+		repoTail = strings.TrimSuffix(repoTail, ".git")
+		if !strings.EqualFold(p, repoTail) {
+			return nil
+		}
+	}
+	statusOut, ok := gitOutputQuiet(ctx, top, "status", "--porcelain")
+	if !ok {
+		return nil
+	}
+	if statusOut != "" {
+		return fmt.Errorf("working tree has uncommitted changes; commit first so `hotbed ci skip` binds to the exact commit/tree, or pass --sha / --run")
+	}
+	headSHA, ok := gitOutputQuiet(ctx, top, "rev-parse", "HEAD")
+	if !ok || len(headSHA) != 40 {
+		return nil
+	}
+	req.Sha = headSHA
+	req.TreeSha = h.localCITree(ctx, headSHA)
+	return nil
+}
+
 // Resolve the pinned object, even when HEAD moves during preparation.
 func (h cliHooks) localCITree(ctx context.Context, sha string) string {
 	if len(sha) != 40 || strings.Trim(sha, "0123456789abcdefABCDEF") != "" {

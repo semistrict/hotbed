@@ -635,6 +635,12 @@ const (
 	CIServiceUpdateCIWebhookProcedure = "/hotbed.v1.CIService/UpdateCIWebhook"
 	// CIServiceDeleteCIWebhookProcedure is the procedure name of the CIService's DeleteCIWebhook RPC.
 	CIServiceDeleteCIWebhookProcedure = "/hotbed.v1.CIService/DeleteCIWebhook"
+	// CIServiceSkipCIJobsProcedure is the procedure name of the CIService's SkipCIJobs RPC.
+	CIServiceSkipCIJobsProcedure = "/hotbed.v1.CIService/SkipCIJobs"
+	// CIServiceListCISkipsProcedure is the procedure name of the CIService's ListCISkips RPC.
+	CIServiceListCISkipsProcedure = "/hotbed.v1.CIService/ListCISkips"
+	// CIServiceDeleteCISkipProcedure is the procedure name of the CIService's DeleteCISkip RPC.
+	CIServiceDeleteCISkipProcedure = "/hotbed.v1.CIService/DeleteCISkip"
 	// CIServiceReportCIJobResultProcedure is the procedure name of the CIService's ReportCIJobResult
 	// RPC.
 	CIServiceReportCIJobResultProcedure = "/hotbed.v1.CIService/ReportCIJobResult"
@@ -9243,6 +9249,28 @@ var (
 			Procedure:  CIServiceDeleteCIWebhookProcedure,
 		}
 	})
+	cIServiceSkipCIJobsSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("CIService").Methods().ByName("SkipCIJobs"),
+			Procedure:  CIServiceSkipCIJobsProcedure,
+		}
+	})
+	cIServiceListCISkipsSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType:       connect.StreamTypeUnary,
+			Schema:           v1.File_hotbed_v1_hotbed_proto.Services().ByName("CIService").Methods().ByName("ListCISkips"),
+			Procedure:        CIServiceListCISkipsProcedure,
+			IdempotencyLevel: connect.IdempotencyIdempotent,
+		}
+	})
+	cIServiceDeleteCISkipSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType: connect.StreamTypeUnary,
+			Schema:     v1.File_hotbed_v1_hotbed_proto.Services().ByName("CIService").Methods().ByName("DeleteCISkip"),
+			Procedure:  CIServiceDeleteCISkipProcedure,
+		}
+	})
 	cIServiceReportCIJobResultSpec = sync.OnceValue(func() connect.Spec {
 		return connect.Spec{
 			StreamType: connect.StreamTypeUnary,
@@ -9311,6 +9339,15 @@ type CIServiceClient interface {
 	UpdateCIWebhook(context.Context, *v1.UpdateCIWebhookRequest) (*v1.UpdateCIWebhookResponse, error)
 	// Remove a GitHub CI webhook (and optionally uninstall it from GitHub with --uninstall).
 	DeleteCIWebhook(context.Context, *v1.DeleteCIWebhookRequest) (*v1.DeleteCIWebhookResponse, error)
+	// Mark CI jobs as unnecessary for a commit/tree (or active run) so Hotbed skips
+	// running them and reports them as skipped to GitHub immediately. Applies both to
+	// already-active runs (stopping running/queued matching jobs) and to future runs
+	// and dynamic matrix expansions for the same commit or Git tree.
+	SkipCIJobs(context.Context, *v1.SkipCIJobsRequest) (*v1.SkipCIJobsResponse, error)
+	// List recorded CI job skip rules for the project (or all projects with --all).
+	ListCISkips(context.Context, *v1.ListCISkipsRequest) (*v1.ListCISkipsResponse, error)
+	// Remove a recorded CI job skip rule by ID.
+	DeleteCISkip(context.Context, *v1.DeleteCISkipRequest) (*v1.DeleteCISkipResponse, error)
 	// Internal worker/job RPC: report structured step results, annotations, and job outputs
 	// from `hotbed __ci-exec` back to the controller.
 	ReportCIJobResult(context.Context, *v1.ReportCIJobResultRequest) (*v1.ReportCIJobResultResponse, error)
@@ -9370,6 +9407,15 @@ type CIServiceHandler interface {
 	UpdateCIWebhook(context.Context, *v1.UpdateCIWebhookRequest) (*v1.UpdateCIWebhookResponse, error)
 	// Remove a GitHub CI webhook (and optionally uninstall it from GitHub with --uninstall).
 	DeleteCIWebhook(context.Context, *v1.DeleteCIWebhookRequest) (*v1.DeleteCIWebhookResponse, error)
+	// Mark CI jobs as unnecessary for a commit/tree (or active run) so Hotbed skips
+	// running them and reports them as skipped to GitHub immediately. Applies both to
+	// already-active runs (stopping running/queued matching jobs) and to future runs
+	// and dynamic matrix expansions for the same commit or Git tree.
+	SkipCIJobs(context.Context, *v1.SkipCIJobsRequest) (*v1.SkipCIJobsResponse, error)
+	// List recorded CI job skip rules for the project (or all projects with --all).
+	ListCISkips(context.Context, *v1.ListCISkipsRequest) (*v1.ListCISkipsResponse, error)
+	// Remove a recorded CI job skip rule by ID.
+	DeleteCISkip(context.Context, *v1.DeleteCISkipRequest) (*v1.DeleteCISkipResponse, error)
 	// Internal worker/job RPC: report structured step results, annotations, and job outputs
 	// from `hotbed __ci-exec` back to the controller.
 	ReportCIJobResult(context.Context, *v1.ReportCIJobResultRequest) (*v1.ReportCIJobResultResponse, error)
@@ -9400,6 +9446,9 @@ func RegisterCIServiceHandler(server *connect.Server, svc CIServiceHandler) {
 		connect.Method{Spec: cIServiceGetCIWebhookSpec(), Handler: adapter.getCIWebhook},
 		connect.Method{Spec: cIServiceUpdateCIWebhookSpec(), Handler: adapter.updateCIWebhook},
 		connect.Method{Spec: cIServiceDeleteCIWebhookSpec(), Handler: adapter.deleteCIWebhook},
+		connect.Method{Spec: cIServiceSkipCIJobsSpec(), Handler: adapter.skipCIJobs},
+		connect.Method{Spec: cIServiceListCISkipsSpec(), Handler: adapter.listCISkips},
+		connect.Method{Spec: cIServiceDeleteCISkipSpec(), Handler: adapter.deleteCISkip},
 		connect.Method{Spec: cIServiceReportCIJobResultSpec(), Handler: adapter.reportCIJobResult},
 		connect.Method{Spec: cIServicePutCIBlobSpec(), Handler: adapter.putCIBlob},
 		connect.Method{Spec: cIServiceGetCIBlobSpec(), Handler: adapter.getCIBlob},
@@ -9475,6 +9524,18 @@ func (UnimplementedCIServiceHandler) UpdateCIWebhook(context.Context, *v1.Update
 
 func (UnimplementedCIServiceHandler) DeleteCIWebhook(context.Context, *v1.DeleteCIWebhookRequest) (*v1.DeleteCIWebhookResponse, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CIService.DeleteCIWebhook is not implemented")
+}
+
+func (UnimplementedCIServiceHandler) SkipCIJobs(context.Context, *v1.SkipCIJobsRequest) (*v1.SkipCIJobsResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CIService.SkipCIJobs is not implemented")
+}
+
+func (UnimplementedCIServiceHandler) ListCISkips(context.Context, *v1.ListCISkipsRequest) (*v1.ListCISkipsResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CIService.ListCISkips is not implemented")
+}
+
+func (UnimplementedCIServiceHandler) DeleteCISkip(context.Context, *v1.DeleteCISkipRequest) (*v1.DeleteCISkipResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CIService.DeleteCISkip is not implemented")
 }
 
 func (UnimplementedCIServiceHandler) ReportCIJobResult(context.Context, *v1.ReportCIJobResultRequest) (*v1.ReportCIJobResultResponse, error) {
@@ -9624,6 +9685,30 @@ func (c *cIServiceClient) UpdateCIWebhook(ctx context.Context, req *v1.UpdateCIW
 func (c *cIServiceClient) DeleteCIWebhook(ctx context.Context, req *v1.DeleteCIWebhookRequest) (*v1.DeleteCIWebhookResponse, error) {
 	var res v1.DeleteCIWebhookResponse
 	if err := c.client.CallUnary(ctx, cIServiceDeleteCIWebhookSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *cIServiceClient) SkipCIJobs(ctx context.Context, req *v1.SkipCIJobsRequest) (*v1.SkipCIJobsResponse, error) {
+	var res v1.SkipCIJobsResponse
+	if err := c.client.CallUnary(ctx, cIServiceSkipCIJobsSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *cIServiceClient) ListCISkips(ctx context.Context, req *v1.ListCISkipsRequest) (*v1.ListCISkipsResponse, error) {
+	var res v1.ListCISkipsResponse
+	if err := c.client.CallUnary(ctx, cIServiceListCISkipsSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *cIServiceClient) DeleteCISkip(ctx context.Context, req *v1.DeleteCISkipRequest) (*v1.DeleteCISkipResponse, error) {
+	var res v1.DeleteCISkipResponse
+	if err := c.client.CallUnary(ctx, cIServiceDeleteCISkipSpec(), req, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil
@@ -9853,6 +9938,42 @@ func (h cIServiceHandler) deleteCIWebhook(ctx context.Context, _ connect.Spec, s
 		return err
 	}
 	res, err := h.svc.DeleteCIWebhook(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h cIServiceHandler) skipCIJobs(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.SkipCIJobsRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.SkipCIJobs(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h cIServiceHandler) listCISkips(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.ListCISkipsRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.ListCISkips(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h cIServiceHandler) deleteCISkip(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.DeleteCISkipRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.DeleteCISkip(ctx, &req)
 	if err != nil {
 		return err
 	}

@@ -1736,6 +1736,46 @@ Remove a GitHub CI webhook (and optionally uninstall it from GitHub with --unins
 | `ID` |  | Webhook ID to remove. |
 | `--uninstall` |  | Also delete the webhook from GitHub using stored git credentials (when github_hook_id is recorded). |
 
+### `hotbed ci skip`
+
+Mark CI jobs as unnecessary for a commit/tree (or active run) so Hotbed skips running them and reports them as skipped to GitHub immediately. Applies both to already-active runs (stopping running/queued matching jobs) and to future runs and dynamic matrix expansions for the same commit or Git tree.
+
+*MCP tool: `ci_skip` · uses `-s/--session`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `-p`, `--project` | `HOTBED_PROJECT` | Project owning the CI run/commit (defaults to HOTBED_PROJECT or checkout project). |
+| `-r`, `--repo` | `HOTBED_REPO` | Repo ID within the project (defaults to project's primary repo or checkout remote). |
+| `--run` |  | Optional existing CI run ID to apply to (also binds to that run's commit/tree when present). |
+| `--sha` |  | Commit SHA to bind this skip to (defaults to clean local git HEAD when omitted). |
+| `--workflow` |  | Optional workflow slug or workflow name to restrict this skip to. |
+| `--job` |  | Job key, display name, matrix job ID, or glob pattern (e.g. "test", "test (*linux*)") to skip (repeatable). |
+| `--all` |  | Skip every job in matching workflows for this commit/tree/run. |
+| `--reason` |  | Why these jobs are unnecessary (e.g. docs-only change, trivial rebase conflict, unaffected subsystem). |
+
+### `hotbed ci skips`
+
+List recorded CI job skip rules for the project (or all projects with --all).
+
+*MCP tool: `ci_skips` · uses `-s/--session`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `-p`, `--project` | `HOTBED_PROJECT` | Project to scope skip rules to (omit with --all for every project). |
+| `-a`, `--all` |  | List skip rules across all projects. |
+| `--sha` |  | Optional commit or tree SHA (full or prefix) to filter skip rules by. |
+| `--limit` |  | Maximum skip rules to return (default: 50). |
+
+### `hotbed ci unskip ID`
+
+Remove a recorded CI job skip rule by ID.
+
+*MCP tool: `ci_unskip`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `ID` |  | Skip rule ID to remove. |
+
 ## `agent`
 
 Manage persistent-identity agents across projects.

@@ -416,6 +416,14 @@ export function CIRunPage() {
                                           reused {leg.reusedFromRunId}
                                         </Link>
                                       )}
+                                      {leg.skipReason && (
+                                        <span
+                                          className="inline-flex max-w-[180px] items-center truncate rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-700 dark:text-amber-300"
+                                          title={`Skipped${leg.skippedBy ? ` by ${leg.skippedBy}` : ""}: ${leg.skipReason}`}
+                                        >
+                                          skip: {leg.skipReason}
+                                        </span>
+                                      )}
                                       {leg.commandId && (
                                         <Link
                                           to="/commands/$id"
@@ -537,8 +545,15 @@ export function CIRunPage() {
                 </Button>
               ))}
             </div>
+            {selectedJob?.skipReason && (
+              <div className="mb-3 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+                <span className="font-semibold">Skipped</span>
+                {selectedJob.skippedBy ? ` by ${selectedJob.skippedBy}` : ""}
+                {selectedJob.skipId ? ` (${selectedJob.skipId})` : ""}: {selectedJob.skipReason}
+              </div>
+            )}
             <pre className="max-h-[520px] overflow-auto rounded-md border bg-muted/40 p-3 font-mono text-xs whitespace-pre-wrap break-words">
-              {logData?.text || "(no log output yet)"}
+              {logData?.text || selectedJob?.summary || "(no log output yet)"}
             </pre>
 
             {hydratedOutputs && Object.keys(hydratedOutputs.outputs).length > 0 && (

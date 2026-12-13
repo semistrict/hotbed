@@ -9577,7 +9577,7 @@ service CIService {
       session: true
       before: ["PrepareLocalCIRun"]
       omit: ["local_git_bundle", "dirty", "tree_sha"]
-      format: "{{.id}}  {{.workflowName}}  {{.status}}{{with .conclusion}} ({{.}}){{end}}{{with .project}}  project={{.}}{{end}}{{with .repo}}  repo={{.}}{{end}}{{if .jobsReused}}  reused={{.jobsReused}}/{{.jobsTotal}}{{end}}\n"
+      format: "{{.id}}  {{.workflowName}}  {{.status}}{{with .conclusion}} ({{.}}){{end}}{{with .project}}  project={{.}}{{end}}{{with .repo}}  repo={{.}}{{end}}{{if .jobsReused}}  reused={{.jobsReused}}/{{.jobsTotal}}{{end}}{{if .jobsSkipped}}  skipped={{.jobsSkipped}}/{{.jobsTotal}}{{end}}\n"
     };
   }
 
@@ -9676,7 +9676,7 @@ service CIService {
       session: true
       before: ["PrepareLocalCITrigger"]
       omit: ["local_git_bundle", "dirty", "tree_sha"]
-      format: "{{.id}}  {{.workflowName}}  {{.status}}{{with .conclusion}} ({{.}}){{end}}{{with .project}}  project={{.}}{{end}}{{if .jobsReused}}  reused={{.jobsReused}}/{{.jobsTotal}}{{end}}\n"
+      format: "{{.id}}  {{.workflowName}}  {{.status}}{{with .conclusion}} ({{.}}){{end}}{{with .project}}  project={{.}}{{end}}{{if .jobsReused}}  reused={{.jobsReused}}/{{.jobsTotal}}{{end}}{{if .jobsSkipped}}  skipped={{.jobsSkipped}}/{{.jobsTotal}}{{end}}\n"
     };
   }
 
@@ -9740,6 +9740,40 @@ service CIService {
     };
   }
 
+  // Mark CI jobs as unnecessary for a commit/tree (or active run) so Hotbed skips
+  // running them and reports them as skipped to GitHub immediately. Applies both to
+  // already-active runs (stopping running/queued matching jobs) and to future runs
+  // and dynamic matrix expansions for the same commit or Git tree.
+  rpc SkipCIJobs(SkipCIJobsRequest) returns (SkipCIJobsResponse) {
+    option (command) = {
+      name: "ci skip"
+      session: true
+      before: ["PrepareLocalCISkip"]
+      omit: ["tree_sha"]
+      format: "{{with .skip}}{{.id}}  project={{.project}}{{with .sha}}  sha={{printf \"%.8s\" .}}{{end}}{{if .allJobs}}  jobs=ALL{{else}}  jobs={{join \",\" .jobs}}{{end}}{{with .workflowName}}  workflow={{.}}{{end}}  reason={{.reason}}{{end}}{{if .skippedJobIds}}  applied={{len .skippedJobIds}} job(s){{end}}\n"
+    };
+  }
+
+  // List recorded CI job skip rules for the project (or all projects with --all).
+  rpc ListCISkips(ListCISkipsRequest) returns (ListCISkipsResponse) {
+    option idempotency_level = IDEMPOTENT;
+    option (command) = {
+      name: "ci skips"
+      session: true
+      read_only: true
+      format: "{{range .skips}}{{pad 14 .id}}  {{pad 12 .project}}  {{if .sha}}{{printf \"%.8s\" .sha}}{{else}}--------{{end}}  {{if .allJobs}}ALL{{else}}{{join \",\" .jobs}}{{end}}{{with .workflowName}}  workflow={{.}}{{end}}  reason={{.reason}}\n{{end}}"
+    };
+  }
+
+  // Remove a recorded CI job skip rule by ID.
+  rpc DeleteCISkip(DeleteCISkipRequest) returns (DeleteCISkipResponse) {
+    option (command) = {
+      name: "ci unskip"
+      destructive: true
+      format: "removed skip {{.id}}\n"
+    };
+  }
+
   // Internal worker/job RPC: report structured step results, annotations, and job outputs
   // from `hotbed __ci-exec` back to the controller.
   rpc ReportCIJobResult(ReportCIJobResultRequest) returns (ReportCIJobResultResponse);
@@ -9797,6 +9831,8 @@ message CIRun {
   int32 jobs_reused = 27;
   // Root Git tree for the pinned commit, independent of its parents and metadata.
   string tree_sha = 28;
+  // Number of jobs in this run marked skipped (via `hotbed ci skip` or workflow `if:`).
+  int32 jobs_skipped = 29;
 }
 
 message CIStep {
@@ -9862,6 +9898,12 @@ message CIJob {
   string reused_from_run_id = 31;
   // Temporary checkout shared across branch checks. The run SHA stays pinned.
   CIMergeGroup merge_group = 32;
+  // Reason recorded when a thread or user explicitly skipped this job via `hotbed ci skip`.
+  string skip_reason = 33;
+  // Actor/session/thread that marked this job unnecessary via `hotbed ci skip`.
+  string skipped_by = 34;
+  // ID of the `CIJobSkip` rule that skipped this job (empty unless skipped by a rule).
+  string skip_id = 35;
 }
 
 message CIBlob {
@@ -10461,6 +10503,103 @@ message DeleteCIWebhookRequest {
 message DeleteCIWebhookResponse {
   string id = 1;
   bool uninstalled_from_github = 2;
+}
+
+message CIJobSkip {
+  string id = 1;
+  string project = 2;
+  string repo = 3;
+  string sha = 4;
+  string tree_sha = 5;
+  string workflow_name = 6;
+  bool all_jobs = 7;
+  repeated string jobs = 8;
+  string reason = 9;
+  string actor = 10;
+  string session_id = 11;
+  string t3code_thread_id = 12;
+  int64 created_at = 13;
+}
+
+message SkipCIJobsRequest {
+  // Project owning the CI run/commit (defaults to HOTBED_PROJECT or checkout project).
+  string project = 1 [(param) = {
+    short: "p"
+    default: "env:HOTBED_PROJECT"
+  }];
+  // Repo ID within the project (defaults to project's primary repo or checkout remote).
+  string repo = 2 [(param) = {
+    short: "r"
+    default: "env:HOTBED_REPO"
+  }];
+  // Optional existing CI run ID to apply to (also binds to that run's commit/tree when present).
+  string run_id = 3 [(param) = {name: "run"}];
+  // Commit SHA to bind this skip to (defaults to clean local git HEAD when omitted).
+  string sha = 4;
+  // Root Git tree SHA for the commit (auto-populated from git HEAD^{tree}).
+  string tree_sha = 5;
+  // Optional workflow slug or workflow name to restrict this skip to.
+  string workflow = 6;
+  // Job key, display name, matrix job ID, or glob pattern (e.g. "test", "test (*linux*)") to skip (repeatable).
+  repeated string jobs = 7 [(param) = {name: "job"}];
+  // Skip every job in matching workflows for this commit/tree/run.
+  bool all_jobs = 8 [(param) = {name: "all"}];
+  // Why these jobs are unnecessary (e.g. docs-only change, trivial rebase conflict, unaffected subsystem).
+  string reason = 9 [(param) = {required: true}];
+  string session_id = 10 [(param) = {
+    default: "session"
+    hidden: true
+  }];
+  string checkout_remote = 11 [(param) = {
+    default: "checkout_remote"
+    hidden: true
+  }];
+}
+
+message SkipCIJobsResponse {
+  CIJobSkip skip = 1;
+  // Job IDs immediately marked skipped in active or targeted runs.
+  repeated string skipped_job_ids = 2;
+  // Run IDs updated immediately by this skip.
+  repeated string affected_run_ids = 3;
+}
+
+message ListCISkipsRequest {
+  // Project to scope skip rules to (omit with --all for every project).
+  string project = 1 [(param) = {
+    short: "p"
+    default: "env:HOTBED_PROJECT"
+  }];
+  // List skip rules across all projects.
+  bool all = 2 [(param) = {short: "a"}];
+  // Optional commit or tree SHA (full or prefix) to filter skip rules by.
+  string sha = 3;
+  // Maximum skip rules to return (default: 50).
+  int32 limit = 4 [(param) = {default: "50"}];
+  string session_id = 5 [(param) = {
+    default: "session"
+    hidden: true
+  }];
+  string checkout_remote = 6 [(param) = {
+    default: "checkout_remote"
+    hidden: true
+  }];
+}
+
+message ListCISkipsResponse {
+  repeated CIJobSkip skips = 1;
+}
+
+message DeleteCISkipRequest {
+  // Skip rule ID to remove.
+  string id = 1 [(param) = {
+    positional: true
+    required: true
+  }];
+}
+
+message DeleteCISkipResponse {
+  string id = 1;
 }
 
 // ---- persistent agents ------------------------------------------------------

@@ -904,6 +904,8 @@ func TestCommandsActingAsNoSessionAreRefused(t *testing.T) {
 		"ci unregister":   {"", []string{"ci"}, "project is required"},
 		"ci webhook add":  {"", nil, "project is required"},
 		"ci webhook ls":   {"", nil, "say which project"},
+		"ci skip":         {"", []string{"--all", "--reason", "docs-only"}, "project is required"},
+		"ci skips":        {"", nil, "say which project"},
 		"agent set":       {"", []string{"--name", "Helper", "-d", "Helps out"}, "name the session making the change"},
 		"agent takeover":  {"", []string{"1"}, "name the session making the change"},
 	}

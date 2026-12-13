@@ -36,6 +36,8 @@ type Hooks interface {
 	PollCursor(ctx context.Context, c *apicmd.Call, req *v1.PollRequest) (int64, error)
 	// PrepareLocalCIRun runs before ci run, and may change its request.
 	PrepareLocalCIRun(ctx context.Context, c *apicmd.Call, req *v1.StartCIRunRequest) error
+	// PrepareLocalCISkip runs before ci skip, and may change its request.
+	PrepareLocalCISkip(ctx context.Context, c *apicmd.Call, req *v1.SkipCIJobsRequest) error
 	// PrepareLocalCITrigger runs before ci trigger, and may change its request.
 	PrepareLocalCITrigger(ctx context.Context, c *apicmd.Call, req *v1.TriggerCIWorkflowRequest) error
 	// Priority reads a param's text (schedule add).
@@ -94,6 +96,9 @@ func Table(h Hooks) apicmd.Hooks {
 	}
 	t.Before["PrepareLocalCIRun"] = func(ctx context.Context, c *apicmd.Call, req proto.Message) error {
 		return h.PrepareLocalCIRun(ctx, c, req.(*v1.StartCIRunRequest))
+	}
+	t.Before["PrepareLocalCISkip"] = func(ctx context.Context, c *apicmd.Call, req proto.Message) error {
+		return h.PrepareLocalCISkip(ctx, c, req.(*v1.SkipCIJobsRequest))
 	}
 	t.Before["PrepareLocalCITrigger"] = func(ctx context.Context, c *apicmd.Call, req proto.Message) error {
 		return h.PrepareLocalCITrigger(ctx, c, req.(*v1.TriggerCIWorkflowRequest))

@@ -62,6 +62,7 @@ import {
 	CIAnnotationSchema,
 	CIBlobSchema,
 	CIJobSchema,
+	CIJobSkipSchema,
 	CIMergeGroupSchema,
 	CIMergeSpecSchema,
 	CIMergeSpec_BundleSchema,
@@ -78,17 +79,20 @@ import {
 	CreateCIWebhookResponseSchema,
 	CreateWorkspaceRequestSchema,
 	DaemonLogLevel,
+	DeleteCISkipResponseSchema,
 	DeleteCIWebhookResponseSchema,
 	GetCIBlobResponseSchema,
 	GetCILogResponseSchema,
 	GetCIOutputResponseSchema,
 	ListCIRunsResponseSchema,
+	ListCISkipsResponseSchema,
 	ListCIWebhooksResponseSchema,
 	ListCIWorkflowsResponseSchema,
 	PlacementSchema,
 	PutCIBlobResponseSchema,
 	ReportCIJobResultResponseSchema,
 	RunCommandRequestSchema,
+	SkipCIJobsResponseSchema,
 	StopCommandRequestSchema,
 	SweepCIObjectsResponseSchema,
 	TtyMode,
@@ -97,6 +101,7 @@ import {
 	type CIAnnotation,
 	type CIBlob,
 	type CIJob,
+	type CIJobSkip,
 	type CIRun,
 	type CIRunDetail,
 	type CIStep,
@@ -112,6 +117,7 @@ import type {
 	CIGithubWebhookRow,
 	CIJobOverrides,
 	CIJobRow,
+	CIJobSkipRow,
 	CIRunRow,
 	CIWorkflowRow,
 } from "../store/ci.ts";
@@ -268,6 +274,32 @@ export function placementFromRunsOn(runsOn: string): RunsOnPlacement {
 	return { os: "", arch: "", runtime: "", baseImage: "" };
 }
 
+export function matchesCIJobSelector(
+	selector: string,
+	job: { id?: string; jobKey: string; name: string },
+	placeholder = false,
+): boolean {
+	const sel = selector.trim();
+	if (!sel) return false;
+	if (job.id && sel === job.id) return true;
+	const low = sel.toLowerCase();
+	const keyLow = job.jobKey.toLowerCase();
+	const nameLow = placeholder ? "" : job.name.toLowerCase();
+	if (low === keyLow || (!placeholder && low === nameLow)) return true;
+	if (!sel.includes("*") && !sel.includes("?")) return false;
+	let re = "^";
+	for (let i = 0; i < low.length; i++) {
+		const ch = low[i];
+		if (ch === "*") re += ".*";
+		else if (ch === "?") re += ".";
+		else if ("\\^$.|+()[]{}".includes(ch)) re += `\\${ch}`;
+		else re += ch;
+	}
+	re += "$";
+	const rx = new RegExp(re);
+	return rx.test(keyLow) || (!placeholder && rx.test(nameLow));
+}
+
 export function createCIService(
 	ctrl: ControllerContext,
 	ws: WorkspaceHelpers,
@@ -400,12 +432,13 @@ export function createCIService(
 				};
 			}
 			if (job.conclusion === "skipped") {
+				const title = job.skipReason ? `Skipped: ${job.skipReason}`.slice(0, 140) : "Skipped";
 				return {
 					status: "completed",
 					conclusion: "skipped",
 					commitState: "success",
-					title: "Skipped",
-					description: "Skipped",
+					title,
+					description: title,
 				};
 			}
 			if (job.conclusion === "cancelled") {
@@ -514,7 +547,15 @@ export function createCIService(
 				const dur = formatDurationShort(run.durationMs);
 				if (run.conclusion === "success") {
 					state = "success";
-					description = `All ${reportableJobs.length} jobs passed${dur ? ` in ${dur}` : ""}`;
+					const skippedCount = reportableJobs.filter((j) => j.conclusion === "skipped").length;
+					const passedCount = reportableJobs.length - skippedCount;
+					if (skippedCount > 0 && passedCount === 0) {
+						description = `All ${skippedCount} jobs skipped`;
+					} else if (skippedCount > 0) {
+						description = `${passedCount} passed, ${skippedCount} skipped${dur ? ` in ${dur}` : ""}`;
+					} else {
+						description = `All ${reportableJobs.length} jobs passed${dur ? ` in ${dur}` : ""}`;
+					}
 				} else if (run.conclusion === "cancelled") {
 					state = "error";
 					description = `Cancelled${dur ? ` after ${dur}` : ""}`;
@@ -860,6 +901,127 @@ export function createCIService(
 			}
 		}
 		return out;
+	}
+
+	function formatSkippedBy(rule: CIJobSkipRow): string {
+		if (rule.sessionId) return rule.sessionId;
+		if (rule.t3codeThreadId) return `thread:${rule.t3codeThreadId}`;
+		return rule.actor || "hotbed";
+	}
+
+	function formatSkipSummary(rule: CIJobSkipRow): string {
+		const whoParts: string[] = [];
+		if (rule.sessionId) whoParts.push(`session ${rule.sessionId}`);
+		if (rule.t3codeThreadId) whoParts.push(`thread ${rule.t3codeThreadId}`);
+		if (rule.actor && whoParts.length === 0) whoParts.push(rule.actor);
+		const who = whoParts.length > 0 ? ` (${whoParts.join(", ")})` : "";
+		return `Skipped as unnecessary${who}: ${rule.reason}`;
+	}
+
+	function ruleMatchesJob(
+		rule: CIJobSkipRow,
+		workflowName: string,
+		job: { id?: string; jobKey: string; name: string },
+		placeholder = false,
+	): boolean {
+		if (rule.workflowName && rule.workflowName.toLowerCase() !== workflowName.toLowerCase()) {
+			return false;
+		}
+		if (rule.allJobs) return true;
+		const selectors = parseJsonObject<string[]>(rule.jobSelectorsJson, []);
+		return selectors.some((sel) => matchesCIJobSelector(sel, job, placeholder));
+	}
+
+	function findMatchingSkipRule(
+		rules: readonly CIJobSkipRow[],
+		workflowName: string,
+		job: { id?: string; jobKey: string; name: string },
+		placeholder = false,
+	): CIJobSkipRow | undefined {
+		for (const rule of rules) {
+			if (ruleMatchesJob(rule, workflowName, job, placeholder)) {
+				return rule;
+			}
+		}
+		return undefined;
+	}
+
+	function toProtoSkip(row: CIJobSkipRow): CIJobSkip {
+		return create(CIJobSkipSchema, {
+			id: row.id,
+			project: row.project,
+			repo: row.repo,
+			sha: row.sha,
+			treeSha: row.treeSha,
+			workflowName: row.workflowName,
+			allJobs: Boolean(row.allJobs),
+			jobs: parseJsonObject<string[]>(row.jobSelectorsJson, []),
+			reason: row.reason,
+			actor: row.actor,
+			sessionId: row.sessionId,
+			t3codeThreadId: row.t3codeThreadId,
+			createdAt: BigInt(row.createdAt),
+		});
+	}
+
+	async function skipActiveJob(
+		run: CIRunRow,
+		job: CIJobRow,
+		rule: CIJobSkipRow,
+		nowMs: number,
+	): Promise<void> {
+		if (job.mergeGroup) {
+			const group = mergeGroup(job);
+			const others = currentMembers(ctrl.store.ci, job).filter((m) => m.id !== job.id);
+			if (others.length > 0 && group) {
+				const leader = ctrl.store.ci.getJob(group.members[0].jobId);
+				if (group.members[0].jobId === job.id || leader.status === "queued") {
+					splitChecks(ctrl.store.ci, others, `merge group member ${job.id} skipped`);
+				}
+			}
+		}
+		if (job.status === "running" && job.commandId) {
+			try {
+				await ws.stopCommandInternal(
+					create(StopCommandRequestSchema, {
+						id: job.commandId,
+						internal: true,
+						reason: `CI job skipped: ${rule.reason}`,
+					}),
+				);
+			} catch {
+				// best effort
+			}
+		}
+		if (job.workspaceId) {
+			try {
+				const wsRow = ctrl.store.workspaces.get(job.workspaceId);
+				await ctrl.releaseWorkspace(job.workspaceId);
+				if (wsRow.session && wsRow.session !== run.sessionId) {
+					await ctrl.endSession(wsRow.session, `CI job skipped: ${rule.reason}`);
+				}
+			} catch {
+				// best effort
+			}
+		}
+		retryAfter.delete(job.id);
+		ctrl.store.ci.updateJob(job.id, {
+			status: "completed",
+			conclusion: "skipped",
+			workspaceId: "",
+			commandId: "",
+			nodeId: "",
+			mergeGroup: "",
+			reusable: 0,
+			skipReason: rule.reason,
+			skippedBy: formatSkippedBy(rule),
+			skipId: rule.id,
+			summary: formatSkipSummary(rule),
+			startedAt: nowMs,
+			endedAt: nowMs,
+			durationMs: 0,
+			errorMsg: "",
+		});
 	}
 
 	function parseJsonObject<T>(raw: string, fallback: T): T {
@@ -1275,7 +1437,30 @@ export function createCIService(
 			});
 			if (group && currentMembers(ctrl.store.ci, job).length !== group.members.length)
 				throw new Error("merge group changed during placement");
+			if (
+				ctrl.store.ci.getJob?.(job.id)?.status &&
+				ctrl.store.ci.getJob(job.id).status !== "queued"
+			) {
+				throw new Error("CI job is no longer queued (skipped or cancelled during placement)");
+			}
 			const cmd = await ws.runCommandInternal(cmdReq);
+			if (
+				ctrl.store.ci.getJob?.(job.id)?.status &&
+				ctrl.store.ci.getJob(job.id).status !== "queued"
+			) {
+				try {
+					await ws.stopCommandInternal(
+						create(StopCommandRequestSchema, {
+							id: cmd.id,
+							internal: true,
+							reason: "CI job was skipped or cancelled during launch",
+						}),
+					);
+				} catch {
+					// best effort cleanup
+				}
+				throw new Error("CI job is no longer queued (skipped or cancelled during launch)");
+			}
 			if (group && !currentMembers(ctrl.store.ci, job).some((m) => m.id === job.id)) {
 				// Cancellation or a rerun won the race with placement.
 				throw new Error("merge group leader changed during launch");
@@ -1316,6 +1501,11 @@ export function createCIService(
 				} catch {
 					// best effort cleanup
 				}
+			}
+			// If the job was already skipped or cancelled while launching, preserve its completed state.
+			const latestJob = ctrl.store.ci.getJob?.(job.id);
+			if (latestJob?.status === "completed") {
+				return;
 			}
 			if (job.mergeGroup) {
 				const members = currentMembers(ctrl.store.ci, job);
@@ -1436,6 +1626,7 @@ export function createCIService(
 		for (const depKey of needs) {
 			const depLegs = allJobs.filter((j) => j.jobKey === depKey);
 			if (depLegs.length === 0) continue;
+			let depAllSkipped = true;
 			for (const leg of depLegs) {
 				if (leg.status !== "completed") {
 					return {
@@ -1445,13 +1636,17 @@ export function createCIService(
 						upstreamSkipped: false,
 					};
 				}
+				if (leg.conclusion !== "skipped") {
+					depAllSkipped = false;
+				}
 				if (leg.conclusion === "failure") {
 					upstreamFailed = true;
 				} else if (leg.conclusion === "cancelled") {
 					upstreamCancelled = true;
-				} else if (leg.conclusion === "skipped") {
-					upstreamSkipped = true;
 				}
+			}
+			if (depAllSkipped) {
+				upstreamSkipped = true;
 			}
 		}
 		return { ready: true, upstreamFailed, upstreamCancelled, upstreamSkipped };
@@ -1805,6 +2000,15 @@ export function createCIService(
 							const canReuseDynamic = Boolean(
 								!run.fresh && run.clean && job.reusable && FULL_SHA_RE.test(normSha),
 							);
+							const dynamicSkipRules =
+								!run.fresh && (FULL_SHA_RE.test(normSha) || FULL_SHA_RE.test(run.treeSha))
+									? (ctrl.store.ci.findMatchingSkips?.(
+											run.project,
+											run.repo,
+											normSha,
+											run.treeSha,
+										) ?? [])
+									: [];
 							const reusedSourceRuns = new Set<string>();
 							const expandNow = ctrl.now();
 							ctrl.store.ci.deleteJob(job.id);
@@ -1828,6 +2032,14 @@ export function createCIService(
 												run.treeSha || normSha,
 												legSpecHash,
 											)
+										: undefined;
+								const skippedByRule =
+									!reused && dynamicSkipRules.length > 0
+										? findMatchingSkipRule(dynamicSkipRules, run.workflowName, {
+												id: legId,
+												jobKey: job.jobKey,
+												name: displayName,
+											})
 										: undefined;
 								if (reused) {
 									reusedSourceRuns.add(reused.runId);
@@ -1858,9 +2070,47 @@ export function createCIService(
 										reusable: 1,
 										reusedFromJobId: reused.id,
 										reusedFromRunId: reused.runId,
+										skipReason: "",
+										skippedBy: "",
+										skipId: "",
 										startedAt: expandNow,
 										endedAt: expandNow,
 										durationMs: reused.durationMs,
+										errorMsg: "",
+									});
+								} else if (skippedByRule) {
+									ctrl.store.ci.upsertJob({
+										...job,
+										id: legId,
+										name: displayName,
+										status: "completed",
+										conclusion: "skipped",
+										runsOn: resolvedRunsOn,
+										matrixJson: JSON.stringify(mat),
+										workspaceId: "",
+										commandId: "",
+										nodeId: "",
+										outputsJson: "{}",
+										stepsJson: "[]",
+										annotationsJson: "[]",
+										summary: formatSkipSummary(skippedByRule),
+										logObjectKey: "",
+										logBytesRaw: 0,
+										logExpiresAt: 0,
+										keepWorkspace: 0,
+										githubCheckRunId: "",
+										specHash: legSpecHash,
+										sha: normSha || job.sha,
+										reusable: 0,
+										mergeGroup: "",
+										reusedFromJobId: "",
+										reusedFromRunId: "",
+										skipReason: skippedByRule.reason,
+										skippedBy: formatSkippedBy(skippedByRule),
+										skipId: skippedByRule.id,
+										startedAt: expandNow,
+										endedAt: expandNow,
+										durationMs: 0,
 										errorMsg: "",
 									});
 								} else {
@@ -2273,6 +2523,7 @@ export function createCIService(
 				running: number;
 				failed: number;
 				reused?: number;
+				skipped?: number;
 			};
 		},
 	): CIRun {
@@ -2305,6 +2556,7 @@ export function createCIService(
 			githubPrNumber: row.githubPrNumber,
 			clean: Boolean(row.clean),
 			jobsReused: meta?.counts?.reused ?? 0,
+			jobsSkipped: meta?.counts?.skipped ?? 0,
 		});
 	}
 
@@ -2368,6 +2620,9 @@ export function createCIService(
 			reusedFromJobId: row.reusedFromJobId,
 			reusedFromRunId: row.reusedFromRunId,
 			mergeGroup: mergeGroup(row),
+			skipReason: row.skipReason,
+			skippedBy: row.skippedBy,
+			skipId: row.skipId,
 		});
 	}
 
@@ -2451,6 +2706,7 @@ export function createCIService(
 			running: jobs.filter((j) => j.status === "running").length,
 			failed: jobs.filter((j) => j.conclusion === "failure").length,
 			reused: jobs.filter((j) => Boolean(j.reusedFromJobId)).length,
+			skipped: jobs.filter((j) => j.conclusion === "skipped").length,
 		};
 		const perf = create(CIPerfSummarySchema, {
 			wallClockMs: BigInt(wallMs),
@@ -2779,10 +3035,16 @@ export function createCIService(
 		ctrl.store.ci.insertRun(runRow);
 
 		const reusedSourceRuns = new Set<string>();
+		const skipRules =
+			!opts.fresh && (FULL_SHA_RE.test(normSha) || FULL_SHA_RE.test(treeSha))
+				? (ctrl.store.ci.findMatchingSkips?.(opts.project, opts.repo, normSha, treeSha) ?? [])
+				: [];
 		let totalJobs = 0;
 		let reusedJobs = 0;
+		let skippedJobs = 0;
 
-		// Materialize every DAG node and matrix cell, reusing prior passing results for the same clean SHA + specHash.
+		// Materialize every DAG node and matrix cell, reusing prior passing results for the same clean SHA + specHash
+		// and honoring thread/user skip rules (`hotbed ci skip`) for the commit or Git tree.
 		for (const jobKey of plan.jobOrder) {
 			if (!allowedKeys.has(jobKey)) continue;
 			const jDef = plan.jobs.get(jobKey)!;
@@ -2847,9 +3109,66 @@ export function createCIService(
 						reusable: 1,
 						reusedFromJobId: reused.id,
 						reusedFromRunId: reused.runId,
+						skipReason: "",
+						skippedBy: "",
+						skipId: "",
 						startedAt: nowMs,
 						endedAt: nowMs,
 						durationMs: reused.durationMs,
+						errorMsg: "",
+					});
+					continue;
+				}
+
+				const skippedByRule =
+					skipRules.length > 0
+						? findMatchingSkipRule(
+								skipRules,
+								plan.name,
+								{ id: jobId, jobKey, name: displayName },
+								jDef.hasDynamicMatrix,
+							)
+						: undefined;
+
+				if (skippedByRule) {
+					skippedJobs++;
+					ctrl.store.ci.upsertJob({
+						id: jobId,
+						runId,
+						jobKey,
+						name: displayName,
+						attempt: 1,
+						layer: jDef.layer,
+						status: "completed",
+						conclusion: "skipped",
+						runsOn: resolvedRunsOn,
+						needsJson: JSON.stringify(jDef.needs),
+						matrixJson: JSON.stringify(mat),
+						workspaceId: "",
+						commandId: "",
+						nodeId: "",
+						outputsJson: "{}",
+						stepsJson: "[]",
+						annotationsJson: "[]",
+						summary: formatSkipSummary(skippedByRule),
+						logObjectKey: "",
+						logBytesRaw: 0,
+						logExpiresAt: 0,
+						keepWorkspace: 0,
+						overridesJson: "{}",
+						githubCheckRunId: "",
+						specHash,
+						sha: normSha,
+						reusable: 0,
+						mergeGroup: "",
+						reusedFromJobId: "",
+						reusedFromRunId: "",
+						skipReason: skippedByRule.reason,
+						skippedBy: formatSkippedBy(skippedByRule),
+						skipId: skippedByRule.id,
+						startedAt: nowMs,
+						endedAt: nowMs,
+						durationMs: 0,
 						errorMsg: "",
 					});
 					continue;
@@ -2886,6 +3205,9 @@ export function createCIService(
 					mergeGroup: "",
 					reusedFromJobId: "",
 					reusedFromRunId: "",
+					skipReason: "",
+					skippedBy: "",
+					skipId: "",
 					startedAt: 0,
 					endedAt: 0,
 					durationMs: 0,
@@ -2894,8 +3216,8 @@ export function createCIService(
 			}
 		}
 
-		// If every job in the run was satisfied from the SHA ledger, complete immediately!
-		if (totalJobs > 0 && reusedJobs === totalJobs) {
+		// If every job in the run was satisfied from the SHA ledger or skip rules, complete immediately!
+		if (totalJobs > 0 && reusedJobs + skippedJobs === totalJobs) {
 			ctrl.store.ci.updateRun(runId, {
 				status: "completed",
 				conclusion: "success",
@@ -2906,7 +3228,13 @@ export function createCIService(
 			scheduleGitHubSync(completedRun);
 			if (completedRun.sessionId) {
 				try {
-					await ctrl.endSession(completedRun.sessionId, "CI run succeeded (reused by SHA)");
+					const endMsg =
+						skippedJobs === totalJobs
+							? "CI run completed (all jobs skipped)"
+							: skippedJobs > 0
+								? "CI run succeeded (reused & skipped)"
+								: "CI run succeeded (reused by SHA)";
+					await ctrl.endSession(completedRun.sessionId, endMsg);
 				} catch {
 					// best effort
 				}
@@ -2990,6 +3318,9 @@ export function createCIService(
 			mergeGroup: "",
 			reusedFromJobId: "",
 			reusedFromRunId: "",
+			skipReason: "",
+			skippedBy: "",
+			skipId: "",
 			startedAt: 0,
 			endedAt: 0,
 			durationMs: 0,
@@ -4337,6 +4668,219 @@ export function createCIService(
 				id: existing.id,
 				uninstalledFromGithub,
 			});
+		},
+
+		async skipCIJobs(req, ctx) {
+			const caller = getCaller(ctx.values);
+			const reason = req.reason.trim();
+			if (!reason) {
+				throw hotbedError(ErrorCode.InvalidArgs, "--reason is required when skipping CI jobs");
+			}
+			const selectors: string[] = [];
+			const seenSel = new Set<string>();
+			for (const raw of req.jobs) {
+				const s = raw.trim();
+				if (!s) continue;
+				const k = s.toLowerCase();
+				if (seenSel.has(k)) continue;
+				seenSel.add(k);
+				selectors.push(s);
+			}
+			if (req.allJobs && selectors.length > 0) {
+				throw hotbedError(ErrorCode.InvalidArgs, "cannot combine --all with --job");
+			}
+			if (!req.allJobs && selectors.length === 0) {
+				throw hotbedError(ErrorCode.InvalidArgs, "pass --all or at least one --job selector");
+			}
+
+			const runId = req.runId.trim();
+			const targetRun = runId ? ctrl.store.ci.getRun(runId) : undefined;
+			let project = "";
+			let repo = "";
+			let sha = req.sha.trim().toLowerCase();
+			let treeSha = req.treeSha.trim().toLowerCase();
+			let workflowName = req.workflow.trim();
+
+			if (targetRun) {
+				// A skip targeting an explicit --run always belongs to that run's project/repo,
+				// never an unrelated ambient HOTBED_PROJECT/HOTBED_REPO from the caller's shell.
+				project = targetRun.project;
+				repo = targetRun.repo || req.repo.trim();
+				if (!sha) sha = targetRun.sha;
+				if (!treeSha) treeSha = targetRun.treeSha;
+				if (!workflowName) workflowName = targetRun.workflowName;
+			} else {
+				const resolved = resolveProjectAndRepo(
+					req.project,
+					req.repo,
+					req.sessionId,
+					req.checkoutRemote,
+				);
+				project = resolved.project;
+				repo = resolved.repo;
+			}
+
+			if (sha && !FULL_SHA_RE.test(sha)) {
+				throw hotbedError(
+					ErrorCode.InvalidArgs,
+					`sha "${req.sha}" must be a full 40-character hex commit SHA`,
+				);
+			}
+			if (treeSha && !FULL_SHA_RE.test(treeSha)) {
+				throw hotbedError(
+					ErrorCode.InvalidArgs,
+					`tree_sha "${req.treeSha}" must be a full 40-character hex Git tree SHA`,
+				);
+			}
+			if (!targetRun && !sha && !treeSha) {
+				throw hotbedError(
+					ErrorCode.InvalidArgs,
+					"sha, tree_sha, or --run is required (run inside a clean git checkout or pass --sha / --run)",
+				);
+			}
+			if (workflowName) {
+				const reg = ctrl.store.ci.tryGetWorkflow(project, workflowName);
+				if (reg) workflowName = reg.workflowName;
+			}
+
+			const sessionId = req.sessionId.trim();
+			const t3codeThreadId = sessionId
+				? (ctrl.store.sessions.tryGet(sessionId)?.t3codeThreadId ?? "")
+				: "";
+
+			const nowMs = ctrl.now();
+			const rule: CIJobSkipRow = {
+				id: `ciskip-${randomHex(4)}`,
+				project,
+				repo,
+				sha,
+				treeSha,
+				workflowName,
+				allJobs: req.allJobs ? 1 : 0,
+				jobSelectorsJson: JSON.stringify(selectors),
+				reason,
+				actor: caller.login || "hotbed",
+				sessionId,
+				t3codeThreadId,
+				createdAt: nowMs,
+			};
+
+			// When targeting an explicit --run, fail hard on typos if nothing in that run matches
+			// and there are no unexpanded dynamic matrix placeholders that could match later.
+			if (targetRun && !req.allJobs) {
+				let targetPlan: ParsedWorkflow | null = null;
+				try {
+					targetPlan = parseWorkflowPlan(targetRun.workflowYaml, targetRun.workflowName);
+				} catch {
+					targetPlan = null;
+				}
+				const targetJobs = ctrl.store.ci.listJobs(targetRun.id);
+				const hasDynamicPlaceholder = targetJobs.some(
+					(j) =>
+						j.status === "queued" &&
+						isUnexpandedDynamicMatrixPlaceholder(targetPlan, targetRun.id, j),
+				);
+				const anyMatch = targetJobs.some((j) =>
+					ruleMatchesJob(
+						rule,
+						targetRun.workflowName,
+						j,
+						isUnexpandedDynamicMatrixPlaceholder(targetPlan, targetRun.id, j),
+					),
+				);
+				if (!anyMatch && !hasDynamicPlaceholder) {
+					const avail = [
+						...new Set(
+							targetJobs.map((j) => (j.name !== j.jobKey ? `${j.jobKey} (${j.name})` : j.jobKey)),
+						),
+					];
+					throw hotbedError(
+						ErrorCode.InvalidArgs,
+						`no job in run "${targetRun.id}" matched ${selectors.join(", ")} (available: ${avail.join(", ")})`,
+					);
+				}
+			}
+
+			ctrl.store.ci.insertSkip(rule);
+
+			// Apply immediately to the targeted run (if active) and any active runs matching this commit/tree.
+			const runsById = new Map<string, CIRunRow>();
+			if (targetRun && targetRun.status === "running") {
+				runsById.set(targetRun.id, targetRun);
+			}
+			if (sha || treeSha) {
+				for (const r of ctrl.store.ci.activeRuns()) {
+					if (r.fresh) continue;
+					if (r.project !== project) continue;
+					if (repo && r.repo && r.repo !== repo) continue;
+					if (workflowName && r.workflowName.toLowerCase() !== workflowName.toLowerCase()) {
+						continue;
+					}
+					const sourceMatch = (sha && r.sha === sha) || (treeSha && r.treeSha === treeSha);
+					if (sourceMatch) runsById.set(r.id, r);
+				}
+			}
+
+			const skippedJobIds: string[] = [];
+			const affectedRunIds: string[] = [];
+			for (const run of runsById.values()) {
+				let runPlan: ParsedWorkflow | null = null;
+				try {
+					runPlan = parseWorkflowPlan(run.workflowYaml, run.workflowName);
+				} catch {
+					runPlan = null;
+				}
+				const jobs = ctrl.store.ci.listJobs(run.id);
+				const runSkipped: string[] = [];
+				for (const job of jobs) {
+					if (job.status !== "queued" && job.status !== "running") continue;
+					const placeholder = isUnexpandedDynamicMatrixPlaceholder(runPlan, run.id, job);
+					if (!ruleMatchesJob(rule, run.workflowName, job, placeholder)) continue;
+					await skipActiveJob(run, job, rule, nowMs);
+					runSkipped.push(job.id);
+					skippedJobIds.push(job.id);
+				}
+				if (runSkipped.length > 0) {
+					affectedRunIds.push(run.id);
+					const stillActive = await settleRun(ctrl.store.ci.getRun(run.id));
+					scheduleGitHubSync(ctrl.store.ci.getRun(run.id), runSkipped);
+					if (stillActive && run.repo && ctrl.store.fleet.list().length > 0) {
+						dispatchRun(ctrl.store.ci.getRun(run.id));
+					}
+				}
+			}
+
+			return create(SkipCIJobsResponseSchema, {
+				skip: toProtoSkip(rule),
+				skippedJobIds,
+				affectedRunIds,
+			});
+		},
+
+		listCISkips(req) {
+			const project = req.all
+				? ""
+				: listedProject(ctrl, {
+						scope: req.project ? { case: "project", value: req.project } : { case: undefined },
+						sessionId: req.sessionId,
+						remote: req.checkoutRemote,
+					});
+			const rows = ctrl.store.ci.listSkips(project, req.limit, req.sha);
+			return create(ListCISkipsResponseSchema, {
+				skips: rows.map(toProtoSkip),
+			});
+		},
+
+		deleteCISkip(req) {
+			const id = req.id.trim();
+			if (!id) {
+				throw hotbedError(ErrorCode.InvalidArgs, "skip ID is required");
+			}
+			const deleted = ctrl.store.ci.deleteSkip(id);
+			if (!deleted) {
+				throw hotbedError(ErrorCode.NotFound, `CI skip "${id}" not found`);
+			}
+			return create(DeleteCISkipResponseSchema, { id });
 		},
 	};
 
