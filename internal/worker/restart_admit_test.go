@@ -26,6 +26,26 @@ func waitWorkspaceIdle(t *testing.T, ctx context.Context, eng *Engine, wsID stri
 	t.Fatalf("workspace %s never became idle (restartHold=%+v)", wsID, eng.restartHold())
 }
 
+func waitCommandDone(t *testing.T, ctx context.Context, eng *Engine, cmdID string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		eng.step(ctx)
+		c, ok := eng.Command(cmdID)
+		if ok {
+			switch c.GetState() {
+			case pb.CommandState_COMMAND_STATE_SUCCEEDED,
+				pb.CommandState_COMMAND_STATE_FAILED,
+				pb.CommandState_COMMAND_STATE_CANCELLED:
+				return
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	c, _ := eng.Command(cmdID)
+	t.Fatalf("command %s never reached terminal state (state=%v)", cmdID, c.GetState())
+}
+
 type cancelOnStartUnits struct {
 	fake.Units
 	starts   atomic.Int32
@@ -112,6 +132,8 @@ func TestAdmitLeavesCommandQueuedOnWorkerShutdown(t *testing.T) {
 	if got.GetState() != pb.CommandState_COMMAND_STATE_RUNNING {
 		t.Fatalf("state after retry admit = %v (reason=%q), want RUNNING", got.GetState(), got.GetReason())
 	}
+	// Let the detached fake unit finish writing its log before TempDir cleanup.
+	waitCommandDone(t, ctx, eng, cmd.GetId())
 }
 
 // Regression test for board #16091: once tryBeginRestart commits to restarting,
@@ -179,4 +201,6 @@ func TestBeginRestartBlocksNewAdmitAtomically(t *testing.T) {
 	if got.GetState() != pb.CommandState_COMMAND_STATE_RUNNING {
 		t.Fatalf("state after cancelRestart = %v, want RUNNING", got.GetState())
 	}
+	// Let the detached fake unit finish writing its log before TempDir cleanup.
+	waitCommandDone(t, ctx, eng, cmd.GetId())
 }

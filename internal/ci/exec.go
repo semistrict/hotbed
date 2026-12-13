@@ -269,6 +269,7 @@ func ExecuteJob(ctx context.Context, spec JobSpec, stdout, stderr io.Writer) Job
 	actionDir := filepath.Join(workDir, ".hotbed", "ci-actions")
 	toolCacheDir := filepath.Join(workDir, ".hotbed", "ci-tool-cache")
 	_ = os.MkdirAll(toolCacheDir, 0o755)
+	seedToolCacheFromPath(ctx, toolCacheDir)
 
 	needsMap := map[string]any{}
 	for dep, nc := range spec.Needs {
@@ -2175,4 +2176,96 @@ func runnerArch() string {
 	default:
 		return strings.ToUpper(runtime.GOARCH)
 	}
+}
+
+// seedToolCacheFromPath populates RUNNER_TOOL_CACHE with symlinks to Go and
+// self-contained Node installations already present on PATH (e.g. from a
+// Hotbed VM base setup step), so actions/setup-go and actions/setup-node get
+// instant local tool-cache hits instead of re-downloading tarballs every job.
+func seedToolCacheFromPath(ctx context.Context, toolCacheDir string) {
+	arch := strings.ToLower(runnerArch())
+	seedToolCacheGo(ctx, toolCacheDir, arch)
+	seedToolCacheNode(ctx, toolCacheDir, arch)
+}
+
+func seedToolCacheEntry(toolCacheDir, tool, version, arch, targetDir string) {
+	if tool == "" || version == "" || arch == "" || targetDir == "" {
+		return
+	}
+	// Normalize two-part versions like "1.27" -> "1.27.0" for @actions/tool-cache semver matching.
+	if strings.Count(version, ".") == 1 {
+		version += ".0"
+	}
+	verDir := filepath.Join(toolCacheDir, tool, version)
+	linkPath := filepath.Join(verDir, arch)
+	completePath := filepath.Join(verDir, arch+".complete")
+	if _, err := os.Lstat(linkPath); err == nil {
+		return
+	}
+	if err := os.MkdirAll(verDir, 0o755); err != nil {
+		return
+	}
+	if err := os.Symlink(targetDir, linkPath); err != nil {
+		return
+	}
+	_ = os.WriteFile(completePath, nil, 0o644)
+}
+
+func seedToolCacheGo(ctx context.Context, toolCacheDir, arch string) {
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		return
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(probeCtx, goBin, "env", "GOVERSION", "GOROOT").Output()
+	if err != nil {
+		return
+	}
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	if len(lines) < 2 {
+		return
+	}
+	goversion := strings.TrimSpace(lines[0])
+	goroot := strings.TrimSpace(lines[1])
+	if !strings.HasPrefix(goversion, "go") || goroot == "" {
+		return
+	}
+	ver := strings.TrimPrefix(goversion, "go")
+	if _, err := os.Stat(filepath.Join(goroot, "bin", "go")); err != nil {
+		return
+	}
+	seedToolCacheEntry(toolCacheDir, "go", ver, arch, goroot)
+}
+
+func seedToolCacheNode(ctx context.Context, toolCacheDir, arch string) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		return
+	}
+	realNode, err := filepath.EvalSymlinks(nodeBin)
+	if err != nil {
+		return
+	}
+	binDir := filepath.Dir(realNode)
+	if filepath.Base(binDir) != "bin" {
+		return
+	}
+	prefix := filepath.Dir(binDir)
+	// Only seed self-contained prefixes (e.g. /work/.hotbed/node), never system trees.
+	switch prefix {
+	case "/", "/usr", "/usr/local", "/opt/homebrew":
+		return
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(probeCtx, realNode, "-v").Output()
+	if err != nil {
+		return
+	}
+	ver := strings.TrimPrefix(strings.TrimSpace(string(out)), "v")
+	if ver == "" {
+		return
+	}
+	seedToolCacheEntry(toolCacheDir, "node", ver, arch, prefix)
 }

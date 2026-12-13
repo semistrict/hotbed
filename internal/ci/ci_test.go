@@ -1233,3 +1233,50 @@ jobs:
 		t.Errorf("merge conflict output missing merge failure message:\n%s", combined)
 	}
 }
+
+func TestSeedToolCacheFromPath(t *testing.T) {
+	toolCacheDir := t.TempDir()
+	seedToolCacheFromPath(t.Context(), toolCacheDir)
+
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go not on PATH")
+	}
+	out, err := exec.Command(goBin, "env", "GOVERSION", "GOROOT").Output()
+	if err != nil {
+		t.Fatalf("go env: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	ver := strings.TrimPrefix(strings.TrimSpace(lines[0]), "go")
+	if strings.Count(ver, ".") == 1 {
+		ver += ".0"
+	}
+	goroot := strings.TrimSpace(lines[1])
+	arch := strings.ToLower(runnerArch())
+
+	linkPath := filepath.Join(toolCacheDir, "go", ver, arch)
+	target, err := os.Readlink(linkPath)
+	if err != nil {
+		t.Fatalf("expected seeded go symlink at %s: %v", linkPath, err)
+	}
+	if target != goroot {
+		t.Errorf("go symlink target = %q, want %q", target, goroot)
+	}
+	if _, err := os.Stat(filepath.Join(toolCacheDir, "go", ver, arch+".complete")); err != nil {
+		t.Errorf("expected .complete marker for seeded go: %v", err)
+	}
+
+	// Two-part version normalization and non-clobber check.
+	fakeTarget := t.TempDir()
+	seedToolCacheEntry(toolCacheDir, "custom", "1.27", arch, fakeTarget)
+	got, err := os.Readlink(filepath.Join(toolCacheDir, "custom", "1.27.0", arch))
+	if err != nil || got != fakeTarget {
+		t.Fatalf("normalized entry = %q (err=%v), want %q", got, err, fakeTarget)
+	}
+	otherTarget := t.TempDir()
+	seedToolCacheEntry(toolCacheDir, "custom", "1.27", arch, otherTarget)
+	gotAfter, _ := os.Readlink(filepath.Join(toolCacheDir, "custom", "1.27.0", arch))
+	if gotAfter != fakeTarget {
+		t.Errorf("existing entry was clobbered: got %q, want %q", gotAfter, fakeTarget)
+	}
+}
