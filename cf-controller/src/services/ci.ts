@@ -30,7 +30,7 @@ import {
 	gzipBytes,
 	sweepCIObjects,
 } from "../ci-gc.ts";
-import { signCIArtifactToken } from "../ci-artifacts-route.ts";
+import { signCIArtifactToken, signCICacheToken } from "../ci-artifacts-route.ts";
 import { currentMembers, mergeGroup, reserveCheck, splitChecks } from "../ci-merge.ts";
 import { estimateRunTiming, medianDurationMs } from "../ci-timing.ts";
 import {
@@ -1140,6 +1140,8 @@ export function createCIService(
 
 			let artifactBaseURL = "";
 			let artifactToken = "";
+			let cacheBaseURL = "";
+			let cacheToken = "";
 			if (gcBucket && artifactSecret) {
 				const origin = (ctrl.store.meta.get("public_origin") ?? "").replace(/\/+$/, "");
 				if (origin) {
@@ -1151,6 +1153,18 @@ export function createCIService(
 						safeRun,
 						ctrl.now() + 24 * 3600_000,
 					);
+					if (run.project) {
+						const cacheScope = `${sanitizeKey(run.project)}-trusted`;
+						const cacheWritable = runEnv.GITHUB_PR_IS_FORK !== "true";
+						cacheBaseURL = `${origin}/ci-cache/${ctrl.clusterId}/${cacheScope}`;
+						cacheToken = await signCICacheToken(
+							artifactSecret,
+							ctrl.clusterId,
+							cacheScope,
+							cacheWritable,
+							ctrl.now() + 24 * 3600_000,
+						);
+					}
 				}
 			}
 
@@ -1176,6 +1190,7 @@ export function createCIService(
 				extra_env: { ...runEnv, ...overrides.extraEnv },
 				step_overrides: overrides.stepOverrides ?? {},
 				...(githubToken ? { secrets: { GITHUB_TOKEN: githubToken } } : {}),
+				...(cacheBaseURL ? { cache_base_url: cacheBaseURL, cache_token: cacheToken } : {}),
 				...(artifactBaseURL
 					? {
 							artifact_base_url: artifactBaseURL,

@@ -71,6 +71,8 @@ type JobSpec struct {
 	Secrets         map[string]string       `json:"secrets,omitempty"`
 	WorkDir         string                  `json:"work_dir,omitempty"`
 	CacheDir        string                  `json:"cache_dir,omitempty"`
+	CacheBaseURL    string                  `json:"cache_base_url,omitempty"`
+	CacheToken      string                  `json:"cache_token,omitempty"`
 	ArtifactsDir    string                  `json:"artifacts_dir,omitempty"`
 	ArtifactBaseURL string                  `json:"artifact_base_url,omitempty"`
 	ArtifactToken   string                  `json:"artifact_token,omitempty"`
@@ -337,6 +339,9 @@ func ExecuteJob(ctx context.Context, spec JobSpec, stdout, stderr io.Writer) Job
 	}
 	if spec.ArtifactToken != "" {
 		jr.masker.Add(spec.ArtifactToken)
+	}
+	if spec.CacheToken != "" {
+		jr.masker.Add(spec.CacheToken)
 	}
 
 	for _, layer := range []map[string]string{wf.Env, jobDef.Env, spec.ExtraEnv} {
@@ -617,9 +622,15 @@ func (jr *jobRunner) tryBuiltin(ctx context.Context, uses string, with, stepEnv,
 
 		exact := false
 		if doRestore && key != "" {
-			matched, isExact := jr.restoreLocalCache(ctx, key, restoreKeys, paths)
-			exact = isExact
-			if isExact {
+			matched, isExact, rerr := jr.restoreCache(ctx, key, restoreKeys, paths)
+			if rerr != nil {
+				msg := fmt.Sprintf("cache restore failed for %q: %v", key, rerr)
+				jr.anns = append(jr.anns, Annotation{Level: "warning", Message: msg})
+				jr.printf("[hotbed/ci/cache] WARNING: %s\n", msg)
+				jr.printf("::warning::%s\n", msg)
+				outputs["cache-hit"] = "false"
+			} else if isExact {
+				exact = true
 				outputs["cache-hit"] = "true"
 				outputs["cache-matched-key"] = matched
 				jr.printf("[hotbed/ci/cache] EXACT HIT %q\n", matched)
@@ -633,13 +644,22 @@ func (jr *jobRunner) tryBuiltin(ctx context.Context, uses string, with, stepEnv,
 			}
 		}
 		if doSave && !doRestore {
-			return true, jr.saveLocalCache(ctx, key, paths)
+			return true, jr.saveCache(ctx, key, paths)
 		}
 		if doSave && !exact && key != "" && len(paths) > 0 {
 			k, ps := key, append([]string(nil), paths...)
 			jr.postHooks = append(jr.postHooks, func(pctx context.Context) error {
 				if jr.jobStatus == "success" {
-					_ = jr.saveLocalCache(pctx, k, ps)
+					if serr := jr.saveCache(pctx, k, ps); serr != nil {
+						if errors.Is(serr, errCacheReadOnly) {
+							jr.printf("[hotbed/ci/cache] skipping save for %q: read-only cache scope\n", k)
+							return nil
+						}
+						msg := fmt.Sprintf("cache save failed for %q: %v", k, serr)
+						jr.anns = append(jr.anns, Annotation{Level: "warning", Message: msg})
+						jr.printf("[hotbed/ci/cache] WARNING: %s\n", msg)
+						jr.printf("::warning::%s\n", msg)
+					}
 				}
 				return nil
 			})
@@ -719,40 +739,113 @@ func (jr *jobRunner) tryBuiltin(ctx context.Context, uses string, with, stepEnv,
 	return false, nil
 }
 
-func (jr *jobRunner) restoreLocalCache(ctx context.Context, primary string, restoreKeys, paths []string) (string, bool) {
+func (jr *jobRunner) restoreCache(ctx context.Context, primary string, restoreKeys, paths []string) (string, bool, error) {
+	if jr.spec.CacheBaseURL != "" && jr.spec.CacheToken != "" {
+		stage, err := os.MkdirTemp(jr.tempDir, "cache-restore-*")
+		if err != nil {
+			return "", false, fmt.Errorf("create cache restore dir: %w", err)
+		}
+		defer func() { _ = os.RemoveAll(stage) }()
+
+		matched, isExact, err := downloadRemoteCache(ctx, jr.spec.CacheBaseURL, jr.spec.CacheToken, primary, restoreKeys, stage)
+		if err != nil || matched == "" {
+			return "", false, err
+		}
+		if err := jr.applyStagedCache(ctx, stage, paths); err != nil {
+			return "", false, err
+		}
+		return matched, isExact, nil
+	}
+	return jr.restoreLocalCache(ctx, primary, restoreKeys, paths)
+}
+
+func (jr *jobRunner) applyStagedCache(ctx context.Context, base string, paths []string) error {
+	for pi, p := range paths {
+		src := filepath.Join(base, fmt.Sprintf("p%d", pi))
+		if _, err := os.Stat(src); err == nil {
+			dst := resolveDir(jr.workDir, p)
+			if err := os.RemoveAll(dst); err != nil {
+				return fmt.Errorf("clear cache target %q: %w", dst, err)
+			}
+			if err := copyTreeCoW(ctx, src, dst); err != nil {
+				return fmt.Errorf("copy restored cache into %q: %w", dst, err)
+			}
+		}
+	}
+	return nil
+}
+
+func (jr *jobRunner) restoreLocalCache(ctx context.Context, primary string, restoreKeys, paths []string) (string, bool, error) {
 	candidates := append([]string{primary}, restoreKeys...)
 	entries, err := os.ReadDir(jr.cacheDir)
 	if err != nil {
-		return "", false
+		if errors.Is(err, os.ErrNotExist) {
+			return "", false, nil
+		}
+		return "", false, err
 	}
 	for i, cand := range candidates {
-		safe := sanitizeKey(cand)
+		safe := sanitizeCacheKey(cand)
 		for _, e := range entries {
 			if !e.IsDir() {
 				continue
 			}
 			if (i == 0 && e.Name() == safe) || (i > 0 && strings.HasPrefix(e.Name(), safe)) {
 				base := filepath.Join(jr.cacheDir, e.Name())
-				for pi, p := range paths {
-					src := filepath.Join(base, fmt.Sprintf("p%d", pi))
-					if _, err := os.Stat(src); err == nil {
-						dst := resolveDir(jr.workDir, p)
-						_ = os.RemoveAll(dst)
-						_ = copyTreeCoW(ctx, src, dst)
-					}
+				if err := jr.applyStagedCache(ctx, base, paths); err != nil {
+					return "", false, err
 				}
-				return cand, i == 0
+				return cand, i == 0, nil
 			}
 		}
 	}
-	return "", false
+	return "", false, nil
+}
+
+func (jr *jobRunner) saveCache(ctx context.Context, key string, paths []string) error {
+	if key == "" || len(paths) == 0 {
+		return nil
+	}
+	if jr.spec.CacheBaseURL != "" && jr.spec.CacheToken != "" {
+		stage, err := os.MkdirTemp(jr.tempDir, "cache-save-*")
+		if err != nil {
+			return fmt.Errorf("create cache save staging dir: %w", err)
+		}
+		defer func() { _ = os.RemoveAll(stage) }()
+
+		copied := 0
+		for i, p := range paths {
+			src := resolveDir(jr.workDir, p)
+			if _, err := os.Stat(src); err == nil {
+				if err := copyTreeCoW(ctx, src, filepath.Join(stage, fmt.Sprintf("p%d", i))); err != nil {
+					return fmt.Errorf("stage cache path %q: %w", src, err)
+				}
+				copied++
+			}
+		}
+		if copied == 0 {
+			jr.printf("[hotbed/ci/cache] skipping save for %q: no matching paths exist\n", key)
+			return nil
+		}
+		nbytes, alreadyExists, err := uploadRemoteCache(ctx, jr.spec.CacheBaseURL, jr.spec.CacheToken, key, stage)
+		if err != nil {
+			return err
+		}
+		if alreadyExists {
+			jr.printf("[hotbed/ci/cache] key %q already exists in controller R2; skipping upload\n", key)
+		} else {
+			jr.printf("[hotbed/ci/cache] saved %q (%d bytes) -> controller R2\n", key, nbytes)
+		}
+		return nil
+	}
+	return jr.saveLocalCache(ctx, key, paths)
 }
 
 func (jr *jobRunner) saveLocalCache(ctx context.Context, key string, paths []string) error {
 	if key == "" || len(paths) == 0 {
 		return nil
 	}
-	dest := filepath.Join(jr.cacheDir, sanitizeKey(key))
+	dest := filepath.Join(jr.cacheDir, sanitizeCacheKey(key))
 	if _, err := os.Stat(dest); err == nil {
 		return nil
 	}
@@ -770,7 +863,11 @@ func (jr *jobRunner) saveLocalCache(ctx context.Context, key string, paths []str
 			}
 		}
 	}
-	return os.Rename(tmp, dest)
+	if err := os.Rename(tmp, dest); err != nil {
+		return err
+	}
+	jr.printf("[hotbed/ci/cache] saved %q -> %s\n", key, dest)
+	return nil
 }
 
 func (jr *jobRunner) runUsesAction(ctx context.Context, uses string, with, stepEnv map[string]string, sf *StepFiles, stepOutputs map[string]string) error {

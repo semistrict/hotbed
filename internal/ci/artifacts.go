@@ -4,7 +4,10 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -490,6 +493,262 @@ func downloadRemoteArtifact(ctx context.Context, baseURL, token, artName, destDi
 		return fmt.Errorf("extract artifact %q: %w", artName, err)
 	}
 	return nil
+}
+
+var errCacheReadOnly = errors.New("CI cache scope is read-only")
+
+// sanitizeCacheKey turns an arbitrary actions/cache key into a URL/R2-safe
+// segment of at most 200 characters, preserving prefixes for restore-keys.
+func sanitizeCacheKey(raw string) string {
+	var b strings.Builder
+	for _, r := range raw {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	s := strings.Trim(b.String(), ".")
+	if s == "" {
+		return "cache"
+	}
+	if len(s) <= 200 {
+		return s
+	}
+	sum := sha256.Sum256([]byte(raw))
+	return s[:183] + "-" + hex.EncodeToString(sum[:8])
+}
+
+// uploadRemoteCache packages dirPath into a temporary tar archive and uploads
+// it to the controller's project/trust-scoped R2 cache route (using multipart
+// upload when the archive exceeds ciArtifactSinglePutMax).
+func uploadRemoteCache(ctx context.Context, baseURL, token, rawKey, dirPath string) (int64, bool, error) {
+	return uploadRemoteCacheWithLimit(ctx, baseURL, token, rawKey, dirPath, ciArtifactSinglePutMax, ciArtifactMultipartPart)
+}
+
+func uploadRemoteCacheWithLimit(ctx context.Context, baseURL, token, rawKey, dirPath string, singlePutMax, partSize int64) (int64, bool, error) {
+	tmpFile, err := os.CreateTemp("", "hotbed-ci-cache-*.tar")
+	if err != nil {
+		return 0, false, fmt.Errorf("create temp cache archive: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	defer func() {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+	}()
+
+	if err := writeDirTar(tmpFile, dirPath); err != nil {
+		return 0, false, fmt.Errorf("archive cache %q: %w", rawKey, err)
+	}
+	fi, err := tmpFile.Stat()
+	if err != nil {
+		return 0, false, fmt.Errorf("stat cache archive: %w", err)
+	}
+	size := fi.Size()
+
+	safeKey := sanitizeCacheKey(rawKey)
+	endpoint := strings.TrimRight(baseURL, "/") + "/" + url.PathEscape(safeKey)
+	client := &http.Client{Timeout: 15 * time.Minute}
+
+	if size <= singlePutMax {
+		if _, err := tmpFile.Seek(0, io.SeekStart); err != nil {
+			return 0, false, err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPut, endpoint, tmpFile)
+		if err != nil {
+			return 0, false, err
+		}
+		req.ContentLength = size
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/x-tar")
+		req.Header.Set("X-Hotbed-Cache-Key", rawKey)
+		resp, err := client.Do(req)
+		if err != nil {
+			return 0, false, fmt.Errorf("upload cache %q: %w", rawKey, err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		if resp.StatusCode == http.StatusForbidden {
+			return 0, false, errCacheReadOnly
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return 0, false, fmt.Errorf("upload cache %q: HTTP %d: %s", rawKey, resp.StatusCode, strings.TrimSpace(string(body)))
+		}
+		var meta struct {
+			AlreadyExists bool `json:"alreadyExists"`
+		}
+		_ = json.Unmarshal(body, &meta)
+		return size, meta.AlreadyExists, nil
+	}
+
+	// Multipart upload for large caches (e.g. Bazel disk caches > 50 MiB).
+	startReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint+"?uploads", nil)
+	if err != nil {
+		return 0, false, err
+	}
+	startReq.Header.Set("Authorization", "Bearer "+token)
+	startReq.Header.Set("X-Hotbed-Cache-Key", rawKey)
+	startResp, err := client.Do(startReq)
+	if err != nil {
+		return 0, false, fmt.Errorf("start multipart cache %q: %w", rawKey, err)
+	}
+	startBody, _ := io.ReadAll(io.LimitReader(startResp.Body, 4096))
+	startResp.Body.Close()
+	if startResp.StatusCode == http.StatusForbidden {
+		return 0, false, errCacheReadOnly
+	}
+	if startResp.StatusCode < 200 || startResp.StatusCode >= 300 {
+		return 0, false, fmt.Errorf("start multipart cache %q: HTTP %d: %s", rawKey, startResp.StatusCode, strings.TrimSpace(string(startBody)))
+	}
+	var started struct {
+		UploadID      string `json:"uploadId"`
+		AlreadyExists bool   `json:"alreadyExists"`
+	}
+	if err := json.Unmarshal(startBody, &started); err != nil {
+		return 0, false, fmt.Errorf("start multipart cache %q: invalid response %q", rawKey, string(startBody))
+	}
+	if started.AlreadyExists {
+		return size, true, nil
+	}
+	if started.UploadID == "" {
+		return 0, false, fmt.Errorf("start multipart cache %q: missing uploadId in %q", rawKey, string(startBody))
+	}
+
+	abort := func() {
+		abortCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		abortReq, rerr := http.NewRequestWithContext(abortCtx, http.MethodDelete, endpoint+"?uploadId="+url.QueryEscape(started.UploadID), nil)
+		if rerr == nil {
+			abortReq.Header.Set("Authorization", "Bearer "+token)
+			if resp, derr := client.Do(abortReq); derr == nil {
+				resp.Body.Close()
+			}
+		}
+	}
+
+	type completedPart struct {
+		PartNumber int    `json:"partNumber"`
+		ETag       string `json:"etag"`
+	}
+	var parts []completedPart
+	partNum := 1
+	for offset := int64(0); offset < size; offset += partSize {
+		chunkLen := min(partSize, size-offset)
+		partURL := fmt.Sprintf("%s?uploadId=%s&partNumber=%d", endpoint, url.QueryEscape(started.UploadID), partNum)
+		sr := io.NewSectionReader(tmpFile, offset, chunkLen)
+		partReq, err := http.NewRequestWithContext(ctx, http.MethodPut, partURL, sr)
+		if err != nil {
+			abort()
+			return 0, false, err
+		}
+		partReq.ContentLength = chunkLen
+		partReq.Header.Set("Authorization", "Bearer "+token)
+		partReq.Header.Set("Content-Type", "application/octet-stream")
+		partResp, err := client.Do(partReq)
+		if err != nil {
+			abort()
+			return 0, false, fmt.Errorf("upload cache %q part %d: %w", rawKey, partNum, err)
+		}
+		partBody, _ := io.ReadAll(io.LimitReader(partResp.Body, 4096))
+		partResp.Body.Close()
+		if partResp.StatusCode < 200 || partResp.StatusCode >= 300 {
+			abort()
+			return 0, false, fmt.Errorf("upload cache %q part %d: HTTP %d: %s", rawKey, partNum, partResp.StatusCode, strings.TrimSpace(string(partBody)))
+		}
+		var up struct {
+			ETag string `json:"etag"`
+		}
+		if err := json.Unmarshal(partBody, &up); err != nil || up.ETag == "" {
+			abort()
+			return 0, false, fmt.Errorf("upload cache %q part %d: missing etag in %q", rawKey, partNum, string(partBody))
+		}
+		parts = append(parts, completedPart{PartNumber: partNum, ETag: up.ETag})
+		partNum++
+	}
+
+	compPayload, err := json.Marshal(map[string]any{"parts": parts})
+	if err != nil {
+		abort()
+		return 0, false, err
+	}
+	compReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint+"?uploadId="+url.QueryEscape(started.UploadID), bytes.NewReader(compPayload))
+	if err != nil {
+		abort()
+		return 0, false, err
+	}
+	compReq.Header.Set("Authorization", "Bearer "+token)
+	compReq.Header.Set("Content-Type", "application/json")
+	compResp, err := client.Do(compReq)
+	if err != nil {
+		abort()
+		return 0, false, fmt.Errorf("complete multipart cache %q: %w", rawKey, err)
+	}
+	compBody, _ := io.ReadAll(io.LimitReader(compResp.Body, 4096))
+	compResp.Body.Close()
+	if compResp.StatusCode < 200 || compResp.StatusCode >= 300 {
+		abort()
+		return 0, false, fmt.Errorf("complete multipart cache %q: HTTP %d: %s", rawKey, compResp.StatusCode, strings.TrimSpace(string(compBody)))
+	}
+	return size, false, nil
+}
+
+// downloadRemoteCache tries an exact key lookup on the controller's R2 cache
+// route, then each restore-keys prefix in order, extracting the matched tar
+// archive safely into destDir. Returns ("", false, nil) on clean cache miss.
+func downloadRemoteCache(ctx context.Context, baseURL, token, rawKey string, restoreKeys []string, destDir string) (string, bool, error) {
+	client := &http.Client{Timeout: 15 * time.Minute}
+	tryFetch := func(endpoint, fallbackKey string) (string, bool, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return "", false, err
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := client.Do(req)
+		if err != nil {
+			return "", false, err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusNotFound {
+			return "", false, nil
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			return "", false, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		}
+		if err := extractTarSafe(resp.Body, destDir); err != nil {
+			return "", false, fmt.Errorf("extract cache archive: %w", err)
+		}
+		matched := strings.TrimSpace(resp.Header.Get("X-Hotbed-Cache-Key"))
+		if matched == "" {
+			matched = fallbackKey
+		}
+		return matched, true, nil
+	}
+
+	base := strings.TrimRight(baseURL, "/")
+	exactURL := base + "/" + url.PathEscape(sanitizeCacheKey(rawKey))
+	matched, found, err := tryFetch(exactURL, rawKey)
+	if err != nil {
+		return "", false, err
+	}
+	if found {
+		return matched, true, nil
+	}
+	for _, rk := range restoreKeys {
+		rk = strings.TrimSpace(rk)
+		if rk == "" {
+			continue
+		}
+		prefixURL := base + "?prefix=" + url.QueryEscape(sanitizeCacheKey(rk))
+		matched, found, err := tryFetch(prefixURL, rk)
+		if err != nil {
+			return "", false, err
+		}
+		if found {
+			return matched, false, nil
+		}
+	}
+	return "", false, nil
 }
 
 func writeDirTar(w io.Writer, rootDir string) error {

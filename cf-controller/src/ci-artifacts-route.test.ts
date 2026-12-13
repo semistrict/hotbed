@@ -1,18 +1,25 @@
 import { describe, expect, it } from "vitest";
 import {
 	handleCIArtifactRoute,
+	handleCICacheRoute,
 	signCIArtifactToken,
+	signCICacheToken,
 	verifyCIArtifactToken,
+	verifyCICacheToken,
 } from "./ci-artifacts-route.ts";
 import type { ControllerEnv } from "./controller-do.ts";
 
 function makeMemoryR2(): R2Bucket {
-	const objects = new Map<string, { body: Uint8Array; customMetadata?: Record<string, string> }>();
+	const objects = new Map<
+		string,
+		{ body: Uint8Array; uploaded: Date; customMetadata?: Record<string, string> }
+	>();
 	const uploads = new Map<
 		string,
 		{ key: string; parts: Map<number, Uint8Array>; customMetadata?: Record<string, string> }
 	>();
 	let nextUpload = 1;
+	let clockMs = 1_700_000_000_000;
 
 	return {
 		async put(
@@ -30,8 +37,39 @@ function makeMemoryR2(): R2Bucket {
 							: value
 								? new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
 								: new Uint8Array();
-			objects.set(key, { body: buf, customMetadata: opts?.customMetadata });
+			clockMs += 1000;
+			objects.set(key, {
+				body: buf,
+				uploaded: new Date(clockMs),
+				customMetadata: opts?.customMetadata,
+			});
 			return { key, size: buf.byteLength, etag: `etag-${buf.byteLength}` } as R2Object;
+		},
+		async head(key: string) {
+			const obj = objects.get(key);
+			if (!obj) return null;
+			return {
+				key,
+				size: obj.body.byteLength,
+				etag: `etag-${obj.body.byteLength}`,
+				uploaded: obj.uploaded,
+				customMetadata: obj.customMetadata,
+			} as unknown as R2Object;
+		},
+		async list(opts?: R2ListOptions) {
+			const prefix = opts?.prefix ?? "";
+			const matched: R2Object[] = [];
+			for (const [key, obj] of objects) {
+				if (!key.startsWith(prefix)) continue;
+				matched.push({
+					key,
+					size: obj.body.byteLength,
+					etag: `etag-${obj.body.byteLength}`,
+					uploaded: obj.uploaded,
+					customMetadata: obj.customMetadata,
+				} as unknown as R2Object);
+			}
+			return { objects: matched, truncated: false } as unknown as R2Objects;
 		},
 		async get(key: string) {
 			const obj = objects.get(key);
@@ -40,6 +78,7 @@ function makeMemoryR2(): R2Bucket {
 				key,
 				size: obj.body.byteLength,
 				etag: `etag-${obj.body.byteLength}`,
+				uploaded: obj.uploaded,
 				httpMetadata: { contentType: "application/x-tar" },
 				customMetadata: obj.customMetadata,
 				body: new Response(obj.body).body,
@@ -81,7 +120,12 @@ function makeMemoryR2(): R2Bucket {
 						combined.set(c, off);
 						off += c.byteLength;
 					}
-					objects.set(key, { body: combined, customMetadata: u.customMetadata });
+					clockMs += 1000;
+					objects.set(key, {
+						body: combined,
+						uploaded: new Date(clockMs),
+						customMetadata: u.customMetadata,
+					});
 					uploads.delete(uploadId);
 					return { key, size: total, etag: `mp-${total}` } as R2Object;
 				},
@@ -215,5 +259,120 @@ describe("ci-artifacts-route", () => {
 		);
 		expect(getRes?.status).toBe(200);
 		expect(new TextDecoder().decode(await getRes!.arrayBuffer())).toBe("hello-world");
+	});
+
+	it("enforces project & fork trust isolation, exact hits, and newest prefix restore-keys on /ci-cache/ (board #17261)", async () => {
+		const bucket = makeMemoryR2();
+		const secret = "cache-test-secret";
+		const env = { GC_BUCKET: bucket, CI_ARTIFACT_SECRET: secret } as unknown as ControllerEnv;
+
+		const rwTok = await signCICacheToken(
+			secret,
+			"c1",
+			"cladefs-trusted",
+			true,
+			Date.now() + 60_000,
+		);
+		const roTok = await signCICacheToken(
+			secret,
+			"c1",
+			"cladefs-trusted",
+			false,
+			Date.now() + 60_000,
+		);
+		const otherProjTok = await signCICacheToken(
+			secret,
+			"c1",
+			"hotbed-trusted",
+			true,
+			Date.now() + 60_000,
+		);
+
+		expect(await verifyCICacheToken(secret, rwTok, "c1", "cladefs-trusted")).toEqual({
+			valid: true,
+			writable: true,
+		});
+		expect(await verifyCICacheToken(secret, roTok, "c1", "cladefs-trusted")).toEqual({
+			valid: true,
+			writable: false,
+		});
+
+		const keyOld = "bazel-disk-v2-Linux-X64-unit-core-1111111111111111";
+		const keyNew = "bazel-disk-v2-Linux-X64-unit-core-2222222222222222";
+		const base = "https://hotbed.example.com/ci-cache/c1/cladefs-trusted";
+
+		// Trusted run saves two keys sharing a prefix.
+		for (const [k, body] of [
+			[keyOld, "old-bazel-cache"],
+			[keyNew, "new-bazel-cache"],
+		]) {
+			const u = new URL(`${base}/${k}`);
+			const res = await handleCICacheRoute(
+				new Request(u, {
+					method: "PUT",
+					headers: { Authorization: `Bearer ${rwTok}`, "X-Hotbed-Cache-Key": k },
+					body,
+				}),
+				u,
+				env,
+			);
+			expect(res?.status).toBe(201);
+		}
+
+		// Duplicate PUT is immutable and returns 200 alreadyExists.
+		const dupUrl = new URL(`${base}/${keyOld}`);
+		const dupRes = await handleCICacheRoute(
+			new Request(dupUrl, {
+				method: "PUT",
+				headers: { Authorization: `Bearer ${rwTok}` },
+				body: "overwrite-attempt",
+			}),
+			dupUrl,
+			env,
+		);
+		expect(dupRes?.status).toBe(200);
+		expect(await dupRes!.json()).toMatchObject({ ok: true, alreadyExists: true });
+
+		// Exact GET returns original bytes and X-Hotbed-Cache-Key header.
+		const exactRes = await handleCICacheRoute(
+			new Request(dupUrl, { method: "GET", headers: { Authorization: `Bearer ${roTok}` } }),
+			dupUrl,
+			env,
+		);
+		expect(exactRes?.status).toBe(200);
+		expect(exactRes?.headers.get("X-Hotbed-Cache-Key")).toBe(keyOld);
+		expect(new TextDecoder().decode(await exactRes!.arrayBuffer())).toBe("old-bazel-cache");
+
+		// Prefix restore-keys returns the newest uploaded entry.
+		const prefixUrl = new URL(`${base}?prefix=bazel-disk-v2-Linux-X64-unit-core-`);
+		const prefixRes = await handleCICacheRoute(
+			new Request(prefixUrl, { method: "GET", headers: { Authorization: `Bearer ${roTok}` } }),
+			prefixUrl,
+			env,
+		);
+		expect(prefixRes?.status).toBe(200);
+		expect(prefixRes?.headers.get("X-Hotbed-Cache-Key")).toBe(keyNew);
+		expect(new TextDecoder().decode(await prefixRes!.arrayBuffer())).toBe("new-bazel-cache");
+
+		// Fork PR read-only token cannot write/poison cache (403).
+		const poisonUrl = new URL(`${base}/bazel-disk-v2-poison`);
+		const poisonRes = await handleCICacheRoute(
+			new Request(poisonUrl, {
+				method: "PUT",
+				headers: { Authorization: `Bearer ${roTok}` },
+				body: "poison",
+			}),
+			poisonUrl,
+			env,
+		);
+		expect(poisonRes?.status).toBe(403);
+
+		// Cross-project token is rejected (401).
+		const crossRes = await handleCICacheRoute(
+			new Request(dupUrl, { method: "GET", headers: { Authorization: `Bearer ${otherProjTok}` } }),
+			dupUrl,
+			env,
+		);
+		expect(crossRes?.status).toBe(401);
 	});
 });

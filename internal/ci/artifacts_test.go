@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -470,5 +471,194 @@ jobs:
 	errRes := runNoMatch("          if-no-files-found: error\n")
 	if errRes.Conclusion != "failure" {
 		t.Fatalf("if-no-files-found=error conclusion = %q, want failure", errRes.Conclusion)
+	}
+}
+
+// Board #17261: actions/cache must hit across completely separate fresh
+// workspaces via the controller's remote R2 cache route (both exact key and
+// restore-keys prefix), and surface save/restore failures as observable
+// warnings instead of silently discarding them.
+func TestRemoteCacheAcrossFreshWorkspacesAndObservableErrors(t *testing.T) {
+	type entry struct {
+		rawKey string
+		body   []byte
+	}
+	var mu sync.Mutex
+	store := map[string]entry{}
+	order := []string{}
+	failMode := ""
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer tok-rw" && r.Header.Get("Authorization") != "Bearer tok-ro" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		mu.Lock()
+		mode := failMode
+		mu.Unlock()
+		if mode == "restore-500" && r.Method == http.MethodGet {
+			http.Error(w, "r2 boom", http.StatusInternalServerError)
+			return
+		}
+		if mode == "save-500" && r.Method == http.MethodPut {
+			http.Error(w, "r2 write boom", http.StatusInternalServerError)
+			return
+		}
+		key := strings.TrimPrefix(r.URL.Path, "/ci-cache/c1/cladefs-trusted/")
+		if r.Method == http.MethodGet && key == "/ci-cache/c1/cladefs-trusted" || r.URL.Path == "/ci-cache/c1/cladefs-trusted" {
+			prefix := r.URL.Query().Get("prefix")
+			mu.Lock()
+			defer mu.Unlock()
+			for i := len(order) - 1; i >= 0; i-- {
+				k := order[i]
+				if strings.HasPrefix(k, prefix) {
+					e := store[k]
+					w.Header().Set("X-Hotbed-Cache-Key", e.rawKey)
+					_, _ = w.Write(e.body)
+					return
+				}
+			}
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method == http.MethodGet {
+			mu.Lock()
+			e, ok := store[key]
+			mu.Unlock()
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("X-Hotbed-Cache-Key", e.rawKey)
+			_, _ = w.Write(e.body)
+			return
+		}
+		if r.Method == http.MethodPut {
+			if r.Header.Get("Authorization") == "Bearer tok-ro" {
+				http.Error(w, "read-only", http.StatusForbidden)
+				return
+			}
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			rawKey := r.Header.Get("X-Hotbed-Cache-Key")
+			if rawKey == "" {
+				rawKey = key
+			}
+			mu.Lock()
+			store[key] = entry{rawKey: rawKey, body: body}
+			order = append(order, key)
+			mu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+			return
+		}
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}))
+	defer srv.Close()
+
+	baseURL := srv.URL + "/ci-cache/c1/cladefs-trusted"
+	const bazelKey = "bazel-disk-v2-Linux-X64-unit-core-7cd4d7cb956ce821fa3f3b106f6184efa6d60475729a5c102a450615f0f5720e"
+	wfTemplate := func(key string) string {
+		return fmt.Sprintf(`name: CI
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    outputs:
+      hit: ${{ steps.cache.outputs.cache-hit }}
+      matched: ${{ steps.cache.outputs.cache-matched-key }}
+    steps:
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/bazel-disk
+          key: %s
+          restore-keys: |
+            bazel-disk-v2-Linux-X64-unit-core-
+      - name: Build or verify
+        run: |
+          mkdir -p "$HOME/.cache/bazel-disk"
+          if [ "${{ steps.cache.outputs.cache-hit }}" = "true" ] || [ -n "${{ steps.cache.outputs.cache-matched-key }}" ]; then
+            test "$(cat "$HOME/.cache/bazel-disk/cas.bin")" = "bazel-output-v1"
+          else
+            printf 'bazel-output-v1' > "$HOME/.cache/bazel-disk/cas.bin"
+          fi
+`, key)
+	}
+
+	runFresh := func(jobID, key, token string) (JobResult, string) {
+		t.Helper()
+		root := t.TempDir()
+		work := filepath.Join(root, "work")
+		home := filepath.Join(root, "home")
+		_ = os.MkdirAll(work, 0o755)
+		_ = os.MkdirAll(home, 0o755)
+		var out, errBuf bytes.Buffer
+		res := ExecuteJob(t.Context(), JobSpec{
+			RunID:        "ci-cache-test",
+			JobID:        jobID,
+			JobKey:       "test",
+			Attempt:      1,
+			Repo:         "cladefs",
+			Ref:          "refs/heads/main",
+			Event:        "push",
+			WorkflowYAML: wfTemplate(key),
+			WorkDir:      work,
+			CacheBaseURL: baseURL,
+			CacheToken:   token,
+			ExtraEnv:     map[string]string{"HOME": home},
+		}, &out, &errBuf)
+		return res, out.String() + errBuf.String()
+	}
+
+	// 1. Fresh workspace 1: MISS then saves to remote R2 cache in post-hook.
+	res1, log1 := runFresh("ci-1/test", bazelKey, "tok-rw")
+	if res1.Conclusion != "success" || res1.Outputs["hit"] != "false" {
+		t.Fatalf("job1 = %+v (outputs=%v)\n%s", res1.Conclusion, res1.Outputs, log1)
+	}
+	if !strings.Contains(log1, "saved \""+bazelKey+"\"") {
+		t.Fatalf("expected save log in job1:\n%s", log1)
+	}
+
+	// 2. Fresh workspace 2 (completely separate TempDir): EXACT HIT!
+	res2, log2 := runFresh("ci-2/test", bazelKey, "tok-rw")
+	if res2.Conclusion != "success" || res2.Outputs["hit"] != "true" || res2.Outputs["matched"] != bazelKey {
+		t.Fatalf("job2 = %+v (outputs=%v)\n%s", res2.Conclusion, res2.Outputs, log2)
+	}
+
+	// 3. Fresh workspace 3 with a new key sharing restore-keys prefix + read-only fork token:
+	// RESTORE HIT, and read-only save skips cleanly without failing or warning.
+	res3, log3 := runFresh("ci-3/test", "bazel-disk-v2-Linux-X64-unit-core-newsha", "tok-ro")
+	if res3.Conclusion != "success" || res3.Outputs["hit"] != "false" || res3.Outputs["matched"] != bazelKey {
+		t.Fatalf("job3 = %+v (outputs=%v)\n%s", res3.Conclusion, res3.Outputs, log3)
+	}
+	if !strings.Contains(log3, "read-only cache scope") {
+		t.Fatalf("expected read-only skip log in job3:\n%s", log3)
+	}
+
+	// 4. Observable save failure: HTTP 500 on save emits a warning annotation instead of silent discard.
+	mu.Lock()
+	failMode = "save-500"
+	mu.Unlock()
+	res4, log4 := runFresh("ci-4/test", "bazel-disk-v2-brand-new", "tok-rw")
+	if res4.Conclusion != "success" {
+		t.Fatalf("job4 conclusion = %q, want success\n%s", res4.Conclusion, log4)
+	}
+	if len(res4.Annotations) == 0 || !strings.Contains(res4.Annotations[0].Message, "cache save failed") {
+		t.Fatalf("expected observable save failure warning annotation, got %+v\n%s", res4.Annotations, log4)
+	}
+
+	// 5. Observable restore failure: HTTP 500 on restore emits a warning annotation and cache-hit=false.
+	mu.Lock()
+	failMode = "restore-500"
+	mu.Unlock()
+	res5, log5 := runFresh("ci-5/test", bazelKey, "tok-rw")
+	if res5.Outputs["hit"] != "false" {
+		t.Fatalf("job5 hit = %q, want false on restore failure\n%s", res5.Outputs["hit"], log5)
+	}
+	if len(res5.Annotations) == 0 || !strings.Contains(res5.Annotations[0].Message, "cache restore failed") {
+		t.Fatalf("expected observable restore failure warning annotation, got %+v\n%s", res5.Annotations, log5)
 	}
 }

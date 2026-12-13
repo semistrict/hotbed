@@ -3,7 +3,7 @@ import { handleAdminAgentRoute } from "./admin-agent-routes.ts";
 import { handleArtifactWriteRoute } from "./artifacts.ts";
 import { stripInternalAuthHeaders } from "./auth.ts";
 import { servePublicBuildAsset } from "./builds.ts";
-import { handleCIArtifactRoute } from "./ci-artifacts-route.ts";
+import { handleCIArtifactRoute, handleCICacheRoute } from "./ci-artifacts-route.ts";
 import { type CellMessage, collectCells, sweepBucket } from "./collector.ts";
 import { CommandDO } from "./command-do.ts";
 import {
@@ -337,10 +337,15 @@ export default {
 			if (artWriteRes) return artWriteRes;
 		}
 
-		// 2.8. Run-scoped HMAC-authenticated cross-job CI artifact transfer (/ci-artifacts/...).
+		// 2.8. Run-scoped HMAC-authenticated cross-job CI artifact transfer (/ci-artifacts/...)
+		// and project/trust-scoped CI actions/cache (/ci-cache/...).
 		if (url.pathname.startsWith("/ci-artifacts/")) {
 			const ciArtRes = await handleCIArtifactRoute(request, url, env);
 			if (ciArtRes) return ciArtRes;
+		}
+		if (url.pathname.startsWith("/ci-cache/")) {
+			const ciCacheRes = await handleCICacheRoute(request, url, env);
+			if (ciCacheRes) return ciCacheRes;
 		}
 
 		// 2.9. HMAC-SHA256 authenticated GitHub CI webhooks (/webhooks/github/{org}/{webhookId}).
