@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -466,52 +467,72 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 		}
 		req.Limits.QueueLimitSeconds = int64(wait / time.Second)
 	}
-	ws, w, err := c.workspaceForWait(ctx, d, &pb.CreateWorkspaceRequest{
-		SessionId:       session,
-		Repo:            repo,
-		Placement:       pl,
-		SyncDir:         dir,
-		Throwaway:       c.Fork,
-		WaitForCapacity: !c.Detach,
-		NoCapture:       noCapture,
-		CaptureBase:     c.CaptureBase || c.ResumeCapture != "",
-		ResumeCapture:   c.ResumeCapture,
-		Fresh:           c.Fresh,
-		FromSnapshot:    c.FromSnapshot,
-		BaseCommit:      baseCommit,
-		BaseCommitTime:  baseCommitTime,
-	}, queueWait)
-	if err != nil {
-		return 0, false, err
-	}
-	if c.Workspace != "" && ws.Id != c.Workspace {
-		return 0, false, api.Errorf(api.CodeConflict, "%s gave workspace %s, not %s", ws.Node, ws.Id, c.Workspace).
-			WithSuggestion("hotbed session status lists the session's workspaces")
-	}
-	c.warnPinned(d.stderr)
-	warnCrossNodePlacement(d.stderr, ws, c.Fork || c.Fresh || c.Workspace != "")
-	req.Placement = ws.Placement
-	if req.Placement == nil {
-		req.Placement = &pb.PlacementDecision{
-			SessionId: session,
-			Project:   ws.Project,
-			Repo:      repo,
-			NodeId:    ws.NodeId,
-			Hostname:  ws.Node,
-			Reason:    "controller unreachable; reused cached workspace",
-			Request:   pl,
-			NoSync:    dir == "",
-			Throwaway: c.Fork,
+	var (
+		ws  *pb.Workspace
+		w   workerClients
+		cmd *pb.Command
+	)
+	for attempt := 0; ; attempt++ {
+		placeStartMs := time.Now().UnixMilli()
+		ws, w, err = c.workspaceForWait(ctx, d, &pb.CreateWorkspaceRequest{
+			SessionId:       session,
+			Repo:            repo,
+			Placement:       pl,
+			SyncDir:         dir,
+			Throwaway:       c.Fork,
+			WaitForCapacity: !c.Detach,
+			NoCapture:       noCapture,
+			CaptureBase:     c.CaptureBase || c.ResumeCapture != "",
+			ResumeCapture:   c.ResumeCapture,
+			Fresh:           c.Fresh,
+			FromSnapshot:    c.FromSnapshot,
+			BaseCommit:      baseCommit,
+			BaseCommitTime:  baseCommitTime,
+		}, queueWait)
+		if err != nil {
+			return 0, false, err
 		}
-	}
-	if req.Estimate, err = c.estimate(ctx, d, ws.Project, repo, req.Args); err != nil {
-		if ws.Throwaway {
+		if c.Workspace != "" && ws.Id != c.Workspace {
+			return 0, false, api.Errorf(api.CodeConflict, "%s gave workspace %s, not %s", ws.Node, ws.Id, c.Workspace).
+				WithSuggestion("hotbed session status lists the session's workspaces")
+		}
+		c.warnPinned(d.stderr)
+		warnCrossNodePlacement(d.stderr, ws, c.Fork || c.Fresh || c.Workspace != "")
+		req.Placement = ws.Placement
+		if req.Placement == nil {
+			req.Placement = &pb.PlacementDecision{
+				SessionId: session,
+				Project:   ws.Project,
+				Repo:      repo,
+				NodeId:    ws.NodeId,
+				Hostname:  ws.Node,
+				Reason:    "controller unreachable; reused cached workspace",
+				Request:   pl,
+				NoSync:    dir == "",
+				Throwaway: c.Fork,
+			}
+		}
+		if req.Estimate, err = c.estimate(ctx, d, ws.Project, repo, req.Args); err != nil {
+			if ws.Throwaway {
+				c.discard(ctx, d, ws)
+			}
+			return 0, false, err
+		}
+		cmd, ws, err = c.start(ctx, d, w, ws, req, repo, dir)
+		if err == nil {
+			break
+		}
+		var sc *setupCancelledError
+		canReschedule := attempt == 0 &&
+			errors.As(err, &sc) &&
+			c.Workspace == "" && c.Node == "" && c.ResumeCapture == "" &&
+			(ws.Throwaway || ws.GetCreatedAt() >= placeStartMs-5000)
+		if canReschedule {
+			fmt.Fprintf(d.stderr, "hotbed: setup %s on %s was cancelled (%s); releasing unstarted workspace %s and retrying placement\n",
+				sc.commandID, cmp.Or(sc.node, ws.Node), sc.reason, ws.Id)
 			c.discard(ctx, d, ws)
+			continue
 		}
-		return 0, false, err
-	}
-	cmd, ws, err := c.start(ctx, d, w, ws, req, repo, dir)
-	if err != nil {
 		if ws.Throwaway {
 			c.discard(ctx, d, ws)
 		}

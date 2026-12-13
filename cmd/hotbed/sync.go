@@ -84,6 +84,20 @@ func (c *syncCmd) Exec(ctx context.Context, d deps) (any, error) {
 
 const syncChunk = 256 << 10
 
+// setupCancelledError is returned by syncSaying when the workspace's setup
+// command was cancelled (for example after waiting on node pressure) so callers
+// refuse to proceed without setup and may reschedule an unstarted workspace.
+type setupCancelledError struct {
+	workspaceID string
+	node        string
+	commandID   string
+	reason      string
+	apiErr      error
+}
+
+func (e *setupCancelledError) Error() string { return e.apiErr.Error() }
+func (e *setupCancelledError) Unwrap() error { return e.apiErr }
+
 // syncSaying syncs dir, a checkout of repo, to ws, saying what it sent and
 // what steps it started, and, if wait, waits for those steps: it returns ws
 // as it is then.
@@ -104,7 +118,37 @@ func syncSaying(ctx context.Context, w workerClients, ws *pb.Workspace, repo, di
 		return nil, err
 	}
 	now.Node = cmp.Or(now.Node, ws.Node)
-	return waitReady(ctx, w, now, stderr)
+	readyWS, err := waitReady(ctx, w, now, stderr)
+	if err != nil {
+		return readyWS, err
+	}
+	if err := checkSetupCompleted(ctx, w, readyWS, res.SetupCommand); err != nil {
+		return readyWS, err
+	}
+	return readyWS, nil
+}
+
+// checkSetupCompleted verifies that setupCmd did not end cancelled (e.g.
+// dropped after maxQueueWait on a saturated node) so callers never silently
+// run commands without workspace setup.
+func checkSetupCompleted(ctx context.Context, w workerClients, ws *pb.Workspace, setupCmd string) error {
+	if setupCmd == "" {
+		return nil
+	}
+	cmd, err := w.calls.GetCommand(ctx, &pb.GetCommandRequest{Id: setupCmd})
+	if err != nil || cmd.GetState() != pb.CommandState_COMMAND_STATE_CANCELLED {
+		return nil
+	}
+	reason := cmp.Or(cmd.GetReason(), "setup command was cancelled")
+	apiErr := api.Errorf(api.CodeNodesBusy, "workspace %s setup %s was cancelled before finishing (%s); refusing to run without setup", ws.GetId(), setupCmd, reason).
+		WithSuggestion(fmt.Sprintf("release workspace %s (hotbed workspace rm %s) and retry so hotbed can place a fresh workspace on an available node", ws.GetId(), ws.GetId()))
+	return &setupCancelledError{
+		workspaceID: ws.GetId(),
+		node:        ws.GetNode(),
+		commandID:   setupCmd,
+		reason:      reason,
+		apiErr:      apiErr,
+	}
 }
 
 // saySetup says what a sync did about the steps it carried.
