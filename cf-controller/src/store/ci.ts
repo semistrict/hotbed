@@ -14,7 +14,7 @@ import {
 	ciWorkflows,
 } from "../db/schema.ts";
 import { ErrorCode, hotbedError } from "../errors.ts";
-import type { SqlKernel } from "./kernel.ts";
+import { idChunks, type SqlKernel } from "./kernel.ts";
 
 export type CIRunRow = typeof ciRuns.$inferSelect;
 export type CIJobRow = typeof ciJobs.$inferSelect;
@@ -240,27 +240,29 @@ export class CIStore {
 			{ total: number; completed: number; running: number; failed: number; reused: number }
 		>();
 		if (runIds.length === 0) return out;
-		const rows = this.sql.db
-			.select({
-				runId: ciJobs.runId,
-				status: ciJobs.status,
-				conclusion: ciJobs.conclusion,
-				reusedFromJobId: ciJobs.reusedFromJobId,
-			})
-			.from(ciJobs)
-			.where(inArray(ciJobs.runId, runIds))
-			.all();
-		for (const r of rows) {
-			let cur = out.get(r.runId);
-			if (!cur) {
-				cur = { total: 0, completed: 0, running: 0, failed: 0, reused: 0 };
-				out.set(r.runId, cur);
+		for (const chunk of idChunks(runIds)) {
+			const rows = this.sql.db
+				.select({
+					runId: ciJobs.runId,
+					status: ciJobs.status,
+					conclusion: ciJobs.conclusion,
+					reusedFromJobId: ciJobs.reusedFromJobId,
+				})
+				.from(ciJobs)
+				.where(inArray(ciJobs.runId, chunk.ids))
+				.all();
+			for (const r of rows) {
+				let cur = out.get(r.runId);
+				if (!cur) {
+					cur = { total: 0, completed: 0, running: 0, failed: 0, reused: 0 };
+					out.set(r.runId, cur);
+				}
+				cur.total++;
+				if (r.status === "completed") cur.completed++;
+				if (r.status === "running") cur.running++;
+				if (r.conclusion === "failure") cur.failed++;
+				if (r.reusedFromJobId) cur.reused++;
 			}
-			cur.total++;
-			if (r.status === "completed") cur.completed++;
-			if (r.status === "running") cur.running++;
-			if (r.conclusion === "failure") cur.failed++;
-			if (r.reusedFromJobId) cur.reused++;
 		}
 		return out;
 	}
@@ -378,19 +380,28 @@ export class CIStore {
 			.limit(runLimit)
 			.all();
 		if (recentRuns.length === 0) return [];
-		const ids = recentRuns.map((r) => r.id);
-		return this.sql.db
-			.select({
-				jobKey: ciJobs.jobKey,
-				name: ciJobs.name,
-				conclusion: ciJobs.conclusion,
-				durationMs: ciJobs.durationMs,
-			})
-			.from(ciJobs)
-			.where(
-				and(inArray(ciJobs.runId, ids), eq(ciJobs.status, "completed"), gt(ciJobs.durationMs, 0)),
-			)
-			.all();
+		const out: Array<{ jobKey: string; name: string; conclusion: string; durationMs: number }> = [];
+		for (const chunk of idChunks(recentRuns.map((r) => r.id))) {
+			out.push(
+				...this.sql.db
+					.select({
+						jobKey: ciJobs.jobKey,
+						name: ciJobs.name,
+						conclusion: ciJobs.conclusion,
+						durationMs: ciJobs.durationMs,
+					})
+					.from(ciJobs)
+					.where(
+						and(
+							inArray(ciJobs.runId, chunk.ids),
+							eq(ciJobs.status, "completed"),
+							gt(ciJobs.durationMs, 0),
+						),
+					)
+					.all(),
+			);
+		}
+		return out;
 	}
 
 	recentCompletedJobCommandIds(
@@ -407,24 +418,29 @@ export class CIStore {
 			.limit(runLimit)
 			.all();
 		if (recentRuns.length === 0) return [];
-		const ids = recentRuns.map((r) => r.id);
-		return this.sql.db
-			.select({
-				name: ciJobs.name,
-				commandId: ciJobs.commandId,
-				nodeId: ciJobs.nodeId,
-				errorMsg: ciJobs.errorMsg,
-			})
-			.from(ciJobs)
-			.where(
-				and(
-					inArray(ciJobs.runId, ids),
-					eq(ciJobs.jobKey, jobKey),
-					eq(ciJobs.status, "completed"),
-					ne(ciJobs.commandId, ""),
-				),
-			)
-			.all();
+		const out: Array<{ name: string; commandId: string; nodeId: string; errorMsg: string }> = [];
+		for (const chunk of idChunks(recentRuns.map((r) => r.id))) {
+			out.push(
+				...this.sql.db
+					.select({
+						name: ciJobs.name,
+						commandId: ciJobs.commandId,
+						nodeId: ciJobs.nodeId,
+						errorMsg: ciJobs.errorMsg,
+					})
+					.from(ciJobs)
+					.where(
+						and(
+							inArray(ciJobs.runId, chunk.ids),
+							eq(ciJobs.jobKey, jobKey),
+							eq(ciJobs.status, "completed"),
+							ne(ciJobs.commandId, ""),
+						),
+					)
+					.all(),
+			);
+		}
+		return out;
 	}
 
 	upsertBlob(row: typeof ciBlobs.$inferInsert): void {

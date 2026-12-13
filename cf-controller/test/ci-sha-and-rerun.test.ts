@@ -1439,4 +1439,95 @@ jobs:
 		const listedMismatch = await ci.listCIRuns({ project: proj, sha: "deadbeef" });
 		expect(listedMismatch.runs).toHaveLength(0);
 	}, 30_000);
+
+	it("lists 200 CI runs without exceeding DO SQLite's bound variable limit (board #17255)", async () => {
+		const testEnv = env as unknown as ControllerEnv;
+		const proj = `ci-bulk-${Date.now()}`;
+		const { cluster, ci } = makeClients();
+		await cluster.addProject({ name: proj, repos: ["https://github.com/acme/demo.git"] });
+
+		// Seed 160 runs (> Cloudflare DO SQLite's 100-variable IN() limit) with 1 job each.
+		const stub = testEnv.CONTROLLER.get(testEnv.CONTROLLER.idFromName("default"));
+		await runInDurableObject(stub, (inst) => {
+			const store = (inst as unknown as { store: ControllerStore }).store;
+			const now = Date.now();
+			for (let i = 0; i < 160; i++) {
+				const runId = `ci-bulk-${proj}-${i}`;
+				store.ci.insertRun({
+					id: runId,
+					project: proj,
+					repo: "demo",
+					workflowName: "CI",
+					workflowFile: ".github/workflows/ci.yml",
+					workflowYaml: "name: CI\njobs:\n  lint:\n    steps:\n      - run: echo ok\n",
+					ref: "refs/heads/main",
+					sha: `${i.toString(16).padStart(40, "0")}`,
+					treeSha: "",
+					event: "push",
+					actor: "ramon",
+					status: "completed",
+					conclusion: i % 5 === 0 ? "failure" : "success",
+					sessionId: `sess-${runId}`,
+					keepWorkspace: 0,
+					keepOnFail: 0,
+					extraEnvJson: "{}",
+					bundleObjectKey: "",
+					fresh: 0,
+					webhookId: "",
+					githubRepo: "acme/demo",
+					githubPrNumber: 0,
+					githubDeliveryId: "",
+					clean: 1,
+					startedAt: now - (200 - i) * 1000,
+					endedAt: now - (200 - i) * 1000 + 500,
+					durationMs: 500,
+					createdAt: now - (200 - i) * 1000,
+				});
+				store.ci.upsertJob({
+					id: `${runId}/lint`,
+					runId,
+					jobKey: "lint",
+					name: "lint",
+					attempt: 1,
+					layer: 0,
+					status: "completed",
+					conclusion: i % 5 === 0 ? "failure" : "success",
+					runsOn: "ubuntu-latest",
+					needsJson: "[]",
+					matrixJson: "{}",
+					workspaceId: "",
+					commandId: `cmd-${i}`,
+					nodeId: "n1",
+					outputsJson: "{}",
+					stepsJson: "[]",
+					annotationsJson: "[]",
+					summary: "",
+					logObjectKey: "",
+					logBytesRaw: 0,
+					logExpiresAt: 0,
+					keepWorkspace: 0,
+					overridesJson: "{}",
+					githubCheckRunId: "",
+					specHash: "h1",
+					sha: `${i.toString(16).padStart(40, "0")}`,
+					reusable: 1,
+					reusedFromJobId: "",
+					reusedFromRunId: "",
+					startedAt: now - (200 - i) * 1000,
+					endedAt: now - (200 - i) * 1000 + 500,
+					durationMs: 500,
+					errorMsg: "",
+				});
+			}
+		});
+
+		const res = await ci.listCIRuns({ project: proj, limit: 200 });
+		expect(res.runs).toHaveLength(160);
+		for (const r of res.runs) {
+			expect(r.jobsTotal).toBe(1);
+			expect(r.jobsCompleted).toBe(1);
+		}
+		const resAll = await ci.listCIRuns({ all: true, limit: 200 });
+		expect(resAll.runs.length).toBeGreaterThanOrEqual(160);
+	}, 30_000);
 });
