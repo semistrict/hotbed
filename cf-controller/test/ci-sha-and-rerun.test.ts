@@ -406,12 +406,13 @@ function makeInMemoryCIHarness(placement?: Promise<void>) {
 		},
 		launched,
 		trials,
-		finish: (j: CIJobRow, conclusion: string) => {
+		finish: (j: CIJobRow, conclusion: string, conflict?: CIJobRow) => {
 			const marker = btoa(
 				JSON.stringify({
 					run_id: j.runId,
 					job_id: j.id,
 					attempt: j.attempt,
+					merge_conflict: conflict && { members: [{ job_id: conflict.id, sha: conflict.sha }] },
 					conclusion,
 					sha: "c".repeat(40),
 				}),
@@ -570,6 +571,27 @@ jobs:
 		expect(a).toMatchObject({ attempt: 2, mergeGroup: "", status: "queued" });
 	});
 
+	it("only gives clean same-repo PR checks the worker build cache", async () => {
+		for (const kind of ["trusted", "fork", "unknown", "fresh", "push", "dirty", "retry"]) {
+			const h = makeInMemoryCIHarness();
+			const j = await start(h, "a");
+			Object.assign(h.runs.get(j.runId)!, {
+				event: kind === "push" ? "push" : "pull_request",
+				clean: kind === "dirty" ? 0 : 1,
+				fresh: kind === "fresh" ? 1 : 0,
+				extraEnvJson: JSON.stringify(
+					kind === "unknown" ? {} : { GITHUB_PR_IS_FORK: String(kind === "fork") },
+				),
+			});
+			if (kind === "retry") j.attempt = 2;
+			h.elapse(5000);
+			await h.runner.tickCI();
+			await h.flush();
+			expect(h.launched, kind).toHaveLength(1);
+			expect(h.launched[0].includes("HOTBED_CI_CACHE_REPO=demo"), kind).toBe(kind === "trusted");
+		}
+	});
+
 	it("groups trusted PRs on one pinned base, leaving a different base alone", async () => {
 		const h = makeInMemoryCIHarness();
 		const a = await start(h, "a");
@@ -589,6 +611,125 @@ jobs:
 		expect(a.mergeGroup).toContain("d".repeat(40));
 		expect(b.mergeGroup).toBe(a.mergeGroup);
 		expect(c.mergeGroup).toBe("");
+	});
+
+	const matrixCheck = `name: PR checks
+env:
+  BUILD_COMMIT: \${{ github.sha }}
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      linux: \${{ steps.plan.outputs.linux }}
+    steps:
+      - run: echo plan
+  check:
+    needs: changes
+    if: needs.changes.outputs.linux != ''
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        include: \${{ fromJson(needs.changes.outputs.linux) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: \${{ matrix.submodules }}
+      - uses: ./.github/actions/bazel
+      - run: echo TMPDIR=/mnt/tmp >> "$GITHUB_ENV"
+      - run: bazel test \${{ matrix.targets }}
+`;
+	async function matrixRuns(yaml = matrixCheck) {
+		const h = makeInMemoryCIHarness();
+		const ids: string[] = [];
+		// Includes a stack c -> b -> a, with the child queued first.
+		for (const [branch, base] of [
+			["c", "b"],
+			["a", "f"],
+			["b", "a"],
+			["d", "f"],
+			["e", "f"],
+			["9", "f"],
+		]) {
+			const j = await start(h, branch, yaml);
+			ids.push(j.runId);
+			Object.assign(h.runs.get(j.runId)!, {
+				event: "pull_request",
+				webhookId: "same-repo",
+				extraEnvJson: JSON.stringify({
+					GITHUB_PR_IS_FORK: "false",
+					GITHUB_BASE_SHA: base.repeat(40),
+				}),
+			});
+			Object.assign(h.jobs.get(j.runId + "/changes")!, {
+				status: "completed",
+				conclusion: "success",
+				outputsJson: JSON.stringify({
+					linux: JSON.stringify([
+						{ targets: branch === "9" ? "//other" : "//core", submodules: false },
+					]),
+				}),
+			});
+		}
+		h.elapse(5000);
+		await h.runner.tickCI();
+		await h.flush();
+		return { h, legs: ids.map((id) => h.jobs.get(id + "/check-0")!) };
+	}
+
+	it("runs five identical expanded checks once, keeps a distinct target separate and pins every base", async () => {
+		const { h, legs } = await matrixRuns();
+		expect(new Set(legs.map((leg) => leg.specHash)).size).toBe(6);
+		expect(h.launched).toHaveLength(2);
+		const group = JSON.parse(legs[0].mergeGroup);
+		expect(group.baseSha).toBe("f".repeat(40));
+		expect(group.members).toHaveLength(5);
+		for (const leg of legs.slice(0, 5)) {
+			expect(leg.mergeGroup).toBe(legs[0].mergeGroup);
+			expect(leg.reusable).toBe(0);
+		}
+		expect(legs[5].mergeGroup).toBe("");
+		expect(h.launched.every((env) => env.includes("HOTBED_CI_CACHE_REPO=demo"))).toBe(true);
+	});
+
+	it("retries a smaller group after a checkout conflict and keeps dependent heads out", async () => {
+		const { h, legs } = await matrixRuns();
+		const [child, parent, conflict, d, e] = legs;
+		const original = legs.find((leg) => leg.mergeGroup && leg.commandId)!;
+		h.finish(original, "failure", conflict);
+		await h.runner.settleCI();
+		await h.flush();
+		expect(child.mergeGroup).toBe("");
+		expect(conflict.mergeGroup).toBe("");
+		for (const j of [parent, d, e]) {
+			expect(j.attempt).toBe(2);
+			expect(
+				JSON.parse(j.mergeGroup)
+					.members.map((m: { jobId: string }) => m.jobId)
+					.sort(),
+			).toEqual([parent.id, d.id, e.id].sort());
+		}
+		await h.runner.tickCI();
+		await h.flush();
+		expect(h.launched).toHaveLength(5);
+		const second = legs.find((leg) => leg.mergeGroup && leg.commandId)!;
+		h.finish(second, "failure", e);
+		await h.runner.settleCI();
+		await h.flush();
+		for (const leg of legs) expect(leg.mergeGroup).toBe("");
+	});
+
+	it("keeps dynamic checks that consume upstream or PR-specific values separate", async () => {
+		for (const value of [
+			"$GITHUB_REF",
+			"${{ needs.changes.outputs.linux }}",
+			"${{ strategy.job-index }}",
+			"${{ github.ref }}",
+		]) {
+			const { legs } = await matrixRuns(
+				matrixCheck.replace("bazel test", "echo " + value + " && bazel test"),
+			);
+			for (const leg of legs) expect(leg.mergeGroup, value).toBe("");
+		}
 	});
 
 	it("keeps fresh, fork, context-sensitive and custom checkout jobs separate", async () => {

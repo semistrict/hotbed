@@ -1,4 +1,4 @@
-import { create, toJsonString } from "@bufbuild/protobuf";
+import { create, toJsonString, type JsonValue } from "@bufbuild/protobuf";
 import type { ServiceImpl } from "@connectrpc/connect";
 import { isOrgAdminCaller } from "../auth.ts";
 import {
@@ -31,7 +31,13 @@ import {
 	sweepCIObjects,
 } from "../ci-gc.ts";
 import { signCIArtifactToken, signCICacheToken } from "../ci-artifacts-route.ts";
-import { currentMembers, mergeGroup, reserveCheck, splitChecks } from "../ci-merge.ts";
+import {
+	currentMembers,
+	mergeGroup,
+	reserveCheck,
+	retryCompatibleChecks,
+	splitChecks,
+} from "../ci-merge.ts";
 import { estimateRunTiming, medianDurationMs } from "../ci-timing.ts";
 import {
 	DEFAULT_CI_JOB_TIMEOUT_MINUTES,
@@ -185,6 +191,7 @@ interface StoredAnnotation {
 }
 
 interface ExecResultEnvelope {
+	merge_conflict?: JsonValue;
 	run_id?: string;
 	job_id?: string;
 	attempt?: number;
@@ -1236,7 +1243,23 @@ export function createCIService(
 				workspaceId: w.id,
 				repo: baseImage ? "" : run.repo,
 				args: ["sh", "-c", execCmd],
-				env: [specEnv, `HOTBED_CI_RUN_ID=${run.id}`, `HOTBED_CI_JOB_ID=${job.id}`],
+				env: [
+					specEnv,
+					`HOTBED_CI_RUN_ID=${run.id}`,
+					`HOTBED_CI_JOB_ID=${job.id}`,
+					// Only the controller can grant a workspace access to the PR cache.
+					// Never let PR artifacts flow into release builds or across forks.
+					...(baseImage &&
+					run.event === "pull_request" &&
+					runEnv.GITHUB_PR_IS_FORK === "false" &&
+					run.clean &&
+					!run.fresh &&
+					!run.keepWorkspace &&
+					(job.attempt === 1 || group) &&
+					run.repo
+						? [`HOTBED_CI_CACHE_REPO=${run.repo}`]
+						: []),
+				],
 				description: `ci:${run.workflowName}/${job.name}`,
 				attached: false,
 				tty: TtyMode.OFF,
@@ -1664,6 +1687,18 @@ export function createCIService(
 					}
 				} else {
 					splitChecks(ctrl.store.ci, members, patch.errorMsg || "merge group did not pass intact");
+					if (
+						members.length === group.members.length &&
+						job.attempt === 1 &&
+						result?.merge_conflict &&
+						result.job_id === job.id &&
+						result.run_id === run.id &&
+						result.attempt === job.attempt &&
+						result.conclusion === "failure" &&
+						finished.state === CommandState.FAILED
+					) {
+						retryCompatibleChecks(ctrl.store.ci, group, result.merge_conflict);
+					}
 				}
 			} else {
 				ctrl.store.ci.updateJob(job.id, patch);
@@ -2047,7 +2082,8 @@ export function createCIService(
 					ctrl.store.ci,
 					run,
 					job,
-					getDispatchPlan()?.jobs.get(job.jobKey),
+					getDispatchPlan(),
+					updatedJobs,
 					nowForRetry,
 					(id) => launching.has(id) || batchSet.has(id) || (retryAfter.get(id) ?? 0) > nowForRetry,
 					candidates,

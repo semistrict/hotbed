@@ -237,3 +237,34 @@ func TestValidationAndLimits(t *testing.T) {
 		t.Fatalf("NormalizeStatus rune count = %d, want %d", n, MaxStatusRunes)
 	}
 }
+
+func TestCacheRegistrationFollowsCommandLifetime(t *testing.T) {
+	s, err := Start(Config{StateDir: t.TempDir(), Handler: newFakeHandler()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	tok := NewToken()
+	s.Register(tok, "c")
+	check := func(status int) {
+		t.Helper()
+		resp, err := http.Get(s.HostURL(tok) + "/cache/ac/obj")
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != status {
+			t.Fatalf("got %d, want %d", resp.StatusCode, status)
+		}
+	}
+	check(404)
+	s.RegisterCache(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/ac/obj" {
+			t.Errorf("path %q", r.URL.Path)
+		}
+		w.WriteHeader(204)
+	}))
+	check(204)
+	s.Unregister(tok)
+	check(404)
+}

@@ -478,7 +478,7 @@ func (e *Engine) ImportWorkspaceMigration(ctx context.Context, req *pb.ImportWor
 			lastFollow: e.now(),
 		}
 		if e.progress != nil && c.rec.ProgressToken != "" {
-			e.progress.Register(c.rec.ProgressToken, cmd.Id)
+			e.registerProgress(c)
 		}
 		e.commands[cmd.Id] = c
 		e.saveCommand(c, change{what: "migrated", detail: "adopted command from live migration"})

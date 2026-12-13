@@ -64,6 +64,8 @@ func TestMergeGroupCheckout(t *testing.T) {
 					Bundles: map[string]*pb.CIMergeSpec_Bundle{"b/check": {Url: srv.URL, Token: "feature-token"}},
 				},
 				WorkflowYAML: `name: merge
+env:
+  BUILD_COMMIT: ${{ github.sha }}
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -74,11 +76,24 @@ jobs:
           test "$(cat version.txt)" = v2
           test "$(cat feature.txt)" = feature
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$BUILD_COMMIT" = "$GITHUB_SHA"
 `,
+			}
+			if conflict {
+				// Another conflicting head must not require another VM just to discover it.
+				if err := os.WriteFile(filepath.Join(local, file), []byte("other\n"), 0644); err != nil {
+					t.Fatal(err)
+				}
+				git("commit", "-qam", "another conflict")
+				git("push", "-q", "origin", "HEAD:refs/heads/another")
+				spec.merge.Group.Members = append(spec.merge.Group.Members, &pb.CIMergeGroup_Member{JobId: "c/check", Sha: git("rev-parse", "HEAD")})
 			}
 			var stdout, stderr bytes.Buffer
 			res := ExecuteJob(context.Background(), spec, &stdout, &stderr)
 			if conflict {
+				if got := res.MergeConflict.GetMembers(); len(got) != 2 || got[0].Sha != feature || got[0].JobId != "b/check" || got[1].JobId != "c/check" {
+					t.Fatalf("missing conflicting member: %v", res.MergeConflict)
+				}
 				if _, err := os.Stat(filepath.Join(work, "executed")); !os.IsNotExist(err) || res.Conclusion != "failure" || !strings.Contains(res.ErrorMsg, "CONFLICT") {
 					t.Fatalf("expected conflict before steps: %+v, %s", res, stdout.String())
 				}

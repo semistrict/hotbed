@@ -83,6 +83,12 @@ function stripJobForSpecHash(rawJob: Record<string, unknown>): Record<string, un
 	return stripped;
 }
 
+export function usesRunContext(inputs: string): boolean {
+	return /\bgithub\s*(?:\[|\.(?!com\b))|\bGITHUB_(?:SHA|REF|EVENT|ACTOR|HEAD|BASE|PR|RUN|WORKFLOW|REPOSITORY)(?:_\w+)?\b|\btoJSON\(\s*github\s*\)/i.test(
+		inputs,
+	);
+}
+
 // GitHub context and runner variables are inputs outside the source tree.
 // Bind explicit references to this run. Its digest also reaches every dependent.
 function jobSpec(
@@ -98,12 +104,7 @@ function jobSpec(
 		workflowDefaults: plan.workflowDefaults ?? null,
 		jobKey: job.key,
 		job: stripJobForSpecHash(job.rawJob),
-		context:
-			/\bgithub\s*(?:\[|\.(?!com\b))|\bGITHUB_(?:SHA|REF|EVENT|ACTOR|HEAD|BASE|PR|RUN|WORKFLOW|REPOSITORY)(?:_\w+)?\b|\btoJSON\(\s*github\s*\)/i.test(
-				inputs,
-			)
-				? runId
-				: "",
+		context: usesRunContext(inputs) ? runId : "",
 		upstream: [...job.needs].sort().map((dep) => `${dep}:${aggregates.get(dep) ?? ""}`),
 	};
 }

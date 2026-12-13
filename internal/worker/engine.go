@@ -22,6 +22,7 @@ import (
 	"github.com/semistrict/hotbed/internal/api"
 	"github.com/semistrict/hotbed/internal/baseimage"
 	"github.com/semistrict/hotbed/internal/cfauth"
+	"github.com/semistrict/hotbed/internal/cicache"
 	"github.com/semistrict/hotbed/internal/cladefsconf"
 	"github.com/semistrict/hotbed/internal/cmdlog"
 	"github.com/semistrict/hotbed/internal/cmdprogress"
@@ -255,6 +256,7 @@ type Engine struct {
 	gitAuth        gitAuthHelpers
 	cfAuth         *cfauth.Server
 	progress       *cmdprogress.Server
+	ciCache        *cicache.Store
 	containersConf string
 	// repoSteps is the steps each repo carries, by commit, and what this
 	// node last read of each project's setup (repo_steps.go).
@@ -875,9 +877,10 @@ func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 		return nil, fmt.Errorf("start command progress server: %w", err)
 	}
 	e.progress = ps
+	e.ciCache = cicache.New(filepath.Join(cfg.Dir, "ci-cache"))
 	for _, c := range e.commands {
 		if tok := c.rec.GetProgressToken(); tok != "" {
-			e.progress.Register(tok, c.cmd().Id)
+			e.registerProgress(c)
 		}
 	}
 	if e.cfg.VM != nil {

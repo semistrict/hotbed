@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"strings"
 	"time"
 
 	"github.com/semistrict/hotbed/internal/api"
@@ -118,4 +119,22 @@ func (e *Engine) progressURL(c *command) string {
 // ProgressServer returns the worker's command progress HTTP server (used by tests).
 func (e *Engine) ProgressServer() *cmdprogress.Server {
 	return e.progress
+}
+
+// Read only the command envelope, never environment supplied by a workflow.
+func ciCacheRepo(c *command) string {
+	for _, kv := range c.rec.Env {
+		if repo, ok := strings.CutPrefix(kv, "HOTBED_CI_CACHE_REPO="); ok {
+			return repo
+		}
+	}
+	return ""
+}
+
+func (e *Engine) registerProgress(c *command) {
+	tok := c.rec.ProgressToken
+	e.progress.Register(tok, c.cmd().Id)
+	if repo := ciCacheRepo(c); repo != "" && e.ciCache != nil && api.Live(c.cmd().State) {
+		e.progress.RegisterCache(tok, e.ciCache.Handler(c.rec.Project, repo))
+	}
 }

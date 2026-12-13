@@ -215,7 +215,7 @@ func (e *Engine) queueLocked(w *workspace, c *command, ch change) {
 		c.rec.ProgressToken = cmdprogress.NewToken()
 	}
 	if e.progress != nil {
-		e.progress.Register(c.rec.ProgressToken, c.cmd().Id)
+		e.registerProgress(c)
 	}
 	e.commands[c.cmd().Id] = c
 	e.saveCommand(c, change{what: "queued", detail: "by " + w.ws().Agent})
@@ -1855,6 +1855,9 @@ func (e *Engine) commandEnv(c *command) []string {
 	env = append(env, "HOTBED_WORKSPACE="+cmd.WorkspaceId, "HOTBED_COMMAND="+cmd.Id)
 	if u := e.progressURL(c); u != "" {
 		env = append(env, cmdprogress.EnvVar+"="+u)
+		if e.ciCache != nil && ciCacheRepo(c) != "" {
+			env = append(env, "HOTBED_CI_CACHE_URL="+u+"/cache")
+		}
 	}
 	if mem := e.memoryBudgetBytes(e.runsInGuest(c), cmd.VmMemoryBytes, cmd.Limits.GetMemoryHighBytes()); mem > 0 {
 		env = append(env, "HOTBED_MEMORY_BYTES="+strconv.FormatInt(mem, 10))

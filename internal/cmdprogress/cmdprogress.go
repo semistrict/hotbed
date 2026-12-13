@@ -101,6 +101,7 @@ type Server struct {
 
 	mu     sync.RWMutex
 	tokens map[string]string // token -> commandID
+	caches map[string]http.Handler
 
 	closeOnce sync.Once
 }
@@ -191,6 +192,7 @@ func Start(cfg Config) (*Server, error) {
 		tcpLn:        tcpLn,
 		handler:      cfg.Handler,
 		tokens:       make(map[string]string),
+		caches:       make(map[string]http.Handler),
 	}
 	s.srv = &http.Server{
 		Handler:           s,
@@ -248,6 +250,16 @@ func (s *Server) Register(token, cmdID string) {
 	s.mu.Unlock()
 }
 
+// RegisterCache attaches a worker-selected handler to a live command. The
+// VM uses the same private vsock bridge and lifetime as progress reporting.
+func (s *Server) RegisterCache(token string, cache http.Handler) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.tokens[token]; ok {
+		s.caches[token] = cache
+	}
+}
+
 // Unregister removes a per-command URL token.
 func (s *Server) Unregister(token string) {
 	if s == nil || token == "" {
@@ -255,6 +267,7 @@ func (s *Server) Unregister(token string) {
 	}
 	s.mu.Lock()
 	delete(s.tokens, token)
+	delete(s.caches, token)
 	s.mu.Unlock()
 }
 
@@ -330,6 +343,21 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, pathPrefix), "/")
+	if tok, _, ok := strings.Cut(token, "/cache/"); ok {
+		s.mu.RLock()
+		cache := s.caches[tok]
+		s.mu.RUnlock()
+		if cache == nil {
+			http.NotFound(w, r)
+			return
+		}
+		// Large cache transfers can exceed the small progress JSON deadline.
+		rc := http.NewResponseController(w)
+		_ = rc.SetReadDeadline(time.Now().Add(2 * time.Minute))
+		_ = rc.SetWriteDeadline(time.Now().Add(2 * time.Minute))
+		http.StripPrefix(pathPrefix+tok+"/cache", cache).ServeHTTP(w, r)
+		return
+	}
 	if token == "" || strings.Contains(token, "/") {
 		writeJSON(w, http.StatusNotFound, responseJSON{OK: false, Error: "invalid progress path"})
 		return

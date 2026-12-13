@@ -28,6 +28,12 @@ func readMergeSpec() (*pb.CIMergeSpec, error) {
 	return &spec, nil
 }
 
+// Report all conflicting heads together before any step runs.
+type mergeConflict struct {
+	error
+	excluded *pb.CIMergeGroup
+}
+
 // Merge only pinned commits in the disposable workspace. Never advance a
 // branch, resolve conflicts on behalf of the author, or push a synthetic ref.
 func (jr *jobRunner) checkoutMerge(ctx context.Context) error {
@@ -84,12 +90,32 @@ func (jr *jobRunner) checkoutMerge(ctx context.Context) error {
 	if err := git("checkout", "--force", "--detach", heads[0]); err != nil {
 		return err
 	}
-	for _, sha := range heads[1:] {
+	var conflicts *mergeConflict
+	for i, sha := range heads[1:] {
 		if err := git("-c", "user.name=Hotbed CI", "-c", "user.email=ci@hotbed.invalid",
 			"-c", "commit.gpgSign=false", "-c", "rerere.enabled=false",
 			"merge", "--no-edit", "--no-ff", "--no-verify", sha); err != nil {
-			return err
+			// Only PR groups have a pinned base at heads[0]. A failed
+			// fetch or an infrastructure error should split the trial.
+			if group.BaseSha == "" {
+				return err
+			}
+			unresolved, checkErr := runGit(ctx, dir, "ls-files", "-u")
+			if checkErr != nil || len(unresolved) == 0 {
+				return err
+			}
+			if abortErr := git("merge", "--abort"); abortErr != nil {
+				return abortErr
+			}
+			if conflicts == nil {
+				conflicts = &mergeConflict{err, &pb.CIMergeGroup{}}
+			}
+			jr.printf("[hotbed/ci/merge] conflict with %s\n", sha)
+			conflicts.excluded.Members = append(conflicts.excluded.Members, group.Members[i])
 		}
+	}
+	if conflicts != nil {
+		return conflicts
 	}
 	head := gitHeadSHA(ctx, dir)
 	if !isFullCommitSHA(head) {

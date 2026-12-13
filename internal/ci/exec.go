@@ -111,16 +111,17 @@ type Annotation struct {
 
 // JobResult is the structured envelope emitted at the end of `hotbed __ci-exec`.
 type JobResult struct {
-	RunID       string            `json:"run_id"`
-	JobID       string            `json:"job_id"`
-	Attempt     int32             `json:"attempt"`
-	Conclusion  string            `json:"conclusion"`
-	SHA         string            `json:"sha,omitempty"`
-	Outputs     map[string]string `json:"outputs,omitempty"`
-	Steps       []StepResult      `json:"steps,omitempty"`
-	Annotations []Annotation      `json:"annotations,omitempty"`
-	Summary     string            `json:"summary,omitempty"`
-	ErrorMsg    string            `json:"error_msg,omitempty"`
+	MergeConflict *pb.CIMergeGroup  `json:"merge_conflict,omitempty"`
+	RunID         string            `json:"run_id"`
+	JobID         string            `json:"job_id"`
+	Attempt       int32             `json:"attempt"`
+	Conclusion    string            `json:"conclusion"`
+	SHA           string            `json:"sha,omitempty"`
+	Outputs       map[string]string `json:"outputs,omitempty"`
+	Steps         []StepResult      `json:"steps,omitempty"`
+	Annotations   []Annotation      `json:"annotations,omitempty"`
+	Summary       string            `json:"summary,omitempty"`
+	ErrorMsg      string            `json:"error_msg,omitempty"`
 }
 
 // ActionMeta models a GitHub Action's `action.yml` / `action.yaml`.
@@ -344,13 +345,23 @@ func ExecuteJob(ctx context.Context, spec JobSpec, stdout, stderr io.Writer) Job
 		jr.masker.Add(spec.CacheToken)
 	}
 
-	for _, layer := range []map[string]string{wf.Env, jobDef.Env, spec.ExtraEnv} {
-		for k, v := range layer {
-			ev, _ := EvalString(v, jr.evalCtx)
-			jr.jobEnv[k] = ev
+	applyEnv := func() {
+		if spec.merge != nil {
+			// Start both evaluations from the runner environment so an
+			// expression like PATH: /opt/bin:${{ env.PATH }} applies once.
+			jr.jobEnv = copyStrMap(jobEnv)
+			jr.jobEnv["GITHUB_SHA"] = jr.resolvedSHA
+			jr.evalCtx.Data["env"] = strMapToAny(jr.jobEnv)
 		}
-		jr.evalCtx.Data["env"] = strMapToAny(jr.jobEnv)
+		for _, layer := range []map[string]string{wf.Env, jobDef.Env, spec.ExtraEnv} {
+			for k, v := range layer {
+				ev, _ := EvalString(v, jr.evalCtx)
+				jr.jobEnv[k] = ev
+			}
+			jr.evalCtx.Data["env"] = strMapToAny(jr.jobEnv)
+		}
 	}
+	applyEnv()
 
 	jr.printf("[hotbed/ci] job %s (attempt #%d) in %s\n", spec.JobID, max32(spec.Attempt, 1), workDir)
 
@@ -375,12 +386,22 @@ func ExecuteJob(ctx context.Context, spec JobSpec, stdout, stderr io.Writer) Job
 
 	if spec.merge != nil {
 		if err := jr.checkoutMerge(jobCtx); err != nil {
+			var conflict *mergeConflict
+			if errors.As(err, &conflict) {
+				res.MergeConflict = conflict.excluded
+			}
 			res.ErrorMsg = fmt.Sprintf("merge group checkout: %v", err)
 			jr.printf("[hotbed/ci/merge] %s\n", res.ErrorMsg)
 			return res
 		}
+		// Resolve build stamps against the tested commit, including workflow env.
+		applyEnv()
 	}
 
+	if err := jr.configureBuildCache(); err != nil {
+		res.ErrorMsg = fmt.Sprintf("configure CI build cache: %v", err)
+		return res
+	}
 	var stepResults []StepResult
 	for i, step := range jobDef.Steps {
 		if jobCtx.Err() != nil {
