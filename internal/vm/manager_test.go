@@ -1135,6 +1135,93 @@ func TestManagerStartFailsOnAGuestWhoseConsoleIsSilent(t *testing.T) {
 	}
 }
 
+// Regression test for board #17313: XFS log recovery ("Starting recovery"
+// without "Ending recovery") is silent on the guest console and can exceed
+// BootTimeout (30s) after an ungraceful stop of a busy workspace. waitHealthy
+// must wait past BootTimeout for recovery to finish (up to BootLimit), and
+// still fail with ErrGuestdBootTimeout if recovery wedges past BootLimit.
+func TestManagerStartWaitsForXFSRecoveryBeyondBootTimeout(t *testing.T) {
+	t.Run("recovers silently past BootTimeout and boots", func(t *testing.T) {
+		fv := newFakeVMM()
+		sockPath := filepath.Join(shortSockDir(t), "guestd.sock")
+		fv.onBoot = func(m Machine, _ LaunchSpec, _ Config) error {
+			if err := os.WriteFile(m.ConsoleLog, []byte(
+				"[    9.664391] XFS (vext0): Mounting V5 Filesystem\n"+
+					"[   15.606144] XFS (vext0): Starting recovery (logdev: internal)\n",
+			), 0o644); err != nil {
+				return err
+			}
+			go func() {
+				time.Sleep(450 * time.Millisecond)
+				if f, err := os.OpenFile(m.ConsoleLog, os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
+					_, _ = f.WriteString("[   16.050000] XFS (vext0): Ending recovery (logdev: internal)\n")
+					_ = f.Close()
+				}
+				ln, err := net.Listen("unix", sockPath)
+				if err != nil {
+					return
+				}
+				srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/proto")
+					w.WriteHeader(http.StatusOK)
+				})}
+				t.Cleanup(func() { _ = srv.Close() })
+				_ = srv.Serve(ln)
+			}()
+			return nil
+		}
+		mgr, err := NewManager(Config{
+			RunDir:         shortSockDir(t),
+			DisableNetwork: true,
+			BootTimeout:    200 * time.Millisecond,
+			BootLimit:      3 * time.Second,
+		}, WithVMM(fv), WithDialerFactory(func(string) guestd.DialFunc {
+			return guestd.UnixMapDialer(map[uint32]string{guestd.ControlPort: sockPath})
+		}))
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		start := time.Now()
+		inst, err := mgr.Start(t.Context(), LaunchSpec{ID: "ws-xfs-ok", CellHostPath: "0/72"})
+		if err != nil {
+			t.Fatalf("Start during XFS recovery failed: %v", err)
+		}
+		if inst.ID != "ws-xfs-ok" {
+			t.Fatalf("instance = %q, want ws-xfs-ok", inst.ID)
+		}
+		if took := time.Since(start); took < 400*time.Millisecond {
+			t.Fatalf("Start returned in %v, expected >= 400ms (past 200ms BootTimeout)", took)
+		}
+	})
+
+	t.Run("wedged XFS recovery still times out at BootLimit", func(t *testing.T) {
+		fv := newFakeVMM()
+		fv.onBoot = func(m Machine, _ LaunchSpec, _ Config) error {
+			return os.WriteFile(m.ConsoleLog, []byte(
+				"[   15.606144] XFS (vext0): Starting recovery (logdev: internal)\n",
+			), 0o644)
+		}
+		mgr, err := NewManager(Config{
+			RunDir:         shortSockDir(t),
+			DisableNetwork: true,
+			BootTimeout:    150 * time.Millisecond,
+			BootLimit:      500 * time.Millisecond,
+		}, WithVMM(fv), WithDialerFactory(func(string) guestd.DialFunc {
+			return guestd.UnixMapDialer(map[uint32]string{guestd.ControlPort: filepath.Join(shortSockDir(t), "nobody.sock")})
+		}))
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		_, err = mgr.Start(t.Context(), LaunchSpec{ID: "ws-xfs-stuck", CellHostPath: "0/73"})
+		if !errors.Is(err, ErrGuestdBootTimeout) {
+			t.Fatalf("Start err = %v, want ErrGuestdBootTimeout", err)
+		}
+		if !strings.Contains(err.Error(), "during filesystem recovery") {
+			t.Fatalf("Start err = %q, want filesystem recovery detail", err.Error())
+		}
+	})
+}
+
 func TestSetBridgeHostSocksAttachesToReconnectedVMs(t *testing.T) {
 	ctx := t.Context()
 	runDir := shortSockDir(t)

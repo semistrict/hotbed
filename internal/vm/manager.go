@@ -578,12 +578,16 @@ func (m *Manager) waitHealthy(ctx context.Context, unitName, consoleLog string, 
 		now := time.Now()
 		console.advanced(now)
 		switch {
-		case now.Sub(console.at) >= m.cfg.BootTimeout:
-			return checks, formatBootFailureErr(fmt.Errorf("%w: the guest's console has been silent for %s, %s into its boot (last err: %v)",
-				ErrGuestdBootTimeout, now.Sub(console.at).Round(time.Second), now.Sub(start).Round(time.Second), lastErr), consoleLog)
 		case now.After(limit):
+			if consoleInFSRecovery(consoleLog) {
+				return checks, formatBootFailureErr(fmt.Errorf("%w after %s during filesystem recovery (last err: %v)",
+					ErrGuestdBootTimeout, m.cfg.BootLimit, lastErr), consoleLog)
+			}
 			return checks, formatBootFailureErr(fmt.Errorf("%w after %s, while the guest's console still advanced (last err: %v)",
 				ErrGuestdBootTimeout, m.cfg.BootLimit, lastErr), consoleLog)
+		case now.Sub(console.at) >= m.cfg.BootTimeout && !consoleInFSRecovery(consoleLog):
+			return checks, formatBootFailureErr(fmt.Errorf("%w: the guest's console has been silent for %s, %s into its boot (last err: %v)",
+				ErrGuestdBootTimeout, now.Sub(console.at).Round(time.Second), now.Sub(start).Round(time.Second), lastErr), consoleLog)
 		}
 		select {
 		case <-ctx.Done():
@@ -610,6 +614,20 @@ func (c *consoleProgress) advanced(now time.Time) {
 	if st.Size() != c.size {
 		c.size, c.at = st.Size(), now
 	}
+}
+
+// consoleInFSRecovery reports whether the guest console tail shows XFS
+// actively replaying a dirty journal ("Starting recovery" without a
+// subsequent "Ending recovery"). XFS produces no console output during
+// recovery, which can exceed BootTimeout (30s) after an ungraceful stop of a
+// busy workspace, so waitHealthy lets recovery run up to BootLimit (#17313).
+func consoleInFSRecovery(consoleLog string) bool {
+	tail := readTail(consoleLog, 2048)
+	startIdx := strings.LastIndex(tail, "Starting recovery")
+	if startIdx < 0 {
+		return false
+	}
+	return strings.LastIndex(tail, "Ending recovery") < startIdx
 }
 
 // ErrGuestdBootTimeout is wrapped by waitForGuestd when a VM fails to bring
