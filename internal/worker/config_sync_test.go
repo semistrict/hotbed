@@ -558,18 +558,25 @@ func TestDefaultVMSizeAndHostDefaults(t *testing.T) {
 			wantMemMiB: vm.MaxFirecrackerMemMiB,
 		},
 		{
-			name:       "macOS 11c 18G keeps 1/8 OS headroom",
-			res:        &pb.Resources{Cpus: 11, MemoryBytes: 18 * GiB},
+			name:       "macOS 11c 18G usable budget (13.5G after 1/4 OS+daemon headroom)",
+			res:        &pb.Resources{Cpus: 11, MemoryBytes: darwinUsableMemory(18 * GiB)},
 			onMachined: true,
 			wantCPUs:   11,
-			wantMemMiB: 16128, // 18 GiB - 2.25 GiB = 15.75 GiB
+			wantMemMiB: 13824, // 18 GiB - 4.5 GiB = 13.5 GiB
 		},
 		{
-			name:       "macOS 15c 48G keeps 1/8 OS headroom",
-			res:        &pb.Resources{Cpus: 15, MemoryBytes: 48 * GiB},
+			name:       "macOS 15c 48G usable budget (36G after 1/4 OS+daemon headroom)",
+			res:        &pb.Resources{Cpus: 15, MemoryBytes: darwinUsableMemory(48 * GiB)},
 			onMachined: true,
 			wantCPUs:   15,
-			wantMemMiB: 42 * 1024, // 48 GiB - 6 GiB = 42 GiB
+			wantMemMiB: 36 * 1024, // 48 GiB - 12 GiB = 36 GiB
+		},
+		{
+			name:       "macOS 8G caps headroom at half (4G usable)",
+			res:        &pb.Resources{Cpus: 8, MemoryBytes: darwinUsableMemory(8 * GiB)},
+			onMachined: true,
+			wantCPUs:   8,
+			wantMemMiB: 4 * 1024,
 		},
 	}
 	for _, tc := range cases {

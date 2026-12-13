@@ -400,12 +400,24 @@ func (b *VMBackend) UpdateConfig(cfg statedir.VMConfig) {
 	b.pushManagerConfig(cfg, effVCPUs, effMemMiB)
 }
 
+// darwinUsableMemory deducts macOS OS, WindowServer, cladefsd, and machined
+// headroom (max(total/4, 4 GiB), capped at total/2) from physical RAM so
+// admission (admitLimit) and default VM sizing do not overcommit Macs (e.g.
+// leaving 4.5 GiB for the host on an 18 GiB MacBook -> 13.5 GiB usable).
+func darwinUsableMemory(total int64) int64 {
+	if total <= 0 {
+		return 0
+	}
+	room := min(max(total/4, 4<<30), total/2)
+	return max(total-room, minVMMemory)
+}
+
 // defaultVMSize computes the default VM size from the host's reported
 // resources: all usable CPUs (capped at Firecracker's 32-vCPU KVM limit on
-// Linux) and all usable host memory (on Linux, res.MemoryBytes is already the
-// work slice budget after deducting OS headroom, cladefsd reserve, and zram
-// footprint; on macOS, where there is no cgroup slice, reserve max(total/8,
-// 2 GiB) for the OS and desktop).
+// Linux) and all usable host memory (on Linux, res.MemoryBytes is already
+// backstop.High after deducting OS headroom, cladefsd reserve, and zram
+// footprint; on macOS, darwinSystem.Resources already deducts OS/daemon
+// headroom via darwinUsableMemory).
 func defaultVMSize(res *pb.Resources, isDarwin bool) (vcpus, memMiB int) {
 	if res == nil {
 		return 0, 0
@@ -417,12 +429,7 @@ func defaultVMSize(res *pb.Resources, isDarwin bool) (vcpus, memMiB int) {
 		}
 	}
 	if memBytes := res.GetMemoryBytes(); memBytes > 0 {
-		usable := memBytes
-		if isDarwin {
-			room := min(max(memBytes/8, 2<<30), memBytes/2)
-			usable = memBytes - room
-		}
-		memMiB = max(int(usable>>20), int(minVMMemory>>20))
+		memMiB = max(int(memBytes>>20), int(minVMMemory>>20))
 		if !isDarwin {
 			memMiB = min(memMiB, vm.MaxFirecrackerMemMiB)
 		}

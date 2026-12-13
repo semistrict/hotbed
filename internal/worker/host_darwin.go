@@ -61,7 +61,7 @@ func (darwinSystem) Resources() (*pb.Resources, error) {
 		Os:          runtime.GOOS,
 		Arch:        runtime.GOARCH,
 		Cpus:        int32(runtime.NumCPU()),
-		MemoryBytes: mem.Total,
+		MemoryBytes: darwinUsableMemory(mem.Total),
 		SwapBytes:   mem.SwapTotal,
 		Kernel:      "Darwin " + release,
 		Machine:     strings.TrimPrefix(machine, "Apple "),
