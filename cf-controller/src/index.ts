@@ -50,6 +50,7 @@ const DO_PREFIXES = [
 	"/artifacts/",
 	"/admin/",
 	"/board/attachments/",
+	"/sync-bundles/",
 ];
 
 const STATIC_ASSET_EXT_RE =

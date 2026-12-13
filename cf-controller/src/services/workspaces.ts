@@ -99,6 +99,7 @@ import { WORKER_RPC_TIMEOUT_MS, type ControllerContext } from "../context.ts";
 import { parseDurationMs } from "../durations.ts";
 import { waitAtMost } from "../waits.ts";
 import { ErrorCode, codeOf, fromWorkerError, hotbedError } from "../errors.ts";
+import { SAFE_SYNC_BUNDLE_ID_RE, syncBundleR2Key } from "../sync-bundles-route.ts";
 import { commandSlug, MAX_COMMAND_DESCRIPTION_LEN, newCommandId, newId } from "../ids.ts";
 import {
 	buildCandidates,
@@ -360,7 +361,10 @@ export function discardRacedWorkspace(
 	);
 }
 
-export function createWorkspaceService(ctrl: ControllerContext): {
+export function createWorkspaceService(
+	ctrl: ControllerContext,
+	bucket?: R2Bucket,
+): {
 	impl: ServiceImpl<typeof WorkspaceService>;
 	helpers: WorkspaceHelpers;
 } {
@@ -1865,7 +1869,8 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 
 		async sync(reqs, ctx) {
 			// The first message names the workspace; the rest are its
-			// bundles' bytes, passed on as they come.
+			// bundles' bytes, passed on as they come (or streamed from R2 when
+			// header.r2BundleId names a staged multipart upload).
 			const it = reqs[Symbol.asyncIterator]();
 			const first = await it.next();
 			if (first.done || first.value.msg.case !== "header") {
@@ -1876,8 +1881,66 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 			const { host, row } = workspaceOf(header.workspaceId);
 			ctrl.noteSessionWork(row.session);
 			const endWork = ctrl.beginActiveSessionWork(row.session);
+
+			const stagedId = header.r2BundleId.trim();
+			let stagedKey = "";
+			let stagedObj: R2ObjectBody | null = null;
+			if (stagedId) {
+				if (!SAFE_SYNC_BUNDLE_ID_RE.test(stagedId)) {
+					endWork();
+					throw hotbedError(ErrorCode.InvalidArgs, "invalid r2_bundle_id");
+				}
+				if (!bucket) {
+					endWork();
+					throw hotbedError(
+						ErrorCode.Conflict,
+						"R2 staging bucket is not configured on this controller",
+					);
+				}
+				stagedKey = syncBundleR2Key(ctrl.clusterId, stagedId);
+				stagedObj = await bucket.get(stagedKey);
+				if (!stagedObj) {
+					endWork();
+					throw hotbedError(ErrorCode.NotFound, `staged sync bundle ${stagedId} not found in R2`);
+				}
+			}
+
+			// Clear r2BundleId before forwarding so old and new workers alike see a
+			// standard SyncHeader followed by 256 KiB chunk frames.
+			const forwardedHead = stagedId
+				? create(SyncRequestSchema, {
+						msg: {
+							case: "header",
+							value: { ...header, r2BundleId: "" },
+						},
+					})
+				: head;
+
 			async function* all() {
-				yield head;
+				yield forwardedHead;
+				if (stagedObj) {
+					// Drain any trailing client stream messages (should be none).
+					for (let r = await it.next(); !r.done; r = await it.next()) {
+						// ignore
+					}
+					const reader = stagedObj.body.getReader();
+					const chunkSize = 256 << 10;
+					try {
+						while (true) {
+							const { done, value } = await reader.read();
+							if (done) break;
+							for (let off = 0; off < value.byteLength; off += chunkSize) {
+								const slice = value.subarray(off, Math.min(off + chunkSize, value.byteLength));
+								yield create(SyncRequestSchema, {
+									msg: { case: "chunk", value: slice },
+								});
+							}
+						}
+					} finally {
+						reader.releaseLock();
+					}
+					return;
+				}
 				for (let r = await it.next(); !r.done; r = await it.next()) yield r.value;
 			}
 			try {
@@ -1901,6 +1964,9 @@ export function createWorkspaceService(ctrl: ControllerContext): {
 			} catch (err) {
 				throw fromWorkerError(host, err);
 			} finally {
+				if (stagedKey && bucket) {
+					await bucket.delete(stagedKey).catch(() => {});
+				}
 				endWork();
 			}
 		},

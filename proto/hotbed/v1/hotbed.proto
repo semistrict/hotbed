@@ -1888,6 +1888,11 @@ message SyncHeader {
   // them again. Refused (CONFLICT) when the workspace's checkout of repo has
   // another tree; the caller then syncs in full.
   bool steps_only = 11;
+  // Optional R2-staged sync bundle ID uploaded via /sync-bundles/{id}
+  // multipart upload when the sync payload exceeds Cloudflare Workers' 100 MiB
+  // request body limit. The controller streams the staged object to the worker
+  // and clears this field before forwarding.
+  string r2_bundle_id = 12;
 }
 
 // SyncSubmodule is a submodule snapshot a sync carries, as a git bundle.

@@ -9105,7 +9105,12 @@ type SyncHeader struct {
 	// sends its steps alone, so a workspace whose steps were interrupted runs
 	// them again. Refused (CONFLICT) when the workspace's checkout of repo has
 	// another tree; the caller then syncs in full.
-	StepsOnly     bool `protobuf:"varint,11,opt,name=steps_only,json=stepsOnly,proto3" json:"steps_only,omitempty"`
+	StepsOnly bool `protobuf:"varint,11,opt,name=steps_only,json=stepsOnly,proto3" json:"steps_only,omitempty"`
+	// Optional R2-staged sync bundle ID uploaded via /sync-bundles/{id}
+	// multipart upload when the sync payload exceeds Cloudflare Workers' 100 MiB
+	// request body limit. The controller streams the staged object to the worker
+	// and clears this field before forwarding.
+	R2BundleId    string `protobuf:"bytes,12,opt,name=r2_bundle_id,json=r2BundleId,proto3" json:"r2_bundle_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -9215,6 +9220,13 @@ func (x *SyncHeader) GetStepsOnly() bool {
 		return x.StepsOnly
 	}
 	return false
+}
+
+func (x *SyncHeader) GetR2BundleId() string {
+	if x != nil {
+		return x.R2BundleId
+	}
+	return ""
 }
 
 // SyncSubmodule is a submodule snapshot a sync carries, as a git bundle.
@@ -56170,7 +56182,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\vSyncRequest\x12/\n" +
 	"\x06header\x18\x01 \x01(\v2\x15.hotbed.v1.SyncHeaderH\x00R\x06header\x12\x16\n" +
 	"\x05chunk\x18\x02 \x01(\fH\x00R\x05chunkB\x05\n" +
-	"\x03msg\"\xf3\x02\n" +
+	"\x03msg\"\x95\x03\n" +
 	"\n" +
 	"SyncHeader\x12!\n" +
 	"\fworkspace_id\x18\x01 \x01(\tR\vworkspaceId\x12\x16\n" +
@@ -56188,7 +56200,9 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x05steps\x18\n" +
 	" \x03(\v2\x0f.hotbed.v1.StepR\x05steps\x12\x1d\n" +
 	"\n" +
-	"steps_only\x18\v \x01(\bR\tstepsOnly\"^\n" +
+	"steps_only\x18\v \x01(\bR\tstepsOnly\x12 \n" +
+	"\fr2_bundle_id\x18\f \x01(\tR\n" +
+	"r2BundleId\"^\n" +
 	"\rSyncSubmodule\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x16\n" +
 	"\x06commit\x18\x02 \x01(\tR\x06commit\x12!\n" +

@@ -4,6 +4,7 @@ import { drizzle, type DrizzleSqliteDODatabase } from "drizzle-orm/durable-sqlit
 import { migrate } from "drizzle-orm/durable-sqlite/migrator";
 import migrations from "../drizzle/migrations.js";
 import { handleAdminRoute } from "./admin-routes.ts";
+import { handleSyncBundleRoute } from "./sync-bundles-route.ts";
 import {
 	authenticateRequest,
 	INTERNAL_DEFAULT_DO_HEADER,
@@ -371,7 +372,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			this.ctrl.placementWaitCapMs = this.test.placementWaitCapMs;
 		}
 
-		const wsSvc = createWorkspaceService(this.ctrl);
+		const wsSvc = createWorkspaceService(this.ctrl, this.env.GC_BUCKET);
 		const schedSvc = createScheduleService(this.ctrl, wsSvc.helpers);
 		this.scheduleRunner = schedSvc.runner;
 		const ciSvc = createCIService(
@@ -1225,6 +1226,28 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 				);
 			}
 			return serveBoardAttachment(this.boardSvc.store, request, id);
+		}
+
+		// Staged large sync bundle uploads (/sync-bundles/{id}, stored in R2)
+		if (pathname.startsWith("/sync-bundles/")) {
+			const caller = await this.authOr(request, 401);
+			if (caller instanceof Response) return caller;
+			if (caller.role !== "owner") {
+				return Response.json(
+					{
+						code: ErrorCode.NotAuthorized,
+						message: "owner authentication required for /sync-bundles/",
+					},
+					{ status: 403 },
+				);
+			}
+			return handleSyncBundleRoute(
+				request,
+				url,
+				this.env.GC_BUCKET,
+				this.ctrl.clusterId,
+				this.ctrl.now(),
+			);
 		}
 
 		// Streaming Cloudflare v4 API proxy for workers and workspaces (/cf-api/...)

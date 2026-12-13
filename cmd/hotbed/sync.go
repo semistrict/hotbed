@@ -4,9 +4,14 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -17,6 +22,7 @@ import (
 	"github.com/semistrict/hotbed/internal/gen/hotbed/v1/hotbedv1connect"
 	"github.com/semistrict/hotbed/internal/gitops"
 	"github.com/semistrict/hotbed/internal/reposteps"
+	"google.golang.org/protobuf/proto"
 )
 
 type syncCmd struct {
@@ -83,6 +89,15 @@ func (c *syncCmd) Exec(ctx context.Context, d deps) (any, error) {
 }
 
 const syncChunk = 256 << 10
+
+// syncR2Threshold is the payload size above which sendSync stages the bundle
+// via R2 multipart upload (/sync-bundles/{id}) instead of streaming it in a
+// single HTTP POST, avoiding Cloudflare Workers' 100 MiB request body limit
+// (board #17332). Vars so tests can override them.
+var (
+	syncR2Threshold int64 = 50 << 20
+	syncR2PartSize  int64 = 32 << 20
+)
 
 // setupCancelledError is returned by syncSaying when the workspace's setup
 // command was cancelled (for example after waiting on node pressure) so callers
@@ -272,10 +287,24 @@ func sendSync(ctx context.Context, w workerClients, header *pb.SyncHeader, paylo
 			progress.Wait()
 		}()
 	}
+	sendHeader := header
+	sendPayload := payload
+	if totalBytes > syncR2Threshold && !w.direct && w.stageSync != nil {
+		bundleID, supported, err := w.stageSync(ctx, payload)
+		if err != nil {
+			return nil, err
+		}
+		if supported && bundleID != "" {
+			cloned := proto.Clone(header).(*pb.SyncHeader)
+			cloned.R2BundleId = bundleID
+			sendHeader = cloned
+			sendPayload = nil
+		}
+	}
 	var since time.Time
 	var noticed bool
 	for {
-		res, err := sendSyncOnce(ctx, w.stream, header, payload)
+		res, err := sendSyncOnce(ctx, w.stream, sendHeader, sendPayload)
 		if err == nil {
 			return res, nil
 		}
@@ -309,6 +338,168 @@ func sendSync(ctx context.Context, w workerClients, header *pb.SyncHeader, paylo
 		case <-time.After(time.Second):
 		}
 	}
+}
+
+type stagedPart struct {
+	PartNumber int    `json:"partNumber"`
+	ETag       string `json:"etag"`
+}
+
+// stageSyncBundleMultipart uploads payload via /sync-bundles/{id} R2 multipart
+// upload in syncR2PartSize parts. Returns supported=false when the controller
+// does not expose /sync-bundles/ (404) or has no R2 bucket configured (503).
+func stageSyncBundleMultipart(
+	ctx context.Context,
+	hc *http.Client,
+	baseURL string,
+	authorize func(http.Header) error,
+	payload [][]byte,
+) (string, bool, error) {
+	if hc == nil {
+		hc = http.DefaultClient
+	}
+	var rawID [12]byte
+	if _, err := rand.Read(rawID[:]); err != nil {
+		return "", false, fmt.Errorf("generate sync bundle id: %w", err)
+	}
+	bundleID := "sync-" + hex.EncodeToString(rawID[:])
+	endpoint := strings.TrimRight(baseURL, "/") + "/sync-bundles/" + url.PathEscape(bundleID)
+
+	// 1. Start multipart upload.
+	startReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint+"?uploads", nil)
+	if err != nil {
+		return "", false, err
+	}
+	if authorize != nil {
+		if err := authorize(startReq.Header); err != nil {
+			return "", false, err
+		}
+	}
+	startResp, err := hc.Do(startReq)
+	if err != nil {
+		return "", false, fmt.Errorf("start staged sync upload: %w", err)
+	}
+	startBody, _ := io.ReadAll(startResp.Body)
+	startResp.Body.Close()
+	if startResp.StatusCode == http.StatusNotFound || startResp.StatusCode == http.StatusServiceUnavailable {
+		return "", false, nil
+	}
+	if startResp.StatusCode != http.StatusOK {
+		return "", false, fmt.Errorf("start staged sync upload: HTTP %d: %s", startResp.StatusCode, strings.TrimSpace(string(startBody)))
+	}
+	var startOut struct {
+		UploadID string `json:"uploadId"`
+	}
+	if err := json.Unmarshal(startBody, &startOut); err != nil || startOut.UploadID == "" {
+		return "", false, fmt.Errorf("start staged sync upload: invalid response %q", strings.TrimSpace(string(startBody)))
+	}
+
+	abortUpload := func() {
+		abortCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(abortCtx, http.MethodDelete, endpoint+"?uploadId="+url.QueryEscape(startOut.UploadID), nil)
+		if err != nil {
+			return
+		}
+		if authorize != nil {
+			_ = authorize(req.Header)
+		}
+		if resp, err := hc.Do(req); err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+		}
+	}
+
+	// 2. Upload parts in syncR2PartSize slices.
+	partSize := syncR2PartSize
+	if partSize <= 0 {
+		partSize = 32 << 20
+	}
+	readers := make([]io.Reader, 0, len(payload))
+	for _, b := range payload {
+		if len(b) > 0 {
+			readers = append(readers, bytes.NewReader(b))
+		}
+	}
+	joined := io.MultiReader(readers...)
+	var parts []stagedPart
+	buf := make([]byte, partSize)
+	for partNum := 1; ; partNum++ {
+		n, rerr := io.ReadFull(joined, buf)
+		if n > 0 {
+			partURL := fmt.Sprintf("%s?uploadId=%s&partNumber=%d", endpoint, url.QueryEscape(startOut.UploadID), partNum)
+			putReq, err := http.NewRequestWithContext(ctx, http.MethodPut, partURL, bytes.NewReader(buf[:n]))
+			if err != nil {
+				abortUpload()
+				return "", false, err
+			}
+			putReq.ContentLength = int64(n)
+			putReq.Header.Set("Content-Type", "application/octet-stream")
+			if authorize != nil {
+				if err := authorize(putReq.Header); err != nil {
+					abortUpload()
+					return "", false, err
+				}
+			}
+			putResp, err := hc.Do(putReq)
+			if err != nil {
+				abortUpload()
+				return "", false, fmt.Errorf("upload sync part %d: %w", partNum, err)
+			}
+			putBody, _ := io.ReadAll(putResp.Body)
+			putResp.Body.Close()
+			if putResp.StatusCode != http.StatusOK {
+				abortUpload()
+				return "", false, fmt.Errorf("upload sync part %d: HTTP %d: %s", partNum, putResp.StatusCode, strings.TrimSpace(string(putBody)))
+			}
+			var partOut stagedPart
+			if err := json.Unmarshal(putBody, &partOut); err != nil || partOut.ETag == "" {
+				abortUpload()
+				return "", false, fmt.Errorf("upload sync part %d: invalid response %q", partNum, strings.TrimSpace(string(putBody)))
+			}
+			parts = append(parts, partOut)
+		}
+		if errors.Is(rerr, io.EOF) || errors.Is(rerr, io.ErrUnexpectedEOF) {
+			break
+		}
+		if rerr != nil {
+			abortUpload()
+			return "", false, rerr
+		}
+	}
+
+	// 3. Complete multipart upload.
+	completeBody, err := json.Marshal(struct {
+		Parts []stagedPart `json:"parts"`
+	}{Parts: parts})
+	if err != nil {
+		abortUpload()
+		return "", false, err
+	}
+	completeReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint+"?uploadId="+url.QueryEscape(startOut.UploadID), bytes.NewReader(completeBody))
+	if err != nil {
+		abortUpload()
+		return "", false, err
+	}
+	completeReq.Header.Set("Content-Type", "application/json")
+	if authorize != nil {
+		if err := authorize(completeReq.Header); err != nil {
+			abortUpload()
+			return "", false, err
+		}
+	}
+	completeResp, err := hc.Do(completeReq)
+	if err != nil {
+		abortUpload()
+		return "", false, fmt.Errorf("complete staged sync upload: %w", err)
+	}
+	compRespBody, _ := io.ReadAll(completeResp.Body)
+	completeResp.Body.Close()
+	if completeResp.StatusCode != http.StatusOK {
+		abortUpload()
+		return "", false, fmt.Errorf("complete staged sync upload: HTTP %d: %s", completeResp.StatusCode, strings.TrimSpace(string(compRespBody)))
+	}
+	return bundleID, true, nil
 }
 
 func sendSyncOnce(ctx context.Context, streamClient hotbedv1connect.WorkspaceServiceClient, header *pb.SyncHeader, payload [][]byte) (*pb.SyncResponse, error) {

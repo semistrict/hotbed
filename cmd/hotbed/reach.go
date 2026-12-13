@@ -31,6 +31,10 @@ type workerClients struct {
 	resetStream   func()
 	rideOut       time.Duration
 	stderr        io.Writer
+	// stageSync uploads a large sync payload to the controller's R2 staging
+	// route (/sync-bundles/{id}) via multipart upload so syncs >50 MiB bypass
+	// Cloudflare Workers' 100 MiB single-request body limit.
+	stageSync func(ctx context.Context, payload [][]byte) (bundleID string, supported bool, err error)
 	// direct: calls and stream reach this machine's own worker over its
 	// socket, past the controller and the checks it makes of a worker.
 	direct bool
@@ -54,6 +58,15 @@ func (f controllerClient) reach(d deps, node string) (workerClients, error) {
 		resetStream: func() { api.ResetClientTransport(d.stream) },
 		rideOut:     d.rideOut,
 		stderr:      d.stderr,
+		stageSync: func(ctx context.Context, payload [][]byte) (string, bool, error) {
+			base, err := api.ControllerBaseURL(f.Controller)
+			if err != nil {
+				return "", false, err
+			}
+			return stageSyncBundleMultipart(ctx, d.stream, base, func(h http.Header) error {
+				return f.authorize(ctx, d, h)
+			}, payload)
+		},
 	}
 	localWorker := d.localWorker
 	if localWorker == nil {
