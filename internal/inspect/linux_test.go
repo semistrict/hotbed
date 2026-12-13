@@ -1005,6 +1005,9 @@ func isBPFTracePermissionError(out string) bool {
 }
 
 func TestLinuxBPFTraceLiveProbes(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("bpftrace requires root")
+	}
 	bpfBin, err := exec.LookPath("bpftrace")
 	if err != nil {
 		t.Skip("bpftrace not installed")
@@ -1016,7 +1019,9 @@ func TestLinuxBPFTraceLiveProbes(t *testing.T) {
 	if _, err := os.Stat(selfCG); err != nil {
 		t.Skipf("self cgroup %s not accessible: %v", selfCG, err)
 	}
-	probeCtx, probeCancel := context.WithTimeout(t.Context(), 10*time.Second)
+	// Cold-loading bpftrace + libLLVM.so on macOS arm64 VMs can take ~45s of
+	// page-fault I/O before bpftrace prints anything (board #17289).
+	probeCtx, probeCancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer probeCancel()
 	probe := runToolCommand(probeCtx, bpfBin, "-B", "none", "-e", "interval:ms:100 { exit(); }")
 	if out, err := probe.CombinedOutput(); err != nil {
