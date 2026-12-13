@@ -391,7 +391,7 @@ function makeInMemoryCIHarness(
 					[...runs.values()].filter(
 						(r) =>
 							r.project === project &&
-							r.workflowName === workflowName &&
+							(!workflowName || r.workflowName === workflowName) &&
 							r.githubPrNumber === prNumber &&
 							(r.status === "queued" || r.status === "running"),
 					),

@@ -3444,6 +3444,8 @@ export function createCIService(
 				}
 			}
 			if (job.status === "queued" || job.status === "running") {
+				retryAfter.delete(job.id);
+				retryCount.delete(job.id);
 				ctrl.store.ci.updateJob(job.id, {
 					status: "completed",
 					conclusion: "cancelled",
@@ -3785,20 +3787,51 @@ export function createCIService(
 
 		if (event === "pull_request") {
 			const action = typeof payload.action === "string" ? payload.action : "";
-			if (!["opened", "synchronize", "reopened", "ready_for_review"].includes(action)) {
-				return jsonRes(200, { ok: true, ignored: `pull_request.${action}` });
-			}
 			const pr =
 				payload.pull_request && typeof payload.pull_request === "object"
 					? (payload.pull_request as {
 							number?: number;
 							draft?: boolean;
+							merged?: boolean;
 							user?: { login?: string };
 							head?: { sha?: string; ref?: string; repo?: { full_name?: string } | null };
 							base?: { sha?: string; ref?: string; repo?: { full_name?: string } | null };
 						})
 					: undefined;
 			const prNumber = Number(pr?.number ?? payload.number ?? 0);
+
+			if (action === "closed") {
+				if (!prNumber) {
+					return jsonRes(400, {
+						ok: false,
+						error: "pull_request payload missing number",
+					});
+				}
+				const merged = Boolean(pr?.merged);
+				const reason = merged ? `PR #${prNumber} was merged` : `PR #${prNumber} was closed`;
+				const webhookRepo = webhook.githubRepo.toLowerCase();
+				const active = ctrl.store.ci.activeRunsForPR(webhook.project, "", prNumber);
+				const cancelledRuns: string[] = [];
+				for (const oldRun of active) {
+					if (oldRun.githubRepo && webhookRepo && oldRun.githubRepo.toLowerCase() !== webhookRepo) {
+						continue;
+					}
+					await cancelRunInternal(oldRun.id, reason);
+					cancelledRuns.push(oldRun.id);
+				}
+				return jsonRes(200, {
+					ok: true,
+					event: "pull_request",
+					action,
+					merged,
+					prNumber,
+					cancelledRuns,
+				});
+			}
+
+			if (!["opened", "synchronize", "reopened", "ready_for_review"].includes(action)) {
+				return jsonRes(200, { ok: true, ignored: `pull_request.${action}` });
+			}
 			const sha = (pr?.head?.sha ?? "").trim();
 			const baseBranch = (pr?.base?.ref ?? "").trim();
 			const baseSha = (pr?.base?.sha ?? "").trim();

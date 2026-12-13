@@ -482,6 +482,46 @@ jobs:
 		const afterRerun = await ci.getCIRun({ runId: secondPrRunId });
 		expect(afterRerun.jobs[0].attempt).toBe(2);
 
+		// Merging PR #42 cancels its active runs and jobs immediately.
+		const prMergedRes = await postWebhook(
+			wh.webhookUrl,
+			secret,
+			"pull_request",
+			"deliv-pr-merged",
+			{
+				action: "closed",
+				number: 42,
+				repository: { full_name: "acme/widgets" },
+				pull_request: {
+					number: 42,
+					merged: true,
+					head: {
+						sha: "6666666666666666666666666666666666666666",
+						ref: "feat/foo",
+						repo: { full_name: "acme/widgets" },
+					},
+					base: { ref: "main", repo: { full_name: "acme/widgets" } },
+				},
+				sender: { login: "bob" },
+			},
+		);
+		expect(prMergedRes.status).toBe(200);
+		expect(await prMergedRes.json()).toMatchObject({
+			ok: true,
+			event: "pull_request",
+			action: "closed",
+			merged: true,
+			prNumber: 42,
+			cancelledRuns: [secondPrRunId],
+		});
+		const afterMerge = await ci.getCIRun({ runId: secondPrRunId });
+		expect(afterMerge.run?.status).toBe("completed");
+		expect(afterMerge.run?.conclusion).toBe("cancelled");
+		for (const j of afterMerge.jobs) {
+			expect(j.status).toBe("completed");
+			expect(j.conclusion).toBe("cancelled");
+		}
+
 		// Update: allow fork PRs, rotate secret, pause, then delete.
 		const updated = await ci.updateCIWebhook({
 			id: wh.id,
@@ -517,9 +557,44 @@ jobs:
 				sender: { login: "stranger" },
 			},
 		);
-		expect(
-			((await allowedForkRes.json()) as { triggeredRuns: string[] }).triggeredRuns,
-		).toHaveLength(1);
+		const allowedForkBody = (await allowedForkRes.json()) as { triggeredRuns: string[] };
+		expect(allowedForkBody.triggeredRuns).toHaveLength(1);
+		const forkRunId = allowedForkBody.triggeredRuns[0];
+
+		// Closing PR #8 without merging also cancels its active run immediately.
+		const forkClosedRes = await postWebhook(
+			wh.webhookUrl,
+			updated.secret,
+			"pull_request",
+			"deliv-pr-fork-closed",
+			{
+				action: "closed",
+				number: 8,
+				repository: { full_name: "acme/widgets" },
+				pull_request: {
+					number: 8,
+					merged: false,
+					head: {
+						sha: "7777777777777777777777777777777777777777",
+						ref: "patch-2",
+						repo: { full_name: "stranger/widgets" },
+					},
+					base: { ref: "main", repo: { full_name: "acme/widgets" } },
+				},
+				sender: { login: "bob" },
+			},
+		);
+		expect(forkClosedRes.status).toBe(200);
+		expect(await forkClosedRes.json()).toMatchObject({
+			ok: true,
+			action: "closed",
+			merged: false,
+			prNumber: 8,
+			cancelledRuns: [forkRunId],
+		});
+		const afterForkClose = await ci.getCIRun({ runId: forkRunId });
+		expect(afterForkClose.run?.status).toBe("completed");
+		expect(afterForkClose.run?.conclusion).toBe("cancelled");
 
 		// Pause webhook -> deliveries accepted as ignored without launching runs.
 		await ci.updateCIWebhook({ id: wh.id, active: false });

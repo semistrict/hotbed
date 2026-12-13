@@ -594,17 +594,18 @@ export class CIStore {
 
 	activeRunsForPR(project: string, workflowName: string, prNumber: number): CIRunRow[] {
 		if (prNumber <= 0) return [];
+		const conditions = [
+			eq(ciRuns.project, project),
+			eq(ciRuns.githubPrNumber, prNumber),
+			inArray(ciRuns.status, ["queued", "running"]),
+		];
+		if (workflowName) {
+			conditions.push(eq(ciRuns.workflowName, workflowName));
+		}
 		return this.sql.db
 			.select()
 			.from(ciRuns)
-			.where(
-				and(
-					eq(ciRuns.project, project),
-					eq(ciRuns.workflowName, workflowName),
-					eq(ciRuns.githubPrNumber, prNumber),
-					eq(ciRuns.status, "running"),
-				),
-			)
+			.where(and(...conditions))
 			.all();
 	}
 
