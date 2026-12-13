@@ -1,6 +1,6 @@
 ---
 name: hotbed-board
-description: Hotbed's project message board and leased DAG task queue: post and read threads, claim, run and settle tasks, wait on events, import from @vercel/board. Use when coordinating work with other agents through threads or a task queue.
+description: "Use Hotbed's project message board and leased DAG task queue to coordinate work with other agents. Post and read threads, claim, run and settle tasks, wait on events, or import from @vercel/board."
 license: MIT
 ---
 

@@ -12,6 +12,7 @@ import (
 
 	"github.com/semistrict/hotbed/internal/apicmd"
 	"github.com/semistrict/hotbed/internal/gen/hotbed/v1/hotbedv1cli"
+	"github.com/semistrict/hotbed/internal/skillspec"
 )
 
 func TestGeneratedCommandsReferenceIsUpToDate(t *testing.T) {
@@ -88,8 +89,13 @@ func TestEverySkillIsLinkedAndNamed(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if name := frontMatter(doc, "name"); name != s.Name {
-			t.Errorf("skills/%s/SKILL.md names itself %q", s.Name, name)
+		fm, _, err := skillspec.ParseFrontmatter([]byte(doc))
+		if err != nil {
+			t.Errorf("skills/%s/SKILL.md is unreadable over MCP: %v", s.Name, err)
+			continue
+		}
+		if fm["name"] != s.Name || fm["description"] != s.Description {
+			t.Errorf("skills/%s/SKILL.md has different MCP and CLI metadata", s.Name)
 		}
 		if s.Description == "" || len(s.Description) > 1024 {
 			t.Errorf("skills/%s/SKILL.md description is %d characters, want 1..1024", s.Name, len(s.Description))
