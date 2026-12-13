@@ -516,14 +516,14 @@ func (s *Server) waitCommand(mc *managedCmd) {
 	if mc.master != nil {
 		// What it wrote last is still in its terminal: the pump reads it
 		// before guestd lets go.
-		if unread := releaseTerminal(mc.slave, mc.pumped); unread > 0 {
+		if unread := releaseTerminal(mc.master, mc.slave, mc.pumped); unread > 0 {
 			s.log.Warn("a command's terminal output went unread after it exited", "id", mc.id, "unreadBytes", unread)
 		}
 		// Everything else holding the terminal is killed with its cgroup,
 		// so the pump ends; one outside any cgroup is given a moment.
 		select {
 		case <-mc.pumped:
-		case <-time.After(2 * time.Second):
+		case <-time.After(terminalDrainPatience):
 			s.log.Warn("terminal still held after the command exited; closing it", "id", mc.id)
 		}
 		// A write blocked on a terminal no one reads would hold input

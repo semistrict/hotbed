@@ -159,12 +159,12 @@ func (s *Server) handleShellConn(ctx context.Context, conn net.Conn) {
 		// before guestd lets go, then reads on to EIO/EOF once nothing
 		// holds the terminal. Bound the wait in case a grandchild kept the
 		// slave open.
-		if unread := releaseTerminal(slave, outDone); unread > 0 {
+		if unread := releaseTerminal(master, slave, outDone); unread > 0 {
 			s.log.Warn("a shell's terminal output went unread after it exited", "unreadBytes", unread)
 		}
 		select {
 		case <-outDone:
-		case <-time.After(250 * time.Millisecond):
+		case <-time.After(terminalDrainPatience):
 			_ = master.Close()
 			<-outDone
 		}
