@@ -228,6 +228,9 @@ type EngineConfig struct {
 	// non-darwin hosts. On darwin it is enabled automatically so macOS workers
 	// can run native macOS CI jobs alongside machined Linux VMs.
 	EnableNativeHost bool
+	// DisableNativeHost suppresses the automatic native host runtime on darwin
+	// (used in multi-node placement tests that need a node without "host").
+	DisableNativeHost bool
 }
 
 func (e *Engine) streamKeepalive() time.Duration {
@@ -791,7 +794,7 @@ func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 		e.resources.Runtimes = []string{runtime.KindCladefs}
 		e.resources.Capabilities = []string{"http-proxy", CapOutputFilter}
 	}
-	if cfg.EnableNativeHost || goruntime.GOOS == "darwin" {
+	if !cfg.DisableNativeHost && (cfg.EnableNativeHost || goruntime.GOOS == "darwin") {
 		e.native = newNativeHostExecutor()
 		if !slices.Contains(e.resources.Runtimes, runtime.KindHost) {
 			e.resources.Runtimes = append(e.resources.Runtimes, runtime.KindHost)

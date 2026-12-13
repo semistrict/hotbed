@@ -464,3 +464,33 @@ func TestBuildNativeHostPathIncludesHomebrewRustupAndPrecedence(t *testing.T) {
 		seen[e] = true
 	}
 }
+
+func TestDisableNativeHostSuppressesHostRuntime(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	store := &fake.Store{Root: filepath.Join(dir, "store")}
+	eng, err := NewEngine(ctx, EngineConfig{
+		Dir:               dir,
+		Host:              "test-node",
+		NodeID:            "node-no-host",
+		EnableNativeHost:  true,
+		DisableNativeHost: true,
+		System:            fake.NewSystem(),
+		Store:             store,
+		Units:             &fake.Units{},
+		BaseImage:         fake.BaseImage(store),
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer eng.Close()
+
+	if eng.native != nil {
+		t.Fatal("expected native host executor to be nil when DisableNativeHost is set")
+	}
+	for _, rt := range eng.resources.GetRuntimes() {
+		if rt == runtime.KindHost {
+			t.Fatalf("runtimes = %v, should not include %q when DisableNativeHost is set", eng.resources.GetRuntimes(), runtime.KindHost)
+		}
+	}
+}

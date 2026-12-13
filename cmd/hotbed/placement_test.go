@@ -492,6 +492,8 @@ func TestRunRuntimeHostSyncAndFlagValidation(t *testing.T) {
 		func(cfg *worker.EngineConfig) {
 			if cfg.Host == "mini" {
 				cfg.EnableNativeHost = true
+			} else {
+				cfg.DisableNativeHost = true
 			}
 		},
 	}})
