@@ -118,6 +118,19 @@ func WithMachinedGOOS(goos string) MachinedOption {
 // service, on the same socket, hotbed makes its cells with). Its machines
 // outlive the worker (they are machined's), so a restarted worker takes them
 // back via Reconnect.
+type consoleTail struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+func (ct *consoleTail) stop() {
+	if ct == nil {
+		return
+	}
+	ct.cancel()
+	<-ct.done
+}
+
 type Machined struct {
 	client machinedv1.MachinedClient
 	// images is machined's images directory (its --images): kernels and
@@ -137,8 +150,8 @@ type Machined struct {
 	killPID     func(pid int) error
 
 	mu          sync.Mutex
-	consoles    map[string]context.CancelFunc // unit -> its console's copy
-	benchLeaves map[string]string             // unit -> bench cgroup leaf dir to remove in Free
+	consoles    map[string]*consoleTail // unit -> its console's copy
+	benchLeaves map[string]string       // unit -> bench cgroup leaf dir to remove in Free
 }
 
 // NewMachined runs VMs on the machined client talks to, whose images
@@ -147,7 +160,7 @@ func NewMachined(client machinedv1.MachinedClient, images string, opts ...Machin
 	d := &Machined{
 		client:      client,
 		images:      images,
-		consoles:    map[string]context.CancelFunc{},
+		consoles:    map[string]*consoleTail{},
 		benchLeaves: map[string]string{},
 	}
 	for _, opt := range opts {
@@ -430,13 +443,16 @@ func copyFileAtomicMode(src, dst string, mode os.FileMode) error {
 // back goes on where the last one left off.
 func (d *Machined) copyConsole(m Machine) {
 	ctx, cancel := context.WithCancel(context.Background())
+	tail := &consoleTail{cancel: cancel, done: make(chan struct{})}
 	d.mu.Lock()
-	if old := d.consoles[m.Unit]; old != nil {
-		old()
-	}
-	d.consoles[m.Unit] = cancel
+	old := d.consoles[m.Unit]
+	d.consoles[m.Unit] = tail
 	d.mu.Unlock()
+	if old != nil {
+		old.stop()
+	}
 	go func() {
+		defer close(tail.done)
 		defer cancel()
 		log, err := os.OpenFile(m.ConsoleLog, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 		if err != nil {
@@ -471,12 +487,10 @@ func (d *Machined) copyConsole(m Machine) {
 
 func (d *Machined) stopConsole(unit string) {
 	d.mu.Lock()
-	cancel := d.consoles[unit]
+	tail := d.consoles[unit]
 	delete(d.consoles, unit)
 	d.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
+	tail.stop()
 }
 
 // Stop deletes unit's machine, stopping it first if it runs: its cell is

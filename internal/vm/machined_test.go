@@ -267,6 +267,7 @@ func TestMachinedBootLinuxVsDarwinSpec(t *testing.T) {
 		mem := &fakeMemMigrator{}
 		vmm := NewMachined(fc, images, WithMachinedGOOS("linux"), WithMachinedMemoryCells(mem, sockDir))
 		vmDir := t.TempDir()
+		t.Cleanup(func() { vmm.stopConsole("hotbed-vm-ws-lin") })
 		booted, err := vmm.Boot(ctx, Machine{
 			ID:         "ws-lin",
 			Unit:       "hotbed-vm-ws-lin",
@@ -343,6 +344,7 @@ func TestMachinedBootLinuxVsDarwinSpec(t *testing.T) {
 		}
 		vmm := NewMachined(fc, images, WithMachinedGOOS("darwin"))
 		vmDir := t.TempDir()
+		t.Cleanup(func() { vmm.stopConsole("hotbed-vm-ws-mac") })
 		_, err := vmm.Boot(ctx, Machine{
 			ID:         "ws-mac",
 			Unit:       "hotbed-vm-ws-mac",
@@ -475,6 +477,7 @@ func TestMachinedStartRetriesTransientCellBusy(t *testing.T) {
 	mem := &fakeMemMigrator{}
 	vmm := NewMachined(fc, t.TempDir(), WithMachinedGOOS("linux"), WithMachinedMemoryCells(mem, t.TempDir()))
 	vmDir := t.TempDir()
+	t.Cleanup(func() { vmm.stopConsole("hotbed-vm-sbg67lsw") })
 	m := Machine{
 		ID:         "sbg67lsw",
 		Unit:       "hotbed-vm-sbg67lsw",
@@ -523,6 +526,7 @@ func TestMachinedStartDoesNotRetryNonBusyError(t *testing.T) {
 	mem := &fakeMemMigrator{}
 	vmm := NewMachined(fc, t.TempDir(), WithMachinedGOOS("linux"), WithMachinedMemoryCells(mem, t.TempDir()))
 	vmDir := t.TempDir()
+	t.Cleanup(func() { vmm.stopConsole("hotbed-vm-sbg67lsw") })
 	m := Machine{
 		ID:         "badcfg",
 		Unit:       "hotbed-vm-badcfg",
@@ -567,6 +571,7 @@ func TestMachinedStartExhaustedBusyReturnsErrCellBusy(t *testing.T) {
 	mem := &fakeMemMigrator{}
 	vmm := NewMachined(fc, t.TempDir(), WithMachinedGOOS("linux"), WithMachinedMemoryCells(mem, t.TempDir()))
 	vmDir := t.TempDir()
+	t.Cleanup(func() { vmm.stopConsole("hotbed-vm-sbg67lsw") })
 	m := Machine{
 		ID:         "wedged",
 		Unit:       "hotbed-vm-wedged",
