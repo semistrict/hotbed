@@ -1656,3 +1656,92 @@ func TestGuestExecutorDiscoversMachinedVMCgroup(t *testing.T) {
 		t.Fatalf("vmHostMemory after restart = (%q, %+v, %v), want (%q, 5GiB, true)", gotCG, gotMem, ok, cg2Rel)
 	}
 }
+
+// TestPeakMemoryBytesExcludesReclaimablePageCache ensures that a command's
+// recorded PeakMemoryBytes (used by CI to estimate future --mem placement)
+// tracks only its non-reclaimable working set (anon), never reclaimable file
+// page cache from guest memory.peak, Firecracker host RSS, or systemd
+// MemoryCurrent. Host admission/reclaim still sees PeakHeldBytes.
+func TestPeakMemoryBytesExcludesReclaimablePageCache(t *testing.T) {
+	ctx := t.Context()
+	e, u, _, now := parkEngine(t)
+
+	// 1. VM command: 500 MiB guest anon, 11 GiB Firecracker host RSS (page cache),
+	//    16 GiB guest cgroup memory.peak (page cache). Normal exit.
+	vmCmd := e.newCommand(&pb.CommandRecord{
+		Command: &pb.Command{
+			Id:          "vm-page-cache",
+			WorkspaceId: "a",
+			State:       running,
+			Kind:        "run",
+		},
+	})
+	e.mu.Lock()
+	e.commands[vmCmd.cmd().Id] = vmCmd
+	e.mu.Unlock()
+
+	const (
+		guestAnon   = 500 << 20
+		vmHostAnon  = 11 << 30
+		guestPeak   = 16 << 30
+	)
+	liveSt := guestState(
+		runtime.CommandStatus{
+			ID:         "vm-page-cache",
+			Running:    true,
+			MemoryAnon: guestAnon,
+			MemoryPeak: guestPeak,
+		},
+		unit.MemoryUse{Anon: vmHostAnon, Swap: 0},
+	)
+	e.observe(ctx, vmCmd, liveSt, *now)
+	if vmCmd.rec.PeakMemoryBytes != guestAnon {
+		t.Fatalf("live VM PeakMemoryBytes = %d, want guestAnon %d (not page-cache peak/host RSS)", vmCmd.rec.PeakMemoryBytes, int64(guestAnon))
+	}
+	if vmCmd.rec.PeakHeldBytes != vmHostAnon {
+		t.Fatalf("live VM PeakHeldBytes = %d, want vmHostAnon %d", vmCmd.rec.PeakHeldBytes, int64(vmHostAnon))
+	}
+
+	exitSt := guestState(
+		runtime.CommandStatus{
+			ID:         "vm-page-cache",
+			Exited:     true,
+			ExitCode:   0,
+			Result:     "success",
+			MemoryAnon: 0,
+			MemoryPeak: guestPeak,
+		},
+		unit.MemoryUse{Anon: vmHostAnon, Swap: 0},
+	)
+	e.observe(ctx, vmCmd, exitSt, now.Add(time.Second))
+	if vmCmd.rec.PeakMemoryBytes != guestAnon {
+		t.Fatalf("exited VM PeakMemoryBytes = %d, want guestAnon %d (must not fold non-OOM memory.peak)", vmCmd.rec.PeakMemoryBytes, int64(guestAnon))
+	}
+
+	// 2. Host cgroup command: 400 MiB memory.stat anon, 12 GiB systemd MemoryCurrent
+	//    (file page cache). PeakMemoryBytes must track anon, not MemoryCurrent.
+	hostCmd := e.newCommand(&pb.CommandRecord{
+		Command: &pb.Command{
+			Id:          "host-page-cache",
+			WorkspaceId: "a",
+			State:       running,
+			Kind:        "run",
+		},
+		Cgroup: "/hotbed.slice/hotbed-c-host-page-cache.service",
+	})
+	e.mu.Lock()
+	e.commands[hostCmd.cmd().Id] = hostCmd
+	e.mu.Unlock()
+
+	const hostAnon = 400 << 20
+	u.SetAnon("hotbed-c-host-page-cache", hostAnon)
+	e.observe(ctx, hostCmd, unit.State{
+		Loaded:  true,
+		Running: true,
+		Cgroup:  hostCmd.rec.Cgroup,
+		Memory:  12 << 30, // MemoryCurrent includes file cache
+	}, *now)
+	if hostCmd.rec.PeakMemoryBytes != hostAnon {
+		t.Fatalf("host cgroup PeakMemoryBytes = %d, want hostAnon %d (not MemoryCurrent)", hostCmd.rec.PeakMemoryBytes, int64(hostAnon))
+	}
+}

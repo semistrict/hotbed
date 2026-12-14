@@ -475,6 +475,7 @@ func guestState(st runtime.CommandStatus, mem unit.MemoryUse) unit.State {
 		OOMKilled:  st.OOMKilled,
 		VMExit:     st.VMExit,
 		Memory:             max(st.MemoryAnon, mem.Anon),
+		MemoryAnon:         st.MemoryAnon,
 		MemoryPeak:         st.MemoryPeak,
 		MemoryUse:          &mem,
 		WorkDiskTotalBytes: st.WorkDiskTotalBytes,

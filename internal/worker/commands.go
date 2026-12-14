@@ -936,18 +936,34 @@ func (e *Engine) observe(ctx context.Context, c *command, st unit.State, sampled
 	}
 	if st.Memory > 0 {
 		cmd.MemoryBytes = st.Memory
-		c.rec.PeakMemoryBytes = max(c.rec.PeakMemoryBytes, st.Memory)
 	}
-	c.rec.PeakMemoryBytes = max(c.rec.PeakMemoryBytes, st.MemoryPeak)
 	if hasMem {
 		cmd.SwapBytes = mem.Swap
 		if mem.Anon > cmd.MemoryBytes {
 			cmd.MemoryBytes = mem.Anon
-			c.rec.PeakMemoryBytes = max(c.rec.PeakMemoryBytes, mem.Anon)
 		}
 		c.rec.PeakHeldBytes = max(c.rec.PeakHeldBytes, mem.Held())
 	} else if memErr != nil && !st.Exited {
 		slog.Warn("read a command's memory", "command", cmd.Id, "err", memErr)
+	}
+	// PeakMemoryBytes records the command's non-reclaimable working set
+	// (cgroup memory.stat anon) rather than reclaimable file page cache:
+	// otherwise a small job running on a large node fills 10+ GiB of guest or
+	// host page cache and poisons future CI memory estimates, locking it out
+	// of smaller nodes and blocking co-tenancy. Host admission and reclaim
+	// still use PeakHeldBytes (which includes VM host RSS). On an OOM kill the
+	// kernel has already reclaimed file cache, so st.MemoryPeak reflects
+	// genuine memory exhaustion and catches sub-poll OOM spikes.
+	switch {
+	case st.MemoryUse != nil:
+		c.rec.PeakMemoryBytes = max(c.rec.PeakMemoryBytes, st.MemoryAnon)
+	case hasMem:
+		c.rec.PeakMemoryBytes = max(c.rec.PeakMemoryBytes, mem.Anon)
+	case st.Memory > 0:
+		c.rec.PeakMemoryBytes = max(c.rec.PeakMemoryBytes, st.Memory)
+	}
+	if st.OOMKilled || st.Result == "oom-kill" {
+		c.rec.PeakMemoryBytes = max(c.rec.PeakMemoryBytes, st.MemoryPeak)
 	}
 	// While it runs and as it ends: the node is given back only after.
 	e.checkIsolation(c, st.Exited)
@@ -968,7 +984,7 @@ func (e *Engine) observe(ctx context.Context, c *command, st unit.State, sampled
 		}
 		c.failure = "vm"
 		e.invalidateWorkspaceSyncLocked(cmd.WorkspaceId, "VM ended mid-run; sync state unknown")
-		e.end(c, failed, nil, vmExitReasonWithPeak(ex, c.rec.PeakMemoryBytes))
+		e.end(c, failed, nil, vmExitReasonWithPeak(ex, max(c.rec.PeakMemoryBytes, c.rec.PeakHeldBytes)))
 		return
 	}
 	if st.OOMKilled || st.Result == "oom-kill" {

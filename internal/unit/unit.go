@@ -341,6 +341,10 @@ type State struct {
 	Cgroup     string // path under /sys/fs/cgroup
 	CPUNanos   uint64
 	Memory     int64
+	// MemoryAnon is the command's own anonymous working-set memory (cgroup
+	// memory.stat anon, excluding reclaimable file page cache) when reported
+	// directly by the executor (e.g. guestd inside a Firecracker VM).
+	MemoryAnon int64
 	MemoryPeak int64
 	// WorkDiskTotalBytes and WorkDiskAvailBytes, when non-zero, carry the guest
 	// /work filesystem capacity and free space sampled when the command exited.
