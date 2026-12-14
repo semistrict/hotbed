@@ -1194,6 +1194,61 @@ func TestManagerStartWaitsForXFSRecoveryBeyondBootTimeout(t *testing.T) {
 		}
 	})
 
+	t.Run("recovers past BootTimeout even after >2KiB hung_task trace pushes Starting recovery past 2KiB tail (#17390)", func(t *testing.T) {
+		fv := newFakeVMM()
+		sockPath := filepath.Join(shortSockDir(t), "guestd.sock")
+		hungTrace := strings.Repeat("[   51.123456]  xlog_recover_inode_ra_pass2+0x42/0x90 [xfs]\n", 80) // >4 KiB
+		fv.onBoot = func(m Machine, _ LaunchSpec, _ Config) error {
+			if err := os.WriteFile(m.ConsoleLog, []byte(
+				"[    9.664391] XFS (vext0): Mounting V5 Filesystem\n"+
+					"[   15.606144] XFS (vext0): Starting recovery (logdev: internal)\n"+
+					hungTrace,
+			), 0o644); err != nil {
+				return err
+			}
+			go func() {
+				time.Sleep(450 * time.Millisecond)
+				if f, err := os.OpenFile(m.ConsoleLog, os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
+					_, _ = f.WriteString("[   52.050000] XFS (vext0): Ending recovery (logdev: internal)\n")
+					_ = f.Close()
+				}
+				ln, err := net.Listen("unix", sockPath)
+				if err != nil {
+					return
+				}
+				srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/proto")
+					w.WriteHeader(http.StatusOK)
+				})}
+				t.Cleanup(func() { _ = srv.Close() })
+				_ = srv.Serve(ln)
+			}()
+			return nil
+		}
+		mgr, err := NewManager(Config{
+			RunDir:         shortSockDir(t),
+			DisableNetwork: true,
+			BootTimeout:    200 * time.Millisecond,
+			BootLimit:      3 * time.Second,
+		}, WithVMM(fv), WithDialerFactory(func(string) guestd.DialFunc {
+			return guestd.UnixMapDialer(map[uint32]string{guestd.ControlPort: sockPath})
+		}))
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		start := time.Now()
+		inst, err := mgr.Start(t.Context(), LaunchSpec{ID: "ws-xfs-hung-trace", CellHostPath: "0/73"})
+		if err != nil {
+			t.Fatalf("Start during XFS recovery with hung_task trace failed: %v", err)
+		}
+		if inst.ID != "ws-xfs-hung-trace" {
+			t.Fatalf("instance = %q, want ws-xfs-hung-trace", inst.ID)
+		}
+		if took := time.Since(start); took < 400*time.Millisecond {
+			t.Fatalf("Start returned in %v, expected >= 400ms (past 200ms BootTimeout)", took)
+		}
+	})
+
 	t.Run("wedged XFS recovery still times out at BootLimit", func(t *testing.T) {
 		fv := newFakeVMM()
 		fv.onBoot = func(m Machine, _ LaunchSpec, _ Config) error {

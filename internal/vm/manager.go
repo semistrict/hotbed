@@ -616,13 +616,18 @@ func (c *consoleProgress) advanced(now time.Time) {
 	}
 }
 
-// consoleInFSRecovery reports whether the guest console tail shows XFS
-// actively replaying a dirty journal ("Starting recovery" without a
-// subsequent "Ending recovery"). XFS produces no console output during
-// recovery, which can exceed BootTimeout (30s) after an ungraceful stop of a
-// busy workspace, so waitHealthy lets recovery run up to BootLimit (#17313).
+// consoleInFSRecovery reports whether the guest console shows XFS actively
+// replaying a dirty journal ("Starting recovery" without a subsequent
+// "Ending recovery"). XFS produces no console output during recovery, which
+// can exceed BootTimeout (30s) after an ungraceful stop of a busy workspace,
+// so waitHealthy lets recovery run up to BootLimit (#17313).
+//
+// Read a 64 KiB tail rather than 2 KiB: long XFS recoveries trigger Linux's
+// hung_task detector (~2-3 KiB stack traces), which otherwise push "Starting
+// recovery" out of a 2 KiB tail and cause waitHealthy to kill the VM 30s
+// after the trace (#17390).
 func consoleInFSRecovery(consoleLog string) bool {
-	tail := readTail(consoleLog, 2048)
+	tail := readTail(consoleLog, 64*1024)
 	startIdx := strings.LastIndex(tail, "Starting recovery")
 	if startIdx < 0 {
 		return false
