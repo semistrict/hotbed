@@ -585,7 +585,7 @@ func (m *Manager) waitHealthy(ctx context.Context, unitName, consoleLog string, 
 			}
 			return checks, formatBootFailureErr(fmt.Errorf("%w after %s, while the guest's console still advanced (last err: %v)",
 				ErrGuestdBootTimeout, m.cfg.BootLimit, lastErr), consoleLog)
-		case now.Sub(console.at) >= m.cfg.BootTimeout && !consoleInFSRecovery(consoleLog):
+		case console.silent(now, m.cfg.BootTimeout):
 			return checks, formatBootFailureErr(fmt.Errorf("%w: the guest's console has been silent for %s, %s into its boot (last err: %v)",
 				ErrGuestdBootTimeout, now.Sub(console.at).Round(time.Second), now.Sub(start).Round(time.Second), lastErr), consoleLog)
 		}
@@ -614,6 +614,16 @@ func (c *consoleProgress) advanced(now time.Time) {
 	if st.Size() != c.size {
 		c.size, c.at = st.Size(), now
 	}
+}
+
+func (c *consoleProgress) silent(now time.Time, timeout time.Duration) bool {
+	if now.Sub(c.at) < timeout || consoleInFSRecovery(c.path) {
+		return false
+	}
+	// The tail may include "Ending recovery" written after our size poll.
+	// Confirm silence against at least that same console before giving up.
+	c.advanced(now)
+	return now.Sub(c.at) >= timeout
 }
 
 // consoleInFSRecovery reports whether the guest console shows XFS actively

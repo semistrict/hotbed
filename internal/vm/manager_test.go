@@ -1461,3 +1461,29 @@ func TestManagerStopForCaptureSetsNormalizeWorkOwner(t *testing.T) {
 		t.Errorf("StopForCapture req = %+v, want SyncFs=true NormalizeWorkOwner=true", gotReqs[1])
 	}
 }
+
+func TestConsoleProgressRecoveryEndsBetweenPollAndTimeout(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "console.log")
+	start := time.Now()
+	const recovery = "XFS (vext0): Starting recovery (logdev: internal)\n"
+	if err := os.WriteFile(path, []byte(recovery), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c := consoleProgress{path: path, at: start}
+	c.advanced(start)
+	now := start.Add(time.Minute)
+	c.advanced(now)
+	// The guest writes between the normal size poll and the recovery check.
+	if err := os.WriteFile(path, []byte(recovery+"XFS (vext0): Ending recovery (logdev: internal)\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if c.silent(now, time.Second) {
+		t.Fatal("recovery completion must restart the idle timer")
+	}
+	if c.silent(now.Add(time.Second/2), time.Second) {
+		t.Fatal("lost the new idle window")
+	}
+	if !c.silent(now.Add(time.Second), time.Second) {
+		t.Fatal("a stalled guest after recovery must still time out")
+	}
+}

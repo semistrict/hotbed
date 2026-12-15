@@ -519,10 +519,11 @@ func (s *actionsCacheShim) finalizeUpload(ctx context.Context, u *shimUpload) (b
 }
 
 func (s *actionsCacheShim) handleV2FinalizeUpload(w http.ResponseWriter, r *http.Request) {
+	// Protobuf JSON can send size_bytes as a decimal string. finalizeUpload
+	// measures the assembled file itself, so only decode the cache identity.
 	var req struct {
-		Key       string `json:"key"`
-		Version   string `json:"version"`
-		SizeBytes int64  `json:"size_bytes"`
+		Key     string `json:"key"`
+		Version string `json:"version"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "invalid json", http.StatusBadRequest)

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -70,6 +71,12 @@ func newFakeRemoteCacheServer(t *testing.T, expectedTok string) *httptest.Server
 }
 
 func TestActionsCacheShimV2BlockBlobAndPrefixRestore(t *testing.T) {
+	size := len("hello-gomod-cache")
+	t.Run("protobuf JSON", func(t *testing.T) { testV2BlockBlobAndPrefixRestore(t, strconv.Itoa(size)) })
+	t.Run("numeric size", func(t *testing.T) { testV2BlockBlobAndPrefixRestore(t, size) })
+}
+
+func testV2BlockBlobAndPrefixRestore(t *testing.T, size any) {
 	remote := newFakeRemoteCacheServer(t, "remote-secret")
 	shim, stop, err := startActionsCacheShimServer(t.Context(), remote.URL, "remote-secret", t.Logf)
 	if err != nil {
@@ -161,13 +168,16 @@ func TestActionsCacheShimV2BlockBlobAndPrefixRestore(t *testing.T) {
 	finResp := postTwirp("FinalizeCacheEntryUpload", map[string]any{
 		"key":        "setup-go-Linux-go-1.26-abc",
 		"version":    "sha256-ver1",
-		"size_bytes": len("hello-gomod-cache"),
+		"size_bytes": size,
 	}, true)
 	var fin struct {
 		OK      bool   `json:"ok"`
 		EntryID string `json:"entry_id"`
 	}
-	_ = json.NewDecoder(finResp.Body).Decode(&fin)
+	if err := json.NewDecoder(finResp.Body).Decode(&fin); err != nil {
+		finResp.Body.Close()
+		t.Fatalf("FinalizeCacheEntryUpload HTTP %d: %v", finResp.StatusCode, err)
+	}
 	finResp.Body.Close()
 	if !fin.OK || fin.EntryID == "" {
 		t.Fatalf("FinalizeCacheEntryUpload = %+v", fin)
