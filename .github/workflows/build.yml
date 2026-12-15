@@ -140,6 +140,9 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+          # Hotbed's native Mac keeps Go's module and build caches across jobs.
+          # Archiving the host-wide caches exhausted the post-job timeout (#17668).
+          cache: ${{ env.HOTBED_CI != 'true' }}
       - uses: pnpm/action-setup@v4
         with:
           version: 10.34.0
