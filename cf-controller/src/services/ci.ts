@@ -2455,7 +2455,14 @@ export function createCIService(
 		return false;
 	}
 
+	// Give PRs first access to contested architectures, but return an aged
+	// schedule to the normal fair queue even under continuous PR traffic.
+	function deferToPRs(run: CIRunRow, nowMs: number): boolean {
+		return run.event === "schedule" && nowMs - run.createdAt < 30 * 60_000;
+	}
+
 	interface DispatchTick {
+		nowMs: number;
 		runs: CIRunRow[];
 		launched: Set<string>;
 		pendingPRArches?: Set<string>;
@@ -2498,7 +2505,7 @@ export function createCIService(
 			// placement. Sorting alone would let a smaller nightly job grab the
 			// newly freed worker before the PR could retry. Empty arch matches all.
 			if (run.event === "pull_request") tick?.pendingPRArches?.add(jobArch(job));
-			if (run.event === "schedule" && tick?.pendingPRArches?.size) {
+			if (tick?.pendingPRArches?.size && deferToPRs(run, tick.nowMs)) {
 				const arch = jobArch(job);
 				if (!arch || tick.pendingPRArches.has("") || tick.pendingPRArches.has(arch)) continue;
 			}
@@ -2603,14 +2610,17 @@ export function createCIService(
 				// Advance nextAt before launching so a slow/failing launch never double-fires.
 				ctrl.store.ci.updateWorkflow(wf.id, { nextAt, updatedAt: nowMs });
 				try {
-					const plan = parseWorkflowPlan(wf.workflowYaml, wf.workflowFile || wf.name);
+					const ref = wf.defaultRef || "refs/heads/main";
+					const { plan, rawYaml } = await registeredWorkflow(wf, ref, true, nowMs);
+					// A push may have removed the schedule since this slot was queued.
+					if (!plan.triggers.crons.length) continue;
 					const run = await createAndLaunchRun({
 						plan,
-						rawYaml: wf.workflowYaml,
+						rawYaml,
 						project: wf.project,
 						repo: wf.repo,
 						workflowFile: wf.workflowFile,
-						ref: wf.defaultRef || "refs/heads/main",
+						ref,
 						sha: "",
 						event: "schedule",
 						actor: "schedule",
@@ -2678,9 +2688,10 @@ export function createCIService(
 					// A round reaches schedules only after trying all PRs, so we
 					// know which architectures they need without rereading job rows.
 					const prioritizePRs =
-						dispatchable.some((run) => run.event === "schedule") &&
+						dispatchable.some((run) => deferToPRs(run, nowMs)) &&
 						dispatchable.some((run) => run.event === "pull_request");
 					const tick: DispatchTick = {
+						nowMs,
 						runs: dispatchable,
 						launched: new Set(),
 						pendingPRArches: prioritizePRs ? new Set() : undefined,
@@ -2688,7 +2699,7 @@ export function createCIService(
 					for (let round = 0; round < MAX_LAUNCHES_PER_TICK; round++) {
 						dispatchable.sort((a, b) => {
 							if (prioritizePRs) {
-								const priority = Number(a.event === "schedule") - Number(b.event === "schedule");
+								const priority = Number(deferToPRs(a, nowMs)) - Number(deferToPRs(b, nowMs));
 								if (priority) return priority;
 							}
 							const diff = (runLoad.get(a.id) ?? 0) - (runLoad.get(b.id) ?? 0);
@@ -3642,6 +3653,143 @@ export function createCIService(
 		}
 	}
 
+	async function registeredWorkflow(
+		wf: CIWorkflowRow,
+		ref: string,
+		updateRegistration: boolean,
+		nowMs: number,
+	) {
+		const file = wf.workflowFile || wf.name;
+		const fetched = await fetchWorkflowYamlForRef(wf, ref);
+		if (fetched.status === "ok") {
+			const plan = parseWorkflowPlan(fetched.yaml, file);
+			if (updateRegistration && fetched.yaml !== wf.workflowYaml)
+				syncWorkflowFromPlan(wf, plan, fetched.yaml, nowMs);
+			return { plan, rawYaml: fetched.yaml };
+		}
+		if (fetched.status === "failed") {
+			ctrl.store.daemonLogs.log(
+				DaemonLogLevel.WARN,
+				"CI workflow could not refresh YAML from GitHub; falling back to stored registration",
+				{ workflow: wf.project + "/" + wf.name, workflowFile: file, ref, reason: fetched.reason },
+				nowMs,
+			);
+		}
+		return { plan: parseWorkflowPlan(wf.workflowYaml, file), rawYaml: wf.workflowYaml };
+	}
+
+	function syncWorkflowFromPlan(
+		wf: CIWorkflowRow,
+		plan: ParsedWorkflow,
+		rawYaml: string,
+		nowMs: number,
+	): void {
+		let matrixJobCount = 0;
+		for (const j of plan.jobs.values()) matrixJobCount += j.matrixCombos.length;
+		const nextCronsJson = JSON.stringify(plan.triggers.crons);
+		let nextAt: number | undefined;
+		if (nextCronsJson !== wf.cronsJson) {
+			try {
+				nextAt = computeNextCronAt(plan.triggers.crons, nowMs + 1000, Boolean(wf.paused));
+			} catch {
+				nextAt = 0;
+			}
+		}
+		ctrl.store.ci.updateWorkflow(wf.id, {
+			workflowName: plan.name,
+			workflowYaml: rawYaml,
+			pushBranchesJson: JSON.stringify(plan.triggers.pushBranches),
+			pushTagsJson: JSON.stringify(plan.triggers.pushTags),
+			pullRequest: plan.triggers.pullRequest ? 1 : 0,
+			cronsJson: nextCronsJson,
+			workflowDispatch: plan.triggers.workflowDispatch ? 1 : 0,
+			jobCount: plan.jobOrder.length,
+			matrixJobCount,
+			jobKeysJson: JSON.stringify(plan.jobOrder),
+			...(nextAt !== undefined ? { nextAt } : {}),
+			updatedAt: nowMs,
+		});
+	}
+
+	/**
+	 * Fetches a registered workflow's YAML from GitHub at `ref` (branch, tag, or
+	 * SHA) so cron fires and manual dispatches never silently run a stale
+	 * registration copy (#17505). Prefers a matching webhook's GitHub App token
+	 * and falls back to the repo's GitHub remote URL + stored org credentials.
+	 */
+	async function fetchWorkflowYamlForRef(
+		wf: CIWorkflowRow,
+		ref: string,
+	): Promise<
+		| { status: "ok"; yaml: string }
+		| { status: "unconfigured" }
+		| { status: "failed"; reason: string }
+	> {
+		const workflowFile = wf.workflowFile.trim();
+		const targetRef = ref.trim().replace(/^refs\/heads\//, "");
+		if (!workflowFile || !targetRef) return { status: "unconfigured" };
+
+		const webhook =
+			wf.repo &&
+			ctrl.store.ci.listWebhooks?.(wf.project).find((wh) => wh.active && wh.repo === wf.repo);
+		if (webhook) {
+			const yaml = await fetchWorkflowYamlFromGitHub(webhook, workflowFile, targetRef);
+			if (yaml !== null) return { status: "ok", yaml };
+		}
+		try {
+			const hosted = hostedProject(ctrl, ctrl.store.projects.get(wf.project));
+			const repoObj = wf.repo
+				? hosted.repos.find((r) => r.id === wf.repo)
+				: hosted.repos.length === 1
+					? hosted.repos[0]
+					: undefined;
+			const parsed = repoObj?.url ? parseGitHubOwnerRepo(repoObj.url) : null;
+			if (parsed) {
+				const cred = await resolveGitHubApiToken(ctrl, parsed.host, parsed.owner, parsed.repo);
+				const yaml = await fetchGitHubFileAtRef({
+					apiBase: cred.apiBase,
+					token: cred.token,
+					owner: parsed.owner,
+					repo: parsed.repo,
+					path: workflowFile,
+					ref: targetRef,
+				});
+				if (yaml !== null) return { status: "ok", yaml };
+				return { status: "failed", reason: "GitHub did not return the requested file" };
+			}
+		} catch (err) {
+			return { status: "failed", reason: fromUnknownError(err).message };
+		}
+		return webhook
+			? { status: "failed", reason: "Webhook could not retrieve the requested file" }
+			: { status: "unconfigured" };
+	}
+
+	/**
+	 * Whether a GitHub push webhook payload may have modified `workflowFile`.
+	 * Returns true if the file appears in any commit's added/modified list, or
+	 * if GitHub truncated/omitted the commit list (>= 20 commits).
+	 */
+	function pushPayloadTouchesFile(payload: Record<string, unknown>, workflowFile: string): boolean {
+		const target = workflowFile.trim().replace(/^\/+/, "");
+		if (!target) return false;
+		const commits = payload.commits;
+		if (!Array.isArray(commits) || commits.length === 0 || commits.length >= 20) {
+			return true;
+		}
+		for (const c of commits) {
+			if (!c || typeof c !== "object") continue;
+			const cm = c as { added?: unknown; modified?: unknown };
+			for (const list of [cm.added, cm.modified]) {
+				if (!Array.isArray(list)) continue;
+				for (const f of list) {
+					if (typeof f === "string" && f.replace(/^\/+/, "") === target) return true;
+				}
+			}
+		}
+		return false;
+	}
+
 	async function handleGitHubWebhook(
 		webhookId: string,
 		delivery: GitHubWebhookDeliveryInput,
@@ -3819,7 +3967,26 @@ export function createCIService(
 				const matched =
 					(isBranch && matchesGitHubRefPatterns(shortName, pushBranches)) ||
 					(isTag && matchesGitHubRefPatterns(shortName, pushTags));
-				if (!matched) continue;
+				if (!matched) {
+					// Keep schedule-only / workflow_dispatch-only registrations in sync
+					// whenever a push to the default branch updates their YAML (#17505).
+					if (
+						isDefaultBranch &&
+						wf.workflowFile &&
+						pushPayloadTouchesFile(payload, wf.workflowFile)
+					) {
+						const fetchedYaml = await fetchWorkflowYamlFromGitHub(webhook, wf.workflowFile, sha);
+						if (fetchedYaml && fetchedYaml !== wf.workflowYaml) {
+							try {
+								const refreshed = parseWorkflowPlan(fetchedYaml, wf.workflowFile || wf.name);
+								syncWorkflowFromPlan(wf, refreshed, fetchedYaml, nowMs);
+							} catch {
+								// Leave stored registration intact if the edited YAML is invalid.
+							}
+						}
+					}
+					continue;
+				}
 
 				let rawYaml = wf.workflowYaml;
 				let plan: ParsedWorkflow;
@@ -3829,21 +3996,7 @@ export function createCIService(
 						plan = parseWorkflowPlan(fetchedYaml, wf.workflowFile || wf.name);
 						rawYaml = fetchedYaml;
 						if (isDefaultBranch) {
-							let matrixJobCount = 0;
-							for (const j of plan.jobs.values()) matrixJobCount += j.matrixCombos.length;
-							ctrl.store.ci.updateWorkflow(wf.id, {
-								workflowName: plan.name,
-								workflowYaml: rawYaml,
-								pushBranchesJson: JSON.stringify(plan.triggers.pushBranches),
-								pushTagsJson: JSON.stringify(plan.triggers.pushTags),
-								pullRequest: plan.triggers.pullRequest ? 1 : 0,
-								cronsJson: JSON.stringify(plan.triggers.crons),
-								workflowDispatch: plan.triggers.workflowDispatch ? 1 : 0,
-								jobCount: plan.jobOrder.length,
-								matrixJobCount,
-								jobKeysJson: JSON.stringify(plan.jobOrder),
-								updatedAt: nowMs,
-							});
+							syncWorkflowFromPlan(wf, plan, rawYaml, nowMs);
 						}
 					} catch {
 						plan = parseWorkflowPlan(wf.workflowYaml, wf.workflowFile || wf.name);
@@ -4612,17 +4765,25 @@ export function createCIService(
 			const caller = getCaller(ctx.values);
 			const { project } = resolveProjectAndRepo(req.project, "", req.sessionId, req.checkoutRemote);
 			const wf = ctrl.store.ci.getWorkflow(project, req.name.trim());
-			const plan = parseWorkflowPlan(wf.workflowYaml, wf.workflowFile || wf.name);
 			const nowMs = ctrl.now();
+			const defaultRef = wf.defaultRef || "refs/heads/main";
+			const ref = req.ref.trim() || defaultRef;
+			const sha = req.sha.trim();
+			const { plan, rawYaml } = await registeredWorkflow(
+				wf,
+				req.localGitBundle.byteLength ? "" : sha || ref,
+				!sha && ref === defaultRef,
+				nowMs,
+			);
 			const extraEnv = parseEnvKV(req.env);
 			const run = await createAndLaunchRun({
 				plan,
-				rawYaml: wf.workflowYaml,
+				rawYaml,
 				project: wf.project,
 				repo: wf.repo,
 				workflowFile: wf.workflowFile,
-				ref: req.ref.trim() || wf.defaultRef || "refs/heads/main",
-				sha: req.sha.trim(),
+				ref,
+				sha,
 				event: req.event.trim() || "workflow_dispatch",
 				actor: caller.login || "hotbed",
 				jobFilter: req.jobFilter,

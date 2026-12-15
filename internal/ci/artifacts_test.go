@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -660,5 +661,51 @@ jobs:
 	}
 	if len(res5.Annotations) == 0 || !strings.Contains(res5.Annotations[0].Message, "cache restore failed") {
 		t.Fatalf("expected observable restore failure warning annotation, got %+v\n%s", res5.Annotations, log5)
+	}
+}
+
+func TestDownloadRemoteArtifactRetry(t *testing.T) {
+	src := t.TempDir()
+	if err := os.WriteFile(filepath.Join(src, "result"), []byte("complete"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	var archive bytes.Buffer
+	if err := writeDirTar(&archive, src); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		status int
+		want   int
+	}{{"reset", 0, 2}, {"truncated", 200, 2}, {"busy", 503, 2}, {"missing", 404, 1}, {"forbidden", 403, 1}} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if calls.Add(1) == 1 {
+					switch tc.status {
+					case 0:
+						panic(http.ErrAbortHandler)
+					case 200:
+						w.Header().Set("Content-Length", strconv.Itoa(archive.Len()))
+						w.Write(archive.Bytes()[:514])
+					default:
+						w.WriteHeader(tc.status)
+					}
+					return
+				}
+				w.Write(archive.Bytes())
+			}))
+			defer srv.Close()
+			dst := t.TempDir()
+			err := downloadRemoteArtifact(context.Background(), srv.URL, "token", "job", dst)
+			if int(calls.Load()) != tc.want || (err == nil) != (tc.want == 2) {
+				t.Fatalf("calls=%d err=%v", calls.Load(), err)
+			}
+			if err == nil {
+				if b, err := os.ReadFile(filepath.Join(dst, "result")); err != nil || string(b) != "complete" {
+					t.Fatalf("result=%q err=%v", b, err)
+				}
+			}
+		})
 	}
 }

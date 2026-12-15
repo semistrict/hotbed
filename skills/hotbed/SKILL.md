@@ -321,8 +321,9 @@ workers keep running meanwhile, and what happened reaches `poll` once the contro
   see `writeable-pmem-test` `scripts/hostfs.sh`). Memory-heavy, low-CPU runs (e.g. idle nested VMs)
   need `--keep-idle` or hotbed stops them after 5 minutes.
 - Time limits: see below. Otherwise commands run until they end or `hotbed stop CMD`.
-- `--bench` runs it as a **measurement**, for numbers you will compare (benchmarks, timings). It
-  waits for any other measurement on the node to end and for running work to fit beside it, then
+- `--bench` runs it as a **measurement**, for numbers you will compare (benchmarks, timings).
+  Inside the command, including in a VM, `HOTBED_BENCH=1` marks a measurement. Ordinary commands leave it unset.
+  A measurement waits for any other measurement on the node to end and for running work to fit beside it, then
   runs alone on the node's measurement CPUs (`hotbed nodes`: `benchCpus`), which no other command
   uses meanwhile, with IRQs and kernel work moved off them and, where the node can, its own cache
   and memory bandwidth, the other cores' clocks capped and other work's disk IO capped. It never

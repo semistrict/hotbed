@@ -467,32 +467,63 @@ func uploadRemoteArtifactWithLimit(ctx context.Context, baseURL, token, artName,
 	return size, nil
 }
 
-// downloadRemoteArtifact streams an artifact tar from the controller's R2
-// artifact route and extracts it safely into destDir.
+// Retry the same immutable artifact only on transport or transient HTTP
+// errors. Replaying the tar overwrites partial regular files. A bad archive
+// or local write error cannot be fixed by another GET.
 func downloadRemoteArtifact(ctx context.Context, baseURL, token, artName, destDir string) error {
 	endpoint := strings.TrimRight(baseURL, "/") + "/" + url.PathEscape(sanitizeKey(artName))
-	client := &http.Client{Timeout: 15 * time.Minute}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
-	resp, err := client.Do(req)
+	for attempt := 0; ; attempt++ {
+		retry, err := downloadArtifactAttempt(req, artName, destDir)
+		if !retry || attempt == 2 {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second << attempt):
+		}
+	}
+}
+
+func downloadArtifactAttempt(req *http.Request, artName, destDir string) (bool, error) {
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("download artifact %q: %w", artName, err)
+		return true, fmt.Errorf("download artifact %q: %w", artName, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
-		return fmt.Errorf("artifact %q not found on controller", artName)
+		return false, fmt.Errorf("artifact %q not found on controller", artName)
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	if code := resp.StatusCode; code < 200 || code >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("download artifact %q: HTTP %d: %s", artName, resp.StatusCode, strings.TrimSpace(string(body)))
+		return code == 408 || code == 429 || code >= 500, fmt.Errorf("download artifact %q: HTTP %d: %s", artName, code, strings.TrimSpace(string(body)))
 	}
-	if err := extractTarSafe(resp.Body, destDir); err != nil {
-		return fmt.Errorf("extract artifact %q: %w", artName, err)
+	body := artifactReader{Reader: resp.Body}
+	if err := extractTarSafe(&body, destDir); err != nil {
+		return body.failed, fmt.Errorf("extract artifact %q: %w", artName, err)
 	}
-	return nil
+	return false, nil
+}
+
+// Distinguish a failed HTTP read from a tar decoder or disk error.
+type artifactReader struct {
+	io.Reader
+	failed bool
+}
+
+func (r *artifactReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if err != nil && err != io.EOF {
+		r.failed = true
+	}
+	return n, err
 }
 
 var errCacheReadOnly = errors.New("CI cache scope is read-only")

@@ -1853,6 +1853,21 @@ func (e *Engine) launch(c *command) (launch, error) {
 	return l, err
 }
 
+// A guest cannot see the host measurement slice. Derive the marker from
+// the scheduled command, even if the caller inherited a different value.
+func (c *command) launchEnv() []string {
+	env := make([]string, 0, len(c.rec.Env)+1)
+	for _, kv := range c.rec.Env {
+		if !strings.HasPrefix(kv, "HOTBED_BENCH=") {
+			env = append(env, kv)
+		}
+	}
+	if c.cmd().Bench {
+		env = append(env, "HOTBED_BENCH=1")
+	}
+	return env
+}
+
 // commandEnv is what every command's environment starts with, wherever it
 // runs. Call with e.mu held.
 func (e *Engine) commandEnv(c *command) []string {
@@ -1867,7 +1882,7 @@ func (e *Engine) commandEnv(c *command) []string {
 			env = append(env, e.cfAuth.WorkspaceEnv(c.rec.Env)...)
 		}
 	}
-	env = append(env, c.rec.Env...)
+	env = append(env, c.launchEnv()...)
 	env = append(env, "HOTBED_WORKSPACE="+cmd.WorkspaceId, "HOTBED_COMMAND="+cmd.Id)
 	if u := e.progressURL(c); u != "" {
 		env = append(env, cmdprogress.EnvVar+"="+u)

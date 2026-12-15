@@ -188,6 +188,7 @@ function makeInMemoryCIHarness(
 	const blobs = new Map<string, CIBlobRow>();
 	const webhooks = new Map<string, CIGithubWebhookRow>();
 	const workflows = new Map<string, CIWorkflowRow>();
+	const logs: string[] = [];
 	const stoppedCommands: Array<{ id: string; reason: string }> = [];
 	const releasedWorkspaces: string[] = [];
 	const endedSessions: Array<{ id: string; reason: string }> = [];
@@ -264,10 +265,13 @@ function makeInMemoryCIHarness(
 				valuesForProject: () => ({}),
 			},
 			daemonLogs: {
-				log: () => {},
+				log: (_level: number, msg: string) => logs.push(msg),
 			},
 			ci: {
-				dueWorkflows: () => [],
+				dueWorkflows: (now: number) =>
+					[...workflows.values()].filter((w) => !w.paused && w.nextAt > 0 && w.nextAt <= now),
+				listWebhooks: (project: string) =>
+					[...webhooks.values()].filter((w) => w.project === project),
 				activeRuns: () =>
 					[...runs.values()].filter((r) => r.status === "queued" || r.status === "running"),
 				runningJobs: () => [...jobs.values()].filter((j) => j.status === "running"),
@@ -415,6 +419,7 @@ function makeInMemoryCIHarness(
 	const service = createCIService(ctrl, ws, r2.bucket, "test-artifact-secret");
 	return {
 		...service,
+		logs,
 		worker,
 		elapse: (ms: number) => {
 			clock += ms;
@@ -492,6 +497,17 @@ describe("PR priority over scheduled workflows", () => {
 		await h.runner.tickCI();
 		await h.flush();
 		expect(nightly("check").status).toBe("running");
+	});
+
+	it("gives a long-waiting schedule a turn despite new checks on the same architecture", async () => {
+		const h = makeInMemoryCIHarness();
+		const nightly = await start(h, "schedule", check);
+		h.elapse(30 * 60_000);
+		const pr = await start(h, "pull_request", check);
+		await h.runner.tickCI();
+		await h.flush();
+		expect(nightly("check").status).toBe("running");
+		expect(pr("check").status).toBe("running");
 	});
 
 	it("lets unrelated scheduled work run while a newer PR takes the contested architecture", async () => {
@@ -1963,5 +1979,192 @@ describe("offline-architecture head-of-line starvation and retry backoff", () =>
 		await h.flush();
 		expect(h.jobs.get(jobId)?.status).toBe("running");
 		expect(h.launched).toHaveLength(1);
+	});
+});
+
+describe("scheduled CI workflows refresh YAML from defaultRef (#17505)", () => {
+	const STALE_YAML = `
+name: Nightly
+on:
+  schedule:
+    - cron: "0 6 * * *"
+jobs:
+  old-job:
+    runs-on: ubuntu-latest
+    steps:
+      - run: cargo nextest
+`;
+	const FRESH_YAML = `
+name: Nightly
+on:
+  schedule:
+    - cron: "0 7 * * *"
+jobs:
+  bazel-soak:
+    runs-on: ubuntu-latest
+    steps:
+      - run: bazel test //...
+  new-fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - run: bazel test //fuzz/...
+`;
+
+	function cronHarness(opts: { fetchStatus: number; fetchBody?: string }) {
+		const nowMs = 10_000;
+		const wf: CIWorkflowRow = {
+			id: "wf-nightly",
+			project: "demo",
+			name: "nightly",
+			repo: "demo",
+			workflowName: "Nightly",
+			workflowFile: ".github/workflows/nightly.yml",
+			workflowYaml: STALE_YAML,
+			defaultRef: "refs/heads/main",
+			pushBranchesJson: "[]",
+			pushTagsJson: "[]",
+			pullRequest: 0,
+			cronsJson: JSON.stringify(["0 6 * * *"]),
+			workflowDispatch: 0,
+			paused: 0,
+			keepOnFail: 1,
+			jobCount: 1,
+			matrixJobCount: 1,
+			jobKeysJson: JSON.stringify(["old-job"]),
+			excludeJobsJson: "[]",
+			nextAt: nowMs - 1000,
+			lastRunId: "",
+			lastRunAt: 0,
+			createdAt: nowMs - 86_400_000,
+			updatedAt: nowMs - 86_400_000,
+		};
+		const webhook: CIGithubWebhookRow = {
+			id: "wh-1",
+			project: "demo",
+			repo: "demo",
+			githubRepo: "acme/demo",
+			githubHost: "github.com",
+			secret: "test-secret",
+			reportMode: "status",
+			appId: "",
+			appInstallationId: "",
+			appPrivateKeyPem: "",
+			allowForkPrs: 0,
+			githubHookId: "",
+			active: 1,
+			lastDeliveryAt: 0,
+			lastDeliveryId: "",
+			lastEvent: "",
+			lastError: "",
+			createdAt: nowMs - 86_400_000,
+			updatedAt: nowMs - 86_400_000,
+		};
+		const h = makeInMemoryCIHarness();
+		h.webhooks.set(webhook.id, webhook);
+		h.workflows.set(wf.id, wf);
+		const fetchedUrls: string[] = [];
+
+		const origFetch = globalThis.fetch;
+		globalThis.fetch = (async (input: RequestInfo | URL) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+			fetchedUrls.push(url);
+			if (opts.fetchStatus === 200) {
+				return new Response(opts.fetchBody ?? FRESH_YAML, { status: 200 });
+			}
+			return new Response("upstream error", { status: opts.fetchStatus });
+		}) as typeof fetch;
+
+		return {
+			...h,
+			wf,
+			webhook,
+			fetchedUrls,
+			get createdRuns() {
+				return [...h.runs.values()];
+			},
+			get createdJobs() {
+				return [...h.jobs.values()];
+			},
+			restore: () => {
+				globalThis.fetch = origFetch;
+			},
+		};
+	}
+
+	it("fetches latest YAML at defaultRef on cron fire and syncs stored registration", async () => {
+		const h = cronHarness({ fetchStatus: 200 });
+		try {
+			await h.runner.tickCI();
+			expect(
+				h.fetchedUrls.some((u) => u.includes("/contents/.github/workflows/nightly.yml?ref=main")),
+			).toBe(true);
+			expect(h.createdRuns).toHaveLength(1);
+			expect(h.createdRuns[0].workflowYaml).toBe(FRESH_YAML);
+			expect(h.createdJobs.map((j) => j.jobKey)).toEqual(["bazel-soak", "new-fuzz"]);
+			expect(h.wf.workflowYaml).toBe(FRESH_YAML);
+			expect(h.wf.jobCount).toBe(2);
+			expect(JSON.parse(h.wf.jobKeysJson)).toEqual(["bazel-soak", "new-fuzz"]);
+			expect(JSON.parse(h.wf.cronsJson)).toEqual(["0 7 * * *"]);
+			expect(h.logs.filter((m) => m.includes("falling back"))).toEqual([]);
+		} finally {
+			h.restore();
+		}
+	});
+
+	it("cancels a stale cron slot when the workflow no longer has a schedule", async () => {
+		const h = cronHarness({
+			fetchStatus: 200,
+			fetchBody:
+				"name: Manual\non: [workflow_dispatch]\njobs:\n  manual:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo manual\n",
+		});
+		try {
+			await h.runner.tickCI();
+			expect(h.createdRuns).toHaveLength(0);
+			expect(h.wf.nextAt).toBe(0);
+			expect(h.wf.cronsJson).toBe("[]");
+		} finally {
+			h.restore();
+		}
+	});
+	it("warns and falls back to stored YAML when GitHub fetch fails on cron fire", async () => {
+		const h = cronHarness({ fetchStatus: 500 });
+		try {
+			await h.runner.tickCI();
+			expect(h.createdRuns).toHaveLength(1);
+			expect(h.createdRuns[0].workflowYaml).toBe(STALE_YAML);
+			expect(h.createdJobs.map((j) => j.jobKey)).toEqual(["old-job"]);
+			expect(h.logs.some((w) => w.includes("could not refresh YAML from GitHub"))).toBe(true);
+		} finally {
+			h.restore();
+		}
+	});
+
+	it("refreshes schedule-only workflow YAML when a default-branch push webhook modifies it", async () => {
+		const h = cronHarness({ fetchStatus: 200 });
+		try {
+			const payload = JSON.stringify({
+				ref: "refs/heads/main",
+				after: "a".repeat(40),
+				repository: { full_name: "acme/demo", default_branch: "main" },
+				commits: [{ id: "a".repeat(40), modified: [".github/workflows/nightly.yml"] }],
+			});
+			const sig = await signGitHubWebhookBody(h.webhook.secret, payload);
+			const res = await h.runner.handleGitHubWebhook(h.webhook.id, {
+				event: "push",
+				deliveryId: "del-1",
+				signature256: sig,
+				body: payload,
+			});
+			expect(res.status).toBe(200);
+			// Did not spuriously launch a push run for a schedule-only workflow.
+			expect(h.createdRuns).toHaveLength(0);
+			// Refreshed stored YAML, job metadata, and cron schedule.
+			expect(h.wf.workflowYaml).toBe(FRESH_YAML);
+			expect(h.wf.jobCount).toBe(2);
+			expect(JSON.parse(h.wf.jobKeysJson)).toEqual(["bazel-soak", "new-fuzz"]);
+			expect(JSON.parse(h.wf.cronsJson)).toEqual(["0 7 * * *"]);
+		} finally {
+			h.restore();
+		}
 	});
 });

@@ -475,7 +475,8 @@ func (e *Engine) nativeSpec(c *command) (nativeHostSpec, error) {
 	envMap["TMPDIR"] = tmpDir
 	envMap["HOTBED_WORKSPACE"] = cmd.WorkspaceId
 	envMap["HOTBED_COMMAND"] = cmd.Id
-	for _, kv := range c.rec.Env {
+	delete(envMap, "HOTBED_BENCH")
+	for _, kv := range c.launchEnv() {
 		if eq := strings.IndexByte(kv, '='); eq > 0 {
 			envMap[kv[:eq]] = kv[eq+1:]
 		}
