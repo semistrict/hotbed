@@ -76,6 +76,10 @@ func (e *Engine) saveWorkspace(w *workspace, ch change) {
 	ev := e.newEvent(ch)
 	ev.Change = &pb.Event_Workspace{Workspace: &pb.WorkspaceChange{What: ch.what, Workspace: clone(w.ws()), Detail: ch.detail}}
 	e.write("workspace", w.ws().Id, w.rec, ev)
+	if ev.Seq > 0 && w.ws().CreatedSeq == 0 {
+		w.ws().NodeEpoch = e.db.epoch
+		w.ws().CreatedSeq = ev.Seq
+	}
 }
 
 // saveCommand records a command's new state. Call with e.mu held.

@@ -1593,6 +1593,7 @@ export function createWorkspaceService(
 				}
 				throw fromWorkerError(node.host, err);
 			}
+			ctrl.store.workspaces.noteCreated(fwd.id, ws.nodeEpoch, ws.createdSeq);
 			const wRow = ctrl.store.workspaces.get(fwd.id);
 			const sessNow = ctrl.store.sessions.tryGet(sess.id);
 			if (wRow.released || (sessNow && sessNow.endedAt !== undefined)) {

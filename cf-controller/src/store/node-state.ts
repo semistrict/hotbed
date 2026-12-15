@@ -183,7 +183,7 @@ export class NodeStateStore {
 					out.applied = 0n;
 				}
 				this.applyEvents(nodeId, req.events, out);
-				this.applyCheckpoint(nodeId, req.checkpoint, nowMs, creating, out);
+				this.applyCheckpoint(nodeId, req.epoch, req.checkpoint, nowMs, creating, out);
 				epoch = req.epoch;
 				out.applied = req.checkpoint.seq;
 				if (
@@ -352,6 +352,7 @@ export class NodeStateStore {
 
 	private applyCheckpoint(
 		nodeId: string,
+		cpEpoch: string,
 		cp: Checkpoint,
 		nowMs: number,
 		creating: Set<string>,
@@ -363,8 +364,40 @@ export class NodeStateStore {
 		const at = BigInt(nowMs);
 		const lostWS = new Set<string>();
 
+		// Live workspaces recorded on this node. Any row created in the same
+		// worker epoch at a seq > cp.seq finished creating after this checkpoint
+		// was built and must not be judged missing by a stale checkpoint (#17430).
+		const liveRows = this.sql
+			.exec(
+				"SELECT id, fork_millis, node_epoch, created_seq FROM workspaces WHERE node_id = ? AND released_at IS NULL",
+				nodeId,
+			)
+			.toArray();
+		const newerThanCheckpoint = new Set<string>();
+		for (const w of liveRows) {
+			if (
+				cpEpoch !== "" &&
+				w.node_epoch !== null &&
+				w.node_epoch !== undefined &&
+				str(w.node_epoch) === cpEpoch &&
+				w.created_seq !== null &&
+				w.created_seq !== undefined &&
+				big(w.created_seq) > cp.seq
+			) {
+				newerThanCheckpoint.add(str(w.id));
+			}
+		}
+
 		for (const w of old.workspaces) {
-			if (keptWS.has(w.id) || w.state === WorkspaceState.RELEASED || !w.sessionId) continue;
+			if (
+				keptWS.has(w.id) ||
+				creating.has(w.id) ||
+				newerThanCheckpoint.has(w.id) ||
+				w.state === WorkspaceState.RELEASED ||
+				!w.sessionId
+			) {
+				continue;
+			}
 			const owner = this.workspaces.ownerOf(w.id);
 			if (owner !== null && owner !== nodeId) continue;
 			lostWS.add(w.id);
@@ -380,15 +413,11 @@ export class NodeStateStore {
 			}
 		}
 
-		const liveRows = this.sql
-			.exec(
-				"SELECT id, fork_millis FROM workspaces WHERE node_id = ? AND released_at IS NULL",
-				nodeId,
-			)
-			.toArray();
 		for (const w of liveRows) {
 			const id = str(w.id);
-			if (keptWS.has(id) || lostWS.has(id) || creating.has(id)) continue;
+			if (keptWS.has(id) || lostWS.has(id) || creating.has(id) || newerThanCheckpoint.has(id)) {
+				continue;
+			}
 			if (w.fork_millis === null || w.fork_millis === undefined) {
 				this.sql.exec("DELETE FROM workspaces WHERE id = ?", id);
 			} else {

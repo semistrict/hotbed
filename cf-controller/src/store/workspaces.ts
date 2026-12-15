@@ -91,9 +91,27 @@ export class WorkspaceStore {
 				ws.diskPeakBytes,
 			);
 		}
+		if (ws.nodeEpoch && ws.createdSeq > 0n) {
+			this.noteCreated(ws.id, ws.nodeEpoch, ws.createdSeq);
+		}
 		if (ws.state === WorkspaceState.RELEASED) {
 			this.release(ws.id, Number(ws.lastActiveAt));
 		}
+	}
+
+	/**
+	 * Records the worker event-stream (epoch, seq) that created this workspace
+	 * so a stale checkpoint from before that seq in the same epoch will not
+	 * treat it as missing and release/drop it (board #17430).
+	 */
+	noteCreated(id: string, nodeEpoch: string, createdSeq: bigint): void {
+		if (!nodeEpoch || createdSeq <= 0n) return;
+		this.sql.exec(
+			"UPDATE workspaces SET node_epoch = ?, created_seq = ? WHERE id = ? AND created_seq IS NULL",
+			nodeEpoch,
+			createdSeq,
+			id,
+		);
 	}
 
 	/**

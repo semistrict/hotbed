@@ -214,6 +214,11 @@ export const workspaces = sqliteTable(
 		// (Workspace.disk_peak_bytes): what its project's new workspaces are
 		// expected to need.
 		diskPeakBytes: integer("disk_peak_bytes"),
+		// Worker event-stream epoch and seq that recorded this workspace's
+		// creation: applyCheckpoint skips live rows whose (node_epoch, created_seq)
+		// is newer than the checkpoint's (epoch, seq) (board #17430).
+		nodeEpoch: text("node_epoch"),
+		createdSeq: integer("created_seq"),
 	},
 	(t) => [index("workspaces_session").on(t.sessionId), index("workspaces_created").on(t.createdAt)],
 );

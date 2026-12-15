@@ -7935,7 +7935,13 @@ type Workspace struct {
 	CaptureId string `protobuf:"bytes,35,opt,name=capture_id,json=captureId,proto3" json:"capture_id,omitempty"`
 	// Populated while capture_id is set so the controller can persist base
 	// metadata for cross-node capture resume.
-	CaptureMeta   *WorkspaceCaptureMeta `protobuf:"bytes,36,opt,name=capture_meta,json=captureMeta,proto3" json:"capture_meta,omitempty"`
+	CaptureMeta *WorkspaceCaptureMeta `protobuf:"bytes,36,opt,name=capture_meta,json=captureMeta,proto3" json:"capture_meta,omitempty"`
+	// The worker event-stream epoch and sequence number that recorded this
+	// workspace's creation in worker.db. Returned by CreateWorkspace so the
+	// controller's applyCheckpoint can ignore stale checkpoints (same epoch,
+	// seq < created_seq) built before the workspace finished creating.
+	NodeEpoch     string `protobuf:"bytes,37,opt,name=node_epoch,json=nodeEpoch,proto3" json:"node_epoch,omitempty"`
+	CreatedSeq    int64  `protobuf:"varint,38,opt,name=created_seq,json=createdSeq,proto3" json:"created_seq,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -8157,6 +8163,20 @@ func (x *Workspace) GetCaptureMeta() *WorkspaceCaptureMeta {
 		return x.CaptureMeta
 	}
 	return nil
+}
+
+func (x *Workspace) GetNodeEpoch() string {
+	if x != nil {
+		return x.NodeEpoch
+	}
+	return ""
+}
+
+func (x *Workspace) GetCreatedSeq() int64 {
+	if x != nil {
+		return x.CreatedSeq
+	}
+	return 0
 }
 
 // One repo of a workspace, at /work/<repo>.
@@ -56066,7 +56086,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x04repo\x18\x01 \x01(\tR\x04repo\x12\x16\n" +
 	"\x06commit\x18\x02 \x01(\tR\x06commit\x12\x18\n" +
 	"\amessage\x18\x03 \x01(\tR\amessage\x12\x1c\n" +
-	"\ttoolchain\x18\x04 \x01(\tR\ttoolchain\"\xdf\b\n" +
+	"\ttoolchain\x18\x04 \x01(\tR\ttoolchain\"\x9f\t\n" +
 	"\tWorkspace\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x17\n" +
 	"\abase_id\x18\x03 \x01(\tR\x06baseId\x12\x17\n" +
@@ -56101,7 +56121,11 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"suggestion\x12\x1d\n" +
 	"\n" +
 	"capture_id\x18# \x01(\tR\tcaptureId\x12B\n" +
-	"\fcapture_meta\x18$ \x01(\v2\x1f.hotbed.v1.WorkspaceCaptureMetaR\vcaptureMetaB\x11\n" +
+	"\fcapture_meta\x18$ \x01(\v2\x1f.hotbed.v1.WorkspaceCaptureMetaR\vcaptureMeta\x12\x1d\n" +
+	"\n" +
+	"node_epoch\x18% \x01(\tR\tnodeEpoch\x12\x1f\n" +
+	"\vcreated_seq\x18& \x01(\x03R\n" +
+	"createdSeqB\x11\n" +
 	"\x0f_setup_revisionJ\x04\b\x02\x10\x03J\x04\b\x06\x10\aJ\x04\b\a\x10\bJ\x04\b\b\x10\tJ\x04\b\t\x10\n" +
 	"J\x04\b\n" +
 	"\x10\vJ\x04\b\x11\x10\x12J\x04\b\x13\x10\x14J\x04\b\x16\x10\x17R\arepo_idR\x06branchR\x04headR\vbase_commitR\x04treeR\rfiles_changedR\x04pathR\bsync_dirR\tnode_addr\"\xfb\x01\n" +

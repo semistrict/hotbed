@@ -361,3 +361,42 @@ func TestOOMKillReportsReasonInCommandTimelineAndHistory(t *testing.T) {
 		t.Errorf("finished = %+v, want failure=oom and reason=%q", exited.Finished, got.Reason)
 	}
 }
+
+// CreateWorkspace must return the worker's event-stream (NodeEpoch, CreatedSeq)
+// strictly greater than any checkpoint built before CreateWorkspace ran, so the
+// controller's applyCheckpoint does not drop or release a newly created
+// workspace when a stale checkpoint arrives after unmarkCreatingWS (board #17430).
+func TestCreateWorkspaceReportsCreationEpochAndSeq(t *testing.T) {
+	eng := engine(t, t.TempDir())
+	project := &pb.HostedProject{
+		Name:  "app",
+		Repos: []*pb.Repo{{Id: "app", Url: origin(t)}},
+		Steps: []*pb.Step{{Name: "build", Script: "true", EveryPull: true, Hash: "h1"}},
+	}
+	cpBefore, err := eng.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws, err := eng.CreateWorkspace(t.Context(), &pb.CreateWorkspaceRequest{
+		Id:        "ws-seq",
+		Repo:      "app",
+		SessionId: "s1",
+		Project:   project,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ws.NodeEpoch == "" || ws.NodeEpoch != eng.Epoch() {
+		t.Fatalf("ws.NodeEpoch = %q, want %q", ws.NodeEpoch, eng.Epoch())
+	}
+	if ws.CreatedSeq <= cpBefore.Seq {
+		t.Fatalf("ws.CreatedSeq = %d, want > pre-create checkpoint seq %d", ws.CreatedSeq, cpBefore.Seq)
+	}
+	cpAfter, err := eng.Checkpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cpAfter.Seq < ws.CreatedSeq {
+		t.Fatalf("post-create checkpoint seq = %d, want >= ws.CreatedSeq %d", cpAfter.Seq, ws.CreatedSeq)
+	}
+}

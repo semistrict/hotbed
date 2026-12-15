@@ -1675,6 +1675,12 @@ message Workspace {
   // Populated while capture_id is set so the controller can persist base
   // metadata for cross-node capture resume.
   WorkspaceCaptureMeta capture_meta = 36;
+  // The worker event-stream epoch and sequence number that recorded this
+  // workspace's creation in worker.db. Returned by CreateWorkspace so the
+  // controller's applyCheckpoint can ignore stale checkpoints (same epoch,
+  // seq < created_seq) built before the workspace finished creating.
+  string node_epoch = 37;
+  int64 created_seq = 38;
 }
 
 // One repo of a workspace, at /work/<repo>.
