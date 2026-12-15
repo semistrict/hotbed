@@ -1001,3 +1001,64 @@ func TestVMAdmissionChargesLinearSteadyStateBaseline(t *testing.T) {
 }
 
 func gibStr(b int64) string { return gib(b) }
+
+// On macOS two lightly loaded guests can each grow to the entire worker
+// budget before pressure telemetry catches up (#16823).
+func TestDarwinVMAdmissionBudgetsDistinctGuests(t *testing.T) {
+	e, _, _, _ := parkEngine(t)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.resources.Os = "darwin"
+	e.resources.MemoryBytes = 36 << 30
+	vm := func(id, ws string, size int64, state pb.CommandState) *command {
+		return e.newCommand(&pb.CommandRecord{Command: &pb.Command{
+			Id: id, WorkspaceId: ws, Runtime: "vm", State: state, VmMemoryBytes: size,
+			Estimate: &pb.CommandEstimate{MemoryBytes: 1 << 30},
+		}})
+	}
+	first := vm("first", "a", 0, running)
+	e.commands["first"] = first
+	next := vm("next", "b", 0, queued)
+	check := func(wantBlock bool) {
+		t.Helper()
+		kind, why := e.room(next)
+		if wantBlock {
+			if kind != "memory" || !strings.Contains(why, "VM RAM") {
+				t.Fatalf("expected guest RAM hold, got %q %q", kind, why)
+			}
+		} else if why != "" {
+			t.Fatalf("unexpected hold: %s", why)
+		}
+	}
+	check(true)
+	e.resources.Os = "linux"
+	check(false)
+	e.resources.Os = "darwin"
+	next.cmd().Runtime = "host"
+	check(false)
+	next.cmd().Runtime = "vm"
+	first.cmd().VmMemoryBytes = 20 << 30
+	next.cmd().VmMemoryBytes = 16 << 30
+	e.commands["server"] = vm("server", "a", 20<<30, running)
+	e.workspaces["a"].vmUsed = true
+	e.workspaces["a"].vmBoot = e.vmBoot(first)
+	first.cmd().VmMemoryBytes = 0 // joined the server without specifying a size
+	check(false)
+	next.cmd().VmMemoryBytes++
+	check(true)
+	next.cmd().WorkspaceId = "a"
+	check(false)
+	next.cmd().WorkspaceId = "b"
+	delete(e.commands, "server")
+	next.cmd().VmMemoryBytes = 16 << 30
+	check(false)
+	first.cmd().State = succeeded
+	next.cmd().VmMemoryBytes = 0
+	check(false)
+	// A base freshen uses its own temporary VM, even without a workspace.
+	build := vm("freshen", "", 0, running)
+	build.cmd().Runtime = ""
+	build.managedFreshen = &managedFreshen{vmID: "base-demo"}
+	e.commands["freshen"] = build
+	check(true)
+}

@@ -1758,6 +1758,42 @@ func (e *Engine) room(c *command) (kind, reason string) {
 	return e.roomFor(c, sysinfo.Mem{}, false)
 }
 
+// On macOS a guest can grow to the entire usable host budget before the
+// pressure signal changes (#16823). Limit concurrent VM commands by guest
+// RAM separately from working-set estimates, which still govern native jobs.
+// Call with e.mu held after checking workspace compatibility.
+func (e *Engine) darwinVMWait(c *command) string {
+	if e.resources.GetOs() != "darwin" || e.commandRuntime(c) != runtime.KindVM {
+		return ""
+	}
+	guests := make(map[string]int64)
+	for _, other := range e.commands {
+		if other == c || (!other.admitting && !reserves(other.cmd().State)) || e.commandRuntime(other) != runtime.KindVM {
+			continue
+		}
+		id := other.runtimeTarget()
+		if id == c.runtimeTarget() {
+			return "" // joining a server in an existing guest
+		}
+		// Server clients can omit their VM size. Charge the running guest
+		// once, at its boot size, even after the server itself exits.
+		boot := e.vmBoot(other)
+		if w := e.workspaces[id]; w != nil && w.vmUsed {
+			boot = w.vmBoot
+		}
+		guests[id] = max(guests[id], e.memoryBudgetBytes(true, int64(boot.MemMiB)<<20, 0))
+	}
+	var allocated int64
+	for _, size := range guests {
+		allocated += size
+	}
+	want := e.memoryBudgetBytes(true, int64(e.vmBoot(c).MemMiB)<<20, 0)
+	if limit := e.admitLimit(); allocated+want > limit {
+		return fmt.Sprintf("waiting for VM RAM: needs %s, active guests configured for %s, budget %s", gib(want), gib(allocated), gib(limit))
+	}
+	return ""
+}
+
 // roomFor checks node capacity for c, measuring physical memory by mem when
 // hasMem: a cladefsd that cannot do its job, cladefsd memory starvation, disk, memory
 // reservations, physical memory headroom, and memory and CPU pressure. Call with e.mu held.
@@ -1773,6 +1809,9 @@ func (e *Engine) roomFor(c *command, mem sysinfo.Mem, hasMem bool) (kind, reason
 	}
 	if e.governedFull() {
 		return "cladefs-disk", fmt.Sprintf("waiting for disk: cladefsd's disk governor refuses the VMs' writes, the cells committing all %s it allows them", gib(e.governed.allowance))
+	}
+	if why := e.darwinVMWait(c); why != "" {
+		return "memory", why
 	}
 	// Reservations that already fill the limit hold even a command that
 	// reserves nothing: every real command uses memory, and one reserving
