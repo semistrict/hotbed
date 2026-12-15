@@ -54,6 +54,7 @@ import m0051 from "./0051_gorgeous_infant_terrible.sql";
 import m0052 from "./0052_silly_psylocke.sql";
 import m0053 from "./0053_red_miek.sql";
 import m0054 from "./0054_hot_hawkeye.sql";
+import m0055 from "./0055_reset_pre_build_712_ci_peak_memory.sql";
 
 export default {
 	journal,
@@ -113,5 +114,6 @@ export default {
 		m0052,
 		m0053,
 		m0054,
+		m0055,
 	},
 };

@@ -1959,8 +1959,9 @@ describe("CI multi-run fairness & global concurrency", () => {
 		expect(estimates.get("ci:CI/test (clippy (extra))")).toBe(peak59);
 		// Low-peak (5.9 GiB) co-tenancy OOM on 18.5 GiB ubu1 escalates to 10 GiB floor, NOT 19.5 GiB.
 		expect(estimates.get("ci:CI/test (unit (core))")).toBe(10n << 30n);
-		// High-peak (16 GiB) OOM on 18.5 GiB ubu1 caps at ubu1's 18.5 GiB (ignoring 64 GiB arm64 mac).
-		expect(estimates.get("ci:CI/heavy")).toBe(ubu1Mem);
+		// High-peak (16 GiB) OOM on 18.5 GiB ubu1 caps at 85% of ubu1's RAM (ignoring 64 GiB arm64 mac),
+		// never 100% which would deadlock whenever anything holds >0 B (board #17444).
+		expect(estimates.get("ci:CI/heavy")).toBe((ubu1Mem * 85n) / 100n);
 	});
 
 	it("isolates matrix legs with matrixJson from sibling leg peak memory (board #17013)", async () => {
@@ -2428,6 +2429,201 @@ describe("CI multi-run fairness & global concurrency", () => {
 			GITHUB_TOKEN: "ghs_org_token_secret",
 		});
 		expect(launchedSpecs.get("ci-tok-fork/fwd")?.secrets).toBeUndefined();
+	});
+
+	it("trims single outlier peaks, ages out superseded OOMs after 2 clean runs, and caps auto --mem below 100% of largest node (board #17444)", async () => {
+		const vultrMem = 40n * (1n << 30n) + 300n * (1n << 20n); // ~40.3 GiB
+		const run: CIRunRow = {
+			id: "ci-17444",
+			project: "cladefs",
+			repo: "cladefs",
+			workflowName: "CI",
+			workflowFile: ".github/workflows/ci.yml",
+			workflowYaml:
+				"name: CI\non: [pull_request]\njobs:\n  scripts:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo ok\n  recovered:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo ok\n  giant:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo ok\n",
+			ref: "refs/pull/102/head",
+			sha: "abcdef1234",
+			event: "pull_request",
+			actor: "semistrict",
+			status: "running",
+			conclusion: "",
+			sessionId: "ci-17444",
+			keepOnFail: 1,
+			keepWorkspace: 0,
+			extraEnvJson: "{}",
+			webhookId: "",
+			githubRepo: "",
+			githubPrNumber: 102,
+			githubDeliveryId: "",
+			clean: 1,
+			bundleObjectKey: "",
+			treeSha: "",
+			fresh: 0,
+			startedAt: 1000,
+			endedAt: 0,
+			durationMs: 0,
+			createdAt: 1000,
+		};
+		const makeJob = (jobKey: string): CIJobRow => ({
+			id: `ci-17444/${jobKey}`,
+			runId: "ci-17444",
+			jobKey,
+			name: jobKey,
+			matrixJson: "{}",
+			needsJson: "[]",
+			layer: 0,
+			runsOn: "ubuntu-24.04",
+			specHash: `hash-${jobKey}`,
+			status: "queued",
+			conclusion: "",
+			attempt: 1,
+			nodeId: "",
+			workspaceId: "",
+			commandId: "",
+			reusedFromJobId: "",
+			reusedFromRunId: "",
+			reusable: 1,
+			keepWorkspace: 0,
+			skipId: "",
+			skipReason: "",
+			skippedBy: "",
+			stepsJson: "[]",
+			outputsJson: "{}",
+			errorMsg: "",
+			summary: "",
+			logObjectKey: "",
+			logBytesRaw: 0,
+			logExpiresAt: 0,
+			startedAt: 0,
+			endedAt: 0,
+			durationMs: 0,
+			annotationsJson: "[]",
+			githubCheckRunId: "",
+			sha: "abcdef1234",
+			mergeGroup: "",
+			overridesJson: "{}",
+		});
+		const jobMap = new Map<string, CIJobRow>([
+			["ci-17444/scripts", makeJob("scripts")],
+			["ci-17444/recovered", makeJob("recovered")],
+			["ci-17444/giant", makeJob("giant")],
+		]);
+		const estimates = new Map<string, bigint>();
+		const pending: Promise<unknown>[] = [];
+		const fleetNodes = [
+			{
+				node: {
+					id: "vultr-1",
+					resources: { os: "linux", arch: "amd64", memoryBytes: vultrMem },
+				},
+			},
+		];
+		const ctrl = {
+			now: () => 5000,
+			waitUntil: (p: Promise<unknown>) => pending.push(p),
+			withOnline: (nr: unknown) => ({ ...(nr as object), online: true }),
+			store: {
+				projects: { get: () => ({ id: "p1", name: "cladefs", repos: ["cladefs"] }) },
+				ci: {
+					dueWorkflows: () => [],
+					activeRuns: () => [run],
+					runningJobs: () => [],
+					listJobs: () => [...jobMap.values()],
+					getJob: (id: string) => jobMap.get(id),
+					updateJob: (id: string, patch: Partial<CIJobRow>) => {
+						const j = jobMap.get(id);
+						if (j) Object.assign(j, patch);
+					},
+					updateRun: () => {},
+					findReusableJob: () => null,
+					findMatchingSkip: () => null,
+					recentCompletedJobCommandIds: (_p: string, _w: string, jobKey: string) => {
+						if (jobKey === "scripts") {
+							// 2 normal runs (~5 GiB) + 1 single poisoned 33.8 GiB outlier -> trimmed to 5.2 GiB.
+							return [
+								{ name: "scripts", commandId: "s-1", nodeId: "vultr-1", errorMsg: "" },
+								{ name: "scripts", commandId: "s-2", nodeId: "vultr-1", errorMsg: "" },
+								{ name: "scripts", commandId: "s-outlier", nodeId: "vultr-1", errorMsg: "" },
+							];
+						}
+						if (jobKey === "recovered") {
+							// 2 consecutive clean runs (~6 GiB) supersede an older OOM -> no 1.5x escalation.
+							return [
+								{ name: "recovered", commandId: "r-clean-1", nodeId: "vultr-1", errorMsg: "" },
+								{ name: "recovered", commandId: "r-clean-2", nodeId: "vultr-1", errorMsg: "" },
+								{
+									name: "recovered",
+									commandId: "r-old-oom",
+									nodeId: "vultr-1",
+									errorMsg: "killed by the OOM killer",
+								},
+							];
+						}
+						if (jobKey === "giant") {
+							// Even a recent 38 GiB OOM on a 40.3 GiB Vultr node caps at 24 GiB (never 40.3 GiB).
+							return [
+								{
+									name: "giant",
+									commandId: "g-oom",
+									nodeId: "vultr-1",
+									errorMsg: "killed by the OOM killer",
+								},
+							];
+						}
+						return [];
+					},
+					listRunBlobs: () => [],
+					listRunJobCounts: () => new Map(),
+					recentCompletedRunDurations: () => [],
+					recentCompletedJobDurations: () => [],
+				},
+				fleet: {
+					get: (id: string) => fleetNodes.find((n) => n.node.id === id),
+					list: () => fleetNodes,
+				},
+				commands: {
+					finished: (id: string) => {
+						const table: Record<string, { failure?: string; peakMemoryBytes: bigint }> = {
+							"s-1": { peakMemoryBytes: 5n << 30n },
+							"s-2": { peakMemoryBytes: (5n << 30n) + (200n << 20n) },
+							"s-outlier": { peakMemoryBytes: 34n << 30n },
+							"r-clean-1": { peakMemoryBytes: 6n << 30n },
+							"r-clean-2": { peakMemoryBytes: (6n << 30n) + (100n << 20n) },
+							"r-old-oom": { failure: "oom", peakMemoryBytes: 20n << 30n },
+							"g-oom": { failure: "oom", peakMemoryBytes: 38n << 30n },
+						};
+						return table[id];
+					},
+				},
+				sessions: { touch: () => {}, start: () => {} },
+				workspaces: { get: (wsId: string) => ({ id: wsId, session: `sess-${wsId}` }) },
+				secrets: { valuesForProject: () => ({}) },
+				daemonLogs: { log: () => {} },
+			},
+		} as unknown as ControllerContext;
+
+		let wsCounter = 0;
+		const ws = {
+			createWhenFree: async () => ({ id: `ws-${++wsCounter}`, nodeId: "vultr-1" }),
+			runCommandInternal: async (req: {
+				description?: string;
+				estimate?: { memoryBytes?: bigint };
+			}) => {
+				estimates.set(req.description ?? "", req.estimate?.memoryBytes ?? 0n);
+				return { id: `cmd-${wsCounter}` };
+			},
+		} as unknown as WorkspaceHelpers;
+
+		const { runner } = createCIService(ctrl, ws, undefined);
+		await runner.tickCI();
+		await Promise.all(pending.splice(0));
+
+		// Outlier 34 GiB trimmed to second-highest (5.2 GiB).
+		expect(estimates.get("ci:CI/scripts")).toBe((5n << 30n) + (200n << 20n));
+		// Superseded old OOM does not escalate; second-highest peak is 6.1 GiB.
+		expect(estimates.get("ci:CI/recovered")).toBe((6n << 30n) + (100n << 20n));
+		// Recent giant OOM caps at 24 GiB ceiling (well below 40.3 GiB Vultr RAM).
+		expect(estimates.get("ci:CI/giant")).toBe(24n << 30n);
 	});
 });
 

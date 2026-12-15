@@ -152,7 +152,16 @@ const GIT_BUNDLE_ARTIFACT_NAME = "__git_bundle__";
 // Minimum memory estimate after a recent VM SIGKILL/OOM kill so retries route
 // away from small-RAM nodes (e.g. 8 GiB ubu2) onto larger hosts.
 const OOM_ESCALATED_CI_VM_MEMORY_FLOOR_BYTES = 10n * 1024n * 1024n * 1024n;
-const OOM_ESCALATED_CI_VM_MEMORY_CAP_BYTES = 64n * 1024n * 1024n * 1024n;
+// Hard ceiling on automatic CI VM memory estimates (both normal history and
+// OOM escalation) so runaway history can never monopolize a 40+ GiB node or
+// deadlock placement (board #17444). Explicit overrides (--vm-mem) bypass this.
+const AUTO_CI_VM_MEMORY_CAP_BYTES = 24n * 1024n * 1024n * 1024n;
+// Never let an automatic CI memory estimate exceed 85% of the largest
+// compatible node's usable RAM: requesting 100% makes a job permanently
+// unplaceable whenever anything on that node holds >0 B (board #17444).
+const MAX_AUTO_CI_VM_MEMORY_FRACTION_NUM = 85n;
+const MAX_AUTO_CI_VM_MEMORY_FRACTION_DEN = 100n;
+const CI_MEMORY_HISTORY_LIMIT = 5;
 const VM_OOM_KILL_RE = /\b(SIGKILL|OOM|oom-kill|out of memory)\b/i;
 
 export interface GitHubWebhookDeliveryInput {
@@ -1156,15 +1165,27 @@ export function createCIService(
 			return maxCompatMem;
 		};
 		const capToFleet = (bytes: bigint): bigint => {
+			let capped = bytes > AUTO_CI_VM_MEMORY_CAP_BYTES ? AUTO_CI_VM_MEMORY_CAP_BYTES : bytes;
 			const maxCompatMem = maxCompatibleNodeRam();
-			return maxCompatMem > 0n && bytes > maxCompatMem ? maxCompatMem : bytes;
+			if (maxCompatMem > 0n) {
+				const headroomCap =
+					(maxCompatMem * MAX_AUTO_CI_VM_MEMORY_FRACTION_NUM) / MAX_AUTO_CI_VM_MEMORY_FRACTION_DEN;
+				const fleetCap =
+					vmFloor > 0n && headroomCap < vmFloor
+						? maxCompatMem < vmFloor
+							? maxCompatMem
+							: vmFloor
+						: headroomCap;
+				if (capped > fleetCap) capped = fleetCap;
+			}
+			return capped;
 		};
 		const isMatrixLeg = job.matrixJson !== "" && job.matrixJson !== "{}";
 		const recent = ctrl.store.ci.recentCompletedJobCommandIds?.(
 			run.project,
 			run.workflowName,
 			job.jobKey,
-			10,
+			CI_MEMORY_HISTORY_LIMIT,
 			isMatrixLeg ? job.name : undefined,
 		);
 		if (recent && recent.length > 0) {
@@ -1174,26 +1195,38 @@ export function createCIService(
 			// peak memory or OOM lock sibling legs out of smaller nodes (board #17013).
 			const samples = exact.length > 0 ? exact : isMatrixLeg ? [] : recent;
 			const allowOomEscalation = exact.length > 0;
+			const peaks: bigint[] = [];
 			let maxPeak = 0n;
 			let oomKilled = false;
 			let maxKilledNodeMem = 0n;
+			// samples are ordered newest-first; count leading non-OOM runs so an
+			// ancient OOM superseded by >=2 consecutive clean runs does not keep
+			// multiplying memory by 1.5x forever (board #17444).
+			let leadingClean = 0;
+			let seenOom = false;
 			for (const r of samples) {
 				const fin = ctrl.store.commands.finished(r.commandId);
 				const peak = fin?.peakMemoryBytes ?? 0n;
+				if (peak > 0n) peaks.push(peak);
 				if (peak > maxPeak) maxPeak = peak;
-				if (
+				const isOom =
 					allowOomEscalation &&
-					(fin?.failure === "oom" || (r.errorMsg && VM_OOM_KILL_RE.test(r.errorMsg)))
-				) {
-					oomKilled = true;
-					if (r.nodeId && ctrl.store.fleet?.get) {
-						try {
-							const nMem = ctrl.store.fleet.get(r.nodeId)?.node?.resources?.memoryBytes ?? 0n;
-							if (nMem > maxKilledNodeMem) maxKilledNodeMem = nMem;
-						} catch {
-							// Node may have been retired since the historical run.
+					Boolean(fin?.failure === "oom" || (r.errorMsg && VM_OOM_KILL_RE.test(r.errorMsg)));
+				if (isOom) {
+					seenOom = true;
+					if (leadingClean < 2) {
+						oomKilled = true;
+						if (r.nodeId && ctrl.store.fleet?.get) {
+							try {
+								const nMem = ctrl.store.fleet.get(r.nodeId)?.node?.resources?.memoryBytes ?? 0n;
+								if (nMem > maxKilledNodeMem) maxKilledNodeMem = nMem;
+							} catch {
+								// Node may have been retired since the historical run.
+							}
 						}
 					}
+				} else if (!seenOom) {
+					leadingClean++;
 				}
 			}
 			if (oomKilled && runtime !== "host") {
@@ -1210,16 +1243,23 @@ export function createCIService(
 					const aboveNode = maxKilledNodeMem + (1n << 30n);
 					if (aboveNode > escalated) escalated = aboveNode;
 				}
-				if (escalated > OOM_ESCALATED_CI_VM_MEMORY_CAP_BYTES) {
-					escalated = OOM_ESCALATED_CI_VM_MEMORY_CAP_BYTES;
-				}
-				// Never let automatic OOM escalation exceed the largest compatible
-				// node in the fleet; capping at its RAM lets the job run solo there
-				// instead of failing every run in 0ms as permanently unschedulable.
+				// Never let automatic OOM escalation reach 100% of the largest
+				// compatible node's RAM; cap cleanly below node budget so it remains
+				// schedulable even when other work/DAX holds headroom (board #17444).
 				return { memoryBytes: capToFleet(escalated), source: "history" };
 			}
-			if (maxPeak > 0n) {
-				const est = maxPeak > vmFloor ? maxPeak : vmFloor;
+			// Take the second-highest peak when >=3 samples exist (matching
+			// WorkspaceStore.diskEstimate) so a single outlier spike never locks a
+			// lightweight job out of smaller nodes (board #17444).
+			const sortedPeaks = peaks.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+			const effectivePeak =
+				sortedPeaks.length >= 3
+					? sortedPeaks[sortedPeaks.length - 2]
+					: sortedPeaks.length > 0
+						? sortedPeaks[sortedPeaks.length - 1]
+						: 0n;
+			if (effectivePeak > 0n) {
+				const est = effectivePeak > vmFloor ? effectivePeak : vmFloor;
 				return {
 					memoryBytes: capToFleet(est),
 					source: "history",
