@@ -345,6 +345,8 @@ type runCmd struct {
 	ReadyPort bool   `name:"ready-port" help:"With --detach and --port, return once its port takes connections."`
 	// ReadyTimeout bounds --ready and --ready-port.
 	ReadyTimeout string `name:"ready-timeout" default:"2m" help:"How long --ready and --ready-port wait at most."`
+	// AllowCIStep runs what refuseCIStep would refuse.
+	AllowCIStep bool `name:"allow-ci-step" help:"Run it even though it is, word for word, a step of a CI job that the repo's CI runs anyway on the change's pull request or branch push (hotbed ci covers), which run otherwise refuses (CI_RUNS_THIS): for a run that must differ from CI's, such as in another environment or a debugging loop."`
 	commandFlags
 	placementFlags
 	filterFlags
@@ -459,6 +461,9 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 			return 0, false, err
 		}
 		baseCommit, baseCommitTime = gitops.AnchorCommit(ctx, dir)
+	}
+	if err := c.refuseCIStep(ctx, d, session, repo, dir, req.Args); err != nil {
+		return 0, false, err
 	}
 	var memEst int64
 	if c.Mem != "" {

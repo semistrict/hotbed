@@ -34,6 +34,8 @@ type Hooks interface {
 	PinReviewedVersion(ctx context.Context, c *apicmd.Call, req *v1.RequestReviewRequest) error
 	// PollCursor fills in a field (poll).
 	PollCursor(ctx context.Context, c *apicmd.Call, req *v1.PollRequest) (int64, error)
+	// PrepareLocalCICovers runs before ci covers, and may change its request.
+	PrepareLocalCICovers(ctx context.Context, c *apicmd.Call, req *v1.FindCoveringCIJobsRequest) error
 	// PrepareLocalCIRun runs before ci run, and may change its request.
 	PrepareLocalCIRun(ctx context.Context, c *apicmd.Call, req *v1.StartCIRunRequest) error
 	// PrepareLocalCISkip runs before ci skip, and may change its request.
@@ -93,6 +95,9 @@ func Table(h Hooks) apicmd.Hooks {
 	}
 	t.Fields["PollCursor"] = func(ctx context.Context, c *apicmd.Call, req proto.Message) (any, error) {
 		return h.PollCursor(ctx, c, req.(*v1.PollRequest))
+	}
+	t.Before["PrepareLocalCICovers"] = func(ctx context.Context, c *apicmd.Call, req proto.Message) error {
+		return h.PrepareLocalCICovers(ctx, c, req.(*v1.FindCoveringCIJobsRequest))
 	}
 	t.Before["PrepareLocalCIRun"] = func(ctx context.Context, c *apicmd.Call, req proto.Message) error {
 		return h.PrepareLocalCIRun(ctx, c, req.(*v1.StartCIRunRequest))

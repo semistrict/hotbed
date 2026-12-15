@@ -87,6 +87,23 @@ func (h cliHooks) PrepareLocalCISkip(ctx context.Context, _ *apicmd.Call, req *p
 	return nil
 }
 
+// PrepareLocalCICovers gives hotbed ci covers the workflow files of the
+// checkout it runs in, unless --repo names a repo: CI runs the change's
+// workflows as the checkout has them.
+func (h cliHooks) PrepareLocalCICovers(ctx context.Context, _ *apicmd.Call, req *pb.FindCoveringCIJobsRequest) error {
+	if strings.TrimSpace(req.Repo) != "" {
+		return nil
+	}
+	wd, err := h.here.getwd()
+	if err != nil || wd == "" {
+		return nil
+	}
+	if top, ok := gitOutputQuiet(ctx, wd, "rev-parse", "--show-toplevel"); ok && top != "" {
+		req.CheckoutWorkflows = checkoutWorkflows(top)
+	}
+	return nil
+}
+
 // Resolve the pinned object, even when HEAD moves during preparation.
 func (h cliHooks) localCITree(ctx context.Context, sha string) string {
 	if len(sha) != 40 || strings.Trim(sha, "0123456789abcdefABCDEF") != "" {

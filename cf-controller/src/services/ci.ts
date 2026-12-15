@@ -31,6 +31,7 @@ import {
 	sweepCIObjects,
 } from "../ci-gc.ts";
 import { signCIArtifactToken, signCICacheToken } from "../ci-artifacts-route.ts";
+import { coverEvents, coveringJobs } from "../ci-covers.ts";
 import {
 	currentMembers,
 	mergeGroup,
@@ -76,11 +77,13 @@ import {
 	CIWorkflowSchema,
 	CommandEstimateSchema,
 	CommandState,
+	CoveringCIJobSchema,
 	CreateCIWebhookResponseSchema,
 	CreateWorkspaceRequestSchema,
 	DaemonLogLevel,
 	DeleteCISkipResponseSchema,
 	DeleteCIWebhookResponseSchema,
+	FindCoveringCIJobsResponseSchema,
 	GetCIBlobResponseSchema,
 	GetCILogResponseSchema,
 	GetCIOutputResponseSchema,
@@ -107,6 +110,7 @@ import {
 	type CIStep,
 	type CIWebhook,
 	type CIWorkflow,
+	type CoveringCIJob,
 } from "../gen/hotbed/v1/hotbed_pb.ts";
 import { canonicalRemote } from "../gitops.ts";
 import { randomHex } from "../ids.ts";
@@ -5293,6 +5297,60 @@ export function createCIService(
 				throw hotbedError(ErrorCode.NotFound, `CI skip "${id}" not found`);
 			}
 			return create(DeleteCISkipResponseSchema, { id });
+		},
+
+		findCoveringCIJobs(req) {
+			if (req.args.length === 0) {
+				throw hotbedError(ErrorCode.InvalidArgs, "no command to look for").withSuggestion(
+					"hotbed ci covers -- go vet ./...",
+				);
+			}
+			// The command runs in the checkout's repo unless one is named.
+			const { project, repo } = resolveProjectAndRepo(
+				req.project,
+				req.repo || req.checkoutRemote,
+				req.sessionId,
+				req.checkoutRemote,
+			);
+			// CI runs a workflow by itself only through an active webhook, with the
+			// webhook handler's own repo match (handleGitHubWebhook).
+			const hooks = ctrl.store.ci
+				.listWebhooks(project)
+				.filter((h) => h.active && (!h.repo || !repo || h.repo === repo));
+			const jobs: CoveringCIJob[] = [];
+			for (const wf of ctrl.store.ci.listWorkflows(project)) {
+				if (wf.paused || (repo && wf.repo && wf.repo !== repo)) continue;
+				if (!hooks.some((h) => !h.repo || !wf.repo || h.repo === wf.repo)) continue;
+				// As the webhook reads it at the pushed commit, falling back on the
+				// registered copy, as it does when the commit lacks the file. A
+				// checkout's copies are those in .github/workflows: one registered
+				// elsewhere cannot be read from it, so what CI runs of it is unknown
+				// here, and it is left out.
+				if (!/^\.github\/workflows\/[^/]+\.ya?ml$/.test(wf.workflowFile)) continue;
+				const yaml = req.checkoutWorkflows[wf.workflowFile] ?? wf.workflowYaml;
+				let plan: ParsedWorkflow;
+				try {
+					plan = parseWorkflowPlan(yaml, wf.workflowFile || wf.name);
+				} catch {
+					continue; // CI cannot run what it cannot parse either
+				}
+				const events = coverEvents(plan.triggers, {
+					pullRequest: Boolean(wf.pullRequest),
+					pushBranches: parseJsonObject<string[]>(wf.pushBranchesJson, []),
+				});
+				const exclude = parseJsonObject<string[]>(wf.excludeJobsJson, []);
+				for (const job of coveringJobs(plan, events, req.args, exclude)) {
+					jobs.push(
+						create(CoveringCIJobSchema, {
+							workflow: wf.name,
+							workflowName: plan.name,
+							...job,
+							workflowChanged: yaml !== wf.workflowYaml,
+						}),
+					);
+				}
+			}
+			return create(FindCoveringCIJobsResponseSchema, { project, repo, jobs });
 		},
 	};
 

@@ -641,6 +641,9 @@ const (
 	CIServiceListCISkipsProcedure = "/hotbed.v1.CIService/ListCISkips"
 	// CIServiceDeleteCISkipProcedure is the procedure name of the CIService's DeleteCISkip RPC.
 	CIServiceDeleteCISkipProcedure = "/hotbed.v1.CIService/DeleteCISkip"
+	// CIServiceFindCoveringCIJobsProcedure is the procedure name of the CIService's FindCoveringCIJobs
+	// RPC.
+	CIServiceFindCoveringCIJobsProcedure = "/hotbed.v1.CIService/FindCoveringCIJobs"
 	// CIServiceReportCIJobResultProcedure is the procedure name of the CIService's ReportCIJobResult
 	// RPC.
 	CIServiceReportCIJobResultProcedure = "/hotbed.v1.CIService/ReportCIJobResult"
@@ -9271,6 +9274,14 @@ var (
 			Procedure:  CIServiceDeleteCISkipProcedure,
 		}
 	})
+	cIServiceFindCoveringCIJobsSpec = sync.OnceValue(func() connect.Spec {
+		return connect.Spec{
+			StreamType:       connect.StreamTypeUnary,
+			Schema:           v1.File_hotbed_v1_hotbed_proto.Services().ByName("CIService").Methods().ByName("FindCoveringCIJobs"),
+			Procedure:        CIServiceFindCoveringCIJobsProcedure,
+			IdempotencyLevel: connect.IdempotencyIdempotent,
+		}
+	})
 	cIServiceReportCIJobResultSpec = sync.OnceValue(func() connect.Spec {
 		return connect.Spec{
 			StreamType: connect.StreamTypeUnary,
@@ -9348,6 +9359,18 @@ type CIServiceClient interface {
 	ListCISkips(context.Context, *v1.ListCISkipsRequest) (*v1.ListCISkipsResponse, error)
 	// Remove a recorded CI job skip rule by ID.
 	DeleteCISkip(context.Context, *v1.DeleteCISkipRequest) (*v1.DeleteCISkipResponse, error)
+	// Name the CI jobs that run this command anyway before a change lands: the
+	// jobs of the repo's registered workflows (as the checkout has them) that
+	// its webhook runs on a pull request into any branch, or on a push to any
+	// branch, with one or more whole `run:` steps that are the command
+	// word for word (read as a shell reads them; in any order, each step once).
+	// Only what certainly runs counts: no job or step whose `if:` reads more
+	// than the event's name and the matrix, nothing downstream of a job that
+	// may be skipped, no dynamic matrix, deployment environment or non-Linux
+	// runner, no job the workflow excludes. A narrower command (one test, one
+	// target, an extra flag) matches no step. hotbed run refuses to queue a
+	// command this names, unless --allow-ci-step.
+	FindCoveringCIJobs(context.Context, *v1.FindCoveringCIJobsRequest) (*v1.FindCoveringCIJobsResponse, error)
 	// Internal worker/job RPC: report structured step results, annotations, and job outputs
 	// from `hotbed __ci-exec` back to the controller.
 	ReportCIJobResult(context.Context, *v1.ReportCIJobResultRequest) (*v1.ReportCIJobResultResponse, error)
@@ -9416,6 +9439,18 @@ type CIServiceHandler interface {
 	ListCISkips(context.Context, *v1.ListCISkipsRequest) (*v1.ListCISkipsResponse, error)
 	// Remove a recorded CI job skip rule by ID.
 	DeleteCISkip(context.Context, *v1.DeleteCISkipRequest) (*v1.DeleteCISkipResponse, error)
+	// Name the CI jobs that run this command anyway before a change lands: the
+	// jobs of the repo's registered workflows (as the checkout has them) that
+	// its webhook runs on a pull request into any branch, or on a push to any
+	// branch, with one or more whole `run:` steps that are the command
+	// word for word (read as a shell reads them; in any order, each step once).
+	// Only what certainly runs counts: no job or step whose `if:` reads more
+	// than the event's name and the matrix, nothing downstream of a job that
+	// may be skipped, no dynamic matrix, deployment environment or non-Linux
+	// runner, no job the workflow excludes. A narrower command (one test, one
+	// target, an extra flag) matches no step. hotbed run refuses to queue a
+	// command this names, unless --allow-ci-step.
+	FindCoveringCIJobs(context.Context, *v1.FindCoveringCIJobsRequest) (*v1.FindCoveringCIJobsResponse, error)
 	// Internal worker/job RPC: report structured step results, annotations, and job outputs
 	// from `hotbed __ci-exec` back to the controller.
 	ReportCIJobResult(context.Context, *v1.ReportCIJobResultRequest) (*v1.ReportCIJobResultResponse, error)
@@ -9449,6 +9484,7 @@ func RegisterCIServiceHandler(server *connect.Server, svc CIServiceHandler) {
 		connect.Method{Spec: cIServiceSkipCIJobsSpec(), Handler: adapter.skipCIJobs},
 		connect.Method{Spec: cIServiceListCISkipsSpec(), Handler: adapter.listCISkips},
 		connect.Method{Spec: cIServiceDeleteCISkipSpec(), Handler: adapter.deleteCISkip},
+		connect.Method{Spec: cIServiceFindCoveringCIJobsSpec(), Handler: adapter.findCoveringCIJobs},
 		connect.Method{Spec: cIServiceReportCIJobResultSpec(), Handler: adapter.reportCIJobResult},
 		connect.Method{Spec: cIServicePutCIBlobSpec(), Handler: adapter.putCIBlob},
 		connect.Method{Spec: cIServiceGetCIBlobSpec(), Handler: adapter.getCIBlob},
@@ -9536,6 +9572,10 @@ func (UnimplementedCIServiceHandler) ListCISkips(context.Context, *v1.ListCISkip
 
 func (UnimplementedCIServiceHandler) DeleteCISkip(context.Context, *v1.DeleteCISkipRequest) (*v1.DeleteCISkipResponse, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CIService.DeleteCISkip is not implemented")
+}
+
+func (UnimplementedCIServiceHandler) FindCoveringCIJobs(context.Context, *v1.FindCoveringCIJobsRequest) (*v1.FindCoveringCIJobsResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, "hotbed.v1.CIService.FindCoveringCIJobs is not implemented")
 }
 
 func (UnimplementedCIServiceHandler) ReportCIJobResult(context.Context, *v1.ReportCIJobResultRequest) (*v1.ReportCIJobResultResponse, error) {
@@ -9709,6 +9749,14 @@ func (c *cIServiceClient) ListCISkips(ctx context.Context, req *v1.ListCISkipsRe
 func (c *cIServiceClient) DeleteCISkip(ctx context.Context, req *v1.DeleteCISkipRequest) (*v1.DeleteCISkipResponse, error) {
 	var res v1.DeleteCISkipResponse
 	if err := c.client.CallUnary(ctx, cIServiceDeleteCISkipSpec(), req, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+func (c *cIServiceClient) FindCoveringCIJobs(ctx context.Context, req *v1.FindCoveringCIJobsRequest) (*v1.FindCoveringCIJobsResponse, error) {
+	var res v1.FindCoveringCIJobsResponse
+	if err := c.client.CallUnary(ctx, cIServiceFindCoveringCIJobsSpec(), req, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil
@@ -9974,6 +10022,18 @@ func (h cIServiceHandler) deleteCISkip(ctx context.Context, _ connect.Spec, stre
 		return err
 	}
 	res, err := h.svc.DeleteCISkip(ctx, &req)
+	if err != nil {
+		return err
+	}
+	return stream.Send(res)
+}
+
+func (h cIServiceHandler) findCoveringCIJobs(ctx context.Context, _ connect.Spec, stream connect.ServerStream) error {
+	var req v1.FindCoveringCIJobsRequest
+	if err := stream.Receive(&req); err != nil {
+		return err
+	}
+	res, err := h.svc.FindCoveringCIJobs(ctx, &req)
 	if err != nil {
 		return err
 	}

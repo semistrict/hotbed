@@ -9785,6 +9785,29 @@ service CIService {
     };
   }
 
+  // Name the CI jobs that run this command anyway before a change lands: the
+  // jobs of the repo's registered workflows (as the checkout has them) that
+  // its webhook runs on a pull request into any branch, or on a push to any
+  // branch, with one or more whole `run:` steps that are the command
+  // word for word (read as a shell reads them; in any order, each step once).
+  // Only what certainly runs counts: no job or step whose `if:` reads more
+  // than the event's name and the matrix, nothing downstream of a job that
+  // may be skipped, no dynamic matrix, deployment environment or non-Linux
+  // runner, no job the workflow excludes. A narrower command (one test, one
+  // target, an extra flag) matches no step. hotbed run refuses to queue a
+  // command this names, unless --allow-ci-step.
+  rpc FindCoveringCIJobs(FindCoveringCIJobsRequest) returns (FindCoveringCIJobsResponse) {
+    option idempotency_level = IDEMPOTENT;
+    option (command) = {
+      name: "ci covers"
+      session: true
+      read_only: true
+      before: ["PrepareLocalCICovers"]
+      omit: ["checkout_workflows"]
+      format: "{{range .jobs}}{{.workflow}} / {{.jobName}}: steps {{range $i, $s := .steps}}{{if $i}}, {{end}}#{{$s.index}} {{$s.name}}{{end}} · on {{join \", \" .events}}{{if .reusable}} · reusable{{end}}\n{{else}}no CI job runs this command as written\n{{end}}"
+    };
+  }
+
   // Internal worker/job RPC: report structured step results, annotations, and job outputs
   // from `hotbed __ci-exec` back to the controller.
   rpc ReportCIJobResult(ReportCIJobResultRequest) returns (ReportCIJobResultResponse);
@@ -10611,6 +10634,79 @@ message DeleteCISkipRequest {
 
 message DeleteCISkipResponse {
   string id = 1;
+}
+
+message FindCoveringCIJobsRequest {
+  // The command and its arguments, after --, as hotbed run would run them.
+  repeated string args = 1 [(param) = {
+    positional: true
+    passthrough: true
+  }];
+  // Project whose registered workflows to look in (defaults to the session's).
+  string project = 2 [(param) = {
+    short: "p"
+    default: "env:HOTBED_PROJECT"
+  }];
+  // Repo the command runs in (defaults to the checkout's).
+  string repo = 3 [(param) = {
+    short: "r"
+    default: "env:HOTBED_REPO"
+  }];
+  string session_id = 4 [(param) = {
+    default: "session"
+    hidden: true
+  }];
+  string checkout_remote = 5 [(param) = {
+    default: "checkout_remote"
+    hidden: true
+  }];
+  // The checkout's workflow files (.github/workflows/*), by path in the
+  // repo: what CI will run for the change, as the webhook reads a workflow
+  // at the pushed commit. A registered workflow whose file is not here is
+  // read as registered. Filled in from the checkout the command runs in.
+  map<string, string> checkout_workflows = 6;
+}
+
+message FindCoveringCIJobsResponse {
+  string project = 1;
+  string repo = 2;
+  // One per job (matrix cell) that runs the command, in workflow order.
+  repeated CoveringCIJob jobs = 3;
+}
+
+// A CI job (one matrix cell) that runs a command anyway.
+message CoveringCIJob {
+  // Registered workflow name, as hotbed ci trigger takes it.
+  string workflow = 1;
+  // The workflow's own name (its YAML's name:).
+  string workflow_name = 2;
+  // Job key, as hotbed ci trigger --job and hotbed ci skip --job take it.
+  string job_key = 3;
+  // Display name, matrix values filled in: "test (clippy)".
+  string job_name = 4;
+  map<string, string> matrix = 5;
+  // The steps the command is, in the job's order.
+  repeated CoveredCIStep steps = 6;
+  // The events CI runs it on before the change lands: pull_request (into
+  // any branch), push (to any branch).
+  repeated string events = 7;
+  // A pass of hotbed ci trigger WORKFLOW --job JOB_KEY from a clean commit is
+  // reused by the run CI starts for the same Git tree: neither the job nor
+  // what it needs reads run context (github.sha and the like), which ties a
+  // pass to its own run.
+  bool reusable = 8;
+  // The checkout changes this workflow from its registered copy: CI runs the
+  // changed one on the change, but hotbed ci trigger of a commit not yet
+  // pushed runs the registered one.
+  bool workflow_changed = 9;
+}
+
+message CoveredCIStep {
+  // Its place among the job's steps, from 0, as --step-override counts.
+  int32 index = 1;
+  string name = 2;
+  // Its script as CI runs it, matrix values filled in.
+  string run = 3;
 }
 
 // ---- persistent agents ------------------------------------------------------

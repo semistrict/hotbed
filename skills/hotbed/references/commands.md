@@ -1776,6 +1776,18 @@ Remove a recorded CI job skip rule by ID.
 | --- | --- | --- |
 | `ID` |  | Skip rule ID to remove. |
 
+### `hotbed ci covers [ARGS...]`
+
+Name the CI jobs that run this command anyway before a change lands: the jobs of the repo's registered workflows (as the checkout has them) that its webhook runs on a pull request into any branch, or on a push to any branch, with one or more whole `run:` steps that are the command word for word (read as a shell reads them; in any order, each step once). Only what certainly runs counts: no job or step whose `if:` reads more than the event's name and the matrix, nothing downstream of a job that may be skipped, no dynamic matrix, deployment environment or non-Linux runner, no job the workflow excludes. A narrower command (one test, one target, an extra flag) matches no step. hotbed run refuses to queue a command this names, unless --allow-ci-step.
+
+*MCP tool: `ci_covers` · uses `-s/--session`*
+
+| Argument / Flag | Env | Help |
+| --- | --- | --- |
+| `ARGS` |  | The command and its arguments, after --, as hotbed run would run them. |
+| `-p`, `--project` | `HOTBED_PROJECT` | Project whose registered workflows to look in (defaults to the session's). |
+| `-r`, `--repo` | `HOTBED_REPO` | Repo the command runs in (defaults to the checkout's). |
+
 ## `agent`
 
 Manage persistent-identity agents across projects.
