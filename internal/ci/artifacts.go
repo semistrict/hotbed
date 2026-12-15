@@ -544,9 +544,10 @@ func uploadRemoteCacheWithLimit(ctx context.Context, baseURL, token, rawKey, dir
 	if err != nil {
 		return 0, false, fmt.Errorf("stat cache archive: %w", err)
 	}
-	size := fi.Size()
+	return uploadRemoteCacheFile(ctx, baseURL, token, rawKey, sanitizeCacheKey(rawKey), tmpFile, fi.Size(), singlePutMax, partSize)
+}
 
-	safeKey := sanitizeCacheKey(rawKey)
+func uploadRemoteCacheFile(ctx context.Context, baseURL, token, rawKey, safeKey string, tmpFile *os.File, size, singlePutMax, partSize int64) (int64, bool, error) {
 	endpoint := strings.TrimRight(baseURL, "/") + "/" + url.PathEscape(safeKey)
 	client := &http.Client{Timeout: 15 * time.Minute}
 

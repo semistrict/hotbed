@@ -403,6 +403,11 @@ func ExecuteJob(ctx context.Context, spec JobSpec, stdout, stderr io.Writer) Job
 		res.ErrorMsg = fmt.Sprintf("configure CI build cache: %v", err)
 		return res
 	}
+	if stopCacheShim, err := jr.startActionsCacheShim(jobCtx); err != nil {
+		jr.printf("[hotbed/ci/cache] warning: failed to start @actions/cache shim: %v\n", err)
+	} else if stopCacheShim != nil {
+		defer stopCacheShim()
+	}
 	var stepResults []StepResult
 	for i, step := range jobDef.Steps {
 		if jobCtx.Err() != nil {
