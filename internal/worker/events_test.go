@@ -399,4 +399,11 @@ func TestCreateWorkspaceReportsCreationEpochAndSeq(t *testing.T) {
 	if cpAfter.Seq < ws.CreatedSeq {
 		t.Fatalf("post-create checkpoint seq = %d, want >= ws.CreatedSeq %d", cpAfter.Seq, ws.CreatedSeq)
 	}
+	// Its every-pull setup step runs on after CreateWorkspace returns: let it
+	// finish before t.TempDir's cleanup, which otherwise races its writes
+	// into the checkout ("unlinkat .../.git/hooks: directory not empty").
+	eventually(t, "the workspace to be ready", func() bool {
+		w, err := eng.Workspace("ws-seq")
+		return err == nil && w.State == pb.WorkspaceState_WORKSPACE_STATE_IDLE
+	})
 }
