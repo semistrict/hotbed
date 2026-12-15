@@ -129,6 +129,7 @@ func (m *Manager) KillMigratedVM(ctx context.Context, id string) error {
 	m.mu.Lock()
 	inst := m.instances[id]
 	delete(m.instances, id)
+	m.memoryChangedLocked()
 	if inst != nil {
 		delete(m.usedCIDs, inst.GuestCID)
 	}
@@ -175,6 +176,10 @@ func (m *Manager) RestoreMigratedVM(ctx context.Context, spec RestoreSpec) (*Ins
 	}
 
 	m.mu.Lock()
+	if err := m.waitForMemoryLocked(ctx, spec.ID, spec.MemMiB); err != nil {
+		m.mu.Unlock()
+		return nil, err
+	}
 	if _, busy := m.stopping[spec.ID]; busy {
 		m.mu.Unlock()
 		return nil, fmt.Errorf("vm %s: currently stopping: %w", spec.ID, ErrVMRunning)
@@ -188,7 +193,7 @@ func (m *Manager) RestoreMigratedVM(ctx context.Context, spec RestoreSpec) (*Ins
 		return nil, fmt.Errorf("vm %s: already starting: %w", spec.ID, ErrVMRunning)
 	}
 	cfg := m.cfg
-	m.starting[spec.ID] = struct{}{}
+	_, m.starting[spec.ID] = cfg.size(LaunchSpec{MemMiB: spec.MemMiB})
 	cid := m.allocCIDLocked(spec.ID)
 	m.mu.Unlock()
 
@@ -197,6 +202,7 @@ func (m *Manager) RestoreMigratedVM(ctx context.Context, spec RestoreSpec) (*Ins
 		if !startedOK {
 			m.mu.Lock()
 			delete(m.starting, spec.ID)
+			m.memoryChangedLocked()
 			m.mu.Unlock()
 		}
 	}()
@@ -318,6 +324,7 @@ func (m *Manager) RestoreMigratedVM(ctx context.Context, spec RestoreSpec) (*Ins
 	m.mu.Lock()
 	m.instances[spec.ID] = inst
 	delete(m.starting, spec.ID)
+	m.memoryChangedLocked()
 	startedOK = true
 	m.mu.Unlock()
 	return inst, nil

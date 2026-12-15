@@ -343,6 +343,9 @@ func (b *VMBackend) SetHostDefaults(vcpus, memMiB int) {
 	effVCPUs := cmp.Or(cfg.VCPUs, b.hostVCPUs)
 	effMemMiB := cmp.Or(cfg.MemMiB, b.hostMemMiB)
 	b.mu.Unlock()
+	if goruntime.GOOS == "darwin" && b.mgr != nil {
+		b.mgr.SetMemoryBudget(memMiB)
+	}
 	b.pushManagerConfig(cfg, effVCPUs, effMemMiB)
 }
 

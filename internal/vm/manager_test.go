@@ -852,7 +852,7 @@ func TestManagerReconcileOrphansReapsDirlessZombiesAndPreservesOwnedAndStarting(
 	fv.mu.Unlock()
 
 	mgr.mu.Lock()
-	mgr.starting["ws-booting"] = struct{}{}
+	mgr.starting["ws-booting"] = DefaultMemMiB
 	mgr.mu.Unlock()
 
 	reaped, _ := mgr.ReconcileOrphans(ctx, map[string]bool{"ws-owned": true})
@@ -1485,5 +1485,61 @@ func TestConsoleProgressRecoveryEndsBetweenPollAndTimeout(t *testing.T) {
 	}
 	if !c.silent(now.Add(time.Second), time.Second) {
 		t.Fatal("a stalled guest after recovery must still time out")
+	}
+}
+
+// A sync can boot a VM before any command exists. Its boot and teardown
+// must compete for the same host RAM as ordinary commands (#16823).
+func TestBootMemoryAcrossSyncAndAdmission(t *testing.T) {
+	m, err := NewManager(Config{RunDir: shortSockDir(t), DefaultMemMiB: 4096}, WithVMM(newFakeVMM()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.SetMemoryBudget(4096)
+	m.starting["sync"] = 1024
+	m.instances["stopping"] = &Instance{ID: "stopping", MemMiB: 2048}
+	m.stopping["stopping"] = &stopOp{}
+	if release, wait := m.TryReserveBoot("cmd", 1025); release != nil || wait == "" {
+		t.Fatal("admitted beyond budget while a sync booted and another VM stopped")
+	}
+	release, wait := m.TryReserveBoot("cmd", 1024)
+	if wait != "" || release == nil {
+		t.Fatalf("exact fit refused: %s", wait)
+	}
+	m.mu.Lock()
+	if used := m.committedExceptLocked("cmd"); used != 3072 {
+		t.Fatalf("charged own reservation: %d", used)
+	}
+	m.mu.Unlock()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		done <- m.waitForMemoryLocked(ctx, "another-sync", 1024)
+	}()
+	for !m.HasMemoryWaiters() {
+		select {
+		case err := <-done:
+			t.Fatalf("sync bypassed command reservation: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(time.Millisecond):
+		}
+	}
+	release()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if m.HasMemoryWaiters() {
+		t.Fatal("waiter leaked")
+	}
+	cancel()
+	if _, err := m.Start(ctx, LaunchSpec{ID: "default", CellHostPath: "0/10"}); !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "VM RAM") {
+		t.Fatalf("default-sized boot must wait cancellably: %v", err)
+	}
+	if _, err := m.Start(t.Context(), LaunchSpec{ID: "oversized", CellHostPath: "0/11", MemMiB: 4097}); err == nil || !strings.Contains(err.Error(), "budget") {
+		t.Fatalf("impossible boot must fail immediately: %v", err)
 	}
 }

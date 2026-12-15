@@ -1246,13 +1246,26 @@ func (e *Engine) admit(ctx context.Context) {
 				}
 			}
 		}
+		var releaseRAM func()
+		if b := e.cfg.VM; kind == "" && !joiningLiveServer && b != nil && b.mgr != nil && e.runsInGuest(c) {
+			var wait string
+			releaseRAM, wait = b.mgr.TryReserveBoot(c.runtimeTarget(), e.vmBoot(c).MemMiB)
+			if wait != "" {
+				kind, reason = "memory", wait
+			}
+		}
 		releaseVM := func() {
+			if releaseRAM != nil {
+				releaseRAM()
+				releaseRAM = nil
+			}
 			if heldVM != nil {
 				heldVM.Unlock()
 				heldVM = nil
 			}
 		}
 		if kind != "" {
+			releaseVM()
 			// The numbers change every step and go in heartbeats; the kind of
 			// wait is an event.
 			c.cmd().Reason = reason

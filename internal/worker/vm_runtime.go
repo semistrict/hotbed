@@ -192,6 +192,9 @@ const (
 // memory headroom to keep idle workspace VMs warm across consecutive commands.
 // Call with e.mu held.
 func (e *Engine) keepWarmVMsLocked() bool {
+	if b := e.cfg.VM; b != nil && b.mgr != nil && b.mgr.HasMemoryWaiters() {
+		return false
+	}
 	limit := e.admitLimit()
 	if limit <= 0 || e.lastMem.Total <= 0 {
 		return false

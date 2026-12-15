@@ -139,12 +139,16 @@ type Manager struct {
 	vmm      VMM
 	dialerFn func(vsockUDS string) guestd.DialFunc
 
-	mu        sync.Mutex
-	instances map[string]*Instance
-	starting  map[string]struct{}
-	stopping  map[string]*stopOp
-	usedCIDs  map[uint32]string
-	nextCID   uint32
+	mu            sync.Mutex
+	instances     map[string]*Instance
+	starting      map[string]int // RAM reserved while booting, in MiB
+	reservedMiB   map[string]int // pending worker starts, by guest
+	budgetMiB     int
+	memoryWaiters int
+	memoryChanged chan struct{}
+	stopping      map[string]*stopOp
+	usedCIDs      map[uint32]string
+	nextCID       uint32
 }
 
 // ManagerOption overrides optional Manager collaborators.
@@ -198,7 +202,7 @@ func NewManager(cfg Config, opts ...ManagerOption) (*Manager, error) {
 		vmm:       o.vmm,
 		dialerFn:  o.dialerFn,
 		instances: map[string]*Instance{},
-		starting:  map[string]struct{}{},
+		starting:  map[string]int{},
 		stopping:  map[string]*stopOp{},
 		usedCIDs:  map[uint32]string{},
 		nextCID:   3, // CID 0,1,2 are reserved (hypervisor, local, host)
@@ -292,6 +296,7 @@ func (m *Manager) UpdateConfig(cfg Config) {
 		cfg.SyncShutdownTimeout = m.cfg.SyncShutdownTimeout
 	}
 	m.cfg = cfg.Normalized()
+	m.memoryChangedLocked()
 }
 
 // Start boots a VM for spec on the manager's VMM, waits for hotbed-guestd to
@@ -305,6 +310,10 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 	}
 
 	m.mu.Lock()
+	if err := m.waitForMemoryLocked(ctx, spec.ID, spec.MemMiB); err != nil {
+		m.mu.Unlock()
+		return nil, err
+	}
 	if _, busy := m.stopping[spec.ID]; busy {
 		m.mu.Unlock()
 		return nil, fmt.Errorf("vm %s: currently stopping: %w", spec.ID, ErrVMRunning)
@@ -323,7 +332,7 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 		m.mu.Unlock()
 		return nil, fmt.Errorf("vm %s: %w", spec.ID, err)
 	}
-	m.starting[spec.ID] = struct{}{}
+	_, m.starting[spec.ID] = cfg.size(LaunchSpec{MemMiB: spec.MemMiB})
 	cid := m.allocCIDLocked(spec.ID)
 	m.mu.Unlock()
 
@@ -334,6 +343,7 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 		if !startedOK {
 			m.mu.Lock()
 			delete(m.starting, spec.ID)
+			m.memoryChangedLocked()
 			m.mu.Unlock()
 		}
 	}()
@@ -492,6 +502,7 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 	m.mu.Lock()
 	m.instances[spec.ID] = inst
 	delete(m.starting, spec.ID)
+	m.memoryChangedLocked()
 	startedOK = true
 	m.mu.Unlock()
 	return inst, nil
@@ -1000,6 +1011,7 @@ func (m *Manager) StopWithOptions(ctx context.Context, id string, opts StopOptio
 	m.mu.Lock()
 	if cur := m.instances[id]; cur == inst {
 		delete(m.instances, id)
+		m.memoryChangedLocked()
 	}
 	m.mu.Unlock()
 
