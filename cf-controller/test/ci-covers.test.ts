@@ -460,7 +460,12 @@ describe("FindCoveringCIJobs", () => {
 			workflowFile: file,
 			workflowYaml: prYaml,
 		});
-		const vet = { project, args: ["go", "vet", "./..."] };
+		// As the CLI sends it from a checkout of the project's repo.
+		const vet = {
+			project,
+			args: ["go", "vet", "./..."],
+			checkoutRemote: "github.com/acme/widgets",
+		};
 
 		// Registered but run by nothing without a webhook.
 		expect((await ci.findCoveringCIJobs(vet)).jobs).toEqual([]);
@@ -529,6 +534,24 @@ describe("FindCoveringCIJobs", () => {
 			).toEqual(["build"]);
 		}
 		await ci.unregisterCIWorkflow({ project, name: "custom" });
+
+		// A checkout of a repo the project does not hold (hotbed ci covers -p
+		// PROJECT run from another repo's checkout) says nothing about the
+		// project's workflows: the project's repo and registered copies are used.
+		const removed = prYaml.replace("run: go vet ./...", "run: go vet -v ./...");
+		const elsewhere = await ci.findCoveringCIJobs({
+			...vet,
+			checkoutRemote: "github.com/acme/other",
+			checkoutWorkflows: { [file]: removed },
+		});
+		expect(elsewhere.jobs.map((j) => j.jobKey)).toEqual(["test-linux"]);
+		// A checkout of the project's repo is the change: its copy is what CI runs.
+		const here = await ci.findCoveringCIJobs({
+			...vet,
+			checkoutRemote: "github.com/acme/widgets",
+			checkoutWorkflows: { [file]: removed },
+		});
+		expect(here.jobs).toEqual([]);
 
 		// A push to main alone runs after the change lands.
 		expect(

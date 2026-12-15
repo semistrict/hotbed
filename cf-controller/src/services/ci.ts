@@ -114,7 +114,7 @@ import {
 } from "../gen/hotbed/v1/hotbed_pb.ts";
 import { canonicalRemote } from "../gitops.ts";
 import { randomHex } from "../ids.ts";
-import { hostedProject, listedProject } from "../project-scope.ts";
+import { configRepoOf, hostedOf, hostedProject, listedProject } from "../project-scope.ts";
 import { DEFAULT_VM_MEMORY_ESTIMATE_BYTES } from "../placement.ts";
 import { WorkspaceReleasedError, workspaceReleasedError } from "../store/index.ts";
 import type {
@@ -823,6 +823,22 @@ export function createCIService(
 			);
 		}
 		return { project, repo };
+	}
+
+	/**
+	 * Whether project holds the repo at remote, and its ID when the cluster has
+	 * it (empty when not); undefined when it holds no such repo or does not exist.
+	 */
+	function heldRepo(project: string, remote: string): { id: string } | undefined {
+		const canon = canonicalRemote(remote);
+		try {
+			const p = ctrl.store.projects.get(project);
+			if (!p.repos.includes(canon)) return undefined;
+			const { hosted } = hostedOf(p, ctrl.store.projects.listRepos(), configRepoOf(ctrl));
+			return { id: hosted.repos.find((r) => canonicalRemote(r.url) === canon)?.id ?? "" };
+		} catch {
+			return undefined;
+		}
 	}
 
 	function createRunSession(runId: string, project: string, wfName: string): string {
@@ -5305,13 +5321,27 @@ export function createCIService(
 					"hotbed ci covers -- go vet ./...",
 				);
 			}
-			// The command runs in the checkout's repo unless one is named.
-			const { project, repo } = resolveProjectAndRepo(
+			// The command runs in the repo named, or else in the checkout's when the
+			// project holds it. The checkout's workflow files are that repo's: hotbed
+			// run sends its synced checkout's with the repo named, the CLI's hook the
+			// checkout's it runs in with none named. A checkout of a repo the project
+			// does not hold says nothing about the project's workflows.
+			const resolved = resolveProjectAndRepo(
 				req.project,
-				req.repo || req.checkoutRemote,
+				req.repo,
 				req.sessionId,
 				req.checkoutRemote,
 			);
+			const { project } = resolved;
+			let repo = resolved.repo;
+			let checkoutWorkflows: Record<string, string> = req.repo ? req.checkoutWorkflows : {};
+			if (!req.repo && req.checkoutRemote) {
+				const held = heldRepo(project, req.checkoutRemote);
+				if (held) {
+					repo = held.id || repo;
+					checkoutWorkflows = req.checkoutWorkflows;
+				}
+			}
 			// CI runs a workflow by itself only through an active webhook, with the
 			// webhook handler's own repo match (handleGitHubWebhook).
 			const hooks = ctrl.store.ci
@@ -5327,7 +5357,7 @@ export function createCIService(
 				// elsewhere cannot be read from it, so what CI runs of it is unknown
 				// here, and it is left out.
 				if (!/^\.github\/workflows\/[^/]+\.ya?ml$/.test(wf.workflowFile)) continue;
-				const yaml = req.checkoutWorkflows[wf.workflowFile] ?? wf.workflowYaml;
+				const yaml = checkoutWorkflows[wf.workflowFile] ?? wf.workflowYaml;
 				let plan: ParsedWorkflow;
 				try {
 					plan = parseWorkflowPlan(yaml, wf.workflowFile || wf.name);
