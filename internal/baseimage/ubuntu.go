@@ -90,10 +90,12 @@ APT_SOURCES_EOF
 esac
 chmod 0644 /etc/apt/sources.list.d/ubuntu.sources
 
+# Clean CI jobs bypass project setup steps. Keep lld for Bazel exec links
+# and elfutils for ELF inspection here so jobs need no apt index refresh.
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends \
   bash ca-certificates coreutils findutils curl git gh openssh-client \
-  build-essential autoconf automake libtool clang ccache cmake ninja-build pkg-config \
+  build-essential autoconf automake libtool clang lld elfutils ccache cmake ninja-build pkg-config \
   python3 python-is-python3 python3-pip python3-venv python3-dev \
   gzip tar xz-utils zstd zip unzip bzip2 lz4 brotli pigz p7zip-full zsync \
   jq procps psmisc iproute2 iputils-ping dnsutils net-tools netcat-openbsd socat lsof passwd \
@@ -290,7 +292,7 @@ CARGO_CFG_EOF
 test -f /etc/apt/sources.list.d/ubuntu.sources
 test -d /etc/udev/rules.d
 export PATH="/work/.hotbed/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-for bin in git gh curl wget rsync patch file bzip2 lz4 pigz 7z bc flex bison cpio setfacl getfacl setfattr gcc clang cmake ninja autoconf automake autoreconf patchelf shellcheck pkg-config python python3 socat fuser strace ccache sccache hotbed-rustc-wrapper fusermount3 sudo udevadm node npm docker dockerd rustup cargo rustc; do
+for bin in git gh curl wget rsync patch file bzip2 lz4 pigz 7z bc flex bison cpio setfacl getfacl setfattr gcc clang ld.lld eu-readelf cmake ninja autoconf automake autoreconf patchelf shellcheck pkg-config python python3 socat fuser strace ccache sccache hotbed-rustc-wrapper fusermount3 sudo udevadm node npm docker dockerd rustup cargo rustc; do
   command -v "$bin" >/dev/null 2>&1 || { echo "missing required tool in ubuntu-24.04 base image: $bin" >&2; exit 1; }
 done
 node --version | grep -q '^v20\.'

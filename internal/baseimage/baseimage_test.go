@@ -449,6 +449,19 @@ func TestRunnerSpecUbuntu2404(t *testing.T) {
 			t.Errorf("Ubuntu2404ProvisionScript missing %q", want)
 		}
 	}
+	// Check the install command separately. Naming a tool in the final
+	// validation loop alone would leave every fresh runner unable to boot.
+	_, install, ok := strings.Cut(spec.Script, "apt-get install ")
+	if !ok {
+		t.Fatal("Ubuntu runner has no package installation")
+	}
+	line, _, _ := strings.Cut(strings.ReplaceAll(install, "\\\n", " "), "\n")
+	packages := strings.Fields(line)
+	for _, pkg := range []string{"lld", "elfutils"} {
+		if !slices.Contains(packages, pkg) {
+			t.Errorf("Ubuntu runner does not preinstall %s", pkg)
+		}
+	}
 	if bashPath, err := exec.LookPath("bash"); err == nil {
 		cmd := exec.Command(bashPath, "-n")
 		cmd.Stdin = strings.NewReader(spec.Script)
