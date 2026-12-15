@@ -1874,8 +1874,13 @@ export function createCIService(
 				continue;
 			}
 			if (job.status !== "running" || !job.commandId) continue;
-			const finished = ctrl.store.commands.finished(job.commandId);
-			if (!finished) {
+			const recorded = ctrl.store.commands.finished(job.commandId);
+			// Retirement revokes event delivery. Unlike a missed heartbeat, no
+			// timeout or stop retry can get a terminal event from this worker.
+			// Settle through the normal archival and DAG path, including jobs
+			// stranded before this controller started (#17786).
+			const retired = !recorded && job.nodeId && !ctrl.store.fleet.isMember(job.nodeId);
+			if (!recorded && !retired) {
 				// Keep the run and job sessions alive while the job is running.
 				if (run.sessionId) {
 					ctrl.store.sessions.touch(run.sessionId, nowMs);
@@ -1909,6 +1914,14 @@ export function createCIService(
 				continue;
 			}
 
+			const finished = recorded ?? {
+				state: CommandState.FAILED,
+				reason: `infrastructure error: node ${job.nodeId} was retired before reporting command completion`,
+				endedAt: BigInt(nowMs),
+				exitCode: undefined,
+				seconds: 0,
+			};
+
 			// Wait for the worker's outputPusher to deliver the final chunks + EOF
 			// to CommandDO before archiving the log and parsing ::hotbed-ci-result::
 			// (board 16078). Bounded by OUTPUT_EOF_GRACE_MS so a dead worker or a
@@ -1918,6 +1931,7 @@ export function createCIService(
 			const commandStarted =
 				finished.exitCode !== undefined || finished.seconds > 0 || output.hasOutput;
 			if (
+				!retired &&
 				!output.eof &&
 				commandStarted &&
 				endedAtMs > 0 &&
@@ -1941,7 +1955,7 @@ export function createCIService(
 			let conclusion = "failure";
 			if (finished.state === CommandState.SUCCEEDED) conclusion = "success";
 			else if (finished.state === CommandState.CANCELLED) conclusion = "cancelled";
-			if (archived.envelope?.conclusion) {
+			if (!retired && archived.envelope?.conclusion) {
 				conclusion = archived.envelope.conclusion;
 			}
 
@@ -1965,9 +1979,11 @@ export function createCIService(
 				logExpiresAt: archived.expiresAt || job.logExpiresAt,
 				endedAt,
 				durationMs,
-				errorMsg: lostMidJob
-					? `infrastructure error, not the job's: ${lostMidJob.message} while the job ran`
-					: archived.envelope?.error_msg || finished.reason || "",
+				errorMsg: retired
+					? finished.reason
+					: lostMidJob
+						? `infrastructure error, not the job's: ${lostMidJob.message} while the job ran`
+						: archived.envelope?.error_msg || finished.reason || "",
 			};
 			if (archived.envelope?.steps) {
 				patch.stepsJson = JSON.stringify(archived.envelope.steps);

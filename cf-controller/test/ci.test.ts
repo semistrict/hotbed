@@ -379,6 +379,7 @@ describe("CI settlement output EOF barrier, SHA recording, and skipped jobs (#16
 		>;
 		/** Workspaces already released as the settle runs, by who released them and why. */
 		releasedWorkspaces?: Map<string, string>;
+		retiredNodes?: Set<string>;
 	}) {
 		let now = opts.nowMs;
 		const run = { ...opts.run };
@@ -422,6 +423,8 @@ describe("CI settlement output EOF barrier, SHA recording, and skipped jobs (#16
 				},
 			},
 			store: {
+				fleet: { isMember: (id: string) => !opts.retiredNodes?.has(id) },
+				sessions: { touch: () => {} },
 				ci: {
 					activeRuns: () => (run.status === "running" ? [run] : []),
 					getRun: () => run,
@@ -750,6 +753,38 @@ describe("CI settlement output EOF barrier, SHA recording, and skipped jobs (#16
 		expect(h.run.conclusion).toBe("success");
 		expect(h.run.sha).toBe("1111111111111111111111111111111111111111");
 		expect(h.releasedWS).toEqual(["ws-skip"]);
+	});
+
+	it("settles a lost command only after retirement, preserving partial output without EOF (#17786)", async () => {
+		const retiredNodes = new Set<string>();
+		const data = new TextEncoder().encode("building\n");
+		const h = makeSettleHarness({
+			nowMs: 1300,
+			run: baseRun({ keepOnFail: 0 }),
+			jobs: [baseJob()],
+			finishedByCmd: new Map(),
+			retiredNodes,
+			streamByCmd: new Map([
+				[
+					"cmd-1",
+					{
+						chunks: [{ offset: 0, nextOffset: data.length, receivedAt: 1100, data }],
+						eof: false,
+						hasOutput: true,
+					},
+				],
+			]),
+		});
+		await h.runner.settleCI();
+		expect(h.jobs.get("ci-test1/test")!.status).toBe("running");
+		retiredNodes.add("node-1");
+		await h.runner.settleCI();
+		const job = h.jobs.get("ci-test1/test")!;
+		expect(job.status).toBe("completed");
+		expect(job.conclusion).toBe("failure");
+		expect(job.errorMsg).toContain("node-1 was retired");
+		expect(h.store.has(job.logObjectKey)).toBe(true);
+		expect(h.run.status).toBe("completed");
 	});
 
 	it("keeps the log of a job whose workspace was released while it ran and names the release as an infrastructure error", async () => {
