@@ -130,6 +130,9 @@ type Spec struct {
 // (MiB) its guest sees, and whether it is a measurement's. A zero field is
 // the node's default (any, to a VM already up).
 type VMBoot struct {
+	// NoWait refuses a busy boot slot for interactive file operations
+	// which have no command queue or progress stream (#17837).
+	NoWait bool
 	VCPUs  int
 	MemMiB int
 	// BenchCPUs, a cpulist (4-7,12-15), boots a measurement's VM on them: in

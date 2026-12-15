@@ -16,6 +16,12 @@ func (m *Manager) SetMemoryBudget(mib int) {
 	m.memoryChangedLocked()
 }
 
+func (m *Manager) HasMemoryBudget() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.budgetMiB > 0
+}
+
 func (m *Manager) HasMemoryWaiters() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()

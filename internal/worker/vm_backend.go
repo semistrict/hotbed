@@ -1683,10 +1683,25 @@ func (b *VMBackend) DeleteWorkspace(ctx context.Context, wsID string) error {
 // cell of: nothing can boot it again, and it fails for a new one.
 var errNoWorkspaceCell = errors.New("no cladefs cell recorded for workspace")
 
+func fileBootBusy(id, reason string) *api.Error {
+	err := api.Errorf(api.CodeNodesBusy, "workspace %s: %s; retry when the node has room to boot the workspace", id, reason)
+	err.Retryable = true
+	return err
+}
+
 // EnsureVM implements runtime.GuestResolver.
 func (b *VMBackend) EnsureVM(ctx context.Context, wsID string, want unit.VMBoot) (*guestd.Client, error) {
 	boot, _ := b.boots.LoadOrStore(wsID, &sync.Mutex{})
-	boot.(*sync.Mutex).Lock()
+	// A sync for this same workspace can already be waiting for RAM
+	// with the boot lock held. File RPCs have no visible queue (#17837).
+	noWait := want.NoWait && b.mgr.HasMemoryBudget()
+	if noWait {
+		if !boot.(*sync.Mutex).TryLock() {
+			return nil, fileBootBusy(wsID, "another request is preparing the VM")
+		}
+	} else {
+		boot.(*sync.Mutex).Lock()
+	}
 	defer boot.(*sync.Mutex).Unlock()
 	if c, err := b.mgr.ClientFor(wsID); err == nil {
 		st, serr := b.mgr.Status(ctx, wsID)
@@ -1724,6 +1739,15 @@ func (b *VMBackend) EnsureVM(ctx context.Context, wsID string, want unit.VMBoot)
 	}
 	if cellPath == "" {
 		return nil, fmt.Errorf("vm %s: %w", wsID, errNoWorkspaceCell)
+	}
+	if noWait {
+		release, wait := b.mgr.TryReserveBoot(wsID, want.MemMiB)
+		if wait != "" {
+			return nil, fileBootBusy(wsID, wait)
+		}
+		if release != nil {
+			defer release()
+		}
 	}
 	inst, err := b.mgr.Start(ctx, vm.LaunchSpec{
 		ID:            wsID,

@@ -792,3 +792,20 @@ func TestVMBackendPrepareWorkspaceWithBootBoundsHungFork(t *testing.T) {
 		t.Fatalf("PrepareWorkspaceWithBoot error = %v, want context.DeadlineExceeded", err)
 	}
 }
+
+func TestFileAccessDoesNotQueueForGuestMemory(t *testing.T) {
+	b, _ := newTestVMBackend(t, newStrictVMCladefsClient(), newFakeVMLauncher())
+	b.wsCells["idle"] = cladefs.CellRef{Tenant: 1, Cell: 999, HostPath: cladefs.FormatCellID(1, 999)}
+	b.mgr.SetMemoryBudget(65536)
+	release, wait := b.mgr.TryReserveBoot("busy", 65536)
+	if release == nil {
+		t.Fatal(wait)
+	}
+	defer release()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	err := b.rt.DownloadFiles(ctx, "idle", []string{"/work/file"}, func(*pb.FileArchiveChunk) error { return nil })
+	if err == nil || !strings.Contains(err.Error(), "retry") || !strings.Contains(err.Error(), "VM RAM") || ctx.Err() != nil {
+		t.Fatalf("download should report unavailable RAM immediately, got %v (context %v)", err, ctx.Err())
+	}
+}

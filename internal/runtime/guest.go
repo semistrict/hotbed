@@ -299,8 +299,12 @@ func (g *GuestRuntime) StartShell(ctx context.Context, wsID string, spec ShellSp
 	}, sio)
 }
 
+func (g *GuestRuntime) fileClient(ctx context.Context, wsID string) (*guestd.Client, error) {
+	return g.vms.EnsureVM(ctx, wsID, unit.VMBoot{NoWait: true})
+}
+
 func (g *GuestRuntime) ListFiles(ctx context.Context, wsID string, repos []RepoRef) ([]*pb.FileEntry, error) {
-	c, err := g.client(ctx, wsID)
+	c, err := g.fileClient(ctx, wsID)
 	if err != nil {
 		return nil, err
 	}
@@ -312,7 +316,7 @@ func (g *GuestRuntime) ListFiles(ctx context.Context, wsID string, repos []RepoR
 }
 
 func (g *GuestRuntime) GetFile(ctx context.Context, wsID, repo, baseCommit, relPath string) (*pb.FileContent, error) {
-	c, err := g.client(ctx, wsID)
+	c, err := g.fileClient(ctx, wsID)
 	if err != nil {
 		return nil, err
 	}
@@ -320,7 +324,7 @@ func (g *GuestRuntime) GetFile(ctx context.Context, wsID, repo, baseCommit, relP
 }
 
 func (g *GuestRuntime) DownloadFiles(ctx context.Context, wsID string, paths []string, send func(*pb.FileArchiveChunk) error) error {
-	c, err := g.client(ctx, wsID)
+	c, err := g.fileClient(ctx, wsID)
 	if err != nil {
 		return err
 	}
@@ -328,7 +332,7 @@ func (g *GuestRuntime) DownloadFiles(ctx context.Context, wsID string, paths []s
 }
 
 func (g *GuestRuntime) PutFile(ctx context.Context, wsID string, spec PutFileSpec) (*pb.PutFileResponse, error) {
-	c, err := g.client(ctx, wsID)
+	c, err := g.fileClient(ctx, wsID)
 	if err != nil {
 		return nil, err
 	}
@@ -348,7 +352,7 @@ func (g *GuestRuntime) PutFile(ctx context.Context, wsID string, spec PutFileSpe
 }
 
 func (g *GuestRuntime) DeleteFile(ctx context.Context, wsID, path string, recursive, force bool) (*pb.DeleteFileResponse, error) {
-	c, err := g.client(ctx, wsID)
+	c, err := g.fileClient(ctx, wsID)
 	if err != nil {
 		return nil, err
 	}
