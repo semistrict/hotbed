@@ -819,7 +819,11 @@ export class ControllerContext {
 		return { by: res.by, project: res.project!, session: res.session! };
 	}
 
-	async releaseWorkspace(id: string): Promise<void> {
+	/**
+	 * Releases workspace id on its worker and then its row. reason says who
+	 * released it and why: a later call that needed the workspace reports it.
+	 */
+	async releaseWorkspace(id: string, reason: string): Promise<void> {
 		const w = this.store.workspaces.get(id);
 		const row = this.store.fleet.get(w.node);
 		const node = this.withOnline(row.node);
@@ -845,7 +849,7 @@ export class ControllerContext {
 				retryable: true,
 			});
 		}
-		this.store.workspaces.release(id, this.now());
+		this.store.workspaces.release(id, this.now(), reason);
 		this.clearBaseCaptureForWorkspace(id);
 		this.releaseNodeClaim(id);
 	}
@@ -872,7 +876,7 @@ export class ControllerContext {
 		}
 		for (const ws of wss) {
 			try {
-				await this.releaseWorkspace(ws.id);
+				await this.releaseWorkspace(ws.id, `session ${id} ended: ${reason}`);
 			} catch (err) {
 				const c = codeOf(err);
 				if (c === ErrorCode.NotFound) continue;

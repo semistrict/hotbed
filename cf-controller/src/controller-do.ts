@@ -28,7 +28,7 @@ import {
 	type SqlParamValue,
 } from "./do-sql.ts";
 import { decodeCrockfordBase32, decodePathSegment, encodeCrockfordBase32 } from "./encoding.ts";
-import { connectErrorResponse, ErrorCode, fromUnknownError, HotbedError } from "./errors.ts";
+import { connectErrorResponse, ErrorCode, fromUnknownError } from "./errors.ts";
 import {
 	AgentService,
 	BoardService,
@@ -80,7 +80,7 @@ import { createScheduleService, type ScheduleRunner } from "./services/schedules
 import { createSessionService } from "./services/sessions.ts";
 import { createSkillService } from "./services/skills.ts";
 import { createWorkspaceService } from "./services/workspaces.ts";
-import { ControllerStore } from "./store/index.ts";
+import { ControllerStore, workspaceReleasedError } from "./store/index.ts";
 import type { TenantRegistryDO } from "./tenant-registry-do.ts";
 import { handleTestHarness, TestOverrides } from "./test-harness.ts";
 import { parseProxyPath } from "./tunnel.ts";
@@ -988,7 +988,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			await this.ctrl.awaitMigrationCutover(parsed.workspace);
 			const row = this.store.workspaces.get(parsed.workspace);
 			if (row.released) {
-				throw new HotbedError(ErrorCode.NotFound, `workspace ${parsed.workspace} was released`);
+				throw workspaceReleasedError(row);
 			}
 			if (row.session) {
 				this.store.sessions.touch(row.session, this.ctrl.now());
@@ -1043,7 +1043,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			await this.ctrl.awaitMigrationCutover(workspace);
 			const row = this.store.workspaces.get(workspace);
 			if (row.released) {
-				throw new HotbedError(ErrorCode.NotFound, `workspace ${workspace} was released`);
+				throw workspaceReleasedError(row);
 			}
 			const host = this.store.fleet.get(row.node).node.hostname || row.node;
 			return {

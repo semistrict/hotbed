@@ -16,10 +16,17 @@ import {
 	ResourcesSchema,
 } from "../src/gen/hotbed/v1/hotbed_pb.ts";
 import { type Candidate, candidateUnfit, chooseCandidate } from "../src/placement.ts";
-import { createCIService, placementFromRunsOn } from "../src/services/ci.ts";
+import {
+	createCIService,
+	jobSessionId,
+	MAX_LOST_WORKSPACE_LAUNCHES,
+	placementFromRunsOn,
+} from "../src/services/ci.ts";
 import type { ControllerContext } from "../src/context.ts";
 import type { WorkspaceHelpers } from "../src/services/workspaces.ts";
 import type { CIBlobRow, CIJobRow, CIRunRow } from "../src/store/ci.ts";
+import { workspaceReleasedError, type WorkspaceRow } from "../src/store/index.ts";
+import { ErrorCode, hotbedError } from "../src/errors.ts";
 
 function fakeR2Bucket(
 	entries: Array<{
@@ -370,6 +377,8 @@ describe("CI settlement output EOF barrier, SHA recording, and skipped jobs (#16
 				hasOutput: boolean;
 			}
 		>;
+		/** Workspaces already released as the settle runs, by who released them and why. */
+		releasedWorkspaces?: Map<string, string>;
 	}) {
 		let now = opts.nowMs;
 		const run = { ...opts.run };
@@ -436,7 +445,12 @@ describe("CI settlement output EOF barrier, SHA recording, and skipped jobs (#16
 					finished: (cmdId: string) => opts.finishedByCmd.get(cmdId),
 				},
 				workspaces: {
-					get: (wsId: string) => ({ id: wsId, session: `sess-${wsId}` }),
+					get: (wsId: string) => ({
+						id: wsId,
+						session: `sess-${wsId}`,
+						released: opts.releasedWorkspaces?.has(wsId) ?? false,
+						releasedReason: opts.releasedWorkspaces?.get(wsId) ?? "",
+					}),
 				},
 			},
 		} as unknown as ControllerContext;
@@ -737,6 +751,48 @@ describe("CI settlement output EOF barrier, SHA recording, and skipped jobs (#16
 		expect(h.run.sha).toBe("1111111111111111111111111111111111111111");
 		expect(h.releasedWS).toEqual(["ws-skip"]);
 	});
+
+	it("keeps the log of a job whose workspace was released while it ran and names the release as an infrastructure error", async () => {
+		const out = new TextEncoder().encode("[hotbed/ci] job ci-test1/test\nstep 1 running\n");
+		const h = makeSettleHarness({
+			nowMs: 1300,
+			run: baseRun({ keepOnFail: 0 }),
+			jobs: [baseJob()],
+			finishedByCmd: new Map([
+				[
+					"cmd-1",
+					{
+						state: CommandState.CANCELLED,
+						seconds: 0.2,
+						endedAt: 1200n,
+						reason: "lost: its worker no longer has it",
+					},
+				],
+			]),
+			streamByCmd: new Map([
+				[
+					"cmd-1",
+					{
+						chunks: [{ offset: 0, nextOffset: out.byteLength, receivedAt: 1100, data: out }],
+						eof: true,
+						hasOutput: true,
+					},
+				],
+			]),
+			releasedWorkspaces: new Map([["ws-1", "its node n1 no longer has it (checkpoint)"]]),
+		});
+
+		await h.runner.settleCI();
+		const job = h.jobs.get("ci-test1/test")!;
+		expect(job.status).toBe("completed");
+		expect(job.conclusion).not.toBe("success");
+		expect(job.errorMsg).toBe(
+			"infrastructure error, not the job's: workspace ws-1 was released: its node n1 no longer has it (checkpoint) while the job ran",
+		);
+		// What it logged before its workspace went is archived.
+		expect(job.logObjectKey).not.toBe("");
+		expect(h.store.has(job.logObjectKey)).toBe(true);
+	});
 });
 
 describe("CI live timing & DAG-aware ETA estimation", () => {
@@ -871,6 +927,81 @@ jobs:
 	});
 });
 
+function mkRun(id: string, createdAt: number): CIRunRow {
+	return {
+		id,
+		project: "cladefs",
+		repo: "cladefs",
+		workflowName: id,
+		workflowFile: ".github/workflows/ci.yml",
+		workflowYaml: "name: CI\njobs:\n  test:\n    steps:\n      - run: echo ok\n",
+		ref: "refs/heads/main",
+		sha: "",
+		event: "workflow_dispatch",
+		actor: "ramon",
+		status: "running",
+		conclusion: "",
+		sessionId: id,
+		keepOnFail: 1,
+		keepWorkspace: 0,
+		extraEnvJson: "{}",
+		webhookId: "",
+		githubRepo: "",
+		githubPrNumber: 0,
+		githubDeliveryId: "",
+		clean: 1,
+		bundleObjectKey: "",
+		treeSha: "",
+		fresh: 0,
+		startedAt: createdAt,
+		endedAt: 0,
+		durationMs: 0,
+		createdAt,
+	};
+}
+
+function mkJob(runId: string, key: string, status: "queued" | "running", idx: number): CIJobRow {
+	return {
+		id: `${runId}/${key}`,
+		runId,
+		jobKey: key,
+		name: key,
+		attempt: 1,
+		layer: 0,
+		status,
+		conclusion: "",
+		runsOn: "ubuntu-24.04",
+		needsJson: "[]",
+		matrixJson: "{}",
+		workspaceId: status === "running" ? `ws-${runId}-${idx}` : "",
+		commandId: status === "running" ? `cmd-${runId}-${idx}` : "",
+		nodeId: status === "running" ? "node-1" : "",
+		outputsJson: "{}",
+		stepsJson: "[]",
+		annotationsJson: "[]",
+		summary: "",
+		logObjectKey: "",
+		logBytesRaw: 0,
+		logExpiresAt: 0,
+		keepWorkspace: 0,
+		overridesJson: "{}",
+		githubCheckRunId: "",
+		specHash: "",
+		sha: "",
+		reusable: 0,
+		reusedFromJobId: "",
+		reusedFromRunId: "",
+		mergeGroup: "",
+		skipReason: "",
+		skippedBy: "",
+		skipId: "",
+		startedAt: status === "running" ? 1000 : 0,
+		endedAt: 0,
+		durationMs: 0,
+		errorMsg: "",
+	};
+}
+
 describe("CI multi-run fairness & global concurrency", () => {
 	function makeTickHarness(runs: CIRunRow[], jobs: CIJobRow[]) {
 		const runMap = new Map(runs.map((r) => [r.id, { ...r }]));
@@ -912,7 +1043,7 @@ describe("CI multi-run fairness & global concurrency", () => {
 				},
 				sessions: {
 					touch: () => {},
-					create: () => {},
+					start: () => {},
 				},
 				workspaces: {
 					get: (wsId: string) => ({ id: wsId, session: `sess-${wsId}` }),
@@ -942,81 +1073,6 @@ describe("CI multi-run fairness & global concurrency", () => {
 			flush: async () => {
 				await Promise.all(pending.splice(0));
 			},
-		};
-	}
-
-	function mkRun(id: string, createdAt: number): CIRunRow {
-		return {
-			id,
-			project: "cladefs",
-			repo: "cladefs",
-			workflowName: id,
-			workflowFile: ".github/workflows/ci.yml",
-			workflowYaml: "name: CI\njobs:\n  test:\n    steps:\n      - run: echo ok\n",
-			ref: "refs/heads/main",
-			sha: "",
-			event: "workflow_dispatch",
-			actor: "ramon",
-			status: "running",
-			conclusion: "",
-			sessionId: id,
-			keepOnFail: 1,
-			keepWorkspace: 0,
-			extraEnvJson: "{}",
-			webhookId: "",
-			githubRepo: "",
-			githubPrNumber: 0,
-			githubDeliveryId: "",
-			clean: 1,
-			bundleObjectKey: "",
-			treeSha: "",
-			fresh: 0,
-			startedAt: createdAt,
-			endedAt: 0,
-			durationMs: 0,
-			createdAt,
-		};
-	}
-
-	function mkJob(runId: string, key: string, status: "queued" | "running", idx: number): CIJobRow {
-		return {
-			id: `${runId}/${key}`,
-			runId,
-			jobKey: key,
-			name: key,
-			attempt: 1,
-			layer: 0,
-			status,
-			conclusion: "",
-			runsOn: "ubuntu-24.04",
-			needsJson: "[]",
-			matrixJson: "{}",
-			workspaceId: status === "running" ? `ws-${runId}-${idx}` : "",
-			commandId: status === "running" ? `cmd-${runId}-${idx}` : "",
-			nodeId: status === "running" ? "node-1" : "",
-			outputsJson: "{}",
-			stepsJson: "[]",
-			annotationsJson: "[]",
-			summary: "",
-			logObjectKey: "",
-			logBytesRaw: 0,
-			logExpiresAt: 0,
-			keepWorkspace: 0,
-			overridesJson: "{}",
-			githubCheckRunId: "",
-			specHash: "",
-			sha: "",
-			reusable: 0,
-			reusedFromJobId: "",
-			reusedFromRunId: "",
-			mergeGroup: "",
-			skipReason: "",
-			skippedBy: "",
-			skipId: "",
-			startedAt: status === "running" ? 1000 : 0,
-			endedAt: 0,
-			durationMs: 0,
-			errorMsg: "",
 		};
 	}
 
@@ -1235,7 +1291,7 @@ describe("CI multi-run fairness & global concurrency", () => {
 									? { peakMemoryBytes: 0n }
 									: undefined,
 				},
-				sessions: { touch: () => {}, create: () => {} },
+				sessions: { touch: () => {}, start: () => {} },
 				workspaces: { get: (wsId: string) => ({ id: wsId, session: `sess-${wsId}` }) },
 				secrets: { valuesForProject: () => ({}) },
 				daemonLogs: { log: () => {} },
@@ -2372,5 +2428,186 @@ describe("CI multi-run fairness & global concurrency", () => {
 			GITHUB_TOKEN: "ghs_org_token_secret",
 		});
 		expect(launchedSpecs.get("ci-tok-fork/fwd")?.secrets).toBeUndefined();
+	});
+});
+
+describe("CI job whose workspace is released under it before it starts", () => {
+	// ci-588d69f5/firecracker-forward failed with only "workspace yt2sqp6y was
+	// released" and no log: its relaunch reused a session ID (the cut dropped
+	// its random suffix), fell back to the run's session, and a sibling job's
+	// --fresh placement there released its workspace as the worker made it.
+
+	it("gives every launch a session of its own that keeps its random suffix and fits", () => {
+		const id = jobSessionId("ci-588d69f5", "firecracker-forward", "abc123");
+		expect(id).toBe("ci-588d69f5-firecracker-f-abc123");
+		expect(id.length).toBeLessThanOrEqual(32);
+		const ids = new Set(
+			Array.from({ length: 50 }, () => jobSessionId("ci-588d69f5", "firecracker-forward")),
+		);
+		expect(ids.size).toBe(50);
+		for (const other of ids) expect(other).not.toBe("ci-588d69f5");
+		expect(jobSessionId("ci-1", "Build (linux, x86_64)", "ff00aa")).toBe(
+			"ci-1-build-linux-x86-64-ff00aa",
+		);
+	});
+
+	/** How a launch's workspace is lost: as the worker makes it, or before its command reaches the worker. */
+	type Loss = "create" | "command" | "none";
+
+	function launchHarness(losses: Loss[]) {
+		const run = mkRun("ci-588d69f5", 1000);
+		const job = mkJob(run.id, "firecracker-forward", "queued", 1);
+		const jobs = new Map([[job.id, { ...job }]]);
+		const sessions: string[] = [];
+		const ended: Array<{ id: string; reason: string }> = [];
+		const rows = new Map<string, WorkspaceRow>();
+		const pending: Array<Promise<unknown>> = [];
+		let now = 10_000;
+		let launches = 0;
+
+		const replace = (row: WorkspaceRow) => {
+			row.released = true;
+			row.releasedReason = `a --fresh placement in session ${run.sessionId} replaced it`;
+		};
+		const ctrl = {
+			now: () => now,
+			waitUntil: (p: Promise<unknown>) => pending.push(p),
+			releaseWorkspace: async (id: string, reason: string) => {
+				const row = rows.get(id)!;
+				if (!row.released) {
+					row.released = true;
+					row.releasedReason = reason;
+				}
+			},
+			endSession: async (id: string, reason: string) => {
+				ended.push({ id, reason });
+			},
+			commands: {
+				readOutputChunks: async () => ({ chunks: [], eof: true, hasOutput: false }),
+			},
+			store: {
+				ci: {
+					dueWorkflows: () => [],
+					activeRuns: () => [run],
+					getRun: () => run,
+					updateRun: (_id: string, patch: Partial<CIRunRow>) => Object.assign(run, patch),
+					getJob: (id: string) => jobs.get(id)!,
+					listJobs: () => [...jobs.values()],
+					updateJob: (id: string, patch: Partial<CIJobRow>) => Object.assign(jobs.get(id)!, patch),
+					runningJobs: () => [...jobs.values()].filter((j) => j.status === "running"),
+					listRunBlobs: () => [],
+					listRunJobCounts: () => new Map(),
+					recentCompletedRunDurations: () => [],
+					recentCompletedJobDurations: () => [],
+				},
+				commands: { finished: () => undefined },
+				sessions: {
+					touch: () => {},
+					start: (id: string) => {
+						if (sessions.includes(id) || id === run.sessionId) {
+							throw hotbedError(ErrorCode.Conflict, `a session called ${id} exists`);
+						}
+						sessions.push(id);
+					},
+				},
+				workspaces: {
+					get: (id: string) => {
+						const row = rows.get(id);
+						if (!row) throw hotbedError(ErrorCode.NotFound, `no workspace ${id}`);
+						return row;
+					},
+				},
+				secrets: { valuesForProject: () => ({}) },
+				daemonLogs: { log: () => {} },
+			},
+		} as unknown as ControllerContext;
+
+		const ws = {
+			createWhenFree: async (req: { sessionId: string }) => {
+				launches++;
+				const id = `ws-${launches}`;
+				const row: WorkspaceRow = {
+					id,
+					session: req.sessionId,
+					node: "node-1",
+					agent: "",
+					released: false,
+					releasedReason: "",
+					throwaway: false,
+				};
+				rows.set(id, row);
+				if (losses[launches - 1] === "create") {
+					replace(row);
+					throw workspaceReleasedError(row);
+				}
+				return { id, nodeId: "node-1" };
+			},
+			runCommandInternal: async (req: { workspaceId: string }) => {
+				if (losses[launches - 1] === "command") {
+					// Released on the controller and reaped by the worker before the
+					// command reached it: the worker answers with its own NotFound.
+					replace(rows.get(req.workspaceId)!);
+					throw hotbedError(ErrorCode.NotFound, `no workspace ${req.workspaceId} on this node`);
+				}
+				return { id: `cmd-${launches}` };
+			},
+		} as unknown as WorkspaceHelpers;
+
+		const { runner } = createCIService(ctrl, ws, undefined);
+		return {
+			run,
+			job: () => jobs.get(job.id)!,
+			sessions,
+			ended,
+			launches: () => launches,
+			/** Ticks once the job's retry backoff has passed. */
+			tick: async () => {
+				now += 60_000;
+				await runner.tickCI();
+				await Promise.all(pending.splice(0));
+			},
+		};
+	}
+
+	it("launches a job again in a new session when its workspace is released as it is made", async () => {
+		const h = launchHarness(["create", "none"]);
+		await h.tick();
+		expect(h.job().status).toBe("queued");
+		expect(h.job().errorMsg).toBe(
+			`workspace ws-1 was released: a --fresh placement in session ci-588d69f5 replaced it; launching again (1 of ${MAX_LOST_WORKSPACE_LAUNCHES - 1} relaunches)`,
+		);
+		expect(h.ended).toEqual([
+			{ id: h.sessions[0], reason: "CI job's workspace was released before it started" },
+		]);
+
+		await h.tick();
+		expect(h.job().status).toBe("running");
+		expect(h.job().workspaceId).toBe("ws-2");
+		expect(h.job().errorMsg).toBe("");
+		expect(h.launches()).toBe(2);
+		expect(new Set(h.sessions).size).toBe(2);
+		expect(h.sessions).not.toContain(h.run.sessionId);
+	});
+
+	it("tells a workspace reaped before its command reached the worker apart from a failure of the job", async () => {
+		const h = launchHarness(["command", "none"]);
+		await h.tick();
+		expect(h.job().status).toBe("queued");
+		expect(h.job().errorMsg).toMatch(
+			/^workspace ws-1 was released: a --fresh placement .* launching again/,
+		);
+		await h.tick();
+		expect(h.job().status).toBe("running");
+	});
+
+	it("fails as an infrastructure error, naming the release, once every launch lost its workspace", async () => {
+		const h = launchHarness(Array<Loss>(MAX_LOST_WORKSPACE_LAUNCHES).fill("create"));
+		for (let i = 0; i < MAX_LOST_WORKSPACE_LAUNCHES; i++) await h.tick();
+		expect(h.launches()).toBe(MAX_LOST_WORKSPACE_LAUNCHES);
+		expect(h.job().status).toBe("completed");
+		expect(h.job().conclusion).toBe("failure");
+		expect(h.job().errorMsg).toBe(
+			`infrastructure error, not the job's: workspace ws-${MAX_LOST_WORKSPACE_LAUNCHES} was released: a --fresh placement in session ci-588d69f5 replaced it (each of its ${MAX_LOST_WORKSPACE_LAUNCHES} launches lost its workspace before it started)`,
+		);
 	});
 });

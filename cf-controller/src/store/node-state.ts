@@ -401,7 +401,7 @@ export class NodeStateStore {
 			const owner = this.workspaces.ownerOf(w.id);
 			if (owner !== null && owner !== nodeId) continue;
 			lostWS.add(w.id);
-			this.workspaces.release(w.id, nowMs);
+			this.workspaces.release(w.id, nowMs, `its node ${nodeId} no longer has it (checkpoint)`);
 			if (
 				this.sessions.recordEvent(
 					w.sessionId,
@@ -421,7 +421,7 @@ export class NodeStateStore {
 			if (w.fork_millis === null || w.fork_millis === undefined) {
 				this.sql.exec("DELETE FROM workspaces WHERE id = ?", id);
 			} else {
-				this.workspaces.release(id, nowMs);
+				this.workspaces.release(id, nowMs, `its node ${nodeId} no longer has it (checkpoint)`);
 			}
 		}
 

@@ -112,6 +112,7 @@ import { canonicalRemote } from "../gitops.ts";
 import { randomHex } from "../ids.ts";
 import { hostedProject, listedProject } from "../project-scope.ts";
 import { DEFAULT_VM_MEMORY_ESTIMATE_BYTES } from "../placement.ts";
+import { WorkspaceReleasedError, workspaceReleasedError } from "../store/index.ts";
 import type {
 	CIBlobRow,
 	CIGithubWebhookRow,
@@ -133,6 +134,14 @@ const MAX_LAUNCHES_PER_TICK = 12;
 const LAUNCH_TIMEOUT_MS = 120_000;
 const RETRY_BACKOFF_MS = 15_000;
 const RETRY_BACKOFF_MAX_MS = 120_000;
+/**
+ * How many times a job is launched again after its workspace was released
+ * under it before its command started (WorkspaceReleasedError), before it
+ * fails as an infrastructure error.
+ */
+export const MAX_LOST_WORKSPACE_LAUNCHES = 3;
+/** The longest a CI job's session ID is (its random suffix included). */
+const JOB_SESSION_ID_MAX = 32;
 const OUTPUT_EOF_GRACE_MS = 30_000;
 const VALID_WEBHOOK_REPORT_MODES = new Set(["auto", "status", "check_run", "none"]);
 const MAX_PER_JOB_GITHUB_STATUSES = 30;
@@ -301,6 +310,25 @@ export function matchesCIJobSelector(
 	return rx.test(keyLow) || (!placeholder && rx.test(nameLow));
 }
 
+/**
+ * A new session ID for one launch of a CI job: the run's ID and the job's
+ * key, cut to fit, and a random suffix that is never cut, so every launch
+ * of every job has a session (and so workspaces) of its own. (Cutting the
+ * whole ID once dropped the suffix of long keys: a relaunch collided with
+ * the session its first launch had ended, fell back to the run's session,
+ * and a sibling job's --fresh placement there released its workspace.)
+ */
+export function jobSessionId(runId: string, jobKey: string, suffix = randomHex(3)): string {
+	const head = `${runId}-${jobKey}`
+		.toLowerCase()
+		.replace(/[^a-z0-9-]+/g, "-")
+		.replace(/-+/g, "-")
+		.replace(/^-/, "")
+		.slice(0, JOB_SESSION_ID_MAX - suffix.length - 1)
+		.replace(/-+$/, "");
+	return `${head}-${suffix}`;
+}
+
 export function createCIService(
 	ctrl: ControllerContext,
 	ws: WorkspaceHelpers,
@@ -310,12 +338,20 @@ export function createCIService(
 	const launching = new Map<string, number>(); // jobId -> startedAtMs while launching a workspace/command
 	const retryAfter = new Map<string, number>(); // jobId -> earliest retry timestamp after NodesBusy/timeout
 	const retryCount = new Map<string, number>(); // jobId -> consecutive retryable launch failures
+	const lostCount = new Map<string, number>(); // jobId -> launches whose workspace was released under them
 	// Resolved GitHub App installation tokens cached by webhookId (never caches in-flight Promises).
 	const appTokenCache = new Map<string, { token: string; expiresAtMs: number }>();
 	const TICK_STALE_MS = 60_000;
 	const LAUNCHING_STALE_MS = LAUNCH_TIMEOUT_MS + 30_000;
 	let tickStartedAt = 0;
 	let settleStartedAt = 0;
+
+	/** Forgets job's launch retries: it launched, or it no longer waits to. */
+	function forgetRetries(jobId: string): void {
+		retryAfter.delete(jobId);
+		retryCount.delete(jobId);
+		lostCount.delete(jobId);
+	}
 
 	function pruneStaleLaunching(nowMs: number): void {
 		for (const [jobId, startedAt] of launching) {
@@ -792,24 +828,36 @@ export function createCIService(
 		}
 	}
 
+	/**
+	 * Starts the session one launch of job runs in. Never the run's own: a
+	 * workspace in a session another job places in is that job's to reuse
+	 * or (--fresh) replace. A session that cannot start fails the launch.
+	 */
 	function createJobSession(run: CIRunRow, job: CIJobRow): string {
-		const base = `${run.id}-${sanitizeKey(job.jobKey)}-${randomHex(2)}`
-			.toLowerCase()
-			.replace(/[^a-z0-9-]+/g, "-")
-			.replace(/-+/g, "-")
-			.replace(/^-|-$/g, "")
-			.slice(0, 32);
+		const id = jobSessionId(run.id, job.jobKey);
+		ctrl.store.sessions.start(
+			id,
+			`ci:${run.workflowName}/${job.name}`,
+			run.project,
+			{ id: "", url: "" },
+			ctrl.now(),
+		);
+		return id;
+	}
+
+	/**
+	 * The release that took a launch's workspace from under it, if one did:
+	 * the error a call that needed it threw, or the row of the workspace it
+	 * made (whose worker then said it had no such workspace).
+	 */
+	function workspaceLostUnder(err: unknown, wsId: string): WorkspaceReleasedError | null {
+		if (err instanceof WorkspaceReleasedError) return err;
+		if (!wsId) return null;
 		try {
-			ctrl.store.sessions.start(
-				base,
-				`ci:${run.workflowName}/${job.name}`,
-				run.project,
-				{ id: "", url: "" },
-				ctrl.now(),
-			);
-			return base;
+			const row = ctrl.store.workspaces.get(wsId);
+			return row.released ? workspaceReleasedError(row) : null;
 		} catch {
-			return run.sessionId;
+			return null;
 		}
 	}
 
@@ -998,7 +1046,7 @@ export function createCIService(
 		if (job.workspaceId) {
 			try {
 				const wsRow = ctrl.store.workspaces.get(job.workspaceId);
-				await ctrl.releaseWorkspace(job.workspaceId);
+				await ctrl.releaseWorkspace(job.workspaceId, `CI job ${job.id} skipped: ${rule.reason}`);
 				if (wsRow.session && wsRow.session !== run.sessionId) {
 					await ctrl.endSession(wsRow.session, `CI job skipped: ${rule.reason}`);
 				}
@@ -1006,8 +1054,7 @@ export function createCIService(
 				// best effort
 			}
 		}
-		retryAfter.delete(job.id);
-		retryCount.delete(job.id);
+		forgetRetries(job.id);
 		ctrl.store.ci.updateJob(job.id, {
 			status: "completed",
 			conclusion: "skipped",
@@ -1468,8 +1515,7 @@ export function createCIService(
 				// Cancellation or a rerun won the race with placement.
 				throw new Error("merge group leader changed during launch");
 			}
-			retryAfter.delete(job.id);
-			retryCount.delete(job.id);
+			forgetRetries(job.id);
 			ctrl.store.ci.updateJob(job.id, {
 				status: "running",
 				startedAt,
@@ -1490,9 +1536,13 @@ export function createCIService(
 				msg.includes("is offline") ||
 				msg.includes("placement canceled") ||
 				(err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError"));
+			// Asked before this launch's own cleanup releases the workspace below.
+			const lost = workspaceLostUnder(err, createdWsId);
+			const lostLaunches = lost ? (lostCount.get(job.id) ?? 0) + 1 : 0;
+			const relaunchLost = lost !== null && lostLaunches < MAX_LOST_WORKSPACE_LAUNCHES;
 			if (createdWsId) {
 				try {
-					await ctrl.releaseWorkspace(createdWsId);
+					await ctrl.releaseWorkspace(createdWsId, `CI job ${job.id} failed to launch: ${msg}`);
 				} catch {
 					// best effort cleanup
 				}
@@ -1501,7 +1551,11 @@ export function createCIService(
 				try {
 					await ctrl.endSession(
 						jobSessionId,
-						retryable ? "CI job waiting for capacity" : "CI job launch failed",
+						retryable
+							? "CI job waiting for capacity"
+							: relaunchLost
+								? "CI job's workspace was released before it started"
+								: "CI job launch failed",
 					);
 				} catch {
 					// best effort cleanup
@@ -1514,12 +1568,28 @@ export function createCIService(
 			}
 			if (job.mergeGroup) {
 				const members = currentMembers(ctrl.store.ci, job);
-				if (!retryable || !members.some((m) => m.id === job.id)) {
+				if (!(retryable || relaunchLost) || !members.some((m) => m.id === job.id)) {
 					splitChecks(ctrl.store.ci, members, msg);
 					return;
 				}
 			}
-			if (retryable) {
+			if (relaunchLost) {
+				// Its workspace was taken from under it before its command
+				// started: nothing of the job ran, so launch it again, in a
+				// new session and workspace, rather than fail it.
+				lostCount.set(job.id, lostLaunches);
+				retryAfter.set(job.id, ctrl.now() + RETRY_BACKOFF_MS);
+				ctrl.store.ci.updateJob(job.id, {
+					status: "queued",
+					errorMsg: `${lost.message}; launching again (${lostLaunches} of ${MAX_LOST_WORKSPACE_LAUNCHES - 1} relaunches)`,
+				});
+				ctrl.store.daemonLogs.log(
+					DaemonLogLevel.WARN,
+					"ci job's workspace was released before it started; launching again",
+					{ runId: run.id, jobId: job.id, workspace: lost.workspaceId, reason: lost.reason },
+					ctrl.now(),
+				);
+			} else if (retryable) {
 				// Exponentially back off before retrying on a future alarm so busy/offline
 				// targets never spin the DO or starve placeable runs on other arches.
 				const attempt = (retryCount.get(job.id) ?? 0) + 1;
@@ -1534,14 +1604,16 @@ export function createCIService(
 					errorMsg: `waiting for capacity: ${msg}`,
 				});
 			} else {
-				retryCount.delete(job.id);
+				forgetRetries(job.id);
 				const endedAt = ctrl.now();
 				ctrl.store.ci.updateJob(job.id, {
 					status: "completed",
 					conclusion: "failure",
 					endedAt,
 					durationMs: Math.max(0, endedAt - startedAt),
-					errorMsg: msg,
+					errorMsg: lost
+						? `infrastructure error, not the job's: ${msg} (each of its ${lostLaunches} launches lost its workspace before it started)`
+						: msg,
 				});
 				notifyFailure({ jobId: job.id });
 				scheduleGitHubSync(run, [job.id]);
@@ -1838,6 +1910,11 @@ export function createCIService(
 			const offloadedOutputs = await offloadLargeOutputs(run.id, job.id, job.attempt, rawOutputs);
 			const endedAt = Number(finished.endedAt ?? BigInt(ctrl.now()));
 			const durationMs = job.startedAt > 0 ? Math.max(0, endedAt - job.startedAt) : 0;
+			// This settle has not released the job's workspace yet: one already
+			// released was taken from under the running job (its node lost it,
+			// its session ended), which is what cut its command short.
+			const lostMidJob =
+				conclusion === "success" ? null : workspaceLostUnder(null, job.workspaceId);
 
 			const patch: Partial<CIJobRow> = {
 				status: "completed",
@@ -1848,7 +1925,9 @@ export function createCIService(
 				logExpiresAt: archived.expiresAt || job.logExpiresAt,
 				endedAt,
 				durationMs,
-				errorMsg: archived.envelope?.error_msg || finished.reason || "",
+				errorMsg: lostMidJob
+					? `infrastructure error, not the job's: ${lostMidJob.message} while the job ran`
+					: archived.envelope?.error_msg || finished.reason || "",
 			};
 			if (archived.envelope?.steps) {
 				patch.stepsJson = JSON.stringify(archived.envelope.steps);
@@ -1926,7 +2005,7 @@ export function createCIService(
 					(async () => {
 						try {
 							const wsRow = ctrl.store.workspaces.get(wsId);
-							await ctrl.releaseWorkspace(wsId);
+							await ctrl.releaseWorkspace(wsId, `CI job ${job.id} completed (${conclusion})`);
 							if (wsRow.session && wsRow.session !== runSessionId) {
 								await ctrl.endSession(wsRow.session, "CI job completed");
 							}
@@ -3370,7 +3449,7 @@ export function createCIService(
 		if (job.workspaceId) {
 			try {
 				const wsRow = ctrl.store.workspaces.get(job.workspaceId);
-				await ctrl.releaseWorkspace(job.workspaceId);
+				await ctrl.releaseWorkspace(job.workspaceId, `CI job ${job.id}: ${opts.reason}`);
 				if (wsRow.session && wsRow.session !== run.sessionId) {
 					await ctrl.endSession(wsRow.session, opts.reason);
 				}
@@ -3378,8 +3457,7 @@ export function createCIService(
 				// best effort
 			}
 		}
-		retryAfter.delete(job.id);
-		retryCount.delete(job.id);
+		forgetRetries(job.id);
 		const overrides = opts.overrides ?? {};
 		const hasBehaviorOverride =
 			Object.keys(overrides.extraEnv ?? {}).length > 0 ||
@@ -3435,7 +3513,7 @@ export function createCIService(
 			if (job.workspaceId) {
 				try {
 					const wsRow = ctrl.store.workspaces.get(job.workspaceId);
-					await ctrl.releaseWorkspace(job.workspaceId);
+					await ctrl.releaseWorkspace(job.workspaceId, `CI job ${job.id}: ${reason}`);
 					if (wsRow.session && wsRow.session !== run.sessionId) {
 						await ctrl.endSession(wsRow.session, reason);
 					}
@@ -3444,8 +3522,7 @@ export function createCIService(
 				}
 			}
 			if (job.status === "queued" || job.status === "running") {
-				retryAfter.delete(job.id);
-				retryCount.delete(job.id);
+				forgetRetries(job.id);
 				ctrl.store.ci.updateJob(job.id, {
 					status: "completed",
 					conclusion: "cancelled",

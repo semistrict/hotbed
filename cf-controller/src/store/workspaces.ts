@@ -1,4 +1,4 @@
-import { ErrorCode, hotbedError } from "../errors.ts";
+import { ErrorCode, HotbedError, hotbedError } from "../errors.ts";
 import { WorkspaceState, type Workspace } from "../gen/hotbed/v1/hotbed_pb.ts";
 import { big, num, str } from "../sql-values.ts";
 import { idChunks, type Row, type SqlKernel } from "./kernel.ts";
@@ -9,6 +9,8 @@ export interface WorkspaceRow {
 	node: string;
 	agent: string;
 	released: boolean;
+	/** Who released it and why ("" while it is live, or for a row released before reasons were kept). */
+	releasedReason: string;
 	// A throwaway workspace (hotbed run --fork): never the session's
 	// workspace on its node.
 	throwaway: boolean;
@@ -23,7 +25,7 @@ export interface ForkRow {
 /** How many of a project's newest released workspaces its disk estimate weighs. */
 const DISK_ESTIMATE_WORKSPACES = 7;
 
-const WORKSPACE_COLUMNS = "id, session_id, node_id, agent, released_at, throwaway";
+const WORKSPACE_COLUMNS = "id, session_id, node_id, agent, released_at, released_reason, throwaway";
 
 function workspaceRow(r: Row): WorkspaceRow {
 	return {
@@ -32,8 +34,34 @@ function workspaceRow(r: Row): WorkspaceRow {
 		node: str(r.node_id),
 		agent: str(r.agent),
 		released: r.released_at !== null && r.released_at !== undefined,
+		releasedReason:
+			r.released_reason === null || r.released_reason === undefined ? "" : str(r.released_reason),
 		throwaway: Boolean(r.throwaway),
 	};
+}
+
+/**
+ * A call needed a workspace whose row is released. It names who released
+ * it and why, so a caller (a CI job's launch) can tell a workspace taken
+ * from under it apart from a failure of its own.
+ */
+export class WorkspaceReleasedError extends HotbedError {
+	constructor(
+		readonly workspaceId: string,
+		readonly reason: string,
+	) {
+		super(
+			ErrorCode.NotFound,
+			`workspace ${workspaceId} was released${reason ? `: ${reason}` : ""}`,
+		);
+	}
+}
+
+/** The error for a call that needs row's workspace, which is released. */
+export function workspaceReleasedError(
+	row: Pick<WorkspaceRow, "id" | "releasedReason">,
+): WorkspaceReleasedError {
+	return new WorkspaceReleasedError(row.id, row.releasedReason);
 }
 
 /** The workspaces rows: which session holds which workspace on which node, and when it was released. */
@@ -95,7 +123,7 @@ export class WorkspaceStore {
 			this.noteCreated(ws.id, ws.nodeEpoch, ws.createdSeq);
 		}
 		if (ws.state === WorkspaceState.RELEASED) {
-			this.release(ws.id, Number(ws.lastActiveAt));
+			this.release(ws.id, Number(ws.lastActiveAt), "its node reported it released");
 		}
 	}
 
@@ -179,19 +207,25 @@ export class WorkspaceStore {
 			.map(workspaceRow);
 	}
 
-	release(id: string, atMs: number): void {
+	/**
+	 * Releases the workspace's row, recording who released it and why
+	 * (reason): what a later call that needed it reports. The first release
+	 * wins; a row already released keeps its reason.
+	 */
+	release(id: string, atMs: number, reason: string): void {
 		this.sql.exec(
-			"UPDATE workspaces SET released_at = ? WHERE id = ? AND released_at IS NULL",
+			"UPDATE workspaces SET released_at = ?, released_reason = ? WHERE id = ? AND released_at IS NULL",
 			atMs,
+			reason,
 			id,
 		);
 	}
 
-	/** Forgets a workspace its node no longer has, releasing its row. */
-	reconcileMissing(id: string, atMs: number): void {
+	/** Forgets a workspace its node no longer has, releasing its row (reason: what found it missing). */
+	reconcileMissing(id: string, atMs: number, reason: string): void {
 		this.sql.tx(() => {
 			this.sql.exec("DELETE FROM node_state WHERE kind = 'workspace' AND id = ?", id);
-			this.release(id, atMs);
+			this.release(id, atMs, reason);
 		});
 	}
 

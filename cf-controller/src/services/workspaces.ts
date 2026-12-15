@@ -111,7 +111,12 @@ import {
 } from "../placement.ts";
 import { isCommandLive } from "../wakeups.ts";
 import { queryProfile } from "../profile-query.ts";
-import { sessionEndedError, type CommandRoute, type WorkspaceRow } from "../store/index.ts";
+import {
+	sessionEndedError,
+	workspaceReleasedError,
+	type CommandRoute,
+	type WorkspaceRow,
+} from "../store/index.ts";
 import type { SharedBaseWithMeta } from "../store/cladefs.ts";
 import { migrateWorkspace } from "./migration.ts";
 
@@ -292,19 +297,32 @@ export interface WorkspaceHelpers {
 	adoptSetup(id: string, before: bigint, p: Project): Promise<void>;
 }
 
+/** Which of a placement's options made it replace the session's workspace. */
+function replaceWhy(req: CreateWorkspaceRequest): string {
+	if (req.fresh) return "--fresh";
+	if (req.fromSnapshot) return "--from-snapshot";
+	if (req.resumeCapture) return "--resume-capture";
+	return "--capture-base";
+}
+
 /**
- * Releases a workspace a failed or abandoned creation left behind. One the
- * worker no longer has needs nothing; one on an unreachable worker has its
- * row released here, and the worker's next heartbeat releases it there.
+ * Releases a workspace a failed or abandoned creation left behind (reason:
+ * why). One the worker no longer has needs nothing; one on an unreachable
+ * worker has its row released here, and the worker's next heartbeat
+ * releases it there.
  */
-export async function releaseFailedWorkspace(ctrl: ControllerContext, id: string): Promise<void> {
+export async function releaseFailedWorkspace(
+	ctrl: ControllerContext,
+	id: string,
+	reason: string,
+): Promise<void> {
 	try {
-		await ctrl.releaseWorkspace(id);
+		await ctrl.releaseWorkspace(id, reason);
 	} catch (err) {
 		const c = codeOf(err);
 		if (c === ErrorCode.NotFound) return;
 		if (c === ErrorCode.WorkerUnreachable) {
-			ctrl.store.workspaces.release(id, ctrl.now());
+			ctrl.store.workspaces.release(id, ctrl.now(), reason);
 			return;
 		}
 		throw err;
@@ -329,7 +347,7 @@ export function discardRacedWorkspace(
 		creating.then(async (res) => {
 			if (res.ws) {
 				try {
-					await releaseFailedWorkspace(ctrl, res.ws.id);
+					await releaseFailedWorkspace(ctrl, res.ws.id, "it lost a placement race to another node");
 				} catch (err) {
 					ctrl.store.daemonLogs.log(
 						DaemonLogLevel.WARN,
@@ -382,7 +400,7 @@ export function createWorkspaceService(
 	function workspaceOf(id: string): { host: string; row: WorkspaceRow; project: string } {
 		const row = ctrl.store.workspaces.get(id);
 		if (row.released) {
-			throw hotbedError(ErrorCode.NotFound, `workspace ${id} was released`);
+			throw workspaceReleasedError(row);
 		}
 		const sess = ctrl.store.sessions.live(row.session, ctrl.now());
 		const { host } = ensureOnlineWorker(row.node);
@@ -1171,7 +1189,11 @@ export function createWorkspaceService(
 						oldRow = null;
 					}
 					if (oldRow && !oldRow.released) {
-						await releaseFailedWorkspace(ctrl, cap.workspaceId);
+						await releaseFailedWorkspace(
+							ctrl,
+							cap.workspaceId,
+							`capture ${cap.id} resumes in a new workspace`,
+						);
 					}
 				}
 				req.resumeCaptureTarget = clone(WorkspaceCaptureSchema, cap);
@@ -1292,11 +1314,11 @@ export function createWorkspaceService(
 				try {
 					const ws = await getWorkspaceInternal(node.mine);
 					if (ws.state === WorkspaceState.FAILED) {
-						await releaseFailedWorkspace(ctrl, ws.id);
+						await releaseFailedWorkspace(ctrl, ws.id, "it failed");
 						continue;
 					}
 					if (ws.state === WorkspaceState.RELEASED) {
-						ctrl.store.workspaces.release(ws.id, ctrl.now());
+						ctrl.store.workspaces.release(ws.id, ctrl.now(), "its node reported it released");
 						continue;
 					}
 					const ready = await catchUpSetup(sess, ws);
@@ -1304,7 +1326,11 @@ export function createWorkspaceService(
 					return ready;
 				} catch (err) {
 					if (codeOf(err) === ErrorCode.NotFound && !ctrl.creatingWS.has(node.mine)) {
-						ctrl.store.workspaces.reconcileMissing(node.mine, ctrl.now());
+						ctrl.store.workspaces.reconcileMissing(
+							node.mine,
+							ctrl.now(),
+							"its node no longer has it (placement)",
+						);
 						continue;
 					}
 					throw err;
@@ -1389,13 +1415,13 @@ export function createWorkspaceService(
 				};
 				const held = ctrl.store.workspaces.ofSession(sess.id);
 				const nvs = ctrl.views();
-				const needRelease: WorkspaceRow[] = [];
+				const needRelease: Array<{ row: WorkspaceRow; reason: string }> = [];
 				const needProbe: WorkspaceRow[] = [];
 				const mine = new Map<string, string>();
 				for (const w of held) {
 					const found = findWSInViews(nvs, w.id) ?? probed.get(w.id) ?? undefined;
 					if (found?.state === WorkspaceState.FAILED) {
-						needRelease.push(w);
+						needRelease.push({ row: w, reason: "it failed" });
 						continue;
 					}
 					if (!found && !ctrl.creatingWS.has(w.id) && !probed.has(w.id)) {
@@ -1417,7 +1443,15 @@ export function createWorkspaceService(
 							Boolean(req.resumeCapture) ||
 							(req.captureBase && (!found?.captureBase || !found?.captureId)))
 					) {
-						needRelease.push(w);
+						// One still being made is another placement's, which
+						// waits on it: replacing it would release it under that
+						// caller (a CI job's launch failed with "workspace X was
+						// released"). Leave it be, and neither reuse it.
+						if (ctrl.creatingWS.has(w.id)) continue;
+						needRelease.push({
+							row: w,
+							reason: `a ${replaceWhy(req)} placement in session ${sess.id} replaced it`,
+						});
 						continue;
 					}
 					// A throwaway workspace is no one's to run in again, and a
@@ -1523,8 +1557,8 @@ export function createWorkspaceService(
 			if (step.kind === "done") {
 				return step;
 			}
-			for (const w of step.needRelease) {
-				await releaseFailedWorkspace(ctrl, w.id);
+			for (const { row, reason } of step.needRelease) {
+				await releaseFailedWorkspace(ctrl, row.id, reason);
 			}
 			for (const w of step.needProbe) {
 				probed.set(w.id, null);
@@ -1541,13 +1575,17 @@ export function createWorkspaceService(
 					);
 					probed.set(w.id, gws);
 					if (gws.state === WorkspaceState.FAILED) {
-						await releaseFailedWorkspace(ctrl, w.id);
+						await releaseFailedWorkspace(ctrl, w.id, "it failed");
 					} else if (gws.state === WorkspaceState.RELEASED) {
-						ctrl.store.workspaces.release(w.id, ctrl.now());
+						ctrl.store.workspaces.release(w.id, ctrl.now(), "its node reported it released");
 					}
 				} catch (err) {
 					if (codeOf(err) === ErrorCode.NotFound) {
-						ctrl.store.workspaces.reconcileMissing(w.id, ctrl.now());
+						ctrl.store.workspaces.reconcileMissing(
+							w.id,
+							ctrl.now(),
+							"its node no longer has it (placement)",
+						);
 					}
 				}
 			}
@@ -1587,7 +1625,7 @@ export function createWorkspaceService(
 					// The worker may still finish creating the workspace after we aborted
 					// the RPC; mark it released instead of dropping the row so toRelease()
 					// reaps it on the worker's next heartbeat.
-					ctrl.store.workspaces.release(fwd.id, ctrl.now());
+					ctrl.store.workspaces.release(fwd.id, ctrl.now(), "its creation was canceled");
 				} else {
 					ctrl.store.workspaces.drop(fwd.id);
 				}
@@ -1610,12 +1648,17 @@ export function createWorkspaceService(
 				} catch {
 					// Worker's next heartbeat picks up the released workspace row via toRelease().
 				}
-				ctrl.store.workspaces.release(fwd.id, ctrl.now());
+				ctrl.store.workspaces.release(
+					fwd.id,
+					ctrl.now(),
+					`session ${sess.id} ended as it was made`,
+				);
 				ctrl.releaseNodeClaim(fwd.id);
 				if (sessNow && sessNow.endedAt !== undefined) {
 					throw sessionEndedError(sess.id, sessNow.endReason);
 				}
-				throw hotbedError(ErrorCode.NotFound, `workspace ${fwd.id} was released`);
+				// Released while the worker made it: the row says by whom.
+				throw workspaceReleasedError(ctrl.store.workspaces.get(fwd.id));
 			}
 			ws.node = node.host;
 			ws.project = sess.project;
@@ -1854,7 +1897,11 @@ export function createWorkspaceService(
 					out.push(ws);
 				} catch (err) {
 					if (codeOf(err) === ErrorCode.NotFound && !ctrl.creatingWS.has(id)) {
-						ctrl.store.workspaces.reconcileMissing(id, ctrl.now());
+						ctrl.store.workspaces.reconcileMissing(
+							id,
+							ctrl.now(),
+							"its node no longer has it (workspace list)",
+						);
 					}
 				}
 			}
@@ -1862,9 +1909,13 @@ export function createWorkspaceService(
 			return create(ListWorkspacesResponseSchema, { workspaces: out });
 		},
 
-		async releaseWorkspace(req) {
+		async releaseWorkspace(req, ctx) {
 			workspaceOf(req.id);
-			await ctrl.releaseWorkspace(req.id);
+			const caller = getCaller(ctx.values);
+			await ctrl.releaseWorkspace(
+				req.id,
+				`released on request by ${caller.login || caller.hostname || "a client"}`,
+			);
 			return create(ReleaseWorkspaceResponseSchema);
 		},
 
@@ -2150,7 +2201,7 @@ export function createWorkspaceService(
 			if (snap.createdAt === 0n) snap.createdAt = BigInt(ctrl.now());
 			ctrl.store.snapshots.put(snap);
 			if (req.release) {
-				ctrl.store.workspaces.release(row.id, ctrl.now());
+				ctrl.store.workspaces.release(row.id, ctrl.now(), `snapshot ${snap.id} released it`);
 			}
 			return snap;
 		},
@@ -2319,7 +2370,11 @@ export function createWorkspaceService(
 					oldRow = null;
 				}
 				if (oldRow && !oldRow.released) {
-					await releaseFailedWorkspace(ctrl, cap.workspaceId);
+					await releaseFailedWorkspace(
+						ctrl,
+						cap.workspaceId,
+						`capture ${cap.id} resumes in a new workspace`,
+					);
 				}
 			}
 			const candidates = ctrl
