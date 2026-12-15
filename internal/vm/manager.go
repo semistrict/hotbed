@@ -861,7 +861,13 @@ func (m *Manager) forceStopUnit(ctx context.Context, unitName string) error {
 	if stErr != nil {
 		return fmt.Errorf("verify unit %s stopped: %w (stop=%v, kill=%v)", unitName, stErr, stopErr, killErr)
 	}
-	return fmt.Errorf("unit %s is still alive after stop/kill (stop=%v, kill=%v)", unitName, stopErr, killErr)
+	var detail string
+	if d, ok := m.vmm.(*Machined); ok && st.helperPID > 0 {
+		if state, _ := d.helperState(st.helperPID); state != "" {
+			detail = fmt.Sprintf(" (helper pid=%d process=%s)", st.helperPID, state)
+		}
+	}
+	return fmt.Errorf("unit %s still reported alive after stop/kill%s (stop=%v, kill=%v)", unitName, detail, stopErr, killErr)
 }
 
 // Stop gracefully shuts down the VM for id (syncing Fxfs inside the

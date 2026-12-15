@@ -28,6 +28,7 @@ import (
 	"github.com/semistrict/hotbed/internal/cladefs"
 	"github.com/semistrict/hotbed/internal/guestd"
 	"github.com/semistrict/hotbed/internal/storage"
+	"github.com/semistrict/hotbed/internal/unit"
 )
 
 // MachinedGateway is the guest's DNS server and gateway on a machined
@@ -148,6 +149,7 @@ type Machined struct {
 	fsRoot      string
 	setAffinity func(tid, cpu int) error
 	killPID     func(pid int) error
+	helperState func(int) (string, bool)
 
 	mu          sync.Mutex
 	consoles    map[string]*consoleTail // unit -> its console's copy
@@ -159,6 +161,7 @@ type Machined struct {
 func NewMachined(client machinedv1.MachinedClient, images string, opts ...MachinedOption) *Machined {
 	d := &Machined{
 		client:      client,
+		helperState: unit.HelperProcessState,
 		images:      images,
 		consoles:    map[string]*consoleTail{},
 		benchLeaves: map[string]string{},
@@ -525,6 +528,14 @@ func (d *Machined) Kill(ctx context.Context, unit string) error {
 	if pid == 0 {
 		return ErrNoKill
 	}
+	// GetMachine can still say STOPPING while Darwin is already in
+	// P_WEXIT (#16823). Skip the signal but let forceStopUnit keep
+	// verifying with machined before freeing the guest's resources.
+	state, done := d.helperState(int(pid))
+	if done {
+		slog.Warn("machined: waiting for helper reap", "unit", unit, "pid", pid, "process", state)
+		return nil
+	}
 	kill := d.killPID
 	if kill == nil {
 		kill = func(p int) error {
@@ -534,7 +545,7 @@ func (d *Machined) Kill(ctx context.Context, unit string) error {
 			return nil
 		}
 	}
-	slog.Warn("machined: force-killing wedged VM helper process", "unit", unit, "pid", pid)
+	slog.Warn("machined: force-killing wedged VM helper process", "unit", unit, "pid", pid, "process", state)
 	return kill(int(pid))
 }
 
@@ -547,6 +558,7 @@ func (d *Machined) Status(ctx context.Context, unit string) (ProcessStatus, erro
 		return ProcessStatus{}, err
 	}
 	st := machineStatus(got.GetMachine().GetStatus())
+	st.helperPID = int(got.GetMachine().GetPid())
 	st.CPUFingerprint = got.GetMachine().GetCpuFingerprint()
 	return st, nil
 }

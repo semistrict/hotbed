@@ -389,6 +389,7 @@ func TestMachinedKillForceKillsWedgedHelperPID(t *testing.T) {
 	fc := newFakeMachinedClient()
 	var killed []int
 	vmm := NewMachined(fc, t.TempDir())
+	vmm.helperState = func(int) (string, bool) { return "running", false }
 	vmm.killPID = func(pid int) error {
 		killed = append(killed, pid)
 		return nil
@@ -406,6 +407,27 @@ func TestMachinedKillForceKillsWedgedHelperPID(t *testing.T) {
 	if !slices.Equal(killed, []int{78645}) {
 		t.Fatalf("killed PIDs = %v, want [78645]", killed)
 	}
+
+	// machined can still report STOPPING after the kernel starts exit.
+	for _, state := range []string{"exiting", "zombie", "absent"} {
+		vmm.helperState = func(pid int) (string, bool) {
+			if pid != 78645 {
+				t.Fatalf("inspected PID %d", pid)
+			}
+			return state, true
+		}
+		if err := vmm.Kill(ctx, "hotbed-vm-stuck"); err != nil {
+			t.Fatalf("Kill(%s): %v", state, err)
+		}
+		if len(killed) != 1 {
+			t.Fatalf("signalled %s helper: %v", state, killed)
+		}
+		st, err := vmm.Status(ctx, "hotbed-vm-stuck")
+		if err != nil || !st.Alive() {
+			t.Fatalf("must still wait for machined: %v, %v", st, err)
+		}
+	}
+	vmm.helperState = func(int) (string, bool) { return "running", false }
 
 	// 2. Stopped or missing machine is a clean no-op without signalling any PID.
 	fc.machines["hotbed-vm-dead"] = &machinedv1.Machine{

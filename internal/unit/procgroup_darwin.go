@@ -2,6 +2,7 @@ package unit
 
 import (
 	"errors"
+	"fmt"
 
 	"golang.org/x/sys/unix"
 )
@@ -60,9 +61,36 @@ func groupMembers(pgid int) ([]int, error) {
 	}
 	var live []int
 	for _, p := range procs {
-		if p.Proc.P_stat != sZomb && p.Proc.P_flag&pWExit == 0 {
+		if exitingState(p) == "" {
 			live = append(live, int(p.Proc.P_pid))
 		}
 	}
 	return live, nil
+}
+
+func exitingState(p unix.KinfoProc) string {
+	if p.Proc.P_stat == sZomb {
+		return "zombie"
+	}
+	if p.Proc.P_flag&pWExit != 0 {
+		return "exiting"
+	}
+	return ""
+}
+
+// HelperProcessState reports the kernel snapshot and whether another signal
+// would be redundant. A failed lookup is not evidence that the PID is gone.
+func HelperProcessState(pid int) (string, bool) {
+	procs, err := unix.SysctlKinfoProcSlice("kern.proc.pid", pid)
+	if err != nil {
+		return "unknown: " + err.Error(), false
+	}
+	if len(procs) == 0 {
+		return "absent", true
+	}
+	p := procs[0]
+	if state := exitingState(p); state != "" {
+		return state, true
+	}
+	return fmt.Sprintf("stat=%d flags=%#x", p.Proc.P_stat, p.Proc.P_flag), false
 }

@@ -2,6 +2,7 @@ package vm
 
 // ProcessStatus reports whether a VM is currently running or exited.
 type ProcessStatus struct {
+	helperPID    int // machined helper, for diagnostics after a stop timeout
 	Loaded       bool
 	Running      bool
 	Deactivating bool
