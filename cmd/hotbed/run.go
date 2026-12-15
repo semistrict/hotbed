@@ -875,6 +875,16 @@ func runCommandWithRetry(ctx context.Context, d deps, w workerClients, req *pb.R
 	if req.Id == "" {
 		req.Id = worker.NewCommandID(req.Description)
 	}
+	// A command ID can collide independently of transport failures. Only
+	// recover after an ambiguous attempt and verify the worker's identity
+	// fields. Finished history may no longer carry the argument vector.
+	recoverStart := func() *pb.Command {
+		got, err := w.command(ctx, req.Id)
+		if err != nil || got.GetId() != req.Id || got.WorkspaceId != req.WorkspaceId || (len(got.Args) > 0 && !slices.Equal(got.Args, req.Args)) {
+			return nil
+		}
+		return got
+	}
 	var since time.Time
 	var noticed bool
 	for {
@@ -886,10 +896,8 @@ func runCommandWithRetry(ctx context.Context, d deps, w workerClients, req *pb.R
 			return nil, err
 		}
 		ae := api.FromConnect(err)
-		if ae.Code == api.CodeConflict {
-			// A prior attempt with req.Id landed on the worker before its
-			// response was lost; fetch that command instead of failing.
-			if got, gerr := w.command(ctx, req.Id); gerr == nil {
+		if ae.Code == api.CodeConflict && !since.IsZero() {
+			if got := recoverStart(); got != nil {
 				return got, nil
 			}
 			return nil, err
@@ -914,7 +922,7 @@ func runCommandWithRetry(ctx context.Context, d deps, w workerClients, req *pb.R
 		case <-time.After(time.Second):
 		}
 		// Check whether the previous attempt actually landed before resending.
-		if got, gerr := w.command(ctx, req.Id); gerr == nil {
+		if got := recoverStart(); got != nil {
 			return got, nil
 		}
 	}

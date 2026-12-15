@@ -194,7 +194,7 @@ func TestRunCommandWithRetry(t *testing.T) {
 						_, _ = w.Write([]byte(`{"code":"not_found","message":"no such command"}`))
 						return
 					}
-					writeProto(w, &pb.Command{Id: seenID, State: pb.CommandState_COMMAND_STATE_RUNNING})
+					writeProto(w, &pb.Command{Id: seenID, WorkspaceId: "ws1", Args: []string{"echo", "hi"}, State: pb.CommandState_COMMAND_STATE_RUNNING})
 				default:
 					http.NotFound(w, r)
 				}
@@ -602,4 +602,53 @@ func TestSyncWaitsForProgressBeforeReturningStderr(t *testing.T) {
 		close(s.release)
 		<-returned
 	})
+}
+
+type startConflictPeer struct {
+	hotbedv1connect.WorkspaceServiceClient
+	runs     int
+	drop     bool
+	existing *pb.Command
+}
+
+func (p *startConflictPeer) RunCommand(context.Context, *pb.RunCommandRequest) (*pb.Command, error) {
+	p.runs++
+	if p.drop && p.runs == 1 {
+		return nil, &api.Error{Code: api.CodeWorkerUnreachable, Retryable: true, Message: "reconnected"}
+	}
+	return nil, api.Errorf(api.CodeConflict, "command ID is taken")
+}
+func (p *startConflictPeer) GetCommand(context.Context, *pb.GetCommandRequest) (*pb.Command, error) {
+	if p.runs < 2 && p.drop {
+		return nil, api.Errorf(api.CodeNotFound, "event pending")
+	}
+	return p.existing, nil
+}
+
+func TestRunCommandRetryConflict(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		drop           bool
+		workspace, arg string
+		recover        bool
+	}{
+		{"first attempt collision", false, "ws", "build", false},
+		{"lost reply", true, "ws", "build", true},
+		{"another workspace", true, "other", "build", false},
+		{"another command", true, "ws", "test", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			p := &startConflictPeer{drop: tc.drop, existing: &pb.Command{Id: "cmd", WorkspaceId: tc.workspace, Args: []string{tc.arg}}}
+			d := deps{http: &http.Client{}, stderr: io.Discard, rideOut: 5 * time.Second}
+			got, err := runCommandWithRetry(t.Context(), d, workerClients{calls: p, controller: p}, &pb.RunCommandRequest{Id: "cmd", WorkspaceId: "ws", Args: []string{"build"}})
+			if tc.recover {
+				if got != p.existing || err != nil {
+					t.Fatalf("did not recover queued command: %v %v", got, err)
+				}
+			} else if got != nil || api.CodeOf(err) != api.CodeConflict {
+				t.Fatalf("expected collision, got %v %v", got, err)
+			}
+		})
+	}
 }

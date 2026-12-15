@@ -5,6 +5,10 @@ import { ErrorCode, hotbedError } from "../src/errors.ts";
 import {
 	AdmissionSchema,
 	AdmissionSignalSchema,
+	CommandSchema,
+	CommandState,
+	GetCommandRequestSchema,
+	RunCommandRequestSchema,
 	CreateWorkspaceRequestSchema,
 	HeartbeatRequestSchema,
 	NodeSchema,
@@ -592,4 +596,88 @@ describe("ControllerDO cold-start online grace and transient all-offline capacit
 		// Never recorded a premature "refused" placement during the offline blip.
 		expect(placements.some((r) => r.includes("is offline"))).toBe(false);
 	});
+});
+
+describe("command routing across a lost RunCommand reply (#17619)", () => {
+	for (const eventFirst of [true, false]) {
+		it(
+			eventFirst
+				? "preserves the route installed by a worker event before disconnect"
+				: "recovers a queued command on conflict before events arrive",
+			async () => {
+				const node = create(NodeSchema, { id: "n", hostname: "ubu1", online: true });
+				const req = create(RunCommandRequestSchema, {
+					workspaceId: "ws",
+					id: "cmd",
+					args: ["echo", "hi"],
+				});
+				const queued = create(CommandSchema, {
+					id: req.id,
+					workspaceId: req.workspaceId,
+					sessionId: "s",
+					nodeId: node.id,
+					args: req.args,
+					state: CommandState.QUEUED,
+				});
+				let routed = false;
+				let calls = 0;
+				const commands = {
+					add: () => {
+						routed = true;
+					},
+					drop: () => {
+						routed = false;
+					},
+					lookup: () => {
+						if (!routed) throw hotbedError(ErrorCode.NotFound, "no route");
+						return { session: "s", node: node.id };
+					},
+				};
+				const ctrl = {
+					now: () => 1000,
+					withOnline: () => node,
+					noteSessionWork: () => {},
+					store: {
+						commands,
+						fleet: { get: () => ({ node }) },
+						sessions: {
+							live: () => ({ project: "p" }),
+							touch: () => {},
+							tryGet: () => ({ project: "p" }),
+						},
+						workspaces: { get: () => ({ id: "ws", node: node.id, session: "s" }) },
+					},
+					tunnel: {
+						callUnary: async (_node: string, _host: string, method: string) => {
+							if (method.endsWith("/GetCommand")) return queued;
+							if (++calls === 1) {
+								if (eventFirst) commands.add();
+								throw hotbedError(ErrorCode.WorkerUnreachable, "reconnected");
+							}
+							throw hotbedError(ErrorCode.Conflict, "command ID is taken");
+						},
+					},
+				} as unknown as ControllerContext;
+				const { helpers, impl } = createWorkspaceService(ctrl);
+				await expect(helpers.runCommandInternal(req)).rejects.toMatchObject({
+					code: ErrorCode.WorkerUnreachable,
+				});
+				expect(routed).toBe(eventFirst);
+				if (!eventFirst)
+					await expect(helpers.runCommandInternal(req)).rejects.toMatchObject({
+						code: ErrorCode.Conflict,
+					});
+				expect(routed).toBe(true);
+				const recovered = await impl.getCommand(
+					create(GetCommandRequestSchema, { id: req.id }),
+					{} as never,
+				);
+				expect(recovered).toMatchObject({
+					id: req.id,
+					workspaceId: "ws",
+					state: CommandState.QUEUED,
+				});
+			},
+		);
+	}
 });

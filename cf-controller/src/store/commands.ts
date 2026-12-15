@@ -51,10 +51,6 @@ export class CommandStore {
 		);
 	}
 
-	drop(id: string): void {
-		this.sql.exec("DELETE FROM commands WHERE id = ?", id);
-	}
-
 	/** Current owning node_id of command id, or null if absent. */
 	ownerOf(id: string): string | null {
 		const r = this.sql.first("SELECT node_id FROM commands WHERE id = ?", id);

@@ -1748,7 +1748,10 @@ export function createWorkspaceService(
 		}
 		fwd.description = desc;
 		if (!fwd.id) fwd.id = newCommandId(desc);
-		ctrl.store.commands.add(fwd.id, row.session, row.node, row.id, ctrl.now());
+		// Only publish confirmed commands. A worker event may register a command
+		// while its RPC is in flight. Losing the reply must never erase that route.
+		const register = () =>
+			ctrl.store.commands.add(fwd.id, row.session, row.node, row.id, ctrl.now());
 		ctrl.noteSessionWork(row.session);
 		try {
 			const cmd = await ctrl.tunnel.callUnary(
@@ -1760,11 +1763,37 @@ export function createWorkspaceService(
 				CommandSchema,
 				WORKER_RPC_TIMEOUT_MS,
 			);
+			register();
 			cmd.project = project;
 			return cmd;
 		} catch (err) {
-			ctrl.store.commands.drop(fwd.id);
-			throw fromWorkerError(host, err);
+			const failure = fromWorkerError(host, err);
+			if (failure.code === ErrorCode.Conflict && req.id) {
+				// A retry can beat the queued event. Restore routing for GetCommand
+				// and output only if this worker confirms the original workspace.
+				const existing = await ctrl.tunnel
+					.callUnary(
+						row.node,
+						host,
+						"/hotbed.v1.WorkspaceService/GetCommand",
+						GetCommandRequestSchema,
+						create(GetCommandRequestSchema, { id: fwd.id }),
+						CommandSchema,
+						WORKER_RPC_TIMEOUT_MS,
+					)
+					.catch((lookupErr: unknown) => {
+						const lookupFailure = fromWorkerError(host, lookupErr);
+						if (isUnreachable(lookupFailure)) throw lookupFailure;
+						return undefined;
+					});
+				if (
+					existing?.id === fwd.id &&
+					existing.workspaceId === row.id &&
+					existing.sessionId === row.session
+				)
+					register();
+			}
+			throw failure;
 		}
 	}
 
