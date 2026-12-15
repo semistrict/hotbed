@@ -277,6 +277,10 @@ export function createSessionService(ctrl: ControllerContext): ServiceImpl<typeo
 				for (const c of nv.commands) if (c.sessionId === id) targetNodes.add(nv.node.id);
 			}
 
+			// A workspace still being created when the nodes are asked may be
+			// missing from their answer and made by the time it arrives: only
+			// one made before the question can be judged by it.
+			const creatingBefore = ctrl.creatingWorkspacesSet();
 			const [liveCmds, liveWSByNode] = await Promise.all([
 				ctrl.liveNodeCommands(nvs, targetNodes, id),
 				ctrl.liveNodeWorkspaces(nvs, targetNodes),
@@ -284,15 +288,20 @@ export function createSessionService(ctrl: ControllerContext): ServiceImpl<typeo
 
 			let reconciled = false;
 			for (const sw of sess.workspaces) {
-				if (sw.releasedAt !== undefined || ctrl.creatingWS.has(sw.id)) continue;
+				if (sw.releasedAt !== undefined || creatingBefore.has(sw.id) || ctrl.creatingWS.has(sw.id))
+					continue;
 				const nodeWS = liveWSByNode.get(sw.nodeId);
 				if (!nodeWS) continue;
 				const found = nodeWS.find((ws) => ws.id === sw.id);
 				if (!found) {
-					ctrl.store.workspaces.reconcileMissing(sw.id, ctrl.now());
+					ctrl.store.workspaces.reconcileMissing(
+						sw.id,
+						ctrl.now(),
+						`its node ${nodeHosts[sw.nodeId] || sw.nodeId} no longer has it (session ${id} status)`,
+					);
 					reconciled = true;
 				} else if (found.state === WorkspaceState.RELEASED) {
-					ctrl.store.workspaces.release(sw.id, ctrl.now());
+					ctrl.store.workspaces.release(sw.id, ctrl.now(), "its node reported it released");
 					reconciled = true;
 				}
 			}

@@ -3,7 +3,7 @@ import { create } from "@bufbuild/protobuf";
 import { describe, expect, it } from "vite-plus/test";
 import type { ControllerEnv } from "../src/controller-do.ts";
 import { StampSchema, WorkspaceSchema, WorkspaceState } from "../src/gen/hotbed/v1/hotbed_pb.ts";
-import type { ControllerStore } from "../src/store/index.ts";
+import { workspaceReleasedError, type ControllerStore } from "../src/store/index.ts";
 
 const inController = <T>(fn: (store: ControllerStore) => T) =>
 	runInDurableObject(
@@ -63,5 +63,28 @@ describe("WorkspaceStore.diskEstimate", () => {
 		expect(est.kept).toBe(6n * MiB);
 		expect(est.outlier).toBe(7n * MiB); // single 209 GiB spike does not override 1..7 MiB
 		expect(est.recent).toBe(60n * MiB);
+	});
+});
+
+describe("WorkspaceStore.release", () => {
+	it("records who released a workspace and why, keeps the first reason, and names it in the error", async () => {
+		const got = await inController((store) => {
+			store.projects.add("rel-proj", [], create(StampSchema, { at: 1n, host: "test" }));
+			store.sessions.start("rel-sess", "agent", "rel-proj", { id: "", url: "" }, 1);
+			store.workspaces.addLive("rel-ws", "rel-sess", "n1", "agent", 2);
+			const live = store.workspaces.get("rel-ws");
+			store.workspaces.release("rel-ws", 3, "a --fresh placement in session rel-sess replaced it");
+			store.workspaces.release("rel-ws", 4, "session rel-sess ended: done");
+			const row = store.workspaces.get("rel-ws");
+			return { live, row, message: workspaceReleasedError(row).message };
+		});
+		expect(got.live).toMatchObject({ released: false, releasedReason: "" });
+		expect(got.row).toMatchObject({
+			released: true,
+			releasedReason: "a --fresh placement in session rel-sess replaced it",
+		});
+		expect(got.message).toBe(
+			"workspace rel-ws was released: a --fresh placement in session rel-sess replaced it",
+		);
 	});
 });

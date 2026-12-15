@@ -207,6 +207,9 @@ export const workspaces = sqliteTable(
 		createdAt: integer("created_at").notNull(),
 		forkMillis: integer("fork_millis"),
 		releasedAt: integer("released_at"),
+		// Who released it and why (WorkspaceStore.release): what a call that
+		// needed it reports ("workspace X was released: REASON").
+		releasedReason: text("released_reason"),
 		// A throwaway workspace (hotbed run --fork): never the session's
 		// workspace on its node.
 		throwaway: integer("throwaway", { mode: "boolean" }).notNull().default(false),

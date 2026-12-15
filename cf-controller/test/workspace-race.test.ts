@@ -244,6 +244,99 @@ describe("createWhenFree max queue wait", () => {
 	});
 });
 
+describe("a --fresh placement and a workspace its session is still making", () => {
+	// ci-588d69f5/firecracker-forward: two CI jobs placed in one session; the
+	// second's --fresh placement released the first's workspace as its worker
+	// made it, and the first failed with "workspace yt2sqp6y was released".
+	it("leaves the workspace another placement is making alone instead of replacing it", async () => {
+		const GiB = 1024n ** 3n;
+		const fullNode = {
+			node: create(NodeSchema, { id: "n1", hostname: "ubu1", online: true }),
+			online: true,
+			tunnelConnected: true,
+			hb: create(HeartbeatRequestSchema, {
+				resources: create(ResourcesSchema, {
+					arch: "amd64",
+					cpus: 16,
+					memoryBytes: 18n * GiB,
+					runtimes: ["vm"],
+				}),
+				reservedMemoryBytes: 12n * GiB,
+				admission: create(AdmissionSchema, {
+					holding: true,
+					reason: "memory reserved",
+					signals: [create(AdmissionSignalSchema, { name: "memory-reserved", holding: true })],
+				}),
+			}),
+			commands: [],
+			bases: [],
+			workspaces: [],
+		};
+		const sibling = {
+			id: "yt2sqp6y",
+			session: "ci-588d69f5",
+			node: "n1",
+			agent: "ci:CI",
+			released: false,
+			releasedReason: "",
+			throwaway: false,
+		};
+		const released: Array<{ id: string; reason: string }> = [];
+		const ctrl = {
+			now: () => 10_000,
+			placementWaitCapMs: 15,
+			maxQueueWaitMs: 60_000,
+			nodeChanges: new Wakeups(),
+			capacityChanges: new Wakeups(),
+			sessionRaces: new Map(),
+			creatingWS: new Map([[sibling.id, { runtime: "vm", sessionId: sibling.session }]]),
+			cladefsTenantId: null,
+			follows: () => 0,
+			noteSessionWork: () => {},
+			beginActiveSessionWork: () => () => {},
+			views: () => [fullNode],
+			withPlacementLock: async <T>(fn: () => T) => fn(),
+			releaseWorkspace: async (id: string, reason: string) => {
+				released.push({ id, reason });
+				sibling.released = true;
+			},
+			store: {
+				fleet: { addPlacement: () => {} },
+				sessions: {
+					live: (id: string) => create(SessionSchema, { id, project: "cladefs", agent: "agent" }),
+				},
+				projects: {
+					get: (name: string) =>
+						create(ProjectSchema, { name, repos: ["github.com/semistrict/cladefs"] }),
+					listRepos: () => [
+						create(RepoSchema, { id: "cladefs", url: "https://github.com/semistrict/cladefs.git" }),
+					],
+				},
+				workspaces: {
+					ofSession: () => (sibling.released ? [] : [sibling]),
+					diskEstimate: () => 0n,
+				},
+				cladefs: { hasSharedBase: () => false },
+				workerConfigs: { get: () => null },
+			},
+		} as unknown as ControllerContext;
+
+		const { helpers } = createWorkspaceService(ctrl);
+		await expect(
+			helpers.createWhenFree(
+				create(CreateWorkspaceRequestSchema, {
+					sessionId: sibling.session,
+					fresh: true,
+					waitForCapacity: false,
+					placement: create(PlacementSchema, { arch: "amd64", memoryEstimateBytes: 10n * GiB }),
+				}),
+				AbortSignal.timeout(5_000),
+			),
+		).rejects.toThrow(/all eligible nodes are currently full/);
+		expect(released).toEqual([]);
+	});
+});
+
 describe("sync setupCommand registration", () => {
 	it("registers a worker-started setupCommand immediately before PushEvents arrives", async () => {
 		const added: Array<{

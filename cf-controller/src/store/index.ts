@@ -41,6 +41,7 @@ export type { GitCredentialSecret, StoredGitCredential } from "./git-credentials
 export { LOST_DETAIL, type NodeStateView, type PushResult } from "./node-state.ts";
 export { sessionEndedError } from "./sessions.ts";
 export type { ForkRow, WorkspaceRow } from "./workspaces.ts";
+export { WorkspaceReleasedError, workspaceReleasedError } from "./workspaces.ts";
 export { SqlKernel };
 
 export class ControllerStore {

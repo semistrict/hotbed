@@ -1,0 +1,1 @@
+ALTER TABLE `workspaces` ADD `released_reason` text;
