@@ -516,4 +516,11 @@ jobs:
 		expect(msg).toContain("PR");
 		expect(msg).toContain("rebasing");
 	});
+
+	it("tells agents to let CI run its own checks rather than run them by hand", () => {
+		const msg = ciReminder();
+		expect(msg).toContain("Never run by hand");
+		expect(msg).toContain("hotbed ci covers");
+		expect(msg).toContain("--allow-ci-step");
+	});
 });

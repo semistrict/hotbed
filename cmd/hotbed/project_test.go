@@ -526,7 +526,7 @@ func TestSetupStepsReminder(t *testing.T) {
 		"CCACHE_DIR=/work/.hotbed/ccache",
 		"SCCACHE_DIR=/work/.hotbed/sccache",
 		"hotbed workspace capture",
-		"CI (skip unnecessary jobs, source reuse & mid-run reruns):",
+		"CI (don't run its checks by hand, skip unnecessary jobs, source reuse & mid-run reruns):",
 		"hotbed ci skip",
 		"hotbed ci rerun-node",
 	} {

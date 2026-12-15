@@ -40,6 +40,7 @@ type clients struct {
 	gitAuth    hotbedv1connect.GitAuthServiceClient
 	board      hotbedv1connect.BoardServiceClient
 	skills     hotbedv1connect.SkillServiceClient
+	ci         hotbedv1connect.CIServiceClient
 }
 
 // callController has the command call the controller at addr, riding out
@@ -154,6 +155,7 @@ func (f controllerClient) clients(hc *http.Client) (clients, error) {
 		gitAuth:    hotbedv1connect.NewGitAuthServiceClient(conn),
 		board:      hotbedv1connect.NewBoardServiceClient(conn),
 		skills:     hotbedv1connect.NewSkillServiceClient(conn),
+		ci:         hotbedv1connect.NewCIServiceClient(conn),
 	}, nil
 }
 

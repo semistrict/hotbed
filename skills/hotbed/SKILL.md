@@ -24,6 +24,7 @@ the rest; a session start lists them, and `hotbed skills get NAME` reads one:
 | `hotbed-skills` | Adding, installing or reading Agent Skills stored in hotbed |
 | `hotbed-board` | Coordinating with other agents through threads or a task queue |
 | `hotbed-schedules` | Work should recur on a cron schedule |
+| `hotbed-ci` | Running or debugging CI, and before a PR or push: what CI runs, let it run |
 
 ## The loop
 
@@ -259,6 +260,12 @@ workers keep running meanwhile, and what happened reaches `poll` once the contro
   expression its output will match) or `--ready-port` makes `run --detach` return once it is ready
   (at most `--ready-timeout`, default 2m), failing (NOT_READY) if it ends first. After an edit,
   `hotbed output CMD --since-sync` is what it logged since the edit reached it.
+- **Not what CI runs anyway.** Before a PR or a push, don't run the checks the repo's CI runs on
+  that commit (`hotbed ci workflows`): push and let CI run them (see `hotbed-ci`). `run` refuses
+  (`CI_RUNS_THIS`) a command that is word for word a step of a CI job a webhook runs on the change's
+  pull request or branch push, before queueing it, and says what to do instead; `--allow-ci-step` runs it
+  anyway, for a run that must differ from CI's. Use `run` for what CI does not run: one failing
+  test, a seed loop, a measurement.
 - `--kind build|test|check|server|shell`: classifies the run for history and cold-build metrics.
   Defaults to `server` when `--port` is set, otherwise `shell`; pass `--kind` explicitly when you
   want a run recorded as `build`, `test`, `check`, or `server`.

@@ -35,7 +35,12 @@ const (
 	// CodeProviderFailed is a cloud provider (Vultr) refusing or failing a
 	// call cloud nodes make: a plan out of stock, a bad API key, its API down.
 	CodeProviderFailed Code = "PROVIDER_FAILED"
-	CodeInternal       Code = "INTERNAL"
+	// CodeCIRunsThis is hotbed run refusing to queue a command that is, word
+	// for word, a step of a CI job the repo's CI runs anyway on the change's
+	// pull request or branch push (hotbed ci covers): its message names the job, its
+	// suggestion what to do instead.
+	CodeCIRunsThis Code = "CI_RUNS_THIS"
+	CodeInternal   Code = "INTERNAL"
 )
 
 // Error is a failure with a code, a hint for what to do next, and whether

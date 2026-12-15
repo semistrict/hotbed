@@ -10,9 +10,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/semistrict/hotbed/internal/api"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 )
 
@@ -443,5 +445,74 @@ jobs:
 	}
 	if code, _, stderr := c.hotbed("ci", "skip", "-p", "skipci", "--all", "--reason", "should fail"); code == 0 || !strings.Contains(stderr, "uncommitted changes") {
 		t.Fatalf("expected dirty checkout ci skip to fail with uncommitted changes error, got code=%d stderr=%q", code, stderr)
+	}
+}
+
+// hotbed run refuses, before placing it, a command the repo's CI runs anyway
+// on the change's pull request: a whole step of a job its webhook runs.
+// hotbed ci covers names the job; --allow-ci-step, or a narrower command,
+// runs.
+func TestRunRefusesWhatCIRunsAnyway(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t)
+	c.addRepo(upstream(t))
+	sess := &pb.Session{}
+	c.ok(sess, "session", "start")
+
+	wfPath := filepath.Join(t.TempDir(), "build.yml")
+	if err := os.WriteFile(wfPath, []byte(`name: build
+on:
+  pull_request:
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read the library
+        run: cat src/lib.txt
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c.ok(nil, "ci", "register", "build", "-p", "app", "-r", "app", "--workflow", wfPath)
+	run := func(args ...string) (int, string, string) {
+		return c.hotbed(append([]string{"run", "-s", sess.Id, "-r", "app"}, args...)...)
+	}
+
+	// Registered, but nothing runs it on a pull request without a webhook.
+	if code, out, stderr := run("--", "cat", "src/lib.txt"); code != 0 || out != "base\n" {
+		t.Fatalf("run with no webhook: exit %d, stdout %q, stderr %q", code, out, stderr)
+	}
+
+	c.ok(nil, "ci", "webhook", "add", "-p", "app", "--github-repo", "acme/app", "--report-mode", "none")
+	var covers pb.FindCoveringCIJobsResponse
+	c.ok(&covers, "ci", "covers", "-p", "app", "-r", "app", "--", "cat", "src/lib.txt")
+	if len(covers.Jobs) != 1 {
+		t.Fatalf("ci covers = %v, want job check", &covers)
+	}
+	if j := covers.Jobs[0]; j.Workflow != "build" || j.JobKey != "check" || len(j.Steps) != 1 || j.Steps[0].Index != 1 ||
+		!slices.Equal(j.Events, []string{"pull_request"}) || !j.Reusable {
+		t.Errorf("ci covers job = %v", j)
+	}
+	if code, out, _ := c.hotbed("ci", "covers", "-p", "app", "-r", "app", "--", "cat", "src/lib.txt"); code != 0 ||
+		out != "build / check: steps #1 Read the library · on pull_request · reusable\n" {
+		t.Errorf("ci covers printed %q (exit %d)", out, code)
+	}
+
+	_, e := c.fails("run", "-s", sess.Id, "-r", "app", "--", "sh", "-c", "cat 'src/lib.txt'")
+	if e.Code != api.CodeCIRunsThis || !strings.Contains(e.Message, `workflow build, job "check" (step #1 "Read the library"), on every pull request`) ||
+		!strings.Contains(e.Suggestion, "hotbed ci trigger build --job check --event pull_request") || !strings.Contains(e.Suggestion, "--allow-ci-step") {
+		t.Fatalf("run of CI's step = %+v, want CI_RUNS_THIS naming the job and what to do", e)
+	}
+	var ps pb.ListCommandsResponse
+	c.ok(&ps, "ps", "-s", sess.Id, "-e")
+	if len(ps.Commands) != 1 {
+		t.Errorf("a refused run was queued: the session has commands %v", ps.Commands)
+	}
+
+	if code, out, stderr := run("--allow-ci-step", "--", "cat", "src/lib.txt"); code != 0 || out != "base\n" {
+		t.Errorf("run --allow-ci-step: exit %d, stdout %q, stderr %q", code, out, stderr)
+	}
+	if code, out, stderr := run("--", "cat", "src/keep.txt"); code != 0 || out != "keep\n" {
+		t.Errorf("run of a command CI does not run: exit %d, stdout %q, stderr %q", code, out, stderr)
 	}
 }
