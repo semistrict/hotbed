@@ -1,6 +1,6 @@
 import { create } from "@bufbuild/protobuf";
 import { describe, expect, it } from "vite-plus/test";
-import type { ControllerContext } from "../src/context.ts";
+import { ControllerContext } from "../src/context.ts";
 import { ErrorCode, hotbedError } from "../src/errors.ts";
 import {
 	AdmissionSchema,
@@ -408,5 +408,188 @@ describe("sync setupCommand registration", () => {
 		setupCommand = "";
 		await syncOnce();
 		expect(added).toHaveLength(1);
+	});
+});
+
+describe("ControllerDO cold-start online grace and transient all-offline capacity wait (#17500)", () => {
+	it("keeps tunnel-connected workers with throttled SQLite last_seen online across DO restart grace window", () => {
+		let nowMs = 1_000_000;
+		const connected = new Set(["n-live"]);
+		const ctrl = new ControllerContext({
+			store: {} as never,
+			commands: {} as never,
+			workers: {} as never,
+			tunnel: { isConnected: (id: string) => connected.has(id) } as never,
+			builds: {} as never,
+			waitUntil: () => {},
+			clusterId: "test",
+			controllerName: "test",
+			nowFn: () => nowMs,
+		});
+
+		// Node whose SQLite last_seen was persisted 45s before DO restart (within 60s
+		// HEARTBEAT_PERSIST_INTERVAL_MS) and whose tunnel is still live in WorkerTunnelDO.
+		const liveNode = create(NodeSchema, {
+			id: "n-live",
+			hostname: "ubu1",
+			lastSeen: BigInt(nowMs - 45_000),
+		});
+		expect(ctrl.withOnline(liveNode).online).toBe(true);
+
+		// A genuinely offline node whose tunnel is disconnected is NOT kept online.
+		const offlineNode = create(NodeSchema, {
+			id: "n-off",
+			hostname: "mac",
+			lastSeen: BigInt(nowMs - 45_000),
+		});
+		expect(ctrl.withOnline(offlineNode).online).toBe(false);
+
+		// A node whose last_seen is older than HEARTBEAT_PERSIST_INTERVAL_MS + ONLINE_WINDOW_MS (75s)
+		// is offline even if its tunnel wasn't reconciled yet.
+		const staleNode = create(NodeSchema, {
+			id: "n-live",
+			hostname: "ubu1",
+			lastSeen: BigInt(nowMs - 80_000),
+		});
+		expect(ctrl.withOnline(staleNode).online).toBe(false);
+
+		// Once the 15s boot grace window elapses with no fresh heartbeat, the node goes offline.
+		nowMs += 16_000;
+		expect(ctrl.withOnline(liveNode).online).toBe(false);
+	});
+
+	it("keeps waiting on capacityChanges when all nodes transiently blink offline mid-wait", async () => {
+		const GiB = 1024n ** 3n;
+		const capacityChanges = new Wakeups();
+		const nodeChanges = new Wakeups();
+		let phase: "full" | "offline" | "free" = "full";
+		const placements: string[] = [];
+
+		const makeNode = (online: boolean, holding: boolean) => ({
+			node: create(NodeSchema, { id: "n1", hostname: "ubu1", online }),
+			online,
+			tunnelConnected: online,
+			hb: create(HeartbeatRequestSchema, {
+				resources: create(ResourcesSchema, {
+					arch: "amd64",
+					cpus: 16,
+					memoryBytes: 32n * GiB,
+					runtimes: ["vm"],
+				}),
+				reservedMemoryBytes: holding ? 28n * GiB : 0n,
+				admission: holding
+					? create(AdmissionSchema, {
+							holding: true,
+							reason: "memory reserved",
+							signals: [create(AdmissionSignalSchema, { name: "memory-reserved", holding: true })],
+						})
+					: undefined,
+			}),
+			commands: [],
+			bases: [],
+			workspaces: [],
+		});
+
+		const ctrl = {
+			now: () => 50_000,
+			placementWaitCapMs: 500,
+			maxQueueWaitMs: 5_000,
+			nodeChanges,
+			capacityChanges,
+			sessionRaces: new Map(),
+			creatingWS: new Map(),
+			cladefsTenantId: null,
+			follows: () => 0,
+			noteSessionWork: () => {},
+			beginActiveSessionWork: () => () => {},
+			markCreatingWS: () => {},
+			unmarkCreatingWS: () => {},
+			reserveNodeClaim: () => {},
+			releaseNodeClaim: () => {},
+			clearBaseCaptureForWorkspace: () => {},
+			baseCaptureKey: () => "k",
+			baseCaptureIntervalMs: () => 1_800_000,
+			isBaseCaptureInFlight: () => false,
+			markBaseCapture: () => {},
+			withOnline: (n: ReturnType<typeof create<typeof NodeSchema>>) => ({
+				...n,
+				online: phase !== "offline",
+			}),
+			views: () => {
+				if (phase === "full") return [makeNode(true, true)];
+				if (phase === "offline") return [makeNode(false, false)];
+				return [makeNode(true, false)];
+			},
+			withPlacementLock: async <T>(fn: () => T) => fn(),
+			tunnel: {
+				callUnary: async () =>
+					create(WorkspaceSchema, {
+						id: "ws-placed",
+						sessionId: "lucky-rabbit",
+						nodeId: "n1",
+						node: "ubu1",
+					}),
+			},
+			store: {
+				fleet: {
+					get: () => ({ node: create(NodeSchema, { id: "n1", hostname: "ubu1", online: true }) }),
+					list: () => [],
+					addPlacement: (d: { reason: string }) => placements.push(d.reason),
+				},
+				sessions: {
+					live: (id: string) => create(SessionSchema, { id, project: "cladefs", agent: "agent" }),
+					tryGet: (id: string) => create(SessionSchema, { id, project: "cladefs", agent: "agent" }),
+				},
+				projects: {
+					get: (name: string) =>
+						create(ProjectSchema, { name, repos: ["github.com/semistrict/cladefs"] }),
+					listRepos: () => [
+						create(RepoSchema, { id: "cladefs", url: "https://github.com/semistrict/cladefs.git" }),
+					],
+				},
+				workspaces: {
+					ofSession: () => [],
+					diskEstimate: () => 0n,
+					addLive: () => true,
+					noteCreated: () => {},
+					get: (id: string) => ({
+						id,
+						session: "lucky-rabbit",
+						node: "n1",
+						released: false,
+					}),
+				},
+				cladefs: {
+					hasSharedBase: () => false,
+					latestSharedBaseWithMeta: () => undefined,
+					nextFencingToken: () => 1n,
+				},
+				workerConfigs: { get: () => null },
+			},
+		} as unknown as ControllerContext;
+
+		const { helpers } = createWorkspaceService(ctrl);
+		const pending = helpers.createWorkspaceInternal(
+			create(CreateWorkspaceRequestSchema, {
+				sessionId: "lucky-rabbit",
+				waitForCapacity: true,
+				placement: create(PlacementSchema, { arch: "amd64", memoryEstimateBytes: 8n * GiB }),
+			}),
+			"",
+		);
+
+		// Blink all nodes offline mid-wait, wake capacityChanges, then bring ubu1 back free.
+		await new Promise((r) => setTimeout(r, 20));
+		phase = "offline";
+		capacityChanges.wake("*");
+		await new Promise((r) => setTimeout(r, 20));
+		phase = "free";
+		capacityChanges.wake("*");
+
+		const ws = await pending;
+		expect(ws.id).toBe("ws-placed");
+		expect(ws.node).toBe("ubu1");
+		// Never recorded a premature "refused" placement during the offline blip.
+		expect(placements.some((r) => r.includes("is offline"))).toBe(false);
 	});
 });

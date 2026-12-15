@@ -366,8 +366,8 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			controllerName: (this.env.CONTROLLER_NAME ?? "").trim() || "cloudflare-do",
 			allowLocalRepos:
 				this.test.allowLocalRepos ?? (this.env.ALLOW_LOCAL_REPOS ?? "").trim() === "1",
+			nowFn: () => Date.now() + this.test.nowOffsetMs,
 		});
-		this.ctrl.nowFn = () => Date.now() + this.test.nowOffsetMs;
 		if (this.test.placementWaitCapMs !== undefined) {
 			this.ctrl.placementWaitCapMs = this.test.placementWaitCapMs;
 		}

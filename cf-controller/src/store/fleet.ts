@@ -16,7 +16,7 @@ import type { SessionStore } from "./sessions.ts";
 export const KEEP_SAMPLES_MS = 25 * 3600_000;
 export const KEEP_PLACEMENTS_MS = 24 * 3600_000;
 /** Minimum interval between SQLite `nodes.heartbeat` flushes when structural fields are unchanged. */
-const HEARTBEAT_PERSIST_INTERVAL_MS = 60_000;
+export const HEARTBEAT_PERSIST_INTERVAL_MS = 60_000;
 
 /** One node's heartbeat sample: its load and what its object store and peers moved. */
 export interface SampleRow {

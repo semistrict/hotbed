@@ -40,6 +40,7 @@ import {
 	sessionEndedError,
 	type WorkspaceRow,
 } from "./store/index.ts";
+import { HEARTBEAT_PERSIST_INTERVAL_MS } from "./store/fleet.ts";
 import type { WorkerTunnel } from "./tunnel.ts";
 import type { T3CodeThread } from "./store/sessions.ts";
 
@@ -209,7 +210,8 @@ export class ControllerContext {
 	cladefsTenantId: bigint | null;
 	readonly controllerName: string;
 	readonly allowLocalRepos: boolean;
-	nowFn: () => number = () => Date.now();
+	nowFn: () => number;
+	readonly bootedAtMs: number;
 
 	private placingChain: Promise<void> = Promise.resolve();
 	private clusterStore: { env: string; key: string; store: Promise<CladefsStore> } | undefined;
@@ -229,6 +231,7 @@ export class ControllerContext {
 		cladefsTenantId?: bigint | null;
 		controllerName: string;
 		allowLocalRepos?: boolean;
+		nowFn?: () => number;
 	}) {
 		this.store = opts.store;
 		this.commands = opts.commands;
@@ -242,6 +245,8 @@ export class ControllerContext {
 		this.cladefsTenantId = opts.cladefsTenantId ?? null;
 		this.controllerName = opts.controllerName;
 		this.allowLocalRepos = opts.allowLocalRepos ?? false;
+		this.nowFn = opts.nowFn ?? (() => Date.now());
+		this.bootedAtMs = this.nowFn();
 	}
 
 	now(): number {
@@ -562,7 +567,28 @@ export class ControllerContext {
 
 	withOnline(n: Node): Node {
 		const nowMs = this.now();
-		n.online = n.lastSeen !== undefined && nowMs - Number(n.lastSeen) <= ONLINE_WINDOW_MS;
+		if (n.lastSeen === undefined) {
+			n.online = false;
+			return n;
+		}
+		const ageMs = nowMs - Number(n.lastSeen);
+		if (ageMs <= ONLINE_WINDOW_MS) {
+			n.online = true;
+			return n;
+		}
+		// FleetStore throttles SQLite nodes.last_seen writes to
+		// HEARTBEAT_PERSIST_INTERVAL_MS (60s), while ONLINE_WINDOW_MS is 15s.
+		// Right after a ControllerDO restart/eviction, in-memory liveBeats is
+		// empty so actively beating workers whose tunnels are still live in
+		// WorkerTunnelDO would otherwise blink offline for 1-5s until their
+		// next heartbeat arrives (#17500). Keep tunnel-connected workers online
+		// through one ONLINE_WINDOW_MS boot grace window.
+		const sinceBootMs = nowMs - this.bootedAtMs;
+		n.online =
+			sinceBootMs >= 0 &&
+			sinceBootMs <= ONLINE_WINDOW_MS &&
+			ageMs <= HEARTBEAT_PERSIST_INTERVAL_MS + ONLINE_WINDOW_MS &&
+			this.tunnel.isConnected(n.id);
 		return n;
 	}
 

@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"connectrpc.com/connect/v2"
+
 	"github.com/semistrict/hotbed/internal/api"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/gen/hotbed/v1/hotbedv1connect"
@@ -176,6 +178,15 @@ var createWorkspaceTimeout = 10 * time.Minute
 // node capacity (NODES_BUSY) before it is cancelled.
 var maxQueueWait = 15 * time.Minute
 
+// createRetryDelay and maxCreateRetryDelay bound the backoff between
+// CreateWorkspace retries when all eligible nodes transiently blink offline
+// (retryable WORKER_UNREACHABLE) or the controller restarts mid-queue
+// (retryable CONTROLLER_UNREACHABLE).
+var (
+	createRetryDelay    = time.Second
+	maxCreateRetryDelay = 5 * time.Second
+)
+
 // createQueued creates the workspace, calling again while all eligible
 // nodes are full and the run is queued at the controller (NODES_BUSY, until
 // any eligible node frees up), saying so once on stderr. Each individual RPC
@@ -188,6 +199,9 @@ func createQueued(ctx context.Context, d deps, ws hotbedv1connect.WorkspaceServi
 func createQueuedWithWait(ctx context.Context, d deps, ws hotbedv1connect.WorkspaceServiceClient, req *pb.CreateWorkspaceRequest, queueWait time.Duration) (*pb.Workspace, error) {
 	saidBusy := false
 	lastBusyMsg := ""
+	var lastOfflineErr error
+	var ctrlUnreachableSince time.Time
+	retryDelay := createRetryDelay
 	limit := maxQueueWait
 	if queueWait > limit {
 		limit = queueWait
@@ -205,9 +219,12 @@ func createQueuedWithWait(ctx context.Context, d deps, ws hotbedv1connect.Worksp
 	}
 	for {
 		timeout := createWorkspaceTimeout
-		if saidBusy && !queueDeadline.IsZero() {
+		if (saidBusy || queueWait > 0) && !queueDeadline.IsZero() {
 			rem := time.Until(queueDeadline)
 			if rem <= 0 {
+				if lastOfflineErr != nil {
+					return nil, lastOfflineErr
+				}
 				return nil, expired()
 			}
 			if timeout <= 0 || rem < timeout {
@@ -223,30 +240,98 @@ func createQueuedWithWait(ctx context.Context, d deps, ws hotbedv1connect.Worksp
 		if cancel != nil {
 			cancel()
 		}
-		if ctx.Err() != nil {
+		if err == nil || ctx.Err() != nil {
 			return w, err
 		}
-		if api.CodeOf(err) != api.CodeNodesBusy {
-			if err != nil && saidBusy && !queueDeadline.IsZero() && !time.Now().Before(queueDeadline) {
+		ae := api.FromConnect(err)
+		if ae.Code == api.CodeNodesBusy {
+			if queueWait < 0 {
+				out := api.Errorf(api.CodeNodesBusy, "%s", ae.Message).
+					WithSuggestion("no node currently has room to create and sync a workspace for --detach: retry once a node frees up, or drop --detach and pass --wait 60m to wait for capacity (hotbed node show says what holds a node)")
+				out.Retryable = true
+				return nil, out
+			}
+			if !queueDeadline.IsZero() && !time.Now().Before(queueDeadline) {
 				return nil, expired()
 			}
-			return w, err
+			if d.stderr != nil && busyMsgKey(ae.Message) != lastBusyMsg {
+				fmt.Fprintf(d.stderr, "hotbed: %s\n", ae.Message)
+				lastBusyMsg = busyMsgKey(ae.Message)
+			}
+			saidBusy = true
+			lastOfflineErr = nil
+			ctrlUnreachableSince = time.Time{}
+			retryDelay = createRetryDelay
+			continue
 		}
-		if queueWait < 0 {
-			busy := api.FromConnect(err)
-			out := api.Errorf(api.CodeNodesBusy, "%s", busy.Message).
-				WithSuggestion("no node currently has room to create and sync a workspace for --detach: retry once a node frees up, or drop --detach and pass --wait 60m to wait for capacity (hotbed node show says what holds a node)")
-			out.Retryable = true
-			return nil, out
+		// Keep waiting through transient all-offline blips (retryable
+		// WORKER_UNREACHABLE: offline-but-registered nodes still satisfy the
+		// run's requirements) when already queued or explicitly waiting
+		// (--wait), and through controller restarts (retryable
+		// CONTROLLER_UNREACHABLE) while time remains (#17500). Permanent
+		// mismatches return non-retryable INVALID_ARGS and still fail at once.
+		retryOffline := queueWait >= 0 && ae.Retryable && ae.Code == api.CodeWorkerUnreachable && (saidBusy || queueWait > 0)
+		retryController := queueWait >= 0 && ae.Retryable && ae.Code == api.CodeControllerUnreachable &&
+			connect.CodeOf(err) != connect.CodeDeadlineExceeded &&
+			(saidBusy || queueWait > 0 || d.rideOut > 0)
+		if retryOffline || retryController {
+			now := time.Now()
+			if !queueDeadline.IsZero() && !now.Before(queueDeadline) {
+				return nil, err
+			}
+			var rem time.Duration
+			if !queueDeadline.IsZero() {
+				rem = queueDeadline.Sub(now)
+			}
+			if retryController && !saidBusy && queueWait == 0 && d.rideOut > 0 {
+				if ctrlUnreachableSince.IsZero() {
+					ctrlUnreachableSince = now
+				}
+				rideRem := d.rideOut - now.Sub(ctrlUnreachableSince)
+				if rideRem <= 0 {
+					return nil, err
+				}
+				if rem == 0 || rideRem < rem {
+					rem = rideRem
+				}
+			}
+			if retryController && d.stream != nil {
+				api.ResetClientTransport(d.stream)
+			}
+			notice := fmt.Sprintf("%s; waiting for an eligible node to come back online", ae.Message)
+			if retryController {
+				notice = fmt.Sprintf("controller unreachable (%s); retrying", ae.Message)
+			}
+			if d.stderr != nil && busyMsgKey(notice) != lastBusyMsg {
+				fmt.Fprintf(d.stderr, "hotbed: %s\n", notice)
+				lastBusyMsg = busyMsgKey(notice)
+			}
+			lastOfflineErr = err
+			sleep := retryDelay
+			if rem > 0 && sleep > rem {
+				sleep = rem
+			}
+			if sleep > 0 {
+				timer := time.NewTimer(sleep)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return nil, ctx.Err()
+				case <-timer.C:
+				}
+			}
+			if retryDelay < maxCreateRetryDelay {
+				retryDelay *= 2
+				if retryDelay > maxCreateRetryDelay {
+					retryDelay = maxCreateRetryDelay
+				}
+			}
+			continue
 		}
-		if !queueDeadline.IsZero() && !time.Now().Before(queueDeadline) {
+		if saidBusy && !queueDeadline.IsZero() && !time.Now().Before(queueDeadline) {
 			return nil, expired()
 		}
-		if msg := api.FromConnect(err).Message; busyMsgKey(msg) != lastBusyMsg {
-			fmt.Fprintf(d.stderr, "hotbed: %s\n", msg)
-			lastBusyMsg = busyMsgKey(msg)
-		}
-		saidBusy = true
+		return w, err
 	}
 }
 

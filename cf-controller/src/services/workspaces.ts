@@ -1292,9 +1292,15 @@ export function createWorkspaceService(
 					throw hotbedError(ErrorCode.Internal, "placement canceled");
 				}
 				if (nowMs >= effectiveQueueDeadline) {
+					if (claimed.transientOfflineErr) {
+						throw claimed.transientOfflineErr;
+					}
 					throw hotbedError(ErrorCode.Internal, MAX_QUEUE_WAIT_ERROR);
 				}
 				if (nowMs >= capacityDeadline) {
+					if (claimed.transientOfflineErr) {
+						throw claimed.transientOfflineErr;
+					}
 					throw hotbedError(ErrorCode.NodesBusy, busyMsg, {
 						retryable: true,
 						suggestion: "hotbed run waits automatically until a node frees up",
@@ -1392,6 +1398,7 @@ export function createWorkspaceService(
 		allBusy?: boolean;
 		busyHosts?: string[];
 		busyReasons?: string[];
+		transientOfflineErr?: unknown;
 		err?: unknown;
 	}> {
 		const probed = new Map<string, Workspace | null>();
@@ -1512,6 +1519,20 @@ export function createWorkspaceService(
 				const runnerUp = req.captureBase || req.resumeCapture ? undefined : rawRunnerUp;
 				if (allBusy) {
 					return { kind: "done" as const, allBusy: true, busyHosts, busyReasons };
+				}
+				// Already parked waiting for capacity when every eligible node blinked
+				// offline (retryable WorkerUnreachable: offline-but-registered nodes
+				// still fit the requirements): stay in waitCapacity until a worker
+				// beats back or capacityDeadline expires instead of refusing mid-wait
+				// (#17500).
+				if (waitStartMs > 0 && err && err.code === ErrorCode.WorkerUnreachable && err.retryable) {
+					return {
+						kind: "done" as const,
+						allBusy: true,
+						busyHosts: [],
+						busyReasons: [err.message],
+						transientOfflineErr: err,
+					};
 				}
 				const waitSuffix = formatWaitSuffix(waitStartMs);
 				const d = buildPlacementDecision(

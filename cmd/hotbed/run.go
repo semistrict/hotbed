@@ -497,12 +497,18 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 		// fork a workspace right now, fail fast with NODES_BUSY instead of
 		// blocking for 15m without returning a command ID.
 		queueWait = -1
-	} else if wait > maxQueueWait {
-		queueWait = wait
-		if req.Limits == nil {
-			req.Limits = &pb.CommandLimits{}
+	} else if c.Wait != "" {
+		if wait > maxQueueWait {
+			queueWait = wait
+			if req.Limits == nil {
+				req.Limits = &pb.CommandLimits{}
+			}
+			req.Limits.QueueLimitSeconds = int64(wait / time.Second)
+		} else if wait > 0 {
+			queueWait = wait
+		} else {
+			queueWait = maxQueueWait
 		}
-		req.Limits.QueueLimitSeconds = int64(wait / time.Second)
 	}
 	var (
 		ws  *pb.Workspace

@@ -523,3 +523,152 @@ func TestCreateQueuedWithWaitExtendsPastDefault15m(t *testing.T) {
 		t.Errorf("calls = %d, want >= 4 retries across 90ms extended wait", client.calls)
 	}
 }
+
+type scriptedWorkspaceClient struct {
+	hotbedv1connect.WorkspaceServiceClient
+	errs  []error
+	calls int
+}
+
+func (s *scriptedWorkspaceClient) CreateWorkspace(context.Context, *pb.CreateWorkspaceRequest) (*pb.Workspace, error) {
+	i := s.calls
+	s.calls++
+	if i < len(s.errs) && s.errs[i] != nil {
+		return nil, s.errs[i]
+	}
+	return &pb.Workspace{Id: "ws-recovered", NodeId: "n1", Node: "ubu1"}, nil
+}
+
+func TestCreateQueuedRidesOutTransientAllOfflineBlip(t *testing.T) {
+	prevRetry, prevMax := createRetryDelay, maxCreateRetryDelay
+	createRetryDelay, maxCreateRetryDelay = 5*time.Millisecond, 10*time.Millisecond
+	t.Cleanup(func() { createRetryDelay, maxCreateRetryDelay = prevRetry, prevMax })
+
+	var stderr bytes.Buffer
+	client := &scriptedWorkspaceClient{
+		errs: []error{
+			api.ToConnect(&api.Error{
+				Code:      api.CodeNodesBusy,
+				Message:   "all eligible nodes are currently full (ubu1, ubu2, vultr-ord-b92f); queued at controller, waiting for any to free up",
+				Retryable: true,
+			}),
+			api.ToConnect(&api.Error{
+				Code:      api.CodeWorkerUnreachable,
+				Message:   "no node can take the run: mac is offline; ubu1 is offline; ubu2 is offline; vultr-ord-b92f is offline",
+				Retryable: true,
+			}),
+			api.ToConnect(&api.Error{
+				Code:      api.CodeWorkerUnreachable,
+				Message:   "no node can take the run: mac is offline; ubu1 is offline; ubu2 is offline; vultr-ord-b92f is offline",
+				Retryable: true,
+			}),
+		},
+	}
+	ws, err := createQueuedWithWait(t.Context(), deps{stderr: &stderr}, client, &pb.CreateWorkspaceRequest{
+		SessionId:       "lucky-rabbit",
+		WaitForCapacity: true,
+	}, 0)
+	if err != nil {
+		t.Fatalf("createQueuedWithWait failed across transient all-offline blip: %v", err)
+	}
+	if ws.Id != "ws-recovered" {
+		t.Fatalf("ws.Id = %q, want ws-recovered", ws.Id)
+	}
+	if client.calls != 4 {
+		t.Errorf("calls = %d, want 4", client.calls)
+	}
+	if c := strings.Count(stderr.String(), "waiting for an eligible node to come back online"); c != 1 {
+		t.Errorf("offline notice printed %d times, want 1:\n%s", c, stderr.String())
+	}
+}
+
+func TestCreateQueuedWithWaitRidesOutInitialOfflineAndControllerRestart(t *testing.T) {
+	prevRetry, prevMax := createRetryDelay, maxCreateRetryDelay
+	createRetryDelay, maxCreateRetryDelay = 5*time.Millisecond, 10*time.Millisecond
+	t.Cleanup(func() { createRetryDelay, maxCreateRetryDelay = prevRetry, prevMax })
+
+	var stderr bytes.Buffer
+	client := &scriptedWorkspaceClient{
+		errs: []error{
+			api.ToConnect(&api.Error{
+				Code:      api.CodeWorkerUnreachable,
+				Message:   "no node can take the run: ubu1 is offline; ubu2 is offline",
+				Retryable: true,
+			}),
+			api.ToConnect(&api.Error{
+				Code:      api.CodeControllerUnreachable,
+				Message:   "Network connection lost.",
+				Retryable: true,
+			}),
+		},
+	}
+	ws, err := createQueuedWithWait(t.Context(), deps{stderr: &stderr}, client, &pb.CreateWorkspaceRequest{
+		SessionId:       "lucky-rabbit",
+		WaitForCapacity: true,
+	}, 60*time.Minute)
+	if err != nil {
+		t.Fatalf("createQueuedWithWait(--wait 60m) failed on transient offline + controller restart: %v", err)
+	}
+	if ws.Id != "ws-recovered" {
+		t.Fatalf("ws.Id = %q, want ws-recovered", ws.Id)
+	}
+	if client.calls != 3 {
+		t.Errorf("calls = %d, want 3", client.calls)
+	}
+}
+
+func TestCreateQueuedWithWaitFailsFastOnPermanentMismatch(t *testing.T) {
+	prevRetry, prevMax := createRetryDelay, maxCreateRetryDelay
+	createRetryDelay, maxCreateRetryDelay = 5*time.Millisecond, 10*time.Millisecond
+	t.Cleanup(func() { createRetryDelay, maxCreateRetryDelay = prevRetry, prevMax })
+
+	var stderr bytes.Buffer
+	client := &scriptedWorkspaceClient{
+		errs: []error{
+			api.ToConnect(&api.Error{
+				Code:      api.CodeInvalidArgs,
+				Message:   "no node can take the run: ubu1 is amd64, not arm64 (--arch)",
+				Retryable: false,
+			}),
+		},
+	}
+	_, err := createQueuedWithWait(t.Context(), deps{stderr: &stderr}, client, &pb.CreateWorkspaceRequest{
+		SessionId:       "bad-arch",
+		WaitForCapacity: true,
+	}, 60*time.Minute)
+	if err == nil {
+		t.Fatal("expected permanent mismatch error, got nil")
+	}
+	if e := api.FromConnect(err); e.Code != api.CodeInvalidArgs {
+		t.Fatalf("error = %+v, want %s", e, api.CodeInvalidArgs)
+	}
+	if client.calls != 1 {
+		t.Errorf("calls = %d, want 1 (fail fast on permanent mismatch)", client.calls)
+	}
+}
+
+func TestCreateQueuedWithoutWaitFailsFastWhenInitiallyOffline(t *testing.T) {
+	var stderr bytes.Buffer
+	client := &scriptedWorkspaceClient{
+		errs: []error{
+			api.ToConnect(&api.Error{
+				Code:      api.CodeWorkerUnreachable,
+				Message:   "no node can take the run: mac is offline",
+				Retryable: true,
+			}),
+		},
+	}
+	_, err := createQueuedWithWait(t.Context(), deps{stderr: &stderr}, client, &pb.CreateWorkspaceRequest{
+		SessionId:       "plain-run",
+		WaitForCapacity: true,
+	}, 0)
+	if err == nil {
+		t.Fatal("expected offline error, got nil")
+	}
+	if e := api.FromConnect(err); e.Code != api.CodeWorkerUnreachable || !e.Retryable {
+		t.Fatalf("error = %+v, want retryable %s", e, api.CodeWorkerUnreachable)
+	}
+	if client.calls != 1 {
+		t.Errorf("calls = %d, want 1 (plain run without --wait fails immediately when initially offline)", client.calls)
+	}
+}
