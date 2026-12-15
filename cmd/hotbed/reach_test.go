@@ -672,3 +672,38 @@ func TestCreateQueuedWithoutWaitFailsFastWhenInitiallyOffline(t *testing.T) {
 		t.Errorf("calls = %d, want 1 (plain run without --wait fails immediately when initially offline)", client.calls)
 	}
 }
+
+func TestQueuedForkAcrossControllerDeploy(t *testing.T) {
+	prev := createRetryDelay
+	createRetryDelay = time.Millisecond
+	t.Cleanup(func() { createRetryDelay = prev })
+
+	// The edge can wrap a lost controller connection in INTERNAL ErrorInfo
+	// instead of returning a bare transport error (#17850).
+	busy := api.ToConnect(api.Errorf(api.CodeNodesBusy, "queued"))
+	for _, tc := range []struct {
+		name    string
+		code    api.Code
+		message string
+		retry   bool
+	}{
+		{"deploy", api.CodeInternal, "Network connection lost.", true},
+		{"application error", api.CodeInternal, "setup failed: Network connection lost.", false},
+		{"permanent", api.CodeInvalidArgs, "Network connection lost.", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			failure := api.ToConnect(api.Errorf(tc.code, "%s", tc.message))
+			client := &scriptedWorkspaceClient{errs: []error{busy, failure}}
+			ws, err := createQueuedWithWait(t.Context(), deps{}, client, &pb.CreateWorkspaceRequest{
+				WaitForCapacity: true, Throwaway: true,
+			}, 90*time.Minute)
+			if tc.retry {
+				if err != nil || ws.GetId() != "ws-recovered" || client.calls != 3 {
+					t.Fatalf("queued fork lost after deploy: workspace %v, err %v, calls %d", ws, err, client.calls)
+				}
+			} else if err != failure || client.calls != 2 {
+				t.Fatalf("want original failure after two calls, got %v after %d", err, client.calls)
+			}
+		})
+	}
+}

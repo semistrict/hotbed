@@ -271,7 +271,11 @@ func createQueuedWithWait(ctx context.Context, d deps, ws hotbedv1connect.Worksp
 		// CONTROLLER_UNREACHABLE) while time remains (#17500). Permanent
 		// mismatches return non-retryable INVALID_ARGS and still fail at once.
 		retryOffline := queueWait >= 0 && ae.Retryable && ae.Code == api.CodeWorkerUnreachable && (saidBusy || queueWait > 0)
-		retryController := queueWait >= 0 && ae.Retryable && ae.Code == api.CodeControllerUnreachable &&
+		// A deploy can surface as INTERNAL ErrorInfo, which takes precedence
+		// over FromConnect's bare transport error detection (#17850). Only
+		// recognize the edge's exact disconnect while waiting for placement.
+		lostQueue := saidBusy && ae.Code == api.CodeInternal && ae.Message == "Network connection lost."
+		retryController := queueWait >= 0 && (lostQueue || (ae.Retryable && ae.Code == api.CodeControllerUnreachable)) &&
 			connect.CodeOf(err) != connect.CodeDeadlineExceeded &&
 			(saidBusy || queueWait > 0 || d.rideOut > 0)
 		if retryOffline || retryController {
