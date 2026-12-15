@@ -957,7 +957,7 @@ func (e *Engine) observe(ctx context.Context, c *command, st unit.State, sampled
 	switch {
 	case st.MemoryUse != nil:
 		c.rec.PeakMemoryBytes = max(c.rec.PeakMemoryBytes, st.MemoryAnon)
-	case hasMem:
+	case hasMem && mem.Anon > 0:
 		c.rec.PeakMemoryBytes = max(c.rec.PeakMemoryBytes, mem.Anon)
 	case st.Memory > 0:
 		c.rec.PeakMemoryBytes = max(c.rec.PeakMemoryBytes, st.Memory)
