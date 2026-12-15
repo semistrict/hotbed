@@ -24,7 +24,17 @@ export interface CachedRelease {
 	buildNumber: number;
 	tag: string;
 	fetchedAt: number;
-	assets: Record<string, { sha256: string; downloadUrl: string; apiUrl: string }>;
+	assets: Record<
+		string,
+		{
+			sha256: string;
+			downloadUrl: string;
+			apiUrl: string;
+			// Test binaries have no upstream. Keep them with their metadata so
+			// a cold Durable Object can still serve the build it advertises (#17793).
+			mockContentBase64?: string;
+		}
+	>;
 }
 
 export interface BuildsEnv {
@@ -238,7 +248,6 @@ export class BuildDistributor {
 	private controllerBuildOverride?: number;
 	private controllerCommitOverride?: string;
 	private controllerSha256SumsOverride?: string;
-	private mockAssets = new Map<string, Uint8Array>();
 	// Only the resolved release and the last failure time live on the instance:
 	// an in-flight fetch Promise shared across concurrent DO requests makes
 	// workerd throw when another request awaits it (cf-controller/AGENTS.md).
@@ -265,18 +274,17 @@ export class BuildDistributor {
 		this.lastFailedAt = 0;
 		if (cfg.clearBuild) {
 			this.memCache = null;
-			this.mockAssets.clear();
 			this.kv.set(RELEASE_CACHE_KEY, "");
 		}
 		if (cfg.mockBuild) {
-			this.mockAssets.clear();
 			const assets: CachedRelease["assets"] = {};
 			for (const [name, a] of Object.entries(cfg.mockBuild.assets)) {
-				const bin = atob(a.contentBase64);
-				const bytes = new Uint8Array(bin.length);
-				for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-				this.mockAssets.set(`${cfg.mockBuild.number}/${name}`, bytes);
-				assets[name] = { sha256: a.sha256, downloadUrl: a.downloadUrl ?? "", apiUrl: "" };
+				assets[name] = {
+					sha256: a.sha256,
+					downloadUrl: a.downloadUrl ?? "",
+					apiUrl: "",
+					mockContentBase64: a.contentBase64,
+				};
 			}
 			const rel: CachedRelease = {
 				buildNumber: cfg.mockBuild.number,
@@ -685,8 +693,8 @@ export class BuildDistributor {
 			);
 		}
 		const asset = rel.assets[name];
-		const mockBytes = this.mockAssets.get(`${buildNum}/${name}`);
-		if (mockBytes) {
+		if (asset.mockContentBase64 !== undefined) {
+			const mockBytes = Uint8Array.from(atob(asset.mockContentBase64), (c) => c.charCodeAt(0));
 			return new Response(method === "HEAD" ? null : mockBytes, {
 				status: 200,
 				headers: {

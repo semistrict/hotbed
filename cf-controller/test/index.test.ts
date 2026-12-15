@@ -1888,16 +1888,41 @@ jobs:
 });
 
 describe("BuildDistributor pinned controller version and placement semantics", () => {
-	it("knows its own compiled/configured version, emits direct GitHub downloadUrl, and ignores stale SQLite cache", async () => {
-		const { BuildDistributor } = await import("../src/builds.ts");
-		const { buildCandidates, chooseCandidate } = await import("../src/placement.ts");
+	function releaseStore() {
 		const kvData = new Map<string, string>();
-		const kv = {
+		return {
 			get: (k: string) => kvData.get(k) ?? null,
 			set: (k: string, v: string) => {
 				kvData.set(k, v);
 			},
 		};
+	}
+
+	it("serves mock binaries after a cold controller restart", async () => {
+		const { BuildDistributor } = await import("../src/builds.ts");
+		const kv = releaseStore();
+		const name = "hotbed-linux-amd64";
+		const initial = new BuildDistributor({}, kv);
+		initial.setTestConfig({
+			mockBuild: {
+				number: 7,
+				assets: { [name]: { sha256: "a".repeat(64), contentBase64: "AP8=" } },
+			},
+		});
+		// A new DO has only SQLite state, without the harness's in-memory overrides.
+		const restarted = new BuildDistributor({}, kv);
+		expect(restarted.currentBuildNumber()).toBe(7);
+		const response = await restarted.serveAsset(7, name);
+		expect(response.status).toBe(200);
+		expect(new Uint8Array(await response.arrayBuffer())).toEqual(new Uint8Array([0, 255]));
+		restarted.setTestConfig({ clearBuild: true });
+		expect((await new BuildDistributor({}, kv).serveAsset(7, name)).status).toBe(404);
+	});
+
+	it("knows its own compiled/configured version, emits direct GitHub downloadUrl, and ignores stale SQLite cache", async () => {
+		const { BuildDistributor } = await import("../src/builds.ts");
+		const { buildCandidates, chooseCandidate } = await import("../src/placement.ts");
+		const kv = releaseStore();
 		// Seed a stale SQLite cache from an older build 170.
 		kv.set(
 			"github_latest_release",
