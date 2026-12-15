@@ -11,11 +11,14 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	cladefsdv1 "github.com/semistrict/cladefs/go/cladefsd/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/semistrict/hotbed/internal/api"
@@ -2213,4 +2216,55 @@ func TestAutoPromoteSkipsNearlyFullWorkDisk(t *testing.T) {
 		t.Fatalf("bloated 238/256 GiB workspace scheduled auto-promote: checking=%v pending=%v", promoteChecking, capturePending)
 	}
 	_ = ctx
+}
+
+// A stale controller advertisement can outlive the worker that built it.
+// Only the first workspace should attempt to fork the missing version.
+func TestMissingCaptureSkippedAcrossWorkspaceRequests(t *testing.T) {
+	ctx := t.Context()
+	api := newStrictVMCladefsClient()
+	var attempts atomic.Int32
+	api.forkHook = func(_ context.Context, req *cladefsdv1.ForkCellRequest) error {
+		if req.GetCell() == 555 {
+			attempts.Add(1)
+			return status.Error(codes.NotFound, "Errno(ENOENT)")
+		}
+		return nil
+	}
+	vmb, _ := newTestVMBackend(t, api, newFakeVMLauncher())
+	dir := t.TempDir()
+	eng, err := NewEngine(ctx, EngineConfig{
+		Dir: dir, NodeID: "node-1", Host: "node-1",
+		Store: &fake.Store{Root: filepath.Join(dir, "volumes")}, Units: &fake.Units{}, System: fake.NewSystem(),
+		VM: vmb, Runtime: vmb.Runtime(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { eng.Close() })
+	key := vmb.baseKeyFor(eng.cfg.BaseSpec)
+	vmb.imagesMu.Lock()
+	vmb.baseImages[key] = cladefs.CellRef{Tenant: vmb.tenantID(), Cell: 99, Version: 1}
+	vmb.imagesMu.Unlock()
+	go eng.Run(ctx)
+	shared := &pb.SharedBase{
+		Cell:    &pb.CladefsCell{Tenant: vmb.tenantID(), Cell: 555, Version: 3, BaseId: "demo-vm-cap-gone", Project: "demo", Runtime: "vm"},
+		BaseKey: key, AutoCaptured: true,
+	}
+	for _, id := range []string{"lostcap1", "lostcap2"} {
+		_, err := eng.CreateWorkspace(ctx, &pb.CreateWorkspaceRequest{
+			Id: id, SessionId: "s", Agent: "a", Repo: "demo", SyncDir: "/local/demo", Runtime: "vm",
+			Project: &pb.HostedProject{Name: "demo"}, SharedBase: shared,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		eventuallyTrue(t, "workspace ready from OS image", func() bool {
+			ws, err := eng.Workspace(id)
+			return err == nil && ws.State == pb.WorkspaceState_WORKSPACE_STATE_IDLE && ws.BaseId == "baseimage-"+key
+		})
+	}
+	if got := attempts.Load(); got != 1 {
+		t.Fatalf("forked missing capture %d times, want once", got)
+	}
 }

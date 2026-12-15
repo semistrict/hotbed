@@ -1137,6 +1137,17 @@ func (b *VMBackend) abandonPreparedVM(ctx context.Context, wsID string) error {
 	return nil
 }
 
+// Only a missing fork source invalidates a project base. A later ENOENT
+// during boot or capture setup says nothing about the source version.
+type workspaceForkError struct{ error }
+
+func (e *workspaceForkError) Unwrap() error { return e.error }
+
+func missingWorkspaceBase(err error) bool {
+	var fork *workspaceForkError
+	return errors.As(err, &fork) && cladefs.IsGone(fork.error)
+}
+
 // PrepareWorkspace forks a workspace cell from baseRef and boots its microVM.
 // Unless captureBase is true, the fork is ephemeral: reads come from the
 // bucket through the local part cache while writes stay strictly local (0
@@ -1186,7 +1197,7 @@ func (b *VMBackend) PrepareWorkspaceWithBoot(ctx context.Context, wsID string, b
 	wsRef, err := b.currentStore().ForkVersion(forkCtx, baseRef, !captureBase)
 	forkCancel()
 	if err != nil {
-		return nil, fmt.Errorf("fork cladefs workspace %s: %w", wsID, err)
+		return nil, &workspaceForkError{fmt.Errorf("fork cladefs workspace %s: %w", wsID, err)}
 	}
 	if captureBase {
 		if err := b.currentStore().SyncCell(ctx, wsRef.Tenant, wsRef.Cell); err != nil {

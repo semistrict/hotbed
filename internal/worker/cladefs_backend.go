@@ -1584,8 +1584,7 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 	// must have run.
 	withKnown := clone(p)
 	withKnown.Steps = append(withKnown.Steps, known.Steps...)
-	held, heldFresh := b.heldBases().get(p.Name)
-	shared := sharedProjectBase(req.GetSharedBase(), b.tenantID())
+	held, shared, heldFresh := b.heldBases().candidates(p.Name, req.GetSharedBase(), b.tenantID())
 	var projBase *projectBase
 	if customBaseImage == "" {
 		projBase = pickAutoCaptureBase(held, shared, req.GetFresh(), heldFresh, withKnown, baseKey)
@@ -1739,7 +1738,7 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 					} else {
 						err = ierr
 					}
-				} else if err != nil && projBase != nil && cladefs.IsGone(err) {
+				} else if err != nil && projBase != nil && missingWorkspaceBase(err) {
 					b.heldBases().forget(p.Name, projBase.Ref)
 					projBase = nil
 					baseSetupHash = ""
@@ -1813,7 +1812,7 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 				if err == nil && preserveCapture {
 					b.SetPreserveCaptureCell(req.Id, true)
 				}
-				if cladefs.IsGone(err) {
+				if missingWorkspaceBase(err) {
 					b.heldBases().forget(p.Name, projBase.Ref)
 				}
 			}

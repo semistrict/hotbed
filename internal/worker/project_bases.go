@@ -215,12 +215,13 @@ func pickBase(held, shared *projectBase, fresh bool, p *pb.HostedProject, baseKe
 // handed out here, and keeps them in its cache directory across restarts. The
 // zero value holds nothing and keeps nothing on disk.
 type heldBases struct {
-	mu    sync.Mutex
-	dir   string                  // cache directory, a project-<name>.json each
-	bases map[string]*projectBase // project -> base
+	missing map[baseVersion]bool // immutable versions this store could not fork
+	mu      sync.Mutex
+	dir     string                  // cache directory, a project-<name>.json each
+	bases   map[string]*projectBase // project -> base
 	// Projects whose held base this node built since a heartbeat last told
 	// the controller of it: newer than any the controller hands out.
-	fresh   map[string]bool
+	fresh    map[string]bool
 	retired  []*pb.CladefsCell  // deleted as the controller asked, not yet reported
 	deletes  *bucketCellDeletes // paces those deletes; shared with the baseRetirer
 	building map[string]string  // project -> baseID currently being built under locks[project]
@@ -346,11 +347,41 @@ func (h *heldBases) hold(project string, b *projectBase, built, upToDate bool) *
 	return b.clone()
 }
 
-// forget stops holding project's base if it is ref: its cell is gone.
+type baseVersion struct {
+	tenant, cell, version uint64
+}
+
+func versionOf(ref cladefs.CellRef) baseVersion {
+	return baseVersion{ref.Tenant, ref.Cell, ref.Version}
+}
+
+// candidates filters both paths through the same missing-version set. The
+// controller can keep advertising a retired node's capture, even in the
+// request that falls through from a failed fast fork to a freshen.
+func (h *heldBases) candidates(project string, sb *pb.SharedBase, tenant uint64) (held, shared *projectBase, fresh bool) {
+	shared = sharedProjectBase(sb, tenant)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if shared != nil && h.missing[versionOf(shared.Ref)] {
+		shared = nil
+	}
+	held = h.bases[project]
+	if held != nil && h.missing[versionOf(held.Ref)] {
+		held = nil
+	}
+	return held.clone(), shared, held != nil && h.fresh[project]
+}
+
+// A remote version can fail before we ever hold it. A late failure must
+// leave a newer version of the same cell alone.
 func (h *heldBases) forget(project string, ref cladefs.CellRef) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if cur := h.bases[project]; cur == nil || cur.Ref.Tenant != ref.Tenant || cur.Ref.Cell != ref.Cell {
+	if h.missing == nil {
+		h.missing = make(map[baseVersion]bool)
+	}
+	h.missing[versionOf(ref)] = true
+	if cur := h.bases[project]; cur == nil || versionOf(cur.Ref) != versionOf(ref) {
 		return
 	}
 	delete(h.bases, project)
@@ -369,7 +400,7 @@ func (h *heldBases) forget(project string, ref cladefs.CellRef) {
 func (h *heldBases) forgetAll() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.bases, h.fresh, h.retired = nil, nil, nil
+	h.bases, h.fresh, h.retired, h.missing = nil, nil, nil, nil
 }
 
 func (h *heldBases) saveLocked(project string, b *projectBase) {
@@ -631,9 +662,8 @@ func (h *heldBases) ensureOnce(ctx context.Context, r baseRequest) (ensureBaseRe
 	p := r.project
 	name := p.GetName()
 	setupHash := projectSetupHash(p)
-	shared := sharedProjectBase(r.shared, r.tenant)
 	pick := func() *projectBase {
-		held, fresh := h.get(name)
+		held, shared, fresh := h.candidates(name, r.shared, r.tenant)
 		return pickBase(held, shared, fresh, p, r.baseKey, r.recipe)
 	}
 	handOut := func(b *projectBase, note string, deferBackground bool) (ensureBaseResult, error) {

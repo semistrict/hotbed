@@ -378,3 +378,44 @@ func TestRetireBacksOffACellThatWillNotDelete(t *testing.T) {
 		t.Fatalf("deletes after giving up = %d", len(api.deleteReqs))
 	}
 }
+
+func TestMissingSharedVersionCannotBeReadopted(t *testing.T) {
+	p := demoProject()
+	source := newSharingNode(t, 100)
+	gone := source.ensure(t, p, "c1", nil)
+	shared := source.heartbeat(t)
+	for _, held := range []bool{false, true} {
+		n := newSharingNode(t, 200)
+		if held {
+			n.ensure(t, p, "c1", shared)
+		}
+		// The fast fork failed. The slow path gets the same controller
+		// request, even when the worker never held this remote base.
+		n.b.heldBases().forget(p.Name, gone.Ref)
+		got := n.ensure(t, p, "c1", shared)
+		if got.Ref.Cell == gone.Ref.Cell || len(n.builds) != 1 {
+			t.Errorf("held=%v: selected %v after missing fork, want a rebuild", held, got.Ref)
+		}
+	}
+}
+
+func TestMissingVersionPreservesNewerHeldVersion(t *testing.T) {
+	p := demoProject()
+	n := newSharingNode(t, 100)
+	current := n.ensure(t, p, "c1", nil)
+	old := current.Ref
+	old.Version--
+	n.b.heldBases().forget(p.Name, old)
+	if got := n.heartbeat(t).GetCell().GetVersion(); got != current.Ref.Version {
+		t.Fatalf("held version = %d, want %d", got, current.Ref.Version)
+	}
+}
+
+func TestMissingWorkspaceBaseRequiresDefinitiveForkFailure(t *testing.T) {
+	if missingWorkspaceBase(status.Error(codes.NotFound, "boot file missing")) {
+		t.Fatal("boot failure invalidated the base")
+	}
+	if missingWorkspaceBase(&workspaceForkError{status.Error(codes.Unavailable, "daemon restarting")}) {
+		t.Fatal("transient fork failure invalidated the base")
+	}
+}
