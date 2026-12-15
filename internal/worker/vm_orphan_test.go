@@ -749,14 +749,21 @@ func TestEngineRestartBootsSavedVMWorkspaceOnItsCell(t *testing.T) {
 	}
 	t.Cleanup(func() { e2.Close() })
 
+	// Each default guest can consume the entire host budget (#16823).
+	// Verify every saved cell and release its RAM before booting the next.
 	for id := range kept {
-		t.Cleanup(func() { _ = vmb.mgr.Stop(context.Background(), id, true) })
-		if _, err := vmb.EnsureVM(ctx, id, unit.VMBoot{}); err != nil {
+		bootCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		_, err := vmb.EnsureVM(bootCtx, id, unit.VMBoot{})
+		cancel()
+		if err != nil {
 			t.Errorf("EnsureVM %s after restart: %v", id, err)
 			continue
 		}
 		if got, want := vmb.mgr.Get(id).CellPath, cladefs.FormatCellID(1, cells[id]); got != want {
 			t.Errorf("%s booted on cell %q, want the saved %q", id, got, want)
+		}
+		if err := vmb.mgr.Stop(ctx, id, true); err != nil {
+			t.Fatalf("stop %s after checking its saved cell: %v", id, err)
 		}
 		if !api.cells[cells[id]] {
 			t.Errorf("restart deleted %s's cell", id)
