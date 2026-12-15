@@ -42,7 +42,9 @@ jobs:
       - name: Vet
         run: go vet ./...
       - name: Test
-        run: go test -race -skip '^TestSimulation$' ./...
+        # Each parallel CLI test can start a controller. Bound both packages
+        # and tests on high-core runners so they leave time for local RPCs.
+        run: go test -race -timeout 20m -parallel 4 -p 4 -skip '^TestSimulation$' ./...
       - name: Simulation
         run: HOTBED_SIM_STEPS=120 go test -race -count=1 -run '^TestSimulation$' ./cmd/hotbed
 
