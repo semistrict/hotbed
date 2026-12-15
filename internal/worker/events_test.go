@@ -131,6 +131,14 @@ func TestEveryChangeIsAnEvent(t *testing.T) {
 			id := c.Command.Command.Id
 			if c.Command.Command.Kind == "freshen" {
 				freshen, id = id, "freshen"
+				// Slow git fetches publish intermediate progress and a clear.
+				// Both must be inside the admitted command's lifetime.
+				if c.Command.What == "progress" {
+					if !slices.Equal(whats["command freshen"], []string{"queued", "admitted"}) || c.Command.Finished != nil {
+						t.Fatalf("freshen progress outside execution: %v after %v", c.Command, whats)
+					}
+					continue
+				}
 			}
 			whats["command "+id] = append(whats["command "+id], c.Command.What)
 			ended := c.Command.What == "exited" || c.Command.What == "cancelled"
