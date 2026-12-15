@@ -338,20 +338,24 @@ func (e *Engine) retireVMs(ctx context.Context) {
 			e.retireOneVM(retireCtx, w, wsID, why, forCapture, vmUp)
 		})
 		if !started {
-			w.vmRetiring = false
-		}
-		e.mu.Unlock()
-		if !started {
-			w.vm.Unlock()
+			w.finishRetirementLocked()
+			e.mu.Unlock()
 			return
 		}
+		e.mu.Unlock()
 	}
+}
+
+// Release the exclusive lock before publishing completion under e.mu.
+// Otherwise admission can observe an idle VM but fail its TryLock (#17201).
+func (w *workspace) finishRetirementLocked() {
+	w.vm.Unlock()
+	w.vmRetiring = false
 }
 
 // retireOneVM tears down a single workspace VM in the background while holding
 // w.vm exclusively, then clears w.vmRetiring and wakes Engine.step().
 func (e *Engine) retireOneVM(ctx context.Context, w *workspace, wsID, why string, forCapture bool, vmUp func(string) bool) {
-	defer w.vm.Unlock()
 	stopTimeout := 30 * time.Second
 	if forCapture {
 		// Allow full guest /work ownership normalization + syscall.Sync()
@@ -383,7 +387,7 @@ func (e *Engine) retireOneVM(ctx context.Context, w *workspace, wsID, why string
 		// Until it stops, at least give back the RAM it holds.
 		e.guest.reclaimIdleVM(ctx, wsID)
 		e.mu.Lock()
-		w.vmRetiring = false
+		w.finishRetirementLocked()
 		w.vmRetryAt = e.now().Add(time.Minute)
 		e.mu.Unlock()
 		e.stepSoon()
@@ -391,7 +395,7 @@ func (e *Engine) retireOneVM(ctx context.Context, w *workspace, wsID, why string
 	}
 	e.guest.forgetVMCgroup(wsID)
 	e.mu.Lock()
-	w.vmRetiring = false
+	w.finishRetirementLocked()
 	w.vmUsed, w.vmMeasured, w.vmBoot = false, false, unit.VMBoot{}
 	w.vmRetryAt = time.Time{}
 	if forCapture && teardownErr != nil {

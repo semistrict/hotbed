@@ -646,6 +646,16 @@ func TestMeasuredVMStopsBeforeAnotherMeasurement(t *testing.T) {
 	*now = now.Add(61 * time.Second)
 	eng.step(ctx)
 	waitForVMRetireIdle(t, eng)
+	eng.mu.Lock()
+	for _, id := range []string{"ws-a", "ws-b"} {
+		w := eng.workspaces[id]
+		if !w.vm.TryLock() {
+			t.Errorf("%s still locked after retirement was reported complete", id)
+		} else {
+			w.vm.Unlock()
+		}
+	}
+	eng.mu.Unlock()
 	eng.step(ctx)
 	resolver.mu.Lock()
 	stops := resolver.stopCount["ws-a"]
