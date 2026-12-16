@@ -132,7 +132,13 @@ import type {
 	CIWorkflowRow,
 } from "../store/ci.ts";
 import { resolveGitHubApiToken } from "./gitauth.ts";
-import { MAX_QUEUE_WAIT_MS, type WorkspaceHelpers } from "./workspaces.ts";
+import type { WorkspaceHelpers } from "./workspaces.ts";
+
+// Capacity can disappear between placement and worker admission. CI cannot
+// pass --queue-limit, and a busy build wave can outlast the 15m default
+// (#18604). Bound that wait separately from the workflow execution timeout.
+const CI_QUEUE_LIMIT_SECONDS = 60 * 60;
+const CI_QUEUE_BACKSTOP_MS = (CI_QUEUE_LIMIT_SECONDS + 60) * 1000;
 
 const RESULT_MARKER = "::hotbed-ci-result::";
 const DEFAULT_TTL_MS = DEFAULT_CI_TTL_DAYS * 86_400_000;
@@ -1598,7 +1604,7 @@ export function createCIService(
 				],
 				// Soaks and I/O-bound tests can hold memory while waiting for minutes.
 				// settleRun enforces timeout-minutes even if the runner hangs (#17956).
-				limits: { keepIdle: true },
+				limits: { keepIdle: true, queueLimitSeconds: BigInt(CI_QUEUE_LIMIT_SECONDS) },
 				description: `ci:${run.workflowName}/${job.name}`,
 				attached: false,
 				tty: TtyMode.OFF,
@@ -1986,14 +1992,15 @@ export function createCIService(
 					getPlan()?.jobs.get(job.jobKey)?.timeoutMinutes ?? DEFAULT_CI_JOB_TIMEOUT_MINUTES;
 				const deadlineMs = timeoutMin * 60_000 + 60_000;
 				if (job.startedAt > 0 && nowMs - job.startedAt >= deadlineMs) {
-					// Dispatch includes workspace preparation. Only consult the worker
-					// view once the earliest possible execution deadline passes (#18579).
-					// Missing reports retain the original backstop for lost commands.
+					// Keep the original execution backstop for missing reports and
+					// long jobs. Only the worker can discount setup and base waits
+					// from its capacity clock (#18579, #18604).
 					const cmd = ws.viewCommandById(job.commandId);
 					let reason = `job exceeded timeout-minutes (${timeoutMin}m)`;
 					if (cmd?.state === CommandState.QUEUED && !cmd.startedAt) {
 						// Bound stale queue reports even if the worker stops responding.
-						if (nowMs - job.startedAt < MAX_QUEUE_WAIT_MS + 60_000) continue;
+						const queuedAt = cmd.queuedAt ? Number(cmd.queuedAt) : job.startedAt;
+						if (nowMs - queuedAt < CI_QUEUE_BACKSTOP_MS) continue;
 						reason = `job timed out before execution: ${cmd.reason || "waiting for worker capacity"}`;
 					} else if (cmd?.startedAt && nowMs - Number(cmd.startedAt) < deadlineMs) {
 						continue;

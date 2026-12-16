@@ -364,7 +364,7 @@ describe("CI settlement output EOF barrier, SHA recording, and skipped jobs (#16
 	}
 
 	function makeSettleHarness(opts: {
-		command?: { state: CommandState; startedAt?: bigint; reason: string };
+		command?: { state: CommandState; queuedAt?: bigint; startedAt?: bigint; reason: string };
 		nowMs: number;
 		run: CIRunRow;
 		jobs: CIJobRow[];
@@ -792,7 +792,11 @@ describe("CI settlement output EOF barrier, SHA recording, and skipped jobs (#16
 	it("gives a queued job its full execution budget and diagnoses a stuck queue (#18579)", async () => {
 		const job = baseJob({ startedAt: 1000 });
 		const minute = 60_000;
-		const command = { state: CommandState.QUEUED, reason: "waiting for host memory" };
+		const command = {
+			state: CommandState.QUEUED,
+			queuedAt: BigInt(job.startedAt + 2 * minute),
+			reason: "waiting for host memory",
+		};
 		const opts = {
 			command,
 			nowMs: job.startedAt + 6 * minute,
@@ -806,9 +810,23 @@ describe("CI settlement output EOF barrier, SHA recording, and skipped jobs (#16
 		const stuck = makeSettleHarness(opts);
 		await stuck.runner.settleCI();
 		expect(stuck.stops).toEqual([]);
-		stuck.setNow(job.startedAt + 16 * minute);
+		// Workspace preparation precedes worker enqueue. Even a five-minute
+		// job gets the full CI capacity wait plus reporting grace (#18604).
+		stuck.setNow(Number(command.queuedAt) + 61 * minute - 1);
+		await stuck.runner.settleCI();
+		expect(stuck.stops).toEqual([]);
+		stuck.setNow(Number(command.queuedAt) + 61 * minute);
 		await stuck.runner.settleCI();
 		expect(stuck.stopReasons).toEqual([expect.stringContaining("waiting for host memory")]);
+
+		// The worker excludes setup waits. A longer job must retain its
+		// original controller backstop even after an hour in the queue.
+		const long = makeSettleHarness({ ...opts, run: baseRun(), nowMs: job.startedAt + 63 * minute });
+		await long.runner.settleCI();
+		expect(long.stops).toEqual([]);
+		long.setNow(job.startedAt + 361 * minute);
+		await long.runner.settleCI();
+		expect(long.stops).toEqual([job.commandId]);
 
 		const startedAt = opts.nowMs - 1000;
 		const running = makeSettleHarness({
@@ -1458,6 +1476,7 @@ describe("CI multi-run fairness & global concurrency", () => {
 
 			// A long I/O wait must not cancel CI before its job deadline (#17956).
 			expect(commands.map((cmd) => cmd.limits?.keepIdle)).toEqual([true, true, true]);
+			expect(commands.map((cmd) => cmd.limits?.queueLimitSeconds)).toEqual([3600n, 3600n, 3600n]);
 			const bytes = BigInt(expected) << 30n;
 			expect(createdPlacements[0]).toMatchObject({
 				memoryEstimateBytes: bytes,
