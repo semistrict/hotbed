@@ -22,6 +22,9 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
+
 	"github.com/semistrict/hotbed/internal/api"
 	"github.com/semistrict/hotbed/internal/cfbundle"
 	"github.com/semistrict/hotbed/internal/fake"
@@ -446,8 +449,20 @@ func bufferUnaryRequestBody(r *http.Request) error {
 	if r.Body == nil || r.Body == http.NoBody || r.ContentLength == 0 {
 		return nil
 	}
-	if r.Header.Get("Upgrade") != "" || strings.HasPrefix(r.Header.Get("Content-Type"), "application/connect+") {
+	if r.Header.Get("Upgrade") != "" {
 		return nil
+	}
+	// Connect frames both request and response when either direction streams.
+	// For server streams the sole request can still be buffered. Otherwise
+	// writeLoop can close the upstream connection mid-response while flushing
+	// the chunk terminator. Leave unknown and client-streaming calls alone.
+	if strings.HasPrefix(r.Header.Get("Content-Type"), "application/connect+") {
+		name := strings.ReplaceAll(strings.TrimPrefix(r.URL.Path, "/"), "/", ".")
+		desc, _ := protoregistry.GlobalFiles.FindDescriptorByName(protoreflect.FullName(name))
+		method, ok := desc.(protoreflect.MethodDescriptor)
+		if !ok || method.IsStreamingClient() {
+			return nil
+		}
 	}
 	if r.ContentLength > maxBytes {
 		return nil
@@ -777,10 +792,27 @@ func TestBufferUnaryRequestBody(t *testing.T) {
 		t.Fatalf("body = %q, want %q", got, `{"sessionId":"no-such"}`)
 	}
 
-	// Connect streaming requests must not be buffered (their body stays open).
-	streamPR, streamPW := io.Pipe()
-	defer streamPW.Close()
-	streamReq := httptest.NewRequest(http.MethodPost, "/hotbed.v1.WorkspaceService/Follow", streamPR)
+	// Connect uses the same content type when only the response streams.
+	// The caller closes its single request before reading the first reply.
+	for _, path := range []string{hotbedv1connect.WorkspaceServiceTraceCommandProcedure, hotbedv1connect.WorkspaceServiceSampleCommandProcedure} {
+		body := []byte{0, 0, 0, 0, 1, 42}
+		r := httptest.NewRequest(http.MethodPost, path, io.NopCloser(bytes.NewReader(body)))
+		r.Header.Set("Content-Type", "application/connect+proto")
+		r.TransferEncoding = []string{"chunked"}
+		if err := bufferUnaryRequestBody(r); err != nil {
+			t.Fatal(err)
+		}
+		if r.ContentLength != int64(len(body)) || len(r.TransferEncoding) != 0 || r.GetBody == nil {
+			t.Fatalf("%s: single request still chunked", path)
+		}
+		got, err := io.ReadAll(r.Body)
+		if err != nil || !bytes.Equal(got, body) {
+			t.Fatalf("%s: body %x, err %v", path, got, err)
+		}
+	}
+	// Client streams stay open while the receiver starts to consume them.
+	streamPR := io.NopCloser(strings.NewReader("pending"))
+	streamReq := httptest.NewRequest(http.MethodPost, hotbedv1connect.WorkspaceServiceSyncProcedure, streamPR)
 	streamReq.Header.Set("Content-Type", "application/connect+proto")
 	streamReq.ContentLength = -1
 	if err := bufferUnaryRequestBody(streamReq); err != nil {
@@ -788,5 +820,8 @@ func TestBufferUnaryRequestBody(t *testing.T) {
 	}
 	if streamReq.Body != streamPR {
 		t.Fatal("streaming request body was unexpectedly replaced")
+	}
+	if remaining, err := io.ReadAll(streamPR); err != nil || string(remaining) != "pending" {
+		t.Fatalf("stream consumed by proxy: remaining %q, err %v", remaining, err)
 	}
 }
