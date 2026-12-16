@@ -283,7 +283,8 @@ workers keep running meanwhile, and what happened reaches `poll` once the contro
   `kind="server"` command is running in a non-measurement VM, short helper commands (whose VM size
   matches or is unspecified) run concurrently inside the same live VM without tearing it down when
   they exit. `--vm-cpus N` and `--vm-mem 16G` optionally override the VM's size (and filter
-  placement to nodes that have at least that much); they size the VM only, and the node reserves
+  placement to nodes that have at least that much). Automatic setup steps triggered by that run
+  inherit its explicit VM size. These flags size the VM only, and the node reserves
   nothing for them. These flags send the run to a vm-runtime node. **Don't cap build parallelism**
   (`CARGO_BUILD_JOBS`, `make -j`, `CLADEFS_GUEST_KERNEL_JOBS`): the workspace VM already bounds
   parallelism to its vCPUs, and manual caps leave multi-vCPU VMs underutilized.

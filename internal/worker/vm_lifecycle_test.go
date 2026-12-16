@@ -1568,3 +1568,50 @@ func TestSlowRetireVMDoesNotBlockStepForOtherWorkspaces(t *testing.T) {
 	close(release)
 	waitForCommandState(t, eng, cSlow.Id, succeeded)
 }
+
+// Automatic setup boots separately from the command that requested it (#17883).
+func TestAutomaticSetupVMSize(t *testing.T) {
+	for _, path := range []string{"sync", "catch-up"} {
+		t.Run(path, func(t *testing.T) {
+			eng, resolver, _, now := newLifecycleTestEngine(t)
+			const id = "ws-auto"
+			seedTestVMWorkspace(t, eng, resolver, id, *now)
+			eng.mu.Lock()
+			ws := eng.workspaces[id].ws()
+			ws.SessionId = "s1"
+			ws.SetupRevision = proto.Int64(1)
+			ws.Repos = []*pb.WorkspaceRepo{{Repo: "app", Tree: "same"}}
+			eng.mu.Unlock()
+			size := &pb.Placement{VmCpus: 2, VmMemoryBytes: 8 << 30, Bench: true}
+			steps := []*pb.Step{{Name: "app/tool", Script: "echo setup", Hash: api.StepHash("echo setup")}}
+			if path == "sync" {
+				_, err := eng.Sync(t.Context(), &pb.SyncHeader{
+					WorkspaceId: id, Repo: "app", Tree: "same", StepsOnly: true, Steps: steps, SetupPlacement: size,
+				}, strings.NewReader(""))
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				_, err := eng.CreateWorkspace(t.Context(), &pb.CreateWorkspaceRequest{
+					Id: id, SessionId: "s1", Resume: true, CatchUpSteps: steps, Placement: size,
+					Project: &pb.HostedProject{Name: "demo", SetupRevision: 2, Steps: steps},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			eng.mu.Lock()
+			defer eng.mu.Unlock()
+			c := eng.commands[eng.workspaces[id].rec.SetupCommand]
+			if c == nil {
+				t.Fatal("no setup queued")
+			}
+			if got := eng.vmBoot(c); got != (unit.VMBoot{VCPUs: 2, MemMiB: 8192}) || c.cmd().Bench {
+				t.Errorf("setup boot = %+v, bench = %v, want 2 CPUs, 8 GiB and no measurement", got, c.cmd().Bench)
+			}
+			if got := eng.reservation(c); got != defaultReservation {
+				t.Errorf("setup reservation = %d, want %d independently of VM size", got, defaultReservation)
+			}
+		})
+	}
+}

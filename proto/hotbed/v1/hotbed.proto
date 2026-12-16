@@ -1899,6 +1899,8 @@ message SyncHeader {
   // request body limit. The controller streams the staged object to the worker
   // and clears this field before forwarding.
   string r2_bundle_id = 12;
+  // Only vm_cpus and vm_memory_bytes apply to setup steps this sync starts.
+  Placement setup_placement = 13;
 }
 
 // SyncSubmodule is a submodule snapshot a sync carries, as a git bundle.

@@ -799,7 +799,11 @@ func (c *runCmd) start(ctx context.Context, d deps, w workerClients, ws *pb.Work
 	if dir != "" {
 		// An attached run waits for the steps its sync brought, saying so;
 		// a detached one is queued behind them.
-		syncedWS, serr := syncSaying(ctx, w, ws, repo, dir, !c.Detach, d.stderr)
+		var setup *pb.Placement
+		if req.VmCpus != 0 || req.VmMemoryBytes != 0 {
+			setup = &pb.Placement{VmCpus: req.VmCpus, VmMemoryBytes: req.VmMemoryBytes}
+		}
+		syncedWS, serr := syncSaying(ctx, w, ws, repo, dir, setup, !c.Detach, d.stderr)
 		if serr != nil {
 			if syncedWS != nil {
 				ws = syncedWS

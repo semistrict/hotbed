@@ -95,7 +95,7 @@ func (c *shellCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 	}
 	if dir != "" {
 		// A shell opens once the steps its sync brought have run.
-		if ws, err = syncSaying(ctx, w, ws, repo, dir, true, d.stderr); err != nil {
+		if ws, err = syncSaying(ctx, w, ws, repo, dir, nil, true, d.stderr); err != nil {
 			return 0, false, err
 		}
 	}

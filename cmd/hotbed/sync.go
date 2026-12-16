@@ -74,7 +74,7 @@ func (c *syncCmd) Exec(ctx context.Context, d deps) (any, error) {
 		if ws, err = waitReady(ctx, w, ws, d.stderr); err != nil {
 			return nil, err
 		}
-		res, err := syncTo(ctx, w, ws, repo, dir)
+		res, err := syncTo(ctx, w, ws, repo, dir, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -116,8 +116,8 @@ func (e *setupCancelledError) Unwrap() error { return e.apiErr }
 // syncSaying syncs dir, a checkout of repo, to ws, saying what it sent and
 // what steps it started, and, if wait, waits for those steps: it returns ws
 // as it is then.
-func syncSaying(ctx context.Context, w workerClients, ws *pb.Workspace, repo, dir string, wait bool, stderr io.Writer) (*pb.Workspace, error) {
-	res, err := syncTo(ctx, w, ws, repo, dir)
+func syncSaying(ctx context.Context, w workerClients, ws *pb.Workspace, repo, dir string, setup *pb.Placement, wait bool, stderr io.Writer) (*pb.Workspace, error) {
+	res, err := syncTo(ctx, w, ws, repo, dir, setup)
 	if err != nil {
 		return nil, err
 	}
@@ -179,7 +179,7 @@ func saySetup(res *pb.SyncResponse, ws *pb.Workspace, stderr io.Writer) {
 // syncTo sends the state of dir, a checkout of repo, to the workspace's
 // checkout of it, with the setup steps it carries, unless that already has
 // exactly this tree.
-func syncTo(ctx context.Context, w workerClients, ws *pb.Workspace, repo, dir string) (*pb.SyncResponse, error) {
+func syncTo(ctx context.Context, w workerClients, ws *pb.Workspace, repo, dir string, setup *pb.Placement) (*pb.SyncResponse, error) {
 	i := slices.IndexFunc(ws.Repos, func(r *pb.WorkspaceRepo) bool { return r.Repo == repo })
 	if i < 0 {
 		return nil, api.Errorf(api.CodeInvalidArgs, "workspace %s of project %s has no checkout of %s", ws.Id, ws.Project, repo).
@@ -199,6 +199,7 @@ func syncTo(ctx context.Context, w workerClients, ws *pb.Workspace, repo, dir st
 	if err != nil {
 		return nil, err
 	}
+	header := &pb.SyncHeader{WorkspaceId: ws.Id, Tree: snap.Tree, Repo: repo, Dir: dir, Steps: steps, SetupPlacement: setup}
 	if snap.Tree == r.Tree {
 		if len(steps) == 0 {
 			return &pb.SyncResponse{WorkspaceId: ws.Id, Head: r.Head, Tree: r.Tree, FilesChanged: r.FilesChanged, Skipped: true}, nil
@@ -206,7 +207,8 @@ func syncTo(ctx context.Context, w workerClients, ws *pb.Workspace, repo, dir st
 		// The workspace has the tree, but maybe not all its steps (ones that
 		// were interrupted there): the steps go alone, without a bundle,
 		// unless its tree changed since it said.
-		res, err := sendSync(ctx, w, &pb.SyncHeader{WorkspaceId: ws.Id, Tree: snap.Tree, Repo: repo, Dir: dir, Steps: steps, StepsOnly: true}, nil)
+		header.StepsOnly = true
+		res, err := sendSync(ctx, w, header, nil)
 		if api.CodeOf(err) != api.CodeConflict {
 			return res, err
 		}
@@ -217,17 +219,11 @@ func syncTo(ctx context.Context, w workerClients, ws *pb.Workspace, repo, dir st
 	if err != nil {
 		return nil, err
 	}
-	header := &pb.SyncHeader{
-		WorkspaceId:      ws.Id,
-		Commit:           br.Commit,
-		Tree:             snap.Tree,
-		Repo:             repo,
-		Dir:              dir,
-		AnchorCommit:     anchorCommit,
-		AnchorCommitTime: anchorTime,
-		HasAnchor:        br.HasAnchor,
-		Steps:            steps,
-	}
+	header.StepsOnly = false
+	header.Commit = br.Commit
+	header.AnchorCommit = anchorCommit
+	header.AnchorCommitTime = anchorTime
+	header.HasAnchor = br.HasAnchor
 	// The submodules' bundles go first, each its size long, then the repo's.
 	var payload [][]byte
 	for _, s := range br.Subs {

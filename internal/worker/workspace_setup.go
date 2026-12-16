@@ -71,16 +71,26 @@ func (e *Engine) resumeWorkspace(req *pb.CreateWorkspaceRequest) (*pb.Workspace,
 	case ws.State != idle || e.workspaceBusy(ws.Id) || e.shellOpenLocked(ws.Id):
 	case w.rec.SetupFailedRevision == target:
 	default:
-		e.startSetupLocked(w, req.CatchUpSteps, target)
+		if err := e.checkSetupSizeLocked(ws.Id, req.Placement); err != nil {
+			e.mu.Unlock()
+			return nil, err
+		}
+		e.startSetupLocked(w, req.CatchUpSteps, target, req.Placement)
 	}
 	e.mu.Unlock()
 	return e.Workspace(req.Id)
 }
 
+func (e *Engine) checkSetupSizeLocked(id string, size *pb.Placement) error {
+	return e.checkVMRequestLocked(&pb.RunCommandRequest{
+		WorkspaceId: id, VmCpus: size.GetVmCpus(), VmMemoryBytes: size.GetVmMemoryBytes(),
+	})
+}
+
 // startSetupLocked queues a command that runs steps in w, which prepares
 // until it ends, bringing w to setup revision revision (0: the steps a sync
 // brought, which move no revision), and returns its ID. Call with e.mu held.
-func (e *Engine) startSetupLocked(w *workspace, steps []*pb.Step, revision int64) string {
+func (e *Engine) startSetupLocked(w *workspace, steps []*pb.Step, revision int64, size *pb.Placement) string {
 	ws := w.ws()
 	names := make([]string, len(steps))
 	hashes := make(map[string]string, len(steps))
@@ -103,6 +113,9 @@ func (e *Engine) startSetupLocked(w *workspace, steps []*pb.Step, revision int64
 			// commands that wait for it (uncountedWait).
 			State: queued, QueuedAt: now, Limits: &pb.CommandLimits{CpuWeight: 100, HardLimitSeconds: e.freshenBudget.hardLimitSeconds(false)},
 			SessionId: ws.SessionId, Runtime: e.workspaceRuntime(w),
+			// Setup tools size their parallelism from the guest (#17883). Only
+			// inherit its dimensions, never measurement mode or command limits.
+			VmCpus: size.GetVmCpus(), VmMemoryBytes: size.GetVmMemoryBytes(),
 			Timeline: []*pb.CommandEvent{{At: now, What: "queued", Detail: detail}},
 		},
 		Project: ws.Project, Agent: ws.Agent, Volume: w.rec.Volume, Dir: WorkPath,
@@ -138,13 +151,13 @@ func checkSyncedSteps(repo string, steps []*pb.Step) error {
 // in w (steps rewrite what those use), which the next sync once w is idle
 // runs; w with steps running already looks again at the next sync. Call
 // with e.mu held.
-func (e *Engine) syncedStepsLocked(w *workspace, steps []*pb.Step) (setup string, waiting []string) {
+func (e *Engine) syncedStepsLocked(w *workspace, h *pb.SyncHeader) (setup string, waiting []string) {
 	ws := w.ws()
 	if ws.Runtime == runtime.KindHost || w.rec.SetupCommand != "" || (ws.State != idle && ws.State != activeWS) {
 		return "", nil
 	}
 	var lack []*pb.Step
-	for _, s := range steps {
+	for _, s := range h.Steps {
 		h := s.GetHash()
 		if w.rec.FailedStepHashes[s.GetName()] == h {
 			break
@@ -162,7 +175,7 @@ func (e *Engine) syncedStepsLocked(w *workspace, steps []*pb.Step) (setup string
 		}
 		return "", waiting
 	}
-	return e.startSetupLocked(w, lack, 0), nil
+	return e.startSetupLocked(w, lack, 0, h.SetupPlacement), nil
 }
 
 // setupScript runs steps as a base does, stopping at the first that fails,

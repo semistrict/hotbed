@@ -557,7 +557,11 @@ export function createWorkspaceService(
 	 * whose revision's steps were never kept, runs every step: steps are
 	 * safe to repeat.
 	 */
-	async function catchUpSetup(sess: Session, ws: Workspace): Promise<Workspace> {
+	async function catchUpSetup(
+		sess: Session,
+		ws: Workspace,
+		placement: CreateWorkspaceRequest["placement"],
+	): Promise<Workspace> {
 		if (ws.runtime === "host") return ws;
 		if (ws.state !== WorkspaceState.IDLE && ws.state !== WorkspaceState.ACTIVE) return ws;
 		const p = ctrl.store.projects.get(sess.project);
@@ -565,7 +569,7 @@ export function createWorkspaceService(
 		const since = ws.setupRevision;
 		const steps =
 			since === undefined ? p.steps : (ctrl.store.projects.stepsSince(p, since) ?? p.steps);
-		return resumeWorkspace(sess, ws, p, steps);
+		return resumeWorkspace(sess, ws, p, steps, placement);
 	}
 
 	/**
@@ -590,6 +594,7 @@ export function createWorkspaceService(
 		ws: Workspace,
 		p: Project,
 		steps: Step[],
+		placement?: CreateWorkspaceRequest["placement"],
 	): Promise<Workspace> {
 		const fwd = create(CreateWorkspaceRequestSchema, {
 			id: ws.id,
@@ -597,6 +602,7 @@ export function createWorkspaceService(
 			project: hostedProject(ctrl, p),
 			resume: true,
 			catchUpSteps: steps,
+			placement,
 		});
 		const { host, row } = workspaceOf(ws.id);
 		try {
@@ -1327,7 +1333,7 @@ export function createWorkspaceService(
 						ctrl.store.workspaces.release(ws.id, ctrl.now(), "its node reported it released");
 						continue;
 					}
-					const ready = await catchUpSetup(sess, ws);
+					const ready = await catchUpSetup(sess, ws, req.placement);
 					ready.placement = claimed.decision;
 					return ready;
 				} catch (err) {

@@ -5327,7 +5327,11 @@ describe("workspace setup revisions", () => {
 		try {
 			const sess = await owner.sessions.startSession({ project: "proj-catchup", agent: "test" });
 			const handOut = () =>
-				owner.workspaces.createWorkspace({ sessionId: sess.id, repo: "proj-catchup" });
+				owner.workspaces.createWorkspace({
+					sessionId: sess.id,
+					repo: "proj-catchup",
+					placement: { vmCpus: 2, vmMemoryBytes: 8n << 30n },
+				});
 
 			await handOut();
 			expect(created.map((r) => r.project?.setupRevision)).toEqual([1n]);
@@ -5340,6 +5344,7 @@ describe("workspace setup revisions", () => {
 			const ws = await handOut();
 			expect(ws.state).toBe(WorkspaceState.PREPARING);
 			expect(created.length).toBe(1);
+			expect(resumed[0].placement).toMatchObject({ vmCpus: 2, vmMemoryBytes: 8n << 30n });
 			expect(
 				resumed.map((r) => [r.id, r.project?.setupRevision, r.catchUpSteps.map((s) => s.script)]),
 			).toEqual([[held!.id, 3n, ["echo a again", "echo b"]]]);

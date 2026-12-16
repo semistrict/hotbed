@@ -881,6 +881,10 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 		e.mu.Unlock()
 		return nil, api.Errorf(api.CodeNotFound, "no workspace %s on this node", h.WorkspaceId)
 	}
+	if err := e.checkSetupSizeLocked(h.WorkspaceId, h.SetupPlacement); err != nil {
+		e.mu.Unlock()
+		return nil, err
+	}
 	ws := clone(w.ws())
 	e.mu.Unlock()
 	switch ws.State {
@@ -920,7 +924,7 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 		res := &pb.SyncResponse{WorkspaceId: ws.Id, Head: r.Head, Tree: r.Tree, FilesChanged: r.FilesChanged, Skipped: true}
 		e.mu.Lock()
 		if w.ws().State != released && !w.releasing {
-			res.SetupCommand, res.StepsWaiting = e.syncedStepsLocked(w, h.Steps)
+			res.SetupCommand, res.StepsWaiting = e.syncedStepsLocked(w, h)
 		}
 		e.mu.Unlock()
 		return res, nil
@@ -1141,7 +1145,7 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 		return nil, api.Errorf(api.CodeNotFound, "no workspace %s on this node", h.WorkspaceId)
 	}
 	res := &pb.SyncResponse{WorkspaceId: ws.Id, Head: commit, Tree: h.Tree, FilesChanged: int32(changed), BundleBytes: total}
-	res.SetupCommand, res.StepsWaiting = e.syncedStepsLocked(w, h.Steps)
+	res.SetupCommand, res.StepsWaiting = e.syncedStepsLocked(w, h)
 	return res, nil
 }
 

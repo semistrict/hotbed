@@ -156,7 +156,7 @@ func (c *stepAddCmd) try(ctx context.Context, d deps, session, repo, root string
 	if ws, err = waitReady(ctx, w, ws, d.stderr); err != nil {
 		return err
 	}
-	res, err := syncTo(ctx, w, ws, repo, root)
+	res, err := syncTo(ctx, w, ws, repo, root, nil)
 	if err != nil {
 		return err
 	}
