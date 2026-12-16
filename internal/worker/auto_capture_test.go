@@ -2263,6 +2263,11 @@ func TestMissingCaptureSkippedAcrossWorkspaceRequests(t *testing.T) {
 			ws, err := eng.Workspace(id)
 			return err == nil && ws.State == pb.WorkspaceState_WORKSPACE_STATE_IDLE && ws.BaseId == "baseimage-"+key
 		})
+		// Keep the engine's missing-capture record, but return the single
+		// Mac VM boot slot without racing the idle shutdown timer (#18547).
+		if err := eng.ReleaseWorkspace(ctx, id); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if got := attempts.Load(); got != 1 {
 		t.Fatalf("forked missing capture %d times, want once", got)
