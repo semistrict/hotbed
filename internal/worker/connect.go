@@ -117,12 +117,14 @@ func connectWithReset(ctx context.Context, eng *Engine, cluster hotbedv1connect.
 		}, onFail, p.once)
 	})
 	g.Go(func() error {
+		var stage buildStage
+		defer stage.close()
 		return keepWithFailureHook(ctx, "heartbeat", beatKick, wakeBeat, func() {
 			signal(wakePush)
 			signal(wakeOutput)
 			signal(wakeLogs)
 		}, onFail, func(ctx context.Context) (bool, error) {
-			return false, HeartbeatOnce(ctx, eng, cluster, clusterID, follow)
+			return false, heartbeatOnce(ctx, eng, cluster, clusterID, follow, &stage)
 		})
 	})
 	g.Go(func() error {
@@ -407,6 +409,10 @@ func (p *pusher) push(ctx context.Context, req *pb.PushEventsRequest) error {
 // HeartbeatOnce sends one heartbeat and applies the reply, which may hand
 // it the controller's build to install over itself (update.ErrRestart).
 func HeartbeatOnce(ctx context.Context, eng *Engine, cluster hotbedv1connect.ClusterServiceClient, clusterID string, follow *Follow) error {
+	return heartbeatOnce(ctx, eng, cluster, clusterID, follow, nil)
+}
+
+func heartbeatOnce(ctx context.Context, eng *Engine, cluster hotbedv1connect.ClusterServiceClient, clusterID string, follow *Follow, stage *buildStage) error {
 	sent := eng.now()
 	h := eng.Heartbeat(clusterID)
 	hbCtx, cancelHB := context.WithTimeout(ctx, heartbeatRPCTimeout)
@@ -431,10 +437,12 @@ func HeartbeatOnce(ctx context.Context, eng *Engine, cluster hotbedv1connect.Clu
 	for _, id := range reply.Release {
 		eng.ReleaseWorkspaceAsync(id)
 	}
-	if err := follow.toWhenSafe(ctx, eng, reply.Build); err != nil {
+	if err := follow.toWhenSafe(ctx, eng, reply.Build, stage); err != nil {
 		return err
 	}
-	if configNeedsRestart && follow != nil {
+	// Reconcile keeps requesting a restart until the structural change
+	// takes effect. Let the pending build apply both changes in one restart.
+	if configNeedsRestart && follow != nil && (stage == nil || stage.done == nil) {
 		return follow.restartWhenSafe(eng, "controller worker config changed")
 	}
 	return nil
@@ -458,12 +466,67 @@ type Follow struct {
 	wantRestart   bool  // structural controller config change waiting for work a restart would cut short
 }
 
+// The heartbeat loop owns at most one download. Only a subsequent successful
+// heartbeat may install it, after confirming the build and restart safety.
+// One-shot calls have no loop to collect a result, so stage is nil there.
+type buildStage struct {
+	number int64
+	sum    string
+	cancel context.CancelFunc
+	done   chan stagedBuild
+}
+
+type stagedBuild struct {
+	path, source string
+	err          error
+}
+
+func (s *buildStage) close() {
+	if s.done != nil {
+		s.cancel()
+		if result := <-s.done; result.path != "" {
+			os.Remove(result.path)
+		}
+	}
+}
+
+func (s *buildStage) start(ctx context.Context, f *Follow, b *pb.Build) {
+	ctx, s.cancel = context.WithCancel(ctx)
+	s.number, s.sum = b.Number, b.Sha256
+	done := make(chan stagedBuild, 1)
+	s.done = done
+	target := clone(b)
+	go func() {
+		path, source, err := f.downloadStaged(ctx, target)
+		done <- stagedBuild{path, source, err}
+	}()
+}
+
 // toWhenSafe installs b over f.Exe and returns update.ErrRestart once
 // nothing a restart would cut short runs on eng (mayUpgrade); until then it does nothing, and each heartbeat asks
 // again with the controller's build as it is then, so a worker that waited
 // through several builds installs only the newest. Workers update whenever their build is older than the
 // controller's target build, and never downgrade when already on a newer build.
-func (f *Follow) toWhenSafe(ctx context.Context, eng *Engine, b *pb.Build) error {
+func (f *Follow) toWhenSafe(ctx context.Context, eng *Engine, b *pb.Build, stage *buildStage) error {
+	if stage != nil && stage.done != nil {
+		current := b.GetNumber() == stage.number && b.GetSha256() == stage.sum
+		if !current {
+			stage.cancel()
+		}
+		select {
+		case result := <-stage.done:
+			stage.cancel()
+			stage.done = nil
+			if current {
+				return f.installStaged(eng, b, result)
+			}
+			if result.path != "" {
+				os.Remove(result.path)
+			}
+		default:
+			return nil
+		}
+	}
 	if f == nil || b == nil || b.Number <= 0 || f.Build >= b.Number {
 		if f != nil {
 			f.clearDeferred()
@@ -481,7 +544,16 @@ func (f *Follow) toWhenSafe(ctx context.Context, eng *Engine, b *pb.Build) error
 		slog.Info("the controller's build is already on disk: restarting as it", "build", b.Number, "was", version.String())
 		return update.ErrRestart
 	}
+	if stage != nil {
+		stage.start(ctx, f, b)
+		return nil
+	}
 	tmp, source, err := f.downloadStaged(ctx, b)
+	return f.installStaged(eng, b, stagedBuild{tmp, source, err})
+}
+
+func (f *Follow) installStaged(eng *Engine, b *pb.Build, result stagedBuild) error {
+	tmp, source, err := result.path, result.source, result.err
 	if err != nil {
 		slog.Error("install the controller's build", "build", b.Number, "err", err)
 		return nil
@@ -516,7 +588,7 @@ func (f *Follow) toWhenSafe(ctx context.Context, eng *Engine, b *pb.Build) error
 // To installs b when the worker runs an older build, returning update.ErrRestart
 // once it did. A failure to is logged, and tried again at the next report.
 func (f *Follow) To(ctx context.Context, b *pb.Build) error {
-	return f.toWhenSafe(ctx, nil, b)
+	return f.toWhenSafe(ctx, nil, b, nil)
 }
 
 func (f *Follow) downloadClient() *http.Client {

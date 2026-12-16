@@ -22,6 +22,7 @@ import (
 	"github.com/semistrict/hotbed/internal/fake"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/gen/hotbed/v1/hotbedv1connect"
+	"github.com/semistrict/hotbed/internal/statedir"
 	"github.com/semistrict/hotbed/internal/update"
 	"github.com/semistrict/hotbed/internal/update/updatetest"
 )
@@ -568,6 +569,22 @@ func (c *buildHeartbeatCluster) Heartbeat(_ context.Context, _ *pb.HeartbeatRequ
 	return &pb.HeartbeatResponse{Build: c.build}, nil
 }
 
+type upgradeCluster struct {
+	hotbedv1connect.ClusterServiceClient
+	build atomic.Pointer[pb.Build]
+	seen  func(*pb.Build)
+}
+
+func (c *upgradeCluster) Heartbeat(context.Context, *pb.HeartbeatRequest) (*pb.HeartbeatResponse, error) {
+	b := c.build.Load()
+	c.seen(b)
+	return &pb.HeartbeatResponse{Build: b}, nil
+}
+
+func (*upgradeCluster) PushEvents(context.Context, *pb.PushEventsRequest) (*pb.PushEventsResponse, error) {
+	return &pb.PushEventsResponse{}, nil
+}
+
 // A busy worker defers installing a newer controller build and returning
 // update.ErrRestart until it is idle: no command queued, starting, running or
 // parked, no interactive shell, base build, background freshen or workspace
@@ -639,6 +656,70 @@ func TestHeartbeatDefersUpgradeDuringActiveWork(t *testing.T) {
 		}
 		return string(b)
 	}
+
+	t.Run("structural change waits for the staged worker", func(t *testing.T) {
+		eng, follow, exe, cl := newEngine(t)
+		follow.ConfigSync = NewConfigSyncer(t.TempDir(), statedir.WorkerConfig{}, nil, statedir.WorkerConfig{Slice: "previous.slice"}, nil)
+		var stage buildStage
+		defer stage.close()
+		if err := heartbeatOnce(t.Context(), eng, cl, "cl", follow, &stage); err != nil {
+			t.Fatalf("restarted the old binary before the download finished: %v", err)
+		}
+		// Wait for the real download without racing the next heartbeat.
+		select {
+		case result := <-stage.done:
+			stage.done <- result
+		case <-time.After(15 * time.Second):
+			t.Fatal("no staged build")
+		}
+		if err := heartbeatOnce(t.Context(), eng, cl, "cl", follow, &stage); !errors.Is(err, update.ErrRestart) || readExe(t, exe) != string(payload9) {
+			t.Fatalf("expected restart on build 9: %v", err)
+		}
+	})
+
+	t.Run("heartbeats continue through slow download and replace stale target", func(t *testing.T) {
+		eng, follow, exe, initial := newEngine(t)
+		seen := make(chan struct{}, 1)
+		cl := &upgradeCluster{seen: func(b *pb.Build) {
+			if b.Number == 10 {
+				select {
+				case seen <- struct{}{}:
+				default:
+				}
+			}
+		}}
+		cl.build.Store(initial.build)
+		started, release := make(chan struct{}), make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		hookMu.Lock()
+		onDownload = func() { close(started); <-release }
+		hookMu.Unlock()
+		before := downloads.Load()
+		ctx, cancel := context.WithTimeout(t.Context(), 35*time.Second)
+		done := make(chan struct{})
+		var result error
+		go func() { defer close(done); result = Connect(ctx, eng, cl, "cl", follow) }()
+		defer func() { unblock(); cancel(); <-done }()
+		select {
+		case <-started:
+		case <-ctx.Done():
+			t.Fatal("download did not start")
+		}
+		cl.build.Store(&pb.Build{Number: 10, Sha256: sum10, Path: buildPath10})
+		select {
+		case <-seen:
+			unblock()
+		case <-time.After(15 * time.Second):
+			t.Fatal("controller received no new heartbeat during download")
+		}
+		<-done
+		if !errors.Is(result, update.ErrRestart) || readExe(t, exe) != string(payload10) || downloads.Load()-before != 2 {
+			t.Fatalf("wanted only build 10 installed, got %v, downloads=%d", result, downloads.Load()-before)
+		}
+		if files, err := os.ReadDir(filepath.Dir(exe)); err != nil || len(files) != 1 {
+			t.Fatalf("staging cleanup: %v %v", files, err)
+		}
+	})
 
 	// Work that outlives the worker never holds a restart back (issue 58):
 	// commands run on through it, as does a base build whose freshen runs
