@@ -131,6 +131,11 @@ func (e *Engine) vmBlockerLocked(c *command, w *workspace) string {
 	if w.vmRetiring {
 		return "waiting for its workspace: the VM an earlier command ran in is stopping"
 	}
+	// An asynchronous reclaim from the previous command targets the workspace
+	// by ID. Let it drain before starting a measurement in a new guest.
+	if c.cmd().Bench && e.vmCacheReclaim[w.ws().Id].inFlight {
+		return "waiting for its workspace: guest cache reclaim is finishing"
+	}
 	if other := e.commandInVMLocked(w.ws().Id, c); other != nil {
 		wantBoot := e.vmBoot(c)
 		if !c.cmd().Bench && !w.vmMeasured && e.hasRunningServerInVMLocked(w.ws().Id, c) {
@@ -546,16 +551,18 @@ func (e *Engine) guestCacheReclaimReasonLocked(mem sysinfo.Mem, memP float64) st
 }
 
 // scheduleGuestCacheReclaimLocked dispatches asynchronous guest-only Reclaim
-// RPCs (sync -> drop_caches=3 -> compact_memory=1, without pausing the VM or
-// pushing Firecracker into host swap) for running VM workspaces when host
-// memory is under pressure. Call with e.mu held.
+// RPCs under host memory pressure. In active guests these drop clean file
+// cache and may compact memory. Call with e.mu held.
 func (e *Engine) scheduleGuestCacheReclaimLocked(now time.Time, mem sysinfo.Mem, memP float64) {
 	if e.cfg.Runtime == nil {
 		return
 	}
+	// Measurements have an exclusive guest (vmBlockerLocked). Evicting its
+	// cache would perturb the timed workload even on reserved CPUs (#18106).
+	// Host admission and holds still apply.
 	activeWS := map[string]struct{}{}
 	for _, c := range e.commands {
-		if c.stopping || c.cmd().State != running || !e.runsInGuest(c) {
+		if c.stopping || c.cmd().State != running || c.cmd().Bench || !e.runsInGuest(c) {
 			continue
 		}
 		activeWS[c.runtimeTarget()] = struct{}{}

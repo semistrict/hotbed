@@ -905,6 +905,19 @@ func (r *proactiveReclaimSpyRuntime) count() int {
 	return len(r.calls)
 }
 
+func TestMeasurementWaitsForPreviousGuestReclaim(t *testing.T) {
+	e := &Engine{vmCacheReclaim: map[string]vmCacheReclaimState{"ws": {inFlight: true}}}
+	w := &workspace{rec: &pb.WorkspaceRecord{Workspace: &pb.Workspace{Id: "ws"}}}
+	c := &command{rec: &pb.CommandRecord{Command: &pb.Command{WorkspaceId: "ws", Bench: true, State: queued}}}
+	if e.vmBlockerLocked(c, w) == "" {
+		t.Fatal("measurement admitted during guest reclaim")
+	}
+	e.vmCacheReclaim["ws"] = vmCacheReclaimState{lastAt: time.Now()}
+	if reason := e.vmBlockerLocked(c, w); reason != "" {
+		t.Fatalf("measurement blocked after guest reclaim: %s", reason)
+	}
+}
+
 func TestProactiveGuestCacheReclaimUnderHostPressure(t *testing.T) {
 	spy := &proactiveReclaimSpyRuntime{ch: make(chan reclaimCall, 8)}
 	dir := t.TempDir()
@@ -958,11 +971,20 @@ func TestProactiveGuestCacheReclaimUnderHostPressure(t *testing.T) {
 		t.Fatalf("reclaims under comfortable host = %d, want 0", got)
 	}
 
-	// 2. Host memory PSI >= 5% triggers whole-VM guest cache reclaim.
+	// 2. Pressure should reclaim ordinary VMs while leaving a measurement
+	// alone. Keep both running through the PSI, DAX and usage cases below.
 	sys.Psi = 6.0
+	eng.mu.Lock()
+	eng.commands["measure"] = eng.newCommand(&pb.CommandRecord{
+		Command: &pb.Command{Id: "measure", WorkspaceId: "ws-bench", State: running, Bench: true, Limits: &pb.CommandLimits{}},
+	})
+	eng.mu.Unlock()
 	eng.Sample()
 	waitCall("ws-hot")
 	eng.bg.Wait()
+	if got := spy.count(); got != 1 {
+		t.Fatalf("reclaims with one ordinary VM and one measurement = %d, want 1", got)
+	}
 
 	// 3. Within cooldown, another Sample does not re-trigger.
 	now = now.Add(guestCacheReclaimCooldown - time.Second)
