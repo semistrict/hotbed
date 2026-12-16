@@ -8,6 +8,8 @@ license: MIT
 
 Run `.github/workflows/*.yml` DAGs directly on hotbed's pre-built copy-on-write workspaces, with fast live log streaming, R2 object-store archival (with TTL expiration) for completed logs and large job outputs, eBPF profiling, and surgical DAG node reruns without GitHub Actions' limitations.
 
+To request a specific VM size, set `env: { HOTBED_VM_MEMORY: "56G" }` directly on a Linux job alongside `runs-on: ubuntu-24.04`. Use literal positive whole MiB (`512M`) or GiB (`56G`). This sets guest RAM and the admission estimate, leaving CPUs at the runner default. Workflow-wide and step env do not control placement. A rerun's `--vm-mem` takes precedence.
+
 ```sh
 hotbed ci register NAME -p PROJECT -r REPO --workflow .github/workflows/ci.yml [--exclude-job JOB_KEY ...]
 hotbed ci workflows -p PROJECT

@@ -20,6 +20,7 @@ import { type Candidate, candidateUnfit, chooseCandidate } from "../src/placemen
 import {
 	createCIService,
 	jobSessionId,
+	jobVMMemoryBytes,
 	MAX_LOST_WORKSPACE_LAUNCHES,
 	placementFromRunsOn,
 } from "../src/services/ci.ts";
@@ -1325,110 +1326,159 @@ describe("CI multi-run fairness & global concurrency", () => {
 		expect(jobMap.get("ci-main-3/test")?.status).toBe("queued");
 	});
 
-	it("passes learned peak memory (or 4 GiB VM default) to both workspace placement and command admission", async () => {
-		const runs = [mkRun("ci-mem", 1000)];
-		const jobs: CIJobRow[] = [
-			mkJob("ci-mem", "soak", "queued", 1),
-			mkJob("ci-mem", "fresh", "queued", 2),
-			mkJob("ci-mem", "sim-coverage", "queued", 3),
-		];
-		const createdPlacements: Array<{ memoryEstimateBytes?: bigint }> = [];
-		const commands: RunCommandRequest[] = [];
-		const pending: Array<Promise<unknown>> = [];
-		const jobMap = new Map(jobs.map((j) => [j.id, { ...j }]));
-
-		const ctrl = {
-			now: () => 10_000,
-			waitUntil: (p: Promise<unknown>) => {
-				pending.push(p);
-			},
-			releaseWorkspace: async () => {},
-			endSession: async () => {},
-			commands: {
-				readOutputChunks: async () => ({ chunks: [], eof: true, hasOutput: false }),
-			},
-			store: {
-				ci: {
-					dueWorkflows: () => [],
-					activeRuns: () => runs,
-					getRun: () => runs[0]!,
-					updateRun: () => {},
-					listJobs: () => [...jobMap.values()],
-					updateJob: (id: string, patch: Partial<CIJobRow>) => {
-						Object.assign(jobMap.get(id)!, patch);
-					},
-					runningJobs: () => [...jobMap.values()].filter((j) => j.status === "running"),
-					recentCompletedJobCommandIds: (_p: string, _w: string, jobKey: string) =>
-						jobKey === "soak"
-							? [
-									{ name: "soak", commandId: "cmd-prev-1", nodeId: "n1", errorMsg: "" },
-									{ name: "soak", commandId: "cmd-prev-2", nodeId: "n1", errorMsg: "" },
-								]
-							: jobKey === "sim-coverage"
-								? [
-										{
-											name: "sim-coverage",
-											commandId: "cmd-oom",
-											nodeId: "ubu2",
-											errorMsg: "its VM ended: firecracker exited with signal: 9 (SIGKILL)",
-										},
-									]
-								: [],
-					listRunBlobs: () => [],
-					listRunJobCounts: () => new Map(),
-					recentCompletedRunDurations: () => [],
-					recentCompletedJobDurations: () => [],
-				},
-				fleet: {
-					get: (id: string) =>
-						id === "ubu2" ? { node: { resources: { memoryBytes: 8n << 30n } } } : undefined,
-				},
-				commands: {
-					finished: (id: string) =>
-						id === "cmd-prev-1"
-							? { peakMemoryBytes: 10n << 30n }
-							: id === "cmd-prev-2"
-								? { peakMemoryBytes: 12n << 30n }
-								: id === "cmd-oom"
-									? { peakMemoryBytes: 0n }
-									: undefined,
-				},
-				sessions: { touch: () => {}, start: () => {} },
-				workspaces: { get: (wsId: string) => ({ id: wsId, session: `sess-${wsId}` }) },
-				secrets: { valuesForProject: () => ({}) },
-				daemonLogs: { log: () => {} },
-			},
-		} as unknown as ControllerContext;
-
-		const ws = {
-			createWhenFree: async (req: { placement?: { memoryEstimateBytes?: bigint } }) => {
-				createdPlacements.push({ memoryEstimateBytes: req.placement?.memoryEstimateBytes });
-				return { id: `ws-${createdPlacements.length}`, nodeId: "node-1" };
-			},
-			runCommandInternal: async (req: RunCommandRequest) => {
-				commands.push(req);
-				return { id: `cmd-${commands.length}` };
-			},
-		} as unknown as WorkspaceHelpers;
-
-		const { runner } = createCIService(ctrl, ws, undefined);
-		await runner.tickCI();
-		await Promise.all(pending.splice(0));
-		await runner.tickCI();
-		await Promise.all(pending.splice(0));
-		await runner.tickCI();
-		await Promise.all(pending.splice(0));
-
-		// A long I/O wait must not cancel CI before its job deadline (#17956).
-		expect(commands.map((cmd) => cmd.limits?.keepIdle)).toEqual([true, true, true]);
-		expect(createdPlacements[0]?.memoryEstimateBytes).toBe(12n << 30n);
-		expect(commands[0]?.estimate).toMatchObject({ memoryBytes: 12n << 30n, source: "history" });
-		expect(createdPlacements[1]?.memoryEstimateBytes).toBe(4n << 30n);
-		expect(commands[1]?.estimate).toMatchObject({ memoryBytes: 4n << 30n, source: "default" });
-		// Job previously SIGKILLed on 8 GiB ubu2 escalates to >= 10 GiB so placement skips small-RAM nodes.
-		expect(createdPlacements[2]?.memoryEstimateBytes).toBe(10n << 30n);
-		expect(commands[2]?.estimate).toMatchObject({ memoryBytes: 10n << 30n, source: "history" });
+	it("rejects ambiguous VM sizes and host requests before placement", () => {
+		for (const value of [
+			null,
+			56,
+			"",
+			"0G",
+			"511M",
+			"-1G",
+			"1.2G",
+			"1G junk",
+			"999999999G",
+			"${{ matrix.size }}",
+		]) {
+			expect(() => jobVMMemoryBytes({ HOTBED_VM_MEMORY: value }, "vm")).toThrow(/HOTBED_VM_MEMORY/);
+		}
+		expect(() => jobVMMemoryBytes({ HOTBED_VM_MEMORY: "56G" }, "host")).toThrow(/VM runner/);
+		expect(jobVMMemoryBytes({ HOTBED_VM_MEMORY: "512M" }, "vm")).toBe(512 * 2 ** 20);
 	});
+
+	it.each([
+		["", 0, 12, "history"],
+		["56G", 0, 56, "given"],
+		["56G", 64, 64, "given"],
+	] as const)(
+		"places and admits CI with job memory %s and rerun override %i GiB",
+		async (memory, override, expected, source) => {
+			const runs = [mkRun("ci-mem", 1000)];
+			runs[0]!.workflowYaml = `jobs:
+  soak:
+    runs-on: ubuntu-24.04
+    ${memory ? "env:\n      HOTBED_VM_MEMORY: " + memory : ""}
+    steps:
+      - run: echo ok
+  fresh:
+    runs-on: ubuntu-24.04
+  sim-coverage:
+    runs-on: ubuntu-24.04`;
+			const jobs: CIJobRow[] = [
+				mkJob("ci-mem", "soak", "queued", 1),
+				mkJob("ci-mem", "fresh", "queued", 2),
+				mkJob("ci-mem", "sim-coverage", "queued", 3),
+			];
+			if (override) jobs[0]!.overridesJson = JSON.stringify({ vmMemoryBytes: override * 2 ** 30 });
+			const createdPlacements: unknown[] = [];
+			const commands: RunCommandRequest[] = [];
+			const pending: Array<Promise<unknown>> = [];
+			const jobMap = new Map(jobs.map((j) => [j.id, { ...j }]));
+
+			const ctrl = {
+				now: () => 10_000,
+				waitUntil: (p: Promise<unknown>) => {
+					pending.push(p);
+				},
+				releaseWorkspace: async () => {},
+				endSession: async () => {},
+				commands: {
+					readOutputChunks: async () => ({ chunks: [], eof: true, hasOutput: false }),
+				},
+				store: {
+					ci: {
+						dueWorkflows: () => [],
+						activeRuns: () => runs,
+						getRun: () => runs[0]!,
+						updateRun: () => {},
+						listJobs: () => [...jobMap.values()],
+						updateJob: (id: string, patch: Partial<CIJobRow>) => {
+							Object.assign(jobMap.get(id)!, patch);
+						},
+						runningJobs: () => [...jobMap.values()].filter((j) => j.status === "running"),
+						recentCompletedJobCommandIds: (_p: string, _w: string, jobKey: string) =>
+							jobKey === "soak"
+								? [
+										{ name: "soak", commandId: "cmd-prev-1", nodeId: "n1", errorMsg: "" },
+										{ name: "soak", commandId: "cmd-prev-2", nodeId: "n1", errorMsg: "" },
+									]
+								: jobKey === "sim-coverage"
+									? [
+											{
+												name: "sim-coverage",
+												commandId: "cmd-oom",
+												nodeId: "ubu2",
+												errorMsg: "its VM ended: firecracker exited with signal: 9 (SIGKILL)",
+											},
+										]
+									: [],
+						listRunBlobs: () => [],
+						listRunJobCounts: () => new Map(),
+						recentCompletedRunDurations: () => [],
+						recentCompletedJobDurations: () => [],
+					},
+					fleet: {
+						get: (id: string) =>
+							id === "ubu2" ? { node: { resources: { memoryBytes: 8n << 30n } } } : undefined,
+					},
+					commands: {
+						finished: (id: string) =>
+							id === "cmd-prev-1"
+								? { peakMemoryBytes: 10n << 30n }
+								: id === "cmd-prev-2"
+									? { peakMemoryBytes: 12n << 30n }
+									: id === "cmd-oom"
+										? { peakMemoryBytes: 0n }
+										: undefined,
+					},
+					sessions: { touch: () => {}, start: () => {} },
+					workspaces: { get: (wsId: string) => ({ id: wsId, session: `sess-${wsId}` }) },
+					secrets: { valuesForProject: () => ({}) },
+					daemonLogs: { log: () => {} },
+				},
+			} as unknown as ControllerContext;
+
+			const ws = {
+				createWhenFree: async (req: { placement?: { memoryEstimateBytes?: bigint } }) => {
+					createdPlacements.push(req.placement);
+					return { id: `ws-${createdPlacements.length}`, nodeId: "node-1" };
+				},
+				runCommandInternal: async (req: RunCommandRequest) => {
+					commands.push(req);
+					return { id: `cmd-${commands.length}` };
+				},
+			} as unknown as WorkspaceHelpers;
+
+			const { runner } = createCIService(ctrl, ws, undefined);
+			await runner.tickCI();
+			await Promise.all(pending.splice(0));
+			await runner.tickCI();
+			await Promise.all(pending.splice(0));
+			await runner.tickCI();
+			await Promise.all(pending.splice(0));
+
+			// A long I/O wait must not cancel CI before its job deadline (#17956).
+			expect(commands.map((cmd) => cmd.limits?.keepIdle)).toEqual([true, true, true]);
+			const bytes = BigInt(expected) << 30n;
+			expect(createdPlacements[0]).toMatchObject({
+				memoryEstimateBytes: bytes,
+				vmMemoryBytes: memory ? bytes : 0n,
+				vmCpus: 0,
+			});
+			expect(commands[0]).toMatchObject({
+				vmMemoryBytes: memory ? bytes : 0n,
+				vmCpus: 0,
+				estimate: { memoryBytes: bytes, source },
+			});
+			expect(createdPlacements[1]).toMatchObject({
+				memoryEstimateBytes: 4n << 30n,
+				vmMemoryBytes: 0n,
+			});
+			expect(commands[1]?.estimate).toMatchObject({ memoryBytes: 4n << 30n, source: "default" });
+			// Job previously SIGKILLed on 8 GiB ubu2 escalates to >= 10 GiB so placement skips small-RAM nodes.
+			expect(createdPlacements[2]).toMatchObject({ memoryEstimateBytes: 10n << 30n });
+			expect(commands[2]?.estimate).toMatchObject({ memoryBytes: 10n << 30n, source: "history" });
+		},
+	);
 
 	it("evaluates job-level if: before workspace creation and cascades skips (board #16994)", async () => {
 		const workflowYaml = [

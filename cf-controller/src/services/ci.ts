@@ -264,6 +264,27 @@ export interface RunsOnPlacement {
 	baseImage: string;
 }
 
+// Only literal job env is available before placement. A rerun can replace
+// the request, including for a run whose original value was invalid.
+export function jobVMMemoryBytes(env: unknown, runtime: string): number | undefined {
+	if (!env || typeof env !== "object" || !Object.hasOwn(env, "HOTBED_VM_MEMORY")) return;
+	const value = (env as Record<string, unknown>).HOTBED_VM_MEMORY;
+	if (runtime === "host")
+		throw hotbedError(ErrorCode.InvalidArgs, "HOTBED_VM_MEMORY requires a VM runner");
+	const match = typeof value === "string" && /^([1-9][0-9]*)([MG])$/i.exec(value.trim());
+	if (!match)
+		throw hotbedError(
+			ErrorCode.InvalidArgs,
+			"HOTBED_VM_MEMORY must be a positive whole number of MiB or GiB, e.g. 512M or 56G",
+		);
+	const bytes = Number(match[1]) * (match[2]!.toUpperCase() === "G" ? 2 ** 30 : 2 ** 20);
+	if (bytes < 512 * 2 ** 20)
+		throw hotbedError(ErrorCode.InvalidArgs, "HOTBED_VM_MEMORY must be at least 512M");
+	if (!Number.isSafeInteger(bytes))
+		throw hotbedError(ErrorCode.InvalidArgs, "HOTBED_VM_MEMORY is too large");
+	return bytes;
+}
+
 /**
  * Maps a GitHub Actions `runs-on` label (or comma-joined label list) to Hotbed
  * workspace placement + optional runner base image preset.
@@ -1405,7 +1426,11 @@ export function createCIService(
 		}
 	}
 
-	async function launchJob(run: CIRunRow, job: CIJobRow): Promise<void> {
+	async function launchJob(
+		run: CIRunRow,
+		job: CIJobRow,
+		plan: ParsedWorkflow | null,
+	): Promise<void> {
 		const startedAt = ctrl.now();
 		pruneStaleLaunching(startedAt);
 		if (launching.has(job.id)) return;
@@ -1420,7 +1445,17 @@ export function createCIService(
 			const needsPayload = await buildNeedsPayload(run.id, needs);
 
 			const inferred = placementFromRunsOn(job.runsOn);
-			const runtime = overrides.vmCpus || overrides.vmMemoryBytes ? "vm" : inferred.runtime;
+			overrides.vmMemoryBytes ??= jobVMMemoryBytes(
+				plan?.jobs.get(job.jobKey)?.rawJob.env,
+				inferred.runtime,
+			);
+			// Placement checks host capacity. The command also needs the same
+			// shape for guest boot and the build tool memory budget (#18589).
+			const vmSize = {
+				vmCpus: overrides.vmCpus ?? 0,
+				vmMemoryBytes: BigInt(overrides.vmMemoryBytes ?? 0),
+			};
+			const runtime = vmSize.vmCpus || vmSize.vmMemoryBytes ? "vm" : inferred.runtime;
 			const baseImage = runtime === "host" ? "" : inferred.baseImage;
 			const repoUrl = resolveRepoUrl(run.project, run.repo);
 
@@ -1439,8 +1474,7 @@ export function createCIService(
 						os: inferred.os,
 						arch: overrides.arch || inferred.arch,
 						runtime,
-						vmCpus: overrides.vmCpus ?? 0,
-						vmMemoryBytes: BigInt(overrides.vmMemoryBytes ?? 0),
+						...vmSize,
 						memoryEstimateBytes: memEst.memoryBytes,
 					}),
 				}),
@@ -1542,6 +1576,7 @@ export function createCIService(
 			].join(" ");
 			const cmdReq = create(RunCommandRequestSchema, {
 				workspaceId: w.id,
+				...vmSize,
 				repo: baseImage ? "" : run.repo,
 				args: ["sh", "-c", execCmd],
 				env: [
@@ -2627,7 +2662,7 @@ export function createCIService(
 		}
 		if (toLaunch.length === 0) return false;
 		for (const j of toLaunch) {
-			ctrl.waitUntil(launchJob(run, j));
+			ctrl.waitUntil(launchJob(run, j, getDispatchPlan()));
 		}
 		return true;
 	}
