@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -42,12 +43,50 @@ func (c *cluster) ranOn(s, want string, args ...string) (node, stderr string) {
 	if code != 0 || out != want {
 		c.t.Fatalf("run %v: exit %d, stdout %q (want %q), stderr %q", args, code, out, want, errOut)
 	}
-	_, rest, ok := strings.Cut(errOut, " on ")
-	if !ok {
+	node = runningNode(errOut)
+	if node == "" {
 		c.t.Fatalf("run %v said nowhere where it ran: %q", args, errOut)
 	}
-	node, _, _ = strings.Cut(rest, " ")
 	return node, errOut
+}
+
+// Slow startup and sync progress can also say "on HOST". Only the
+// command announcement tells us where the run actually started.
+var runningOn = regexp.MustCompile(`(?m)^hotbed: \S+(?: \(.*\))? running in (?:throwaway workspace )?\S+ on (\S+) \(`)
+
+func runningNode(stderr string) string {
+	if m := runningOn.FindStringSubmatch(stderr); m != nil {
+		return m[1]
+	}
+	return ""
+}
+
+// In this two-node fixture mini can start before or after the controller
+// sends a backup request to asahimbp (#17901). Both record the same winner.
+func leastCostMini(reason string) bool {
+	return reason == "the least costly node" || reason == "the least costly node (raced asahimbp)"
+}
+
+func TestPlacementDiagnostics(t *testing.T) {
+	const progress = "hotbed: waiting for workspace abc on mini...\n"
+	for _, where := range []string{"abc", "throwaway workspace abc"} {
+		if got := runningNode(progress + "hotbed: xyz running in " + where + " on asahimbp (hotbed stop -s s xyz)\n"); got != "asahimbp" {
+			t.Errorf("run on %s reported %q", where, got)
+		}
+	}
+	if runningNode(progress) != "" {
+		t.Error("progress alone reported a placement")
+	}
+	for reason, want := range map[string]bool{
+		"the least costly node":                  true,
+		"the least costly node (raced asahimbp)": true,
+		"the least costly node (raced mini)":     false,
+		"explicit node":                          false,
+	} {
+		if leastCostMini(reason) != want {
+			t.Errorf("unexpected classification for %q", reason)
+		}
+	}
 }
 
 // newMixedArchFleet starts a 2-node cluster where asahimbp is arm64 and mini is amd64.
@@ -249,7 +288,7 @@ func TestCommandRecordsPlacementDecisionAndRequirements(t *testing.T) {
 		t.Fatalf("ps -e returned %d commands, want 3", len(ps.Commands))
 	}
 	auto := ps.Commands[0].GetPlacement()
-	if auto == nil || auto.GetHostname() != "mini" || auto.GetReason() != "the least costly node" {
+	if auto == nil || auto.GetHostname() != "mini" || !leastCostMini(auto.GetReason()) {
 		t.Fatalf("unconstrained command placement = %+v, want mini / least costly", auto)
 	}
 	if auto.GetRequest() == nil || auto.GetRequest().GetNode() != "" || auto.GetRequest().GetArch() != "" || auto.GetNoSync() || auto.GetThrowaway() {
