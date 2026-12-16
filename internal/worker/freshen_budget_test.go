@@ -708,3 +708,19 @@ func gitInDir(t *testing.T, dir string, args ...string) {
 		t.Fatalf("git %v: %v\n%s", args, err, out)
 	}
 }
+
+func TestFreshenMemoryOnlyShrinksOnMeasuredSuccess(t *testing.T) {
+	b := newFreshenBudget(nil, nil)
+	b.recordHeld("app", 9<<30, true)
+	b.recordHeld("app", 12<<30, false)
+	b.recordHeld("app", 4<<30, false)
+	b.recordAdopted("app", "vm")
+	b.recordHeld("app", 0, true)
+	if got := b.heldBytes("app"); got != 12<<30 {
+		t.Fatalf("partial or unmeasured build lost the peak: %d", got)
+	}
+	b.recordHeld("app", 6<<30, true)
+	if got := b.heldBytes("app"); got != 6<<30 {
+		t.Fatalf("successful build did not update peak: %d", got)
+	}
+}

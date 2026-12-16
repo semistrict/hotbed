@@ -752,6 +752,7 @@ func (h *managedFreshenHandle) Finish(ok bool, res managedFreshenResult, cell cl
 	}
 	now := h.e.nowMs()
 	b.PeakMemoryBytes = max(b.PeakMemoryBytes, res.PeakMemory)
+	h.e.freshenBudget.recordHeld(b.Project, b.PeakMemoryBytes, ok)
 	b.GitSeconds = max(b.GitSeconds, res.GitSeconds)
 	b.FinalizeSeconds = max(b.FinalizeSeconds, res.FinalizeSeconds)
 	b.CurrentStep = ""

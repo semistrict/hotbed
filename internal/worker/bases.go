@@ -462,19 +462,23 @@ func (e *Engine) startFreshenWithOpts(ctx context.Context, p *pb.HostedProject, 
 }
 
 // freshenGuarantee is the memory a freshen of project is guaranteed: the
-// most an earlier one on this node held, so the node admits no more work
-// beside it than fits, from its first step on, before it has held any
-// itself. It is at most what reservations may take, so it can always
-// start once the node drains. Call with e.mu held.
+// larger of the last local measurement and any retained base peak.
+// Reserve it before the first step, capped at the current node budget
+// so a drained node can always start the build. Call with e.mu held.
 func (e *Engine) freshenGuarantee(project string) int64 {
-	var peak int64
+	peak := e.freshenPeak(project)
+	if lim := e.admitLimit(); lim > 0 {
+		peak = min(peak, lim)
+	}
+	return peak
+}
+
+func (e *Engine) freshenPeak(project string) int64 {
+	peak := e.freshenBudget.heldBytes(project)
 	for _, b := range e.bases {
 		if b.Project == project {
 			peak = max(peak, b.PeakMemoryBytes)
 		}
-	}
-	if lim := e.admitLimit(); lim > 0 {
-		peak = min(peak, lim)
 	}
 	return peak
 }
@@ -558,6 +562,7 @@ func (e *Engine) freshened(ctx context.Context, c *command, ok bool, seconds flo
 		return // dropped as superseded while it built, or already finalizing
 	}
 	b.PeakMemoryBytes = c.rec.PeakHeldBytes
+	e.freshenBudget.recordHeld(b.Project, b.PeakMemoryBytes, ok)
 	b.Steps = c.out.settle(b.Steps)
 	b.GitSeconds = c.out.gitSeconds()
 	b.CurrentStep = ""

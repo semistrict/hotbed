@@ -961,6 +961,13 @@ func (e *Engine) load() error {
 			slog.Warn("decode persisted freshen budget", "err", err)
 		}
 	}
+	// On upgrade, seed missing measurements before a shared capture can
+	// supersede and collect the last locally built base.
+	for _, b := range e.bases {
+		if b.PeakMemoryBytes > 0 && e.freshenBudget.heldBytes(b.Project) == 0 {
+			e.freshenBudget.recordHeld(b.Project, e.freshenPeak(b.Project), false)
+		}
+	}
 	e.reconcileLoaded()
 	return nil
 }

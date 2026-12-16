@@ -719,3 +719,37 @@ func TestRecordWarmCladefsBasePreservesCapturedRepoCommits(t *testing.T) {
 		t.Fatalf("captured base repos = %+v, want [cladefs@9569084...]", b.Repos)
 	}
 }
+
+// A capture replaces the local base but never measures a local build (#14974).
+func TestFreshenGuaranteeSurvivesCaptureAndRestart(t *testing.T) {
+	e, _, _, _ := parkEngine(t)
+	p := &pb.HostedProject{Name: "app"}
+	b := &pb.Base{Id: "app-vm-local", Project: p.Name, Command: "f-local", State: building}
+	e.bases[b.Id] = b
+	h := &managedFreshenHandle{e: e, baseID: b.Id, cmdID: b.Command}
+	h.Finish(true, managedFreshenResult{PeakMemory: 22 << 30}, cladefs.CellRef{Cell: 1, Version: 1}, "")
+	e.recordWarmCladefsBase(p, &projectBase{BaseID: "app-vm-cap-new", Ref: cladefs.CellRef{Cell: 2, Version: 2}}, "amd64")
+	e.collectBases(t.Context())
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.bases[b.Id] != nil || e.bases["app-vm-cap-new"] == nil {
+		t.Fatal("expected the capture to replace the locally built base")
+	}
+	if got := e.freshenGuarantee(p.Name); got != e.admitLimit() {
+		t.Fatalf("after capture reserved %d, want full node budget %d", got, e.admitLimit())
+	}
+	raw, err := e.db.loadFreshenBudget()
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted := &Engine{freshenBudget: newFreshenBudget(nil, nil)}
+	if err := restarted.freshenBudget.load(raw); err != nil {
+		t.Fatal(err)
+	}
+	if got := restarted.freshenGuarantee(p.Name); got != 22<<30 {
+		t.Fatalf("reloaded peak = %d, want uncapped 22 GiB", got)
+	}
+	if got := restarted.freshenGuarantee("other"); got != 0 {
+		t.Fatalf("another project inherited %d bytes", got)
+	}
+}

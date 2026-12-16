@@ -107,6 +107,9 @@ func resolveFreshenPolicy(cfg *statedir.FreshenConfig) freshenPolicy {
 }
 
 type freshenBudgetState struct {
+	// Local measurements outlive the base cells. A shared capture has no
+	// local memory sample and must not reset admission history (#14974).
+	HeldBytes    map[string]int64                 `json:"heldBytes,omitempty"`
 	NodeNextAtMs int64                            `json:"nodeNextAtMs,omitempty"`
 	Projects     map[string]*freshenProjectBudget `json:"projects,omitempty"`
 }
@@ -207,6 +210,34 @@ func (b *freshenBudget) saveLocked() {
 	if err := b.persist(raw); err != nil {
 		slog.Warn("persist freshen budget state", "err", err)
 	}
+}
+
+func (b *freshenBudget) heldBytes(project string) int64 {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.state.HeldBytes[project]
+}
+
+// A partial build can raise the estimate. Only a completed local build
+// can show that the project now needs less memory.
+func (b *freshenBudget) recordHeld(project string, peak int64, completed bool) {
+	if b == nil || peak <= 0 {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	old := b.state.HeldBytes[project]
+	if peak == old || (!completed && peak < old) {
+		return
+	}
+	if b.state.HeldBytes == nil {
+		b.state.HeldBytes = make(map[string]int64)
+	}
+	b.state.HeldBytes[project] = peak
+	b.saveLocked()
 }
 
 func (b *freshenBudget) updateConfig(cfg *statedir.FreshenConfig) {
