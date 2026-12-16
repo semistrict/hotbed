@@ -432,6 +432,7 @@ describe("CI settlement output EOF barrier, SHA recording, and skipped jobs (#16
 					updateRun: (_id: string, patch: Partial<CIRunRow>) => {
 						Object.assign(run, patch);
 					},
+					getJob: (id: string) => jobs.get(id)!,
 					listJobs: () => [...jobs.values()],
 					updateJob: (id: string, patch: Partial<CIJobRow>) => {
 						Object.assign(jobs.get(id)!, patch);

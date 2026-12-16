@@ -39,6 +39,7 @@ import type {
 	CIGithubWebhookRow,
 	CIJobRow,
 	CIRunRow,
+	CIStatusReport,
 	CIWorkflowRow,
 } from "../src/store/ci.ts";
 
@@ -186,6 +187,7 @@ function makeInMemoryCIHarness(
 	const runs = new Map<string, CIRunRow>();
 	const jobs = new Map<string, CIJobRow>();
 	const blobs = new Map<string, CIBlobRow>();
+	const reports = new Map<string, CIStatusReport>();
 	const webhooks = new Map<string, CIGithubWebhookRow>();
 	const workflows = new Map<string, CIWorkflowRow>();
 	const logs: string[] = [];
@@ -268,6 +270,20 @@ function makeInMemoryCIHarness(
 				log: (_level: number, msg: string) => logs.push(msg),
 			},
 			ci: {
+				latestStatusRun: (run: CIRunRow) =>
+					[...runs.values()]
+						.filter(
+							(r) =>
+								r.webhookId &&
+								r.githubRepo === run.githubRepo &&
+								r.sha === run.sha &&
+								r.workflowName === run.workflowName,
+						)
+						.sort((a, b) => b.createdAt - a.createdAt)[0]?.id,
+				statusReport: (scope: string) => reports.get(scope),
+				saveStatusReport: (report: CIStatusReport) => reports.set(report.scope, { ...report }),
+				dueStatusReports: (now: number) =>
+					[...reports.values()].filter((r) => r.dueAt > 0 && r.dueAt <= now).map((r) => r.scope),
 				dueWorkflows: (now: number) =>
 					[...workflows.values()].filter((w) => !w.paused && w.nextAt > 0 && w.nextAt <= now),
 				listWebhooks: (project: string) =>
@@ -419,6 +435,8 @@ function makeInMemoryCIHarness(
 	const service = createCIService(ctrl, ws, r2.bucket, "test-artifact-secret");
 	return {
 		...service,
+		reports,
+		commands: ctrl.commands,
 		logs,
 		worker,
 		elapse: (ms: number) => {
@@ -458,6 +476,340 @@ function makeInMemoryCIHarness(
 		},
 	};
 }
+
+function statusWebhook(): CIGithubWebhookRow {
+	return {
+		id: "ghw_dyn",
+		project: "demo",
+		repo: "demo",
+		githubRepo: "acme/demo",
+		githubHost: "github.com",
+		secret: "whsec_dyn",
+		reportMode: "status",
+		appId: "",
+		appInstallationId: "",
+		appPrivateKeyPem: "",
+		allowForkPrs: 0,
+		githubHookId: "",
+		active: 1,
+		lastDeliveryAt: 0,
+		lastDeliveryId: "",
+		lastEvent: "",
+		lastError: "",
+		createdAt: 1000,
+		updatedAt: 1000,
+	};
+}
+
+describe("GitHub status ownership", () => {
+	type Status = { context: string; state: string; target_url: string; description: string };
+	async function setup() {
+		const h = makeInMemoryCIHarness();
+		h.webhooks.set("ghw_dyn", statusWebhook());
+		const start = async (sha = "a".repeat(40)) => {
+			const run = await h.impl.startCIRun(
+				create(StartCIRunRequestSchema, {
+					project: "demo",
+					repo: "demo",
+					sha,
+					fresh: true,
+					workflowYaml: `
+name: CI
+on: push
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        slot: [a, b, c, d, e, f, g, h, i]
+    steps:
+      - run: echo test
+`,
+				}),
+				makeFakeHandlerCtx(),
+			);
+			if (!run.id) throw new Error("missing CI run ID");
+			Object.assign(h.runs.get(run.id)!, { webhookId: "ghw_dyn", githubRepo: "acme/demo" });
+			return run.id;
+		};
+		const rerun = (runId: string, index: number) =>
+			h.impl.rerunCINodes(
+				create(RerunCINodesRequestSchema, { runId, jobId: runId + "/test-" + index }),
+				makeFakeHandlerCtx(),
+			);
+		const cancel = (runId: string) =>
+			h.impl.cancelCIRun(create(CancelCIRunRequestSchema, { runId }), makeFakeHandlerCtx());
+		const posted: Status[] = [];
+		const original = globalThis.fetch;
+		const intercept = (send: (s: Status) => Promise<void>) => {
+			globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
+				if (typeof init?.body !== "string") throw new Error("expected a status POST");
+				const body = JSON.parse(init.body) as Status;
+				await send(body);
+				posted.push(body);
+				return Response.json({});
+			}) as typeof fetch;
+		};
+		const runId = await start();
+		intercept(async () => {});
+		return {
+			h,
+			runId,
+			start,
+			rerun,
+			cancel,
+			posted,
+			intercept,
+			restore: () => {
+				globalThis.fetch = original;
+			},
+		};
+	}
+
+	it("does not create nine errors for jobs cancelled before launch, but blocks manual cancellation", async () => {
+		const { h, runId, cancel, posted, restore } = await setup();
+		try {
+			await cancel(runId);
+			await h.flush();
+			expect(posted).toEqual([
+				expect.objectContaining({
+					context: "hotbed / CI",
+					state: "error",
+					description: expect.stringContaining("Cancelled"),
+				}),
+			]);
+		} finally {
+			restore();
+		}
+	});
+
+	it("serializes a delayed cancellation with the same-SHA replacement and ignores later stale updates", async () => {
+		const { h, runId, start, rerun, cancel, posted, intercept, restore } = await setup();
+		const sent = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		try {
+			intercept(async (s) => {
+				if (s.state === "error") {
+					sent.resolve();
+					await release.promise;
+				}
+			});
+			await cancel(runId);
+			await sent.promise;
+			expect(JSON.parse([...h.reports.values()][0].sent)[0][1]).toMatchObject({ uncertain: true });
+			const next = await start();
+			await rerun(next, 0);
+			release.resolve();
+			await h.flush();
+			await rerun(runId, 1);
+			await h.flush();
+			expect(posted.at(-1)).toMatchObject({
+				state: "pending",
+				target_url: "https://hotbed.test/ci/" + next,
+			});
+			expect(posted.filter((s) => s.state === "error" && s.context !== "hotbed / CI")).toEqual([]);
+		} finally {
+			release.resolve();
+			restore();
+		}
+	});
+
+	it("retires only pending legs when a replacement explicitly skips the dynamic matrix", async () => {
+		const { h, runId, start, rerun, posted, restore } = await setup();
+		try {
+			const dynamic = `
+name: CI
+on: push
+jobs:
+  test:
+    if: "false"
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include: \${{ fromJson(needs.changes.outputs.matrix) }}
+    steps:
+      - run: echo test
+`;
+			h.runs.get(runId)!.workflowYaml = dynamic;
+			const failed = h.jobs.get(runId + "/test-0")!;
+			Object.assign(failed, { status: "completed", conclusion: "failure" });
+			await rerun(runId, 1);
+			await h.flush();
+			const pending = h.jobs.get(runId + "/test-1")!;
+			const latest = (job: CIJobRow) =>
+				posted.filter((s) => s.context === "hotbed / CI / " + job.name).at(-1);
+			expect(latest(pending)?.state).toBe("pending");
+			const next = await start();
+			h.runs.get(next)!.workflowYaml = dynamic;
+			const placeholder = h.jobs.get(next + "/test-0")!;
+			for (const [id, j] of h.jobs) if (j.runId === next) h.jobs.delete(id);
+			h.jobs.set(next + "/test", {
+				...placeholder,
+				id: next + "/test",
+				matrixJson: "{}",
+				status: "completed",
+				conclusion: "skipped",
+			});
+			await h.runner.settleCI();
+			await h.flush();
+			expect(latest(pending)).toMatchObject({
+				state: "success",
+				description: "Skipped: not in the replacement matrix",
+			});
+			expect(latest(failed)?.state).toBe("failure");
+		} finally {
+			restore();
+		}
+	});
+
+	it("rejects stale reports from before rollout even with no stored writer", async () => {
+		const { h, start, runId, cancel, posted, restore } = await setup();
+		try {
+			const newer = await start();
+			await cancel(runId);
+			await h.flush();
+			expect(posted).toEqual([]);
+			await cancel(newer);
+			await h.flush();
+			expect(posted.map((s) => s.target_url)).toEqual(["https://hotbed.test/ci/" + newer]);
+		} finally {
+			restore();
+		}
+	});
+
+	it("coalesces case-insensitive duplicates and keeps a queued sibling pending", async () => {
+		const { h, runId, rerun, posted, restore } = await setup();
+		try {
+			const first = h.jobs.get(runId + "/test-0")!;
+			first.name = "Same";
+			Object.assign(h.jobs.get(runId + "/test-1")!, {
+				status: "completed",
+				conclusion: "success",
+				name: "SAME",
+			});
+			await rerun(runId, 2);
+			await h.flush();
+			expect(
+				posted.filter((s) => s.context.toLowerCase().endsWith("/ same")).map((s) => s.state),
+			).toEqual(["pending"]);
+			Object.assign(first, { status: "completed", conclusion: "failure" });
+			await rerun(runId, 3);
+			await h.flush();
+			expect(
+				posted.filter((s) => s.context.toLowerCase().endsWith("/ same")).map((s) => s.state),
+			).toEqual(["pending", "failure"]);
+		} finally {
+			restore();
+		}
+	});
+
+	it("ignores old command output that arrives after a rerun", async () => {
+		const { h, runId, rerun, posted, restore } = await setup();
+		const output = Promise.withResolvers<void>();
+		const reading = Promise.withResolvers<void>();
+		try {
+			const job = h.jobs.get(runId + "/test-0")!;
+			Object.assign(job, { status: "running", startedAt: 1, commandId: "old" });
+			h.finish(job, "success");
+			h.commands.outputStatus = async () => {
+				reading.resolve();
+				await output.promise;
+				return { eof: true, hasOutput: true };
+			};
+			const settling = h.runner.settleCI();
+			await reading.promise;
+			await rerun(runId, 0);
+			output.resolve();
+			await settling;
+			await h.flush();
+			expect(h.logs).not.toContain("ci settleRun failed");
+			expect(job).toMatchObject({ status: "queued", attempt: 2, conclusion: "" });
+			expect(posted.some((s) => s.state === "success")).toBe(false);
+		} finally {
+			output.resolve();
+			restore();
+		}
+	});
+
+	it("retries a lost response without reposting successful contexts", async () => {
+		const { h, runId, rerun, intercept, posted, restore } = await setup();
+		try {
+			let failed = false;
+			intercept(async (s) => {
+				if (!failed && s.context === "hotbed / CI") {
+					failed = true;
+					throw new Error("connection lost");
+				}
+			});
+			await rerun(runId, 0);
+			await h.flush();
+			expect(failed).toBe(true);
+			h.elapse(61_000);
+			h.runner.resumeStatusReports();
+			await h.flush();
+			expect(posted.map((s) => s.context).sort()).toEqual([
+				"hotbed / CI",
+				"hotbed / CI / " + h.jobs.get(runId + "/test-0")!.name,
+			]);
+			h.elapse(61_000);
+			h.runner.resumeStatusReports();
+			await h.flush();
+			expect(posted).toHaveLength(2);
+		} finally {
+			restore();
+		}
+	});
+
+	it("refreshes a published context when its replacement is queued, without affecting a different commit", async () => {
+		const { h, runId, start, cancel, rerun, posted, restore } = await setup();
+		try {
+			const job = h.jobs.get(runId + "/test-0")!;
+			Object.assign(job, { status: "running", startedAt: 1 });
+			await cancel(runId);
+			await h.flush();
+			const next = await start();
+			await rerun(next, 1);
+			await h.flush();
+			const context = "hotbed / CI / " + job.name;
+			expect(posted.filter((s) => s.context === context).map((s) => s.state)).toEqual([
+				"error",
+				"pending",
+			]);
+			const other = await start("b".repeat(40));
+			await cancel(other);
+			await h.flush();
+			expect(posted.filter((s) => s.target_url.endsWith(other)).map((s) => s.context)).toEqual([
+				"hotbed / CI",
+			]);
+		} finally {
+			restore();
+		}
+	});
+
+	it("replaces only rerun failures with pending and preserves a failed sibling through cancellation", async () => {
+		const { h, runId, rerun, cancel, posted, restore } = await setup();
+		try {
+			for (const i of [0, 1])
+				Object.assign(h.jobs.get(runId + "/test-" + i)!, {
+					status: "completed",
+					conclusion: "failure",
+				});
+			await cancel(runId);
+			await h.flush();
+			const context = (i: number) => "hotbed / CI / " + h.jobs.get(runId + "/test-" + i)!.name;
+			const latest = (name: string) => posted.filter((s) => s.context === name).at(-1)?.state;
+			expect(latest("hotbed / CI")).toBe("failure");
+			expect(latest(context(0))).toBe("failure");
+			await rerun(runId, 0);
+			await h.flush();
+			expect(latest(context(0))).toBe("pending");
+			expect(latest(context(1))).toBe("failure");
+			expect(latest("hotbed / CI")).toBe("failure");
+		} finally {
+			restore();
+		}
+	});
+});
 
 describe("PR priority over scheduled workflows", () => {
 	async function start(h: ReturnType<typeof makeInMemoryCIHarness>, event: string, jobs: string) {
@@ -1221,27 +1573,7 @@ jobs:
 		);
 
 		const h = makeInMemoryCIHarness();
-		h.webhooks.set("ghw_dyn", {
-			id: "ghw_dyn",
-			project: "demo",
-			repo: "demo",
-			githubRepo: "acme/demo",
-			githubHost: "github.com",
-			secret: "whsec_dyn",
-			reportMode: "status",
-			appId: "",
-			appInstallationId: "",
-			appPrivateKeyPem: "",
-			allowForkPrs: 0,
-			githubHookId: "",
-			active: 1,
-			lastDeliveryAt: 0,
-			lastDeliveryId: "",
-			lastEvent: "",
-			lastError: "",
-			createdAt: 1000,
-			updatedAt: 1000,
-		});
+		h.webhooks.set("ghw_dyn", statusWebhook());
 
 		const postedStatuses: Array<{ context: string; state: string; description: string }> = [];
 		const origFetch = globalThis.fetch;
