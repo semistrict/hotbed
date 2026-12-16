@@ -325,9 +325,9 @@ func TestWorkspacePutRmAndSnapshotsCLI(t *testing.T) {
 	if appRes.SizeBytes != 14 {
 		t.Fatalf("workspace put append = %+v", appRes)
 	}
-	// Large file (>512 KiB) exercises controller transparent chunking.
+	// Cross both the CLI and controller chunk boundaries with a short tail.
 	bigLocal := filepath.Join(t.TempDir(), "big.bin")
-	bigData := bytes.Repeat([]byte{0x42, 0x99, 0x00, 0xfe}, 200_000) // 800 KiB
+	bigData := bytes.Repeat([]byte{0x42, 0x99, 0x00, 0xfe}, 1_100_001)
 	if err := os.WriteFile(bigLocal, bigData, 0o644); err != nil {
 		t.Fatal(err)
 	}

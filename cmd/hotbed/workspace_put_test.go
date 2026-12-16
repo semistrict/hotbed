@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,16 +12,26 @@ import (
 
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/gen/hotbed/v1/hotbedv1connect"
+	"google.golang.org/protobuf/proto"
 )
 
 type fakePutClient struct {
 	hotbedv1connect.WorkspaceServiceClient
-	reqs []*pb.PutFileRequest
+	reqs   []*pb.PutFileRequest
+	size   int64
+	failAt int
 }
 
 func (f *fakePutClient) PutFile(_ context.Context, req *pb.PutFileRequest) (*pb.PutFileResponse, error) {
-	f.reqs = append(f.reqs, req)
-	return &pb.PutFileResponse{Path: req.Path, SizeBytes: int64(len(req.Data))}, nil
+	f.reqs = append(f.reqs, proto.CloneOf(req))
+	if f.failAt == len(f.reqs) {
+		return nil, io.ErrClosedPipe
+	}
+	if !req.Append {
+		f.size = 0
+	}
+	f.size += int64(len(req.Data))
+	return &pb.PutFileResponse{Path: req.Path, SizeBytes: f.size}, nil
 }
 
 // Regression test for board #17317 (1): warn when hotbed run is given a
@@ -111,7 +123,7 @@ func TestPutLocalDirUploadsTree(t *testing.T) {
 
 	fc := &fakePutClient{}
 	var stderr bytes.Buffer
-	res, err := putLocalDir(t.Context(), workerClients{calls: fc}, "ws-1", src, "app/uploaded", 0, &stderr)
+	res, err := putLocalDir(t.Context(), workerClients{calls: fc}, &pb.Workspace{Id: "ws-1"}, src, "app/uploaded", 0, &stderr)
 	if err != nil {
 		t.Fatalf("putLocalDir: %v", err)
 	}
@@ -139,5 +151,80 @@ func TestPutLocalDirUploadsTree(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "uploaded 2 files") {
 		t.Errorf("stderr = %q, want summary", stderr.String())
+	}
+}
+
+// Controller-side chunking happens too late for request body limits (#17952).
+func TestPutLocalDirBoundsUploadRequests(t *testing.T) {
+	src := t.TempDir()
+	data := bytes.Repeat([]byte{0, 0xff, 7}, 2<<20)
+	if err := os.WriteFile(filepath.Join(src, "large"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fc := &fakePutClient{}
+	res, err := putLocalDir(t.Context(), workerClients{calls: fc}, &pb.Workspace{Id: "ws"}, src, "dst", 0o755, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got bytes.Buffer
+	for i, req := range fc.reqs {
+		if len(req.Data) == 0 || len(req.Data) > 2<<20 || req.Append != (i > 0) || req.MkdirParents != (i == 0) || req.Mode != 0o755 || req.Path != "dst/large" || req.WorkspaceId != "ws" {
+			t.Fatalf("chunk %d: size=%d append=%t mkdir=%t mode=%o path=%q workspace=%q", i, len(req.Data), req.Append, req.MkdirParents, req.Mode, req.Path, req.WorkspaceId)
+		}
+		got.Write(req.Data)
+	}
+	if !bytes.Equal(got.Bytes(), data) || res.SizeBytes != int64(len(data)) {
+		t.Fatalf("uploaded %d bytes, reported %d, want %d intact", got.Len(), res.SizeBytes, len(data))
+	}
+}
+
+func TestWorkspacePutStream(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		append   bool
+		n, calls int
+		want     int64
+	}{
+		{"empty replace", false, 0, 1, 0},
+		{"empty append", true, 0, 1, 9},
+		{"exact boundary", false, putChunkBytes, 1, putChunkBytes},
+		{"append tail", true, putChunkBytes + 1, 2, 9 + putChunkBytes + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := &fakePutClient{size: 9}
+			input := bytes.NewReader(make([]byte, tc.n))
+			res, err := putWorkspaceReader(t.Context(), workerClients{calls: fc}, &pb.Workspace{Id: "ws"}, input, &pb.PutFileRequest{Path: "dest", Append: tc.append})
+			if err != nil || res.SizeBytes != tc.want || len(fc.reqs) != tc.calls {
+				t.Fatalf("response=%v err=%v calls=%d", res, err, len(fc.reqs))
+			}
+		})
+	}
+	fc := &fakePutClient{failAt: 2}
+	input := bytes.NewReader(make([]byte, 3*putChunkBytes))
+	_, err := putWorkspaceReader(t.Context(), workerClients{calls: fc}, &pb.Workspace{Id: "ws"}, input, &pb.PutFileRequest{Path: "dest"})
+	if !errors.Is(err, io.ErrClosedPipe) || len(fc.reqs) != 2 || input.Len() != putChunkBytes {
+		t.Fatalf("failed append: err=%v calls=%d unread=%d", err, len(fc.reqs), input.Len())
+	}
+}
+
+func TestReadOnlyNativePutChecksBeforeReplacing(t *testing.T) {
+	for _, direct := range []bool{false, true} {
+		limit := 512 << 10
+		if direct {
+			limit = putChunkBytes
+		}
+		fc := &fakePutClient{}
+		w := workerClients{calls: fc, direct: direct}
+		ws := &pb.Workspace{Id: "ws", Runtime: "host"}
+		put := func(n int) error {
+			_, err := putWorkspaceReader(t.Context(), w, ws, bytes.NewReader(make([]byte, n)), &pb.PutFileRequest{Path: "dest", Mode: 0o555})
+			return err
+		}
+		if err := put(limit + 1); err == nil || len(fc.reqs) != 0 {
+			t.Fatalf("oversize read-only put: err=%v writes=%d", err, len(fc.reqs))
+		}
+		if err := put(limit); err != nil || len(fc.reqs) != 1 || fc.reqs[0].Mode != 0o555 {
+			t.Fatalf("single read-only put: err=%v writes=%d", err, len(fc.reqs))
+		}
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"path"
 	"path/filepath"
 	"strconv"
+	"strings"
 
 	"github.com/semistrict/hotbed/internal/api"
 	"github.com/semistrict/hotbed/internal/filearchive"
@@ -232,7 +233,7 @@ type workspacePutCmd struct {
 	Stdin        bool   `xor:"source" help:"Read raw file bytes from stdin."`
 	Mode         string `help:"Octal POSIX permission bits (e.g. 0644 or 0755; default 0644, or local file mode for directory uploads)."`
 	MkdirParents bool   `name:"mkdir" help:"Create missing parent directories."`
-	Append       bool   `help:"Append to the file instead of atomically replacing it."`
+	Append       bool   `help:"Append instead of replacing. Interrupted multi-part uploads can leave a partial file."`
 }
 
 func (c *workspacePutCmd) Exec(ctx context.Context, d deps) (any, error) {
@@ -245,41 +246,34 @@ func (c *workspacePutCmd) Exec(ctx context.Context, d deps) (any, error) {
 		mode = uint32(v)
 	}
 
-	var data []byte
+	var input io.Reader = strings.NewReader(c.Text)
 	var localDir string
-	var err error
 	switch {
+	case c.File == "-" || c.Stdin:
+		input = d.stdin
 	case c.File != "":
-		if c.File == "-" {
-			data, err = io.ReadAll(d.stdin)
-		} else {
-			p := c.File
-			if !filepath.IsAbs(p) {
-				if wd, werr := d.getwd(); werr == nil {
-					p = filepath.Join(wd, p)
-				}
-			}
-			var st os.FileInfo
-			st, err = os.Stat(p)
-			if err == nil && st.IsDir() {
-				if c.Append {
-					return nil, api.Errorf(api.CodeInvalidArgs, "--append cannot be used when uploading a directory (%s)", p)
-				}
-				localDir = p
-			} else if err == nil {
-				data, err = os.ReadFile(p)
+		p := c.File
+		if !filepath.IsAbs(p) {
+			if wd, err := d.getwd(); err == nil {
+				p = filepath.Join(wd, p)
 			}
 		}
+		f, err := os.Open(p)
 		if err != nil {
 			return nil, api.Errorf(api.CodeInvalidArgs, "read input: %v", err)
 		}
-	case c.Stdin:
-		data, err = io.ReadAll(d.stdin)
+		defer f.Close()
+		st, err := f.Stat()
 		if err != nil {
-			return nil, api.Errorf(api.CodeInvalidArgs, "read stdin: %v", err)
+			return nil, api.Errorf(api.CodeInvalidArgs, "stat input: %v", err)
 		}
-	default:
-		data = []byte(c.Text)
+		if st.IsDir() {
+			if c.Append {
+				return nil, api.Errorf(api.CodeInvalidArgs, "--append cannot be used when uploading a directory (%s)", p)
+			}
+			localDir = p
+		}
+		input = f
 	}
 
 	ws, w, err := c.locate(ctx, d)
@@ -287,22 +281,86 @@ func (c *workspacePutCmd) Exec(ctx context.Context, d deps) (any, error) {
 		return nil, err
 	}
 	if localDir != "" {
-		return putLocalDir(ctx, w, ws.Id, localDir, c.Path, mode, d.stderr)
+		return putLocalDir(ctx, w, ws, localDir, c.Path, mode, d.stderr)
 	}
-	return w.calls.PutFile(ctx, &pb.PutFileRequest{
-		WorkspaceId:  ws.Id,
+	return putWorkspaceReader(ctx, w, ws, input, &pb.PutFileRequest{
 		Path:         c.Path,
-		Data:         data,
 		Mode:         mode,
 		MkdirParents: c.MkdirParents,
 		Append:       c.Append,
 	})
 }
 
+// The controller splits files for the worker tunnel, but the entire client
+// request must first fit through the HTTP endpoint (#17952). Keep requests
+// below 4 MiB even after base64 encoding and bound memory for piped input.
+const putChunkBytes = 2 << 20
+
+func putWorkspaceReader(ctx context.Context, w workerClients, ws *pb.Workspace, input io.Reader, req *pb.PutFileRequest) (*pb.PutFileResponse, error) {
+	req.WorkspaceId = ws.Id
+	// A native worker reopens the destination as its owner on every append.
+	// Refuse a read-only multipart upload before truncating an existing file.
+	if ws.Runtime == "host" && req.Mode != 0 && req.Mode&0o200 == 0 {
+		limit := putChunkBytes
+		if !w.direct {
+			limit = 512 << 10 // PUT_FILE_CHUNK_BYTES in the controller
+		}
+		data, err := io.ReadAll(io.LimitReader(input, int64(limit)+1))
+		if err != nil {
+			return nil, fmt.Errorf("read input for %s: %w", req.Path, err)
+		}
+		if len(data) > limit {
+			return nil, api.Errorf(api.CodeInvalidArgs, "upload %s: large native-host uploads need an owner-writable mode; use --mode %04o and chmod after upload", req.Path, req.Mode|0o200)
+		}
+		req.Data = data
+		return w.calls.PutFile(ctx, req)
+	}
+	var last *pb.PutFileResponse
+	var sent int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		data, err := io.ReadAll(io.LimitReader(input, putChunkBytes))
+		if err != nil {
+			return nil, fmt.Errorf("read input for %s after %d bytes: %w", req.Path, sent, err)
+		}
+		// An empty input still creates or truncates the destination. An
+		// exact multiple of the chunk size needs no trailing empty write.
+		if len(data) == 0 && last != nil {
+			return last, nil
+		}
+		req.Data = data
+		res, err := w.calls.PutFile(ctx, req)
+		if err != nil {
+			if sent == 0 {
+				return nil, err
+			}
+			return nil, fmt.Errorf("upload %s after %d confirmed bytes (file may be partial): %w", req.Path, sent, err)
+		}
+		// The first explicit append can start at an unknown file size.
+		// Subsequent replies must account for exactly the bytes sent.
+		want := last.GetSizeBytes() + int64(len(data))
+		if (last != nil || !req.Append) && res.SizeBytes != want {
+			return nil, fmt.Errorf("upload %s: unexpected size %d, expected %d", req.Path, res.SizeBytes, want)
+		}
+		if len(data) < putChunkBytes {
+			return res, nil
+		}
+		sent += int64(len(data))
+		if w.stderr != nil && sent%(16<<20) == 0 {
+			fmt.Fprintf(w.stderr, "hotbed: uploaded %s to %s\n", formatBytes(sent), req.Path)
+		}
+		last = res
+		req.Append = true
+		req.MkdirParents = false
+	}
+}
+
 // putLocalDir recursively uploads all regular files under localDir into
 // destPath in workspace wsID, preserving local POSIX file modes unless
 // explicitMode is non-zero (#17317).
-func putLocalDir(ctx context.Context, w workerClients, wsID, localDir, destPath string, explicitMode uint32, stderr io.Writer) (*pb.PutFileResponse, error) {
+func putLocalDir(ctx context.Context, w workerClients, ws *pb.Workspace, localDir, destPath string, explicitMode uint32, stderr io.Writer) (*pb.PutFileResponse, error) {
 	var files int
 	var totalBytes int64
 	err := filepath.WalkDir(localDir, func(src string, entry fs.DirEntry, walkErr error) error {
@@ -322,10 +380,11 @@ func putLocalDir(ctx context.Context, w workerClients, wsID, localDir, destPath 
 			}
 			return nil
 		}
-		data, err := os.ReadFile(src)
+		f, err := os.Open(src)
 		if err != nil {
 			return api.Errorf(api.CodeInvalidArgs, "read %s: %v", src, err)
 		}
+		defer f.Close()
 		fileMode := explicitMode
 		if fileMode == 0 {
 			if info, ierr := entry.Info(); ierr == nil {
@@ -333,10 +392,8 @@ func putLocalDir(ctx context.Context, w workerClients, wsID, localDir, destPath 
 			}
 		}
 		dst := path.Join(destPath, filepath.ToSlash(rel))
-		res, err := w.calls.PutFile(ctx, &pb.PutFileRequest{
-			WorkspaceId:  wsID,
+		res, err := putWorkspaceReader(ctx, w, ws, f, &pb.PutFileRequest{
 			Path:         dst,
-			Data:         data,
 			Mode:         fileMode,
 			MkdirParents: true,
 		})

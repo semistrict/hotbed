@@ -395,7 +395,9 @@ base64 -d | tar x`): a run's output is for reading, and is cut at `--max-output`
 
 - `hotbed workspace put PATH [--text STR | --file LOCAL | --stdin] [--mode 0644] [--mkdir] [--append]`
   writes or appends text or binary bytes directly into a live workspace (relative paths resolve
-  under `/work`, or give an absolute path).
+  under `/work`, or give an absolute path). Large files stream in chunks. An interruption can
+  leave a partial file. Repeat a replacement from the start. Check the destination size before
+  retrying an append to avoid duplicating bytes.
 - `hotbed workspace rm PATH [-r] [-f]` deletes a file or directory (`-r`) in a live workspace (`-f`
   succeeds if missing).
 - `hotbed workspace prepare-snapshot` pre-copies sealed extents of a live ephemeral workspace cell
