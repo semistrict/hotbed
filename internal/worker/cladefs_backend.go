@@ -1780,6 +1780,7 @@ func (e *Engine) prepareCladefsWorkspace(forkCtx context.Context, w *workspace, 
 					func(id string) { e.setPreparingWorkspaceBase(req.Id, id) },
 					e.startManagedFreshen,
 					ensureBaseOpts{
+						WorkspaceEngine: e,
 						BeginBase:       e.beginManagedBase,
 						Budget:          e.freshenBudget,
 						Now:             e.now,

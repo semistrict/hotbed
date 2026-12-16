@@ -320,6 +320,8 @@ type Engine struct {
 	// freshen runs in a VM of its own, by base ID, from when its freshen is
 	// queued until it is built or given up; kept in worker.db too.
 	baseBuilds map[string]*pb.BaseBuildRecord
+	// baseDemands counts preparing workspaces per full recipe, guarded by mu.
+	baseDemands map[baseDemandKey]*baseDemand
 	// resumed is the base builds the last restart left running, which
 	// NewEngine carries on once the engine is up.
 	resumed []resumedBaseBuild

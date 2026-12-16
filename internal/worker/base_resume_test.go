@@ -662,10 +662,10 @@ func TestAWorkspaceWhoseBaseWasPreparingGetsItBuiltAfterARestart(t *testing.T) {
 }
 
 type restartGitAuthClient struct {
-	mu      sync.Mutex
-	minted  int
-	user    string
-	token   string
+	mu     sync.Mutex
+	minted int
+	user   string
+	token  string
 }
 
 func (c *restartGitAuthClient) MintGitToken(_ context.Context, _ *pb.MintGitTokenRequest) (*pb.GitToken, error) {
@@ -887,32 +887,37 @@ func TestEnsureCancelsWhileWaitingForProjectLock(t *testing.T) {
 // Releasing a second workspace that is queued behind another workspace's
 // in-flight base freshen must succeed immediately instead of timing out.
 func TestReleaseWorkspaceCancelsWaiterBehindBaseBuild(t *testing.T) {
-	r := newRestartRig(t)
-	p := stepProject()
-	r.createVMWorkspace("wsa", p, "")
-	baseID, freshen := r.freshening(p)
-	cell := r.buildCell(baseID)
-	r.createVMWorkspace("wsb", p, "")
+	for _, tc := range []struct{ release, keep string }{{"wsb", "wsa"}, {"wsa", "wsb"}} {
+		t.Run("release-"+tc.release, func(t *testing.T) {
+			r := newRestartRig(t)
+			p := stepProject()
+			r.createVMWorkspace("wsa", p, "")
+			baseID, freshen := r.freshening(p)
+			cell := r.buildCell(baseID)
+			r.createVMWorkspace("wsb", p, "")
 
-	// While wsb waits on the project base lock, it must immediately link to
-	// wsa's in-flight baseID so WatchWorkspace/Cockpit shows live freshen
-	// progress rather than a static "preparing Firecracker VM base" (board 16730).
-	eventuallyTrue(t, "wsb linked to in-flight base "+baseID, func() bool {
-		wsb := r.workspace("wsb")
-		return wsb.GetBaseId() == baseID && strings.Contains(wsb.GetReason(), baseID)
-	})
+			// While wsb waits on the project base lock, it must immediately link to
+			// wsa's in-flight baseID so WatchWorkspace/Cockpit shows live freshen
+			// progress rather than a static "preparing Firecracker VM base" (board 16730).
+			eventuallyTrue(t, "wsb linked to in-flight base "+baseID, func() bool {
+				wsb := r.workspace("wsb")
+				return wsb.GetBaseId() == baseID && strings.Contains(wsb.GetReason(), baseID)
+			})
 
-	relCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	if err := r.eng.ReleaseWorkspace(relCtx, "wsb"); err != nil {
-		t.Fatalf("ReleaseWorkspace(wsb) while wsa holds base lock = %v, want nil", err)
+			relCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if err := r.eng.ReleaseWorkspace(relCtx, tc.release); err != nil {
+				t.Fatalf("ReleaseWorkspace(%s) during shared build = %v, want nil", tc.release, err)
+			}
+
+			// The remaining workspace must use the original command and cell,
+			// even when the workspace that started the build leaves (#18017).
+			r.guests.write(freshen, "::hotbed:: step 1/1 build\n::hotbed:: step-done build 1000\n")
+			r.guests.end(freshen, 0)
+			r.wantBuilt(p, baseID, cell)
+			r.wantReady(tc.keep, baseID)
+		})
 	}
-
-	// wsa's base build continues unaffected and completes normally.
-	r.guests.write(freshen, "::hotbed:: step 1/1 build\n::hotbed:: step-done build 1000\n")
-	r.guests.end(freshen, 0)
-	r.wantBuilt(p, baseID, cell)
-	r.wantReady("wsa", baseID)
 }
 
 // Two runs waiting for the same base both ride out a restart: the second

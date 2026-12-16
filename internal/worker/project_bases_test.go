@@ -419,3 +419,89 @@ func TestMissingWorkspaceBaseRequiresDefinitiveForkFailure(t *testing.T) {
 		t.Fatal("transient fork failure invalidated the base")
 	}
 }
+
+// A shared freshen must survive the release of its first workspace (#18017).
+func TestWorkspaceBaseDemand(t *testing.T) {
+	for _, mode := range []string{"finish", "release last", "different recipe", "worker stop"} {
+		t.Run(mode, func(t *testing.T) {
+			var h heldBases
+			bg, stop := context.WithCancelCause(t.Context())
+			defer stop(nil)
+			e := &Engine{bgCtx: bg}
+			first, release := context.WithCancel(bg)
+			defer release()
+			second, leave := context.WithCancel(bg)
+			defer leave()
+			started := make(chan context.Context, 2)
+			finish := make(chan struct{})
+			request := baseRequest{project: stepProject(), runtime: runtime.KindVM, recipe: "r1", baseID: "demo-vm-r1",
+				opts: ensureBaseOpts{WorkspaceEngine: e},
+				build: func(ctx context.Context, _ basePlan) (builtBase, error) {
+					started <- ctx
+					select {
+					case <-finish:
+						return builtBase{ref: cladefs.CellRef{Cell: 1, Version: 1}}, nil
+					case <-ctx.Done():
+						return builtBase{}, context.Cause(ctx)
+					}
+				},
+			}
+			run := func(ctx context.Context, req baseRequest) <-chan error {
+				result := make(chan error, 1)
+				go func() { _, err := h.ensure(ctx, req); result <- err }()
+				return result
+			}
+			owner := run(first, request)
+			build := <-started
+			waiting := make(chan struct{}, 2)
+			request.onBaseTarget = func(string) { waiting <- struct{}{} }
+			if mode == "different recipe" {
+				request.recipe = "r2"
+				request.baseID = "demo-vm-r2"
+			}
+			other := run(second, request)
+			<-waiting
+			release()
+			select {
+			case err := <-owner:
+				if err == nil {
+					t.Fatal("released owner succeeded")
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("release blocked on shared build")
+			}
+			switch mode {
+			case "finish":
+				if build.Err() != nil {
+					t.Fatal("first release cancelled the shared build")
+				}
+				close(finish)
+				if err := <-other; err != nil {
+					t.Fatal(err)
+				}
+				if len(started) != 0 {
+					t.Fatal("waiter rebuilt the base")
+				}
+			case "worker stop":
+				stop(errWorkerStopping)
+			case "release last":
+				leave()
+			case "different recipe":
+				defer leave()
+			}
+			select {
+			case <-build.Done():
+				if mode == "worker stop" && !workerStopping(build) {
+					t.Fatal("lost worker shutdown cause")
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("unneeded build kept running")
+			}
+			if mode != "finish" {
+				leave()
+				<-other
+			}
+			e.bg.Wait()
+		})
+	}
+}

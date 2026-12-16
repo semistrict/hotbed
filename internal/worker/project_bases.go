@@ -694,6 +694,120 @@ func (h *heldBases) ensureOnce(ctx context.Context, r baseRequest) (ensureBaseRe
 		}
 	}
 
+	return h.withBaseLock(ctx, r, func(ctx context.Context) (ensureBaseResult, error) {
+		fallback := pick()
+		if fallback.usable() && fallback.Recipe == r.recipe {
+			return handOut(fallback, "", false)
+		}
+		drift, coldReason := baseHasStructuralDrift(p, fallback, r.baseKey)
+		plan := basePlan{baseID: r.baseID, recipe: r.recipe, coldReason: coldReason, required: drift}
+		if coldReason == "" {
+			plan.prev = fallback
+		} else {
+			// Never fall back to a base whose OS base image (disk size, filesystem
+			// kind) or scratch epoch differs: handing out a legacy FXFS base to a
+			// CELL_KIND_DISK runtime crashes TakeCell with EEXIST (boards 15779,
+			// 15825), and handing out a pre-rebuild 64 GiB base defeats `project
+			// rebuild` and triggers cell ENOSPC / exit 160 crashes (board 15822).
+			fallback = nil
+		}
+		if opts.Budget != nil {
+			prevID := ""
+			if fallback != nil {
+				prevID = fallback.BaseID
+			}
+			dec := opts.Budget.decide(now(), name, r.runtime, r.recipe, setupHash,
+				p.GetScratchEpoch(), prevID, fallback != nil, plan.required, opts.AllowBackground, opts.Background)
+			switch dec.action {
+			case freshenActionSkip:
+				if fallback == nil {
+					if dec.retryAtMs > 0 {
+						return ensureBaseResult{}, &baseRetryError{err: dec.err, retryAt: time.UnixMilli(dec.retryAtMs)}
+					}
+					return ensureBaseResult{}, dec.err
+				}
+				logThrottled(name, r.runtime, fallback.BaseID, dec)
+				return handOut(fallback, dec.note, false)
+			case freshenActionDeferBackground:
+				return handOut(fallback, "", true)
+			}
+		}
+
+		if r.onBaseTarget != nil {
+			r.onBaseTarget(r.baseID)
+		}
+		h.setBuilding(name, r.baseID)
+		defer h.setBuilding(name, "")
+		built, err := r.build(ctx, plan)
+		// A base to build on that cannot be forked is gone (retired while this
+		// node still had it to hand): build on the held base instead, if that is
+		// another, else from the base image.
+		for forkErr := (*incrementalForkError)(nil); errors.As(err, &forkErr); {
+			failed := plan.prev
+			slog.Warn("could not fork the base to build on",
+				"project", name, "runtime", r.runtime, "prevBase", failed.BaseID, "err", forkErr.err)
+			if cladefs.IsGone(forkErr.err) {
+				h.forget(name, failed.Ref)
+			}
+			fallback, plan.prev = nil, nil
+			plan.coldReason = "incremental_fork_failed"
+			if held, _ := h.get(name); held.usable() && held.Ref != failed.Ref && buildableOn(held, p, r.baseKey) {
+				fallback, plan.prev, plan.coldReason = held, held, ""
+			}
+			built, err = r.build(ctx, plan)
+		}
+		return h.settle(ctx, r, plan, fallback, built, err)
+	})
+}
+
+// Workspace builds belong to all callers waiting for the same recipe. The
+// project lock still serializes different recipes, which must not keep each
+// other's builds alive. Register before waiting for the lock (#18017).
+type baseDemandKey struct {
+	project, runtime, recipe string
+	tenant                   uint64
+}
+
+type baseDemand struct {
+	ctx     context.Context
+	cancel  context.CancelFunc
+	waiters int
+}
+
+func (e *Engine) joinBase(r baseRequest) (context.Context, func()) {
+	key := baseDemandKey{r.project.GetName(), r.runtime, r.recipe, r.tenant}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.baseDemands == nil {
+		e.baseDemands = make(map[baseDemandKey]*baseDemand)
+	}
+	d := e.baseDemands[key]
+	if d == nil {
+		ctx, cancel := context.WithCancel(e.bgCtx)
+		d = &baseDemand{ctx: ctx, cancel: cancel}
+		e.baseDemands[key] = d
+	}
+	d.waiters++
+	return d.ctx, func() {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		d.waiters--
+		if d.waiters == 0 {
+			delete(e.baseDemands, key)
+			d.cancel()
+		}
+	}
+}
+
+func (h *heldBases) withBaseLock(ctx context.Context, r baseRequest, run func(context.Context) (ensureBaseResult, error)) (ensureBaseResult, error) {
+	name := r.project.GetName()
+	e := r.opts.WorkspaceEngine
+	var buildCtx context.Context
+	if e != nil {
+		var leave func()
+		buildCtx, leave = e.joinBase(r)
+		defer leave()
+	}
 	lock := h.lock(name)
 	if ctx.Err() != nil {
 		return ensureBaseResult{}, context.Cause(ctx)
@@ -709,70 +823,33 @@ func (h *heldBases) ensureOnce(ctx context.Context, r baseRequest) (ensureBaseRe
 			return ensureBaseResult{}, err
 		}
 	}
-	defer lock.Unlock()
-
-	fallback := pick()
-	if fallback.usable() && fallback.Recipe == r.recipe {
-		return handOut(fallback, "", false)
-	}
-	drift, coldReason := baseHasStructuralDrift(p, fallback, r.baseKey)
-	plan := basePlan{baseID: r.baseID, recipe: r.recipe, coldReason: coldReason, required: drift}
-	if coldReason == "" {
-		plan.prev = fallback
-	} else {
-		// Never fall back to a base whose OS base image (disk size, filesystem
-		// kind) or scratch epoch differs: handing out a legacy FXFS base to a
-		// CELL_KIND_DISK runtime crashes TakeCell with EEXIST (boards 15779,
-		// 15825), and handing out a pre-rebuild 64 GiB base defeats `project
-		// rebuild` and triggers cell ENOSPC / exit 160 crashes (board 15822).
-		fallback = nil
-	}
-	if opts.Budget != nil {
-		prevID := ""
-		if fallback != nil {
-			prevID = fallback.BaseID
-		}
-		dec := opts.Budget.decide(now(), name, r.runtime, r.recipe, setupHash,
-			p.GetScratchEpoch(), prevID, fallback != nil, plan.required, opts.AllowBackground, opts.Background)
-		switch dec.action {
-		case freshenActionSkip:
-			if fallback == nil {
-				if dec.retryAtMs > 0 {
-					return ensureBaseResult{}, &baseRetryError{err: dec.err, retryAt: time.UnixMilli(dec.retryAtMs)}
-				}
-				return ensureBaseResult{}, dec.err
-			}
-			logThrottled(name, r.runtime, fallback.BaseID, dec)
-			return handOut(fallback, dec.note, false)
-		case freshenActionDeferBackground:
-			return handOut(fallback, "", true)
-		}
+	if e == nil {
+		defer lock.Unlock()
+		return run(ctx)
 	}
 
-	if r.onBaseTarget != nil {
-		r.onBaseTarget(r.baseID)
+	// ReleaseWorkspace waits for this caller to return. Let it detach while
+	// the engine owns the lock through publication or cancellation cleanup.
+	done := make(chan struct{})
+	var result ensureBaseResult
+	var err error
+	e.mu.Lock()
+	started := e.startBgLocked(func(context.Context) {
+		defer close(done)
+		defer lock.Unlock()
+		result, err = run(buildCtx)
+	})
+	e.mu.Unlock()
+	if !started {
+		lock.Unlock()
+		return ensureBaseResult{}, errWorkerStopping
 	}
-	h.setBuilding(name, r.baseID)
-	defer h.setBuilding(name, "")
-	built, err := r.build(ctx, plan)
-	// A base to build on that cannot be forked is gone (retired while this
-	// node still had it to hand): build on the held base instead, if that is
-	// another, else from the base image.
-	for forkErr := (*incrementalForkError)(nil); errors.As(err, &forkErr); {
-		failed := plan.prev
-		slog.Warn("could not fork the base to build on",
-			"project", name, "runtime", r.runtime, "prevBase", failed.BaseID, "err", forkErr.err)
-		if cladefs.IsGone(forkErr.err) {
-			h.forget(name, failed.Ref)
-		}
-		fallback, plan.prev = nil, nil
-		plan.coldReason = "incremental_fork_failed"
-		if held, _ := h.get(name); held.usable() && held.Ref != failed.Ref && buildableOn(held, p, r.baseKey) {
-			fallback, plan.prev, plan.coldReason = held, held, ""
-		}
-		built, err = r.build(ctx, plan)
+	select {
+	case <-done:
+		return result, err
+	case <-ctx.Done():
+		return ensureBaseResult{}, context.Cause(ctx)
 	}
-	return h.settle(ctx, r, plan, fallback, built, err)
 }
 
 // handOut hands b out for r and holds it from now on.
