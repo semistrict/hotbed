@@ -620,3 +620,55 @@ func TestEnsureProfilePath(t *testing.T) {
 		t.Fatalf("second ensureProfilePath changed file: err=%v", err)
 	}
 }
+
+func TestWorkspaceRootMountReadiness(t *testing.T) {
+	for _, tc := range []struct {
+		name, spec                string
+		failure                   error
+		recoverAfter, wantRetries int
+	}{
+		{"published before ready", "xfs:/dev/vext0:dax=always", syscall.ENXIO, 8, 8},
+		{"device disappears during probe", "xfs:/dev/vext0", syscall.ENOENT, 1, 1},
+		{"never ready", "xfs:/dev/vext0", syscall.ENXIO, -1, 500},
+		{"filesystem error", "xfs:/dev/vext0", syscall.EIO, -1, 0},
+		{"non-device root", "cladefs:root", syscall.ENXIO, -1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			attempts, sleeps := 0, 0
+			ops := pivotRootOps{
+				rootIsInitramfs: func() (bool, error) { return false, nil },
+				stat:            func(string) (os.FileInfo, error) { return nil, nil },
+				sleep: func(d time.Duration) {
+					if d != 10*time.Millisecond || sleeps >= 500 {
+						t.Fatalf("unexpected delay %v after %d retries", d, sleeps)
+					}
+					sleeps++
+				},
+				mount: func(source, target, fs string, flags uintptr, data string) error {
+					if target == "/newroot" {
+						attempts++
+						if tc.recoverAfter < 0 || attempts <= tc.recoverAfter {
+							return tc.failure
+						}
+					}
+					return nil
+				},
+				mkdirAll:  func(string, os.FileMode) error { return nil },
+				pivotRoot: func(string, string) error { return nil },
+				chdir:     func(string) error { return nil },
+				unsetenv:  func(string) error { return nil },
+			}
+			pivoted, _, err := pivotToWorkspaceRootWithOps(nil, tc.spec, ops)
+			if tc.recoverAfter < 0 {
+				if !errors.Is(err, tc.failure) || pivoted {
+					t.Fatalf("pivoted=%v, err=%v, want %v", pivoted, err, tc.failure)
+				}
+			} else if err != nil || !pivoted {
+				t.Fatalf("pivoted=%v, err=%v, want successful boot", pivoted, err)
+			}
+			if sleeps != tc.wantRetries || attempts != tc.wantRetries+1 {
+				t.Fatalf("attempts=%d sleeps=%d, want %d retries", attempts, sleeps, tc.wantRetries)
+			}
+		})
+	}
+}

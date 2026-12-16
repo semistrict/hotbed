@@ -228,6 +228,33 @@ const (
 	tmpfsMagic = 0x01021994
 )
 
+// devtmpfs can publish the device node before virtio_extent accepts opens
+// (#18431). Use the mount itself as the readiness check. Share the original
+// five-second retry budget between discovery and opening the device.
+func mountWorkspaceRoot(log *slog.Logger, ops pivotRootOps, source, target, fs, opts string) error {
+	if !strings.HasPrefix(source, "/dev/") {
+		return ops.mount(source, target, fs, 0, opts)
+	}
+	_, err := ops.stat(source)
+	if errors.Is(err, os.ErrNotExist) {
+		_ = ops.mkdirAll("/dev", 0o755)
+		if mountErr := ops.mount("devtmpfs", "/dev", "devtmpfs", 0, ""); mountErr != nil && mountErr != syscall.EBUSY && log != nil {
+			log.Warn("mount devtmpfs on /dev before workspace root mount failed", "err", mountErr)
+		}
+		_, err = ops.stat(source)
+	}
+	for retry := 0; ; retry++ {
+		if err == nil {
+			err = ops.mount(source, target, fs, 0, opts)
+		}
+		if retry >= 500 || (!errors.Is(err, syscall.ENXIO) && !errors.Is(err, os.ErrNotExist)) {
+			return err
+		}
+		ops.sleep(10 * time.Millisecond)
+		_, err = ops.stat(source)
+	}
+}
+
 // pivotToWorkspaceRoot switches from the initramfs hotbed-guestd booted off to
 // the cladefs workspace rootfs specified by HOTBED_ROOT
 // (<fstype>:<source>[:<options>], e.g. "xfs:/dev/vext0:dax=always" or
@@ -255,38 +282,8 @@ func pivotToWorkspaceRootWithOps(log *slog.Logger, spec string, ops pivotRootOps
 	// Ensure mount propagation is private so pivot_root never fails with EINVAL.
 	_ = ops.mount("", "/", "", syscall.MS_PRIVATE|syscall.MS_REC, "")
 
-	// When mounting a block device (e.g. /dev/vext0) from an initramfs, mount
-	// devtmpfs on /dev first so the device node exists; it is then MS_MOVEd
-	// into /newroot/dev below.
-	if strings.HasPrefix(source, "/dev/") {
-		needDev := true
-		if ops.stat != nil {
-			if _, err := ops.stat(source); err == nil {
-				needDev = false
-			}
-		}
-		if needDev {
-			_ = ops.mkdirAll("/dev", 0o755)
-			if err := ops.mount("devtmpfs", "/dev", "devtmpfs", 0, ""); err != nil && err != syscall.EBUSY && log != nil {
-				log.Warn("mount devtmpfs on /dev before workspace root mount failed", "err", err)
-			}
-			if ops.stat != nil {
-				sleep := ops.sleep
-				if sleep == nil {
-					sleep = time.Sleep
-				}
-				for range 500 {
-					if _, err := ops.stat(source); err == nil {
-						break
-					}
-					sleep(10 * time.Millisecond)
-				}
-			}
-		}
-	}
-
 	const newRoot = "/newroot"
-	if err := ops.mount(source, newRoot, fstype, 0, mountOpts); err != nil {
+	if err := mountWorkspaceRoot(log, ops, source, newRoot, fstype, mountOpts); err != nil {
 		return false, false, fmt.Errorf("mount workspace root %s (%s) on %s: %w", source, fstype, newRoot, err)
 	}
 
