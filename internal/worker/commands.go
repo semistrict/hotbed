@@ -1206,6 +1206,25 @@ func (e *Engine) admit(ctx context.Context) {
 	// ahead is the oldest measurement still waiting, which later ones wait
 	// for; holder is one that waits for room, which later work waits behind.
 	var ahead, holder *command
+	recordWaitLocked := func(c *command, kind, reason string, holds bool) {
+		// The numbers change every step and go in heartbeats; the kind of
+		// wait is an event.
+		c.cmd().Reason = reason
+		if kind != c.waiting {
+			c.waiting = kind
+			ch := change{what: "waiting", detail: reason}
+			if kind != "preparing" {
+				ch.feed = feed(feedWait, fmt.Sprintf("wait %s · %s", c.cmd().Argv, reason), ref("command", c.cmd().Id))
+			}
+			e.saveCommand(c, ch)
+		}
+		if c.cmd().Bench {
+			ahead = cmp.Or(ahead, c)
+			if holds {
+				holder = cmp.Or(holder, c)
+			}
+		}
+	}
 	for _, c := range waiting {
 		e.mu.Lock()
 		if e.restarting || ctx.Err() != nil {
@@ -1266,23 +1285,7 @@ func (e *Engine) admit(ctx context.Context) {
 		}
 		if kind != "" {
 			releaseVM()
-			// The numbers change every step and go in heartbeats; the kind of
-			// wait is an event.
-			c.cmd().Reason = reason
-			if kind != c.waiting {
-				c.waiting = kind
-				ch := change{what: "waiting", detail: reason}
-				if kind != "preparing" {
-					ch.feed = feed(feedWait, fmt.Sprintf("wait %s · %s", c.cmd().Argv, reason), ref("command", c.cmd().Id))
-				}
-				e.saveCommand(c, ch)
-			}
-			if c.cmd().Bench {
-				ahead = cmp.Or(ahead, c)
-				if holds {
-					holder = cmp.Or(holder, c)
-				}
-			}
+			recordWaitLocked(c, kind, reason, holds)
 			e.mu.Unlock()
 			continue
 		}
@@ -1442,6 +1445,15 @@ func (e *Engine) admit(ctx context.Context) {
 					removeTmp(volPath, cmdID)
 				}
 				return
+			}
+			if !alreadyEnded && !stopping && errors.Is(err, errBootMemoryFull) {
+				// Retry on a later admission pass, never sleep in the node-wide
+				// admission loop. The original queue deadline still applies.
+				c.bootRetryAt = e.now().Add(5 * time.Second)
+				recordWaitLocked(c, "memory", bootMemoryWait, true)
+				finishAdmit()
+				e.mu.Unlock()
+				continue
 			}
 			slog.Error("start command", "command", cmdID, "err", err)
 			if !alreadyEnded && !stopping {
@@ -1699,6 +1711,9 @@ func (e *Engine) admissionBlocker(c, ahead, holder *command) (kind, reason strin
 }
 
 func (e *Engine) admissionBlockerFor(c, ahead, holder *command, mem sysinfo.Mem, hasMem bool) (kind, reason string, holds bool) {
+	if e.now().Before(c.bootRetryAt) {
+		return "memory", bootMemoryWait, true
+	}
 	if e.systemUpgrading {
 		return "upgrade", "waiting: node is upgrading cladefs", true
 	}

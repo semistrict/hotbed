@@ -45,6 +45,7 @@ type lifecycleTestResolver struct {
 	cellBusy map[string]bool
 	// bootTimeout names workspaces whose VM times out waiting for hotbed-guestd.
 	bootTimeout map[string]bool
+	bootError   func(string) error
 }
 
 func newLifecycleTestResolver() *lifecycleTestResolver {
@@ -64,6 +65,11 @@ func (r *lifecycleTestResolver) EnsureVM(_ context.Context, wsID string, size un
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.sizes[wsID] = size
+	if r.bootError != nil {
+		if err := r.bootError(wsID); err != nil {
+			return nil, err
+		}
+	}
 	if r.cellLost[wsID] {
 		return nil, fmt.Errorf("vm %s: %w", wsID, errNoWorkspaceCell)
 	}

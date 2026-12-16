@@ -625,6 +625,7 @@ type command struct {
 	deactivating bool
 	// waiting is the kind of wait a queued command last said it had.
 	waiting string
+	bootRetryAt time.Time // throttle rejected VM memory allocations between admission kicks
 	// tmpGone closes once its temporary directory is removed; nil until it
 	// ends in this worker's life.
 	tmpGone chan struct{}

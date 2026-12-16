@@ -809,3 +809,83 @@ func TestFileAccessDoesNotQueueForGuestMemory(t *testing.T) {
 		t.Fatalf("download should report unavailable RAM immediately, got %v (context %v)", err, ctx.Err())
 	}
 }
+
+// A VM may lose the race for memory after admission but before any guest
+// command starts. Exercise the real allocation error, including its wrapping.
+func refusedBootMemory(t *testing.T) error {
+	t.Helper()
+	api := newStrictVMCladefsClient()
+	api.createHook = func(context.Context, *cladefsdv1.CreateCellRequest) error {
+		return status.Error(codes.ResourceExhausted, "host full")
+	}
+	b, _ := newTestVMBackend(t, api, newFakeVMLauncher())
+	_, err := (vmMemoryCellStore{b: b}).CreateMemoryCell(t.Context(), 1<<30)
+	if !cladefs.IsResourceExhausted(err) {
+		t.Fatalf("memory allocation: %v", err)
+	}
+	return err
+}
+
+func TestVMAllocationCommandWait(t *testing.T) {
+	e, r, _, now := newLifecycleTestEngine(t)
+	seedTestVMWorkspace(t, e, r, "ws-memory", *now)
+	refusal := refusedBootMemory(t)
+	r.bootError = func(string) error { return refusal }
+	cmd, err := e.Exec(t.Context(), &pb.RunCommandRequest{Id: "cmd-memory", WorkspaceId: "ws-memory", Args: []string{"/bin/sh", "-c", "true"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.admit(t.Context())
+	got, _ := e.Command(cmd.Id)
+	if got.State != queued || !strings.Contains(got.Reason, "memory") {
+		t.Fatalf("expected memory wait, got %v %q", got.State, got.Reason)
+	}
+	r.mu.Lock()
+	r.bootError = nil
+	r.mu.Unlock()
+	*now = now.Add(10 * time.Second)
+	waitForCommandState(t, e, cmd.Id, succeeded)
+}
+
+func TestVMAllocationSyncWait(t *testing.T) {
+	e, r, _, now := newLifecycleTestEngine(t)
+	seedTestVMWorkspace(t, e, r, "ws-memory", *now)
+	refusal := refusedBootMemory(t)
+	other := status.Error(codes.ResourceExhausted, "unrelated limit")
+	calls := 0
+	r.bootError = func(string) error {
+		calls++
+		if calls == 1 {
+			return refusal
+		}
+		return other
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	_, err := e.applyViaRuntime(ctx, "ws-memory", "app", "unused", "", "", nil)
+	if !errors.Is(err, other) || calls != 2 {
+		t.Fatalf("got %v after %d calls, want unrelated error after 2", err, calls)
+	}
+}
+
+func TestVMAllocationBenchmarkKeepsPlace(t *testing.T) {
+	e, r, _, now := newLifecycleTestEngineWith(t, func(c *EngineConfig) { c.Bench = fake.NewIsolation("4-7", 4) })
+	refusal := refusedBootMemory(t)
+	r.bootError = func(id string) error {
+		if id == "measure" {
+			return refusal
+		}
+		return nil
+	}
+	for _, id := range []string{"measure", "later"} {
+		seedTestVMWorkspace(t, e, r, id, *now)
+		if _, err := e.Exec(t.Context(), &pb.RunCommandRequest{Id: id, WorkspaceId: id, Bench: id == "measure", Args: []string{"/bin/sh", "-c", "true"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.admit(t.Context())
+	got, _ := e.Command("later")
+	if got.State != queued || !strings.Contains(got.Reason, "behind measurement") {
+		t.Fatalf("later command got %v %q", got.State, got.Reason)
+	}
+}

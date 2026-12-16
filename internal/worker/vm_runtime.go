@@ -627,7 +627,7 @@ func (e *Engine) scheduleGuestCacheReclaimLocked(now time.Time, mem sysinfo.Mem,
 func (e *Engine) applyViaRuntime(ctx context.Context, wsID, repo, bundlePath, commit, baseCommit string, subs []gitops.SubCheckout) (int, error) {
 	defer e.useVM(wsID)()
 	_, uid, gid := e.guestIdentity()
-	return e.cfg.Runtime.ApplySync(ctx, wsID, runtime.SyncSpec{
+	spec := runtime.SyncSpec{
 		Repo:       repo,
 		BundlePath: bundlePath,
 		Commit:     commit,
@@ -636,7 +636,22 @@ func (e *Engine) applyViaRuntime(ctx context.Context, wsID, repo, bundlePath, co
 		Env:        e.sandboxEnv(),
 		UID:        uid,
 		GID:        gid,
+	}
+	// Sync may boot a stopped VM before command admission. Never replay a
+	// sync after the guest could have received any of the bundle.
+	var changed int
+	err := retryCladefsdWhile(ctx, time.Now, func() (err error) {
+		changed, err = e.cfg.Runtime.ApplySync(ctx, wsID, spec)
+		return err
+	}, func(reason string, err error) {
+		slog.Info("workspace sync waiting for VM memory", "workspace", wsID, "reason", reason, "err", err)
+	}, func(err error) (string, time.Duration, bool) {
+		if !errors.Is(err, errBootMemoryFull) {
+			return "", 0, false
+		}
+		return cladefsdWait(err)
 	})
+	return changed, err
 }
 
 // useVM holds wsID's VM up, booting it if need be, while something other
