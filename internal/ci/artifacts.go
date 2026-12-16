@@ -470,7 +470,7 @@ func uploadRemoteArtifactWithLimit(ctx context.Context, baseURL, token, artName,
 // Retry the same immutable artifact only on transport or transient HTTP
 // errors. Replaying the tar overwrites partial regular files. A bad archive
 // or local write error cannot be fixed by another GET.
-func downloadRemoteArtifact(ctx context.Context, baseURL, token, artName, destDir string) error {
+func downloadRemoteArtifact(ctx context.Context, baseURL, token, artName, destDir string) (err error) {
 	endpoint := strings.TrimRight(baseURL, "/") + "/" + url.PathEscape(sanitizeKey(artName))
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
 	defer cancel()
@@ -479,8 +479,11 @@ func downloadRemoteArtifact(ctx context.Context, baseURL, token, artName, destDi
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
+	// Retries replay into the same tree. Keep it writable until the final attempt.
+	var dirs directoryModes
+	defer func() { err = errors.Join(err, dirs.finish(destDir)) }()
 	for attempt := 0; ; attempt++ {
-		retry, err := downloadArtifactAttempt(req, artName, destDir)
+		retry, err := downloadArtifactAttempt(req, artName, destDir, &dirs)
 		if !retry || attempt == 2 {
 			return err
 		}
@@ -492,7 +495,7 @@ func downloadRemoteArtifact(ctx context.Context, baseURL, token, artName, destDi
 	}
 }
 
-func downloadArtifactAttempt(req *http.Request, artName, destDir string) (bool, error) {
+func downloadArtifactAttempt(req *http.Request, artName, destDir string, dirs *directoryModes) (bool, error) {
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return true, fmt.Errorf("download artifact %q: %w", artName, err)
@@ -506,7 +509,7 @@ func downloadArtifactAttempt(req *http.Request, artName, destDir string) (bool, 
 		return code == 408 || code == 429 || code >= 500, fmt.Errorf("download artifact %q: HTTP %d: %s", artName, code, strings.TrimSpace(string(body)))
 	}
 	body := artifactReader{Reader: resp.Body}
-	if err := extractTarSafe(&body, destDir); err != nil {
+	if err := extractTarSafe(&body, destDir, dirs); err != nil {
 		return body.failed, fmt.Errorf("extract artifact %q: %w", artName, err)
 	}
 	return false, nil
@@ -747,7 +750,9 @@ func downloadRemoteCache(ctx context.Context, baseURL, token, rawKey string, res
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 			return "", false, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 		}
-		if err := extractTarSafe(resp.Body, destDir); err != nil {
+		var dirs directoryModes
+		err = extractTarSafe(resp.Body, destDir, &dirs)
+		if err := errors.Join(err, dirs.finish(destDir)); err != nil {
 			return "", false, fmt.Errorf("extract cache archive: %w", err)
 		}
 		matched := strings.TrimSpace(resp.Header.Get("X-Hotbed-Cache-Key"))
@@ -834,7 +839,51 @@ func writeDirTar(w io.Writer, rootDir string) error {
 	return tw.Close()
 }
 
-func extractTarSafe(r io.Reader, destDir string) error {
+// Go modules contain 0555 directories. Temporarily add owner access to
+// newly created directories, then restore their modes children first (#17909).
+type directoryModes []directoryMode
+type directoryMode struct {
+	name string
+	mode os.FileMode
+}
+
+func (dirs *directoryModes) mkdir(root *os.Root, name string, mode os.FileMode) error {
+	if mode&0o700 == 0o700 {
+		return root.MkdirAll(name, mode)
+	}
+	if err := root.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+		return err
+	}
+	if err := root.Mkdir(name, mode|0o700); err != nil {
+		if !errors.Is(err, fs.ErrExist) {
+			return err
+		}
+		// Leave an existing destination's permissions alone.
+		return root.MkdirAll(name, mode)
+	}
+	*dirs = append(*dirs, directoryMode{name, mode})
+	return nil
+}
+
+func (dirs directoryModes) finish(dest string) error {
+	if len(dirs) == 0 {
+		return nil
+	}
+	root, err := os.OpenRoot(dest)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	var result error
+	for i := len(dirs) - 1; i >= 0; i-- {
+		if err := root.Chmod(dirs[i].name, dirs[i].mode); err != nil {
+			result = errors.Join(result, err)
+		}
+	}
+	return result
+}
+
+func extractTarSafe(r io.Reader, destDir string, dirs *directoryModes) error {
 	absDest, err := filepath.Abs(destDir)
 	if err != nil {
 		return err
@@ -842,6 +891,11 @@ func extractTarSafe(r io.Reader, destDir string) error {
 	if err := os.MkdirAll(absDest, 0o755); err != nil {
 		return err
 	}
+	root, err := os.OpenRoot(absDest)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
 	tr := tar.NewReader(r)
 	for {
 		hdr, err := tr.Next()
@@ -864,7 +918,7 @@ func extractTarSafe(r io.Reader, destDir string) error {
 		}
 		switch hdr.Typeflag {
 		case tar.TypeDir:
-			if err := os.MkdirAll(target, os.FileMode(hdr.Mode).Perm()); err != nil {
+			if err := dirs.mkdir(root, clean, os.FileMode(hdr.Mode).Perm()); err != nil {
 				return err
 			}
 		case tar.TypeReg:

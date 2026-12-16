@@ -766,13 +766,30 @@ func (jr *jobRunner) tryBuiltin(ctx context.Context, uses string, with, stepEnv,
 	return false, nil
 }
 
+// removeCacheTree also handles module directories copied with their original
+// read-only modes. Only walk the remaining tree if ordinary removal fails.
+func removeCacheTree(dir string) error {
+	if err := os.RemoveAll(dir); !errors.Is(err, os.ErrPermission) {
+		return err
+	}
+	if err := filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil || !d.IsDir() {
+			return err
+		}
+		return os.Chmod(p, 0o700)
+	}); err != nil {
+		return err
+	}
+	return os.RemoveAll(dir)
+}
+
 func (jr *jobRunner) restoreCache(ctx context.Context, primary string, restoreKeys, paths []string) (string, bool, error) {
 	if jr.spec.CacheBaseURL != "" && jr.spec.CacheToken != "" {
 		stage, err := os.MkdirTemp(jr.tempDir, "cache-restore-*")
 		if err != nil {
 			return "", false, fmt.Errorf("create cache restore dir: %w", err)
 		}
-		defer func() { _ = os.RemoveAll(stage) }()
+		defer removeCacheTree(stage)
 
 		matched, isExact, err := downloadRemoteCache(ctx, jr.spec.CacheBaseURL, jr.spec.CacheToken, primary, restoreKeys, stage)
 		if err != nil || matched == "" {
@@ -791,7 +808,7 @@ func (jr *jobRunner) applyStagedCache(ctx context.Context, base string, paths []
 		src := filepath.Join(base, fmt.Sprintf("p%d", pi))
 		if _, err := os.Stat(src); err == nil {
 			dst := resolveDir(jr.workDir, p)
-			if err := os.RemoveAll(dst); err != nil {
+			if err := removeCacheTree(dst); err != nil {
 				return fmt.Errorf("clear cache target %q: %w", dst, err)
 			}
 			if err := copyTreeCoW(ctx, src, dst); err != nil {
@@ -838,7 +855,7 @@ func (jr *jobRunner) saveCache(ctx context.Context, key string, paths []string) 
 		if err != nil {
 			return fmt.Errorf("create cache save staging dir: %w", err)
 		}
-		defer func() { _ = os.RemoveAll(stage) }()
+		defer removeCacheTree(stage)
 
 		copied := 0
 		for i, p := range paths {
@@ -877,7 +894,7 @@ func (jr *jobRunner) saveLocalCache(ctx context.Context, key string, paths []str
 		return nil
 	}
 	tmp := dest + ".tmp"
-	_ = os.RemoveAll(tmp)
+	_ = removeCacheTree(tmp)
 	if err := os.MkdirAll(tmp, 0o755); err != nil {
 		return err
 	}
@@ -885,7 +902,7 @@ func (jr *jobRunner) saveLocalCache(ctx context.Context, key string, paths []str
 		src := resolveDir(jr.workDir, p)
 		if _, err := os.Stat(src); err == nil {
 			if err := copyTreeCoW(ctx, src, filepath.Join(tmp, fmt.Sprintf("p%d", i))); err != nil {
-				_ = os.RemoveAll(tmp)
+				_ = removeCacheTree(tmp)
 				return err
 			}
 		}
@@ -2055,17 +2072,25 @@ func copyTreeCoW(ctx context.Context, src, dst string) error {
 	if cmd != nil && cmd.Run() == nil {
 		return nil
 	}
-	return filepath.Walk(src, func(p string, fi os.FileInfo, werr error) error {
+	parent := filepath.Dir(dst)
+	root, err := os.OpenRoot(parent)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	var dirs directoryModes
+	err = filepath.Walk(src, func(p string, fi os.FileInfo, werr error) error {
 		if werr != nil {
 			return werr
 		}
 		rel, _ := filepath.Rel(src, p)
 		target := filepath.Join(dst, rel)
 		if fi.IsDir() {
-			return os.MkdirAll(target, fi.Mode().Perm())
+			return dirs.mkdir(root, filepath.Join(filepath.Base(dst), rel), fi.Mode().Perm())
 		}
 		return copyFile(p, target, fi.Mode())
 	})
+	return errors.Join(err, dirs.finish(parent))
 }
 
 func copyFile(src, dst string, mode os.FileMode) error {

@@ -665,12 +665,20 @@ jobs:
 }
 
 func TestDownloadRemoteArtifactRetry(t *testing.T) {
-	src := t.TempDir()
+	tree := t.TempDir()
+	src := filepath.Join(tree, "module")
+	if err := os.Mkdir(src, 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(src, 0755) })
 	if err := os.WriteFile(filepath.Join(src, "result"), []byte("complete"), 0644); err != nil {
 		t.Fatal(err)
 	}
 	var archive bytes.Buffer
-	if err := writeDirTar(&archive, src); err != nil {
+	if err := os.Chmod(src, 0555); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeDirTar(&archive, tree); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
@@ -687,7 +695,7 @@ func TestDownloadRemoteArtifactRetry(t *testing.T) {
 						panic(http.ErrAbortHandler)
 					case 200:
 						w.Header().Set("Content-Length", strconv.Itoa(archive.Len()))
-						w.Write(archive.Bytes()[:514])
+						w.Write(archive.Bytes()[:1026])
 					default:
 						w.WriteHeader(tc.status)
 					}
@@ -702,10 +710,74 @@ func TestDownloadRemoteArtifactRetry(t *testing.T) {
 				t.Fatalf("calls=%d err=%v", calls.Load(), err)
 			}
 			if err == nil {
-				if b, err := os.ReadFile(filepath.Join(dst, "result")); err != nil || string(b) != "complete" {
+				module := filepath.Join(dst, "module")
+				t.Cleanup(func() { _ = os.Chmod(module, 0755) })
+				if fi, err := os.Stat(module); err != nil || fi.Mode().Perm() != 0555 {
+					t.Fatalf("module mode: %v %v", fi, err)
+				}
+				if b, err := os.ReadFile(filepath.Join(module, "result")); err != nil || string(b) != "complete" {
 					t.Fatalf("result=%q err=%v", b, err)
 				}
 			}
 		})
+	}
+}
+
+// Go module caches contain read-only directories as well as read-only files.
+// Exercise both a fresh restore and replacing an already populated cache.
+func TestRemoteCacheReadOnlyTree(t *testing.T) {
+	srv := newFakeRemoteCacheServer(t, "token")
+	jr := &jobRunner{
+		spec:    JobSpec{CacheBaseURL: srv.URL, CacheToken: "token"},
+		workDir: t.TempDir(), tempDir: t.TempDir(),
+		stdout: io.Discard, masker: NewSecretMasker(nil),
+	}
+	module := filepath.Join(jr.workDir, "mod", "example.com", "lib@v1")
+	file := filepath.Join(module, "LICENSE")
+	if err := os.MkdirAll(module, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte("license"), 0444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(module, 0555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		for _, root := range []string{jr.workDir, jr.tempDir} {
+			_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+				if err == nil && d.IsDir() {
+					return os.Chmod(p, 0700)
+				}
+				return err
+			})
+		}
+	})
+	// Force the portable copy path for one round as well.
+	paths := []string{"mod"}
+	if err := jr.saveCache(t.Context(), "modules", paths); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(jr.workDir, "mod"), filepath.Join(jr.workDir, "original")); err != nil {
+		t.Fatal(err)
+	}
+	for round := range 2 {
+		if round == 1 {
+			t.Setenv("PATH", t.TempDir())
+		}
+		if key, exact, err := jr.restoreCache(t.Context(), "modules", nil, paths); err != nil || !exact || key != "modules" {
+			t.Fatalf("restore %q exact=%t: %v", key, exact, err)
+		}
+		if b, err := os.ReadFile(file); err != nil || string(b) != "license" {
+			t.Fatalf("license %q: %v", b, err)
+		}
+		for p, want := range map[string]os.FileMode{module: 0555, file: 0444} {
+			if st, err := os.Stat(p); err != nil || st.Mode().Perm() != want {
+				t.Fatalf("%s want %o, got %v (%v)", p, want, st, err)
+			}
+		}
+		if files, err := os.ReadDir(jr.tempDir); err != nil || len(files) != 0 {
+			t.Fatalf("staging leftovers %v: %v", files, err)
+		}
 	}
 }
