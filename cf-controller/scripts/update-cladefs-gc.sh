@@ -20,7 +20,7 @@ trap 'rm -r "$tmp"' EXIT
 fetch_asset() {
   local name=$1 dst=$2
   if command -v cf >/dev/null 2>&1; then
-    if cf r2 objects get "artifacts/cladefs/$tag/$name" --bucket-name "$bucket" --output "$dst" >/dev/null 2>&1; then
+    if cf r2 objects get "artifacts/cladefs/$tag/$name" --bucket-name "$bucket" --quiet >"$dst" 2>/dev/null; then
       return 0
     fi
   fi
