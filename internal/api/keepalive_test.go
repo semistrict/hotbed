@@ -178,3 +178,19 @@ func TestFromConnectTreatsNetworkConnectionLostAsRetryable(t *testing.T) {
 		t.Fatalf("FromConnect(Network connection lost) = %+v, want retryable CONTROLLER_UNREACHABLE", got)
 	}
 }
+
+func TestNetworkLossPreservesApplicationErrors(t *testing.T) {
+	for _, e := range []*api.Error{
+		api.Errorf(api.CodeCommandStopped, "Network connection lost."),
+		api.Errorf(api.CodeNotAuthorized, "Network connection lost."),
+		api.Errorf(api.CodeInternal, "command failed: Network connection lost."),
+	} {
+		if got := api.FromConnect(e); got.Code != e.Code || got.Retryable {
+			t.Errorf("FromConnect(%v) = %+v, want original non-retryable error", e, got)
+		}
+	}
+	e := api.Errorf(api.CodeInternal, "Network connection lost.")
+	if got := api.FromConnect(e); got.Code != api.CodeControllerUnreachable || !got.Retryable || e.Code != api.CodeInternal || e.Retryable {
+		t.Errorf("FromConnect should classify a disconnect without mutating the source: got %+v, source %+v", got, e)
+	}
+}

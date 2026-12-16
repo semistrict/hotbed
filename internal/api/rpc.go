@@ -199,7 +199,7 @@ func FromConnect(err error) *Error {
 	}
 	var e *Error
 	if errors.As(err, &e) {
-		return e
+		return classifyDisconnect(e)
 	}
 	var ce *connect.Error
 	if !errors.As(err, &ce) {
@@ -211,7 +211,7 @@ func FromConnect(err error) *Error {
 			continue
 		}
 		if info, ok := msg.(*hotbedv1.ErrorInfo); ok {
-			return &Error{Code: Code(info.Code), Message: ce.Message(), Suggestion: info.Suggestion, Retryable: info.Retryable}
+			return classifyDisconnect(&Error{Code: Code(info.Code), Message: ce.Message(), Suggestion: info.Suggestion, Retryable: info.Retryable})
 		}
 	}
 	code := ce.Code()
@@ -233,6 +233,17 @@ func FromConnect(err error) *Error {
 	default:
 		return &Error{Code: CodeInternal, Message: err.Error()}
 	}
+}
+
+// A dropped Durable Object connection can reach the CLI as an INTERNAL
+// ErrorInfo from the controller instead of a bare transport error (#18369).
+// Only override the exact platform error, never an application message
+// quoting it or a more specific error such as a manual stop.
+func classifyDisconnect(e *Error) *Error {
+	if e == nil || e.Code != CodeInternal || strings.TrimSuffix(e.Message, ".") != "Network connection lost" {
+		return e
+	}
+	return &Error{Code: CodeControllerUnreachable, Message: e.Message, Suggestion: e.Suggestion, Retryable: true}
 }
 
 // brokenConnection says whether err is a connection that broke under a
