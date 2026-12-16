@@ -36,6 +36,7 @@ type strictVMCladefsClient struct {
 	activePromos    map[uint64]bool
 	cellTokens      map[uint64]uint64
 	cellOwn         map[uint64]uint64
+	cellCharged     map[uint64]uint64
 	daemonToken     uint64
 	forkReqs        []*cladefsdv1.ForkCellRequest
 	createReqs      []*cladefsdv1.CreateCellRequest
@@ -218,8 +219,16 @@ func (c *strictVMCladefsClient) ListDisks(_ context.Context, _ *cladefsdv1.ListD
 	return &cladefsdv1.ListDisksResponse{Disks: []*cladefsdv1.DiskInfo{{AllowanceBytes: 100 << 30}}}, nil
 }
 
-// StatCell says a cell it made holds nothing of its own, as the engine
-// measures its workspaces.
+// Disk charges and owned extent bytes vary independently.
+func (c *strictVMCladefsClient) GetCellDiskUsage(_ context.Context, req *cladefsdv1.GetCellDiskUsageRequest, _ ...grpc.CallOption) (*cladefsdv1.GetCellDiskUsageResponse, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.cells[req.GetCell()] {
+		return nil, status.Errorf(codes.NotFound, "no cell %d", req.GetCell())
+	}
+	return &cladefsdv1.GetCellDiskUsageResponse{ChargedBytes: c.cellCharged[req.GetCell()]}, nil
+}
+
 func (c *strictVMCladefsClient) StatCell(_ context.Context, req *cladefsdv1.StatCellRequest, _ ...grpc.CallOption) (*cladefsdv1.StatCellResponse, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
