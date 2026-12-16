@@ -2,13 +2,17 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"sync/atomic"
+	"syscall"
+	"time"
 
 	"github.com/semistrict/hotbed/internal/api"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
@@ -44,7 +48,7 @@ func (c *upgradeCmd) Exec(ctx context.Context, d deps) (any, error) {
 	if d.build > 0 && d.build >= b.Number {
 		return upgradeResult{Build: d.build}, nil
 	}
-	changed, err := c.install(ctx, d, b)
+	changed, err := c.install(ctx, d, b, true)
 	if err != nil {
 		return nil, err
 	}
@@ -59,7 +63,7 @@ func (c *upgradeCmd) Exec(ctx context.Context, d deps) (any, error) {
 // disk when the binary on disk already matches b.Sha256 (for instance, when a
 // long-lived hotbed mcp or logs -f process started on an older build exits
 // after another process already installed b).
-func (f controllerClient) install(ctx context.Context, d deps, b *pb.Build) (bool, error) {
+func (f controllerClient) install(ctx context.Context, d deps, b *pb.Build, explicit bool) (bool, error) {
 	exe, err := d.exe()
 	if err != nil {
 		return false, err
@@ -67,6 +71,32 @@ func (f controllerClient) install(ctx context.Context, d deps, b *pb.Build) (boo
 	// A link (~/.local/bin/hotbed) is replaced where it points.
 	if exe, err = filepath.EvalSymlinks(exe); err != nil {
 		return false, err
+	}
+	// The executable is replaced by rename, so lock a stable sibling. Never
+	// unlink it: a waiter could still hold the previous inode. Automatic
+	// followers have already answered their caller and can leave the
+	// download to another process. An explicit upgrade waits and rechecks.
+	lock, err := os.OpenFile(exe+".upgrade.lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return false, err
+	}
+	defer lock.Close()
+	for {
+		err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) {
+			return false, err
+		}
+		if !explicit {
+			return false, nil
+		}
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
 	if update.Matches(exe, b.Sha256) {
 		return false, nil
@@ -163,7 +193,7 @@ func followController(ctx context.Context, d deps, addr string, seen int64) {
 		var b *pb.Build
 		var changed bool
 		if b, err = cl.cluster.GetBuild(ctx, &pb.GetBuildRequest{Os: runtime.GOOS, Arch: runtime.GOARCH}); err == nil {
-			changed, err = cc.install(ctx, d, b)
+			changed, err = cc.install(ctx, d, b, false)
 		}
 		if err == nil {
 			if changed {

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"os"
@@ -347,5 +348,45 @@ func TestPinnedControllerVersionUpdatesWorkerDirectlyFromGitHub(t *testing.T) {
 	c.ok(&upRes, "upgrade")
 	if upRes != (upgradeResult{Build: 13}) || read(t, cliExe) != "newer client" {
 		t.Errorf("upgrade on newer CLI = %+v, binary=%q; want no downgrade", upRes, read(t, cliExe))
+	}
+}
+
+// A second CLI finishing its command must return while the first is still
+// downloading, including when the two clients use different executable paths.
+func TestAutomaticUpgradeSingleDownloader(t *testing.T) {
+	exe := writeExe(t, "old")
+	link := exe + "-link"
+	if err := os.Symlink(exe, link); err != nil {
+		t.Fatal(err)
+	}
+	path := exe
+	downloads := 0
+	stop := errors.New("stop download")
+	f := controllerClient{}
+	b := &pb.Build{DownloadUrl: "https://example.invalid/build"}
+	d := deps{exe: func() (string, error) { return path, nil }, stream: &http.Client{}}
+	d.stream.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		downloads++
+		if downloads == 1 {
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			if _, err := f.install(ctx, d, b, true); !errors.Is(err, context.Canceled) {
+				t.Errorf("cancelled explicit upgrade: %v", err)
+			}
+			path = link
+			if changed, err := f.install(t.Context(), d, b, false); changed || err != nil {
+				t.Errorf("concurrent automatic upgrade = %v, %v", changed, err)
+			}
+		}
+		return nil, stop
+	})
+	if _, err := f.install(t.Context(), d, b, false); !errors.Is(err, stop) {
+		t.Fatalf("first install: %v", err)
+	}
+	if downloads != 1 {
+		t.Fatalf("download attempts = %d, want 1", downloads)
+	}
+	if _, err := f.install(t.Context(), d, b, false); !errors.Is(err, stop) || downloads != 2 {
+		t.Fatalf("retry after failed download: attempts=%d, err=%v", downloads, err)
 	}
 }
