@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"errors"
+	"io"
 	"io/fs"
 	"math/rand/v2"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"slices"
 	"syscall"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/semistrict/hotbed/internal/api"
@@ -343,5 +345,43 @@ func TestUnpackReplacesSymlinkInTheWay(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(filepath.Join(dst, "f")); string(b) != "new" {
 		t.Errorf("f = %q, want new", b)
+	}
+}
+
+// #18059: a worker reconnect can interrupt a download in the middle of a
+// regular file. Earlier complete files stay, but no partial file is published.
+func TestUnpackInterruptedFile(t *testing.T) {
+	t.Parallel()
+	archive := tarOf(t,
+		tar.Header{Name: "done", Typeflag: tar.TypeReg, Mode: 0644, Linkname: "complete"},
+		tar.Header{Name: "bin/runner", Typeflag: tar.TypeReg, Mode: 0755, Linkname: "replacement contents"})
+	cut := bytes.Index(archive, []byte("replacement contents")) + len("replacement")
+	lost := errors.New("worker reconnected")
+	for _, test := range []string{"new", "replace"} {
+		t.Run(test, func(t *testing.T) {
+			dst := t.TempDir()
+			bin := filepath.Join(dst, "bin")
+			path := filepath.Join(bin, "runner")
+			want := 0
+			if test == "replace" {
+				mustWrite(t, path, []byte("original"), 0755)
+				want = 1
+			}
+			r := io.MultiReader(bytes.NewReader(archive[:cut]), iotest.ErrReader(lost))
+			if _, err := Unpack(r, dst); !errors.Is(err, lost) {
+				t.Fatalf("unpack error = %v, want reconnect", err)
+			}
+			if b, err := os.ReadFile(filepath.Join(dst, "done")); err != nil || string(b) != "complete" {
+				t.Errorf("completed file = %q, %v", b, err)
+			}
+			if entries, err := os.ReadDir(bin); err != nil || len(entries) != want {
+				t.Errorf("after interruption: entries %v, %v, want %d", entries, err, want)
+			}
+			if test == "replace" {
+				if b, err := os.ReadFile(path); err != nil || string(b) != "original" {
+					t.Errorf("original file = %q, %v", b, err)
+				}
+			}
+		})
 	}
 }

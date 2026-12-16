@@ -38,6 +38,7 @@ export interface CachedRelease {
 }
 
 export interface BuildsEnv {
+	TEST_HARNESS?: string;
 	UPDATES_REPO?: string;
 	UPDATES_API_BASE?: string;
 	UPDATES_DOWNLOAD_BASE?: string;
@@ -67,6 +68,20 @@ export interface MetaKV {
 	get(key: string): string | null;
 	set(key: string, value: string): void;
 }
+
+// A cold test DO loses instance fields between worker and CLI requests.
+// Persist only the simulated deployment, never a token, mock binary or
+// one-shot cache invalidation. Production neither reads nor writes this key.
+const TEST_DEPLOYMENT_KEY = "test_build_deployment";
+const TEST_DEPLOYMENT_FIELDS = [
+	"controllerBuild",
+	"controllerCommit",
+	"controllerSha256Sums",
+	"updatesRepo",
+	"updatesApiBase",
+	"updatesDownloadBase",
+] as const;
+type TestDeployment = Pick<TestBuildConfig, (typeof TEST_DEPLOYMENT_FIELDS)[number]>;
 
 const RELEASE_CACHE_KEY = "github_latest_release";
 const REFRESH_TTL_MS = 2 * 60_000;
@@ -241,13 +256,8 @@ export class BuildDistributor {
 	private readonly kv: MetaKV;
 	private readonly waitUntil?: (promise: Promise<unknown>) => void;
 	private memCache: CachedRelease | null = null;
-	private updatesRepoOverride?: string;
-	private updatesApiBaseOverride?: string;
-	private updatesDownloadBaseOverride?: string;
+	private readonly deployment: TestDeployment = {};
 	private updatesTokenOverride?: string;
-	private controllerBuildOverride?: number;
-	private controllerCommitOverride?: string;
-	private controllerSha256SumsOverride?: string;
 	// Only the resolved release and the last failure time live on the instance:
 	// an in-flight fetch Promise shared across concurrent DO requests makes
 	// workerd throw when another request awaits it (cf-controller/AGENTS.md).
@@ -257,20 +267,20 @@ export class BuildDistributor {
 		this.env = env;
 		this.kv = kv;
 		this.waitUntil = waitUntil;
+		if (env.TEST_HARNESS === "1") {
+			const saved = kv.get(TEST_DEPLOYMENT_KEY);
+			if (saved) this.deployment = JSON.parse(saved) as TestDeployment;
+		}
 	}
 
 	setTestConfig(cfg: TestBuildConfig): void {
-		if (cfg.updatesRepo !== undefined) this.updatesRepoOverride = cfg.updatesRepo;
-		if (cfg.updatesApiBase !== undefined) this.updatesApiBaseOverride = cfg.updatesApiBase;
-		if (cfg.updatesDownloadBase !== undefined) {
-			this.updatesDownloadBaseOverride = cfg.updatesDownloadBase;
+		for (const field of TEST_DEPLOYMENT_FIELDS) {
+			if (cfg[field] !== undefined) Object.assign(this.deployment, { [field]: cfg[field] });
+		}
+		if (this.env.TEST_HARNESS === "1") {
+			this.kv.set(TEST_DEPLOYMENT_KEY, JSON.stringify(this.deployment));
 		}
 		if (cfg.updatesToken !== undefined) this.updatesTokenOverride = cfg.updatesToken;
-		if (cfg.controllerBuild !== undefined) this.controllerBuildOverride = cfg.controllerBuild;
-		if (cfg.controllerCommit !== undefined) this.controllerCommitOverride = cfg.controllerCommit;
-		if (cfg.controllerSha256Sums !== undefined) {
-			this.controllerSha256SumsOverride = cfg.controllerSha256Sums;
-		}
 		this.lastFailedAt = 0;
 		if (cfg.clearBuild) {
 			this.memCache = null;
@@ -299,8 +309,8 @@ export class BuildDistributor {
 
 	/** Build number compiled into or configured on this controller deployment (0 for dev). */
 	pinnedBuildNumber(): number {
-		if (this.controllerBuildOverride !== undefined) {
-			return this.controllerBuildOverride > 0 ? this.controllerBuildOverride : 0;
+		if (this.deployment.controllerBuild !== undefined) {
+			return this.deployment.controllerBuild > 0 ? this.deployment.controllerBuild : 0;
 		}
 		const fromEnv = parsePositiveBuild(this.env.CONTROLLER_BUILD_NUMBER);
 		if (fromEnv > 0) return fromEnv;
@@ -309,8 +319,8 @@ export class BuildDistributor {
 
 	/** Git commit SHA compiled into or configured on this controller deployment. */
 	controllerCommit(): string {
-		if (this.controllerCommitOverride !== undefined) {
-			return this.controllerCommitOverride.trim();
+		if (this.deployment.controllerCommit !== undefined) {
+			return this.deployment.controllerCommit.trim();
 		}
 		if (this.env.CONTROLLER_GIT_COMMIT !== undefined) {
 			return this.env.CONTROLLER_GIT_COMMIT.trim();
@@ -319,8 +329,8 @@ export class BuildDistributor {
 	}
 
 	private bakedSha256Sums(): string {
-		if (this.controllerSha256SumsOverride !== undefined) {
-			return this.controllerSha256SumsOverride;
+		if (this.deployment.controllerSha256Sums !== undefined) {
+			return this.deployment.controllerSha256Sums;
 		}
 		if (this.env.CONTROLLER_BUILD_SHA256SUMS !== undefined) {
 			return this.env.CONTROLLER_BUILD_SHA256SUMS;
@@ -329,18 +339,18 @@ export class BuildDistributor {
 	}
 
 	private updatesRepo(): string {
-		return (this.updatesRepoOverride ?? this.env.UPDATES_REPO ?? "").trim();
+		return (this.deployment.updatesRepo ?? this.env.UPDATES_REPO ?? "").trim();
 	}
 
 	private updatesApiBase(): string {
-		return (this.updatesApiBaseOverride ?? this.env.UPDATES_API_BASE ?? DEFAULT_API_BASE)
+		return (this.deployment.updatesApiBase ?? this.env.UPDATES_API_BASE ?? DEFAULT_API_BASE)
 			.trim()
 			.replace(/\/+$/, "");
 	}
 
 	private updatesDownloadBase(): string {
 		return (
-			this.updatesDownloadBaseOverride ??
+			this.deployment.updatesDownloadBase ??
 			this.env.UPDATES_DOWNLOAD_BASE ??
 			DEFAULT_DOWNLOAD_BASE
 		)

@@ -219,12 +219,19 @@ type vmMemoryCellStore struct {
 	b *VMBackend
 }
 
+// Only a refusal here proves that the guest never started. A later RPC
+// can also report ResourceExhausted after guest work has begun (#13382).
+var errBootMemoryFull = errors.New("VM memory allocation refused")
+
 func (s vmMemoryCellStore) CreateMemoryCell(ctx context.Context, memBytes uint64) (string, error) {
 	st := s.b.currentStore()
 	if st == nil {
 		return "", errors.New("cladefs store unavailable")
 	}
 	ref, err := st.CreateEphemeralMemoryCell(ctx, memBytes)
+	if cladefs.IsResourceExhausted(err) {
+		return "", fmt.Errorf("%w: %w", errBootMemoryFull, err)
+	}
 	if err != nil {
 		return "", err
 	}

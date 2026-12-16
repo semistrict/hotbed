@@ -5,9 +5,12 @@ import (
 	"context"
 	"log/slog"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"google.golang.org/grpc/codes"
 
 	"github.com/semistrict/hotbed/internal/cladefs"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
@@ -19,9 +22,9 @@ import (
 // reports: a daemon that answers later is still picked up, since every
 // heartbeat follows its incarnation (cladefsdLink.sync).
 const (
-	cladefsdStartWait         = 2 * time.Minute
-	decommissionRetryInitial  = 30 * time.Second
-	decommissionRetryMax      = 15 * time.Minute
+	cladefsdStartWait        = 2 * time.Minute
+	decommissionRetryInitial = 30 * time.Second
+	decommissionRetryMax     = 15 * time.Minute
 )
 
 type decommissionRetry struct {
@@ -38,6 +41,7 @@ type decommissionRetry struct {
 type cladefsdLink struct {
 	mu                  sync.Mutex
 	incarnation         uint64
+	diskProbe           diskUsageProbe
 	peers               []cladefs.PeerEndpoint // as last applied (SetScopedPeers), sorted
 	decommissioned      map[uint64]bool
 	decommissionBackoff map[uint64]decommissionRetry
@@ -88,6 +92,7 @@ func (l *cladefsdLink) restarted(incarnation uint64) {
 	}
 	slog.Info("cladefsd restarted: applying the peer mesh to it again", "incarnation", incarnation, "was", l.incarnation)
 	l.incarnation = incarnation
+	l.diskProbe = diskUsageProbe{}
 	l.peers = nil
 	l.decommissioned = nil
 	l.decommissionBackoff = nil
@@ -139,9 +144,13 @@ func normalizeScopedPeers(scoped []*pb.CladefsPeerEndpoint, legacy []string, fal
 // decommissions the retired hosts not yet done.
 func (l *cladefsdLink) sync(ctx context.Context, st *cladefs.Store, peerAddr, peerSite string, scopedPeers []*pb.CladefsPeerEndpoint, legacyPeers []string, decommission []uint64) {
 	if inc, err := st.Incarnation(ctx); err != nil {
+		l.mu.Lock()
+		l.diskProbe = diskUsageProbe{}
+		l.mu.Unlock()
 		slog.Warn("read cladefsd incarnation", "err", err)
 	} else {
 		l.restarted(inc)
+		l.probeDiskUsage(st, inc)
 	}
 	if strings.TrimSpace(peerAddr) != "" {
 		desired := normalizeScopedPeers(scopedPeers, legacyPeers, peerSite)
@@ -196,4 +205,47 @@ func (l *cladefsdLink) sync(ctx context.Context, st *cladefs.Store, peerAddr, pe
 		}
 		l.mu.Unlock()
 	}
+}
+
+// Only publish a result after another heartbeat confirms the same daemon.
+// Dropping the buffered channel on disconnect also discards late results.
+type diskUsageProbe struct {
+	store     *cladefs.Store
+	pending   <-chan codes.Code
+	supported bool
+	retryAt   time.Time
+}
+
+func (l *cladefsdLink) probeDiskUsage(st *cladefs.Store, inc uint64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if inc != l.incarnation {
+		return
+	}
+	p := &l.diskProbe
+	if p.store != st {
+		*p = diskUsageProbe{store: st}
+	} else if p.pending != nil {
+		select {
+		case code := <-p.pending:
+			p.pending = nil
+			p.supported = code == codes.OK || code == codes.NotFound
+			if !p.supported && code != codes.Unimplemented {
+				p.retryAt = l.nowTime().Add(30 * time.Second)
+			}
+			slog.Info("cladefsd GetCellDiskUsage probe", "incarnation", strconv.FormatUint(inc, 10), "supported", p.supported, "code", code.String())
+		default:
+		}
+		return
+	} else if p.retryAt.IsZero() || l.nowTime().Before(p.retryAt) {
+		return
+	}
+	done := make(chan codes.Code, 1)
+	p.pending = done
+	p.retryAt = time.Time{}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		done <- st.ProbeDiskUsage(ctx)
+	}()
 }

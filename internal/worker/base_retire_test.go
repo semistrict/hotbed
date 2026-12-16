@@ -95,6 +95,10 @@ func (f *fakeRetireCladefsClient) AbortEphemeralPromotion(_ context.Context, _ *
 	return nil, status.Error(codes.NotFound, "no promotion")
 }
 
+func (f *fakeRetireCladefsClient) GetCellDiskUsage(context.Context, *cladefsdv1.GetCellDiskUsageRequest, ...grpc.CallOption) (*cladefsdv1.GetCellDiskUsageResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "old daemon")
+}
+
 // GetStats answers the incarnation each heartbeat follows (cladefsdLink.sync).
 func (f *fakeRetireCladefsClient) GetStats(context.Context, *cladefsdv1.GetStatsRequest, ...grpc.CallOption) (*cladefsdv1.GetStatsResponse, error) {
 	return &cladefsdv1.GetStatsResponse{}, nil

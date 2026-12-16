@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"net/http"
 	"strings"
 	"time"
 
@@ -135,6 +136,32 @@ func (e *Engine) registerProgress(c *command) {
 	tok := c.rec.ProgressToken
 	e.progress.Register(tok, c.cmd().Id)
 	if repo := ciCacheRepo(c); repo != "" && e.ciCache != nil && api.Live(c.cmd().State) {
-		e.progress.RegisterCache(tok, e.ciCache.Handler(c.rec.Project, repo))
+		c.cacheSession = e.ciCache.Handler(c.rec.Project, repo)
+		e.progress.RegisterCache(tok, e.guardCacheTransfer(c.cacheSession))
 	}
+}
+
+// A guest command survives worker re-exec, but its in-flight Bazel HTTP
+// transfers do not (#18492). Serialize admission with tryBeginRestart, and
+// release the engine lock before doing any network or disk I/O.
+func (e *Engine) guardCacheTransfer(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		e.mu.Lock()
+		if e.restarting {
+			e.mu.Unlock()
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "worker restarting", http.StatusServiceUnavailable)
+			return
+		}
+		e.cacheTransfers++
+		e.mu.Unlock()
+		defer func() {
+			e.mu.Lock()
+			e.cacheTransfers--
+			e.mu.Unlock()
+		}()
+		next.ServeHTTP(w, r)
+		// net/http may still have the tail of a small response buffered.
+		_ = http.NewResponseController(w).Flush()
+	})
 }

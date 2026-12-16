@@ -465,7 +465,10 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			{
 				name: "tick CI DAGs",
 				level: DaemonLogLevel.ERROR,
-				fn: () => this.ciRunner.tickCI(),
+				fn: () => {
+					this.ciRunner.resumeStatusReports();
+					return this.ciRunner.tickCI();
+				},
 			},
 			{ name: "tick board", level: DaemonLogLevel.ERROR, fn: () => this.boardSvc.tickBoard() },
 			{

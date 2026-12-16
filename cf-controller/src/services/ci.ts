@@ -16,7 +16,6 @@ import {
 	matchesGitHubRefPatterns,
 	parseGitHubOwnerRepo,
 	parsePemPrivateKeyToPkcs8,
-	reportGitHubCommitStatus,
 	uninstallGitHubRepoWebhook,
 	upsertGitHubCheckRun,
 	verifyGitHubWebhookSignature,
@@ -39,6 +38,12 @@ import {
 	retryCompatibleChecks,
 	splitChecks,
 } from "../ci-merge.ts";
+import {
+	createStatusReporter,
+	statusKey,
+	type CommitStatus,
+	type Published,
+} from "../ci-status.ts";
 import { estimateRunTiming, medianDurationMs } from "../ci-timing.ts";
 import {
 	DEFAULT_CI_JOB_TIMEOUT_MINUTES,
@@ -184,6 +189,7 @@ export interface GitHubWebhookDeliveryResult {
 
 export interface CIRunner {
 	tickCI(): Promise<void>;
+	resumeStatusReports(): void;
 	settleCI(): Promise<void>;
 	hasActiveWork(): boolean;
 	handleGitHubWebhook(
@@ -410,6 +416,14 @@ export function createCIService(
 		return mode;
 	}
 
+	function usesCheckRuns(webhook: CIGithubWebhookRow) {
+		return (
+			webhook.reportMode === "check_run" ||
+			((!webhook.reportMode || webhook.reportMode === "auto") &&
+				Boolean(webhook.appId && webhook.appInstallationId && webhook.appPrivateKeyPem))
+		);
+	}
+
 	async function resolveWebhookApiAuth(
 		webhook: CIGithubWebhookRow,
 		opts?: { preferApp?: boolean },
@@ -419,8 +433,7 @@ export function createCIService(
 		const parsed = parseGitHubOwnerRepo(webhook.githubRepo, webhook.githubHost || "github.com");
 		if (!parsed) return null;
 		const hasApp = Boolean(webhook.appId && webhook.appInstallationId && webhook.appPrivateKeyPem);
-		const useApp =
-			mode === "check_run" || (mode === "auto" && hasApp) || (opts?.preferApp && hasApp);
+		const useApp = usesCheckRuns(webhook) || (opts?.preferApp && hasApp);
 		if (useApp) {
 			if (!hasApp) {
 				throw new Error(
@@ -541,7 +554,113 @@ export function createCIService(
 		return /\$\{\{\s*(?:matrix|strategy)\./.test(job.name);
 	}
 
-	async function syncJobsToGitHub(runId: string, jobIds?: string[]): Promise<void> {
+	function githubJobs(run: CIRunRow) {
+		const allJobs = ctrl.store.ci.listJobs(run.id);
+		let plan: ParsedWorkflow | null = null;
+		try {
+			plan = parseWorkflowPlan(run.workflowYaml, run.workflowName);
+		} catch {
+			// Best-effort; placeholder fallback still checks template syntax.
+		}
+		const reportableJobs = allJobs.filter(
+			(j) => !isUnexpandedDynamicMatrixPlaceholder(plan, run.id, j),
+		);
+		return { reportableJobs, plan, allJobs };
+	}
+
+	function commitStatuses(
+		run: CIRunRow,
+		published: ReadonlyMap<string, Published>,
+	): CommitStatus[] {
+		const { reportableJobs, plan, allJobs } = githubJobs(run);
+		let state: "pending" | "success" | "failure" | "error" = "pending";
+		const runningCount = reportableJobs.filter((j) => j.status === "running").length;
+		const queuedCount = reportableJobs.filter((j) => j.status === "queued").length;
+		const doneCount = reportableJobs.filter((j) => j.status === "completed").length;
+		let description =
+			runningCount === 0 && doneCount === 0
+				? `Queued on Hotbed (${queuedCount} ${queuedCount === 1 ? "job" : "jobs"})`
+				: `${runningCount} running, ${queuedCount} queued (${doneCount}/${reportableJobs.length} done)`;
+		const failed = reportableJobs.filter((j) => j.conclusion === "failure").length;
+		if (failed > 0) {
+			state = "failure";
+			description = `${failed}/${reportableJobs.length} jobs failed`;
+		} else if (run.status === "completed") {
+			const dur = formatDurationShort(run.durationMs);
+			if (run.conclusion === "success") {
+				state = "success";
+				const skippedCount = reportableJobs.filter((j) => j.conclusion === "skipped").length;
+				const passedCount = reportableJobs.length - skippedCount;
+				if (skippedCount > 0 && passedCount === 0) {
+					description = `All ${skippedCount} jobs skipped`;
+				} else if (skippedCount > 0) {
+					description = `${passedCount} passed, ${skippedCount} skipped${dur ? ` in ${dur}` : ""}`;
+				} else {
+					description = `All ${reportableJobs.length} jobs passed${dur ? ` in ${dur}` : ""}`;
+				}
+			} else if (run.conclusion === "cancelled") {
+				state = "error";
+				description = `Cancelled${dur ? ` after ${dur}` : ""}`;
+			} else {
+				state = "failure";
+				description = "Workflow failed";
+			}
+		}
+		const context = `hotbed / ${run.workflowName}`;
+		const statuses: CommitStatus[] = [{ context, state, description }];
+		const huge = reportableJobs.length > MAX_PER_JOB_GITHUB_STATUSES;
+		const dynamic = plan && [...plan.jobs.values()].some((j) => j.hasDynamicMatrix);
+		const jobContext = (job: CIJobRow) => `${context} / ${job.name}`;
+		const activeContexts = new Set(
+			reportableJobs
+				.filter((job) => job.status !== "queued" || job.attempt > 1)
+				.map((job) => statusKey(jobContext(job))),
+		);
+		for (const job of reportableJobs) {
+			const name = jobContext(job);
+			const known = published.has(statusKey(name));
+			// GitHub renders pending as running. Only publish a waiting job to
+			// invalidate an existing context, including a pre-upgrade rerun.
+			if (!known && job.status === "queued" && !activeContexts.has(statusKey(name))) continue;
+			if (!known && job.conclusion === "cancelled" && !job.startedAt) continue;
+			if (!known && huge && (!dynamic || plan?.jobs.get(job.jobKey)?.hasDynamicMatrix)) continue;
+			const desc = describeJobForGitHub(job);
+			statuses.push({
+				context: name,
+				state: desc.commitState,
+				description: desc.description,
+				matrixKey: plan?.jobs.get(job.jobKey)?.hasDynamicMatrix ? job.jobKey : undefined,
+			});
+		}
+		// A successful workflow can explicitly skip or shrink its generated
+		// matrix. Only retire pending legs of that same matrix, never failures.
+		if (run.status === "completed" && state === "success") {
+			const matrices = new Set(
+				allJobs
+					.filter((job) => plan?.jobs.get(job.jobKey)?.hasDynamicMatrix)
+					.map((job) => job.jobKey),
+			);
+			for (const [key, old] of published) {
+				if (
+					old.state !== "pending" ||
+					!old.matrixKey ||
+					!matrices.has(old.matrixKey) ||
+					activeContexts.has(key)
+				)
+					continue;
+				statuses.push({
+					context: old.context,
+					state: "success",
+					description: "Skipped: not in the replacement matrix",
+				});
+			}
+		}
+		return statuses;
+	}
+
+	const statusReporter = createStatusReporter(ctrl, resolveWebhookApiAuth, commitStatuses);
+
+	async function syncCheckRuns(runId: string, jobIds?: string[]): Promise<void> {
 		const run = ctrl.store.ci.tryGetRun(runId);
 		if (!run || !run.webhookId || !run.githubRepo || !run.sha) return;
 		const webhook = ctrl.store.ci.tryGetWebhook(run.webhookId);
@@ -563,139 +682,46 @@ export function createCIService(
 			);
 			return;
 		}
-		if (!auth) return;
+		if (auth?.mode !== "check_run") return;
 
 		const origin = (ctrl.store.meta.get("public_origin") ?? "").replace(/\/+$/, "");
 		const detailsUrl = origin ? `${origin}/ci/${encodeURIComponent(run.id)}` : "";
-		const allJobs = ctrl.store.ci.listJobs(run.id);
-		let plan: ParsedWorkflow | null = null;
-		try {
-			plan = parseWorkflowPlan(run.workflowYaml, run.workflowName);
-		} catch {
-			// Best-effort; placeholder fallback still checks template syntax.
-		}
-		const reportableJobs = allJobs.filter(
-			(j) => !isUnexpandedDynamicMatrixPlaceholder(plan, run.id, j),
-		);
-		const workflowHasDynamicMatrix = plan
-			? [...plan.jobs.values()].some((j) => j.hasDynamicMatrix)
-			: false;
-
-		// In Commit Status mode, GitHub has no distinct "queued" state (any `pending`
-		// status renders as "Running"). Always maintain one run-level status so PRs
-		// stay pending across queued/between-wave windows, and only post per-job commit
-		// statuses once a job is actually `running` or `completed`.
-		if (auth.mode === "status") {
-			let state: "pending" | "success" | "failure" | "error" = "pending";
-			const runningCount = reportableJobs.filter((j) => j.status === "running").length;
-			const queuedCount = reportableJobs.filter((j) => j.status === "queued").length;
-			const doneCount = reportableJobs.filter((j) => j.status === "completed").length;
-			let description =
-				runningCount === 0 && doneCount === 0
-					? `Queued on Hotbed (${queuedCount} ${queuedCount === 1 ? "job" : "jobs"})`
-					: `${runningCount} running, ${queuedCount} queued (${doneCount}/${reportableJobs.length} done)`;
-			if (run.status === "completed") {
-				const dur = formatDurationShort(run.durationMs);
-				if (run.conclusion === "success") {
-					state = "success";
-					const skippedCount = reportableJobs.filter((j) => j.conclusion === "skipped").length;
-					const passedCount = reportableJobs.length - skippedCount;
-					if (skippedCount > 0 && passedCount === 0) {
-						description = `All ${skippedCount} jobs skipped`;
-					} else if (skippedCount > 0) {
-						description = `${passedCount} passed, ${skippedCount} skipped${dur ? ` in ${dur}` : ""}`;
-					} else {
-						description = `All ${reportableJobs.length} jobs passed${dur ? ` in ${dur}` : ""}`;
-					}
-				} else if (run.conclusion === "cancelled") {
-					state = "error";
-					description = `Cancelled${dur ? ` after ${dur}` : ""}`;
-				} else {
-					const failed = reportableJobs.filter((j) => j.conclusion === "failure").length;
-					state = "failure";
-					description = `${failed}/${reportableJobs.length} jobs failed${dur ? ` in ${dur}` : ""}`;
-				}
-			}
+		const { reportableJobs } = githubJobs(run);
+		const targets = jobIds?.length
+			? reportableJobs.filter((j) => jobIds.includes(j.id))
+			: reportableJobs;
+		for (const job of targets) {
+			const desc = describeJobForGitHub(job);
 			try {
-				await reportGitHubCommitStatus({
+				const anns = parseJsonObject<StoredAnnotation[]>(job.annotationsJson, []);
+				const summaryParts: string[] = [];
+				if (job.summary) summaryParts.push(job.summary);
+				if (job.errorMsg && !job.summary.includes(job.errorMsg)) {
+					summaryParts.push(`Error: ${job.errorMsg}`);
+				}
+				if (detailsUrl) {
+					summaryParts.push(`[View live logs & flamegraphs in Hotbed Cockpit](${detailsUrl})`);
+				}
+				const checkRunId = await upsertGitHubCheckRun({
 					apiBase: auth.apiBase,
 					token: auth.token,
 					owner: parsed.owner,
 					repo: parsed.repo,
-					sha: run.sha,
-					state,
-					context: `hotbed / ${run.workflowName}`,
-					description,
-					targetUrl: detailsUrl || undefined,
+					checkRunId: job.githubCheckRunId || undefined,
+					name: `${run.workflowName} / ${job.name}`,
+					headSha: run.sha,
+					externalId: job.id,
+					detailsUrl: detailsUrl || undefined,
+					status: desc.status,
+					conclusion: desc.conclusion,
+					startedAtMs: job.startedAt || undefined,
+					completedAtMs: job.endedAt || undefined,
+					title: desc.title,
+					summary: summaryParts.join("\n\n") || desc.description,
+					annotations: anns,
 				});
-			} catch (err) {
-				const msg = fromUnknownError(err).message;
-				ctrl.store.ci.updateWebhook(webhook.id, { lastError: msg, updatedAt: ctrl.now() });
-			}
-			// For huge matrices in Commit Status mode, skip per-job statuses except
-			// static non-dynamic jobs that may have already been posted before expansion.
-			if (reportableJobs.length > MAX_PER_JOB_GITHUB_STATUSES && !workflowHasDynamicMatrix) {
-				return;
-			}
-		}
-
-		const isHugeStatusMatrix =
-			auth.mode === "status" && reportableJobs.length > MAX_PER_JOB_GITHUB_STATUSES;
-		const targets = (
-			jobIds && jobIds.length > 0
-				? reportableJobs.filter((j) => jobIds.includes(j.id))
-				: reportableJobs
-		).filter((j) => {
-			if (auth.mode === "status" && j.status === "queued") return false;
-			if (isHugeStatusMatrix && plan?.jobs.get(j.jobKey)?.hasDynamicMatrix) return false;
-			return true;
-		});
-		for (const job of targets) {
-			const desc = describeJobForGitHub(job);
-			try {
-				if (auth.mode === "check_run") {
-					const anns = parseJsonObject<StoredAnnotation[]>(job.annotationsJson, []);
-					const summaryParts: string[] = [];
-					if (job.summary) summaryParts.push(job.summary);
-					if (job.errorMsg && !job.summary.includes(job.errorMsg)) {
-						summaryParts.push(`Error: ${job.errorMsg}`);
-					}
-					if (detailsUrl) {
-						summaryParts.push(`[View live logs & flamegraphs in Hotbed Cockpit](${detailsUrl})`);
-					}
-					const checkRunId = await upsertGitHubCheckRun({
-						apiBase: auth.apiBase,
-						token: auth.token,
-						owner: parsed.owner,
-						repo: parsed.repo,
-						checkRunId: job.githubCheckRunId || undefined,
-						name: `${run.workflowName} / ${job.name}`,
-						headSha: run.sha,
-						externalId: job.id,
-						detailsUrl: detailsUrl || undefined,
-						status: desc.status,
-						conclusion: desc.conclusion,
-						startedAtMs: job.startedAt || undefined,
-						completedAtMs: job.endedAt || undefined,
-						title: desc.title,
-						summary: summaryParts.join("\n\n") || desc.description,
-						annotations: anns,
-					});
-					if (checkRunId && checkRunId !== job.githubCheckRunId) {
-						ctrl.store.ci.updateJob(job.id, { githubCheckRunId: checkRunId });
-					}
-				} else {
-					await reportGitHubCommitStatus({
-						apiBase: auth.apiBase,
-						token: auth.token,
-						owner: parsed.owner,
-						repo: parsed.repo,
-						sha: run.sha,
-						state: desc.commitState,
-						context: `hotbed / ${run.workflowName} / ${job.name}`,
-						description: desc.description,
-						targetUrl: detailsUrl || undefined,
-					});
+				if (checkRunId && checkRunId !== job.githubCheckRunId) {
+					ctrl.store.ci.updateJob(job.id, { githubCheckRunId: checkRunId });
 				}
 			} catch (err) {
 				const msg = fromUnknownError(err).message;
@@ -719,7 +745,10 @@ export function createCIService(
 
 	function scheduleGitHubSync(run: CIRunRow, jobIds?: string[]): void {
 		if (!run.webhookId || !run.githubRepo || !run.sha) return;
-		ctrl.waitUntil(syncJobsToGitHub(run.id, jobIds));
+		const webhook = ctrl.store.ci.tryGetWebhook(run.webhookId);
+		if (!webhook || webhook.reportMode === "none") return;
+		if (usesCheckRuns(webhook)) ctrl.waitUntil(syncCheckRuns(run.id, jobIds));
+		else statusReporter.enqueue(run, webhook);
 	}
 
 	function sanitizeKey(s: string): string {
@@ -1964,6 +1993,25 @@ export function createCIService(
 			}
 
 			const archived = await archiveCommandLogAndExtractResult(run, job);
+			let conclusion = "failure";
+			if (finished.state === CommandState.SUCCEEDED) conclusion = "success";
+			else if (finished.state === CommandState.CANCELLED) conclusion = "cancelled";
+			if (!retired && archived.envelope?.conclusion) {
+				conclusion = archived.envelope.conclusion;
+			}
+
+			const rawOutputs =
+				archived.envelope?.outputs ?? parseJsonObject<Record<string, string>>(job.outputsJson, {});
+			const offloadedOutputs = await offloadLargeOutputs(run.id, job.id, job.attempt, rawOutputs);
+			// Archiving and offloading yield to cancellation and in-place reruns.
+			// Only the attempt that still owns this command can settle the job.
+			const live = ctrl.store.ci.getJob(job.id);
+			if (
+				live.status !== "running" ||
+				live.attempt !== job.attempt ||
+				live.commandId !== job.commandId
+			)
+				continue;
 			if (archived.envelope?.sha) {
 				const resolved = archived.envelope.sha.trim().toLowerCase();
 				if (resolved && !run.sha) {
@@ -1975,16 +2023,6 @@ export function createCIService(
 					job.sha = resolved;
 				}
 			}
-			let conclusion = "failure";
-			if (finished.state === CommandState.SUCCEEDED) conclusion = "success";
-			else if (finished.state === CommandState.CANCELLED) conclusion = "cancelled";
-			if (!retired && archived.envelope?.conclusion) {
-				conclusion = archived.envelope.conclusion;
-			}
-
-			const rawOutputs =
-				archived.envelope?.outputs ?? parseJsonObject<Record<string, string>>(job.outputsJson, {});
-			const offloadedOutputs = await offloadLargeOutputs(run.id, job.id, job.attempt, rawOutputs);
 			const endedAt = Number(finished.endedAt ?? BigInt(ctrl.now()));
 			const durationMs = job.startedAt > 0 ? Math.max(0, endedAt - job.startedAt) : 0;
 			// This settle has not released the job's workspace yet: one already
@@ -3495,11 +3533,10 @@ export function createCIService(
 			await copyReusedArtifacts(reusedSourceRuns, runId);
 		}
 
-		// Enforce workflow-level concurrency groups immediately on run creation.
-		const { blockedRunIds } = await enforceConcurrencyForActiveRuns(ctrl.store.ci.activeRuns());
-
-		// Report initial state to GitHub (reused jobs turn green immediately, remaining jobs queued).
+		// Claim the commit before cancelling older runs. Their cancellation must
+		// never publish over this run, even while a dynamic matrix is unresolved.
 		scheduleGitHubSync(runRow);
+		const { blockedRunIds } = await enforceConcurrencyForActiveRuns(ctrl.store.ci.activeRuns());
 
 		// Launch root DAG nodes asynchronously so the RPC returns immediately while workspaces spin up.
 		if (
@@ -5391,6 +5428,7 @@ export function createCIService(
 		impl,
 		runner: {
 			tickCI,
+			resumeStatusReports: () => statusReporter.resume(),
 			settleCI,
 			hasActiveWork: () => ctrl.store.ci.hasActiveWork(),
 			handleGitHubWebhook,

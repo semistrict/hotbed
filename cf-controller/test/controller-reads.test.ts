@@ -204,6 +204,48 @@ describe("ControllerDO SQLite reads", () => {
 		}
 	});
 
+	it("resumes only due GitHub status reports without scanning finished commits", async () => {
+		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName("ci-report-reads");
+		await runInDurableObject(stub, (instance: ControllerDO) => {
+			const { ci } = (instance as unknown as { store: ControllerStore }).store;
+			ci.insertWebhook({
+				id: "hook",
+				project: "app",
+				githubRepo: "a/app",
+				secret: "unused",
+				createdAt: 1,
+				updatedAt: 1,
+			});
+			for (const [index, id] of ["run", "newer", "other-sha"].entries()) {
+				ci.insertRun({
+					id,
+					project: "app",
+					workflowName: "CI",
+					workflowYaml: "",
+					status: "completed",
+					createdAt: index + 1,
+					webhookId: "hook",
+					githubRepo: "a/app",
+					sha: id === "other-sha" ? "def" : "abc",
+				});
+			}
+			expect(ci.latestStatusRun(ci.getRun("run"), "github.com")).toBe("newer");
+			for (let i = 0; i < 500; i++) {
+				ci.saveStatusReport({
+					scope: String(i),
+					runId: "run",
+					createdAt: 1,
+					dueAt: i < 498 ? 0 : i,
+					failures: 0,
+					sent: "[]",
+				});
+			}
+		});
+		const { result, rowsRead } = await rowsReadBy(stub, ({ ci }) => ci.dueStatusReports(498));
+		expect(result).toEqual(["498"]);
+		expect(rowsRead).toBeLessThan(5);
+	});
+
 	it("seeks to the latest eligible CI attempt even after many reruns", async () => {
 		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName("ci-attempt-reads");
 		await runInDurableObject(stub, (instance: ControllerDO) => {

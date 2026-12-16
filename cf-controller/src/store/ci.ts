@@ -12,12 +12,14 @@ import {
 	ciJobSkips,
 	ciJobs,
 	ciRuns,
+	ciStatusReports,
 	ciWorkflows,
 } from "../db/schema.ts";
 import { ErrorCode, hotbedError } from "../errors.ts";
 import { idChunks, type SqlKernel } from "./kernel.ts";
 
 export type CIRunRow = typeof ciRuns.$inferSelect;
+export type CIStatusReport = typeof ciStatusReports.$inferSelect;
 export type CIJobRow = typeof ciJobs.$inferSelect;
 export type CIBlobRow = typeof ciBlobs.$inferSelect;
 export type CIWorkflowRow = typeof ciWorkflows.$inferSelect;
@@ -92,6 +94,49 @@ export class CIStore {
 				);
 		}
 		return notices;
+	}
+
+	// On first use the commit may have runs created before status ownership
+	// was persisted. Include completed runs, which can still be rerun in place.
+	latestStatusRun(run: CIRunRow, host: string): string | undefined {
+		const row = this.sql.first(
+			`SELECT r.id FROM ci_runs r INDEXED BY ci_runs_project_sha
+			 JOIN ci_github_webhooks w ON w.id = r.webhook_id
+			 WHERE r.project = ? AND r.sha != '' AND r.sha = ?
+			   AND r.github_repo = ? COLLATE NOCASE AND r.workflow_name = ? COLLATE NOCASE
+			   AND w.github_host = ? COLLATE NOCASE AND w.report_mode != 'none'
+			 ORDER BY r.created_at DESC, r.id DESC LIMIT 1`,
+			run.project,
+			run.sha,
+			run.githubRepo,
+			run.workflowName,
+			host,
+		);
+		return row && str(row.id);
+	}
+
+	statusReport(scope: string): CIStatusReport | undefined {
+		return this.sql.db.select().from(ciStatusReports).where(eq(ciStatusReports.scope, scope)).get();
+	}
+
+	saveStatusReport(report: CIStatusReport): void {
+		this.sql.db
+			.insert(ciStatusReports)
+			.values(report)
+			.onConflictDoUpdate({
+				target: ciStatusReports.scope,
+				set: report,
+			})
+			.run();
+	}
+
+	dueStatusReports(now: number): string[] {
+		return this.sql
+			.rows(
+				"SELECT scope FROM ci_status_reports INDEXED BY ci_status_reports_due WHERE due_at > 0 AND due_at <= ? ORDER BY due_at LIMIT 16",
+				now,
+			)
+			.map((row) => str(row.scope));
 	}
 
 	insertRun(row: typeof ciRuns.$inferInsert): void {
@@ -739,6 +784,6 @@ export class CIStore {
 			.where(and(eq(ciWorkflows.paused, 0), gt(ciWorkflows.nextAt, 0)))
 			.limit(1)
 			.get();
-		return scheduled !== undefined;
+		return scheduled !== undefined || this.dueStatusReports(Number.MAX_SAFE_INTEGER).length > 0;
 	}
 }

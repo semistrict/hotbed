@@ -2,6 +2,7 @@ package vm
 
 import (
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/user"
@@ -20,6 +21,8 @@ type gitAuthBridge struct {
 	targetSock string
 	ln         net.Listener
 	closeOnce  sync.Once
+	progress   bool
+	responses  sync.WaitGroup
 }
 
 func startGitAuthBridge(vsockUDS, targetHostSock, vmUser string) (*gitAuthBridge, error) {
@@ -49,7 +52,10 @@ func startHostVsockBridge(vsockUDS string, port uint32, targetHostSock, vmUser s
 		sockPath:   sockPath,
 		targetSock: targetHostSock,
 		ln:         ln,
+		progress:   port == guestd.ProgressPort,
 	}
+	// Keep the count positive while Accept can still start a response.
+	b.responses.Add(1)
 	go b.acceptLoop()
 	return b, nil
 }
@@ -77,16 +83,19 @@ func chownSockForUser(path, username string) error {
 }
 
 func (b *gitAuthBridge) acceptLoop() {
+	defer b.responses.Done()
 	for {
 		conn, err := b.ln.Accept()
 		if err != nil {
 			return
 		}
+		b.responses.Add(1)
 		go b.proxy(conn)
 	}
 }
 
 func (b *gitAuthBridge) proxy(src net.Conn) {
+	defer b.responses.Done()
 	defer src.Close()
 	dst, err := net.Dial("unix", b.targetSock)
 	if err != nil {
@@ -94,7 +103,20 @@ func (b *gitAuthBridge) proxy(src net.Conn) {
 	}
 	defer dst.Close()
 
-	guestd.BridgeConns(src, dst)
+	if !b.progress {
+		guestd.BridgeConns(src, dst)
+		return
+	}
+	// HTTP shutdown closes the server side of idle keep-alives. Once its
+	// response is forwarded, close both ends even if the guest is still
+	// waiting to send another request on the same socket.
+	go func() {
+		_, _ = io.Copy(dst, src)
+		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+	}()
+	_, _ = io.Copy(src, dst)
 }
 
 func (b *gitAuthBridge) Close() error {

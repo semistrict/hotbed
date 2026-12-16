@@ -1265,6 +1265,8 @@ var (
 // that stays away past it is not restarting, and the fork fails, saying so.
 var cladefsdRestartWait = 90*time.Second + cladefsdStartWait
 
+const bootMemoryWait = "waiting for cladefsd host memory headroom (daemon memory full)"
+
 // cladefsdWait is why a call to cladefsd that failed with err waits to be
 // made again, and for how long at most; ok false when it does not.
 func cladefsdWait(err error) (reason string, maxWait time.Duration, ok bool) {
@@ -1274,7 +1276,7 @@ func cladefsdWait(err error) (reason string, maxWait time.Duration, ok bool) {
 		if maxWait <= 0 {
 			maxWait = maxQueueWait
 		}
-		return "waiting for cladefsd host memory headroom (daemon memory full)", maxWait, true
+		return bootMemoryWait, maxWait, true
 	case cladefs.IsUnavailable(err):
 		// A daemon that refused the call as it drained, or whose socket is
 		// gone, never ran it. One that went away mid-fork may have made the
@@ -1288,6 +1290,10 @@ func cladefsdWait(err error) (reason string, maxWait time.Duration, ok bool) {
 // says it waits, telling waiting why before each wait, until op succeeds,
 // fails otherwise, ctx ends, or the wait's bound passes.
 func retryCladefsd(ctx context.Context, now func() time.Time, op func() error, waiting func(reason string, err error)) error {
+	return retryCladefsdWhile(ctx, now, op, waiting, cladefsdWait)
+}
+
+func retryCladefsdWhile(ctx context.Context, now func() time.Time, op func() error, waiting func(string, error), classify func(error) (string, time.Duration, bool)) error {
 	var waitStarted time.Time
 	delay := cladefsMemoryWaitBackoff
 	if delay <= 0 {
@@ -1298,7 +1304,7 @@ func retryCladefsd(ctx context.Context, now func() time.Time, op func() error, w
 		if err == nil {
 			return nil
 		}
-		reason, maxWait, ok := cladefsdWait(err)
+		reason, maxWait, ok := classify(err)
 		if !ok || ctx.Err() != nil {
 			return err
 		}

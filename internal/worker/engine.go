@@ -260,6 +260,7 @@ type Engine struct {
 	cfAuth         *cfauth.Server
 	progress       *cmdprogress.Server
 	ciCache        *cicache.Store
+	cacheTransfers int // active worker-served CI requests, under mu
 	containersConf string
 	// repoSteps is the steps each repo carries, by commit, and what this
 	// node last read of each project's setup (repo_steps.go).
@@ -606,24 +607,26 @@ type command struct {
 	lastProgressSave   time.Time
 	progressDirty      bool
 	progressFlushTimer *time.Timer
+	cacheSession       *cicache.Session
 	// admitting is set while admit() is creating tmpDir and starting the unit
 	// outside e.mu; admitDone closes once admit finishes (including cleanup if
 	// Stop cancelled it mid-admit). admitStopErr records a Units.Stop failure
 	// during the stop-vs-admit race so the waiting Stop returns it.
-	admitting    bool
-	admitDone    chan struct{}
+	admitting bool
+	admitDone chan struct{}
 	// startOOMKills snapshots the host /proc/vmstat oom_kill counter when the
 	// command starts so a machined Firecracker SIGKILL after a host OOM kill is
 	// reported as a host OOM kill instead of a bare signal 9.
 	startOOMKills    int64
 	hasStartOOMKills bool
-	admitStopErr error
+	admitStopErr     error
 	// deactivating is set when systemd reports the unit loaded and not yet
 	// exited, but no longer active (ActiveState=deactivating, e.g. OOMPolicy=stop):
 	// freeze and thaw fail on it while systemd finishes tearing it down.
 	deactivating bool
 	// waiting is the kind of wait a queued command last said it had.
-	waiting string
+	waiting     string
+	bootRetryAt time.Time // throttle rejected VM memory allocations between admission kicks
 	// tmpGone closes once its temporary directory is removed; nil until it
 	// ends in this worker's life.
 	tmpGone chan struct{}
@@ -1038,6 +1041,15 @@ func (e *Engine) Close() error {
 	e.mu.Unlock()
 	if e.progress != nil {
 		_ = e.progress.Close()
+		// A finished HTTP write may still be buffered on the worker side
+		// of a guest's vsock bridge. Bound the wait across all VMs.
+		if e.cfg.VM != nil && e.cfg.VM.Manager() != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if err := e.cfg.VM.Manager().DrainProgress(ctx); err != nil {
+				slog.Warn("drain VM progress responses", "err", err)
+			}
+			cancel()
+		}
 	}
 	for _, o := range outs {
 		o.stopTimestampWatch()

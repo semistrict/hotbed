@@ -45,6 +45,7 @@ type lifecycleTestResolver struct {
 	cellBusy map[string]bool
 	// bootTimeout names workspaces whose VM times out waiting for hotbed-guestd.
 	bootTimeout map[string]bool
+	bootError   func(string) error
 }
 
 func newLifecycleTestResolver() *lifecycleTestResolver {
@@ -64,6 +65,11 @@ func (r *lifecycleTestResolver) EnsureVM(_ context.Context, wsID string, size un
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.sizes[wsID] = size
+	if r.bootError != nil {
+		if err := r.bootError(wsID); err != nil {
+			return nil, err
+		}
+	}
 	if r.cellLost[wsID] {
 		return nil, fmt.Errorf("vm %s: %w", wsID, errNoWorkspaceCell)
 	}
@@ -905,6 +911,19 @@ func (r *proactiveReclaimSpyRuntime) count() int {
 	return len(r.calls)
 }
 
+func TestMeasurementWaitsForPreviousGuestReclaim(t *testing.T) {
+	e := &Engine{vmCacheReclaim: map[string]vmCacheReclaimState{"ws": {inFlight: true}}}
+	w := &workspace{rec: &pb.WorkspaceRecord{Workspace: &pb.Workspace{Id: "ws"}}}
+	c := &command{rec: &pb.CommandRecord{Command: &pb.Command{WorkspaceId: "ws", Bench: true, State: queued}}}
+	if e.vmBlockerLocked(c, w) == "" {
+		t.Fatal("measurement admitted during guest reclaim")
+	}
+	e.vmCacheReclaim["ws"] = vmCacheReclaimState{lastAt: time.Now()}
+	if reason := e.vmBlockerLocked(c, w); reason != "" {
+		t.Fatalf("measurement blocked after guest reclaim: %s", reason)
+	}
+}
+
 func TestProactiveGuestCacheReclaimUnderHostPressure(t *testing.T) {
 	spy := &proactiveReclaimSpyRuntime{ch: make(chan reclaimCall, 8)}
 	dir := t.TempDir()
@@ -958,11 +977,20 @@ func TestProactiveGuestCacheReclaimUnderHostPressure(t *testing.T) {
 		t.Fatalf("reclaims under comfortable host = %d, want 0", got)
 	}
 
-	// 2. Host memory PSI >= 5% triggers whole-VM guest cache reclaim.
+	// 2. Pressure should reclaim ordinary VMs while leaving a measurement
+	// alone. Keep both running through the PSI, DAX and usage cases below.
 	sys.Psi = 6.0
+	eng.mu.Lock()
+	eng.commands["measure"] = eng.newCommand(&pb.CommandRecord{
+		Command: &pb.Command{Id: "measure", WorkspaceId: "ws-bench", State: running, Bench: true, Limits: &pb.CommandLimits{}},
+	})
+	eng.mu.Unlock()
 	eng.Sample()
 	waitCall("ws-hot")
 	eng.bg.Wait()
+	if got := spy.count(); got != 1 {
+		t.Fatalf("reclaims with one ordinary VM and one measurement = %d, want 1", got)
+	}
 
 	// 3. Within cooldown, another Sample does not re-trigger.
 	now = now.Add(guestCacheReclaimCooldown - time.Second)
@@ -1611,6 +1639,49 @@ func TestAutomaticSetupVMSize(t *testing.T) {
 			}
 			if got := eng.reservation(c); got != defaultReservation {
 				t.Errorf("setup reservation = %d, want %d independently of VM size", got, defaultReservation)
+			}
+		})
+	}
+}
+
+func TestAutomaticVMSetupReservesBaseBuildMemory(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		peak, vm, want int64
+	}{
+		{"no history", 0, 0, defaultReservation},
+		{"small base", 1 << 30, 0, defaultReservation},
+		{"past build", 10 << 30, 0, 10 << 30},
+		{"smaller guest", 10 << 30, 6 << 30, 6 << 30},
+		{"larger than node", 22 << 30, 0, 16 << 30},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, resolver, _, now := newLifecycleTestEngine(t)
+			seedTestVMWorkspace(t, e, resolver, "ws-setup", *now)
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			e.resources.MemoryBytes = 16 << 30
+			e.freshenBudget.recordHeld("demo", tc.peak, false)
+			e.freshenBudget.recordHeld("other", 30<<30, false)
+			id := e.startSetupLocked(e.workspaces["ws-setup"], []*pb.Step{{Name: "app/build", Script: "true"}}, 0, &pb.Placement{VmMemoryBytes: tc.vm})
+			c := e.commands[id]
+			if got := e.reservation(c); got != tc.want {
+				t.Fatalf("setup reservation = %d, want %d", got, tc.want)
+			}
+			if tc.want <= defaultReservation {
+				return
+			}
+			if owed, growth := e.charge(c); owed != tc.want || growth != 0 {
+				t.Fatalf("setup charge = %d owed + %d pooled, want %d owed", owed, growth, tc.want)
+			}
+			if _, why := e.room(c); why != "" {
+				t.Fatalf("setup cannot run alone: %s", why)
+			}
+			e.commands["other"] = e.newCommand(&pb.CommandRecord{
+				Command: &pb.Command{Id: "other", WorkspaceId: "other", State: running, Limits: &pb.CommandLimits{MemoryLowBytes: 11 << 30}},
+			})
+			if kind, why := e.room(c); kind != "memory" {
+				t.Fatalf("setup beside 11 GiB of work: got %q %q, want memory hold", kind, why)
 			}
 		})
 	}

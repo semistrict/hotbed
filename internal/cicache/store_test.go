@@ -63,3 +63,27 @@ func TestWorkerCacheConcurrentWritersAndEviction(t *testing.T) {
 	request(t, h, "GET", key(1), "", 200)
 	request(t, h, "GET", key(3), "", 200)
 }
+
+func TestCommandCacheStats(t *testing.T) {
+	s := New(t.TempDir())
+	s.limit = charge(1)
+	a, b := s.Handler("project", "repo"), s.Handler("project", "other")
+	ac := "/ac/" + strings.Repeat("a", 64)
+	cas := fmt.Sprintf("/cas/%x", sha256.Sum256([]byte("b")))
+	request(t, a, "PUT", ac, "a", 200)
+	request(t, a, "HEAD", ac, "", 200)
+	request(t, b, "GET", ac, "", 404)
+	request(t, b, "PUT", cas, "b", 200)
+	request(t, b, "GET", cas, "", 200)
+	request(t, a, "GET", cas, "", 404)
+	next := s.Handler("project", "repo").Snapshot()
+	if next.Namespace == "" || next.Namespace == b.Snapshot().Namespace || next != (Stats{Namespace: next.Namespace}) {
+		t.Fatalf("new session: %+v", next)
+	}
+	if got := a.Snapshot(); got != (Stats{Namespace: next.Namespace, ACPuts: 1, ACHits: 1, CASMisses: 1, WorkerCapacityEvictions: 1}) {
+		t.Fatalf("first: %+v", got)
+	}
+	if got := b.Snapshot(); got != (Stats{Namespace: got.Namespace, ACMisses: 1, CASPuts: 1, CASHits: 1, WorkerCapacityEvictions: 1}) {
+		t.Fatalf("second: %+v", got)
+	}
+}

@@ -34,14 +34,15 @@ import (
 
 // restartHold is the work in flight a restart would cut short now.
 type restartHold struct {
-	bases    int // bases being built or finalized that do not outlive the worker
-	freshens int // background freshens not yet building a base that outlives it
-	forks    int // workspaces forking, not waiting for a base
-	commands int // commands being started
-	shells   int // interactive shells
-	captures int // workspaces being captured as a project's base
-	syncs    int // workspaces checking out a sync, which a restart leaves unknown
-	system   int // system upgrades under way
+	cacheTransfers int
+	bases          int // bases being built or finalized that do not outlive the worker
+	freshens       int // background freshens not yet building a base that outlives it
+	forks          int // workspaces forking, not waiting for a base
+	commands       int // commands being started
+	shells         int // interactive shells
+	captures       int // workspaces being captured as a project's base
+	syncs          int // workspaces checking out a sync, which a restart leaves unknown
+	system         int // system upgrades under way
 }
 
 func (h restartHold) none() bool {
@@ -49,7 +50,7 @@ func (h restartHold) none() bool {
 }
 
 func (h restartHold) attrs() []any {
-	return []any{"bases", h.bases, "freshens", h.freshens, "forks", h.forks, "commands", h.commands, "shells", h.shells,
+	return []any{"cacheTransfers", h.cacheTransfers, "bases", h.bases, "freshens", h.freshens, "forks", h.forks, "commands", h.commands, "shells", h.shells,
 		"captures", h.captures, "syncs", h.syncs, "system", h.system}
 }
 
@@ -62,7 +63,7 @@ func (e *Engine) restartHold() restartHold {
 
 // restartHoldLocked is the work a restart would cut short now. Call with e.mu held.
 func (e *Engine) restartHoldLocked() restartHold {
-	var h restartHold
+	h := restartHold{cacheTransfers: e.cacheTransfers}
 	for _, c := range e.commands {
 		if c.admitting || (e.runsOnNativeHost(c) && api.Live(c.cmd().State)) {
 			h.commands++

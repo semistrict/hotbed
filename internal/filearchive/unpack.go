@@ -2,6 +2,7 @@ package filearchive
 
 import (
 	"archive/tar"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -69,17 +70,10 @@ func Unpack(r io.Reader, dir string) (Unpacked, error) {
 			dirs = append(dirs, dirMeta{name: name, mode: mode, mtime: hdr.ModTime})
 			got.Dirs++
 		case tar.TypeReg:
-			if err := removeNonDir(root, name); err != nil {
+			if err := writeFile(root, name, tr, mode, hdr.ModTime); err != nil {
 				return got, err
 			}
-			n, err := writeFile(root, name, tr, mode)
-			got.Bytes += n
-			if err != nil {
-				return got, err
-			}
-			if err := root.Chtimes(name, hdr.ModTime, hdr.ModTime); err != nil {
-				return got, err
-			}
+			got.Bytes += hdr.Size
 			got.Files++
 		case tar.TypeSymlink:
 			if err := removeNonDir(root, name); err != nil {
@@ -122,19 +116,37 @@ func removeNonDir(root *os.Root, name string) error {
 	return root.Remove(name)
 }
 
-func writeFile(root *os.Root, name string, r io.Reader, mode fs.FileMode) (int64, error) {
-	f, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+// Publish one complete file at a time. A disconnect mid-entry must neither
+// expose a partial file nor remove an earlier download (#18059). Rename also
+// replaces a symlink or hard link without writing through it.
+func writeFile(root *os.Root, name string, r io.Reader, mode fs.FileMode, mtime time.Time) error {
+	tmp := filepath.Join(filepath.Dir(name), ".hotbed-download-"+rand.Text())
+	f, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		return 0, err
+		return err
 	}
-	n, err := io.Copy(f, r)
+	published := false
+	defer func() {
+		if !published {
+			_ = root.Remove(tmp)
+		}
+	}()
+	_, err = io.Copy(f, r)
+	if err == nil {
+		err = f.Chmod(mode)
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
 	if err != nil {
-		f.Close()
-		return n, fmt.Errorf("write %s: %w", name, err)
+		return fmt.Errorf("write %s: %w", name, err)
 	}
-	if err := f.Chmod(mode); err != nil {
-		f.Close()
-		return n, err
+	if err := root.Chtimes(tmp, mtime, mtime); err != nil {
+		return err
 	}
-	return n, f.Close()
+	if err := root.Rename(tmp, name); err != nil {
+		return err
+	}
+	published = true
+	return nil
 }

@@ -1891,12 +1891,42 @@ describe("BuildDistributor pinned controller version and placement semantics", (
 	function releaseStore() {
 		const kvData = new Map<string, string>();
 		return {
+			values: () => Array.from(kvData.values()),
 			get: (k: string) => kvData.get(k) ?? null,
 			set: (k: string, v: string) => {
 				kvData.set(k, v);
 			},
 		};
 	}
+
+	it("keeps the harness release pin across cold restarts and partial updates", async () => {
+		const { BuildDistributor } = await import("../src/builds.ts");
+		const kv = releaseStore();
+		const env = { TEST_HARNESS: "1" };
+		const sum = "a".repeat(64);
+		new BuildDistributor(env, kv).setTestConfig({
+			controllerBuild: 12,
+			controllerCommit: "abc123",
+			controllerSha256Sums: `${sum}  hotbed-linux-amd64`,
+			updatesRepo: "example/demo",
+			updatesDownloadBase: "https://downloads.example",
+			updatesToken: "test-only",
+		});
+		expect(kv.values().join("")).not.toContain("test-only");
+		new BuildDistributor(env, kv).setTestConfig({ controllerCommit: "def456" });
+		const restarted = new BuildDistributor(env, kv);
+		expect(restarted.pinnedBuildNumber()).toBe(12);
+		expect(restarted.controllerCommit()).toBe("def456");
+		expect(restarted.buildFor("linux", "amd64")).toMatchObject({
+			number: 12n,
+			sha256: sum,
+			downloadUrl:
+				"https://downloads.example/example/demo/releases/download/build-12/hotbed-linux-amd64",
+		});
+		expect(new BuildDistributor({ CONTROLLER_BUILD_NUMBER: "15" }, kv).pinnedBuildNumber()).toBe(
+			15,
+		);
+	});
 
 	it("serves mock binaries after a cold controller restart", async () => {
 		const { BuildDistributor } = await import("../src/builds.ts");

@@ -1010,6 +1010,28 @@ export const ciRuns = sqliteTable(
 	],
 );
 
+// One writer per GitHub commit and workflow. Keep its published contexts across
+// same-SHA replacements so a queued job can invalidate an earlier result.
+export const ciStatusReports = sqliteTable(
+	"ci_status_reports",
+	{
+		scope: text("scope").primaryKey(),
+		runId: text("run_id")
+			.notNull()
+			.references(() => ciRuns.id, { onDelete: "cascade" }),
+		createdAt: integer("created_at").notNull(),
+		dueAt: integer("due_at").notNull(),
+		sent: text("sent").notNull().default("[]"),
+		failures: integer("failures").notNull().default(0),
+	},
+	(t) => [
+		index("ci_status_reports_run").on(t.runId),
+		index("ci_status_reports_due")
+			.on(t.dueAt)
+			.where(sql`${t.dueAt} > 0`),
+	],
+);
+
 // ci_jobs holds the current attempt. Preserve each execution across in-place retries.
 export const ciAttempts = sqliteTable(
 	"ci_attempts",

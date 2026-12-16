@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/semistrict/hotbed/internal/diskhold"
 	"github.com/semistrict/hotbed/internal/storage"
@@ -32,13 +33,14 @@ type entry struct {
 // A single worker-wide LRU bounds both bytes and inodes, including concurrent
 // uploads. Rebuild it lazily on the first request after a worker restart.
 type Store struct {
-	dir                  string
-	once                 sync.Once
-	err                  error
-	mu                   sync.Mutex
-	entries              map[string]*list.Element
-	lru                  list.List
-	used, pending, limit int64
+	dir                               string
+	once                              sync.Once
+	err                               error
+	mu                                sync.Mutex
+	entries                           map[string]*list.Element
+	lru                               list.List
+	used, pending, limit              int64
+	capacityEvictions, spaceEvictions atomic.Uint64
 }
 
 func New(dir string) *Store {
@@ -111,82 +113,129 @@ func (s *Store) reserve(ctx context.Context, n int64) error {
 		s.lru.Remove(head)
 		s.used -= old.size
 		if sp.Free < floor+n {
+			s.spaceEvictions.Add(1)
 			sp, err = storage.NewDir(s.dir).Space(ctx)
 			if err != nil {
 				return err
 			}
+		} else {
+			s.capacityEvictions.Add(1)
 		}
 	}
 	s.pending += n
 	return nil
 }
 
+// Session counts requests for one command on this worker incarnation.
+// Snapshot never waits for disk I/O while the worker holds its engine lock.
+type Session struct {
+	store                     *Store
+	scope                     string
+	ac, cas                   requests
+	capacityStart, spaceStart uint64
+}
+
+type requests struct{ hits, misses, puts atomic.Uint64 }
+
+type Stats struct {
+	Namespace                   string
+	ACHits, ACMisses, ACPuts    uint64
+	CASHits, CASMisses, CASPuts uint64
+	// Evictions across ALL namespaces during the session, including concurrent jobs.
+	WorkerCapacityEvictions, WorkerSpaceEvictions uint64
+}
+
+func (h *Session) Snapshot() Stats {
+	return Stats{
+		Namespace:               h.scope,
+		ACHits:                  h.ac.hits.Load(),
+		ACMisses:                h.ac.misses.Load(),
+		ACPuts:                  h.ac.puts.Load(),
+		CASHits:                 h.cas.hits.Load(),
+		CASMisses:               h.cas.misses.Load(),
+		CASPuts:                 h.cas.puts.Load(),
+		WorkerCapacityEvictions: h.store.capacityEvictions.Load() - h.capacityStart,
+		WorkerSpaceEvictions:    h.store.spaceEvictions.Load() - h.spaceStart,
+	}
+}
+
 // Handler scopes both action results and their content to one trust domain.
 // No part of the URL is used as a filesystem path.
-func (s *Store) Handler(project, repo string) http.Handler {
+func (s *Store) Handler(project, repo string) *Session {
 	scope := fmt.Sprintf("%x", sha256.Sum256([]byte(project+"\x00"+repo)))
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		kind, digest, ok := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
-		if !ok || (kind != "cas" && kind != "ac") || len(digest) != 64 {
+	return &Session{store: s, scope: scope, capacityStart: s.capacityEvictions.Load(), spaceStart: s.spaceEvictions.Load()}
+}
+
+func (h *Session) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s := h.store
+	kind, digest, ok := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
+	if !ok || (kind != "cas" && kind != "ac") || len(digest) != 64 {
+		http.NotFound(w, r)
+		return
+	}
+	if _, err := hex.DecodeString(digest); err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	s.once.Do(func() { s.err = s.load() })
+	if s.err != nil {
+		http.Error(w, "cache unavailable", 503)
+		return
+	}
+	counts := &h.ac
+	if kind == "cas" {
+		counts = &h.cas
+	}
+	name := h.scope + "-" + kind + "-" + digest
+	switch r.Method {
+	case http.MethodHead, http.MethodGet:
+		s.mu.Lock()
+		el := s.entries[name]
+		if el != nil {
+			s.lru.MoveToBack(el)
+		}
+		s.mu.Unlock()
+		if el == nil {
+			counts.misses.Add(1)
 			http.NotFound(w, r)
 			return
 		}
-		if _, err := hex.DecodeString(digest); err != nil {
+		f, err := os.Open(filepath.Join(s.dir, name))
+		if os.IsNotExist(err) {
+			counts.misses.Add(1)
 			http.NotFound(w, r)
 			return
 		}
-		s.once.Do(func() { s.err = s.load() })
-		if s.err != nil {
-			http.Error(w, "cache unavailable", 503)
+		if err != nil {
+			http.Error(w, "cache read failed", 500)
 			return
 		}
-		name := scope + "-" + kind + "-" + digest
-		switch r.Method {
-		case http.MethodHead, http.MethodGet:
-			s.mu.Lock()
-			el := s.entries[name]
-			if el != nil {
-				s.lru.MoveToBack(el)
-			}
-			s.mu.Unlock()
-			if el == nil {
-				http.NotFound(w, r)
-				return
-			}
-			f, err := os.Open(filepath.Join(s.dir, name))
-			if os.IsNotExist(err) {
-				http.NotFound(w, r)
-				return
-			}
-			if err != nil {
-				http.Error(w, "cache read failed", 500)
-				return
-			}
-			defer f.Close()
-			info, err := f.Stat()
-			if err != nil {
-				http.Error(w, "cache stat failed", 500)
-				return
-			}
-			w.Header().Set("Content-Type", "application/octet-stream")
-			w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
-			if r.Method == http.MethodGet {
-				_, _ = io.Copy(w, f)
-			}
-		case http.MethodPut:
-			if r.ContentLength < 0 || r.ContentLength > maxBlob {
-				http.Error(w, "bounded Content-Length required", 413)
-				return
-			}
-			if err := s.put(r, name, kind, digest); err != nil {
-				http.Error(w, err.Error(), 500)
-				return
-			}
-			w.WriteHeader(http.StatusOK)
-		default:
-			w.WriteHeader(http.StatusMethodNotAllowed)
+		defer f.Close()
+		info, err := f.Stat()
+		if err != nil {
+			http.Error(w, "cache stat failed", 500)
+			return
 		}
-	})
+		counts.hits.Add(1)
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
+		if r.Method == http.MethodGet {
+			_, _ = io.Copy(w, f)
+		}
+	case http.MethodPut:
+		if r.ContentLength < 0 || r.ContentLength > maxBlob {
+			http.Error(w, "bounded Content-Length required", 413)
+			return
+		}
+		if err := s.put(r, name, kind, digest); err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		counts.puts.Add(1)
+		w.WriteHeader(http.StatusOK)
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
 }
 
 func (s *Store) put(r *http.Request, name, kind, digest string) error {

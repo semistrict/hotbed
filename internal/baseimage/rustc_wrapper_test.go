@@ -43,14 +43,20 @@ func TestHotbedRustcWrapperBehavior(t *testing.T) {
 	tmp := t.TempDir()
 	srcPath := filepath.Join(tmp, "wrapper.c")
 	binPath := filepath.Join(tmp, "hotbed-rustc-wrapper")
-	if err := os.WriteFile(srcPath, []byte(extractWrapperC(t)), 0644); err != nil {
+	// Observe whether the wrapper delegates without starting a real cache server.
+	fakeCache := filepath.Join(tmp, "sccache")
+	if err := os.WriteFile(fakeCache, []byte("#!/bin/sh\necho CACHE \"$@\"\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	src := strings.ReplaceAll(extractWrapperC(t), "/usr/local/bin/sccache", fakeCache)
+	if err := os.WriteFile(srcPath, []byte(src), 0644); err != nil {
 		t.Fatalf("write wrapper.c: %v", err)
 	}
 	if out, err := exec.Command(gcc, "-O2", "-Wall", "-Werror", srcPath, "-o", binPath).CombinedOutput(); err != nil {
 		t.Fatalf("gcc compile failed: %v\n%s", err, out)
 	}
 
-	// Fake rustc that prints a sentinel; sccache rejects non-rustc commands,
+	// Fake rustc that prints a distinct sentinel,
 	// so reaching this script proves sccache was bypassed.
 	fakeRustc := filepath.Join(tmp, "fake-rustc")
 	if err := os.WriteFile(fakeRustc, []byte("#!/bin/sh\necho DIRECT_EXEC \"$@\"\n"), 0755); err != nil {
@@ -58,14 +64,29 @@ func TestHotbedRustcWrapperBehavior(t *testing.T) {
 	}
 
 	run := func(env []string) (string, error) {
-		cmd := exec.Command(binPath, fakeRustc, "--version")
+		cmd := exec.Command(binPath, fakeRustc, "input.rs")
 		cmd.Env = append(os.Environ(), env...)
 		out, err := cmd.CombinedOutput()
 		return strings.TrimSpace(string(out)), err
 	}
 
-	// 1. Unwritable SCCACHE_DIR bypasses sccache (when non-root).
 	if os.Geteuid() != 0 {
+		t.Run("version probes bypass cache", func(t *testing.T) {
+			for _, flag := range []string{"-vV", "-V", "--version"} {
+				cmd := exec.Command(binPath, fakeRustc, flag)
+				cmd.Env = append(os.Environ(), "SCCACHE_DIR="+tmp, "SCCACHE_SERVER_UDS=")
+				out, err := cmd.CombinedOutput()
+				if err != nil || strings.TrimSpace(string(out)) != "DIRECT_EXEC "+flag {
+					t.Errorf("%s: got %q, %v", flag, out, err)
+				}
+			}
+			got, err := run([]string{"SCCACHE_DIR=" + tmp, "SCCACHE_SERVER_UDS="})
+			if err != nil || got != "CACHE "+fakeRustc+" input.rs" {
+				t.Fatalf("compilation: got %q, %v", got, err)
+			}
+		})
+
+		// 1. Unwritable SCCACHE_DIR bypasses sccache (when non-root).
 		roDir := filepath.Join(tmp, "ro-cache")
 		if err := os.Mkdir(roDir, 0500); err != nil {
 			t.Fatalf("mkdir ro-cache: %v", err)
@@ -76,8 +97,8 @@ func TestHotbedRustcWrapperBehavior(t *testing.T) {
 		if err != nil {
 			t.Fatalf("unwritable SCCACHE_DIR failed: %v (out=%q)", err, got)
 		}
-		if got != "DIRECT_EXEC --version" {
-			t.Fatalf("unwritable SCCACHE_DIR output = %q, want %q", got, "DIRECT_EXEC --version")
+		if got != "DIRECT_EXEC input.rs" {
+			t.Fatalf("unwritable SCCACHE_DIR output = %q, want %q", got, "DIRECT_EXEC input.rs")
 		}
 
 		// 2. SCCACHE_SERVER_UDS owned by another UID (/etc/passwd is root-owned) bypasses sccache.
@@ -89,8 +110,8 @@ func TestHotbedRustcWrapperBehavior(t *testing.T) {
 		if err != nil {
 			t.Fatalf("foreign-UID SCCACHE_SERVER_UDS failed: %v (out=%q)", err, got)
 		}
-		if got != "DIRECT_EXEC --version" {
-			t.Fatalf("foreign-UID SCCACHE_SERVER_UDS output = %q, want %q", got, "DIRECT_EXEC --version")
+		if got != "DIRECT_EXEC input.rs" {
+			t.Fatalf("foreign-UID SCCACHE_SERVER_UDS output = %q, want %q", got, "DIRECT_EXEC input.rs")
 		}
 
 		// 3. SCCACHE_SERVER_UDS inside an inaccessible directory (EACCES) bypasses sccache.
@@ -103,8 +124,8 @@ func TestHotbedRustcWrapperBehavior(t *testing.T) {
 		if err != nil {
 			t.Fatalf("EACCES SCCACHE_SERVER_UDS failed: %v (out=%q)", err, got)
 		}
-		if got != "DIRECT_EXEC --version" {
-			t.Fatalf("EACCES SCCACHE_SERVER_UDS output = %q, want %q", got, "DIRECT_EXEC --version")
+		if got != "DIRECT_EXEC input.rs" {
+			t.Fatalf("EACCES SCCACHE_SERVER_UDS output = %q, want %q", got, "DIRECT_EXEC input.rs")
 		}
 	}
 
@@ -115,13 +136,13 @@ func TestHotbedRustcWrapperBehavior(t *testing.T) {
 			if err := os.Mkdir(rwDir, 0777); err != nil {
 				t.Fatalf("mkdir root-cache: %v", err)
 			}
-			cmd := exec.Command(sudoPath, "-n", "env", "SCCACHE_DIR="+rwDir, "SCCACHE_SERVER_UDS=", binPath, fakeRustc, "--version")
+			cmd := exec.Command(sudoPath, "-n", "env", "SCCACHE_DIR="+rwDir, "SCCACHE_SERVER_UDS=", binPath, fakeRustc, "input.rs")
 			out, err := cmd.CombinedOutput()
 			if err != nil {
 				t.Fatalf("sudo root bypass failed: %v\n%s", err, out)
 			}
-			if got := strings.TrimSpace(string(out)); got != "DIRECT_EXEC --version" {
-				t.Fatalf("sudo root bypass output = %q, want %q", got, "DIRECT_EXEC --version")
+			if got := strings.TrimSpace(string(out)); got != "DIRECT_EXEC input.rs" {
+				t.Fatalf("sudo root bypass output = %q, want %q", got, "DIRECT_EXEC input.rs")
 			}
 		}
 	}

@@ -15,6 +15,9 @@ import (
 	"testing/synctest"
 	"time"
 
+	"connectrpc.com/connect/v2"
+	"connectrpc.com/connect/v2/connecthttp"
+	"connectrpc.com/connect/v2/connectproto"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
@@ -686,5 +689,61 @@ func TestRunReportsSlowPlacementBeforeRegistration(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+// A controller restart can end a stream with an INTERNAL ErrorInfo even
+// after it has delivered output. Only the follower knows the resume offset.
+type interruptedLog struct {
+	hotbedv1connect.UnimplementedWorkspaceServiceHandler
+	calls atomic.Int32
+}
+
+func (s *interruptedLog) FollowLog(_ context.Context, r *pb.FollowLogRequest, stream hotbedv1connect.WorkspaceServiceFollowLogServerStream) error {
+	switch s.calls.Add(1) {
+	case 1:
+		if err := stream.Send(&pb.LogChunk{Data: []byte("one\n"), NextOffset: 4}); err != nil {
+			return err
+		}
+		// Encode the controller's wire detail independently of Go's ToConnect.
+		detail, err := connectproto.NewErrorDetail(&pb.ErrorInfo{Code: string(api.CodeInternal)})
+		if err != nil {
+			return err
+		}
+		return connect.NewError(connect.CodeInternal, "Network connection lost.").WithDetail(detail)
+	case 2:
+		if r.Offset == 4 && r.Wait && r.Follow {
+			return stream.Send(&pb.LogChunk{Data: []byte("two\n"), NextOffset: 8, State: pb.CommandState_COMMAND_STATE_SUCCEEDED})
+		}
+	}
+	return api.Errorf(api.CodeInvalidArgs, "unexpected follow request: %v", r)
+}
+
+func (s *interruptedLog) GetCommand(context.Context, *pb.GetCommandRequest) (*pb.Command, error) {
+	state := pb.CommandState_COMMAND_STATE_RUNNING
+	if s.calls.Load() >= 2 {
+		state = pb.CommandState_COMMAND_STATE_SUCCEEDED
+	}
+	return &pb.Command{Id: "vlzjzcn5x7", State: state}, nil
+}
+
+func TestFollowLogResumesAfterControllerNetworkLoss(t *testing.T) {
+	s := &interruptedLog{}
+	server := connect.NewServer()
+	hotbedv1connect.RegisterWorkspaceServiceHandler(server, s)
+	mux := http.NewServeMux()
+	connecthttp.Mount(mux, server)
+	conn, err := api.Dial(startHandlerPeer(t, mux), api.DefaultPort, &http.Client{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := hotbedv1connect.NewWorkspaceServiceClient(conn)
+	wk := workerClients{calls: client, stream: client, controller: client}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	var out bytes.Buffer
+	cmd, err := followLog(ctx, wk, "vlzjzcn5x7", &out, nil)
+	if err != nil || cmd.GetState() != pb.CommandState_COMMAND_STATE_SUCCEEDED || out.String() != "one\ntwo\n" || s.calls.Load() != 2 {
+		t.Fatalf("followLog: state=%v output=%q calls=%d error=%v", cmd.GetState(), out.String(), s.calls.Load(), err)
 	}
 }

@@ -1,9 +1,11 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -76,21 +78,48 @@ func TestNodesFollowTheControllersBuild(t *testing.T) {
 			ls.ControllerVersion, ls.Nodes[0].Resources.Version, version.String())
 	}
 
+	// Capture the child without running it. The command must return before
+	// even the first installer has fetched the controller build.
+	var launches int
+	var childArgs []string
+	c.cli.startDetached = func(cmd *exec.Cmd) error {
+		launches++
+		addr, err := c.cli.controller()
+		if err != nil || !slices.Contains(cmd.Env, "HOTBED_CONTROLLER="+addr) {
+			t.Fatalf("child missing controller %q: %v", addr, err)
+		}
+		if cmd.SysProcAttr == nil || !cmd.SysProcAttr.Setsid || cmd.Stdin != nil || cmd.Stdout != nil {
+			t.Fatal("installer must be detached from the terminal and caller pipes")
+		}
+		if log, ok := cmd.Stderr.(*os.File); !ok || log.Name() != filepath.Join(c.cli.cache, "upgrade.log") {
+			t.Fatal("installer errors must go to the background upgrade log")
+		}
+		childArgs = cmd.Args
+		return nil
+	}
 	// A client on a dev build is left alone.
 	cliExe := writeExe(t, "old client")
 	var reexec [][]string
 	c.cli.exe = func() (string, error) { return cliExe, nil }
 	c.cli.reexec = func(args ...string) error { reexec = append(reexec, args); return nil }
-	if code, _, stderr := c.hotbed("nodes"); code != 0 || read(t, cliExe) != "old client" {
+	if code, _, stderr := c.hotbed("nodes"); code != 0 || launches != 0 || read(t, cliExe) != "old client" {
 		t.Fatalf("a dev client: exit %d, stderr %q, binary %q", code, stderr, read(t, cliExe))
 	}
 
 	// One on a CI build follows the controller, after the command it ran.
 	c.cli.build = 3
 	code, _, stderr := c.hotbed("nodes")
+	if code != 0 || read(t, cliExe) != "old client" || len(reexec) != 0 {
+		t.Fatalf("nodes must return before the upgrade runs: exit %d, stderr %q, skills calls %d", code, stderr, len(reexec))
+	}
+	if launches != 1 || !slices.Equal(childArgs, []string{cliExe, "upgrade", "--automatic=7"}) {
+		t.Fatalf("launches = %d, args = %q", launches, childArgs)
+	}
+	var result upgradeResult
+	c.ok(&result, childArgs[1:]...)
 	want := hostBuild(7)
-	if code != 0 || read(t, cliExe) != want || !strings.Contains(stderr, "hotbed: upgraded to build 7, the controller's") {
-		t.Fatalf("a client on build 3: exit %d, stderr %q, binary %q, want %q", code, stderr, read(t, cliExe), want)
+	if !result.Upgraded || result.Build != 7 || read(t, cliExe) != want || launches != 1 {
+		t.Fatalf("background upgrade = %+v, binary %q, launches %d", result, read(t, cliExe), launches)
 	}
 	real, err := filepath.EvalSymlinks(cliExe)
 	if err != nil {
@@ -111,6 +140,10 @@ func TestNodesFollowTheControllersBuild(t *testing.T) {
 	if code != 0 || stderr != "" {
 		t.Fatalf("stale build 3 client when build 7 already on disk: exit %d, stderr %q", code, stderr)
 	}
+	if launches != 2 {
+		t.Fatalf("stale process launched %d total upgrades, want 2", launches)
+	}
+	c.ok(&result, childArgs[1:]...)
 	afterInfo, err := os.Stat(cliExe)
 	if err != nil {
 		t.Fatal(err)
@@ -124,6 +157,10 @@ func TestNodesFollowTheControllersBuild(t *testing.T) {
 
 	// On the controller's build, upgrade has nothing to do.
 	c.cli.build = 7
+	c.cli.exe = func() (string, error) {
+		t.Fatal("already-current upgrade should not require a writable installation")
+		return "", nil
+	}
 	var res upgradeResult
 	c.ok(&res, "upgrade")
 	if res != (upgradeResult{Build: 7}) {
@@ -347,5 +384,49 @@ func TestPinnedControllerVersionUpdatesWorkerDirectlyFromGitHub(t *testing.T) {
 	c.ok(&upRes, "upgrade")
 	if upRes != (upgradeResult{Build: 13}) || read(t, cliExe) != "newer client" {
 		t.Errorf("upgrade on newer CLI = %+v, binary=%q; want no downgrade", upRes, read(t, cliExe))
+	}
+}
+
+// A second CLI finishing its command must return while the first is still
+// downloading, including when the two clients use different executable paths.
+func TestAutomaticUpgradeSingleDownloader(t *testing.T) {
+	exe := writeExe(t, "old")
+	link := exe + "-link"
+	if err := os.Symlink(exe, link); err != nil {
+		t.Fatal(err)
+	}
+	path := exe
+	downloads := 0
+	stop := errors.New("stop download")
+	f := controllerClient{}
+	lookups := 0
+	getBuild := func() (*pb.Build, error) {
+		lookups++
+		return &pb.Build{Number: 7, DownloadUrl: "https://example.invalid/build"}, nil
+	}
+	d := deps{exe: func() (string, error) { return path, nil }, stream: &http.Client{}}
+	d.stream.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		downloads++
+		if downloads == 1 {
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			if _, err := f.install(ctx, d, true, getBuild); !errors.Is(err, context.Canceled) {
+				t.Errorf("cancelled explicit upgrade: %v", err)
+			}
+			path = link
+			if changed, err := f.install(t.Context(), d, false, getBuild); changed.Upgraded || err != nil {
+				t.Errorf("concurrent automatic upgrade = %v, %v", changed, err)
+			}
+		}
+		return nil, stop
+	})
+	if _, err := f.install(t.Context(), d, false, getBuild); !errors.Is(err, stop) {
+		t.Fatalf("first install: %v", err)
+	}
+	if lookups != 1 || downloads != 1 {
+		t.Fatalf("lookups = %d, downloads = %d, want 1 each", lookups, downloads)
+	}
+	if _, err := f.install(t.Context(), d, false, getBuild); !errors.Is(err, stop) || downloads != 2 {
+		t.Fatalf("retry after failed download: attempts=%d, err=%v", downloads, err)
 	}
 }
