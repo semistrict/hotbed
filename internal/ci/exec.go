@@ -2215,7 +2215,11 @@ func runnerArch() string {
 func seedToolCacheFromPath(ctx context.Context, toolCacheDir string) {
 	arch := strings.ToLower(runnerArch())
 	seedToolCacheGo(ctx, toolCacheDir, arch)
-	seedToolCacheNode(ctx, toolCacheDir, arch)
+	opt := ""
+	if runtime.GOOS == "darwin" {
+		opt = "/opt/homebrew/opt"
+	}
+	seedToolCacheNode(ctx, toolCacheDir, arch, opt)
 }
 
 func seedToolCacheEntry(toolCacheDir, tool, version, arch, targetDir string) {
@@ -2268,11 +2272,21 @@ func seedToolCacheGo(ctx context.Context, toolCacheDir, arch string) {
 	seedToolCacheEntry(toolCacheDir, "go", ver, arch, goroot)
 }
 
-func seedToolCacheNode(ctx context.Context, toolCacheDir, arch string) {
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		return
+func seedToolCacheNode(ctx context.Context, toolCacheDir, arch, opt string) {
+	if nodeBin, err := exec.LookPath("node"); err == nil {
+		seedNodeBinary(ctx, toolCacheDir, arch, nodeBin)
 	}
+	// Homebrew keeps versioned Node formulae off PATH. setup-node can
+	// select a different installed major without downloading it again.
+	if opt != "" {
+		bins, _ := filepath.Glob(filepath.Join(opt, "node@[0-9]*", "bin", "node"))
+		for _, bin := range bins {
+			seedNodeBinary(ctx, toolCacheDir, arch, bin)
+		}
+	}
+}
+
+func seedNodeBinary(ctx context.Context, toolCacheDir, arch, nodeBin string) {
 	realNode, err := filepath.EvalSymlinks(nodeBin)
 	if err != nil {
 		return

@@ -1280,3 +1280,40 @@ func TestSeedToolCacheFromPath(t *testing.T) {
 		t.Errorf("existing entry was clobbered: got %q, want %q", gotAfter, fakeTarget)
 	}
 }
+
+func TestSeedVersionedNode(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache := t.TempDir()
+	opt := filepath.Join(root, "opt")
+	if err := os.MkdirAll(opt, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, major := range []string{"24", "26"} {
+		prefix := filepath.Join(root, "Cellar", "node@"+major, major+".1.2")
+		if err := os.MkdirAll(filepath.Join(prefix, "bin"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(prefix, "bin", "node"), []byte("#!/bin/sh\necho v"+major+".1.2\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if major == "26" {
+			t.Setenv("PATH", filepath.Join(prefix, "bin"))
+		}
+		if err := os.Symlink(prefix, filepath.Join(opt, "node@"+major)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seedToolCacheNode(t.Context(), cache, "arm64", opt)
+	for _, major := range []string{"24", "26"} {
+		link := filepath.Join(cache, "node", major+".1.2", "arm64")
+		if _, err := os.Stat(link + ".complete"); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := os.Readlink(link); err != nil || got != filepath.Join(root, "Cellar", "node@"+major, major+".1.2") {
+			t.Fatalf("node %s: %q %v", major, got, err)
+		}
+	}
+}
