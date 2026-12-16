@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/semistrict/hotbed/internal/api"
 )
@@ -83,4 +84,62 @@ func watchProgress(d deps) deps {
 	}
 	d.http, d.stream = wrap(d.http), wrap(d.stream)
 	return d
+}
+
+// Before RunCommand returns there may be no command in ps. Start the clock
+// before the first lookup, including the first placement RPC and local Git
+// work. Serialize notices with the existing RPC, queue and sync messages.
+type runStartup struct {
+	mu            sync.Mutex
+	out           io.Writer
+	started, last time.Time
+	phase         string
+	timer         *time.Timer
+}
+
+func (p *runStartup) start() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.started = time.Now()
+	p.last = p.started
+	p.phase = "validating the command"
+	p.timer = time.AfterFunc(5*time.Second, p.report)
+}
+
+func (p *runStartup) Write(b []byte) (int, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.last = time.Now()
+	return p.out.Write(b)
+}
+
+func (p *runStartup) report() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.timer == nil {
+		return
+	}
+	// Existing progress (including transfer byte counts) takes precedence.
+	if p.phase != "" && time.Since(p.last) >= 5*time.Second {
+		fmt.Fprintf(p.out, "hotbed: starting run (%s elapsed): %s...\n", time.Since(p.started).Round(time.Second), p.phase)
+	}
+	p.timer.Reset(30 * time.Second)
+}
+
+func (p *runStartup) stop() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.timer != nil {
+		p.timer.Stop()
+		p.timer = nil
+	}
+}
+
+// Also used by sync and workspace helpers shared with other CLI commands.
+func startupPhase(out io.Writer, format string, args ...any) {
+	if p, ok := out.(*runStartup); ok {
+		p.mu.Lock()
+		p.phase = fmt.Sprintf(format, args...)
+		p.mu.Unlock()
+	}
 }

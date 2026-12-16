@@ -531,6 +531,7 @@ func (c *sessionEndCmd) Exec(ctx context.Context, d deps) (any, error) {
 func waitReady(ctx context.Context, w workerClients, ws *pb.Workspace, stderr io.Writer) (*pb.Workspace, error) {
 	// The worker's copy lacks what the controller filled in.
 	node, project := ws.Node, ws.Project
+	startupPhase(stderr, "waiting for workspace %s on %s to be ready", ws.Id, ws.Node)
 	defer func() {
 		if ws == nil {
 			return

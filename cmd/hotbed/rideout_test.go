@@ -652,3 +652,39 @@ func TestRunCommandRetryConflict(t *testing.T) {
 		})
 	}
 }
+
+// A controller can stall before even returning the first capacity response.
+// Both forms of run need a visible wait before a command exists (#17887).
+func TestRunReportsSlowPlacementBeforeRegistration(t *testing.T) {
+	for name, detached := range map[string]bool{"attached": false, "detached": true} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var stdout, stderr bytes.Buffer
+				var during string
+				client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if !strings.HasSuffix(r.URL.Path, "/CreateWorkspace") {
+						t.Fatalf("unexpected RPC %s", r.URL.Path)
+					}
+					time.Sleep(6 * time.Second)
+					synctest.Wait()
+					during = stderr.String()
+					return nil, context.Canceled
+				})}
+				d := deps{here: newTestHere(t, nil).here(), http: client, stream: client, stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr, controller: at("127.0.0.1:1234")}
+				args := []string{"run", "-s", "daring-crab", "-r", "app", "--no-sync", "--mem", "2G", "--arch", "amd64"}
+				if detached {
+					args = append(args, "--detach", "-d", "check placement")
+				}
+				run(t.Context(), append(args, "--", "true"), d)
+				if !strings.Contains(during, "workspace placement") || !strings.Contains(during, "daring-crab") {
+					t.Errorf("detached=%v: stderr while awaiting placement = %q, final stderr = %q", detached, during, stderr.String())
+				}
+				end := stderr.String()
+				time.Sleep(time.Minute)
+				if stderr.String() != end || strings.Contains(stdout.String(), "workspace placement") {
+					t.Error("progress leaked after return or onto stdout")
+				}
+			})
+		})
+	}
+}

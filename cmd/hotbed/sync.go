@@ -128,6 +128,7 @@ func syncSaying(ctx context.Context, w workerClients, ws *pb.Workspace, repo, di
 	if !wait || res.SetupCommand == "" {
 		return ws, nil
 	}
+	startupPhase(stderr, "waiting for setup %s in workspace %s", res.SetupCommand, ws.Id)
 	now, err := w.calls.GetWorkspace(ctx, &pb.GetWorkspaceRequest{Id: ws.Id})
 	if err != nil {
 		return nil, err
@@ -186,11 +187,13 @@ func syncTo(ctx context.Context, w workerClients, ws *pb.Workspace, repo, dir st
 			WithSuggestion("hotbed project ls shows each project's repos")
 	}
 	r := ws.Repos[i]
+	startupPhase(w.stderr, "snapshotting the local Git checkout for %s", repo)
 	snap, err := gitops.Snapshot(ctx, dir)
 	if err != nil {
 		return nil, err
 	}
 	// The steps the tree carries go with it: the workspace runs those it lacks.
+	startupPhase(w.stderr, "reading setup steps for %s", repo)
 	files, err := reposteps.FromTree(ctx, gitops.Git{Dir: snap.Root}, snap.Tree)
 	if err != nil {
 		return nil, err
@@ -214,6 +217,7 @@ func syncTo(ctx context.Context, w workerClients, ws *pb.Workspace, repo, dir st
 		}
 	}
 	var bundle bytes.Buffer
+	startupPhase(w.stderr, "building the local Git bundle for %s", repo)
 	anchorCommit, anchorTime := gitops.AnchorCommit(ctx, dir)
 	br, err := gitops.BundleForSync(ctx, snap, r.BaseCommit, &bundle)
 	if err != nil {
@@ -249,6 +253,7 @@ func sendSync(ctx context.Context, w workerClients, header *pb.SyncHeader, paylo
 	for _, b := range payload {
 		totalBytes += int64(len(b))
 	}
+	startupPhase(w.stderr, "") // Transfer progress below includes the payload size.
 	var stderrMu sync.Mutex
 	if w.stderr != nil {
 		done := make(chan struct{})

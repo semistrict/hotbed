@@ -395,6 +395,11 @@ func pipeHasReadableBytes(f *os.File) bool {
 // there, runs the command, and streams its output to stdout. Interrupting
 // stops it.
 func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
+	progress, _ := d.stderr.(*runStartup)
+	if progress != nil {
+		progress.start()
+		defer progress.stop() // Also stop on errors, before the CLI follows a new build.
+	}
 	warnRedirectedStdin(d.stdin, d.stderr)
 	req, err := c.request(c.Args, "hotbed run -- cargo test", !c.Detach)
 	if err != nil {
@@ -445,10 +450,12 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 		}
 	}
 	req.Tty = c.ttyMode()
+	startupPhase(d.stderr, "resolving the session")
 	session, err := c.sessionFlag.resolve(ctx, d)
 	if err != nil {
 		return 0, false, err
 	}
+	startupPhase(d.stderr, "identifying the checkout for session %s", session)
 	repo, err := c.runRepo(ctx, d, session)
 	if err != nil {
 		return 0, false, err
@@ -457,11 +464,14 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 	var baseCommit string
 	var baseCommitTime int64
 	if !c.NoSync && repo != "" {
+		startupPhase(d.stderr, "locating the Git checkout for %s", repo)
 		if dir, err = c.checkoutOf(ctx, d, session, c.Repo, repo); err != nil {
 			return 0, false, err
 		}
+		startupPhase(d.stderr, "finding the Git base for %s", repo)
 		baseCommit, baseCommitTime = gitops.AnchorCommit(ctx, dir)
 	}
+	startupPhase(d.stderr, "checking CI coverage for %s", repo)
 	if err := c.refuseCIStep(ctx, d, session, repo, dir, req.Args); err != nil {
 		return 0, false, err
 	}
@@ -477,6 +487,7 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 		// A session has one workspace per (node, runtime) (throwaways aside):
 		// pinned to its node and runtime, the run gets that workspace, which is
 		// checked below.
+		startupPhase(d.stderr, "locating workspace %s", c.Workspace)
 		node, wsRuntime, err := c.workspaceNode(ctx, d, session, c.Workspace)
 		if err != nil {
 			return 0, false, err
@@ -521,6 +532,7 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 		cmd *pb.Command
 	)
 	for attempt := 0; ; attempt++ {
+		startupPhase(d.stderr, "waiting for workspace placement for session %s", session)
 		placeStartMs := time.Now().UnixMilli()
 		ws, w, err = c.workspaceForWait(ctx, d, &pb.CreateWorkspaceRequest{
 			SessionId:       session,
@@ -560,6 +572,7 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 				Throwaway: c.Fork,
 			}
 		}
+		startupPhase(d.stderr, "estimating resources for workspace %s on %s", ws.Id, ws.Node)
 		if req.Estimate, err = c.estimate(ctx, d, ws.Project, repo, req.Args); err != nil {
 			if ws.Throwaway {
 				c.discard(ctx, d, ws)
@@ -586,6 +599,9 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 		}
 		c.maybePrintCaptureResume(d.stderr, ws, req.Args)
 		return 0, false, err
+	}
+	if progress != nil {
+		progress.stop()
 	}
 	if cmd.Project == "" {
 		cmd.Project = ws.Project
@@ -814,10 +830,12 @@ func (c *runCmd) start(ctx context.Context, d deps, w workerClients, ws *pb.Work
 	}
 	req.WorkspaceId, req.Attached, req.Port, req.Repo = ws.Id, !c.Detach, int32(c.Port), repo
 	if req.Filter != nil && w.direct {
+		startupPhase(d.stderr, "checking output filters on %s", ws.Node)
 		if err := c.requireOutputFilters(ctx, d, ws); err != nil {
 			return nil, ws, err
 		}
 	}
+	startupPhase(d.stderr, "submitting the command to workspace %s on %s", ws.Id, ws.Node)
 	cmd, err := runCommandWithRetry(ctx, d, w, req)
 	if err == nil {
 		err = keptFilter(ctx, w, req, cmd, ws.Node, d.stderr)
@@ -941,6 +959,7 @@ func runCommandWithRetry(ctx context.Context, d deps, w workerClients, req *pb.R
 // its worker would otherwise keep until the session ends. It runs on after
 // an interrupt, which is what stopped the run.
 func (c *runCmd) discard(ctx context.Context, d deps, ws *pb.Workspace) {
+	startupPhase(d.stderr, "releasing workspace %s on %s", ws.Id, ws.Node)
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	cl, err := c.clients(d.http)

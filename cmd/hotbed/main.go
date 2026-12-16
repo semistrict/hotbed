@@ -70,6 +70,10 @@ func run(ctx context.Context, args []string, d deps) int {
 		}
 	}
 	d.output = opts
+	if _, ok := cmd.(*runCmd); ok && d.stderr != nil {
+		// Install before clients capture stderr, but only time run startup.
+		d.stderr = &runStartup{out: d.stderr}
+	}
 	if c, ok := cmd.(interface{ callController(addr string, d deps) }); ok {
 		addr, err := d.controller()
 		if err != nil {
