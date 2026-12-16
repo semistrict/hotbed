@@ -31,22 +31,23 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	h := processHere()
 	code := run(ctx, os.Args[1:], deps{
-		here:         h,
-		http:         api.NewResilientHTTPClient(60 * time.Second),
-		stream:       api.NewResilientStreamClient(),
-		rideOut:      peerRideOut,
-		silence:      api.StreamSilence,
-		check:        worker.CheckMachine,
-		stdin:        os.Stdin,
-		controller:   func() (string, error) { return localController(h.getenv) },
-		stdout:       os.Stdout,
-		stderr:       os.Stderr,
-		cache:        cacheDir(),
-		sessionsFile: defaultSessionsFile(),
-		build:        version.Number(),
-		exe:          os.Executable,
-		reexec:       reexec,
-		execve:       syscall.Exec,
+		here:          h,
+		http:          api.NewResilientHTTPClient(60 * time.Second),
+		stream:        api.NewResilientStreamClient(),
+		rideOut:       peerRideOut,
+		silence:       api.StreamSilence,
+		check:         worker.CheckMachine,
+		stdin:         os.Stdin,
+		controller:    func() (string, error) { return localController(h.getenv) },
+		stdout:        os.Stdout,
+		stderr:        os.Stderr,
+		cache:         cacheDir(),
+		sessionsFile:  defaultSessionsFile(),
+		build:         version.Number(),
+		exe:           os.Executable,
+		reexec:        reexec,
+		startDetached: startDetached,
+		execve:        syscall.Exec,
 	})
 	stop()
 	os.Exit(code)
@@ -89,7 +90,7 @@ func run(ctx context.Context, args []string, d deps) int {
 		if name != "upgrade" {
 			var seen atomic.Int64
 			d = watchBuild(d, &seen)
-			defer func() { followController(context.WithoutCancel(ctx), d, addr, seen.Load()) }()
+			defer func() { followController(d, addr, seen.Load()) }()
 		}
 	}
 	if raw, ok := cmd.(rawCommand); ok {

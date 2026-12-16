@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os/exec"
 	"runtime"
 	"slices"
 	"strings"
@@ -47,10 +48,11 @@ type deps struct {
 	sessionsFile string
 	// build is the client's build (0 for a dev build), exe its binary, and
 	// reexec runs a binary: what following the controller's build needs.
-	build   int64
-	exe     func() (string, error)
-	reexec  func(args ...string) error
-	openURL func(ctx context.Context, url string) error
+	build         int64
+	exe           func() (string, error)
+	reexec        func(args ...string) error
+	startDetached func(*exec.Cmd) error
+	openURL       func(ctx context.Context, url string) error
 	// cockpit makes the cockpit's URLs; run sets it for a command that
 	// calls the controller.
 	cockpit cockpit

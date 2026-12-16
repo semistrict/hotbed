@@ -539,8 +539,11 @@ compiled into the Worker), so the controller knows its own build and every platf
   a proxy for private repos. A worker on an older build downloads it, checks its sum, installs it
   over itself and execs it (a newer one is never downgraded); its commands, systemd units, keep
   running across the restart, as they do across any. A client on a CI build sees the controller's
-  build on every answer (`Hotbed-Build`) and installs it after the command it ran; `hotbed
-  upgrade` does it on demand. So every node runs the controller's build. A dev build (built by
+  build on every answer (`Hotbed-Build`). When behind, it starts a detached installer so callers
+  can read EOF and get the command's exit status immediately. One installer per executable
+  downloads the update. Background errors go to `hotbed/upgrade.log` under the user cache
+  directory. Run `hotbed upgrade` to wait for installation and see errors directly.
+  A dev build (built by
   hand, build 0) stops following the controller: branches are tried in hotbed sessions, not on
   the fleet's own nodes.
 - **What it keeps.** CI keeps the newest 20 releases.
