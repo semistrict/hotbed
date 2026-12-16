@@ -1430,7 +1430,7 @@ export function createWorkspaceService(
 				const nvs = ctrl.views();
 				const needRelease: Array<{ row: WorkspaceRow; reason: string }> = [];
 				const needProbe: WorkspaceRow[] = [];
-				const mine = new Map<string, string>();
+				const mine = new Map<string, Pick<Workspace, "id" | "state">>();
 				for (const w of held) {
 					const found = findWSInViews(nvs, w.id) ?? probed.get(w.id) ?? undefined;
 					if (found?.state === WorkspaceState.FAILED) {
@@ -1469,7 +1469,14 @@ export function createWorkspaceService(
 					}
 					// A throwaway workspace is no one's to run in again, and a
 					// throwaway run gets a new workspace wherever it goes.
-					if (!w.throwaway && !req.throwaway) mine.set(w.node, w.id);
+					if (!w.throwaway && !req.throwaway) {
+						mine.set(w.node, {
+							id: w.id,
+							state:
+								found?.state ??
+								(ctrl.creatingWS.has(w.id) ? WorkspaceState.PREPARING : WorkspaceState.UNSPECIFIED),
+						});
+					}
 				}
 				if (needRelease.length > 0 || needProbe.length > 0) {
 					return { kind: "reconcile" as const, needRelease, needProbe };

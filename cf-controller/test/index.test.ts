@@ -2096,7 +2096,7 @@ describe("BuildDistributor pinned controller version and placement semantics", (
 		const csParked = buildCandidates(
 			[busyParked, cleanNode],
 			"app",
-			new Map([["n-parked", "ws-existing"]]),
+			new Map([["n-parked", { id: "ws-existing", state: WorkspaceState.ACTIVE }]]),
 		);
 		const pickedClean = chooseCandidate(csParked, undefined, [], true);
 		expect(pickedClean.err).toBeUndefined();

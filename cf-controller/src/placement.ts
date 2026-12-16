@@ -7,6 +7,7 @@ import {
 	PlacementCandidateSchema,
 	PlacementDecisionSchema,
 	PlacementSchema,
+	WorkspaceState,
 	type Admission,
 	type AdmissionSignal,
 	type Base,
@@ -112,6 +113,7 @@ export interface Candidate {
 	view: NodeView;
 	host: string;
 	mine: string;
+	mineState?: WorkspaceState;
 	/** True when this session's workspace on this node already has a live command. */
 	mineBusy?: boolean;
 	warm: boolean;
@@ -549,7 +551,7 @@ export interface PendingNodeResources {
 export function buildCandidates(
 	nvs: NodeView[],
 	project: string,
-	mine: Map<string, string>,
+	mine: ReadonlyMap<string, Pick<Workspace, "id" | "state">>,
 	sharedWarm?: (arch: string, runtimes: string[], os: string) => boolean,
 	projectScratchEpoch = 0n,
 	pendingByNode?: ReadonlyMap<string, PendingNodeResources>,
@@ -671,7 +673,8 @@ export function buildCandidates(
 		let free = 0n;
 		let diskRoom: bigint | undefined;
 
-		const mineId = mine.get(nv.node.id) ?? "";
+		const held = mine.get(nv.node.id);
+		const mineId = held?.id ?? "";
 		let mineBusy = false;
 		let running = 0;
 		let queued = 0;
@@ -742,6 +745,7 @@ export function buildCandidates(
 			view: nv,
 			host: nv.node.hostname,
 			mine: mineId,
+			mineState: held?.state,
 			mineBusy,
 			warm,
 			freshenFailed,
@@ -874,6 +878,15 @@ function candidateBusyReason(c: Candidate, p: Placement | undefined, fit: Candid
 	return reasons.length > 0 ? reasons.join("; ") : "currently full";
 }
 
+function hasReadyWorkspace(c: Candidate): boolean {
+	return c.mineState === WorkspaceState.IDLE || c.mineState === WorkspaceState.ACTIVE;
+}
+
+// Reusing a prepared workspace requires no base fork on this node.
+function healthyForPlacement(c: Candidate): boolean {
+	return hasReadyWorkspace(c) || (!c.broken && !c.duplicateColdBuild);
+}
+
 function pickFromFit(
 	fit: Candidate[],
 	p: Placement | undefined,
@@ -886,10 +899,10 @@ function pickFromFit(
 	const ranked = rankCandidates(fit, p, archPref, maxCpus);
 	let withCap = ranked.filter((c) => candidateHasCapacity(c, p));
 	if (!pinned && waitForCapacity && withCap.length > 0) {
-		const healthy = withCap.filter((c) => !c.broken && !c.duplicateColdBuild);
+		const healthy = withCap.filter(healthyForPlacement);
 		if (healthy.length > 0) {
 			withCap = healthy;
-		} else if (ranked.some((c) => !c.broken && !c.duplicateColdBuild)) {
+		} else if (ranked.some(healthyForPlacement)) {
 			// Only broken or duplicate-cold-build nodes have capacity right now,
 			// while healthy nodes exist: wait briefly for a healthy node to free up
 			// instead of immediately jumping onto a broken/duplicate cold build.
@@ -898,6 +911,23 @@ function pickFromFit(
 	}
 	if (withCap.length > 0) {
 		const primary = withCap[0];
+		// A preparing workspace may be waiting on a base build for hours (#10884).
+		// Keep it as a fallback, but don't give it locality over runnable work.
+		// withCap already respects pins, no-sync locality and resource requirements.
+		if (primary.mineState === WorkspaceState.PREPARING) {
+			const ready =
+				withCap.find(hasReadyWorkspace) ??
+				withCap.find(
+					(c) => !c.mine && c.warm && !c.broken && !c.duplicateColdBuild && !c.freshenFailed,
+				);
+			if (ready)
+				return {
+					chosen: ready,
+					why: ready.mine
+						? "the session has a ready workspace here"
+						: "a warm base is available while the session's workspace is preparing",
+				};
+		}
 		let runnerUp: Candidate | undefined;
 		let raceImmediate = false;
 		if (!pinned && !primary.mine) {

@@ -15,6 +15,7 @@ import {
 	PlacementSchema,
 	ResourcesSchema,
 	SharedBaseSchema,
+	WorkspaceState,
 } from "../src/gen/hotbed/v1/hotbed_pb.ts";
 import {
 	type Candidate,
@@ -394,6 +395,33 @@ describe("late-binding capacity and 2-host racing", () => {
 		expect(discRes.chosen?.host).toBe("ubu-conn");
 	});
 
+	it("prefers runnable workspace reuse over a cheaper preparing workspace (#10884)", () => {
+		const preparing = vmNode({ host: "first", mine: "stuck", mineState: WorkspaceState.PREPARING });
+		const ready = vmNode({
+			host: "second",
+			mine: "idle",
+			mineState: WorkspaceState.IDLE,
+			free: 10n << 30n,
+		});
+		const warm = vmNode({ host: "third" });
+		for (const waitForCapacity of [true, false]) {
+			const choose = (other: Candidate, syncs: boolean, node = "") =>
+				chooseCandidate([preparing, other], create(PlacementSchema, { node }), [], syncs, {
+					waitForCapacity,
+				}).chosen?.host;
+			expect(choose(ready, true)).toBe("second");
+			expect(choose(ready, false)).toBe("second");
+			expect(choose({ ...ready, duplicateColdBuild: true, warm: false }, true)).toBe("second");
+			expect(choose({ ...ready, broken: true, warm: false }, true)).toBe("second");
+			expect(choose({ ...ready, free: 0n }, true)).toBe("first");
+			expect(choose(warm, true)).toBe("third");
+			expect(choose(warm, false)).toBe("first");
+			expect(choose(ready, true, "first")).toBe("first");
+			expect(choose({ ...ready, mineBusy: true }, true)).toBe("first");
+			expect(choose({ ...warm, warm: false }, true)).toBe("first");
+		}
+	});
+
 	it("routes synced runs away from a session's already-busy workspace onto an idle node", () => {
 		const cs = buildCandidates(
 			[
@@ -437,9 +465,10 @@ describe("late-binding capacity and 2-host racing", () => {
 				},
 			],
 			"cladefs",
-			new Map([["n-mbp", "ws-busy"]]),
+			new Map([["n-mbp", { id: "ws-busy", state: WorkspaceState.ACTIVE }]]),
 		);
 		expect(cs[0].mineBusy).toBe(true);
+		expect(cs[0].mineState).toBe(WorkspaceState.ACTIVE);
 		expect(candidateHasCapacity(cs[0])).toBe(false);
 		expect(cs[1].mineBusy).toBe(false);
 
