@@ -3,6 +3,7 @@ package worker
 import (
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -67,4 +68,61 @@ func TestCIWorkerCacheAcrossWorkspaces(t *testing.T) {
 			t.Fatalf("%s: %s %q %v", tc.id, resp.Status, body, err)
 		}
 	}
+}
+
+// The guest survives re-exec, but the HTTP server streaming its build inputs
+// does not. Attempt the restart inside the response, without timing a socket.
+type cacheRestartRecorder struct {
+	*httptest.ResponseRecorder
+	onResponse func()
+}
+
+func (w cacheRestartRecorder) WriteHeader(code int) {
+	w.onResponse()
+	w.ResponseRecorder.WriteHeader(code)
+}
+
+func (w cacheRestartRecorder) Write(data []byte) (int, error) {
+	w.onResponse()
+	return w.ResponseRecorder.Write(data)
+}
+
+func TestCIWorkerCacheRestart(t *testing.T) {
+	e := &Engine{ciCache: cicache.New(t.TempDir())}
+	p, err := cmdprogress.Start(cmdprogress.Config{StateDir: t.TempDir(), Handler: engineProgressHandler{e: e}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	e.progress = p
+	token := cmdprogress.NewToken()
+	e.registerProgress(&command{rec: &pb.CommandRecord{Command: &pb.Command{Id: "build", State: running}, ProgressToken: token, Project: "p", Env: []string{"HOTBED_CI_CACHE_REPO=demo"}}})
+	url := p.HostURL(token) + "/cache/ac/" + strings.Repeat("a", 64)
+	for _, method := range []string{http.MethodPut, http.MethodGet} {
+		checked := false
+		w := cacheRestartRecorder{httptest.NewRecorder(), func() {
+			checked = true
+			if _, ok := e.tryBeginRestart(); ok {
+				t.Fatalf("restart committed during cache %s", method)
+			}
+		}}
+		p.ServeHTTP(w, httptest.NewRequest(method, url, strings.NewReader("result")))
+		if !checked || w.Code != http.StatusOK {
+			t.Fatalf("%s: checked=%v status=%d", method, checked, w.Code)
+		}
+	}
+	if _, ok := e.tryBeginRestart(); !ok {
+		t.Fatal("completed cache requests held restart")
+	}
+	check := func(want int) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		p.ServeHTTP(w, httptest.NewRequest(http.MethodGet, url, nil))
+		if w.Code != want {
+			t.Fatalf("cache GET got %d, want %d", w.Code, want)
+		}
+	}
+	check(http.StatusServiceUnavailable)
+	e.cancelRestart()
+	check(http.StatusOK)
 }

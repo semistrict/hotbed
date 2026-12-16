@@ -1492,3 +1492,34 @@ func pruneCrashedDirs(crashRoot string, keep int) {
 		_ = os.RemoveAll(filepath.Join(crashRoot, old))
 	}
 }
+
+// DrainProgress runs after the worker's progress HTTP server shuts down.
+func (m *Manager) DrainProgress(ctx context.Context) error {
+	m.mu.Lock()
+	var bridges []*gitAuthBridge
+	for _, inst := range m.instances {
+		if inst != nil && inst.progress != nil {
+			bridges = append(bridges, inst.progress)
+		}
+	}
+	m.mu.Unlock()
+	for _, b := range bridges {
+		_ = b.Close()
+	}
+	if len(bridges) == 0 {
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for _, b := range bridges {
+			b.responses.Wait()
+		}
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}

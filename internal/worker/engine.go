@@ -260,6 +260,7 @@ type Engine struct {
 	cfAuth         *cfauth.Server
 	progress       *cmdprogress.Server
 	ciCache        *cicache.Store
+	cacheTransfers int // active worker-served CI requests, under mu
 	containersConf string
 	// repoSteps is the steps each repo carries, by commit, and what this
 	// node last read of each project's setup (repo_steps.go).
@@ -1038,6 +1039,15 @@ func (e *Engine) Close() error {
 	e.mu.Unlock()
 	if e.progress != nil {
 		_ = e.progress.Close()
+		// A finished HTTP write may still be buffered on the worker side
+		// of a guest's vsock bridge. Bound the wait across all VMs.
+		if e.cfg.VM != nil && e.cfg.VM.Manager() != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if err := e.cfg.VM.Manager().DrainProgress(ctx); err != nil {
+				slog.Warn("drain VM progress responses", "err", err)
+			}
+			cancel()
+		}
 	}
 	for _, o := range outs {
 		o.stopTimestampWatch()
