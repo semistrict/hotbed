@@ -1,2 +1,7 @@
 # hotbed: every-pull
-go version; if [ -n "$(go list ./... 2>/dev/null)" ]; then go build ./... && go test -count=1 -run NONE ./... >/dev/null; fi
+set -euo pipefail
+go version
+
+# Populate the Go build cache for packages and tests. Linking disposable
+# binaries and starting each test process made every pull expensive (#17971).
+go list -deps -test -export ./... >/dev/null

@@ -6,7 +6,7 @@ set -euo pipefail
 pnpm install --frozen-lockfile --filter @hotbed/core --fail-if-no-match
 packages/core/node_modules/.bin/protoc-gen-es --version
 
-# go build ./... skips the tools pinned in go.mod. Warm their module and
+# Package discovery skips the tools pinned in go.mod. Warm their module and
 # executable caches without regenerating files in the checkout.
 go tool buf --version
 go tool protoc-gen-go --version
