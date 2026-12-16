@@ -87,3 +87,25 @@ func TestCommandCacheStats(t *testing.T) {
 		t.Fatalf("second: %+v", got)
 	}
 }
+
+func TestDuplicatePutAtCapacity(t *testing.T) {
+	s := New(t.TempDir())
+	s.limit = 2 * charge(1)
+	h := s.Handler("one", "source")
+	ac := "/ac/" + strings.Repeat("a", 64)
+	cas := fmt.Sprintf("/cas/%x", sha256.Sum256([]byte("output")))
+	request(t, h, "PUT", ac, "first", 200)
+	request(t, h, "PUT", cas, "output", 200)
+	request(t, h, "PUT", cas, "broken", 500)
+	request(t, h, "PUT", cas, "output", 200)
+	request(t, h, "PUT", ac, "second", 200)
+	if got := h.Snapshot(); got.WorkerCapacityEvictions != 0 || got.WorkerSpaceEvictions != 0 || got.CASPuts != 2 || got.ACPuts != 2 || s.pending != 0 || s.used != s.limit {
+		t.Fatalf("duplicate changed capacity or counts: %+v, used %d pending %d", got, s.used, s.pending)
+	}
+	// The successful AC duplicate refreshed the original value's recency.
+	request(t, h, "PUT", "/ac/"+strings.Repeat("b", 64), "new", 200)
+	request(t, h, "GET", cas, "", 404)
+	if got := request(t, h, "GET", ac, "", 200); got != "first" {
+		t.Fatalf("duplicate replaced first value with %q", got)
+	}
+}

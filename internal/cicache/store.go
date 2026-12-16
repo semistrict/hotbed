@@ -87,9 +87,7 @@ func (s *Store) add(name string, n int64) {
 	s.used += size
 }
 
-func (s *Store) reserve(ctx context.Context, n int64) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *Store) reserveLocked(ctx context.Context, n int64) error {
 	sp, err := storage.NewDir(s.dir).Space(ctx)
 	if err != nil {
 		return err
@@ -238,9 +236,46 @@ func (h *Session) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func copyUpload(dst io.Writer, r *http.Request, kind, digest string) error {
+	h := sha256.New()
+	if kind == "cas" {
+		dst = io.MultiWriter(dst, h)
+	}
+	n, err := io.Copy(dst, io.LimitReader(r.Body, r.ContentLength))
+	if err != nil {
+		return err
+	}
+	if n != r.ContentLength {
+		return io.ErrUnexpectedEOF
+	}
+	if kind == "cas" && hex.EncodeToString(h.Sum(nil)) != digest {
+		return errors.New("CAS digest mismatch")
+	}
+	return nil
+}
+
 func (s *Store) put(r *http.Request, name, kind, digest string) error {
 	size := charge(r.ContentLength)
-	if err := s.reserve(r.Context(), size); err != nil {
+	s.mu.Lock()
+	// Reserving a second copy at capacity would evict unrelated entries
+	// or even the first writer's value. Validate without locking over I/O.
+	if s.entries[name] != nil {
+		s.mu.Unlock()
+		if err := copyUpload(io.Discard, r, kind, digest); err != nil {
+			return err
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		// This PUT hit at lookup. As with a GET, another key may have
+		// legitimately evicted it while the body was in flight.
+		if el := s.entries[name]; el != nil {
+			s.lru.MoveToBack(el)
+		}
+		return nil
+	}
+	err := s.reserveLocked(r.Context(), size)
+	s.mu.Unlock()
+	if err != nil {
 		return err
 	}
 	defer func() {
@@ -256,24 +291,13 @@ func (s *Store) put(r *http.Request, name, kind, digest string) error {
 		return err
 	}
 	defer os.Remove(f.Name())
-	var dst io.Writer = f
-	h := sha256.New()
-	if kind == "cas" {
-		dst = io.MultiWriter(f, h)
-	}
-	n, err := io.Copy(dst, io.LimitReader(r.Body, r.ContentLength))
+	err = copyUpload(f, r, kind, digest)
 	cerr := f.Close()
 	if err != nil {
 		return err
 	}
 	if cerr != nil {
 		return cerr
-	}
-	if n != r.ContentLength {
-		return io.ErrUnexpectedEOF
-	}
-	if kind == "cas" && hex.EncodeToString(h.Sum(nil)) != digest {
-		return errors.New("CAS digest mismatch")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -286,6 +310,6 @@ func (s *Store) put(r *http.Request, name, kind, digest string) error {
 	if err := os.Rename(f.Name(), filepath.Join(s.dir, name)); err != nil {
 		return err
 	}
-	s.add(name, n)
+	s.add(name, r.ContentLength)
 	return nil
 }
