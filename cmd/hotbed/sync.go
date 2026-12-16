@@ -157,7 +157,7 @@ func checkSetupCompleted(ctx context.Context, w workerClients, ws *pb.Workspace,
 	}
 	reason := cmp.Or(cmd.GetReason(), "setup command was cancelled")
 	apiErr := api.Errorf(api.CodeNodesBusy, "workspace %s setup %s was cancelled before finishing (%s); refusing to run without setup", ws.GetId(), setupCmd, reason).
-		WithSuggestion(fmt.Sprintf("release workspace %s (hotbed workspace rm %s) and retry so hotbed can place a fresh workspace on an available node", ws.GetId(), ws.GetId()))
+		WithSuggestion(fmt.Sprintf("release workspace %s (hotbed workspace release -w %s) and retry so hotbed can place a fresh workspace on an available node", ws.GetId(), ws.GetId()))
 	return &setupCancelledError{
 		workspaceID: ws.GetId(),
 		node:        ws.GetNode(),

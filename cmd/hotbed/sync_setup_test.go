@@ -53,6 +53,9 @@ func TestCheckSetupCompletedRejectsCancelledSetup(t *testing.T) {
 	if !strings.Contains(ae.Message, "refusing to run without setup") {
 		t.Errorf("api.Error.Message = %q, want refusal message", ae.Message)
 	}
+	if !strings.Contains(ae.Suggestion, "hotbed workspace release -w "+ws.GetId()) {
+		t.Errorf("setup cancellation must suggest releasing the affected workspace, got %q", ae.Suggestion)
+	}
 
 	fc.cmd = &pb.Command{
 		Id:    "u4g6ioalgu",
