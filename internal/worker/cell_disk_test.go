@@ -2,31 +2,45 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
 
-	cladefsdv1 "github.com/semistrict/cladefs/go/cladefsd/v1"
+	"github.com/semistrict/hotbed/internal/cladefs"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
+	"github.com/semistrict/hotbed/internal/storage"
 )
 
-// A workspace's disk is what cladefsd charges its cell against its allowance,
-// which a write past it is refused by (ENOSPC): several times what it holds
-// while its writes are unframed, so placing forks by bytes held alone sent
-// them where they ran out. A daemon older than reporting the charge gives
-// what the cell holds of its own.
+// A workspace is charged for reserves as well as bytes held. StatCell would
+// recover the whole workspace, and its own extents cannot substitute for charge.
 func TestCellDiskIsWhatCladefsdCharges(t *testing.T) {
-	if got := cellDiskBytes(&cladefsdv1.StatCellResponse{Own: 1 << 30, DiskBytes: 1 << 30, DiskChargedBytes: 3 << 30}); got != 3<<30 {
-		t.Fatalf("cell disk = %d, want the 3 GiB charged, not the 1 GiB held", got)
+	api := newStrictVMCladefsClient()
+	api.cells[7] = true
+	api.cellOwn = map[uint64]uint64{7: 1 << 30}
+	api.cellCharged = make(map[uint64]uint64)
+	store, err := cladefs.NewStore(t.Context(), cladefs.Config{}, api, nil, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got := cellDiskBytes(&cladefsdv1.StatCellResponse{Own: 1 << 30}); got != 1<<30 {
-		t.Fatalf("cell disk from a daemon reporting no charge = %d, want the 1 GiB held", got)
+	var core cladefsCore
+	core.store.Store(store)
+	cell := &pb.CladefsCell{Cell: 7}
+	for _, want := range []int64{3 << 30, 0} {
+		api.cellCharged[7] = uint64(want)
+		if got, err := core.CellDiskBytes(t.Context(), cell); err != nil || got != want {
+			t.Fatalf("disk charge = %d, %v, want %d", got, err, want)
+		}
+	}
+	delete(api.cells, 7)
+	if _, err := core.CellDiskBytes(t.Context(), cell); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("missing cell: %v", err)
 	}
 }
 
 // Regression test for ubu1's recurring "measure workspace cells: DeadlineExceeded"
 // warnings: measuring N workspace cells must run concurrently within cellMeasureWait
-// instead of summing each slow StatCell RPC serially into a 5s wall-clock timeout.
+// instead of summing each disk usage RPC serially into a 5s wall-clock timeout.
 func TestMeasureCellsRunsConcurrentlyWithinBudget(t *testing.T) {
 	origWait := cellMeasureWait
 	cellMeasureWait = 350 * time.Millisecond

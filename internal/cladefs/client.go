@@ -669,6 +669,16 @@ func (s *Store) AbortEphemeralPromotion(ctx context.Context, tenant, cell uint64
 	return mapErr(fmt.Sprintf("abort ephemeral promotion %d/%d", tenant, cell), err)
 }
 
+// CellDiskCharge reads the governor directly. An older daemon must be upgraded
+// before the worker can measure workspaces without recovering closed cells.
+func (s *Store) CellDiskCharge(ctx context.Context, tenant, cell uint64) (uint64, error) {
+	usage, err := s.api.GetCellDiskUsage(ctx, &cladefsdv1.GetCellDiskUsageRequest{Tenant: tenant, Cell: cell})
+	if err != nil {
+		return 0, mapErr(fmt.Sprintf("get disk usage of cell %d/%d", tenant, cell), err)
+	}
+	return usage.GetChargedBytes(), nil
+}
+
 // ProbeDiskUsage asks for a valid, normally absent cell. Keep the raw RPC
 // status so a missing cell is distinct from a missing method.
 func (s *Store) ProbeDiskUsage(ctx context.Context) codes.Code {

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	goruntime "runtime"
@@ -118,8 +119,7 @@ type cladefsBackend interface {
 	// CellDiskBytes is the disk cell takes of the node's: what cladefsd
 	// charges it against its disk allowance (what it took, reserve for what
 	// its writes may still add, and writes admitted but not landed), the
-	// figure a write past the allowance is refused by; from a daemon that
-	// predates reporting that, the extents its branch wrote of its own.
+	// figure a write past the allowance is refused by.
 	CellDiskBytes(ctx context.Context, cell *pb.CladefsCell) (int64, error)
 	// GovernedDisk is the disk its daemon's governor allows the cells, summed
 	// over the disks that take writes.
@@ -284,11 +284,14 @@ func (c *cladefsCore) CellDiskBytes(ctx context.Context, cell *pb.CladefsCell) (
 	if st == nil {
 		return 0, errors.New("no cladefsd connection")
 	}
-	res, err := st.StatCell(ctx, cell.GetTenant(), cell.GetCell())
+	charged, err := st.CellDiskCharge(ctx, cell.GetTenant(), cell.GetCell())
 	if err != nil {
 		return 0, err
 	}
-	return cellDiskBytes(res), nil
+	if charged > math.MaxInt64 {
+		return 0, fmt.Errorf("cell disk charge %d overflows int64", charged)
+	}
+	return int64(charged), nil
 }
 
 // CellOwnBytes returns the bytes of extents owned (newly written) by cell,
@@ -306,17 +309,6 @@ func (c *cladefsCore) CellOwnBytes(ctx context.Context, cell *pb.CladefsCell) (u
 		return 0, err
 	}
 	return res.GetOwn(), nil
-}
-
-// cellDiskBytes is what res says cladefsd charges its cell against its disk
-// allowance (StatCellResponse.disk_charged_bytes, cladefs 78575ddaf on), or
-// the extents it holds of its own from a daemon older than that, which
-// reports no charge: a cell holding anything is charged something.
-func cellDiskBytes(res *cladefsdv1.StatCellResponse) int64 {
-	if charged := res.GetDiskChargedBytes(); charged > 0 {
-		return int64(charged)
-	}
-	return int64(res.GetOwn())
 }
 
 // governedDisk is the disk cladefsd's governor allows its cells (allowance:
