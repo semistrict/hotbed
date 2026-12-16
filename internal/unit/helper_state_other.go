@@ -1,6 +1,6 @@
-//go:build !darwin
+//go:build !darwin && !linux
 
 package unit
 
-// HelperProcessState only inspects macOS helpers.
+// HelperProcessState is unavailable on other platforms.
 func HelperProcessState(int) (string, bool) { return "", false }

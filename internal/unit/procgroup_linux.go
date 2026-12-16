@@ -55,3 +55,23 @@ func groupMembers(pgid int) ([]int, error) {
 	}
 	return live, nil
 }
+
+// HelperProcessState reports the Linux thread-group leader at VM stop
+// escalation. A zombie leader may still have live sibling threads, so only
+// skip signalling a zombie when it is the last thread (#18079). The VMM
+// still owns the decision to release the VM's resources.
+func HelperProcessState(pid int) (string, bool) {
+	data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
+		return "absent", true
+	}
+	if err != nil {
+		return "unknown: " + err.Error(), false
+	}
+	st, err := sysinfo.ParseProcStat(string(data))
+	if err != nil {
+		return "unknown: " + err.Error(), false
+	}
+	done := st.Threads == 1 && (st.State == "Z" || st.State == "X" || st.State == "x")
+	return fmt.Sprintf("stat=%s comm=%q ppid=%d threads=%d", st.State, st.Comm, st.PPID, st.Threads), done
+}
