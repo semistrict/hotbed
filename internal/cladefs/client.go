@@ -669,6 +669,13 @@ func (s *Store) AbortEphemeralPromotion(ctx context.Context, tenant, cell uint64
 	return mapErr(fmt.Sprintf("abort ephemeral promotion %d/%d", tenant, cell), err)
 }
 
+// ProbeDiskUsage asks for a valid, normally absent cell. Keep the raw RPC
+// status so a missing cell is distinct from a missing method.
+func (s *Store) ProbeDiskUsage(ctx context.Context) codes.Code {
+	_, err := s.api.GetCellDiskUsage(ctx, &cladefsdv1.GetCellDiskUsageRequest{Tenant: s.TenantID(), Cell: ^uint64(0)})
+	return status.Code(err)
+}
+
 // StatCell returns cladefsd's metadata and usage stats for (tenant, cell).
 func (s *Store) StatCell(ctx context.Context, tenant, cell uint64) (*cladefsdv1.StatCellResponse, error) {
 	resp, err := s.api.StatCell(ctx, &cladefsdv1.StatCellRequest{

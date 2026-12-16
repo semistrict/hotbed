@@ -22,6 +22,7 @@ type fakeLinkCladefsd struct {
 	cladefsdv1.CladefsdClient
 	incarnation     uint64
 	down            bool
+	probe           func(*cladefsdv1.GetCellDiskUsageRequest) error
 	decommissionErr error
 	setPeers        [][]string
 	setScopedPeers  [][]cladefs.PeerEndpoint
@@ -183,4 +184,75 @@ func TestCladefsdLinkBacksOffFailedDecommissionHost(t *testing.T) {
 	if len(api.decommission) != 3 {
 		t.Fatalf("decommission calls after recovery = %v, want 3 calls", api.decommission)
 	}
+}
+
+func (f *fakeLinkCladefsd) GetCellDiskUsage(_ context.Context, req *cladefsdv1.GetCellDiskUsageRequest, _ ...grpc.CallOption) (*cladefsdv1.GetCellDiskUsageResponse, error) {
+	if f.probe != nil {
+		if err := f.probe(req); err != nil {
+			return nil, err
+		}
+	}
+	return &cladefsdv1.GetCellDiskUsageResponse{ChargedBytes: 123}, nil
+}
+
+func TestCladefsdLinkProbesDiskUsage(t *testing.T) {
+	ctx := t.Context()
+	calls := make(chan uint64, 8)
+	replies := make(chan codes.Code, 8)
+	api := &fakeLinkCladefsd{incarnation: 7, probe: func(req *cladefsdv1.GetCellDiskUsageRequest) error {
+		calls <- req.GetCell()
+		return status.Error(<-replies, "probe")
+	}}
+	st, err := cladefs.NewStore(ctx, cladefs.Config{CellRoot: t.TempDir()}, api, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	l := cladefsdLink{now: func() time.Time { return now }}
+	beat := func() { l.sync(ctx, st, "", "", nil, nil, nil) }
+	check := func(code codes.Code, want bool) {
+		t.Helper()
+		beat()
+		select {
+		case cell := <-calls:
+			if cell == 0 {
+				t.Fatal("invalid probe cell")
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("missing disk usage probe")
+		}
+		replies <- code
+		deadline := time.Now().Add(3 * time.Second)
+		for l.diskProbe.pending != nil && time.Now().Before(deadline) {
+			beat()
+			time.Sleep(time.Millisecond)
+		}
+		if l.diskProbe.pending != nil || l.diskProbe.supported != want {
+			t.Fatalf("%v: probe %+v, want supported=%v", code, l.diskProbe, want)
+		}
+	}
+	check(codes.Unavailable, false)
+	now = now.Add(time.Minute)
+	check(codes.Unimplemented, false)
+	now = now.Add(time.Minute)
+	beat()
+	if l.diskProbe.pending != nil {
+		t.Fatal("repeated probe on unchanged daemon")
+	}
+	api.incarnation++
+	check(codes.NotFound, true)
+	api.down = true
+	beat()
+	api.down = false
+	check(codes.OK, true)
+	api.incarnation++
+	check(codes.PermissionDenied, false)
+
+	// The old daemon answered after the last heartbeat. Never attribute that
+	// success to a replacement daemon, even if the Store stayed connected.
+	late := make(chan codes.Code, 1)
+	late <- codes.OK
+	l.diskProbe.pending = late
+	api.incarnation++
+	check(codes.Unimplemented, false)
 }

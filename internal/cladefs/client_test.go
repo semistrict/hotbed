@@ -396,8 +396,9 @@ func TestCreateEphemeralMemoryCell(t *testing.T) {
 	if !req.GetEphemeral() {
 		t.Fatal("Ephemeral = false, want true")
 	}
-	if req.GetCell() != 0 || req.Token != nil || req.UploadIntervalMs != nil || req.FastWal != nil {
-		t.Fatalf("ephemeral CreateCellRequest must not set cell/token/upload_interval/fast_wal: %+v", req)
+	if req.GetCell() != 0 || req.Token != nil || req.UploadIntervalMs != nil ||
+		req.GetFsync() != cladefsdv1.FsyncLevel_FSYNC_LEVEL_ORDERED || req.GetForceDropWal() {
+		t.Fatalf("ephemeral CreateCellRequest needs ordered fsync and no cell/token/upload_interval/force_drop_wal: %+v", req)
 	}
 	if got, want := req.GetCapacity(), MemoryCellCapacity(memBytes); got != want {
 		t.Fatalf("Capacity = %d, want %d", got, want)
