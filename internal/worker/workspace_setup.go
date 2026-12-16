@@ -121,6 +121,19 @@ func (e *Engine) startSetupLocked(w *workspace, steps []*pb.Step, revision int64
 		Project: ws.Project, Agent: ws.Agent, Volume: w.rec.Volume, Dir: WorkPath,
 		SetupRevision: revision, SetupStepHashes: hashes,
 	})
+	// A sync or catch-up can run the same build as a freshen. Reserving just
+	// the default until the first RSS samples lets another large guest start
+	// beside it (#14974). Use the project's measured peak for admission only,
+	// capped by the node budget and any smaller guest requested by the caller.
+	if c.cmd().Runtime == runtime.KindVM {
+		peak := e.freshenGuarantee(ws.Project)
+		if ram := c.cmd().VmMemoryBytes; ram > 0 {
+			peak = min(peak, ram)
+		}
+		if peak > defaultReservation {
+			c.cmd().Limits.MemoryLowBytes = peak
+		}
+	}
 	ws.State, ws.Reason = preparing, why
 	w.rec.SetupCommand = id
 	e.queueLocked(w, c, change{what: "preparing", detail: why})

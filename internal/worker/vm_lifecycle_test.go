@@ -1637,3 +1637,46 @@ func TestAutomaticSetupVMSize(t *testing.T) {
 		})
 	}
 }
+
+func TestAutomaticVMSetupReservesBaseBuildMemory(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		peak, vm, want int64
+	}{
+		{"no history", 0, 0, defaultReservation},
+		{"small base", 1 << 30, 0, defaultReservation},
+		{"past build", 10 << 30, 0, 10 << 30},
+		{"smaller guest", 10 << 30, 6 << 30, 6 << 30},
+		{"larger than node", 22 << 30, 0, 16 << 30},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, resolver, _, now := newLifecycleTestEngine(t)
+			seedTestVMWorkspace(t, e, resolver, "ws-setup", *now)
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			e.resources.MemoryBytes = 16 << 30
+			e.freshenBudget.recordHeld("demo", tc.peak, false)
+			e.freshenBudget.recordHeld("other", 30<<30, false)
+			id := e.startSetupLocked(e.workspaces["ws-setup"], []*pb.Step{{Name: "app/build", Script: "true"}}, 0, &pb.Placement{VmMemoryBytes: tc.vm})
+			c := e.commands[id]
+			if got := e.reservation(c); got != tc.want {
+				t.Fatalf("setup reservation = %d, want %d", got, tc.want)
+			}
+			if tc.want <= defaultReservation {
+				return
+			}
+			if owed, growth := e.charge(c); owed != tc.want || growth != 0 {
+				t.Fatalf("setup charge = %d owed + %d pooled, want %d owed", owed, growth, tc.want)
+			}
+			if _, why := e.room(c); why != "" {
+				t.Fatalf("setup cannot run alone: %s", why)
+			}
+			e.commands["other"] = e.newCommand(&pb.CommandRecord{
+				Command: &pb.Command{Id: "other", WorkspaceId: "other", State: running, Limits: &pb.CommandLimits{MemoryLowBytes: 11 << 30}},
+			})
+			if kind, why := e.room(c); kind != "memory" {
+				t.Fatalf("setup beside 11 GiB of work: got %q %q, want memory hold", kind, why)
+			}
+		})
+	}
+}
