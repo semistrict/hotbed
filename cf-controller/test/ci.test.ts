@@ -363,6 +363,7 @@ describe("CI settlement output EOF barrier, SHA recording, and skipped jobs (#16
 	}
 
 	function makeSettleHarness(opts: {
+		command?: { state: CommandState; startedAt?: bigint; reason: string };
 		nowMs: number;
 		run: CIRunRow;
 		jobs: CIJobRow[];
@@ -461,9 +462,12 @@ describe("CI settlement output EOF barrier, SHA recording, and skipped jobs (#16
 		} as unknown as ControllerContext;
 
 		const stops: string[] = [];
+		const stopReasons: string[] = [];
 		const ws = {
-			stopCommandInternal: async (req: { id: string }) => {
+			viewCommandById: () => opts.command ?? null,
+			stopCommandInternal: async (req: { id: string; reason: string }) => {
 				stops.push(req.id);
+				stopReasons.push(req.reason);
 			},
 		} as unknown as WorkspaceHelpers;
 		const { impl, runner } = createCIService(ctrl, ws, bucket);
@@ -476,6 +480,7 @@ describe("CI settlement output EOF barrier, SHA recording, and skipped jobs (#16
 			releasedWS,
 			endedSessions,
 			stops,
+			stopReasons,
 			setNow: (ms: number) => {
 				now = ms;
 			},
@@ -781,6 +786,40 @@ describe("CI settlement output EOF barrier, SHA recording, and skipped jobs (#16
 		h.setNow(deadline);
 		await h.runner.settleCI();
 		expect(h.stops).toEqual([job.commandId]);
+	});
+
+	it("gives a queued job its full execution budget and diagnoses a stuck queue (#18579)", async () => {
+		const job = baseJob({ startedAt: 1000 });
+		const minute = 60_000;
+		const command = { state: CommandState.QUEUED, reason: "waiting for host memory" };
+		const opts = {
+			command,
+			nowMs: job.startedAt + 6 * minute,
+			run: baseRun({
+				workflowYaml: "jobs:\n  test:\n    timeout-minutes: 5\n    steps:\n      - run: echo ok\n",
+			}),
+			jobs: [job],
+			finishedByCmd: new Map(),
+			streamByCmd: new Map(),
+		};
+		const stuck = makeSettleHarness(opts);
+		await stuck.runner.settleCI();
+		expect(stuck.stops).toEqual([]);
+		stuck.setNow(job.startedAt + 16 * minute);
+		await stuck.runner.settleCI();
+		expect(stuck.stopReasons).toEqual([expect.stringContaining("waiting for host memory")]);
+
+		const startedAt = opts.nowMs - 1000;
+		const running = makeSettleHarness({
+			...opts,
+			command: { state: CommandState.RUNNING, reason: "", startedAt: BigInt(startedAt) },
+		});
+		running.setNow(startedAt + 6 * minute - 1);
+		await running.runner.settleCI();
+		expect(running.stops).toEqual([]);
+		running.setNow(startedAt + 6 * minute);
+		await running.runner.settleCI();
+		expect(running.stops).toEqual([job.commandId]);
 	});
 
 	it("settles a lost command only after retirement, preserving partial output without EOF (#17786)", async () => {

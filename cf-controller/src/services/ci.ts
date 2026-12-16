@@ -132,7 +132,7 @@ import type {
 	CIWorkflowRow,
 } from "../store/ci.ts";
 import { resolveGitHubApiToken } from "./gitauth.ts";
-import type { WorkspaceHelpers } from "./workspaces.ts";
+import { MAX_QUEUE_WAIT_MS, type WorkspaceHelpers } from "./workspaces.ts";
 
 const RESULT_MARKER = "::hotbed-ci-result::";
 const DEFAULT_TTL_MS = DEFAULT_CI_TTL_DAYS * 86_400_000;
@@ -1951,12 +1951,24 @@ export function createCIService(
 					getPlan()?.jobs.get(job.jobKey)?.timeoutMinutes ?? DEFAULT_CI_JOB_TIMEOUT_MINUTES;
 				const deadlineMs = timeoutMin * 60_000 + 60_000;
 				if (job.startedAt > 0 && nowMs - job.startedAt >= deadlineMs) {
+					// Dispatch includes workspace preparation. Only consult the worker
+					// view once the earliest possible execution deadline passes (#18579).
+					// Missing reports retain the original backstop for lost commands.
+					const cmd = ws.viewCommandById(job.commandId);
+					let reason = `job exceeded timeout-minutes (${timeoutMin}m)`;
+					if (cmd?.state === CommandState.QUEUED && !cmd.startedAt) {
+						// Bound stale queue reports even if the worker stops responding.
+						if (nowMs - job.startedAt < MAX_QUEUE_WAIT_MS + 60_000) continue;
+						reason = `job timed out before execution: ${cmd.reason || "waiting for worker capacity"}`;
+					} else if (cmd?.startedAt && nowMs - Number(cmd.startedAt) < deadlineMs) {
+						continue;
+					}
 					try {
 						await ws.stopCommandInternal(
 							create(StopCommandRequestSchema, {
 								id: job.commandId,
 								internal: true,
-								reason: `job exceeded timeout-minutes (${timeoutMin}m)`,
+								reason,
 							}),
 						);
 					} catch {

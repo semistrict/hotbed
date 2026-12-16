@@ -183,7 +183,7 @@ const DAEMON_LOG_WORKER_TIMEOUT_MS = 5_000;
 const DEFAULT_DAEMON_LOG_LIMIT = 200;
 const MAX_DAEMON_LOG_LIMIT = 1000;
 const CAPACITY_WAIT_MS = 5_000;
-const MAX_QUEUE_WAIT_MS = 15 * 60_000;
+export const MAX_QUEUE_WAIT_MS = 15 * 60_000;
 const MAX_QUEUE_WAIT_ERROR = "cancelled: nothing can queue for more than 15m";
 const WORKSPACE_RACE_HEDGE_MS = 2_000;
 const WORKSPACE_RACE_PREPARE_WAIT_MS = 1_500;
@@ -289,6 +289,7 @@ export interface WorkspaceHelpers {
 	/** createWorkspaceInternal, placing again for as long as every fit node is full. */
 	createWhenFree(req: CreateWorkspaceRequest, signal?: AbortSignal): Promise<Workspace>;
 	runCommandInternal(req: RunCommandRequest): Promise<Command>;
+	viewCommandById(id: string): Command | null;
 	stopCommandInternal(req: StopCommandRequest): Promise<Command>;
 	/**
 	 * Workspace id has project p's current setup already, if it had revision
@@ -3475,6 +3476,7 @@ export function createWorkspaceService(
 			createWorkspaceInternal,
 			createWhenFree,
 			runCommandInternal,
+			viewCommandById,
 			stopCommandInternal,
 			adoptSetup,
 		},
