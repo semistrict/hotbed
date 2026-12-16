@@ -136,7 +136,8 @@ func (e *Engine) registerProgress(c *command) {
 	tok := c.rec.ProgressToken
 	e.progress.Register(tok, c.cmd().Id)
 	if repo := ciCacheRepo(c); repo != "" && e.ciCache != nil && api.Live(c.cmd().State) {
-		e.progress.RegisterCache(tok, e.guardCacheTransfer(e.ciCache.Handler(c.rec.Project, repo)))
+		c.cacheSession = e.ciCache.Handler(c.rec.Project, repo)
+		e.progress.RegisterCache(tok, e.guardCacheTransfer(c.cacheSession))
 	}
 }
 

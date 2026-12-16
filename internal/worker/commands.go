@@ -2805,6 +2805,14 @@ func (e *Engine) endBy(c *command, state pb.CommandState, code *int32, why strin
 		}
 		prof = snap
 	}
+	if c.cacheSession != nil {
+		stats := c.cacheSession.Snapshot()
+		slog.Info("CI worker cache", "command", cmd.Id, "namespace", stats.Namespace,
+			"acHits", stats.ACHits, "acMisses", stats.ACMisses, "acPuts", stats.ACPuts,
+			"casHits", stats.CASHits, "casMisses", stats.CASMisses, "casPuts", stats.CASPuts,
+			"workerCapacityEvictions", stats.WorkerCapacityEvictions, "workerSpaceEvictions", stats.WorkerSpaceEvictions)
+		c.cacheSession = nil
+	}
 	e.saveCommand(c, change{what: what, detail: detail, finished: f, feed: line, profile: prof, out: outbox{diagnostics: by.diagnostics()}})
 	if prof != nil && !e.isDirty() {
 		// The event just written carries the profile to the controller.
