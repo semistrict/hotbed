@@ -1532,6 +1532,9 @@ export function createCIService(
 						? [`HOTBED_CI_CACHE_REPO=${run.repo}`]
 						: []),
 				],
+				// Soaks and I/O-bound tests can hold memory while waiting for minutes.
+				// settleRun enforces timeout-minutes even if the runner hangs (#17956).
+				limits: { keepIdle: true },
 				description: `ci:${run.workflowName}/${job.name}`,
 				attached: false,
 				tty: TtyMode.OFF,

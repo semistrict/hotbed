@@ -14,6 +14,7 @@ import {
 	type GetCILogResponse,
 	PlacementSchema,
 	ResourcesSchema,
+	type RunCommandRequest,
 } from "../src/gen/hotbed/v1/hotbed_pb.ts";
 import { type Candidate, candidateUnfit, chooseCandidate } from "../src/placement.ts";
 import {
@@ -458,7 +459,13 @@ describe("CI settlement output EOF barrier, SHA recording, and skipped jobs (#16
 			},
 		} as unknown as ControllerContext;
 
-		const { impl, runner } = createCIService(ctrl, {} as WorkspaceHelpers, bucket);
+		const stops: string[] = [];
+		const ws = {
+			stopCommandInternal: async (req: { id: string }) => {
+				stops.push(req.id);
+			},
+		} as unknown as WorkspaceHelpers;
+		const { impl, runner } = createCIService(ctrl, ws, bucket);
 		return {
 			impl,
 			runner,
@@ -467,6 +474,7 @@ describe("CI settlement output EOF barrier, SHA recording, and skipped jobs (#16
 			store,
 			releasedWS,
 			endedSessions,
+			stops,
 			setNow: (ms: number) => {
 				now = ms;
 			},
@@ -753,6 +761,25 @@ describe("CI settlement output EOF barrier, SHA recording, and skipped jobs (#16
 		expect(h.run.conclusion).toBe("success");
 		expect(h.run.sha).toBe("1111111111111111111111111111111111111111");
 		expect(h.releasedWS).toEqual(["ws-skip"]);
+	});
+
+	it("keeps quiet CI jobs until the workflow timeout and controller grace expire (#17956)", async () => {
+		const job = baseJob({ startedAt: 1000 });
+		const deadline = job.startedAt + (10 + 1) * 60_000;
+		const h = makeSettleHarness({
+			nowMs: deadline - 1,
+			run: baseRun({
+				workflowYaml: "jobs:\n  test:\n    timeout-minutes: 10\n    steps:\n      - run: echo ok\n",
+			}),
+			jobs: [job],
+			finishedByCmd: new Map(),
+			streamByCmd: new Map(),
+		});
+		await h.runner.settleCI();
+		expect(h.stops).toEqual([]);
+		h.setNow(deadline);
+		await h.runner.settleCI();
+		expect(h.stops).toEqual([job.commandId]);
 	});
 
 	it("settles a lost command only after retirement, preserving partial output without EOF (#17786)", async () => {
@@ -1266,7 +1293,7 @@ describe("CI multi-run fairness & global concurrency", () => {
 			mkJob("ci-mem", "sim-coverage", "queued", 3),
 		];
 		const createdPlacements: Array<{ memoryEstimateBytes?: bigint }> = [];
-		const cmdEstimates: Array<{ memoryBytes?: bigint; source?: string } | undefined> = [];
+		const commands: RunCommandRequest[] = [];
 		const pending: Array<Promise<unknown>> = [];
 		const jobMap = new Map(jobs.map((j) => [j.id, { ...j }]));
 
@@ -1338,9 +1365,9 @@ describe("CI multi-run fairness & global concurrency", () => {
 				createdPlacements.push({ memoryEstimateBytes: req.placement?.memoryEstimateBytes });
 				return { id: `ws-${createdPlacements.length}`, nodeId: "node-1" };
 			},
-			runCommandInternal: async (req: { estimate?: { memoryBytes?: bigint; source?: string } }) => {
-				cmdEstimates.push(req.estimate);
-				return { id: `cmd-${cmdEstimates.length}` };
+			runCommandInternal: async (req: RunCommandRequest) => {
+				commands.push(req);
+				return { id: `cmd-${commands.length}` };
 			},
 		} as unknown as WorkspaceHelpers;
 
@@ -1352,13 +1379,15 @@ describe("CI multi-run fairness & global concurrency", () => {
 		await runner.tickCI();
 		await Promise.all(pending.splice(0));
 
+		// A long I/O wait must not cancel CI before its job deadline (#17956).
+		expect(commands.map((cmd) => cmd.limits?.keepIdle)).toEqual([true, true, true]);
 		expect(createdPlacements[0]?.memoryEstimateBytes).toBe(12n << 30n);
-		expect(cmdEstimates[0]).toMatchObject({ memoryBytes: 12n << 30n, source: "history" });
+		expect(commands[0]?.estimate).toMatchObject({ memoryBytes: 12n << 30n, source: "history" });
 		expect(createdPlacements[1]?.memoryEstimateBytes).toBe(4n << 30n);
-		expect(cmdEstimates[1]).toMatchObject({ memoryBytes: 4n << 30n, source: "default" });
+		expect(commands[1]?.estimate).toMatchObject({ memoryBytes: 4n << 30n, source: "default" });
 		// Job previously SIGKILLed on 8 GiB ubu2 escalates to >= 10 GiB so placement skips small-RAM nodes.
 		expect(createdPlacements[2]?.memoryEstimateBytes).toBe(10n << 30n);
-		expect(cmdEstimates[2]).toMatchObject({ memoryBytes: 10n << 30n, source: "history" });
+		expect(commands[2]?.estimate).toMatchObject({ memoryBytes: 10n << 30n, source: "history" });
 	});
 
 	it("evaluates job-level if: before workspace creation and cascades skips (board #16994)", async () => {
