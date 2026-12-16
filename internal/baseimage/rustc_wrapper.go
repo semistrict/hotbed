@@ -22,13 +22,19 @@ const hotbedRustcWrapperProvision = `(
   cat > "$tmp/wrapper.c" <<'WRAPPER_C_EOF'
 #include <errno.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 int main(int argc, char **argv) {
     if (argc < 2) return 1;
     uid_t uid = geteuid();
-    if (uid == 0) {
+    // Cargo probes rustc during repository setup. A version query has
+    // no artifact to cache and must not wait on the cache server (#18079).
+    int version = argc == 3 && (strcmp(argv[2], "-vV") == 0 ||
+                               strcmp(argv[2], "-V") == 0 ||
+                               strcmp(argv[2], "--version") == 0);
+    if (uid == 0 || version) {
         execvp(argv[1], &argv[1]);
         return 127;
     }
