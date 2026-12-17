@@ -403,11 +403,25 @@ func Run(ctx context.Context, dir string, cfg statedir.WorkerConfig, hc *http.Cl
 	if err := prepareHost(ctx, hostPrep{cfg: cfg, effCfg: effCfg, ecfg: &ecfg, workSlice: workSlice}); err != nil {
 		return err
 	}
+	ecfg.hostBootID, err = hostBootID()
+	if err != nil {
+		return fmt.Errorf("read host boot ID: %w", err)
+	}
+	if ecfg.hostBootID == "" {
+		return errors.New("empty host boot ID")
+	}
 	eng, err := NewEngine(ctx, ecfg)
 	if err != nil {
 		return err
 	}
 	defer eng.Close()
+	if eng.boot.Quarantine != "" {
+		// Publish terminal events only. No listener, tunnel, heartbeat or
+		// scheduler may accept work until an operator acknowledges the reboot.
+		slog.Error(eng.boot.Quarantine, "marker", eng.bootPath())
+		p := &pusher{eng: eng, cluster: cluster, clusterID: cfg.ClusterID}
+		return keep(ctx, "push events", eng.Kicked(), nil, nil, p.once)
+	}
 
 	// Clients reach the worker only through the controller, over the
 	// worker's own tunnel to it; on its machine, through its Unix socket too,

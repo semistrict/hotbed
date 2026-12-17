@@ -383,6 +383,12 @@ func (e *Engine) ImportWorkspaceMigration(ctx context.Context, req *pb.ImportWor
 			dropImportedDisk()
 			return nil, api.Errorf(api.CodeInvalidArgs, "migrated VM payload for %s lacks memory cell version", wsID)
 		}
+		// A restored VM can resume commands before we persist its records.
+		ids := migratedLaunches(payload.GetCommands())
+		if err := e.recordLaunch(ids...); err != nil {
+			dropImportedDisk()
+			return nil, err
+		}
 		_, err := b.Manager().RestoreMigratedVM(ctx, vm.RestoreSpec{
 			ID:            wsID,
 			CellHostPath:  diskRef.CellID(),
@@ -396,6 +402,11 @@ func (e *Engine) ImportWorkspaceMigration(ctx context.Context, req *pb.ImportWor
 			CPUTemplate:   mvm.GetCpuTemplate(),
 		})
 		if err != nil {
+			e.mu.Lock()
+			for _, id := range ids {
+				e.forgetLaunchLocked(id)
+			}
+			e.mu.Unlock()
 			dropImportedDisk()
 			return nil, fmt.Errorf("restore live-migrated VM %s: %w", wsID, err)
 		}
@@ -549,6 +560,7 @@ func (e *Engine) FinalizeWorkspaceMigration(ctx context.Context, req *pb.Finaliz
 		if cur, exists := e.commands[c.cmd().Id]; exists && cur == c {
 			delete(e.commands, c.cmd().Id)
 			e.deleteCommand(c)
+			e.forgetLaunchLocked(c.cmd().Id)
 		}
 	}
 	if cur, exists := e.workspaces[wsID]; exists && cur == w {
@@ -622,4 +634,14 @@ func (e *Engine) AbortWorkspaceMigration(ctx context.Context, req *pb.AbortWorks
 	}
 	slog.Info("aborted workspace migration; resumed on source", "workspace", wsID)
 	return &pb.AbortWorkspaceMigrationResponse{}, nil
+}
+
+func migratedLaunches(commands []*pb.MigratedCommand) []string {
+	var ids []string
+	for _, mc := range commands {
+		if cmd := mc.GetCommand(); cmd != nil && started(cmd.State) {
+			ids = append(ids, cmd.Id)
+		}
+	}
+	return ids
 }

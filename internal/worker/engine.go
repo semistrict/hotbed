@@ -125,10 +125,11 @@ type System interface {
 
 // EngineConfig is what an Engine runs on.
 type EngineConfig struct {
-	Dir    string // state directory: logs, bundles, worker.db
-	NodeID string
-	Host   string // the node's host name, for dev server URLs
-	User   string // commands run as this user
+	hostBootID string
+	Dir        string // state directory: logs, bundles, worker.db
+	NodeID     string
+	Host       string // the node's host name, for dev server URLs
+	User       string // commands run as this user
 	// Slice is the systemd slice commands run in; empty for hotbed.slice.
 	// One under a capped slice (user-hotbed.slice, in user.slice) shares that
 	// slice's memory, and the engine admits and parks against it.
@@ -252,6 +253,7 @@ var DefaultLogLimit = cmdlog.Limit{Head: 16 << 20, Tail: 240 << 20}
 // Engine is a worker's bases, workspaces and commands. The messages it
 // holds are its own; it hands out clones.
 type Engine struct {
+	boot           hostBoot
 	cfg            EngineConfig
 	db             *db
 	cred           *syscall.Credential
@@ -819,6 +821,9 @@ func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 		d.close()
 		return nil, fmt.Errorf("load worker state: %w", err)
 	}
+	if e.boot.Quarantine != "" {
+		return e, nil
+	}
 	for name, k := range e.repoSteps.allKnown() {
 		e.saveProjectSteps(name, k.At, k.Steps)
 	}
@@ -951,6 +956,9 @@ func (e *Engine) load() error {
 	}); err != nil {
 		return err
 	}
+	if err := e.checkHostBoot(); err != nil || e.boot.Quarantine != "" {
+		return err
+	}
 	if moved {
 		if err := e.leaveCladefsStore(); err != nil {
 			return fmt.Errorf("forget the cells of the cladefs bucket left: %w", err)
@@ -981,7 +989,7 @@ func (e *Engine) load() error {
 // has started. Holding e.mu across the closing check and bg.Add(1) ensures
 // bg.Add never races with Close's bg.Wait. Call with e.mu held.
 func (e *Engine) startBgLocked(fn func(ctx context.Context)) bool {
-	if e.closing {
+	if e.closing || e.boot.Quarantine != "" {
 		return false
 	}
 	e.bg.Add(1)

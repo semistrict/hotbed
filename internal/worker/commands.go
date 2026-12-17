@@ -1419,7 +1419,9 @@ func (e *Engine) admit(ctx context.Context) {
 				_ = cmdlog.WriteTTYCols(logPath, settle.ScreenCols)
 			}
 			startCall := time.Now()
-			err = x.Start(ctx, l)
+			if err = e.recordLaunch(cmdID); err == nil {
+				err = x.Start(ctx, l)
+			}
 			if err == nil && e.cfg.VM != nil {
 				if b, ok := e.cfg.VM.BootSince(c.cmd().WorkspaceId, startCall); ok {
 					booted = " · VM booted in " + b.String()
@@ -1432,6 +1434,7 @@ func (e *Engine) admit(ctx context.Context) {
 		}
 		e.mu.Lock()
 		if err != nil {
+			e.forgetLaunchLocked(cmdID)
 			stopping := c.stopping
 			alreadyEnded := !api.Live(c.cmd().State)
 			if !alreadyEnded && !stopping && ctx.Err() != nil {
@@ -2676,6 +2679,7 @@ func (e *Engine) endBy(c *command, state pb.CommandState, code *int32, why strin
 			c.pendingThaw = nil
 		}
 	}
+	defer e.forgetLaunchLocked(cmd.Id)
 	by.record(cmd)
 	now := e.nowMs()
 	if cmd.StartedAt != nil && isFocusEligible(c) {
