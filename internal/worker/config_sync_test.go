@@ -10,6 +10,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -18,6 +20,7 @@ import (
 
 	"github.com/semistrict/hotbed/internal/baseimage"
 	"github.com/semistrict/hotbed/internal/cladefs"
+	"github.com/semistrict/hotbed/internal/fake"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/runtime"
 	"github.com/semistrict/hotbed/internal/statedir"
@@ -183,12 +186,13 @@ func TestMergeWorkerConfigAndRequiresRestart(t *testing.T) {
 		Vm: &pb.WorkerVMConfig{
 			Vcpus:          proto.Int32(8),
 			MemMib:         proto.Int32(12288),
+			NestedKvm:      proto.Bool(true),
 			DaxWindowBytes: proto.Uint64(16 << 30),
 			Nofile:         proto.Uint64(131072),
 		},
 	}
 	merged := MergeWorkerConfig(local, remote)
-	if !merged.VM.Default || merged.VM.VCPUs != 8 || merged.VM.MemMiB != 12288 || merged.VM.DAXWindowBytes != 16<<30 || merged.VM.Nofile != 131072 {
+	if !merged.VM.Default || merged.VM.VCPUs != 8 || merged.VM.MemMiB != 12288 || !merged.VM.NestedKVM || merged.VM.DAXWindowBytes != 16<<30 || merged.VM.Nofile != 131072 {
 		t.Fatalf("merged VM = %+v", merged.VM)
 	}
 	if merged.VM.KernelPath != "/var/lib/cladefs/vmlinux" {
@@ -677,5 +681,26 @@ func TestFileMatchesSHA256StatCache(t *testing.T) {
 	}
 	if hashes != 2 {
 		t.Fatalf("hashes after atomic replace = %d, want 2", hashes)
+	}
+}
+
+func TestNestedKVMHeartbeatFollowsWorkerConfig(t *testing.T) {
+	if goruntime.GOOS != "linux" || goruntime.GOARCH != "amd64" {
+		t.Skip("Linux amd64 only")
+	}
+	b, _ := newTestVMBackend(t, newStrictVMCladefsClient(), newFakeVMLauncher())
+	units := &fake.Units{}
+	t.Cleanup(units.Close)
+	e, err := NewEngine(t.Context(), EngineConfig{Dir: t.TempDir(), NodeID: "test", Host: "vm-test", ControllerNodeID: "controller", Store: &fake.Store{Root: t.TempDir()}, VM: b, Units: units, System: fake.NewSystem()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { e.Close() })
+	for _, enabled := range []bool{false, true, false} {
+		e.ApplyWorkerConfig(statedir.WorkerConfig{VM: &statedir.VMConfig{NestedKVM: enabled}})
+		caps := e.Heartbeat("cluster").Resources.Capabilities
+		if slices.Contains(caps, CapGuestKVM) != enabled {
+			t.Fatalf("nestedKvm=%v, capabilities %v", enabled, caps)
+		}
 	}
 }

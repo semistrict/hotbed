@@ -43,6 +43,9 @@ func (e *Engine) Heartbeat(clusterID string) *pb.HeartbeatRequest {
 				rts = append(rts, runtime.KindHost)
 			}
 			h.Resources.Runtimes = rts
+			if e.cfg.VM != nil && e.cfg.VM.Manager() != nil && e.cfg.VM.Manager().GuestKVM() && slices.Contains(rts, runtime.KindVM) {
+				h.Resources.Capabilities = append(h.Resources.Capabilities, CapGuestKVM)
+			}
 		}
 	}
 	if e.objectStore != nil {
@@ -324,6 +327,6 @@ func (l *Linux) Resources() (*pb.Resources, error) { return sysinfo.Resources(l.
 func (l *Linux) Meminfo() (sysinfo.Mem, error) {
 	return sysinfo.Memory(l.sliceDir(), l.VMCgroupDir)
 }
-func (*Linux) Pressure(r string) (float64, error)  { return sysinfo.Pressure(r) }
-func (l *Linux) CPU() (sysinfo.CPUShare, error)    { return l.cpu.Sample() }
-func (*Linux) OOMKills() (int64, error)            { return sysinfo.OOMKills() }
+func (*Linux) Pressure(r string) (float64, error) { return sysinfo.Pressure(r) }
+func (l *Linux) CPU() (sysinfo.CPUShare, error)   { return l.cpu.Sample() }
+func (*Linux) OOMKills() (int64, error)           { return sysinfo.OOMKills() }

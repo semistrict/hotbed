@@ -330,8 +330,8 @@ workers keep running meanwhile, and what happened reaches `poll` once the contro
   need `--keep-idle` or hotbed stops them after 5 minutes.
 - Time limits: see below. Otherwise commands run until they end or `hotbed stop CMD`.
 - Use `hotbed run --kvm -- …` for nested guests. Placement requires a worker that
-  exposes KVM in the workspace VM. Linux Firecracker workers mask nested virtualization
-  even when the host has KVM. Keep `--arch amd64` if the guest requires x86.
+  exposes KVM in the workspace VM. On Linux amd64 this requires a worker configured
+  with `vm.nestedKvm` and a compatible machined enforcing the 512 GiB DAX limit. Keep `--arch amd64` if the guest requires x86.
 - `--bench` runs it as a **measurement**, for numbers you will compare (benchmarks, timings).
   Inside the command, including in a VM, `HOTBED_BENCH=1` marks a measurement. Ordinary commands leave it unset.
   A measurement waits for any other measurement on the node to end and for running work to fit beside it, then

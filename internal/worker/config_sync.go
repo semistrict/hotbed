@@ -141,6 +141,9 @@ func MergeWorkerConfig(local statedir.WorkerConfig, remote *pb.WorkerConfig) sta
 		if rvm.DiskBytes != nil {
 			out.VM.DiskBytes = rvm.GetDiskBytes()
 		}
+		if rvm.NestedKvm != nil {
+			out.VM.NestedKVM = rvm.GetNestedKvm()
+		}
 		if rvm.DaxWindowBytes != nil {
 			out.VM.DAXWindowBytes = rvm.GetDaxWindowBytes()
 		}
@@ -459,6 +462,7 @@ func workerConfigEqual(a, b statedir.WorkerConfig) bool {
 			av.VCPUs != bv.VCPUs ||
 			av.MemMiB != bv.MemMiB ||
 			av.DiskBytes != bv.DiskBytes ||
+			av.NestedKVM != bv.NestedKVM ||
 			av.DAXWindowBytes != bv.DAXWindowBytes ||
 			av.DAXPrivateMaxBytes != bv.DAXPrivateMaxBytes ||
 			av.DisableDAX != bv.DisableDAX ||

@@ -117,6 +117,7 @@ type VMConfig struct {
 	VCPUs              int      `json:"vcpus,omitempty"`
 	MemMiB             int      `json:"memMiB,omitempty"`
 	DiskBytes          uint64   `json:"diskBytes,omitempty"`
+	NestedKVM          bool     `json:"nestedKvm,omitempty"`
 	DAXWindowBytes     uint64   `json:"daxWindowBytes,omitempty"`
 	DAXPrivateMaxBytes uint64   `json:"daxPrivateMaxBytes,omitempty"`
 	DisableDAX         bool     `json:"disableDax,omitempty"` // omit virtio-extent DAX window (e.g. 16 KiB arm64 hosts)

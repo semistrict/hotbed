@@ -29,6 +29,7 @@ func TestWorkerConfigCLI(t *testing.T) {
 		VM             struct {
 			VCPUs          int32  `json:"vcpus"`
 			MemMiB         int32  `json:"memMib"`
+			NestedKVM      bool   `json:"nestedKvm"`
 			DAXWindowBytes string `json:"daxWindowBytes"`
 			CacheType      string `json:"cacheType"`
 			Kernels        map[string]struct {
@@ -47,7 +48,7 @@ func TestWorkerConfigCLI(t *testing.T) {
 		} `json:"freshen"`
 	}
 	c.okIn(
-		`{"defaultRuntime":"vm","vm":{"vcpus":8,"memMib":12288,"daxWindowBytes":"17179869184","cacheType":"Unsafe","kernels":{"amd64":{"url":"https://example.com/vmlinux","sha256":"`+kernelSHAHex+`","version":"cladefs-6.12-kvm"}}},"freshen":{"maxDutyCycle":0.05,"minIntervalSeconds":1800,"maxCooldownSeconds":21600,"failureCooldownSeconds":900,"maxOptionalDurationSeconds":1800,"idleDelaySeconds":15}}`,
+		`{"defaultRuntime":"vm","vm":{"nestedKvm":true,"vcpus":8,"memMib":12288,"daxWindowBytes":"17179869184","cacheType":"Unsafe","kernels":{"amd64":{"url":"https://example.com/vmlinux","sha256":"`+kernelSHAHex+`","version":"cladefs-6.12-kvm"}}},"freshen":{"maxDutyCycle":0.05,"minIntervalSeconds":1800,"maxCooldownSeconds":21600,"failureCooldownSeconds":900,"maxOptionalDurationSeconds":1800,"idleDelaySeconds":15}}`,
 		&defOut, "config", "set",
 	)
 	if defOut.Revision != 1 || defOut.DefaultRuntime != "vm" || defOut.VM.VCPUs != 8 || defOut.VM.MemMiB != 12288 {
@@ -62,7 +63,7 @@ func TestWorkerConfigCLI(t *testing.T) {
 
 	// 2. Partial merge into defaults keeps existing kernel while updating vcpus.
 	c.okIn(`{"vm":{"vcpus":12}}`, &defOut, "config", "set", "--if-revision", "1")
-	if defOut.Revision != 2 || defOut.VM.VCPUs != 12 || defOut.VM.MemMiB != 12288 || defOut.VM.Kernels["amd64"].SHA256 != kernelSHAHex {
+	if !defOut.VM.NestedKVM || defOut.Revision != 2 || defOut.VM.VCPUs != 12 || defOut.VM.MemMiB != 12288 || defOut.VM.Kernels["amd64"].SHA256 != kernelSHAHex {
 		t.Fatalf("merged defaults = %+v", defOut)
 	}
 

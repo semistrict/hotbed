@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -261,6 +262,22 @@ func TestMachinedBootLinuxVsDarwinSpec(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	t.Run("opted-in native Linux amd64 boots request bounded KVM", func(t *testing.T) {
+		if runtime.GOARCH != "amd64" {
+			t.Skip("amd64 only")
+		}
+		fc := newFakeMachinedClient()
+		vmm := NewMachined(fc, images, WithMachinedGOOS("linux"), WithMachinedMemoryCells(&fakeMemMigrator{}, t.TempDir()))
+		dir := t.TempDir()
+		t.Cleanup(func() { vmm.stopConsole("hotbed-vm-ws-kvm") })
+		_, err := vmm.Boot(ctx, Machine{ID: "ws-kvm", Unit: "hotbed-vm-ws-kvm", Dir: dir, ConsoleLog: filepath.Join(dir, "console.log")}, LaunchSpec{ID: "ws-kvm", CellHostPath: "1/42", VCPUs: 2, MemMiB: 2048}, Config{KernelPath: kernelPath, GuestdBin: guestdPath, NestedKVM: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !fc.createReqs[0].GetSpec().GetNestedVirtualization() {
+			t.Fatal("native Linux VM lost requested KVM")
+		}
+	})
 	t.Run("linux disables nested virt, leaves DAX window 0, clamps vCPUs, stages external kernel", func(t *testing.T) {
 		fc := newFakeMachinedClient()
 		sockDir := t.TempDir()
@@ -282,7 +299,7 @@ func TestMachinedBootLinuxVsDarwinSpec(t *testing.T) {
 			KernelPath:     kernelPath,
 			GuestdBin:      guestdPath,
 			DAXWindowBytes: 16 << 30, // legacy cluster setting must NOT override 0 on Linux
-			CPUTemplate:    "x86-64-v3",
+			CPUTemplate:    "x86-64-v3", NestedKVM: true,
 		})
 		if err != nil {
 			t.Fatalf("Boot: %v", err)
@@ -460,7 +477,7 @@ func TestNativeAMD64TemplateDoesNotPromiseKVM(t *testing.T) {
 	if got := DefaultPortableCPUTemplate("amd64"); got != "" {
 		t.Fatalf("default amd64 template = %q, want native", got)
 	}
-	if RequiresNestedVirtualization("linux") {
+	if (Config{}).requiresNestedVirtualization("linux", "amd64") {
 		t.Fatal("Linux machined masks nested virtualization even for native CPUs")
 	}
 }
@@ -612,5 +629,30 @@ func TestMachinedStartExhaustedBusyReturnsErrCellBusy(t *testing.T) {
 	}
 	if len(mem.deleted) != 1 {
 		t.Fatalf("mem.deleted = %v, want 1 (memory cell cleaned up after exhausted EBUSY)", mem.deleted)
+	}
+}
+
+func TestGuestKVMReloadWaitsForLegacyBoots(t *testing.T) {
+	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
+		t.Skip("Linux amd64 only")
+	}
+	m := &Manager{instances: map[string]*Instance{}, nonNestedStarts: 1}
+	m.UpdateConfig(Config{NestedKVM: true})
+	if m.GuestKVM() {
+		t.Fatal("advertised during legacy boot")
+	}
+	m.nonNestedStarts = 0
+	m.instances["old"] = &Instance{}
+	if m.GuestKVM() {
+		t.Fatal("advertised with reusable legacy guest")
+	}
+	delete(m.instances, "old")
+	m.instances["new"] = &Instance{NestedKVM: true}
+	if !m.GuestKVM() {
+		t.Fatal("missing after legacy guest shutdown")
+	}
+	m.UpdateConfig(Config{})
+	if m.GuestKVM() {
+		t.Fatal("advertised after disabling nesting")
 	}
 }

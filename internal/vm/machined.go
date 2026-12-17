@@ -264,9 +264,8 @@ func (d *Machined) Boot(ctx context.Context, m Machine, spec LaunchSpec, cfg Con
 		RootDaxWindowBytes:  daxWindow,
 		Balloon:             true,
 		MemoryBackendSocket: memSock,
-		// /dev/kvm in the guest on Apple silicon (issue 33); Linux Firecracker
-		// machined rejects nested_virtualization=true with FailedPrecondition.
-		NestedVirtualization: RequiresNestedVirtualization(goos),
+		// Linux needs a machined build supporting bounded nesting.
+		NestedVirtualization: cfg.requiresNestedVirtualization(goos, runtime.GOARCH),
 	}
 	if goos == "linux" && cfg.CPUTemplate != "" {
 		machine.CpuTemplate = cfg.CPUTemplate
@@ -946,7 +945,27 @@ logErr:
 	slog.Warn("delete ephemeral VM memory cell failed", "vm", vmID, "cell", cellID, "err", lastErr)
 }
 
-// RequiresNestedVirtualization is shared by placement and the machine spec.
-// Machined refuses an unsupported EL2 request on Darwin. Its Linux VMM
-// masks VMX/SVM even without a portable CPU template (CladeFS #17371).
-func RequiresNestedVirtualization(goos string) bool { return goos == "darwin" }
+// Placement and boot must agree, including after a per-node config change.
+// Linux machined enforces the aggregate DAX limit after inferring disk sizes.
+func (cfg Config) requiresNestedVirtualization(goos, arch string) bool {
+	return goos == "darwin" || (goos == "linux" && arch == "amd64" && cfg.NestedKVM && cfg.CPUTemplate == "")
+}
+
+func (m *Manager) GuestKVM() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if runtime.GOOS == "darwin" {
+		return true
+	}
+	// A reload only affects new boots. A reused or adopted guest retains its
+	// CPU features, so wait for legacy guests to leave before advertising.
+	if !m.cfg.requiresNestedVirtualization(runtime.GOOS, runtime.GOARCH) || m.nonNestedStarts != 0 {
+		return false
+	}
+	for _, inst := range m.instances {
+		if !inst.NestedKVM {
+			return false
+		}
+	}
+	return true
+}

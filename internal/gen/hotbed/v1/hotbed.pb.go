@@ -4944,8 +4944,10 @@ type WorkerVMConfig struct {
 	// [A-Za-z0-9._-]+). Scopes intra-DC peer mesh membership and lets standalone
 	// zero-ingress nodes omit cladefs_peer_addr while ignoring bucket-global peers.
 	CladefsPeerSite *string `protobuf:"bytes,26,opt,name=cladefs_peer_site,json=cladefsPeerSite,proto3,oneof" json:"cladefs_peer_site,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// Opt in only after Linux amd64 machined supports bounded nested KVM.
+	NestedKvm     *bool `protobuf:"varint,27,opt,name=nested_kvm,json=nestedKvm,proto3,oneof" json:"nested_kvm,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *WorkerVMConfig) Reset() {
@@ -5151,6 +5153,13 @@ func (x *WorkerVMConfig) GetCladefsPeerSite() string {
 		return *x.CladefsPeerSite
 	}
 	return ""
+}
+
+func (x *WorkerVMConfig) GetNestedKvm() bool {
+	if x != nil && x.NestedKvm != nil {
+		return *x.NestedKvm
+	}
+	return false
 }
 
 // Controller-managed host system runtime components (cladefsd, firecracker)
@@ -56113,7 +56122,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x06sha256\x18\x02 \x01(\tR\x06sha256\x12\x12\n" +
 	"\x04path\x18\x03 \x01(\tR\x04path\x12!\n" +
 	"\fdownload_url\x18\x04 \x01(\tR\vdownloadUrl\x122\n" +
-	"\x06guestd\x18\x05 \x01(\v2\x1a.hotbed.v1.ManagedArtifactR\x06guestd\"\xd3\f\n" +
+	"\x06guestd\x18\x05 \x01(\v2\x1a.hotbed.v1.ManagedArtifactR\x06guestd\"\x86\r\n" +
 	"\x0eWorkerVMConfig\x12\x1d\n" +
 	"\aenabled\x18\x01 \x01(\bH\x00R\aenabled\x88\x01\x01\x12,\n" +
 	"\x0fdefault_runtime\x18\x02 \x01(\bH\x01R\x0edefaultRuntime\x88\x01\x01\x125\n" +
@@ -56149,7 +56158,9 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\akernels\x18\x16 \x03(\v2&.hotbed.v1.WorkerVMConfig.KernelsEntryR\akernels\x12=\n" +
 	"\x06guestd\x18\x17 \x03(\v2%.hotbed.v1.WorkerVMConfig.GuestdEntryR\x06guestd\x12\x1b\n" +
 	"\x06nofile\x18\x18 \x01(\x04H\x14R\x06nofile\x88\x01\x01\x12/\n" +
-	"\x11cladefs_peer_site\x18\x1a \x01(\tH\x15R\x0fcladefsPeerSite\x88\x01\x01\x1aV\n" +
+	"\x11cladefs_peer_site\x18\x1a \x01(\tH\x15R\x0fcladefsPeerSite\x88\x01\x01\x12\"\n" +
+	"\n" +
+	"nested_kvm\x18\x1b \x01(\bH\x16R\tnestedKvm\x88\x01\x01\x1aV\n" +
 	"\fKernelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x120\n" +
 	"\x05value\x18\x02 \x01(\v2\x1a.hotbed.v1.ManagedArtifactR\x05value:\x028\x01\x1aU\n" +
@@ -56182,7 +56193,8 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\f_bridge_nameB\x0e\n" +
 	"\f_bridge_cidrB\t\n" +
 	"\a_nofileB\x14\n" +
-	"\x12_cladefs_peer_siteJ\x04\b\x19\x10\x1aR\x14idle_suspend_seconds\"\xa4\x04\n" +
+	"\x12_cladefs_peer_siteB\r\n" +
+	"\v_nested_kvmJ\x04\b\x19\x10\x1aR\x14idle_suspend_seconds\"\xa4\x04\n" +
 	"\x12WorkerSystemConfig\x12G\n" +
 	"\bcladefsd\x18\x01 \x03(\v2+.hotbed.v1.WorkerSystemConfig.CladefsdEntryR\bcladefsd\x12P\n" +
 	"\vfirecracker\x18\x02 \x03(\v2..hotbed.v1.WorkerSystemConfig.FirecrackerEntryR\vfirecracker\x12&\n" +

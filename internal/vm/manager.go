@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -56,6 +57,7 @@ type Instance struct {
 	// VCPUs and MemMiB are the size it booted at, as its guest sees it.
 	VCPUs       int
 	MemMiB      int
+	NestedKVM   bool
 	CPUTemplate string
 	// BenchCPUs is the measurement CPUs it booted pinned to, "" for none
 	// (LaunchSpec.BenchCPUs).
@@ -106,6 +108,7 @@ type vmMeta struct {
 	MemoryBackendSock string    `json:"memoryBackendSock,omitempty"`
 	VCPUs             int       `json:"vcpus,omitempty"`
 	MemMiB            int       `json:"memMiB,omitempty"`
+	NestedKVM         bool      `json:"nestedKvm,omitempty"`
 	CPUTemplate       string    `json:"cpuTemplate,omitempty"`
 	BenchCPUs         string    `json:"benchCPUs,omitempty"`
 }
@@ -139,16 +142,17 @@ type Manager struct {
 	vmm      VMM
 	dialerFn func(vsockUDS string) guestd.DialFunc
 
-	mu            sync.Mutex
-	instances     map[string]*Instance
-	starting      map[string]int // RAM reserved while booting, in MiB
-	reservedMiB   map[string]int // pending worker starts, by guest
-	budgetMiB     int
-	memoryWaiters int
-	memoryChanged chan struct{}
-	stopping      map[string]*stopOp
-	usedCIDs      map[uint32]string
-	nextCID       uint32
+	mu              sync.Mutex
+	instances       map[string]*Instance
+	nonNestedStarts int
+	starting        map[string]int // RAM reserved while booting, in MiB
+	reservedMiB     map[string]int // pending worker starts, by guest
+	budgetMiB       int
+	memoryWaiters   int
+	memoryChanged   chan struct{}
+	stopping        map[string]*stopOp
+	usedCIDs        map[uint32]string
+	nextCID         uint32
 }
 
 // ManagerOption overrides optional Manager collaborators.
@@ -333,6 +337,10 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 		return nil, fmt.Errorf("vm %s: %w", spec.ID, err)
 	}
 	_, m.starting[spec.ID] = cfg.size(LaunchSpec{MemMiB: spec.MemMiB})
+	nested := cfg.requiresNestedVirtualization(runtime.GOOS, runtime.GOARCH)
+	if !nested {
+		m.nonNestedStarts++
+	}
 	cid := m.allocCIDLocked(spec.ID)
 	m.mu.Unlock()
 
@@ -342,6 +350,9 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 	defer func() {
 		if !startedOK {
 			m.mu.Lock()
+			if !nested {
+				m.nonNestedStarts--
+			}
 			delete(m.starting, spec.ID)
 			m.memoryChangedLocked()
 			m.mu.Unlock()
@@ -364,6 +375,7 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 
 	now := time.Now().UTC()
 	meta := vmMeta{
+		NestedKVM:     nested,
 		ID:            spec.ID,
 		UnitName:      mach.Unit,
 		CellPath:      spec.CellHostPath,
@@ -476,6 +488,7 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 	}
 
 	inst := &Instance{
+		NestedKVM:         nested,
 		ID:                spec.ID,
 		UnitName:          mach.Unit,
 		Dir:               mach.Dir,
@@ -501,6 +514,9 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 		"prepare", boot.Prepare, "launch", boot.Launch, "guest", boot.Guest, "health_checks", boot.HealthChecks)
 	m.mu.Lock()
 	m.instances[spec.ID] = inst
+	if !nested {
+		m.nonNestedStarts--
+	}
 	delete(m.starting, spec.ID)
 	m.memoryChangedLocked()
 	startedOK = true
@@ -782,6 +798,7 @@ func (m *Manager) Reconnect(ctx context.Context) (int, error) {
 		}
 
 		inst := &Instance{
+			NestedKVM:         meta.NestedKVM,
 			ID:                meta.ID,
 			UnitName:          meta.UnitName,
 			Dir:               vmDir,

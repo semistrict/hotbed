@@ -237,6 +237,7 @@ export function mergeWorkerVMConfig(
 	if (patch.vcpus !== undefined) out.vcpus = patch.vcpus;
 	if (patch.memMib !== undefined) out.memMib = patch.memMib;
 	if (patch.diskBytes !== undefined) out.diskBytes = patch.diskBytes;
+	if (patch.nestedKvm !== undefined) out.nestedKvm = patch.nestedKvm;
 	if (patch.daxWindowBytes !== undefined) out.daxWindowBytes = patch.daxWindowBytes;
 	if (patch.daxPrivateMaxBytes !== undefined) out.daxPrivateMaxBytes = patch.daxPrivateMaxBytes;
 	if (patch.disableDax !== undefined) out.disableDax = patch.disableDax;

@@ -54,6 +54,7 @@ type Config struct {
 	DefaultVCPUs        int           // vCPUs per workspace VM
 	DefaultMemMiB       int           // guest RAM in MiB per workspace VM
 	DefaultDiskBytes    uint64        // rootfs capacity in bytes
+	NestedKVM           bool          // Linux amd64 only, after upgrading machined for bounded nesting
 	DAXWindowBytes      uint64        // optional root DAX window override (0 = machined auto-sizes pmem to cell capacity)
 	DisableDAX          bool          // disable guest DAX mount option (required on macOS until cladefs board 14210)
 	DNSServers          []string      // nameservers written to guest /etc/resolv.conf

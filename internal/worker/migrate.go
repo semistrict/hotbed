@@ -94,6 +94,12 @@ func (e *Engine) PrepareWorkspaceMigration(ctx context.Context, req *pb.PrepareW
 		if inst := mgr.Get(wsID); inst != nil {
 			st, serr := mgr.Status(ctx, wsID)
 			if serr == nil && st.Running {
+				// Firecracker snapshots omit nested vCPU state. Even an idle
+				// workspace may still have an L2 guest running.
+				if inst.NestedKVM {
+					rollbackFlag()
+					return nil, api.Errorf(api.CodePlatformNotSupported, "cannot live-migrate nested VM %s; wait for VM shutdown and migrate the disk", wsID)
+				}
 				hasLiveVM = true
 				vmVCPUs = int32(inst.VCPUs)
 				vmMemMiB = int32(inst.MemMiB)
@@ -323,6 +329,9 @@ func (e *Engine) ImportWorkspaceMigration(ctx context.Context, req *pb.ImportWor
 	b := e.cfg.VM
 	if b == nil {
 		return nil, api.Errorf(api.CodePlatformNotSupported, "target worker has no cladefs VM backend")
+	}
+	if payload.GetVm() != nil && b.Manager() != nil && b.Manager().Config().NestedKVM {
+		return nil, api.Errorf(api.CodePlatformNotSupported, "cannot restore a live VM without nested KVM on worker %s; migrate the disk after VM shutdown", e.cfg.NodeID)
 	}
 	if payload.GetVm() != nil && !b.SupportsLiveMigration() {
 		return nil, api.Errorf(api.CodePlatformNotSupported, "target worker %s does not support live VM migration", e.cfg.NodeID)

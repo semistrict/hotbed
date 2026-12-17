@@ -1102,6 +1102,8 @@ message WorkerVMConfig {
   // [A-Za-z0-9._-]+). Scopes intra-DC peer mesh membership and lets standalone
   // zero-ingress nodes omit cladefs_peer_addr while ignoring bucket-global peers.
   optional string cladefs_peer_site = 26;
+  // Opt in only after Linux amd64 machined supports bounded nested KVM.
+  optional bool nested_kvm = 27;
 }
 
 // Controller-managed host system runtime components (cladefsd, firecracker)

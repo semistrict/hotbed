@@ -193,6 +193,7 @@ func (m *Manager) RestoreMigratedVM(ctx context.Context, spec RestoreSpec) (*Ins
 		return nil, fmt.Errorf("vm %s: already starting: %w", spec.ID, ErrVMRunning)
 	}
 	cfg := m.cfg
+	m.nonNestedStarts++
 	_, m.starting[spec.ID] = cfg.size(LaunchSpec{MemMiB: spec.MemMiB})
 	cid := m.allocCIDLocked(spec.ID)
 	m.mu.Unlock()
@@ -201,6 +202,7 @@ func (m *Manager) RestoreMigratedVM(ctx context.Context, spec RestoreSpec) (*Ins
 	defer func() {
 		if !startedOK {
 			m.mu.Lock()
+			m.nonNestedStarts--
 			delete(m.starting, spec.ID)
 			m.memoryChangedLocked()
 			m.mu.Unlock()
@@ -323,6 +325,7 @@ func (m *Manager) RestoreMigratedVM(ctx context.Context, spec RestoreSpec) (*Ins
 	slog.Info("vm live-migrated and resumed", "vm", spec.ID, "vcpus", b.VCPUs, "mem_mib", b.MemMiB)
 	m.mu.Lock()
 	m.instances[spec.ID] = inst
+	m.nonNestedStarts--
 	delete(m.starting, spec.ID)
 	m.memoryChangedLocked()
 	startedOK = true

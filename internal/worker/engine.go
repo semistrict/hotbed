@@ -37,7 +37,6 @@ import (
 	"github.com/semistrict/hotbed/internal/sysinfo"
 	"github.com/semistrict/hotbed/internal/unit"
 	"github.com/semistrict/hotbed/internal/version"
-	"github.com/semistrict/hotbed/internal/vm"
 )
 
 // WorkPath is where every command sees its workspace volume; each of the
@@ -793,9 +792,6 @@ func NewEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 	if b := e.cladefs(); b != nil {
 		e.resources.Runtimes = b.Runtimes()
 		e.resources.Capabilities = []string{"http-proxy", "snapshots", "capture-base", "capture-resume", "base-image", CapOutputFilter}
-		if cfg.VM != nil && vm.RequiresNestedVirtualization(goruntime.GOOS) {
-			e.resources.Capabilities = append(e.resources.Capabilities, CapGuestKVM)
-		}
 		if cfg.VM != nil && cfg.VM.SupportsLiveMigration() {
 			e.resources.Capabilities = append(e.resources.Capabilities, "live-migrate")
 			e.resources.CpuTemplate = cfg.VM.CPUTemplate()
