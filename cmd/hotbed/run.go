@@ -320,6 +320,7 @@ func parseDuration(s string) (time.Duration, error) {
 }
 
 type runCmd struct {
+	KVM bool `name:"kvm" help:"Require nested KVM (/dev/kvm) in a workspace VM before starting work."`
 	controllerClient
 	sessionFlag
 	repoFlag
@@ -440,6 +441,12 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 			return 0, false, api.Errorf(api.CodeInvalidArgs, "--resume-capture cannot be combined with --no-capture, --bench, --fresh, or --from-snapshot")
 		}
 	}
+	if c.KVM {
+		if c.Runtime != "" && c.Runtime != "vm" {
+			return 0, false, api.Errorf(api.CodeInvalidArgs, "--kvm requires --runtime vm")
+		}
+		c.Runtime = "vm"
+	}
 	if c.Runtime == "host" {
 		if req.VmCpus != 0 || req.VmMemoryBytes != 0 {
 			return 0, false, api.Errorf(api.CodeInvalidArgs, "--vm-cpus and --vm-mem require the vm runtime, not --runtime host").
@@ -482,6 +489,7 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 		}
 	}
 	pl := c.placement(req)
+	pl.Kvm = c.KVM
 	pl.MemoryEstimateBytes = memEst
 	if c.Workspace != "" {
 		// A session has one workspace per (node, runtime) (throwaways aside):
@@ -555,6 +563,24 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 		if c.Workspace != "" && ws.Id != c.Workspace {
 			return 0, false, api.Errorf(api.CodeConflict, "%s gave workspace %s, not %s", ws.Node, ws.Id, c.Workspace).
 				WithSuggestion("hotbed session status lists the session's workspaces")
+		}
+		// An older controller may ignore a new placement field. Verify
+		// the chosen worker before syncing or starting an expensive build.
+		if c.KVM {
+			cl, err := c.clients(d.http)
+			if err != nil {
+				return 0, false, err
+			}
+			nodes, err := cl.cluster.ListNodes(ctx, &pb.ListNodesRequest{})
+			if err != nil {
+				return 0, false, err
+			}
+			if ws.Runtime != "vm" || !workspaceSupports(nodes.Nodes, ws, worker.CapGuestKVM) {
+				if ws.Throwaway {
+					c.discard(ctx, d, ws)
+				}
+				return 0, false, api.Errorf(api.CodePlatformNotSupported, "worker %s does not offer /dev/kvm in a workspace VM (--kvm)", ws.Node)
+			}
 		}
 		c.warnPinned(d.stderr)
 		warnCrossNodePlacement(d.stderr, ws, c.Fork || c.Fresh || c.Workspace != "")
@@ -754,6 +780,9 @@ func formatCaptureResumeCmd(c *runCmd, capID string, args []string) string {
 	if c.Kind != "" {
 		parts = append(parts, "--kind", shellQuoteArg(c.Kind))
 	}
+	if c.KVM {
+		parts = append(parts, "--kvm")
+	}
 	if c.VMCPUs > 0 {
 		parts = append(parts, "--vm-cpus", strconv.Itoa(c.VMCPUs))
 	}
@@ -857,19 +886,17 @@ func (c *runCmd) requireOutputFilters(ctx context.Context, d deps, ws *pb.Worksp
 	if err != nil {
 		return err
 	}
-	if keepsOutputFilters(nodes.Nodes, ws) {
+	if workspaceSupports(nodes.Nodes, ws, worker.CapOutputFilter) {
 		return nil
 	}
 	return api.Errorf(api.CodePlatformNotSupported, "worker %s does not support output filters (--grep, --exclude, --head, --tail) yet", ws.Node).
 		WithSuggestion("wait for the worker to auto-upgrade to the controller's build (hotbed nodes), or run without the filter")
 }
 
-// keepsOutputFilters says whether ws's node, among nodes, advertises output
-// filters; a node not listed does not.
-func keepsOutputFilters(nodes []*pb.Node, ws *pb.Workspace) bool {
+func workspaceSupports(nodes []*pb.Node, ws *pb.Workspace, capability string) bool {
 	for _, n := range nodes {
 		if n.Id == ws.NodeId || (ws.NodeId == "" && n.Hostname == ws.Node) {
-			return slices.Contains(n.GetResources().GetCapabilities(), worker.CapOutputFilter)
+			return slices.Contains(n.GetResources().GetCapabilities(), capability)
 		}
 	}
 	return false

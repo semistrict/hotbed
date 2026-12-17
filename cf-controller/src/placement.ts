@@ -433,6 +433,11 @@ export function candidateCost(
 	return candidateParts(c, p, archPref, maxCpus).reduce((sum, part) => sum + part.value, 0);
 }
 
+// Host KVM only boots the outer VM. The VMM must also expose nested virtualization.
+export function supportsGuestKvm(view: NodeView | undefined): boolean {
+	return view?.hb?.resources?.capabilities.includes("vm-kvm") ?? false;
+}
+
 export function candidateUnfit(
 	c: Candidate,
 	p: Placement | undefined,
@@ -467,6 +472,9 @@ export function candidateUnfit(
 	const nodeArch = c.view.hb.resources?.arch ?? "";
 	if (reqArch && nodeArch !== reqArch) {
 		return `${c.host} is ${nodeArch}, not ${reqArch} (--arch)`;
+	}
+	if (p?.kvm && (p.runtime !== "vm" || !supportsGuestKvm(c.view))) {
+		return `${c.host} does not offer /dev/kvm in a workspace VM (--kvm)`;
 	}
 	const benchCpus = cpuCount(c.view.hb.resources?.benchCpus ?? "");
 	if (p?.bench && benchCpus === 0) {

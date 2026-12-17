@@ -21,6 +21,7 @@ import {
 	SyncRequestSchema,
 	SyncResponseSchema,
 	WorkspaceSchema,
+	WorkspaceState,
 	type Workspace,
 } from "../src/gen/hotbed/v1/hotbed_pb.ts";
 import { createWorkspaceService, discardRacedWorkspace } from "../src/services/workspaces.ts";
@@ -337,6 +338,27 @@ describe("a --fresh placement and a workspace its session is still making", () =
 				AbortSignal.timeout(5_000),
 			),
 		).rejects.toThrow(/all eligible nodes are currently full/);
+		expect(released).toEqual([]);
+
+		// Once ready it would normally be replaced. An impossible KVM
+		// requirement must leave the session's existing workspace intact.
+		ctrl.creatingWS.clear();
+		const existing = create(WorkspaceSchema, {
+			id: sibling.id,
+			runtime: "vm",
+			state: WorkspaceState.IDLE,
+		});
+		ctrl.views = () => [{ ...fullNode, workspaces: [existing] }];
+		await expect(
+			helpers.createWhenFree(
+				create(CreateWorkspaceRequestSchema, {
+					sessionId: sibling.session,
+					fresh: true,
+					placement: create(PlacementSchema, { runtime: "vm", kvm: true }),
+				}),
+				AbortSignal.timeout(5000),
+			),
+		).rejects.toThrow(/--kvm/);
 		expect(released).toEqual([]);
 	});
 });

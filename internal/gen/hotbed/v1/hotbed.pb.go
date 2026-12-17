@@ -8643,7 +8643,9 @@ type Placement struct {
 	// (HeartbeatRequest.disk_room_bytes) is short of it is not given one.
 	DiskEstimateBytes int64 `protobuf:"varint,9,opt,name=disk_estimate_bytes,json=diskEstimateBytes,proto3" json:"disk_estimate_bytes,omitempty"`
 	// Only nodes running this host OS, as Resources.os says it: linux or darwin.
-	Os            string `protobuf:"bytes,10,opt,name=os,proto3" json:"os,omitempty"`
+	Os string `protobuf:"bytes,10,opt,name=os,proto3" json:"os,omitempty"`
+	// Require nested KVM inside the workspace VM, independent of host KVM.
+	Kvm           bool `protobuf:"varint,11,opt,name=kvm,proto3" json:"kvm,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -8746,6 +8748,13 @@ func (x *Placement) GetOs() string {
 		return x.Os
 	}
 	return ""
+}
+
+func (x *Placement) GetKvm() bool {
+	if x != nil {
+		return x.Kvm
+	}
+	return false
 }
 
 type GetWorkspaceRequest struct {
@@ -56521,7 +56530,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x15preserve_capture_cell\x18\x1f \x01(\bR\x13preserveCaptureCell\x12\x1d\n" +
 	"\n" +
 	"base_image\x18  \x01(\tR\tbaseImageJ\x04\b\x03\x10\x04J\x04\b\x04\x10\x05J\x04\b\t\x10\n" +
-	"J\x04\b\r\x10\x0eR\x06branchR\x04nodeR\vrepo_config\"\xc2\x02\n" +
+	"J\x04\b\r\x10\x0eR\x06branchR\x04nodeR\vrepo_config\"\xd4\x02\n" +
 	"\tPlacement\x12\x12\n" +
 	"\x04node\x18\x01 \x01(\tR\x04node\x12\x12\n" +
 	"\x04arch\x18\x02 \x01(\tR\x04arch\x12\x14\n" +
@@ -56533,7 +56542,8 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x15memory_estimate_bytes\x18\b \x01(\x03R\x13memoryEstimateBytes\x12.\n" +
 	"\x13disk_estimate_bytes\x18\t \x01(\x03R\x11diskEstimateBytes\x12\x0e\n" +
 	"\x02os\x18\n" +
-	" \x01(\tR\x02os\"%\n" +
+	" \x01(\tR\x02os\x12\x10\n" +
+	"\x03kvm\x18\v \x01(\bR\x03kvm\"%\n" +
 	"\x13GetWorkspaceRequest\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\"'\n" +
 	"\x15WatchWorkspaceRequest\x12\x0e\n" +

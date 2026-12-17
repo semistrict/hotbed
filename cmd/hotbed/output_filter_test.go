@@ -326,8 +326,8 @@ func TestKeepsOutputFiltersReadsTheWorkspacesNode(t *testing.T) {
 		{&pb.Workspace{Node: "new"}, true},
 		{&pb.Workspace{NodeId: "n-gone", Node: "gone"}, false},
 	} {
-		if got := keepsOutputFilters(nodes, tc.ws); got != tc.want {
-			t.Errorf("keepsOutputFilters(%v) = %v, want %v", tc.ws, got, tc.want)
+		if got := workspaceSupports(nodes, tc.ws, worker.CapOutputFilter); got != tc.want {
+			t.Errorf("workspaceSupports(%v, output-filter) = %v, want %v", tc.ws, got, tc.want)
 		}
 	}
 }

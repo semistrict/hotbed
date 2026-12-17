@@ -266,6 +266,12 @@ func TestCommandRecordsPlacementDecisionAndRequirements(t *testing.T) {
 	gitIn(t, filepath.Dir(agent), "clone", "--quiet", origin, agent)
 	c.chdir(agent)
 
+	if _, e := c.fails("run", "-s", S, "-r", "app", "--kvm", "--runtime", "host", "--", "true"); e.Code != api.CodeInvalidArgs || !strings.Contains(e.Message, "--kvm") {
+		t.Fatalf("host KVM: %v", e)
+	}
+	if _, e := c.fails("run", "-s", S, "-r", "app", "--kvm", "--node", "mini", "--", "true"); !strings.Contains(e.Message, "--kvm") {
+		t.Fatalf("missing nested KVM: %v", e)
+	}
 	c.load(map[string]float64{"asahimbp": 0.9})
 	// Unconstrained run: picks mini (idle), records empty Placement request.
 	if node, _ := c.ranOn(S, "base\n", "--", "cat", "src/lib.txt"); node != "mini" {

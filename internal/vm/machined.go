@@ -266,7 +266,7 @@ func (d *Machined) Boot(ctx context.Context, m Machine, spec LaunchSpec, cfg Con
 		MemoryBackendSocket: memSock,
 		// /dev/kvm in the guest on Apple silicon (issue 33); Linux Firecracker
 		// machined rejects nested_virtualization=true with FailedPrecondition.
-		NestedVirtualization: goos == "darwin",
+		NestedVirtualization: RequiresNestedVirtualization(goos),
 	}
 	if goos == "linux" && cfg.CPUTemplate != "" {
 		machine.CpuTemplate = cfg.CPUTemplate
@@ -945,3 +945,8 @@ func (d *Machined) deleteMemoryCell(ctx context.Context, vmID, cellID string) {
 logErr:
 	slog.Warn("delete ephemeral VM memory cell failed", "vm", vmID, "cell", cellID, "err", lastErr)
 }
+
+// RequiresNestedVirtualization is shared by placement and the machine spec.
+// Machined refuses an unsupported EL2 request on Darwin. Its Linux VMM
+// masks VMX/SVM even without a portable CPU template (CladeFS #17371).
+func RequiresNestedVirtualization(goos string) bool { return goos == "darwin" }

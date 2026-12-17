@@ -84,6 +84,19 @@ describe("cpuCount", () => {
 });
 
 describe("candidateUnfit", () => {
+	it("requires guest KVM even on a pinned or previously used VM worker", () => {
+		const plain = benchNode("plain", "amd64", "");
+		plain.mine = "existing";
+		const nested = benchNode("nested", "amd64", "");
+		nested.view.hb!.resources!.capabilities.push("vm-kvm");
+		const p = create(PlacementSchema, { runtime: "vm", kvm: true });
+		expect(candidateUnfit(plain, p, [])).toContain("--kvm");
+		expect(chooseCandidate([plain, nested], p, [], true).chosen?.host).toBe("nested");
+		p.node = "plain";
+		expect(chooseCandidate([plain, nested], p, [], true).chosen).toBeUndefined();
+		p.runtime = "host";
+		expect(candidateUnfit(nested, p, [])).toContain("--kvm");
+	});
 	it("refuses a node whose cladefs daemon is not on the cluster's bucket", () => {
 		const n = vmNode();
 		(n.view.hb as { cladefsStore?: unknown }).cladefsStore = create(CladefsStoreSchema, {

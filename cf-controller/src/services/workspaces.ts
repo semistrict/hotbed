@@ -105,6 +105,7 @@ import {
 	buildCandidates,
 	buildPlacementDecision,
 	chooseCandidate,
+	supportsGuestKvm,
 	DEFAULT_VM_MEMORY_ESTIMATE_BYTES,
 	type Candidate,
 	type NodeView,
@@ -1059,6 +1060,9 @@ export function createWorkspaceService(
 				`unknown runtime "${requestedRt}" (want vm, cladefs, or host)`,
 			).withSuggestion("use --runtime vm, --runtime cladefs, or --runtime host");
 		}
+		if (reqIn.placement?.kvm && reqIn.placement.runtime !== "vm") {
+			throw hotbedError(ErrorCode.InvalidArgs, "--kvm requires --runtime vm");
+		}
 		if (requestedRt === "host") {
 			if (reqIn.placement?.vmCpus || reqIn.placement?.vmMemoryBytes) {
 				throw hotbedError(
@@ -1083,6 +1087,22 @@ export function createWorkspaceService(
 		}
 	}
 
+	// Replacement releases the existing workspace before normal placement.
+	// Reject impossible KVM requirements first, including the capture's arch.
+	function checkKvmReplacement(
+		sess: Session,
+		req: CreateWorkspaceRequest,
+		requiredCapability?: string,
+	) {
+		const placement = req.placement;
+		if (!placement?.kvm) return;
+		const project = ctrl.store.projects.get(sess.project);
+		const candidates = buildCandidates(ctrl.views(), sess.project, new Map());
+		const { err } = chooseCandidate(candidates, placement, project.hosts, true, {
+			requiredCapability,
+		});
+		if (err) throw err;
+	}
 	async function createWorkspaceForSession(
 		sess: Session,
 		reqIn: CreateWorkspaceRequest,
@@ -1172,6 +1192,7 @@ export function createWorkspaceService(
 						Boolean(nv?.online) &&
 						nv?.tunnelConnected !== false &&
 						(!placement.node || nv?.node.hostname === placement.node) &&
+						(!placement.kvm || supportsGuestKvm(nv)) &&
 						(placement.vmCpus === 0 || (nv?.hb?.resources?.cpus ?? 0) >= placement.vmCpus) &&
 						(placement.vmMemoryBytes === 0n ||
 							(nv?.hb?.resources?.memoryBytes ?? 0n) >= placement.vmMemoryBytes);
@@ -1188,6 +1209,7 @@ export function createWorkspaceService(
 				}
 			}
 			if (!canReuse) {
+				checkKvmReplacement(sess, req, "capture-resume");
 				if (cap.workspaceId) {
 					let oldRow: WorkspaceRow | null = null;
 					try {
@@ -1427,6 +1449,13 @@ export function createWorkspaceService(
 					if (!reqRuntime) return wsRuntime !== "host";
 					return wsRuntime === "" || wsRuntime === reqRuntime;
 				};
+				const requiredCapability = req.resumeCaptureTarget
+					? "capture-resume"
+					: req.fromSnapshot
+						? "snapshots"
+						: req.baseImage
+							? "base-image"
+							: undefined;
 				const held = ctrl.store.workspaces.ofSession(sess.id);
 				const nvs = ctrl.views();
 				const needRelease: Array<{ row: WorkspaceRow; reason: string }> = [];
@@ -1480,6 +1509,7 @@ export function createWorkspaceService(
 					}
 				}
 				if (needRelease.length > 0 || needProbe.length > 0) {
+					if (needRelease.length) checkKvmReplacement(sess, req, requiredCapability);
 					return { kind: "reconcile" as const, needRelease, needProbe };
 				}
 				const filtered = nvs.filter((nv) => !skip.has(nv.node.id));
@@ -1508,13 +1538,6 @@ export function createWorkspaceService(
 					p.scratchEpoch,
 					pendingByNode,
 				);
-				const requiredCapability = req.resumeCaptureTarget
-					? "capture-resume"
-					: req.fromSnapshot
-						? "snapshots"
-						: req.baseImage
-							? "base-image"
-							: undefined;
 				const {
 					chosen,
 					runnerUp: rawRunnerUp,

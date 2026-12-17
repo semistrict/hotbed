@@ -1831,6 +1831,8 @@ message Placement {
   int64 disk_estimate_bytes = 9;
   // Only nodes running this host OS, as Resources.os says it: linux or darwin.
   string os = 10;
+  // Require nested KVM inside the workspace VM, independent of host KVM.
+  bool kvm = 11;
 }
 
 message GetWorkspaceRequest {

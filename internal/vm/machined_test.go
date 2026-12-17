@@ -456,12 +456,12 @@ func TestMachinedKillForceKillsWedgedHelperPID(t *testing.T) {
 	}
 }
 
-// Regression test for board 16080: default portable CPU template on amd64 must
-// stay disabled until machined's x86-64-v3 template preserves SVM/VMX bits so
-// nested KVM (/dev/kvm) works inside Linux workspace VMs.
-func TestDefaultPortableCPUTemplatePreservesKVMOnAMD64(t *testing.T) {
+func TestNativeAMD64TemplateDoesNotPromiseKVM(t *testing.T) {
 	if got := DefaultPortableCPUTemplate("amd64"); got != "" {
-		t.Fatalf("DefaultPortableCPUTemplate(amd64) = %q, want empty so SVM/VMX (/dev/kvm) are preserved", got)
+		t.Fatalf("default amd64 template = %q, want native", got)
+	}
+	if RequiresNestedVirtualization("linux") {
+		t.Fatal("Linux machined masks nested virtualization even for native CPUs")
 	}
 }
 

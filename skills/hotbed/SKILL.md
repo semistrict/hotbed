@@ -325,10 +325,13 @@ workers keep running meanwhile, and what happened reaches `poll` once the contro
   with DAX (mapped directly from host memory with no guest page cache), so page-cache experiments
   (`mincore`, `Shared_Clean` in `smaps`, nested-VM page sharing) on `/` or `/work` are meaningless.
   Put experiment files on XFS over a loop device instead (sparse file on `/work`,
-  `losetup --direct-io=on`, `mkfs.xfs`, `mount`; `/dev/kvm`, `sudo`, `loop`, and XFS are built in;
+  `losetup --direct-io=on`, `mkfs.xfs`, `mount`; `sudo`, `loop`, and XFS are built in;
   see `writeable-pmem-test` `scripts/hostfs.sh`). Memory-heavy, low-CPU runs (e.g. idle nested VMs)
   need `--keep-idle` or hotbed stops them after 5 minutes.
 - Time limits: see below. Otherwise commands run until they end or `hotbed stop CMD`.
+- Use `hotbed run --kvm -- …` for nested guests. Placement requires a worker that
+  exposes KVM in the workspace VM. Linux Firecracker workers mask nested virtualization
+  even when the host has KVM. Keep `--arch amd64` if the guest requires x86.
 - `--bench` runs it as a **measurement**, for numbers you will compare (benchmarks, timings).
   Inside the command, including in a VM, `HOTBED_BENCH=1` marks a measurement. Ordinary commands leave it unset.
   A measurement waits for any other measurement on the node to end and for running work to fit beside it, then
