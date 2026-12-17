@@ -1686,3 +1686,39 @@ func TestAutomaticVMSetupReservesBaseBuildMemory(t *testing.T) {
 		})
 	}
 }
+
+func TestAutomaticVMSetupLearnsOnlyMatchingSuccessfulInstallers(t *testing.T) {
+	e, resolver, _, now := newLifecycleTestEngine(t)
+	seedTestVMWorkspace(t, e, resolver, "ws-setup", *now)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.resources.MemoryBytes = 48 << 30
+	e.freshenBudget.recordHeld("demo", 36<<30, false)
+	w := e.workspaces["ws-setup"]
+	step := &pb.Step{Name: "app/tool", Script: "install-tool"}
+	start := func(steps []*pb.Step, size *pb.Placement, want int64) *command {
+		t.Helper()
+		c := e.commands[e.startSetupLocked(w, steps, 0, size)]
+		if got := e.reservation(c); got != want {
+			t.Fatalf("reservation = %d, want %d", got, want)
+		}
+		return c
+	}
+	steps := []*pb.Step{step}
+	c := start(steps, nil, 36<<30)
+	e.recordSetupPeakLocked(c, succeeded) // no sample
+	c = start(steps, nil, 36<<30)
+	c.rec.PeakHeldBytes = 4 << 30
+	e.setupEndedLocked(w, c, succeeded)
+	c = start(steps, nil, 4<<30)
+	c.rec.PeakHeldBytes = 1 << 30
+	e.recordSetupPeakLocked(c, succeeded)
+	start([]*pb.Step{{Name: step.Name, Script: "new-tool"}}, nil, 36<<30)
+	start([]*pb.Step{step, {Name: "app/build", Script: "make"}}, nil, 36<<30)
+	start(steps, &pb.Placement{VmCpus: 2}, 36<<30)
+	start(steps, &pb.Placement{VmMemoryBytes: 8 << 30}, 8<<30)
+	start([]*pb.Step{{Name: step.Name, Script: step.Script, EveryPull: true}}, nil, 36<<30)
+	c = start(steps, nil, 4<<30)
+	e.recordSetupPeakLocked(c, failed)
+	start(steps, nil, 36<<30)
+}

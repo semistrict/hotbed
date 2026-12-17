@@ -1,8 +1,10 @@
 package worker
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 
 	"github.com/semistrict/hotbed/internal/api"
@@ -87,6 +89,46 @@ func (e *Engine) checkSetupSizeLocked(id string, size *pb.Placement) error {
 	})
 }
 
+// A changed installer can be tiny compared to a whole base build (#18936).
+// Reuse only a successful peak for the same ordered scripts and VM size.
+// Every-pull builds depend on the checkout even when scripts are unchanged.
+// Keep one observation per project. Restart or migration loses the hint
+// and restores the conservative full-build reservation.
+type setupKey struct {
+	script [32]byte
+	cpus   int32
+	memory int64
+}
+type setupPeak struct {
+	key  setupKey
+	held int64
+}
+
+func (e *Engine) recordSetupPeakLocked(c *command, state pb.CommandState) {
+	if c.setupKey == nil {
+		return
+	}
+	project := c.rec.Project
+	prior, ok := e.setupPeaks[project]
+	if state != succeeded {
+		if ok && prior.key == *c.setupKey {
+			delete(e.setupPeaks, project)
+		}
+		return
+	}
+	held := max(c.rec.PeakHeldBytes, c.rec.PeakMemoryBytes)
+	if held <= 0 {
+		return
+	}
+	if ok && prior.key == *c.setupKey {
+		held = max(held, prior.held)
+	}
+	if e.setupPeaks == nil {
+		e.setupPeaks = make(map[string]setupPeak)
+	}
+	e.setupPeaks[project] = setupPeak{key: *c.setupKey, held: held}
+}
+
 // startSetupLocked queues a command that runs steps in w, which prepares
 // until it ends, bringing w to setup revision revision (0: the steps a sync
 // brought, which move no revision), and returns its ID. Call with e.mu held.
@@ -98,6 +140,7 @@ func (e *Engine) startSetupLocked(w *workspace, steps []*pb.Step, revision int64
 		names[i] = s.GetName()
 		hashes[s.GetName()] = s.GetHash()
 	}
+	script := setupScript(steps)
 	id := newID()
 	now := e.nowMs()
 	why := fmt.Sprintf("running the setup steps it lacks (%s) as command %s", strings.Join(names, ", "), id)
@@ -108,7 +151,7 @@ func (e *Engine) startSetupLocked(w *workspace, steps []*pb.Step, revision int64
 	c := e.newCommand(&pb.CommandRecord{
 		Command: &pb.Command{
 			Id: id, WorkspaceId: ws.Id, NodeId: e.cfg.NodeID,
-			Argv: "setup " + strings.Join(names, " "), Args: []string{"/bin/bash", "-c", setupScript(steps)}, Kind: "setup",
+			Argv: "setup " + strings.Join(names, " "), Args: []string{"/bin/bash", "-c", script}, Kind: "setup",
 			// A base build's hard limit: the same steps, and what bounds the
 			// commands that wait for it (uncountedWait).
 			State: queued, QueuedAt: now, Limits: &pb.CommandLimits{CpuWeight: 100, HardLimitSeconds: e.freshenBudget.hardLimitSeconds(false)},
@@ -127,6 +170,16 @@ func (e *Engine) startSetupLocked(w *workspace, steps []*pb.Step, revision int64
 	// capped by the node budget and any smaller guest requested by the caller.
 	if c.cmd().Runtime == runtime.KindVM {
 		peak := e.freshenGuarantee(ws.Project)
+		if !slices.ContainsFunc(steps, (*pb.Step).GetEveryPull) {
+			key := setupKey{script: sha256.Sum256([]byte(script)), cpus: size.GetVmCpus(), memory: size.GetVmMemoryBytes()}
+			c.setupKey = &key
+			if prev, ok := e.setupPeaks[ws.Project]; ok && prev.key == key {
+				peak = prev.held
+				if limit := e.admitLimit(); limit > 0 {
+					peak = min(peak, limit)
+				}
+			}
+		}
 		if ram := c.cmd().VmMemoryBytes; ram > 0 {
 			peak = min(peak, ram)
 		}
@@ -207,6 +260,7 @@ func setupScript(steps []*pb.Step) string {
 func (e *Engine) setupEndedLocked(w *workspace, c *command, state pb.CommandState) {
 	ws := w.ws()
 	target, id := c.rec.SetupRevision, c.cmd().Id
+	e.recordSetupPeakLocked(c, state)
 	w.rec.SetupCommand = ""
 	if ws.State != preparing || w.releasing {
 		return

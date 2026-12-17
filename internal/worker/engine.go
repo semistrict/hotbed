@@ -276,6 +276,7 @@ type Engine struct {
 	guest         *guestExecutor
 	native        *nativeHostExecutor
 	freshenBudget *freshenBudget
+	setupPeaks    map[string]setupPeak // last measured catch-up per project, under mu
 
 	mu              sync.Mutex
 	upgradeMu       sync.Mutex
@@ -565,7 +566,8 @@ type cpuSample struct {
 
 // command is a command and what only the worker needs about it.
 type command struct {
-	rec *pb.CommandRecord
+	setupKey *setupKey // transient, only for repeatable VM setup
+	rec      *pb.CommandRecord
 
 	cpuSamples []cpuSample
 	// idle is what is seen of it while it holds much of the node's memory,
