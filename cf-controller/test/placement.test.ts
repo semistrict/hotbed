@@ -18,6 +18,7 @@ import {
 	WorkspaceState,
 } from "../src/gen/hotbed/v1/hotbed_pb.ts";
 import {
+	CIMemoryQueue,
 	type Candidate,
 	type NodeView,
 	buildCandidates,
@@ -1549,5 +1550,68 @@ describe("memory-full placement and headroom", () => {
 		// Explicit --arch arm64 still places on mac rather than failing.
 		const arm64 = chooseCandidate(cands, create(PlacementSchema, { arch: "arm64" }), [], false);
 		expect(arm64.chosen?.host).toBe("mac");
+	});
+});
+
+describe("CI memory waits", () => {
+	const big = vmNode({ running: 1, free: 5n << 30n });
+	const small = vmNode({ host: "small", ram: 6n << 30n, free: 6n << 30n });
+	function dispatch(
+		queue: CIMemoryQueue,
+		jobId: string,
+		now: number,
+		gib: number,
+		nodes = [big, small],
+	) {
+		return chooseCandidate(
+			nodes,
+			create(PlacementSchema, { memoryEstimateBytes: BigInt(gib) << 30n }),
+			[],
+			false,
+			{ ciWait: { queue, jobId, now } },
+		);
+	}
+	it("lets a single-worker job age across retries without blocking other workers or interactive runs", () => {
+		const queue = new CIMemoryQueue();
+		for (const now of [0, 120000, 240000]) {
+			expect(dispatch(queue, "old", now, 10).allBusy).toBe(true);
+		}
+		expect(dispatch(queue, "small", 299999, 2, [big]).chosen).toBe(big);
+		const wait = dispatch(queue, "small", 300000, 2, [big]);
+		expect(wait.allBusy).toBe(true);
+		expect(wait.busyReasons?.join()).toContain("old");
+		const spare = { ...big, free: big.ram };
+		expect(dispatch(queue, "small", 300000, 2, [spare]).chosen).toBe(spare);
+		const other = dispatch(queue, "small", 300001, 2);
+		expect(other.chosen).toBe(small);
+		expect(other.runnerUp).toBeUndefined();
+		expect(
+			chooseCandidate([big], create(PlacementSchema, { memoryEstimateBytes: 2n << 30n }), [], false)
+				.chosen,
+		).toBe(big);
+		expect(dispatch(queue, "old", 310000, 10, [{ ...big, free: 14n << 30n }]).chosen?.host).toBe(
+			"big",
+		);
+
+		expect(dispatch(queue, "small", 310001, 2, [big]).chosen).toBe(big);
+	});
+	it("keeps FIFO priority when two requests become runnable and expires abandoned waits", () => {
+		const queue = new CIMemoryQueue();
+		for (const now of [0, 120000, 240000]) {
+			dispatch(queue, "first", now, 10);
+			dispatch(queue, "second", now + 1, 9);
+		}
+		const idle = { ...big, free: big.ram };
+		expect(dispatch(queue, "second", 310000, 9, [idle]).allBusy).toBe(true);
+		expect(dispatch(queue, "first", 310001, 10, [idle]).chosen).toBe(idle);
+		expect(dispatch(queue, "other", 500000, 2, [big]).chosen).toBe(big);
+	});
+	it("never reserves for impossible or disconnected requests", () => {
+		const queue = new CIMemoryQueue();
+		for (const now of [0, 120000, 240000, 360000]) {
+			dispatch(queue, "impossible", now, 20);
+			dispatch(queue, "offline", now, 10, [{ ...big, tunnelConnected: false }]);
+		}
+		expect(dispatch(queue, "small", 360001, 2, [big]).chosen).toBe(big);
 	});
 });

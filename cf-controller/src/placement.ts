@@ -977,12 +977,75 @@ function pickFromFit(
 	return { chosen: forkable[0], why };
 }
 
+// CI backs off independently of the worker queue. Remember a memory wait
+// across attempts so repeated small launches cannot consume every opening
+// on the only worker a job fits (#18925). Never reserve for offline or
+// impossible placements. Expire abandoned attempts even if cancellation
+// bypasses normal retry cleanup.
+export class CIMemoryQueue {
+	private waits = new Map<string, { node: string; since: number; last: number; bytes: bigint }>();
+	forget(id: string) {
+		this.waits.delete(id);
+	}
+
+	select(id: string, now: number, fit: Candidate[], p?: Placement) {
+		for (const [key, w] of this.waits) {
+			// Longer than the controller's two-minute maximum retry backoff.
+			if (now - w.last > 3 * 60_000) this.forget(key);
+		}
+		const only = fit.length === 1 ? fit[0] : undefined;
+		const prev = this.waits.get(id);
+		if (prev && prev.node !== only?.view.node.id) this.forget(id);
+		if (
+			only &&
+			only.tunnelConnected &&
+			!only.mine &&
+			only.ram > 0n &&
+			candidateMemoryNeed(only, p) > 0n &&
+			(prev?.node === only.view.node.id || candidateMemoryShort(only, p, fit)) &&
+			!candidateDiskShort(only, p) &&
+			!candidateHoldsOn(only, "disk-free") &&
+			!candidateHoldsOn(only, "cladefs-disk") &&
+			!candidateHoldsOn(only, "cladefsd")
+		) {
+			const node = only.view.node.id;
+			this.waits.set(id, {
+				node,
+				bytes: candidateMemoryNeed(only, p),
+				since: prev?.node === node ? prev.since : now,
+				last: now,
+			});
+		} else this.forget(id);
+
+		const owners = new Map<string, { id: string; bytes: bigint }>();
+		for (const [key, w] of this.waits) {
+			if (now - w.since >= 5 * 60_000 && !owners.has(w.node))
+				owners.set(w.node, { id: key, bytes: w.bytes });
+		}
+		const reasons: string[] = [];
+		const available = fit.filter((c) => {
+			const owner = owners.get(c.view.node.id);
+			if (!owner || owner.id === id) return true;
+			const need = candidateMemoryNeed(c, p);
+			if (need > 0n && candidateMemoryRoom(c) >= owner.bytes + need) return true;
+			reasons.push(c.host + ": reserving memory for waiting CI job " + owner.id);
+			return false;
+		});
+		return { available, reasons };
+	}
+}
+export interface CIPlacementWait {
+	queue: CIMemoryQueue;
+	jobId: string;
+	now: number;
+}
+
 export function chooseCandidate(
 	cs: Candidate[],
 	p: Placement | undefined,
 	hosts: string[],
 	syncs: boolean,
-	opts?: { waitForCapacity?: boolean; requiredCapability?: string },
+	opts?: { waitForCapacity?: boolean; requiredCapability?: string; ciWait?: CIPlacementWait },
 ): ChooseResult {
 	const waitForCapacity = Boolean(opts?.waitForCapacity);
 	const reqCap = opts?.requiredCapability;
@@ -1022,22 +1085,31 @@ export function chooseCandidate(
 		}
 	}
 	if (allFit.length === 0) {
+		opts?.ciWait?.queue.forget(opts.ciWait.jobId);
 		return { why: "", err: refusal(scope, p, hosts, false, reqCap) };
 	}
+	const ci = opts?.ciWait;
+	const { available, reasons } = ci
+		? ci.queue.select(ci.jobId, ci.now, allFit, p)
+		: { available: allFit, reasons: [] };
+	if (!available.length)
+		return { allBusy: true, why: "", busyHosts: allFit.map((c) => c.host), busyReasons: reasons };
 	const res = pickFromFit(
-		allFit,
+		available,
 		p,
 		p?.node ? "the node asked for" : "the least costly node",
-		Boolean(p?.node) || allFit.length <= 1,
+		Boolean(p?.node) || available.length <= 1,
 		waitForCapacity,
 		archPref,
 		maxCpus,
 	);
+	if (ci && res.chosen) ci.queue.forget(ci.jobId);
 	if (res.allBusy) {
 		const unfitReasons = scope
 			.filter((c) => !allFit.includes(c))
 			.map((c) => candidateUnfit(c, p, hosts, reqCap))
 			.filter(Boolean);
+		unfitReasons.push(...reasons);
 		if (unfitReasons.length > 0) {
 			res.busyReasons = [...(res.busyReasons ?? []), ...unfitReasons];
 		}

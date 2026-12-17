@@ -108,6 +108,7 @@ import {
 	supportsGuestKvm,
 	DEFAULT_VM_MEMORY_ESTIMATE_BYTES,
 	type Candidate,
+	type CIPlacementWait,
 	type NodeView,
 } from "../placement.ts";
 import { isCommandLive } from "../wakeups.ts";
@@ -288,7 +289,11 @@ export interface WorkspaceHelpers {
 		signal?: AbortSignal,
 	): Promise<Workspace>;
 	/** createWorkspaceInternal, placing again for as long as every fit node is full. */
-	createWhenFree(req: CreateWorkspaceRequest, signal?: AbortSignal): Promise<Workspace>;
+	createWhenFree(
+		req: CreateWorkspaceRequest,
+		signal?: AbortSignal,
+		ciWait?: CIPlacementWait,
+	): Promise<Workspace>;
 	runCommandInternal(req: RunCommandRequest): Promise<Command>;
 	viewCommandById(id: string): Command | null;
 	stopCommandInternal(req: StopCommandRequest): Promise<Command>;
@@ -1047,6 +1052,7 @@ export function createWorkspaceService(
 		syncHost: string,
 		signal?: AbortSignal,
 		queueDeadlineMs?: number,
+		ciWait?: CIPlacementWait,
 	): Promise<Workspace> {
 		const requestedRt = reqIn.placement?.runtime || reqIn.runtime || "";
 		if (
@@ -1081,7 +1087,14 @@ export function createWorkspaceService(
 		ctrl.noteSessionWork(sess.id);
 		const endWork = ctrl.beginActiveSessionWork(sess.id);
 		try {
-			return await createWorkspaceForSession(sess, reqIn, syncHost, signal, queueDeadlineMs);
+			return await createWorkspaceForSession(
+				sess,
+				reqIn,
+				syncHost,
+				signal,
+				queueDeadlineMs,
+				ciWait,
+			);
 		} finally {
 			endWork();
 		}
@@ -1109,6 +1122,7 @@ export function createWorkspaceService(
 		syncHost: string,
 		signal?: AbortSignal,
 		queueDeadlineMs?: number,
+		ciWait?: CIPlacementWait,
 	): Promise<Workspace> {
 		const requestedRt = reqIn.placement?.runtime || reqIn.runtime || "";
 		const mayUseVM =
@@ -1283,6 +1297,7 @@ export function createWorkspaceService(
 				signal,
 				capacityWaitStartedAt,
 				reusableCaptureWsId,
+				ciWait,
 			);
 			if (claimed.err && roomless.size > 0) {
 				claimed.allBusy = true;
@@ -1418,6 +1433,7 @@ export function createWorkspaceService(
 		signal?: AbortSignal,
 		waitStartMs = 0,
 		reusableCaptureWsId = "",
+		ciWait?: CIPlacementWait,
 	): Promise<{
 		node?: Candidate;
 		fwd?: CreateWorkspaceRequest;
@@ -1549,6 +1565,7 @@ export function createWorkspaceService(
 					err,
 				} = chooseCandidate(cs, req.placement, p.hosts, req.syncDir !== "", {
 					waitForCapacity: req.waitForCapacity,
+					ciWait,
 					requiredCapability,
 				});
 				// Never race explicit capture creations or resumes across two nodes: a
@@ -1733,11 +1750,12 @@ export function createWorkspaceService(
 	async function createWhenFree(
 		req: CreateWorkspaceRequest,
 		signal?: AbortSignal,
+		ciWait?: CIPlacementWait,
 	): Promise<Workspace> {
 		const queueDeadline = Date.now() + (ctrl.maxQueueWaitMs || MAX_QUEUE_WAIT_MS);
 		while (true) {
 			try {
-				return await createWorkspaceInternal(req, "", signal, queueDeadline);
+				return await createWorkspaceInternal(req, "", signal, queueDeadline, ciWait);
 			} catch (err) {
 				// Non-blocking callers (e.g. CI dispatch with waitForCapacity: false) manage
 				// their own persistent queue + alarm backoff; return NodesBusy immediately

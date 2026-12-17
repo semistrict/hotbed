@@ -120,7 +120,7 @@ import {
 import { canonicalRemote } from "../gitops.ts";
 import { randomHex } from "../ids.ts";
 import { configRepoOf, hostedOf, hostedProject, listedProject } from "../project-scope.ts";
-import { DEFAULT_VM_MEMORY_ESTIMATE_BYTES } from "../placement.ts";
+import { CIMemoryQueue, DEFAULT_VM_MEMORY_ESTIMATE_BYTES } from "../placement.ts";
 import { WorkspaceReleasedError, workspaceReleasedError } from "../store/index.ts";
 import type {
 	CIBlobRow,
@@ -383,6 +383,7 @@ export function createCIService(
 ): { impl: ServiceImpl<typeof CIService>; runner: CIRunner } {
 	const launching = new Map<string, number>(); // jobId -> startedAtMs while launching a workspace/command
 	const retryAfter = new Map<string, number>(); // jobId -> earliest retry timestamp after NodesBusy/timeout
+	const memoryQueue = new CIMemoryQueue();
 	const retryCount = new Map<string, number>(); // jobId -> consecutive retryable launch failures
 	const lostCount = new Map<string, number>(); // jobId -> launches whose workspace was released under them
 	// Resolved GitHub App installation tokens cached by webhookId (never caches in-flight Promises).
@@ -396,6 +397,7 @@ export function createCIService(
 	function forgetRetries(jobId: string): void {
 		retryAfter.delete(jobId);
 		retryCount.delete(jobId);
+		memoryQueue.forget(jobId);
 		lostCount.delete(jobId);
 	}
 
@@ -1485,6 +1487,7 @@ export function createCIService(
 					}),
 				}),
 				AbortSignal.timeout(LAUNCH_TIMEOUT_MS),
+				{ queue: memoryQueue, jobId: job.id, now: ctrl.now() },
 			);
 			createdWsId = w.id;
 
