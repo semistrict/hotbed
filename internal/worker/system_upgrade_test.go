@@ -321,16 +321,16 @@ func TestUpgradeSystemDryRunAndFullLifecycle(t *testing.T) {
 		t.Fatalf("restarted service = %q, want cladefsd-custom.service", svc)
 	}
 
-	// While upgrade is in progress, admission must hold new work with retryable Conflict.
+	// While upgrade is in progress, admission must hold new work with retryable NodesBusy.
 	if adm := eng.admission(); !adm.GetHolding() || !strings.Contains(adm.GetReason(), "upgrading cladefs") {
 		t.Fatalf("admission while upgrading = %+v, want upgrading cladefs hold", adm)
 	}
 	if _, err := eng.CreateWorkspace(t.Context(), &pb.CreateWorkspaceRequest{Id: "ws-during-upgrade", Project: &pb.HostedProject{Name: "app"}}); err == nil {
-		t.Fatal("CreateWorkspace succeeded during system upgrade, want Conflict")
+		t.Fatal("CreateWorkspace succeeded during system upgrade, want NodesBusy")
 	} else {
 		var ae *api.Error
-		if !errors.As(err, &ae) || ae.Code != api.CodeConflict || !ae.Retryable {
-			t.Fatalf("CreateWorkspace err = %v, want retryable Conflict", err)
+		if !errors.As(err, &ae) || ae.Code != api.CodeNodesBusy || !ae.Retryable {
+			t.Fatalf("CreateWorkspace err = %v, want retryable NodesBusy", err)
 		}
 	}
 

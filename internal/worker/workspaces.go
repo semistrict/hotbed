@@ -58,7 +58,9 @@ func (e *Engine) CreateWorkspace(ctx context.Context, req *pb.CreateWorkspaceReq
 	e.mu.Lock()
 	if e.systemUpgrading {
 		e.mu.Unlock()
-		return nil, &api.Error{Code: api.CodeConflict, Message: "node is upgrading cladefs; try again shortly", Retryable: true}
+		// Placement can race the heartbeat announcing the hold. Refuse before
+		// reserving the ID so the controller can try another node or requeue CI.
+		return nil, &api.Error{Code: api.CodeNodesBusy, Message: "node is upgrading cladefs; try again shortly", Retryable: true}
 	}
 	// The controller's word that this node keeps the project, newer than its
 	// last heartbeat's.
