@@ -1,13 +1,20 @@
 package cicache
 
 import (
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/semistrict/hotbed/internal/diskhold"
+	"github.com/semistrict/hotbed/internal/storage"
 )
 
 func request(t *testing.T, h http.Handler, method, url, body string, status int) string {
@@ -107,5 +114,61 @@ func TestDuplicatePutAtCapacity(t *testing.T) {
 	request(t, h, "GET", cas, "", 404)
 	if got := request(t, h, "GET", ac, "", 200); got != "first" {
 		t.Fatalf("duplicate replaced first value with %q", got)
+	}
+}
+
+// Delayed unlink accounting must not let a burst of writers discard the
+// entire cache before the filesystem confirms any space was recovered.
+func TestDelayedSpaceRecovery(t *testing.T) {
+	s := New(t.TempDir())
+	h := s.Handler("one", "source")
+	const disk int64 = 100 << 30
+	const floor = disk*diskhold.Percent/100 + (2 << 30)
+	free := floor + charge(1)
+	s.space = func(context.Context) (storage.Space, error) { return storage.Space{Size: disk, Free: free}, nil }
+	// Simulate large files without allocating their contents.
+	for i := range 32 {
+		name := filepath.Join(s.dir, fmt.Sprint(i))
+		if err := os.WriteFile(name, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(name, 16<<20); err != nil {
+			t.Fatal(err)
+		}
+	}
+	key := "/ac/" + strings.Repeat("b", 64)
+	large := strings.Repeat("x", 128<<10)
+	for i := range 3 {
+		request(t, h, "PUT", key, large, http.StatusInsufficientStorage)
+		// Smaller writes fit without any improvement in the filesystem reading.
+		request(t, h, "PUT", fmt.Sprintf("/ac/%064x", i), "small", 200)
+	}
+	if n := h.Snapshot().WorkerSpaceEvictions; n == 0 || n > 4 || s.pending != 0 {
+		t.Fatalf("evicted %d entries with no free space progress, pending %d", n, s.pending)
+	}
+	free += int64(len(large))
+	request(t, h, "PUT", key, large, 200)
+	request(t, h, "GET", key, "", 200)
+}
+
+func TestReclaimWindow(t *testing.T) {
+	var w reclaimWindow
+	now := time.Now()
+	w.observe(100, now)
+	w.discarded = maxUnconfirmed
+	for _, free := range []int64{90, 100} {
+		w.observe(free, now.Add(time.Second))
+		if w.discarded == 0 {
+			t.Fatal("fluctuation reset stalled reclamation")
+		}
+	}
+	w.observe(101, now.Add(time.Second))
+	if w.discarded != 0 {
+		t.Fatal("free space progress did not allow further eviction")
+	}
+	w.discarded = maxUnconfirmed
+	w.observe(90, now.Add(6*time.Second))
+	if w.discarded != 0 {
+		t.Fatal("stalled reclamation never retried")
 	}
 }

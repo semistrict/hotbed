@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -18,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/semistrict/hotbed/internal/diskhold"
 	"github.com/semistrict/hotbed/internal/storage"
@@ -34,17 +36,19 @@ type entry struct {
 // uploads. Rebuild it lazily on the first request after a worker restart.
 type Store struct {
 	dir                               string
+	space                             func(context.Context) (storage.Space, error)
 	once                              sync.Once
 	err                               error
 	mu                                sync.Mutex
 	entries                           map[string]*list.Element
 	lru                               list.List
 	used, pending, limit              int64
+	reclaim                           reclaimWindow
 	capacityEvictions, spaceEvictions atomic.Uint64
 }
 
 func New(dir string) *Store {
-	return &Store{dir: dir, entries: make(map[string]*list.Element), limit: 48 << 30}
+	return &Store{dir: dir, space: storage.NewDir(dir).Space, entries: make(map[string]*list.Element), limit: 48 << 30}
 }
 
 func (s *Store) load() error {
@@ -87,8 +91,27 @@ func (s *Store) add(name string, n int64) {
 	s.used += size
 }
 
+// Unlinked files may still be open or awaiting filesystem accounting.
+// Share the no-progress budget across writers so retries cannot drain the
+// LRU. A later PUT can try again even if other disk users took the space.
+// Only observed free bytes can admit a write.
+type reclaimWindow struct {
+	high, discarded int64
+	until           time.Time
+}
+
+const maxUnconfirmed = 64 << 20
+
+var errReclaimPending = errors.New("cache disk space has not recovered after eviction")
+
+func (w *reclaimWindow) observe(free int64, now time.Time) {
+	if free > w.high || !now.Before(w.until) {
+		*w = reclaimWindow{high: free, until: now.Add(5 * time.Second)}
+	}
+}
+
 func (s *Store) reserveLocked(ctx context.Context, n int64) error {
-	sp, err := storage.NewDir(s.dir).Space(ctx)
+	sp, err := s.space(ctx)
 	if err != nil {
 		return err
 	}
@@ -98,10 +121,19 @@ func (s *Store) reserveLocked(ctx context.Context, n int64) error {
 	if n+s.pending > limit {
 		return errors.New("insufficient cache capacity")
 	}
+	// A slow unlink must not renew the budget within a single reservation.
+	now := time.Now()
 	for s.used+s.pending+n > limit || sp.Free < floor+n {
 		head := s.lru.Front()
 		if head == nil {
 			return errors.New("insufficient cache space")
+		}
+		short := sp.Free < floor+n
+		if short {
+			s.reclaim.observe(sp.Free, now)
+			if s.reclaim.discarded >= maxUnconfirmed {
+				return errReclaimPending
+			}
 		}
 		old := head.Value.(entry)
 		if err := os.Remove(filepath.Join(s.dir, old.name)); err != nil && !os.IsNotExist(err) {
@@ -110,11 +142,16 @@ func (s *Store) reserveLocked(ctx context.Context, n int64) error {
 		delete(s.entries, old.name)
 		s.lru.Remove(head)
 		s.used -= old.size
-		if sp.Free < floor+n {
+		if short {
 			s.spaceEvictions.Add(1)
-			sp, err = storage.NewDir(s.dir).Space(ctx)
+			s.reclaim.discarded += old.size
+			sp, err = s.space(ctx)
 			if err != nil {
 				return err
+			}
+			s.reclaim.observe(sp.Free, now)
+			if s.reclaim.discarded >= maxUnconfirmed {
+				slog.Warn("CI cache eviction stalled", "free", sp.Free, "required", floor+n, "pending", s.pending, "discardedCharge", s.reclaim.discarded, "entriesLeft", s.lru.Len())
 			}
 		} else {
 			s.capacityEvictions.Add(1)
@@ -226,6 +263,10 @@ func (h *Session) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := s.put(r, name, kind, digest); err != nil {
+			if errors.Is(err, errReclaimPending) {
+				http.Error(w, err.Error(), http.StatusInsufficientStorage)
+				return
+			}
 			http.Error(w, err.Error(), 500)
 			return
 		}
