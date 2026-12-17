@@ -199,6 +199,12 @@ function candidateMemoryShort(c: Candidate, p: Placement | undefined, fit: Candi
 	if (need <= 0n || need <= room) return false;
 	const hasActiveWork = (c.running ?? 0) > 0 || c.queued > 0 || c.parked > 0;
 	if (hasActiveWork) return true;
+	return anotherWorkerFits(c, p, fit);
+}
+
+// An oversized estimate can run alone only if no other worker can
+// accommodate it under the normal ceiling.
+function anotherWorkerFits(c: Candidate, p: Placement | undefined, fit: Candidate[]): boolean {
 	const memLow = p?.memoryLowBytes ?? 0n;
 	const rawNeed = memLow > 0n ? memLow : (p?.memoryEstimateBytes ?? 0n);
 	return (
@@ -979,7 +985,7 @@ function pickFromFit(
 
 // CI backs off independently of the worker queue. Remember a memory wait
 // across attempts so repeated small launches cannot consume every opening
-// on the only worker a job fits (#18925). Never reserve for offline or
+// on a worker a job fits (#18925, #18973). Never reserve for offline or
 // impossible placements. Expire abandoned attempts even if cancellation
 // bypasses normal retry cleanup.
 export class CIMemoryQueue {
@@ -993,26 +999,31 @@ export class CIMemoryQueue {
 			// Longer than the controller's two-minute maximum retry backoff.
 			if (now - w.last > 3 * 60_000) this.forget(key);
 		}
-		const only = fit.length === 1 ? fit[0] : undefined;
+		// Reserve only one worker, preferring the smallest that can actually
+		// admit this request. Leave larger workers free for less flexible jobs.
+		// Keep the target stable across retries, even as available memory changes.
 		const prev = this.waits.get(id);
-		if (prev && prev.node !== only?.view.node.id) this.forget(id);
-		if (
-			only &&
-			only.tunnelConnected &&
-			!only.mine &&
-			only.ram > 0n &&
-			candidateMemoryNeed(only, p) > 0n &&
-			(prev?.node === only.view.node.id || candidateMemoryShort(only, p, fit)) &&
-			!candidateDiskShort(only, p) &&
-			!candidateHoldsOn(only, "disk-free") &&
-			!candidateHoldsOn(only, "cladefs-disk") &&
-			!candidateHoldsOn(only, "cladefsd")
-		) {
-			const node = only.view.node.id;
+		const targets = fit.filter(
+			(c) =>
+				c.tunnelConnected &&
+				!c.mine &&
+				c.ram > 0n &&
+				candidateMemoryNeed(c, p) > 0n &&
+				!candidateDiskShort(c, p) &&
+				!candidateHoldsOn(c, "disk-free") &&
+				!candidateHoldsOn(c, "cladefs-disk") &&
+				!candidateHoldsOn(c, "cladefsd") &&
+				(Number(candidateMemoryNeed(c, p)) <= Number(c.ram) * FULL_RAM_FRAC ||
+					!anotherWorkerFits(c, p, fit)),
+		);
+		const target =
+			targets.find((c) => c.view.node.id === prev?.node) ??
+			targets.sort((a, b) => Number(a.ram - b.ram) || a.host.localeCompare(b.host))[0];
+		if (target && (prev || candidateMemoryShort(target, p, fit))) {
 			this.waits.set(id, {
-				node,
-				bytes: candidateMemoryNeed(only, p),
-				since: prev?.node === node ? prev.since : now,
+				node: target.view.node.id,
+				bytes: candidateMemoryNeed(target, p),
+				since: prev?.since ?? now,
 				last: now,
 			});
 		} else this.forget(id);

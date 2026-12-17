@@ -1606,6 +1606,33 @@ describe("CI memory waits", () => {
 		expect(dispatch(queue, "first", 310001, 10, [idle]).chosen).toBe(idle);
 		expect(dispatch(queue, "other", 500000, 2, [big]).chosen).toBe(big);
 	});
+	it("ages a flexible job on one worker and transfers its wait when that worker drops out", () => {
+		const queue = new CIMemoryQueue();
+		const larger = vmNode({ host: "larger", ram: 32n << 30n, free: 5n << 30n, running: 1 });
+		for (const now of [0, 120000, 240000]) {
+			expect(dispatch(queue, "old", now, 10, [larger, big]).allBusy).toBe(true);
+		}
+		expect(dispatch(queue, "new", 300000, 2, [big]).allBusy).toBe(true);
+		expect(dispatch(queue, "new", 300001, 2, [big, larger]).chosen).toBe(larger);
+		dispatch(queue, "old", 300002, 10, [larger]);
+		expect(dispatch(queue, "new", 300003, 2, [larger]).allBusy).toBe(true);
+		expect(dispatch(queue, "new", 300004, 2, [big]).chosen).toBe(big);
+		queue.forget("old");
+		expect(dispatch(queue, "new", 300005, 2, [larger]).chosen).toBe(larger);
+	});
+	it("leaves a worker below the projected memory ceiling available to smaller jobs", () => {
+		const queue = new CIMemoryQueue();
+		const tight = vmNode({ host: "tight", ram: 10n << 30n, free: 4n << 30n, running: 1 });
+		for (const now of [0, 120000, 240000]) {
+			dispatch(queue, "old", now, 10, [tight, big]);
+		}
+		expect(dispatch(queue, "small", 300000, 2, [tight, big]).chosen).toBe(tight);
+		expect(dispatch(queue, "small", 300001, 2, [big]).allBusy).toBe(true);
+	});
+	it("waits when an idle worker lacks headroom and another can eventually fit the job", () => {
+		const idle = vmNode({ host: "idle", free: 5n << 30n });
+		expect(dispatch(new CIMemoryQueue(), "job", 0, 10, [idle, big]).allBusy).toBe(true);
+	});
 	it("never reserves for impossible or disconnected requests", () => {
 		const queue = new CIMemoryQueue();
 		for (const now of [0, 120000, 240000, 360000]) {
