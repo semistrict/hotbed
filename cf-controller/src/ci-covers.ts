@@ -85,7 +85,13 @@ export function coverEvents(
 	// A filter on the base branch is left out: which branch a pull request
 	// targets (the repo's default one, which the controller does not keep) is
 	// unknown here.
-	if (registered.pullRequest && change.pullRequest && change.pullRequestBranches.length === 0) {
+	if (
+		registered.pullRequest &&
+		change.pullRequest &&
+		change.pullRequestBranches.length === 0 &&
+		change.pullRequestTypes.includes("opened") &&
+		change.pullRequestTypes.includes("synchronize")
+	) {
 		events.push("pull_request");
 	}
 	if (everyBranch(registered.pushBranches) && everyBranch(change.pushBranches)) {

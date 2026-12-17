@@ -155,6 +155,8 @@ describe("coverEvents", () => {
 
 	it("leaves out a pull request filtered by base branch: the one it targets is unknown", () => {
 		expect(events("  pull_request:\n    branches: [main]")).toEqual([]);
+		expect(events("  pull_request:\n    types: [ready_for_review]")).toEqual([]);
+		expect(events("  pull_request:\n    types: [opened]")).toEqual([]);
 	});
 
 	it("needs the registration to take the event too, as the webhook checks it first", () => {

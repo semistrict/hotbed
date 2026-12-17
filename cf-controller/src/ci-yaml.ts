@@ -8,6 +8,7 @@ export interface ParsedWorkflowTriggers {
 	pushTags: string[];
 	pullRequest: boolean;
 	pullRequestBranches: string[];
+	pullRequestTypes: string[];
 	crons: string[];
 	workflowDispatch: boolean;
 }
@@ -374,6 +375,8 @@ function parseTriggers(rawOn: unknown): ParsedWorkflowTriggers {
 		pushTags: [],
 		pullRequest: false,
 		pullRequestBranches: [],
+		// GitHub defaults. Leaving draft is opt-in even if the head is unchanged.
+		pullRequestTypes: ["opened", "synchronize", "reopened"],
 		crons: [],
 		workflowDispatch: false,
 	};
@@ -413,6 +416,7 @@ function parseTriggers(rawOn: unknown): ParsedWorkflowTriggers {
 		if (prVal && typeof prVal === "object" && !Array.isArray(prVal)) {
 			const pm = prVal as Record<string, unknown>;
 			out.pullRequestBranches = toStringList(pm.branches);
+			if ("types" in pm) out.pullRequestTypes = toStringList(pm.types);
 		}
 	}
 	if (Object.prototype.hasOwnProperty.call(onMap, "workflow_dispatch")) {

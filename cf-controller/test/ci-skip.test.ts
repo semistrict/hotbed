@@ -524,3 +524,54 @@ jobs:
 		expect(msg).toContain("--allow-ci-step");
 	});
 });
+
+it.each([
+	["pull_request:", "ready_for_review", 0],
+	["pull_request:", "reopened", 1],
+	["pull_request:\n    types: [ready_for_review]", "ready_for_review", 1],
+	["pull_request:\n    types: [ready_for_review]", "synchronize", 0],
+] as const)("filters PR activity for %s on %s", async (trigger, action, count) => {
+	const { cluster, ci } = makeClients();
+	const project = `activity-${Date.now()}`;
+	const githubRepo = `acme/${project}`;
+	await cluster.addProject({ name: project, repos: [`https://github.com/${githubRepo}.git`] });
+	await ci.registerCIWorkflow({
+		name: "gate",
+		project,
+		workflowYaml: `name: Gate
+on:
+  ${trigger}
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo lint
+`,
+		workflowFile: ".github/workflows/gate.yml",
+	});
+	const wh = await ci.createCIWebhook({ project, githubRepo, reportMode: "none" });
+	const repo = { full_name: githubRepo };
+	const payload = JSON.stringify({
+		action,
+		number: 42,
+		repository: repo,
+		pull_request: {
+			number: 42,
+			head: { sha: "a".repeat(40), ref: "feature", repo },
+			base: { ref: "main", sha: "b".repeat(40), repo },
+		},
+	});
+	const res = await SELF.fetch(new URL(wh.webhook!.webhookUrl, "https://controller.test").href, {
+		method: "POST",
+		headers: {
+			"Content-Type": "application/json",
+			"X-GitHub-Event": "pull_request",
+			"X-GitHub-Delivery": project,
+			"X-Hub-Signature-256": await signGitHubWebhookBody(wh.secret, payload),
+		},
+		body: payload,
+	});
+	expect(res.status).toBe(200);
+	const body = (await res.json()) as { triggeredRuns: string[] };
+	expect(body.triggeredRuns).toHaveLength(count);
+});

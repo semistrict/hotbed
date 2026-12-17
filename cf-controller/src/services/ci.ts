@@ -4278,6 +4278,9 @@ export function createCIService(
 					plan = parseWorkflowPlan(wf.workflowYaml, wf.workflowFile || wf.name);
 				}
 
+				if (!plan.triggers.pullRequest || !plan.triggers.pullRequestTypes.includes(action)) {
+					continue;
+				}
 				if (
 					plan.triggers.pullRequestBranches.length > 0 &&
 					baseBranch &&
