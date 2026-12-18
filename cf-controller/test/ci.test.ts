@@ -417,14 +417,21 @@ describe("CI settlement output EOF barrier, SHA recording, and skipped jobs (#16
 					const s = opts.streamByCmd.get(cmdId);
 					if (!s) return { chunks: [], eof: false, hasOutput: false };
 					const chunks = [];
-					let bytes = 0;
-					for (const c of s.chunks) {
+					let unread = 0;
+					for (let i = 0; i < s.chunks.length; i++) {
+						const c = s.chunks[i]!;
 						if (c.nextOffset <= afterOffset) continue;
 						chunks.push(c);
-						bytes += c.data.byteLength;
-						if (maxBytes > 0 && bytes >= maxBytes) return { ...s, chunks, eof: false };
+						unread +=
+							c.offset < afterOffset && c.nextOffset - c.offset === c.data.byteLength
+								? Math.max(0, c.data.byteLength - (afterOffset - c.offset))
+								: c.data.byteLength;
+						if (maxBytes > 0 && unread >= maxBytes) {
+							const hasMore = i + 1 < s.chunks.length;
+							return { ...s, chunks, eof: s.eof && !hasMore, hasMore };
+						}
 					}
-					return { ...s, chunks };
+					return { ...s, chunks, hasMore: false };
 				},
 				outputStatus: async (cmdId: string) => {
 					const s = opts.streamByCmd.get(cmdId);
@@ -718,6 +725,134 @@ describe("CI settlement output EOF barrier, SHA recording, and skipped jobs (#16
 		expect(pages.at(-1)).toEqual({ at: 510n, eof: true });
 		expect(pages.slice(0, -1).every((p) => !p.eof)).toBe(true);
 		expect(pageSizes.every((n) => n <= 4)).toBe(true);
+	});
+
+	it("pages UTF-8 live and archived R2 logs without corrupting multi-byte characters (#16599)", async () => {
+		const enc = (t: string) => new TextEncoder().encode(t);
+		const sample = "A€B🚀éZ";
+		const bytes = enc(sample);
+
+		// 1. Exact #16599 scenario and small page sizes on both live and archived R2 logs.
+		const gz = await gzipBytes(bytes);
+		for (const mode of ["live", "r2"] as const) {
+			for (const maxBytes of [1, 2, 3, 4, 5]) {
+				const job =
+					mode === "r2"
+						? baseJob({
+								status: "completed",
+								conclusion: "success",
+								logObjectKey: "_ci/logs/utf8.log.gz",
+							})
+						: baseJob();
+				const h = makeSettleHarness({
+					nowMs: 2100,
+					run: baseRun(),
+					jobs: [job],
+					finishedByCmd: new Map(),
+					streamByCmd:
+						mode === "live"
+							? new Map([
+									[
+										"cmd-1",
+										{
+											// Split the 3-byte € across two chunks to test cross-chunk boundaries too.
+											chunks: [
+												{ offset: 0, nextOffset: 2, receivedAt: 1, data: bytes.subarray(0, 2) },
+												{
+													offset: 2,
+													nextOffset: bytes.byteLength,
+													receivedAt: 2,
+													data: bytes.subarray(2),
+												},
+											],
+											eof: true,
+											hasOutput: true,
+										},
+									],
+								])
+							: new Map(),
+				});
+				if (mode === "r2") {
+					h.store.set("_ci/logs/utf8.log.gz", gz);
+				}
+
+				let text = "";
+				let afterOffset = 0n;
+				let eof = false;
+				let pages = 0;
+				while (!eof && pages < 20) {
+					const res = (await h.impl.getCILog(
+						create(GetCILogRequestSchema, { runId: "ci-test1", afterOffset, maxBytes }),
+						{} as never,
+					)) as GetCILogResponse;
+					expect(res.source).toBe(mode);
+					expect(res.text).not.toContain("\ufffd");
+					expect(res.nextOffset).toBeGreaterThan(afterOffset);
+					text += res.text;
+					afterOffset = res.nextOffset;
+					eof = res.eof;
+					pages++;
+				}
+				expect(eof).toBe(true);
+				expect(afterOffset).toBe(BigInt(bytes.byteLength));
+				expect(text).toBe(sample);
+			}
+		}
+
+		// 2. Live streaming where a multi-byte character arrives split across polls.
+		const streamState = {
+			chunks: [{ offset: 0, nextOffset: 2, receivedAt: 1, data: bytes.subarray(0, 2) }],
+			eof: false,
+			hasOutput: true,
+		};
+		const liveH = makeSettleHarness({
+			nowMs: 2100,
+			run: baseRun(),
+			jobs: [baseJob()],
+			finishedByCmd: new Map(),
+			streamByCmd: new Map([["cmd-1", streamState]]),
+		});
+		const p1 = (await liveH.impl.getCILog(
+			create(GetCILogRequestSchema, { runId: "ci-test1", afterOffset: 0n, maxBytes: 64 }),
+			{} as never,
+		)) as GetCILogResponse;
+		expect(p1.text).toBe("A");
+		expect(p1.nextOffset).toBe(1n);
+		expect(p1.eof).toBe(false);
+
+		// Polling again before continuation bytes arrive holds cleanly without U+FFFD.
+		const pWait = (await liveH.impl.getCILog(
+			create(GetCILogRequestSchema, {
+				runId: "ci-test1",
+				afterOffset: p1.nextOffset,
+				maxBytes: 64,
+			}),
+			{} as never,
+		)) as GetCILogResponse;
+		expect(pWait.text).toBe("");
+		expect(pWait.nextOffset).toBe(1n);
+		expect(pWait.eof).toBe(false);
+
+		// Remaining bytes arrive and the stream reaches EOF.
+		streamState.chunks.push({
+			offset: 2,
+			nextOffset: bytes.byteLength,
+			receivedAt: 2,
+			data: bytes.subarray(2),
+		});
+		streamState.eof = true;
+		const p2 = (await liveH.impl.getCILog(
+			create(GetCILogRequestSchema, {
+				runId: "ci-test1",
+				afterOffset: pWait.nextOffset,
+				maxBytes: 64,
+			}),
+			{} as never,
+		)) as GetCILogResponse;
+		expect(p2.text).toBe("€B🚀éZ");
+		expect(p2.nextOffset).toBe(BigInt(bytes.byteLength));
+		expect(p2.eof).toBe(true);
+		expect(p1.text + pWait.text + p2.text).toBe(sample);
 	});
 
 	it("settles skipped jobs as skipped (not failure) and releases their workspaces even with keepOnFail", async () => {

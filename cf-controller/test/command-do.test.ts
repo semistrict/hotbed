@@ -595,6 +595,23 @@ describe("CommandDO per-command SQLite storage via typed Workers RPC", () => {
 		expect(next.rowsRead).toBeLessThan(6);
 	});
 
+	it("counts unread bytes past afterOffset toward maxBytes so multi-byte sequences spanning chunks stay readable (#16599)", async () => {
+		const testEnv = env as unknown as ControllerEnv;
+		const stub = testEnv.COMMAND.getByName(commandDoName("cluster-test", "cmd-unread-budget"));
+		const sample = new TextEncoder().encode("012345678€tail");
+		await stub.appendOutputChunks({
+			chunks: [
+				// First chunk ends with the first byte (0xE2) of € at offset 9.
+				{ offset: 0, nextOffset: 10, receivedAt: 1, data: sample.subarray(0, 10) },
+				{ offset: 10, nextOffset: sample.byteLength, receivedAt: 2, data: sample.subarray(10) },
+			],
+			eof: true,
+		});
+		const res = await stub.readOutputChunks(9, 4);
+		expect(res.chunks.map((c) => c.offset)).toEqual([0, 10]);
+		expect(res.eof).toBe(true);
+	});
+
 	it("keeps output at least the retention past its latest push", async () => {
 		const testEnv = env as unknown as ControllerEnv;
 		const stub = testEnv.COMMAND.getByName(commandDoName("cluster-test", "cmd-expiry"));

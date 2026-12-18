@@ -1,7 +1,14 @@
 // The cases of internal/settle's settle_test.go, so stored output the
 // controller settles reads as the worker's live output does.
 import { describe, expect, it } from "vite-plus/test";
-import { extractLogLines, MAX_COLS, Screen, WINDOW, type TimedOutputChunk } from "../src/settle.ts";
+import {
+	extractLogLines,
+	MAX_COLS,
+	Screen,
+	utf8SafePageLength,
+	WINDOW,
+	type TimedOutputChunk,
+} from "../src/settle.ts";
 
 function chunksOf(...parts: (string | Uint8Array)[]): TimedOutputChunk[] {
 	let offset = 0;
@@ -138,5 +145,63 @@ describe("settle, as internal/settle", () => {
 		const got = extractLogLines(chunksOf("first\n", bigA, bigB), 3, 1 << 20);
 		expect(got.cut).toBe(true);
 		expect(got.lines).toEqual([`${"b".repeat(614400)}\ufffd`]);
+	});
+});
+
+describe("utf8SafePageLength (#16599)", () => {
+	const enc = (s: string) => new TextEncoder().encode(s);
+
+	it("avoids splitting 2-, 3-, and 4-byte UTF-8 sequences across page boundaries", () => {
+		const sample = "A€B🚀éZ";
+		const bytes = enc(sample);
+		for (const maxBytes of [1, 2, 3, 4, 5, 6, 8]) {
+			let out = "";
+			let pos = 0;
+			let steps = 0;
+			while (pos < bytes.byteLength && steps < 50) {
+				const n = utf8SafePageLength(bytes.subarray(pos), maxBytes, true);
+				expect(n).toBeGreaterThan(0);
+				out += new TextDecoder().decode(bytes.subarray(pos, pos + n));
+				pos += n;
+				steps++;
+			}
+			expect(pos).toBe(bytes.byteLength);
+			expect(out).toBe(sample);
+			expect(out).not.toContain("\ufffd");
+		}
+	});
+
+	it("waits on a trailing partial UTF-8 sequence before EOF, then flushes at EOF", () => {
+		const partial = new Uint8Array([0x41, 0xe2, 0x82]); // "A" + 2 of 3 bytes of €
+		expect(utf8SafePageLength(partial, 10, false)).toBe(1);
+		expect(utf8SafePageLength(partial.subarray(1), 10, false)).toBe(0);
+		expect(utf8SafePageLength(partial.subarray(1), 10, true)).toBe(2);
+	});
+
+	it("guarantees forward progress on invalid UTF-8 and overlong/surrogate bytes", () => {
+		const invalid = new Uint8Array([
+			0xff,
+			0xfe,
+			0x80, // invalid lead & stray continuation
+			0xe0,
+			0x80,
+			0xaf, // overlong 3-byte prefix
+			0xed,
+			0xa0,
+			0x80, // UTF-16 surrogate
+			0xe2,
+			0x41, // truncated 3-byte followed by 'A'
+		]);
+		for (const maxBytes of [1, 2, 3]) {
+			let pos = 0;
+			let steps = 0;
+			while (pos < invalid.byteLength && steps < 50) {
+				const n = utf8SafePageLength(invalid.subarray(pos), maxBytes, true);
+				expect(n).toBeGreaterThan(0);
+				pos += n;
+				steps++;
+			}
+			expect(pos).toBe(invalid.byteLength);
+		}
 	});
 });

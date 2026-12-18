@@ -30,6 +30,7 @@ import {
 	sweepCIObjects,
 } from "../ci-gc.ts";
 import { signCIArtifactToken, signCICacheToken } from "../ci-artifacts-route.ts";
+import { utf8SafePageLength } from "../settle.ts";
 import { coverEvents, coveringJobs } from "../ci-covers.ts";
 import {
 	currentMembers,
@@ -4632,14 +4633,16 @@ export function createCIService(
 				if (obj) {
 					const gz = new Uint8Array(await obj.arrayBuffer());
 					const plain = await gunzipBytes(gz);
-					const slice = plain.subarray(afterOff, Math.min(plain.byteLength, afterOff + maxBytes));
+					const start = Math.min(afterOff, plain.byteLength);
+					const rest = plain.subarray(start);
+					const slice = rest.subarray(0, utf8SafePageLength(rest, maxBytes, true));
 					return create(GetCILogResponseSchema, {
 						runId: job.runId,
 						jobId: job.id,
 						source: "r2",
 						text: new TextDecoder().decode(slice),
-						nextOffset: BigInt(afterOff + slice.byteLength),
-						eof: afterOff + slice.byteLength >= plain.byteLength,
+						nextOffset: BigInt(start + slice.byteLength),
+						eof: start + slice.byteLength >= plain.byteLength,
 						totalBytes: BigInt(plain.byteLength),
 						expiresAt: BigInt(job.logExpiresAt),
 					});
@@ -4653,14 +4656,19 @@ export function createCIService(
 				if (owner.mergeGroup === job.mergeGroup) commandId = owner.commandId;
 			}
 			if (commandId) {
-				const stream = await ctrl.commands.readOutputChunks(commandId, afterOff, maxBytes);
+				// Ask for at least 4 bytes so a 2..4-byte UTF-8 sequence starting at
+				// afterOff can complete intact even when maxBytes < 4 (#16599).
+				const readBudget = Math.max(maxBytes, 4);
+				const stream = await ctrl.commands.readOutputChunks(commandId, afterOff, readBudget);
 				let total = 0;
+				let floorBytes = 0;
 				const parts: Uint8Array[] = [];
 				let nextOff = afterOff;
-				let cut = false;
+				let hasMoreChunks = Boolean(stream.hasMore);
 				for (const ch of stream.chunks) {
-					if (total >= maxBytes) {
-						cut = true;
+					const targetLimit = floorBytes === 0 ? readBudget : maxBytes;
+					if (total >= targetLimit) {
+						hasMoreChunks = true;
 						break;
 					}
 					if (ch.nextOffset - ch.offset !== ch.data.byteLength) {
@@ -4668,23 +4676,32 @@ export function createCIService(
 						// offset can split: it goes on a page of its own if it does not
 						// fit this one, cut to the page should it alone be longer.
 						if (total > 0 && total + ch.data.byteLength > maxBytes) {
-							cut = true;
+							hasMoreChunks = true;
 							break;
 						}
-						const note = ch.data.subarray(0, maxBytes);
+						const note = ch.data.subarray(0, utf8SafePageLength(ch.data, maxBytes, true));
 						parts.push(note);
 						total += note.byteLength;
+						floorBytes = total;
 						nextOff = ch.nextOffset;
 						continue;
 					}
+					// Keep the normal bytes after floorBytes strictly contiguous in
+					// offset space so trimming a trailing partial UTF-8 sequence
+					// always adjusts nextOff accurately.
+					if (total > floorBytes && ch.offset > nextOff) {
+						hasMoreChunks = true;
+						break;
+					}
 					// The chunk holding afterOff starts before it.
 					const data = ch.data.subarray(Math.max(0, nextOff - ch.offset));
-					const take = data.subarray(0, Math.min(data.byteLength, maxBytes - total));
+					if (data.byteLength === 0) continue;
+					const take = data.subarray(0, Math.min(data.byteLength, targetLimit - total));
 					parts.push(take);
 					total += take.byteLength;
 					nextOff = Math.max(nextOff, ch.offset) + take.byteLength;
 					if (take.byteLength < data.byteLength) {
-						cut = true;
+						hasMoreChunks = true;
 						break;
 					}
 				}
@@ -4694,14 +4711,22 @@ export function createCIService(
 					merged.set(p, pos);
 					pos += p.byteLength;
 				}
+				const contBytes = merged.subarray(floorBytes);
+				const contLimit = Math.max(0, maxBytes - floorBytes);
+				const contEof = stream.eof && !hasMoreChunks;
+				const safeContLen = utf8SafePageLength(contBytes, contLimit, contEof);
+				const droppedTail = contBytes.byteLength - safeContLen;
+				const page = merged.subarray(0, floorBytes + safeContLen);
+				const finalNextOff = nextOff - droppedTail;
+				const cut = hasMoreChunks || droppedTail > 0;
 				return create(GetCILogResponseSchema, {
 					runId: job.runId,
 					jobId: job.id,
 					source: "live",
-					text: new TextDecoder().decode(merged),
-					nextOffset: BigInt(nextOff),
+					text: new TextDecoder().decode(page),
+					nextOffset: BigInt(finalNextOff),
 					eof: stream.eof && !cut,
-					totalBytes: BigInt(nextOff),
+					totalBytes: BigInt(finalNextOff),
 					expiresAt: 0n,
 				});
 			}

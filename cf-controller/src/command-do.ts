@@ -530,23 +530,30 @@ export class CommandDO extends DurableObject<Env> {
 		const rpcBudget =
 			maxBytes > 0 ? Math.min(maxBytes, MAX_RPC_OUTPUT_BYTES) : MAX_RPC_OUTPUT_BYTES;
 		const chunks: TimedOutputChunk[] = [];
-		let bytes = 0;
+		let rpcBytes = 0;
+		let unreadBytes = 0;
 		for (let r = rows.next(); !r.done; r = rows.next()) {
 			const data = toUint8Array(r.value.data);
 			if (!data) continue;
-			if (chunks.length > 0 && bytes + data.byteLength > MAX_RPC_OUTPUT_BYTES) {
+			if (chunks.length > 0 && rpcBytes + data.byteLength > MAX_RPC_OUTPUT_BYTES) {
 				// Current row would cross the per-RPC cap: stop before it so the
 				// caller can paginate from the last returned chunk's nextOffset.
 				return { chunks, eof: false, hasOutput: true, hasMore: true };
 			}
+			const offset = num(r.value.offset);
+			const nextOffset = num(r.value.next_offset);
 			chunks.push({
-				offset: num(r.value.offset),
-				nextOffset: num(r.value.next_offset),
+				offset,
+				nextOffset,
 				receivedAt: num(r.value.received_at),
 				data,
 			});
-			bytes += data.byteLength;
-			if (bytes >= rpcBudget) {
+			rpcBytes += data.byteLength;
+			unreadBytes +=
+				offset < afterOffset && nextOffset - offset === data.byteLength
+					? Math.max(0, data.byteLength - (afterOffset - offset))
+					: data.byteLength;
+			if (unreadBytes >= rpcBudget) {
 				// Stopped at the budget: only peek the next row when eof is true
 				// or we hit the per-RPC cap (so CommandStoreClient knows whether
 				// to paginate), avoiding an extra row read on bounded live reads.

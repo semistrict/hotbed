@@ -387,6 +387,70 @@ function chunksNeedSettle(chunks: TimedOutputChunk[]): boolean {
 	return false;
 }
 
+function utf8LeadLength(b0: number): number {
+	if (b0 < 0x80) return 1;
+	if (b0 >= 0xc2 && b0 <= 0xdf) return 2;
+	if (b0 >= 0xe0 && b0 <= 0xef) return 3;
+	if (b0 >= 0xf0 && b0 <= 0xf4) return 4;
+	return 0;
+}
+
+function isValidUtf8Continuation(b0: number, pos: number, b: number): boolean {
+	if (pos === 1) {
+		if (b0 === 0xe0) return b >= 0xa0 && b <= 0xbf;
+		if (b0 === 0xed) return b >= 0x80 && b <= 0x9f;
+		if (b0 === 0xf0) return b >= 0x90 && b <= 0xbf;
+		if (b0 === 0xf4) return b >= 0x80 && b <= 0x8f;
+	}
+	return (b & 0xc0) === 0x80;
+}
+
+/**
+ * Returns a UTF-8-safe byte length for a page starting at byte 0 of `bytes`
+ * targeting `maxBytes` bytes (#16599).
+ *
+ * - Never splits a valid multi-byte UTF-8 sequence across page boundaries.
+ * - When `maxBytes` is smaller than a single valid 2–4 byte UTF-8 sequence at
+ *   offset 0 (e.g. `maxBytes = 2` on `€`), extends the page to complete that
+ *   single sequence if its continuation bytes are present in `bytes`,
+ *   guaranteeing cursor progress without U+FFFD corruption.
+ * - When `eof` is true and all remaining bytes fit in `limit`, returns `limit`
+ *   so genuinely truncated trailing bytes at EOF still flush and terminate.
+ */
+export function utf8SafePageLength(bytes: Uint8Array, maxBytes: number, eof: boolean): number {
+	if (bytes.byteLength === 0 || maxBytes <= 0) return 0;
+	const limit = Math.min(bytes.byteLength, maxBytes);
+	if (eof && limit === bytes.byteLength) return limit;
+
+	// An incomplete valid UTF-8 sequence ending at `limit` has 1..3 bytes, so
+	// its lead byte must lie within [limit - 3, limit - 1].
+	const scanFloor = Math.max(0, limit - 3);
+	for (let i = limit - 1; i >= scanFloor; i--) {
+		const b = bytes[i]!;
+		if ((b & 0xc0) === 0x80) continue;
+
+		const expected = utf8LeadLength(b);
+		const have = limit - i;
+		if (expected <= have) return limit;
+
+		for (let k = 1; k < have; k++) {
+			if (!isValidUtf8Continuation(b, k, bytes[i + k]!)) return limit;
+		}
+		// bytes[i..limit) is a valid incomplete UTF-8 prefix.
+		if (i > 0) return i;
+
+		// Incomplete sequence starts at byte 0 (maxBytes < expected): check any
+		// lookahead bytes in `bytes` past `limit`.
+		const checkTo = Math.min(bytes.byteLength, expected);
+		for (let k = have; k < checkTo; k++) {
+			if (!isValidUtf8Continuation(b, k, bytes[k]!)) return limit;
+		}
+		if (bytes.byteLength >= expected) return expected;
+		return eof ? limit : 0;
+	}
+	return limit;
+}
+
 /**
  * Streaming UTF-8 decoder matching Go's utf8.FullRune + utf8.DecodeRune
  * (board 14484): emits one U+FFFD per invalid byte rather than WHATWG
