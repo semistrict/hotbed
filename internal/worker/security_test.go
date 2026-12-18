@@ -3,12 +3,15 @@ package worker
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/semistrict/hotbed/internal/api"
 	"github.com/semistrict/hotbed/internal/baseimage"
@@ -659,6 +662,83 @@ func TestParseLSRemoteExactAndUnambiguous(t *testing.T) {
 	if _, err := parseLSRemote(sha1+"\trefs/heads/main\n"+sha2+"\trefs/heads/main\n", "https://example/repo.git", "refs/heads/main"); err == nil {
 		t.Fatal("parseLSRemote accepted ambiguous duplicate matches")
 	}
+}
+
+func TestRemoteHeadBoundsAttemptTimeoutAndRetriesTransientFailure(t *testing.T) {
+	sha := "1111111111111111111111111111111111111111"
+	repo := &pb.Repo{Id: ".hotbed", Url: "https://github.com/semistrict/.hotbed"}
+
+	t.Run("stalled attempt times out cleanly and succeeds on retry", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			attempts := 0
+			e := &Engine{
+				remoteHeadTimeout: 30 * time.Second,
+				remoteHeadBackoff: time.Second,
+				lsRemoteFn: func(ctx context.Context, url, ref string) (string, error) {
+					attempts++
+					if attempts == 1 {
+						<-ctx.Done()
+						return "", ctx.Err()
+					}
+					return sha + "\t" + ref + "\n", nil
+				},
+			}
+			start := time.Now()
+			got, err := e.remoteHead(t.Context(), repo)
+			if err != nil || got != sha {
+				t.Fatalf("remoteHead = (%q, %v), want (%q, nil)", got, err, sha)
+			}
+			if attempts != 2 {
+				t.Fatalf("attempts = %d, want 2", attempts)
+			}
+			if took := time.Since(start); took != 31*time.Second {
+				t.Fatalf("took = %s, want 31s (30s attempt timeout + 1s backoff)", took)
+			}
+		})
+	})
+
+	t.Run("auth failure returns immediately without retrying", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			attempts := 0
+			e := &Engine{
+				remoteHeadTimeout: 30 * time.Second,
+				remoteHeadBackoff: time.Second,
+				lsRemoteFn: func(context.Context, string, string) (string, error) {
+					attempts++
+					return "", errors.New("exit status 128: fatal: Authentication failed for 'https://github.com/semistrict/.hotbed/'")
+				},
+			}
+			_, err := e.remoteHead(t.Context(), repo)
+			if got := api.CodeOf(err); got != api.CodeNotAuthorized {
+				t.Fatalf("code = %q (%v), want %q", got, err, api.CodeNotAuthorized)
+			}
+			if attempts != 1 {
+				t.Fatalf("attempts = %d, want 1", attempts)
+			}
+		})
+	})
+
+	t.Run("parent cancellation stops without retrying", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			attempts := 0
+			e := &Engine{
+				remoteHeadTimeout: 30 * time.Second,
+				remoteHeadBackoff: time.Second,
+				lsRemoteFn: func(callCtx context.Context, _, _ string) (string, error) {
+					attempts++
+					return "", callCtx.Err()
+				},
+			}
+			if _, err := e.remoteHead(ctx, repo); err == nil {
+				t.Fatal("expected error for cancelled context")
+			}
+			if attempts != 1 {
+				t.Fatalf("attempts = %d, want 1", attempts)
+			}
+		})
+	})
 }
 
 // Finding #13: pre-existing loaded commands with legacy IDs (e.g. containing a

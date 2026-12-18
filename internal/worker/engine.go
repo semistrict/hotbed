@@ -268,7 +268,10 @@ type Engine struct {
 	containersConf string
 	// repoSteps is the steps each repo carries, by commit, and what this
 	// node last read of each project's setup (repo_steps.go).
-	repoSteps repoStepsCache
+	repoSteps         repoStepsCache
+	remoteHeadTimeout time.Duration
+	remoteHeadBackoff time.Duration
+	lsRemoteFn        func(ctx context.Context, url, ref string) (string, error)
 	// host runs commands on the host; guest, when the node has a
 	// WorkspaceRuntime, runs them in VMs; native, when enabled (macOS workers),
 	// runs host-runtime commands natively on the host OS (executorFor).

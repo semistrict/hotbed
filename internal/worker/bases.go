@@ -298,7 +298,15 @@ func parseLSRemote(out, url, ref string) (string, error) {
 	return commit, nil
 }
 
+const (
+	defaultRemoteHeadTimeout = 30 * time.Second
+	defaultRemoteHeadBackoff = time.Second
+)
+
 // remoteHead asks the remote for the commit the repo's branch is at.
+// Each attempt is bounded so a blackholed TCP SYN does not stall for
+// libcurl's 300s default connect timeout before retrying once on transient
+// transport failures.
 func (e *Engine) remoteHead(ctx context.Context, r *pb.Repo) (string, error) {
 	if err := e.validateRepoURL(r.Url); err != nil {
 		return "", api.Errorf(api.CodeInvalidArgs, "invalid repo URL for %s: %v", r.Id, err)
@@ -310,8 +318,32 @@ func (e *Engine) remoteHead(ctx context.Context, r *pb.Repo) (string, error) {
 	if r.Branch != "" {
 		ref = "refs/heads/" + r.Branch
 	}
-	out, err := e.git("").Run(ctx, "ls-remote", "--", r.Url, ref)
-	if err != nil {
+	attemptTimeout := e.remoteHeadTimeout
+	if attemptTimeout <= 0 {
+		attemptTimeout = defaultRemoteHeadTimeout
+	}
+	backoff := e.remoteHeadBackoff
+	if backoff <= 0 {
+		backoff = defaultRemoteHeadBackoff
+	}
+	lsRemote := e.lsRemoteFn
+	if lsRemote == nil {
+		lsRemote = func(callCtx context.Context, url, ref string) (string, error) {
+			return e.git("").Run(callCtx, "ls-remote", "--", url, ref)
+		}
+	}
+
+	var (
+		out string
+		err error
+	)
+	for attempt := 0; attempt < 2; attempt++ {
+		callCtx, cancel := context.WithTimeout(ctx, attemptTimeout)
+		out, err = lsRemote(callCtx, r.Url, ref)
+		cancel()
+		if err == nil {
+			return parseLSRemote(out, r.Url, ref)
+		}
 		if reason, ok := gitauth.ExtractError(err); ok {
 			return "", api.Errorf(api.CodeNotAuthorized, "cannot authenticate %s (%s): %s", r.Id, r.Url, reason).
 				WithSuggestion("configure centralized git credentials on the controller: hotbed auth login (or gh auth token | hotbed auth set github --token-file -)")
@@ -320,10 +352,20 @@ func (e *Engine) remoteHead(ctx context.Context, r *pb.Repo) (string, error) {
 			return "", api.Errorf(api.CodeNotAuthorized, "remote rejected git credentials for %s (%s): %v", r.Id, r.Url, err).
 				WithSuggestion("update centralized git credentials on the controller with: hotbed auth login (or hotbed auth set)")
 		}
-		return "", (&api.Error{Code: api.CodeRepoUnreachable, Message: fmt.Sprintf("cannot read %s's remote: %v", r.Id, err), Retryable: true}).
-			WithSuggestion("check the repo's URL (hotbed repo ls) and that this node can reach it; retry once it can")
+		if attempt == 1 || ctx.Err() != nil {
+			break
+		}
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			err = ctx.Err()
+			attempt = 2
+		case <-timer.C:
+		}
 	}
-	return parseLSRemote(out, r.Url, ref)
+	return "", (&api.Error{Code: api.CodeRepoUnreachable, Message: fmt.Sprintf("cannot read %s's remote: %v", r.Id, err), Retryable: true}).
+		WithSuggestion("check the repo's URL (hotbed repo ls) and that this node can reach it; retry once it can")
 }
 
 // startFreshen makes generation gen's volume, as a fork of prev (the newest
@@ -1020,7 +1062,12 @@ func short(commit string) string {
 
 // git runs git as the commands' user, in dir.
 func (e *Engine) git(dir string) gitops.Git {
-	env := []string{"HOME=" + e.home, "GIT_TERMINAL_PROMPT=0"}
+	env := []string{
+		"HOME=" + e.home,
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_HTTP_LOW_SPEED_LIMIT=1000",
+		"GIT_HTTP_LOW_SPEED_TIME=60",
+	}
 	if e.gitAuth != nil {
 		env = append(env, e.gitAuth.HostEnv()...)
 	}
