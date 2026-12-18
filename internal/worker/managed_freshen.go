@@ -365,6 +365,9 @@ func (e *Engine) beginManagedBase(spec managedFreshenSpec) *preparingBase {
 	now := e.nowMs()
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.closing {
+		return nil
+	}
 	rtKind := cmp.Or(spec.Runtime, cladefsBaseRuntimeKind(spec.BaseID))
 	b := &pb.Base{
 		Id:            spec.BaseID,

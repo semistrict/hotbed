@@ -938,6 +938,67 @@ func TestTwoWorkspacesWaitingForOneBaseRideOutARestart(t *testing.T) {
 	r.wantReady("wsb", baseID)
 }
 
+// Regression test for #17899: once shutdown begins (e.closing or a cancelled
+// context), neither beginManagedBase nor buildProjectBase may overwrite an
+// in-flight building base record, otherwise the restarted worker drops the
+// resumable build and reaps its live build VM as an orphan.
+func TestShutdownNeverClobbersLiveBaseBuildRecord(t *testing.T) {
+	r := newRestartRig(t)
+	p := stepProject()
+	r.createVMWorkspace("wsa", p, "")
+	baseID, freshen := r.freshening(p)
+
+	// 1. Calling buildProjectBase with an already-stopping context must return
+	// errWorkerStopping before calling beginManagedBase.
+	stopCtx, stopCancel := context.WithCancelCause(context.Background())
+	stopCancel(errWorkerStopping)
+	beginCalled := false
+	_, err := r.vmb.buildProjectBase(
+		stopCtx, p, map[string]string{}, baseimage.Spec{}, nil, r.vmb.baseKeyFor(baseimage.Spec{}),
+		nil, nil,
+		func(spec managedFreshenSpec) *preparingBase {
+			beginCalled = true
+			return r.eng.beginManagedBase(spec)
+		},
+		basePlan{baseID: baseID, recipe: "r1", required: true},
+	)
+	if !errors.Is(err, errWorkerStopping) {
+		t.Fatalf("buildProjectBase(stopping ctx) err = %v, want errWorkerStopping", err)
+	}
+	if beginCalled {
+		t.Fatal("buildProjectBase called beginManagedBase despite already-cancelled context")
+	}
+
+	// 2. beginManagedBase itself must refuse to clobber e.bases[baseID] once
+	// Engine.Close has marked e.closing.
+	r.eng.mu.Lock()
+	r.eng.closing = true
+	r.eng.mu.Unlock()
+	if prep := r.eng.beginManagedBase(managedFreshenSpec{
+		Project: p, BaseID: baseID, Recipe: "r1", Runtime: runtime.KindVM,
+	}); prep != nil {
+		t.Fatalf("beginManagedBase while e.closing = %+v, want nil", prep)
+	}
+	r.eng.mu.Lock()
+	b := r.eng.bases[baseID]
+	r.eng.closing = false
+	r.eng.mu.Unlock()
+	if b == nil || b.State != building || b.Command != freshen {
+		t.Fatalf("live base record after closing beginManagedBase = %+v, want building with command %s", b, freshen)
+	}
+
+	// 3. ctxLock.tryLockContext must refuse an already-cancelled context and
+	// leave the lock unlocked.
+	var l ctxLock
+	if locked, lerr := l.tryLockContext(stopCtx); locked || !errors.Is(lerr, errWorkerStopping) {
+		t.Fatalf("tryLockContext(stopping ctx) = (%v, %v), want (false, errWorkerStopping)", locked, lerr)
+	}
+	if locked, lerr := l.tryLockContext(context.Background()); !locked || lerr != nil {
+		t.Fatalf("tryLockContext(live ctx) after cancelled attempt = (%v, %v), want (true, nil)", locked, lerr)
+	}
+	l.Unlock()
+}
+
 // A resumed build the project does not need (optional) is a background
 // freshen still: a build the project needs cancels it, as before the
 // restart, rather than wait behind it.

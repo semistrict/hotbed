@@ -982,6 +982,9 @@ func (c *cladefsCore) buildProjectBase(
 	begin func(managedFreshenSpec) *preparingBase,
 	plan basePlan,
 ) (builtBase, error) {
+	if ctx.Err() != nil {
+		return builtBase{}, context.Cause(ctx)
+	}
 	baseID, prevBase := plan.baseID, plan.prev
 	fromLabel, fromBaseID := baseKey, ""
 	if prevBase != nil {

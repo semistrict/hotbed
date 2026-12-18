@@ -245,13 +245,24 @@ func (l *ctxLock) Lock() {
 	l.ch <- struct{}{}
 }
 
-func (l *ctxLock) TryLock() bool {
+// tryLockContext acquires l without blocking unless ctx is already done.
+// Unlike checking ctx.Err() before a bare TryLock, it re-checks ctx.Err()
+// after acquiring l so a concurrent cancellation cannot enter the critical
+// section with a cancelled context (#17899).
+func (l *ctxLock) tryLockContext(ctx context.Context) (bool, error) {
 	l.init()
+	if ctx.Err() != nil {
+		return false, context.Cause(ctx)
+	}
 	select {
 	case l.ch <- struct{}{}:
-		return true
+		if ctx.Err() != nil {
+			<-l.ch
+			return false, context.Cause(ctx)
+		}
+		return true, nil
 	default:
-		return false
+		return false, nil
 	}
 }
 
@@ -809,10 +820,11 @@ func (h *heldBases) withBaseLock(ctx context.Context, r baseRequest, run func(co
 		defer leave()
 	}
 	lock := h.lock(name)
-	if ctx.Err() != nil {
-		return ensureBaseResult{}, context.Cause(ctx)
+	locked, lockErr := lock.tryLockContext(ctx)
+	if lockErr != nil {
+		return ensureBaseResult{}, lockErr
 	}
-	if !lock.TryLock() {
+	if !locked {
 		// Link a waiting workspace to the in-flight base build right away so
 		// WatchWorkspace/Cockpit shows live freshen progress and queue reasons
 		// instead of a static "preparing Firecracker VM base" (board 16730).
