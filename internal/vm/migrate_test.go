@@ -28,16 +28,21 @@ type fakeMemMigrator struct {
 	}
 	served  []string
 	deleted []string
+	onServe func(cellID, socketPath string, deadline time.Duration) error
 }
 
 func (f *fakeMemMigrator) CreateMemoryCell(_ context.Context, _ uint64) (string, error) {
 	return "1/77", nil
 }
 
-func (f *fakeMemMigrator) ServeMemoryCell(_ context.Context, cellID, socketPath string, _ time.Duration) error {
+func (f *fakeMemMigrator) ServeMemoryCell(_ context.Context, cellID, socketPath string, deadline time.Duration) error {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.served = append(f.served, cellID+"@"+socketPath)
+	hook := f.onServe
+	f.mu.Unlock()
+	if hook != nil {
+		return hook(cellID, socketPath, deadline)
+	}
 	return nil
 }
 

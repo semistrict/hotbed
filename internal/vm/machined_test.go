@@ -656,3 +656,82 @@ func TestGuestKVMReloadWaitsForLegacyBoots(t *testing.T) {
 		t.Fatal("advertised after disabling nesting")
 	}
 }
+
+func TestMachinedBootServesFreshMemorySocketAfterStopAndOnRetries(t *testing.T) {
+	origBackoff := startCellBusyInitialBackoff
+	startCellBusyInitialBackoff = 5 * time.Millisecond
+	t.Cleanup(func() { startCellBusyInitialBackoff = origBackoff })
+
+	extDir := t.TempDir()
+	kernelPath := filepath.Join(extDir, "vmlinux")
+	guestdPath := filepath.Join(extDir, "hotbed-guestd")
+	if err := os.WriteFile(kernelPath, []byte("fake-kernel"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(guestdPath, []byte("fake-guestd"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	fc := newFakeMachinedClient()
+	var servedDeadlines []time.Duration
+	var sawDeleteBeforeFirstServe bool
+	mem := &fakeMemMigrator{}
+	mem.onServe = func(_, _ string, deadline time.Duration) error {
+		servedDeadlines = append(servedDeadlines, deadline)
+		if len(servedDeadlines) == 1 {
+			fc.mu.Lock()
+			sawDeleteBeforeFirstServe = len(fc.deleteReqs) > 0
+			fc.mu.Unlock()
+		}
+		return nil
+	}
+	fc.startErrFn = func(attempt int) error {
+		switch attempt {
+		case 1:
+			return status.Error(codes.FailedPrecondition, "inspecting root cell 0/1: Errno(EBUSY)")
+		case 2:
+			return status.Error(codes.NotFound, "memory_backend_socket /run/machined/mem-ws-1234.sock not found")
+		default:
+			return nil
+		}
+	}
+
+	vmm := NewMachined(fc, t.TempDir(), WithMachinedGOOS("linux"), WithMachinedMemoryCells(mem, t.TempDir()))
+	vmDir := t.TempDir()
+	t.Cleanup(func() { vmm.stopConsole("hotbed-vm-prmwromc") })
+	m := Machine{
+		ID:         "prmwromc",
+		Unit:       "hotbed-vm-prmwromc",
+		Dir:        vmDir,
+		ConsoleLog: filepath.Join(vmDir, "console.log"),
+	}
+	booted, err := vmm.Boot(t.Context(), m, LaunchSpec{
+		ID:           m.ID,
+		CellHostPath: "0/9",
+		VCPUs:        4,
+		MemMiB:       2048,
+	}, Config{KernelPath: kernelPath, GuestdBin: guestdPath})
+	if err != nil {
+		t.Fatalf("Boot: %v", err)
+	}
+	if !sawDeleteBeforeFirstServe {
+		t.Fatal("Boot called ServeMemoryCell before deleting old machine")
+	}
+	if len(servedDeadlines) != 3 {
+		t.Fatalf("ServeMemoryCell calls = %d, want 3 (fresh one-shot socket per attempt)", len(servedDeadlines))
+	}
+	for i, d := range servedDeadlines {
+		if d < 5*time.Minute {
+			t.Errorf("attempt %d connect deadline = %v, want >= 5m", i+1, d)
+		}
+	}
+	s1 := fc.createReqs[0].GetSpec().GetMemoryBackendSocket()
+	s2 := fc.createReqs[1].GetSpec().GetMemoryBackendSocket()
+	s3 := fc.createReqs[2].GetSpec().GetMemoryBackendSocket()
+	if s1 == "" || s2 == "" || s3 == "" || s1 == s2 || s2 == s3 || s1 == s3 {
+		t.Fatalf("expected distinct fresh memory sockets across retries, got %q, %q, %q", s1, s2, s3)
+	}
+	if booted.MemoryBackendSock != s3 {
+		t.Fatalf("booted.MemoryBackendSock = %q, want final attempt socket %q", booted.MemoryBackendSock, s3)
+	}
+}

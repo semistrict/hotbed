@@ -24,6 +24,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/semistrict/hotbed/internal/cladefs"
 	"github.com/semistrict/hotbed/internal/guestd"
@@ -61,7 +62,14 @@ func MaxMachinedDiskBytesForOS(goos string) uint64 {
 	return MaxLinuxMachinedDiskBytes
 }
 
-const memoryBackendConnectDeadline = 15 * time.Second
+// memoryBackendConnectDeadline is cladefsd's crash-leak safety net if the
+// worker dies (SIGKILL) between ServeMemoryCell and Firecracker connecting to
+// memSock. On any normal error or stop, Hotbed immediately wakes and removes
+// the socket via wakeAndRemoveMemorySock. Keep it generous (5m) so slow
+// StartMachine setup under host memory pressure (staging kernel/initrd,
+// cell_capacity, serve_vm_cells) cannot expire the socket before Firecracker
+// connects (#19079).
+const memoryBackendConnectDeadline = 5 * time.Minute
 
 // Transient cell-busy retry budgets after a prior VM stops while cladefsd
 // finishes releasing the cell session (var so unit tests can shorten them).
@@ -90,6 +98,13 @@ func isStartMachineCellBusy(err error) bool {
 	}
 	msg := err.Error()
 	return strings.Contains(msg, "EBUSY") || strings.Contains(msg, "errno 16")
+}
+
+// isStartMachineMemorySocketGone reports whether StartMachine failed because
+// the one-shot ServeMemory socket vanished before machined staged it into the
+// jail (e.g. expired under heavy host pressure or consumed by a prior attempt).
+func isStartMachineMemorySocketGone(err error) bool {
+	return status.Code(err) == codes.NotFound && strings.Contains(err.Error(), "memory_backend_socket")
 }
 
 // MachinedOption configures optional Machined VMM behavior.
@@ -220,9 +235,18 @@ func (d *Machined) Boot(ctx context.Context, m Machine, spec LaunchSpec, cfg Con
 		memMiB = min(memMiB, MaxFirecrackerMemMiB)
 	}
 
+	// A machine of this name machined still has stopped (a worker that died
+	// before deleting it): its VM is gone, so delete it BEFORE creating or
+	// serving the ephemeral memory cell so slow teardown never burns
+	// memoryBackendConnectDeadline (#19079).
+	if err := d.Stop(ctx, m.Unit); err != nil {
+		return Booted{}, fmt.Errorf("vm %s: remove its old machine: %w", m.ID, err)
+	}
+
 	var memCell, memSock string
 	freeMem := func() {
 		wakeAndRemoveMemorySock(memSock)
+		memSock = ""
 		if memCell != "" {
 			cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			d.deleteMemoryCell(cctx, m.ID, memCell)
@@ -233,12 +257,6 @@ func (d *Machined) Boot(ctx context.Context, m Machine, spec LaunchSpec, cfg Con
 		memCell, err = d.memCells.CreateMemoryCell(ctx, uint64(memMiB)<<20)
 		if err != nil {
 			return Booted{}, fmt.Errorf("vm %s: create ephemeral memory cell: %w", m.ID, err)
-		}
-		memSock = memoryBackendSocketPath(d.memSockDir, m.ID)
-		_ = os.Remove(memSock)
-		if err := d.memCells.ServeMemoryCell(ctx, memCell, memSock, memoryBackendConnectDeadline); err != nil {
-			freeMem()
-			return Booted{}, fmt.Errorf("vm %s: serve memory cell %s: %w", m.ID, memCell, err)
 		}
 	}
 
@@ -258,12 +276,11 @@ func (d *Machined) Boot(ctx context.Context, m Machine, spec LaunchSpec, cfg Con
 			Initramfs:   initramfs,
 			CommandLine: strings.Join(machinedBootArgsForOS(cfg, spec, goos, vcpus), " "),
 		},
-		Root:                &machinedv1.Cell{Tenant: tenant, Cell: cell},
-		VsockListenPorts:    guestd.HostBridgePorts(),
-		Labels:              map[string]string{"hotbed-vm": m.ID},
-		RootDaxWindowBytes:  daxWindow,
-		Balloon:             true,
-		MemoryBackendSocket: memSock,
+		Root:             &machinedv1.Cell{Tenant: tenant, Cell: cell},
+		VsockListenPorts: guestd.HostBridgePorts(),
+		Labels:           map[string]string{"hotbed-vm": m.ID},
+		RootDaxWindowBytes: daxWindow,
+		Balloon:          true,
 		// Linux needs a machined build supporting bounded nesting.
 		NestedVirtualization: cfg.requiresNestedVirtualization(goos, runtime.GOARCH),
 	}
@@ -276,17 +293,38 @@ func (d *Machined) Boot(ctx context.Context, m Machine, spec LaunchSpec, cfg Con
 		machine.Network = machinedDefaultNetwork()
 	}
 
-	// A machine of this name machined still has stopped (a worker that died
-	// before deleting it): its VM is gone, so it is deleted and made again.
-	if err := d.Stop(ctx, m.Unit); err != nil {
-		freeMem()
-		return Booted{}, fmt.Errorf("vm %s: remove its old machine: %w", m.ID, err)
-	}
 	var started *machinedv1.StartMachineResponse
 	deadline := time.Now().Add(startCellBusyTimeout)
 	backoff := startCellBusyInitialBackoff
+	sockGoneRetries := 0
 	for attempt := 1; ; attempt++ {
-		if _, err := d.client.CreateMachine(ctx, &machinedv1.CreateMachineRequest{Name: m.Unit, Spec: machine}); err != nil {
+		// Serve a fresh one-shot memory backend socket per attempt so an EBUSY
+		// retry or slow StartMachine never reuses a consumed or expired socket
+		// (#19079).
+		if memCell != "" {
+			memSock = memoryBackendSocketPath(d.memSockDir, m.ID)
+			_ = os.Remove(memSock)
+			if err := d.memCells.ServeMemoryCell(ctx, memCell, memSock, memoryBackendConnectDeadline); err != nil {
+				wakeAndRemoveMemorySock(memSock)
+				memSock = ""
+				if isStartMachineCellBusy(err) && !time.Now().After(deadline) {
+					slog.Warn("machined: memory cell busy on ServeMemoryCell; retrying", "vm", m.ID, "attempt", attempt, "backoff", backoff, "err", err)
+					select {
+					case <-ctx.Done():
+						freeMem()
+						return Booted{}, fmt.Errorf("vm %s: serve memory cell %s: %w", m.ID, memCell, ctx.Err())
+					case <-time.After(backoff):
+						backoff = min(backoff*2, time.Second)
+						continue
+					}
+				}
+				freeMem()
+				return Booted{}, fmt.Errorf("vm %s: serve memory cell %s: %w", m.ID, memCell, err)
+			}
+		}
+		attemptSpec := proto.CloneOf(machine)
+		attemptSpec.MemoryBackendSocket = memSock
+		if _, err := d.client.CreateMachine(ctx, &machinedv1.CreateMachineRequest{Name: m.Unit, Spec: attemptSpec}); err != nil {
 			freeMem()
 			return Booted{}, fmt.Errorf("vm %s: create machine: %w", m.ID, err)
 		}
@@ -298,15 +336,28 @@ func (d *Machined) Boot(ctx context.Context, m Machine, spec LaunchSpec, cfg Con
 		if derr := d.Stop(context.WithoutCancel(ctx), m.Unit); derr != nil {
 			slog.Error("delete a machine that failed to start", "vm", m.ID, "err", derr)
 		}
-		if !isStartMachineCellBusy(err) {
+		wakeAndRemoveMemorySock(memSock)
+		memSock = ""
+		busy := isStartMachineCellBusy(err)
+		sockGone := memCell != "" && isStartMachineMemorySocketGone(err)
+		if !busy && !sockGone {
 			freeMem()
 			return Booted{}, fmt.Errorf("vm %s: start machine: %w", m.ID, err)
 		}
-		if time.Now().After(deadline) {
+		if busy && time.Now().After(deadline) {
 			freeMem()
 			return Booted{}, fmt.Errorf("vm %s: start machine: %w: %w", m.ID, ErrCellBusy, err)
 		}
-		slog.Warn("machined: root cell busy on StartMachine; retrying", "vm", m.ID, "attempt", attempt, "backoff", backoff, "err", err)
+		if sockGone {
+			sockGoneRetries++
+			if sockGoneRetries > 2 {
+				freeMem()
+				return Booted{}, fmt.Errorf("vm %s: start machine: %w", m.ID, err)
+			}
+			slog.Warn("machined: memory backend socket missing on StartMachine; re-serving and retrying", "vm", m.ID, "attempt", attempt, "backoff", backoff, "err", err)
+		} else {
+			slog.Warn("machined: root cell busy on StartMachine; retrying", "vm", m.ID, "attempt", attempt, "backoff", backoff, "err", err)
+		}
 		select {
 		case <-ctx.Done():
 			freeMem()
@@ -753,19 +804,9 @@ func (d *Machined) RestoreMigrated(ctx context.Context, m Machine, spec RestoreS
 		}
 	}
 
-	var err error
-	memCell, err = memMig.ForkMemoryVersion(ctx, spec.MemTenant, spec.MemCell, spec.MemVersion)
-	if err != nil {
-		freeResources()
-		return Booted{}, fmt.Errorf("vm %s: fork memory version %d/%d@%d: %w", m.ID, spec.MemTenant, spec.MemCell, spec.MemVersion, err)
-	}
-	memSock = memoryBackendSocketPath(d.memSockDir, m.ID)
-	_ = os.Remove(memSock)
-	if err := memMig.ServeMemoryCell(ctx, memCell, memSock, memoryBackendConnectDeadline); err != nil {
-		freeResources()
-		return Booted{}, fmt.Errorf("vm %s: serve forked memory cell %s: %w", m.ID, memCell, err)
-	}
-
+	// Stage snapshot files and stop any prior machine BEFORE serving the
+	// one-shot memory backend socket so disk writes or teardown never burn
+	// memoryBackendConnectDeadline (#19079).
 	statePath = migrationStatePath(d.memSockDir, m.Dir, m.ID, "restore")
 	stateBytes, metaBytes := unpackMachinedSnapshot(spec.VMStateBytes)
 	if err := os.WriteFile(statePath, stateBytes, 0o644); err != nil {
@@ -782,6 +823,19 @@ func (d *Machined) RestoreMigrated(ctx context.Context, m Machine, spec RestoreS
 	if err := d.Stop(ctx, m.Unit); err != nil {
 		freeResources()
 		return Booted{}, fmt.Errorf("vm %s: remove old machine before restore: %w", m.ID, err)
+	}
+
+	var err error
+	memCell, err = memMig.ForkMemoryVersion(ctx, spec.MemTenant, spec.MemCell, spec.MemVersion)
+	if err != nil {
+		freeResources()
+		return Booted{}, fmt.Errorf("vm %s: fork memory version %d/%d@%d: %w", m.ID, spec.MemTenant, spec.MemCell, spec.MemVersion, err)
+	}
+	memSock = memoryBackendSocketPath(d.memSockDir, m.ID)
+	_ = os.Remove(memSock)
+	if err := memMig.ServeMemoryCell(ctx, memCell, memSock, memoryBackendConnectDeadline); err != nil {
+		freeResources()
+		return Booted{}, fmt.Errorf("vm %s: serve forked memory cell %s: %w", m.ID, memCell, err)
 	}
 
 	req := &machinedv1.RestoreMachineRequest{
