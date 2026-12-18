@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/coder/websocket"
@@ -953,64 +954,66 @@ func memoryNotice(id int32, rev int64, slug, project, summary, event string, sup
 }
 
 func TestBridgeNotifiesRunningThreadsForMemoriesAndSkipsNonRunning(t *testing.T) {
-	t3 := newFakeT3()
-	t3.setState("t-running", ThreadState{Exists: true, Status: "running", ActiveRunID: "run-1"})
-	t3.setState("t-waiting-bg", ThreadState{Exists: true, Status: "waiting", PendingBackgroundTasks: 2})
-	t3.setState("t-idle", ThreadState{Exists: true, Status: "completed"})
-	t3.setState("t-archived", ThreadState{Exists: true, Status: "running", ActiveRunID: "run-2", Archived: true})
-	t3.setState("t-settled", ThreadState{Exists: true, Status: "running", ActiveRunID: "run-3", Settled: true})
-	// t-remote is not registered -> Exists: false.
+	synctest.Test(t, func(t *testing.T) {
+		t3 := newFakeT3()
+		t3.setState("t-running", ThreadState{Exists: true, Status: "running", ActiveRunID: "run-1"})
+		t3.setState("t-waiting-bg", ThreadState{Exists: true, Status: "waiting", PendingBackgroundTasks: 2})
+		t3.setState("t-idle", ThreadState{Exists: true, Status: "completed"})
+		t3.setState("t-archived", ThreadState{Exists: true, Status: "running", ActiveRunID: "run-2", Archived: true})
+		t3.setState("t-settled", ThreadState{Exists: true, Status: "running", ActiveRunID: "run-3", Settled: true})
+		// t-remote is not registered -> Exists: false.
 
-	store := &StateStore{Path: filepath.Join(t.TempDir(), "mem-state.json")}
-	b, ctx, _ := startTestBridge(t, Config{
-		T3:           t3,
-		State:        store,
-		Debounce:     25 * time.Millisecond,
-		PollInterval: 15 * time.Millisecond,
-	})
+		store := &StateStore{Path: filepath.Join(t.TempDir(), "mem-state.json")}
+		b, ctx, _ := startTestBridge(t, Config{
+			T3:           t3,
+			State:        store,
+			Debounce:     25 * time.Millisecond,
+			PollInterval: 15 * time.Millisecond,
+		})
 
-	b.Enqueue(ctx, Event{Kind: EventSnapshot})
-	b.Enqueue(ctx, Event{
-		Kind: EventMemory,
-		Memory: memoryNotice(
-			90, 1, "no-mac-tests", "", "Never run tests in the Mac shell.", "created", []int32{12},
-			&pb.MemoryBridgeTarget{T3CodeThreadId: "t-running", Ref: "no-mac-tests"},
-			&pb.MemoryBridgeTarget{T3CodeThreadId: "t-waiting-bg", Ref: "global/no-mac-tests"},
-			&pb.MemoryBridgeTarget{T3CodeThreadId: "t-idle", Ref: "no-mac-tests"},
-			&pb.MemoryBridgeTarget{T3CodeThreadId: "t-archived", Ref: "no-mac-tests"},
-			&pb.MemoryBridgeTarget{T3CodeThreadId: "t-settled", Ref: "no-mac-tests"},
-			&pb.MemoryBridgeTarget{T3CodeThreadId: "t-remote", Ref: "no-mac-tests"},
-		),
-	})
+		b.Enqueue(ctx, Event{Kind: EventSnapshot})
+		b.Enqueue(ctx, Event{
+			Kind: EventMemory,
+			Memory: memoryNotice(
+				90, 1, "no-mac-tests", "", "Never run tests in the Mac shell.", "created", []int32{12},
+				&pb.MemoryBridgeTarget{T3CodeThreadId: "t-running", Ref: "no-mac-tests"},
+				&pb.MemoryBridgeTarget{T3CodeThreadId: "t-waiting-bg", Ref: "global/no-mac-tests"},
+				&pb.MemoryBridgeTarget{T3CodeThreadId: "t-idle", Ref: "no-mac-tests"},
+				&pb.MemoryBridgeTarget{T3CodeThreadId: "t-archived", Ref: "no-mac-tests"},
+				&pb.MemoryBridgeTarget{T3CodeThreadId: "t-settled", Ref: "no-mac-tests"},
+				&pb.MemoryBridgeTarget{T3CodeThreadId: "t-remote", Ref: "no-mac-tests"},
+			),
+		})
 
-	got := map[string]string{}
-	for range 2 {
-		w := waitSent(t, t3, 2*time.Second)
-		got[w.ThreadID] = w.Message
-	}
-	assertNoSent(t, t3, 150*time.Millisecond)
+		got := map[string]string{}
+		for range 2 {
+			w := waitSent(t, t3, 2*time.Second)
+			got[w.ThreadID] = w.Message
+		}
+		assertNoSent(t, t3, 150*time.Millisecond)
 
-	if msg, ok := got["t-running"]; !ok {
-		t.Fatalf("expected t-running to be notified; got %v", got)
-	} else {
-		for _, want := range []string{
-			"A new memory was added",
-			"`no-mac-tests`",
-			"(global, #90, supersedes #12)",
-			"Never run tests in the Mac shell.",
-			"`hotbed memory get no-mac-tests`",
-		} {
-			if !strings.Contains(msg, want) {
-				t.Errorf("t-running message missing %q:\n%s", want, msg)
+		if msg, ok := got["t-running"]; !ok {
+			t.Fatalf("expected t-running to be notified; got %v", got)
+		} else {
+			for _, want := range []string{
+				"A new memory was added",
+				"`no-mac-tests`",
+				"(global, #90, supersedes #12)",
+				"Never run tests in the Mac shell.",
+				"`hotbed memory get no-mac-tests`",
+			} {
+				if !strings.Contains(msg, want) {
+					t.Errorf("t-running message missing %q:\n%s", want, msg)
+				}
 			}
 		}
-	}
 
-	if msg, ok := got["t-waiting-bg"]; !ok {
-		t.Fatalf("expected t-waiting-bg to be notified; got %v", got)
-	} else if !strings.Contains(msg, "`hotbed memory get global/no-mac-tests`") {
-		t.Errorf("t-waiting-bg message missing qualified ref:\n%s", msg)
-	}
+		if msg, ok := got["t-waiting-bg"]; !ok {
+			t.Fatalf("expected t-waiting-bg to be notified; got %v", got)
+		} else if !strings.Contains(msg, "`hotbed memory get global/no-mac-tests`") {
+			t.Errorf("t-waiting-bg message missing qualified ref:\n%s", msg)
+		}
+	})
 }
 
 func TestBridgeMemoryCoalescesAndDeduplicatesAcrossRestart(t *testing.T) {
@@ -1107,49 +1110,51 @@ func TestBridgeMemoryCoalescesAndDeduplicatesAcrossRestart(t *testing.T) {
 }
 
 func TestBridgeMemoryAndQuestionCoexistOnBusyThread(t *testing.T) {
-	t3 := newFakeT3()
-	t3.setState("t-both", ThreadState{Exists: true, Status: "running", ActiveRunID: "run-both"})
-	store := &StateStore{Path: filepath.Join(t.TempDir(), "both-state.json")}
+	synctest.Test(t, func(t *testing.T) {
+		t3 := newFakeT3()
+		t3.setState("t-both", ThreadState{Exists: true, Status: "running", ActiveRunID: "run-both"})
+		store := &StateStore{Path: filepath.Join(t.TempDir(), "both-state.json")}
 
-	b, ctx, _ := startTestBridge(t, Config{
-		T3:           t3,
-		State:        store,
-		Debounce:     25 * time.Millisecond,
-		PollInterval: 20 * time.Millisecond,
+		b, ctx, _ := startTestBridge(t, Config{
+			T3:           t3,
+			State:        store,
+			Debounce:     25 * time.Millisecond,
+			PollInterval: 20 * time.Millisecond,
+		})
+
+		b.Enqueue(ctx, Event{
+			Kind: EventSnapshot,
+			Questions: []*pb.Question{
+				answeredQ(88, 2, "t-both", "DB", "Use SQLite?", []string{"Yes"}, "", ""),
+			},
+		})
+		b.Enqueue(ctx, Event{
+			Kind: EventMemory,
+			Memory: memoryNotice(
+				105, 1, "hot-rule", "hotbed", "Check this right away.", "promoted", nil,
+				&pb.MemoryBridgeTarget{T3CodeThreadId: "t-both", Ref: "hot-rule"},
+			),
+		})
+
+		// Memory must be delivered while the thread is still running, without leaking the question.
+		w1 := waitSent(t, t3, 2*time.Second)
+		if !strings.Contains(w1.Message, "promoted to global") || !strings.Contains(w1.Message, "hot-rule") {
+			t.Fatalf("expected memory notice while busy, got:\n%s", w1.Message)
+		}
+		if strings.Contains(w1.Message, "#88") {
+			t.Fatalf("memory notice should not include question #88 while busy:\n%s", w1.Message)
+		}
+
+		// Question still waits for idle.
+		assertNoSent(t, t3, 100*time.Millisecond)
+		t3.setState("t-both", ThreadState{Exists: true, Status: "completed"})
+
+		w2 := waitSent(t, t3, 2*time.Second)
+		if !strings.Contains(w2.Message, "#88") || !strings.Contains(w2.Message, "hotbed question ack 88") {
+			t.Fatalf("expected question #88 after idle, got:\n%s", w2.Message)
+		}
+		assertNoSent(t, t3, 100*time.Millisecond)
 	})
-
-	b.Enqueue(ctx, Event{
-		Kind: EventSnapshot,
-		Questions: []*pb.Question{
-			answeredQ(88, 2, "t-both", "DB", "Use SQLite?", []string{"Yes"}, "", ""),
-		},
-	})
-	b.Enqueue(ctx, Event{
-		Kind: EventMemory,
-		Memory: memoryNotice(
-			105, 1, "hot-rule", "hotbed", "Check this right away.", "promoted", nil,
-			&pb.MemoryBridgeTarget{T3CodeThreadId: "t-both", Ref: "hot-rule"},
-		),
-	})
-
-	// Memory must be delivered while the thread is still running, without leaking the question.
-	w1 := waitSent(t, t3, 2*time.Second)
-	if !strings.Contains(w1.Message, "promoted to global") || !strings.Contains(w1.Message, "hot-rule") {
-		t.Fatalf("expected memory notice while busy, got:\n%s", w1.Message)
-	}
-	if strings.Contains(w1.Message, "#88") {
-		t.Fatalf("memory notice should not include question #88 while busy:\n%s", w1.Message)
-	}
-
-	// Question still waits for idle.
-	assertNoSent(t, t3, 100*time.Millisecond)
-	t3.setState("t-both", ThreadState{Exists: true, Status: "completed"})
-
-	w2 := waitSent(t, t3, 2*time.Second)
-	if !strings.Contains(w2.Message, "#88") || !strings.Contains(w2.Message, "hotbed question ack 88") {
-		t.Fatalf("expected question #88 after idle, got:\n%s", w2.Message)
-	}
-	assertNoSent(t, t3, 100*time.Millisecond)
 }
 
 func TestFormatMemoryMessage(t *testing.T) {
@@ -1231,57 +1236,241 @@ func TestFormatMemoryMessage(t *testing.T) {
 }
 
 func TestBridgeMemoryRevocationAndDebounceCancellation(t *testing.T) {
-	t3 := newFakeT3()
-	t3.setState("t-rev", ThreadState{Exists: true, Status: "running", ActiveRunID: "run-rev"})
-	store := &StateStore{Path: filepath.Join(t.TempDir(), "rev-state.json")}
+	synctest.Test(t, func(t *testing.T) {
+		t3 := newFakeT3()
+		t3.setState("t-rev", ThreadState{Exists: true, Status: "running", ActiveRunID: "run-rev"})
+		store := &StateStore{Path: filepath.Join(t.TempDir(), "rev-state.json")}
 
-	b, ctx, _ := startTestBridge(t, Config{
-		T3:           t3,
-		State:        store,
-		Debounce:     60 * time.Millisecond,
-		PollInterval: 15 * time.Millisecond,
-	})
-	b.Enqueue(ctx, Event{Kind: EventSnapshot})
+		b, ctx, _ := startTestBridge(t, Config{
+			T3:           t3,
+			State:        store,
+			Debounce:     60 * time.Millisecond,
+			PollInterval: 15 * time.Millisecond,
+		})
+		b.Enqueue(ctx, Event{Kind: EventSnapshot})
 
-	// 1. Add memory #200 at rev=1, let it deliver, then DELETE #200 at the SAME
-	// rev=1 (delete does not bump revision) -> deletion MUST still be delivered.
-	b.Enqueue(ctx, Event{
-		Kind: EventMemory,
-		Memory: memoryNotice(200, 1, "temp-rule", "", "Temporary workaround.", "created", nil,
-			&pb.MemoryBridgeTarget{T3CodeThreadId: "t-rev", Ref: "temp-rule"},
-		),
-	})
-	w1 := waitSent(t, t3, 2*time.Second)
-	if !strings.Contains(w1.Message, "A new memory was added") || !strings.Contains(w1.Message, "`temp-rule`") {
-		t.Fatalf("expected add notice, got:\n%s", w1.Message)
-	}
+		// 1. Add memory #200 at rev=1, let it deliver, then DELETE #200 at the SAME
+		// rev=1 (delete does not bump revision) -> deletion MUST still be delivered.
+		b.Enqueue(ctx, Event{
+			Kind: EventMemory,
+			Memory: memoryNotice(200, 1, "temp-rule", "", "Temporary workaround.", "created", nil,
+				&pb.MemoryBridgeTarget{T3CodeThreadId: "t-rev", Ref: "temp-rule"},
+			),
+		})
+		w1 := waitSent(t, t3, 2*time.Second)
+		if !strings.Contains(w1.Message, "A new memory was added") || !strings.Contains(w1.Message, "`temp-rule`") {
+			t.Fatalf("expected add notice, got:\n%s", w1.Message)
+		}
 
-	b.Enqueue(ctx, Event{
-		Kind: EventMemory,
-		Memory: memoryNotice(200, 1, "temp-rule", "", "Temporary workaround.", "deleted", nil,
-			&pb.MemoryBridgeTarget{T3CodeThreadId: "t-rev", Ref: "temp-rule"},
-		),
-	})
-	w2 := waitSent(t, t3, 2*time.Second)
-	if !strings.Contains(w2.Message, "was deleted (revoked)") || !strings.Contains(w2.Message, "Do not follow this memory anymore") {
-		t.Fatalf("expected delete revocation notice, got:\n%s", w2.Message)
-	}
+		b.Enqueue(ctx, Event{
+			Kind: EventMemory,
+			Memory: memoryNotice(200, 1, "temp-rule", "", "Temporary workaround.", "deleted", nil,
+				&pb.MemoryBridgeTarget{T3CodeThreadId: "t-rev", Ref: "temp-rule"},
+			),
+		})
+		w2 := waitSent(t, t3, 2*time.Second)
+		if !strings.Contains(w2.Message, "was deleted (revoked)") || !strings.Contains(w2.Message, "Do not follow this memory anymore") {
+			t.Fatalf("expected delete revocation notice, got:\n%s", w2.Message)
+		}
 
-	// 2. Create #201 then immediately archive #201 within the debounce window ->
-	// they cancel each other out cleanly (zero messages sent).
-	b.Enqueue(ctx, Event{
-		Kind: EventMemory,
-		Memory: memoryNotice(201, 1, "typo-rule", "", "Mistake.", "created", nil,
+		// 2. Create #201 then immediately archive #201 within the debounce window ->
+		// they cancel each other out cleanly (zero messages sent).
+		b.Enqueue(ctx, Event{
+			Kind: EventMemory,
+			Memory: memoryNotice(201, 1, "typo-rule", "", "Mistake.", "created", nil,
+				&pb.MemoryBridgeTarget{T3CodeThreadId: "t-rev", Ref: "typo-rule"},
+			),
+		})
+		time.Sleep(15 * time.Millisecond)
+		arch := memoryNotice(201, 2, "typo-rule", "", "Mistake.", "archived", nil,
 			&pb.MemoryBridgeTarget{T3CodeThreadId: "t-rev", Ref: "typo-rule"},
-		),
+		)
+		arch.Reason = "added by mistake"
+		b.Enqueue(ctx, Event{Kind: EventMemory, Memory: arch})
+		assertNoSent(t, t3, 150*time.Millisecond)
 	})
-	time.Sleep(15 * time.Millisecond)
-	arch := memoryNotice(201, 2, "typo-rule", "", "Mistake.", "archived", nil,
-		&pb.MemoryBridgeTarget{T3CodeThreadId: "t-rev", Ref: "typo-rule"},
-	)
-	arch.Reason = "added by mistake"
-	b.Enqueue(ctx, Event{Kind: EventMemory, Memory: arch})
-	assertNoSent(t, t3, 150*time.Millisecond)
+}
+
+func TestBridgeInFlightMemoryAndAgentDeliveriesNotCancelled(t *testing.T) {
+	t.Run("memory_revocation_while_create_in_flight", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			t3 := newFakeT3()
+			t3.setState("t-rev", ThreadState{Exists: true, Status: "running", ActiveRunID: "run-rev"})
+			t3.sendReturns = make(chan struct{})
+			store := &StateStore{Path: filepath.Join(t.TempDir(), "in-flight-mem.json")}
+
+			b, ctx, _ := startTestBridge(t, Config{
+				T3:           t3,
+				State:        store,
+				Debounce:     60 * time.Millisecond,
+				PollInterval: 15 * time.Millisecond,
+			})
+			b.Enqueue(ctx, Event{Kind: EventSnapshot})
+
+			b.Enqueue(ctx, Event{
+				Kind: EventMemory,
+				Memory: memoryNotice(200, 1, "temp-rule", "", "Temporary workaround.", "created", nil,
+					&pb.MemoryBridgeTarget{T3CodeThreadId: "t-rev", Ref: "temp-rule"},
+				),
+			})
+			w1 := waitSent(t, t3, 2*time.Second)
+			if !strings.Contains(w1.Message, "A new memory was added") {
+				t.Fatalf("expected add notice, got:\n%s", w1.Message)
+			}
+
+			// SendMessage for "created" is still in flight; an arriving revocation
+			// must NOT cancel against the already-dispatched create.
+			b.Enqueue(ctx, Event{
+				Kind: EventMemory,
+				Memory: memoryNotice(200, 1, "temp-rule", "", "Temporary workaround.", "deleted", nil,
+					&pb.MemoryBridgeTarget{T3CodeThreadId: "t-rev", Ref: "temp-rule"},
+				),
+			})
+			synctest.Wait()
+
+			close(t3.sendReturns)
+			w2 := waitSent(t, t3, 2*time.Second)
+			if !strings.Contains(w2.Message, "was deleted (revoked)") {
+				t.Fatalf("expected delete revocation notice after in-flight create, got:\n%s", w2.Message)
+			}
+			assertNoSent(t, t3, 150*time.Millisecond)
+		})
+	})
+
+	t.Run("agent_removal_while_create_in_flight", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			t3 := newFakeT3()
+			t3.setState("t-ag", ThreadState{Exists: true, Status: "running", ActiveRunID: "run-ag"})
+			t3.sendReturns = make(chan struct{})
+			store := &StateStore{Path: filepath.Join(t.TempDir(), "in-flight-agent.json")}
+
+			b, ctx, _ := startTestBridge(t, Config{
+				T3:           t3,
+				State:        store,
+				Debounce:     60 * time.Millisecond,
+				PollInterval: 15 * time.Millisecond,
+			})
+			b.Enqueue(ctx, Event{Kind: EventSnapshot})
+
+			ag := &pb.AgentIndexEntry{
+				Id:             7,
+				Revision:       1,
+				Slug:           "ops-bot",
+				Name:           "Ops Bot",
+				Project:        "hotbed",
+				Description:    "Handles ops.",
+				T3CodeThreadId: "t-other",
+				UpdatedAt:      1000,
+			}
+			b.Enqueue(ctx, Event{
+				Kind: EventAgent,
+				Agent: &pb.AgentBridgeNotice{
+					Agent:   ag,
+					Event:   "created",
+					Targets: []*pb.AgentBridgeTarget{{T3CodeThreadId: "t-ag"}},
+				},
+			})
+			w1 := waitSent(t, t3, 2*time.Second)
+			if !strings.Contains(w1.Message, "Ops Bot") {
+				t.Fatalf("expected agent create notice, got:\n%s", w1.Message)
+			}
+
+			// SendMessage for agent "created" is still in flight; an arriving removal
+			// must NOT cancel against the already-dispatched create.
+			b.Enqueue(ctx, Event{
+				Kind: EventAgent,
+				Agent: &pb.AgentBridgeNotice{
+					Agent:   ag,
+					Event:   "deleted",
+					Targets: []*pb.AgentBridgeTarget{{T3CodeThreadId: "t-ag"}},
+				},
+			})
+			synctest.Wait()
+
+			close(t3.sendReturns)
+			w2 := waitSent(t, t3, 2*time.Second)
+			if !strings.Contains(w2.Message, "ops-bot") || !strings.Contains(w2.Message, "no longer active") {
+				t.Fatalf("expected agent removal notice after in-flight create, got:\n%s", w2.Message)
+			}
+			assertNoSent(t, t3, 150*time.Millisecond)
+		})
+	})
+
+	t.Run("failed_memory_send_retries_after_error", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			t3 := newFakeT3()
+			t3.setState("t-retry", ThreadState{Exists: true, Status: "running", ActiveRunID: "run-retry"})
+			t3.setSendErr("t-retry", errors.New("t3 temporarily unavailable"))
+			store := &StateStore{Path: filepath.Join(t.TempDir(), "retry-mem.json")}
+
+			b, ctx, _ := startTestBridge(t, Config{
+				T3:           t3,
+				State:        store,
+				Debounce:     25 * time.Millisecond,
+				PollInterval: 15 * time.Millisecond,
+			})
+			b.Enqueue(ctx, Event{Kind: EventSnapshot})
+
+			b.Enqueue(ctx, Event{
+				Kind: EventMemory,
+				Memory: memoryNotice(202, 1, "retry-rule", "", "Must survive transient send failure.", "created", nil,
+					&pb.MemoryBridgeTarget{T3CodeThreadId: "t-retry", Ref: "retry-rule"},
+				),
+			})
+			// Let the first send attempt fail and enter backoff.
+			assertNoSent(t, t3, 40*time.Millisecond)
+
+			t3.setSendErr("t-retry", nil)
+			w := waitSent(t, t3, 2*time.Second)
+			if !strings.Contains(w.Message, "`retry-rule`") {
+				t.Fatalf("expected retried memory notice, got:\n%s", w.Message)
+			}
+			assertNoSent(t, t3, 150*time.Millisecond)
+		})
+	})
+
+	t.Run("failed_agent_send_retries_after_error", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			t3 := newFakeT3()
+			t3.setState("t-ag-retry", ThreadState{Exists: true, Status: "running", ActiveRunID: "run-ag-retry"})
+			t3.setSendErr("t-ag-retry", errors.New("t3 temporarily unavailable"))
+			store := &StateStore{Path: filepath.Join(t.TempDir(), "retry-agent.json")}
+
+			b, ctx, _ := startTestBridge(t, Config{
+				T3:           t3,
+				State:        store,
+				Debounce:     25 * time.Millisecond,
+				PollInterval: 15 * time.Millisecond,
+			})
+			b.Enqueue(ctx, Event{Kind: EventSnapshot})
+
+			b.Enqueue(ctx, Event{
+				Kind: EventAgent,
+				Agent: &pb.AgentBridgeNotice{
+					Agent: &pb.AgentIndexEntry{
+						Id:             8,
+						Revision:       1,
+						Slug:           "retry-bot",
+						Name:           "Retry Bot",
+						Project:        "hotbed",
+						Description:    "Retries cleanly.",
+						T3CodeThreadId: "t-other-2",
+						UpdatedAt:      2000,
+					},
+					Event:   "created",
+					Targets: []*pb.AgentBridgeTarget{{T3CodeThreadId: "t-ag-retry"}},
+				},
+			})
+			assertNoSent(t, t3, 40*time.Millisecond)
+
+			t3.setSendErr("t-ag-retry", nil)
+			w := waitSent(t, t3, 2*time.Second)
+			if !strings.Contains(w.Message, "retry-bot") {
+				t.Fatalf("expected retried agent notice, got:\n%s", w.Message)
+			}
+			assertNoSent(t, t3, 150*time.Millisecond)
+		})
+	})
 }
 
 func TestBridgeDeliversReviewBatchOverWSAndDeduplicatesAcrossRestart(t *testing.T) {

@@ -1298,6 +1298,12 @@ func (b *Bridge) handleWorkerResult(ctx context.Context, res workerResult) {
 			if res.status.IsRunning() {
 				if rem := tw.agentDebounceUntil.Sub(b.now()); rem <= 0 {
 					msg := FormatAgentUpdatesMessage(pendingAgs)
+					// Remove dispatched deliveries from the debounce buffer so an
+					// arriving update/removal while SendMessage is in flight cannot
+					// cancel an already-dispatched notice.
+					for _, ag := range pendingAgs {
+						delete(b.pendingAgents, ag.Key())
+					}
 					tw.inFlight = true
 					b.workerWG.Add(1)
 					go func(tid string, ags []*AgentDelivery, text string) {
@@ -1338,6 +1344,12 @@ func (b *Bridge) handleWorkerResult(ctx context.Context, res workerResult) {
 			if res.status.IsRunning() {
 				if rem := tw.memoryDebounceUntil.Sub(b.now()); rem <= 0 {
 					msg := FormatMemoryMessage(pendingMems)
+					// Remove dispatched deliveries from the debounce buffer so an
+					// arriving revocation/addition while SendMessage is in flight
+					// cannot cancel an already-dispatched notice.
+					for _, mem := range pendingMems {
+						delete(b.pendingMemories, mem.Key())
+					}
 					tw.inFlight = true
 					b.workerWG.Add(1)
 					go func(tid string, mems []*MemoryDelivery, text string) {
@@ -1415,6 +1427,8 @@ func (b *Bridge) handleWorkerResult(ctx context.Context, res workerResult) {
 
 	case workerResSent:
 		if res.err != nil {
+			b.restoreFailedMemories(res.memories)
+			b.restoreFailedAgents(res.agents)
 			b.lastError = res.err.Error()
 			b.log.Warn("t3-bridge send wake message failed; will retry", "threadId", res.threadID, "err", res.err)
 			if !b.hasPendingForThread(res.threadID) {
@@ -1460,6 +1474,50 @@ func (b *Bridge) handleWorkerResult(ctx context.Context, res workerResult) {
 		}
 		delete(b.threads, res.threadID)
 		b.reportStatus()
+	}
+}
+
+func (b *Bridge) restoreFailedMemories(mems []*MemoryDelivery) {
+	for _, mem := range mems {
+		key := mem.Key()
+		if key == "" || b.notifiedMemories[key] > 0 {
+			continue
+		}
+		if _, exists := b.pendingMemories[key]; exists {
+			continue
+		}
+		superseded := false
+		for _, pending := range b.pendingMemories {
+			if pending.ThreadID == mem.ThreadID && pending.Memory.GetId() == mem.Memory.GetId() && pending.IsRevocation() != mem.IsRevocation() {
+				superseded = true
+				break
+			}
+		}
+		if !superseded {
+			b.pendingMemories[key] = mem
+		}
+	}
+}
+
+func (b *Bridge) restoreFailedAgents(ags []*AgentDelivery) {
+	for _, ag := range ags {
+		key := ag.Key()
+		if key == "" || b.notifiedAgents[key] > 0 {
+			continue
+		}
+		if _, exists := b.pendingAgents[key]; exists {
+			continue
+		}
+		superseded := false
+		for _, pending := range b.pendingAgents {
+			if pending.ThreadID == ag.ThreadID && pending.Agent.GetId() == ag.Agent.GetId() && pending.IsSelf == ag.IsSelf {
+				superseded = true
+				break
+			}
+		}
+		if !superseded {
+			b.pendingAgents[key] = ag
+		}
 	}
 }
 
