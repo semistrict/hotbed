@@ -4,10 +4,11 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
-	"net/http/httptest"
-	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"connectrpc.com/connect/v2"
@@ -17,6 +18,59 @@ import (
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/gen/hotbed/v1/hotbedv1connect"
 )
+
+// pipeListener is an in-memory net.Listener backed by net.Pipe so HTTP
+// streaming tests run deterministically inside testing/synctest without
+// real TCP sockets or host CPU scheduling noise (#17882).
+type pipeListener struct {
+	conns chan net.Conn
+	done  chan struct{}
+	once  sync.Once
+}
+
+func newPipeListener() *pipeListener {
+	return &pipeListener{
+		conns: make(chan net.Conn),
+		done:  make(chan struct{}),
+	}
+}
+
+func (l *pipeListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.done:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *pipeListener) Close() error {
+	l.once.Do(func() { close(l.done) })
+	return nil
+}
+
+func (l *pipeListener) Addr() net.Addr { return pipeAddr{} }
+
+func (l *pipeListener) dial(ctx context.Context, _, _ string) (net.Conn, error) {
+	c1, c2 := net.Pipe()
+	select {
+	case l.conns <- c2:
+		return c1, nil
+	case <-l.done:
+		_ = c1.Close()
+		_ = c2.Close()
+		return nil, net.ErrClosed
+	case <-ctx.Done():
+		_ = c1.Close()
+		_ = c2.Close()
+		return nil, ctx.Err()
+	}
+}
+
+type pipeAddr struct{}
+
+func (pipeAddr) Network() string { return "pipe" }
+func (pipeAddr) String() string  { return "pipe" }
 
 // streamer serves FollowLog and TraceCommand: each sends one message, then
 // keeps the stream open saying nothing (a stream whose relay died without
@@ -65,19 +119,35 @@ func (s *streamer) TraceCommand(ctx context.Context, _ *pb.TraceCommandRequest, 
 
 // listeningClient is a WorkspaceService client of s that takes a
 // keepalive stream silent for silence for dead.
-func listeningClient(t *testing.T, s *streamer, silence time.Duration) hotbedv1connect.WorkspaceServiceClient {
+func listeningClient(t *testing.T, s *streamer, silence time.Duration) (hotbedv1connect.WorkspaceServiceClient, func()) {
 	t.Helper()
 	cs := connect.NewServer()
 	hotbedv1connect.RegisterWorkspaceServiceHandler(cs, s)
 	mux := http.NewServeMux()
 	connecthttp.Mount(mux, cs)
-	srv := httptest.NewServer(mux)
-	t.Cleanup(srv.Close)
-	conn, err := api.Dial(strings.TrimPrefix(srv.URL, "http://"), api.WorkerPort, srv.Client(), api.HearKeepalives(silence))
+	ln := newPipeListener()
+	srv := &http.Server{Handler: mux}
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		_ = srv.Serve(ln)
+	}()
+	tr := &http.Transport{DialContext: ln.dial}
+	hc := &http.Client{Transport: tr}
+	conn, err := api.Dial("127.0.0.1:1", api.WorkerPort, hc, api.HearKeepalives(silence))
 	if err != nil {
+		_ = srv.Close()
+		_ = ln.Close()
+		<-serveDone
 		t.Fatal(err)
 	}
-	return hotbedv1connect.NewWorkspaceServiceClient(conn)
+	cleanup := func() {
+		tr.CloseIdleConnections()
+		_ = srv.Close()
+		_ = ln.Close()
+		<-serveDone
+	}
+	return hotbedv1connect.NewWorkspaceServiceClient(conn), cleanup
 }
 
 // receiveAll reads stream to its end, returning how many messages came
@@ -103,72 +173,84 @@ func receiveAll[T any](stream interface {
 // with a retryable CONTROLLER_UNREACHABLE error its caller can call again
 // on, instead of waiting forever (issues #20, #21).
 func TestHearKeepalivesEndsASilentStream(t *testing.T) {
-	cl := listeningClient(t, &streamer{}, 200*time.Millisecond)
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	stream, err := cl.FollowLog(ctx, &pb.FollowLogRequest{Id: "c-1", Follow: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	start := time.Now()
-	n, err := receiveAll[*pb.LogChunk](stream)
-	took := time.Since(start)
-	e := api.FromConnect(err)
-	if n != 1 || e == nil || e.Code != api.CodeControllerUnreachable || !e.Retryable {
-		t.Fatalf("silent FollowLog: %d messages, then %v; want 1, then a retryable CONTROLLER_UNREACHABLE", n, err)
-	}
-	if took < 200*time.Millisecond || took > 5*time.Second {
-		t.Errorf("silent FollowLog ended after %s, want after its 200ms silence", took)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		cl, cleanup := listeningClient(t, &streamer{}, api.StreamSilence)
+		defer cleanup()
+		ctx, cancel := context.WithTimeout(t.Context(), 5*api.StreamSilence)
+		defer cancel()
+		stream, err := cl.FollowLog(ctx, &pb.FollowLogRequest{Id: "c-1", Follow: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		n, err := receiveAll[*pb.LogChunk](stream)
+		took := time.Since(start)
+		e := api.FromConnect(err)
+		if n != 1 || e == nil || e.Code != api.CodeControllerUnreachable || !e.Retryable {
+			t.Fatalf("silent FollowLog: %d messages, then %v; want 1, then a retryable CONTROLLER_UNREACHABLE", n, err)
+		}
+		if took != api.StreamSilence {
+			t.Errorf("silent FollowLog ended after %s, want %s", took, api.StreamSilence)
+		}
+	})
 }
 
 // One that keeps sending keepalives lives as long as it is open, however
 // much longer than its silence.
 func TestHearKeepalivesKeepsAStreamThatSendsKeepalives(t *testing.T) {
-	cl := listeningClient(t, &streamer{keepalive: 50 * time.Millisecond, hold: time.Second}, 200*time.Millisecond)
-	stream, err := cl.FollowLog(t.Context(), &pb.FollowLogRequest{Id: "c-1", Follow: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	n, err := receiveAll[*pb.LogChunk](stream)
-	if err != nil || n < 10 {
-		t.Fatalf("FollowLog with keepalives: %d messages, then %v; want at least 10, then its clean end", n, err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		cl, cleanup := listeningClient(t, &streamer{keepalive: api.StreamKeepalive, hold: 4 * api.StreamSilence}, api.StreamSilence)
+		defer cleanup()
+		stream, err := cl.FollowLog(t.Context(), &pb.FollowLogRequest{Id: "c-1", Follow: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		n, err := receiveAll[*pb.LogChunk](stream)
+		if err != nil || n < 10 {
+			t.Fatalf("FollowLog with keepalives: %d messages, then %v; want at least 10, then its clean end", n, err)
+		}
+	})
 }
 
 // A stream that promises no keepalives is never taken for dead: TraceCommand
 // says nothing until its trace is done.
 func TestHearKeepalivesLeavesOtherStreamsAlone(t *testing.T) {
-	cl := listeningClient(t, &streamer{}, 100*time.Millisecond)
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
-	stream, err := cl.TraceCommand(ctx, &pb.TraceCommandRequest{Id: "c-1"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	n, err := receiveAll[*pb.TraceCommandChunk](stream)
-	if n != 1 || connect.CodeOf(err) != connect.CodeDeadlineExceeded {
-		t.Fatalf("silent TraceCommand: %d messages, then %v; want 1, then its caller's deadline", n, err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		cl, cleanup := listeningClient(t, &streamer{}, 100*time.Millisecond)
+		defer cleanup()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		stream, err := cl.TraceCommand(ctx, &pb.TraceCommandRequest{Id: "c-1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		n, err := receiveAll[*pb.TraceCommandChunk](stream)
+		if n != 1 || connect.CodeOf(err) != connect.CodeDeadlineExceeded {
+			t.Fatalf("silent TraceCommand: %d messages, then %v; want 1, then its caller's deadline", n, err)
+		}
+	})
 }
 
 // A caller slow to take what came (its output piped to a pager no one
 // scrolls) does not make a live stream look dead: only time spent waiting
 // in Receive counts.
 func TestHearKeepalivesCountsOnlyTimeSpentWaiting(t *testing.T) {
-	cl := listeningClient(t, &streamer{keepalive: 50 * time.Millisecond, hold: time.Second}, 200*time.Millisecond)
-	stream, err := cl.FollowLog(t.Context(), &pb.FollowLogRequest{Id: "c-1", Follow: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := stream.Receive(); err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(500 * time.Millisecond) // the caller busy elsewhere, past its silence
-	n, err := receiveAll[*pb.LogChunk](stream)
-	if err != nil || n < 1 {
-		t.Fatalf("FollowLog after a slow caller: %d more messages, then %v; want more, then its clean end", n, err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		cl, cleanup := listeningClient(t, &streamer{keepalive: api.StreamKeepalive, hold: 4 * api.StreamSilence}, api.StreamSilence)
+		defer cleanup()
+		stream, err := cl.FollowLog(t.Context(), &pb.FollowLogRequest{Id: "c-1", Follow: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := stream.Receive(); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(2 * api.StreamSilence) // the caller busy elsewhere, past its silence
+		n, err := receiveAll[*pb.LogChunk](stream)
+		if err != nil || n < 1 {
+			t.Fatalf("FollowLog after a slow caller: %d more messages, then %v; want more, then its clean end", n, err)
+		}
+	})
 }
 
 func TestFromConnectTreatsNetworkConnectionLostAsRetryable(t *testing.T) {
