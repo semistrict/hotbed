@@ -562,6 +562,30 @@ export interface PendingNodeResources {
 	count: number;
 }
 
+// A failed base whose setup step ran and exited non-zero (not due to an OOM,
+// host/VM failure, disk exhaustion, or timeout) reflects the project's commit
+// or setup steps for that (arch, runtime), not a fault on the node that ran it.
+function isDeterministicStepFailure(b: Base | undefined): boolean {
+	if (!b || b.state !== BaseState.FAILED) return false;
+	if (!b.steps.some((s) => s.ran && !s.ok)) return false;
+	const reason = (b.failureReason ?? "").toLowerCase();
+	if (!reason) return true;
+	return !(
+		reason.includes("oom") ||
+		reason.includes("signal 9") ||
+		reason.includes("sigkill") ||
+		reason.includes("exited 137") ||
+		reason.includes("no space left") ||
+		reason.includes("enospc") ||
+		reason.includes("time limit") ||
+		reason.includes("its vm ended") ||
+		reason.includes("its vm stopped") ||
+		reason.includes("firecracker exited") ||
+		reason.includes("cladefsd") ||
+		reason.includes("guestd")
+	);
+}
+
 export function buildCandidates(
 	nvs: NodeView[],
 	project: string,
@@ -599,6 +623,13 @@ export function buildCandidates(
 	}
 
 	const out: Candidate[] = [];
+	const warmArchRuntimes = new Set<string>();
+	const stepFailedArchRuntimes = new Set<string>();
+	const baseMeta: {
+		arch: string;
+		nodeRuntimes: string[];
+		deterministicStepFailure: boolean;
+	}[] = [];
 	for (const nv of nvs) {
 		const res = nv.hb?.resources;
 		const arch = res?.arch ?? "";
@@ -670,6 +701,15 @@ export function buildCandidates(
 		) {
 			warm = true;
 		}
+		const deterministicStepFailure = !warm && !coldBuilding && isDeterministicStepFailure(newest);
+		if (nv.online && nv.tunnelConnected !== false && arch && nodeRuntimes.length > 0) {
+			if (warm) {
+				for (const rt of nodeRuntimes) warmArchRuntimes.add(`${arch}/${rt}`);
+			} else if (deterministicStepFailure) {
+				for (const rt of nodeRuntimes) stepFailedArchRuntimes.add(`${arch}/${rt}`);
+			}
+		}
+		baseMeta.push({ arch, nodeRuntimes, deterministicStepFailure });
 		const broken = !warm && !coldBuilding && !!newest && newest.state === BaseState.FAILED;
 		const freshenFailed =
 			localWarm &&
@@ -778,6 +818,33 @@ export function buildCandidates(
 			admission,
 			diskRoom,
 		});
+	}
+
+	// Reconcile `broken` for deterministic setup-step failures (#19034):
+	// penalizing only the node that discovered a broken commit/step cascades
+	// duplicate cold builds down to smaller peers (48c/167G -> 16c/18G -> 8c/8G)
+	// and even routes the first post-fix build to the smallest node. When no
+	// sibling of the same (arch, runtime) is warm, clear `broken` if every arch
+	// is cold (so the largest node stays preferred and hits its local backoff
+	// until the commit changes), or mark all cold peers of the failing arch
+	// equally `broken` when another arch is warm (so unconstrained runs wait for
+	// the warm arch while --arch runs still pick the largest peer).
+	const anyOnlineWarm = warmArchRuntimes.size > 0;
+	for (let i = 0; i < out.length; i++) {
+		const c = out[i];
+		const meta = baseMeta[i];
+		if (c.warm || c.coldBuilding || !meta.arch || meta.nodeRuntimes.length === 0) continue;
+		const hasWarmPeer = meta.nodeRuntimes.some((rt) => warmArchRuntimes.has(`${meta.arch}/${rt}`));
+		if (hasWarmPeer) continue;
+		const archHasStepFailure = meta.nodeRuntimes.some((rt) =>
+			stepFailedArchRuntimes.has(`${meta.arch}/${rt}`),
+		);
+		if (!archHasStepFailure) continue;
+		if (meta.deterministicStepFailure) {
+			c.broken = anyOnlineWarm;
+		} else if (!c.broken && anyOnlineWarm) {
+			c.broken = true;
+		}
 	}
 	return out;
 }

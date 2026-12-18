@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
 	AdmissionSchema,
 	AdmissionSignalSchema,
+	AppliedStepSchema,
 	BaseSchema,
 	BaseState,
 	CladefsCellSchema,
@@ -1640,5 +1641,151 @@ describe("CI memory waits", () => {
 			dispatch(queue, "offline", now, 10, [{ ...big, tunnelConnected: false }]);
 		}
 		expect(dispatch(queue, "small", 360001, 2, [big]).chosen).toBe(big);
+	});
+});
+
+describe("deterministic setup-step base failures (#19034)", () => {
+	function makeNode(
+		id: string,
+		arch: string,
+		cpus: number,
+		ramGiB: bigint,
+		bases: ReturnType<typeof create<typeof BaseSchema>>[],
+	): NodeView {
+		return {
+			node: create(NodeSchema, { id, hostname: id, online: true }),
+			online: true,
+			tunnelConnected: true,
+			hb: create(HeartbeatRequestSchema, {
+				resources: create(ResourcesSchema, {
+					os: "linux",
+					arch,
+					cpus,
+					memoryBytes: ramGiB * GiB,
+					runtimes: ["vm"],
+				}),
+				usage: create(NodeUsageSchema, { cpuBusy: 0.1, memoryUsedBytes: 2n * GiB }),
+			}),
+			bases,
+			workspaces: [],
+			commands: [],
+		};
+	}
+
+	function failedStepBase(id: string, failureReason: string) {
+		return create(BaseSchema, {
+			id,
+			project: "cladefs",
+			generation: 10,
+			state: BaseState.FAILED,
+			cold: true,
+			runtime: "vm",
+			failureReason,
+			steps: [
+				create(AppliedStepSchema, { name: "cladefs/010-host-packages", ran: true, ok: true }),
+				create(AppliedStepSchema, { name: "cladefs/160-bazel-build", ran: true, ok: false }),
+			],
+		});
+	}
+
+	it("does not cascade cold builds to smaller peers after a deterministic setup-step failure when all peers are cold", () => {
+		const vultr = makeNode("vultr", "amd64", 48, 168n, [
+			failedStepBase("cladefs-vm-98c1744c", "step cladefs/160-bazel-build exited 1"),
+		]);
+		const ubu1 = makeNode("ubu1", "amd64", 16, 18n, []);
+		const ubu2 = makeNode("ubu2", "amd64", 8, 8n, []);
+
+		const cs = buildCandidates([vultr, ubu1, ubu2], "cladefs", new Map());
+		expect(cs.find((c) => c.host === "vultr")?.broken).toBe(false);
+		expect(cs.find((c) => c.host === "ubu1")?.broken).toBe(false);
+		expect(cs.find((c) => c.host === "ubu2")?.broken).toBe(false);
+
+		const dec = chooseCandidate(
+			cs,
+			create(PlacementSchema, { arch: "amd64", memoryEstimateBytes: 4n * GiB }),
+			[],
+			true,
+		);
+		expect(dec.chosen?.host).toBe("vultr");
+	});
+
+	it("still marks a node broken when its base failed due to OOM, timeout, or non-step infrastructure error", () => {
+		for (const bad of [
+			failedStepBase(
+				"cladefs-vm-oom",
+				"step cladefs/160-bazel-build: its VM was killed by the host's OOM killer",
+			),
+			failedStepBase(
+				"cladefs-vm-timeout",
+				"step cladefs/160-bazel-build: its hard time limit of 30m0s passed",
+			),
+			create(BaseSchema, {
+				id: "cladefs-vm-boot",
+				project: "cladefs",
+				generation: 10,
+				state: BaseState.FAILED,
+				cold: true,
+				runtime: "vm",
+				failureReason: "timed out waiting for hotbed-guestd",
+			}),
+		]) {
+			const vultr = makeNode("vultr", "amd64", 48, 168n, [bad]);
+			const ubu1 = makeNode("ubu1", "amd64", 16, 18n, []);
+			const cs = buildCandidates([vultr, ubu1], "cladefs", new Map());
+			expect(cs.find((c) => c.host === "vultr")?.broken).toBe(true);
+			expect(cs.find((c) => c.host === "ubu1")?.broken).toBe(false);
+			const dec = chooseCandidate(
+				cs,
+				create(PlacementSchema, { arch: "amd64", memoryEstimateBytes: 4n * GiB }),
+				[],
+				true,
+			);
+			expect(dec.chosen?.host).toBe("ubu1");
+		}
+	});
+
+	it("keeps broken=true on a step-failed cold node when a same-arch peer is warm", () => {
+		const warmBase = create(BaseSchema, {
+			id: "cladefs-vm-warm",
+			project: "cladefs",
+			generation: 10,
+			state: BaseState.WARM,
+			runtime: "vm",
+		});
+		const vultr = makeNode("vultr", "amd64", 48, 168n, [warmBase]);
+		const ubu1 = makeNode("ubu1", "amd64", 16, 18n, [
+			failedStepBase("cladefs-vm-fail", "step cladefs/160-bazel-build exited 1"),
+		]);
+		const cs = buildCandidates([vultr, ubu1], "cladefs", new Map());
+		expect(cs.find((c) => c.host === "vultr")?.warm).toBe(true);
+		expect(cs.find((c) => c.host === "ubu1")?.broken).toBe(true);
+	});
+
+	it("marks all cold peers of a step-failed arch equally broken when another arch is warm", () => {
+		const warmBase = create(BaseSchema, {
+			id: "cladefs-vm-warm",
+			project: "cladefs",
+			generation: 10,
+			state: BaseState.WARM,
+			runtime: "vm",
+		});
+		const amd = makeNode("vultr", "amd64", 48, 168n, [warmBase]);
+		const macBig = makeNode("mac-big", "arm64", 16, 64n, [
+			failedStepBase("cladefs-vm-arm", "step cladefs/160-bazel-build exited 1"),
+		]);
+		const macSmall = makeNode("mac-small", "arm64", 8, 32n, []);
+		const cs = buildCandidates([amd, macBig, macSmall], "cladefs", new Map());
+		expect(cs.find((c) => c.host === "mac-big")?.broken).toBe(true);
+		expect(cs.find((c) => c.host === "mac-small")?.broken).toBe(true);
+
+		// Explicit --arch arm64 still prefers mac-big over mac-small instead of cascading.
+		const armOnly = chooseCandidate(
+			cs,
+			create(PlacementSchema, { arch: "arm64", memoryEstimateBytes: 4n * GiB }),
+			[],
+			true,
+			{ waitForCapacity: false },
+		);
+		expect(armOnly.chosen?.host).toBe("mac-big");
 	});
 });
