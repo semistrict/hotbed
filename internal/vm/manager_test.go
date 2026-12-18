@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -1141,141 +1142,218 @@ func TestManagerStartFailsOnAGuestWhoseConsoleIsSilent(t *testing.T) {
 // must wait past BootTimeout for recovery to finish (up to BootLimit), and
 // still fail with ErrGuestdBootTimeout if recovery wedges past BootLimit.
 func TestManagerStartWaitsForXFSRecoveryBeyondBootTimeout(t *testing.T) {
-	t.Run("recovers silently past BootTimeout and boots", func(t *testing.T) {
-		fv := newFakeVMM()
-		sockPath := filepath.Join(shortSockDir(t), "guestd.sock")
-		fv.onBoot = func(m Machine, _ LaunchSpec, _ Config) error {
-			if err := os.WriteFile(m.ConsoleLog, []byte(
-				"[    9.664391] XFS (vext0): Mounting V5 Filesystem\n"+
-					"[   15.606144] XFS (vext0): Starting recovery (logdev: internal)\n",
-			), 0o644); err != nil {
-				return err
+	// startGatedPipeHealthServer runs an in-memory HTTP health server over
+	// net.Pipe inside testing/synctest so XFS recovery timing tests never race
+	// OS socket setup or host CPU scheduling (#17843). Dial returns ErrNotExist
+	// until ready is flipped true, matching an unready guestd socket.
+	startGatedPipeHealthServer := func(ready *atomic.Bool) (guestd.DialFunc, func()) {
+		conns := make(chan net.Conn)
+		done := make(chan struct{})
+		var closeOnce sync.Once
+		closeLn := func() { closeOnce.Do(func() { close(done) }) }
+		ln := &chanPipeListener{conns: conns, done: done, closeFn: closeLn}
+		srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/proto")
+			w.WriteHeader(http.StatusOK)
+		})}
+		serveDone := make(chan struct{})
+		go func() {
+			defer close(serveDone)
+			_ = srv.Serve(ln)
+		}()
+		dial := func(ctx context.Context, port uint32) (net.Conn, error) {
+			if port != guestd.ControlPort || !ready.Load() {
+				return nil, os.ErrNotExist
 			}
-			go func() {
-				time.Sleep(450 * time.Millisecond)
-				if f, err := os.OpenFile(m.ConsoleLog, os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
-					_, _ = f.WriteString("[   16.050000] XFS (vext0): Ending recovery (logdev: internal)\n")
-					_ = f.Close()
+			c1, c2 := net.Pipe()
+			select {
+			case conns <- c2:
+				return c1, nil
+			case <-done:
+				_ = c1.Close()
+				_ = c2.Close()
+				return nil, net.ErrClosed
+			case <-ctx.Done():
+				_ = c1.Close()
+				_ = c2.Close()
+				return nil, ctx.Err()
+			}
+		}
+		cleanup := func() {
+			_ = srv.Close()
+			closeLn()
+			<-serveDone
+		}
+		return dial, cleanup
+	}
+
+	t.Run("recovers silently past BootTimeout and boots", func(t *testing.T) {
+		runDir := shortSockDir(t)
+		synctest.Test(t, func(t *testing.T) {
+			fv := newFakeVMM()
+			var ready atomic.Bool
+			dial, stopSrv := startGatedPipeHealthServer(&ready)
+			defer stopSrv()
+
+			recoveryDone := make(chan struct{})
+			fv.onBoot = func(m Machine, _ LaunchSpec, _ Config) error {
+				if err := os.WriteFile(m.ConsoleLog, []byte(
+					"[    9.664391] XFS (vext0): Mounting V5 Filesystem\n"+
+						"[   15.606144] XFS (vext0): Starting recovery (logdev: internal)\n",
+				), 0o644); err != nil {
+					return err
 				}
-				ln, err := net.Listen("unix", sockPath)
-				if err != nil {
-					return
-				}
-				srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					w.Header().Set("Content-Type", "application/proto")
-					w.WriteHeader(http.StatusOK)
-				})}
-				t.Cleanup(func() { _ = srv.Close() })
-				_ = srv.Serve(ln)
-			}()
-			return nil
-		}
-		mgr, err := NewManager(Config{
-			RunDir:         shortSockDir(t),
-			DisableNetwork: true,
-			BootTimeout:    200 * time.Millisecond,
-			BootLimit:      3 * time.Second,
-		}, WithVMM(fv), WithDialerFactory(func(string) guestd.DialFunc {
-			return guestd.UnixMapDialer(map[uint32]string{guestd.ControlPort: sockPath})
-		}))
-		if err != nil {
-			t.Fatalf("NewManager: %v", err)
-		}
-		start := time.Now()
-		inst, err := mgr.Start(t.Context(), LaunchSpec{ID: "ws-xfs-ok", CellHostPath: "0/72"})
-		if err != nil {
-			t.Fatalf("Start during XFS recovery failed: %v", err)
-		}
-		if inst.ID != "ws-xfs-ok" {
-			t.Fatalf("instance = %q, want ws-xfs-ok", inst.ID)
-		}
-		if took := time.Since(start); took < 400*time.Millisecond {
-			t.Fatalf("Start returned in %v, expected >= 400ms (past 200ms BootTimeout)", took)
-		}
+				go func() {
+					defer close(recoveryDone)
+					time.Sleep(450 * time.Millisecond)
+					// Mark guestd ready before logging "Ending recovery" so the
+					// health check can answer immediately once recovery finishes.
+					ready.Store(true)
+					if f, err := os.OpenFile(m.ConsoleLog, os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
+						_, _ = f.WriteString("[   16.050000] XFS (vext0): Ending recovery (logdev: internal)\n")
+						_ = f.Close()
+					}
+				}()
+				return nil
+			}
+			mgr, err := NewManager(Config{
+				RunDir:         runDir,
+				DisableNetwork: true,
+				BootTimeout:    200 * time.Millisecond,
+				BootLimit:      3 * time.Second,
+			}, WithVMM(fv), WithDialerFactory(func(string) guestd.DialFunc {
+				return dial
+			}))
+			if err != nil {
+				t.Fatalf("NewManager: %v", err)
+			}
+			start := time.Now()
+			inst, err := mgr.Start(t.Context(), LaunchSpec{ID: "ws-xfs-ok", CellHostPath: "0/72"})
+			<-recoveryDone
+			if err != nil {
+				t.Fatalf("Start during XFS recovery failed: %v", err)
+			}
+			if inst.ID != "ws-xfs-ok" {
+				t.Fatalf("instance = %q, want ws-xfs-ok", inst.ID)
+			}
+			if took := time.Since(start); took < 450*time.Millisecond {
+				t.Fatalf("Start returned in %v, expected >= 450ms (past 200ms BootTimeout)", took)
+			}
+		})
 	})
 
 	t.Run("recovers past BootTimeout even after >2KiB hung_task trace pushes Starting recovery past 2KiB tail (#17390)", func(t *testing.T) {
-		fv := newFakeVMM()
-		sockPath := filepath.Join(shortSockDir(t), "guestd.sock")
-		hungTrace := strings.Repeat("[   51.123456]  xlog_recover_inode_ra_pass2+0x42/0x90 [xfs]\n", 80) // >4 KiB
-		fv.onBoot = func(m Machine, _ LaunchSpec, _ Config) error {
-			if err := os.WriteFile(m.ConsoleLog, []byte(
-				"[    9.664391] XFS (vext0): Mounting V5 Filesystem\n"+
-					"[   15.606144] XFS (vext0): Starting recovery (logdev: internal)\n"+
-					hungTrace,
-			), 0o644); err != nil {
-				return err
+		runDir := shortSockDir(t)
+		synctest.Test(t, func(t *testing.T) {
+			fv := newFakeVMM()
+			var ready atomic.Bool
+			dial, stopSrv := startGatedPipeHealthServer(&ready)
+			defer stopSrv()
+
+			hungTrace := strings.Repeat("[   51.123456]  xlog_recover_inode_ra_pass2+0x42/0x90 [xfs]\n", 80) // >4 KiB
+			recoveryDone := make(chan struct{})
+			fv.onBoot = func(m Machine, _ LaunchSpec, _ Config) error {
+				if err := os.WriteFile(m.ConsoleLog, []byte(
+					"[    9.664391] XFS (vext0): Mounting V5 Filesystem\n"+
+						"[   15.606144] XFS (vext0): Starting recovery (logdev: internal)\n"+
+						hungTrace,
+				), 0o644); err != nil {
+					return err
+				}
+				go func() {
+					defer close(recoveryDone)
+					time.Sleep(450 * time.Millisecond)
+					ready.Store(true)
+					if f, err := os.OpenFile(m.ConsoleLog, os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
+						_, _ = f.WriteString("[   52.050000] XFS (vext0): Ending recovery (logdev: internal)\n")
+						_ = f.Close()
+					}
+				}()
+				return nil
 			}
-			go func() {
-				time.Sleep(450 * time.Millisecond)
-				if f, err := os.OpenFile(m.ConsoleLog, os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
-					_, _ = f.WriteString("[   52.050000] XFS (vext0): Ending recovery (logdev: internal)\n")
-					_ = f.Close()
-				}
-				ln, err := net.Listen("unix", sockPath)
-				if err != nil {
-					return
-				}
-				srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					w.Header().Set("Content-Type", "application/proto")
-					w.WriteHeader(http.StatusOK)
-				})}
-				t.Cleanup(func() { _ = srv.Close() })
-				_ = srv.Serve(ln)
-			}()
-			return nil
-		}
-		mgr, err := NewManager(Config{
-			RunDir:         shortSockDir(t),
-			DisableNetwork: true,
-			BootTimeout:    200 * time.Millisecond,
-			BootLimit:      3 * time.Second,
-		}, WithVMM(fv), WithDialerFactory(func(string) guestd.DialFunc {
-			return guestd.UnixMapDialer(map[uint32]string{guestd.ControlPort: sockPath})
-		}))
-		if err != nil {
-			t.Fatalf("NewManager: %v", err)
-		}
-		start := time.Now()
-		inst, err := mgr.Start(t.Context(), LaunchSpec{ID: "ws-xfs-hung-trace", CellHostPath: "0/73"})
-		if err != nil {
-			t.Fatalf("Start during XFS recovery with hung_task trace failed: %v", err)
-		}
-		if inst.ID != "ws-xfs-hung-trace" {
-			t.Fatalf("instance = %q, want ws-xfs-hung-trace", inst.ID)
-		}
-		if took := time.Since(start); took < 400*time.Millisecond {
-			t.Fatalf("Start returned in %v, expected >= 400ms (past 200ms BootTimeout)", took)
-		}
+			mgr, err := NewManager(Config{
+				RunDir:         runDir,
+				DisableNetwork: true,
+				BootTimeout:    200 * time.Millisecond,
+				BootLimit:      3 * time.Second,
+			}, WithVMM(fv), WithDialerFactory(func(string) guestd.DialFunc {
+				return dial
+			}))
+			if err != nil {
+				t.Fatalf("NewManager: %v", err)
+			}
+			start := time.Now()
+			inst, err := mgr.Start(t.Context(), LaunchSpec{ID: "ws-xfs-hung-trace", CellHostPath: "0/73"})
+			<-recoveryDone
+			if err != nil {
+				t.Fatalf("Start during XFS recovery with hung_task trace failed: %v", err)
+			}
+			if inst.ID != "ws-xfs-hung-trace" {
+				t.Fatalf("instance = %q, want ws-xfs-hung-trace", inst.ID)
+			}
+			if took := time.Since(start); took < 450*time.Millisecond {
+				t.Fatalf("Start returned in %v, expected >= 450ms (past 200ms BootTimeout)", took)
+			}
+		})
 	})
 
 	t.Run("wedged XFS recovery still times out at BootLimit", func(t *testing.T) {
-		fv := newFakeVMM()
-		fv.onBoot = func(m Machine, _ LaunchSpec, _ Config) error {
-			return os.WriteFile(m.ConsoleLog, []byte(
-				"[   15.606144] XFS (vext0): Starting recovery (logdev: internal)\n",
-			), 0o644)
-		}
-		mgr, err := NewManager(Config{
-			RunDir:         shortSockDir(t),
-			DisableNetwork: true,
-			BootTimeout:    150 * time.Millisecond,
-			BootLimit:      500 * time.Millisecond,
-		}, WithVMM(fv), WithDialerFactory(func(string) guestd.DialFunc {
-			return guestd.UnixMapDialer(map[uint32]string{guestd.ControlPort: filepath.Join(shortSockDir(t), "nobody.sock")})
-		}))
-		if err != nil {
-			t.Fatalf("NewManager: %v", err)
-		}
-		_, err = mgr.Start(t.Context(), LaunchSpec{ID: "ws-xfs-stuck", CellHostPath: "0/73"})
-		if !errors.Is(err, ErrGuestdBootTimeout) {
-			t.Fatalf("Start err = %v, want ErrGuestdBootTimeout", err)
-		}
-		if !strings.Contains(err.Error(), "during filesystem recovery") {
-			t.Fatalf("Start err = %q, want filesystem recovery detail", err.Error())
-		}
+		runDir := shortSockDir(t)
+		synctest.Test(t, func(t *testing.T) {
+			fv := newFakeVMM()
+			fv.onBoot = func(m Machine, _ LaunchSpec, _ Config) error {
+				return os.WriteFile(m.ConsoleLog, []byte(
+					"[   15.606144] XFS (vext0): Starting recovery (logdev: internal)\n",
+				), 0o644)
+			}
+			mgr, err := NewManager(Config{
+				RunDir:         runDir,
+				DisableNetwork: true,
+				BootTimeout:    150 * time.Millisecond,
+				BootLimit:      500 * time.Millisecond,
+			}, WithVMM(fv), WithDialerFactory(func(string) guestd.DialFunc {
+				return func(context.Context, uint32) (net.Conn, error) { return nil, os.ErrNotExist }
+			}))
+			if err != nil {
+				t.Fatalf("NewManager: %v", err)
+			}
+			_, err = mgr.Start(t.Context(), LaunchSpec{ID: "ws-xfs-stuck", CellHostPath: "0/73"})
+			if !errors.Is(err, ErrGuestdBootTimeout) {
+				t.Fatalf("Start err = %v, want ErrGuestdBootTimeout", err)
+			}
+			if !strings.Contains(err.Error(), "during filesystem recovery") {
+				t.Fatalf("Start err = %q, want filesystem recovery detail", err.Error())
+			}
+		})
 	})
 }
+
+type chanPipeListener struct {
+	conns   <-chan net.Conn
+	done    <-chan struct{}
+	closeFn func()
+}
+
+func (l *chanPipeListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.done:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *chanPipeListener) Close() error {
+	l.closeFn()
+	return nil
+}
+
+func (l *chanPipeListener) Addr() net.Addr { return chanPipeAddr{} }
+
+type chanPipeAddr struct{}
+
+func (chanPipeAddr) Network() string { return "pipe" }
+func (chanPipeAddr) String() string  { return "pipe" }
 
 func TestSetBridgeHostSocksAttachesToReconnectedVMs(t *testing.T) {
 	ctx := t.Context()
