@@ -425,7 +425,7 @@ describe("ControllerDO SQLite reads", () => {
 					sql.exec("INSERT INTO review_findings (review_id, doc) VALUES (?, ?)", rid, decided);
 				}
 			}
-			// A thread's replies, and deleted threads.
+			// A thread's replies, deleted threads, and live completed task roots (#16598).
 			const root = Number(
 				sql
 					.exec(
@@ -447,6 +447,12 @@ describe("ControllerDO SQLite reads", () => {
 				sql.exec(
 					`INSERT INTO board_messages (project_id, deleted, by_actor, by_principal, created_at, doc)
 					 VALUES (?, 1, 'agent', 'agent', ?, '{}')`,
+					pid,
+					old,
+				);
+				sql.exec(
+					`INSERT INTO board_messages (project_id, has_task, task_state, by_actor, by_principal, created_at, doc)
+					 VALUES (?, 1, 'completed', 'agent', 'agent', ?, '{}')`,
 					pid,
 					old,
 				);
@@ -482,12 +488,159 @@ describe("ControllerDO SQLite reads", () => {
 			.map(([q, n]) => [q, n - (before.get(q) ?? 0)] as const)
 			.filter(([, n]) => n > 0)
 			.sort((a, b) => b[1] - a[1]);
-		// The one project and the one live thread it adds are all it shows of
-		// that; the old code read some 10k rows more.
+		// The one project and its 1501 live threads add only O(#projects) reads;
+		// the old code scanned every undeleted root and read thousands of rows.
 		expect(
 			grown.reduce((sum, [, n]) => sum + n, 0),
 			grown.map(([q, n]) => `${n}\t${q.slice(0, 160)}`).join("\n"),
 		).toBeLessThan(50);
+
+		const counts = await runInDurableObject(stub, (instance: ControllerDO) => {
+			const board = (
+				instance as unknown as {
+					boardSvc: {
+						store: {
+							projectBoardCounts: (
+								nowMs: number,
+							) => Map<string, { threads: number; openTasks: number }>;
+						};
+					};
+				}
+			).boardSvc.store;
+			return board.projectBoardCounts(Date.now()).get("cost");
+		});
+		expect(counts).toMatchObject({ threads: 1501, openTasks: 0 });
+	});
+
+	it("keeps projects.board_threads_count exact across board thread mutations (#16598)", async () => {
+		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName(
+			"board-thread-count-triggers",
+		);
+		await runInDurableObject(stub, (instance: ControllerDO, state) => {
+			const sql = state.storage.sql;
+			const board = (
+				instance as unknown as {
+					boardSvc: {
+						store: { projectBoardCounts: (nowMs: number) => Map<string, { threads: number }> };
+					};
+				}
+			).boardSvc.store;
+			const now = Date.now();
+			const pidA = Number(
+				sql
+					.exec("INSERT INTO projects (name, created_at) VALUES ('proj-a', ?) RETURNING id", now)
+					.one().id,
+			);
+			const pidB = Number(
+				sql
+					.exec("INSERT INTO projects (name, created_at) VALUES ('proj-b', ?) RETURNING id", now)
+					.one().id,
+			);
+
+			const assertExact = (wantA: number, wantB: number) => {
+				const counts = board.projectBoardCounts(now);
+				expect(counts.get("proj-a")?.threads ?? 0).toBe(wantA);
+				expect(counts.get("proj-b")?.threads ?? 0).toBe(wantB);
+				const actualA = Number(
+					sql
+						.exec(
+							"SELECT COUNT(*) AS n FROM board_messages WHERE project_id = ? AND re IS NULL AND deleted = 0",
+							pidA,
+						)
+						.one().n,
+				);
+				const actualB = Number(
+					sql
+						.exec(
+							"SELECT COUNT(*) AS n FROM board_messages WHERE project_id = ? AND re IS NULL AND deleted = 0",
+							pidB,
+						)
+						.one().n,
+				);
+				expect(actualA).toBe(wantA);
+				expect(actualB).toBe(wantB);
+			};
+
+			assertExact(0, 0);
+
+			// Insert two live roots, one reply, and one initially-deleted root in proj-a.
+			const root1 = Number(
+				sql
+					.exec(
+						"INSERT INTO board_messages (project_id, by_actor, by_principal, created_at, doc) VALUES (?, 'a', 'a', ?, '{}') RETURNING id",
+						pidA,
+						now,
+					)
+					.one().id,
+			);
+			const root2 = Number(
+				sql
+					.exec(
+						"INSERT INTO board_messages (project_id, by_actor, by_principal, created_at, doc) VALUES (?, 'a', 'a', ?, '{}') RETURNING id",
+						pidA,
+						now,
+					)
+					.one().id,
+			);
+			const reply1 = Number(
+				sql
+					.exec(
+						"INSERT INTO board_messages (project_id, re, by_actor, by_principal, created_at, doc) VALUES (?, ?, 'a', 'a', ?, '{}') RETURNING id",
+						pidA,
+						root1,
+						now,
+					)
+					.one().id,
+			);
+			const deletedRoot = Number(
+				sql
+					.exec(
+						"INSERT INTO board_messages (project_id, deleted, by_actor, by_principal, created_at, doc) VALUES (?, 1, 'a', 'a', ?, '{}') RETURNING id",
+						pidA,
+						now,
+					)
+					.one().id,
+			);
+			assertExact(2, 0);
+
+			// Non-trigger columns (doc, task_state) leave count unchanged.
+			sql.exec(
+				"UPDATE board_messages SET doc = '{\"edited\":true}', task_state = 'completed' WHERE id = ?",
+				root1,
+			);
+			assertExact(2, 0);
+
+			// Soft-delete root1 (-1), soft-delete reply1 (no-op), restore root1 (+1).
+			sql.exec("UPDATE board_messages SET deleted = 1 WHERE id = ?", root1);
+			assertExact(1, 0);
+			sql.exec("UPDATE board_messages SET deleted = 1 WHERE id = ?", reply1);
+			assertExact(1, 0);
+			sql.exec("UPDATE board_messages SET deleted = 0 WHERE id = ?", root1);
+			assertExact(2, 0);
+
+			// Move live root2 from proj-a to proj-b (-1 A, +1 B).
+			sql.exec("UPDATE board_messages SET project_id = ? WHERE id = ?", pidB, root2);
+			assertExact(1, 1);
+
+			// Move deletedRoot and reply1 to proj-b (no count change).
+			sql.exec(
+				"UPDATE board_messages SET project_id = ? WHERE id IN (?, ?)",
+				pidB,
+				deletedRoot,
+				reply1,
+			);
+			assertExact(1, 1);
+
+			// Restore deletedRoot in proj-b (+1 B).
+			sql.exec("UPDATE board_messages SET deleted = 0 WHERE id = ?", deletedRoot);
+			assertExact(1, 2);
+
+			// Hard-delete live root1 in proj-a (-1 A) and deleted reply1 (no-op).
+			sql.exec("DELETE FROM board_messages WHERE id = ?", root1);
+			assertExact(0, 2);
+			sql.exec("DELETE FROM board_messages WHERE id = ?", reply1);
+			assertExact(0, 2);
+		});
 	});
 });
 

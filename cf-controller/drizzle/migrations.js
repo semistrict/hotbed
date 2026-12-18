@@ -57,6 +57,7 @@ import m0054 from "./0054_hot_hawkeye.sql";
 import m0055 from "./0055_reset_pre_build_712_ci_peak_memory.sql";
 import m0056 from "./0056_narrow_silver_sable.sql";
 import m0057 from "./0057_many_xavin.sql";
+import m0058 from "./0058_far_malcolm_colcord.sql";
 
 export default {
 	journal,
@@ -119,5 +120,6 @@ export default {
 		m0055,
 		m0056,
 		m0057,
+		m0058,
 	},
 };

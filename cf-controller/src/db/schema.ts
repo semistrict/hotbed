@@ -122,6 +122,10 @@ export const projects = sqliteTable("projects", {
 	name: text("name").notNull().unique(),
 	createdAt: integer("created_at").notNull(),
 	setup: text("setup").notNull().default("{}"),
+	// Maintained transactionally by SQLite triggers on board_messages so
+	// BoardStore.projectBoardCounts() reads O(#projects) per snapshot instead
+	// of scanning every undeleted board root (#16598).
+	boardThreadsCount: integer("board_threads_count").notNull().default(0),
 });
 
 export const projectRepos = sqliteTable(
@@ -821,10 +825,7 @@ export const boardMessages = sqliteTable(
 		index("board_messages_task_lease")
 			.on(t.taskLeaseUntil)
 			.where(sql`${t.taskState} = 'claimed' AND ${t.taskLeaseUntil} IS NOT NULL`),
-		// BoardStore.projectBoardCounts() names these two WHEREs exactly.
-		index("board_messages_live_roots")
-			.on(t.projectId)
-			.where(sql`${t.re} IS NULL AND ${t.deleted} = 0`),
+		// BoardStore.projectBoardCounts() names this WHERE exactly.
 		index("board_messages_open_tasks")
 			.on(t.projectId, t.taskState, t.taskLeaseUntil)
 			.where(

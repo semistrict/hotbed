@@ -3760,22 +3760,16 @@ export class BoardStore {
 			}
 			return c;
 		};
-		// Each count reads its own partial index, touching only the rows it
-		// counts: the snapshot asks for them every second the cockpit is open.
-		// INDEXED BY, since the planner (no statistics) takes another index
-		// that also reads deleted threads; it fails should the index no longer
-		// match the WHERE (both in src/db/schema.ts).
+		// Live thread counts are maintained transactionally on `projects` by
+		// SQLite triggers on `board_messages`, so every-second snapshots read
+		// O(#projects) instead of scanning every undeleted board root (#16598).
 		for (const r of this.sql
-			.exec(
-				`SELECT p.name, t.n FROM (
-				   SELECT project_id, COUNT(*) AS n FROM board_messages INDEXED BY board_messages_live_roots
-				   WHERE re IS NULL AND deleted = 0
-				   GROUP BY project_id
-				 ) t JOIN projects p ON p.id = t.project_id`,
-			)
+			.exec("SELECT name, board_threads_count AS n FROM projects WHERE board_threads_count > 0")
 			.toArray()) {
 			get(str(r.name)).threads = num(r.n);
 		}
+		// Open task counts read their own partial index, touching only open
+		// tasks. INDEXED BY fails if the WHERE ever drifts from schema.ts.
 		for (const r of this.sql
 			.exec(
 				`SELECT p.name, t.task_state, t.lapsed, t.n FROM (
