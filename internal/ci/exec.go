@@ -211,9 +211,11 @@ type jobRunner struct {
 	stepsData   map[string]any
 	anns        []Annotation
 	summaryBuf  strings.Builder
-	postHooks   []func(context.Context) error
-	jobStatus   string
-	resolvedSHA string
+	postHooks      []func(context.Context) error
+	jobStatus      string
+	resolvedSHA    string
+	cloneActionRef func(ctx context.Context, url, ref, dest string) error
+	retryBackoffs  []time.Duration
 }
 
 // ExecuteJob runs one GitHub Actions job node inside the workspace and returns its structured result.
@@ -982,7 +984,22 @@ func (jr *jobRunner) cloneAction(ctx context.Context, uses string) (string, erro
 			return "", fmt.Errorf("create action cache dir: %w", err)
 		}
 		url := fmt.Sprintf("https://github.com/%s/%s.git", parts[0], parts[1])
-		if err := cloneActionRef(ctx, url, ref, dest); err != nil {
+		cloneFn := jr.cloneActionRef
+		if cloneFn == nil {
+			cloneFn = cloneActionRef
+		}
+		backoffs := jr.retryBackoffs
+		if backoffs == nil {
+			backoffs = checkoutRetryBackoffs
+		}
+		if err := retryGitOp(ctx, backoffs, func(attempt int, err error) {
+			jr.printf("[hotbed/ci] clone action %s failed (attempt %d/%d): %v; retrying\n", uses, attempt, len(backoffs)+1, err)
+		}, func() error {
+			if _, statErr := os.Stat(dest); statErr == nil {
+				return nil
+			}
+			return cloneFn(ctx, url, ref, dest)
+		}); err != nil {
 			return "", fmt.Errorf("clone action %s: %w", uses, err)
 		}
 	}
@@ -1171,8 +1188,12 @@ func gitRemoteRefSHA(ctx context.Context, repoURL, ref string) string {
 	if target == "" {
 		target = "HEAD"
 	}
-	out, err := runGit(ctx, "", "ls-remote", repoURL, target)
-	if err != nil {
+	var out []byte
+	if err := retryGitOp(ctx, checkoutRetryBackoffs, nil, func() error {
+		var gerr error
+		out, gerr = runGit(ctx, "", "ls-remote", repoURL, target)
+		return gerr
+	}); err != nil {
 		return ""
 	}
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {

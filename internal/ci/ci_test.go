@@ -682,6 +682,51 @@ func TestRetryGitOp(t *testing.T) {
 	}
 }
 
+func TestCloneActionRetriesTransientFailure(t *testing.T) {
+	var logBuf bytes.Buffer
+	attempts := 0
+	actionDir := t.TempDir()
+	jr := &jobRunner{
+		actionDir:     actionDir,
+		stdout:        &logBuf,
+		stderr:        &logBuf,
+		retryBackoffs: []time.Duration{time.Millisecond, time.Millisecond},
+		cloneActionRef: func(_ context.Context, url, ref, dest string) error {
+			attempts++
+			if url != "https://github.com/actions/setup-node.git" || ref != "v4" {
+				t.Fatalf("unexpected clone target: url=%q ref=%q", url, ref)
+			}
+			if attempts == 1 {
+				return errors.New("exit status 128 (fatal: unable to access 'https://github.com/actions/setup-node.git/': Failed to connect to github.com port 443 after 23 ms: Couldn't connect to server)")
+			}
+			return os.MkdirAll(filepath.Join(dest, "sub"), 0o755)
+		},
+	}
+
+	dir, err := jr.cloneAction(context.Background(), "actions/setup-node/sub@v4")
+	if err != nil {
+		t.Fatalf("cloneAction failed after transient error: %v", err)
+	}
+	if attempts != 2 {
+		t.Fatalf("attempts = %d, want 2", attempts)
+	}
+	wantDir := filepath.Join(actionDir, sanitizeKey("actions-setup-node-v4"), "sub")
+	if dir != wantDir {
+		t.Fatalf("dir = %q, want %q", dir, wantDir)
+	}
+	if !strings.Contains(logBuf.String(), "clone action actions/setup-node/sub@v4 failed (attempt 1/3)") {
+		t.Fatalf("expected retry log line, got %q", logBuf.String())
+	}
+
+	// Second call reuses the cached directory without cloning again.
+	if _, err := jr.cloneAction(context.Background(), "actions/setup-node@v4"); err != nil {
+		t.Fatalf("cached cloneAction: %v", err)
+	}
+	if attempts != 2 {
+		t.Fatalf("cached lookup triggered extra clone: attempts = %d, want 2", attempts)
+	}
+}
+
 func TestExecuteJobWithGitBundleURL(t *testing.T) {
 	originDir, baseSHA, _ := makeTestGitRepo(t)
 	// Clone at baseSHA into the simulated CI job workdir (as a pre-warmed base image would have).
