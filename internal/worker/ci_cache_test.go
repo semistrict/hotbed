@@ -39,8 +39,10 @@ func TestCIWorkerCacheAcrossWorkspaces(t *testing.T) {
 	if launch("normal", "p", "") != "" {
 		t.Fatal("unscoped command received build cache")
 	}
+	// ActionResult{stdout_raw: "result"} (field 5, bytes, length 6).
+	const actionResult = "\x2a\x06result"
 	url := launch("first", "p", "demo")
-	req, err := http.NewRequest(http.MethodPut, url, strings.NewReader("result"))
+	req, err := http.NewRequest(http.MethodPut, url, strings.NewReader(actionResult))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +66,7 @@ func TestCIWorkerCacheAcrossWorkspaces(t *testing.T) {
 		}
 		body, err := io.ReadAll(resp.Body)
 		resp.Body.Close()
-		if err != nil || resp.StatusCode != tc.status || (tc.status == 200 && string(body) != "result") {
+		if err != nil || resp.StatusCode != tc.status || (tc.status == 200 && string(body) != actionResult) {
 			t.Fatalf("%s: %s %q %v", tc.id, resp.Status, body, err)
 		}
 	}
@@ -97,6 +99,7 @@ func TestCIWorkerCacheRestart(t *testing.T) {
 	e.progress = p
 	token := cmdprogress.NewToken()
 	e.registerProgress(&command{rec: &pb.CommandRecord{Command: &pb.Command{Id: "build", State: running}, ProgressToken: token, Project: "p", Env: []string{"HOTBED_CI_CACHE_REPO=demo"}}})
+	const actionResult = "\x2a\x06result"
 	url := p.HostURL(token) + "/cache/ac/" + strings.Repeat("a", 64)
 	for _, method := range []string{http.MethodPut, http.MethodGet} {
 		checked := false
@@ -106,7 +109,7 @@ func TestCIWorkerCacheRestart(t *testing.T) {
 				t.Fatalf("restart committed during cache %s", method)
 			}
 		}}
-		p.ServeHTTP(w, httptest.NewRequest(method, url, strings.NewReader("result")))
+		p.ServeHTTP(w, httptest.NewRequest(method, url, strings.NewReader(actionResult)))
 		if !checked || w.Code != http.StatusOK {
 			t.Fatalf("%s: checked=%v status=%d", method, checked, w.Code)
 		}

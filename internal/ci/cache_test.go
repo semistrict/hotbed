@@ -26,7 +26,12 @@ jobs:
 `
 	const token = "private-command-id"
 	const endpoint = "http://127.0.0.1:8982/v1/progress/" + token + "/cache"
-	for _, tc := range []struct{ url, existing, want string }{{"", "", "off"}, {endpoint, "", "--remote_cache=" + endpoint}, {endpoint, "build --jobs=4\n", "--jobs=4"}} {
+	for _, tc := range []struct{ url, existing, want string }{
+		{"", "", "off"},
+		{endpoint, "", "--remote_cache=" + endpoint},
+		{endpoint, "", "--experimental_remote_cache_eviction_retries=5"},
+		{endpoint, "build --jobs=4\n", "--jobs=4"},
+	} {
 		t.Setenv("HOTBED_CI_CACHE_URL", tc.url)
 		home := t.TempDir()
 		if tc.existing != "" {

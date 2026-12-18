@@ -31,7 +31,7 @@ func (jr *jobRunner) configureBuildCache() error {
 	if err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(f, "build --remote_cache=%s\nbuild --remote_download_toplevel\n", endpoint)
+	_, err = fmt.Fprintf(f, "build --remote_cache=%s\nbuild --remote_download_toplevel\nbuild --experimental_remote_cache_eviction_retries=5\n", endpoint)
 	cerr := f.Close()
 	if err != nil {
 		return err
