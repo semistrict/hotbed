@@ -503,12 +503,17 @@ export class ReviewStore {
 		return this.sql.tx(() => {
 			const r = this.get(reviewId, false);
 			const { reviewerId, stamp } = check(r);
+			const rv = r.reviewers.find((x) => x.id === reviewerId);
+			const hadFindingsErr = Boolean(rv?.lastFindingsError);
+			if (rv && hadFindingsErr) rv.lastFindingsError = "";
 			if (report) {
 				r.report = report;
-				const rv = r.reviewers.find((x) => x.id === reviewerId);
 				if (rv) rv.report = report;
 				r.updatedAt = stamp.at;
 				this.save(r, "reported", stamp, reviewerId);
+			} else if (hadFindingsErr) {
+				r.updatedAt = stamp.at;
+				this.writeDoc(r);
 			}
 			if (findings.length === 0) {
 				this.insertEvent(
@@ -534,6 +539,31 @@ export class ReviewStore {
 			);
 			return findings;
 		});
+	}
+
+	/**
+	 * Records a rejected findings submission on the matching active reviewer so a
+	 * chained `finish` cannot silently close the review clean over lost findings (#17604).
+	 * Best-effort: returns without throwing if the review or active reviewer cannot be resolved.
+	 */
+	recordFindingsError(
+		reviewId: number,
+		resolve: (r: Review) => { reviewerId: number; stamp: Stamp },
+		errorMessage: string,
+	): void {
+		try {
+			this.sql.tx(() => {
+				const r = this.get(reviewId, false);
+				const { reviewerId, stamp } = resolve(r);
+				const rv = r.reviewers.find((x) => x.id === reviewerId);
+				if (!rv) return;
+				rv.lastFindingsError = errorMessage;
+				r.updatedAt = stamp.at;
+				this.writeDoc(r);
+			});
+		} catch {
+			// Never mask the original validation error when review/reviewer lookup fails.
+		}
 	}
 
 	changeFindings(
@@ -947,7 +977,7 @@ export class ReviewStore {
 		}
 	}
 
-	private save(r: Review, what: string, by: Stamp, reviewerId = 0): void {
+	private writeDoc(r: Review): string {
 		const stored = clone(ReviewSchema, r);
 		stored.project = "";
 		stored.findings = [];
@@ -968,6 +998,11 @@ export class ReviewStore {
 			doc,
 			r.id,
 		);
+		return doc;
+	}
+
+	private save(r: Review, what: string, by: Stamp, reviewerId = 0): void {
+		const doc = this.writeDoc(r);
 		this.insertEvent(
 			create(ReviewEventSchema, { reviewId: r.id, what, by, text: by.reason, reviewerId }),
 			doc,

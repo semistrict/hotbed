@@ -682,8 +682,8 @@ export function createReviewService(
 				if (r.state === ReviewState.CLOSED) {
 					throw hotbedError(
 						ErrorCode.Conflict,
-						`review ${r.id} is closed, ${stamped(r.closed ?? r.ended)}; a closed review cannot be started`,
-					);
+						`review ${r.id} is closed, ${stamped(r.closed ?? r.ended)}; a closed review cannot be started (reopen it first)`,
+					).withSuggestion(`hotbed review reopen ${r.id}`);
 				}
 				const nextId = r.reviewers.reduce((max, x) => Math.max(max, x.id), 0) + 1;
 				const rv = create(ReviewerSchema, {
@@ -714,45 +714,53 @@ export function createReviewService(
 		},
 
 		addFindings(req, ctx) {
-			let reported: ReportedFinding[];
-			if (!req.report) {
-				reported = req.findings;
-			} else if (req.findings.length > 0) {
-				throw hotbedError(
-					ErrorCode.InvalidArgs,
-					"give findings or a report that ends with them, not both",
-				);
-			} else {
-				reported = parseReportFindings(req.report);
-			}
-			const findings = reported.map((rf, i) => {
-				try {
-					return toFinding(rf);
-				} catch (err) {
-					const msg = err instanceof Error ? err.message : String(err);
-					throw hotbedError(
-						ErrorCode.InvalidArgs,
-						`finding ${i + 1} of ${reported.length}: ${msg}`,
-					);
-				}
-			});
 			const { by } = ctrl.agentStamp(getCaller(ctx.values), req.sessionId, "", {
 				model: req.model,
 				subagent: req.subagent,
 				t3codeThreadId: req.t3codeThreadId,
 			});
+			const resolveReviewer = (r: Review) => {
+				const rv = resolveActiveReviewer(
+					r,
+					by,
+					{ reviewerId: req.reviewerId, model: req.model, subagent: req.subagent },
+					"report findings",
+				);
+				return { reviewerId: rv.id, stamp: stampForReviewer(by, rv) };
+			};
+			let findings: Finding[];
+			try {
+				let reported: ReportedFinding[];
+				if (!req.report) {
+					reported = req.findings;
+				} else if (req.findings.length > 0) {
+					throw hotbedError(
+						ErrorCode.InvalidArgs,
+						"give findings or a report that ends with them, not both",
+					);
+				} else {
+					reported = parseReportFindings(req.report);
+				}
+				findings = reported.map((rf, i) => {
+					try {
+						return toFinding(rf);
+					} catch (err) {
+						const msg = err instanceof Error ? err.message : String(err);
+						throw hotbedError(
+							ErrorCode.InvalidArgs,
+							`finding ${i + 1} of ${reported.length}: ${msg}`,
+						);
+					}
+				});
+			} catch (err) {
+				const msg = err instanceof Error ? err.message : String(err);
+				ctrl.store.reviews.recordFindingsError(req.reviewId, resolveReviewer, msg);
+				throw err;
+			}
 			const out = ctrl.store.reviews.addFindings(
 				req.reviewId,
 				by,
-				(r) => {
-					const rv = resolveActiveReviewer(
-						r,
-						by,
-						{ reviewerId: req.reviewerId, model: req.model, subagent: req.subagent },
-						"report findings",
-					);
-					return { reviewerId: rv.id, stamp: stampForReviewer(by, rv) };
-				},
+				resolveReviewer,
 				findings,
 				req.report.trim(),
 			);
@@ -778,7 +786,16 @@ export function createReviewService(
 					{ reviewerId: req.reviewerId, model: req.model, subagent: req.subagent },
 					"end it",
 				);
+				if (!req.failed && rv.lastFindingsError) {
+					throw hotbedError(
+						ErrorCode.Conflict,
+						`cannot finish review ${rev.id}: your last findings submission was rejected (${rv.lastFindingsError}); fix and resubmit findings before finishing`,
+					).withSuggestion(
+						`hotbed review findings ${rev.id} --from-report FILE (or hotbed review fail ${rev.id} --reason "...")`,
+					);
+				}
 				const stamp = stampForReviewer(by, rv);
+				rv.lastFindingsError = "";
 				rv.state = req.failed ? ReviewerState.FAILED : ReviewerState.DONE;
 				rv.summary = req.summary;
 				rv.ended = stamp;
@@ -960,6 +977,39 @@ export function createReviewService(
 				);
 			}
 			if (req.findingIds.length === 0) {
+				if (req.decision === FindingDecision.OPEN) {
+					const caller = getCaller(ctx.values);
+					const { by, project } =
+						req.actorKind === ActorKind.USER
+							? ctrl.makeStamp(caller, {
+									sessionId: req.sessionId,
+									actorKind: ActorKind.USER,
+									reason: req.reason,
+								})
+							: ctrl.agentStamp(caller, req.sessionId, req.reason, {
+									model: req.model,
+									subagent: req.subagent,
+									t3codeThreadId: req.t3codeThreadId,
+								});
+					ctrl.store.reviews.change(req.reviewId, "reopened", by, (r) => {
+						inProject("review", r.id, r.project, project, by);
+						if (r.state !== ReviewState.CLOSED) {
+							throw hotbedError(
+								ErrorCode.Conflict,
+								`review ${r.id} is ${enumWord(ReviewStateSchema, r.state)}, not closed: name the findings to reopen`,
+							).withSuggestion(`hotbed review show ${r.id}`);
+						}
+						const stamp = enrichImplementerStamp(r, by);
+						r.state = ReviewState.DONE;
+						r.closed = undefined;
+						return { stamp, notify: null };
+					});
+					return create(DecideFindingsResponseSchema, {
+						findings: [],
+						reminder: `review #${req.reviewId} reopened (state: done); run \`hotbed review start ${req.reviewId} --model ...\` to attach another reviewer pass or \`hotbed review reopen ${req.reviewId} FINDING\` to reopen findings`,
+						reviewClosed: false,
+					});
+				}
 				throw hotbedError(ErrorCode.InvalidArgs, "name the findings").withSuggestion(
 					`hotbed review show ${req.reviewId}`,
 				);
@@ -989,7 +1039,7 @@ export function createReviewService(
 						throw hotbedError(
 							ErrorCode.Conflict,
 							`review ${r.id} is closed, ${stamped(r.closed ?? r.ended)}: findings cannot be changed after a review is closed`,
-						);
+						).withSuggestion(`hotbed review reopen ${r.id}`);
 					}
 					const stamp = enrichImplementerStamp(r, by);
 					if (f.decision === req.decision) {

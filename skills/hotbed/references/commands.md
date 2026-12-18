@@ -849,7 +849,7 @@ Accept findings: you will act on them.
 | Argument / Flag | Env | Help |
 | --- | --- | --- |
 | `ID` |  | The review's number. |
-| `FINDING` |  | The findings' numbers. |
+| `FINDING` |  | The findings' numbers (omit on `review reopen` to reopen a closed review). |
 | `--reason` |  | What you will do. |
 | `--model` | `HOTBED_MODEL` | Exact model ID of the deciding agent (falls back to session/implementer model). |
 | `--subagent` |  | Optional sub-agent label/role of the deciding agent. |
@@ -864,7 +864,7 @@ Dismiss (reject) findings: you will not act on them, saying why.
 | Argument / Flag | Env | Help |
 | --- | --- | --- |
 | `ID` |  | The review's number. |
-| `FINDING` |  | The findings' numbers. |
+| `FINDING` |  | The findings' numbers (omit on `review reopen` to reopen a closed review). |
 | `--reason` |  | Why you will not act on them. |
 | `--model` | `HOTBED_MODEL` | Exact model ID of the deciding agent (falls back to session/implementer model). |
 | `--subagent` |  | Optional sub-agent label/role of the deciding agent. |
@@ -879,7 +879,7 @@ Mark findings won't fix: intentionally left unfixed, saying why.
 | Argument / Flag | Env | Help |
 | --- | --- | --- |
 | `ID` |  | The review's number. |
-| `FINDING` |  | The findings' numbers. |
+| `FINDING` |  | The findings' numbers (omit on `review reopen` to reopen a closed review). |
 | `--reason` |  | Why you will not fix them. |
 | `--model` | `HOTBED_MODEL` | Exact model ID of the deciding agent (falls back to session/implementer model). |
 | `--subagent` |  | Optional sub-agent label/role of the deciding agent. |
@@ -894,7 +894,7 @@ Mark findings fixed, in a commit (default: HEAD), with the files it changed and 
 | Argument / Flag | Env | Help |
 | --- | --- | --- |
 | `ID` |  | The review's number. |
-| `FINDING` |  | The findings' numbers. |
+| `FINDING` |  | The findings' numbers (omit on `review reopen` to reopen a closed review). |
 | `--commit` |  | The full commit that fixed it: 40 or 64 hex digits. On the command line, a ref resolved in this checkout (default: HEAD; outside one, give it in full). |
 | `--where` |  | Where, in that commit; optional. On the command line, PATH, PATH:LINE or PATH:LINE-END. Repeatable. |
 | `--notes` |  | What the fixing agent says of the fix, Markdown; optional. |
@@ -912,7 +912,7 @@ Mark findings invalid: not real defects, with the evidence (Markdown, citing com
 | Argument / Flag | Env | Help |
 | --- | --- | --- |
 | `ID` |  | The review's number. |
-| `FINDING` |  | The findings' numbers. |
+| `FINDING` |  | The findings' numbers (omit on `review reopen` to reopen a closed review). |
 | `--evidence` |  | Invalid: why it is not a real defect (Markdown): what you checked, citing commits, files and lines; given only then. |
 | `--evidence-file` |  | Read `--evidence` from this file (`-` for stdin). |
 | `--model` | `HOTBED_MODEL` | Exact model ID of the deciding agent (falls back to session/implementer model). |
@@ -928,22 +928,22 @@ Defer findings (e.g. pre-existing / out-of-diff issues) to be submitted as norma
 | Argument / Flag | Env | Help |
 | --- | --- | --- |
 | `ID` |  | The review's number. |
-| `FINDING` |  | The findings' numbers. |
+| `FINDING` |  | The findings' numbers (omit on `review reopen` to reopen a closed review). |
 | `--reason` |  | Optional context or note to include in the filed board issue. |
 | `--model` | `HOTBED_MODEL` | Exact model ID of the deciding agent (falls back to session/implementer model). |
 | `--subagent` |  | Optional sub-agent label/role of the deciding agent. |
 | `--as-user` |  | Explicitly mark USER vs AGENT when deciding from cockpit or CLI --as-user, which records the decision as the human user's rather than an agent session's. |
 
-### `hotbed review reopen ID FINDING...`
+### `hotbed review reopen ID [FINDING...]`
 
-Make decided findings (accepted, dismissed, won't fix, deferred, fixed or invalid) undecided again.
+Reopen a closed review (with no finding IDs), or make decided findings (accepted, dismissed, won't fix, deferred, fixed or invalid) undecided again.
 
 *MCP tool: `review_reopen` · uses `-s/--session`*
 
 | Argument / Flag | Env | Help |
 | --- | --- | --- |
 | `ID` |  | The review's number. |
-| `FINDING` |  | The findings' numbers. |
+| `FINDING` |  | The findings' numbers (omit on `review reopen` to reopen a closed review). |
 | `--model` | `HOTBED_MODEL` | Exact model ID of the deciding agent (falls back to session/implementer model). |
 | `--subagent` |  | Optional sub-agent label/role of the deciding agent. |
 | `--as-user` |  | Explicitly mark USER vs AGENT when deciding from cockpit or CLI --as-user, which records the decision as the human user's rather than an agent session's. |

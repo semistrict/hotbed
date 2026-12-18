@@ -30971,8 +30971,11 @@ type Reviewer struct {
 	Report string `protobuf:"bytes,10,opt,name=report,proto3" json:"report,omitempty"`
 	// Number of findings reported by this reviewer.
 	FindingsCount int32 `protobuf:"varint,11,opt,name=findings_count,json=findingsCount,proto3" json:"findings_count,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// Last rejected findings submission error for this reviewer pass; cleared on
+	// the next accepted AddFindings call so finish cannot close clean over lost findings (#17604).
+	LastFindingsError string `protobuf:"bytes,12,opt,name=last_findings_error,json=lastFindingsError,proto3" json:"last_findings_error,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *Reviewer) Reset() {
@@ -31080,6 +31083,13 @@ func (x *Reviewer) GetFindingsCount() int32 {
 		return x.FindingsCount
 	}
 	return 0
+}
+
+func (x *Reviewer) GetLastFindingsError() string {
+	if x != nil {
+		return x.LastFindingsError
+	}
+	return ""
 }
 
 // A place in the reviewed version a finding is about.
@@ -32961,7 +32971,7 @@ type DecideFindingsRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// The review's number.
 	ReviewId int32 `protobuf:"varint,1,opt,name=review_id,json=reviewId,proto3" json:"review_id,omitempty"`
-	// The findings' numbers.
+	// The findings' numbers (omit on `review reopen` to reopen a closed review).
 	FindingIds []int32         `protobuf:"varint,2,rep,packed,name=finding_ids,json=findingIds,proto3" json:"finding_ids,omitempty"`
 	Decision   FindingDecision `protobuf:"varint,3,opt,name=decision,proto3,enum=hotbed.v1.FindingDecision" json:"decision,omitempty"`
 	// Why.
@@ -58757,7 +58767,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x14AckQuestionsResponse\x121\n" +
 	"\tquestions\x18\x01 \x03(\v2\x13.hotbed.v1.QuestionR\tquestions\x12\x1f\n" +
 	"\breminder\x18\x02 \x01(\tH\x00R\breminder\x88\x01\x01B\v\n" +
-	"\t_reminder\"\xed\x02\n" +
+	"\t_reminder\"\x9d\x03\n" +
 	"\bReviewer\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\x05R\x02id\x12\x14\n" +
 	"\x05model\x18\x02 \x01(\tR\x05model\x12\x1a\n" +
@@ -58770,7 +58780,8 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\asummary\x18\t \x01(\tR\asummary\x12\x16\n" +
 	"\x06report\x18\n" +
 	" \x01(\tR\x06report\x12%\n" +
-	"\x0efindings_count\x18\v \x01(\x05R\rfindingsCount\"r\n" +
+	"\x0efindings_count\x18\v \x01(\x05R\rfindingsCount\x12.\n" +
+	"\x13last_findings_error\x18\f \x01(\tR\x11lastFindingsError\"r\n" +
 	"\bLocation\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x1d\n" +
 	"\n" +
@@ -58962,13 +58973,13 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x10t3code_thread_id\x18\x06 \x01(\tB\x1c\x82\xb5\x18\x18*\x14env:T3CODE_THREAD_ID8\x01R\x0et3codeThreadId\x12T\n" +
 	"\n" +
 	"actor_kind\x18\a \x01(\x0e2\x14.hotbed.v1.ActorKindB\x1f\x82\xb5\x18\x1b\n" +
-	"\aas-user\x82\x01\x0fACTOR_KIND_USERR\tactorKind\"\xc4\x04\n" +
+	"\aas-user\x82\x01\x0fACTOR_KIND_USERR\tactorKind\"\xc2\x04\n" +
 	"\x15DecideFindingsRequest\x12'\n" +
 	"\treview_id\x18\x01 \x01(\x05B\n" +
 	"\x82\xb5\x18\x06\n" +
-	"\x02id\x18\x01R\breviewId\x122\n" +
-	"\vfinding_ids\x18\x02 \x03(\x05B\x11\x82\xb5\x18\r\n" +
-	"\afinding\x18\x01X\x01R\n" +
+	"\x02id\x18\x01R\breviewId\x120\n" +
+	"\vfinding_ids\x18\x02 \x03(\x05B\x0f\x82\xb5\x18\v\n" +
+	"\afinding\x18\x01R\n" +
 	"findingIds\x126\n" +
 	"\bdecision\x18\x03 \x01(\x0e2\x1a.hotbed.v1.FindingDecisionR\bdecision\x12\x16\n" +
 	"\x06reason\x18\x04 \x01(\tR\x06reason\x12;\n" +
@@ -61877,7 +61888,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\fAckQuestions\x12\x1e.hotbed.v1.AckQuestionsRequest\x1a\x1f.hotbed.v1.AckQuestionsResponse\"}\x82\xb5\x18y\n" +
 	"\fquestion ack\x18\x01bg{{range .questions}}#{{.id}}  {{state .state}}  rev={{.revision}}\n" +
 	"{{end}}{{with .reminder}}{{.}}{{end}}\x1aI\x82\xb5\x18E\n" +
-	"\bquestion\x129Ask the user questions and read answers from the cockpit.2\xe4$\n" +
+	"\bquestion\x129Ask the user questions and read answers from the cockpit.2\xfc%\n" +
 	"\rReviewService\x12\xf6\x03\n" +
 	"\rRequestReview\x12\x1f.hotbed.v1.RequestReviewRequest\x1a\x11.hotbed.v1.Review\"\xb0\x03\x82\xb5\x18\xab\x03\n" +
 	"\x0ereview request\x18\x01:\x12PinReviewedVersionb\xe7\x02#{{.id}}  {{state .state}}  {{.title}}{{if .base}}\n" +
@@ -61912,25 +61923,31 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\fCancelReview\x12\x1e.hotbed.v1.CancelReviewRequest\x1a\x11.hotbed.v1.Review\"\x15\x82\xb5\x18\x11\n" +
 	"\rreview cancel\x18\x01\x12U\n" +
 	"\vCloseReview\x12\x1d.hotbed.v1.CloseReviewRequest\x1a\x11.hotbed.v1.Review\"\x14\x82\xb5\x18\x10\n" +
-	"\freview close\x18\x01\x12\xe7\f\n" +
-	"\x0eDecideFindings\x12 .hotbed.v1.DecideFindingsRequest\x1a!.hotbed.v1.DecideFindingsResponse\"\x8f\f\x82\xb5\x18\x9c\x01\n" +
+	"\freview close\x18\x01\x12\xff\r\n" +
+	"\x0eDecideFindings\x12 .hotbed.v1.DecideFindingsRequest\x1a!.hotbed.v1.DecideFindingsResponse\"\xa7\r\x82\xb5\x18\xad\x01\n" +
 	"\rreview accept\x12&Accept findings: you will act on them.\x18\x01*5\n" +
-	"\bdecision\x12)FindingDecision.FINDING_DECISION_ACCEPTEDj\x03fixj\bevidencer\x1b\n" +
-	"\x06reason\x1a\x11What you will do.\x82\xb5\x18\xce\x01\n" +
+	"\bdecision\x12)FindingDecision.FINDING_DECISION_ACCEPTEDj\x03fixj\bevidencer\x0f\n" +
+	"\vfinding_ids \x01r\x1b\n" +
+	"\x06reason\x1a\x11What you will do.\x82\xb5\x18\xdf\x01\n" +
 	"\x0ereview dismiss\x12@Dismiss (reject) findings: you will not act on them, saying why.\x18\x01*6\n" +
-	"\bdecision\x12*FindingDecision.FINDING_DECISION_DISMISSEDj\x03fixj\bevidencer)\n" +
-	"\x06reason\x1a\x1dWhy you will not act on them. \x01z\x06reject\x82\xb5\x18\xc3\x01\n" +
+	"\bdecision\x12*FindingDecision.FINDING_DECISION_DISMISSEDj\x03fixj\bevidencer\x0f\n" +
+	"\vfinding_ids \x01r)\n" +
+	"\x06reason\x1a\x1dWhy you will not act on them. \x01z\x06reject\x82\xb5\x18\xd4\x01\n" +
 	"\x0freview wont-fix\x12@Mark findings won't fix: intentionally left unfixed, saying why.\x18\x01*5\n" +
-	"\bdecision\x12)FindingDecision.FINDING_DECISION_WONT_FIXj\x03fixj\bevidencer&\n" +
-	"\x06reason\x1a\x1aWhy you will not fix them. \x01\x82\xb5\x18\xfb\x01\n" +
+	"\bdecision\x12)FindingDecision.FINDING_DECISION_WONT_FIXj\x03fixj\bevidencer\x0f\n" +
+	"\vfinding_ids \x01r&\n" +
+	"\x06reason\x1a\x1aWhy you will not fix them. \x01\x82\xb5\x18\x8c\x02\n" +
 	"\freview fixed\x12\xa2\x01Mark findings fixed, in a commit (default: HEAD), with the files it changed and notes if you like. A fixed finding is handled: the user can respond to it no more.\x18\x01*2\n" +
-	"\bdecision\x12&FindingDecision.FINDING_DECISION_FIXEDj\x06reasonj\bevidence\x82\xb5\x18\xea\x01\n" +
+	"\bdecision\x12&FindingDecision.FINDING_DECISION_FIXEDj\x06reasonj\bevidencer\x0f\n" +
+	"\vfinding_ids \x01\x82\xb5\x18\xfb\x01\n" +
 	"\x0ereview invalid\x12\x92\x01Mark findings invalid: not real defects, with the evidence (Markdown, citing commits, files and lines as you like). The user may still dispute it.\x18\x01*4\n" +
-	"\bdecision\x12(FindingDecision.FINDING_DECISION_INVALIDj\x06reasonj\x03fix\x82\xb5\x18\x9a\x02\n" +
+	"\bdecision\x12(FindingDecision.FINDING_DECISION_INVALIDj\x06reasonj\x03fixr\x0f\n" +
+	"\vfinding_ids \x01\x82\xb5\x18\xab\x02\n" +
 	"\freview defer\x12yDefer findings (e.g. pre-existing / out-of-diff issues) to be submitted as normal board issues when the review is closed.\x18\x01*5\n" +
-	"\bdecision\x12)FindingDecision.FINDING_DECISION_DEFERREDj\x03fixj\bevidencerG\n" +
-	"\x06reason\x1a=Optional context or note to include in the filed board issue.\x82\xb5\x18\xc0\x01\n" +
-	"\rreview reopen\x12cMake decided findings (accepted, dismissed, won't fix, deferred, fixed or invalid) undecided again.\x18\x01*1\n" +
+	"\bdecision\x12)FindingDecision.FINDING_DECISION_DEFERREDj\x03fixj\bevidencer\x0f\n" +
+	"\vfinding_ids \x01rG\n" +
+	"\x06reason\x1a=Optional context or note to include in the filed board issue.\x82\xb5\x18\xf2\x01\n" +
+	"\rreview reopen\x12\x94\x01Reopen a closed review (with no finding IDs), or make decided findings (accepted, dismissed, won't fix, deferred, fixed or invalid) undecided again.\x18\x01*1\n" +
 	"\bdecision\x12%FindingDecision.FINDING_DECISION_OPENj\x06reasonj\x03fixj\bevidence\x12T\n" +
 	"\aRespond\x12\x19.hotbed.v1.RespondRequest\x1a\x16.hotbed.v1.ReviewEvent\"\x16\x82\xb5\x18\x12\n" +
 	"\x0ereview respond\x18\x01\x12\x84\x01\n" +

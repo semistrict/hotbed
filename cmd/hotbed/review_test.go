@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -1043,5 +1044,101 @@ func TestReviewWalkthroughRoundTrip(t *testing.T) {
 	}
 	if !foundBatch {
 		t.Errorf("poll did not return batched review in ReviewUpdate.batch: %+v", polled2.Events)
+	}
+}
+
+// Regression test for board #17604:
+// 1. If a reviewer's findings call is rejected (e.g. short_summary > 60 chars),
+//    a subsequent `review finish` is refused instead of auto-closing clean.
+// 2. Resubmitting valid findings clears the block and allows `finish`; `fail`
+//    is still allowed even after a rejected findings submission.
+// 3. `hotbed review reopen ID` (with no finding IDs) reopens a CLOSED review
+//    back to DONE so the implementer can attach another reviewer pass/report
+//    or reopen findings.
+func TestReviewFinishRefusedAfterRejectedFindingsAndReopenClosedReview(t *testing.T) {
+	t.Parallel()
+	c, _, _ := reviewCluster(t)
+
+	// Review #1: rejected findings blocks finish until fixed findings are submitted.
+	c.ok(nil, "review", "request", "-s", "brave-otter", "--model", "gemini-4-neon", "--title", "Guard finish after bad findings")
+	c.ok(nil, "review", "start", "1", "-s", "calm-heron", "--model", "claude-opus-5-5")
+
+	badReport := filepath.Join(t.TempDir(), "bad.md")
+	tooLong := strings.Repeat("x", 65)
+	if err := os.WriteFile(badReport, []byte(fmt.Sprintf("Review report.\n\n```json hotbed-findings\n{\"findings\":[{\"short_summary\":%q,\"summary\":\"A real defect.\",\"severity\":\"important\",\"file\":\"a.go\",\"line\":3}]}\n```\n", tooLong)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, e := c.fails("review", "findings", "1", "-s", "calm-heron", "--from-report", badReport); e.Code != api.CodeInvalidArgs {
+		t.Fatalf("bad findings = %+v, want INVALID_ARGS", e)
+	}
+
+	// Chained `review finish` must be refused and leave the review IN_PROGRESS (not CLOSED).
+	if _, e := c.fails("review", "finish", "1", "-s", "calm-heron", "--summary", "looks clean"); e.Code != api.CodeConflict || !strings.Contains(e.Message, "last findings submission was rejected") {
+		t.Fatalf("finish after rejected findings = %+v, want CONFLICT naming rejected findings", e)
+	}
+	rev1 := &pb.Review{}
+	c.ok(rev1, "review", "show", "1")
+	if rev1.State != pb.ReviewState_REVIEW_STATE_IN_PROGRESS {
+		t.Fatalf("review 1 state after blocked finish = %v, want IN_PROGRESS", rev1.State)
+	}
+	if len(rev1.Reviewers) != 1 || !strings.Contains(rev1.Reviewers[0].LastFindingsError, "longer than 60 characters") {
+		t.Fatalf("reviewer last_findings_error = %+v, want length error recorded", rev1.Reviewers)
+	}
+
+	// Resubmitting valid findings clears last_findings_error and allows finish.
+	goodReport := filepath.Join(t.TempDir(), "good.md")
+	if err := os.WriteFile(goodReport, []byte("Review report.\n\n```json hotbed-findings\n{\"findings\":[{\"short_summary\":\"A real defect\",\"summary\":\"A real defect.\",\"severity\":\"important\",\"file\":\"a.go\",\"line\":3}]}\n```\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c.ok(nil, "review", "findings", "1", "-s", "calm-heron", "--from-report", goodReport)
+	finished := &pb.Review{}
+	c.ok(finished, "review", "finish", "1", "-s", "calm-heron", "--summary", "1 important finding")
+	if finished.State != pb.ReviewState_REVIEW_STATE_DONE || len(finished.Findings) != 1 || finished.Reviewers[0].LastFindingsError != "" {
+		t.Fatalf("finished review 1 = state=%v findings=%d err=%q", finished.State, len(finished.Findings), finished.Reviewers[0].LastFindingsError)
+	}
+
+	// Review #2: `review fail` is still allowed after a rejected findings call.
+	c.ok(nil, "review", "request", "-s", "brave-otter", "--model", "gemini-4-neon", "--title", "Fail still works")
+	c.ok(nil, "review", "start", "2", "-s", "calm-heron", "--model", "claude-opus-5-5")
+	if _, e := c.fails("review", "findings", "2", "-s", "calm-heron", "--from-report", badReport); e.Code != api.CodeInvalidArgs {
+		t.Fatalf("review 2 bad findings = %+v, want INVALID_ARGS", e)
+	}
+	failed := &pb.Review{}
+	c.ok(failed, "review", "fail", "2", "-s", "calm-heron", "--reason", "aborted after malformed report")
+	if failed.State != pb.ReviewState_REVIEW_STATE_FAILED {
+		t.Fatalf("review 2 state after fail = %v, want FAILED", failed.State)
+	}
+
+	// Review #3: closed clean review can be reopened via `hotbed review reopen ID` (no finding IDs)
+	// and have a reviewer pass + report attached afterward.
+	c.ok(nil, "review", "request", "-s", "brave-otter", "--model", "gemini-4-neon", "--title", "Reopen closed review")
+	c.ok(nil, "review", "start", "3", "-s", "calm-heron", "--model", "claude-opus-5-5")
+	c.okIn(`{"findings":[]}`, nil, "review", "findings", "3", "-s", "calm-heron")
+	closedClean := &pb.Review{}
+	c.ok(closedClean, "review", "finish", "3", "-s", "calm-heron", "--summary", "no findings")
+	if closedClean.State != pb.ReviewState_REVIEW_STATE_CLOSED {
+		t.Fatalf("review 3 state = %v, want CLOSED", closedClean.State)
+	}
+	if _, e := c.fails("review", "start", "3", "-s", "calm-heron", "--model", "claude-opus-5-5"); e.Code != api.CodeConflict {
+		t.Fatalf("start on closed review 3 = %+v, want CONFLICT", e)
+	}
+
+	reopened := &pb.DecideFindingsResponse{}
+	c.ok(reopened, "review", "reopen", "3", "-s", "brave-otter")
+	if reopened.ReviewClosed {
+		t.Fatalf("reopened.ReviewClosed = true, want false")
+	}
+	rev3 := &pb.Review{}
+	c.ok(rev3, "review", "show", "3")
+	if rev3.State != pb.ReviewState_REVIEW_STATE_DONE || rev3.Closed != nil {
+		t.Fatalf("review 3 after reopen = state=%v closed=%v, want DONE and nil closed", rev3.State, rev3.Closed)
+	}
+
+	// Now attach the missed reviewer report cleanly.
+	c.ok(nil, "review", "start", "3", "-s", "calm-heron", "--model", "claude-opus-5-5")
+	c.ok(nil, "review", "findings", "3", "-s", "calm-heron", "--from-report", goodReport)
+	c.ok(rev3, "review", "finish", "3", "-s", "calm-heron", "--summary", "attached missed finding")
+	if rev3.State != pb.ReviewState_REVIEW_STATE_DONE || len(rev3.Findings) != 1 {
+		t.Fatalf("review 3 after attaching report = state=%v findings=%d", rev3.State, len(rev3.Findings))
 	}
 }

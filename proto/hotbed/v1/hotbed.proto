@@ -5936,6 +5936,10 @@ service ReviewService {
       omit: ["fix", "evidence"]
       params: [
         {
+          field: "finding_ids"
+          required: true
+        },
+        {
           field: "reason"
           help: "What you will do."
         }
@@ -5954,6 +5958,10 @@ service ReviewService {
       ]
       omit: ["fix", "evidence"]
       params: [
+        {
+          field: "finding_ids"
+          required: true
+        },
         {
           field: "reason"
           required: true
@@ -5974,6 +5982,10 @@ service ReviewService {
       omit: ["fix", "evidence"]
       params: [
         {
+          field: "finding_ids"
+          required: true
+        },
+        {
           field: "reason"
           required: true
           help: "Why you will not fix them."
@@ -5991,6 +6003,12 @@ service ReviewService {
         }
       ]
       omit: ["reason", "evidence"]
+      params: [
+        {
+          field: "finding_ids"
+          required: true
+        }
+      ]
     };
     option (command) = {
       name: "review invalid"
@@ -6003,6 +6021,12 @@ service ReviewService {
         }
       ]
       omit: ["reason", "fix"]
+      params: [
+        {
+          field: "finding_ids"
+          required: true
+        }
+      ]
     };
     option (command) = {
       name: "review defer"
@@ -6017,6 +6041,10 @@ service ReviewService {
       omit: ["fix", "evidence"]
       params: [
         {
+          field: "finding_ids"
+          required: true
+        },
+        {
           field: "reason"
           help: "Optional context or note to include in the filed board issue."
         }
@@ -6024,7 +6052,7 @@ service ReviewService {
     };
     option (command) = {
       name: "review reopen"
-      help: "Make decided findings (accepted, dismissed, won't fix, deferred, fixed or invalid) undecided again."
+      help: "Reopen a closed review (with no finding IDs), or make decided findings (accepted, dismissed, won't fix, deferred, fixed or invalid) undecided again."
       session: true
       fixed: [
         {
@@ -6181,6 +6209,9 @@ message Reviewer {
   string report = 10;
   // Number of findings reported by this reviewer.
   int32 findings_count = 11;
+  // Last rejected findings submission error for this reviewer pass; cleared on
+  // the next accepted AddFindings call so finish cannot close clean over lost findings (#17604).
+  string last_findings_error = 12;
 }
 
 // A response the user can give a finding with one click.
@@ -6605,10 +6636,9 @@ message DecideFindingsRequest {
     positional: true
     name: "id"
   }];
-  // The findings' numbers.
+  // The findings' numbers (omit on `review reopen` to reopen a closed review).
   repeated int32 finding_ids = 2 [(param) = {
     positional: true
-    required: true
     name: "finding"
   }];
   FindingDecision decision = 3;

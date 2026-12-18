@@ -83,7 +83,8 @@ user asked for a different provider or model:
                                     # finishes with no findings closes at once. Until then session start
                                     # and every poll remind you of its open and accepted findings.
                                     # (hotbed review close 7 still closes by hand, and on a closed review
-                                    # returns it as it is.)
+                                    # returns it as it is; hotbed review reopen 7 with no finding IDs
+                                    # reopens a closed review so findings can be reopened or a report attached.)
    hotbed review link 7             # the review's page in the cockpit: send it to the user
    hotbed review responses 7        # the responses since you last read them (poll says when one comes)
    ```
