@@ -38,6 +38,8 @@ export interface WorkerSocketAttachment {
 	connId?: string;
 	/** Owning ControllerDO name notified on connect/disconnect when hosted in WorkerTunnelDO. */
 	controllerDoName?: string;
+	/** True when the worker advertised `tunnel-ping` in X-Hotbed-Tunnel-Caps (#19082). */
+	tunnelPing?: boolean;
 }
 
 /**
@@ -157,6 +159,10 @@ export type TunnelDownMessage =
 			id: string;
 			closeCode?: number;
 			closeReason?: string;
+	  }
+	| {
+			type: "tunnel_ping";
+			id: string;
 	  };
 
 export type TunnelUpMessage =
@@ -242,6 +248,10 @@ export type TunnelUpMessage =
 			id: string;
 			closeCode?: number;
 			closeReason?: string;
+	  }
+	| {
+			type: "tunnel_pong";
+			id: string;
 	  };
 
 /** A client's end of a pipe to a worker, as the controller relays it. */
@@ -649,6 +659,7 @@ export class WorkerTunnelHub {
 	private readonly httpProxies = new Map<string, PendingHttpProxy>();
 	private readonly wsProxies = new Map<string, PendingWsProxy>();
 	private readonly connectWaiters = new Map<string, Set<() => void>>();
+	private readonly lastInboundAt = new WeakMap<WebSocket, number>();
 	/**
 	 * How long a call waits for a disconnected worker to reconnect before
 	 * failing WorkerUnreachable. Tests shorten it (POST /__test/config
@@ -657,11 +668,15 @@ export class WorkerTunnelHub {
 	reconnectWaitMs: number;
 	/**
 	 * Periodic liveness check interval for in-flight unary / client-stream RPCs.
-	 * Catches sockets that transition out of WebSocket.OPEN without delivering a
-	 * webSocketClose callback (e.g. a DO isolate draining across a deploy) so a
-	 * 15-minute Sync does not sit silent until SYNC_RPC_TIMEOUT_MS expires.
+	 * Catches sockets that die without delivering a webSocketClose callback
+	 * (e.g. a DO isolate draining across a deploy) so a 15-minute Sync does not
+	 * sit silent until SYNC_RPC_TIMEOUT_MS expires (#19082).
 	 */
 	socketLivenessPollMs = 5_000;
+	/** Idle window during an in-flight RPC before sending an active tunnel probe. */
+	socketLivenessPingAfterMs = 10_000;
+	/** Time after a `tunnel_ping` probe without any inbound frame before failing the RPC. */
+	socketLivenessPongTimeoutMs = 15_000;
 
 	constructor(ctx: DurableObjectState, reconnectWaitMs = DEFAULT_RECONNECT_WAIT_MS) {
 		this.ctx = ctx;
@@ -692,7 +707,87 @@ export class WorkerTunnelHub {
 		);
 		this.ctx.acceptWebSocket(server, [attachment.nodeId, `host:${attachment.hostname}`]);
 		server.serializeAttachment(attachment);
+		this.lastInboundAt.set(server, Date.now());
 		this.notifyConnected(attachment.nodeId);
+	}
+
+	/**
+	 * Monitors an in-flight RPC's socket without waking idle/hibernated DOs:
+	 * 1. Fails immediately if readyState leaves OPEN or the socket leaves ctx.getWebSockets(nodeId).
+	 * 2. After `socketLivenessPingAfterMs` of silence on ws, sends a `tunnel_ping` (for workers
+	 *    advertising `tunnel-ping`) or legacy `"ping"`, failing immediately if send() throws.
+	 * 3. For `tunnel-ping` workers, fails if no inbound message (including `tunnel_pong`) arrives
+	 *    within `socketLivenessPongTimeoutMs` — catching draining DO isolates where workerd keeps
+	 *    readyState === OPEN after the worker's TCP connection already saw EOF (#19082).
+	 */
+	private watchSocketLiveness(
+		ws: WebSocket,
+		nodeId: string,
+		host: string,
+		supportsPing: boolean,
+		onDead: (err: HotbedError) => void,
+	): () => void {
+		if (this.socketLivenessPollMs <= 0) return () => {};
+		const startedAt = Date.now();
+		let probeSentAt = 0;
+		let lastLegacyProbeAt = 0;
+		let stopped = false;
+		let timer: ReturnType<typeof setInterval> | undefined;
+		const stop = () => {
+			stopped = true;
+			if (timer !== undefined) {
+				clearInterval(timer);
+				timer = undefined;
+			}
+		};
+		const fail = (message: string) => {
+			stop();
+			onDead(
+				hotbedError(ErrorCode.WorkerUnreachable, message, {
+					retryable: true,
+				}),
+			);
+		};
+		timer = setInterval(() => {
+			if (stopped) return;
+			if (ws.readyState !== WebSocket.OPEN || !this.ctx.getWebSockets(nodeId).includes(ws)) {
+				fail(`${host} disconnected`);
+				return;
+			}
+			const now = Date.now();
+			const lastSeen = Math.max(startedAt, this.lastInboundAt.get(ws) ?? 0);
+			if (supportsPing) {
+				if (probeSentAt > 0) {
+					if (lastSeen >= probeSentAt) {
+						probeSentAt = 0;
+					} else if (now - probeSentAt >= this.socketLivenessPongTimeoutMs) {
+						fail(`${host} tunnel unresponsive`);
+						return;
+					}
+				}
+				if (probeSentAt === 0 && now - lastSeen >= this.socketLivenessPingAfterMs) {
+					probeSentAt = now;
+					try {
+						ws.send(
+							JSON.stringify({
+								type: "tunnel_ping",
+								id: randomHex(4),
+							} satisfies TunnelDownMessage),
+						);
+					} catch {
+						fail(`${host} disconnected`);
+					}
+				}
+			} else if (now - Math.max(lastSeen, lastLegacyProbeAt) >= this.socketLivenessPingAfterMs) {
+				lastLegacyProbeAt = now;
+				try {
+					ws.send("ping");
+				} catch {
+					fail(`${host} disconnected`);
+				}
+			}
+		}, this.socketLivenessPollMs);
+		return stop;
 	}
 
 	private notifyConnected(nodeId: string): void {
@@ -827,6 +922,7 @@ export class WorkerTunnelHub {
 	}
 
 	handleMessage(ws: WebSocket, message: string | ArrayBuffer): void {
+		this.lastInboundAt.set(ws, Date.now());
 		const text =
 			typeof message === "string" ? message : new TextDecoder().decode(new Uint8Array(message));
 		if (text === "ping") {
@@ -837,6 +933,9 @@ export class WorkerTunnelHub {
 		try {
 			msg = JSON.parse(text) as TunnelUpMessage;
 		} catch {
+			return;
+		}
+		if (msg.type === "tunnel_pong") {
 			return;
 		}
 		if (msg.type === "pipe_opened" || msg.type === "pipe_data" || msg.type === "pipe_close") {
@@ -1131,12 +1230,9 @@ export class WorkerTunnelHub {
 						sendCancel();
 						reject(abortError(host, procedure, signal));
 					};
-					let livenessTimer: ReturnType<typeof setInterval> | undefined;
+					let stopLiveness = () => {};
 					const cleanup = () => {
-						if (livenessTimer !== undefined) {
-							clearInterval(livenessTimer);
-							livenessTimer = undefined;
-						}
+						stopLiveness();
 						signal?.removeEventListener("abort", onAbort);
 					};
 					const timer = setTimeout(() => {
@@ -1149,20 +1245,18 @@ export class WorkerTunnelHub {
 							}),
 						);
 					}, timeoutMs);
-					if (this.socketLivenessPollMs > 0) {
-						livenessTimer = setInterval(() => {
-							if (curSock.ws.readyState !== WebSocket.OPEN) {
-								if (!this.pending.delete(id)) return;
-								clearTimeout(timer);
-								cleanup();
-								reject(
-									hotbedError(ErrorCode.WorkerUnreachable, `${host} disconnected`, {
-										retryable: true,
-									}),
-								);
-							}
-						}, this.socketLivenessPollMs);
-					}
+					stopLiveness = this.watchSocketLiveness(
+						curSock.ws,
+						nodeId,
+						host,
+						Boolean(curSock.meta.tunnelPing),
+						(err) => {
+							if (!this.pending.delete(id)) return;
+							clearTimeout(timer);
+							cleanup();
+							reject(err);
+						},
+					);
 					signal?.addEventListener("abort", onAbort, { once: true });
 					this.pending.set(id, {
 						kind: "unary",
@@ -1408,13 +1502,10 @@ export class WorkerTunnelHub {
 		let settled = false;
 		const stopRead = new AbortController();
 		const result = new Promise<Uint8Array>((resolve, reject) => {
-			let livenessTimer: ReturnType<typeof setInterval> | undefined;
+			let stopLiveness = () => {};
 			const cleanup = () => {
 				settled = true;
-				if (livenessTimer !== undefined) {
-					clearInterval(livenessTimer);
-					livenessTimer = undefined;
-				}
+				stopLiveness();
 				stopRead.abort();
 			};
 			const timer = setTimeout(() => {
@@ -1427,20 +1518,18 @@ export class WorkerTunnelHub {
 					}),
 				);
 			}, timeoutMs);
-			if (this.socketLivenessPollMs > 0) {
-				livenessTimer = setInterval(() => {
-					if (sock.ws.readyState !== WebSocket.OPEN) {
-						if (!this.pending.delete(id)) return;
-						clearTimeout(timer);
-						cleanup();
-						reject(
-							hotbedError(ErrorCode.WorkerUnreachable, `${host} disconnected`, {
-								retryable: true,
-							}),
-						);
-					}
-				}, this.socketLivenessPollMs);
-			}
+			stopLiveness = this.watchSocketLiveness(
+				sock.ws,
+				nodeId,
+				host,
+				Boolean(sock.meta.tunnelPing),
+				(err) => {
+					if (!this.pending.delete(id)) return;
+					clearTimeout(timer);
+					cleanup();
+					reject(err);
+				},
+			);
 			this.pending.set(id, {
 				kind: "unary",
 				nodeId,
@@ -1679,7 +1768,7 @@ export class WorkerTunnelHub {
 		};
 		let settled = false;
 		const result = new Promise<Uint8Array>((resolve, reject) => {
-			let livenessTimer: ReturnType<typeof setInterval> | undefined;
+			let stopLiveness = () => {};
 			const onAbort = () => {
 				cleanup();
 				clearTimeout(timer);
@@ -1689,10 +1778,7 @@ export class WorkerTunnelHub {
 			};
 			const cleanup = () => {
 				settled = true;
-				if (livenessTimer !== undefined) {
-					clearInterval(livenessTimer);
-					livenessTimer = undefined;
-				}
+				stopLiveness();
 				signal?.removeEventListener("abort", onAbort);
 			};
 			const timer = setTimeout(() => {
@@ -1705,20 +1791,18 @@ export class WorkerTunnelHub {
 					}),
 				);
 			}, timeoutMs);
-			if (this.socketLivenessPollMs > 0) {
-				livenessTimer = setInterval(() => {
-					if (sock.ws.readyState !== WebSocket.OPEN) {
-						if (!this.pending.delete(id)) return;
-						clearTimeout(timer);
-						cleanup();
-						reject(
-							hotbedError(ErrorCode.WorkerUnreachable, `${host} disconnected`, {
-								retryable: true,
-							}),
-						);
-					}
-				}, this.socketLivenessPollMs);
-			}
+			stopLiveness = this.watchSocketLiveness(
+				sock.ws,
+				nodeId,
+				host,
+				Boolean(sock.meta.tunnelPing),
+				(err) => {
+					if (!this.pending.delete(id)) return;
+					clearTimeout(timer);
+					cleanup();
+					reject(err);
+				},
+			);
 			signal?.addEventListener("abort", onAbort, { once: true });
 			this.pending.set(id, {
 				kind: "unary",

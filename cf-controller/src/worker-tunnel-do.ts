@@ -163,6 +163,11 @@ export class WorkerTunnelDO extends DurableObject<ControllerEnv> {
 			const connectedAtRaw = Number(request.headers.get(INTERNAL_TUNNEL_CONNECTED_AT_HEADER) ?? "");
 			const connectedAt =
 				Number.isFinite(connectedAtRaw) && connectedAtRaw > 0 ? connectedAtRaw : Date.now();
+			const tunnelCaps = (request.headers.get("X-Hotbed-Tunnel-Caps") ?? "")
+				.split(",")
+				.map((s) => s.trim())
+				.filter(Boolean);
+			const tunnelPing = tunnelCaps.includes("tunnel-ping");
 			const connId = randomHex(8);
 			const pair = new WebSocketPair();
 			this.hub.accept(pair[1], {
@@ -171,6 +176,7 @@ export class WorkerTunnelDO extends DurableObject<ControllerEnv> {
 				connectedAt,
 				connId,
 				controllerDoName: controllerDoName || undefined,
+				tunnelPing: tunnelPing || undefined,
 			});
 			if (controllerDoName) {
 				try {

@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -1035,5 +1036,107 @@ func TestTunnelOverflowingPipeClosesOnlyThatPipe(t *testing.T) {
 	case <-served:
 	case <-time.After(5 * time.Second):
 		t.Fatal("serveTunnelOnceWithOptions did not return")
+	}
+}
+
+func TestWorkerTunnelAdvertisesAndAnswersTunnelPingDuringStalledSync(t *testing.T) {
+	stalled := &stalledSyncService{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	defer close(stalled.release)
+
+	srv := httpx.NewServer()
+	hotbedv1connect.RegisterWorkspaceServiceHandler(srv, stalled)
+	mux := http.NewServeMux()
+	connecthttp.Mount(mux, srv)
+	handler := httpx.WithStaticPeer(httpx.Peer{NodeID: "cf:cluster-1", Hostname: "controller"}, mux)
+
+	done := make(chan error, 1)
+	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if caps := r.Header.Get("X-Hotbed-Tunnel-Caps"); !strings.Contains(caps, "tunnel-ping") {
+			done <- fmt.Errorf("X-Hotbed-Tunnel-Caps = %q, want tunnel-ping", caps)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			done <- err
+			return
+		}
+		defer c.CloseNow()
+
+		send := func(msg tunnelDownMessage) {
+			b, _ := json.Marshal(msg)
+			_ = c.Write(r.Context(), websocket.MessageText, b)
+		}
+		readUp := func() (tunnelUpMessage, error) {
+			for {
+				_, data, err := c.Read(r.Context())
+				if err != nil {
+					return tunnelUpMessage{}, err
+				}
+				if string(data) == "ping" {
+					_ = c.Write(r.Context(), websocket.MessageText, []byte("pong"))
+					continue
+				}
+				var up tunnelUpMessage
+				if err := json.Unmarshal(data, &up); err != nil {
+					return tunnelUpMessage{}, err
+				}
+				return up, nil
+			}
+		}
+
+		// Start a stalled Sync client stream.
+		send(tunnelDownMessage{
+			Type:         "rpc_req",
+			ID:           "sync-1",
+			Procedure:    hotbedv1connect.WorkspaceServiceSyncProcedure,
+			ClientStream: true,
+		})
+		hdrBytes, _ := proto.Marshal(&pb.SyncRequest{
+			Msg: &pb.SyncRequest_Header{Header: &pb.SyncHeader{WorkspaceId: "ws-1", Repo: "app"}},
+		})
+		send(tunnelDownMessage{Type: "rpc_send", ID: "sync-1", Body: base64.StdEncoding.EncodeToString(hdrBytes)})
+		<-stalled.started
+
+		// While Sync is blocked in-flight, controller's tunnel_ping must get a matching tunnel_pong promptly.
+		send(tunnelDownMessage{Type: "tunnel_ping", ID: "probe-42"})
+		up, err := readUp()
+		if err != nil {
+			done <- fmt.Errorf("read tunnel_pong: %w", err)
+			return
+		}
+		if up.Type != "tunnel_pong" || up.ID != "probe-42" {
+			done <- fmt.Errorf("got %+v, want tunnel_pong id=probe-42", up)
+			return
+		}
+		done <- nil
+		_ = c.Close(websocket.StatusNormalClosure, "done")
+	}))
+	defer wsSrv.Close()
+
+	wsURL, err := tunnelWSURL(wsSrv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	served := make(chan error, 1)
+	go func() {
+		served <- serveTunnelOnce(t.Context(), handler, nil, wsURL, "tok", httpx.Peer{NodeID: "node-1", Hostname: "ubu1"}, wsSrv.Client())
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for tunnel_ping/tunnel_pong test")
+	}
+	select {
+	case <-served:
+	case <-time.After(5 * time.Second):
+		t.Fatal("serveTunnelOnce did not return")
 	}
 }

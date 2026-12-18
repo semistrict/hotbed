@@ -305,6 +305,7 @@ func serveTunnelOnceWithOptions(
 	if self.Hostname != "" {
 		headers.Set("X-Hotbed-Host", self.Hostname)
 	}
+	headers.Set("X-Hotbed-Tunnel-Caps", "tunnel-ping")
 	dialCtx, dialCancel := context.WithTimeout(ctx, 20*time.Second)
 	defer dialCancel()
 
@@ -416,6 +417,11 @@ func serveTunnelOnceWithOptions(
 			continue
 		}
 		switch req.Type {
+		case "tunnel_ping":
+			// Reply off the read loop so long-running RPCs cannot stall liveness probes (#19082).
+			pingID := req.ID
+			pongSend := whileLive(connCtx, sendMsg)
+			go pongSend(tunnelUpMessage{Type: "tunnel_pong", ID: pingID})
 		case "rpc_cancel", "http_cancel":
 			inflightMu.Lock()
 			cancel := inflight[req.ID]

@@ -452,4 +452,173 @@ describe("ControllerDO CPU bottleneck regression tests", () => {
 		expect(sentFrames).toBeGreaterThanOrEqual(2); // rpc_req + rpc_send
 		expect(streamCanceled).toBe(true);
 	});
+
+	it("fails fast when socket leaves getWebSockets() even if readyState remains OPEN (#19082)", async () => {
+		let activeSockets: WebSocket[] = [];
+		const fakeWs = {
+			get readyState() {
+				return WebSocket.OPEN;
+			},
+			send() {},
+			deserializeAttachment() {
+				return { nodeId: "node-ubu1", hostname: "ubu1", connectedAt: 1, connId: "c1" };
+			},
+		} as unknown as WebSocket;
+		activeSockets = [fakeWs];
+		const fakeCtx = {
+			setWebSocketAutoResponse() {},
+			getWebSockets() {
+				return activeSockets;
+			},
+		} as unknown as DurableObjectState;
+
+		const hub = new WorkerTunnelHub(fakeCtx);
+		hub.socketLivenessPollMs = 15;
+
+		const stream = new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(encodeTunnelFrame(TUNNEL_FRAME_MSG, new Uint8Array([1, 2, 3])));
+				controller.close();
+			},
+		});
+		const callPromise = hub.callClientStreamRaw({
+			nodeId: "node-ubu1",
+			host: "ubu1",
+			procedure: "/hotbed.v1.WorkspaceService/Sync",
+			stream,
+			timeoutMs: 15 * 60_000,
+		});
+
+		setTimeout(() => {
+			activeSockets = [];
+		}, 25);
+
+		const start = Date.now();
+		await expect(callPromise).rejects.toThrow(/ubu1 disconnected/);
+		expect(Date.now() - start).toBeLessThan(2_000);
+	});
+
+	it("detects blackholed draining sockets via tunnel_ping/tunnel_pong while keeping slow live Sync alive (#19082)", async () => {
+		// 1. Dead/blackholed socket where readyState stays OPEN, getWebSockets keeps the socket,
+		// and ws.send() does not throw (draining DO isolate across deploy): tunnel_ping gets no
+		// tunnel_pong, so Sync fails fast instead of waiting 15 minutes.
+		const sentPings: string[] = [];
+		const blackholeWs = {
+			get readyState() {
+				return WebSocket.OPEN;
+			},
+			send(data: string) {
+				try {
+					const parsed = JSON.parse(data) as TunnelDownMessage;
+					if (parsed.type === "tunnel_ping") sentPings.push(parsed.id);
+				} catch {
+					// ignore
+				}
+			},
+			deserializeAttachment() {
+				return {
+					nodeId: "node-ubu1",
+					hostname: "ubu1",
+					connectedAt: 1,
+					connId: "c1",
+					tunnelPing: true,
+				};
+			},
+		} as unknown as WebSocket;
+		const blackholeCtx = {
+			setWebSocketAutoResponse() {},
+			getWebSockets() {
+				return [blackholeWs];
+			},
+		} as unknown as DurableObjectState;
+		const deadHub = new WorkerTunnelHub(blackholeCtx);
+		deadHub.socketLivenessPollMs = 15;
+		deadHub.socketLivenessPingAfterMs = 20;
+		deadHub.socketLivenessPongTimeoutMs = 40;
+
+		const deadStream = new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(encodeTunnelFrame(TUNNEL_FRAME_MSG, new Uint8Array([1])));
+				controller.close();
+			},
+		});
+		const startDead = Date.now();
+		await expect(
+			deadHub.callClientStreamRaw({
+				nodeId: "node-ubu1",
+				host: "ubu1",
+				procedure: "/hotbed.v1.WorkspaceService/Sync",
+				stream: deadStream,
+				timeoutMs: 15 * 60_000,
+			}),
+		).rejects.toThrow(/ubu1 tunnel unresponsive/);
+		expect(Date.now() - startDead).toBeLessThan(2_000);
+		expect(sentPings.length).toBeGreaterThanOrEqual(1);
+
+		// 2. Live slow Sync that answers tunnel_ping with tunnel_pong survives past pingAfter+pongTimeout.
+		let liveHub!: WorkerTunnelHub;
+		let rpcId = "";
+		let pongs = 0;
+		const liveWs = {
+			get readyState() {
+				return WebSocket.OPEN;
+			},
+			send(data: string) {
+				const parsed = JSON.parse(data) as TunnelDownMessage;
+				if (parsed.type === "rpc_req") rpcId = parsed.id;
+				if (parsed.type === "tunnel_ping") {
+					pongs++;
+					liveHub.handleMessage(
+						liveWs,
+						JSON.stringify({ type: "tunnel_pong", id: parsed.id } satisfies TunnelUpMessage),
+					);
+				}
+			},
+			deserializeAttachment() {
+				return {
+					nodeId: "node-ubu1",
+					hostname: "ubu1",
+					connectedAt: 1,
+					connId: "c2",
+					tunnelPing: true,
+				};
+			},
+		} as unknown as WebSocket;
+		liveHub = new WorkerTunnelHub({
+			setWebSocketAutoResponse() {},
+			getWebSockets() {
+				return [liveWs];
+			},
+		} as unknown as DurableObjectState);
+		liveHub.socketLivenessPollMs = 15;
+		liveHub.socketLivenessPingAfterMs = 20;
+		liveHub.socketLivenessPongTimeoutMs = 40;
+
+		const liveStream = new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(encodeTunnelFrame(TUNNEL_FRAME_MSG, new Uint8Array([9])));
+				controller.close();
+			},
+		});
+		const liveCall = liveHub.callClientStreamRaw({
+			nodeId: "node-ubu1",
+			host: "ubu1",
+			procedure: "/hotbed.v1.WorkspaceService/Sync",
+			stream: liveStream,
+			timeoutMs: 15 * 60_000,
+		});
+		// Wait longer than pingAfter + pongTimeout before sending the RPC reply.
+		await new Promise((r) => setTimeout(r, 120));
+		liveHub.handleMessage(
+			liveWs,
+			JSON.stringify({
+				type: "rpc_msg",
+				id: rpcId,
+				body: encodeBase64(new Uint8Array([42])),
+			} satisfies TunnelUpMessage),
+		);
+		const body = await liveCall;
+		expect(Array.from(body)).toEqual([42]);
+		expect(pongs).toBeGreaterThanOrEqual(2);
+	});
 });
