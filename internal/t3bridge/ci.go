@@ -267,7 +267,11 @@ func (f ciFailure) details(ctx context.Context, reader ciReader, budget int) str
 	room := budget - body.Len()
 	if reader != nil && room > len(cut) && ctx.Err() == nil && (f.job.CommandId != "" || f.job.LogObjectKey != "") {
 		offset := max(0, f.job.LogBytesRaw-int64(room))
-		log, err := reader.GetCILog(ctx, &pb.GetCILogRequest{RunId: f.RunId, JobId: f.JobId, AfterOffset: offset, MaxBytes: int32(room)})
+		source := ""
+		if f.job.LogObjectKey != "" {
+			source = "r2"
+		}
+		log, err := reader.GetCILog(ctx, &pb.GetCILogRequest{RunId: f.RunId, JobId: f.JobId, AfterOffset: offset, MaxBytes: int32(room), Source: source})
 		if err == nil {
 			text := log.GetText()
 			if offset > 0 || !log.GetEof() || len(text) > room {

@@ -10160,6 +10160,10 @@ message GetCILogRequest {
     name: "max-bytes"
     default: "262144"
   }];
+  // Pin the read source across pages ("live" or "r2"); pass the previous
+  // response's source so cursor offsets stay valid if the job archives
+  // mid-paging. Empty picks archived "r2" when available, else "live".
+  string source = 5 [(param) = {name: "source"}];
 }
 
 message GetCILogResponse {

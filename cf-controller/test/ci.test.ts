@@ -855,6 +855,148 @@ describe("CI settlement output EOF barrier, SHA recording, and skipped jobs (#16
 		expect(p1.text + pWait.text + p2.text).toBe(sample);
 	});
 
+	it("keeps live cursor coordinates valid after settlement publishes the shorter R2 archive (#16597)", async () => {
+		const enc = (t: string) => new TextEncoder().encode(t);
+		const envelopeB64 = btoa(
+			JSON.stringify({
+				run_id: "ci-test1",
+				job_id: "ci-test1/test",
+				attempt: 1,
+				conclusion: "success",
+				sha: "1111111111111111111111111111111111111111",
+			}),
+		);
+		const resultLine = `::hotbed-ci-result::${envelopeB64}\n`;
+		const chunks = [
+			{ offset: 0, nextOffset: 10, receivedAt: 1, data: enc("0123456789") },
+			// Dropped-bytes marker advances live cursor to offset 500 while displaying 9 bytes.
+			{ offset: 10, nextOffset: 500, receivedAt: 2, data: enc("[dropped]") },
+			{ offset: 500, nextOffset: 510, receivedAt: 3, data: enc("abcdefghi\n") },
+			{
+				offset: 510,
+				nextOffset: 510 + resultLine.length,
+				receivedAt: 4,
+				data: enc(resultLine),
+			},
+		];
+		const h = makeSettleHarness({
+			nowMs: 2100,
+			run: baseRun(),
+			jobs: [baseJob()],
+			finishedByCmd: new Map([
+				[
+					"cmd-1",
+					{ state: CommandState.SUCCEEDED, exitCode: 0, seconds: 1, endedAt: 2100n, reason: "" },
+				],
+			]),
+			streamByCmd: new Map([["cmd-1", { chunks, eof: true, hasOutput: true }]]),
+		});
+
+		// 1. Live page reads through the compaction marker -> cursor at offset 500.
+		const p1 = (await h.impl.getCILog(
+			create(GetCILogRequestSchema, { runId: "ci-test1", afterOffset: 0n, maxBytes: 19 }),
+			{} as never,
+		)) as GetCILogResponse;
+		expect(p1.source).toBe("live");
+		expect(p1.text).toBe("0123456789[dropped]");
+		expect(p1.nextOffset).toBe(500n);
+		expect(p1.eof).toBe(false);
+
+		// 2. Settlement publishes the compact 29-byte R2 archive (result line stripped).
+		await h.runner.settleCI();
+		const settledJob = h.jobs.get("ci-test1/test")!;
+		expect(settledJob.logObjectKey).toBeTruthy();
+		expect(settledJob.logBytesRaw).toBe(29);
+
+		// 3. Pinned "live" follow-up page continues in CommandDO coordinates and returns the unread tail.
+		const p2Pinned = (await h.impl.getCILog(
+			create(GetCILogRequestSchema, {
+				runId: "ci-test1",
+				afterOffset: p1.nextOffset,
+				maxBytes: 10,
+				source: p1.source,
+			}),
+			{} as never,
+		)) as GetCILogResponse;
+		expect(p2Pinned.source).toBe("live");
+		expect(p2Pinned.text).toBe("abcdefghi\n");
+		expect(p2Pinned.nextOffset).toBe(510n);
+		expect(p2Pinned.eof).toBe(false);
+
+		// 4. Even an unpinned legacy caller crossing settlement with cursor 500 > archive 29 bytes
+		// receives the unread tail instead of silent empty EOF.
+		const p2Auto = (await h.impl.getCILog(
+			create(GetCILogRequestSchema, {
+				runId: "ci-test1",
+				afterOffset: p1.nextOffset,
+				maxBytes: 10,
+			}),
+			{} as never,
+		)) as GetCILogResponse;
+		expect(p2Auto.source).toBe("live");
+		expect(p2Auto.text).toBe("abcdefghi\n");
+		expect(p2Auto.nextOffset).toBe(510n);
+
+		// 5. Pinned "r2" reads the clean archived log from offset 0.
+		const r2Full = (await h.impl.getCILog(
+			create(GetCILogRequestSchema, {
+				runId: "ci-test1",
+				afterOffset: 0n,
+				maxBytes: 64,
+				source: "r2",
+			}),
+			{} as never,
+		)) as GetCILogResponse;
+		expect(r2Full.source).toBe("r2");
+		expect(r2Full.text).toBe("0123456789[dropped]abcdefghi\n");
+		expect(r2Full.eof).toBe(true);
+
+		// 6. Pinned source errors fail clearly instead of silently switching coordinate spaces.
+		await expect(
+			h.impl.getCILog(
+				create(GetCILogRequestSchema, { runId: "ci-test1", source: "bogus" }),
+				{} as never,
+			),
+		).rejects.toThrow(/invalid CI log source/);
+
+		// Remove live CommandDO output to simulate 30-day retention expiry: pinned live cursor > 0 fails clearly.
+		const expiredH = makeSettleHarness({
+			nowMs: 2100,
+			run: baseRun(),
+			jobs: [
+				baseJob({
+					status: "completed",
+					conclusion: "success",
+					logObjectKey: settledJob.logObjectKey,
+				}),
+			],
+			finishedByCmd: new Map(),
+			streamByCmd: new Map(),
+		});
+		expiredH.store.set(settledJob.logObjectKey, h.store.get(settledJob.logObjectKey)!);
+		await expect(
+			expiredH.impl.getCILog(
+				create(GetCILogRequestSchema, { runId: "ci-test1", afterOffset: 500n, source: "live" }),
+				{} as never,
+			),
+		).rejects.toThrow(/live log stream.*no longer available/);
+
+		// Pinned r2 on an unarchived job fails clearly instead of falling back to live.
+		const unarchivedH = makeSettleHarness({
+			nowMs: 2100,
+			run: baseRun(),
+			jobs: [baseJob()],
+			finishedByCmd: new Map(),
+			streamByCmd: new Map([["cmd-1", { chunks, eof: true, hasOutput: true }]]),
+		});
+		await expect(
+			unarchivedH.impl.getCILog(
+				create(GetCILogRequestSchema, { runId: "ci-test1", afterOffset: 0n, source: "r2" }),
+				{} as never,
+			),
+		).rejects.toThrow(/archived R2 log.*not available/);
+	});
+
 	it("settles skipped jobs as skipped (not failure) and releases their workspaces even with keepOnFail", async () => {
 		const enc = new TextEncoder();
 		const envelopeB64 = btoa(

@@ -4626,40 +4626,41 @@ export function createCIService(
 			}
 			const afterOff = Math.max(0, Number(req.afterOffset));
 			const maxBytes = req.maxBytes > 0 ? Math.min(req.maxBytes, 4 << 20) : 262144;
-
-			// 1. Completed & archived in R2 Object Store -> stream & gunzip directly from R2!
-			if (job.logObjectKey && gcBucket) {
-				const obj = await gcBucket.get(job.logObjectKey);
-				if (obj) {
-					const gz = new Uint8Array(await obj.arrayBuffer());
-					const plain = await gunzipBytes(gz);
-					const start = Math.min(afterOff, plain.byteLength);
-					const rest = plain.subarray(start);
-					const slice = rest.subarray(0, utf8SafePageLength(rest, maxBytes, true));
-					return create(GetCILogResponseSchema, {
-						runId: job.runId,
-						jobId: job.id,
-						source: "r2",
-						text: new TextDecoder().decode(slice),
-						nextOffset: BigInt(start + slice.byteLength),
-						eof: start + slice.byteLength >= plain.byteLength,
-						totalBytes: BigInt(plain.byteLength),
-						expiresAt: BigInt(job.logExpiresAt),
-					});
-				}
+			const requestedSource = req.source.trim().toLowerCase();
+			if (requestedSource !== "" && requestedSource !== "live" && requestedSource !== "r2") {
+				throw hotbedError(
+					ErrorCode.InvalidArgs,
+					`invalid CI log source "${req.source}" (expected "live" or "r2")`,
+				);
 			}
 
-			// 2. Live / ongoing job -> read fast streaming chunks directly from CommandDO!
 			let commandId = job.commandId;
 			if (!commandId && job.mergeGroup && job.status === "queued") {
 				const owner = ctrl.store.ci.getJob(mergeGroup(job)!.members[0].jobId);
 				if (owner.mergeGroup === job.mergeGroup) commandId = owner.commandId;
 			}
-			if (commandId) {
+
+			const buildR2Page = (plain: Uint8Array) => {
+				const start = Math.min(afterOff, plain.byteLength);
+				const rest = plain.subarray(start);
+				const slice = rest.subarray(0, utf8SafePageLength(rest, maxBytes, true));
+				return create(GetCILogResponseSchema, {
+					runId: job.runId,
+					jobId: job.id,
+					source: "r2",
+					text: new TextDecoder().decode(slice),
+					nextOffset: BigInt(start + slice.byteLength),
+					eof: start + slice.byteLength >= plain.byteLength,
+					totalBytes: BigInt(plain.byteLength),
+					expiresAt: BigInt(job.logExpiresAt),
+				});
+			};
+
+			const readLivePage = async (cmdId: string) => {
 				// Ask for at least 4 bytes so a 2..4-byte UTF-8 sequence starting at
 				// afterOff can complete intact even when maxBytes < 4 (#16599).
 				const readBudget = Math.max(maxBytes, 4);
-				const stream = await ctrl.commands.readOutputChunks(commandId, afterOff, readBudget);
+				const stream = await ctrl.commands.readOutputChunks(cmdId, afterOff, readBudget);
 				let total = 0;
 				let floorBytes = 0;
 				const parts: Uint8Array[] = [];
@@ -4719,16 +4720,89 @@ export function createCIService(
 				const page = merged.subarray(0, floorBytes + safeContLen);
 				const finalNextOff = nextOff - droppedTail;
 				const cut = hasMoreChunks || droppedTail > 0;
-				return create(GetCILogResponseSchema, {
-					runId: job.runId,
-					jobId: job.id,
-					source: "live",
-					text: new TextDecoder().decode(page),
-					nextOffset: BigInt(finalNextOff),
-					eof: stream.eof && !cut,
-					totalBytes: BigInt(finalNextOff),
-					expiresAt: 0n,
-				});
+				return {
+					hasOutput: stream.hasOutput,
+					hasBytes: page.byteLength > 0,
+					response: create(GetCILogResponseSchema, {
+						runId: job.runId,
+						jobId: job.id,
+						source: "live",
+						text: new TextDecoder().decode(page),
+						nextOffset: BigInt(finalNextOff),
+						eof: stream.eof && !cut,
+						totalBytes: BigInt(finalNextOff),
+						expiresAt: 0n,
+					}),
+				};
+			};
+
+			// Pinned "r2" source: stay strictly in archived R2 byte coordinates (#16597).
+			if (requestedSource === "r2") {
+				if (job.logObjectKey && gcBucket) {
+					const obj = await gcBucket.get(job.logObjectKey);
+					if (obj) {
+						const gz = new Uint8Array(await obj.arrayBuffer());
+						const plain = await gunzipBytes(gz);
+						return buildR2Page(plain);
+					}
+				}
+				throw hotbedError(
+					ErrorCode.NotFound,
+					`archived R2 log for CI job "${job.id}" is not available`,
+				);
+			}
+
+			// Pinned "live" source: stay strictly in CommandDO offset coordinates even
+			// after settlement publishes the shorter R2 archive (#16597).
+			if (requestedSource === "live") {
+				if (!commandId) {
+					if (afterOff > 0) {
+						throw hotbedError(
+							ErrorCode.NotFound,
+							`live log stream for CI job "${job.id}" is not available; restart from offset 0${job.logObjectKey ? ' with source "r2"' : ""}`,
+						);
+					}
+					return create(GetCILogResponseSchema, {
+						runId: job.runId,
+						jobId: job.id,
+						source: "live",
+						text: "",
+						nextOffset: 0n,
+						eof: job.status === "completed",
+						totalBytes: 0n,
+					});
+				}
+				const live = await readLivePage(commandId);
+				if (!live.hasOutput && afterOff > 0) {
+					throw hotbedError(
+						ErrorCode.NotFound,
+						`live log stream for CI job "${job.id}" is no longer available; restart from offset 0${job.logObjectKey ? ' with source "r2"' : ""}`,
+					);
+				}
+				return live.response;
+			}
+
+			// Auto source (""): prefer archived R2 when available, unless an unpinned
+			// caller supplies a live cursor past the archived byte length (e.g. past a
+			// compaction marker) while CommandDO still holds unread live output (#16597).
+			if (job.logObjectKey && gcBucket) {
+				const obj = await gcBucket.get(job.logObjectKey);
+				if (obj) {
+					const gz = new Uint8Array(await obj.arrayBuffer());
+					const plain = await gunzipBytes(gz);
+					if (afterOff > plain.byteLength && commandId) {
+						const live = await readLivePage(commandId);
+						if (live.hasOutput && live.hasBytes) {
+							return live.response;
+						}
+					}
+					return buildR2Page(plain);
+				}
+			}
+
+			if (commandId) {
+				const live = await readLivePage(commandId);
+				return live.response;
 			}
 
 			return create(GetCILogResponseSchema, {

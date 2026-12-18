@@ -49548,7 +49548,11 @@ type GetCILogRequest struct {
 	// Byte offset to start reading from.
 	AfterOffset int64 `protobuf:"varint,3,opt,name=after_offset,json=afterOffset,proto3" json:"after_offset,omitempty"`
 	// Maximum uncompressed bytes to return (default: 262144).
-	MaxBytes      int32 `protobuf:"varint,4,opt,name=max_bytes,json=maxBytes,proto3" json:"max_bytes,omitempty"`
+	MaxBytes int32 `protobuf:"varint,4,opt,name=max_bytes,json=maxBytes,proto3" json:"max_bytes,omitempty"`
+	// Pin the read source across pages ("live" or "r2"); pass the previous
+	// response's source so cursor offsets stay valid if the job archives
+	// mid-paging. Empty picks archived "r2" when available, else "live".
+	Source        string `protobuf:"bytes,5,opt,name=source,proto3" json:"source,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -49609,6 +49613,13 @@ func (x *GetCILogRequest) GetMaxBytes() int32 {
 		return x.MaxBytes
 	}
 	return 0
+}
+
+func (x *GetCILogRequest) GetSource() string {
+	if x != nil {
+		return x.Source
+	}
+	return ""
 }
 
 type GetCILogResponse struct {
@@ -60713,7 +60724,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x0ekeep_workspace\x18\v \x01(\bB\x14\x82\xb5\x18\x10\n" +
 	"\x0ekeep-workspaceR\rkeepWorkspace\"5\n" +
 	"\x12CancelCIRunRequest\x12\x1f\n" +
-	"\x06run_id\x18\x01 \x01(\tB\b\x82\xb5\x18\x04\x18\x01X\x01R\x05runId\"\xc4\x01\n" +
+	"\x06run_id\x18\x01 \x01(\tB\b\x82\xb5\x18\x04\x18\x01X\x01R\x05runId\"\xea\x01\n" +
 	"\x0fGetCILogRequest\x12\x1f\n" +
 	"\x06run_id\x18\x01 \x01(\tB\b\x82\xb5\x18\x04\x18\x01X\x01R\x05runId\x12#\n" +
 	"\x06job_id\x18\x02 \x01(\tB\f\x82\xb5\x18\b\n" +
@@ -60721,7 +60732,9 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\fafter_offset\x18\x03 \x01(\x03B\x12\x82\xb5\x18\x0e\n" +
 	"\fafter-offsetR\vafterOffset\x124\n" +
 	"\tmax_bytes\x18\x04 \x01(\x05B\x17\x82\xb5\x18\x13\n" +
-	"\tmax-bytes*\x06262144R\bmaxBytes\"\xdf\x01\n" +
+	"\tmax-bytes*\x06262144R\bmaxBytes\x12$\n" +
+	"\x06source\x18\x05 \x01(\tB\f\x82\xb5\x18\b\n" +
+	"\x06sourceR\x06source\"\xdf\x01\n" +
 	"\x10GetCILogResponse\x12\x15\n" +
 	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12\x15\n" +
 	"\x06job_id\x18\x02 \x01(\tR\x05jobId\x12\x16\n" +
