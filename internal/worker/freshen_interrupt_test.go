@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -126,6 +127,15 @@ func TestAManagedFreshenStoppedPartWayLeavesItsBaseUnbuiltNotFailed(t *testing.T
 			}
 			if b.State != broken || !unbuilt(b) {
 				t.Fatalf("base is %v, want failed", b.State)
+			}
+			if tc.name == "its step failed" {
+				if got := res.failureDetail(); got != "step guest-kernel exited 1" {
+					t.Fatalf("failureDetail() = %q, want %q", got, "step guest-kernel exited 1")
+				}
+			} else if tc.name == "past its hard time limit" {
+				if got := res.failureDetail(); !strings.HasPrefix(got, "step guest-kernel: ") {
+					t.Fatalf("failureDetail() = %q, want prefix %q", got, "step guest-kernel: ")
+				}
 			}
 		})
 	}

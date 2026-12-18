@@ -132,7 +132,43 @@ type managedFreshenResult struct {
 	GitSeconds      float64
 	FinalizeSeconds float64
 	State           pb.CommandState
+	ExitCode        *int32
 	Reason          string
+}
+
+// failedStepName returns the name of the setup step that ran and failed, if any.
+func (r managedFreshenResult) failedStepName() string {
+	for _, s := range r.Steps {
+		if s.Ran && !s.Ok {
+			return s.Name
+		}
+	}
+	return ""
+}
+
+// failureDetail explains why an unsuccessful managed freshen failed, naming the
+// failing setup step and exit code when the command did not carry a separate
+// failure reason (e.g. a build step exiting 1).
+func (r managedFreshenResult) failureDetail() string {
+	if step := r.failedStepName(); step != "" {
+		if r.Reason != "" {
+			if strings.Contains(r.Reason, step) {
+				return r.Reason
+			}
+			return fmt.Sprintf("step %s: %s", step, r.Reason)
+		}
+		if r.ExitCode != nil {
+			return fmt.Sprintf("step %s exited %d", step, *r.ExitCode)
+		}
+		return fmt.Sprintf("step %s failed", step)
+	}
+	if r.Reason != "" {
+		return r.Reason
+	}
+	if r.ExitCode != nil {
+		return fmt.Sprintf("freshen %s (exit %d)", stateName(r.State), *r.ExitCode)
+	}
+	return "freshen " + stateName(r.State)
 }
 
 type managedFreshenRunner func(ctx context.Context, spec managedFreshenSpec) (*managedFreshenHandle, error)
@@ -659,6 +695,10 @@ func (h *managedFreshenHandle) collectResult() managedFreshenResult {
 	}
 	cmd := c.cmd()
 	res.State = cmd.State
+	if cmd.ExitCode != nil {
+		code := *cmd.ExitCode
+		res.ExitCode = &code
+	}
 	res.Reason = cmd.Reason
 	res.Interrupted = c.interrupted()
 	res.PeakMemory = c.rec.PeakHeldBytes

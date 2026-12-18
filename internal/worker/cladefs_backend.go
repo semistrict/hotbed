@@ -1168,7 +1168,7 @@ func (c *cladefsCore) completeBaseBuild(ctx context.Context, b *baseBuild) (buil
 		return failRun(waitErr.Error(), freshenRes.StepFailed,
 			fmt.Errorf("freshen %s project base %s (command %s): %w", c.label, baseID, handle.CommandID(), waitErr))
 	case freshenRes.State != succeeded:
-		detail := cmp.Or(freshenRes.Reason, "freshen "+stateName(freshenRes.State))
+		detail := freshenRes.failureDetail()
 		return failRun(detail, freshenRes.StepFailed,
 			fmt.Errorf("freshen %s project base %s failed (command %s): %s", c.label, baseID, handle.CommandID(), detail))
 	case finishErr != nil:

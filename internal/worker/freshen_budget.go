@@ -655,13 +655,11 @@ func managedFreshenFailureSummary(baseID, cmdID string, res managedFreshenResult
 		return fmt.Sprintf("base %s was not built: stopped before it finished (%s); the next run freshens it again (its log is command %s)",
 			baseID, cmp.Or(res.Reason, detail, "cancelled"), cmdID)
 	}
-	for _, s := range res.Steps {
-		if s.Ran && !s.Ok {
-			if cmdID != "" {
-				return fmt.Sprintf("base %s failed at step %s (its log is command %s)", baseID, s.Name, cmdID)
-			}
-			return fmt.Sprintf("base %s failed at step %s", baseID, s.Name)
+	if step := res.failedStepName(); step != "" {
+		if cmdID != "" {
+			return fmt.Sprintf("base %s failed at step %s (its log is command %s)", baseID, step, cmdID)
 		}
+		return fmt.Sprintf("base %s failed at step %s", baseID, step)
 	}
 	if detail == "" {
 		detail = res.Reason

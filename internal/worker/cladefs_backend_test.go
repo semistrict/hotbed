@@ -400,3 +400,86 @@ func TestDeleteWorkspaceCellRetriesTransientBusy(t *testing.T) {
 		t.Fatalf("DeleteCell attempts = %d, want 3 (2 EBUSY + 1 success)", attempts)
 	}
 }
+
+// Regression test: when a managed VM/cladefs base freshen fails inside a setup
+// step with no separate command reason (e.g. a build step exiting 1), the error
+// returned to the waiting workspace and the stored Base.FailureReason must name
+// the failing step and exit code rather than falling back to "freshen failed".
+func TestProjectBaseBuildFailureNamesFailedStep(t *testing.T) {
+	exit1 := int32(1)
+	exit2 := int32(2)
+	cases := []struct {
+		name       string
+		res        managedFreshenResult
+		wantSubstr string
+	}{
+		{
+			name: "step exit with empty reason",
+			res: managedFreshenResult{
+				State:      failed,
+				ExitCode:   &exit1,
+				StepFailed: true,
+				Steps: []*pb.AppliedStep{
+					{Name: "cladefs/010-host-packages", Ran: true, Ok: true},
+					{Name: "cladefs/160-bazel-build", Ran: true, Ok: false},
+				},
+			},
+			wantSubstr: "step cladefs/160-bazel-build exited 1",
+		},
+		{
+			name: "step timeout preserves step and reason",
+			res: managedFreshenResult{
+				State:      failed,
+				Reason:     "its hard time limit of 30m0s passed",
+				StepFailed: true,
+				Steps: []*pb.AppliedStep{
+					{Name: "cladefs/160-bazel-build", Ran: true, Ok: false},
+				},
+			},
+			wantSubstr: "step cladefs/160-bazel-build: its hard time limit of 30m0s passed",
+		},
+		{
+			name: "no failed step falls back to exit code",
+			res: managedFreshenResult{
+				State:    failed,
+				ExitCode: &exit2,
+			},
+			wantSubstr: "freshen failed (exit 2)",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			api := &fakeRetireCladefsClient{nextCell: 700, nextVersion: 10}
+			core := newTestCladefsCore(t, runtime.KindVM, t.TempDir(), api)
+			spec := baseimage.Spec{Image: "debian:trixie-slim", Arch: goruntime.GOARCH}.Normalized()
+			core.baseImages[core.peer.baseKey(spec)] = cladefs.CellRef{Cell: 600, Version: 1}
+			proj := &pb.HostedProject{
+				Name:  "cladefs",
+				Repos: []*pb.Repo{{Id: "cladefs", Url: "https://example.invalid/cladefs.git", Branch: "main"}},
+				Steps: []*pb.Step{{Name: "cladefs/160-bazel-build", Hash: "h1", Script: "bazel build //..."}},
+			}
+
+			runner := func(_ context.Context, s managedFreshenSpec) (*managedFreshenHandle, error) {
+				res := tc.res
+				res.BaseID = s.BaseID
+				res.CommandID = "f-" + s.BaseID
+				res.RepoHeads = s.Heads
+				res.Started = true
+				return &managedFreshenHandle{
+					baseID:     s.BaseID,
+					cmdID:      "f-" + s.BaseID,
+					stubResult: &res,
+				}, nil
+			}
+
+			_, err := core.EnsureProjectBase(t.Context(), proj, map[string]string{"cladefs": "abc123"}, nil, spec, nil, nil, nil, runner)
+			if err == nil {
+				t.Fatal("EnsureProjectBase succeeded, want error")
+			}
+			if !strings.Contains(err.Error(), tc.wantSubstr) {
+				t.Fatalf("EnsureProjectBase err = %q, want substring %q", err.Error(), tc.wantSubstr)
+			}
+		})
+	}
+}
