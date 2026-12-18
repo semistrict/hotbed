@@ -53,10 +53,13 @@ import {
 	computeDynamicJobLegSpecHashes,
 	computeJobSpecHashes,
 	computeUpstreamSet,
+	defaultWorkflowDispatchInputs,
 	expandDynamicMatrix,
 	formatMatrixLabel,
 	interpolateMatrixExpr,
 	parseWorkflowPlan,
+	resolveWorkflowDispatchInputs,
+	stringifyWorkflowInputs,
 	type ParsedWorkflow,
 } from "../ci-yaml.ts";
 import { getCaller } from "../connect-adapter.ts";
@@ -1350,9 +1353,19 @@ export function createCIService(
 		return { memoryBytes: 0n, source: "" };
 	}
 
+	function resolveRunInputs(run: CIRunRow, plan: ParsedWorkflow | null): Record<string, unknown> {
+		const stored = parseJsonObject<Record<string, unknown>>(run.inputsJson, {});
+		if (Object.keys(stored).length > 0) return stored;
+		if (run.event === "workflow_dispatch" && plan) {
+			return defaultWorkflowDispatchInputs(plan);
+		}
+		return {};
+	}
+
 	function buildEventPayload(
 		run: CIRunRow,
 		runEnv: Record<string, string>,
+		runInputs: Record<string, unknown> = {},
 	): Record<string, unknown> {
 		if (run.event === "pull_request") {
 			const prNum = run.githubPrNumber || Number(runEnv.GITHUB_PR_NUMBER || 0);
@@ -1378,6 +1391,11 @@ export function createCIService(
 				ref: run.ref,
 				before: runEnv.GITHUB_EVENT_BEFORE || "",
 				after: run.sha || "",
+			};
+		}
+		if (run.event === "workflow_dispatch" && Object.keys(runInputs).length > 0) {
+			return {
+				inputs: stringifyWorkflowInputs(runInputs),
 			};
 		}
 		return {};
@@ -1521,7 +1539,8 @@ export function createCIService(
 				}
 			}
 
-			const eventPayload = buildEventPayload(run, runEnv);
+			const runInputs = resolveRunInputs(run, plan);
+			const eventPayload = buildEventPayload(run, runEnv, runInputs);
 			const githubToken = await resolveJobGitHubToken(run, repoUrl, runEnv);
 			const specPayload = {
 				run_id: run.id,
@@ -1540,6 +1559,7 @@ export function createCIService(
 				work_dir: baseImage && run.repo ? `/work/${run.repo}` : "",
 				matrix,
 				needs: needsPayload,
+				...(Object.keys(runInputs).length > 0 ? { inputs: runInputs } : {}),
 				extra_env: { ...runEnv, ...overrides.extraEnv },
 				step_overrides: overrides.stepOverrides ?? {},
 				...(githubToken ? { secrets: { GITHUB_TOKEN: githubToken } } : {}),
@@ -1903,6 +1923,7 @@ export function createCIService(
 			...overrides.extraEnv,
 		};
 		const refName = run.ref.replace(/^refs\/(heads|tags)\//, "");
+		const runInputs = resolveRunInputs(run, plan);
 		return {
 			github: {
 				event_name: run.event,
@@ -1916,7 +1937,7 @@ export function createCIService(
 			needs: needsPayload,
 			matrix,
 			env,
-			inputs: {},
+			inputs: runInputs,
 			upstreamFailed: deps.upstreamFailed,
 			upstreamCancelled: deps.upstreamCancelled,
 			upstreamSkipped: deps.upstreamSkipped,
@@ -2261,6 +2282,7 @@ export function createCIService(
 								job.jobKey,
 								combos,
 								run.id,
+								resolveRunInputs(run, planForIf),
 							);
 							const normSha = run.sha.trim().toLowerCase();
 							const canReuseDynamic = Boolean(
@@ -2459,6 +2481,8 @@ export function createCIService(
 		}
 		const conc = p?.concurrency;
 		if (!conc) return null;
+		const runEnv = parseJsonObject<Record<string, string>>(run.extraEnvJson, {});
+		const runInputs = resolveRunInputs(run, p ?? null);
 		const ctx: JobIfContext = {
 			github: {
 				event_name: run.event || "workflow_dispatch",
@@ -2471,8 +2495,8 @@ export function createCIService(
 			},
 			needs: {},
 			matrix: {},
-			env: parseJsonObject<Record<string, string>>(run.extraEnvJson, {}),
-			inputs: {},
+			env: runEnv,
+			inputs: runInputs,
 			upstreamFailed: false,
 			upstreamCancelled: false,
 		};
@@ -3276,6 +3300,7 @@ export function createCIService(
 		excludeJobs?: readonly string[];
 		extraEnv: Record<string, string>;
 		hasCustomEnv?: boolean;
+		rawInputs?: readonly string[];
 		keepOnFail: boolean;
 		keepWorkspace: boolean;
 		fresh?: boolean;
@@ -3319,15 +3344,25 @@ export function createCIService(
 
 		const nowMs = ctrl.now();
 		const runId = `ci-${randomHex(4)}`;
+		const event = opts.event || "workflow_dispatch";
+		let resolvedInputs: Record<string, unknown> = {};
+		let hasCustomInputs = false;
+		try {
+			const resolved = resolveWorkflowDispatchInputs(plan, event, opts.rawInputs ?? []);
+			resolvedInputs = resolved.inputs;
+			hasCustomInputs = resolved.hasCustomInputs;
+		} catch (err) {
+			throw hotbedError(ErrorCode.InvalidArgs, fromUnknownError(err).message);
+		}
 		const normSha = opts.sha.trim().toLowerCase();
 		const hasCustomEnv = opts.hasCustomEnv ?? Object.keys(opts.extraEnv).length > 0;
-		const isClean = !opts.dirty && !hasCustomEnv && opts.event !== "schedule";
+		const isClean = !opts.dirty && !hasCustomEnv && !hasCustomInputs && event !== "schedule";
 		const treeSha =
 			FULL_SHA_RE.test(normSha) && opts.treeSha && FULL_SHA_RE.test(opts.treeSha)
 				? opts.treeSha.toLowerCase()
 				: "";
 		const canReuse = !opts.fresh && isClean && FULL_SHA_RE.test(normSha);
-		const specHashes = await computeJobSpecHashes(plan, runId);
+		const specHashes = await computeJobSpecHashes(plan, runId, resolvedInputs);
 
 		let bundleObjectKey = "";
 		if (bundle && bundle.byteLength > 0 && gcBucket) {
@@ -3356,7 +3391,7 @@ export function createCIService(
 			sha: normSha,
 			treeSha,
 			fresh: opts.fresh ? 1 : 0,
-			event: opts.event || "workflow_dispatch",
+			event,
 			actor: opts.actor || "hotbed",
 			status: "running",
 			conclusion: "",
@@ -3364,6 +3399,7 @@ export function createCIService(
 			keepOnFail: opts.keepOnFail ? 1 : 0,
 			keepWorkspace: opts.keepWorkspace ? 1 : 0,
 			extraEnvJson: JSON.stringify(opts.extraEnv),
+			inputsJson: JSON.stringify(resolvedInputs),
 			webhookId: opts.webhookId || "",
 			githubRepo: opts.githubRepo || "",
 			githubPrNumber: opts.githubPrNumber ?? 0,
@@ -4408,6 +4444,7 @@ export function createCIService(
 				excludeJobs: req.excludeJobs,
 				extraEnv,
 				hasCustomEnv: Object.keys(extraEnv).length > 0,
+				rawInputs: req.inputs,
 				keepOnFail: req.keepOnFail,
 				keepWorkspace: req.keepWorkspace,
 				fresh: req.fresh,
@@ -4926,6 +4963,7 @@ export function createCIService(
 				excludeJobs: [...parseJsonObject<string[]>(wf.excludeJobsJson, []), ...req.excludeJobs],
 				extraEnv,
 				hasCustomEnv: Object.keys(extraEnv).length > 0,
+				rawInputs: req.inputs,
 				keepOnFail: Boolean(wf.keepOnFail),
 				keepWorkspace: req.keepWorkspace,
 				fresh: req.fresh,

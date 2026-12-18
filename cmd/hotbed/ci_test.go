@@ -516,3 +516,67 @@ jobs:
 		t.Errorf("run of a command CI does not run: exit %d, stdout %q, stderr %q", code, out, stderr)
 	}
 }
+
+func TestCIWorkflowDispatchInputsCLI(t *testing.T) {
+	t.Parallel()
+	c := newControllerOnly(t)
+	c.ok(nil, "project", "add", "huntdemo")
+
+	wfPath := filepath.Join(t.TempDir(), "hunt.yml")
+	wfYAML := `name: Hunt
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+    inputs:
+      cladefsd:
+        type: boolean
+        default: true
+      scale:
+        type: choice
+        options: [smoke, hotbed]
+        default: smoke
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "${{ inputs.scale }}"
+  cladefsd:
+    needs: plan
+    if: github.event_name == 'schedule' || inputs.cladefsd
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo hunt
+`
+	if err := os.WriteFile(wfPath, []byte(wfYAML), 0o644); err != nil {
+		t.Fatalf("write workflow: %v", err)
+	}
+
+	// `hotbed ci run` accepts repeatable --input KEY=VALUE and rejects unknown/invalid values.
+	var run pb.CIRun
+	c.ok(&run, "ci", "run", "-p", "huntdemo", "--workflow", wfPath, "--input", "cladefsd=false", "--input", "scale=hotbed")
+	if run.GetId() == "" || run.GetWorkflowName() != "Hunt" {
+		t.Fatalf("ci run --input = %v", &run)
+	}
+	c.ok(nil, "ci", "cancel", run.GetId())
+
+	if _, errObj := c.fails("ci", "run", "-p", "huntdemo", "--workflow", wfPath, "--input", "bogus=1"); !strings.Contains(errObj.Message, `unknown workflow_dispatch input "bogus"`) {
+		t.Fatalf("ci run unknown --input = %+v, want unknown workflow_dispatch input error", errObj)
+	}
+	if _, errObj := c.fails("ci", "run", "-p", "huntdemo", "--workflow", wfPath, "--input", "scale=invalid"); !strings.Contains(errObj.Message, `invalid choice`) {
+		t.Fatalf("ci run invalid choice = %+v, want invalid choice error", errObj)
+	}
+
+	// `hotbed ci trigger` also accepts --input KEY=VALUE and rejects --input with non-workflow_dispatch events.
+	c.ok(nil, "ci", "register", "hunt", "-p", "huntdemo", "--workflow", wfPath, "--workflow-file", ".github/workflows/hunt.yml")
+	var trig pb.CIRun
+	c.ok(&trig, "ci", "trigger", "hunt", "-p", "huntdemo", "--input", "cladefsd=true", "--input", "scale=smoke")
+	if trig.GetId() == "" || trig.GetWorkflowName() != "Hunt" {
+		t.Fatalf("ci trigger --input = %v", &trig)
+	}
+	c.ok(nil, "ci", "cancel", trig.GetId())
+
+	if _, errObj := c.fails("ci", "trigger", "hunt", "-p", "huntdemo", "--event", "schedule", "--input", "cladefsd=false"); !strings.Contains(errObj.Message, "--input is only supported for workflow_dispatch") {
+		t.Fatalf("ci trigger --event schedule --input = %+v, want workflow_dispatch-only error", errObj)
+	}
+}

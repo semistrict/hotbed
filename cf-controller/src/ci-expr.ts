@@ -18,7 +18,7 @@ export interface JobIfContext {
 	needs: Record<string, { result: string; outputs: Record<string, string> }>;
 	matrix: Record<string, unknown>;
 	env: Record<string, string>;
-	inputs: Record<string, string>;
+	inputs: Record<string, unknown>;
 	upstreamFailed: boolean;
 	upstreamCancelled: boolean;
 	upstreamSkipped?: boolean;

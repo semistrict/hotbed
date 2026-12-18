@@ -1,12 +1,17 @@
 import { create } from "@bufbuild/protobuf";
+import { createContextValues } from "@connectrpc/connect";
 import { describe, expect, it } from "vitest";
+import { CALLER_KEY } from "../src/connect-adapter.ts";
 import { gunzipBytes, gzipBytes, sweepCIObjects } from "../src/ci-gc.ts";
 import { estimateRunTiming, medianDurationMs } from "../src/ci-timing.ts";
 import {
 	computeCriticalPath,
 	computeDownstreamSet,
+	computeJobSpecHashes,
+	defaultWorkflowDispatchInputs,
 	interpolateMatrixExpr,
 	parseWorkflowPlan,
+	resolveWorkflowDispatchInputs,
 } from "../src/ci-yaml.ts";
 import {
 	CommandState,
@@ -15,6 +20,7 @@ import {
 	PlacementSchema,
 	ResourcesSchema,
 	type RunCommandRequest,
+	StartCIRunRequestSchema,
 } from "../src/gen/hotbed/v1/hotbed_pb.ts";
 import { type Candidate, candidateUnfit, chooseCandidate } from "../src/placement.ts";
 import {
@@ -506,6 +512,7 @@ describe("CI settlement output EOF barrier, SHA recording, and skipped jobs (#16
 			keepOnFail: 1,
 			keepWorkspace: 0,
 			extraEnvJson: "{}",
+			inputsJson: "{}",
 			webhookId: "",
 			githubRepo: "",
 			githubPrNumber: 0,
@@ -1066,6 +1073,7 @@ function mkRun(id: string, createdAt: number): CIRunRow {
 		keepOnFail: 1,
 		keepWorkspace: 0,
 		extraEnvJson: "{}",
+		inputsJson: "{}",
 		webhookId: "",
 		githubRepo: "",
 		githubPrNumber: 0,
@@ -1551,6 +1559,7 @@ describe("CI multi-run fairness & global concurrency", () => {
 				keepWorkspace: 0,
 				keepOnFail: 0,
 				extraEnvJson: "{}",
+				inputsJson: "{}",
 				bundleObjectKey: "",
 				treeSha: "",
 				fresh: 0,
@@ -1754,6 +1763,7 @@ describe("CI multi-run fairness & global concurrency", () => {
 				keepWorkspace: 0,
 				keepOnFail: 0,
 				extraEnvJson: "{}",
+				inputsJson: "{}",
 				bundleObjectKey: "",
 				treeSha: "",
 				fresh: 0,
@@ -1975,6 +1985,7 @@ describe("CI multi-run fairness & global concurrency", () => {
 				keepWorkspace: 0,
 				keepOnFail: 0,
 				extraEnvJson: "{}",
+				inputsJson: "{}",
 				bundleObjectKey: "",
 				treeSha: "",
 				fresh: 0,
@@ -2159,6 +2170,7 @@ describe("CI multi-run fairness & global concurrency", () => {
 			keepOnFail: 1,
 			keepWorkspace: 0,
 			extraEnvJson: "{}",
+			inputsJson: "{}",
 			webhookId: "",
 			githubRepo: "",
 			githubPrNumber: 52,
@@ -2306,6 +2318,7 @@ describe("CI multi-run fairness & global concurrency", () => {
 				keepWorkspace: 0,
 				keepOnFail: 0,
 				extraEnvJson: "{}",
+				inputsJson: "{}",
 				bundleObjectKey: "",
 				treeSha: "",
 				fresh: 0,
@@ -2460,6 +2473,7 @@ describe("CI multi-run fairness & global concurrency", () => {
 			keepWorkspace: 0,
 			keepOnFail: 0,
 			extraEnvJson: JSON.stringify({ GITHUB_PR_IS_FORK: "false" }),
+			inputsJson: "{}",
 			bundleObjectKey: "",
 			fresh: 0,
 			webhookId: "",
@@ -2624,6 +2638,7 @@ describe("CI multi-run fairness & global concurrency", () => {
 			keepOnFail: 1,
 			keepWorkspace: 0,
 			extraEnvJson: "{}",
+			inputsJson: "{}",
 			webhookId: "",
 			githubRepo: "",
 			githubPrNumber: 102,
@@ -2978,5 +2993,348 @@ describe("CI job whose workspace is released under it before it starts", () => {
 		expect(h.job().errorMsg).toBe(
 			`infrastructure error, not the job's: workspace ws-${MAX_LOST_WORKSPACE_LAUNCHES} was released: a --fresh placement in session ci-588d69f5 replaced it (each of its ${MAX_LOST_WORKSPACE_LAUNCHES} launches lost its workspace before it started)`,
 		);
+	});
+});
+
+describe("workflow_dispatch inputs (#17510)", () => {
+	const huntYaml = `name: Hunt
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+    inputs:
+      cladefsd:
+        description: "cladefsd's compromised VM process"
+        type: boolean
+        default: true
+      fuzz:
+        description: "deep fuzzing"
+        type: boolean
+        default: false
+      omitted_bool:
+        type: boolean
+      retries:
+        type: number
+        default: 5
+      mode:
+        type: choice
+        options: [smoke, hotbed]
+        default: smoke
+      scale:
+        type: string
+        default: ''
+jobs:
+  cladefsd:
+    if: github.event_name == 'schedule' || inputs.cladefsd
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo cladefsd
+  fuzz:
+    if: github.event_name == 'schedule' || inputs.fuzz
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo fuzz
+`;
+
+	it("parses typed defaults, coerces --input overrides, and rejects invalid inputs", async () => {
+		const plan = parseWorkflowPlan(huntYaml, "hunt.yml");
+		expect(defaultWorkflowDispatchInputs(plan)).toEqual({
+			cladefsd: true,
+			fuzz: false,
+			omitted_bool: false,
+			retries: 5,
+			mode: "smoke",
+			scale: "",
+		});
+
+		const defaults = resolveWorkflowDispatchInputs(plan, "workflow_dispatch", []);
+		expect(defaults.hasCustomInputs).toBe(false);
+		expect(defaults.inputs).toEqual({
+			cladefsd: true,
+			fuzz: false,
+			omitted_bool: false,
+			retries: 5,
+			mode: "smoke",
+			scale: "",
+		});
+
+		const overridden = resolveWorkflowDispatchInputs(plan, "workflow_dispatch", [
+			"CLADEFSD=false",
+			"fuzz=true",
+			"retries=12",
+			"mode=hotbed",
+			"scale=nightly",
+		]);
+		expect(overridden.hasCustomInputs).toBe(true);
+		expect(overridden.inputs).toEqual({
+			cladefsd: false,
+			fuzz: true,
+			omitted_bool: false,
+			retries: 12,
+			mode: "hotbed",
+			scale: "nightly",
+		});
+
+		expect(resolveWorkflowDispatchInputs(plan, "schedule", [])).toEqual({
+			inputs: {},
+			hasCustomInputs: false,
+		});
+		expect(() => resolveWorkflowDispatchInputs(plan, "schedule", ["cladefsd=false"])).toThrow(
+			/only supported for workflow_dispatch/,
+		);
+		expect(() => resolveWorkflowDispatchInputs(plan, "workflow_dispatch", ["unknown=1"])).toThrow(
+			/unknown workflow_dispatch input "unknown"/,
+		);
+		expect(() =>
+			resolveWorkflowDispatchInputs(plan, "workflow_dispatch", ["cladefsd=maybe"]),
+		).toThrow(/invalid boolean value/);
+		expect(() => resolveWorkflowDispatchInputs(plan, "workflow_dispatch", ["retries=nan"])).toThrow(
+			/invalid number value/,
+		);
+		expect(() => resolveWorkflowDispatchInputs(plan, "workflow_dispatch", ["mode=bogus"])).toThrow(
+			/invalid choice/,
+		);
+
+		// Required input without default must fail if omitted and succeed when passed.
+		const reqPlan = parseWorkflowPlan(
+			`name: Req
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        required: true
+        type: string
+jobs:
+  a:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo ok
+`,
+			"req.yml",
+		);
+		expect(() => resolveWorkflowDispatchInputs(reqPlan, "workflow_dispatch", [])).toThrow(
+			/missing required workflow_dispatch input "target"/,
+		);
+		expect(
+			resolveWorkflowDispatchInputs(reqPlan, "workflow_dispatch", ["target=prod"]).inputs,
+		).toEqual({
+			target: "prod",
+		});
+
+		// Distinct workflow_dispatch inputs yield distinct spec hashes; empty inputs preserve default hash.
+		const hashesNoInputs = await computeJobSpecHashes(plan, "r1");
+		const hashesEmptyInputs = await computeJobSpecHashes(plan, "r1", {});
+		expect(hashesEmptyInputs).toEqual(hashesNoInputs);
+		const hashesA = await computeJobSpecHashes(plan, "r1", defaults.inputs);
+		const hashesB = await computeJobSpecHashes(plan, "r1", overridden.inputs);
+		expect(hashesA.get("cladefsd\0{}")).not.toBe(hashesB.get("cladefsd\0{}"));
+	});
+
+	it("evaluates job if: against typed defaults/--input overrides and forwards inputs in HOTBED_CI_JOB_SPEC", async () => {
+		const runs = new Map<string, CIRunRow>();
+		const jobs = new Map<string, CIJobRow>();
+		const launchedSpecs = new Map<string, Record<string, unknown>>();
+		const pending: Promise<unknown>[] = [];
+		let now = 10_000;
+
+		const ctrl = {
+			clusterId: "test-cluster",
+			now: () => now,
+			waitUntil: (p: Promise<unknown>) => pending.push(p),
+			scheduleAlarm: () => {},
+			releaseWorkspace: async () => {},
+			endSession: async () => {},
+			commands: {
+				readOutputChunks: async () => ({ chunks: [], eof: true, hasOutput: false }),
+			},
+			withOnline: (nr: unknown) => ({ ...(nr as object), online: true }),
+			store: {
+				projects: {
+					get: () => ({ id: "p1", name: "cladefs", repos: ["cladefs"] }),
+					tryGet: () => ({ id: "p1", name: "cladefs", repos: ["cladefs"] }),
+					findByRepo: () => undefined,
+					listRepos: () => [],
+				},
+				repos: {
+					tryGet: () => ({ name: "cladefs", url: "https://github.com/semistrict/cladefs.git" }),
+				},
+				sessions: {
+					tryGet: () => undefined,
+					start: () => {},
+					touch: () => {},
+				},
+				fleet: {
+					list: () => [
+						{
+							node: {
+								id: "vultr-1",
+								resources: { os: "linux", arch: "amd64", memoryBytes: 32n * (1n << 30n) },
+							},
+						},
+					],
+					get: () => undefined,
+					isMember: () => true,
+				},
+				commands: { tryGet: () => undefined, finished: () => undefined },
+				workspaces: {
+					tryGet: () => undefined,
+					get: (wsId: string) => ({ id: wsId, session: `sess-${wsId}` }),
+				},
+				secrets: { valuesForProject: () => ({}) },
+				meta: { get: () => undefined },
+				gitCredentials: { list: () => [] },
+				ci: {
+					dueWorkflows: () => [],
+					insertRun: (r: CIRunRow) => {
+						runs.set(r.id, r);
+					},
+					updateRun: (id: string, patch: Partial<CIRunRow>) => {
+						const cur = runs.get(id);
+						if (cur) runs.set(id, { ...cur, ...patch });
+					},
+					getRun: (id: string) => runs.get(id)!,
+					getJob: (id: string) => jobs.get(id)!,
+					activeRuns: () => [...runs.values()].filter((r) => r.status === "running"),
+					listActiveRuns: () => [...runs.values()].filter((r) => r.status === "running"),
+					runningJobs: () => [...jobs.values()].filter((j) => j.status === "running"),
+					listRunBlobs: () => [],
+					recentCompletedRunDurations: () => [],
+					recentCompletedJobDurations: () => [],
+					upsertJob: (j: CIJobRow) => {
+						jobs.set(j.id, j);
+					},
+					updateJob: (id: string, patch: Partial<CIJobRow>) => {
+						const cur = jobs.get(id);
+						if (cur) jobs.set(id, { ...cur, ...patch });
+					},
+					listJobs: (runId: string) => [...jobs.values()].filter((j) => j.runId === runId),
+					listRunJobCounts: (runIds: string[]) => {
+						const out = new Map<
+							string,
+							{
+								total: number;
+								completed: number;
+								running: number;
+								failed: number;
+								reused: number;
+								skipped: number;
+							}
+						>();
+						for (const id of runIds) {
+							const rj = [...jobs.values()].filter((j) => j.runId === id);
+							out.set(id, {
+								total: rj.length,
+								completed: rj.filter((j) => j.status === "completed").length,
+								running: rj.filter((j) => j.status === "running").length,
+								failed: rj.filter((j) => j.conclusion === "failure").length,
+								reused: 0,
+								skipped: rj.filter((j) => j.conclusion === "skipped").length,
+							});
+						}
+						return out;
+					},
+					listDueWorkflows: () => [],
+					listDueWebhooks: () => [],
+					recentCompletedJobCommandIds: () => [],
+					listJobMemoryPeaks: () => [],
+					listBlobs: () => [],
+					findMatchingSkips: () => [],
+					findReusablePassingJob: () => undefined,
+				},
+				daemonLogs: { log: () => {} },
+			},
+		} as unknown as ControllerContext;
+
+		const ws = {
+			createWhenFree: async () => ({ id: `ws-${launchedSpecs.size + 1}`, nodeId: "vultr-1" }),
+			runCommandInternal: async (req: { env?: string[] }) => {
+				const specEnv = (req.env ?? []).find((e) => e.startsWith("HOTBED_CI_JOB_SPEC=")) ?? "";
+				const spec = JSON.parse(atob(specEnv.slice("HOTBED_CI_JOB_SPEC=".length))) as Record<
+					string,
+					unknown
+				>;
+				launchedSpecs.set(String(spec.job_id), spec);
+				return { id: `cmd-${launchedSpecs.size}` };
+			},
+		} as unknown as WorkspaceHelpers;
+
+		const { impl, runner } = createCIService(ctrl, ws, undefined);
+		const ctx = {
+			values: createContextValues().set(CALLER_KEY, {
+				role: "owner",
+				nodeId: "",
+				hostname: "mac",
+				login: "ramon",
+				userId: "u1",
+				orgId: "org1",
+				orgRole: "owner",
+				authMethod: "bearer",
+			}),
+		} as unknown as Parameters<typeof impl.startCIRun>[1];
+
+		// Default dispatch: cladefsd=true runs, fuzz=false skips.
+		const runDefault = await impl.startCIRun(
+			create(StartCIRunRequestSchema, {
+				project: "cladefs",
+				repo: "cladefs",
+				workflowYaml: huntYaml,
+				workflowFile: ".github/workflows/hunt.yml",
+				event: "workflow_dispatch",
+			}),
+			ctx,
+		);
+		await Promise.all(pending.splice(0));
+		await runner.tickCI();
+		await Promise.all(pending.splice(0));
+
+		expect(jobs.get(`${runDefault.id}/cladefsd`)?.status).toBe("running");
+		expect(jobs.get(`${runDefault.id}/fuzz`)?.conclusion).toBe("skipped");
+		const defaultSpec = launchedSpecs.get(`${runDefault.id}/cladefsd`)!;
+		expect(defaultSpec.inputs).toEqual({
+			cladefsd: true,
+			fuzz: false,
+			omitted_bool: false,
+			retries: 5,
+			mode: "smoke",
+			scale: "",
+		});
+		expect(defaultSpec.event_payload).toEqual({
+			inputs: {
+				cladefsd: "true",
+				fuzz: "false",
+				omitted_bool: "false",
+				retries: "5",
+				mode: "smoke",
+				scale: "",
+			},
+		});
+
+		// Overridden dispatch: cladefsd=false skips, fuzz=true runs with typed overrides.
+		const runOverride = await impl.startCIRun(
+			create(StartCIRunRequestSchema, {
+				project: "cladefs",
+				repo: "cladefs",
+				workflowYaml: huntYaml,
+				workflowFile: ".github/workflows/hunt.yml",
+				event: "workflow_dispatch",
+				inputs: ["cladefsd=false", "fuzz=true", "mode=hotbed"],
+			}),
+			ctx,
+		);
+		await Promise.all(pending.splice(0));
+		await runner.tickCI();
+		await Promise.all(pending.splice(0));
+
+		expect(jobs.get(`${runOverride.id}/cladefsd`)?.conclusion).toBe("skipped");
+		expect(jobs.get(`${runOverride.id}/fuzz`)?.status).toBe("running");
+		const overrideSpec = launchedSpecs.get(`${runOverride.id}/fuzz`)!;
+		expect(overrideSpec.inputs).toEqual({
+			cladefsd: false,
+			fuzz: true,
+			omitted_bool: false,
+			retries: 5,
+			mode: "hotbed",
+			scale: "",
+		});
 	});
 });

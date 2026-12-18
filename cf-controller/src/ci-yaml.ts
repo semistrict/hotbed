@@ -3,6 +3,15 @@
 
 import { evalExprValue } from "./ci-expr.ts";
 
+export interface WorkflowDispatchInputDef {
+	description: string;
+	type: "string" | "boolean" | "number" | "choice" | "environment";
+	required: boolean;
+	hasDefault: boolean;
+	defaultValue: unknown;
+	options: string[];
+}
+
 export interface ParsedWorkflowTriggers {
 	pushBranches: string[];
 	pushTags: string[];
@@ -11,6 +20,7 @@ export interface ParsedWorkflowTriggers {
 	pullRequestTypes: string[];
 	crons: string[];
 	workflowDispatch: boolean;
+	workflowDispatchInputs: Record<string, WorkflowDispatchInputDef>;
 }
 
 /** GitHub Actions default job timeout when `timeout-minutes` is omitted (6 hours). */
@@ -97,6 +107,7 @@ function jobSpec(
 	job: ParsedWorkflowJob,
 	runId: string,
 	aggregates: Map<string, string>,
+	runInputs?: Record<string, unknown>,
 ) {
 	const inputs = JSON.stringify([plan.workflowEnv, plan.workflowDefaults, job.rawJob]);
 	return {
@@ -107,12 +118,14 @@ function jobSpec(
 		job: stripJobForSpecHash(job.rawJob),
 		context: usesRunContext(inputs) ? runId : "",
 		upstream: [...job.needs].sort().map((dep) => `${dep}:${aggregates.get(dep) ?? ""}`),
+		...(runInputs && Object.keys(runInputs).length > 0 ? { inputs: runInputs } : {}),
 	};
 }
 
 async function computePlanSpecHashMaps(
 	plan: ParsedWorkflow,
 	runId: string,
+	runInputs?: Record<string, unknown>,
 ): Promise<{
 	cellHashes: Map<string, string>;
 	jobAggregateHashes: Map<string, string>;
@@ -126,7 +139,7 @@ async function computePlanSpecHashMaps(
 
 	for (const key of byLayer) {
 		const job = plan.jobs.get(key)!;
-		const spec = jobSpec(plan, job, runId, jobAggregateHashes);
+		const spec = jobSpec(plan, job, runId, jobAggregateHashes, runInputs);
 
 		const legDigests: string[] = [];
 		for (let idx = 0; idx < job.matrixCombos.length; idx++) {
@@ -156,8 +169,9 @@ async function computePlanSpecHashMaps(
 export async function computeJobSpecHashes(
 	plan: ParsedWorkflow,
 	runId = "",
+	runInputs?: Record<string, unknown>,
 ): Promise<Map<string, string>> {
-	return (await computePlanSpecHashMaps(plan, runId)).cellHashes;
+	return (await computePlanSpecHashMaps(plan, runId, runInputs)).cellHashes;
 }
 
 /**
@@ -169,11 +183,12 @@ export async function computeDynamicJobLegSpecHashes(
 	jobKey: string,
 	combos: Array<Record<string, unknown>>,
 	runId = "",
+	runInputs?: Record<string, unknown>,
 ): Promise<string[]> {
 	const job = plan.jobs.get(jobKey);
 	if (!job) return combos.map(() => "");
-	const { jobAggregateHashes } = await computePlanSpecHashMaps(plan, runId);
-	const spec = jobSpec(plan, job, runId, jobAggregateHashes);
+	const { jobAggregateHashes } = await computePlanSpecHashMaps(plan, runId, runInputs);
+	const spec = jobSpec(plan, job, runId, jobAggregateHashes, runInputs);
 	const out: string[] = [];
 	for (let idx = 0; idx < combos.length; idx++) {
 		const combo = combos[idx]!;
@@ -379,6 +394,7 @@ function parseTriggers(rawOn: unknown): ParsedWorkflowTriggers {
 		pullRequestTypes: ["opened", "synchronize", "reopened"],
 		crons: [],
 		workflowDispatch: false,
+		workflowDispatchInputs: {},
 	};
 	if (typeof rawOn === "string") {
 		if (rawOn === "push") out.pushBranches = ["*"];
@@ -421,6 +437,41 @@ function parseTriggers(rawOn: unknown): ParsedWorkflowTriggers {
 	}
 	if (Object.prototype.hasOwnProperty.call(onMap, "workflow_dispatch")) {
 		out.workflowDispatch = true;
+		const wdVal = onMap.workflow_dispatch;
+		if (wdVal && typeof wdVal === "object" && !Array.isArray(wdVal)) {
+			const rawInputs = (wdVal as Record<string, unknown>).inputs;
+			if (rawInputs && typeof rawInputs === "object" && !Array.isArray(rawInputs)) {
+				for (const [key, rawDef] of Object.entries(rawInputs as Record<string, unknown>)) {
+					const defMap =
+						rawDef && typeof rawDef === "object" && !Array.isArray(rawDef)
+							? (rawDef as Record<string, unknown>)
+							: {};
+					const rawType = typeof defMap.type === "string" ? defMap.type.trim().toLowerCase() : "";
+					const type: WorkflowDispatchInputDef["type"] =
+						rawType === "boolean" ||
+						rawType === "number" ||
+						rawType === "choice" ||
+						rawType === "environment"
+							? rawType
+							: "string";
+					const hasDefault =
+						Object.prototype.hasOwnProperty.call(defMap, "default") &&
+						defMap.default !== undefined &&
+						defMap.default !== null;
+					out.workflowDispatchInputs[key] = {
+						description: typeof defMap.description === "string" ? defMap.description : "",
+						type,
+						required:
+							defMap.required === true ||
+							(typeof defMap.required === "string" &&
+								defMap.required.trim().toLowerCase() === "true"),
+						hasDefault,
+						defaultValue: hasDefault ? defMap.default : undefined,
+						options: toStringList(defMap.options),
+					};
+				}
+			}
+		}
 	}
 	if (Array.isArray(onMap.schedule)) {
 		for (const item of onMap.schedule) {
@@ -429,6 +480,148 @@ function parseTriggers(rawOn: unknown): ParsedWorkflowTriggers {
 				if (cron) out.crons.push(cron);
 			}
 		}
+	}
+	return out;
+}
+
+function coerceWorkflowDispatchInput(
+	name: string,
+	def: WorkflowDispatchInputDef,
+	raw: unknown,
+	fromCaller: boolean,
+): unknown {
+	switch (def.type) {
+		case "boolean": {
+			if (typeof raw === "boolean") return raw;
+			const lower = scalarString(raw).trim().toLowerCase();
+			if (lower === "true") return true;
+			if (lower === "false") return false;
+			if (fromCaller) {
+				throw new Error(
+					`invalid boolean value ${JSON.stringify(scalarString(raw))} for workflow_dispatch input "${name}" (expected "true" or "false")`,
+				);
+			}
+			return false;
+		}
+		case "number": {
+			if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+			const trimmed = scalarString(raw).trim();
+			if (trimmed !== "") {
+				const n = Number(trimmed);
+				if (Number.isFinite(n)) return n;
+			}
+			if (fromCaller) {
+				throw new Error(
+					`invalid number value ${JSON.stringify(scalarString(raw))} for workflow_dispatch input "${name}"`,
+				);
+			}
+			return scalarString(raw);
+		}
+		case "choice": {
+			const val = scalarString(raw);
+			if (fromCaller && def.options.length > 0 && !def.options.includes(val)) {
+				throw new Error(
+					`invalid choice ${JSON.stringify(val)} for workflow_dispatch input "${name}" (allowed: ${def.options.join(", ")})`,
+				);
+			}
+			return val;
+		}
+		default:
+			return scalarString(raw);
+	}
+}
+
+/**
+ * Returns the typed default `inputs` map declared under `on.workflow_dispatch.inputs`.
+ * Matches GitHub Actions: booleans are real booleans (omitted defaults resolve to `false`),
+ * numbers are numbers, and string/choice/environment values are strings (omitted -> `""`).
+ */
+export function defaultWorkflowDispatchInputs(plan: ParsedWorkflow): Record<string, unknown> {
+	const out: Record<string, unknown> = {};
+	for (const [name, def] of Object.entries(plan.triggers.workflowDispatchInputs)) {
+		if (def.hasDefault) {
+			out[name] = coerceWorkflowDispatchInput(name, def, def.defaultValue, false);
+		} else {
+			out[name] = def.type === "boolean" ? false : "";
+		}
+	}
+	return out;
+}
+
+/**
+ * Validates and resolves caller `--input KEY=VALUE` overrides against the workflow's
+ * declared `on.workflow_dispatch.inputs` defaults (board #17510).
+ */
+export function resolveWorkflowDispatchInputs(
+	plan: ParsedWorkflow,
+	event: string,
+	rawEntries: readonly string[],
+): { inputs: Record<string, unknown>; hasCustomInputs: boolean } {
+	const parsed: Array<[string, string]> = [];
+	for (const entry of rawEntries) {
+		const eq = entry.indexOf("=");
+		if (eq <= 0) {
+			throw new Error(`invalid --input ${JSON.stringify(entry)}: expected KEY=VALUE`);
+		}
+		const key = entry.slice(0, eq).trim();
+		if (!key) {
+			throw new Error(`invalid --input ${JSON.stringify(entry)}: key cannot be empty`);
+		}
+		parsed.push([key, entry.slice(eq + 1)]);
+	}
+	if (event !== "workflow_dispatch") {
+		if (parsed.length > 0) {
+			throw new Error(
+				`--input is only supported for workflow_dispatch runs (got event ${JSON.stringify(event)})`,
+			);
+		}
+		return { inputs: {}, hasCustomInputs: false };
+	}
+
+	const declared = plan.triggers.workflowDispatchInputs;
+	const declaredNames = Object.keys(declared);
+	const declaredByLower = new Map<string, string>();
+	for (const name of declaredNames) {
+		declaredByLower.set(name.toLowerCase(), name);
+	}
+
+	const provided = new Map<string, string>();
+	for (const [key, val] of parsed) {
+		const canon = declaredByLower.get(key.toLowerCase());
+		if (!canon) {
+			const hint =
+				declaredNames.length > 0
+					? `declared inputs: ${declaredNames.join(", ")}`
+					: "workflow declares no on.workflow_dispatch.inputs";
+			throw new Error(`unknown workflow_dispatch input "${key}" (${hint})`);
+		}
+		provided.set(canon, val);
+	}
+
+	const inputs: Record<string, unknown> = {};
+	for (const [name, def] of Object.entries(declared)) {
+		if (provided.has(name)) {
+			inputs[name] = coerceWorkflowDispatchInput(name, def, provided.get(name)!, true);
+		} else if (def.hasDefault) {
+			inputs[name] = coerceWorkflowDispatchInput(name, def, def.defaultValue, false);
+		} else if (def.required) {
+			throw new Error(
+				`missing required workflow_dispatch input "${name}" (pass --input ${name}=VALUE)`,
+			);
+		} else {
+			inputs[name] = def.type === "boolean" ? false : "";
+		}
+	}
+	return { inputs, hasCustomInputs: parsed.length > 0 };
+}
+
+/**
+ * Formats typed workflow_dispatch inputs as strings for `github.event.inputs`.
+ */
+export function stringifyWorkflowInputs(inputs: Record<string, unknown>): Record<string, string> {
+	const out: Record<string, string> = {};
+	for (const [k, v] of Object.entries(inputs)) {
+		out[k] = scalarString(v);
 	}
 	return out;
 }

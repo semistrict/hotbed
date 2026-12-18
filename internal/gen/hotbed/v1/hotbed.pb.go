@@ -49002,7 +49002,9 @@ type StartCIRunRequest struct {
 	// Marks a run with uncommitted local state (ineligible for source-based reuse).
 	Dirty bool `protobuf:"varint,17,opt,name=dirty,proto3" json:"dirty,omitempty"`
 	// Root Git tree for the pinned commit, independent of its parents and metadata.
-	TreeSha       string `protobuf:"bytes,18,opt,name=tree_sha,json=treeSha,proto3" json:"tree_sha,omitempty"`
+	TreeSha string `protobuf:"bytes,18,opt,name=tree_sha,json=treeSha,proto3" json:"tree_sha,omitempty"`
+	// Workflow dispatch inputs as KEY=VALUE (repeatable, e.g. --input cladefsd=false).
+	Inputs        []string `protobuf:"bytes,19,rep,name=inputs,proto3" json:"inputs,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -49161,6 +49163,13 @@ func (x *StartCIRunRequest) GetTreeSha() string {
 		return x.TreeSha
 	}
 	return ""
+}
+
+func (x *StartCIRunRequest) GetInputs() []string {
+	if x != nil {
+		return x.Inputs
+	}
+	return nil
 }
 
 type ListCIRunsRequest struct {
@@ -50891,7 +50900,9 @@ type TriggerCIWorkflowRequest struct {
 	// Marks a run with uncommitted local state (ineligible for source-based reuse).
 	Dirty bool `protobuf:"varint,14,opt,name=dirty,proto3" json:"dirty,omitempty"`
 	// Root Git tree for the pinned commit, independent of its parents and metadata.
-	TreeSha       string `protobuf:"bytes,15,opt,name=tree_sha,json=treeSha,proto3" json:"tree_sha,omitempty"`
+	TreeSha string `protobuf:"bytes,15,opt,name=tree_sha,json=treeSha,proto3" json:"tree_sha,omitempty"`
+	// Workflow dispatch inputs as KEY=VALUE (repeatable, e.g. --input cladefsd=false).
+	Inputs        []string `protobuf:"bytes,16,rep,name=inputs,proto3" json:"inputs,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -51029,6 +51040,13 @@ func (x *TriggerCIWorkflowRequest) GetTreeSha() string {
 		return x.TreeSha
 	}
 	return ""
+}
+
+func (x *TriggerCIWorkflowRequest) GetInputs() []string {
+	if x != nil {
+		return x.Inputs
+	}
+	return nil
 }
 
 type UnregisterCIWorkflowRequest struct {
@@ -60618,7 +60636,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x04jobs\x18\x02 \x03(\v2\x10.hotbed.v1.CIJobR\x04jobs\x129\n" +
 	"\vannotations\x18\x03 \x03(\v2\x17.hotbed.v1.CIAnnotationR\vannotations\x12'\n" +
 	"\x05blobs\x18\x04 \x03(\v2\x11.hotbed.v1.CIBlobR\x05blobs\x12,\n" +
-	"\x04perf\x18\x05 \x01(\v2\x18.hotbed.v1.CIPerfSummaryR\x04perf\"\xb2\x06\n" +
+	"\x04perf\x18\x05 \x01(\v2\x18.hotbed.v1.CIPerfSummaryR\x04perf\"\xd7\x06\n" +
 	"\x11StartCIRunRequest\x125\n" +
 	"\aproject\x18\x01 \x01(\tB\x1b\x82\xb5\x18\x17\x12\x01p*\x12env:HOTBED_PROJECTR\aproject\x12,\n" +
 	"\x04repo\x18\x02 \x01(\tB\x18\x82\xb5\x18\x14\x12\x01r*\x0fenv:HOTBED_REPOR\x04repo\x12B\n" +
@@ -60647,7 +60665,9 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x05fresh\x18\x0f \x01(\bR\x05fresh\x12(\n" +
 	"\x10local_git_bundle\x18\x10 \x01(\fR\x0elocalGitBundle\x12\x14\n" +
 	"\x05dirty\x18\x11 \x01(\bR\x05dirty\x12\x19\n" +
-	"\btree_sha\x18\x12 \x01(\tR\atreeSha\"\x89\x02\n" +
+	"\btree_sha\x18\x12 \x01(\tR\atreeSha\x12#\n" +
+	"\x06inputs\x18\x13 \x03(\tB\v\x82\xb5\x18\a\n" +
+	"\x05inputR\x06inputs\"\x89\x02\n" +
 	"\x11ListCIRunsRequest\x125\n" +
 	"\aproject\x18\x01 \x01(\tB\x1b\x82\xb5\x18\x17\x12\x01p*\x12env:HOTBED_PROJECTR\aproject\x12\x19\n" +
 	"\x03all\x18\x02 \x01(\bB\a\x82\xb5\x18\x03\x12\x01aR\x03all\x12\x1e\n" +
@@ -60832,7 +60852,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"session_id\x18\x03 \x01(\tB\x0f\x82\xb5\x18\v*\asession8\x01R\tsessionId\x12@\n" +
 	"\x0fcheckout_remote\x18\x04 \x01(\tB\x17\x82\xb5\x18\x13*\x0fcheckout_remote8\x01R\x0echeckoutRemote\"N\n" +
 	"\x17ListCIWorkflowsResponse\x123\n" +
-	"\tworkflows\x18\x01 \x03(\v2\x15.hotbed.v1.CIWorkflowR\tworkflows\"\xd6\x04\n" +
+	"\tworkflows\x18\x01 \x03(\v2\x15.hotbed.v1.CIWorkflowR\tworkflows\"\xfb\x04\n" +
 	"\x18TriggerCIWorkflowRequest\x12\x1c\n" +
 	"\x04name\x18\x01 \x01(\tB\b\x82\xb5\x18\x04\x18\x01X\x01R\x04name\x125\n" +
 	"\aproject\x18\x02 \x01(\tB\x1b\x82\xb5\x18\x17\x12\x01p*\x12env:HOTBED_PROJECTR\aproject\x12\x10\n" +
@@ -60854,7 +60874,9 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x05fresh\x18\f \x01(\bR\x05fresh\x12(\n" +
 	"\x10local_git_bundle\x18\r \x01(\fR\x0elocalGitBundle\x12\x14\n" +
 	"\x05dirty\x18\x0e \x01(\bR\x05dirty\x12\x19\n" +
-	"\btree_sha\x18\x0f \x01(\tR\atreeSha\"\xe4\x01\n" +
+	"\btree_sha\x18\x0f \x01(\tR\atreeSha\x12#\n" +
+	"\x06inputs\x18\x10 \x03(\tB\v\x82\xb5\x18\a\n" +
+	"\x05inputR\x06inputs\"\xe4\x01\n" +
 	"\x1bUnregisterCIWorkflowRequest\x12\x1c\n" +
 	"\x04name\x18\x01 \x01(\tB\b\x82\xb5\x18\x04\x18\x01X\x01R\x04name\x125\n" +
 	"\aproject\x18\x02 \x01(\tB\x1b\x82\xb5\x18\x17\x12\x01p*\x12env:HOTBED_PROJECTR\aproject\x12.\n" +

@@ -1317,3 +1317,145 @@ func TestSeedVersionedNode(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkflowDispatchInputsInExecuteJob(t *testing.T) {
+	wfYAML := `
+name: Hunt
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+    inputs:
+      cladefsd:
+        description: run cladefsd hunt
+        type: boolean
+        default: true
+      fuzz:
+        type: boolean
+        default: false
+      omitted_bool:
+        type: boolean
+      retries:
+        type: number
+        default: 5
+      scale:
+        type: string
+        default: ''
+      mode:
+        type: choice
+        options: [fast, slow]
+        default: fast
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      cladefsd_ran: ${{ steps.flag.outputs.ran }}
+      fuzz_ran: ${{ steps.fuzz.outputs.ran }}
+      summary: ${{ steps.summary.outputs.val }}
+      event_inputs: ${{ steps.summary.outputs.ev }}
+    steps:
+      - id: flag
+        if: github.event_name == 'schedule' || inputs.cladefsd
+        run: echo "ran=yes" >> "$GITHUB_OUTPUT"
+      - id: fuzz
+        if: inputs.fuzz
+        run: echo "ran=yes" >> "$GITHUB_OUTPUT"
+      - id: summary
+        env:
+          IN_CLADEFSD: ${{ inputs.cladefsd }}
+          IN_OMITTED_BOOL: ${{ inputs.omitted_bool }}
+          IN_RETRIES: ${{ inputs.retries }}
+          IN_SCALE: ${{ inputs.scale }}
+          IN_MODE: ${{ inputs.mode }}
+          EV_CLADEFSD: ${{ github.event.inputs.cladefsd }}
+          EV_MODE: ${{ github.event.inputs.mode }}
+        run: |
+          echo "val=${IN_CLADEFSD}|${IN_OMITTED_BOOL}|${IN_RETRIES}|${IN_SCALE}|${IN_MODE}" >> "$GITHUB_OUTPUT"
+          echo "ev=${EV_CLADEFSD}|${EV_MODE}" >> "$GITHUB_OUTPUT"
+`
+
+	// 1. Standalone workflow_dispatch with no explicit spec.Inputs fills typed defaults from YAML.
+	var stdout, stderr bytes.Buffer
+	res := ExecuteJob(context.Background(), JobSpec{
+		RunID:        "ci-inputs-default",
+		JobID:        "ci-inputs-default/check",
+		JobKey:       "check",
+		Attempt:      1,
+		Event:        "workflow_dispatch",
+		WorkflowYAML: wfYAML,
+		WorkDir:      t.TempDir(),
+	}, &stdout, &stderr)
+	if res.Conclusion != "success" {
+		t.Fatalf("default workflow_dispatch failed: %s\nstdout:\n%s\nstderr:\n%s", res.ErrorMsg, stdout.String(), stderr.String())
+	}
+	if res.Outputs["cladefsd_ran"] != "yes" {
+		t.Errorf("cladefsd_ran = %q, want yes (default true)", res.Outputs["cladefsd_ran"])
+	}
+	if res.Outputs["fuzz_ran"] != "" {
+		t.Errorf("fuzz_ran = %q, want empty (default false)", res.Outputs["fuzz_ran"])
+	}
+	if got, want := res.Outputs["summary"], "true|false|5||fast"; got != want {
+		t.Errorf("summary = %q, want %q", got, want)
+	}
+	if got, want := res.Outputs["event_inputs"], "true|fast"; got != want {
+		t.Errorf("event_inputs = %q, want %q", got, want)
+	}
+
+	// 2. Controller-supplied spec.Inputs overrides defaults with typed values.
+	stdout.Reset()
+	stderr.Reset()
+	overrideRes := ExecuteJob(context.Background(), JobSpec{
+		RunID:        "ci-inputs-override",
+		JobID:        "ci-inputs-override/check",
+		JobKey:       "check",
+		Attempt:      1,
+		Event:        "workflow_dispatch",
+		WorkflowYAML: wfYAML,
+		Inputs: map[string]any{
+			"cladefsd":     false,
+			"fuzz":         true,
+			"omitted_bool": true,
+			"retries":      float64(12),
+			"scale":        "smoke",
+			"mode":         "slow",
+		},
+		WorkDir: t.TempDir(),
+	}, &stdout, &stderr)
+	if overrideRes.Conclusion != "success" {
+		t.Fatalf("override workflow_dispatch failed: %s", overrideRes.ErrorMsg)
+	}
+	if overrideRes.Outputs["cladefsd_ran"] != "" {
+		t.Errorf("override cladefsd_ran = %q, want empty (overridden false)", overrideRes.Outputs["cladefsd_ran"])
+	}
+	if overrideRes.Outputs["fuzz_ran"] != "yes" {
+		t.Errorf("override fuzz_ran = %q, want yes (overridden true)", overrideRes.Outputs["fuzz_ran"])
+	}
+	if got, want := overrideRes.Outputs["summary"], "false|true|12|smoke|slow"; got != want {
+		t.Errorf("override summary = %q, want %q", got, want)
+	}
+	if got, want := overrideRes.Outputs["event_inputs"], "false|slow"; got != want {
+		t.Errorf("override event_inputs = %q, want %q", got, want)
+	}
+
+	// 3. Schedule event leaves inputs empty (does not inject workflow_dispatch defaults).
+	stdout.Reset()
+	stderr.Reset()
+	schedRes := ExecuteJob(context.Background(), JobSpec{
+		RunID:        "ci-inputs-sched",
+		JobID:        "ci-inputs-sched/check",
+		JobKey:       "check",
+		Attempt:      1,
+		Event:        "schedule",
+		WorkflowYAML: wfYAML,
+		WorkDir:      t.TempDir(),
+	}, &stdout, &stderr)
+	if schedRes.Conclusion != "success" {
+		t.Fatalf("schedule failed: %s", schedRes.ErrorMsg)
+	}
+	if schedRes.Outputs["cladefsd_ran"] != "yes" {
+		t.Errorf("schedule cladefsd_ran = %q, want yes (github.event_name == 'schedule')", schedRes.Outputs["cladefsd_ran"])
+	}
+	if got, want := schedRes.Outputs["summary"], "||||"; got != want {
+		t.Errorf("schedule summary = %q, want %q (empty inputs)", got, want)
+	}
+}

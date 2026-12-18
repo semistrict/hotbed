@@ -15,9 +15,9 @@ To request a specific VM size, set `env: { HOTBED_VM_MEMORY: "56G" }` directly o
 ```sh
 hotbed ci register NAME -p PROJECT -r REPO --workflow .github/workflows/ci.yml [--exclude-job JOB_KEY ...]
 hotbed ci workflows -p PROJECT
-hotbed ci trigger NAME -p PROJECT [--job JOB_KEY] [--exclude-job JOB_KEY ...] [--ref refs/heads/main] [--sha SHA] [--fresh]
+hotbed ci trigger NAME -p PROJECT [--job JOB_KEY] [--exclude-job JOB_KEY ...] [--input KEY=VALUE ...] [--ref refs/heads/main] [--sha SHA] [--fresh]
 hotbed ci unregister NAME -p PROJECT
-hotbed ci run -p PROJECT -r REPO --workflow .github/workflows/ci.yml [--exclude-job JOB_KEY ...] [--fresh]
+hotbed ci run -p PROJECT -r REPO --workflow .github/workflows/ci.yml [--exclude-job JOB_KEY ...] [--input KEY=VALUE ...] [--fresh]
 hotbed ci ls -p PROJECT [--sha SHA]
 hotbed ci show RUN_ID
 hotbed ci log RUN_ID --job-id RUN_ID/test

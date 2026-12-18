@@ -987,6 +987,7 @@ export const ciRuns = sqliteTable(
 		keepOnFail: integer("keep_on_fail").notNull().default(1),
 		keepWorkspace: integer("keep_workspace").notNull().default(0),
 		extraEnvJson: text("extra_env_json").notNull().default("{}"),
+		inputsJson: text("inputs_json").notNull().default("{}"),
 		webhookId: text("webhook_id").notNull().default(""),
 		githubRepo: text("github_repo").notNull().default(""),
 		githubPrNumber: integer("github_pr_number").notNull().default(0),

@@ -10035,6 +10035,8 @@ message StartCIRunRequest {
   bool dirty = 17;
   // Root Git tree for the pinned commit, independent of its parents and metadata.
   string tree_sha = 18;
+  // Workflow dispatch inputs as KEY=VALUE (repeatable, e.g. --input cladefsd=false).
+  repeated string inputs = 19 [(param) = {name: "input"}];
 }
 
 message ListCIRunsRequest {
@@ -10361,6 +10363,8 @@ message TriggerCIWorkflowRequest {
   bool dirty = 14;
   // Root Git tree for the pinned commit, independent of its parents and metadata.
   string tree_sha = 15;
+  // Workflow dispatch inputs as KEY=VALUE (repeatable, e.g. --input cladefsd=false).
+  repeated string inputs = 16 [(param) = {name: "input"}];
 }
 
 message UnregisterCIWorkflowRequest {

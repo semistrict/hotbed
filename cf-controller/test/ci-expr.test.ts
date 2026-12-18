@@ -103,4 +103,20 @@ describe("evalJobIf", () => {
 		expect(evalJobIf("true", ctx)).toBe(true);
 		expect(evalJobIf("true", makeCtx({ upstreamFailed: true }))).toBe(false);
 	});
+
+	it("evaluates typed workflow_dispatch inputs (booleans, numbers, strings) (#17510)", () => {
+		const dispatchOn = makeCtx({
+			github: { ...makeCtx().github, event_name: "workflow_dispatch" },
+			inputs: { cladefsd: true, fuzz: false, retries: 3, scale: "smoke" },
+		});
+		expect(evalJobIf("github.event_name == 'schedule' || inputs.cladefsd", dispatchOn)).toBe(true);
+		expect(evalJobIf("github.event_name == 'schedule' || inputs.fuzz", dispatchOn)).toBe(false);
+		expect(evalJobIf("inputs.retries >= 3 && inputs.scale == 'smoke'", dispatchOn)).toBe(true);
+		expect(evalJobIf("!inputs.fuzz", dispatchOn)).toBe(true);
+		const scheduleCtx = makeCtx({
+			github: { ...makeCtx().github, event_name: "schedule" },
+			inputs: {},
+		});
+		expect(evalJobIf("github.event_name == 'schedule' || inputs.cladefsd", scheduleCtx)).toBe(true);
+	});
 });

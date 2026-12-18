@@ -66,6 +66,7 @@ type JobSpec struct {
 	WorkflowYAML    string                  `json:"workflow_yaml"`
 	Matrix          map[string]any          `json:"matrix,omitempty"`
 	Needs           map[string]NeedsContext `json:"needs,omitempty"`
+	Inputs          map[string]any          `json:"inputs,omitempty"`
 	ExtraEnv        map[string]string       `json:"extra_env,omitempty"`
 	StepOverrides   map[int]string          `json:"step_overrides,omitempty"`
 	Secrets         map[string]string       `json:"secrets,omitempty"`
@@ -279,7 +280,16 @@ func ExecuteJob(ctx context.Context, spec JobSpec, stdout, stderr io.Writer) Job
 		}
 	}
 
-	eventMap := buildGitHubEvent(spec, resolvedSHA)
+	resolvedInputs := map[string]any{}
+	if len(spec.Inputs) > 0 {
+		for k, v := range spec.Inputs {
+			resolvedInputs[k] = v
+		}
+	} else if spec.Event == "workflow_dispatch" {
+		resolvedInputs = DefaultWorkflowDispatchInputs(wf)
+	}
+
+	eventMap := buildGitHubEvent(spec, resolvedSHA, resolvedInputs)
 	eventPath := filepath.Join(tempDir, "event.json")
 	if eventBytes, merr := json.Marshal(eventMap); merr == nil {
 		_ = os.WriteFile(eventPath, eventBytes, 0o644)
@@ -316,7 +326,7 @@ func ExecuteJob(ctx context.Context, spec JobSpec, stdout, stderr io.Writer) Job
 		"env":      strMapToAny(jobEnv),
 		"steps":    map[string]any{},
 		"job":      map[string]any{"status": "success"},
-		"inputs":   map[string]any{},
+		"inputs":   resolvedInputs,
 		"strategy": map[string]any{"job-total": max(1, len(ExpandMatrix(jobDef.Strategy)))},
 	}
 
@@ -1947,7 +1957,7 @@ func (jr *jobRunner) printf(format string, args ...any) {
 	_, _ = fmt.Fprint(jr.stdout, jr.masker.Mask(fmt.Sprintf(format, args...)))
 }
 
-func buildGitHubEvent(spec JobSpec, resolvedSHA string) map[string]any {
+func buildGitHubEvent(spec JobSpec, resolvedSHA string, resolvedInputs map[string]any) map[string]any {
 	out := map[string]any{}
 	for k, v := range spec.EventPayload {
 		out[k] = v
@@ -1982,6 +1992,14 @@ func buildGitHubEvent(spec JobSpec, resolvedSHA string) map[string]any {
 		out["ref"] = spec.Ref
 		out["before"] = spec.ExtraEnv["GITHUB_EVENT_BEFORE"]
 		out["after"] = resolvedSHA
+	} else if spec.Event == "workflow_dispatch" && len(resolvedInputs) > 0 {
+		if _, ok := out["inputs"]; !ok {
+			strInputs := make(map[string]any, len(resolvedInputs))
+			for k, v := range resolvedInputs {
+				strInputs[k] = toString(v)
+			}
+			out["inputs"] = strInputs
+		}
 	}
 	return out
 }

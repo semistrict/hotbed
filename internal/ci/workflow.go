@@ -53,15 +53,135 @@ type TriggerSet struct {
 	Events map[string]*EventFilter `json:"events"`
 }
 
-// EventFilter captures branch/tag/path filters for an event trigger.
+// WorkflowDispatchInput models one declared entry under `on.workflow_dispatch.inputs`.
+type WorkflowDispatchInput struct {
+	Description string   `yaml:"description" json:"description,omitempty"`
+	Type        string   `yaml:"type" json:"type,omitempty"`
+	Required    bool     `yaml:"required" json:"required,omitempty"`
+	Default     any      `yaml:"default" json:"default,omitempty"`
+	HasDefault  bool     `yaml:"-" json:"-"`
+	Options     []string `yaml:"options" json:"options,omitempty"`
+}
+
+func (in *WorkflowDispatchInput) UnmarshalYAML(value *yaml.Node) error {
+	if value.Kind == 0 || value.Tag == "!!null" {
+		return nil
+	}
+	if value.Kind != yaml.MappingNode {
+		return fmt.Errorf("line %d: expected workflow_dispatch input mapping, got YAML kind %d", value.Line, value.Kind)
+	}
+	for i := 0; i+1 < len(value.Content); i += 2 {
+		key := value.Content[i].Value
+		val := value.Content[i+1]
+		switch key {
+		case "description":
+			in.Description = val.Value
+		case "type":
+			in.Type = strings.ToLower(strings.TrimSpace(val.Value))
+		case "required":
+			var req bool
+			if err := val.Decode(&req); err == nil {
+				in.Required = req
+			}
+		case "default":
+			if val.Kind != 0 && val.Tag != "!!null" {
+				var v any
+				if err := val.Decode(&v); err == nil {
+					in.Default = v
+					in.HasDefault = true
+				}
+			}
+		case "options":
+			var opts StringList
+			if err := val.Decode(&opts); err == nil {
+				in.Options = opts
+			}
+		}
+	}
+	return nil
+}
+
+// DefaultWorkflowDispatchInputs returns the typed default `inputs` context map
+// declared under `on.workflow_dispatch.inputs` (matching GitHub Actions: typed
+// booleans as bool, numbers as float64, strings/choices/environments as string;
+// omitted boolean defaults resolve to false, other omitted defaults to "").
+func DefaultWorkflowDispatchInputs(wf *Workflow) map[string]any {
+	out := map[string]any{}
+	if wf == nil {
+		return out
+	}
+	wd := wf.On.Events["workflow_dispatch"]
+	if wd == nil || len(wd.Inputs) == 0 {
+		return out
+	}
+	for name, def := range wd.Inputs {
+		if def == nil {
+			out[name] = ""
+			continue
+		}
+		typ := strings.ToLower(strings.TrimSpace(def.Type))
+		if !def.HasDefault {
+			if typ == "boolean" {
+				out[name] = false
+			} else {
+				out[name] = ""
+			}
+			continue
+		}
+		out[name] = coerceWorkflowDispatchValue(typ, def.Default)
+	}
+	return out
+}
+
+func coerceWorkflowDispatchValue(typ string, raw any) any {
+	switch typ {
+	case "boolean":
+		switch v := raw.(type) {
+		case bool:
+			return v
+		case string:
+			return strings.EqualFold(strings.TrimSpace(v), "true")
+		default:
+			return strings.EqualFold(strings.TrimSpace(fmt.Sprint(v)), "true")
+		}
+	case "number":
+		switch v := raw.(type) {
+		case float64:
+			return v
+		case int:
+			return float64(v)
+		case int64:
+			return float64(v)
+		case uint64:
+			return float64(v)
+		default:
+			s := strings.TrimSpace(fmt.Sprint(v))
+			if f, err := strconv.ParseFloat(s, 64); err == nil {
+				return f
+			}
+			return s
+		}
+	default:
+		if raw == nil {
+			return ""
+		}
+		if s, ok := raw.(string); ok {
+			return s
+		}
+		return fmt.Sprint(raw)
+	}
+}
+
+// EventFilter captures branch/tag/path filters and workflow_dispatch inputs for an event trigger.
 type EventFilter struct {
-	Branches       []string `yaml:"branches" json:"branches,omitempty"`
-	BranchesIgnore []string `yaml:"branches-ignore" json:"branches_ignore,omitempty"`
-	Tags           []string `yaml:"tags" json:"tags,omitempty"`
-	TagsIgnore     []string `yaml:"tags-ignore" json:"tags_ignore,omitempty"`
-	Paths          []string `yaml:"paths" json:"paths,omitempty"`
-	PathsIgnore    []string `yaml:"paths-ignore" json:"paths_ignore,omitempty"`
-	Types          []string `yaml:"types" json:"types,omitempty"`
+	Branches       []string                          `yaml:"branches" json:"branches,omitempty"`
+	BranchesIgnore []string                          `yaml:"branches-ignore" json:"branches_ignore,omitempty"`
+	Tags           []string                          `yaml:"tags" json:"tags,omitempty"`
+	TagsIgnore     []string                          `yaml:"tags-ignore" json:"tags_ignore,omitempty"`
+	Paths          []string                          `yaml:"paths" json:"paths,omitempty"`
+	PathsIgnore    []string                          `yaml:"paths-ignore" json:"paths_ignore,omitempty"`
+	Types          []string                          `yaml:"types" json:"types,omitempty"`
+	Inputs         map[string]*WorkflowDispatchInput `yaml:"inputs" json:"inputs,omitempty"`
 }
 
 func (t *TriggerSet) UnmarshalYAML(value *yaml.Node) error {

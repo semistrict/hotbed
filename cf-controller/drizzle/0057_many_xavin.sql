@@ -1,0 +1,1 @@
+ALTER TABLE `ci_runs` ADD `inputs_json` text DEFAULT '{}' NOT NULL;

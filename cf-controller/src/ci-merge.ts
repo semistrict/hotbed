@@ -26,7 +26,8 @@ function base(run: CIRunRow): string | undefined {
 			return env.GITHUB_BASE_SHA;
 	} else if (
 		(run.event === "push" || run.event === "workflow_dispatch") &&
-		run.ref.startsWith("refs/heads/")
+		run.ref.startsWith("refs/heads/") &&
+		(!run.inputsJson || run.inputsJson === "{}")
 	) {
 		return "";
 	}
