@@ -1,4 +1,4 @@
-import { create } from "@bufbuild/protobuf";
+import { clone, create } from "@bufbuild/protobuf";
 import {
 	CladefsCellSchema,
 	SharedBaseSchema,
@@ -23,6 +23,14 @@ export interface SharedBaseWithMeta {
 	seenAt: number;
 }
 
+interface RetireCandidate {
+	nodeId: string;
+	replacedAt: number;
+	unheldSince: number;
+	seenAt: number;
+	cell: CladefsCell;
+}
+
 /** cladefs coordination: fencing tokens, the shared bucket's project bases and retired worker incarnations. */
 export class CladefsStore {
 	/**
@@ -37,6 +45,14 @@ export class CladefsStore {
 	private retiredNodesReassigned = false;
 	/** Cached queue of orphaned leaf cells awaiting worker `DeleteCell` retirement. */
 	private orphanRetiresCache: Map<string, { tenant: string; cell: string }> | null = null;
+	/**
+	 * Cached retireable candidates in shared_bases (rows with both replaced_at
+	 * and unheld_since non-null). Avoids full-scanning shared_bases on every 5s
+	 * worker heartbeat.
+	 */
+	private retireCandidatesCache: RetireCandidate[] | null = null;
+	/** Cached retired cladefsd incarnations to avoid per-heartbeat SQLite scans. */
+	private retiredIncarnationsCache: Array<{ incarnation: bigint; retiredAt: number }> | null = null;
 
 	constructor(
 		private readonly sql: SqlKernel,
@@ -47,6 +63,7 @@ export class CladefsStore {
 	invalidateNode(nodeId: string): void {
 		this.heldByNode.delete(nodeId);
 		this.retiredNodesReassigned = false;
+		this.retireCandidatesCache = null;
 	}
 
 	currentFencingToken(): bigint {
@@ -229,6 +246,7 @@ export class CladefsStore {
 			}
 		});
 		this.heldByNode.set(nodeId, nextKeys);
+		this.retireCandidatesCache = null;
 		return recorded;
 	}
 
@@ -299,6 +317,7 @@ export class CladefsStore {
 		const key = `${tenant}\0${cell}`;
 		this.knownCells.add(key);
 		this.heldByNode.get(nodeId)?.add(key);
+		this.retireCandidatesCache = null;
 		return recorded;
 	}
 
@@ -309,19 +328,36 @@ export class CladefsStore {
 	 * kept, held or not.
 	 */
 	basesToRetire(nodeId: string, nowMs: number, graceMs: number): CladefsCell[] {
+		if (this.retireCandidatesCache === null) {
+			const rows = this.sql
+				.exec(
+					`SELECT node_id, replaced_at, unheld_since, seen_at, base FROM shared_bases
+					 WHERE replaced_at IS NOT NULL AND unheld_since IS NOT NULL
+					 ORDER BY seen_at`,
+				)
+				.toArray();
+			const out: RetireCandidate[] = [];
+			for (const r of rows) {
+				const cell = unmarshal(SharedBaseSchema, str(r.base)).cell;
+				if (!cell) continue;
+				out.push({
+					nodeId: str(r.node_id),
+					replacedAt: num(r.replaced_at),
+					unheldSince: num(r.unheld_since),
+					seenAt: num(r.seen_at),
+					cell,
+				});
+			}
+			this.retireCandidatesCache = out;
+		}
 		const before = nowMs - graceMs;
-		return this.sql
-			.exec(
-				`SELECT base FROM shared_bases
-				 WHERE node_id = ? AND replaced_at <= ? AND unheld_since <= ?
-				 ORDER BY seen_at`,
-				nodeId,
-				before,
-				before,
-			)
-			.toArray()
-			.map((r) => unmarshal(SharedBaseSchema, str(r.base)).cell)
-			.filter((c): c is CladefsCell => c !== undefined);
+		const matched: CladefsCell[] = [];
+		for (const c of this.retireCandidatesCache) {
+			if (c.nodeId === nodeId && c.replacedAt <= before && c.unheldSince <= before) {
+				matched.push(clone(CladefsCellSchema, c.cell));
+			}
+		}
+		return matched;
 	}
 
 	/**
@@ -415,33 +451,50 @@ export class CladefsStore {
 		nowMs: number,
 	): void {
 		if (incarnation <= 0n) return;
-		this.sql.exec(
-			`INSERT INTO cladefs_retired_incarnations (incarnation, node_id, hostname, retired_at)
-			 VALUES (?, ?, ?, ?)
-			 ON CONFLICT (incarnation) DO UPDATE SET retired_at = excluded.retired_at`,
-			incarnation.toString(),
-			nodeId,
-			hostname,
-			nowMs,
-		);
+		try {
+			this.sql.exec(
+				`INSERT INTO cladefs_retired_incarnations (incarnation, node_id, hostname, retired_at)
+				 VALUES (?, ?, ?, ?)
+				 ON CONFLICT (incarnation) DO UPDATE SET retired_at = excluded.retired_at`,
+				incarnation.toString(),
+				nodeId,
+				hostname,
+				nowMs,
+			);
+		} finally {
+			this.retiredIncarnationsCache = null;
+		}
 	}
 
 	listPendingDecommissions(sinceMs: number): bigint[] {
-		return this.sql
-			.exec(
-				`SELECT incarnation FROM cladefs_retired_incarnations
-				 WHERE retired_at >= ? ORDER BY retired_at ASC`,
-				sinceMs,
-			)
-			.toArray()
-			.map((r) => BigInt(str(r.incarnation)));
+		if (this.retiredIncarnationsCache === null) {
+			this.retiredIncarnationsCache = this.sql
+				.exec(
+					`SELECT incarnation, retired_at FROM cladefs_retired_incarnations
+					 ORDER BY retired_at ASC`,
+				)
+				.toArray()
+				.map((r) => ({
+					incarnation: BigInt(str(r.incarnation)),
+					retiredAt: num(r.retired_at),
+				}));
+		}
+		const out: bigint[] = [];
+		for (const r of this.retiredIncarnationsCache) {
+			if (r.retiredAt >= sinceMs) out.push(r.incarnation);
+		}
+		return out;
 	}
 
 	prune(nowMs: number): void {
-		this.sql.exec(
-			"DELETE FROM cladefs_retired_incarnations WHERE retired_at < ?",
-			nowMs - 7 * 24 * 3600_000,
-		);
+		try {
+			this.sql.exec(
+				"DELETE FROM cladefs_retired_incarnations WHERE retired_at < ?",
+				nowMs - 7 * 24 * 3600_000,
+			);
+		} finally {
+			this.retiredIncarnationsCache = null;
+		}
 	}
 
 	private loadOrphanRetires(): Map<string, { tenant: string; cell: string }> {

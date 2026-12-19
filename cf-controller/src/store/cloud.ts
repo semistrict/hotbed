@@ -26,6 +26,13 @@ export interface CloudSecretRow {
 
 /** Cloud nodes, by host name, and the secrets they are made with. */
 export class CloudStore {
+	/**
+	 * In-memory cache of cloud_secrets by name. CloudStore is the sole writer
+	 * in ControllerDO; caching avoids 2 SQLite reads per 5s worker heartbeat
+	 * (clusterCladefsStore reading cladefsd-env and cladefs-master-key).
+	 */
+	private secretsCache: Map<string, CloudSecretRow> | null = null;
+
 	constructor(private readonly sql: SqlKernel) {}
 
 	/** Adds a new cloud node; its host name is unique. */
@@ -101,14 +108,12 @@ export class CloudStore {
 	hasLive(): boolean {
 		const names = LIVE_CLOUD_STATES.map(stateName);
 		return (
-			num(
-				this.sql
-					.exec(
-						`SELECT COUNT(*) AS n FROM cloud_nodes WHERE state IN (${names.map(() => "?").join(", ")})`,
-						...names,
-					)
-					.one().n,
-			) > 0
+			this.sql
+				.exec(
+					`SELECT 1 FROM cloud_nodes WHERE state IN (${names.map(() => "?").join(", ")}) LIMIT 1`,
+					...names,
+				)
+				.toArray().length > 0
 		);
 	}
 
@@ -123,32 +128,49 @@ export class CloudStore {
 
 	// ---- secrets ----------------------------------------------------------
 
+	private loadSecrets(): Map<string, CloudSecretRow> {
+		if (this.secretsCache !== null) return this.secretsCache;
+		const map = new Map<string, CloudSecretRow>();
+		for (const r of this.sql
+			.exec("SELECT name, value, updated_at, updated_by FROM cloud_secrets")
+			.toArray()) {
+			const row: CloudSecretRow = {
+				name: str(r.name),
+				value: str(r.value),
+				updatedAt: num(r.updated_at),
+				updatedBy: str(r.updated_by),
+			};
+			map.set(row.name, row);
+		}
+		this.secretsCache = map;
+		return map;
+	}
+
 	putSecret(row: CloudSecretRow): void {
-		this.sql.exec(
-			`INSERT INTO cloud_secrets (name, value, updated_at, updated_by) VALUES (?, ?, ?, ?)
-			 ON CONFLICT (name) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at, updated_by = excluded.updated_by`,
-			row.name,
-			row.value,
-			row.updatedAt,
-			row.updatedBy,
-		);
+		try {
+			this.sql.exec(
+				`INSERT INTO cloud_secrets (name, value, updated_at, updated_by) VALUES (?, ?, ?, ?)
+				 ON CONFLICT (name) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at, updated_by = excluded.updated_by`,
+				row.name,
+				row.value,
+				row.updatedAt,
+				row.updatedBy,
+			);
+		} finally {
+			this.secretsCache = null;
+		}
 	}
 
 	deleteSecret(name: string): boolean {
-		return this.sql.exec("DELETE FROM cloud_secrets WHERE name = ?", name).rowsWritten > 0;
+		try {
+			return this.sql.exec("DELETE FROM cloud_secrets WHERE name = ?", name).rowsWritten > 0;
+		} finally {
+			this.secretsCache = null;
+		}
 	}
 
 	secret(name: string): CloudSecretRow | null {
-		const rows = this.sql
-			.exec("SELECT name, value, updated_at, updated_by FROM cloud_secrets WHERE name = ?", name)
-			.toArray();
-		if (rows.length === 0) return null;
-		const r = rows[0];
-		return {
-			name: str(r.name),
-			value: str(r.value),
-			updatedAt: num(r.updated_at),
-			updatedBy: str(r.updated_by),
-		};
+		const found = this.loadSecrets().get(name);
+		return found ? { ...found } : null;
 	}
 }

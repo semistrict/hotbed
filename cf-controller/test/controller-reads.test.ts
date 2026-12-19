@@ -788,6 +788,81 @@ describe("ControllerDO SQLite reads", () => {
 			expect(store.cloudflareCredentials.resolve()).toBeNull();
 		});
 	});
+
+	it("caches cloud secrets, shared_bases retirement candidates, and retired incarnations on heartbeats", async () => {
+		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName("heartbeat-cladefs-caches");
+		const base1 = create(SharedBaseSchema, {
+			cell: create(CladefsCellSchema, {
+				tenant: 0n,
+				cell: 3001n,
+				version: 1n,
+				project: "hotbed",
+				arch: "amd64",
+				runtime: "vm",
+			}),
+		});
+		const base2 = create(SharedBaseSchema, {
+			cell: create(CladefsCellSchema, {
+				tenant: 0n,
+				cell: 3002n,
+				version: 2n,
+				project: "hotbed",
+				arch: "amd64",
+				runtime: "vm",
+			}),
+		});
+
+		await runInDurableObject(stub, (instance: ControllerDO) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			store.cloud.putSecret({
+				name: "cladefsd-env",
+				value: "BUCKET=hotbed",
+				updatedAt: 1000,
+				updatedBy: "ramon",
+			});
+			store.cladefs.recordHeldBases("node-1", "amd64", [base1], [], 1000, 0n);
+			// Replace base1 with base2 and stop holding base1 so base1 becomes retireable after grace.
+			store.cladefs.recordHeldBases("node-1", "amd64", [base2], [], 2000, 0n);
+			store.cladefs.recordRetiredIncarnation(777n, "node-old", "old-host", 5000);
+			// Warm caches once.
+			store.cloud.secret("cladefsd-env");
+			store.cladefs.basesToRetire("node-1", 2000, 1000);
+			store.cladefs.listPendingDecommissions(0);
+		});
+
+		// Steady-state reads hit memory with zero SQLite rows read.
+		const cached = await rowsReadBy(stub, (store) => {
+			const sec = store.cloud.secret("cladefsd-env");
+			if (sec) sec.value = "mutated";
+			const toRetire = store.cladefs.basesToRetire("node-1", 5000, 1000);
+			if (toRetire[0]) toRetire[0].fencingToken = 999n;
+			const decom = store.cladefs.listPendingDecommissions(4000);
+			return {
+				secretVal: store.cloud.secret("cladefsd-env")?.value,
+				retireCells: toRetire.map((c) => c.cell),
+				retireTokenUnmutated: store.cladefs.basesToRetire("node-1", 5000, 1000)[0]?.fencingToken,
+				decom,
+			};
+		});
+		expect(cached.rowsRead).toBe(0);
+		expect(cached.result).toEqual({
+			secretVal: "BUCKET=hotbed",
+			retireCells: [3001n],
+			retireTokenUnmutated: 0n,
+			decom: [777n],
+		});
+
+		// Writes invalidate caches immediately.
+		await runInDurableObject(stub, (instance: ControllerDO) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			store.cloud.deleteSecret("cladefsd-env");
+			expect(store.cloud.secret("cladefsd-env")).toBeNull();
+			store.cladefs.recordHeldBases("node-1", "amd64", [base2], [base1.cell!], 6000, 0n);
+			expect(store.cladefs.basesToRetire("node-1", 9000, 1000)).toEqual([]);
+			store.cladefs.prune(5000 + 8 * 24 * 3600_000);
+			expect(store.cladefs.listPendingDecommissions(0)).toEqual([]);
+		});
+	});
 });
 
 function rowsWrittenBy<T>(
