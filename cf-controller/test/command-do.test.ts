@@ -527,7 +527,7 @@ describe("CommandDO per-command SQLite storage via typed Workers RPC", () => {
 			cmd.appendOutputChunks({ chunks: [chunk(count)], eof: false }),
 		);
 		expect(append.result.ackedOffset).toBe((count + 1) * 10);
-		expect(append.rowsRead).toBeLessThan(20);
+		expect(append.rowsRead).toBeLessThan(6);
 
 		// From mid-way through the last stored chunk but one.
 		const tail = await rowsReadBy(stub, (cmd) => cmd.readOutputChunks(count * 10 - 5));
@@ -578,9 +578,10 @@ describe("CommandDO per-command SQLite storage via typed Workers RPC", () => {
 		// already stored: such logs live on for 30 days.
 		const testEnv = env as unknown as ControllerEnv;
 		const stub = testEnv.COMMAND.getByName(commandDoName("cluster-test", "cmd-overlapping"));
-		await stub.outputStatus();
+		await stub.appendOutputChunks({ chunks: [], eof: false });
 		await runInDurableObject(stub, (_instance: CommandDO, state) => {
 			const bytes = (n: number, c: string) => new TextEncoder().encode(c.repeat(n));
+			state.storage.sql.exec("DELETE FROM command_meta WHERE key = 'output_contiguous'");
 			state.storage.sql.exec(
 				"INSERT INTO command_output_chunks (offset, next_offset, received_at, data) VALUES (0, 100, 1, ?), (40, 60, 2, ?)",
 				bytes(100, "a"),
@@ -609,7 +610,7 @@ describe("CommandDO per-command SQLite storage via typed Workers RPC", () => {
 	it("checks a log stored before it was marked once, and seeks in it from then on", async () => {
 		const testEnv = env as unknown as ControllerEnv;
 		const stub = testEnv.COMMAND.getByName(commandDoName("cluster-test", "cmd-unmarked"));
-		await stub.outputStatus();
+		await stub.appendOutputChunks({ chunks: [], eof: false });
 		await runInDurableObject(stub, (_instance: CommandDO, state) => {
 			for (let i = 0; i < 1000; i++) {
 				state.storage.sql.exec(
@@ -1120,5 +1121,55 @@ describe("CommandDO per-command SQLite storage via typed Workers RPC", () => {
 			expect(full.chunks[i]!.data.byteLength).toBe(chunkSize);
 			expect(full.chunks[i]!.data[0]).toBe(0x41 + i);
 		}
+	});
+
+	it("never materializes empty SQLite tables on read misses or post-expiry reads", async () => {
+		const testEnv = env as unknown as ControllerEnv;
+		const stub = testEnv.COMMAND.getByName(commandDoName("cluster-test", "cmd-never-written"));
+
+		const assertAllReadsEmptyWithoutTables = async () => {
+			expect(await stub.getProfile()).toBeNull();
+			expect(await stub.getDiagnostic(1)).toBeNull();
+			expect(await stub.listDiagnosticsAfter(0)).toEqual([]);
+			expect(await stub.hasDiagnostics()).toBe(false);
+			expect(await stub.listSamples()).toEqual([]);
+			expect(await stub.getSample(1)).toBeNull();
+			expect(await stub.getOutputLog()).toBeNull();
+			expect(await stub.outputStatus()).toEqual({ eof: false, hasOutput: false });
+			expect(await stub.readOutputChunks(0, 0)).toEqual({
+				chunks: [],
+				eof: false,
+				hasOutput: false,
+			});
+			expect(await stub.getOutputLines(10, 4096)).toEqual({
+				lines: [],
+				lineTimestamps: [],
+				cut: false,
+				eof: false,
+				hasOutput: false,
+			});
+			const schema = await stub.adminInspectSchema();
+			expect(schema.tables).toEqual([]);
+		};
+
+		// 1. Fresh nonexistent CommandDO stays completely unmaterialized after every read RPC.
+		await assertAllReadsEmptyWithoutTables();
+
+		// 2. After writing data and expiring via alarm, subsequent reads still leave zero tables.
+		await stub.appendOutputChunks({
+			chunks: [
+				{
+					offset: 0,
+					nextOffset: 5,
+					receivedAt: Date.now(),
+					data: new TextEncoder().encode("hi!\n\n"),
+				},
+			],
+			eof: true,
+		});
+		expect((await stub.adminInspectSchema()).tables.length).toBeGreaterThan(0);
+		await stub.expireNowForTest();
+		await runDurableObjectAlarm(stub);
+		await assertAllReadsEmptyWithoutTables();
 	});
 });

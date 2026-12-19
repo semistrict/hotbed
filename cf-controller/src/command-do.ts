@@ -132,12 +132,15 @@ function createSchema(sql: SqlStorage): void {
  */
 export class CommandDO extends DurableObject<Env> {
 	private schemaReady = false;
+	private readonly existingTables = new Set<string>();
 	private cachedExpiresAt = 0;
 
 	/**
-	 * The command's SQLite, its tables created on first use: after a cold
+	 * The command's SQLite, its tables created on first write: after a cold
 	 * start, and again after deleteAll() (clear, expiry) wiped them while this
-	 * instance stays alive. Expiry leaves no empty tables behind.
+	 * instance stays alive. Read-only methods check hasTable() and use
+	 * this.ctx.storage.sql directly so querying an expired or nonexistent
+	 * CommandDO never materializes empty tables on disk.
 	 */
 	private get sql(): SqlStorage {
 		const sql = this.ctx.storage.sql;
@@ -148,14 +151,30 @@ export class CommandDO extends DurableObject<Env> {
 		return sql;
 	}
 
+	private hasTable(name: string): boolean {
+		if (this.schemaReady || this.existingTables.has(name)) return true;
+		const rows = this.ctx.storage.sql
+			.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", name)
+			.toArray();
+		if (rows.length > 0) {
+			this.existingTables.add(name);
+			return true;
+		}
+		return false;
+	}
+
 	private async deleteAll(): Promise<void> {
 		await this.ctx.storage.deleteAll();
 		this.schemaReady = false;
+		this.existingTables.clear();
 		this.cachedExpiresAt = 0;
 	}
 
 	private getMeta(key: string): string | null {
-		const rows = this.sql.exec("SELECT value FROM command_meta WHERE key = ?", key).toArray();
+		if (!this.hasTable("command_meta")) return null;
+		const rows = this.ctx.storage.sql
+			.exec("SELECT value FROM command_meta WHERE key = ?", key)
+			.toArray();
 		return rows.length > 0 ? str(rows[0].value) : null;
 	}
 
@@ -211,7 +230,10 @@ export class CommandDO extends DurableObject<Env> {
 	}
 
 	getProfile(): Uint8Array | null {
-		const rows = this.sql.exec("SELECT doc FROM command_profile WHERE id = 1").toArray();
+		if (!this.hasTable("command_profile")) return null;
+		const rows = this.ctx.storage.sql
+			.exec("SELECT doc FROM command_profile WHERE id = 1")
+			.toArray();
 		if (rows.length === 0) return null;
 		return toUint8Array(rows[0].doc);
 	}
@@ -235,19 +257,26 @@ export class CommandDO extends DurableObject<Env> {
 	}
 
 	getDiagnostic(seq: number): string | null {
-		const rows = this.sql.exec("SELECT doc FROM command_diagnostics WHERE seq = ?", seq).toArray();
+		if (!this.hasTable("command_diagnostics")) return null;
+		const rows = this.ctx.storage.sql
+			.exec("SELECT doc FROM command_diagnostics WHERE seq = ?", seq)
+			.toArray();
 		return rows.length > 0 ? str(rows[0].doc) : null;
 	}
 
 	listDiagnosticsAfter(afterSeq: number): string[] {
-		return this.sql
+		if (!this.hasTable("command_diagnostics")) return [];
+		return this.ctx.storage.sql
 			.exec("SELECT doc FROM command_diagnostics WHERE seq > ? ORDER BY seq", afterSeq)
 			.toArray()
 			.map((r) => str(r.doc));
 	}
 
 	hasDiagnostics(): boolean {
-		return this.sql.exec("SELECT 1 FROM command_diagnostics LIMIT 1").toArray().length > 0;
+		if (!this.hasTable("command_diagnostics")) return false;
+		return (
+			this.ctx.storage.sql.exec("SELECT 1 FROM command_diagnostics LIMIT 1").toArray().length > 0
+		);
 	}
 
 	async saveSample(params: {
@@ -276,14 +305,18 @@ export class CommandDO extends DurableObject<Env> {
 	}
 
 	listSamples(): string[] {
-		return this.sql
+		if (!this.hasTable("command_samples")) return [];
+		return this.ctx.storage.sql
 			.exec("SELECT meta FROM command_samples ORDER BY seq")
 			.toArray()
 			.map((r) => str(r.meta));
 	}
 
 	getSample(seq: number): Uint8Array | null {
-		const rows = this.sql.exec("SELECT doc FROM command_samples WHERE seq = ?", seq).toArray();
+		if (!this.hasTable("command_samples")) return null;
+		const rows = this.ctx.storage.sql
+			.exec("SELECT doc FROM command_samples WHERE seq = ?", seq)
+			.toArray();
 		if (rows.length === 0) return null;
 		return toUint8Array(rows[0].doc);
 	}
@@ -307,7 +340,10 @@ export class CommandDO extends DurableObject<Env> {
 	}
 
 	getOutputLog(): StoredOutputLog | null {
-		const rows = this.sql.exec("SELECT tail, cut, doc FROM command_output WHERE id = 1").toArray();
+		if (!this.hasTable("command_output")) return null;
+		const rows = this.ctx.storage.sql
+			.exec("SELECT tail, cut, doc FROM command_output WHERE id = 1")
+			.toArray();
 		if (rows.length === 0) return null;
 		const doc = toUint8Array(rows[0].doc);
 		if (!doc) return null;
@@ -332,12 +368,25 @@ export class CommandDO extends DurableObject<Env> {
 			// its chunks not cut where they were before (a live command's
 			// bytes wait for their timestamp; once it ended they all go), so
 			// a chunk keyed by its offset alone would lose or repeat bytes.
-			if (this.sql.exec("SELECT 1 FROM command_output_chunks LIMIT 1").toArray().length === 0) {
-				this.setMeta("output_contiguous", "1");
+			// Ensure tables exist before mutating chunks/meta.
+			const sql = this.sql;
+			let contig = this.getMeta("output_contiguous");
+			if (contig === null) {
+				if (sql.exec("SELECT 1 FROM command_output_chunks LIMIT 1").toArray().length === 0) {
+					this.setMeta("output_contiguous", "1");
+					contig = "1";
+				}
 			}
-			let end = this.storedOutputEnd();
-			const prevBytes = this.storedOutputBytes();
-			let bytes = prevBytes;
+			let end = this.storedOutputEnd(contig === null ? undefined : contig === "1");
+			const keptBytes = this.getMeta("output_bytes");
+			let bytes =
+				keptBytes !== null
+					? num(keptBytes)
+					: num(
+							sql
+								.exec("SELECT COALESCE(SUM(LENGTH(data)), 0) AS total FROM command_output_chunks")
+								.one().total,
+						);
 			let insertedAny = false;
 			for (const c of params.chunks) {
 				if (c.offset < 0 || c.nextOffset < c.offset) continue;
@@ -352,7 +401,7 @@ export class CommandDO extends DurableObject<Env> {
 					}
 					offset = end;
 				}
-				const inserted = this.sql.exec(
+				const inserted = sql.exec(
 					`INSERT OR IGNORE INTO command_output_chunks (offset, next_offset, received_at, data)
 					 VALUES (?, ?, ?, ?)`,
 					offset,
@@ -372,10 +421,10 @@ export class CommandDO extends DurableObject<Env> {
 				bytes = this.compactOutputChunksLocked(bytes);
 				compacted = true;
 			}
-			if (insertedAny || compacted || this.getMeta("output_bytes") === null) {
+			if (insertedAny || compacted || keptBytes === null) {
 				this.setMeta("output_bytes", String(bytes));
 			}
-			ackedOffset = Math.max(end, this.storedOutputEnd());
+			ackedOffset = end;
 			if (params.eof && ackedOffset > 0) {
 				const prev = num(this.getMeta("output_acked_offset") ?? 0);
 				if (ackedOffset > prev) {
@@ -416,27 +465,15 @@ export class CommandDO extends DurableObject<Env> {
 	}
 
 	/** Where the stored output ends: the offset the next pushed byte has. */
-	private storedOutputEnd(): number {
-		const rows = this.contiguous()
-			? this.sql
+	private storedOutputEnd(contiguous = this.contiguous()): number {
+		const rows = contiguous
+			? this.ctx.storage.sql
 					.exec("SELECT next_offset AS end FROM command_output_chunks ORDER BY offset DESC LIMIT 1")
 					.toArray()
-			: this.sql.exec("SELECT MAX(next_offset) AS end FROM command_output_chunks").toArray();
+			: this.ctx.storage.sql
+					.exec("SELECT MAX(next_offset) AS end FROM command_output_chunks")
+					.toArray();
 		return rows.length > 0 ? num(rows[0].end) : 0;
-	}
-
-	/**
-	 * The bytes the stored chunks hold, kept in command_meta as chunks come and
-	 * go. A log stored before the count was kept is counted once.
-	 */
-	private storedOutputBytes(): number {
-		const kept = this.getMeta("output_bytes");
-		if (kept !== null) return num(kept);
-		return num(
-			this.sql
-				.exec("SELECT COALESCE(SUM(LENGTH(data)), 0) AS total FROM command_output_chunks")
-				.one().total,
-		);
 	}
 
 	/** Drops the log's middle for a marker; returns the bytes left stored. */
@@ -495,9 +532,10 @@ export class CommandDO extends DurableObject<Env> {
 
 	/** Whether any output is stored, and whether its end (EOF) has come. */
 	outputStatus(): { eof: boolean; hasOutput: boolean } {
+		if (!this.hasTable("command_output_chunks")) return { eof: false, hasOutput: false };
 		const eof = this.getMeta("output_eof") === "1";
 		const anyRow =
-			this.sql.exec("SELECT 1 FROM command_output_chunks LIMIT 1").toArray().length > 0;
+			this.ctx.storage.sql.exec("SELECT 1 FROM command_output_chunks LIMIT 1").toArray().length > 0;
 		return { eof, hasOutput: eof || anyRow };
 	}
 
@@ -514,7 +552,7 @@ export class CommandDO extends DurableObject<Env> {
 		// it), else the first after it. The cursor reads rows as the loop
 		// asks: stopping at maxBytes leaves the rest of the log unread.
 		const rows = this.contiguous()
-			? this.sql.exec(
+			? this.ctx.storage.sql.exec(
 					`SELECT offset, next_offset, received_at, data FROM command_output_chunks
 					 WHERE offset >= COALESCE(
 					   (SELECT offset FROM command_output_chunks WHERE offset <= ? ORDER BY offset DESC LIMIT 1), 0)
@@ -523,7 +561,7 @@ export class CommandDO extends DurableObject<Env> {
 					afterOffset,
 					afterOffset,
 				)
-			: this.sql.exec(
+			: this.ctx.storage.sql.exec(
 					"SELECT offset, next_offset, received_at, data FROM command_output_chunks WHERE next_offset > ? ORDER BY offset",
 					afterOffset,
 				);
@@ -576,7 +614,7 @@ export class CommandDO extends DurableObject<Env> {
 		const readBudget = Math.max(maxBytes * 2, 2 << 20);
 		// The cursor reads rows as the loop asks: stopping at the budget leaves
 		// the older rest of the log unread.
-		const rows = this.sql.exec(
+		const rows = this.ctx.storage.sql.exec(
 			"SELECT offset, next_offset, received_at, data FROM command_output_chunks ORDER BY offset DESC",
 		);
 		const picked: TimedOutputChunk[] = [];
@@ -614,6 +652,10 @@ export class CommandDO extends DurableObject<Env> {
 	}
 
 	override async alarm(): Promise<void> {
+		if (!this.hasTable("command_meta")) {
+			await this.deleteAll();
+			return;
+		}
 		const expiresAt = num(this.getMeta("expires_at") ?? 0);
 		if (expiresAt > 0 && Date.now() < expiresAt) {
 			await this.ctx.storage.setAlarm(expiresAt);
