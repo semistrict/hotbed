@@ -9,16 +9,22 @@ import {
 	type JobIfContext,
 } from "../ci-expr.ts";
 import {
+	classifyGitHubCIState,
+	fetchGitHubCommitCIState,
 	fetchGitHubFileAtRef,
 	getGitHubAppInstallationToken,
 	githubApiBaseForHost,
 	installGitHubRepoWebhook,
+	isHotbedOrNonActionsCheckRun,
+	matchGitHubJobDeduplication,
+	matchGitHubWorkflowDeduplication,
 	matchesGitHubRefPatterns,
 	parseGitHubOwnerRepo,
 	parsePemPrivateKeyToPkcs8,
 	uninstallGitHubRepoWebhook,
 	upsertGitHubCheckRun,
 	verifyGitHubWebhookSignature,
+	type GitHubCommitCIState,
 } from "../ci-github.ts";
 import {
 	CI_OUTPUT_INLINE_MAX_BYTES,
@@ -388,6 +394,72 @@ export function createCIService(
 	const launching = new Map<string, number>(); // jobId -> startedAtMs while launching a workspace/command
 	const retryAfter = new Map<string, number>(); // jobId -> earliest retry timestamp after NodesBusy/timeout
 	const resolvedMaxParallel = new Map<string, number>(); // `${runId}/${jobKey}` -> evaluated expression strategy.max-parallel
+	const GITHUB_CI_DEDUP_CACHE_TTL_MS = 10_000;
+	const GITHUB_ACTIONS_DEDUP_SKIP_BY = "github-actions";
+	const githubCIStateCache = new Map<string, { fetchedAt: number; state: GitHubCommitCIState }>();
+
+	function githubCIStateCacheKey(githubRepo: string, sha: string): string {
+		return `${githubRepo.trim().toLowerCase()}@${sha.trim().toLowerCase()}`;
+	}
+
+	function shouldDedupWithGitHub(run: CIRunRow, job?: CIJobRow): boolean {
+		return Boolean(
+			run.webhookId && run.githubRepo && run.sha && !run.fresh && (!job || job.attempt === 1),
+		);
+	}
+
+	function markJobDedupSkipped(job: CIJobRow, reason: string, nowMs: number): void {
+		forgetRetries(job.id);
+		ctrl.store.ci.updateJob(job.id, {
+			status: "completed",
+			conclusion: "skipped",
+			skippedBy: GITHUB_ACTIONS_DEDUP_SKIP_BY,
+			skipReason: reason,
+			summary: reason,
+			startedAt: nowMs,
+			endedAt: nowMs,
+			durationMs: 0,
+		});
+	}
+
+	async function getGitHubCommitCIStateForWebhook(
+		webhook: CIGithubWebhookRow,
+		sha: string,
+		opts?: { forceRefresh?: boolean },
+	): Promise<GitHubCommitCIState | null> {
+		if (!sha || !webhook.githubRepo) return null;
+		const parsed = parseGitHubOwnerRepo(webhook.githubRepo, webhook.githubHost || "github.com");
+		if (!parsed) return null;
+		const key = githubCIStateCacheKey(webhook.githubRepo, sha);
+		const nowMs = ctrl.now();
+		if (!opts?.forceRefresh) {
+			const cached = githubCIStateCache.get(key);
+			if (cached && nowMs - cached.fetchedAt < GITHUB_CI_DEDUP_CACHE_TTL_MS) {
+				return cached.state;
+			}
+		}
+		try {
+			const auth = await resolveWebhookApiAuth(webhook, { preferApp: true });
+			if (!auth) return null;
+			const state = await fetchGitHubCommitCIState({
+				apiBase: auth.apiBase,
+				token: auth.token,
+				owner: parsed.owner,
+				repo: parsed.repo,
+				sha,
+			});
+			if (state) {
+				if (githubCIStateCache.size >= 200) {
+					const oldest = githubCIStateCache.keys().next().value;
+					if (oldest) githubCIStateCache.delete(oldest);
+				}
+				githubCIStateCache.set(key, { fetchedAt: nowMs, state });
+			}
+			return state;
+		} catch {
+			return null;
+		}
+	}
 	const memoryQueue = new CIMemoryQueue();
 	const retryCount = new Map<string, number>(); // jobId -> consecutive retryable launch failures
 	const lostCount = new Map<string, number>(); // jobId -> launches whose workspace was released under them
@@ -607,6 +679,35 @@ export function createCIService(
 		published: ReadonlyMap<string, Published>,
 	): CommitStatus[] {
 		const { reportableJobs, plan, allJobs } = githubJobs(run);
+		const allDedupSkipped =
+			reportableJobs.length > 0 &&
+			reportableJobs.every(
+				(j) => j.conclusion === "skipped" && j.skippedBy === GITHUB_ACTIONS_DEDUP_SKIP_BY,
+			);
+		if (run.status === "completed" && allDedupSkipped) {
+			// Never clutter a PR with Hotbed statuses for a run fully deduplicated
+			// against GitHub Actions unless a pending status was already posted.
+			if (published.size === 0) return [];
+			const context = `hotbed / ${run.workflowName}`;
+			const statuses: CommitStatus[] = [
+				{
+					context,
+					state: "success",
+					description: "Skipped: already covered by GitHub Actions",
+				},
+			];
+			for (const job of reportableJobs) {
+				const name = `${context} / ${job.name}`;
+				if (!published.has(statusKey(name))) continue;
+				const desc = describeJobForGitHub(job);
+				statuses.push({
+					context: name,
+					state: "success",
+					description: desc.description,
+				});
+			}
+			return statuses;
+		}
 		let state: "pending" | "success" | "failure" | "error" = "pending";
 		const runningCount = reportableJobs.filter((j) => j.status === "running").length;
 		const queuedCount = reportableJobs.filter((j) => j.status === "queued").length;
@@ -657,6 +758,13 @@ export function createCIService(
 			// invalidate an existing context, including a pre-upgrade rerun.
 			if (!known && job.status === "queued" && !activeContexts.has(statusKey(name))) continue;
 			if (!known && job.conclusion === "cancelled" && !job.startedAt) continue;
+			if (
+				!known &&
+				job.conclusion === "skipped" &&
+				job.skippedBy === GITHUB_ACTIONS_DEDUP_SKIP_BY
+			) {
+				continue;
+			}
 			if (!known && huge && (!dynamic || plan?.jobs.get(job.jobKey)?.hasDynamicMatrix)) continue;
 			const desc = describeJobForGitHub(job);
 			statuses.push({
@@ -725,6 +833,13 @@ export function createCIService(
 			? reportableJobs.filter((j) => jobIds.includes(j.id))
 			: reportableJobs;
 		for (const job of targets) {
+			if (
+				!job.githubCheckRunId &&
+				job.conclusion === "skipped" &&
+				job.skippedBy === GITHUB_ACTIONS_DEDUP_SKIP_BY
+			) {
+				continue;
+			}
 			const desc = describeJobForGitHub(job);
 			try {
 				const anns = parseJsonObject<StoredAnnotation[]>(job.annotationsJson, []);
@@ -1470,6 +1585,31 @@ export function createCIService(
 			const matrix = parseJsonObject<Record<string, unknown>>(job.matrixJson, {});
 			const runEnv = parseJsonObject<Record<string, string>>(run.extraEnvJson, {});
 			const overrides = parseJsonObject<CIJobOverrides>(job.overridesJson, {});
+
+			// Final GitHub Actions deduplication guard before creating a workspace
+			// or booting a VM: if GitHub Actions is already running or green on this
+			// commit/job, skip immediately (#19145).
+			if (shouldDedupWithGitHub(run, job)) {
+				const webhook = ctrl.store.ci.tryGetWebhook(run.webhookId);
+				if (webhook) {
+					const ghState = await getGitHubCommitCIStateForWebhook(webhook, run.sha);
+					if (ghState) {
+						const match = matchGitHubJobDeduplication(ghState, {
+							workflowFile: run.workflowFile,
+							workflowName: run.workflowName,
+							event: run.event,
+							jobKey: job.jobKey,
+							jobName: job.name,
+						});
+						if (match) {
+							markJobDedupSkipped(job, match.reason, ctrl.now());
+							ctrl.waitUntil(settleRun(run));
+							return;
+						}
+					}
+				}
+			}
+
 			const needsPayload = await buildNeedsPayload(run.id, needs);
 
 			const inferred = placementFromRunsOn(job.runsOn);
@@ -2225,12 +2365,48 @@ export function createCIService(
 		// Loop to a fixed point so skipping or expanding an upstream job immediately
 		// cascades in the same settle pass.
 		const planForIf = getPlan();
+		let ghStateFetched = false;
+		let ghStateForRun: GitHubCommitCIState | null = null;
+		const getRunGitHubState = async (): Promise<GitHubCommitCIState | null> => {
+			if (ghStateFetched) return ghStateForRun;
+			ghStateFetched = true;
+			if (!shouldDedupWithGitHub(run)) return null;
+			const webhook = ctrl.store.ci.tryGetWebhook(run.webhookId);
+			if (!webhook) return null;
+			ghStateForRun = await getGitHubCommitCIStateForWebhook(webhook, run.sha);
+			return ghStateForRun;
+		};
 		let mutatedAny = true;
 		while (mutatedAny) {
 			mutatedAny = false;
 			const updatedJobs = ctrl.store.ci.listJobs(run.id);
 			for (const job of updatedJobs) {
 				if (job.status !== "queued" || launching.has(job.id)) continue;
+				if (shouldDedupWithGitHub(run, job)) {
+					const ghState = await getRunGitHubState();
+					if (ghState) {
+						const isUnexpanded = isUnexpandedDynamicMatrixPlaceholder(planForIf, run.id, job);
+						const match = isUnexpanded
+							? matchGitHubWorkflowDeduplication(ghState, {
+									workflowFile: run.workflowFile,
+									workflowName: run.workflowName,
+									event: run.event,
+								})
+							: matchGitHubJobDeduplication(ghState, {
+									workflowFile: run.workflowFile,
+									workflowName: run.workflowName,
+									event: run.event,
+									jobKey: job.jobKey,
+									jobName: job.name,
+								});
+						if (match) {
+							markJobDedupSkipped(job, match.reason, ctrl.now());
+							changedGitHubJobs.push(job.id);
+							mutatedAny = true;
+							continue;
+						}
+					}
+				}
 				const deps = jobDepsReady(job, updatedJobs);
 				if (!deps.ready) continue;
 				const cond = await evaluateJobIfCondition(run, job, planForIf, deps);
@@ -3826,6 +4002,23 @@ export function createCIService(
 		const run = ctrl.store.ci.getRun(runId);
 		const jobs = ctrl.store.ci.listJobs(run.id);
 		const nowMs = ctrl.now();
+		let dedupReason = "";
+		if (shouldDedupWithGitHub(run)) {
+			if (/\b(?:duplicate|github\s+actions?)\b/i.test(reason)) {
+				dedupReason = reason;
+			} else {
+				const webhook = ctrl.store.ci.tryGetWebhook(run.webhookId);
+				const ghState = webhook ? await getGitHubCommitCIStateForWebhook(webhook, run.sha) : null;
+				if (ghState) {
+					const match = matchGitHubWorkflowDeduplication(ghState, {
+						workflowFile: run.workflowFile,
+						workflowName: run.workflowName,
+						event: run.event,
+					});
+					if (match) dedupReason = match.reason;
+				}
+			}
+		}
 		const cancelledJobIds: string[] = [];
 		for (const job of jobs) {
 			if (job.status === "running" && job.commandId) {
@@ -3854,18 +4047,30 @@ export function createCIService(
 			}
 			if (job.status === "queued" || job.status === "running") {
 				forgetRetries(job.id);
-				ctrl.store.ci.updateJob(job.id, {
-					status: "completed",
-					conclusion: "cancelled",
-					endedAt: nowMs,
-					durationMs: job.startedAt > 0 ? Math.max(0, nowMs - job.startedAt) : 0,
-				});
+				if (dedupReason) {
+					ctrl.store.ci.updateJob(job.id, {
+						status: "completed",
+						conclusion: "skipped",
+						skippedBy: GITHUB_ACTIONS_DEDUP_SKIP_BY,
+						skipReason: dedupReason,
+						summary: dedupReason,
+						endedAt: nowMs,
+						durationMs: job.startedAt > 0 ? Math.max(0, nowMs - job.startedAt) : 0,
+					});
+				} else {
+					ctrl.store.ci.updateJob(job.id, {
+						status: "completed",
+						conclusion: "cancelled",
+						endedAt: nowMs,
+						durationMs: job.startedAt > 0 ? Math.max(0, nowMs - job.startedAt) : 0,
+					});
+				}
 				cancelledJobIds.push(job.id);
 			}
 		}
 		ctrl.store.ci.updateRun(run.id, {
 			status: "completed",
-			conclusion: "cancelled",
+			conclusion: dedupReason ? "success" : "cancelled",
 			endedAt: nowMs,
 			durationMs: run.startedAt > 0 ? Math.max(0, nowMs - run.startedAt) : 0,
 		});
@@ -4164,43 +4369,175 @@ export function createCIService(
 			}
 		}
 
-		// Handle GitHub PR UI "Re-run" button on a Hotbed Check Run.
+		// Handle GitHub PR UI "Re-run" button on a Hotbed Check Run, and react to
+		// external GitHub Actions check_run updates to drop duplicate queued jobs (#19145).
 		if (event === "check_run") {
 			const action = typeof payload.action === "string" ? payload.action : "";
-			if (action !== "rerequested") {
-				return jsonRes(200, { ok: true, ignored: `check_run.${action}` });
-			}
 			const cr =
 				payload.check_run && typeof payload.check_run === "object"
-					? (payload.check_run as { id?: number | string; external_id?: string })
+					? (payload.check_run as {
+							id?: number | string;
+							name?: string;
+							status?: string;
+							conclusion?: string | null;
+							head_sha?: string;
+							external_id?: string | null;
+							app?: { slug?: string | null } | null;
+						})
 					: undefined;
-			const crId = cr?.id !== undefined ? String(cr.id) : "";
-			let job = crId ? ctrl.store.ci.findJobByCheckRunId(crId) : undefined;
-			if (!job && cr?.external_id) {
-				try {
-					job = ctrl.store.ci.getJob(cr.external_id);
-				} catch {
-					job = undefined;
+			if (action === "rerequested") {
+				const crId = cr?.id !== undefined ? String(cr.id) : "";
+				let job = crId ? ctrl.store.ci.findJobByCheckRunId(crId) : undefined;
+				if (!job && cr?.external_id) {
+					try {
+						job = ctrl.store.ci.getJob(cr.external_id);
+					} catch {
+						job = undefined;
+					}
+				}
+				if (!job) {
+					return jsonRes(200, { ok: true, ignored: "check_run not owned by Hotbed" });
+				}
+				const run = ctrl.store.ci.tryGetRun(job.runId);
+				if (!run || run.project !== webhook.project) {
+					return jsonRes(200, { ok: true, ignored: "check_run belongs to another project" });
+				}
+				await resetJobForRerun(run, job, {
+					keepWorkspace: Boolean(job.keepWorkspace),
+					reason: "GitHub check_run rerequested",
+				});
+				ctrl.store.ci.updateRun(run.id, { status: "running", conclusion: "" });
+				const refreshed = ctrl.store.ci.getRun(run.id);
+				scheduleGitHubSync(refreshed, [job.id]);
+				if (refreshed.repo && ctrl.store.fleet.list().length > 0) {
+					ctrl.waitUntil(advanceRun(refreshed));
+				}
+				return jsonRes(200, { ok: true, rerun: { runId: run.id, jobId: job.id } }, 1);
+			}
+			if (
+				cr &&
+				cr.head_sha &&
+				["created", "in_progress", "completed"].includes(action) &&
+				!isHotbedOrNonActionsCheckRun(cr)
+			) {
+				const headSha = cr.head_sha.trim();
+				githubCIStateCache.delete(githubCIStateCacheKey(webhook.githubRepo, headSha));
+				const kind = classifyGitHubCIState(cr.status ?? "", cr.conclusion ?? "");
+				if (!kind) {
+					return jsonRes(200, { ok: true, ignored: `check_run.${action}` });
+				}
+				const eventState: GitHubCommitCIState = {
+					workflowRuns: [],
+					checkRuns: [
+						{
+							id: Number(cr.id ?? 0),
+							name: String(cr.name ?? ""),
+							status: String(cr.status ?? ""),
+							conclusion: String(cr.conclusion ?? ""),
+							appSlug: String(cr.app?.slug ?? ""),
+							externalId: String(cr.external_id ?? ""),
+						},
+					],
+				};
+				const dedupSkippedJobs: string[] = [];
+				const normSha = headSha.toLowerCase();
+				for (const run of ctrl.store.ci.activeRuns()) {
+					if (
+						run.project !== webhook.project ||
+						!shouldDedupWithGitHub(run) ||
+						run.sha.toLowerCase() !== normSha
+					) {
+						continue;
+					}
+					let changedRun = false;
+					for (const job of ctrl.store.ci.listJobs(run.id)) {
+						if (job.status !== "queued" || launching.has(job.id) || job.attempt > 1) continue;
+						const match = matchGitHubJobDeduplication(eventState, {
+							workflowFile: run.workflowFile,
+							workflowName: run.workflowName,
+							event: run.event,
+							jobKey: job.jobKey,
+							jobName: job.name,
+						});
+						if (!match) continue;
+						markJobDedupSkipped(job, match.reason, nowMs);
+						dedupSkippedJobs.push(job.id);
+						changedRun = true;
+					}
+					if (changedRun) {
+						await settleRun(run);
+					}
+				}
+				return jsonRes(200, { ok: true, event: "check_run", action, dedupSkippedJobs });
+			}
+			return jsonRes(200, { ok: true, ignored: `check_run.${action}` });
+		}
+
+		// React to GitHub Actions workflow_run events to drop duplicate queued jobs (#19145).
+		if (event === "workflow_run") {
+			const action = typeof payload.action === "string" ? payload.action : "";
+			const wr =
+				payload.workflow_run && typeof payload.workflow_run === "object"
+					? (payload.workflow_run as {
+							id?: number | string;
+							name?: string;
+							path?: string;
+							event?: string;
+							status?: string;
+							conclusion?: string | null;
+							head_sha?: string;
+						})
+					: undefined;
+			if (!wr?.head_sha || !["requested", "in_progress", "completed"].includes(action)) {
+				return jsonRes(200, { ok: true, ignored: `workflow_run.${action}` });
+			}
+			const headSha = wr.head_sha.trim();
+			githubCIStateCache.delete(githubCIStateCacheKey(webhook.githubRepo, headSha));
+			const kind = classifyGitHubCIState(wr.status ?? "", wr.conclusion ?? "");
+			if (!kind) {
+				return jsonRes(200, { ok: true, ignored: `workflow_run.${action}` });
+			}
+			const eventState: GitHubCommitCIState = {
+				workflowRuns: [
+					{
+						id: Number(wr.id ?? 0),
+						name: String(wr.name ?? ""),
+						path: String(wr.path ?? ""),
+						event: String(wr.event ?? ""),
+						status: String(wr.status ?? ""),
+						conclusion: String(wr.conclusion ?? ""),
+					},
+				],
+				checkRuns: [],
+			};
+			const dedupSkippedJobs: string[] = [];
+			const normSha = headSha.toLowerCase();
+			for (const run of ctrl.store.ci.activeRuns()) {
+				if (
+					run.project !== webhook.project ||
+					!shouldDedupWithGitHub(run) ||
+					run.sha.toLowerCase() !== normSha
+				) {
+					continue;
+				}
+				const match = matchGitHubWorkflowDeduplication(eventState, {
+					workflowFile: run.workflowFile,
+					workflowName: run.workflowName,
+					event: run.event,
+				});
+				if (!match) continue;
+				let changedRun = false;
+				for (const job of ctrl.store.ci.listJobs(run.id)) {
+					if (job.status !== "queued" || launching.has(job.id) || job.attempt > 1) continue;
+					markJobDedupSkipped(job, match.reason, nowMs);
+					dedupSkippedJobs.push(job.id);
+					changedRun = true;
+				}
+				if (changedRun) {
+					await settleRun(run);
 				}
 			}
-			if (!job) {
-				return jsonRes(200, { ok: true, ignored: "check_run not owned by Hotbed" });
-			}
-			const run = ctrl.store.ci.tryGetRun(job.runId);
-			if (!run || run.project !== webhook.project) {
-				return jsonRes(200, { ok: true, ignored: "check_run belongs to another project" });
-			}
-			await resetJobForRerun(run, job, {
-				keepWorkspace: Boolean(job.keepWorkspace),
-				reason: "GitHub check_run rerequested",
-			});
-			ctrl.store.ci.updateRun(run.id, { status: "running", conclusion: "" });
-			const refreshed = ctrl.store.ci.getRun(run.id);
-			scheduleGitHubSync(refreshed, [job.id]);
-			if (refreshed.repo && ctrl.store.fleet.list().length > 0) {
-				ctrl.waitUntil(advanceRun(refreshed));
-			}
-			return jsonRes(200, { ok: true, rerun: { runId: run.id, jobId: job.id } }, 1);
+			return jsonRes(200, { ok: true, event: "workflow_run", action, dedupSkippedJobs });
 		}
 
 		const sender =
@@ -4241,6 +4578,15 @@ export function createCIService(
 					: undefined;
 			const beforeSha = typeof payload.before === "string" ? payload.before.trim() : "";
 			const triggeredRuns: string[] = [];
+			const skippedWorkflows: Array<{ workflow: string; reason: string }> = [];
+			let ghStateFetched = false;
+			let ghCommitState: GitHubCommitCIState | null = null;
+			const getDeliveryGitHubState = async (): Promise<GitHubCommitCIState | null> => {
+				if (ghStateFetched) return ghCommitState;
+				ghStateFetched = true;
+				ghCommitState = await getGitHubCommitCIStateForWebhook(webhook, sha);
+				return ghCommitState;
+			};
 			for (const wf of workflows) {
 				const pushBranches = parseJsonObject<string[]>(wf.pushBranchesJson, []);
 				const pushTags = parseJsonObject<string[]>(wf.pushTagsJson, []);
@@ -4297,6 +4643,32 @@ export function createCIService(
 					githubPrNumber: 0,
 					githubDeliveryId: triggeredRuns.length === 0 ? deliveryId : "",
 				});
+				if (!adopted) {
+					const ghState = await getDeliveryGitHubState();
+					const dedup = ghState
+						? matchGitHubWorkflowDeduplication(ghState, {
+								workflowFile: wf.workflowFile,
+								workflowName: plan.name,
+								event: "push",
+							})
+						: null;
+					if (dedup) {
+						skippedWorkflows.push({ workflow: wf.name, reason: dedup.reason });
+						ctrl.store.daemonLogs.log(
+							DaemonLogLevel.INFO,
+							"skipped duplicate CI workflow already on GitHub Actions",
+							{
+								project: wf.project,
+								workflow: wf.name,
+								sha: sha.slice(0, 12),
+								event: "push",
+								reason: dedup.reason,
+							},
+							nowMs,
+						);
+						continue;
+					}
+				}
 				const run =
 					adopted ??
 					(await createAndLaunchRun({
@@ -4330,7 +4702,14 @@ export function createCIService(
 			}
 			return jsonRes(
 				200,
-				{ ok: true, event: "push", ref, sha, triggeredRuns },
+				{
+					ok: true,
+					event: "push",
+					ref,
+					sha,
+					triggeredRuns,
+					...(skippedWorkflows.length > 0 ? { skippedWorkflows } : {}),
+				},
 				triggeredRuns.length,
 			);
 		}
@@ -4407,6 +4786,15 @@ export function createCIService(
 			const actor = sender || pr?.user?.login || "github";
 			let treeSha: string | undefined;
 			const triggeredRuns: string[] = [];
+			const skippedWorkflows: Array<{ workflow: string; reason: string }> = [];
+			let ghStateFetched = false;
+			let ghCommitState: GitHubCommitCIState | null = null;
+			const getDeliveryGitHubState = async (): Promise<GitHubCommitCIState | null> => {
+				if (ghStateFetched) return ghCommitState;
+				ghStateFetched = true;
+				ghCommitState = await getGitHubCommitCIStateForWebhook(webhook, sha);
+				return ghCommitState;
+			};
 
 			for (const wf of workflows) {
 				if (!wf.pullRequest) continue;
@@ -4462,6 +4850,33 @@ export function createCIService(
 					githubPrNumber: prNumber,
 					githubDeliveryId: triggeredRuns.length === 0 ? deliveryId : "",
 				});
+				if (!adopted) {
+					const ghState = await getDeliveryGitHubState();
+					const dedup = ghState
+						? matchGitHubWorkflowDeduplication(ghState, {
+								workflowFile: wf.workflowFile,
+								workflowName: plan.name,
+								event: "pull_request",
+							})
+						: null;
+					if (dedup) {
+						skippedWorkflows.push({ workflow: wf.name, reason: dedup.reason });
+						ctrl.store.daemonLogs.log(
+							DaemonLogLevel.INFO,
+							"skipped duplicate CI workflow already on GitHub Actions",
+							{
+								project: wf.project,
+								workflow: wf.name,
+								sha: sha.slice(0, 12),
+								event: "pull_request",
+								prNumber,
+								reason: dedup.reason,
+							},
+							nowMs,
+						);
+						continue;
+					}
+				}
 				const run =
 					adopted ??
 					(await createAndLaunchRun({
@@ -4505,7 +4920,15 @@ export function createCIService(
 
 			return jsonRes(
 				200,
-				{ ok: true, event: "pull_request", action, prNumber, sha, triggeredRuns },
+				{
+					ok: true,
+					event: "pull_request",
+					action,
+					prNumber,
+					sha,
+					triggeredRuns,
+					...(skippedWorkflows.length > 0 ? { skippedWorkflows } : {}),
+				},
 				triggeredRuns.length,
 			);
 		}

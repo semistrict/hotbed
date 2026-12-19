@@ -1625,7 +1625,12 @@ jobs:
 
 		const postedStatuses: Array<{ context: string; state: string; description: string }> = [];
 		const origFetch = globalThis.fetch;
-		globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
+		globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : "";
+			if ((init?.method ?? "GET").toUpperCase() === "GET") {
+				if (url.includes("/actions/runs")) return Response.json({ workflow_runs: [] });
+				if (url.includes("/check-runs")) return Response.json({ check_runs: [] });
+			}
 			const rawBody = typeof init?.body === "string" ? init.body : "{}";
 			const body = JSON.parse(rawBody) as {
 				context: string;

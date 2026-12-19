@@ -331,7 +331,7 @@ export async function installGitHubRepoWebhook(opts: {
 			body: JSON.stringify({
 				name: "web",
 				active: true,
-				events: opts.events ?? ["push", "pull_request"],
+				events: opts.events ?? ["push", "pull_request", "workflow_run", "check_run"],
 				config: {
 					url: opts.webhookUrl,
 					content_type: "json",
@@ -510,4 +510,276 @@ export async function upsertGitHubCheckRun(opts: GitHubCheckRunInput): Promise<s
 	}
 	const data = (await res.json()) as { id?: number | string };
 	return data.id !== undefined ? String(data.id) : (opts.checkRunId ?? "");
+}
+
+export interface GitHubExternalCheckRun {
+	id: number;
+	name: string;
+	status: string;
+	conclusion: string;
+	appSlug: string;
+	externalId: string;
+}
+
+export interface GitHubExternalWorkflowRun {
+	id: number;
+	name: string;
+	path: string;
+	event: string;
+	status: string;
+	conclusion: string;
+}
+
+export interface GitHubCommitCIState {
+	workflowRuns: GitHubExternalWorkflowRun[];
+	checkRuns: GitHubExternalCheckRun[];
+}
+
+export interface GitHubDedupMatch {
+	kind: "running" | "green";
+	reason: string;
+}
+
+const HOTBED_CHECK_EXTERNAL_ID_RE = /^ci-[0-9a-z]+\//i;
+const GITHUB_ACTIVE_STATUSES = new Set([
+	"queued",
+	"in_progress",
+	"pending",
+	"waiting",
+	"requested",
+]);
+const GITHUB_GREEN_CONCLUSIONS = new Set(["success", "skipped", "neutral"]);
+
+export function normalizeGitHubWorkflowPath(raw: string): string {
+	return raw
+		.trim()
+		.replace(/^\.?\//, "")
+		.replace(/^\/+/, "")
+		.toLowerCase();
+}
+
+/**
+ * Returns true if a GitHub Check Run was created by Hotbed (or a non-GitHub-Actions
+ * app) so Hotbed never suppresses itself or confuses unrelated third-party bots
+ * with GitHub Actions runs.
+ */
+export function isHotbedOrNonActionsCheckRun(cr: {
+	name?: string | null;
+	externalId?: string | null;
+	external_id?: string | null;
+	appSlug?: string | null;
+	app?: { slug?: string | null } | null;
+}): boolean {
+	const name = (cr.name ?? "").trim().toLowerCase();
+	if (name.startsWith("hotbed /")) return true;
+	const extId = (cr.externalId ?? cr.external_id ?? "").trim();
+	if (extId && HOTBED_CHECK_EXTERNAL_ID_RE.test(extId)) return true;
+	const slug = (cr.appSlug ?? cr.app?.slug ?? "").trim().toLowerCase();
+	if (slug && slug !== "github-actions") return true;
+	return false;
+}
+
+/**
+ * Classifies a GitHub Actions workflow_run or check_run state into:
+ * - `"running"` when queued/pending/in_progress on GitHub Actions
+ * - `"green"` when completed with success/skipped/neutral
+ * - `null` when failed, cancelled, timed_out, etc. (do not deduplicate)
+ */
+export function classifyGitHubCIState(
+	status: string,
+	conclusion: string,
+): "running" | "green" | null {
+	const st = status.trim().toLowerCase();
+	const conc = conclusion.trim().toLowerCase();
+	if (GITHUB_ACTIVE_STATUSES.has(st)) return "running";
+	if (st === "completed" && GITHUB_GREEN_CONCLUSIONS.has(conc)) return "green";
+	return null;
+}
+
+/**
+ * Fetches GitHub Actions workflow runs and check runs for a specific commit SHA,
+ * filtering out Hotbed's own check runs and non-Actions checks. Returns `null`
+ * if neither endpoint succeeded.
+ */
+export async function fetchGitHubCommitCIState(opts: {
+	apiBase: string;
+	token: string;
+	owner: string;
+	repo: string;
+	sha: string;
+	fetcher?: typeof fetch;
+}): Promise<GitHubCommitCIState | null> {
+	const sha = opts.sha.trim();
+	if (!sha) return null;
+	const doFetch = opts.fetcher ?? fetch;
+	const base = `${opts.apiBase.replace(/\/+$/, "")}/repos/${encodeURIComponent(opts.owner)}/${encodeURIComponent(opts.repo)}`;
+	const headers = {
+		Accept: "application/vnd.github+json",
+		Authorization: `Bearer ${opts.token}`,
+		"User-Agent": "hotbed-cf-controller",
+		"X-GitHub-Api-Version": "2022-11-28",
+	};
+
+	const [runsRes, checksRes] = await Promise.all([
+		doFetch(`${base}/actions/runs?head_sha=${encodeURIComponent(sha)}&per_page=100`, {
+			method: "GET",
+			headers,
+		}).catch(() => null),
+		doFetch(`${base}/commits/${encodeURIComponent(sha)}/check-runs?per_page=100`, {
+			method: "GET",
+			headers,
+		}).catch(() => null),
+	]);
+
+	let anyOk = false;
+	const workflowRuns: GitHubExternalWorkflowRun[] = [];
+	const checkRuns: GitHubExternalCheckRun[] = [];
+
+	if (runsRes?.ok) {
+		anyOk = true;
+		try {
+			const data = (await runsRes.json()) as {
+				workflow_runs?: Array<{
+					id?: number;
+					name?: string;
+					path?: string;
+					event?: string;
+					status?: string;
+					conclusion?: string | null;
+				}>;
+			};
+			for (const wr of data.workflow_runs ?? []) {
+				workflowRuns.push({
+					id: Number(wr.id ?? 0),
+					name: String(wr.name ?? ""),
+					path: String(wr.path ?? ""),
+					event: String(wr.event ?? ""),
+					status: String(wr.status ?? ""),
+					conclusion: String(wr.conclusion ?? ""),
+				});
+			}
+		} catch {
+			// ignore malformed JSON
+		}
+	}
+
+	if (checksRes?.ok) {
+		anyOk = true;
+		try {
+			const data = (await checksRes.json()) as {
+				check_runs?: Array<{
+					id?: number;
+					name?: string;
+					status?: string;
+					conclusion?: string | null;
+					external_id?: string | null;
+					app?: { slug?: string | null } | null;
+				}>;
+			};
+			for (const cr of data.check_runs ?? []) {
+				if (isHotbedOrNonActionsCheckRun(cr)) continue;
+				checkRuns.push({
+					id: Number(cr.id ?? 0),
+					name: String(cr.name ?? ""),
+					status: String(cr.status ?? ""),
+					conclusion: String(cr.conclusion ?? ""),
+					appSlug: String(cr.app?.slug ?? ""),
+					externalId: String(cr.external_id ?? ""),
+				});
+			}
+		} catch {
+			// ignore malformed JSON
+		}
+	}
+
+	return anyOk ? { workflowRuns, checkRuns } : null;
+}
+
+/**
+ * Checks whether a GitHub Actions workflow run for the same workflow file/name
+ * and event is already active (`queued`/`in_progress`/`pending`) or green
+ * (`completed` with `success`/`skipped`/`neutral`).
+ */
+export function matchGitHubWorkflowDeduplication(
+	state: GitHubCommitCIState,
+	opts: { workflowFile: string; workflowName: string; event: string },
+): GitHubDedupMatch | null {
+	const wantPath = normalizeGitHubWorkflowPath(opts.workflowFile);
+	const wantName = opts.workflowName.trim().toLowerCase();
+	const wantEvent = opts.event.trim().toLowerCase();
+
+	const matching = state.workflowRuns.filter((wr) => {
+		const wrPath = normalizeGitHubWorkflowPath(wr.path);
+		const wrName = wr.name.trim().toLowerCase();
+		const idMatch =
+			wantPath && wrPath ? wrPath === wantPath : Boolean(wantName && wrName === wantName);
+		if (!idMatch) return false;
+		const wrEvent = wr.event.trim().toLowerCase();
+		if (wantEvent && wrEvent && wrEvent !== wantEvent) return false;
+		return true;
+	});
+	if (matching.length === 0) return null;
+
+	// Prefer the most recent workflow run (highest id); also allow any active/green
+	// run if GitHub Actions already ran or is running a rerun on this SHA.
+	matching.sort((a, b) => b.id - a.id);
+	const latest = matching[0]!;
+	const kind = classifyGitHubCIState(latest.status, latest.conclusion);
+	if (!kind) return null;
+	const label = latest.name || opts.workflowName || opts.workflowFile || "workflow";
+	return {
+		kind,
+		reason:
+			kind === "green"
+				? `Already green on GitHub Actions (${label}: ${latest.conclusion})`
+				: `Already ${latest.status} on GitHub Actions (${label})`,
+	};
+}
+
+/**
+ * Checks whether a specific Hotbed CI job is already running or green on GitHub
+ * Actions. Matches the latest GitHub Actions check run by job name first (so an
+ * explicit check failure is never masked by a workflow run), falling back to a
+ * matching active/green workflow run when check runs have not appeared yet.
+ */
+export function matchGitHubJobDeduplication(
+	state: GitHubCommitCIState,
+	opts: {
+		workflowFile: string;
+		workflowName: string;
+		event: string;
+		jobKey: string;
+		jobName: string;
+	},
+): GitHubDedupMatch | null {
+	const candidates = new Set<string>();
+	const normJobName = opts.jobName.trim().toLowerCase();
+	const normJobKey = opts.jobKey.trim().toLowerCase();
+	const normWfName = opts.workflowName.trim().toLowerCase();
+	if (normJobName) candidates.add(normJobName);
+	if (normJobKey && (!normJobName || normJobKey === normJobName)) {
+		candidates.add(normJobKey);
+	}
+	if (normWfName && normJobName) {
+		candidates.add(`${normWfName} / ${normJobName}`);
+	}
+
+	const matchingChecks = state.checkRuns.filter((cr) =>
+		candidates.has(cr.name.trim().toLowerCase()),
+	);
+	if (matchingChecks.length > 0) {
+		matchingChecks.sort((a, b) => b.id - a.id);
+		const latest = matchingChecks[0]!;
+		const kind = classifyGitHubCIState(latest.status, latest.conclusion);
+		if (!kind) return null;
+		return {
+			kind,
+			reason:
+				kind === "green"
+					? `Already green on GitHub Actions (${latest.name}: ${latest.conclusion})`
+					: `Already ${latest.status} on GitHub Actions (${latest.name})`,
+		};
+	}
+
+	return matchGitHubWorkflowDeduplication(state, opts);
 }
