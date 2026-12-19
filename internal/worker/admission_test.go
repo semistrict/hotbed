@@ -178,3 +178,26 @@ func TestCladefsMemoryStarvationHoldsNewWork(t *testing.T) {
 		t.Errorf("admission after cladefsd recovery = %+v", a)
 	}
 }
+
+func TestFeedCommandLabel(t *testing.T) {
+	if got := feedCommandLabel(&pb.Command{Argv: "sleep 60"}); got != "sleep 60" {
+		t.Fatalf("short argv = %q, want %q", got, "sleep 60")
+	}
+	if got := feedCommandLabel(&pb.Command{
+		Argv:        "sh -c 'exec hotbed-guestd __ci-exec'",
+		Description: "  CI / test (madsim)\n  ",
+	}); got != "CI / test (madsim)" {
+		t.Fatalf("description preferred = %q, want %q", got, "CI / test (madsim)")
+	}
+	multiline := "bash -c '\nset -euo pipefail\n" + strings.Repeat("echo hello world\n", 20) + "'"
+	got := feedCommandLabel(&pb.Command{Argv: multiline})
+	if strings.ContainsAny(got, "\n\r\t") {
+		t.Fatalf("label contains control whitespace: %q", got)
+	}
+	if !strings.HasSuffix(got, "…") {
+		t.Fatalf("long label not truncated with ellipsis: %q", got)
+	}
+	if len([]rune(got)) != maxFeedCommandLabelRunes {
+		t.Fatalf("len(runes) = %d, want %d", len([]rune(got)), maxFeedCommandLabelRunes)
+	}
+}

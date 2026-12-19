@@ -1345,8 +1345,19 @@ func submodulesMatchIndex(ctx context.Context, g Git) bool {
 		}
 		sg := g
 		sg.Dir = subDir
-		gotOID, err := sg.Run(ctx, "rev-parse", "--verify", "--quiet", "HEAD")
-		if err != nil || !strings.EqualFold(gotOID, wantOID) {
+		// Fast path: detached submodule HEADs (standard in hotbed) carry the
+		// raw hex OID directly in <subGitDir>/HEAD, avoiding a git fork/exec
+		// per submodule. Fall back to `git rev-parse` for symbolic refs or
+		// unusual gitdir layouts.
+		gotOID := readDetachedHEAD(subDir)
+		if gotOID == "" {
+			var err error
+			gotOID, err = sg.Run(ctx, "rev-parse", "--verify", "--quiet", "HEAD")
+			if err != nil {
+				return false
+			}
+		}
+		if !strings.EqualFold(gotOID, wantOID) {
 			return false
 		}
 		if _, err := os.Stat(filepath.Join(subDir, ".gitmodules")); err == nil {
@@ -1489,6 +1500,47 @@ func removeGitDirLocks(gitDir string) {
 		}
 		removeBrokenLooseRef(filepath.Join(gitDir, filepath.FromSlash(ref)))
 	}
+}
+
+// readDetachedHEAD returns the hex OID in dir's git HEAD if it is detached,
+// or "" if HEAD is a symbolic ref or unreadable.
+func readDetachedHEAD(dir string) string {
+	dotGit := filepath.Join(dir, ".git")
+	fi, err := os.Lstat(dotGit)
+	if err != nil {
+		return ""
+	}
+	gitDir := dotGit
+	if fi.Mode().IsRegular() {
+		raw, err := os.ReadFile(dotGit)
+		if err != nil {
+			return ""
+		}
+		line := strings.TrimSpace(string(raw))
+		target, ok := strings.CutPrefix(line, "gitdir:")
+		if !ok {
+			return ""
+		}
+		target = strings.TrimSpace(target)
+		if target == "" {
+			return ""
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(dir, target)
+		}
+		gitDir = target
+	} else if !fi.IsDir() {
+		return ""
+	}
+	raw, err := os.ReadFile(filepath.Join(gitDir, "HEAD"))
+	if err != nil {
+		return ""
+	}
+	oid := strings.TrimSpace(string(raw))
+	if ValidateSHA(oid) != nil {
+		return ""
+	}
+	return oid
 }
 
 // countPackFiles counts total .pack files and non-promisor .pack files in

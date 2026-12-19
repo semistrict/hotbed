@@ -154,7 +154,7 @@ func (e *Engine) Pause(ctx context.Context, id string, in Intervention) (*pb.Com
 		cmd.Timeline = append(cmd.Timeline, &pb.CommandEvent{At: e.nowMs(), What: "paused", Detail: tlNote})
 		e.saveCommand(c, change{
 			what: "paused", detail: tlNote, out: outbox{diagnostics: h.diag},
-			feed: feed(feedPause, fmt.Sprintf("pause %s · by %s", cmd.Argv, api.Who(h.iv.By)), ref("command", cmd.Id)),
+			feed: feed(feedPause, fmt.Sprintf("pause %s · by %s", feedCommandLabel(cmd), api.Who(h.iv.By)), ref("command", cmd.Id)),
 		})
 	})
 	if err != nil {
@@ -224,7 +224,7 @@ func (e *Engine) Resume(ctx context.Context, id string, in Intervention) (*pb.Co
 		cmd.Timeline = append(cmd.Timeline, &pb.CommandEvent{At: now, What: "held", Detail: detail})
 		e.saveCommand(h.c, change{
 			what: "held", detail: detail,
-			feed: feed(feedResume, fmt.Sprintf("resume %s (held) · by %s", cmd.Argv, api.Who(h.iv.By)), ref("command", cmd.Id)),
+			feed: feed(feedResume, fmt.Sprintf("resume %s (held) · by %s", feedCommandLabel(cmd), api.Who(h.iv.By)), ref("command", cmd.Id)),
 		})
 		e.stepSoon()
 		out := clone(cmd)
@@ -233,7 +233,7 @@ func (e *Engine) Resume(ctx context.Context, id string, in Intervention) (*pb.Co
 	}
 	if err := e.thawLockedBy(ctx, h.c, change{
 		what: "resumed", detail: tlNote,
-		feed: feed(feedResume, fmt.Sprintf("resume %s · by %s", cmd.Argv, api.Who(h.iv.By)), ref("command", cmd.Id)),
+		feed: feed(feedResume, fmt.Sprintf("resume %s · by %s", feedCommandLabel(cmd), api.Who(h.iv.By)), ref("command", cmd.Id)),
 	}, &h.byHand, false); err != nil {
 		return nil, fmt.Errorf("resume %s: %w", id, err)
 	}
@@ -268,7 +268,7 @@ func (e *Engine) Start(ctx context.Context, id string, in Intervention) (*pb.Com
 	cmd.Timeline = append(cmd.Timeline, &pb.CommandEvent{At: e.nowMs(), What: "started by hand", Detail: tlNote})
 	e.saveCommand(h.c, change{
 		what: "started by hand", detail: tlNote,
-		feed: feed(feedStart, fmt.Sprintf("start %s now · by %s", cmd.Argv, api.Who(h.iv.By)), ref("command", cmd.Id)),
+		feed: feed(feedStart, fmt.Sprintf("start %s now · by %s", feedCommandLabel(cmd), api.Who(h.iv.By)), ref("command", cmd.Id)),
 	})
 	out := clone(cmd)
 	e.mu.Unlock()

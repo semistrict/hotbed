@@ -1214,7 +1214,7 @@ func (e *Engine) admit(ctx context.Context) {
 			c.waiting = kind
 			ch := change{what: "waiting", detail: reason}
 			if kind != "preparing" {
-				ch.feed = feed(feedWait, fmt.Sprintf("wait %s · %s", c.cmd().Argv, reason), ref("command", c.cmd().Id))
+				ch.feed = feed(feedWait, fmt.Sprintf("wait %s · %s", feedCommandLabel(c.cmd()), reason), ref("command", c.cmd().Id))
 			}
 			e.saveCommand(c, ch)
 		}
@@ -1583,9 +1583,9 @@ func (e *Engine) admit(ctx context.Context) {
 		ch := change{what: "admitted"}
 		switch {
 		case cmd.Bench:
-			ch.feed = feed(feedAdmit, fmt.Sprintf("measure %s · %s on CPUs %s", cmd.Argv, cmd.WorkspaceId, e.cfg.Bench.CPUs()), ref("command", cmd.Id))
+			ch.feed = feed(feedAdmit, fmt.Sprintf("measure %s · %s on CPUs %s", feedCommandLabel(cmd), cmd.WorkspaceId, e.cfg.Bench.CPUs()), ref("command", cmd.Id))
 		case cmd.Kind != "freshen":
-			ch.feed = feed(feedAdmit, fmt.Sprintf("admit %s · %s", cmd.Argv, cmd.WorkspaceId), ref("command", cmd.Id))
+			ch.feed = feed(feedAdmit, fmt.Sprintf("admit %s · %s", feedCommandLabel(cmd), cmd.WorkspaceId), ref("command", cmd.Id))
 		}
 		e.saveCommand(c, ch)
 		e.watchExitBgLocked(ctx, c)
@@ -2413,7 +2413,7 @@ func (e *Engine) pause(ctx context.Context, c *command) {
 		c.rec.HeldFor = ""
 		e.saveCommand(c, change{
 			what: "paused", detail: cmd.Reason,
-			feed: feed(feedPause, fmt.Sprintf("pause %s after %s, its soft time limit", cmd.Argv, limit), ref("command", cmd.Id)),
+			feed: feed(feedPause, fmt.Sprintf("pause %s after %s, its soft time limit", feedCommandLabel(cmd), limit), ref("command", cmd.Id)),
 		})
 	})
 	if err != nil {
@@ -2523,7 +2523,7 @@ func (e *Engine) WaitOn(ctx context.Context, id string) error {
 	}
 	if err := e.thawLockedBy(ctx, c, change{
 		what: "resumed", detail: "an agent waits on it",
-		feed: feed(feedResume, "resume "+cmd.Argv, ref("command", cmd.Id)),
+		feed: feed(feedResume, "resume "+feedCommandLabel(cmd), ref("command", cmd.Id)),
 	}, nil, true); err != nil {
 		return fmt.Errorf("resume %s: %w", id, err)
 	}
@@ -2780,17 +2780,18 @@ func (e *Engine) endBy(c *command, state pb.CommandState, code *int32, why strin
 	}
 	r := ref("command", cmd.Id)
 	var line *pb.WorkerEvent
+	label := feedCommandLabel(cmd)
 	switch state {
 	case succeeded:
-		text := fmt.Sprintf("ok %s · %s · %s", cmd.Argv, ranIn(c.rec), dur(seconds))
+		text := fmt.Sprintf("ok %s · %s · %s", label, ranIn(c.rec), dur(seconds))
 		if cmd.ColdSeconds != nil {
 			text += fmt.Sprintf(" (cold %s, %.0f×)", dur(*cmd.ColdSeconds), *cmd.ColdSeconds/max(seconds, 0.1))
 		}
 		line = feed(feedFinish, text, r)
 	case failed:
-		line = feed(feedFail, fmt.Sprintf("fail %s · %s · %s", cmd.Argv, ranIn(c.rec), orDefault(why, "exit "+codeText(code))), r)
+		line = feed(feedFail, fmt.Sprintf("fail %s · %s · %s", label, ranIn(c.rec), orDefault(why, "exit "+codeText(code))), r)
 	default:
-		line = feed(feedFinish, fmt.Sprintf("cancelled %s · %s", cmd.Argv, why), r)
+		line = feed(feedFinish, fmt.Sprintf("cancelled %s · %s", label, why), r)
 	}
 	var prof *pb.CommandProfile
 	isVM := cmd.WorkspaceId != "" && e.runsInGuest(c)

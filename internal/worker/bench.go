@@ -249,7 +249,7 @@ func (e *Engine) checkIsolation(c *command, exited bool) {
 	cmd.Timeline = append(cmd.Timeline, &pb.CommandEvent{At: e.nowMs(), What: "isolation lost", Detail: err.Error()})
 	e.saveCommand(c, change{
 		what: "isolation lost", detail: err.Error(),
-		feed: feed(feedFail, fmt.Sprintf("measurement %s lost its isolation: %v", cmd.Argv, err), ref("command", cmd.Id)),
+		feed: feed(feedFail, fmt.Sprintf("measurement %s lost its isolation: %v", feedCommandLabel(cmd), err), ref("command", cmd.Id)),
 	})
 }
 
@@ -367,7 +367,7 @@ func (e *Engine) holdOneLoud(ctx context.Context, c *command, benchID string, w 
 	c.rec.ParkedAt = e.nowMs()
 	e.saveCommand(c, change{
 		what: "held", detail: cmd.Reason,
-		feed: feed(feedPark, fmt.Sprintf("hold %s · %.1f MB/s to %s beside measurement %s", cmd.Argv, rate, w.To, benchID), ref("command", cmd.Id)),
+		feed: feed(feedPark, fmt.Sprintf("hold %s · %.1f MB/s to %s beside measurement %s", feedCommandLabel(cmd), rate, w.To, benchID), ref("command", cmd.Id)),
 	})
 	inGuest, target := e.runsInGuest(c), c.runtimeTarget()
 	e.mu.Unlock()
@@ -426,7 +426,7 @@ func (e *Engine) releaseOneHeld(ctx context.Context, c *command) {
 	}
 	if err := e.thawLocked(ctx, c, change{
 		what: "thawed", detail: detail,
-		feed: feed(feedThaw, fmt.Sprintf("thaw %s %s", cmd.Argv, detail), ref("command", cmd.Id)),
+		feed: feed(feedThaw, fmt.Sprintf("thaw %s %s", feedCommandLabel(cmd), detail), ref("command", cmd.Id)),
 	}); err != nil {
 		slog.Error("thaw a command held beside a measurement", "command", cmd.Id, "err", err)
 	}

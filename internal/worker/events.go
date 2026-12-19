@@ -2,7 +2,9 @@ package worker
 
 import (
 	"log/slog"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"google.golang.org/protobuf/proto"
 
@@ -52,6 +54,36 @@ var feedKinds = []feedKind{feedAdmit, feedWait, feedHold, feedUnhold, feedFinish
 // feed makes a line for the cockpit's feed.
 func feed(kind feedKind, text string, ref *pb.EventRef) *pb.WorkerEvent {
 	return &pb.WorkerEvent{Kind: string(kind), Text: text, Ref: ref}
+}
+
+const maxFeedCommandLabelRunes = 120
+
+// feedCommandLabel returns a concise, single-line label for cmd in feed events
+// (`hotbed node show`, `hotbed events`, Cockpit feed). It prefers Description
+// (e.g. a CI job name or `-d` summary) over raw Argv, collapses newlines/tabs,
+// and bounds length so multi-line inline scripts do not bloat event storage or
+// CLI output.
+func feedCommandLabel(cmd *pb.Command) string {
+	raw := strings.TrimSpace(cmd.GetDescription())
+	if raw == "" {
+		raw = cmd.GetArgv()
+	}
+	s := strings.Join(strings.Fields(raw), " ")
+	if utf8.RuneCountInString(s) <= maxFeedCommandLabelRunes {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(maxFeedCommandLabelRunes + 4)
+	n := 0
+	for _, r := range s {
+		if n >= maxFeedCommandLabelRunes-1 {
+			b.WriteRune('…')
+			break
+		}
+		b.WriteRune(r)
+		n++
+	}
+	return b.String()
 }
 
 func ref(kind, id string) *pb.EventRef { return &pb.EventRef{Type: kind, Id: id} }

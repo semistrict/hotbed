@@ -995,3 +995,39 @@ func TestApplyCompactsAccumulatedPacksOnOfflinePartialClone(t *testing.T) {
 		t.Fatalf("post-gc ApplyWithTimings on offline partial clone failed: %v", err)
 	}
 }
+
+func TestReadDetachedHEAD(t *testing.T) {
+	oid := strings.Repeat("a", 40)
+
+	// 1. Directory .git with detached HEAD.
+	dirRepo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dirRepo, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(dirRepo, ".git", "HEAD"), oid+"\n")
+	if got := readDetachedHEAD(dirRepo); got != oid {
+		t.Fatalf("dir .git detached HEAD = %q, want %q", got, oid)
+	}
+
+	// 2. Submodule gitdir file pointing to relative modules path.
+	parent := t.TempDir()
+	modDir := filepath.Join(parent, ".git", "modules", "sub")
+	subDir := filepath.Join(parent, "sub")
+	if err := os.MkdirAll(modDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(subDir, ".git"), "gitdir: ../.git/modules/sub\n")
+	write(t, filepath.Join(modDir, "HEAD"), oid+"\n")
+	if got := readDetachedHEAD(subDir); got != oid {
+		t.Fatalf("gitdir file detached HEAD = %q, want %q", got, oid)
+	}
+
+	// 3. Symbolic ref returns "" so caller falls back to git rev-parse.
+	write(t, filepath.Join(modDir, "HEAD"), "ref: refs/heads/main\n")
+	if got := readDetachedHEAD(subDir); got != "" {
+		t.Fatalf("symbolic HEAD = %q, want empty", got)
+	}
+}
