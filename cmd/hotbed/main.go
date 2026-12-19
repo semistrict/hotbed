@@ -61,7 +61,7 @@ func run(ctx context.Context, args []string, d deps) int {
 		return *exitCode
 	}
 	if err != nil {
-		writeFailure(d.stdout, d.stderr, name, invalidArgs(err), opts)
+		writeFailure(d.stdout, d.stderr, name, invalidArgs(name, err), opts)
 		return exitInvalidArgs
 	}
 	if opts.JQ != "" {

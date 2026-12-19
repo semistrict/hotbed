@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"connectrpc.com/connect/v2"
+	"github.com/alecthomas/kong"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
@@ -96,12 +97,32 @@ func writeEnvelope(w io.Writer, e envelope) {
 	}
 }
 
-func invalidArgs(err error) *api.Error {
+func invalidArgs(name string, err error) *api.Error {
 	var e *api.Error
 	if errors.As(err, &e) {
 		return e
 	}
-	return api.Errorf(api.CodeInvalidArgs, "%v", err).WithSuggestion("see hotbed --help, or hotbed COMMAND --help")
+	suggestion := "see hotbed --help"
+	var pe *kong.ParseError
+	if errors.As(err, &pe) && pe.Context != nil {
+		if sel := pe.Context.Selected(); sel != nil {
+			cmdPath := commandName(sel)
+			var subs []string
+			for _, ch := range sel.Children {
+				if ch.Type == kong.CommandNode && !ch.Hidden {
+					subs = append(subs, ch.Name)
+				}
+			}
+			if len(subs) > 0 {
+				suggestion = fmt.Sprintf("valid subcommands: %s (see hotbed %s --help)", strings.Join(subs, ", "), cmdPath)
+			} else if cmdPath != "" {
+				suggestion = fmt.Sprintf("see hotbed %s --help", cmdPath)
+			}
+		}
+	} else if name != "" {
+		suggestion = fmt.Sprintf("see hotbed %s --help", name)
+	}
+	return api.Errorf(api.CodeInvalidArgs, "%v", err).WithSuggestion(suggestion)
 }
 
 // toAPIError gives every failure a code: an *api.Error keeps its own, the

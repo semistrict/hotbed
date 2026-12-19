@@ -232,6 +232,10 @@ func report(data any, timestamps bool) (text string, ok bool, err error) {
 		return render(msg, formatBoardTasksReport)
 	case fullName(&pb.ListBoardEventsResponse{}):
 		return render(msg, formatBoardEventsReport)
+	case fullName(&pb.ListCIRunsResponse{}):
+		return render(msg, formatCIRunListReport)
+	case fullName(&pb.CIRunDetail{}):
+		return render(msg, formatCIRunDetailReport)
 	case fullName(&pb.OutputQuery{}):
 		if timestamps {
 			return render(msg, func(res *pb.OutputQuery) string { return formatOutputQueryWithTimestamps(res, time.Now()) })

@@ -25,7 +25,7 @@ import (
 
 // boardCmd is Hotbed's native project-scoped message board & task queue.
 type boardCmd struct {
-	Read     boardReadCmd     `cmd:"" help:"List threads in a project (no ID), or read one whole thread by message ID."`
+	Read     boardReadCmd     `cmd:"" aliases:"ls,list" help:"List threads in a project (no ID), or read one whole thread by message ID."`
 	Post     boardPostCmd     `cmd:"" help:"Start a new thread in a project (or schedule one with --in/--at/--every)."`
 	Reply    boardReplyCmd    `cmd:"" help:"Reply in an existing thread (or schedule a reply with --in/--at/--every)."`
 	Edit     boardEditCmd     `cmd:"" help:"Replace a message's text (author or principal only)."`

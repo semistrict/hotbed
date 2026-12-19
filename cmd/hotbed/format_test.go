@@ -402,3 +402,67 @@ func TestFormatBoardTasksReportNamesClaimSession(t *testing.T) {
 		t.Fatalf("formatBoardTasksReport:\n got %q\nwant %q", got, want)
 	}
 }
+
+func TestFormatCIReportsHumanReadable(t *testing.T) {
+	t.Parallel()
+	if got := formatCIRunListReport(&pb.ListCIRunsResponse{}); got != "(no CI runs)\n" {
+		t.Fatalf("empty ci ls = %q, want (no CI runs)", got)
+	}
+
+	var listOut bytes.Buffer
+	listResp := &pb.ListCIRunsResponse{
+		Runs: []*pb.CIRun{
+			{Id: "ci-1", WorkflowName: "CI", Project: "cladefs", Status: "completed", Conclusion: "success", DurationMs: 202058, GithubPrNumber: 289, Sha: "403342c6d6", JobsTotal: 10, JobsCompleted: 10, JobsReused: 3, JobsSkipped: 1},
+			{Id: "ci-2", WorkflowName: "build", Project: "hotbed", Status: "completed", Conclusion: "success", DurationMs: 652, JobsTotal: 2, JobsCompleted: 2},
+			{Id: "ci-3", WorkflowName: "nightly", Project: "cladefs", Status: "completed", Conclusion: "failure", DurationMs: 4217892, JobsTotal: 4, JobsCompleted: 4, JobsFailed: 1},
+		},
+	}
+	if err := writeOutput(&listOut, "ci ls", nil, listResp, outputOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"3m22s", "#289", "403342c", "3 reused", "1 skipped", "652ms", "1h10m17s", "1 failed"} {
+		if !strings.Contains(listOut.String(), want) {
+			t.Errorf("ci ls output missing %q:\n%s", want, listOut.String())
+		}
+	}
+	if strings.Contains(listOut.String(), "202058ms") || strings.Contains(listOut.String(), "4217892ms") {
+		t.Errorf("ci ls should format long durations human-readably, got:\n%s", listOut.String())
+	}
+
+	var showOut bytes.Buffer
+	detailResp := &pb.CIRunDetail{
+		Run: &pb.CIRun{
+			Id: "ci-1", WorkflowName: "CI", Project: "cladefs", Status: "completed", Conclusion: "success",
+			DurationMs: 202058, Event: "pull_request", GithubPrNumber: 289, Ref: "refs/heads/main", Sha: "403342c6d6abcdef", Actor: "ramon",
+		},
+		Perf: &pb.CIPerfSummary{WallClockMs: 202058, TotalJobWorkMs: 540000, ParallelismRatio: 2.7},
+		Jobs: []*pb.CIJob{
+			{Id: "ci-1/test", JobKey: "test", Name: "test (madsim)", Layer: 1, Status: "completed", Conclusion: "success", DurationMs: 185400, Attempt: 2, CommandId: "cmd-2"},
+			{Id: "ci-1/changes", JobKey: "changes", Name: "changes", Layer: 0, Status: "completed", Conclusion: "success", DurationMs: 16225, Outputs: map[string]string{"linux": `[{"giant":"json"}]`}},
+			{Id: "ci-1/lint", JobKey: "lint", Name: "lint", Layer: 1, Status: "completed", Conclusion: "skipped", SkipReason: "already green on GitHub"},
+		},
+		Annotations: []*pb.CIAnnotation{{Level: "error", File: "src/lib.rs", Line: 42, Message: "unused import"}},
+		Blobs:       []*pb.CIBlob{{Kind: "log", JobId: "ci-1/changes"}},
+	}
+	if err := writeOutput(&showOut, "ci show", nil, detailResp, outputOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	out := showOut.String()
+	for _, want := range []string{
+		"ci-1  CI  [cladefs]  completed (success)  3m22s",
+		"pr=#289", "sha=403342c6d6", "wall=3m22s", "parallel=2.7x",
+		"Jobs (3):", "ci-1/changes", "16.2s", "ci-1/test", "3m05s", "attempt=2", "skip=already green on GitHub",
+		"Annotations (1):", "[error] src/lib.rs:42: unused import",
+		"Blobs: 1 archived",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("ci show output missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, `[{"giant":"json"}]`) {
+		t.Errorf("ci show plain-text report should not dump raw job outputs JSON:\n%s", out)
+	}
+	if strings.Index(out, "ci-1/changes") > strings.Index(out, "ci-1/test") {
+		t.Errorf("ci show should order jobs by layer (changes before test):\n%s", out)
+	}
+}

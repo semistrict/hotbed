@@ -130,3 +130,39 @@ func TestCLIHelpDoesNotLeakInternalRPCNames(t *testing.T) {
 		}
 	}
 }
+
+func TestBoardLsAliasAndActionableParseErrorSuggestions(t *testing.T) {
+	t.Parallel()
+	for _, alias := range []string{"ls", "list"} {
+		cmd, _, _, _, err := parse([]string{"board", alias, "-p", "hotbed"}, &bytes.Buffer{}, noEnv)
+		if err != nil {
+			t.Fatalf("parse board %s: %v", alias, err)
+		}
+		if _, ok := cmd.(*boardReadCmd); !ok {
+			t.Fatalf("board %s parsed as %T, want *boardReadCmd", alias, cmd)
+		}
+	}
+
+	// Mistyped group subcommand names valid subcommands and the exact help command.
+	var stdout, stderr bytes.Buffer
+	code := run(t.Context(), []string{"board", "nope"}, deps{here: newTestHere(t, nil).here(), stdout: &stdout, stderr: &stderr})
+	if code != exitInvalidArgs {
+		t.Fatalf("hotbed board nope: exit %d, want %d", code, exitInvalidArgs)
+	}
+	for _, want := range []string{"valid subcommands:", "read", "post", "task", "see hotbed board --help"} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Errorf("hotbed board nope stderr missing %q:\n%s", want, stderr.String())
+		}
+	}
+
+	// Unknown flag on a leaf command points to that command's --help rather than generic COMMAND.
+	stdout.Reset()
+	stderr.Reset()
+	code = run(t.Context(), []string{"ci", "ls", "--no-such-flag"}, deps{here: newTestHere(t, nil).here(), stdout: &stdout, stderr: &stderr})
+	if code != exitInvalidArgs {
+		t.Fatalf("hotbed ci ls --no-such-flag: exit %d, want %d", code, exitInvalidArgs)
+	}
+	if !strings.Contains(stderr.String(), "see hotbed ci ls --help") {
+		t.Errorf("hotbed ci ls --no-such-flag stderr missing specific help hint:\n%s", stderr.String())
+	}
+}
