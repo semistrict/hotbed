@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/user"
@@ -135,13 +136,15 @@ type ActionMeta struct {
 		Value string `yaml:"value"`
 	} `yaml:"outputs"`
 	Runs struct {
-		Using string   `yaml:"using"`
-		Pre   string   `yaml:"pre"`
-		Main  string   `yaml:"main"`
-		Post  string   `yaml:"post"`
-		Image string   `yaml:"image"`
-		Args  []string `yaml:"args"`
-		Steps []*Step  `yaml:"steps"`
+		Using  string   `yaml:"using"`
+		Pre    string   `yaml:"pre"`
+		PreIf  string   `yaml:"pre-if"`
+		Main   string   `yaml:"main"`
+		Post   string   `yaml:"post"`
+		PostIf string   `yaml:"post-if"`
+		Image  string   `yaml:"image"`
+		Args   []string `yaml:"args"`
+		Steps  []*Step  `yaml:"steps"`
 	} `yaml:"runs"`
 }
 
@@ -297,23 +300,32 @@ func ExecuteJob(ctx context.Context, spec JobSpec, stdout, stderr io.Writer) Job
 		_ = os.WriteFile(eventPath, eventBytes, 0o644)
 	}
 
-	jobEnv := buildJobEnv(spec, wf.Name, ghRepo, workDir, tempDir, toolCacheDir, eventPath)
+	serverURL, apiURL, graphqlURL := resolveGitHubURLs(spec.RepoURL)
+	repoOwner, _, _ := strings.Cut(ghRepo, "/")
+	if !strings.Contains(ghRepo, "/") {
+		repoOwner = ""
+	}
+	jobEnv := buildJobEnv(spec, wf.Name, ghRepo, repoOwner, serverURL, apiURL, graphqlURL, workDir, tempDir, toolCacheDir, eventPath)
 	evalData := map[string]any{
 		"github": map[string]any{
-			"repository": ghRepo,
-			"ref":        spec.Ref,
-			"ref_name":   strings.TrimPrefix(strings.TrimPrefix(spec.Ref, "refs/heads/"), "refs/tags/"),
-			"base_ref":   spec.ExtraEnv["GITHUB_BASE_REF"],
-			"head_ref":   spec.ExtraEnv["GITHUB_HEAD_REF"],
-			"sha":        resolvedSHA,
-			"event_name": spec.Event,
-			"event":      eventMap,
-			"event_path": eventPath,
-			"actor":      spec.Actor,
-			"workflow":   wf.Name,
-			"run_id":     spec.RunID,
-			"workspace":  workDir,
-			"token":      spec.Secrets["GITHUB_TOKEN"],
+			"repository":       ghRepo,
+			"repository_owner": repoOwner,
+			"server_url":       serverURL,
+			"api_url":          apiURL,
+			"graphql_url":      graphqlURL,
+			"ref":              spec.Ref,
+			"ref_name":         strings.TrimPrefix(strings.TrimPrefix(spec.Ref, "refs/heads/"), "refs/tags/"),
+			"base_ref":         spec.ExtraEnv["GITHUB_BASE_REF"],
+			"head_ref":         spec.ExtraEnv["GITHUB_HEAD_REF"],
+			"sha":              resolvedSHA,
+			"event_name":       spec.Event,
+			"event":            eventMap,
+			"event_path":       eventPath,
+			"actor":            spec.Actor,
+			"workflow":         wf.Name,
+			"run_id":           spec.RunID,
+			"workspace":        workDir,
+			"token":            spec.Secrets["GITHUB_TOKEN"],
 		},
 		"runner": map[string]any{
 			"os":         runnerOS(),
@@ -553,6 +565,14 @@ func (jr *jobRunner) runStep(ctx context.Context, idx int, step *Step) StepResul
 		stepEnv["STATE_"+k] = v
 	}
 
+	stepEvalCtx := &EvalContext{
+		Data:      cloneAnyMap(jr.evalCtx.Data),
+		WorkDir:   jr.evalCtx.WorkDir,
+		JobStatus: jr.evalCtx.JobStatus,
+		Cancelled: jr.evalCtx.Cancelled,
+	}
+	stepEvalCtx.Data["env"] = strMapToAny(stepEnv)
+
 	stepOutputs := map[string]string{}
 	start := time.Now()
 	var execErr error
@@ -560,7 +580,7 @@ func (jr *jobRunner) runStep(ctx context.Context, idx int, step *Step) StepResul
 	if step.Uses != "" {
 		with := map[string]string{}
 		for k, v := range step.With {
-			ev, _ := EvalString(v, jr.evalCtx)
+			ev, _ := EvalString(v, stepEvalCtx)
 			with[k] = ev
 		}
 		handled, berr := jr.tryBuiltin(stepCtx, step.Uses, with, stepEnv, stepOutputs)
@@ -570,14 +590,14 @@ func (jr *jobRunner) runStep(ctx context.Context, idx int, step *Step) StepResul
 			execErr = jr.runUsesAction(stepCtx, step.Uses, with, stepEnv, sf, stepOutputs)
 		}
 	} else if step.Run != "" {
-		script, err := EvalString(step.Run, jr.evalCtx)
+		script, err := EvalString(step.Run, stepEvalCtx)
 		if err != nil {
 			execErr = err
 		} else {
 			shell := firstNonEmpty(step.Shell, jr.jobDef.Defaults.Run.Shell, jr.wf.Defaults.Run.Shell, "bash")
 			wd := firstNonEmpty(step.WorkingDirectory, jr.jobDef.Defaults.Run.WorkingDirectory, jr.wf.Defaults.Run.WorkingDirectory)
 			if wd != "" {
-				wd, _ = EvalString(wd, jr.evalCtx)
+				wd, _ = EvalString(wd, stepEvalCtx)
 			}
 			execErr = jr.execShell(stepCtx, idx, script, shell, resolveDir(jr.workDir, wd), stepEnv, stepOutputs)
 		}
@@ -945,10 +965,29 @@ func (jr *jobRunner) runUsesAction(ctx context.Context, uses string, with, stepE
 	if err != nil {
 		return err
 	}
+	actionEvalCtx := &EvalContext{
+		Data:      cloneAnyMap(jr.evalCtx.Data),
+		WorkDir:   jr.evalCtx.WorkDir,
+		JobStatus: jr.evalCtx.JobStatus,
+		Cancelled: jr.evalCtx.Cancelled,
+	}
+	actionEvalCtx.Data["env"] = strMapToAny(stepEnv)
+
+	provided := make(map[string]struct{}, len(with))
+	for k := range with {
+		provided[strings.ToLower(k)] = struct{}{}
+	}
 	inputs := map[string]string{}
 	for k, spec := range meta.Inputs {
+		if _, ok := provided[strings.ToLower(k)]; ok {
+			continue
+		}
 		if spec.Default != "" {
-			inputs[k] = spec.Default
+			ev, err := EvalString(spec.Default, actionEvalCtx)
+			if err != nil {
+				return fmt.Errorf("action %s input %q default: %w", uses, k, err)
+			}
+			inputs[k] = ev
 		}
 	}
 	for k, v := range with {
@@ -962,7 +1001,22 @@ func (jr *jobRunner) runUsesAction(ctx context.Context, uses string, with, stepE
 	case strings.HasPrefix(using, "node"):
 		return jr.runNodeAction(ctx, dir, meta, inputs, stepEnv)
 	case using == "docker":
-		return jr.runDockerAction(ctx, strings.TrimPrefix(meta.Runs.Image, "docker://"), meta.Runs.Args, inputs, stepEnv)
+		args := make([]string, len(meta.Runs.Args))
+		argCtx := &EvalContext{
+			Data:      cloneAnyMap(actionEvalCtx.Data),
+			WorkDir:   actionEvalCtx.WorkDir,
+			JobStatus: actionEvalCtx.JobStatus,
+			Cancelled: actionEvalCtx.Cancelled,
+		}
+		argCtx.Data["inputs"] = strMapToAny(inputs)
+		for i, a := range meta.Runs.Args {
+			ev, err := EvalString(a, argCtx)
+			if err != nil {
+				return fmt.Errorf("action %s docker arg %d: %w", uses, i, err)
+			}
+			args[i] = ev
+		}
+		return jr.runDockerAction(ctx, strings.TrimPrefix(meta.Runs.Image, "docker://"), args, inputs, stepEnv)
 	default:
 		return fmt.Errorf("unsupported action runs.using=%q", meta.Runs.Using)
 	}
@@ -1743,6 +1797,7 @@ func (jr *jobRunner) runCompositeAction(ctx context.Context, actionDir string, m
 			subEnv[k] = ev
 		}
 		subEnv["GITHUB_ACTION_PATH"] = actionDir
+		subCtx.Data["env"] = strMapToAny(subEnv)
 		subOut := map[string]string{}
 		if sub.Run != "" {
 			script, err := EvalString(sub.Run, subCtx)
@@ -1821,13 +1876,29 @@ func (jr *jobRunner) runNodeAction(ctx context.Context, actionDir string, meta *
 		return jr.runCmd(rctx, cmd, runEnv, nil)
 	}
 	if meta.Runs.Pre != "" {
-		if err := runJS(ctx, meta.Runs.Pre, false); err != nil {
-			return err
+		runPre := true
+		if preIf := strings.TrimSpace(meta.Runs.PreIf); preIf != "" {
+			if ok, err := EvalCondition(preIf, jr.evalCtx); err != nil || !ok {
+				runPre = false
+			}
+		}
+		if runPre {
+			if err := runJS(ctx, meta.Runs.Pre, false); err != nil {
+				return err
+			}
 		}
 	}
 	if meta.Runs.Post != "" {
 		postRel := meta.Runs.Post
-		jr.postHooks = append(jr.postHooks, func(pctx context.Context) error { return runJS(pctx, postRel, true) })
+		postIf := strings.TrimSpace(meta.Runs.PostIf)
+		jr.postHooks = append(jr.postHooks, func(pctx context.Context) error {
+			if postIf != "" {
+				if ok, err := EvalCondition(postIf, jr.evalCtx); err != nil || !ok {
+					return nil
+				}
+			}
+			return runJS(pctx, postRel, true)
+		})
 	}
 	return runJS(ctx, meta.Runs.Main, false)
 }
@@ -2025,7 +2096,24 @@ func buildGitHubEvent(spec JobSpec, resolvedSHA string, resolvedInputs map[strin
 	return out
 }
 
-func buildJobEnv(spec JobSpec, wfName, ghRepo, workDir, tempDir, toolCacheDir, eventPath string) map[string]string {
+func resolveGitHubURLs(repoURL string) (serverURL, apiURL, graphqlURL string) {
+	serverURL = "https://github.com"
+	apiURL = "https://api.github.com"
+	graphqlURL = "https://api.github.com/graphql"
+	u, err := url.Parse(strings.TrimSpace(repoURL))
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		return serverURL, apiURL, graphqlURL
+	}
+	if strings.EqualFold(u.Hostname(), "github.com") {
+		return serverURL, apiURL, graphqlURL
+	}
+	serverURL = u.Scheme + "://" + u.Host
+	apiURL = serverURL + "/api/v3"
+	graphqlURL = serverURL + "/api/graphql"
+	return serverURL, apiURL, graphqlURL
+}
+
+func buildJobEnv(spec JobSpec, wfName, ghRepo, repoOwner, serverURL, apiURL, graphqlURL, workDir, tempDir, toolCacheDir, eventPath string) map[string]string {
 	env := map[string]string{}
 	for _, kv := range os.Environ() {
 		if eq := strings.IndexByte(kv, '='); eq > 0 {
@@ -2043,6 +2131,12 @@ func buildJobEnv(spec JobSpec, wfName, ghRepo, workDir, tempDir, toolCacheDir, e
 	env["GITHUB_RUN_ID"] = spec.RunID
 	env["GITHUB_JOB"] = spec.JobKey
 	env["GITHUB_REPOSITORY"] = ghRepo
+	if repoOwner != "" {
+		env["GITHUB_REPOSITORY_OWNER"] = repoOwner
+	}
+	env["GITHUB_SERVER_URL"] = serverURL
+	env["GITHUB_API_URL"] = apiURL
+	env["GITHUB_GRAPHQL_URL"] = graphqlURL
 	env["GITHUB_REF"] = spec.Ref
 	env["GITHUB_REF_NAME"] = strings.TrimPrefix(strings.TrimPrefix(spec.Ref, "refs/heads/"), "refs/tags/")
 	env["GITHUB_SHA"] = spec.SHA

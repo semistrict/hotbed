@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1502,5 +1503,310 @@ jobs:
 	}
 	if got, want := schedRes.Outputs["summary"], "||||"; got != want {
 		t.Errorf("schedule summary = %q, want %q (empty inputs)", got, want)
+	}
+}
+
+func TestActionInputDefaultExpressionEvaluation(t *testing.T) {
+	writeLocalActions := func(t *testing.T, workDir string) {
+		t.Helper()
+		compDir := filepath.Join(workDir, ".github", "actions", "probe-comp")
+		if err := os.MkdirAll(compDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		compYAML := `name: Probe Composite
+inputs:
+  token:
+    default: ${{ github.server_url == 'https://github.com' && github.token || '' }}
+  step_val:
+    default: ${{ env.STEP_ONLY }}
+  owner:
+    default: ${{ github.repository_owner }}
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        printf '%s|%s|%s|%s|%s|%s|%s' \
+          "${{ inputs.token }}" \
+          "${{ inputs.step_val }}" \
+          "${{ inputs.owner }}" \
+          "$GITHUB_SERVER_URL" \
+          "$GITHUB_API_URL" \
+          "$GITHUB_GRAPHQL_URL" \
+          "$GITHUB_REPOSITORY_OWNER" > comp_out.txt
+`
+		if err := os.WriteFile(filepath.Join(compDir, "action.yml"), []byte(compYAML), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		nodeDir := filepath.Join(workDir, ".github", "actions", "probe-node")
+		if err := os.MkdirAll(nodeDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		nodeActionYAML := `name: Probe Node
+inputs:
+  token:
+    default: ${{ github.server_url == 'https://github.com' && github.token || '' }}
+runs:
+  using: node20
+  main: index.js
+`
+		nodeJS := `const fs = require("fs");
+fs.writeFileSync("node_token.txt", process.env.INPUT_TOKEN || "");
+`
+		if err := os.WriteFile(filepath.Join(nodeDir, "action.yml"), []byte(nodeActionYAML), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(nodeDir, "index.js"), []byte(nodeJS), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	hasNode := false
+	if _, err := exec.LookPath("node"); err == nil {
+		hasNode = true
+	}
+
+	const tok = "ghs_action_default_tok_987654321"
+
+	// 1. github.com with GITHUB_TOKEN set: default expression evaluates to token,
+	// step-level env is visible to the action default and does not leak afterward.
+	t.Run("github_com_with_token", func(t *testing.T) {
+		workDir := t.TempDir()
+		writeLocalActions(t, workDir)
+		wfYAML := `name: ActionDefaults
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      leaked_step_env: ${{ steps.after.outputs.leaked }}
+      server_url: ${{ steps.after.outputs.server_url }}
+    steps:
+      - uses: ./.github/actions/probe-comp
+        env:
+          STEP_ONLY: scoped-secret
+      - id: after
+        run: |
+          echo "leaked=${{ env.STEP_ONLY }}" >> "$GITHUB_OUTPUT"
+          echo "server_url=${{ github.server_url }}" >> "$GITHUB_OUTPUT"
+`
+		if hasNode {
+			wfYAML += "      - uses: ./.github/actions/probe-node\n"
+		}
+		var stdout, stderr bytes.Buffer
+		res := ExecuteJob(t.Context(), JobSpec{
+			RunID:        "ci-act-def-1",
+			JobID:        "ci-act-def-1/check",
+			JobKey:       "check",
+			Attempt:      1,
+			Repo:         "hotbed",
+			RepoURL:      "https://github.com/semistrict/hotbed.git",
+			GitHubRepo:   "semistrict/hotbed",
+			Event:        "push",
+			WorkflowYAML: wfYAML,
+			WorkDir:      workDir,
+			Secrets:      map[string]string{"GITHUB_TOKEN": tok},
+		}, &stdout, &stderr)
+		if res.Conclusion != "success" {
+			t.Fatalf("Conclusion = %q, err = %q\nstdout:\n%s\nstderr:\n%s", res.Conclusion, res.ErrorMsg, stdout.String(), stderr.String())
+		}
+		got, err := os.ReadFile(filepath.Join(workDir, "comp_out.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := tok + "|scoped-secret|semistrict|https://github.com|https://api.github.com|https://api.github.com/graphql|semistrict"
+		if string(got) != want {
+			t.Fatalf("comp_out.txt = %q, want %q", string(got), want)
+		}
+		if res.Outputs["leaked_step_env"] != "" {
+			t.Errorf("step env leaked to subsequent step: %q", res.Outputs["leaked_step_env"])
+		}
+		if res.Outputs["server_url"] != "https://github.com" {
+			t.Errorf("server_url = %q, want https://github.com", res.Outputs["server_url"])
+		}
+		if hasNode {
+			nodeTok, err := os.ReadFile(filepath.Join(workDir, "node_token.txt"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(nodeTok) != tok {
+				t.Fatalf("node INPUT_TOKEN = %q, want %q", string(nodeTok), tok)
+			}
+		}
+	})
+
+	// 2. github.com without GITHUB_TOKEN: default evaluates to "" instead of literal ${{ ... }}.
+	t.Run("github_com_without_token", func(t *testing.T) {
+		workDir := t.TempDir()
+		writeLocalActions(t, workDir)
+		wfYAML := `name: ActionDefaultsEmpty
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: ./.github/actions/probe-comp
+`
+		if hasNode {
+			wfYAML += "      - uses: ./.github/actions/probe-node\n"
+		}
+		var stdout, stderr bytes.Buffer
+		res := ExecuteJob(t.Context(), JobSpec{
+			RunID:        "ci-act-def-2",
+			JobID:        "ci-act-def-2/check",
+			JobKey:       "check",
+			Attempt:      1,
+			Repo:         "hotbed",
+			GitHubRepo:   "semistrict/hotbed",
+			Event:        "pull_request",
+			WorkflowYAML: wfYAML,
+			WorkDir:      workDir,
+		}, &stdout, &stderr)
+		if res.Conclusion != "success" {
+			t.Fatalf("Conclusion = %q, err = %q\nstdout:\n%s", res.Conclusion, res.ErrorMsg, stdout.String())
+		}
+		got, err := os.ReadFile(filepath.Join(workDir, "comp_out.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "||semistrict|https://github.com|https://api.github.com|https://api.github.com/graphql|semistrict"
+		if string(got) != want {
+			t.Fatalf("comp_out.txt = %q, want %q", string(got), want)
+		}
+		if hasNode {
+			nodeTok, err := os.ReadFile(filepath.Join(workDir, "node_token.txt"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(nodeTok) != "" {
+				t.Fatalf("node INPUT_TOKEN = %q, want empty", string(nodeTok))
+			}
+		}
+	})
+
+	// 3. GHES RepoURL: github.server_url != https://github.com so token default evaluates to "",
+	// and caller `with` override (case-insensitive) wins over default.
+	t.Run("ghes_and_with_override", func(t *testing.T) {
+		workDir := t.TempDir()
+		writeLocalActions(t, workDir)
+		wfYAML := `name: ActionDefaultsGHES
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: ./.github/actions/probe-comp
+`
+		if hasNode {
+			wfYAML += `      - uses: ./.github/actions/probe-node
+        with:
+          Token: explicit-override
+`
+		}
+		var stdout, stderr bytes.Buffer
+		res := ExecuteJob(t.Context(), JobSpec{
+			RunID:        "ci-act-def-3",
+			JobID:        "ci-act-def-3/check",
+			JobKey:       "check",
+			Attempt:      1,
+			Repo:         "widget",
+			RepoURL:      "https://ghe.internal/acme/widget.git",
+			GitHubRepo:   "acme/widget",
+			Event:        "push",
+			WorkflowYAML: wfYAML,
+			WorkDir:      workDir,
+			Secrets:      map[string]string{"GITHUB_TOKEN": tok},
+		}, &stdout, &stderr)
+		if res.Conclusion != "success" {
+			t.Fatalf("Conclusion = %q, err = %q\nstdout:\n%s", res.Conclusion, res.ErrorMsg, stdout.String())
+		}
+		got, err := os.ReadFile(filepath.Join(workDir, "comp_out.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "||acme|https://ghe.internal|https://ghe.internal/api/v3|https://ghe.internal/api/graphql|acme"
+		if string(got) != want {
+			t.Fatalf("comp_out.txt = %q, want %q", string(got), want)
+		}
+		if hasNode {
+			nodeTok, err := os.ReadFile(filepath.Join(workDir, "node_token.txt"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(nodeTok) != "explicit-override" {
+				t.Fatalf("node INPUT_TOKEN = %q, want explicit-override", string(nodeTok))
+			}
+		}
+	})
+}
+
+func TestNodeActionPreAndPostIf(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not on PATH")
+	}
+
+	writeHooksAction := func(t *testing.T, workDir, name, preIf, postIf string) {
+		t.Helper()
+		dir := filepath.Join(workDir, ".github", "actions", name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		var sb strings.Builder
+		sb.WriteString("name: " + name + "\nruns:\n  using: node20\n  pre: pre.js\n")
+		if preIf != "" {
+			sb.WriteString("  pre-if: " + preIf + "\n")
+		}
+		sb.WriteString("  main: main.js\n  post: post.js\n")
+		if postIf != "" {
+			sb.WriteString("  post-if: " + postIf + "\n")
+		}
+		if err := os.WriteFile(filepath.Join(dir, "action.yml"), []byte(sb.String()), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for _, phase := range []string{"pre", "main", "post"} {
+			js := fmt.Sprintf(`require("fs").appendFileSync("trace.log", %q + "\n");`, name+":"+phase)
+			if err := os.WriteFile(filepath.Join(dir, phase+".js"), []byte(js), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	workDir := t.TempDir()
+	writeHooksAction(t, workDir, "gated", "false", "success()")
+	writeHooksAction(t, workDir, "always_post", "", "")
+
+	wfYAML := `name: Hooks
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: ./.github/actions/gated
+      - uses: ./.github/actions/always_post
+      - run: exit 1
+`
+	var stdout, stderr bytes.Buffer
+	res := ExecuteJob(t.Context(), JobSpec{
+		RunID:        "ci-hooks",
+		JobID:        "ci-hooks/check",
+		JobKey:       "check",
+		Attempt:      1,
+		Event:        "push",
+		WorkflowYAML: wfYAML,
+		WorkDir:      workDir,
+	}, &stdout, &stderr)
+	if res.Conclusion != "failure" {
+		t.Fatalf("Conclusion = %q, want failure", res.Conclusion)
+	}
+	traceBytes, err := os.ReadFile(filepath.Join(workDir, "trace.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := strings.TrimSpace(string(traceBytes))
+	want := strings.Join([]string{
+		"gated:main",
+		"always_post:pre",
+		"always_post:main",
+		"always_post:post",
+	}, "\n")
+	if got != want {
+		t.Fatalf("trace.log =\n%s\nwant:\n%s", got, want)
 	}
 }
