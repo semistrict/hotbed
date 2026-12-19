@@ -1,6 +1,6 @@
 import { env, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
-import type { CellMessage } from "../src/collector.ts";
+import { seedGcStatusFromBucket, type CellMessage } from "../src/collector.ts";
 import type { ControllerEnv } from "../src/controller-do.ts";
 import { handleGcRoute } from "../src/gc.ts";
 import worker from "../src/index.ts";
@@ -25,7 +25,7 @@ const BUCKET_METADATA = JSON.stringify({ format: 1, storage: 9, fxfs: 66, storag
 // The controller runs cladefs's bucket collector itself (src/collector.ts): /api/gc calls it
 // in-process on the cells' bucket, its cron trigger sweeps, and its queue collects.
 describe("the controller's bucket collector", () => {
-	// The bucket's objects outlive a test: each starts on a cleanly formatted empty bucket.
+	// The bucket's objects and cached GC table outlive a test: each starts clean.
 	beforeEach(async () => {
 		for (;;) {
 			const listed = await controllerEnv.GC_BUCKET.list();
@@ -33,6 +33,11 @@ describe("the controller's bucket collector", () => {
 			await controllerEnv.GC_BUCKET.delete(listed.objects.map((o) => o.key));
 		}
 		await controllerEnv.GC_BUCKET.put("metadata.json", BUCKET_METADATA);
+		const stub = controllerEnv.CONTROLLER.getByName("default");
+		await runInDurableObject(stub, (_instance, state) => {
+			state.storage.sql.exec(`DELETE FROM gc_cell_usage`);
+			state.storage.sql.exec(`DELETE FROM kv_meta WHERE key = 'gc:last_sweep_started_ms'`);
+		});
 	});
 
 	it("refuses unauthenticated requests", async () => {
@@ -55,6 +60,7 @@ describe("the controller's bucket collector", () => {
 				bucket: "hotbed-cladefs",
 				queue: "hotbed-gc-cells",
 				schedule: "0 4 * * *",
+				paused: false,
 				healthy: true,
 				cells: 0,
 				measuredCells: 0,
@@ -63,6 +69,107 @@ describe("the controller's bucket collector", () => {
 				usage: [],
 			},
 		});
+	});
+
+	it("serves /api/gc/status from ControllerDO cache in O(1) R2 calls without listing the bucket", async () => {
+		const stub = controllerEnv.CONTROLLER.getByName("default");
+		await stub.syncGcCellRoster(
+			[
+				{ id: "0/1", tenant: "0" },
+				{ id: "0/2", tenant: "0" },
+				{ id: "0/3", tenant: "0" },
+			],
+			1_797_600_000_000,
+		);
+		await stub.upsertGcCellUsage([
+			{
+				tenant: "0",
+				cell: "0/1",
+				measuredUnixMs: 1_797_600_010_000,
+				objects: 12,
+				bytes: 4096,
+				kinds: { segment: { objects: 10, bytes: 4000 }, head: { objects: 2, bytes: 96 } },
+			},
+			{
+				tenant: "0",
+				cell: "0/2",
+				measuredUnixMs: 1_797_600_020_000,
+				objects: 5,
+				bytes: 1024,
+				kinds: { segment: { objects: 5, bytes: 1024 } },
+			},
+		]);
+
+		let listCalls = 0;
+		const guardedBucket = new Proxy(controllerEnv.GC_BUCKET, {
+			get(target, prop, receiver) {
+				if (prop === "list") {
+					return () => {
+						listCalls++;
+						throw new Error("unexpected R2 list on warm /api/gc/status");
+					};
+				}
+				const value = Reflect.get(target, prop, receiver);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const guardedEnv: ControllerEnv = { ...controllerEnv, GC_BUCKET: guardedBucket };
+		const req = new Request("https://hotbed.test/api/gc/status", { headers: OWNER_AUTH });
+		const res = await handleGcRoute(req, new URL(req.url), guardedEnv);
+		expect(res!.status).toBe(200);
+		expect(listCalls).toBe(0);
+		expect(await res!.json()).toEqual({
+			bucket: "hotbed-cladefs",
+			queue: "hotbed-gc-cells",
+			schedule: "0 4 * * *",
+			paused: false,
+			healthy: true,
+			cells: 3,
+			measuredCells: 2,
+			totalObjects: 17,
+			totalBytes: 5120,
+			usage: [
+				{
+					tenant: "0",
+					cell: "0/1",
+					measuredUnixMs: 1_797_600_010_000,
+					objects: 12,
+					bytes: 4096,
+					kinds: { segment: { objects: 10, bytes: 4000 }, head: { objects: 2, bytes: 96 } },
+				},
+				{
+					tenant: "0",
+					cell: "0/2",
+					measuredUnixMs: 1_797_600_020_000,
+					objects: 5,
+					bytes: 1024,
+					kinds: { segment: { objects: 5, bytes: 1024 } },
+				},
+				{
+					tenant: "0",
+					cell: "0/3",
+					measuredUnixMs: null,
+					objects: null,
+					bytes: null,
+					kinds: null,
+				},
+			],
+		});
+	});
+
+	it("bounds cold-start bucket seeding to maxMeasure cells and caches the full roster", async () => {
+		for (const c of ["0000000000001", "0000000000002", "0000000000003", "0000000000004"]) {
+			await controllerEnv.GC_BUCKET.put(
+				`tenants/0000000000000/cells/${c}/segments/0000000000001.0000000000000`,
+				new Uint8Array([1, 2]),
+			);
+		}
+		const seeded = await seedGcStatusFromBucket(controllerEnv, 2);
+		expect(seeded.cells).toBe(4);
+		expect(seeded.usage.map((u) => u.cell)).toEqual(["0/1", "0/2", "0/3", "0/4"]);
+
+		const snap = await controllerEnv.CONTROLLER.getByName("default").getGcStatusSnapshot();
+		expect(snap.cells).toBe(4);
 	});
 
 	it("dry-runs and collects a dead cell's stray segment", async () => {
@@ -99,6 +206,9 @@ describe("the controller's bucket collector", () => {
 		expect(queued).toEqual([
 			{ cell: "0/1", sweepStartedMs: expect.any(Number), leaseMs: 600_000, shredded: [] },
 		]);
+		const afterSweep = await controllerEnv.CONTROLLER.getByName("default").getGcStatusSnapshot();
+		expect(afterSweep.cells).toBe(1);
+		expect(afterSweep.lastSweepStartedMs).toBeTypeOf("number");
 
 		const answers: string[] = [];
 		const messages = queued.map((body, i): Message<CellMessage> => ({
@@ -120,6 +230,8 @@ describe("the controller's bucket collector", () => {
 		);
 		expect(answers).toEqual(["ack 0/1"]);
 		expect(await controllerEnv.GC_BUCKET.head(STRAY)).toBeNull();
+		const afterCollect = await controllerEnv.CONTROLLER.getByName("default").getGcStatusSnapshot();
+		expect(afterCollect.cells).toBe(0);
 	});
 
 	it("skips the scheduled bucket GC sweep when gc_sweep_paused is set", async () => {
@@ -148,11 +260,13 @@ describe("the controller's bucket collector", () => {
 
 		await setPaused(true);
 		try {
+			expect((await gc("/api/gc/status")).body).toMatchObject({ paused: true });
 			await worker.scheduled({} as ScheduledController, sweepEnv);
 			expect(queued).toEqual([]);
 			expect(await controllerEnv.GC_BUCKET.head(STRAY)).not.toBeNull();
 
 			await setPaused(false);
+			expect((await gc("/api/gc/status")).body).toMatchObject({ paused: false });
 			await worker.scheduled({} as ScheduledController, sweepEnv);
 			expect(queued).toEqual([
 				{ cell: "0/1", sweepStartedMs: expect.any(Number), leaseMs: 600_000, shredded: [] },

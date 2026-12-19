@@ -1,5 +1,13 @@
 import { isOrgAdminCaller } from "./auth.ts";
-import { callCollector, inspectCellsPage } from "./collector.ts";
+import {
+	callCollector,
+	inspectCellsPage,
+	probeCollectorHealth,
+	readCellUsage,
+	seedGcStatusFromBucket,
+	sweepBucket,
+	type CollectResult,
+} from "./collector.ts";
 import type { ControllerEnv } from "./controller-do.ts";
 import { GC_BUCKET_NAME, GC_QUEUE_NAME, GC_SCHEDULE } from "./gc-schedule.ts";
 import { edgeCaller, resolveEdgeRouting, withSetCookie } from "./auth-routes.ts";
@@ -79,7 +87,7 @@ async function authorizeGcRequest(
 
 /**
  * Serves authenticated Cockpit GC requests (`/api/gc/*`) from the collector the controller embeds
- * (collector.ts), without waking `ControllerDO`.
+ * (collector.ts), using `ControllerDO`'s cached `gc_cell_usage` snapshot for `/api/gc/status`.
  */
 export async function handleGcRoute(
 	request: Request,
@@ -101,46 +109,63 @@ export async function handleGcRoute(
 
 	if (request.method === "GET" && sub === "/status") {
 		const where = { bucket: GC_BUCKET_NAME, queue: GC_QUEUE_NAME, schedule: GC_SCHEDULE };
-		// Healthy is whether the collector reads the bucket: every cell's usage, which a cell of
-		// a bucket layout it cannot read fails.
-		const usage = await callCollector(env, "GET", "/usage");
-		const data = usage.body as Record<string, unknown>;
-		if (!usage.ok) {
+		const stub = env.CONTROLLER.getByName("default");
+		const snapshot = await stub.getGcStatusSnapshot();
+		const hasCache = snapshot.cells > 0 || snapshot.lastSweepStartedMs !== null;
+		try {
+			if (hasCache) {
+				// Verify the collector still reads the bucket in O(1) R2 operations
+				// while serving per-cell usage from ControllerDO's SQLite cache.
+				await probeCollectorHealth(env, snapshot.usage[0]?.cell);
+				return reply({
+					...where,
+					paused: snapshot.paused,
+					healthy: true,
+					cells: snapshot.cells,
+					measuredCells: snapshot.measuredCells,
+					totalObjects: snapshot.totalObjects,
+					totalBytes: snapshot.totalBytes,
+					usage: snapshot.usage,
+				});
+			}
+			const seeded = await seedGcStatusFromBucket(env);
+			return reply({
+				...where,
+				paused: snapshot.paused,
+				healthy: true,
+				cells: seeded.cells,
+				measuredCells: seeded.measuredCells,
+				totalObjects: seeded.totalObjects,
+				totalBytes: seeded.totalBytes,
+				usage: seeded.usage,
+			});
+		} catch (err) {
+			const error = err instanceof Error ? err.message : String(err);
 			return reply(
 				{
 					...where,
+					paused: snapshot.paused,
 					healthy: false,
 					cells: 0,
 					measuredCells: 0,
 					totalObjects: 0,
 					totalBytes: 0,
 					usage: [],
-					error:
-						typeof data?.error === "string"
-							? data.error
-							: `the collector's /usage answered HTTP ${usage.status}`,
+					error,
 				},
 				502,
 			);
 		}
-		return reply({
-			...where,
-			healthy: true,
-			cells: Number(data.cells ?? 0),
-			measuredCells: Number(data.measuredCells ?? 0),
-			totalObjects: Number(data.totalObjects ?? 0),
-			totalBytes: Number(data.totalBytes ?? 0),
-			usage: Array.isArray(data.usage) ? data.usage : [],
-		});
 	}
 
-	const forward = async (method: "GET" | "POST", path: string) => {
-		const res = await callCollector(env, method, path);
-		return reply(res.body, res.ok ? 200 : res.status || 502);
-	};
-
 	if (request.method === "POST" && sub === "/sweep") {
-		return forward("POST", "/sweep");
+		try {
+			const result = await sweepBucket(env);
+			return reply(result, 200);
+		} catch (err) {
+			const error = err instanceof Error ? err.message : String(err);
+			return reply({ error }, 500);
+		}
 	}
 
 	if (request.method === "GET" && sub === "/orphans") {
@@ -186,7 +211,25 @@ export async function handleGcRoute(
 			if (!isValidCellSegments(tenant, cell)) {
 				return reply({ message: "invalid cell id" }, 400);
 			}
-			return forward(method, `/${kind}/${tenant}/${cell}`);
+			const res = await callCollector(env, method, `/${kind}/${tenant}/${cell}`);
+			if (kind === "cell" && res.ok) {
+				const cellId = `${tenant}/${cell}`;
+				const body = res.body as CollectResult;
+				try {
+					const stub = env.CONTROLLER.getByName("default");
+					if (body.removed > 0) {
+						await stub.deleteGcCellUsage(cellId);
+					} else {
+						const usage = await readCellUsage(env, cellId);
+						if (usage.measuredUnixMs !== null) {
+							await stub.upsertGcCellUsage([usage]);
+						}
+					}
+				} catch (err) {
+					console.warn(`gc: failed to sync cell ${cellId} usage to ControllerDO:`, err);
+				}
+			}
+			return reply(res.body, res.ok ? 200 : res.status || 502);
 		}
 	}
 

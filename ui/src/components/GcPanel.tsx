@@ -5,7 +5,8 @@ import { Input } from "@/components/ui/input";
 import { Table } from "@/components/ui/table";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
-  nextSixHourCronMs,
+  DEFAULT_GC_SCHEDULE,
+  nextGcCronMs,
   sortGcCells,
   summarizeGcKinds,
   useGcCollectCell,
@@ -116,7 +117,8 @@ export function ClusterGcSection({ now }: { now: number }) {
   const oldestSweep = measuredTimes.length > 0 ? Math.min(...measuredTimes) : null;
   const unmeasuredCount = Math.max(0, (data?.cells ?? 0) - (data?.measuredCells ?? 0));
   const monthlyStorageCost = r2StorageCost(data?.totalBytes ?? 0);
-  const nextCronMs = nextSixHourCronMs(now);
+  const schedule = data?.schedule ?? DEFAULT_GC_SCHEDULE;
+  const nextCronMs = nextGcCronMs(schedule, now);
   const nextInSec = Math.max(0, (nextCronMs - now) / 1000);
 
   const sortedCells = sortGcCells(usage, sort, filter);
@@ -137,7 +139,7 @@ export function ClusterGcSection({ now }: { now: number }) {
     <section className="col-span-12 space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h2 className="eyebrow">
-          cladefs garbage collection · Cloudflare Worker (WASM) + Queue fan-out · {data?.schedule ?? "0 */6 * * *"}
+          cladefs garbage collection · Cloudflare Worker (WASM) + Queue fan-out · {schedule}
         </h2>
         <div className="flex items-center gap-2">
           <Button
@@ -240,9 +242,13 @@ export function ClusterGcSection({ now }: { now: number }) {
         />
         <StatTile
           label="Next scheduled"
-          value={`in ${duration(nextInSec)}`}
-          tone="frost"
-          foot={`at ${hhmm(nextCronMs)} local · cron ${data?.schedule ?? "0 */6 * * *"}`}
+          value={data?.paused ? "paused" : `in ${duration(nextInSec)}`}
+          tone={data?.paused ? "ember" : "frost"}
+          foot={
+            data?.paused
+              ? `scheduled sweeps paused · cron ${schedule}`
+              : `at ${hhmm(nextCronMs)} local · cron ${schedule}`
+          }
         />
       </div>
 

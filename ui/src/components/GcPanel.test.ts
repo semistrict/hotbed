@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { nextSixHourCronMs, sortGcCells, summarizeGcKinds, type GcCellUsage } from "../lib/gc";
+import { nextGcCronMs, sortGcCells, summarizeGcKinds, type GcCellUsage } from "../lib/gc";
 
 const SAMPLE: GcCellUsage[] = [
   {
@@ -45,13 +45,24 @@ describe("summarizeGcKinds", () => {
   });
 });
 
-describe("nextSixHourCronMs", () => {
-  it("returns the next 6-hour UTC boundary strictly after now", () => {
+describe("nextGcCronMs", () => {
+  it("computes the next daily 04:00 UTC boundary strictly after now", () => {
+    const before = Date.UTC(2026, 11, 19, 3, 25, 0);
+    expect(nextGcCronMs("0 4 * * *", before)).toBe(Date.UTC(2026, 11, 19, 4, 0, 0));
+
+    const exact = Date.UTC(2026, 11, 19, 4, 0, 0);
+    expect(nextGcCronMs("0 4 * * *", exact)).toBe(Date.UTC(2026, 11, 20, 4, 0, 0));
+
+    const after = Date.UTC(2026, 11, 19, 15, 10, 0);
+    expect(nextGcCronMs(undefined, after)).toBe(Date.UTC(2026, 11, 20, 4, 0, 0));
+  });
+
+  it("supports N-hour UTC step schedules", () => {
     const t = Date.UTC(2026, 10, 25, 14, 15, 0);
-    expect(nextSixHourCronMs(t)).toBe(Date.UTC(2026, 10, 25, 18, 0, 0));
+    expect(nextGcCronMs("0 */6 * * *", t)).toBe(Date.UTC(2026, 10, 25, 18, 0, 0));
 
     const exact = Date.UTC(2026, 10, 25, 18, 0, 0);
-    expect(nextSixHourCronMs(exact)).toBe(Date.UTC(2026, 10, 26, 0, 0, 0));
+    expect(nextGcCronMs("0 */6 * * *", exact)).toBe(Date.UTC(2026, 10, 26, 0, 0, 0));
   });
 });
 

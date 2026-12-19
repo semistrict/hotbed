@@ -1,4 +1,4 @@
-import type { CollectorBindings } from "./collector.ts";
+import type { CellUsageResult, CollectorBindings } from "./collector.ts";
 import { DurableObject } from "cloudflare:workers";
 import { drizzle, type DrizzleSqliteDODatabase } from "drizzle-orm/durable-sqlite";
 import { migrate } from "drizzle-orm/durable-sqlite/migrator";
@@ -811,6 +811,155 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 	 */
 	isGcSweepPaused(): boolean {
 		return this.store.workerConfigs.get("")?.controller?.gcSweepPaused === true;
+	}
+
+	/**
+	 * Reconciles the cached `gc_cell_usage` roster against a full bucket listing:
+	 * registers newly discovered cells (preserving existing measurements) and
+	 * prunes cells no longer present in R2.
+	 */
+	syncGcCellRoster(
+		cells: Array<{ id: string; tenant: string }>,
+		sweepStartedMs: number | null,
+	): void {
+		const now = Date.now();
+		const present = new Set<string>();
+		const sql = this.ctx.storage.sql;
+		this.ctx.storage.transactionSync(() => {
+			for (const entry of cells) {
+				if (!entry.id) continue;
+				present.add(entry.id);
+				sql.exec(
+					`INSERT OR IGNORE INTO gc_cell_usage (cell, tenant, updated_at) VALUES (?, ?, ?)`,
+					entry.id,
+					entry.tenant || "0",
+					now,
+				);
+			}
+			for (const row of sql.exec(`SELECT cell FROM gc_cell_usage`).toArray()) {
+				const id = typeof row.cell === "string" ? row.cell : "";
+				if (id && !present.has(id)) {
+					sql.exec(`DELETE FROM gc_cell_usage WHERE cell = ?`, id);
+				}
+			}
+			if (sweepStartedMs !== null && Number.isFinite(sweepStartedMs)) {
+				sql.exec(
+					`INSERT INTO kv_meta (key, value) VALUES ('gc:last_sweep_started_ms', ?)
+					 ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+					String(Math.trunc(sweepStartedMs)),
+				);
+			}
+		});
+	}
+
+	/** Upserts measured per-cell R2 lease usage rows into `gc_cell_usage`. */
+	upsertGcCellUsage(rows: CellUsageResult[]): void {
+		if (rows.length === 0) return;
+		const now = Date.now();
+		const sql = this.ctx.storage.sql;
+		this.ctx.storage.transactionSync(() => {
+			for (const row of rows) {
+				if (!row.cell) continue;
+				sql.exec(
+					`INSERT INTO gc_cell_usage (cell, tenant, measured_unix_ms, objects, bytes, kinds_json, updated_at)
+					 VALUES (?, ?, ?, ?, ?, ?, ?)
+					 ON CONFLICT(cell) DO UPDATE SET
+					   tenant = excluded.tenant,
+					   measured_unix_ms = excluded.measured_unix_ms,
+					   objects = excluded.objects,
+					   bytes = excluded.bytes,
+					   kinds_json = excluded.kinds_json,
+					   updated_at = excluded.updated_at`,
+					row.cell,
+					row.tenant || "0",
+					row.measuredUnixMs ?? null,
+					row.objects ?? null,
+					row.bytes ?? null,
+					row.kinds ? JSON.stringify(row.kinds) : null,
+					now,
+				);
+			}
+		});
+	}
+
+	/** Removes a completely collected cell from the cached `gc_cell_usage` table. */
+	deleteGcCellUsage(cellId: string): void {
+		if (!cellId) return;
+		this.ctx.storage.sql.exec(`DELETE FROM gc_cell_usage WHERE cell = ?`, cellId);
+	}
+
+	/**
+	 * Returns cached per-cell GC usage and pause status from SQLite so
+	 * `GET /api/gc/status` responds in milliseconds without scanning R2.
+	 */
+	getGcStatusSnapshot(): {
+		paused: boolean;
+		lastSweepStartedMs: number | null;
+		cells: number;
+		measuredCells: number;
+		totalObjects: number;
+		totalBytes: number;
+		usage: CellUsageResult[];
+	} {
+		const sql = this.ctx.storage.sql;
+		const paused = this.isGcSweepPaused();
+		const sweepRow = sql
+			.exec(`SELECT value FROM kv_meta WHERE key = 'gc:last_sweep_started_ms'`)
+			.toArray()[0];
+		const parsedSweep =
+			typeof sweepRow?.value === "string" && sweepRow.value.length > 0
+				? Number(sweepRow.value)
+				: NaN;
+		const lastSweepStartedMs = Number.isFinite(parsedSweep) ? parsedSweep : null;
+
+		const rows = sql
+			.exec(
+				`SELECT cell, tenant, measured_unix_ms, objects, bytes, kinds_json
+				 FROM gc_cell_usage
+				 ORDER BY cell ASC`,
+			)
+			.toArray();
+
+		const usage: CellUsageResult[] = [];
+		let measuredCells = 0;
+		let totalObjects = 0;
+		let totalBytes = 0;
+		for (const r of rows) {
+			if (typeof r.cell !== "string" || !r.cell) continue;
+			const measuredUnixMs = typeof r.measured_unix_ms === "number" ? r.measured_unix_ms : null;
+			const objects = typeof r.objects === "number" ? r.objects : null;
+			const bytes = typeof r.bytes === "number" ? r.bytes : null;
+			let kinds: CellUsageResult["kinds"] = null;
+			if (typeof r.kinds_json === "string" && r.kinds_json.length > 0) {
+				try {
+					kinds = JSON.parse(r.kinds_json) as CellUsageResult["kinds"];
+				} catch {
+					kinds = null;
+				}
+			}
+			if (objects !== null && bytes !== null) {
+				measuredCells++;
+				totalObjects += objects;
+				totalBytes += bytes;
+			}
+			usage.push({
+				tenant: typeof r.tenant === "string" && r.tenant.length > 0 ? r.tenant : "0",
+				cell: r.cell,
+				measuredUnixMs,
+				objects,
+				bytes,
+				kinds,
+			});
+		}
+		return {
+			paused,
+			lastSweepStartedMs,
+			cells: usage.length,
+			measuredCells,
+			totalObjects,
+			totalBytes,
+			usage,
+		};
 	}
 
 	/**

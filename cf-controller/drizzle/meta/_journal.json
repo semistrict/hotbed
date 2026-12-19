@@ -414,6 +414,13 @@
 			"when": 1797622730450,
 			"tag": "0058_far_malcolm_colcord",
 			"breakpoints": true
+		},
+		{
+			"idx": 59,
+			"version": "6",
+			"when": 1797650634695,
+			"tag": "0059_daffy_madelyne_pryor",
+			"breakpoints": true
 		}
 	]
 }

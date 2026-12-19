@@ -1288,3 +1288,19 @@ export const agentMessages = sqliteTable(
 		index("agent_messages_created").on(t.createdAt),
 	],
 );
+
+/**
+ * Cached per-cell R2 usage recorded by the embedded cladefs bucket collector
+ * during sweeps (`sweepBucket` / `collectCells`) and manual `POST /api/gc/cell/*`
+ * passes, so `GET /api/gc/status` answers from SQLite in milliseconds instead of
+ * scanning thousands of R2 leases per HTTP request.
+ */
+export const gcCellUsage = sqliteTable("gc_cell_usage", {
+	cell: text("cell").primaryKey(),
+	tenant: text("tenant").notNull(),
+	measuredUnixMs: integer("measured_unix_ms"),
+	objects: integer("objects"),
+	bytes: integer("bytes"),
+	kindsJson: text("kinds_json"),
+	updatedAt: integer("updated_at").notNull(),
+});

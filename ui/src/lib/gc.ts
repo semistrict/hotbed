@@ -16,8 +16,10 @@ export interface GcCellUsage {
 }
 
 export interface GcStatusResponse {
-  // Whether the controller's collector reads the bucket (every cell's usage).
+  // Whether the controller's collector reads the bucket.
   healthy: boolean;
+  // Whether scheduled daily sweeps are paused via OrgControllerConfig.gc_sweep_paused.
+  paused?: boolean;
   bucket: string;
   queue: string;
   schedule: string;
@@ -120,10 +122,47 @@ export function summarizeGcKinds(usage: readonly GcCellUsage[]): GcKindSummary[]
   return [...map.values()].sort((a, b) => b.bytes - a.bytes || b.objects - a.objects);
 }
 
-// Returns the next UTC 6-hour cron boundary (`0 */6 * * *`) strictly after `nowMs`.
-export function nextSixHourCronMs(nowMs: number): number {
-  const sixHoursMs = 6 * 3600 * 1000;
-  return (Math.floor(nowMs / sixHoursMs) + 1) * sixHoursMs;
+export const DEFAULT_GC_SCHEDULE = "0 4 * * *";
+
+// Returns the next UTC cron boundary strictly after `nowMs` for daily (`M H * * *`)
+// or N-hour (`M */N * * *`) UTC schedules, defaulting to daily 04:00 UTC.
+export function nextGcCronMs(schedule: string | undefined, nowMs: number): number {
+  const parts = (schedule ?? DEFAULT_GC_SCHEDULE).trim().split(/\s+/);
+  let minute = 0;
+  let hours: number[] = [4];
+  if (parts.length === 5) {
+    const [minPart, hourPart, dom, mon, dow] = parts;
+    if (minPart !== undefined && hourPart !== undefined && dom === "*" && mon === "*" && dow === "*") {
+      const parsedMin = Number(minPart);
+      if (Number.isInteger(parsedMin) && parsedMin >= 0 && parsedMin <= 59) {
+        if (hourPart.startsWith("*/")) {
+          const step = Number(hourPart.slice(2));
+          if (Number.isInteger(step) && step >= 1 && step <= 24) {
+            minute = parsedMin;
+            hours = [];
+            for (let h = 0; h < 24; h += step) hours.push(h);
+          }
+        } else {
+          const parsedHour = Number(hourPart);
+          if (Number.isInteger(parsedHour) && parsedHour >= 0 && parsedHour <= 23) {
+            minute = parsedMin;
+            hours = [parsedHour];
+          }
+        }
+      }
+    }
+  }
+  const d = new Date(nowMs);
+  const year = d.getUTCFullYear();
+  const month = d.getUTCMonth();
+  const day = d.getUTCDate();
+  for (let dayOffset = 0; dayOffset <= 1; dayOffset++) {
+    for (const h of hours) {
+      const candidate = Date.UTC(year, month, day + dayOffset, h, minute, 0, 0);
+      if (candidate > nowMs) return candidate;
+    }
+  }
+  return Date.UTC(year, month, day + 1, hours[0] ?? 4, minute, 0, 0);
 }
 
 export type GcCellSort = "bytes" | "objects" | "unmeasured" | "oldest";
