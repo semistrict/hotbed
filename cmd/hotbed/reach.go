@@ -466,25 +466,11 @@ func (f controllerClient) findCommand(ctx context.Context, d deps, _, id string)
 	return cmd, w, err
 }
 
-// findOwnCommand is findCommand for a call that changes the command: it
-// must be the session's own, so an agent acts on another's run only by
-// naming that session.
-func (f controllerClient) findOwnCommand(ctx context.Context, d deps, session, id string) (*pb.Command, workerClients, error) {
-	cmd, w, err := f.findCommand(ctx, d, session, id)
-	if err != nil {
-		return nil, workerClients{}, err
-	}
-	if cmd.SessionId != session {
-		return nil, workerClients{}, api.Errorf(api.CodeNotFound, "session %s has no command %s", session, id).
-			WithSuggestion(ownerSuggestion(cmd))
-	}
-	return cmd, w, nil
-}
-
-// ownerSuggestion says how to act on a command of another session.
+// ownerSuggestion says how to act on a command of another session (or a
+// session-less command such as a base freshen).
 func ownerSuggestion(cmd *pb.Command) string {
 	if cmd.SessionId == "" {
-		return fmt.Sprintf("%s is a base's freshen, which belongs to no session", cmd.Id)
+		return fmt.Sprintf("%s is a base's freshen, which belongs to no session; omit -s to act on it", cmd.Id)
 	}
 	return fmt.Sprintf("%s is session %s's: pass -s %s to act on it", cmd.Id, cmd.SessionId, cmd.SessionId)
 }

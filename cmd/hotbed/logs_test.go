@@ -106,8 +106,71 @@ func TestACommandReadsByItsIDFromAnySession(t *testing.T) {
 		Suggestion: cmd.Id + " is session own-ox's: pass -s own-ox to act on it"}); *e != want {
 		t.Errorf("stop from other-elk: %+v, want %+v", *e, want)
 	}
+	// Stopping a session-owned command with no bound session tells you which session owns it.
 	c.setenv("HOTBED_SESSION", "")
+	_, eNoSess := c.fails("stop", cmd.Id)
+	if want := cmd.Id + " is session own-ox's: pass -s own-ox to act on it"; eNoSess.Suggestion != want {
+		t.Errorf("stop with no session suggestion = %q, want %q", eNoSess.Suggestion, want)
+	}
 	c.ok(nil, "stop", "-s", "own-ox", cmd.Id)
+}
+
+// Operators can stop a live base freshen (which belongs to no session) via
+// `hotbed stop <id>` whether or not a session is bound, while explicitly
+// passing a mismatched `-s SESSION` still fails with an actionable hint.
+func TestStopBaseFreshenWorksWithAndWithoutBoundSession(t *testing.T) {
+	t.Parallel()
+	c := newCluster(t)
+	c.addProject(upstream(t))
+	c.ok(nil, "step", "set", "-p", "app", "slow", "--every-pull", "--", "echo freshen-start; sleep 300")
+	c.ok(nil, "session", "start", "keen-ox")
+	c.ok(nil, "session", "start", "other-elk")
+
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		c.hotbed("run", "-s", "keen-ox", "-r", "app", "--", "true")
+	}()
+
+	var freshenID string
+	c.eventually("base freshen command running", func() bool {
+		var ls pb.ListCommandsResponse
+		c.ok(&ls, "ps", "--all")
+		for _, cmd := range ls.Commands {
+			if strings.HasPrefix(cmd.Id, "f-") && cmd.SessionId == "" && cmd.State == pb.CommandState_COMMAND_STATE_RUNNING {
+				freshenID = cmd.Id
+				return true
+			}
+		}
+		return false
+	})
+
+	// Explicit wrong -s still refuses with an actionable suggestion to omit -s.
+	_, e := c.fails("stop", "-s", "other-elk", freshenID)
+	if want := (api.Error{
+		Code:       api.CodeNotFound,
+		Message:    "session other-elk has no command " + freshenID,
+		Suggestion: freshenID + " is a base's freshen, which belongs to no session; omit -s to act on it",
+	}); *e != want {
+		t.Fatalf("stop -s other-elk on freshen = %+v, want %+v", *e, want)
+	}
+
+	// Even with another session bound in the environment, omitting -s stops the freshen.
+	c.setenv("HOTBED_SESSION", "other-elk")
+	var stopped pb.Command
+	c.ok(&stopped, "stop", freshenID)
+	if stopped.State != pb.CommandState_COMMAND_STATE_CANCELLED {
+		t.Fatalf("stopped freshen state = %v, want CANCELLED", stopped.State)
+	}
+
+	// Stopping an already-ended freshen without any bound session also succeeds cleanly.
+	c.setenv("HOTBED_SESSION", "")
+	var stoppedAgain pb.Command
+	c.ok(&stoppedAgain, "stop", freshenID)
+	if stoppedAgain.State != pb.CommandState_COMMAND_STATE_CANCELLED {
+		t.Fatalf("repeat stop without session state = %v, want CANCELLED", stoppedAgain.State)
+	}
+	<-runDone
 }
 
 // A failed base build's log remains reachable via `hotbed logs` after the

@@ -619,14 +619,34 @@ type ownCommand struct {
 	Command string `arg:"" help:"The command's ID."`
 }
 
-// locate is the session, the command and its worker.
+// locate resolves the command and its worker, enforcing session ownership for
+// session-owned commands while allowing session-less commands (such as base
+// freshens) to be acted on directly without -s, even when a session is bound.
 func (c ownCommand) locate(ctx context.Context, d deps) (string, *pb.Command, workerClients, error) {
-	session, err := c.sessionFlag.resolve(ctx, d)
+	cmd, w, err := c.findCommand(ctx, d, "", c.Command)
 	if err != nil {
 		return "", nil, workerClients{}, err
 	}
-	cmd, w, err := c.findOwnCommand(ctx, d, session, c.Command)
-	return session, cmd, w, err
+	if cmd.SessionId == "" {
+		if b, found, err := c.sessionFlag.lookupBinding(ctx, d); err == nil && found && b.Source == "flag" {
+			return "", nil, workerClients{}, api.Errorf(api.CodeNotFound, "session %s has no command %s", b.ID, c.Command).
+				WithSuggestion(ownerSuggestion(cmd))
+		}
+		return "", cmd, w, nil
+	}
+	session, err := c.sessionFlag.resolve(ctx, d)
+	if err != nil {
+		if apiErr := api.FromConnect(err); apiErr != nil && apiErr.Code == api.CodeInvalidArgs {
+			return "", nil, workerClients{}, api.Errorf(api.CodeInvalidArgs, "%s", apiErr.Message).
+				WithSuggestion(ownerSuggestion(cmd))
+		}
+		return "", nil, workerClients{}, err
+	}
+	if cmd.SessionId != session {
+		return "", nil, workerClients{}, api.Errorf(api.CodeNotFound, "session %s has no command %s", session, c.Command).
+			WithSuggestion(ownerSuggestion(cmd))
+	}
+	return session, cmd, w, nil
 }
 
 type stopCmd struct {
