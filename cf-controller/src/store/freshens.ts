@@ -7,7 +7,13 @@ import {
 } from "../gen/hotbed/v1/hotbed_pb.ts";
 import { enumName } from "../enums.ts";
 import { str } from "../sql-values.ts";
-import { freshenIdForBase, mergeBaseIntoFreshen, mergeCommandIntoFreshen } from "../freshens.ts";
+import {
+	freshenIdForBase,
+	isNonFreshenBaseEvent,
+	isSyntheticWarmBaseFreshen,
+	mergeBaseIntoFreshen,
+	mergeCommandIntoFreshen,
+} from "../freshens.ts";
 import { KEEP_HISTORY_MS } from "./commands.ts";
 import { marshal, unmarshal, type SqlKernel } from "./kernel.ts";
 
@@ -47,6 +53,9 @@ export class FreshenStore {
 	upsertFromBase(nodeId: string, b: Base, what: string, detail: string, eventAtMs: number): void {
 		const id = freshenIdForBase(nodeId, b);
 		const existing = this.get(id);
+		if (!existing && isNonFreshenBaseEvent(b, what)) {
+			return;
+		}
 		const merged = mergeBaseIntoFreshen(existing, nodeId, b, what, detail, eventAtMs);
 		this.save(merged);
 	}
@@ -74,7 +83,8 @@ export class FreshenStore {
 		return this.sql
 			.exec("SELECT doc FROM base_freshens WHERE base_id = ? ORDER BY created_at DESC", baseId)
 			.toArray()
-			.map((r) => unmarshal(BaseFreshenSchema, str(r.doc)));
+			.map((r) => unmarshal(BaseFreshenSchema, str(r.doc)))
+			.filter((f) => !isSyntheticWarmBaseFreshen(f));
 	}
 
 	list(sinceMs: number): BaseFreshen[] {
@@ -90,7 +100,9 @@ export class FreshenStore {
 						)
 						.toArray()
 				: this.sql.exec("SELECT doc FROM base_freshens ORDER BY created_at DESC").toArray();
-		return rows.map((r) => unmarshal(BaseFreshenSchema, str(r.doc)));
+		return rows
+			.map((r) => unmarshal(BaseFreshenSchema, str(r.doc)))
+			.filter((f) => !isSyntheticWarmBaseFreshen(f));
 	}
 
 	prune(nowMs: number): void {

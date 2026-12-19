@@ -1,7 +1,12 @@
 import { create } from "@bufbuild/protobuf";
 import { describe, expect, it } from "vite-plus/test";
-import { mergeBaseIntoFreshen } from "../src/freshens.ts";
 import {
+	isNonFreshenBaseEvent,
+	isSyntheticWarmBaseFreshen,
+	mergeBaseIntoFreshen,
+} from "../src/freshens.ts";
+import {
+	AppliedStepSchema,
 	BaseSchema,
 	BaseState,
 	FreshenPhaseSchema,
@@ -56,5 +61,45 @@ describe("mergeBaseIntoFreshen", () => {
 		expect(g.state).toBe(FreshenState.FAILED);
 		expect(g.reason).toBe("fork: gone");
 		expect(g.currentPhase).toBe("");
+	});
+
+	it("skips auto-captured and peer-adopted warm base events while keeping real freshens", () => {
+		const captured = create(BaseSchema, {
+			id: "hotbed-vm-cap-hepdyvhe",
+			project: "hotbed",
+			state: BaseState.WARM,
+			createdAt: 1000n,
+			builtAt: 1000n,
+			steps: [create(AppliedStepSchema, { name: "build", hash: "h1", ran: false, ok: true })],
+		});
+		expect(isNonFreshenBaseEvent(captured, "")).toBe(true);
+		expect(isNonFreshenBaseEvent(captured, "warm")).toBe(true);
+		expect(isNonFreshenBaseEvent(captured, "stale")).toBe(true);
+
+		// A previously stored synthetic row from an auto-capture is also filtered out.
+		const synthetic = mergeBaseIntoFreshen(null, "n1", captured, "warm", "", 1000);
+		expect(isSyntheticWarmBaseFreshen(synthetic)).toBe(true);
+
+		// Real freshens with a command, timings, phases, ran steps, or failure are kept.
+		const withCommand = create(BaseSchema, { ...captured, command: "f-hotbed-vm-1-abc" });
+		expect(isNonFreshenBaseEvent(withCommand, "warm")).toBe(false);
+
+		const withRanStep = create(BaseSchema, {
+			...captured,
+			steps: [
+				create(AppliedStepSchema, { name: "build", hash: "h1", ran: true, ok: true, seconds: 5 }),
+			],
+		});
+		expect(isNonFreshenBaseEvent(withRanStep, "warm")).toBe(false);
+		expect(
+			isSyntheticWarmBaseFreshen(mergeBaseIntoFreshen(null, "n1", withRanStep, "warm", "", 1000)),
+		).toBe(false);
+
+		const failedPrep = create(BaseSchema, {
+			...captured,
+			state: BaseState.FAILED,
+			failureReason: "fork failed",
+		});
+		expect(isNonFreshenBaseEvent(failedPrep, "failed")).toBe(false);
 	});
 });

@@ -146,6 +146,46 @@ export function freshenIdForBase(nodeId: string, b: Base): string {
 	return b.command || `base:${nodeId}:${b.id}`;
 }
 
+/**
+ * Returns true for BaseChange events that do not represent a base freshen run
+ * (such as workspace auto-captures or peer-adopted warm bases recorded via
+ * recordWarmCladefsBase, which carry no command, phases, ran steps, or build
+ * timings). Recording them in base_freshens pollutes freshen summaries and
+ * tables with zero-timing `base:<node>:<id>` rows.
+ */
+export function isNonFreshenBaseEvent(b: Base, what: string): boolean {
+	if (b.command) return false;
+	if (what !== "" && what !== "warm" && what !== "stale") return false;
+	if (b.state !== BaseState.WARM && b.state !== BaseState.STALE) return false;
+	return (
+		b.buildSeconds === 0 &&
+		b.prepSeconds === 0 &&
+		b.gitSeconds === 0 &&
+		b.finalizeSeconds === 0 &&
+		b.phases.length === 0 &&
+		!b.steps.some((s) => s.ran)
+	);
+}
+
+/**
+ * Returns true for previously persisted synthetic `base:<node>:<id>` warm rows
+ * produced by auto-captures or peer adoptions before isNonFreshenBaseEvent
+ * filtered them on ingest.
+ */
+export function isSyntheticWarmBaseFreshen(f: BaseFreshen): boolean {
+	return (
+		f.id.startsWith("base:") &&
+		f.state === FreshenState.SUCCEEDED &&
+		f.totalSeconds === 0 &&
+		f.prepSeconds === 0 &&
+		f.runSeconds === 0 &&
+		f.gitSeconds === 0 &&
+		f.finalizeSeconds === 0 &&
+		f.phases.length === 0 &&
+		!f.steps.some((s) => s.ran)
+	);
+}
+
 export function mergeBaseIntoFreshen(
 	existing: BaseFreshen | null,
 	nodeId: string,
