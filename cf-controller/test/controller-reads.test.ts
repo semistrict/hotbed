@@ -6,11 +6,18 @@ import type { ControllerStore } from "../src/store/index.ts";
 import { enumName } from "../src/enums.ts";
 import { create } from "@bufbuild/protobuf";
 import {
+	BaseSchema,
+	BaseState,
+	CheckpointSchema,
 	CladefsCellSchema,
 	CloudflareCredentialSchema,
+	CommandSchema,
+	CommandState,
+	EventSchema,
 	FindingDecision,
 	FindingDecisionSchema,
 	HeartbeatRequestSchema,
+	PushEventsRequestSchema,
 	QuestionState,
 	QuestionStateSchema,
 	RepoSchema,
@@ -19,6 +26,8 @@ import {
 	SharedBaseSchema,
 	StampSchema,
 	WorkerConfigSchema,
+	WorkspaceCaptureSchema,
+	WorkspaceSnapshotSchema,
 } from "../src/gen/hotbed/v1/hotbed_pb.ts";
 
 // SQLite rows read are billed, and the ControllerDO's hot reads run all
@@ -861,6 +870,199 @@ describe("ControllerDO SQLite reads", () => {
 			expect(store.cladefs.basesToRetire("node-1", 9000, 1000)).toEqual([]);
 			store.cladefs.prune(5000 + 8 * 24 * 3600_000);
 			expect(store.cladefs.listPendingDecommissions(0)).toEqual([]);
+		});
+	});
+
+	it("caches worker tokens, node_state heartbeat aggregates, snapshot/capture retires, and active capture cells", async () => {
+		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName(
+			"heartbeat-zero-read-caches",
+		);
+		const hb = create(HeartbeatRequestSchema, { clusterId: "test" });
+
+		await runInDurableObject(stub, (instance: ControllerDO) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			store.fleet.join("node-1", "host-1", "ramon", 1000);
+			store.tokens.putWorkerToken("hash-w1", "node-1", "host-1", 1000);
+			store.nodeState.push(
+				"node-1",
+				create(PushEventsRequestSchema, {
+					clusterId: "test",
+					epoch: "ep-1",
+					checkpoint: create(CheckpointSchema, {
+						seq: 1n,
+						bases: [
+							create(BaseSchema, {
+								id: "b-1",
+								project: "hotbed",
+								runtime: "vm",
+								state: BaseState.BUILDING,
+							}),
+						],
+						commands: [
+							create(CommandSchema, {
+								id: "c-run",
+								sessionId: "",
+								workspaceId: "ws-1",
+								state: CommandState.RUNNING,
+							}),
+							create(CommandSchema, {
+								id: "c-park",
+								sessionId: "",
+								workspaceId: "ws-1",
+								state: CommandState.PAUSED,
+							}),
+						],
+					}),
+				}),
+				1000,
+				new Set(),
+			);
+			store.snapshots.put(
+				create(WorkspaceSnapshotSchema, {
+					id: "snap-1",
+					project: "hotbed",
+					createdAt: 1000n,
+					cell: create(CladefsCellSchema, { tenant: 0n, cell: 5001n, version: 1n }),
+				}),
+			);
+			store.snapshots.markDeleted("snap-1", 1500);
+
+			store.captures.put(
+				create(WorkspaceCaptureSchema, {
+					id: "cap-active",
+					project: "hotbed",
+					createdAt: 1000n,
+					updatedAt: 1000n,
+					cell: create(CladefsCellSchema, { tenant: 0n, cell: 6001n, version: 1n }),
+				}),
+			);
+			store.captures.put(
+				create(WorkspaceCaptureSchema, {
+					id: "cap-del",
+					project: "hotbed",
+					createdAt: 1000n,
+					updatedAt: 1000n,
+					cell: create(CladefsCellSchema, { tenant: 0n, cell: 6002n, version: 1n }),
+				}),
+			);
+			store.captures.markDeleted("cap-del", 1500);
+
+			// Warm caches once.
+			store.fleet.beat("node-1", hb, 2000);
+			store.nodeState.buildingBases("node-1");
+			store.snapshots.deletedCellsToRetire(0n);
+			store.captures.deletedCellsToRetire(0n);
+			store.captures.completeByCell(0n, 9999n);
+		});
+
+		// Steady-state heartbeat reads hit memory with zero SQLite rows read.
+		const cached = await rowsReadBy(stub, (store) => {
+			const wt = store.tokens.findWorkerToken("hash-w1");
+			if (wt) wt.hostname = "mutated";
+			const sample = store.fleet.beat("node-1", hb, 7000);
+			const building = store.nodeState.buildingBases("node-1");
+			if (building[0]) building[0].project = "mutated";
+			const snapRetire = store.snapshots.deletedCellsToRetire(0n);
+			if (snapRetire[0]) snapRetire[0].fencingToken = 999n;
+			const capRetire = store.captures.deletedCellsToRetire(0n);
+			if (capRetire[0]) capRetire[0].fencingToken = 888n;
+			// Checking 25 unrelated held bases while cap-active exists must not hit SQLite.
+			let completedAny = false;
+			for (let i = 0; i < 25; i++) {
+				if (store.captures.completeByCell(0n, BigInt(7000 + i))) completedAny = true;
+			}
+			return {
+				workerHost: store.tokens.findWorkerToken("hash-w1")?.hostname,
+				counts: { running: sample.running, queued: sample.queued, parked: sample.parked },
+				buildingProject: store.nodeState.buildingBases("node-1")[0]?.project,
+				snapCell: snapRetire.map((c) => c.cell),
+				snapTokenUnmutated: store.snapshots.deletedCellsToRetire(0n)[0]?.fencingToken,
+				capCell: capRetire.map((c) => c.cell),
+				capTokenUnmutated: store.captures.deletedCellsToRetire(0n)[0]?.fencingToken,
+				completedAny,
+			};
+		});
+		expect(cached.rowsRead).toBe(0);
+		expect(cached.result).toEqual({
+			workerHost: "host-1",
+			counts: { running: 1, queued: 0, parked: 1 },
+			buildingProject: "hotbed",
+			snapCell: [5001n],
+			snapTokenUnmutated: 0n,
+			capCell: [6002n],
+			capTokenUnmutated: 0n,
+			completedAny: false,
+		});
+
+		// Mutations invalidate every cache immediately.
+		await runInDurableObject(stub, (instance: ControllerDO) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			store.tokens.revokeWorkerTokensForNode("node-1", 8000);
+			expect(store.tokens.findWorkerToken("hash-w1")).toBeNull();
+
+			store.nodeState.push(
+				"node-1",
+				create(PushEventsRequestSchema, {
+					clusterId: "test",
+					epoch: "ep-1",
+					events: [
+						create(EventSchema, {
+							seq: 2n,
+							at: 8000n,
+							change: {
+								case: "base",
+								value: {
+									what: "ready",
+									base: create(BaseSchema, {
+										id: "b-1",
+										project: "hotbed",
+										runtime: "vm",
+										state: BaseState.WARM,
+									}),
+								},
+							},
+						}),
+						create(EventSchema, {
+							seq: 3n,
+							at: 8001n,
+							change: {
+								case: "command",
+								value: {
+									what: "exited",
+									command: create(CommandSchema, {
+										id: "c-run",
+										sessionId: "",
+										workspaceId: "ws-1",
+										state: CommandState.SUCCEEDED,
+									}),
+								},
+							},
+						}),
+					],
+				}),
+				8001,
+				new Set(),
+			);
+			expect(store.nodeState.buildingBases("node-1")).toEqual([]);
+			const afterBeat = store.fleet.beat("node-1", hb, 9000);
+			expect({
+				running: afterBeat.running,
+				queued: afterBeat.queued,
+				parked: afterBeat.parked,
+			}).toEqual({
+				running: 0,
+				queued: 0,
+				parked: 1,
+			});
+
+			store.snapshots.confirmRetired([create(CladefsCellSchema, { tenant: 0n, cell: 5001n })]);
+			expect(store.snapshots.deletedCellsToRetire(0n)).toEqual([]);
+
+			store.captures.confirmRetired([create(CladefsCellSchema, { tenant: 0n, cell: 6002n })]);
+			expect(store.captures.deletedCellsToRetire(0n)).toEqual([]);
+
+			expect(store.captures.completeByCell(0n, 6001n)).toBe(true);
+			expect(store.captures.completeByCell(0n, 6001n)).toBe(false);
 		});
 	});
 });

@@ -11,6 +11,7 @@ import { ErrorCode, hotbedError } from "../errors.ts";
 import { create, clone } from "@bufbuild/protobuf";
 import type { NodeRow } from "../placement.ts";
 import { marshal, unmarshal, optBig, type Row, type SqlKernel } from "./kernel.ts";
+import type { CommandStateCounts } from "./node-state.ts";
 import type { SessionStore } from "./sessions.ts";
 
 export const KEEP_SAMPLES_MS = 25 * 3600_000;
@@ -80,6 +81,7 @@ export class FleetStore {
 	constructor(
 		private readonly sql: SqlKernel,
 		private readonly sessions: SessionStore,
+		private readonly nodeState: { commandStateCounts(nodeId: string): CommandStateCounts },
 		private readonly onNodeRetired?: (nodeId: string) => void,
 	) {}
 
@@ -221,35 +223,10 @@ export class FleetStore {
 			nowMs < lastPersisted ||
 			structuralChange;
 
-		const sample = this.sql.tx(() => {
-			if (!prev && !this.has(nodeId)) {
-				throw hotbedError(ErrorCode.NotJoined, `node ${nodeId} has not joined this cluster`);
-			}
-			if (shouldPersist) {
-				this.sql.exec(
-					"UPDATE nodes SET last_seen = ?, heartbeat = ? WHERE id = ?",
-					nowMs,
-					marshal(HeartbeatRequestSchema, state),
-					nodeId,
-				);
-				this.lastPersistedBeatAt.set(nodeId, nowMs);
-			}
-			const counts = this.sql
-				.exec(
-					`SELECT
-						COALESCE(SUM(CASE WHEN json_extract(doc, '$.state') = 'COMMAND_STATE_RUNNING' THEN 1 ELSE 0 END), 0) AS running,
-						COALESCE(SUM(CASE WHEN json_extract(doc, '$.state') = 'COMMAND_STATE_QUEUED' THEN 1 ELSE 0 END), 0) AS queued,
-						COALESCE(SUM(CASE WHEN json_extract(doc, '$.state') IN ('COMMAND_STATE_PARKED', 'COMMAND_STATE_PAUSED') THEN 1 ELSE 0 END), 0) AS parked
-					 FROM node_state WHERE node_id = ? AND kind = 'command'`,
-					nodeId,
-				)
-				.one();
+		const buildSample = (counts: CommandStateCounts): SampleRow => {
 			const mb = Number(h.resources?.memoryBytes ?? 0n);
 			const memFrac = mb > 0 ? Number(h.usage?.memoryUsedBytes ?? 0n) / mb : 0;
 			const os = h.objectStore;
-			for (const session of h.activeSessions) {
-				this.sessions.touch(session, nowMs);
-			}
 			return {
 				node: nodeId,
 				t: nowMs,
@@ -258,9 +235,9 @@ export class FleetStore {
 				psi: h.usage?.memoryPressure ?? 0,
 				cpuPsi: h.usage?.cpuPressure ?? 0,
 				holding: Boolean(h.admission?.holding),
-				running: num(counts.running),
-				queued: num(counts.queued),
-				parked: num(counts.parked),
+				running: counts.running,
+				queued: counts.queued,
+				parked: counts.parked,
 				oom: Number(h.oomKills),
 				r2Up: Number(os?.uploadedBytes ?? 0n),
 				r2Down: Number(os?.downloadedBytes ?? 0n),
@@ -273,7 +250,32 @@ export class FleetStore {
 				peerGivenBytes: Number(os?.peerGivenBytes ?? 0n),
 				peerServedBytes: Number(os?.peerServedBytes ?? 0n),
 			};
-		});
+		};
+
+		let counts: CommandStateCounts;
+		if (prev && !shouldPersist && h.activeSessions.length === 0) {
+			counts = this.nodeState.commandStateCounts(nodeId);
+		} else {
+			counts = this.sql.tx(() => {
+				if (!prev && !this.has(nodeId)) {
+					throw hotbedError(ErrorCode.NotJoined, `node ${nodeId} has not joined this cluster`);
+				}
+				if (shouldPersist) {
+					this.sql.exec(
+						"UPDATE nodes SET last_seen = ?, heartbeat = ? WHERE id = ?",
+						nowMs,
+						marshal(HeartbeatRequestSchema, state),
+						nodeId,
+					);
+					this.lastPersistedBeatAt.set(nodeId, nowMs);
+				}
+				for (const session of h.activeSessions) {
+					this.sessions.touch(session, nowMs);
+				}
+				return this.nodeState.commandStateCounts(nodeId);
+			});
+		}
+		const sample = buildSample(counts);
 		this.liveBeats.set(nodeId, { lastSeen: BigInt(nowMs), hb: state });
 		if (prev) {
 			prev.node.lastSeen = BigInt(nowMs);

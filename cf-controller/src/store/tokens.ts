@@ -5,23 +5,38 @@ import type { MetaStore } from "./meta.ts";
 
 /** What admits callers: worker, join and API tokens (by hash), sign-up codes and the users they approved. */
 export class TokenStore {
+	/**
+	 * Cached active worker tokens (positive hits only so bogus tokens cannot grow
+	 * memory). TokenStore is the sole writer of worker_tokens in ControllerDO;
+	 * caching avoids a SQLite lookup on every worker heartbeat and event push.
+	 */
+	private readonly workerTokenCache = new Map<string, { nodeId: string; hostname: string }>();
+
 	constructor(
 		private readonly sql: SqlKernel,
 		private readonly meta: MetaStore,
 	) {}
 
 	putWorkerToken(tokenHash: string, nodeId: string, hostname: string, nowMs: number): void {
-		this.sql.db
-			.insert(dbSchema.workerTokens)
-			.values({ tokenHash, nodeId, hostname, createdAt: nowMs, revokedAt: null })
-			.onConflictDoUpdate({
-				target: dbSchema.workerTokens.tokenHash,
-				set: { nodeId, hostname, revokedAt: null },
-			})
-			.run();
+		try {
+			this.sql.db
+				.insert(dbSchema.workerTokens)
+				.values({ tokenHash, nodeId, hostname, createdAt: nowMs, revokedAt: null })
+				.onConflictDoUpdate({
+					target: dbSchema.workerTokens.tokenHash,
+					set: { nodeId, hostname, revokedAt: null },
+				})
+				.run();
+			this.workerTokenCache.set(tokenHash, { nodeId, hostname });
+		} catch (err) {
+			this.workerTokenCache.delete(tokenHash);
+			throw err;
+		}
 	}
 
 	findWorkerToken(tokenHash: string): { nodeId: string; hostname: string } | null {
+		const cached = this.workerTokenCache.get(tokenHash);
+		if (cached) return { ...cached };
 		const row = this.sql.db
 			.select({
 				nodeId: dbSchema.workerTokens.nodeId,
@@ -32,15 +47,25 @@ export class TokenStore {
 			.where(eq(dbSchema.workerTokens.tokenHash, tokenHash))
 			.get();
 		if (!row || row.revokedAt !== null) return null;
-		return { nodeId: row.nodeId, hostname: row.hostname };
+		const hit = { nodeId: row.nodeId, hostname: row.hostname };
+		this.workerTokenCache.set(tokenHash, hit);
+		return { ...hit };
 	}
 
 	revokeWorkerTokensForNode(nodeId: string, nowMs: number): void {
-		this.sql.db
-			.update(dbSchema.workerTokens)
-			.set({ revokedAt: nowMs })
-			.where(eq(dbSchema.workerTokens.nodeId, nodeId))
-			.run();
+		try {
+			this.sql.db
+				.update(dbSchema.workerTokens)
+				.set({ revokedAt: nowMs })
+				.where(eq(dbSchema.workerTokens.nodeId, nodeId))
+				.run();
+		} finally {
+			for (const [hash, entry] of this.workerTokenCache) {
+				if (entry.nodeId === nodeId) {
+					this.workerTokenCache.delete(hash);
+				}
+			}
+		}
 	}
 
 	putJoinToken(row: {

@@ -26,7 +26,7 @@ import {
 	type PushEventsRequest,
 } from "../gen/hotbed/v1/hotbed_pb.ts";
 import { enumFromWord } from "../enums.ts";
-import { big, str } from "../sql-values.ts";
+import { big, num, str } from "../sql-values.ts";
 import { ErrorCode, hotbedError } from "../errors.ts";
 import { isCommandLive } from "../wakeups.ts";
 import { create, clone } from "@bufbuild/protobuf";
@@ -44,6 +44,12 @@ export interface NodeStateView {
 	workspaces: Workspace[];
 	commands: Command[];
 	projectSteps: ProjectSteps[];
+}
+
+export interface CommandStateCounts {
+	running: number;
+	queued: number;
+	parked: number;
 }
 
 export interface FeedEventRecord {
@@ -148,6 +154,14 @@ function workspaceUpdateEvent(
 
 /** node_state: each node's bases, workspaces and commands as its event stream and checkpoints report them. */
 export class NodeStateStore {
+	/**
+	 * Cached per-node building bases and live command state counts.
+	 * NodeStateStore is the sole writer of kind='base' and kind='command' rows in
+	 * node_state, so caching eliminates two per-heartbeat SQLite json_extract scans.
+	 */
+	private readonly buildingBasesCache = new Map<string, Base[]>();
+	private readonly commandCountsCache = new Map<string, CommandStateCounts>();
+
 	constructor(
 		private readonly sql: SqlKernel,
 		private readonly commands: CommandStore,
@@ -156,6 +170,12 @@ export class NodeStateStore {
 		private readonly workspaces: WorkspaceStore,
 		private readonly captures?: CaptureStore,
 	) {}
+
+	/** Drops per-node caches when a worker is retired. */
+	invalidateNode(nodeId: string): void {
+		this.buildingBasesCache.delete(nodeId);
+		this.commandCountsCache.delete(nodeId);
+	}
 
 	push(nodeId: string, req: PushEventsRequest, nowMs: number, creating: Set<string>): PushResult {
 		return this.sql.tx(() => {
@@ -480,6 +500,8 @@ export class NodeStateStore {
 			}
 		}
 
+		this.buildingBasesCache.delete(nodeId);
+		this.commandCountsCache.delete(nodeId);
 		this.sql.exec("DELETE FROM node_state WHERE node_id = ?", nodeId);
 		for (const b of cp.bases) {
 			this.putState(nodeId, "base", b.id, marshal(BaseSchema, b));
@@ -511,22 +533,32 @@ export class NodeStateStore {
 	}
 
 	private putState(nodeId: string, kind: string, id: string, doc: string): void {
-		this.sql.exec(
-			"INSERT INTO node_state (node_id, kind, id, doc) VALUES (?, ?, ?, ?) ON CONFLICT (node_id, kind, id) DO UPDATE SET doc = excluded.doc",
-			nodeId,
-			kind,
-			id,
-			doc,
-		);
+		try {
+			this.sql.exec(
+				"INSERT INTO node_state (node_id, kind, id, doc) VALUES (?, ?, ?, ?) ON CONFLICT (node_id, kind, id) DO UPDATE SET doc = excluded.doc",
+				nodeId,
+				kind,
+				id,
+				doc,
+			);
+		} finally {
+			if (kind === "base") this.buildingBasesCache.delete(nodeId);
+			else if (kind === "command") this.commandCountsCache.delete(nodeId);
+		}
 	}
 
 	private dropState(nodeId: string, kind: string, id: string): void {
-		this.sql.exec(
-			"DELETE FROM node_state WHERE node_id = ? AND kind = ? AND id = ?",
-			nodeId,
-			kind,
-			id,
-		);
+		try {
+			this.sql.exec(
+				"DELETE FROM node_state WHERE node_id = ? AND kind = ? AND id = ?",
+				nodeId,
+				kind,
+				id,
+			);
+		} finally {
+			if (kind === "base") this.buildingBasesCache.delete(nodeId);
+			else if (kind === "command") this.commandCountsCache.delete(nodeId);
+		}
 	}
 
 	view(nodeId: string): NodeStateView {
@@ -541,20 +573,52 @@ export class NodeStateStore {
 	}
 
 	/**
-	 * Bases currently in BASE_STATE_BUILDING on nodeId, reading only kind='base'
-	 * rows so every-5s heartbeats never scan workspaces, commands, or project_steps.
+	 * Bases currently in BASE_STATE_BUILDING on nodeId, cached per node and
+	 * invalidated whenever a base row on nodeId changes.
 	 */
 	buildingBases(nodeId: string): Base[] {
-		return this.sql
-			.exec(
-				`SELECT doc FROM node_state
-				 WHERE node_id = ? AND kind = 'base'
-				   AND json_extract(doc, '$.state') = 'BASE_STATE_BUILDING'
-				 ORDER BY id`,
-				nodeId,
-			)
-			.toArray()
-			.map((r) => unmarshal(BaseSchema, str(r.doc)));
+		let cached = this.buildingBasesCache.get(nodeId);
+		if (cached === undefined) {
+			cached = this.sql
+				.exec(
+					`SELECT doc FROM node_state
+					 WHERE node_id = ? AND kind = 'base'
+					   AND json_extract(doc, '$.state') = 'BASE_STATE_BUILDING'
+					 ORDER BY id`,
+					nodeId,
+				)
+				.toArray()
+				.map((r) => unmarshal(BaseSchema, str(r.doc)));
+			this.buildingBasesCache.set(nodeId, cached);
+		}
+		return cached.map((b) => clone(BaseSchema, b));
+	}
+
+	/**
+	 * Live command state counts (running, queued, parked) on nodeId, cached per
+	 * node and invalidated whenever a command row on nodeId changes.
+	 */
+	commandStateCounts(nodeId: string): CommandStateCounts {
+		let cached = this.commandCountsCache.get(nodeId);
+		if (cached === undefined) {
+			const counts = this.sql
+				.exec(
+					`SELECT
+						COALESCE(SUM(CASE WHEN json_extract(doc, '$.state') = 'COMMAND_STATE_RUNNING' THEN 1 ELSE 0 END), 0) AS running,
+						COALESCE(SUM(CASE WHEN json_extract(doc, '$.state') = 'COMMAND_STATE_QUEUED' THEN 1 ELSE 0 END), 0) AS queued,
+						COALESCE(SUM(CASE WHEN json_extract(doc, '$.state') IN ('COMMAND_STATE_PARKED', 'COMMAND_STATE_PAUSED') THEN 1 ELSE 0 END), 0) AS parked
+					 FROM node_state WHERE node_id = ? AND kind = 'command'`,
+					nodeId,
+				)
+				.one();
+			cached = {
+				running: num(counts.running),
+				queued: num(counts.queued),
+				parked: num(counts.parked),
+			};
+			this.commandCountsCache.set(nodeId, cached);
+		}
+		return { ...cached };
 	}
 
 	allViews(): Map<string, NodeStateView> {

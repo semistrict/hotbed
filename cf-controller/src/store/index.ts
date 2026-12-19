@@ -87,9 +87,6 @@ export class ControllerStore {
 		this.sessions = new SessionStore(sql, this.projects, this.workspaces);
 		this.freshens = new FreshenStore(sql);
 		this.commands = new CommandStore(sql, this.freshens);
-		this.fleet = new FleetStore(sql, this.sessions, (nodeId) =>
-			this.cladefs.invalidateNode(nodeId),
-		);
 		this.captures = new CaptureStore(sql);
 		this.nodeState = new NodeStateStore(
 			sql,
@@ -99,6 +96,10 @@ export class ControllerStore {
 			this.workspaces,
 			this.captures,
 		);
+		this.fleet = new FleetStore(sql, this.sessions, this.nodeState, (nodeId) => {
+			this.cladefs.invalidateNode(nodeId);
+			this.nodeState.invalidateNode(nodeId);
+		});
 		this.schedules = new ScheduleStore(sql, this.projects);
 		this.questions = new QuestionStore(sql, this.projects, this.sessions);
 		this.reviews = new ReviewStore(sql, this.projects, this.sessions);

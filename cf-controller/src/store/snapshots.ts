@@ -1,4 +1,6 @@
+import { clone } from "@bufbuild/protobuf";
 import {
+	CladefsCellSchema,
 	WorkspaceSnapshotSchema,
 	type CladefsCell,
 	type WorkspaceSnapshot,
@@ -8,6 +10,9 @@ import { marshal, unmarshal, type SqlKernel } from "./kernel.ts";
 
 /** Durable workspace-level CladeFS snapshots, independent of project shared bases. */
 export class SnapshotStore {
+	/** Cached deleted snapshot cells awaiting worker retirement to avoid per-heartbeat SQLite probes. */
+	private deletedCellsCache: CladefsCell[] | null = null;
+
 	constructor(private readonly sql: SqlKernel) {}
 
 	put(snap: WorkspaceSnapshot): void {
@@ -15,8 +20,9 @@ export class SnapshotStore {
 		if (!snap.id || !cell || cell.cell === 0n || cell.version === 0n) {
 			throw new Error("snapshot must include an id and a versioned CladefsCell");
 		}
-		this.sql.exec(
-			`INSERT INTO workspace_snapshots (
+		try {
+			this.sql.exec(
+				`INSERT INTO workspace_snapshots (
 				id, name, project, workspace_id, session_id, node_id,
 				tenant, cell, version, arch, runtime, created_at, deleted_at, doc
 			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
@@ -34,20 +40,23 @@ export class SnapshotStore {
 				created_at = excluded.created_at,
 				deleted_at = NULL,
 				doc = excluded.doc`,
-			snap.id,
-			snap.name ?? "",
-			snap.project ?? "",
-			snap.workspaceId ?? "",
-			snap.sessionId ?? "",
-			snap.nodeId ?? "",
-			cell.tenant.toString(),
-			cell.cell.toString(),
-			cell.version.toString(),
-			snap.arch || cell.arch || "",
-			snap.runtime ?? "",
-			Number(snap.createdAt),
-			marshal(WorkspaceSnapshotSchema, snap),
-		);
+				snap.id,
+				snap.name ?? "",
+				snap.project ?? "",
+				snap.workspaceId ?? "",
+				snap.sessionId ?? "",
+				snap.nodeId ?? "",
+				cell.tenant.toString(),
+				cell.cell.toString(),
+				cell.version.toString(),
+				snap.arch || cell.arch || "",
+				snap.runtime ?? "",
+				Number(snap.createdAt),
+				marshal(WorkspaceSnapshotSchema, snap),
+			);
+		} finally {
+			this.deletedCellsCache = null;
+		}
 	}
 
 	get(id: string): WorkspaceSnapshot | null {
@@ -88,42 +97,51 @@ export class SnapshotStore {
 			nowMs,
 			id,
 		);
+		if (cur.rowsWritten > 0) this.deletedCellsCache = null;
 		return cur.rowsWritten > 0;
 	}
 
 	remove(id: string): boolean {
 		const cur = this.sql.exec("DELETE FROM workspace_snapshots WHERE id = ?", id);
+		if (cur.rowsWritten > 0) this.deletedCellsCache = null;
 		return cur.rowsWritten > 0;
 	}
 
 	deletedCellsToRetire(allowedTenant: bigint | null | undefined): CladefsCell[] {
-		const conds = ["deleted_at IS NOT NULL"];
-		const params: SqlStorageValue[] = [];
-		if (allowedTenant !== undefined && allowedTenant !== null) {
-			conds.push("tenant = ?");
-			params.push(allowedTenant.toString());
+		if (this.deletedCellsCache === null) {
+			this.deletedCellsCache = this.sql
+				.exec(
+					"SELECT doc FROM workspace_snapshots INDEXED BY workspace_snapshots_deleted WHERE deleted_at IS NOT NULL",
+				)
+				.toArray()
+				.map((r) => unmarshal(WorkspaceSnapshotSchema, str(r.doc)).cell)
+				.filter((c): c is CladefsCell => c !== undefined);
 		}
-		return this.sql
-			.exec(
-				`SELECT doc FROM workspace_snapshots INDEXED BY workspace_snapshots_deleted WHERE ${conds.join(" AND ")}`,
-				...params,
-			)
-			.toArray()
-			.map((r) => unmarshal(WorkspaceSnapshotSchema, str(r.doc)).cell)
-			.filter((c): c is CladefsCell => c !== undefined);
+		const matched: CladefsCell[] = [];
+		for (const c of this.deletedCellsCache) {
+			if (allowedTenant !== undefined && allowedTenant !== null && c.tenant !== allowedTenant) {
+				continue;
+			}
+			matched.push(clone(CladefsCellSchema, c));
+		}
+		return matched;
 	}
 
 	confirmRetired(retired: CladefsCell[]): void {
 		if (retired.length === 0) return;
-		this.sql.tx(() => {
-			for (const c of retired) {
-				if (c.cell === 0n) continue;
-				this.sql.exec(
-					"DELETE FROM workspace_snapshots WHERE deleted_at IS NOT NULL AND tenant = ? AND cell = ?",
-					c.tenant.toString(),
-					c.cell.toString(),
-				);
-			}
-		});
+		try {
+			this.sql.tx(() => {
+				for (const c of retired) {
+					if (c.cell === 0n) continue;
+					this.sql.exec(
+						"DELETE FROM workspace_snapshots WHERE deleted_at IS NOT NULL AND tenant = ? AND cell = ?",
+						c.tenant.toString(),
+						c.cell.toString(),
+					);
+				}
+			});
+		} finally {
+			this.deletedCellsCache = null;
+		}
 	}
 }
