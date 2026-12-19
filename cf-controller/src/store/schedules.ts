@@ -100,14 +100,15 @@ export class ScheduleStore {
 	}
 
 	list(project: string): ScheduledCommand[] {
+		const where = project ? "WHERE p.name = ?" : "";
+		const params = project ? [project] : [];
 		return this.sql
 			.exec(
 				`SELECT s.doc, s.next_at, p.name AS project
 				 FROM schedules s JOIN projects p ON p.id = s.project_id
-				 WHERE (? = '' OR p.name = ?)
+				 ${where}
 				 ORDER BY s.name`,
-				project,
-				project,
+				...params,
 			)
 			.toArray()
 			.map((r) => {
@@ -208,6 +209,8 @@ export class ScheduleStore {
 
 	recentRuns(project: string, perSchedule: number): Map<string, ScheduledRun[]> {
 		const out = new Map<string, ScheduledRun[]>();
+		const where = project ? "WHERE p.name = ?" : "";
+		const params: unknown[] = project ? [project, perSchedule] : [perSchedule];
 		const rows = this.sql
 			.exec(
 				`SELECT r.id, r.schedule, r.doc FROM (
@@ -216,11 +219,9 @@ export class ScheduleStore {
 					FROM schedule_runs sr
 					JOIN schedules s ON s.name = sr.schedule
 					JOIN projects p ON p.id = s.project_id
-					WHERE (? = '' OR p.name = ?)
+					${where}
 				) r WHERE r.rn <= ? ORDER BY r.schedule, r.id DESC`,
-				project,
-				project,
-				perSchedule,
+				...params,
 			)
 			.toArray();
 		for (const row of rows) {

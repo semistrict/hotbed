@@ -35,28 +35,29 @@ export class DaemonLogStore {
 
 	summary(host: string, nowMs: number): DaemonLogSource {
 		const since = nowMs - 24 * 3600_000;
-		const row = this.sql
+		// Range-scan only the last 24h via daemon_logs_at instead of scanning
+		// all 14 days of daemon_logs, and read MAX(at) via a single index seek.
+		const counts = this.sql
 			.exec(
 				`SELECT
-					SUM(CASE WHEN level = ? AND at >= ? THEN 1 ELSE 0 END) AS errs,
-					SUM(CASE WHEN level = ? AND at >= ? THEN 1 ELSE 0 END) AS warns,
-					MAX(at) AS last_at,
-					COUNT(*) AS cnt
-				FROM daemon_logs`,
+					SUM(CASE WHEN level = ? THEN 1 ELSE 0 END) AS errs,
+					SUM(CASE WHEN level = ? THEN 1 ELSE 0 END) AS warns
+				FROM daemon_logs
+				WHERE at >= ?`,
 				DaemonLogLevel.ERROR,
-				since,
 				DaemonLogLevel.WARN,
 				since,
 			)
 			.one();
+		const lastRow = this.sql.exec("SELECT MAX(at) AS last_at FROM daemon_logs").one();
 		return create(DaemonLogSourceSchema, {
 			source: "controller",
 			role: "controller",
 			host,
 			reachable: true,
-			errors24h: num(row.errs),
-			warns24h: num(row.warns),
-			lastAt: big(row.last_at ?? 0),
+			errors24h: num(counts.errs),
+			warns24h: num(counts.warns),
+			lastAt: big(lastRow.last_at ?? 0),
 			files: 1,
 			maxAgeDays: 14,
 		});

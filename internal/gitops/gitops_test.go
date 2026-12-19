@@ -1298,4 +1298,26 @@ func TestHasCommitDoesNotLazyFetchInPartialClone(t *testing.T) {
 	if _, err := pg.Run(t.Context(), "--no-lazy-fetch", "cat-file", "-e", c2+"^{commit}"); err == nil {
 		t.Fatalf("c2 was fetched into partial clone by hasCommit")
 	}
+
+	// Now create a third commit c3 whose bundle has prerequisite c2 (which is
+	// missing from partial, though reachable on origin). fetchBundleCommit must
+	// fail fast without silently lazy-fetching c2 from origin.
+	write(t, filepath.Join(work, "a.txt"), "three\n")
+	git(t, work, "add", ".")
+	git(t, work, "commit", "-q", "-m", "three")
+	c3 := git(t, work, "rev-parse", "HEAD")
+	bundlePath := filepath.Join(root, "c2-to-c3.bundle")
+	var buf bytes.Buffer
+	if err := bundle(t.Context(), Git{Dir: work}, c3, c2, &buf); err != nil {
+		t.Fatalf("bundle(c3, c2): %v", err)
+	}
+	if err := os.WriteFile(bundlePath, buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := fetchBundleCommit(t.Context(), pg, bundlePath, c3); err == nil {
+		t.Fatalf("fetchBundleCommit succeeded despite missing prerequisite c2 (lazy-fetched from promisor remote!)")
+	}
+	if _, err := pg.Run(t.Context(), "--no-lazy-fetch", "cat-file", "-e", c2+"^{commit}"); err == nil {
+		t.Fatalf("c2 was lazy-fetched into partial clone by fetchBundleCommit")
+	}
 }

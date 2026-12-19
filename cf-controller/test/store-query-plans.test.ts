@@ -68,6 +68,15 @@ describe("ControllerStore SQLite query plans and batched review counts", () => {
 					"QUESTION_STATE_OPEN",
 					"hotbed",
 				),
+				daemonLogsSummary24h: planOf(
+					`SELECT SUM(CASE WHEN level = ? THEN 1 ELSE 0 END) AS errs,
+					        SUM(CASE WHEN level = ? THEN 1 ELSE 0 END) AS warns
+					 FROM daemon_logs WHERE at >= ?`,
+					4,
+					3,
+					1000,
+				),
+				daemonLogsMaxAt: planOf("SELECT MAX(at) AS last_at FROM daemon_logs"),
 			};
 		});
 
@@ -77,6 +86,8 @@ describe("ControllerStore SQLite query plans and batched review counts", () => {
 		expect(plans.sessionsByThread).toContain("sessions_t3code_thread_id");
 		expect(plans.reviewsByProject).toContain("reviews_project");
 		expect(plans.questionsByProject).toContain("questions_project");
+		expect(plans.daemonLogsSummary24h).toContain("daemon_logs_at");
+		expect(plans.daemonLogsMaxAt).toContain("daemon_logs_at");
 	});
 
 	it("ReviewStore.list batched counts match ReviewStore.get across single- and multi-reviewer reviews", async () => {

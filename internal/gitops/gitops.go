@@ -1279,7 +1279,7 @@ func ApplyWithTimings(ctx context.Context, g Git, bundle, commit, base string, s
 	gitDir := clearStaleGitLocks(ctx, g)
 	timings.PacksBefore, _ = countPackFiles(gitDir)
 
-	prevHead, _ := g.Run(ctx, "rev-parse", "--verify", "--quiet", "HEAD")
+	prevHead, _ := g.Run(ctx, "--no-lazy-fetch", "rev-parse", "--verify", "--quiet", "HEAD")
 
 	// Fetch the top-level bundle and confirm its SyncRef resolves to commit
 	// before mutating the checkout or any submodules.
@@ -1348,9 +1348,9 @@ func ApplyWithTimings(ctx context.Context, g Git, bundle, commit, base string, s
 	var names []string
 	var err error
 	if diffFrom != "" {
-		names, err = g.Lines(ctx, "diff", "--name-only", diffFrom, commit, "--")
+		names, err = g.Lines(ctx, "--no-lazy-fetch", "diff", "--name-only", diffFrom, commit, "--")
 	} else {
-		names, err = g.Lines(ctx, "ls-tree", "-r", "--name-only", commit, "--")
+		names, err = g.Lines(ctx, "--no-lazy-fetch", "ls-tree", "-r", "--name-only", commit, "--")
 	}
 	timings.Diff = time.Since(diffStart)
 	if err != nil {
@@ -1736,7 +1736,10 @@ func fetchBundleCommit(ctx context.Context, g Git, bundle, commit string) error 
 	if err := validateBundlePath(bundle); err != nil {
 		return fmt.Errorf("invalid bundle: %w", err)
 	}
-	lines, err := g.Lines(ctx, "bundle", "unbundle", "--", bundle)
+	// --no-lazy-fetch keeps bundle unbundling strictly offline inside guestd:
+	// sync bundles are self-contained, so a missing prerequisite in a partial
+	// clone must fail fast rather than hanging on a promisor fetch from origin.
+	lines, err := g.Lines(ctx, "--no-lazy-fetch", "bundle", "unbundle", "--", bundle)
 	if err != nil {
 		return err
 	}
@@ -1754,7 +1757,7 @@ func fetchBundleCommit(ctx context.Context, g Git, bundle, commit string) error 
 	if err := ValidateSHA(refOID); err != nil {
 		return fmt.Errorf("bundle %s has invalid OID for %s: %w", bundle, SyncRef, err)
 	}
-	got, err := g.Run(ctx, "rev-parse", "--verify", "--quiet", refOID+"^{commit}")
+	got, err := g.Run(ctx, "--no-lazy-fetch", "rev-parse", "--verify", "--quiet", refOID+"^{commit}")
 	if err != nil {
 		return fmt.Errorf("bundle %s did not unbundle commit for %s: %w", bundle, SyncRef, err)
 	}
