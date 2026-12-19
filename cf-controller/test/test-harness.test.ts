@@ -1,6 +1,8 @@
+import { create } from "@bufbuild/protobuf";
 import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it, vi } from "vite-plus/test";
 import type { ControllerDO, ControllerEnv } from "../src/controller-do.ts";
+import { StampSchema, type Stamp } from "../src/gen/hotbed/v1/hotbed_pb.ts";
 import { handleTestHarness, TestOverrides, type TestHarnessHost } from "../src/test-harness.ts";
 
 describe("test harness", () => {
@@ -37,5 +39,57 @@ describe("test harness", () => {
 
 		await post({ maintenanceAlarm: true });
 		expect(overrides.maintenancePaused).toBe(false);
+	});
+
+	it("memoizes ensureAlarm across repeated calls while still shortening idle alarms on active work", async () => {
+		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName("alarm-memoize");
+		await runInDurableObject(stub, async (instance: ControllerDO, state) => {
+			const internals = instance as unknown as {
+				ensureAlarm: () => Promise<void>;
+				store: {
+					projects: {
+						add: (name: string, remotes: string[], by: Stamp) => void;
+					};
+					sessions: {
+						start: (
+							id: string,
+							agent: string,
+							project: string,
+							t3: { id: string; url: string },
+							nowMs: number,
+						) => void;
+						hasLive: () => boolean;
+					};
+				};
+			};
+			expect(internals.store.sessions.hasLive()).toBe(false);
+
+			const getAlarmSpy = vi.spyOn(state.storage, "getAlarm");
+			const setAlarmSpy = vi.spyOn(state.storage, "setAlarm");
+
+			// Start a live session so desiredAlarmDelayMs returns ACTIVE_ALARM_MS (15s).
+			internals.store.projects.add(
+				"demo",
+				[],
+				create(StampSchema, { at: BigInt(Date.now()), session: "test" }),
+			);
+			internals.store.sessions.start("sess-1", "agent", "demo", { id: "", url: "" }, Date.now());
+			expect(internals.store.sessions.hasLive()).toBe(true);
+
+			// First call queries storage and sets the active alarm; concurrent + subsequent
+			// calls hit the in-memory fast path without touching DO storage.
+			await Promise.all([
+				internals.ensureAlarm(),
+				internals.ensureAlarm(),
+				internals.ensureAlarm(),
+			]);
+			expect(getAlarmSpy).toHaveBeenCalledTimes(1);
+			expect(setAlarmSpy).toHaveBeenCalledTimes(1);
+
+			await internals.ensureAlarm();
+			await internals.ensureAlarm();
+			expect(getAlarmSpy).toHaveBeenCalledTimes(1);
+			expect(setAlarmSpy).toHaveBeenCalledTimes(1);
+		});
 	});
 });

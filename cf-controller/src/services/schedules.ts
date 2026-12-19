@@ -239,7 +239,7 @@ export function createScheduleService(
 			key: string;
 			abort: AbortController;
 		}> = [];
-		for (const sc of ctrl.store.schedules.list("")) {
+		for (const sc of ctrl.store.schedules.listDue(nowMs)) {
 			if (sc.paused || sc.nextAt === undefined) continue;
 			const first = Number(sc.nextAt);
 			if (nowMs < first) continue;

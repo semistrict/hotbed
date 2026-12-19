@@ -74,6 +74,31 @@ export class ScheduleStore {
 		return sc;
 	}
 
+	hasActive(): boolean {
+		return (
+			this.sql.exec("SELECT 1 FROM schedules WHERE next_at IS NOT NULL LIMIT 1").toArray().length >
+			0
+		);
+	}
+
+	listDue(nowMs: number): ScheduledCommand[] {
+		return this.sql
+			.exec(
+				`SELECT s.doc, s.next_at, p.name AS project
+				 FROM schedules s JOIN projects p ON p.id = s.project_id
+				 WHERE s.next_at IS NOT NULL AND s.next_at <= ?
+				 ORDER BY s.name`,
+				nowMs,
+			)
+			.toArray()
+			.map((r) => {
+				const sc = unmarshal(ScheduledCommandSchema, str(r.doc));
+				sc.project = str(r.project);
+				sc.nextAt = optBig(r.next_at);
+				return sc;
+			});
+	}
+
 	list(project: string): ScheduledCommand[] {
 		return this.sql
 			.exec(

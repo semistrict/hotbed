@@ -34,6 +34,12 @@ export class SessionStore {
 		private readonly workspaces: WorkspaceStore,
 	) {}
 
+	hasLive(): boolean {
+		return (
+			this.sql.exec("SELECT 1 FROM sessions WHERE ended_at IS NULL LIMIT 1").toArray().length > 0
+		);
+	}
+
 	liveByProject(): Map<string, number> {
 		const out = new Map<string, number>();
 		for (const r of this.sql

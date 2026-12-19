@@ -190,6 +190,41 @@ const JOIN_TOKEN_PATHS = new Set([
 
 const ACTIVE_ALARM_MS = 15_000;
 const IDLE_ALARM_MS = 60_000;
+const SLOW_MAINTENANCE_STEP_MS = 2_000;
+const SLOW_MAINTENANCE_TOTAL_MS = 5_000;
+const SLOW_CONTROLLER_RPC_MS = 5_000;
+// Streaming, long-poll, and worker-relayed blocking RPCs that legitimately stay
+// open past SLOW_CONTROLLER_RPC_MS and should not trigger slow-RPC warnings.
+const SLOW_RPC_EXEMPT_PATHS = new Set<string>([
+	"/hotbed.v1.SessionService/WatchSession",
+	"/hotbed.v1.SessionService/Poll",
+	"/hotbed.v1.BoardService/ListBoardEvents",
+	"/hotbed.v1.WorkspaceService/CreateWorkspace",
+	"/hotbed.v1.WorkspaceService/WatchWorkspace",
+	"/hotbed.v1.WorkspaceService/Sync",
+	"/hotbed.v1.WorkspaceService/DownloadFiles",
+	"/hotbed.v1.WorkspaceService/RunCommand",
+	"/hotbed.v1.WorkspaceService/StopCommand",
+	"/hotbed.v1.WorkspaceService/ReleaseWorkspace",
+	"/hotbed.v1.WorkspaceService/SnapshotWorkspace",
+	"/hotbed.v1.WorkspaceService/CaptureWorkspaceBase",
+	"/hotbed.v1.WorkspaceService/MigrateWorkspace",
+	"/hotbed.v1.WorkspaceService/OpenShell",
+	"/hotbed.v1.WorkspaceService/FollowLog",
+	"/hotbed.v1.WorkspaceService/TraceCommand",
+	"/hotbed.v1.WorkspaceService/SampleCommand",
+	"/hotbed.v1.CIService/RunCIWorkflow",
+	"/hotbed.v1.CIService/TriggerCIWorkflow",
+	"/hotbed.v1.CIService/RerunCINode",
+	"/hotbed.v1.ClusterService/DrainNode",
+	"/hotbed.v1.ClusterService/RetireNode",
+	"/hotbed.v1.ClusterService/UpgradeSystem",
+	"/hotbed.v1.CloudService/CreateCloudNode",
+	"/hotbed.v1.CloudService/DestroyCloudNode",
+	"/hotbed.v1.ScheduleService/RunScheduleNow",
+	"/hotbed.v1.GitAuthService/CompleteGitHubLogin",
+	"/hotbed.v1.CloudflareAuthService/CompleteCloudflareLogin",
+]);
 const CLUSTER_ID_META_KEY = "cluster_id";
 const ORG_ID_META_KEY = "org_id";
 const CLADEFS_TENANT_ID_META_KEY = "cladefs_tenant_id";
@@ -236,6 +271,9 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 	private cloudSvc!: CloudServiceBundle;
 	private cfAuthSvc!: CloudflareAuthServiceBundle;
 	private dispatcher!: ConnectFetchDispatcher;
+	private cachedPublicOrigin: string | null = null;
+	private scheduledAlarmAt: number | null = null;
+	private ensureAlarmInFlight: Promise<void> | null = null;
 	/** What /__test/* set: kept across initRuntime. */
 	private readonly test = new TestOverrides();
 
@@ -322,6 +360,9 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 
 	/** (Re)builds what reads configuration: the context, the services and their router. */
 	private initRuntime(): void {
+		this.cachedPublicOrigin = null;
+		this.scheduledAlarmAt = null;
+		this.ensureAlarmInFlight = null;
 		const waitUntil = (p: Promise<unknown>) => this.ctx.waitUntil(p);
 		this.builds = new BuildDistributor(this.env, this.store.meta, waitUntil);
 		if (this.test.buildConfig) {
@@ -432,8 +473,8 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 
 	private desiredAlarmDelayMs(): number | null {
 		const hasActiveWork =
-			this.store.schedules.list("").some((s) => !s.paused) ||
-			this.store.sessions.liveByProject().size > 0 ||
+			this.store.schedules.hasActive() ||
+			this.store.sessions.hasLive() ||
 			this.boardSvc.store.hasPendingWork(this.ctrl.now()) ||
 			this.store.cloud.hasLive() ||
 			this.ciRunner.hasActiveWork();
@@ -442,16 +483,46 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 		return hasIdleWork ? IDLE_ALARM_MS : null;
 	}
 
-	private async ensureAlarm(): Promise<void> {
-		const delay = this.desiredAlarmDelayMs();
-		if (delay === null) return;
+	private ensureAlarm(): Promise<void> {
 		const nowWall = Date.now();
-		const desiredAt = nowWall + delay;
-		const existing = await this.ctx.storage.getAlarm();
-		if (existing !== null && existing > nowWall && existing <= desiredAt + 1000) {
-			return;
+		// Fast path: an active-cadence alarm is already known to be scheduled
+		// ahead of now, so skip SQLite probes and DO storage.getAlarm() RPCs.
+		if (
+			this.scheduledAlarmAt !== null &&
+			this.scheduledAlarmAt > nowWall &&
+			this.scheduledAlarmAt <= nowWall + ACTIVE_ALARM_MS + 1000
+		) {
+			return Promise.resolve();
 		}
-		await this.ctx.storage.setAlarm(desiredAt);
+		if (this.ensureAlarmInFlight) {
+			return this.ensureAlarmInFlight;
+		}
+		const run = (async () => {
+			const delay = this.desiredAlarmDelayMs();
+			if (delay === null) return;
+			const now = Date.now();
+			const desiredAt = now + delay;
+			if (
+				this.scheduledAlarmAt !== null &&
+				this.scheduledAlarmAt > now &&
+				this.scheduledAlarmAt <= desiredAt + 1000
+			) {
+				return;
+			}
+			const existing = await this.ctx.storage.getAlarm();
+			if (existing !== null && existing > now && existing <= desiredAt + 1000) {
+				this.scheduledAlarmAt = existing;
+				return;
+			}
+			await this.ctx.storage.setAlarm(desiredAt);
+			this.scheduledAlarmAt = desiredAt;
+		})().finally(() => {
+			if (this.ensureAlarmInFlight === run) {
+				this.ensureAlarmInFlight = null;
+			}
+		});
+		this.ensureAlarmInFlight = run;
+		return run;
 	}
 
 	async runMaintenance(): Promise<void> {
@@ -495,8 +566,11 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 			},
 		];
 		const MAINTENANCE_STEP_TIMEOUT_MS = 45_000;
+		const passStart = Date.now();
+		const stepDurations: Record<string, number> = {};
 		for (const step of steps) {
 			let timer: ReturnType<typeof setTimeout> | undefined;
+			const stepStart = Date.now();
 			try {
 				await Promise.race([
 					Promise.resolve().then(() => step.fn()),
@@ -516,17 +590,39 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 				);
 			} finally {
 				if (timer !== undefined) clearTimeout(timer);
+				const durationMs = Date.now() - stepStart;
+				stepDurations[step.name] = durationMs;
+				if (durationMs >= SLOW_MAINTENANCE_STEP_MS) {
+					this.store.daemonLogs.log(
+						DaemonLogLevel.WARN,
+						"slow maintenance step",
+						{ step: step.name, durationMs },
+						this.ctrl.now(),
+					);
+				}
 			}
+		}
+		const totalMs = Date.now() - passStart;
+		if (totalMs >= SLOW_MAINTENANCE_TOTAL_MS) {
+			this.store.daemonLogs.log(
+				DaemonLogLevel.WARN,
+				"slow maintenance pass",
+				{ totalMs, steps: stepDurations },
+				this.ctrl.now(),
+			);
 		}
 	}
 
 	override async alarm(): Promise<void> {
+		this.scheduledAlarmAt = null;
 		try {
 			if (!this.test.maintenancePaused) await this.runMaintenance();
 		} finally {
 			const delay = this.desiredAlarmDelayMs();
 			if (delay !== null) {
-				await this.ctx.storage.setAlarm(Date.now() + delay);
+				const nextAt = Date.now() + delay;
+				await this.ctx.storage.setAlarm(nextAt);
+				this.scheduledAlarmAt = nextAt;
 			}
 		}
 	}
@@ -1430,7 +1526,10 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 				});
 			}
 			const origin = url.origin;
-			const curOrigin = this.store.meta.get("public_origin") ?? "";
+			if (!this.cachedPublicOrigin) {
+				this.cachedPublicOrigin = this.store.meta.get("public_origin") ?? "";
+			}
+			const curOrigin = this.cachedPublicOrigin;
 			const isWorkersDev = url.hostname.endsWith(".workers.dev");
 			if (
 				(url.protocol === "https:" || url.protocol === "http:") &&
@@ -1439,8 +1538,24 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 				!(isWorkersDev && curOrigin !== "" && !curOrigin.endsWith(".workers.dev"))
 			) {
 				this.store.meta.set("public_origin", origin);
+				this.cachedPublicOrigin = origin;
 			}
+			const rpcStart = Date.now();
 			const res = await this.dispatcher.handle(request, caller, this.builds.currentBuildNumber());
+			const rpcMs = Date.now() - rpcStart;
+			if (rpcMs >= SLOW_CONTROLLER_RPC_MS && !SLOW_RPC_EXEMPT_PATHS.has(pathname)) {
+				this.store.daemonLogs.log(
+					DaemonLogLevel.WARN,
+					"slow controller RPC",
+					{
+						path: pathname,
+						durationMs: rpcMs,
+						status: res.status,
+						caller: caller.hostname || caller.userId || caller.role,
+					},
+					this.ctrl.now(),
+				);
+			}
 			if (request.method === "POST") {
 				this.ctx.waitUntil(this.ensureAlarm());
 			}
