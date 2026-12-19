@@ -16,6 +16,7 @@ import {
 import {
 	CommandState,
 	GetCILogRequestSchema,
+	GetCIOutputRequestSchema,
 	type GetCILogResponse,
 	PlacementSchema,
 	ResourcesSchema,
@@ -448,7 +449,7 @@ describe("CI settlement output EOF barrier, SHA recording, and skipped jobs (#16
 						Object.assign(run, patch);
 					},
 					getJob: (id: string) => jobs.get(id)!,
-					listJobs: () => [...jobs.values()],
+					listJobs: (runId: string) => [...jobs.values()].filter((j) => j.runId === runId),
 					updateJob: (id: string, patch: Partial<CIJobRow>) => {
 						Object.assign(jobs.get(id)!, patch);
 					},
@@ -995,6 +996,101 @@ describe("CI settlement output EOF barrier, SHA recording, and skipped jobs (#16
 				{} as never,
 			),
 		).rejects.toThrow(/archived R2 log.*not available/);
+	});
+
+	it("resolves CI logs and outputs by combined run/job ID, short suffix, or display name and suggests available jobs on miss", async () => {
+		const enc = new TextEncoder();
+		const jobs = [
+			baseJob({
+				id: "ci-test1/test-0",
+				jobKey: "test",
+				name: "test (unit)",
+				commandId: "cmd-0",
+				outputsJson: JSON.stringify({ suite: "unit" }),
+			}),
+			baseJob({
+				id: "ci-test1/test-1",
+				jobKey: "test",
+				name: "test (scripts)",
+				commandId: "cmd-1",
+				outputsJson: JSON.stringify({ suite: "scripts" }),
+			}),
+		];
+		const unitBytes = enc.encode("unit log\n");
+		const scriptsBytes = enc.encode("scripts log\n");
+		const h = makeSettleHarness({
+			nowMs: 2100,
+			run: baseRun(),
+			jobs,
+			finishedByCmd: new Map(),
+			streamByCmd: new Map([
+				[
+					"cmd-0",
+					{
+						chunks: [
+							{ offset: 0, nextOffset: unitBytes.byteLength, receivedAt: 0, data: unitBytes },
+						],
+						eof: true,
+						hasOutput: true,
+					},
+				],
+				[
+					"cmd-1",
+					{
+						chunks: [
+							{ offset: 0, nextOffset: scriptsBytes.byteLength, receivedAt: 0, data: scriptsBytes },
+						],
+						eof: true,
+						hasOutput: true,
+					},
+				],
+			]),
+		});
+
+		// Combined "runId/suffix" passed as runId with empty jobId.
+		const byCombined = await h.impl.getCILog(
+			create(GetCILogRequestSchema, { runId: "ci-test1/test-1" }),
+			{} as never,
+		);
+		expect(byCombined.jobId).toBe("ci-test1/test-1");
+		expect(byCombined.text).toBe("scripts log\n");
+
+		// Short suffix "test-1" passed as jobId.
+		const byShort = await h.impl.getCILog(
+			create(GetCILogRequestSchema, { runId: "ci-test1", jobId: "test-1" }),
+			{} as never,
+		);
+		expect(byShort.jobId).toBe("ci-test1/test-1");
+
+		// Display name "test (scripts)" passed as jobId.
+		const byDisplayName = await h.impl.getCILog(
+			create(GetCILogRequestSchema, { runId: "ci-test1", jobId: "test (scripts)" }),
+			{} as never,
+		);
+		expect(byDisplayName.jobId).toBe("ci-test1/test-1");
+
+		// getCIOutput resolves short suffix & display name too.
+		const outByName = await h.impl.getCIOutput(
+			create(GetCIOutputRequestSchema, { runId: "ci-test1", jobId: "test (scripts)" }),
+			{} as never,
+		);
+		expect(outByName.jobId).toBe("ci-test1/test-1");
+		expect(outByName.outputs).toEqual({ suite: "scripts" });
+
+		// Missing job returns a helpful suggestion listing available jobs.
+		let missErr: unknown;
+		try {
+			await h.impl.getCILog(
+				create(GetCILogRequestSchema, { runId: "ci-test1", jobId: "test-99" }),
+				{} as never,
+			);
+		} catch (err) {
+			missErr = err;
+		}
+		expect(missErr).toBeDefined();
+		expect(String(missErr)).toContain('CI job "test-99" not found in run "ci-test1"');
+		expect((missErr as { suggestion?: string }).suggestion).toContain("test-0 (test (unit))");
+		expect((missErr as { suggestion?: string }).suggestion).toContain("test-1 (test (scripts))");
 	});
 
 	it("settles skipped jobs as skipped (not failure) and releases their workspaces even with keepOnFail", async () => {
@@ -3153,7 +3249,7 @@ describe("CI job whose workspace is released under it before it starts", () => {
 					getRun: () => run,
 					updateRun: (_id: string, patch: Partial<CIRunRow>) => Object.assign(run, patch),
 					getJob: (id: string) => jobs.get(id)!,
-					listJobs: () => [...jobs.values()],
+					listJobs: (runId: string) => [...jobs.values()].filter((j) => j.runId === runId),
 					updateJob: (id: string, patch: Partial<CIJobRow>) => Object.assign(jobs.get(id)!, patch),
 					runningJobs: () => [...jobs.values()].filter((j) => j.status === "running"),
 					listRunBlobs: () => [],

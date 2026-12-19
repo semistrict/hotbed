@@ -4416,6 +4416,58 @@ export function createCIService(
 		return jsonRes(200, { ok: true, ignored: `unsupported event "${event}"` });
 	}
 
+	function resolveJobInRun(
+		rawRunId: string,
+		rawJobRef: string,
+		opts: { allowDefaultFirst: boolean },
+	): CIJobRow {
+		let runId = rawRunId.trim();
+		let jobRef = rawJobRef.trim();
+		let jobs = ctrl.store.ci.listJobs(runId);
+		if (jobs.length === 0 && !jobRef && runId.includes("/")) {
+			const slash = runId.indexOf("/");
+			const candidateRun = runId.slice(0, slash);
+			const candidateJob = runId.slice(slash + 1);
+			const splitJobs = ctrl.store.ci.listJobs(candidateRun);
+			if (splitJobs.length > 0) {
+				runId = candidateRun;
+				jobRef = candidateJob;
+				jobs = splitJobs;
+			}
+		}
+		if (jobs.length === 0) {
+			throw hotbedError(ErrorCode.NotFound, `no jobs found for CI run "${runId}"`);
+		}
+		if (!jobRef) {
+			if (opts.allowDefaultFirst) {
+				return jobs[0];
+			}
+			throw hotbedError(ErrorCode.InvalidArgs, "job_id is required");
+		}
+		const prefixed = `${runId}/${jobRef}`;
+		const job =
+			jobs.find((j) => j.id === jobRef) ??
+			jobs.find((j) => j.id === prefixed) ??
+			jobs.find((j) => j.name === jobRef) ??
+			jobs.find((j) => j.jobKey === jobRef);
+		if (!job) {
+			const prefix = `${runId}/`;
+			const maxListed = 12;
+			const listed = jobs.slice(0, maxListed).map((j) => {
+				const shortId = j.id.startsWith(prefix) ? j.id.slice(prefix.length) : j.id;
+				return j.name && j.name !== shortId && j.name !== j.jobKey
+					? `${shortId} (${j.name})`
+					: shortId;
+			});
+			const extra = jobs.length > maxListed ? `, ... (+${jobs.length - maxListed} more)` : "";
+			throw hotbedError(
+				ErrorCode.NotFound,
+				`CI job "${jobRef}" not found in run "${runId}"`,
+			).withSuggestion(`available jobs: ${listed.join(", ")}${extra}`);
+		}
+		return job;
+	}
+
 	const impl: ServiceImpl<typeof CIService> = {
 		async startCIRun(req, ctx) {
 			const caller = getCaller(ctx.values);
@@ -4624,19 +4676,7 @@ export function createCIService(
 		},
 
 		async getCILog(req) {
-			const jobs = ctrl.store.ci.listJobs(req.runId);
-			if (jobs.length === 0) {
-				throw hotbedError(ErrorCode.NotFound, `no jobs found for CI run "${req.runId}"`);
-			}
-			const job = req.jobId.trim()
-				? jobs.find((j) => j.id === req.jobId.trim() || j.jobKey === req.jobId.trim())
-				: jobs[0];
-			if (!job) {
-				throw hotbedError(
-					ErrorCode.NotFound,
-					`CI job "${req.jobId}" not found in run "${req.runId}"`,
-				);
-			}
+			const job = resolveJobInRun(req.runId, req.jobId, { allowDefaultFirst: true });
 			const afterOff = Math.max(0, Number(req.afterOffset));
 			const maxBytes = req.maxBytes > 0 ? Math.min(req.maxBytes, 4 << 20) : 262144;
 			const requestedSource = req.source.trim().toLowerCase();
@@ -4830,13 +4870,7 @@ export function createCIService(
 		},
 
 		async getCIOutput(req) {
-			const job = ctrl.store.ci.getJob(req.jobId);
-			if (job.runId !== req.runId) {
-				throw hotbedError(
-					ErrorCode.NotFound,
-					`job "${req.jobId}" does not belong to run "${req.runId}"`,
-				);
-			}
+			const job = resolveJobInRun(req.runId, req.jobId, { allowDefaultFirst: false });
 			const rawOutputs = parseJsonObject<Record<string, string>>(job.outputsJson, {});
 			const subset = req.name.trim()
 				? Object.prototype.hasOwnProperty.call(rawOutputs, req.name.trim())
