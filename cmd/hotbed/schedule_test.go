@@ -201,6 +201,14 @@ func TestScheduledRunsAreSkippedOrMissed(t *testing.T) {
 
 	c.at(first.Add(5 * time.Second))
 	c.tick()
+	// tickSchedules launches the workspace and command asynchronously via waitUntil;
+	// wait for the command to start before jumping the fake clock forward an hour
+	// (otherwise finishStart's runCommand can observe the node offline between
+	// clock.set and heartbeat).
+	c.eventually("first scheduled run to start", func() bool {
+		runs := c.schedule("hourly").Runs
+		return len(runs) == 1 && runs[0].Outcome == pb.RunOutcome_RUN_OUTCOME_RUNNING && runs[0].CommandId != ""
+	})
 	c.at(first.Add(time.Hour + 5*time.Second))
 	c.tick()
 	runs := c.schedule("hourly").Runs
