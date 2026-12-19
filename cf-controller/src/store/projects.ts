@@ -16,28 +16,86 @@ import { marshal, unmarshal, type Row, type SqlKernel } from "./kernel.ts";
 
 /** Projects (their repos, setup and change log) and the cluster's registered repos. */
 export class ProjectStore {
+	/**
+	 * In-memory caches for projects, project_repos, and repos. ProjectStore is
+	 * the sole writer of these tables in ControllerDO; caching avoids ~100 SQLite
+	 * row reads and protobuf JSON unmarshals on every 5s heartbeat and 1s cockpit
+	 * snapshot.
+	 */
+	private reposCache: Repo[] | null = null;
+	private projectsCache: Project[] | null = null;
+	private projectsByNameCache: Map<string, Project> | null = null;
+
 	constructor(private readonly sql: SqlKernel) {}
+
+	private invalidateRepos(): void {
+		this.reposCache = null;
+	}
+
+	private invalidateProjects(): void {
+		this.projectsCache = null;
+		this.projectsByNameCache = null;
+	}
+
+	private loadProjects(): { list: Project[]; byName: Map<string, Project> } {
+		if (this.projectsCache !== null && this.projectsByNameCache !== null) {
+			return { list: this.projectsCache, byName: this.projectsByNameCache };
+		}
+		const rows = this.sql
+			.exec("SELECT id, name, created_at, setup FROM projects ORDER BY name")
+			.toArray();
+		const repoRows = this.sql
+			.exec("SELECT project_id, remote FROM project_repos ORDER BY project_id, remote")
+			.toArray();
+		const byPid = new Map<number, string[]>();
+		for (const r of repoRows) {
+			const pid = num(r.project_id);
+			let list = byPid.get(pid);
+			if (!list) {
+				list = [];
+				byPid.set(pid, list);
+			}
+			list.push(str(r.remote));
+		}
+		const list = rows.map((r) => this.fromRow(r, byPid.get(num(r.id)) ?? []));
+		const byName = new Map<string, Project>();
+		for (const p of list) byName.set(p.name, p);
+		this.projectsCache = list;
+		this.projectsByNameCache = byName;
+		return { list, byName };
+	}
 
 	putRepo(repo: Repo): void {
 		const copy = clone(RepoSchema, repo);
 		copy.reminder = undefined;
-		this.sql.exec(
-			"INSERT INTO repos (id, doc) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET doc = excluded.doc",
-			repo.id,
-			marshal(RepoSchema, copy),
-		);
+		try {
+			this.sql.exec(
+				"INSERT INTO repos (id, doc) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET doc = excluded.doc",
+				repo.id,
+				marshal(RepoSchema, copy),
+			);
+		} finally {
+			this.invalidateRepos();
+		}
 	}
 
 	deleteRepo(id: string): boolean {
-		const cur = this.sql.exec("DELETE FROM repos WHERE id = ?", id);
-		return cur.rowsWritten > 0;
+		try {
+			const cur = this.sql.exec("DELETE FROM repos WHERE id = ?", id);
+			return cur.rowsWritten > 0;
+		} finally {
+			this.invalidateRepos();
+		}
 	}
 
 	listRepos(): Repo[] {
-		return this.sql
-			.exec("SELECT doc FROM repos ORDER BY id")
-			.toArray()
-			.map((r) => unmarshal(RepoSchema, str(r.doc)));
+		if (this.reposCache === null) {
+			this.reposCache = this.sql
+				.exec("SELECT doc FROM repos ORDER BY id")
+				.toArray()
+				.map((r) => unmarshal(RepoSchema, str(r.doc)));
+		}
+		return this.reposCache.map((r) => clone(RepoSchema, r));
 	}
 
 	// ---- projects -------------------------------------------------------
@@ -66,77 +124,95 @@ export class ProjectStore {
 	}
 
 	add(name: string, remotes: string[], by: Stamp): Project {
-		return this.sql.tx(() => {
-			const ins = this.sql.exec(
-				"INSERT INTO projects (name, created_at) VALUES (?, ?) ON CONFLICT (name) DO NOTHING",
-				name,
-				by.at,
-			);
-			const pid = this.idByName(name);
-			if (ins.rowsWritten > 0) {
-				this.recordChange(pid, "created", "", by);
-			}
-			for (const remote of remotes) {
-				const added = this.sql.exec(
-					"INSERT INTO project_repos (project_id, remote) VALUES (?, ?) ON CONFLICT DO NOTHING",
-					pid,
-					remote,
+		try {
+			return this.sql.tx(() => {
+				const ins = this.sql.exec(
+					"INSERT INTO projects (name, created_at) VALUES (?, ?) ON CONFLICT (name) DO NOTHING",
+					name,
+					by.at,
 				);
-				if (added.rowsWritten > 0) {
-					this.recordChange(pid, "added", remote, by);
+				const pid = this.idByName(name);
+				if (ins.rowsWritten > 0) {
+					this.recordChange(pid, "created", "", by);
 				}
-			}
-			return this.get(name);
-		});
+				for (const remote of remotes) {
+					const added = this.sql.exec(
+						"INSERT INTO project_repos (project_id, remote) VALUES (?, ?) ON CONFLICT DO NOTHING",
+						pid,
+						remote,
+					);
+					if (added.rowsWritten > 0) {
+						this.recordChange(pid, "added", remote, by);
+					}
+				}
+				this.invalidateProjects();
+				return this.get(name);
+			});
+		} catch (err) {
+			this.invalidateProjects();
+			throw err;
+		}
 	}
 
 	removeRepos(name: string, remotes: string[], by: Stamp): Project {
-		return this.sql.tx(() => {
-			const pid = this.idByName(name);
-			for (const remote of remotes) {
-				const del = this.sql.exec(
-					"DELETE FROM project_repos WHERE project_id = ? AND remote = ?",
-					pid,
-					remote,
-				);
-				if (del.rowsWritten === 0) {
-					throw hotbedError(
-						ErrorCode.NotFound,
-						`project ${name} does not hold ${remote}`,
-					).withSuggestion(`hotbed project show ${name}`);
+		try {
+			return this.sql.tx(() => {
+				const pid = this.idByName(name);
+				for (const remote of remotes) {
+					const del = this.sql.exec(
+						"DELETE FROM project_repos WHERE project_id = ? AND remote = ?",
+						pid,
+						remote,
+					);
+					if (del.rowsWritten === 0) {
+						throw hotbedError(
+							ErrorCode.NotFound,
+							`project ${name} does not hold ${remote}`,
+						).withSuggestion(`hotbed project show ${name}`);
+					}
+					this.recordChange(pid, "removed", remote, by);
 				}
-				this.recordChange(pid, "removed", remote, by);
-			}
-			return this.get(name);
-		});
+				this.invalidateProjects();
+				return this.get(name);
+			});
+		} catch (err) {
+			this.invalidateProjects();
+			throw err;
+		}
 	}
 
 	/** Changes name's setup as edit does, as its next revision, kept beside every earlier one. */
 	editSetup(name: string, at: number, edit: (p: Project) => void): Project {
-		return this.sql.tx(() => {
-			const p = this.get(name);
-			edit(p);
-			p.setupRevision += 1n;
-			const setupOnly = marshal(
-				ProjectSchema,
-				create(ProjectSchema, {
-					steps: p.steps,
-					hosts: p.hosts,
-					scratchEpoch: p.scratchEpoch,
-					setupRevision: p.setupRevision,
-				}),
-			);
-			const pid = this.idByName(name);
-			this.sql.exec("UPDATE projects SET setup = ? WHERE id = ?", setupOnly, pid);
-			this.sql.exec(
-				"INSERT INTO project_setups (project_id, revision, setup, at) VALUES (?, ?, ?, ?)",
-				pid,
-				p.setupRevision,
-				setupOnly,
-				at,
-			);
-			return p;
-		});
+		try {
+			return this.sql.tx(() => {
+				const p = this.get(name);
+				edit(p);
+				p.setupRevision += 1n;
+				const setupOnly = marshal(
+					ProjectSchema,
+					create(ProjectSchema, {
+						steps: p.steps,
+						hosts: p.hosts,
+						scratchEpoch: p.scratchEpoch,
+						setupRevision: p.setupRevision,
+					}),
+				);
+				const pid = this.idByName(name);
+				this.sql.exec("UPDATE projects SET setup = ? WHERE id = ?", setupOnly, pid);
+				this.sql.exec(
+					"INSERT INTO project_setups (project_id, revision, setup, at) VALUES (?, ?, ?, ?)",
+					pid,
+					p.setupRevision,
+					setupOnly,
+					at,
+				);
+				this.invalidateProjects();
+				return p;
+			});
+		} catch (err) {
+			this.invalidateProjects();
+			throw err;
+		}
 	}
 
 	/**
@@ -163,53 +239,27 @@ export class ProjectStore {
 	}
 
 	has(name: string): boolean {
-		return this.sql.exec("SELECT 1 FROM projects WHERE name = ?", name).toArray().length > 0;
+		return this.loadProjects().byName.has(name);
 	}
 
 	get(name: string): Project {
-		const rows = this.sql
-			.exec("SELECT id, name, created_at, setup FROM projects WHERE name = ?", name)
-			.toArray();
-		if (rows.length === 0) {
+		const found = this.loadProjects().byName.get(name);
+		if (!found) {
 			throw hotbedError(ErrorCode.NotFound, `no project ${name}`).withSuggestion(
 				"hotbed project ls",
 			);
 		}
-		return this.hydrate(rows[0]);
+		return clone(ProjectSchema, found);
 	}
 
 	list(): Project[] {
-		const rows = this.sql
-			.exec("SELECT id, name, created_at, setup FROM projects ORDER BY name")
-			.toArray();
-		const repoRows = this.sql
-			.exec("SELECT project_id, remote FROM project_repos ORDER BY project_id, remote")
-			.toArray();
-		const byPid = new Map<number, string[]>();
-		for (const r of repoRows) {
-			const pid = num(r.project_id);
-			let list = byPid.get(pid);
-			if (!list) {
-				list = [];
-				byPid.set(pid, list);
-			}
-			list.push(str(r.remote));
-		}
-		return rows.map((r) => this.fromRow(r, byPid.get(num(r.id)) ?? []));
+		return this.loadProjects().list.map((p) => clone(ProjectSchema, p));
 	}
 
 	holding(remote: string): Project[] {
-		const rows = this.sql
-			.exec(
-				`SELECT p.id, p.name, p.created_at, p.setup
-				 FROM projects p
-				 JOIN project_repos r ON r.project_id = p.id
-				 WHERE r.remote = ?
-				 ORDER BY p.name`,
-				remote,
-			)
-			.toArray();
-		return rows.map((r) => this.hydrate(r));
+		return this.loadProjects()
+			.list.filter((p) => p.repos.includes(remote))
+			.map((p) => clone(ProjectSchema, p));
 	}
 
 	history(name: string): ProjectChange[] {
@@ -233,15 +283,6 @@ export class ProjectStore {
 					}),
 				}),
 			);
-	}
-
-	private hydrate(r: Row): Project {
-		const pid = num(r.id);
-		const remotes = this.sql
-			.exec("SELECT remote FROM project_repos WHERE project_id = ? ORDER BY remote", pid)
-			.toArray()
-			.map((rr) => str(rr.remote));
-		return this.fromRow(r, remotes);
 	}
 
 	private fromRow(r: Row, remotes: string[]): Project {

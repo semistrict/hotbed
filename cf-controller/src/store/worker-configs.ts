@@ -7,7 +7,33 @@ import { marshal, unmarshal, type Row, type SqlKernel } from "./kernel.ts";
 
 /** Worker configuration: the defaults (scope "") and per-node overrides, each revisioned. */
 export class WorkerConfigStore {
+	/**
+	 * In-memory cache of worker_configs rows by scope. WorkerConfigStore is the
+	 * sole writer of worker_configs in ControllerDO; caching avoids 3 SQLite
+	 * lookups and JSON unmarshals on every 5s worker heartbeat.
+	 */
+	private byScopeCache: Map<string, WorkerConfig> | null = null;
+
 	constructor(private readonly sql: SqlKernel) {}
+
+	private invalidate(): void {
+		this.byScopeCache = null;
+	}
+
+	private loadAll(): Map<string, WorkerConfig> {
+		if (this.byScopeCache !== null) return this.byScopeCache;
+		const map = new Map<string, WorkerConfig>();
+		for (const r of this.sql
+			.exec(
+				"SELECT scope, revision, doc, updated_at, updated_by FROM worker_configs ORDER BY scope ASC",
+			)
+			.toArray()) {
+			const cfg = this.decodeRow(r);
+			map.set(cfg.node, cfg);
+		}
+		this.byScopeCache = map;
+		return map;
+	}
 
 	private decodeRow(r: Row): WorkerConfig {
 		const cfg = unmarshal(WorkerConfigSchema, str(r.doc));
@@ -19,23 +45,12 @@ export class WorkerConfigStore {
 	}
 
 	get(scope: string): WorkerConfig | null {
-		const rows = this.sql
-			.exec(
-				"SELECT scope, revision, doc, updated_at, updated_by FROM worker_configs WHERE scope = ?",
-				scope,
-			)
-			.toArray();
-		if (rows.length === 0) return null;
-		return this.decodeRow(rows[0]);
+		const found = this.loadAll().get(scope);
+		return found ? clone(WorkerConfigSchema, found) : null;
 	}
 
 	list(): WorkerConfig[] {
-		return this.sql
-			.exec(
-				"SELECT scope, revision, doc, updated_at, updated_by FROM worker_configs ORDER BY scope ASC",
-			)
-			.toArray()
-			.map((r) => this.decodeRow(r));
+		return [...this.loadAll().values()].map((c) => clone(WorkerConfigSchema, c));
 	}
 
 	set(
@@ -44,51 +59,59 @@ export class WorkerConfigStore {
 		opts: { replace: boolean; ifRevision: bigint; updatedBy: string; nowMs: number },
 	): WorkerConfig {
 		validateWorkerConfig(patch, scope);
-		return this.sql.tx(() => {
-			const existing = this.get(scope);
-			const curRev = existing?.revision ?? 0n;
-			if (opts.ifRevision > 0n && curRev !== opts.ifRevision) {
-				const label = scope || "defaults";
-				throw hotbedError(
-					ErrorCode.Conflict,
-					`worker config ${label} is at revision ${curRev}, not ${opts.ifRevision}`,
-				).withSuggestion(scope ? `hotbed config show ${scope}` : "hotbed config show");
-			}
-			const next = mergeWorkerConfig(opts.replace ? null : existing, patch);
-			validateWorkerConfig(next, scope);
-			const nextRev = curRev + 1n;
-			next.node = scope;
-			next.revision = nextRev;
-			next.updatedAt = BigInt(opts.nowMs);
-			next.updatedBy = opts.updatedBy;
-			const stored = clone(WorkerConfigSchema, next);
-			stored.node = "";
-			stored.revision = 0n;
-			stored.updatedAt = 0n;
-			stored.updatedBy = "";
-			this.sql.exec(
-				`INSERT INTO worker_configs (scope, revision, doc, updated_at, updated_by)
-				 VALUES (?, ?, ?, ?, ?)
-				 ON CONFLICT(scope) DO UPDATE SET
-				   revision = excluded.revision,
-				   doc = excluded.doc,
-				   updated_at = excluded.updated_at,
-				   updated_by = excluded.updated_by`,
-				scope,
-				nextRev,
-				marshal(WorkerConfigSchema, stored),
-				opts.nowMs,
-				opts.updatedBy,
-			);
-			return next;
-		});
+		try {
+			return this.sql.tx(() => {
+				const existing = this.get(scope);
+				const curRev = existing?.revision ?? 0n;
+				if (opts.ifRevision > 0n && curRev !== opts.ifRevision) {
+					const label = scope || "defaults";
+					throw hotbedError(
+						ErrorCode.Conflict,
+						`worker config ${label} is at revision ${curRev}, not ${opts.ifRevision}`,
+					).withSuggestion(scope ? `hotbed config show ${scope}` : "hotbed config show");
+				}
+				const next = mergeWorkerConfig(opts.replace ? null : existing, patch);
+				validateWorkerConfig(next, scope);
+				const nextRev = curRev + 1n;
+				next.node = scope;
+				next.revision = nextRev;
+				next.updatedAt = BigInt(opts.nowMs);
+				next.updatedBy = opts.updatedBy;
+				const stored = clone(WorkerConfigSchema, next);
+				stored.node = "";
+				stored.revision = 0n;
+				stored.updatedAt = 0n;
+				stored.updatedBy = "";
+				this.sql.exec(
+					`INSERT INTO worker_configs (scope, revision, doc, updated_at, updated_by)
+					 VALUES (?, ?, ?, ?, ?)
+					 ON CONFLICT(scope) DO UPDATE SET
+					   revision = excluded.revision,
+					   doc = excluded.doc,
+					   updated_at = excluded.updated_at,
+					   updated_by = excluded.updated_by`,
+					scope,
+					nextRev,
+					marshal(WorkerConfigSchema, stored),
+					opts.nowMs,
+					opts.updatedBy,
+				);
+				return next;
+			});
+		} finally {
+			this.invalidate();
+		}
 	}
 
 	delete(scope: string): boolean {
 		const existing = this.get(scope);
 		if (!existing) return false;
-		this.sql.exec("DELETE FROM worker_configs WHERE scope = ?", scope);
-		return true;
+		try {
+			this.sql.exec("DELETE FROM worker_configs WHERE scope = ?", scope);
+			return true;
+		} finally {
+			this.invalidate();
+		}
 	}
 
 	/**

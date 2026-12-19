@@ -1,3 +1,4 @@
+import { clone } from "@bufbuild/protobuf";
 import {
 	CloudflareCredentialSchema,
 	type CloudflareCredential,
@@ -19,40 +20,77 @@ export interface StoredCloudflareCredential {
 	secret: CloudflareCredentialSecret;
 }
 
+function cloneStoredCredential(v: StoredCloudflareCredential): StoredCloudflareCredential {
+	return {
+		cred: clone(CloudflareCredentialSchema, v.cred),
+		secret: {
+			...v.secret,
+			scopes: v.secret.scopes ? [...v.secret.scopes] : undefined,
+		},
+	};
+}
+
 /** Centralized Cloudflare credentials by name, with write-only secrets. */
 export class CloudflareCredentialStore {
+	/**
+	 * In-memory cache of cloudflare_credentials rows by name. Sole writer in
+	 * ControllerDO; caching avoids SQLite reads and secret JSON parsing on every
+	 * 5s worker heartbeat.
+	 */
+	private byNameCache: Map<string, StoredCloudflareCredential> | null = null;
+
 	constructor(private readonly sql: SqlKernel) {}
 
+	private invalidate(): void {
+		this.byNameCache = null;
+	}
+
+	private loadAll(): Map<string, StoredCloudflareCredential> {
+		if (this.byNameCache !== null) return this.byNameCache;
+		const map = new Map<string, StoredCloudflareCredential>();
+		for (const r of this.sql
+			.exec("SELECT name, doc, secret FROM cloudflare_credentials ORDER BY name")
+			.toArray()) {
+			map.set(str(r.name), {
+				cred: unmarshal(CloudflareCredentialSchema, str(r.doc)),
+				secret: JSON.parse(str(r.secret)) as CloudflareCredentialSecret,
+			});
+		}
+		this.byNameCache = map;
+		return map;
+	}
+
 	put(cred: CloudflareCredential, secret: CloudflareCredentialSecret): void {
-		this.sql.exec(
-			`INSERT INTO cloudflare_credentials (name, doc, secret) VALUES (?, ?, ?)
-			 ON CONFLICT (name) DO UPDATE SET doc = excluded.doc, secret = excluded.secret`,
-			cred.name,
-			marshal(CloudflareCredentialSchema, cred),
-			JSON.stringify(secret),
-		);
+		try {
+			this.sql.exec(
+				`INSERT INTO cloudflare_credentials (name, doc, secret) VALUES (?, ?, ?)
+				 ON CONFLICT (name) DO UPDATE SET doc = excluded.doc, secret = excluded.secret`,
+				cred.name,
+				marshal(CloudflareCredentialSchema, cred),
+				JSON.stringify(secret),
+			);
+		} finally {
+			this.invalidate();
+		}
 	}
 
 	delete(name: string): boolean {
-		return this.sql.exec("DELETE FROM cloudflare_credentials WHERE name = ?", name).rowsWritten > 0;
+		try {
+			return (
+				this.sql.exec("DELETE FROM cloudflare_credentials WHERE name = ?", name).rowsWritten > 0
+			);
+		} finally {
+			this.invalidate();
+		}
 	}
 
 	list(): CloudflareCredential[] {
-		return this.sql
-			.exec("SELECT doc FROM cloudflare_credentials ORDER BY name")
-			.toArray()
-			.map((r) => unmarshal(CloudflareCredentialSchema, str(r.doc)));
+		return [...this.loadAll().values()].map((v) => clone(CloudflareCredentialSchema, v.cred));
 	}
 
 	get(name: string): StoredCloudflareCredential | null {
-		const rows = this.sql
-			.exec("SELECT doc, secret FROM cloudflare_credentials WHERE name = ?", name)
-			.toArray();
-		if (rows.length === 0) return null;
-		return {
-			cred: unmarshal(CloudflareCredentialSchema, str(rows[0].doc)),
-			secret: JSON.parse(str(rows[0].secret)) as CloudflareCredentialSecret,
-		};
+		const found = this.loadAll().get(name);
+		return found ? cloneStoredCredential(found) : null;
 	}
 
 	/**
@@ -62,15 +100,10 @@ export class CloudflareCredentialStore {
 	resolve(name?: string): StoredCloudflareCredential | null {
 		const trimmed = (name ?? "").trim();
 		if (trimmed) return this.get(trimmed);
-		const preferred = this.get("cloudflare");
-		if (preferred) return preferred;
-		const rows = this.sql
-			.exec("SELECT doc, secret FROM cloudflare_credentials ORDER BY name LIMIT 1")
-			.toArray();
-		if (rows.length === 0) return null;
-		return {
-			cred: unmarshal(CloudflareCredentialSchema, str(rows[0].doc)),
-			secret: JSON.parse(str(rows[0].secret)) as CloudflareCredentialSecret,
-		};
+		const all = this.loadAll();
+		const preferred = all.get("cloudflare");
+		if (preferred) return cloneStoredCredential(preferred);
+		const first = all.values().next().value;
+		return first ? cloneStoredCredential(first) : null;
 	}
 }

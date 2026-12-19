@@ -7,15 +7,18 @@ import { enumName } from "../src/enums.ts";
 import { create } from "@bufbuild/protobuf";
 import {
 	CladefsCellSchema,
+	CloudflareCredentialSchema,
 	FindingDecision,
 	FindingDecisionSchema,
 	HeartbeatRequestSchema,
 	QuestionState,
 	QuestionStateSchema,
+	RepoSchema,
 	ReviewState,
 	ReviewStateSchema,
 	SharedBaseSchema,
 	StampSchema,
+	WorkerConfigSchema,
 } from "../src/gen/hotbed/v1/hotbed_pb.ts";
 
 // SQLite rows read are billed, and the ControllerDO's hot reads run all
@@ -695,6 +698,95 @@ describe("ControllerDO SQLite reads", () => {
 		const capRetires = await rowsReadBy(stub, ({ captures }) => captures.deletedCellsToRetire(0n));
 		expect(capRetires.result).toEqual([]);
 		expect(capRetires.rowsRead).toBeLessThanOrEqual(2);
+	});
+
+	it("caches projects, repos, worker configs, and cloudflare credentials with clone isolation and write invalidation", async () => {
+		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName("heartbeat-store-caches");
+		const stamp = create(StampSchema, { at: 1000n, session: "", host: "h", reason: "" });
+
+		await runInDurableObject(stub, (instance: ControllerDO) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			store.projects.add("hotbed", ["github.com/semistrict/hotbed"], stamp);
+			store.projects.putRepo(
+				create(RepoSchema, { id: "hotbed", url: "https://github.com/semistrict/hotbed.git" }),
+			);
+			store.workerConfigs.set("", create(WorkerConfigSchema, { slice: "hotbed.slice" }), {
+				replace: false,
+				ifRevision: 0n,
+				updatedBy: "ramon",
+				nowMs: 1000,
+			});
+			store.cloudflareCredentials.put(
+				create(CloudflareCredentialSchema, {
+					name: "cloudflare",
+					accountId: "acc-1",
+					accountName: "Test",
+				}),
+				{ token: "tok-1", scopes: ["workers:write"] },
+			);
+			// Warm caches once.
+			store.projects.list();
+			store.projects.listRepos();
+			store.workerConfigs.effective("ubu1", "node-1");
+			store.cloudflareCredentials.resolve();
+		});
+
+		// Steady-state reads hit memory with zero SQLite rows read.
+		const cached = await rowsReadBy(stub, (store) => {
+			const ps = store.projects.list();
+			const rs = store.projects.listRepos();
+			const p = store.projects.get("hotbed");
+			const holding = store.projects.holding("github.com/semistrict/hotbed");
+			const wc = store.workerConfigs.effective("ubu1", "node-1");
+			const cf = store.cloudflareCredentials.resolve();
+			// Mutate returned copies to verify clone isolation.
+			p.repos.push("mutated");
+			rs[0].url = "mutated";
+			if (wc) wc.slice = "mutated";
+			if (cf) {
+				cf.cred.accountName = "mutated";
+				cf.secret.scopes?.push("mutated");
+			}
+			return {
+				projects: ps.length,
+				repos: rs.length,
+				holding: holding.length,
+				slice: store.workerConfigs.effective("ubu1", "node-1")?.slice,
+				repoUrl: store.projects.listRepos()[0]?.url,
+				accountName: store.cloudflareCredentials.resolve()?.cred.accountName,
+				scopes: store.cloudflareCredentials.resolve()?.secret.scopes,
+				projRepos: store.projects.get("hotbed").repos,
+			};
+		});
+		expect(cached.rowsRead).toBe(0);
+		expect(cached.result).toEqual({
+			projects: 1,
+			repos: 1,
+			holding: 1,
+			slice: "hotbed.slice",
+			repoUrl: "https://github.com/semistrict/hotbed.git",
+			accountName: "Test",
+			scopes: ["workers:write"],
+			projRepos: ["github.com/semistrict/hotbed"],
+		});
+
+		// Writes invalidate caches immediately.
+		await runInDurableObject(stub, (instance: ControllerDO) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			store.projects.add("cladefs", ["github.com/semistrict/cladefs"], stamp);
+			expect(store.projects.has("cladefs")).toBe(true);
+			store.projects.deleteRepo("hotbed");
+			expect(store.projects.listRepos()).toEqual([]);
+			store.workerConfigs.set("ubu1", create(WorkerConfigSchema, { slice: "custom.slice" }), {
+				replace: false,
+				ifRevision: 0n,
+				updatedBy: "ramon",
+				nowMs: 2000,
+			});
+			expect(store.workerConfigs.effective("ubu1", "node-1")?.slice).toBe("custom.slice");
+			store.cloudflareCredentials.delete("cloudflare");
+			expect(store.cloudflareCredentials.resolve()).toBeNull();
+		});
 	});
 });
 
