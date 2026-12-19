@@ -1,36 +1,62 @@
-import { createRootRoute, createRoute, createRouter, redirect } from "@tanstack/react-router";
+import { createRootRoute, createRoute, createRouter, lazyRouteComponent, redirect } from "@tanstack/react-router";
 import type { CommandStateSlug } from "./api";
 import { Shell } from "./components/Shell";
-import { keepScrollWithinPage } from "./lib/scroll";
-import { AdminAgentPage } from "./pages/AdminAgent";
-import { AgentDetailPage, AgentsPage, type AgentsSearch } from "./pages/Agents";
-import { BoardPage, BoardThreadPage, type BoardSearch } from "./pages/Board";
-import { CIPage } from "./pages/CI";
-import { CIRunPage, type CIRunSearch, type CIRunTab } from "./pages/CIRun";
-import { CommandPage } from "./pages/Command";
-import { CommandsPage } from "./pages/Commands";
-import { DaemonLogsPage, type DaemonLogsSearch } from "./pages/DaemonLogs";
-import { DocsPage, isDocsTab, type DocsSearch } from "./pages/Docs";
-import { NodePage } from "./pages/Node";
-import { NodesPage } from "./pages/Nodes";
-import { NotFound } from "./pages/NotFound";
-import { OrganizationPage } from "./pages/Organization";
-import { OverviewPage } from "./pages/Overview";
-import { ProjectsPage } from "./pages/Projects";
-import { MemoriesPage, MemoryDetailPage, type MemoriesSearch } from "./pages/Memories";
-import { SkillDetailPage, SkillsPage, type SkillsSearch } from "./pages/Skills";
-import { QuestionDetailPage, QuestionsPage, type QuestionsSearch } from "./pages/Questions";
-import { ReviewPage, type ReviewSearch, type ReviewViewMode } from "./pages/Review";
-import { ReviewsPage, type ReviewsSearch } from "./pages/Reviews";
+import type { DocsTab } from "./lib/docsContent";
 import { REVIEWS_TABS, type ReviewsTab } from "./lib/reviews";
-import { SandboxesPage } from "./pages/Sandboxes";
-import { SessionPage } from "./pages/Session";
-import { SchedulesPage } from "./pages/Schedules";
-import { SessionsPage, type SessionsSearch } from "./pages/Sessions";
+import { keepScrollWithinPage } from "./lib/scroll";
 import type { SessionStatus } from "./lib/sessions";
-import { SettingsPage, type SettingsSearch, type SettingsTab } from "./pages/Settings";
-import { TasksPage, type TasksSearch, type TasksTab } from "./pages/Tasks";
-import { WorkspacePage } from "./pages/Workspace";
+import type { AgentsSearch } from "./pages/Agents";
+import type { BoardSearch } from "./pages/Board";
+import type { CIRunSearch, CIRunTab } from "./pages/CIRun";
+import type { DaemonLogsSearch } from "./pages/DaemonLogs";
+import type { DocsSearch } from "./pages/Docs";
+import type { MemoriesSearch } from "./pages/Memories";
+import { NotFound } from "./pages/NotFound";
+import type { QuestionsSearch } from "./pages/Questions";
+import type { ReviewSearch, ReviewViewMode } from "./pages/Review";
+import type { ReviewsSearch } from "./pages/Reviews";
+import type { SessionsSearch } from "./pages/Sessions";
+import type { SettingsSearch, SettingsTab } from "./pages/Settings";
+import type { SkillsSearch } from "./pages/Skills";
+import type { TasksSearch, TasksTab } from "./pages/Tasks";
+
+const AdminAgentPage = lazyRouteComponent(() => import("./pages/AdminAgent"), "AdminAgentPage");
+const AgentDetailPage = lazyRouteComponent(() => import("./pages/Agents"), "AgentDetailPage");
+const AgentsPage = lazyRouteComponent(() => import("./pages/Agents"), "AgentsPage");
+const BoardPage = lazyRouteComponent(() => import("./pages/Board"), "BoardPage");
+const BoardThreadPage = lazyRouteComponent(() => import("./pages/Board"), "BoardThreadPage");
+const CIPage = lazyRouteComponent(() => import("./pages/CI"), "CIPage");
+const CIRunPage = lazyRouteComponent(() => import("./pages/CIRun"), "CIRunPage");
+const CommandPage = lazyRouteComponent(() => import("./pages/Command"), "CommandPage");
+const CommandsPage = lazyRouteComponent(() => import("./pages/Commands"), "CommandsPage");
+const DaemonLogsPage = lazyRouteComponent(() => import("./pages/DaemonLogs"), "DaemonLogsPage");
+const DocsPage = lazyRouteComponent(() => import("./pages/Docs"), "DocsPage");
+const MemoriesPage = lazyRouteComponent(() => import("./pages/Memories"), "MemoriesPage");
+const MemoryDetailPage = lazyRouteComponent(() => import("./pages/Memories"), "MemoryDetailPage");
+const NodePage = lazyRouteComponent(() => import("./pages/Node"), "NodePage");
+const NodesPage = lazyRouteComponent(() => import("./pages/Nodes"), "NodesPage");
+const OrganizationPage = lazyRouteComponent(() => import("./pages/Organization"), "OrganizationPage");
+const OverviewPage = lazyRouteComponent(() => import("./pages/Overview"), "OverviewPage");
+const ProjectsPage = lazyRouteComponent(() => import("./pages/Projects"), "ProjectsPage");
+const QuestionDetailPage = lazyRouteComponent(() => import("./pages/Questions"), "QuestionDetailPage");
+const QuestionsPage = lazyRouteComponent(() => import("./pages/Questions"), "QuestionsPage");
+const ReviewPage = lazyRouteComponent(() => import("./pages/Review"), "ReviewPage");
+const ReviewsPage = lazyRouteComponent(() => import("./pages/Reviews"), "ReviewsPage");
+const SandboxesPage = lazyRouteComponent(() => import("./pages/Sandboxes"), "SandboxesPage");
+const SchedulesPage = lazyRouteComponent(() => import("./pages/Schedules"), "SchedulesPage");
+const SessionPage = lazyRouteComponent(() => import("./pages/Session"), "SessionPage");
+const SessionsPage = lazyRouteComponent(() => import("./pages/Sessions"), "SessionsPage");
+const SettingsPage = lazyRouteComponent(() => import("./pages/Settings"), "SettingsPage");
+const SkillDetailPage = lazyRouteComponent(() => import("./pages/Skills"), "SkillDetailPage");
+const SkillsPage = lazyRouteComponent(() => import("./pages/Skills"), "SkillsPage");
+const TasksPage = lazyRouteComponent(() => import("./pages/Tasks"), "TasksPage");
+const WorkspacePage = lazyRouteComponent(() => import("./pages/Workspace"), "WorkspacePage");
+
+const DOCS_TABS: readonly DocsTab[] = ["getting-started", "workflows", "reference"];
+
+function isDocsTab(v: unknown): v is DocsTab {
+  return typeof v === "string" && (DOCS_TABS as readonly string[]).includes(v);
+}
 
 /** A free-text query param: its string, or undefined when absent or empty. */
 function text(v: unknown): string | undefined {
