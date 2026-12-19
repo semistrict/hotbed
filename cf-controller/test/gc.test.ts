@@ -117,6 +117,46 @@ describe("the controller's bucket collector", () => {
 		expect(await controllerEnv.GC_BUCKET.head(STRAY)).toBeNull();
 	});
 
+	it("skips the scheduled bucket GC sweep when gc_sweep_paused is set", async () => {
+		await controllerEnv.GC_BUCKET.put(STRAY, new Uint8Array([1, 2, 3, 4]));
+		const queued: CellMessage[] = [];
+		const sweepEnv: ControllerEnv = {
+			...controllerEnv,
+			GC_QUEUE: {
+				async sendBatch(messages: Iterable<MessageSendRequest<CellMessage>>) {
+					for (const m of messages) queued.push(m.body);
+				},
+			} as unknown as Queue<CellMessage>,
+		};
+
+		const setPaused = async (paused: boolean) => {
+			const res = await worker.fetch(
+				new Request("https://hotbed.test/hotbed.v1.ClusterService/SetWorkerConfig", {
+					method: "POST",
+					headers: { ...OWNER_AUTH, "Content-Type": "application/json" },
+					body: JSON.stringify({ config: { controller: { gcSweepPaused: paused } } }),
+				}),
+				controllerEnv,
+			);
+			expect(res.status).toBe(200);
+		};
+
+		await setPaused(true);
+		try {
+			await worker.scheduled({} as ScheduledController, sweepEnv);
+			expect(queued).toEqual([]);
+			expect(await controllerEnv.GC_BUCKET.head(STRAY)).not.toBeNull();
+
+			await setPaused(false);
+			await worker.scheduled({} as ScheduledController, sweepEnv);
+			expect(queued).toEqual([
+				{ cell: "0/1", sweepStartedMs: expect.any(Number), leaseMs: 600_000, shredded: [] },
+			]);
+		} finally {
+			await setPaused(false);
+		}
+	});
+
 	it("returns paginated orphan audit data and enqueues orphan retires", async () => {
 		// Seed a node_state workspace whose proto3 JSON omits default uint64 tenant=0.
 		const stub = controllerEnv.CONTROLLER.getByName("default");

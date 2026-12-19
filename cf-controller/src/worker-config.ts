@@ -312,6 +312,9 @@ export function mergeOrgControllerConfig(
 	if (patch.defaultReviewModel !== undefined) {
 		out.defaultReviewModel = patch.defaultReviewModel.trim();
 	}
+	if (patch.gcSweepPaused !== undefined) {
+		out.gcSweepPaused = patch.gcSweepPaused;
+	}
 	return out;
 }
 

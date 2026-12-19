@@ -5393,8 +5393,12 @@ type OrgControllerConfig struct {
 	// (e.g. "claude-opus-5-5", "gpt-6.2-astra"). Default: "claude-opus-5-5".
 	// Empty string resets to the built-in default.
 	DefaultReviewModel *string `protobuf:"bytes,5,opt,name=default_review_model,json=defaultReviewModel,proto3,oneof" json:"default_review_model,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	// Pause the daily scheduled CladeFS bucket GC sweep (`0 4 * * *` cron).
+	// CI R2 object TTL cleanup and manual `/api/gc/*` endpoints remain active.
+	// Default: false.
+	GcSweepPaused *bool `protobuf:"varint,6,opt,name=gc_sweep_paused,json=gcSweepPaused,proto3,oneof" json:"gc_sweep_paused,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *OrgControllerConfig) Reset() {
@@ -5460,6 +5464,13 @@ func (x *OrgControllerConfig) GetDefaultReviewModel() string {
 		return *x.DefaultReviewModel
 	}
 	return ""
+}
+
+func (x *OrgControllerConfig) GetGcSweepPaused() bool {
+	if x != nil && x.GcSweepPaused != nil {
+		return *x.GcSweepPaused
+	}
+	return false
 }
 
 // Organization-scoped worker and controller configuration: either organization
@@ -56265,19 +56276,21 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\x1e_max_optional_duration_secondsB \n" +
 	"\x1e_max_required_duration_secondsB\x15\n" +
 	"\x13_idle_delay_secondsB\x13\n" +
-	"\x11_disable_optional\"\xae\x03\n" +
+	"\x11_disable_optional\"\xef\x03\n" +
 	"\x13OrgControllerConfig\x12D\n" +
 	"\x1csession_idle_timeout_seconds\x18\x01 \x01(\x05H\x00R\x19sessionIdleTimeoutSeconds\x88\x01\x01\x127\n" +
 	"\x15offline_grace_seconds\x18\x02 \x01(\x05H\x01R\x13offlineGraceSeconds\x88\x01\x01\x12$\n" +
 	"\vconfig_repo\x18\x03 \x01(\tH\x02R\n" +
 	"configRepo\x88\x01\x01\x12;\n" +
 	"\x17default_review_provider\x18\x04 \x01(\tH\x03R\x15defaultReviewProvider\x88\x01\x01\x125\n" +
-	"\x14default_review_model\x18\x05 \x01(\tH\x04R\x12defaultReviewModel\x88\x01\x01B\x1f\n" +
+	"\x14default_review_model\x18\x05 \x01(\tH\x04R\x12defaultReviewModel\x88\x01\x01\x12+\n" +
+	"\x0fgc_sweep_paused\x18\x06 \x01(\bH\x05R\rgcSweepPaused\x88\x01\x01B\x1f\n" +
 	"\x1d_session_idle_timeout_secondsB\x18\n" +
 	"\x16_offline_grace_secondsB\x0e\n" +
 	"\f_config_repoB\x1a\n" +
 	"\x18_default_review_providerB\x17\n" +
-	"\x15_default_review_model\"\x89\x04\n" +
+	"\x15_default_review_modelB\x12\n" +
+	"\x10_gc_sweep_paused\"\x89\x04\n" +
 	"\fWorkerConfig\x12\x12\n" +
 	"\x04node\x18\x01 \x01(\tR\x04node\x12,\n" +
 	"\x0fdefault_runtime\x18\x02 \x01(\tH\x00R\x0edefaultRuntime\x88\x01\x01\x12\x19\n" +

@@ -1179,6 +1179,10 @@ message OrgControllerConfig {
   // (e.g. "claude-opus-5-5", "gpt-6.2-astra"). Default: "claude-opus-5-5".
   // Empty string resets to the built-in default.
   optional string default_review_model = 5;
+  // Pause the daily scheduled CladeFS bucket GC sweep (`0 4 * * *` cron).
+  // CI R2 object TTL cleanup and manual `/api/gc/*` endpoints remain active.
+  // Default: false.
+  optional bool gc_sweep_paused = 6;
 }
 
 // Organization-scoped worker and controller configuration: either organization

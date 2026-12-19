@@ -806,6 +806,14 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 	}
 
 	/**
+	 * Reports whether the default org's controller config pauses the daily
+	 * scheduled CladeFS bucket GC sweep (`OrgControllerConfig.gc_sweep_paused`).
+	 */
+	isGcSweepPaused(): boolean {
+		return this.store.workerConfigs.get("")?.controller?.gcSweepPaused === true;
+	}
+
+	/**
 	 * Lists every live CladeFS cell ID (`<base32-tenant>/<base32-cell>`) referenced
 	 * by ControllerDO across `shared_bases`, `workspace_snapshots`, `workspace_captures`,
 	 * `node_state` (bases & workspaces), and OS base images in `kv_meta`.

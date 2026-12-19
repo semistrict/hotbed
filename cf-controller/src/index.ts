@@ -571,7 +571,12 @@ export default {
 	// The controller's only cron trigger: the bucket collector's sweep (collector.ts)
 	// and CI R2 object TTL cleanup.
 	async scheduled(_controller: ScheduledController, env: ControllerEnv): Promise<void> {
-		await sweepBucket(env);
+		const paused = await env.CONTROLLER.getByName("default").isGcSweepPaused();
+		if (paused) {
+			console.warn("cladefs bucket GC sweep skipped: gc_sweep_paused is set");
+		} else {
+			await sweepBucket(env);
+		}
 		await sweepCIObjects(env.GC_BUCKET);
 	},
 
