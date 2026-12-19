@@ -495,7 +495,13 @@ export function createClusterService(
 				ctrl.noteSessionsWork(res.sessions);
 			}
 			if (res.lost.length > 0) ctrl.loseRuns(res.lost);
-			if (res.finished) await ctrl.settleRuns();
+			if (res.finished) {
+				// Update scheduled-run outcomes synchronously in SQLite, then run async
+				// workspace release / CI log archival in waitUntil so PushEvents never
+				// stalls behind slow worker-tunnel or R2 I/O.
+				const toEnd = ctrl.settleScheduleRunsSync();
+				ctrl.waitUntil(ctrl.finishSettledRuns(toEnd));
+			}
 			if (res.finished || res.lost.length > 0) {
 				ctrl.nodeChanges.wake(caller.hostname);
 				ctrl.capacityChanges.wake("*");

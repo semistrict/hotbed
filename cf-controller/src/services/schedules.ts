@@ -228,8 +228,8 @@ export function createScheduleService(
 				await notStarted(run, new Error("the controller stopped while starting it"));
 			}
 		}
-		// 2. Settle finished runs.
-		await ctrl.settleRuns();
+		// 2. Settle finished scheduled runs (CI runs are settled by tickCI next).
+		await ctrl.settleRuns({ skipCISettle: true });
 
 		// 3. Check due schedules.
 		const nowMs = ctrl.now();

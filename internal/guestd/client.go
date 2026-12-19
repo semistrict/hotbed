@@ -741,6 +741,12 @@ func (c *Client) StartShell(ctx context.Context, req ShellOpenRequest, sio unit.
 					}
 					return
 				case frameError:
+					if len(payload) > 0 {
+						_, _ = h.ptyPeer.Write(payload)
+						if payload[len(payload)-1] != '\n' {
+							_, _ = h.ptyPeer.Write([]byte("\r\n"))
+						}
+					}
 					h.setExit(1)
 					return
 				}

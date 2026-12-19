@@ -932,24 +932,26 @@ export class ControllerContext {
 			run.endedAt = ended;
 			this.store.schedules.updateLiveRun(run);
 		}
-		for (const ws of wss) {
-			try {
-				await this.releaseWorkspace(ws.id, `session ${id} ended: ${reason}`);
-			} catch (err) {
-				const c = codeOf(err);
-				if (c === ErrorCode.NotFound) continue;
-				if (c === ErrorCode.WorkerUnreachable) {
-					// Worker's next heartbeat releases it.
-					continue;
+		await Promise.all(
+			wss.map(async (ws) => {
+				try {
+					await this.releaseWorkspace(ws.id, `session ${id} ended: ${reason}`);
+				} catch (err) {
+					const c = codeOf(err);
+					if (c === ErrorCode.NotFound) return;
+					if (c === ErrorCode.WorkerUnreachable) {
+						// Worker's next heartbeat releases it.
+						return;
+					}
+					this.store.daemonLogs.log(
+						DaemonLogLevel.WARN,
+						"release workspace on session end",
+						{ workspace: ws.id, session: id, err: String(err) },
+						this.now(),
+					);
 				}
-				this.store.daemonLogs.log(
-					DaemonLogLevel.WARN,
-					"release workspace on session end",
-					{ workspace: ws.id, session: id, err: String(err) },
-					this.now(),
-				);
-			}
-		}
+			}),
+		);
 		this.sessionWakes.wake(id);
 		return this.store.sessions.get(id);
 	}
@@ -967,7 +969,7 @@ export class ControllerContext {
 		}
 	}
 
-	async settleRuns(): Promise<void> {
+	settleScheduleRunsSync(): Array<{ id: string; reason: string }> {
 		const toEnd: Array<{ id: string; reason: string }> = [];
 		for (const run of this.store.schedules.allLiveRuns()) {
 			if (!run.commandId) continue;
@@ -994,6 +996,13 @@ export class ControllerContext {
 				toEnd.push({ id: run.sessionId, reason: "its scheduled run succeeded" });
 			}
 		}
+		return toEnd;
+	}
+
+	async finishSettledRuns(
+		toEnd: Array<{ id: string; reason: string }>,
+		opts?: { skipCISettle?: boolean },
+	): Promise<void> {
 		for (const e of toEnd) {
 			try {
 				await this.endSession(e.id, e.reason);
@@ -1006,9 +1015,14 @@ export class ControllerContext {
 				);
 			}
 		}
-		if (this.onRunsSettledFn) {
+		if (!opts?.skipCISettle && this.onRunsSettledFn) {
 			await this.onRunsSettledFn();
 		}
+	}
+
+	async settleRuns(opts?: { skipCISettle?: boolean }): Promise<void> {
+		const toEnd = this.settleScheduleRunsSync();
+		await this.finishSettledRuns(toEnd, opts);
 	}
 
 	async reapIdle(): Promise<void> {

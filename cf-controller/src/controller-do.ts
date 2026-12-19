@@ -550,11 +550,6 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 				fn: () => this.cloudSvc.reconcile(),
 			},
 			{
-				name: "settle scheduled runs",
-				level: DaemonLogLevel.ERROR,
-				fn: () => this.ctrl.settleRuns(),
-			},
-			{
 				name: "refresh GitHub builds",
 				level: DaemonLogLevel.WARN,
 				fn: async () => {

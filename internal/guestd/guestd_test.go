@@ -1024,8 +1024,13 @@ func TestTerminalOutputOfAShellThatExitsAtOnceReachesItsClient(t *testing.T) {
 	const n = 32
 	outs := make([]bytes.Buffer, n)
 	errs := make(chan error, n)
+	// Bound concurrent PTYs to 8 so macOS runners with a small kern.tty.ptmx_max
+	// do not exhaust PTY devices while other tests run in parallel.
+	sem := make(chan struct{}, 8)
 	for i := range n {
 		go func() {
+			sem <- struct{}{}
+			defer func() { <-sem }()
 			h, err := client.StartShell(ctx, guestd.ShellOpenRequest{
 				Argv: []string{"/bin/sh", "-c", fmt.Sprintf("echo SHELL-%d", i)},
 				Dir:  workDir,
@@ -1040,11 +1045,12 @@ func TestTerminalOutputOfAShellThatExitsAtOnceReachesItsClient(t *testing.T) {
 				defer close(copied)
 				_, _ = io.Copy(&outs[i], h.PTY())
 			}()
-			if code := h.Wait(); code != 0 {
-				errs <- fmt.Errorf("shell %d exited %d", i, code)
+			code := h.Wait()
+			<-copied
+			if code != 0 {
+				errs <- fmt.Errorf("shell %d exited %d (output: %q)", i, code, outs[i].String())
 				return
 			}
-			<-copied
 			errs <- nil
 		}()
 	}
@@ -1057,6 +1063,33 @@ func TestTerminalOutputOfAShellThatExitsAtOnceReachesItsClient(t *testing.T) {
 		if want := fmt.Sprintf("SHELL-%d\r\n", i); outs[i].String() != want {
 			t.Errorf("output of shell %d = %q, want %q", i, outs[i].String(), want)
 		}
+	}
+}
+
+func TestTerminalErrorMessageReachesClient(t *testing.T) {
+	workDir := t.TempDir()
+	client, _ := startTestGuestd(t, workDir)
+	h, err := client.StartShell(t.Context(), guestd.ShellOpenRequest{
+		Argv: []string{"/nonexistent-hotbed-shell-binary"},
+		Dir:  workDir,
+	}, unit.ShellIO{PTY: true, Cols: 80, Rows: 24, Term: "xterm-256color"})
+	if err != nil {
+		t.Fatalf("StartShell: %v", err)
+	}
+	defer h.Close()
+	var out bytes.Buffer
+	copied := make(chan struct{})
+	go func() {
+		defer close(copied)
+		_, _ = io.Copy(&out, h.PTY())
+	}()
+	code := h.Wait()
+	<-copied
+	if code == 0 {
+		t.Fatalf("expected non-zero exit code for missing binary")
+	}
+	if !strings.Contains(out.String(), "nonexistent-hotbed-shell-binary") {
+		t.Fatalf("expected PTY error output to contain error detail, got %q", out.String())
 	}
 }
 

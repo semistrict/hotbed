@@ -6067,15 +6067,16 @@ export function createCIService(
 					runPlan = null;
 				}
 				const jobs = ctrl.store.ci.listJobs(run.id);
-				const runSkipped: string[] = [];
+				const matchedJobs: CIJobRow[] = [];
 				for (const job of jobs) {
 					if (job.status !== "queued" && job.status !== "running") continue;
 					const placeholder = isUnexpandedDynamicMatrixPlaceholder(runPlan, run.id, job);
 					if (!ruleMatchesJob(rule, run.workflowName, job, placeholder)) continue;
-					await skipActiveJob(run, job, rule, nowMs);
-					runSkipped.push(job.id);
-					skippedJobIds.push(job.id);
+					matchedJobs.push(job);
 				}
+				await Promise.all(matchedJobs.map((job) => skipActiveJob(run, job, rule, nowMs)));
+				const runSkipped = matchedJobs.map((job) => job.id);
+				skippedJobIds.push(...runSkipped);
 				if (runSkipped.length > 0) {
 					affectedRunIds.push(run.id);
 					const stillActive = await settleRun(ctrl.store.ci.getRun(run.id));
