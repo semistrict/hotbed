@@ -443,13 +443,14 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 	};
 
 	let lastSweepAt = 0;
+	const LAST_WORK_WRITE_MIN_INTERVAL_MS = 60_000;
 
 	const reconcile = async (): Promise<void> => {
 		const nowMs = ctrl.now();
 		ctrl.store.cloud.pruneDestroyed(nowMs - KEEP_DESTROYED_MS);
-		const live = ctrl.store.cloud.hasLive();
+		const liveNodes = ctrl.store.cloud.list(LIVE_CLOUD_STATES);
 		if (!secret("vultr")) {
-			if (live) {
+			if (liveNodes.length > 0) {
 				throw hotbedError(
 					ErrorCode.NotInitialized,
 					"cloud nodes are up but no Vultr API key is set: none can be deleted",
@@ -457,8 +458,56 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 			}
 			return;
 		}
-		// With no cloud node, only the sweep for strays has anything to do.
-		if (!live && nowMs - lastSweepAt < SWEEP_EVERY_MS) return;
+		// Skip external provider polling (worker-relayed HTTP to api.vultr.com)
+		// between SWEEP_EVERY_MS sweeps when every live cloud node is already in
+		// steady-state READY/DRAINING, online, has its instanceId, and has not
+		// reached idleDestroyAfter. Still track lastWorkAt locally so idle timers
+		// stay accurate without burning a multi-second Vultr poll every 15s.
+		let needsProviderPoll = lastSweepAt === 0 || nowMs - lastSweepAt >= SWEEP_EVERY_MS;
+		if (!needsProviderPoll && liveNodes.length > 0) {
+			for (const n of liveNodes) {
+				if (
+					!n.instanceId ||
+					(n.state !== CloudNodeState.READY && n.state !== CloudNodeState.DRAINING)
+				) {
+					needsProviderPoll = true;
+					break;
+				}
+				if (n.state === CloudNodeState.DRAINING) {
+					const prev = Number(n.lastWorkAt ?? 0n);
+					if (prev === 0 || nowMs - prev >= LAST_WORK_WRITE_MIN_INTERVAL_MS) {
+						n.lastWorkAt = BigInt(nowMs);
+						ctrl.store.cloud.save(n);
+					}
+					continue;
+				}
+				const { row, online } = joinedRow(n);
+				if (!online) {
+					needsProviderPoll = true;
+					break;
+				}
+				const idle = idleDestroyMs(n.idleDestroyAfter);
+				if (n.nodeId && hasWork(ctrl, n.nodeId, row?.hb)) {
+					const minWriteInterval =
+						idle > 0
+							? Math.min(LAST_WORK_WRITE_MIN_INTERVAL_MS, Math.floor(idle / 4))
+							: LAST_WORK_WRITE_MIN_INTERVAL_MS;
+					const prev = Number(n.lastWorkAt ?? 0n);
+					if (prev === 0 || nowMs - prev >= minWriteInterval) {
+						n.lastWorkAt = BigInt(nowMs);
+						ctrl.store.cloud.save(n);
+					}
+					continue;
+				}
+				const createdAt = Number(n.created?.at ?? 0n);
+				const since = Number(n.lastWorkAt ?? n.readyAt ?? BigInt(createdAt));
+				if (idle > 0 && nowMs - since >= idle) {
+					needsProviderPoll = true;
+					break;
+				}
+			}
+		}
+		if (!needsProviderPoll) return;
 		const p = provider();
 		const servers = await p.list(tag);
 		lastSweepAt = nowMs;
