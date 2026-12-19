@@ -2273,3 +2273,87 @@ func TestMissingCaptureSkippedAcrossWorkspaceRequests(t *testing.T) {
 		t.Fatalf("forked missing capture %d times, want once", got)
 	}
 }
+
+// Regression test for live cladefs incident where a 3-hour-old workspace
+// (zzsxmwgt, forked before a step hash update) went idle and auto-captured
+// over a newer warm base (fhdngris), regressing the cluster's shared base back
+// to a stale step hash and forcing another full freshen.
+func TestAutoCaptureRejectsStaleStepHashes(t *testing.T) {
+	ctx := t.Context()
+	vmb, _ := newTestVMBackend(t, newStrictVMCladefsClient(), newFakeVMLauncher())
+	dir := t.TempDir()
+	eng, err := NewEngine(ctx, EngineConfig{
+		Dir: dir, NodeID: "node-1", Host: "node-1",
+		Store: &fake.Store{Root: filepath.Join(dir, "volumes")}, Units: &fake.Units{}, System: fake.NewSystem(),
+		VM: vmb, Runtime: vmb.Runtime(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { eng.Close() })
+	key := vmb.baseKeyFor(eng.cfg.BaseSpec)
+
+	// Held warm base has the new 160-bazel-build hash.
+	vmb.heldBases().hold("cladefs", &projectBase{
+		Ref:          cladefs.CellRef{Tenant: vmb.tenantID(), Cell: 500, Version: 2},
+		BaseID:       "cladefs-vm-cap-fresh",
+		BaseKey:      key,
+		ScratchEpoch: 9,
+		SetupHash:    "setup-new",
+		StepHashes:   map[string]string{"cladefs/160-bazel-build": "new-hash"},
+	}, true, true)
+
+	staleWS := &workspace{
+		rec: &pb.WorkspaceRecord{
+			Workspace:    &pb.Workspace{Id: "stalews", Project: "cladefs", Runtime: runtime.KindVM},
+			BaseKey:      key,
+			ScratchEpoch: 9,
+			SetupHash:    "setup-old",
+			StepHashes:   map[string]string{"cladefs/160-bazel-build": "old-hash"},
+		},
+	}
+	freshWS := &workspace{
+		rec: &pb.WorkspaceRecord{
+			Workspace:    &pb.Workspace{Id: "freshws", Project: "cladefs", Runtime: runtime.KindVM},
+			BaseKey:      key,
+			ScratchEpoch: 9,
+			SetupHash:    "setup-new",
+			StepHashes:   map[string]string{"cladefs/160-bazel-build": "new-hash"},
+		},
+	}
+
+	eng.mu.Lock()
+	defer eng.mu.Unlock()
+
+	if reason := eng.autoCaptureStaleReasonLocked(staleWS, vmb, false); reason == "" {
+		t.Fatal("staleWS was allowed to auto-promote over newer held SetupHash/StepHashes")
+	}
+	if reason := eng.autoCaptureStaleReasonLocked(freshWS, vmb, false); reason != "" {
+		t.Fatalf("freshWS rejected for auto-promote: %q", reason)
+	}
+
+	// Even when held has no SetupHash (only StepHashes), stale step hash is rejected.
+	vmb.heldBases().hold("cladefs", &projectBase{
+		Ref:          cladefs.CellRef{Tenant: vmb.tenantID(), Cell: 501, Version: 2},
+		BaseID:       "cladefs-vm-cap-fresh2",
+		BaseKey:      key,
+		ScratchEpoch: 9,
+		StepHashes:   map[string]string{"cladefs/160-bazel-build": "new-hash"},
+	}, true, true)
+	if reason := eng.autoCaptureStaleReasonLocked(staleWS, vmb, false); reason != "step_hashes_behind_held:cladefs/160-bazel-build" {
+		t.Fatalf("staleWS reason = %q, want step_hashes_behind_held:cladefs/160-bazel-build", reason)
+	}
+
+	// Known repo steps also block stale explicit captures (e.g. CaptureBase=true).
+	eng.repoSteps.learn("cladefs", projectKnown{
+		At:    eng.now(),
+		Spec:  eng.cfg.BaseSpec,
+		Steps: []*pb.Step{{Name: "cladefs/160-bazel-build", Hash: "new-hash"}},
+	})
+	if reason := eng.autoCaptureStaleReasonLocked(staleWS, vmb, true); reason != "step_hashes_stale:cladefs/160-bazel-build" {
+		t.Fatalf("staleWS explicit capture reason = %q, want step_hashes_stale:cladefs/160-bazel-build", reason)
+	}
+	if reason := eng.autoCaptureStaleReasonLocked(freshWS, vmb, true); reason != "" {
+		t.Fatalf("freshWS explicit capture rejected: %q", reason)
+	}
+}

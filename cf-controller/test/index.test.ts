@@ -3232,6 +3232,7 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 		);
 		expect(hbBuilding.adoptBases.map((sb) => sb.cell?.cell)).toEqual([777n]);
 		expect(hbBuilding.adoptBases[0]?.cell?.baseId).toBe("adopt-proj-vm-cap-1");
+		expect(hbBuilding.adoptBases[0]?.capturedAt).toBeGreaterThan(0n);
 
 		// Once peer b finishes (WARM), adoptBases goes back to empty.
 		await b.cluster.pushEvents(

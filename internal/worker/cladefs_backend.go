@@ -2004,6 +2004,52 @@ func workDiskTooFullForAutoCapture(total, avail uint64) bool {
 	return used*100 >= total*autoCaptureMaxWorkDiskPct
 }
 
+// autoCaptureStaleReasonLocked reports why w must not be auto-captured as its
+// project's shared warm base ("" when eligible). Call with e.mu held.
+func (e *Engine) autoCaptureStaleReasonLocked(w *workspace, b cladefsBackend, explicitCapture bool) string {
+	ws := w.ws()
+	if held, _ := b.heldBases().get(ws.Project); held != nil {
+		if held.ScratchEpoch > 0 && w.rec.ScratchEpoch < held.ScratchEpoch {
+			return "scratch_epoch_behind_held"
+		}
+		if held.BaseKey != "" && w.rec.BaseKey != "" && w.rec.BaseKey != held.BaseKey {
+			return "base_key_differs_from_held"
+		}
+		if !explicitCapture {
+			if held.SetupHash != "" && w.rec.SetupHash != held.SetupHash {
+				return "setup_hash_differs_from_held"
+			}
+			for name, wantHash := range held.StepHashes {
+				if w.rec.StepHashes[name] != wantHash {
+					return "step_hashes_behind_held:" + name
+				}
+			}
+		}
+	}
+	baseSpec := e.cfg.BaseSpec
+	if known, _, everRead := e.repoSteps.known(ws.Project, e.now()); everRead {
+		baseSpec = known.Spec
+		for _, s := range known.Steps {
+			if w.rec.StepHashes[s.GetName()] != s.GetHash() {
+				return "step_hashes_stale:" + s.GetName()
+			}
+		}
+	}
+	if proj := e.projects[ws.Project]; proj != nil {
+		for _, s := range proj.GetSteps() {
+			if w.rec.StepHashes[s.GetName()] != s.GetHash() {
+				return "project_step_hashes_stale:" + s.GetName()
+			}
+		}
+	}
+	if w.rec.BaseKey != "" {
+		if curBaseKey := b.baseKeyFor(baseSpec); curBaseKey != "" && w.rec.BaseKey != curBaseKey {
+			return "base_key_stale"
+		}
+	}
+	return ""
+}
+
 // maybePromoteCaptureLocked checks whether a routine ephemeral workspace w has
 // written substantial build/cache data (>= autoPromoteMinOwnBytes) and, if so,
 // schedules it for automatic retroactive promotion and capture as its project's
@@ -2034,11 +2080,10 @@ func (e *Engine) maybePromoteCaptureLocked(w *workspace) {
 	if cell.GetCell() == 0 {
 		return
 	}
+	if reason := e.autoCaptureStaleReasonLocked(w, b, false); reason != "" {
+		return
+	}
 	if held, _ := b.heldBases().get(ws.Project); held != nil {
-		if (held.ScratchEpoch > 0 && w.rec.ScratchEpoch < held.ScratchEpoch) ||
-			(held.BaseKey != "" && w.rec.BaseKey != "" && w.rec.BaseKey != held.BaseKey) {
-			return
-		}
 		var wsCommitTime int64
 		for _, r := range ws.Repos {
 			if r.BaseCommitTime > wsCommitTime {
@@ -2049,15 +2094,6 @@ func (e *Engine) maybePromoteCaptureLocked(w *workspace) {
 			return
 		}
 		if held.CapturedAt > 0 && e.nowMs()-held.CapturedAt < autoPromoteCooldown.Milliseconds() {
-			return
-		}
-	}
-	if w.rec.BaseKey != "" {
-		baseSpec := e.cfg.BaseSpec
-		if known, _, everRead := e.repoSteps.known(ws.Project, e.now()); everRead {
-			baseSpec = known.Spec
-		}
-		if curBaseKey := b.baseKeyFor(baseSpec); curBaseKey != "" && w.rec.BaseKey != curBaseKey {
 			return
 		}
 	}
@@ -2191,26 +2227,13 @@ func (e *Engine) runWorkspaceCapture(ctx context.Context, w *workspace, b cladef
 		e.mu.Unlock()
 		return
 	}
-	if held, _ := b.heldBases().get(ws.Project); held != nil {
-		if (held.ScratchEpoch > 0 && w.rec.ScratchEpoch < held.ScratchEpoch) ||
-			(held.BaseKey != "" && w.rec.BaseKey != "" && w.rec.BaseKey != held.BaseKey) {
-			w.capturePending = false
-			w.captureEphemeral = false
-			e.mu.Unlock()
-			return
-		}
-	}
-	if w.rec.BaseKey != "" {
-		baseSpec := e.cfg.BaseSpec
-		if known, _, everRead := e.repoSteps.known(ws.Project, e.now()); everRead {
-			baseSpec = known.Spec
-		}
-		if curBaseKey := b.baseKeyFor(baseSpec); curBaseKey != "" && w.rec.BaseKey != curBaseKey {
-			w.capturePending = false
-			w.captureEphemeral = false
-			e.mu.Unlock()
-			return
-		}
+	if reason := e.autoCaptureStaleReasonLocked(w, b, w.rec.CaptureBase); reason != "" {
+		slog.Info("skipping auto-capture: workspace setup is stale relative to project base",
+			"workspace", ws.Id, "project", ws.Project, "reason", reason)
+		w.capturePending = false
+		w.captureEphemeral = false
+		e.mu.Unlock()
+		return
 	}
 	wsID := ws.Id
 	project := ws.Project

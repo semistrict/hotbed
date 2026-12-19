@@ -569,6 +569,9 @@ func (e *Engine) adoptPeerBases(b cladefsBackend, bases []*pb.SharedBase) {
 		if cmdID != "" {
 			stopCmdID := cmdID
 			why := fmt.Sprintf("adopted base %s already published by a peer", adopted.BaseID)
+			slog.Info("adopted peer base while local base build was running; cancelling duplicate freshen",
+				"project", sb.GetCell().GetProject(), "buildingBase", baseID, "adoptedBase", adopted.BaseID,
+				"cell", adopted.Ref.Cell, "command", stopCmdID)
 			e.startBgLocked(func(bgCtx context.Context) {
 				if _, err := e.Stop(bgCtx, stopCmdID, why); err != nil && bgCtx.Err() == nil {
 					slog.Warn("stop duplicate base build after adopting peer base", "command", stopCmdID, "adoptedBase", adopted.BaseID, "err", err)

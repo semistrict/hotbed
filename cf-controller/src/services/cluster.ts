@@ -619,14 +619,18 @@ export function createClusterService(
 					const key = `${b.project}/${rt}`;
 					if (seenAdopt.has(key)) continue;
 					seenAdopt.add(key);
-					const latest = ctrl.store.cladefs.latestSharedBase(
+					const latest = ctrl.store.cladefs.latestSharedBaseWithMeta(
 						b.project,
 						reqArch,
 						ctrl.cladefsTenantId,
 						rt,
 					);
-					if (latest?.cell && latest.cell.cell > 0n) {
-						adoptBases.push(latest);
+					if (latest?.base.cell && latest.base.cell.cell > 0n) {
+						const sb = latest.base;
+						if (sb.capturedAt === 0n && latest.seenAt > 0) {
+							sb.capturedAt = BigInt(latest.seenAt);
+						}
+						adoptBases.push(sb);
 					}
 				}
 			}

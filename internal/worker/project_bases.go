@@ -231,9 +231,10 @@ type heldBases struct {
 	fresh    map[string]bool
 	retired  []*pb.CladefsCell          // deleted as the controller asked, not yet reported
 	deletes  *bucketCellDeletes         // paces those deletes; shared with the baseRetirer
-	building map[string]activeBaseBuild // project -> base currently being built under locks[project]
-	adopted  map[string]*projectBase    // baseID -> peer-published base adopted while baseID was building
-	locks    sync.Map                   // project -> *ctxLock, held while its base freshens
+	building    map[string]activeBaseBuild // project -> base currently being built under locks[project]
+	adopted     map[string]*projectBase    // baseID -> peer-published base adopted while baseID was building
+	adoptLogged map[string]string          // baseID -> last logged skip signature to avoid spamming
+	locks       sync.Map                   // project -> *ctxLock, held while its base freshens
 }
 
 // ctxLock is a single-holder lock whose acquisition can be canceled via a
@@ -451,6 +452,9 @@ func (h *heldBases) setBuilding(project string, ab *activeBaseBuild) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if ab == nil || ab.baseID == "" {
+		if prev, ok := h.building[project]; ok {
+			delete(h.adoptLogged, prev.baseID)
+		}
 		delete(h.building, project)
 		return
 	}
@@ -490,12 +494,37 @@ func (h *heldBases) adoptForBuild(sb *pb.SharedBase, tenant uint64, buildCreated
 	if !building || ab.baseID == "" {
 		return "", nil, nil, false
 	}
+	logSkipOnce := func(reason string) {
+		sig := fmt.Sprintf("%d/%d:%s", cand.Ref.Cell, cand.Ref.Version, reason)
+		h.mu.Lock()
+		if h.adoptLogged == nil {
+			h.adoptLogged = map[string]string{}
+		}
+		if h.adoptLogged[ab.baseID] == sig {
+			h.mu.Unlock()
+			return
+		}
+		h.adoptLogged[ab.baseID] = sig
+		h.mu.Unlock()
+		slog.Info("skipped peer base candidate during active base build",
+			"project", project, "buildingBase", ab.baseID, "peerBase", cand.BaseID,
+			"cell", cand.Ref.Cell, "reason", reason)
+	}
 	matched := (ab.recipe != "" && cand.Recipe == ab.recipe) ||
 		(cand.BaseID != "" && cand.BaseID == ab.baseID)
-	if !matched && ab.project != nil && ab.baseKey != "" && buildCreatedAtMs != nil {
-		createdAt := buildCreatedAtMs(ab.baseID)
-		if createdAt > 0 && cand.CapturedAt > createdAt {
-			if drift, cold := baseHasStructuralDrift(ab.project, cand, ab.baseKey); !drift && cold == "" {
+	if !matched {
+		switch {
+		case ab.project == nil || ab.baseKey == "" || buildCreatedAtMs == nil:
+			logSkipOnce("missing_build_metadata")
+		default:
+			createdAt := buildCreatedAtMs(ab.baseID)
+			if createdAt <= 0 || cand.CapturedAt <= createdAt {
+				logSkipOnce(fmt.Sprintf("not_newer(capturedAt=%d,createdAt=%d)", cand.CapturedAt, createdAt))
+			} else if drift, cold := baseHasStructuralDrift(ab.project, cand, ab.baseKey); drift || cold != "" {
+				logSkipOnce(fmt.Sprintf("drift(cold=%q,baseKeyMatch=%v,epoch=%d/%d,setupHash=%q/%q)",
+					cold, cand.BaseKey == ab.baseKey, cand.ScratchEpoch, ab.project.GetScratchEpoch(),
+					cand.SetupHash, projectSetupHash(ab.project)))
+			} else {
 				matched = true
 			}
 		}
@@ -1009,6 +1038,7 @@ func (h *heldBases) settle(ctx context.Context, r baseRequest, plan basePlan, fa
 		Repos:         repos,
 		StepHashes:    projectStepHashes(p),
 		SetupRevision: proto.Int64(p.GetSetupRevision()),
+		CapturedAt:    now().UnixMilli(),
 	}, true, true)
 	if built.commit != nil {
 		built.commit()
