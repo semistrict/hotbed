@@ -1303,3 +1303,42 @@ func TestPutAndDeleteFile(t *testing.T) {
 		t.Fatalf("DeleteFile / = %v, want InvalidArgument", err)
 	}
 }
+
+func TestStartCommandUserExecErrors(t *testing.T) {
+	workDir := t.TempDir()
+	client, _ := startTestGuestd(t, workDir)
+	ctx := t.Context()
+
+	// Unsplit shell command passed as argv[0] (contains '/' so bypasses LookPath
+	// and hits fork/exec ENOENT): classified as FailedPrecondition with a hint.
+	_, err := client.StartCommand(ctx, &guestdv1.StartCommandRequest{
+		Id:   "shell-str-1",
+		Argv: []string{"pnpm --filter @app/web build && pnpm test"},
+		Dir:  workDir,
+	})
+	if err == nil {
+		t.Fatal("StartCommand with shell string succeeded, want error")
+	}
+	if connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("StartCommand(shell string) code = %v, want FailedPrecondition (err=%v)", connect.CodeOf(err), err)
+	}
+	if !strings.Contains(err.Error(), "sh -c") {
+		t.Fatalf("StartCommand(shell string) err = %q, want sh -c hint", err.Error())
+	}
+
+	// Bare missing binary (LookPath ErrNotFound): FailedPrecondition, no shell hint.
+	_, err = client.StartCommand(ctx, &guestdv1.StartCommandRequest{
+		Id:   "missing-bin-1",
+		Argv: []string{"definitely-no-such-hotbed-binary-xyz"},
+		Dir:  workDir,
+	})
+	if err == nil {
+		t.Fatal("StartCommand with missing binary succeeded, want error")
+	}
+	if connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("StartCommand(missing bin) code = %v, want FailedPrecondition (err=%v)", connect.CodeOf(err), err)
+	}
+	if strings.Contains(err.Error(), "sh -c") {
+		t.Fatalf("StartCommand(missing bin) err = %q, unexpected sh -c hint for plain binary name", err.Error())
+	}
+}

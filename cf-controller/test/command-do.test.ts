@@ -372,6 +372,39 @@ describe("CommandDO per-command SQLite storage via typed Workers RPC", () => {
 				receivedAt: 1_700_000_200_000n,
 			},
 		]);
+
+		// QueryOutput serves finished commands directly from CommandDO when the worker
+		// is offline, supporting settling, range paging, grep, and exclude.
+		await worker.cluster.pushCommandOutput({
+			commandId: cmdId,
+			chunks: [
+				{
+					offset: 0n,
+					nextOffset: BigInt(b1.byteLength),
+					receivedAt: 1_700_000_100_000n,
+					data: b1,
+				},
+				{
+					offset: BigInt(b1.byteLength),
+					nextOffset: BigInt(b1.byteLength + b2.byteLength),
+					receivedAt: 1_700_000_200_000n,
+					data: b2,
+				},
+			],
+			eof: true,
+		});
+		const queried = await owner.workspaces.queryOutput({
+			id: cmdId,
+			grep: ["progress|ok"],
+			exclude: ["hello"],
+		});
+		expect(queried.state).toBe(CommandState.SUCCEEDED);
+		expect(queried.totalLines).toBe(3n);
+		expect(queried.matches).toBe(2n);
+		expect(queried.lines.map((l) => [l.number, l.text, l.match])).toEqual([
+			[2n, "progress 100%", true],
+			[3n, "ok", true],
+		]);
 	});
 
 	it("serves ControllerDO via typed Workers RPC and rejects non-WebSocket HTTP fetch() calls", async () => {

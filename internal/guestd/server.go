@@ -394,7 +394,7 @@ func (s *Server) StartCommand(_ context.Context, req *guestdv1.StartCommandReque
 	if err != nil {
 		_ = logFile.Close()
 		s.mu.Unlock()
-		return nil, connect.NewError(connect.CodeInternal, "start command: "+err.Error())
+		return nil, startCommandError(req.Argv, err)
 	}
 	cmd.Dir = dir
 	var master, slave *os.File
@@ -449,7 +449,7 @@ func (s *Server) StartCommand(_ context.Context, req *guestdv1.StartCommandReque
 			cg.remove()
 		}
 		s.mu.Unlock()
-		return nil, connect.NewError(connect.CodeInternal, "start command: "+err.Error())
+		return nil, startCommandError(req.Argv, err)
 	}
 	pid := cmd.Process.Pid
 	if cg != nil && !usedCgroupFD {
@@ -1148,6 +1148,29 @@ func exitCodeOf(err error) int {
 // commandWithEnv constructs an *exec.Cmd resolving a bare argv[0] against the
 // PATH in env rather than guestd's own PID-1 PATH (which lacks workspace tool
 // directories such as /work/.hotbed/bin).
+func startCommandError(argv []string, err error) error {
+	if errors.Is(err, exec.ErrNotFound) ||
+		errors.Is(err, os.ErrNotExist) ||
+		errors.Is(err, syscall.ENOENT) ||
+		errors.Is(err, syscall.EACCES) ||
+		errors.Is(err, syscall.ENOEXEC) ||
+		errors.Is(err, syscall.EISDIR) ||
+		errors.Is(err, syscall.ENOTDIR) {
+		msg := "start command: " + err.Error()
+		if len(argv) > 0 &&
+			(errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOENT)) &&
+			looksLikeShellCommand(argv[0]) {
+			msg += "; argv[0] is executed directly without a shell — pass e.g. sh -c '...' to run shell syntax"
+		}
+		return connect.NewError(connect.CodeFailedPrecondition, msg)
+	}
+	return connect.NewError(connect.CodeInternal, "start command: "+err.Error())
+}
+
+func looksLikeShellCommand(arg0 string) bool {
+	return strings.ContainsAny(arg0, " \t\n;|") || strings.Contains(arg0, "&&")
+}
+
 func commandWithEnv(argv, env []string) (*exec.Cmd, error) {
 	name := argv[0]
 	path := name

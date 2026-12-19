@@ -377,7 +377,7 @@ export class Screen {
 	}
 }
 
-function chunksNeedSettle(chunks: TimedOutputChunk[]): boolean {
+export function chunksNeedSettle(chunks: TimedOutputChunk[]): boolean {
 	for (const c of chunks) {
 		for (let i = 0; i < c.data.length; i++) {
 			const b = c.data[i];

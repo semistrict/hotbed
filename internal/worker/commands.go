@@ -11,6 +11,7 @@ import (
 	"maps"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -18,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"connectrpc.com/connect/v2"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/semistrict/hotbed/internal/api"
@@ -1458,7 +1460,11 @@ func (e *Engine) admit(ctx context.Context) {
 				e.mu.Unlock()
 				continue
 			}
-			slog.Error("start command", "command", cmdID, "err", err)
+			if isUserStartError(err) {
+				slog.Info("start command failed", "command", cmdID, "err", err)
+			} else {
+				slog.Error("start command", "command", cmdID, "err", err)
+			}
 			if !alreadyEnded && !stopping {
 				wsID := c.cmd().WorkspaceId
 				if w, ok := e.workspaces[wsID]; ok && w.ws().State != released {
@@ -2994,4 +3000,15 @@ func orDefault(s, d string) string {
 		return d
 	}
 	return s
+}
+
+func isUserStartError(err error) bool {
+	if errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	switch connect.CodeOf(err) {
+	case connect.CodeFailedPrecondition, connect.CodeInvalidArgument, connect.CodeNotFound:
+		return true
+	}
+	return false
 }

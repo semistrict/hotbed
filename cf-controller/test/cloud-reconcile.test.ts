@@ -10,7 +10,7 @@ import {
 	StampSchema,
 	type CloudNode,
 } from "../src/gen/hotbed/v1/hotbed_pb.ts";
-import { createCloudService } from "../src/services/cloud.ts";
+import { createCloudService, NO_RELAY_WORKER_MSG } from "../src/services/cloud.ts";
 
 function makeCloudHarness() {
 	let nowMs = 1_700_000_000_000;
@@ -192,5 +192,19 @@ describe("cloud reconcile polling", () => {
 		await h.svc.reconcile();
 		expect(h.listMock).toHaveBeenCalledTimes(2);
 		expect(h.destroyMock).toHaveBeenCalledWith("bm-1");
+	});
+
+	it("silently defers initial Vultr poll during startup relay grace window until a worker connects or grace expires", async () => {
+		const h = makeCloudHarness();
+		h.listMock.mockRejectedValue(new Error(NO_RELAY_WORKER_MSG));
+
+		// Immediately after DO startup (0s and 30s): deferred without throwing.
+		await expect(h.svc.reconcile()).resolves.toBeUndefined();
+		h.advanceMs(30_000);
+		await expect(h.svc.reconcile()).resolves.toBeUndefined();
+
+		// Past the 60s startup grace window with still no relay worker: surfaces error.
+		h.advanceMs(35_000);
+		await expect(h.svc.reconcile()).rejects.toThrow(NO_RELAY_WORKER_MSG);
 	});
 });

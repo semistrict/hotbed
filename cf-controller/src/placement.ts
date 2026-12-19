@@ -586,6 +586,31 @@ function isDeterministicStepFailure(b: Base | undefined): boolean {
 	);
 }
 
+// A building base is required (not an optional background commit-only freshen)
+// when it is cold, has a workspace blocked in PREPARING waiting on it, or its
+// live freshen command runs at non-negative priority (optional freshens run at
+// priority -10). Sibling nodes with the same (arch, runtime) and only an older
+// warm base would have to run the same required build if placed on.
+function isRequiredBaseBuild(b: Base, nv: NodeView): boolean {
+	if (b.cold) return true;
+	if (nv.workspaces.some((w) => w.state === WorkspaceState.PREPARING && w.baseId === b.id)) {
+		return true;
+	}
+	if (b.command) {
+		const cmd = nv.commands.find((c) => c.id === b.command);
+		if (
+			cmd &&
+			(cmd.state === CommandState.QUEUED ||
+				cmd.state === CommandState.RUNNING ||
+				cmd.state === CommandState.PARKED ||
+				cmd.state === CommandState.PAUSED)
+		) {
+			return (cmd.limits?.priority ?? 0) >= 0;
+		}
+	}
+	return false;
+}
+
 export function buildCandidates(
 	nvs: NodeView[],
 	project: string,
@@ -594,10 +619,11 @@ export function buildCandidates(
 	projectScratchEpoch = 0n,
 	pendingByNode?: ReadonlyMap<string, PendingNodeResources>,
 ): Candidate[] {
-	// Track active cold base builds per (arch, runtime) across healthy online
-	// nodes so sibling nodes don't look "warm" via an obsolete shared base and
-	// kick off duplicate 30-45m cold builds while one is already in flight.
-	const activeColdBuilds = new Map<string, { nodeIds: Set<string>; minCreatedAt: bigint }>();
+	// Track active required base builds (cold or required incremental setup-step
+	// freshens) per (arch, runtime) across healthy online nodes so sibling nodes
+	// don't look "warm" via an obsolete shared base and kick off duplicate builds
+	// while one is already in flight.
+	const activeRequiredBuilds = new Map<string, { nodeIds: Set<string>; minCreatedAt: bigint }>();
 	for (const nv of nvs) {
 		if (!nv.online || nv.tunnelConnected === false) continue;
 		const res = nv.hb?.resources;
@@ -605,14 +631,15 @@ export function buildCandidates(
 		if (!arch) continue;
 		const nodeRuntimes = (res?.runtimes ?? []).filter((r) => r === "vm" || r === "cladefs");
 		for (const b of nv.bases) {
-			if (b.project !== project || b.state !== BaseState.BUILDING || !b.cold) continue;
+			if (b.project !== project || b.state !== BaseState.BUILDING) continue;
+			if (!isRequiredBaseBuild(b, nv)) continue;
 			const rt = b.runtime || nodeRuntimes[0] || "";
 			if (!rt) continue;
 			const key = `${arch}/${rt}`;
-			const cur = activeColdBuilds.get(key);
+			const cur = activeRequiredBuilds.get(key);
 			const createdAt = b.createdAt ?? 0n;
 			if (!cur) {
-				activeColdBuilds.set(key, { nodeIds: new Set([nv.node.id]), minCreatedAt: createdAt });
+				activeRequiredBuilds.set(key, { nodeIds: new Set([nv.node.id]), minCreatedAt: createdAt });
 			} else {
 				cur.nodeIds.add(nv.node.id);
 				if (createdAt > 0n && (cur.minCreatedAt === 0n || createdAt < cur.minCreatedAt)) {
@@ -652,6 +679,7 @@ export function buildCandidates(
 		let localWarmBuiltAt = 0n;
 		let localWarmGen = 0;
 		let coldBuilding = false;
+		let requiredBuilding = false;
 		let newest: Base | undefined;
 		for (const b of nv.bases) {
 			if (b.project !== project) continue;
@@ -671,29 +699,32 @@ export function buildCandidates(
 					if (b.generation > localWarmGen) localWarmGen = b.generation;
 				}
 			}
-			if (b.state === BaseState.BUILDING && b.cold) coldBuilding = true;
+			if (b.state === BaseState.BUILDING) {
+				if (b.cold) coldBuilding = true;
+				if (isRequiredBaseBuild(b, nv)) requiredBuilding = true;
+			}
 			if (!newest || b.generation > newest.generation) newest = b;
 		}
-		let otherColdBuildAt: bigint | undefined;
-		if (!coldBuilding && arch && nodeRuntimes.length > 0) {
+		let otherRequiredBuildAt: bigint | undefined;
+		if (!requiredBuilding && arch && nodeRuntimes.length > 0) {
 			for (const rt of nodeRuntimes) {
-				const entry = activeColdBuilds.get(`${arch}/${rt}`);
+				const entry = activeRequiredBuilds.get(`${arch}/${rt}`);
 				if (entry && !entry.nodeIds.has(nv.node.id)) {
-					otherColdBuildAt = entry.minCreatedAt;
+					otherRequiredBuildAt = entry.minCreatedAt;
 					break;
 				}
 			}
 		}
 		const hasNewerLocalWarm =
 			localWarm &&
-			otherColdBuildAt !== undefined &&
+			otherRequiredBuildAt !== undefined &&
 			localWarmBuiltAt > 0n &&
-			localWarmBuiltAt >= otherColdBuildAt;
-		const duplicateColdBuild = otherColdBuildAt !== undefined && !hasNewerLocalWarm;
-		let warm = localWarm && !coldBuilding && !duplicateColdBuild;
+			localWarmBuiltAt >= otherRequiredBuildAt;
+		const duplicateColdBuild = otherRequiredBuildAt !== undefined && !hasNewerLocalWarm;
+		let warm = localWarm && !requiredBuilding && !duplicateColdBuild;
 		if (
 			!warm &&
-			!coldBuilding &&
+			!requiredBuilding &&
 			!duplicateColdBuild &&
 			sharedWarm &&
 			nodeRuntimes.length > 0 &&

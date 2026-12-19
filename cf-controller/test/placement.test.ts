@@ -8,6 +8,7 @@ import {
 	BaseState,
 	CladefsCellSchema,
 	CladefsStoreSchema,
+	CommandLimitsSchema,
 	CommandSchema,
 	CommandState,
 	HeartbeatRequestSchema,
@@ -16,6 +17,7 @@ import {
 	PlacementSchema,
 	ResourcesSchema,
 	SharedBaseSchema,
+	WorkspaceSchema,
 	WorkspaceState,
 } from "../src/gen/hotbed/v1/hotbed_pb.ts";
 import {
@@ -839,6 +841,131 @@ describe("disk", () => {
 		const mac = cs.find((c) => c.host === "mac")!;
 		expect(mac.warm).toBe(true);
 		expect(mac.duplicateColdBuild).toBe(false);
+	});
+
+	it("marks same-arch siblings as duplicate build during a required incremental setup-step freshen, but not during an optional background freshen", () => {
+		const makePair = (opts: {
+			priority: number;
+			preparingOnBuild: boolean;
+			siblingBuiltAt?: bigint;
+		}) => {
+			const buildingNode = {
+				node: create(NodeSchema, { id: "n-vultr", hostname: "vultr-ord-b92f", online: true }),
+				online: true,
+				tunnelConnected: true,
+				hb: create(HeartbeatRequestSchema, {
+					resources: create(ResourcesSchema, {
+						arch: "amd64",
+						cpus: 48,
+						memoryBytes: 168n << 30n,
+						runtimes: ["vm"],
+					}),
+					usage: create(NodeUsageSchema, { cpuBusy: 0.13, memoryUsedBytes: 50n << 30n }),
+				}),
+				bases: [
+					create(BaseSchema, {
+						id: "cladefs-vm-cap-old",
+						project: "cladefs",
+						runtime: "vm",
+						state: BaseState.WARM,
+						builtAt: 1000n,
+						generation: 1,
+					}),
+					create(BaseSchema, {
+						id: "cladefs-vm-a8eb02f7",
+						project: "cladefs",
+						runtime: "vm",
+						state: BaseState.BUILDING,
+						cold: false,
+						command: "f-cladefs-vm-a8eb02f7-cc379a",
+						createdAt: 2000n,
+						generation: 2,
+					}),
+				],
+				workspaces: opts.preparingOnBuild
+					? [
+							create(WorkspaceSchema, {
+								id: "ws-chief",
+								baseId: "cladefs-vm-a8eb02f7",
+								state: WorkspaceState.PREPARING,
+							}),
+						]
+					: [],
+				commands: [
+					create(CommandSchema, {
+						id: "f-cladefs-vm-a8eb02f7-cc379a",
+						kind: "freshen",
+						state: CommandState.RUNNING,
+						limits: create(CommandLimitsSchema, { priority: opts.priority }),
+					}),
+				],
+			};
+			const sibling = {
+				node: create(NodeSchema, { id: "n-ubu2", hostname: "ubu2", online: true }),
+				online: true,
+				tunnelConnected: true,
+				hb: create(HeartbeatRequestSchema, {
+					resources: create(ResourcesSchema, {
+						arch: "amd64",
+						cpus: 8,
+						memoryBytes: 8n << 30n,
+						runtimes: ["vm"],
+					}),
+					usage: create(NodeUsageSchema, { cpuBusy: 0.01, memoryUsedBytes: 1n << 30n }),
+				}),
+				bases: [
+					create(BaseSchema, {
+						id: "cladefs-vm-cap-gzauthwn",
+						project: "cladefs",
+						runtime: "vm",
+						state: BaseState.WARM,
+						builtAt: opts.siblingBuiltAt ?? 1000n,
+						generation: 1,
+					}),
+				],
+				workspaces: [],
+				commands: [],
+			};
+			return [buildingNode, sibling];
+		};
+
+		// 1. Required incremental freshen (priority 0 + PREPARING workspace):
+		// ubu2 holds only an older warm base -> marked duplicateColdBuild & not warm,
+		// so chief-mullet stays on vultr-ord-b92f instead of launching a duplicate build on ubu2.
+		const reqNodes = makePair({ priority: 0, preparingOnBuild: true });
+		const mine = new Map([["n-vultr", { id: "ws-chief", state: WorkspaceState.PREPARING }]]);
+		const reqCs = buildCandidates(reqNodes, "cladefs", mine, () => true);
+		const reqVultr = reqCs.find((c) => c.host === "vultr-ord-b92f")!;
+		const reqUbu2 = reqCs.find((c) => c.host === "ubu2")!;
+		expect(reqVultr.duplicateColdBuild).toBe(false);
+		expect(reqUbu2.duplicateColdBuild).toBe(true);
+		expect(reqUbu2.warm).toBe(false);
+		const reqPick = chooseCandidate(
+			reqCs,
+			create(PlacementSchema, { memoryEstimateBytes: 6n << 30n }),
+			[],
+			false,
+			{
+				waitForCapacity: true,
+			},
+		);
+		expect(reqPick.chosen?.host).toBe("vultr-ord-b92f");
+		expect(reqPick.runnerUp).toBeUndefined();
+
+		// 2. Optional background freshen (priority -10, no PREPARING workspace):
+		// sibling stays warm and is NOT penalized as a duplicate build.
+		const optNodes = makePair({ priority: -10, preparingOnBuild: false });
+		const optCs = buildCandidates(optNodes, "cladefs", new Map(), () => true);
+		const optUbu2 = optCs.find((c) => c.host === "ubu2")!;
+		expect(optUbu2.duplicateColdBuild).toBe(false);
+		expect(optUbu2.warm).toBe(true);
+
+		// 3. Sibling that already has a warm base newer than the required build stays warm.
+		const newerNodes = makePair({ priority: 0, preparingOnBuild: true, siblingBuiltAt: 3000n });
+		const newerCs = buildCandidates(newerNodes, "cladefs", mine, () => true);
+		const newerUbu2 = newerCs.find((c) => c.host === "ubu2")!;
+		expect(newerUbu2.duplicateColdBuild).toBe(false);
+		expect(newerUbu2.warm).toBe(true);
 	});
 });
 

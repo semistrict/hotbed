@@ -190,6 +190,17 @@ function parseIdleDestroyAfter(raw: string): string {
 	return idleDestroyMs(s) === 0 ? "0" : s;
 }
 
+/** Error message thrown by workerRelay when no non-cloud worker tunnel is connected yet. */
+export const NO_RELAY_WORKER_MSG =
+	"no worker is online to reach Vultr through: Vultr refuses the controller's own network (Cloudflare)";
+
+/**
+ * Grace window after ControllerDO cold start / deploy during which reconcile()
+ * silently defers Vultr polling while waiting for non-cloud workers to reconnect
+ * their WebSocket tunnels instead of logging a spurious ERROR on the first tick.
+ */
+const STARTUP_RELAY_GRACE_MS = 60_000;
+
 /**
  * A CloudFetch through an online worker that is no cloud node: Vultr
  * refuses the controller's own network (Cloudflare's). The worker sees the
@@ -209,11 +220,9 @@ export function workerRelay(ctrl: ControllerContext): CloudFetch {
 			.filter((n) => n.online && !cloudNodeIds.has(n.id) && ctrl.tunnel.isConnected(n.id))
 			.sort((a, b) => a.hostname.localeCompare(b.hostname))[0];
 		if (!relay) {
-			throw hotbedError(
-				ErrorCode.ProviderFailed,
-				"no worker is online to reach Vultr through: Vultr refuses the controller's own network (Cloudflare)",
-				{ retryable: true },
-			).withSuggestion("start a worker that is no cloud node (hotbed nodes), then try again");
+			throw hotbedError(ErrorCode.ProviderFailed, NO_RELAY_WORKER_MSG, {
+				retryable: true,
+			}).withSuggestion("start a worker that is no cloud node (hotbed nodes), then try again");
 		}
 		const res = await ctrl.tunnel.callUnary(
 			relay.id,
@@ -442,6 +451,7 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 		return {};
 	};
 
+	const startedAt = ctrl.now();
 	let lastSweepAt = 0;
 	const LAST_WORK_WRITE_MIN_INTERVAL_MS = 60_000;
 
@@ -509,7 +519,20 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 		}
 		if (!needsProviderPoll) return;
 		const p = provider();
-		const servers = await p.list(tag);
+		let servers: CloudInstance[];
+		try {
+			servers = await p.list(tag);
+		} catch (err) {
+			if (
+				lastSweepAt === 0 &&
+				nowMs - startedAt < STARTUP_RELAY_GRACE_MS &&
+				err instanceof Error &&
+				err.message.includes(NO_RELAY_WORKER_MSG)
+			) {
+				return;
+			}
+			throw err;
+		}
 		lastSweepAt = nowMs;
 		const byId = new Map(servers.map((s) => [s.id, s]));
 		const byLabel = new Map(servers.map((s) => [s.label, s]));

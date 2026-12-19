@@ -112,6 +112,7 @@ import {
 	type NodeView,
 } from "../placement.ts";
 import { isCommandLive } from "../wakeups.ts";
+import { queryStoredOutput } from "../output-query.ts";
 import { queryProfile } from "../profile-query.ts";
 import {
 	sessionEndedError,
@@ -124,6 +125,17 @@ import { migrateWorkspace } from "./migration.ts";
 
 const DEFAULT_COMMAND_LIMIT = 50;
 const BASE_CAPTURE_MAX_AGE_MS = 6 * 3600_000;
+const OFFLINE_RETRYABLE_WINDOW_MS = 5 * 60_000;
+
+function formatOfflineAge(ms: number): string {
+	const totalSecs = Math.max(1, Math.floor(ms / 1000));
+	const days = Math.floor(totalSecs / 86_400);
+	const hours = Math.floor((totalSecs % 86_400) / 3600);
+	const mins = Math.floor((totalSecs % 3600) / 60);
+	if (days > 0) return hours > 0 ? `${days}d${hours}h` : `${days}d`;
+	if (hours > 0) return mins > 0 ? `${hours}h${mins}m` : `${hours}h`;
+	return `${Math.max(1, mins)}m`;
+}
 
 /**
  * Decides whether a newly allocated workspace should open a bucket-backed cell
@@ -401,8 +413,21 @@ export function createWorkspaceService(
 		const row = ctrl.store.fleet.get(nodeId);
 		const node = ctrl.withOnline(row.node);
 		if (!node.online) {
-			throw hotbedError(ErrorCode.WorkerUnreachable, `${row.node.hostname} is offline`, {
-				retryable: true,
+			const lastSeen = Number(node.lastSeen ?? 0n);
+			const offlineMs = lastSeen > 0 ? Math.max(0, ctrl.now() - lastSeen) : 0;
+			// Only treat an offline worker as transiently retryable during a brief
+			// restart/auto-upgrade window. Draining or long-offline nodes (e.g. a
+			// powered-off laptop or destroyed cloud host) should fail fast instead
+			// of spinning client ride-out loops for minutes.
+			const transient =
+				!node.draining && (lastSeen === 0 || offlineMs <= OFFLINE_RETRYABLE_WINDOW_MS);
+			const detail = node.draining
+				? " (draining)"
+				: lastSeen > 0 && !transient
+					? ` (last seen ${formatOfflineAge(offlineMs)} ago)`
+					: "";
+			throw hotbedError(ErrorCode.WorkerUnreachable, `${row.node.hostname} is offline${detail}`, {
+				retryable: transient,
 			});
 		}
 		return { host: row.node.hostname };
@@ -2987,23 +3012,6 @@ export function createWorkspaceService(
 		},
 
 		async queryOutput(req, ctx) {
-			// Each time the command's worker is looked up (again on a retry,
-			// which follows a migrated command), it must take what is asked.
-			const resolveCommandTarget = () => {
-				const r = ctrl.store.commands.lookup(req.id);
-				const { host } = ensureOnlineWorker(r.node);
-				if (req.exclude.length > 0 || req.grep.length > 1) {
-					requireCapability(
-						r.node,
-						host,
-						OUTPUT_FILTER_CAPABILITY,
-						"--exclude or more than one --grep",
-					);
-				}
-				return { route: r, nodeId: r.node, host };
-			};
-			let target = resolveCommandTarget();
-			if (target.route.session) ctrl.store.sessions.touch(target.route.session, ctrl.now());
 			const backfillFinished = (out: MessageShape<typeof OutputQuerySchema>) => {
 				if (out.state === CommandState.UNSPECIFIED || !out.progress) {
 					// Its worker has forgotten it, ended: history has how.
@@ -3039,6 +3047,52 @@ export function createWorkspaceService(
 					progress: f.progress ? clone(CommandProgressSchema, f.progress) : undefined,
 				});
 			};
+			// Serve finished commands from CommandDO when their worker is offline,
+			// unreachable, or has pruned the local log file (skipping --since-sync,
+			// which depends on worker-local sync byte offsets).
+			const tryStoredOutput = async (
+				err: unknown,
+			): Promise<MessageShape<typeof OutputQuerySchema> | null> => {
+				const code = codeOf(err);
+				if (
+					req.sinceSync ||
+					(code !== ErrorCode.WorkerUnreachable && code !== ErrorCode.NotFound)
+				) {
+					return null;
+				}
+				const f = ctrl.store.commands.finished(req.id);
+				if (!f) return null;
+				const stored = await ctrl.commands.readOutputChunks(req.id, 0);
+				if (stored.hasOutput && stored.eof) {
+					return queryStoredOutput(req, stored.chunks, f);
+				}
+				return finishedWithoutLog(err);
+			};
+
+			// Each time the command's worker is looked up (again on a retry,
+			// which follows a migrated command), it must take what is asked.
+			const resolveCommandTarget = () => {
+				const r = ctrl.store.commands.lookup(req.id);
+				const { host } = ensureOnlineWorker(r.node);
+				if (req.exclude.length > 0 || req.grep.length > 1) {
+					requireCapability(
+						r.node,
+						host,
+						OUTPUT_FILTER_CAPABILITY,
+						"--exclude or more than one --grep",
+					);
+				}
+				return { route: r, nodeId: r.node, host };
+			};
+			let target: ReturnType<typeof resolveCommandTarget>;
+			try {
+				target = resolveCommandTarget();
+			} catch (err) {
+				const fallback = await tryStoredOutput(err);
+				if (fallback) return fallback;
+				throw err;
+			}
+			if (target.route.session) ctrl.store.sessions.touch(target.route.session, ctrl.now());
 
 			if ((!req.wait && !req.until) || req.timeoutSeconds < 0) {
 				// Retry once on a retryable WorkerUnreachable (e.g. brief worker
@@ -3046,7 +3100,13 @@ export function createWorkspaceService(
 				// read rides out reconnects and follows migrated commands.
 				for (let attempt = 0; attempt < 2; attempt++) {
 					if (attempt > 0) {
-						target = resolveCommandTarget();
+						try {
+							target = resolveCommandTarget();
+						} catch (err) {
+							const fallback = await tryStoredOutput(err);
+							if (fallback) return fallback;
+							throw err;
+						}
 					}
 					try {
 						const out = await ctrl.tunnel.callUnary(
@@ -3073,7 +3133,7 @@ export function createWorkspaceService(
 								continue;
 							}
 						}
-						const fallback = finishedWithoutLog(werr);
+						const fallback = await tryStoredOutput(werr);
 						if (fallback) return fallback;
 						throw werr;
 					}
@@ -3099,7 +3159,13 @@ export function createWorkspaceService(
 			let unreachableSince = 0;
 
 			while (true) {
-				target = resolveCommandTarget();
+				try {
+					target = resolveCommandTarget();
+				} catch (err) {
+					const fallback = await tryStoredOutput(err);
+					if (fallback) return fallback;
+					throw err;
+				}
 				const remainingMs = Math.max(0, deadline - Date.now());
 				const sliceSec = Math.max(
 					1,
@@ -3141,7 +3207,7 @@ export function createWorkspaceService(
 							}
 						}
 					}
-					const fallback = finishedWithoutLog(werr);
+					const fallback = await tryStoredOutput(werr);
 					if (fallback) return fallback;
 					throw werr;
 				}
