@@ -502,6 +502,55 @@ func TestBundleAndApplyOnOfflinePartialClone(t *testing.T) {
 
 		syncAndVerify(t, agent, ws, base, wsGit)
 	})
+
+	t.Run("captured_base_missing_anchor_blobs", func(t *testing.T) {
+		// Simulate an auto-captured workspace base: the partial clone was
+		// checked out at an earlier commit (ancestorE) and then had an agent's
+		// commit built on `base` synced into it (so `base` is present as a
+		// commit object, while `base`'s own version of `shared.txt` was never
+		// checked out and is missing from the partial clone). A linear commit
+		// on `base` that edits `shared.txt` slightly must still unbundle and
+		// apply completely offline without thin-delta promisor fetches.
+		orig := t.TempDir()
+		git(t, orig, "init", "--quiet", "-b", "main")
+		git(t, orig, "config", "uploadpack.allowFilter", "true")
+		git(t, orig, "config", "uploadpack.allowAnySHA1InWant", "true")
+		repeated := strings.Repeat("shared content line for delta compression\n", 80)
+		write(t, filepath.Join(orig, "shared.txt"), repeated+"version E\n")
+		git(t, orig, "add", "-A")
+		git(t, orig, "commit", "--quiet", "-m", "E")
+		ancestorE := git(t, orig, "rev-parse", "HEAD")
+
+		write(t, filepath.Join(orig, "shared.txt"), repeated+"version base\n")
+		git(t, orig, "commit", "--quiet", "-am", "base")
+		base := git(t, orig, "rev-parse", "HEAD")
+		baseSharedBlob := git(t, orig, "rev-parse", base+":shared.txt")
+
+		agent := t.TempDir()
+		git(t, "", "clone", "--quiet", "file://"+orig, agent)
+
+		// Worker starts as a partial clone at E, then receives commit object
+		// `base` via a blobless fetch without checking out `base` (so
+		// base:shared.txt is absent, matching a workspace synced at a modified
+		// child of `base` and auto-captured with anchor=`base`).
+		ws := t.TempDir()
+		git(t, "", "clone", "--quiet", "--filter=blob:none", "--no-checkout", "file://"+orig, ws)
+		git(t, ws, "checkout", "--quiet", "--detach", ancestorE)
+		if err := os.RemoveAll(orig); err != nil {
+			t.Fatal(err)
+		}
+		wsGit := Git{Dir: ws, Env: append(slices.Clone(identity), "GIT_TERMINAL_PROMPT=0")}
+		if _, err := wsGit.Run(t.Context(), "cat-file", "-e", baseSharedBlob); err == nil {
+			t.Fatalf("worker partial clone unexpectedly already has base:shared.txt (%s)", baseSharedBlob)
+		}
+
+		// Agent makes a linear commit on top of base editing shared.txt slightly
+		// (a prime thin-delta candidate against base:shared.txt).
+		write(t, filepath.Join(agent, "shared.txt"), repeated+"version base edited slightly\n")
+		git(t, agent, "commit", "--quiet", "-am", "edit on base")
+
+		syncAndVerify(t, agent, ws, base, wsGit)
+	})
 }
 
 func TestBundleSubmoduleOnOfflinePartialClone(t *testing.T) {

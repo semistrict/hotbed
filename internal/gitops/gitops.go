@@ -770,10 +770,8 @@ func bundle(ctx context.Context, g Git, commit, base string, w io.Writer) error 
 	if interesting == 0 && !strings.EqualFold(commit, base) {
 		return writeSelfContainedBundle(ctx, scratch, commit, base, []string{base}, w)
 	}
-	// If commit == base (letting git bundle create report its standard
-	// empty-bundle error) or base is the sole boundary commit, git bundle
-	// create without bitmaps only excludes and thin-deltas against base^{tree}.
-	if interesting == 0 || (len(boundaries) == 1 && boundaries[0] == base) {
+	// If commit == base, let git bundle create report its standard empty-bundle error.
+	if interesting == 0 {
 		if _, err := scratch.Run(ctx, "update-ref", "--", SyncRef, commit); err != nil {
 			return err
 		}
@@ -787,6 +785,15 @@ func bundle(ctx context.Context, g Git, commit, base string, w io.Writer) error 
 		}
 		return scratch.run(ctx, nil, w, "-c", "pack.useBitmaps=false", "bundle", "create", "--quiet", "-", SyncRef)
 	}
+	// Always use writeSelfContainedBundle (non-thin pack-objects) whenever we
+	// have prerequisites, including the common linear case where boundaries == [base].
+	// An auto-captured workspace base records its upstream anchor commit as `base`
+	// while its working tree was checked out at a synced commit, so a
+	// `--filter=blob:none` partial clone may lack blobs from `base^{tree}` (or
+	// earlier ancestors). A thin bundle from `git bundle create` thin-deltas
+	// against those missing blobs, forcing `git bundle unbundle`
+	// (`index-pack --fix-thin`) into serialized HTTPS promisor fetches from
+	// GitHub (30-107s per sync) and creating extra promisor packfiles.
 	return writeSelfContainedBundle(ctx, scratch, commit, base, boundaries, w)
 }
 
