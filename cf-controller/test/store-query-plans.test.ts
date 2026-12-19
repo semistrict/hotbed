@@ -1,0 +1,262 @@
+import { env, runInDurableObject } from "cloudflare:test";
+import { create } from "@bufbuild/protobuf";
+import { describe, expect, it } from "vite-plus/test";
+import type { ControllerEnv } from "../src/controller-do.ts";
+import {
+	FindingDecision,
+	FindingSchema,
+	FindingSeverity,
+	QuickResponse,
+	ReviewEventSchema,
+	ReviewerSchema,
+	ReviewerState,
+	ReviewSchema,
+	ReviewState,
+	StampSchema,
+} from "../src/gen/hotbed/v1/hotbed_pb.ts";
+import { str } from "../src/sql-values.ts";
+import type { ControllerStore } from "../src/store/index.ts";
+
+const inController = <T>(fn: (store: ControllerStore) => T) =>
+	runInDurableObject(
+		(env as unknown as ControllerEnv).CONTROLLER.getByName("query-plans-test"),
+		(instance) => fn((instance as unknown as { store: ControllerStore }).store),
+	);
+
+describe("ControllerStore SQLite query plans and batched review counts", () => {
+	it("uses partial and composite indexes for workspace, history, session, review, and question lookups", async () => {
+		const plans = await inController((store) => {
+			const planOf = (sql: string, ...args: unknown[]) =>
+				store.kernel
+					.rows(`EXPLAIN QUERY PLAN ${sql}`, ...args)
+					.map((r) => str(r.detail))
+					.join(" | ");
+
+			return {
+				liveOnNode: planOf(
+					"SELECT id FROM workspaces WHERE node_id = ? AND released_at IS NULL ORDER BY created_at, id",
+					"node-1",
+				),
+				historyBySession: planOf(
+					`SELECT h.doc FROM history h LEFT JOIN projects p ON p.id = h.project_id
+					 WHERE h.session_id = ? ORDER BY h.ended_at DESC LIMIT 50`,
+					"sess-1",
+				),
+				historyByProject: planOf(
+					`SELECT h.doc FROM history h LEFT JOIN projects p ON p.id = h.project_id
+					 WHERE h.project_id = (SELECT id FROM projects WHERE name = ?) ORDER BY h.ended_at DESC LIMIT 50`,
+					"hotbed",
+				),
+				sessionsByThread: planOf(
+					`SELECT s.id FROM sessions s JOIN projects p ON p.id = s.project_id
+					 WHERE (s.ended_at IS NULL OR s.ended_at >= ?) AND s.t3code_thread_id = ? AND s.t3code_thread_id != ''
+					 ORDER BY s.last_active_at DESC LIMIT 500`,
+					1000,
+					"thread-1",
+				),
+				reviewsByProject: planOf(
+					`SELECT r.id FROM reviews r JOIN projects p ON p.id = r.project_id
+					 WHERE r.project_id = (SELECT id FROM projects WHERE name = ?) AND r.state IN (?)
+					 ORDER BY r.requested_at DESC, r.id DESC LIMIT 50`,
+					"hotbed",
+					"REVIEW_STATE_REVIEWED",
+				),
+				questionsByProject: planOf(
+					`SELECT q.id FROM questions q JOIN projects p ON p.id = q.project_id
+					 WHERE q.state IN (?) AND q.project_id = (SELECT id FROM projects WHERE name = ?)
+					 ORDER BY q.asked_at DESC, q.id DESC LIMIT 50`,
+					"QUESTION_STATE_OPEN",
+					"hotbed",
+				),
+			};
+		});
+
+		expect(plans.liveOnNode).toContain("workspaces_live_node");
+		expect(plans.historyBySession).toContain("history_session");
+		expect(plans.historyByProject).toContain("history_project");
+		expect(plans.sessionsByThread).toContain("sessions_t3code_thread_id");
+		expect(plans.reviewsByProject).toContain("reviews_project");
+		expect(plans.questionsByProject).toContain("questions_project");
+	});
+
+	it("ReviewStore.list batched counts match ReviewStore.get across single- and multi-reviewer reviews", async () => {
+		const res = await inController((store) => {
+			const now = 1_700_000_000_000;
+			const stamp = (session: string, offset = 0) =>
+				create(StampSchema, { at: BigInt(now + offset), session, host: "test-host" });
+			store.projects.add("alpha", [], stamp("init"));
+
+			const r1 = store.reviews.add(
+				"alpha",
+				create(ReviewSchema, {
+					title: "Single reviewer",
+					state: ReviewState.IN_PROGRESS,
+					requested: stamp("req-1", 1),
+					updatedAt: BigInt(now + 1),
+					reviewers: [
+						create(ReviewerSchema, {
+							id: 1,
+							state: ReviewerState.IN_PROGRESS,
+							started: stamp("rev-1", 2),
+						}),
+					],
+				}),
+			);
+			const added1 = store.reviews.addFindings(
+				r1.id,
+				stamp("rev-1", 3),
+				() => ({ reviewerId: 1, stamp: stamp("rev-1", 3) }),
+				[
+					create(FindingSchema, {
+						severity: FindingSeverity.IMPORTANT,
+						decision: FindingDecision.OPEN,
+						title: "Bug",
+						reviewerId: 1,
+					}),
+					create(FindingSchema, {
+						severity: FindingSeverity.NIT,
+						decision: FindingDecision.ACCEPTED,
+						title: "Style",
+						reviewerId: 0, // legacy single-reviewer finding with unset reviewerId
+					}),
+					create(FindingSchema, {
+						severity: FindingSeverity.PRE_EXISTING,
+						decision: FindingDecision.FIXED,
+						title: "Old",
+						reviewerId: 1,
+					}),
+				],
+				"",
+			);
+			store.reviews.changeFindings(
+				r1.id,
+				[added1[1].id],
+				"accepted",
+				stamp("req-1", 4),
+				(_r, f) => {
+					f.decision = FindingDecision.ACCEPTED;
+				},
+			);
+			store.reviews.changeFindings(r1.id, [added1[2].id], "fixed", stamp("req-1", 4), (_r, f) => {
+				f.decision = FindingDecision.FIXED;
+			});
+			store.reviews.addResponse(
+				create(ReviewEventSchema, {
+					reviewId: r1.id,
+					findingId: added1[0].id,
+					what: "responded",
+					quick: QuickResponse.UNSPECIFIED,
+					text: "looks right",
+					by: stamp("req-1", 5),
+				}),
+				0n,
+				"https://hotbed.example",
+				() => {},
+			);
+			store.reviews.addResponse(
+				create(ReviewEventSchema, {
+					reviewId: r1.id,
+					findingId: added1[1].id,
+					what: "responded",
+					quick: QuickResponse.VERIFY,
+					text: "will fix",
+					by: stamp("req-1", 6),
+				}),
+				0n,
+				"https://hotbed.example",
+				() => {},
+			);
+
+			const r2 = store.reviews.add(
+				"alpha",
+				create(ReviewSchema, {
+					title: "Two reviewers",
+					state: ReviewState.IN_PROGRESS,
+					requested: stamp("req-2", 10),
+					updatedAt: BigInt(now + 10),
+					reviewers: [
+						create(ReviewerSchema, {
+							id: 1,
+							state: ReviewerState.IN_PROGRESS,
+							started: stamp("rev-2a", 11),
+						}),
+						create(ReviewerSchema, {
+							id: 2,
+							state: ReviewerState.IN_PROGRESS,
+							started: stamp("rev-2b", 12),
+						}),
+					],
+				}),
+			);
+			store.reviews.addFindings(
+				r2.id,
+				stamp("rev-2a", 13),
+				() => ({ reviewerId: 1, stamp: stamp("rev-2a", 13) }),
+				[
+					create(FindingSchema, {
+						severity: FindingSeverity.IMPORTANT,
+						decision: FindingDecision.OPEN,
+						title: "A1",
+						reviewerId: 1,
+					}),
+				],
+				"",
+			);
+			store.reviews.addFindings(
+				r2.id,
+				stamp("rev-2b", 14),
+				() => ({ reviewerId: 2, stamp: stamp("rev-2b", 14) }),
+				[
+					create(FindingSchema, {
+						severity: FindingSeverity.NIT,
+						decision: FindingDecision.OPEN,
+						title: "B1",
+						reviewerId: 2,
+					}),
+				],
+				"",
+			);
+
+			const listed = store.reviews.list("alpha", [], 10);
+			const byId = new Map(listed.map((r) => [r.id, r]));
+			const got1 = store.reviews.get(r1.id, true);
+			const got2 = store.reviews.get(r2.id, true);
+			const pick = (r: typeof got1) => ({
+				important: r.important,
+				preExisting: r.preExisting,
+				nits: r.nits,
+				open: r.open,
+				accepted: r.accepted,
+				responses: r.responses,
+				reviewerFindings: r.reviewers.map((rv) => rv.findingsCount),
+			});
+			return {
+				list1: pick(byId.get(r1.id)!),
+				get1: pick(got1),
+				list2: pick(byId.get(r2.id)!),
+				get2: pick(got2),
+			};
+		});
+
+		expect(res.list1).toEqual(res.get1);
+		expect(res.list1).toEqual({
+			important: 1,
+			preExisting: 1,
+			nits: 1,
+			open: 1,
+			accepted: 1,
+			responses: 2,
+			reviewerFindings: [3],
+		});
+		expect(res.list2).toEqual(res.get2);
+		expect(res.list2).toEqual({
+			important: 1,
+			preExisting: 0,
+			nits: 1,
+			open: 2,
+			accepted: 0,
+			responses: 0,
+			reviewerFindings: [1, 1],
+		});
+	});
+});

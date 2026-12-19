@@ -227,19 +227,23 @@ export class QuestionStore {
 						QuestionState.DISMISSED,
 						QuestionState.HANDLED,
 					].map(stateName);
-		const where = `WHERE q.state IN (${states.map(() => "?").join(",")})
-			   AND (? = '' OR p.name = ?)
-			   AND (? = '' OR q.asked_by = ?)
-			   AND (? = '' OR COALESCE(NULLIF(q.t3code_thread_id, ''), COALESCE(s.t3code_thread_id, '')) = ?)`;
-		const args = [
-			...states,
-			filter.project,
-			filter.project,
-			filter.askedBy,
-			filter.askedBy,
-			filter.t3codeThreadId,
-			filter.t3codeThreadId,
-		];
+		const clauses: string[] = [`q.state IN (${states.map(() => "?").join(",")})`];
+		const args: unknown[] = [...states];
+		if (filter.project) {
+			clauses.push("q.project_id = (SELECT id FROM projects WHERE name = ?)");
+			args.push(filter.project);
+		}
+		if (filter.askedBy) {
+			clauses.push("q.asked_by = ?");
+			args.push(filter.askedBy);
+		}
+		if (filter.t3codeThreadId) {
+			clauses.push(
+				"COALESCE(NULLIF(q.t3code_thread_id, ''), COALESCE(s.t3code_thread_id, '')) = ?",
+			);
+			args.push(filter.t3codeThreadId);
+		}
+		const where = `WHERE ${clauses.join(" AND ")}`;
 		const total = num(
 			this.sql
 				.exec(

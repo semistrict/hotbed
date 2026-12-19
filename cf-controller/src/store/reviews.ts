@@ -32,7 +32,7 @@ import { big, num, str } from "../sql-values.ts";
 import { ErrorCode, hotbedError } from "../errors.ts";
 import { firstLine } from "../encoding.ts";
 import { create, clone } from "@bufbuild/protobuf";
-import { marshal, unmarshal, type Row, type SqlKernel } from "./kernel.ts";
+import { idChunks, marshal, unmarshal, type SqlKernel } from "./kernel.ts";
 import type { ProjectStore } from "./projects.ts";
 import type { SessionStore } from "./sessions.ts";
 
@@ -310,43 +310,38 @@ export class ReviewStore {
 
 	list(project: string, states: ReviewState[], limit: number): Review[] {
 		const lim = limit > 0 ? limit : -1;
-		let rows: Array<Row>;
+		const clauses: string[] = [];
+		const args: unknown[] = [];
+		if (project) {
+			clauses.push("r.project_id = (SELECT id FROM projects WHERE name = ?)");
+			args.push(project);
+		}
 		if (states.length > 0) {
 			const names = states.map(stateName);
-			const ph = names.map(() => "?").join(",");
-			rows = this.sql
-				.exec(
-					`SELECT r.id, p.name AS project, r.doc FROM reviews r JOIN projects p ON p.id = r.project_id
-					 WHERE (? = '' OR p.name = ?) AND r.state IN (${ph})
-					 ORDER BY r.requested_at DESC, r.id DESC LIMIT ?`,
-					project,
-					project,
-					...names,
-					lim,
-				)
-				.toArray();
-		} else {
-			rows = this.sql
-				.exec(
-					`SELECT r.id, p.name AS project, r.doc FROM reviews r JOIN projects p ON p.id = r.project_id
-					 WHERE (? = '' OR p.name = ?)
-					 ORDER BY r.requested_at DESC, r.id DESC LIMIT ?`,
-					project,
-					project,
-					lim,
-				)
-				.toArray();
+			clauses.push(`r.state IN (${names.map(() => "?").join(",")})`);
+			args.push(...names);
 		}
-		return rows.map((row) => {
+		const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+		const rows = this.sql
+			.exec(
+				`SELECT r.id, p.name AS project, r.doc FROM reviews r JOIN projects p ON p.id = r.project_id
+				 ${where}
+				 ORDER BY r.requested_at DESC, r.id DESC LIMIT ?`,
+				...args,
+				lim,
+			)
+			.toArray();
+		const reviews = rows.map((row) => {
 			const r = unmarshal(ReviewSchema, str(row.doc));
 			r.id = num(row.id);
 			r.project = str(row.project);
 			this.normalizeLegacy(r);
 			r.report = "";
 			for (const rv of r.reviewers) rv.report = "";
-			this.attachCountsAndDetails(r, false);
 			return r;
 		});
+		this.attachCountsBatch(reviews);
+		return reviews;
 	}
 
 	/**
@@ -908,6 +903,91 @@ export class ReviewStore {
 		f.id = num(rows[0].id);
 		f.reviewId = reviewId;
 		return f;
+	}
+
+	/**
+	 * Attaches finding and response counts to a list of reviews in two chunked
+	 * SQLite queries instead of 2*N queries + full Finding/ReviewEvent JSON
+	 * unmarshaling per review.
+	 */
+	private attachCountsBatch(reviews: Review[]): void {
+		if (reviews.length === 0) return;
+		const byId = new Map<number, Review>();
+		const reviewerCounts = new Map<number, Map<number, number>>();
+		for (const r of reviews) {
+			r.important = 0;
+			r.preExisting = 0;
+			r.nits = 0;
+			r.open = 0;
+			r.accepted = 0;
+			r.responses = 0;
+			for (const rv of r.reviewers) rv.findingsCount = 0;
+			byId.set(r.id, r);
+		}
+		for (const chunk of idChunks([...byId.keys()])) {
+			for (const fr of this.sql.rows(
+				`SELECT review_id,
+				        json_extract(doc, '$.severity') AS severity,
+				        json_extract(doc, '$.decision') AS decision,
+				        COALESCE(json_extract(doc, '$.reviewerId'), json_extract(doc, '$.reviewer_id'), 0) AS reviewer_id
+				 FROM review_findings
+				 WHERE review_id IN (${chunk.ph})`,
+				...chunk.ids,
+			)) {
+				const r = byId.get(num(fr.review_id));
+				if (!r) continue;
+				const sev = fr.severity;
+				if (sev === "FINDING_SEVERITY_IMPORTANT" || sev === FindingSeverity.IMPORTANT) {
+					r.important++;
+				} else if (
+					sev === "FINDING_SEVERITY_PRE_EXISTING" ||
+					sev === FindingSeverity.PRE_EXISTING
+				) {
+					r.preExisting++;
+				} else if (sev === "FINDING_SEVERITY_NIT" || sev === FindingSeverity.NIT) {
+					r.nits++;
+				}
+				const dec = fr.decision;
+				if (
+					dec == null ||
+					dec === "" ||
+					dec === "FINDING_DECISION_OPEN" ||
+					dec === "FINDING_DECISION_UNSPECIFIED" ||
+					dec === FindingDecision.OPEN ||
+					dec === FindingDecision.UNSPECIFIED
+				) {
+					r.open++;
+				} else if (dec === "FINDING_DECISION_ACCEPTED" || dec === FindingDecision.ACCEPTED) {
+					r.accepted++;
+				}
+				const rvid = num(fr.reviewer_id) || (r.reviewers.length === 1 ? r.reviewers[0].id : 0);
+				if (rvid > 0) {
+					let m = reviewerCounts.get(r.id);
+					if (!m) {
+						m = new Map<number, number>();
+						reviewerCounts.set(r.id, m);
+					}
+					m.set(rvid, (m.get(rvid) ?? 0) + 1);
+				}
+			}
+			for (const er of this.sql.rows(
+				`SELECT review_id, COUNT(*) AS cnt
+				 FROM review_events
+				 WHERE review_id IN (${chunk.ph}) AND what = 'responded'
+				 GROUP BY review_id`,
+				...chunk.ids,
+			)) {
+				const r = byId.get(num(er.review_id));
+				if (r) r.responses = num(er.cnt);
+			}
+		}
+		for (const [id, m] of reviewerCounts) {
+			const r = byId.get(id);
+			if (!r) continue;
+			for (const rv of r.reviewers) {
+				rv.findingsCount = m.get(rv.id) ?? 0;
+			}
+		}
 	}
 
 	private attachCountsAndDetails(r: Review, withDetail: boolean): void {

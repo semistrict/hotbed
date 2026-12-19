@@ -1,0 +1,1 @@
+CREATE INDEX `workspaces_live_node` ON `workspaces` (`node_id`,`created_at`) WHERE "workspaces"."released_at" IS NULL;

@@ -79,7 +79,9 @@ export function optBig(v: unknown): bigint | undefined {
 }
 
 /** IDs as SQL placeholders, a chunk at a time: SQLite caps a statement's bindings. */
-export function* idChunks(ids: string[]): Generator<{ ids: string[]; ph: string }> {
+export function* idChunks<T extends string | number>(
+	ids: T[],
+): Generator<{ ids: T[]; ph: string }> {
 	const unique = [...new Set(ids)];
 	for (let i = 0; i < unique.length; i += 80) {
 		const chunk = unique.slice(i, i + 80);

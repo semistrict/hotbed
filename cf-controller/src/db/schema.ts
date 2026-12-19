@@ -227,7 +227,13 @@ export const workspaces = sqliteTable(
 		nodeEpoch: text("node_epoch"),
 		createdSeq: integer("created_seq"),
 	},
-	(t) => [index("workspaces_session").on(t.sessionId), index("workspaces_created").on(t.createdAt)],
+	(t) => [
+		index("workspaces_session").on(t.sessionId),
+		index("workspaces_created").on(t.createdAt),
+		index("workspaces_live_node")
+			.on(t.nodeId, t.createdAt)
+			.where(sql`${t.releasedAt} IS NULL`),
+	],
 );
 
 export const commands = sqliteTable(

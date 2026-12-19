@@ -59,6 +59,7 @@ import m0056 from "./0056_narrow_silver_sable.sql";
 import m0057 from "./0057_many_xavin.sql";
 import m0058 from "./0058_far_malcolm_colcord.sql";
 import m0059 from "./0059_daffy_madelyne_pryor.sql";
+import m0060 from "./0060_fat_malice.sql";
 
 export default {
 	journal,
@@ -123,5 +124,6 @@ export default {
 		m0057,
 		m0058,
 		m0059,
+		m0060,
 	},
 };

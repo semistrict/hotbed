@@ -148,25 +148,25 @@ export class CommandStore {
 		filter: { project: string; session: string; match: string },
 		limit: number,
 	): { items: FinishedCommand[]; total: number } {
-		const where = `WHERE (? = '' OR p.name = ?)
-			   AND (? = '' OR h.session_id = ?)
-			   AND (? = '' OR instr(COALESCE(json_extract(h.doc, '$.argv'), ''), ?) > 0 OR instr(COALESCE(json_extract(h.doc, '$.description'), ''), ?) > 0)`;
-		const args = [
-			filter.project,
-			filter.project,
-			filter.session,
-			filter.session,
-			filter.match,
-			filter.match,
-			filter.match,
-		];
+		const clauses: string[] = [];
+		const args: unknown[] = [];
+		if (filter.project) {
+			clauses.push("h.project_id = (SELECT id FROM projects WHERE name = ?)");
+			args.push(filter.project);
+		}
+		if (filter.session) {
+			clauses.push("h.session_id = ?");
+			args.push(filter.session);
+		}
+		if (filter.match) {
+			clauses.push(
+				"(instr(COALESCE(json_extract(h.doc, '$.argv'), ''), ?) > 0 OR instr(COALESCE(json_extract(h.doc, '$.description'), ''), ?) > 0)",
+			);
+			args.push(filter.match, filter.match);
+		}
+		const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
 		const total = num(
-			this.sql
-				.exec(
-					`SELECT COUNT(*) AS cnt FROM history h LEFT JOIN projects p ON p.id = h.project_id ${where}`,
-					...args,
-				)
-				.one().cnt,
+			this.sql.exec(`SELECT COUNT(*) AS cnt FROM history h ${where}`, ...args).one().cnt,
 		);
 		const items = this.sql
 			.rows(

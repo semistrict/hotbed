@@ -208,19 +208,23 @@ export class SessionStore {
 	}
 
 	recent(sinceMs: number, project: string, t3codeThreadId: string): Session[] {
+		const clauses: string[] = ["(s.ended_at IS NULL OR s.ended_at >= ?)"];
+		const args: unknown[] = [sinceMs];
+		if (project) {
+			clauses.push("s.project_id = (SELECT id FROM projects WHERE name = ?)");
+			args.push(project);
+		}
+		if (t3codeThreadId) {
+			clauses.push("s.t3code_thread_id = ? AND s.t3code_thread_id != ''");
+			args.push(t3codeThreadId);
+		}
 		const rows = this.sql
 			.exec(
 				`${SESSION_SELECT}
-				 WHERE (s.ended_at IS NULL OR s.ended_at >= ?)
-				   AND (? = '' OR p.name = ?)
-				   AND (? = '' OR s.t3code_thread_id = ?)
+				 WHERE ${clauses.join(" AND ")}
 				 ORDER BY s.last_active_at DESC
 				 LIMIT 500`,
-				sinceMs,
-				project,
-				project,
-				t3codeThreadId,
-				t3codeThreadId,
+				...args,
 			)
 			.toArray();
 		return this.hydrateAll(rows);
@@ -266,16 +270,21 @@ export class SessionStore {
 		liveOnly: boolean,
 		limit: number,
 	): { sessions: Session[]; total: number } {
+		const clauses: string[] = ["s.t3code_thread_id = ? AND s.t3code_thread_id != ''"];
+		const args: unknown[] = [threadId];
+		if (liveOnly) {
+			clauses.push("s.ended_at IS NULL");
+		}
+		if (project) {
+			clauses.push("s.project_id = (SELECT id FROM projects WHERE name = ?)");
+			args.push(project);
+		}
+		const where = clauses.join(" AND ");
 		const countRow = this.sql
 			.exec(
-				`SELECT COUNT(*) AS cnt FROM sessions s JOIN projects p ON p.id = s.project_id
-				 WHERE s.t3code_thread_id = ? AND s.t3code_thread_id != ''
-				   AND (? = 0 OR s.ended_at IS NULL)
-				   AND (? = '' OR p.name = ?)`,
-				threadId,
-				liveOnly ? 1 : 0,
-				project,
-				project,
+				`SELECT COUNT(*) AS cnt FROM sessions s
+				 WHERE ${where}`,
+				...args,
 			)
 			.one();
 		const total = num(countRow.cnt);
@@ -283,15 +292,10 @@ export class SessionStore {
 		const rows = this.sql
 			.exec(
 				`${SESSION_SELECT}
-				 WHERE s.t3code_thread_id = ? AND s.t3code_thread_id != ''
-				   AND (? = 0 OR s.ended_at IS NULL)
-				   AND (? = '' OR p.name = ?)
+				 WHERE ${where}
 				 ORDER BY (s.ended_at IS NOT NULL) ASC, s.last_active_at DESC, s.started_at DESC, s.id ASC
 				 LIMIT ?`,
-				threadId,
-				liveOnly ? 1 : 0,
-				project,
-				project,
+				...args,
 				lim,
 			)
 			.toArray();
@@ -318,16 +322,19 @@ export class SessionStore {
 		t3codeThreadId: string;
 		startedAt: bigint;
 	}> {
+		const clauses: string[] = ["s.ended_at IS NULL", "s.t3code_thread_id != ''"];
+		const args: unknown[] = [];
+		if (project) {
+			clauses.push("s.project_id = (SELECT id FROM projects WHERE name = ?)");
+			args.push(project);
+		}
 		const rows = this.sql
 			.exec(
 				`SELECT s.id, p.name AS project, s.t3code_thread_id, s.started_at
 				 FROM sessions s JOIN projects p ON p.id = s.project_id
-				 WHERE s.ended_at IS NULL
-				   AND s.t3code_thread_id != ''
-				   AND (? = '' OR p.name = ?)
+				 WHERE ${clauses.join(" AND ")}
 				 ORDER BY s.last_active_at DESC, s.id ASC`,
-				project,
-				project,
+				...args,
 			)
 			.toArray();
 		return rows.map((r) => ({
