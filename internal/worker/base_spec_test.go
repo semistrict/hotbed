@@ -152,7 +152,7 @@ func TestVMGuestWorkUsesBaseSpecUserNotHostUser(t *testing.T) {
 	}
 
 	// 3. Guest git sync.
-	if _, err := eng.applyViaRuntime(t.Context(), "ws1", "repo", "/tmp/bundle", "abc", "def", nil); err != nil {
+	if _, err := eng.applyViaRuntime(t.Context(), "ws1", "repo", "/tmp/bundle", "abc", "def", nil, nil); err != nil {
 		t.Fatalf("applyViaRuntime: %v", err)
 	}
 	if spy.syncSpec.UID != 1000 || spy.syncSpec.GID != 1000 {

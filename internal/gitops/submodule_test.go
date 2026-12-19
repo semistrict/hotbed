@@ -889,14 +889,20 @@ func TestApplySkipsForceCheckoutOnUnchangedSubmodule(t *testing.T) {
 	}
 	bundlePath := writeBundle(t, buf.Bytes())
 
-	// Count `git submodule update` invocations via a custom Git.Command wrapper.
-	var submoduleUpdates int
+	// Count expensive submodule/tree-walk git invocations via a custom Git.Command wrapper.
+	var submoduleUpdates, submoduleStatuses, recursiveLsTrees int
 	g := Git{
 		Dir: ws,
 		Env: identity,
 		Command: func(ctx context.Context, dir string, args []string) (*exec.Cmd, error) {
 			if len(args) >= 2 && args[0] == "submodule" && args[1] == "update" {
 				submoduleUpdates++
+			}
+			if len(args) >= 2 && args[0] == "submodule" && args[1] == "status" {
+				submoduleStatuses++
+			}
+			if slices.Contains(args, "ls-tree") && slices.Contains(args, "-r") {
+				recursiveLsTrees++
 			}
 			cmd := exec.CommandContext(ctx, "git", args...)
 			cmd.Dir = dir
@@ -908,6 +914,12 @@ func TestApplySkipsForceCheckoutOnUnchangedSubmodule(t *testing.T) {
 	}
 	if submoduleUpdates != 0 {
 		t.Fatalf("Apply ran `git submodule update` %d times when all submodules were already clean at target commit, want 0", submoduleUpdates)
+	}
+	if submoduleStatuses != 0 {
+		t.Fatalf("Apply ran `git submodule status` %d times, want 0 (avoid git describe over large submodule trees)", submoduleStatuses)
+	}
+	if recursiveLsTrees != 0 {
+		t.Fatalf("Apply ran recursive `git ls-tree -r` %d times, want 0 (deinitDropped should only query populated submodule paths)", recursiveLsTrees)
 	}
 	fi, err := os.Stat(subFile)
 	if err != nil {

@@ -1246,23 +1246,15 @@ func Apply(ctx context.Context, g Git, bundle, commit, base string, subs []SubCh
 // commit recorded in g's index without running `git checkout --force` inside
 // submodules that are already initialized at the exact target commit (which
 // would otherwise re-walk tens of thousands of files such as vendor/unkernel
-// on every sync; board #17044).
+// on every sync; board #17044), and without running `git submodule status`
+// (which invokes `git describe` across large submodule tag graphs like a
+// kernel tree just to compute tag labels we discard).
 func updateSubmodules(ctx context.Context, g Git) error {
 	if _, err := os.Stat(filepath.Join(g.Dir, ".gitmodules")); errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	status, err := g.Lines(ctx, "submodule", "status", "--recursive")
-	if err == nil {
-		allClean := true
-		for _, line := range status {
-			if !strings.HasPrefix(line, " ") {
-				allClean = false
-				break
-			}
-		}
-		if allClean {
-			return nil
-		}
+	if submodulesMatchIndex(ctx, g) {
+		return nil
 	}
 	// At least one submodule is uninitialized or at a different commit: run
 	// update without --force first so submodules already at their target commit
@@ -1272,8 +1264,46 @@ func updateSubmodules(ctx context.Context, g Git) error {
 	if _, err := g.Run(ctx, "submodule", "update", "--quiet", "--init", "--recursive", "--filter=blob:none", "--jobs=8"); err == nil {
 		return nil
 	}
-	_, err = g.Run(ctx, "submodule", "update", "--quiet", "--init", "--recursive", "--force", "--filter=blob:none", "--jobs=8")
+	_, err := g.Run(ctx, "submodule", "update", "--quiet", "--init", "--recursive", "--force", "--filter=blob:none", "--jobs=8")
 	return err
+}
+
+// submodulesMatchIndex reports whether every gitlink in g's index (recursing
+// into any submodule that itself has .gitmodules) is unconflicted, initialized,
+// and has HEAD at the exact commit recorded in the parent index. Any error or
+// mismatch returns false so updateSubmodules falls back to `git submodule update`.
+func submodulesMatchIndex(ctx context.Context, g Git) bool {
+	var out bytes.Buffer
+	if err := g.run(ctx, nil, &out, "ls-files", "--stage", "-z"); err != nil {
+		return false
+	}
+	for _, entry := range strings.Split(out.String(), "\x00") {
+		meta, path, ok := strings.Cut(entry, "\t")
+		if !ok || !strings.HasPrefix(meta, "160000 ") {
+			continue
+		}
+		fields := strings.Fields(meta)
+		if len(fields) < 3 || fields[2] != "0" {
+			return false
+		}
+		wantOID := fields[1]
+		subDir := filepath.Join(g.Dir, filepath.FromSlash(path))
+		if _, err := os.Lstat(filepath.Join(subDir, ".git")); err != nil {
+			return false
+		}
+		sg := g
+		sg.Dir = subDir
+		gotOID, err := sg.Run(ctx, "rev-parse", "--verify", "--quiet", "HEAD")
+		if err != nil || !strings.EqualFold(gotOID, wantOID) {
+			return false
+		}
+		if _, err := os.Stat(filepath.Join(subDir, ".gitmodules")); err == nil {
+			if !submodulesMatchIndex(ctx, sg) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // rollbackApply restores g.Dir and its submodules to prevHead after a failed
@@ -1347,9 +1377,16 @@ var staleGitLockNames = map[string]bool{
 // per workspace with no active commands, so any lock file present when Apply
 // begins or rolls back belongs to an aborted prior git process.
 func clearStaleGitLocks(ctx context.Context, g Git) {
-	gitDir, err := g.Run(ctx, "rev-parse", "--absolute-git-dir")
-	if err != nil || gitDir == "" {
-		return
+	var gitDir string
+	dotGit := filepath.Join(g.Dir, ".git")
+	if fi, err := os.Lstat(dotGit); err == nil && fi.IsDir() {
+		gitDir = dotGit
+	} else {
+		var rerr error
+		gitDir, rerr = g.Run(ctx, "rev-parse", "--absolute-git-dir")
+		if rerr != nil || gitDir == "" {
+			return
+		}
 	}
 	removeGitDirLocks(gitDir)
 	modulesDir := filepath.Join(gitDir, "modules")
@@ -1595,7 +1632,8 @@ func deinitDropped(ctx context.Context, g Git, commit string) error {
 		return err
 	}
 	var out bytes.Buffer
-	if err := g.run(ctx, nil, &out, "ls-tree", "-r", "-z", "--full-tree", commit, "--"); err != nil {
+	args := append([]string{"--literal-pathspecs", "ls-tree", "-z", "--full-tree", commit, "--"}, populated...)
+	if err := g.run(ctx, nil, &out, args...); err != nil {
 		return err
 	}
 	kept := map[string]bool{}

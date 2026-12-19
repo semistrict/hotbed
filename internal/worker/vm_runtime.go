@@ -624,7 +624,7 @@ func (e *Engine) scheduleGuestCacheReclaimLocked(now time.Time, mem sysinfo.Mem,
 
 // applyViaRuntime delegates git bundle application inside a VM workspace to
 // hotbed-guestd over AF_VSOCK (Connect Sync stream), without touching host paths.
-func (e *Engine) applyViaRuntime(ctx context.Context, wsID, repo, bundlePath, commit, baseCommit string, subs []gitops.SubCheckout) (int, error) {
+func (e *Engine) applyViaRuntime(ctx context.Context, wsID, repo, bundlePath, commit, baseCommit string, subs []gitops.SubCheckout, timings *runtime.SyncTimings) (int, error) {
 	defer e.useVM(wsID)()
 	_, uid, gid := e.guestIdentity()
 	spec := runtime.SyncSpec{
@@ -636,6 +636,7 @@ func (e *Engine) applyViaRuntime(ctx context.Context, wsID, repo, bundlePath, co
 		Env:        e.sandboxEnv(),
 		UID:        uid,
 		GID:        gid,
+		Timings:    timings,
 	}
 	// Sync may boot a stopped VM before command admission. Never replay a
 	// sync after the guest could have received any of the bundle.

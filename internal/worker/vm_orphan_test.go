@@ -871,7 +871,7 @@ func TestVMAllocationSyncWait(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	_, err := e.applyViaRuntime(ctx, "ws-memory", "app", "unused", "", "", nil)
+	_, err := e.applyViaRuntime(ctx, "ws-memory", "app", "unused", "", "", nil, nil)
 	if !errors.Is(err, other) || calls != 2 {
 		t.Fatalf("got %v after %d calls, want unrelated error after 2", err, calls)
 	}

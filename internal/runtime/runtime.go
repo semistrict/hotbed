@@ -67,6 +67,13 @@ type CommandStatus struct {
 	CPUUsec            int64
 }
 
+// SyncTimings records optional sub-phase durations for ApplySync so slow
+// workspace sync warnings distinguish cold VM boots from guest-side git apply.
+type SyncTimings struct {
+	VMBoot     time.Duration
+	GuestApply time.Duration
+}
+
 // SyncSpec carries local bundle files to apply inside a workspace repo.
 type SyncSpec struct {
 	Repo       string
@@ -77,6 +84,7 @@ type SyncSpec struct {
 	Env        []string
 	UID        int
 	GID        int
+	Timings    *SyncTimings
 }
 
 // RepoRef identifies a repo checkout and its base commit inside a workspace.

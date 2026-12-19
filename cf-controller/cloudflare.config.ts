@@ -22,7 +22,6 @@ export default defineConfig({
 			CommandDO: exports.durableObject({ storage: "sqlite" }),
 			WorkerDO: exports.durableObject({ storage: "sqlite" }),
 			WorkerTunnelDO: exports.durableObject({ storage: "sqlite" }),
-			AdminAgentDO: exports.durableObject({ state: "deleted" }),
 		},
 		env: {
 			CONTROLLER: bindings.durableObject({

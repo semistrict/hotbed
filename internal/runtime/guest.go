@@ -277,11 +277,20 @@ func (g *GuestRuntime) ForgetCommandProfile(ctx context.Context, wsID, cmdID str
 }
 
 func (g *GuestRuntime) ApplySync(ctx context.Context, wsID string, spec SyncSpec) (int, error) {
+	bootStart := time.Now()
 	c, err := g.client(ctx, wsID)
+	if spec.Timings != nil {
+		spec.Timings.VMBoot += time.Since(bootStart)
+	}
 	if err != nil {
 		return 0, err
 	}
-	return c.ApplySync(ctx, spec.Repo, spec.BundlePath, spec.Commit, spec.BaseCommit, spec.Subs, spec.Env, spec.UID, spec.GID)
+	applyStart := time.Now()
+	changed, err := c.ApplySync(ctx, spec.Repo, spec.BundlePath, spec.Commit, spec.BaseCommit, spec.Subs, spec.Env, spec.UID, spec.GID)
+	if spec.Timings != nil {
+		spec.Timings.GuestApply += time.Since(applyStart)
+	}
+	return changed, err
 }
 
 func (g *GuestRuntime) StartShell(ctx context.Context, wsID string, spec ShellSpec, sio unit.ShellIO) (unit.ShellHandle, error) {

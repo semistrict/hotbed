@@ -830,6 +830,7 @@ func syncConflictError(wsID, sessionID string, ids []string) *api.Error {
 func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (_ *pb.SyncResponse, syncErr error) {
 	syncStart := time.Now()
 	var receiveDur, captureWait, applyDur time.Duration
+	var syncTimings runtime.SyncTimings
 	var total int64
 	var skipped bool
 	defer func() {
@@ -842,6 +843,8 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 				"receive", receiveDur.Round(time.Millisecond),
 				"captureWait", captureWait.Round(time.Millisecond),
 				"apply", applyDur.Round(time.Millisecond),
+				"vmBootMs", syncTimings.VMBoot.Milliseconds(),
+				"guestApplyMs", syncTimings.GuestApply.Milliseconds(),
 				"bundleBytes", total,
 				"skipped", skipped,
 			}
@@ -1062,7 +1065,7 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 		if isHost {
 			c, err = e.applyNativeHost(ctx, dir, f, commit, r.BaseCommit, subs)
 		} else if e.usesRuntime(ws.Id) {
-			c, err = e.applyViaRuntime(ctx, ws.Id, r.Repo, f, commit, r.BaseCommit, subs)
+			c, err = e.applyViaRuntime(ctx, ws.Id, r.Repo, f, commit, r.BaseCommit, subs, &syncTimings)
 		} else {
 			c, err = e.apply(ctx, volPath, dir, f, commit, r.BaseCommit, subs)
 		}
