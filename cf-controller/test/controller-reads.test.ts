@@ -642,6 +642,60 @@ describe("ControllerDO SQLite reads", () => {
 			assertExact(0, 2);
 		});
 	});
+
+	it("keeps heartbeat building-base and deleted-cell checks independent of live workspaces, commands, snapshots, and captures", async () => {
+		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName("heartbeat-read-cost");
+		await runInDurableObject(stub, (_instance, state) => {
+			const sql = state.storage.sql;
+			for (let i = 0; i < 200; i++) {
+				sql.exec(
+					"INSERT INTO node_state (node_id, kind, id, doc) VALUES ('node-hb', 'workspace', ?, '{}')",
+					`ws-${i}`,
+				);
+				sql.exec(
+					"INSERT INTO node_state (node_id, kind, id, doc) VALUES ('node-hb', 'command', ?, '{}')",
+					`cmd-${i}`,
+				);
+			}
+			sql.exec(
+				`INSERT INTO node_state (node_id, kind, id, doc) VALUES
+				 ('node-hb', 'base', 'b-warm', '{"id":"b-warm","project":"hotbed","runtime":"vm","state":"BASE_STATE_WARM"}'),
+				 ('node-hb', 'base', 'b-build', '{"id":"b-build","project":"cladefs","runtime":"vm","state":"BASE_STATE_BUILDING"}')`,
+			);
+			for (let i = 0; i < 100; i++) {
+				sql.exec(
+					`INSERT INTO workspace_snapshots (
+						id, name, project, workspace_id, session_id, node_id,
+						tenant, cell, version, arch, runtime, created_at, deleted_at, doc
+					) VALUES (?, '', 'hotbed', 'ws-1', 'sess-1', 'node-hb', '0', ?, '1', 'amd64', 'vm', 1000, NULL, '{}')`,
+					`snap-${i}`,
+					String(1000 + i),
+				);
+				sql.exec(
+					`INSERT INTO workspace_captures (
+						id, project, workspace_id, session_id, node_id,
+						tenant, cell, arch, runtime, created_at, updated_at, deleted_at, doc
+					) VALUES (?, 'hotbed', 'ws-1', 'sess-1', 'node-hb', '0', ?, 'amd64', 'vm', 1000, 1000, NULL, '{}')`,
+					`cap-${i}`,
+					String(2000 + i),
+				);
+			}
+		});
+
+		const building = await rowsReadBy(stub, ({ nodeState }) => nodeState.buildingBases("node-hb"));
+		expect(building.result.map((b) => b.id)).toEqual(["b-build"]);
+		expect(building.rowsRead).toBeLessThan(10);
+
+		const snapRetires = await rowsReadBy(stub, ({ snapshots }) =>
+			snapshots.deletedCellsToRetire(0n),
+		);
+		expect(snapRetires.result).toEqual([]);
+		expect(snapRetires.rowsRead).toBeLessThanOrEqual(2);
+
+		const capRetires = await rowsReadBy(stub, ({ captures }) => captures.deletedCellsToRetire(0n));
+		expect(capRetires.result).toEqual([]);
+		expect(capRetires.rowsRead).toBeLessThanOrEqual(2);
+	});
 });
 
 function rowsWrittenBy<T>(

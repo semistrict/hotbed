@@ -243,7 +243,10 @@ export class CaptureStore {
 			params.push(allowedTenant.toString());
 		}
 		return this.sql
-			.exec(`SELECT doc FROM workspace_captures WHERE ${conds.join(" AND ")}`, ...params)
+			.exec(
+				`SELECT doc FROM workspace_captures INDEXED BY workspace_captures_deleted WHERE ${conds.join(" AND ")}`,
+				...params,
+			)
 			.toArray()
 			.map((r) => unmarshal(WorkspaceCaptureSchema, str(r.doc)).cell)
 			.filter((c): c is CladefsCell => c !== undefined && c.cell !== 0n);

@@ -626,7 +626,7 @@ export function createClusterService(
 			// cancels its duplicate freshen instead of stalling its own upgrade.
 			if (onClusterStore && reqArch) {
 				const seenAdopt = new Set<string>();
-				for (const b of ctrl.store.nodeState.view(caller.nodeId).bases) {
+				for (const b of ctrl.store.nodeState.buildingBases(caller.nodeId)) {
 					if (b.state !== BaseState.BUILDING || !b.project) continue;
 					const rt = b.runtime || "vm";
 					if (rt !== "vm" && rt !== "cladefs") continue;

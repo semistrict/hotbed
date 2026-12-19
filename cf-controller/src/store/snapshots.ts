@@ -104,7 +104,10 @@ export class SnapshotStore {
 			params.push(allowedTenant.toString());
 		}
 		return this.sql
-			.exec(`SELECT doc FROM workspace_snapshots WHERE ${conds.join(" AND ")}`, ...params)
+			.exec(
+				`SELECT doc FROM workspace_snapshots INDEXED BY workspace_snapshots_deleted WHERE ${conds.join(" AND ")}`,
+				...params,
+			)
 			.toArray()
 			.map((r) => unmarshal(WorkspaceSnapshotSchema, str(r.doc)).cell)
 			.filter((c): c is CladefsCell => c !== undefined);

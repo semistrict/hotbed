@@ -540,6 +540,23 @@ export class NodeStateStore {
 		return v;
 	}
 
+	/**
+	 * Bases currently in BASE_STATE_BUILDING on nodeId, reading only kind='base'
+	 * rows so every-5s heartbeats never scan workspaces, commands, or project_steps.
+	 */
+	buildingBases(nodeId: string): Base[] {
+		return this.sql
+			.exec(
+				`SELECT doc FROM node_state
+				 WHERE node_id = ? AND kind = 'base'
+				   AND json_extract(doc, '$.state') = 'BASE_STATE_BUILDING'
+				 ORDER BY id`,
+				nodeId,
+			)
+			.toArray()
+			.map((r) => unmarshal(BaseSchema, str(r.doc)));
+	}
+
 	allViews(): Map<string, NodeStateView> {
 		const out = new Map<string, NodeStateView>();
 		for (const r of this.sql
