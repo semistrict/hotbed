@@ -383,6 +383,154 @@ describe("WorkerDO per-org / per-worker SQLite storage", () => {
 		expect(rowsRead).toBeLessThan(20);
 	});
 
+	it("prunes logs under cap and looks up ackedSeq via partial index without scanning INFO rows", async () => {
+		const testEnv = env as unknown as ControllerEnv;
+		const stub = testEnv.WORKER.getByName(workerDoName("cluster-prune", "node-prune-reads"));
+		const now = Date.now();
+		const entry = (seq: number, level: DaemonLogLevel, at: number) => ({
+			at,
+			level,
+			msg: `m${seq}`,
+			attrsJson: "",
+			sourceLoc: "",
+			seq,
+		});
+		const initial = Array.from({ length: 2500 }, (_, i) =>
+			entry(i + 1, DaemonLogLevel.INFO, now - 5000 + i),
+		);
+		initial.push(entry(2501, DaemonLogLevel.WARN, now - 10));
+		initial.push(entry(2502, DaemonLogLevel.ERROR, now - 5));
+		await stub.appendLogs({
+			nodeId: "node-prune-reads",
+			host: "h",
+			epoch: "ep-a",
+			entries: initial,
+			nowMs: now,
+		});
+
+		// Under the cap, pruneNow must not scan the 2,500 INFO rows.
+		const pruneRes = await rowsReadBy(stub, (w) => w.pruneNow(now));
+		expect(pruneRes.rowsRead).toBeLessThan(25);
+
+		// Empty-batch / seq=0 ackedSeq lookup must use the partial worker_logs_epoch_seq index.
+		const ackRes = await rowsReadBy(stub, (w) =>
+			w.appendLogs({
+				nodeId: "node-prune-reads",
+				host: "h",
+				epoch: "ep-a",
+				entries: [],
+				nowMs: now,
+			}),
+		);
+		expect(ackRes.result.ackedSeq).toBe(2502);
+		expect(ackRes.rowsRead).toBeLessThan(20);
+
+		// Capping non-INFO rows must not scan the 2,500 INFO rows.
+		await stub.appendLogs({
+			nodeId: "node-prune-reads",
+			host: "h",
+			epoch: "ep-a",
+			entries: [
+				entry(2503, DaemonLogLevel.WARN, now - 4),
+				entry(2504, DaemonLogLevel.ERROR, now - 3),
+				entry(2505, DaemonLogLevel.WARN, now - 2),
+			],
+			nowMs: now,
+		});
+		const capOther = await rowsReadBy(stub, (w) => w.pruneNow(now, { other: 2 }));
+		expect(capOther.rowsRead).toBeLessThan(50);
+
+		const remainingOther = await stub.queryLogs({
+			level: DaemonLogLevel.UNSPECIFIED,
+			includeInfo: false,
+			query: "",
+			fromMs: 0,
+			toMs: 0,
+			limit: 50,
+			nowMs: now,
+		});
+		expect(remainingOther.entries.map((e) => e.seq)).toEqual([2505, 2504]);
+	});
+
+	it("enforces INFO and non-INFO row caps with timestamp tie-breaking and duplicate retries", async () => {
+		const testEnv = env as unknown as ControllerEnv;
+		const stub = testEnv.WORKER.getByName(workerDoName("cluster-prune", "node-prune-caps"));
+		const now = Date.now();
+		const entry = (seq: number, level: DaemonLogLevel, at: number) => ({
+			at,
+			level,
+			msg: `m${seq}`,
+			attrsJson: "",
+			sourceLoc: "",
+			seq,
+		});
+
+		// Include tied timestamps (at = now - 100) to verify id DESC tie-breaking.
+		const batch = [
+			entry(1, DaemonLogLevel.INFO, now - 200),
+			entry(2, DaemonLogLevel.INFO, now - 100),
+			entry(3, DaemonLogLevel.INFO, now - 100),
+			entry(4, DaemonLogLevel.INFO, now - 100),
+			entry(5, DaemonLogLevel.INFO, now - 50),
+			entry(6, DaemonLogLevel.WARN, now - 300),
+			entry(7, DaemonLogLevel.ERROR, now - 100),
+			entry(8, DaemonLogLevel.WARN, now - 100),
+			entry(9, DaemonLogLevel.ERROR, now - 10),
+		];
+		await stub.appendLogs({
+			nodeId: "node-prune-caps",
+			host: "h",
+			epoch: "ep-1",
+			entries: batch,
+			nowMs: now,
+		});
+		// Duplicate retry inflates upper-bound counters without inserting new rows.
+		await stub.appendLogs({
+			nodeId: "node-prune-caps",
+			host: "h",
+			epoch: "ep-1",
+			entries: batch,
+			nowMs: now,
+		});
+
+		// Cap above actual count (5 INFO, 4 non-INFO) must keep every row and resync upper bounds.
+		await stub.pruneNow(now, { info: 6, other: 5 });
+		const allBefore = await stub.queryLogs({
+			level: DaemonLogLevel.UNSPECIFIED,
+			includeInfo: true,
+			query: "",
+			fromMs: 0,
+			toMs: 0,
+			limit: 50,
+			nowMs: now,
+		});
+		expect(allBefore.entries).toHaveLength(9);
+
+		// Cap to 3 INFO (keep seq 5, 4, 3) and 2 non-INFO (keep seq 9, 8).
+		await stub.pruneNow(now, { info: 3, other: 2 });
+		const infoAfter = await stub.queryLogs({
+			level: DaemonLogLevel.INFO,
+			includeInfo: true,
+			query: "",
+			fromMs: 0,
+			toMs: 0,
+			limit: 50,
+			nowMs: now,
+		});
+		expect(infoAfter.entries.map((e) => e.seq)).toEqual([5, 4, 3]);
+
+		const otherAfter = await stub.queryLogs({
+			level: DaemonLogLevel.UNSPECIFIED,
+			includeInfo: false,
+			query: "",
+			fromMs: 0,
+			toMs: 0,
+			limit: 50,
+			nowMs: now,
+		});
+		expect(otherAfter.entries.map((e) => e.seq)).toEqual([9, 8]);
+	});
+
 	it("enforces strict per-organization scoping on Admin Agent WORKER DO access", async () => {
 		const testEnv = env as unknown as ControllerEnv;
 		const ctrlStub = testEnv.CONTROLLER.getByName(TEST_CONTROLLER_DO);

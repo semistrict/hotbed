@@ -522,7 +522,21 @@ export function createClusterService(
 				req.cladefsStore.mismatch = cluster ? cladefsStoreMismatch(req.cladefsStore, cluster) : "";
 			}
 			const sample = ctrl.store.fleet.beat(caller.nodeId, req, nowMs);
-			await ctrl.workers.recordSample(caller.nodeId, caller.hostname, sample);
+			// Record telemetry in waitUntil so a slow, cold-starting, or pruning
+			// WorkerDO never stalls or fails a worker's heartbeat RPC.
+			ctrl.waitUntil(
+				ctrl.workers.recordSample(caller.nodeId, caller.hostname, sample).catch((err) => {
+					ctrl.store.daemonLogs.log(
+						DaemonLogLevel.WARN,
+						"record worker heartbeat sample",
+						{
+							node: caller.hostname,
+							err: err instanceof Error ? err.message : String(err),
+						},
+						ctrl.now(),
+					);
+				}),
+			);
 			// A node whose daemon is on another bucket holds and retires no
 			// shared base: its cells are not the cluster's.
 			const onClusterStore = !req.cladefsStore?.mismatch;

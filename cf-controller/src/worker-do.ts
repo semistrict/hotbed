@@ -27,6 +27,20 @@ export const KEEP_WORKER_INFO_LOGS_MS = 48 * 3600_000;
 /** Hard row caps so a chatty worker can never exhaust its WorkerDO SQLite quota. */
 const MAX_INFO_LOG_ROWS = 100_000;
 const MAX_WARN_ERROR_LOG_ROWS = 50_000;
+const META_INFO_LOG_COUNT_UPPER = "info_log_count_upper";
+const META_OTHER_LOG_COUNT_UPPER = "other_log_count_upper";
+
+/** Known non-INFO DaemonLogLevel values (< DaemonLogLevel.INFO). */
+const NON_INFO_LOW_LEVELS = [
+	DaemonLogLevel.UNSPECIFIED,
+	DaemonLogLevel.WARN,
+	DaemonLogLevel.ERROR,
+] as const;
+
+export interface LogPruneCaps {
+	info?: number;
+	other?: number;
+}
 /** How many cluster/feed events each worker keeps in its own WorkerDO. */
 export const KEEP_WORKER_EVENTS = 5_000;
 /** Periodic background cleanup interval inside each WorkerDO. */
@@ -379,7 +393,13 @@ export class WorkerDO extends DurableObject<Env> {
 		this.transaction(() => {
 			if (params.nodeId) this.setMeta("node_id", params.nodeId);
 			if (params.host) this.setMeta("hostname", params.host);
-			this.setMeta("has_streamed_logs", "1");
+			if (this.getMeta("has_streamed_logs") !== "1") {
+				this.setMeta("has_streamed_logs", "1");
+				this.setMeta(META_INFO_LOG_COUNT_UPPER, "0");
+				this.setMeta(META_OTHER_LOG_COUNT_UPPER, "0");
+			}
+			let batchInfo = 0;
+			let batchOther = 0;
 			for (const e of params.entries) {
 				const at = e.at > 0 ? e.at : nowMs;
 				this.sql.exec(
@@ -393,11 +413,20 @@ export class WorkerDO extends DurableObject<Env> {
 					params.epoch,
 					e.seq,
 				);
+				if (e.level === DaemonLogLevel.INFO) batchInfo++;
+				else batchOther++;
 				if (e.seq > ackedSeq) ackedSeq = e.seq;
 			}
+			this.bumpLogCountUpper(META_INFO_LOG_COUNT_UPPER, batchInfo);
+			this.bumpLogCountUpper(META_OTHER_LOG_COUNT_UPPER, batchOther);
 			if (params.epoch && ackedSeq === 0) {
 				const row = this.sql
-					.exec("SELECT COALESCE(MAX(seq), 0) AS s FROM worker_logs WHERE epoch = ?", params.epoch)
+					.exec(
+						`SELECT COALESCE(MAX(seq), 0) AS s
+						 FROM worker_logs INDEXED BY worker_logs_epoch_seq
+						 WHERE epoch = ? AND seq > 0`,
+						params.epoch,
+					)
 					.one();
 				ackedSeq = num(row.s);
 			}
@@ -612,45 +641,152 @@ export class WorkerDO extends DurableObject<Env> {
 		await this.ensureAlarm();
 	}
 
-	private pruneLogsLocked(nowMs: number): void {
+	private getLogCountUpper(key: string): number | null {
+		const raw = this.getMeta(key);
+		if (raw === null) return null;
+		const n = Number(raw);
+		return Number.isFinite(n) && n >= 0 ? n : null;
+	}
+
+	private setLogCountUpper(key: string, count: number): void {
+		this.setMeta(key, String(Math.max(0, Math.floor(count))));
+	}
+
+	private bumpLogCountUpper(key: string, delta: number): void {
+		if (delta === 0) return;
+		const cur = this.getLogCountUpper(key);
+		if (cur === null) return;
+		this.setLogCountUpper(key, cur + delta);
+	}
+
+	private exactInfoLogCount(): number {
+		return num(
+			this.sql
+				.exec("SELECT COUNT(*) AS n FROM worker_logs WHERE level = ?", DaemonLogLevel.INFO)
+				.one().n,
+		);
+	}
+
+	private exactOtherLogCount(): number {
+		// Split around INFO so SQLite uses worker_logs_level_at (level<? / level>?)
+		// and never scans the up to 100k INFO rows.
+		return num(
+			this.sql
+				.exec(
+					"SELECT COUNT(*) AS n FROM worker_logs WHERE level < ? OR level > ?",
+					DaemonLogLevel.INFO,
+					DaemonLogLevel.INFO,
+				)
+				.one().n,
+		);
+	}
+
+	private pruneLogsLocked(nowMs: number, caps?: LogPruneCaps): void {
 		if (!this.hasTable("worker_logs")) return;
+		const infoCap = caps?.info ?? MAX_INFO_LOG_ROWS;
+		const otherCap = caps?.other ?? MAX_WARN_ERROR_LOG_ROWS;
+
 		this.sql.exec(
 			"DELETE FROM worker_logs WHERE level = ? AND at < ?",
 			DaemonLogLevel.INFO,
 			nowMs - KEEP_WORKER_INFO_LOGS_MS,
 		);
+		const expiredInfo = num(this.sql.exec("SELECT changes() AS n").one().n);
+		if (expiredInfo > 0) this.bumpLogCountUpper(META_INFO_LOG_COUNT_UPPER, -expiredInfo);
+
 		this.sql.exec(
 			"DELETE FROM worker_logs WHERE level != ? AND at < ?",
 			DaemonLogLevel.INFO,
 			nowMs - KEEP_DAEMON_LOGS_MS,
 		);
-		this.sql.exec(
-			`DELETE FROM worker_logs
-			 WHERE level = ?
-			   AND id NOT IN (
-				 SELECT id FROM worker_logs WHERE level = ? ORDER BY at DESC, id DESC LIMIT ?
-			   )`,
-			DaemonLogLevel.INFO,
-			DaemonLogLevel.INFO,
-			MAX_INFO_LOG_ROWS,
-		);
-		this.sql.exec(
-			`DELETE FROM worker_logs
-			 WHERE level != ?
-			   AND id NOT IN (
-				 SELECT id FROM worker_logs WHERE level != ? ORDER BY at DESC, id DESC LIMIT ?
-			   )`,
-			DaemonLogLevel.INFO,
-			DaemonLogLevel.INFO,
-			MAX_WARN_ERROR_LOG_ROWS,
-		);
+		const expiredOther = num(this.sql.exec("SELECT changes() AS n").one().n);
+		if (expiredOther > 0) this.bumpLogCountUpper(META_OTHER_LOG_COUNT_UPPER, -expiredOther);
+
+		let infoUpper = this.getLogCountUpper(META_INFO_LOG_COUNT_UPPER);
+		if (infoUpper === null) {
+			infoUpper = this.exactInfoLogCount();
+			this.setLogCountUpper(META_INFO_LOG_COUNT_UPPER, infoUpper);
+		}
+		if (infoUpper > infoCap) {
+			const cut = this.sql
+				.exec(
+					`SELECT at, id FROM worker_logs
+					 WHERE level = ?
+					 ORDER BY at DESC, id DESC
+					 LIMIT 1 OFFSET ?`,
+					DaemonLogLevel.INFO,
+					infoCap,
+				)
+				.toArray();
+			if (cut.length > 0) {
+				const cutAt = num(cut[0].at);
+				const cutId = num(cut[0].id);
+				this.sql.exec(
+					`DELETE FROM worker_logs
+					 WHERE level = ?
+					   AND (at < ? OR (at = ? AND id <= ?))`,
+					DaemonLogLevel.INFO,
+					cutAt,
+					cutAt,
+					cutId,
+				);
+				this.setLogCountUpper(META_INFO_LOG_COUNT_UPPER, infoCap);
+			} else {
+				// Upper bound was inflated by INSERT OR IGNORE duplicates; re-sync exact count.
+				this.setLogCountUpper(META_INFO_LOG_COUNT_UPPER, this.exactInfoLogCount());
+			}
+		}
+
+		let otherUpper = this.getLogCountUpper(META_OTHER_LOG_COUNT_UPPER);
+		if (otherUpper === null) {
+			otherUpper = this.exactOtherLogCount();
+			this.setLogCountUpper(META_OTHER_LOG_COUNT_UPPER, otherUpper);
+		}
+		if (otherUpper > otherCap) {
+			const cut = this.sql
+				.exec(
+					`SELECT at, id FROM worker_logs
+					 WHERE level < ? OR level > ?
+					 ORDER BY at DESC, id DESC
+					 LIMIT 1 OFFSET ?`,
+					DaemonLogLevel.INFO,
+					DaemonLogLevel.INFO,
+					otherCap,
+				)
+				.toArray();
+			if (cut.length > 0) {
+				const cutAt = num(cut[0].at);
+				const cutId = num(cut[0].id);
+				this.sql.exec(
+					`DELETE FROM worker_logs
+					 WHERE level IN (?, ?, ?)
+					   AND (at < ? OR (at = ? AND id <= ?))`,
+					...NON_INFO_LOW_LEVELS,
+					cutAt,
+					cutAt,
+					cutId,
+				);
+				this.sql.exec(
+					`DELETE FROM worker_logs
+					 WHERE level > ?
+					   AND (at < ? OR (at = ? AND id <= ?))`,
+					DaemonLogLevel.INFO,
+					cutAt,
+					cutAt,
+					cutId,
+				);
+				this.setLogCountUpper(META_OTHER_LOG_COUNT_UPPER, otherCap);
+			} else {
+				this.setLogCountUpper(META_OTHER_LOG_COUNT_UPPER, this.exactOtherLogCount());
+			}
+		}
 	}
 
-	pruneNow(nowMs = Date.now()): void {
+	pruneNow(nowMs = Date.now(), caps?: LogPruneCaps): void {
 		if (!this.hasTable("worker_meta")) return;
 		this.forgetSamplesBefore(nowMs - KEEP_SAMPLES_MS);
 		this.transaction(() => {
-			this.pruneLogsLocked(nowMs);
+			this.pruneLogsLocked(nowMs, caps);
 			if (this.hasTable("worker_samples")) {
 				this.sql.exec("DELETE FROM worker_samples WHERE t < ?", nowMs - KEEP_SAMPLES_MS);
 			}
