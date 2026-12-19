@@ -6,7 +6,6 @@ export const collectCell: (a: any, b: number, c: number, d: number, e: number, f
 export const dryRunCell: (a: any, b: number, c: number, d: number, e: number) => any;
 export const listCells: (a: any) => any;
 export const liveCell: (a: any, b: number, c: number) => any;
-export const mergeMetrics: (a: number, b: number) => [number, number, number, number];
 export const readShreddedTenants: (a: any) => any;
 export const wasm_bindgen_dd6a229a40b1d821___convert__closures_____invoke___js_sys_6f2981afd812e757___Function_fn_wasm_bindgen_dd6a229a40b1d821___JsValue_____wasm_bindgen_dd6a229a40b1d821___sys__Undefined___js_sys_6f2981afd812e757___Function_fn_wasm_bindgen_dd6a229a40b1d821___JsValue_____wasm_bindgen_dd6a229a40b1d821___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
 export const wasm_bindgen_dd6a229a40b1d821___convert__closures_____invoke___wasm_bindgen_dd6a229a40b1d821___JsValue__core_d941ad8722425d2e___result__Result_____wasm_bindgen_dd6a229a40b1d821___JsError___true_: (a: number, b: number, c: any) => [number, number];
@@ -17,5 +16,4 @@ export const __externref_table_alloc: () => number;
 export const __wbindgen_externrefs: WebAssembly.Table;
 export const __wbindgen_destroy_closure: (a: number, b: number) => void;
 export const __externref_table_dealloc: (a: number) => void;
-export const __wbindgen_free: (a: number, b: number, c: number) => void;
 export const __wbindgen_start: () => void;

@@ -29,12 +29,6 @@ export function listCells(bridge: R2Bridge): Promise<string>;
 export function liveCell(bridge: R2Bridge, cell_id: string): Promise<string>;
 
 /**
- * Merges a JSON array of [`SweepReport`] objects (from fan-out `collectCell` calls) into a
- * single aggregated JSON [`SweepReport`].
- */
-export function mergeMetrics(reports_json: string): string;
-
-/**
  * Reads the durable shredded-tenant set from `events`, returning a JSON array of base32
  * tenant IDs.
  */
@@ -49,7 +43,6 @@ export interface InitOutput {
     readonly dryRunCell: (a: any, b: number, c: number, d: number, e: number) => any;
     readonly listCells: (a: any) => any;
     readonly liveCell: (a: any, b: number, c: number) => any;
-    readonly mergeMetrics: (a: number, b: number) => [number, number, number, number];
     readonly readShreddedTenants: (a: any) => any;
     readonly wasm_bindgen_dd6a229a40b1d821___convert__closures_____invoke___js_sys_6f2981afd812e757___Function_fn_wasm_bindgen_dd6a229a40b1d821___JsValue_____wasm_bindgen_dd6a229a40b1d821___sys__Undefined___js_sys_6f2981afd812e757___Function_fn_wasm_bindgen_dd6a229a40b1d821___JsValue_____wasm_bindgen_dd6a229a40b1d821___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
     readonly wasm_bindgen_dd6a229a40b1d821___convert__closures_____invoke___wasm_bindgen_dd6a229a40b1d821___JsValue__core_d941ad8722425d2e___result__Result_____wasm_bindgen_dd6a229a40b1d821___JsError___true_: (a: number, b: number, c: any) => [number, number];
@@ -60,7 +53,6 @@ export interface InitOutput {
     readonly __wbindgen_externrefs: WebAssembly.Table;
     readonly __wbindgen_destroy_closure: (a: number, b: number) => void;
     readonly __externref_table_dealloc: (a: number) => void;
-    readonly __wbindgen_free: (a: number, b: number, c: number) => void;
     readonly __wbindgen_start: () => void;
 }
 

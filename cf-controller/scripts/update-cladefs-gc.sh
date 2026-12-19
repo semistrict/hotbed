@@ -15,7 +15,7 @@ base="https://github.com/semistrict/cladefs/releases/download/$tag"
 asset=cladefs-gc-collector.tar.gz
 
 tmp=$(mktemp -d)
-trap 'rm -r "$tmp"' EXIT
+trap 'rm -rf "$tmp"' EXIT
 
 fetch_asset() {
   local name=$1 dst=$2
@@ -47,7 +47,7 @@ for f in collector.ts r2-bridge.ts wasm/gc_wasm.js wasm/gc_wasm_bg.wasm; do
 done
 printf '%s %s\n' "$tag" "$have" > "$tmp/out/RELEASE"
 if [[ -d $dir ]]; then
-  rm -r "$dir"
+  rm -rf "$dir"
 fi
 mkdir -p "$(dirname "$dir")"
 mv "$tmp/out" "$dir"

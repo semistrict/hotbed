@@ -76,33 +76,6 @@ export function liveCell(bridge, cell_id) {
 }
 
 /**
- * Merges a JSON array of [`SweepReport`] objects (from fan-out `collectCell` calls) into a
- * single aggregated JSON [`SweepReport`].
- * @param {string} reports_json
- * @returns {string}
- */
-export function mergeMetrics(reports_json) {
-    let deferred3_0;
-    let deferred3_1;
-    try {
-        const ptr0 = passStringToWasm0(reports_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len0 = WASM_VECTOR_LEN;
-        const ret = wasm.mergeMetrics(ptr0, len0);
-        var ptr2 = ret[0];
-        var len2 = ret[1];
-        if (ret[3]) {
-            ptr2 = 0; len2 = 0;
-            throw takeFromExternrefTable0(ret[2]);
-        }
-        deferred3_0 = ptr2;
-        deferred3_1 = len2;
-        return getStringFromWasm0(ptr2, len2);
-    } finally {
-        wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
-    }
-}
-
-/**
  * Reads the durable shredded-tenant set from `events`, returning a JSON array of base32
  * tenant IDs.
  * @param {R2Bridge} bridge
@@ -283,7 +256,7 @@ function __wbg_get_imports() {
             return ret;
         },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 274, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 258, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_dd6a229a40b1d821___convert__closures_____invoke___wasm_bindgen_dd6a229a40b1d821___JsValue__core_d941ad8722425d2e___result__Result_____wasm_bindgen_dd6a229a40b1d821___JsError___true_);
             return ret;
         },

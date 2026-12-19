@@ -18,16 +18,21 @@ async function gc(path: string, method: "GET" | "POST" = "GET", headers = OWNER_
 	return { status: res!.status, body: (await res!.json()) as Record<string, unknown> };
 }
 
+// CladeFS bucket gate metadata matching the live hotbed-cladefs bucket (storage >= 6,
+// required by cladefs-gc after cladefs#249 dropped pre-39 layouts).
+const BUCKET_METADATA = JSON.stringify({ format: 1, storage: 9, fxfs: 66, storage_versions: [9] });
+
 // The controller runs cladefs's bucket collector itself (src/collector.ts): /api/gc calls it
 // in-process on the cells' bucket, its cron trigger sweeps, and its queue collects.
 describe("the controller's bucket collector", () => {
-	// The bucket's objects outlive a test: each starts on an empty bucket.
+	// The bucket's objects outlive a test: each starts on a cleanly formatted empty bucket.
 	beforeEach(async () => {
 		for (;;) {
 			const listed = await controllerEnv.GC_BUCKET.list();
-			if (listed.objects.length === 0) return;
+			if (listed.objects.length === 0) break;
 			await controllerEnv.GC_BUCKET.delete(listed.objects.map((o) => o.key));
 		}
+		await controllerEnv.GC_BUCKET.put("metadata.json", BUCKET_METADATA);
 	});
 
 	it("refuses unauthenticated requests", async () => {
