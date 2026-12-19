@@ -164,6 +164,10 @@ export function shouldCaptureProjectBase(opts: {
 	return commitMoved || age >= BASE_CAPTURE_MAX_AGE_MS;
 }
 const DIAGNOSE_RPC_TIMEOUT_MS = 90_000;
+// File RPCs (ListFiles/GetFile/PutFile/DeleteFile) may need to boot an idle
+// Firecracker VM on a busy host before guestd answers, which can exceed the
+// default 30s WORKER_RPC_TIMEOUT_MS.
+const FILE_RPC_TIMEOUT_MS = 90_000;
 // A sync's bundles pass through the controller to the worker, which applies
 // them: big checkouts over slow links take minutes.
 const SYNC_RPC_TIMEOUT_MS = 15 * 60_000;
@@ -2157,7 +2161,7 @@ export function createWorkspaceService(
 					ListFilesRequestSchema,
 					req,
 					ListFilesResponseSchema,
-					WORKER_RPC_TIMEOUT_MS,
+					FILE_RPC_TIMEOUT_MS,
 				);
 			} catch (err) {
 				throw fromWorkerError(host, err);
@@ -2174,7 +2178,7 @@ export function createWorkspaceService(
 					GetFileRequestSchema,
 					req,
 					FileContentSchema,
-					WORKER_RPC_TIMEOUT_MS,
+					FILE_RPC_TIMEOUT_MS,
 				);
 			} catch (err) {
 				throw fromWorkerError(host, err);
@@ -2211,7 +2215,7 @@ export function createWorkspaceService(
 						PutFileRequestSchema,
 						req,
 						PutFileResponseSchema,
-						WORKER_RPC_TIMEOUT_MS,
+						FILE_RPC_TIMEOUT_MS,
 					);
 				}
 				// Transparently chunk payloads larger than 512 KiB so every tunnel
@@ -2234,7 +2238,7 @@ export function createWorkspaceService(
 						PutFileRequestSchema,
 						chunkReq,
 						PutFileResponseSchema,
-						WORKER_RPC_TIMEOUT_MS,
+						FILE_RPC_TIMEOUT_MS,
 					);
 				}
 				return lastResp;
@@ -2253,7 +2257,7 @@ export function createWorkspaceService(
 					DeleteFileRequestSchema,
 					req,
 					DeleteFileResponseSchema,
-					WORKER_RPC_TIMEOUT_MS,
+					FILE_RPC_TIMEOUT_MS,
 				);
 			} catch (err) {
 				throw fromWorkerError(host, err);

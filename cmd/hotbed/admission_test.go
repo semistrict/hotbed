@@ -58,7 +58,7 @@ func TestNodeShowsWhyItHoldsWork(t *testing.T) {
 		c.ok(&evs, "events", "--node", "asahimbp", "--kind", "hold", "--kind", "wait")
 		return len(evs.Events) == 2
 	})
-	if e := evs.Events[0]; e.Kind != "wait" || e.Hostname != "asahimbp" || !strings.HasPrefix(e.Text, "wait sleep 60 · waiting: CPU pressure 75%") {
+	if e := evs.Events[0]; e.Kind != "wait" || e.Hostname != "asahimbp" || !strings.HasPrefix(e.Text, "wait test job · waiting: CPU pressure 75%") {
 		t.Errorf("newest event = %v, want the command's wait", e)
 	}
 	if e := evs.Events[1]; e.Kind != "hold" || e.Text != "hold new work: "+a.Reason {
