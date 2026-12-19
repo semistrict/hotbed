@@ -143,6 +143,120 @@ export async function verifyCICacheToken(
 	return { valid: ok, writable: ok && rawWritable === "1" };
 }
 
+async function handleR2UploadRequest(
+	request: Request,
+	url: URL,
+	bucket: R2Bucket,
+	r2Key: string,
+	customMetadata: Record<string, string>,
+	opts: { skipIfExists: boolean },
+): Promise<Response> {
+	const uploadId = url.searchParams.get("uploadId")?.trim() ?? "";
+
+	try {
+		// Multipart start: POST ...?uploads
+		if (request.method === "POST" && url.searchParams.has("uploads")) {
+			if (opts.skipIfExists) {
+				const existing = await bucket.head(r2Key);
+				if (existing) {
+					return Response.json({ ok: true, key: r2Key, alreadyExists: true }, { status: 200 });
+				}
+			}
+			const upload = await bucket.createMultipartUpload(r2Key, {
+				httpMetadata: { contentType: "application/x-tar" },
+				customMetadata,
+			});
+			return Response.json({ ok: true, key: r2Key, uploadId: upload.uploadId }, { status: 201 });
+		}
+
+		// Multipart part upload: PUT ...?uploadId=ID&partNumber=N
+		if (request.method === "PUT" && uploadId) {
+			const rawPart = url.searchParams.get("partNumber") ?? "";
+			if (!/^\d+$/.test(rawPart)) {
+				return Response.json({ message: "partNumber must be a positive integer" }, { status: 400 });
+			}
+			const partNumber = Number(rawPart);
+			if (!Number.isSafeInteger(partNumber) || partNumber < 1 || partNumber > 10000) {
+				return Response.json(
+					{ message: "partNumber must be between 1 and 10000" },
+					{ status: 400 },
+				);
+			}
+			if (!request.body) {
+				return Response.json({ message: "empty part body" }, { status: 400 });
+			}
+			const upload = bucket.resumeMultipartUpload(r2Key, uploadId);
+			const uploaded = await upload.uploadPart(partNumber, request.body);
+			return Response.json({ ok: true, partNumber: uploaded.partNumber, etag: uploaded.etag });
+		}
+
+		// Multipart complete: POST ...?uploadId=ID
+		if (request.method === "POST" && uploadId) {
+			let parsed: { parts?: Array<{ partNumber?: unknown; etag?: unknown }> };
+			try {
+				parsed = (await request.json()) as {
+					parts?: Array<{ partNumber?: unknown; etag?: unknown }>;
+				};
+			} catch {
+				return Response.json({ message: "invalid JSON body" }, { status: 400 });
+			}
+			if (!Array.isArray(parsed.parts) || parsed.parts.length === 0) {
+				return Response.json({ message: "parts array is required" }, { status: 400 });
+			}
+			const completedParts: R2UploadedPart[] = [];
+			for (const p of parsed.parts) {
+				if (
+					typeof p.partNumber !== "number" ||
+					!Number.isSafeInteger(p.partNumber) ||
+					p.partNumber < 1 ||
+					typeof p.etag !== "string" ||
+					!p.etag
+				) {
+					return Response.json({ message: "invalid part entry in parts array" }, { status: 400 });
+				}
+				completedParts.push({ partNumber: p.partNumber, etag: p.etag });
+			}
+			completedParts.sort((a, b) => a.partNumber - b.partNumber);
+			const upload = bucket.resumeMultipartUpload(r2Key, uploadId);
+			const obj = await upload.complete(completedParts);
+			return Response.json({ ok: true, key: r2Key, size: obj.size, etag: obj.etag });
+		}
+
+		// Multipart abort: DELETE ...?uploadId=ID
+		if (request.method === "DELETE" && uploadId) {
+			const upload = bucket.resumeMultipartUpload(r2Key, uploadId);
+			await upload.abort();
+			return Response.json({ ok: true, aborted: true });
+		}
+
+		// Single-shot upload: PUT ...
+		if (request.method === "PUT") {
+			if (!request.body) {
+				return Response.json({ message: "empty request body" }, { status: 400 });
+			}
+			if (opts.skipIfExists) {
+				const existing = await bucket.head(r2Key);
+				if (existing) {
+					return Response.json({ ok: true, key: r2Key, alreadyExists: true }, { status: 200 });
+				}
+			}
+			const obj = await bucket.put(r2Key, request.body, {
+				httpMetadata: { contentType: "application/x-tar" },
+				customMetadata,
+			});
+			return Response.json(
+				{ ok: true, key: r2Key, size: obj.size, etag: obj.etag },
+				{ status: 201 },
+			);
+		}
+	} catch (err) {
+		const msg = err instanceof Error ? err.message : String(err);
+		return Response.json({ message: `R2 storage error: ${msg}` }, { status: 502 });
+	}
+
+	return Response.json({ message: "method not allowed" }, { status: 405 });
+}
+
 /**
  * Stateless Worker-edge route for cross-job CI artifacts stored in `GC_BUCKET`
  * under `_ci/{clusterId}/artifacts/{runId}/{name}.tar`.
@@ -195,99 +309,27 @@ export async function handleCIArtifactRoute(
 		name,
 		expiresAt,
 	};
-	const uploadId = url.searchParams.get("uploadId")?.trim() ?? "";
 
 	// Download: GET /ci-artifacts/{clusterId}/{runId}/{name}
 	if (request.method === "GET") {
-		const obj = await bucket.get(r2Key);
-		if (!obj) {
-			return Response.json({ message: `artifact "${name}" not found` }, { status: 404 });
-		}
-		const headers = new Headers();
-		headers.set("Content-Type", obj.httpMetadata?.contentType || "application/x-tar");
-		headers.set("Content-Length", String(obj.size));
-		return new Response(obj.body, { status: 200, headers });
-	}
-
-	// Multipart start: POST /ci-artifacts/{clusterId}/{runId}/{name}?uploads
-	if (request.method === "POST" && url.searchParams.has("uploads")) {
-		const upload = await bucket.createMultipartUpload(r2Key, {
-			httpMetadata: { contentType: "application/x-tar" },
-			customMetadata,
-		});
-		return Response.json({ ok: true, key: r2Key, uploadId: upload.uploadId }, { status: 201 });
-	}
-
-	// Multipart part upload: PUT /ci-artifacts/{clusterId}/{runId}/{name}?uploadId=ID&partNumber=N
-	if (request.method === "PUT" && uploadId) {
-		const rawPart = url.searchParams.get("partNumber") ?? "";
-		if (!/^\d+$/.test(rawPart)) {
-			return Response.json({ message: "partNumber must be a positive integer" }, { status: 400 });
-		}
-		const partNumber = Number(rawPart);
-		if (!Number.isSafeInteger(partNumber) || partNumber < 1 || partNumber > 10000) {
-			return Response.json({ message: "partNumber must be between 1 and 10000" }, { status: 400 });
-		}
-		if (!request.body) {
-			return Response.json({ message: "empty part body" }, { status: 400 });
-		}
-		const upload = bucket.resumeMultipartUpload(r2Key, uploadId);
-		const uploaded = await upload.uploadPart(partNumber, request.body);
-		return Response.json({ ok: true, partNumber: uploaded.partNumber, etag: uploaded.etag });
-	}
-
-	// Multipart complete: POST /ci-artifacts/{clusterId}/{runId}/{name}?uploadId=ID
-	if (request.method === "POST" && uploadId) {
-		let parsed: { parts?: Array<{ partNumber?: unknown; etag?: unknown }> };
 		try {
-			parsed = (await request.json()) as {
-				parts?: Array<{ partNumber?: unknown; etag?: unknown }>;
-			};
-		} catch {
-			return Response.json({ message: "invalid JSON body" }, { status: 400 });
-		}
-		if (!Array.isArray(parsed.parts) || parsed.parts.length === 0) {
-			return Response.json({ message: "parts array is required" }, { status: 400 });
-		}
-		const completedParts: R2UploadedPart[] = [];
-		for (const p of parsed.parts) {
-			if (
-				typeof p.partNumber !== "number" ||
-				!Number.isSafeInteger(p.partNumber) ||
-				p.partNumber < 1 ||
-				typeof p.etag !== "string" ||
-				!p.etag
-			) {
-				return Response.json({ message: "invalid part entry in parts array" }, { status: 400 });
+			const obj = await bucket.get(r2Key);
+			if (!obj) {
+				return Response.json({ message: `artifact "${name}" not found` }, { status: 404 });
 			}
-			completedParts.push({ partNumber: p.partNumber, etag: p.etag });
+			const headers = new Headers();
+			headers.set("Content-Type", obj.httpMetadata?.contentType || "application/x-tar");
+			headers.set("Content-Length", String(obj.size));
+			return new Response(obj.body, { status: 200, headers });
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : String(err);
+			return Response.json({ message: `R2 storage error: ${msg}` }, { status: 502 });
 		}
-		completedParts.sort((a, b) => a.partNumber - b.partNumber);
-		const upload = bucket.resumeMultipartUpload(r2Key, uploadId);
-		const obj = await upload.complete(completedParts);
-		return Response.json({ ok: true, key: r2Key, size: obj.size, etag: obj.etag });
 	}
 
-	// Multipart abort: DELETE /ci-artifacts/{clusterId}/{runId}/{name}?uploadId=ID
-	if (request.method === "DELETE" && uploadId) {
-		const upload = bucket.resumeMultipartUpload(r2Key, uploadId);
-		await upload.abort();
-		return Response.json({ ok: true, aborted: true });
-	}
-
-	// Single-shot upload: PUT /ci-artifacts/{clusterId}/{runId}/{name}
-	if (request.method === "PUT") {
-		if (!request.body) {
-			return Response.json({ message: "empty request body" }, { status: 400 });
-		}
-		const obj = await bucket.put(r2Key, request.body, {
-			httpMetadata: { contentType: "application/x-tar" },
-			customMetadata,
-		});
-		return Response.json({ ok: true, key: r2Key, size: obj.size, etag: obj.etag }, { status: 201 });
-	}
-
-	return Response.json({ message: "method not allowed" }, { status: 405 });
+	return handleR2UploadRequest(request, url, bucket, r2Key, customMetadata, {
+		skipIfExists: false,
+	});
 }
 
 /**
@@ -346,35 +388,40 @@ export async function handleCICacheRoute(
 		if (!rawPrefix || !CACHE_KEY_RE.test(rawPrefix)) {
 			return Response.json({ message: "valid prefix query parameter required" }, { status: 400 });
 		}
-		const page = await bucket.list({
-			prefix: `${scopePrefix}${rawPrefix}`,
-			limit: 100,
-			include: ["customMetadata"],
-		});
-		const nowMs = Date.now();
-		let best: R2Object | undefined;
-		for (const obj of page.objects) {
-			if (!obj.key.endsWith(".tar")) continue;
-			const metaExp = Number(obj.customMetadata?.expiresAt ?? "0");
-			if (metaExp > 0 && metaExp <= nowMs) continue;
-			if (!best || obj.uploaded.getTime() > best.uploaded.getTime()) {
-				best = obj;
+		try {
+			const page = await bucket.list({
+				prefix: `${scopePrefix}${rawPrefix}`,
+				limit: 100,
+				include: ["customMetadata"],
+			});
+			const nowMs = Date.now();
+			let best: R2Object | undefined;
+			for (const obj of page.objects) {
+				if (!obj.key.endsWith(".tar")) continue;
+				const metaExp = Number(obj.customMetadata?.expiresAt ?? "0");
+				if (metaExp > 0 && metaExp <= nowMs) continue;
+				if (!best || obj.uploaded.getTime() > best.uploaded.getTime()) {
+					best = obj;
+				}
 			}
+			if (!best) {
+				return Response.json({ message: `cache prefix "${rawPrefix}" not found` }, { status: 404 });
+			}
+			const obj = await bucket.get(best.key);
+			if (!obj) {
+				return Response.json({ message: `cache prefix "${rawPrefix}" not found` }, { status: 404 });
+			}
+			const matchedKey =
+				obj.customMetadata?.rawKey || best.key.slice(scopePrefix.length).replace(/\.tar$/, "");
+			const headers = new Headers();
+			headers.set("Content-Type", obj.httpMetadata?.contentType || "application/x-tar");
+			headers.set("Content-Length", String(obj.size));
+			headers.set("X-Hotbed-Cache-Key", matchedKey);
+			return new Response(obj.body, { status: 200, headers });
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : String(err);
+			return Response.json({ message: `R2 storage error: ${msg}` }, { status: 502 });
 		}
-		if (!best) {
-			return Response.json({ message: `cache prefix "${rawPrefix}" not found` }, { status: 404 });
-		}
-		const obj = await bucket.get(best.key);
-		if (!obj) {
-			return Response.json({ message: `cache prefix "${rawPrefix}" not found` }, { status: 404 });
-		}
-		const matchedKey =
-			obj.customMetadata?.rawKey || best.key.slice(scopePrefix.length).replace(/\.tar$/, "");
-		const headers = new Headers();
-		headers.set("Content-Type", obj.httpMetadata?.contentType || "application/x-tar");
-		headers.set("Content-Length", String(obj.size));
-		headers.set("X-Hotbed-Cache-Key", matchedKey);
-		return new Response(obj.body, { status: 200, headers });
 	}
 
 	if (!cacheKey) {
@@ -385,19 +432,24 @@ export async function handleCICacheRoute(
 
 	// Exact restore: GET /ci-cache/{clusterId}/{scope}/{key}
 	if (request.method === "GET") {
-		const obj = await bucket.get(r2Key);
-		if (!obj) {
-			return Response.json({ message: `cache "${cacheKey}" not found` }, { status: 404 });
+		try {
+			const obj = await bucket.get(r2Key);
+			if (!obj) {
+				return Response.json({ message: `cache "${cacheKey}" not found` }, { status: 404 });
+			}
+			const metaExp = Number(obj.customMetadata?.expiresAt ?? "0");
+			if (metaExp > 0 && metaExp <= Date.now()) {
+				return Response.json({ message: `cache "${cacheKey}" expired` }, { status: 404 });
+			}
+			const headers = new Headers();
+			headers.set("Content-Type", obj.httpMetadata?.contentType || "application/x-tar");
+			headers.set("Content-Length", String(obj.size));
+			headers.set("X-Hotbed-Cache-Key", obj.customMetadata?.rawKey || cacheKey);
+			return new Response(obj.body, { status: 200, headers });
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : String(err);
+			return Response.json({ message: `R2 storage error: ${msg}` }, { status: 502 });
 		}
-		const metaExp = Number(obj.customMetadata?.expiresAt ?? "0");
-		if (metaExp > 0 && metaExp <= Date.now()) {
-			return Response.json({ message: `cache "${cacheKey}" expired` }, { status: 404 });
-		}
-		const headers = new Headers();
-		headers.set("Content-Type", obj.httpMetadata?.contentType || "application/x-tar");
-		headers.set("Content-Length", String(obj.size));
-		headers.set("X-Hotbed-Cache-Key", obj.customMetadata?.rawKey || cacheKey);
-		return new Response(obj.body, { status: 200, headers });
 	}
 
 	// All mutating methods require a writable cache token (blocks fork PR poisoning).
@@ -414,93 +466,8 @@ export async function handleCICacheRoute(
 		rawKey: rawKeyHeader || cacheKey,
 		expiresAt,
 	};
-	const uploadId = url.searchParams.get("uploadId")?.trim() ?? "";
 
-	// Multipart start: POST /ci-cache/{clusterId}/{scope}/{key}?uploads
-	if (request.method === "POST" && url.searchParams.has("uploads")) {
-		const existing = await bucket.head(r2Key);
-		if (existing) {
-			return Response.json({ ok: true, key: r2Key, alreadyExists: true }, { status: 200 });
-		}
-		const upload = await bucket.createMultipartUpload(r2Key, {
-			httpMetadata: { contentType: "application/x-tar" },
-			customMetadata,
-		});
-		return Response.json({ ok: true, key: r2Key, uploadId: upload.uploadId }, { status: 201 });
-	}
-
-	// Multipart part upload: PUT /ci-cache/{clusterId}/{scope}/{key}?uploadId=ID&partNumber=N
-	if (request.method === "PUT" && uploadId) {
-		const rawPart = url.searchParams.get("partNumber") ?? "";
-		if (!/^\d+$/.test(rawPart)) {
-			return Response.json({ message: "partNumber must be a positive integer" }, { status: 400 });
-		}
-		const partNumber = Number(rawPart);
-		if (!Number.isSafeInteger(partNumber) || partNumber < 1 || partNumber > 10000) {
-			return Response.json({ message: "partNumber must be between 1 and 10000" }, { status: 400 });
-		}
-		if (!request.body) {
-			return Response.json({ message: "empty part body" }, { status: 400 });
-		}
-		const upload = bucket.resumeMultipartUpload(r2Key, uploadId);
-		const uploaded = await upload.uploadPart(partNumber, request.body);
-		return Response.json({ ok: true, partNumber: uploaded.partNumber, etag: uploaded.etag });
-	}
-
-	// Multipart complete: POST /ci-cache/{clusterId}/{scope}/{key}?uploadId=ID
-	if (request.method === "POST" && uploadId) {
-		let parsed: { parts?: Array<{ partNumber?: unknown; etag?: unknown }> };
-		try {
-			parsed = (await request.json()) as {
-				parts?: Array<{ partNumber?: unknown; etag?: unknown }>;
-			};
-		} catch {
-			return Response.json({ message: "invalid JSON body" }, { status: 400 });
-		}
-		if (!Array.isArray(parsed.parts) || parsed.parts.length === 0) {
-			return Response.json({ message: "parts array is required" }, { status: 400 });
-		}
-		const completedParts: R2UploadedPart[] = [];
-		for (const p of parsed.parts) {
-			if (
-				typeof p.partNumber !== "number" ||
-				!Number.isSafeInteger(p.partNumber) ||
-				p.partNumber < 1 ||
-				typeof p.etag !== "string" ||
-				!p.etag
-			) {
-				return Response.json({ message: "invalid part entry in parts array" }, { status: 400 });
-			}
-			completedParts.push({ partNumber: p.partNumber, etag: p.etag });
-		}
-		completedParts.sort((a, b) => a.partNumber - b.partNumber);
-		const upload = bucket.resumeMultipartUpload(r2Key, uploadId);
-		const obj = await upload.complete(completedParts);
-		return Response.json({ ok: true, key: r2Key, size: obj.size, etag: obj.etag });
-	}
-
-	// Multipart abort: DELETE /ci-cache/{clusterId}/{scope}/{key}?uploadId=ID
-	if (request.method === "DELETE" && uploadId) {
-		const upload = bucket.resumeMultipartUpload(r2Key, uploadId);
-		await upload.abort();
-		return Response.json({ ok: true, aborted: true });
-	}
-
-	// Single-shot upload: PUT /ci-cache/{clusterId}/{scope}/{key}
-	if (request.method === "PUT") {
-		if (!request.body) {
-			return Response.json({ message: "empty request body" }, { status: 400 });
-		}
-		const existing = await bucket.head(r2Key);
-		if (existing) {
-			return Response.json({ ok: true, key: r2Key, alreadyExists: true }, { status: 200 });
-		}
-		const obj = await bucket.put(r2Key, request.body, {
-			httpMetadata: { contentType: "application/x-tar" },
-			customMetadata,
-		});
-		return Response.json({ ok: true, key: r2Key, size: obj.size, etag: obj.etag }, { status: 201 });
-	}
-
-	return Response.json({ message: "method not allowed" }, { status: 405 });
+	return handleR2UploadRequest(request, url, bucket, r2Key, customMetadata, {
+		skipIfExists: true,
+	});
 }

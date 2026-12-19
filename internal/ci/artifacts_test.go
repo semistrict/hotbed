@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestExpandAndResolveActionPaths(t *testing.T) {
@@ -779,5 +781,259 @@ func TestRemoteCacheReadOnlyTree(t *testing.T) {
 		if files, err := os.ReadDir(jr.tempDir); err != nil || len(files) != 0 {
 			t.Fatalf("staging leftovers %v: %v", files, err)
 		}
+	}
+}
+
+func withFastTransferRetry(t *testing.T) {
+	t.Helper()
+	prev := ciTransferRetryBaseDelayNs.Swap(int64(time.Millisecond))
+	t.Cleanup(func() { ciTransferRetryBaseDelayNs.Store(prev) })
+}
+
+func TestUploadRemoteCacheMultipartPartRetry(t *testing.T) {
+	withFastTransferRetry(t)
+
+	src := t.TempDir()
+	payload := bytes.Repeat([]byte("bazel-action-cache-payload-"), 120) // ~3.2 KiB tar > 1 KiB threshold
+	if err := os.WriteFile(filepath.Join(src, "blob.bin"), payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu          sync.Mutex
+		partCalls   = map[int]int{}
+		storedParts = map[int][]byte{}
+		completed   []byte
+		aborted     bool
+		startCalls  int
+		compCalls   int
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		q := r.URL.Query()
+		switch {
+		case r.Method == http.MethodPost && q.Has("uploads"):
+			startCalls++
+			if startCalls == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte("transient start error"))
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "uploadId": "up-1"})
+		case r.Method == http.MethodPut && q.Get("uploadId") == "up-1":
+			partNum, _ := strconv.Atoi(q.Get("partNumber"))
+			partCalls[partNum]++
+			body, _ := io.ReadAll(r.Body)
+			// Simulate Worker error 1101 on part 2 attempt 1 and 502 on attempt 2.
+			if partNum == 2 && partCalls[partNum] == 1 {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte("error code: 1101"))
+				return
+			}
+			if partNum == 2 && partCalls[partNum] == 2 {
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = w.Write([]byte(`{"message":"R2 storage error: transient"}`))
+				return
+			}
+			storedParts[partNum] = body
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "partNumber": partNum, "etag": fmt.Sprintf("e-%d", partNum)})
+		case r.Method == http.MethodPost && q.Get("uploadId") == "up-1":
+			compCalls++
+			if compCalls == 1 {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			var req struct {
+				Parts []struct {
+					PartNumber int    `json:"partNumber"`
+					ETag       string `json:"etag"`
+				} `json:"parts"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			var combined bytes.Buffer
+			for _, p := range req.Parts {
+				combined.Write(storedParts[p.PartNumber])
+			}
+			completed = combined.Bytes()
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "size": len(completed)})
+		case r.Method == http.MethodDelete && q.Get("uploadId") == "up-1":
+			aborted = true
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodGet:
+			w.Header().Set("X-Hotbed-Cache-Key", "bazel-disk-v3")
+			_, _ = w.Write(completed)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+
+	n, already, err := uploadRemoteCacheWithLimit(t.Context(), srv.URL, "tok", "bazel-disk-v3", src, 1024, 1024)
+	if err != nil {
+		t.Fatalf("uploadRemoteCacheWithLimit: %v", err)
+	}
+	if already || n == 0 {
+		t.Fatalf("got n=%d already=%v, want >0, false", n, already)
+	}
+	mu.Lock()
+	if aborted {
+		t.Fatalf("multipart upload was unexpectedly aborted")
+	}
+	if startCalls != 2 || compCalls != 2 || partCalls[1] != 1 || partCalls[2] != 3 {
+		t.Fatalf("unexpected call counts: start=%d complete=%d parts=%v", startCalls, compCalls, partCalls)
+	}
+	mu.Unlock()
+
+	dst := t.TempDir()
+	matched, exact, err := downloadRemoteCache(t.Context(), srv.URL, "tok", "bazel-disk-v3", nil, dst)
+	if err != nil || !exact || matched != "bazel-disk-v3" {
+		t.Fatalf("downloadRemoteCache: matched=%q exact=%v err=%v", matched, exact, err)
+	}
+	got, err := os.ReadFile(filepath.Join(dst, "blob.bin"))
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("restored payload mismatch: err=%v len=%d want=%d", err, len(got), len(payload))
+	}
+}
+
+func TestUploadRemoteCacheSinglePutRetryAndNoRetryOn403(t *testing.T) {
+	withFastTransferRetry(t)
+
+	src := t.TempDir()
+	if err := os.WriteFile(filepath.Join(src, "f.txt"), []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ro-key" {
+			calls.Add(1)
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		b, _ := io.ReadAll(r.Body)
+		if len(b) == 0 {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	// Single-PUT retries 502 and resends full archive body on attempt 2.
+	if _, _, err := uploadRemoteCacheWithLimit(t.Context(), srv.URL, "tok", "rw-key", src, 1<<20, 1<<20); err != nil {
+		t.Fatalf("expected single-PUT retry to succeed, got %v", err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("rw-key calls = %d, want 2", calls.Load())
+	}
+
+	// 403 returns errCacheReadOnly immediately with 0 retries.
+	calls.Store(0)
+	_, _, err := uploadRemoteCacheWithLimit(t.Context(), srv.URL, "tok", "ro-key", src, 1<<20, 1<<20)
+	if !errors.Is(err, errCacheReadOnly) {
+		t.Fatalf("expected errCacheReadOnly, got %v", err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("ro-key calls = %d, want 1 (must not retry 403)", calls.Load())
+	}
+}
+
+func TestDownloadRemoteCacheRetry(t *testing.T) {
+	withFastTransferRetry(t)
+
+	tree := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tree, "ok.txt"), []byte("cached-value"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var archive bytes.Buffer
+	if err := writeDirTar(&archive, tree); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name      string
+		status    int
+		wantCalls int
+		wantFound bool
+		wantErr   bool
+	}{
+		{"busy", http.StatusServiceUnavailable, 2, true, false},
+		{"truncated", http.StatusOK, 2, true, false},
+		{"miss-404", http.StatusNotFound, 1, false, false},
+		{"forbidden-403", http.StatusForbidden, 1, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if calls.Add(1) == 1 {
+					if tc.status == http.StatusOK {
+						w.Header().Set("Content-Length", strconv.Itoa(archive.Len()))
+						_, _ = w.Write(archive.Bytes()[:512])
+						return
+					}
+					w.WriteHeader(tc.status)
+					return
+				}
+				w.Header().Set("X-Hotbed-Cache-Key", "k1")
+				_, _ = w.Write(archive.Bytes())
+			}))
+			defer srv.Close()
+
+			dst := t.TempDir()
+			matched, exact, err := downloadRemoteCache(t.Context(), srv.URL, "tok", "k1", nil, dst)
+			if int(calls.Load()) != tc.wantCalls {
+				t.Fatalf("calls = %d, want %d (err=%v)", calls.Load(), tc.wantCalls, err)
+			}
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err = %v, wantErr = %v", err, tc.wantErr)
+			}
+			if (matched != "") != tc.wantFound || exact != tc.wantFound {
+				t.Fatalf("matched=%q exact=%v wantFound=%v", matched, exact, tc.wantFound)
+			}
+			if tc.wantFound {
+				b, err := os.ReadFile(filepath.Join(dst, "ok.txt"))
+				if err != nil || string(b) != "cached-value" {
+					t.Fatalf("restored content = %q err=%v", string(b), err)
+				}
+			}
+		})
+	}
+}
+
+func TestActionsCacheShimLookupRetry(t *testing.T) {
+	withFastTransferRetry(t)
+
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("X-Hotbed-Cache-Key", "go-cache-v1")
+		_, _ = w.Write([]byte("shim-blob-bytes"))
+	}))
+	defer srv.Close()
+
+	shim := &actionsCacheShim{
+		baseURL:    srv.URL,
+		remoteTok:  "tok",
+		tmpRoot:    t.TempDir(),
+		listenURL:  "http://127.0.0.1:12345",
+		httpClient: srv.Client(),
+		blobs:      map[string]string{},
+	}
+	blobURL, matched, found, err := shim.lookupRemote(t.Context(), "v1", "go-cache-v1", nil)
+	if err != nil || !found || matched != "go-cache-v1" || !strings.HasPrefix(blobURL, "http://127.0.0.1:12345/blob/") {
+		t.Fatalf("lookupRemote: url=%q matched=%q found=%v err=%v", blobURL, matched, found, err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("calls = %d, want 2", calls.Load())
 	}
 }

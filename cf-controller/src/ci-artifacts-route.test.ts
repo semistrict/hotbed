@@ -375,4 +375,34 @@ describe("ci-artifacts-route", () => {
 		);
 		expect(crossRes?.status).toBe(401);
 	});
+
+	it("returns structured 502 JSON instead of throwing when R2 multipart uploadPart fails", async () => {
+		const failingR2 = {
+			resumeMultipartUpload: () => ({
+				uploadPart: async () => {
+					throw new Error("R2 internal error 10001");
+				},
+			}),
+		} as unknown as R2Bucket;
+		const env = {
+			GC_BUCKET: failingR2,
+			CI_ARTIFACT_SECRET: secret,
+		} as unknown as ControllerEnv;
+		const rwTok = await signCICacheToken(secret, "c1", "cladefs", true, Date.now() + 60_000);
+		const url = new URL(
+			"https://hotbed.example.com/ci-cache/c1/cladefs/bazel-disk-v3?uploadId=up-1&partNumber=19",
+		);
+		const res = await handleCICacheRoute(
+			new Request(url, {
+				method: "PUT",
+				headers: { Authorization: `Bearer ${rwTok}` },
+				body: "chunk-bytes",
+			}),
+			url,
+			env,
+		);
+		expect(res?.status).toBe(502);
+		const body = (await res?.json()) as { message: string };
+		expect(body.message).toContain("R2 internal error 10001");
+	});
 });

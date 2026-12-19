@@ -231,46 +231,55 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 // returns its loopback download URL and matched key.
 func (s *actionsCacheShim) lookupRemote(ctx context.Context, version, key string, restoreKeys []string) (blobURL, matchedKey string, found bool, err error) {
 	tryFetch := func(endpoint, fallbackKey string) (string, string, bool, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-		if err != nil {
-			return "", "", false, err
-		}
-		req.Header.Set("Authorization", "Bearer "+s.remoteTok)
-		resp, err := s.httpClient.Do(req)
-		if err != nil {
-			return "", "", false, err
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode == http.StatusNotFound {
-			return "", "", false, nil
-		}
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-			return "", "", false, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-		}
-		blobID := fmt.Sprintf("b-%d", s.nextID.Add(1))
-		blobPath := filepath.Join(s.tmpRoot, blobID+".bin")
-		f, err := os.Create(blobPath)
-		if err != nil {
-			return "", "", false, err
-		}
-		if _, err := io.Copy(f, resp.Body); err != nil {
-			_ = f.Close()
-			_ = os.Remove(blobPath)
-			return "", "", false, err
-		}
-		if err := f.Close(); err != nil {
-			_ = os.Remove(blobPath)
-			return "", "", false, err
-		}
-		matched := strings.TrimSpace(resp.Header.Get("X-Hotbed-Cache-Key"))
-		if matched == "" {
-			matched = fallbackKey
-		}
-		s.mu.Lock()
-		s.blobs[blobID] = blobPath
-		s.mu.Unlock()
-		return s.listenURL + "/blob/" + blobID, matched, true, nil
+		var resURL, resMatched string
+		var resFound bool
+		err := retryTransfer(ctx, func() (bool, error) {
+			req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+			if rerr != nil {
+				return false, rerr
+			}
+			req.Header.Set("Authorization", "Bearer "+s.remoteTok)
+			resp, rerr := s.httpClient.Do(req)
+			if rerr != nil {
+				return true, rerr
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode == http.StatusNotFound {
+				return false, nil
+			}
+			if code := resp.StatusCode; code < 200 || code >= 300 {
+				body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+				return isRetryableHTTPStatus(code), fmt.Errorf("HTTP %d: %s", code, strings.TrimSpace(string(body)))
+			}
+			blobID := fmt.Sprintf("b-%d", s.nextID.Add(1))
+			blobPath := filepath.Join(s.tmpRoot, blobID+".bin")
+			f, cerr := os.Create(blobPath)
+			if cerr != nil {
+				return false, cerr
+			}
+			body := artifactReader{Reader: resp.Body}
+			if _, cerr := io.Copy(f, &body); cerr != nil {
+				_ = f.Close()
+				_ = os.Remove(blobPath)
+				return body.failed, cerr
+			}
+			if cerr := f.Close(); cerr != nil {
+				_ = os.Remove(blobPath)
+				return false, cerr
+			}
+			matched := strings.TrimSpace(resp.Header.Get("X-Hotbed-Cache-Key"))
+			if matched == "" {
+				matched = fallbackKey
+			}
+			s.mu.Lock()
+			s.blobs[blobID] = blobPath
+			s.mu.Unlock()
+			resURL = s.listenURL + "/blob/" + blobID
+			resMatched = matched
+			resFound = true
+			return false, nil
+		})
+		return resURL, resMatched, resFound, err
 	}
 
 	exactURL := s.baseURL + "/" + url.PathEscape(shimCacheR2Key(version, key))
