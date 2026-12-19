@@ -3710,4 +3710,279 @@ jobs:
 			scale: "",
 		});
 	});
+
+	it("parses and enforces static and expression strategy.max-parallel without blocking sibling jobs", async () => {
+		const yaml = [
+			"name: Nightly",
+			"on: workflow_dispatch",
+			"jobs:",
+			"  plan:",
+			"    runs-on: ubuntu-24.04",
+			"    outputs:",
+			"      scale: ${{ steps.plan.outputs.scale }}",
+			"    steps:",
+			"      - id: plan",
+			"        run: echo ok",
+			"  soak:",
+			"    runs-on: ubuntu-24.04",
+			"    strategy:",
+			"      max-parallel: 2",
+			"      matrix:",
+			"        shard: ['1/4', '2/4', '3/4', '4/4']",
+			"    steps:",
+			"      - run: echo ${{ matrix.shard }}",
+			"  dyn-soak:",
+			"    needs: [plan]",
+			"    runs-on: ubuntu-24.04",
+			"    strategy:",
+			"      max-parallel: ${{ fromJson(needs.plan.outputs.scale).max_parallel }}",
+			"      matrix:",
+			"        shard: ['1/3', '2/3', '3/3']",
+			"    steps:",
+			"      - run: echo ${{ matrix.shard }}",
+			"  smoke:",
+			"    runs-on: ubuntu-24.04",
+			"    steps:",
+			"      - run: echo smoke",
+			"  ignored-zero:",
+			"    runs-on: ubuntu-24.04",
+			"    strategy:",
+			"      max-parallel: 0",
+			"    steps:",
+			"      - run: echo zero",
+		].join("\n");
+
+		const parsed = parseWorkflowPlan(yaml, "Nightly");
+		expect(parsed.jobs.get("soak")?.maxParallel).toBe(2);
+		expect(parsed.jobs.get("dyn-soak")?.maxParallel).toBe(
+			"${{ fromJson(needs.plan.outputs.scale).max_parallel }}",
+		);
+		expect(parsed.jobs.get("smoke")?.maxParallel).toBeUndefined();
+		expect(parsed.jobs.get("ignored-zero")?.maxParallel).toBeUndefined();
+
+		const runRow: CIRunRow = {
+			id: "ci-mp",
+			project: "cladefs",
+			repo: "cladefs",
+			workflowName: "Nightly",
+			workflowFile: ".github/workflows/nightly.yml",
+			workflowYaml: yaml,
+			ref: "refs/heads/main",
+			sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			event: "workflow_dispatch",
+			actor: "ramon",
+			status: "running",
+			conclusion: "",
+			sessionId: "sess-mp",
+			keepOnFail: 0,
+			keepWorkspace: 0,
+			extraEnvJson: "{}",
+			inputsJson: "{}",
+			bundleObjectKey: "",
+			treeSha: "",
+			fresh: 1,
+			webhookId: "",
+			githubRepo: "",
+			githubPrNumber: 0,
+			githubDeliveryId: "",
+			clean: 1,
+			startedAt: 1000,
+			endedAt: 0,
+			durationMs: 0,
+			createdAt: 1000,
+		};
+
+		const mkRow = (
+			id: string,
+			jobKey: string,
+			name: string,
+			needs: string[],
+			status: string,
+			conclusion = "",
+			outputsJson = "{}",
+		): CIJobRow => ({
+			id,
+			runId: "ci-mp",
+			jobKey,
+			name,
+			layer: needs.length > 0 ? 1 : 0,
+			needsJson: JSON.stringify(needs),
+			status,
+			conclusion,
+			attempt: 1,
+			runsOn: "ubuntu-24.04",
+			matrixJson: "{}",
+			workspaceId: "",
+			commandId: "",
+			nodeId: "",
+			outputsJson,
+			stepsJson: "[]",
+			annotationsJson: "[]",
+			summary: "",
+			logObjectKey: "",
+			logBytesRaw: 0,
+			logExpiresAt: 0,
+			keepWorkspace: 0,
+			overridesJson: "{}",
+			githubCheckRunId: "",
+			specHash: "",
+			sha: runRow.sha,
+			reusable: 0,
+			reusedFromJobId: "",
+			reusedFromRunId: "",
+			mergeGroup: "",
+			skipReason: "",
+			skippedBy: "",
+			skipId: "",
+			startedAt: status === "completed" ? 1000 : 0,
+			endedAt: status === "completed" ? 2000 : 0,
+			durationMs: status === "completed" ? 1000 : 0,
+			errorMsg: "",
+		});
+
+		const jobMap = new Map<string, CIJobRow>([
+			[
+				"ci-mp/plan",
+				mkRow(
+					"ci-mp/plan",
+					"plan",
+					"plan",
+					[],
+					"completed",
+					"success",
+					JSON.stringify({ scale: JSON.stringify({ max_parallel: 1 }) }),
+				),
+			],
+			["ci-mp/soak-0", mkRow("ci-mp/soak-0", "soak", "soak (1/4)", [], "queued")],
+			["ci-mp/soak-1", mkRow("ci-mp/soak-1", "soak", "soak (2/4)", [], "queued")],
+			["ci-mp/soak-2", mkRow("ci-mp/soak-2", "soak", "soak (3/4)", [], "queued")],
+			["ci-mp/soak-3", mkRow("ci-mp/soak-3", "soak", "soak (4/4)", [], "queued")],
+			[
+				"ci-mp/dyn-soak-0",
+				mkRow("ci-mp/dyn-soak-0", "dyn-soak", "dyn-soak (1/3)", ["plan"], "queued"),
+			],
+			[
+				"ci-mp/dyn-soak-1",
+				mkRow("ci-mp/dyn-soak-1", "dyn-soak", "dyn-soak (2/3)", ["plan"], "queued"),
+			],
+			[
+				"ci-mp/dyn-soak-2",
+				mkRow("ci-mp/dyn-soak-2", "dyn-soak", "dyn-soak (3/3)", ["plan"], "queued"),
+			],
+			["ci-mp/smoke", mkRow("ci-mp/smoke", "smoke", "smoke", [], "queued")],
+		]);
+
+		const launchedIds: string[] = [];
+		const pending: Array<Promise<unknown>> = [];
+		const finishedCommands = new Map<string, { state: CommandState; exitCode: number }>();
+
+		const ctrl = {
+			now: () => 5000,
+			waitUntil: (p: Promise<unknown>) => {
+				pending.push(p);
+			},
+			releaseWorkspace: async () => {},
+			endSession: async () => {},
+			commands: {
+				readOutputChunks: async () => ({ chunks: [], eof: true, hasOutput: true }),
+				outputStatus: async () => ({ eof: true, hasOutput: true }),
+			},
+			store: {
+				ci: {
+					dueWorkflows: () => [],
+					activeRuns: () => (runRow.status === "running" ? [runRow] : []),
+					getRun: () => runRow,
+					getJob: (id: string) => jobMap.get(id)!,
+					updateRun: (_id: string, patch: Partial<CIRunRow>) => {
+						Object.assign(runRow, patch);
+					},
+					listJobs: () => [...jobMap.values()],
+					updateJob: (id: string, patch: Partial<CIJobRow>) => {
+						Object.assign(jobMap.get(id)!, patch);
+					},
+					upsertJob: (row: CIJobRow) => {
+						jobMap.set(row.id, { ...row });
+					},
+					deleteJob: (id: string) => {
+						jobMap.delete(id);
+					},
+					runningJobs: () => [...jobMap.values()].filter((j) => j.status === "running"),
+					recentCompletedJobCommandIds: () => [],
+					listRunBlobs: () => [],
+					listRunJobCounts: () => new Map(),
+					recentCompletedRunDurations: () => [],
+					recentCompletedJobDurations: () => [],
+				},
+				fleet: { get: () => undefined, list: () => [], isMember: () => true },
+				commands: {
+					finished: (cmdId: string) => {
+						const fin = finishedCommands.get(cmdId);
+						return fin
+							? {
+									id: cmdId,
+									state: fin.state,
+									exitCode: fin.exitCode,
+									seconds: 1,
+									endedAt: 5000n,
+									reason: "",
+								}
+							: undefined;
+					},
+				},
+				sessions: { touch: () => {}, start: () => {} },
+				workspaces: { get: (wsId: string) => ({ id: wsId, session: `sess-${wsId}` }) },
+				secrets: { valuesForProject: () => ({}) },
+				daemonLogs: { log: () => {} },
+			},
+		} as unknown as ControllerContext;
+
+		const ws = {
+			createWhenFree: async () => ({ id: `ws-${launchedIds.length + 1}`, nodeId: "ubu1" }),
+			runCommandInternal: async (req: { env?: string[] }) => {
+				const specEnv = (req.env ?? []).find((e) => e.startsWith("HOTBED_CI_JOB_SPEC=")) ?? "";
+				const spec = JSON.parse(atob(specEnv.slice("HOTBED_CI_JOB_SPEC=".length))) as {
+					job_id: string;
+				};
+				launchedIds.push(spec.job_id);
+				return { id: `cmd-${spec.job_id}` };
+			},
+		} as unknown as WorkspaceHelpers;
+
+		const { runner } = createCIService(ctrl, ws, undefined);
+
+		// First tick launches at most 2 soak legs, 1 dyn-soak leg (from needs.plan.outputs.scale),
+		// plus the unrelated smoke job (4 total, NOT all 8 queued jobs).
+		await runner.tickCI();
+		await Promise.all(pending.splice(0));
+		expect([...launchedIds].sort()).toEqual([
+			"ci-mp/dyn-soak-0",
+			"ci-mp/smoke",
+			"ci-mp/soak-0",
+			"ci-mp/soak-1",
+		]);
+		expect(jobMap.get("ci-mp/soak-2")?.status).toBe("queued");
+		expect(jobMap.get("ci-mp/soak-3")?.status).toBe("queued");
+		expect(jobMap.get("ci-mp/dyn-soak-1")?.status).toBe("queued");
+
+		// A second tick while those are still running launches nothing more.
+		await runner.tickCI();
+		await Promise.all(pending.splice(0));
+		expect(launchedIds).toHaveLength(4);
+
+		// Completing soak-0 and dyn-soak-0 opens exactly 1 slot for each matrix.
+		finishedCommands.set("cmd-ci-mp/soak-0", { state: CommandState.SUCCEEDED, exitCode: 0 });
+		finishedCommands.set("cmd-ci-mp/dyn-soak-0", { state: CommandState.SUCCEEDED, exitCode: 0 });
+		await runner.tickCI();
+		await Promise.all(pending.splice(0));
+		expect([...launchedIds].sort()).toEqual([
+			"ci-mp/dyn-soak-0",
+			"ci-mp/dyn-soak-1",
+			"ci-mp/smoke",
+			"ci-mp/soak-0",
+			"ci-mp/soak-1",
+			"ci-mp/soak-2",
+		]);
+		expect(jobMap.get("ci-mp/soak-3")?.status).toBe("queued");
+		expect(jobMap.get("ci-mp/dyn-soak-2")?.status).toBe("queued");
+	});
 });

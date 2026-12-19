@@ -33,6 +33,7 @@ export interface ParsedWorkflowJob {
 	runsOn: string[];
 	ifExpr: string;
 	hasDynamicMatrix: boolean;
+	maxParallel?: number | string;
 	timeoutMinutes: number;
 	layer: number;
 	matrixCombos: Array<Record<string, string>>;
@@ -309,6 +310,7 @@ export function parseWorkflowPlan(rawYaml: string, fallbackName = "workflow"): P
 				: undefined;
 		const hasDynamicMatrix = strategyHasDynamicMatrix(strategy);
 		const matrixCombos = hasDynamicMatrix ? [{}] : expandMatrix(strategy);
+		const maxParallel = parseMaxParallel(strategy?.["max-parallel"]);
 		jobs.set(key, {
 			key,
 			name: jobName,
@@ -316,6 +318,7 @@ export function parseWorkflowPlan(rawYaml: string, fallbackName = "workflow"): P
 			runsOn,
 			ifExpr,
 			hasDynamicMatrix,
+			...(maxParallel !== undefined ? { maxParallel } : {}),
 			timeoutMinutes,
 			layer: 0,
 			matrixCombos,
@@ -373,6 +376,20 @@ function parseConcurrency(raw: unknown): ParsedWorkflowConcurrency | undefined {
 	const cancelInProgress =
 		typeof cipRaw === "boolean" ? cipRaw : typeof cipRaw === "string" ? cipRaw.trim() : false;
 	return { group, cancelInProgress };
+}
+
+function parseMaxParallel(raw: unknown): number | string | undefined {
+	if (typeof raw === "number") {
+		return Number.isFinite(raw) && raw >= 1 ? Math.floor(raw) : undefined;
+	}
+	if (typeof raw === "string") {
+		const trimmed = raw.trim();
+		if (!trimmed) return undefined;
+		if (trimmed.includes("${{")) return trimmed;
+		const n = Number(trimmed);
+		return Number.isFinite(n) && n >= 1 ? Math.floor(n) : undefined;
+	}
+	return undefined;
 }
 
 function parseTimeoutMinutes(raw: unknown): number {

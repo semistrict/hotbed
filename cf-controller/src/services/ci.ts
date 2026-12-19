@@ -387,6 +387,7 @@ export function createCIService(
 ): { impl: ServiceImpl<typeof CIService>; runner: CIRunner } {
 	const launching = new Map<string, number>(); // jobId -> startedAtMs while launching a workspace/command
 	const retryAfter = new Map<string, number>(); // jobId -> earliest retry timestamp after NodesBusy/timeout
+	const resolvedMaxParallel = new Map<string, number>(); // `${runId}/${jobKey}` -> evaluated expression strategy.max-parallel
 	const memoryQueue = new CIMemoryQueue();
 	const retryCount = new Map<string, number>(); // jobId -> consecutive retryable launch failures
 	const lostCount = new Map<string, number>(); // jobId -> launches whose workspace was released under them
@@ -2250,11 +2251,22 @@ export function createCIService(
 					mutatedAny = true;
 					continue;
 				}
+				// Evaluate dynamic `strategy.max-parallel: ${{ ... }}` expressions once
+				// upstream `needs:` are complete (using hydrated R2 outputs if needed).
+				const jobDef = planForIf?.jobs.get(job.jobKey);
+				let cachedEvalCtx: JobIfContext | undefined;
+				const mpCacheKey = `${run.id}/${job.jobKey}`;
+				if (typeof jobDef?.maxParallel === "string" && !resolvedMaxParallel.has(mpCacheKey)) {
+					cachedEvalCtx = await buildJobEvalContext(run, job, planForIf, deps);
+					const evaluated = coercePositiveInt(evalExprValue(jobDef.maxParallel, cachedEvalCtx));
+					if (evaluated !== undefined) {
+						resolvedMaxParallel.set(mpCacheKey, evaluated);
+					}
+				}
 				// Expand dynamic strategy.matrix (e.g. `include: ${{ fromJson(needs.changes.outputs.linux) }}`)
 				// once upstream `needs:` are complete. The unexpanded placeholder always has
 				// id `${run.id}/${job.jobKey}` and expanded legs always get `-0`, `-1`, ...
 				// so a job is expanded at most once.
-				const jobDef = planForIf?.jobs.get(job.jobKey);
 				if (
 					jobDef?.hasDynamicMatrix &&
 					job.id === `${run.id}/${job.jobKey}` &&
@@ -2267,7 +2279,7 @@ export function createCIService(
 							? (jobDef.rawJob.strategy as Record<string, unknown>)
 							: undefined;
 					if (strategy) {
-						const evalCtx = await buildJobEvalContext(run, job, planForIf, deps);
+						const evalCtx = cachedEvalCtx ?? (await buildJobEvalContext(run, job, planForIf, deps));
 						const combos = expandDynamicMatrix(strategy, (expr) => evalExprValue(expr, evalCtx));
 						if (combos !== null) {
 							if (combos.length === 0) {
@@ -2451,6 +2463,10 @@ export function createCIService(
 				endedAt,
 				durationMs: run.startedAt > 0 ? Math.max(0, endedAt - run.startedAt) : 0,
 			});
+			const runPrefix = `${run.id}/`;
+			for (const k of resolvedMaxParallel.keys()) {
+				if (k.startsWith(runPrefix)) resolvedMaxParallel.delete(k);
+			}
 			scheduleGitHubSync(run, changedGitHubJobs.length > 0 ? changedGitHubJobs : undefined);
 			// End session automatically only when all jobs succeeded and no workspace was kept.
 			if (
@@ -2632,6 +2648,76 @@ export function createCIService(
 		pendingPRArches?: Set<string>;
 	}
 
+	function coercePositiveInt(val: unknown): number | undefined {
+		const n =
+			typeof val === "number" ? val : typeof val === "string" ? Number(val.trim()) : Number.NaN;
+		return Number.isFinite(n) && n >= 1 ? Math.floor(n) : undefined;
+	}
+
+	function resolveJobMaxParallel(
+		run: CIRunRow,
+		job: CIJobRow,
+		plan: ParsedWorkflow | null,
+		allJobs: CIJobRow[],
+	): number | undefined {
+		const jobDef = plan?.jobs.get(job.jobKey);
+		if (!jobDef || jobDef.maxParallel === undefined) return undefined;
+		if (typeof jobDef.maxParallel === "number") return jobDef.maxParallel;
+		const cacheKey = `${run.id}/${job.jobKey}`;
+		const cached = resolvedMaxParallel.get(cacheKey);
+		if (cached !== undefined) return cached;
+		// Synchronous fallback (e.g. DO cold start between settleRun and dispatchRun)
+		// using inline needs outputs, inputs, github, and env.
+		const needs = parseJsonObject<string[]>(job.needsJson, []);
+		const needsPayload: Record<string, { result: string; outputs: Record<string, string> }> = {};
+		for (const depKey of needs) {
+			const depLegs = allJobs.filter((j) => j.jobKey === depKey);
+			let depResult = "success";
+			let allSkipped = depLegs.length > 0;
+			const merged: Record<string, string> = {};
+			for (const leg of depLegs) {
+				Object.assign(merged, parseJsonObject<Record<string, string>>(leg.outputsJson, {}));
+				if (leg.conclusion !== "skipped") allSkipped = false;
+				if (leg.conclusion === "failure") depResult = "failure";
+				else if (leg.conclusion === "cancelled" && depResult === "success") {
+					depResult = "cancelled";
+				}
+			}
+			if (allSkipped) depResult = "skipped";
+			needsPayload[depKey] = { result: depResult, outputs: merged };
+		}
+		const runEnv = parseJsonObject<Record<string, string>>(run.extraEnvJson, {});
+		const overrides = parseJsonObject<CIJobOverrides>(job.overridesJson, {});
+		const syncCtx: JobIfContext = {
+			github: {
+				event_name: run.event,
+				ref: run.ref,
+				ref_name: run.ref.replace(/^refs\/(heads|tags)\//, ""),
+				sha: run.sha,
+				actor: run.actor,
+				repository: run.githubRepo || run.repo,
+				workflow: run.workflowName,
+			},
+			needs: needsPayload,
+			matrix: parseJsonObject<Record<string, unknown>>(job.matrixJson, {}),
+			env: {
+				...toStringEnvMap(plan?.workflowEnv),
+				...toStringEnvMap(jobDef.rawJob.env),
+				...runEnv,
+				...overrides.extraEnv,
+			},
+			inputs: resolveRunInputs(run, plan),
+			upstreamFailed: false,
+			upstreamCancelled: false,
+			upstreamSkipped: false,
+		};
+		const evaluated = coercePositiveInt(evalExprValue(jobDef.maxParallel, syncCtx));
+		if (evaluated !== undefined) {
+			resolvedMaxParallel.set(cacheKey, evaluated);
+		}
+		return evaluated;
+	}
+
 	function dispatchRun(run: CIRunRow, tick?: DispatchTick): boolean {
 		// Eager starts (including cron runs, reruns and skips) don't
 		// see competing workflows. Only admit scheduled jobs in the global pass.
@@ -2642,9 +2728,15 @@ export function createCIService(
 		pruneStaleLaunching(nowForRetry);
 		const batchSet = tick?.launched ?? new Set<string>();
 		const globalRunning = ctrl.store.ci.runningJobs().length + launching.size + batchSet.size;
-		let runningCount = updatedJobs.filter(
-			(j) => j.status === "running" || launching.has(j.id) || batchSet.has(j.id),
-		).length;
+		let runningCount = 0;
+		const activeByJobKey = new Map<string, number>();
+		for (const j of updatedJobs) {
+			if (j.status === "running" || launching.has(j.id) || batchSet.has(j.id)) {
+				runningCount++;
+				if (j.mergeGroup && mergeGroup(j)?.members[0].jobId !== j.id) continue;
+				activeByJobKey.set(j.jobKey, (activeByJobKey.get(j.jobKey) ?? 0) + 1);
+			}
+		}
 		const toLaunch: CIJobRow[] = [];
 		let parsedPlan: ParsedWorkflow | null | undefined;
 		const getDispatchPlan = (): ParsedWorkflow | null => {
@@ -2684,6 +2776,10 @@ export function createCIService(
 			if (launching.has(job.id) || batchSet.has(job.id)) continue;
 			if ((retryAfter.get(job.id) ?? 0) > nowForRetry) continue;
 			if (!hasCapableOnlineNode(job)) continue;
+			const maxParallel = resolveJobMaxParallel(run, job, getDispatchPlan(), updatedJobs);
+			if (maxParallel !== undefined && (activeByJobKey.get(job.jobKey) ?? 0) >= maxParallel) {
+				continue;
+			}
 			if (
 				globalRunning + toLaunch.length >= MAX_TOTAL_CONCURRENT_CI_JOBS ||
 				runningCount >= MAX_CONCURRENT_JOBS_PER_RUN ||
@@ -2707,6 +2803,7 @@ export function createCIService(
 			toLaunch.push(job);
 			batchSet.add(job.id);
 			runningCount++;
+			activeByJobKey.set(job.jobKey, (activeByJobKey.get(job.jobKey) ?? 0) + 1);
 		}
 		if (toLaunch.length === 0) return false;
 		for (const j of toLaunch) {

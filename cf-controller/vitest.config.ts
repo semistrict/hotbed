@@ -23,6 +23,9 @@ export default defineConfig({
 		// (16-48 CPUs) spawn 30-45 workerd processes at once and thrash CPU/I/O
 		// past the 5s default test timeout (board #14582).
 		maxWorkers: 2,
+		// Workerd/Miniflare DO+WebSocket tests take ~2.5-3.1s on an idle host and
+		// can exceed Vitest's 5s default under shared VM CPU contention.
+		testTimeout: 15_000,
 	},
 	define: {
 		__HOTBED_BUILD_NUMBER__: JSON.stringify(0),
