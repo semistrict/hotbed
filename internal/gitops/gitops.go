@@ -1348,7 +1348,11 @@ func ApplyWithTimings(ctx context.Context, g Git, bundle, commit, base string, s
 	var names []string
 	var err error
 	if diffFrom != "" {
-		names, err = g.Lines(ctx, "--no-lazy-fetch", "diff", "--name-only", diffFrom, commit, "--")
+		// diff-tree with --no-renames walks only tree objects (never reading
+		// blobs for rename similarity scoring), so counting changed paths stays
+		// fast and strictly offline even when diffFrom has unmaterialized
+		// promisor blobs in a --filter=blob:none partial clone.
+		names, err = g.Lines(ctx, "--no-lazy-fetch", "diff-tree", "-r", "--no-commit-id", "--no-renames", "--name-only", diffFrom, commit, "--")
 	} else {
 		names, err = g.Lines(ctx, "--no-lazy-fetch", "ls-tree", "-r", "--name-only", commit, "--")
 	}

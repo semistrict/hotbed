@@ -400,7 +400,7 @@ func TestBundleAndApplyOnOfflinePartialClone(t *testing.T) {
 		if got := git(t, ws, "rev-parse", "HEAD"); got != snap.Commit {
 			t.Errorf("ws HEAD = %s, want %s", got, snap.Commit)
 		}
-		wantDiff, err := (Git{Dir: agent}).Lines(t.Context(), "diff", "--name-only", base, snap.Commit, "--")
+		wantDiff, err := (Git{Dir: agent}).Lines(t.Context(), "diff-tree", "-r", "--no-commit-id", "--no-renames", "--name-only", base, snap.Commit, "--")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1319,5 +1319,66 @@ func TestHasCommitDoesNotLazyFetchInPartialClone(t *testing.T) {
 	}
 	if _, err := pg.Run(t.Context(), "--no-lazy-fetch", "cat-file", "-e", c2+"^{commit}"); err == nil {
 		t.Fatalf("c2 was lazy-fetched into partial clone by fetchBundleCommit")
+	}
+}
+
+// Regression test: Apply counting changed files against base must not run
+// rename detection over unmaterialized promisor blobs in a --filter=blob:none
+// partial clone (which fails under --no-lazy-fetch when a file from base whose
+// blob is not locally present is deleted and another file is added).
+func TestApplyDiffCountOfflineWithUnmaterializedRenamedBlob(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	origin := filepath.Join(root, "origin.git")
+	agent := filepath.Join(root, "agent")
+	ws := filepath.Join(root, "ws")
+
+	git(t, root, "init", "--bare", origin)
+	git(t, origin, "config", "uploadpack.allowFilter", "true")
+	git(t, origin, "config", "uploadpack.allowAnySHA1InWant", "true")
+
+	git(t, root, "clone", origin, agent)
+	git(t, agent, "config", "user.name", "t")
+	git(t, agent, "config", "user.email", "t@t")
+	content := strings.Repeat("rename-me-offline-line\n", 40)
+	write(t, filepath.Join(agent, "old-name.txt"), content)
+	git(t, agent, "add", ".")
+	git(t, agent, "commit", "-q", "-m", "base")
+	base := git(t, agent, "rev-parse", "HEAD")
+	git(t, agent, "push", "-q", "origin", "HEAD:refs/heads/main")
+
+	// Partial clone WITHOUT checking out base (so old-name.txt's blob is NOT
+	// locally materialized), then point origin at a dead path so any lazy fetch
+	// fails immediately.
+	git(t, root, "clone", "--filter=blob:none", "--no-checkout", "file://"+origin, ws)
+	git(t, ws, "remote", "set-url", "origin", "file://"+filepath.Join(root, "nonexistent.git"))
+
+	// Agent renames old-name.txt -> new-name.txt with a small edit (high
+	// similarity so git diff rename detection would try to read old-name.txt's
+	// unmaterialized base blob, while new-name.txt has a distinct OID packed in
+	// the sync bundle).
+	if err := os.Remove(filepath.Join(agent, "old-name.txt")); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(agent, "new-name.txt"), content+"edited-line\n")
+	snap, err := Snapshot(t.Context(), agent)
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	var buf bytes.Buffer
+	if _, err := Bundle(t.Context(), snap, base, &buf); err != nil {
+		t.Fatalf("Bundle: %v", err)
+	}
+	bundlePath := filepath.Join(root, "rename.bundle")
+	if err := os.WriteFile(bundlePath, buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	n, err := Apply(t.Context(), Git{Dir: ws}, bundlePath, snap.Commit, base, nil)
+	if err != nil {
+		t.Fatalf("Apply failed on offline rename with unmaterialized base blob: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("Apply changed files = %d, want 2 (old-name.txt deleted + new-name.txt added)", n)
 	}
 }
