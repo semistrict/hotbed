@@ -135,6 +135,38 @@ export class ControllerContext {
 	readonly nodeChanges = new Wakeups();
 	readonly capacityChanges = new Wakeups();
 	/**
+	 * Interactive (non-CI) sessions currently waiting for worker capacity, keyed
+	 * by session ID with target arch (`""` = any) and a short TTL bridging the
+	 * client's retry loop between `waitCapacity` slices. Scheduled CI yields
+	 * matching architectures while any human/agent is waiting (#19101).
+	 */
+	readonly interactiveCapacityWaiters = new Map<string, { arch: string; untilMs: number }>();
+
+	markInteractiveCapacityWaiter(sessionId: string, arch: string, untilMs: number): void {
+		if (!sessionId) return;
+		this.interactiveCapacityWaiters.set(sessionId, { arch: arch.trim().toLowerCase(), untilMs });
+	}
+
+	clearInteractiveCapacityWaiter(sessionId: string): void {
+		if (!sessionId) return;
+		this.interactiveCapacityWaiters.delete(sessionId);
+	}
+
+	hasInteractiveCapacityWaiter(arch: string, nowMs = this.now()): boolean {
+		const target = arch.trim().toLowerCase();
+		let matched = false;
+		for (const [sid, waiter] of this.interactiveCapacityWaiters) {
+			if (waiter.untilMs <= nowMs) {
+				this.interactiveCapacityWaiters.delete(sid);
+				continue;
+			}
+			if (!target || !waiter.arch || waiter.arch === target) {
+				matched = true;
+			}
+		}
+		return matched;
+	}
+	/**
 	 * Caps how long placement waits for capacity; 0 leaves the
 	 * defaults. Only tests set it (POST /__test/config wakeWaitMs).
 	 */

@@ -1789,3 +1789,107 @@ describe("deterministic setup-step base failures (#19034)", () => {
 		expect(armOnly.chosen?.host).toBe("mac-big");
 	});
 });
+
+describe("scheduled CI interactive headroom (#19101)", () => {
+	it("reserves 12 GiB interactive headroom on the last available node for scheduled CI without blocking interactive or PR runs", () => {
+		const vultrFull = vmNode({ host: "vultr", ram: 168n * GiB, free: 2n * GiB, running: 10 });
+		const ubu2Full = vmNode({ host: "ubu2", ram: 8n * GiB, free: 1n * GiB, running: 1 });
+		const ubu1Free = vmNode({ host: "ubu1", ram: 19n * GiB, free: 16n * GiB, running: 0 });
+		const fleet = [vultrFull, ubu2Full, ubu1Free];
+		const queue = new CIMemoryQueue();
+
+		// Scheduled CI needing 8 GiB would drop ubu1 below 12 GiB headroom (leaving 0 nodes >= 12 GiB).
+		const sched = chooseCandidate(
+			fleet,
+			create(PlacementSchema, { memoryEstimateBytes: 8n * GiB }),
+			[],
+			false,
+			{ ciWait: { queue, jobId: "hunt/hostile-1", now: 0, scheduled: true } },
+		);
+		expect(sched.allBusy).toBe(true);
+		expect(sched.busyReasons?.join("\n")).toContain(
+			"reserving 12.0 GiB interactive headroom from scheduled CI",
+		);
+
+		// A scheduled job held back for headroom must not reserve ubu1 against PRs or interactive runs.
+		const pr = chooseCandidate(
+			fleet,
+			create(PlacementSchema, { memoryEstimateBytes: 8n * GiB }),
+			[],
+			false,
+			{ ciWait: { queue, jobId: "pr/test", now: 6 * 60_000, scheduled: false } },
+		);
+		expect(pr.chosen?.host).toBe("ubu1");
+
+		const interactive = chooseCandidate(
+			fleet,
+			create(PlacementSchema, { memoryEstimateBytes: 8n * GiB }),
+			[],
+			false,
+		);
+		expect(interactive.chosen?.host).toBe("ubu1");
+	});
+
+	it("allows scheduled CI to pack a node when another eligible node still holds interactive headroom", () => {
+		// 168 GiB host with 20 GiB free -> ~11.6 GiB usable room under FULL_RAM_FRAC (0.95).
+		// An 8 GiB job fits in vultr's 11.6 GiB room but leaves only 3.6 GiB (< 12 GiB headroom),
+		// so solo it is held back. With ubu1 holding ~13.1 GiB (>= 12 GiB headroom), ubu1 itself
+		// is protected from the 8 GiB job while vultr is allowed to be packed.
+		const vultrAlmostFull = vmNode({
+			host: "vultr",
+			ram: 168n * GiB,
+			free: 20n * GiB,
+			running: 9,
+		});
+		const ubu1Free = vmNode({ host: "ubu1", ram: 19n * GiB, free: 14n * GiB, running: 0 });
+		const queue = new CIMemoryQueue();
+
+		const soloHeld = chooseCandidate(
+			[vultrAlmostFull],
+			create(PlacementSchema, { memoryEstimateBytes: 8n * GiB }),
+			[],
+			false,
+			{ ciWait: { queue, jobId: "hunt/hostile-2", now: 0, scheduled: true } },
+		);
+		expect(soloHeld.allBusy).toBe(true);
+
+		const sched = chooseCandidate(
+			[vultrAlmostFull, ubu1Free],
+			create(PlacementSchema, { memoryEstimateBytes: 8n * GiB }),
+			[],
+			false,
+			{ ciWait: { queue, jobId: "hunt/hostile-2", now: 0, scheduled: true } },
+		);
+		expect(sched.chosen?.host).toBe("vultr");
+	});
+
+	it("scales headroom to 25% on a single small node and never deadlocks an oversized solo job when idle", () => {
+		const queue = new CIMemoryQueue();
+		// 8 GiB solo node -> headroom is 2 GiB (25%).
+		const soloIdle = vmNode({ host: "solo", ram: 8n * GiB, free: 8n * GiB, running: 0 });
+
+		// Oversized 7 GiB scheduled job still runs solo when the single node is completely idle.
+		const bigSolo = chooseCandidate(
+			[soloIdle],
+			create(PlacementSchema, { memoryEstimateBytes: 7n * GiB }),
+			[],
+			false,
+			{ ciWait: { queue, jobId: "hunt/big", now: 0, scheduled: true } },
+		);
+		expect(bigSolo.chosen?.host).toBe("solo");
+
+		// Once 4 GiB is running (leaving 4 GiB free), a second 3 GiB scheduled job would drop free below 2 GiB.
+		const soloHalf = vmNode({ host: "solo", ram: 8n * GiB, free: 4n * GiB, running: 1 });
+		const second = chooseCandidate(
+			[soloHalf],
+			create(PlacementSchema, { memoryEstimateBytes: 3n * GiB }),
+			[],
+			false,
+			{ ciWait: { queue, jobId: "hunt/second", now: 0, scheduled: true } },
+		);
+		expect(second.allBusy).toBe(true);
+		expect(second.busyReasons?.join("\n")).toContain(
+			"reserving 2.0 GiB interactive headroom from scheduled CI",
+		);
+	});
+});

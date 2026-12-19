@@ -1116,6 +1116,73 @@ export interface CIPlacementWait {
 	queue: CIMemoryQueue;
 	jobId: string;
 	now: number;
+	/** True for cron-triggered background workflows (`event === "schedule"`). */
+	scheduled?: boolean;
+}
+
+/**
+ * Maximum usable RAM kept free on at least one eligible node when admitting
+ * cron-triggered (`event === "schedule"`) background CI jobs so multi-hour
+ * nightly workflows cannot pack every node to 0 B free and starve interactive
+ * runs or urgent PR checks (#19101). Capped at 25% of the largest fit node's RAM.
+ */
+export const SCHEDULED_CI_INTERACTIVE_HEADROOM_MAX = 12n << 30n;
+const SCHEDULED_CI_INTERACTIVE_HEADROOM_FRAC = 0.25;
+
+function scheduledInteractiveHeadroom(allFit: Candidate[]): bigint {
+	let maxRam = 0n;
+	for (const c of allFit) {
+		if (c.ram > maxRam) maxRam = c.ram;
+	}
+	if (maxRam <= 0n) return 0n;
+	const frac = BigInt(Math.floor(Number(maxRam) * SCHEDULED_CI_INTERACTIVE_HEADROOM_FRAC));
+	if (frac <= 0n) return 0n;
+	return frac < SCHEDULED_CI_INTERACTIVE_HEADROOM_MAX
+		? frac
+		: SCHEDULED_CI_INTERACTIVE_HEADROOM_MAX;
+}
+
+function nodePreservesInteractiveHeadroom(c: Candidate, room: bigint, headroom: bigint): boolean {
+	return c.tunnelConnected && !candidateHolds(c) && c.parked === 0 && room >= headroom;
+}
+
+function filterScheduledInteractiveHeadroom(
+	available: Candidate[],
+	allFit: Candidate[],
+	p: Placement | undefined,
+): { available: Candidate[]; reasons: string[] } {
+	const headroom = scheduledInteractiveHeadroom(allFit);
+	if (headroom <= 0n) return { available, reasons: [] };
+
+	const kept: Candidate[] = [];
+	const reasons: string[] = [];
+	for (const c of available) {
+		const anotherHasHeadroom = allFit.some(
+			(other) =>
+				other !== c &&
+				nodePreservesInteractiveHeadroom(other, candidateMemoryRoom(other), headroom),
+		);
+		if (anotherHasHeadroom) {
+			kept.push(c);
+			continue;
+		}
+		const need = candidateMemoryNeed(c, p);
+		const roomAfter = candidateMemoryRoom(c) - need;
+		if (nodePreservesInteractiveHeadroom(c, roomAfter, headroom)) {
+			kept.push(c);
+			continue;
+		}
+		// Never deadlock a tiny solo-node cluster when an oversized scheduled job
+		// cannot fit alongside the headroom even on an idle node.
+		if (allFit.length === 1 && c.running === 0 && c.ram > 0n && c.ram < need + headroom) {
+			kept.push(c);
+			continue;
+		}
+		reasons.push(
+			`${c.host}: reserving ${formatMemBytes(headroom)} interactive headroom from scheduled CI`,
+		);
+	}
+	return { available: kept, reasons };
 }
 
 export function chooseCandidate(
@@ -1167,11 +1234,34 @@ export function chooseCandidate(
 		return { why: "", err: refusal(scope, p, hosts, false, reqCap) };
 	}
 	const ci = opts?.ciWait;
-	const { available, reasons } = ci
+	const { available: queuedAvailable, reasons: queueReasons } = ci
 		? ci.queue.select(ci.jobId, ci.now, allFit, p)
 		: { available: allFit, reasons: [] };
-	if (!available.length)
-		return { allBusy: true, why: "", busyHosts: allFit.map((c) => c.host), busyReasons: reasons };
+	if (!queuedAvailable.length)
+		return {
+			allBusy: true,
+			why: "",
+			busyHosts: allFit.map((c) => c.host),
+			busyReasons: queueReasons,
+		};
+	let available = queuedAvailable;
+	const reasons = [...queueReasons];
+	if (ci?.scheduled) {
+		const headroomFiltered = filterScheduledInteractiveHeadroom(queuedAvailable, allFit, p);
+		available = headroomFiltered.available;
+		reasons.push(...headroomFiltered.reasons);
+		if (!available.length) {
+			// A scheduled job held back for interactive headroom must not reserve
+			// a node in CIMemoryQueue against PR CI jobs.
+			ci.queue.forget(ci.jobId);
+			return {
+				allBusy: true,
+				why: "",
+				busyHosts: allFit.map((c) => c.host),
+				busyReasons: reasons,
+			};
+		}
+	}
 	const res = pickFromFit(
 		available,
 		p,

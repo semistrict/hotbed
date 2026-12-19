@@ -1333,15 +1333,25 @@ export function createWorkspaceService(
 					);
 				}
 				if (signal?.aborted) {
+					if (!ciWait) ctrl.clearInteractiveCapacityWaiter?.(sess.id);
 					throw hotbedError(ErrorCode.Internal, "placement canceled");
 				}
 				if (nowMs >= effectiveQueueDeadline) {
+					if (!ciWait) ctrl.clearInteractiveCapacityWaiter?.(sess.id);
 					if (claimed.transientOfflineErr) {
 						throw claimed.transientOfflineErr;
 					}
 					throw hotbedError(ErrorCode.Internal, MAX_QUEUE_WAIT_ERROR);
 				}
 				if (nowMs >= capacityDeadline) {
+					if (!ciWait) {
+						// Keep yielding scheduled CI across the brief CLI retry gap.
+						ctrl.markInteractiveCapacityWaiter?.(
+							sess.id,
+							req.placement?.arch ?? "",
+							ctrl.now() + 10_000,
+						);
+					}
 					if (claimed.transientOfflineErr) {
 						throw claimed.transientOfflineErr;
 					}
@@ -1350,13 +1360,22 @@ export function createWorkspaceService(
 						suggestion: "hotbed run waits automatically until a node frees up",
 					});
 				}
+				if (!ciWait) {
+					ctrl.markInteractiveCapacityWaiter?.(
+						sess.id,
+						req.placement?.arch ?? "",
+						ctrl.now() + Math.max(10_000, capacityDeadline - nowMs + 10_000),
+					);
+				}
 				await waitCapacity(hosts, capacityDeadline, signal);
 				continue;
 			}
 			if (claimed.err) {
+				if (!ciWait) ctrl.clearInteractiveCapacityWaiter?.(sess.id);
 				if (lastErr) throw lastErr;
 				throw claimed.err;
 			}
+			if (!ciWait) ctrl.clearInteractiveCapacityWaiter?.(sess.id);
 			const node = claimed.node!;
 			if (!claimed.fwd) {
 				const inflight = ctrl.creatingWS.get(node.mine);

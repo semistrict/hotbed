@@ -200,7 +200,26 @@ function makeInMemoryCIHarness(
 	const trials: CIJobRow[] = [];
 	const results = new Map<string, { state: CommandState; text: string }>();
 
+	const interactiveWaiters = new Map<string, { arch: string; untilMs: number }>();
 	const ctrl = {
+		hasInteractiveCapacityWaiter: (arch: string, nowMs = clock) => {
+			const target = arch.trim().toLowerCase();
+			let matched = false;
+			for (const [sid, w] of interactiveWaiters) {
+				if (w.untilMs <= nowMs) {
+					interactiveWaiters.delete(sid);
+					continue;
+				}
+				if (!target || !w.arch || w.arch === target) matched = true;
+			}
+			return matched;
+		},
+		markInteractiveCapacityWaiter: (sid: string, arch: string, untilMs: number) => {
+			interactiveWaiters.set(sid, { arch: arch.trim().toLowerCase(), untilMs });
+		},
+		clearInteractiveCapacityWaiter: (sid: string) => {
+			interactiveWaiters.delete(sid);
+		},
 		commands: {
 			outputStatus: async () => ({ eof: true, hasOutput: true }),
 			readOutputChunks: async (id: string) => {
@@ -435,6 +454,7 @@ function makeInMemoryCIHarness(
 	const service = createCIService(ctrl, ws, r2.bucket, "test-artifact-secret");
 	return {
 		...service,
+		ctrl,
 		reports,
 		commands: ctrl.commands,
 		logs,
@@ -881,6 +901,34 @@ describe("PR priority over scheduled workflows", () => {
 		expect(pr("check").status).toBe("running");
 		expect(nightly("check").status).toBe("queued");
 		expect(nightly("other").status).toBe("running");
+	});
+
+	it("always yields scheduled CI to an interactive session waiting on a matching architecture (#19101)", async () => {
+		const h = makeInMemoryCIHarness();
+		const nightly = await start(
+			h,
+			"schedule",
+			check +
+				`
+  other:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - run: echo ok
+`,
+		);
+		// Even past the 30-minute PR yield cap, a live waiting interactive session holds priority.
+		h.elapse(45 * 60_000);
+		h.ctrl.markInteractiveCapacityWaiter("interactive-1", "amd64", h.ctrl.now() + 25_000);
+		await h.runner.tickCI();
+		await h.flush();
+		expect(nightly("check").status).toBe("queued");
+		expect(nightly("other").status).toBe("running");
+
+		// Once the interactive waiter gets placed and clears, scheduled CI resumes immediately.
+		h.ctrl.clearInteractiveCapacityWaiter("interactive-1");
+		await h.runner.tickCI();
+		await h.flush();
+		expect(nightly("check").status).toBe("running");
 	});
 });
 

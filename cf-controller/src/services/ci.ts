@@ -1506,7 +1506,12 @@ export function createCIService(
 					}),
 				}),
 				AbortSignal.timeout(LAUNCH_TIMEOUT_MS),
-				{ queue: memoryQueue, jobId: job.id, now: ctrl.now() },
+				{
+					queue: memoryQueue,
+					jobId: job.id,
+					now: ctrl.now(),
+					scheduled: run.event === "schedule",
+				},
 			);
 			createdWsId = w.id;
 
@@ -2667,6 +2672,14 @@ export function createCIService(
 			if (tick?.pendingPRArches?.size && deferToPRs(run, tick.nowMs)) {
 				const arch = jobArch(job);
 				if (!arch || tick.pendingPRArches.has("") || tick.pendingPRArches.has(arch)) continue;
+			}
+			// Always yield scheduled background CI when an interactive human/agent
+			// session is actively waiting for capacity on a matching architecture (#19101).
+			if (
+				run.event === "schedule" &&
+				ctrl.hasInteractiveCapacityWaiter?.(jobArch(job), nowForRetry)
+			) {
+				continue;
 			}
 			if (launching.has(job.id) || batchSet.has(job.id)) continue;
 			if ((retryAfter.get(job.id) ?? 0) > nowForRetry) continue;
