@@ -3154,6 +3154,115 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 		}
 	});
 
+	it("sends adoptBases on Heartbeat only while a node is building a matching shared base", async () => {
+		const a = workerClients(OWNER_TOKEN, "node-adopt-a", "adopt-a");
+		const b = workerClients(OWNER_TOKEN, "node-adopt-b", "adopt-b");
+		const j = await a.cluster.join({});
+		await b.cluster.join({});
+		const resourcesA = create(ResourcesSchema, {
+			arch: "amd64",
+			cpus: 8,
+			memoryBytes: BigInt(16 * 1024 ** 3),
+			runtimes: ["vm"],
+			version: "build 999999",
+		});
+		// Peer b is behind the controller build (reportsHeldBases=false), yet
+		// must still receive adoptBases so it can cancel a duplicate freshen.
+		const resourcesB = create(ResourcesSchema, {
+			arch: "amd64",
+			cpus: 8,
+			memoryBytes: BigInt(16 * 1024 ** 3),
+			runtimes: ["vm"],
+			version: "build 1",
+		});
+		const published = create(SharedBaseSchema, {
+			cell: create(CladefsCellSchema, {
+				project: "adopt-proj",
+				arch: "amd64",
+				baseId: "adopt-proj-vm-cap-1",
+				recipe: "adopt-r1",
+				runtime: "vm",
+				tenant: 0n,
+				cell: 777n,
+				version: 3n,
+			}),
+			repos: { "adopt-proj": "deadbeef" },
+		});
+		await a.cluster.heartbeat(
+			create(HeartbeatRequestSchema, {
+				clusterId: j.clusterId,
+				resources: resourcesA,
+				heldBases: [published],
+			}),
+		);
+
+		// Idle peer with no BUILDING base receives no adoptBases.
+		const hbIdle = await b.cluster.heartbeat(
+			create(HeartbeatRequestSchema, { clusterId: j.clusterId, resources: resourcesB }),
+		);
+		expect(hbIdle.adoptBases).toEqual([]);
+
+		// Once peer b reports a BUILDING base for (adopt-proj, vm), Heartbeat
+		// advertises the peer's published SharedBase so b can adopt and cancel.
+		await b.cluster.pushEvents(
+			create(PushEventsRequestSchema, {
+				clusterId: j.clusterId,
+				events: [
+					create(EventSchema, {
+						seq: 1n,
+						at: BigInt(Date.now()),
+						change: {
+							case: "base",
+							value: create(BaseChangeSchema, {
+								what: "updated",
+								base: create(BaseSchema, {
+									id: "adopt-proj-vm-dup",
+									project: "adopt-proj",
+									runtime: "vm",
+									state: BaseState.BUILDING,
+								}),
+							}),
+						},
+					}),
+				],
+			}),
+		);
+		const hbBuilding = await b.cluster.heartbeat(
+			create(HeartbeatRequestSchema, { clusterId: j.clusterId, resources: resourcesB }),
+		);
+		expect(hbBuilding.adoptBases.map((sb) => sb.cell?.cell)).toEqual([777n]);
+		expect(hbBuilding.adoptBases[0]?.cell?.baseId).toBe("adopt-proj-vm-cap-1");
+
+		// Once peer b finishes (WARM), adoptBases goes back to empty.
+		await b.cluster.pushEvents(
+			create(PushEventsRequestSchema, {
+				clusterId: j.clusterId,
+				events: [
+					create(EventSchema, {
+						seq: 2n,
+						at: BigInt(Date.now()),
+						change: {
+							case: "base",
+							value: create(BaseChangeSchema, {
+								what: "updated",
+								base: create(BaseSchema, {
+									id: "adopt-proj-vm-dup",
+									project: "adopt-proj",
+									runtime: "vm",
+									state: BaseState.WARM,
+								}),
+							}),
+						},
+					}),
+				],
+			}),
+		);
+		const hbDone = await b.cluster.heartbeat(
+			create(HeartbeatRequestSchema, { clusterId: j.clusterId, resources: resourcesB }),
+		);
+		expect(hbDone.adoptBases).toEqual([]);
+	});
+
 	it("validates WorkerSystemConfig and orchestrates explicit system upgrade over worker tunnel", async () => {
 		const owner = ownerClients();
 		const worker = workerClients(OWNER_TOKEN, "node-sys-1", "ubu-sys-1");

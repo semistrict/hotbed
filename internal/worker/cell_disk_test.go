@@ -57,7 +57,7 @@ func TestMeasureCellsRunsConcurrentlyWithinBudget(t *testing.T) {
 		case <-ctx.Done():
 			return 0, ctx.Err()
 		}
-	})
+	}, nil)
 	if len(got) != len(cells) {
 		t.Fatalf("measured %d/%d cells within %v (want all %d measured concurrently)", len(got), len(cells), cellMeasureWait, len(cells))
 	}
@@ -66,5 +66,33 @@ func TestMeasureCellsRunsConcurrentlyWithinBudget(t *testing.T) {
 		if got[fmt.Sprintf("ws-%d", i)] != want {
 			t.Fatalf("ws-%d = %d, want %d", i, got[fmt.Sprintf("ws-%d", i)], want)
 		}
+	}
+}
+
+func TestMeasureCellsSkipsGoneWorkspacesOnNotFound(t *testing.T) {
+	cells := map[string]*pb.CladefsCell{
+		"live": {Tenant: 0, Cell: 1},
+		"gone": {Tenant: 0, Cell: 2},
+	}
+	var checked []string
+	got := measureCellsWith(
+		t.Context(),
+		cells,
+		func(_ context.Context, cell *pb.CladefsCell) (int64, error) {
+			if cell.GetCell() == 2 {
+				return 0, fmt.Errorf("cladefs get disk usage: %w", storage.ErrNotFound)
+			}
+			return 4096, nil
+		},
+		func(id string) bool {
+			checked = append(checked, id)
+			return id == "gone"
+		},
+	)
+	if len(got) != 1 || got["live"] != 4096 {
+		t.Fatalf("got = %v, want only live=4096", got)
+	}
+	if len(checked) != 1 || checked[0] != "gone" {
+		t.Fatalf("isGone checked %v, want [gone]", checked)
 	}
 }

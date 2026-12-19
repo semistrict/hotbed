@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	goruntime "runtime"
 	"sort"
 	"time"
 
@@ -526,9 +527,55 @@ func (e *Engine) applyCladefsHeartbeat(ctx context.Context, reply *pb.HeartbeatR
 	}
 	if b := e.cladefs(); b != nil {
 		b.ApplyHeartbeat(ctx, reply.GetCladefsScopedPeers(), reply.GetCladefsPeers(), reply.GetDecommissionIncarnations(), reply.GetRetireBases())
+		if len(reply.GetAdoptBases()) > 0 {
+			e.adoptPeerBases(b, reply.GetAdoptBases())
+		}
 	}
 	if e.cfAuth != nil && reply.GetCloudflareAuth() != nil {
 		e.cfAuth.SetStatus(reply.GetCloudflareAuth())
+	}
+}
+
+// adoptPeerBases adopts any controller-advertised SharedBase that already
+// satisfies a cladefs project base currently building on this node, and
+// cancels the duplicate local freshen so RAM/swap/CPU are freed immediately.
+func (e *Engine) adoptPeerBases(b cladefsBackend, bases []*pb.SharedBase) {
+	createdAt := func(baseID string) int64 {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		if base := e.bases[baseID]; base != nil {
+			return base.CreatedAt
+		}
+		return 0
+	}
+	for _, sb := range bases {
+		if rt := sb.GetCell().GetRuntime(); rt != "" && rt != b.Kind() {
+			continue
+		}
+		baseID, proj, adopted, ok := b.heldBases().adoptForBuild(sb, b.tenantID(), createdAt)
+		if !ok {
+			continue
+		}
+		if proj != nil {
+			e.recordWarmCladefsBase(proj, adopted, goruntime.GOARCH)
+		}
+		var cmdID string
+		e.mu.Lock()
+		if base := e.bases[baseID]; base != nil && base.State == building && base.Command != "" {
+			if c, exists := e.commands[base.Command]; exists && api.Live(c.cmd().State) && !c.stopping {
+				cmdID = base.Command
+			}
+		}
+		if cmdID != "" {
+			stopCmdID := cmdID
+			why := fmt.Sprintf("adopted base %s already published by a peer", adopted.BaseID)
+			e.startBgLocked(func(bgCtx context.Context) {
+				if _, err := e.Stop(bgCtx, stopCmdID, why); err != nil && bgCtx.Err() == nil {
+					slog.Warn("stop duplicate base build after adopting peer base", "command", stopCmdID, "adoptedBase", adopted.BaseID, "err", err)
+				}
+			})
+		}
+		e.mu.Unlock()
 	}
 }
 

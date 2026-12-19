@@ -214,6 +214,13 @@ func pickBase(held, shared *projectBase, fresh bool, p *pb.HostedProject, baseKe
 // (HeartbeatRequest.held_bases), so that no node deletes one while it is
 // handed out here, and keeps them in its cache directory across restarts. The
 // zero value holds nothing and keeps nothing on disk.
+type activeBaseBuild struct {
+	project *pb.HostedProject
+	baseID  string
+	baseKey string
+	recipe  string
+}
+
 type heldBases struct {
 	missing map[baseVersion]bool // immutable versions this store could not fork
 	mu      sync.Mutex
@@ -222,10 +229,11 @@ type heldBases struct {
 	// Projects whose held base this node built since a heartbeat last told
 	// the controller of it: newer than any the controller hands out.
 	fresh    map[string]bool
-	retired  []*pb.CladefsCell  // deleted as the controller asked, not yet reported
-	deletes  *bucketCellDeletes // paces those deletes; shared with the baseRetirer
-	building map[string]string  // project -> baseID currently being built under locks[project]
-	locks    sync.Map           // project -> *ctxLock, held while its base freshens
+	retired  []*pb.CladefsCell          // deleted as the controller asked, not yet reported
+	deletes  *bucketCellDeletes         // paces those deletes; shared with the baseRetirer
+	building map[string]activeBaseBuild // project -> base currently being built under locks[project]
+	adopted  map[string]*projectBase    // baseID -> peer-published base adopted while baseID was building
+	locks    sync.Map                   // project -> *ctxLock, held while its base freshens
 }
 
 // ctxLock is a single-holder lock whose acquisition can be canceled via a
@@ -439,23 +447,81 @@ func (h *heldBases) lock(project string) *ctxLock {
 	return mu.(*ctxLock)
 }
 
-func (h *heldBases) setBuilding(project, baseID string) {
+func (h *heldBases) setBuilding(project string, ab *activeBaseBuild) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if baseID == "" {
+	if ab == nil || ab.baseID == "" {
 		delete(h.building, project)
 		return
 	}
 	if h.building == nil {
-		h.building = map[string]string{}
+		h.building = map[string]activeBaseBuild{}
 	}
-	h.building[project] = baseID
+	h.building[project] = *ab
 }
 
 func (h *heldBases) buildingBase(project string) string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.building[project]
+	return h.building[project].baseID
+}
+
+// adoptForBuild checks whether peer-published shared base sb already satisfies
+// an active base build on this node (exact recipe/base_id match, or a newer
+// non-drifted base captured after buildCreatedAtMs). When it does, h adopts sb
+// immediately and records it under the cancelled build's baseID so settle
+// returns the adopted base cleanly without recording a build failure.
+func (h *heldBases) adoptForBuild(sb *pb.SharedBase, tenant uint64, buildCreatedAtMs func(baseID string) int64) (baseID string, proj *pb.HostedProject, adopted *projectBase, ok bool) {
+	cand := sharedProjectBase(sb, tenant)
+	if !cand.usable() {
+		return "", nil, nil, false
+	}
+	project := sb.GetCell().GetProject()
+	if project == "" {
+		return "", nil, nil, false
+	}
+	h.mu.Lock()
+	if h.missing[versionOf(cand.Ref)] {
+		h.mu.Unlock()
+		return "", nil, nil, false
+	}
+	ab, building := h.building[project]
+	h.mu.Unlock()
+	if !building || ab.baseID == "" {
+		return "", nil, nil, false
+	}
+	matched := (ab.recipe != "" && cand.Recipe == ab.recipe) ||
+		(cand.BaseID != "" && cand.BaseID == ab.baseID)
+	if !matched && ab.project != nil && ab.baseKey != "" && buildCreatedAtMs != nil {
+		createdAt := buildCreatedAtMs(ab.baseID)
+		if createdAt > 0 && cand.CapturedAt > createdAt {
+			if drift, cold := baseHasStructuralDrift(ab.project, cand, ab.baseKey); !drift && cold == "" {
+				matched = true
+			}
+		}
+	}
+	if !matched {
+		return "", nil, nil, false
+	}
+	held := h.hold(project, cand, false, true)
+	h.mu.Lock()
+	if h.adopted == nil {
+		h.adopted = map[string]*projectBase{}
+	}
+	h.adopted[ab.baseID] = held.clone()
+	h.mu.Unlock()
+	return ab.baseID, ab.project, held, true
+}
+
+func (h *heldBases) takeAdopted(baseID string) *projectBase {
+	if baseID == "" {
+		return nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	b := h.adopted[baseID]
+	delete(h.adopted, baseID)
+	return b.clone()
 }
 
 // report returns the bases held, as rt's, and the cells retired and not yet reported.
@@ -747,8 +813,13 @@ func (h *heldBases) ensureOnce(ctx context.Context, r baseRequest) (ensureBaseRe
 		if r.onBaseTarget != nil {
 			r.onBaseTarget(r.baseID)
 		}
-		h.setBuilding(name, r.baseID)
-		defer h.setBuilding(name, "")
+		h.setBuilding(name, &activeBaseBuild{
+			project: p,
+			baseID:  r.baseID,
+			baseKey: r.baseKey,
+			recipe:  r.recipe,
+		})
+		defer h.setBuilding(name, nil)
 		built, err := r.build(ctx, plan)
 		// A base to build on that cannot be forked is gone (retired while this
 		// node still had it to hand): build on the held base instead, if that is
@@ -890,6 +961,12 @@ func (h *heldBases) settle(ctx context.Context, r baseRequest, plan basePlan, fa
 		// The build carries on once the worker is back (resumeBaseBuild).
 		return ensureBaseResult{}, err
 	}
+	if adopted := h.takeAdopted(r.baseID); adopted != nil && err != nil {
+		opts.Budget.recordAdopted(name, r.runtime)
+		slog.Info("adopted peer-published base; cancelled duplicate local build",
+			"project", name, "runtime", r.runtime, "cancelledBase", r.baseID, "adoptedBase", adopted.BaseID)
+		return ensureBaseResult{Base: adopted}, nil
+	}
 	if err != nil {
 		be := (*baseBuildError)(nil)
 		if !errors.As(err, &be) {
@@ -947,8 +1024,13 @@ func (h *heldBases) settle(ctx context.Context, r baseRequest, plan basePlan, fa
 // fall back on, since no caller waits on it now (a workspace that waited
 // asks again). Call with r.project's lock held.
 func (h *heldBases) resume(ctx context.Context, r baseRequest, plan basePlan, run func(context.Context) (builtBase, error)) (ensureBaseResult, error) {
-	h.setBuilding(r.project.GetName(), plan.baseID)
-	defer h.setBuilding(r.project.GetName(), "")
+	h.setBuilding(r.project.GetName(), &activeBaseBuild{
+		project: r.project,
+		baseID:  plan.baseID,
+		baseKey: r.baseKey,
+		recipe:  r.recipe,
+	})
+	defer h.setBuilding(r.project.GetName(), nil)
 	built, err := run(ctx)
 	return h.settle(ctx, r, plan, nil, built, err)
 }

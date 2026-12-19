@@ -66,6 +66,7 @@ import {
 	type ProjectSteps,
 	type Repo,
 	type RepoSummary,
+	type SharedBase,
 	type Step,
 	type Totals,
 } from "../gen/hotbed/v1/hotbed_pb.ts";
@@ -604,6 +605,31 @@ export function createClusterService(
 					}
 				}
 			}
+			const adoptBases: SharedBase[] = [];
+			const reqArch = req.resources?.arch ?? "";
+			// Gate on onClusterStore (same bucket) rather than holdsBases so a worker
+			// that is a build behind during a rollout still adopts a peer's base and
+			// cancels its duplicate freshen instead of stalling its own upgrade.
+			if (onClusterStore && reqArch) {
+				const seenAdopt = new Set<string>();
+				for (const b of ctrl.store.nodeState.view(caller.nodeId).bases) {
+					if (b.state !== BaseState.BUILDING || !b.project) continue;
+					const rt = b.runtime || "vm";
+					if (rt !== "vm" && rt !== "cladefs") continue;
+					const key = `${b.project}/${rt}`;
+					if (seenAdopt.has(key)) continue;
+					seenAdopt.add(key);
+					const latest = ctrl.store.cladefs.latestSharedBase(
+						b.project,
+						reqArch,
+						ctrl.cladefsTenantId,
+						rt,
+					);
+					if (latest?.cell && latest.cell.cell > 0n) {
+						adoptBases.push(latest);
+					}
+				}
+			}
 			const cfCred = ctrl.store.cloudflareCredentials.resolve();
 			const cloudflareAuth = cfCred
 				? create(CloudflareAuthStatusSchema, {
@@ -624,6 +650,7 @@ export function createClusterService(
 				retireBases,
 				cladefsSecretsDigest: cluster?.secretsDigest ?? "",
 				cloudflareAuth,
+				adoptBases,
 			});
 		},
 

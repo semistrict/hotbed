@@ -1464,10 +1464,21 @@ func (e *Engine) measureCells(ctx context.Context, cells map[string]*pb.CladefsC
 	if b == nil || len(cells) == 0 {
 		return nil
 	}
-	return measureCellsWith(ctx, cells, b.CellDiskBytes)
+	isGone := func(id string) bool {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		w, exists := e.workspaces[id]
+		return !exists || w.ws().State == released || w.releasing
+	}
+	return measureCellsWith(ctx, cells, b.CellDiskBytes, isGone)
 }
 
-func measureCellsWith(ctx context.Context, cells map[string]*pb.CladefsCell, stat func(context.Context, *pb.CladefsCell) (int64, error)) map[string]int64 {
+func measureCellsWith(
+	ctx context.Context,
+	cells map[string]*pb.CladefsCell,
+	stat func(context.Context, *pb.CladefsCell) (int64, error),
+	isGone func(id string) bool,
+) map[string]int64 {
 	cctx, cancel := context.WithTimeout(ctx, cellMeasureWait)
 	defer cancel()
 	out := make(map[string]int64, len(cells))
@@ -1488,6 +1499,9 @@ func measureCellsWith(ctx context.Context, cells map[string]*pb.CladefsCell, sta
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
+				if errors.Is(err, storage.ErrNotFound) && isGone != nil && isGone(id) {
+					return
+				}
 				failed++
 				first = cmp.Or(first, fmt.Errorf("workspace %s's cell %d/%d: %w", id, cell.GetTenant(), cell.GetCell(), err))
 				return

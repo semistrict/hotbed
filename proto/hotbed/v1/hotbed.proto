@@ -3826,6 +3826,11 @@ message HeartbeatResponse {
   // cladefsd.SetScopedPeers. Empty for standalone zero-ingress nodes (no
   // cladefs_peer_addr).
   repeated CladefsPeerEndpoint cladefs_scoped_peers = 13;
+  // Published shared bases from peer nodes for projects where this worker
+  // currently has a building cladefs base. If a shared base satisfies the
+  // in-flight build (same recipe/base_id or a newer non-drifted base), the
+  // worker adopts it and cancels its duplicate build.
+  repeated SharedBase adopt_bases = 14;
 }
 
 // Non-secret summary of whether the organization has a centralized Cloudflare

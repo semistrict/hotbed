@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
@@ -503,5 +504,93 @@ func TestWorkspaceBaseDemand(t *testing.T) {
 			}
 			e.bg.Wait()
 		})
+	}
+}
+
+func TestAdoptForBuildSettlesCancelledDuplicateCleanly(t *testing.T) {
+	p := demoProject()
+	p.ScratchEpoch = 2
+	p.Steps = []*pb.Step{{Name: "build", Hash: "h-step-1"}}
+
+	var h heldBases
+	const (
+		tenant  uint64 = 1
+		baseKey        = "img-k1"
+		baseID         = "demo-vm-a8eb02f7"
+		recipe         = "a8eb02f7deadbeef"
+	)
+
+	h.setBuilding("demo", &activeBaseBuild{
+		project: p,
+		baseID:  baseID,
+		baseKey: baseKey,
+		recipe:  recipe,
+	})
+	defer h.setBuilding("demo", nil)
+
+	// 1. Drifted peer base (wrong step hash, older capture) must NOT be adopted.
+	drifted := &pb.SharedBase{
+		Cell:         &pb.CladefsCell{Tenant: tenant, Cell: 50, Version: 1, Project: "demo", Runtime: runtime.KindVM, BaseId: "demo-vm-cap-old"},
+		BaseKey:      baseKey,
+		ScratchEpoch: 2,
+		StepHashes:   map[string]string{"build": "stale-hash"},
+		CapturedAt:   2000,
+	}
+	if _, _, _, ok := h.adoptForBuild(drifted, tenant, func(string) int64 { return 1000 }); ok {
+		t.Fatal("adopted peer base with stale step hash, want rejection")
+	}
+
+	// 2. Newer non-drifted auto-captured peer base (CapturedAt > buildCreatedAt,
+	// matching baseKey, scratchEpoch, and stepHashes) IS adopted.
+	newerCap := &pb.SharedBase{
+		Cell:         &pb.CladefsCell{Tenant: tenant, Cell: 99, Version: 4, Project: "demo", Runtime: runtime.KindVM, BaseId: "demo-vm-cap-fresh"},
+		BaseKey:      baseKey,
+		ScratchEpoch: 2,
+		SetupHash:    projectSetupHash(p),
+		StepHashes:   map[string]string{"build": "h-step-1"},
+		CapturedAt:   3000,
+		AutoCaptured: true,
+	}
+	gotBaseID, gotProj, adopted, ok := h.adoptForBuild(newerCap, tenant, func(string) int64 { return 1000 })
+	if !ok || gotBaseID != baseID || gotProj != p || adopted == nil || adopted.BaseID != "demo-vm-cap-fresh" {
+		t.Fatalf("adoptForBuild(newerCap) = (%q, %v, %+v, %v), want adopted demo-vm-cap-fresh", gotBaseID, gotProj, adopted, ok)
+	}
+
+	// 3. When the cancelled duplicate build settles with a cancellation error,
+	// settle returns the adopted base cleanly with err == nil and no failure.
+	budget := newFreshenBudget(nil, nil)
+	res, err := h.settle(
+		t.Context(),
+		baseRequest{
+			project: p,
+			runtime: runtime.KindVM,
+			tenant:  tenant,
+			baseKey: baseKey,
+			recipe:  recipe,
+			baseID:  baseID,
+			opts:    ensureBaseOpts{Budget: budget},
+		},
+		basePlan{baseID: baseID, recipe: recipe, required: true},
+		nil,
+		builtBase{},
+		&baseBuildError{cmdID: "f-dup", interrupted: true, err: errors.New("cancelled")},
+	)
+	if err != nil {
+		t.Fatalf("settle after adoption returned err = %v, want nil", err)
+	}
+	if res.Base == nil || res.Base.BaseID != "demo-vm-cap-fresh" || res.Base.Ref.Cell != 99 {
+		t.Fatalf("settle Base = %+v, want demo-vm-cap-fresh cell 99", res.Base)
+	}
+	if _, hasRetry := budget.retryAt("demo", runtime.KindVM); hasRetry {
+		t.Fatal("settle after adoption recorded a failure retry cooldown")
+	}
+
+	// 4. Exact recipe match is adopted even without buildCreatedAt.
+	exactPeer := &pb.SharedBase{
+		Cell:    &pb.CladefsCell{Tenant: tenant, Cell: 101, Version: 2, Project: "demo", Runtime: runtime.KindVM, BaseId: baseID, Recipe: recipe},
+		BaseKey: baseKey,
+	}
+	if _, _, adoptedExact, ok := h.adoptForBuild(exactPeer, tenant, nil); !ok || adoptedExact.Ref.Cell != 101 {
+		t.Fatalf("adoptForBuild(exactPeer) = (%+v, %v), want cell 101", adoptedExact, ok)
 	}
 }
