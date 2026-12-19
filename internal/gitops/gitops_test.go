@@ -1382,3 +1382,62 @@ func TestApplyDiffCountOfflineWithUnmaterializedRenamedBlob(t *testing.T) {
 		t.Fatalf("Apply changed files = %d, want 2 (old-name.txt deleted + new-name.txt added)", n)
 	}
 }
+
+// Regression test: fetchSubPrerequisites in a --filter=blob:none partial-clone
+// submodule must pass --filter=blob:none on git fetch so fetching a missing
+// prerequisite commit does not download unfiltered historical blobs from origin.
+func TestFetchSubPrerequisitesKeepsPartialCloneFiltered(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	origin := filepath.Join(root, "origin.git")
+	agent := filepath.Join(root, "agent")
+	ws := filepath.Join(root, "ws")
+
+	git(t, root, "init", "--bare", origin)
+	git(t, origin, "config", "uploadpack.allowFilter", "true")
+	git(t, origin, "config", "uploadpack.allowAnySHA1InWant", "true")
+
+	git(t, root, "clone", origin, agent)
+	git(t, agent, "config", "user.name", "t")
+	git(t, agent, "config", "user.email", "t@t")
+	write(t, filepath.Join(agent, "a.txt"), "v1\n")
+	git(t, agent, "add", ".")
+	git(t, agent, "commit", "-q", "-m", "c1")
+	git(t, agent, "push", "-q", "origin", "HEAD:refs/heads/main")
+
+	// Partial clone at c1 before c2 exists.
+	git(t, root, "clone", "--filter=blob:none", "--no-checkout", "file://"+origin, ws)
+
+	// Push c2 with a new blob to origin, then create a bundle built on c2 -> c3.
+	write(t, filepath.Join(agent, "big.bin"), strings.Repeat("historical-blob-payload\n", 200))
+	git(t, agent, "add", ".")
+	git(t, agent, "commit", "-q", "-m", "c2")
+	c2 := git(t, agent, "rev-parse", "HEAD")
+	bigBlob := git(t, agent, "rev-parse", c2+":big.bin")
+	git(t, agent, "push", "-q", "origin", "HEAD:refs/heads/main")
+
+	write(t, filepath.Join(agent, "a.txt"), "v3\n")
+	snap, err := Snapshot(t.Context(), agent)
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	var buf bytes.Buffer
+	if _, err := Bundle(t.Context(), snap, c2, &buf); err != nil {
+		t.Fatalf("Bundle: %v", err)
+	}
+	bundlePath := filepath.Join(root, "sub.bundle")
+	if err := os.WriteFile(bundlePath, buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	wg := Git{Dir: ws}
+	if err := fetchSubPrerequisites(t.Context(), wg, bundlePath); err != nil {
+		t.Fatalf("fetchSubPrerequisites: %v", err)
+	}
+	if !hasCommit(t.Context(), wg, c2) {
+		t.Fatalf("expected prerequisite commit %s to be fetched", c2)
+	}
+	if _, err := wg.Run(t.Context(), "--no-lazy-fetch", "cat-file", "-e", bigBlob); err == nil {
+		t.Fatalf("fetchSubPrerequisites downloaded unfiltered blob %s into partial-clone submodule", bigBlob)
+	}
+}

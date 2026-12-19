@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -56,6 +57,26 @@ type OTelProfiler struct {
 	// Bounded cache for fallback PID -> commandID lookup when a process predated enrichment.
 	pidMu    sync.RWMutex
 	pidCache map[libpf.PID]pidCacheEntry
+
+	// Test hooks for Start() retry behavior; nil uses real OpenTelemetry eBPF receiver.
+	startReceiverFn func(context.Context) (xreceiver.Profiles, error)
+	retryBackoffs   []time.Duration
+}
+
+var defaultOTelStartBackoffs = []time.Duration{250 * time.Millisecond, 750 * time.Millisecond}
+
+// isTransientOTelStartErr identifies known transient startup races in
+// opentelemetry-ebpf-profiler (for example its one-shot system_analysis helper
+// returning ERANGE / -34 during worker restart when concurrent processes exit)
+// so Start retries briefly instead of leaving profiling disabled for the
+// lifetime of the worker.
+func isTransientOTelStartErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "system analysis helper failed") ||
+		strings.Contains(msg, "helper err=-34")
 }
 
 type pidCacheEntry struct {
@@ -90,6 +111,49 @@ func (p *OTelProfiler) Start(ctx context.Context) error {
 		return nil
 	}
 
+	startFn := p.startReceiverFn
+	if startFn == nil {
+		startFn = p.startOTelReceiver
+	}
+	backoffs := p.retryBackoffs
+	if backoffs == nil {
+		backoffs = defaultOTelStartBackoffs
+	}
+
+	var (
+		recv xreceiver.Profiles
+		err  error
+	)
+	for attempt := 0; ; attempt++ {
+		recv, err = startFn(ctx)
+		if err == nil {
+			break
+		}
+		if !isTransientOTelStartErr(err) || attempt >= len(backoffs) {
+			p.setStartErr(err)
+			return err
+		}
+		wait := backoffs[attempt]
+		slog.Warn("transient OpenTelemetry eBPF profiler start failure; retrying", "attempt", attempt+1, "retryIn", wait, "err", err)
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			p.setStartErr(ctx.Err())
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+	p.mu.Lock()
+	p.recv = recv
+	p.active = true
+	p.startErr = ""
+	p.mu.Unlock()
+	slog.Info("started always-on OpenTelemetry eBPF profiler", "hz", p.sampleHz)
+	return nil
+}
+
+func (p *OTelProfiler) startOTelReceiver(ctx context.Context) (xreceiver.Profiles, error) {
 	cfg := &ebpfconfig.Config{
 		ReporterInterval:       5 * time.Second,
 		ReporterJitter:         0.2,
@@ -147,26 +211,17 @@ func (p *OTelProfiler) Start(ctx context.Context) error {
 
 	nopConsumer, err := xconsumer.NewProfiles(func(context.Context, pprofile.Profiles) error { return nil })
 	if err != nil {
-		p.setStartErr(err)
-		return err
+		return nil, err
 	}
 
 	recv, err := createFn(ctx, rs, cfg, nopConsumer)
 	if err != nil {
-		p.setStartErr(err)
-		return fmt.Errorf("create opentelemetry ebpf profiler: %w", err)
+		return nil, fmt.Errorf("create opentelemetry ebpf profiler: %w", err)
 	}
 	if err := recv.Start(ctx, nopHost{}); err != nil {
-		p.setStartErr(err)
-		return fmt.Errorf("start opentelemetry ebpf profiler: %w", err)
+		return nil, fmt.Errorf("start opentelemetry ebpf profiler: %w", err)
 	}
-	p.mu.Lock()
-	p.recv = recv
-	p.active = true
-	p.startErr = ""
-	p.mu.Unlock()
-	slog.Info("started always-on OpenTelemetry eBPF profiler", "hz", p.sampleHz)
-	return nil
+	return recv, nil
 }
 
 func (p *OTelProfiler) setStartErr(err error) {

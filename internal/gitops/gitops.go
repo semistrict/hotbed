@@ -1826,7 +1826,13 @@ func fetchSubPrerequisites(ctx context.Context, g Git, bundle string) error {
 		return nil
 	}
 	slog.Warn("submodule lacks commits its sync bundle builds on: fetching them from its origin", "dir", g.Dir, "commits", missing)
-	if _, err := g.Run(ctx, append([]string{"fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin"}, missing...)...); err != nil {
+	args := []string{"fetch", "--quiet", "--no-tags", "--no-write-fetch-head"}
+	if v, err := g.Run(ctx, "config", "--get", "remote.origin.promisor"); err == nil && strings.EqualFold(strings.TrimSpace(v), "true") {
+		args = append(args, "--filter=blob:none")
+	}
+	args = append(args, "origin")
+	args = append(args, missing...)
+	if _, err := g.Run(ctx, args...); err != nil {
 		return fmt.Errorf("it lacks %s, which its sync bundle builds on, and its origin could not give them: %w", strings.Join(missing, ", "), err)
 	}
 	return nil
