@@ -1522,6 +1522,103 @@ func TestWarmVMReusedOnMediumRAMHostLikeUbu1(t *testing.T) {
 	})
 }
 
+// High speculative admission reservations (e.reserved()) from other running
+// commands' conservative estimates must not evict an idle warm VM while actual
+// host RAM is plentiful and no command is queued waiting for memory. Once a
+// command actually queues on memory, the warm VM retires immediately with a
+// specific deny reason.
+func TestWarmVMIgnoresSpeculativeReservationWhenActualRAMPlentiful(t *testing.T) {
+	const hostRAM int64 = 192 << 30
+	eng, resolver, _, now := newLifecycleTestEngineWith(t, func(c *EngineConfig) {
+		sys := c.System.(*fake.System)
+		sys.CPUs = 48
+		// 50 GiB actually used (~26%), 142 GiB actually free.
+		sys.Mem = sysinfo.Mem{Total: hostRAM, Available: hostRAM - (50 << 30)}
+	})
+	eng.Sample()
+	seedTestVMWorkspace(t, eng, resolver, "ws-interactive", *now)
+	seedTestVMWorkspace(t, eng, resolver, "ws-ci", *now)
+	seedTestVMWorkspace(t, eng, resolver, "ws-waiter", *now)
+	ctx := t.Context()
+
+	counts := func() (stops, boots int) {
+		resolver.mu.Lock()
+		defer resolver.mu.Unlock()
+		return resolver.stopCount["ws-interactive"], resolver.bootCount["ws-interactive"]
+	}
+
+	// Run another workspace's command with a large speculative memory estimate
+	// (140 GiB > 65% of 192 GiB) while actual host RAM remains 26% used.
+	cBig, err := eng.Exec(ctx, &pb.RunCommandRequest{
+		Id: "cmd-big-est", WorkspaceId: "ws-ci",
+		Estimate: &pb.CommandEstimate{MemoryBytes: 140 << 30},
+		Args:     []string{"/bin/sh", "-c", "sleep 60"},
+	})
+	if err != nil {
+		t.Fatalf("Exec cBig: %v", err)
+	}
+	t.Cleanup(func() { _, _ = eng.Stop(context.Background(), cBig.Id, "") })
+	waitForCommandState(t, eng, cBig.Id, running)
+
+	eng.mu.Lock()
+	reserved := eng.reserved()
+	eng.mu.Unlock()
+	if reserved < 130<<30 {
+		t.Fatalf("expected speculative reserved >= 130 GiB, got %d", reserved)
+	}
+
+	c1, err := eng.Exec(ctx, &pb.RunCommandRequest{
+		Id: "cmd-i1", WorkspaceId: "ws-interactive", Args: []string{"/bin/sh", "-c", "echo ONE"},
+	})
+	if err != nil {
+		t.Fatalf("Exec c1: %v", err)
+	}
+	waitForCommandState(t, eng, c1.Id, succeeded)
+	eng.step(ctx)
+	if stops, boots := counts(); stops != 0 || boots != 0 {
+		t.Fatalf("after cmd-i1 with high speculative reservation but plentiful actual RAM: stops=%d boots=%d, want 0/0", stops, boots)
+	}
+
+	// Consecutive command reuses the warm VM without rebooting.
+	*now = now.Add(10 * time.Second)
+	c2, err := eng.Exec(ctx, &pb.RunCommandRequest{
+		Id: "cmd-i2", WorkspaceId: "ws-interactive", Args: []string{"/bin/sh", "-c", "echo TWO"},
+	})
+	if err != nil {
+		t.Fatalf("Exec c2: %v", err)
+	}
+	waitForCommandState(t, eng, c2.Id, succeeded)
+	eng.step(ctx)
+	if stops, boots := counts(); stops != 0 || boots != 0 {
+		t.Fatalf("after cmd-i2 reusing warm VM: stops=%d boots=%d, want 0/0", stops, boots)
+	}
+
+	// As soon as another workspace's command genuinely queues waiting for memory,
+	// the warm VM must retire immediately and report the specific reason.
+	cWait, err := eng.Exec(ctx, &pb.RunCommandRequest{
+		Id: "cmd-waiter", WorkspaceId: "ws-waiter",
+		Estimate: &pb.CommandEstimate{MemoryBytes: 180 << 30},
+		Args:     []string{"/bin/sh", "-c", "echo WAIT"},
+	})
+	if err != nil {
+		t.Fatalf("Exec cWait: %v", err)
+	}
+	t.Cleanup(func() { _, _ = eng.Stop(context.Background(), cWait.Id, "") })
+	eng.step(ctx)
+	waitForVMRetireIdle(t, eng)
+	if stops, _ := counts(); stops != 1 {
+		t.Fatalf("after memory waiter queued: stops=%d, want 1", stops)
+	}
+	eng.mu.Lock()
+	eng.workspaces["ws-interactive"].vmUsed = true
+	why := eng.retireReasonLocked(eng.workspaces["ws-interactive"])
+	eng.workspaces["ws-interactive"].vmUsed = false
+	eng.mu.Unlock()
+	if !strings.Contains(why, "command queued for memory") {
+		t.Fatalf("retireReasonLocked = %q, want mention of command queued for memory", why)
+	}
+}
+
 // A slow or hanging VM teardown (e.g., a 3-minute guest sync/shutdown before
 // base capture) must not freeze Engine.step() for other workspaces, nor allow a
 // new command on the retiring workspace to race Teardown (board #17038).

@@ -197,36 +197,68 @@ const (
 // memory headroom to keep idle workspace VMs warm across consecutive commands.
 // Call with e.mu held.
 func (e *Engine) keepWarmVMsLocked() bool {
+	return e.keepWarmDenyReasonLocked() == ""
+}
+
+// keepWarmDenyReasonLocked returns "" when this host has plentiful actual RAM
+// headroom to keep idle workspace VMs warm, or a concise reason why warm idle
+// VMs should retire now. Checks actual host memory usage rather than
+// speculative admission reservations (e.reserved()): conservative command
+// estimates on large hosts can exceed 65% of limit while >100 GiB of actual
+// RAM is free, and an idle warm VM holds negligible RAM while saving multi-
+// second Firecracker reboots. Real pressure, actual RAM usage, or any queued
+// memory waiter still evicts warm VMs immediately. Call with e.mu held.
+func (e *Engine) keepWarmDenyReasonLocked() string {
 	if b := e.cfg.VM; b != nil && b.mgr != nil && b.mgr.HasMemoryWaiters() {
-		return false
+		return "VM memory waiters queued"
 	}
 	limit := e.admitLimit()
 	if limit <= 0 || e.lastMem.Total <= 0 {
-		return false
+		return "host memory not sampled"
 	}
-	if e.held.kind != "" || e.systemUpgrading || e.memPressureHolding {
-		return false
+	if e.held.kind != "" {
+		return "worker held: " + e.held.kind
 	}
-	if e.usage.GetMemoryPressure() >= guestCacheReclaimPressure {
-		return false
+	if e.systemUpgrading {
+		return "worker upgrading"
 	}
-	if e.objectStore != nil && (e.objectStore.GetMemoryFull() || e.objectStore.GetMemoryPressure()) {
-		return false
+	if e.memPressureHolding {
+		return "memory pressure hold"
+	}
+	if p := e.usage.GetMemoryPressure(); p >= guestCacheReclaimPressure {
+		return fmt.Sprintf("host memory pressure %.1f%%", p)
+	}
+	if e.objectStore != nil {
+		if e.objectStore.GetMemoryFull() {
+			return "cladefsd memory full"
+		}
+		if e.objectStore.GetMemoryPressure() {
+			return "cladefsd memory pressure"
+		}
 	}
 	for _, c := range e.commands {
 		if c.cmd().State == queued && (c.waiting == "memory" || c.waiting == "pressure" || c.waiting == "cladefs-memory") {
-			return false
+			return "command queued for " + c.waiting
 		}
 	}
-	used := max(e.reportedMemUsedLocked(e.lastMem), e.reserved())
+	used := e.reportedMemUsedLocked(e.lastMem)
 	headroom := limit - used
 	minHeadroom := max(min(warmVMMinHeadroom, limit/4), warmVMMinHeadroomFloor)
-	return headroom >= minHeadroom && used*100 < limit*warmVMMaxUsedPercent
+	if headroom < minHeadroom || used*100 >= limit*warmVMMaxUsedPercent {
+		return fmt.Sprintf("host memory used %s/%s", gib(used), gib(limit))
+	}
+	return ""
 }
 
 // canKeepWarmLocked reports whether workspace w's VM may remain booted and be
 // reused for consecutive commands with the same VM size. Call with e.mu held.
 func (e *Engine) canKeepWarmLocked(w *workspace) bool {
+	return e.warmDenyReasonLocked(w) == ""
+}
+
+// warmDenyReasonLocked returns "" when w's VM may remain warm, or a concise
+// reason why it should retire. Call with e.mu held.
+func (e *Engine) warmDenyReasonLocked(w *workspace) string {
 	ws := w.ws()
 	// Explicit --capture-base workspaces (capturePending && !captureEphemeral)
 	// retire immediately on exit 0 so the requested base publishes promptly.
@@ -234,22 +266,43 @@ func (e *Engine) canKeepWarmLocked(w *workspace) bool {
 	// while the user iterates (pre-copying sealed extents to R2 in the
 	// background via PrepareEphemeralPromotion) and captures once the VM
 	// retires on idle TTL or host RAM pressure.
-	if !e.keepWarmVMsLocked() || w.vmMeasured || (w.capturePending && !w.captureEphemeral) || w.capturing || w.snapshotting || ws.Throwaway {
-		return false
+	if w.vmMeasured {
+		return "measurement"
+	}
+	if w.capturePending && !w.captureEphemeral {
+		return "capture pending"
+	}
+	if w.capturing {
+		return "capturing base"
+	}
+	if w.snapshotting {
+		return "snapshotting"
+	}
+	if ws.Throwaway {
+		return "throwaway workspace"
+	}
+	if why := e.keepWarmDenyReasonLocked(); why != "" {
+		return why
 	}
 	idleTTL := warmVMIdleTTL
 	if w.capturePending && w.captureEphemeral {
 		idleTTL = ephemeralAutoPromoteIdleGrace
 	}
-	if ws.LastActiveAt <= 0 || e.now().Sub(time.UnixMilli(ws.LastActiveAt)) >= idleTTL {
-		return false
+	if ws.LastActiveAt <= 0 {
+		return "idle"
+	}
+	if idle := e.now().Sub(time.UnixMilli(ws.LastActiveAt)); idle >= idleTTL {
+		if w.capturePending && w.captureEphemeral {
+			return fmt.Sprintf("ephemeral auto-promote idle %s", idle.Round(time.Second))
+		}
+		return fmt.Sprintf("idle %s", idle.Round(time.Second))
 	}
 	for _, c := range e.commands {
 		if c.cmd().State == queued && c.runtimeTarget() == ws.Id && (c.cmd().Bench || e.vmBoot(c) != w.vmBoot) {
-			return false
+			return "queued command needs different VM"
 		}
 	}
-	return true
+	return ""
 }
 
 // retireReasonLocked says why w's VM should stop now, or "" if it should not:
@@ -277,10 +330,10 @@ func (e *Engine) retireReasonLocked(w *workspace) string {
 		return "the measurement that ran in it ended"
 	}
 	if w.vmUsed {
-		if e.canKeepWarmLocked(w) {
-			return ""
+		if deny := e.warmDenyReasonLocked(w); deny != "" {
+			return "the command that ran in it ended (" + deny + ")"
 		}
-		return "the command that ran in it ended"
+		return ""
 	}
 	if ws.LastActiveAt > 0 && e.now().Sub(time.UnixMilli(ws.LastActiveAt)) < freshVMGrace {
 		return ""
