@@ -132,8 +132,10 @@ export class AgentStore {
 
 	findActiveBySlug(slug: string): PersistentAgent | null {
 		const r = this.sql.first(
-			`${AGENT_SELECT} WHERE a.state = ? AND a.slug = ?`,
-			stateName(PersistentAgentState.ACTIVE),
+			`SELECT a.id, a.rank, COALESCE(p.name, '') AS project, a.doc
+			 FROM persistent_agents a INDEXED BY persistent_agents_active_slug
+			 LEFT JOIN projects p ON p.id = a.project_id
+			 WHERE a.state = 'PERSISTENT_AGENT_STATE_ACTIVE' AND a.slug = ?`,
 			slug,
 		);
 		return r ? this.fromRow(r) : null;
@@ -151,8 +153,10 @@ export class AgentStore {
 	findActiveByT3CodeThread(threadId: string): PersistentAgent | null {
 		if (!threadId) return null;
 		const r = this.sql.first(
-			`${AGENT_SELECT} WHERE a.state = ? AND a.t3code_thread_id = ?`,
-			stateName(PersistentAgentState.ACTIVE),
+			`SELECT a.id, a.rank, COALESCE(p.name, '') AS project, a.doc
+			 FROM persistent_agents a INDEXED BY persistent_agents_active_t3code_thread
+			 LEFT JOIN projects p ON p.id = a.project_id
+			 WHERE a.state = 'PERSISTENT_AGENT_STATE_ACTIVE' AND a.t3code_thread_id != '' AND a.t3code_thread_id = ?`,
 			threadId,
 		);
 		return r ? this.fromRow(r) : null;

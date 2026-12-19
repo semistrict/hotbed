@@ -223,13 +223,20 @@ export function createScheduleService(
 
 	async function tickSchedules(): Promise<void> {
 		// 1. Fail interrupted starts whose DO was evicted mid-launch.
-		for (const run of ctrl.store.schedules.allLiveRuns()) {
+		const liveRuns = ctrl.store.schedules.allLiveRuns();
+		let hasLiveWithCommand = false;
+		for (const run of liveRuns) {
 			if (!run.commandId && !ctrl.startingRuns.has(String(run.id))) {
 				await notStarted(run, new Error("the controller stopped while starting it"));
+			} else if (run.commandId) {
+				hasLiveWithCommand = true;
 			}
 		}
 		// 2. Settle finished scheduled runs (CI runs are settled by tickCI next).
-		await ctrl.settleRuns({ skipCISettle: true });
+		// Skip the second allLiveRuns() query when no scheduled run has a live command.
+		if (hasLiveWithCommand) {
+			await ctrl.settleRuns({ skipCISettle: true });
+		}
 
 		// 3. Check due schedules.
 		const nowMs = ctrl.now();

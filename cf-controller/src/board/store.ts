@@ -1211,7 +1211,10 @@ export class BoardStore {
 			const scopedKey = idempKey ? `${opts.identity.author.principal}:${idempKey}` : "";
 			if (scopedKey) {
 				const existingRows = this.sql
-					.exec("SELECT doc FROM board_messages WHERE idempotency_key = ?", scopedKey)
+					.exec(
+						"SELECT doc FROM board_messages INDEXED BY board_messages_idempotency WHERE idempotency_key IS NOT NULL AND idempotency_key = ?",
+						scopedKey,
+					)
 					.toArray();
 				if (existingRows.length > 0) {
 					const existing = unmarshalMsg(str(existingRows[0].doc));
@@ -3341,7 +3344,7 @@ export class BoardStore {
 		const horizonMs = nowMs + Math.floor((LEASE_CAP_S * 1000) / 2);
 		const candidates = this.sql
 			.exec(
-				"SELECT id, project_id, doc FROM board_messages WHERE task_state = 'claimed' AND task_lease_until IS NOT NULL AND task_lease_until <= ?",
+				"SELECT id, project_id, doc FROM board_messages INDEXED BY board_messages_task_lease WHERE task_state = 'claimed' AND task_lease_until IS NOT NULL AND task_lease_until <= ?",
 				horizonMs,
 			)
 			.toArray();
@@ -3419,7 +3422,7 @@ export class BoardStore {
 	expireDueLeases(nowMs: number): string[] {
 		const expiredRows = this.sql
 			.exec(
-				"SELECT id, project_id, doc FROM board_messages WHERE task_state = 'claimed' AND task_lease_until IS NOT NULL AND task_lease_until <= ?",
+				"SELECT id, project_id, doc FROM board_messages INDEXED BY board_messages_task_lease WHERE task_state = 'claimed' AND task_lease_until IS NOT NULL AND task_lease_until <= ?",
 				nowMs,
 			)
 			.toArray();
@@ -3637,7 +3640,7 @@ export class BoardStore {
 	tickDueSchedules(nowMs: number): string[] {
 		const dueRows = this.sql
 			.exec(
-				"SELECT id, doc FROM board_schedules WHERE state = 'pending' AND next_at IS NOT NULL AND next_at <= ? ORDER BY next_at ASC, id ASC",
+				"SELECT id, doc FROM board_schedules INDEXED BY board_schedules_due WHERE state = 'pending' AND next_at IS NOT NULL AND next_at <= ? ORDER BY next_at ASC, id ASC",
 				nowMs,
 			)
 			.toArray();
@@ -3865,7 +3868,10 @@ export class BoardStore {
 				const inMap = idMap[extId];
 				if (inMap !== undefined) return Number(inMap);
 				const rows = this.sql
-					.exec("SELECT id FROM board_messages WHERE external_id = ?", extId)
+					.exec(
+						"SELECT id FROM board_messages INDEXED BY board_messages_external_id WHERE external_id IS NOT NULL AND external_id = ?",
+						extId,
+					)
 					.toArray();
 				if (rows.length > 0) {
 					const local = num(rows[0].id);

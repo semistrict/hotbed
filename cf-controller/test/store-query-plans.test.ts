@@ -77,6 +77,56 @@ describe("ControllerStore SQLite query plans and batched review counts", () => {
 					1000,
 				),
 				daemonLogsMaxAt: planOf("SELECT MAX(at) AS last_at FROM daemon_logs"),
+				ciRunsByDelivery: planOf(
+					`SELECT id FROM ci_runs WHERE github_delivery_id = ? AND github_delivery_id != '' LIMIT 1`,
+					"del-1",
+				),
+				ciJobsByCheckRun: planOf(
+					`SELECT id FROM ci_jobs WHERE github_check_run_id = ? AND github_check_run_id != '' LIMIT 1`,
+					"chk-1",
+				),
+				boardTaskLeases: planOf(
+					`SELECT id, project_id, doc FROM board_messages INDEXED BY board_messages_task_lease
+					 WHERE task_state = 'claimed' AND task_lease_until IS NOT NULL AND task_lease_until <= ?`,
+					1000,
+				),
+				boardSchedulesDue: planOf(
+					`SELECT id, doc FROM board_schedules INDEXED BY board_schedules_due
+					 WHERE state = 'pending' AND next_at IS NOT NULL AND next_at <= ? ORDER BY next_at ASC, id ASC`,
+					1000,
+				),
+				boardIdempotency: planOf(
+					`SELECT doc FROM board_messages INDEXED BY board_messages_idempotency
+					 WHERE idempotency_key IS NOT NULL AND idempotency_key = ?`,
+					"k-1",
+				),
+				boardExternalId: planOf(
+					`SELECT id FROM board_messages INDEXED BY board_messages_external_id
+					 WHERE external_id IS NOT NULL AND external_id = ?`,
+					"ext-1",
+				),
+				scheduleRunsLive: planOf(
+					`SELECT id, doc FROM schedule_runs INDEXED BY schedule_runs_live WHERE ended_at IS NULL ORDER BY id`,
+				),
+				activeReviewsByProject: planOf(
+					`SELECT p.name, COUNT(*) AS cnt
+					 FROM projects p
+					 CROSS JOIN reviews r INDEXED BY reviews_project ON r.project_id = p.id
+					 WHERE r.state IN (?, ?)
+					 GROUP BY p.name`,
+					"REVIEW_STATE_REQUESTED",
+					"REVIEW_STATE_IN_PROGRESS",
+				),
+				activeAgentBySlug: planOf(
+					`SELECT a.id FROM persistent_agents a INDEXED BY persistent_agents_active_slug
+					 WHERE a.state = 'PERSISTENT_AGENT_STATE_ACTIVE' AND a.slug = ?`,
+					"hotbed-fixer",
+				),
+				activeAgentByThread: planOf(
+					`SELECT a.id FROM persistent_agents a INDEXED BY persistent_agents_active_t3code_thread
+					 WHERE a.state = 'PERSISTENT_AGENT_STATE_ACTIVE' AND a.t3code_thread_id != '' AND a.t3code_thread_id = ?`,
+					"thread-1",
+				),
 			};
 		});
 
@@ -88,6 +138,16 @@ describe("ControllerStore SQLite query plans and batched review counts", () => {
 		expect(plans.questionsByProject).toContain("questions_project");
 		expect(plans.daemonLogsSummary24h).toContain("daemon_logs_at");
 		expect(plans.daemonLogsMaxAt).toContain("daemon_logs_at");
+		expect(plans.ciRunsByDelivery).toContain("ci_runs_github_delivery");
+		expect(plans.ciJobsByCheckRun).toContain("ci_jobs_github_check_run");
+		expect(plans.boardTaskLeases).toContain("board_messages_task_lease");
+		expect(plans.boardSchedulesDue).toContain("board_schedules_due");
+		expect(plans.boardIdempotency).toContain("board_messages_idempotency");
+		expect(plans.boardExternalId).toContain("board_messages_external_id");
+		expect(plans.scheduleRunsLive).toContain("schedule_runs_live");
+		expect(plans.activeReviewsByProject).toContain("reviews_project");
+		expect(plans.activeAgentBySlug).toContain("persistent_agents_active_slug");
+		expect(plans.activeAgentByThread).toContain("persistent_agents_active_t3code_thread");
 	});
 
 	it("ReviewStore.list batched counts match ReviewStore.get across single- and multi-reviewer reviews", async () => {

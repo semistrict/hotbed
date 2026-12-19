@@ -1065,6 +1065,41 @@ describe("ControllerDO SQLite reads", () => {
 			expect(store.captures.completeByCell(0n, 6001n)).toBe(false);
 		});
 	});
+
+	it("uses partial indexes for CI GitHub delivery and check_run lookups without scanning history", async () => {
+		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName("ci-partial-index-reads");
+		await runInDurableObject(stub, (instance: ControllerDO) => {
+			const { ci } = (instance as unknown as { store: ControllerStore }).store;
+			for (let i = 0; i < 200; i++) {
+				ci.insertRun({
+					id: `run-${i}`,
+					project: "app",
+					workflowName: "CI",
+					workflowYaml: "",
+					status: "completed",
+					createdAt: 1000 + i,
+					githubDeliveryId: i === 150 ? "delivery-target" : "",
+				});
+				ci.upsertJob({
+					id: `run-${i}/job`,
+					runId: `run-${i}`,
+					jobKey: "job",
+					name: "job",
+					status: "completed",
+					conclusion: "success",
+					githubCheckRunId: i === 150 ? "check-target" : "",
+				});
+			}
+		});
+
+		const delivery = await rowsReadBy(stub, ({ ci }) => ci.findRunByDeliveryId("delivery-target"));
+		expect(delivery.result?.id).toBe("run-150");
+		expect(delivery.rowsRead).toBeLessThan(5);
+
+		const checkRun = await rowsReadBy(stub, ({ ci }) => ci.findJobByCheckRunId("check-target"));
+		expect(checkRun.result?.id).toBe("run-150/job");
+		expect(checkRun.rowsRead).toBeLessThan(5);
+	});
 });
 
 function rowsWrittenBy<T>(

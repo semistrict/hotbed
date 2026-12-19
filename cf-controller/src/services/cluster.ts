@@ -1250,7 +1250,7 @@ export function createClusterService(
 			const sessions = ctrl.store.sessions.recent(dayMs, "", "");
 			const scheds = schedules.allSchedules("");
 			const memCounts = ctrl.store.memories.pendingCounts();
-			const projects = projectsWithCounts(ctrl);
+			const projects = projectsWithCounts(ctrl, memCounts);
 
 			const nodes = [];
 			const bases: Base[] = [];

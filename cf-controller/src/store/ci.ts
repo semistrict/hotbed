@@ -4,7 +4,7 @@ import {
 	type CIFailureBridgeNotice,
 } from "../gen/hotbed/v1/hotbed_pb.ts";
 import { num, str } from "../sql-values.ts";
-import { desc, eq, lte, gt, and, asc, inArray, ne, like, or } from "drizzle-orm";
+import { desc, eq, lte, gt, and, asc, inArray, ne, like, or, sql } from "drizzle-orm";
 import {
 	ciAttempts,
 	ciBlobs,
@@ -632,7 +632,7 @@ export class CIStore {
 		return this.sql.db
 			.select()
 			.from(ciRuns)
-			.where(eq(ciRuns.githubDeliveryId, deliveryId))
+			.where(and(eq(ciRuns.githubDeliveryId, deliveryId), sql`${ciRuns.githubDeliveryId} != ''`))
 			.limit(1)
 			.get();
 	}
@@ -659,7 +659,7 @@ export class CIStore {
 		return this.sql.db
 			.select()
 			.from(ciJobs)
-			.where(eq(ciJobs.githubCheckRunId, checkRunId))
+			.where(and(eq(ciJobs.githubCheckRunId, checkRunId), sql`${ciJobs.githubCheckRunId} != ''`))
 			.limit(1)
 			.get();
 	}

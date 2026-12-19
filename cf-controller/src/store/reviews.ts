@@ -379,8 +379,11 @@ export class ReviewStore {
 		const toDecide = new Map<string, number>();
 		for (const r of this.sql
 			.exec(
-				`SELECT p.name, COUNT(*) AS cnt FROM reviews r JOIN projects p ON p.id = r.project_id
-				 WHERE r.state IN (?, ?) GROUP BY p.name`,
+				`SELECT p.name, COUNT(*) AS cnt
+				 FROM projects p
+				 CROSS JOIN reviews r INDEXED BY reviews_project ON r.project_id = p.id
+				 WHERE r.state IN (?, ?)
+				 GROUP BY p.name`,
 				stateName(ReviewState.REQUESTED),
 				stateName(ReviewState.IN_PROGRESS),
 			)

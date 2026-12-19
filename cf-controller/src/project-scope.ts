@@ -14,13 +14,16 @@ import {
 import { canonicalRemote, projectNameFor } from "./gitops.ts";
 
 /** Projects enriched with live session, schedule, question, and review counts. */
-export function projectsWithCounts(ctrl: ControllerContext): Project[] {
+export function projectsWithCounts(
+	ctrl: ControllerContext,
+	precomputedMemCounts?: { total: number; global: number; byProject: Map<string, number> },
+): Project[] {
 	const ps = ctrl.store.projects.list();
 	const live = ctrl.store.sessions.liveByProject();
 	const scheds = ctrl.store.schedules.countByProject();
 	const pendingQuestions = ctrl.store.questions.pendingByProject();
 	const { active, toDecide } = ctrl.store.reviews.counts();
-	const memCounts = ctrl.store.memories.pendingCounts();
+	const memCounts = precomputedMemCounts ?? ctrl.store.memories.pendingCounts();
 	const boardCounts = ctrl.boardCountsFn?.();
 	for (const p of ps) {
 		p.liveSessions = live.get(p.name) ?? 0;

@@ -181,7 +181,9 @@ export class ScheduleStore {
 
 	allLiveRuns(): ScheduledRun[] {
 		return this.sql
-			.exec("SELECT id, doc FROM schedule_runs WHERE ended_at IS NULL ORDER BY id")
+			.exec(
+				"SELECT id, doc FROM schedule_runs INDEXED BY schedule_runs_live WHERE ended_at IS NULL ORDER BY id",
+			)
 			.toArray()
 			.map(runRow);
 	}
