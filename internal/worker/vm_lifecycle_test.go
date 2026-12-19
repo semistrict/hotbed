@@ -1549,10 +1549,13 @@ func TestWarmVMIgnoresSpeculativeReservationWhenActualRAMPlentiful(t *testing.T)
 
 	// Run another workspace's command with a large speculative memory estimate
 	// (140 GiB > 65% of 192 GiB) while actual host RAM remains 26% used.
+	// Size the VMs explicitly (144 GiB + 16 GiB <= 192 GiB) so non-overcommit
+	// hosts (macOS HVF) can run both VMs concurrently.
 	cBig, err := eng.Exec(ctx, &pb.RunCommandRequest{
 		Id: "cmd-big-est", WorkspaceId: "ws-ci",
-		Estimate: &pb.CommandEstimate{MemoryBytes: 140 << 30},
-		Args:     []string{"/bin/sh", "-c", "sleep 60"},
+		VmMemoryBytes: 144 << 30,
+		Estimate:      &pb.CommandEstimate{MemoryBytes: 140 << 30},
+		Args:          []string{"/bin/sh", "-c", "sleep 60"},
 	})
 	if err != nil {
 		t.Fatalf("Exec cBig: %v", err)
@@ -1568,37 +1571,43 @@ func TestWarmVMIgnoresSpeculativeReservationWhenActualRAMPlentiful(t *testing.T)
 	}
 
 	c1, err := eng.Exec(ctx, &pb.RunCommandRequest{
-		Id: "cmd-i1", WorkspaceId: "ws-interactive", Args: []string{"/bin/sh", "-c", "echo ONE"},
+		Id: "cmd-i1", WorkspaceId: "ws-interactive",
+		VmMemoryBytes: 16 << 30,
+		Args:          []string{"/bin/sh", "-c", "echo ONE"},
 	})
 	if err != nil {
 		t.Fatalf("Exec c1: %v", err)
 	}
 	waitForCommandState(t, eng, c1.Id, succeeded)
+	stopsAfter1, bootsAfter1 := counts()
 	eng.step(ctx)
-	if stops, boots := counts(); stops != 0 || boots != 0 {
-		t.Fatalf("after cmd-i1 with high speculative reservation but plentiful actual RAM: stops=%d boots=%d, want 0/0", stops, boots)
+	if stops, boots := counts(); stops != stopsAfter1 || boots != bootsAfter1 {
+		t.Fatalf("after cmd-i1 with high speculative reservation but plentiful actual RAM: stops=%d boots=%d, want %d/%d", stops, boots, stopsAfter1, bootsAfter1)
 	}
 
 	// Consecutive command reuses the warm VM without rebooting.
 	*now = now.Add(10 * time.Second)
 	c2, err := eng.Exec(ctx, &pb.RunCommandRequest{
-		Id: "cmd-i2", WorkspaceId: "ws-interactive", Args: []string{"/bin/sh", "-c", "echo TWO"},
+		Id: "cmd-i2", WorkspaceId: "ws-interactive",
+		VmMemoryBytes: 16 << 30,
+		Args:          []string{"/bin/sh", "-c", "echo TWO"},
 	})
 	if err != nil {
 		t.Fatalf("Exec c2: %v", err)
 	}
 	waitForCommandState(t, eng, c2.Id, succeeded)
 	eng.step(ctx)
-	if stops, boots := counts(); stops != 0 || boots != 0 {
-		t.Fatalf("after cmd-i2 reusing warm VM: stops=%d boots=%d, want 0/0", stops, boots)
+	if stops, boots := counts(); stops != stopsAfter1 || boots != bootsAfter1 {
+		t.Fatalf("after cmd-i2 reusing warm VM: stops=%d boots=%d, want %d/%d", stops, boots, stopsAfter1, bootsAfter1)
 	}
 
 	// As soon as another workspace's command genuinely queues waiting for memory,
 	// the warm VM must retire immediately and report the specific reason.
 	cWait, err := eng.Exec(ctx, &pb.RunCommandRequest{
 		Id: "cmd-waiter", WorkspaceId: "ws-waiter",
-		Estimate: &pb.CommandEstimate{MemoryBytes: 180 << 30},
-		Args:     []string{"/bin/sh", "-c", "echo WAIT"},
+		VmMemoryBytes: 180 << 30,
+		Estimate:      &pb.CommandEstimate{MemoryBytes: 180 << 30},
+		Args:          []string{"/bin/sh", "-c", "echo WAIT"},
 	})
 	if err != nil {
 		t.Fatalf("Exec cWait: %v", err)
@@ -1606,8 +1615,8 @@ func TestWarmVMIgnoresSpeculativeReservationWhenActualRAMPlentiful(t *testing.T)
 	t.Cleanup(func() { _, _ = eng.Stop(context.Background(), cWait.Id, "") })
 	eng.step(ctx)
 	waitForVMRetireIdle(t, eng)
-	if stops, _ := counts(); stops != 1 {
-		t.Fatalf("after memory waiter queued: stops=%d, want 1", stops)
+	if stops, _ := counts(); stops != stopsAfter1+1 {
+		t.Fatalf("after memory waiter queued: stops=%d, want %d", stops, stopsAfter1+1)
 	}
 	eng.mu.Lock()
 	eng.workspaces["ws-interactive"].vmUsed = true
