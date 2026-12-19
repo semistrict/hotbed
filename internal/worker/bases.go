@@ -571,6 +571,10 @@ func freshenScript(repos []*pb.Repo, h heads, had []string, run []*pb.Step) stri
 		fmt.Fprintf(&b, "if ! git cat-file -e %s 2>/dev/null; then printf '::hotbed:: git-phase %%s\\n' %s; git fetch --progress --force origin %s || git fetch --progress --force origin; fi\n", q(h[r.GetId()]+"^{commit}"), q("fetching "+r.GetId()), commit)
 		fmt.Fprintf(&b, "printf '::hotbed:: git-phase %%s\\n' %s\n", q("checking out "+r.GetId()))
 		fmt.Fprintf(&b, "git checkout --progress --detach --force %s\n", commit)
+		// Incremental freshens built on auto-captured workspace bases can inherit
+		// dozens of overlapping sync packfiles and dead sync reflogs. Compact when
+		// packs accumulate so captured/freshened bases stay lean and fast to sync.
+		b.WriteString(`if [ "$(find .git/objects/pack -maxdepth 1 -name '*.pack' 2>/dev/null | wc -l)" -ge 8 ]; then git update-ref -d refs/hotbed/sync 2>/dev/null || true; git update-ref -d refs/hotbed/base 2>/dev/null || true; git reflog expire --expire=now --expire-unreachable=now --all 2>/dev/null || true; git gc --prune=now --quiet 2>/dev/null || true; fi` + "\n")
 		fmt.Fprintf(&b, "if [ -f .gitmodules ]; then printf '::hotbed:: git-phase %%s\\n' %s; git submodule update --progress --init --recursive --force --filter=blob:none --jobs=8; fi\n", q("updating submodules of "+r.GetId()))
 		// A workspace's own toolchain home starts empty; give rustup a default
 		// when the repo does not pin one.

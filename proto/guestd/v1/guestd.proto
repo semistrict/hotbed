@@ -260,6 +260,14 @@ message SyncResponse {
   bool mutated = 3;
   bool rolled_back = 4;
   string rollback_error = 5;
+  int64 stream_ms = 6;
+  int64 unbundle_ms = 7;
+  int64 checkout_ms = 8;
+  int64 submodules_ms = 9;
+  int64 diff_ms = 10;
+  int64 compact_ms = 11;
+  int32 packs_before = 12;
+  int32 packs_after = 13;
 }
 
 message RepoBase {

@@ -1389,6 +1389,14 @@ type SyncResponse struct {
 	Mutated       bool                   `protobuf:"varint,3,opt,name=mutated,proto3" json:"mutated,omitempty"`
 	RolledBack    bool                   `protobuf:"varint,4,opt,name=rolled_back,json=rolledBack,proto3" json:"rolled_back,omitempty"`
 	RollbackError string                 `protobuf:"bytes,5,opt,name=rollback_error,json=rollbackError,proto3" json:"rollback_error,omitempty"`
+	StreamMs      int64                  `protobuf:"varint,6,opt,name=stream_ms,json=streamMs,proto3" json:"stream_ms,omitempty"`
+	UnbundleMs    int64                  `protobuf:"varint,7,opt,name=unbundle_ms,json=unbundleMs,proto3" json:"unbundle_ms,omitempty"`
+	CheckoutMs    int64                  `protobuf:"varint,8,opt,name=checkout_ms,json=checkoutMs,proto3" json:"checkout_ms,omitempty"`
+	SubmodulesMs  int64                  `protobuf:"varint,9,opt,name=submodules_ms,json=submodulesMs,proto3" json:"submodules_ms,omitempty"`
+	DiffMs        int64                  `protobuf:"varint,10,opt,name=diff_ms,json=diffMs,proto3" json:"diff_ms,omitempty"`
+	CompactMs     int64                  `protobuf:"varint,11,opt,name=compact_ms,json=compactMs,proto3" json:"compact_ms,omitempty"`
+	PacksBefore   int32                  `protobuf:"varint,12,opt,name=packs_before,json=packsBefore,proto3" json:"packs_before,omitempty"`
+	PacksAfter    int32                  `protobuf:"varint,13,opt,name=packs_after,json=packsAfter,proto3" json:"packs_after,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1456,6 +1464,62 @@ func (x *SyncResponse) GetRollbackError() string {
 		return x.RollbackError
 	}
 	return ""
+}
+
+func (x *SyncResponse) GetStreamMs() int64 {
+	if x != nil {
+		return x.StreamMs
+	}
+	return 0
+}
+
+func (x *SyncResponse) GetUnbundleMs() int64 {
+	if x != nil {
+		return x.UnbundleMs
+	}
+	return 0
+}
+
+func (x *SyncResponse) GetCheckoutMs() int64 {
+	if x != nil {
+		return x.CheckoutMs
+	}
+	return 0
+}
+
+func (x *SyncResponse) GetSubmodulesMs() int64 {
+	if x != nil {
+		return x.SubmodulesMs
+	}
+	return 0
+}
+
+func (x *SyncResponse) GetDiffMs() int64 {
+	if x != nil {
+		return x.DiffMs
+	}
+	return 0
+}
+
+func (x *SyncResponse) GetCompactMs() int64 {
+	if x != nil {
+		return x.CompactMs
+	}
+	return 0
+}
+
+func (x *SyncResponse) GetPacksBefore() int32 {
+	if x != nil {
+		return x.PacksBefore
+	}
+	return 0
+}
+
+func (x *SyncResponse) GetPacksAfter() int32 {
+	if x != nil {
+		return x.PacksAfter
+	}
+	return 0
 }
 
 type RepoBase struct {
@@ -2277,14 +2341,27 @@ const file_guestd_v1_guestd_proto_rawDesc = "" +
 	"\vSyncRequest\x12/\n" +
 	"\x06header\x18\x01 \x01(\v2\x15.guestd.v1.SyncHeaderH\x00R\x06header\x12\x16\n" +
 	"\x05chunk\x18\x02 \x01(\fH\x00R\x05chunkB\x05\n" +
-	"\x03msg\"\xab\x01\n" +
+	"\x03msg\"\xab\x03\n" +
 	"\fSyncResponse\x12#\n" +
 	"\rfiles_changed\x18\x01 \x01(\x05R\ffilesChanged\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\tR\x05error\x12\x18\n" +
 	"\amutated\x18\x03 \x01(\bR\amutated\x12\x1f\n" +
 	"\vrolled_back\x18\x04 \x01(\bR\n" +
 	"rolledBack\x12%\n" +
-	"\x0erollback_error\x18\x05 \x01(\tR\rrollbackError\"?\n" +
+	"\x0erollback_error\x18\x05 \x01(\tR\rrollbackError\x12\x1b\n" +
+	"\tstream_ms\x18\x06 \x01(\x03R\bstreamMs\x12\x1f\n" +
+	"\vunbundle_ms\x18\a \x01(\x03R\n" +
+	"unbundleMs\x12\x1f\n" +
+	"\vcheckout_ms\x18\b \x01(\x03R\n" +
+	"checkoutMs\x12#\n" +
+	"\rsubmodules_ms\x18\t \x01(\x03R\fsubmodulesMs\x12\x17\n" +
+	"\adiff_ms\x18\n" +
+	" \x01(\x03R\x06diffMs\x12\x1d\n" +
+	"\n" +
+	"compact_ms\x18\v \x01(\x03R\tcompactMs\x12!\n" +
+	"\fpacks_before\x18\f \x01(\x05R\vpacksBefore\x12\x1f\n" +
+	"\vpacks_after\x18\r \x01(\x05R\n" +
+	"packsAfter\"?\n" +
 	"\bRepoBase\x12\x12\n" +
 	"\x04repo\x18\x01 \x01(\tR\x04repo\x12\x1f\n" +
 	"\vbase_commit\x18\x02 \x01(\tR\n" +

@@ -401,9 +401,29 @@ func (c *Client) StreamLogs(ctx context.Context, id string, offset int64, follow
 	}
 }
 
+// SyncTimings holds the guest-reported breakdown of a single ApplySync RPC.
+type SyncTimings struct {
+	Stream      time.Duration
+	Unbundle    time.Duration
+	Checkout    time.Duration
+	Submodules  time.Duration
+	Diff        time.Duration
+	Compact     time.Duration
+	PacksBefore int
+	PacksAfter  int
+}
+
 // ApplySync streams mainBundlePath and submodule bundles to the guest and runs
 // gitops.Apply inside /work/<repo>.
 func (c *Client) ApplySync(ctx context.Context, repo, mainBundlePath, commit, base string, subs []gitops.SubCheckout, env []string, uid, gid int) (int, error) {
+	changed, _, err := c.ApplySyncWithTimings(ctx, repo, mainBundlePath, commit, base, subs, env, uid, gid)
+	return changed, err
+}
+
+// ApplySyncWithTimings is ApplySync, also returning guest-side sub-phase
+// timings and packfile counts.
+func (c *Client) ApplySyncWithTimings(ctx context.Context, repo, mainBundlePath, commit, base string, subs []gitops.SubCheckout, env []string, uid, gid int) (int, SyncTimings, error) {
+	var timings SyncTimings
 	header := &guestdv1.SyncHeader{
 		Repo:   repo,
 		Commit: commit,
@@ -422,7 +442,7 @@ func (c *Client) ApplySync(ctx context.Context, repo, mainBundlePath, commit, ba
 		if s.Bundle != "" {
 			st, err := os.Stat(s.Bundle)
 			if err != nil {
-				return 0, err
+				return 0, timings, err
 			}
 			sm.BundleBytes = st.Size()
 			subFiles = append(subFiles, subFile{path: s.Bundle, size: st.Size()})
@@ -432,19 +452,19 @@ func (c *Client) ApplySync(ctx context.Context, repo, mainBundlePath, commit, ba
 
 	mainFile, err := os.Open(mainBundlePath)
 	if err != nil {
-		return 0, err
+		return 0, timings, err
 	}
 	defer mainFile.Close()
 
 	stream, err := c.rpc.Sync(ctx)
 	if err != nil {
-		return 0, err
+		return 0, timings, err
 	}
 	if err := stream.Send(&guestdv1.SyncRequest{
 		Msg: &guestdv1.SyncRequest_Header{Header: header},
 	}); err != nil {
 		_, cerr := stream.CloseAndReceive()
-		return 0, errors.Join(err, cerr)
+		return 0, timings, errors.Join(err, cerr)
 	}
 
 	buf := make([]byte, syncChunkBytes)
@@ -501,22 +521,32 @@ sendLoop:
 
 	sr, err := stream.CloseAndReceive()
 	if localErr != nil {
-		return 0, localErr
+		return 0, timings, localErr
 	}
 	if err != nil {
-		return 0, err
+		return 0, timings, err
+	}
+	timings = SyncTimings{
+		Stream:      time.Duration(sr.StreamMs) * time.Millisecond,
+		Unbundle:    time.Duration(sr.UnbundleMs) * time.Millisecond,
+		Checkout:    time.Duration(sr.CheckoutMs) * time.Millisecond,
+		Submodules:  time.Duration(sr.SubmodulesMs) * time.Millisecond,
+		Diff:        time.Duration(sr.DiffMs) * time.Millisecond,
+		Compact:     time.Duration(sr.CompactMs) * time.Millisecond,
+		PacksBefore: int(sr.PacksBefore),
+		PacksAfter:  int(sr.PacksAfter),
 	}
 	if sr.Error == "" {
-		return int(sr.FilesChanged), nil
+		return int(sr.FilesChanged), timings, nil
 	}
 	if !sr.Mutated {
-		return 0, errors.New(sr.Error)
+		return 0, timings, errors.New(sr.Error)
 	}
 	ae := &gitops.ApplyError{Err: errors.New(sr.Error), Mutated: true, RolledBack: sr.RolledBack}
 	if sr.RollbackError != "" {
 		ae.RollbackErr = errors.New(sr.RollbackError)
 	}
-	return 0, ae
+	return 0, timings, ae
 }
 
 // ListFiles lists tracked files across the given repos in the guest.

@@ -70,8 +70,16 @@ type CommandStatus struct {
 // SyncTimings records optional sub-phase durations for ApplySync so slow
 // workspace sync warnings distinguish cold VM boots from guest-side git apply.
 type SyncTimings struct {
-	VMBoot     time.Duration
-	GuestApply time.Duration
+	VMBoot          time.Duration
+	GuestApply      time.Duration
+	GuestStream     time.Duration
+	GuestUnbundle   time.Duration
+	GuestCheckout   time.Duration
+	GuestSubmodules time.Duration
+	GuestDiff       time.Duration
+	GuestCompact    time.Duration
+	PacksBefore     int
+	PacksAfter      int
 }
 
 // SyncSpec carries local bundle files to apply inside a workspace repo.

@@ -77,6 +77,7 @@ func TestFreshenScriptChecksOutEveryRepoInWork(t *testing.T) {
 		"mkdir -p '/work'\nrm -rf '/work/gone'\n",
 		"cd '/work'\nif [ ! -d 'app'/.git ]; then printf '::hotbed:: git-phase %s\\n' 'cloning app'; git clone --progress --filter=blob:none --no-checkout -- 'https://example.com/app.git' 'app'; fi\ncd 'app'\n",
 		"git checkout --progress --detach --force 'a1'\n",
+		"git gc --prune=now --quiet",
 		"git submodule update --progress --init --recursive --force --filter=blob:none --jobs=8",
 		"cd '/work'\nif [ ! -d 'lib'/.git ]; then printf '::hotbed:: git-phase %s\\n' 'cloning lib'; git clone --progress --filter=blob:none --no-checkout -- 'https://example.com/lib.git' 'lib'; fi\ncd 'lib'\n",
 		"git checkout --progress --detach --force 'l1'\n",

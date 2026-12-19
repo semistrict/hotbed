@@ -898,3 +898,100 @@ func TestTreeObjectsStreamsArbitraryPathLengths(t *testing.T) {
 		})
 	}
 }
+
+func TestApplyCompactsAccumulatedPacksOnOfflinePartialClone(t *testing.T) {
+	prevThreshold := CompactPackThreshold
+	CompactPackThreshold = 4
+	t.Cleanup(func() { CompactPackThreshold = prevThreshold })
+
+	origin := filepath.Join(t.TempDir(), "origin.git")
+	git(t, "", "init", "--bare", "-q", "-b", "main", origin)
+	git(t, origin, "config", "uploadpack.allowFilter", "true")
+	git(t, origin, "config", "uploadpack.allowAnySHA1InWant", "true")
+
+	seed := t.TempDir()
+	git(t, "", "clone", "-q", origin, seed)
+	write(t, filepath.Join(seed, "a.txt"), "v1\n")
+	write(t, filepath.Join(seed, "old.txt"), "older blob\n")
+	git(t, seed, "add", ".")
+	git(t, seed, "commit", "-q", "-m", "initial")
+	write(t, filepath.Join(seed, "a.txt"), "v2\n")
+	if err := os.Remove(filepath.Join(seed, "old.txt")); err != nil {
+		t.Fatal(err)
+	}
+	git(t, seed, "add", "-A")
+	git(t, seed, "commit", "-q", "-m", "base")
+	base := git(t, seed, "rev-parse", "HEAD")
+	git(t, seed, "push", "-q", "origin", "main")
+
+	agent := t.TempDir()
+	git(t, "", "clone", "-q", origin, agent)
+	ws := t.TempDir()
+	git(t, "", "clone", "-q", "--filter=blob:none", "file://"+origin, ws)
+	// Disconnect origin so any lazy promisor fetch during Apply or git gc fails hard.
+	if err := os.RemoveAll(origin); err != nil {
+		t.Fatal(err)
+	}
+	wsGit := Git{Dir: ws, Env: append(slices.Clone(identity), "GIT_TERMINAL_PROMPT=0")}
+	headLogPath := filepath.Join(ws, ".git", "logs", "HEAD")
+	headLogBefore, _ := os.ReadFile(headLogPath)
+
+	var compacted bool
+	for i := 1; i <= 5; i++ {
+		write(t, filepath.Join(agent, "a.txt"), fmt.Sprintf("iter-%d\n", i))
+		snap, err := Snapshot(t.Context(), agent)
+		if err != nil {
+			t.Fatalf("iter %d Snapshot: %v", i, err)
+		}
+		var b bytes.Buffer
+		if _, err := Bundle(t.Context(), snap, base, &b); err != nil {
+			t.Fatalf("iter %d Bundle: %v", i, err)
+		}
+		bundlePath := filepath.Join(t.TempDir(), fmt.Sprintf("sync-%d.bundle", i))
+		if err := os.WriteFile(bundlePath, b.Bytes(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		changed, timings, err := ApplyWithTimings(t.Context(), wsGit, bundlePath, snap.Commit, base, nil)
+		if err != nil {
+			t.Fatalf("iter %d ApplyWithTimings: %v", i, err)
+		}
+		if changed != 1 {
+			t.Fatalf("iter %d FilesChanged = %d, want 1", i, changed)
+		}
+		if timings.Compact > 0 {
+			compacted = true
+			if timings.PacksAfter > 2 {
+				t.Fatalf("iter %d PacksAfter = %d after compaction, want <= 2", i, timings.PacksAfter)
+			}
+		}
+	}
+	if !compacted {
+		t.Fatalf("expected packfile compaction to trigger within 5 syncs (threshold=%d)", CompactPackThreshold)
+	}
+	// Compaction must expire reflogs and remove empty .git/logs/HEAD so
+	// subsequent sync checkouts do not recreate/append sync reflog entries.
+	headLogAfter, _ := os.ReadFile(headLogPath)
+	if len(headLogAfter) != 0 {
+		t.Fatalf(".git/logs/HEAD has %d bytes after compaction+sync (was %d), want 0:\n%s", len(headLogAfter), len(headLogBefore), headLogAfter)
+	}
+	// Base commit must remain pinned and usable for subsequent offline bundles.
+	if got := git(t, ws, "rev-parse", "--verify", "--quiet", BaseRef); got != base {
+		t.Fatalf("%s = %q, want %s", BaseRef, got, base)
+	}
+	write(t, filepath.Join(agent, "a.txt"), "after-gc\n")
+	snap, err := Snapshot(t.Context(), agent)
+	if err != nil {
+		t.Fatalf("post-gc Snapshot: %v", err)
+	}
+	var b bytes.Buffer
+	if _, err := Bundle(t.Context(), snap, base, &b); err != nil {
+		t.Fatalf("post-gc Bundle: %v", err)
+	}
+	bundlePath := filepath.Join(t.TempDir(), "post-gc.bundle")
+	if err := os.WriteFile(bundlePath, b.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := ApplyWithTimings(t.Context(), wsGit, bundlePath, snap.Commit, base, nil); err != nil {
+		t.Fatalf("post-gc ApplyWithTimings on offline partial clone failed: %v", err)
+	}
+}

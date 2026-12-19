@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"syscall"
+	"time"
 
 	"connectrpc.com/connect/v2"
 
@@ -58,6 +59,7 @@ func (r *syncChunkReader) Read(p []byte) (int, error) {
 }
 
 func (s *Server) Sync(ctx context.Context, stream guestdv1connect.GuestServiceSyncServerStream) (*guestdv1.SyncResponse, error) {
+	streamStart := time.Now()
 	first, err := stream.Receive()
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, "read sync header: "+err.Error())
@@ -171,8 +173,19 @@ func (s *Server) Sync(ctx context.Context, stream guestdv1connect.GuestServiceSy
 		}
 	}
 
-	changed, applyErr := gitops.Apply(ctx, g, mainBundle, meta.Commit, meta.Base, subs)
-	resp := &guestdv1.SyncResponse{FilesChanged: int32(changed)}
+	streamMs := time.Since(streamStart).Milliseconds()
+	changed, timings, applyErr := gitops.ApplyWithTimings(ctx, g, mainBundle, meta.Commit, meta.Base, subs)
+	resp := &guestdv1.SyncResponse{
+		FilesChanged: int32(changed),
+		StreamMs:     streamMs,
+		UnbundleMs:   timings.Unbundle.Milliseconds(),
+		CheckoutMs:   timings.Checkout.Milliseconds(),
+		SubmodulesMs: timings.Submodules.Milliseconds(),
+		DiffMs:       timings.Diff.Milliseconds(),
+		CompactMs:    timings.Compact.Milliseconds(),
+		PacksBefore:  int32(timings.PacksBefore),
+		PacksAfter:   int32(timings.PacksAfter),
+	}
 	if applyErr != nil {
 		var ae *gitops.ApplyError
 		if errors.As(applyErr, &ae) {

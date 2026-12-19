@@ -443,6 +443,27 @@ var identity = []string{
 // SyncRef is the ref a bundle carries a snapshot under.
 const SyncRef = "refs/hotbed/sync"
 
+// BaseRef pins the workspace's base commit during automatic packfile
+// compaction so git gc never prunes bundle prerequisites.
+const BaseRef = "refs/hotbed/base"
+
+// CompactPackThreshold is the number of non-promisor packfiles in
+// .git/objects/pack at which Apply runs git gc to consolidate accumulated
+// sync packs (each `git bundle unbundle` creates one new packfile).
+// Overridden in tests.
+var CompactPackThreshold = 16
+
+// ApplyTimings records sub-phase durations and packfile counts for ApplyWithTimings.
+type ApplyTimings struct {
+	Unbundle    time.Duration
+	Checkout    time.Duration
+	Submodules  time.Duration
+	Diff        time.Duration
+	Compact     time.Duration
+	PacksBefore int
+	PacksAfter  int
+}
+
 // SubBundle carries a submodule's snapshot that the workspace could not get
 // otherwise.
 type SubBundle struct {
@@ -1138,58 +1159,69 @@ func (e *ApplyError) Unwrap() error { return e.Err }
 // checkout and its submodules to the previous HEAD and returns an *ApplyError
 // reporting whether rollback succeeded or the checkout remains inconsistent.
 func Apply(ctx context.Context, g Git, bundle, commit, base string, subs []SubCheckout) (int, error) {
+	changed, _, err := ApplyWithTimings(ctx, g, bundle, commit, base, subs)
+	return changed, err
+}
+
+// ApplyWithTimings is Apply, also returning per-phase timings and packfile counts.
+func ApplyWithTimings(ctx context.Context, g Git, bundle, commit, base string, subs []SubCheckout) (int, ApplyTimings, error) {
+	var timings ApplyTimings
 	if err := ValidateSHA(commit); err != nil {
-		return 0, fmt.Errorf("invalid commit: %w", err)
+		return 0, timings, fmt.Errorf("invalid commit: %w", err)
 	}
 	if base != "" {
 		if err := ValidateSHA(base); err != nil {
-			return 0, fmt.Errorf("invalid base: %w", err)
+			return 0, timings, fmt.Errorf("invalid base: %w", err)
 		}
 	}
 	if err := validateBundlePath(bundle); err != nil {
-		return 0, fmt.Errorf("invalid bundle: %w", err)
+		return 0, timings, fmt.Errorf("invalid bundle: %w", err)
 	}
 	for _, s := range subs {
 		if !filepath.IsLocal(filepath.FromSlash(s.Path)) {
-			return 0, fmt.Errorf("submodule path %q is outside the checkout", s.Path)
+			return 0, timings, fmt.Errorf("submodule path %q is outside the checkout", s.Path)
 		}
 		if err := ValidateSHA(s.Commit); err != nil {
-			return 0, fmt.Errorf("submodule %s: invalid commit: %w", s.Path, err)
+			return 0, timings, fmt.Errorf("submodule %s: invalid commit: %w", s.Path, err)
 		}
 		if err := validateBundlePath(s.Bundle); err != nil {
-			return 0, fmt.Errorf("submodule %s: invalid bundle: %w", s.Path, err)
+			return 0, timings, fmt.Errorf("submodule %s: invalid bundle: %w", s.Path, err)
 		}
 	}
 	// A fresh workspace starting from the bare OS base image has no repo
 	// directory yet; initialize it so the first sync populates /work/<repo>.
 	if _, err := os.Stat(filepath.Join(g.Dir, ".git")); errors.Is(err, os.ErrNotExist) {
 		if err := os.MkdirAll(g.Dir, 0o755); err != nil {
-			return 0, fmt.Errorf("create checkout dir %s: %w", g.Dir, err)
+			return 0, timings, fmt.Errorf("create checkout dir %s: %w", g.Dir, err)
 		}
 		if _, err := g.Run(ctx, "init", "--quiet"); err != nil {
-			return 0, fmt.Errorf("init checkout %s: %w", g.Dir, err)
+			return 0, timings, fmt.Errorf("init checkout %s: %w", g.Dir, err)
 		}
 	}
 	// Sync is serialized per workspace with no active commands, so any leftover
 	// git lock files (e.g. .git/index.lock from a previously timed-out or
 	// cancelled Sync whose git child was SIGKILLed) are stale and would wedge
 	// every subsequent run in this workspace.
-	clearStaleGitLocks(ctx, g)
+	gitDir := clearStaleGitLocks(ctx, g)
+	timings.PacksBefore, _ = countPackFiles(gitDir)
 
 	prevHead, _ := g.Run(ctx, "rev-parse", "--verify", "--quiet", "HEAD")
 
 	// Fetch the top-level bundle and confirm its SyncRef resolves to commit
 	// before mutating the checkout or any submodules.
+	unbundleStart := time.Now()
 	if err := fetchBundleCommit(ctx, g, bundle, commit); err != nil {
-		return 0, err
+		timings.Unbundle = time.Since(unbundleStart)
+		return 0, timings, err
 	}
+	timings.Unbundle = time.Since(unbundleStart)
 
-	failAfterMutation := func(err error) (int, error) {
+	failAfterMutation := func(err error) (int, ApplyTimings, error) {
 		rbErr := rollbackApply(ctx, g, prevHead)
 		if errors.Is(err, errSubmoduleCleanup) {
 			rbErr = errors.Join(rbErr, errors.New("failed submodule cleanup did not complete"))
 		}
-		return 0, &ApplyError{
+		return 0, timings, &ApplyError{
 			Err:         err,
 			Mutated:     true,
 			RolledBack:  rbErr == nil,
@@ -1197,9 +1229,14 @@ func Apply(ctx context.Context, g Git, bundle, commit, base string, subs []SubCh
 		}
 	}
 
+	checkoutStart := time.Now()
 	if err := checkoutFetched(ctx, g, commit); err != nil {
+		timings.Checkout = time.Since(checkoutStart)
 		return failAfterMutation(err)
 	}
+	timings.Checkout = time.Since(checkoutStart)
+
+	subStart := time.Now()
 	var done []string
 	for _, s := range subs {
 		parent := ""
@@ -1215,13 +1252,18 @@ func Apply(ctx context.Context, g Git, bundle, commit, base string, subs []SubCh
 		pg := g
 		pg.Dir = filepath.Join(g.Dir, filepath.FromSlash(parent))
 		if err := checkoutSub(ctx, pg, rel, s); err != nil {
+			timings.Submodules = time.Since(subStart)
 			return failAfterMutation(fmt.Errorf("submodule %s: %w", s.Path, err))
 		}
 		done = append(done, s.Path)
 	}
 	if err := updateSubmodules(ctx, g); err != nil {
+		timings.Submodules = time.Since(subStart)
 		return failAfterMutation(err)
 	}
+	timings.Submodules = time.Since(subStart)
+
+	diffStart := time.Now()
 	diffFrom := ""
 	switch {
 	case base != "" && hasCommit(ctx, g, base):
@@ -1236,10 +1278,20 @@ func Apply(ctx context.Context, g Git, bundle, commit, base string, subs []SubCh
 	} else {
 		names, err = g.Lines(ctx, "ls-tree", "-r", "--name-only", commit, "--")
 	}
+	timings.Diff = time.Since(diffStart)
 	if err != nil {
 		return failAfterMutation(err)
 	}
-	return len(names), nil
+
+	compactStart := time.Now()
+	totalPacks, nonPromisorPacks := countPackFiles(gitDir)
+	if threshold := CompactPackThreshold; threshold > 0 && nonPromisorPacks >= threshold {
+		compactRepoPacks(ctx, g, gitDir, base)
+		totalPacks, _ = countPackFiles(gitDir)
+		timings.Compact = time.Since(compactStart)
+	}
+	timings.PacksAfter = totalPacks
+	return len(names), timings, nil
 }
 
 // updateSubmodules brings any uninitialized or out-of-step submodules to the
@@ -1331,7 +1383,7 @@ func rollbackApply(ctx context.Context, g Git, prevHead string) error {
 			return fmt.Errorf("refresh index: %w", err)
 		}
 	}
-	if _, err := g.Run(rbCtx, "checkout", "--quiet", "--detach", "--force", prevHead, "--"); err != nil {
+	if _, err := g.Run(rbCtx, "-c", "core.logAllRefUpdates=false", "checkout", "--quiet", "--detach", "--force", prevHead, "--"); err != nil {
 		return fmt.Errorf("checkout previous HEAD: %w", err)
 	}
 	if _, err := g.Run(rbCtx, "submodule", "sync", "--quiet", "--recursive"); err != nil {
@@ -1373,10 +1425,11 @@ var staleGitLockNames = map[string]bool{
 }
 
 // clearStaleGitLocks removes leftover git lock files in g's gitdir (and any
-// submodule gitdirs under its modules/ tree). Best-effort: Sync is serialized
-// per workspace with no active commands, so any lock file present when Apply
-// begins or rolls back belongs to an aborted prior git process.
-func clearStaleGitLocks(ctx context.Context, g Git) {
+// submodule gitdirs under its modules/ tree) and returns g's resolved gitdir.
+// Best-effort: Sync is serialized per workspace with no active commands, so any
+// lock file present when Apply begins or rolls back belongs to an aborted prior
+// git process.
+func clearStaleGitLocks(ctx context.Context, g Git) string {
 	var gitDir string
 	dotGit := filepath.Join(g.Dir, ".git")
 	if fi, err := os.Lstat(dotGit); err == nil && fi.IsDir() {
@@ -1385,13 +1438,13 @@ func clearStaleGitLocks(ctx context.Context, g Git) {
 		var rerr error
 		gitDir, rerr = g.Run(ctx, "rev-parse", "--absolute-git-dir")
 		if rerr != nil || gitDir == "" {
-			return
+			return ""
 		}
 	}
 	removeGitDirLocks(gitDir)
 	modulesDir := filepath.Join(gitDir, "modules")
 	if fi, err := os.Lstat(modulesDir); err != nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
-		return
+		return gitDir
 	}
 	_ = filepath.WalkDir(modulesDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -1411,13 +1464,15 @@ func clearStaleGitLocks(ctx context.Context, g Git) {
 			}
 			return nil
 		}
-		if staleGitLockNames[d.Name()] || strings.HasSuffix(filepath.ToSlash(path), "/"+SyncRef+".lock") {
+		slash := filepath.ToSlash(path)
+		if staleGitLockNames[d.Name()] || strings.HasSuffix(slash, "/"+SyncRef+".lock") || strings.HasSuffix(slash, "/"+BaseRef+".lock") {
 			_ = os.Remove(path)
-		} else if strings.HasSuffix(filepath.ToSlash(path), "/"+SyncRef) {
+		} else if strings.HasSuffix(slash, "/"+SyncRef) || strings.HasSuffix(slash, "/"+BaseRef) {
 			removeBrokenLooseRef(path)
 		}
 		return nil
 	})
+	return gitDir
 }
 
 func removeGitDirLocks(gitDir string) {
@@ -1427,11 +1482,70 @@ func removeGitDirLocks(gitDir string) {
 			_ = os.Remove(p)
 		}
 	}
-	syncLock := filepath.Join(gitDir, filepath.FromSlash(SyncRef)+".lock")
-	if fi, err := os.Lstat(syncLock); err == nil && fi.Mode().IsRegular() {
-		_ = os.Remove(syncLock)
+	for _, ref := range []string{SyncRef, BaseRef} {
+		refLock := filepath.Join(gitDir, filepath.FromSlash(ref)+".lock")
+		if fi, err := os.Lstat(refLock); err == nil && fi.Mode().IsRegular() {
+			_ = os.Remove(refLock)
+		}
+		removeBrokenLooseRef(filepath.Join(gitDir, filepath.FromSlash(ref)))
 	}
-	removeBrokenLooseRef(filepath.Join(gitDir, filepath.FromSlash(SyncRef)))
+}
+
+// countPackFiles counts total .pack files and non-promisor .pack files in
+// gitDir/objects/pack. Returns (0, 0) when gitDir is empty or unreadable.
+func countPackFiles(gitDir string) (total, nonPromisor int) {
+	if gitDir == "" {
+		return 0, 0
+	}
+	entries, err := os.ReadDir(filepath.Join(gitDir, "objects", "pack"))
+	if err != nil {
+		return 0, 0
+	}
+	promisor := make(map[string]struct{})
+	var packs []string
+	for _, e := range entries {
+		name := e.Name()
+		if stem, ok := strings.CutSuffix(name, ".promisor"); ok {
+			promisor[stem] = struct{}{}
+		} else if stem, ok := strings.CutSuffix(name, ".pack"); ok {
+			packs = append(packs, stem)
+		}
+	}
+	for _, stem := range packs {
+		total++
+		if _, ok := promisor[stem]; !ok {
+			nonPromisor++
+		}
+	}
+	return total, nonPromisor
+}
+
+// compactRepoPacks consolidates accumulated sync packfiles and prunes dead
+// sync snapshots so auto-captured bases do not accumulate dozens of overlapping
+// packs over time. Best-effort: never fails Apply.
+//
+// When base is present in the repo, it is pinned under BaseRef first so
+// `git gc --prune=now` never prunes a bundle prerequisite that future syncs
+// depend on. Git's gc passes `--exclude-promisor-objects` automatically, so
+// partial clones (`--filter=blob:none`) compact strictly offline without
+// fetching missing blobs.
+func compactRepoPacks(ctx context.Context, g Git, gitDir, base string) {
+	if base != "" && hasCommit(ctx, g, base) {
+		_, _ = g.Run(ctx, "-c", "core.logAllRefUpdates=false", "update-ref", "--", BaseRef, base)
+	}
+	// Expire both reachable and unreachable reflog entries (the default
+	// --expire-unreachable is 30 days, which would keep dead sync snapshots
+	// pinned across gc).
+	_, _ = g.Run(ctx, "reflog", "expire", "--expire=now", "--expire-unreachable=now", "--all")
+	_, _ = g.Run(ctx, "gc", "--prune=now", "--quiet")
+	// Remove an empty HEAD reflog file so future sync checkouts running with
+	// core.logAllRefUpdates=false do not keep appending to an existing file.
+	if gitDir != "" {
+		headLog := filepath.Join(gitDir, "logs", "HEAD")
+		if fi, err := os.Lstat(headLog); err == nil && fi.Mode().IsRegular() && fi.Size() == 0 {
+			_ = os.Remove(headLog)
+		}
+	}
 }
 
 // removeBrokenLooseRef removes a loose ref file (such as refs/hotbed/sync) if
@@ -1521,7 +1635,7 @@ func fetchBundleCommit(ctx context.Context, g Git, bundle, commit string) error 
 	if !strings.EqualFold(got, commit) {
 		return fmt.Errorf("bundle %s carries commit %s for %s, want %s", bundle, got, SyncRef, commit)
 	}
-	if _, err := g.Run(ctx, "update-ref", "--", SyncRef, got); err != nil {
+	if _, err := g.Run(ctx, "-c", "core.logAllRefUpdates=false", "update-ref", "--", SyncRef, got); err != nil {
 		return err
 	}
 	return nil
@@ -1545,7 +1659,7 @@ func checkoutFetched(ctx context.Context, g Git, commit string) error {
 			return err
 		}
 	}
-	_, err := g.Run(ctx, "checkout", "--quiet", "--detach", "--force", commit, "--")
+	_, err := g.Run(ctx, "-c", "core.logAllRefUpdates=false", "checkout", "--quiet", "--detach", "--force", commit, "--")
 	return err
 }
 
