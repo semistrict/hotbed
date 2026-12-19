@@ -94,7 +94,7 @@ func (e *Engine) restartHoldLocked() restartHold {
 		if w.capturing {
 			h.captures++
 		}
-		if ws := w.ws(); ws.State != released && ws.State != failedWS && isSyncInProgress(ws.Reason) {
+		if ws := w.ws(); ws.State != released && ws.State != failedWS && w.isSyncingLocked() {
 			h.syncs++
 		}
 	}

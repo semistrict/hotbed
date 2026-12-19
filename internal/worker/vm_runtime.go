@@ -63,7 +63,7 @@ func (e *Engine) isVMQuiescent(wsID string) bool {
 func vmWorkspaceSettled(w *workspace) bool {
 	ws := w.ws()
 	preparingDisk := ws.State == preparing && w.rec.SetupCommand == ""
-	return !w.releasing && !w.forking && !w.capturing && !w.snapshotting && !w.migrating && !preparingDisk && ws.State != failedWS && ws.State != released && !isSyncInProgress(ws.Reason)
+	return !w.releasing && !w.forking && !w.capturing && !w.snapshotting && !w.migrating && !preparingDisk && ws.State != failedWS && ws.State != released && !w.isSyncingLocked()
 }
 
 // shellOpenLocked reports whether an interactive shell is open in wsID.

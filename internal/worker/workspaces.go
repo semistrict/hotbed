@@ -669,6 +669,13 @@ func syncInProgressReason(repo string) string { return syncInProgressPrefix + re
 
 func isSyncInProgress(reason string) bool { return strings.HasPrefix(reason, syncInProgressPrefix) }
 
+// isSyncingLocked reports whether a Sync RPC is currently in flight on w
+// (including bundle streaming and capture wait) or a persisted sync-apply
+// marker is active on w. Call with e.mu held.
+func (w *workspace) isSyncingLocked() bool {
+	return w.syncing || isSyncInProgress(w.ws().Reason)
+}
+
 func syncInProgressRepo(reason string) string {
 	return strings.TrimPrefix(reason, syncInProgressPrefix)
 }
@@ -898,8 +905,16 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 		e.mu.Unlock()
 		return nil, err
 	}
+	w.syncing = true
+	w.ws().LastActiveAt = e.nowMs()
 	ws := clone(w.ws())
 	e.mu.Unlock()
+	defer func() {
+		e.mu.Lock()
+		w.syncing = false
+		e.mu.Unlock()
+		e.stepSoon()
+	}()
 	switch ws.State {
 	case preparing:
 		return nil, &api.Error{Code: api.CodeConflict, Message: "workspace " + ws.Id + " is still preparing: " + ws.Reason, Retryable: true}
@@ -937,6 +952,7 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 		res := &pb.SyncResponse{WorkspaceId: ws.Id, Head: r.Head, Tree: r.Tree, FilesChanged: r.FilesChanged, Skipped: true}
 		e.mu.Lock()
 		if w.ws().State != released && !w.releasing {
+			w.ws().LastActiveAt = e.nowMs()
 			res.SetupCommand, res.StepsWaiting = e.syncedStepsLocked(w, h)
 		}
 		e.mu.Unlock()

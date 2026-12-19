@@ -1748,7 +1748,7 @@ func (e *Engine) admissionBlockerFor(c, ahead, holder *command, mem sysinfo.Mem,
 		if w.snapshotting {
 			return "workspace-busy", "workspace is being snapshotted", false
 		}
-		if isSyncInProgress(w.ws().Reason) {
+		if w.isSyncingLocked() {
 			return "syncing", "workspace is syncing", false
 		}
 		if e.runsInGuest(c) {
@@ -2934,7 +2934,7 @@ func (e *Engine) throwawaySpentLocked(w *workspace) string {
 		return "command " + ran + " ended"
 	}
 	ws := w.ws()
-	if (ws.State != idle && ws.State != failedWS) || isSyncInProgress(ws.Reason) || e.workspaceBusy(ws.Id) {
+	if (ws.State != idle && ws.State != failedWS) || w.isSyncingLocked() || e.workspaceBusy(ws.Id) {
 		return ""
 	}
 	if e.now().Sub(time.UnixMilli(ws.LastActiveAt)) < unusedThrowawayGrace {

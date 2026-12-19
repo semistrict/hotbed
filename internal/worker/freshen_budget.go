@@ -811,7 +811,7 @@ func (e *Engine) hasActiveUserWorkLocked() bool {
 	}
 	for _, w := range e.workspaces {
 		ws := w.ws()
-		if w.forking || ws.State == preparing || isSyncInProgress(ws.Reason) {
+		if w.forking || ws.State == preparing || w.isSyncingLocked() {
 			return true
 		}
 	}

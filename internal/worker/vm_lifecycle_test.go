@@ -1,9 +1,11 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -1828,3 +1830,128 @@ func TestAutomaticVMSetupLearnsOnlyMatchingSuccessfulInstallers(t *testing.T) {
 	e.recordSetupPeakLocked(c, failed)
 	start(steps, nil, 36<<30)
 }
+
+// A Sync RPC streaming a large bundle over the wire has not yet written the
+// persisted sync-in-progress apply marker, but the workspace is actively
+// syncing: its fresh VM must not be retired past freshVMGrace, host memory
+// reclaim must not treat it as quiescent, worker upgrades must hold for it,
+// background freshens must see active user work, and throwaway reaping must
+// leave it alone. A fast-skip Sync must also refresh LastActiveAt.
+func TestSyncReceiveProtectsFreshVMAndRestartAndThrowaway(t *testing.T) {
+	eng, resolver, _, now := newLifecycleTestEngine(t)
+	seedTestVMWorkspace(t, eng, resolver, "ws-sync", *now)
+	eng.mu.Lock()
+	w := eng.workspaces["ws-sync"]
+	w.ws().Repos = []*pb.WorkspaceRepo{{Repo: "app", Tree: "tree-old", BaseCommit: "base"}}
+	w.ws().Throwaway = true
+	eng.mu.Unlock()
+
+	pr, pw := io.Pipe()
+	readStarted := make(chan struct{})
+	var once sync.Once
+	reader := io.Reader(readerFunc(func(p []byte) (int, error) {
+		once.Do(func() { close(readStarted) })
+		return pr.Read(p)
+	}))
+
+	syncDone := make(chan error, 1)
+	go func() {
+		_, err := eng.Sync(t.Context(), &pb.SyncHeader{
+			WorkspaceId: "ws-sync",
+			Repo:        "app",
+			Tree:        "tree-new",
+			Commit:      "commit-new",
+		}, reader)
+		syncDone <- err
+	}()
+
+	select {
+	case <-readStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Sync to start receiving bundle")
+	}
+
+	// Advance clock past both freshVMGrace and unusedThrowawayGrace while
+	// receiveBundle is blocked streaming the bundle (ws.Reason is still empty).
+	*now = now.Add(max(freshVMGrace, unusedThrowawayGrace) + time.Minute)
+
+	eng.mu.Lock()
+	if isSyncInProgress(w.ws().Reason) {
+		eng.mu.Unlock()
+		t.Fatalf("expected persisted sync-in-progress marker to still be unset during receiveBundle, got %q", w.ws().Reason)
+	}
+	if vmWorkspaceSettled(w) {
+		eng.mu.Unlock()
+		t.Fatal("vmWorkspaceSettled = true during Sync receiveBundle, want false")
+	}
+	if why := eng.retireReasonLocked(w); why != "" {
+		eng.mu.Unlock()
+		t.Fatalf("retireReasonLocked during Sync receiveBundle = %q, want empty", why)
+	}
+	if hold := eng.restartHoldLocked(); hold.syncs != 1 {
+		eng.mu.Unlock()
+		t.Fatalf("restartHoldLocked().syncs = %d during Sync receiveBundle, want 1", hold.syncs)
+	}
+	if !eng.hasActiveUserWorkLocked() {
+		eng.mu.Unlock()
+		t.Fatal("hasActiveUserWorkLocked = false during Sync receiveBundle, want true")
+	}
+	if spent := eng.throwawaySpentLocked(w); spent != "" {
+		eng.mu.Unlock()
+		t.Fatalf("throwawaySpentLocked during Sync receiveBundle = %q, want empty", spent)
+	}
+	eng.mu.Unlock()
+
+	if eng.isVMQuiescent("ws-sync") {
+		t.Fatal("isVMQuiescent = true during Sync receiveBundle, want false")
+	}
+	eng.step(t.Context())
+	waitForVMRetireIdle(t, eng)
+	resolver.mu.Lock()
+	stops := resolver.stopCount["ws-sync"]
+	resolver.mu.Unlock()
+	if stops != 0 {
+		t.Fatalf("fresh VM stopped %d times during Sync receiveBundle, want 0", stops)
+	}
+
+	// Abort stream and verify w.syncing clears cleanly on error return.
+	_ = pw.CloseWithError(errors.New("simulated stream abort"))
+	select {
+	case err := <-syncDone:
+		if err == nil {
+			t.Fatal("expected Sync to return stream error")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Sync to finish after pipe error")
+	}
+
+	eng.mu.Lock()
+	if w.syncing || eng.restartHoldLocked().syncs != 0 {
+		eng.mu.Unlock()
+		t.Fatalf("syncing state leaked after Sync error: syncing=%v hold=%+v", w.syncing, eng.restartHoldLocked())
+	}
+	// Reset LastActiveAt to just before freshVMGrace expires, then run a
+	// fast-skip Sync (same tree) and verify it refreshes LastActiveAt.
+	w.ws().LastActiveAt = now.Add(-freshVMGrace + time.Second).UnixMilli()
+	eng.mu.Unlock()
+
+	*now = now.Add(5 * time.Second)
+	res, err := eng.Sync(t.Context(), &pb.SyncHeader{
+		WorkspaceId: "ws-sync",
+		Repo:        "app",
+		Tree:        "tree-old",
+	}, bytes.NewReader(nil))
+	if err != nil || !res.Skipped {
+		t.Fatalf("fast-skip Sync = (%+v, %v), want Skipped=true nil err", res, err)
+	}
+	eng.mu.Lock()
+	why := eng.retireReasonLocked(w)
+	eng.mu.Unlock()
+	if why != "" {
+		t.Fatalf("retireReasonLocked right after fast-skip Sync = %q, want empty", why)
+	}
+}
+
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }

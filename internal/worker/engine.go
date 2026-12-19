@@ -492,6 +492,7 @@ type workspace struct {
 	pendingFork   *forkOutcome  // guarded by e.mu: fork outcome deferred while releasing
 	releasing     bool          // guarded by e.mu: ReleaseWorkspace is in progress
 	releaseQueued bool          // guarded by e.mu: background release goroutine is queued
+	syncing       bool          // guarded by e.mu: Sync RPC is in flight (receiving, waiting on capture, or applying)
 	releaseDone   chan struct{} // guarded by e.mu: closed when in-flight ReleaseWorkspace finishes
 	releaseErr    error         // guarded by e.mu: error from the last ReleaseWorkspace attempt
 	// vmUsed says a command has started in the workspace's current VM.
