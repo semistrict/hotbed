@@ -568,13 +568,18 @@ func freshenScript(repos []*pb.Repo, h heads, had []string, run []*pb.Step) stri
 		// status and Cockpit show progress on huge monorepos (board 16940).
 		fmt.Fprintf(&b, "if [ ! -d %s/.git ]; then printf '::hotbed:: git-phase %%s\\n' %s; git clone --progress --filter=blob:none --no-checkout -- %s %s; fi\n", id, q("cloning "+r.GetId()), q(r.GetUrl()), id)
 		fmt.Fprintf(&b, "cd %s\n", id)
-		fmt.Fprintf(&b, "if ! git cat-file -e %s 2>/dev/null; then printf '::hotbed:: git-phase %%s\\n' %s; git fetch --progress --force origin %s || git fetch --progress --force origin; fi\n", q(h[r.GetId()]+"^{commit}"), q("fetching "+r.GetId()), commit)
+		// --no-lazy-fetch keeps cat-file -e strictly local: on a blobless partial
+		// clone, plain `git cat-file -e <missing-sha>^{commit}` silently runs an
+		// unfiltered promisor fetch from origin (downloading blobs without
+		// --filter=blob:none and hiding progress in /dev/null).
+		fmt.Fprintf(&b, "if ! git --no-lazy-fetch cat-file -e %s 2>/dev/null; then printf '::hotbed:: git-phase %%s\\n' %s; git fetch --progress --force --no-tags --filter=blob:none origin %s || git fetch --progress --force --no-tags --filter=blob:none origin; fi\n", q(h[r.GetId()]+"^{commit}"), q("fetching "+r.GetId()), commit)
 		fmt.Fprintf(&b, "printf '::hotbed:: git-phase %%s\\n' %s\n", q("checking out "+r.GetId()))
 		fmt.Fprintf(&b, "git checkout --progress --detach --force %s\n", commit)
 		// Incremental freshens built on auto-captured workspace bases can inherit
-		// dozens of overlapping sync packfiles and dead sync reflogs. Compact when
-		// packs accumulate so captured/freshened bases stay lean and fast to sync.
-		b.WriteString(`if [ "$(find .git/objects/pack -maxdepth 1 -name '*.pack' 2>/dev/null | wc -l)" -ge 8 ]; then git update-ref -d refs/hotbed/sync 2>/dev/null || true; git update-ref -d refs/hotbed/base 2>/dev/null || true; git reflog expire --expire=now --expire-unreachable=now --all 2>/dev/null || true; git gc --prune=now --quiet 2>/dev/null || true; fi` + "\n")
+		// dozens of overlapping non-promisor sync packfiles and dead sync reflogs.
+		// Count only non-promisor packs so blobless partial clones (which keep
+		// multiple .promisor packs permanently) do not run git gc on every freshen.
+		b.WriteString(`non_prom=0; for p in .git/objects/pack/*.pack; do [ -e "$p" ] || break; [ -e "${p%.pack}.promisor" ] || non_prom=$((non_prom+1)); done; if [ "$non_prom" -ge 8 ]; then git update-ref -d refs/hotbed/sync 2>/dev/null || true; git update-ref -d refs/hotbed/base 2>/dev/null || true; git reflog expire --expire=now --expire-unreachable=now --all 2>/dev/null || true; git gc --prune=now --quiet 2>/dev/null || true; fi` + "\n")
 		fmt.Fprintf(&b, "if [ -f .gitmodules ]; then printf '::hotbed:: git-phase %%s\\n' %s; git submodule update --progress --init --recursive --force --filter=blob:none --jobs=8; fi\n", q("updating submodules of "+r.GetId()))
 		// A workspace's own toolchain home starts empty; give rustup a default
 		// when the repo does not pin one.

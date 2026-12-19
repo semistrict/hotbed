@@ -81,7 +81,7 @@ func (jr *jobRunner) checkoutMerge(ctx context.Context) error {
 		if !isFullCommitSHA(sha) {
 			return fmt.Errorf("invalid merge commit %q", sha)
 		}
-		if _, err := runGit(ctx, dir, "cat-file", "-e", sha+"^{commit}"); err != nil {
+		if _, err := runGit(ctx, dir, "--no-lazy-fetch", "cat-file", "-e", sha+"^{commit}"); err != nil {
 			if err := git("fetch", "origin", sha); err != nil {
 				return err
 			}

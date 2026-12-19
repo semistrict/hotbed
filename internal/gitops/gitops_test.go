@@ -1253,3 +1253,49 @@ func TestBundleForSyncWithHave(t *testing.T) {
 		t.Fatalf("ws a.txt after orphan2 = %q, want orphan-2\\n", got)
 	}
 }
+
+// Regression test: in a blobless partial clone (--filter=blob:none), hasCommit
+// must stay strictly local (--no-lazy-fetch) and never silently lazy-fetch a
+// missing commit from origin.
+func TestHasCommitDoesNotLazyFetchInPartialClone(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	origin := filepath.Join(root, "origin.git")
+	work := filepath.Join(root, "work")
+	partial := filepath.Join(root, "partial")
+
+	git(t, root, "init", "--bare", origin)
+	git(t, origin, "config", "uploadpack.allowFilter", "true")
+	git(t, origin, "config", "uploadpack.allowAnySHA1InWant", "true")
+
+	git(t, root, "clone", origin, work)
+	git(t, work, "config", "user.name", "t")
+	git(t, work, "config", "user.email", "t@t")
+	write(t, filepath.Join(work, "a.txt"), "one\n")
+	git(t, work, "add", ".")
+	git(t, work, "commit", "-q", "-m", "one")
+	c1 := git(t, work, "rev-parse", "HEAD")
+	git(t, work, "push", "-q", "origin", "HEAD:refs/heads/main")
+
+	git(t, root, "clone", "--filter=blob:none", "--no-checkout", "file://"+origin, partial)
+	pg := Git{Dir: partial}
+
+	if !hasCommit(t.Context(), pg, c1) {
+		t.Fatalf("hasCommit(c1) = false, want true")
+	}
+
+	// Push a second commit to origin after the partial clone was created.
+	write(t, filepath.Join(work, "a.txt"), "two\n")
+	git(t, work, "add", ".")
+	git(t, work, "commit", "-q", "-m", "two")
+	c2 := git(t, work, "rev-parse", "HEAD")
+	git(t, work, "push", "-q", "origin", "HEAD:refs/heads/main")
+
+	if hasCommit(t.Context(), pg, c2) {
+		t.Fatalf("hasCommit(c2) = true, want false (must not lazy-fetch missing commit from promisor remote)")
+	}
+	// Confirm c2 was not secretly fetched into partial's object store either.
+	if _, err := pg.Run(t.Context(), "--no-lazy-fetch", "cat-file", "-e", c2+"^{commit}"); err == nil {
+		t.Fatalf("c2 was fetched into partial clone by hasCommit")
+	}
+}

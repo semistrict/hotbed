@@ -1149,7 +1149,10 @@ func hasCommit(ctx context.Context, g Git, commit string) bool {
 	if ValidateSHA(commit) != nil {
 		return false
 	}
-	_, err := g.Run(ctx, "cat-file", "-e", commit+"^{commit}")
+	// --no-lazy-fetch ensures existence checks in partial (--filter=blob:none)
+	// clones stay strictly local instead of triggering a promisor fetch from
+	// origin during workspace sync or compaction.
+	_, err := g.Run(ctx, "--no-lazy-fetch", "cat-file", "-e", commit+"^{commit}")
 	return err == nil
 }
 

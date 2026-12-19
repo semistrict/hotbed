@@ -1510,7 +1510,7 @@ func (jr *jobRunner) checkoutPRMerge(ctx context.Context, checkoutDir, repoURL, 
 		}
 
 		ensureCommit := func(sha, fallbackRef string) error {
-			if _, err := runGit(ctx, checkoutDir, "cat-file", "-e", sha+"^{commit}"); err == nil {
+			if _, err := runGit(ctx, checkoutDir, "--no-lazy-fetch", "cat-file", "-e", sha+"^{commit}"); err == nil {
 				return nil
 			}
 			_ = retryGitOp(ctx, checkoutRetryBackoffs, func(attempt int, err error) {
@@ -1530,7 +1530,7 @@ func (jr *jobRunner) checkoutPRMerge(ctx context.Context, checkoutDir, repoURL, 
 				}
 				return nil
 			})
-			if _, err := runGit(ctx, checkoutDir, "cat-file", "-e", sha+"^{commit}"); err != nil {
+			if _, err := runGit(ctx, checkoutDir, "--no-lazy-fetch", "cat-file", "-e", sha+"^{commit}"); err != nil {
 				return fmt.Errorf("commit %s not available after fetching %s", sha, repoURL)
 			}
 			return nil
@@ -1549,7 +1549,7 @@ func (jr *jobRunner) checkoutPRMerge(ctx context.Context, checkoutDir, repoURL, 
 		}
 	} else {
 		for _, sha := range []string{baseSHA, headSHA} {
-			if _, err := runGit(ctx, checkoutDir, "cat-file", "-e", sha+"^{commit}"); err != nil {
+			if _, err := runGit(ctx, checkoutDir, "--no-lazy-fetch", "cat-file", "-e", sha+"^{commit}"); err != nil {
 				return fmt.Errorf("commit %s not found in local checkout %s", sha, checkoutDir)
 			}
 		}

@@ -76,7 +76,9 @@ func TestFreshenScriptChecksOutEveryRepoInWork(t *testing.T) {
 	for _, want := range []string{
 		"mkdir -p '/work'\nrm -rf '/work/gone'\n",
 		"cd '/work'\nif [ ! -d 'app'/.git ]; then printf '::hotbed:: git-phase %s\\n' 'cloning app'; git clone --progress --filter=blob:none --no-checkout -- 'https://example.com/app.git' 'app'; fi\ncd 'app'\n",
+		"if ! git --no-lazy-fetch cat-file -e 'a1^{commit}' 2>/dev/null; then printf '::hotbed:: git-phase %s\\n' 'fetching app'; git fetch --progress --force --no-tags --filter=blob:none origin 'a1'",
 		"git checkout --progress --detach --force 'a1'\n",
+		`[ -e "${p%.pack}.promisor" ] || non_prom=$((non_prom+1))`,
 		"git gc --prune=now --quiet",
 		"git submodule update --progress --init --recursive --force --filter=blob:none --jobs=8",
 		"cd '/work'\nif [ ! -d 'lib'/.git ]; then printf '::hotbed:: git-phase %s\\n' 'cloning lib'; git clone --progress --filter=blob:none --no-checkout -- 'https://example.com/lib.git' 'lib'; fi\ncd 'lib'\n",
@@ -143,6 +145,62 @@ func TestFreshenScriptRunsMetacharacterURLsLiterallyAndDropsRemovedRepos(t *test
 	}
 	if _, err := os.Stat(filepath.Join(work, "app", "f.txt")); err != nil {
 		t.Fatalf("held repo's checkout gone: %v", err)
+	}
+}
+
+// Regression test: an incremental freshen on a blobless partial clone must use
+// explicit filtered fetch (`::hotbed:: git-phase fetching`) for a new commit
+// instead of letting `git cat-file -e` silently trigger an unfiltered promisor
+// fetch.
+func TestFreshenScriptIncrementalPartialCloneUsesExplicitFetch(t *testing.T) {
+	tmp := t.TempDir()
+	origin := filepath.Join(tmp, "origin.git")
+	src := filepath.Join(tmp, "src")
+	runGitTest(t, tmp, "init", "--bare", origin)
+	runGitTest(t, origin, "config", "uploadpack.allowFilter", "true")
+	runGitTest(t, origin, "config", "uploadpack.allowAnySHA1InWant", "true")
+
+	runGitTest(t, tmp, "clone", origin, src)
+	if err := os.WriteFile(filepath.Join(src, "f.txt"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, src, "add", ".")
+	runGitTest(t, src, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "v1")
+	c1 := runGitTest(t, src, "rev-parse", "HEAD")
+	runGitTest(t, src, "push", "-q", "origin", "HEAD:refs/heads/main")
+
+	work := filepath.Join(tmp, "work")
+	repos := []*pb.Repo{{Id: "app", Url: "file://" + origin}}
+	run := func(commit string) string {
+		t.Helper()
+		script := strings.ReplaceAll(freshenScript(repos, heads{"app": commit}, nil, nil), "'"+WorkPath, "'"+work)
+		out, err := exec.Command("bash", "-c", script).CombinedOutput()
+		if err != nil {
+			t.Fatalf("freshen script failed: %v\nscript:\n%s\noutput:\n%s", err, script, out)
+		}
+		return string(out)
+	}
+
+	out1 := run(c1)
+	if !strings.Contains(out1, "::hotbed:: git-phase cloning app\n") {
+		t.Fatalf("initial freshen missing cloning marker:\n%s", out1)
+	}
+
+	// Push a second commit to origin and run an incremental freshen.
+	if err := os.WriteFile(filepath.Join(src, "f.txt"), []byte("v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, src, "add", ".")
+	runGitTest(t, src, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "v2")
+	c2 := runGitTest(t, src, "rev-parse", "HEAD")
+	runGitTest(t, src, "push", "-q", "origin", "HEAD:refs/heads/main")
+
+	out2 := run(c2)
+	if !strings.Contains(out2, "::hotbed:: git-phase fetching app\n") {
+		t.Fatalf("incremental freshen skipped explicit filtered fetch (silent promisor lazy-fetch regression):\n%s", out2)
+	}
+	if got := runGitTest(t, filepath.Join(work, "app"), "rev-parse", "HEAD"); got != c2 {
+		t.Fatalf("HEAD = %s, want %s", got, c2)
 	}
 }
 
