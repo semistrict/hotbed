@@ -528,30 +528,46 @@ type BundleResult struct {
 	Subs      []SubBundle
 }
 
-// BundleForSync writes a git bundle of snap to w. When base is non-empty,
-// present in snap's repo, and shares history with snap.Commit, it writes a
-// compact incremental bundle against base (HasAnchor=true). When base is an
-// orphan commit with no common ancestor (e.g. a warm base captured from an
-// earlier tree-only "hotbed sync" commit, board 15815), it writes a synthetic
-// tree-only commit parented on base and bundles only the tree diff against
-// base (HasAnchor=false) instead of shipping full repository history.
-// Otherwise (brand-new workspace without a checkout yet, or a workspace
-// captured from a commit this checkout has not fetched), it writes a
-// parentless tree-only commit of snap.Tree so sync never fails or ships full
-// repository history, while git checkout still preserves mtimes of unchanged
-// files on disk.
+// BundleForSync writes a git bundle of snap to w against base. See
+// BundleForSyncWithHave for bundling incrementally against both base and a
+// previously synced workspace HEAD.
 func BundleForSync(ctx context.Context, snap Snap, base string, w io.Writer) (BundleResult, error) {
+	return BundleForSyncWithHave(ctx, snap, base, "", w)
+}
+
+// BundleForSyncWithHave writes a git bundle of snap to w. When base is
+// non-empty, present in snap's repo, and shares history with snap.Commit, it
+// writes a compact incremental bundle preserving the caller's commit history
+// (HasAnchor=true). When have (the workspace's currently checked-out commit,
+// pinned by SyncRef) is also present locally and differs from base, the bundle
+// excludes everything already reachable from have and diffs against have^{tree}
+// so repeated syncs after a large uncommitted or branch diff only carry the
+// files that changed since the previous sync.
+//
+// When base is absent locally or has no common ancestor with snap.Commit (e.g.
+// a warm base captured from an earlier tree-only "hotbed sync" commit, board
+// 15815), it writes a synthetic tree-only commit parented on have (when
+// present) or base (when present) and bundles only the tree diff
+// (HasAnchor=false) instead of shipping full repository history.
+func BundleForSyncWithHave(ctx context.Context, snap Snap, base, have string, w io.Writer) (BundleResult, error) {
 	if err := ValidateSHA(snap.Commit); err != nil {
 		return BundleResult{}, fmt.Errorf("invalid snapshot commit: %w", err)
 	}
 	g := Git{Dir: snap.Root}
 	basePresent := base != "" && ValidateSHA(base) == nil && hasCommit(ctx, g, base)
+	havePresent := have != "" && !strings.EqualFold(have, base) && ValidateSHA(have) == nil && hasCommit(ctx, g, have)
 	if basePresent && hasCommonAncestor(ctx, g, snap.Commit, base) {
-		if err := bundle(ctx, g, snap.Commit, base, w); err != nil {
+		haveCommit := ""
+		subBase := base
+		if havePresent {
+			haveCommit = have
+			subBase = have
+		}
+		if err := bundleWithHave(ctx, g, snap.Commit, base, haveCommit, w); err != nil {
 			return BundleResult{}, err
 		}
 		var subs []SubBundle
-		if err := bundleSubs(ctx, snap, base, "", &subs); err != nil {
+		if err := bundleSubs(ctx, snap, subBase, "", &subs); err != nil {
 			return BundleResult{}, err
 		}
 		return BundleResult{Commit: snap.Commit, HasAnchor: true, Subs: subs}, nil
@@ -566,7 +582,11 @@ func BundleForSync(ctx context.Context, snap Snap, base string, w io.Writer) (Bu
 	env := append([]string{"GIT_AUTHOR_DATE=" + date, "GIT_COMMITTER_DATE=" + date}, identity...)
 	commitTreeArgs := []string{"commit-tree", "--no-gpg-sign"}
 	bundleBase := ""
-	if basePresent {
+	switch {
+	case havePresent:
+		commitTreeArgs = append(commitTreeArgs, "-p", have)
+		bundleBase = have
+	case basePresent:
 		commitTreeArgs = append(commitTreeArgs, "-p", base)
 		bundleBase = base
 	}
@@ -703,21 +723,20 @@ func bundleSubs(ctx context.Context, snap Snap, base, prefix string, out *[]SubB
 // in a throwaway repo of its own that borrows g's objects.
 //
 // Worker base checkouts are blobless partial clones (--filter=blob:none)
-// checked out at base: they have all commits and trees reachable from base,
-// and the blobs in base's tree, but NOT blobs from older ancestors of base
-// that were modified or deleted before base. Apply runs without network or
-// credentials, so the bundle must be self-contained against base's tree alone
-// and must never omit or delta-compress against an ancestor blob (board 9337):
-//   - When base is the sole boundary commit of base..commit, disabling
-//     reachability bitmaps (pack.useBitmaps=false) ensures git bundle create
-//     only excludes and deltas against base's tree (keeping thin-pack deltas
-//     for the common linear case).
-//   - When any other boundary commit appears (a merge with or branch off an
-//     ancestor of base), we build a non-thin bundle carrying base..commit plus
-//     every tree and blob in commit's tree not already in base's tree.
-//   - When commit has no common history with base (orphan branch), we emit a
-//     full bundle with no prerequisites.
+// checked out at base (or a later synced commit `have`): they have all commits
+// and trees reachable from base/have and the blobs in the checked-out tree,
+// but NOT blobs from older ancestors that were modified or deleted earlier.
+// Apply runs without network or credentials, so whenever prerequisites exist we
+// build a non-thin bundle carrying commit's new history excluding base/have plus
+// every tree and blob in commit^{tree} absent from the workspace's checked-out
+// tree, ensuring index-pack and checkout never trigger promisor fetches. When
+// commit has no common history with any excluded commit (orphan branch), we
+// emit a full bundle with no prerequisites.
 func bundle(ctx context.Context, g Git, commit, base string, w io.Writer) error {
+	return bundleWithHave(ctx, g, commit, base, "", w)
+}
+
+func bundleWithHave(ctx context.Context, g Git, commit, base, have string, w io.Writer) error {
 	if err := ValidateSHA(commit); err != nil {
 		return fmt.Errorf("invalid commit: %w", err)
 	}
@@ -726,17 +745,48 @@ func bundle(ctx context.Context, g Git, commit, base string, w io.Writer) error 
 			return fmt.Errorf("invalid base: %w", err)
 		}
 	}
+	if have != "" {
+		if err := ValidateSHA(have); err != nil {
+			return fmt.Errorf("invalid have commit: %w", err)
+		}
+		if strings.EqualFold(have, base) {
+			have = ""
+		}
+	}
 	scratch, err := borrowObjects(ctx, g, len(commit) == 64)
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(scratch.Dir)
-	if base == "" {
+	if base == "" && have == "" {
 		if _, err := scratch.Run(ctx, "update-ref", "--", SyncRef, commit); err != nil {
 			return err
 		}
 		return scratch.run(ctx, nil, w, "-c", "pack.useBitmaps=false", "bundle", "create", "--quiet", "-", SyncRef)
 	}
+
+	excludes := make([]string, 0, 2)
+	if base != "" {
+		excludes = append(excludes, base)
+	}
+	if have != "" {
+		excludes = append(excludes, have)
+	}
+	// treeAnchor is the commit whose working tree is currently checked out in
+	// the workspace: prefer have (the last synced commit, guaranteed locally
+	// materialized on disk) over base (which on an auto-captured partial clone
+	// may only be an upstream anchor whose tree blobs are not all local).
+	treeAnchor := base
+	if have != "" {
+		treeAnchor = have
+	}
+
+	revArgs := make([]string, 0, 5+len(excludes))
+	revArgs = append(revArgs, "-c", "pack.useBitmaps=false", "rev-list", "--boundary", commit)
+	for _, ex := range excludes {
+		revArgs = append(revArgs, "^"+ex)
+	}
+	revArgs = append(revArgs, "--")
 
 	var boundaries []string
 	interesting := 0
@@ -761,24 +811,25 @@ func bundle(ctx context.Context, g Git, commit, base string, w io.Writer) error 
 				return fmt.Errorf("read rev-list --boundary: %w", err)
 			}
 		}
-	}, "-c", "pack.useBitmaps=false", "rev-list", "--boundary", commit, "^"+base, "--"); err != nil {
+	}, revArgs...); err != nil {
 		return err
 	}
-	// If commit is a strict ancestor of base (interesting == 0, commit != base),
-	// git bundle create would refuse with an empty bundle, yet a
-	// --filter=blob:none clone at base may lack blobs from commit^{tree}.
-	if interesting == 0 && !strings.EqualFold(commit, base) {
-		return writeSelfContainedBundle(ctx, scratch, commit, base, []string{base}, w)
+	// If commit is a strict ancestor of an excluded commit (interesting == 0,
+	// commit != treeAnchor), git bundle create would refuse with an empty
+	// bundle, yet a --filter=blob:none clone at treeAnchor may lack blobs from
+	// commit^{tree}.
+	if interesting == 0 && !strings.EqualFold(commit, treeAnchor) {
+		return writeSelfContainedBundle(ctx, scratch, commit, treeAnchor, []string{treeAnchor}, excludes, w)
 	}
-	// If commit == base, let git bundle create report its standard empty-bundle error.
+	// If commit == treeAnchor, let git bundle create report its standard empty-bundle error.
 	if interesting == 0 {
 		if _, err := scratch.Run(ctx, "update-ref", "--", SyncRef, commit); err != nil {
 			return err
 		}
-		return scratch.run(ctx, nil, w, "-c", "pack.useBitmaps=false", "bundle", "create", "--quiet", "-", SyncRef, "^"+base)
+		return scratch.run(ctx, nil, w, "-c", "pack.useBitmaps=false", "bundle", "create", "--quiet", "-", SyncRef, "^"+treeAnchor)
 	}
-	// Orphan history with no common ancestor with base: pack the full history
-	// with no prerequisites.
+	// Orphan history with no common ancestor with any excluded commit: pack the
+	// full history with no prerequisites.
 	if len(boundaries) == 0 {
 		if _, err := scratch.Run(ctx, "update-ref", "--", SyncRef, commit); err != nil {
 			return err
@@ -794,7 +845,7 @@ func bundle(ctx context.Context, g Git, commit, base string, w io.Writer) error 
 	// against those missing blobs, forcing `git bundle unbundle`
 	// (`index-pack --fix-thin`) into serialized HTTPS promisor fetches from
 	// GitHub (30-107s per sync) and creating extra promisor packfiles.
-	return writeSelfContainedBundle(ctx, scratch, commit, base, boundaries, w)
+	return writeSelfContainedBundle(ctx, scratch, commit, treeAnchor, boundaries, excludes, w)
 }
 
 // oid is a compact binary git object ID: 20 bytes for SHA-1 (trailing 12 bytes
@@ -813,14 +864,15 @@ func parseOID(hexBytes []byte, expectedHexLen int) (oid, error) {
 	return id, nil
 }
 
-// writeSelfContainedBundle writes a non-thin git bundle of commit against base
-// with prerequisites boundaries. Every object in base..commit plus every tree
-// and blob in commit^{tree} absent from base^{tree} is streamed directly into
-// pack-objects without --thin, so index-pack and checkout on a --filter=blob:none
-// clone at base never need to fetch any ancestor blob from a promisor remote.
-func writeSelfContainedBundle(ctx context.Context, scratch Git, commit, base string, boundaries []string, w io.Writer) error {
+// writeSelfContainedBundle writes a non-thin git bundle of commit with
+// prerequisites boundaries. Every object reachable from commit excluding
+// excludes plus every tree and blob in commit^{tree} absent from
+// treeAnchor^{tree} is streamed directly into pack-objects without --thin, so
+// index-pack and checkout on a --filter=blob:none clone at treeAnchor never
+// need to fetch any ancestor blob from a promisor remote.
+func writeSelfContainedBundle(ctx context.Context, scratch Git, commit, treeAnchor string, boundaries, excludes []string, w io.Writer) error {
 	hexLen := len(commit)
-	baseObjs, err := treeObjects(ctx, scratch, base)
+	baseObjs, err := treeObjects(ctx, scratch, treeAnchor)
 	if err != nil {
 		return err
 	}
@@ -871,10 +923,14 @@ func writeSelfContainedBundle(ctx context.Context, scratch Git, commit, base str
 		return nil
 	}
 
-	// Phase 1: stream commit^{tree} \ base^{tree} into pack-objects, recording
-	// only those tree-diff OIDs in treeEmitted (bounded by working tree size)
-	// so Phase 2 can skip duplicates without holding the full divergent
-	// history in memory.
+	// Phase 1: stream commit^{tree} \ treeAnchor^{tree} into pack-objects,
+	// recording only those tree-diff OIDs in treeEmitted (bounded by working
+	// tree size) so Phase 2 can skip duplicates without holding the full
+	// divergent history in memory. Keep baseObjs (treeAnchor^{tree}) through
+	// Phase 2 as well: git rev-list --objects only subtracts trees of boundary
+	// parents, not sibling commits such as a prior hotbed sync snapshot, so
+	// checking baseObjs in Phase 2 prevents re-packing unchanged blobs that
+	// are already materialized in the workspace at treeAnchor.
 	treeEmitted := make(map[oid]struct{})
 	feedErr := streamTreeObjects(ctx, scratch, commit, func(id oid, hexBytes []byte) error {
 		if _, inBase := baseObjs[id]; inBase {
@@ -886,12 +942,17 @@ func writeSelfContainedBundle(ctx context.Context, scratch Git, commit, base str
 		treeEmitted[id] = struct{}{}
 		return writeHex(hexBytes)
 	})
-	baseObjs = nil // allow GC before streaming rev-list
 
-	// Phase 2: stream base..commit directly from rev-list into pack-objects.
-	// git rev-list --objects deduplicates its own output, so we only skip OIDs
-	// already emitted in Phase 1.
+	// Phase 2: stream rev-list --objects excluding excludes directly into
+	// pack-objects. git rev-list --objects deduplicates its own output, so we
+	// skip OIDs already in treeAnchor^{tree} or emitted in Phase 1.
 	if feedErr == nil {
+		revObjArgs := make([]string, 0, 6+len(excludes))
+		revObjArgs = append(revObjArgs, "-c", "pack.useBitmaps=false", "rev-list", "--objects", "--no-object-names", commit)
+		for _, ex := range excludes {
+			revObjArgs = append(revObjArgs, "^"+ex)
+		}
+		revObjArgs = append(revObjArgs, "--")
 		feedErr = scratch.stream(ctx, func(r io.Reader) error {
 			br := bufio.NewReaderSize(r, 64*1024)
 			for {
@@ -902,6 +963,9 @@ func writeSelfContainedBundle(ctx context.Context, scratch Git, commit, base str
 						id, parseErr := parseOID(line, hexLen)
 						if parseErr != nil {
 							return parseErr
+						}
+						if _, inBase := baseObjs[id]; inBase {
+							continue
 						}
 						if _, dup := treeEmitted[id]; !dup {
 							if werr := writeHex(line); werr != nil {
@@ -917,7 +981,7 @@ func writeSelfContainedBundle(ctx context.Context, scratch Git, commit, base str
 					return fmt.Errorf("read rev-list output: %w", err)
 				}
 			}
-		}, "-c", "pack.useBitmaps=false", "rev-list", "--objects", "--no-object-names", commit, "^"+base, "--")
+		}, revObjArgs...)
 	}
 
 	// If neither phase emitted anything (e.g. a rewind whose tree objects all

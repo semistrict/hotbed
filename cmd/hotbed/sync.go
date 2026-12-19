@@ -219,7 +219,7 @@ func syncTo(ctx context.Context, w workerClients, ws *pb.Workspace, repo, dir st
 	var bundle bytes.Buffer
 	startupPhase(w.stderr, "building the local Git bundle for %s", repo)
 	anchorCommit, anchorTime := gitops.AnchorCommit(ctx, dir)
-	br, err := gitops.BundleForSync(ctx, snap, r.BaseCommit, &bundle)
+	br, err := gitops.BundleForSyncWithHave(ctx, snap, r.BaseCommit, r.Head, &bundle)
 	if err != nil {
 		return nil, err
 	}

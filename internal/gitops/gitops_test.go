@@ -1080,3 +1080,176 @@ func TestReadDetachedHEAD(t *testing.T) {
 		t.Fatalf("symbolic HEAD = %q, want empty", got)
 	}
 }
+
+func TestBundleForSyncWithHave(t *testing.T) {
+	origin := filepath.Join(t.TempDir(), "origin.git")
+	git(t, "", "init", "--bare", "-q", "-b", "main", origin)
+	git(t, origin, "config", "uploadpack.allowFilter", "true")
+	git(t, origin, "config", "uploadpack.allowAnySHA1InWant", "true")
+
+	seed := t.TempDir()
+	git(t, "", "clone", "-q", origin, seed)
+	write(t, filepath.Join(seed, "a.txt"), "v1\n")
+	write(t, filepath.Join(seed, "old.txt"), "ancestor-only\n")
+	git(t, seed, "add", ".")
+	git(t, seed, "commit", "-q", "-m", "initial")
+	ancestor := git(t, seed, "rev-parse", "HEAD")
+
+	write(t, filepath.Join(seed, "a.txt"), "v2\n")
+	if err := os.Remove(filepath.Join(seed, "old.txt")); err != nil {
+		t.Fatal(err)
+	}
+	git(t, seed, "add", "-A")
+	git(t, seed, "commit", "-q", "-m", "base")
+	base := git(t, seed, "rev-parse", "HEAD")
+	git(t, seed, "push", "-q", "origin", "main")
+
+	agent := t.TempDir()
+	git(t, "", "clone", "-q", origin, agent)
+	ws := t.TempDir()
+	git(t, "", "clone", "-q", "--filter=blob:none", "file://"+origin, ws)
+	// Sever origin so any promisor fetch during Apply fails hard.
+	if err := os.RemoveAll(origin); err != nil {
+		t.Fatal(err)
+	}
+	wsGit := Git{Dir: ws, Env: append(slices.Clone(identity), "GIT_TERMINAL_PROMPT=0")}
+
+	// Deterministic incompressible 256 KiB payload to verify Sync #2 omits it.
+	big := make([]byte, 256<<10)
+	var state uint64 = 0x9e3779b97f4a7c15
+	for i := range big {
+		state ^= state << 13
+		state ^= state >> 7
+		state ^= state << 17
+		big[i] = byte(state)
+	}
+
+	syncApply := func(label, baseCommit, haveCommit string) (BundleResult, int) {
+		t.Helper()
+		snap, err := Snapshot(t.Context(), agent)
+		if err != nil {
+			t.Fatalf("%s Snapshot: %v", label, err)
+		}
+		var buf bytes.Buffer
+		br, err := BundleForSyncWithHave(t.Context(), snap, baseCommit, haveCommit, &buf)
+		if err != nil {
+			t.Fatalf("%s BundleForSyncWithHave: %v", label, err)
+		}
+		bundlePath := filepath.Join(t.TempDir(), label+".bundle")
+		if err := os.WriteFile(bundlePath, buf.Bytes(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Apply(t.Context(), wsGit, bundlePath, br.Commit, baseCommit, nil); err != nil {
+			t.Fatalf("%s Apply on offline partial clone: %v", label, err)
+		}
+		return br, buf.Len()
+	}
+
+	readStr := func(path string) string {
+		t.Helper()
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+
+	// 1. Sync #1: large uncommitted file + edit relative to base.
+	if err := os.WriteFile(filepath.Join(agent, "big.bin"), big, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(agent, "a.txt"), "dirty-1\n")
+	br1, size1 := syncApply("sync1", base, base)
+	if !br1.HasAnchor {
+		t.Fatalf("sync1 HasAnchor = false, want true")
+	}
+	if size1 < 200<<10 {
+		t.Fatalf("sync1 bundle size = %d, want >= 200 KiB for incompressible payload", size1)
+	}
+
+	// 2. Sync #2: tiny 1-line edit while big.bin stays unchanged in the worktree.
+	// Bundling with have=br1.Commit must omit big.bin (>30x smaller).
+	write(t, filepath.Join(agent, "a.txt"), "dirty-2\n")
+	br2, size2 := syncApply("sync2", base, br1.Commit)
+	if !br2.HasAnchor {
+		t.Fatalf("sync2 HasAnchor = false, want true")
+	}
+	if size2 > 8<<10 {
+		t.Fatalf("sync2 bundle size = %d (sync1=%d), want <= 8 KiB when only a.txt changed", size2, size1)
+	}
+	if got := readStr(filepath.Join(ws, "a.txt")); got != "dirty-2\n" {
+		t.Fatalf("ws a.txt = %q, want dirty-2\\n", got)
+	}
+	if got, err := os.ReadFile(filepath.Join(ws, "big.bin")); err != nil || !bytes.Equal(got, big) {
+		t.Fatalf("ws big.bin mismatch (err=%v, len=%d)", err, len(got))
+	}
+
+	// 3. Sync #3: clean revert back to clean HEAD (also test strict ancestor
+	// interesting==0 path by bundling Commit=base directly against have=br2.Commit).
+	if err := os.Remove(filepath.Join(agent, "big.bin")); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(agent, "a.txt"), "v2\n")
+	var revertBuf bytes.Buffer
+	baseTree := git(t, agent, "rev-parse", base+"^{tree}")
+	br3, err := BundleForSyncWithHave(t.Context(), Snap{Root: agent, Commit: base, Tree: baseTree}, base, br2.Commit, &revertBuf)
+	if err != nil {
+		t.Fatalf("sync3-revert BundleForSyncWithHave: %v", err)
+	}
+	revertPath := filepath.Join(t.TempDir(), "sync3-revert.bundle")
+	if err := os.WriteFile(revertPath, revertBuf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Apply(t.Context(), wsGit, revertPath, br3.Commit, base, nil); err != nil {
+		t.Fatalf("sync3-revert Apply on offline partial clone: %v", err)
+	}
+	if !br3.HasAnchor || br3.Commit != base {
+		t.Fatalf("sync3-revert = %+v, want HasAnchor=true Commit=%s", br3, base)
+	}
+	if got := readStr(filepath.Join(ws, "a.txt")); got != "v2\n" {
+		t.Fatalf("ws a.txt after revert = %q, want v2\\n", got)
+	}
+
+	// 4. Sync #4: commit on a branch + dirty edit, then switch to older ancestor
+	// whose blob (old.txt) is missing from the partial clone.
+	write(t, filepath.Join(agent, "a.txt"), "branch-1\n")
+	git(t, agent, "add", "a.txt")
+	git(t, agent, "commit", "-q", "-m", "branch commit")
+	write(t, filepath.Join(agent, "a.txt"), "branch-dirty\n")
+	br4, _ := syncApply("sync4-branch", base, br3.Commit)
+
+	git(t, agent, "checkout", "-q", "--detach", "--force", ancestor)
+	br5, _ := syncApply("sync5-ancestor", base, br4.Commit)
+	if !br5.HasAnchor {
+		t.Fatalf("sync5-ancestor HasAnchor = false, want true")
+	}
+	if got := readStr(filepath.Join(ws, "old.txt")); got != "ancestor-only\n" {
+		t.Fatalf("ws old.txt = %q, want ancestor-only\\n", got)
+	}
+
+	// 5. Orphan workspace (unknown base commit): Sync #1 sends big.bin, Sync #2
+	// with have=orphan1.Commit sends only the tiny delta.
+	unknownBase := strings.Repeat("b", 40)
+	if err := os.WriteFile(filepath.Join(agent, "big.bin"), big, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(agent, "a.txt"), "orphan-1\n")
+	brOrphan1, orphanSize1 := syncApply("orphan1", unknownBase, "")
+	if brOrphan1.HasAnchor {
+		t.Fatalf("orphan1 HasAnchor = true, want false")
+	}
+	if orphanSize1 < 200<<10 {
+		t.Fatalf("orphan1 bundle size = %d, want >= 200 KiB", orphanSize1)
+	}
+	write(t, filepath.Join(agent, "a.txt"), "orphan-2\n")
+	brOrphan2, orphanSize2 := syncApply("orphan2", unknownBase, brOrphan1.Commit)
+	if brOrphan2.HasAnchor {
+		t.Fatalf("orphan2 HasAnchor = true, want false")
+	}
+	if orphanSize2 > 8<<10 {
+		t.Fatalf("orphan2 bundle size = %d (orphan1=%d), want <= 8 KiB", orphanSize2, orphanSize1)
+	}
+	if got := readStr(filepath.Join(ws, "a.txt")); got != "orphan-2\n" {
+		t.Fatalf("ws a.txt after orphan2 = %q, want orphan-2\\n", got)
+	}
+}
