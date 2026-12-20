@@ -429,17 +429,19 @@ export class AgentStore {
 		})();
 
 		const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
-		const totalRow = this.sql.first(
-			`SELECT COUNT(*) AS n FROM persistent_agents a ${whereSql}`,
-			...bindings,
-		);
-		const total = totalRow ? num(totalRow.n) : 0;
-
-		const limitSql = opts.limit && opts.limit > 0 ? `LIMIT ${Math.floor(opts.limit)}` : "";
+		const cap = opts.limit && opts.limit > 0 ? Math.floor(opts.limit) : 0;
+		const limitSql = cap > 0 ? `LIMIT ${cap}` : "";
 		const rows = this.sql.rows(
 			`${AGENT_SELECT} ${whereSql} ORDER BY ${orderBy} ${limitSql}`,
 			...bindings,
 		);
+		const total =
+			cap > 0 && rows.length >= cap
+				? num(
+						this.sql.first(`SELECT COUNT(*) AS n FROM persistent_agents a ${whereSql}`, ...bindings)
+							?.n ?? 0,
+					)
+				: rows.length;
 		return { agents: rows.map((r) => this.fromRow(r)), total };
 	}
 

@@ -219,9 +219,7 @@ export class QuestionStore {
 		t3codeThreadId: string;
 		limit: number;
 	}): { questions: Question[]; total: number; sessions: QuestionSession[] } {
-		if (filter.project) {
-			this.projects.get(filter.project);
-		}
+		const projectId = filter.project ? this.projects.idByName(filter.project) : null;
 		const states =
 			filter.states.length > 0
 				? filter.states.map(stateName)
@@ -233,9 +231,9 @@ export class QuestionStore {
 					].map(stateName);
 		const clauses: string[] = [`q.state IN (${states.map(() => "?").join(",")})`];
 		const args: unknown[] = [...states];
-		if (filter.project) {
-			clauses.push("q.project_id = (SELECT id FROM projects WHERE name = ?)");
-			args.push(filter.project);
+		if (projectId !== null) {
+			clauses.push("q.project_id = ?");
+			args.push(projectId);
 		}
 		if (filter.askedBy) {
 			clauses.push("q.asked_by = ?");
@@ -248,18 +246,6 @@ export class QuestionStore {
 			args.push(filter.t3codeThreadId);
 		}
 		const where = `WHERE ${clauses.join(" AND ")}`;
-		const total = num(
-			this.sql
-				.exec(
-					`SELECT COUNT(*) AS total
-					 FROM questions q
-					 JOIN projects p ON p.id = q.project_id
-					 LEFT JOIN sessions s ON s.id = q.asked_by
-					 ${where}`,
-					...args,
-				)
-				.one().total,
-		);
 		const orderBy =
 			filter.order === QuestionOrder.OLDEST
 				? "q.asked_at ASC, q.id ASC"
@@ -270,45 +256,59 @@ export class QuestionStore {
 						: "q.asked_at DESC, q.id DESC";
 		const sessionsById = new Map<string, QuestionSession>();
 		const sessions: QuestionSession[] = [];
-		const questions = this.sql
-			.rows(
-				`SELECT q.id, q.rank, p.name AS project, q.doc,
-				        q.t3code_thread_id AS q_t3code_thread_id,
-				        COALESCE(s.t3code_thread_id, '') AS s_t3code_thread_id,
-				        (s.id IS NOT NULL AND s.ended_at IS NULL) AS s_live
-				 FROM questions q
-				 JOIN projects p ON p.id = q.project_id
-				 LEFT JOIN sessions s ON s.id = q.asked_by
-				 ${where}
-				 ORDER BY ${orderBy} LIMIT ?`,
-				...args,
-				filter.limit > 0 ? filter.limit : -1,
-			)
-			.map((r) => {
-				const q = questionRow(r);
-				const sid = q.asked?.session ?? "";
-				if (sid) {
-					let entry = sessionsById.get(sid);
-					if (!entry) {
-						entry = create(QuestionSessionSchema, {
-							sessionId: sid,
-							project: q.project,
-							t3codeThreadId: q.t3codeThreadId,
-							live: num(r.s_live) !== 0,
-							questionIds: [],
-						});
-						sessionsById.set(sid, entry);
-						sessions.push(entry);
-					} else if (!entry.t3codeThreadId && q.t3codeThreadId) {
-						entry.t3codeThreadId = q.t3codeThreadId;
-					}
-					entry.questionIds.push(q.id);
-					if (q.state === QuestionState.OPEN) entry.open += 1;
-					else if (q.state === QuestionState.ANSWERED) entry.answered += 1;
-					else if (q.state === QuestionState.DISMISSED) entry.dismissed += 1;
+		const rows = this.sql.rows(
+			`SELECT q.id, q.rank, p.name AS project, q.doc,
+			        q.t3code_thread_id AS q_t3code_thread_id,
+			        COALESCE(s.t3code_thread_id, '') AS s_t3code_thread_id,
+			        (s.id IS NOT NULL AND s.ended_at IS NULL) AS s_live
+			 FROM questions q
+			 JOIN projects p ON p.id = q.project_id
+			 LEFT JOIN sessions s ON s.id = q.asked_by
+			 ${where}
+			 ORDER BY ${orderBy} LIMIT ?`,
+			...args,
+			filter.limit > 0 ? filter.limit : -1,
+		);
+		const total =
+			filter.limit > 0 && rows.length >= filter.limit
+				? num(
+						this.sql
+							.exec(
+								`SELECT COUNT(*) AS total
+								 FROM questions q
+								 JOIN projects p ON p.id = q.project_id
+								 LEFT JOIN sessions s ON s.id = q.asked_by
+								 ${where}`,
+								...args,
+							)
+							.one().total,
+					)
+				: rows.length;
+		const questions = rows.map((r) => {
+			const q = questionRow(r);
+			const sid = q.asked?.session ?? "";
+			if (sid) {
+				let entry = sessionsById.get(sid);
+				if (!entry) {
+					entry = create(QuestionSessionSchema, {
+						sessionId: sid,
+						project: q.project,
+						t3codeThreadId: q.t3codeThreadId,
+						live: num(r.s_live) !== 0,
+						questionIds: [],
+					});
+					sessionsById.set(sid, entry);
+					sessions.push(entry);
+				} else if (!entry.t3codeThreadId && q.t3codeThreadId) {
+					entry.t3codeThreadId = q.t3codeThreadId;
 				}
-				return q;
-			});
+				entry.questionIds.push(q.id);
+				if (q.state === QuestionState.OPEN) entry.open += 1;
+				else if (q.state === QuestionState.ANSWERED) entry.answered += 1;
+				else if (q.state === QuestionState.DISMISSED) entry.dismissed += 1;
+			}
+			return q;
+		});
 		return { questions, total, sessions };
 	}
 

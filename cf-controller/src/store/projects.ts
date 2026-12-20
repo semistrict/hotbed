@@ -25,6 +25,7 @@ export class ProjectStore {
 	private reposCache: Repo[] | null = null;
 	private projectsCache: Project[] | null = null;
 	private projectsByNameCache: Map<string, Project> | null = null;
+	private projectIdsByNameCache: Map<string, number> | null = null;
 
 	constructor(private readonly sql: SqlKernel) {
 		this.sql.onRollback(() => {
@@ -40,11 +41,24 @@ export class ProjectStore {
 	private invalidateProjects(): void {
 		this.projectsCache = null;
 		this.projectsByNameCache = null;
+		this.projectIdsByNameCache = null;
 	}
 
-	private loadProjects(): { list: Project[]; byName: Map<string, Project> } {
-		if (this.projectsCache !== null && this.projectsByNameCache !== null) {
-			return { list: this.projectsCache, byName: this.projectsByNameCache };
+	private loadProjects(): {
+		list: Project[];
+		byName: Map<string, Project>;
+		idsByName: Map<string, number>;
+	} {
+		if (
+			this.projectsCache !== null &&
+			this.projectsByNameCache !== null &&
+			this.projectIdsByNameCache !== null
+		) {
+			return {
+				list: this.projectsCache,
+				byName: this.projectsByNameCache,
+				idsByName: this.projectIdsByNameCache,
+			};
 		}
 		const rows = this.sql
 			.exec("SELECT id, name, created_at, setup FROM projects ORDER BY name")
@@ -62,12 +76,20 @@ export class ProjectStore {
 			}
 			list.push(str(r.remote));
 		}
-		const list = rows.map((r) => this.fromRow(r, byPid.get(num(r.id)) ?? []));
+		const list: Project[] = [];
 		const byName = new Map<string, Project>();
-		for (const p of list) byName.set(p.name, p);
+		const idsByName = new Map<string, number>();
+		for (const r of rows) {
+			const pid = num(r.id);
+			const p = this.fromRow(r, byPid.get(pid) ?? []);
+			list.push(p);
+			byName.set(p.name, p);
+			idsByName.set(p.name, pid);
+		}
 		this.projectsCache = list;
 		this.projectsByNameCache = byName;
-		return { list, byName };
+		this.projectIdsByNameCache = idsByName;
+		return { list, byName, idsByName };
 	}
 
 	putRepo(repo: Repo): void {
@@ -119,13 +141,13 @@ export class ProjectStore {
 	}
 
 	idByName(name: string): number {
-		const rows = this.sql.exec("SELECT id FROM projects WHERE name = ?", name).toArray();
-		if (rows.length === 0) {
+		const pid = this.loadProjects().idsByName.get(name);
+		if (pid === undefined) {
 			throw hotbedError(ErrorCode.NotFound, `no project ${name}`).withSuggestion(
 				"hotbed project ls",
 			);
 		}
-		return num(rows[0].id);
+		return pid;
 	}
 
 	add(name: string, remotes: string[], by: Stamp): Project {
@@ -136,6 +158,9 @@ export class ProjectStore {
 					name,
 					by.at,
 				);
+				if (ins.rowsWritten > 0) {
+					this.invalidateProjects();
+				}
 				const pid = this.idByName(name);
 				if (ins.rowsWritten > 0) {
 					this.recordChange(pid, "created", "", by);

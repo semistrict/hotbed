@@ -11,6 +11,24 @@ export class TokenStore {
 	 * caching avoids a SQLite lookup on every worker heartbeat and event push.
 	 */
 	private readonly workerTokenCache = new Map<string, { nodeId: string; hostname: string }>();
+	/**
+	 * Cached active API tokens (positive hits only so bogus tokens cannot grow
+	 * memory). TokenStore is the sole writer of api_tokens in ControllerDO;
+	 * caching avoids a SQLite lookup on every CLI/MCP/API-token RPC while still
+	 * persisting throttled last_used_at updates every 60s.
+	 */
+	private readonly apiTokenCache = new Map<
+		string,
+		{
+			id: string;
+			name: string;
+			userId: string;
+			login: string;
+			orgRole: string;
+			expiresAt: number | null;
+			lastUsedAt: number | null;
+		}
+	>();
 
 	constructor(
 		private readonly sql: SqlKernel,
@@ -18,6 +36,7 @@ export class TokenStore {
 	) {
 		this.sql.onRollback(() => {
 			this.workerTokenCache.clear();
+			this.apiTokenCache.clear();
 		});
 	}
 
@@ -159,57 +178,90 @@ export class TokenStore {
 		createdAt: number;
 		expiresAt: number | null;
 	}): void {
-		this.sql.db
-			.insert(dbSchema.apiTokens)
-			.values({
+		try {
+			this.sql.db
+				.insert(dbSchema.apiTokens)
+				.values({
+					id: row.id,
+					tokenHash: row.tokenHash,
+					name: row.name,
+					userId: row.userId,
+					login: row.login,
+					orgRole: row.orgRole,
+					createdAt: row.createdAt,
+					lastUsedAt: null,
+					expiresAt: row.expiresAt,
+					revokedAt: null,
+				})
+				.run();
+			this.apiTokenCache.set(row.tokenHash, {
 				id: row.id,
-				tokenHash: row.tokenHash,
 				name: row.name,
 				userId: row.userId,
 				login: row.login,
 				orgRole: row.orgRole,
-				createdAt: row.createdAt,
-				lastUsedAt: null,
 				expiresAt: row.expiresAt,
-				revokedAt: null,
-			})
-			.run();
+				lastUsedAt: null,
+			});
+		} catch (err) {
+			this.apiTokenCache.delete(row.tokenHash);
+			throw err;
+		}
 	}
 
 	findApiToken(
 		tokenHash: string,
 		nowMs: number,
 	): { id: string; name: string; userId: string; login: string; orgRole: string } | null {
-		const row = this.sql.db
-			.select({
-				id: dbSchema.apiTokens.id,
-				name: dbSchema.apiTokens.name,
-				userId: dbSchema.apiTokens.userId,
-				login: dbSchema.apiTokens.login,
-				orgRole: dbSchema.apiTokens.orgRole,
-				expiresAt: dbSchema.apiTokens.expiresAt,
-				revokedAt: dbSchema.apiTokens.revokedAt,
-				lastUsedAt: dbSchema.apiTokens.lastUsedAt,
-			})
-			.from(dbSchema.apiTokens)
-			.where(eq(dbSchema.apiTokens.tokenHash, tokenHash))
-			.get();
-		if (!row || row.revokedAt !== null) return null;
-		if (row.expiresAt !== null && row.expiresAt <= nowMs) return null;
+		let entry = this.apiTokenCache.get(tokenHash);
+		if (entry) {
+			if (entry.expiresAt !== null && entry.expiresAt <= nowMs) {
+				this.apiTokenCache.delete(tokenHash);
+				return null;
+			}
+		} else {
+			const row = this.sql.db
+				.select({
+					id: dbSchema.apiTokens.id,
+					name: dbSchema.apiTokens.name,
+					userId: dbSchema.apiTokens.userId,
+					login: dbSchema.apiTokens.login,
+					orgRole: dbSchema.apiTokens.orgRole,
+					expiresAt: dbSchema.apiTokens.expiresAt,
+					revokedAt: dbSchema.apiTokens.revokedAt,
+					lastUsedAt: dbSchema.apiTokens.lastUsedAt,
+				})
+				.from(dbSchema.apiTokens)
+				.where(eq(dbSchema.apiTokens.tokenHash, tokenHash))
+				.get();
+			if (!row || row.revokedAt !== null) return null;
+			if (row.expiresAt !== null && row.expiresAt <= nowMs) return null;
+			entry = {
+				id: row.id,
+				name: row.name,
+				userId: row.userId,
+				login: row.login,
+				orgRole: row.orgRole,
+				expiresAt: row.expiresAt,
+				lastUsedAt: row.lastUsedAt,
+			};
+			this.apiTokenCache.set(tokenHash, entry);
+		}
 		// Throttle last_used_at updates to once per minute to avoid write amplification.
-		if (row.lastUsedAt === null || nowMs - row.lastUsedAt > 60_000) {
+		if (entry.lastUsedAt === null || nowMs - entry.lastUsedAt > 60_000) {
 			this.sql.db
 				.update(dbSchema.apiTokens)
 				.set({ lastUsedAt: nowMs })
-				.where(eq(dbSchema.apiTokens.id, row.id))
+				.where(eq(dbSchema.apiTokens.id, entry.id))
 				.run();
+			entry.lastUsedAt = nowMs;
 		}
 		return {
-			id: row.id,
-			name: row.name,
-			userId: row.userId,
-			login: row.login,
-			orgRole: row.orgRole,
+			id: entry.id,
+			name: entry.name,
+			userId: entry.userId,
+			login: entry.login,
+			orgRole: entry.orgRole,
 		};
 	}
 
@@ -262,23 +314,35 @@ export class TokenStore {
 	revokeApiToken(id: string, nowMs: number): boolean {
 		const existing = this.getApiToken(id);
 		if (!existing) return false;
-		if (existing.revokedAt === null) {
-			this.sql.db
-				.update(dbSchema.apiTokens)
-				.set({ revokedAt: nowMs })
-				.where(eq(dbSchema.apiTokens.id, id))
-				.run();
+		try {
+			if (existing.revokedAt === null) {
+				this.sql.db
+					.update(dbSchema.apiTokens)
+					.set({ revokedAt: nowMs })
+					.where(eq(dbSchema.apiTokens.id, id))
+					.run();
+			}
+			return true;
+		} finally {
+			for (const [hash, entry] of this.apiTokenCache) {
+				if (entry.id === id) this.apiTokenCache.delete(hash);
+			}
 		}
-		return true;
 	}
 
 	revokeApiTokensForUser(userId: string, nowMs: number): number {
 		if (!userId) return 0;
-		const res = this.sql.exec(
-			"UPDATE api_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
-			nowMs,
-			userId,
-		);
-		return res.rowsWritten;
+		try {
+			const res = this.sql.exec(
+				"UPDATE api_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
+				nowMs,
+				userId,
+			);
+			return res.rowsWritten;
+		} finally {
+			for (const [hash, entry] of this.apiTokenCache) {
+				if (entry.userId === userId) this.apiTokenCache.delete(hash);
+			}
+		}
 	}
 }

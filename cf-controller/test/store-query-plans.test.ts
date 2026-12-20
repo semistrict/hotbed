@@ -3,12 +3,16 @@ import { create } from "@bufbuild/protobuf";
 import { describe, expect, it } from "vite-plus/test";
 import type { ControllerEnv } from "../src/controller-do.ts";
 import {
+	CloudNodeSchema,
+	CloudNodeState,
 	FindingDecision,
 	FindingSchema,
 	FindingSeverity,
 	GitCredentialSchema,
 	MemoryContentSchema,
 	MemoryScope,
+	PromptSchema,
+	QuestionOrder,
 	QuickResponse,
 	ReviewEventSchema,
 	ReviewerSchema,
@@ -760,5 +764,187 @@ describe("ControllerStore SQLite query plans and batched review counts", () => {
 		expect(res.oldSlugFound).toBe(false);
 		expect(res.memAgentSlugAfterRename).toBe("fixer-v2");
 		expect(res.skillCountAfterRollback).toBe(1);
+	});
+
+	it("caches ProjectStore.idByName, TokenStore.findApiToken, and CloudStore.tryGet, and skips redundant COUNT(*) in QuestionStore/AgentStore list", async () => {
+		const res = await runInDurableObject(
+			(env as unknown as ControllerEnv).CONTROLLER.getByName("hot-lookup-caches-test"),
+			(instance, state) => {
+				const store = (instance as unknown as { store: ControllerStore }).store;
+				const now = 1_700_000_000_000;
+				const stamp = create(StampSchema, { at: BigInt(now), host: "test", session: "s-1" });
+				store.projects.add("alpha", [], stamp);
+				store.projects.add("beta", [], stamp);
+
+				store.tokens.putApiToken({
+					id: "tok-1",
+					tokenHash: "hash-1",
+					name: "cli",
+					userId: "u-1",
+					login: "ramon",
+					orgRole: "owner",
+					createdAt: now,
+					expiresAt: now + 300_000,
+				});
+				// First lookup writes initial last_used_at.
+				const firstTok = store.tokens.findApiToken("hash-1", now);
+
+				store.cloud.add(
+					create(CloudNodeSchema, {
+						hostname: "vultr-1",
+						state: CloudNodeState.READY,
+						nodeId: "n-1",
+						created: stamp,
+					}),
+					"jt-1",
+				);
+				// Warm CloudStore.nodesCache.
+				store.cloud.list();
+
+				store.questions.add(
+					"alpha",
+					"",
+					[
+						create(PromptSchema, { header: "Q1", question: "First?" }),
+						create(PromptSchema, { header: "Q2", question: "Second?" }),
+					],
+					null,
+					stamp,
+				);
+				store.agents.create({
+					slug: "a1",
+					name: "Agent 1",
+					description: "desc",
+					avatarSeed: "s1",
+					project: "alpha",
+					t3codeThreadId: "t1",
+					t3codeThreadUrl: "",
+					sessionId: "s-1",
+					by: stamp,
+				});
+				store.agents.create({
+					slug: "a2",
+					name: "Agent 2",
+					description: "desc",
+					avatarSeed: "s2",
+					project: "alpha",
+					t3codeThreadId: "t2",
+					t3codeThreadUrl: "",
+					sessionId: "s-1",
+					by: stamp,
+				});
+
+				// Warm ProjectStore cache.
+				store.projects.list();
+
+				let cacheSqlCalls = 0;
+				const origExec = state.storage.sql.exec.bind(state.storage.sql);
+				state.storage.sql.exec = ((query: string, ...bindings: unknown[]) => {
+					cacheSqlCalls++;
+					return origExec(query, ...bindings);
+				}) as typeof state.storage.sql.exec;
+				const pidAlpha = store.projects.idByName("alpha");
+				const pidBeta = store.projects.idByName("beta");
+				const cachedTok = store.tokens.findApiToken("hash-1", now + 10_000);
+				const cachedCloud = store.cloud.tryGet("vultr-1");
+				const missingCloud = store.cloud.tryGet("missing");
+
+				// QuestionStore.list and AgentStore.list without hitting limit: 1 SQL call each.
+				let qShortCalls = 0;
+				state.storage.sql.exec = ((query: string, ...bindings: unknown[]) => {
+					qShortCalls++;
+					return origExec(query, ...bindings);
+				}) as typeof state.storage.sql.exec;
+				const qShort = store.questions.list({
+					states: [],
+					order: QuestionOrder.NEWEST,
+					project: "alpha",
+					askedBy: "",
+					t3codeThreadId: "",
+					limit: 10,
+				});
+
+				let qCappedCalls = 0;
+				state.storage.sql.exec = ((query: string, ...bindings: unknown[]) => {
+					qCappedCalls++;
+					return origExec(query, ...bindings);
+				}) as typeof state.storage.sql.exec;
+				const qCapped = store.questions.list({
+					states: [],
+					order: QuestionOrder.NEWEST,
+					project: "alpha",
+					askedBy: "",
+					t3codeThreadId: "",
+					limit: 1,
+				});
+
+				let aShortCalls = 0;
+				state.storage.sql.exec = ((query: string, ...bindings: unknown[]) => {
+					aShortCalls++;
+					return origExec(query, ...bindings);
+				}) as typeof state.storage.sql.exec;
+				const aShort = store.agents.list({ project: "alpha", limit: 10 });
+
+				let aCappedCalls = 0;
+				state.storage.sql.exec = ((query: string, ...bindings: unknown[]) => {
+					aCappedCalls++;
+					return origExec(query, ...bindings);
+				}) as typeof state.storage.sql.exec;
+				const aCapped = store.agents.list({ project: "alpha", limit: 1 });
+				state.storage.sql.exec = origExec;
+
+				// Revoking API token evicts cache; rollback restores cache cleanly.
+				try {
+					store.kernel.tx(() => {
+						store.tokens.revokeApiToken("tok-1", now + 20_000);
+						expect(store.tokens.findApiToken("hash-1", now + 20_000)).toBeNull();
+						throw new Error("rollback");
+					});
+				} catch {
+					// expected
+				}
+				const tokAfterRollback = store.tokens.findApiToken("hash-1", now + 20_000);
+				// Expired token returns null and evicts cache.
+				const tokExpired = store.tokens.findApiToken("hash-1", now + 300_001);
+
+				return {
+					cacheSqlCalls,
+					pidAlpha,
+					pidBeta,
+					firstTokId: firstTok?.id ?? "",
+					cachedTokId: cachedTok?.id ?? "",
+					cachedCloudHost: cachedCloud?.hostname ?? "",
+					missingCloudIsNull: missingCloud === null,
+					qShortCalls,
+					qShortTotal: qShort.total,
+					qCappedCalls,
+					qCappedTotal: qCapped.total,
+					aShortCalls,
+					aShortTotal: aShort.total,
+					aCappedCalls,
+					aCappedTotal: aCapped.total,
+					tokAfterRollbackId: tokAfterRollback?.id ?? "",
+					tokExpiredIsNull: tokExpired === null,
+				};
+			},
+		);
+
+		expect(res.cacheSqlCalls).toBe(0);
+		expect(res.pidAlpha).toBeGreaterThan(0);
+		expect(res.pidBeta).toBeGreaterThan(res.pidAlpha);
+		expect(res.firstTokId).toBe("tok-1");
+		expect(res.cachedTokId).toBe("tok-1");
+		expect(res.cachedCloudHost).toBe("vultr-1");
+		expect(res.missingCloudIsNull).toBe(true);
+		expect(res.qShortCalls).toBe(1);
+		expect(res.qShortTotal).toBe(2);
+		expect(res.qCappedCalls).toBe(2);
+		expect(res.qCappedTotal).toBe(2);
+		expect(res.aShortCalls).toBe(1);
+		expect(res.aShortTotal).toBe(2);
+		expect(res.aCappedCalls).toBe(2);
+		expect(res.aCappedTotal).toBe(2);
+		expect(res.tokAfterRollbackId).toBe("tok-1");
+		expect(res.tokExpiredIsNull).toBe(true);
 	});
 });

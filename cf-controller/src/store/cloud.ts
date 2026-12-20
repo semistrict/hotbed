@@ -82,6 +82,10 @@ export class CloudStore {
 	}
 
 	tryGet(hostname: string): CloudNode | null {
+		if (this.nodesCache !== null) {
+			const hit = this.nodesCache.find((n) => n.hostname === hostname);
+			return hit ? clone(CloudNodeSchema, hit) : null;
+		}
 		const rows = this.sql
 			.exec("SELECT doc FROM cloud_nodes WHERE hostname = ?", hostname)
 			.toArray();
