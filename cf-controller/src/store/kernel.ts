@@ -35,10 +35,16 @@ export function bindValue(b: unknown): unknown {
 export class SqlKernel {
 	readonly db: DrizzleSqliteDODatabase<typeof dbSchema>;
 	private readonly storage: DurableObjectStorage;
+	private readonly rollbackHooks: Array<() => void> = [];
 
 	constructor(storage: DurableObjectStorage, db: DrizzleSqliteDODatabase<typeof dbSchema>) {
 		this.storage = storage;
 		this.db = db;
+	}
+
+	/** Registers a hook invoked whenever a `tx(...)` throws and rolls back SQLite. */
+	onRollback(fn: () => void): void {
+		this.rollbackHooks.push(fn);
 	}
 
 	exec<T extends Row = Row>(query: string, ...bindings: unknown[]): SqlStorageCursor<T> {
@@ -61,7 +67,12 @@ export class SqlKernel {
 	}
 
 	tx<T>(fn: () => T): T {
-		return this.storage.transactionSync(fn);
+		try {
+			return this.storage.transactionSync(fn);
+		} catch (err) {
+			for (const hook of this.rollbackHooks) hook();
+			throw err;
+		}
 	}
 }
 

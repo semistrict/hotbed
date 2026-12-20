@@ -64,9 +64,26 @@ export function workspaceReleasedError(
 	return new WorkspaceReleasedError(row.id, row.releasedReason);
 }
 
+function firstForkAtOrAfter(items: ForkRow[], sinceMs: number): number {
+	let lo = 0;
+	let hi = items.length;
+	while (lo < hi) {
+		const mid = (lo + hi) >>> 1;
+		if (items[mid].at < sinceMs) lo = mid + 1;
+		else hi = mid;
+	}
+	return lo;
+}
+
 /** The workspaces rows: which session holds which workspace on which node, and when it was released. */
 export class WorkspaceStore {
-	constructor(private readonly sql: SqlKernel) {}
+	private forksCache: { sinceMs: number; items: ForkRow[] } | null = null;
+
+	constructor(private readonly sql: SqlKernel) {
+		this.sql.onRollback(() => {
+			this.forksCache = null;
+		});
+	}
 
 	/** Adds the workspace if its session is live; false if the session has ended. */
 	addLive(
@@ -89,13 +106,14 @@ export class WorkspaceStore {
 			throwaway ? 1 : 0,
 			sessionId,
 		);
+		if (res.rowsWritten > 0) this.forksCache = null;
 		return res.rowsWritten > 0;
 	}
 
 	/** Records a workspace a node reports, if it belongs to a session and is not yet known. */
 	note(nodeId: string, ws: Workspace): void {
 		if (!ws.sessionId) return;
-		this.sql.exec(
+		const ins = this.sql.exec(
 			"INSERT OR IGNORE INTO workspaces (id, session_id, node_id, agent, created_at, throwaway) VALUES (?, ?, ?, ?, ?, ?)",
 			ws.id,
 			ws.sessionId,
@@ -104,12 +122,14 @@ export class WorkspaceStore {
 			ws.createdAt,
 			ws.throwaway ? 1 : 0,
 		);
+		if (ins.rowsWritten > 0) this.forksCache = null;
 		if (ws.forkMillis > 0n) {
-			this.sql.exec(
+			const upd = this.sql.exec(
 				"UPDATE workspaces SET fork_millis = ? WHERE id = ? AND fork_millis IS NULL",
 				ws.forkMillis,
 				ws.id,
 			);
+			if (upd.rowsWritten > 0) this.forksCache = null;
 		}
 		if (ws.diskPeakBytes > 0n) {
 			this.sql.exec(
@@ -167,7 +187,8 @@ export class WorkspaceStore {
 	}
 
 	drop(id: string): void {
-		this.sql.exec("DELETE FROM workspaces WHERE id = ?", id);
+		const res = this.sql.exec("DELETE FROM workspaces WHERE id = ?", id);
+		if (res.rowsWritten > 0) this.forksCache = null;
 	}
 
 	get(id: string): WorkspaceRow {
@@ -244,11 +265,27 @@ export class WorkspaceStore {
 	}
 
 	forksSince(sinceMs: number): ForkRow[] {
-		return this.sql
+		if (sinceMs <= 0) {
+			return this.sql
+				.rows(
+					"SELECT created_at, COALESCE(fork_millis, -1) AS fm FROM workspaces WHERE created_at >= ? ORDER BY created_at",
+					sinceMs,
+				)
+				.map((r) => ({ at: num(r.created_at), millis: num(r.fm) }));
+		}
+		if (this.forksCache !== null && sinceMs >= this.forksCache.sinceMs) {
+			const drop = firstForkAtOrAfter(this.forksCache.items, sinceMs);
+			if (drop > 0) this.forksCache.items.splice(0, drop);
+			this.forksCache.sinceMs = sinceMs;
+			return this.forksCache.items.slice();
+		}
+		const items = this.sql
 			.rows(
-				"SELECT created_at, COALESCE(fork_millis, -1) AS fm FROM workspaces WHERE created_at >= ?",
+				"SELECT created_at, COALESCE(fork_millis, -1) AS fm FROM workspaces WHERE created_at >= ? ORDER BY created_at",
 				sinceMs,
 			)
 			.map((r) => ({ at: num(r.created_at), millis: num(r.fm) }));
+		this.forksCache = { sinceMs, items };
+		return items.slice();
 	}
 }

@@ -33,12 +33,29 @@ function historyRow(r: Row): FinishedCommand {
 	return f;
 }
 
+function firstHistoryAtOrAfter(items: FinishedCommand[], sinceMs: number): number {
+	let lo = 0;
+	let hi = items.length;
+	while (lo < hi) {
+		const mid = (lo + hi) >>> 1;
+		if (Number(items[mid].endedAt) < sinceMs) lo = mid + 1;
+		else hi = mid;
+	}
+	return lo;
+}
+
 /** Everything known of a command: its routing row, its node_state view, the base it built, and its history once finished. */
 export class CommandStore {
+	private historyCache: { sinceMs: number; items: FinishedCommand[] } | null = null;
+
 	constructor(
 		private readonly sql: SqlKernel,
 		private readonly freshens: FreshenStore,
-	) {}
+	) {
+		this.sql.onRollback(() => {
+			this.historyCache = null;
+		});
+	}
 
 	add(id: string, sessionId: string, nodeId: string, workspaceId: string, atMs: number): void {
 		this.sql.exec(
@@ -115,13 +132,20 @@ export class CommandStore {
 
 	addHistory(nodeId: string, f: FinishedCommand): void {
 		let projectId: number | null = null;
+		let projectName = "";
 		if (f.sessionId) {
-			const r = this.sql.first("SELECT project_id FROM sessions WHERE id = ?", f.sessionId);
-			if (r) projectId = num(r.project_id);
+			const r = this.sql.first(
+				"SELECT s.project_id, COALESCE(p.name, '') AS project FROM sessions s LEFT JOIN projects p ON p.id = s.project_id WHERE s.id = ?",
+				f.sessionId,
+			);
+			if (r) {
+				projectId = num(r.project_id);
+				projectName = str(r.project);
+			}
 		}
 		const stored = clone(FinishedCommandSchema, f);
 		stored.project = "";
-		this.sql.exec(
+		const res = this.sql.exec(
 			"INSERT OR IGNORE INTO history (id, node_id, repo_id, project_id, session_id, ended_at, doc) VALUES (?, ?, ?, ?, ?, ?, ?)",
 			f.id,
 			nodeId,
@@ -131,6 +155,19 @@ export class CommandStore {
 			f.endedAt,
 			marshal(FinishedCommandSchema, stored),
 		);
+		if (res.rowsWritten > 0 && this.historyCache !== null) {
+			const endedMs = Number(f.endedAt);
+			if (endedMs >= this.historyCache.sinceMs) {
+				const cached = clone(FinishedCommandSchema, stored);
+				cached.project = projectName;
+				const items = this.historyCache.items;
+				if (items.length === 0 || Number(items[items.length - 1].endedAt) <= endedMs) {
+					items.push(cached);
+				} else {
+					items.splice(firstHistoryAtOrAfter(items, endedMs), 0, cached);
+				}
+			}
+		}
 	}
 
 	finished(id: string): FinishedCommand | null {
@@ -139,9 +176,22 @@ export class CommandStore {
 	}
 
 	historySince(sinceMs: number): FinishedCommand[] {
-		return this.sql
+		if (sinceMs <= 0) {
+			return this.sql
+				.rows(`${HISTORY_SELECT} WHERE h.ended_at >= ? ORDER BY h.ended_at`, sinceMs)
+				.map(historyRow);
+		}
+		if (this.historyCache !== null && sinceMs >= this.historyCache.sinceMs) {
+			const drop = firstHistoryAtOrAfter(this.historyCache.items, sinceMs);
+			if (drop > 0) this.historyCache.items.splice(0, drop);
+			this.historyCache.sinceMs = sinceMs;
+			return this.historyCache.items.slice();
+		}
+		const items = this.sql
 			.rows(`${HISTORY_SELECT} WHERE h.ended_at >= ? ORDER BY h.ended_at`, sinceMs)
 			.map(historyRow);
+		this.historyCache = { sinceMs, items };
+		return items.slice();
 	}
 
 	historyMatching(
@@ -192,6 +242,7 @@ export class CommandStore {
 	prune(nowMs: number): void {
 		const cutoff = nowMs - KEEP_HISTORY_MS;
 		this.sql.exec("DELETE FROM history WHERE ended_at < ?", cutoff);
+		this.historyCache = null;
 		this.sql.exec(
 			`DELETE FROM commands WHERE created_at < ?
 			 AND id NOT IN (SELECT id FROM node_state WHERE kind = 'command')

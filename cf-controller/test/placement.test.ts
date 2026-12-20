@@ -1957,35 +1957,53 @@ describe("scheduled CI interactive headroom (#19101)", () => {
 		expect(interactive.chosen?.host).toBe("ubu1");
 	});
 
-	it("allows scheduled CI to pack a node when another eligible node still holds interactive headroom", () => {
-		// 168 GiB host with 20 GiB free -> ~11.6 GiB usable room under FULL_RAM_FRAC (0.95).
-		// An 8 GiB job fits in vultr's 11.6 GiB room but leaves only 3.6 GiB (< 12 GiB headroom),
-		// so solo it is held back. With ubu1 holding ~13.1 GiB (>= 12 GiB headroom), ubu1 itself
-		// is protected from the 8 GiB job while vultr is allowed to be packed.
-		const vultrAlmostFull = vmNode({
+	it("enforces per-node 25% headroom on large nodes so scheduled CI cannot overbook them even when another node has headroom (#19191)", () => {
+		// 168 GiB host requires 42 GiB (25%) free from scheduled CI so post-launch
+		// VM RSS growth cannot pack it to 0 B free even while another node has headroom.
+		const vultrHigh = vmNode({
 			host: "vultr",
 			ram: 168n * GiB,
-			free: 20n * GiB,
-			running: 9,
+			free: 48n * GiB, // usable room under FULL_RAM_FRAC (0.95) is ~39.6 GiB (< 42 GiB)
+			running: 8,
 		});
-		const ubu1Free = vmNode({ host: "ubu1", ram: 19n * GiB, free: 14n * GiB, running: 0 });
+		const ubu1Busy = vmNode({
+			host: "ubu1",
+			ram: 19n * GiB,
+			free: 12n * GiB, // usable room ~11.05 GiB; 8 GiB job leaves ~3.05 GiB (< 4.75 GiB 25% floor)
+			running: 1,
+		});
 		const queue = new CIMemoryQueue();
 
-		const soloHeld = chooseCandidate(
-			[vultrAlmostFull],
+		// Both nodes are held back at their own 25% headroom floors (42 GiB on vultr, 4.75 GiB on ubu1).
+		const bothHeld = chooseCandidate(
+			[vultrHigh, ubu1Busy],
 			create(PlacementSchema, { memoryEstimateBytes: 8n * GiB }),
 			[],
 			false,
 			{ ciWait: { queue, jobId: "hunt/hostile-2", now: 0, scheduled: true } },
 		);
-		expect(soloHeld.allBusy).toBe(true);
+		expect(bothHeld.allBusy).toBe(true);
+		expect(bothHeld.busyReasons?.join("\n")).toContain(
+			"vultr: reserving 42.0 GiB interactive headroom from scheduled CI",
+		);
+		expect(bothHeld.busyReasons?.join("\n")).toContain(
+			"ubu1: reserving 4.8 GiB interactive headroom from scheduled CI",
+		);
 
+		// Once vultr has enough room to stay >= 42 GiB after the 8 GiB job (60 GiB free -> 51.6 GiB usable -> 43.6 GiB left),
+		// scheduled CI places on vultr while ubu1 remains protected.
+		const vultrRoomy = vmNode({
+			host: "vultr",
+			ram: 168n * GiB,
+			free: 60n * GiB,
+			running: 6,
+		});
 		const sched = chooseCandidate(
-			[vultrAlmostFull, ubu1Free],
+			[vultrRoomy, ubu1Busy],
 			create(PlacementSchema, { memoryEstimateBytes: 8n * GiB }),
 			[],
 			false,
-			{ ciWait: { queue, jobId: "hunt/hostile-2", now: 0, scheduled: true } },
+			{ ciWait: { queue, jobId: "hunt/hostile-3", now: 0, scheduled: true } },
 		);
 		expect(sched.chosen?.host).toBe("vultr");
 	});

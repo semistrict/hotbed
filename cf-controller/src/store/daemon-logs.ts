@@ -15,7 +15,13 @@ export const KEEP_DAEMON_LOGS_MS = 14 * 24 * 3600_000;
 
 /** daemon_logs: the controller's own warnings and errors, kept KEEP_DAEMON_LOGS_MS. */
 export class DaemonLogStore {
-	constructor(private readonly sql: SqlKernel) {}
+	private summaryCache: { key: string; value: DaemonLogSource } | null = null;
+
+	constructor(private readonly sql: SqlKernel) {
+		this.sql.onRollback(() => {
+			this.summaryCache = null;
+		});
+	}
 
 	log(
 		level: DaemonLogLevel,
@@ -31,9 +37,10 @@ export class DaemonLogStore {
 			msg,
 			attrsJson,
 		);
+		this.summaryCache = null;
 	}
 
-	summary(host: string, nowMs: number): DaemonLogSource {
+	private summaryFresh(host: string, nowMs: number): DaemonLogSource {
 		const since = nowMs - 24 * 3600_000;
 		// Range-scan only the last 24h via daemon_logs_at instead of scanning
 		// all 14 days of daemon_logs, and read MAX(at) via a single index seek.
@@ -61,6 +68,14 @@ export class DaemonLogStore {
 			files: 1,
 			maxAgeDays: 14,
 		});
+	}
+
+	summary(host: string, nowMs: number): DaemonLogSource {
+		const key = `${host}:${Math.floor(nowMs / 60_000)}`;
+		if (this.summaryCache?.key === key) return this.summaryCache.value;
+		const value = this.summaryFresh(host, nowMs);
+		this.summaryCache = { key, value };
+		return value;
 	}
 
 	query(
@@ -125,12 +140,13 @@ export class DaemonLogStore {
 		}
 		return create(GetDaemonLogsResponseSchema, {
 			entries,
-			sources: [this.summary(host, nowMs)],
+			sources: [this.summaryFresh(host, nowMs)],
 			truncated,
 		});
 	}
 
 	prune(nowMs: number): void {
 		this.sql.exec("DELETE FROM daemon_logs WHERE at < ?", nowMs - KEEP_DAEMON_LOGS_MS);
+		this.summaryCache = null;
 	}
 }

@@ -13,10 +13,13 @@ import {
 	CloudflareCredentialSchema,
 	CommandSchema,
 	CommandState,
+	DaemonLogLevel,
 	EventSchema,
 	FindingDecision,
 	FindingDecisionSchema,
+	FinishedCommandSchema,
 	HeartbeatRequestSchema,
+	PlacementDecisionSchema,
 	PushEventsRequestSchema,
 	QuestionState,
 	QuestionStateSchema,
@@ -1225,5 +1228,84 @@ describe("ControllerDO SQLite writes", () => {
 			);
 			expect(store.meta.get("public_origin")).toBe("https://hotbed.semistrict.com");
 		});
+	});
+
+	it("serves repeated snapshot history, forks, placements, and daemonLog summary reads from memory", async () => {
+		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName("snapshot-hot-caches");
+		const now = 1_800_000_000_000;
+		const dayMs = now - 24 * 3600_000;
+		await runInDurableObject(stub, (instance: ControllerDO) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			store.projects.add("proj-a", [], create(StampSchema, { at: BigInt(now - 10_000) }));
+			store.sessions.start("sess-1", "agent", "proj-a", { id: "", url: "" }, now - 9000);
+			store.workspaces.addLive("ws-1", "sess-1", "node-1", "agent", now - 8000);
+			store.commands.addHistory(
+				"node-1",
+				create(FinishedCommandSchema, {
+					id: "cmd-1",
+					sessionId: "sess-1",
+					repoId: "repo-1",
+					state: CommandState.SUCCEEDED,
+					endedAt: BigInt(now - 5000),
+				}),
+			);
+			store.fleet.addPlacement(
+				create(PlacementDecisionSchema, { sessionId: "sess-1" }),
+				now - 4000,
+			);
+			store.daemonLogs.log(DaemonLogLevel.WARN, "controller warning", undefined, now - 3000);
+		});
+
+		// Warm all 4 snapshot hot caches once.
+		const warm = await rowsReadBy(stub, (store) => ({
+			history: store.commands.historySince(dayMs),
+			forks: store.workspaces.forksSince(dayMs),
+			placements: store.fleet.placementsSince(dayMs, 50),
+			logs: store.daemonLogs.summary("ctrl", now),
+		}));
+		expect(warm.rowsRead).toBeGreaterThan(0);
+		expect(warm.result.history.map((h) => [h.id, h.project])).toEqual([["cmd-1", "proj-a"]]);
+		expect(warm.result.forks).toHaveLength(1);
+		expect(warm.result.placements).toHaveLength(1);
+		expect(warm.result.logs.warns24h).toBe(1);
+
+		// Subsequent 1s snapshot poll reads ZERO SQLite rows from all 4 stores.
+		const steady = await rowsReadBy(stub, (store) => ({
+			history: store.commands.historySince(dayMs + 1000),
+			forks: store.workspaces.forksSince(dayMs + 1000),
+			placements: store.fleet.placementsSince(dayMs + 1000, 50),
+			logs: store.daemonLogs.summary("ctrl", now + 1000),
+		}));
+		expect(steady.rowsRead).toBe(0);
+		expect(steady.result.history.map((h) => h.id)).toEqual(["cmd-1"]);
+		expect(steady.result.forks).toHaveLength(1);
+		expect(steady.result.placements).toHaveLength(1);
+		expect(steady.result.logs.warns24h).toBe(1);
+
+		// Adding a finished command updates historyCache incrementally (still 0 SQLite reads on historySince!).
+		await runInDurableObject(stub, (instance: ControllerDO) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			store.commands.addHistory(
+				"node-1",
+				create(FinishedCommandSchema, {
+					id: "cmd-2",
+					sessionId: "sess-1",
+					repoId: "repo-1",
+					state: CommandState.SUCCEEDED,
+					endedAt: BigInt(now - 2000),
+				}),
+			);
+		});
+		const afterAdd = await rowsReadBy(stub, (store) => store.commands.historySince(dayMs + 2000));
+		expect(afterAdd.rowsRead).toBe(0);
+		expect(afterAdd.result.map((h) => [h.id, h.project])).toEqual([
+			["cmd-1", "proj-a"],
+			["cmd-2", "proj-a"],
+		]);
+
+		// Sliding sinceMs past cmd-1 drops it without hitting SQLite.
+		const slid = await rowsReadBy(stub, (store) => store.commands.historySince(now - 3000));
+		expect(slid.rowsRead).toBe(0);
+		expect(slid.result.map((h) => h.id)).toEqual(["cmd-2"]);
 	});
 });

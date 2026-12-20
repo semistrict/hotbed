@@ -77,13 +77,19 @@ export class FleetStore {
 	// setDraining / join / retire) never regress nodes to a 60s-stale SQLite
 	// last_seen and falsely mark online workers offline.
 	private readonly liveBeats = new Map<string, { lastSeen: bigint; hb: HeartbeatRequest }>();
+	private placementsCache: { sinceMs: number; limit: number; items: PlacementDecision[] } | null =
+		null;
 
 	constructor(
 		private readonly sql: SqlKernel,
 		private readonly sessions: SessionStore,
 		private readonly nodeState: { commandStateCounts(nodeId: string): CommandStateCounts },
 		private readonly onNodeRetired?: (nodeId: string) => void,
-	) {}
+	) {
+		this.sql.onRollback(() => {
+			this.placementsCache = null;
+		});
+	}
 
 	private invalidateCache(): void {
 		this.activeListCache = null;
@@ -296,11 +302,22 @@ export class FleetStore {
 			marshal(PlacementDecisionSchema, stored),
 		);
 		d.id = BigInt(id);
+		this.placementsCache = null;
 	}
 
 	/** Placement decisions since sinceMs, newest first: at most limit of them, if given. */
 	placementsSince(sinceMs: number, limit = -1): PlacementDecision[] {
-		return this.sql
+		if (
+			limit > 0 &&
+			this.placementsCache !== null &&
+			this.placementsCache.limit === limit &&
+			sinceMs >= this.placementsCache.sinceMs
+		) {
+			const filtered = this.placementsCache.items.filter((d) => Number(d.at) >= sinceMs);
+			this.placementsCache = { sinceMs, limit, items: filtered };
+			return filtered.slice();
+		}
+		const items = this.sql
 			.exec(
 				"SELECT id, at, doc FROM placements WHERE at >= ? ORDER BY at DESC, id DESC LIMIT ?",
 				sinceMs,
@@ -313,9 +330,14 @@ export class FleetStore {
 				d.at = big(r.at);
 				return d;
 			});
+		if (limit > 0) {
+			this.placementsCache = { sinceMs, limit, items };
+		}
+		return items.slice();
 	}
 
 	prune(nowMs: number): void {
 		this.sql.exec("DELETE FROM placements WHERE at < ?", nowMs - KEEP_PLACEMENTS_MS);
+		this.placementsCache = null;
 	}
 }

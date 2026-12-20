@@ -1152,21 +1152,27 @@ export interface CIPlacementWait {
 }
 
 /**
- * Maximum usable RAM kept free on at least one eligible node when admitting
+ * Minimum usable RAM kept free on at least one eligible node when admitting
  * cron-triggered (`event === "schedule"`) background CI jobs so multi-hour
  * nightly workflows cannot pack every node to 0 B free and starve interactive
- * runs or urgent PR checks (#19101). Capped at 25% of the largest fit node's RAM.
+ * runs or urgent PR checks (#19101, #19191). Each node also keeps at least 25%
+ * of its own RAM free from scheduled CI (no fixed cap) so large nodes like
+ * 168 GiB workers absorb post-launch VM RSS growth without overbooking.
  */
 export const SCHEDULED_CI_INTERACTIVE_HEADROOM_MAX = 12n << 30n;
 const SCHEDULED_CI_INTERACTIVE_HEADROOM_FRAC = 0.25;
 
-function scheduledInteractiveHeadroom(allFit: Candidate[]): bigint {
+function scheduledNodeHeadroom(ram: bigint): bigint {
+	if (ram <= 0n) return 0n;
+	return BigInt(Math.floor(Number(ram) * SCHEDULED_CI_INTERACTIVE_HEADROOM_FRAC));
+}
+
+function scheduledClusterHeadroom(allFit: Candidate[]): bigint {
 	let maxRam = 0n;
 	for (const c of allFit) {
 		if (c.ram > maxRam) maxRam = c.ram;
 	}
-	if (maxRam <= 0n) return 0n;
-	const frac = BigInt(Math.floor(Number(maxRam) * SCHEDULED_CI_INTERACTIVE_HEADROOM_FRAC));
+	const frac = scheduledNodeHeadroom(maxRam);
 	if (frac <= 0n) return 0n;
 	return frac < SCHEDULED_CI_INTERACTIVE_HEADROOM_MAX
 		? frac
@@ -1182,35 +1188,37 @@ function filterScheduledInteractiveHeadroom(
 	allFit: Candidate[],
 	p: Placement | undefined,
 ): { available: Candidate[]; reasons: string[] } {
-	const headroom = scheduledInteractiveHeadroom(allFit);
-	if (headroom <= 0n) return { available, reasons: [] };
+	const clusterHeadroom = scheduledClusterHeadroom(allFit);
+	if (clusterHeadroom <= 0n) return { available, reasons: [] };
 
 	const kept: Candidate[] = [];
 	const reasons: string[] = [];
 	for (const c of available) {
-		const anotherHasHeadroom = allFit.some(
-			(other) =>
-				other !== c &&
-				nodePreservesInteractiveHeadroom(other, candidateMemoryRoom(other), headroom),
-		);
-		if (anotherHasHeadroom) {
-			kept.push(c);
-			continue;
-		}
 		const need = candidateMemoryNeed(c, p);
 		const roomAfter = candidateMemoryRoom(c) - need;
-		if (nodePreservesInteractiveHeadroom(c, roomAfter, headroom)) {
+		const nodeHeadroom = scheduledNodeHeadroom(c.ram);
+		const anotherHasClusterHeadroom = allFit.some(
+			(other) =>
+				other !== c &&
+				nodePreservesInteractiveHeadroom(other, candidateMemoryRoom(other), clusterHeadroom),
+		);
+		// Every node keeps at least 25% of its own RAM free from scheduled CI so
+		// post-launch VM RSS growth cannot overbook the host (#19191); when no
+		// other node holds the cluster interactive floor, this node holds that too.
+		const requiredHeadroom =
+			anotherHasClusterHeadroom || nodeHeadroom >= clusterHeadroom ? nodeHeadroom : clusterHeadroom;
+		if (nodePreservesInteractiveHeadroom(c, roomAfter, requiredHeadroom)) {
 			kept.push(c);
 			continue;
 		}
 		// Never deadlock a tiny solo-node cluster when an oversized scheduled job
 		// cannot fit alongside the headroom even on an idle node.
-		if (allFit.length === 1 && c.running === 0 && c.ram > 0n && c.ram < need + headroom) {
+		if (allFit.length === 1 && c.running === 0 && c.ram > 0n && c.ram < need + requiredHeadroom) {
 			kept.push(c);
 			continue;
 		}
 		reasons.push(
-			`${c.host}: reserving ${formatMemBytes(headroom)} interactive headroom from scheduled CI`,
+			`${c.host}: reserving ${formatMemBytes(requiredHeadroom)} interactive headroom from scheduled CI`,
 		);
 	}
 	return { available: kept, reasons };

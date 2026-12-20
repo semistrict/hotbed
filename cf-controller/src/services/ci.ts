@@ -154,8 +154,10 @@ const RESULT_MARKER = "::hotbed-ci-result::";
 const DEFAULT_TTL_MS = DEFAULT_CI_TTL_DAYS * 86_400_000;
 const WORKFLOW_SLUG_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const MAX_CONCURRENT_JOBS_PER_RUN = 16;
+const MAX_CONCURRENT_SCHEDULED_JOBS_PER_RUN = 8;
 const MAX_TOTAL_CONCURRENT_CI_JOBS = 32;
 const MAX_LAUNCHES_PER_TICK = 12;
+const MAX_SCHEDULED_LAUNCHES_PER_TICK = 2;
 const LAUNCH_TIMEOUT_MS = 120_000;
 const RETRY_BACKOFF_MS = 15_000;
 const RETRY_BACKOFF_MAX_MS = 120_000;
@@ -2956,9 +2958,13 @@ export function createCIService(
 			if (maxParallel !== undefined && (activeByJobKey.get(job.jobKey) ?? 0) >= maxParallel) {
 				continue;
 			}
+			const maxRunConcurrent =
+				run.event === "schedule"
+					? MAX_CONCURRENT_SCHEDULED_JOBS_PER_RUN
+					: MAX_CONCURRENT_JOBS_PER_RUN;
 			if (
 				globalRunning + toLaunch.length >= MAX_TOTAL_CONCURRENT_CI_JOBS ||
-				runningCount >= MAX_CONCURRENT_JOBS_PER_RUN ||
+				runningCount >= maxRunConcurrent ||
 				toLaunch.length >= 1
 			) {
 				continue;
@@ -3141,6 +3147,7 @@ export function createCIService(
 						launched: new Set(),
 						pendingPRArches: prioritizePRs ? new Set() : undefined,
 					};
+					let scheduledLaunched = 0;
 					for (let round = 0; round < MAX_LAUNCHES_PER_TICK; round++) {
 						dispatchable.sort((a, b) => {
 							if (prioritizePRs) {
@@ -3152,8 +3159,15 @@ export function createCIService(
 						});
 						let launchedAny = false;
 						for (const run of dispatchable) {
+							if (
+								run.event === "schedule" &&
+								scheduledLaunched >= MAX_SCHEDULED_LAUNCHES_PER_TICK
+							) {
+								continue;
+							}
 							if (dispatchRun(run, tick)) {
 								runLoad.set(run.id, (runLoad.get(run.id) ?? 0) + 1);
+								if (run.event === "schedule") scheduledLaunched++;
 								launchedAny = true;
 								break;
 							}
@@ -3352,7 +3366,10 @@ export function createCIService(
 			})),
 			jobSamples,
 			workflowMedianMs,
-			maxConcurrency: MAX_CONCURRENT_JOBS_PER_RUN,
+			maxConcurrency:
+				run.event === "schedule"
+					? MAX_CONCURRENT_SCHEDULED_JOBS_PER_RUN
+					: MAX_CONCURRENT_JOBS_PER_RUN,
 		});
 		const counts = {
 			total: jobs.length,
