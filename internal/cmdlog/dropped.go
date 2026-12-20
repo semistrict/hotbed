@@ -95,15 +95,10 @@ func Compact(path string, l Limit) (Dropped, error) {
 	if err != nil {
 		return d, err
 	}
-	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	st, err := os.Stat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return d, nil
 	}
-	if err != nil {
-		return d, err
-	}
-	defer f.Close()
-	st, err := f.Stat()
 	if err != nil {
 		return d, err
 	}
@@ -117,6 +112,14 @@ func Compact(path string, l Limit) (Dropped, error) {
 	if to-d.To < slack {
 		return d, nil
 	}
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return d, nil
+	}
+	if err != nil {
+		return d, err
+	}
+	defer f.Close()
 	next := Dropped{From: d.From, To: to}
 	if err := writeDropped(path, next); err != nil {
 		return d, err

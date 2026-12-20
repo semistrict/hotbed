@@ -394,3 +394,19 @@ func TestWaitOutputWakesEventDrivenOnStateAndMigration(t *testing.T) {
 		}
 	})
 }
+
+func TestOutputNonMatchingLinesZeroAllocsAndGitProgressParsed(t *testing.T) {
+	o := newOutput("")
+	boring := []byte("2026-12-20T22:00:00Z INFO running integration test suite step 42 of 100")
+	if allocs := testing.AllocsPerRun(200, func() {
+		o.add(boring)
+	}); allocs != 0 {
+		t.Fatalf("output.add(boring) allocs = %v, want 0", allocs)
+	}
+
+	o.add([]byte("progress\rReceiving objects:  64% (64/100)"))
+	status, pct, hasPct := o.gitLive()
+	if status != "Receiving objects:  64% (64/100)" || !hasPct || pct != 64 {
+		t.Fatalf("gitLive() = (%q, %v, %v), want (Receiving objects:  64%% (64/100), 64, true)", status, pct, hasPct)
+	}
+}

@@ -62,6 +62,27 @@ var (
 	phaseDone   = regexp.MustCompile(`^::hotbed:: phase-done (\S+) (\d+)$`)
 	gitPctRe    = regexp.MustCompile(`\b(\d{1,3})%`)
 	stepsDone   = []byte("::hotbed:: steps done")
+
+	compilingToken       = []byte("Compiling ")
+	errorPrefix          = []byte("error")
+	failUpperToken       = []byte("FAIL")
+	failLowerToken       = []byte("failed")
+	hotbedPrefix         = []byte("::hotbed")
+	hotbedHeadPrefix     = []byte("::hotbed-head:: ")
+	hotbedGitPhasePrefix = []byte("::hotbed:: git-phase ")
+	hotbedPhaseDonePref  = []byte("::hotbed:: phase-done ")
+	hotbedStepPrefix     = []byte("::hotbed:: step")
+
+	gitProgCloning      = []byte("Cloning into ")
+	gitProgCheckingOut  = []byte("Checking out files:")
+	gitProgRemoteCount  = []byte("remote: Counting objects:")
+	gitProgRemoteComp   = []byte("remote: Compressing objects:")
+	gitProgRemoteEnum   = []byte("remote: Enumerating objects:")
+	gitProgReceiving    = []byte("Receiving objects:")
+	gitProgResolving    = []byte("Resolving deltas:")
+	gitProgUpdating     = []byte("Updating files:")
+	gitProgFiltering    = []byte("Filtering content:")
+	gitProgSubmodule    = []byte("Submodule ")
 )
 
 // catchUpBytes is the most of a command's output catchUp reads at once, so
@@ -177,23 +198,41 @@ func (o *output) readLines(max int64) {
 	if path == "" {
 		return
 	}
+	prevOff := o.lines.Offset()
 	if err := o.lines.Read(o.add, max); err != nil {
 		slog.Error("read command output", "err", err)
+	}
+	if o.lines.Offset() == prevOff {
+		return
 	}
 	if cr := o.lines.CarriageLine(); cr != "" {
 		o.mu.Lock()
 		o.found.observeGitProgress(cr)
 		o.mu.Unlock()
 	}
-	if o.lines.Offset() > 0 {
-		_, _ = cmdlog.RecordIfGrown(path, time.Now().UnixMilli())
-	}
+	_, _ = cmdlog.RecordIfGrown(path, time.Now().UnixMilli())
 }
 
 func (o *output) add(line []byte) {
+	if !mightMatchOutputLine(line) {
+		return
+	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.found.line(line)
+}
+
+// mightMatchOutputLine performs allocation-free byte checks so uninteresting
+// lines (99%+ of command output) avoid taking o.mu or allocating strings.
+func mightMatchOutputLine(l []byte) bool {
+	if bytes.Contains(l, compilingToken) ||
+		bytes.HasPrefix(l, errorPrefix) ||
+		bytes.Contains(l, failUpperToken) ||
+		bytes.Contains(l, failLowerToken) ||
+		bytes.HasPrefix(l, hotbedPrefix) {
+		return true
+	}
+	return isGitProgressBytes(lastCarriageSegmentBytes(l))
 }
 
 // result is the units cargo compiled and, if the command (of kind, ended in
@@ -343,15 +382,15 @@ func (o *output) settle(steps []*pb.AppliedStep) []*pb.AppliedStep {
 // for, so a cheap check of the bytes each pattern needs comes before it.
 func (f *found) line(l []byte) {
 	switch {
-	case bytes.Contains(l, []byte("Compiling ")) && compiling.Match(l):
+	case bytes.Contains(l, compilingToken) && compiling.Match(l):
 		f.units++
-	case bytes.HasPrefix(l, []byte("error")) && rustError.Match(l):
+	case bytes.HasPrefix(l, errorPrefix) && rustError.Match(l):
 		f.compileErr = true
-	case (bytes.Contains(l, []byte("FAIL")) || bytes.Contains(l, []byte("failed"))) && testFailure.Match(l):
+	case (bytes.Contains(l, failUpperToken) || bytes.Contains(l, failLowerToken)) && testFailure.Match(l):
 		f.testFail = true
 	}
-	if bytes.HasPrefix(l, []byte("::hotbed-head:: ")) {
-		fields := bytes.Fields(l[len("::hotbed-head:: "):])
+	if bytes.HasPrefix(l, hotbedHeadPrefix) {
+		fields := bytes.Fields(l[len(hotbedHeadPrefix):])
 		if len(fields) == 2 {
 			if f.repoHeads == nil {
 				f.repoHeads = map[string]string{}
@@ -360,14 +399,14 @@ func (f *found) line(l []byte) {
 		}
 		return
 	}
-	if bytes.HasPrefix(l, []byte("::hotbed:: git-phase ")) {
-		f.gitPhase = strings.TrimSpace(string(l[len("::hotbed:: git-phase "):]))
+	if bytes.HasPrefix(l, hotbedGitPhasePrefix) {
+		f.gitPhase = strings.TrimSpace(string(l[len(hotbedGitPhasePrefix):]))
 		f.gitProgress = ""
 		f.gitPct = 0
 		f.hasGitPct = false
 		return
 	}
-	if bytes.HasPrefix(l, []byte("::hotbed:: phase-done ")) {
+	if bytes.HasPrefix(l, hotbedPhaseDonePref) {
 		if m := phaseDone.FindSubmatch(l); m != nil {
 			us, _ := strconv.ParseInt(string(m[2]), 10, 64)
 			if f.phaseDone == nil {
@@ -383,10 +422,10 @@ func (f *found) line(l []byte) {
 		}
 		return
 	}
-	if !bytes.HasPrefix(l, []byte("::hotbed:: step")) {
+	if !bytes.HasPrefix(l, hotbedStepPrefix) {
 		if f.step == 0 {
 			if _, done := f.phaseDone["git"]; !done {
-				f.observeGitProgress(lastCarriageSegment(l))
+				f.observeGitProgressBytes(lastCarriageSegmentBytes(l))
 			}
 		}
 		return
@@ -417,18 +456,42 @@ func (f *found) line(l []byte) {
 	}
 }
 
-func lastCarriageSegment(l []byte) string {
+func lastCarriageSegmentBytes(l []byte) []byte {
 	for len(l) > 0 {
 		i := bytes.LastIndexByte(l, '\r')
 		if i < 0 {
-			return strings.TrimSpace(string(l))
+			return bytes.TrimSpace(l)
 		}
-		if seg := strings.TrimSpace(string(l[i+1:])); seg != "" {
+		if seg := bytes.TrimSpace(l[i+1:]); len(seg) > 0 {
 			return seg
 		}
 		l = l[:i]
 	}
-	return ""
+	return nil
+}
+
+func (f *found) observeGitProgressBytes(seg []byte) {
+	if f.step > 0 || f.allDone {
+		return
+	}
+	if _, done := f.phaseDone["git"]; done {
+		return
+	}
+	seg = bytes.TrimSpace(seg)
+	if !isGitProgressBytes(seg) {
+		return
+	}
+	if len(seg) > 120 {
+		seg = seg[:120]
+	}
+	s := string(seg)
+	f.gitProgress = s
+	if m := gitPctRe.FindStringSubmatch(s); m != nil {
+		if v, err := strconv.Atoi(m[1]); err == nil && v >= 0 && v <= 100 {
+			f.gitPct = float64(v)
+			f.hasGitPct = true
+		}
+	}
 }
 
 func (f *found) observeGitProgress(seg string) {
@@ -439,10 +502,7 @@ func (f *found) observeGitProgress(seg string) {
 		return
 	}
 	seg = strings.TrimSpace(seg)
-	if seg == "" {
-		return
-	}
-	if !isGitProgressLine(seg) {
+	if seg == "" || !isGitProgressLine(seg) {
 		return
 	}
 	if len(seg) > 120 {
@@ -457,24 +517,52 @@ func (f *found) observeGitProgress(seg string) {
 	}
 }
 
-func isGitProgressLine(s string) bool {
-	for _, prefix := range []string{
-		"Cloning into ",
-		"remote: Counting objects:",
-		"remote: Compressing objects:",
-		"remote: Enumerating objects:",
-		"Receiving objects:",
-		"Resolving deltas:",
-		"Updating files:",
-		"Filtering content:",
-		"Checking out files:",
-		"Submodule ",
-	} {
-		if strings.HasPrefix(s, prefix) {
-			return true
-		}
+func isGitProgressBytes(b []byte) bool {
+	if len(b) < len(gitProgSubmodule) {
+		return false
 	}
-	return false
+	switch b[0] {
+	case 'C':
+		return bytes.HasPrefix(b, gitProgCloning) || bytes.HasPrefix(b, gitProgCheckingOut)
+	case 'r':
+		return bytes.HasPrefix(b, gitProgRemoteCount) ||
+			bytes.HasPrefix(b, gitProgRemoteComp) ||
+			bytes.HasPrefix(b, gitProgRemoteEnum)
+	case 'R':
+		return bytes.HasPrefix(b, gitProgReceiving) || bytes.HasPrefix(b, gitProgResolving)
+	case 'U':
+		return bytes.HasPrefix(b, gitProgUpdating)
+	case 'F':
+		return bytes.HasPrefix(b, gitProgFiltering)
+	case 'S':
+		return bytes.HasPrefix(b, gitProgSubmodule)
+	default:
+		return false
+	}
+}
+
+func isGitProgressLine(s string) bool {
+	if len(s) < len(gitProgSubmodule) {
+		return false
+	}
+	switch s[0] {
+	case 'C':
+		return strings.HasPrefix(s, "Cloning into ") || strings.HasPrefix(s, "Checking out files:")
+	case 'r':
+		return strings.HasPrefix(s, "remote: Counting objects:") ||
+			strings.HasPrefix(s, "remote: Compressing objects:") ||
+			strings.HasPrefix(s, "remote: Enumerating objects:")
+	case 'R':
+		return strings.HasPrefix(s, "Receiving objects:") || strings.HasPrefix(s, "Resolving deltas:")
+	case 'U':
+		return strings.HasPrefix(s, "Updating files:")
+	case 'F':
+		return strings.HasPrefix(s, "Filtering content:")
+	case 'S':
+		return strings.HasPrefix(s, "Submodule ")
+	default:
+		return false
+	}
 }
 
 // failure sorts how a command that ended in state failed into a kind people

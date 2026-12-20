@@ -124,8 +124,8 @@ func (l *Lines) feed(data []byte, fn func([]byte)) {
 		} else {
 			l.part = append(l.part, chunk...)
 		}
-		l.trackCR(chunk)
 		if i < 0 {
+			l.trackCR(chunk)
 			return
 		}
 		l.emit(fn)

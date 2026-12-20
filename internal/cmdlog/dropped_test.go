@@ -283,3 +283,18 @@ func TestCheckPunch(t *testing.T) {
 		t.Errorf("CheckPunch where punching fails: %v", err)
 	}
 }
+
+func TestCompactUnderLimitDoesNotOpenForWrite(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "small.log")
+	if err := os.WriteFile(path, []byte("hello world\n"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(path, 0o644) })
+	d, err := Compact(path, limit)
+	if err != nil {
+		t.Fatalf("Compact on small read-only log failed (opened for write unnecessarily): %v", err)
+	}
+	if d.Bytes() != 0 {
+		t.Fatalf("dropped bytes = %d, want 0", d.Bytes())
+	}
+}
