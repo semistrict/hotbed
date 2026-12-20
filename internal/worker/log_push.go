@@ -13,12 +13,13 @@ import (
 	"github.com/semistrict/hotbed/internal/gen/hotbed/v1/hotbedv1connect"
 )
 
+var logPushDebounceWait = time.Second
+
 const (
-	logPushBatchLimit   = 200
-	logPushBatchBytes   = 256 << 10 // 256 KiB per RPC
-	logPushUrgentCount  = 50        // flush immediately once 50 INFO entries buffer
-	logPushDebounceWait = time.Second
-	logPushRPCTimeout   = 15 * time.Second
+	logPushBatchLimit  = 200
+	logPushBatchBytes  = 256 << 10 // 256 KiB per RPC
+	logPushUrgentCount = 50        // flush immediately once 50 INFO entries buffer
+	logPushRPCTimeout  = 15 * time.Second
 )
 
 // logPusher drains a worker's daemonlog.Store stream buffer into that worker's
@@ -74,8 +75,11 @@ func (p *logPusher) once(ctx context.Context) (more bool, err error) {
 }
 
 // runLogPusher streams INFO/WARN/ERROR slog records to WorkerDO until ctx ends:
-// WARN/ERROR and bursts >= logPushUrgentCount flush immediately; low-volume
-// INFO trickles coalesce for logPushDebounceWait to keep DO RPC rate low.
+// WARN/ERROR and bursts >= logPushUrgentCount flush immediately (even during an
+// active INFO debounce); low-volume INFO trickles coalesce for
+// logPushDebounceWait; when empty, it sleeps until kicked with zero periodic
+// wakeups. Peer wake signals only interrupt failure backoff so healthy
+// heartbeats never break INFO coalescing or trigger empty polls.
 func runLogPusher(ctx context.Context, p *logPusher, wake <-chan struct{}, onFail func(error)) error {
 	if p.logs == nil {
 		<-ctx.Done()
@@ -83,6 +87,10 @@ func runLogPusher(ctx context.Context, p *logPusher, wake <-chan struct{}, onFai
 	}
 	kicked := p.logs.StreamKicked()
 	failures := 0
+	timer := time.NewTimer(logPushDebounceWait)
+	timer.Stop()
+	defer timer.Stop()
+	var debounceUntil time.Time
 	for {
 		if wake != nil {
 			select {
@@ -90,6 +98,40 @@ func runLogPusher(ctx context.Context, p *logPusher, wake <-chan struct{}, onFai
 			default:
 			}
 		}
+		count, urgent := p.logs.StreamStats()
+		if p.unsupported {
+			<-ctx.Done()
+			return nil
+		}
+		shouldPush := count > 0 && (failures > 0 || urgent || count >= logPushUrgentCount || (!debounceUntil.IsZero() && !time.Now().Before(debounceUntil)))
+		if count > 0 && !shouldPush {
+			if debounceUntil.IsZero() {
+				debounceUntil = time.Now().Add(logPushDebounceWait)
+			}
+			rem := time.Until(debounceUntil)
+			if rem > 0 {
+				timer.Reset(rem)
+				select {
+				case <-ctx.Done():
+					return nil
+				case <-kicked:
+					timer.Stop()
+					continue
+				case <-timer.C:
+				}
+			}
+			shouldPush = true
+		}
+		if !shouldPush {
+			debounceUntil = time.Time{}
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-kicked:
+			}
+			continue
+		}
+		debounceUntil = time.Time{}
 		more, err := p.once(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -107,10 +149,9 @@ func runLogPusher(ctx context.Context, p *logPusher, wake <-chan struct{}, onFai
 			}
 			failures++
 			wait := min(time.Second<<min(failures-1, 6), maxRetryWait)
-			timer := time.NewTimer(wait)
+			timer.Reset(wait)
 			select {
 			case <-ctx.Done():
-				timer.Stop()
 				return nil
 			case <-wake:
 				timer.Stop()
@@ -121,37 +162,6 @@ func runLogPusher(ctx context.Context, p *logPusher, wake <-chan struct{}, onFai
 		failures = 0
 		if more {
 			continue
-		}
-		count, urgent := p.logs.StreamStats()
-		if count > 0 && (urgent || count >= logPushUrgentCount) {
-			continue
-		}
-		wait := api.ReportInterval
-		if count > 0 && !p.unsupported {
-			wait = logPushDebounceWait
-		}
-		timer := time.NewTimer(wait)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return nil
-		case <-kicked:
-			timer.Stop()
-			// If only a trickle of INFO arrived, coalesce briefly before pushing.
-			if c, u := p.logs.StreamStats(); c > 0 && !u && c < logPushUrgentCount && !p.unsupported {
-				dt := time.NewTimer(logPushDebounceWait)
-				select {
-				case <-ctx.Done():
-					dt.Stop()
-					return nil
-				case <-wake:
-					dt.Stop()
-				case <-dt.C:
-				}
-			}
-		case <-wake:
-			timer.Stop()
-		case <-timer.C:
 		}
 	}
 }

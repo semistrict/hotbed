@@ -38,6 +38,7 @@ type outputPusher struct {
 	streams     map[string]*outputStream
 	buf         []byte
 	unsupported bool
+	active      bool
 }
 
 func newOutputPusher(eng *Engine, cluster hotbedv1connect.ClusterServiceClient) *outputPusher {
@@ -69,6 +70,7 @@ func (p *outputPusher) once(ctx context.Context) (more bool, err error) {
 	targets := p.eng.outputTargets()
 	if len(targets) == 0 {
 		clear(p.streams)
+		p.active = false
 		return false, nil
 	}
 	active := make(map[string]struct{}, len(targets))
@@ -82,6 +84,7 @@ func (p *outputPusher) once(ctx context.Context) (more bool, err error) {
 	}
 
 	var firstErr error
+	hasActive := false
 	for _, t := range targets {
 		st := p.streams[t.id]
 		if st == nil {
@@ -92,12 +95,17 @@ func (p *outputPusher) once(ctx context.Context) (more bool, err error) {
 			continue
 		}
 		cmdMore, err := p.pushCommand(ctx, t, st)
+		if !t.ended || !st.eofSent {
+			hasActive = true
+		}
 		if err != nil {
 			if ctx.Err() != nil {
+				p.active = true
 				return false, err
 			}
 			e := api.FromConnect(err)
 			if e.Code == api.CodeNotJoined || e.Code == api.CodeClusterMismatch {
+				p.active = true
 				return false, err
 			}
 			if firstErr == nil {
@@ -106,12 +114,14 @@ func (p *outputPusher) once(ctx context.Context) (more bool, err error) {
 			continue
 		}
 		if p.unsupported {
+			p.active = hasActive
 			return false, nil
 		}
 		if cmdMore {
 			more = true
 		}
 	}
+	p.active = hasActive
 	return more, firstErr
 }
 
@@ -224,10 +234,14 @@ func (p *outputPusher) pushCommand(ctx context.Context, t outputTarget, st *outp
 
 // runOutputPusher runs p until ctx ends: pushing output within
 // outputPushPollInterval while commands are active (immediately while more
-// bytes remain or on kick), and idling at ReportInterval when no commands are
-// running.
+// bytes remain or on kick), and sleeping until kicked when no commands have
+// pending output. Peer wake signals only interrupt failure backoff so healthy
+// heartbeats do not cause redundant idle scans.
 func runOutputPusher(ctx context.Context, p *outputPusher, kicked, wake <-chan struct{}, onFail func(error)) error {
 	failures := 0
+	timer := time.NewTimer(outputPushPollInterval)
+	timer.Stop()
+	defer timer.Stop()
 	for {
 		if wake != nil {
 			select {
@@ -252,10 +266,9 @@ func runOutputPusher(ctx context.Context, p *outputPusher, kicked, wake <-chan s
 			}
 			failures++
 			wait := min(time.Second<<min(failures-1, 6), maxRetryWait)
-			timer := time.NewTimer(wait)
+			timer.Reset(wait)
 			select {
 			case <-ctx.Done():
-				timer.Stop()
 				return nil
 			case <-wake:
 				timer.Stop()
@@ -267,18 +280,23 @@ func runOutputPusher(ctx context.Context, p *outputPusher, kicked, wake <-chan s
 		if more {
 			continue
 		}
-		wait := api.ReportInterval
-		if p.hasActiveWork() && !p.unsupported {
-			wait = outputPushPollInterval
+		if !p.active {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-kicked:
+			}
+			continue
 		}
-		timer := time.NewTimer(wait)
+		wait := outputPushPollInterval
+		if p.unsupported {
+			wait = api.ReportInterval
+		}
+		timer.Reset(wait)
 		select {
 		case <-ctx.Done():
-			timer.Stop()
 			return nil
 		case <-kicked:
-			timer.Stop()
-		case <-wake:
 			timer.Stop()
 		case <-timer.C:
 		}

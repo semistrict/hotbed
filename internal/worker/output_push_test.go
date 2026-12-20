@@ -3,15 +3,18 @@ package worker
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"connectrpc.com/connect/v2"
 
 	"github.com/semistrict/hotbed/internal/cmdlog"
+	"github.com/semistrict/hotbed/internal/daemonlog"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/gen/hotbed/v1/hotbedv1connect"
 )
@@ -323,4 +326,139 @@ func TestOutputPusherIsolatesPerCommandErrorsAndCoalescesSameMsChunks(t *testing
 		t.Fatalf("c-bbb tsIdx not trimmed cleanly after ack: empty=%v maxOffset=%d",
 			p.streams["c-bbb"].tsIdx.Empty(), p.streams["c-bbb"].tsIdx.MaxOffset())
 	}
+}
+
+type logCaptureCluster struct {
+	hotbedv1connect.ClusterServiceClient
+	mu      sync.Mutex
+	batches [][]*pb.DaemonLogEntry
+	pushed  chan struct{}
+}
+
+func (c *logCaptureCluster) PushDaemonLogs(_ context.Context, req *pb.PushDaemonLogsRequest) (*pb.PushDaemonLogsResponse, error) {
+	c.mu.Lock()
+	c.batches = append(c.batches, req.Entries)
+	var ack int64
+	if len(req.Entries) > 0 {
+		ack = req.Entries[len(req.Entries)-1].GetSeq()
+	}
+	c.mu.Unlock()
+	select {
+	case c.pushed <- struct{}{}:
+	default:
+	}
+	return &pb.PushDaemonLogsResponse{AckedSeq: ack}, nil
+}
+
+func TestRunLogPusherDebouncesInfoIgnoresHealthyWakeAndFlushesErrorImmediately(t *testing.T) {
+	prev := logPushDebounceWait
+	logPushDebounceWait = 200 * time.Millisecond
+	t.Cleanup(func() { logPushDebounceWait = prev })
+
+	logs, err := daemonlog.Open(t.TempDir(), daemonlog.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = logs.Close() })
+	logger := slog.New(logs.Handler(slog.DiscardHandler))
+
+	cl := &logCaptureCluster{pushed: make(chan struct{}, 4)}
+	p := &logPusher{logs: logs, cluster: cl, clusterID: "cl"}
+	wake := make(chan struct{}, 1)
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- runLogPusher(ctx, p, wake, nil)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	// 1. INFO record starts debounce; a healthy heartbeat wake must NOT break debounce early.
+	logger.Info("routine info")
+	time.Sleep(20 * time.Millisecond)
+	wake <- struct{}{}
+	select {
+	case <-cl.pushed:
+		t.Fatal("healthy wake prematurely flushed debounced INFO log")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// 2. An ERROR arriving mid-debounce must flush both INFO and ERROR immediately.
+	logger.Error("urgent error")
+	select {
+	case <-cl.pushed:
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("ERROR did not flush immediately during active INFO debounce")
+	}
+	cl.mu.Lock()
+	if len(cl.batches) != 1 || len(cl.batches[0]) != 2 {
+		t.Fatalf("batches after urgent flush = %+v, want 1 batch of 2 entries", cl.batches)
+	}
+	cl.mu.Unlock()
+
+	// 3. Another INFO alone flushes once debounce elapses.
+	logger.Info("later info")
+	select {
+	case <-cl.pushed:
+	case <-time.After(time.Second):
+		t.Fatal("debounced INFO log did not flush after debounce window")
+	}
+}
+
+func TestRunOutputPusherSleepsUntilKickedWhenIdle(t *testing.T) {
+	eng, _ := outputEngine(t, cmdlog.Limit{})
+	cl := &outputCaptureCluster{}
+	p := newOutputPusher(eng, cl)
+	kicked := make(chan struct{}, 1)
+	wake := make(chan struct{}, 1)
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- runOutputPusher(ctx, p, kicked, wake, nil)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	// Add an ended command with output and verify wake alone does not trigger a scan
+	// when healthy/idle, while kicked immediately flushes its EOF.
+	time.Sleep(20 * time.Millisecond)
+	id := "c-idle-kick"
+	logPath := filepath.Join(eng.logsDir(), id+".log")
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(logPath, []byte("ok\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	eng.mu.Lock()
+	eng.commands[id] = &command{
+		rec: &pb.CommandRecord{Command: &pb.Command{Id: id, State: pb.CommandState_COMMAND_STATE_SUCCEEDED}},
+	}
+	eng.mu.Unlock()
+
+	wake <- struct{}{}
+	time.Sleep(40 * time.Millisecond)
+	cl.mu.Lock()
+	beforeKick := len(cl.reqs)
+	cl.mu.Unlock()
+	if beforeKick != 0 {
+		t.Fatalf("healthy wake triggered %d pushes while idle, want 0", beforeKick)
+	}
+
+	kicked <- struct{}{}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		cl.mu.Lock()
+		got := len(cl.reqs)
+		cl.mu.Unlock()
+		if got == 1 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("output pusher did not flush after kick")
 }
