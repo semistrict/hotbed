@@ -166,6 +166,7 @@ export class NodeStateStore {
 	private allViewsLoaded = false;
 	private readonly buildingBasesCache = new Map<string, Base[]>();
 	private readonly commandCountsCache = new Map<string, CommandStateCounts>();
+	private readonly toReleaseCache = new Map<string, string[]>();
 
 	constructor(
 		private readonly sql: SqlKernel,
@@ -186,6 +187,7 @@ export class NodeStateStore {
 		this.allViewsLoaded = false;
 		this.buildingBasesCache.clear();
 		this.commandCountsCache.clear();
+		this.toReleaseCache.clear();
 	}
 
 	private markNodeDirty(nodeId: string, kind?: string): void {
@@ -195,6 +197,16 @@ export class NodeStateStore {
 		}
 		if (!kind || kind === "base") this.buildingBasesCache.delete(nodeId);
 		if (!kind || kind === "command") this.commandCountsCache.delete(nodeId);
+		if (!kind || kind === "workspace") this.toReleaseCache.delete(nodeId);
+	}
+
+	/** Invalidates cached `toRelease(nodeId)` results after workspace or session lifecycle changes. */
+	invalidateToRelease(nodeId?: string): void {
+		if (nodeId) {
+			this.toReleaseCache.delete(nodeId);
+		} else {
+			this.toReleaseCache.clear();
+		}
 	}
 
 	/** Drops per-node caches when a worker is retired. */
@@ -203,6 +215,7 @@ export class NodeStateStore {
 		this.dirtyNodes.delete(nodeId);
 		this.buildingBasesCache.delete(nodeId);
 		this.commandCountsCache.delete(nodeId);
+		this.toReleaseCache.delete(nodeId);
 	}
 
 	/** Invalidates any cached node view holding wsId after an external DELETE FROM node_state. */
@@ -215,6 +228,7 @@ export class NodeStateStore {
 				}
 			}
 		}
+		this.toReleaseCache.clear();
 	}
 
 	push(nodeId: string, req: PushEventsRequest, nowMs: number, creating: Set<string>): PushResult {
@@ -769,13 +783,18 @@ export class NodeStateStore {
 	}
 
 	toRelease(nodeId: string): string[] {
+		const cached = this.toReleaseCache.get(nodeId);
+		if (cached !== undefined) return [...cached];
 		const nonReleasedIds: string[] = [];
 		for (const w of this.cachedView(nodeId).workspaces) {
 			if (w.state !== WorkspaceState.RELEASED) {
 				nonReleasedIds.push(w.id);
 			}
 		}
-		if (nonReleasedIds.length === 0) return [];
+		if (nonReleasedIds.length === 0) {
+			this.toReleaseCache.set(nodeId, []);
+			return [];
+		}
 		const out: string[] = [];
 		for (const c of idChunks(nonReleasedIds)) {
 			for (const r of this.sql.rows(
@@ -792,7 +811,8 @@ export class NodeStateStore {
 			}
 		}
 		out.sort();
-		return out;
+		this.toReleaseCache.set(nodeId, out);
+		return [...out];
 	}
 
 	checkpoint(nodeId: string): Checkpoint {

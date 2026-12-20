@@ -105,29 +105,19 @@ export class ScheduleStore {
 
 	hasActive(): boolean {
 		if (this.hasActiveCache === null) {
-			this.hasActiveCache =
-				this.sql.exec("SELECT 1 FROM schedules WHERE next_at IS NOT NULL LIMIT 1").toArray()
-					.length > 0;
+			if (this.listAllCache !== null) {
+				this.hasActiveCache = this.listAllCache.some((sc) => sc.nextAt !== undefined);
+			} else {
+				this.hasActiveCache =
+					this.sql.exec("SELECT 1 FROM schedules WHERE next_at IS NOT NULL LIMIT 1").toArray()
+						.length > 0;
+			}
 		}
 		return this.hasActiveCache;
 	}
 
 	listDue(nowMs: number): ScheduledCommand[] {
-		return this.sql
-			.exec(
-				`SELECT s.doc, s.next_at, p.name AS project
-				 FROM schedules s JOIN projects p ON p.id = s.project_id
-				 WHERE s.next_at IS NOT NULL AND s.next_at <= ?
-				 ORDER BY s.name`,
-				nowMs,
-			)
-			.toArray()
-			.map((r) => {
-				const sc = unmarshal(ScheduledCommandSchema, str(r.doc));
-				sc.project = str(r.project);
-				sc.nextAt = optBig(r.next_at);
-				return sc;
-			});
+		return this.list("").filter((sc) => sc.nextAt !== undefined && Number(sc.nextAt) <= nowMs);
 	}
 
 	list(project: string): ScheduledCommand[] {

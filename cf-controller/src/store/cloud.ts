@@ -36,16 +36,17 @@ export class CloudStore {
 	 */
 	private secretsCache: Map<string, CloudSecretRow> | null = null;
 	/**
-	 * In-memory cache of live cloud nodes (ordered by created_at DESC).
-	 * Avoids 6-state `IN (...)` index probes on every `ensureAlarm()` and
-	 * maintenance `reconcile()` pass.
+	 * In-memory cache of all cloud_nodes (ordered by created_at DESC).
+	 * CloudStore is the sole writer in ControllerDO; caching avoids repeated
+	 * queries on every `ensureAlarm()`, `reconcile()`, `pruneDestroyed()`, and
+	 * `ListCloudNodes` call.
 	 */
-	private liveCache: CloudNode[] | null = null;
+	private nodesCache: CloudNode[] | null = null;
 
 	constructor(private readonly sql: SqlKernel) {
 		this.sql.onRollback(() => {
 			this.secretsCache = null;
-			this.liveCache = null;
+			this.nodesCache = null;
 		});
 	}
 
@@ -62,7 +63,7 @@ export class CloudStore {
 				marshal(CloudNodeSchema, n),
 			);
 		} finally {
-			this.liveCache = null;
+			this.nodesCache = null;
 		}
 	}
 
@@ -76,7 +77,7 @@ export class CloudStore {
 				n.hostname,
 			);
 		} finally {
-			this.liveCache = null;
+			this.nodesCache = null;
 		}
 	}
 
@@ -112,53 +113,42 @@ export class CloudStore {
 		return rows.length > 0 ? str(rows[0].join_token_id) : "";
 	}
 
-	private loadLive(): CloudNode[] {
-		if (this.liveCache !== null) return this.liveCache;
-		const names = LIVE_CLOUD_STATES.map(stateName);
-		const rows = this.sql
-			.exec(
-				`SELECT doc FROM cloud_nodes WHERE state IN (${names.map(() => "?").join(", ")}) ORDER BY created_at DESC`,
-				...names,
-			)
-			.toArray();
+	private loadAll(): CloudNode[] {
+		if (this.nodesCache !== null) return this.nodesCache;
+		const rows = this.sql.exec("SELECT doc FROM cloud_nodes ORDER BY created_at DESC").toArray();
 		const nodes = rows.map((r) => unmarshal(CloudNodeSchema, str(r.doc)));
-		this.liveCache = nodes;
+		this.nodesCache = nodes;
 		return nodes;
 	}
 
 	/** Cloud nodes in these states (all, when none are named), newest first. */
 	list(states: readonly CloudNodeState[] = []): CloudNode[] {
-		if (states.length > 0 && states.every((s) => LIVE_CLOUD_STATE_SET.has(s))) {
-			const live = this.loadLive();
-			if (states === LIVE_CLOUD_STATES) {
-				return live.map((n) => clone(CloudNodeSchema, n));
-			}
-			const wanted = new Set(states);
-			return live.filter((n) => wanted.has(n.state)).map((n) => clone(CloudNodeSchema, n));
+		const all = this.loadAll();
+		if (states.length === 0) {
+			return all.map((n) => clone(CloudNodeSchema, n));
 		}
-		const names = states.map(stateName);
-		const rows =
-			names.length === 0
-				? this.sql.exec("SELECT doc FROM cloud_nodes ORDER BY created_at DESC").toArray()
-				: this.sql
-						.exec(
-							`SELECT doc FROM cloud_nodes WHERE state IN (${names.map(() => "?").join(", ")}) ORDER BY created_at DESC`,
-							...names,
-						)
-						.toArray();
-		return rows.map((r) => unmarshal(CloudNodeSchema, str(r.doc)));
+		const wanted = new Set(states);
+		return all.filter((n) => wanted.has(n.state)).map((n) => clone(CloudNodeSchema, n));
 	}
 
 	hasLive(): boolean {
-		return this.loadLive().length > 0;
+		return this.loadAll().some((n) => LIVE_CLOUD_STATE_SET.has(n.state));
 	}
 
 	/** Forgets destroyed cloud nodes deleted (not ordered) before cutoffMs. */
 	pruneDestroyed(cutoffMs: number): void {
-		for (const n of this.list([CloudNodeState.DESTROYED])) {
-			if (Number(n.destroyed?.at ?? n.created?.at ?? 0n) < cutoffMs) {
+		const toDelete = this.loadAll().filter(
+			(n) =>
+				n.state === CloudNodeState.DESTROYED &&
+				Number(n.destroyed?.at ?? n.created?.at ?? 0n) < cutoffMs,
+		);
+		if (toDelete.length === 0) return;
+		try {
+			for (const n of toDelete) {
 				this.sql.exec("DELETE FROM cloud_nodes WHERE hostname = ?", n.hostname);
 			}
+		} finally {
+			this.nodesCache = null;
 		}
 	}
 

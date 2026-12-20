@@ -87,6 +87,7 @@ export class ControllerStore {
 		this.sessions = new SessionStore(sql, this.projects, this.workspaces);
 		this.workspaces.setOnWorkspaceChanged(() => {
 			this.sessions.invalidateRecent();
+			this.nodeState.invalidateToRelease();
 		});
 		this.freshens = new FreshenStore(sql);
 		this.commands = new CommandStore(sql, this.freshens);
@@ -99,6 +100,9 @@ export class ControllerStore {
 			this.workspaces,
 			this.captures,
 		);
+		this.sessions.setOnSessionLifecycleChanged(() => {
+			this.nodeState.invalidateToRelease();
+		});
 		this.workspaces.setOnNodeStateWorkspaceDeleted((wsId) => {
 			this.nodeState.invalidateWorkspace(wsId);
 		});

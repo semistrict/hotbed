@@ -2137,4 +2137,101 @@ describe("ControllerDO SQLite writes", () => {
 			expect(sess.workspaces[0]?.releasedAt).toBeDefined();
 		});
 	});
+
+	it("caches NodeStateStore.toRelease, SessionStore.idle, and ScheduleStore.listDue for zero-read steady-state heartbeats and maintenance passes", async () => {
+		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName(
+			`hb-maint-zero-reads-${crypto.randomUUID()}`,
+		);
+		const now = Date.now();
+		const stamp = create(StampSchema, { at: BigInt(now), host: "h" });
+
+		await runInDurableObject(stub, async (instance: ControllerDO) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			store.projects.add("proj-m", [], stamp);
+			store.fleet.join("node-m", "host-m", "ramon", now);
+			store.sessions.start("sess-m", "agent", "proj-m", { id: "", url: "" }, now);
+			store.workspaces.addLive("ws-m", "sess-m", "node-m", "agent", now);
+			store.nodeState.push(
+				"node-m",
+				create(PushEventsRequestSchema, {
+					clusterId: "test",
+					epoch: "ep-m",
+					checkpoint: create(CheckpointSchema, {
+						seq: 1n,
+						workspaces: [
+							create(WorkspaceSchema, {
+								id: "ws-m",
+								sessionId: "sess-m",
+								project: "proj-m",
+								state: WorkspaceState.IDLE,
+							}),
+						],
+					}),
+				}),
+				now,
+				new Set(),
+			);
+			store.schedules.put(
+				create(ScheduledCommandSchema, {
+					name: "future-sched",
+					project: "proj-m",
+					cron: "0 4 * * *",
+					nextAt: BigInt(now + 3600_000),
+				}),
+			);
+			// Warm caches + maintenance pass once.
+			expect(store.nodeState.toRelease("node-m")).toEqual([]);
+			expect(store.sessions.idle(now - 3600_000)).toEqual([]);
+			expect(store.schedules.listDue(now)).toEqual([]);
+			await instance.runMaintenance();
+		});
+
+		// Steady-state heartbeat toRelease(), idle(), listDue(), and a full runMaintenance()
+		// pass all execute ZERO SQLite reads.
+		const steady = await runInDurableObject(stub, async (instance: ControllerDO, state) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			const cursors: Array<[string, SqlStorageCursor<Record<string, SqlStorageValue>>]> = [];
+			const exec = state.storage.sql.exec.bind(state.storage.sql);
+			const spy = vi
+				.spyOn(state.storage.sql, "exec")
+				.mockImplementation((q: string, ...args: unknown[]) => {
+					const c = exec(q, ...args);
+					cursors.push([q.replace(/\s+/g, " ").trim(), c]);
+					return c;
+				});
+			try {
+				const rel = store.nodeState.toRelease("node-m");
+				rel.push("mutated");
+				const rel2 = store.nodeState.toRelease("node-m");
+				const idle = store.sessions.idle(now - 1000);
+				const due = store.schedules.listDue(now + 1000);
+				await instance.runMaintenance();
+				const reads = cursors.filter(([, c]) => c.rowsRead > 0).map(([q, c]) => [q, c.rowsRead]);
+				return { reads, rel2, idle, dueCount: due.length };
+			} finally {
+				spy.mockRestore();
+			}
+		});
+		expect(steady.reads).toEqual([]);
+		expect(steady.rel2).toEqual([]);
+		expect(steady.idle).toEqual([]);
+		expect(steady.dueCount).toBe(0);
+
+		// Ending the session invalidates toRelease immediately (and rollback preserves cache).
+		await runInDurableObject(stub, (instance: ControllerDO) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			expect(() =>
+				store.kernel.tx(() => {
+					store.sessions.endAndWorkspaces("sess-m", "rollback-test", now + 1000);
+					throw new Error("rollback");
+				}),
+			).toThrow("rollback");
+			expect(store.nodeState.toRelease("node-m")).toEqual([]);
+			expect(store.sessions.idle(now + 1)).toEqual(["sess-m"]);
+			expect(store.schedules.listDue(now + 3600_000).map((s) => s.name)).toEqual(["future-sched"]);
+
+			store.sessions.endAndWorkspaces("sess-m", "done", now + 2000);
+			expect(store.nodeState.toRelease("node-m")).toEqual(["ws-m"]);
+		});
+	});
 });

@@ -30,6 +30,15 @@ export class SessionStore {
 	private liveByProjectCache: Map<string, number> | null = null;
 	private hasLiveCache: boolean | null = null;
 	private recentCache: { sinceMs: number; truncated: boolean; items: Session[] } | null = null;
+	/**
+	 * Valid lower bound on `MIN(last_active_at)` among live sessions not currently
+	 * executing a scheduled run (`null` = none, `undefined` = uncached). `touch()`
+	 * only advances `last_active_at` via `MAX(last_active_at, ?)`, so this bound
+	 * stays valid across heartbeats/touches until `cutoffMs >= bound` or session
+	 * lifecycle / schedule-run state changes.
+	 */
+	private earliestLiveActiveAtCache: number | null | undefined = undefined;
+	private onSessionLifecycleChanged?: () => void;
 
 	constructor(
 		private readonly sql: SqlKernel,
@@ -37,21 +46,26 @@ export class SessionStore {
 		private readonly workspaces: WorkspaceStore,
 	) {
 		this.sql.onRollback(() => {
-			this.liveByProjectCache = null;
-			this.hasLiveCache = null;
-			this.recentCache = null;
+			this.invalidateLiveCache();
 		});
+	}
+
+	setOnSessionLifecycleChanged(fn: () => void): void {
+		this.onSessionLifecycleChanged = fn;
 	}
 
 	private invalidateLiveCache(): void {
 		this.liveByProjectCache = null;
 		this.hasLiveCache = null;
 		this.recentCache = null;
+		this.earliestLiveActiveAtCache = undefined;
+		this.onSessionLifecycleChanged?.();
 	}
 
-	/** Invalidates cached recent() results when a session's workspaces or schedule runs change. */
+	/** Invalidates cached recent() and idle-horizon results when workspaces or schedule runs change. */
 	invalidateRecent(): void {
 		this.recentCache = null;
+		this.earliestLiveActiveAtCache = undefined;
 	}
 
 	hasLive(): boolean {
@@ -241,7 +255,11 @@ export class SessionStore {
 	}
 
 	idle(cutoffMs: number): string[] {
-		return this.sql
+		if (this.earliestLiveActiveAtCache === null) return [];
+		if (this.earliestLiveActiveAtCache !== undefined && cutoffMs < this.earliestLiveActiveAtCache) {
+			return [];
+		}
+		const ids = this.sql
 			.exec(
 				`SELECT s.id FROM sessions s
 				 WHERE s.ended_at IS NULL
@@ -253,6 +271,20 @@ export class SessionStore {
 			)
 			.toArray()
 			.map((r) => str(r.id));
+		if (ids.length === 0) {
+			const row = this.sql
+				.exec(
+					`SELECT MIN(s.last_active_at) AS min_at FROM sessions s
+					 WHERE s.ended_at IS NULL
+					   AND NOT EXISTS (
+					     SELECT 1 FROM schedule_runs sr WHERE sr.session_id = s.id AND sr.ended_at IS NULL
+					   )`,
+				)
+				.one();
+			this.earliestLiveActiveAtCache =
+				row.min_at === null || row.min_at === undefined ? null : num(row.min_at);
+		}
+		return ids;
 	}
 
 	recent(sinceMs: number, project: string, t3codeThreadId: string): Session[] {
