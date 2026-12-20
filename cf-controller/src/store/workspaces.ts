@@ -78,11 +78,17 @@ function firstForkAtOrAfter(items: ForkRow[], sinceMs: number): number {
 /** The workspaces rows: which session holds which workspace on which node, and when it was released. */
 export class WorkspaceStore {
 	private forksCache: { sinceMs: number; items: ForkRow[] } | null = null;
+	private onNodeStateWorkspaceDeleted?: (id: string) => void;
 
 	constructor(private readonly sql: SqlKernel) {
 		this.sql.onRollback(() => {
 			this.forksCache = null;
 		});
+	}
+
+	/** Registers a callback invoked when reconcileMissing removes a workspace row from node_state. */
+	setOnNodeStateWorkspaceDeleted(fn: (id: string) => void): void {
+		this.onNodeStateWorkspaceDeleted = fn;
 	}
 
 	/** Adds the workspace if its session is live; false if the session has ended. */
@@ -246,6 +252,7 @@ export class WorkspaceStore {
 	reconcileMissing(id: string, atMs: number, reason: string): void {
 		this.sql.tx(() => {
 			this.sql.exec("DELETE FROM node_state WHERE kind = 'workspace' AND id = ?", id);
+			this.onNodeStateWorkspaceDeleted?.(id);
 			this.release(id, atMs, reason);
 		});
 	}

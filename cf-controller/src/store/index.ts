@@ -96,6 +96,9 @@ export class ControllerStore {
 			this.workspaces,
 			this.captures,
 		);
+		this.workspaces.setOnNodeStateWorkspaceDeleted((wsId) => {
+			this.nodeState.invalidateWorkspace(wsId);
+		});
 		this.fleet = new FleetStore(sql, this.sessions, this.nodeState, (nodeId) => {
 			this.cladefs.invalidateNode(nodeId);
 			this.nodeState.invalidateNode(nodeId);
@@ -105,7 +108,9 @@ export class ControllerStore {
 		this.reviews = new ReviewStore(sql, this.projects, this.sessions);
 		this.memories = new MemoryStore(sql, this.projects);
 		this.skills = new SkillStore(sql, this.projects);
-		this.agents = new AgentStore(sql, this.projects);
+		this.agents = new AgentStore(sql, this.projects, () => {
+			this.memories.invalidateCounts();
+		});
 		this.snapshots = new SnapshotStore(sql);
 		this.ci = new CIStore(sql);
 	}

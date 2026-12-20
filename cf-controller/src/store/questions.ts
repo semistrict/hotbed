@@ -73,12 +73,16 @@ function questionResponseLine(q: Question): string {
 /** Questions for the user: hand-ranked, with an audit trail, telling the asking session when answered. */
 export class QuestionStore {
 	private readonly ranked: RankedList<Question>;
+	private pendingByProjectCache: Map<string, { open: number; outbox: number }> | null = null;
 
 	constructor(
 		private readonly sql: SqlKernel,
 		private readonly projects: ProjectStore,
 		private readonly sessions: SessionStore,
 	) {
+		this.sql.onRollback(() => {
+			this.pendingByProjectCache = null;
+		});
 		// One ranking across every project's questions; `first` goes above
 		// the top open question of the item's own project.
 		this.ranked = {
@@ -351,27 +355,34 @@ export class QuestionStore {
 	 * handled): read off questions_project, touching only those questions.
 	 */
 	pendingByProject(): Map<string, { open: number; outbox: number }> {
-		const out = new Map<string, { open: number; outbox: number }>();
-		const open = stateName(QuestionState.OPEN);
-		for (const r of this.sql.rows(
-			`SELECT p.name, q.state, COUNT(*) AS n
-			 FROM projects p JOIN questions q ON q.project_id = p.id
-			 WHERE q.state IN (?, ?, ?)
-			 GROUP BY p.name, q.state`,
-			open,
-			stateName(QuestionState.ANSWERED),
-			stateName(QuestionState.DISMISSED),
-		)) {
-			const name = str(r.name);
-			let c = out.get(name);
-			if (!c) {
-				c = { open: 0, outbox: 0 };
-				out.set(name, c);
+		if (!this.pendingByProjectCache) {
+			const out = new Map<string, { open: number; outbox: number }>();
+			const open = stateName(QuestionState.OPEN);
+			for (const r of this.sql.rows(
+				`SELECT p.name, q.state, COUNT(*) AS n
+				 FROM projects p JOIN questions q ON q.project_id = p.id
+				 WHERE q.state IN (?, ?, ?)
+				 GROUP BY p.name, q.state`,
+				open,
+				stateName(QuestionState.ANSWERED),
+				stateName(QuestionState.DISMISSED),
+			)) {
+				const name = str(r.name);
+				let c = out.get(name);
+				if (!c) {
+					c = { open: 0, outbox: 0 };
+					out.set(name, c);
+				}
+				if (str(r.state) === open) c.open += num(r.n);
+				else c.outbox += num(r.n);
 			}
-			if (str(r.state) === open) c.open += num(r.n);
-			else c.outbox += num(r.n);
+			this.pendingByProjectCache = out;
 		}
-		return out;
+		const copy = new Map<string, { open: number; outbox: number }>();
+		for (const [k, v] of this.pendingByProjectCache) {
+			copy.set(k, { open: v.open, outbox: v.outbox });
+		}
+		return copy;
 	}
 
 	change(id: number, what: string, by: Stamp, edit: (q: Question) => void): Question {
@@ -442,6 +453,7 @@ export class QuestionStore {
 			marshal(QuestionSchema, stored),
 			item.id,
 		);
+		this.pendingByProjectCache = null;
 		stored.rank = item.rank;
 		stored.project = item.project;
 		appendAuditChange(this.sql, TRAIL, item.id, what, by, marshal(QuestionSchema, stored));

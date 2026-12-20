@@ -21,21 +21,32 @@ function runRow(row: Row): ScheduledRun {
 
 /** Scheduled commands and their runs. */
 export class ScheduleStore {
+	private countByProjectCache: Map<string, number> | null = null;
+	private hasActiveCache: boolean | null = null;
+
 	constructor(
 		private readonly sql: SqlKernel,
 		private readonly projects: ProjectStore,
-	) {}
+	) {
+		this.sql.onRollback(() => {
+			this.countByProjectCache = null;
+			this.hasActiveCache = null;
+		});
+	}
 
 	countByProject(): Map<string, number> {
-		const out = new Map<string, number>();
-		for (const r of this.sql
-			.exec(
-				"SELECT p.name, COUNT(*) AS cnt FROM schedules s JOIN projects p ON p.id = s.project_id GROUP BY p.name",
-			)
-			.toArray()) {
-			out.set(str(r.name), num(r.cnt));
+		if (!this.countByProjectCache) {
+			const out = new Map<string, number>();
+			for (const r of this.sql
+				.exec(
+					"SELECT p.name, COUNT(*) AS cnt FROM schedules s JOIN projects p ON p.id = s.project_id GROUP BY p.name",
+				)
+				.toArray()) {
+				out.set(str(r.name), num(r.cnt));
+			}
+			this.countByProjectCache = out;
 		}
-		return out;
+		return new Map(this.countByProjectCache);
 	}
 
 	put(sc: ScheduledCommand): void {
@@ -54,6 +65,8 @@ export class ScheduleStore {
 			marshal(ScheduledCommandSchema, stored),
 			sc.nextAt !== undefined ? Number(sc.nextAt) : null,
 		);
+		this.countByProjectCache = null;
+		this.hasActiveCache = null;
 	}
 
 	get(name: string): ScheduledCommand {
@@ -75,10 +88,12 @@ export class ScheduleStore {
 	}
 
 	hasActive(): boolean {
-		return (
-			this.sql.exec("SELECT 1 FROM schedules WHERE next_at IS NOT NULL LIMIT 1").toArray().length >
-			0
-		);
+		if (this.hasActiveCache === null) {
+			this.hasActiveCache =
+				this.sql.exec("SELECT 1 FROM schedules WHERE next_at IS NOT NULL LIMIT 1").toArray()
+					.length > 0;
+		}
+		return this.hasActiveCache;
 	}
 
 	listDue(nowMs: number): ScheduledCommand[] {
@@ -120,7 +135,12 @@ export class ScheduleStore {
 	}
 
 	delete(name: string): boolean {
-		return this.sql.exec("DELETE FROM schedules WHERE name = ?", name).rowsWritten > 0;
+		const deleted = this.sql.exec("DELETE FROM schedules WHERE name = ?", name).rowsWritten > 0;
+		if (deleted) {
+			this.countByProjectCache = null;
+			this.hasActiveCache = null;
+		}
+		return deleted;
 	}
 
 	setNextAt(name: string, nextAt: bigint | undefined): void {
@@ -129,6 +149,7 @@ export class ScheduleStore {
 			nextAt !== undefined ? Number(nextAt) : null,
 			name,
 		);
+		this.hasActiveCache = null;
 	}
 
 	addRun(run: ScheduledRun): ScheduledRun {

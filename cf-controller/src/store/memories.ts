@@ -73,11 +73,19 @@ function memorySearchText(c?: MemoryContent): string {
 /** Cross-agent memories: hand-ranked, slug-unique per scope, with an audit trail. */
 export class MemoryStore {
 	private readonly ranked: RankedList<Memory>;
+	private pendingCountsCache: {
+		total: number;
+		global: number;
+		byProject: Map<string, number>;
+	} | null = null;
 
 	constructor(
 		private readonly sql: SqlKernel,
 		private readonly projects: ProjectStore,
 	) {
+		this.sql.onRollback(() => {
+			this.pendingCountsCache = null;
+		});
 		// One ranking across all approved memories, global and per project.
 		this.ranked = {
 			table: "memories",
@@ -609,24 +617,36 @@ export class MemoryStore {
 		});
 	}
 
+	/** Invalidates cached pending counts after an external DELETE FROM memories (e.g. AgentStore.delete). */
+	invalidateCounts(): void {
+		this.pendingCountsCache = null;
+	}
+
 	pendingCounts(): { total: number; global: number; byProject: Map<string, number> } {
-		const rows = this.sql
-			.exec(
-				`SELECT scope_key, COUNT(*) AS cnt FROM memories WHERE state = ? GROUP BY scope_key`,
-				stateName(MemoryState.PROPOSED),
-			)
-			.toArray();
-		let total = 0;
-		let global = 0;
-		const byProject = new Map<string, number>();
-		for (const r of rows) {
-			const sk = str(r.scope_key);
-			const cnt = num(r.cnt);
-			total += cnt;
-			if (sk === "") global += cnt;
-			else byProject.set(sk, cnt);
+		if (!this.pendingCountsCache) {
+			const rows = this.sql
+				.exec(
+					`SELECT scope_key, COUNT(*) AS cnt FROM memories WHERE state = ? GROUP BY scope_key`,
+					stateName(MemoryState.PROPOSED),
+				)
+				.toArray();
+			let total = 0;
+			let global = 0;
+			const byProject = new Map<string, number>();
+			for (const r of rows) {
+				const sk = str(r.scope_key);
+				const cnt = num(r.cnt);
+				total += cnt;
+				if (sk === "") global += cnt;
+				else byProject.set(sk, cnt);
+			}
+			this.pendingCountsCache = { total, global, byProject };
 		}
-		return { total, global, byProject };
+		return {
+			total: this.pendingCountsCache.total,
+			global: this.pendingCountsCache.global,
+			byProject: new Map(this.pendingCountsCache.byProject),
+		};
 	}
 
 	change(id: number, what: string, by: Stamp, edit: (m: Memory) => string | void): Memory {
@@ -639,6 +659,7 @@ export class MemoryStore {
 			check(item);
 			this.sql.exec("DELETE FROM memory_changes WHERE memory_id = ?", id);
 			this.sql.exec("DELETE FROM memories WHERE id = ?", id);
+			this.pendingCountsCache = null;
 			return item;
 		});
 	}
@@ -711,6 +732,7 @@ export class MemoryStore {
 			marshal(MemorySchema, stored),
 			item.id,
 		);
+		this.pendingCountsCache = null;
 		stored.rank = item.rank;
 		stored.project = item.project;
 		stored.agentSlug = item.agentSlug;

@@ -19,18 +19,26 @@ import {
 	FindingDecisionSchema,
 	FinishedCommandSchema,
 	HeartbeatRequestSchema,
+	MemoryContentSchema,
+	MemoryScope,
+	MemoryState,
 	PlacementDecisionSchema,
+	PromptSchema,
 	PushEventsRequestSchema,
 	QuestionState,
 	QuestionStateSchema,
 	RepoSchema,
+	ReviewSchema,
 	ReviewState,
 	ReviewStateSchema,
+	ScheduledCommandSchema,
 	SharedBaseSchema,
 	StampSchema,
 	WorkerConfigSchema,
 	WorkspaceCaptureSchema,
+	WorkspaceSchema,
 	WorkspaceSnapshotSchema,
+	WorkspaceState,
 } from "../src/gen/hotbed/v1/hotbed_pb.ts";
 
 // SQLite rows read are billed, and the ControllerDO's hot reads run all
@@ -1307,5 +1315,280 @@ describe("ControllerDO SQLite writes", () => {
 		const slid = await rowsReadBy(stub, (store) => store.commands.historySince(now - 3000));
 		expect(slid.rowsRead).toBe(0);
 		expect(slid.result.map((h) => h.id)).toEqual(["cmd-2"]);
+	});
+
+	it("caches NodeStateStore views across nodes with clone isolation, partial dirty reloads, and reconcileMissing invalidation", async () => {
+		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName("node-state-view-cache");
+		const now = 1_800_000_000_000;
+		const stamp = create(StampSchema, { at: BigInt(now), host: "h" });
+
+		await runInDurableObject(stub, (instance: ControllerDO) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			store.projects.add("proj-a", [], stamp);
+			store.sessions.start("sess-1", "agent", "proj-a", { id: "", url: "" }, now);
+			store.fleet.join("node-a", "host-a", "ramon", now);
+			store.fleet.join("node-b", "host-b", "ramon", now);
+			store.workspaces.addLive("ws-a1", "sess-1", "node-a", "agent", now);
+
+			store.nodeState.push(
+				"node-a",
+				create(PushEventsRequestSchema, {
+					clusterId: "test",
+					epoch: "ep-a",
+					checkpoint: create(CheckpointSchema, {
+						seq: 1n,
+						bases: [
+							create(BaseSchema, {
+								id: "base-a1",
+								project: "proj-a",
+								runtime: "vm",
+								state: BaseState.BUILDING,
+							}),
+						],
+						workspaces: [
+							create(WorkspaceSchema, {
+								id: "ws-a1",
+								sessionId: "sess-1",
+								state: WorkspaceState.ACTIVE,
+							}),
+						],
+						commands: [
+							create(CommandSchema, {
+								id: "cmd-a1",
+								sessionId: "sess-1",
+								workspaceId: "ws-a1",
+								state: CommandState.RUNNING,
+							}),
+						],
+					}),
+				}),
+				now,
+				new Set(),
+			);
+
+			const bBases = Array.from({ length: 10 }, (_, i) =>
+				create(BaseSchema, {
+					id: `base-b-${i}`,
+					project: "proj-a",
+					runtime: "vm",
+					state: BaseState.WARM,
+				}),
+			);
+			store.nodeState.push(
+				"node-b",
+				create(PushEventsRequestSchema, {
+					clusterId: "test",
+					epoch: "ep-b",
+					checkpoint: create(CheckpointSchema, {
+						seq: 1n,
+						bases: bBases,
+					}),
+				}),
+				now,
+				new Set(),
+			);
+		});
+
+		// Warm allViews once.
+		const warm = await rowsReadBy(stub, (store) => store.nodeState.allViews());
+		expect(warm.rowsRead).toBeGreaterThan(10);
+		expect([...warm.result.keys()].sort()).toEqual(["node-a", "node-b"]);
+
+		// Steady-state reads hit memory with zero SQLite reads, including derived heartbeat helpers and empty toRelease.
+		const steady = await rowsReadBy(stub, (store) => {
+			const all = store.nodeState.allViews();
+			const va = store.nodeState.view("node-a");
+			const bb = store.nodeState.buildingBases("node-a");
+			const cc = store.nodeState.commandStateCounts("node-a");
+			const relB = store.nodeState.toRelease("node-b");
+			// Mutate returned copies to verify clone isolation.
+			va.bases[0].project = "mutated";
+			all.get("node-a")?.workspaces.push(create(WorkspaceSchema, { id: "mutated" }));
+			return {
+				nodeCount: all.size,
+				baseProject: store.nodeState.view("node-a").bases[0]?.project,
+				wsIds: store.nodeState.view("node-a").workspaces.map((w) => w.id),
+				buildingIds: bb.map((b) => b.id),
+				counts: cc,
+				relB,
+			};
+		});
+		expect(steady.rowsRead).toBe(0);
+		expect(steady.result).toEqual({
+			nodeCount: 2,
+			baseProject: "proj-a",
+			wsIds: ["ws-a1"],
+			buildingIds: ["base-a1"],
+			counts: { running: 1, queued: 0, parked: 0 },
+			relB: [],
+		});
+
+		// Mutating only node-a reloads only node-a's rows on the next allViews() (leaving node-b's 10 bases untouched).
+		await runInDurableObject(stub, (instance: ControllerDO) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			store.nodeState.push(
+				"node-a",
+				create(PushEventsRequestSchema, {
+					clusterId: "test",
+					epoch: "ep-a",
+					events: [
+						create(EventSchema, {
+							seq: 2n,
+							at: BigInt(now + 1000),
+							change: {
+								case: "base",
+								value: {
+									what: "ready",
+									base: create(BaseSchema, {
+										id: "base-a1",
+										project: "proj-a",
+										runtime: "vm",
+										state: BaseState.WARM,
+									}),
+								},
+							},
+						}),
+					],
+				}),
+				now + 1000,
+				new Set(),
+			);
+		});
+		const partialReload = await rowsReadBy(stub, (store) => store.nodeState.allViews());
+		expect(partialReload.rowsRead).toBeLessThan(8);
+		expect(partialReload.result.get("node-a")?.bases[0]?.state).toBe(BaseState.WARM);
+		expect(partialReload.result.get("node-b")?.bases).toHaveLength(10);
+
+		// reconcileMissing invalidates node-a's cached workspace immediately.
+		await runInDurableObject(stub, (instance: ControllerDO) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			store.workspaces.reconcileMissing("ws-a1", now + 2000, "missing on worker");
+			expect(store.nodeState.view("node-a").workspaces).toEqual([]);
+			expect(store.nodeState.allViews().get("node-a")?.workspaces).toEqual([]);
+			store.fleet.retire("node-b", now + 2000);
+			expect([...store.nodeState.allViews().keys()]).toEqual(["node-a"]);
+		});
+	});
+
+	it("caches project-level snapshot counts with clone isolation, write invalidation, and rollback safety", async () => {
+		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName("project-counts-caches");
+		const now = 1_800_000_000_000;
+		const stamp = create(StampSchema, { at: BigInt(now), session: "sess-1", host: "h" });
+
+		await runInDurableObject(stub, (instance: ControllerDO) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			store.projects.add("proj-a", [], stamp);
+			store.sessions.start("sess-1", "agent", "proj-a", { id: "", url: "" }, now);
+			store.schedules.put(
+				create(ScheduledCommandSchema, {
+					name: "nightly",
+					project: "proj-a",
+					cron: "0 4 * * *",
+					nextAt: BigInt(now + 60_000),
+				}),
+			);
+			store.questions.add(
+				"proj-a",
+				"",
+				[create(PromptSchema, { header: "H", question: "Q?" })],
+				null,
+				stamp,
+			);
+			store.reviews.add(
+				"proj-a",
+				create(ReviewSchema, {
+					state: ReviewState.REQUESTED,
+					requested: stamp,
+					title: "R1",
+				}),
+			);
+			const mem = store.memories.propose({
+				scope: MemoryScope.PROJECT,
+				project: "proj-a",
+				repo: "",
+				content: create(MemoryContentSchema, {
+					slug: "mem-1",
+					summary: "s",
+					body: "b",
+				}),
+				supersedesIds: [],
+				by: stamp,
+			});
+			store.memories.change(mem.id, "proposed", stamp, (m) => {
+				m.state = MemoryState.PROPOSED;
+			});
+			// Warm all 5 project-count caches once.
+			store.sessions.liveByProject();
+			store.schedules.countByProject();
+			store.schedules.hasActive();
+			store.questions.pendingByProject();
+			store.reviews.counts();
+			store.memories.pendingCounts();
+		});
+
+		// Steady-state 1s snapshot poll reads ZERO SQLite rows across all 5 count caches.
+		const steady = await rowsReadBy(stub, (store) => {
+			const live = store.sessions.liveByProject();
+			const hasLive = store.sessions.hasLive();
+			const scheds = store.schedules.countByProject();
+			const hasActive = store.schedules.hasActive();
+			const questions = store.questions.pendingByProject();
+			const reviews = store.reviews.counts();
+			const mems = store.memories.pendingCounts();
+			// Mutate returned values to verify clone isolation.
+			live.set("proj-a", 99);
+			scheds.set("proj-a", 99);
+			const q = questions.get("proj-a");
+			if (q) q.open = 99;
+			reviews.active.set("proj-a", 99);
+			mems.byProject.set("proj-a", 99);
+			return {
+				live: store.sessions.liveByProject().get("proj-a"),
+				hasLive,
+				scheds: store.schedules.countByProject().get("proj-a"),
+				hasActive,
+				qOpen: store.questions.pendingByProject().get("proj-a")?.open,
+				revActive: store.reviews.counts().active.get("proj-a"),
+				memPending: store.memories.pendingCounts().byProject.get("proj-a"),
+			};
+		});
+		expect(steady.rowsRead).toBe(0);
+		expect(steady.result).toEqual({
+			live: 1,
+			hasLive: true,
+			scheds: 1,
+			hasActive: true,
+			qOpen: 1,
+			revActive: 1,
+			memPending: 1,
+		});
+
+		// Writes and rollbacks keep every cache exact.
+		await runInDurableObject(stub, (instance: ControllerDO) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			// Rolled-back transaction must not leave stale cache state.
+			expect(() =>
+				store.kernel.tx(() => {
+					store.sessions.endAndWorkspaces("sess-1", "done", now + 1000);
+					throw new Error("boom");
+				}),
+			).toThrow("boom");
+			expect(store.sessions.liveByProject().get("proj-a")).toBe(1);
+			expect(store.sessions.hasLive()).toBe(true);
+
+			// Committed writes invalidate immediately.
+			store.sessions.endAndWorkspaces("sess-1", "done", now + 2000);
+			expect(store.sessions.liveByProject().get("proj-a") ?? 0).toBe(0);
+			expect(store.sessions.hasLive()).toBe(false);
+
+			store.schedules.delete("nightly");
+			expect(store.schedules.countByProject().get("proj-a") ?? 0).toBe(0);
+			expect(store.schedules.hasActive()).toBe(false);
+
+			store.memories.change(1, "approved", stamp, (m) => {
+				m.state = MemoryState.APPROVED;
+			});
+			expect(store.memories.pendingCounts().total).toBe(0);
+		});
 	});
 });

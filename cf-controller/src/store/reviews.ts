@@ -113,11 +113,17 @@ function responseTargetLabel(r: Review, f: Finding | null, e: ReviewEvent): stri
 
 /** Code reviews, their findings and their event log, telling the requesting session of changes. */
 export class ReviewStore {
+	private countsCache: { active: Map<string, number>; toDecide: Map<string, number> } | null = null;
+
 	constructor(
 		private readonly sql: SqlKernel,
 		private readonly projects: ProjectStore,
 		private readonly sessions: SessionStore,
-	) {}
+	) {
+		this.sql.onRollback(() => {
+			this.countsCache = null;
+		});
+	}
 
 	add(project: string, r: Review): Review {
 		return this.sql.tx(() => {
@@ -375,40 +381,46 @@ export class ReviewStore {
 	}
 
 	counts(): { active: Map<string, number>; toDecide: Map<string, number> } {
-		const active = new Map<string, number>();
-		const toDecide = new Map<string, number>();
-		for (const r of this.sql
-			.exec(
-				`SELECT p.name, COUNT(*) AS cnt
-				 FROM projects p
-				 CROSS JOIN reviews r INDEXED BY reviews_project ON r.project_id = p.id
-				 WHERE r.state IN (?, ?)
-				 GROUP BY p.name`,
-				stateName(ReviewState.REQUESTED),
-				stateName(ReviewState.IN_PROGRESS),
-			)
-			.toArray()) {
-			active.set(str(r.name), num(r.cnt));
+		if (!this.countsCache) {
+			const active = new Map<string, number>();
+			const toDecide = new Map<string, number>();
+			for (const r of this.sql
+				.exec(
+					`SELECT p.name, COUNT(*) AS cnt
+					 FROM projects p
+					 CROSS JOIN reviews r INDEXED BY reviews_project ON r.project_id = p.id
+					 WHERE r.state IN (?, ?)
+					 GROUP BY p.name`,
+					stateName(ReviewState.REQUESTED),
+					stateName(ReviewState.IN_PROGRESS),
+				)
+				.toArray()) {
+				active.set(str(r.name), num(r.cnt));
+			}
+			// From the unresolved findings (their partial index, which INDEXED BY
+			// names so a WHERE that drifts from it fails) to their reviews: not every
+			// finished review's every finding, each time the snapshot asks (CROSS
+			// JOIN keeps SQLite to that order).
+			for (const r of this.sql
+				.exec(
+					`SELECT p.name, COUNT(DISTINCT r.id) AS cnt
+					 FROM review_findings f INDEXED BY review_findings_unresolved
+					 CROSS JOIN reviews r ON r.id = f.review_id
+					 JOIN projects p ON p.id = r.project_id
+					 WHERE ${UNRESOLVED_FINDING}
+					   AND r.state = ?
+					 GROUP BY p.name`,
+					stateName(ReviewState.DONE),
+				)
+				.toArray()) {
+				toDecide.set(str(r.name), num(r.cnt));
+			}
+			this.countsCache = { active, toDecide };
 		}
-		// From the unresolved findings (their partial index, which INDEXED BY
-		// names so a WHERE that drifts from it fails) to their reviews: not every
-		// finished review's every finding, each time the snapshot asks (CROSS
-		// JOIN keeps SQLite to that order).
-		for (const r of this.sql
-			.exec(
-				`SELECT p.name, COUNT(DISTINCT r.id) AS cnt
-				 FROM review_findings f INDEXED BY review_findings_unresolved
-				 CROSS JOIN reviews r ON r.id = f.review_id
-				 JOIN projects p ON p.id = r.project_id
-				 WHERE ${UNRESOLVED_FINDING}
-				   AND r.state = ?
-				 GROUP BY p.name`,
-				stateName(ReviewState.DONE),
-			)
-			.toArray()) {
-			toDecide.set(str(r.name), num(r.cnt));
-		}
-		return { active, toDecide };
+		return {
+			active: new Map(this.countsCache.active),
+			toDecide: new Map(this.countsCache.toDecide),
+		};
 	}
 
 	/**
@@ -1081,6 +1093,7 @@ export class ReviewStore {
 			doc,
 			r.id,
 		);
+		this.countsCache = null;
 		return doc;
 	}
 
@@ -1104,6 +1117,7 @@ export class ReviewStore {
 		stored.quickBy = undefined;
 		const doc = marshal(FindingSchema, stored);
 		this.sql.exec("UPDATE review_findings SET doc = ? WHERE id = ?", doc, f.id);
+		this.countsCache = null;
 		this.insertEvent(
 			create(ReviewEventSchema, {
 				reviewId: f.reviewId,

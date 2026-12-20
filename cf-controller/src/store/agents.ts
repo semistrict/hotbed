@@ -86,6 +86,7 @@ export class AgentStore {
 	constructor(
 		private readonly sql: SqlKernel,
 		private readonly projects: ProjectStore,
+		private readonly onMemoriesDeleted?: () => void,
 	) {
 		this.ranked = {
 			table: "persistent_agents",
@@ -334,6 +335,7 @@ export class AgentStore {
 				id,
 			);
 			this.sql.exec("DELETE FROM memories WHERE agent_id = ?", id);
+			this.onMemoriesDeleted?.();
 			this.sql.exec("DELETE FROM persistent_agents WHERE id = ?", id);
 			return a;
 		});

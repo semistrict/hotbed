@@ -27,29 +27,58 @@ const SESSION_TOUCH_THROTTLE_MS = 60_000;
 /** Agent sessions and the events each is told about. */
 export class SessionStore {
 	private readonly lastTouchedAt = new Map<string, number>();
+	private liveByProjectCache: Map<string, number> | null = null;
+	private hasLiveCache: boolean | null = null;
 
 	constructor(
 		private readonly sql: SqlKernel,
 		private readonly projects: ProjectStore,
 		private readonly workspaces: WorkspaceStore,
-	) {}
+	) {
+		this.sql.onRollback(() => {
+			this.liveByProjectCache = null;
+			this.hasLiveCache = null;
+		});
+	}
+
+	private invalidateLiveCache(): void {
+		this.liveByProjectCache = null;
+		this.hasLiveCache = null;
+	}
 
 	hasLive(): boolean {
-		return (
-			this.sql.exec("SELECT 1 FROM sessions WHERE ended_at IS NULL LIMIT 1").toArray().length > 0
-		);
+		if (this.hasLiveCache === null) {
+			if (this.liveByProjectCache !== null) {
+				let any = false;
+				for (const cnt of this.liveByProjectCache.values()) {
+					if (cnt > 0) {
+						any = true;
+						break;
+					}
+				}
+				this.hasLiveCache = any;
+			} else {
+				this.hasLiveCache =
+					this.sql.exec("SELECT 1 FROM sessions WHERE ended_at IS NULL LIMIT 1").toArray().length >
+					0;
+			}
+		}
+		return this.hasLiveCache;
 	}
 
 	liveByProject(): Map<string, number> {
-		const out = new Map<string, number>();
-		for (const r of this.sql
-			.exec(
-				"SELECT p.name, COUNT(*) AS cnt FROM sessions s JOIN projects p ON p.id = s.project_id WHERE s.ended_at IS NULL GROUP BY p.name",
-			)
-			.toArray()) {
-			out.set(str(r.name), num(r.cnt));
+		if (!this.liveByProjectCache) {
+			const out = new Map<string, number>();
+			for (const r of this.sql
+				.exec(
+					"SELECT p.name, COUNT(*) AS cnt FROM sessions s JOIN projects p ON p.id = s.project_id WHERE s.ended_at IS NULL GROUP BY p.name",
+				)
+				.toArray()) {
+				out.set(str(r.name), num(r.cnt));
+			}
+			this.liveByProjectCache = out;
 		}
-		return out;
+		return new Map(this.liveByProjectCache);
 	}
 
 	start(
@@ -82,6 +111,7 @@ export class SessionStore {
 			throw err;
 		}
 		this.lastTouchedAt.set(id, nowMs);
+		this.invalidateLiveCache();
 		return this.get(id);
 	}
 
@@ -157,17 +187,19 @@ export class SessionStore {
 			id,
 		);
 		this.lastTouchedAt.set(id, nowMs);
+		this.invalidateLiveCache();
 	}
 
 	endAndWorkspaces(id: string, reason: string, nowMs: number): WorkspaceRow[] {
 		this.lastTouchedAt.delete(id);
 		return this.sql.tx(() => {
-			this.sql.exec(
+			const res = this.sql.exec(
 				"UPDATE sessions SET ended_at = ?, end_reason = ? WHERE id = ? AND ended_at IS NULL",
 				nowMs,
 				reason,
 				id,
 			);
+			if (res.rowsWritten > 0) this.invalidateLiveCache();
 			return this.workspaces.ofSession(id);
 		});
 	}
@@ -188,6 +220,7 @@ export class SessionStore {
 			);
 			if (res.rowsWritten === 0) return { ended: false, workspaces: [] };
 			this.lastTouchedAt.delete(id);
+			this.invalidateLiveCache();
 			return { ended: true, workspaces: this.workspaces.ofSession(id) };
 		});
 	}

@@ -1,5 +1,6 @@
 import {
 	BaseSchema,
+	BaseState,
 	CommandSchema,
 	CommandState,
 	CommandUpdate_What,
@@ -30,7 +31,7 @@ import { big, num, str } from "../sql-values.ts";
 import { ErrorCode, hotbedError } from "../errors.ts";
 import { isCommandLive } from "../wakeups.ts";
 import { create, clone } from "@bufbuild/protobuf";
-import { marshal, unmarshal, type SqlKernel } from "./kernel.ts";
+import { idChunks, marshal, unmarshal, type SqlKernel } from "./kernel.ts";
 import type { CaptureStore } from "./captures.ts";
 import type { CommandStore } from "./commands.ts";
 import type { FreshenStore } from "./freshens.ts";
@@ -155,10 +156,14 @@ function workspaceUpdateEvent(
 /** node_state: each node's bases, workspaces and commands as its event stream and checkpoints report them. */
 export class NodeStateStore {
 	/**
-	 * Cached per-node building bases and live command state counts.
-	 * NodeStateStore is the sole writer of kind='base' and kind='command' rows in
-	 * node_state, so caching eliminates two per-heartbeat SQLite json_extract scans.
+	 * Per-node parsed node_state views and derived aggregates.
+	 * NodeStateStore writes all node_state rows except WorkspaceStore.reconcileMissing
+	 * and FleetStore.retire (which notify invalidateWorkspace / invalidateNode), and
+	 * sql.onRollback clears all caches on any rolled-back transaction.
 	 */
+	private readonly viewCache = new Map<string, NodeStateView>();
+	private readonly dirtyNodes = new Set<string>();
+	private allViewsLoaded = false;
 	private readonly buildingBasesCache = new Map<string, Base[]>();
 	private readonly commandCountsCache = new Map<string, CommandStateCounts>();
 
@@ -169,12 +174,47 @@ export class NodeStateStore {
 		private readonly sessions: SessionStore,
 		private readonly workspaces: WorkspaceStore,
 		private readonly captures?: CaptureStore,
-	) {}
+	) {
+		this.sql.onRollback(() => {
+			this.invalidateAll();
+		});
+	}
+
+	private invalidateAll(): void {
+		this.viewCache.clear();
+		this.dirtyNodes.clear();
+		this.allViewsLoaded = false;
+		this.buildingBasesCache.clear();
+		this.commandCountsCache.clear();
+	}
+
+	private markNodeDirty(nodeId: string, kind?: string): void {
+		this.viewCache.delete(nodeId);
+		if (this.allViewsLoaded) {
+			this.dirtyNodes.add(nodeId);
+		}
+		if (!kind || kind === "base") this.buildingBasesCache.delete(nodeId);
+		if (!kind || kind === "command") this.commandCountsCache.delete(nodeId);
+	}
 
 	/** Drops per-node caches when a worker is retired. */
 	invalidateNode(nodeId: string): void {
+		this.viewCache.delete(nodeId);
+		this.dirtyNodes.delete(nodeId);
 		this.buildingBasesCache.delete(nodeId);
 		this.commandCountsCache.delete(nodeId);
+	}
+
+	/** Invalidates any cached node view holding wsId after an external DELETE FROM node_state. */
+	invalidateWorkspace(wsId: string): void {
+		for (const [nid, v] of this.viewCache) {
+			if (v.workspaces.some((w) => w.id === wsId)) {
+				this.viewCache.delete(nid);
+				if (this.allViewsLoaded) {
+					this.dirtyNodes.add(nid);
+				}
+			}
+		}
 	}
 
 	push(nodeId: string, req: PushEventsRequest, nowMs: number, creating: Set<string>): PushResult {
@@ -500,8 +540,7 @@ export class NodeStateStore {
 			}
 		}
 
-		this.buildingBasesCache.delete(nodeId);
-		this.commandCountsCache.delete(nodeId);
+		this.markNodeDirty(nodeId);
 		this.sql.exec("DELETE FROM node_state WHERE node_id = ?", nodeId);
 		for (const b of cp.bases) {
 			this.putState(nodeId, "base", b.id, marshal(BaseSchema, b));
@@ -542,8 +581,7 @@ export class NodeStateStore {
 				doc,
 			);
 		} finally {
-			if (kind === "base") this.buildingBasesCache.delete(nodeId);
-			else if (kind === "command") this.commandCountsCache.delete(nodeId);
+			this.markNodeDirty(nodeId, kind);
 		}
 	}
 
@@ -556,20 +594,37 @@ export class NodeStateStore {
 				id,
 			);
 		} finally {
-			if (kind === "base") this.buildingBasesCache.delete(nodeId);
-			else if (kind === "command") this.commandCountsCache.delete(nodeId);
+			this.markNodeDirty(nodeId, kind);
 		}
 	}
 
-	view(nodeId: string): NodeStateView {
-		const rows = this.sql
-			.exec("SELECT kind, doc FROM node_state WHERE node_id = ? ORDER BY kind, id", nodeId)
-			.toArray();
-		const v: NodeStateView = { bases: [], workspaces: [], commands: [], projectSteps: [] };
-		for (const r of rows) {
-			this.foldRow(v, str(r.kind), str(r.doc));
+	private cloneView(v: NodeStateView): NodeStateView {
+		return {
+			bases: v.bases.map((b) => clone(BaseSchema, b)),
+			workspaces: v.workspaces.map((w) => clone(WorkspaceSchema, w)),
+			commands: v.commands.map((c) => clone(CommandSchema, c)),
+			projectSteps: v.projectSteps.map((ps) => clone(ProjectStepsSchema, ps)),
+		};
+	}
+
+	private cachedView(nodeId: string): NodeStateView {
+		let v = this.viewCache.get(nodeId);
+		if (v === undefined) {
+			const rows = this.sql
+				.exec("SELECT kind, doc FROM node_state WHERE node_id = ? ORDER BY kind, id", nodeId)
+				.toArray();
+			v = { bases: [], workspaces: [], commands: [], projectSteps: [] };
+			for (const r of rows) {
+				this.foldRow(v, str(r.kind), str(r.doc));
+			}
+			this.viewCache.set(nodeId, v);
+			this.dirtyNodes.delete(nodeId);
 		}
 		return v;
+	}
+
+	view(nodeId: string): NodeStateView {
+		return this.cloneView(this.cachedView(nodeId));
 	}
 
 	/**
@@ -579,16 +634,21 @@ export class NodeStateStore {
 	buildingBases(nodeId: string): Base[] {
 		let cached = this.buildingBasesCache.get(nodeId);
 		if (cached === undefined) {
-			cached = this.sql
-				.exec(
-					`SELECT doc FROM node_state
-					 WHERE node_id = ? AND kind = 'base'
-					   AND json_extract(doc, '$.state') = 'BASE_STATE_BUILDING'
-					 ORDER BY id`,
-					nodeId,
-				)
-				.toArray()
-				.map((r) => unmarshal(BaseSchema, str(r.doc)));
+			const warmView = this.viewCache.get(nodeId);
+			if (warmView !== undefined) {
+				cached = warmView.bases.filter((b) => b.state === BaseState.BUILDING);
+			} else {
+				cached = this.sql
+					.exec(
+						`SELECT doc FROM node_state
+						 WHERE node_id = ? AND kind = 'base'
+						   AND json_extract(doc, '$.state') = 'BASE_STATE_BUILDING'
+						 ORDER BY id`,
+						nodeId,
+					)
+					.toArray()
+					.map((r) => unmarshal(BaseSchema, str(r.doc)));
+			}
 			this.buildingBasesCache.set(nodeId, cached);
 		}
 		return cached.map((b) => clone(BaseSchema, b));
@@ -601,38 +661,70 @@ export class NodeStateStore {
 	commandStateCounts(nodeId: string): CommandStateCounts {
 		let cached = this.commandCountsCache.get(nodeId);
 		if (cached === undefined) {
-			const counts = this.sql
-				.exec(
-					`SELECT
-						COALESCE(SUM(CASE WHEN json_extract(doc, '$.state') = 'COMMAND_STATE_RUNNING' THEN 1 ELSE 0 END), 0) AS running,
-						COALESCE(SUM(CASE WHEN json_extract(doc, '$.state') = 'COMMAND_STATE_QUEUED' THEN 1 ELSE 0 END), 0) AS queued,
-						COALESCE(SUM(CASE WHEN json_extract(doc, '$.state') IN ('COMMAND_STATE_PARKED', 'COMMAND_STATE_PAUSED') THEN 1 ELSE 0 END), 0) AS parked
-					 FROM node_state WHERE node_id = ? AND kind = 'command'`,
-					nodeId,
-				)
-				.one();
-			cached = {
-				running: num(counts.running),
-				queued: num(counts.queued),
-				parked: num(counts.parked),
-			};
+			const warmView = this.viewCache.get(nodeId);
+			if (warmView !== undefined) {
+				let running = 0;
+				let queued = 0;
+				let parked = 0;
+				for (const c of warmView.commands) {
+					if (c.state === CommandState.RUNNING) running++;
+					else if (c.state === CommandState.QUEUED) queued++;
+					else if (c.state === CommandState.PARKED || c.state === CommandState.PAUSED) parked++;
+				}
+				cached = { running, queued, parked };
+			} else {
+				const counts = this.sql
+					.exec(
+						`SELECT
+							COALESCE(SUM(CASE WHEN json_extract(doc, '$.state') = 'COMMAND_STATE_RUNNING' THEN 1 ELSE 0 END), 0) AS running,
+							COALESCE(SUM(CASE WHEN json_extract(doc, '$.state') = 'COMMAND_STATE_QUEUED' THEN 1 ELSE 0 END), 0) AS queued,
+							COALESCE(SUM(CASE WHEN json_extract(doc, '$.state') IN ('COMMAND_STATE_PARKED', 'COMMAND_STATE_PAUSED') THEN 1 ELSE 0 END), 0) AS parked
+						 FROM node_state WHERE node_id = ? AND kind = 'command'`,
+						nodeId,
+					)
+					.one();
+				cached = {
+					running: num(counts.running),
+					queued: num(counts.queued),
+					parked: num(counts.parked),
+				};
+			}
 			this.commandCountsCache.set(nodeId, cached);
 		}
 		return { ...cached };
 	}
 
 	allViews(): Map<string, NodeStateView> {
-		const out = new Map<string, NodeStateView>();
-		for (const r of this.sql
-			.exec("SELECT node_id, kind, doc FROM node_state ORDER BY node_id, kind, id")
-			.toArray()) {
-			const nid = str(r.node_id);
-			let v = out.get(nid);
-			if (!v) {
-				v = { bases: [], workspaces: [], commands: [], projectSteps: [] };
-				out.set(nid, v);
+		if (!this.allViewsLoaded) {
+			this.viewCache.clear();
+			this.dirtyNodes.clear();
+			for (const r of this.sql
+				.exec("SELECT node_id, kind, doc FROM node_state ORDER BY node_id, kind, id")
+				.toArray()) {
+				const nid = str(r.node_id);
+				let v = this.viewCache.get(nid);
+				if (!v) {
+					v = { bases: [], workspaces: [], commands: [], projectSteps: [] };
+					this.viewCache.set(nid, v);
+				}
+				this.foldRow(v, str(r.kind), str(r.doc));
 			}
-			this.foldRow(v, str(r.kind), str(r.doc));
+			this.allViewsLoaded = true;
+		} else if (this.dirtyNodes.size > 0) {
+			for (const nid of this.dirtyNodes) {
+				this.cachedView(nid);
+			}
+		}
+		const out = new Map<string, NodeStateView>();
+		for (const [nid, v] of this.viewCache) {
+			if (
+				v.bases.length > 0 ||
+				v.workspaces.length > 0 ||
+				v.commands.length > 0 ||
+				v.projectSteps.length > 0
+			) {
+				out.set(nid, this.cloneView(v));
+			}
 		}
 		return out;
 	}
@@ -677,22 +769,30 @@ export class NodeStateStore {
 	}
 
 	toRelease(nodeId: string): string[] {
-		return this.sql
-			.exec(
-				`SELECT s.id
-				 FROM node_state s
-				 JOIN workspaces w ON w.id = s.id
+		const nonReleasedIds: string[] = [];
+		for (const w of this.cachedView(nodeId).workspaces) {
+			if (w.state !== WorkspaceState.RELEASED) {
+				nonReleasedIds.push(w.id);
+			}
+		}
+		if (nonReleasedIds.length === 0) return [];
+		const out: string[] = [];
+		for (const c of idChunks(nonReleasedIds)) {
+			for (const r of this.sql.rows(
+				`SELECT w.id
+				 FROM workspaces w
 				 LEFT JOIN sessions sess ON sess.id = w.session_id
-				 WHERE s.node_id = ?
-				   AND w.node_id = s.node_id
-				   AND s.kind = 'workspace'
-				   AND (w.released_at IS NOT NULL OR sess.ended_at IS NOT NULL)
-				   AND json_extract(s.doc, '$.state') IS NOT 'WORKSPACE_STATE_RELEASED'
-				 ORDER BY s.id`,
+				 WHERE w.id IN (${c.ph})
+				   AND w.node_id = ?
+				   AND (w.released_at IS NOT NULL OR sess.ended_at IS NOT NULL)`,
+				...c.ids,
 				nodeId,
-			)
-			.toArray()
-			.map((r) => str(r.id));
+			)) {
+				out.push(str(r.id));
+			}
+		}
+		out.sort();
+		return out;
 	}
 
 	checkpoint(nodeId: string): Checkpoint {
