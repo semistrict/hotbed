@@ -175,6 +175,19 @@ export class CommandStore {
 		return r ? historyRow(r) : null;
 	}
 
+	finishedBatch(ids: string[]): Map<string, FinishedCommand> {
+		const out = new Map<string, FinishedCommand>();
+		if (ids.length === 0) return out;
+		const unique = [...new Set(ids)];
+		for (const c of idChunks(unique)) {
+			for (const r of this.sql.rows(`${HISTORY_SELECT} WHERE h.id IN (${c.ph})`, ...c.ids)) {
+				const f = historyRow(r);
+				out.set(f.id, f);
+			}
+		}
+		return out;
+	}
+
 	historySince(sinceMs: number): FinishedCommand[] {
 		if (sinceMs <= 0) {
 			return this.sql

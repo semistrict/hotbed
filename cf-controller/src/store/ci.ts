@@ -566,29 +566,27 @@ export class CIStore {
 		limit = 10,
 		jobName?: string,
 	): Array<{ name: string; commandId: string; nodeId: string; errorMsg: string }> {
-		const filters = [
-			eq(ciRuns.project, project),
-			eq(ciRuns.workflowName, workflowName),
-			eq(ciJobs.jobKey, jobKey),
-			eq(ciJobs.status, "completed"),
-			ne(ciJobs.commandId, ""),
-		];
-		if (jobName) {
-			filters.push(eq(ciJobs.name, jobName));
-		}
-		return this.sql.db
-			.select({
-				name: ciJobs.name,
-				commandId: ciJobs.commandId,
-				nodeId: ciJobs.nodeId,
-				errorMsg: ciJobs.errorMsg,
-			})
-			.from(ciJobs)
-			.innerJoin(ciRuns, eq(ciJobs.runId, ciRuns.id))
-			.where(and(...filters))
-			.orderBy(desc(ciJobs.endedAt), desc(ciRuns.createdAt))
-			.limit(limit)
-			.all();
+		const nameClause = jobName ? " AND j.name = ?" : "";
+		const args: unknown[] = [jobKey, project, workflowName];
+		if (jobName) args.push(jobName);
+		args.push(limit);
+		return this.sql
+			.rows(
+				`SELECT j.name, j.command_id, j.node_id, j.error_msg
+				 FROM ci_jobs j INDEXED BY ci_jobs_key_completed_ended
+				 CROSS JOIN ci_runs r ON r.id = j.run_id
+				 WHERE j.job_key = ? AND j.status = 'completed' AND j.command_id != ''
+				   AND r.project = ? AND r.workflow_name = ?${nameClause}
+				 ORDER BY j.ended_at DESC
+				 LIMIT ?`,
+				...args,
+			)
+			.map((row) => ({
+				name: str(row.name),
+				commandId: str(row.command_id),
+				nodeId: str(row.node_id),
+				errorMsg: str(row.error_msg),
+			}));
 	}
 
 	upsertBlob(row: typeof ciBlobs.$inferInsert): void {

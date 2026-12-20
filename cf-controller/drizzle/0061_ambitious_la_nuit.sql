@@ -1,0 +1,3 @@
+CREATE INDEX `ci_jobs_key_completed_ended` ON `ci_jobs` (`job_key`,`ended_at`) WHERE "ci_jobs"."status" = 'completed' AND "ci_jobs"."command_id" != '';--> statement-breakpoint
+CREATE INDEX `ci_runs_project_workflow_completed` ON `ci_runs` (`project`,`workflow_name`,`created_at`) WHERE "ci_runs"."status" = 'completed';--> statement-breakpoint
+CREATE INDEX `workspaces_released_disk` ON `workspaces` (`released_at`) WHERE "workspaces"."released_at" IS NOT NULL AND "workspaces"."disk_peak_bytes" > 0;

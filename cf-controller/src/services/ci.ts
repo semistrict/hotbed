@@ -1470,8 +1470,13 @@ export function createCIService(
 			// multiplying memory by 1.5x forever (board #17444).
 			let leadingClean = 0;
 			let seenOom = false;
+			const finishedById = ctrl.store.commands.finishedBatch
+				? ctrl.store.commands.finishedBatch(samples.map((s) => s.commandId))
+				: null;
 			for (const r of samples) {
-				const fin = ctrl.store.commands.finished(r.commandId);
+				const fin = finishedById
+					? (finishedById.get(r.commandId) ?? null)
+					: ctrl.store.commands.finished(r.commandId);
 				const peak = fin?.peakMemoryBytes ?? 0n;
 				if (peak > 0n) peaks.push(peak);
 				if (peak > maxPeak) maxPeak = peak;

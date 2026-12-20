@@ -2,7 +2,13 @@ import { env, runInDurableObject } from "cloudflare:test";
 import { create } from "@bufbuild/protobuf";
 import { describe, expect, it } from "vite-plus/test";
 import type { ControllerEnv } from "../src/controller-do.ts";
-import { StampSchema, WorkspaceSchema, WorkspaceState } from "../src/gen/hotbed/v1/hotbed_pb.ts";
+import {
+	CommandState,
+	FinishedCommandSchema,
+	StampSchema,
+	WorkspaceSchema,
+	WorkspaceState,
+} from "../src/gen/hotbed/v1/hotbed_pb.ts";
 import { workspaceReleasedError, type ControllerStore } from "../src/store/index.ts";
 
 const inController = <T>(fn: (store: ControllerStore) => T) =>
@@ -86,5 +92,108 @@ describe("WorkspaceStore.release", () => {
 		expect(got.message).toBe(
 			"workspace rel-ws was released: a --fresh placement in session rel-sess replaced it",
 		);
+	});
+});
+
+describe("WorkspaceStore.diskEstimate cache & CommandStore.finishedBatch", () => {
+	it("caches diskEstimate across calls and invalidates on release, drop, and rollback", async () => {
+		const res = await runInDurableObject(
+			(env as unknown as ControllerEnv).CONTROLLER.getByName("disk-cache-test"),
+			(instance, state) => {
+				const store = (instance as unknown as { store: ControllerStore }).store;
+				store.projects.add("cache-proj", [], create(StampSchema, { at: 1n, host: "test" }));
+				store.sessions.start("cache-sess", "agent", "cache-proj", { id: "", url: "" }, 1);
+				store.workspaces.note(
+					"n1",
+					create(WorkspaceSchema, {
+						id: "cw-1",
+						sessionId: "cache-sess",
+						agent: "agent",
+						createdAt: 1n,
+						diskPeakBytes: 50n * MiB,
+						state: WorkspaceState.RELEASED,
+						lastActiveAt: 10n,
+					}),
+				);
+				const first = store.workspaces.diskEstimate("cache-proj");
+				let rowsRead = 0;
+				const origExec = state.storage.sql.exec.bind(state.storage.sql);
+				state.storage.sql.exec = ((query: string, ...bindings: unknown[]) => {
+					const cur = origExec(query, ...bindings);
+					rowsRead += cur.rowsRead;
+					return cur;
+				}) as typeof state.storage.sql.exec;
+				const second = store.workspaces.diskEstimate("cache-proj");
+				state.storage.sql.exec = origExec;
+
+				// Rollback after mutating a workspace must invalidate the cached estimate.
+				try {
+					store.kernel.tx(() => {
+						store.workspaces.drop("cw-1");
+						expect(store.workspaces.diskEstimate("cache-proj")).toBe(0n);
+						throw new Error("rollback");
+					});
+				} catch {
+					// expected rollback
+				}
+				const afterRollback = store.workspaces.diskEstimate("cache-proj");
+				store.workspaces.drop("cw-1");
+				const afterDrop = store.workspaces.diskEstimate("cache-proj");
+				return { first, second, rowsRead, afterRollback, afterDrop };
+			},
+		);
+		expect(res.first).toBe(50n * MiB);
+		expect(res.second).toBe(50n * MiB);
+		expect(res.rowsRead).toBe(0);
+		expect(res.afterRollback).toBe(50n * MiB);
+		expect(res.afterDrop).toBe(0n);
+	});
+
+	it("batches history lookups in CommandStore.finishedBatch preserving project", async () => {
+		const res = await inController((store) => {
+			store.projects.add("batch-proj", [], create(StampSchema, { at: 1n, host: "test" }));
+			store.sessions.start("batch-sess", "agent", "batch-proj", { id: "", url: "" }, 1);
+			store.commands.addHistory(
+				"n1",
+				create(FinishedCommandSchema, {
+					id: "c-batch-1",
+					sessionId: "batch-sess",
+					nodeId: "n1",
+					state: CommandState.SUCCEEDED,
+					endedAt: 100n,
+					peakMemoryBytes: 64n * MiB,
+				}),
+			);
+			store.commands.addHistory(
+				"n1",
+				create(FinishedCommandSchema, {
+					id: "c-batch-2",
+					sessionId: "batch-sess",
+					nodeId: "n1",
+					state: CommandState.FAILED,
+					failure: "oom",
+					endedAt: 200n,
+					peakMemoryBytes: 256n * MiB,
+				}),
+			);
+			const empty = store.commands.finishedBatch([]);
+			const got = store.commands.finishedBatch(["c-batch-1", "c-batch-2", "c-batch-1", "missing"]);
+			return {
+				emptySize: empty.size,
+				gotSize: got.size,
+				c1Project: got.get("c-batch-1")?.project,
+				c1Peak: got.get("c-batch-1")?.peakMemoryBytes,
+				c2Failure: got.get("c-batch-2")?.failure,
+				hasMissing: got.has("missing"),
+			};
+		});
+		expect(res).toEqual({
+			emptySize: 0,
+			gotSize: 2,
+			c1Project: "batch-proj",
+			c1Peak: 64n * MiB,
+			c2Failure: "oom",
+			hasMissing: false,
+		});
 	});
 });

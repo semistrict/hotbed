@@ -233,6 +233,9 @@ export const workspaces = sqliteTable(
 		index("workspaces_live_node")
 			.on(t.nodeId, t.createdAt)
 			.where(sql`${t.releasedAt} IS NULL`),
+		index("workspaces_released_disk")
+			.on(t.releasedAt)
+			.where(sql`${t.releasedAt} IS NOT NULL AND ${t.diskPeakBytes} > 0`),
 	],
 );
 
@@ -1015,6 +1018,9 @@ export const ciRuns = sqliteTable(
 		index("ci_runs_github_delivery")
 			.on(t.githubDeliveryId)
 			.where(sql`${t.githubDeliveryId} != ''`),
+		index("ci_runs_project_workflow_completed")
+			.on(t.project, t.workflowName, t.createdAt)
+			.where(sql`${t.status} = 'completed'`),
 	],
 );
 
@@ -1116,6 +1122,9 @@ export const ciJobs = sqliteTable(
 		index("ci_jobs_github_check_run")
 			.on(t.githubCheckRunId)
 			.where(sql`${t.githubCheckRunId} != ''`),
+		index("ci_jobs_key_completed_ended")
+			.on(t.jobKey, t.endedAt)
+			.where(sql`${t.status} = 'completed' AND ${t.commandId} != ''`),
 	],
 );
 

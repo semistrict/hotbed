@@ -127,6 +127,33 @@ describe("ControllerStore SQLite query plans and batched review counts", () => {
 					 WHERE a.state = 'PERSISTENT_AGENT_STATE_ACTIVE' AND a.t3code_thread_id != '' AND a.t3code_thread_id = ?`,
 					"thread-1",
 				),
+				diskEstimate: planOf(
+					`SELECT w.disk_peak_bytes AS peak
+					 FROM workspaces w INDEXED BY workspaces_released_disk
+					 CROSS JOIN sessions s ON s.id = w.session_id
+					 CROSS JOIN projects p ON p.id = s.project_id
+					 WHERE p.name = ? AND w.released_at IS NOT NULL AND w.disk_peak_bytes > 0
+					 ORDER BY w.released_at DESC LIMIT 7`,
+					"hotbed",
+				),
+				recentCompletedRunDurations: planOf(
+					`SELECT conclusion, duration_ms FROM ci_runs
+					 WHERE project = ? AND workflow_name = ? AND status = 'completed' AND duration_ms > 0
+					 ORDER BY created_at DESC LIMIT 20`,
+					"hotbed",
+					"build",
+				),
+				recentCompletedJobCommandIds: planOf(
+					`SELECT j.name, j.command_id, j.node_id, j.error_msg
+					 FROM ci_jobs j INDEXED BY ci_jobs_key_completed_ended
+					 CROSS JOIN ci_runs r ON r.id = j.run_id
+					 WHERE j.job_key = ? AND j.status = 'completed' AND j.command_id != ''
+					   AND r.project = ? AND r.workflow_name = ?
+					 ORDER BY j.ended_at DESC LIMIT 10`,
+					"test",
+					"hotbed",
+					"build",
+				),
 			};
 		});
 
@@ -148,6 +175,12 @@ describe("ControllerStore SQLite query plans and batched review counts", () => {
 		expect(plans.activeReviewsByProject).toContain("reviews_project");
 		expect(plans.activeAgentBySlug).toContain("persistent_agents_active_slug");
 		expect(plans.activeAgentByThread).toContain("persistent_agents_active_t3code_thread");
+		expect(plans.diskEstimate).toContain("workspaces_released_disk");
+		expect(plans.diskEstimate).not.toContain("TEMP B-TREE");
+		expect(plans.recentCompletedRunDurations).toContain("ci_runs_project_workflow_completed");
+		expect(plans.recentCompletedRunDurations).not.toContain("TEMP B-TREE");
+		expect(plans.recentCompletedJobCommandIds).toContain("ci_jobs_key_completed_ended");
+		expect(plans.recentCompletedJobCommandIds).not.toContain("TEMP B-TREE");
 	});
 
 	it("ReviewStore.list batched counts match ReviewStore.get across single- and multi-reviewer reviews", async () => {

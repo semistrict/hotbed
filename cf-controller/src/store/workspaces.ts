@@ -78,12 +78,14 @@ function firstForkAtOrAfter(items: ForkRow[], sinceMs: number): number {
 /** The workspaces rows: which session holds which workspace on which node, and when it was released. */
 export class WorkspaceStore {
 	private forksCache: { sinceMs: number; items: ForkRow[] } | null = null;
+	private readonly diskEstimateCache = new Map<string, bigint>();
 	private onNodeStateWorkspaceDeleted?: (id: string) => void;
 	private onWorkspaceChanged?: () => void;
 
 	constructor(private readonly sql: SqlKernel) {
 		this.sql.onRollback(() => {
 			this.forksCache = null;
+			this.diskEstimateCache.clear();
 		});
 	}
 
@@ -150,12 +152,13 @@ export class WorkspaceStore {
 			if (upd.rowsWritten > 0) this.forksCache = null;
 		}
 		if (ws.diskPeakBytes > 0n) {
-			this.sql.exec(
+			const upd = this.sql.exec(
 				"UPDATE workspaces SET disk_peak_bytes = ? WHERE id = ? AND COALESCE(disk_peak_bytes, 0) < ?",
 				ws.diskPeakBytes,
 				ws.id,
 				ws.diskPeakBytes,
 			);
+			if (upd.rowsWritten > 0) this.diskEstimateCache.clear();
 		}
 		if (ws.nodeEpoch && ws.createdSeq > 0n) {
 			this.noteCreated(ws.id, ws.nodeEpoch, ws.createdSeq);
@@ -190,24 +193,32 @@ export class WorkspaceStore {
 	 * even when most recent workspaces were small quick checks.
 	 */
 	diskEstimate(project: string): bigint {
+		const cached = this.diskEstimateCache.get(project);
+		if (cached !== undefined) return cached;
 		const rows = this.sql.rows(
-			`SELECT w.disk_peak_bytes AS peak FROM workspaces w
-			JOIN sessions s ON s.id = w.session_id
-			JOIN projects p ON p.id = s.project_id
+			`SELECT w.disk_peak_bytes AS peak
+			FROM workspaces w INDEXED BY workspaces_released_disk
+			CROSS JOIN sessions s ON s.id = w.session_id
+			CROSS JOIN projects p ON p.id = s.project_id
 			WHERE p.name = ? AND w.released_at IS NOT NULL AND w.disk_peak_bytes > 0
 			ORDER BY w.released_at DESC LIMIT ?`,
 			project,
 			DISK_ESTIMATE_WORKSPACES,
 		);
-		if (rows.length === 0) return 0n;
-		const peaks = rows.map((r) => big(r.peak)).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-		return peaks.length >= 3 ? peaks[peaks.length - 2] : peaks[peaks.length - 1];
+		let est = 0n;
+		if (rows.length > 0) {
+			const peaks = rows.map((r) => big(r.peak)).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+			est = peaks.length >= 3 ? peaks[peaks.length - 2] : peaks[peaks.length - 1];
+		}
+		this.diskEstimateCache.set(project, est);
+		return est;
 	}
 
 	drop(id: string): void {
 		const res = this.sql.exec("DELETE FROM workspaces WHERE id = ?", id);
 		if (res.rowsWritten > 0) {
 			this.forksCache = null;
+			this.diskEstimateCache.clear();
 			this.onWorkspaceChanged?.();
 		}
 	}
@@ -227,7 +238,10 @@ export class WorkspaceStore {
 	/** Updates workspace id's owning node after live/cold migration. */
 	reassignNode(id: string, newNodeId: string): void {
 		const res = this.sql.exec("UPDATE workspaces SET node_id = ? WHERE id = ?", newNodeId, id);
-		if (res.rowsWritten > 0) this.onWorkspaceChanged?.();
+		if (res.rowsWritten > 0) {
+			this.diskEstimateCache.clear();
+			this.onWorkspaceChanged?.();
+		}
 	}
 
 	/** All unreleased workspaces currently owned by nodeId. */
@@ -262,7 +276,10 @@ export class WorkspaceStore {
 			reason,
 			id,
 		);
-		if (res.rowsWritten > 0) this.onWorkspaceChanged?.();
+		if (res.rowsWritten > 0) {
+			this.diskEstimateCache.clear();
+			this.onWorkspaceChanged?.();
+		}
 	}
 
 	/** Forgets a workspace its node no longer has, releasing its row (reason: what found it missing). */
