@@ -287,6 +287,9 @@ func followLogStream(ctx context.Context, wk workerClients, id string, timestamp
 	for {
 		in, err := wk.stream.FollowLog(ctx, &pb.FollowLogRequest{Id: id, Offset: offset, Follow: true, Wait: true, Timestamps: timestamps})
 		if err != nil {
+			if api.FromConnect(err).Retryable && wk.resetStream != nil {
+				wk.resetStream()
+			}
 			if wait(err) {
 				continue
 			}

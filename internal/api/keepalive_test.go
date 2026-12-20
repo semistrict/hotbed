@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -78,12 +79,23 @@ func (pipeAddr) String() string  { return "pipe" }
 // it has kept the stream open for hold, and ends it.
 type streamer struct {
 	hotbedv1connect.UnimplementedWorkspaceServiceHandler
-	keepalive, hold time.Duration
+	keepalive, hold        time.Duration
+	silentBeforeFirst      bool
+	silentBeforeFirstCount int32 // if >0, only the first N calls stall before headers; subsequent calls succeed immediately
+	calls                  atomic.Int32
 }
 
 func (s *streamer) serve(ctx context.Context, send func() error) error {
+	call := s.calls.Add(1)
+	if s.silentBeforeFirst || (s.silentBeforeFirstCount > 0 && call <= s.silentBeforeFirstCount) {
+		<-ctx.Done()
+		return ctx.Err()
+	}
 	if err := send(); err != nil {
 		return err
+	}
+	if s.silentBeforeFirstCount > 0 && s.keepalive == 0 {
+		return nil
 	}
 	// A caller's deadline reaches the server too: ending with its error,
 	// not cleanly, keeps a stream whose relay died from looking finished
@@ -191,6 +203,86 @@ func TestHearKeepalivesEndsASilentStream(t *testing.T) {
 		}
 		if took != api.StreamSilence {
 			t.Errorf("silent FollowLog ended after %s, want %s", took, api.StreamSilence)
+		}
+	})
+}
+
+// A keepalive stream whose server/relay dies before flushing HTTP response
+// headers blocks inside connect-go v2's Send (duplexHTTPCall.makeRequest)
+// rather than Receive. HearKeepalives must arm its silence timer around Send
+// as well, both standalone and when wrapped by RideOut, so FollowLog never
+// hangs forever waiting on a dead controller deploy.
+func TestHearKeepalivesEndsStreamSilentBeforeResponseHeaders(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cl, cleanup := listeningClient(t, &streamer{silentBeforeFirst: true}, api.StreamSilence)
+		defer cleanup()
+		ctx, cancel := context.WithTimeout(t.Context(), 5*api.StreamSilence)
+		defer cancel()
+		start := time.Now()
+		stream, err := cl.FollowLog(ctx, &pb.FollowLogRequest{Id: "c-1", Follow: true})
+		if err == nil {
+			_, err = receiveAll[*pb.LogChunk](stream)
+		}
+		took := time.Since(start)
+		e := api.FromConnect(err)
+		if e == nil || e.Code != api.CodeControllerUnreachable || !e.Retryable {
+			t.Fatalf("pre-header silent FollowLog: err = %v, want retryable CONTROLLER_UNREACHABLE", err)
+		}
+		if took != api.StreamSilence {
+			t.Errorf("pre-header silent FollowLog ended after %s, want %s", took, api.StreamSilence)
+		}
+	})
+}
+
+func TestHearKeepalivesWithRideOutRecoversFromPreHeaderSilence(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := &streamer{silentBeforeFirstCount: 1}
+		cs := connect.NewServer()
+		hotbedv1connect.RegisterWorkspaceServiceHandler(cs, s)
+		mux := http.NewServeMux()
+		connecthttp.Mount(mux, cs)
+		ln := newPipeListener()
+		srv := &http.Server{Handler: mux}
+		serveDone := make(chan struct{})
+		go func() {
+			defer close(serveDone)
+			_ = srv.Serve(ln)
+		}()
+		tr := &http.Transport{DialContext: ln.dial}
+		hc := &http.Client{Transport: tr}
+		var resets atomic.Int32
+		conn, err := api.Dial(
+			"127.0.0.1:1",
+			api.WorkerPort,
+			hc,
+			api.RideOutWithReset(5*api.StreamSilence, func(error) {}, func() { resets.Add(1) }),
+			api.HearKeepalives(api.StreamSilence),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			tr.CloseIdleConnections()
+			_ = srv.Close()
+			_ = ln.Close()
+			<-serveDone
+		}()
+		cl := hotbedv1connect.NewWorkspaceServiceClient(conn)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*api.StreamSilence)
+		defer cancel()
+		stream, err := cl.FollowLog(ctx, &pb.FollowLogRequest{Id: "c-1", Follow: true})
+		if err != nil {
+			t.Fatalf("FollowLog: %v", err)
+		}
+		n, err := receiveAll[*pb.LogChunk](stream)
+		if err != nil || n != 1 {
+			t.Fatalf("FollowLog with RideOut + HearKeepalives: n=%d err=%v, want n=1 err=nil", n, err)
+		}
+		if got := s.calls.Load(); got != 2 {
+			t.Errorf("server calls = %d, want 2 (1 stalled pre-header + 1 recovered retry)", got)
+		}
+		if got := resets.Load(); got != 1 {
+			t.Errorf("transport resets = %d, want 1", got)
 		}
 	})
 }

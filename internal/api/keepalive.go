@@ -64,9 +64,12 @@ func HearKeepalives(silence time.Duration) connect.ClientInterceptor {
 }
 
 // listening is a stream whose context is canceled once its caller has
-// waited on it for silence with nothing coming. Only time spent in Receive
-// counts: a caller slow to take what came (its output piped to a pager no
-// one scrolls) is no sign of a dead stream.
+// waited on it for silence with nothing coming — both while waiting for the
+// server's initial response headers in Send/CloseSend (connect-go v2 performs
+// the HTTP round-trip synchronously inside Send on server-streaming calls) and
+// while waiting for subsequent frames in Receive. Only time spent waiting in
+// stream I/O counts: a caller slow to take what came (its output piped to a
+// pager no one scrolls) is no sign of a dead stream.
 type listening struct {
 	connect.ClientStream
 	ctx       context.Context // the caller's
@@ -77,20 +80,43 @@ type listening struct {
 	silent    atomic.Bool
 }
 
-func (l *listening) Receive(msg any) error {
+func (l *listening) silentErr() error {
+	e := Errorf(CodeControllerUnreachable, "%s said nothing for %s: the stream died on its way (such as in a controller deploy)", l.procedure, l.silence)
+	e.Retryable = true
+	return ToConnect(e)
+}
+
+func (l *listening) timed(fn func() error) error {
+	if l.silent.Load() && l.ctx.Err() == nil {
+		return l.silentErr()
+	}
 	l.timer.Reset(l.silence)
-	err := l.ClientStream.Receive(msg)
+	err := fn()
 	l.timer.Stop()
 	if err == nil {
 		return nil
 	}
 	l.cancel()
 	if l.silent.Load() && l.ctx.Err() == nil {
-		e := Errorf(CodeControllerUnreachable, "%s said nothing for %s: the stream died on its way (such as in a controller deploy)", l.procedure, l.silence)
-		e.Retryable = true
-		return ToConnect(e)
+		return l.silentErr()
 	}
 	return err
+}
+
+func (l *listening) SendHeaders() error {
+	return l.timed(l.ClientStream.SendHeaders)
+}
+
+func (l *listening) Send(msg any) error {
+	return l.timed(func() error { return l.ClientStream.Send(msg) })
+}
+
+func (l *listening) CloseSend() error {
+	return l.timed(l.ClientStream.CloseSend)
+}
+
+func (l *listening) Receive(msg any) error {
+	return l.timed(func() error { return l.ClientStream.Receive(msg) })
 }
 
 func (l *listening) Close() error {

@@ -389,7 +389,10 @@ func (s *Service) FollowLog(ctx context.Context, req *pb.FollowLogRequest, strea
 	var tsIdx *cmdlog.TimestampIndex
 	buf := make([]byte, 64<<10)
 	keepalive := s.E.streamKeepalive()
-	lastSent := time.Now()
+	// Start at zero so a following stream with no output bytes yet immediately
+	// flushes a keepalive chunk (and HTTP response headers) rather than leaving
+	// the client blocked in HTTP roundTrip for a full keepalive interval.
+	var lastSent time.Time
 	send := func(chunk *pb.LogChunk) error {
 		lastSent = time.Now()
 		return stream.Send(chunk)
