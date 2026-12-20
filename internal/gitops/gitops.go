@@ -955,10 +955,11 @@ func parseOID(hexBytes []byte, expectedHexLen int) (oid, error) {
 
 // writeSelfContainedBundle writes a non-thin git bundle of commit with
 // prerequisites boundaries. Every object reachable from commit excluding
-// excludes plus every tree and blob in commit^{tree} absent from
-// treeAnchor^{tree} is streamed directly into pack-objects without --thin, so
-// index-pack and checkout on a --filter=blob:none clone at treeAnchor never
-// need to fetch any ancestor blob from a promisor remote.
+// excludes and treeAnchor^{tree}, plus every tree and blob in commit^{tree}
+// changed or added relative to treeAnchor^{tree}, is streamed directly into
+// pack-objects without --thin, so index-pack and checkout on a
+// --filter=blob:none clone at treeAnchor never need to fetch any ancestor blob
+// from a promisor remote.
 func writeSelfContainedBundle(ctx context.Context, g Git, commit, treeAnchor string, boundaries, excludes []string, w io.Writer) error {
 	hexLen := len(commit)
 	rootTrees, err := g.Lines(ctx, "rev-parse", treeAnchor+"^{tree}", commit+"^{tree}")
@@ -969,10 +970,6 @@ func writeSelfContainedBundle(ctx context.Context, g Git, commit, treeAnchor str
 		return fmt.Errorf("resolve root trees for %s and %s: got %d lines", treeAnchor, commit, len(rootTrees))
 	}
 	anchorTree, commitTree := rootTrees[0], rootTrees[1]
-	baseObjs, err := treeObjectsWithRoot(ctx, g, treeAnchor, anchorTree)
-	if err != nil {
-		return err
-	}
 
 	var hdr bytes.Buffer
 	if hexLen == 64 {
@@ -1020,21 +1017,15 @@ func writeSelfContainedBundle(ctx context.Context, g Git, commit, treeAnchor str
 		return nil
 	}
 
-	// Phase 1: stream commit^{tree} \ treeAnchor^{tree} into pack-objects,
-	// recording only those tree-diff OIDs in treeEmitted (bounded by working
-	// tree size) so Phase 2 can skip duplicates without holding the full
-	// divergent history in memory. Keep baseObjs (treeAnchor^{tree}) through
-	// Phase 2 as well: git rev-list --objects only subtracts trees of boundary
-	// parents, not sibling commits such as a prior hotbed sync snapshot, so
-	// checking baseObjs in Phase 2 prevents re-packing unchanged blobs that
-	// are already materialized in the workspace at treeAnchor.
+	// Phase 1: stream every tree and blob added or changed from anchorTree to
+	// commitTree via `git diff-tree -r -t --no-renames --no-abbrev --raw -z`,
+	// which skips identical subtrees in O(changed paths) instead of walking
+	// both full repository trees. Record only those emitted OIDs in
+	// treeEmitted so Phase 2 skips duplicates in O(changed paths) memory.
 	treeEmitted := make(map[oid]struct{})
 	var feedErr error
 	if commitTree != anchorTree {
-		feedErr = streamTreeObjectsWithRoot(ctx, g, commit, commitTree, func(id oid, hexBytes []byte) error {
-			if _, inBase := baseObjs[id]; inBase {
-				return nil
-			}
+		feedErr = streamTreeDiffObjects(ctx, g, anchorTree, commitTree, func(id oid, hexBytes []byte) error {
 			if _, dup := treeEmitted[id]; dup {
 				return nil
 			}
@@ -1043,16 +1034,18 @@ func writeSelfContainedBundle(ctx context.Context, g Git, commit, treeAnchor str
 		})
 	}
 
-	// Phase 2: stream rev-list --objects excluding excludes directly into
-	// pack-objects. git rev-list --objects deduplicates its own output, so we
-	// skip OIDs already in treeAnchor^{tree} or emitted in Phase 1.
+	// Phase 2: stream rev-list --objects excluding excludes AND ^anchorTree
+	// directly into pack-objects. Passing ^anchorTree makes C git exclude
+	// every tree and blob already materialized in the workspace at treeAnchor
+	// even when treeAnchor is a sibling commit (such as a prior hotbed sync
+	// snapshot) whose trees rev-list's boundary-edge walk alone would not skip.
 	if feedErr == nil {
-		revObjArgs := make([]string, 0, 6+len(excludes))
+		revObjArgs := make([]string, 0, 7+len(excludes))
 		revObjArgs = append(revObjArgs, "-c", "pack.useBitmaps=false", "rev-list", "--objects", "--no-object-names", commit)
 		for _, ex := range excludes {
 			revObjArgs = append(revObjArgs, "^"+ex)
 		}
-		revObjArgs = append(revObjArgs, "--")
+		revObjArgs = append(revObjArgs, "^"+anchorTree, "--")
 		feedErr = g.stream(ctx, func(r io.Reader) error {
 			br := bufio.NewReaderSize(r, 64*1024)
 			for {
@@ -1063,9 +1056,6 @@ func writeSelfContainedBundle(ctx context.Context, g Git, commit, treeAnchor str
 						id, parseErr := parseOID(line, hexLen)
 						if parseErr != nil {
 							return parseErr
-						}
-						if _, inBase := baseObjs[id]; inBase {
-							continue
 						}
 						if _, dup := treeEmitted[id]; !dup {
 							if werr := writeHex(line); werr != nil {
@@ -1117,53 +1107,57 @@ func writeSelfContainedBundle(ctx context.Context, g Git, commit, treeAnchor str
 	return nil
 }
 
-// streamTreeObjectsWithRoot streams every tree and blob OID in rev^{tree}
-// (including the pre-resolved rootTree OID itself), skipping submodule gitlinks
-// (160000 commit). File paths are discarded on the fly without allocating or
-// buffering full output.
-func streamTreeObjectsWithRoot(ctx context.Context, g Git, rev, rootTree string, fn func(id oid, hexBytes []byte) error) error {
-	hexLen := len(rootTree)
-	rootID, err := parseOID([]byte(rootTree), hexLen)
+// streamTreeDiffObjects streams commitTree and every destination tree and blob
+// OID that differs between anchorTree and commitTree using `git diff-tree -r
+// -t --no-renames --no-abbrev --raw -z`, skipping deletions, submodule gitlinks
+// (160000), and mode-only changes whose blob OID did not change. File paths are
+// discarded on the fly without allocating or buffering full output.
+func streamTreeDiffObjects(ctx context.Context, g Git, anchorTree, commitTree string, fn func(id oid, hexBytes []byte) error) error {
+	hexLen := len(commitTree)
+	rootID, err := parseOID([]byte(commitTree), hexLen)
 	if err != nil {
 		return err
 	}
-	if err := fn(rootID, []byte(rootTree)); err != nil {
+	if err := fn(rootID, []byte(commitTree)); err != nil {
 		return err
 	}
 	return g.stream(ctx, func(r io.Reader) error {
 		br := bufio.NewReaderSize(r, 64*1024)
 		var hexBuf [64]byte
 		for {
-			// Each NUL-terminated record is "<mode> <type> <oid>\t<path>\x00".
-			// Parse the fixed-size metadata before discarding the path so
-			// ReadSlice's internal buffer is never overwritten while reading meta.
-			meta, err := br.ReadSlice('\t')
+			// With --no-renames -z --raw, each record is two NUL-terminated
+			// parts: ":<srcMode> <dstMode> <srcOID> <dstOID> <status>\x00<path>\x00".
+			meta, err := br.ReadSlice(0)
 			if errors.Is(err, io.EOF) && len(meta) == 0 {
 				return nil
 			}
 			if err != nil {
-				return fmt.Errorf("parse ls-tree metadata: %w", err)
+				return fmt.Errorf("parse diff-tree metadata: %w", err)
 			}
-			meta = meta[:len(meta)-1] // strip trailing '\t'
+			meta = meta[:len(meta)-1] // strip trailing NUL
+			if len(meta) == 0 || meta[0] != ':' {
+				return fmt.Errorf("parse diff-tree metadata: unexpected header %q", string(meta))
+			}
+			fields := bytes.Fields(meta[1:])
+			if len(fields) < 5 {
+				return fmt.Errorf("parse diff-tree metadata: unexpected header %q", string(meta))
+			}
+			srcMode, dstMode, srcOID, dstOID, status := fields[0], fields[1], fields[2], fields[3], fields[4]
 			var (
 				want   bool
 				id     oid
 				oidLen int
 			)
-			if sp1 := bytes.IndexByte(meta, ' '); sp1 >= 0 {
-				rest := meta[sp1+1:]
-				if sp2 := bytes.IndexByte(rest, ' '); sp2 >= 0 {
-					objType := rest[:sp2]
-					oidHex := rest[sp2+1:]
-					if bytes.Equal(objType, []byte("blob")) || bytes.Equal(objType, []byte("tree")) {
-						id, err = parseOID(oidHex, hexLen)
-						if err != nil {
-							return err
-						}
-						oidLen = copy(hexBuf[:], oidHex)
-						want = true
-					}
+			if len(status) > 0 && status[0] != 'D' &&
+				!bytes.Equal(dstMode, []byte("000000")) &&
+				!bytes.Equal(dstMode, []byte("160000")) &&
+				(bytes.Equal(srcMode, []byte("160000")) || !bytes.Equal(srcOID, dstOID)) {
+				id, err = parseOID(dstOID, hexLen)
+				if err != nil {
+					return err
 				}
+				oidLen = copy(hexBuf[:], dstOID)
+				want = true
 			}
 			// Discard the path up to NUL in O(1) memory regardless of length.
 			for {
@@ -1174,7 +1168,7 @@ func streamTreeObjectsWithRoot(ctx context.Context, g Git, rev, rootTree string,
 				if errors.Is(pathErr, bufio.ErrBufferFull) {
 					continue
 				}
-				return fmt.Errorf("parse ls-tree path: %w", pathErr)
+				return fmt.Errorf("parse diff-tree path: %w", pathErr)
 			}
 			if want {
 				if err := fn(id, hexBuf[:oidLen]); err != nil {
@@ -1182,30 +1176,7 @@ func streamTreeObjectsWithRoot(ctx context.Context, g Git, rev, rootTree string,
 				}
 			}
 		}
-	}, "ls-tree", "-r", "-t", "-z", rev, "--")
-}
-
-// treeObjects returns the set of all tree and blob OIDs in rev^{tree}
-// (including the root tree itself), skipping submodule gitlinks (160000 commit).
-func treeObjects(ctx context.Context, g Git, rev string) (map[oid]struct{}, error) {
-	rootTree, err := g.Run(ctx, "rev-parse", "--verify", "--quiet", rev+"^{tree}")
-	if err != nil {
-		return nil, err
-	}
-	return treeObjectsWithRoot(ctx, g, rev, rootTree)
-}
-
-// treeObjectsWithRoot returns the set of all tree and blob OIDs in rev^{tree}
-// (including rootTree itself), skipping submodule gitlinks (160000 commit).
-func treeObjectsWithRoot(ctx context.Context, g Git, rev, rootTree string) (map[oid]struct{}, error) {
-	objs := make(map[oid]struct{})
-	if err := streamTreeObjectsWithRoot(ctx, g, rev, rootTree, func(id oid, _ []byte) error {
-		objs[id] = struct{}{}
-		return nil
-	}); err != nil {
-		return nil, err
-	}
-	return objs, nil
+	}, "diff-tree", "-r", "-t", "--no-renames", "--no-abbrev", "--raw", "-z", anchorTree, commitTree, "--")
 }
 
 // borrowObjects makes a bare repo in a new temporary directory, which the

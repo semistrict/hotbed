@@ -874,29 +874,42 @@ func TestBundleAndApplySHA256OfflinePartialClone(t *testing.T) {
 	}
 }
 
-// Verify treeObjects streams ls-tree output without buffering paths or failing
-// on paths exceeding bufio.Reader / bufio.Scanner buffer sizes, for both SHA-1
-// and SHA-256 object formats, while skipping gitlink (commit) entries.
-func TestTreeObjectsStreamsArbitraryPathLengths(t *testing.T) {
+// Verify streamTreeDiffObjects streams diff-tree -r -t --raw -z output without
+// buffering paths or failing on paths exceeding bufio.Reader buffer sizes, for
+// both SHA-1 and SHA-256 object formats, while skipping deletions, submodule
+// gitlinks (160000), and mode-only changes whose blob OID did not change.
+func TestStreamTreeDiffObjectsArbitraryPathLengths(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
+		zeroHex   string
+		anchorHex string
 		rootHex   string
 		treeHex   string
 		blobHex   string
+		oldHex    string
+		sameHex   string
 		commitHex string
 	}{
 		{
 			name:      "sha1",
+			zeroHex:   strings.Repeat("0", 40),
+			anchorHex: strings.Repeat("9", 40),
 			rootHex:   strings.Repeat("a", 40),
 			treeHex:   strings.Repeat("b", 40),
 			blobHex:   strings.Repeat("c", 40),
+			oldHex:    strings.Repeat("e", 40),
+			sameHex:   strings.Repeat("f", 40),
 			commitHex: strings.Repeat("d", 40),
 		},
 		{
 			name:      "sha256",
+			zeroHex:   strings.Repeat("0", 64),
+			anchorHex: strings.Repeat("9", 64),
 			rootHex:   strings.Repeat("1", 64),
 			treeHex:   strings.Repeat("2", 64),
 			blobHex:   strings.Repeat("3", 64),
+			oldHex:    strings.Repeat("5", 64),
+			sameHex:   strings.Repeat("6", 64),
 			commitHex: strings.Repeat("4", 64),
 		},
 	} {
@@ -905,28 +918,37 @@ func TestTreeObjectsStreamsArbitraryPathLengths(t *testing.T) {
 			// including tabs and newlines in the path portion.
 			longPath := strings.Repeat("dir/", 35000) + "file\twith\nweird.txt"
 			payload := fmt.Sprintf(
-				"040000 tree %s\t%s\x00100644 blob %s\t%s\x00160000 commit %s\tsub\x00",
-				tc.treeHex, longPath, tc.blobHex, longPath, tc.commitHex,
+				":000000 040000 %s %s A\x00%s\x00"+
+					":100644 100644 %s %s M\x00%s\x00"+
+					":100644 000000 %s %s D\x00deleted.txt\x00"+
+					":100644 100755 %s %s M\x00chmod.sh\x00"+
+					":000000 160000 %s %s A\x00sub\x00",
+				tc.zeroHex, tc.treeHex, longPath,
+				tc.oldHex, tc.blobHex, longPath,
+				tc.oldHex, tc.zeroHex,
+				tc.sameHex, tc.sameHex,
+				tc.zeroHex, tc.commitHex,
 			)
-			payloadFile := filepath.Join(t.TempDir(), "lstree.bin")
+			payloadFile := filepath.Join(t.TempDir(), "difftree.bin")
 			if err := os.WriteFile(payloadFile, []byte(payload), 0o644); err != nil {
 				t.Fatal(err)
 			}
 			g := Git{
 				Dir: t.TempDir(),
-				Command: func(ctx context.Context, _ string, args []string) (*exec.Cmd, error) {
-					if slices.Contains(args, "rev-parse") {
-						return exec.CommandContext(ctx, "printf", "%s\n", tc.rootHex), nil
-					}
+				Command: func(ctx context.Context, _ string, _ []string) (*exec.Cmd, error) {
 					return exec.CommandContext(ctx, "cat", payloadFile), nil
 				},
 			}
-			objs, err := treeObjects(t.Context(), g, tc.rootHex)
+			objs := make(map[oid]struct{})
+			err := streamTreeDiffObjects(t.Context(), g, tc.anchorHex, tc.rootHex, func(id oid, _ []byte) error {
+				objs[id] = struct{}{}
+				return nil
+			})
 			if err != nil {
-				t.Fatalf("treeObjects: %v", err)
+				t.Fatalf("streamTreeDiffObjects: %v", err)
 			}
 			if len(objs) != 3 {
-				t.Fatalf("len(objs) = %d, want 3 (root, tree, blob; skipping commit)", len(objs))
+				t.Fatalf("len(objs) = %d, want 3 (root, tree, blob; skipping deleted, chmod-only, gitlink)", len(objs))
 			}
 			for _, wantHex := range []string{tc.rootHex, tc.treeHex, tc.blobHex} {
 				id, err := parseOID([]byte(wantHex), len(wantHex))
@@ -937,14 +959,131 @@ func TestTreeObjectsStreamsArbitraryPathLengths(t *testing.T) {
 					t.Errorf("missing expected OID %s", wantHex)
 				}
 			}
-			commitID, err := parseOID([]byte(tc.commitHex), len(tc.commitHex))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, ok := objs[commitID]; ok {
-				t.Errorf("gitlink commit OID %s should be skipped", tc.commitHex)
+			for _, skipHex := range []string{tc.zeroHex, tc.oldHex, tc.sameHex, tc.commitHex} {
+				id, err := parseOID([]byte(skipHex), len(skipHex))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, ok := objs[id]; ok {
+					t.Errorf("unexpected OID %s should have been skipped", skipHex)
+				}
 			}
 		})
+	}
+}
+
+// Verify writeSelfContainedBundle uses diff-tree (never full-repo ls-tree),
+// excludes large unchanged blobs already present in a sibling `have` snapshot
+// via ^anchorTree, and stays self-contained across file<->dir swaps and rewinds
+// on an offline --filter=blob:none partial clone.
+func TestWriteSelfContainedBundleUsesDiffTreeAndExcludesSiblingBlobs(t *testing.T) {
+	origin := t.TempDir()
+	git(t, origin, "init", "--quiet", "-b", "main")
+	git(t, origin, "config", "uploadpack.allowFilter", "true")
+	git(t, origin, "config", "uploadpack.allowAnySHA1InWant", "true")
+
+	write(t, filepath.Join(origin, "a.txt"), "base a\n")
+	write(t, filepath.Join(origin, "swap"), "file before swap\n")
+	write(t, filepath.Join(origin, "keep/sub/unchanged.txt"), "stay\n")
+	git(t, origin, "add", "-A")
+	git(t, origin, "commit", "--quiet", "-m", "base")
+	base := git(t, origin, "rev-parse", "HEAD")
+
+	ws := filepath.Join(t.TempDir(), "ws")
+	git(t, filepath.Dir(ws), "clone", "--quiet", "--filter=blob:none", "--no-checkout", "file://"+origin, ws)
+	git(t, ws, "checkout", "--quiet", "--detach", "--force", base)
+
+	agent := filepath.Join(t.TempDir(), "agent")
+	git(t, filepath.Dir(agent), "clone", "--quiet", "file://"+origin, agent)
+	if err := os.Rename(origin, origin+".gone"); err != nil {
+		t.Fatal(err)
+	}
+
+	wsEnv := append(slices.Clone(identity),
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_CONFIG_COUNT=1",
+		"GIT_CONFIG_KEY_0=transfer.unpackLimit",
+		"GIT_CONFIG_VALUE_0=1",
+	)
+	wsGit := Git{Dir: ws, Env: wsEnv}
+
+	// Build a deterministic incompressible 128 KiB blob in sync 1.
+	big := make([]byte, 128<<10)
+	var x uint32 = 0x12345678
+	for i := range big {
+		x ^= x << 13
+		x ^= x >> 17
+		x ^= x << 5
+		big[i] = byte(x)
+	}
+	if err := os.WriteFile(filepath.Join(agent, "big.bin"), big, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	snap1, err := Snapshot(t.Context(), agent)
+	if err != nil {
+		t.Fatalf("Snapshot 1: %v", err)
+	}
+	var b1 bytes.Buffer
+	res1, err := BundleForSyncWithHave(t.Context(), snap1, base, "", &b1)
+	if err != nil {
+		t.Fatalf("BundleForSyncWithHave 1: %v", err)
+	}
+	if _, err := Apply(t.Context(), wsGit, writeBundle(t, b1.Bytes()), res1.Commit, base, nil); err != nil {
+		t.Fatalf("Apply 1: %v", err)
+	}
+
+	// Sync 2: keep big.bin unchanged, edit a.txt, and swap file -> nested dir.
+	write(t, filepath.Join(agent, "a.txt"), "edited a\n")
+	if err := os.Remove(filepath.Join(agent, "swap")); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(agent, "swap/nested/deep.txt"), "now a dir\n")
+	snap2, err := Snapshot(t.Context(), agent)
+	if err != nil {
+		t.Fatalf("Snapshot 2: %v", err)
+	}
+
+	var calls [][]string
+	agentGit := Git{
+		Dir: agent,
+		Command: func(ctx context.Context, dir string, args []string) (*exec.Cmd, error) {
+			calls = append(calls, slices.Clone(args))
+			c := exec.CommandContext(ctx, "git", args...)
+			c.Dir = dir
+			return c, nil
+		},
+	}
+	var b2 bytes.Buffer
+	if err := bundleWithHave(t.Context(), agentGit, snap2.Commit, base, res1.Commit, &b2); err != nil {
+		t.Fatalf("bundleWithHave 2: %v", err)
+	}
+	var sawDiffTree bool
+	for _, args := range calls {
+		if slices.Contains(args, "ls-tree") {
+			t.Errorf("unexpected full-tree ls-tree fork during bundleWithHave: %v", args)
+		}
+		if slices.Contains(args, "diff-tree") {
+			sawDiffTree = true
+		}
+	}
+	if !sawDiffTree {
+		t.Errorf("expected diff-tree fork during bundleWithHave, calls = %v", calls)
+	}
+	// Sibling have commit already has big.bin (128 KiB incompressible); bundle 2 must not re-pack it.
+	if b2.Len() >= 16<<10 {
+		t.Fatalf("incremental sync 2 bundle too large (%d bytes); sibling big.bin was re-packed", b2.Len())
+	}
+	if _, err := Apply(t.Context(), wsGit, writeBundle(t, b2.Bytes()), snap2.Commit, base, nil); err != nil {
+		t.Fatalf("Apply 2: %v", err)
+	}
+	if got := readFile(t, filepath.Join(ws, "a.txt")); got != "edited a\n" {
+		t.Errorf("a.txt = %q", got)
+	}
+	if got := readFile(t, filepath.Join(ws, "swap/nested/deep.txt")); got != "now a dir\n" {
+		t.Errorf("swap/nested/deep.txt = %q", got)
+	}
+	if got, err := os.ReadFile(filepath.Join(ws, "big.bin")); err != nil || !bytes.Equal(got, big) {
+		t.Fatalf("big.bin mismatch after sync 2: err=%v len=%d", err, len(got))
 	}
 }
 
