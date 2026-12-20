@@ -394,6 +394,7 @@ export function createCIService(
 	artifactSecret = "",
 ): { impl: ServiceImpl<typeof CIService>; runner: CIRunner } {
 	const launching = new Map<string, number>(); // jobId -> startedAtMs while launching a workspace/command
+	const launchingAbort = new Map<string, AbortController>(); // jobId -> abort signal for in-flight launchJob
 	const retryAfter = new Map<string, number>(); // jobId -> earliest retry timestamp after NodesBusy/timeout
 	const resolvedMaxParallel = new Map<string, number>(); // `${runId}/${jobKey}` -> evaluated expression strategy.max-parallel
 	const GITHUB_CI_DEDUP_CACHE_TTL_MS = 10_000;
@@ -412,16 +413,75 @@ export function createCIService(
 
 	function markJobDedupSkipped(job: CIJobRow, reason: string, nowMs: number): void {
 		forgetRetries(job.id);
+		const startedAt = job.startedAt > 0 ? job.startedAt : nowMs;
 		ctrl.store.ci.updateJob(job.id, {
 			status: "completed",
 			conclusion: "skipped",
+			workspaceId: "",
+			commandId: "",
+			nodeId: "",
+			mergeGroup: "",
+			reusable: 0,
 			skippedBy: GITHUB_ACTIONS_DEDUP_SKIP_BY,
 			skipReason: reason,
 			summary: reason,
-			startedAt: nowMs,
+			startedAt,
 			endedAt: nowMs,
-			durationMs: 0,
+			durationMs: Math.max(0, nowMs - startedAt),
 		});
+	}
+
+	/**
+	 * Synchronously marks a queued, launching, or running attempt-1 job as skipped
+	 * because GitHub Actions is already covering it, aborts any in-flight placement,
+	 * and stops/releases any already-launched command/workspace in waitUntil.
+	 */
+	function dedupSkipActiveJob(run: CIRunRow, job: CIJobRow, reason: string, nowMs: number): void {
+		if (job.mergeGroup) {
+			const group = mergeGroup(job);
+			const others = currentMembers(ctrl.store.ci, job).filter((m) => m.id !== job.id);
+			if (others.length > 0 && group) {
+				const leader = ctrl.store.ci.getJob(group.members[0].jobId);
+				if (group.members[0].jobId === job.id || leader.status === "queued") {
+					splitChecks(ctrl.store.ci, others, `merge group member ${job.id} deduplicated`);
+				}
+			}
+		}
+		const prevStatus = job.status;
+		const prevCommandId = job.commandId;
+		const prevWorkspaceId = job.workspaceId;
+		launchingAbort.get(job.id)?.abort();
+		markJobDedupSkipped(job, reason, nowMs);
+		if ((prevStatus === "running" && prevCommandId) || prevWorkspaceId) {
+			ctrl.waitUntil(
+				(async () => {
+					if (prevStatus === "running" && prevCommandId) {
+						try {
+							await ws.stopCommandInternal(
+								create(StopCommandRequestSchema, {
+									id: prevCommandId,
+									internal: true,
+									reason: `CI job skipped: ${reason}`,
+								}),
+							);
+						} catch {
+							// best effort
+						}
+					}
+					if (prevWorkspaceId) {
+						try {
+							const wsRow = ctrl.store.workspaces.get(prevWorkspaceId);
+							await ctrl.releaseWorkspace(prevWorkspaceId, `CI job ${job.id} skipped: ${reason}`);
+							if (wsRow.session && wsRow.session !== run.sessionId) {
+								await ctrl.endSession(wsRow.session, `CI job skipped: ${reason}`);
+							}
+						} catch {
+							// best effort
+						}
+					}
+				})(),
+			);
+		}
 	}
 
 	async function getGitHubCommitCIStateForWebhook(
@@ -450,7 +510,10 @@ export function createCIService(
 				repo: parsed.repo,
 				sha,
 			});
-			if (state) {
+			// Only cache non-empty GitHub CI state: right after a push/PR webhook,
+			// GitHub Actions takes ~1-3s to materialize its workflow_run/check_runs,
+			// so caching an empty probe for 10s would mask newly-created runs.
+			if (state && (state.workflowRuns.length > 0 || state.checkRuns.length > 0)) {
 				if (githubCIStateCache.size >= 200) {
 					const oldest = githubCIStateCache.keys().next().value;
 					if (oldest) githubCIStateCache.delete(oldest);
@@ -484,6 +547,8 @@ export function createCIService(
 		for (const [jobId, startedAt] of launching) {
 			if (nowMs - startedAt >= LAUNCHING_STALE_MS) {
 				launching.delete(jobId);
+				launchingAbort.get(jobId)?.abort();
+				launchingAbort.delete(jobId);
 				ctrl.store.daemonLogs.log(
 					DaemonLogLevel.WARN,
 					"expired stale CI launching guard",
@@ -1239,6 +1304,7 @@ export function createCIService(
 				}
 			}
 		}
+		launchingAbort.get(job.id)?.abort();
 		if (job.status === "running" && job.commandId) {
 			try {
 				await ws.stopCommandInternal(
@@ -1580,6 +1646,12 @@ export function createCIService(
 		pruneStaleLaunching(startedAt);
 		if (launching.has(job.id)) return;
 		launching.set(job.id, startedAt);
+		const launchAc = new AbortController();
+		launchingAbort.set(job.id, launchAc);
+		const launchTimer = setTimeout(
+			() => launchAc.abort(new DOMException("CI job launch timed out", "TimeoutError")),
+			LAUNCH_TIMEOUT_MS,
+		);
 		let jobSessionId = "";
 		let createdWsId = "";
 		try {
@@ -1648,7 +1720,7 @@ export function createCIService(
 						memoryEstimateBytes: memEst.memoryBytes,
 					}),
 				}),
-				AbortSignal.timeout(LAUNCH_TIMEOUT_MS),
+				launchAc.signal,
 				{
 					queue: memoryQueue,
 					jobId: job.id,
@@ -1935,6 +2007,8 @@ export function createCIService(
 				);
 			}
 		} finally {
+			clearTimeout(launchTimer);
+			launchingAbort.delete(job.id);
 			launching.delete(job.id);
 		}
 	}
@@ -4060,6 +4134,7 @@ export function createCIService(
 					});
 				}
 				if (job.status === "queued" || job.status === "running") {
+					launchingAbort.get(job.id)?.abort();
 					forgetRetries(job.id);
 					if (dedupReason) {
 						ctrl.store.ci.updateJob(job.id, {
@@ -4491,9 +4566,9 @@ export function createCIService(
 					) {
 						continue;
 					}
-					let changedRun = false;
+					const runSkipped: string[] = [];
 					for (const job of ctrl.store.ci.listJobs(run.id)) {
-						if (job.status !== "queued" || launching.has(job.id) || job.attempt > 1) continue;
+						if ((job.status !== "queued" && job.status !== "running") || job.attempt > 1) continue;
 						const match = matchGitHubJobDeduplication(eventState, {
 							workflowFile: run.workflowFile,
 							workflowName: run.workflowName,
@@ -4502,12 +4577,15 @@ export function createCIService(
 							jobName: job.name,
 						});
 						if (!match) continue;
-						markJobDedupSkipped(job, match.reason, nowMs);
+						dedupSkipActiveJob(run, job, match.reason, nowMs);
 						dedupSkippedJobs.push(job.id);
-						changedRun = true;
+						runSkipped.push(job.id);
 					}
-					if (changedRun) {
-						await settleRun(run);
+					if (runSkipped.length > 0) {
+						const stillActive = await settleRun(ctrl.store.ci.getRun(run.id));
+						if (stillActive) {
+							scheduleGitHubSync(ctrl.store.ci.getRun(run.id), runSkipped);
+						}
 					}
 				}
 				return jsonRes(200, { ok: true, event: "check_run", action, dedupSkippedJobs });
@@ -4568,15 +4646,18 @@ export function createCIService(
 					event: run.event,
 				});
 				if (!match) continue;
-				let changedRun = false;
+				const runSkipped: string[] = [];
 				for (const job of ctrl.store.ci.listJobs(run.id)) {
-					if (job.status !== "queued" || launching.has(job.id) || job.attempt > 1) continue;
-					markJobDedupSkipped(job, match.reason, nowMs);
+					if ((job.status !== "queued" && job.status !== "running") || job.attempt > 1) continue;
+					dedupSkipActiveJob(run, job, match.reason, nowMs);
 					dedupSkippedJobs.push(job.id);
-					changedRun = true;
+					runSkipped.push(job.id);
 				}
-				if (changedRun) {
-					await settleRun(run);
+				if (runSkipped.length > 0) {
+					const stillActive = await settleRun(ctrl.store.ci.getRun(run.id));
+					if (stillActive) {
+						scheduleGitHubSync(ctrl.store.ci.getRun(run.id), runSkipped);
+					}
 				}
 			}
 			return jsonRes(200, { ok: true, event: "workflow_run", action, dedupSkippedJobs });

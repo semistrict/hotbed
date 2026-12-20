@@ -55,7 +55,7 @@ function makeFakeHandlerCtx(): HandlerContext {
 	return { values } as unknown as HandlerContext;
 }
 
-function makeDedupHarness() {
+function makeDedupHarness(opts?: { onCreateWhenFree?: (signal?: AbortSignal) => Promise<void> }) {
 	let nowMs = 1_700_000_000_000;
 	const runs = new Map<string, CIRunRow>();
 	const jobs = new Map<string, CIJobRow>();
@@ -64,6 +64,9 @@ function makeDedupHarness() {
 	const reports = new Map<string, CIStatusReport>();
 	const pending: Array<Promise<unknown>> = [];
 	const launchedJobIds: string[] = [];
+	const stoppedCommands: string[] = [];
+	const releasedWorkspaces: string[] = [];
+	const endedSessions: string[] = [];
 	let createWhenFreeCalls = 0;
 	let nodeOnline = true;
 
@@ -125,8 +128,12 @@ function makeDedupHarness() {
 		waitUntil: (p: Promise<unknown>) => {
 			pending.push(p);
 		},
-		releaseWorkspace: async () => {},
-		endSession: async () => {},
+		releaseWorkspace: async (wsId: string) => {
+			releasedWorkspaces.push(wsId);
+		},
+		endSession: async (sessId: string) => {
+			endedSessions.push(sessId);
+		},
 		commands: {
 			readOutputChunks: async () => ({ chunks: [], eof: true, hasOutput: true }),
 			outputStatus: async () => ({ eof: true, hasOutput: true }),
@@ -245,8 +252,11 @@ function makeDedupHarness() {
 	} as unknown as ControllerContext;
 
 	const ws = {
-		createWhenFree: async () => {
+		createWhenFree: async (_req: unknown, signal?: AbortSignal) => {
 			createWhenFreeCalls++;
+			if (opts?.onCreateWhenFree) {
+				await opts.onCreateWhenFree(signal);
+			}
 			return { id: `ws-${createWhenFreeCalls}`, nodeId: "ubu1" };
 		},
 		runCommandInternal: async (req: { env?: string[] }) => {
@@ -257,7 +267,10 @@ function makeDedupHarness() {
 			launchedJobIds.push(spec.job_id);
 			return { id: `cmd-${spec.job_id}` };
 		},
-		stopCommandInternal: async () => ({ state: CommandState.CANCELLED }),
+		stopCommandInternal: async (req: { id: string }) => {
+			stoppedCommands.push(req.id);
+			return { state: CommandState.CANCELLED };
+		},
 	} as unknown as WorkspaceHelpers;
 
 	const { impl, runner } = createCIService(ctrl, ws, undefined);
@@ -288,6 +301,9 @@ function makeDedupHarness() {
 		jobs,
 		reports,
 		launchedJobIds,
+		stoppedCommands,
+		releasedWorkspaces,
+		endedSessions,
 		getCreateWhenFreeCalls: () => createWhenFreeCalls,
 		setNodeOnline: (v: boolean) => {
 			nodeOnline = v;
@@ -774,6 +790,192 @@ describe("GitHub Actions smart deduplication (#19145)", () => {
 						s.description.includes("Skipped"),
 				),
 			).toBe(true);
+		} finally {
+			globalThis.fetch = originalFetch;
+		}
+	});
+
+	it("stops and skips already-running attempt-1 jobs when check_run or workflow_run arrives after the push webhook race", async () => {
+		const originalFetch = globalThis.fetch;
+		const postedStatuses: Array<{ context: string; state: string; description: string }> = [];
+		const sha = "7".repeat(40);
+
+		globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+			const url = fetchUrl(input);
+			if (url.includes("/statuses/")) {
+				postedStatuses.push(JSON.parse(typeof init?.body === "string" ? init.body : "{}") as never);
+				return Response.json({});
+			}
+			if (url.includes("/contents/")) {
+				return new Response(TEST_WORKFLOW_YAML, { status: 200 });
+			}
+			if (url.includes("/actions/runs")) {
+				return Response.json({ workflow_runs: [] });
+			}
+			if (url.includes("/check-runs")) {
+				return Response.json({ check_runs: [] });
+			}
+			return new Response("not found", { status: 404 });
+		}) as typeof fetch;
+
+		try {
+			const h = makeDedupHarness();
+			// 1. Push arrives before GitHub Actions creates its workflow_run -> both jobs start running on Hotbed.
+			const pushRes = await h.deliver("push", "deliv-push-race", {
+				ref: "refs/heads/main",
+				after: sha,
+				repository: { full_name: "semistrict/cladefs", default_branch: "main" },
+				pusher: { name: "ramon" },
+			});
+			expect(pushRes.status).toBe(200);
+			const runId = (pushRes.body.triggeredRuns as string[])[0]!;
+			await h.flush();
+			// dispatchRun paces launches to 1 per pass; run one tickCI pass so both jobs are running.
+			await h.runner.tickCI();
+			await h.flush();
+			expect(h.jobs.get(`${runId}/clippy`)?.status).toBe("running");
+			expect(h.jobs.get(`${runId}/unit`)?.status).toBe("running");
+
+			// 2. 1s later, GitHub Actions fires check_run.created for clippy -> Hotbed stops & skips clippy immediately.
+			h.advanceMs(1_000);
+			const crRes = await h.deliver("check_run", "deliv-cr-running", {
+				action: "created",
+				repository: { full_name: "semistrict/cladefs" },
+				check_run: {
+					id: 701,
+					name: "test (clippy)",
+					status: "queued",
+					conclusion: null,
+					head_sha: sha,
+					app: { slug: "github-actions" },
+				},
+			});
+			expect(crRes.status).toBe(200);
+			expect(crRes.body.dedupSkippedJobs).toEqual([`${runId}/clippy`]);
+			await h.flush();
+			expect(h.jobs.get(`${runId}/clippy`)).toMatchObject({
+				status: "completed",
+				conclusion: "skipped",
+				skippedBy: "github-actions",
+				commandId: "",
+				workspaceId: "",
+			});
+			expect(h.stoppedCommands).toContain(`cmd-${runId}/clippy`);
+			expect(h.releasedWorkspaces.length).toBe(1);
+			expect(h.jobs.get(`${runId}/unit`)?.status).toBe("running");
+
+			// 3. GitHub Actions fires workflow_run.requested -> Hotbed stops & skips remaining running job (unit) and completes the run.
+			const wrRes = await h.deliver("workflow_run", "deliv-wr-running", {
+				action: "requested",
+				repository: { full_name: "semistrict/cladefs" },
+				workflow_run: {
+					id: 702,
+					name: "CI",
+					path: ".github/workflows/ci.yml",
+					event: "push",
+					status: "queued",
+					conclusion: null,
+					head_sha: sha,
+				},
+			});
+			expect(wrRes.status).toBe(200);
+			expect(wrRes.body.dedupSkippedJobs).toEqual([`${runId}/unit`]);
+			await h.flush();
+			expect(h.jobs.get(`${runId}/unit`)).toMatchObject({
+				status: "completed",
+				conclusion: "skipped",
+				skippedBy: "github-actions",
+				commandId: "",
+				workspaceId: "",
+			});
+			expect(h.stoppedCommands).toContain(`cmd-${runId}/unit`);
+			expect(h.releasedWorkspaces.length).toBe(2);
+			expect(h.runs.get(runId)).toMatchObject({ status: "completed", conclusion: "success" });
+			expect(postedStatuses.filter((s) => s.state === "error")).toEqual([]);
+		} finally {
+			globalThis.fetch = originalFetch;
+		}
+	});
+
+	it("aborts an in-flight launching job immediately when workflow_run.requested arrives during placement", async () => {
+		const originalFetch = globalThis.fetch;
+		const sha = "8".repeat(40);
+		let abortedCount = 0;
+		let placementStartedResolve: (() => void) | undefined;
+		const waitForPlacement = new Promise<void>((resolve) => {
+			placementStartedResolve = resolve;
+		});
+
+		globalThis.fetch = (async (input: unknown) => {
+			const url = fetchUrl(input);
+			if (url.includes("/statuses/")) return Response.json({});
+			if (url.includes("/contents/")) return new Response(TEST_WORKFLOW_YAML, { status: 200 });
+			if (url.includes("/actions/runs")) return Response.json({ workflow_runs: [] });
+			if (url.includes("/check-runs")) return Response.json({ check_runs: [] });
+			return new Response("not found", { status: 404 });
+		}) as typeof fetch;
+
+		try {
+			const h = makeDedupHarness({
+				onCreateWhenFree: (signal) =>
+					new Promise<void>((_resolve, reject) => {
+						placementStartedResolve?.();
+						const onAbort = () => {
+							abortedCount++;
+							reject(new DOMException("placement canceled", "AbortError"));
+						};
+						if (signal?.aborted) {
+							onAbort();
+							return;
+						}
+						signal?.addEventListener("abort", onAbort, { once: true });
+					}),
+			});
+
+			const pushRes = await h.deliver("push", "deliv-push-launching", {
+				ref: "refs/heads/main",
+				after: sha,
+				repository: { full_name: "semistrict/cladefs", default_branch: "main" },
+				pusher: { name: "ramon" },
+			});
+			expect(pushRes.status).toBe(200);
+			const runId = (pushRes.body.triggeredRuns as string[])[0]!;
+			await waitForPlacement;
+
+			// clippy is blocked inside createWhenFree (launching) while unit is queued;
+			// workflow_run.requested aborts clippy's placement and skips both immediately.
+			const wrRes = await h.deliver("workflow_run", "deliv-wr-launching", {
+				action: "requested",
+				repository: { full_name: "semistrict/cladefs" },
+				workflow_run: {
+					id: 801,
+					name: "CI",
+					path: ".github/workflows/ci.yml",
+					event: "push",
+					status: "queued",
+					conclusion: null,
+					head_sha: sha,
+				},
+			});
+			expect(wrRes.status).toBe(200);
+			expect((wrRes.body.dedupSkippedJobs as string[]).sort()).toEqual(
+				[`${runId}/clippy`, `${runId}/unit`].sort(),
+			);
+			await h.flush();
+
+			expect(abortedCount).toBe(1);
+			expect(h.launchedJobIds).toEqual([]);
+			expect(h.runs.get(runId)).toMatchObject({ status: "completed", conclusion: "success" });
+			expect(h.jobs.get(`${runId}/clippy`)).toMatchObject({
+				status: "completed",
+				conclusion: "skipped",
+				skippedBy: "github-actions",
+			});
+			expect(h.jobs.get(`${runId}/unit`)).toMatchObject({
+				status: "completed",
+				conclusion: "skipped",
+				skippedBy: "github-actions",
+			});
 		} finally {
 			globalThis.fetch = originalFetch;
 		}
