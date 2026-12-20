@@ -1551,4 +1551,15 @@ func TestFetchBundleCommitDirectIndexPackValidation(t *testing.T) {
 	if err := fetchBundleCommit(t.Context(), g, blobPrereq, c1); err == nil || !strings.Contains(err.Error(), "prerequisite") {
 		t.Fatalf("expected prerequisite error for blob OID, got %v", err)
 	}
+
+	// 5. Mismatched SyncRef OID must fail fast before running index-pack.
+	wrongOID := strings.Repeat("a", 40)
+	if strings.EqualFold(wrongOID, c1) {
+		wrongOID = strings.Repeat("b", 40)
+	}
+	wrongBundle := filepath.Join(tmp, "wrongoid.bundle")
+	write(t, wrongBundle, "# v2 git bundle\n"+wrongOID+" "+SyncRef+"\n\nNOTAPACK")
+	if err := fetchBundleCommit(t.Context(), g, wrongBundle, c1); err == nil || !strings.Contains(err.Error(), "carries commit") {
+		t.Fatalf("expected fast commit mismatch error before pack check, got %v", err)
+	}
 }

@@ -412,54 +412,70 @@ func populatedSubmodules(ctx context.Context, g Git) ([]string, error) {
 	return scanIndex(ctx, g, false)
 }
 
-// scanIndex scans the worktree index in a single `git ls-files -v --stage -z`
-// invocation: when refuseHidden is true it refuses entries marked skip-worktree
-// or assume-unchanged (which hide real edits from `git add`), and returns the
-// paths of populated submodules (160000 gitlinks whose directory holds `.git`).
+// scanIndex scans the worktree index in a single streaming `git ls-files`
+// invocation: when refuseHidden is true it passes `-v` and refuses entries
+// marked skip-worktree or assume-unchanged (which hide real edits from
+// `git add`), and returns the paths of populated submodules (160000 gitlinks
+// whose directory holds `.git`).
 func scanIndex(ctx context.Context, g Git, refuseHidden bool) ([]string, error) {
-	var out bytes.Buffer
-	if err := g.run(ctx, nil, &out, "ls-files", "-v", "--stage", "-z"); err != nil {
-		return nil, err
+	args := []string{"ls-files", "--stage", "-z"}
+	if refuseHidden {
+		args = []string{"ls-files", "-v", "--stage", "-z"}
 	}
 	var paths []string
-	rem := out.Bytes()
-	for len(rem) > 0 {
-		var entry []byte
-		if nul := bytes.IndexByte(rem, 0); nul >= 0 {
-			entry = rem[:nul]
-			rem = rem[nul+1:]
-		} else {
-			entry = rem
-			rem = nil
-		}
-		if len(entry) < 3 {
-			continue
-		}
-		tab := bytes.IndexByte(entry, '\t')
-		if tab < 2 {
-			continue
-		}
-		if refuseHidden {
-			tag := entry[0]
-			if tag == 'S' || (tag >= 'a' && tag <= 'z') {
-				p := string(entry[tab+1:])
-				return nil, refused("%s is marked skip-worktree or assume-unchanged, so its edits would not sync", filepath.Join(g.Dir, filepath.FromSlash(p))).
-					WithSuggestion("clear the marks with git update-index --no-skip-worktree --no-assume-unchanged")
+	var scanErr error
+	err := g.stream(ctx, func(r io.Reader) error {
+		br := bufio.NewReaderSize(r, 64*1024)
+		for {
+			entry, err := br.ReadBytes(0)
+			if len(entry) > 0 {
+				if entry[len(entry)-1] == 0 {
+					entry = entry[:len(entry)-1]
+				}
+				tab := bytes.IndexByte(entry, '\t')
+				if tab > 0 {
+					meta := entry[:tab]
+					if refuseHidden {
+						if tab < 2 {
+							goto next
+						}
+						tag := entry[0]
+						if tag == 'S' || (tag >= 'a' && tag <= 'z') {
+							p := string(entry[tab+1:])
+							scanErr = refused("%s is marked skip-worktree or assume-unchanged, so its edits would not sync", filepath.Join(g.Dir, filepath.FromSlash(p))).
+								WithSuggestion("clear the marks with git update-index --no-skip-worktree --no-assume-unchanged")
+							return scanErr
+						}
+						meta = entry[2:tab]
+					}
+					// meta is "<mode> <oid> <stage>"; a conflicted gitlink is listed once per stage.
+					if bytes.HasPrefix(meta, []byte("160000 ")) {
+						p := string(entry[tab+1:])
+						if !slices.Contains(paths, p) {
+							if _, statErr := os.Lstat(filepath.Join(g.Dir, filepath.FromSlash(p), ".git")); statErr == nil {
+								paths = append(paths, p)
+							} else if !errors.Is(statErr, os.ErrNotExist) {
+								scanErr = statErr
+								return scanErr
+							}
+						}
+					}
+				}
+			}
+		next:
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			if err != nil {
+				return err
 			}
 		}
-		// entry[2:tab] is "<mode> <oid> <stage>"; a conflicted gitlink is listed once per stage.
-		if !bytes.HasPrefix(entry[2:tab], []byte("160000 ")) {
-			continue
-		}
-		p := string(entry[tab+1:])
-		if slices.Contains(paths, p) {
-			continue
-		}
-		if _, err := os.Lstat(filepath.Join(g.Dir, filepath.FromSlash(p), ".git")); err == nil {
-			paths = append(paths, p)
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return nil, err
-		}
+	}, args...)
+	if scanErr != nil {
+		return nil, scanErr
+	}
+	if err != nil {
+		return nil, err
 	}
 	return paths, nil
 }
@@ -1839,13 +1855,13 @@ func countPackFiles(gitDir string) (total, nonPromisor int) {
 // fetching missing blobs.
 func compactRepoPacks(ctx context.Context, g Git, gitDir, base string) {
 	if base != "" && hasCommit(ctx, g, base) {
-		_, _ = g.Run(ctx, "-c", "core.logAllRefUpdates=false", "update-ref", "--", BaseRef, base)
+		_, _ = g.Run(ctx, "-c", "core.fsync=none", "-c", "core.logAllRefUpdates=false", "update-ref", "--", BaseRef, base)
 	}
 	// Expire both reachable and unreachable reflog entries (the default
 	// --expire-unreachable is 30 days, which would keep dead sync snapshots
 	// pinned across gc).
-	_, _ = g.Run(ctx, "reflog", "expire", "--expire=now", "--expire-unreachable=now", "--all")
-	_, _ = g.Run(ctx, "gc", "--prune=now", "--quiet")
+	_, _ = g.Run(ctx, "-c", "core.fsync=none", "reflog", "expire", "--expire=now", "--expire-unreachable=now", "--all")
+	_, _ = g.Run(ctx, "-c", "core.fsync=none", "gc", "--prune=now", "--quiet")
 	// Remove an empty HEAD reflog file so future sync checkouts running with
 	// core.logAllRefUpdates=false do not keep appending to an existing file.
 	if gitDir != "" {
@@ -1926,7 +1942,7 @@ func fetchBundleCommit(ctx context.Context, g Git, bundle, commit string) error 
 	if err := validateBundlePath(bundle); err != nil {
 		return fmt.Errorf("invalid bundle: %w", err)
 	}
-	refOID, err := unbundlePack(ctx, g, bundle)
+	refOID, err := unbundlePack(ctx, g, bundle, commit)
 	if err != nil {
 		return err
 	}
@@ -1943,13 +1959,13 @@ func fetchBundleCommit(ctx context.Context, g Git, bundle, commit string) error 
 	if !strings.EqualFold(got, commit) {
 		return fmt.Errorf("bundle %s carries commit %s for %s, want %s", bundle, got, SyncRef, commit)
 	}
-	if _, err := g.Run(ctx, "-c", "core.logAllRefUpdates=false", "update-ref", "--", SyncRef, got); err != nil {
+	if _, err := g.Run(ctx, "-c", "core.fsync=none", "-c", "core.logAllRefUpdates=false", "update-ref", "--", SyncRef, got); err != nil {
 		return err
 	}
 	return nil
 }
 
-func unbundlePack(ctx context.Context, g Git, bundle string) (string, error) {
+func unbundlePack(ctx context.Context, g Git, bundle, wantCommit string) (string, error) {
 	f, err := os.Open(bundle)
 	if err != nil {
 		return "", err
@@ -1971,6 +1987,9 @@ func unbundlePack(ctx context.Context, g Git, bundle string) (string, error) {
 	if err := ValidateSHA(h.syncRefOID); err != nil {
 		return "", fmt.Errorf("bundle %s has invalid OID for %s: %w", bundle, SyncRef, err)
 	}
+	if !strings.EqualFold(h.syncRefOID, wantCommit) {
+		return "", fmt.Errorf("bundle %s carries commit %s for %s, want %s", bundle, h.syncRefOID, SyncRef, wantCommit)
+	}
 	if len(h.prereqs) > 0 {
 		if err := checkPrereqCommits(ctx, g, bundle, h.prereqs); err != nil {
 			return "", err
@@ -1980,7 +1999,9 @@ func unbundlePack(ctx context.Context, g Git, bundle string) (string, error) {
 	if err != nil || !bytes.Equal(magic, []byte("PACK")) {
 		return "", fmt.Errorf("bundle %s does not contain a valid packfile", bundle)
 	}
-	if err := g.run(ctx, br, io.Discard, "--no-lazy-fetch", "index-pack", "--fix-thin", "--stdin"); err != nil {
+	// Ephemeral workspace syncs do not need per-file XFS journal flushes;
+	// base captures run a full guest syscall.Sync() + filesystem quiesce on VM stop.
+	if err := g.run(ctx, br, io.Discard, "-c", "core.fsync=none", "--no-lazy-fetch", "index-pack", "--fix-thin", "--stdin"); err != nil {
 		return "", fmt.Errorf("unbundle %s: %w", bundle, err)
 	}
 	return h.syncRefOID, nil
@@ -2031,7 +2052,7 @@ func checkoutFetched(ctx context.Context, g Git, commit string) error {
 	// Re-stat the index first: a file whose stat info drifted (a copy, a
 	// touch) but whose content is unchanged would otherwise be rewritten by
 	// the forced checkout, and get a new mtime for nothing.
-	if _, err := g.Run(ctx, "update-index", "-q", "--refresh"); err != nil {
+	if _, err := g.Run(ctx, "-c", "core.fsync=none", "update-index", "-q", "--refresh"); err != nil {
 		// update-index exits 1 when files differ from the index, which a
 		// workspace with local edits does; checkout below handles them.
 		var exit *exec.ExitError
@@ -2039,7 +2060,7 @@ func checkoutFetched(ctx context.Context, g Git, commit string) error {
 			return err
 		}
 	}
-	_, err := g.Run(ctx, "-c", "core.logAllRefUpdates=false", "checkout", "--quiet", "--detach", "--force", commit, "--")
+	_, err := g.Run(ctx, "-c", "core.fsync=none", "-c", "core.logAllRefUpdates=false", "checkout", "--quiet", "--detach", "--force", commit, "--")
 	return err
 }
 
