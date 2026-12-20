@@ -1444,7 +1444,7 @@ func ApplyWithTimings(ctx context.Context, g Git, bundle, commit, base string, s
 	}
 
 	checkoutStart := time.Now()
-	if err := checkoutFetched(ctx, g, commit); err != nil {
+	if err := checkoutFetchedWithGitDir(ctx, g, gitDir, commit); err != nil {
 		timings.Checkout = time.Since(checkoutStart)
 		return failAfterMutation(err)
 	}
@@ -1486,7 +1486,9 @@ func ApplyWithTimings(ctx context.Context, g Git, bundle, commit, base string, s
 	var names []string
 	var err error
 	tried := false
-	if base != "" {
+	if base != "" && strings.EqualFold(base, commit) {
+		tried = true
+	} else if base != "" {
 		names, err = g.Lines(ctx, "--no-lazy-fetch", "diff-tree", "-r", "--no-commit-id", "--no-renames", "--name-only", base+"^{commit}", commit+"^{commit}", "--")
 		tried = true
 	}
@@ -1952,15 +1954,14 @@ func fetchBundleCommit(ctx context.Context, g Git, bundle, commit string) error 
 	if err := ValidateSHA(refOID); err != nil {
 		return fmt.Errorf("bundle %s has invalid OID for %s: %w", bundle, SyncRef, err)
 	}
-	got, err := g.Run(ctx, "--no-lazy-fetch", "rev-parse", "--verify", "--quiet", refOID+"^{commit}")
-	if err != nil {
+	if !strings.EqualFold(refOID, commit) {
+		return fmt.Errorf("bundle %s carries commit %s for %s, want %s", bundle, refOID, SyncRef, commit)
+	}
+	// Passing <refOID>^{commit} verifies in the same git invocation that the
+	// unbundled object exists locally and is a commit before writing SyncRef,
+	// avoiding a separate rev-parse fork and pack-index reload.
+	if _, err := g.Run(ctx, "-c", "core.fsync=none", "-c", "core.logAllRefUpdates=false", "--no-lazy-fetch", "update-ref", "--", SyncRef, refOID+"^{commit}"); err != nil {
 		return fmt.Errorf("bundle %s did not unbundle commit for %s: %w", bundle, SyncRef, err)
-	}
-	if !strings.EqualFold(got, commit) {
-		return fmt.Errorf("bundle %s carries commit %s for %s, want %s", bundle, got, SyncRef, commit)
-	}
-	if _, err := g.Run(ctx, "-c", "core.fsync=none", "-c", "core.logAllRefUpdates=false", "update-ref", "--", SyncRef, got); err != nil {
-		return err
 	}
 	return nil
 }
@@ -2043,10 +2044,14 @@ func checkPrereqCommits(ctx context.Context, g Git, bundle string, prereqs []str
 }
 
 func checkoutFetched(ctx context.Context, g Git, commit string) error {
+	return checkoutFetchedWithGitDir(ctx, g, "", commit)
+}
+
+func checkoutFetchedWithGitDir(ctx context.Context, g Git, gitDir, commit string) error {
 	if err := ValidateSHA(commit); err != nil {
 		return fmt.Errorf("invalid commit: %w", err)
 	}
-	if err := deinitDropped(ctx, g, commit); err != nil {
+	if err := deinitDroppedWithGitDir(ctx, g, gitDir, commit); err != nil {
 		return err
 	}
 	// Re-stat the index first: a file whose stat info drifted (a copy, a
@@ -2060,7 +2065,7 @@ func checkoutFetched(ctx context.Context, g Git, commit string) error {
 			return err
 		}
 	}
-	_, err := g.Run(ctx, "-c", "core.fsync=none", "-c", "core.logAllRefUpdates=false", "checkout", "--quiet", "--detach", "--force", commit, "--")
+	_, err := g.Run(ctx, "-c", "core.fsync=none", "-c", "core.logAllRefUpdates=false", "-c", "checkout.workers=0", "checkout", "--quiet", "--detach", "--force", commit, "--")
 	return err
 }
 
@@ -2175,8 +2180,22 @@ func bundlePrerequisites(bundle string) ([]string, error) {
 // has at their paths, which git checkout leaves behind. Their repos stay
 // in the parent's, for a submodule moved elsewhere to use.
 func deinitDropped(ctx context.Context, g Git, commit string) error {
+	return deinitDroppedWithGitDir(ctx, g, "", commit)
+}
+
+func deinitDroppedWithGitDir(ctx context.Context, g Git, gitDir, commit string) error {
 	if err := ValidateSHA(commit); err != nil {
 		return fmt.Errorf("invalid commit: %w", err)
+	}
+	// Fast path for repositories without submodules: if neither .gitmodules nor
+	// <gitDir>/modules exists, there are no initialized submodules to deinit,
+	// avoiding a full `git ls-files --stage -z` index scan on every sync.
+	if gitDir != "" {
+		_, gmErr := os.Lstat(filepath.Join(g.Dir, ".gitmodules"))
+		_, modErr := os.Lstat(filepath.Join(gitDir, "modules"))
+		if errors.Is(gmErr, os.ErrNotExist) && errors.Is(modErr, os.ErrNotExist) {
+			return nil
+		}
 	}
 	populated, err := populatedSubmodules(ctx, g)
 	if err != nil || len(populated) == 0 {

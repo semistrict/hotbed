@@ -1563,3 +1563,89 @@ func TestFetchBundleCommitDirectIndexPackValidation(t *testing.T) {
 		t.Fatalf("expected fast commit mismatch error before pack check, got %v", err)
 	}
 }
+
+func TestApplySkipsRedundantForksOnNonSubmoduleRepo(t *testing.T) {
+	t.Parallel()
+	agent, base := agentRepo(t)
+	ws := t.TempDir()
+	git(t, ws, "clone", "--quiet", agent, ".")
+	git(t, ws, "checkout", "--quiet", "--detach", base)
+
+	write(t, filepath.Join(agent, "main.rs"), "fn main() { println!(\"v2\"); }\n")
+	snap, err := Snapshot(t.Context(), agent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if _, err := Bundle(t.Context(), snap, base, &buf); err != nil {
+		t.Fatal(err)
+	}
+	bundlePath := filepath.Join(t.TempDir(), "sync.bundle")
+	if err := os.WriteFile(bundlePath, buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var calls [][]string
+	g := Git{
+		Dir: ws,
+		Command: func(ctx context.Context, dir string, args []string) (*exec.Cmd, error) {
+			calls = append(calls, slices.Clone(args))
+			c := exec.CommandContext(ctx, "git", args...)
+			c.Dir = dir
+			return c, nil
+		},
+	}
+
+	changed, _, err := ApplyWithTimings(t.Context(), g, bundlePath, snap.Commit, base, nil)
+	if err != nil {
+		t.Fatalf("ApplyWithTimings: %v", err)
+	}
+	if changed != 1 {
+		t.Fatalf("changed = %d, want 1", changed)
+	}
+
+	var sawCheckoutWorkers, sawUpdateRefPeel bool
+	for _, args := range calls {
+		if slices.Contains(args, "ls-files") {
+			t.Errorf("unexpected ls-files fork on repo without submodules: %v", args)
+		}
+		if slices.Contains(args, "rev-parse") {
+			t.Errorf("unexpected rev-parse fork on detached HEAD repo: %v", args)
+		}
+		if slices.Contains(args, "checkout.workers=0") {
+			sawCheckoutWorkers = true
+		}
+		if slices.Contains(args, "update-ref") && slices.Contains(args, snap.Commit+"^{commit}") {
+			sawUpdateRefPeel = true
+		}
+	}
+	if !sawCheckoutWorkers {
+		t.Errorf("expected checkout.workers=0 on git checkout, calls = %v", calls)
+	}
+	if !sawUpdateRefPeel {
+		t.Errorf("expected combined update-ref with ^{commit} verification, calls = %v", calls)
+	}
+
+	// Applying with commit == base skips diff-tree completely.
+	calls = nil
+	var baseBuf bytes.Buffer
+	if err := writeSelfContainedBundle(t.Context(), Git{Dir: agent}, base, snap.Commit, []string{base}, []string{base}, &baseBuf); err != nil {
+		t.Fatal(err)
+	}
+	baseBundle := filepath.Join(t.TempDir(), "base.bundle")
+	if err := os.WriteFile(baseBundle, baseBuf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	changed, _, err = ApplyWithTimings(t.Context(), g, baseBundle, base, base, nil)
+	if err != nil {
+		t.Fatalf("ApplyWithTimings(base): %v", err)
+	}
+	if changed != 0 {
+		t.Fatalf("changed = %d, want 0", changed)
+	}
+	for _, args := range calls {
+		if slices.Contains(args, "diff-tree") {
+			t.Errorf("unexpected diff-tree fork when commit == base: %v", args)
+		}
+	}
+}
