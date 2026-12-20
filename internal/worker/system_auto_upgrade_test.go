@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -243,5 +244,140 @@ func TestSyncSystemUpgradeDisabledByDefault(t *testing.T) {
 	time.Sleep(30 * time.Millisecond)
 	if restarts.Load() != 0 {
 		t.Fatalf("restarts = %d, want 0 when AutoUpgradeSystem=false", restarts.Load())
+	}
+}
+
+func TestServiceStartedAtCacheSkipsSteadyStateProbesAndRedetectsStaleFiles(t *testing.T) {
+	dir := t.TempDir()
+	store := &fake.Store{Root: filepath.Join(dir, "volumes")}
+
+	cladefsdBin := filepath.Join(dir, "machined")
+	unitFile := filepath.Join(dir, "machined.service")
+	missingBin := filepath.Join(dir, "does-not-exist")
+
+	t0 := time.Unix(1795400000, 0)
+	if err := os.WriteFile(cladefsdBin, []byte("v1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(unitFile, []byte("[Unit]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(cladefsdBin, t0, t0); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(unitFile, t0, t0); err != nil {
+		t.Fatal(err)
+	}
+
+	var serviceStarted atomic.Int64
+	serviceStarted.Store(t0.Add(10 * time.Second).Unix())
+	var calls atomic.Int32
+
+	eng, err := NewEngine(t.Context(), EngineConfig{
+		Dir: dir, NodeID: "n1", Host: "box1",
+		Store: store, BaseImage: fake.BaseImage(store), Units: &fake.Units{}, System: fake.NewSystem(),
+		SystemUpgradeOps: &SystemUpgradeOps{
+			CladefsdBin:      cladefsdBin,
+			ManagedUnitFiles: []string{unitFile},
+			ServiceStartedAt: func(_ context.Context, _ string) (time.Time, error) {
+				calls.Add(1)
+				return time.Unix(serviceStarted.Load(), 0), nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { eng.Close() })
+
+	// Nonexistent binary must not spawn systemctl / ServiceStartedAt.
+	if eng.cladefsdBinaryNewerThanService(t.Context(), missingBin, defaultCladefsdService) {
+		t.Fatal("missing binary reported newer than service")
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("ServiceStartedAt calls for missing file = %d, want 0", calls.Load())
+	}
+
+	// First check probes ServiceStartedAt once; repeated binary + unit checks stay at 1 call.
+	for i := 0; i < 5; i++ {
+		if eng.cladefsdBinaryNewerThanService(t.Context(), cladefsdBin, defaultCladefsdService) {
+			t.Fatalf("iter %d: steady binary reported stale", i)
+		}
+		if eng.managedUnitNewerThanService(t.Context(), defaultCladefsdService) {
+			t.Fatalf("iter %d: steady unit reported stale", i)
+		}
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("steady-state ServiceStartedAt calls = %d, want 1", calls.Load())
+	}
+
+	// Writing a newer unit file immediately bypasses the cache and detects staleness.
+	tNew := t0.Add(30 * time.Second)
+	if err := os.Chtimes(unitFile, tNew, tNew); err != nil {
+		t.Fatal(err)
+	}
+	if !eng.managedUnitNewerThanService(t.Context(), defaultCladefsdService) {
+		t.Fatal("newer unit file was not detected as stale")
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("ServiceStartedAt calls after unit update = %d, want 2", calls.Load())
+	}
+
+	// Restarting the service past tNew clears staleness and resumes zero-probe steady state.
+	serviceStarted.Store(tNew.Add(5 * time.Second).Unix())
+	if eng.managedUnitNewerThanService(t.Context(), defaultCladefsdService) {
+		t.Fatal("unit still reported stale after service restart")
+	}
+	if calls.Load() != 3 {
+		t.Fatalf("ServiceStartedAt calls after restart = %d, want 3", calls.Load())
+	}
+	for i := 0; i < 5; i++ {
+		if eng.cladefsdBinaryNewerThanService(t.Context(), cladefsdBin, defaultCladefsdService) ||
+			eng.managedUnitNewerThanService(t.Context(), defaultCladefsdService) {
+			t.Fatalf("post-restart iter %d: reported stale", i)
+		}
+	}
+	if calls.Load() != 3 {
+		t.Fatalf("post-restart steady-state calls = %d, want 3", calls.Load())
+	}
+}
+
+func TestSaveActiveKernelSkipsUnchangedRewrite(t *testing.T) {
+	dir := t.TempDir()
+	store := &ArtifactStore{WorkerDir: dir}
+	kernel1 := filepath.Join(dir, "vmlinux-1")
+	kernel2 := filepath.Join(dir, "vmlinux-2")
+
+	if err := store.SaveActiveKernel("amd64", kernel1); err != nil {
+		t.Fatalf("SaveActiveKernel(kernel1): %v", err)
+	}
+	marker := store.activeKernelMarker("amd64")
+	oldTime := time.Unix(1795400000, 0)
+	if err := os.Chtimes(marker, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	fi1, err := os.Stat(marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Re-saving the same path must not rewrite/replace the marker file.
+	if err := store.SaveActiveKernel("amd64", kernel1); err != nil {
+		t.Fatalf("SaveActiveKernel(kernel1 repeat): %v", err)
+	}
+	fi2, err := os.Stat(marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(fi1, fi2) || !fi2.ModTime().Equal(fi1.ModTime()) {
+		t.Fatalf("unchanged SaveActiveKernel rewrote marker (sameFile=%v mtime %v -> %v)", os.SameFile(fi1, fi2), fi1.ModTime(), fi2.ModTime())
+	}
+
+	// Saving a different path atomically updates the marker.
+	if err := store.SaveActiveKernel("amd64", kernel2); err != nil {
+		t.Fatalf("SaveActiveKernel(kernel2): %v", err)
+	}
+	if got, err := os.ReadFile(marker); err != nil || strings.TrimSpace(string(got)) != kernel2 {
+		t.Fatalf("marker after update = %q (err=%v), want %q", strings.TrimSpace(string(got)), err, kernel2)
 	}
 }

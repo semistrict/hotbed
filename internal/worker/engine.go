@@ -304,6 +304,11 @@ type Engine struct {
 	// machined/firecracker/kernel/unit upgrade (syncSystemUpgrade).
 	systemSyncing     bool
 	systemSyncRetryAt time.Time
+	// serviceStartedAt caches the last observed ActiveEnterTimestamp per systemd
+	// service. Because a running service's start time only moves forward on
+	// restart, file mtimes <= cached are guaranteed not newer than the service
+	// without spawning `systemctl show` on every 5s sample/heartbeat tick.
+	serviceStartedAt map[string]time.Time
 	// pendingFreshens holds deferred low-priority optional base freshens waiting
 	// for the node to be quiet (no active user work) before running in the
 	// background. Keyed by "<runtime>:<project>".

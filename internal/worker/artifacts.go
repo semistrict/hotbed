@@ -100,7 +100,9 @@ func (s *ArtifactStore) Ensure(ctx context.Context, kind artifactKind, arch stri
 
 	dst := s.targetPath(kind, arch, sha)
 	if ok, _ := fileMatchesSHA256(dst, sha); ok {
-		_ = os.Chmod(dst, kind.mode)
+		if fi, err := os.Stat(dst); err == nil && fi.Mode().Perm() != kind.mode {
+			_ = os.Chmod(dst, kind.mode)
+		}
 		return dst, nil
 	}
 
@@ -214,6 +216,9 @@ func (s *ArtifactStore) SaveActiveKernel(arch, path string) error {
 		return nil
 	}
 	dst := s.activeKernelMarker(arch)
+	if raw, err := os.ReadFile(dst); err == nil && strings.TrimSpace(string(raw)) == path {
+		return nil
+	}
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}

@@ -77,6 +77,12 @@ func (e *Engine) checkCladefsdStarted(st *pb.CladefsStore, files cladefsconf.Fil
 		st.Error = fmt.Sprintf("tell when %s started: %v", defaultCladefsdService, err)
 		return
 	}
+	e.mu.Lock()
+	if e.serviceStartedAt == nil {
+		e.serviceStartedAt = make(map[string]time.Time)
+	}
+	e.serviceStartedAt[defaultCladefsdService] = started
+	e.mu.Unlock()
 	for _, path := range []string{files.Env, files.MasterKey} {
 		fi, err := os.Stat(path)
 		if err != nil {

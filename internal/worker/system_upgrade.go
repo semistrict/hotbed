@@ -48,6 +48,43 @@ type SystemUpgradeOps struct {
 // after systemd last started service — e.g. an interrupted upgrade installed
 // the new binary and never restarted cladefsd.service.
 func (e *Engine) cladefsdBinaryNewerThanService(ctx context.Context, binPath, service string) bool {
+	return e.anyFileNewerThanService(ctx, service, []string{binPath})
+}
+
+// anyFileNewerThanService reports whether any existing file in paths has a
+// modification time (truncated to whole seconds, matching systemd's
+// ActiveEnterTimestamp granularity) strictly after service's start time.
+//
+// Because a running service's start time can only move forward on restart,
+// once we have observed started >= maxMod, every path stays <= realStarted
+// until some file's mtime advances past the cached timestamp — avoiding
+// spawning `systemctl show` on every 5s sample and heartbeat tick.
+func (e *Engine) anyFileNewerThanService(ctx context.Context, service string, paths []string) bool {
+	var maxMod time.Time
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		fi, err := os.Stat(p)
+		if err != nil {
+			continue
+		}
+		// systemd's start time is in whole seconds.
+		if mod := fi.ModTime().Truncate(time.Second); mod.After(maxMod) {
+			maxMod = mod
+		}
+	}
+	if maxMod.IsZero() {
+		return false
+	}
+
+	e.mu.Lock()
+	cached := e.serviceStartedAt[service]
+	e.mu.Unlock()
+	if !cached.IsZero() && !maxMod.After(cached) {
+		return false
+	}
+
 	startedAt := cladefsdStartedAt
 	if e.cfg.SystemUpgradeOps != nil && e.cfg.SystemUpgradeOps.ServiceStartedAt != nil {
 		startedAt = e.cfg.SystemUpgradeOps.ServiceStartedAt
@@ -56,12 +93,13 @@ func (e *Engine) cladefsdBinaryNewerThanService(ctx context.Context, binPath, se
 	if err != nil {
 		return false
 	}
-	fi, err := os.Stat(binPath)
-	if err != nil {
-		return false
+	e.mu.Lock()
+	if e.serviceStartedAt == nil {
+		e.serviceStartedAt = make(map[string]time.Time)
 	}
-	// systemd's start time is in whole seconds.
-	return fi.ModTime().Truncate(time.Second).After(started)
+	e.serviceStartedAt[service] = started
+	e.mu.Unlock()
+	return maxMod.After(started)
 }
 
 func (e *Engine) setSystemUpgrading(v bool) {
@@ -361,6 +399,7 @@ func (e *Engine) UpgradeSystem(ctx context.Context, req *pb.WorkerUpgradeSystemR
 		now := e.now()
 		e.cladefsd.clearWireMismatch(now)
 		if res.RestartedCladefsd {
+			delete(e.serviceStartedAt, cladefsdService)
 			e.cladefsd.weighBinaryStale(now, false, "")
 		}
 		e.weighHold(now)

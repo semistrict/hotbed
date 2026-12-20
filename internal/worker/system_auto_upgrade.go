@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"os"
 	goruntime "runtime"
 	"strings"
 	"time"
@@ -138,31 +137,7 @@ func (e *Engine) managedUnitNewerThanService(ctx context.Context, service string
 	} else {
 		paths = managedMachinedUnitFiles(e.cfg.ManagedHost, service)
 	}
-	if len(paths) == 0 {
-		return false
-	}
-	startedAt := cladefsdStartedAt
-	if e.cfg.SystemUpgradeOps != nil && e.cfg.SystemUpgradeOps.ServiceStartedAt != nil {
-		startedAt = e.cfg.SystemUpgradeOps.ServiceStartedAt
-	}
-	started, err := startedAt(ctx, service)
-	if err != nil {
-		return false
-	}
-	return anyFileNewerThan(paths, started)
-}
-
-func anyFileNewerThan(paths []string, since time.Time) bool {
-	for _, p := range paths {
-		fi, err := os.Stat(p)
-		if err != nil {
-			continue
-		}
-		if fi.ModTime().Truncate(time.Second).After(since) {
-			return true
-		}
-	}
-	return false
+	return e.anyFileNewerThanService(ctx, service, paths)
 }
 
 func (e *Engine) runAutoSystemUpgrade(ctx context.Context, req *pb.WorkerUpgradeSystemRequest, reason string) error {
