@@ -33,6 +33,8 @@ import { resolveUiMode, withVary } from "./mobile-web.ts";
 import { handleUniversalLinksRoute } from "./universal-links.ts";
 import {
 	attachInternalAuth,
+	buildInternalAuthHeaders,
+	type EdgeAuthResult,
 	edgeCaller,
 	handleAuthRoute,
 	resolveEdgeRouting,
@@ -174,11 +176,13 @@ function stripRequestSignal(req: Request): Request {
 	});
 }
 
-function extractAuthRequestInfo(req: Request): EdgeAuthRequestInfo {
+function extractAuthRequestInfo(req: Request, routing: EdgeAuthResult): EdgeAuthRequestInfo {
+	// Build headers directly without `new Request(req, ...)` so `req.body` stays undisturbed
+	// for `/proxy/*` forwarding to WorkerTunnelDO.
 	return {
 		url: req.url,
 		method: req.method,
-		headers: [...req.headers.entries()],
+		headers: [...buildInternalAuthHeaders(req, routing).entries()],
 	};
 }
 
@@ -385,8 +389,6 @@ export default {
 				const health = await stub.getHealth();
 				return withSetCookie(Response.json(health), routing.setCookie);
 			}
-			const fwd = attachInternalAuth(request, routing);
-
 			// Worker tunnel (/ws/worker), workspace port proxy (/proxy/*), and byte pipes
 			// (/ws/pipe) terminate on each worker's dedicated lightweight WorkerTunnelDO so
 			// interactive terminal frames never share ControllerDO's event loop or SQLite.
@@ -397,7 +399,7 @@ export default {
 						routing.setCookie,
 					);
 				}
-				const auth = await stub.authorizeWorkerTunnel(extractAuthRequestInfo(fwd));
+				const auth = await stub.authorizeWorkerTunnel(extractAuthRequestInfo(request, routing));
 				if (!auth.ok) {
 					return withSetCookie(responseFromErrorDTO(auth), routing.setCookie);
 				}
@@ -419,7 +421,7 @@ export default {
 			}
 
 			if (url.pathname.startsWith("/proxy/")) {
-				const target = await stub.resolveProxyTarget(extractAuthRequestInfo(fwd));
+				const target = await stub.resolveProxyTarget(extractAuthRequestInfo(request, routing));
 				if (!target.ok) {
 					return withSetCookie(responseFromErrorDTO(target), routing.setCookie);
 				}
@@ -450,7 +452,7 @@ export default {
 						routing.setCookie,
 					);
 				}
-				const target = await stub.resolvePipeTarget(extractAuthRequestInfo(fwd));
+				const target = await stub.resolvePipeTarget(extractAuthRequestInfo(request, routing));
 				if (!target.ok) {
 					return withSetCookie(responseFromErrorDTO(target), routing.setCookie);
 				}
@@ -472,6 +474,7 @@ export default {
 
 			// WebSocket upgrades (status 101 with webSocket pair) must use stub.fetch()
 			// per Cloudflare Workers runtime; all other routes use typed Workers RPC.
+			const fwd = attachInternalAuth(request, routing);
 			const isWsUpgrade = url.pathname === "/ws/questions";
 			let res: Response;
 			try {

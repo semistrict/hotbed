@@ -373,6 +373,7 @@ describe("workspace snapshots, repo-less scratch projects, PutFile chunking, and
 						(msg.headers ?? []).find(([k]) => k.toLowerCase() === "authorization")?.[1] ?? "";
 					const cookieHeader =
 						(msg.headers ?? []).find(([k]) => k.toLowerCase() === "cookie")?.[1] ?? "";
+					const reqBody = msg.body ? new TextDecoder().decode(decodeBase64(msg.body)) : "";
 					send({
 						type: "http_res",
 						id: msg.id,
@@ -383,7 +384,12 @@ describe("workspace snapshots, repo-less scratch projects, PutFile chunking, and
 						],
 						body: encodeBase64(
 							new TextEncoder().encode(
-								JSON.stringify({ auth: authHeader, cookie: cookieHeader, method: msg.method }),
+								JSON.stringify({
+									auth: authHeader,
+									cookie: cookieHeader,
+									method: msg.method,
+									body: reqBody,
+								}),
 							),
 						),
 						done: true,
@@ -473,20 +479,29 @@ describe("workspace snapshots, repo-less scratch projects, PutFile chunking, and
 				auth: "",
 				cookie: "app_cookie=keepme",
 				method: "GET",
+				body: "",
 			});
 
+			const postPayload = JSON.stringify({
+				projectId: "prj_123",
+				title: "workspace",
+				workspaceRoot: "/workspace/repo",
+			});
 			const resPreserved = await SELF.fetch(`https://controller.test/proxy/${ws.id}/3773/api/t3`, {
 				method: "POST",
 				headers: {
+					"Content-Type": "application/json",
 					"X-Hotbed-Authorization": `Bearer ${OWNER_TOKEN}`,
 					Authorization: "Bearer t3-daemon-token",
 				},
+				body: postPayload,
 			});
 			expect(resPreserved.status).toBe(200);
 			expect(await resPreserved.json()).toEqual({
 				auth: "Bearer t3-daemon-token",
 				cookie: "",
 				method: "POST",
+				body: postPayload,
 			});
 
 			// Streaming HTTP response works.

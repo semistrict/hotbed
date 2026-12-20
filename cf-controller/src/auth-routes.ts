@@ -181,7 +181,7 @@ export function edgeCaller(
 	});
 }
 
-export function attachInternalAuth(request: Request, routing: EdgeAuthResult): Request {
+export function buildInternalAuthHeaders(request: Request, routing: EdgeAuthResult): Headers {
 	const headers = new Headers(request.headers);
 	if (routing.orgId) {
 		headers.set(INTERNAL_ORG_HEADER, routing.orgId);
@@ -195,7 +195,11 @@ export function attachInternalAuth(request: Request, routing: EdgeAuthResult): R
 	if (routing.globalAdmin) {
 		headers.set(INTERNAL_GLOBAL_ADMIN_HEADER, "1");
 	}
-	return new Request(request, { headers });
+	return headers;
+}
+
+export function attachInternalAuth(request: Request, routing: EdgeAuthResult): Request {
+	return new Request(request, { headers: buildInternalAuthHeaders(request, routing) });
 }
 
 export function withSetCookie(res: Response, cookies?: readonly string[]): Response {
@@ -561,8 +565,10 @@ async function authCheck(request: Request, url: URL, env: ControllerEnv): Promis
 	if (routing.needsOrgSelection) {
 		return withSetCookie(Response.json(noOrgError().toJSON(), { status: 401 }), routing.setCookie);
 	}
-	const fwd = attachInternalAuth(request, routing);
-	const rpcReq = new Request(fwd.url, { method: fwd.method, headers: fwd.headers });
+	const rpcReq = new Request(request.url, {
+		method: request.method,
+		headers: buildInternalAuthHeaders(request, routing),
+	});
 	const doRes = await env.CONTROLLER.getByName(routing.doName).handleHttpRequest(rpcReq);
 	return withSetCookie(doRes, routing.setCookie);
 }
