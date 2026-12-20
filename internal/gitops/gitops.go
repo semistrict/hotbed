@@ -1853,9 +1853,17 @@ var errSubmoduleCleanup = errors.New("cleanup failed submodule")
 // fetchBundleCommit unbundles bundle into g, verifies that SyncRef in the
 // bundle resolves to commit, and updates SyncRef rather than merely checking
 // whether commit already exists somewhere in g's local object database.
-// Using "git bundle unbundle" instead of "git fetch" guarantees the packfile
-// is unpacked even when commit already exists locally (such as a rewound
-// submodule on a --filter=blob:none clone whose historical blobs are missing).
+//
+// Rather than running "git bundle unbundle" (which spawns
+// "git rev-list --objects --stdin --not --all --alternate-refs" and walks
+// every ref and packfile — taking 7-160s on large partial clones over cold
+// CladeFS), we parse the v2/v3 bundle header directly, verify prerequisite
+// commits in O(1) via "--no-lazy-fetch cat-file --batch-check=%(objecttype)",
+// and stream the packfile straight into "--no-lazy-fetch index-pack --fix-thin
+// --stdin". This unpacks the packfile even when commit already exists locally
+// (e.g. a rewound submodule on a --filter=blob:none clone whose historical
+// blobs are missing) and falls back to "git bundle unbundle" only if a bundle
+// advertises an unfamiliar v3 capability.
 func fetchBundleCommit(ctx context.Context, g Git, bundle, commit string) error {
 	if err := ValidateSHA(commit); err != nil {
 		return fmt.Errorf("invalid commit: %w", err)
@@ -1863,20 +1871,9 @@ func fetchBundleCommit(ctx context.Context, g Git, bundle, commit string) error 
 	if err := validateBundlePath(bundle); err != nil {
 		return fmt.Errorf("invalid bundle: %w", err)
 	}
-	// --no-lazy-fetch keeps bundle unbundling strictly offline inside guestd:
-	// sync bundles are self-contained, so a missing prerequisite in a partial
-	// clone must fail fast rather than hanging on a promisor fetch from origin.
-	lines, err := g.Lines(ctx, "--no-lazy-fetch", "bundle", "unbundle", "--", bundle)
+	refOID, err := unbundlePack(ctx, g, bundle)
 	if err != nil {
 		return err
-	}
-	var refOID string
-	for _, line := range lines {
-		id, ref, ok := strings.Cut(line, " ")
-		if ok && ref == SyncRef {
-			refOID = id
-			break
-		}
 	}
 	if refOID == "" {
 		return fmt.Errorf("bundle %s did not contain %s", bundle, SyncRef)
@@ -1893,6 +1890,78 @@ func fetchBundleCommit(ctx context.Context, g Git, bundle, commit string) error 
 	}
 	if _, err := g.Run(ctx, "-c", "core.logAllRefUpdates=false", "update-ref", "--", SyncRef, got); err != nil {
 		return err
+	}
+	return nil
+}
+
+func unbundlePack(ctx context.Context, g Git, bundle string) (string, error) {
+	f, err := os.Open(bundle)
+	if err != nil {
+		return "", err
+	}
+	br := bufio.NewReaderSize(f, 64*1024)
+	h, err := parseBundleHeader(bundle, br)
+	if err != nil {
+		_ = f.Close()
+		return "", err
+	}
+	if h.unknownCap {
+		_ = f.Close()
+		return unbundleWithGit(ctx, g, bundle)
+	}
+	defer f.Close()
+	if h.syncRefOID == "" {
+		return "", fmt.Errorf("bundle %s did not contain %s", bundle, SyncRef)
+	}
+	if err := ValidateSHA(h.syncRefOID); err != nil {
+		return "", fmt.Errorf("bundle %s has invalid OID for %s: %w", bundle, SyncRef, err)
+	}
+	if len(h.prereqs) > 0 {
+		if err := checkPrereqCommits(ctx, g, bundle, h.prereqs); err != nil {
+			return "", err
+		}
+	}
+	magic, err := br.Peek(4)
+	if err != nil || !bytes.Equal(magic, []byte("PACK")) {
+		return "", fmt.Errorf("bundle %s does not contain a valid packfile", bundle)
+	}
+	if err := g.run(ctx, br, io.Discard, "--no-lazy-fetch", "index-pack", "--fix-thin", "--stdin"); err != nil {
+		return "", fmt.Errorf("unbundle %s: %w", bundle, err)
+	}
+	return h.syncRefOID, nil
+}
+
+func unbundleWithGit(ctx context.Context, g Git, bundle string) (string, error) {
+	lines, err := g.Lines(ctx, "--no-lazy-fetch", "bundle", "unbundle", "--", bundle)
+	if err != nil {
+		return "", err
+	}
+	for _, line := range lines {
+		if id, ref, ok := strings.Cut(line, " "); ok && ref == SyncRef {
+			return id, nil
+		}
+	}
+	return "", nil
+}
+
+func checkPrereqCommits(ctx context.Context, g Git, bundle string, prereqs []string) error {
+	var in strings.Builder
+	for _, p := range prereqs {
+		in.WriteString(p)
+		in.WriteByte('\n')
+	}
+	var out bytes.Buffer
+	if err := g.run(ctx, strings.NewReader(in.String()), &out, "--no-lazy-fetch", "cat-file", "--batch-check=%(objecttype)"); err != nil {
+		return fmt.Errorf("verify prerequisites of bundle %s: %w", bundle, err)
+	}
+	lines := strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n")
+	if len(lines) != len(prereqs) {
+		return fmt.Errorf("verify prerequisites of bundle %s: got %d results for %d commits", bundle, len(lines), len(prereqs))
+	}
+	for i, got := range lines {
+		if strings.TrimSpace(got) != "commit" {
+			return fmt.Errorf("bundle %s requires missing prerequisite commit %s (%s)", bundle, prereqs[i], strings.TrimSpace(got))
+		}
 	}
 	return nil
 }
@@ -1961,6 +2030,56 @@ func fetchSubPrerequisites(ctx context.Context, g Git, bundle string) error {
 	return nil
 }
 
+type bundleHeader struct {
+	prereqs    []string
+	syncRefOID string
+	unknownCap bool
+}
+
+// parseBundleHeader reads a git bundle v2/v3 header up through its terminating
+// blank line, leaving br positioned at the first byte of the embedded packfile.
+func parseBundleHeader(bundle string, br *bufio.Reader) (bundleHeader, error) {
+	var h bundleHeader
+	for first := true; ; first = false {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			return bundleHeader{}, fmt.Errorf("read the header of bundle %s: %w", bundle, err)
+		}
+		line = strings.TrimSuffix(line, "\n")
+		if first {
+			switch line {
+			case "# v2 git bundle", "# v3 git bundle":
+			default:
+				if !strings.HasPrefix(line, "# v") || !strings.HasSuffix(line, " git bundle") {
+					return bundleHeader{}, fmt.Errorf("%s is not a git bundle", bundle)
+				}
+				h.unknownCap = true
+			}
+			continue
+		}
+		if line == "" {
+			return h, nil
+		}
+		if capLine, ok := strings.CutPrefix(line, "@"); ok {
+			if capLine != "object-format=sha1" && capLine != "object-format=sha256" {
+				h.unknownCap = true
+			}
+			continue
+		}
+		if rest, ok := strings.CutPrefix(line, "-"); ok {
+			oid, _, _ := strings.Cut(rest, " ")
+			if err := ValidateSHA(oid); err != nil {
+				return bundleHeader{}, fmt.Errorf("bundle %s: prerequisite %q: %w", bundle, oid, err)
+			}
+			h.prereqs = append(h.prereqs, oid)
+			continue
+		}
+		if id, ref, ok := strings.Cut(line, " "); ok && ref == SyncRef {
+			h.syncRefOID = id
+		}
+	}
+}
+
 // bundlePrerequisites is the commits a git bundle file says it builds on:
 // the "-<oid>" lines of its header.
 func bundlePrerequisites(bundle string) ([]string, error) {
@@ -1969,31 +2088,11 @@ func bundlePrerequisites(bundle string) ([]string, error) {
 		return nil, err
 	}
 	defer f.Close()
-	br := bufio.NewReader(f)
-	var prereqs []string
-	for first := true; ; first = false {
-		line, err := br.ReadString('\n')
-		if err != nil {
-			return nil, fmt.Errorf("read the header of bundle %s: %w", bundle, err)
-		}
-		line = strings.TrimSuffix(line, "\n")
-		if first {
-			if !strings.HasPrefix(line, "# v") || !strings.HasSuffix(line, " git bundle") {
-				return nil, fmt.Errorf("%s is not a git bundle", bundle)
-			}
-			continue
-		}
-		if line == "" {
-			return prereqs, nil
-		}
-		if rest, ok := strings.CutPrefix(line, "-"); ok {
-			oid, _, _ := strings.Cut(rest, " ")
-			if err := ValidateSHA(oid); err != nil {
-				return nil, fmt.Errorf("bundle %s: prerequisite %q: %w", bundle, oid, err)
-			}
-			prereqs = append(prereqs, oid)
-		}
+	h, err := parseBundleHeader(bundle, bufio.NewReader(f))
+	if err != nil {
+		return nil, err
 	}
+	return h.prereqs, nil
 }
 
 // deinitDropped removes the checkouts of submodules that commit no longer

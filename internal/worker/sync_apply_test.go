@@ -457,7 +457,7 @@ func TestSyncInterruptedMidApplyMarksWorkspaceFailedOnRestart(t *testing.T) {
 	binDir := t.TempDir()
 	wrapper := "#!/bin/sh\n" +
 		"case \" $* \" in\n" +
-		"  *\" fetch \"*|*\" unbundle \"*)\n" +
+		"  *\" fetch \"*|*\" unbundle \"*|*\" index-pack \"*)\n" +
 		"    if [ ! -f \"" + inApply + "\" ]; then\n" +
 		"      : > \"" + inApply + "\"\n" +
 		"      while [ ! -f \"" + releaseApply + "\" ]; do sleep 0.005; done\n" +
@@ -470,9 +470,10 @@ func TestSyncInterruptedMidApplyMarksWorkspaceFailedOnRestart(t *testing.T) {
 	}
 	units.setPathPrefix(binDir)
 
+	corruptBundle := "# v2 git bundle\n" + snapB.Commit + " " + gitops.SyncRef + "\n\nPACKcorrupt"
 	syncErrCh := make(chan error, 1)
 	go func() {
-		_, err := eng.Sync(t.Context(), hdrB, bytes.NewReader([]byte("corrupt top-level bundle\n")))
+		_, err := eng.Sync(t.Context(), hdrB, bytes.NewReader([]byte(corruptBundle)))
 		syncErrCh <- err
 	}()
 	eventuallyTrue(t, "sync B entered gitops.Apply", func() bool {

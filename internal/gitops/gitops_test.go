@@ -1508,3 +1508,47 @@ func TestSnapshotRefusesHiddenEditsWithSpacesAndUnicode(t *testing.T) {
 		t.Fatalf("error %q should include unquoted path %q", err.Error(), filepath.FromSlash(name))
 	}
 }
+
+func TestFetchBundleCommitDirectIndexPackValidation(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	git(t, dir, "init", "-q")
+	git(t, dir, "config", "user.name", "t")
+	git(t, dir, "config", "user.email", "t@t")
+	write(t, filepath.Join(dir, "a.txt"), "v1\n")
+	git(t, dir, "add", ".")
+	git(t, dir, "commit", "-q", "-m", "v1")
+	c1 := git(t, dir, "rev-parse", "HEAD")
+
+	g := Git{Dir: dir}
+	tmp := t.TempDir()
+
+	// 1. Not a git bundle.
+	notBundle := filepath.Join(tmp, "not.bundle")
+	write(t, notBundle, "hello world\n")
+	if err := fetchBundleCommit(t.Context(), g, notBundle, c1); err == nil {
+		t.Fatal("expected error for non-bundle file")
+	}
+
+	// 2. Valid header but missing SyncRef.
+	noSyncRef := filepath.Join(tmp, "nosyncref.bundle")
+	write(t, noSyncRef, "# v2 git bundle\n"+c1+" refs/heads/other\n\nPACK")
+	if err := fetchBundleCommit(t.Context(), g, noSyncRef, c1); err == nil || !strings.Contains(err.Error(), SyncRef) {
+		t.Fatalf("expected missing %s error, got %v", SyncRef, err)
+	}
+
+	// 3. Valid header with SyncRef but invalid packfile magic.
+	badPack := filepath.Join(tmp, "badpack.bundle")
+	write(t, badPack, "# v2 git bundle\n-"+c1+"\n"+c1+" "+SyncRef+"\n\nNOTAPACK")
+	if err := fetchBundleCommit(t.Context(), g, badPack, c1); err == nil || !strings.Contains(err.Error(), "packfile") {
+		t.Fatalf("expected invalid packfile error, got %v", err)
+	}
+
+	// 4. Prerequisite that is a blob (not a commit) must be rejected.
+	blobOID := git(t, dir, "rev-parse", "HEAD:a.txt")
+	blobPrereq := filepath.Join(tmp, "blobprereq.bundle")
+	write(t, blobPrereq, "# v2 git bundle\n-"+blobOID+"\n"+c1+" "+SyncRef+"\n\nPACK")
+	if err := fetchBundleCommit(t.Context(), g, blobPrereq, c1); err == nil || !strings.Contains(err.Error(), "prerequisite") {
+		t.Fatalf("expected prerequisite error for blob OID, got %v", err)
+	}
+}

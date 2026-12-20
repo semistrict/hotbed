@@ -1351,7 +1351,7 @@ func TestFailedReleasePreservesSyncMetadata(t *testing.T) {
 	binDir := t.TempDir()
 	wrapper := "#!/bin/sh\n" +
 		"case \" $* \" in\n" +
-		"  *\" fetch \"*|*\" unbundle \"*)\n" +
+		"  *\" fetch \"*|*\" unbundle \"*|*\" index-pack \"*)\n" +
 		"    if [ ! -f \"" + inApply + "\" ]; then\n" +
 		"      : > \"" + inApply + "\"\n" +
 		"      while [ ! -f \"" + releaseApply + "\" ]; do sleep 0.005; done\n" +
