@@ -542,7 +542,33 @@ describe("CommandDO per-command SQLite storage via typed Workers RPC", () => {
 
 		const status = await rowsReadBy(stub, (cmd) => cmd.outputStatus());
 		expect(status.result).toEqual({ eof: false, hasOutput: true });
-		expect(status.rowsRead).toBeLessThan(4);
+		expect(status.rowsRead).toBe(0);
+
+		// Polling at the current tail with no new bytes reads zero SQLite rows.
+		const endOffset = (count + 1) * 10;
+		const atTail = await rowsReadBy(stub, (cmd) => cmd.readOutputChunks(endOffset));
+		expect(atTail.result).toEqual({ chunks: [], eof: false, hasOutput: true, hasMore: false });
+		expect(atTail.rowsRead).toBe(0);
+
+		// Appending a new chunk updates cachedEnd immediately and stays zero-read on warm metadata.
+		const nextAppend = await rowsReadBy(stub, (cmd) =>
+			cmd.appendOutputChunks({ chunks: [chunk(count + 1)], eof: true }),
+		);
+		expect(nextAppend.result.ackedOffset).toBe((count + 2) * 10);
+		expect(nextAppend.rowsRead).toBeLessThanOrEqual(2);
+
+		const newTail = await rowsReadBy(stub, (cmd) => cmd.readOutputChunks(endOffset));
+		expect(newTail.result.chunks.map((c) => c.offset)).toEqual([endOffset]);
+		expect(newTail.result.eof).toBe(true);
+
+		const pastEof = await rowsReadBy(stub, (cmd) => cmd.readOutputChunks((count + 2) * 10));
+		expect(pastEof.result).toEqual({ chunks: [], eof: true, hasOutput: true, hasMore: false });
+		expect(pastEof.rowsRead).toBe(0);
+
+		// clear() wipes cached state so subsequent reads see an empty DO.
+		await stub.clear();
+		expect(await stub.outputStatus()).toEqual({ eof: false, hasOutput: false });
+		expect(await stub.readOutputChunks(0)).toEqual({ chunks: [], eof: false, hasOutput: false });
 	});
 
 	it("reads from any offset what lies past it, and claims EOF only for a read that reached the end", async () => {
@@ -579,7 +605,7 @@ describe("CommandDO per-command SQLite storage via typed Workers RPC", () => {
 		const testEnv = env as unknown as ControllerEnv;
 		const stub = testEnv.COMMAND.getByName(commandDoName("cluster-test", "cmd-overlapping"));
 		await stub.appendOutputChunks({ chunks: [], eof: false });
-		await runInDurableObject(stub, (_instance: CommandDO, state) => {
+		await runInDurableObject(stub, (instance: CommandDO, state) => {
 			const bytes = (n: number, c: string) => new TextEncoder().encode(c.repeat(n));
 			state.storage.sql.exec("DELETE FROM command_meta WHERE key = 'output_contiguous'");
 			state.storage.sql.exec(
@@ -587,6 +613,7 @@ describe("CommandDO per-command SQLite storage via typed Workers RPC", () => {
 				bytes(100, "a"),
 				bytes(20, "b"),
 			);
+			instance.resetCacheForTest();
 		});
 		const read = await stub.readOutputChunks(70);
 		expect(read.chunks.map((c) => [c.offset, c.nextOffset])).toEqual([[0, 100]]);
@@ -611,7 +638,7 @@ describe("CommandDO per-command SQLite storage via typed Workers RPC", () => {
 		const testEnv = env as unknown as ControllerEnv;
 		const stub = testEnv.COMMAND.getByName(commandDoName("cluster-test", "cmd-unmarked"));
 		await stub.appendOutputChunks({ chunks: [], eof: false });
-		await runInDurableObject(stub, (_instance: CommandDO, state) => {
+		await runInDurableObject(stub, (instance: CommandDO, state) => {
 			for (let i = 0; i < 1000; i++) {
 				state.storage.sql.exec(
 					"INSERT INTO command_output_chunks (offset, next_offset, received_at, data) VALUES (?, ?, 1, ?)",
@@ -621,6 +648,7 @@ describe("CommandDO per-command SQLite storage via typed Workers RPC", () => {
 				);
 			}
 			state.storage.sql.exec("DELETE FROM command_meta WHERE key = 'output_contiguous'");
+			instance.resetCacheForTest();
 		});
 		const first = await rowsReadBy(stub, (cmd) => cmd.readOutputChunks(3998));
 		expect(first.result.chunks.map((c) => c.offset)).toEqual([3996]);
@@ -702,8 +730,9 @@ describe("CommandDO per-command SQLite storage via typed Workers RPC", () => {
 		expect(await counts()).toEqual({ kept: 3 * mib, actual: 3 * mib });
 
 		// A log stored before the count was kept is counted once.
-		await runInDurableObject(stub, (_instance: CommandDO, state) => {
+		await runInDurableObject(stub, (instance: CommandDO, state) => {
 			state.storage.sql.exec("DELETE FROM command_meta WHERE key = 'output_bytes'");
+			instance.resetCacheForTest();
 		});
 		await stub.appendOutputChunks({ chunks: [chunkAt(3)], eof: false });
 		expect(await counts()).toEqual({ kept: 4 * mib, actual: 4 * mib });

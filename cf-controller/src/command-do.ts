@@ -40,6 +40,7 @@ const MAX_COMMAND_SAMPLES = 32;
  * the next hour rewriting the expiry and its alarm.
  */
 const EXPIRY_SLACK_MS = 3600_000;
+const TEXT_ENCODER = new TextEncoder();
 
 export interface StoredOutputLog {
 	tail: number;
@@ -133,7 +134,13 @@ function createSchema(sql: SqlStorage): void {
 export class CommandDO extends DurableObject<Env> {
 	private schemaReady = false;
 	private readonly existingTables = new Set<string>();
+	/** command_meta as last read or written (null caches absence when table exists). */
+	private readonly metaCache = new Map<string, string | null>();
 	private cachedExpiresAt = 0;
+	/** Highest stored next_offset in command_output_chunks, once known. */
+	private cachedEnd: number | null = null;
+	/** Whether command_output_chunks holds at least one row, once known. */
+	private hasOutputChunks: boolean | null = null;
 	/** Bumped whenever stored output chunks or output_eof change. */
 	private outputVersion = 0;
 	/** Memoized getOutputLines() answer while outputVersion is unchanged. */
@@ -172,30 +179,56 @@ export class CommandDO extends DurableObject<Env> {
 		return false;
 	}
 
-	private async deleteAll(): Promise<void> {
-		await this.ctx.storage.deleteAll();
+	private resetCache(): void {
 		this.schemaReady = false;
 		this.existingTables.clear();
+		this.metaCache.clear();
 		this.cachedExpiresAt = 0;
+		this.cachedEnd = null;
+		this.hasOutputChunks = null;
 		this.outputVersion++;
 		this.outputLinesMemo = null;
 	}
 
+	/**
+	 * Runs fn in a SQLite transaction. One that fails is rolled back, and with
+	 * it what this instance remembers of what it wrote.
+	 */
+	private transaction(fn: () => void): void {
+		try {
+			this.ctx.storage.transactionSync(fn);
+		} catch (err) {
+			this.resetCache();
+			throw err;
+		}
+	}
+
+	private async deleteAll(): Promise<void> {
+		await this.ctx.storage.deleteAll();
+		this.resetCache();
+	}
+
 	private getMeta(key: string): string | null {
+		const cached = this.metaCache.get(key);
+		if (cached !== undefined) return cached;
 		if (!this.hasTable("command_meta")) return null;
 		const rows = this.ctx.storage.sql
 			.exec("SELECT value FROM command_meta WHERE key = ?", key)
 			.toArray();
-		return rows.length > 0 ? str(rows[0].value) : null;
+		const value = rows.length > 0 ? str(rows[0].value) : null;
+		this.metaCache.set(key, value);
+		return value;
 	}
 
 	private setMeta(key: string, value: string): void {
+		if (this.metaCache.get(key) === value) return;
 		this.sql.exec(
 			`INSERT INTO command_meta (key, value) VALUES (?, ?)
 			 ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
 			key,
 			value,
 		);
+		this.metaCache.set(key, value);
 	}
 
 	private async scheduleExpiry(nowMs: number, ttlMs = KEEP_HISTORY_MS): Promise<void> {
@@ -221,7 +254,13 @@ export class CommandDO extends DurableObject<Env> {
 	async expireNowForTest(): Promise<void> {
 		const past = Date.now() - 1000;
 		this.setMeta("expires_at", String(past));
+		this.cachedExpiresAt = 0;
 		await this.ctx.storage.setAlarm(past);
+	}
+
+	/** Simulates DO hibernation/cold start in tests that mutate SQLite directly. */
+	resetCacheForTest(): void {
+		this.resetCache();
 	}
 
 	async saveProfile(params: {
@@ -300,7 +339,7 @@ export class CommandDO extends DurableObject<Env> {
 		nowMs?: number;
 	}): Promise<void> {
 		const maxSamples = params.maxSamples ?? MAX_COMMAND_SAMPLES;
-		this.ctx.storage.transactionSync(() => {
+		this.transaction(() => {
 			this.sql.exec(
 				`INSERT INTO command_samples (seq, node_id, created_at, meta, doc) VALUES (?, ?, ?, ?, ?)
 				 ON CONFLICT (seq) DO UPDATE SET node_id = excluded.node_id, created_at = excluded.created_at, meta = excluded.meta, doc = excluded.doc`,
@@ -373,7 +412,7 @@ export class CommandDO extends DurableObject<Env> {
 		const nowMs = params.nowMs ?? Date.now();
 		let ackedOffset = 0;
 		let outputChanged = false;
-		this.ctx.storage.transactionSync(() => {
+		this.transaction(() => {
 			// The log is kept as bytes, pushed in order: of each chunk only
 			// what lies past the end already stored is new. A push stored
 			// whose answer was lost is pushed again from the same offset,
@@ -384,7 +423,7 @@ export class CommandDO extends DurableObject<Env> {
 			const sql = this.sql;
 			let contig = this.getMeta("output_contiguous");
 			if (contig === null) {
-				if (sql.exec("SELECT 1 FROM command_output_chunks LIMIT 1").toArray().length === 0) {
+				if (!this.hasAnyOutputChunk()) {
 					this.setMeta("output_contiguous", "1");
 					contig = "1";
 				}
@@ -400,6 +439,7 @@ export class CommandDO extends DurableObject<Env> {
 								.one().total,
 						);
 			let insertedAny = false;
+			let endUnknown = false;
 			for (const c of params.chunks) {
 				if (c.offset < 0 || c.nextOffset < c.offset) continue;
 				if (c.data.byteLength === 0 && c.nextOffset === c.offset) continue;
@@ -424,9 +464,13 @@ export class CommandDO extends DurableObject<Env> {
 				if (inserted > 0) {
 					bytes += data.byteLength;
 					insertedAny = true;
+					this.hasOutputChunks = true;
+				} else {
+					endUnknown = true;
 				}
 				end = c.nextOffset;
 			}
+			this.cachedEnd = endUnknown ? null : end;
 			let eofChanged = false;
 			if (params.eof && this.getMeta("output_eof") !== "1") {
 				this.setMeta("output_eof", "1");
@@ -485,16 +529,35 @@ export class CommandDO extends DurableObject<Env> {
 		return !overlaps;
 	}
 
+	private hasAnyOutputChunk(): boolean {
+		if (this.hasOutputChunks !== null) return this.hasOutputChunks;
+		if (!this.hasTable("command_output_chunks")) return false;
+		const anyRow =
+			this.ctx.storage.sql.exec("SELECT 1 FROM command_output_chunks LIMIT 1").toArray().length > 0;
+		this.hasOutputChunks = anyRow;
+		return anyRow;
+	}
+
 	/** Where the stored output ends: the offset the next pushed byte has. */
-	private storedOutputEnd(contiguous = this.contiguous()): number {
-		const rows = contiguous
+	private storedOutputEnd(contiguous?: boolean): number {
+		if (this.cachedEnd !== null) return this.cachedEnd;
+		if (!this.hasTable("command_output_chunks")) return 0;
+		const isContig = contiguous ?? this.contiguous();
+		const rows = isContig
 			? this.ctx.storage.sql
 					.exec("SELECT next_offset AS end FROM command_output_chunks ORDER BY offset DESC LIMIT 1")
 					.toArray()
 			: this.ctx.storage.sql
 					.exec("SELECT MAX(next_offset) AS end FROM command_output_chunks")
 					.toArray();
-		return rows.length > 0 ? num(rows[0].end) : 0;
+		const end = rows.length > 0 ? num(rows[0].end) : 0;
+		this.cachedEnd = end;
+		if (end > 0) {
+			this.hasOutputChunks = true;
+		} else if (isContig && rows.length === 0) {
+			this.hasOutputChunks = false;
+		}
+		return end;
 	}
 
 	/** Drops the log's middle for a marker; returns the bytes left stored. */
@@ -537,7 +600,7 @@ export class CommandDO extends DurableObject<Env> {
 			dropFromOffset,
 			dropToOffset,
 		);
-		const marker = new TextEncoder().encode(
+		const marker = TEXT_ENCODER.encode(
 			`\n[hotbed: ${droppedBytes} bytes dropped here (output cap)]\n`,
 		);
 		this.sql.exec(
@@ -556,9 +619,7 @@ export class CommandDO extends DurableObject<Env> {
 		if (!this.hasTable("command_output_chunks")) return { eof: false, hasOutput: false };
 		const eof = this.getMeta("output_eof") === "1";
 		if (eof) return { eof: true, hasOutput: true };
-		const anyRow =
-			this.ctx.storage.sql.exec("SELECT 1 FROM command_output_chunks LIMIT 1").toArray().length > 0;
-		return { eof: false, hasOutput: anyRow };
+		return { eof: false, hasOutput: this.hasAnyOutputChunk() };
 	}
 
 	/**
@@ -570,10 +631,14 @@ export class CommandDO extends DurableObject<Env> {
 	readOutputChunks(afterOffset = 0, maxBytes = 0): CommandOutputStreamRead {
 		const { eof, hasOutput } = this.outputStatus();
 		if (!hasOutput) return { chunks: [], eof: false, hasOutput: false };
+		if (this.cachedEnd !== null && afterOffset >= this.cachedEnd) {
+			return { chunks: [], eof, hasOutput: true, hasMore: false };
+		}
 		// From the chunk holding afterOffset (the last starting at or before
 		// it), else the first after it. The cursor reads rows as the loop
 		// asks: stopping at maxBytes leaves the rest of the log unread.
-		const rows = this.contiguous()
+		const isContig = this.contiguous();
+		const rows = isContig
 			? this.ctx.storage.sql.exec(
 					`SELECT offset, next_offset, received_at, data FROM command_output_chunks
 					 WHERE offset >= COALESCE(
@@ -621,6 +686,9 @@ export class CommandDO extends DurableObject<Env> {
 				const hasMore = eof || hitRpcCap ? rows.next().done !== true : true;
 				return { chunks, eof: eof && !hasMore, hasOutput: true, hasMore };
 			}
+		}
+		if (chunks.length > 0 && isContig) {
+			this.cachedEnd = chunks[chunks.length - 1]!.nextOffset;
 		}
 		return { chunks, eof, hasOutput: true, hasMore: false };
 	}

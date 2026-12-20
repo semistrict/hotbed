@@ -212,6 +212,7 @@ function createSchema(sql: SqlStorage): void {
  */
 export class WorkerDO extends DurableObject<Env> {
 	private schemaReady = false;
+	private readonly existingTables = new Set<string>();
 	private insertsSincePrune = 0;
 	private alarmScheduledUntil = 0;
 	/**
@@ -248,11 +249,15 @@ export class WorkerDO extends DurableObject<Env> {
 	}
 
 	private hasTable(name: string): boolean {
-		if (this.schemaReady) return true;
+		if (this.schemaReady || this.existingTables.has(name)) return true;
 		const rows = this.ctx.storage.sql
 			.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", name)
 			.toArray();
-		return rows.length > 0;
+		if (rows.length > 0) {
+			this.existingTables.add(name);
+			return true;
+		}
+		return false;
 	}
 
 	private getMeta(key: string): string | null {
@@ -289,6 +294,7 @@ export class WorkerDO extends DurableObject<Env> {
 		} catch (err) {
 			// The rollback may have taken the schema the first write created.
 			this.schemaReady = false;
+			this.existingTables.clear();
 			this.metaSeen.clear();
 			this.samples = null;
 			this.cockpitMemo = null;
@@ -305,6 +311,7 @@ export class WorkerDO extends DurableObject<Env> {
 	private async deleteAll(): Promise<void> {
 		await this.ctx.storage.deleteAll();
 		this.schemaReady = false;
+		this.existingTables.clear();
 		this.metaSeen.clear();
 		this.samples = null;
 		this.cockpitMemo = null;
@@ -403,6 +410,16 @@ export class WorkerDO extends DurableObject<Env> {
 		};
 	}
 
+	private cachedLogSummary(nowMs: number): WorkerLogSummaryDTO {
+		const key = `${this.logsVersion}:${Math.floor(nowMs / 60_000)}`;
+		if (this.logSummaryMemo?.key === key) {
+			return { ...this.logSummaryMemo.value };
+		}
+		const value = this.readLogSummary(nowMs);
+		this.logSummaryMemo = { key, value };
+		return { ...value };
+	}
+
 	async appendLogs(params: {
 		nodeId: string;
 		host: string;
@@ -412,6 +429,7 @@ export class WorkerDO extends DurableObject<Env> {
 	}): Promise<{ ackedSeq: number }> {
 		const nowMs = params.nowMs ?? Date.now();
 		let ackedSeq = 0;
+		let logsChanged = false;
 		this.transaction(() => {
 			if (params.nodeId) this.setMeta("node_id", params.nodeId);
 			if (params.host) this.setMeta("hostname", params.host);
@@ -419,24 +437,35 @@ export class WorkerDO extends DurableObject<Env> {
 				this.setMeta("has_streamed_logs", "1");
 				this.setMeta(META_INFO_LOG_COUNT_UPPER, "0");
 				this.setMeta(META_OTHER_LOG_COUNT_UPPER, "0");
+				logsChanged = true;
 			}
 			let batchInfo = 0;
 			let batchOther = 0;
 			for (const e of params.entries) {
 				const at = e.at > 0 ? e.at : nowMs;
-				this.sql.exec(
-					`INSERT OR IGNORE INTO worker_logs (at, level, msg, attrs_json, source_loc, epoch, seq)
-					 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-					at,
-					e.level,
-					e.msg,
-					e.attrsJson,
-					e.sourceLoc,
-					params.epoch,
-					e.seq,
-				);
-				if (e.level === DaemonLogLevel.INFO) batchInfo++;
-				else batchOther++;
+				// Use RETURNING 1 rather than rowsWritten: worker_logs has AUTOINCREMENT,
+				// so SQLite updates sqlite_sequence even when INSERT OR IGNORE skips a
+				// duplicate on worker_logs_epoch_seq.
+				const inserted =
+					this.sql
+						.exec(
+							`INSERT OR IGNORE INTO worker_logs (at, level, msg, attrs_json, source_loc, epoch, seq)
+							 VALUES (?, ?, ?, ?, ?, ?, ?)
+							 RETURNING 1`,
+							at,
+							e.level,
+							e.msg,
+							e.attrsJson,
+							e.sourceLoc,
+							params.epoch,
+							e.seq,
+						)
+						.toArray().length > 0;
+				if (inserted) {
+					if (e.level === DaemonLogLevel.INFO) batchInfo++;
+					else batchOther++;
+					logsChanged = true;
+				}
 				if (e.seq > ackedSeq) ackedSeq = e.seq;
 			}
 			this.bumpLogCountUpper(META_INFO_LOG_COUNT_UPPER, batchInfo);
@@ -452,13 +481,15 @@ export class WorkerDO extends DurableObject<Env> {
 					.one();
 				ackedSeq = num(row.s);
 			}
-			this.insertsSincePrune += params.entries.length;
+			const insertedCount = batchInfo + batchOther;
+			this.insertsSincePrune += insertedCount;
 			if (this.insertsSincePrune >= 2000) {
 				this.insertsSincePrune = 0;
 				this.pruneLogsLocked(nowMs);
+				logsChanged = true;
 			}
 		});
-		if (params.entries.length > 0) {
+		if (logsChanged) {
 			this.logsVersion++;
 			this.logSummaryMemo = null;
 			this.cockpitMemo = null;
@@ -477,7 +508,7 @@ export class WorkerDO extends DurableObject<Env> {
 		nowMs?: number;
 	}): WorkerLogQueryResultDTO {
 		const nowMs = params.nowMs ?? Date.now();
-		const summary = this.readLogSummary(nowMs);
+		const summary = this.cachedLogSummary(nowMs);
 		if (!summary.hasStreamedLogs || !this.hasTable("worker_logs")) {
 			return { hasStreamedLogs: false, entries: [], summary, truncated: false };
 		}
@@ -564,14 +595,7 @@ export class WorkerDO extends DurableObject<Env> {
 			this.eventsMemo = { key: eventsKey, value: events };
 		}
 
-		const logSummaryKey = `${this.logsVersion}:${Math.floor(params.nowMs / 60_000)}`;
-		let logSummary: WorkerLogSummaryDTO;
-		if (this.logSummaryMemo?.key === logSummaryKey) {
-			logSummary = this.logSummaryMemo.value;
-		} else {
-			logSummary = this.readLogSummary(params.nowMs);
-			this.logSummaryMemo = { key: logSummaryKey, value: logSummary };
-		}
+		const logSummary = this.cachedLogSummary(params.nowMs);
 
 		const value: WorkerCockpitDTO = {
 			series: nodeSeries(this.samplesSince(params.nowMs - 24 * 3600_000), params.nowMs),

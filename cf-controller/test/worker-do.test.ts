@@ -665,5 +665,67 @@ describe("WorkerDO per-org / per-worker SQLite storage", () => {
 		const afterLogs = await stub.cockpit({ nowMs: now + 2000, eventLimit: 20 });
 		expect(afterLogs.logSummary.warns24h).toBe(20);
 		expect(afterLogs.logSummary.errors24h).toBe(20);
+
+		// 4. queryLogs() reuses the shared logSummaryMemo (same minute, no new logs)
+		//    so repeated queries only read the matching log rows and skip summary counts.
+		const repeatedWarnOnly = await rowsReadBy(stub, (w) =>
+			w.queryLogs({
+				level: DaemonLogLevel.ERROR,
+				includeInfo: false,
+				query: "",
+				fromMs: 0,
+				toMs: 0,
+				limit: 2,
+				nowMs: now + 2000,
+			}),
+		);
+		expect(repeatedWarnOnly.result.entries).toHaveLength(2);
+		expect(repeatedWarnOnly.result.summary.warns24h).toBe(20);
+		expect(repeatedWarnOnly.result.summary.errors24h).toBe(20);
+		// Only 3 index/table rows for LIMIT 2 + 1; zero rows for summary counts.
+		expect(repeatedWarnOnly.rowsRead).toBeLessThanOrEqual(8);
+
+		// Duplicate retry of already-stored logs must not bust cockpit/logSummary memos.
+		await stub.appendLogs({
+			nodeId: "node-opt",
+			host: "h",
+			epoch: "ep-1",
+			entries: mixed,
+			nowMs: now + 2000,
+		});
+		const afterDupRetry = await rowsReadBy(stub, (w) =>
+			w.cockpit({ nowMs: now + 2000, eventLimit: 20 }),
+		);
+		expect(afterDupRetry.rowsRead).toBe(0);
+
+		// First empty appendLogs on a fresh WorkerDO must flip cached hasStreamedLogs immediately.
+		const freshStub = testEnv.WORKER.getByName(workerDoName("cluster-opt", "node-empty-stream"));
+		const beforeStream = await freshStub.queryLogs({
+			level: DaemonLogLevel.UNSPECIFIED,
+			includeInfo: false,
+			query: "",
+			fromMs: 0,
+			toMs: 0,
+			limit: 10,
+			nowMs: now,
+		});
+		expect(beforeStream.hasStreamedLogs).toBe(false);
+		await freshStub.appendLogs({
+			nodeId: "node-empty-stream",
+			host: "h",
+			epoch: "ep-1",
+			entries: [],
+			nowMs: now,
+		});
+		const afterEmptyStream = await freshStub.queryLogs({
+			level: DaemonLogLevel.UNSPECIFIED,
+			includeInfo: false,
+			query: "",
+			fromMs: 0,
+			toMs: 0,
+			limit: 10,
+			nowMs: now,
+		});
+		expect(afterEmptyStream.hasStreamedLogs).toBe(true);
 	});
 });
