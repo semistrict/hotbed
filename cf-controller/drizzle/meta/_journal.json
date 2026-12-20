@@ -435,6 +435,13 @@
 			"when": 1797769762056,
 			"tag": "0061_ambitious_la_nuit",
 			"breakpoints": true
+		},
+		{
+			"idx": 62,
+			"version": "6",
+			"when": 1797771561001,
+			"tag": "0062_supreme_maverick",
+			"breakpoints": true
 		}
 	]
 }

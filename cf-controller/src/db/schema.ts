@@ -1010,6 +1010,7 @@ export const ciRuns = sqliteTable(
 		createdAt: integer("created_at").notNull(),
 	},
 	(t) => [
+		index("ci_runs_created").on(t.createdAt),
 		index("ci_runs_project_created").on(t.project, t.createdAt),
 		index("ci_runs_status").on(t.status),
 		index("ci_runs_project_sha")

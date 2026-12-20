@@ -154,6 +154,7 @@ describe("ControllerStore SQLite query plans and batched review counts", () => {
 					"hotbed",
 					"build",
 				),
+				listRunsAll: planOf("SELECT id FROM ci_runs ORDER BY created_at DESC LIMIT 50"),
 			};
 		});
 
@@ -181,6 +182,8 @@ describe("ControllerStore SQLite query plans and batched review counts", () => {
 		expect(plans.recentCompletedRunDurations).not.toContain("TEMP B-TREE");
 		expect(plans.recentCompletedJobCommandIds).toContain("ci_jobs_key_completed_ended");
 		expect(plans.recentCompletedJobCommandIds).not.toContain("TEMP B-TREE");
+		expect(plans.listRunsAll).toContain("ci_runs_created");
+		expect(plans.listRunsAll).not.toContain("TEMP B-TREE");
 	});
 
 	it("ReviewStore.list batched counts match ReviewStore.get across single- and multi-reviewer reviews", async () => {
@@ -362,5 +365,131 @@ describe("ControllerStore SQLite query plans and batched review counts", () => {
 			responses: 0,
 			reviewerFindings: [1, 1],
 		});
+	});
+
+	it("CIStore caches duration samples with rollback invalidation and aggregates listRunJobCounts in SQL", async () => {
+		const res = await runInDurableObject(
+			(env as unknown as ControllerEnv).CONTROLLER.getByName("ci-store-cache-test"),
+			(instance, state) => {
+				const store = (instance as unknown as { store: ControllerStore }).store;
+				const mkRun = (id: string, createdAt: number, durationMs: number) => {
+					store.ci.insertRun({
+						id,
+						project: "hotbed",
+						repo: "hotbed",
+						workflowName: "CI",
+						workflowFile: ".github/workflows/ci.yml",
+						workflowYaml: "name: CI\n",
+						ref: "refs/heads/main",
+						sha: "a".repeat(40),
+						event: "push",
+						actor: "ramon",
+						status: "completed",
+						conclusion: "success",
+						startedAt: createdAt,
+						endedAt: createdAt + durationMs,
+						durationMs,
+						createdAt,
+					});
+				};
+				mkRun("ci-r1", 1000, 10_000);
+				mkRun("ci-r2", 2000, 20_000);
+				store.ci.upsertJob({
+					id: "ci-r1/test",
+					runId: "ci-r1",
+					jobKey: "test",
+					name: "test",
+					status: "completed",
+					conclusion: "success",
+					durationMs: 9_000,
+				});
+				store.ci.upsertJob({
+					id: "ci-r1/lint",
+					runId: "ci-r1",
+					jobKey: "lint",
+					name: "lint",
+					status: "completed",
+					conclusion: "skipped",
+					durationMs: 0,
+				});
+				store.ci.upsertJob({
+					id: "ci-r2/test",
+					runId: "ci-r2",
+					jobKey: "test",
+					name: "test",
+					status: "completed",
+					conclusion: "failure",
+					reusedFromJobId: "ci-r1/test",
+					durationMs: 18_000,
+				});
+
+				// Warm caches
+				const runs1 = store.ci.recentCompletedRunDurations("hotbed", "CI");
+				const jobs1 = store.ci.recentCompletedJobDurations("hotbed", "CI");
+
+				// Repeat calls (including excludeRunId) must hit cache with 0 SQLite rows read.
+				let rowsRead = 0;
+				const origExec = state.storage.sql.exec.bind(state.storage.sql);
+				state.storage.sql.exec = ((query: string, ...bindings: unknown[]) => {
+					const cur = origExec(query, ...bindings);
+					rowsRead += cur.rowsRead;
+					return cur;
+				}) as typeof state.storage.sql.exec;
+				const runsExcluded = store.ci.recentCompletedRunDurations("hotbed", "CI", "ci-r2");
+				const jobsExcluded = store.ci.recentCompletedJobDurations("hotbed", "CI", "ci-r2");
+				state.storage.sql.exec = origExec;
+
+				// Rollback invalidates cache cleanly
+				try {
+					store.kernel.tx(() => {
+						mkRun("ci-r3", 3000, 30_000);
+						expect(store.ci.recentCompletedRunDurations("hotbed", "CI").length).toBe(3);
+						throw new Error("rollback");
+					});
+				} catch {
+					// expected
+				}
+				const runsAfterRollback = store.ci.recentCompletedRunDurations("hotbed", "CI");
+				const counts = store.ci.listRunJobCounts(["ci-r1", "ci-r2", "ci-missing"]);
+				const batch = store.ci.getRunsBatch(["ci-r1", "ci-r2", "ci-missing"]);
+				return {
+					runs1,
+					jobs1,
+					rowsRead,
+					runsExcluded,
+					jobsExcluded,
+					runsAfterRollbackCount: runsAfterRollback.length,
+					c1: counts.get("ci-r1"),
+					c2: counts.get("ci-r2"),
+					cMissing: counts.has("ci-missing"),
+					batchIds: [...batch.keys()].sort(),
+				};
+			},
+		);
+
+		expect(res.rowsRead).toBe(0);
+		expect(res.runs1.map((r) => r.durationMs)).toEqual([20_000, 10_000]);
+		expect(res.runsExcluded.map((r) => r.durationMs)).toEqual([10_000]);
+		expect(res.jobs1.map((j) => j.durationMs)).toEqual([18_000, 9_000]);
+		expect(res.jobsExcluded.map((j) => j.durationMs)).toEqual([9_000]);
+		expect(res.runsAfterRollbackCount).toBe(2);
+		expect(res.c1).toEqual({
+			total: 2,
+			completed: 2,
+			running: 0,
+			failed: 0,
+			reused: 0,
+			skipped: 1,
+		});
+		expect(res.c2).toEqual({
+			total: 1,
+			completed: 1,
+			running: 0,
+			failed: 1,
+			reused: 1,
+			skipped: 0,
+		});
+		expect(res.cMissing).toBe(false);
+		expect(res.batchIds).toEqual(["ci-r1", "ci-r2"]);
 	});
 });

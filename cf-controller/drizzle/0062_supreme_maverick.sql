@@ -1,0 +1,1 @@
+CREATE INDEX `ci_runs_created` ON `ci_runs` (`created_at`);

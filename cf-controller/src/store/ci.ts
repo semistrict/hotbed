@@ -4,7 +4,7 @@ import {
 	type CIFailureBridgeNotice,
 } from "../gen/hotbed/v1/hotbed_pb.ts";
 import { num, str } from "../sql-values.ts";
-import { desc, eq, lte, gt, and, asc, inArray, ne, like, or, sql } from "drizzle-orm";
+import { desc, eq, lte, gt, and, asc, inArray, like, or, sql } from "drizzle-orm";
 import {
 	ciAttempts,
 	ciBlobs,
@@ -43,13 +43,34 @@ export class CIStore {
 	private hasRunningRunCache: boolean | null = null;
 	private earliestWorkflowNextAtCache: number | null | undefined = undefined;
 	private earliestDueReportCache: number | null | undefined = undefined;
+	private readonly runDurationsCache = new Map<
+		string,
+		{ limit: number; rows: Array<{ id: string; conclusion: string; durationMs: number }> }
+	>();
+	private readonly jobDurationsCache = new Map<
+		string,
+		{
+			runLimit: number;
+			runs: Array<{
+				runId: string;
+				jobs: Array<{ jobKey: string; name: string; conclusion: string; durationMs: number }>;
+			}>;
+		}
+	>();
 
 	constructor(private readonly sql: SqlKernel) {
 		this.sql.onRollback(() => {
 			this.hasRunningRunCache = null;
 			this.earliestWorkflowNextAtCache = undefined;
 			this.earliestDueReportCache = undefined;
+			this.runDurationsCache.clear();
+			this.jobDurationsCache.clear();
 		});
+	}
+
+	private clearDurationCaches(): void {
+		this.runDurationsCache.clear();
+		this.jobDurationsCache.clear();
 	}
 
 	// Live completions, a run just adopted by a PR, or a bounded replay on reconnect.
@@ -175,6 +196,7 @@ export class CIStore {
 			this.sql.db.insert(ciRuns).values(row).run();
 		} finally {
 			this.hasRunningRunCache = null;
+			if (row.status === "completed") this.clearDurationCaches();
 		}
 	}
 
@@ -184,6 +206,13 @@ export class CIStore {
 		} finally {
 			if ("status" in patch) {
 				this.hasRunningRunCache = null;
+			}
+			if (
+				patch.status === "completed" ||
+				patch.durationMs !== undefined ||
+				patch.conclusion !== undefined
+			) {
+				this.clearDurationCaches();
 			}
 		}
 	}
@@ -196,6 +225,22 @@ export class CIStore {
 
 	tryGetRun(id: string): CIRunRow | undefined {
 		return this.sql.db.select().from(ciRuns).where(eq(ciRuns.id, id)).get();
+	}
+
+	getRunsBatch(ids: string[]): Map<string, CIRunRow> {
+		const out = new Map<string, CIRunRow>();
+		if (ids.length === 0) return out;
+		const unique = [...new Set(ids.filter(Boolean))];
+		for (const chunk of idChunks(unique)) {
+			for (const row of this.sql.db
+				.select()
+				.from(ciRuns)
+				.where(inArray(ciRuns.id, chunk.ids))
+				.all()) {
+				out.set(row.id, row);
+			}
+		}
+		return out;
 	}
 
 	listRuns(project: string, limit = 50, shaFilter = ""): CIRunRow[] {
@@ -281,10 +326,20 @@ export class CIStore {
 				},
 			})
 			.run();
+		if (row.status === "completed" || (row.durationMs ?? 0) > 0) {
+			this.jobDurationsCache.clear();
+		}
 	}
 
 	updateJob(id: string, patch: Partial<typeof ciJobs.$inferInsert>): void {
 		this.sql.db.update(ciJobs).set(patch).where(eq(ciJobs.id, id)).run();
+		if (
+			patch.status === "completed" ||
+			patch.durationMs !== undefined ||
+			patch.conclusion !== undefined
+		) {
+			this.jobDurationsCache.clear();
+		}
 		if (patch.status !== "completed") return;
 		const job = this.getJob(id);
 		if (job.mergeGroup || job.reusedFromJobId || job.conclusion === "skipped") return;
@@ -320,6 +375,7 @@ export class CIStore {
 
 	deleteJob(id: string): void {
 		this.sql.db.delete(ciJobs).where(eq(ciJobs.id, id)).run();
+		this.jobDurationsCache.clear();
 	}
 
 	getJob(id: string): CIJobRow {
@@ -367,6 +423,7 @@ export class CIStore {
 			.toArray().length;
 		if (updated > 0) {
 			this.hasRunningRunCache = null;
+			this.clearDurationCaches();
 		}
 		return updated;
 	}
@@ -395,28 +452,28 @@ export class CIStore {
 		>();
 		if (runIds.length === 0) return out;
 		for (const chunk of idChunks(runIds)) {
-			const rows = this.sql.db
-				.select({
-					runId: ciJobs.runId,
-					status: ciJobs.status,
-					conclusion: ciJobs.conclusion,
-					reusedFromJobId: ciJobs.reusedFromJobId,
-				})
-				.from(ciJobs)
-				.where(inArray(ciJobs.runId, chunk.ids))
-				.all();
+			const rows = this.sql.rows(
+				`SELECT run_id,
+				        COUNT(*) AS total,
+				        SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed,
+				        SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END) AS running,
+				        SUM(CASE WHEN conclusion = 'failure' THEN 1 ELSE 0 END) AS failed,
+				        SUM(CASE WHEN reused_from_job_id != '' THEN 1 ELSE 0 END) AS reused,
+				        SUM(CASE WHEN conclusion = 'skipped' THEN 1 ELSE 0 END) AS skipped
+				 FROM ci_jobs
+				 WHERE run_id IN (${chunk.ph})
+				 GROUP BY run_id`,
+				...chunk.ids,
+			);
 			for (const r of rows) {
-				let cur = out.get(r.runId);
-				if (!cur) {
-					cur = { total: 0, completed: 0, running: 0, failed: 0, reused: 0, skipped: 0 };
-					out.set(r.runId, cur);
-				}
-				cur.total++;
-				if (r.status === "completed") cur.completed++;
-				if (r.status === "running") cur.running++;
-				if (r.conclusion === "failure") cur.failed++;
-				if (r.reusedFromJobId) cur.reused++;
-				if (r.conclusion === "skipped") cur.skipped++;
+				out.set(str(r.run_id), {
+					total: num(r.total),
+					completed: num(r.completed),
+					running: num(r.running),
+					failed: num(r.failed),
+					reused: num(r.reused),
+					skipped: num(r.skipped),
+				});
 			}
 		}
 		return out;
@@ -495,22 +552,35 @@ export class CIStore {
 		excludeRunId = "",
 		limit = 20,
 	): Array<{ conclusion: string; durationMs: number }> {
-		const conds = [
-			eq(ciRuns.project, project),
-			eq(ciRuns.workflowName, workflowName),
-			eq(ciRuns.status, "completed"),
-			gt(ciRuns.durationMs, 0),
-		];
-		if (excludeRunId) {
-			conds.push(ne(ciRuns.id, excludeRunId));
+		const key = `${project}\0${workflowName}`;
+		const want = Math.max(1, limit);
+		let entry = this.runDurationsCache.get(key);
+		if (!entry || entry.limit < want) {
+			const fetchLimit = Math.max(want, 20) + 1;
+			const rows = this.sql.db
+				.select({ id: ciRuns.id, conclusion: ciRuns.conclusion, durationMs: ciRuns.durationMs })
+				.from(ciRuns)
+				.where(
+					and(
+						eq(ciRuns.project, project),
+						eq(ciRuns.workflowName, workflowName),
+						eq(ciRuns.status, "completed"),
+						gt(ciRuns.durationMs, 0),
+					),
+				)
+				.orderBy(desc(ciRuns.createdAt))
+				.limit(fetchLimit)
+				.all();
+			entry = { limit: Math.max(want, 20), rows };
+			this.runDurationsCache.set(key, entry);
 		}
-		return this.sql.db
-			.select({ conclusion: ciRuns.conclusion, durationMs: ciRuns.durationMs })
-			.from(ciRuns)
-			.where(and(...conds))
-			.orderBy(desc(ciRuns.createdAt))
-			.limit(limit)
-			.all();
+		const out: Array<{ conclusion: string; durationMs: number }> = [];
+		for (const r of entry.rows) {
+			if (excludeRunId && r.id === excludeRunId) continue;
+			out.push({ conclusion: r.conclusion, durationMs: r.durationMs });
+			if (out.length >= want) break;
+		}
+		return out;
 	}
 
 	recentCompletedJobDurations(
@@ -519,27 +589,32 @@ export class CIStore {
 		excludeRunId = "",
 		runLimit = 10,
 	): Array<{ jobKey: string; name: string; conclusion: string; durationMs: number }> {
-		const conds = [
-			eq(ciRuns.project, project),
-			eq(ciRuns.workflowName, workflowName),
-			eq(ciRuns.status, "completed"),
-		];
-		if (excludeRunId) {
-			conds.push(ne(ciRuns.id, excludeRunId));
-		}
-		const recentRuns = this.sql.db
-			.select({ id: ciRuns.id })
-			.from(ciRuns)
-			.where(and(...conds))
-			.orderBy(desc(ciRuns.createdAt))
-			.limit(runLimit)
-			.all();
-		if (recentRuns.length === 0) return [];
-		const out: Array<{ jobKey: string; name: string; conclusion: string; durationMs: number }> = [];
-		for (const chunk of idChunks(recentRuns.map((r) => r.id))) {
-			out.push(
-				...this.sql.db
+		const key = `${project}\0${workflowName}`;
+		const wantRuns = Math.max(1, runLimit);
+		let entry = this.jobDurationsCache.get(key);
+		if (!entry || entry.runLimit < wantRuns) {
+			const fetchRuns = Math.max(wantRuns, 10) + 1;
+			const recentRuns = this.sql.db
+				.select({ id: ciRuns.id })
+				.from(ciRuns)
+				.where(
+					and(
+						eq(ciRuns.project, project),
+						eq(ciRuns.workflowName, workflowName),
+						eq(ciRuns.status, "completed"),
+					),
+				)
+				.orderBy(desc(ciRuns.createdAt))
+				.limit(fetchRuns)
+				.all();
+			const jobsByRun = new Map<
+				string,
+				Array<{ jobKey: string; name: string; conclusion: string; durationMs: number }>
+			>();
+			for (const chunk of idChunks(recentRuns.map((r) => r.id))) {
+				const rows = this.sql.db
 					.select({
+						runId: ciJobs.runId,
 						jobKey: ciJobs.jobKey,
 						name: ciJobs.name,
 						conclusion: ciJobs.conclusion,
@@ -553,8 +628,34 @@ export class CIStore {
 							gt(ciJobs.durationMs, 0),
 						),
 					)
-					.all(),
-			);
+					.all();
+				for (const r of rows) {
+					let arr = jobsByRun.get(r.runId);
+					if (!arr) {
+						arr = [];
+						jobsByRun.set(r.runId, arr);
+					}
+					arr.push({
+						jobKey: r.jobKey,
+						name: r.name,
+						conclusion: r.conclusion,
+						durationMs: r.durationMs,
+					});
+				}
+			}
+			entry = {
+				runLimit: Math.max(wantRuns, 10),
+				runs: recentRuns.map((r) => ({ runId: r.id, jobs: jobsByRun.get(r.id) ?? [] })),
+			};
+			this.jobDurationsCache.set(key, entry);
+		}
+		const out: Array<{ jobKey: string; name: string; conclusion: string; durationMs: number }> = [];
+		let taken = 0;
+		for (const r of entry.runs) {
+			if (excludeRunId && r.runId === excludeRunId) continue;
+			out.push(...r.jobs);
+			taken++;
+			if (taken >= wantRuns) break;
 		}
 		return out;
 	}

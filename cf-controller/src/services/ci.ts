@@ -3485,8 +3485,13 @@ export function createCIService(
 		});
 	}
 
-	function toProtoWorkflow(row: CIWorkflowRow): CIWorkflow {
-		const lastRun = row.lastRunId ? ctrl.store.ci.tryGetRun(row.lastRunId) : undefined;
+	function toProtoWorkflow(row: CIWorkflowRow, prefetchedLastRun?: CIRunRow | null): CIWorkflow {
+		const lastRun =
+			prefetchedLastRun !== undefined
+				? (prefetchedLastRun ?? undefined)
+				: row.lastRunId
+					? ctrl.store.ci.tryGetRun(row.lastRunId)
+					: undefined;
 		return create(CIWorkflowSchema, {
 			name: row.name,
 			project: row.project,
@@ -5723,8 +5728,14 @@ export function createCIService(
 						remote: req.checkoutRemote,
 					});
 			const rows = ctrl.store.ci.listWorkflows(project);
+			const lastRunIds = rows.map((r) => r.lastRunId).filter(Boolean);
+			const lastRuns = ctrl.store.ci.getRunsBatch
+				? ctrl.store.ci.getRunsBatch(lastRunIds)
+				: undefined;
 			return create(ListCIWorkflowsResponseSchema, {
-				workflows: rows.map(toProtoWorkflow),
+				workflows: rows.map((row) =>
+					toProtoWorkflow(row, lastRuns ? (lastRuns.get(row.lastRunId) ?? null) : undefined),
+				),
 			});
 		},
 
