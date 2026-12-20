@@ -15,6 +15,7 @@ import { remoteName } from "../lib/projects";
 import {
   bySeverity,
   byStage,
+  ended,
   reviewModels,
   REVIEWS_TAB_STATES,
   toResolve,
@@ -71,7 +72,7 @@ export function useReviewsViewModel(opts: ReviewsViewModelOptions = {}) {
     queryKey: ["reviews", project, "open"],
     queryFn: async () =>
       (await clients.reviews.listReviews({ scope: projectScope(project), states: REVIEWS_TAB_STATES.open })).reviews,
-    refetchInterval: 2000,
+    refetchInterval: (q) => (q.state.data && q.state.data.length > 0 ? 2500 : 10_000),
     placeholderData: (prev, prevQuery) => (prevQuery?.queryKey[1] === project ? prev : undefined),
   });
 
@@ -130,7 +131,7 @@ export function useReviewDetailViewModel(id: number) {
     queryKey: ["review", id],
     queryFn: () => clients.reviews.getReview({ id }),
     enabled: Number.isFinite(id) && id > 0,
-    refetchInterval: 2000,
+    refetchInterval: (q) => (q.state.data && ended(q.state.data.state) ? 30_000 : 2000),
   });
 
   const refresh = () => {

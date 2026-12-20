@@ -4,6 +4,13 @@ import { CIRerunMode, useHotbedClients, type CIWorkflow } from "../api";
 import { useNow } from "../lib/ciTiming";
 import { useProject } from "../lib/project";
 
+/** Whether a CI run detail response still has active (queued or running) work. */
+export function isCIRunDetailActive(data: { run?: { status: string }; jobs: readonly { status: string }[] } | undefined): boolean {
+  if (!data) return false;
+  if (data.run?.status === "running" || data.run?.status === "queued") return true;
+  return data.jobs.some((j) => j.status === "running" || j.status === "queued");
+}
+
 /** Shared view model for the CI runs and registered workflows screen (/ci). */
 export function useCIRunsViewModel(limit = 50) {
   const clients = useHotbedClients();
@@ -17,7 +24,7 @@ export function useCIRunsViewModel(limit = 50) {
         project: project ?? "",
         all: project === null,
       }),
-    refetchInterval: 5000,
+    refetchInterval: 30_000,
     placeholderData: keepPreviousData,
   });
 
@@ -29,7 +36,7 @@ export function useCIRunsViewModel(limit = 50) {
         all: project === null,
         limit,
       }),
-    refetchInterval: 2500,
+    refetchInterval: (q) => (q.state.data?.runs.some((r) => r.status === "running" || r.status === "queued") ? 2500 : 15_000),
     placeholderData: keepPreviousData,
   });
 
@@ -92,14 +99,13 @@ export function useCIRunDetailViewModel(runId: string, selectedJobIdProp?: strin
     queryKey: ["ci-run", runId],
     queryFn: () => clients.ci.getCIRun({ runId }),
     enabled: Boolean(runId),
-    refetchInterval: (q) => (q.state.data?.run?.status === "running" ? 1500 : 5000),
+    refetchInterval: (q) => (isCIRunDetailActive(q.state.data) ? 1500 : 30_000),
     placeholderData: keepPreviousData,
   });
 
   const jobs = query.data?.jobs ?? [];
   const run = query.data?.run ?? null;
-  const isRunActive =
-    run?.status === "running" || run?.status === "queued" || jobs.some((j) => j.status === "running");
+  const isRunActive = isCIRunDetailActive(query.data);
   const nowMs = useNow(isRunActive);
 
   const selectedJobId =

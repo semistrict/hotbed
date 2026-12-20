@@ -44,6 +44,16 @@ export interface QuestionsViewModelOptions {
   sort?: QuestionOrderSlug;
 }
 
+/** Polling interval for the Questions list tab: terminal tabs (handled/deleted) poll slowly. */
+export function questionListRefetchMs(tab: QuestionTab): number {
+  return tab === "handled" || tab === "deleted" ? 15_000 : 3000;
+}
+
+/** Whether a single question is in a terminal state (handled or deleted) and needs slow polling. */
+export function isQuestionTerminal(state: QuestionState | undefined): boolean {
+  return state === QuestionState.HANDLED || state === QuestionState.DELETED;
+}
+
 /** Shared view model for the Questions inbox/outbox/handled/deleted/all screen. */
 export function useQuestionsViewModel(opts: QuestionsViewModelOptions = {}) {
   const clients = useHotbedClients();
@@ -76,10 +86,11 @@ export function useQuestionsViewModel(opts: QuestionsViewModelOptions = {}) {
         states: TAB_STATES[tab],
         order: QUESTION_ORDER_FROM_SLUG[sort],
       }),
-    refetchInterval: move.moving ? false : 2000,
+    refetchInterval: move.moving ? false : questionListRefetchMs(tab),
     placeholderData: (prev, prevQuery) => (prevQuery?.queryKey[1] === project ? prev : undefined),
   });
 
+  // Skip duplicate outbox query while already viewing the outbox tab, and back off when empty.
   const outbox = useQuery({
     queryKey: ["questions", project, "outbox", "count"],
     queryFn: () =>
@@ -88,7 +99,8 @@ export function useQuestionsViewModel(opts: QuestionsViewModelOptions = {}) {
         states: TAB_STATES.outbox,
         order: QUESTION_ORDER_FROM_SLUG.newest,
       }),
-    refetchInterval: 2000,
+    enabled: tab !== "outbox",
+    refetchInterval: (q) => ((q.state.data?.total ?? 0) > 0 ? 5000 : 15_000),
   });
 
   const seenRef = useRef<{ project: string | null; map: Map<number, Question> }>({ project, map: new Map() });
@@ -103,7 +115,7 @@ export function useQuestionsViewModel(opts: QuestionsViewModelOptions = {}) {
 
   const counts: Partial<Record<QuestionTab, number>> = {
     inbox: s?.openQuestions,
-    outbox: outbox.data?.total,
+    outbox: tab === "outbox" ? list.data?.total : outbox.data?.total,
   };
 
   return {
@@ -120,7 +132,7 @@ export function useQuestionsViewModel(opts: QuestionsViewModelOptions = {}) {
     emptyMessage: QUESTION_TABS.find((t) => t.tab === tab)?.empty ?? "No questions.",
     list,
     move,
-    refetch: () => Promise.all([list.refetch(), outbox.refetch()]),
+    refetch: () => Promise.all([list.refetch(), tab !== "outbox" ? outbox.refetch() : Promise.resolve()]),
   };
 }
 
@@ -132,7 +144,7 @@ export function useQuestionDetailViewModel(id: number) {
     queryKey: ["questions", "one", String(id)],
     queryFn: () => clients.questions.getQuestion({ id }),
     enabled: Number.isFinite(id) && id > 0,
-    refetchInterval: 2000,
+    refetchInterval: (q) => (isQuestionTerminal(q.state.data?.state) ? 30_000 : 3000),
   });
 
   return {

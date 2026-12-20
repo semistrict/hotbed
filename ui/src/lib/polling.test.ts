@@ -1,16 +1,34 @@
 import { describe, expect, it } from "vitest";
-import { CloudNodeState } from "../api";
+import { isCIRunDetailActive, isQuestionTerminal, questionListRefetchMs } from "@hotbed/core/viewmodels";
+import { CloudNodeState, QuestionState } from "../api";
 import { hasTransitionalCloudNode } from "./cloud";
 import { isCIRunActive } from "../pages/CIRun";
 
 describe("adaptive Cockpit polling predicates", () => {
   it("treats queued or running CI runs and jobs as active, and completed/cancelled runs as inactive", () => {
-    expect(isCIRunActive(undefined)).toBe(false);
-    expect(isCIRunActive({ run: { status: "queued" }, jobs: [] })).toBe(true);
-    expect(isCIRunActive({ run: { status: "running" }, jobs: [] })).toBe(true);
-    expect(isCIRunActive({ run: { status: "completed" }, jobs: [{ status: "completed" }] })).toBe(false);
-    expect(isCIRunActive({ run: { status: "completed" }, jobs: [{ status: "queued" }] })).toBe(true);
-    expect(isCIRunActive({ run: { status: "completed" }, jobs: [{ status: "running" }] })).toBe(true);
+    for (const fn of [isCIRunActive, isCIRunDetailActive]) {
+      expect(fn(undefined)).toBe(false);
+      expect(fn({ run: { status: "queued" }, jobs: [] })).toBe(true);
+      expect(fn({ run: { status: "running" }, jobs: [] })).toBe(true);
+      expect(fn({ run: { status: "completed" }, jobs: [{ status: "completed" }] })).toBe(false);
+      expect(fn({ run: { status: "completed" }, jobs: [{ status: "queued" }] })).toBe(true);
+      expect(fn({ run: { status: "completed" }, jobs: [{ status: "running" }] })).toBe(true);
+    }
+  });
+
+  it("slows polling for terminal question tabs and detail views", () => {
+    expect(questionListRefetchMs("inbox")).toBe(3000);
+    expect(questionListRefetchMs("outbox")).toBe(3000);
+    expect(questionListRefetchMs("all")).toBe(3000);
+    expect(questionListRefetchMs("handled")).toBe(15_000);
+    expect(questionListRefetchMs("deleted")).toBe(15_000);
+
+    expect(isQuestionTerminal(undefined)).toBe(false);
+    expect(isQuestionTerminal(QuestionState.OPEN)).toBe(false);
+    expect(isQuestionTerminal(QuestionState.ANSWERED)).toBe(false);
+    expect(isQuestionTerminal(QuestionState.DISMISSED)).toBe(false);
+    expect(isQuestionTerminal(QuestionState.HANDLED)).toBe(true);
+    expect(isQuestionTerminal(QuestionState.DELETED)).toBe(true);
   });
 
   it("treats creating, booting, and destroying cloud nodes as transitional", () => {
