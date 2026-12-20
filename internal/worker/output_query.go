@@ -92,8 +92,15 @@ func appliedFilter(req *pb.QueryOutputRequest, run *pb.OutputFilter) *pb.OutputF
 // as the engine has it, else as its log records it once the engine has
 // forgotten it.
 func (e *Engine) runFilter(id, path string) (*pb.OutputFilter, error) {
-	if cmd, ok := e.Command(id); ok {
-		return clone(cmd.Filter), nil
+	e.mu.Lock()
+	c, ok := e.commands[id]
+	var filter *pb.OutputFilter
+	if ok {
+		filter = clone(c.cmd().Filter)
+	}
+	e.mu.Unlock()
+	if ok {
+		return filter, nil
 	}
 	return cmdlog.ReadFilter(path)
 }
@@ -191,7 +198,9 @@ func (e *Engine) QueryOutput(ctx context.Context, req *pb.QueryOutputRequest) (*
 	if d, err := cmdlog.ReadDropped(path); err == nil {
 		out.DroppedBytes = d.Bytes()
 	}
-	if cmd, ok := e.Command(req.Id); ok {
+	e.mu.Lock()
+	if c, ok := e.commands[req.Id]; ok {
+		cmd := c.cmd()
 		out.State, out.ExitCode = cmd.State, cmd.ExitCode
 		out.Progress = clone(cmd.Progress)
 		if !api.Live(cmd.State) {
@@ -200,6 +209,7 @@ func (e *Engine) QueryOutput(ctx context.Context, req *pb.QueryOutputRequest) (*
 	} else {
 		out.NextLine = ans.Total // forgotten: long ended
 	}
+	e.mu.Unlock()
 	return out, nil
 }
 
@@ -250,13 +260,39 @@ func outputQuery(req *pb.QueryOutputRequest, filter *pb.OutputFilter) (outq.Quer
 // logTTYCols returns the PTY column width for command id's log at path, or 0
 // when the command did not run in a TTY.
 func (e *Engine) logTTYCols(id, path string) int {
+	e.mu.Lock()
+	c, ok := e.commands[id]
+	isTTY := ok && c.cmd().Tty
+	e.mu.Unlock()
+	if ok && !isTTY {
+		return 0
+	}
 	if cols := cmdlog.ReadTTYCols(path); cols > 0 {
 		return cols
 	}
-	if cmd, ok := e.Command(id); ok && cmd.Tty {
+	if isTTY {
 		return settle.ScreenCols
 	}
 	return 0
+}
+
+// goingOrMigrating reports whether command id is still active (not ended or
+// paused) and whether its workspace is frozen for live migration, together
+// with the engine's change channel captured atomically under e.mu.
+func (e *Engine) goingOrMigrating(id string) (going, migrating bool, state pb.CommandState, changed <-chan struct{}) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	changed = e.updated
+	c, ok := e.commands[id]
+	if !ok {
+		return false, false, pb.CommandState_COMMAND_STATE_UNSPECIFIED, changed
+	}
+	cmd := c.cmd()
+	state = cmd.State
+	if w := e.workspaces[cmd.WorkspaceId]; w != nil && w.migrationFrozen {
+		return false, true, state, changed
+	}
+	return api.Live(state) && state != paused, false, state, changed
 }
 
 // waitOutput waits, at most timeout, until a line of command id's output
@@ -272,9 +308,14 @@ func (e *Engine) waitOutput(ctx context.Context, id, path string, until *regexp.
 	}()
 	var w *outq.Watcher
 	var buf []byte
+	var pollTimer *time.Timer
+	var pollCh <-chan time.Time
 	if until != nil {
 		w = outq.NewWatcherCols(until, after, raw, cols)
 		buf = make([]byte, 256<<10)
+		pollTimer = time.NewTimer(outputPoll)
+		defer pollTimer.Stop()
+		pollCh = pollTimer.C
 	}
 	var off int64
 	// readAll feeds the watcher what the output gained, and says whether a
@@ -306,12 +347,12 @@ func (e *Engine) waitOutput(ctx context.Context, id, path string, until *regexp.
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
 	for {
-		if e.isCommandMigrating(id) {
+		// Whether it goes on (or froze for migration) is read before its
+		// output, so output written just before it ended is read too.
+		going, migrating, state, changed := e.goingOrMigrating(id)
+		if migrating {
 			return "", &api.Error{Code: api.CodeWorkerUnreachable, Message: "command is migrating to another node", Retryable: true}
 		}
-		// Whether it goes on is read before its output, so output written
-		// just before it ended is read too.
-		going, changed := e.Going(id)
 		matched, err := readAll()
 		if err != nil {
 			return "", err
@@ -320,10 +361,13 @@ func (e *Engine) waitOutput(ctx context.Context, id, path string, until *regexp.
 		case matched:
 			return waitedMatched, nil
 		case !going:
-			if cmd, ok := e.Command(id); ok && cmd.State == paused {
+			if state == paused {
 				return waitedPaused, nil
 			}
 			return waitedEnded, nil
+		}
+		if pollTimer != nil {
+			pollTimer.Reset(outputPoll)
 		}
 		select {
 		case <-ctx.Done():
@@ -333,7 +377,7 @@ func (e *Engine) waitOutput(ctx context.Context, id, path string, until *regexp.
 		case <-deadline.C:
 			return waitedTimeout, nil
 		case <-changed:
-		case <-time.After(outputPoll):
+		case <-pollCh:
 		}
 	}
 }

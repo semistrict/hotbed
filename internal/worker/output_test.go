@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/semistrict/hotbed/internal/api"
 	"github.com/semistrict/hotbed/internal/cmdlog"
 	"github.com/semistrict/hotbed/internal/fake"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
@@ -274,4 +275,122 @@ func TestQueryOutputUsesTTYSidecarAfterCommandForgotten(t *testing.T) {
 	if cols := cmdlog.ReadTTYCols(path); cols != 0 {
 		t.Fatalf("ReadTTYCols after Remove = %d, want 0", cols)
 	}
+}
+
+// Verify QueryOutput --wait (without --until) wakes immediately via engine
+// change notifications on exit, pause, and live-migration freeze without
+// polling, and --until still matches newly written output incrementally.
+func TestWaitOutputWakesEventDrivenOnStateAndMigration(t *testing.T) {
+	e, _ := outputEngine(t, cmdlog.Limit{})
+
+	addRunning := func(wsID, cmdID string) (*workspace, *command, string) {
+		w := &workspace{rec: &pb.WorkspaceRecord{Workspace: &pb.Workspace{Id: wsID, State: activeWS}}}
+		c := e.newCommand(&pb.CommandRecord{Command: &pb.Command{Id: cmdID, WorkspaceId: wsID, State: running}})
+		e.mu.Lock()
+		e.workspaces[wsID] = w
+		e.commands[cmdID] = c
+		e.mu.Unlock()
+		path := filepath.Join(e.logsDir(), cmdID+".log")
+		if err := os.WriteFile(path, []byte("started\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return w, c, path
+	}
+
+	t.Run("migration freeze", func(t *testing.T) {
+		w, _, _ := addRunning("ws-mig", "cmd-mig")
+		done := make(chan error, 1)
+		go func() {
+			_, err := e.QueryOutput(t.Context(), &pb.QueryOutputRequest{Id: "cmd-mig", Wait: true, TimeoutSeconds: 5})
+			done <- err
+		}()
+		time.Sleep(15 * time.Millisecond)
+		e.mu.Lock()
+		w.migrationFrozen = true
+		e.notify()
+		e.mu.Unlock()
+		select {
+		case err := <-done:
+			if api.CodeOf(err) != api.CodeWorkerUnreachable {
+				t.Fatalf("err = %v, want CodeWorkerUnreachable", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("QueryOutput --wait did not wake on migration freeze")
+		}
+	})
+
+	t.Run("pause and exit", func(t *testing.T) {
+		type res struct {
+			q   *pb.OutputQuery
+			err error
+		}
+		_, c, _ := addRunning("ws-st", "cmd-st")
+		done := make(chan res, 1)
+		go func() {
+			q, err := e.QueryOutput(t.Context(), &pb.QueryOutputRequest{Id: "cmd-st", Wait: true, TimeoutSeconds: 5})
+			done <- res{q, err}
+		}()
+		time.Sleep(15 * time.Millisecond)
+		e.mu.Lock()
+		c.cmd().State = paused
+		e.notify()
+		e.mu.Unlock()
+		select {
+		case r := <-done:
+			if r.err != nil || r.q == nil || r.q.Waited != waitedPaused {
+				t.Fatalf("pause result = %+v, err=%v, want %q", r.q, r.err, waitedPaused)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("QueryOutput --wait did not wake on pause")
+		}
+
+		e.mu.Lock()
+		c.cmd().State = running
+		e.mu.Unlock()
+		go func() {
+			q, err := e.QueryOutput(t.Context(), &pb.QueryOutputRequest{Id: "cmd-st", Wait: true, TimeoutSeconds: 5})
+			done <- res{q, err}
+		}()
+		time.Sleep(15 * time.Millisecond)
+		e.mu.Lock()
+		c.cmd().State = succeeded
+		e.notify()
+		e.mu.Unlock()
+		select {
+		case r := <-done:
+			if r.err != nil || r.q == nil || r.q.Waited != waitedEnded {
+				t.Fatalf("exit result = %+v, err=%v, want %q", r.q, r.err, waitedEnded)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("QueryOutput --wait did not wake on exit")
+		}
+	})
+
+	t.Run("until matches incremental output", func(t *testing.T) {
+		type res struct {
+			q   *pb.OutputQuery
+			err error
+		}
+		_, _, path := addRunning("ws-until", "cmd-until")
+		done := make(chan res, 1)
+		go func() {
+			q, err := e.QueryOutput(t.Context(), &pb.QueryOutputRequest{Id: "cmd-until", Until: "READY", TimeoutSeconds: 5})
+			done <- res{q, err}
+		}()
+		time.Sleep(30 * time.Millisecond)
+		f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = f.WriteString("server READY on :8080\n")
+		_ = f.Close()
+		select {
+		case r := <-done:
+			if r.err != nil || r.q == nil || r.q.Waited != waitedMatched || r.q.GetMatches() != 1 {
+				t.Fatalf("until result = %+v, err=%v, want waited=matched matches=1", r.q, r.err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("QueryOutput --until did not match newly written line")
+		}
+	})
 }

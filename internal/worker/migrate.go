@@ -19,17 +19,6 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func (e *Engine) isCommandMigrating(cmdID string) bool {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	c := e.commands[cmdID]
-	if c == nil {
-		return false
-	}
-	w := e.workspaces[c.cmd().WorkspaceId]
-	return w != nil && w.migrationFrozen
-}
-
 // PrepareWorkspaceMigration marks workspace req.WorkspaceId as migrating on
 // this source worker, verifies preconditions, kicks off background pre-copy of
 // its ephemeral disk cell, and — when a VM is running — promotes its memory
@@ -208,6 +197,7 @@ func (e *Engine) FreezeWorkspaceMigration(ctx context.Context, req *pb.FreezeWor
 	// transparently follow the command to the target node.
 	e.mu.Lock()
 	w.migrationFrozen = true
+	e.notify()
 	var cmds []*pb.MigratedCommand
 	var startedUnits []string
 	for _, c := range e.commands {
@@ -634,6 +624,7 @@ func (e *Engine) AbortWorkspaceMigration(ctx context.Context, req *pb.AbortWorks
 	e.mu.Lock()
 	w.migrating = false
 	w.migrationFrozen = false
+	e.notify()
 	e.mu.Unlock()
 	e.changed()
 	e.stepSoon()
