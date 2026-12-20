@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/semistrict/hotbed/internal/api"
@@ -475,13 +476,25 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 		if dir, err = c.checkoutOf(ctx, d, session, c.Repo, repo); err != nil {
 			return 0, false, err
 		}
-		startupPhase(d.stderr, "finding the Git base for %s", repo)
-		baseCommit, baseCommitTime = gitops.AnchorCommit(ctx, dir)
+	}
+	// AnchorCommit and refuseCIStep are independent (local git vs controller RPC):
+	// overlap them so AnchorCommit's git forks stay off the startup critical path.
+	anchorCtx, cancelAnchor := context.WithCancel(ctx)
+	var anchorWG sync.WaitGroup
+	if dir != "" {
+		anchorWG.Go(func() {
+			baseCommit, baseCommitTime = gitops.AnchorCommit(anchorCtx, dir)
+		})
 	}
 	startupPhase(d.stderr, "checking CI coverage for %s", repo)
-	if err := c.refuseCIStep(ctx, d, session, repo, dir, req.Args); err != nil {
-		return 0, false, err
+	ciErr := c.refuseCIStep(ctx, d, session, repo, dir, req.Args)
+	if ciErr != nil {
+		cancelAnchor()
+		anchorWG.Wait()
+		return 0, false, ciErr
 	}
+	anchorWG.Wait()
+	cancelAnchor()
 	var memEst int64
 	if c.Mem != "" {
 		if memEst, err = parseSize(c.Mem); err != nil {
@@ -532,6 +545,28 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 			queueWait = wait
 		} else {
 			queueWait = maxQueueWait
+		}
+	}
+	// Snapshot the local checkout and read its setup steps concurrently with
+	// remote workspace placement/forking so they are already ready when Sync
+	// starts (and never recompute AnchorCommit a second time).
+	var (
+		preparedSyncRes *preparedSync
+		prepWG          sync.WaitGroup
+		waitPrepared    func() *preparedSync
+	)
+	if dir != "" {
+		prepCtx, cancelPrep := context.WithCancel(ctx)
+		prepWG.Go(func() {
+			preparedSyncRes = prepareSync(prepCtx, repo, dir, baseCommit, baseCommitTime, true)
+		})
+		defer func() {
+			cancelPrep()
+			prepWG.Wait()
+		}()
+		waitPrepared = func() *preparedSync {
+			prepWG.Wait()
+			return preparedSyncRes
 		}
 	}
 	var (
@@ -605,7 +640,7 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 			}
 			return 0, false, err
 		}
-		cmd, ws, err = c.start(ctx, d, w, ws, req, repo, dir)
+		cmd, ws, err = c.start(ctx, d, w, ws, req, repo, dir, waitPrepared)
 		if err == nil {
 			break
 		}
@@ -826,7 +861,7 @@ func shellQuoteArg(s string) string {
 // start runs req in ws, once it is ready and dir, a checkout of repo, is
 // synced to it. It returns the updated workspace alongside the command so
 // callers see the ready workspace's cell and capture_id even on error.
-func (c *runCmd) start(ctx context.Context, d deps, w workerClients, ws *pb.Workspace, req *pb.RunCommandRequest, repo, dir string) (*pb.Command, *pb.Workspace, error) {
+func (c *runCmd) start(ctx context.Context, d deps, w workerClients, ws *pb.Workspace, req *pb.RunCommandRequest, repo, dir string, waitPrepared func() *preparedSync) (*pb.Command, *pb.Workspace, error) {
 	// A run waits for its workspace to be ready (its base pulled and
 	// freshened), saying so; a detached one that syncs nothing is queued
 	// in it at once instead.
@@ -848,7 +883,12 @@ func (c *runCmd) start(ctx context.Context, d deps, w workerClients, ws *pb.Work
 		if req.VmCpus != 0 || req.VmMemoryBytes != 0 {
 			setup = &pb.Placement{VmCpus: req.VmCpus, VmMemoryBytes: req.VmMemoryBytes}
 		}
-		syncedWS, serr := syncSaying(ctx, w, ws, repo, dir, setup, !c.Detach, d.stderr)
+		var prepared *preparedSync
+		if waitPrepared != nil {
+			startupPhase(d.stderr, "snapshotting the local Git checkout for %s", repo)
+			prepared = waitPrepared()
+		}
+		syncedWS, serr := syncSayingPrepared(ctx, w, ws, repo, dir, setup, !c.Detach, d.stderr, prepared)
 		if serr != nil {
 			if syncedWS != nil {
 				ws = syncedWS

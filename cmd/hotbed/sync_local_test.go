@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -59,5 +61,49 @@ func TestSyncReachesThisMachinesWorkerOnItsSocket(t *testing.T) {
 	}
 	if hits.Load() == 0 {
 		t.Error("sync never called this machine's worker on its socket")
+	}
+}
+
+func TestPrepareSyncReusesSnapshotAndAnchor(t *testing.T) {
+	t.Parallel()
+	origin := upstream(t)
+	checkout := filepath.Join(t.TempDir(), "agent")
+	gitIn(t, filepath.Dir(checkout), "clone", "--quiet", origin, checkout)
+
+	const anchorSHA = "0123456789abcdef0123456789abcdef01234567"
+	prep := prepareSync(context.Background(), "app", checkout, anchorSHA, 12345, true)
+	if prep.err != nil {
+		t.Fatalf("prepareSync: %v", prep.err)
+	}
+	if prep.snap.Tree == "" || prep.snap.Commit == "" {
+		t.Fatalf("prepareSync returned empty snapshot: %+v", prep.snap)
+	}
+	if prep.anchor != anchorSHA || prep.anchorTime != 12345 || !prep.anchorKnown {
+		t.Fatalf("prepareSync did not keep precomputed anchor: %+v", prep)
+	}
+
+	// Matching tree with no steps skips network sync immediately using prepared snapshot.
+	ws := &pb.Workspace{
+		Id:      "ws-prep",
+		Project: "app",
+		Repos: []*pb.WorkspaceRepo{{
+			Repo:         "app",
+			Head:         prep.snap.Commit,
+			Tree:         prep.snap.Tree,
+			FilesChanged: 2,
+		}},
+	}
+	res, err := syncToPrepared(context.Background(), workerClients{}, ws, "app", checkout, nil, prep)
+	if err != nil {
+		t.Fatalf("syncToPrepared skipped path: %v", err)
+	}
+	if !res.Skipped || res.Tree != prep.snap.Tree {
+		t.Fatalf("syncToPrepared = %+v, want Skipped=true with tree %s", res, prep.snap.Tree)
+	}
+
+	// Error from prepareSync surfaces directly from syncToPrepared.
+	wantErr := errors.New("boom")
+	if _, err := syncToPrepared(context.Background(), workerClients{}, ws, "app", checkout, nil, &preparedSync{err: wantErr}); !errors.Is(err, wantErr) {
+		t.Fatalf("syncToPrepared error = %v, want %v", err, wantErr)
 	}
 }

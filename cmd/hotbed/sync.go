@@ -66,7 +66,24 @@ func (c *syncCmd) Exec(ctx context.Context, d deps) (any, error) {
 		return nil, err
 	}
 	out := syncResult{Synced: []*pb.SyncResponse{}}
-	for _, ws := range ownWorkspaces(list.Workspaces) {
+	targets := ownWorkspaces(list.Workspaces)
+	if len(targets) == 0 {
+		return nil, api.Errorf(api.CodeNotFound, "session %s has no workspace", session).
+			WithSuggestion("hotbed run syncs the checkout it is run in to the workspace it runs in")
+	}
+	// Prepare the local checkout snapshot once and overlap it with waiting for
+	// the first workspace to become ready.
+	prepCtx, cancelPrep := context.WithCancel(ctx)
+	var prepared *preparedSync
+	var prepWG sync.WaitGroup
+	prepWG.Go(func() {
+		prepared = prepareSync(prepCtx, repo, dir, "", 0, false)
+	})
+	defer func() {
+		cancelPrep()
+		prepWG.Wait()
+	}()
+	for _, ws := range targets {
 		w, err := c.reach(d, ws.NodeId)
 		if err != nil {
 			return nil, err
@@ -74,16 +91,13 @@ func (c *syncCmd) Exec(ctx context.Context, d deps) (any, error) {
 		if ws, err = waitReady(ctx, w, ws, d.stderr); err != nil {
 			return nil, err
 		}
-		res, err := syncTo(ctx, w, ws, repo, dir, nil)
+		prepWG.Wait()
+		res, err := syncToPrepared(ctx, w, ws, repo, dir, nil, prepared)
 		if err != nil {
 			return nil, err
 		}
 		saySetup(res, ws, d.stderr)
 		out.Synced = append(out.Synced, res)
-	}
-	if len(out.Synced) == 0 {
-		return nil, api.Errorf(api.CodeNotFound, "session %s has no workspace", session).
-			WithSuggestion("hotbed run syncs the checkout it is run in to the workspace it runs in")
 	}
 	return out, nil
 }
@@ -113,11 +127,49 @@ type setupCancelledError struct {
 func (e *setupCancelledError) Error() string { return e.apiErr.Error() }
 func (e *setupCancelledError) Unwrap() error { return e.apiErr }
 
+// preparedSync holds the local checkout snapshot, setup steps, and optional
+// anchor commit so callers can prepare them concurrently with remote placement
+// and reuse them across multiple workspaces or placement retries.
+type preparedSync struct {
+	snap        gitops.Snap
+	steps       []*pb.Step
+	anchor      string
+	anchorTime  int64
+	anchorKnown bool
+	err         error
+}
+
+func prepareSync(ctx context.Context, repo, dir, anchor string, anchorTime int64, anchorKnown bool) *preparedSync {
+	snap, err := gitops.Snapshot(ctx, dir)
+	if err != nil {
+		return &preparedSync{err: err}
+	}
+	files, err := reposteps.FromTree(ctx, gitops.Git{Dir: snap.Root}, snap.Tree)
+	if err != nil {
+		return &preparedSync{err: err}
+	}
+	steps, err := reposteps.Steps(repo, files)
+	if err != nil {
+		return &preparedSync{err: err}
+	}
+	return &preparedSync{
+		snap:        snap,
+		steps:       steps,
+		anchor:      anchor,
+		anchorTime:  anchorTime,
+		anchorKnown: anchorKnown,
+	}
+}
+
 // syncSaying syncs dir, a checkout of repo, to ws, saying what it sent and
 // what steps it started, and, if wait, waits for those steps: it returns ws
 // as it is then.
 func syncSaying(ctx context.Context, w workerClients, ws *pb.Workspace, repo, dir string, setup *pb.Placement, wait bool, stderr io.Writer) (*pb.Workspace, error) {
-	res, err := syncTo(ctx, w, ws, repo, dir, setup)
+	return syncSayingPrepared(ctx, w, ws, repo, dir, setup, wait, stderr, nil)
+}
+
+func syncSayingPrepared(ctx context.Context, w workerClients, ws *pb.Workspace, repo, dir string, setup *pb.Placement, wait bool, stderr io.Writer, prepared *preparedSync) (*pb.Workspace, error) {
+	res, err := syncToPrepared(ctx, w, ws, repo, dir, setup, prepared)
 	if err != nil {
 		return nil, err
 	}
@@ -181,26 +233,49 @@ func saySetup(res *pb.SyncResponse, ws *pb.Workspace, stderr io.Writer) {
 // checkout of it, with the setup steps it carries, unless that already has
 // exactly this tree.
 func syncTo(ctx context.Context, w workerClients, ws *pb.Workspace, repo, dir string, setup *pb.Placement) (*pb.SyncResponse, error) {
+	return syncToPrepared(ctx, w, ws, repo, dir, setup, nil)
+}
+
+func syncToPrepared(ctx context.Context, w workerClients, ws *pb.Workspace, repo, dir string, setup *pb.Placement, prepared *preparedSync) (*pb.SyncResponse, error) {
 	i := slices.IndexFunc(ws.Repos, func(r *pb.WorkspaceRepo) bool { return r.Repo == repo })
 	if i < 0 {
 		return nil, api.Errorf(api.CodeInvalidArgs, "workspace %s of project %s has no checkout of %s", ws.Id, ws.Project, repo).
 			WithSuggestion("hotbed project ls shows each project's repos")
 	}
 	r := ws.Repos[i]
-	startupPhase(w.stderr, "snapshotting the local Git checkout for %s", repo)
-	snap, err := gitops.Snapshot(ctx, dir)
-	if err != nil {
-		return nil, err
-	}
-	// The steps the tree carries go with it: the workspace runs those it lacks.
-	startupPhase(w.stderr, "reading setup steps for %s", repo)
-	files, err := reposteps.FromTree(ctx, gitops.Git{Dir: snap.Root}, snap.Tree)
-	if err != nil {
-		return nil, err
-	}
-	steps, err := reposteps.Steps(repo, files)
-	if err != nil {
-		return nil, err
+	var (
+		snap        gitops.Snap
+		steps       []*pb.Step
+		anchor      string
+		anchorTime  int64
+		anchorKnown bool
+		err         error
+	)
+	if prepared != nil {
+		if prepared.err != nil {
+			return nil, prepared.err
+		}
+		snap = prepared.snap
+		steps = prepared.steps
+		anchor = prepared.anchor
+		anchorTime = prepared.anchorTime
+		anchorKnown = prepared.anchorKnown
+	} else {
+		startupPhase(w.stderr, "snapshotting the local Git checkout for %s", repo)
+		snap, err = gitops.Snapshot(ctx, dir)
+		if err != nil {
+			return nil, err
+		}
+		// The steps the tree carries go with it: the workspace runs those it lacks.
+		startupPhase(w.stderr, "reading setup steps for %s", repo)
+		files, err := reposteps.FromTree(ctx, gitops.Git{Dir: snap.Root}, snap.Tree)
+		if err != nil {
+			return nil, err
+		}
+		steps, err = reposteps.Steps(repo, files)
+		if err != nil {
+			return nil, err
+		}
 	}
 	header := &pb.SyncHeader{WorkspaceId: ws.Id, Tree: snap.Tree, Repo: repo, Dir: dir, Steps: steps, SetupPlacement: setup}
 	if snap.Tree == r.Tree {
@@ -218,15 +293,15 @@ func syncTo(ctx context.Context, w workerClients, ws *pb.Workspace, repo, dir st
 	}
 	var bundle bytes.Buffer
 	startupPhase(w.stderr, "building the local Git bundle for %s", repo)
-	// AnchorCommit and BundleForSyncWithHave are independent read-only git
-	// queries; run them concurrently to hide AnchorCommit's forks off the sync
-	// critical path.
-	var anchorCommit string
-	var anchorTime int64
+	// Reuse the anchor commit if already computed before placement; otherwise
+	// query it concurrently with BundleForSyncWithHave to keep it off the
+	// sync critical path.
 	var anchorWG sync.WaitGroup
-	anchorWG.Go(func() {
-		anchorCommit, anchorTime = gitops.AnchorCommit(ctx, dir)
-	})
+	if !anchorKnown {
+		anchorWG.Go(func() {
+			anchor, anchorTime = gitops.AnchorCommit(ctx, dir)
+		})
+	}
 	br, err := gitops.BundleForSyncWithHave(ctx, snap, r.BaseCommit, r.Head, &bundle)
 	anchorWG.Wait()
 	if err != nil {
@@ -234,7 +309,7 @@ func syncTo(ctx context.Context, w workerClients, ws *pb.Workspace, repo, dir st
 	}
 	header.StepsOnly = false
 	header.Commit = br.Commit
-	header.AnchorCommit = anchorCommit
+	header.AnchorCommit = anchor
 	header.AnchorCommitTime = anchorTime
 	header.HasAnchor = br.HasAnchor
 	// The submodules' bundles go first, each its size long, then the repo's.
