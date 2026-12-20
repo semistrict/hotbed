@@ -995,7 +995,7 @@ func bundleWithHave(ctx context.Context, g Git, commit, base, have string, w io.
 	// bundle, yet a --filter=blob:none clone at treeAnchor may lack blobs from
 	// commit^{tree}.
 	if interesting == 0 && !strings.EqualFold(commit, treeAnchor) {
-		return writeSelfContainedBundle(ctx, g, commit, treeAnchor, []string{treeAnchor}, excludes, w)
+		return writeSelfContainedBundle(ctx, g, commit, treeAnchor, []string{treeAnchor}, excludes, interesting, w)
 	}
 	// If commit == treeAnchor, let git bundle create report its standard empty-bundle error.
 	if interesting == 0 {
@@ -1015,7 +1015,7 @@ func bundleWithHave(ctx context.Context, g Git, commit, base, have string, w io.
 	// against those missing blobs, forcing `git bundle unbundle`
 	// (`index-pack --fix-thin`) into serialized HTTPS promisor fetches from
 	// GitHub (30-107s per sync) and creating extra promisor packfiles.
-	return writeSelfContainedBundle(ctx, g, commit, treeAnchor, boundaries, excludes, w)
+	return writeSelfContainedBundle(ctx, g, commit, treeAnchor, boundaries, excludes, interesting, w)
 }
 
 // oid is a compact binary git object ID: 20 bytes for SHA-1 (trailing 12 bytes
@@ -1041,7 +1041,7 @@ func parseOID(hexBytes []byte, expectedHexLen int) (oid, error) {
 // pack-objects without --thin, so index-pack and checkout on a
 // --filter=blob:none clone at treeAnchor never need to fetch any ancestor blob
 // from a promisor remote.
-func writeSelfContainedBundle(ctx context.Context, g Git, commit, treeAnchor string, boundaries, excludes []string, w io.Writer) error {
+func writeSelfContainedBundle(ctx context.Context, g Git, commit, treeAnchor string, boundaries, excludes []string, interesting int, w io.Writer) error {
 	hexLen := len(commit)
 	rootTrees, err := g.Lines(ctx, "rev-parse", treeAnchor+"^{tree}", commit+"^{tree}")
 	if err != nil {
@@ -1115,44 +1115,56 @@ func writeSelfContainedBundle(ctx context.Context, g Git, commit, treeAnchor str
 		})
 	}
 
-	// Phase 2: stream rev-list --objects excluding excludes AND ^anchorTree
-	// directly into pack-objects. Passing ^anchorTree makes C git exclude
-	// every tree and blob already materialized in the workspace at treeAnchor
-	// even when treeAnchor is a sibling commit (such as a prior hotbed sync
-	// snapshot) whose trees rev-list's boundary-edge walk alone would not skip.
+	// Phase 2: emit the remaining commit(s) and any intermediate-commit objects
+	// not already covered by Phase 1.
+	// - When interesting == 0 (strict-ancestor rewind), commit is already in
+	//   excludes, so rev-list --objects would emit nothing.
+	// - When interesting == 1 (the common single-snapshot case directly on top
+	//   of base/have), commit itself is the only new commit and Phase 1 already
+	//   emitted every tree/blob in commitTree that differs from anchorTree;
+	//   emitting commit directly skips a full-tree `git rev-list --objects` fork.
+	// - When interesting >= 2, stream `git rev-list --objects` excluding
+	//   excludes and ^anchorTree to capture intermediate commits and their objects.
 	if feedErr == nil {
-		revObjArgs := make([]string, 0, 7+len(excludes))
-		revObjArgs = append(revObjArgs, "-c", "pack.useBitmaps=false", "rev-list", "--objects", "--no-object-names", commit)
-		for _, ex := range excludes {
-			revObjArgs = append(revObjArgs, "^"+ex)
-		}
-		revObjArgs = append(revObjArgs, "^"+anchorTree, "--")
-		feedErr = g.stream(ctx, func(r io.Reader) error {
-			br := bufio.NewReaderSize(r, 64*1024)
-			for {
-				line, err := br.ReadSlice('\n')
-				if len(line) > 0 {
-					line = bytes.TrimRight(line, "\r\n")
+		switch {
+		case interesting == 0:
+			// Nothing to add beyond Phase 1 (line below emits commit if empty).
+		case interesting == 1:
+			feedErr = writeHex([]byte(commit))
+		default:
+			revObjArgs := make([]string, 0, 7+len(excludes))
+			revObjArgs = append(revObjArgs, "-c", "pack.useBitmaps=false", "rev-list", "--objects", "--no-object-names", commit)
+			for _, ex := range excludes {
+				revObjArgs = append(revObjArgs, "^"+ex)
+			}
+			revObjArgs = append(revObjArgs, "^"+anchorTree, "--")
+			feedErr = g.stream(ctx, func(r io.Reader) error {
+				br := bufio.NewReaderSize(r, 64*1024)
+				for {
+					line, err := br.ReadSlice('\n')
 					if len(line) > 0 {
-						id, parseErr := parseOID(line, hexLen)
-						if parseErr != nil {
-							return parseErr
-						}
-						if _, dup := treeEmitted[id]; !dup {
-							if werr := writeHex(line); werr != nil {
-								return werr
+						line = bytes.TrimRight(line, "\r\n")
+						if len(line) > 0 {
+							id, parseErr := parseOID(line, hexLen)
+							if parseErr != nil {
+								return parseErr
+							}
+							if _, dup := treeEmitted[id]; !dup {
+								if werr := writeHex(line); werr != nil {
+									return werr
+								}
 							}
 						}
 					}
+					if errors.Is(err, io.EOF) {
+						return nil
+					}
+					if err != nil {
+						return fmt.Errorf("read rev-list output: %w", err)
+					}
 				}
-				if errors.Is(err, io.EOF) {
-					return nil
-				}
-				if err != nil {
-					return fmt.Errorf("read rev-list output: %w", err)
-				}
-			}
-		}, revObjArgs...)
+			}, revObjArgs...)
+		}
 	}
 
 	// If neither phase emitted anything (e.g. a rewind whose tree objects all
@@ -1352,7 +1364,7 @@ func hasCommonAncestor(ctx context.Context, g Git, a, b string) bool {
 	if ValidateSHA(a) != nil || ValidateSHA(b) != nil {
 		return false
 	}
-	mb, err := g.Run(ctx, "merge-base", a, b)
+	mb, err := g.Run(ctx, "--no-lazy-fetch", "merge-base", a, b)
 	return err == nil && ValidateSHA(mb) == nil
 }
 
@@ -1686,13 +1698,13 @@ func rollbackApply(ctx context.Context, g Git, prevHead string) error {
 	if err := deinitDropped(rbCtx, g, prevHead); err != nil {
 		return fmt.Errorf("deinit dropped submodules: %w", err)
 	}
-	if _, err := g.Run(rbCtx, "update-index", "-q", "--refresh"); err != nil {
+	if _, err := g.Run(rbCtx, "-c", "core.fsync=none", "--no-lazy-fetch", "update-index", "-q", "--refresh"); err != nil {
 		var exit *exec.ExitError
 		if !errors.As(err, &exit) {
 			return fmt.Errorf("refresh index: %w", err)
 		}
 	}
-	if _, err := g.Run(rbCtx, "-c", "core.logAllRefUpdates=false", "checkout", "--quiet", "--detach", "--force", prevHead, "--"); err != nil {
+	if _, err := g.Run(rbCtx, "-c", "core.fsync=none", "-c", "core.logAllRefUpdates=false", "-c", "checkout.workers=0", "--no-lazy-fetch", "checkout", "--quiet", "--detach", "--force", prevHead, "--"); err != nil {
 		return fmt.Errorf("checkout previous HEAD: %w", err)
 	}
 	if _, err := g.Run(rbCtx, "submodule", "sync", "--quiet", "--recursive"); err != nil {
@@ -1704,7 +1716,7 @@ func rollbackApply(ctx context.Context, g Git, prevHead string) error {
 	if _, err := g.Run(rbCtx, "submodule", "update", "--quiet", "--init", "--recursive", "--force", "--no-fetch"); err != nil {
 		return fmt.Errorf("restore submodules: %w", err)
 	}
-	gotHead, err := g.Run(rbCtx, "rev-parse", "--verify", "--quiet", "HEAD")
+	gotHead, err := g.Run(rbCtx, "--no-lazy-fetch", "rev-parse", "--verify", "--quiet", "HEAD")
 	if err != nil {
 		return fmt.Errorf("verify HEAD: %w", err)
 	}
@@ -2256,8 +2268,10 @@ func checkoutFetchedWithGitDir(ctx context.Context, g Git, gitDir, commit string
 	}
 	// Re-stat the index first: a file whose stat info drifted (a copy, a
 	// touch) but whose content is unchanged would otherwise be rewritten by
-	// the forced checkout, and get a new mtime for nothing.
-	if _, err := g.Run(ctx, "-c", "core.fsync=none", "update-index", "-q", "--refresh"); err != nil {
+	// the forced checkout, and get a new mtime for nothing. Stay strictly
+	// offline (--no-lazy-fetch) so a partial clone never silently stalls on
+	// promisor fetches during workspace sync.
+	if _, err := g.Run(ctx, "-c", "core.fsync=none", "--no-lazy-fetch", "update-index", "-q", "--refresh"); err != nil {
 		// update-index exits 1 when files differ from the index, which a
 		// workspace with local edits does; checkout below handles them.
 		var exit *exec.ExitError
@@ -2265,7 +2279,7 @@ func checkoutFetchedWithGitDir(ctx context.Context, g Git, gitDir, commit string
 			return err
 		}
 	}
-	_, err := g.Run(ctx, "-c", "core.fsync=none", "-c", "core.logAllRefUpdates=false", "-c", "checkout.workers=0", "checkout", "--quiet", "--detach", "--force", commit, "--")
+	_, err := g.Run(ctx, "-c", "core.fsync=none", "-c", "core.logAllRefUpdates=false", "-c", "checkout.workers=0", "--no-lazy-fetch", "checkout", "--quiet", "--detach", "--force", commit, "--")
 	return err
 }
 
@@ -2476,9 +2490,12 @@ func checkoutSub(ctx context.Context, pg Git, rel string, s SubCheckout) (retErr
 	if _, err := pg.Run(ctx, "submodule", "init", "--quiet", "--", rel); err != nil {
 		return err
 	}
-	gitDir, err := pg.Run(ctx, "rev-parse", "--absolute-git-dir")
-	if err != nil {
-		return err
+	gitDir := resolveGitDir(pg.Dir)
+	if gitDir == "" {
+		gitDir, err = pg.Run(ctx, "rev-parse", "--absolute-git-dir")
+		if err != nil {
+			return err
+		}
 	}
 	kept := filepath.Join(gitDir, "modules", filepath.FromSlash(name))
 	if _, err := os.Stat(kept); err == nil {

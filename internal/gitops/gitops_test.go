@@ -1896,7 +1896,7 @@ func TestApplySkipsRedundantForksOnNonSubmoduleRepo(t *testing.T) {
 	// Applying with commit == base skips diff-tree completely.
 	calls = nil
 	var baseBuf bytes.Buffer
-	if err := writeSelfContainedBundle(t.Context(), Git{Dir: agent}, base, snap.Commit, []string{base}, []string{base}, &baseBuf); err != nil {
+	if err := writeSelfContainedBundle(t.Context(), Git{Dir: agent}, base, snap.Commit, []string{base}, []string{base}, 0, &baseBuf); err != nil {
 		t.Fatal(err)
 	}
 	baseBundle := filepath.Join(t.TempDir(), "base.bundle")
@@ -2039,5 +2039,95 @@ func TestAnchorCommitAndSnapshotPureGoFastPaths(t *testing.T) {
 	anchor, ts = AnchorCommit(t.Context(), localOnly)
 	if anchor != localSHA || ts <= 0 {
 		t.Fatalf("AnchorCommit(local-only) = (%q, %d), want (%q, >0)", anchor, ts, localSHA)
+	}
+}
+
+// Verify checkoutFetchedWithGitDir stays strictly offline (--no-lazy-fetch)
+// even when origin is reachable: checking out a commit whose blob is missing
+// from a --filter=blob:none partial clone must fail hard rather than silently
+// fetching from the promisor remote. Also verify single-commit bundles
+// (interesting == 1) skip `git rev-list --objects` while staying self-contained.
+func TestCheckoutNeverLazyFetchesAndSingleCommitBundleSkipsRevListObjects(t *testing.T) {
+	remote := t.TempDir()
+	git(t, remote, "init", "--bare", "-b", "main")
+	git(t, remote, "config", "uploadpack.allowFilter", "true")
+	git(t, remote, "config", "uploadpack.allowAnySHA1InWant", "true")
+
+	agent := t.TempDir()
+	git(t, agent, "clone", "--quiet", remote, ".")
+	git(t, agent, "config", "user.email", "t@t")
+	git(t, agent, "config", "user.name", "t")
+	write(t, filepath.Join(agent, "a.txt"), "old-content\n")
+	git(t, agent, "add", ".")
+	git(t, agent, "commit", "-q", "-m", "c1")
+	c1 := strings.TrimSpace(git(t, agent, "rev-parse", "HEAD"))
+	oldBlob := strings.TrimSpace(git(t, agent, "rev-parse", c1+":a.txt"))
+
+	write(t, filepath.Join(agent, "a.txt"), "new-content\n")
+	git(t, agent, "add", ".")
+	git(t, agent, "commit", "-q", "-m", "c2")
+	c2 := strings.TrimSpace(git(t, agent, "rev-parse", "HEAD"))
+	git(t, agent, "push", "-q", "-u", "origin", "main")
+
+	// Partial clone at c2 has c1's commit+tree locally, NOT c1's oldBlob; origin
+	// stays live and reachable.
+	ws := t.TempDir()
+	git(t, ws, "clone", "--quiet", "--filter=blob:none", "file://"+remote, ".")
+	wg := Git{Dir: ws}
+	if _, err := wg.Run(t.Context(), "--no-lazy-fetch", "cat-file", "-e", oldBlob); err == nil {
+		t.Fatalf("expected oldBlob %s to be unmaterialized in partial clone", oldBlob)
+	}
+	if err := checkoutFetchedWithGitDir(t.Context(), wg, resolveGitDir(ws), c1); err == nil {
+		t.Fatalf("checkoutFetchedWithGitDir(c1) succeeded by lazy-fetching from live promisor origin")
+	}
+	if _, err := wg.Run(t.Context(), "--no-lazy-fetch", "cat-file", "-e", oldBlob); err == nil {
+		t.Fatalf("checkoutFetchedWithGitDir materialized promisor blob %s from origin", oldBlob)
+	}
+
+	// Single-commit bundle (interesting == 1) on top of base must skip
+	// `git rev-list --objects` yet remain self-contained offline on a partial clone.
+	write(t, filepath.Join(agent, "a.txt"), "edited-after-c2\n")
+	write(t, filepath.Join(agent, "b.txt"), "brand-new\n")
+	snap, err := Snapshot(t.Context(), agent)
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	var calls [][]string
+	ag := Git{
+		Dir: snap.Root,
+		Command: func(ctx context.Context, dir string, args []string) (*exec.Cmd, error) {
+			calls = append(calls, slices.Clone(args))
+			c := exec.CommandContext(ctx, "git", args...)
+			c.Dir = dir
+			return c, nil
+		},
+	}
+	var bundleBuf bytes.Buffer
+	if err := bundleWithHave(t.Context(), ag, snap.Commit, c2, "", &bundleBuf); err != nil {
+		t.Fatalf("bundleWithHave: %v", err)
+	}
+	for _, args := range calls {
+		if slices.Contains(args, "--objects") {
+			t.Errorf("unexpected rev-list --objects fork for single-commit bundle: %v", args)
+		}
+	}
+
+	// Sever origin on ws and verify the single-commit bundle applies cleanly offline.
+	git(t, ws, "remote", "set-url", "origin", "/nonexistent-origin")
+	bundlePath := filepath.Join(t.TempDir(), "single.bundle")
+	if err := os.WriteFile(bundlePath, bundleBuf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	changed, _, err := ApplyWithTimings(t.Context(), wg, bundlePath, snap.Commit, c2, nil)
+	if err != nil {
+		t.Fatalf("ApplyWithTimings(single-commit bundle offline): %v", err)
+	}
+	if changed != 2 {
+		t.Fatalf("changed = %d, want 2", changed)
+	}
+	gotA, _ := os.ReadFile(filepath.Join(ws, "a.txt"))
+	gotB, _ := os.ReadFile(filepath.Join(ws, "b.txt"))
+	if string(gotA) != "edited-after-c2\n" || string(gotB) != "brand-new\n" {
+		t.Fatalf("applied files = (%q, %q), want (edited-after-c2, brand-new)", gotA, gotB)
 	}
 }
