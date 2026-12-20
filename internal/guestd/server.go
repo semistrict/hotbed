@@ -1152,13 +1152,14 @@ func startCommandError(argv []string, err error) error {
 	if errors.Is(err, exec.ErrNotFound) ||
 		errors.Is(err, os.ErrNotExist) ||
 		errors.Is(err, syscall.ENOENT) ||
+		errors.Is(err, syscall.ENAMETOOLONG) ||
 		errors.Is(err, syscall.EACCES) ||
 		errors.Is(err, syscall.ENOEXEC) ||
 		errors.Is(err, syscall.EISDIR) ||
 		errors.Is(err, syscall.ENOTDIR) {
 		msg := "start command: " + err.Error()
 		if len(argv) > 0 &&
-			(errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOENT)) &&
+			(errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ENAMETOOLONG)) &&
 			looksLikeShellCommand(argv[0]) {
 			msg += "; argv[0] is executed directly without a shell — pass e.g. sh -c '...' to run shell syntax"
 		}

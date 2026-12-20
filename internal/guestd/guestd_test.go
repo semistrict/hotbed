@@ -1341,4 +1341,23 @@ func TestStartCommandUserExecErrors(t *testing.T) {
 	if strings.Contains(err.Error(), "sh -c") {
 		t.Fatalf("StartCommand(missing bin) err = %q, unexpected sh -c hint for plain binary name", err.Error())
 	}
+
+	// Long multi-line shell script passed as argv[0] (contains '/' and exceeds
+	// NAME_MAX, so execve returns ENAMETOOLONG): must still be classified as
+	// FailedPrecondition with the sh -c hint rather than CodeInternal.
+	longScript := "set -euo pipefail\n" + strings.Repeat("echo /work/check && ", 20) + "true\n"
+	_, err = client.StartCommand(ctx, &guestdv1.StartCommandRequest{
+		Id:   "shell-script-long-1",
+		Argv: []string{longScript},
+		Dir:  workDir,
+	})
+	if err == nil {
+		t.Fatal("StartCommand with long shell script succeeded, want error")
+	}
+	if connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("StartCommand(long shell script) code = %v, want FailedPrecondition (err=%v)", connect.CodeOf(err), err)
+	}
+	if !strings.Contains(err.Error(), "sh -c") {
+		t.Fatalf("StartCommand(long shell script) err = %q, want sh -c hint", err.Error())
+	}
 }
