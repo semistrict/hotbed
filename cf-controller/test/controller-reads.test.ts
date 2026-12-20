@@ -2484,4 +2484,94 @@ describe("ControllerDO SQLite writes", () => {
 			expect(store.freshens.list(0).map((f) => f.id)).toEqual(["f-proj-active"]);
 		});
 	});
+
+	it("caches CIStore workflows and webhooks with clone isolation, write invalidation, and rollback safety", async () => {
+		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName("ci-config-cache");
+		const now = 1_860_000_000_000;
+		await runInDurableObject(stub, (instance: ControllerDO) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			store.ci.upsertWorkflow({
+				id: "wf-1",
+				project: "alpha",
+				repo: "alpha",
+				name: "ci",
+				workflowName: "CI",
+				workflowFile: ".github/workflows/ci.yml",
+				workflowYaml: "name: CI\n",
+				defaultRef: "main",
+				pushBranchesJson: "[]",
+				pushTagsJson: "[]",
+				pullRequest: 1,
+				cronsJson: "[]",
+				workflowDispatch: 1,
+				paused: 0,
+				keepOnFail: 0,
+				jobCount: 1,
+				matrixJobCount: 1,
+				jobKeysJson: '["test"]',
+				excludeJobsJson: "[]",
+				nextAt: 0,
+				createdAt: now,
+				updatedAt: now,
+			});
+			store.ci.insertWebhook({
+				id: "wh-1",
+				project: "alpha",
+				repo: "alpha",
+				githubHost: "github.com",
+				githubRepo: "org/alpha",
+				secret: "secret-1",
+				reportMode: "check_runs",
+				active: 1,
+				createdAt: now,
+				updatedAt: now,
+			});
+		});
+
+		// Warm both caches once.
+		const warm = await rowsReadBy(stub, (store) => ({
+			wfs: store.ci.listWorkflows("alpha"),
+			whs: store.ci.listWebhooks("alpha"),
+		}));
+		expect(warm.rowsRead).toBeGreaterThan(0);
+		expect(warm.result.wfs.map((w) => w.id)).toEqual(["wf-1"]);
+		expect(warm.result.whs.map((h) => h.id)).toEqual(["wh-1"]);
+
+		// Steady-state reads hit memory with 0 SQLite reads and isolate caller mutations.
+		const steady = await rowsReadBy(stub, (store) => {
+			const wf = store.ci.tryGetWorkflow("alpha", "ci");
+			const wh = store.ci.tryGetWebhook("wh-1");
+			const allWfs = store.ci.listWorkflows("");
+			const allWhs = store.ci.listWebhooks("");
+			if (wf) wf.workflowName = "MUTATED";
+			if (wh) wh.githubRepo = "MUTATED";
+			return {
+				wfCount: allWfs.length,
+				whCount: allWhs.length,
+				cleanWfName: store.ci.tryGetWorkflow("alpha", "ci")?.workflowName,
+				cleanWhRepo: store.ci.tryGetWebhook("wh-1")?.githubRepo,
+			};
+		});
+		expect(steady.rowsRead).toBe(0);
+		expect(steady.result).toEqual({
+			wfCount: 1,
+			whCount: 1,
+			cleanWfName: "CI",
+			cleanWhRepo: "org/alpha",
+		});
+
+		// Rollback invalidates caches so rolled-back workflow/webhook mutations never leak.
+		await runInDurableObject(stub, (instance: ControllerDO) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			expect(() =>
+				store.kernel.tx(() => {
+					store.ci.updateWorkflow("wf-1", { workflowName: "GHOST" });
+					store.ci.updateWebhook("wh-1", { active: 0 });
+					throw new Error("rollback");
+				}),
+			).toThrow("rollback");
+			expect(store.ci.tryGetWorkflow("alpha", "ci")?.workflowName).toBe("CI");
+			expect(store.ci.tryGetWebhook("wh-1")?.active).toBe(1);
+		});
+	});
 });

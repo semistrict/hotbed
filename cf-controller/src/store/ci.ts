@@ -43,6 +43,8 @@ export class CIStore {
 	private hasRunningRunCache: boolean | null = null;
 	private earliestWorkflowNextAtCache: number | null | undefined = undefined;
 	private earliestDueReportCache: number | null | undefined = undefined;
+	private workflowsCache: CIWorkflowRow[] | null = null;
+	private webhooksCache: CIGithubWebhookRow[] | null = null;
 	private readonly runDurationsCache = new Map<
 		string,
 		{ limit: number; rows: Array<{ id: string; conclusion: string; durationMs: number }> }
@@ -63,6 +65,8 @@ export class CIStore {
 			this.hasRunningRunCache = null;
 			this.earliestWorkflowNextAtCache = undefined;
 			this.earliestDueReportCache = undefined;
+			this.workflowsCache = null;
+			this.webhooksCache = null;
 			this.runDurationsCache.clear();
 			this.jobDurationsCache.clear();
 		});
@@ -729,6 +733,28 @@ export class CIStore {
 		return expired;
 	}
 
+	private ensureWorkflowsCache(): CIWorkflowRow[] {
+		if (this.workflowsCache === null) {
+			this.workflowsCache = this.sql.db
+				.select()
+				.from(ciWorkflows)
+				.orderBy(asc(ciWorkflows.project), asc(ciWorkflows.name))
+				.all();
+		}
+		return this.workflowsCache;
+	}
+
+	private ensureWebhooksCache(): CIGithubWebhookRow[] {
+		if (this.webhooksCache === null) {
+			this.webhooksCache = this.sql.db
+				.select()
+				.from(ciGithubWebhooks)
+				.orderBy(asc(ciGithubWebhooks.project), desc(ciGithubWebhooks.createdAt))
+				.all();
+		}
+		return this.webhooksCache;
+	}
+
 	upsertWorkflow(row: typeof ciWorkflows.$inferInsert): void {
 		try {
 			this.sql.db
@@ -760,6 +786,7 @@ export class CIStore {
 				.run();
 		} finally {
 			this.earliestWorkflowNextAtCache = undefined;
+			this.workflowsCache = null;
 		}
 	}
 
@@ -775,27 +802,16 @@ export class CIStore {
 	}
 
 	tryGetWorkflow(project: string, name: string): CIWorkflowRow | undefined {
-		return this.sql.db
-			.select()
-			.from(ciWorkflows)
-			.where(and(eq(ciWorkflows.project, project), eq(ciWorkflows.name, name)))
-			.get();
+		const row = this.ensureWorkflowsCache().find((w) => w.project === project && w.name === name);
+		return row ? { ...row } : undefined;
 	}
 
 	listWorkflows(project: string): CIWorkflowRow[] {
+		const all = this.ensureWorkflowsCache();
 		if (project) {
-			return this.sql.db
-				.select()
-				.from(ciWorkflows)
-				.where(eq(ciWorkflows.project, project))
-				.orderBy(asc(ciWorkflows.name))
-				.all();
+			return all.filter((w) => w.project === project).map((w) => ({ ...w }));
 		}
-		return this.sql.db
-			.select()
-			.from(ciWorkflows)
-			.orderBy(asc(ciWorkflows.project), asc(ciWorkflows.name))
-			.all();
+		return all.map((w) => ({ ...w }));
 	}
 
 	deleteWorkflow(project: string, name: string): boolean {
@@ -808,6 +824,7 @@ export class CIStore {
 				.run();
 		} finally {
 			this.earliestWorkflowNextAtCache = undefined;
+			this.workflowsCache = null;
 		}
 		return true;
 	}
@@ -841,6 +858,7 @@ export class CIStore {
 			if ("paused" in patch || "nextAt" in patch) {
 				this.earliestWorkflowNextAtCache = undefined;
 			}
+			this.workflowsCache = null;
 		}
 	}
 
@@ -882,11 +900,19 @@ export class CIStore {
 	}
 
 	insertWebhook(row: typeof ciGithubWebhooks.$inferInsert): void {
-		this.sql.db.insert(ciGithubWebhooks).values(row).run();
+		try {
+			this.sql.db.insert(ciGithubWebhooks).values(row).run();
+		} finally {
+			this.webhooksCache = null;
+		}
 	}
 
 	updateWebhook(id: string, patch: Partial<typeof ciGithubWebhooks.$inferInsert>): void {
-		this.sql.db.update(ciGithubWebhooks).set(patch).where(eq(ciGithubWebhooks.id, id)).run();
+		try {
+			this.sql.db.update(ciGithubWebhooks).set(patch).where(eq(ciGithubWebhooks.id, id)).run();
+		} finally {
+			this.webhooksCache = null;
+		}
 	}
 
 	getWebhook(id: string): CIGithubWebhookRow {
@@ -898,29 +924,26 @@ export class CIStore {
 	}
 
 	tryGetWebhook(id: string): CIGithubWebhookRow | undefined {
-		return this.sql.db.select().from(ciGithubWebhooks).where(eq(ciGithubWebhooks.id, id)).get();
+		const row = this.ensureWebhooksCache().find((h) => h.id === id);
+		return row ? { ...row } : undefined;
 	}
 
 	listWebhooks(project: string): CIGithubWebhookRow[] {
+		const all = this.ensureWebhooksCache();
 		if (project) {
-			return this.sql.db
-				.select()
-				.from(ciGithubWebhooks)
-				.where(eq(ciGithubWebhooks.project, project))
-				.orderBy(desc(ciGithubWebhooks.createdAt))
-				.all();
+			return all.filter((h) => h.project === project).map((h) => ({ ...h }));
 		}
-		return this.sql.db
-			.select()
-			.from(ciGithubWebhooks)
-			.orderBy(asc(ciGithubWebhooks.project), desc(ciGithubWebhooks.createdAt))
-			.all();
+		return all.map((h) => ({ ...h }));
 	}
 
 	deleteWebhook(id: string): boolean {
 		const existing = this.tryGetWebhook(id);
 		if (!existing) return false;
-		this.sql.db.delete(ciGithubWebhooks).where(eq(ciGithubWebhooks.id, id)).run();
+		try {
+			this.sql.db.delete(ciGithubWebhooks).where(eq(ciGithubWebhooks.id, id)).run();
+		} finally {
+			this.webhooksCache = null;
+		}
 		return true;
 	}
 

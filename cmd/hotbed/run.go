@@ -477,30 +477,59 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 			return 0, false, err
 		}
 	}
-	// AnchorCommit and refuseCIStep are independent (local git vs controller RPC):
-	// overlap them so AnchorCommit's git forks stay off the startup critical path.
-	anchorCtx, cancelAnchor := context.WithCancel(ctx)
-	var anchorWG sync.WaitGroup
-	if dir != "" {
-		anchorWG.Go(func() {
-			baseCommit, baseCommitTime = gitops.AnchorCommit(anchorCtx, dir)
-		})
-	}
-	startupPhase(d.stderr, "checking CI coverage for %s", repo)
-	ciErr := c.refuseCIStep(ctx, d, session, repo, dir, req.Args)
-	if ciErr != nil {
-		cancelAnchor()
-		anchorWG.Wait()
-		return 0, false, ciErr
-	}
-	anchorWG.Wait()
-	cancelAnchor()
 	var memEst int64
 	if c.Mem != "" {
 		if memEst, err = parseSize(c.Mem); err != nil {
 			return 0, false, err
 		}
 	}
+	// Overlap independent pre-placement work: AnchorCommit (local git),
+	// prepareSync (local read-only snapshot + setup steps), refuseCIStep
+	// (FindCoveringCIJobs RPC), and workspaceNode (ListWorkspaces RPC for -w).
+	// prepareSync keeps running into workspace placement so its snapshot is
+	// already ready when Sync begins; any error cancels it cleanly.
+	var (
+		preparedSyncRes *preparedSync
+		prepWG          sync.WaitGroup
+		waitPrepared    func() *preparedSync
+	)
+	prepCtx, cancelPrep := context.WithCancel(ctx)
+	defer func() {
+		cancelPrep()
+		prepWG.Wait()
+	}()
+	if dir != "" {
+		prepWG.Go(func() {
+			preparedSyncRes = prepareSync(prepCtx, repo, dir, "", 0, false)
+		})
+	}
+	anchorCtx, cancelAnchor := context.WithCancel(ctx)
+	var preWG sync.WaitGroup
+	if dir != "" {
+		preWG.Go(func() {
+			baseCommit, baseCommitTime = gitops.AnchorCommit(anchorCtx, dir)
+		})
+	}
+	var (
+		wsNode    string
+		wsRuntime string
+		wsNodeErr error
+	)
+	if c.Workspace != "" {
+		preWG.Go(func() {
+			wsNode, wsRuntime, wsNodeErr = c.workspaceNode(anchorCtx, d, session, c.Workspace)
+		})
+	}
+	startupPhase(d.stderr, "checking CI coverage for %s", repo)
+	ciErr := c.refuseCIStep(ctx, d, session, repo, dir, req.Args)
+	if ciErr != nil {
+		cancelAnchor()
+		cancelPrep()
+		preWG.Wait()
+		return 0, false, ciErr
+	}
+	preWG.Wait()
+	cancelAnchor()
 	pl := c.placement(req)
 	pl.Kvm = c.KVM
 	pl.MemoryEstimateBytes = memEst
@@ -508,20 +537,18 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 		// A session has one workspace per (node, runtime) (throwaways aside):
 		// pinned to its node and runtime, the run gets that workspace, which is
 		// checked below.
-		startupPhase(d.stderr, "locating workspace %s", c.Workspace)
-		node, wsRuntime, err := c.workspaceNode(ctx, d, session, c.Workspace)
-		if err != nil {
-			return 0, false, err
+		if wsNodeErr != nil {
+			return 0, false, wsNodeErr
 		}
-		if c.Node != "" && c.Node != node {
-			return 0, false, api.Errorf(api.CodeInvalidArgs, "workspace %s is on %s, not --node %s", c.Workspace, node, c.Node).
+		if c.Node != "" && c.Node != wsNode {
+			return 0, false, api.Errorf(api.CodeInvalidArgs, "workspace %s is on %s, not --node %s", c.Workspace, wsNode, c.Node).
 				WithSuggestion("drop --node: -w says where it runs")
 		}
 		if c.Runtime != "" && wsRuntime != "" && c.Runtime != wsRuntime {
 			return 0, false, api.Errorf(api.CodeInvalidArgs, "workspace %s uses runtime %s, not --runtime %s", c.Workspace, wsRuntime, c.Runtime).
 				WithSuggestion("drop --runtime: -w says where it runs")
 		}
-		pl.Node = node
+		pl.Node = wsNode
 		if pl.Runtime == "" && wsRuntime != "" {
 			pl.Runtime = wsRuntime
 		}
@@ -547,26 +574,17 @@ func (c *runCmd) Raw(ctx context.Context, d deps) (int, bool, error) {
 			queueWait = maxQueueWait
 		}
 	}
-	// Snapshot the local checkout and read its setup steps concurrently with
-	// remote workspace placement/forking so they are already ready when Sync
-	// starts (and never recompute AnchorCommit a second time).
-	var (
-		preparedSyncRes *preparedSync
-		prepWG          sync.WaitGroup
-		waitPrepared    func() *preparedSync
-	)
 	if dir != "" {
-		prepCtx, cancelPrep := context.WithCancel(ctx)
-		prepWG.Go(func() {
-			preparedSyncRes = prepareSync(prepCtx, repo, dir, baseCommit, baseCommitTime, true)
-		})
-		defer func() {
-			cancelPrep()
-			prepWG.Wait()
-		}()
 		waitPrepared = func() *preparedSync {
 			prepWG.Wait()
-			return preparedSyncRes
+			if preparedSyncRes == nil {
+				return nil
+			}
+			cp := *preparedSyncRes
+			cp.anchor = baseCommit
+			cp.anchorTime = baseCommitTime
+			cp.anchorKnown = true
+			return &cp
 		}
 	}
 	var (
