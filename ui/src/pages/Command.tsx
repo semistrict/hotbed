@@ -473,7 +473,12 @@ const FILTERED_POLL_MS = 5000;
 export function LogCard({ id, live, tty, filter }: { id: string; live: boolean; tty: boolean; filter?: OutputFilter }) {
   const filtered = hasOutputFilter(filter);
   const [view, setView] = useState<LogCardView>(filtered ? "filtered" : tty ? "terminal" : "lines");
-  const log = useQuery({ queryKey: ["log", id], queryFn: () => clients.workspaces.getLogLines({ id, tail: 2000 }), enabled: view !== "filtered", refetchInterval: live && view === "lines" ? 1000 : false });
+  const log = useQuery({
+    queryKey: ["log", id],
+    queryFn: () => clients.workspaces.getLogLines({ id, tail: 2000 }),
+    enabled: view === "lines",
+    refetchInterval: live && view === "lines" ? 1000 : false,
+  });
   const filteredOutput = useQuery({
     queryKey: ["output-filtered", id],
     queryFn: () => clients.workspaces.queryOutput({ id }),
@@ -521,13 +526,17 @@ export function LogCard({ id, live, tty, filter }: { id: string; live: boolean; 
       sub={
         view === "filtered"
           ? filteredSub(filteredOutput.data, filteredOutput.isLoading, filteredOutput.isError, live)
-          : [
-              log.isLoading ? "Loading" : log.isError ? "Unavailable" : searching ? `${matches.length} of ${lines.length} lines match` : live ? "Live" : "Captured",
-              log.data?.cut ? `the last ${lines.length} lines that fit` : null,
-              filtered ? "unfiltered" : null,
-            ]
-              .filter(Boolean)
-              .join(" · ")
+          : view === "terminal"
+            ? live
+              ? "Live"
+              : "Captured"
+            : [
+                log.isLoading ? "Loading" : log.isError ? "Unavailable" : searching ? `${matches.length} of ${lines.length} lines match` : live ? "Live" : "Captured",
+                log.data?.cut ? `the last ${lines.length} lines that fit` : null,
+                filtered ? "unfiltered" : null,
+              ]
+                .filter(Boolean)
+                .join(" · ")
       }
       right={
         <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">

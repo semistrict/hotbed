@@ -26,10 +26,21 @@ export interface CIRunSearch {
   job?: string;
 }
 
+const INITIAL_CI_LOG_BYTES = 512 * 1024;
+const MAX_CI_LOG_BYTES = 4 * 1024 * 1024;
+
 export function isCIRunActive(data?: { run?: { status: string }; jobs?: ReadonlyArray<{ status: string }> }): boolean {
   if (!data) return false;
   if (data.run?.status === "running" || data.run?.status === "queued") return true;
   return (data.jobs ?? []).some((j) => j.status === "running" || j.status === "queued");
+}
+
+export function ciLogQueryKey(runId: string, jobId: string, attempt: number, status: string, maxBytes: number) {
+  return ["ci-log", runId, jobId, attempt, status, maxBytes] as const;
+}
+
+export function keepPreviousForSameJob<T>(prev: T | undefined, prevQuery: { queryKey: readonly unknown[] } | undefined, jobId: string): T | undefined {
+  return prevQuery?.queryKey[2] === jobId ? prev : undefined;
 }
 
 export function CIRunPage() {
@@ -60,20 +71,23 @@ export function CIRunPage() {
   const nowMs = useNow(isRunActive);
   const selectedJobId = search.job && jobs.some((j) => j.id === search.job) ? search.job : (jobs[0]?.id ?? "");
   const selectedJob = jobs.find((j) => j.id === selectedJobId);
+  const selectedJobKey = `${selectedJobId}:${selectedJob?.attempt ?? 1}`;
+  const [logLimits, setLogLimits] = useState<Record<string, number>>({});
+  const logLimit = logLimits[selectedJobKey] ?? INITIAL_CI_LOG_BYTES;
 
   const { data: logData } = useQuery({
-    queryKey: ["ci-log", id, selectedJobId, selectedJob?.attempt ?? 1],
-    queryFn: () => clients.ci.getCILog({ runId: id, jobId: selectedJobId, afterOffset: 0n, maxBytes: 512 * 1024 }),
+    queryKey: ciLogQueryKey(id, selectedJobId, selectedJob?.attempt ?? 1, selectedJob?.status ?? "", logLimit),
+    queryFn: () => clients.ci.getCILog({ runId: id, jobId: selectedJobId, afterOffset: 0n, maxBytes: logLimit }),
     enabled: tab === "logs" && Boolean(selectedJobId),
     refetchInterval: selectedJob?.status === "running" ? 1000 : false,
-    placeholderData: keepPreviousData,
+    placeholderData: (prev, prevQuery) => keepPreviousForSameJob(prev, prevQuery, selectedJobId),
   });
 
   const { data: hydratedOutputs } = useQuery({
     queryKey: ["ci-output", id, selectedJobId, selectedJob?.attempt ?? 1],
     queryFn: () => clients.ci.getCIOutput({ runId: id, jobId: selectedJobId }),
-    enabled: Boolean(selectedJobId && selectedJob && Object.keys(selectedJob.outputs).length > 0),
-    placeholderData: keepPreviousData,
+    enabled: tab === "logs" && Boolean(selectedJobId && selectedJob && Object.keys(selectedJob.outputs).length > 0),
+    placeholderData: (prev, prevQuery) => keepPreviousForSameJob(prev, prevQuery, selectedJobId),
   });
 
   const rerunMut = useMutation({
@@ -561,6 +575,40 @@ export function CIRunPage() {
             <pre className="max-h-[520px] overflow-auto rounded-md border bg-muted/40 p-3 font-mono text-xs whitespace-pre-wrap break-words">
               {logData?.text || selectedJob?.summary || "(no log output yet)"}
             </pre>
+            {logData && !logData.eof && logData.nextOffset > 0n && (
+              <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/30 px-3 py-1.5 font-mono text-xs text-muted-foreground">
+                <span>
+                  Showing first {bytes(Number(logData.nextOffset))}
+                  {logData.totalBytes > logData.nextOffset ? ` of ${bytes(Number(logData.totalBytes))}` : ""}
+                </span>
+                <div className="flex items-center gap-2">
+                  {logLimit < MAX_CI_LOG_BYTES && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="h-6 px-2 font-mono text-xs"
+                      onClick={() =>
+                        setLogLimits((prev) => ({
+                          ...prev,
+                          [selectedJobKey]: Math.min(MAX_CI_LOG_BYTES, logLimit * 4),
+                        }))
+                      }
+                    >
+                      Load up to {bytes(Math.min(MAX_CI_LOG_BYTES, logLimit * 4))}
+                    </Button>
+                  )}
+                  {selectedJob?.commandId && (
+                    <Link
+                      to="/commands/$id"
+                      params={{ id: selectedJob.commandId }}
+                      className="text-primary hover:underline"
+                    >
+                      Open full command output →
+                    </Link>
+                  )}
+                </div>
+              </div>
+            )}
 
             {hydratedOutputs && Object.keys(hydratedOutputs.outputs).length > 0 && (
               <div className="mt-4 space-y-2">

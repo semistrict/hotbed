@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import { hhmmssms } from "../lib/format";
 import { OutputFilterSchema, OutputLineSchema, OutputQuerySchema, type OutputFilter } from "../api";
 import { FilteredOutput, LogCard, LogView } from "./Command";
+import { ciLogQueryKey, keepPreviousForSameJob } from "./CIRun";
 
 describe("Command output timestamps", () => {
   it("renders a Timestamps checkbox in the Output header when viewing lines", () => {
@@ -80,5 +81,28 @@ describe("Command output filters", () => {
     const none = create(OutputQuerySchema, { totalLines: 12n, matches: 0n, omitted: "the filter --grep 'FAIL' matched none of its 12 lines: --unfiltered reads them all" });
     const noneHtml = renderToStaticMarkup(<FilteredOutput filter={filter} answer={none} error={null} live={false} />);
     expect(noneHtml).toContain("matched none of its 12 lines");
+  });
+
+  it("opens on the Terminal view for TTY commands without fetching lines or showing Loading subtitle", () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <LogCard id="c-tty" live={true} tty={true} />
+      </QueryClientProvider>,
+    );
+    expect(html).toMatch(/<button[^>]*aria-selected="true"[^>]*>Terminal<\/button>/);
+    expect(html).toContain("Live");
+    expect(html).not.toContain("Loading");
+    expect(qc.getQueryState(["log", "c-tty"])?.fetchStatus).not.toBe("fetching");
+  });
+});
+
+describe("CIRun log query helpers", () => {
+  it("changes ciLogQueryKey across status transitions and keeps placeholder data only for the same job", () => {
+    const runningKey = ciLogQueryKey("run-1", "job-a", 1, "running", 512 * 1024);
+    const completedKey = ciLogQueryKey("run-1", "job-a", 1, "completed", 512 * 1024);
+    expect(runningKey).not.toEqual(completedKey);
+    expect(keepPreviousForSameJob("log-a", { queryKey: runningKey }, "job-a")).toBe("log-a");
+    expect(keepPreviousForSameJob("log-a", { queryKey: runningKey }, "job-b")).toBeUndefined();
   });
 });
