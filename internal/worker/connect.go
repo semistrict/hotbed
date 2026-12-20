@@ -151,6 +151,8 @@ func keep(ctx context.Context, what string, kicked, wake <-chan struct{}, onOK f
 
 func keepWithFailureHook(ctx context.Context, what string, kicked, wake <-chan struct{}, onOK func(), onFail func(error), once func(context.Context) (bool, error)) error {
 	failures := 0
+	timer := time.NewTimer(api.ReportInterval)
+	defer timer.Stop()
 	for {
 		if wake != nil {
 			select {
@@ -198,10 +200,11 @@ func keepWithFailureHook(ctx context.Context, what string, kicked, wake <-chan s
 			k = nil
 			w = wake
 		}
+		timer.Reset(wait)
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-time.After(wait):
+		case <-timer.C:
 		case <-k:
 		case <-w:
 		}
@@ -235,6 +238,9 @@ func (p *pusher) once(ctx context.Context) (bool, error) {
 		}
 		p.eng.markSaved(gen)
 		return true, nil
+	}
+	if !p.checkpoint && p.applied == p.eng.db.newestEventSeq() {
+		return p.pushOutbox(ctx)
 	}
 	oldest, newest, err := p.eng.db.eventRange()
 	if err != nil {
@@ -343,6 +349,10 @@ func (p *pusher) pushOutbox(ctx context.Context) (bool, error) {
 // deliver sends each pending record of kind k with save, oldest first, and
 // drops it from worker.db once save returns.
 func deliver[T proto.Message](ctx context.Context, d *db, k pendingKind[T], save func(context.Context, T) error) error {
+	gen := k.gen(d).Load()
+	if gen == k.cleanGen(d).Load() {
+		return nil
+	}
 	pending, err := k.list(d)
 	if err != nil {
 		return err
@@ -357,6 +367,7 @@ func deliver[T proto.Message](ctx context.Context, d *db, k pendingKind[T], save
 			return err
 		}
 	}
+	k.cleanGen(d).Store(gen)
 	return nil
 }
 

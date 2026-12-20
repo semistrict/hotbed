@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"slices"
+	"sync/atomic"
 
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
@@ -40,6 +41,14 @@ type db struct {
 	sql   *sql.DB
 	q     *workerdb.Queries
 	epoch string
+
+	// Monotonic in-memory watermarks updated only after durable commits so
+	// idle pusher ticks skip redundant SQLite probes of events and outbox tables.
+	newestSeq             atomic.Int64
+	pendingDiagGen        atomic.Uint64
+	pendingDiagCleanGen   atomic.Uint64
+	pendingSampleGen      atomic.Uint64
+	pendingSampleCleanGen atomic.Uint64
 }
 
 func openDB(ctx context.Context, path string) (*db, error) {
@@ -66,7 +75,28 @@ func openDB(ctx context.Context, path string) (*db, error) {
 		s.Close()
 		return nil, err
 	}
+	var newest int64
+	if err := s.QueryRowContext(ctx, `SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'events'), 0)`).Scan(&newest); err != nil {
+		s.Close()
+		return nil, err
+	}
+	d.newestSeq.Store(newest)
+	// Start outbox generations ahead of cleanGen so the first pusher pass after
+	// restart always checks worker.db for any persisted unacknowledged items.
+	d.pendingDiagGen.Store(1)
+	d.pendingSampleGen.Store(1)
 	return d, nil
+}
+
+func (d *db) newestEventSeq() int64 { return d.newestSeq.Load() }
+
+func (d *db) recordNewestSeq(seq int64) {
+	for {
+		cur := d.newestSeq.Load()
+		if seq <= cur || d.newestSeq.CompareAndSwap(cur, seq) {
+			return
+		}
+	}
 }
 
 func (d *db) close() error { return d.sql.Close() }
@@ -104,7 +134,11 @@ func (d *db) commit(kind, id string, rec proto.Message, ev *pb.Event) error {
 	if ev.Seq, err = res.LastInsertId(); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	d.recordNewestSeq(ev.Seq)
+	return nil
 }
 
 // keep writes a record of the worker's own, which no event tells the
@@ -133,9 +167,11 @@ type outbox struct {
 
 // pendingKind is one kind of outbox record: how worker.db files it.
 type pendingKind[T proto.Message] struct {
-	kind string
-	new  func() T
-	key  func(T) (cmdID string, seq int32)
+	kind     string
+	new      func() T
+	key      func(T) (cmdID string, seq int32)
+	gen      func(*db) *atomic.Uint64
+	cleanGen func(*db) *atomic.Uint64
 }
 
 var (
@@ -145,11 +181,15 @@ var (
 		key: func(d *pb.CommandDiagnostics) (string, int32) {
 			return d.CommandId, d.GetIntervention().GetSeq()
 		},
+		gen:      func(d *db) *atomic.Uint64 { return &d.pendingDiagGen },
+		cleanGen: func(d *db) *atomic.Uint64 { return &d.pendingDiagCleanGen },
 	}
 	pendingSamples = pendingKind[*pb.CommandSample]{
-		kind: pendingSampleRecordKind,
-		new:  func() *pb.CommandSample { return &pb.CommandSample{} },
-		key:  func(s *pb.CommandSample) (string, int32) { return s.CommandId, s.Seq },
+		kind:     pendingSampleRecordKind,
+		new:      func() *pb.CommandSample { return &pb.CommandSample{} },
+		key:      func(s *pb.CommandSample) (string, int32) { return s.CommandId, s.Seq },
+		gen:      func(d *db) *atomic.Uint64 { return &d.pendingSampleGen },
+		cleanGen: func(d *db) *atomic.Uint64 { return &d.pendingSampleCleanGen },
 	}
 )
 
@@ -233,7 +273,17 @@ func (d *db) commitCommand(id string, rec *pb.CommandRecord, out outbox, ev *pb.
 	if ev.Seq, err = res.LastInsertId(); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	d.recordNewestSeq(ev.Seq)
+	if out.diagnostics != nil {
+		d.pendingDiagGen.Add(1)
+	}
+	if out.sample != nil {
+		d.pendingSampleGen.Add(1)
+	}
+	return nil
 }
 
 // loadFreshenBudget reads the persisted freshen budget JSON state, or nil if absent.
@@ -264,8 +314,11 @@ func (d *db) commitEvent(ev *pb.Event) error {
 	if err != nil {
 		return err
 	}
-	ev.Seq, err = res.LastInsertId()
-	return err
+	if ev.Seq, err = res.LastInsertId(); err != nil {
+		return err
+	}
+	d.recordNewestSeq(ev.Seq)
+	return nil
 }
 
 // all decodes every record of a kind into a new message and hands it to fn.

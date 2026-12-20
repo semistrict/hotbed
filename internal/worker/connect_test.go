@@ -1252,3 +1252,110 @@ func TestFollowDownloadsDirectlyFromGitHubAndNeverDowngrades(t *testing.T) {
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type recordingOutboxCluster struct {
+	hotbedv1connect.ClusterServiceClient
+	mu      sync.Mutex
+	applied int64
+	events  []*pb.Event
+	diags   []*pb.CommandDiagnostics
+	samples []*pb.CommandSample
+}
+
+func (c *recordingOutboxCluster) PushEvents(_ context.Context, req *pb.PushEventsRequest) (*pb.PushEventsResponse, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if req.Checkpoint != nil && req.Checkpoint.Seq > c.applied {
+		c.applied = req.Checkpoint.Seq
+	}
+	for _, ev := range req.Events {
+		c.events = append(c.events, ev)
+		if ev.Seq > c.applied {
+			c.applied = ev.Seq
+		}
+	}
+	return &pb.PushEventsResponse{Applied: c.applied}, nil
+}
+
+func (c *recordingOutboxCluster) SaveCommandDiagnostics(_ context.Context, req *pb.SaveCommandDiagnosticsRequest) (*pb.SaveCommandDiagnosticsResponse, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.diags = append(c.diags, req.Diagnostics)
+	return &pb.SaveCommandDiagnosticsResponse{}, nil
+}
+
+func (c *recordingOutboxCluster) SaveCommandSample(_ context.Context, req *pb.SaveCommandSampleRequest) (*pb.SaveCommandSampleResponse, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.samples = append(c.samples, req.Sample)
+	return &pb.SaveCommandSampleResponse{}, nil
+}
+
+// Verify pusher.once() executes zero SQLite queries once idle (applied == newest
+// and outbox clean), while still immediately delivering new events, diagnostics,
+// samples, and detecting controller-ahead-of-db epochs.
+func TestPusherIdleSkipsSQLiteAndDeliversNewEventsAndOutbox(t *testing.T) {
+	dir := t.TempDir()
+	store := &fake.Store{Root: filepath.Join(dir, "volumes")}
+	eng, err := NewEngine(t.Context(), EngineConfig{
+		Dir: dir, NodeID: "n1", Host: "ubu1",
+		Store: store, BaseImage: fake.BaseImage(store), Units: &fake.Units{}, System: fake.NewSystem(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { eng.Close() })
+
+	cl := &recordingOutboxCluster{}
+	p := &pusher{eng: eng, cluster: cl, clusterID: "cl"}
+
+	// Initial handshake + drain of empty outbox warms cleanGen.
+	if _, err := p.once(t.Context()); err != nil {
+		t.Fatalf("handshake once: %v", err)
+	}
+	if more, err := p.once(t.Context()); err != nil || more {
+		t.Fatalf("initial idle once = (%v, %v), want (false, nil)", more, err)
+	}
+
+	// Commit a new event with a diagnostic and sample in the outbox.
+	cmd := eng.newCommand(&pb.CommandRecord{Command: &pb.Command{Id: "cmd-1", WorkspaceId: "ws-1", State: running}})
+	eng.mu.Lock()
+	eng.commands["cmd-1"] = cmd
+	eng.saveCommand(cmd, change{
+		what: "paused",
+		out: outbox{
+			diagnostics: &pb.CommandDiagnostics{CommandId: "cmd-1", Intervention: &pb.CommandIntervention{Seq: 1}},
+			sample:      &pb.CommandSample{CommandId: "cmd-1", Seq: 1},
+		},
+	})
+	eng.mu.Unlock()
+
+	if _, err := p.once(t.Context()); err != nil {
+		t.Fatalf("deliver once: %v", err)
+	}
+	if len(cl.events) != 1 || len(cl.diags) != 1 || len(cl.samples) != 1 {
+		t.Fatalf("delivered events=%d diags=%d samples=%d, want 1 each", len(cl.events), len(cl.diags), len(cl.samples))
+	}
+
+	// Verify p.applied > newest still bypasses the idle fast path and starts a new epoch.
+	oldEpoch := eng.Epoch()
+	savedApplied := p.applied
+	p.applied = savedApplied + 10
+	if more, err := p.once(t.Context()); err != nil || !more {
+		t.Fatalf("ahead-of-db once = (%v, %v), want (true, nil)", more, err)
+	}
+	if eng.Epoch() == oldEpoch || p.known {
+		t.Fatalf("expected new epoch and p.known=false when applied > newest")
+	}
+	p.known = true
+	p.applied = savedApplied
+
+	// Close SQLite completely: an idle pusher.once() must execute zero SQLite
+	// queries and still return (false, nil).
+	if err := eng.db.sql.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if more, err := p.once(t.Context()); err != nil || more {
+		t.Fatalf("idle once with closed SQLite = (%v, %v), want (false, nil) (zero SQLite calls)", more, err)
+	}
+}
