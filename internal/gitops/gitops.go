@@ -620,8 +620,18 @@ func BundleForSyncWithHave(ctx context.Context, snap Snap, base, have string, w 
 		return BundleResult{}, fmt.Errorf("invalid snapshot commit: %w", err)
 	}
 	g := Git{Dir: snap.Root}
-	basePresent := base != "" && ValidateSHA(base) == nil && hasCommit(ctx, g, base)
-	havePresent := have != "" && !strings.EqualFold(have, base) && ValidateSHA(have) == nil && hasCommit(ctx, g, have)
+	baseValid := base != "" && ValidateSHA(base) == nil
+	haveValid := have != "" && !strings.EqualFold(have, base) && ValidateSHA(have) == nil
+	var basePresent, havePresent bool
+	switch {
+	case baseValid && haveValid:
+		present := hasCommits(ctx, g, base, have)
+		basePresent, havePresent = present[0], present[1]
+	case baseValid:
+		basePresent = hasCommit(ctx, g, base)
+	case haveValid:
+		havePresent = hasCommit(ctx, g, have)
+	}
 	if basePresent && hasCommonAncestor(ctx, g, snap.Commit, base) {
 		haveCommit := ""
 		subBase := base
@@ -746,15 +756,11 @@ func bundleSubs(ctx context.Context, snap Snap, base, prefix string, out *[]SubB
 				// present locally but blobs/trees from s.Commit^{tree} that
 				// changed before had are missing, so bundle them unless the
 				// two commits have identical trees.
-				commitTree, err := sg.Run(ctx, "rev-parse", "--verify", "--quiet", s.Commit+"^{tree}")
-				if err != nil {
+				trees, err := sg.Lines(ctx, "rev-parse", s.Commit+"^{tree}", had+"^{tree}")
+				if err != nil || len(trees) < 2 {
 					return err
 				}
-				hadTree, err := sg.Run(ctx, "rev-parse", "--verify", "--quiet", had+"^{tree}")
-				if err != nil {
-					return err
-				}
-				if commitTree == hadTree {
+				if trees[0] == trees[1] {
 					continue
 				}
 			}
@@ -802,6 +808,21 @@ func bundle(ctx context.Context, g Git, commit, base string, w io.Writer) error 
 	return bundleWithHave(ctx, g, commit, base, "", w)
 }
 
+func bundleCreateWithScratch(ctx context.Context, g Git, commit string, extraArgs []string, w io.Writer) error {
+	scratch, err := borrowObjects(ctx, g, len(commit) == 64)
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(scratch.Dir)
+	if _, err := scratch.Run(ctx, "update-ref", "--", SyncRef, commit); err != nil {
+		return err
+	}
+	args := make([]string, 0, 6+len(extraArgs))
+	args = append(args, "-c", "pack.useBitmaps=false", "bundle", "create", "--quiet", "-", SyncRef)
+	args = append(args, extraArgs...)
+	return scratch.run(ctx, nil, w, args...)
+}
+
 func bundleWithHave(ctx context.Context, g Git, commit, base, have string, w io.Writer) error {
 	if err := ValidateSHA(commit); err != nil {
 		return fmt.Errorf("invalid commit: %w", err)
@@ -819,16 +840,8 @@ func bundleWithHave(ctx context.Context, g Git, commit, base, have string, w io.
 			have = ""
 		}
 	}
-	scratch, err := borrowObjects(ctx, g, len(commit) == 64)
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(scratch.Dir)
 	if base == "" && have == "" {
-		if _, err := scratch.Run(ctx, "update-ref", "--", SyncRef, commit); err != nil {
-			return err
-		}
-		return scratch.run(ctx, nil, w, "-c", "pack.useBitmaps=false", "bundle", "create", "--quiet", "-", SyncRef)
+		return bundleCreateWithScratch(ctx, g, commit, nil, w)
 	}
 
 	excludes := make([]string, 0, 2)
@@ -856,7 +869,7 @@ func bundleWithHave(ctx context.Context, g Git, commit, base, have string, w io.
 
 	var boundaries []string
 	interesting := 0
-	if err := scratch.stream(ctx, func(r io.Reader) error {
+	if err := g.stream(ctx, func(r io.Reader) error {
 		br := bufio.NewReaderSize(r, 64*1024)
 		for {
 			line, err := br.ReadSlice('\n')
@@ -885,22 +898,16 @@ func bundleWithHave(ctx context.Context, g Git, commit, base, have string, w io.
 	// bundle, yet a --filter=blob:none clone at treeAnchor may lack blobs from
 	// commit^{tree}.
 	if interesting == 0 && !strings.EqualFold(commit, treeAnchor) {
-		return writeSelfContainedBundle(ctx, scratch, commit, treeAnchor, []string{treeAnchor}, excludes, w)
+		return writeSelfContainedBundle(ctx, g, commit, treeAnchor, []string{treeAnchor}, excludes, w)
 	}
 	// If commit == treeAnchor, let git bundle create report its standard empty-bundle error.
 	if interesting == 0 {
-		if _, err := scratch.Run(ctx, "update-ref", "--", SyncRef, commit); err != nil {
-			return err
-		}
-		return scratch.run(ctx, nil, w, "-c", "pack.useBitmaps=false", "bundle", "create", "--quiet", "-", SyncRef, "^"+treeAnchor)
+		return bundleCreateWithScratch(ctx, g, commit, []string{"^" + treeAnchor}, w)
 	}
 	// Orphan history with no common ancestor with any excluded commit: pack the
 	// full history with no prerequisites.
 	if len(boundaries) == 0 {
-		if _, err := scratch.Run(ctx, "update-ref", "--", SyncRef, commit); err != nil {
-			return err
-		}
-		return scratch.run(ctx, nil, w, "-c", "pack.useBitmaps=false", "bundle", "create", "--quiet", "-", SyncRef)
+		return bundleCreateWithScratch(ctx, g, commit, nil, w)
 	}
 	// Always use writeSelfContainedBundle (non-thin pack-objects) whenever we
 	// have prerequisites, including the common linear case where boundaries == [base].
@@ -911,7 +918,7 @@ func bundleWithHave(ctx context.Context, g Git, commit, base, have string, w io.
 	// against those missing blobs, forcing `git bundle unbundle`
 	// (`index-pack --fix-thin`) into serialized HTTPS promisor fetches from
 	// GitHub (30-107s per sync) and creating extra promisor packfiles.
-	return writeSelfContainedBundle(ctx, scratch, commit, treeAnchor, boundaries, excludes, w)
+	return writeSelfContainedBundle(ctx, g, commit, treeAnchor, boundaries, excludes, w)
 }
 
 // oid is a compact binary git object ID: 20 bytes for SHA-1 (trailing 12 bytes
@@ -936,9 +943,17 @@ func parseOID(hexBytes []byte, expectedHexLen int) (oid, error) {
 // treeAnchor^{tree} is streamed directly into pack-objects without --thin, so
 // index-pack and checkout on a --filter=blob:none clone at treeAnchor never
 // need to fetch any ancestor blob from a promisor remote.
-func writeSelfContainedBundle(ctx context.Context, scratch Git, commit, treeAnchor string, boundaries, excludes []string, w io.Writer) error {
+func writeSelfContainedBundle(ctx context.Context, g Git, commit, treeAnchor string, boundaries, excludes []string, w io.Writer) error {
 	hexLen := len(commit)
-	baseObjs, err := treeObjects(ctx, scratch, treeAnchor)
+	rootTrees, err := g.Lines(ctx, "rev-parse", treeAnchor+"^{tree}", commit+"^{tree}")
+	if err != nil {
+		return err
+	}
+	if len(rootTrees) < 2 {
+		return fmt.Errorf("resolve root trees for %s and %s: got %d lines", treeAnchor, commit, len(rootTrees))
+	}
+	anchorTree, commitTree := rootTrees[0], rootTrees[1]
+	baseObjs, err := treeObjectsWithRoot(ctx, g, treeAnchor, anchorTree)
 	if err != nil {
 		return err
 	}
@@ -960,7 +975,7 @@ func writeSelfContainedBundle(ctx context.Context, scratch Git, commit, treeAnch
 	packCtx, cancelPack := context.WithCancel(ctx)
 	defer cancelPack()
 
-	packCmd, packStderr, err := scratch.command(packCtx, "-c", "pack.useBitmaps=false", "pack-objects", "--stdout", "--quiet")
+	packCmd, packStderr, err := g.command(packCtx, "-c", "pack.useBitmaps=false", "pack-objects", "--stdout", "--quiet")
 	if err != nil {
 		return err
 	}
@@ -998,16 +1013,19 @@ func writeSelfContainedBundle(ctx context.Context, scratch Git, commit, treeAnch
 	// checking baseObjs in Phase 2 prevents re-packing unchanged blobs that
 	// are already materialized in the workspace at treeAnchor.
 	treeEmitted := make(map[oid]struct{})
-	feedErr := streamTreeObjects(ctx, scratch, commit, func(id oid, hexBytes []byte) error {
-		if _, inBase := baseObjs[id]; inBase {
-			return nil
-		}
-		if _, dup := treeEmitted[id]; dup {
-			return nil
-		}
-		treeEmitted[id] = struct{}{}
-		return writeHex(hexBytes)
-	})
+	var feedErr error
+	if commitTree != anchorTree {
+		feedErr = streamTreeObjectsWithRoot(ctx, g, commit, commitTree, func(id oid, hexBytes []byte) error {
+			if _, inBase := baseObjs[id]; inBase {
+				return nil
+			}
+			if _, dup := treeEmitted[id]; dup {
+				return nil
+			}
+			treeEmitted[id] = struct{}{}
+			return writeHex(hexBytes)
+		})
+	}
 
 	// Phase 2: stream rev-list --objects excluding excludes directly into
 	// pack-objects. git rev-list --objects deduplicates its own output, so we
@@ -1019,7 +1037,7 @@ func writeSelfContainedBundle(ctx context.Context, scratch Git, commit, treeAnch
 			revObjArgs = append(revObjArgs, "^"+ex)
 		}
 		revObjArgs = append(revObjArgs, "--")
-		feedErr = scratch.stream(ctx, func(r io.Reader) error {
+		feedErr = g.stream(ctx, func(r io.Reader) error {
 			br := bufio.NewReaderSize(r, 64*1024)
 			for {
 				line, err := br.ReadSlice('\n')
@@ -1083,14 +1101,11 @@ func writeSelfContainedBundle(ctx context.Context, scratch Git, commit, treeAnch
 	return nil
 }
 
-// streamTreeObjects streams every tree and blob OID in rev^{tree} (including
-// the root tree itself), skipping submodule gitlinks (160000 commit). File
-// paths are discarded on the fly without allocating or buffering full output.
-func streamTreeObjects(ctx context.Context, g Git, rev string, fn func(id oid, hexBytes []byte) error) error {
-	rootTree, err := g.Run(ctx, "rev-parse", "--verify", "--quiet", rev+"^{tree}")
-	if err != nil {
-		return err
-	}
+// streamTreeObjectsWithRoot streams every tree and blob OID in rev^{tree}
+// (including the pre-resolved rootTree OID itself), skipping submodule gitlinks
+// (160000 commit). File paths are discarded on the fly without allocating or
+// buffering full output.
+func streamTreeObjectsWithRoot(ctx context.Context, g Git, rev, rootTree string, fn func(id oid, hexBytes []byte) error) error {
 	hexLen := len(rootTree)
 	rootID, err := parseOID([]byte(rootTree), hexLen)
 	if err != nil {
@@ -1157,8 +1172,18 @@ func streamTreeObjects(ctx context.Context, g Git, rev string, fn func(id oid, h
 // treeObjects returns the set of all tree and blob OIDs in rev^{tree}
 // (including the root tree itself), skipping submodule gitlinks (160000 commit).
 func treeObjects(ctx context.Context, g Git, rev string) (map[oid]struct{}, error) {
+	rootTree, err := g.Run(ctx, "rev-parse", "--verify", "--quiet", rev+"^{tree}")
+	if err != nil {
+		return nil, err
+	}
+	return treeObjectsWithRoot(ctx, g, rev, rootTree)
+}
+
+// treeObjectsWithRoot returns the set of all tree and blob OIDs in rev^{tree}
+// (including rootTree itself), skipping submodule gitlinks (160000 commit).
+func treeObjectsWithRoot(ctx context.Context, g Git, rev, rootTree string) (map[oid]struct{}, error) {
 	objs := make(map[oid]struct{})
-	if err := streamTreeObjects(ctx, g, rev, func(id oid, _ []byte) error {
+	if err := streamTreeObjectsWithRoot(ctx, g, rev, rootTree, func(id oid, _ []byte) error {
 		objs[id] = struct{}{}
 		return nil
 	}); err != nil {
@@ -1171,14 +1196,14 @@ func treeObjects(ctx context.Context, g Git, rev string) (map[oid]struct{}, erro
 // caller removes, that reads g's objects (and those g borrows) through
 // alternates and has no refs of its own.
 func borrowObjects(ctx context.Context, g Git, sha256 bool) (scratch Git, retErr error) {
-	common, err := g.Run(ctx, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	lines, err := g.Lines(ctx, "rev-parse", "--path-format=absolute", "--git-common-dir", "--git-path", "objects")
 	if err != nil {
 		return Git{}, err
 	}
-	objects, err := g.Run(ctx, "rev-parse", "--path-format=absolute", "--git-path", "objects")
-	if err != nil {
-		return Git{}, err
+	if len(lines) < 2 {
+		return Git{}, fmt.Errorf("git rev-parse --git-common-dir --git-path objects: got %d lines", len(lines))
 	}
+	common, objects := lines[0], lines[1]
 	dir, err := os.MkdirTemp("", "hotbed-bundle-")
 	if err != nil {
 		return Git{}, err
@@ -1188,13 +1213,22 @@ func borrowObjects(ctx context.Context, g Git, sha256 bool) (scratch Git, retErr
 			os.RemoveAll(dir)
 		}
 	}()
-	scratch = Git{Dir: dir, Env: g.Env, Cred: g.Cred}
-	initArgs := []string{"init", "--quiet", "--bare", "--template="}
-	if sha256 {
-		initArgs = append(initArgs, "--object-format=sha256")
+	// Write the minimal bare repository structure directly instead of forking
+	// `git init --bare`.
+	if err := os.MkdirAll(filepath.Join(dir, "objects", "info"), 0o755); err != nil {
+		return Git{}, err
 	}
-	initArgs = append(initArgs, ".")
-	if _, err := scratch.Run(ctx, initArgs...); err != nil {
+	if err := os.MkdirAll(filepath.Join(dir, "refs", "heads"), 0o755); err != nil {
+		return Git{}, err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "HEAD"), []byte("ref: refs/heads/main\n"), 0o600); err != nil {
+		return Git{}, err
+	}
+	cfg := "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = true\n"
+	if sha256 {
+		cfg = "[core]\n\trepositoryformatversion = 1\n\tfilemode = true\n\tbare = true\n[extensions]\n\tobjectformat = sha256\n"
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config"), []byte(cfg), 0o600); err != nil {
 		return Git{}, err
 	}
 	if err := os.WriteFile(filepath.Join(dir, "objects", "info", "alternates"), []byte(objects+"\n"), 0o600); err != nil {
@@ -1208,7 +1242,28 @@ func borrowObjects(ctx context.Context, g Git, sha256 bool) (scratch Git, retErr
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return Git{}, err
 	}
-	return scratch, nil
+	return Git{Dir: dir, Env: g.Env, Cred: g.Cred}, nil
+}
+
+func hasCommits(ctx context.Context, g Git, commits ...string) []bool {
+	out := make([]bool, len(commits))
+	if len(commits) == 0 {
+		return out
+	}
+	var in strings.Builder
+	for _, c := range commits {
+		in.WriteString(c)
+		in.WriteString("^{commit}\n")
+	}
+	var buf bytes.Buffer
+	if err := g.run(ctx, strings.NewReader(in.String()), &buf, "--no-lazy-fetch", "cat-file", "--batch-check=%(objecttype)"); err != nil {
+		return out
+	}
+	lines := strings.Split(strings.TrimSuffix(buf.String(), "\n"), "\n")
+	for i := 0; i < len(commits) && i < len(lines); i++ {
+		out[i] = strings.TrimSpace(lines[i]) == "commit"
+	}
+	return out
 }
 
 func hasCommit(ctx context.Context, g Git, commit string) bool {

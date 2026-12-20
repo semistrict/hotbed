@@ -218,8 +218,17 @@ func syncTo(ctx context.Context, w workerClients, ws *pb.Workspace, repo, dir st
 	}
 	var bundle bytes.Buffer
 	startupPhase(w.stderr, "building the local Git bundle for %s", repo)
-	anchorCommit, anchorTime := gitops.AnchorCommit(ctx, dir)
+	// AnchorCommit and BundleForSyncWithHave are independent read-only git
+	// queries; run them concurrently to hide AnchorCommit's forks off the sync
+	// critical path.
+	var anchorCommit string
+	var anchorTime int64
+	var anchorWG sync.WaitGroup
+	anchorWG.Go(func() {
+		anchorCommit, anchorTime = gitops.AnchorCommit(ctx, dir)
+	})
 	br, err := gitops.BundleForSyncWithHave(ctx, snap, r.BaseCommit, r.Head, &bundle)
+	anchorWG.Wait()
 	if err != nil {
 		return nil, err
 	}
