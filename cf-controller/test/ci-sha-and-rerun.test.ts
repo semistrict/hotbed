@@ -2552,4 +2552,64 @@ jobs:
 			h.restore();
 		}
 	});
+
+	it("cancelCIRun atomically completes run and jobs before async cleanup so concurrent launchJob cannot leave an orphan running job", async () => {
+		const placement = Promise.withResolvers<void>();
+		const h = makeInMemoryCIHarness(placement.promise);
+
+		const started = await h.impl.startCIRun(
+			create(StartCIRunRequestSchema, {
+				project: "demo",
+				repo: "demo",
+				sha: "a".repeat(40),
+				fresh: true,
+				workflowYaml: `
+name: CI
+on: push
+jobs:
+  a:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo a
+  b:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo b
+`,
+			}),
+			makeFakeHandlerCtx(),
+		);
+		if (!started.id) throw new Error("missing CI run ID");
+		const runId = started.id;
+
+		// Kick off a tick that starts launching jobs (suspended inside createWhenFree).
+		const tickPromise = h.runner.tickCI();
+		await Promise.resolve();
+		await Promise.resolve();
+
+		// Cancel the run while launches are mid-flight.
+		const cancelPromise = h.impl.cancelCIRun(
+			create(CancelCIRunRequestSchema, { runId }),
+			makeFakeHandlerCtx(),
+		);
+		// Immediately after cancelCIRun enters, both the run and all jobs must
+		// already be marked completed synchronously before any async cleanup completes.
+		expect(h.runs.get(runId)?.status).toBe("completed");
+		for (const j of h.jobs.values()) {
+			if (j.runId === runId) {
+				expect(j.status).toBe("completed");
+				expect(j.conclusion).toBe("cancelled");
+			}
+		}
+
+		// Now unblock the in-flight launch and let both settle.
+		placement.resolve();
+		await Promise.all([cancelPromise, tickPromise]);
+
+		// No job may have transitioned back to running, and no command should be left unstopped.
+		expect([...h.jobs.values()].filter((j) => j.runId === runId && j.status === "running")).toEqual(
+			[],
+		);
+		expect(h.launched).toHaveLength(0);
+	});
 });

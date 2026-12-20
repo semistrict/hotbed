@@ -333,7 +333,42 @@ export class CIStore {
 	}
 
 	runningJobs(): CIJobRow[] {
-		return this.sql.db.select().from(ciJobs).where(eq(ciJobs.status, "running")).all();
+		if (this.hasRunningRunCache === false) return [];
+		return this.sql.db
+			.select({ job: ciJobs })
+			.from(ciJobs)
+			.innerJoin(ciRuns, eq(ciJobs.runId, ciRuns.id))
+			.where(and(eq(ciJobs.status, "running"), eq(ciRuns.status, "running")))
+			.all()
+			.map((r) => r.job);
+	}
+
+	/**
+	 * Finalizes any historical `ci_jobs` rows left in `queued`/`running` after
+	 * their parent `ci_runs` row already reached `completed` (e.g. from past
+	 * cancel/launch races). Prevents stale jobs from permanently occupying
+	 * global CI concurrency slots or keeping orphaned job sessions alive in
+	 * `reapIdle()`.
+	 */
+	reconcileOrphanedJobs(nowMs: number): number {
+		const updated = this.sql
+			.exec(
+				`UPDATE ci_jobs
+				 SET status = 'completed',
+				     conclusion = CASE WHEN conclusion != '' THEN conclusion ELSE 'cancelled' END,
+				     ended_at = CASE WHEN ended_at > 0 THEN ended_at ELSE ? END
+				 WHERE status IN ('queued', 'running')
+				   AND EXISTS (
+				     SELECT 1 FROM ci_runs r WHERE r.id = ci_jobs.run_id AND r.status = 'completed'
+				   )
+				 RETURNING id`,
+				nowMs,
+			)
+			.toArray().length;
+		if (updated > 0) {
+			this.hasRunningRunCache = null;
+		}
+		return updated;
 	}
 
 	listRunJobCounts(runIds: string[]): Map<

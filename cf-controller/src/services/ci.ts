@@ -1790,19 +1790,21 @@ export function createCIService(
 						}
 					: {}),
 			});
+			const jobCancelledDuringLaunch = (): boolean => {
+				const latestRun = ctrl.store.ci.tryGetRun
+					? ctrl.store.ci.tryGetRun(run.id)
+					: ctrl.store.ci.getRun?.(run.id);
+				if (latestRun && latestRun.status !== "running") return true;
+				const latestJob = ctrl.store.ci.getJob?.(job.id);
+				return Boolean(latestJob?.status && latestJob.status !== "queued");
+			};
 			if (group && currentMembers(ctrl.store.ci, job).length !== group.members.length)
 				throw new Error("merge group changed during placement");
-			if (
-				ctrl.store.ci.getJob?.(job.id)?.status &&
-				ctrl.store.ci.getJob(job.id).status !== "queued"
-			) {
+			if (jobCancelledDuringLaunch()) {
 				throw new Error("CI job is no longer queued (skipped or cancelled during placement)");
 			}
 			const cmd = await ws.runCommandInternal(cmdReq);
-			if (
-				ctrl.store.ci.getJob?.(job.id)?.status &&
-				ctrl.store.ci.getJob(job.id).status !== "queued"
-			) {
+			if (jobCancelledDuringLaunch()) {
 				try {
 					await ws.stopCommandInternal(
 						create(StopCommandRequestSchema, {
@@ -1866,9 +1868,12 @@ export function createCIService(
 					// best effort cleanup
 				}
 			}
-			// If the job was already skipped or cancelled while launching, preserve its completed state.
+			// If the run or job was already skipped or cancelled while launching, preserve its completed state.
+			const latestRun = ctrl.store.ci.tryGetRun
+				? ctrl.store.ci.tryGetRun(run.id)
+				: ctrl.store.ci.getRun?.(run.id);
 			const latestJob = ctrl.store.ci.getJob?.(job.id);
-			if (latestJob?.status === "completed") {
+			if (latestJob?.status === "completed" || (latestRun && latestRun.status !== "running")) {
 				return;
 			}
 			if (job.mergeGroup) {
@@ -4017,8 +4022,6 @@ export function createCIService(
 
 	async function cancelRunInternal(runId: string, reason = "CI run cancelled"): Promise<CIRunRow> {
 		const run = ctrl.store.ci.getRun(runId);
-		const jobs = ctrl.store.ci.listJobs(run.id);
-		const nowMs = ctrl.now();
 		let dedupReason = "";
 		if (shouldDedupWithGitHub(run)) {
 			if (/\b(?:duplicate|github\s+actions?)\b/i.test(reason)) {
@@ -4036,13 +4039,63 @@ export function createCIService(
 				}
 			}
 		}
+
+		// Transition the run and every queued/running job to completed synchronously
+		// BEFORE any async worker/session cleanup so a concurrent launchJob that
+		// resumes from createWorkspace/runCommand sees the completed state immediately
+		// and cleans up its own command/workspace instead of leaving an orphan running job.
+		const nowMs = ctrl.now();
 		const cancelledJobIds: string[] = [];
-		for (const job of jobs) {
-			if (job.status === "running" && job.commandId) {
+		const toStop: Array<{ jobId: string; commandId: string; workspaceId: string }> = [];
+		const runSync = <T>(fn: () => T): T =>
+			ctrl.store.kernel?.tx ? ctrl.store.kernel.tx(fn) : fn();
+		runSync(() => {
+			const jobs = ctrl.store.ci.listJobs(run.id);
+			for (const job of jobs) {
+				if ((job.status === "running" && job.commandId) || job.workspaceId) {
+					toStop.push({
+						jobId: job.id,
+						commandId: job.status === "running" ? job.commandId : "",
+						workspaceId: job.workspaceId,
+					});
+				}
+				if (job.status === "queued" || job.status === "running") {
+					forgetRetries(job.id);
+					if (dedupReason) {
+						ctrl.store.ci.updateJob(job.id, {
+							status: "completed",
+							conclusion: "skipped",
+							skippedBy: GITHUB_ACTIONS_DEDUP_SKIP_BY,
+							skipReason: dedupReason,
+							summary: dedupReason,
+							endedAt: nowMs,
+							durationMs: job.startedAt > 0 ? Math.max(0, nowMs - job.startedAt) : 0,
+						});
+					} else {
+						ctrl.store.ci.updateJob(job.id, {
+							status: "completed",
+							conclusion: "cancelled",
+							endedAt: nowMs,
+							durationMs: job.startedAt > 0 ? Math.max(0, nowMs - job.startedAt) : 0,
+						});
+					}
+					cancelledJobIds.push(job.id);
+				}
+			}
+			ctrl.store.ci.updateRun(run.id, {
+				status: "completed",
+				conclusion: dedupReason ? "success" : "cancelled",
+				endedAt: nowMs,
+				durationMs: run.startedAt > 0 ? Math.max(0, nowMs - run.startedAt) : 0,
+			});
+		});
+
+		for (const item of toStop) {
+			if (item.commandId) {
 				try {
 					await ws.stopCommandInternal(
 						create(StopCommandRequestSchema, {
-							id: job.commandId,
+							id: item.commandId,
 							internal: true,
 							reason,
 						}),
@@ -4051,10 +4104,10 @@ export function createCIService(
 					// best effort
 				}
 			}
-			if (job.workspaceId) {
+			if (item.workspaceId) {
 				try {
-					const wsRow = ctrl.store.workspaces.get(job.workspaceId);
-					await ctrl.releaseWorkspace(job.workspaceId, `CI job ${job.id}: ${reason}`);
+					const wsRow = ctrl.store.workspaces.get(item.workspaceId);
+					await ctrl.releaseWorkspace(item.workspaceId, `CI job ${item.jobId}: ${reason}`);
 					if (wsRow.session && wsRow.session !== run.sessionId) {
 						await ctrl.endSession(wsRow.session, reason);
 					}
@@ -4062,35 +4115,7 @@ export function createCIService(
 					// best effort
 				}
 			}
-			if (job.status === "queued" || job.status === "running") {
-				forgetRetries(job.id);
-				if (dedupReason) {
-					ctrl.store.ci.updateJob(job.id, {
-						status: "completed",
-						conclusion: "skipped",
-						skippedBy: GITHUB_ACTIONS_DEDUP_SKIP_BY,
-						skipReason: dedupReason,
-						summary: dedupReason,
-						endedAt: nowMs,
-						durationMs: job.startedAt > 0 ? Math.max(0, nowMs - job.startedAt) : 0,
-					});
-				} else {
-					ctrl.store.ci.updateJob(job.id, {
-						status: "completed",
-						conclusion: "cancelled",
-						endedAt: nowMs,
-						durationMs: job.startedAt > 0 ? Math.max(0, nowMs - job.startedAt) : 0,
-					});
-				}
-				cancelledJobIds.push(job.id);
-			}
 		}
-		ctrl.store.ci.updateRun(run.id, {
-			status: "completed",
-			conclusion: dedupReason ? "success" : "cancelled",
-			endedAt: nowMs,
-			durationMs: run.startedAt > 0 ? Math.max(0, nowMs - run.startedAt) : 0,
-		});
 		if (cancelledJobIds.length > 0) {
 			scheduleGitHubSync(run, cancelledJobIds);
 		}

@@ -290,6 +290,7 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 
 				this.store = new ControllerStore(this.ctx.storage, this.db);
 				this.store.memories.autoApproveLegacyProposed();
+				this.store.ci.reconcileOrphanedJobs(Date.now());
 				this.questionBridge = new QuestionBridgeHub(this.ctx);
 				this.loadConnectedTunnels();
 				needsReconcile = this.connectedTunnels.size > 0;

@@ -883,29 +883,33 @@ export class ControllerContext {
 	 */
 	async releaseWorkspace(id: string, reason: string): Promise<void> {
 		const w = this.store.workspaces.get(id);
-		const row = this.store.fleet.get(w.node);
-		const node = this.withOnline(row.node);
-		if (node.online && this.tunnel.isConnected(w.node)) {
-			try {
-				await this.tunnel.callUnary(
-					w.node,
-					row.node.hostname,
-					"/hotbed.v1.WorkspaceService/ReleaseWorkspace",
-					ReleaseWorkspaceRequestSchema,
-					create(ReleaseWorkspaceRequestSchema, { id }),
-					ReleaseWorkspaceResponseSchema,
-					WORKER_RPC_TIMEOUT_MS,
-				);
-			} catch (err) {
-				const c = codeOf(err);
-				if (c !== ErrorCode.NotFound) {
-					throw err;
+		// A retired node is gone for good and will never send another heartbeat;
+		// skip the worker RPC and release the controller's workspace record directly.
+		if (this.store.fleet.isMember(w.node)) {
+			const row = this.store.fleet.get(w.node);
+			const node = this.withOnline(row.node);
+			if (node.online && this.tunnel.isConnected(w.node)) {
+				try {
+					await this.tunnel.callUnary(
+						w.node,
+						row.node.hostname,
+						"/hotbed.v1.WorkspaceService/ReleaseWorkspace",
+						ReleaseWorkspaceRequestSchema,
+						create(ReleaseWorkspaceRequestSchema, { id }),
+						ReleaseWorkspaceResponseSchema,
+						WORKER_RPC_TIMEOUT_MS,
+					);
+				} catch (err) {
+					const c = codeOf(err);
+					if (c !== ErrorCode.NotFound) {
+						throw err;
+					}
 				}
+			} else {
+				throw hotbedError(ErrorCode.WorkerUnreachable, `${row.node.hostname} is offline`, {
+					retryable: true,
+				});
 			}
-		} else {
-			throw hotbedError(ErrorCode.WorkerUnreachable, `${row.node.hostname} is offline`, {
-				retryable: true,
-			});
 		}
 		this.store.workspaces.release(id, this.now(), reason);
 		this.clearBaseCaptureForWorkspace(id);

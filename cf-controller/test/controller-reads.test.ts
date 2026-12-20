@@ -2038,4 +2038,103 @@ describe("ControllerDO SQLite writes", () => {
 			expect(store.cladefs.hasLegacyTenantZeroData()).toBe(true);
 		});
 	});
+
+	it("heals orphaned running CI jobs under completed runs and reaps their retired-node sessions", async () => {
+		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName(
+			`ci-orphan-job-reconcile-${crypto.randomUUID()}`,
+		);
+		const oldMs = Date.now() - 24 * 3600_000;
+		const nowMs = Date.now();
+		const stamp = create(StampSchema, { at: BigInt(oldMs), host: "h" });
+
+		await runInDurableObject(stub, (instance: ControllerDO) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			store.projects.add("cladefs", [], stamp);
+			store.fleet.join("node-retired", "old-cloud-node", "ramon", oldMs);
+			store.fleet.retire("node-retired", oldMs + 1000);
+			store.sessions.start(
+				"ci-orphan-sess",
+				"ci:CI/changes",
+				"cladefs",
+				{ id: "", url: "" },
+				oldMs,
+			);
+			store.workspaces.addLive("ws-orphan", "ci-orphan-sess", "node-retired", "ci", oldMs);
+
+			// Completed run with an orphaned job still marked status="running" (and one still "queued").
+			store.ci.insertRun({
+				id: "ci-done",
+				project: "cladefs",
+				workflowName: "CI",
+				workflowYaml: "",
+				status: "completed",
+				conclusion: "cancelled",
+				createdAt: oldMs,
+				endedAt: oldMs + 5,
+			});
+			store.ci.upsertJob({
+				id: "ci-done/changes",
+				runId: "ci-done",
+				jobKey: "changes",
+				name: "changes",
+				status: "running",
+				conclusion: "cancelled",
+				workspaceId: "ws-orphan",
+				commandId: "cmd-orphan",
+				nodeId: "node-retired",
+				startedAt: oldMs,
+				endedAt: 0,
+			});
+			store.ci.upsertJob({
+				id: "ci-done/test",
+				runId: "ci-done",
+				jobKey: "test",
+				name: "test",
+				status: "queued",
+				conclusion: "",
+			});
+
+			// Active run whose running job must NOT be touched.
+			store.ci.insertRun({
+				id: "ci-live",
+				project: "cladefs",
+				workflowName: "CI",
+				workflowYaml: "",
+				status: "running",
+				createdAt: nowMs,
+			});
+			store.ci.upsertJob({
+				id: "ci-live/test",
+				runId: "ci-live",
+				jobKey: "test",
+				name: "test",
+				status: "running",
+				conclusion: "",
+				startedAt: nowMs,
+			});
+
+			// Even before reconciliation, runningJobs() excludes jobs of completed runs.
+			expect(store.ci.runningJobs().map((j) => j.id)).toEqual(["ci-live/test"]);
+
+			// Startup reconciliation heals orphaned rows without touching active runs.
+			expect(store.ci.reconcileOrphanedJobs(nowMs)).toBe(2);
+			const healed = store.ci.getJob("ci-done/changes");
+			expect(healed.status).toBe("completed");
+			expect(healed.conclusion).toBe("cancelled");
+			expect(healed.endedAt).toBe(nowMs);
+			expect(store.ci.getJob("ci-done/test").status).toBe("completed");
+			expect(store.ci.getJob("ci-done/test").conclusion).toBe("cancelled");
+			expect(store.ci.getJob("ci-live/test").status).toBe("running");
+		});
+
+		// reapIdle() now reaps the orphaned session AND releases its retired-node workspace in SQLite.
+		await runInDurableObject(stub, async (instance: ControllerDO) => {
+			const ctrl = (instance as unknown as { ctrl: { reapIdle(): Promise<void> } }).ctrl;
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			await ctrl.reapIdle();
+			const sess = store.sessions.get("ci-orphan-sess");
+			expect(sess.endedAt).toBeDefined();
+			expect(sess.workspaces[0]?.releasedAt).toBeDefined();
+		});
+	});
 });
