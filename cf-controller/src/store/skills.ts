@@ -75,11 +75,15 @@ export interface StoredSkillFileInput {
 /** Agent Skills stored on the controller: multi-file trees with chunked blobs, SHA-256 manifests, and audit trail. */
 export class SkillStore {
 	private readonly ranked: RankedList<Skill>;
+	private briefingCache = new Map<string, SkillBriefing>();
 
 	constructor(
 		private readonly sql: SqlKernel,
 		private readonly projects: ProjectStore,
 	) {
+		this.sql.onRollback(() => {
+			this.briefingCache.clear();
+		});
 		this.ranked = {
 			table: "skills",
 			scope: "state = ?",
@@ -264,18 +268,48 @@ export class SkillStore {
 	}
 
 	readAllFiles(skillId: number): SkillFile[] {
-		const rows = this.sql
+		const metaRows = this.sql
 			.exec(
-				`SELECT path FROM skill_files
+				`SELECT path, size, mime_type FROM skill_files
 				 WHERE skill_id = ?
 				 ORDER BY path ASC`,
 				skillId,
 			)
 			.toArray();
+		if (metaRows.length === 0) return [];
+		const buffers = new Map<string, { data: Uint8Array; offset: number; mimeType: string }>();
+		for (const r of metaRows) {
+			const path = str(r.path);
+			buffers.set(path, {
+				data: new Uint8Array(num(r.size)),
+				offset: 0,
+				mimeType: str(r.mime_type),
+			});
+		}
+		const chunkRows = this.sql
+			.exec(
+				`SELECT path, data FROM skill_file_chunks
+				 WHERE skill_id = ?
+				 ORDER BY path ASC, chunk_index ASC`,
+				skillId,
+			)
+			.toArray();
+		for (const c of chunkRows) {
+			const entry = buffers.get(str(c.path));
+			if (!entry || entry.data.byteLength === 0) continue;
+			const buf = c.data;
+			const bytes =
+				buf instanceof ArrayBuffer
+					? new Uint8Array(buf)
+					: ArrayBuffer.isView(buf)
+						? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
+						: new Uint8Array(0);
+			entry.data.set(bytes, entry.offset);
+			entry.offset += bytes.byteLength;
+		}
 		const out: SkillFile[] = [];
-		for (const r of rows) {
-			const f = this.readFile(skillId, str(r.path));
-			if (f) out.push(f);
+		for (const [path, entry] of buffers) {
+			out.push(create(SkillFileSchema, { path, content: entry.data, mimeType: entry.mimeType }));
 		}
 		return out;
 	}
@@ -413,6 +447,9 @@ export class SkillStore {
 
 	/** All active skill descriptors relevant to a session in `project` (global + project). */
 	briefing(project: string): SkillBriefing {
+		const cached = this.briefingCache.get(project);
+		if (cached) return clone(SkillBriefingSchema, cached);
+
 		const rows = this.sql
 			.exec(
 				`${SKILL_SELECT}
@@ -442,10 +479,12 @@ export class SkillStore {
 			});
 		});
 
-		return create(SkillBriefingSchema, {
+		const result = create(SkillBriefingSchema, {
 			skills: descriptors,
 			totalActive: descriptors.length,
 		});
+		this.briefingCache.set(project, result);
+		return clone(SkillBriefingSchema, result);
 	}
 
 	change(id: number, what: string, by: Stamp, edit: (s: Skill) => string | void): Skill {
@@ -460,6 +499,7 @@ export class SkillStore {
 			this.sql.exec("DELETE FROM skill_files WHERE skill_id = ?", id);
 			this.sql.exec("DELETE FROM skill_changes WHERE skill_id = ?", id);
 			this.sql.exec("DELETE FROM skills WHERE id = ?", id);
+			this.briefingCache.clear();
 			return item;
 		});
 	}
@@ -518,6 +558,7 @@ export class SkillStore {
 			marshal(SkillSchema, stored),
 			item.id,
 		);
+		this.briefingCache.clear();
 		stored.rank = item.rank;
 		stored.project = item.project;
 		appendAuditChange(this.sql, TRAIL, item.id, what, by, marshal(SkillSchema, stored));

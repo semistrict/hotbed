@@ -7,12 +7,16 @@ import {
 	FindingSchema,
 	FindingSeverity,
 	GitCredentialSchema,
+	MemoryContentSchema,
+	MemoryScope,
 	QuickResponse,
 	ReviewEventSchema,
 	ReviewerSchema,
 	ReviewerState,
 	ReviewSchema,
 	ReviewState,
+	SkillFileMetaSchema,
+	SkillScope,
 	StampSchema,
 } from "../src/gen/hotbed/v1/hotbed_pb.ts";
 import { str } from "../src/sql-values.ts";
@@ -571,5 +575,190 @@ describe("ControllerStore SQLite query plans and batched review counts", () => {
 		expect(res.credsListLen).toBe(1);
 		expect(res.credsHostToken).toBe("tok-1");
 		expect(res.credsAfterRollbackToken).toBe("tok-1");
+	});
+
+	it("AgentStore, SkillStore, and MemoryStore cache startup briefings with rollback/cross-store invalidation and batch SkillStore.readAllFiles", async () => {
+		const res = await runInDurableObject(
+			(env as unknown as ControllerEnv).CONTROLLER.getByName("start-session-briefing-caches"),
+			(instance, state) => {
+				const store = (instance as unknown as { store: ControllerStore }).store;
+				const now = 1_700_000_000_000;
+				const stamp = create(StampSchema, { at: BigInt(now), host: "test", session: "s-init" });
+				store.projects.add("alpha", [], stamp);
+
+				const agent = store.agents.create({
+					slug: "fixer",
+					name: "Hotbed Fixer",
+					description: "Fixes fleet issues",
+					avatarSeed: "seed-1",
+					project: "alpha",
+					t3codeThreadId: "thread-fixer",
+					t3codeThreadUrl: "https://t3.example/thread-fixer",
+					sessionId: "s-init",
+					by: stamp,
+				});
+
+				store.memories.propose({
+					scope: MemoryScope.PROJECT,
+					project: "alpha",
+					repo: "alpha",
+					content: create(MemoryContentSchema, {
+						slug: "proj-rule",
+						summary: "Project rule summary",
+						body: "Project rule body",
+					}),
+					supersedesIds: [],
+					by: stamp,
+				});
+				store.memories.propose({
+					scope: MemoryScope.AGENT,
+					project: "",
+					agentId: agent.id,
+					agentSlug: agent.slug,
+					repo: "",
+					content: create(MemoryContentSchema, {
+						slug: "agent-note",
+						summary: "Agent private note",
+						body: "Agent private body",
+					}),
+					supersedesIds: [],
+					by: stamp,
+				});
+
+				const enc = new TextEncoder();
+				const skill = store.skills.put({
+					scope: SkillScope.PROJECT,
+					project: "alpha",
+					repo: "",
+					name: "deploy-skill",
+					description: "Deploy workflow",
+					frontmatterJson: JSON.stringify({ compatibility: "linux" }),
+					files: [
+						{
+							meta: create(SkillFileMetaSchema, {
+								path: "SKILL.md",
+								size: BigInt(enc.encode("# Skill").byteLength),
+								mimeType: "text/markdown",
+							}),
+							content: enc.encode("# Skill"),
+						},
+						{
+							meta: create(SkillFileMetaSchema, {
+								path: "scripts/run.sh",
+								size: BigInt(enc.encode("#!/bin/sh\necho ok\n").byteLength),
+								mimeType: "text/x-shellscript",
+							}),
+							content: enc.encode("#!/bin/sh\necho ok\n"),
+						},
+						{
+							meta: create(SkillFileMetaSchema, {
+								path: "references/notes.md",
+								size: BigInt(enc.encode("notes").byteLength),
+								mimeType: "text/markdown",
+							}),
+							content: enc.encode("notes"),
+						},
+					],
+					tags: ["ops"],
+					ifRevision: 0n,
+					by: stamp,
+				});
+
+				// Warm all startup briefing caches
+				store.agents.findActiveByT3CodeThread("thread-fixer");
+				store.agents.briefing("thread-fixer");
+				store.skills.briefing("alpha");
+				store.memories.briefing("alpha", agent.id);
+
+				let cachedRowsRead = 0;
+				let cachedSqlCalls = 0;
+				const origExec = state.storage.sql.exec.bind(state.storage.sql);
+				state.storage.sql.exec = ((query: string, ...bindings: unknown[]) => {
+					cachedSqlCalls++;
+					const cur = origExec(query, ...bindings);
+					cachedRowsRead += cur.rowsRead;
+					return cur;
+				}) as typeof state.storage.sql.exec;
+
+				const foundSlug = store.agents.findActiveBySlug("fixer");
+				const foundThread = store.agents.findActiveByT3CodeThread("thread-fixer");
+				const agentBriefing = store.agents.briefing("thread-fixer");
+				const skillBriefing = store.skills.briefing("alpha");
+				const memBriefing = store.memories.briefing("alpha", agent.id);
+				const budget = store.memories.startupBudget("alpha");
+				const agentBudget = store.memories.agentStartupBudget(agent.id);
+				// Mutate returned copies to verify defensive cloning
+				if (foundSlug) foundSlug.name = "MUTATED";
+				if (skillBriefing.skills[0]) skillBriefing.skills[0].name = "MUTATED";
+				if (memBriefing.entries[0]) memBriefing.entries[0].slug = "MUTATED";
+				const afterMutateAgent = store.agents.findActiveBySlug("fixer");
+				const afterMutateSkill = store.skills.briefing("alpha");
+				const afterMutateMem = store.memories.briefing("alpha", agent.id);
+
+				let readAllSqlCalls = 0;
+				state.storage.sql.exec = ((query: string, ...bindings: unknown[]) => {
+					readAllSqlCalls++;
+					return origExec(query, ...bindings);
+				}) as typeof state.storage.sql.exec;
+				const allFiles = store.skills.readAllFiles(skill.id);
+				state.storage.sql.exec = origExec;
+
+				// Renaming agent slug invalidates BOTH AgentStore and MemoryStore agentSlug caches.
+				store.agents.change(agent.id, "renamed", stamp, (a) => {
+					a.slug = "fixer-v2";
+				});
+				const renamedAgent = store.agents.findActiveBySlug("fixer-v2");
+				const oldSlugAgent = store.agents.findActiveBySlug("fixer");
+				const memAfterRename = store.memories.briefing("alpha", agent.id);
+
+				// Rollback restores pre-tx cached view cleanly.
+				try {
+					store.kernel.tx(() => {
+						store.skills.delete(skill.id, () => {});
+						expect(store.skills.briefing("alpha").skills).toHaveLength(0);
+						throw new Error("rollback");
+					});
+				} catch {
+					// expected
+				}
+				const skillAfterRollback = store.skills.briefing("alpha");
+
+				return {
+					cachedRowsRead,
+					cachedSqlCalls,
+					foundThreadId: foundThread?.id ?? 0,
+					agentBriefingSelfSlug: agentBriefing.self?.slug ?? "",
+					budgetCount: budget.count,
+					agentBudgetCount: agentBudget.count,
+					afterMutateAgentName: afterMutateAgent?.name ?? "",
+					afterMutateSkillName: afterMutateSkill.skills[0]?.name ?? "",
+					afterMutateMemSlug: afterMutateMem.entries[0]?.slug ?? "",
+					readAllSqlCalls,
+					allFilePaths: allFiles.map((f) => f.path),
+					allFileContents: allFiles.map((f) => new TextDecoder().decode(f.content)),
+					renamedSlug: renamedAgent?.slug ?? "",
+					oldSlugFound: oldSlugAgent !== null,
+					memAgentSlugAfterRename: memAfterRename.agentEntries[0]?.agentSlug ?? "",
+					skillCountAfterRollback: skillAfterRollback.skills.length,
+				};
+			},
+		);
+
+		expect(res.cachedRowsRead).toBe(0);
+		expect(res.cachedSqlCalls).toBe(0);
+		expect(res.foundThreadId).toBeGreaterThan(0);
+		expect(res.agentBriefingSelfSlug).toBe("fixer");
+		expect(res.budgetCount).toBe(1);
+		expect(res.agentBudgetCount).toBe(1);
+		expect(res.afterMutateAgentName).toBe("Hotbed Fixer");
+		expect(res.afterMutateSkillName).toBe("deploy-skill");
+		expect(res.afterMutateMemSlug).toBe("proj-rule");
+		expect(res.readAllSqlCalls).toBe(2);
+		expect(res.allFilePaths).toEqual(["SKILL.md", "references/notes.md", "scripts/run.sh"]);
+		expect(res.allFileContents).toEqual(["# Skill", "notes", "#!/bin/sh\necho ok\n"]);
+		expect(res.renamedSlug).toBe("fixer-v2");
+		expect(res.oldSlugFound).toBe(false);
+		expect(res.memAgentSlugAfterRename).toBe("fixer-v2");
+		expect(res.skillCountAfterRollback).toBe(1);
 	});
 });

@@ -118,7 +118,7 @@ export class ControllerStore {
 		this.memories = new MemoryStore(sql, this.projects);
 		this.skills = new SkillStore(sql, this.projects);
 		this.agents = new AgentStore(sql, this.projects, () => {
-			this.memories.invalidateCounts();
+			this.memories.invalidateCaches();
 		});
 		this.snapshots = new SnapshotStore(sql);
 		this.ci = new CIStore(sql);

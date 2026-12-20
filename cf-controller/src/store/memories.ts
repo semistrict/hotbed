@@ -70,6 +70,20 @@ function memorySearchText(c?: MemoryContent): string {
 	return [c.slug, c.title, c.summary, ...c.tags, c.body].filter(Boolean).join("\n").toLowerCase();
 }
 
+interface StartupIndexResult {
+	entries: MemoryIndexEntry[];
+	budget: MemoryBudget;
+	totalApproved: number;
+}
+
+function cloneStartupIndex(src: StartupIndexResult): StartupIndexResult {
+	return {
+		entries: src.entries.map((e) => clone(MemoryIndexEntrySchema, e)),
+		budget: clone(MemoryBudgetSchema, src.budget),
+		totalApproved: src.totalApproved,
+	};
+}
+
 /** Cross-agent memories: hand-ranked, slug-unique per scope, with an audit trail. */
 export class MemoryStore {
 	private readonly ranked: RankedList<Memory>;
@@ -78,13 +92,15 @@ export class MemoryStore {
 		global: number;
 		byProject: Map<string, number>;
 	} | null = null;
+	private startupIndexCache = new Map<string, StartupIndexResult>();
+	private agentStartupIndexCache = new Map<number, StartupIndexResult>();
 
 	constructor(
 		private readonly sql: SqlKernel,
 		private readonly projects: ProjectStore,
 	) {
 		this.sql.onRollback(() => {
-			this.pendingCountsCache = null;
+			this.invalidateCaches();
 		});
 		// One ranking across all approved memories, global and per project.
 		this.ranked = {
@@ -497,11 +513,9 @@ export class MemoryStore {
 	 * the budget those add up to. The one place the caps are applied, so the
 	 * briefing and the cockpit's budget bar cannot disagree.
 	 */
-	private startupIndex(project: string): {
-		entries: MemoryIndexEntry[];
-		budget: MemoryBudget;
-		totalApproved: number;
-	} {
+	private startupIndex(project: string): StartupIndexResult {
+		const cached = this.startupIndexCache.get(project);
+		if (cached) return cloneStartupIndex(cached);
 		const approvedRows = this.sql
 			.exec(
 				`${MEMORY_SELECT}
@@ -511,18 +525,16 @@ export class MemoryStore {
 				project,
 			)
 			.toArray();
-		return this.packStartupRows(
+		const res = this.packStartupRows(
 			approvedRows,
 			MemoryStore.BRIEFING_MAX_COUNT,
 			MemoryStore.BRIEFING_MAX_BYTES,
 		);
+		this.startupIndexCache.set(project, res);
+		return cloneStartupIndex(res);
 	}
 
-	private agentStartupIndex(agentId: number): {
-		entries: MemoryIndexEntry[];
-		budget: MemoryBudget;
-		totalApproved: number;
-	} {
+	private agentStartupIndex(agentId: number): StartupIndexResult {
 		if (agentId <= 0) {
 			return {
 				entries: [],
@@ -533,6 +545,8 @@ export class MemoryStore {
 				totalApproved: 0,
 			};
 		}
+		const cached = this.agentStartupIndexCache.get(agentId);
+		if (cached) return cloneStartupIndex(cached);
 		const approvedRows = this.sql
 			.exec(
 				`${MEMORY_SELECT}
@@ -542,11 +556,13 @@ export class MemoryStore {
 				agentId,
 			)
 			.toArray();
-		return this.packStartupRows(
+		const res = this.packStartupRows(
 			approvedRows,
 			MemoryStore.AGENT_BRIEFING_MAX_COUNT,
 			MemoryStore.AGENT_BRIEFING_MAX_BYTES,
 		);
+		this.agentStartupIndexCache.set(agentId, res);
+		return cloneStartupIndex(res);
 	}
 
 	/** What a session start for `project` recalls, within the startup caps. */
@@ -595,16 +611,8 @@ export class MemoryStore {
 	briefing(project: string, agentId = 0): MemoryBriefing {
 		const { entries, budget, totalApproved } = this.startupIndex(project);
 		const agentIdx = this.agentStartupIndex(agentId);
-		const pendingProposals = num(
-			this.sql
-				.exec(
-					`SELECT COUNT(*) AS cnt FROM memories
-					 WHERE state = ? AND (scope_key = '' OR scope_key = ?)`,
-					stateName(MemoryState.PROPOSED),
-					project,
-				)
-				.one().cnt,
-		);
+		const pending = this.pendingCounts();
+		const pendingProposals = pending.global + (project ? (pending.byProject.get(project) ?? 0) : 0);
 
 		return create(MemoryBriefingSchema, {
 			entries,
@@ -617,9 +625,16 @@ export class MemoryStore {
 		});
 	}
 
-	/** Invalidates cached pending counts after an external DELETE FROM memories (e.g. AgentStore.delete). */
-	invalidateCounts(): void {
+	/** Invalidates cached briefings and pending counts (e.g. after AgentStore edits/deletes). */
+	invalidateCaches(): void {
 		this.pendingCountsCache = null;
+		this.startupIndexCache.clear();
+		this.agentStartupIndexCache.clear();
+	}
+
+	/** Alias kept for compatibility with external invalidation callers. */
+	invalidateCounts(): void {
+		this.invalidateCaches();
 	}
 
 	pendingCounts(): { total: number; global: number; byProject: Map<string, number> } {
@@ -659,7 +674,7 @@ export class MemoryStore {
 			check(item);
 			this.sql.exec("DELETE FROM memory_changes WHERE memory_id = ?", id);
 			this.sql.exec("DELETE FROM memories WHERE id = ?", id);
-			this.pendingCountsCache = null;
+			this.invalidateCaches();
 			return item;
 		});
 	}
@@ -732,7 +747,7 @@ export class MemoryStore {
 			marshal(MemorySchema, stored),
 			item.id,
 		);
-		this.pendingCountsCache = null;
+		this.invalidateCaches();
 		stored.rank = item.rank;
 		stored.project = item.project;
 		stored.agentSlug = item.agentSlug;

@@ -70,14 +70,29 @@ export function toAgentIndexEntry(a: PersistentAgent): AgentIndexEntry {
 	});
 }
 
+const TEXT_ENCODER = new TextEncoder();
+
 function entryByteSize(e: AgentIndexEntry): number {
 	const text = `${e.slug} ${e.name} ${e.project} ${e.t3codeThreadId} ${e.description}`;
-	return new TextEncoder().encode(text).byteLength + 32;
+	return TEXT_ENCODER.encode(text).byteLength + 32;
+}
+
+interface ActiveAgentEntry {
+	agent: PersistentAgent;
+	entry: AgentIndexEntry;
+	bytes: number;
+}
+
+interface ActiveAgentCache {
+	entries: ActiveAgentEntry[];
+	bySlug: Map<string, PersistentAgent>;
+	byThread: Map<string, PersistentAgent>;
 }
 
 /** Persistent-identity agents: cross-project, ranked, slug- and thread-unique when active. */
 export class AgentStore {
 	private readonly ranked: RankedList<PersistentAgent>;
+	private activeCache: ActiveAgentCache | null = null;
 
 	// Bounded to match Dockyard 7's startup roster limits so briefings stay small.
 	static readonly BRIEFING_MAX_COUNT = 40;
@@ -86,8 +101,11 @@ export class AgentStore {
 	constructor(
 		private readonly sql: SqlKernel,
 		private readonly projects: ProjectStore,
-		private readonly onMemoriesDeleted?: () => void,
+		private readonly onAgentChanged?: () => void,
 	) {
+		this.sql.onRollback(() => {
+			this.activeCache = null;
+		});
 		this.ranked = {
 			table: "persistent_agents",
 			scope: "state = ?",
@@ -102,6 +120,28 @@ export class AgentStore {
 			},
 			change: (id, what, by, edit) => this.changeTx(id, what, by, edit),
 		};
+	}
+
+	private loadActive(): ActiveAgentCache {
+		if (this.activeCache !== null) return this.activeCache;
+		const rows = this.sql.rows(
+			`${AGENT_SELECT} WHERE a.state = ? ORDER BY a.rank ASC, a.id ASC`,
+			stateName(PersistentAgentState.ACTIVE),
+		);
+		const entries: ActiveAgentEntry[] = [];
+		const bySlug = new Map<string, PersistentAgent>();
+		const byThread = new Map<string, PersistentAgent>();
+		for (const r of rows) {
+			const agent = this.fromRow(r);
+			const entry = toAgentIndexEntry(agent);
+			entries.push({ agent, entry, bytes: entryByteSize(entry) });
+			bySlug.set(agent.slug, agent);
+			if (agent.t3codeThreadId) {
+				byThread.set(agent.t3codeThreadId, agent);
+			}
+		}
+		this.activeCache = { entries, bySlug, byThread };
+		return this.activeCache;
 	}
 
 	private projectIdOf(project: string): number | null {
@@ -132,14 +172,8 @@ export class AgentStore {
 	}
 
 	findActiveBySlug(slug: string): PersistentAgent | null {
-		const r = this.sql.first(
-			`SELECT a.id, a.rank, COALESCE(p.name, '') AS project, a.doc
-			 FROM persistent_agents a INDEXED BY persistent_agents_active_slug
-			 LEFT JOIN projects p ON p.id = a.project_id
-			 WHERE a.state = 'PERSISTENT_AGENT_STATE_ACTIVE' AND a.slug = ?`,
-			slug,
-		);
-		return r ? this.fromRow(r) : null;
+		const hit = this.loadActive().bySlug.get(slug);
+		return hit ? clone(PersistentAgentSchema, hit) : null;
 	}
 
 	findAnyBySlug(slug: string): PersistentAgent | null {
@@ -153,14 +187,8 @@ export class AgentStore {
 
 	findActiveByT3CodeThread(threadId: string): PersistentAgent | null {
 		if (!threadId) return null;
-		const r = this.sql.first(
-			`SELECT a.id, a.rank, COALESCE(p.name, '') AS project, a.doc
-			 FROM persistent_agents a INDEXED BY persistent_agents_active_t3code_thread
-			 LEFT JOIN projects p ON p.id = a.project_id
-			 WHERE a.state = 'PERSISTENT_AGENT_STATE_ACTIVE' AND a.t3code_thread_id != '' AND a.t3code_thread_id = ?`,
-			threadId,
-		);
-		return r ? this.fromRow(r) : null;
+		const hit = this.loadActive().byThread.get(threadId);
+		return hit ? clone(PersistentAgentSchema, hit) : null;
 	}
 
 	findAnyByT3CodeThread(threadId: string): PersistentAgent | null {
@@ -244,6 +272,7 @@ export class AgentStore {
 			const doc = marshal(PersistentAgentSchema, item);
 			this.sql.exec("UPDATE persistent_agents SET doc = ? WHERE id = ?", doc, item.id);
 			appendAuditChange(this.sql, TRAIL, item.id, "created", opts.by, doc);
+			this.activeCache = null;
 			return item;
 		});
 	}
@@ -305,6 +334,8 @@ export class AgentStore {
 			a.id,
 		);
 		appendAuditChange(this.sql, TRAIL, a.id, what, by, doc);
+		this.activeCache = null;
+		this.onAgentChanged?.();
 		return stored;
 	}
 
@@ -335,8 +366,9 @@ export class AgentStore {
 				id,
 			);
 			this.sql.exec("DELETE FROM memories WHERE agent_id = ?", id);
-			this.onMemoriesDeleted?.();
+			this.onAgentChanged?.();
 			this.sql.exec("DELETE FROM persistent_agents WHERE id = ?", id);
+			this.activeCache = null;
 			return a;
 		});
 	}
@@ -412,40 +444,34 @@ export class AgentStore {
 	}
 
 	briefing(currentT3CodeThreadId = ""): AgentBriefing {
-		const rows = this.sql.rows(
-			`${AGENT_SELECT} WHERE a.state = ? ORDER BY a.rank ASC, a.id ASC`,
-			stateName(PersistentAgentState.ACTIVE),
-		);
-		const all = rows.map((r) => this.fromRow(r));
+		const { entries: activeEntries } = this.loadActive();
 		let self: AgentIndexEntry | undefined;
 		const others: AgentIndexEntry[] = [];
 		let bytes = 0;
 		let omitted = 0;
 
-		for (const a of all) {
-			const entry = toAgentIndexEntry(a);
-			if (currentT3CodeThreadId && a.t3codeThreadId === currentT3CodeThreadId) {
-				self = entry;
+		for (const item of activeEntries) {
+			if (currentT3CodeThreadId && item.agent.t3codeThreadId === currentT3CodeThreadId) {
+				self = clone(AgentIndexEntrySchema, item.entry);
 				continue;
 			}
 			if (others.length >= AgentStore.BRIEFING_MAX_COUNT) {
 				omitted++;
 				continue;
 			}
-			const sz = entryByteSize(entry);
-			if (others.length > 0 && bytes + sz > AgentStore.BRIEFING_MAX_BYTES) {
+			if (others.length > 0 && bytes + item.bytes > AgentStore.BRIEFING_MAX_BYTES) {
 				omitted++;
 				continue;
 			}
-			others.push(entry);
-			bytes += sz;
+			others.push(clone(AgentIndexEntrySchema, item.entry));
+			bytes += item.bytes;
 		}
 
 		return create(AgentBriefingSchema, {
 			self,
 			entries: others,
 			omitted,
-			totalActive: all.length,
+			totalActive: activeEntries.length,
 		});
 	}
 
