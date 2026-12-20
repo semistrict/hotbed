@@ -201,10 +201,16 @@ export const NO_RELAY_WORKER_MSG =
  */
 const STARTUP_RELAY_GRACE_MS = 60_000;
 
+const relayTextEncoder = new TextEncoder();
+const relayTextDecoder = new TextDecoder();
+
 /**
  * A CloudFetch through an online worker that is no cloud node: Vultr
  * refuses the controller's own network (Cloudflare's). The worker sees the
  * call, the API key in it too, so a rented cloud node never relays one.
+ * Prefers non-draining workers and fails over across online non-cloud relays
+ * on WorkerUnreachable for safe idempotent methods (GET/HEAD/OPTIONS) so a
+ * single worker restarting during a rolling upgrade does not break polls.
  */
 export function workerRelay(ctrl: ControllerContext): CloudFetch {
 	return async (method, url, headers, body) => {
@@ -214,31 +220,51 @@ export function workerRelay(ctrl: ControllerContext): CloudFetch {
 				.map((n) => n.nodeId)
 				.filter(Boolean),
 		);
-		const relay = ctrl.store.fleet
+		const relays = ctrl.store.fleet
 			.list()
 			.map((r) => ctrl.withOnline(r.node))
 			.filter((n) => n.online && !cloudNodeIds.has(n.id) && ctrl.tunnel.isConnected(n.id))
-			.sort((a, b) => a.hostname.localeCompare(b.hostname))[0];
-		if (!relay) {
+			.sort(
+				(a, b) =>
+					Number(Boolean(a.draining)) - Number(Boolean(b.draining)) ||
+					a.hostname.localeCompare(b.hostname),
+			);
+		if (relays.length === 0) {
 			throw hotbedError(ErrorCode.ProviderFailed, NO_RELAY_WORKER_MSG, {
 				retryable: true,
 			}).withSuggestion("start a worker that is no cloud node (hotbed nodes), then try again");
 		}
-		const res = await ctrl.tunnel.callUnary(
-			relay.id,
-			relay.hostname,
-			"/hotbed.v1.WorkspaceService/RelayCloudRequest",
-			RelayCloudRequestRequestSchema,
-			create(RelayCloudRequestRequestSchema, {
-				method,
-				url,
-				headers,
-				body: body === undefined ? new Uint8Array() : new TextEncoder().encode(body),
-			}),
-			RelayCloudRequestResponseSchema,
-			RELAY_TIMEOUT_MS,
-		);
-		return { status: res.status, text: new TextDecoder().decode(res.body) };
+		const upperMethod = method.toUpperCase();
+		const safeToFailover =
+			upperMethod === "GET" || upperMethod === "HEAD" || upperMethod === "OPTIONS";
+		const encodedBody = body === undefined ? new Uint8Array() : relayTextEncoder.encode(body);
+		const candidates = safeToFailover ? relays : [relays[0]];
+		let lastErr: unknown;
+		for (const relay of candidates) {
+			try {
+				const res = await ctrl.tunnel.callUnary(
+					relay.id,
+					relay.hostname,
+					"/hotbed.v1.WorkspaceService/RelayCloudRequest",
+					RelayCloudRequestRequestSchema,
+					create(RelayCloudRequestRequestSchema, {
+						method,
+						url,
+						headers,
+						body: encodedBody,
+					}),
+					RelayCloudRequestResponseSchema,
+					RELAY_TIMEOUT_MS,
+				);
+				return { status: res.status, text: relayTextDecoder.decode(res.body) };
+			} catch (err) {
+				lastErr = err;
+				if (!(err instanceof HotbedError && err.code === ErrorCode.WorkerUnreachable)) {
+					throw err;
+				}
+			}
+		}
+		throw lastErr;
 	};
 }
 
@@ -523,11 +549,13 @@ export function createCloudService(ctrl: ControllerContext, deps: CloudDeps): Cl
 		try {
 			servers = await p.list(tag);
 		} catch (err) {
+			const isTransientStartupRelayErr =
+				(err instanceof HotbedError && err.code === ErrorCode.WorkerUnreachable) ||
+				(err instanceof Error && err.message.includes(NO_RELAY_WORKER_MSG));
 			if (
 				lastSweepAt === 0 &&
 				nowMs - startedAt < STARTUP_RELAY_GRACE_MS &&
-				err instanceof Error &&
-				err.message.includes(NO_RELAY_WORKER_MSG)
+				isTransientStartupRelayErr
 			) {
 				return;
 			}

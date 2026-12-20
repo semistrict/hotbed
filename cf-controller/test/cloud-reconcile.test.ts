@@ -2,15 +2,17 @@ import { create } from "@bufbuild/protobuf";
 import { describe, expect, it, vi } from "vite-plus/test";
 import type { CloudInstance, CloudProvider } from "../src/cloud/vultr.ts";
 import type { ControllerContext } from "../src/context.ts";
+import { ErrorCode, hotbedError } from "../src/errors.ts";
 import {
 	CloudNodeSchema,
 	CloudNodeState,
 	CommandSchema,
 	CommandState,
+	RelayCloudRequestResponseSchema,
 	StampSchema,
 	type CloudNode,
 } from "../src/gen/hotbed/v1/hotbed_pb.ts";
-import { createCloudService, NO_RELAY_WORKER_MSG } from "../src/services/cloud.ts";
+import { createCloudService, NO_RELAY_WORKER_MSG, workerRelay } from "../src/services/cloud.ts";
 
 function makeCloudHarness() {
 	let nowMs = 1_700_000_000_000;
@@ -206,5 +208,95 @@ describe("cloud reconcile polling", () => {
 		// Past the 60s startup grace window with still no relay worker: surfaces error.
 		h.advanceMs(35_000);
 		await expect(h.svc.reconcile()).rejects.toThrow(NO_RELAY_WORKER_MSG);
+	});
+
+	it("silently defers initial Vultr poll on WorkerUnreachable during startup relay grace window", async () => {
+		const h = makeCloudHarness();
+		h.listMock.mockRejectedValue(
+			hotbedError(ErrorCode.WorkerUnreachable, "ubu1 disconnected: upgrade restart", {
+				retryable: true,
+			}),
+		);
+
+		await expect(h.svc.reconcile()).resolves.toBeUndefined();
+		h.advanceMs(30_000);
+		await expect(h.svc.reconcile()).resolves.toBeUndefined();
+
+		h.advanceMs(35_000);
+		await expect(h.svc.reconcile()).rejects.toThrow("ubu1 disconnected");
+	});
+});
+
+describe("workerRelay", () => {
+	function makeRelayCtrl(opts: {
+		nodes: Array<{ id: string; hostname: string; online: boolean; draining?: boolean }>;
+		cloudNodeIds?: string[];
+		callUnary: ReturnType<typeof vi.fn>;
+	}) {
+		return {
+			withOnline: (n: { id: string; hostname: string; online: boolean; draining?: boolean }) => n,
+			tunnel: {
+				isConnected: (id: string) => opts.nodes.some((n) => n.id === id && n.online),
+				callUnary: opts.callUnary,
+			},
+			store: {
+				cloud: {
+					list: () => (opts.cloudNodeIds ?? []).map((nodeId) => ({ nodeId })),
+				},
+				fleet: {
+					list: () => opts.nodes.map((node) => ({ node })),
+				},
+			},
+		} as unknown as ControllerContext;
+	}
+
+	it("prefers non-draining workers and fails over across online non-cloud relays on WorkerUnreachable for GET", async () => {
+		const tried: string[] = [];
+		const callUnary = vi.fn(async (_id: string, host: string) => {
+			tried.push(host);
+			if (host === "ubu1") {
+				throw hotbedError(ErrorCode.WorkerUnreachable, "ubu1 disconnected", { retryable: true });
+			}
+			return create(RelayCloudRequestResponseSchema, {
+				status: 200,
+				body: new TextEncoder().encode(`ok-via-${host}`),
+			});
+		});
+		const ctrl = makeRelayCtrl({
+			nodes: [
+				{ id: "n-drain", hostname: "aaa-draining", online: true, draining: true },
+				{ id: "n-cloud", hostname: "bbb-cloud", online: true },
+				{ id: "n-1", hostname: "ubu1", online: true },
+				{ id: "n-2", hostname: "ubu2", online: true },
+			],
+			cloudNodeIds: ["n-cloud"],
+			callUnary,
+		});
+
+		const fetchFn = workerRelay(ctrl);
+		const res = await fetchFn("GET", "https://api.vultr.com/v2/bare-metals", {});
+		expect(res).toEqual({ status: 200, text: "ok-via-ubu2" });
+		expect(tried).toEqual(["ubu1", "ubu2"]);
+	});
+
+	it("does not retry non-idempotent POST requests across relays after mid-flight disconnect", async () => {
+		const tried: string[] = [];
+		const callUnary = vi.fn(async (_id: string, host: string) => {
+			tried.push(host);
+			throw hotbedError(ErrorCode.WorkerUnreachable, `${host} disconnected`, { retryable: true });
+		});
+		const ctrl = makeRelayCtrl({
+			nodes: [
+				{ id: "n-1", hostname: "ubu1", online: true },
+				{ id: "n-2", hostname: "ubu2", online: true },
+			],
+			callUnary,
+		});
+
+		const fetchFn = workerRelay(ctrl);
+		await expect(fetchFn("POST", "https://api.vultr.com/v2/bare-metals", {}, "{}")).rejects.toThrow(
+			"ubu1 disconnected",
+		);
+		expect(tried).toEqual(["ubu1"]);
 	});
 });
