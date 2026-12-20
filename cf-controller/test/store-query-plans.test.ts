@@ -3,8 +3,10 @@ import { create } from "@bufbuild/protobuf";
 import { describe, expect, it } from "vite-plus/test";
 import type { ControllerEnv } from "../src/controller-do.ts";
 import {
+	CladefsCellSchema,
 	CloudNodeSchema,
 	CloudNodeState,
+	DaemonLogLevel,
 	FindingDecision,
 	FindingSchema,
 	FindingSeverity,
@@ -19,6 +21,7 @@ import {
 	ReviewerState,
 	ReviewSchema,
 	ReviewState,
+	SharedBaseSchema,
 	SkillFileMetaSchema,
 	SkillScope,
 	StampSchema,
@@ -946,5 +949,164 @@ describe("ControllerStore SQLite query plans and batched review counts", () => {
 		expect(res.aCappedTotal).toBe(2);
 		expect(res.tokAfterRollbackId).toBe("tok-1");
 		expect(res.tokExpiredIsNull).toBe(true);
+	});
+
+	it("caches active shared_bases lookups in CladefsStore and reuses cached DaemonLogStore.summary in query()", async () => {
+		const res = await runInDurableObject(
+			(env as unknown as ControllerEnv).CONTROLLER.getByName("cladefs-daemonlog-cache-test"),
+			(instance, state) => {
+				const store = (instance as unknown as { store: ControllerStore }).store;
+				const now = 1_700_000_000_000;
+				const baseV1 = create(SharedBaseSchema, {
+					cell: create(CladefsCellSchema, {
+						tenant: 10n,
+						cell: 101n,
+						version: 1n,
+						project: "hotbed",
+						arch: "amd64",
+						runtime: "vm",
+					}),
+					scratchEpoch: 2n,
+				});
+				const baseV2 = create(SharedBaseSchema, {
+					cell: create(CladefsCellSchema, {
+						tenant: 10n,
+						cell: 102n,
+						version: 2n,
+						project: "hotbed",
+						arch: "amd64",
+						runtime: "vm",
+					}),
+					scratchEpoch: 3n,
+				});
+				const baseCladefs = create(SharedBaseSchema, {
+					cell: create(CladefsCellSchema, {
+						tenant: 10n,
+						cell: 201n,
+						version: 1n,
+						project: "hotbed",
+						arch: "amd64",
+						runtime: "cladefs",
+					}),
+					scratchEpoch: 1n,
+				});
+
+				store.cladefs.recordHeldBases("node-1", "amd64", [baseV1, baseCladefs], [], now, 10n);
+				store.daemonLogs.log(DaemonLogLevel.WARN, "first warn", {}, now);
+
+				// Warm both caches.
+				const warmed = store.cladefs.latestSharedBaseWithMeta("hotbed", "amd64", 10n, "vm");
+				// Mutate caller's copy to verify defensive cloning protects cached entry.
+				if (warmed) warmed.base.capturedAt = 999n;
+				const warmedSummary = store.daemonLogs.summary("ctrl", now);
+				warmedSummary.warns24h = 999;
+
+				let cachedCladefsCalls = 0;
+				const origExec = state.storage.sql.exec.bind(state.storage.sql);
+				state.storage.sql.exec = ((query: string, ...bindings: unknown[]) => {
+					cachedCladefsCalls++;
+					return origExec(query, ...bindings);
+				}) as typeof state.storage.sql.exec;
+				const hasVmEpoch2 = store.cladefs.hasSharedBase("hotbed", "amd64", 10n, "vm", 2n);
+				const hasVmEpoch3 = store.cladefs.hasSharedBase("hotbed", "amd64", 10n, "vm", 3n);
+				const hasOtherTenant = store.cladefs.hasSharedBase("hotbed", "amd64", 99n, "vm", 0n);
+				const latestVm = store.cladefs.latestSharedBase("hotbed", "amd64", 10n, "vm");
+				const latestCladefs = store.cladefs.latestSharedBaseWithMeta(
+					"hotbed",
+					"amd64",
+					10n,
+					"cladefs",
+				);
+
+				// DaemonLogStore.query() should run only 1 SQL query (the entry list) when summary is warm.
+				let daemonQueryCalls = 0;
+				state.storage.sql.exec = ((query: string, ...bindings: unknown[]) => {
+					daemonQueryCalls++;
+					return origExec(query, ...bindings);
+				}) as typeof state.storage.sql.exec;
+				const queried = store.daemonLogs.query(
+					"ctrl",
+					DaemonLogLevel.UNSPECIFIED,
+					"",
+					0,
+					0,
+					10,
+					now + 1000,
+				);
+				state.storage.sql.exec = origExec;
+
+				// Recording a newly captured base invalidates latestBasesCache; rollback restores old view.
+				try {
+					store.kernel.tx(() => {
+						store.cladefs.recordCapturedBase("node-1", "amd64", baseV2, now + 5000, 10n);
+						expect(store.cladefs.latestSharedBase("hotbed", "amd64", 10n, "vm")?.cell?.cell).toBe(
+							102n,
+						);
+						throw new Error("rollback");
+					});
+				} catch {
+					// expected
+				}
+				const cellAfterRollback = store.cladefs.latestSharedBase("hotbed", "amd64", 10n, "vm")?.cell
+					?.cell;
+
+				store.cladefs.recordCapturedBase("node-1", "amd64", baseV2, now + 6000, 10n);
+				const cellAfterCommit = store.cladefs.latestSharedBase("hotbed", "amd64", 10n, "vm")?.cell
+					?.cell;
+				const hasVmEpoch3AfterCommit = store.cladefs.hasSharedBase(
+					"hotbed",
+					"amd64",
+					10n,
+					"vm",
+					3n,
+				);
+
+				// Logging another daemon event invalidates cached summary.
+				store.daemonLogs.log(DaemonLogLevel.ERROR, "second err", {}, now + 2000);
+				const queriedAfterLog = store.daemonLogs.query(
+					"ctrl",
+					DaemonLogLevel.UNSPECIFIED,
+					"",
+					0,
+					0,
+					10,
+					now + 2000,
+				);
+
+				return {
+					cachedCladefsCalls,
+					hasVmEpoch2,
+					hasVmEpoch3,
+					hasOtherTenant,
+					latestVmCell: latestVm?.cell?.cell ?? 0n,
+					latestVmCapturedAt: latestVm?.capturedAt ?? -1n,
+					latestCladefsCell: latestCladefs?.base.cell?.cell ?? 0n,
+					daemonQueryCalls,
+					queriedWarns24h: queried.sources[0]?.warns24h ?? -1,
+					queriedErrors24h: queried.sources[0]?.errors24h ?? -1,
+					cellAfterRollback: cellAfterRollback ?? 0n,
+					cellAfterCommit: cellAfterCommit ?? 0n,
+					hasVmEpoch3AfterCommit,
+					afterLogWarns24h: queriedAfterLog.sources[0]?.warns24h ?? -1,
+					afterLogErrors24h: queriedAfterLog.sources[0]?.errors24h ?? -1,
+				};
+			},
+		);
+
+		expect(res.cachedCladefsCalls).toBe(0);
+		expect(res.hasVmEpoch2).toBe(true);
+		expect(res.hasVmEpoch3).toBe(false);
+		expect(res.hasOtherTenant).toBe(false);
+		expect(res.latestVmCell).toBe(101n);
+		expect(res.latestVmCapturedAt).toBe(0n);
+		expect(res.latestCladefsCell).toBe(201n);
+		expect(res.daemonQueryCalls).toBe(1);
+		expect(res.queriedWarns24h).toBe(1);
+		expect(res.queriedErrors24h).toBe(0);
+		expect(res.cellAfterRollback).toBe(101n);
+		expect(res.cellAfterCommit).toBe(102n);
+		expect(res.hasVmEpoch3AfterCommit).toBe(true);
+		expect(res.afterLogWarns24h).toBe(1);
+		expect(res.afterLogErrors24h).toBe(1);
 	});
 });

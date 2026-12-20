@@ -836,7 +836,7 @@ func syncConflictError(wsID, sessionID string, ids []string) *api.Error {
 // runs at a time.
 func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (_ *pb.SyncResponse, syncErr error) {
 	syncStart := time.Now()
-	var receiveDur, captureWait, applyDur time.Duration
+	var snapshotWait, syncLockWait, receiveDur, captureWait, applyDur time.Duration
 	var syncTimings runtime.SyncTimings
 	var total int64
 	var skipped bool
@@ -850,6 +850,8 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 				"workspace", h.GetWorkspaceId(),
 				"repo", h.GetRepo(),
 				"total", totalDur.Round(time.Millisecond),
+				"snapshotWait", snapshotWait.Round(time.Millisecond),
+				"syncLockWait", syncLockWait.Round(time.Millisecond),
 				"receive", receiveDur.Round(time.Millisecond),
 				"captureWait", captureWait.Round(time.Millisecond),
 				"apply", applyDur.Round(time.Millisecond),
@@ -888,9 +890,12 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 		}
 		if sd := w.snapshotDone; sd != nil {
 			e.mu.Unlock()
+			snapStart := time.Now()
 			select {
 			case <-sd:
+				snapshotWait += time.Since(snapStart)
 			case <-ctx.Done():
+				snapshotWait += time.Since(snapStart)
 				return nil, ctx.Err()
 			}
 			continue
@@ -899,7 +904,9 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 		e.mu.Unlock()
 		break
 	}
+	lockStart := time.Now()
 	w.sync.Lock()
+	syncLockWait = time.Since(lockStart)
 	defer w.sync.Unlock()
 	e.mu.Lock()
 	if w.ws().State == released || w.releasing {

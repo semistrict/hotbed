@@ -31,6 +31,15 @@ interface RetireCandidate {
 	cell: CladefsCell;
 }
 
+interface LatestSharedBaseEntry {
+	project: string;
+	arch: string;
+	runtime: string;
+	tenant: string;
+	seenAt: number;
+	base: SharedBase;
+}
+
 /** cladefs coordination: fencing tokens, the shared bucket's project bases and retired worker incarnations. */
 export class CladefsStore {
 	/**
@@ -55,6 +64,13 @@ export class CladefsStore {
 	private retiredIncarnationsCache: Array<{ incarnation: bigint; retiredAt: number }> | null = null;
 	/** Cached presence of legacy tenant 0 rows in `shared_bases`. */
 	private legacyTenantZeroCache: boolean | null = null;
+	/**
+	 * Cached active shared_bases rows (replaced_at IS NULL), keyed by
+	 * `"project\0arch\0runtime"` so placement (`hasSharedBase` per node × runtime),
+	 * workspace creation, and worker heartbeat adoptBases checks avoid repeated
+	 * SQLite queries and protobuf JSON unmarshaling.
+	 */
+	private latestBasesCache: Map<string, LatestSharedBaseEntry[]> | null = null;
 
 	constructor(
 		private readonly sql: SqlKernel,
@@ -68,6 +84,7 @@ export class CladefsStore {
 			this.retireCandidatesCache = null;
 			this.retiredIncarnationsCache = null;
 			this.legacyTenantZeroCache = null;
+			this.latestBasesCache = null;
 		});
 	}
 
@@ -261,6 +278,7 @@ export class CladefsStore {
 		this.retireCandidatesCache = null;
 		if (retired.length > 0 || recorded.length > 0) {
 			this.legacyTenantZeroCache = null;
+			this.latestBasesCache = null;
 		}
 		return recorded;
 	}
@@ -335,6 +353,7 @@ export class CladefsStore {
 		this.retireCandidatesCache = null;
 		if (recorded !== undefined) {
 			this.legacyTenantZeroCache = null;
+			this.latestBasesCache = null;
 		}
 		return recorded;
 	}
@@ -378,6 +397,49 @@ export class CladefsStore {
 		return matched;
 	}
 
+	private loadLatestBases(): Map<string, LatestSharedBaseEntry[]> {
+		if (this.latestBasesCache !== null) return this.latestBasesCache;
+		const byKey = new Map<string, LatestSharedBaseEntry[]>();
+		const rows = this.sql
+			.exec(
+				`SELECT project, arch, runtime, tenant, seen_at, base FROM shared_bases
+				 WHERE replaced_at IS NULL`,
+			)
+			.toArray();
+		for (const r of rows) {
+			const entry: LatestSharedBaseEntry = {
+				project: str(r.project),
+				arch: str(r.arch),
+				runtime: str(r.runtime),
+				tenant: str(r.tenant),
+				seenAt: num(r.seen_at),
+				base: unmarshal(SharedBaseSchema, str(r.base)),
+			};
+			const key = `${entry.project}\0${entry.arch}\0${entry.runtime}`;
+			const list = byKey.get(key);
+			if (list) list.push(entry);
+			else byKey.set(key, [entry]);
+		}
+		this.latestBasesCache = byKey;
+		return byKey;
+	}
+
+	private findLatestBaseEntry(
+		project: string,
+		arch: string,
+		allowedTenant: bigint | null | undefined,
+		runtime: string,
+	): LatestSharedBaseEntry | undefined {
+		if (!project || !arch || !runtime) return undefined;
+		const list = this.loadLatestBases().get(`${project}\0${arch}\0${runtime}`);
+		if (!list || list.length === 0) return undefined;
+		if (allowedTenant === undefined || allowedTenant === null) {
+			return list[0];
+		}
+		const wantTenant = allowedTenant.toString();
+		return list.find((e) => e.tenant === wantTenant);
+	}
+
 	/**
 	 * The newest base of project for arch and runtime: the one a node forks
 	 * its workspaces from, or builds the next base on.
@@ -388,8 +450,8 @@ export class CladefsStore {
 		allowedTenant: bigint | null | undefined,
 		runtime: string,
 	): SharedBase | undefined {
-		const rows = this.sharedBaseRows(project, arch, allowedTenant, runtime, "base");
-		return rows.length > 0 ? unmarshal(SharedBaseSchema, str(rows[0].base)) : undefined;
+		const entry = this.findLatestBaseEntry(project, arch, allowedTenant, runtime);
+		return entry ? clone(SharedBaseSchema, entry.base) : undefined;
 	}
 
 	latestSharedBaseWithMeta(
@@ -398,24 +460,11 @@ export class CladefsStore {
 		allowedTenant: bigint | null | undefined,
 		runtime: string,
 	): SharedBaseWithMeta | undefined {
-		if (!project || !arch || !runtime) return undefined;
-		const conds = ["project = ?", "arch = ?", "runtime = ?"];
-		const params: SqlStorageValue[] = [project, arch, runtime];
-		if (allowedTenant !== undefined && allowedTenant !== null) {
-			conds.push("tenant = ?");
-			params.push(allowedTenant.toString());
-		}
-		const rows = this.sql
-			.exec(
-				`SELECT base, seen_at FROM shared_bases
-				 WHERE replaced_at IS NULL AND ${conds.join(" AND ")} LIMIT 1`,
-				...params,
-			)
-			.toArray();
-		if (rows.length === 0) return undefined;
+		const entry = this.findLatestBaseEntry(project, arch, allowedTenant, runtime);
+		if (!entry) return undefined;
 		return {
-			base: unmarshal(SharedBaseSchema, str(rows[0].base)),
-			seenAt: num(rows[0].seen_at),
+			base: clone(SharedBaseSchema, entry.base),
+			seenAt: entry.seenAt,
 		};
 	}
 
@@ -426,34 +475,9 @@ export class CladefsStore {
 		runtime: string,
 		minScratchEpoch = 0n,
 	): boolean {
-		if (minScratchEpoch <= 0n) {
-			return this.sharedBaseRows(project, arch, allowedTenant, runtime, "1").length > 0;
-		}
-		const latest = this.latestSharedBase(project, arch, allowedTenant, runtime);
-		return Boolean(latest && latest.scratchEpoch >= minScratchEpoch);
-	}
-
-	private sharedBaseRows(
-		project: string,
-		arch: string,
-		allowedTenant: bigint | null | undefined,
-		runtime: string,
-		what: string,
-	) {
-		if (!project || !arch || !runtime) return [];
-		const conds = ["project = ?", "arch = ?", "runtime = ?"];
-		const params: SqlStorageValue[] = [project, arch, runtime];
-		if (allowedTenant !== undefined && allowedTenant !== null) {
-			conds.push("tenant = ?");
-			params.push(allowedTenant.toString());
-		}
-		return this.sql
-			.exec(
-				`SELECT ${what} AS base FROM shared_bases
-				 WHERE replaced_at IS NULL AND ${conds.join(" AND ")} LIMIT 1`,
-				...params,
-			)
-			.toArray();
+		const entry = this.findLatestBaseEntry(project, arch, allowedTenant, runtime);
+		if (!entry) return false;
+		return minScratchEpoch <= 0n || entry.base.scratchEpoch >= minScratchEpoch;
 	}
 
 	hasLegacyTenantZeroData(): boolean {

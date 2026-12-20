@@ -8,7 +8,7 @@ import {
 	type GetDaemonLogsResponse,
 } from "../gen/hotbed/v1/hotbed_pb.ts";
 import { big, num, str } from "../sql-values.ts";
-import { create } from "@bufbuild/protobuf";
+import { clone, create } from "@bufbuild/protobuf";
 import type { SqlKernel } from "./kernel.ts";
 
 export const KEEP_DAEMON_LOGS_MS = 14 * 24 * 3600_000;
@@ -72,10 +72,11 @@ export class DaemonLogStore {
 
 	summary(host: string, nowMs: number): DaemonLogSource {
 		const key = `${host}:${Math.floor(nowMs / 60_000)}`;
-		if (this.summaryCache?.key === key) return this.summaryCache.value;
+		if (this.summaryCache?.key === key)
+			return clone(DaemonLogSourceSchema, this.summaryCache.value);
 		const value = this.summaryFresh(host, nowMs);
 		this.summaryCache = { key, value };
-		return value;
+		return clone(DaemonLogSourceSchema, value);
 	}
 
 	query(
@@ -140,7 +141,7 @@ export class DaemonLogStore {
 		}
 		return create(GetDaemonLogsResponseSchema, {
 			entries,
-			sources: [this.summaryFresh(host, nowMs)],
+			sources: [this.summary(host, nowMs)],
 			truncated,
 		});
 	}
