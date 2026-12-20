@@ -100,6 +100,7 @@ export class ControllerStore {
 			this.workspaces,
 			this.captures,
 		);
+		this.commands.setNodeState(this.nodeState);
 		this.sessions.setOnSessionLifecycleChanged(() => {
 			this.nodeState.invalidateToRelease();
 		});

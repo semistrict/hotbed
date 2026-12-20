@@ -1350,6 +1350,7 @@ describe("ControllerDO SQLite writes", () => {
 								id: "base-a1",
 								project: "proj-a",
 								runtime: "vm",
+								command: "cmd-freshen-a1",
 								state: BaseState.BUILDING,
 							}),
 						],
@@ -1402,16 +1403,22 @@ describe("ControllerDO SQLite writes", () => {
 		expect(warm.rowsRead).toBeGreaterThan(10);
 		expect([...warm.result.keys()].sort()).toEqual(["node-a", "node-b"]);
 
-		// Steady-state reads hit memory with zero SQLite reads, including derived heartbeat helpers and empty toRelease.
+		// Steady-state reads hit memory with zero SQLite reads, including derived heartbeat helpers,
+		// CommandStore.view / baseBuiltBy, and empty toRelease.
 		const steady = await rowsReadBy(stub, (store) => {
 			const all = store.nodeState.allViews();
 			const va = store.nodeState.view("node-a");
 			const bb = store.nodeState.buildingBases("node-a");
 			const cc = store.nodeState.commandStateCounts("node-a");
 			const relB = store.nodeState.toRelease("node-b");
+			const cmdView = store.commands.view("cmd-a1");
+			const builtBase = store.commands.baseBuiltBy("cmd-freshen-a1");
+			const missingBase = store.commands.baseBuiltBy("cmd-does-not-exist");
 			// Mutate returned copies to verify clone isolation.
 			va.bases[0].project = "mutated";
 			all.get("node-a")?.workspaces.push(create(WorkspaceSchema, { id: "mutated" }));
+			if (cmdView) cmdView.cmd.workspaceId = "mutated";
+			if (builtBase) builtBase.base.project = "mutated";
 			return {
 				nodeCount: all.size,
 				baseProject: store.nodeState.view("node-a").bases[0]?.project,
@@ -1419,6 +1426,11 @@ describe("ControllerDO SQLite writes", () => {
 				buildingIds: bb.map((b) => b.id),
 				counts: cc,
 				relB,
+				cmdNode: cmdView?.nodeId,
+				cmdWsAfterMutation: store.commands.view("cmd-a1")?.cmd.workspaceId,
+				builtBaseId: builtBase?.base.id,
+				builtBaseProjectAfterMutation: store.commands.baseBuiltBy("cmd-freshen-a1")?.base.project,
+				missingBase,
 			};
 		});
 		expect(steady.rowsRead).toBe(0);
@@ -1429,6 +1441,11 @@ describe("ControllerDO SQLite writes", () => {
 			buildingIds: ["base-a1"],
 			counts: { running: 1, queued: 0, parked: 0 },
 			relB: [],
+			cmdNode: "node-a",
+			cmdWsAfterMutation: "ws-a1",
+			builtBaseId: "base-a1",
+			builtBaseProjectAfterMutation: "proj-a",
+			missingBase: null,
 		});
 
 		// Mutating only node-a reloads only node-a's rows on the next allViews() (leaving node-b's 10 bases untouched).
@@ -2331,6 +2348,140 @@ describe("ControllerDO SQLite writes", () => {
 			expect(store.cloudflareCredentials.resolve()?.cred.accountName).toBe("Base");
 			expect(store.captures.get("cap-ghost")).toBeNull();
 			expect(store.snapshots.get("snap-ghost")).toBeNull();
+		});
+	});
+
+	it("caches FreshenStore get/list, skips no-op checkpoint upserts, and invalidates on write/prune/rollback", async () => {
+		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName("freshen-store-cache");
+		const now = 1_850_000_000_000;
+		const warmBase = create(BaseSchema, {
+			id: "proj-vm-done",
+			project: "proj",
+			runtime: "vm",
+			command: "f-proj-done",
+			state: BaseState.WARM,
+			createdAt: BigInt(now - 60_000),
+			buildSeconds: 12.5,
+			prepSeconds: 2.0,
+		});
+		const activeBase = create(BaseSchema, {
+			id: "proj-vm-active",
+			project: "proj",
+			runtime: "vm",
+			command: "f-proj-active",
+			state: BaseState.BUILDING,
+			createdAt: BigInt(now - 120_000),
+		});
+		const nonFreshenBase = create(BaseSchema, {
+			id: "proj-vm-adopted",
+			project: "proj",
+			runtime: "vm",
+			state: BaseState.WARM,
+			createdAt: BigInt(now - 30_000),
+		});
+
+		await runInDurableObject(stub, (instance: ControllerDO) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			store.freshens.upsertFromBase("node-1", warmBase, "warm", "", now - 50_000);
+			store.freshens.upsertFromBase("node-1", activeBase, "building", "", now - 120_000);
+			store.freshens.upsertFromBase("node-1", nonFreshenBase, "", "", now - 30_000);
+		});
+
+		// First list() warms listCache; subsequent list() with same or narrower window reads 0 SQLite rows.
+		const firstList = await rowsReadBy(stub, (store) => store.freshens.list(now - 200_000));
+		expect(firstList.result.map((f) => f.id)).toEqual(["f-proj-done", "f-proj-active"]);
+		expect(firstList.rowsRead).toBeGreaterThan(0);
+
+		const steadyReads = await rowsReadBy(stub, (store) => {
+			const same = store.freshens.list(now - 200_000);
+			// Narrower window drops the completed freshen (ended at now - 50_000) but keeps the active one (ended_at IS NULL).
+			const narrower = store.freshens.list(now - 10_000);
+			const hit = store.freshens.get("f-proj-done");
+			const miss = store.freshens.get("base:node-1:proj-vm-adopted");
+			// Mutate returned copies to verify clone isolation.
+			same[0].project = "mutated";
+			if (hit) hit.project = "mutated";
+			return {
+				sameIds: same.map((f) => f.id),
+				narrowerIds: narrower.map((f) => f.id),
+				cleanProject: store.freshens.get("f-proj-done")?.project,
+				miss,
+			};
+		});
+		expect(steadyReads.rowsRead).toBe(0);
+		expect(steadyReads.result).toEqual({
+			sameIds: ["f-proj-done", "f-proj-active"],
+			narrowerIds: ["f-proj-active"],
+			cleanProject: "proj",
+			miss: null,
+		});
+
+		// Re-reporting the identical warm base and non-freshen base (as on worker checkpoints)
+		// must perform zero SQLite statements and preserve listCache.
+		const noopUpsert = await runInDurableObject(stub, (instance: ControllerDO, state) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			let sqlCalls = 0;
+			const exec = state.storage.sql.exec.bind(state.storage.sql);
+			const spy = vi
+				.spyOn(state.storage.sql, "exec")
+				.mockImplementation((query: string, ...bindings: unknown[]) => {
+					sqlCalls++;
+					return exec(query, ...bindings);
+				});
+			try {
+				store.freshens.upsertFromBase("node-1", warmBase, "", "", now);
+				store.freshens.upsertFromBase("node-1", nonFreshenBase, "", "", now);
+				const stillCached = store.freshens.list(now - 200_000);
+				return { sqlCalls, count: stillCached.length };
+			} finally {
+				spy.mockRestore();
+			}
+		});
+		expect(noopUpsert).toEqual({ sqlCalls: 0, count: 2 });
+
+		// No-op prune (nothing older than retention) keeps listCache warm.
+		await runInDurableObject(stub, (instance: ControllerDO) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			store.freshens.prune(now);
+		});
+		const afterNoopPrune = await rowsReadBy(stub, (store) => store.freshens.list(now - 200_000));
+		expect(afterNoopPrune.rowsRead).toBe(0);
+
+		// Rolled-back upsert must not poison byIdCache or listCache.
+		await runInDurableObject(stub, (instance: ControllerDO) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			expect(() =>
+				store.kernel.tx(() => {
+					store.freshens.upsertFromBase(
+						"node-1",
+						create(BaseSchema, {
+							id: "proj-vm-ghost",
+							project: "proj",
+							runtime: "vm",
+							command: "f-proj-ghost",
+							state: BaseState.BUILDING,
+							createdAt: BigInt(now),
+						}),
+						"building",
+						"",
+						now,
+					);
+					throw new Error("rollback");
+				}),
+			).toThrow("rollback");
+			expect(store.freshens.get("f-proj-ghost")).toBeNull();
+			expect(store.freshens.list(now - 200_000).map((f) => f.id)).toEqual([
+				"f-proj-done",
+				"f-proj-active",
+			]);
+		});
+
+		// Pruning past retention invalidates caches so pruned rows disappear from get() and list().
+		await runInDurableObject(stub, (instance: ControllerDO) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			store.freshens.prune(now + 40 * 24 * 3600_000);
+			expect(store.freshens.get("f-proj-done")).toBeNull();
+			expect(store.freshens.list(0).map((f) => f.id)).toEqual(["f-proj-active"]);
 		});
 	});
 });

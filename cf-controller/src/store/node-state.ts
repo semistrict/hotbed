@@ -708,7 +708,7 @@ export class NodeStateStore {
 		return { ...cached };
 	}
 
-	allViews(): Map<string, NodeStateView> {
+	private ensureAllViewsFresh(): void {
 		if (!this.allViewsLoaded) {
 			this.viewCache.clear();
 			this.dirtyNodes.clear();
@@ -729,6 +729,10 @@ export class NodeStateStore {
 				this.cachedView(nid);
 			}
 		}
+	}
+
+	allViews(): Map<string, NodeStateView> {
+		this.ensureAllViewsFresh();
 		const out = new Map<string, NodeStateView>();
 		for (const [nid, v] of this.viewCache) {
 			if (
@@ -741,6 +745,44 @@ export class NodeStateStore {
 			}
 		}
 		return out;
+	}
+
+	/** Command view by id on the first node (by node_id) holding it, served from cache when warm. */
+	commandById(id: string): { nodeId: string; cmd: Command } | null {
+		if (this.allViewsLoaded) {
+			this.ensureAllViewsFresh();
+			const nodeIds = [...this.viewCache.keys()].sort();
+			for (const nid of nodeIds) {
+				const cmd = this.viewCache.get(nid)?.commands.find((c) => c.id === id);
+				if (cmd) return { nodeId: nid, cmd: clone(CommandSchema, cmd) };
+			}
+			return null;
+		}
+		const r = this.sql.first(
+			"SELECT node_id, doc FROM node_state WHERE kind = 'command' AND id = ? ORDER BY node_id LIMIT 1",
+			id,
+		);
+		if (!r) return null;
+		return { nodeId: str(r.node_id), cmd: unmarshal(CommandSchema, str(r.doc)) };
+	}
+
+	/** Base built by commandId on the first node (by node_id, id) holding it, served from cache when warm. */
+	baseBuiltBy(commandId: string): { nodeId: string; base: Base } | null {
+		if (this.allViewsLoaded) {
+			this.ensureAllViewsFresh();
+			const nodeIds = [...this.viewCache.keys()].sort();
+			for (const nid of nodeIds) {
+				const base = this.viewCache.get(nid)?.bases.find((b) => b.command === commandId);
+				if (base) return { nodeId: nid, base: clone(BaseSchema, base) };
+			}
+			return null;
+		}
+		const r = this.sql.first(
+			"SELECT node_id, doc FROM node_state WHERE kind = 'base' AND json_extract(doc, '$.command') = ? ORDER BY node_id, id LIMIT 1",
+			commandId,
+		);
+		if (!r) return null;
+		return { nodeId: str(r.node_id), base: unmarshal(BaseSchema, str(r.doc)) };
 	}
 
 	private foldRow(v: NodeStateView, kind: string, doc: string): void {

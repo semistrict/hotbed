@@ -11,6 +11,7 @@ import {
 import { num, str } from "../sql-values.ts";
 import type { FreshenStore } from "./freshens.ts";
 import { idChunks, marshal, unmarshal, type Row, type SqlKernel } from "./kernel.ts";
+import type { NodeStateStore } from "./node-state.ts";
 
 /** How long a finished command (and a finished freshen) is kept. */
 export const KEEP_HISTORY_MS = 30 * 24 * 3600_000;
@@ -49,6 +50,7 @@ function firstHistoryAtOrAfter(items: FinishedCommand[], sinceMs: number): numbe
 /** Everything known of a command: its routing row, its node_state view, the base it built, and its history once finished. */
 export class CommandStore {
 	private historyCache: { sinceMs: number; items: FinishedCommand[] } | null = null;
+	private nodeState?: Pick<NodeStateStore, "commandById" | "baseBuiltBy">;
 
 	constructor(
 		private readonly sql: SqlKernel,
@@ -57,6 +59,11 @@ export class CommandStore {
 		this.sql.onRollback(() => {
 			this.historyCache = null;
 		});
+	}
+
+	/** Connects NodeStateStore so view() and baseBuiltBy() reuse its in-memory node_state cache. */
+	setNodeState(ns: Pick<NodeStateStore, "commandById" | "baseBuiltBy">): void {
+		this.nodeState = ns;
 	}
 
 	add(id: string, sessionId: string, nodeId: string, workspaceId: string, atMs: number): void {
@@ -112,6 +119,7 @@ export class CommandStore {
 	}
 
 	view(id: string): { nodeId: string; cmd: Command } | null {
+		if (this.nodeState) return this.nodeState.commandById(id);
 		const r = this.sql.first(
 			"SELECT node_id, doc FROM node_state WHERE kind = 'command' AND id = ? ORDER BY node_id LIMIT 1",
 			id,
@@ -122,6 +130,7 @@ export class CommandStore {
 
 	/** The base the command built, on the first node holding it. */
 	baseBuiltBy(commandId: string): { nodeId: string; base: Base } | null {
+		if (this.nodeState) return this.nodeState.baseBuiltBy(commandId);
 		const r = this.sql.first(
 			"SELECT node_id, doc FROM node_state WHERE kind = 'base' AND json_extract(doc, '$.command') = ? ORDER BY node_id, id LIMIT 1",
 			commandId,
