@@ -1043,6 +1043,89 @@ func TestApplyCompactsAccumulatedPacksOnOfflinePartialClone(t *testing.T) {
 	if _, _, err := ApplyWithTimings(t.Context(), wsGit, bundlePath, snap.Commit, base, nil); err != nil {
 		t.Fatalf("post-gc ApplyWithTimings on offline partial clone failed: %v", err)
 	}
+	// A second compaction cycle with BaseRef already pinned and no non-empty
+	// reflogs must also consolidate cleanly without touching origin.
+	var compactedAgain bool
+	for i := 1; i <= 5; i++ {
+		write(t, filepath.Join(agent, "a.txt"), fmt.Sprintf("iter2-%d\n", i))
+		snap2, err := Snapshot(t.Context(), agent)
+		if err != nil {
+			t.Fatalf("iter2 %d Snapshot: %v", i, err)
+		}
+		var b2 bytes.Buffer
+		if _, err := Bundle(t.Context(), snap2, base, &b2); err != nil {
+			t.Fatalf("iter2 %d Bundle: %v", i, err)
+		}
+		bp := filepath.Join(t.TempDir(), fmt.Sprintf("sync2-%d.bundle", i))
+		if err := os.WriteFile(bp, b2.Bytes(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, timings2, err := ApplyWithTimings(t.Context(), wsGit, bp, snap2.Commit, base, nil)
+		if err != nil {
+			t.Fatalf("iter2 %d ApplyWithTimings: %v", i, err)
+		}
+		if timings2.Compact > 0 {
+			compactedAgain = true
+			if timings2.PacksAfter > 2 {
+				t.Fatalf("iter2 %d PacksAfter = %d, want <= 2", i, timings2.PacksAfter)
+			}
+		}
+	}
+	if !compactedAgain {
+		t.Fatalf("expected second packfile compaction cycle to trigger (threshold=%d)", CompactPackThreshold)
+	}
+}
+
+func TestApplyCompactsAccumulatedPacksOnFullClone(t *testing.T) {
+	prevThreshold := CompactPackThreshold
+	CompactPackThreshold = 4
+	t.Cleanup(func() { CompactPackThreshold = prevThreshold })
+
+	origin := filepath.Join(t.TempDir(), "origin.git")
+	git(t, "", "init", "--bare", "-q", "-b", "main", origin)
+	seed := t.TempDir()
+	git(t, "", "clone", "-q", origin, seed)
+	write(t, filepath.Join(seed, "a.txt"), "v1\n")
+	git(t, seed, "add", ".")
+	git(t, seed, "commit", "-q", "-m", "base")
+	base := git(t, seed, "rev-parse", "HEAD")
+	git(t, seed, "push", "-q", "origin", "main")
+
+	agent := t.TempDir()
+	git(t, "", "clone", "-q", origin, agent)
+	ws := t.TempDir()
+	git(t, "", "clone", "-q", "file://"+origin, ws)
+	wsGit := Git{Dir: ws, Env: append(slices.Clone(identity), "GIT_TERMINAL_PROMPT=0")}
+
+	var compacted bool
+	for i := 1; i <= 5; i++ {
+		write(t, filepath.Join(agent, "a.txt"), fmt.Sprintf("full-%d\n", i))
+		snap, err := Snapshot(t.Context(), agent)
+		if err != nil {
+			t.Fatalf("iter %d Snapshot: %v", i, err)
+		}
+		var b bytes.Buffer
+		if _, err := Bundle(t.Context(), snap, base, &b); err != nil {
+			t.Fatalf("iter %d Bundle: %v", i, err)
+		}
+		bp := filepath.Join(t.TempDir(), fmt.Sprintf("full-%d.bundle", i))
+		if err := os.WriteFile(bp, b.Bytes(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, timings, err := ApplyWithTimings(t.Context(), wsGit, bp, snap.Commit, base, nil)
+		if err != nil {
+			t.Fatalf("iter %d ApplyWithTimings: %v", i, err)
+		}
+		if timings.Compact > 0 {
+			compacted = true
+			if timings.PacksAfter != 1 {
+				t.Fatalf("iter %d PacksAfter = %d, want 1 on full clone", i, timings.PacksAfter)
+			}
+		}
+	}
+	if !compacted {
+		t.Fatalf("expected full-clone pack compaction to trigger (threshold=%d)", CompactPackThreshold)
+	}
 }
 
 func TestReadDetachedHEAD(t *testing.T) {

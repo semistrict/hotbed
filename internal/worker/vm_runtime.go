@@ -176,11 +176,11 @@ const warmVMIdleTTL = 10 * time.Minute
 
 // ephemeralAutoPromoteIdleGrace is how long a warm VM with a deferred
 // speculative ephemeral auto-promote stays warm before retiring to finalize
-// capture. Long enough to avoid evicting the warm VM and stalling back-to-back
-// interactive runs while PrepareEphemeralPromotion pre-copies sealed extents to
-// R2 in the background, yet short enough to publish freshly warmed bases
-// promptly once the user pauses.
-const ephemeralAutoPromoteIdleGrace = 2 * time.Minute
+// capture. Long enough to keep active interactive edit/compile/test loops warm
+// (avoiding cold reboots and captureWait stalls while PrepareEphemeralPromotion
+// pre-copies sealed extents in the background), yet shorter than warmVMIdleTTL
+// so paused workspaces still publish freshly warmed bases promptly.
+const ephemeralAutoPromoteIdleGrace = 5 * time.Minute
 
 // warmVMMinHeadroom, warmVMMinHeadroomFloor, and warmVMMaxUsedPercent gate warm
 // VM retention so both large-RAM hosts (e.g. 188 GiB vultr-ams-9926: >=24 GiB

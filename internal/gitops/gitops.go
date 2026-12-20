@@ -1846,24 +1846,71 @@ func countPackFiles(gitDir string) (total, nonPromisor int) {
 	return total, nonPromisor
 }
 
-// compactRepoPacks consolidates accumulated sync packfiles and prunes dead
-// sync snapshots so auto-captured bases do not accumulate dozens of overlapping
+// readLooseRef reads a loose git ref under gitDir and returns its trimmed hex
+// OID if valid, or "" if absent, symbolic, or unreadable.
+func readLooseRef(gitDir, ref string) string {
+	if gitDir == "" {
+		return ""
+	}
+	raw, err := os.ReadFile(filepath.Join(gitDir, filepath.FromSlash(ref)))
+	if err != nil {
+		return ""
+	}
+	oid := strings.TrimSpace(string(raw))
+	if ValidateSHA(oid) != nil {
+		return ""
+	}
+	return oid
+}
+
+// hasNonEmptyReflogs reports whether gitDir/logs contains at least one
+// non-empty reflog file. Returns true if gitDir is empty or cannot be inspected.
+func hasNonEmptyReflogs(gitDir string) bool {
+	if gitDir == "" {
+		return true
+	}
+	logsDir := filepath.Join(gitDir, "logs")
+	if _, err := os.Lstat(logsDir); errors.Is(err, os.ErrNotExist) {
+		return false
+	} else if err != nil {
+		return true
+	}
+	found := false
+	_ = filepath.WalkDir(logsDir, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		if fi, statErr := d.Info(); statErr == nil && fi.Size() > 0 {
+			found = true
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	return found
+}
+
+// compactRepoPacks consolidates accumulated sync packfiles and drops dead sync
+// snapshots so auto-captured bases do not accumulate dozens of overlapping
 // packs over time. Best-effort: never fails Apply.
 //
 // When base is present in the repo, it is pinned under BaseRef first so
-// `git gc --prune=now` never prunes a bundle prerequisite that future syncs
-// depend on. Git's gc passes `--exclude-promisor-objects` automatically, so
-// partial clones (`--filter=blob:none`) compact strictly offline without
-// fetching missing blobs.
+// `git repack -a -d` never drops a bundle prerequisite that future syncs depend
+// on. Using `repack -a -d -l -q` instead of `git gc --prune=now` drops
+// unreachable packed sync objects in a single pass without unpacking them to
+// loose objects, running a second object-graph walk in `git prune`, or spawning
+// extra `pack-refs`/`worktree`/`rerere` helpers; `git repack` automatically
+// passes `--exclude-promisor-objects` to `pack-objects` on partial clones
+// (`--filter=blob:none`), keeping compaction strictly offline.
 func compactRepoPacks(ctx context.Context, g Git, gitDir, base string) {
-	if base != "" && hasCommit(ctx, g, base) {
-		_, _ = g.Run(ctx, "-c", "core.fsync=none", "-c", "core.logAllRefUpdates=false", "update-ref", "--", BaseRef, base)
+	if base != "" && !strings.EqualFold(readLooseRef(gitDir, BaseRef), base) {
+		_, _ = g.Run(ctx, "-c", "core.fsync=none", "-c", "core.logAllRefUpdates=false", "--no-lazy-fetch", "update-ref", "--", BaseRef, base+"^{commit}")
 	}
-	// Expire both reachable and unreachable reflog entries (the default
-	// --expire-unreachable is 30 days, which would keep dead sync snapshots
-	// pinned across gc).
-	_, _ = g.Run(ctx, "-c", "core.fsync=none", "reflog", "expire", "--expire=now", "--expire-unreachable=now", "--all")
-	_, _ = g.Run(ctx, "-c", "core.fsync=none", "gc", "--prune=now", "--quiet")
+	// Expire both reachable and unreachable reflog entries only when non-empty
+	// reflogs exist (the default --expire-unreachable is 30 days, which would
+	// keep dead sync snapshots pinned across repack).
+	if hasNonEmptyReflogs(gitDir) {
+		_, _ = g.Run(ctx, "-c", "core.fsync=none", "reflog", "expire", "--expire=now", "--expire-unreachable=now", "--all")
+	}
 	// Remove an empty HEAD reflog file so future sync checkouts running with
 	// core.logAllRefUpdates=false do not keep appending to an existing file.
 	if gitDir != "" {
@@ -1872,6 +1919,7 @@ func compactRepoPacks(ctx context.Context, g Git, gitDir, base string) {
 			_ = os.Remove(headLog)
 		}
 	}
+	_, _ = g.Run(ctx, "-c", "core.fsync=none", "--no-lazy-fetch", "repack", "-a", "-d", "-l", "-q")
 }
 
 // removeBrokenLooseRef removes a loose ref file (such as refs/hotbed/sync) if

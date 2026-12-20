@@ -2452,3 +2452,119 @@ func TestAutoCaptureRejectsStaleStepHashes(t *testing.T) {
 		t.Fatalf("freshWS explicit capture rejected: %q", reason)
 	}
 }
+
+func TestAutoPromoteSameCommitRequiresLargerDeltaWithinHour(t *testing.T) {
+	ctx := t.Context()
+	capi := newStrictVMCladefsClient()
+	fl := newFakeVMLauncher()
+	vmb, _ := newTestVMBackend(t, capi, fl)
+	dir := t.TempDir()
+
+	now := time.Date(2026, 12, 20, 14, 0, 0, 0, time.UTC)
+	eng, err := NewEngine(ctx, EngineConfig{
+		Dir: dir, NodeID: "node-1", Host: "node-1",
+		Store: &fake.Store{Root: filepath.Join(dir, "volumes")}, Units: &fake.Units{}, System: fake.NewSystem(),
+		VM: vmb, Runtime: vmb.Runtime(),
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { eng.Close() })
+	key := vmb.baseKeyFor(eng.cfg.BaseSpec)
+
+	const (
+		commit1 = "1111111111111111111111111111111111111111"
+		commit2 = "2222222222222222222222222222222222222222"
+	)
+
+	// Held warm base was auto-captured 20 minutes ago (> 15m autoPromoteCooldown,
+	// < 1h autoPromoteSameCommitCooldown) at commit1.
+	vmb.heldBases().hold("cladefs", &projectBase{
+		Ref:            cladefs.CellRef{Tenant: vmb.tenantID(), Cell: 500, Version: 2},
+		BaseID:         "cladefs-vm-cap-prev",
+		BaseKey:        key,
+		Repos:          map[string]string{"cladefs": commit1},
+		BaseCommitTime: now.Add(-30 * time.Minute).Unix(),
+		CapturedAt:     now.Add(-20 * time.Minute).UnixMilli(),
+		AutoCaptured:   true,
+	}, true, true)
+
+	newWS := func(id string, cell uint64, commit string, commitTime int64) *workspace {
+		w := &workspace{
+			vmUsed: true, // keep deferred capturePending latched rather than immediately retiring
+			rec: &pb.WorkspaceRecord{
+				Workspace: &pb.Workspace{
+					Id:          id,
+					Project:     "cladefs",
+					Runtime:     runtime.KindVM,
+					State:       pb.WorkspaceState_WORKSPACE_STATE_IDLE,
+					CladefsCell: &pb.CladefsCell{Tenant: vmb.tenantID(), Cell: cell, Version: 1},
+					Repos: []*pb.WorkspaceRepo{{
+						Repo:           "cladefs",
+						AnchorCommit:   commit,
+						BaseCommitTime: commitTime,
+					}},
+				},
+				BaseKey: key,
+			},
+		}
+		eng.mu.Lock()
+		eng.workspaces[id] = w
+		eng.mu.Unlock()
+		vmb.mu.Lock()
+		vmb.wsCells[id] = cladefs.CellRef{Tenant: vmb.tenantID(), Cell: cell, Version: 1}
+		vmb.mu.Unlock()
+		return w
+	}
+
+	capi.mu.Lock()
+	capi.cells[601] = true
+	capi.cells[602] = true
+	capi.cells[603] = true
+	capi.cellOwn = map[uint64]uint64{
+		601: 128 << 20, // >= 64 MiB, < 512 MiB
+		602: 600 << 20, // >= 512 MiB
+		603: 128 << 20, // >= 64 MiB on newer commit
+	}
+	capi.mu.Unlock()
+
+	// 1. Same commit with 128 MiB delta within 1h: must NOT trigger auto-promote.
+	wsSmallSame := newWS("ws-same-small", 601, commit1, now.Add(-30*time.Minute).Unix())
+	eng.mu.Lock()
+	eng.maybePromoteCaptureLocked(wsSmallSame)
+	eng.mu.Unlock()
+	eventuallyTrue(t, "wsSmallSame promote check finished", func() bool {
+		eng.mu.Lock()
+		defer eng.mu.Unlock()
+		return !wsSmallSame.promoteChecking
+	})
+	eng.mu.Lock()
+	if wsSmallSame.capturePending || wsSmallSame.captureEphemeral {
+		eng.mu.Unlock()
+		t.Fatal("same-commit 128 MiB delta within 1h unexpectedly scheduled auto-promote")
+	}
+	eng.mu.Unlock()
+
+	// 2. Same commit with 600 MiB delta (>= 512 MiB): DOES trigger auto-promote.
+	wsBigSame := newWS("ws-same-big", 602, commit1, now.Add(-30*time.Minute).Unix())
+	eng.mu.Lock()
+	eng.maybePromoteCaptureLocked(wsBigSame)
+	eng.mu.Unlock()
+	eventuallyTrue(t, "wsBigSame scheduled auto-promote", func() bool {
+		eng.mu.Lock()
+		defer eng.mu.Unlock()
+		return !wsBigSame.promoteChecking && wsBigSame.capturePending && wsBigSame.captureEphemeral
+	})
+
+	// 3. Newer commit with 128 MiB delta after 20m (> 15m): DOES trigger auto-promote.
+	wsNewCommit := newWS("ws-new-commit", 603, commit2, now.Add(-10*time.Minute).Unix())
+	eng.mu.Lock()
+	eng.maybePromoteCaptureLocked(wsNewCommit)
+	eng.mu.Unlock()
+	eventuallyTrue(t, "wsNewCommit scheduled auto-promote", func() bool {
+		eng.mu.Lock()
+		defer eng.mu.Unlock()
+		return !wsNewCommit.promoteChecking && wsNewCommit.capturePending && wsNewCommit.captureEphemeral
+	})
+}

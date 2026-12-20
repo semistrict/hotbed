@@ -1934,12 +1934,25 @@ const (
 	// autoPromoteCooldown bounds how often automatic retroactive promotion
 	// captures a new warm base for the same project on this node.
 	autoPromoteCooldown = 15 * time.Minute
+
+	// autoPromoteSameCommitMinOwnBytes is the higher net newly-written byte
+	// threshold required to re-capture an ephemeral workspace when this node
+	// already holds a recent (< autoPromoteSameCommitCooldown) auto-captured
+	// warm base at the exact same upstream repo commits. Prevents a small
+	// incremental recompile from repeatedly evicting an active warm VM and
+	// re-uploading the same commit every 15 minutes, while still capturing a
+	// genuinely large new build cache (e.g. a new target/profile).
+	autoPromoteSameCommitMinOwnBytes uint64 = 512 << 20 // 512 MiB
+
+	// autoPromoteSameCommitCooldown is the window during which an existing
+	// auto-captured warm base at the same upstream commits requires
+	// autoPromoteSameCommitMinOwnBytes instead of autoPromoteMinOwnBytes.
+	autoPromoteSameCommitCooldown = 1 * time.Hour
 )
 
-// workspaceCaptureMetaLocked builds the projectBase metadata recorded when w
-// is captured as its project's warm base. Call with e.mu held.
-func workspaceCaptureMetaLocked(w *workspace, nowMs int64) (*projectBase, map[string]string) {
-	ws := w.ws()
+// workspaceCaptureRepos derives the repo->commit map and newest upstream commit
+// timestamp for ws using the same precedence as workspaceCaptureMetaLocked.
+func workspaceCaptureRepos(ws *pb.Workspace) (map[string]string, int64) {
 	repos := make(map[string]string, len(ws.Repos))
 	var maxCommitTime int64
 	for _, r := range ws.Repos {
@@ -1951,6 +1964,14 @@ func workspaceCaptureMetaLocked(w *workspace, nowMs int64) (*projectBase, map[st
 			maxCommitTime = r.BaseCommitTime
 		}
 	}
+	return repos, maxCommitTime
+}
+
+// workspaceCaptureMetaLocked builds the projectBase metadata recorded when w
+// is captured as its project's warm base. Call with e.mu held.
+func workspaceCaptureMetaLocked(w *workspace, nowMs int64) (*projectBase, map[string]string) {
+	ws := w.ws()
+	repos, maxCommitTime := workspaceCaptureRepos(ws)
 	return &projectBase{
 		BaseKey:        w.rec.BaseKey,
 		SetupHash:      w.rec.SetupHash,
@@ -2083,18 +2104,20 @@ func (e *Engine) maybePromoteCaptureLocked(w *workspace) {
 	if reason := e.autoCaptureStaleReasonLocked(w, b, false); reason != "" {
 		return
 	}
+	minOwnBytes := autoPromoteMinOwnBytes
 	if held, _ := b.heldBases().get(ws.Project); held != nil {
-		var wsCommitTime int64
-		for _, r := range ws.Repos {
-			if r.BaseCommitTime > wsCommitTime {
-				wsCommitTime = r.BaseCommitTime
-			}
-		}
+		wsRepos, wsCommitTime := workspaceCaptureRepos(ws)
 		if wsCommitTime > 0 && held.BaseCommitTime > 0 && wsCommitTime < held.BaseCommitTime {
 			return
 		}
-		if held.CapturedAt > 0 && e.nowMs()-held.CapturedAt < autoPromoteCooldown.Milliseconds() {
+		ageMs := e.nowMs() - held.CapturedAt
+		if held.CapturedAt > 0 && ageMs < autoPromoteCooldown.Milliseconds() {
 			return
+		}
+		if held.AutoCaptured && held.CapturedAt > 0 &&
+			ageMs < autoPromoteSameCommitCooldown.Milliseconds() &&
+			len(wsRepos) > 0 && maps.Equal(wsRepos, held.Repos) {
+			minOwnBytes = autoPromoteSameCommitMinOwnBytes
 		}
 	}
 	wsID := ws.Id
@@ -2102,7 +2125,7 @@ func (e *Engine) maybePromoteCaptureLocked(w *workspace) {
 	if !e.startBgLocked(func(bgCtx context.Context) {
 		own, err := b.CellOwnBytes(bgCtx, cell)
 		e.mu.Lock()
-		if err != nil || own < autoPromoteMinOwnBytes {
+		if err != nil || own < minOwnBytes {
 			w.promoteChecking = false
 			e.mu.Unlock()
 			return
