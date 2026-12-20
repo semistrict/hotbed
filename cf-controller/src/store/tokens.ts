@@ -15,7 +15,11 @@ export class TokenStore {
 	constructor(
 		private readonly sql: SqlKernel,
 		private readonly meta: MetaStore,
-	) {}
+	) {
+		this.sql.onRollback(() => {
+			this.workerTokenCache.clear();
+		});
+	}
 
 	putWorkerToken(tokenHash: string, nodeId: string, hostname: string, nowMs: number): void {
 		try {

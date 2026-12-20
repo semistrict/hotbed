@@ -2234,4 +2234,103 @@ describe("ControllerDO SQLite writes", () => {
 			expect(store.nodeState.toRelease("node-m")).toEqual(["ws-m"]);
 		});
 	});
+
+	it("invalidates TokenStore, CaptureStore, SnapshotStore, ProjectStore, WorkerConfigStore, CloudflareCredentialStore, and FleetStore caches on SQLite transaction rollback", async () => {
+		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName(
+			`all-stores-rollback-${crypto.randomUUID()}`,
+		);
+		const now = 1_800_000_000_000;
+		const stamp = create(StampSchema, { at: BigInt(now), host: "h" });
+
+		await runInDurableObject(stub, (instance: ControllerDO) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			store.projects.add("base-proj", [], stamp);
+			store.fleet.join("node-1", "host-1", "ramon", now);
+			store.tokens.putWorkerToken("good-hash", "node-1", "host-1", now);
+			store.workerConfigs.set("", create(WorkerConfigSchema, { slice: "base.slice" }), {
+				replace: false,
+				ifRevision: 0n,
+				updatedBy: "ramon",
+				nowMs: now,
+			});
+			store.cloudflareCredentials.put(
+				create(CloudflareCredentialSchema, {
+					name: "cf",
+					accountId: "acc-1",
+					accountName: "Base",
+				}),
+				{ token: "tok-1" },
+			);
+			// Warm all caches before testing rollback.
+			expect(store.projects.list().map((p) => p.name)).toEqual(["base-proj"]);
+			expect(store.fleet.isMember("node-1")).toBe(true);
+			expect(store.tokens.findWorkerToken("good-hash")?.nodeId).toBe("node-1");
+			expect(store.workerConfigs.effective("host-1", "node-1")?.slice).toBe("base.slice");
+			expect(store.cloudflareCredentials.resolve()?.cred.accountName).toBe("Base");
+			expect(store.captures.deletedCellsToRetire(0n)).toEqual([]);
+			expect(store.snapshots.deletedCellsToRetire(0n)).toEqual([]);
+
+			expect(() =>
+				store.kernel.tx(() => {
+					store.tokens.putWorkerToken("ghost-hash", "node-ghost", "host-ghost", now);
+					store.projects.add("ghost-proj", [], stamp);
+					store.fleet.join("node-ghost", "host-ghost", "ramon", now);
+					store.fleet.setDraining("node-1", true, "rollback-drain");
+					store.workerConfigs.set("", create(WorkerConfigSchema, { slice: "ghost.slice" }), {
+						replace: false,
+						ifRevision: 0n,
+						updatedBy: "ramon",
+						nowMs: now + 1,
+					});
+					store.cloudflareCredentials.put(
+						create(CloudflareCredentialSchema, {
+							name: "cf",
+							accountId: "acc-1",
+							accountName: "Ghost",
+						}),
+						{ token: "tok-ghost" },
+					);
+					store.captures.put(
+						create(WorkspaceCaptureSchema, {
+							id: "cap-ghost",
+							project: "base-proj",
+							workspaceId: "ws-ghost",
+							sessionId: "sess-ghost",
+							nodeId: "node-1",
+							arch: "amd64",
+							runtime: "vm",
+							createdAt: BigInt(now),
+							updatedAt: BigInt(now),
+							cell: create(CladefsCellSchema, { tenant: 0n, cell: 999n }),
+						}),
+					);
+					store.snapshots.put(
+						create(WorkspaceSnapshotSchema, {
+							id: "snap-ghost",
+							project: "base-proj",
+							workspaceId: "ws-ghost",
+							sessionId: "sess-ghost",
+							nodeId: "node-1",
+							arch: "amd64",
+							runtime: "vm",
+							createdAt: BigInt(now),
+							cell: create(CladefsCellSchema, { tenant: 0n, cell: 998n, version: 1n }),
+						}),
+					);
+					throw new Error("rollback");
+				}),
+			).toThrow("rollback");
+
+			// Every store's cache must match SQLite after rollback (no ghost tokens/nodes/projects/configs).
+			expect(store.tokens.findWorkerToken("ghost-hash")).toBeNull();
+			expect(store.tokens.findWorkerToken("good-hash")?.nodeId).toBe("node-1");
+			expect(store.projects.list().map((p) => p.name)).toEqual(["base-proj"]);
+			expect(store.fleet.isMember("node-ghost")).toBe(false);
+			expect(store.fleet.get("node-1").node.draining).toBe(false);
+			expect(store.workerConfigs.effective("host-1", "node-1")?.slice).toBe("base.slice");
+			expect(store.cloudflareCredentials.resolve()?.cred.accountName).toBe("Base");
+			expect(store.captures.get("cap-ghost")).toBeNull();
+			expect(store.snapshots.get("snap-ghost")).toBeNull();
+		});
+	});
 });

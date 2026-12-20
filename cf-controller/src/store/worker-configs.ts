@@ -14,7 +14,11 @@ export class WorkerConfigStore {
 	 */
 	private byScopeCache: Map<string, WorkerConfig> | null = null;
 
-	constructor(private readonly sql: SqlKernel) {}
+	constructor(private readonly sql: SqlKernel) {
+		this.sql.onRollback(() => {
+			this.invalidate();
+		});
+	}
 
 	private invalidate(): void {
 		this.byScopeCache = null;

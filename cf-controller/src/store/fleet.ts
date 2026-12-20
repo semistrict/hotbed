@@ -87,6 +87,7 @@ export class FleetStore {
 		private readonly onNodeRetired?: (nodeId: string) => void,
 	) {
 		this.sql.onRollback(() => {
+			this.invalidateCache();
 			this.placementsCache = null;
 		});
 	}

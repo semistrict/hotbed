@@ -26,7 +26,12 @@ export class ProjectStore {
 	private projectsCache: Project[] | null = null;
 	private projectsByNameCache: Map<string, Project> | null = null;
 
-	constructor(private readonly sql: SqlKernel) {}
+	constructor(private readonly sql: SqlKernel) {
+		this.sql.onRollback(() => {
+			this.invalidateRepos();
+			this.invalidateProjects();
+		});
+	}
 
 	private invalidateRepos(): void {
 		this.reposCache = null;

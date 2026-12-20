@@ -13,7 +13,11 @@ export class SnapshotStore {
 	/** Cached deleted snapshot cells awaiting worker retirement to avoid per-heartbeat SQLite probes. */
 	private deletedCellsCache: CladefsCell[] | null = null;
 
-	constructor(private readonly sql: SqlKernel) {}
+	constructor(private readonly sql: SqlKernel) {
+		this.sql.onRollback(() => {
+			this.deletedCellsCache = null;
+		});
+	}
 
 	put(snap: WorkspaceSnapshot): void {
 		const cell = snap.cell;

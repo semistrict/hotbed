@@ -27,7 +27,13 @@ export class CaptureStore {
 	/** Cached deleted capture cells awaiting worker retirement to avoid per-heartbeat SQLite probes. */
 	private deletedCellsCache: CladefsCell[] | null = null;
 
-	constructor(private readonly sql: SqlKernel) {}
+	constructor(private readonly sql: SqlKernel) {
+		this.sql.onRollback(() => {
+			this.hasActive = null;
+			this.activeCellsCache = null;
+			this.deletedCellsCache = null;
+		});
+	}
 
 	put(cap: WorkspaceCapture): void {
 		if (!cap.id) {

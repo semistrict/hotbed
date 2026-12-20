@@ -39,7 +39,11 @@ export class CloudflareCredentialStore {
 	 */
 	private byNameCache: Map<string, StoredCloudflareCredential> | null = null;
 
-	constructor(private readonly sql: SqlKernel) {}
+	constructor(private readonly sql: SqlKernel) {
+		this.sql.onRollback(() => {
+			this.invalidate();
+		});
+	}
 
 	private invalidate(): void {
 		this.byNameCache = null;
