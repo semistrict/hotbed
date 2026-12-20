@@ -134,6 +134,15 @@ export class CommandDO extends DurableObject<Env> {
 	private schemaReady = false;
 	private readonly existingTables = new Set<string>();
 	private cachedExpiresAt = 0;
+	/** Bumped whenever stored output chunks or output_eof change. */
+	private outputVersion = 0;
+	/** Memoized getOutputLines() answer while outputVersion is unchanged. */
+	private outputLinesMemo: {
+		version: number;
+		tail: number;
+		maxBytes: number;
+		result: CommandOutputLinesResult;
+	} | null = null;
 
 	/**
 	 * The command's SQLite, its tables created on first write: after a cold
@@ -168,6 +177,8 @@ export class CommandDO extends DurableObject<Env> {
 		this.schemaReady = false;
 		this.existingTables.clear();
 		this.cachedExpiresAt = 0;
+		this.outputVersion++;
+		this.outputLinesMemo = null;
 	}
 
 	private getMeta(key: string): string | null {
@@ -361,6 +372,7 @@ export class CommandDO extends DurableObject<Env> {
 	}): Promise<{ ackedOffset: number }> {
 		const nowMs = params.nowMs ?? Date.now();
 		let ackedOffset = 0;
+		let outputChanged = false;
 		this.ctx.storage.transactionSync(() => {
 			// The log is kept as bytes, pushed in order: of each chunk only
 			// what lies past the end already stored is new. A push stored
@@ -415,7 +427,11 @@ export class CommandDO extends DurableObject<Env> {
 				}
 				end = c.nextOffset;
 			}
-			if (params.eof) this.setMeta("output_eof", "1");
+			let eofChanged = false;
+			if (params.eof && this.getMeta("output_eof") !== "1") {
+				this.setMeta("output_eof", "1");
+				eofChanged = true;
+			}
 			let compacted = false;
 			if (bytes > MAX_STORED_OUTPUT_BYTES) {
 				bytes = this.compactOutputChunksLocked(bytes);
@@ -424,6 +440,7 @@ export class CommandDO extends DurableObject<Env> {
 			if (insertedAny || compacted || keptBytes === null) {
 				this.setMeta("output_bytes", String(bytes));
 			}
+			outputChanged = insertedAny || compacted || eofChanged;
 			ackedOffset = end;
 			if (params.eof && ackedOffset > 0) {
 				const prev = num(this.getMeta("output_acked_offset") ?? 0);
@@ -434,6 +451,10 @@ export class CommandDO extends DurableObject<Env> {
 				}
 			}
 		});
+		if (outputChanged) {
+			this.outputVersion++;
+			this.outputLinesMemo = null;
+		}
 		await this.scheduleExpiry(nowMs);
 		return { ackedOffset };
 	}
@@ -534,9 +555,10 @@ export class CommandDO extends DurableObject<Env> {
 	outputStatus(): { eof: boolean; hasOutput: boolean } {
 		if (!this.hasTable("command_output_chunks")) return { eof: false, hasOutput: false };
 		const eof = this.getMeta("output_eof") === "1";
+		if (eof) return { eof: true, hasOutput: true };
 		const anyRow =
 			this.ctx.storage.sql.exec("SELECT 1 FROM command_output_chunks LIMIT 1").toArray().length > 0;
-		return { eof, hasOutput: eof || anyRow };
+		return { eof: false, hasOutput: anyRow };
 	}
 
 	/**
@@ -604,6 +626,14 @@ export class CommandDO extends DurableObject<Env> {
 	}
 
 	getOutputLines(tail = 2000, maxBytes = DEFAULT_LOG_LINES_MAX_BYTES): CommandOutputLinesResult {
+		if (
+			this.outputLinesMemo &&
+			this.outputLinesMemo.version === this.outputVersion &&
+			this.outputLinesMemo.tail === tail &&
+			this.outputLinesMemo.maxBytes === maxBytes
+		) {
+			return this.outputLinesMemo.result;
+		}
 		const { eof, hasOutput } = this.outputStatus();
 		if (!hasOutput) {
 			return { lines: [], lineTimestamps: [], cut: false, eof: false, hasOutput: false };
@@ -637,13 +667,15 @@ export class CommandDO extends DurableObject<Env> {
 		}
 		picked.reverse();
 		const extracted = extractLogLines(picked, tail, maxBytes, alreadyCut || trimmedEarly);
-		return {
+		const result: CommandOutputLinesResult = {
 			lines: extracted.lines,
 			lineTimestamps: extracted.lineTimestamps,
 			cut: extracted.cut,
 			eof,
 			hasOutput: true,
 		};
+		this.outputLinesMemo = { version: this.outputVersion, tail, maxBytes, result };
+		return result;
 	}
 
 	async clear(): Promise<void> {

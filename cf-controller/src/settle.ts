@@ -377,14 +377,39 @@ export class Screen {
 	}
 }
 
+const UTF8_FATAL_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
 export function chunksNeedSettle(chunks: TimedOutputChunk[]): boolean {
 	for (const c of chunks) {
-		for (let i = 0; i < c.data.length; i++) {
-			const b = c.data[i];
-			if (b === 0x1b || b === 0x0d || b === 0x08) return true;
+		if (c.data.includes(0x1b) || c.data.includes(0x0d) || c.data.includes(0x08)) {
+			return true;
 		}
 	}
 	return false;
+}
+
+/** Exact UTF-8 byte length of a JS string without allocating a Uint8Array. */
+function utf8ByteLength(s: string): number {
+	let bytes = 0;
+	for (let i = 0; i < s.length; i++) {
+		const c = s.charCodeAt(i);
+		if (c < 0x80) {
+			bytes += 1;
+		} else if (c < 0x800) {
+			bytes += 2;
+		} else if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length) {
+			const next = s.charCodeAt(i + 1);
+			if (next >= 0xdc00 && next <= 0xdfff) {
+				bytes += 4;
+				i++;
+				continue;
+			}
+			bytes += 3;
+		} else {
+			bytes += 3;
+		}
+	}
+	return bytes;
 }
 
 function utf8LeadLength(b0: number): number {
@@ -461,6 +486,7 @@ export class GoUtf8Decoder {
 	private partial: Uint8Array | null = null;
 
 	decode(input: Uint8Array): string {
+		if (input.length === 0) return "";
 		let buf = input;
 		if (this.partial && this.partial.length > 0) {
 			const combined = new Uint8Array(this.partial.length + input.length);
@@ -469,14 +495,28 @@ export class GoUtf8Decoder {
 			buf = combined;
 			this.partial = null;
 		}
+		// Fast path: valid complete UTF-8 (99.9%+ of build logs) decodes at
+		// native SIMD speed and agrees byte-for-byte with Go's utf8.DecodeRune
+		// (ignoreBOM preserves leading U+FEFF). Invalid bytes or trailing split
+		// sequences throw and fall through to the exact Go byte-by-byte decoder.
+		try {
+			return UTF8_FATAL_DECODER.decode(buf);
+		} catch {
+			// Fall through to exact U+FFFD-per-invalid-byte decoding.
+		}
 		let out = "";
 		let i = 0;
 		const len = buf.length;
 		while (i < len) {
 			const b0 = buf[i]!;
 			if (b0 < 0x80) {
-				out += String.fromCharCode(b0);
+				const runStart = i;
 				i++;
+				while (i < len && buf[i]! < 0x80) i++;
+				out +=
+					i - runStart === 1
+						? String.fromCharCode(b0)
+						: UTF8_FATAL_DECODER.decode(buf.subarray(runStart, i));
 				continue;
 			}
 			if (b0 < 0xc2 || b0 > 0xf4) {
@@ -642,11 +682,10 @@ export function extractLogLines(
 	}
 	let cut = alreadyCut;
 	if (maxBytes > 0) {
-		const encoder = new TextEncoder();
 		let used = 0;
 		let keepFrom = rawLines.length;
 		for (let i = rawLines.length - 1; i >= startIdx; i--) {
-			const sz = encoder.encode(rawLines[i]).byteLength + 1;
+			const sz = utf8ByteLength(rawLines[i]) + 1;
 			if (used + sz > maxBytes && keepFrom < rawLines.length) {
 				cut = true;
 				break;

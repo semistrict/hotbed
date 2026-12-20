@@ -1172,4 +1172,67 @@ describe("CommandDO per-command SQLite storage via typed Workers RPC", () => {
 		await runDurableObjectAlarm(stub);
 		await assertAllReadsEmptyWithoutTables();
 	});
+
+	it("memoizes getOutputLines with zero SQLite reads until new chunks or eof arrive", async () => {
+		const testEnv = env as unknown as ControllerEnv;
+		const stub = testEnv.COMMAND.getByName(commandDoName("cluster-test", "cmd-lines-memo"));
+		const enc = (s: string) => new TextEncoder().encode(s);
+		const b1 = enc("line-1\nline-2\n");
+		await stub.appendOutputChunks({
+			chunks: [{ offset: 0, nextOffset: b1.byteLength, receivedAt: 1000, data: b1 }],
+			eof: false,
+		});
+
+		const first = await rowsReadBy(stub, (cmd) => cmd.getOutputLines(20, 4096));
+		expect(first.rowsRead).toBeGreaterThan(0);
+		expect(first.result).toEqual({
+			lines: ["line-1", "line-2"],
+			lineTimestamps: [1000, 1000],
+			cut: false,
+			eof: false,
+			hasOutput: true,
+		});
+
+		// Repeated poll with identical params hits memo with 0 SQLite rows read.
+		const cached = await rowsReadBy(stub, (cmd) => cmd.getOutputLines(20, 4096));
+		expect(cached.rowsRead).toBe(0);
+		expect(cached.result).toEqual(first.result);
+
+		// Duplicate retried push changes nothing and keeps the memo hot.
+		await stub.appendOutputChunks({
+			chunks: [{ offset: 0, nextOffset: b1.byteLength, receivedAt: 1000, data: b1 }],
+			eof: false,
+		});
+		const afterDup = await rowsReadBy(stub, (cmd) => cmd.getOutputLines(20, 4096));
+		expect(afterDup.rowsRead).toBe(0);
+
+		// Appending a new chunk invalidates the memo.
+		const b2 = enc("line-3\n");
+		await stub.appendOutputChunks({
+			chunks: [
+				{
+					offset: b1.byteLength,
+					nextOffset: b1.byteLength + b2.byteLength,
+					receivedAt: 2000,
+					data: b2,
+				},
+			],
+			eof: false,
+		});
+		const afterAppend = await rowsReadBy(stub, (cmd) => cmd.getOutputLines(20, 4096));
+		expect(afterAppend.rowsRead).toBeGreaterThan(0);
+		expect(afterAppend.result.lines).toEqual(["line-1", "line-2", "line-3"]);
+		expect(afterAppend.result.eof).toBe(false);
+
+		// Flipping eof with empty chunks invalidates the memo.
+		await stub.appendOutputChunks({ chunks: [], eof: true });
+		const afterEof = await rowsReadBy(stub, (cmd) => cmd.getOutputLines(20, 4096));
+		expect(afterEof.rowsRead).toBeGreaterThan(0);
+		expect(afterEof.result.eof).toBe(true);
+
+		// Subsequent poll on finished command is served from memo with 0 SQLite reads.
+		const afterEofCached = await rowsReadBy(stub, (cmd) => cmd.getOutputLines(20, 4096));
+		expect(afterEofCached.rowsRead).toBe(0);
+		expect(afterEofCached.result.eof).toBe(true);
+	});
 });

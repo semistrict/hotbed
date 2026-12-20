@@ -3739,12 +3739,14 @@ export class BoardStore {
 
 	hasPendingWork(nowMs: number): boolean {
 		const s = this.sql
-			.exec("SELECT 1 FROM board_schedules WHERE state = 'pending' LIMIT 1")
+			.exec(
+				"SELECT 1 FROM board_schedules INDEXED BY board_schedules_due WHERE state = 'pending' LIMIT 1",
+			)
 			.toArray();
 		if (s.length > 0) return true;
 		const l = this.sql
 			.exec(
-				"SELECT 1 FROM board_messages WHERE task_state = 'claimed' AND task_lease_until IS NOT NULL LIMIT 1",
+				"SELECT 1 FROM board_messages INDEXED BY board_messages_task_lease WHERE task_state = 'claimed' AND task_lease_until IS NOT NULL LIMIT 1",
 			)
 			.toArray();
 		void nowMs;

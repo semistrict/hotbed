@@ -3,6 +3,7 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
 	extractLogLines,
+	GoUtf8Decoder,
 	MAX_COLS,
 	Screen,
 	utf8SafePageLength,
@@ -203,5 +204,61 @@ describe("utf8SafePageLength (#16599)", () => {
 			}
 			expect(pos).toBe(invalid.byteLength);
 		}
+	});
+});
+
+describe("GoUtf8Decoder fast path and UTF-8 byte-budget parity", () => {
+	it("preserves UTF-8 BOM, handles split multi-byte runes and empty chunks, and emits one U+FFFD per invalid byte", () => {
+		// Leading BOM (EF BB BF) must be preserved as U+FEFF, not stripped by TextDecoder.
+		const bom = new Uint8Array([0xef, 0xbb, 0xbf, 0x61, 0x62]);
+		const d1 = new GoUtf8Decoder();
+		expect(d1.decode(bom) + d1.flush()).toBe("\ufeffab");
+
+		// Multi-byte UTF-8 split across chunks with an empty chunk in between.
+		const sample = new TextEncoder().encode("alpha é € 🚀 omega");
+		for (let cut = 1; cut < sample.length; cut++) {
+			const d = new GoUtf8Decoder();
+			const out =
+				d.decode(sample.subarray(0, cut)) +
+				d.decode(new Uint8Array(0)) +
+				d.decode(sample.subarray(cut)) +
+				d.flush();
+			expect(out).toBe("alpha é € 🚀 omega");
+		}
+
+		// Invalid sequences: overlong 3-byte (E0 80 AF -> 3 U+FFFD), surrogate (ED A0 80 -> 3 U+FFFD),
+		// truncated 3-byte before ASCII (E2 41 -> U+FFFD + 'A'), stray high bytes (FF FE -> 2 U+FFFD).
+		const mixed = new Uint8Array([
+			0x68,
+			0x69,
+			0x20, // "hi "
+			0xe0,
+			0x80,
+			0xaf, // overlong
+			0xed,
+			0xa0,
+			0x80, // surrogate
+			0xe2,
+			0x41, // truncated + 'A'
+			0xff,
+			0xfe, // invalid
+			0x21, // "!"
+		]);
+		const d2 = new GoUtf8Decoder();
+		expect(d2.decode(mixed) + d2.flush()).toBe(
+			"hi \ufffd\ufffd\ufffd\ufffd\ufffd\ufffd\ufffdA\ufffd\ufffd!",
+		);
+	});
+
+	it("truncates multi-byte UTF-8 lines by exact UTF-8 byte length", () => {
+		// "🚀" is 4 UTF-8 bytes (+1 for newline = 5 bytes), "€" is 3 (+1 = 4), "é" is 2 (+1 = 3).
+		// Keeping last two lines needs 4 + 5 = 9 bytes; keeping all three needs 12 bytes.
+		const got9 = extractLogLines(chunksOf("é\n€\n🚀\n"), 10, 9);
+		expect(got9.lines).toEqual(["€", "🚀"]);
+		expect(got9.cut).toBe(true);
+
+		const got12 = extractLogLines(chunksOf("é\n€\n🚀\n"), 10, 12);
+		expect(got12.lines).toEqual(["é", "€", "🚀"]);
+		expect(got12.cut).toBe(false);
 	});
 });
