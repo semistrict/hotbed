@@ -79,6 +79,7 @@ function firstForkAtOrAfter(items: ForkRow[], sinceMs: number): number {
 export class WorkspaceStore {
 	private forksCache: { sinceMs: number; items: ForkRow[] } | null = null;
 	private onNodeStateWorkspaceDeleted?: (id: string) => void;
+	private onWorkspaceChanged?: () => void;
 
 	constructor(private readonly sql: SqlKernel) {
 		this.sql.onRollback(() => {
@@ -89,6 +90,11 @@ export class WorkspaceStore {
 	/** Registers a callback invoked when reconcileMissing removes a workspace row from node_state. */
 	setOnNodeStateWorkspaceDeleted(fn: (id: string) => void): void {
 		this.onNodeStateWorkspaceDeleted = fn;
+	}
+
+	/** Registers a callback invoked whenever a workspace row affecting session hydration changes. */
+	setOnWorkspaceChanged(fn: () => void): void {
+		this.onWorkspaceChanged = fn;
 	}
 
 	/** Adds the workspace if its session is live; false if the session has ended. */
@@ -112,7 +118,10 @@ export class WorkspaceStore {
 			throwaway ? 1 : 0,
 			sessionId,
 		);
-		if (res.rowsWritten > 0) this.forksCache = null;
+		if (res.rowsWritten > 0) {
+			this.forksCache = null;
+			this.onWorkspaceChanged?.();
+		}
 		return res.rowsWritten > 0;
 	}
 
@@ -128,7 +137,10 @@ export class WorkspaceStore {
 			ws.createdAt,
 			ws.throwaway ? 1 : 0,
 		);
-		if (ins.rowsWritten > 0) this.forksCache = null;
+		if (ins.rowsWritten > 0) {
+			this.forksCache = null;
+			this.onWorkspaceChanged?.();
+		}
 		if (ws.forkMillis > 0n) {
 			const upd = this.sql.exec(
 				"UPDATE workspaces SET fork_millis = ? WHERE id = ? AND fork_millis IS NULL",
@@ -194,7 +206,10 @@ export class WorkspaceStore {
 
 	drop(id: string): void {
 		const res = this.sql.exec("DELETE FROM workspaces WHERE id = ?", id);
-		if (res.rowsWritten > 0) this.forksCache = null;
+		if (res.rowsWritten > 0) {
+			this.forksCache = null;
+			this.onWorkspaceChanged?.();
+		}
 	}
 
 	get(id: string): WorkspaceRow {
@@ -211,7 +226,8 @@ export class WorkspaceStore {
 
 	/** Updates workspace id's owning node after live/cold migration. */
 	reassignNode(id: string, newNodeId: string): void {
-		this.sql.exec("UPDATE workspaces SET node_id = ? WHERE id = ?", newNodeId, id);
+		const res = this.sql.exec("UPDATE workspaces SET node_id = ? WHERE id = ?", newNodeId, id);
+		if (res.rowsWritten > 0) this.onWorkspaceChanged?.();
 	}
 
 	/** All unreleased workspaces currently owned by nodeId. */
@@ -240,12 +256,13 @@ export class WorkspaceStore {
 	 * wins; a row already released keeps its reason.
 	 */
 	release(id: string, atMs: number, reason: string): void {
-		this.sql.exec(
+		const res = this.sql.exec(
 			"UPDATE workspaces SET released_at = ?, released_reason = ? WHERE id = ? AND released_at IS NULL",
 			atMs,
 			reason,
 			id,
 		);
+		if (res.rowsWritten > 0) this.onWorkspaceChanged?.();
 	}
 
 	/** Forgets a workspace its node no longer has, releasing its row (reason: what found it missing). */

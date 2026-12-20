@@ -32,6 +32,7 @@ import {
 	ReviewState,
 	ReviewStateSchema,
 	ScheduledCommandSchema,
+	ScheduledRunSchema,
 	SharedBaseSchema,
 	StampSchema,
 	WorkerConfigSchema,
@@ -1589,6 +1590,97 @@ describe("ControllerDO SQLite writes", () => {
 				m.state = MemoryState.APPROVED;
 			});
 			expect(store.memories.pendingCounts().total).toBe(0);
+		});
+	});
+
+	it("caches SessionStore.recent and ScheduleStore list/recentRuns/allLiveRuns with cross-store invalidation", async () => {
+		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName("snapshot-sessions-scheds");
+		const now = 1_800_000_000_000;
+		const dayMs = now - 24 * 3600_000;
+		const stamp = create(StampSchema, { at: BigInt(now), host: "h" });
+
+		await runInDurableObject(stub, (instance: ControllerDO) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			store.projects.add("proj-a", [], stamp);
+			store.sessions.start("sess-live", "agent", "proj-a", { id: "", url: "" }, now - 5000);
+			store.sessions.start("sess-ended", "agent", "proj-a", { id: "", url: "" }, now - 8000);
+			store.sessions.endAndWorkspaces("sess-ended", "done", now - 4000);
+			store.workspaces.addLive("ws-1", "sess-live", "node-1", "agent", now - 4500);
+			store.schedules.put(
+				create(ScheduledCommandSchema, {
+					name: "nightly",
+					project: "proj-a",
+					cron: "0 4 * * *",
+					nextAt: BigInt(now + 60_000),
+				}),
+			);
+			store.schedules.addRun(
+				create(ScheduledRunSchema, {
+					schedule: "nightly",
+					sessionId: "sess-live",
+					commandId: "cmd-1",
+				}),
+			);
+			// Warm caches once.
+			store.sessions.recent(dayMs, "", "");
+			store.schedules.list("");
+			store.schedules.recentRuns("", 10);
+			store.schedules.allLiveRuns();
+		});
+
+		// Steady-state 1s snapshot poll reads ZERO SQLite rows, even as dayMs slides forward.
+		const steady = await rowsReadBy(stub, (store) => {
+			const sessions = store.sessions.recent(dayMs + 1000, "", "");
+			const scheds = store.schedules.list("");
+			const runs = store.schedules.recentRuns("", 10);
+			const liveRuns = store.schedules.allLiveRuns();
+			// Mutate returned copies to verify clone isolation.
+			sessions[0].workspaceIds.push("mutated");
+			scheds[0].cron = "mutated";
+			const nightlyRun = runs.get("nightly")?.[0];
+			if (nightlyRun) nightlyRun.commandId = "mutated";
+			liveRuns[0].commandId = "mutated";
+			const fresh = store.sessions.recent(dayMs + 2000, "", "");
+			const liveSess = fresh.find((s) => s.id === "sess-live");
+			return {
+				sessionIds: fresh.map((s) => s.id).sort(),
+				wsIds: liveSess?.workspaceIds,
+				schedName: liveSess?.schedule,
+				schedRunning: liveSess?.scheduleRunning,
+				cron: store.schedules.list("")[0]?.cron,
+				runCmd: store.schedules.recentRuns("", 10).get("nightly")?.[0]?.commandId,
+				liveRunCmd: store.schedules.allLiveRuns()[0]?.commandId,
+			};
+		});
+		expect(steady.rowsRead).toBe(0);
+		expect(steady.result).toEqual({
+			sessionIds: ["sess-ended", "sess-live"],
+			wsIds: ["ws-1"],
+			schedName: "nightly",
+			schedRunning: true,
+			cron: "0 4 * * *",
+			runCmd: "cmd-1",
+			liveRunCmd: "cmd-1",
+		});
+
+		// Sliding sinceMs past sess-ended drops it in memory with ZERO SQLite reads.
+		const slid = await rowsReadBy(stub, (store) => store.sessions.recent(now - 3000, "", ""));
+		expect(slid.rowsRead).toBe(0);
+		expect(slid.result.map((s) => s.id)).toEqual(["sess-live"]);
+
+		// Cross-store mutations (workspace release + schedule run finish) invalidate sessions.recent immediately.
+		await runInDurableObject(stub, (instance: ControllerDO) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			store.workspaces.release("ws-1", now, "released");
+			const liveRun = store.schedules.allLiveRuns()[0];
+			liveRun.endedAt = BigInt(now);
+			store.schedules.updateLiveRun(liveRun);
+
+			const after = store.sessions.recent(dayMs, "", "");
+			const liveSess = after.find((s) => s.id === "sess-live");
+			expect(liveSess?.workspaceIds).toEqual([]);
+			expect(liveSess?.scheduleRunning).toBe(false);
+			expect(store.schedules.allLiveRuns()).toEqual([]);
 		});
 	});
 });

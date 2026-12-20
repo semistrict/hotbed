@@ -23,15 +23,29 @@ function runRow(row: Row): ScheduledRun {
 export class ScheduleStore {
 	private countByProjectCache: Map<string, number> | null = null;
 	private hasActiveCache: boolean | null = null;
+	private listAllCache: ScheduledCommand[] | null = null;
+	private recentRunsAllCache: {
+		perSchedule: number;
+		bySchedule: Map<string, ScheduledRun[]>;
+	} | null = null;
+	private allLiveRunsCache: ScheduledRun[] | null = null;
 
 	constructor(
 		private readonly sql: SqlKernel,
 		private readonly projects: ProjectStore,
+		private readonly onScheduleRunChanged?: () => void,
 	) {
 		this.sql.onRollback(() => {
-			this.countByProjectCache = null;
-			this.hasActiveCache = null;
+			this.invalidateAll();
 		});
+	}
+
+	private invalidateAll(): void {
+		this.countByProjectCache = null;
+		this.hasActiveCache = null;
+		this.listAllCache = null;
+		this.recentRunsAllCache = null;
+		this.allLiveRunsCache = null;
 	}
 
 	countByProject(): Map<string, number> {
@@ -67,6 +81,8 @@ export class ScheduleStore {
 		);
 		this.countByProjectCache = null;
 		this.hasActiveCache = null;
+		this.listAllCache = null;
+		this.recentRunsAllCache = null;
 	}
 
 	get(name: string): ScheduledCommand {
@@ -115,30 +131,32 @@ export class ScheduleStore {
 	}
 
 	list(project: string): ScheduledCommand[] {
-		const where = project ? "WHERE p.name = ?" : "";
-		const params = project ? [project] : [];
-		return this.sql
-			.exec(
-				`SELECT s.doc, s.next_at, p.name AS project
-				 FROM schedules s JOIN projects p ON p.id = s.project_id
-				 ${where}
-				 ORDER BY s.name`,
-				...params,
-			)
-			.toArray()
-			.map((r) => {
-				const sc = unmarshal(ScheduledCommandSchema, str(r.doc));
-				sc.project = str(r.project);
-				sc.nextAt = optBig(r.next_at);
-				return sc;
-			});
+		if (!this.listAllCache) {
+			this.listAllCache = this.sql
+				.exec(
+					`SELECT s.doc, s.next_at, p.name AS project
+					 FROM schedules s JOIN projects p ON p.id = s.project_id
+					 ORDER BY s.name`,
+				)
+				.toArray()
+				.map((r) => {
+					const sc = unmarshal(ScheduledCommandSchema, str(r.doc));
+					sc.project = str(r.project);
+					sc.nextAt = optBig(r.next_at);
+					return sc;
+				});
+		}
+		const items = project
+			? this.listAllCache.filter((sc) => sc.project === project)
+			: this.listAllCache;
+		return items.map((sc) => clone(ScheduledCommandSchema, sc));
 	}
 
 	delete(name: string): boolean {
 		const deleted = this.sql.exec("DELETE FROM schedules WHERE name = ?", name).rowsWritten > 0;
 		if (deleted) {
-			this.countByProjectCache = null;
-			this.hasActiveCache = null;
+			this.invalidateAll();
+			this.onScheduleRunChanged?.();
 		}
 		return deleted;
 	}
@@ -150,6 +168,7 @@ export class ScheduleStore {
 			name,
 		);
 		this.hasActiveCache = null;
+		this.listAllCache = null;
 	}
 
 	addRun(run: ScheduledRun): ScheduledRun {
@@ -164,6 +183,9 @@ export class ScheduleStore {
 			marshal(ScheduledRunSchema, stored),
 		);
 		run.id = BigInt(id);
+		this.recentRunsAllCache = null;
+		this.allLiveRunsCache = null;
+		this.onScheduleRunChanged?.();
 		return run;
 	}
 
@@ -178,6 +200,11 @@ export class ScheduleStore {
 			marshal(ScheduledRunSchema, stored),
 			run.id,
 		);
+		if (res.rowsWritten > 0) {
+			this.recentRunsAllCache = null;
+			this.allLiveRunsCache = null;
+			this.onScheduleRunChanged?.();
+		}
 		return res.rowsWritten > 0;
 	}
 
@@ -201,12 +228,15 @@ export class ScheduleStore {
 	}
 
 	allLiveRuns(): ScheduledRun[] {
-		return this.sql
-			.exec(
-				"SELECT id, doc FROM schedule_runs INDEXED BY schedule_runs_live WHERE ended_at IS NULL ORDER BY id",
-			)
-			.toArray()
-			.map(runRow);
+		if (!this.allLiveRunsCache) {
+			this.allLiveRunsCache = this.sql
+				.exec(
+					"SELECT id, doc FROM schedule_runs INDEXED BY schedule_runs_live WHERE ended_at IS NULL ORDER BY id",
+				)
+				.toArray()
+				.map(runRow);
+		}
+		return this.allLiveRunsCache.map((r) => clone(ScheduledRunSchema, r));
 	}
 
 	liveRunsOfSession(sessionId: string): ScheduledRun[] {
@@ -231,9 +261,43 @@ export class ScheduleStore {
 	}
 
 	recentRuns(project: string, perSchedule: number): Map<string, ScheduledRun[]> {
+		if (!project) {
+			if (!this.recentRunsAllCache || this.recentRunsAllCache.perSchedule !== perSchedule) {
+				const bySchedule = new Map<string, ScheduledRun[]>();
+				const rows = this.sql
+					.exec(
+						`SELECT r.id, r.schedule, r.doc FROM (
+							SELECT sr.id, sr.schedule, sr.doc,
+							       ROW_NUMBER() OVER (PARTITION BY sr.schedule ORDER BY sr.id DESC) AS rn
+							FROM schedule_runs sr
+							JOIN schedules s ON s.name = sr.schedule
+							JOIN projects p ON p.id = s.project_id
+						) r WHERE r.rn <= ? ORDER BY r.schedule, r.id DESC`,
+						perSchedule,
+					)
+					.toArray();
+				for (const row of rows) {
+					const sched = str(row.schedule);
+					const run = runRow(row);
+					let list = bySchedule.get(sched);
+					if (!list) {
+						list = [];
+						bySchedule.set(sched, list);
+					}
+					list.push(run);
+				}
+				this.recentRunsAllCache = { perSchedule, bySchedule };
+			}
+			const copy = new Map<string, ScheduledRun[]>();
+			for (const [sched, list] of this.recentRunsAllCache.bySchedule) {
+				copy.set(
+					sched,
+					list.map((r) => clone(ScheduledRunSchema, r)),
+				);
+			}
+			return copy;
+		}
 		const out = new Map<string, ScheduledRun[]>();
-		const where = project ? "WHERE p.name = ?" : "";
-		const params: unknown[] = project ? [project, perSchedule] : [perSchedule];
 		const rows = this.sql
 			.exec(
 				`SELECT r.id, r.schedule, r.doc FROM (
@@ -242,9 +306,10 @@ export class ScheduleStore {
 					FROM schedule_runs sr
 					JOIN schedules s ON s.name = sr.schedule
 					JOIN projects p ON p.id = s.project_id
-					${where}
+					WHERE p.name = ?
 				) r WHERE r.rn <= ? ORDER BY r.schedule, r.id DESC`,
-				...params,
+				project,
+				perSchedule,
 			)
 			.toArray();
 		for (const row of rows) {
@@ -262,12 +327,17 @@ export class ScheduleStore {
 
 	/** Drops finished runs past each schedule's newest KEEP_RUNS, and those of deleted schedules. */
 	prune(): void {
-		this.sql.exec(
+		const res = this.sql.exec(
 			`DELETE FROM schedule_runs WHERE ended_at IS NOT NULL AND (
 				schedule NOT IN (SELECT name FROM schedules) OR
 				id NOT IN (SELECT id FROM schedule_runs r WHERE r.schedule = schedule_runs.schedule ORDER BY id DESC LIMIT ?)
 			)`,
 			KEEP_RUNS,
 		);
+		if (res.rowsWritten > 0) {
+			this.recentRunsAllCache = null;
+			this.allLiveRunsCache = null;
+			this.onScheduleRunChanged?.();
+		}
 	}
 }

@@ -7,7 +7,7 @@ import {
 } from "../gen/hotbed/v1/hotbed_pb.ts";
 import { big, num, str } from "../sql-values.ts";
 import { ErrorCode, hotbedError } from "../errors.ts";
-import { create } from "@bufbuild/protobuf";
+import { clone, create } from "@bufbuild/protobuf";
 import { idChunks, marshal, unmarshal, optBig, type Row, type SqlKernel } from "./kernel.ts";
 import { KEEP_HISTORY_MS } from "./commands.ts";
 import type { ProjectStore } from "./projects.ts";
@@ -29,6 +29,7 @@ export class SessionStore {
 	private readonly lastTouchedAt = new Map<string, number>();
 	private liveByProjectCache: Map<string, number> | null = null;
 	private hasLiveCache: boolean | null = null;
+	private recentCache: { sinceMs: number; truncated: boolean; items: Session[] } | null = null;
 
 	constructor(
 		private readonly sql: SqlKernel,
@@ -38,12 +39,19 @@ export class SessionStore {
 		this.sql.onRollback(() => {
 			this.liveByProjectCache = null;
 			this.hasLiveCache = null;
+			this.recentCache = null;
 		});
 	}
 
 	private invalidateLiveCache(): void {
 		this.liveByProjectCache = null;
 		this.hasLiveCache = null;
+		this.recentCache = null;
+	}
+
+	/** Invalidates cached recent() results when a session's workspaces or schedule runs change. */
+	invalidateRecent(): void {
+		this.recentCache = null;
 	}
 
 	hasLive(): boolean {
@@ -147,12 +155,13 @@ export class SessionStore {
 		if (prev !== undefined && atMs >= prev && atMs - prev < SESSION_TOUCH_THROTTLE_MS) {
 			return;
 		}
-		this.sql.exec(
+		const res = this.sql.exec(
 			"UPDATE sessions SET last_active_at = MAX(last_active_at, ?) WHERE id = ? AND ended_at IS NULL",
 			atMs,
 			id,
 		);
 		this.lastTouchedAt.set(id, atMs);
+		if (res.rowsWritten > 0) this.recentCache = null;
 	}
 
 	/**
@@ -163,7 +172,7 @@ export class SessionStore {
 	 */
 	adoptT3CodeThread(id: string, thread: T3CodeThread): void {
 		if (!thread.id) return;
-		this.sql.exec(
+		const res = this.sql.exec(
 			`UPDATE sessions
 			 SET t3code_thread_id = ?,
 			     t3code_thread_url = CASE WHEN ? = '' THEN t3code_thread_url ELSE ? END
@@ -174,10 +183,16 @@ export class SessionStore {
 			id,
 			thread.id,
 		);
+		if (res.rowsWritten > 0) this.recentCache = null;
 	}
 
 	setModelIfEmpty(id: string, model: string): void {
-		this.sql.exec("UPDATE sessions SET model = ? WHERE id = ? AND model = ''", model, id);
+		const res = this.sql.exec(
+			"UPDATE sessions SET model = ? WHERE id = ? AND model = ''",
+			model,
+			id,
+		);
+		if (res.rowsWritten > 0) this.recentCache = null;
 	}
 
 	resume(id: string, nowMs: number): void {
@@ -241,6 +256,42 @@ export class SessionStore {
 	}
 
 	recent(sinceMs: number, project: string, t3codeThreadId: string): Session[] {
+		if (!project && !t3codeThreadId && sinceMs > 0) {
+			if (this.recentCache && sinceMs >= this.recentCache.sinceMs) {
+				if (sinceMs === this.recentCache.sinceMs) {
+					return this.recentCache.items.map((s) => clone(SessionSchema, s));
+				}
+				const kept = this.recentCache.items.filter(
+					(s) => s.endedAt === undefined || Number(s.endedAt) >= sinceMs,
+				);
+				// When the cached window was not capped at LIMIT 500, or no row
+				// aged out of a capped window, the sliding result is exact.
+				if (!this.recentCache.truncated || kept.length === this.recentCache.items.length) {
+					this.recentCache = {
+						sinceMs,
+						truncated: this.recentCache.truncated,
+						items: kept,
+					};
+					return kept.map((s) => clone(SessionSchema, s));
+				}
+			}
+			const rows = this.sql
+				.exec(
+					`${SESSION_SELECT}
+					 WHERE (s.ended_at IS NULL OR s.ended_at >= ?)
+					 ORDER BY s.last_active_at DESC
+					 LIMIT 500`,
+					sinceMs,
+				)
+				.toArray();
+			const hydrated = this.hydrateAll(rows);
+			this.recentCache = {
+				sinceMs,
+				truncated: rows.length >= 500,
+				items: hydrated,
+			};
+			return hydrated.map((s) => clone(SessionSchema, s));
+		}
 		const clauses: string[] = ["(s.ended_at IS NULL OR s.ended_at >= ?)"];
 		const args: unknown[] = [sinceMs];
 		if (project) {
