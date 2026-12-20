@@ -2,12 +2,16 @@ import { env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
 import { INTERNAL_AUTH_HEADER, INTERNAL_ORG_HEADER, type CallerIdentity } from "../src/auth.ts";
 import type { ControllerDO, ControllerEnv } from "../src/controller-do.ts";
+import type { BoardIdentity, BoardStore } from "../src/board/store.ts";
 import type { ControllerStore } from "../src/store/index.ts";
 import { enumName } from "../src/enums.ts";
 import { create } from "@bufbuild/protobuf";
 import {
 	BaseSchema,
 	BaseState,
+	BoardActorKind,
+	BoardActorSchema,
+	BoardAuthorSchema,
 	CheckpointSchema,
 	CladefsCellSchema,
 	CloudflareCredentialSchema,
@@ -400,7 +404,7 @@ describe("ControllerDO SQLite reads", () => {
 		await snapshotRowsRead(stub);
 		const before = await snapshotRowsRead(stub);
 
-		await runInDurableObject(stub, (_instance: ControllerDO, state) => {
+		await runInDurableObject(stub, (instance: ControllerDO, state) => {
 			const sql = state.storage.sql;
 			const old = Date.now() - 3 * 86400_000;
 			sql.exec("INSERT INTO projects (name, created_at) VALUES ('cost', ?)", old);
@@ -505,6 +509,11 @@ describe("ControllerDO SQLite reads", () => {
 					pid,
 				);
 			}
+			// Clear in-memory caches after raw-SQL seeding so the post-seed snapshot
+			// exercises the real SQLite queries against the 1,501 threads.
+			(
+				instance as unknown as { boardSvc: { store: BoardStore } }
+			).boardSvc.store.invalidateCaches();
 		});
 
 		const after = await snapshotRowsRead(stub);
@@ -542,13 +551,7 @@ describe("ControllerDO SQLite reads", () => {
 		);
 		await runInDurableObject(stub, (instance: ControllerDO, state) => {
 			const sql = state.storage.sql;
-			const board = (
-				instance as unknown as {
-					boardSvc: {
-						store: { projectBoardCounts: (nowMs: number) => Map<string, { threads: number }> };
-					};
-				}
-			).boardSvc.store;
+			const board = (instance as unknown as { boardSvc: { store: BoardStore } }).boardSvc.store;
 			const now = Date.now();
 			const pidA = Number(
 				sql
@@ -562,6 +565,7 @@ describe("ControllerDO SQLite reads", () => {
 			);
 
 			const assertExact = (wantA: number, wantB: number) => {
+				board.invalidateCaches();
 				const counts = board.projectBoardCounts(now);
 				expect(counts.get("proj-a")?.threads ?? 0).toBe(wantA);
 				expect(counts.get("proj-b")?.threads ?? 0).toBe(wantB);
@@ -1682,5 +1686,197 @@ describe("ControllerDO SQLite writes", () => {
 			expect(liveSess?.scheduleRunning).toBe(false);
 			expect(store.schedules.allLiveRuns()).toEqual([]);
 		});
+	});
+
+	it("BoardStore caches projectBoardCounts, claim lease horizon, and board schedules with zero steady-state reads", async () => {
+		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName(
+			`board-cache-${crypto.randomUUID()}`,
+		);
+		const now = Date.now();
+		const stamp = create(StampSchema, { at: BigInt(now), host: "h" });
+		const identity: BoardIdentity = {
+			author: create(BoardAuthorSchema, {
+				actor: "agent:test",
+				principal: "ramon@echophase.com",
+				sessionId: "sess-1",
+			}),
+			actor: create(BoardActorSchema, {
+				id: "agent:test",
+				kind: BoardActorKind.AGENT,
+				handle: "tester",
+				name: "Tester",
+				sessionId: "sess-1",
+			}),
+			isAdmin: true,
+		};
+
+		let schedId = 0;
+		const leaseSec = 60;
+		await runInDurableObject(stub, (instance: ControllerDO) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			const board = (instance as unknown as { boardSvc: { store: BoardStore } }).boardSvc.store;
+			store.projects.add("proj-b", [], stamp);
+			board.postMessage({
+				project: "proj-b",
+				re: 0,
+				text: "plain thread",
+				labels: {},
+				attachmentIds: [],
+				idempotencyKey: "",
+				afterId: 0,
+				identity,
+				nowMs: now,
+			});
+			board.createTask({
+				project: "proj-b",
+				re: 0,
+				text: "claimed task",
+				labels: {},
+				attachmentIds: [],
+				needs: [],
+				forActor: "",
+				claim: true,
+				leaseSeconds: leaseSec,
+				idempotencyKey: "",
+				identity,
+				nowMs: now,
+			});
+			const sched = board.createSchedule({
+				project: "proj-b",
+				re: 0,
+				text: "scheduled reminder",
+				labels: {},
+				attachmentIds: [],
+				inSeconds: 300,
+				atMs: 0,
+				everySeconds: 0,
+				untilMs: 0,
+				forSeconds: 0,
+				times: 0,
+				identity,
+				nowMs: now,
+			});
+			schedId = Number(sched.schedule.id);
+
+			// Warm all BoardStore caches once.
+			const counts = board.projectBoardCounts(now);
+			expect(counts.get("proj-b")).toEqual({
+				threads: 2,
+				openTasks: 1,
+				readyTasks: 0,
+				blockedTasks: 0,
+			});
+			expect(board.hasPendingWork(now)).toBe(true);
+			expect(board.expireDueLeases(now)).toEqual([]);
+			expect(board.tickDueSchedules(now)).toEqual([]);
+		});
+
+		// Steady-state calls before lease expiry and before schedule due time read ZERO SQLite rows.
+		const steady = await runInDurableObject(stub, (instance: ControllerDO, state) => {
+			const board = (instance as unknown as { boardSvc: { store: BoardStore } }).boardSvc.store;
+			const cursors: SqlStorageCursor<Record<string, SqlStorageValue>>[] = [];
+			const exec = state.storage.sql.exec.bind(state.storage.sql);
+			const spy = vi
+				.spyOn(state.storage.sql, "exec")
+				.mockImplementation((q: string, ...args: unknown[]) => {
+					const c = exec(q, ...args);
+					cursors.push(c);
+					return c;
+				});
+			try {
+				const c1 = board.projectBoardCounts(now + 10_000);
+				// Mutate returned copy to verify isolation.
+				const pb = c1.get("proj-b");
+				if (pb) pb.openTasks = 999;
+				const c2 = board.projectBoardCounts(now + 20_000);
+				const pending = board.hasPendingWork(now + 20_000);
+				const expired = board.expireDueLeases(now + 20_000);
+				const due = board.tickDueSchedules(now + 20_000);
+				return {
+					rowsRead: cursors.reduce((sum, c) => sum + c.rowsRead, 0),
+					counts: c2.get("proj-b"),
+					pending,
+					expired,
+					due,
+				};
+			} finally {
+				spy.mockRestore();
+			}
+		});
+		expect(steady.rowsRead).toBe(0);
+		expect(steady.counts).toEqual({
+			threads: 2,
+			openTasks: 1,
+			readyTasks: 0,
+			blockedTasks: 0,
+		});
+		expect(steady.pending).toBe(true);
+		expect(steady.expired).toEqual([]);
+		expect(steady.due).toEqual([]);
+
+		// Crossing the claimed task's lease expiry invalidates projectBoardCounts and triggers expireDueLeases.
+		await runInDurableObject(stub, (instance: ControllerDO) => {
+			const board = (instance as unknown as { boardSvc: { store: BoardStore } }).boardSvc.store;
+			const atExpiry = now + leaseSec * 1000;
+			expect(board.projectBoardCounts(atExpiry).get("proj-b")).toEqual({
+				threads: 2,
+				openTasks: 1,
+				readyTasks: 1,
+				blockedTasks: 0,
+			});
+			expect(board.expireDueLeases(atExpiry)).toEqual(["proj-b"]);
+			board.cancelSchedule(schedId, identity, "done");
+			expect(board.hasPendingWork(atExpiry)).toBe(false);
+		});
+
+		// With no claimed tasks and no pending schedules, renewSessionLeases/expireDueLeases/tickDueSchedules/hasPendingWork all read ZERO SQLite rows.
+		const idle = await runInDurableObject(stub, (instance: ControllerDO, state) => {
+			const board = (instance as unknown as { boardSvc: { store: BoardStore } }).boardSvc.store;
+			const cursors: SqlStorageCursor<Record<string, SqlStorageValue>>[] = [];
+			const exec = state.storage.sql.exec.bind(state.storage.sql);
+			const spy = vi
+				.spyOn(state.storage.sql, "exec")
+				.mockImplementation((q: string, ...args: unknown[]) => {
+					const c = exec(q, ...args);
+					cursors.push(c);
+					return c;
+				});
+			try {
+				const atLater = now + leaseSec * 1000 + 5000;
+				const renewed = board.renewSessionLeases(new Set(["sess-1"]), atLater);
+				const expired = board.expireDueLeases(atLater);
+				const due = board.tickDueSchedules(atLater);
+				const pending = board.hasPendingWork(atLater);
+				return {
+					rowsRead: cursors.reduce((sum, c) => sum + c.rowsRead, 0),
+					renewed,
+					expired,
+					due,
+					pending,
+				};
+			} finally {
+				spy.mockRestore();
+			}
+		});
+		expect(idle.rowsRead).toBe(0);
+		expect(idle.renewed).toBe(0);
+		expect(idle.expired).toEqual([]);
+		expect(idle.due).toEqual([]);
+		expect(idle.pending).toBe(false);
+
+		// End-to-end steady-state GetSnapshot executes ZERO SQLite reads across
+		// all snapshot data tables (board, projects, sessions, workspaces,
+		// schedules, node_state, history, placements, questions, reviews,
+		// memories, daemon_logs).
+		await snapshotRowsRead(stub); // warm snapshot caches
+		const secondSnapshot = await snapshotRowsRead(stub);
+		const snapshotDataReads = [...secondSnapshot.entries()].filter(
+			([q, n]) =>
+				n > 0 &&
+				/\b(board_messages|projects|sessions|workspaces|node_state|history|placements|schedules|schedule_runs|questions|reviews|memories|daemon_logs)\b/i.test(
+					q,
+				),
+		);
+		expect(snapshotDataReads).toEqual([]);
 	});
 });

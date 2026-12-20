@@ -455,6 +455,13 @@ export class BoardStore {
 	private readonly storage: DurableObjectStorage;
 	private readonly sql: SqlStorage;
 	private readonly projects: ProjectStore;
+	private projectCountsCache: {
+		cachedAtMs: number;
+		nextLeaseExpiryMs: number;
+		counts: Map<string, ProjectBoardCounts>;
+	} | null = null;
+	private earliestClaimLeaseMs: number | null = null;
+	private earliestScheduleNextAtMs: number | null = null;
 
 	constructor(storage: DurableObjectStorage, projects: ProjectStore) {
 		this.storage = storage;
@@ -462,8 +469,55 @@ export class BoardStore {
 		this.projects = projects;
 	}
 
+	/** Clears all in-memory read caches (for tests that mutate SQLite directly). */
+	invalidateCaches(): void {
+		this.invalidateMessageCaches();
+		this.invalidateScheduleCache();
+	}
+
+	private invalidateMessageCaches(): void {
+		this.projectCountsCache = null;
+		this.earliestClaimLeaseMs = null;
+	}
+
+	private invalidateScheduleCache(): void {
+		this.earliestScheduleNextAtMs = null;
+	}
+
+	private getEarliestClaimLeaseMs(): number {
+		if (this.earliestClaimLeaseMs === null) {
+			const row = this.sql
+				.exec(
+					"SELECT MIN(task_lease_until) AS m FROM board_messages INDEXED BY board_messages_task_lease WHERE task_state = 'claimed' AND task_lease_until IS NOT NULL",
+				)
+				.toArray()[0];
+			this.earliestClaimLeaseMs =
+				row && row.m !== null && row.m !== undefined ? num(row.m) : Number.POSITIVE_INFINITY;
+		}
+		return this.earliestClaimLeaseMs;
+	}
+
+	private getEarliestScheduleNextAtMs(): number {
+		if (this.earliestScheduleNextAtMs === null) {
+			const row = this.sql
+				.exec(
+					"SELECT MIN(next_at) AS m FROM board_schedules INDEXED BY board_schedules_due WHERE state = 'pending' AND next_at IS NOT NULL",
+				)
+				.toArray()[0];
+			this.earliestScheduleNextAtMs =
+				row && row.m !== null && row.m !== undefined ? num(row.m) : Number.POSITIVE_INFINITY;
+		}
+		return this.earliestScheduleNextAtMs;
+	}
+
 	private tx<T>(fn: () => T): T {
-		return this.storage.transactionSync(fn);
+		try {
+			return this.storage.transactionSync(fn);
+		} catch (err) {
+			this.invalidateMessageCaches();
+			this.invalidateScheduleCache();
+			throw err;
+		}
 	}
 
 	private projectNameById(id: number): string {
@@ -1115,6 +1169,7 @@ export class BoardStore {
 			Number(msg.id),
 		);
 		this.reindexTerms(msg);
+		this.invalidateMessageCaches();
 	}
 
 	private syncTaskLabel(msg: BoardMessage): void {
@@ -1323,6 +1378,7 @@ export class BoardStore {
 				);
 			}
 			this.reindexTerms(msg);
+			this.invalidateMessageCaches();
 			return { message: msg, mentions, outcome: "posted", project: projectName };
 		});
 	}
@@ -3342,6 +3398,7 @@ export class BoardStore {
 		if (activeSessionIds.size === 0) return 0;
 		const includeDue = Boolean(opts?.includeDue);
 		const horizonMs = nowMs + Math.floor((LEASE_CAP_S * 1000) / 2);
+		if (this.getEarliestClaimLeaseMs() > horizonMs) return 0;
 		const candidates = this.sql
 			.exec(
 				"SELECT id, project_id, doc FROM board_messages INDEXED BY board_messages_task_lease WHERE task_state = 'claimed' AND task_lease_until IS NOT NULL AND task_lease_until <= ?",
@@ -3420,6 +3477,7 @@ export class BoardStore {
 	}
 
 	expireDueLeases(nowMs: number): string[] {
+		if (this.getEarliestClaimLeaseMs() > nowMs) return [];
 		const expiredRows = this.sql
 			.exec(
 				"SELECT id, project_id, doc FROM board_messages INDEXED BY board_messages_task_lease WHERE task_state = 'claimed' AND task_lease_until IS NOT NULL AND task_lease_until <= ?",
@@ -3563,6 +3621,7 @@ export class BoardStore {
 			const id = num(ins[0].id);
 			sched.id = BigInt(id);
 			this.sql.exec("UPDATE board_schedules SET doc = ? WHERE id = ?", marshalSchedule(sched), id);
+			this.invalidateScheduleCache();
 			return { schedule: sched, mentions };
 		});
 	}
@@ -3633,11 +3692,13 @@ export class BoardStore {
 				marshalSchedule(sched),
 				id,
 			);
+			this.invalidateScheduleCache();
 			return { schedule: sched, canceled: true };
 		});
 	}
 
 	tickDueSchedules(nowMs: number): string[] {
+		if (this.getEarliestScheduleNextAtMs() > nowMs) return [];
 		const dueRows = this.sql
 			.exec(
 				"SELECT id, doc FROM board_schedules INDEXED BY board_schedules_due WHERE state = 'pending' AND next_at IS NOT NULL AND next_at <= ? ORDER BY next_at ASC, id ASC",
@@ -3645,6 +3706,7 @@ export class BoardStore {
 			)
 			.toArray();
 		if (dueRows.length === 0) return [];
+		this.invalidateScheduleCache();
 		const woken: string[] = [];
 		for (const r of dueRows) {
 			const id = num(r.id);
@@ -3738,24 +3800,27 @@ export class BoardStore {
 	}
 
 	hasPendingWork(nowMs: number): boolean {
-		const s = this.sql
-			.exec(
-				"SELECT 1 FROM board_schedules INDEXED BY board_schedules_due WHERE state = 'pending' LIMIT 1",
-			)
-			.toArray();
-		if (s.length > 0) return true;
-		const l = this.sql
-			.exec(
-				"SELECT 1 FROM board_messages INDEXED BY board_messages_task_lease WHERE task_state = 'claimed' AND task_lease_until IS NOT NULL LIMIT 1",
-			)
-			.toArray();
 		void nowMs;
-		return l.length > 0;
+		return (
+			this.getEarliestScheduleNextAtMs() !== Number.POSITIVE_INFINITY ||
+			this.getEarliestClaimLeaseMs() !== Number.POSITIVE_INFINITY
+		);
 	}
 
 	// ---- Counts for Snapshot / Projects ----
 
 	projectBoardCounts(nowMs: number): Map<string, ProjectBoardCounts> {
+		if (
+			this.projectCountsCache !== null &&
+			nowMs >= this.projectCountsCache.cachedAtMs &&
+			nowMs < this.projectCountsCache.nextLeaseExpiryMs
+		) {
+			const copy = new Map<string, ProjectBoardCounts>();
+			for (const [k, v] of this.projectCountsCache.counts) {
+				copy.set(k, { ...v });
+			}
+			return copy;
+		}
 		const out = new Map<string, ProjectBoardCounts>();
 		const get = (name: string): ProjectBoardCounts => {
 			let c = out.get(name);
@@ -3775,17 +3840,23 @@ export class BoardStore {
 		}
 		// Open task counts read their own partial index, touching only open
 		// tasks. INDEXED BY fails if the WHERE ever drifts from schema.ts.
+		// Also capture the earliest future claimed-task lease expiry so the
+		// cached map stays exact until either a board_messages write occurs or
+		// nowMs crosses that expiry.
+		let nextLeaseExpiryMs = Number.POSITIVE_INFINITY;
 		for (const r of this.sql
 			.exec(
-				`SELECT p.name, t.task_state, t.lapsed, t.n FROM (
+				`SELECT p.name, t.task_state, t.lapsed, t.n, t.next_expiry FROM (
 				   SELECT project_id, task_state,
 				          (task_lease_until IS NOT NULL AND task_lease_until <= ?) AS lapsed,
-				          COUNT(*) AS n
+				          COUNT(*) AS n,
+				          MIN(CASE WHEN task_state = 'claimed' AND task_lease_until IS NOT NULL AND task_lease_until > ? THEN task_lease_until END) AS next_expiry
 				   FROM board_messages INDEXED BY board_messages_open_tasks
 				   WHERE re IS NULL AND deleted = 0 AND has_task = 1
 				     AND task_state IN ('waiting','ready','claimed','blocked')
 				   GROUP BY project_id, task_state, lapsed
 				 ) t JOIN projects p ON p.id = t.project_id`,
+				nowMs,
 				nowMs,
 			)
 			.toArray()) {
@@ -3795,8 +3866,16 @@ export class BoardStore {
 			c.openTasks += n;
 			if (state === "blocked") c.blockedTasks += n;
 			if (state === "ready" || (state === "claimed" && num(r.lapsed) !== 0)) c.readyTasks += n;
+			if (r.next_expiry !== null && r.next_expiry !== undefined) {
+				nextLeaseExpiryMs = Math.min(nextLeaseExpiryMs, num(r.next_expiry));
+			}
 		}
-		return out;
+		this.projectCountsCache = { cachedAtMs: nowMs, nextLeaseExpiryMs, counts: out };
+		const copy = new Map<string, ProjectBoardCounts>();
+		for (const [k, v] of out) {
+			copy.set(k, { ...v });
+		}
+		return copy;
 	}
 
 	// ---- Import from existing @vercel/board ----
@@ -4148,6 +4227,7 @@ export class BoardStore {
 				}
 			}
 
+			this.invalidateMessageCaches();
 			return create(ImportBoardResponseSchema, {
 				actorsImported,
 				schemasImported,
