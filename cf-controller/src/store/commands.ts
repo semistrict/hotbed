@@ -15,12 +15,14 @@ import { idChunks, marshal, unmarshal, type Row, type SqlKernel } from "./kernel
 /** How long a finished command (and a finished freshen) is kept. */
 export const KEEP_HISTORY_MS = 30 * 24 * 3600_000;
 
-/** Where a command lives: its session and node, and which tables were looked in to find them. */
+/** Which table CommandStore.lookup found the command in. */
+export type CommandRouteSource = "commands" | "history" | "base" | "freshen";
+
+/** Where a command lives: its session and node, and which table lookup found it in. */
 export interface CommandRoute {
 	session: string;
 	node: string;
-	histChecked: boolean;
-	baseChecked: boolean;
+	source: CommandRouteSource;
 	base?: Base;
 }
 
@@ -87,8 +89,7 @@ export class CommandStore {
 			return {
 				session: str(cmd.session_id),
 				node: str(cmd.node_id),
-				histChecked: false,
-				baseChecked: false,
+				source: "commands",
 			};
 		}
 		const hist = this.sql.first("SELECT node_id, session_id FROM history WHERE id = ?", id);
@@ -96,17 +97,16 @@ export class CommandStore {
 			return {
 				session: str(hist.session_id),
 				node: str(hist.node_id),
-				histChecked: true,
-				baseChecked: false,
+				source: "history",
 			};
 		}
 		const b = this.baseBuiltBy(id);
 		if (b) {
-			return { session: "", node: b.nodeId, histChecked: true, baseChecked: true, base: b.base };
+			return { session: "", node: b.nodeId, source: "base", base: b.base };
 		}
 		const bf = this.freshens.get(id);
 		if (bf) {
-			return { session: "", node: bf.nodeId, histChecked: true, baseChecked: true };
+			return { session: "", node: bf.nodeId, source: "freshen" };
 		}
 		throw hotbedError(ErrorCode.NotFound, `no command ${id}`);
 	}

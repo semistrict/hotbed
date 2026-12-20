@@ -508,7 +508,8 @@ export function createWorkspaceService(
 	function baseCommand(id: string, route: CommandRoute, wasUnreachable: boolean): Command | null {
 		let nodeId = route.node;
 		let b: Base | undefined = route.base;
-		if (!route.baseChecked) {
+		if (route.source === "freshen") return null;
+		if (route.source !== "base") {
 			const found = ctrl.store.commands.baseBuiltBy(id);
 			if (!found) return null;
 			nodeId = found.nodeId;
@@ -2602,7 +2603,7 @@ export function createWorkspaceService(
 			}
 		},
 
-		async getCommand(req) {
+		async getCommand(req, ctx) {
 			let route: CommandRoute | null = null;
 			let err: unknown = null;
 			try {
@@ -2624,6 +2625,7 @@ export function createWorkspaceService(
 						req,
 						CommandSchema,
 						WORKER_RPC_TIMEOUT_MS,
+						ctx.signal,
 					);
 					if (route.session) {
 						const sess = ctrl.store.sessions.tryGet(route.session);
@@ -2635,10 +2637,17 @@ export function createWorkspaceService(
 				}
 			}
 
+			// lookup() checks commands -> history -> base -> freshen, so history can
+			// hold a record when lookup stopped at commands or matched history itself,
+			// but has already been ruled out when lookup fell through to base/freshen
+			// or NotFound.
+			const mayHaveHistory =
+				route !== null && (route.source === "commands" || route.source === "history");
+
 			if (isUnreachable(err)) {
 				const vcmd = viewCommandById(req.id);
 				if (vcmd) return vcmd;
-				if (!route?.histChecked) {
+				if (mayHaveHistory) {
 					const f = ctrl.store.commands.finished(req.id);
 					if (f) {
 						return commandOfHistory(f);
@@ -2651,7 +2660,7 @@ export function createWorkspaceService(
 				throw err;
 			}
 			if (codeOf(err) === ErrorCode.NotFound) {
-				if (!route?.histChecked) {
+				if (mayHaveHistory) {
 					const f = ctrl.store.commands.finished(req.id);
 					if (f) {
 						return commandOfHistory(f);

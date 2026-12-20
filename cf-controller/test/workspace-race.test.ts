@@ -7,6 +7,7 @@ import {
 	AdmissionSignalSchema,
 	CommandSchema,
 	CommandState,
+	FinishedCommandSchema,
 	GetCommandRequestSchema,
 	RunCommandRequestSchema,
 	CreateWorkspaceRequestSchema,
@@ -26,6 +27,7 @@ import {
 } from "../src/gen/hotbed/v1/hotbed_pb.ts";
 import { createWorkspaceService, discardRacedWorkspace } from "../src/services/workspaces.ts";
 import { Wakeups } from "../src/wakeups.ts";
+import { WorkerTunnelClient, type WorkerTunnelDO } from "../src/worker-tunnel-do.ts";
 
 /** The parts of ControllerContext discardRacedWorkspace uses, recording what it did. */
 function fakeController(opts: { releaseFails?: unknown } = {}) {
@@ -652,7 +654,7 @@ describe("command routing across a lost RunCommand reply (#17619)", () => {
 					},
 					lookup: () => {
 						if (!routed) throw hotbedError(ErrorCode.NotFound, "no route");
-						return { session: "s", node: node.id };
+						return { session: "s", node: node.id, source: "commands" as const };
 					},
 				};
 				const ctrl = {
@@ -702,4 +704,233 @@ describe("command routing across a lost RunCommand reply (#17619)", () => {
 			},
 		);
 	}
+});
+
+describe("getCommand history fallback", () => {
+	const finishedCmd = create(FinishedCommandSchema, {
+		id: "f-hist-only",
+		nodeId: "n1",
+		workspaceId: "ws1",
+		sessionId: "s1",
+		project: "hotbed",
+		argv: "go test ./...",
+		kind: "test",
+		state: CommandState.SUCCEEDED,
+		exitCode: 0,
+		endedAt: 10_000n,
+		seconds: 2.5,
+		queuedSeconds: 0.5,
+		peakMemoryBytes: 128n << 20n,
+	});
+
+	for (const scenario of ["worker-not-found", "worker-offline", "worker-retired"] as const) {
+		it(`returns the recorded FinishedCommand when lookup matched history (${scenario})`, async () => {
+			const node = create(NodeSchema, {
+				id: "n1",
+				hostname: "n1.host",
+				online: scenario === "worker-not-found",
+			});
+			const ctrl = {
+				now: () => 20_000,
+				withOnline: () => node,
+				store: {
+					commands: {
+						lookup: () => ({
+							session: finishedCmd.sessionId,
+							node: finishedCmd.nodeId,
+							source: "history" as const,
+						}),
+						view: () => null,
+						finished: (id: string) => (id === finishedCmd.id ? finishedCmd : null),
+						baseBuiltBy: () => null,
+					},
+					fleet: {
+						get: () => {
+							if (scenario === "worker-retired") {
+								throw hotbedError(ErrorCode.NotFound, "no node n1");
+							}
+							return { node };
+						},
+					},
+					sessions: {
+						touch: () => {},
+						tryGet: () => ({ project: "hotbed" }),
+					},
+				},
+				tunnel: {
+					callUnary: async () => {
+						throw hotbedError(ErrorCode.NotFound, "no command f-hist-only");
+					},
+				},
+			} as unknown as ControllerContext;
+
+			const { impl } = createWorkspaceService(ctrl);
+			const cmd = await impl.getCommand(
+				create(GetCommandRequestSchema, { id: finishedCmd.id }),
+				{} as never,
+			);
+			expect(cmd.id).toBe(finishedCmd.id);
+			expect(cmd.state).toBe(CommandState.SUCCEEDED);
+			expect(cmd.exitCode).toBe(0);
+			expect(cmd.argv).toBe("go test ./...");
+			expect(cmd.memoryBytes).toBe(128n << 20n);
+			expect(cmd.project).toBe("hotbed");
+			expect(cmd.reason).toBe("");
+		});
+	}
+});
+
+describe("WorkerTunnelClient DO transport error mapping", () => {
+	function makeClient(
+		stub: Partial<
+			Pick<WorkerTunnelDO, "rpcUnary" | "rpcServerStream" | "rpcClientStream" | "rpcCancel">
+		>,
+	) {
+		const ns = {
+			getByName: () => ({ rpcCancel: () => {}, ...stub }),
+		} as unknown as DurableObjectNamespace<WorkerTunnelDO>;
+		return new WorkerTunnelClient({
+			ns,
+			clusterId: "c1",
+			presence: {
+				isConnected: () => true,
+				connectedNodeIds: () => new Set(["n1"]),
+				markConnected: () => {},
+				markDisconnected: () => {},
+			},
+			waitUntil: () => {},
+		});
+	}
+
+	it("maps WorkerTunnelDO rpcUnary resets to retryable WorkerUnreachable", async () => {
+		const client = makeClient({
+			rpcUnary: async () => {
+				throw new Error("Network connection lost.");
+			},
+		});
+		await expect(
+			client.callUnary(
+				"n1",
+				"ubu1",
+				"/hotbed.v1.WorkspaceService/GetCommand",
+				GetCommandRequestSchema,
+				create(GetCommandRequestSchema, { id: "c1" }),
+				CommandSchema,
+			),
+		).rejects.toMatchObject({
+			code: ErrorCode.WorkerUnreachable,
+			retryable: true,
+		});
+	});
+
+	it("maps WorkerTunnelDO rpcServerStream resets and mid-stream errors to retryable WorkerUnreachable", async () => {
+		const startResetClient = makeClient({
+			rpcServerStream: async () => {
+				throw new Error("Durable Object reset because its code was updated.");
+			},
+		});
+		const drain = async (gen: AsyncGenerator<unknown>) => {
+			for await (const _ of gen) {
+				// drain
+			}
+		};
+		await expect(
+			drain(
+				startResetClient.callServerStream(
+					"n1",
+					"ubu1",
+					"/hotbed.v1.WorkspaceService/FollowLog",
+					GetCommandRequestSchema,
+					create(GetCommandRequestSchema, { id: "c1" }),
+					CommandSchema,
+				),
+			),
+		).rejects.toMatchObject({
+			code: ErrorCode.WorkerUnreachable,
+			retryable: true,
+		});
+
+		const midStreamClient = makeClient({
+			rpcServerStream: async () => ({
+				ok: true,
+				stream: new ReadableStream<Uint8Array>({
+					pull(controller) {
+						controller.error(new Error("Network connection lost."));
+					},
+				}),
+			}),
+		});
+		await expect(
+			drain(
+				midStreamClient.callServerStream(
+					"n1",
+					"ubu1",
+					"/hotbed.v1.WorkspaceService/FollowLog",
+					GetCommandRequestSchema,
+					create(GetCommandRequestSchema, { id: "c1" }),
+					CommandSchema,
+				),
+			),
+		).rejects.toMatchObject({
+			code: ErrorCode.WorkerUnreachable,
+			retryable: true,
+		});
+	});
+
+	it("maps WorkerTunnelDO rpcClientStream resets to retryable WorkerUnreachable while preserving caller stream errors", async () => {
+		async function* emptyReqs() {
+			yield create(SyncRequestSchema, {
+				msg: { case: "header", value: create(SyncHeaderSchema, { workspaceId: "ws1" }) },
+			});
+		}
+		const resetClient = makeClient({
+			rpcClientStream: async () => {
+				throw new Error("Network connection lost.");
+			},
+		});
+		await expect(
+			resetClient.callClientStream(
+				"n1",
+				"ubu1",
+				"/hotbed.v1.WorkspaceService/Sync",
+				SyncRequestSchema,
+				emptyReqs(),
+				SyncResponseSchema,
+				30_000,
+			),
+		).rejects.toMatchObject({
+			code: ErrorCode.WorkerUnreachable,
+			retryable: true,
+		});
+
+		const failingReqs: AsyncIterable<ReturnType<typeof create<typeof SyncRequestSchema>>> = {
+			[Symbol.asyncIterator]() {
+				return {
+					async next() {
+						throw hotbedError(ErrorCode.InvalidArgs, "bad sync chunk");
+					},
+				};
+			},
+		};
+		const callerErrClient = makeClient({
+			rpcClientStream: async ({ stream }) => {
+				const reader = stream.getReader();
+				await reader.read();
+				return { ok: true, body: new Uint8Array() };
+			},
+		});
+		await expect(
+			callerErrClient.callClientStream(
+				"n1",
+				"ubu1",
+				"/hotbed.v1.WorkspaceService/Sync",
+				SyncRequestSchema,
+				failingReqs,
+				SyncResponseSchema,
+				30_000,
+			),
+		).rejects.toMatchObject({
+			code: ErrorCode.InvalidArgs,
+		});
+	});
 });

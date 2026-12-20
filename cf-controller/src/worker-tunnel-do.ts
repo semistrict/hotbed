@@ -1,7 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { fromBinary, toBinary, type DescMessage, type MessageShape } from "@bufbuild/protobuf";
 import type { ControllerEnv } from "./controller-do.ts";
-import { ErrorCode, fromUnknownError, HotbedError } from "./errors.ts";
+import { ErrorCode, fromUnknownError, HotbedError, hotbedError } from "./errors.ts";
 import { randomHex } from "./ids.ts";
 import {
 	abortError,
@@ -66,6 +66,24 @@ function deserializeTunnelError(dto: TunnelRpcErrorDTO): HotbedError {
 			suggestion: dto.suggestion ?? "",
 			retryable: Boolean(dto.retryable),
 		},
+	);
+}
+
+/**
+ * WorkerTunnelDO catches every worker/tunnel error inside rpcUnary,
+ * rpcServerStream, and rpcClientStream and returns a serialized
+ * TunnelRpcErrorDTO. Anything that rejects the DO RPC call itself (or errors
+ * the response stream without a TUNNEL_FRAME_ERROR) is a Cloudflare DO
+ * transport/lifecycle failure (e.g. deploy reset or eviction), so surface it as
+ * retryable WorkerUnreachable instead of a permanent 500 Internal error.
+ */
+function wrapTunnelDoTransportError(host: string, procedure: string, err: unknown): HotbedError {
+	if (err instanceof HotbedError) return err;
+	const msg = err instanceof Error ? err.message : String(err);
+	return hotbedError(
+		ErrorCode.WorkerUnreachable,
+		`${host}: ${procedure} tunnel interrupted: ${msg}`,
+		{ retryable: true },
 	);
 }
 
@@ -413,37 +431,42 @@ export class WorkerTunnelClient implements WorkerTunnel {
 		}
 		const id = randomHex(8);
 		const reqBytes = toBinary(reqSchema, reqMsg);
-		const rpcPromise = this.stub(nodeId).rpcUnary({
-			id,
-			nodeId,
-			host,
-			procedure,
-			body: reqBytes,
-			timeoutMs,
-			reconnectWaitMs: this.reconnectWaitMs,
-		});
 
 		let res: TunnelRpcUnaryResult;
-		if (signal) {
-			res = await new Promise<TunnelRpcUnaryResult>((resolve, reject) => {
-				const onAbort = () => {
-					this.fireCancel(nodeId, id);
-					reject(abortError(host, procedure, signal));
-				};
-				signal.addEventListener("abort", onAbort, { once: true });
-				rpcPromise.then(
-					(val) => {
-						signal.removeEventListener("abort", onAbort);
-						resolve(val);
-					},
-					(err) => {
-						signal.removeEventListener("abort", onAbort);
-						reject(err);
-					},
-				);
+		try {
+			const rpcPromise = this.stub(nodeId).rpcUnary({
+				id,
+				nodeId,
+				host,
+				procedure,
+				body: reqBytes,
+				timeoutMs,
+				reconnectWaitMs: this.reconnectWaitMs,
 			});
-		} else {
-			res = await rpcPromise;
+
+			if (signal) {
+				res = await new Promise<TunnelRpcUnaryResult>((resolve, reject) => {
+					const onAbort = () => {
+						this.fireCancel(nodeId, id);
+						reject(abortError(host, procedure, signal));
+					};
+					signal.addEventListener("abort", onAbort, { once: true });
+					rpcPromise.then(
+						(val) => {
+							signal.removeEventListener("abort", onAbort);
+							resolve(val);
+						},
+						(err) => {
+							signal.removeEventListener("abort", onAbort);
+							reject(wrapTunnelDoTransportError(host, procedure, err));
+						},
+					);
+				});
+			} else {
+				res = await rpcPromise;
+			}
+		} catch (err) {
+			throw wrapTunnelDoTransportError(host, procedure, err);
 		}
 
 		if (!res.ok) {
@@ -468,14 +491,19 @@ export class WorkerTunnelClient implements WorkerTunnel {
 		if (signal?.aborted) return;
 		const id = randomHex(8);
 		const reqBytes = toBinary(reqSchema, reqMsg);
-		const start = await this.stub(nodeId).rpcServerStream({
-			id,
-			nodeId,
-			host,
-			procedure,
-			body: reqBytes,
-			reconnectWaitMs: this.reconnectWaitMs,
-		});
+		let start: TunnelRpcStreamStartResult;
+		try {
+			start = await this.stub(nodeId).rpcServerStream({
+				id,
+				nodeId,
+				host,
+				procedure,
+				body: reqBytes,
+				reconnectWaitMs: this.reconnectWaitMs,
+			});
+		} catch (err) {
+			throw wrapTunnelDoTransportError(host, procedure, err);
+		}
 		if (!start.ok) {
 			if (start.noActiveTunnel) {
 				this.presence.markDisconnected(nodeId);
@@ -529,7 +557,14 @@ export class WorkerTunnelClient implements WorkerTunnel {
 					}
 				}
 				if (aborted) return;
-				const { done, value } = await reader.read();
+				let readResult: ReadableStreamReadResult<Uint8Array>;
+				try {
+					readResult = await reader.read();
+				} catch (err) {
+					if (aborted) return;
+					throw wrapTunnelDoTransportError(host, procedure, err);
+				}
+				const { done, value } = readResult;
 				if (done) {
 					finishedCleanly = true;
 					return;
@@ -577,14 +612,20 @@ export class WorkerTunnelClient implements WorkerTunnel {
 		}
 		const id = randomHex(8);
 		const iterator = reqs[Symbol.asyncIterator]();
+		let reqStreamErr: unknown = null;
 		const reqStream = new ReadableStream<Uint8Array>({
 			async pull(controller) {
-				const next = await iterator.next();
-				if (next.done) {
-					controller.close();
-					return;
+				try {
+					const next = await iterator.next();
+					if (next.done) {
+						controller.close();
+						return;
+					}
+					controller.enqueue(encodeTunnelFrame(TUNNEL_FRAME_MSG, toBinary(reqSchema, next.value)));
+				} catch (err) {
+					reqStreamErr = err;
+					controller.error(err);
 				}
-				controller.enqueue(encodeTunnelFrame(TUNNEL_FRAME_MSG, toBinary(reqSchema, next.value)));
 			},
 			async cancel() {
 				if (typeof iterator.return === "function") {
@@ -597,38 +638,43 @@ export class WorkerTunnelClient implements WorkerTunnel {
 			},
 		});
 
-		const rpcPromise = this.stub(nodeId).rpcClientStream({
-			id,
-			nodeId,
-			host,
-			procedure,
-			stream: reqStream,
-			timeoutMs,
-			reconnectWaitMs: this.reconnectWaitMs,
-		});
-
 		let res: TunnelRpcUnaryResult;
-		if (signal) {
-			res = await new Promise<TunnelRpcUnaryResult>((resolve, reject) => {
-				const onAbort = () => {
-					this.fireCancel(nodeId, id);
-					void reqStream.cancel().catch(() => {});
-					reject(abortError(host, procedure, signal));
-				};
-				signal.addEventListener("abort", onAbort, { once: true });
-				rpcPromise.then(
-					(val) => {
-						signal.removeEventListener("abort", onAbort);
-						resolve(val);
-					},
-					(err) => {
-						signal.removeEventListener("abort", onAbort);
-						reject(err);
-					},
-				);
+		try {
+			const rpcPromise = this.stub(nodeId).rpcClientStream({
+				id,
+				nodeId,
+				host,
+				procedure,
+				stream: reqStream,
+				timeoutMs,
+				reconnectWaitMs: this.reconnectWaitMs,
 			});
-		} else {
-			res = await rpcPromise;
+
+			if (signal) {
+				res = await new Promise<TunnelRpcUnaryResult>((resolve, reject) => {
+					const onAbort = () => {
+						this.fireCancel(nodeId, id);
+						void reqStream.cancel().catch(() => {});
+						reject(abortError(host, procedure, signal));
+					};
+					signal.addEventListener("abort", onAbort, { once: true });
+					rpcPromise.then(
+						(val) => {
+							signal.removeEventListener("abort", onAbort);
+							resolve(val);
+						},
+						(err) => {
+							signal.removeEventListener("abort", onAbort);
+							reject(err);
+						},
+					);
+				});
+			} else {
+				res = await rpcPromise;
+			}
+		} catch (err) {
+			if (reqStreamErr !== null) throw reqStreamErr;
+			throw wrapTunnelDoTransportError(host, procedure, err);
 		}
 
 		if (!res.ok) {
