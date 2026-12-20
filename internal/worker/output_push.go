@@ -81,6 +81,7 @@ func (p *outputPusher) once(ctx context.Context) (more bool, err error) {
 		}
 	}
 
+	var firstErr error
 	for _, t := range targets {
 		st := p.streams[t.id]
 		if st == nil {
@@ -92,13 +93,26 @@ func (p *outputPusher) once(ctx context.Context) (more bool, err error) {
 		}
 		cmdMore, err := p.pushCommand(ctx, t, st)
 		if err != nil {
-			return false, err
+			if ctx.Err() != nil {
+				return false, err
+			}
+			e := api.FromConnect(err)
+			if e.Code == api.CodeNotJoined || e.Code == api.CodeClusterMismatch {
+				return false, err
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if p.unsupported {
+			return false, nil
 		}
 		if cmdMore {
 			more = true
 		}
 	}
-	return more, nil
+	return more, firstErr
 }
 
 func (p *outputPusher) pushCommand(ctx context.Context, t outputTarget, st *outputStream) (more bool, err error) {
@@ -123,8 +137,11 @@ func (p *outputPusher) pushCommand(ctx context.Context, t outputTarget, st *outp
 		}
 		if len(data) > 0 {
 			if next == offset+int64(len(data)) {
-				if st.tsIdx == nil || next > st.tsIdx.MaxOffset() {
-					st.tsIdx, _ = cmdlog.ReadTimestamps(t.logPath)
+				if st.tsIdx == nil {
+					st.tsIdx = &cmdlog.TimestampIndex{}
+				}
+				if next > st.tsIdx.MaxOffset() {
+					_ = st.tsIdx.Refresh(t.logPath)
 				}
 				if !t.ended {
 					// Every recorder writes a byte before its timestamp
@@ -196,6 +213,8 @@ func (p *outputPusher) pushCommand(ctx context.Context, t outputTarget, st *outp
 	if sendEOF {
 		st.eofSent = true
 		st.tsIdx = nil
+	} else if st.tsIdx != nil {
+		st.tsIdx.TrimBefore(st.offset)
 	}
 	return !reachedEOF, nil
 }

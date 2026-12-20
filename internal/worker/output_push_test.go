@@ -20,6 +20,7 @@ type outputCaptureCluster struct {
 	hotbedv1connect.ClusterServiceClient
 	mu      sync.Mutex
 	failOne bool
+	failID  string
 	reqs    []*pb.PushCommandOutputRequest
 	chunks  map[string]map[int64]*pb.CommandOutputChunk
 	eof     map[string]bool
@@ -31,6 +32,9 @@ func (c *outputCaptureCluster) PushCommandOutput(_ context.Context, req *pb.Push
 	if c.failOne {
 		c.failOne = false
 		return nil, connect.NewError(connect.CodeUnavailable, "transient controller error")
+	}
+	if c.failID != "" && req.CommandId == c.failID {
+		return nil, connect.NewError(connect.CodeUnavailable, "command-specific failure")
 	}
 	c.reqs = append(c.reqs, req)
 	if c.chunks == nil {
@@ -265,4 +269,58 @@ type unimplementedOutputCluster struct {
 
 func (unimplementedOutputCluster) PushCommandOutput(context.Context, *pb.PushCommandOutputRequest) (*pb.PushCommandOutputResponse, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("unimplemented").Error())
+}
+
+func TestOutputPusherIsolatesPerCommandErrorsAndCoalescesSameMsChunks(t *testing.T) {
+	eng, _ := outputEngine(t, cmdlog.Limit{})
+	logsDir := eng.logsDir()
+	if err := os.MkdirAll(logsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	const ts = int64(1_700_000_050_000)
+	// c-aaa fails to push; c-bbb must still stream in the same once() pass,
+	// and 20 burst writes at the same ms coalesce into 1 chunk.
+	for _, id := range []string{"c-aaa", "c-bbb"} {
+		logPath := filepath.Join(logsDir, id+".log")
+		f, err := os.Create(logPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var off int64
+		for i := 0; i < 20; i++ {
+			n, err := f.WriteString("line\n")
+			if err != nil {
+				t.Fatal(err)
+			}
+			off += int64(n)
+			if err := cmdlog.RecordTimestamp(logPath, off, ts); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_ = f.Close()
+		eng.mu.Lock()
+		eng.commands[id] = &command{
+			rec: &pb.CommandRecord{Command: &pb.Command{Id: id, State: pb.CommandState_COMMAND_STATE_RUNNING}},
+		}
+		eng.mu.Unlock()
+	}
+
+	cluster := &outputCaptureCluster{failID: "c-aaa"}
+	p := newOutputPusher(eng, cluster)
+	_, err := p.once(t.Context())
+	if err == nil {
+		t.Fatal("expected error from c-aaa")
+	}
+	// c-bbb must have been pushed despite c-aaa failing, coalesced into 1 chunk.
+	if len(cluster.reqs) != 1 || cluster.reqs[0].CommandId != "c-bbb" {
+		t.Fatalf("pushed reqs = %+v, want 1 push for c-bbb", cluster.reqs)
+	}
+	if len(cluster.reqs[0].Chunks) != 1 {
+		t.Fatalf("c-bbb chunks = %d, want 1 coalesced chunk", len(cluster.reqs[0].Chunks))
+	}
+	if !p.streams["c-bbb"].tsIdx.Empty() || p.streams["c-bbb"].tsIdx.MaxOffset() != 100 {
+		t.Fatalf("c-bbb tsIdx not trimmed cleanly after ack: empty=%v maxOffset=%d",
+			p.streams["c-bbb"].tsIdx.Empty(), p.streams["c-bbb"].tsIdx.MaxOffset())
+	}
 }

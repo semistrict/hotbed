@@ -136,3 +136,54 @@ func TestRecordIfGrownAndLegacyMissingSidecar(t *testing.T) {
 		t.Fatalf("entries after RecordIfGrown = %+v", entries)
 	}
 }
+
+func TestTimestampIndexRefreshCoalescesAndTrims(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "stream.log")
+	const ts1, ts2 = int64(1_700_000_100_000), int64(1_700_000_200_000)
+
+	// 10 writes sharing the same millisecond coalesce into 1 entry.
+	for i := 1; i <= 10; i++ {
+		if err := RecordTimestamp(path, int64(i*4), ts1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	idx := &TimestampIndex{}
+	if err := idx.Refresh(path); err != nil {
+		t.Fatal(err)
+	}
+	if len(idx.entries) != 1 || idx.entries[0] != (TimestampEntry{EndOffset: 40, TimestampMs: ts1}) {
+		t.Fatalf("coalesced entries = %+v, want single [0..40)@ts1", idx.entries)
+	}
+	if idx.MaxOffset() != 40 || idx.fileBytes != 10*tsRecordSize {
+		t.Fatalf("maxOffset=%d fileBytes=%d, want 40 and %d", idx.MaxOffset(), idx.fileBytes, 10*tsRecordSize)
+	}
+
+	// TrimBefore drops consumed entries while preserving MaxOffset() and Refresh() cursor.
+	idx.TrimBefore(40)
+	if len(idx.entries) != 0 || idx.MaxOffset() != 40 {
+		t.Fatalf("after TrimBefore(40): entries=%+v maxOffset=%d", idx.entries, idx.MaxOffset())
+	}
+
+	// Appending new records reads only the delta and preserves ordering/dedup.
+	if err := RecordTimestamp(path, 35, ts2); err != nil { // non-advancing duplicate ignored
+		t.Fatal(err)
+	}
+	if err := RecordTimestamp(path, 50, ts2); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecordTimestamp(path, 60, ts2); err != nil {
+		t.Fatal(err)
+	}
+	if err := idx.Refresh(path); err != nil {
+		t.Fatal(err)
+	}
+	if len(idx.entries) != 1 || idx.entries[0] != (TimestampEntry{EndOffset: 60, TimestampMs: ts2}) {
+		t.Fatalf("refreshed entries = %+v, want single [40..60)@ts2", idx.entries)
+	}
+	if got := idx.At(45); got != ts2 {
+		t.Fatalf("At(45) = %d, want %d", got, ts2)
+	}
+	if idx.MaxOffset() != 60 || idx.fileBytes != 13*tsRecordSize {
+		t.Fatalf("after delta refresh: maxOffset=%d fileBytes=%d", idx.MaxOffset(), idx.fileBytes)
+	}
+}
