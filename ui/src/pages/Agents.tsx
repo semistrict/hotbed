@@ -99,17 +99,17 @@ export function AgentDetailPage() {
   const detail = useQuery({
     queryKey: ["agent", id],
     queryFn: () => clients.agents.showAgent({ ref: id }),
-    refetchInterval: 4000,
+    refetchInterval: 10_000,
   });
   const messages = useQuery({
     queryKey: ["agent-messages", id],
     queryFn: () => clients.agents.listAgentMessages({ ref: id, limit: 50 }),
-    refetchInterval: 4000,
+    refetchInterval: 5000,
   });
   const agentMemories = useQuery({
     queryKey: ["agent-memories", id],
     queryFn: () => clients.memories.listMemories({ agent: id, states: [MemoryState.APPROVED] }),
-    refetchInterval: 4000,
+    refetchInterval: 10_000,
   });
   if (!s) return null;
   return (
@@ -188,7 +188,7 @@ function AgentsView({ s }: { s: Snapshot }) {
         query: search.q ?? "",
         order: AGENT_ORDER_FROM_SLUG[sort],
       }),
-    refetchInterval: reorder.moving ? false : 5000,
+    refetchInterval: reorder.moving ? false : 10_000,
   });
 
   const settle = useSettleAgents();

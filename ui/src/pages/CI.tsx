@@ -66,7 +66,7 @@ export function CIPage() {
         project: project ?? "",
         all: project === null,
       }),
-    refetchInterval: 5000,
+    refetchInterval: 30_000,
     placeholderData: keepPreviousData,
   });
 
@@ -78,7 +78,7 @@ export function CIPage() {
         all: project === null,
         limit: 50,
       }),
-    refetchInterval: 2500,
+    refetchInterval: (q) => (q.state.data?.runs.some((r) => r.status === "running" || r.status === "queued") ? 2500 : 15_000),
     placeholderData: keepPreviousData,
   });
 

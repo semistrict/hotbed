@@ -26,6 +26,12 @@ export interface CIRunSearch {
   job?: string;
 }
 
+export function isCIRunActive(data?: { run?: { status: string }; jobs?: ReadonlyArray<{ status: string }> }): boolean {
+  if (!data) return false;
+  if (data.run?.status === "running" || data.run?.status === "queued") return true;
+  return (data.jobs ?? []).some((j) => j.status === "running" || j.status === "queued");
+}
+
 export function CIRunPage() {
   const { id } = useParams({ from: "/ci/$id" });
   const search = useSearch({ from: "/ci/$id" });
@@ -45,12 +51,12 @@ export function CIRunPage() {
   const { data } = useQuery({
     queryKey: ["ci-run", id],
     queryFn: () => clients.ci.getCIRun({ runId: id }),
-    refetchInterval: (q) => (q.state.data?.run?.status === "running" ? 1500 : 5000),
+    refetchInterval: (q) => (isCIRunActive(q.state.data) ? 1500 : 30_000),
     placeholderData: keepPreviousData,
   });
 
   const jobs = data?.jobs ?? [];
-  const isRunActive = data?.run?.status === "running" || data?.run?.status === "queued" || jobs.some((j) => j.status === "running");
+  const isRunActive = isCIRunActive(data);
   const nowMs = useNow(isRunActive);
   const selectedJobId = search.job && jobs.some((j) => j.id === search.job) ? search.job : (jobs[0]?.id ?? "");
   const selectedJob = jobs.find((j) => j.id === selectedJobId);

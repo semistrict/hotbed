@@ -8,12 +8,18 @@ import {
   type UpdateCloudNodeRequestSchema,
 } from "../api";
 
-/** Cloud nodes that exist (being made, up, being deleted or failed), refreshed every few seconds. */
+export function hasTransitionalCloudNode(nodes?: ReadonlyArray<{ state: CloudNodeState }>): boolean {
+  return (nodes ?? []).some(
+    (n) => n.state === CloudNodeState.CREATING || n.state === CloudNodeState.BOOTING || n.state === CloudNodeState.DESTROYING,
+  );
+}
+
+/** Cloud nodes that exist (being made, up, being deleted or failed), polled faster while provisioning/destroying. */
 export function useCloudNodes() {
   return useQuery({
     queryKey: ["cloud-nodes"],
     queryFn: async () => (await clients.cloud.listCloudNodes({})).nodes,
-    refetchInterval: 5000,
+    refetchInterval: (q) => (hasTransitionalCloudNode(q.state.data) ? 5000 : 30_000),
     placeholderData: keepPreviousData,
   });
 }
