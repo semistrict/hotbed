@@ -1345,7 +1345,10 @@ func ApplyWithTimings(ctx context.Context, g Git, bundle, commit, base string, s
 	gitDir := clearStaleGitLocks(ctx, g)
 	timings.PacksBefore, _ = countPackFiles(gitDir)
 
-	prevHead, _ := g.Run(ctx, "--no-lazy-fetch", "rev-parse", "--verify", "--quiet", "HEAD")
+	prevHead := readDetachedHEAD(g.Dir)
+	if prevHead == "" {
+		prevHead, _ = g.Run(ctx, "--no-lazy-fetch", "rev-parse", "--verify", "--quiet", "HEAD")
+	}
 
 	// Fetch the top-level bundle and confirm its SyncRef resolves to commit
 	// before mutating the checkout or any submodules.
@@ -1404,22 +1407,23 @@ func ApplyWithTimings(ctx context.Context, g Git, bundle, commit, base string, s
 	timings.Submodules = time.Since(subStart)
 
 	diffStart := time.Now()
-	diffFrom := ""
-	switch {
-	case base != "" && hasCommit(ctx, g, base):
-		diffFrom = base
-	case prevHead != "" && hasCommit(ctx, g, prevHead):
-		diffFrom = prevHead
-	}
+	// diff-tree with --no-renames walks only tree objects (never reading blobs
+	// for rename similarity scoring), so counting changed paths stays fast and
+	// strictly offline even when base/prevHead has unmaterialized promisor blobs
+	// in a --filter=blob:none partial clone. Pass <rev>^{commit} directly rather
+	// than running separate `cat-file -e` forks first.
 	var names []string
 	var err error
-	if diffFrom != "" {
-		// diff-tree with --no-renames walks only tree objects (never reading
-		// blobs for rename similarity scoring), so counting changed paths stays
-		// fast and strictly offline even when diffFrom has unmaterialized
-		// promisor blobs in a --filter=blob:none partial clone.
-		names, err = g.Lines(ctx, "--no-lazy-fetch", "diff-tree", "-r", "--no-commit-id", "--no-renames", "--name-only", diffFrom, commit, "--")
-	} else {
+	tried := false
+	if base != "" {
+		names, err = g.Lines(ctx, "--no-lazy-fetch", "diff-tree", "-r", "--no-commit-id", "--no-renames", "--name-only", base+"^{commit}", commit+"^{commit}", "--")
+		tried = true
+	}
+	if (!tried || err != nil) && ctx.Err() == nil && prevHead != "" && prevHead != base {
+		names, err = g.Lines(ctx, "--no-lazy-fetch", "diff-tree", "-r", "--no-commit-id", "--no-renames", "--name-only", prevHead+"^{commit}", commit+"^{commit}", "--")
+		tried = true
+	}
+	if (!tried || err != nil) && ctx.Err() == nil {
 		names, err = g.Lines(ctx, "--no-lazy-fetch", "ls-tree", "-r", "--name-only", commit, "--")
 	}
 	timings.Diff = time.Since(diffStart)
@@ -1469,21 +1473,47 @@ func updateSubmodules(ctx context.Context, g Git) error {
 // and has HEAD at the exact commit recorded in the parent index. Any error or
 // mismatch returns false so updateSubmodules falls back to `git submodule update`.
 func submodulesMatchIndex(ctx context.Context, g Git) bool {
-	var out bytes.Buffer
-	if err := g.run(ctx, nil, &out, "ls-files", "--stage", "-z"); err != nil {
+	type gitlinkEntry struct {
+		path string
+		oid  string
+	}
+	var links []gitlinkEntry
+	var parseFailed bool
+	err := g.stream(ctx, func(r io.Reader) error {
+		br := bufio.NewReaderSize(r, 64*1024)
+		for {
+			rec, err := br.ReadBytes(0)
+			if len(rec) > 0 {
+				if rec[len(rec)-1] == 0 {
+					rec = rec[:len(rec)-1]
+				}
+				if bytes.HasPrefix(rec, []byte("160000 ")) {
+					meta, path, ok := strings.Cut(string(rec), "\t")
+					if !ok {
+						parseFailed = true
+						return nil
+					}
+					fields := strings.Fields(meta)
+					if len(fields) < 3 || fields[2] != "0" {
+						parseFailed = true
+						return nil
+					}
+					links = append(links, gitlinkEntry{path: path, oid: fields[1]})
+				}
+			}
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+		}
+	}, "ls-files", "--stage", "-z")
+	if err != nil || parseFailed {
 		return false
 	}
-	for _, entry := range strings.Split(out.String(), "\x00") {
-		meta, path, ok := strings.Cut(entry, "\t")
-		if !ok || !strings.HasPrefix(meta, "160000 ") {
-			continue
-		}
-		fields := strings.Fields(meta)
-		if len(fields) < 3 || fields[2] != "0" {
-			return false
-		}
-		wantOID := fields[1]
-		subDir := filepath.Join(g.Dir, filepath.FromSlash(path))
+	for _, gl := range links {
+		subDir := filepath.Join(g.Dir, filepath.FromSlash(gl.path))
 		if _, err := os.Lstat(filepath.Join(subDir, ".git")); err != nil {
 			return false
 		}
@@ -1501,7 +1531,7 @@ func submodulesMatchIndex(ctx context.Context, g Git) bool {
 				return false
 			}
 		}
-		if !strings.EqualFold(gotOID, wantOID) {
+		if !strings.EqualFold(gotOID, gl.oid) {
 			return false
 		}
 		if _, err := os.Stat(filepath.Join(subDir, ".gitmodules")); err == nil {
@@ -1597,9 +1627,26 @@ func clearStaleGitLocks(ctx context.Context, g Git) string {
 		}
 	}
 	removeGitDirLocks(gitDir)
-	modulesDir := filepath.Join(gitDir, "modules")
-	if fi, err := os.Lstat(modulesDir); err != nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
-		return gitDir
+	clearModuleLocks(filepath.Join(gitDir, "modules"))
+	return gitDir
+}
+
+func isGitDir(dir string) bool {
+	for _, name := range []string{"HEAD", "config"} {
+		if fi, err := os.Lstat(filepath.Join(dir, name)); err == nil && fi.Mode().IsRegular() {
+			return true
+		}
+	}
+	return false
+}
+
+// clearModuleLocks clears stale lock files and broken Hotbed refs inside each
+// submodule gitdir under modulesDir without descending into large git-internal
+// trees (objects/, refs/tags/, refs/remotes/, logs/, worktrees/, etc.).
+func clearModuleLocks(modulesDir string) {
+	fi, err := os.Lstat(modulesDir)
+	if err != nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+		return
 	}
 	_ = filepath.WalkDir(modulesDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -1612,22 +1659,28 @@ func clearStaleGitLocks(ctx context.Context, g Git) string {
 			return nil
 		}
 		if d.IsDir() {
-			// Skip git object/pack/logs/worktrees subtrees to keep the walk fast.
+			// Once we reach a submodule gitdir, check its known lock and Hotbed
+			// ref paths directly and recurse only into nested modules/ rather
+			// than reading the gitdir or walking thousands of loose refs.
+			if path != modulesDir && isGitDir(path) {
+				removeGitDirLocks(path)
+				clearModuleLocks(filepath.Join(path, "modules"))
+				return filepath.SkipDir
+			}
 			switch d.Name() {
-			case "objects", "logs", "hooks", "info":
+			case "objects", "logs", "hooks", "info", "branches", "worktrees", "rr-cache":
+				return filepath.SkipDir
+			case "refs":
+				removeRefLocks(filepath.Dir(path))
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		slash := filepath.ToSlash(path)
-		if staleGitLockNames[d.Name()] || strings.HasSuffix(slash, "/"+SyncRef+".lock") || strings.HasSuffix(slash, "/"+BaseRef+".lock") {
+		if staleGitLockNames[d.Name()] {
 			_ = os.Remove(path)
-		} else if strings.HasSuffix(slash, "/"+SyncRef) || strings.HasSuffix(slash, "/"+BaseRef) {
-			removeBrokenLooseRef(path)
 		}
 		return nil
 	})
-	return gitDir
 }
 
 func removeGitDirLocks(gitDir string) {
@@ -1637,6 +1690,10 @@ func removeGitDirLocks(gitDir string) {
 			_ = os.Remove(p)
 		}
 	}
+	removeRefLocks(gitDir)
+}
+
+func removeRefLocks(gitDir string) {
 	for _, ref := range []string{SyncRef, BaseRef} {
 		refLock := filepath.Join(gitDir, filepath.FromSlash(ref)+".lock")
 		if fi, err := os.Lstat(refLock); err == nil && fi.Mode().IsRegular() {

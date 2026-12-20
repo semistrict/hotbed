@@ -158,6 +158,57 @@ func TestApplyClearsBrokenSyncRef(t *testing.T) {
 	}
 }
 
+func TestClearStaleGitLocksSkipsSubmoduleRefTreesAndCleansNestedModules(t *testing.T) {
+	ctx := t.Context()
+	ws := t.TempDir()
+	wg := Git{Dir: ws}
+	mustGit(t, wg, "init", "-b", "main")
+	validSHA := strings.Repeat("a", 40)
+
+	writeFile := func(rel, body string) string {
+		t.Helper()
+		p := filepath.Join(ws, ".git", filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	// Real submodule gitdir under an intermediate path directory (.git/modules/gpl/unkernel).
+	writeFile("modules/gpl/unkernel/HEAD", validSHA+"\n")
+	subIdxLock := writeFile("modules/gpl/unkernel/index.lock", "stale")
+	subSyncLock := writeFile("modules/gpl/unkernel/"+SyncRef+".lock", "stale")
+	subBrokenBase := writeFile("modules/gpl/unkernel/"+BaseRef, "")
+	subValidSync := writeFile("modules/gpl/unkernel/"+SyncRef, validSHA+"\n")
+	// Sentinel under refs/tags/: must NOT be visited or removed.
+	tagSentinel := writeFile("modules/gpl/unkernel/refs/tags/index.lock", "keep")
+
+	// Nested submodule gitdir inside unkernel's modules/.
+	writeFile("modules/gpl/unkernel/modules/nested/HEAD", validSHA+"\n")
+	nestedLock := writeFile("modules/gpl/unkernel/modules/nested/HEAD.lock", "stale")
+	nestedBrokenSync := writeFile("modules/gpl/unkernel/modules/nested/"+SyncRef, "corrupt")
+
+	// Submodule gitdir literally named "refs".
+	writeFile("modules/refs/HEAD", validSHA+"\n")
+	refsModLock := writeFile("modules/refs/config.lock", "stale")
+
+	clearStaleGitLocks(ctx, wg)
+
+	for _, removed := range []string{subIdxLock, subSyncLock, subBrokenBase, nestedLock, nestedBrokenSync, refsModLock} {
+		if _, err := os.Lstat(removed); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to be removed, err=%v", removed, err)
+		}
+	}
+	for _, kept := range []string{subValidSync, tagSentinel} {
+		if _, err := os.Lstat(kept); err != nil {
+			t.Fatalf("expected %s to be kept, err=%v", kept, err)
+		}
+	}
+}
+
 func mustGit(t *testing.T, g Git, args ...string) string {
 	t.Helper()
 	cmd := exec.Command("git", args...)

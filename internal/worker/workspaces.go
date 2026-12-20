@@ -843,6 +843,9 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 	defer func() {
 		totalDur := time.Since(syncStart)
 		if totalDur >= 5*time.Second {
+			guestAccounted := syncTimings.GuestStream + syncTimings.GuestUnbundle + syncTimings.GuestCheckout +
+				syncTimings.GuestSubmodules + syncTimings.GuestDiff + syncTimings.GuestCompact
+			guestOther := max(syncTimings.GuestApply-guestAccounted, 0)
 			attrs := []any{
 				"workspace", h.GetWorkspaceId(),
 				"repo", h.GetRepo(),
@@ -852,6 +855,7 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 				"apply", applyDur.Round(time.Millisecond),
 				"vmBootMs", syncTimings.VMBoot.Milliseconds(),
 				"guestApplyMs", syncTimings.GuestApply.Milliseconds(),
+				"guestOtherMs", guestOther.Milliseconds(),
 				"guestStreamMs", syncTimings.GuestStream.Milliseconds(),
 				"guestUnbundleMs", syncTimings.GuestUnbundle.Milliseconds(),
 				"guestCheckoutMs", syncTimings.GuestCheckout.Milliseconds(),
