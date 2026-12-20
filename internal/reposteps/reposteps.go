@@ -136,7 +136,8 @@ func FromTreeDir(ctx context.Context, g gitops.Git, treeish, dir string) ([]File
 	if err != nil {
 		return nil, err
 	}
-	var files []File
+	var names []string
+	var oids []string
 	for entry := range strings.SplitSeq(strings.TrimSuffix(entries, "\x00"), "\x00") {
 		if entry == "" {
 			continue
@@ -151,11 +152,16 @@ func FromTreeDir(ctx context.Context, g gitops.Git, treeish, dir string) ([]File
 			return nil, api.Errorf(api.CodeInvalidArgs, "%s/%s is not a step file (a %s of mode %s)", dir, name, fields[1], fields[0]).
 				WithSuggestion(fmt.Sprintf("keep only step files (NAME%s) in %s", Ext, dir))
 		}
-		script, err := g.Raw(ctx, "cat-file", "blob", fields[2])
-		if err != nil {
-			return nil, err
-		}
-		files = append(files, File{Name: name, Script: script})
+		names = append(names, name)
+		oids = append(oids, fields[2])
+	}
+	blobs, err := g.ReadBlobs(ctx, oids)
+	if err != nil {
+		return nil, err
+	}
+	files := make([]File, len(names))
+	for i := range names {
+		files[i] = File{Name: names[i], Script: blobs[i]}
 	}
 	return files, nil
 }

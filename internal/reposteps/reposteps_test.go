@@ -140,3 +140,31 @@ func TestConfigStepsRunInWork(t *testing.T) {
 		t.Fatalf("ConfigSteps(notes.txt) = %v", err)
 	}
 }
+
+func TestFromTreeReadsMultipleStepsInBatch(t *testing.T) {
+	dir := t.TempDir()
+	git(t, dir, "init", "-q")
+	want := []File{
+		{Name: "10-one.sh", Script: "echo one\n"},
+		{Name: "20-two.sh", Script: "echo two"}, // no trailing newline
+		{Name: "30-three.sh", Script: "# hotbed: every-pull\nmake build\n"},
+	}
+	for _, f := range want {
+		write(t, filepath.Join(dir, Dir, f.Name), f.Script)
+	}
+	git(t, dir, "add", "-A")
+	git(t, dir, "commit", "-qm", "three steps")
+
+	got, err := FromTree(t.Context(), gitops.Git{Dir: dir}, "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("FromTree = %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("step[%d] = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}

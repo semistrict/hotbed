@@ -86,6 +86,51 @@ func (g Git) Run(ctx context.Context, args ...string) (string, error) {
 	return strings.TrimSpace(out.String()), nil
 }
 
+// ReadBlobs reads the exact contents of each blob OID in a single
+// `git cat-file --batch` invocation, returning them in the same order as oids.
+func (g Git) ReadBlobs(ctx context.Context, oids []string) ([]string, error) {
+	if len(oids) == 0 {
+		return nil, nil
+	}
+	var in strings.Builder
+	for _, oid := range oids {
+		if err := ValidateSHA(oid); err != nil {
+			return nil, fmt.Errorf("invalid blob oid %q: %w", oid, err)
+		}
+		in.WriteString(oid)
+		in.WriteByte('\n')
+	}
+	out := newCappedBuffer(maxOutput)
+	err := g.run(ctx, strings.NewReader(in.String()), out, "cat-file", "--batch")
+	if out.over {
+		return nil, fmt.Errorf("git cat-file --batch wrote over %d bytes", maxOutput)
+	}
+	if err != nil {
+		return nil, err
+	}
+	rem := out.buf.Bytes()
+	blobs := make([]string, 0, len(oids))
+	for _, oid := range oids {
+		nl := bytes.IndexByte(rem, '\n')
+		if nl < 0 {
+			return nil, fmt.Errorf("git cat-file --batch: truncated header for %s", oid)
+		}
+		header := string(rem[:nl])
+		rem = rem[nl+1:]
+		fields := strings.Fields(header)
+		if len(fields) != 3 || fields[1] != "blob" {
+			return nil, fmt.Errorf("git cat-file --batch: unexpected header %q for %s", header, oid)
+		}
+		size, perr := strconv.Atoi(fields[2])
+		if perr != nil || size < 0 || len(rem) < size+1 {
+			return nil, fmt.Errorf("git cat-file --batch: truncated blob %s (want %d bytes, have %d)", oid, size, len(rem))
+		}
+		blobs = append(blobs, string(rem[:size]))
+		rem = rem[size+1:] // consume trailing '\n' after blob contents
+	}
+	return blobs, nil
+}
+
 // Raw runs git and returns its stdout exactly as written, such as a blob's
 // bytes.
 func (g Git) Raw(ctx context.Context, args ...string) (string, error) {
@@ -218,11 +263,15 @@ type Sub struct {
 // whose parent is HEAD. Each populated submodule is snapshotted first, the
 // same way, and the commit records the submodule's snapshot.
 func Snapshot(ctx context.Context, dir string) (Snap, error) {
-	root, err := Git{Dir: dir}.Run(ctx, "rev-parse", "--show-toplevel")
+	out, err := Git{Dir: dir}.Run(ctx, "rev-parse", "--show-toplevel", "--absolute-git-dir")
 	if err != nil {
 		return Snap{}, refused("%s is not in a git worktree", dir)
 	}
-	return snapshot(ctx, root, true)
+	root, gitDir, ok := strings.Cut(out, "\n")
+	if !ok || root == "" || gitDir == "" {
+		return Snap{}, refused("%s is not in a git worktree", dir)
+	}
+	return snapshot(ctx, root, gitDir, true)
 }
 
 // copyIndex copies the index at src to dst with its mtime, which its stat
@@ -249,16 +298,13 @@ func copyIndex(src, dst string) error {
 // HEAD itself, unless always asks for a commit of it anyway. A snapshot
 // commit takes HEAD's date, so the same state always makes the same commit,
 // and a parent's tree changes only when a submodule's state does.
-func snapshot(ctx context.Context, root string, always bool) (Snap, error) {
+func snapshot(ctx context.Context, root, gitDir string, always bool) (Snap, error) {
 	g := Git{Dir: root}
-	if err := refuseHiddenEdits(ctx, g); err != nil {
-		return Snap{}, err
-	}
-	snap := Snap{Root: root}
-	paths, err := populatedSubmodules(ctx, g)
+	paths, err := scanIndex(ctx, g, true)
 	if err != nil {
 		return Snap{}, err
 	}
+	snap := Snap{Root: root}
 	var names map[string]string
 	if len(paths) > 0 {
 		if names, err = submoduleNames(ctx, g, ""); err != nil {
@@ -272,7 +318,7 @@ func snapshot(ctx context.Context, root string, always bool) (Snap, error) {
 			return Snap{}, refused("%s is a repo in the worktree that no .gitmodules entry names, so a workspace could not check it out", filepath.Join(root, p)).
 				WithSuggestion("make it a submodule with git submodule add, or move it out of the worktree")
 		}
-		s, err := snapshot(ctx, filepath.Join(root, filepath.FromSlash(p)), false)
+		s, err := snapshot(ctx, filepath.Join(root, filepath.FromSlash(p)), "", false)
 		if err != nil {
 			return Snap{}, err
 		}
@@ -280,9 +326,11 @@ func snapshot(ctx context.Context, root string, always bool) (Snap, error) {
 		fmt.Fprintf(&gitlinks, "160000 %s\t%s\x00", s.Commit, p)
 	}
 
-	gitDir, err := g.Run(ctx, "rev-parse", "--absolute-git-dir")
-	if err != nil {
-		return Snap{}, err
+	if gitDir == "" {
+		gitDir, err = g.Run(ctx, "rev-parse", "--absolute-git-dir")
+		if err != nil {
+			return Snap{}, err
+		}
 	}
 	tmp, err := os.CreateTemp("", "hotbed-index-*")
 	if err != nil {
@@ -314,19 +362,18 @@ func snapshot(ctx context.Context, root string, always bool) (Snap, error) {
 	// Unsigned: a signature would differ each time, and so would the commit.
 	args := []string{"commit-tree", "--no-gpg-sign", snap.Tree, "-m", "hotbed sync"}
 	date := "@0 +0000"
-	if head, err := g.Run(ctx, "rev-parse", "--verify", "--quiet", "HEAD"); err == nil && head != "" {
-		info, err := g.Run(ctx, "show", "--no-patch", "--format=%T %ct", head, "--")
-		if err != nil {
-			return Snap{}, err
+	if info, err := g.Run(ctx, "log", "-1", "--format=%H %T %ct", "HEAD", "--"); err == nil && info != "" {
+		fields := strings.Fields(info)
+		if len(fields) == 3 {
+			head, headTree, when := fields[0], fields[1], fields[2]
+			snap.Head = head
+			if headTree == snap.Tree && !always {
+				snap.Commit = head
+				return snap, nil
+			}
+			args = append(args, "-p", head)
+			date = "@" + when + " +0000"
 		}
-		snap.Head = head
-		headTree, when, _ := strings.Cut(info, " ")
-		if headTree == snap.Tree && !always {
-			snap.Commit = head
-			return snap, nil
-		}
-		args = append(args, "-p", head)
-		date = "@" + when + " +0000"
 	}
 	env := append([]string{"GIT_AUTHOR_DATE=" + date, "GIT_COMMITTER_DATE=" + date}, identity...)
 	if snap.Commit, err = (Git{Dir: root, Env: env}).Run(ctx, args...); err != nil {
@@ -359,39 +406,57 @@ func (s Snap) PinSubs(ctx context.Context, prefix string) error {
 	return nil
 }
 
-// refuseHiddenEdits refuses a worktree with entries marked skip-worktree or
-// assume-unchanged: they hide real edits from git add, so a snapshot would
-// silently leave them out.
-func refuseHiddenEdits(ctx context.Context, g Git) error {
-	flags, err := g.Lines(ctx, "ls-files", "-v")
-	if err != nil {
-		return err
-	}
-	for _, line := range flags {
-		if tag := line[0]; tag == 'S' || (tag >= 'a' && tag <= 'z') {
-			return refused("%s is marked skip-worktree or assume-unchanged, so its edits would not sync", filepath.Join(g.Dir, strings.TrimSpace(line[1:]))).
-				WithSuggestion("clear the marks with git update-index --no-skip-worktree --no-assume-unchanged")
-		}
-	}
-	return nil
-}
-
 // populatedSubmodules lists the submodules checked out in g.Dir's worktree:
 // the gitlinks in its index whose directory holds a repo.
 func populatedSubmodules(ctx context.Context, g Git) ([]string, error) {
+	return scanIndex(ctx, g, false)
+}
+
+// scanIndex scans the worktree index in a single `git ls-files -v --stage -z`
+// invocation: when refuseHidden is true it refuses entries marked skip-worktree
+// or assume-unchanged (which hide real edits from `git add`), and returns the
+// paths of populated submodules (160000 gitlinks whose directory holds `.git`).
+func scanIndex(ctx context.Context, g Git, refuseHidden bool) ([]string, error) {
 	var out bytes.Buffer
-	if err := g.run(ctx, nil, &out, "ls-files", "--stage", "-z"); err != nil {
+	if err := g.run(ctx, nil, &out, "ls-files", "-v", "--stage", "-z"); err != nil {
 		return nil, err
 	}
 	var paths []string
-	for _, entry := range strings.Split(out.String(), "\x00") {
-		meta, path, ok := strings.Cut(entry, "\t")
-		// A conflicted gitlink is listed once per stage.
-		if !ok || !strings.HasPrefix(meta, "160000 ") || slices.Contains(paths, path) {
+	rem := out.Bytes()
+	for len(rem) > 0 {
+		var entry []byte
+		if nul := bytes.IndexByte(rem, 0); nul >= 0 {
+			entry = rem[:nul]
+			rem = rem[nul+1:]
+		} else {
+			entry = rem
+			rem = nil
+		}
+		if len(entry) < 3 {
 			continue
 		}
-		if _, err := os.Lstat(filepath.Join(g.Dir, filepath.FromSlash(path), ".git")); err == nil {
-			paths = append(paths, path)
+		tab := bytes.IndexByte(entry, '\t')
+		if tab < 2 {
+			continue
+		}
+		if refuseHidden {
+			tag := entry[0]
+			if tag == 'S' || (tag >= 'a' && tag <= 'z') {
+				p := string(entry[tab+1:])
+				return nil, refused("%s is marked skip-worktree or assume-unchanged, so its edits would not sync", filepath.Join(g.Dir, filepath.FromSlash(p))).
+					WithSuggestion("clear the marks with git update-index --no-skip-worktree --no-assume-unchanged")
+			}
+		}
+		// entry[2:tab] is "<mode> <oid> <stage>"; a conflicted gitlink is listed once per stage.
+		if !bytes.HasPrefix(entry[2:tab], []byte("160000 ")) {
+			continue
+		}
+		p := string(entry[tab+1:])
+		if slices.Contains(paths, p) {
+			continue
+		}
+		if _, err := os.Lstat(filepath.Join(g.Dir, filepath.FromSlash(p), ".git")); err == nil {
+			paths = append(paths, p)
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return nil, err
 		}
@@ -479,10 +544,26 @@ type SubBundle struct {
 func AnchorCommit(ctx context.Context, dir string) (string, int64) {
 	g := Git{Dir: dir}
 	var commit string
-	for _, ref := range defaultUpstreamRefs(ctx, g) {
+	seen := make([]string, 0, 3)
+	tryRef := func(ref string) bool {
+		if ref == "" || slices.Contains(seen, ref) {
+			return false
+		}
+		seen = append(seen, ref)
 		if mb, err := g.Run(ctx, "merge-base", "HEAD", ref); err == nil && ValidateSHA(mb) == nil {
 			commit = mb
-			break
+			return true
+		}
+		return false
+	}
+	if sym, err := g.Run(ctx, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"); err == nil && sym != "" {
+		tryRef(sym)
+	}
+	if commit == "" {
+		for _, cand := range []string{"refs/remotes/origin/main", "refs/remotes/origin/master"} {
+			if tryRef(cand) {
+				break
+			}
 		}
 	}
 	if commit == "" {
@@ -499,21 +580,6 @@ func AnchorCommit(ctx context.Context, dir string) (string, int64) {
 	}
 	ts, _ := strconv.ParseInt(strings.TrimSpace(tsStr), 10, 64)
 	return commit, ts
-}
-
-func defaultUpstreamRefs(ctx context.Context, g Git) []string {
-	var refs []string
-	if sym, err := g.Run(ctx, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"); err == nil && sym != "" {
-		refs = append(refs, sym)
-	}
-	for _, cand := range []string{"refs/remotes/origin/main", "refs/remotes/origin/master"} {
-		if !slices.Contains(refs, cand) {
-			if _, err := g.Run(ctx, "rev-parse", "--verify", "--quiet", cand); err == nil {
-				refs = append(refs, cand)
-			}
-		}
-	}
-	return refs
 }
 
 // BundleResult is what BundleForSync wrote to w.

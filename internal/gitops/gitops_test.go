@@ -1441,3 +1441,70 @@ func TestFetchSubPrerequisitesKeepsPartialCloneFiltered(t *testing.T) {
 		t.Fatalf("fetchSubPrerequisites downloaded unfiltered blob %s into partial-clone submodule", bigBlob)
 	}
 }
+
+func TestReadBlobsBatchFramingAndErrors(t *testing.T) {
+	dir := t.TempDir()
+	git(t, dir, "init", "-q")
+	git(t, dir, "config", "user.name", "t")
+	git(t, dir, "config", "user.email", "t@t")
+	want := []string{
+		"",                      // empty blob
+		"no-trailing-newline",   // no LF
+		"line1\nline2\n",        // normal multi-line
+		"bin\x00with\nnulls\xff", // binary + NUL + high bytes
+	}
+	names := []string{"empty", "nonl", "lines", "bin"}
+	for i, name := range names {
+		write(t, filepath.Join(dir, name), want[i])
+	}
+	git(t, dir, "add", ".")
+	git(t, dir, "commit", "-q", "-m", "blobs")
+
+	g := Git{Dir: dir}
+	oids := make([]string, len(names))
+	for i, name := range names {
+		oids[i] = git(t, dir, "rev-parse", "HEAD:"+name)
+	}
+
+	got, err := g.ReadBlobs(t.Context(), nil)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("ReadBlobs(nil) = %q, %v; want empty", got, err)
+	}
+	got, err = g.ReadBlobs(t.Context(), oids)
+	if err != nil {
+		t.Fatalf("ReadBlobs: %v", err)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("ReadBlobs len = %d, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("blob[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+
+	// Missing OID returns an error rather than silent empty content.
+	if _, err := g.ReadBlobs(t.Context(), []string{strings.Repeat("0", 40)}); err == nil {
+		t.Fatalf("ReadBlobs(missing) succeeded, want error")
+	}
+}
+
+func TestSnapshotRefusesHiddenEditsWithSpacesAndUnicode(t *testing.T) {
+	dir := t.TempDir()
+	git(t, dir, "init", "-q")
+	git(t, dir, "config", "user.name", "t")
+	git(t, dir, "config", "user.email", "t@t")
+	name := "dir with spaces/café file.txt"
+	write(t, filepath.Join(dir, name), "hello\n")
+	git(t, dir, "add", ".")
+	git(t, dir, "commit", "-q", "-m", "init")
+	git(t, dir, "update-index", "--skip-worktree", name)
+
+	_, err := Snapshot(t.Context(), dir)
+	if err == nil {
+		t.Fatalf("Snapshot succeeded with skip-worktree file, want refusal")
+	}
+	if !strings.Contains(err.Error(), filepath.FromSlash(name)) {
+		t.Fatalf("error %q should include unquoted path %q", err.Error(), filepath.FromSlash(name))
+	}
+}
