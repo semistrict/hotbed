@@ -696,6 +696,20 @@ export class ControllerDO extends DurableObject<ControllerEnv> {
 	}
 
 	private async ensureCladefsTenantId(isDefaultHint: boolean): Promise<bigint | null> {
+		if (this.ctrl.cladefsTenantId !== null) {
+			if (!this.env.TENANT_REGISTRY) {
+				return this.ctrl.cladefsTenantId;
+			}
+			if (this.ctrl.orgId) {
+				const recordedOrgKey = this.store.meta.get(CLADEFS_TENANT_ORG_KEY_META_KEY) ?? "";
+				if (
+					recordedOrgKey === this.ctrl.orgId ||
+					!(recordedOrgKey === "default" && this.ctrl.cladefsTenantId === 0n)
+				) {
+					return this.ctrl.cladefsTenantId;
+				}
+			}
+		}
 		const defaultOrgId = (this.env.DEFAULT_ORG_ID ?? "").trim();
 		const isDefault =
 			isDefaultHint ||

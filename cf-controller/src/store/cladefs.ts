@@ -53,11 +53,23 @@ export class CladefsStore {
 	private retireCandidatesCache: RetireCandidate[] | null = null;
 	/** Cached retired cladefsd incarnations to avoid per-heartbeat SQLite scans. */
 	private retiredIncarnationsCache: Array<{ incarnation: bigint; retiredAt: number }> | null = null;
+	/** Cached presence of legacy tenant 0 rows in `shared_bases`. */
+	private legacyTenantZeroCache: boolean | null = null;
 
 	constructor(
 		private readonly sql: SqlKernel,
 		private readonly meta: MetaStore,
-	) {}
+	) {
+		this.sql.onRollback(() => {
+			this.heldByNode.clear();
+			this.knownCells.clear();
+			this.retiredNodesReassigned = false;
+			this.orphanRetiresCache = null;
+			this.retireCandidatesCache = null;
+			this.retiredIncarnationsCache = null;
+			this.legacyTenantZeroCache = null;
+		});
+	}
 
 	/** Clears cached holder state for a retired node so its bases are reassigned on the next heartbeat. */
 	invalidateNode(nodeId: string): void {
@@ -247,6 +259,9 @@ export class CladefsStore {
 		});
 		this.heldByNode.set(nodeId, nextKeys);
 		this.retireCandidatesCache = null;
+		if (retired.length > 0 || recorded.length > 0) {
+			this.legacyTenantZeroCache = null;
+		}
 		return recorded;
 	}
 
@@ -318,6 +333,9 @@ export class CladefsStore {
 		this.knownCells.add(key);
 		this.heldByNode.get(nodeId)?.add(key);
 		this.retireCandidatesCache = null;
+		if (recorded !== undefined) {
+			this.legacyTenantZeroCache = null;
+		}
 		return recorded;
 	}
 
@@ -439,9 +457,11 @@ export class CladefsStore {
 	}
 
 	hasLegacyTenantZeroData(): boolean {
-		return (
-			this.sql.exec("SELECT 1 FROM shared_bases WHERE tenant = '0' LIMIT 1").toArray().length > 0
-		);
+		if (this.legacyTenantZeroCache !== null) return this.legacyTenantZeroCache;
+		const found =
+			this.sql.exec("SELECT 1 FROM shared_bases WHERE tenant = '0' LIMIT 1").toArray().length > 0;
+		this.legacyTenantZeroCache = found;
+		return found;
 	}
 
 	recordRetiredIncarnation(

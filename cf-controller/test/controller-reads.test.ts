@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { INTERNAL_AUTH_HEADER, INTERNAL_ORG_HEADER, type CallerIdentity } from "../src/auth.ts";
 import type { ControllerDO, ControllerEnv } from "../src/controller-do.ts";
 import type { BoardIdentity, BoardStore } from "../src/board/store.ts";
+import { LIVE_CLOUD_STATES } from "../src/store/cloud.ts";
 import type { ControllerStore } from "../src/store/index.ts";
 import { enumName } from "../src/enums.ts";
 import { create } from "@bufbuild/protobuf";
@@ -14,6 +15,8 @@ import {
 	BoardAuthorSchema,
 	CheckpointSchema,
 	CladefsCellSchema,
+	CloudNodeSchema,
+	CloudNodeState,
 	CloudflareCredentialSchema,
 	CommandSchema,
 	CommandState,
@@ -1864,19 +1867,175 @@ describe("ControllerDO SQLite writes", () => {
 		expect(idle.due).toEqual([]);
 		expect(idle.pending).toBe(false);
 
-		// End-to-end steady-state GetSnapshot executes ZERO SQLite reads across
-		// all snapshot data tables (board, projects, sessions, workspaces,
-		// schedules, node_state, history, placements, questions, reviews,
-		// memories, daemon_logs).
-		await snapshotRowsRead(stub); // warm snapshot caches
+		// End-to-end steady-state GetSnapshot executes literally ZERO SQLite reads
+		// across the entire ControllerDO (auth/tenant checks, snapshot data tables,
+		// and maintenance alarm checks included).
+		await snapshotRowsRead(stub); // warm snapshot + alarm + tenant caches
 		const secondSnapshot = await snapshotRowsRead(stub);
-		const snapshotDataReads = [...secondSnapshot.entries()].filter(
-			([q, n]) =>
-				n > 0 &&
-				/\b(board_messages|projects|sessions|workspaces|node_state|history|placements|schedules|schedule_runs|questions|reviews|memories|daemon_logs)\b/i.test(
-					q,
-				),
+		const allSnapshotReads = [...secondSnapshot.entries()].filter(([, n]) => n > 0);
+		expect(allSnapshotReads).toEqual([]);
+	});
+
+	it("caches MetaStore, CloudStore live nodes, CladefsStore legacy tenant check, and CIStore active-work probes with rollback safety", async () => {
+		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName(
+			`infra-store-caches-${crypto.randomUUID()}`,
 		);
-		expect(snapshotDataReads).toEqual([]);
+		const now = 1_800_000_000_000;
+		const stamp = create(StampSchema, { at: BigInt(now), host: "h" });
+
+		await runInDurableObject(stub, (instance: ControllerDO) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			store.meta.set("custom_key", "v1");
+			store.cloud.add(
+				create(CloudNodeSchema, {
+					hostname: "cloud-1",
+					state: CloudNodeState.READY,
+					nodeId: "node-cloud-1",
+					created: stamp,
+				}),
+				"join-1",
+			);
+			store.ci.insertRun({
+				id: "run-done",
+				project: "proj-ci",
+				workflowName: "CI",
+				workflowYaml: "",
+				status: "completed",
+				createdAt: now,
+			});
+			store.ci.upsertWorkflow({
+				id: "wf-1",
+				project: "proj-ci",
+				name: "nightly",
+				workflowName: "Nightly",
+				workflowYaml: "",
+				paused: 0,
+				nextAt: now + 60_000,
+				createdAt: now,
+				updatedAt: now,
+			});
+			store.ci.saveStatusReport({
+				scope: "scope-1",
+				runId: "run-done",
+				createdAt: now,
+				dueAt: now + 30_000,
+				sent: "[]",
+				failures: 0,
+			});
+			// Warm caches once.
+			expect(store.meta.get("custom_key")).toBe("v1");
+			expect(store.meta.get("missing_key")).toBeNull();
+			expect(store.cloud.hasLive()).toBe(true);
+			expect(store.cloud.list(LIVE_CLOUD_STATES)).toHaveLength(1);
+			expect(store.cladefs.hasLegacyTenantZeroData()).toBe(false);
+			expect(store.ci.hasActiveWork()).toBe(true);
+			expect(store.ci.activeRuns()).toEqual([]);
+			expect(store.ci.dueWorkflows(now)).toEqual([]);
+			expect(store.ci.dueStatusReports(now)).toEqual([]);
+		});
+
+		// Steady-state calls read ZERO SQLite rows and preserve clone isolation.
+		const steady = await rowsReadBy(stub, (store) => {
+			const val = store.meta.get("custom_key");
+			const missing = store.meta.get("missing_key");
+			const hasLive = store.cloud.hasLive();
+			const liveNodes = store.cloud.list(LIVE_CLOUD_STATES);
+			liveNodes[0].nodeId = "mutated";
+			const readyNodes = store.cloud.list([CloudNodeState.READY]);
+			const legacyTenant = store.cladefs.hasLegacyTenantZeroData();
+			const hasActiveCI = store.ci.hasActiveWork();
+			const activeRuns = store.ci.activeRuns();
+			const dueWfs = store.ci.dueWorkflows(now + 10_000);
+			const dueReports = store.ci.dueStatusReports(now + 10_000);
+			return {
+				val,
+				missing,
+				hasLive,
+				readyNodeId: readyNodes[0]?.nodeId,
+				legacyTenant,
+				hasActiveCI,
+				activeRuns: activeRuns.length,
+				dueWfs: dueWfs.length,
+				dueReports: dueReports.length,
+			};
+		});
+		expect(steady.rowsRead).toBe(0);
+		expect(steady.result).toEqual({
+			val: "v1",
+			missing: null,
+			hasLive: true,
+			readyNodeId: "node-cloud-1",
+			legacyTenant: false,
+			hasActiveCI: true,
+			activeRuns: 0,
+			dueWfs: 0,
+			dueReports: 0,
+		});
+
+		// Rolled-back writes must not poison caches; committed writes invalidate immediately.
+		await runInDurableObject(stub, (instance: ControllerDO) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			expect(() =>
+				store.kernel.tx(() => {
+					store.meta.set("custom_key", "rolled-back");
+					store.cloud.save(
+						create(CloudNodeSchema, {
+							hostname: "cloud-1",
+							state: CloudNodeState.DESTROYED,
+							nodeId: "node-cloud-1",
+							created: stamp,
+						}),
+					);
+					store.ci.updateWorkflow("wf-1", { paused: 1 });
+					throw new Error("rollback");
+				}),
+			).toThrow("rollback");
+			expect(store.meta.get("custom_key")).toBe("v1");
+			expect(store.cloud.hasLive()).toBe(true);
+			expect(store.ci.dueWorkflows(now + 60_000)).toHaveLength(1);
+			expect(store.ci.dueStatusReports(now + 30_000)).toEqual(["scope-1"]);
+
+			// Committed mutations clear active state and update legacy tenant flag.
+			store.meta.delete("custom_key");
+			expect(store.meta.get("custom_key")).toBeNull();
+			store.cloud.save(
+				create(CloudNodeSchema, {
+					hostname: "cloud-1",
+					state: CloudNodeState.DESTROYED,
+					nodeId: "node-cloud-1",
+					created: stamp,
+				}),
+			);
+			expect(store.cloud.hasLive()).toBe(false);
+			expect(store.cloud.list(LIVE_CLOUD_STATES)).toEqual([]);
+
+			store.ci.updateWorkflow("wf-1", { paused: 1 });
+			store.ci.saveStatusReport({
+				scope: "scope-1",
+				runId: "run-done",
+				createdAt: now,
+				dueAt: 0,
+				sent: "[]",
+				failures: 0,
+			});
+			expect(store.ci.hasActiveWork()).toBe(false);
+
+			store.cladefs.recordCapturedBase(
+				"node-1",
+				"amd64",
+				create(SharedBaseSchema, {
+					cell: create(CladefsCellSchema, {
+						tenant: 0n,
+						cell: 42n,
+						version: 1n,
+						project: "proj-ci",
+						arch: "amd64",
+						runtime: "vm",
+					}),
+				}),
+				now,
+			);
+			expect(store.cladefs.hasLegacyTenantZeroData()).toBe(true);
+		});
 	});
 });

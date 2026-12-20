@@ -35,7 +35,22 @@ export interface CIJobOverrides {
 }
 
 export class CIStore {
-	constructor(private readonly sql: SqlKernel) {}
+	/**
+	 * Cached active-work indicators so `ensureAlarm()`, `tickCI()`, and
+	 * `resumeStatusReports()` execute zero SQLite reads when idle or between
+	 * scheduled due timestamps.
+	 */
+	private hasRunningRunCache: boolean | null = null;
+	private earliestWorkflowNextAtCache: number | null | undefined = undefined;
+	private earliestDueReportCache: number | null | undefined = undefined;
+
+	constructor(private readonly sql: SqlKernel) {
+		this.sql.onRollback(() => {
+			this.hasRunningRunCache = null;
+			this.earliestWorkflowNextAtCache = undefined;
+			this.earliestDueReportCache = undefined;
+		});
+	}
 
 	// Live completions, a run just adopted by a PR, or a bounded replay on reconnect.
 	// Only T3 knows which of these project threads actually owns the PR.
@@ -120,17 +135,33 @@ export class CIStore {
 	}
 
 	saveStatusReport(report: CIStatusReport): void {
-		this.sql.db
-			.insert(ciStatusReports)
-			.values(report)
-			.onConflictDoUpdate({
-				target: ciStatusReports.scope,
-				set: report,
-			})
-			.run();
+		try {
+			this.sql.db
+				.insert(ciStatusReports)
+				.values(report)
+				.onConflictDoUpdate({
+					target: ciStatusReports.scope,
+					set: report,
+				})
+				.run();
+		} finally {
+			this.earliestDueReportCache = undefined;
+		}
+	}
+
+	private earliestDueStatusReportMs(): number | null {
+		if (this.earliestDueReportCache !== undefined) return this.earliestDueReportCache;
+		const row = this.sql.first(
+			"SELECT due_at FROM ci_status_reports INDEXED BY ci_status_reports_due WHERE due_at > 0 ORDER BY due_at ASC LIMIT 1",
+		);
+		const dueAt = row !== undefined ? num(row.due_at) : null;
+		this.earliestDueReportCache = dueAt;
+		return dueAt;
 	}
 
 	dueStatusReports(now: number): string[] {
+		const earliest = this.earliestDueStatusReportMs();
+		if (earliest === null || now < earliest) return [];
 		return this.sql
 			.rows(
 				"SELECT scope FROM ci_status_reports INDEXED BY ci_status_reports_due WHERE due_at > 0 AND due_at <= ? ORDER BY due_at LIMIT 16",
@@ -140,11 +171,21 @@ export class CIStore {
 	}
 
 	insertRun(row: typeof ciRuns.$inferInsert): void {
-		this.sql.db.insert(ciRuns).values(row).run();
+		try {
+			this.sql.db.insert(ciRuns).values(row).run();
+		} finally {
+			this.hasRunningRunCache = null;
+		}
 	}
 
 	updateRun(id: string, patch: Partial<typeof ciRuns.$inferInsert>): void {
-		this.sql.db.update(ciRuns).set(patch).where(eq(ciRuns.id, id)).run();
+		try {
+			this.sql.db.update(ciRuns).set(patch).where(eq(ciRuns.id, id)).run();
+		} finally {
+			if ("status" in patch) {
+				this.hasRunningRunCache = null;
+			}
+		}
 	}
 
 	getRun(id: string): CIRunRow {
@@ -177,8 +218,24 @@ export class CIStore {
 		return this.sql.db.select().from(ciRuns).orderBy(desc(ciRuns.createdAt)).limit(cap).all();
 	}
 
+	private hasRunningRun(): boolean {
+		if (this.hasRunningRunCache !== null) return this.hasRunningRunCache;
+		const running = this.sql.db
+			.select({ id: ciRuns.id })
+			.from(ciRuns)
+			.where(eq(ciRuns.status, "running"))
+			.limit(1)
+			.get();
+		const hasRunning = running !== undefined;
+		this.hasRunningRunCache = hasRunning;
+		return hasRunning;
+	}
+
 	activeRuns(): CIRunRow[] {
-		return this.sql.db.select().from(ciRuns).where(eq(ciRuns.status, "running")).all();
+		if (this.hasRunningRunCache === false) return [];
+		const rows = this.sql.db.select().from(ciRuns).where(eq(ciRuns.status, "running")).all();
+		this.hasRunningRunCache = rows.length > 0;
+		return rows;
 	}
 
 	upsertJob(row: typeof ciJobs.$inferInsert): void {
@@ -539,33 +596,37 @@ export class CIStore {
 	}
 
 	upsertWorkflow(row: typeof ciWorkflows.$inferInsert): void {
-		this.sql.db
-			.insert(ciWorkflows)
-			.values(row)
-			.onConflictDoUpdate({
-				target: ciWorkflows.id,
-				set: {
-					repo: row.repo,
-					workflowName: row.workflowName,
-					workflowFile: row.workflowFile,
-					workflowYaml: row.workflowYaml,
-					defaultRef: row.defaultRef,
-					pushBranchesJson: row.pushBranchesJson,
-					pushTagsJson: row.pushTagsJson,
-					pullRequest: row.pullRequest,
-					cronsJson: row.cronsJson,
-					workflowDispatch: row.workflowDispatch,
-					paused: row.paused,
-					keepOnFail: row.keepOnFail,
-					jobCount: row.jobCount,
-					matrixJobCount: row.matrixJobCount,
-					jobKeysJson: row.jobKeysJson,
-					excludeJobsJson: row.excludeJobsJson,
-					nextAt: row.nextAt,
-					updatedAt: row.updatedAt,
-				},
-			})
-			.run();
+		try {
+			this.sql.db
+				.insert(ciWorkflows)
+				.values(row)
+				.onConflictDoUpdate({
+					target: ciWorkflows.id,
+					set: {
+						repo: row.repo,
+						workflowName: row.workflowName,
+						workflowFile: row.workflowFile,
+						workflowYaml: row.workflowYaml,
+						defaultRef: row.defaultRef,
+						pushBranchesJson: row.pushBranchesJson,
+						pushTagsJson: row.pushTagsJson,
+						pullRequest: row.pullRequest,
+						cronsJson: row.cronsJson,
+						workflowDispatch: row.workflowDispatch,
+						paused: row.paused,
+						keepOnFail: row.keepOnFail,
+						jobCount: row.jobCount,
+						matrixJobCount: row.matrixJobCount,
+						jobKeysJson: row.jobKeysJson,
+						excludeJobsJson: row.excludeJobsJson,
+						nextAt: row.nextAt,
+						updatedAt: row.updatedAt,
+					},
+				})
+				.run();
+		} finally {
+			this.earliestWorkflowNextAtCache = undefined;
+		}
 	}
 
 	getWorkflow(project: string, name: string): CIWorkflowRow {
@@ -606,14 +667,30 @@ export class CIStore {
 	deleteWorkflow(project: string, name: string): boolean {
 		const existing = this.tryGetWorkflow(project, name);
 		if (!existing) return false;
-		this.sql.db
-			.delete(ciWorkflows)
-			.where(and(eq(ciWorkflows.project, project), eq(ciWorkflows.name, name)))
-			.run();
+		try {
+			this.sql.db
+				.delete(ciWorkflows)
+				.where(and(eq(ciWorkflows.project, project), eq(ciWorkflows.name, name)))
+				.run();
+		} finally {
+			this.earliestWorkflowNextAtCache = undefined;
+		}
 		return true;
 	}
 
+	private earliestDueWorkflowMs(): number | null {
+		if (this.earliestWorkflowNextAtCache !== undefined) return this.earliestWorkflowNextAtCache;
+		const row = this.sql.first(
+			"SELECT next_at FROM ci_workflows INDEXED BY ci_workflows_next WHERE paused = 0 AND next_at > 0 ORDER BY next_at ASC LIMIT 1",
+		);
+		const nextAt = row !== undefined ? num(row.next_at) : null;
+		this.earliestWorkflowNextAtCache = nextAt;
+		return nextAt;
+	}
+
 	dueWorkflows(nowMs: number): CIWorkflowRow[] {
+		const earliest = this.earliestDueWorkflowMs();
+		if (earliest === null || nowMs < earliest) return [];
 		return this.sql.db
 			.select()
 			.from(ciWorkflows)
@@ -624,7 +701,13 @@ export class CIStore {
 	}
 
 	updateWorkflow(id: string, patch: Partial<typeof ciWorkflows.$inferInsert>): void {
-		this.sql.db.update(ciWorkflows).set(patch).where(eq(ciWorkflows.id, id)).run();
+		try {
+			this.sql.db.update(ciWorkflows).set(patch).where(eq(ciWorkflows.id, id)).run();
+		} finally {
+			if ("paused" in patch || "nextAt" in patch) {
+				this.earliestWorkflowNextAtCache = undefined;
+			}
+		}
 	}
 
 	findRunByDeliveryId(deliveryId: string): CIRunRow | undefined {
@@ -771,19 +854,10 @@ export class CIStore {
 	}
 
 	hasActiveWork(): boolean {
-		const running = this.sql.db
-			.select({ id: ciRuns.id })
-			.from(ciRuns)
-			.where(eq(ciRuns.status, "running"))
-			.limit(1)
-			.get();
-		if (running !== undefined) return true;
-		const scheduled = this.sql.db
-			.select({ id: ciWorkflows.id })
-			.from(ciWorkflows)
-			.where(and(eq(ciWorkflows.paused, 0), gt(ciWorkflows.nextAt, 0)))
-			.limit(1)
-			.get();
-		return scheduled !== undefined || this.dueStatusReports(Number.MAX_SAFE_INTEGER).length > 0;
+		return (
+			this.hasRunningRun() ||
+			this.earliestDueWorkflowMs() !== null ||
+			this.earliestDueStatusReportMs() !== null
+		);
 	}
 }

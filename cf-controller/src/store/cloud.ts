@@ -1,3 +1,4 @@
+import { clone } from "@bufbuild/protobuf";
 import { CloudNodeSchema, CloudNodeState, type CloudNode } from "../gen/hotbed/v1/hotbed_pb.ts";
 import { ErrorCode, hotbedError } from "../errors.ts";
 import { num, str } from "../sql-values.ts";
@@ -12,6 +13,8 @@ export const LIVE_CLOUD_STATES = [
 	CloudNodeState.DESTROYING,
 	CloudNodeState.FAILED,
 ] as const;
+
+const LIVE_CLOUD_STATE_SET = new Set<CloudNodeState>(LIVE_CLOUD_STATES);
 
 function stateName(st: CloudNodeState): string {
 	return CloudNodeState[st].toLowerCase();
@@ -32,30 +35,49 @@ export class CloudStore {
 	 * (clusterCladefsStore reading cladefsd-env and cladefs-master-key).
 	 */
 	private secretsCache: Map<string, CloudSecretRow> | null = null;
+	/**
+	 * In-memory cache of live cloud nodes (ordered by created_at DESC).
+	 * Avoids 6-state `IN (...)` index probes on every `ensureAlarm()` and
+	 * maintenance `reconcile()` pass.
+	 */
+	private liveCache: CloudNode[] | null = null;
 
-	constructor(private readonly sql: SqlKernel) {}
+	constructor(private readonly sql: SqlKernel) {
+		this.sql.onRollback(() => {
+			this.secretsCache = null;
+			this.liveCache = null;
+		});
+	}
 
 	/** Adds a new cloud node; its host name is unique. */
 	add(n: CloudNode, joinTokenId: string): void {
-		this.sql.exec(
-			"INSERT INTO cloud_nodes (hostname, state, join_token_id, node_id, created_at, doc) VALUES (?, ?, ?, ?, ?, ?)",
-			n.hostname,
-			stateName(n.state),
-			joinTokenId,
-			n.nodeId,
-			Number(n.created?.at ?? 0n),
-			marshal(CloudNodeSchema, n),
-		);
+		try {
+			this.sql.exec(
+				"INSERT INTO cloud_nodes (hostname, state, join_token_id, node_id, created_at, doc) VALUES (?, ?, ?, ?, ?, ?)",
+				n.hostname,
+				stateName(n.state),
+				joinTokenId,
+				n.nodeId,
+				Number(n.created?.at ?? 0n),
+				marshal(CloudNodeSchema, n),
+			);
+		} finally {
+			this.liveCache = null;
+		}
 	}
 
 	save(n: CloudNode): void {
-		this.sql.exec(
-			"UPDATE cloud_nodes SET state = ?, node_id = ?, doc = ? WHERE hostname = ?",
-			stateName(n.state),
-			n.nodeId,
-			marshal(CloudNodeSchema, n),
-			n.hostname,
-		);
+		try {
+			this.sql.exec(
+				"UPDATE cloud_nodes SET state = ?, node_id = ?, doc = ? WHERE hostname = ?",
+				stateName(n.state),
+				n.nodeId,
+				marshal(CloudNodeSchema, n),
+				n.hostname,
+			);
+		} finally {
+			this.liveCache = null;
+		}
 	}
 
 	tryGet(hostname: string): CloudNode | null {
@@ -90,8 +112,30 @@ export class CloudStore {
 		return rows.length > 0 ? str(rows[0].join_token_id) : "";
 	}
 
+	private loadLive(): CloudNode[] {
+		if (this.liveCache !== null) return this.liveCache;
+		const names = LIVE_CLOUD_STATES.map(stateName);
+		const rows = this.sql
+			.exec(
+				`SELECT doc FROM cloud_nodes WHERE state IN (${names.map(() => "?").join(", ")}) ORDER BY created_at DESC`,
+				...names,
+			)
+			.toArray();
+		const nodes = rows.map((r) => unmarshal(CloudNodeSchema, str(r.doc)));
+		this.liveCache = nodes;
+		return nodes;
+	}
+
 	/** Cloud nodes in these states (all, when none are named), newest first. */
 	list(states: readonly CloudNodeState[] = []): CloudNode[] {
+		if (states.length > 0 && states.every((s) => LIVE_CLOUD_STATE_SET.has(s))) {
+			const live = this.loadLive();
+			if (states === LIVE_CLOUD_STATES) {
+				return live.map((n) => clone(CloudNodeSchema, n));
+			}
+			const wanted = new Set(states);
+			return live.filter((n) => wanted.has(n.state)).map((n) => clone(CloudNodeSchema, n));
+		}
 		const names = states.map(stateName);
 		const rows =
 			names.length === 0
@@ -106,15 +150,7 @@ export class CloudStore {
 	}
 
 	hasLive(): boolean {
-		const names = LIVE_CLOUD_STATES.map(stateName);
-		return (
-			this.sql
-				.exec(
-					`SELECT 1 FROM cloud_nodes WHERE state IN (${names.map(() => "?").join(", ")}) LIMIT 1`,
-					...names,
-				)
-				.toArray().length > 0
-		);
+		return this.loadLive().length > 0;
 	}
 
 	/** Forgets destroyed cloud nodes deleted (not ordered) before cutoffMs. */

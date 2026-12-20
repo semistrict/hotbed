@@ -2,29 +2,71 @@ import { eq } from "drizzle-orm";
 import * as dbSchema from "../db/schema.ts";
 import type { SqlKernel } from "./kernel.ts";
 
+/**
+ * Ephemeral CLI auth handoff / device-flow keys are unbounded and pruned on a
+ * timer; keep them out of the long-lived in-memory cache.
+ */
+function isCacheableMetaKey(key: string): boolean {
+	return !(
+		key.startsWith("cli_handoff:") ||
+		key.startsWith("cli_device:") ||
+		key.startsWith("cli_device_code:")
+	);
+}
+
 /** kv_meta: the controller's own settings and one-off markers, by key. */
 export class MetaStore {
-	constructor(private readonly sql: SqlKernel) {}
+	private readonly cache = new Map<string, string | null>();
+
+	constructor(private readonly sql: SqlKernel) {
+		this.sql.onRollback(() => {
+			this.cache.clear();
+		});
+	}
 
 	get(key: string): string | null {
+		if (isCacheableMetaKey(key)) {
+			const cached = this.cache.get(key);
+			if (cached !== undefined) return cached;
+		}
 		const row = this.sql.db
 			.select({ value: dbSchema.kvMeta.value })
 			.from(dbSchema.kvMeta)
 			.where(eq(dbSchema.kvMeta.key, key))
 			.get();
-		return row?.value ?? null;
+		const value = row?.value ?? null;
+		if (isCacheableMetaKey(key)) {
+			this.cache.set(key, value);
+		}
+		return value;
 	}
 
 	set(key: string, value: string): void {
-		this.sql.db
-			.insert(dbSchema.kvMeta)
-			.values({ key, value })
-			.onConflictDoUpdate({ target: dbSchema.kvMeta.key, set: { value } })
-			.run();
+		try {
+			this.sql.db
+				.insert(dbSchema.kvMeta)
+				.values({ key, value })
+				.onConflictDoUpdate({ target: dbSchema.kvMeta.key, set: { value } })
+				.run();
+			if (isCacheableMetaKey(key)) {
+				this.cache.set(key, value);
+			}
+		} catch (err) {
+			this.cache.delete(key);
+			throw err;
+		}
 	}
 
 	delete(key: string): void {
-		this.sql.db.delete(dbSchema.kvMeta).where(eq(dbSchema.kvMeta.key, key)).run();
+		try {
+			this.sql.db.delete(dbSchema.kvMeta).where(eq(dbSchema.kvMeta.key, key)).run();
+			if (isCacheableMetaKey(key)) {
+				this.cache.set(key, null);
+			}
+		} catch (err) {
+			this.cache.delete(key);
+			throw err;
+		}
 	}
 
 	prune(nowMs: number): void {
