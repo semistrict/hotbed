@@ -152,9 +152,7 @@ func (m *Manager) KillMigratedVM(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	freeCtx, freeCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	m.vmm.Free(freeCtx, inst.machine(), inst.booted())
-	freeCancel()
+	m.freeVM(ctx, inst.machine(), inst.booted())
 	_ = os.RemoveAll(inst.Dir)
 	return nil
 }
@@ -216,9 +214,7 @@ func (m *Manager) RestoreMigratedVM(ctx context.Context, spec RestoreSpec) (*Ins
 		return nil, fmt.Errorf("vm: create dir %s: %w", mach.Dir, err)
 	}
 	cleanupOnErr := func(b Booted) {
-		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		m.vmm.Free(cctx, mach, b)
-		cancel()
+		m.freeVM(ctx, mach, b)
 		m.releaseCID(spec.ID, cid)
 		_ = os.RemoveAll(mach.Dir)
 	}

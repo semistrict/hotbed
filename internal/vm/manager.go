@@ -366,9 +366,7 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Instance, error)
 		return nil, fmt.Errorf("vm: create dir %s: %w", mach.Dir, err)
 	}
 	cleanupOnErr := func(b Booted) {
-		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		m.vmm.Free(cctx, mach, b)
-		cancel()
+		m.freeVM(ctx, mach, b)
 		m.releaseCID(spec.ID, cid)
 		_ = os.RemoveAll(mach.Dir)
 	}
@@ -715,7 +713,7 @@ func (m *Manager) Reconnect(ctx context.Context) (int, error) {
 		if err != nil {
 			// Only remove a corrupt/incomplete dir if its unit is confirmed dead.
 			if st, serr := m.vmm.Status(ctx, unitName(id)); serr == nil && !st.Alive() {
-				m.vmm.Free(ctx, Machine{ID: id, Unit: unitName(id), Dir: vmDir}, Booted{})
+				m.freeVM(ctx, Machine{ID: id, Unit: unitName(id), Dir: vmDir}, Booted{})
 				_ = os.RemoveAll(vmDir)
 			}
 			continue
@@ -734,7 +732,7 @@ func (m *Manager) Reconnect(ctx context.Context) (int, error) {
 					continue
 				}
 			}
-			m.vmm.Free(ctx, mach, booted)
+			m.freeVM(ctx, mach, booted)
 			_ = os.RemoveAll(vmDir)
 			slog.Info("vm reconnect: reaped leftover provisioning VM", "vm", meta.ID, "unit", meta.UnitName)
 			continue
@@ -751,7 +749,7 @@ func (m *Manager) Reconnect(ctx context.Context) (int, error) {
 				slog.Warn("vm reconnect: finish stopping deactivating VM failed", "vm", meta.ID, "err", stopErr)
 				continue
 			}
-			m.vmm.Free(ctx, mach, booted)
+			m.freeVM(ctx, mach, booted)
 			_ = os.RemoveAll(vmDir)
 			continue
 		}
@@ -759,7 +757,7 @@ func (m *Manager) Reconnect(ctx context.Context) (int, error) {
 			if st.DiedAbnormally() {
 				m.preserveCrashedLogs(meta.ID, meta.UnitName, vmDir, st, "dead on reconnect", nil)
 			}
-			m.vmm.Free(ctx, mach, booted)
+			m.freeVM(ctx, mach, booted)
 			_ = os.RemoveAll(vmDir)
 			continue
 		}
@@ -1041,13 +1039,22 @@ func (m *Manager) StopWithOptions(ctx context.Context, id string, opts StopOptio
 	if inst.progress != nil {
 		_ = inst.progress.Close()
 	}
-	m.vmm.Free(stopCtx, inst.machine(), inst.booted())
+	m.freeVM(ctx, inst.machine(), inst.booted())
 	m.releaseCID(inst.ID, inst.GuestCID)
 	_ = os.RemoveAll(inst.Dir)
 	if syncErr != nil {
 		return fmt.Errorf("vm %s: %w", id, syncErr)
 	}
 	return nil
+}
+
+// freeVM releases driver resources (such as ephemeral cladefs memory cells)
+// with a fresh, uncancelled deleteMemCellTimeout budget so a slow VM stop or
+// cancelled caller context never starves cell cleanup.
+func (m *Manager) freeVM(ctx context.Context, mach Machine, b Booted) {
+	freeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deleteMemCellTimeout)
+	defer cancel()
+	m.vmm.Free(freeCtx, mach, b)
 }
 
 // EnsureNotRunning verifies no live VM or in-flight launch or stop holds
@@ -1168,8 +1175,8 @@ func (m *Manager) ReconcileOrphans(ctx context.Context, ownedIDs map[string]bool
 			if metaErr == nil {
 				booted = meta.booted()
 			}
-			m.vmm.Free(stopCtx, Machine{ID: id, Unit: unitName(id), Dir: vmDir}, booted)
 			cancel()
+			m.freeVM(ctx, Machine{ID: id, Unit: unitName(id), Dir: vmDir}, booted)
 			_ = os.RemoveAll(vmDir)
 		}
 

@@ -37,6 +37,7 @@ type fakeVMM struct {
 	onBoot       func(m Machine, spec LaunchSpec, cfg Config) error
 	onStop       func(ctx context.Context, unit string) error
 	onKill       func(ctx context.Context, unit string) error
+	onFree       func(ctx context.Context, m Machine, b Booted)
 	stopCalls    []string
 	killCalls    []string
 	canKill      bool
@@ -162,8 +163,15 @@ func (f *fakeVMM) List(_ context.Context, _ string) ([]string, error) {
 	return out, nil
 }
 
-func (f *fakeVMM) Adopt(Machine, Booted)                 {}
-func (f *fakeVMM) Free(context.Context, Machine, Booted) {}
+func (f *fakeVMM) Adopt(Machine, Booted) {}
+func (f *fakeVMM) Free(ctx context.Context, m Machine, b Booted) {
+	f.mu.Lock()
+	onFree := f.onFree
+	f.mu.Unlock()
+	if onFree != nil {
+		onFree(ctx, m, b)
+	}
+}
 func (f *fakeVMM) Sweep(context.Context, map[string]bool) {
 }
 
@@ -1620,4 +1628,106 @@ func TestBootMemoryAcrossSyncAndAdmission(t *testing.T) {
 	if _, err := m.Start(t.Context(), LaunchSpec{ID: "oversized", CellHostPath: "0/11", MemMiB: 4097}); err == nil || !strings.Contains(err.Error(), "budget") {
 		t.Fatalf("impossible boot must fail immediately: %v", err)
 	}
+}
+
+// TestManagerFreeGetsFreshDeadlineAfterSlowStop guards against Stop and
+// ReconcileOrphans passing forceStopUnit's expired stopCtx into vmm.Free(),
+// which previously starved DeleteMemoryCell with context deadline exceeded when
+// vmm.Stop hung until stopCtx expired and forceStopUnit escalated to Kill.
+func TestManagerFreeGetsFreshDeadlineAfterSlowStop(t *testing.T) {
+	t.Parallel()
+	runDir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		vmm := newFakeVMM()
+		vmm.canKill = true
+		var mu sync.Mutex
+		var freeRem []time.Duration
+		var freeErrs []error
+
+		vmm.onStop = func(stopCtx context.Context, _ string) error {
+			// Hang until stopCtx expires so forceStopUnit escalates to Kill on
+			// a fresh context and returns nil with stopCtx already expired.
+			<-stopCtx.Done()
+			return stopCtx.Err()
+		}
+		vmm.onFree = func(ctx context.Context, _ Machine, _ Booted) {
+			dl, ok := ctx.Deadline()
+			var rem time.Duration
+			if ok {
+				rem = time.Until(dl)
+			}
+			mu.Lock()
+			freeRem = append(freeRem, rem)
+			freeErrs = append(freeErrs, ctx.Err())
+			mu.Unlock()
+		}
+
+		mgr, err := NewManager(Config{
+			RunDir:          runDir,
+			DisableNetwork:  true,
+			BootTimeout:     5 * time.Second,
+			ShutdownTimeout: 50 * time.Millisecond,
+		}, WithVMM(vmm))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Tracked Stop with a cancelled caller ctx and an expired stopCtx after Kill escalation.
+		trackedDir := filepath.Join(runDir, "ws-slow-stop")
+		if err := os.MkdirAll(trackedDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		mgr.mu.Lock()
+		mgr.instances["ws-slow-stop"] = &Instance{
+			ID:         "ws-slow-stop",
+			UnitName:   unitName("ws-slow-stop"),
+			Dir:        trackedDir,
+			MemoryCell: "0/20",
+		}
+		mgr.mu.Unlock()
+		vmm.mu.Lock()
+		vmm.running[unitName("ws-slow-stop")] = true
+		vmm.mu.Unlock()
+
+		cancelledCtx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if err := mgr.Stop(cancelledCtx, "ws-slow-stop", false); err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+
+		// 2. Untracked orphan reap with an expired stopCtx after Kill escalation.
+		orphanDir := filepath.Join(runDir, "ws-orphan")
+		if err := os.MkdirAll(orphanDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeMeta(orphanDir, vmMeta{
+			ID:         "ws-orphan",
+			UnitName:   unitName("ws-orphan"),
+			MemoryCell: "0/99",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		vmm.mu.Lock()
+		vmm.running[unitName("ws-orphan")] = true
+		vmm.mu.Unlock()
+
+		reaped, _ := mgr.ReconcileOrphans(cancelledCtx, map[string]bool{})
+		if !slices.Equal(reaped, []string{"ws-orphan"}) {
+			t.Fatalf("ReconcileOrphans reaped = %v, want [ws-orphan]", reaped)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(freeRem) != 2 {
+			t.Fatalf("Free calls = %d, want 2", len(freeRem))
+		}
+		for i, rem := range freeRem {
+			if freeErrs[i] != nil {
+				t.Errorf("Free call %d got cancelled/expired ctx: %v", i, freeErrs[i])
+			}
+			if rem < deleteMemCellTimeout/2 {
+				t.Errorf("Free call %d remaining deadline = %v, want >= %v (fresh budget)", i, rem, deleteMemCellTimeout/2)
+			}
+		}
+	})
 }

@@ -76,7 +76,7 @@ const memoryBackendConnectDeadline = 5 * time.Minute
 var (
 	startCellBusyTimeout        = 15 * time.Second
 	startCellBusyInitialBackoff = 100 * time.Millisecond
-	deleteMemCellTimeout        = 10 * time.Second
+	deleteMemCellTimeout        = 15 * time.Second
 	deleteMemCellInitialBackoff = 50 * time.Millisecond
 )
 
@@ -248,7 +248,7 @@ func (d *Machined) Boot(ctx context.Context, m Machine, spec LaunchSpec, cfg Con
 		wakeAndRemoveMemorySock(memSock)
 		memSock = ""
 		if memCell != "" {
-			cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deleteMemCellTimeout)
 			d.deleteMemoryCell(cctx, m.ID, memCell)
 			cancel()
 		}
@@ -798,7 +798,7 @@ func (d *Machined) RestoreMigrated(ctx context.Context, m Machine, spec RestoreS
 		}
 		wakeAndRemoveMemorySock(memSock)
 		if memCell != "" {
-			cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deleteMemCellTimeout)
 			d.deleteMemoryCell(cctx, m.ID, memCell)
 			cancel()
 		}
