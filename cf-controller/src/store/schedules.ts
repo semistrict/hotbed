@@ -86,6 +86,15 @@ export class ScheduleStore {
 	}
 
 	get(name: string): ScheduledCommand {
+		if (this.listAllCache !== null) {
+			const found = this.listAllCache.find((sc) => sc.name === name);
+			if (!found) {
+				throw hotbedError(ErrorCode.NotFound, `no scheduled command ${name}`).withSuggestion(
+					"hotbed schedule ls",
+				);
+			}
+			return clone(ScheduledCommandSchema, found);
+		}
 		const rows = this.sql
 			.exec(
 				"SELECT s.doc, s.next_at, p.name AS project FROM schedules s JOIN projects p ON p.id = s.project_id WHERE s.name = ?",
@@ -206,18 +215,7 @@ export class ScheduleStore {
 		return runRow(rows[0]);
 	}
 
-	liveRun(schedule: string): ScheduledRun | null {
-		const rows = this.sql
-			.exec(
-				"SELECT id, doc FROM schedule_runs WHERE schedule = ? AND ended_at IS NULL ORDER BY id DESC LIMIT 1",
-				schedule,
-			)
-			.toArray();
-		if (rows.length === 0) return null;
-		return runRow(rows[0]);
-	}
-
-	allLiveRuns(): ScheduledRun[] {
+	private ensureAllLiveRuns(): ScheduledRun[] {
 		if (!this.allLiveRunsCache) {
 			this.allLiveRunsCache = this.sql
 				.exec(
@@ -226,17 +224,31 @@ export class ScheduleStore {
 				.toArray()
 				.map(runRow);
 		}
-		return this.allLiveRunsCache.map((r) => clone(ScheduledRunSchema, r));
+		return this.allLiveRunsCache;
+	}
+
+	liveRun(schedule: string): ScheduledRun | null {
+		const live = this.ensureAllLiveRuns();
+		for (let i = live.length - 1; i >= 0; i--) {
+			if (live[i].schedule === schedule) {
+				return clone(ScheduledRunSchema, live[i]);
+			}
+		}
+		return null;
+	}
+
+	allLiveRuns(): ScheduledRun[] {
+		return this.ensureAllLiveRuns().map((r) => clone(ScheduledRunSchema, r));
 	}
 
 	liveRunsOfSession(sessionId: string): ScheduledRun[] {
-		return this.sql
-			.exec(
-				"SELECT id, doc FROM schedule_runs WHERE session_id = ? AND ended_at IS NULL",
-				sessionId,
-			)
-			.toArray()
-			.map(runRow);
+		const out: ScheduledRun[] = [];
+		for (const r of this.ensureAllLiveRuns()) {
+			if (r.sessionId === sessionId) {
+				out.push(clone(ScheduledRunSchema, r));
+			}
+		}
+		return out;
 	}
 
 	runs(schedule: string, limit: number): ScheduledRun[] {

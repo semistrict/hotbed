@@ -493,7 +493,7 @@ export class NodeStateStore {
 				continue;
 			}
 			if (w.fork_millis === null || w.fork_millis === undefined) {
-				this.sql.exec("DELETE FROM workspaces WHERE id = ?", id);
+				this.workspaces.drop(id);
 			} else {
 				this.workspaces.release(id, nowMs, `its node ${nodeId} no longer has it (checkpoint)`);
 			}

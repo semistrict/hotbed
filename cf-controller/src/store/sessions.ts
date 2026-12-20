@@ -23,13 +23,27 @@ const SESSION_SELECT = `SELECT s.id, s.agent, p.name AS project, s.t3code_thread
 	FROM sessions s JOIN projects p ON p.id = s.project_id`;
 /** Throttle `sessions.last_active_at` SQLite updates (idle reaping is 1h). */
 const SESSION_TOUCH_THROTTLE_MS = 60_000;
+/** Max hydrated sessions cached by id (positive hits only, bounded FIFO). */
+const MAX_SESSION_BY_ID_CACHE = 256;
 
 /** Agent sessions and the events each is told about. */
 export class SessionStore {
 	private readonly lastTouchedAt = new Map<string, number>();
 	private liveByProjectCache: Map<string, number> | null = null;
 	private hasLiveCache: boolean | null = null;
-	private recentCache: { sinceMs: number; truncated: boolean; items: Session[] } | null = null;
+	private recentCache: {
+		sinceMs: number;
+		truncated: boolean;
+		items: Session[];
+		byId: Map<string, Session>;
+	} | null = null;
+	private readonly byIdCache = new Map<string, Session>();
+	private liveT3Cache: Array<{
+		id: string;
+		project: string;
+		t3codeThreadId: string;
+		startedAt: bigint;
+	}> | null = null;
 	/**
 	 * Valid lower bound on `MIN(last_active_at)` among live sessions not currently
 	 * executing a scheduled run (`null` = none, `undefined` = uncached). `touch()`
@@ -46,6 +60,7 @@ export class SessionStore {
 		private readonly workspaces: WorkspaceStore,
 	) {
 		this.sql.onRollback(() => {
+			this.lastTouchedAt.clear();
 			this.invalidateLiveCache();
 		});
 	}
@@ -54,10 +69,24 @@ export class SessionStore {
 		this.onSessionLifecycleChanged = fn;
 	}
 
+	private cacheById(s: Session): void {
+		if (!this.byIdCache.has(s.id) && this.byIdCache.size >= MAX_SESSION_BY_ID_CACHE) {
+			const oldest = this.byIdCache.keys().next().value;
+			if (oldest !== undefined) this.byIdCache.delete(oldest);
+		}
+		this.byIdCache.set(s.id, clone(SessionSchema, s));
+	}
+
+	private cachedSession(id: string): Session | undefined {
+		return this.byIdCache.get(id) ?? this.recentCache?.byId.get(id);
+	}
+
 	private invalidateLiveCache(): void {
 		this.liveByProjectCache = null;
 		this.hasLiveCache = null;
 		this.recentCache = null;
+		this.byIdCache.clear();
+		this.liveT3Cache = null;
 		this.earliestLiveActiveAtCache = undefined;
 		this.onSessionLifecycleChanged?.();
 	}
@@ -65,6 +94,7 @@ export class SessionStore {
 	/** Invalidates cached recent() and idle-horizon results when workspaces or schedule runs change. */
 	invalidateRecent(): void {
 		this.recentCache = null;
+		this.byIdCache.clear();
 		this.earliestLiveActiveAtCache = undefined;
 	}
 
@@ -138,9 +168,13 @@ export class SessionStore {
 	}
 
 	tryGet(id: string): Session | null {
+		const cached = this.cachedSession(id);
+		if (cached) return clone(SessionSchema, cached);
 		const rows = this.sql.exec(`${SESSION_SELECT} WHERE s.id = ?`, id).toArray();
 		if (rows.length === 0) return null;
-		return this.hydrateAll(rows)[0];
+		const sess = this.hydrateAll(rows)[0];
+		this.cacheById(sess);
+		return clone(SessionSchema, sess);
 	}
 
 	get(id: string): Session {
@@ -175,7 +209,14 @@ export class SessionStore {
 			id,
 		);
 		this.lastTouchedAt.set(id, atMs);
-		if (res.rowsWritten > 0) this.recentCache = null;
+		if (res.rowsWritten > 0) {
+			this.recentCache = null;
+			this.liveT3Cache = null;
+			const cached = this.byIdCache.get(id);
+			if (cached && cached.endedAt === undefined && BigInt(atMs) > cached.lastActiveAt) {
+				cached.lastActiveAt = BigInt(atMs);
+			}
+		}
 	}
 
 	/**
@@ -197,7 +238,11 @@ export class SessionStore {
 			id,
 			thread.id,
 		);
-		if (res.rowsWritten > 0) this.recentCache = null;
+		if (res.rowsWritten > 0) {
+			this.recentCache = null;
+			this.byIdCache.delete(id);
+			this.liveT3Cache = null;
+		}
 	}
 
 	setModelIfEmpty(id: string, model: string): void {
@@ -206,7 +251,10 @@ export class SessionStore {
 			model,
 			id,
 		);
-		if (res.rowsWritten > 0) this.recentCache = null;
+		if (res.rowsWritten > 0) {
+			this.recentCache = null;
+			this.byIdCache.delete(id);
+		}
 	}
 
 	resume(id: string, nowMs: number): void {
@@ -326,10 +374,15 @@ export class SessionStore {
 				)
 				.toArray();
 			const hydrated = this.hydrateAll(rows);
+			const byId = new Map<string, Session>();
+			for (const s of hydrated) {
+				byId.set(s.id, s);
+			}
 			this.recentCache = {
 				sinceMs,
 				truncated: rows.length >= 500,
 				items: hydrated,
+				byId,
 			};
 			return hydrated.map((s) => clone(SessionSchema, s));
 		}
@@ -447,27 +500,33 @@ export class SessionStore {
 		t3codeThreadId: string;
 		startedAt: bigint;
 	}> {
-		const clauses: string[] = ["s.ended_at IS NULL", "s.t3code_thread_id != ''"];
-		const args: unknown[] = [];
-		if (project) {
-			clauses.push("s.project_id = (SELECT id FROM projects WHERE name = ?)");
-			args.push(project);
+		if (this.liveT3Cache === null) {
+			const rows = this.sql
+				.exec(
+					`SELECT s.id, p.name AS project, s.t3code_thread_id, s.started_at
+					 FROM sessions s JOIN projects p ON p.id = s.project_id
+					 WHERE s.ended_at IS NULL AND s.t3code_thread_id != ''
+					 ORDER BY s.last_active_at DESC, s.id ASC`,
+				)
+				.toArray();
+			this.liveT3Cache = rows.map((r) => ({
+				id: str(r.id),
+				project: str(r.project),
+				t3codeThreadId: str(r.t3code_thread_id),
+				startedAt: big(r.started_at),
+			}));
 		}
-		const rows = this.sql
-			.exec(
-				`SELECT s.id, p.name AS project, s.t3code_thread_id, s.started_at
-				 FROM sessions s JOIN projects p ON p.id = s.project_id
-				 WHERE ${clauses.join(" AND ")}
-				 ORDER BY s.last_active_at DESC, s.id ASC`,
-				...args,
-			)
-			.toArray();
-		return rows.map((r) => ({
-			id: str(r.id),
-			project: str(r.project),
-			t3codeThreadId: str(r.t3code_thread_id),
-			startedAt: big(r.started_at),
-		}));
+		const out: Array<{
+			id: string;
+			project: string;
+			t3codeThreadId: string;
+			startedAt: bigint;
+		}> = [];
+		for (const item of this.liveT3Cache) {
+			if (project && item.project !== project) continue;
+			out.push({ ...item });
+		}
+		return out;
 	}
 
 	/**
@@ -556,6 +615,11 @@ export class SessionStore {
 
 	tell(sessionId: string, atMs: bigint, ev: SessionEvent): boolean {
 		if (!sessionId) return false;
+		const cached = this.cachedSession(sessionId);
+		if (cached) {
+			if (cached.endedAt !== undefined) return false;
+			return this.recordEvent(sessionId, atMs, ev);
+		}
 		const rows = this.sql
 			.exec("SELECT 1 FROM sessions WHERE id = ? AND ended_at IS NULL", sessionId)
 			.toArray();

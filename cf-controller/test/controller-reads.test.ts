@@ -40,6 +40,7 @@ import {
 	ReviewStateSchema,
 	ScheduledCommandSchema,
 	ScheduledRunSchema,
+	SessionEventSchema,
 	SharedBaseSchema,
 	StampSchema,
 	WorkerConfigSchema,
@@ -2572,6 +2573,180 @@ describe("ControllerDO SQLite writes", () => {
 			).toThrow("rollback");
 			expect(store.ci.tryGetWorkflow("alpha", "ci")?.workflowName).toBe("CI");
 			expect(store.ci.tryGetWebhook("wh-1")?.active).toBe(1);
+		});
+	});
+
+	it("caches WorkspaceStore, SessionStore, and ScheduleStore hot lookups with zero-read steady state and rollback safety", async () => {
+		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName("hot-stores-cache");
+		const now = Date.now();
+		await runInDurableObject(stub, (instance: ControllerDO) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			store.projects.add(
+				"alpha",
+				["github.com/org/alpha"],
+				create(StampSchema, { at: BigInt(now), session: "seed", host: "test" }),
+			);
+			store.sessions.start("sess-live", "agent-a", "alpha", { id: "t3-1", url: "" }, now);
+			store.sessions.start("sess-ended", "agent-b", "alpha", { id: "t3-2", url: "" }, now);
+			store.sessions.endAndWorkspaces("sess-ended", "done", now + 1);
+
+			expect(store.workspaces.addLive("ws-live", "sess-live", "node-a", "agent-a", now)).toBe(true);
+			store.workspaces.note(
+				"node-a",
+				create(WorkspaceSchema, {
+					id: "ws-live",
+					sessionId: "sess-live",
+					agent: "agent-a",
+					createdAt: BigInt(now),
+					forkMillis: 250n,
+					diskPeakBytes: 4096n,
+					nodeEpoch: "epoch-1",
+					createdSeq: 7n,
+					state: WorkspaceState.ACTIVE,
+				}),
+			);
+			expect(store.workspaces.addLive("ws-rel", "sess-live", "node-a", "agent-a", now + 1)).toBe(
+				true,
+			);
+			store.workspaces.release("ws-rel", now + 2, "cleanup");
+
+			store.schedules.put(
+				create(ScheduledCommandSchema, {
+					name: "nightly",
+					project: "alpha",
+					cron: "0 4 * * *",
+					nextAt: BigInt(now + 60_000),
+				}),
+			);
+			store.schedules.addRun(
+				create(ScheduledRunSchema, {
+					schedule: "nightly",
+					sessionId: "sess-live",
+					commandId: "cmd-1",
+				}),
+			);
+		});
+
+		// Warm WorkspaceStore, SessionStore, and ScheduleStore caches.
+		const warm = await rowsReadBy(stub, (store) => ({
+			ws: store.workspaces.get("ws-live"),
+			wsRel: store.workspaces.get("ws-rel"),
+			sessLive: store.sessions.get("sess-live"),
+			sessEnded: store.sessions.get("sess-ended"),
+			t3: store.sessions.liveT3Sessions("alpha"),
+			scheds: store.schedules.list(""),
+			liveRuns: store.schedules.allLiveRuns(),
+		}));
+		expect(warm.rowsRead).toBeGreaterThan(0);
+		expect(warm.result.ws.node).toBe("node-a");
+		expect(warm.result.wsRel.released).toBe(true);
+		expect(warm.result.sessLive.workspaceIds).toEqual(["ws-live"]);
+		expect(warm.result.t3.map((s) => s.id)).toEqual(["sess-live"]);
+
+		// Steady-state hot reads + unchanged WorkspaceStore.note() hit memory with 0 SQLite reads/writes.
+		const steady = await runInDurableObject(stub, (instance: ControllerDO, state) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			let readTotal = 0;
+			let writtenTotal = 0;
+			const origExec = state.storage.sql.exec.bind(state.storage.sql);
+			state.storage.sql.exec = ((query: string, ...bindings: unknown[]) => {
+				const cur = origExec(query, ...bindings);
+				const prevRead = cur.rowsRead;
+				const prevWritten = cur.rowsWritten;
+				readTotal += prevRead;
+				writtenTotal += prevWritten;
+				return cur;
+			}) as typeof state.storage.sql.exec;
+			try {
+				const ws = store.workspaces.get("ws-live");
+				ws.node = "MUTATED";
+				const owner = store.workspaces.ownerOf("ws-live");
+				const relOwner = store.workspaces.ownerOf("ws-rel");
+				const onNode = store.workspaces.liveOnNode("node-a");
+				const ofSess = store.workspaces.ofSession("sess-live");
+				const relSet = store.workspaces.released(["ws-live", "ws-rel"]);
+				store.workspaces.note(
+					"node-a",
+					create(WorkspaceSchema, {
+						id: "ws-live",
+						sessionId: "sess-live",
+						agent: "agent-a",
+						createdAt: BigInt(now),
+						forkMillis: 250n,
+						diskPeakBytes: 4096n,
+						nodeEpoch: "epoch-1",
+						createdSeq: 7n,
+						state: WorkspaceState.ACTIVE,
+					}),
+				);
+
+				const sess = store.sessions.live("sess-live", now + 100);
+				sess.agent = "MUTATED";
+				const endedTell = store.sessions.tell(
+					"sess-ended",
+					BigInt(now),
+					create(SessionEventSchema),
+				);
+				const t3 = store.sessions.liveT3Sessions("alpha");
+				t3[0].project = "MUTATED";
+
+				const sc = store.schedules.get("nightly");
+				sc.project = "MUTATED";
+				const lr = store.schedules.liveRun("nightly");
+				const lrs = store.schedules.liveRunsOfSession("sess-live");
+
+				return {
+					readTotal,
+					writtenTotal,
+					owner,
+					relOwner,
+					onNode: onNode.map((w) => w.id),
+					ofSess: ofSess.map((w) => w.id),
+					relSet: [...relSet],
+					cleanAgent: store.sessions.get("sess-live").agent,
+					endedTell,
+					cleanT3Project: store.sessions.liveT3Sessions("alpha")[0]?.project,
+					cleanSchedProject: store.schedules.get("nightly").project,
+					liveRunCmd: lr?.commandId,
+					sessionLiveRunCount: lrs.length,
+				};
+			} finally {
+				state.storage.sql.exec = origExec;
+			}
+		});
+		expect(steady.readTotal).toBe(0);
+		expect(steady.writtenTotal).toBe(0);
+		expect(steady).toMatchObject({
+			owner: "node-a",
+			relOwner: "node-a",
+			onNode: ["ws-live"],
+			ofSess: ["ws-live"],
+			relSet: ["ws-rel"],
+			cleanAgent: "agent-a",
+			endedTell: false,
+			cleanT3Project: "alpha",
+			cleanSchedProject: "alpha",
+			liveRunCmd: "cmd-1",
+			sessionLiveRunCount: 1,
+		});
+
+		// Rollback invalidates WorkspaceStore, SessionStore, and ScheduleStore caches cleanly.
+		await runInDurableObject(stub, (instance: ControllerDO) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			expect(() =>
+				store.kernel.tx(() => {
+					store.workspaces.reassignNode("ws-live", "node-b");
+					store.workspaces.release("ws-live", now + 500, "rolled-back");
+					store.sessions.setModelIfEmpty("sess-live", "ghost-model");
+					store.schedules.delete("nightly");
+					throw new Error("rollback");
+				}),
+			).toThrow("rollback");
+			expect(store.workspaces.ownerOf("ws-live")).toBe("node-a");
+			expect(store.workspaces.get("ws-live").released).toBe(false);
+			expect(store.sessions.get("sess-live").model).toBe("");
+			expect(store.schedules.get("nightly").project).toBe("alpha");
+			expect(store.schedules.liveRun("nightly")?.commandId).toBe("cmd-1");
 		});
 	});
 });
