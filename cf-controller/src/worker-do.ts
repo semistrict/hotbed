@@ -226,13 +226,17 @@ export class WorkerDO extends DurableObject<Env> {
 	 * SQLite each time, that was some 17k rows read per worker per snapshot.
 	 */
 	private samples: WorkerSample[] | null = null;
-	/** Bumped by every write, so the cockpit memo knows its data changed. */
-	private dataVersion = 0;
+	/** Independent versions so heartbeat samples do not bust events/logSummary caches. */
+	private samplesVersion = 0;
+	private eventsVersion = 0;
+	private logsVersion = 0;
 	/**
 	 * The last cockpit answer: until a write, or a new sample interval (its
 	 * time windows slide), the cockpit's every-second polls get it again.
 	 */
 	private cockpitMemo: { key: string; value: WorkerCockpitDTO } | null = null;
+	private eventsMemo: { key: string; value: WorkerEventRecord[] } | null = null;
+	private logSummaryMemo: { key: string; value: WorkerLogSummaryDTO } | null = null;
 
 	private get sql(): SqlStorage {
 		const sql = this.ctx.storage.sql;
@@ -280,7 +284,6 @@ export class WorkerDO extends DurableObject<Env> {
 	 * it what this instance remembers of what it wrote.
 	 */
 	private transaction(fn: () => void): void {
-		this.dataVersion++;
 		try {
 			this.ctx.storage.transactionSync(fn);
 		} catch (err) {
@@ -288,6 +291,12 @@ export class WorkerDO extends DurableObject<Env> {
 			this.schemaReady = false;
 			this.metaSeen.clear();
 			this.samples = null;
+			this.cockpitMemo = null;
+			this.eventsMemo = null;
+			this.logSummaryMemo = null;
+			this.samplesVersion++;
+			this.eventsVersion++;
+			this.logsVersion++;
 			throw err;
 		}
 	}
@@ -298,7 +307,12 @@ export class WorkerDO extends DurableObject<Env> {
 		this.schemaReady = false;
 		this.metaSeen.clear();
 		this.samples = null;
-		this.dataVersion++;
+		this.cockpitMemo = null;
+		this.eventsMemo = null;
+		this.logSummaryMemo = null;
+		this.samplesVersion++;
+		this.eventsVersion++;
+		this.logsVersion++;
 	}
 
 	private keptSamples(): WorkerSample[] {
@@ -356,16 +370,24 @@ export class WorkerDO extends DurableObject<Env> {
 		const countSince = (level: DaemonLogLevel) =>
 			num(
 				sql
-					.exec("SELECT COUNT(*) AS n FROM worker_logs WHERE level = ? AND at >= ?", level, since)
+					.exec(
+						"SELECT COUNT(*) AS n FROM worker_logs INDEXED BY worker_logs_level_at WHERE level = ? AND at >= ?",
+						level,
+						since,
+					)
 					.one().n,
 			);
 		const newestAt = (level?: DaemonLogLevel) => {
 			const rows =
 				level === undefined
-					? sql.exec("SELECT at FROM worker_logs ORDER BY at DESC, id DESC LIMIT 1").toArray()
+					? sql
+							.exec(
+								"SELECT at FROM worker_logs INDEXED BY worker_logs_at ORDER BY at DESC, id DESC LIMIT 1",
+							)
+							.toArray()
 					: sql
 							.exec(
-								"SELECT at FROM worker_logs WHERE level = ? ORDER BY at DESC, id DESC LIMIT 1",
+								"SELECT at FROM worker_logs INDEXED BY worker_logs_level_at WHERE level = ? ORDER BY at DESC, id DESC LIMIT 1",
 								level,
 							)
 							.toArray();
@@ -436,6 +458,11 @@ export class WorkerDO extends DurableObject<Env> {
 				this.pruneLogsLocked(nowMs);
 			}
 		});
+		if (params.entries.length > 0) {
+			this.logsVersion++;
+			this.logSummaryMemo = null;
+			this.cockpitMemo = null;
+		}
 		await this.ensureAlarm();
 		return { ackedSeq };
 	}
@@ -455,41 +482,54 @@ export class WorkerDO extends DurableObject<Env> {
 			return { hasStreamedLogs: false, entries: [], summary, truncated: false };
 		}
 
-		const clauses: string[] = [];
-		const bind: unknown[] = [];
-		if (params.level !== DaemonLogLevel.UNSPECIFIED) {
-			clauses.push("level = ?");
-			bind.push(params.level);
-		} else if (!params.includeInfo) {
-			clauses.push("level IN (?, ?)");
-			bind.push(DaemonLogLevel.WARN, DaemonLogLevel.ERROR);
-		}
+		const baseClauses: string[] = [];
+		const baseBind: unknown[] = [];
 		if (params.fromMs > 0) {
-			clauses.push("at >= ?");
-			bind.push(params.fromMs);
+			baseClauses.push("at >= ?");
+			baseBind.push(params.fromMs);
 		}
 		if (params.toMs > 0) {
-			clauses.push("at <= ?");
-			bind.push(params.toMs);
+			baseClauses.push("at <= ?");
+			baseBind.push(params.toMs);
 		}
 		const qLower = params.query.trim().toLowerCase();
 		if (qLower) {
-			clauses.push(
+			baseClauses.push(
 				"(instr(lower(msg), ?) > 0 OR instr(lower(attrs_json), ?) > 0 OR instr(lower(source_loc), ?) > 0)",
 			);
-			bind.push(qLower, qLower, qLower);
+			baseBind.push(qLower, qLower, qLower);
 		}
-		const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-		const rows = this.ctx.storage.sql
-			.exec(
-				`SELECT at, level, msg, attrs_json, source_loc, seq
-				 FROM worker_logs ${where}
-				 ORDER BY at DESC, id DESC
-				 LIMIT ?`,
-				...bind,
-				params.limit + 1,
-			)
-			.toArray();
+
+		const queryForLevel = (level?: DaemonLogLevel) => {
+			const clauses = level !== undefined ? ["level = ?", ...baseClauses] : baseClauses;
+			const bind = level !== undefined ? [level, ...baseBind] : baseBind;
+			const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+			const indexHint =
+				level !== undefined ? "INDEXED BY worker_logs_level_at" : "INDEXED BY worker_logs_at";
+			return this.ctx.storage.sql
+				.exec(
+					`SELECT id, at, level, msg, attrs_json, source_loc, seq
+					 FROM worker_logs ${indexHint} ${where}
+					 ORDER BY at DESC, id DESC
+					 LIMIT ?`,
+					...bind,
+					params.limit + 1,
+				)
+				.toArray();
+		};
+
+		let rows: Array<Record<string, SqlStorageValue>>;
+		if (params.level !== DaemonLogLevel.UNSPECIFIED) {
+			rows = queryForLevel(params.level);
+		} else if (!params.includeInfo) {
+			// Query WARN and ERROR separately through worker_logs_level_at so SQLite
+			// never scans up to 100k INFO rows or builds a temp B-tree to merge them.
+			const warns = queryForLevel(DaemonLogLevel.WARN);
+			const errors = queryForLevel(DaemonLogLevel.ERROR);
+			rows = [...warns, ...errors].sort((a, b) => num(b.at) - num(a.at) || num(b.id) - num(a.id));
+		} else {
+			rows = queryForLevel();
+		}
 
 		const entries: WorkerLogRecord[] = [];
 		let truncated = false;
@@ -511,12 +551,32 @@ export class WorkerDO extends DurableObject<Env> {
 	}
 
 	cockpit(params: { nowMs: number; eventLimit: number }): WorkerCockpitDTO {
-		const key = `${this.dataVersion}:${Math.floor(params.nowMs / (SAMPLE_SECONDS * 1000))}:${params.eventLimit}`;
+		const sampleBucket = Math.floor(params.nowMs / (SAMPLE_SECONDS * 1000));
+		const key = `${this.samplesVersion}:${this.eventsVersion}:${this.logsVersion}:${sampleBucket}:${params.eventLimit}`;
 		if (this.cockpitMemo?.key === key) return this.cockpitMemo.value;
+
+		const eventsKey = `${this.eventsVersion}:${params.eventLimit}`;
+		let events: WorkerEventRecord[];
+		if (this.eventsMemo?.key === eventsKey) {
+			events = this.eventsMemo.value;
+		} else {
+			events = this.recentEvents({ limit: params.eventLimit });
+			this.eventsMemo = { key: eventsKey, value: events };
+		}
+
+		const logSummaryKey = `${this.logsVersion}:${Math.floor(params.nowMs / 60_000)}`;
+		let logSummary: WorkerLogSummaryDTO;
+		if (this.logSummaryMemo?.key === logSummaryKey) {
+			logSummary = this.logSummaryMemo.value;
+		} else {
+			logSummary = this.readLogSummary(params.nowMs);
+			this.logSummaryMemo = { key: logSummaryKey, value: logSummary };
+		}
+
 		const value: WorkerCockpitDTO = {
 			series: nodeSeries(this.samplesSince(params.nowMs - 24 * 3600_000), params.nowMs),
-			events: this.recentEvents({ limit: params.eventLimit }),
-			logSummary: this.readLogSummary(params.nowMs),
+			events,
+			logSummary,
 		};
 		this.cockpitMemo = { key, value };
 		return value;
@@ -564,6 +624,8 @@ export class WorkerDO extends DurableObject<Env> {
 			else this.samples.splice(at, 0, { ...s });
 			this.forgetSamplesBefore(Date.now() - KEEP_SAMPLES_MS);
 		}
+		this.samplesVersion++;
+		this.cockpitMemo = null;
 		await this.ensureAlarm();
 	}
 
@@ -593,6 +655,9 @@ export class WorkerDO extends DurableObject<Env> {
 				);
 			}
 		});
+		this.eventsVersion++;
+		this.eventsMemo = null;
+		this.cockpitMemo = null;
 		await this.ensureAlarm();
 	}
 
@@ -687,19 +752,28 @@ export class WorkerDO extends DurableObject<Env> {
 		const otherCap = caps?.other ?? MAX_WARN_ERROR_LOG_ROWS;
 
 		this.sql.exec(
-			"DELETE FROM worker_logs WHERE level = ? AND at < ?",
+			"DELETE FROM worker_logs INDEXED BY worker_logs_level_at WHERE level = ? AND at < ?",
 			DaemonLogLevel.INFO,
 			nowMs - KEEP_WORKER_INFO_LOGS_MS,
 		);
 		const expiredInfo = num(this.sql.exec("SELECT changes() AS n").one().n);
 		if (expiredInfo > 0) this.bumpLogCountUpper(META_INFO_LOG_COUNT_UPPER, -expiredInfo);
 
+		// Split around INFO so SQLite uses worker_logs_level_at (level IN (...) / level > ?)
+		// and never scans up to 100k unexpired INFO rows.
+		const otherCutoff = nowMs - KEEP_DAEMON_LOGS_MS;
 		this.sql.exec(
-			"DELETE FROM worker_logs WHERE level != ? AND at < ?",
-			DaemonLogLevel.INFO,
-			nowMs - KEEP_DAEMON_LOGS_MS,
+			"DELETE FROM worker_logs INDEXED BY worker_logs_level_at WHERE level IN (?, ?, ?) AND at < ?",
+			...NON_INFO_LOW_LEVELS,
+			otherCutoff,
 		);
-		const expiredOther = num(this.sql.exec("SELECT changes() AS n").one().n);
+		let expiredOther = num(this.sql.exec("SELECT changes() AS n").one().n);
+		this.sql.exec(
+			"DELETE FROM worker_logs INDEXED BY worker_logs_level_at WHERE level > ? AND at < ?",
+			DaemonLogLevel.INFO,
+			otherCutoff,
+		);
+		expiredOther += num(this.sql.exec("SELECT changes() AS n").one().n);
 		if (expiredOther > 0) this.bumpLogCountUpper(META_OTHER_LOG_COUNT_UPPER, -expiredOther);
 
 		let infoUpper = this.getLogCountUpper(META_INFO_LOG_COUNT_UPPER);
@@ -798,6 +872,12 @@ export class WorkerDO extends DurableObject<Env> {
 				);
 			}
 		});
+		this.samplesVersion++;
+		this.eventsVersion++;
+		this.logsVersion++;
+		this.cockpitMemo = null;
+		this.eventsMemo = null;
+		this.logSummaryMemo = null;
 	}
 
 	override async alarm(): Promise<void> {

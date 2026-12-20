@@ -555,4 +555,115 @@ describe("WorkerDO per-org / per-worker SQLite storage", () => {
 			}),
 		).rejects.toThrow(AdminScopeError);
 	});
+
+	it("keeps cockpit at zero SQLite reads across heartbeat samples and queries WARN/ERROR without scanning INFO", async () => {
+		const testEnv = env as unknown as ControllerEnv;
+		const stub = testEnv.WORKER.getByName(workerDoName("cluster-opt", "node-opt"));
+		const now = Date.now();
+		const entry = (seq: number, level: DaemonLogLevel, at: number) => ({
+			at,
+			level,
+			msg: `m${seq}`,
+			attrsJson: "",
+			sourceLoc: "",
+			seq,
+		});
+
+		// Seed 2,500 INFO logs, 0 WARN/ERROR logs, 20 events, and initial sample.
+		const infoBatch = Array.from({ length: 2500 }, (_, i) =>
+			entry(i + 1, DaemonLogLevel.INFO, now - 5000 + i),
+		);
+		await stub.appendLogs({
+			nodeId: "node-opt",
+			host: "h",
+			epoch: "ep-1",
+			entries: infoBatch,
+			nowMs: now,
+		});
+		await stub.appendEvents({
+			nodeId: "node-opt",
+			host: "h",
+			events: Array.from({ length: 20 }, (_, i) => ({
+				at: now - 1000 + i,
+				kind: "admit",
+				text: `ev-${i}`,
+				refType: "command",
+				refId: `c-${i}`,
+			})),
+		});
+		await stub.recordSample({
+			nodeId: "node-opt",
+			host: "h",
+			sample: sampleAt(now - 5000, 1),
+			nowMs: now,
+		});
+
+		// 1. Default queryLogs (WARN+ERROR only) on a worker with 2,500 INFO logs and 0 warnings
+		//    must not scan INFO rows.
+		const emptyWarnErr = await rowsReadBy(stub, (w) =>
+			w.queryLogs({
+				level: DaemonLogLevel.UNSPECIFIED,
+				includeInfo: false,
+				query: "",
+				fromMs: now - 3600_000,
+				toMs: 0,
+				limit: 50,
+				nowMs: now,
+			}),
+		);
+		expect(emptyWarnErr.result.entries).toEqual([]);
+		expect(emptyWarnErr.result.truncated).toBe(false);
+		expect(emptyWarnErr.rowsRead).toBeLessThan(20);
+
+		// 2. Warm cockpit() caches, then record a new heartbeat sample: cockpit() must read
+		//    ZERO SQLite rows because events and logs did not change.
+		const warm = await stub.cockpit({ nowMs: now, eventLimit: 20 });
+		expect(warm.events).toHaveLength(20);
+		await stub.recordSample({
+			nodeId: "node-opt",
+			host: "h",
+			sample: sampleAt(now, 2),
+			nowMs: now,
+		});
+		const afterBeat = await rowsReadBy(stub, (w) =>
+			w.cockpit({ nowMs: now + 100, eventLimit: 20 }),
+		);
+		expect(afterBeat.rowsRead).toBe(0);
+		expect(afterBeat.result.events).toHaveLength(20);
+
+		// 3. Append mixed WARN/ERROR logs (with tied timestamps) and verify merged queryLogs
+		//    ordering, truncation, and bounded rowsRead without scanning INFO rows.
+		const mixed: ReturnType<typeof entry>[] = [];
+		for (let i = 0; i < 40; i++) {
+			// Share timestamp every pair to exercise id DESC tie-breaking across WARN & ERROR.
+			const at = now + 1000 + Math.floor(i / 2) * 10;
+			mixed.push(entry(2501 + i, i % 2 === 0 ? DaemonLogLevel.WARN : DaemonLogLevel.ERROR, at));
+		}
+		await stub.appendLogs({
+			nodeId: "node-opt",
+			host: "h",
+			epoch: "ep-1",
+			entries: mixed,
+			nowMs: now + 2000,
+		});
+		const top5 = await rowsReadBy(stub, (w) =>
+			w.queryLogs({
+				level: DaemonLogLevel.UNSPECIFIED,
+				includeInfo: false,
+				query: "",
+				fromMs: 0,
+				toMs: 0,
+				limit: 5,
+				nowMs: now + 2000,
+			}),
+		);
+		expect(top5.result.truncated).toBe(true);
+		expect(top5.result.entries.map((e) => e.seq)).toEqual([2540, 2539, 2538, 2537, 2536]);
+		expect(top5.rowsRead).toBeLessThan(100);
+
+		// Appending logs must have invalidated cockpit's logSummary memo immediately.
+		const afterLogs = await stub.cockpit({ nowMs: now + 2000, eventLimit: 20 });
+		expect(afterLogs.logSummary.warns24h).toBe(20);
+		expect(afterLogs.logSummary.errors24h).toBe(20);
+	});
 });
