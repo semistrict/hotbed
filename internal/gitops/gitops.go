@@ -1387,7 +1387,7 @@ func ApplyWithTimings(ctx context.Context, g Git, bundle, commit, base string, s
 	gitDir := clearStaleGitLocks(ctx, g)
 	timings.PacksBefore, _ = countPackFiles(gitDir)
 
-	prevHead := readDetachedHEAD(g.Dir)
+	prevHead := readHEADFromGitDir(gitDir)
 	if prevHead == "" {
 		prevHead, _ = g.Run(ctx, "--no-lazy-fetch", "rev-parse", "--verify", "--quiet", "HEAD")
 	}
@@ -1563,14 +1563,13 @@ func submodulesMatchIndex(ctx context.Context, g Git) bool {
 		}
 		sg := g
 		sg.Dir = subDir
-		// Fast path: detached submodule HEADs (standard in hotbed) carry the
-		// raw hex OID directly in <subGitDir>/HEAD, avoiding a git fork/exec
-		// per submodule. Fall back to `git rev-parse` for symbolic refs or
-		// unusual gitdir layouts.
-		gotOID := readDetachedHEAD(subDir)
+		// Fast path: resolve detached and symbolic submodule HEADs directly from
+		// <subGitDir>/HEAD (and loose/packed refs), avoiding a git fork/exec per
+		// submodule. Fall back to `git rev-parse` for reftables or unusual layouts.
+		gotOID := readHEAD(subDir)
 		if gotOID == "" {
 			var err error
-			gotOID, err = sg.Run(ctx, "rev-parse", "--verify", "--quiet", "HEAD")
+			gotOID, err = sg.Run(ctx, "--no-lazy-fetch", "rev-parse", "--verify", "--quiet", "HEAD")
 			if err != nil {
 				return false
 			}
@@ -1659,11 +1658,8 @@ var staleGitLockNames = map[string]bool{
 // lock file present when Apply begins or rolls back belongs to an aborted prior
 // git process.
 func clearStaleGitLocks(ctx context.Context, g Git) string {
-	var gitDir string
-	dotGit := filepath.Join(g.Dir, ".git")
-	if fi, err := os.Lstat(dotGit); err == nil && fi.IsDir() {
-		gitDir = dotGit
-	} else {
+	gitDir := resolveGitDir(g.Dir)
+	if gitDir == "" {
 		var rerr error
 		gitDir, rerr = g.Run(ctx, "rev-parse", "--absolute-git-dir")
 		if rerr != nil || gitDir == "" {
@@ -1747,45 +1743,99 @@ func removeRefLocks(gitDir string) {
 	}
 }
 
-// readDetachedHEAD returns the hex OID in dir's git HEAD if it is detached,
-// or "" if HEAD is a symbolic ref or unreadable.
-func readDetachedHEAD(dir string) string {
+// resolveGitDir returns dir's git directory without spawning git when .git is
+// a directory or a standard "gitdir: ..." file, or "" if absent/unreadable.
+func resolveGitDir(dir string) string {
 	dotGit := filepath.Join(dir, ".git")
 	fi, err := os.Lstat(dotGit)
 	if err != nil {
 		return ""
 	}
-	gitDir := dotGit
-	if fi.Mode().IsRegular() {
-		raw, err := os.ReadFile(dotGit)
-		if err != nil {
-			return ""
-		}
-		line := strings.TrimSpace(string(raw))
-		target, ok := strings.CutPrefix(line, "gitdir:")
-		if !ok {
-			return ""
-		}
-		target = strings.TrimSpace(target)
-		if target == "" {
-			return ""
-		}
-		if !filepath.IsAbs(target) {
-			target = filepath.Join(dir, target)
-		}
-		gitDir = target
-	} else if !fi.IsDir() {
+	if fi.IsDir() {
+		return dotGit
+	}
+	if !fi.Mode().IsRegular() {
+		return ""
+	}
+	raw, err := os.ReadFile(dotGit)
+	if err != nil {
+		return ""
+	}
+	target, ok := strings.CutPrefix(strings.TrimSpace(string(raw)), "gitdir:")
+	if !ok {
+		return ""
+	}
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return ""
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(dir, target)
+	}
+	return filepath.Clean(target)
+}
+
+// readHEAD returns the hex OID HEAD resolves to in dir without spawning git
+// (handling detached HEADs and symbolic refs in loose files or packed-refs),
+// or "" when HEAD is unborn, uses an unfamiliar ref backend (e.g. reftable),
+// or cannot be read.
+func readHEAD(dir string) string {
+	return readHEADFromGitDir(resolveGitDir(dir))
+}
+
+func readHEADFromGitDir(gitDir string) string {
+	if gitDir == "" {
 		return ""
 	}
 	raw, err := os.ReadFile(filepath.Join(gitDir, "HEAD"))
 	if err != nil {
 		return ""
 	}
-	oid := strings.TrimSpace(string(raw))
-	if ValidateSHA(oid) != nil {
+	line := strings.TrimSpace(string(raw))
+	if ValidateSHA(line) == nil {
+		return line
+	}
+	ref, ok := strings.CutPrefix(line, "ref:")
+	if !ok {
 		return ""
 	}
-	return oid
+	ref = strings.TrimSpace(ref)
+	if !strings.HasPrefix(ref, "refs/") || !filepath.IsLocal(filepath.FromSlash(ref)) {
+		return ""
+	}
+	refDir := gitDir
+	if rawCommon, err := os.ReadFile(filepath.Join(gitDir, "commondir")); err == nil {
+		if common := strings.TrimSpace(string(rawCommon)); common != "" {
+			if !filepath.IsAbs(common) {
+				common = filepath.Join(gitDir, common)
+			}
+			refDir = filepath.Clean(common)
+		}
+	}
+	if oid := readLooseRef(refDir, ref); oid != "" {
+		return oid
+	}
+	return readPackedRef(refDir, ref)
+}
+
+func readPackedRef(gitDir, ref string) string {
+	f, err := os.Open(filepath.Join(gitDir, "packed-refs"))
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := sc.Text()
+		if line == "" || line[0] == '#' || line[0] == '^' {
+			continue
+		}
+		oid, name, ok := strings.Cut(line, " ")
+		if ok && name == ref && ValidateSHA(oid) == nil {
+			return oid
+		}
+	}
+	return ""
 }
 
 // countPackFiles counts total .pack files and non-promisor .pack files in
@@ -2221,7 +2271,7 @@ func deinitDroppedWithGitDir(ctx context.Context, g Git, gitDir, commit string) 
 		return err
 	}
 	var out bytes.Buffer
-	args := append([]string{"--literal-pathspecs", "ls-tree", "-z", "--full-tree", commit, "--"}, populated...)
+	args := append([]string{"--no-lazy-fetch", "--literal-pathspecs", "ls-tree", "-z", "--full-tree", commit, "--"}, populated...)
 	if err := g.run(ctx, nil, &out, args...); err != nil {
 		return err
 	}

@@ -1267,8 +1267,10 @@ func TestApplyCompactsAccumulatedPacksOnFullClone(t *testing.T) {
 	}
 }
 
-func TestReadDetachedHEAD(t *testing.T) {
+func TestReadHEAD(t *testing.T) {
 	oid := strings.Repeat("a", 40)
+	oid2 := strings.Repeat("b", 40)
+	oid3 := strings.Repeat("c", 40)
 
 	// 1. Directory .git with detached HEAD.
 	dirRepo := t.TempDir()
@@ -1276,7 +1278,7 @@ func TestReadDetachedHEAD(t *testing.T) {
 		t.Fatal(err)
 	}
 	write(t, filepath.Join(dirRepo, ".git", "HEAD"), oid+"\n")
-	if got := readDetachedHEAD(dirRepo); got != oid {
+	if got := readHEAD(dirRepo); got != oid {
 		t.Fatalf("dir .git detached HEAD = %q, want %q", got, oid)
 	}
 
@@ -1292,14 +1294,57 @@ func TestReadDetachedHEAD(t *testing.T) {
 	}
 	write(t, filepath.Join(subDir, ".git"), "gitdir: ../.git/modules/sub\n")
 	write(t, filepath.Join(modDir, "HEAD"), oid+"\n")
-	if got := readDetachedHEAD(subDir); got != oid {
+	if got := readHEAD(subDir); got != oid {
 		t.Fatalf("gitdir file detached HEAD = %q, want %q", got, oid)
 	}
 
-	// 3. Symbolic ref returns "" so caller falls back to git rev-parse.
+	// 3. Symbolic ref resolved via loose ref file.
 	write(t, filepath.Join(modDir, "HEAD"), "ref: refs/heads/main\n")
-	if got := readDetachedHEAD(subDir); got != "" {
-		t.Fatalf("symbolic HEAD = %q, want empty", got)
+	if err := os.MkdirAll(filepath.Join(modDir, "refs", "heads"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(modDir, "refs", "heads", "main"), oid2+"\n")
+	if got := readHEAD(subDir); got != oid2 {
+		t.Fatalf("loose symbolic HEAD = %q, want %q", got, oid2)
+	}
+
+	// 4. Symbolic ref resolved via packed-refs when loose ref is absent.
+	if err := os.Remove(filepath.Join(modDir, "refs", "heads", "main")); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(modDir, "packed-refs"), "# pack-refs with: peeled fully-peeled sorted\n"+oid3+" refs/heads/main\n^"+oid+"\n")
+	if got := readHEAD(subDir); got != oid3 {
+		t.Fatalf("packed symbolic HEAD = %q, want %q", got, oid3)
+	}
+
+	// 5. Linked worktree layout using commondir.
+	wtGitDir := filepath.Join(parent, ".git", "worktrees", "wt1")
+	wtDir := filepath.Join(parent, "wt1")
+	if err := os.MkdirAll(wtGitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(wtDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(parent, ".git", "refs", "heads"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(wtDir, ".git"), "gitdir: ../.git/worktrees/wt1\n")
+	write(t, filepath.Join(wtGitDir, "commondir"), "../..\n")
+	write(t, filepath.Join(wtGitDir, "HEAD"), "ref: refs/heads/topic\n")
+	write(t, filepath.Join(parent, ".git", "refs", "heads", "topic"), oid+"\n")
+	if got := readHEAD(wtDir); got != oid {
+		t.Fatalf("worktree commondir HEAD = %q, want %q", got, oid)
+	}
+
+	// 6. Unborn ref or invalid traversal ref returns "" so caller falls back to git rev-parse.
+	write(t, filepath.Join(modDir, "HEAD"), "ref: refs/heads/unborn\n")
+	if got := readHEAD(subDir); got != "" {
+		t.Fatalf("unborn symbolic HEAD = %q, want empty", got)
+	}
+	write(t, filepath.Join(modDir, "HEAD"), "ref: refs/../../HEAD\n")
+	if got := readHEAD(subDir); got != "" {
+		t.Fatalf("traversal symbolic HEAD = %q, want empty", got)
 	}
 }
 
@@ -1868,6 +1913,33 @@ func TestApplySkipsRedundantForksOnNonSubmoduleRepo(t *testing.T) {
 	for _, args := range calls {
 		if slices.Contains(args, "diff-tree") {
 			t.Errorf("unexpected diff-tree fork when commit == base: %v", args)
+		}
+	}
+
+	// First sync on a fresh clone whose HEAD is a symbolic ref (ref: refs/heads/main)
+	// must also resolve prevHead without spawning git rev-parse.
+	symWS := t.TempDir()
+	git(t, symWS, "clone", "--quiet", agent, ".")
+	calls = nil
+	symG := Git{
+		Dir: symWS,
+		Command: func(ctx context.Context, dir string, args []string) (*exec.Cmd, error) {
+			calls = append(calls, slices.Clone(args))
+			c := exec.CommandContext(ctx, "git", args...)
+			c.Dir = dir
+			return c, nil
+		},
+	}
+	changed, _, err = ApplyWithTimings(t.Context(), symG, bundlePath, snap.Commit, base, nil)
+	if err != nil {
+		t.Fatalf("ApplyWithTimings(symbolic HEAD): %v", err)
+	}
+	if changed != 1 {
+		t.Fatalf("symbolic HEAD changed = %d, want 1", changed)
+	}
+	for _, args := range calls {
+		if slices.Contains(args, "rev-parse") {
+			t.Errorf("unexpected rev-parse fork on symbolic HEAD repo: %v", args)
 		}
 	}
 }
