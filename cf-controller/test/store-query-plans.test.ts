@@ -6,6 +6,7 @@ import {
 	FindingDecision,
 	FindingSchema,
 	FindingSeverity,
+	GitCredentialSchema,
 	QuickResponse,
 	ReviewEventSchema,
 	ReviewerSchema,
@@ -491,5 +492,84 @@ describe("ControllerStore SQLite query plans and batched review counts", () => {
 		});
 		expect(res.cMissing).toBe(false);
 		expect(res.batchIds).toEqual(["ci-r1", "ci-r2"]);
+	});
+
+	it("SessionStore.recent avoids cache thrashing between GetSnapshot and live/filtered ListSessions, and GitCredentialStore caches reads with rollback invalidation", async () => {
+		const res = await runInDurableObject(
+			(env as unknown as ControllerEnv).CONTROLLER.getByName("session-recent-and-gitcred-cache"),
+			(instance, state) => {
+				const store = (instance as unknown as { store: ControllerStore }).store;
+				const now = 1_700_000_000_000;
+				const dayMs = now - 24 * 3600_000;
+				const stamp = create(StampSchema, { at: BigInt(now), host: "test" });
+				store.projects.add("alpha", [], stamp);
+				store.projects.add("beta", [], stamp);
+				store.sessions.start("s-live-a", "agent", "alpha", { id: "t-a", url: "" }, now - 5_000);
+				store.sessions.start("s-ended-a", "agent", "alpha", { id: "t-a", url: "" }, now - 60_000);
+				store.sessions.endAndWorkspaces("s-ended-a", "done", now - 30_000);
+				store.sessions.start("s-live-b", "agent", "beta", { id: "t-b", url: "" }, now - 4_000);
+
+				store.gitCredentials.put(
+					create(GitCredentialSchema, { name: "gh-main", host: "github.com" }),
+					{ token: "tok-1" },
+				);
+
+				// Warm SessionStore.recent (as GetSnapshot does) and GitCredentialStore.
+				const snap1 = store.sessions.recent(dayMs, "", "");
+				const creds1 = store.gitCredentials.byHost("github.com");
+
+				let rowsRead = 0;
+				const origExec = state.storage.sql.exec.bind(state.storage.sql);
+				state.storage.sql.exec = ((query: string, ...bindings: unknown[]) => {
+					const cur = origExec(query, ...bindings);
+					rowsRead += cur.rowsRead;
+					return cur;
+				}) as typeof state.storage.sql.exec;
+				// Live-only ListSessions (since = now + 1), project-filtered, thread-filtered,
+				// followed by GetSnapshot (since = dayMs) must ALL hit cache with 0 SQLite reads.
+				const liveAll = store.sessions.recent(now + 1, "", "");
+				const alphaAll = store.sessions.recent(dayMs, "alpha", "");
+				const threadA = store.sessions.recent(dayMs, "", "t-a");
+				const snap2 = store.sessions.recent(dayMs, "", "");
+				const credsList = store.gitCredentials.list();
+				const credsHost = store.gitCredentials.byHost("github.com");
+				state.storage.sql.exec = origExec;
+
+				// Rollback invalidates GitCredentialStore cache cleanly.
+				try {
+					store.kernel.tx(() => {
+						store.gitCredentials.delete("gh-main");
+						expect(store.gitCredentials.list()).toHaveLength(0);
+						throw new Error("rollback");
+					});
+				} catch {
+					// expected
+				}
+				const credsAfterRollback = store.gitCredentials.byHost("github.com");
+				return {
+					rowsRead,
+					snap1Ids: snap1.map((s) => s.id).sort(),
+					liveAllIds: liveAll.map((s) => s.id).sort(),
+					alphaAllIds: alphaAll.map((s) => s.id).sort(),
+					threadAIds: threadA.map((s) => s.id).sort(),
+					snap2Ids: snap2.map((s) => s.id).sort(),
+					creds1Len: creds1.length,
+					credsListLen: credsList.length,
+					credsHostToken: credsHost[0]?.secret.token,
+					credsAfterRollbackToken: credsAfterRollback[0]?.secret.token,
+				};
+			},
+		);
+
+		expect(res.rowsRead).toBe(0);
+		expect(res.snap1Ids).toEqual(["s-ended-a", "s-live-a", "s-live-b"]);
+		expect(res.liveAllIds).toEqual(["s-live-a", "s-live-b"]);
+		expect(res.alphaAllIds).toEqual(["s-ended-a", "s-live-a"]);
+		expect(res.threadAIds).toEqual(["s-ended-a", "s-live-a"]);
+		expect(res.snap2Ids).toEqual(["s-ended-a", "s-live-a", "s-live-b"]);
+		expect(res.creds1Len).toBe(1);
+		expect(res.credsListLen).toBe(1);
+		expect(res.credsHostToken).toBe("tok-1");
+		expect(res.credsAfterRollbackToken).toBe("tok-1");
 	});
 });

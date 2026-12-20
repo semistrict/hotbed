@@ -288,8 +288,8 @@ export class SessionStore {
 	}
 
 	recent(sinceMs: number, project: string, t3codeThreadId: string): Session[] {
-		if (!project && !t3codeThreadId && sinceMs > 0) {
-			if (this.recentCache && sinceMs >= this.recentCache.sinceMs) {
+		if (sinceMs > 0 && this.recentCache && sinceMs >= this.recentCache.sinceMs) {
+			if (!project && !t3codeThreadId) {
 				if (sinceMs === this.recentCache.sinceMs) {
 					return this.recentCache.items.map((s) => clone(SessionSchema, s));
 				}
@@ -297,16 +297,25 @@ export class SessionStore {
 					(s) => s.endedAt === undefined || Number(s.endedAt) >= sinceMs,
 				);
 				// When the cached window was not capped at LIMIT 500, or no row
-				// aged out of a capped window, the sliding result is exact.
+				// aged out of a capped window, filtering the cached window is exact.
+				// Never narrow recentCache.sinceMs here so a live-only ListSessions
+				// call (since = now + 1) does not evict 24h ended sessions needed by
+				// the very next GetSnapshot().
 				if (!this.recentCache.truncated || kept.length === this.recentCache.items.length) {
-					this.recentCache = {
-						sinceMs,
-						truncated: this.recentCache.truncated,
-						items: kept,
-					};
 					return kept.map((s) => clone(SessionSchema, s));
 				}
+			} else if (!this.recentCache.truncated) {
+				return this.recentCache.items
+					.filter(
+						(s) =>
+							(s.endedAt === undefined || Number(s.endedAt) >= sinceMs) &&
+							(!project || s.project === project) &&
+							(!t3codeThreadId || s.t3codeThreadId === t3codeThreadId),
+					)
+					.map((s) => clone(SessionSchema, s));
 			}
+		}
+		if (!project && !t3codeThreadId && sinceMs > 0) {
 			const rows = this.sql
 				.exec(
 					`${SESSION_SELECT}
