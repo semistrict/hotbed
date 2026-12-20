@@ -24,7 +24,7 @@ type LineEntry struct {
 // last line fits, that line's last maxBytes. cut says it returned less
 // than n lines while the log has more. A log not yet written has no lines.
 func Tail(path string, n, maxBytes int) (lines []string, cut bool, err error) {
-	entries, cut, err := TailEntries(path, n, maxBytes)
+	entries, cut, err := tailWithRetry(path, n, maxBytes, false)
 	if err != nil {
 		return nil, false, err
 	}
@@ -38,13 +38,17 @@ func Tail(path string, n, maxBytes int) (lines []string, cut bool, err error) {
 // TailEntries is Tail with each line's received timestamp (unix ms) from
 // <path>.ts.
 func TailEntries(path string, n, maxBytes int) (entries []LineEntry, cut bool, err error) {
+	return tailWithRetry(path, n, maxBytes, true)
+}
+
+func tailWithRetry(path string, n, maxBytes int, withTimestamps bool) (entries []LineEntry, cut bool, err error) {
 	// Bytes dropped while it reads read as zeros: it reads again.
 	for {
 		d, err := ReadDropped(path)
 		if err != nil {
 			return nil, false, err
 		}
-		entries, cut, err := tailEntries(path, d, n, maxBytes)
+		entries, cut, err := tailEntries(path, d, n, maxBytes, withTimestamps)
 		if err != nil {
 			return nil, false, err
 		}
@@ -62,7 +66,7 @@ type tailSeg struct {
 }
 
 // tailEntries is TailEntries of a log whose dropped bytes are d.
-func tailEntries(path string, d Dropped, n, maxBytes int) (entries []LineEntry, cut bool, err error) {
+func tailEntries(path string, d Dropped, n, maxBytes int, withTimestamps bool) (entries []LineEntry, cut bool, err error) {
 	f, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return []LineEntry{}, false, nil
@@ -137,7 +141,6 @@ func tailEntries(path string, d Dropped, n, maxBytes int) (entries []LineEntry, 
 		tail = append(tail, segs[i].data...)
 	}
 
-	tsIdx, _ := ReadTimestamps(path)
 	// logicalOff maps an index into tail to its logical offset in <path> (or -1).
 	logicalOff := func(idx int) int64 {
 		if idx < 0 {
@@ -187,19 +190,37 @@ func tailEntries(path string, d Dropped, n, maxBytes int) (entries []LineEntry, 
 		}
 	}
 
+	// Prefer the logical offset of the terminating newline (when it came
+	// from the log itself), else the last byte of the line.
+	lineOffset := func(sp span) int64 {
+		offForTs := logicalOff(sp.end)
+		if offForTs < 0 && sp.end > sp.start {
+			offForTs = logicalOff(sp.end - 1)
+		}
+		return offForTs
+	}
+
+	var tsIdx *TimestampIndex
+	if withTimestamps && len(spans) > 0 {
+		minOff := int64(-1)
+		for _, sp := range spans {
+			if o := lineOffset(sp); o >= 0 {
+				minOff = o
+				break
+			}
+		}
+		if minOff >= 0 {
+			tsIdx, _ = ReadTimestampsFrom(path, minOff)
+		}
+	}
+
 	entries = make([]LineEntry, len(spans))
 	for i, sp := range spans {
 		p := string(tail[sp.start:sp.end])
 		text := strings.ToValidUTF8(strings.TrimSuffix(p, "\r"), "\uFFFD")
 		var ts int64
 		if !tsIdx.Empty() {
-			// Prefer the logical offset of the terminating newline (when it
-			// came from the log itself), else the last byte of the line.
-			offForTs := logicalOff(sp.end)
-			if offForTs < 0 && sp.end > sp.start {
-				offForTs = logicalOff(sp.end - 1)
-			}
-			if offForTs >= 0 {
+			if offForTs := lineOffset(sp); offForTs >= 0 {
 				ts = tsIdx.At(offForTs)
 			}
 		}

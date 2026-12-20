@@ -192,6 +192,7 @@ func (w *TimestampWriter) Close() error {
 // timestamp at which those bytes were received.
 type TimestampIndex struct {
 	entries   []TimestampEntry
+	head      int   // first live index in entries; compacted lazily in TrimBefore
 	fileBytes int64 // complete records already read from <path>.ts
 	maxOffset int64 // highest EndOffset seen, preserved across TrimBefore
 }
@@ -199,10 +200,78 @@ type TimestampIndex struct {
 // ReadTimestamps loads <path>.ts. A missing sidecar returns an empty index and
 // a nil error (for legacy logs created before per-line timestamps).
 func ReadTimestamps(path string) (*TimestampIndex, error) {
+	return ReadTimestampsFrom(path, 0)
+}
+
+// tsBinarySearchMinRecords is the minimum record count in <path>.ts before
+// ReadTimestampsFrom uses binary-search ReadAt probes instead of a single read.
+const tsBinarySearchMinRecords = 256
+
+// tsBinarySearchBacktrack is how many records before the binary-search match
+// ReadTimestampsFrom starts decoding so an occasional out-of-order duplicate
+// from racing recorders does not hide a covering record or lower maxOffset.
+const tsBinarySearchBacktrack = 16
+
+// ReadTimestampsFrom loads only the records of <path>.ts needed to answer
+// queries at logical byte offsets >= minOffset, while initializing Refresh()
+// and MaxOffset() state to the end of the file. When minOffset > 0 on a large
+// sidecar, it binary-searches fixed 16-byte records in O(log N) seeks instead
+// of reading from byte 0.
+func ReadTimestampsFrom(path string, minOffset int64) (*TimestampIndex, error) {
 	idx := &TimestampIndex{}
-	if err := idx.Refresh(path); err != nil {
+	if path == "" {
+		return idx, nil
+	}
+	if minOffset <= 0 {
+		if err := idx.Refresh(path); err != nil {
+			return nil, err
+		}
+		return idx, nil
+	}
+	f, err := os.Open(tsPath(path))
+	if errors.Is(err, os.ErrNotExist) {
+		return idx, nil
+	}
+	if err != nil {
 		return nil, err
 	}
+	defer f.Close()
+
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	full := (st.Size() / tsRecordSize) * tsRecordSize
+	if full <= 0 {
+		return idx, nil
+	}
+	numRec := int(full / tsRecordSize)
+	startRec := 0
+	if numRec > tsBinarySearchMinRecords {
+		var readErr error
+		var recBuf [tsRecordSize]byte
+		startRec = sort.Search(numRec, func(i int) bool {
+			if readErr != nil {
+				return true
+			}
+			if _, err := f.ReadAt(recBuf[:], int64(i)*tsRecordSize); err != nil {
+				readErr = err
+				return true
+			}
+			return decodeTimestampEntry(recBuf[:]).EndOffset > minOffset
+		})
+		if readErr != nil {
+			return nil, readErr
+		}
+		startRec = max(0, startRec-tsBinarySearchBacktrack)
+	}
+	startByte := int64(startRec) * tsRecordSize
+	buf := make([]byte, full-startByte)
+	if _, err := io.ReadFull(io.NewSectionReader(f, startByte, full-startByte), buf); err != nil {
+		return nil, err
+	}
+	idx.appendRecords(buf, minOffset)
+	idx.fileBytes = full
 	return idx, nil
 }
 
@@ -217,6 +286,7 @@ func (idx *TimestampIndex) Refresh(path string) error {
 	if errors.Is(err, os.ErrNotExist) {
 		if idx.fileBytes > 0 {
 			idx.entries = idx.entries[:0]
+			idx.head = 0
 			idx.fileBytes = 0
 			idx.maxOffset = 0
 		}
@@ -235,6 +305,7 @@ func (idx *TimestampIndex) Refresh(path string) error {
 	if full < idx.fileBytes {
 		// Sidecar was truncated or replaced; reload from scratch.
 		idx.entries = idx.entries[:0]
+		idx.head = 0
 		idx.fileBytes = 0
 		idx.maxOffset = 0
 	}
@@ -246,6 +317,12 @@ func (idx *TimestampIndex) Refresh(path string) error {
 	if _, err := io.ReadFull(io.NewSectionReader(f, idx.fileBytes, delta), buf); err != nil {
 		return err
 	}
+	idx.appendRecords(buf, 0)
+	idx.fileBytes = full
+	return nil
+}
+
+func (idx *TimestampIndex) appendRecords(buf []byte, minOffset int64) {
 	count := len(buf) / tsRecordSize
 	for i := 0; i < count; i++ {
 		e := decodeTimestampEntry(buf[i*tsRecordSize : (i+1)*tsRecordSize])
@@ -253,39 +330,57 @@ func (idx *TimestampIndex) Refresh(path string) error {
 			// Skip non-advancing duplicates if two recorders raced.
 			continue
 		}
-		if n := len(idx.entries); n > 0 && idx.entries[n-1].TimestampMs == e.TimestampMs {
+		idx.maxOffset = e.EndOffset
+		if e.EndOffset <= minOffset {
+			continue
+		}
+		if n := len(idx.entries); n > idx.head && idx.entries[n-1].TimestampMs == e.TimestampMs {
 			idx.entries[n-1].EndOffset = e.EndOffset
 		} else {
 			idx.entries = append(idx.entries, e)
 		}
-		idx.maxOffset = e.EndOffset
 	}
-	idx.fileBytes = full
-	return nil
+}
+
+func (idx *TimestampIndex) live() []TimestampEntry {
+	if idx == nil || idx.head >= len(idx.entries) {
+		return nil
+	}
+	return idx.entries[idx.head:]
 }
 
 // TrimBefore drops entries whose EndOffset <= minOffset so streaming readers
 // keep bounded memory while preserving MaxOffset() and Refresh() state.
+// Compaction is amortized O(1) per call.
 func (idx *TimestampIndex) TrimBefore(minOffset int64) {
-	if idx == nil || len(idx.entries) == 0 || minOffset <= 0 {
+	if idx == nil || minOffset <= 0 {
 		return
 	}
-	drop := sort.Search(len(idx.entries), func(i int) bool {
-		return idx.entries[i].EndOffset > minOffset
+	live := idx.live()
+	if len(live) == 0 {
+		return
+	}
+	drop := sort.Search(len(live), func(i int) bool {
+		return live[i].EndOffset > minOffset
 	})
 	if drop == 0 {
 		return
 	}
-	if drop >= len(idx.entries) {
+	idx.head += drop
+	if idx.head >= len(idx.entries) {
 		idx.entries = idx.entries[:0]
+		idx.head = 0
 		return
 	}
-	remaining := copy(idx.entries, idx.entries[drop:])
-	idx.entries = idx.entries[:remaining]
+	if idx.head >= 256 && idx.head*2 >= len(idx.entries) {
+		remaining := copy(idx.entries, idx.entries[idx.head:])
+		idx.entries = idx.entries[:remaining]
+		idx.head = 0
+	}
 }
 
 // Empty reports whether the index has no timestamp entries.
-func (idx *TimestampIndex) Empty() bool { return idx == nil || len(idx.entries) == 0 }
+func (idx *TimestampIndex) Empty() bool { return len(idx.live()) == 0 }
 
 // MaxOffset returns the highest end offset covered by idx, or 0 when empty.
 func (idx *TimestampIndex) MaxOffset() int64 {
@@ -298,16 +393,17 @@ func (idx *TimestampIndex) MaxOffset() int64 {
 // At returns the receive timestamp (unix ms) for logical byte offset off, or 0
 // if no timestamp entry covers off.
 func (idx *TimestampIndex) At(off int64) int64 {
-	if idx == nil || len(idx.entries) == 0 || off < 0 {
+	live := idx.live()
+	if len(live) == 0 || off < 0 {
 		return 0
 	}
-	i := sort.Search(len(idx.entries), func(i int) bool {
-		return idx.entries[i].EndOffset > off
+	i := sort.Search(len(live), func(i int) bool {
+		return live[i].EndOffset > off
 	})
-	if i >= len(idx.entries) {
+	if i >= len(live) {
 		return 0
 	}
-	return idx.entries[i].TimestampMs
+	return live[i].TimestampMs
 }
 
 // SplitChunks splits data (starting at logical byte offset off) along every
@@ -317,19 +413,20 @@ func (idx *TimestampIndex) SplitChunks(off int64, data []byte, fn func(chunkOff 
 	if len(data) == 0 {
 		return nil
 	}
-	if idx == nil || len(idx.entries) == 0 {
+	live := idx.live()
+	if len(live) == 0 {
 		return fn(off, data, 0)
 	}
-	i := sort.Search(len(idx.entries), func(i int) bool {
-		return idx.entries[i].EndOffset > off
+	i := sort.Search(len(live), func(i int) bool {
+		return live[i].EndOffset > off
 	})
 	pos := off
 	rem := data
 	for len(rem) > 0 {
-		if i >= len(idx.entries) {
+		if i >= len(live) {
 			return fn(pos, rem, 0)
 		}
-		e := idx.entries[i]
+		e := live[i]
 		take := min(int64(len(rem)), e.EndOffset-pos)
 		if take <= 0 {
 			i++

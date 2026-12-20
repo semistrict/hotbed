@@ -416,16 +416,22 @@ func (s *Service) FollowLog(ctx context.Context, req *pb.FollowLogRequest, strea
 		held := false
 		if f != nil {
 			for {
-				data, next, err := cmdlog.ReadChunk(f, path, offset, buf)
+				data, next, dropped, err := cmdlog.ReadChunk(f, path, offset, buf)
 				if err != nil {
 					return err
 				}
 				if len(data) == 0 {
 					break
 				}
-				if req.Timestamps && next == offset+int64(len(data)) {
-					if tsIdx == nil || next > tsIdx.MaxOffset() {
-						tsIdx, _ = cmdlog.ReadTimestamps(path)
+				if req.Timestamps && !dropped {
+					if tsIdx == nil {
+						if idx, rerr := cmdlog.ReadTimestampsFrom(path, offset); rerr == nil {
+							tsIdx = idx
+						} else {
+							tsIdx = &cmdlog.TimestampIndex{}
+						}
+					} else if next > tsIdx.MaxOffset() {
+						_ = tsIdx.Refresh(path)
 					}
 					if follow {
 						// Every recorder writes a byte before its
@@ -451,9 +457,13 @@ func (s *Service) FollowLog(ctx context.Context, req *pb.FollowLogRequest, strea
 					}); err != nil {
 						return nil // the client went away
 					}
+					tsIdx.TrimBefore(next)
 				} else {
 					if err := send(&pb.LogChunk{Data: data, NextOffset: next}); err != nil {
 						return nil // the client went away
+					}
+					if tsIdx != nil {
+						tsIdx.TrimBefore(next)
 					}
 				}
 				offset = next

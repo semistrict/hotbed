@@ -131,16 +131,19 @@ func (p *outputPusher) pushCommand(ctx context.Context, t outputTarget, st *outp
 		if info, serr := f.Stat(); serr == nil {
 			fileSize = info.Size()
 		}
-		data, next, rerr := cmdlog.ReadChunk(f, t.logPath, offset, p.buf)
+		data, next, dropped, rerr := cmdlog.ReadChunk(f, t.logPath, offset, p.buf)
 		if rerr != nil {
 			return false, rerr
 		}
 		if len(data) > 0 {
-			if next == offset+int64(len(data)) {
+			if !dropped {
 				if st.tsIdx == nil {
-					st.tsIdx = &cmdlog.TimestampIndex{}
-				}
-				if next > st.tsIdx.MaxOffset() {
+					if idx, terr := cmdlog.ReadTimestampsFrom(t.logPath, offset); terr == nil {
+						st.tsIdx = idx
+					} else {
+						st.tsIdx = &cmdlog.TimestampIndex{}
+					}
+				} else if next > st.tsIdx.MaxOffset() {
 					_ = st.tsIdx.Refresh(t.logPath)
 				}
 				if !t.ended {

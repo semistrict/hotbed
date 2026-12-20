@@ -187,3 +187,147 @@ func TestTimestampIndexRefreshCoalescesAndTrims(t *testing.T) {
 		t.Fatalf("after delta refresh: maxOffset=%d fileBytes=%d", idx.MaxOffset(), idx.fileBytes)
 	}
 }
+
+func TestReadTimestampsFromBinarySearchAndLazyTrim(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "large.log")
+	const total = 600 // > tsBinarySearchMinRecords (256)
+	const baseTs = int64(1_700_000_000_000)
+
+	// Write 600 records (offset 10, 20, ..., 6000) with distinct timestamps every 2 records
+	// plus an out-of-order raced duplicate near the middle.
+	f, err := os.OpenFile(tsPath(path), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rec [tsRecordSize]byte
+	for i := 1; i <= total; i++ {
+		encodeTimestampEntry(&rec, int64(i*10), baseTs+int64(i/2)*100)
+		if _, err := f.Write(rec[:]); err != nil {
+			t.Fatal(err)
+		}
+		if i == 400 {
+			// Simulate a raced recorder writing an older offset right after 4000.
+			encodeTimestampEntry(&rec, 3980, baseTs+999_999)
+			if _, err := f.Write(rec[:]); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	full, err := ReadTimestamps(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Probe exact boundaries, mid-record offsets, around the raced duplicate, and past EOF.
+	for _, minOff := range []int64{0, 1, 10, 3990, 3995, 4000, 4005, 5950, 5999, 6000, 9999} {
+		sub, err := ReadTimestampsFrom(path, minOff)
+		if err != nil {
+			t.Fatalf("ReadTimestampsFrom(%d): %v", minOff, err)
+		}
+		if sub.MaxOffset() != full.MaxOffset() {
+			t.Fatalf("minOff=%d: MaxOffset=%d, want %d", minOff, sub.MaxOffset(), full.MaxOffset())
+		}
+		if sub.fileBytes != full.fileBytes {
+			t.Fatalf("minOff=%d: fileBytes=%d, want %d", minOff, sub.fileBytes, full.fileBytes)
+		}
+		for off := minOff; off <= 6010; off += 5 {
+			if got, want := sub.At(off), full.At(off); got != want {
+				t.Fatalf("minOff=%d At(%d) = %d, want %d", minOff, off, got, want)
+			}
+		}
+	}
+
+	// Tail read on large sidecar only loads a small tail slice, not all 300+ coalesced entries.
+	tailIdx, err := ReadTimestampsFrom(path, 5950)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(tailIdx.live()); got > 10 {
+		t.Fatalf("ReadTimestampsFrom(5950) kept %d entries, want <= 10", got)
+	}
+
+	// Appending after ReadTimestampsFrom works seamlessly via Refresh().
+	if err := RecordTimestamp(path, 6050, baseTs+90_000); err != nil {
+		t.Fatal(err)
+	}
+	if err := tailIdx.Refresh(path); err != nil {
+		t.Fatal(err)
+	}
+	if got := tailIdx.At(6020); got != baseTs+90_000 {
+		t.Fatalf("At(6020) after Refresh = %d, want %d", got, baseTs+90_000)
+	}
+
+	// Exercise lazy head advancement and compaction in TrimBefore across the full index.
+	if err := full.Refresh(path); err != nil {
+		t.Fatal(err)
+	}
+	for step := int64(20); step <= 6040; step += 20 {
+		full.TrimBefore(step)
+		if got, want := full.At(step), baseTs+int64((step/10+1)/2)*100; step < 6000 && got != want {
+			t.Fatalf("after TrimBefore(%d): At(%d) = %d, want %d", step, step, got, want)
+		}
+	}
+	full.TrimBefore(6050)
+	if !full.Empty() || full.head != 0 || full.MaxOffset() != 6050 {
+		t.Fatalf("after full trim: empty=%t head=%d maxOffset=%d", full.Empty(), full.head, full.MaxOffset())
+	}
+}
+
+func TestTailEntriesMatchesFullTimestampsOnLargeLog(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "many.log")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var now int64 = 1_700_000_000_000
+	tw := NewTimestampWriter(path, f)
+	tw.nowFn = func() int64 { return now }
+
+	const lines = 400 // > tsBinarySearchMinRecords
+	wantTs := make([]int64, lines)
+	for i := 0; i < lines; i++ {
+		now += 10
+		wantTs[i] = now
+		if _, err := tw.Write([]byte("line-payload\n")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	entries, cut, err := TailEntries(path, 15, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cut || len(entries) != 15 {
+		t.Fatalf("TailEntries = %d entries (cut=%t), want 15", len(entries), cut)
+	}
+	for i, e := range entries {
+		want := wantTs[lines-15+i]
+		if e.Text != "line-payload" || e.ReceivedAt != want {
+			t.Fatalf("entry[%d] = %+v, want text=line-payload ts=%d", i, e, want)
+		}
+	}
+
+	// Tail returns identical text without needing timestamps.
+	plain, cut, err := Tail(path, 15, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cut || len(plain) != 15 {
+		t.Fatalf("Tail = %d lines (cut=%t), want 15", len(plain), cut)
+	}
+	for i, line := range plain {
+		if line != "line-payload" {
+			t.Fatalf("plain[%d] = %q, want line-payload", i, line)
+		}
+	}
+}

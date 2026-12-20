@@ -292,7 +292,7 @@ func (e *Engine) waitOutput(ctx context.Context, id, path string, until *regexp.
 			}
 		}
 		for {
-			data, next, err := cmdlog.ReadChunk(f, path, off, buf)
+			data, next, _, err := cmdlog.ReadChunk(f, path, off, buf)
 			if err != nil {
 				return false, err
 			}
@@ -354,15 +354,14 @@ func timedFileSource(path string) outq.TimedSource {
 		buf := make([]byte, 256<<10)
 		var off int64
 		for {
-			data, next, err := cmdlog.ReadChunk(f, path, off, buf)
+			data, next, dropped, err := cmdlog.ReadChunk(f, path, off, buf)
 			if err != nil {
 				return err
 			}
 			if len(data) == 0 {
 				return nil
 			}
-			d, _ := cmdlog.ReadDropped(path)
-			if d.Bytes() > 0 && off >= d.From && off < d.To {
+			if dropped {
 				if err := fn(off, data, 0); err != nil {
 					return err
 				}
@@ -389,7 +388,7 @@ func fileSource(path string) outq.Source {
 		buf := make([]byte, 256<<10)
 		var off int64
 		for {
-			data, next, err := cmdlog.ReadChunk(f, path, off, buf)
+			data, next, _, err := cmdlog.ReadChunk(f, path, off, buf)
 			if err != nil {
 				return err
 			}

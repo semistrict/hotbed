@@ -161,16 +161,23 @@ func TestReadChunkFollowsAcrossDroppedBytes(t *testing.T) {
 	var out strings.Builder
 	buf := make([]byte, 300<<10)
 	off := int64(0)
+	var sawDropped int
 	for {
-		data, next, err := ReadChunk(f, path, off, buf)
+		data, next, dropped, err := ReadChunk(f, path, off, buf)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if len(data) == 0 {
 			break
 		}
+		if dropped {
+			sawDropped++
+		}
 		out.Write(data)
 		off = next
+	}
+	if sawDropped != 1 {
+		t.Errorf("sawDropped = %d, want 1", sawDropped)
 	}
 	want := string(whole[:d.From]) + Marker(d) + "\n" + string(whole[d.To:])
 	if out.String() != want {
@@ -181,9 +188,9 @@ func TestReadChunkFollowsAcrossDroppedBytes(t *testing.T) {
 	}
 	// From an offset inside the dropped bytes, a reader that fell behind
 	// gets a marker for what it missed, then the tail.
-	data, next, err := ReadChunk(f, path, 3<<20, buf)
-	if want := "\n" + Marker(Dropped{From: 3 << 20, To: d.To}) + "\n"; err != nil || string(data) != want || next != d.To {
-		t.Errorf("from inside the dropped bytes: %q, %d, %v", data, next, err)
+	data, next, dropped, err := ReadChunk(f, path, 3<<20, buf)
+	if want := "\n" + Marker(Dropped{From: 3 << 20, To: d.To}) + "\n"; err != nil || !dropped || string(data) != want || next != d.To {
+		t.Errorf("from inside the dropped bytes: %q, %d, dropped=%t, %v", data, next, dropped, err)
 	}
 }
 
@@ -226,9 +233,9 @@ func TestDroppedBytesInsideLines(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	data, next, err := ReadChunk(f, path, d.From, make([]byte, 4096))
-	if err != nil || string(data) != "\n"+Marker(d)+"\n" || next != d.To {
-		t.Errorf("ReadChunk at the dropped bytes = %q %d %v, want the marker on its own line", data, next, err)
+	data, next, dropped, err := ReadChunk(f, path, d.From, make([]byte, 4096))
+	if err != nil || !dropped || string(data) != "\n"+Marker(d)+"\n" || next != d.To {
+		t.Errorf("ReadChunk at the dropped bytes = %q %d dropped=%t %v, want the marker on its own line", data, next, dropped, err)
 	}
 }
 
