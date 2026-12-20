@@ -89,6 +89,10 @@ func (tr *trackingRuntime) Teardown(ctx context.Context, wsID string) error {
 	return nil
 }
 
+func (tr *trackingRuntime) TeardownForDiscard(ctx context.Context, wsID string) error {
+	return tr.Teardown(ctx, wsID)
+}
+
 func (tr *trackingRuntime) tornCount(wsID string) int {
 	tr.mu.Lock()
 	defer tr.mu.Unlock()

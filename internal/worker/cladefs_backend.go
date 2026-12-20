@@ -2469,11 +2469,18 @@ func (e *Engine) CaptureWorkspaceBase(ctx context.Context, req *pb.CaptureWorksp
 // cancellation with bounded timeouts so a canceled ReleaseWorkspace RPC (e.g.
 // client timeout or tunnel reconnect during deploy) never aborts VM teardown or
 // skips DeleteWorkspace and orphans the workspace's cladefs cell.
+func (e *Engine) teardownForDiscard(ctx context.Context, id string) error {
+	if d, ok := e.cfg.Runtime.(interface{ TeardownForDiscard(context.Context, string) error }); ok {
+		return d.TeardownForDiscard(ctx, id)
+	}
+	return e.cfg.Runtime.Teardown(ctx, id)
+}
+
 func (e *Engine) dropCladefsWorkspace(ctx context.Context, b cladefsBackend, id string) {
 	base := context.WithoutCancel(ctx)
 	if e.usesRuntime(id) {
 		tctx, cancel := context.WithTimeout(base, 3*time.Minute)
-		if err := e.cfg.Runtime.Teardown(tctx, id); err != nil {
+		if err := e.teardownForDiscard(tctx, id); err != nil {
 			slog.Warn("tear down a workspace's runtime", "workspace", id, "err", err)
 		}
 		cancel()

@@ -1731,3 +1731,51 @@ func TestManagerFreeGetsFreshDeadlineAfterSlowStop(t *testing.T) {
 		}
 	})
 }
+
+func TestManagerStopForDiscardSkipsGuestShutdownAndWaitLoop(t *testing.T) {
+	ctx := t.Context()
+
+	// Shutdown RPC would block for 2s and ShutdownTimeout is 2s, so if
+	// StopForDiscard mistakenly ran guest Shutdown or the graceful-poweroff
+	// waitLoop it would stall for seconds instead of stopping the VMM unit
+	// immediately.
+	fv := newFakeVMM()
+	dialer, shutdownCalled := startSlowShutdownGuestd(t, 2*time.Second, false)
+	mgr, err := NewManager(Config{
+		RunDir:              shortSockDir(t),
+		DisableNetwork:      true,
+		BootTimeout:         5 * time.Second,
+		ShutdownTimeout:     2 * time.Second,
+		SyncShutdownTimeout: 5 * time.Second,
+	}, WithVMM(fv), WithDialerFactory(dialer))
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	inst, err := mgr.Start(ctx, LaunchSpec{
+		ID:           "ws-discard",
+		CellHostPath: "0/40",
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	start := time.Now()
+	if err := mgr.StopForDiscard(ctx, "ws-discard"); err != nil {
+		t.Fatalf("StopForDiscard: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed >= time.Second {
+		t.Fatalf("StopForDiscard took %v, expected immediate VMM stop without waiting for guest shutdown", elapsed)
+	}
+	if shutdownCalled.Load() {
+		t.Fatal("StopForDiscard called guest Shutdown RPC; want VMM-only stop")
+	}
+	if st, _ := fv.Status(ctx, inst.UnitName); st.Alive() {
+		t.Fatalf("VM unit %s still alive after StopForDiscard", inst.UnitName)
+	}
+	if _, err := os.Stat(inst.Dir); !os.IsNotExist(err) {
+		t.Fatalf("expected %s removed after StopForDiscard", inst.Dir)
+	}
+	if mgr.Get("ws-discard") != nil {
+		t.Fatal("expected ws-discard removed from Manager.instances after StopForDiscard")
+	}
+}

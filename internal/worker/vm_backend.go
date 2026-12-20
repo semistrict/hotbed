@@ -720,7 +720,7 @@ func (b *VMBackend) stopBuildVM(ctx context.Context, vmID string, syncFS bool) e
 	if syncFS {
 		return b.mgr.StopForCapture(sctx, vmID)
 	}
-	return b.mgr.Stop(sctx, vmID, false)
+	return b.mgr.StopForDiscard(sctx, vmID)
 }
 
 // startBuildVM boots build VM vmID on cell.
@@ -1136,7 +1136,7 @@ func (b *VMBackend) abandonPreparedVM(ctx context.Context, wsID string) error {
 	if inst == nil {
 		return nil
 	}
-	if err := b.mgr.Stop(ctx, wsID, false); err != nil {
+	if err := b.mgr.StopForDiscard(ctx, wsID); err != nil {
 		return fmt.Errorf("stop the VM workspace %s booted before the restart: %w", wsID, err)
 	}
 	tenant, cell, ok := cladefs.ParseCellID(inst.CellPath)
@@ -1719,7 +1719,7 @@ func (b *VMBackend) EnsureVM(ctx context.Context, wsID string, want unit.VMBoot)
 			// Tracked Firecracker process already exited (e.g. exit 158 after
 			// cladefsd restart): clean up its stale state and boot a fresh VM
 			// on the cell.
-			_ = b.mgr.Stop(ctx, wsID, false)
+			_ = b.mgr.StopForDiscard(ctx, wsID)
 		case b.bootDiffers(wsID, want):
 			// Booted otherwise before anything ran in it (to sync a
 			// checkout, say): boot it again as asked.
@@ -1841,6 +1841,23 @@ func (b *VMBackend) StopVM(ctx context.Context, wsID string) error {
 	delete(b.wsNormalized, wsID)
 	b.mu.Unlock()
 	return b.mgr.StopVM(ctx, wsID)
+}
+
+// StopVMForDiscard stops wsID's VM right before workspace deletion. For a
+// normal ephemeral workspace whose cell is about to be deleted, it skips guest
+// filesystem sync and graceful power-off so teardown does not flush throwaway
+// dirty pages. For a preserved resumable capture cell (wsPreserve[wsID]), it
+// still performs a clean SyncFS stop so the preserved filesystem stays intact
+// in R2 for future resume.
+func (b *VMBackend) StopVMForDiscard(ctx context.Context, wsID string) error {
+	b.mu.Lock()
+	preserve := b.wsPreserve[wsID]
+	delete(b.wsNormalized, wsID)
+	b.mu.Unlock()
+	if preserve {
+		return b.mgr.StopVM(ctx, wsID)
+	}
+	return b.mgr.StopForDiscard(ctx, wsID)
 }
 
 // StopVMForCapture stops wsID's VM with /work ownership normalization before

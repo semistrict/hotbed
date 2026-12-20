@@ -326,9 +326,10 @@ func TestProjectBaseIsTheNodesWhileItPrepares(t *testing.T) {
 
 type ctxCheckRuntime struct {
 	*runtime.GuestRuntime
-	called      bool
-	ctxErr      error
-	hasDeadline bool
+	called        bool
+	discardCalled bool
+	ctxErr        error
+	hasDeadline   bool
 }
 
 func (r *ctxCheckRuntime) Teardown(ctx context.Context, _ string) error {
@@ -336,6 +337,11 @@ func (r *ctxCheckRuntime) Teardown(ctx context.Context, _ string) error {
 	r.ctxErr = ctx.Err()
 	_, r.hasDeadline = ctx.Deadline()
 	return nil
+}
+
+func (r *ctxCheckRuntime) TeardownForDiscard(ctx context.Context, wsID string) error {
+	r.discardCalled = true
+	return r.Teardown(ctx, wsID)
 }
 
 type ctxCheckDropBackend struct {
@@ -371,8 +377,8 @@ func TestDropCladefsWorkspaceDetachesFromCallerCancel(t *testing.T) {
 	backend := &ctxCheckDropBackend{}
 	eng.dropCladefsWorkspace(canceledCtx, backend, "ws-drop")
 
-	if !rt.called || rt.ctxErr != nil || !rt.hasDeadline {
-		t.Fatalf("Teardown(called=%v, ctxErr=%v, hasDeadline=%v), want called with live bounded ctx", rt.called, rt.ctxErr, rt.hasDeadline)
+	if !rt.called || !rt.discardCalled || rt.ctxErr != nil || !rt.hasDeadline {
+		t.Fatalf("TeardownForDiscard(called=%v, discardCalled=%v, ctxErr=%v, hasDeadline=%v), want called via discard path with live bounded ctx", rt.called, rt.discardCalled, rt.ctxErr, rt.hasDeadline)
 	}
 	if !backend.called || backend.ctxErr != nil || !backend.hasDeadline {
 		t.Fatalf("DeleteWorkspace(called=%v, ctxErr=%v, hasDeadline=%v), want called with live bounded ctx", backend.called, backend.ctxErr, backend.hasDeadline)

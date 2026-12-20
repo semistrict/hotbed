@@ -69,6 +69,16 @@ func (g *GuestRuntime) TeardownForCapture(ctx context.Context, wsID string) erro
 	return g.vms.StopVM(ctx, wsID)
 }
 
+// TeardownForDiscard stops wsID's VM immediately before its backing storage is
+// deleted, skipping guest filesystem sync and graceful power-off when supported
+// by the resolver.
+func (g *GuestRuntime) TeardownForDiscard(ctx context.Context, wsID string) error {
+	if discardStopper, ok := g.vms.(interface{ StopVMForDiscard(context.Context, string) error }); ok {
+		return discardStopper.StopVMForDiscard(ctx, wsID)
+	}
+	return g.vms.StopVM(ctx, wsID)
+}
+
 // IsVMRunning reports whether wsID currently has a live Firecracker VM process
 // attached.
 func (g *GuestRuntime) IsVMRunning(wsID string) bool {

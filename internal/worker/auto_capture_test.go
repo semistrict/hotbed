@@ -1856,6 +1856,101 @@ func TestVMBackendCaptureWorkspaceBaseNormalizesAlreadyStoppedVM(t *testing.T) {
 	}
 }
 
+func TestVMBackendStopVMForDiscardRespectsPreservedCell(t *testing.T) {
+	ctx := t.Context()
+	capi := newStrictVMCladefsClient()
+	fl := newFakeVMLauncher()
+
+	var mu sync.Mutex
+	var shutdownReqs []*guestdv1.ShutdownRequest
+
+	sockDir, err := os.MkdirTemp("/tmp", "hb-discard-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sock := filepath.Join(sockDir, "guestd.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/guestd.v1.GuestService/Health", func(w http.ResponseWriter, r *http.Request) {
+		b, _ := proto.Marshal(&guestdv1.HealthResponse{})
+		w.Header().Set("Content-Type", "application/proto")
+		_, _ = w.Write(b)
+	})
+	mux.HandleFunc("/guestd.v1.GuestService/Shutdown", func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req guestdv1.ShutdownRequest
+		_ = proto.Unmarshal(body, &req)
+		mu.Lock()
+		shutdownReqs = append(shutdownReqs, &req)
+		mu.Unlock()
+		b, _ := proto.Marshal(&guestdv1.ShutdownResponse{})
+		w.Header().Set("Content-Type", "application/proto")
+		_, _ = w.Write(b)
+	})
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		_ = ln.Close()
+	})
+	dialer := func(string) guestd.DialFunc {
+		return guestd.UnixMapDialer(map[uint32]string{guestd.ControlPort: sock})
+	}
+
+	runDir, err := os.MkdirTemp("/tmp", "hb-discrun-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(runDir) })
+	b := newTestVMBackendAt(t, capi, fl, t.TempDir(), runDir, dialer)
+	baseRef := cladefs.CellRef{Tenant: 1, Cell: 100, Version: 5}
+
+	// 1. Ephemeral workspace (wsPreserve=false): StopVMForDiscard skips guest
+	// Shutdown completely so releasing a workspace does not flush throwaway
+	// dirty pages to cladefs right before deleting the cell.
+	if _, err := b.PrepareWorkspace(ctx, "ws-ephem", baseRef, 1, false); err != nil {
+		t.Fatalf("PrepareWorkspace ws-ephem: %v", err)
+	}
+	if _, err := b.EnsureVM(ctx, "ws-ephem", unit.VMBoot{}); err != nil {
+		t.Fatalf("EnsureVM ws-ephem: %v", err)
+	}
+	if err := b.StopVMForDiscard(ctx, "ws-ephem"); err != nil {
+		t.Fatalf("StopVMForDiscard ws-ephem: %v", err)
+	}
+	mu.Lock()
+	gotEphem := len(shutdownReqs)
+	mu.Unlock()
+	if gotEphem != 0 {
+		t.Fatalf("StopVMForDiscard on ephemeral workspace sent %d guest Shutdown RPCs, want 0", gotEphem)
+	}
+
+	// 2. Preserved resumable capture workspace (wsPreserve=true):
+	// StopVMForDiscard must still run guest Shutdown(SyncFs=true) so the
+	// preserved R2 cell stays clean for future resume.
+	if _, err := b.PrepareWorkspace(ctx, "ws-pres", baseRef, 2, true); err != nil {
+		t.Fatalf("PrepareWorkspace ws-pres: %v", err)
+	}
+	b.mu.Lock()
+	b.wsPreserve["ws-pres"] = true
+	b.mu.Unlock()
+	if _, err := b.EnsureVM(ctx, "ws-pres", unit.VMBoot{}); err != nil {
+		t.Fatalf("EnsureVM ws-pres: %v", err)
+	}
+	if err := b.StopVMForDiscard(ctx, "ws-pres"); err != nil {
+		t.Fatalf("StopVMForDiscard ws-pres: %v", err)
+	}
+	mu.Lock()
+	reqs := append([]*guestdv1.ShutdownRequest(nil), shutdownReqs...)
+	mu.Unlock()
+	if len(reqs) != 1 || !reqs[0].GetSyncFs() {
+		t.Fatalf("StopVMForDiscard on preserved workspace sent reqs=%+v, want 1 req with SyncFs=true", reqs)
+	}
+}
+
 type failingCaptureTeardownRuntime struct {
 	runtime.WorkspaceRuntime
 	mu             sync.Mutex

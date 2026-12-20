@@ -133,6 +133,12 @@ type stopOp struct {
 type StopOptions struct {
 	SyncFS             bool
 	NormalizeWorkOwner bool
+	// Discard skips guest Shutdown/PowerOff and immediately stops the VMM unit.
+	// Use only when the VM's underlying storage is about to be deleted
+	// (workspace release, failed/cancelled base build) or the VMM process has
+	// already exited, so teardown does not flush throwaway dirty pages or wait
+	// for guest shutdown. Ignored when SyncFS is true.
+	Discard bool
 }
 
 // Manager launches, tracks, reconnects, and tears down VMs, which its VMM
@@ -916,8 +922,17 @@ func (m *Manager) StopForCapture(ctx context.Context, id string) error {
 	return m.StopWithOptions(ctx, id, StopOptions{SyncFS: true, NormalizeWorkOwner: true})
 }
 
+// StopForDiscard immediately terminates id's VM without syncing guest
+// filesystems or waiting for a graceful guest power-off. Callers must use this
+// only when the VM's underlying cell/volume will be deleted immediately or the
+// VMM process has already exited.
+func (m *Manager) StopForDiscard(ctx context.Context, id string) error {
+	return m.StopWithOptions(ctx, id, StopOptions{Discard: true})
+}
+
 func (m *Manager) StopWithOptions(ctx context.Context, id string, opts StopOptions) (retErr error) {
 	syncFS := opts.SyncFS
+	discard := opts.Discard && !syncFS
 	m.mu.Lock()
 	if op, ok := m.stopping[id]; ok {
 		m.mu.Unlock()
@@ -976,7 +991,7 @@ func (m *Manager) StopWithOptions(ctx context.Context, id string, opts StopOptio
 			}
 			cancel()
 		}
-	} else if inst.Client != nil && ctx.Err() == nil {
+	} else if !discard && inst.Client != nil && ctx.Err() == nil {
 		sctx, cancel := context.WithTimeout(ctx, m.cfg.ShutdownTimeout)
 		_ = inst.Client.Shutdown(sctx, &guestdv1.ShutdownRequest{
 			SyncFs:       false,
@@ -986,7 +1001,7 @@ func (m *Manager) StopWithOptions(ctx context.Context, id string, opts StopOptio
 		cancel()
 	}
 
-	if syncErr == nil && inst.Client != nil && ctx.Err() == nil {
+	if !discard && syncErr == nil && inst.Client != nil && ctx.Err() == nil {
 		// Wait briefly for the VM to exit cleanly on its own after PowerOff.
 		deadline := time.Now().Add(m.cfg.ShutdownTimeout)
 	waitLoop:
@@ -1076,7 +1091,7 @@ func (m *Manager) EnsureNotRunning(ctx context.Context, id string) error {
 		return fmt.Errorf("vm %s (%s): %w", id, unit, ErrVMRunning)
 	}
 	if tracked {
-		return m.Stop(ctx, id, false)
+		return m.StopForDiscard(ctx, id)
 	}
 	return nil
 }
