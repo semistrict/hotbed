@@ -1943,3 +1943,101 @@ func TestApplySkipsRedundantForksOnNonSubmoduleRepo(t *testing.T) {
 		}
 	}
 }
+
+func TestAnchorCommitAndSnapshotPureGoFastPaths(t *testing.T) {
+	remote := t.TempDir()
+	git(t, remote, "init", "--bare", "-b", "main")
+
+	work := t.TempDir()
+	git(t, work, "clone", "--quiet", remote, ".")
+	git(t, work, "config", "user.email", "t@t")
+	git(t, work, "config", "user.name", "t")
+	write(t, filepath.Join(work, "sub", "a.txt"), "one\n")
+	git(t, work, "add", ".")
+	git(t, work, "commit", "-q", "-m", "init")
+	git(t, work, "push", "-q", "-u", "origin", "main")
+	mainSHA := strings.TrimSpace(git(t, work, "rev-parse", "HEAD"))
+
+	// Fast path: HEAD == origin/main (loose refs).
+	anchor, ts := AnchorCommit(t.Context(), work)
+	if anchor != mainSHA || ts <= 0 {
+		t.Fatalf("AnchorCommit(loose) = (%q, %d), want (%q, >0)", anchor, ts, mainSHA)
+	}
+
+	// Fast path after packing all refs into packed-refs.
+	git(t, work, "pack-refs", "--all")
+	anchor, ts = AnchorCommit(t.Context(), work)
+	if anchor != mainSHA || ts <= 0 {
+		t.Fatalf("AnchorCommit(packed) = (%q, %d), want (%q, >0)", anchor, ts, mainSHA)
+	}
+
+	// Linked worktree (commondir) on a branch ahead of origin/main must still
+	// return merge-base(HEAD, origin/main) == mainSHA.
+	wt := filepath.Join(t.TempDir(), "wt")
+	git(t, work, "worktree", "add", "-q", "-b", "feat", wt)
+	write(t, filepath.Join(wt, "sub", "b.txt"), "two\n")
+	git(t, wt, "add", ".")
+	git(t, wt, "commit", "-q", "-m", "feat")
+	anchor, ts = AnchorCommit(t.Context(), wt)
+	if anchor != mainSHA || ts <= 0 {
+		t.Fatalf("AnchorCommit(worktree feat) = (%q, %d), want (%q, >0)", anchor, ts, mainSHA)
+	}
+
+	// Snapshot from root, subdir, symlinked root, and linked worktree all
+	// produce canonical Snap.Root and valid Snapshot/BundleForSyncWithHave.
+	wantRoot := strings.TrimSpace(git(t, work, "rev-parse", "--show-toplevel"))
+	snapRoot, err := Snapshot(t.Context(), work)
+	if err != nil {
+		t.Fatalf("Snapshot(root): %v", err)
+	}
+	if snapRoot.Root != wantRoot || snapRoot.Head != mainSHA {
+		t.Fatalf("Snapshot(root) = {Root:%q Head:%q}, want {%q %q}", snapRoot.Root, snapRoot.Head, wantRoot, mainSHA)
+	}
+	snapSub, err := Snapshot(t.Context(), filepath.Join(work, "sub"))
+	if err != nil {
+		t.Fatalf("Snapshot(subdir): %v", err)
+	}
+	if snapSub.Root != wantRoot || snapSub.Commit != snapRoot.Commit {
+		t.Fatalf("Snapshot(subdir) = %+v, want same root/commit as %+v", snapSub, snapRoot)
+	}
+	link := filepath.Join(t.TempDir(), "repo-link")
+	if err := os.Symlink(work, link); err != nil {
+		t.Fatal(err)
+	}
+	snapLink, err := Snapshot(t.Context(), link)
+	if err != nil {
+		t.Fatalf("Snapshot(symlink): %v", err)
+	}
+	if snapLink.Root != wantRoot || snapLink.Commit != snapRoot.Commit {
+		t.Fatalf("Snapshot(symlink) = %+v, want same root/commit as %+v", snapLink, snapRoot)
+	}
+
+	// BundleForSyncWithHave when base == snap.Head takes the fast path cleanly.
+	write(t, filepath.Join(work, "sub", "a.txt"), "edited\n")
+	editedSnap, err := Snapshot(t.Context(), work)
+	if err != nil {
+		t.Fatalf("Snapshot(edited): %v", err)
+	}
+	var buf bytes.Buffer
+	br, err := BundleForSyncWithHave(t.Context(), editedSnap, mainSHA, "", &buf)
+	if err != nil {
+		t.Fatalf("BundleForSyncWithHave(base == snap.Head): %v", err)
+	}
+	if !br.HasAnchor || br.Commit != editedSnap.Commit || buf.Len() == 0 {
+		t.Fatalf("BundleForSyncWithHave = %+v (len=%d), want HasAnchor=true commit=%s", br, buf.Len(), editedSnap.Commit)
+	}
+
+	// Local-only repo without origin still anchors to HEAD.
+	localOnly := t.TempDir()
+	git(t, localOnly, "init", "-q", "-b", "main")
+	git(t, localOnly, "config", "user.email", "t@t")
+	git(t, localOnly, "config", "user.name", "t")
+	write(t, filepath.Join(localOnly, "f.txt"), "hi\n")
+	git(t, localOnly, "add", ".")
+	git(t, localOnly, "commit", "-q", "-m", "local")
+	localSHA := strings.TrimSpace(git(t, localOnly, "rev-parse", "HEAD"))
+	anchor, ts = AnchorCommit(t.Context(), localOnly)
+	if anchor != localSHA || ts <= 0 {
+		t.Fatalf("AnchorCommit(local-only) = (%q, %d), want (%q, >0)", anchor, ts, localSHA)
+	}
+}

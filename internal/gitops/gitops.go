@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -263,6 +264,18 @@ type Sub struct {
 // whose parent is HEAD. Each populated submodule is snapshotted first, the
 // same way, and the commit records the submodule's snapshot.
 func Snapshot(ctx context.Context, dir string) (Snap, error) {
+	if os.Getenv("GIT_DIR") == "" && os.Getenv("GIT_WORK_TREE") == "" {
+		if absDir, err := filepath.Abs(dir); err == nil {
+			if realDir, err := filepath.EvalSymlinks(absDir); err == nil {
+				if gitDir := resolveGitDir(realDir); gitDir != "" && isGitDir(gitDir) {
+					if realGitDir, err := filepath.EvalSymlinks(gitDir); err == nil {
+						gitDir = realGitDir
+					}
+					return snapshot(ctx, realDir, gitDir, true)
+				}
+			}
+		}
+	}
 	out, err := Git{Dir: dir}.Run(ctx, "rev-parse", "--show-toplevel", "--absolute-git-dir")
 	if err != nil {
 		return Snap{}, refused("%s is not in a git worktree", dir)
@@ -300,6 +313,22 @@ func copyIndex(src, dst string) error {
 // and a parent's tree changes only when a submodule's state does.
 func snapshot(ctx context.Context, root, gitDir string, always bool) (Snap, error) {
 	g := Git{Dir: root}
+	// Read HEAD's commit/tree/timestamp concurrently with index scanning and
+	// staging so it stays off Snapshot's critical path.
+	headCtx, cancelHead := context.WithCancel(ctx)
+	var (
+		headWG   sync.WaitGroup
+		headInfo string
+		headErr  error
+	)
+	defer func() {
+		cancelHead()
+		headWG.Wait()
+	}()
+	headWG.Go(func() {
+		headInfo, headErr = g.Run(headCtx, "log", "-1", "--format=%H %T %ct", "HEAD", "--")
+	})
+
 	paths, err := scanIndex(ctx, g, true)
 	if err != nil {
 		return Snap{}, err
@@ -327,9 +356,16 @@ func snapshot(ctx context.Context, root, gitDir string, always bool) (Snap, erro
 	}
 
 	if gitDir == "" {
-		gitDir, err = g.Run(ctx, "rev-parse", "--absolute-git-dir")
-		if err != nil {
-			return Snap{}, err
+		if os.Getenv("GIT_DIR") == "" && os.Getenv("GIT_WORK_TREE") == "" {
+			if gd := resolveGitDir(root); gd != "" && isGitDir(gd) {
+				gitDir = gd
+			}
+		}
+		if gitDir == "" {
+			gitDir, err = g.Run(ctx, "rev-parse", "--absolute-git-dir")
+			if err != nil {
+				return Snap{}, err
+			}
 		}
 	}
 	tmp, err := os.CreateTemp("", "hotbed-index-*")
@@ -362,8 +398,9 @@ func snapshot(ctx context.Context, root, gitDir string, always bool) (Snap, erro
 	// Unsigned: a signature would differ each time, and so would the commit.
 	args := []string{"commit-tree", "--no-gpg-sign", snap.Tree, "-m", "hotbed sync"}
 	date := "@0 +0000"
-	if info, err := g.Run(ctx, "log", "-1", "--format=%H %T %ct", "HEAD", "--"); err == nil && info != "" {
-		fields := strings.Fields(info)
+	headWG.Wait()
+	if headErr == nil && headInfo != "" {
+		fields := strings.Fields(headInfo)
 		if len(fields) == 3 {
 			head, headTree, when := fields[0], fields[1], fields[2]
 			snap.Head = head
@@ -559,6 +596,18 @@ type SubBundle struct {
 // returns ("", 0) when dir is not a repo or has no commits.
 func AnchorCommit(ctx context.Context, dir string) (string, int64) {
 	g := Git{Dir: dir}
+	var gitDir, headOID string
+	var isReftable bool
+	if os.Getenv("GIT_DIR") == "" && os.Getenv("GIT_WORK_TREE") == "" {
+		if absDir, err := filepath.Abs(dir); err == nil {
+			if gd := resolveGitDir(absDir); gd != "" && isGitDir(gd) {
+				gitDir = gd
+				headOID = readHEADFromGitDir(gd)
+				_, rtErr := os.Stat(filepath.Join(gitCommonDir(gd), "reftable"))
+				isReftable = rtErr == nil
+			}
+		}
+	}
 	var commit string
 	seen := make([]string, 0, 3)
 	tryRef := func(ref string) bool {
@@ -566,13 +615,29 @@ func AnchorCommit(ctx context.Context, dir string) (string, int64) {
 			return false
 		}
 		seen = append(seen, ref)
+		if gitDir != "" && !isReftable {
+			refOID := readRefFromGitDir(gitDir, ref)
+			if refOID == "" {
+				return false
+			}
+			if headOID != "" && strings.EqualFold(headOID, refOID) {
+				commit = headOID
+				return true
+			}
+		}
 		if mb, err := g.Run(ctx, "merge-base", "HEAD", ref); err == nil && ValidateSHA(mb) == nil {
 			commit = mb
 			return true
 		}
 		return false
 	}
-	if sym, err := g.Run(ctx, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"); err == nil && sym != "" {
+	var sym string
+	if gitDir != "" && !isReftable {
+		sym = readSymRefFromGitDir(gitDir, "refs/remotes/origin/HEAD")
+	} else if out, err := g.Run(ctx, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"); err == nil && out != "" {
+		sym = out
+	}
+	if sym != "" {
 		tryRef(sym)
 	}
 	if commit == "" {
@@ -583,7 +648,9 @@ func AnchorCommit(ctx context.Context, dir string) (string, int64) {
 		}
 	}
 	if commit == "" {
-		if head, err := g.Run(ctx, "rev-parse", "--verify", "--quiet", "HEAD"); err == nil && ValidateSHA(head) == nil {
+		if headOID != "" {
+			commit = headOID
+		} else if head, err := g.Run(ctx, "rev-parse", "--verify", "--quiet", "HEAD"); err == nil && ValidateSHA(head) == nil {
 			commit = head
 		}
 	}
@@ -638,17 +705,31 @@ func BundleForSyncWithHave(ctx context.Context, snap Snap, base, have string, w 
 	g := Git{Dir: snap.Root}
 	baseValid := base != "" && ValidateSHA(base) == nil
 	haveValid := have != "" && !strings.EqualFold(have, base) && ValidateSHA(have) == nil
+	baseMatchesSnap := baseValid && ((snap.Head != "" && strings.EqualFold(base, snap.Head)) || strings.EqualFold(base, snap.Commit))
+	haveMatchesSnap := haveValid && ((snap.Head != "" && strings.EqualFold(have, snap.Head)) || strings.EqualFold(have, snap.Commit))
 	var basePresent, havePresent bool
 	switch {
+	case baseMatchesSnap && haveMatchesSnap:
+		basePresent, havePresent = true, true
+	case baseMatchesSnap && haveValid:
+		basePresent = true
+		havePresent = hasCommit(ctx, g, have)
+	case baseMatchesSnap:
+		basePresent = true
+	case baseValid && haveMatchesSnap:
+		basePresent = hasCommit(ctx, g, base)
+		havePresent = true
 	case baseValid && haveValid:
 		present := hasCommits(ctx, g, base, have)
 		basePresent, havePresent = present[0], present[1]
 	case baseValid:
 		basePresent = hasCommit(ctx, g, base)
+	case haveMatchesSnap:
+		havePresent = true
 	case haveValid:
 		havePresent = hasCommit(ctx, g, have)
 	}
-	if basePresent && hasCommonAncestor(ctx, g, snap.Commit, base) {
+	if basePresent && (baseMatchesSnap || hasCommonAncestor(ctx, g, snap.Commit, base)) {
 		haveCommit := ""
 		subBase := base
 		if havePresent {
@@ -1783,6 +1864,72 @@ func readHEAD(dir string) string {
 	return readHEADFromGitDir(resolveGitDir(dir))
 }
 
+func gitCommonDir(gitDir string) string {
+	if gitDir == "" {
+		return ""
+	}
+	if rawCommon, err := os.ReadFile(filepath.Join(gitDir, "commondir")); err == nil {
+		if common := strings.TrimSpace(string(rawCommon)); common != "" {
+			if !filepath.IsAbs(common) {
+				common = filepath.Join(gitDir, common)
+			}
+			return filepath.Clean(common)
+		}
+	}
+	return gitDir
+}
+
+// readSymRefFromGitDir reads a symbolic ref target (e.g. "refs/remotes/origin/main"
+// from "refs/remotes/origin/HEAD") without spawning git, or "" if not a symbolic ref.
+func readSymRefFromGitDir(gitDir, ref string) string {
+	if gitDir == "" || !strings.HasPrefix(ref, "refs/") || !filepath.IsLocal(filepath.FromSlash(ref)) {
+		return ""
+	}
+	common := gitCommonDir(gitDir)
+	raw, err := os.ReadFile(filepath.Join(common, filepath.FromSlash(ref)))
+	if err != nil {
+		return ""
+	}
+	target, ok := strings.CutPrefix(strings.TrimSpace(string(raw)), "ref:")
+	if !ok {
+		return ""
+	}
+	target = strings.TrimSpace(target)
+	if !strings.HasPrefix(target, "refs/") || !filepath.IsLocal(filepath.FromSlash(target)) {
+		return ""
+	}
+	return target
+}
+
+// readRefFromGitDir resolves ref (a "refs/..." path) to its hex OID via loose
+// ref files (following up to 4 symbolic indirections) or packed-refs without
+// spawning git, or "" if unresolved.
+func readRefFromGitDir(gitDir, ref string) string {
+	if gitDir == "" {
+		return ""
+	}
+	common := gitCommonDir(gitDir)
+	cur := ref
+	for range 4 {
+		if !strings.HasPrefix(cur, "refs/") || !filepath.IsLocal(filepath.FromSlash(cur)) {
+			return ""
+		}
+		if raw, err := os.ReadFile(filepath.Join(common, filepath.FromSlash(cur))); err == nil {
+			line := strings.TrimSpace(string(raw))
+			if ValidateSHA(line) == nil {
+				return line
+			}
+			if target, ok := strings.CutPrefix(line, "ref:"); ok {
+				cur = strings.TrimSpace(target)
+				continue
+			}
+			return ""
+		}
+		return readPackedRef(common, cur)
+	}
+	return ""
+}
+
 func readHEADFromGitDir(gitDir string) string {
 	if gitDir == "" {
 		return ""
@@ -1799,23 +1946,7 @@ func readHEADFromGitDir(gitDir string) string {
 	if !ok {
 		return ""
 	}
-	ref = strings.TrimSpace(ref)
-	if !strings.HasPrefix(ref, "refs/") || !filepath.IsLocal(filepath.FromSlash(ref)) {
-		return ""
-	}
-	refDir := gitDir
-	if rawCommon, err := os.ReadFile(filepath.Join(gitDir, "commondir")); err == nil {
-		if common := strings.TrimSpace(string(rawCommon)); common != "" {
-			if !filepath.IsAbs(common) {
-				common = filepath.Join(gitDir, common)
-			}
-			refDir = filepath.Clean(common)
-		}
-	}
-	if oid := readLooseRef(refDir, ref); oid != "" {
-		return oid
-	}
-	return readPackedRef(refDir, ref)
+	return readRefFromGitDir(gitDir, strings.TrimSpace(ref))
 }
 
 func readPackedRef(gitDir, ref string) string {
