@@ -191,7 +191,7 @@ const ephemeralAutoPromoteIdleGrace = 2 * time.Minute
 const (
 	warmVMMinHeadroom      int64 = 24 << 30
 	warmVMMinHeadroomFloor int64 = 2 << 30
-	warmVMMaxUsedPercent         = 65
+	warmVMMaxUsedPercent         = 80
 )
 
 // keepWarmVMsLocked reports whether this host currently has plentiful free
@@ -728,7 +728,12 @@ func (e *Engine) scheduleGuestCacheReclaimLocked(now time.Time, mem sysinfo.Mem,
 // applyViaRuntime delegates git bundle application inside a VM workspace to
 // hotbed-guestd over AF_VSOCK (Connect Sync stream), without touching host paths.
 func (e *Engine) applyViaRuntime(ctx context.Context, wsID, repo, bundlePath, commit, baseCommit string, subs []gitops.SubCheckout, timings *runtime.SyncTimings) (int, error) {
-	defer e.useVM(wsID)()
+	lockStart := time.Now()
+	releaseVM := e.useVM(wsID)
+	if timings != nil {
+		timings.VMLockWait += time.Since(lockStart)
+	}
+	defer releaseVM()
 	_, uid, gid := e.guestIdentity()
 	spec := runtime.SyncSpec{
 		Repo:       repo,

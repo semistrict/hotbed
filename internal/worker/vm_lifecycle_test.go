@@ -1402,7 +1402,11 @@ func TestWarmVMReusedAcrossCommandsWhenRAMPlentifulAndEvictedUnderPressure(t *te
 		t.Fatalf("after warmVMIdleTTL idle: stops=%d, want 1", stops)
 	}
 
-	// Command 3 boots a new VM and stays warm until host RAM tightens.
+	// Command 3 boots a new VM and stays warm even at ~66% of admitLimit (~58 GiB
+	// free on a 192 GiB host), avoiding stop+reboot thrash while RAM is still
+	// plentiful, then evicts immediately once usage reaches 80% of admitLimit.
+	eng.cfg.System.(*fake.System).Mem = sysinfo.Mem{Total: hostRAM, Available: hostRAM - (118 << 30)}
+	eng.Sample()
 	c3, err := eng.Exec(ctx, &pb.RunCommandRequest{
 		Id: "cmd-3", WorkspaceId: "ws-warm", Args: []string{"/bin/sh", "-c", "echo THIRD"},
 	})
@@ -1412,10 +1416,10 @@ func TestWarmVMReusedAcrossCommandsWhenRAMPlentifulAndEvictedUnderPressure(t *te
 	waitForCommandState(t, eng, c3.Id, succeeded)
 	eng.step(ctx)
 	if stops, boots := counts(); stops != 1 || boots != 1 {
-		t.Fatalf("after cmd-3: stops=%d boots=%d, want 1/1", stops, boots)
+		t.Fatalf("after cmd-3 at ~66%% of admitLimit with >50 GiB free: stops=%d boots=%d, want 1/1 (stay warm)", stops, boots)
 	}
 
-	// Host RAM tightens (80% used) -> warm VM evicted immediately.
+	// Host RAM tightens (>= 80% of admitLimit used) -> warm VM evicted immediately.
 	eng.cfg.System.(*fake.System).Mem = sysinfo.Mem{Total: hostRAM, Available: hostRAM / 5}
 	eng.Sample()
 	eng.step(ctx)
@@ -1470,8 +1474,8 @@ func TestWarmVMReusedAcrossCommandsWhenRAMPlentifulAndEvictedUnderPressure(t *te
 }
 
 // On a 24 GiB host like ubu1 (admitLimit ~18-21 GiB < 24 GiB), warm VMs must
-// still be reused across consecutive commands while RAM utilization is below
-// 65% and evicted immediately when RAM tightens past 65%.
+// still be reused across consecutive commands while RAM headroom is >= 25% of
+// admitLimit and evicted immediately when RAM tightens below that headroom.
 func TestWarmVMReusedOnMediumRAMHostLikeUbu1(t *testing.T) {
 	const hostRAM int64 = 24 << 30
 	eng, resolver, _, now := newLifecycleTestEngineWith(t, func(c *EngineConfig) {
@@ -1514,11 +1518,12 @@ func TestWarmVMReusedOnMediumRAMHostLikeUbu1(t *testing.T) {
 		t.Fatalf("after cmd-u2 reusing warm VM on 24 GiB host: stops=%d boots=%d, want 0/0", stops, boots)
 	}
 
-	// Host tightens to 75% used -> warm VM evicted immediately.
-	eng.cfg.System.(*fake.System).Mem = sysinfo.Mem{Total: hostRAM, Available: 6 << 30}
+	// Host tightens below 25% of admitLimit headroom (4 GiB free on 24 GiB host,
+	// ~80% of admitLimit used) -> warm VM evicted immediately.
+	eng.cfg.System.(*fake.System).Mem = sysinfo.Mem{Total: hostRAM, Available: 4 << 30}
 	eng.Sample()
 	eng.step(ctx)
-	eventuallyTrue(t, "ws-ubu1 warm VM evicted after host tightened to 75% used", func() bool {
+	eventuallyTrue(t, "ws-ubu1 warm VM evicted after host tightened below 25% headroom", func() bool {
 		stops, _ := counts()
 		return stops == 1
 	})

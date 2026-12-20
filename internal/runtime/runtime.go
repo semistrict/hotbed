@@ -70,6 +70,7 @@ type CommandStatus struct {
 // SyncTimings records optional sub-phase durations for ApplySync so slow
 // workspace sync warnings distinguish cold VM boots from guest-side git apply.
 type SyncTimings struct {
+	VMLockWait      time.Duration
 	VMBoot          time.Duration
 	GuestApply      time.Duration
 	GuestStream     time.Duration

@@ -853,6 +853,7 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 				"receive", receiveDur.Round(time.Millisecond),
 				"captureWait", captureWait.Round(time.Millisecond),
 				"apply", applyDur.Round(time.Millisecond),
+				"vmLockWaitMs", syncTimings.VMLockWait.Milliseconds(),
 				"vmBootMs", syncTimings.VMBoot.Milliseconds(),
 				"guestApplyMs", syncTimings.GuestApply.Milliseconds(),
 				"guestOtherMs", guestOther.Milliseconds(),
