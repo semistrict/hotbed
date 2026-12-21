@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1138,5 +1139,63 @@ func TestWorkerTunnelAdvertisesAndAnswersTunnelPingDuringStalledSync(t *testing.
 	case <-served:
 	case <-time.After(5 * time.Second):
 		t.Fatal("serveTunnelOnce did not return")
+	}
+}
+
+func TestTunnelStreamWriterDrainsSplitAndCoalescedFrames(t *testing.T) {
+	var sent []tunnelUpMessage
+	w := &tunnelStreamWriter{
+		ctx:    t.Context(),
+		header: http.Header{api.ProgressHeader: []string{"1"}},
+		id:     "stream-1",
+		send:   func(m tunnelUpMessage) { sent = append(sent, m) },
+	}
+
+	makeFrame := func(flags byte, payload []byte) []byte {
+		out := make([]byte, 5+len(payload))
+		out[0] = flags
+		binary.BigEndian.PutUint32(out[1:5], uint32(len(payload)))
+		copy(out[5:], payload)
+		return out
+	}
+
+	f1 := makeFrame(0, []byte("first-payload"))
+	f2 := makeFrame(0, nil) // empty payload frame
+	f3 := makeFrame(0, []byte("third-payload-longer"))
+	end := makeFrame(0x02, []byte(`{}`))
+
+	// Write frame 1 split across two writes, then frames 2+3+end coalesced in one write.
+	if _, err := w.Write(f1[:7]); err != nil {
+		t.Fatalf("Write f1 part1: %v", err)
+	}
+	if len(sent) != 0 {
+		t.Fatalf("expected 0 sent before full frame, got %d", len(sent))
+	}
+	if _, err := w.Write(f1[7:]); err != nil {
+		t.Fatalf("Write f1 part2: %v", err)
+	}
+	coalesced := append(append(append([]byte(nil), f2...), f3...), end...)
+	if _, err := w.Write(coalesced); err != nil {
+		t.Fatalf("Write coalesced: %v", err)
+	}
+	w.finish()
+
+	if len(sent) != 4 {
+		t.Fatalf("got %d messages (%+v), want 4", len(sent), sent)
+	}
+	if sent[0].Type != "rpc_msg" || sent[0].Headers[api.ProgressHeader] != "1" {
+		t.Fatalf("msg[0] = %+v, want rpc_msg with progress header", sent[0])
+	}
+	if got, _ := base64.StdEncoding.DecodeString(sent[0].Body); string(got) != "first-payload" {
+		t.Fatalf("msg[0] body = %q, want first-payload", got)
+	}
+	if sent[1].Type != "rpc_msg" || sent[1].Body != "" || sent[1].Headers != nil {
+		t.Fatalf("msg[1] = %+v, want empty rpc_msg without headers", sent[1])
+	}
+	if got, _ := base64.StdEncoding.DecodeString(sent[2].Body); string(got) != "third-payload-longer" {
+		t.Fatalf("msg[2] body = %q, want third-payload-longer", got)
+	}
+	if sent[3].Type != "rpc_end" {
+		t.Fatalf("msg[3] = %+v, want rpc_end", sent[3])
 	}
 }

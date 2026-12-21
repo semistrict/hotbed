@@ -300,8 +300,7 @@ interface PendingHttpProxy {
 	resolveHeaders: (res: Response) => void;
 	rejectHeaders: (err: Error) => void;
 	timer: ReturnType<typeof setTimeout>;
-	queue: Uint8Array[];
-	queuedBytes: number;
+	queue: ByteChunkQueue;
 	done: boolean;
 	error: Error | null;
 	notify: (() => void) | null;
@@ -461,8 +460,7 @@ interface PendingStream {
 	host: string;
 	procedure: string;
 	ws: WebSocket;
-	queue: Uint8Array[];
-	queuedBytes: number;
+	queue: ByteChunkQueue;
 	done: boolean;
 	error: Error | null;
 	notify: (() => void) | null;
@@ -525,12 +523,193 @@ export const TUNNEL_FRAME_MSG = 1;
 export const TUNNEL_FRAME_HEADERS = 2;
 export const TUNNEL_FRAME_ERROR = 3;
 
+const EMPTY_BYTES = new Uint8Array(0);
+const TEXT_ENCODER = new TextEncoder();
+const TEXT_DECODER = new TextDecoder();
+const ZERO_COPY_MAX_CHUNK_BYTES = 4096;
+
+/** O(1)-amortized FIFO queue of byte chunks tracking total queued byte length. */
+class ByteChunkQueue {
+	private items: Uint8Array[] = [];
+	private head = 0;
+	bytes = 0;
+
+	get length(): number {
+		return this.items.length - this.head;
+	}
+
+	push(chunk: Uint8Array): void {
+		this.items.push(chunk);
+		this.bytes += chunk.byteLength;
+	}
+
+	shift(): Uint8Array | undefined {
+		if (this.head >= this.items.length) return undefined;
+		const item = this.items[this.head]!;
+		this.items[this.head] = EMPTY_BYTES;
+		this.head++;
+		this.bytes = Math.max(0, this.bytes - item.byteLength);
+		if (this.head === this.items.length) {
+			this.items.length = 0;
+			this.head = 0;
+		} else if (this.head >= 64 && this.head * 2 >= this.items.length) {
+			this.items = this.items.slice(this.head);
+			this.head = 0;
+		}
+		return item;
+	}
+}
+
 export function encodeTunnelFrame(tag: number, payload: Uint8Array): Uint8Array {
-	const out = new Uint8Array(5 + payload.byteLength);
+	const len = payload.byteLength;
+	const out = new Uint8Array(5 + len);
 	out[0] = tag;
-	new DataView(out.buffer).setUint32(1, payload.byteLength, false);
+	out[1] = (len >>> 24) & 0xff;
+	out[2] = (len >>> 16) & 0xff;
+	out[3] = (len >>> 8) & 0xff;
+	out[4] = len & 0xff;
 	out.set(payload, 5);
 	return out;
+}
+
+/**
+ * Streaming decoder for [1-byte tag][4-byte big-endian payload length][payload]
+ * frames. Queues incoming chunks without concatenating until a full frame is
+ * buffered (O(N) total copy instead of O(N^2) across fragmented chunks), and
+ * returns zero-copy subarrays when a frame sits inside a single chunk.
+ */
+export class TunnelFrameDecoder {
+	private chunks: Uint8Array[] = [];
+	private chunkHead = 0;
+	private headOffset = 0;
+	private bufferedBytes = 0;
+
+	get pendingBytes(): number {
+		return this.bufferedBytes;
+	}
+
+	push(chunk: Uint8Array): void {
+		if (chunk.byteLength === 0) return;
+		this.chunks.push(chunk);
+		this.bufferedBytes += chunk.byteLength;
+	}
+
+	private advance(n: number): void {
+		let rem = n;
+		this.bufferedBytes -= n;
+		while (rem > 0) {
+			const c = this.chunks[this.chunkHead]!;
+			const avail = c.byteLength - this.headOffset;
+			if (rem < avail) {
+				this.headOffset += rem;
+				return;
+			}
+			rem -= avail;
+			this.chunks[this.chunkHead] = EMPTY_BYTES;
+			this.chunkHead++;
+			this.headOffset = 0;
+		}
+		this.compact();
+	}
+
+	private compact(): void {
+		if (this.chunkHead === this.chunks.length) {
+			this.chunks.length = 0;
+			this.chunkHead = 0;
+		} else if (this.chunkHead >= 64 && this.chunkHead * 2 >= this.chunks.length) {
+			this.chunks = this.chunks.slice(this.chunkHead);
+			this.chunkHead = 0;
+		}
+	}
+
+	private peekHeader(): { tag: number; len: number } {
+		const first = this.chunks[this.chunkHead]!;
+		const off = this.headOffset;
+		if (first.byteLength - off >= 5) {
+			const tag = first[off]!;
+			const len =
+				((first[off + 1]! << 24) |
+					(first[off + 2]! << 16) |
+					(first[off + 3]! << 8) |
+					first[off + 4]!) >>>
+				0;
+			return { tag, len };
+		}
+		let idx = this.chunkHead;
+		let pos = off;
+		const tag = this.chunks[idx]![pos]!;
+		const nextByte = (): number => {
+			pos++;
+			while (pos >= this.chunks[idx]!.byteLength) {
+				idx++;
+				pos = 0;
+			}
+			return this.chunks[idx]![pos]!;
+		};
+		const b1 = nextByte();
+		const b2 = nextByte();
+		const b3 = nextByte();
+		const b4 = nextByte();
+		const len = ((b1 << 24) | (b2 << 16) | (b3 << 8) | b4) >>> 0;
+		return { tag, len };
+	}
+
+	nextFrame(): { tag: number; payload: Uint8Array } | null {
+		if (this.bufferedBytes < 5) return null;
+		const { tag, len } = this.peekHeader();
+		const frameBytes = 5 + len;
+		if (this.bufferedBytes < frameBytes) return null;
+
+		const first = this.chunks[this.chunkHead]!;
+		const off = this.headOffset;
+		if (off + frameBytes <= first.byteLength) {
+			const payload =
+				len === 0
+					? EMPTY_BYTES
+					: len * 2 >= first.byteLength || first.byteLength <= ZERO_COPY_MAX_CHUNK_BYTES
+						? first.subarray(off + 5, off + frameBytes)
+						: first.slice(off + 5, off + frameBytes);
+			this.advance(frameBytes);
+			return { tag, payload };
+		}
+
+		this.advance(5);
+		if (len === 0) {
+			return { tag, payload: EMPTY_BYTES };
+		}
+		const headChunk = this.chunks[this.chunkHead]!;
+		if (this.headOffset + len <= headChunk.byteLength) {
+			const start = this.headOffset;
+			const payload =
+				len * 2 >= headChunk.byteLength || headChunk.byteLength <= ZERO_COPY_MAX_CHUNK_BYTES
+					? headChunk.subarray(start, start + len)
+					: headChunk.slice(start, start + len);
+			this.advance(len);
+			return { tag, payload };
+		}
+
+		const payload = new Uint8Array(len);
+		let dst = 0;
+		let rem = len;
+		this.bufferedBytes -= len;
+		while (rem > 0) {
+			const c = this.chunks[this.chunkHead]!;
+			const avail = c.byteLength - this.headOffset;
+			const take = Math.min(rem, avail);
+			payload.set(c.subarray(this.headOffset, this.headOffset + take), dst);
+			dst += take;
+			rem -= take;
+			if (take < avail) {
+				this.headOffset += take;
+			} else {
+				this.chunks[this.chunkHead] = EMPTY_BYTES;
+				this.chunkHead++;
+				this.headOffset = 0;
+			}
+		}
+		this.compact();
+		return { tag, payload };
+	}
 }
 
 export async function* readTunnelFrames(
@@ -546,27 +725,19 @@ export async function* readTunnelFrames(
 	} else {
 		signal?.addEventListener("abort", onAbort, { once: true });
 	}
-	let buf: Uint8Array = new Uint8Array(0);
+	const decoder = new TunnelFrameDecoder();
 	try {
 		while (!signal?.aborted) {
-			while (buf.byteLength >= 5) {
-				const tag = buf[0];
-				const len = new DataView(buf.buffer, buf.byteOffset, buf.byteLength).getUint32(1, false);
-				if (buf.byteLength < 5 + len) break;
-				const payload = buf.slice(5, 5 + len);
-				buf = buf.subarray(5 + len);
-				yield { tag, payload };
+			let frame = decoder.nextFrame();
+			while (frame !== null) {
+				yield frame;
+				if (signal?.aborted) return;
+				frame = decoder.nextFrame();
 			}
 			const { done, value } = await reader.read();
 			if (done) break;
-			if (!value || value.byteLength === 0) continue;
-			if (buf.byteLength === 0) {
-				buf = value;
-			} else {
-				const merged = new Uint8Array(buf.byteLength + value.byteLength);
-				merged.set(buf, 0);
-				merged.set(value, buf.byteLength);
-				buf = merged;
+			if (value && value.byteLength > 0) {
+				decoder.push(value);
 			}
 		}
 	} finally {
@@ -924,7 +1095,7 @@ export class WorkerTunnelHub {
 	handleMessage(ws: WebSocket, message: string | ArrayBuffer): void {
 		this.lastInboundAt.set(ws, Date.now());
 		const text =
-			typeof message === "string" ? message : new TextDecoder().decode(new Uint8Array(message));
+			typeof message === "string" ? message : TEXT_DECODER.decode(new Uint8Array(message));
 		if (text === "ping") {
 			ws.send("pong");
 			return;
@@ -942,8 +1113,17 @@ export class WorkerTunnelHub {
 			const pipe = this.pipes.get(msg.id);
 			if (!pipe || pipe.ws !== ws) return;
 			if (msg.type === "pipe_opened") pipe.onOpened();
-			else if (msg.type === "pipe_data") pipe.onData(decodeBase64(msg.body));
-			else {
+			else if (msg.type === "pipe_data") {
+				let bytes: Uint8Array;
+				try {
+					bytes = decodeBase64(msg.body);
+				} catch {
+					this.pipes.delete(msg.id);
+					pipe.onClose("worker tunnel sent invalid base64 payload");
+					return;
+				}
+				pipe.onData(bytes);
+			} else {
 				this.pipes.delete(msg.id);
 				pipe.onClose(msg.message ?? "");
 			}
@@ -1001,7 +1181,7 @@ export class WorkerTunnelHub {
 					call.onHeaders(msg.headers);
 					call.onHeaders = undefined;
 				}
-				if (call.queuedBytes + bytes.byteLength > MAX_STREAM_QUEUE_BYTES) {
+				if (call.queue.bytes + bytes.byteLength > MAX_STREAM_QUEUE_BYTES) {
 					call.error = hotbedError(
 						ErrorCode.Internal,
 						"worker stream exceeded controller buffer limit",
@@ -1020,7 +1200,6 @@ export class WorkerTunnelHub {
 					return;
 				}
 				call.queue.push(bytes);
-				call.queuedBytes += bytes.byteLength;
 				const notify = call.notify;
 				call.notify = null;
 				notify?.();
@@ -1346,8 +1525,7 @@ export class WorkerTunnelHub {
 			host,
 			procedure,
 			ws: sock.ws,
-			queue: [],
-			queuedBytes: 0,
+			queue: new ByteChunkQueue(),
 			done: false,
 			error: null,
 			notify: null,
@@ -1386,7 +1564,6 @@ export class WorkerTunnelHub {
 			);
 		}
 
-		const enc = new TextEncoder();
 		let unacked = 0;
 		return new ReadableStream<Uint8Array>({
 			pull: async (controller) => {
@@ -1395,13 +1572,12 @@ export class WorkerTunnelHub {
 						const h = pendingHeaders;
 						pendingHeaders = null;
 						controller.enqueue(
-							encodeTunnelFrame(TUNNEL_FRAME_HEADERS, enc.encode(JSON.stringify(h))),
+							encodeTunnelFrame(TUNNEL_FRAME_HEADERS, TEXT_ENCODER.encode(JSON.stringify(h))),
 						);
 						return;
 					}
-					if (state.queue.length > 0) {
-						const bytes = state.queue.shift()!;
-						state.queuedBytes = Math.max(0, state.queuedBytes - bytes.byteLength);
+					const bytes = state.queue.shift();
+					if (bytes !== undefined) {
 						controller.enqueue(encodeTunnelFrame(TUNNEL_FRAME_MSG, bytes));
 						unacked += bytes.byteLength;
 						if (unacked >= STREAM_ACK_BYTES && !state.done) {
@@ -1425,7 +1601,7 @@ export class WorkerTunnelHub {
 						controller.enqueue(
 							encodeTunnelFrame(
 								TUNNEL_FRAME_ERROR,
-								enc.encode(
+								TEXT_ENCODER.encode(
 									JSON.stringify({
 										code: he.code,
 										message: he.message,
@@ -1631,8 +1807,7 @@ export class WorkerTunnelHub {
 			host,
 			procedure,
 			ws: sock.ws,
-			queue: [],
-			queuedBytes: 0,
+			queue: new ByteChunkQueue(),
 			done: false,
 			error: null,
 			notify: null,
@@ -1693,9 +1868,8 @@ export class WorkerTunnelHub {
 		let unacked = 0;
 		try {
 			while (true) {
-				while (state.queue.length > 0) {
-					const bytes = state.queue.shift()!;
-					state.queuedBytes = Math.max(0, state.queuedBytes - bytes.byteLength);
+				let bytes = state.queue.shift();
+				while (bytes !== undefined) {
 					yield fromBinary(resSchema, bytes);
 					// The caller asked for the next: it has this one.
 					unacked += bytes.byteLength;
@@ -1709,6 +1883,7 @@ export class WorkerTunnelHub {
 						}
 						unacked = 0;
 					}
+					bytes = state.queue.shift();
 				}
 				if (state.error) throw state.error;
 				if (state.done) return;
@@ -1995,7 +2170,7 @@ export class WorkerTunnelHub {
 			const data: unknown = ev.data;
 			sending = sending
 				.then(async () => {
-					if (typeof data === "string") pipe.send(new TextEncoder().encode(data));
+					if (typeof data === "string") pipe.send(TEXT_ENCODER.encode(data));
 					else if (data instanceof ArrayBuffer) pipe.send(new Uint8Array(data));
 					else if (ArrayBuffer.isView(data))
 						pipe.send(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
@@ -2037,24 +2212,60 @@ export class WorkerTunnelHub {
 			};
 			if (msg.done) {
 				this.httpProxies.delete(msg.id);
-				const bodyBytes = msg.body ? decodeBase64(msg.body) : new Uint8Array(0);
+				let bodyBytes: Uint8Array = EMPTY_BYTES;
+				if (msg.body) {
+					try {
+						bodyBytes = decodeBase64(msg.body);
+					} catch {
+						proxy.resolveHeaders(
+							Response.json(
+								{
+									code: ErrorCode.Internal,
+									message: "worker tunnel sent invalid base64 HTTP response body",
+								},
+								{ status: 502 },
+							),
+						);
+						return;
+					}
+				}
 				proxy.resolveHeaders(new Response(nullBody ? null : bodyBytes, responseInit));
 				return;
 			}
 			if (msg.body) {
-				const initial = decodeBase64(msg.body);
+				let initial: Uint8Array;
+				try {
+					initial = decodeBase64(msg.body);
+				} catch {
+					this.httpProxies.delete(msg.id);
+					try {
+						ws.send(
+							JSON.stringify({ type: "http_cancel", id: msg.id } satisfies TunnelDownMessage),
+						);
+					} catch {
+						// ignore
+					}
+					proxy.resolveHeaders(
+						Response.json(
+							{
+								code: ErrorCode.Internal,
+								message: "worker tunnel sent invalid base64 HTTP response body",
+							},
+							{ status: 502 },
+						),
+					);
+					return;
+				}
 				if (initial.byteLength > 0) {
 					proxy.queue.push(initial);
-					proxy.queuedBytes += initial.byteLength;
 				}
 			}
 			let unacked = 0;
 			const stream = new ReadableStream<Uint8Array>({
 				pull: async (controller) => {
 					while (true) {
-						if (proxy.queue.length > 0) {
-							const chunk = proxy.queue.shift()!;
-							proxy.queuedBytes = Math.max(0, proxy.queuedBytes - chunk.byteLength);
+						const chunk = proxy.queue.shift();
+						if (chunk !== undefined) {
 							controller.enqueue(chunk);
 							unacked += chunk.byteLength;
 							if (unacked >= HTTP_PROXY_ACK_BYTES && !proxy.done) {
@@ -2113,7 +2324,7 @@ export class WorkerTunnelHub {
 			} catch {
 				chunk = new Uint8Array(0);
 			}
-			if (proxy.queuedBytes + chunk.byteLength > MAX_STREAM_QUEUE_BYTES) {
+			if (proxy.queue.bytes + chunk.byteLength > MAX_STREAM_QUEUE_BYTES) {
 				proxy.error = hotbedError(
 					ErrorCode.Internal,
 					"proxy response stream exceeded controller buffer limit",
@@ -2133,7 +2344,6 @@ export class WorkerTunnelHub {
 			}
 			if (chunk.byteLength > 0) {
 				proxy.queue.push(chunk);
-				proxy.queuedBytes += chunk.byteLength;
 				const notify = proxy.notify;
 				proxy.notify = null;
 				notify?.();
@@ -2324,7 +2534,14 @@ export class WorkerTunnelHub {
 			wsp.opened = true;
 			const status = msg.status || 502;
 			const headers = headersFromPairs(msg.headerPairs);
-			const bodyBytes = msg.body ? decodeBase64(msg.body) : null;
+			let bodyBytes: Uint8Array | null = null;
+			if (msg.body) {
+				try {
+					bodyBytes = decodeBase64(msg.body);
+				} catch {
+					bodyBytes = null;
+				}
+			}
 			if (bodyBytes && bodyBytes.byteLength > 0) {
 				wsp.resolveOpen(new Response(bodyBytes, { status, headers }));
 			} else {
@@ -2352,7 +2569,29 @@ export class WorkerTunnelHub {
 					wsp.accumBytes = [];
 				}
 				if (wsp.accumBinary) {
-					wsp.accumBytes!.push(decodeBase64(msg.body));
+					try {
+						wsp.accumBytes!.push(decodeBase64(msg.body));
+					} catch {
+						this.wsProxies.delete(msg.id);
+						try {
+							server.close(1011, "invalid base64 payload");
+						} catch {
+							// already closed
+						}
+						try {
+							ws.send(
+								JSON.stringify({
+									type: "ws_close",
+									id: msg.id,
+									closeCode: 1011,
+									closeReason: "invalid base64 payload",
+								} satisfies TunnelDownMessage),
+							);
+						} catch {
+							// ignore
+						}
+						return;
+					}
 				} else {
 					wsp.accumText = (wsp.accumText ?? "") + msg.body;
 				}
@@ -2378,6 +2617,11 @@ export class WorkerTunnelHub {
 				}
 			} catch {
 				this.wsProxies.delete(msg.id);
+				try {
+					server.close(1011, "proxy send failed");
+				} catch {
+					// already closed
+				}
 				try {
 					ws.send(
 						JSON.stringify({
@@ -2545,8 +2789,7 @@ export class WorkerTunnelHub {
 				resolveHeaders: resolve,
 				rejectHeaders: reject,
 				timer,
-				queue: [],
-				queuedBytes: 0,
+				queue: new ByteChunkQueue(),
 				done: false,
 				error: null,
 				notify: null,

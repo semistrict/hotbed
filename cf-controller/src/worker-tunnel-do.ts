@@ -10,10 +10,13 @@ import {
 	TUNNEL_FRAME_ERROR,
 	TUNNEL_FRAME_HEADERS,
 	TUNNEL_FRAME_MSG,
+	TunnelFrameDecoder,
 	WorkerTunnelHub,
 	type WorkerSocketAttachment,
 	type WorkerTunnel,
 } from "./tunnel.ts";
+
+const TEXT_DECODER = new TextDecoder();
 
 export const INTERNAL_TUNNEL_AUTHORIZED_HEADER = "X-Hotbed-Internal-Tunnel-Authorized";
 export const INTERNAL_TUNNEL_NODE_ID_HEADER = "X-Hotbed-Internal-Tunnel-Node-Id";
@@ -521,7 +524,6 @@ export class WorkerTunnelClient implements WorkerTunnel {
 		}
 
 		const reader = start.stream.getReader();
-		const dec = new TextDecoder();
 		let aborted = false;
 		let finishedCleanly = false;
 		const onAbort = () => {
@@ -531,19 +533,16 @@ export class WorkerTunnelClient implements WorkerTunnel {
 		};
 		signal?.addEventListener("abort", onAbort, { once: true });
 
-		let buf: Uint8Array = new Uint8Array(0);
+		const decoder = new TunnelFrameDecoder();
 		try {
 			while (!aborted) {
-				while (buf.byteLength >= 5) {
-					const tag = buf[0];
-					const len = new DataView(buf.buffer, buf.byteOffset, buf.byteLength).getUint32(1, false);
-					if (buf.byteLength < 5 + len) break;
-					const payload = buf.slice(5, 5 + len);
-					buf = buf.subarray(5 + len);
+				let frame = decoder.nextFrame();
+				while (frame !== null) {
+					const { tag, payload } = frame;
 					if (tag === TUNNEL_FRAME_HEADERS) {
 						if (onHeaders) {
 							try {
-								onHeaders(JSON.parse(dec.decode(payload)) as Record<string, string>);
+								onHeaders(JSON.parse(TEXT_DECODER.decode(payload)) as Record<string, string>);
 							} catch {
 								// ignore malformed header frame
 							}
@@ -552,9 +551,11 @@ export class WorkerTunnelClient implements WorkerTunnel {
 						yield fromBinary(resSchema, payload);
 					} else if (tag === TUNNEL_FRAME_ERROR) {
 						finishedCleanly = true;
-						const errDto = JSON.parse(dec.decode(payload)) as TunnelRpcErrorDTO;
+						const errDto = JSON.parse(TEXT_DECODER.decode(payload)) as TunnelRpcErrorDTO;
 						throw deserializeTunnelError(errDto);
 					}
+					if (aborted) return;
+					frame = decoder.nextFrame();
 				}
 				if (aborted) return;
 				let readResult: ReadableStreamReadResult<Uint8Array>;
@@ -569,14 +570,8 @@ export class WorkerTunnelClient implements WorkerTunnel {
 					finishedCleanly = true;
 					return;
 				}
-				if (!value || value.byteLength === 0) continue;
-				if (buf.byteLength === 0) {
-					buf = value;
-				} else {
-					const merged = new Uint8Array(buf.byteLength + value.byteLength);
-					merged.set(buf, 0);
-					merged.set(value, buf.byteLength);
-					buf = merged;
+				if (value && value.byteLength > 0) {
+					decoder.push(value);
 				}
 			}
 		} finally {

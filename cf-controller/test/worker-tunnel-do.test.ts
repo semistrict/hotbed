@@ -21,7 +21,11 @@ import {
 import { QuestionBridgeHub, QUESTION_BRIDGE_TAG } from "../src/question-bridge.ts";
 import {
 	encodeTunnelFrame,
+	readTunnelFrames,
+	TUNNEL_FRAME_ERROR,
+	TUNNEL_FRAME_HEADERS,
 	TUNNEL_FRAME_MSG,
+	TunnelFrameDecoder,
 	WorkerTunnelHub,
 	type TunnelDownMessage,
 	type TunnelUpMessage,
@@ -620,5 +624,171 @@ describe("ControllerDO CPU bottleneck regression tests", () => {
 		const body = await liveCall;
 		expect(Array.from(body)).toEqual([42]);
 		expect(pongs).toBeGreaterThanOrEqual(2);
+	});
+});
+
+describe("TunnelFrameDecoder, ByteChunkQueue, and malformed base64 resilience", () => {
+	it("decodes frames split across arbitrary 1-byte and multi-chunk boundaries, empty payloads, and coalesced buffers", () => {
+		const f1 = encodeTunnelFrame(TUNNEL_FRAME_HEADERS, new TextEncoder().encode('{"x":"1"}'));
+		const f2 = encodeTunnelFrame(TUNNEL_FRAME_MSG, new Uint8Array(0));
+		const bigPayload = new Uint8Array(5000);
+		for (let i = 0; i < bigPayload.length; i++) bigPayload[i] = i & 0xff;
+		const f3 = encodeTunnelFrame(TUNNEL_FRAME_MSG, bigPayload);
+		const f4 = encodeTunnelFrame(TUNNEL_FRAME_ERROR, new TextEncoder().encode("err"));
+
+		// Combine all frames, then feed 1 byte at a time so every header/payload boundary is split.
+		const combined = new Uint8Array(f1.length + f2.length + f3.length + f4.length);
+		let off = 0;
+		for (const f of [f1, f2, f3, f4]) {
+			combined.set(f, off);
+			off += f.length;
+		}
+
+		const dec = new TunnelFrameDecoder();
+		const got: Array<{ tag: number; payload: Uint8Array }> = [];
+		for (let i = 0; i < combined.length; i++) {
+			dec.push(combined.subarray(i, i + 1));
+			let frame = dec.nextFrame();
+			while (frame !== null) {
+				got.push(frame);
+				frame = dec.nextFrame();
+			}
+		}
+		expect(dec.pendingBytes).toBe(0);
+		expect(got.map((g) => g.tag)).toEqual([
+			TUNNEL_FRAME_HEADERS,
+			TUNNEL_FRAME_MSG,
+			TUNNEL_FRAME_MSG,
+			TUNNEL_FRAME_ERROR,
+		]);
+		expect(new TextDecoder().decode(got[0]!.payload)).toBe('{"x":"1"}');
+		expect(got[1]!.payload.byteLength).toBe(0);
+		expect(got[2]!.payload).toEqual(bigPayload);
+		expect(new TextDecoder().decode(got[3]!.payload)).toBe("err");
+
+		// Single-chunk large frame uses zero-copy subarray; tiny frames inside a large (>4 KiB)
+		// coalesced chunk are detached so they don't pin the backing ArrayBuffer.
+		const dec2 = new TunnelFrameDecoder();
+		dec2.push(f3);
+		const single = dec2.nextFrame()!;
+		expect(single.payload.buffer).toBe(f3.buffer);
+		expect(single.payload).toEqual(bigPayload);
+
+		const small = encodeTunnelFrame(TUNNEL_FRAME_MSG, new Uint8Array([7, 8, 9]));
+		const coalesced = new Uint8Array(small.length + f3.length);
+		coalesced.set(small, 0);
+		coalesced.set(f3, small.length);
+		dec2.push(coalesced);
+		const first = dec2.nextFrame()!;
+		const second = dec2.nextFrame()!;
+		expect(Array.from(first.payload)).toEqual([7, 8, 9]);
+		expect(first.payload.buffer).not.toBe(coalesced.buffer);
+		expect(second.payload.buffer).toBe(coalesced.buffer);
+		expect(second.payload).toEqual(bigPayload);
+	});
+
+	it("readTunnelFrames decodes fragmented multi-chunk streams cleanly", async () => {
+		const frames = Array.from({ length: 80 }, (_, i) =>
+			encodeTunnelFrame(TUNNEL_FRAME_MSG, new Uint8Array([i, (i * 3) & 0xff])),
+		);
+		const total = frames.reduce((s, f) => s + f.length, 0);
+		const all = new Uint8Array(total);
+		let off = 0;
+		for (const f of frames) {
+			all.set(f, off);
+			off += f.length;
+		}
+		const stream = new ReadableStream<Uint8Array>({
+			start(controller) {
+				// Slice into odd 13-byte chunks so frames span boundaries repeatedly.
+				for (let i = 0; i < all.length; i += 13) {
+					controller.enqueue(all.subarray(i, Math.min(i + 13, all.length)));
+				}
+				controller.close();
+			},
+		});
+		const out: number[][] = [];
+		for await (const f of readTunnelFrames(stream)) {
+			expect(f.tag).toBe(TUNNEL_FRAME_MSG);
+			out.push(Array.from(f.payload));
+		}
+		expect(out.length).toBe(80);
+		for (let i = 0; i < 80; i++) {
+			expect(out[i]).toEqual([i, (i * 3) & 0xff]);
+		}
+	});
+
+	it("drains >100 buffered server-stream frames in FIFO order and handles invalid base64 pipe_data safely", async () => {
+		let rpcId = "";
+		let pipeId = "";
+		const fakeWs = {
+			get readyState() {
+				return WebSocket.OPEN;
+			},
+			send(data: string) {
+				const parsed = JSON.parse(data) as TunnelDownMessage;
+				if (parsed.type === "rpc_req") rpcId = parsed.id;
+				if (parsed.type === "pipe_open") pipeId = parsed.id;
+			},
+			deserializeAttachment() {
+				return { nodeId: "node-q", hostname: "qhost", connectedAt: 1, connId: "c1" };
+			},
+		} as unknown as WebSocket;
+		const hub = new WorkerTunnelHub({
+			setWebSocketAutoResponse() {},
+			getWebSockets() {
+				return [fakeWs];
+			},
+		} as unknown as DurableObjectState);
+
+		const stream = await hub.openServerStreamRaw({
+			nodeId: "node-q",
+			host: "qhost",
+			procedure: "/hotbed.v1.WorkspaceService/DownloadFiles",
+			body: new Uint8Array(0),
+		});
+		const count = 150;
+		for (let i = 0; i < count; i++) {
+			hub.handleMessage(
+				fakeWs,
+				JSON.stringify({
+					type: "rpc_msg",
+					id: rpcId,
+					body: encodeBase64(new Uint8Array([i & 0xff, (i >> 8) & 0xff])),
+				} satisfies TunnelUpMessage),
+			);
+		}
+		hub.handleMessage(
+			fakeWs,
+			JSON.stringify({ type: "rpc_end", id: rpcId } satisfies TunnelUpMessage),
+		);
+
+		const received: number[] = [];
+		for await (const frame of readTunnelFrames(stream)) {
+			expect(frame.tag).toBe(TUNNEL_FRAME_MSG);
+			received.push(frame.payload[0]! | (frame.payload[1]! << 8));
+		}
+		expect(received).toEqual(Array.from({ length: count }, (_, i) => i));
+
+		// Malformed base64 in pipe_data closes the pipe cleanly instead of throwing out of handleMessage.
+		let closedReason = "";
+		await hub.openPipe("node-q", "qhost", "ssh", "ws-1", 0, {
+			onOpened() {},
+			onData() {},
+			onClose(msg) {
+				closedReason = msg;
+			},
+		});
+		expect(() =>
+			hub.handleMessage(
+				fakeWs,
+				JSON.stringify({
+					type: "pipe_data",
+					id: pipeId,
+					body: "!!!not-valid-base64!!!",
+				} satisfies TunnelUpMessage),
+			),
+		).not.toThrow();
+		expect(closedReason).toContain("invalid base64");
 	});
 });

@@ -709,8 +709,7 @@ func dispatchTunnelUnary(
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, httpReq)
 	resp := rec.Result()
-	defer resp.Body.Close()
-	respBody, _ := io.ReadAll(resp.Body)
+	respBody := rec.Body.Bytes()
 
 	if resp.StatusCode == http.StatusOK {
 		send(tunnelUpMessage{
@@ -733,12 +732,11 @@ func dispatchTunnelStream(
 	send func(tunnelUpMessage),
 ) {
 	// Wrap the single unary request message in a Connect 5-byte envelope frame.
-	envelope := make([]byte, 5+len(bodyBytes))
-	envelope[0] = 0
-	binary.BigEndian.PutUint32(envelope[1:5], uint32(len(bodyBytes)))
-	copy(envelope[5:], bodyBytes)
+	var hdr [5]byte
+	binary.BigEndian.PutUint32(hdr[1:5], uint32(len(bodyBytes)))
+	bodyReader := io.MultiReader(bytes.NewReader(hdr[:]), bytes.NewReader(bodyBytes))
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://tunnel.local"+procedure, bytes.NewReader(envelope))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://tunnel.local"+procedure, bodyReader)
 	if err != nil {
 		send(tunnelUpMessage{Type: "rpc_err", ID: id, Code: string(api.CodeInternal), Message: err.Error()})
 		return
@@ -975,11 +973,15 @@ func dispatchTunnelClientStream(
 				_ = feed.Close()
 				return
 			}
-			env := make([]byte, 5+len(msg))
-			binary.BigEndian.PutUint32(env[1:5], uint32(len(msg)))
-			copy(env[5:], msg)
-			if _, err := feed.Write(env); err != nil {
+			var hdr [5]byte
+			binary.BigEndian.PutUint32(hdr[1:5], uint32(len(msg)))
+			if _, err := feed.Write(hdr[:]); err != nil {
 				return
+			}
+			if len(msg) > 0 {
+				if _, err := feed.Write(msg); err != nil {
+					return
+				}
 			}
 		}
 	}()
@@ -1053,8 +1055,7 @@ func (w *tunnelStreamWriter) drainFrames() error {
 			return nil
 		}
 		w.buf.Next(5)
-		payload := make([]byte, length)
-		_, _ = w.buf.Read(payload)
+		payload := w.buf.Next(length)
 
 		if flags&0x02 != 0 {
 			// End-of-stream envelope: JSON object with optional "error" field.
