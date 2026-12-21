@@ -827,10 +827,30 @@ export const boardMessages = sqliteTable(
 			.on(t.idempotencyKey)
 			.where(sql`${t.idempotencyKey} IS NOT NULL`),
 		index("board_messages_project_re").on(t.projectId, t.re, t.lastActivityAt, t.id),
+		// All-projects BoardStore.listThreads() and BoardStore.listTasks(latest, includeAll)
+		// walk root threads in last_activity_at order without scanning every root or sorting.
+		// Leading `re` (0 bytes when NULL) gives SQLite an equality match on `re IS NULL`
+		// so the planner always prefers it over `board_messages_re (re, id)` + temp B-tree.
+		index("board_messages_roots_activity")
+			.on(t.re, t.lastActivityAt, t.id)
+			.where(sql`${t.re} IS NULL`),
 		index("board_messages_re").on(t.re, t.id),
 		index("board_messages_by_actor").on(t.byActor, t.id),
 		index("board_messages_by_principal").on(t.byPrincipal, t.id),
 		index("board_messages_tasks").on(t.projectId, t.hasTask, t.taskState, t.id),
+		// All-projects BoardStore.listTasks(latest=false) and claimNextReadyTask()
+		// seek directly by task_state without scanning completed/non-task rows.
+		index("board_messages_tasks_state_id")
+			.on(t.taskState, t.id)
+			.where(sql`${t.re} IS NULL AND ${t.hasTask} = 1 AND ${t.deleted} = 0`),
+		// BoardStore.listTasks(latest=true) walks recently active tasks for a state
+		// (all projects or one project) in DESC order without a temp B-tree sort.
+		index("board_messages_tasks_activity")
+			.on(t.taskState, t.lastActivityAt, t.id)
+			.where(sql`${t.re} IS NULL AND ${t.hasTask} = 1 AND ${t.deleted} = 0`),
+		index("board_messages_project_tasks_activity")
+			.on(t.projectId, t.taskState, t.lastActivityAt, t.id)
+			.where(sql`${t.re} IS NULL AND ${t.hasTask} = 1 AND ${t.deleted} = 0`),
 		index("board_messages_task_lease")
 			.on(t.taskLeaseUntil)
 			.where(sql`${t.taskState} = 'claimed' AND ${t.taskLeaseUntil} IS NOT NULL`),

@@ -166,7 +166,7 @@ export function BoardPage() {
         before,
         limit: 50,
       }),
-    refetchInterval: 5000,
+    refetchInterval: before ? 30_000 : 5000,
   });
 
   const uploadMut = useMutation({

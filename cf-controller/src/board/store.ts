@@ -1779,6 +1779,12 @@ export class BoardStore {
 		}
 
 		if (msgWhere.length > 0) {
+			if (opts.projectId !== null) {
+				// Replies always inherit their root's project_id; scoping the subquery
+				// avoids scanning other projects' messages on text/label/author search.
+				msgWhere.unshift("m.project_id = ?");
+				msgVals.unshift(opts.projectId);
+			}
 			where.push(
 				`r.id IN (SELECT COALESCE(m.re, m.id) FROM board_messages m WHERE ${msgWhere.join(" AND ")})`,
 			);
@@ -2799,6 +2805,7 @@ export class BoardStore {
 			: new Set(opts.states.length > 0 ? opts.states : OPEN_TASK_STATES);
 
 		// SQL pre-filter on task_state (note: lapsed 'claimed' tasks behave as 'ready').
+		let hasTaskStateFilter = false;
 		if (wantedStates !== null) {
 			const sqlStates = new Set<string>();
 			for (const st of wantedStates) {
@@ -2807,6 +2814,7 @@ export class BoardStore {
 				if (st === BoardTaskState.READY) sqlStates.add("claimed");
 			}
 			if (sqlStates.size > 0) {
+				hasTaskStateFilter = true;
 				where.push(`r.task_state IN (${[...sqlStates].map(() => "?").join(",")})`);
 				vals.push(...sqlStates);
 			}
@@ -2863,10 +2871,26 @@ export class BoardStore {
 		const orderSql = opts.latest
 			? "ORDER BY r.last_activity_at DESC, r.id DESC"
 			: "ORDER BY r.id ASC";
+		// Without ANALYZE stats, SQLite prefers `board_messages_re (re=?)` for
+		// `ORDER BY r.id ASC` over an IN-list seek on `task_state`, which scans
+		// every root thread across all projects (including thousands of completed
+		// tasks) before finding open ones. Pin the state-leading task index when
+		// no narrower secondary filter (author, needs, labels) is present.
+		const useTasksStateIndex =
+			!opts.latest &&
+			hasTaskStateFilter &&
+			!opts.by.trim() &&
+			opts.needs === 0 &&
+			opts.labels.length === 0;
+		const indexHint = !useTasksStateIndex
+			? ""
+			: opts.projectId === null
+				? " INDEXED BY board_messages_tasks_state_id"
+				: " INDEXED BY board_messages_tasks";
 		const rows = this.sql
 			.exec(
 				`SELECT r.id, r.doc, r.replies_count, l.doc AS last_doc
-				 FROM board_messages r
+				 FROM board_messages r${indexHint}
 				 LEFT JOIN board_messages l ON l.id = r.last_activity_id AND r.last_activity_id != r.id
 				 WHERE ${where.join(" AND ")}
 				 ${orderSql}
@@ -2999,9 +3023,15 @@ export class BoardStore {
 					? new Set([opts.identity.author.principal, ...opts.fromOwners])
 					: null;
 
+			const indexHint =
+				opts.labels.length > 0
+					? ""
+					: opts.projectId === null
+						? " INDEXED BY board_messages_tasks_state_id"
+						: " INDEXED BY board_messages_tasks";
 			const rows = this.sql
 				.exec(
-					`SELECT r.id, r.project_id, r.doc FROM board_messages r
+					`SELECT r.id, r.project_id, r.doc FROM board_messages r${indexHint}
 					 WHERE ${where.join(" AND ")}
 					 ORDER BY r.id ASC
 					 LIMIT 500`,

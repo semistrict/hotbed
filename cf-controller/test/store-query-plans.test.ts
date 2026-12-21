@@ -203,6 +203,58 @@ describe("ControllerStore SQLite query plans and batched review counts", () => {
 					"hotbed",
 					1000,
 				),
+				boardThreadsAll: planOf(
+					`SELECT r.id, r.doc, r.replies_count, r.last_activity_at, l.doc AS last_doc
+					 FROM board_messages r
+					 LEFT JOIN board_messages l ON l.id = r.last_activity_id AND r.last_activity_id != r.id
+					 WHERE r.re IS NULL
+					 ORDER BY r.last_activity_at DESC, r.id DESC LIMIT 51`,
+				),
+				boardThreadsAllBefore: planOf(
+					`SELECT r.id, r.doc, r.replies_count, r.last_activity_at, l.doc AS last_doc
+					 FROM board_messages r
+					 LEFT JOIN board_messages l ON l.id = r.last_activity_id AND r.last_activity_id != r.id
+					 WHERE r.re IS NULL AND (r.last_activity_at < ? OR (r.last_activity_at = ? AND r.id < ?))
+					 ORDER BY r.last_activity_at DESC, r.id DESC LIMIT 51`,
+					1000,
+					1000,
+					50,
+				),
+				boardTasksCompletedAll: planOf(
+					`SELECT r.id, r.doc, r.replies_count, l.doc AS last_doc
+					 FROM board_messages r
+					 LEFT JOIN board_messages l ON l.id = r.last_activity_id AND r.last_activity_id != r.id
+					 WHERE r.re IS NULL AND r.has_task = 1 AND r.deleted = 0 AND r.task_state IN (?)
+					 ORDER BY r.last_activity_at DESC, r.id DESC LIMIT 400`,
+					"completed",
+				),
+				boardTasksCompletedProject: planOf(
+					`SELECT r.id, r.doc, r.replies_count, l.doc AS last_doc
+					 FROM board_messages r
+					 LEFT JOIN board_messages l ON l.id = r.last_activity_id AND r.last_activity_id != r.id
+					 WHERE r.re IS NULL AND r.has_task = 1 AND r.deleted = 0 AND r.project_id = ? AND r.task_state IN (?)
+					 ORDER BY r.last_activity_at DESC, r.id DESC LIMIT 400`,
+					1,
+					"completed",
+				),
+				boardTasksAllLatest: planOf(
+					`SELECT r.id, r.doc, r.replies_count, l.doc AS last_doc
+					 FROM board_messages r
+					 LEFT JOIN board_messages l ON l.id = r.last_activity_id AND r.last_activity_id != r.id
+					 WHERE r.re IS NULL AND r.has_task = 1 AND r.deleted = 0
+					 ORDER BY r.last_activity_at DESC, r.id DESC LIMIT 400`,
+				),
+				boardTasksReadyAll: planOf(
+					`SELECT r.id, r.project_id, r.doc FROM board_messages r INDEXED BY board_messages_tasks_state_id
+					 WHERE r.re IS NULL AND r.has_task = 1 AND r.deleted = 0 AND r.task_state IN ('ready', 'claimed')
+					 ORDER BY r.id ASC LIMIT 500`,
+				),
+				boardTasksReadyProject: planOf(
+					`SELECT r.id, r.project_id, r.doc FROM board_messages r INDEXED BY board_messages_tasks
+					 WHERE r.re IS NULL AND r.has_task = 1 AND r.deleted = 0 AND r.project_id = ? AND r.task_state IN ('ready', 'claimed')
+					 ORDER BY r.id ASC LIMIT 500`,
+					1,
+				),
 			};
 		});
 
@@ -244,6 +296,18 @@ describe("ControllerStore SQLite query plans and batched review counts", () => {
 		expect(plans.pruneCIRuns).not.toContain("SCAN");
 		expect(plans.pruneCISkips).toContain("ci_job_skips_project_created");
 		expect(plans.pruneCISkips).not.toContain("SCAN");
+		expect(plans.boardThreadsAll).toContain("board_messages_roots_activity");
+		expect(plans.boardThreadsAll).not.toContain("TEMP B-TREE");
+		expect(plans.boardThreadsAllBefore).toContain("board_messages_roots_activity");
+		expect(plans.boardThreadsAllBefore).not.toContain("TEMP B-TREE");
+		expect(plans.boardTasksCompletedAll).toContain("board_messages_tasks_activity");
+		expect(plans.boardTasksCompletedAll).not.toContain("TEMP B-TREE");
+		expect(plans.boardTasksCompletedProject).toContain("board_messages_project_tasks_activity");
+		expect(plans.boardTasksCompletedProject).not.toContain("TEMP B-TREE");
+		expect(plans.boardTasksAllLatest).toContain("board_messages_roots_activity");
+		expect(plans.boardTasksAllLatest).not.toContain("TEMP B-TREE");
+		expect(plans.boardTasksReadyAll).toContain("board_messages_tasks_state_id");
+		expect(plans.boardTasksReadyProject).toContain("board_messages_tasks");
 	});
 
 	it("ReviewStore.list batched counts match ReviewStore.get across single- and multi-reviewer reviews", async () => {

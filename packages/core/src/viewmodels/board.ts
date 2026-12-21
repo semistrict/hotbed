@@ -25,6 +25,33 @@ export interface BoardViewModelOptions {
   limit?: number;
 }
 
+/**
+ * `ListBoardThreads` returns pages in chronological (oldest-first) order so
+ * CLI output tails naturally; UI lists display newest activity first.
+ */
+export function orderBoardThreadsForDisplay(threads: readonly BoardThreadSummary[]): BoardThreadSummary[] {
+  return [...threads].reverse();
+}
+
+/**
+ * `ListBoardTasks({ latest: true })` returns the newest N tasks reversed back
+ * into chronological order for CLI tailing; UI lists on latest tabs show the
+ * newest tasks at the top while queue tabs (`open`, `ready`, …) keep FIFO order.
+ */
+export function orderBoardTasksForDisplay(tasks: readonly BoardThreadSummary[], latest: boolean): BoardThreadSummary[] {
+  return latest ? [...tasks].reverse() : [...tasks];
+}
+
+/** Matches `BoardStore.reopenTask`, which only transitions `FAILED` tasks back to `READY`. */
+export function canReopenBoardTask(state: BoardTaskState): boolean {
+  return state === BoardTaskState.FAILED;
+}
+
+/** Closed-state archive tabs change infrequently; back off polling vs live queue tabs. */
+export function tasksRefetchIntervalMs(tab: TasksTab): number {
+  return tab === "completed" || tab === "failed" || tab === "canceled" ? 15_000 : 4000;
+}
+
 /** Shared view model for the Board threads list + posting new threads/tasks. */
 export function useBoardViewModel(opts: BoardViewModelOptions = {}) {
   const clients = useHotbedClients();
@@ -91,11 +118,16 @@ export function useBoardViewModel(opts: BoardViewModelOptions = {}) {
     onSuccess: refresh,
   });
 
+  const threads = useMemo(
+    () => orderBoardThreadsForDisplay(threadsQuery.data?.threads ?? []),
+    [threadsQuery.data?.threads],
+  );
+
   return {
     selectedProject,
     projects,
     now: Number(snap.data?.now ?? Date.now()),
-    threads: threadsQuery.data?.threads ?? [],
+    threads,
     query: threadsQuery,
     post: postMut,
     refetch: () => threadsQuery.refetch(),
@@ -229,6 +261,7 @@ export function useTasksViewModel(opts: TasksViewModelOptions = {}) {
   const tabDef = TASKS_TABS.find((t) => t.tab === tab) ?? TASKS_TABS[0]!;
   const projects = snap.data?.projects ?? [];
 
+  const latest = tab === "completed" || tab === "failed" || tab === "canceled" || tab === "all";
   const query = useQuery({
     queryKey: ["board", "tasks", selectedProject, tab, limit],
     queryFn: () =>
@@ -236,10 +269,10 @@ export function useTasksViewModel(opts: TasksViewModelOptions = {}) {
         scope: projectScope(selectedProject),
         states: tabDef.states,
         includeAll: tabDef.includeAll,
-        latest: tab === "completed" || tab === "failed" || tab === "canceled" || tab === "all",
+        latest,
         limit,
       }),
-    refetchInterval: 4000,
+    refetchInterval: tasksRefetchIntervalMs(tab),
   });
 
   const refresh = () => {
@@ -275,12 +308,14 @@ export function useTasksViewModel(opts: TasksViewModelOptions = {}) {
     onSuccess: refresh,
   });
 
-  const allTasks: BoardThreadSummary[] = query.data?.tasks ?? [];
+  const allTasks: BoardThreadSummary[] = useMemo(
+    () => orderBoardTasksForDisplay(query.data?.tasks ?? [], latest),
+    [query.data?.tasks, latest],
+  );
   const tasks = useMemo(() => filterSearchRows(allTasks, q, taskSearchText), [allTasks, q]);
 
   const canUnblock = (state: BoardTaskState) => state === BoardTaskState.BLOCKED;
-  const canReopen = (state: BoardTaskState) =>
-    state === BoardTaskState.COMPLETED || state === BoardTaskState.FAILED || state === BoardTaskState.CANCELED;
+  const canReopen = canReopenBoardTask;
 
   return {
     selectedProject,

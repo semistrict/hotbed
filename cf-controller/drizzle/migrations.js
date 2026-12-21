@@ -62,6 +62,7 @@ import m0059 from "./0059_daffy_madelyne_pryor.sql";
 import m0060 from "./0060_fat_malice.sql";
 import m0061 from "./0061_ambitious_la_nuit.sql";
 import m0062 from "./0062_supreme_maverick.sql";
+import m0063 from "./0063_public_brood.sql";
 
 export default {
 	journal,
@@ -129,5 +130,6 @@ export default {
 		m0060,
 		m0061,
 		m0062,
+		m0063,
 	},
 };
