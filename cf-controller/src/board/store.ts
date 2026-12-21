@@ -40,6 +40,7 @@ import {
 } from "../gen/hotbed/v1/hotbed_pb.ts";
 import { enumFromWord, enumWord } from "../enums.ts";
 import { ErrorCode, hotbedError } from "../errors.ts";
+import { idChunks } from "../store/kernel.ts";
 import type { ProjectStore } from "../store/projects.ts";
 import { blocksIn, findBlocks } from "./blocks.ts";
 import { canonicalEmoji, normalizeEmoji } from "./emoji.ts";
@@ -79,6 +80,8 @@ export const EDITED_HOLD = "edited";
 const MENTION_TERM = "@";
 const ATTACHMENT_TERM = "^";
 const NEEDS_TERM = ">needs";
+/** Rows per multi-value INSERT in board_terms (30 * 3 = 90 <= 100 DO SQLite param limit). */
+const BOARD_TERM_INSERT_BATCH = 30;
 const SCHEDULE_MAX_AHEAD_MS = 366 * 24 * 3600_000;
 const SCHEDULE_MIN_EVERY_S = 60;
 
@@ -1046,12 +1049,18 @@ export class BoardStore {
 				rows.push([NEEDS_TERM, String(need)]);
 			}
 		}
-		for (const [term, value] of rows) {
+		for (let i = 0; i < rows.length; i += BOARD_TERM_INSERT_BATCH) {
+			const batchEnd = Math.min(i + BOARD_TERM_INSERT_BATCH, rows.length);
+			const placeholders: string[] = [];
+			const values: unknown[] = [];
+			for (let k = i; k < batchEnd; k++) {
+				const [term, value] = rows[k]!;
+				placeholders.push("(?, ?, ?)");
+				values.push(id, term, value);
+			}
 			this.sql.exec(
-				"INSERT OR IGNORE INTO board_terms (message_id, term, value) VALUES (?, ?, ?)",
-				id,
-				term,
-				value,
+				`INSERT OR IGNORE INTO board_terms (message_id, term, value) VALUES ${placeholders.join(", ")}`,
+				...values,
 			);
 		}
 	}
@@ -1979,7 +1988,7 @@ export class BoardStore {
 			vals.push(opts.after);
 			rows = this.sql
 				.exec(
-					`SELECT seq, type, thread_id, before_doc, after_doc, doc FROM board_events
+					`SELECT seq, type, message_id, thread_id, before_doc, after_doc, doc FROM board_events
 					 ${where.length > 0 ? `WHERE ${where.join(" AND ")}` : ""}
 					 ORDER BY seq ASC LIMIT ?`,
 					...vals,
@@ -1990,7 +1999,7 @@ export class BoardStore {
 			const lastN = Math.min(opts.last, 100);
 			rows = this.sql
 				.exec(
-					`SELECT seq, type, thread_id, before_doc, after_doc, doc FROM board_events
+					`SELECT seq, type, message_id, thread_id, before_doc, after_doc, doc FROM board_events
 					 ${where.length > 0 ? `WHERE ${where.join(" AND ")}` : ""}
 					 ORDER BY seq DESC LIMIT ?`,
 					...vals,
@@ -2003,6 +2012,32 @@ export class BoardStore {
 		}
 
 		const rootCache = new Map<number, BoardMessage | null>();
+		if (hasMsgFilters) {
+			// Pre-batch parent thread roots for non-root reply events instead of
+			// issuing one SELECT per thread inside the event filter loop.
+			const neededRootIds: number[] = [];
+			for (const r of rows) {
+				if (!opts.includeAll && BOOKKEEPING_EVENTS.has(str(r.type))) continue;
+				const threadId = num(r.thread_id);
+				const msgId = num(r.message_id);
+				if (threadId > 0 && threadId !== msgId) {
+					neededRootIds.push(threadId);
+				}
+			}
+			if (neededRootIds.length > 0) {
+				for (const c of idChunks(neededRootIds)) {
+					for (const id of c.ids) {
+						rootCache.set(id, null);
+					}
+					const found = this.sql
+						.exec(`SELECT id, doc FROM board_messages WHERE id IN (${c.ph})`, ...c.ids)
+						.toArray();
+					for (const fr of found) {
+						rootCache.set(num(fr.id), unmarshalMsg(str(fr.doc)));
+					}
+				}
+			}
+		}
 		const getRoot = (threadId: number): BoardMessage | null => {
 			if (rootCache.has(threadId)) return rootCache.get(threadId) ?? null;
 			const found = this.sql
@@ -2076,6 +2111,25 @@ export class BoardStore {
 				`invalid_needs: a task waits for at most ${TASK_NEEDS_MAX} tasks`,
 			);
 		}
+		const queryIds = unique.filter((nid) => nid > 0 && nid !== selfId);
+		const byId = new Map<number, { deleted: number; hasTask: number; taskState: string }>();
+		for (const c of idChunks(queryIds)) {
+			const rows = this.sql
+				.exec(
+					`SELECT id, deleted, has_task, task_state FROM board_messages WHERE id IN (${c.ph})`,
+					...c.ids,
+				)
+				.toArray();
+			for (const r of rows) {
+				byId.set(num(r.id), {
+					deleted: num(r.deleted),
+					hasTask: num(r.has_task),
+					taskState: str(r.task_state),
+				});
+			}
+		}
+		const canceledState = taskStateName(BoardTaskState.CANCELED);
+		const completedState = taskStateName(BoardTaskState.COMPLETED);
 		let allCompleted = true;
 		for (const nid of unique) {
 			if (nid <= 0) {
@@ -2084,21 +2138,17 @@ export class BoardStore {
 			if (selfId !== null && nid === selfId) {
 				throw hotbedError(ErrorCode.InvalidArgs, `invalid_needs: #${nid} cannot wait for itself`);
 			}
-			const rows = this.sql.exec("SELECT doc FROM board_messages WHERE id = ?", nid).toArray();
-			if (rows.length === 0) {
+			const row = byId.get(nid);
+			if (!row || !row.hasTask || row.deleted) {
 				throw hotbedError(ErrorCode.InvalidArgs, `invalid_needs: #${nid} isn't a task`);
 			}
-			const m = unmarshalMsg(str(rows[0].doc));
-			if (!m.task || m.deleted) {
-				throw hotbedError(ErrorCode.InvalidArgs, `invalid_needs: #${nid} isn't a task`);
-			}
-			if (m.task.state === BoardTaskState.CANCELED) {
+			if (row.taskState === canceledState) {
 				throw hotbedError(
 					ErrorCode.InvalidArgs,
 					`invalid_needs: #${nid} was canceled and can never complete`,
 				);
 			}
-			if (m.task.state !== BoardTaskState.COMPLETED) {
+			if (row.taskState !== completedState) {
 				allCompleted = false;
 			}
 		}
@@ -2106,17 +2156,41 @@ export class BoardStore {
 	}
 
 	private checkNoCycle(taskId: number, addedNeeds: number[]): void {
+		const completedState = taskStateName(BoardTaskState.COMPLETED);
 		const from = new Map<number, number>(addedNeeds.map((n) => [n, n]));
 		let level = [...addedNeeds];
 		while (level.length > 0) {
+			const depsById = new Map<number, number[]>();
+			for (const c of idChunks(level)) {
+				const rows = this.sql
+					.exec(
+						`SELECT t.message_id, t.value
+						 FROM board_terms t
+						 JOIN board_messages m ON m.id = t.message_id
+						 WHERE t.term = ? AND t.message_id IN (${c.ph})
+						   AND m.deleted = 0 AND m.has_task = 1 AND m.task_state != ?`,
+						NEEDS_TERM,
+						...c.ids,
+						completedState,
+					)
+					.toArray();
+				for (const r of rows) {
+					const mid = num(r.message_id);
+					const dep = Number(str(r.value));
+					if (!Number.isFinite(dep) || dep <= 0) continue;
+					let list = depsById.get(mid);
+					if (!list) {
+						list = [];
+						depsById.set(mid, list);
+					}
+					list.push(dep);
+				}
+			}
 			const next: number[] = [];
 			for (const at of level) {
-				const rows = this.sql.exec("SELECT doc FROM board_messages WHERE id = ?", at).toArray();
-				if (rows.length === 0) continue;
-				const m = unmarshalMsg(str(rows[0].doc));
-				if (!m.task || m.task.state === BoardTaskState.COMPLETED) continue;
-				for (const depBig of m.task.needs) {
-					const dep = Number(depBig);
+				const deps = depsById.get(at);
+				if (!deps) continue;
+				for (const dep of deps) {
 					if (dep === taskId) {
 						throw hotbedError(
 							ErrorCode.InvalidArgs,
@@ -2139,15 +2213,28 @@ export class BoardStore {
 	}
 
 	private allNeedsCompleted(needs: bigint[], completingId?: number): boolean {
+		const otherIds: number[] = [];
+		const seen = new Set<number>();
 		for (const nidBig of needs) {
 			const nid = Number(nidBig);
-			if (nid === completingId) continue;
-			const rows = this.sql
-				.exec("SELECT task_state FROM board_messages WHERE id = ?", nid)
-				.toArray();
-			if (rows.length === 0 || str(rows[0].task_state) !== "completed") return false;
+			if (nid === completingId || seen.has(nid)) continue;
+			seen.add(nid);
+			otherIds.push(nid);
 		}
-		return true;
+		if (otherIds.length === 0) return true;
+		const completedState = taskStateName(BoardTaskState.COMPLETED);
+		let done = 0;
+		for (const c of idChunks(otherIds)) {
+			const row = this.sql
+				.exec(
+					`SELECT COUNT(*) AS cnt FROM board_messages WHERE id IN (${c.ph}) AND task_state = ?`,
+					...c.ids,
+					completedState,
+				)
+				.one();
+			done += num(row.cnt);
+		}
+		return done === otherIds.length;
 	}
 
 	private readyDependents(completedId: number, nowMs: number): string[] {

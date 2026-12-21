@@ -1181,4 +1181,152 @@ describe("BoardService", () => {
 		expect(agentSearch.status).toBe(200);
 		expect(agentSearch.data.agents ?? []).toHaveLength(0);
 	});
+
+	it("batches board_terms inserts, DAG needs validation/cycle checks, completion wakeups, and filtered event root lookups", async () => {
+		const doName = "board-batched-sql-test";
+		await seedProject(doName, "cladefs");
+		const owner = ownerCaller("ramon@echophase.com");
+
+		// 1. Create a 4-task diamond DAG (a -> b, a -> c, b+c -> d) plus a canceled task & plain post.
+		const plain = await rpc<{ message: { id: string } }>(
+			doName,
+			"/hotbed.v1.BoardService/PostBoardMessage",
+			{ project: "cladefs", text: "not a task" },
+			owner,
+		);
+		expect(plain.status).toBe(200);
+
+		const makeTask = async (
+			text: string,
+			needs: string[] = [],
+			labels: Record<string, string> = {},
+		) => {
+			const res = await rpc<{ task: { id: string; task: { state: string } } }>(
+				doName,
+				"/hotbed.v1.BoardService/CreateBoardTask",
+				{ project: "cladefs", text, needs, labels },
+				owner,
+			);
+			return res;
+		};
+
+		const tA = await makeTask("root A");
+		expect(tA.status).toBe(200);
+		const idA = tA.data.task.id;
+
+		const tCanceled = await makeTask("canceled dep");
+		expect(tCanceled.status).toBe(200);
+		const cancelRes = await rpc(
+			doName,
+			"/hotbed.v1.BoardService/CancelBoardTask",
+			{ id: tCanceled.data.task.id, reason: "no longer needed" },
+			owner,
+		);
+		expect(cancelRes.status).toBe(200);
+
+		// validateNeeds rejects non-task and canceled needs cleanly.
+		const badNonTask = await makeTask("bad non-task", [idA, plain.data.message.id]);
+		expect(badNonTask.status).toBe(400);
+		const badCanceled = await makeTask("bad canceled", [idA, tCanceled.data.task.id]);
+		expect(badCanceled.status).toBe(400);
+
+		const tB = await makeTask("mid B", [idA]);
+		const tC = await makeTask("mid C", [idA]);
+		expect(tB.status).toBe(200);
+		expect(tC.status).toBe(200);
+		const idB = tB.data.task.id;
+		const idC = tC.data.task.id;
+
+		// 35 labels + 2 needs = 37+ board_terms rows (> BOARD_TERM_INSERT_BATCH of 30).
+		const manyLabels: Record<string, string> = {};
+		for (let i = 0; i < 35; i++) {
+			manyLabels[`k${i}`] = `v${i}`;
+		}
+		const tD = await makeTask("sink D @alpha @beta", [idB, idC], manyLabels);
+		expect(tD.status).toBe(200);
+		const idD = tD.data.task.id;
+		expect(tD.data.task.task.state).toBe("BOARD_TASK_STATE_WAITING");
+
+		// Label indexed in the second batch (k34=v34) is searchable.
+		const byLastLabel = await rpc<{ threads?: { message: { id: string } }[] }>(
+			doName,
+			"/hotbed.v1.BoardService/ListBoardThreads",
+			{ project: "cladefs", labels: [{ key: "k34", values: ["v34"] }] },
+			owner,
+		);
+		expect(byLastLabel.status).toBe(200);
+		expect(byLastLabel.data.threads?.map((t) => t.message.id)).toEqual([idD]);
+
+		// Multi-hop cycle (A -> D -> B/C -> A) is rejected by batched BFS checkNoCycle.
+		const cycle = await rpc<{ message: string }>(
+			doName,
+			"/hotbed.v1.BoardService/SetBoardTaskNeeds",
+			{ id: idA, needs: [idD] },
+			owner,
+		);
+		expect(cycle.status).toBe(400);
+		expect(cycle.data.message).toContain("cycle");
+
+		// Completing A wakes B and C; completing only B keeps D waiting; completing C wakes D.
+		const complete = async (id: string) => {
+			const c = await rpc<{ task: { id: string } }>(
+				doName,
+				"/hotbed.v1.BoardService/ClaimBoardTask",
+				{ id },
+				owner,
+			);
+			expect(c.status).toBe(200);
+			const d = await rpc<{ task: { state: string } }>(
+				doName,
+				"/hotbed.v1.BoardService/CompleteBoardTask",
+				{ id, result: "done" },
+				owner,
+			);
+			expect(d.status).toBe(200);
+		};
+		await complete(idA);
+		await complete(idB);
+		const dAfterB = await rpc<{ message: { task: { state: string } } }>(
+			doName,
+			"/hotbed.v1.BoardService/GetBoardThread",
+			{ id: idD },
+			owner,
+		);
+		expect(dAfterB.data.message.task.state).toBe("BOARD_TASK_STATE_WAITING");
+		await complete(idC);
+		const dAfterC = await rpc<{ message: { task: { state: string } } }>(
+			doName,
+			"/hotbed.v1.BoardService/GetBoardThread",
+			{ id: idD },
+			owner,
+		);
+		expect(dAfterC.data.message.task.state).toBe("BOARD_TASK_STATE_READY");
+
+		// 2. Filtered ListBoardEvents across replies on multiple threads resolves roots in batch.
+		const replyB = await rpc<{ message: { id: string } }>(
+			doName,
+			"/hotbed.v1.BoardService/PostBoardMessage",
+			{ project: "cladefs", re: idB, text: "reply on B" },
+			owner,
+		);
+		const replyD = await rpc<{ message: { id: string } }>(
+			doName,
+			"/hotbed.v1.BoardService/PostBoardMessage",
+			{ project: "cladefs", re: idD, text: "reply on D" },
+			owner,
+		);
+		expect(replyB.status).toBe(200);
+		expect(replyD.status).toBe(200);
+
+		const evs = await rpc<{ events?: { type: string; messageId: string }[] }>(
+			doName,
+			"/hotbed.v1.BoardService/ListBoardEvents",
+			{ project: "cladefs", last: 50, labels: [{ key: "k34", values: ["v34"] }] },
+			owner,
+		);
+		expect(evs.status).toBe(200);
+		const msgIds = (evs.data.events ?? []).map((e) => e.messageId);
+		expect(msgIds).toContain(replyD.data.message.id);
+		expect(msgIds).not.toContain(replyB.data.message.id);
+	});
 });
