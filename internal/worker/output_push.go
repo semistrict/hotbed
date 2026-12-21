@@ -125,73 +125,92 @@ func (p *outputPusher) once(ctx context.Context) (more bool, err error) {
 	return more, firstErr
 }
 
+var errOutputPushChunkLimit = errors.New("output push chunk limit")
+
 func (p *outputPusher) pushCommand(ctx context.Context, t outputTarget, st *outputStream) (more bool, err error) {
 	var chunks []*pb.CommandOutputChunk
 	var fileSize int64
 	offset := st.offset
 
-	f, err := os.Open(t.logPath)
-	switch {
-	case errors.Is(err, fs.ErrNotExist):
+	// Stat before opening so quiet live commands skip open/ReadDropped/ReadAt/close
+	// syscalls on every 2s poll (Compact never reduces logical file size or drops
+	// bytes within the final tail window, so offset >= fileSize guarantees 0 unread bytes).
+	if info, serr := os.Stat(t.logPath); errors.Is(serr, fs.ErrNotExist) {
 		// Command has written no output file yet.
-	case err != nil:
-		return false, err
-	default:
-		defer f.Close()
-		if info, serr := f.Stat(); serr == nil {
-			fileSize = info.Size()
-		}
-		data, next, dropped, rerr := cmdlog.ReadChunk(f, t.logPath, offset, p.buf)
-		if rerr != nil {
-			return false, rerr
-		}
-		if len(data) > 0 {
-			if !dropped {
-				if st.tsIdx == nil {
-					if idx, terr := cmdlog.ReadTimestampsFrom(t.logPath, offset); terr == nil {
-						st.tsIdx = idx
-					} else {
-						st.tsIdx = &cmdlog.TimestampIndex{}
+	} else if serr != nil {
+		return false, serr
+	} else {
+		fileSize = info.Size()
+	}
+
+	if fileSize > offset {
+		f, err := os.Open(t.logPath)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			fileSize = 0
+		case err != nil:
+			return false, err
+		default:
+			defer f.Close()
+			if info, serr := f.Stat(); serr == nil {
+				fileSize = info.Size()
+			}
+			data, next, dropped, rerr := cmdlog.ReadChunk(f, t.logPath, offset, p.buf)
+			if rerr != nil {
+				return false, rerr
+			}
+			if len(data) > 0 {
+				if !dropped {
+					if st.tsIdx == nil {
+						if idx, terr := cmdlog.ReadTimestampsFrom(t.logPath, offset); terr == nil {
+							st.tsIdx = idx
+						} else {
+							st.tsIdx = &cmdlog.TimestampIndex{}
+						}
+					} else if next > st.tsIdx.MaxOffset() {
+						_ = st.tsIdx.Refresh(t.logPath)
 					}
-				} else if next > st.tsIdx.MaxOffset() {
-					_ = st.tsIdx.Refresh(t.logPath)
-				}
-				if !t.ended {
-					// Every recorder writes a byte before its timestamp
-					// (TimestampWriter, the host's RecordIfGrown poller):
-					// bytes past the index wait for theirs, as CommandDO
-					// keeps a chunk's timestamp for good. Once it ended,
-					// its output was read to the end and stamped
-					// (finishOutput), so what is left goes as it is.
-					covered := max(0, st.tsIdx.MaxOffset()-offset)
-					data = data[:min(int64(len(data)), covered)]
-					next = offset + int64(len(data))
-				}
-				_ = st.tsIdx.SplitChunks(offset, data, func(chunkOff int64, chunk []byte, ts int64) error {
-					cp := append([]byte(nil), chunk...)
+					if !t.ended {
+						// Every recorder writes a byte before its timestamp
+						// (TimestampWriter, the host's RecordIfGrown poller):
+						// bytes past the index wait for theirs, as CommandDO
+						// keeps a chunk's timestamp for good. Once it ended,
+						// its output was read to the end and stamped
+						// (finishOutput), so what is left goes as it is.
+						covered := max(0, st.tsIdx.MaxOffset()-offset)
+						data = data[:min(int64(len(data)), covered)]
+						next = offset + int64(len(data))
+					}
+					hitLimit := false
+					_ = st.tsIdx.SplitChunks(offset, data, func(chunkOff int64, chunk []byte, ts int64) error {
+						if len(chunks) >= outputPushMaxChunks {
+							hitLimit = true
+							return errOutputPushChunkLimit
+						}
+						cp := append([]byte(nil), chunk...)
+						chunks = append(chunks, &pb.CommandOutputChunk{
+							Offset:     chunkOff,
+							NextOffset: chunkOff + int64(len(chunk)),
+							ReceivedAt: ts,
+							Data:       cp,
+						})
+						return nil
+					})
+					if hitLimit {
+						// Keep prefix that fits within chunk count limit; next pass reads the rest.
+						next = chunks[len(chunks)-1].NextOffset
+					}
+				} else {
+					cp := append([]byte(nil), data...)
 					chunks = append(chunks, &pb.CommandOutputChunk{
-						Offset:     chunkOff,
-						NextOffset: chunkOff + int64(len(chunk)),
-						ReceivedAt: ts,
+						Offset:     offset,
+						NextOffset: next,
+						ReceivedAt: 0,
 						Data:       cp,
 					})
-					return nil
-				})
-				if len(chunks) > outputPushMaxChunks {
-					// Keep prefix that fits within chunk count limit; next pass reads the rest.
-					chunks = chunks[:outputPushMaxChunks]
-					next = chunks[len(chunks)-1].NextOffset
 				}
-			} else {
-				cp := append([]byte(nil), data...)
-				chunks = append(chunks, &pb.CommandOutputChunk{
-					Offset:     offset,
-					NextOffset: next,
-					ReceivedAt: 0,
-					Data:       cp,
-				})
+				offset = next
 			}
-			offset = next
 		}
 	}
 

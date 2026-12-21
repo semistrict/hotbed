@@ -462,3 +462,84 @@ func TestRunOutputPusherSleepsUntilKickedWhenIdle(t *testing.T) {
 	}
 	t.Fatal("output pusher did not flush after kick")
 }
+
+func TestOutputPusherPaginatesAtChunkLimitAndSkipsQuietStat(t *testing.T) {
+	eng, _ := outputEngine(t, cmdlog.Limit{})
+	id := "c-push-limit"
+	logPath := filepath.Join(eng.logsDir(), id+".log")
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Create(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	eng.mu.Lock()
+	eng.commands[id] = &command{
+		rec: &pb.CommandRecord{Command: &pb.Command{Id: id, State: pb.CommandState_COMMAND_STATE_RUNNING}},
+	}
+	eng.mu.Unlock()
+
+	// Write outputPushMaxChunks + 15 distinct timestamped lines within a single 256 KiB read.
+	const totalLines = outputPushMaxChunks + 15
+	var want []byte
+	for i := range totalLines {
+		line := []byte("x\n")
+		if _, err := f.Write(line); err != nil {
+			t.Fatal(err)
+		}
+		want = append(want, line...)
+		if err := cmdlog.RecordTimestamp(logPath, int64(len(want)), int64(1_700_000_000_000+i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cl := &outputCaptureCluster{}
+	p := newOutputPusher(eng, cl)
+
+	// Pass 1 stops cleanly at outputPushMaxChunks and reports more=true.
+	more, err := p.once(t.Context())
+	if err != nil || !more {
+		t.Fatalf("pass 1: more=%v err=%v, want more=true", more, err)
+	}
+	if len(cl.reqs) != 1 || len(cl.reqs[0].Chunks) != outputPushMaxChunks || cl.reqs[0].Eof {
+		t.Fatalf("pass 1 reqs: count=%d chunks=%d eof=%v", len(cl.reqs), len(cl.reqs[0].Chunks), cl.reqs[0].Eof)
+	}
+
+	// Pass 2 flushes the remaining 15 chunks and reports more=false.
+	more, err = p.once(t.Context())
+	if err != nil || more {
+		t.Fatalf("pass 2: more=%v err=%v, want more=false", more, err)
+	}
+	if len(cl.reqs) != 2 || len(cl.reqs[1].Chunks) != 15 || cl.reqs[1].Eof {
+		t.Fatalf("pass 2 reqs: count=%d chunks=%d eof=%v", len(cl.reqs), len(cl.reqs[1].Chunks), cl.reqs[1].Eof)
+	}
+
+	// Pass 3 on quiet live log (fileSize == offset) sends no RPC.
+	more, err = p.once(t.Context())
+	if err != nil || more || len(cl.reqs) != 2 {
+		t.Fatalf("quiet pass: more=%v err=%v reqs=%d", more, err, len(cl.reqs))
+	}
+
+	// Command ends with no further output -> sends EOF-only RPC.
+	eng.mu.Lock()
+	eng.commands[id].cmd().State = pb.CommandState_COMMAND_STATE_SUCCEEDED
+	eng.mu.Unlock()
+	more, err = p.once(t.Context())
+	if err != nil || more || len(cl.reqs) != 3 || !cl.reqs[2].Eof || len(cl.reqs[2].Chunks) != 0 {
+		t.Fatalf("eof pass: more=%v err=%v reqs=%d", more, err, len(cl.reqs))
+	}
+
+	// Verify exact byte-for-byte reassembly.
+	var got []byte
+	for _, r := range cl.reqs {
+		for _, ch := range r.Chunks {
+			got = append(got, ch.Data...)
+		}
+	}
+	if string(got) != string(want) {
+		t.Fatalf("reassembled len=%d, want len=%d", len(got), len(want))
+	}
+}

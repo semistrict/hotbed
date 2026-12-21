@@ -60,6 +60,7 @@ export function hostedOf(
 	p: Project,
 	repos: Repo[],
 	configRepo?: Repo,
+	reposByRemote?: ReadonlyMap<string, Repo>,
 ): { hosted: HostedProject; missing: string[] } {
 	const h = create(HostedProjectSchema, {
 		name: p.name,
@@ -70,7 +71,9 @@ export function hostedOf(
 	});
 	const missing: string[] = [];
 	for (const remote of p.repos) {
-		const match = repos.find((r) => canonicalRemote(r.url) === remote);
+		const match = reposByRemote
+			? reposByRemote.get(remote)
+			: repos.find((r) => canonicalRemote(r.url) === remote);
 		if (!match) missing.push(remote);
 		else h.repos.push(match);
 	}
@@ -97,11 +100,16 @@ export function hostingFor(
 ): { projects: HostedProject[]; release: string[] } {
 	const projects = ctrl.store.projects.list();
 	const repos = ctrl.store.projects.listRepos();
+	const reposByRemote = new Map<string, Repo>();
+	for (const r of repos) {
+		const remote = canonicalRemote(r.url);
+		if (!reposByRemote.has(remote)) reposByRemote.set(remote, r);
+	}
 	const configRepo = configRepoOf(ctrl);
 	const out: HostedProject[] = [];
 	for (const p of projects) {
 		if (p.hosts.length > 0 && !p.hosts.includes(hostname)) continue;
-		const { hosted, missing } = hostedOf(p, repos, configRepo);
+		const { hosted, missing } = hostedOf(p, repos, configRepo, reposByRemote);
 		if (missing.length === 0 && (hosted.repos.length > 0 || hosted.steps.length > 0)) {
 			out.push(hosted);
 		}

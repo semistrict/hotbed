@@ -197,12 +197,15 @@ export class SessionStore {
 		return s;
 	}
 
-	touch(id: string, atMs: number): void {
-		if (!id) return;
+	/** Whether `touch(id, atMs)` would issue a SQLite write outside its throttle window. */
+	needsTouch(id: string, atMs: number): boolean {
+		if (!id) return false;
 		const prev = this.lastTouchedAt.get(id);
-		if (prev !== undefined && atMs >= prev && atMs - prev < SESSION_TOUCH_THROTTLE_MS) {
-			return;
-		}
+		return prev === undefined || atMs < prev || atMs - prev >= SESSION_TOUCH_THROTTLE_MS;
+	}
+
+	touch(id: string, atMs: number): void {
+		if (!this.needsTouch(id, atMs)) return;
 		const res = this.sql.exec(
 			"UPDATE sessions SET last_active_at = MAX(last_active_at, ?) WHERE id = ? AND ended_at IS NULL",
 			atMs,

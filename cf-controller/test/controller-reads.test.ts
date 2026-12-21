@@ -2748,5 +2748,36 @@ describe("ControllerDO SQLite writes", () => {
 			expect(store.schedules.get("nightly").project).toBe("alpha");
 			expect(store.schedules.liveRun("nightly")?.commandId).toBe("cmd-1");
 		});
+
+		// Steady-state FleetStore.beat with active sessions inside the 60s touch throttle
+		// skips SQLite transactions completely, then persists once past 60s.
+		const beatCheck = await runInDurableObject(stub, (instance: ControllerDO, state) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			store.fleet.join("node-beat", "host-beat", "ramon", now);
+			const hb = create(HeartbeatRequestSchema, {
+				clusterId: "test",
+				activeSessions: ["sess-live"],
+			});
+			// Warm initial beat (persists node + touches session).
+			store.fleet.beat("node-beat", hb, now + 1000);
+			let txCalls = 0;
+			const origTx = state.storage.transactionSync.bind(state.storage);
+			state.storage.transactionSync = (<T>(fn: () => T): T => {
+				txCalls++;
+				return origTx(fn);
+			}) as typeof state.storage.transactionSync;
+			try {
+				// 5s later: within both heartbeat persist and session touch throttle windows.
+				store.fleet.beat("node-beat", hb, now + 6000);
+				const steadyTx = txCalls;
+				// 65s later: past both throttle windows -> persists in a transaction.
+				store.fleet.beat("node-beat", hb, now + 66_000);
+				return { steadyTx, afterWindowTx: txCalls };
+			} finally {
+				state.storage.transactionSync = origTx;
+			}
+		});
+		expect(beatCheck.steadyTx).toBe(0);
+		expect(beatCheck.afterWindowTx).toBe(1);
 	});
 });

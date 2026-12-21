@@ -260,7 +260,10 @@ export class FleetStore {
 		};
 
 		let counts: CommandStateCounts;
-		if (prev && !shouldPersist && h.activeSessions.length === 0) {
+		const anySessionNeedsTouch = h.activeSessions.some((session) =>
+			this.sessions.needsTouch(session, nowMs),
+		);
+		if (prev && !shouldPersist && !anySessionNeedsTouch) {
 			counts = this.nodeState.commandStateCounts(nodeId);
 		} else {
 			counts = this.sql.tx(() => {
