@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1054,7 +1055,7 @@ func TestWriteSelfContainedBundleUsesDiffTreeAndExcludesSiblingBlobs(t *testing.
 		},
 	}
 	var b2 bytes.Buffer
-	if err := bundleWithHave(t.Context(), agentGit, snap2.Commit, base, res1.Commit, &b2); err != nil {
+	if err := bundleWithHave(t.Context(), agentGit, snap2.Commit, base, res1.Commit, nil, &b2); err != nil {
 		t.Fatalf("bundleWithHave 2: %v", err)
 	}
 	var sawDiffTree bool
@@ -1148,8 +1149,9 @@ func TestApplyCompactsAccumulatedPacksOnOfflinePartialClone(t *testing.T) {
 		}
 		if timings.Compact > 0 {
 			compacted = true
-			if timings.PacksAfter > 2 {
-				t.Fatalf("iter %d PacksAfter = %d after compaction, want <= 2", i, timings.PacksAfter)
+			_, nonProm := countPackFiles(filepath.Join(ws, ".git"))
+			if nonProm > 1 {
+				t.Fatalf("iter %d nonPromisorPacks = %d after compaction, want <= 1 (total=%d)", i, nonProm, timings.PacksAfter)
 			}
 		}
 	}
@@ -1205,8 +1207,9 @@ func TestApplyCompactsAccumulatedPacksOnOfflinePartialClone(t *testing.T) {
 		}
 		if timings2.Compact > 0 {
 			compactedAgain = true
-			if timings2.PacksAfter > 2 {
-				t.Fatalf("iter2 %d PacksAfter = %d, want <= 2", i, timings2.PacksAfter)
+			_, nonProm := countPackFiles(filepath.Join(ws, ".git"))
+			if nonProm > 1 {
+				t.Fatalf("iter2 %d nonPromisorPacks = %d, want <= 1 (total=%d)", i, nonProm, timings2.PacksAfter)
 			}
 		}
 	}
@@ -1896,7 +1899,7 @@ func TestApplySkipsRedundantForksOnNonSubmoduleRepo(t *testing.T) {
 	// Applying with commit == base skips diff-tree completely.
 	calls = nil
 	var baseBuf bytes.Buffer
-	if err := writeSelfContainedBundle(t.Context(), Git{Dir: agent}, base, snap.Commit, []string{base}, []string{base}, 0, &baseBuf); err != nil {
+	if err := writeSelfContainedBundle(t.Context(), Git{Dir: agent}, base, snap.Commit, []string{base}, []string{base}, 0, nil, &baseBuf); err != nil {
 		t.Fatal(err)
 	}
 	baseBundle := filepath.Join(t.TempDir(), "base.bundle")
@@ -2103,7 +2106,7 @@ func TestCheckoutNeverLazyFetchesAndSingleCommitBundleSkipsRevListObjects(t *tes
 		},
 	}
 	var bundleBuf bytes.Buffer
-	if err := bundleWithHave(t.Context(), ag, snap.Commit, c2, "", &bundleBuf); err != nil {
+	if err := bundleWithHave(t.Context(), ag, snap.Commit, c2, "", nil, &bundleBuf); err != nil {
 		t.Fatalf("bundleWithHave: %v", err)
 	}
 	for _, args := range calls {
@@ -2284,5 +2287,240 @@ func TestUpdateSubmodulesScopesToMismatchedAndUsesFastGitFlags(t *testing.T) {
 				t.Errorf("uninitialized submodule update missing fast git flags: %v", call.args)
 			}
 		}
+	}
+}
+
+// Regression test for #19280: on a --filter=blob:none partial clone,
+// `git repack -a -d` passes --exclude-promisor-objects which stops tree walks
+// at promisor trees and silently deletes non-promisor blobs reachable beneath
+// them (such as BaseRef blobs when HEAD modified those files). Geometric repack
+// must preserve those blobs while still consolidating non-promisor sync packs.
+func TestCompactRepoPacksPreservesNonPromisorBlobsUnderPromisorTree(t *testing.T) {
+	origin := t.TempDir()
+	git(t, origin, "init", "--bare", "-q", "-b", "main")
+	git(t, origin, "config", "uploadpack.allowfilter", "true")
+
+	work := t.TempDir()
+	git(t, "", "clone", "-q", origin, work)
+	write(t, filepath.Join(work, "sub", "ci.yml"), "ci-v1\n")
+	git(t, work, "add", ".")
+	git(t, work, "commit", "-q", "-m", "c1")
+	c1 := git(t, work, "rev-parse", "HEAD")
+	ciV1 := git(t, work, "rev-parse", "HEAD:sub/ci.yml")
+
+	write(t, filepath.Join(work, "sub", "ci.yml"), "ci-v2\n")
+	git(t, work, "add", ".")
+	git(t, work, "commit", "-q", "-m", "c2")
+	git(t, work, "push", "-q", "origin", "main")
+
+	ws := t.TempDir()
+	git(t, "", "clone", "-q", "--filter=blob:none", "file://"+origin, ws)
+	if err := os.RemoveAll(origin); err != nil {
+		t.Fatal(err)
+	}
+	wsGit := Git{Dir: ws, Env: append(slices.Clone(identity), "GIT_TERMINAL_PROMPT=0")}
+
+	// Deliver c1's ci.yml blob in one non-promisor pack and an extra blob in a
+	// second non-promisor pack while HEAD stays at c2 (so ciV1 is NOT in
+	// .git/index, its parent tree `sub` lives in a .promisor pack, and compaction
+	// actually consolidates >=2 non-promisor packs down to 1).
+	var packBuf bytes.Buffer
+	if err := (Git{Dir: work}).run(t.Context(), strings.NewReader(ciV1+"\n"), &packBuf, "pack-objects", "--stdout", "--quiet"); err != nil {
+		t.Fatalf("pack-objects: %v", err)
+	}
+	if err := wsGit.run(t.Context(), bytes.NewReader(packBuf.Bytes()), io.Discard, "--no-lazy-fetch", "index-pack", "--stdin"); err != nil {
+		t.Fatalf("index-pack: %v", err)
+	}
+	extraBlob := git(t, work, "hash-object", "-w", "--stdin")
+	var packBuf2 bytes.Buffer
+	if err := (Git{Dir: work}).run(t.Context(), strings.NewReader(extraBlob+"\n"), &packBuf2, "pack-objects", "--stdout", "--quiet"); err != nil {
+		t.Fatalf("pack-objects extra: %v", err)
+	}
+	if err := wsGit.run(t.Context(), bytes.NewReader(packBuf2.Bytes()), io.Discard, "--no-lazy-fetch", "index-pack", "--stdin"); err != nil {
+		t.Fatalf("index-pack extra: %v", err)
+	}
+	if _, err := wsGit.Run(t.Context(), "--no-lazy-fetch", "cat-file", "-e", ciV1); err != nil {
+		t.Fatalf("ciV1 missing before compaction: %v", err)
+	}
+	if _, nonProm := countPackFiles(filepath.Join(ws, ".git")); nonProm < 2 {
+		t.Fatalf("nonPromisorPacks before compaction = %d, want >= 2", nonProm)
+	}
+
+	compactRepoPacks(t.Context(), wsGit, filepath.Join(ws, ".git"), c1)
+
+	if _, nonProm := countPackFiles(filepath.Join(ws, ".git")); nonProm != 1 {
+		t.Fatalf("nonPromisorPacks after compaction = %d, want 1", nonProm)
+	}
+	if _, err := wsGit.Run(t.Context(), "--no-lazy-fetch", "cat-file", "-e", ciV1); err != nil {
+		t.Fatalf("compactRepoPacks deleted non-promisor blob %s reachable under promisor tree (#19280): %v", ciV1, err)
+	}
+}
+
+// Regression test for #19280: when a partial-clone workspace is missing a blob
+// or subtree referenced by the target commit's tree (e.g. inherited from an
+// auto-captured base whose working tree differed from its AnchorCommit), Apply
+// must fail BEFORE mutating the working tree with *MissingObjectsError naming
+// the missing OIDs, and a follow-up BundleForSyncWithExtraObjects must hydrate
+// both missing blobs and missing subtrees (with all descendants) offline.
+func TestApplyDetectsMissingPromisorObjectsAndHydratesWithoutWedging(t *testing.T) {
+	origin := t.TempDir()
+	git(t, origin, "init", "--bare", "-q", "-b", "main")
+	git(t, origin, "config", "uploadpack.allowfilter", "true")
+
+	work := t.TempDir()
+	git(t, "", "clone", "-q", origin, work)
+	write(t, filepath.Join(work, ".github", "workflows", "ci.yml"), "ci-base\n")
+	write(t, filepath.Join(work, "crates", "src", "lib.rs"), "pub fn base() {}\n")
+	write(t, filepath.Join(work, "app.txt"), "v1\n")
+	git(t, work, "add", ".")
+	git(t, work, "commit", "-q", "-m", "c1")
+	c1 := git(t, work, "rev-parse", "HEAD")
+	ciBlob := git(t, work, "rev-parse", "HEAD:.github/workflows/ci.yml")
+
+	write(t, filepath.Join(work, ".github", "workflows", "ci.yml"), "ci-modified\n")
+	write(t, filepath.Join(work, "crates", "src", "lib.rs"), "pub fn modified() {}\n")
+	git(t, work, "add", ".")
+	git(t, work, "commit", "-q", "-m", "c2")
+	git(t, work, "push", "-q", "origin", "main")
+
+	// Clone blobless at c2 so c1's ci.yml and crates/src/lib.rs blobs are NOT present locally.
+	ws := t.TempDir()
+	git(t, "", "clone", "-q", "--filter=blob:none", "file://"+origin, ws)
+	if err := os.RemoveAll(origin); err != nil {
+		t.Fatal(err)
+	}
+	wsGit := Git{Dir: ws, Env: append(slices.Clone(identity), "GIT_TERMINAL_PROMPT=0")}
+	prevHead := git(t, ws, "rev-parse", "HEAD")
+
+	// Client builds a commit on top of c1 (modifying only app.txt), assuming workspace
+	// has c1 materialized (as happens with an auto-captured base whose AnchorCommit=c1
+	// while its disk was checked out at c2).
+	git(t, work, "checkout", "-q", "--detach", c1)
+	write(t, filepath.Join(work, "app.txt"), "v2-local\n")
+	snap, err := Snapshot(t.Context(), work)
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	var b1 bytes.Buffer
+	if _, err := BundleForSyncWithHave(t.Context(), snap, c1, c1, &b1); err != nil {
+		t.Fatalf("BundleForSyncWithHave: %v", err)
+	}
+	bp1 := filepath.Join(t.TempDir(), "sync1.bundle")
+	if err := os.WriteFile(bp1, b1.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// First Apply must detect the missing promisor blobs BEFORE mutating the working tree.
+	_, _, err = ApplyWithTimings(t.Context(), wsGit, bp1, snap.Commit, c1, nil)
+	var me *MissingObjectsError
+	if !errors.As(err, &me) {
+		t.Fatalf("first Apply err = %v, want *MissingObjectsError", err)
+	}
+	var ae *ApplyError
+	if errors.As(err, &ae) {
+		t.Fatalf("first Apply returned *ApplyError (mutated=%v), want unmutated *MissingObjectsError", ae.Mutated)
+	}
+	if !slices.Contains(me.OIDs, ciBlob) {
+		t.Fatalf("MissingObjectsError.OIDs = %v, want to include ci.yml blob %s", me.OIDs, ciBlob)
+	}
+	// Working tree and HEAD must remain untouched.
+	if got := git(t, ws, "rev-parse", "HEAD"); got != prevHead {
+		t.Fatalf("HEAD mutated on MissingObjectsError: got %s, want %s", got, prevHead)
+	}
+	if got, _ := os.ReadFile(filepath.Join(ws, "app.txt")); string(got) != "v1\n" {
+		t.Fatalf("app.txt mutated on MissingObjectsError: got %q, want %q", got, "v1\n")
+	}
+
+	// Second Sync hydrates the missing OIDs via BundleForSyncWithExtraObjects and succeeds offline.
+	var b2 bytes.Buffer
+	if _, err := BundleForSyncWithExtraObjects(t.Context(), snap, c1, c1, me.OIDs, &b2); err != nil {
+		t.Fatalf("BundleForSyncWithExtraObjects: %v", err)
+	}
+	bp2 := filepath.Join(t.TempDir(), "sync2.bundle")
+	if err := os.WriteFile(bp2, b2.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := ApplyWithTimings(t.Context(), wsGit, bp2, snap.Commit, c1, nil); err != nil {
+		t.Fatalf("hydrated ApplyWithTimings failed: %v", err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(ws, ".github", "workflows", "ci.yml")); string(got) != "ci-base\n" {
+		t.Fatalf("ci.yml after hydration = %q, want ci-base", got)
+	}
+	if got, _ := os.ReadFile(filepath.Join(ws, "crates", "src", "lib.rs")); string(got) != "pub fn base() {}\n" {
+		t.Fatalf("lib.rs after hydration = %q, want pub fn base() {}", got)
+	}
+	if got, _ := os.ReadFile(filepath.Join(ws, "app.txt")); string(got) != "v2-local\n" {
+		t.Fatalf("app.txt after hydration = %q, want v2-local", got)
+	}
+
+	// Also verify missing subtree hydration (matching #19280 reply #19282 where a
+	// tree object itself was missing from the workspace's ODB): delete the loose/packed
+	// tree for crates/src by constructing a fresh partial clone with --filter=tree:0.
+	origin2 := t.TempDir()
+	git(t, origin2, "init", "--bare", "-q", "-b", "main")
+	git(t, origin2, "config", "uploadpack.allowfilter", "true")
+	work2 := t.TempDir()
+	git(t, "", "clone", "-q", origin2, work2)
+	write(t, filepath.Join(work2, "crates", "src", "nested", "mod.rs"), "pub fn nested() {}\n")
+	write(t, filepath.Join(work2, "top.txt"), "t1\n")
+	git(t, work2, "add", ".")
+	git(t, work2, "commit", "-q", "-m", "c1")
+	c1Tree := git(t, work2, "rev-parse", "HEAD")
+	nestedTree := git(t, work2, "rev-parse", "HEAD:crates")
+
+	write(t, filepath.Join(work2, "crates", "src", "nested", "mod.rs"), "pub fn nested2() {}\n")
+	git(t, work2, "add", ".")
+	git(t, work2, "commit", "-q", "-m", "c2")
+	git(t, work2, "push", "-q", "origin", "main")
+
+	ws2 := t.TempDir()
+	git(t, "", "clone", "-q", "--filter=tree:0", "file://"+origin2, ws2)
+	if err := os.RemoveAll(origin2); err != nil {
+		t.Fatal(err)
+	}
+	ws2Git := Git{Dir: ws2, Env: append(slices.Clone(identity), "GIT_TERMINAL_PROMPT=0")}
+
+	git(t, work2, "checkout", "-q", "--detach", c1Tree)
+	write(t, filepath.Join(work2, "top.txt"), "t2-local\n")
+	snap2, err := Snapshot(t.Context(), work2)
+	if err != nil {
+		t.Fatalf("Snapshot work2: %v", err)
+	}
+	var b3 bytes.Buffer
+	if _, err := BundleForSyncWithHave(t.Context(), snap2, c1Tree, c1Tree, &b3); err != nil {
+		t.Fatalf("BundleForSyncWithHave work2: %v", err)
+	}
+	bp3 := filepath.Join(t.TempDir(), "sync3.bundle")
+	if err := os.WriteFile(bp3, b3.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, _, err = ApplyWithTimings(t.Context(), ws2Git, bp3, snap2.Commit, c1Tree, nil)
+	var me2 *MissingObjectsError
+	if !errors.As(err, &me2) {
+		t.Fatalf("missing-tree Apply err = %v, want *MissingObjectsError", err)
+	}
+	if !slices.Contains(me2.OIDs, nestedTree) {
+		t.Fatalf("MissingObjectsError.OIDs = %v, want missing subtree %s", me2.OIDs, nestedTree)
+	}
+
+	// Single hydration round trip must expand the missing subtree into all descendant
+	// trees and blobs so Apply succeeds offline on the very next attempt.
+	var b4 bytes.Buffer
+	if _, err := BundleForSyncWithExtraObjects(t.Context(), snap2, c1Tree, c1Tree, me2.OIDs, &b4); err != nil {
+		t.Fatalf("BundleForSyncWithExtraObjects work2: %v", err)
+	}
+	bp4 := filepath.Join(t.TempDir(), "sync4.bundle")
+	if err := os.WriteFile(bp4, b4.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := ApplyWithTimings(t.Context(), ws2Git, bp4, snap2.Commit, c1Tree, nil); err != nil {
+		t.Fatalf("hydrated subtree ApplyWithTimings failed: %v", err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(ws2, "crates", "src", "nested", "mod.rs")); string(got) != "pub fn nested() {}\n" {
+		t.Fatalf("nested/mod.rs after hydration = %q, want pub fn nested() {}", got)
+	}
+	if got, _ := os.ReadFile(filepath.Join(ws2, "top.txt")); string(got) != "t2-local\n" {
+		t.Fatalf("top.txt after hydration = %q, want t2-local", got)
 	}
 }

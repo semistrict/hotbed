@@ -8,6 +8,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,6 +22,7 @@ import (
 	"github.com/semistrict/hotbed/internal/api"
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"github.com/semistrict/hotbed/internal/gen/hotbed/v1/hotbedv1connect"
+	"github.com/semistrict/hotbed/internal/gitops"
 )
 
 func TestStageSyncBundleMultipartRoundTripAndFallback(t *testing.T) {
@@ -202,5 +206,152 @@ func TestSendSyncUsesR2StagingAboveThreshold(t *testing.T) {
 	}
 	if stagedCalls != 1 || svc.lastHeader.GetR2BundleId() != "sync-staged12345678" || svc.lastChunks != 0 {
 		t.Fatalf("large sync: staged=%d r2=%q chunks=%d", stagedCalls, svc.lastHeader.GetR2BundleId(), svc.lastChunks)
+	}
+}
+
+type hydrateSyncHandler struct {
+	hotbedv1connect.UnimplementedWorkspaceServiceHandler
+	t        *testing.T
+	wsDir    string
+	base     string
+	attempts int
+}
+
+func (h *hydrateSyncHandler) Sync(ctx context.Context, stream hotbedv1connect.WorkspaceServiceSyncServerStream) (*pb.SyncResponse, error) {
+	h.attempts++
+	var hdr *pb.SyncHeader
+	var buf bytes.Buffer
+	for {
+		msg, err := stream.Receive()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return nil, err
+		}
+		if m := msg.GetHeader(); m != nil {
+			hdr = m
+		}
+		if c := msg.GetChunk(); len(c) > 0 {
+			buf.Write(c)
+		}
+	}
+	if !hdr.GetHydrateMissingObjects() {
+		return nil, errors.New("expected HydrateMissingObjects=true on SyncHeader")
+	}
+	bp := filepath.Join(h.t.TempDir(), "sync.bundle")
+	if err := os.WriteFile(bp, buf.Bytes(), 0o644); err != nil {
+		return nil, err
+	}
+	g := gitops.Git{Dir: h.wsDir, Env: []string{"GIT_TERMINAL_PROMPT=0", "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t"}}
+	n, _, err := gitops.ApplyWithTimings(ctx, g, bp, hdr.GetCommit(), h.base, nil)
+	var me *gitops.MissingObjectsError
+	if errors.As(err, &me) {
+		return &pb.SyncResponse{
+			WorkspaceId:    hdr.GetWorkspaceId(),
+			MissingObjects: me.OIDs,
+		}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &pb.SyncResponse{
+		WorkspaceId:  hdr.GetWorkspaceId(),
+		Head:         hdr.GetCommit(),
+		Tree:         hdr.GetTree(),
+		FilesChanged: int32(n),
+	}, nil
+}
+
+func TestSyncToHydratesMissingPromisorObjects(t *testing.T) {
+	runGit := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	origin := t.TempDir()
+	runGit(origin, "init", "--bare", "-q", "-b", "main")
+	runGit(origin, "config", "uploadpack.allowfilter", "true")
+
+	work := t.TempDir()
+	runGit("", "clone", "-q", origin, work)
+	if err := os.MkdirAll(filepath.Join(work, ".github", "workflows"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(work, ".github", "workflows", "ci.yml"), []byte("ci-base\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(work, "app.txt"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(work, "add", ".")
+	runGit(work, "commit", "-q", "-m", "c1")
+	c1 := runGit(work, "rev-parse", "HEAD")
+
+	if err := os.WriteFile(filepath.Join(work, ".github", "workflows", "ci.yml"), []byte("ci-other\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(work, "add", ".")
+	runGit(work, "commit", "-q", "-m", "c2")
+	runGit(work, "push", "-q", "origin", "main")
+
+	// Offline blobless workspace checked out at c2, lacking c1's ci.yml blob.
+	wsDir := t.TempDir()
+	runGit("", "clone", "-q", "--filter=blob:none", "file://"+origin, wsDir)
+	if err := os.RemoveAll(origin); err != nil {
+		t.Fatal(err)
+	}
+
+	// Client checkout sits on c1 with an uncommitted edit to app.txt.
+	runGit(work, "checkout", "-q", "--detach", c1)
+	if err := os.WriteFile(filepath.Join(work, "app.txt"), []byte("v2-local\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := &hydrateSyncHandler{t: t, wsDir: wsDir, base: c1}
+	cs := connect.NewServer()
+	hotbedv1connect.RegisterWorkspaceServiceHandler(cs, svc)
+	mux := http.NewServeMux()
+	connecthttp.Mount(mux, cs)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	conn, err := api.Dial(strings.TrimPrefix(srv.URL, "http://"), api.WorkerPort, srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	w := workerClients{
+		stream: hotbedv1connect.NewWorkspaceServiceClient(conn),
+		stderr: &stderr,
+	}
+	ws := &pb.Workspace{
+		Id:      "ws-hydrate",
+		Project: "cladefs",
+		Repos:   []*pb.WorkspaceRepo{{Repo: "cladefs", BaseCommit: c1, Head: c1}},
+	}
+
+	res, err := syncTo(t.Context(), w, ws, "cladefs", work, nil)
+	if err != nil {
+		t.Fatalf("syncTo failed: %v\nstderr:\n%s", err, stderr.String())
+	}
+	if svc.attempts != 2 {
+		t.Fatalf("sync attempts = %d, want 2 (initial miss + hydrated retry)", svc.attempts)
+	}
+	if len(res.GetMissingObjects()) != 0 {
+		t.Fatalf("final SyncResponse.MissingObjects = %v, want empty", res.GetMissingObjects())
+	}
+	if got, _ := os.ReadFile(filepath.Join(wsDir, ".github", "workflows", "ci.yml")); string(got) != "ci-base\n" {
+		t.Fatalf("ws ci.yml = %q, want ci-base", got)
+	}
+	if got, _ := os.ReadFile(filepath.Join(wsDir, "app.txt")); string(got) != "v2-local\n" {
+		t.Fatalf("ws app.txt = %q, want v2-local", got)
 	}
 }

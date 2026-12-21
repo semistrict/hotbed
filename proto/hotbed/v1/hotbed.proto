@@ -1909,6 +1909,10 @@ message SyncHeader {
   string r2_bundle_id = 12;
   // Only vm_cpus and vm_memory_bytes apply to setup steps this sync starts.
   Placement setup_placement = 13;
+  // True when the caller handles SyncResponse.missing_objects by resending a
+  // bundle hydrating those missing promisor objects without treating them as a
+  // terminal apply error (#19280).
+  bool hydrate_missing_objects = 14;
 }
 
 // SyncSubmodule is a submodule snapshot a sync carries, as a git bundle.
@@ -1934,6 +1938,11 @@ message SyncResponse {
   // Steps it lacks that wait, as a command or shell is running in it: the
   // next sync once it is idle runs them.
   repeated string steps_waiting = 8;
+  // Target-tree git object IDs (blobs or trees) absent from a partial-clone
+  // workspace's local object store. Populated only when the request set
+  // SyncHeader.hydrate_missing_objects; the checkout was not mutated and the
+  // caller should immediately retry Sync with a bundle carrying these objects.
+  repeated string missing_objects = 9;
 }
 
 message FileEntry {

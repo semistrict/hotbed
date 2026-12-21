@@ -40,11 +40,17 @@ func TestApplyInARootfsReportsWhatApplyReturned(t *testing.T) {
 		"refused before touching the checkout": {0, errors.New("invalid commit")},
 		"rolled back":                          {0, &gitops.ApplyError{Err: errors.New("checkout failed"), Mutated: true, RolledBack: true}},
 		"left inconsistent":                    {0, &gitops.ApplyError{Err: errors.New("checkout failed"), Mutated: true, RollbackErr: errors.New("reset failed")}},
+		"missing promisor objects":             {0, &gitops.MissingObjectsError{OIDs: []string{"3dd25f9346faf6cc304f1d4fc928a4aa5caa318b"}}},
 	} {
 		got, want := outcome(appliedOf(c.n, c.err).result()), outcome(c.n, c.err)
 		if got != want {
 			t.Errorf("%s: %+v, want %+v", name, got, want)
 		}
+	}
+	_, err := appliedOf(0, &gitops.MissingObjectsError{OIDs: []string{"3dd25f9346faf6cc304f1d4fc928a4aa5caa318b"}}).result()
+	var me *gitops.MissingObjectsError
+	if !errors.As(err, &me) || len(me.OIDs) != 1 || me.OIDs[0] != "3dd25f9346faf6cc304f1d4fc928a4aa5caa318b" {
+		t.Fatalf("missing objects round-trip = %v, want *MissingObjectsError with OID", err)
 	}
 }
 

@@ -80,18 +80,22 @@ type syncApply struct {
 // syncApplied is how a gitops.Apply in a rootfs went: the files it
 // changed, or its error, a gitops.ApplyError's fields if it was one.
 type syncApplied struct {
-	Files       int    `json:"files"`
-	Err         string `json:"err,omitempty"`
-	Mutated     bool   `json:"mutated,omitempty"`
-	RolledBack  bool   `json:"rolledBack,omitempty"`
-	RollbackErr string `json:"rollbackErr,omitempty"`
+	Files          int      `json:"files"`
+	Err            string   `json:"err,omitempty"`
+	Mutated        bool     `json:"mutated,omitempty"`
+	RolledBack     bool     `json:"rolledBack,omitempty"`
+	RollbackErr    string   `json:"rollbackErr,omitempty"`
+	MissingObjects []string `json:"missingObjects,omitempty"`
 }
 
 func appliedOf(n int, err error) syncApplied {
 	var ae *gitops.ApplyError
+	var me *gitops.MissingObjectsError
 	switch {
 	case err == nil:
 		return syncApplied{Files: n}
+	case errors.As(err, &me):
+		return syncApplied{Err: me.Error(), MissingObjects: me.OIDs}
 	case errors.As(err, &ae):
 		a := syncApplied{Err: ae.Err.Error(), Mutated: ae.Mutated, RolledBack: ae.RolledBack}
 		if ae.RollbackErr != nil {
@@ -105,6 +109,9 @@ func appliedOf(n int, err error) syncApplied {
 
 // result is a's files changed, or its error as gitops.Apply returned it.
 func (a syncApplied) result() (int, error) {
+	if len(a.MissingObjects) > 0 {
+		return 0, &gitops.MissingObjectsError{OIDs: a.MissingObjects}
+	}
 	if a.Err == "" {
 		return a.Files, nil
 	}

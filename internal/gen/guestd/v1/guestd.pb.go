@@ -1397,8 +1397,11 @@ type SyncResponse struct {
 	CompactMs     int64                  `protobuf:"varint,11,opt,name=compact_ms,json=compactMs,proto3" json:"compact_ms,omitempty"`
 	PacksBefore   int32                  `protobuf:"varint,12,opt,name=packs_before,json=packsBefore,proto3" json:"packs_before,omitempty"`
 	PacksAfter    int32                  `protobuf:"varint,13,opt,name=packs_after,json=packsAfter,proto3" json:"packs_after,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// Target-tree git object IDs missing from a partial-clone checkout, detected
+	// before mutating the working tree (#19280).
+	MissingObjects []string `protobuf:"bytes,14,rep,name=missing_objects,json=missingObjects,proto3" json:"missing_objects,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *SyncResponse) Reset() {
@@ -1520,6 +1523,13 @@ func (x *SyncResponse) GetPacksAfter() int32 {
 		return x.PacksAfter
 	}
 	return 0
+}
+
+func (x *SyncResponse) GetMissingObjects() []string {
+	if x != nil {
+		return x.MissingObjects
+	}
+	return nil
 }
 
 type RepoBase struct {
@@ -2341,7 +2351,7 @@ const file_guestd_v1_guestd_proto_rawDesc = "" +
 	"\vSyncRequest\x12/\n" +
 	"\x06header\x18\x01 \x01(\v2\x15.guestd.v1.SyncHeaderH\x00R\x06header\x12\x16\n" +
 	"\x05chunk\x18\x02 \x01(\fH\x00R\x05chunkB\x05\n" +
-	"\x03msg\"\xab\x03\n" +
+	"\x03msg\"\xd4\x03\n" +
 	"\fSyncResponse\x12#\n" +
 	"\rfiles_changed\x18\x01 \x01(\x05R\ffilesChanged\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\tR\x05error\x12\x18\n" +
@@ -2361,7 +2371,8 @@ const file_guestd_v1_guestd_proto_rawDesc = "" +
 	"compact_ms\x18\v \x01(\x03R\tcompactMs\x12!\n" +
 	"\fpacks_before\x18\f \x01(\x05R\vpacksBefore\x12\x1f\n" +
 	"\vpacks_after\x18\r \x01(\x05R\n" +
-	"packsAfter\"?\n" +
+	"packsAfter\x12'\n" +
+	"\x0fmissing_objects\x18\x0e \x03(\tR\x0emissingObjects\"?\n" +
 	"\bRepoBase\x12\x12\n" +
 	"\x04repo\x18\x01 \x01(\tR\x04repo\x12\x1f\n" +
 	"\vbase_commit\x18\x02 \x01(\tR\n" +

@@ -268,6 +268,9 @@ message SyncResponse {
   int64 compact_ms = 11;
   int32 packs_before = 12;
   int32 packs_after = 13;
+  // Target-tree git object IDs missing from a partial-clone checkout, detected
+  // before mutating the working tree (#19280).
+  repeated string missing_objects = 14;
 }
 
 message RepoBase {

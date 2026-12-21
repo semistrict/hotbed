@@ -211,12 +211,17 @@ func (g Git) run(ctx context.Context, stdin io.Reader, stdout io.Writer, args ..
 // output in memory. If fn returns early with an error, git is canceled and
 // waited on before stream returns.
 func (g Git) stream(ctx context.Context, fn func(r io.Reader) error, args ...string) error {
+	return g.streamWithStdin(ctx, nil, fn, args...)
+}
+
+func (g Git) streamWithStdin(ctx context.Context, stdin io.Reader, fn func(r io.Reader) error, args ...string) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	cmd, stderr, err := g.command(ctx, args...)
 	if err != nil {
 		return err
 	}
+	cmd.Stdin = stdin
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
@@ -699,8 +704,21 @@ func BundleForSync(ctx context.Context, snap Snap, base string, w io.Writer) (Bu
 // present) or base (when present) and bundles only the tree diff
 // (HasAnchor=false) instead of shipping full repository history.
 func BundleForSyncWithHave(ctx context.Context, snap Snap, base, have string, w io.Writer) (BundleResult, error) {
+	return BundleForSyncWithExtraObjects(ctx, snap, base, have, nil, w)
+}
+
+// BundleForSyncWithExtraObjects is BundleForSyncWithHave, additionally packing
+// every object in extraOIDs (and any descendant subtrees/blobs reachable from
+// tree OIDs in extraOIDs) so a partial-clone workspace missing promisor
+// objects from its base/HEAD can hydrate them offline in one round trip (#19280).
+func BundleForSyncWithExtraObjects(ctx context.Context, snap Snap, base, have string, extraOIDs []string, w io.Writer) (BundleResult, error) {
 	if err := ValidateSHA(snap.Commit); err != nil {
 		return BundleResult{}, fmt.Errorf("invalid snapshot commit: %w", err)
+	}
+	for _, oidHex := range extraOIDs {
+		if err := ValidateSHA(oidHex); err != nil {
+			return BundleResult{}, fmt.Errorf("invalid extra object ID: %w", err)
+		}
 	}
 	g := Git{Dir: snap.Root}
 	baseValid := base != "" && ValidateSHA(base) == nil
@@ -736,7 +754,7 @@ func BundleForSyncWithHave(ctx context.Context, snap Snap, base, have string, w 
 			haveCommit = have
 			subBase = have
 		}
-		if err := bundleWithHave(ctx, g, snap.Commit, base, haveCommit, w); err != nil {
+		if err := bundleWithHave(ctx, g, snap.Commit, base, haveCommit, extraOIDs, w); err != nil {
 			return BundleResult{}, err
 		}
 		var subs []SubBundle
@@ -768,7 +786,7 @@ func BundleForSyncWithHave(ctx context.Context, snap Snap, base, have string, w 
 	if err != nil {
 		return BundleResult{}, fmt.Errorf("create tree-only sync commit: %w", err)
 	}
-	if err := bundle(ctx, g, treeCommit, bundleBase, w); err != nil {
+	if err := bundleWithHave(ctx, g, treeCommit, bundleBase, "", extraOIDs, w); err != nil {
 		return BundleResult{}, err
 	}
 	var subs []SubBundle
@@ -902,7 +920,7 @@ func bundleSubs(ctx context.Context, snap Snap, base, prefix string, out *[]SubB
 // commit has no common history with any excluded commit (orphan branch), we
 // emit a full bundle with no prerequisites.
 func bundle(ctx context.Context, g Git, commit, base string, w io.Writer) error {
-	return bundleWithHave(ctx, g, commit, base, "", w)
+	return bundleWithHave(ctx, g, commit, base, "", nil, w)
 }
 
 func bundleCreateWithScratch(ctx context.Context, g Git, commit string, extraArgs []string, w io.Writer) error {
@@ -920,7 +938,7 @@ func bundleCreateWithScratch(ctx context.Context, g Git, commit string, extraArg
 	return scratch.run(ctx, nil, w, args...)
 }
 
-func bundleWithHave(ctx context.Context, g Git, commit, base, have string, w io.Writer) error {
+func bundleWithHave(ctx context.Context, g Git, commit, base, have string, extraOIDs []string, w io.Writer) error {
 	if err := ValidateSHA(commit); err != nil {
 		return fmt.Errorf("invalid commit: %w", err)
 	}
@@ -991,13 +1009,15 @@ func bundleWithHave(ctx context.Context, g Git, commit, base, have string, w io.
 		return err
 	}
 	// If commit is a strict ancestor of an excluded commit (interesting == 0,
-	// commit != treeAnchor), git bundle create would refuse with an empty
-	// bundle, yet a --filter=blob:none clone at treeAnchor may lack blobs from
-	// commit^{tree}.
-	if interesting == 0 && !strings.EqualFold(commit, treeAnchor) {
-		return writeSelfContainedBundle(ctx, g, commit, treeAnchor, []string{treeAnchor}, excludes, interesting, w)
+	// commit != treeAnchor), or the workspace explicitly asked us to hydrate
+	// missing promisor objects (len(extraOIDs) > 0), git bundle create would
+	// refuse with an empty bundle, yet a --filter=blob:none clone at treeAnchor
+	// may lack blobs/trees from commit^{tree}.
+	if interesting == 0 && (!strings.EqualFold(commit, treeAnchor) || len(extraOIDs) > 0) {
+		return writeSelfContainedBundle(ctx, g, commit, treeAnchor, []string{treeAnchor}, excludes, interesting, extraOIDs, w)
 	}
-	// If commit == treeAnchor, let git bundle create report its standard empty-bundle error.
+	// If commit == treeAnchor with no extra objects to hydrate, let git bundle
+	// create report its standard empty-bundle error.
 	if interesting == 0 {
 		return bundleCreateWithScratch(ctx, g, commit, []string{"^" + treeAnchor}, w)
 	}
@@ -1015,7 +1035,7 @@ func bundleWithHave(ctx context.Context, g Git, commit, base, have string, w io.
 	// against those missing blobs, forcing `git bundle unbundle`
 	// (`index-pack --fix-thin`) into serialized HTTPS promisor fetches from
 	// GitHub (30-107s per sync) and creating extra promisor packfiles.
-	return writeSelfContainedBundle(ctx, g, commit, treeAnchor, boundaries, excludes, interesting, w)
+	return writeSelfContainedBundle(ctx, g, commit, treeAnchor, boundaries, excludes, interesting, extraOIDs, w)
 }
 
 // oid is a compact binary git object ID: 20 bytes for SHA-1 (trailing 12 bytes
@@ -1041,7 +1061,7 @@ func parseOID(hexBytes []byte, expectedHexLen int) (oid, error) {
 // pack-objects without --thin, so index-pack and checkout on a
 // --filter=blob:none clone at treeAnchor never need to fetch any ancestor blob
 // from a promisor remote.
-func writeSelfContainedBundle(ctx context.Context, g Git, commit, treeAnchor string, boundaries, excludes []string, interesting int, w io.Writer) error {
+func writeSelfContainedBundle(ctx context.Context, g Git, commit, treeAnchor string, boundaries, excludes []string, interesting int, extraOIDs []string, w io.Writer) error {
 	hexLen := len(commit)
 	rootTrees, err := g.Lines(ctx, "rev-parse", treeAnchor+"^{tree}", commit+"^{tree}")
 	if err != nil {
@@ -1165,6 +1185,45 @@ func writeSelfContainedBundle(ctx context.Context, g Git, commit, treeAnchor str
 				}
 			}, revObjArgs...)
 		}
+	}
+
+	// Phase 3: hydrate any extra missing objects requested by a partial-clone
+	// workspace (#19280). Expanding through `rev-list --objects --stdin` packs
+	// both missing blobs and any missing subtrees along with all descendants
+	// beneath them in a single round trip.
+	if feedErr == nil && len(extraOIDs) > 0 {
+		var stdin bytes.Buffer
+		for _, oidHex := range extraOIDs {
+			stdin.WriteString(oidHex)
+			stdin.WriteByte('\n')
+		}
+		feedErr = g.streamWithStdin(ctx, &stdin, func(r io.Reader) error {
+			br := bufio.NewReaderSize(r, 64*1024)
+			for {
+				line, err := br.ReadSlice('\n')
+				if len(line) > 0 {
+					line = bytes.TrimRight(line, "\r\n")
+					if len(line) > 0 {
+						id, parseErr := parseOID(line, hexLen)
+						if parseErr != nil {
+							return parseErr
+						}
+						if _, dup := treeEmitted[id]; !dup {
+							treeEmitted[id] = struct{}{}
+							if werr := writeHex(line); werr != nil {
+								return werr
+							}
+						}
+					}
+				}
+				if errors.Is(err, io.EOF) {
+					return nil
+				}
+				if err != nil {
+					return fmt.Errorf("read rev-list extra objects: %w", err)
+				}
+			}
+		}, "-c", "pack.useBitmaps=false", "rev-list", "--objects", "--no-object-names", "--stdin")
 	}
 
 	// If neither phase emitted anything (e.g. a rewind whose tree objects all
@@ -1423,6 +1482,73 @@ func (e *ApplyError) Error() string {
 
 func (e *ApplyError) Unwrap() error { return e.Err }
 
+// MissingObjectsError reports that the target commit's tree references git
+// objects (blobs or subtrees) missing from a partial-clone workspace's local
+// object store. ApplyWithTimings returns it before mutating the working tree
+// so the workspace stays clean and the caller can hydrate those objects in a
+// follow-up bundle (#19280).
+type MissingObjectsError struct {
+	Commit string
+	OIDs   []string
+}
+
+func (e *MissingObjectsError) Error() string {
+	if len(e.OIDs) == 0 {
+		return "missing promisor git objects in target tree"
+	}
+	shown := e.OIDs
+	suffix := ""
+	if len(shown) > 3 {
+		shown = shown[:3]
+		suffix = ", ..."
+	}
+	return fmt.Sprintf("missing %d promisor git object(s) in target tree (%s%s)", len(e.OIDs), strings.Join(shown, ", "), suffix)
+}
+
+const maxMissingTreeObjects = 10_000
+
+// missingTreeObjects lists git object IDs (blobs, subtrees, or the root tree)
+// referenced by commit that are missing from g's local object database, staying
+// strictly offline via --no-lazy-fetch. Using `--no-walk commit` rather than
+// `commit^{tree}` ensures a missing root tree is reported as `?OID` instead of
+// failing rev-parse with "unknown revision", while still skipping parent history.
+func missingTreeObjects(ctx context.Context, g Git, commit string) ([]string, error) {
+	seen := make(map[string]struct{})
+	var missing []string
+	err := g.stream(ctx, func(r io.Reader) error {
+		br := bufio.NewReaderSize(r, 64*1024)
+		for {
+			line, err := br.ReadSlice('\n')
+			if len(line) > 0 {
+				line = bytes.TrimRight(line, "\r\n")
+				if oidBytes, ok := bytes.CutPrefix(line, []byte("?")); ok && len(oidBytes) > 0 {
+					oidHex := string(oidBytes)
+					if ValidateSHA(oidHex) == nil {
+						if _, dup := seen[oidHex]; !dup {
+							seen[oidHex] = struct{}{}
+							missing = append(missing, oidHex)
+							if len(missing) >= maxMissingTreeObjects {
+								return nil
+							}
+						}
+					}
+				}
+			}
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+		}
+	}, "--no-lazy-fetch", "rev-list", "--objects", "--no-object-names", "--missing=print", "--no-walk", commit)
+	if err != nil {
+		return nil, err
+	}
+	slices.Sort(missing)
+	return missing, nil
+}
+
 // Apply checks out a snapshot from a bundle in the workspace checkout g.Dir,
 // then each submodule snapshot in subs (parents before their submodules),
 // then every other submodule at the commit the snapshot records, and
@@ -1478,7 +1604,9 @@ func ApplyWithTimings(ctx context.Context, g Git, bundle, commit, base string, s
 	// cancelled Sync whose git child was SIGKILLed) are stale and would wedge
 	// every subsequent run in this workspace.
 	gitDir := clearStaleGitLocks(ctx, g)
-	timings.PacksBefore, _ = countPackFiles(gitDir)
+	totalPacksBefore, nonPromisorBefore := countPackFiles(gitDir)
+	timings.PacksBefore = totalPacksBefore
+	hasPromisorPacks := totalPacksBefore > nonPromisorBefore
 
 	prevHead := readHEADFromGitDir(gitDir)
 	if prevHead == "" {
@@ -1493,6 +1621,17 @@ func ApplyWithTimings(ctx context.Context, g Git, bundle, commit, base string, s
 		return 0, timings, err
 	}
 	timings.Unbundle = time.Since(unbundleStart)
+
+	// On partial clones, verify every tree and blob of commit^{tree} is present
+	// locally BEFORE mutating the working tree. If an auto-captured base or
+	// earlier partial clone lacks a promisor blob/subtree, failing here leaves
+	// the checkout unmutated (no failing rollback, no wedged workspace) and
+	// returns the exact missing OIDs for immediate client hydration (#19280).
+	if hasPromisorPacks || isPromisorOrigin(ctx, g) {
+		if missing, merr := missingTreeObjects(ctx, g, commit); merr == nil && len(missing) > 0 {
+			return 0, timings, &MissingObjectsError{Commit: commit, OIDs: missing}
+		}
+	}
 
 	failAfterMutation := func(err error) (int, ApplyTimings, error) {
 		rbErr := rollbackApply(ctx, g, prevHead)
@@ -2219,7 +2358,109 @@ func compactRepoPacks(ctx context.Context, g Git, gitDir, base string) {
 			_ = os.Remove(headLog)
 		}
 	}
+	// On blobless partial clones (`remote.origin.promisor = true`), `repack -a -d`
+	// passes `--exclude-promisor-objects` to `pack-objects`, which stops tree
+	// traversal at any tree in a `.promisor` pack and silently deletes non-promisor
+	// blobs reachable beneath it (e.g. BaseRef blobs when HEAD modified those files;
+	// #19280). Meanwhile `repack --geometric=2` fails on git <= 2.47 with
+	// "cannot use internal rev list with --stdin-packs" on partial clones.
+	// Consolidate non-promisor packs directly via `pack-objects --stdin-packs`
+	// so `.promisor` packs are untouched and no non-promisor object is dropped.
+	if totalPacks, nonPromisorPacks := countPackFiles(gitDir); totalPacks > nonPromisorPacks || isPromisorOrigin(ctx, g) {
+		compactPartialClonePacks(ctx, g, gitDir)
+		return
+	}
 	_, _ = g.Run(ctx, "-c", "core.fsync=none", "--no-lazy-fetch", "repack", "-a", "-d", "-l", "-q")
+}
+
+// compactPartialClonePacks consolidates multiple non-promisor packfiles into a
+// single pack via `git pack-objects --stdin-packs` without touching `.promisor`
+// or `.keep` packs and without running `--exclude-promisor-objects`.
+func compactPartialClonePacks(ctx context.Context, g Git, gitDir string) {
+	if gitDir == "" {
+		return
+	}
+	packDir := filepath.Join(gitCommonDir(gitDir), "objects", "pack")
+	entries, err := os.ReadDir(packDir)
+	if err != nil {
+		return
+	}
+	promisor := make(map[string]struct{})
+	keep := make(map[string]struct{})
+	var packs []string
+	for _, e := range entries {
+		name := e.Name()
+		switch {
+		case strings.HasSuffix(name, ".promisor"):
+			promisor[strings.TrimSuffix(name, ".promisor")] = struct{}{}
+		case strings.HasSuffix(name, ".keep"):
+			keep[strings.TrimSuffix(name, ".keep")] = struct{}{}
+		case strings.HasPrefix(name, "pack-") && strings.HasSuffix(name, ".pack"):
+			packs = append(packs, strings.TrimSuffix(name, ".pack"))
+		}
+	}
+	var compactStems, excludeStems []string
+	for _, stem := range packs {
+		if _, isProm := promisor[stem]; isProm {
+			excludeStems = append(excludeStems, stem)
+			continue
+		}
+		if _, isKeep := keep[stem]; isKeep {
+			excludeStems = append(excludeStems, stem)
+			continue
+		}
+		compactStems = append(compactStems, stem)
+	}
+	if len(compactStems) <= 1 {
+		return
+	}
+	slices.Sort(compactStems)
+	slices.Sort(excludeStems)
+
+	var stdin bytes.Buffer
+	for _, stem := range compactStems {
+		stdin.WriteString(stem)
+		stdin.WriteString(".pack\n")
+	}
+	for _, stem := range excludeStems {
+		stdin.WriteByte('^')
+		stdin.WriteString(stem)
+		stdin.WriteString(".pack\n")
+	}
+	var stdout bytes.Buffer
+	if err := g.run(ctx, &stdin, &stdout, "-c", "core.fsync=none", "--no-lazy-fetch", "pack-objects", "--stdin-packs", "--non-empty", "--quiet", filepath.Join(packDir, "pack")); err != nil {
+		return
+	}
+	newHash := strings.TrimSpace(stdout.String())
+	newStem := ""
+	if newHash != "" {
+		if ValidateSHA(newHash) != nil {
+			return
+		}
+		newStem = "pack-" + newHash
+		if _, err := os.Stat(filepath.Join(packDir, newStem+".pack")); err != nil {
+			return
+		}
+		if _, err := os.Stat(filepath.Join(packDir, newStem+".idx")); err != nil {
+			return
+		}
+	}
+	sidecars := []string{".idx", ".pack", ".rev", ".bitmap", ".mtimes"}
+	for _, stem := range compactStems {
+		if stem == newStem {
+			continue
+		}
+		for _, ext := range sidecars {
+			_ = os.Remove(filepath.Join(packDir, stem+ext))
+		}
+	}
+	// Remove any stale multi-pack-index that may still reference removed packs.
+	for _, e := range entries {
+		name := e.Name()
+		if name == "multi-pack-index" || strings.HasPrefix(name, "multi-pack-index-") {
+			_ = os.Remove(filepath.Join(packDir, name))
+		}
+	}
 }
 
 // removeBrokenLooseRef removes a loose ref file (such as refs/hotbed/sync) if

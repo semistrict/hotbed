@@ -188,14 +188,19 @@ func (s *Server) Sync(ctx context.Context, stream guestdv1connect.GuestServiceSy
 	}
 	if applyErr != nil {
 		var ae *gitops.ApplyError
-		if errors.As(applyErr, &ae) {
+		var me *gitops.MissingObjectsError
+		switch {
+		case errors.As(applyErr, &me):
+			resp.Error = me.Error()
+			resp.MissingObjects = me.OIDs
+		case errors.As(applyErr, &ae):
 			resp.Error = ae.Err.Error()
 			resp.Mutated = ae.Mutated
 			resp.RolledBack = ae.RolledBack
 			if ae.RollbackErr != nil {
 				resp.RollbackError = ae.RollbackErr.Error()
 			}
-		} else {
+		default:
 			resp.Error = applyErr.Error()
 		}
 	}

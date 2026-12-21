@@ -291,35 +291,61 @@ func syncToPrepared(ctx context.Context, w workerClients, ws *pb.Workspace, repo
 			return res, err
 		}
 	}
-	var bundle bytes.Buffer
-	startupPhase(w.stderr, "building the local Git bundle for %s", repo)
 	// Reuse the anchor commit if already computed before placement; otherwise
-	// query it concurrently with BundleForSyncWithHave to keep it off the
-	// sync critical path.
+	// query it concurrently with BundleForSyncWithExtraObjects to keep it off
+	// the sync critical path.
 	var anchorWG sync.WaitGroup
 	if !anchorKnown {
 		anchorWG.Go(func() {
 			anchor, anchorTime = gitops.AnchorCommit(ctx, dir)
 		})
 	}
-	br, err := gitops.BundleForSyncWithHave(ctx, snap, r.BaseCommit, r.Head, &bundle)
-	anchorWG.Wait()
-	if err != nil {
-		return nil, err
+	header.HydrateMissingObjects = true
+	const maxHydrateAttempts = 3
+	var missingOIDs []string
+	seenMissing := map[string]struct{}{}
+	for attempt := 0; attempt < maxHydrateAttempts; attempt++ {
+		var bundle bytes.Buffer
+		if attempt == 0 {
+			startupPhase(w.stderr, "building the local Git bundle for %s", repo)
+		} else if w.stderr != nil {
+			fmt.Fprintf(w.stderr, "hotbed: hydrating %d missing git object(s) in %s (%s)...\n", len(missingOIDs), ws.Id, repo)
+		}
+		br, err := gitops.BundleForSyncWithExtraObjects(ctx, snap, r.BaseCommit, r.Head, missingOIDs, &bundle)
+		if attempt == 0 {
+			anchorWG.Wait()
+		}
+		if err != nil {
+			return nil, err
+		}
+		header.StepsOnly = false
+		header.Commit = br.Commit
+		header.AnchorCommit = anchor
+		header.AnchorCommitTime = anchorTime
+		header.HasAnchor = br.HasAnchor
+		header.Submodules = nil
+		// The submodules' bundles go first, each its size long, then the repo's.
+		var payload [][]byte
+		for _, s := range br.Subs {
+			header.Submodules = append(header.Submodules, &pb.SyncSubmodule{Path: s.Path, Commit: s.Commit, BundleBytes: int64(len(s.Data))})
+			payload = append(payload, s.Data)
+		}
+		payload = append(payload, bundle.Bytes())
+		res, err := sendSync(ctx, w, header, payload)
+		if err != nil || len(res.GetMissingObjects()) == 0 {
+			return res, err
+		}
+		for _, oid := range res.GetMissingObjects() {
+			if _, ok := seenMissing[oid]; !ok {
+				seenMissing[oid] = struct{}{}
+				missingOIDs = append(missingOIDs, oid)
+			}
+		}
+		if attempt+1 == maxHydrateAttempts {
+			return nil, api.Errorf(api.CodeSyncRefused, "workspace %s still missing %d git object(s) after hydration", ws.Id, len(res.GetMissingObjects()))
+		}
 	}
-	header.StepsOnly = false
-	header.Commit = br.Commit
-	header.AnchorCommit = anchor
-	header.AnchorCommitTime = anchorTime
-	header.HasAnchor = br.HasAnchor
-	// The submodules' bundles go first, each its size long, then the repo's.
-	var payload [][]byte
-	for _, s := range br.Subs {
-		header.Submodules = append(header.Submodules, &pb.SyncSubmodule{Path: s.Path, Commit: s.Commit, BundleBytes: int64(len(s.Data))})
-		payload = append(payload, s.Data)
-	}
-	payload = append(payload, bundle.Bytes())
-	return sendSync(ctx, w, header, payload)
+	return nil, api.Errorf(api.CodeInternal, "sync hydration loop terminated unexpectedly")
 }
 
 var (

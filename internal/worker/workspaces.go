@@ -1136,6 +1136,17 @@ func (e *Engine) Sync(ctx context.Context, h *pb.SyncHeader, bundle io.Reader) (
 						WithSuggestion(fmt.Sprintf("workspace %s has been retired after repeated boot timeouts; rerun your command to get a fresh workspace", ws.Id))
 				}
 			}
+			var missingErr *gitops.MissingObjectsError
+			if errors.As(err, &missingErr) && len(missingErr.OIDs) > 0 {
+				e.restoreUnmutatedSync(w, r.Repo, prevTree, prevReason, err)
+				if h.HydrateMissingObjects {
+					return &pb.SyncResponse{
+						WorkspaceId:    ws.Id,
+						MissingObjects: missingErr.OIDs,
+					}, nil
+				}
+				return nil, api.Errorf(api.CodeSyncRefused, "apply sync: %v", err)
+			}
 			var applyErr *gitops.ApplyError
 			if errors.As(err, &applyErr) && applyErr.Mutated {
 				e.recordFailedSync(w, r.Repo, prevReason, applyErr)

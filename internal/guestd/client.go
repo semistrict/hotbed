@@ -536,6 +536,9 @@ sendLoop:
 		PacksBefore: int(sr.PacksBefore),
 		PacksAfter:  int(sr.PacksAfter),
 	}
+	if len(sr.MissingObjects) > 0 {
+		return 0, timings, &gitops.MissingObjectsError{Commit: commit, OIDs: sr.MissingObjects}
+	}
 	if sr.Error == "" {
 		return int(sr.FilesChanged), timings, nil
 	}

@@ -9162,8 +9162,12 @@ type SyncHeader struct {
 	R2BundleId string `protobuf:"bytes,12,opt,name=r2_bundle_id,json=r2BundleId,proto3" json:"r2_bundle_id,omitempty"`
 	// Only vm_cpus and vm_memory_bytes apply to setup steps this sync starts.
 	SetupPlacement *Placement `protobuf:"bytes,13,opt,name=setup_placement,json=setupPlacement,proto3" json:"setup_placement,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// True when the caller handles SyncResponse.missing_objects by resending a
+	// bundle hydrating those missing promisor objects without treating them as a
+	// terminal apply error (#19280).
+	HydrateMissingObjects bool `protobuf:"varint,14,opt,name=hydrate_missing_objects,json=hydrateMissingObjects,proto3" json:"hydrate_missing_objects,omitempty"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *SyncHeader) Reset() {
@@ -9287,6 +9291,13 @@ func (x *SyncHeader) GetSetupPlacement() *Placement {
 	return nil
 }
 
+func (x *SyncHeader) GetHydrateMissingObjects() bool {
+	if x != nil {
+		return x.HydrateMissingObjects
+	}
+	return false
+}
+
 // SyncSubmodule is a submodule snapshot a sync carries, as a git bundle.
 type SyncSubmodule struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -9364,9 +9375,14 @@ type SyncResponse struct {
 	SetupCommand string `protobuf:"bytes,7,opt,name=setup_command,json=setupCommand,proto3" json:"setup_command,omitempty"`
 	// Steps it lacks that wait, as a command or shell is running in it: the
 	// next sync once it is idle runs them.
-	StepsWaiting  []string `protobuf:"bytes,8,rep,name=steps_waiting,json=stepsWaiting,proto3" json:"steps_waiting,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	StepsWaiting []string `protobuf:"bytes,8,rep,name=steps_waiting,json=stepsWaiting,proto3" json:"steps_waiting,omitempty"`
+	// Target-tree git object IDs (blobs or trees) absent from a partial-clone
+	// workspace's local object store. Populated only when the request set
+	// SyncHeader.hydrate_missing_objects; the checkout was not mutated and the
+	// caller should immediately retry Sync with a bundle carrying these objects.
+	MissingObjects []string `protobuf:"bytes,9,rep,name=missing_objects,json=missingObjects,proto3" json:"missing_objects,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *SyncResponse) Reset() {
@@ -9451,6 +9467,13 @@ func (x *SyncResponse) GetSetupCommand() string {
 func (x *SyncResponse) GetStepsWaiting() []string {
 	if x != nil {
 		return x.StepsWaiting
+	}
+	return nil
+}
+
+func (x *SyncResponse) GetMissingObjects() []string {
+	if x != nil {
+		return x.MissingObjects
 	}
 	return nil
 }
@@ -56638,7 +56661,7 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\vSyncRequest\x12/\n" +
 	"\x06header\x18\x01 \x01(\v2\x15.hotbed.v1.SyncHeaderH\x00R\x06header\x12\x16\n" +
 	"\x05chunk\x18\x02 \x01(\fH\x00R\x05chunkB\x05\n" +
-	"\x03msg\"\xd4\x03\n" +
+	"\x03msg\"\x8c\x04\n" +
 	"\n" +
 	"SyncHeader\x12!\n" +
 	"\fworkspace_id\x18\x01 \x01(\tR\vworkspaceId\x12\x16\n" +
@@ -56659,11 +56682,12 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"steps_only\x18\v \x01(\bR\tstepsOnly\x12 \n" +
 	"\fr2_bundle_id\x18\f \x01(\tR\n" +
 	"r2BundleId\x12=\n" +
-	"\x0fsetup_placement\x18\r \x01(\v2\x14.hotbed.v1.PlacementR\x0esetupPlacement\"^\n" +
+	"\x0fsetup_placement\x18\r \x01(\v2\x14.hotbed.v1.PlacementR\x0esetupPlacement\x126\n" +
+	"\x17hydrate_missing_objects\x18\x0e \x01(\bR\x15hydrateMissingObjects\"^\n" +
 	"\rSyncSubmodule\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x16\n" +
 	"\x06commit\x18\x02 \x01(\tR\x06commit\x12!\n" +
-	"\fbundle_bytes\x18\x03 \x01(\x03R\vbundleBytes\"\x85\x02\n" +
+	"\fbundle_bytes\x18\x03 \x01(\x03R\vbundleBytes\"\xae\x02\n" +
 	"\fSyncResponse\x12!\n" +
 	"\fworkspace_id\x18\x01 \x01(\tR\vworkspaceId\x12\x12\n" +
 	"\x04head\x18\x02 \x01(\tR\x04head\x12\x12\n" +
@@ -56672,7 +56696,8 @@ const file_hotbed_v1_hotbed_proto_rawDesc = "" +
 	"\askipped\x18\x05 \x01(\bR\askipped\x12!\n" +
 	"\fbundle_bytes\x18\x06 \x01(\x03R\vbundleBytes\x12#\n" +
 	"\rsetup_command\x18\a \x01(\tR\fsetupCommand\x12#\n" +
-	"\rsteps_waiting\x18\b \x03(\tR\fstepsWaiting\"j\n" +
+	"\rsteps_waiting\x18\b \x03(\tR\fstepsWaiting\x12'\n" +
+	"\x0fmissing_objects\x18\t \x03(\tR\x0emissingObjects\"j\n" +
 	"\tFileEntry\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x12\n" +
 	"\x04kind\x18\x02 \x01(\tR\x04kind\x12\x1d\n" +
