@@ -1586,30 +1586,75 @@ func ApplyWithTimings(ctx context.Context, g Git, bundle, commit, base string, s
 // on every sync; board #17044), and without running `git submodule status`
 // (which invokes `git describe` across large submodule tag graphs like a
 // kernel tree just to compute tag labels we discard).
+//
+// When only a subset of submodules are uninitialized or at a different commit,
+// `git submodule update` is scoped to those paths so sibling submodules (and
+// clean parent submodules when only a nested submodule changed) are never
+// re-checked out, even if the `--force` fallback is needed on a dirty path.
 func updateSubmodules(ctx context.Context, g Git) error {
 	if _, err := os.Stat(filepath.Join(g.Dir, ".gitmodules")); errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	if submodulesMatchIndex(ctx, g) {
-		return nil
+	mismatched, nestedDirs, ok := inspectSubmodules(ctx, g)
+	if !ok {
+		return runSubmoduleUpdate(ctx, g, nil)
 	}
-	// At least one submodule is uninitialized or at a different commit: run
-	// update without --force first so submodules already at their target commit
+	if len(mismatched) > 0 {
+		if err := runSubmoduleUpdate(ctx, g, mismatched); err != nil {
+			return err
+		}
+	}
+	for _, subDir := range nestedDirs {
+		sg := g
+		sg.Dir = subDir
+		if err := updateSubmodules(ctx, sg); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func runSubmoduleUpdate(ctx context.Context, g Git, paths []string) error {
+	run := func(force bool) error {
+		args := []string{
+			"-c", "core.fsync=none",
+			"-c", "core.logAllRefUpdates=false",
+			"-c", "checkout.workers=0",
+		}
+		if len(paths) > 0 {
+			args = append(args, "--literal-pathspecs")
+		}
+		args = append(args, "submodule", "update", "--quiet", "--init", "--recursive")
+		if force {
+			args = append(args, "--force")
+		}
+		args = append(args, "--filter=blob:none", "--jobs=8")
+		if len(paths) > 0 {
+			args = append(args, "--")
+			args = append(args, paths...)
+		}
+		_, err := g.Run(ctx, args...)
+		return err
+	}
+	// Run without --force first so submodules already at their target commit
 	// are skipped instead of forced through a full working-tree checkout.
 	// Fall back to --force only if a dirty tracked file in a changing submodule
 	// blocks checkout.
-	if _, err := g.Run(ctx, "submodule", "update", "--quiet", "--init", "--recursive", "--filter=blob:none", "--jobs=8"); err == nil {
+	if err := run(false); err == nil {
 		return nil
 	}
-	_, err := g.Run(ctx, "submodule", "update", "--quiet", "--init", "--recursive", "--force", "--filter=blob:none", "--jobs=8")
-	return err
+	return run(true)
 }
 
-// submodulesMatchIndex reports whether every gitlink in g's index (recursing
-// into any submodule that itself has .gitmodules) is unconflicted, initialized,
-// and has HEAD at the exact commit recorded in the parent index. Any error or
-// mismatch returns false so updateSubmodules falls back to `git submodule update`.
-func submodulesMatchIndex(ctx context.Context, g Git) bool {
+// inspectSubmodules checks every gitlink in g's index and partitions them into:
+//   - mismatched: top-level submodule paths that are uninitialized or whose
+//     HEAD differs from the commit recorded in g's index
+//   - nestedDirs: full paths of matching submodules that themselves have
+//     .gitmodules (for recursive inspection without touching clean parents)
+//
+// Returns ok=false on any git/parse error or conflicted gitlink so callers
+// fall back to an unscoped `git submodule update`.
+func inspectSubmodules(ctx context.Context, g Git) (mismatched []string, nestedDirs []string, ok bool) {
 	type gitlinkEntry struct {
 		path string
 		oid  string
@@ -1647,36 +1692,37 @@ func submodulesMatchIndex(ctx context.Context, g Git) bool {
 		}
 	}, "ls-files", "--stage", "-z")
 	if err != nil || parseFailed {
-		return false
+		return nil, nil, false
 	}
 	for _, gl := range links {
 		subDir := filepath.Join(g.Dir, filepath.FromSlash(gl.path))
 		if _, err := os.Lstat(filepath.Join(subDir, ".git")); err != nil {
-			return false
+			mismatched = append(mismatched, gl.path)
+			continue
 		}
-		sg := g
-		sg.Dir = subDir
 		// Fast path: resolve detached and symbolic submodule HEADs directly from
 		// <subGitDir>/HEAD (and loose/packed refs), avoiding a git fork/exec per
 		// submodule. Fall back to `git rev-parse` for reftables or unusual layouts.
 		gotOID := readHEAD(subDir)
 		if gotOID == "" {
+			sg := g
+			sg.Dir = subDir
 			var err error
 			gotOID, err = sg.Run(ctx, "--no-lazy-fetch", "rev-parse", "--verify", "--quiet", "HEAD")
 			if err != nil {
-				return false
+				mismatched = append(mismatched, gl.path)
+				continue
 			}
 		}
 		if !strings.EqualFold(gotOID, gl.oid) {
-			return false
+			mismatched = append(mismatched, gl.path)
+			continue
 		}
 		if _, err := os.Stat(filepath.Join(subDir, ".gitmodules")); err == nil {
-			if !submodulesMatchIndex(ctx, sg) {
-				return false
-			}
+			nestedDirs = append(nestedDirs, subDir)
 		}
 	}
-	return true
+	return mismatched, nestedDirs, true
 }
 
 // rollbackApply restores g.Dir and its submodules to prevHead after a failed
@@ -2303,9 +2349,13 @@ func fetchSubPrerequisites(ctx context.Context, g Git, bundle string) error {
 	if err != nil {
 		return err
 	}
+	if len(prereqs) == 0 {
+		return nil
+	}
+	present := hasCommits(ctx, g, prereqs...)
 	var missing []string
-	for _, c := range prereqs {
-		if !hasCommit(ctx, g, c) {
+	for i, c := range prereqs {
+		if !present[i] {
 			missing = append(missing, c)
 		}
 	}
@@ -2313,7 +2363,7 @@ func fetchSubPrerequisites(ctx context.Context, g Git, bundle string) error {
 		return nil
 	}
 	slog.Warn("submodule lacks commits its sync bundle builds on: fetching them from its origin", "dir", g.Dir, "commits", missing)
-	args := []string{"fetch", "--quiet", "--no-tags", "--no-write-fetch-head"}
+	args := []string{"-c", "core.fsync=none", "-c", "core.logAllRefUpdates=false", "fetch", "--quiet", "--no-tags", "--no-write-fetch-head"}
 	if v, err := g.Run(ctx, "config", "--get", "remote.origin.promisor"); err == nil && strings.EqualFold(strings.TrimSpace(v), "true") {
 		args = append(args, "--filter=blob:none")
 	}
@@ -2507,7 +2557,7 @@ func checkoutSub(ctx context.Context, pg Git, rel string, s SubCheckout) (retErr
 		if err := fetchBundleCommit(ctx, mg, s.Bundle, s.Commit); err != nil {
 			return err
 		}
-		_, err := pg.Run(ctx, "submodule", "update", "--quiet", "--no-fetch", "--force", "--", rel)
+		_, err := pg.Run(ctx, "-c", "core.fsync=none", "-c", "core.logAllRefUpdates=false", "-c", "checkout.workers=0", "submodule", "update", "--quiet", "--no-fetch", "--force", "--", rel)
 		return err
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err

@@ -2131,3 +2131,118 @@ func TestCheckoutNeverLazyFetchesAndSingleCommitBundleSkipsRevListObjects(t *tes
 		t.Fatalf("applied files = (%q, %q), want (edited-after-c2, brand-new)", gotA, gotB)
 	}
 }
+
+func TestUpdateSubmodulesScopesToMismatchedAndUsesFastGitFlags(t *testing.T) {
+	t.Parallel()
+	// Build two top-level submodules (sub-a, sub-b) and one nested submodule (sub-a/nested).
+	nestedOrigin := origin(t, map[string]string{"n.txt": "n1\n"})
+	subAOrigin := origin(t, map[string]string{"a.txt": "a1\n"})
+	subBOrigin := origin(t, map[string]string{"b.txt": "b1\n"})
+	appOrigin := origin(t, map[string]string{"root.txt": "r1\n"})
+	for _, repo := range []string{nestedOrigin, subAOrigin, subBOrigin, appOrigin} {
+		subGit(t, repo, "config", "uploadpack.allowFilter", "true")
+	}
+	addSubmodule(t, subAOrigin, "file://"+nestedOrigin, "nested")
+	addSubmodule(t, appOrigin, "file://"+subAOrigin, "sub-a")
+	addSubmodule(t, appOrigin, "file://"+subBOrigin, "sub-b")
+
+	ws := t.TempDir()
+	subGit(t, ws, "clone", "--quiet", "--recurse-submodules", "file://"+appOrigin, ".")
+
+	// Commit a second revision to sub-b and advance app's gitlink for sub-b only.
+	write(t, filepath.Join(subBOrigin, "b.txt"), "b2\n")
+	subGit(t, subBOrigin, "add", "b.txt")
+	subGit(t, subBOrigin, "commit", "-q", "-m", "b2")
+	subBCommit2 := strings.TrimSpace(subGit(t, subBOrigin, "rev-parse", "HEAD"))
+
+	subGit(t, filepath.Join(appOrigin, "sub-b"), "fetch", "-q", "origin")
+	subGit(t, filepath.Join(appOrigin, "sub-b"), "checkout", "-q", "--detach", subBCommit2)
+	subGit(t, appOrigin, "add", "sub-b")
+	subGit(t, appOrigin, "commit", "-q", "-m", "bump sub-b")
+
+	// Pull only the parent commit in ws so sub-b is out of step while sub-a still matches.
+	subGit(t, ws, "fetch", "-q", "origin")
+	subGit(t, ws, "checkout", "-q", "--detach", "origin/HEAD")
+
+	// Dirty tracked files in BOTH sub-a (clean gitlink) and sub-b (mismatched gitlink).
+	// Because sub-b has a dirty tracked file, updateSubmodules falls back to --force,
+	// which MUST stay scoped to sub-b so sub-a's working tree is never touched.
+	write(t, filepath.Join(ws, "sub-a", "a.txt"), "local-untouched-in-sub-a\n")
+	write(t, filepath.Join(ws, "sub-b", "b.txt"), "dirty-blocks-checkout\n")
+
+	type gitCall struct {
+		dir  string
+		args []string
+	}
+	var calls []gitCall
+	g := Git{
+		Dir: ws,
+		Command: func(ctx context.Context, dir string, args []string) (*exec.Cmd, error) {
+			calls = append(calls, gitCall{dir: dir, args: slices.Clone(args)})
+			c := exec.CommandContext(ctx, "git", append([]string{"-c", "protocol.file.allow=always"}, args...)...)
+			c.Dir = dir
+			return c, nil
+		},
+	}
+
+	if err := updateSubmodules(t.Context(), g); err != nil {
+		t.Fatalf("updateSubmodules: %v", err)
+	}
+
+	// sub-b moved to subBCommit2 with b2; sub-a was never forced/overwritten.
+	if got := strings.TrimSpace(git(t, filepath.Join(ws, "sub-b"), "rev-parse", "HEAD")); got != subBCommit2 {
+		t.Fatalf("sub-b HEAD = %s, want %s", got, subBCommit2)
+	}
+	if got, _ := os.ReadFile(filepath.Join(ws, "sub-b", "b.txt")); string(got) != "b2\n" {
+		t.Fatalf("sub-b/b.txt = %q, want b2", got)
+	}
+	if got, _ := os.ReadFile(filepath.Join(ws, "sub-a", "a.txt")); string(got) != "local-untouched-in-sub-a\n" {
+		t.Fatalf("sub-a/a.txt was overwritten: %q", got)
+	}
+
+	var sawScopedUpdate, sawForceScoped bool
+	for _, call := range calls {
+		if !slices.Contains(call.args, "submodule") {
+			continue
+		}
+		if !slices.Contains(call.args, "core.fsync=none") ||
+			!slices.Contains(call.args, "core.logAllRefUpdates=false") ||
+			!slices.Contains(call.args, "checkout.workers=0") {
+			t.Errorf("submodule update missing fast git flags: %v", call.args)
+		}
+		if slices.Contains(call.args, "sub-a") {
+			t.Errorf("matching sibling sub-a should not be passed to submodule update: %v", call.args)
+		}
+		if slices.Contains(call.args, "sub-b") {
+			sawScopedUpdate = true
+			if slices.Contains(call.args, "--force") {
+				sawForceScoped = true
+			}
+		}
+	}
+	if !sawScopedUpdate || !sawForceScoped {
+		t.Fatalf("expected scoped submodule update and --force fallback for sub-b, calls=%v", calls)
+	}
+
+	// Now advance only the nested submodule (sub-a/nested) via detaching nested to an
+	// empty/missing state while sub-a itself matches parent's index: updateSubmodules
+	// must repair sub-a/nested inside sub-a without running submodule update at ws root.
+	if err := os.RemoveAll(filepath.Join(ws, "sub-a", "nested")); err != nil {
+		t.Fatal(err)
+	}
+	calls = nil
+	if err := updateSubmodules(t.Context(), g); err != nil {
+		t.Fatalf("updateSubmodules (nested): %v", err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(ws, "sub-a", "nested", "n.txt")); string(got) != "n1\n" {
+		t.Fatalf("sub-a/nested/n.txt = %q, want n1", got)
+	}
+	if got, _ := os.ReadFile(filepath.Join(ws, "sub-a", "a.txt")); string(got) != "local-untouched-in-sub-a\n" {
+		t.Fatalf("sub-a/a.txt was overwritten on nested update: %q", got)
+	}
+	for _, call := range calls {
+		if slices.Contains(call.args, "submodule") && call.dir == ws {
+			t.Errorf("unexpected root-level submodule update when only nested submodule mismatched: %v", call.args)
+		}
+	}
+}
