@@ -155,6 +155,10 @@ const DEFAULT_TTL_MS = DEFAULT_CI_TTL_DAYS * 86_400_000;
 const WORKFLOW_SLUG_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const MAX_CONCURRENT_JOBS_PER_RUN = 16;
 const MAX_CONCURRENT_SCHEDULED_JOBS_PER_RUN = 8;
+// Cap concurrent scheduled CI jobs globally across all overlapping cron runs
+// (e.g. Hunt + Nightly) so stacked nightly schedules cannot multiply fleet
+// saturation and starve interactive sessions.
+const MAX_TOTAL_CONCURRENT_SCHEDULED_CI_JOBS = 8;
 const MAX_TOTAL_CONCURRENT_CI_JOBS = 32;
 const MAX_LAUNCHES_PER_TICK = 12;
 const MAX_SCHEDULED_LAUNCHES_PER_TICK = 2;
@@ -2908,6 +2912,7 @@ export function createCIService(
 		runs: CIRunRow[];
 		launched: Set<string>;
 		pendingPRArches?: Set<string>;
+		scheduledRunning: number;
 	}
 
 	function coercePositiveInt(val: unknown): number | undefined {
@@ -3048,6 +3053,9 @@ export function createCIService(
 					: MAX_CONCURRENT_JOBS_PER_RUN;
 			if (
 				globalRunning + toLaunch.length >= MAX_TOTAL_CONCURRENT_CI_JOBS ||
+				(run.event === "schedule" &&
+					(tick?.scheduledRunning ?? 0) + toLaunch.length >=
+						MAX_TOTAL_CONCURRENT_SCHEDULED_CI_JOBS) ||
 				runningCount >= maxRunConcurrent ||
 				toLaunch.length >= 1
 			) {
@@ -3068,6 +3076,7 @@ export function createCIService(
 				continue;
 			toLaunch.push(job);
 			batchSet.add(job.id);
+			if (run.event === "schedule" && tick) tick.scheduledRunning++;
 			runningCount++;
 			activeByJobKey.set(job.jobKey, (activeByJobKey.get(job.jobKey) ?? 0) + 1);
 		}
@@ -3209,15 +3218,21 @@ export function createCIService(
 					await enforceConcurrencyForActiveRuns(remaining);
 				const dispatchable = surviving.filter((r) => !blockedRunIds.has(r.id));
 				if (dispatchable.length > 0) {
+					const scheduledRunIds = new Set(
+						active.filter((r) => r.event === "schedule").map((r) => r.id),
+					);
 					const runLoad = new Map<string, number>();
+					let scheduledRunning = 0;
 					for (const j of ctrl.store.ci.runningJobs()) {
 						runLoad.set(j.runId, (runLoad.get(j.runId) ?? 0) + 1);
+						if (scheduledRunIds.has(j.runId)) scheduledRunning++;
 					}
 					for (const jobId of launching.keys()) {
 						const slash = jobId.indexOf("/");
 						if (slash > 0) {
 							const rId = jobId.slice(0, slash);
 							runLoad.set(rId, (runLoad.get(rId) ?? 0) + 1);
+							if (scheduledRunIds.has(rId)) scheduledRunning++;
 						}
 					}
 					// A round reaches schedules only after trying all PRs, so we
@@ -3230,6 +3245,7 @@ export function createCIService(
 						runs: dispatchable,
 						launched: new Set(),
 						pendingPRArches: prioritizePRs ? new Set() : undefined,
+						scheduledRunning,
 					};
 					let scheduledLaunched = 0;
 					for (let round = 0; round < MAX_LAUNCHES_PER_TICK; round++) {
@@ -3245,7 +3261,8 @@ export function createCIService(
 						for (const run of dispatchable) {
 							if (
 								run.event === "schedule" &&
-								scheduledLaunched >= MAX_SCHEDULED_LAUNCHES_PER_TICK
+								(scheduledLaunched >= MAX_SCHEDULED_LAUNCHES_PER_TICK ||
+									tick.scheduledRunning >= MAX_TOTAL_CONCURRENT_SCHEDULED_CI_JOBS)
 							) {
 								continue;
 							}

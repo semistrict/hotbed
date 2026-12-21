@@ -1196,15 +1196,22 @@ function filterScheduledInteractiveHeadroom(
 	for (const c of available) {
 		const need = candidateMemoryNeed(c, p);
 		const roomAfter = candidateMemoryRoom(c) - need;
-		const nodeHeadroom = scheduledNodeHeadroom(c.ram);
+		// Every node keeps at least 25% of its own RAM free from scheduled CI so
+		// post-launch VM RSS growth cannot overbook the host (#19191). On VM nodes
+		// in a multi-node cluster, floor that at one default interactive VM slot
+		// (4 GiB) so scheduled jobs cannot spill onto an 8 GiB sibling like ubu2
+		// and consume its only interactive VM slot; single-node clusters keep 25%.
+		const isVMNode = c.view.hb?.resources?.runtimes.includes("vm") ?? false;
+		let nodeHeadroom = scheduledNodeHeadroom(c.ram);
+		if (allFit.length > 1 && isVMNode && nodeHeadroom < DEFAULT_VM_MEMORY_ESTIMATE_BYTES) {
+			nodeHeadroom = DEFAULT_VM_MEMORY_ESTIMATE_BYTES;
+		}
 		const anotherHasClusterHeadroom = allFit.some(
 			(other) =>
 				other !== c &&
 				nodePreservesInteractiveHeadroom(other, candidateMemoryRoom(other), clusterHeadroom),
 		);
-		// Every node keeps at least 25% of its own RAM free from scheduled CI so
-		// post-launch VM RSS growth cannot overbook the host (#19191); when no
-		// other node holds the cluster interactive floor, this node holds that too.
+		// When no other node holds the cluster interactive floor, this node holds that too.
 		const requiredHeadroom =
 			anotherHasClusterHeadroom || nodeHeadroom >= clusterHeadroom ? nodeHeadroom : clusterHeadroom;
 		if (nodePreservesInteractiveHeadroom(c, roomAfter, requiredHeadroom)) {

@@ -2037,4 +2037,44 @@ describe("scheduled CI interactive headroom (#19101)", () => {
 			"reserving 2.0 GiB interactive headroom from scheduled CI",
 		);
 	});
+
+	it("keeps at least one 4 GiB interactive VM slot free on small VM nodes in a multi-node cluster", () => {
+		const queue = new CIMemoryQueue();
+		// vultr has 35 GiB free (>= 12 GiB cluster headroom, < 42 GiB per-node 25% floor),
+		// while 8 GiB ubu2 is idle (7.6 GiB usable). A 4.5 GiB scheduled VM must NOT spill
+		// onto ubu2 and leave only 3.1 GiB (< 4 GiB default interactive VM slot).
+		const vultrNearCap = vmNode({ host: "vultr", ram: 168n * GiB, free: 35n * GiB, running: 7 });
+		const ubu2Idle = vmNode({ host: "ubu2", ram: 8n * GiB, free: 8n * GiB, running: 0 });
+		const fleet = [vultrNearCap, ubu2Idle];
+
+		const sched = chooseCandidate(
+			fleet,
+			create(PlacementSchema, { memoryEstimateBytes: 4n * GiB + 512n * (1n << 20n) }),
+			[],
+			false,
+			{ ciWait: { queue, jobId: "hunt/cladefsd-3", now: 0, scheduled: true } },
+		);
+		expect(sched.allBusy).toBe(true);
+		expect(sched.busyReasons?.join("\n")).toContain(
+			"ubu2: reserving 4.0 GiB interactive headroom from scheduled CI",
+		);
+
+		// Interactive runs and PR checks can still use ubu2 freely.
+		const interactive = chooseCandidate(
+			fleet,
+			create(PlacementSchema, { memoryEstimateBytes: 4n * GiB }),
+			[],
+			false,
+		);
+		expect(interactive.chosen?.host).toBeDefined();
+
+		const prOnUbu2 = chooseCandidate(
+			[ubu2Idle, vmNode({ host: "vultr", ram: 168n * GiB, free: 2n * GiB, running: 10 })],
+			create(PlacementSchema, { memoryEstimateBytes: 4n * GiB }),
+			[],
+			false,
+			{ ciWait: { queue, jobId: "pr/test", now: 0, scheduled: false } },
+		);
+		expect(prOnUbu2.chosen?.host).toBe("ubu2");
+	});
 });

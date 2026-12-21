@@ -930,6 +930,37 @@ describe("PR priority over scheduled workflows", () => {
 		await h.flush();
 		expect(nightly("check").status).toBe("running");
 	});
+
+	it("caps concurrent scheduled CI jobs globally across overlapping cron runs without blocking PRs", async () => {
+		const h = makeInMemoryCIHarness();
+		const sixJobs = Array.from(
+			{ length: 6 },
+			(_, i) => `  j${i}:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ${i}\n`,
+		).join("");
+		const hunt = await start(h, "schedule", sixJobs);
+		const nightly = await start(h, "schedule", sixJobs);
+
+		// Run enough ticks to saturate past the per-tick launch cap (2/tick).
+		for (let i = 0; i < 8; i++) {
+			await h.runner.tickCI();
+			await h.flush();
+		}
+		const huntRunning = Array.from({ length: 6 }, (_, i) => hunt(`j${i}`)).filter(
+			(j) => j.status === "running",
+		).length;
+		const nightlyRunning = Array.from({ length: 6 }, (_, i) => nightly(`j${i}`)).filter(
+			(j) => j.status === "running",
+		).length;
+		// Overlapping scheduled runs share the global cap of 8 fairly (4 + 4) instead of running all 12.
+		expect(huntRunning).toBe(4);
+		expect(nightlyRunning).toBe(4);
+
+		// PR checks are unaffected by the global scheduled CI cap.
+		const pr = await start(h, "pull_request", check);
+		await h.runner.tickCI();
+		await h.flush();
+		expect(pr("check").status).toBe("running");
+	});
 });
 
 describe("automatic branch merge queue", () => {
