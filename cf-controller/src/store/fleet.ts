@@ -306,7 +306,29 @@ export class FleetStore {
 			marshal(PlacementDecisionSchema, stored),
 		);
 		d.id = BigInt(id);
-		this.placementsCache = null;
+		if (this.placementsCache !== null && nowMs >= this.placementsCache.sinceMs) {
+			const entry = clone(PlacementDecisionSchema, d);
+			const items = this.placementsCache.items;
+			if (
+				items.length === 0 ||
+				items[0].at < entry.at ||
+				(items[0].at === entry.at && items[0].id < entry.id)
+			) {
+				items.unshift(entry);
+			} else {
+				let pos = 0;
+				while (
+					pos < items.length &&
+					(items[pos].at > entry.at || (items[pos].at === entry.at && items[pos].id > entry.id))
+				) {
+					pos++;
+				}
+				items.splice(pos, 0, entry);
+			}
+			if (items.length > this.placementsCache.limit) {
+				items.length = this.placementsCache.limit;
+			}
+		}
 	}
 
 	/** Placement decisions since sinceMs, newest first: at most limit of them, if given. */

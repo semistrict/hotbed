@@ -11,7 +11,7 @@ import { clone, create } from "@bufbuild/protobuf";
 import { idChunks, marshal, unmarshal, optBig, type Row, type SqlKernel } from "./kernel.ts";
 import { KEEP_HISTORY_MS } from "./commands.ts";
 import type { ProjectStore } from "./projects.ts";
-import type { WorkspaceRow, WorkspaceStore } from "./workspaces.ts";
+import type { WorkspaceChangeEvent, WorkspaceRow, WorkspaceStore } from "./workspaces.ts";
 
 /** The T3 Code thread a session works in: its id, and the link T3 Code gives it ("" when not known). */
 export interface T3CodeThread {
@@ -43,6 +43,7 @@ export class SessionStore {
 		project: string;
 		t3codeThreadId: string;
 		startedAt: bigint;
+		lastActiveAt: bigint;
 	}> | null = null;
 	/**
 	 * Valid lower bound on `MIN(last_active_at)` among live sessions not currently
@@ -79,6 +80,71 @@ export class SessionStore {
 
 	private cachedSession(id: string): Session | undefined {
 		return this.byIdCache.get(id) ?? this.recentCache?.byId.get(id);
+	}
+
+	private patchCachedSession(id: string, fn: (s: Session) => void): void {
+		const byId = this.byIdCache.get(id);
+		const recent = this.recentCache?.byId.get(id);
+		if (byId) fn(byId);
+		if (recent && recent !== byId) fn(recent);
+	}
+
+	/** Patches warm session caches in place for a workspace mutation; falls back to invalidation if sessionId is unknown. */
+	applyWorkspaceChange(ev: WorkspaceChangeEvent): void {
+		if (ev.sessionId === null) {
+			this.recentCache = null;
+			this.byIdCache.clear();
+			return;
+		}
+		this.patchCachedSession(ev.sessionId, (s) => {
+			switch (ev.kind) {
+				case "added": {
+					if (s.workspaces.some((w) => w.id === ev.workspace.id)) return;
+					const sw = create(SessionWorkspaceSchema, {
+						id: ev.workspace.id,
+						nodeId: ev.workspace.nodeId,
+						createdAt: ev.workspace.createdAt,
+					});
+					const list = s.workspaces;
+					let pos = list.length;
+					while (
+						pos > 0 &&
+						(list[pos - 1].createdAt > sw.createdAt ||
+							(list[pos - 1].createdAt === sw.createdAt && list[pos - 1].id > sw.id))
+					) {
+						pos--;
+					}
+					list.splice(pos, 0, sw);
+					s.workspaceIds = list.filter((w) => w.releasedAt === undefined).map((w) => w.id);
+					break;
+				}
+				case "released": {
+					const found = s.workspaces.find((w) => w.id === ev.id);
+					if (found && found.releasedAt === undefined) {
+						found.releasedAt = ev.releasedAt;
+						s.workspaceIds = s.workspaces
+							.filter((w) => w.releasedAt === undefined)
+							.map((w) => w.id);
+					}
+					break;
+				}
+				case "reassigned": {
+					const found = s.workspaces.find((w) => w.id === ev.id);
+					if (found) found.nodeId = ev.newNodeId;
+					break;
+				}
+				case "dropped": {
+					const idx = s.workspaces.findIndex((w) => w.id === ev.id);
+					if (idx >= 0) {
+						s.workspaces.splice(idx, 1);
+						s.workspaceIds = s.workspaces
+							.filter((w) => w.releasedAt === undefined)
+							.map((w) => w.id);
+					}
+					break;
+				}
+			}
+		});
 	}
 
 	private invalidateLiveCache(): void {
@@ -213,11 +279,48 @@ export class SessionStore {
 		);
 		this.lastTouchedAt.set(id, atMs);
 		if (res.rowsWritten > 0) {
-			this.recentCache = null;
-			this.liveT3Cache = null;
+			const atBig = BigInt(atMs);
 			const cached = this.byIdCache.get(id);
-			if (cached && cached.endedAt === undefined && BigInt(atMs) > cached.lastActiveAt) {
-				cached.lastActiveAt = BigInt(atMs);
+			if (cached && cached.endedAt === undefined && atBig > cached.lastActiveAt) {
+				cached.lastActiveAt = atBig;
+			}
+			if (this.recentCache !== null) {
+				const recent = this.recentCache.byId.get(id);
+				if (recent) {
+					if (recent.endedAt === undefined && atBig > recent.lastActiveAt) {
+						recent.lastActiveAt = atBig;
+						const items = this.recentCache.items;
+						const idx = items.indexOf(recent);
+						if (idx > 0) {
+							let pos = idx;
+							while (pos > 0 && items[pos - 1].lastActiveAt < atBig) {
+								items[pos] = items[pos - 1];
+								pos--;
+							}
+							items[pos] = recent;
+						}
+					}
+				} else {
+					this.recentCache = null;
+				}
+			}
+			if (this.liveT3Cache !== null) {
+				const idx = this.liveT3Cache.findIndex((item) => item.id === id);
+				if (idx >= 0 && atBig > this.liveT3Cache[idx].lastActiveAt) {
+					const item = this.liveT3Cache[idx];
+					item.lastActiveAt = atBig;
+					let pos = idx;
+					while (
+						pos > 0 &&
+						(this.liveT3Cache[pos - 1].lastActiveAt < atBig ||
+							(this.liveT3Cache[pos - 1].lastActiveAt === atBig &&
+								this.liveT3Cache[pos - 1].id > item.id))
+					) {
+						this.liveT3Cache[pos] = this.liveT3Cache[pos - 1];
+						pos--;
+					}
+					this.liveT3Cache[pos] = item;
+				}
 			}
 		}
 	}
@@ -242,8 +345,10 @@ export class SessionStore {
 			thread.id,
 		);
 		if (res.rowsWritten > 0) {
-			this.recentCache = null;
-			this.byIdCache.delete(id);
+			this.patchCachedSession(id, (s) => {
+				s.t3codeThreadId = thread.id;
+				if (thread.url) s.t3codeThreadUrl = thread.url;
+			});
 			this.liveT3Cache = null;
 		}
 	}
@@ -255,8 +360,9 @@ export class SessionStore {
 			id,
 		);
 		if (res.rowsWritten > 0) {
-			this.recentCache = null;
-			this.byIdCache.delete(id);
+			this.patchCachedSession(id, (s) => {
+				if (!s.model) s.model = model;
+			});
 		}
 	}
 
@@ -506,7 +612,7 @@ export class SessionStore {
 		if (this.liveT3Cache === null) {
 			const rows = this.sql
 				.exec(
-					`SELECT s.id, p.name AS project, s.t3code_thread_id, s.started_at
+					`SELECT s.id, p.name AS project, s.t3code_thread_id, s.started_at, s.last_active_at
 					 FROM sessions s JOIN projects p ON p.id = s.project_id
 					 WHERE s.ended_at IS NULL AND s.t3code_thread_id != ''
 					 ORDER BY s.last_active_at DESC, s.id ASC`,
@@ -517,6 +623,7 @@ export class SessionStore {
 				project: str(r.project),
 				t3codeThreadId: str(r.t3code_thread_id),
 				startedAt: big(r.started_at),
+				lastActiveAt: big(r.last_active_at),
 			}));
 		}
 		const out: Array<{
@@ -527,7 +634,12 @@ export class SessionStore {
 		}> = [];
 		for (const item of this.liveT3Cache) {
 			if (project && item.project !== project) continue;
-			out.push({ ...item });
+			out.push({
+				id: item.id,
+				project: item.project,
+				t3codeThreadId: item.t3codeThreadId,
+				startedAt: item.startedAt,
+			});
 		}
 		return out;
 	}

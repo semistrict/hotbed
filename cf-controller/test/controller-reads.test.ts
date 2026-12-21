@@ -3030,4 +3030,169 @@ describe("ControllerDO SQLite writes", () => {
 			expect(store.nodeState.view("node-a").workspaces).toEqual([]);
 		});
 	});
+
+	it("patches warm session, workspace, fork, and placement caches in place with zero SQLite re-reads", async () => {
+		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName("in-place-snapshot-caches");
+		const now = 2_000_000_000_000;
+		const dayMs = now - 24 * 3600_000;
+
+		await runInDurableObject(stub, (instance: ControllerDO) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			store.projects.add(
+				"app",
+				[],
+				create(StampSchema, { at: BigInt(now), host: "test", reason: "init" }),
+			);
+			store.fleet.join("node-a", "host-a", "root", now);
+			store.fleet.join("node-b", "host-b", "root", now);
+			store.sessions.start("sess-a", "agent", "app", { id: "thread-a", url: "" }, now - 10_000);
+			store.sessions.start("sess-b", "agent", "app", { id: "thread-b", url: "" }, now - 5_000);
+			store.fleet.addPlacement(
+				create(PlacementDecisionSchema, { sessionId: "sess-a", nodeId: "node-a" }),
+				now - 9_000,
+			);
+			store.fleet.addPlacement(
+				create(PlacementDecisionSchema, { sessionId: "sess-b", nodeId: "node-b" }),
+				now - 4_000,
+			);
+		});
+
+		const result = await runInDurableObject(stub, (instance: ControllerDO, state) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			// Warm all snapshot caches.
+			expect(store.sessions.recent(dayMs, "", "").map((s) => s.id)).toEqual(["sess-b", "sess-a"]);
+			expect(store.sessions.liveT3Sessions().map((s) => s.id)).toEqual(["sess-b", "sess-a"]);
+			expect(store.sessions.get("sess-a").id).toBe("sess-a");
+			expect(store.workspaces.ofSession("sess-a")).toEqual([]);
+			expect(store.workspaces.forksSince(dayMs)).toEqual([]);
+			expect(store.fleet.placementsSince(dayMs, 2).map((p) => p.sessionId)).toEqual([
+				"sess-b",
+				"sess-a",
+			]);
+
+			// Apply live mutations that previously wiped recentCache, liveT3Cache,
+			// liveCache, forksCache, and placementsCache.
+			store.sessions.touch("sess-a", now + 120_000);
+			store.sessions.setModelIfEmpty("sess-a", "gpt-test");
+			store.sessions.adoptT3CodeThread("sess-a", { id: "thread-a", url: "https://t3.test/a" });
+
+			expect(store.workspaces.addLive("ws-1", "sess-a", "node-a", "agent", now + 1_000)).toBe(true);
+			store.workspaces.note(
+				"node-a",
+				create(WorkspaceSchema, {
+					id: "ws-1",
+					sessionId: "sess-a",
+					agent: "agent",
+					createdAt: BigInt(now + 1_000),
+					forkMillis: 345n,
+					state: WorkspaceState.ACTIVE,
+				}),
+			);
+			store.workspaces.reassignNode("ws-1", "node-b");
+			expect(store.workspaces.addLive("ws-2", "sess-a", "node-a", "agent", now + 2_000)).toBe(true);
+			store.workspaces.release("ws-1", now + 3_000, "done");
+			store.fleet.addPlacement(
+				create(PlacementDecisionSchema, { sessionId: "sess-a", nodeId: "node-b" }),
+				now + 4_000,
+			);
+
+			// Re-read everything while counting SQLite row reads.
+			let reads = 0;
+			const origExec = state.storage.sql.exec.bind(state.storage.sql);
+			state.storage.sql.exec = ((query: string, ...bindings: unknown[]) => {
+				const cur = origExec(query, ...bindings);
+				reads += cur.rowsRead;
+				return cur;
+			}) as typeof state.storage.sql.exec;
+			try {
+				const recent = store.sessions.recent(dayMs, "", "");
+				const sessA = store.sessions.get("sess-a");
+				const ofSessA = store.workspaces.ofSession("sess-a");
+				const forks = store.workspaces.forksSince(dayMs);
+				const placements = store.fleet.placementsSince(dayMs, 2);
+				// liveT3Cache is only refreshed after adoptT3CodeThread; re-warm once
+				// then verify touch() keeps it at 0 reads.
+				return {
+					reads,
+					recentIds: recent.map((s) => s.id),
+					sessAModel: sessA.model,
+					sessAUrl: sessA.t3codeThreadUrl,
+					sessAWorkspaceIds: sessA.workspaceIds,
+					sessAWorkspaces: sessA.workspaces.map((w) => ({
+						id: w.id,
+						nodeId: w.nodeId,
+						releasedAt: w.releasedAt,
+					})),
+					ofSessAIds: ofSessA.map((w) => w.id),
+					forks,
+					placementSessions: placements.map((p) => p.sessionId),
+					placementNodes: placements.map((p) => p.nodeId),
+				};
+			} finally {
+				state.storage.sql.exec = origExec;
+			}
+		});
+
+		expect(result.reads).toBe(0);
+		expect(result.recentIds).toEqual(["sess-a", "sess-b"]);
+		expect(result.sessAModel).toBe("gpt-test");
+		expect(result.sessAUrl).toBe("https://t3.test/a");
+		expect(result.sessAWorkspaceIds).toEqual(["ws-2"]);
+		expect(result.sessAWorkspaces).toEqual([
+			{ id: "ws-1", nodeId: "node-b", releasedAt: BigInt(now + 3_000) },
+			{ id: "ws-2", nodeId: "node-a", releasedAt: undefined },
+		]);
+		expect(result.ofSessAIds).toEqual(["ws-2"]);
+		expect(result.forks).toEqual([
+			{ at: now + 1_000, millis: 345 },
+			{ at: now + 2_000, millis: -1 },
+		]);
+		expect(result.placementSessions).toEqual(["sess-a", "sess-b"]);
+		expect(result.placementNodes).toEqual(["node-b", "node-b"]);
+
+		// Verify liveT3Sessions stays 0-read and re-orders across touch(), and rollback resets caches.
+		const t3Result = await runInDurableObject(stub, (instance: ControllerDO, state) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			expect(store.sessions.liveT3Sessions().map((s) => s.id)).toEqual(["sess-a", "sess-b"]);
+			store.sessions.touch("sess-b", now + 240_000);
+			let reads = 0;
+			const origExec = state.storage.sql.exec.bind(state.storage.sql);
+			state.storage.sql.exec = ((query: string, ...bindings: unknown[]) => {
+				const cur = origExec(query, ...bindings);
+				reads += cur.rowsRead;
+				return cur;
+			}) as typeof state.storage.sql.exec;
+			try {
+				return {
+					reads,
+					liveT3Ids: store.sessions.liveT3Sessions().map((s) => s.id),
+				};
+			} finally {
+				state.storage.sql.exec = origExec;
+			}
+		});
+		expect(t3Result.reads).toBe(0);
+		expect(t3Result.liveT3Ids).toEqual(["sess-b", "sess-a"]);
+
+		// Rollback invalidates all in-place patched caches cleanly.
+		await runInDurableObject(stub, (instance: ControllerDO) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			expect(() =>
+				store.kernel.tx(() => {
+					store.workspaces.addLive("ws-rolled-back", "sess-a", "node-a", "agent", now + 9_000);
+					store.fleet.addPlacement(
+						create(PlacementDecisionSchema, { sessionId: "sess-rolled-back" }),
+						now + 9_000,
+					);
+					throw new Error("rollback-snapshot-caches");
+				}),
+			).toThrow("rollback-snapshot-caches");
+			expect(store.sessions.get("sess-a").workspaceIds).toEqual(["ws-2"]);
+			expect(store.workspaces.forksSince(dayMs)).toHaveLength(2);
+			expect(store.fleet.placementsSince(dayMs, 2).map((p) => p.sessionId)).toEqual([
+				"sess-a",
+				"sess-b",
+			]);
+		});
+	});
 });

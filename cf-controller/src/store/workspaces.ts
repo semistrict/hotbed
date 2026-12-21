@@ -22,6 +22,17 @@ export interface ForkRow {
 	millis: number;
 }
 
+/** Narrow workspace mutation event so SessionStore can patch warm session caches in place. */
+export type WorkspaceChangeEvent =
+	| {
+			kind: "added";
+			sessionId: string;
+			workspace: { id: string; nodeId: string; createdAt: bigint };
+	  }
+	| { kind: "released"; sessionId: string | null; id: string; releasedAt: bigint }
+	| { kind: "reassigned"; sessionId: string | null; id: string; newNodeId: string }
+	| { kind: "dropped"; sessionId: string | null; id: string };
+
 /** How many of a project's newest released workspaces its disk estimate weighs. */
 const DISK_ESTIMATE_WORKSPACES = 7;
 /** Max released workspace rows cached by id (bounded FIFO). */
@@ -31,9 +42,14 @@ const WORKSPACE_COLUMNS = "id, session_id, node_id, agent, released_at, released
 
 interface LiveWorkspaceEntry {
 	row: WorkspaceRow;
+	createdAt: number;
 	forkMillis: bigint | null;
 	diskPeakBytes: bigint;
 	hasCreatedSeq: boolean;
+}
+
+interface CachedForkRow extends ForkRow {
+	id: string;
 }
 
 function cloneWorkspaceRow(row: WorkspaceRow): WorkspaceRow {
@@ -90,7 +106,7 @@ function firstForkAtOrAfter(items: ForkRow[], sinceMs: number): number {
 
 /** The workspaces rows: which session holds which workspace on which node, and when it was released. */
 export class WorkspaceStore {
-	private forksCache: { sinceMs: number; items: ForkRow[] } | null = null;
+	private forksCache: { sinceMs: number; items: CachedForkRow[] } | null = null;
 	private readonly diskEstimateCache = new Map<string, bigint>();
 	/**
 	 * Cached live (unreleased) workspaces ordered by (created_at, id).
@@ -99,15 +115,19 @@ export class WorkspaceStore {
 	 * into 0-SQLite-read hits and skips redundant INSERT/UPDATEs in `note()`.
 	 */
 	private liveCache: Map<string, LiveWorkspaceEntry> | null = null;
+	private liveLastCreatedAt = -Infinity;
+	private liveLastId = "";
 	private readonly releasedByIdCache = new Map<string, WorkspaceRow>();
 	private onNodeStateWorkspaceDeleted?: (id: string) => void;
-	private onWorkspaceChanged?: () => void;
+	private onWorkspaceChanged?: (ev: WorkspaceChangeEvent) => void;
 
 	constructor(private readonly sql: SqlKernel) {
 		this.sql.onRollback(() => {
 			this.forksCache = null;
 			this.diskEstimateCache.clear();
 			this.liveCache = null;
+			this.liveLastCreatedAt = -Infinity;
+			this.liveLastId = "";
 			this.releasedByIdCache.clear();
 		});
 	}
@@ -123,24 +143,90 @@ export class WorkspaceStore {
 	private ensureLiveCache(): Map<string, LiveWorkspaceEntry> {
 		if (this.liveCache !== null) return this.liveCache;
 		const map = new Map<string, LiveWorkspaceEntry>();
+		let lastCreatedAt = -Infinity;
+		let lastId = "";
 		for (const r of this.sql.rows(
-			`SELECT ${WORKSPACE_COLUMNS}, fork_millis, COALESCE(disk_peak_bytes, 0) AS disk_peak_bytes,
+			`SELECT ${WORKSPACE_COLUMNS}, created_at, fork_millis, COALESCE(disk_peak_bytes, 0) AS disk_peak_bytes,
 			        (created_seq IS NOT NULL) AS has_created_seq
 			 FROM workspaces
 			 WHERE released_at IS NULL
 			 ORDER BY created_at, id`,
 		)) {
 			const row = workspaceRow(r);
+			const createdAt = num(r.created_at);
 			map.set(row.id, {
 				row,
+				createdAt,
 				forkMillis:
 					r.fork_millis === null || r.fork_millis === undefined ? null : big(r.fork_millis),
 				diskPeakBytes: big(r.disk_peak_bytes),
 				hasCreatedSeq: num(r.has_created_seq) !== 0,
 			});
+			lastCreatedAt = createdAt;
+			lastId = row.id;
 		}
 		this.liveCache = map;
+		this.liveLastCreatedAt = lastCreatedAt;
+		this.liveLastId = lastId;
 		return map;
+	}
+
+	private insertLiveCache(entry: LiveWorkspaceEntry): void {
+		if (this.liveCache === null) return;
+		if (
+			entry.createdAt > this.liveLastCreatedAt ||
+			(entry.createdAt === this.liveLastCreatedAt && entry.row.id > this.liveLastId)
+		) {
+			this.liveCache.set(entry.row.id, entry);
+			this.liveLastCreatedAt = entry.createdAt;
+			this.liveLastId = entry.row.id;
+			return;
+		}
+		this.liveCache.set(entry.row.id, entry);
+		const sorted = [...this.liveCache.values()].sort(
+			(a, b) =>
+				a.createdAt - b.createdAt || (a.row.id < b.row.id ? -1 : a.row.id > b.row.id ? 1 : 0),
+		);
+		const next = new Map<string, LiveWorkspaceEntry>();
+		for (const item of sorted) {
+			next.set(item.row.id, item);
+		}
+		this.liveCache = next;
+		const tail = sorted[sorted.length - 1];
+		this.liveLastCreatedAt = tail ? tail.createdAt : -Infinity;
+		this.liveLastId = tail ? tail.row.id : "";
+	}
+
+	private insertForkCache(id: string, at: number, millis: number): void {
+		if (this.forksCache === null || at < this.forksCache.sinceMs) return;
+		const items = this.forksCache.items;
+		if (items.length === 0 || items[items.length - 1].at <= at) {
+			items.push({ id, at, millis });
+		} else {
+			items.splice(firstForkAtOrAfter(items, at), 0, { id, at, millis });
+		}
+	}
+
+	private updateForkMillisCache(id: string, millis: number): void {
+		if (this.forksCache === null) return;
+		const items = this.forksCache.items;
+		for (let i = items.length - 1; i >= 0; i--) {
+			if (items[i].id === id) {
+				items[i].millis = millis;
+				break;
+			}
+		}
+	}
+
+	private removeForkCache(id: string): void {
+		if (this.forksCache === null) return;
+		const items = this.forksCache.items;
+		for (let i = items.length - 1; i >= 0; i--) {
+			if (items[i].id === id) {
+				items.splice(i, 1);
+				break;
+			}
+		}
 	}
 
 	/** Registers a callback invoked when reconcileMissing removes a workspace row from node_state. */
@@ -149,7 +235,7 @@ export class WorkspaceStore {
 	}
 
 	/** Registers a callback invoked whenever a workspace row affecting session hydration changes. */
-	setOnWorkspaceChanged(fn: () => void): void {
+	setOnWorkspaceChanged(fn: (ev: WorkspaceChangeEvent) => void): void {
 		this.onWorkspaceChanged = fn;
 	}
 
@@ -175,10 +261,28 @@ export class WorkspaceStore {
 			sessionId,
 		);
 		if (res.rowsWritten > 0) {
-			this.liveCache = null;
 			this.releasedByIdCache.delete(id);
-			this.forksCache = null;
-			this.onWorkspaceChanged?.();
+			this.insertLiveCache({
+				row: {
+					id,
+					session: sessionId,
+					node: nodeId,
+					agent,
+					released: false,
+					releasedReason: "",
+					throwaway,
+				},
+				createdAt: nowMs,
+				forkMillis: null,
+				diskPeakBytes: 0n,
+				hasCreatedSeq: false,
+			});
+			this.insertForkCache(id, nowMs, -1);
+			this.onWorkspaceChanged?.({
+				kind: "added",
+				sessionId,
+				workspace: { id, nodeId, createdAt: BigInt(nowMs) },
+			});
 		}
 		return res.rowsWritten > 0;
 	}
@@ -194,7 +298,7 @@ export class WorkspaceStore {
 					ws.forkMillis,
 					ws.id,
 				);
-				if (upd.rowsWritten > 0) this.forksCache = null;
+				if (upd.rowsWritten > 0) this.updateForkMillisCache(ws.id, Number(ws.forkMillis));
 				live.forkMillis = ws.forkMillis;
 			}
 			if (ws.diskPeakBytes > live.diskPeakBytes) {
@@ -225,10 +329,29 @@ export class WorkspaceStore {
 			ws.throwaway ? 1 : 0,
 		);
 		if (ins.rowsWritten > 0) {
-			this.liveCache = null;
+			const createdAt = Number(ws.createdAt);
 			this.releasedByIdCache.delete(ws.id);
-			this.forksCache = null;
-			this.onWorkspaceChanged?.();
+			this.insertLiveCache({
+				row: {
+					id: ws.id,
+					session: ws.sessionId,
+					node: nodeId,
+					agent: ws.agent,
+					released: false,
+					releasedReason: "",
+					throwaway: ws.throwaway,
+				},
+				createdAt,
+				forkMillis: null,
+				diskPeakBytes: 0n,
+				hasCreatedSeq: false,
+			});
+			this.insertForkCache(ws.id, createdAt, -1);
+			this.onWorkspaceChanged?.({
+				kind: "added",
+				sessionId: ws.sessionId,
+				workspace: { id: ws.id, nodeId, createdAt: BigInt(createdAt) },
+			});
 		}
 		if (ws.forkMillis > 0n) {
 			const upd = this.sql.exec(
@@ -236,7 +359,11 @@ export class WorkspaceStore {
 				ws.forkMillis,
 				ws.id,
 			);
-			if (upd.rowsWritten > 0) this.forksCache = null;
+			if (upd.rowsWritten > 0) {
+				this.updateForkMillisCache(ws.id, Number(ws.forkMillis));
+				const liveEntry = this.liveCache?.get(ws.id);
+				if (liveEntry) liveEntry.forkMillis = ws.forkMillis;
+			}
 		}
 		if (ws.diskPeakBytes > 0n) {
 			const upd = this.sql.exec(
@@ -245,7 +372,13 @@ export class WorkspaceStore {
 				ws.id,
 				ws.diskPeakBytes,
 			);
-			if (upd.rowsWritten > 0) this.diskEstimateCache.clear();
+			if (upd.rowsWritten > 0) {
+				this.diskEstimateCache.clear();
+				const liveEntry = this.liveCache?.get(ws.id);
+				if (liveEntry && ws.diskPeakBytes > liveEntry.diskPeakBytes) {
+					liveEntry.diskPeakBytes = ws.diskPeakBytes;
+				}
+			}
 		}
 		if (ws.nodeEpoch && ws.createdSeq > 0n) {
 			this.noteCreated(ws.id, ws.nodeEpoch, ws.createdSeq);
@@ -305,13 +438,19 @@ export class WorkspaceStore {
 	}
 
 	drop(id: string): void {
+		const sessionId =
+			this.liveCache?.get(id)?.row.session ?? this.releasedByIdCache.get(id)?.session ?? null;
 		const res = this.sql.exec("DELETE FROM workspaces WHERE id = ?", id);
 		if (res.rowsWritten > 0) {
 			this.liveCache?.delete(id);
+			if (this.liveCache?.size === 0) {
+				this.liveLastCreatedAt = -Infinity;
+				this.liveLastId = "";
+			}
 			this.releasedByIdCache.delete(id);
-			this.forksCache = null;
+			this.removeForkCache(id);
 			this.diskEstimateCache.clear();
-			this.onWorkspaceChanged?.();
+			this.onWorkspaceChanged?.({ kind: "dropped", sessionId, id });
 		}
 	}
 
@@ -348,8 +487,9 @@ export class WorkspaceStore {
 			if (live) live.row.node = newNodeId;
 			const rel = this.releasedByIdCache.get(id);
 			if (rel) rel.node = newNodeId;
+			const sessionId = live?.row.session ?? rel?.session ?? null;
 			this.diskEstimateCache.clear();
-			this.onWorkspaceChanged?.();
+			this.onWorkspaceChanged?.({ kind: "reassigned", sessionId, id, newNodeId });
 		}
 	}
 
@@ -389,14 +529,20 @@ export class WorkspaceStore {
 		);
 		if (res.rowsWritten > 0) {
 			const live = this.liveCache?.get(id);
+			let sessionId: string | null = null;
 			if (live) {
+				sessionId = live.row.session;
 				this.liveCache!.delete(id);
+				if (this.liveCache!.size === 0) {
+					this.liveLastCreatedAt = -Infinity;
+					this.liveLastId = "";
+				}
 				this.cacheReleased({ ...live.row, released: true, releasedReason: reason });
 			} else {
 				this.releasedByIdCache.delete(id);
 			}
 			this.diskEstimateCache.clear();
-			this.onWorkspaceChanged?.();
+			this.onWorkspaceChanged?.({ kind: "released", sessionId, id, releasedAt: BigInt(atMs) });
 		}
 	}
 
@@ -447,15 +593,15 @@ export class WorkspaceStore {
 			const drop = firstForkAtOrAfter(this.forksCache.items, sinceMs);
 			if (drop > 0) this.forksCache.items.splice(0, drop);
 			this.forksCache.sinceMs = sinceMs;
-			return this.forksCache.items.slice();
+			return this.forksCache.items.map(({ at, millis }) => ({ at, millis }));
 		}
 		const items = this.sql
 			.rows(
-				"SELECT created_at, COALESCE(fork_millis, -1) AS fm FROM workspaces WHERE created_at >= ? ORDER BY created_at",
+				"SELECT id, created_at, COALESCE(fork_millis, -1) AS fm FROM workspaces WHERE created_at >= ? ORDER BY created_at, id",
 				sinceMs,
 			)
-			.map((r) => ({ at: num(r.created_at), millis: num(r.fm) }));
+			.map((r) => ({ id: str(r.id), at: num(r.created_at), millis: num(r.fm) }));
 		this.forksCache = { sinceMs, items };
-		return items.slice();
+		return items.map(({ at, millis }) => ({ at, millis }));
 	}
 }
