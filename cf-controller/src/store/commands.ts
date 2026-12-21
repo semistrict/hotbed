@@ -263,13 +263,15 @@ export class CommandStore {
 	/** Drops old history, then command rows nothing names any more. */
 	prune(nowMs: number): void {
 		const cutoff = nowMs - KEEP_HISTORY_MS;
-		this.sql.exec("DELETE FROM history WHERE ended_at < ?", cutoff);
-		this.historyCache = null;
+		const histRes = this.sql.exec("DELETE FROM history WHERE ended_at < ?", cutoff);
+		if (histRes.rowsWritten > 0) {
+			this.historyCache = null;
+		}
 		this.sql.exec(
 			`DELETE FROM commands WHERE created_at < ?
-			 AND id NOT IN (SELECT id FROM node_state WHERE kind = 'command')
-			 AND id NOT IN (SELECT id FROM history)
-			 AND id NOT IN (SELECT id FROM base_freshens)`,
+			 AND NOT EXISTS (SELECT 1 FROM node_state n WHERE n.kind = 'command' AND n.id = commands.id)
+			 AND NOT EXISTS (SELECT 1 FROM history h WHERE h.id = commands.id)
+			 AND NOT EXISTS (SELECT 1 FROM base_freshens f WHERE f.id = commands.id)`,
 			cutoff,
 		);
 	}

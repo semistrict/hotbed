@@ -363,7 +363,9 @@ export class FleetStore {
 	}
 
 	prune(nowMs: number): void {
-		this.sql.exec("DELETE FROM placements WHERE at < ?", nowMs - KEEP_PLACEMENTS_MS);
-		this.placementsCache = null;
+		const res = this.sql.exec("DELETE FROM placements WHERE at < ?", nowMs - KEEP_PLACEMENTS_MS);
+		if (res.rowsWritten > 0) {
+			this.placementsCache = null;
+		}
 	}
 }

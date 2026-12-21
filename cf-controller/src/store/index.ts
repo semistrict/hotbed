@@ -138,6 +138,7 @@ export class ControllerStore {
 		this.sessions.prune(nowMs);
 		this.cladefs.prune(nowMs);
 		this.captures.pruneAbandoned(nowMs);
+		this.ci.prune(nowMs);
 		this.meta.prune(nowMs);
 	}
 }

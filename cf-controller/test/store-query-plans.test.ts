@@ -167,6 +167,41 @@ describe("ControllerStore SQLite query plans and batched review counts", () => {
 					"build",
 				),
 				listRunsAll: planOf("SELECT id FROM ci_runs ORDER BY created_at DESC LIMIT 50"),
+				pruneFreshens: planOf(
+					"DELETE FROM base_freshens WHERE created_at < ? AND ended_at IS NOT NULL AND ended_at < ?",
+					1000,
+					1000,
+				),
+				pruneCommands: planOf(
+					`DELETE FROM commands WHERE created_at < ?
+					 AND NOT EXISTS (SELECT 1 FROM node_state n WHERE n.kind = 'command' AND n.id = commands.id)
+					 AND NOT EXISTS (SELECT 1 FROM history h WHERE h.id = commands.id)
+					 AND NOT EXISTS (SELECT 1 FROM base_freshens f WHERE f.id = commands.id)`,
+					1000,
+				),
+				pruneCIBlobs: planOf(
+					`DELETE FROM ci_blobs
+					 WHERE object_key IN (
+					   SELECT object_key FROM ci_blobs INDEXED BY ci_blobs_expiry
+					   WHERE expires_at > 0 AND expires_at <= ?
+					   ORDER BY expires_at ASC LIMIT 500
+					 )`,
+					1000,
+				),
+				pruneCIRuns: planOf(
+					`SELECT id, status FROM ci_runs INDEXED BY ci_runs_created
+					 WHERE created_at < ? ORDER BY created_at ASC LIMIT 200`,
+					1000,
+				),
+				pruneCISkips: planOf(
+					`DELETE FROM ci_job_skips
+					 WHERE id IN (
+					   SELECT id FROM ci_job_skips INDEXED BY ci_job_skips_project_created
+					   WHERE project = ? AND created_at < ? ORDER BY created_at ASC LIMIT 200
+					 )`,
+					"hotbed",
+					1000,
+				),
 			};
 		});
 
@@ -196,6 +231,18 @@ describe("ControllerStore SQLite query plans and batched review counts", () => {
 		expect(plans.recentCompletedJobCommandIds).not.toContain("TEMP B-TREE");
 		expect(plans.listRunsAll).toContain("ci_runs_created");
 		expect(plans.listRunsAll).not.toContain("TEMP B-TREE");
+		expect(plans.pruneFreshens).toContain("base_freshens_created");
+		expect(plans.pruneFreshens).not.toContain("SCAN");
+		expect(plans.pruneCommands).toContain("commands_created");
+		expect(plans.pruneCommands).toContain("node_state_kind_id");
+		expect(plans.pruneCommands).not.toContain("LIST SUBQUERY");
+		expect(plans.pruneCommands).not.toContain("SCAN");
+		expect(plans.pruneCIBlobs).toContain("ci_blobs_expiry");
+		expect(plans.pruneCIBlobs).not.toContain("SCAN");
+		expect(plans.pruneCIRuns).toContain("ci_runs_created");
+		expect(plans.pruneCIRuns).not.toContain("SCAN");
+		expect(plans.pruneCISkips).toContain("ci_job_skips_project_created");
+		expect(plans.pruneCISkips).not.toContain("SCAN");
 	});
 
 	it("ReviewStore.list batched counts match ReviewStore.get across single- and multi-reviewer reviews", async () => {
@@ -1108,5 +1155,163 @@ describe("ControllerStore SQLite query plans and batched review counts", () => {
 		expect(res.hasVmEpoch3AfterCommit).toBe(true);
 		expect(res.afterLogWarns24h).toBe(1);
 		expect(res.afterLogErrors24h).toBe(1);
+	});
+
+	it("CIStore.prune drops old completed runs, their jobs/attempts/blobs/status reports, expired blobs, and stale skips while protecting active and workflow last_run_id runs", async () => {
+		const res = await runInDurableObject(
+			(env as unknown as ControllerEnv).CONTROLLER.getByName("ci-prune-test"),
+			(instance) => {
+				const store = (instance as unknown as { store: ControllerStore }).store;
+				const now = 1_800_000_000_000;
+				const oldAt = now - 31 * 24 * 3600_000;
+				const recentAt = now - 2 * 24 * 3600_000;
+				const stamp = create(StampSchema, { at: BigInt(now), session: "s", host: "h" });
+				store.projects.add("hotbed", [], stamp);
+
+				const insertRunWithJob = (id: string, status: string, createdAt: number) => {
+					store.ci.insertRun({
+						id,
+						project: "hotbed",
+						repo: "hotbed",
+						workflowName: "build",
+						workflowFile: ".github/workflows/build.yml",
+						workflowYaml: "name: build\n",
+						ref: "refs/heads/main",
+						sha: "a".repeat(40),
+						event: "push",
+						actor: "ramon",
+						status,
+						conclusion: status === "completed" ? "success" : "",
+						createdAt,
+						startedAt: createdAt,
+						endedAt: status === "completed" ? createdAt + 1000 : 0,
+						durationMs: status === "completed" ? 1000 : 0,
+					});
+					store.ci.upsertJob({
+						id: `${id}/test`,
+						runId: id,
+						jobKey: "test",
+						name: "test",
+						attempt: 1,
+						layer: 0,
+						status,
+						conclusion: status === "completed" ? "success" : "",
+						runsOn: "ubuntu-latest",
+						startedAt: createdAt,
+						endedAt: status === "completed" ? createdAt + 1000 : 0,
+						durationMs: status === "completed" ? 1000 : 0,
+					});
+					if (status === "completed") {
+						store.ci.updateJob(`${id}/test`, { status: "completed", conclusion: "success" });
+					}
+					store.ci.saveStatusReport({
+						scope: `scope:${id}`,
+						runId: id,
+						createdAt,
+						dueAt: 0,
+						sent: "[]",
+						failures: 0,
+					});
+					store.ci.upsertBlob({
+						objectKey: `_ci/c/logs/${id}.gz`,
+						kind: "log",
+						runId: id,
+						jobId: `${id}/test`,
+						name: "log",
+						bucket: "hotbed-cladefs",
+						bytesRaw: 100,
+						bytesStored: 50,
+						createdAt,
+						expiresAt: createdAt + 60 * 24 * 3600_000,
+					});
+				};
+
+				insertRunWithJob("ci-old-done", "completed", oldAt);
+				insertRunWithJob("ci-old-protected", "completed", oldAt);
+				insertRunWithJob("ci-old-running", "running", oldAt);
+				insertRunWithJob("ci-recent-done", "completed", recentAt);
+
+				// Protect ci-old-protected via ci_workflows.lastRunId.
+				store.ci.upsertWorkflow({
+					id: "hotbed/build",
+					project: "hotbed",
+					name: "build",
+					repo: "hotbed",
+					workflowName: "build",
+					workflowFile: ".github/workflows/build.yml",
+					workflowYaml: "name: build\n",
+					createdAt: oldAt,
+					updatedAt: oldAt,
+				});
+				store.ci.updateWorkflow("hotbed/build", { lastRunId: "ci-old-protected" });
+
+				// An expired blob attached to the recent run should still be pruned by expiresAt.
+				store.ci.upsertBlob({
+					objectKey: "_ci/c/logs/expired.gz",
+					kind: "log",
+					runId: "ci-recent-done",
+					jobId: "ci-recent-done/test",
+					name: "expired",
+					bucket: "hotbed-cladefs",
+					bytesRaw: 10,
+					bytesStored: 5,
+					createdAt: recentAt,
+					expiresAt: now - 1000,
+				});
+
+				// Old vs recent CI job skips.
+				store.ci.insertSkip({
+					id: "skip-old",
+					project: "hotbed",
+					repo: "hotbed",
+					sha: "b".repeat(40),
+					reason: "old",
+					createdAt: oldAt,
+				});
+				store.ci.insertSkip({
+					id: "skip-recent",
+					project: "hotbed",
+					repo: "hotbed",
+					sha: "c".repeat(40),
+					reason: "recent",
+					createdAt: recentAt,
+				});
+
+				store.prune(now);
+
+				return {
+					oldDoneRun: Boolean(store.ci.tryGetRun("ci-old-done")),
+					oldDoneJobs: store.ci.listJobs("ci-old-done").length,
+					oldDoneBlobs: store.ci.listRunBlobs("ci-old-done").length,
+					oldDoneReport: Boolean(store.ci.statusReport("scope:ci-old-done")),
+					oldDoneAttempts: store.kernel.rows(
+						"SELECT id FROM ci_attempts WHERE job_id = ?",
+						"ci-old-done/test",
+					).length,
+					protectedRun: Boolean(store.ci.tryGetRun("ci-old-protected")),
+					runningRun: Boolean(store.ci.tryGetRun("ci-old-running")),
+					recentRun: Boolean(store.ci.tryGetRun("ci-recent-done")),
+					expiredBlob: Boolean(store.ci.getBlobByKey("_ci/c/logs/expired.gz")),
+					recentBlob: Boolean(store.ci.getBlobByKey("_ci/c/logs/ci-recent-done.gz")),
+					oldSkip: Boolean(store.ci.tryGetSkip("skip-old")),
+					recentSkip: Boolean(store.ci.tryGetSkip("skip-recent")),
+				};
+			},
+		);
+
+		expect(res).toEqual({
+			oldDoneRun: false,
+			oldDoneJobs: 0,
+			oldDoneBlobs: 0,
+			oldDoneReport: false,
+			oldDoneAttempts: 0,
+			protectedRun: true,
+			runningRun: true,
+			recentRun: true,
+			expiredBlob: false,
+			recentBlob: true,
+			oldSkip: false,
+			recentSkip: true,
+		});
 	});
 });

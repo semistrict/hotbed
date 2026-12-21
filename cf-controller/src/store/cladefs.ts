@@ -531,12 +531,11 @@ export class CladefsStore {
 	}
 
 	prune(nowMs: number): void {
-		try {
-			this.sql.exec(
-				"DELETE FROM cladefs_retired_incarnations WHERE retired_at < ?",
-				nowMs - 7 * 24 * 3600_000,
-			);
-		} finally {
+		const res = this.sql.exec(
+			"DELETE FROM cladefs_retired_incarnations WHERE retired_at < ?",
+			nowMs - 7 * 24 * 3600_000,
+		);
+		if (res.rowsWritten > 0) {
 			this.retiredIncarnationsCache = null;
 		}
 	}

@@ -16,6 +16,7 @@ import {
 	ciWorkflows,
 } from "../db/schema.ts";
 import { ErrorCode, hotbedError } from "../errors.ts";
+import { KEEP_HISTORY_MS } from "./commands.ts";
 import { idChunks, type SqlKernel } from "./kernel.ts";
 
 export type CIRunRow = typeof ciRuns.$inferSelect;
@@ -1016,5 +1017,80 @@ export class CIStore {
 			this.earliestDueWorkflowMs() !== null ||
 			this.earliestDueStatusReportMs() !== null
 		);
+	}
+
+	/**
+	 * Drops expired CI blob metadata and completed CI runs/jobs/attempts/skips
+	 * older than KEEP_HISTORY_MS in bounded, index-backed batches so ControllerDO
+	 * SQLite stays bounded without stalling maintenance ticks.
+	 */
+	prune(nowMs: number): void {
+		const cutoff = nowMs - KEEP_HISTORY_MS;
+
+		// 1. Expired R2 blob rows (R2 objects expire on TTL; drop stale DB pointers).
+		this.sql.exec(
+			`DELETE FROM ci_blobs
+			 WHERE object_key IN (
+			   SELECT object_key FROM ci_blobs INDEXED BY ci_blobs_expiry
+			   WHERE expires_at > 0 AND expires_at <= ?
+			   ORDER BY expires_at ASC
+			   LIMIT 500
+			 )`,
+			nowMs,
+		);
+
+		// 2. Old completed runs (plus cascading jobs, attempts, blobs, status reports),
+		//    preserving any run referenced by a registered workflow's lastRunId.
+		const protectedRuns = new Set<string>();
+		for (const wf of this.ensureWorkflowsCache()) {
+			if (wf.lastRunId) protectedRuns.add(wf.lastRunId);
+		}
+		const candidateRows = this.sql.rows(
+			`SELECT id, status FROM ci_runs INDEXED BY ci_runs_created
+			 WHERE created_at < ?
+			 ORDER BY created_at ASC
+			 LIMIT 200`,
+			cutoff,
+		);
+		const oldRunIds: string[] = [];
+		for (const r of candidateRows) {
+			const id = str(r.id);
+			if (str(r.status) !== "completed") continue;
+			if (protectedRuns.has(id)) continue;
+			oldRunIds.push(id);
+		}
+		if (oldRunIds.length > 0) {
+			for (const chunk of idChunks(oldRunIds)) {
+				this.sql.exec(
+					`DELETE FROM ci_attempts
+					 WHERE job_id IN (SELECT id FROM ci_jobs WHERE run_id IN (${chunk.ph}))`,
+					...chunk.ids,
+				);
+				this.sql.exec(`DELETE FROM ci_blobs WHERE run_id IN (${chunk.ph})`, ...chunk.ids);
+				this.sql.exec(`DELETE FROM ci_status_reports WHERE run_id IN (${chunk.ph})`, ...chunk.ids);
+				this.sql.exec(`DELETE FROM ci_jobs WHERE run_id IN (${chunk.ph})`, ...chunk.ids);
+				this.sql.exec(`DELETE FROM ci_runs WHERE id IN (${chunk.ph})`, ...chunk.ids);
+			}
+			this.earliestDueReportCache = undefined;
+			this.clearDurationCaches();
+		}
+
+		// 3. Old CI job skips (indexed per project by ci_job_skips_project_created).
+		const projectRows = this.sql.rows("SELECT name FROM projects");
+		for (const pr of projectRows) {
+			const project = str(pr.name);
+			if (!project) continue;
+			this.sql.exec(
+				`DELETE FROM ci_job_skips
+				 WHERE id IN (
+				   SELECT id FROM ci_job_skips INDEXED BY ci_job_skips_project_created
+				   WHERE project = ? AND created_at < ?
+				   ORDER BY created_at ASC
+				   LIMIT 200
+				 )`,
+				project,
+				cutoff,
+			);
+		}
 	}
 }

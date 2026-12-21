@@ -157,9 +157,13 @@ export class FreshenStore {
 	}
 
 	prune(nowMs: number): void {
+		const cutoff = nowMs - KEEP_HISTORY_MS;
+		// created_at <= ended_at for every freshen, so bounding created_at < cutoff
+		// lets SQLite use base_freshens_created instead of a full table scan.
 		const res = this.sql.exec(
-			"DELETE FROM base_freshens WHERE ended_at IS NOT NULL AND ended_at < ?",
-			nowMs - KEEP_HISTORY_MS,
+			"DELETE FROM base_freshens WHERE created_at < ? AND ended_at IS NOT NULL AND ended_at < ?",
+			cutoff,
+			cutoff,
 		);
 		if (res.rowsWritten > 0) {
 			this.byIdCache.clear();

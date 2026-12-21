@@ -147,7 +147,9 @@ export class DaemonLogStore {
 	}
 
 	prune(nowMs: number): void {
-		this.sql.exec("DELETE FROM daemon_logs WHERE at < ?", nowMs - KEEP_DAEMON_LOGS_MS);
-		this.summaryCache = null;
+		const res = this.sql.exec("DELETE FROM daemon_logs WHERE at < ?", nowMs - KEEP_DAEMON_LOGS_MS);
+		if (res.rowsWritten > 0) {
+			this.summaryCache = null;
+		}
 	}
 }
