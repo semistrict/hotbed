@@ -37,8 +37,9 @@ func TestStacksFolded(t *testing.T) {
 func TestFunctionsTop(t *testing.T) {
 	frames := []*pb.ProfileFrame{{Name: "main"}, {Name: "rec"}, {Name: "leaf"}}
 	var f Functions
+	f.Add(nil, 99) // empty stack must be a no-op
 	f.Add([]uint32{0, 1, 1, 2}, 2)
-	f.Add([]uint32{0, 1}, 1)
+	f.Add([]uint32{0, 1, 1}, 1)
 	f.Add([]uint32{0}, 1)
 	want := []*pb.ProfileFunction{
 		{Frame: 2, SelfSamples: 2, TotalSamples: 2, SelfPct: 50, TotalPct: 50},

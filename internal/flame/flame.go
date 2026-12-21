@@ -56,13 +56,27 @@ func (t *Table) Frames() []*pb.ProfileFrame { return t.frames }
 // from, to name them by their index in t, adding the frames t lacks. It
 // changes them in place.
 func (t *Table) Rebase(from []*pb.ProfileFrame, stacks []*pb.FoldedStack, fns []*pb.ProfileFunction) {
+	// Cache old->new+1 so repeated occurrences of the same frame index avoid
+	// hashing frameKey in t.ids on every stack entry.
+	remap := make([]uint32, len(from))
+	resolve := func(id uint32) uint32 {
+		if int(id) < len(remap) {
+			if mapped := remap[id]; mapped != 0 {
+				return mapped - 1
+			}
+			newID := t.ID(from[id])
+			remap[id] = newID + 1
+			return newID
+		}
+		return t.ID(from[id])
+	}
 	for _, st := range stacks {
 		for i, id := range st.Frames {
-			st.Frames[i] = t.ID(from[id])
+			st.Frames[i] = resolve(id)
 		}
 	}
 	for _, fn := range fns {
-		fn.Frame = t.ID(from[fn.Frame])
+		fn.Frame = resolve(fn.Frame)
 	}
 }
 
@@ -74,9 +88,18 @@ func AppendID(key []byte, id uint32) []byte { return binary.LittleEndian.AppendU
 func IDs(key string) []uint32 {
 	ids := make([]uint32, len(key)/4)
 	for i := range ids {
-		ids[i] = binary.LittleEndian.Uint32([]byte(key[4*i:]))
+		off := 4 * i
+		ids[i] = uint32(key[off]) | uint32(key[off+1])<<8 | uint32(key[off+2])<<16 | uint32(key[off+3])<<24
 	}
 	return ids
+}
+
+// ForEachID calls fn for each frame index in a key AppendID built without
+// allocating a temporary []uint32 slice.
+func ForEachID(key string, fn func(uint32)) {
+	for off := 0; off+4 <= len(key); off += 4 {
+		fn(uint32(key[off]) | uint32(key[off+1])<<8 | uint32(key[off+2])<<16 | uint32(key[off+3])<<24)
+	}
 }
 
 // Check says whether every frame index in stacks, fns and tops (buckets'

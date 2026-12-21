@@ -6,6 +6,7 @@
 package profiler
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"math"
@@ -88,9 +89,11 @@ var (
 	guestCgroupCmdRe = regexp.MustCompile(`/hotbed/([a-zA-Z0-9][a-zA-Z0-9._-]*)(?:/|$)`)
 )
 
+var hotbedCommandEnvPrefix = []byte("HOTBED_COMMAND=")
+
 // ExtractCommandIDFromCgroup extracts the hotbed command ID from /proc/<pid>/cgroup content.
 func ExtractCommandIDFromCgroup(cgroupContent string) string {
-	for _, line := range strings.Split(cgroupContent, "\n") {
+	for line := range strings.SplitSeq(cgroupContent, "\n") {
 		if m := cgroupCmdRe.FindStringSubmatch(line); len(m) == 2 {
 			return m[1]
 		}
@@ -103,9 +106,9 @@ func ExtractCommandIDFromCgroup(cgroupContent string) string {
 
 // ExtractCommandIDFromEnviron extracts HOTBED_COMMAND=<id> from NUL-delimited /proc/<pid>/environ.
 func ExtractCommandIDFromEnviron(environ []byte) string {
-	for _, entry := range strings.Split(string(environ), "\x00") {
-		if v, ok := strings.CutPrefix(entry, "HOTBED_COMMAND="); ok && v != "" {
-			return v
+	for entry := range bytes.SplitSeq(environ, []byte{0}) {
+		if v, ok := bytes.CutPrefix(entry, hotbedCommandEnvPrefix); ok && len(v) > 0 {
+			return string(v)
 		}
 	}
 	return ""
@@ -297,8 +300,13 @@ func (s *Store) Record(sample Sample) {
 	}
 
 	// Look up all frames before interning so rejected stacks never grow
-	// acc.frames or acc.stackList.
-	ids := make([]byte, 0, 4*len(sample.Frames))
+	// acc.frames or acc.stackList. Stack-allocate the scratch buffer for stacks
+	// up to 64 frames deep.
+	var idsScratch [256]byte
+	ids := idsScratch[:0]
+	if need := 4 * len(sample.Frames); need > len(idsScratch) {
+		ids = make([]byte, 0, need)
+	}
 	allKnown := true
 	var leaf uint32
 	for _, fr := range sample.Frames {
@@ -453,7 +461,11 @@ func (s *Store) recordNodeLocked(tsMs, bt int64, sample Sample, leafType string,
 		b.comms[sample.Comm] = true
 	}
 	// Host-wide, a stack is rooted at its process.
-	key := make([]byte, 0, 4*(len(sample.Frames)+1))
+	var keyScratch [256]byte
+	key := keyScratch[:0]
+	if need := 4 * (len(sample.Frames) + 1); need > len(keyScratch) {
+		key = make([]byte, 0, need)
+	}
 	if comm := strings.TrimSpace(sample.Comm); comm != "" && sample.Frames[0].Name != comm {
 		key = flame.AppendID(key, frameID(&s.nodeFrames, ResolvedFrame{Name: comm, FrameType: "process"}))
 	}
@@ -480,20 +492,30 @@ func (s *Store) recordNodeLocked(tsMs, bt int64, sample Sample, leafType string,
 func (s *Store) compactNodeFramesLocked() {
 	old := s.nodeFrames.Frames()
 	var t flame.Table
+	remap := make([]uint32, len(old))
+	resolve := func(id uint32) uint32 {
+		if mapped := remap[id]; mapped != 0 {
+			return mapped - 1
+		}
+		newID := t.ID(old[id])
+		remap[id] = newID + 1
+		return newID
+	}
+	var key []byte
 	for _, b := range s.nodeBuckets {
 		stacks := make(flame.Stacks, len(b.stacks))
 		for k, cnt := range b.stacks {
-			key := make([]byte, 0, len(k.Frames))
-			for _, id := range flame.IDs(k.Frames) {
-				key = flame.AppendID(key, t.ID(old[id]))
-			}
+			key = key[:0]
+			flame.ForEachID(k.Frames, func(id uint32) {
+				key = flame.AppendID(key, resolve(id))
+			})
 			k.Frames = string(key)
 			stacks[k] += cnt
 		}
 		b.stacks = stacks
 		leaves := make(map[uint32]int64, len(b.leafCounts))
 		for id, cnt := range b.leafCounts {
-			leaves[t.ID(old[id])] += cnt
+			leaves[resolve(id)] += cnt
 		}
 		b.leafCounts = leaves
 	}
@@ -923,14 +945,21 @@ func summarize(raw *pb.CommandProfile, req *pb.GetProfileRequest) *pb.CommandPro
 	}
 
 	// Which frames the query and the type filter take, decided once a frame.
-	queried := make([]bool, len(raw.Frames))
-	typed := make([]bool, len(raw.Frames))
-	for i, f := range raw.Frames {
-		queried[i] = q != "" && (strings.Contains(strings.ToLower(flame.Label(f)), q) || strings.Contains(strings.ToLower(f.Module), q))
-		typed[i] = ftFilter != "" && strings.ToLower(f.FrameType) == ftFilter
+	var queried, typed []bool
+	if q != "" {
+		queried = make([]bool, len(raw.Frames))
+		for i, f := range raw.Frames {
+			queried[i] = strings.Contains(strings.ToLower(flame.Label(f)), q) || strings.Contains(strings.ToLower(f.Module), q)
+		}
+	}
+	if ftFilter != "" {
+		typed = make([]bool, len(raw.Frames))
+		for i, f := range raw.Frames {
+			typed[i] = strings.ToLower(f.FrameType) == ftFilter
+		}
 	}
 	anyFrame := func(st *pb.FoldedStack, take []bool) bool {
-		return slices.ContainsFunc(st.Frames, func(id uint32) bool { return take[id] })
+		return slices.ContainsFunc(st.Frames, func(id uint32) bool { return int(id) < len(take) && take[id] })
 	}
 
 	var matchedStacks []indexedStack

@@ -35,27 +35,42 @@ func (s Stacks) Folded() []*pb.FoldedStack {
 // in (its total, a recursive function's counted once a stack) and those it
 // was the leaf of (its self). The zero Functions is empty and ready to use.
 type Functions struct {
-	counts map[uint32]*funcCount
+	byID    map[uint32]int
+	entries []funcEntry
+	gen     uint64
 }
 
-type funcCount struct{ self, total int64 }
+type funcEntry struct {
+	id          uint32
+	self, total int64
+	lastGen     uint64
+}
 
 // Add counts n samples of the stack of frame indexes ids, root first.
 func (f *Functions) Add(ids []uint32, n int64) {
-	if f.counts == nil {
-		f.counts = map[uint32]*funcCount{}
+	if len(ids) == 0 {
+		return
 	}
+	if f.byID == nil {
+		f.byID = make(map[uint32]int, len(ids))
+	}
+	f.gen++
+	gen := f.gen
+	last := len(ids) - 1
 	for i, id := range ids {
-		c := f.counts[id]
-		if c == nil {
-			c = &funcCount{}
-			f.counts[id] = c
+		idx, ok := f.byID[id]
+		if !ok {
+			idx = len(f.entries)
+			f.byID[id] = idx
+			f.entries = append(f.entries, funcEntry{id: id})
 		}
-		if !slices.Contains(ids[:i], id) {
-			c.total += n
+		e := &f.entries[idx]
+		if e.lastGen != gen {
+			e.lastGen = gen
+			e.total += n
 		}
-		if i == len(ids)-1 {
-			c.self += n
+		if i == last {
+			e.self += n
 		}
 	}
 }
@@ -64,12 +79,12 @@ func (f *Functions) Add(ids []uint32, n int64) {
 // most self samples first, then most total, then by name in frames (the
 // table the indexes name) and index.
 func (f *Functions) Top(frames []*pb.ProfileFrame, samples int64) []*pb.ProfileFunction {
-	out := make([]*pb.ProfileFunction, 0, len(f.counts))
-	for id, c := range f.counts {
-		fn := &pb.ProfileFunction{Frame: id, SelfSamples: c.self, TotalSamples: c.total}
+	out := make([]*pb.ProfileFunction, 0, len(f.entries))
+	for _, e := range f.entries {
+		fn := &pb.ProfileFunction{Frame: e.id, SelfSamples: e.self, TotalSamples: e.total}
 		if samples > 0 {
-			fn.SelfPct = 100 * float64(c.self) / float64(samples)
-			fn.TotalPct = 100 * float64(c.total) / float64(samples)
+			fn.SelfPct = 100 * float64(e.self) / float64(samples)
+			fn.TotalPct = 100 * float64(e.total) / float64(samples)
 		}
 		out = append(out, fn)
 	}

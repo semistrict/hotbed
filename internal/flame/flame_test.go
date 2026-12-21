@@ -64,6 +64,16 @@ func TestKeysAndChecks(t *testing.T) {
 	if got := IDs(string(key)); !slices.Equal(got, ids) {
 		t.Fatalf("IDs = %v, want %v", got, ids)
 	}
+	var streamed []uint32
+	ForEachID(string(key), func(id uint32) { streamed = append(streamed, id) })
+	if !slices.Equal(streamed, ids) {
+		t.Fatalf("ForEachID = %v, want %v", streamed, ids)
+	}
+	var empty []uint32
+	ForEachID("", func(id uint32) { empty = append(empty, id) })
+	if len(empty) != 0 {
+		t.Fatalf("ForEachID(\"\") = %v, want empty", empty)
+	}
 
 	frames := []*pb.ProfileFrame{{Name: "a"}, {Name: "b"}}
 	ok := []*pb.FoldedStack{{Frames: []uint32{0, 1}}}
