@@ -1810,3 +1810,57 @@ jobs:
 		t.Fatalf("trace.log =\n%s\nwant:\n%s", got, want)
 	}
 }
+
+func TestExecuteJobBoundsAnnotationsAndSummary(t *testing.T) {
+	t.Parallel()
+	workDir := t.TempDir()
+	wfYAML := `name: Noisy
+jobs:
+  flood:
+    runs-on: ubuntu-latest
+    steps:
+      - name: flood annotations and summary
+        run: |
+          i=0
+          while [ "$i" -lt 120 ]; do
+            printf '::error title=seed-%d::failure message %d\n' "$i" "$i"
+            i=$((i + 1))
+          done
+          # Write ~96 KiB including multi-byte UTF-8 into GITHUB_STEP_SUMMARY.
+          line="✓ seed failure row — 0123456789abcdef0123456789abcdef0123456789abcdef"
+          i=0
+          while [ "$i" -lt 1500 ]; do
+            printf '%s\n' "$line" >> "$GITHUB_STEP_SUMMARY"
+            i=$((i + 1))
+          done
+`
+	var stdout, stderr bytes.Buffer
+	res := ExecuteJob(t.Context(), JobSpec{
+		RunID:        "ci-flood",
+		JobID:        "ci-flood/flood",
+		JobKey:       "flood",
+		Attempt:      1,
+		Event:        "push",
+		WorkflowYAML: wfYAML,
+		WorkDir:      workDir,
+	}, &stdout, &stderr)
+	if res.Conclusion != "success" {
+		t.Fatalf("Conclusion = %q, want success (err=%s)\nstderr:\n%s", res.Conclusion, res.ErrorMsg, stderr.String())
+	}
+	if len(res.Annotations) != maxJobAnnotations+1 {
+		t.Fatalf("len(Annotations) = %d, want %d", len(res.Annotations), maxJobAnnotations+1)
+	}
+	last := res.Annotations[len(res.Annotations)-1]
+	if last.Level != "notice" || last.Title != "annotations truncated" || !strings.Contains(last.Message, "70 additional annotations omitted") {
+		t.Fatalf("unexpected truncation notice annotation: %+v", last)
+	}
+	if len(res.Summary) > maxJobSummaryBytes {
+		t.Fatalf("len(Summary) = %d, want <= %d", len(res.Summary), maxJobSummaryBytes)
+	}
+	if !strings.Contains(res.Summary, "summary truncated from") {
+		t.Fatalf("expected truncation footer in Summary, tail=%q", res.Summary[max(0, len(res.Summary)-160):])
+	}
+	if strings.ContainsRune(strings.ToValidUTF8(res.Summary, "\ufffd"), '\ufffd') {
+		t.Fatalf("Summary contains invalid UTF-8 after truncation")
+	}
+}

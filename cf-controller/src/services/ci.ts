@@ -195,6 +195,204 @@ const MAX_AUTO_CI_VM_MEMORY_FRACTION_DEN = 100n;
 const CI_MEMORY_HISTORY_LIMIT = 5;
 const VM_OOM_KILL_RE = /\b(SIGKILL|OOM|oom-kill|out of memory)\b/i;
 
+// Bounds on persisted and returned CI job diagnostics so noisy runs (e.g.
+// thousands of ::error:: lines or 188 KiB step summaries across a matrix)
+// never bloat ControllerDO SQLite or push GetCIRun past ConnectRPC's 4 MiB
+// default message limit.
+export const MAX_JOB_ANNOTATIONS = 50;
+export const MAX_RUN_DETAIL_ANNOTATIONS = 200;
+export const MAX_ANNOTATION_MESSAGE_BYTES = 2 * 1024;
+export const MAX_ANNOTATION_TITLE_BYTES = 256;
+export const MAX_ANNOTATION_FILE_BYTES = 512;
+export const MAX_JOB_SUMMARY_BYTES = 32 * 1024;
+export const MAX_RUN_DETAIL_TOTAL_SUMMARY_BYTES = 256 * 1024;
+export const MAX_JOB_ERROR_MSG_BYTES = 4 * 1024;
+
+const ciDiagEncoder = new TextEncoder();
+const ciDiagDecoder = new TextDecoder();
+
+export function truncateUtf8Text(text: string, maxBytes: number, suffix = ""): string {
+	if (!text || maxBytes <= 0) return "";
+	// Fast path: UTF-8 encodes each UTF-16 code unit in at most 3 bytes.
+	if (text.length * 3 <= maxBytes) return text;
+	const raw = ciDiagEncoder.encode(text);
+	if (raw.byteLength <= maxBytes) return text;
+	const suffixBytes = suffix ? ciDiagEncoder.encode(suffix) : new Uint8Array(0);
+	if (suffixBytes.byteLength >= maxBytes) {
+		const keep = utf8SafePageLength(suffixBytes, maxBytes, false);
+		return ciDiagDecoder.decode(suffixBytes.subarray(0, keep));
+	}
+	const keep = utf8SafePageLength(raw, maxBytes - suffixBytes.byteLength, false);
+	return `${ciDiagDecoder.decode(raw.subarray(0, keep))}${suffix}`;
+}
+
+export function boundJobSummary(summary: string, maxBytes = MAX_JOB_SUMMARY_BYTES): string {
+	if (!summary || maxBytes <= 0) return "";
+	if (summary.length * 3 <= maxBytes) return summary;
+	const raw = ciDiagEncoder.encode(summary);
+	if (raw.byteLength <= maxBytes) return summary;
+	const suffix = `\n\n… (summary truncated from ${raw.byteLength} B to ${maxBytes} B; inspect the job log for full output)`;
+	return truncateUtf8Text(summary, maxBytes, suffix);
+}
+
+export function boundJobErrorMsg(msg: string): string {
+	return truncateUtf8Text(msg, MAX_JOB_ERROR_MSG_BYTES, "… (truncated)");
+}
+
+function boundStoredAnnotation(a: StoredAnnotation): StoredAnnotation {
+	return {
+		level: a.level ?? "notice",
+		title: truncateUtf8Text(a.title ?? "", MAX_ANNOTATION_TITLE_BYTES, "…"),
+		message: truncateUtf8Text(a.message ?? "", MAX_ANNOTATION_MESSAGE_BYTES, "… (truncated)"),
+		file: truncateUtf8Text(a.file ?? "", MAX_ANNOTATION_FILE_BYTES, "…"),
+		line: Number(a.line ?? 0),
+		col: Number(a.col ?? 0),
+	};
+}
+
+export function boundJobAnnotations(
+	raw: readonly StoredAnnotation[],
+	maxCount = MAX_JOB_ANNOTATIONS,
+): StoredAnnotation[] {
+	if (raw.length === 0) return [];
+	const limit = Math.max(0, maxCount);
+	const out: StoredAnnotation[] = [];
+	const keep = Math.min(raw.length, limit);
+	for (let i = 0; i < keep; i++) {
+		out.push(boundStoredAnnotation(raw[i]!));
+	}
+	if (raw.length > limit) {
+		out.push({
+			level: "notice",
+			title: "annotations truncated",
+			message: `${raw.length - limit} additional annotations omitted (limit ${limit} per job); inspect the job log for full output`,
+			file: "",
+			line: 0,
+			col: 0,
+		});
+	}
+	return out;
+}
+
+function parseJsonObject<T>(raw: string, fallback: T): T {
+	if (!raw) return fallback;
+	try {
+		return JSON.parse(raw) as T;
+	} catch {
+		return fallback;
+	}
+}
+
+export function collectRunDetailAnnotations(
+	jobs: readonly { id: string; annotationsJson: string }[],
+	maxTotal = MAX_RUN_DETAIL_ANNOTATIONS,
+): CIAnnotation[] {
+	const parsed: Array<{ jobId: string; anns: StoredAnnotation[] }> = [];
+	let totalRaw = 0;
+	for (const j of jobs) {
+		const rawAnns = parseJsonObject<StoredAnnotation[]>(j.annotationsJson, []);
+		if (rawAnns.length === 0) continue;
+		parsed.push({ jobId: j.id, anns: rawAnns });
+		totalRaw += rawAnns.length;
+	}
+	if (parsed.length === 0) return [];
+
+	const quotas = new Map<string, number>();
+	if (totalRaw <= maxTotal) {
+		for (const p of parsed) quotas.set(p.jobId, p.anns.length);
+	} else {
+		// Fair water-filling quota so a single noisy job cannot starve other jobs'
+		// annotations in GetCIRun while guaranteeing total <= maxTotal.
+		const byLen = [...parsed].sort((a, b) => a.anns.length - b.anns.length);
+		let remBudget = Math.max(0, maxTotal);
+		for (let i = 0; i < byLen.length; i++) {
+			const entry = byLen[i]!;
+			const remJobs = byLen.length - i;
+			const share = remBudget === 0 ? 0 : Math.max(1, Math.floor(remBudget / remJobs));
+			const take = Math.min(entry.anns.length, Math.min(remBudget, share));
+			quotas.set(entry.jobId, take);
+			remBudget -= take;
+		}
+	}
+
+	const annotations: CIAnnotation[] = [];
+	let omitted = 0;
+	let omittedJobs = 0;
+	for (const p of parsed) {
+		const take = quotas.get(p.jobId) ?? 0;
+		for (let i = 0; i < take; i++) {
+			const b = boundStoredAnnotation(p.anns[i]!);
+			annotations.push(
+				create(CIAnnotationSchema, {
+					jobId: p.jobId,
+					level: b.level ?? "notice",
+					title: b.title ?? "",
+					message: b.message ?? "",
+					file: b.file ?? "",
+					line: Number(b.line ?? 0),
+					col: Number(b.col ?? 0),
+				}),
+			);
+		}
+		if (p.anns.length > take) {
+			omitted += p.anns.length - take;
+			omittedJobs++;
+		}
+	}
+	if (omitted > 0) {
+		annotations.push(
+			create(CIAnnotationSchema, {
+				jobId: "",
+				level: "notice",
+				title: "annotations truncated",
+				message: `${omitted} additional annotations omitted across ${omittedJobs} job(s) (limit ${maxTotal} per run); inspect individual job logs for full output`,
+				file: "",
+				line: 0,
+				col: 0,
+			}),
+		);
+	}
+	return annotations;
+}
+
+export function boundRunDetailSummaries(
+	jobs: readonly { id: string; summary: string }[],
+	maxTotalBytes = MAX_RUN_DETAIL_TOTAL_SUMMARY_BYTES,
+	maxPerJobBytes = MAX_JOB_SUMMARY_BYTES,
+): Map<string, string> {
+	const out = new Map<string, string>();
+	const entries: Array<{ id: string; summary: string; bytes: number }> = [];
+	for (const j of jobs) {
+		if (!j.summary) continue;
+		entries.push({
+			id: j.id,
+			summary: j.summary,
+			bytes: ciDiagEncoder.encode(j.summary).byteLength,
+		});
+	}
+	if (entries.length === 0) return out;
+	entries.sort((a, b) => a.bytes - b.bytes);
+	let remBudget = Math.max(0, maxTotalBytes);
+	for (let i = 0; i < entries.length; i++) {
+		const entry = entries[i]!;
+		const remJobs = entries.length - i;
+		const cap = Math.min(maxPerJobBytes, Math.floor(remBudget / remJobs));
+		if (cap <= 0) {
+			out.set(entry.id, "");
+			continue;
+		}
+		if (entry.bytes <= cap) {
+			out.set(entry.id, entry.summary);
+			remBudget -= entry.bytes;
+		} else {
+			const bounded = boundJobSummary(entry.summary, cap);
+			out.set(entry.id, bounded);
+			remBudget = Math.max(0, remBudget - ciDiagEncoder.encode(bounded).byteLength);
+		}
+	}
+	return out;
+}
+
 export interface GitHubWebhookDeliveryInput {
 	event: string;
 	deliveryId: string;
@@ -1353,15 +1551,6 @@ export function createCIService(
 		});
 	}
 
-	function parseJsonObject<T>(raw: string, fallback: T): T {
-		if (!raw) return fallback;
-		try {
-			return JSON.parse(raw) as T;
-		} catch {
-			return fallback;
-		}
-	}
-
 	async function buildNeedsPayload(
 		runId: string,
 		needs: string[],
@@ -2355,20 +2544,22 @@ export function createCIService(
 				logExpiresAt: archived.expiresAt || job.logExpiresAt,
 				endedAt,
 				durationMs,
-				errorMsg: retired
-					? finished.reason
-					: lostMidJob
-						? `infrastructure error, not the job's: ${lostMidJob.message} while the job ran`
-						: archived.envelope?.error_msg || finished.reason || "",
+				errorMsg: boundJobErrorMsg(
+					retired
+						? finished.reason
+						: lostMidJob
+							? `infrastructure error, not the job's: ${lostMidJob.message} while the job ran`
+							: archived.envelope?.error_msg || finished.reason || "",
+				),
 			};
 			if (archived.envelope?.steps) {
 				patch.stepsJson = JSON.stringify(archived.envelope.steps);
 			}
 			if (archived.envelope?.annotations) {
-				patch.annotationsJson = JSON.stringify(archived.envelope.annotations);
+				patch.annotationsJson = JSON.stringify(boundJobAnnotations(archived.envelope.annotations));
 			}
 			if (archived.envelope?.summary) {
-				patch.summary = archived.envelope.summary;
+				patch.summary = boundJobSummary(archived.envelope.summary);
 			}
 			const group = mergeGroup(job);
 			if (group) {
@@ -3329,7 +3520,7 @@ export function createCIService(
 		});
 	}
 
-	function toProtoJob(row: CIJobRow, estimatedDurationMs = 0): CIJob {
+	function toProtoJob(row: CIJobRow, estimatedDurationMs = 0, summaryOverride?: string): CIJob {
 		const needs = parseJsonObject<string[]>(row.needsJson, []);
 		const rawMatrix = parseJsonObject<Record<string, unknown>>(row.matrixJson, {});
 		const matrix: Record<string, string> = {};
@@ -3373,7 +3564,7 @@ export function createCIService(
 			nodeId: row.nodeId,
 			outputs,
 			steps,
-			summary: row.summary,
+			summary: summaryOverride !== undefined ? summaryOverride : boundJobSummary(row.summary),
 			logObjectKey: row.logObjectKey,
 			logBytesRaw: BigInt(row.logBytesRaw),
 			logExpiresAt: BigInt(row.logExpiresAt),
@@ -3381,7 +3572,7 @@ export function createCIService(
 			startedAt: BigInt(row.startedAt),
 			endedAt: BigInt(row.endedAt),
 			durationMs: BigInt(row.durationMs),
-			errorMsg: row.errorMsg,
+			errorMsg: boundJobErrorMsg(row.errorMsg),
 			estimatedDurationMs: BigInt(estimatedDurationMs),
 			githubCheckRunId: row.githubCheckRunId,
 			specHash: row.specHash,
@@ -3415,24 +3606,11 @@ export function createCIService(
 		const run = ctrl.store.ci.getRun(runId);
 		const jobs = ctrl.store.ci.listJobs(runId);
 		const blobs = ctrl.store.ci.listRunBlobs(runId);
-		const annotations: CIAnnotation[] = [];
+		const annotations = collectRunDetailAnnotations(jobs);
+		const boundedSummaries = boundRunDetailSummaries(jobs);
 		let totalWorkMs = 0;
 		for (const j of jobs) {
 			totalWorkMs += j.durationMs;
-			const rawAnns = parseJsonObject<StoredAnnotation[]>(j.annotationsJson, []);
-			for (const a of rawAnns) {
-				annotations.push(
-					create(CIAnnotationSchema, {
-						jobId: j.id,
-						level: a.level ?? "notice",
-						title: a.title ?? "",
-						message: a.message ?? "",
-						file: a.file ?? "",
-						line: Number(a.line ?? 0),
-						col: Number(a.col ?? 0),
-					}),
-				);
-			}
 		}
 		const crit = computeCriticalPath(
 			jobs.map((j) => ({
@@ -3495,7 +3673,9 @@ export function createCIService(
 				estimatedDurationMs: timing.estimatedTotalMs || workflowMedianMs,
 				counts,
 			}),
-			jobs: jobs.map((j) => toProtoJob(j, timing.jobEstimatedMs.get(j.id) ?? 0)),
+			jobs: jobs.map((j) =>
+				toProtoJob(j, timing.jobEstimatedMs.get(j.id) ?? 0, boundedSummaries.get(j.id) ?? ""),
+			),
 			annotations,
 			blobs: blobs.map(toProtoBlob),
 			perf,
@@ -5604,17 +5784,19 @@ export function createCIService(
 					})),
 				),
 				annotationsJson: JSON.stringify(
-					req.annotations.map((a) => ({
-						level: a.level,
-						title: a.title,
-						message: a.message,
-						file: a.file,
-						line: a.line,
-						col: a.col,
-					})),
+					boundJobAnnotations(
+						req.annotations.map((a) => ({
+							level: a.level,
+							title: a.title,
+							message: a.message,
+							file: a.file,
+							line: a.line,
+							col: a.col,
+						})),
+					),
 				),
-				summary: req.summary,
-				errorMsg: req.errorMsg,
+				summary: boundJobSummary(req.summary),
+				errorMsg: boundJobErrorMsg(req.errorMsg),
 			});
 			return create(ReportCIJobResultResponseSchema, {});
 		},

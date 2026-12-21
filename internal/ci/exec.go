@@ -20,6 +20,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	pb "github.com/semistrict/hotbed/internal/gen/hotbed/v1"
 	"go.yaml.in/yaml/v3"
@@ -37,6 +38,42 @@ const ResultMarkerPrefix = "::hotbed-ci-result::"
 // defaultJobTimeoutMinutes matches GitHub Actions' default job timeout (6 hours)
 // when a job omits `timeout-minutes` (board #16150).
 const defaultJobTimeoutMinutes = 360
+
+// Bounds on job diagnostics emitted into ::hotbed-ci-result:: so noisy jobs
+// (e.g. thousands of ::error:: lines or large GITHUB_STEP_SUMMARY dumps) stay
+// small in CommandDO logs, ControllerDO SQLite, and GetCIRun responses.
+const (
+	maxJobAnnotations         = 50
+	maxAnnotationMessageBytes = 2 * 1024
+	maxAnnotationTitleBytes   = 256
+	maxAnnotationFileBytes    = 512
+	maxJobSummaryBytes        = 32 * 1024
+	maxJobErrorMsgBytes       = 4 * 1024
+)
+
+func truncateUTF8Bytes(s string, maxBytes int, suffix string) string {
+	if maxBytes <= 0 || s == "" {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	if len(suffix) >= maxBytes {
+		return cutUTF8Prefix(suffix, maxBytes)
+	}
+	return cutUTF8Prefix(s, maxBytes-len(suffix)) + suffix
+}
+
+func cutUTF8Prefix(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
 
 // jobTimeoutUnit is overridden only in unit tests so job timeout enforcement
 // can be verified without waiting real minutes.
@@ -210,11 +247,14 @@ type jobRunner struct {
 	evalCtx     *EvalContext
 	jobEnv      map[string]string
 	extraPath   []string
-	stepStates  map[string]string
-	stepsData   map[string]any
-	anns        []Annotation
-	summaryBuf  strings.Builder
-	postHooks      []func(context.Context) error
+	stepStates        map[string]string
+	stepsData         map[string]any
+	anns              []Annotation
+	droppedAnns       int
+	summaryBuf        strings.Builder
+	summaryTotalBytes int64
+	summaryTruncated  bool
+	postHooks         []func(context.Context) error
 	jobStatus      string
 	resolvedSHA    string
 	cloneActionRef func(ctx context.Context, url, ref, dest string) error
@@ -487,9 +527,92 @@ func ExecuteJob(ctx context.Context, spec JobSpec, stdout, stderr io.Writer) Job
 	res.Conclusion = jr.jobStatus
 	res.SHA = jr.resolvedSHA
 	res.Steps = stepResults
-	res.Annotations = jr.anns
-	res.Summary = jr.summaryBuf.String()
+	res.Annotations = jr.finalAnnotations()
+	res.Summary = jr.finalSummary()
+	res.ErrorMsg = truncateUTF8Bytes(res.ErrorMsg, maxJobErrorMsgBytes, "… (truncated)")
 	return res
+}
+
+func (jr *jobRunner) addAnnotation(a Annotation) {
+	if len(jr.anns) >= maxJobAnnotations {
+		jr.droppedAnns++
+		return
+	}
+	a.Title = truncateUTF8Bytes(a.Title, maxAnnotationTitleBytes, "…")
+	a.File = truncateUTF8Bytes(a.File, maxAnnotationFileBytes, "…")
+	a.Message = truncateUTF8Bytes(a.Message, maxAnnotationMessageBytes, "… (truncated)")
+	jr.anns = append(jr.anns, a)
+}
+
+func (jr *jobRunner) finalAnnotations() []Annotation {
+	if jr.droppedAnns == 0 {
+		return jr.anns
+	}
+	out := make([]Annotation, len(jr.anns), len(jr.anns)+1)
+	copy(out, jr.anns)
+	out = append(out, Annotation{
+		Level:   "notice",
+		Title:   "annotations truncated",
+		Message: fmt.Sprintf("%d additional annotations omitted (limit %d per job); inspect the job log for full output", jr.droppedAnns, maxJobAnnotations),
+	})
+	return out
+}
+
+func (jr *jobRunner) appendSummaryFile(path string) {
+	fi, err := os.Stat(path)
+	if err != nil || fi.Size() <= 0 {
+		return
+	}
+	if jr.summaryTotalBytes > 0 {
+		jr.summaryTotalBytes++ // separator newline between step summaries
+	}
+	jr.summaryTotalBytes += fi.Size()
+
+	rem := maxJobSummaryBytes - jr.summaryBuf.Len()
+	if rem <= 0 {
+		jr.summaryTruncated = true
+		return
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+
+	needSep := jr.summaryBuf.Len() > 0
+	if needSep {
+		if rem <= 1 {
+			jr.summaryTruncated = true
+			return
+		}
+		jr.summaryBuf.WriteByte('\n')
+		rem--
+	}
+	buf, err := io.ReadAll(io.LimitReader(f, int64(rem)+1))
+	if err != nil || len(buf) == 0 {
+		return
+	}
+	if len(buf) > rem {
+		jr.summaryTruncated = true
+		jr.summaryBuf.Write(buf[:rem])
+	} else {
+		jr.summaryBuf.Write(buf)
+	}
+}
+
+func (jr *jobRunner) finalSummary() string {
+	if jr.summaryBuf.Len() == 0 {
+		return ""
+	}
+	s := jr.summaryBuf.String()
+	if !jr.summaryTruncated {
+		return s + "\n"
+	}
+	suffix := fmt.Sprintf("\n\n… (summary truncated from %d B to %d B; inspect the job log for full output)", jr.summaryTotalBytes, maxJobSummaryBytes)
+	if len(suffix) >= maxJobSummaryBytes {
+		return cutUTF8Prefix(suffix, maxJobSummaryBytes)
+	}
+	return cutUTF8Prefix(s, maxJobSummaryBytes-len(suffix)) + suffix
 }
 
 func (jr *jobRunner) runStep(ctx context.Context, idx int, step *Step) StepResult {
@@ -622,10 +745,7 @@ func (jr *jobRunner) runStep(ctx context.Context, idx int, step *Step) StepResul
 			jr.stepStates[k] = v
 		}
 	}
-	if sumBytes, err := os.ReadFile(sf.SummaryFile); err == nil && len(sumBytes) > 0 {
-		jr.summaryBuf.Write(sumBytes)
-		jr.summaryBuf.WriteByte('\n')
-	}
+	jr.appendSummaryFile(sf.SummaryFile)
 
 	outcome := "success"
 	conclusion := "success"
@@ -684,7 +804,7 @@ func (jr *jobRunner) tryBuiltin(ctx context.Context, uses string, with, stepEnv,
 			matched, isExact, rerr := jr.restoreCache(ctx, key, restoreKeys, paths)
 			if rerr != nil {
 				msg := fmt.Sprintf("cache restore failed for %q: %v", key, rerr)
-				jr.anns = append(jr.anns, Annotation{Level: "warning", Message: msg})
+				jr.addAnnotation(Annotation{Level: "warning", Message: msg})
 				jr.printf("[hotbed/ci/cache] WARNING: %s\n", msg)
 				jr.printf("::warning::%s\n", msg)
 				outputs["cache-hit"] = "false"
@@ -715,7 +835,7 @@ func (jr *jobRunner) tryBuiltin(ctx context.Context, uses string, with, stepEnv,
 							return nil
 						}
 						msg := fmt.Sprintf("cache save failed for %q: %v", k, serr)
-						jr.anns = append(jr.anns, Annotation{Level: "warning", Message: msg})
+						jr.addAnnotation(Annotation{Level: "warning", Message: msg})
 						jr.printf("[hotbed/ci/cache] WARNING: %s\n", msg)
 						jr.printf("::warning::%s\n", msg)
 					}
@@ -743,7 +863,7 @@ func (jr *jobRunner) tryBuiltin(ctx context.Context, uses string, with, stepEnv,
 				jr.printf("[hotbed/ci/artifact] no files found for %q (if-no-files-found=ignore); skipping upload\n", artName)
 				return true, nil
 			default:
-				jr.anns = append(jr.anns, Annotation{Level: "warning", Message: msg})
+				jr.addAnnotation(Annotation{Level: "warning", Message: msg})
 				jr.printf("::warning::%s\n", msg)
 				return true, nil
 			}
@@ -1994,7 +2114,7 @@ func (jr *jobRunner) runCmd(ctx context.Context, cmd *exec.Cmd, env, stepOutputs
 						stepOutputs[n] = wc.Message
 					}
 				case "error", "warning", "notice":
-					jr.anns = append(jr.anns, Annotation{
+					jr.addAnnotation(Annotation{
 						Level:   wc.Name,
 						Title:   wc.Params["title"],
 						Message: jr.masker.Mask(wc.Message),

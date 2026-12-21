@@ -1,7 +1,7 @@
 import type { ControllerEnv } from "../src/controller-do.ts";
 import type { ControllerStore } from "../src/store/index.ts";
 import { env, runInDurableObject, SELF } from "cloudflare:test";
-import { create, fromJsonString } from "@bufbuild/protobuf";
+import { create, fromJsonString, toBinary } from "@bufbuild/protobuf";
 import {
 	createClient,
 	createContextValues,
@@ -23,16 +23,31 @@ import type { ControllerContext } from "../src/context.ts";
 import { ErrorCode, HotbedError } from "../src/errors.ts";
 import {
 	CancelCIRunRequestSchema,
+	CIAnnotationSchema,
 	CIMergeSpecSchema,
+	CIRunDetailSchema,
 	GetCILogRequestSchema,
+	GetCIRunRequestSchema,
 	CommandState,
 	CIRerunMode,
 	CIService,
 	ClusterService,
+	ReportCIJobResultRequestSchema,
 	RerunCINodesRequestSchema,
 	StartCIRunRequestSchema,
 } from "../src/gen/hotbed/v1/hotbed_pb.ts";
-import { createCIService } from "../src/services/ci.ts";
+import {
+	MAX_JOB_ANNOTATIONS,
+	MAX_JOB_ERROR_MSG_BYTES,
+	MAX_JOB_SUMMARY_BYTES,
+	MAX_RUN_DETAIL_ANNOTATIONS,
+	MAX_RUN_DETAIL_TOTAL_SUMMARY_BYTES,
+	boundJobAnnotations,
+	boundJobSummary,
+	boundRunDetailSummaries,
+	collectRunDetailAnnotations,
+	createCIService,
+} from "../src/services/ci.ts";
 import type { WorkspaceHelpers } from "../src/services/workspaces.ts";
 import type {
 	CIBlobRow,
@@ -2642,5 +2657,141 @@ jobs:
 			[],
 		);
 		expect(h.launched).toHaveLength(0);
+	});
+
+	it("bounds CI annotations, summaries, and error messages on write and in GetCIRun so large runs stay well under ConnectRPC 4 MiB", async () => {
+		const h = makeInMemoryCIHarness();
+		const matrixJobs = Array.from({ length: 15 }, (_, i) => `leg-${i}`);
+		const started = await h.impl.startCIRun(
+			create(StartCIRunRequestSchema, {
+				project: "demo",
+				repo: "demo",
+				sha: "b".repeat(40),
+				fresh: true,
+				workflowYaml: `
+name: Nightly
+on: schedule
+jobs:
+  soak:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        leg: [${matrixJobs.join(", ")}]
+    steps:
+      - run: echo soak
+`,
+			}),
+			makeFakeHandlerCtx(),
+		);
+		const runId = started.id!;
+
+		// 1. Write path (reportCIJobResult) caps annotations, summary, and errorMsg before storing.
+		const targetJob = [...h.jobs.values()].find((j) => j.runId === runId)!;
+		const manyAnns = Array.from({ length: 120 }, (_, i) =>
+			create(CIAnnotationSchema, {
+				level: "error",
+				title: "madsim: a new failure",
+				message: `seed ${i}: ${"x".repeat(300)}`,
+			}),
+		);
+		await h.impl.reportCIJobResult(
+			create(ReportCIJobResultRequestSchema, {
+				runId,
+				jobId: targetJob.id,
+				attempt: targetJob.attempt,
+				annotations: manyAnns,
+				summary: "S".repeat(120 * 1024),
+				errorMsg: "E".repeat(12 * 1024),
+			}),
+			makeFakeHandlerCtx(),
+		);
+		const stored = h.jobs.get(targetJob.id)!;
+		const storedAnns = JSON.parse(stored.annotationsJson) as Array<{
+			level: string;
+			title: string;
+		}>;
+		expect(storedAnns).toHaveLength(MAX_JOB_ANNOTATIONS + 1);
+		expect(storedAnns.at(-1)?.title).toBe("annotations truncated");
+		expect(new TextEncoder().encode(stored.summary).byteLength).toBeLessThanOrEqual(
+			MAX_JOB_SUMMARY_BYTES,
+		);
+		expect(stored.summary).toContain("summary truncated");
+		expect(new TextEncoder().encode(stored.errorMsg).byteLength).toBeLessThanOrEqual(
+			MAX_JOB_ERROR_MSG_BYTES,
+		);
+
+		// 2. Read path (getCIRun) also bounds pre-existing bloated rows (e.g. 15 legs x 1,000 annotations
+		//    x 188 KiB summaries ~= 7 MiB raw, matching live ci-9d8378b1) cleanly under 1 MiB.
+		const enc = new TextEncoder();
+		const bigAnns = JSON.stringify(
+			Array.from({ length: 1000 }, (_, i) => ({
+				level: "error",
+				title: "madsim: a new failure",
+				message: `seed ${i}: ephemeral_promotion_seeds_part_cache_for_subsequent_forks`,
+			})),
+		);
+		const bigSummary = "# Failure table\n" + "| seed | failure |\n".repeat(10_000);
+		for (const j of h.jobs.values()) {
+			if (j.runId !== runId) continue;
+			j.annotationsJson = bigAnns;
+			j.summary = bigSummary;
+		}
+
+		const detail = create(
+			CIRunDetailSchema,
+			await h.impl.getCIRun(create(GetCIRunRequestSchema, { runId }), makeFakeHandlerCtx()),
+		);
+		// Every leg gets fair representation, total annotations stay at MAX_RUN_DETAIL_ANNOTATIONS + 1 notice.
+		expect(detail.annotations).toHaveLength(MAX_RUN_DETAIL_ANNOTATIONS + 1);
+		expect(detail.annotations.at(-1)?.title).toBe("annotations truncated");
+		const jobsRepresented = new Set(
+			detail.annotations.filter((a) => a.jobId !== "").map((a) => a.jobId),
+		);
+		expect(jobsRepresented.size).toBe(15);
+
+		// Total summary bytes across all jobs stay within MAX_RUN_DETAIL_TOTAL_SUMMARY_BYTES.
+		const totalSummaryBytes = detail.jobs.reduce(
+			(acc, j) => acc + enc.encode(j.summary).byteLength,
+			0,
+		);
+		expect(totalSummaryBytes).toBeLessThanOrEqual(MAX_RUN_DETAIL_TOTAL_SUMMARY_BYTES);
+		for (const j of detail.jobs) {
+			expect(j.summary).toContain("summary truncated");
+		}
+
+		// Serialized protobuf stays far below ConnectRPC's 4 MiB default limit.
+		const wireBytes = toBinary(CIRunDetailSchema, detail).byteLength;
+		expect(wireBytes).toBeLessThan(1024 * 1024);
+
+		// 3. Water-filling helper preserves small summaries intact while trimming huge ones.
+		const mixedSummaries = boundRunDetailSummaries(
+			[
+				{ id: "small", summary: "ok" },
+				{ id: "huge", summary: "H".repeat(200 * 1024) },
+			],
+			40 * 1024,
+			32 * 1024,
+		);
+		expect(mixedSummaries.get("small")).toBe("ok");
+		expect(enc.encode(mixedSummaries.get("huge")!).byteLength).toBeLessThanOrEqual(32 * 1024);
+
+		// 4. Direct helper sanity checks.
+		expect(boundJobAnnotations([{ level: "error", message: "ok" }])).toHaveLength(1);
+		expect(boundJobSummary("short summary")).toBe("short summary");
+		const fairAnns = collectRunDetailAnnotations(
+			[
+				{ id: "j1", annotationsJson: JSON.stringify([{ level: "error", message: "only one" }]) },
+				{
+					id: "j2",
+					annotationsJson: JSON.stringify(
+						Array.from({ length: 10 }, (_, i) => ({ level: "error", message: `m${i}` })),
+					),
+				},
+			],
+			5,
+		);
+		expect(fairAnns.filter((a) => a.jobId === "j1")).toHaveLength(1);
+		expect(fairAnns.filter((a) => a.jobId === "j2")).toHaveLength(4);
+		expect(fairAnns.at(-1)?.title).toBe("annotations truncated");
 	});
 });

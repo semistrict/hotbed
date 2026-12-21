@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"regexp"
 	"strings"
 	"testing"
@@ -464,5 +465,20 @@ func TestFormatCIReportsHumanReadable(t *testing.T) {
 	}
 	if strings.Index(out, "ci-1/changes") > strings.Index(out, "ci-1/test") {
 		t.Errorf("ci show should order jobs by layer (changes before test):\n%s", out)
+	}
+
+	manyAnns := make([]*pb.CIAnnotation, 65)
+	for i := range manyAnns {
+		manyAnns[i] = &pb.CIAnnotation{Level: "error", Message: fmt.Sprintf("err %d", i)}
+	}
+	bigOut := formatCIRunDetailReport(&pb.CIRunDetail{
+		Run:         detailResp.Run,
+		Annotations: manyAnns,
+	})
+	if !strings.Contains(bigOut, "Annotations (65):") || !strings.Contains(bigOut, "... and 15 more annotations (use --json to inspect all)") {
+		t.Errorf("ci show should cap terminal annotations output, got:\n%s", bigOut)
+	}
+	if strings.Contains(bigOut, "err 55") {
+		t.Errorf("ci show printed annotation past terminal cap:\n%s", bigOut)
 	}
 }

@@ -396,8 +396,13 @@ func formatCIRunDetailReport(detail *pb.CIRunDetail) string {
 	}
 
 	if len(detail.Annotations) > 0 {
+		const maxCLIAnnotations = 50
 		fmt.Fprintf(&b, "\nAnnotations (%d):\n", len(detail.Annotations))
-		for _, a := range detail.Annotations {
+		shown := detail.Annotations
+		if len(shown) > maxCLIAnnotations {
+			shown = shown[:maxCLIAnnotations]
+		}
+		for _, a := range shown {
 			loc := a.File
 			if loc != "" && a.Line > 0 {
 				loc = fmt.Sprintf("%s:%d", loc, a.Line)
@@ -407,6 +412,9 @@ func formatCIRunDetailReport(detail *pb.CIRunDetail) string {
 			} else {
 				fmt.Fprintf(&b, "  [%s] %s\n", a.Level, apicmd.Short(100, a.Message))
 			}
+		}
+		if len(detail.Annotations) > maxCLIAnnotations {
+			fmt.Fprintf(&b, "  ... and %d more annotations (use --json to inspect all)\n", len(detail.Annotations)-maxCLIAnnotations)
 		}
 	}
 
