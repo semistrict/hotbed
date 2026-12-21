@@ -2568,3 +2568,114 @@ func TestAutoPromoteSameCommitRequiresLargerDeltaWithinHour(t *testing.T) {
 		return !wsNewCommit.promoteChecking && wsNewCommit.capturePending && wsNewCommit.captureEphemeral
 	})
 }
+
+// Regression test: an explicit CaptureBase workspace whose BaseKey/ScratchEpoch/steps
+// became stale relative to the project's held base must NOT latch capturePending or
+// kill its warm VM on every command exit 0 (only to skip capture 1ms later).
+func TestStaleCaptureBaseKeepsWarmVMAlive(t *testing.T) {
+	ctx := t.Context()
+	now := time.Unix(1_797_890_000, 0)
+	capi := newStrictVMCladefsClient()
+	fl := newFakeVMLauncher()
+	vmb, _ := newTestVMBackend(t, capi, fl)
+	dir := t.TempDir()
+	sys := fake.NewSystem()
+	eng, err := NewEngine(ctx, EngineConfig{
+		Dir:     dir,
+		Host:    "ubu1",
+		NodeID:  "node-1",
+		Store:   &fake.Store{Root: filepath.Join(dir, "volumes")},
+		System:  sys,
+		Units:   &fake.Units{},
+		VM:      vmb,
+		Runtime: vmb.Runtime(),
+		Now:     func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	t.Cleanup(func() { eng.Close() })
+
+	curKey := vmb.baseKeyFor(eng.cfg.BaseSpec)
+	vmb.heldBases().hold("d7", &projectBase{
+		BaseID:       "d7-vm-cap-held",
+		Ref:          cladefs.CellRef{Tenant: vmb.tenantID(), Cell: 800, Version: 1},
+		BaseKey:      curKey,
+		ScratchEpoch: 3,
+		StepHashes:   map[string]string{"deps": "h1"},
+		CapturedAt:   now.Add(-5 * time.Minute).UnixMilli(),
+	}, false, false)
+
+	makeWarmCaptureWS := func(id, baseKey string, epoch int64, stepHashes map[string]string, baseRequiresSteps bool) *workspace {
+		w := &workspace{
+			vmUsed:            true,
+			baseRequiresSteps: baseRequiresSteps,
+			rec: &pb.WorkspaceRecord{
+				BaseKey:      baseKey,
+				ScratchEpoch: epoch,
+				StepHashes:   stepHashes,
+				CaptureBase:  true,
+				Workspace: &pb.Workspace{
+					Id:           id,
+					Project:      "d7",
+					Runtime:      runtime.KindVM,
+					State:        idle,
+					CaptureBase:  true,
+					LastActiveAt: now.UnixMilli(),
+					CladefsCell:  &pb.CladefsCell{Tenant: vmb.tenantID(), Cell: 801, Version: 1},
+				},
+			},
+		}
+		eng.workspaces[id] = w
+		return w
+	}
+
+	eng.mu.Lock()
+	defer eng.mu.Unlock()
+	eng.lastMem.Total = 64 << 30
+	eng.lastMem.Available = 56 << 30
+
+	// 1. Stale BaseKey (matches live ubu1 pyewfa7e bug): scheduleExplicitCaptureLocked
+	// must NOT latch capturePending and warmDenyReasonLocked must keep the VM warm.
+	staleKeyWS := makeWarmCaptureWS("ws-stale-key", "baseimg-old", 3, map[string]string{"deps": "h1"}, false)
+	eng.scheduleExplicitCaptureLocked(staleKeyWS)
+	if staleKeyWS.capturePending {
+		t.Fatal("stale BaseKey workspace latched capturePending")
+	}
+	if deny := eng.warmDenyReasonLocked(staleKeyWS); deny != "" {
+		t.Fatalf("warmDenyReasonLocked(staleKeyWS) = %q, want empty (keep warm VM)", deny)
+	}
+	// Even if capturePending was already armed before the newer held base arrived,
+	// warmDenyReasonLocked must ignore it and maybeStartCaptureLocked must clear it
+	// while the VM is still warm.
+	staleKeyWS.capturePending = true
+	if deny := eng.warmDenyReasonLocked(staleKeyWS); deny != "" {
+		t.Fatalf("warmDenyReasonLocked(staleKeyWS with latched capturePending) = %q, want empty", deny)
+	}
+	eng.maybeStartCaptureLocked(staleKeyWS)
+	if staleKeyWS.capturePending {
+		t.Fatal("maybeStartCaptureLocked did not clear stale capturePending while VM warm")
+	}
+
+	// 2. Unstepped CaptureBase workspace when project requires steps: must clear
+	// CaptureBase without latching capturePending or killing its warm VM.
+	unsteppedWS := makeWarmCaptureWS("ws-unstepped", curKey, 3, nil, true)
+	eng.scheduleExplicitCaptureLocked(unsteppedWS)
+	if unsteppedWS.capturePending || unsteppedWS.rec.CaptureBase {
+		t.Fatalf("unstepped workspace capturePending=%v CaptureBase=%v, want both false", unsteppedWS.capturePending, unsteppedWS.rec.CaptureBase)
+	}
+	if deny := eng.warmDenyReasonLocked(unsteppedWS); deny != "" {
+		t.Fatalf("warmDenyReasonLocked(unsteppedWS) = %q, want empty", deny)
+	}
+
+	// 3. Eligible CaptureBase workspace: MUST still latch capturePending and ask
+	// the warm VM to retire promptly so the requested base captures.
+	freshWS := makeWarmCaptureWS("ws-fresh", curKey, 3, map[string]string{"deps": "h1"}, false)
+	eng.scheduleExplicitCaptureLocked(freshWS)
+	if !freshWS.capturePending {
+		t.Fatal("eligible CaptureBase workspace did not latch capturePending")
+	}
+	if deny := eng.warmDenyReasonLocked(freshWS); deny != "capture pending" {
+		t.Fatalf("warmDenyReasonLocked(freshWS) = %q, want %q", deny, "capture pending")
+	}
+}

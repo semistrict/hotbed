@@ -2071,6 +2071,44 @@ func (e *Engine) autoCaptureStaleReasonLocked(w *workspace, b cladefsBackend, ex
 	return ""
 }
 
+// autoCaptureIneligibleReasonLocked reports why w cannot currently be
+// auto-captured as its project's shared warm base ("" when eligible).
+// Call with e.mu held.
+func (e *Engine) autoCaptureIneligibleReasonLocked(w *workspace, b cladefsBackend, explicitCapture bool) string {
+	if w.baseRequiresSteps && len(w.rec.StepHashes) == 0 {
+		return "base_requires_steps"
+	}
+	if w.captureEphemeral && !explicitCapture && workDiskTooFullForAutoCapture(w.workDiskTotalBytes, w.workDiskAvailBytes) {
+		return "work_disk_too_full"
+	}
+	return e.autoCaptureStaleReasonLocked(w, b, explicitCapture)
+}
+
+// scheduleExplicitCaptureLocked arms capturePending for an explicit CaptureBase
+// workspace after a successful non-server command, skipping (without killing a
+// warm VM) when the workspace is already ineligible for project-base capture
+// (e.g. its BaseKey or ScratchEpoch is behind the project's held base).
+// Call with e.mu held.
+func (e *Engine) scheduleExplicitCaptureLocked(w *workspace) {
+	b := e.cladefs()
+	if b == nil || w == nil || !w.rec.CaptureBase || w.rec.NoCapture || w.ws().Runtime != b.Kind() {
+		return
+	}
+	if reason := e.autoCaptureIneligibleReasonLocked(w, b, true); reason != "" {
+		if reason == "base_requires_steps" {
+			w.rec.CaptureBase = false
+			w.ws().CaptureBase = false
+		}
+		w.capturePending = false
+		w.captureEphemeral = false
+		slog.Debug("skipping auto-capture: workspace ineligible for project base",
+			"workspace", w.ws().Id, "project", w.ws().Project, "reason", reason)
+		return
+	}
+	w.capturePending = true
+	e.maybeStartCaptureLocked(w)
+}
+
 // maybePromoteCaptureLocked checks whether a routine ephemeral workspace w has
 // written substantial build/cache data (>= autoPromoteMinOwnBytes) and, if so,
 // schedules it for automatic retroactive promotion and capture as its project's
@@ -2177,6 +2215,18 @@ func (e *Engine) maybeStartCaptureLocked(w *workspace) {
 		return
 	}
 	if (!w.rec.CaptureBase && !w.captureEphemeral) || w.rec.NoCapture || (ws.Throwaway && !w.rec.CaptureBase) || ws.Runtime != b.Kind() {
+		w.capturePending = false
+		w.captureEphemeral = false
+		return
+	}
+	// Clear pending capture before waiting for a warm VM to retire if the
+	// workspace has already become ineligible (e.g. a newer held base landed
+	// while the VM stayed warm), so we never stop a warm VM only to skip capture.
+	if reason := e.autoCaptureIneligibleReasonLocked(w, b, w.rec.CaptureBase); reason != "" {
+		if reason == "base_requires_steps" {
+			w.rec.CaptureBase = false
+			w.ws().CaptureBase = false
+		}
 		w.capturePending = false
 		w.captureEphemeral = false
 		return

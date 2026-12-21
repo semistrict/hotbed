@@ -267,10 +267,16 @@ func (e *Engine) warmDenyReasonLocked(w *workspace) string {
 	// while the user iterates (pre-copying sealed extents to R2 in the
 	// background via PrepareEphemeralPromotion) and captures once the VM
 	// retires on idle TTL or host RAM pressure.
+	capturePending := w.capturePending
+	if capturePending {
+		if b := e.cladefs(); b != nil && e.autoCaptureIneligibleReasonLocked(w, b, w.rec.CaptureBase) != "" {
+			capturePending = false
+		}
+	}
 	if w.vmMeasured {
 		return "measurement"
 	}
-	if w.capturePending && !w.captureEphemeral {
+	if capturePending && !w.captureEphemeral {
 		return "capture pending"
 	}
 	if w.capturing {
@@ -286,14 +292,14 @@ func (e *Engine) warmDenyReasonLocked(w *workspace) string {
 		return why
 	}
 	idleTTL := warmVMIdleTTL
-	if w.capturePending && w.captureEphemeral {
+	if capturePending && w.captureEphemeral {
 		idleTTL = ephemeralAutoPromoteIdleGrace
 	}
 	if ws.LastActiveAt <= 0 {
 		return "idle"
 	}
 	if idle := e.now().Sub(time.UnixMilli(ws.LastActiveAt)); idle >= idleTTL {
-		if w.capturePending && w.captureEphemeral {
+		if capturePending && w.captureEphemeral {
 			return fmt.Sprintf("ephemeral auto-promote idle %s", idle.Round(time.Second))
 		}
 		return fmt.Sprintf("idle %s", idle.Round(time.Second))
@@ -381,8 +387,14 @@ func (e *Engine) retireVMs(ctx context.Context) {
 			continue // a sync, file read or shell is using it: next step
 		}
 		e.mu.Lock()
+		b := e.cladefs()
+		ineligible := b != nil && e.autoCaptureIneligibleReasonLocked(w, b, w.rec.CaptureBase) != ""
+		if w.capturePending && ineligible {
+			w.capturePending = false
+			w.captureEphemeral = false
+		}
 		why := e.retireReasonLocked(w)
-		forCapture := w.capturePending || w.promoteChecking || w.rec.CaptureBase
+		forCapture := (w.capturePending || w.promoteChecking || w.rec.CaptureBase) && (w.rec.PreserveCaptureCell || !ineligible)
 		if why == "" {
 			e.mu.Unlock()
 			w.vm.Unlock()

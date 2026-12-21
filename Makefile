@@ -19,6 +19,9 @@ sqlc:
 
 proto:
 	go tool buf generate
+	# buf.gen.yaml has clean: true on cf-controller/src/gen, which removes
+	# mcp-tools.json; regenerate it alongside the proto bindings.
+	go generate ./skills
 	# vp check refuses the controller's generated code unformatted.
 	pnpm -C cf-controller exec vp fmt src/gen
 

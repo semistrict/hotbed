@@ -2860,8 +2860,7 @@ func (e *Engine) endBy(c *command, state pb.CommandState, code *int32, why strin
 		if cmd.Kind != "server" {
 			if state == succeeded && !c.rec.NoCapture && !cmd.Bench && !w.rec.NoCapture {
 				if w.rec.CaptureBase {
-					w.capturePending = true
-					e.maybeStartCaptureLocked(w)
+					e.scheduleExplicitCaptureLocked(w)
 				} else if !w.ws().Throwaway {
 					e.maybePromoteCaptureLocked(w)
 				}
