@@ -11,8 +11,7 @@
 package settle
 
 import (
-	"strconv"
-	"strings"
+	"slices"
 	"unicode/utf8"
 )
 
@@ -90,7 +89,9 @@ func NewTimedCols(cols int, emit func(line string, ts int64)) *Screen {
 	if cols > MaxCols {
 		cols = MaxCols
 	}
-	return &Screen{rows: [][]rune{nil}, rowTs: []int64{0}, cols: cols, emit: emit}
+	rows := make([][]rune, 1, Window)
+	rowTs := make([]int64, 1, Window)
+	return &Screen{rows: rows, rowTs: rowTs, cols: cols, emit: emit}
 }
 
 // WriteAt feeds what the program wrote, stamped with the unix-ms time ts at
@@ -171,8 +172,17 @@ func (s *Screen) Write(p []byte) {
 		case b < 0x20 || b == 0x7f:
 			i++ // other controls (BEL, SI, SO, NUL) print nothing
 		case b < utf8.RuneSelf:
-			s.put(rune(b))
-			i++
+			if s.cols == 0 {
+				end := i + 1
+				for end < len(p) && p[end] >= 0x20 && p[end] < 0x7f {
+					end++
+				}
+				s.putASCII(p[i:end])
+				i = end
+			} else {
+				s.put(rune(b))
+				i++
+			}
 		default:
 			if !utf8.FullRune(p[i:]) {
 				s.partial = append([]byte(nil), p[i:]...)
@@ -228,18 +238,7 @@ func (s *Screen) csiByte(b byte) {
 		return // private modes: cursor visibility, alternate screens and the like
 	}
 	n := func(i, def int) int {
-		ps := strings.Split(string(s.params), ";")
-		if i >= len(ps) || ps[i] == "" {
-			return def
-		}
-		v, err := strconv.Atoi(ps[i])
-		if err != nil || v < 0 {
-			return def
-		}
-		if v == 0 && def > 0 {
-			return def
-		}
-		return min(v, MaxCols)
+		return csiParam(s.params, i, def)
 	}
 	switch b {
 	case 'A': // cursor up
@@ -322,6 +321,76 @@ func (s *Screen) maxCol() int {
 	return MaxCols
 }
 
+// maxRecycleRowCap caps the capacity of evicted []rune buffers recycled across
+// scrolled rows so an unusually long line is released back to GC.
+const maxRecycleRowCap = 4096
+
+func csiParam(params []byte, idx, def int) int {
+	cur := 0
+	start := 0
+	for i := 0; i <= len(params); i++ {
+		if i < len(params) && params[i] != ';' {
+			continue
+		}
+		if cur == idx {
+			seg := params[start:i]
+			if len(seg) == 0 {
+				return def
+			}
+			if seg[0] == '+' {
+				seg = seg[1:]
+				if len(seg) == 0 {
+					return def
+				}
+			}
+			var v uint64
+			const maxInt64 = 1<<63 - 1
+			for _, c := range seg {
+				if c < '0' || c > '9' {
+					return def
+				}
+				d := uint64(c - '0')
+				if v > (maxInt64-d)/10 {
+					return def
+				}
+				v = v*10 + d
+			}
+			if v == 0 && def > 0 {
+				return def
+			}
+			return min(int(v), MaxCols)
+		}
+		cur++
+		start = i + 1
+	}
+	return def
+}
+
+func (s *Screen) putASCII(run []byte) {
+	if s.col >= MaxCols {
+		return
+	}
+	if avail := MaxCols - s.col; len(run) > avail {
+		run = run[:avail]
+	}
+	row := s.rows[s.row]
+	need := s.col + len(run)
+	if need > len(row) {
+		row = slices.Grow(row, need-len(row))
+		for len(row) < s.col {
+			row = append(row, ' ')
+		}
+		row = row[:need]
+	}
+	dst := row[s.col:need]
+	for j, b := range run {
+		dst[j] = rune(b)
+	}
+	s.rows[s.row] = row
+	s.touchRow(s.row)
+	s.col = need
+}
+
 func (s *Screen) put(r rune) {
 	if s.cols > 0 {
 		if s.pendingWrap {
@@ -372,14 +441,22 @@ func (s *Screen) lineFeed() {
 	}
 	s.row++
 	if s.row == len(s.rows) {
-		s.rows = append(s.rows, nil)
-		s.rowTs = append(s.rowTs, 0)
-		if len(s.rows) > Window {
-			s.emit(line(s.rows[0]), s.rowTs[0])
-			s.rows = s.rows[1:]
-			s.rowTs = s.rowTs[1:]
+		if len(s.rows) == Window {
+			evicted := s.rows[0]
+			s.emit(line(evicted), s.rowTs[0])
+			copy(s.rows, s.rows[1:])
+			copy(s.rowTs, s.rowTs[1:])
+			if cap(evicted) <= maxRecycleRowCap {
+				s.rows[Window-1] = evicted[:0]
+			} else {
+				s.rows[Window-1] = nil
+			}
+			s.rowTs[Window-1] = 0
 			s.row--
 			s.savedRow--
+		} else {
+			s.rows = append(s.rows, nil)
+			s.rowTs = append(s.rowTs, 0)
 		}
 	}
 }
@@ -463,10 +540,18 @@ func (s *Screen) Flush() {
 	for i := 0; i <= last; i++ {
 		s.emit(line(s.rows[i]), s.rowTs[i])
 	}
-	s.rows, s.rowTs, s.row, s.col, s.pendingWrap = [][]rune{nil}, []int64{0}, 0, 0, false
+	s.rows = make([][]rune, 1, Window)
+	s.rowTs = make([]int64, 1, Window)
+	s.row, s.col, s.pendingWrap = 0, 0, false
 }
 
-func line(r []rune) string { return strings.TrimRight(string(r), " ") }
+func line(r []rune) string {
+	end := len(r)
+	for end > 0 && r[end-1] == ' ' {
+		end--
+	}
+	return string(r[:end])
+}
 
 // Lines settles all of out at once.
 func Lines(out []byte) []string {

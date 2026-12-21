@@ -333,3 +333,49 @@ func TestGrepLargeHeadTailBoundedByMax(t *testing.T) {
 		t.Fatalf("large head omitted = %q, want max-lines notice", headAns.Omitted)
 	}
 }
+
+func TestGrepSinglePassSourceReads(t *testing.T) {
+	out := "keep 1\nskip noise\nerror one\nkeep 4\nkeep 5\nerror two\nkeep 7\nerror three\n"
+	re := regexp.MustCompile(`^error`)
+	excl := regexp.MustCompile(`noise`)
+
+	for _, tc := range []struct {
+		name string
+		q    Query
+		want string
+	}{
+		{
+			name: "default with context and exclude",
+			q:    Query{Grep: re, Exclude: excl, Context: 1, SinceOffset: -1},
+			want: "3:error one\n4 keep 4\n5 keep 5\n6:error two\n7 keep 7\n8:error three\n",
+		},
+		{
+			name: "head with context",
+			q:    Query{Grep: re, Head: 1, Context: 1, SinceOffset: -1},
+			want: "2 skip noise\n3:error one\n4 keep 4\n[showing 1 of 3 matching lines; later ones: --tail, or --after the last shown]\n",
+		},
+		{
+			name: "tail without context",
+			q:    Query{Grep: re, Tail: 2, SinceOffset: -1},
+			want: "6:error two\n8:error three\n[showing 2 of 3 matching lines; earlier ones: --head, or --to before the first shown]\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			passes := 0
+			src := func(fn func(off int64, chunk []byte) error) error {
+				passes++
+				return fn(0, []byte(out))
+			}
+			a, err := Run(src, tc.q)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if passes != 1 {
+				t.Fatalf("source passes = %d, want 1", passes)
+			}
+			if got := show(a); got != tc.want {
+				t.Fatalf("got:\n%s\nwant:\n%s", got, tc.want)
+			}
+		})
+	}
+}

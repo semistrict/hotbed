@@ -158,3 +158,33 @@ func TestPendingWrapPreservesNextestFailLines(t *testing.T) {
 		t.Fatalf("NewCols(%d) settled =\n%q\nwant =\n%q", ScreenCols, got, want)
 	}
 }
+
+func TestScreenSteadyStateRecyclesRowsAndParsesCSIZeroAlloc(t *testing.T) {
+	// Warm the 64-row sliding window, then verify steady-state ASCII line
+	// emission does only 1 alloc per line (the emitted Go string itself), with
+	// zero []rune or CSI parameter allocations.
+	s := New(func(string) {})
+	lineBytes := []byte("\x1b[32mCompiling\x1b[0m crate_name v0.1.0 (/work/repo)\n")
+	for range Window + 10 {
+		s.Write(lineBytes)
+	}
+	allocs := testing.AllocsPerRun(200, func() {
+		s.Write(lineBytes)
+	})
+	if allocs > 1 {
+		t.Fatalf("steady-state Write(lineBytes) allocs = %v, want <= 1", allocs)
+	}
+	if allocs := testing.AllocsPerRun(200, func() {
+		if got := csiParam([]byte("12;34"), 1, 1); got != 34 {
+			t.Fatalf("csiParam = %d, want 34", got)
+		}
+	}); allocs != 0 {
+		t.Fatalf("csiParam allocs = %v, want 0", allocs)
+	}
+
+	// Verify putASCII handles cursor-back overwrite and cursor-forward padding.
+	got := Lines([]byte("abcdef\rXY\x1b[2CZ\n"))
+	if !slices.Equal(got, []string{"XYcdZf"}) {
+		t.Fatalf("overwrite/pad = %q, want [XYcdZf]", got)
+	}
+}

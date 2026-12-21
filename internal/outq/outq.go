@@ -372,6 +372,12 @@ func plainOmitted(q *Query, picked []*pb.OutputLine, inRange, left int64, capped
 	return b.String()
 }
 
+type bufferedLine struct {
+	n    int64
+	text string
+	ts   int64
+}
+
 // grep answers a query with a pattern: the matches in range, with context;
 // --head or --tail takes the first or last N, and by default the first
 // that fit.
@@ -384,11 +390,108 @@ func (q *Query) grep(src TimedSource) (Answer, error) {
 	case q.Tail > 0:
 		want, fromEnd = q.Tail, true
 	}
-	// First pass: which matches to show, and how many there are. Bound kept
-	// match indexes by max (the response can hold at most max lines) and use a
-	// fixed-size ring for --tail so huge --head/--tail values stay O(max).
 	take := min(want, max)
-	var chosen []int64
+
+	// Fast single-pass path for every non-tail grep (default, --head, with or
+	// without --context) and for --tail without context: avoids reading the
+	// entire log file and running settle.Screen twice.
+	if !fromEnd {
+		var (
+			lines         []*pb.OutputLine
+			prev          = tailRing[bufferedLine]{cap: q.Context}
+			matches, all  int64
+			chosenMatches int
+			lastEmitted   int64
+			afterUntil    int64
+			cut           bool
+		)
+		emit := func(n int64, text string, ts int64, isMatch bool) {
+			if n <= lastEmitted {
+				return
+			}
+			if len(lines) == max {
+				cut = true
+				return
+			}
+			txt := clip(text)
+			if isMatch {
+				txt = clipMatch(text, q.Grep)
+			}
+			lines = append(lines, &pb.OutputLine{Number: n, Text: txt, Match: isMatch, ReceivedAt: ts})
+			lastEmitted = n
+		}
+		total, final, err := q.lines(src, func(n int64, text string, ts int64, sinceLine int64) {
+			if !q.inRange(n, sinceLine) {
+				return
+			}
+			all++
+			if q.Exclude != nil && q.Exclude.MatchString(text) {
+				return
+			}
+			if q.Grep.MatchString(text) {
+				matches++
+				choose := false
+				if take > 0 {
+					choose = chosenMatches < take
+				} else {
+					choose = chosenMatches*(2*q.Context+1) < max
+				}
+				if choose {
+					chosenMatches++
+					if q.Context > 0 {
+						minBefore := n - int64(q.Context)
+						for _, b := range prev.items() {
+							if b.n >= minBefore {
+								emit(b.n, b.text, b.ts, false)
+							}
+						}
+					}
+					emit(n, text, ts, true)
+					if end := n + int64(q.Context); end > afterUntil {
+						afterUntil = end
+					}
+				} else if n <= afterUntil {
+					emit(n, text, ts, false)
+				}
+			} else if n <= afterUntil {
+				emit(n, text, ts, false)
+			}
+			if q.Context > 0 {
+				prev.push(bufferedLine{n: n, text: text, ts: ts})
+			}
+		})
+		if err != nil {
+			return Answer{}, err
+		}
+		if want > max && matches > int64(max) {
+			cut = true
+		}
+		return q.finishGrep(lines, total, final, matches, all, fromEnd, cut, max), nil
+	}
+
+	if q.Context == 0 {
+		tail := tailRing[*pb.OutputLine]{cap: take}
+		var matches, all int64
+		total, final, err := q.lines(src, func(n int64, text string, ts int64, sinceLine int64) {
+			if !q.inRange(n, sinceLine) {
+				return
+			}
+			all++
+			if q.Exclude != nil && q.Exclude.MatchString(text) || !q.Grep.MatchString(text) {
+				return
+			}
+			matches++
+			tail.push(&pb.OutputLine{Number: n, Text: clipMatch(text, q.Grep), Match: true, ReceivedAt: ts})
+		})
+		if err != nil {
+			return Answer{}, err
+		}
+		cut := want > max && matches > int64(max)
+		return q.finishGrep(tail.items(), total, final, matches, all, fromEnd, cut, max), nil
+	}
+
+	// Two-pass fallback for --tail with --context so memory stays strictly O(max)
+	// even when tail matches have overlapping context windows.
 	tail := tailRing[int64]{cap: take}
 	var matches, all int64
 	total, final, err := q.lines(src, func(n int64, text string, _ int64, sinceLine int64) {
@@ -400,36 +503,21 @@ func (q *Query) grep(src TimedSource) (Answer, error) {
 			return
 		}
 		matches++
-		switch {
-		case fromEnd:
-			tail.push(n)
-		case take > 0:
-			if len(chosen) < take {
-				chosen = append(chosen, n)
-			}
-		default:
-			// The first matches whose lines, with context, fit.
-			if len(chosen)*(2*q.Context+1) < max {
-				chosen = append(chosen, n)
-			}
-		}
+		tail.push(n)
 	})
 	if err != nil {
 		return Answer{}, err
 	}
-	if fromEnd {
-		chosen = tail.items()
-	}
-	a := Answer{Total: total, Final: final, Matches: matches, InRange: all}
+	chosen := tail.items()
 	if len(chosen) == 0 {
-		return a, nil
+		return Answer{Total: total, Final: final, Matches: matches, InRange: all}, nil
 	}
-	// Second pass: the chosen matches' lines, with context, in order.
 	isMatch := make(map[int64]bool, len(chosen))
 	for _, m := range chosen {
 		isMatch[m] = true
 	}
-	ci := 0 // the first chosen match not yet past
+	var lines []*pb.OutputLine
+	ci := 0
 	cut := want > max && matches > int64(max)
 	_, _, err = q.lines(src, func(n int64, text string, ts int64, sinceLine int64) {
 		for ci < len(chosen) && chosen[ci]+int64(q.Context) < n {
@@ -439,15 +527,12 @@ func (q *Query) grep(src TimedSource) (Answer, error) {
 			return
 		}
 		if isMatch[n] && (!q.kept(n, text, sinceLine) || !q.Grep.MatchString(text)) {
-			// Redrawn since the first pass (a live command's last rows):
-			// no longer a line to show.
 			return
 		}
 		if !isMatch[n] && !q.kept(n, text, sinceLine) {
-			// Context stops at the range's edge, and shows no line excluded.
 			return
 		}
-		if len(a.Lines) == max {
+		if len(lines) == max {
 			cut = true
 			return
 		}
@@ -455,10 +540,18 @@ func (q *Query) grep(src TimedSource) (Answer, error) {
 		if isMatch[n] {
 			txt = clipMatch(text, q.Grep)
 		}
-		a.Lines = append(a.Lines, &pb.OutputLine{Number: n, Text: txt, Match: isMatch[n], ReceivedAt: ts})
+		lines = append(lines, &pb.OutputLine{Number: n, Text: txt, Match: isMatch[n], ReceivedAt: ts})
 	})
 	if err != nil {
 		return Answer{}, err
+	}
+	return q.finishGrep(lines, total, final, matches, all, fromEnd, cut, max), nil
+}
+
+func (q *Query) finishGrep(lines []*pb.OutputLine, total, final, matches, all int64, fromEnd, cut bool, max int) Answer {
+	a := Answer{Lines: lines, Total: total, Final: final, Matches: matches, InRange: all}
+	if len(lines) == 0 && matches == 0 {
+		return a
 	}
 	shown := int64(0)
 	for _, l := range a.Lines {
@@ -480,7 +573,7 @@ func (q *Query) grep(src TimedSource) (Answer, error) {
 		}
 		a.Omitted = b.String()
 	}
-	return a, nil
+	return a
 }
 
 // LineAt is the first line of src written at or after byte offset, or 0
