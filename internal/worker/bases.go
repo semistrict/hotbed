@@ -827,10 +827,17 @@ func (e *Engine) previousBase(b *pb.Base) *pb.Base {
 // again; only its volume goes. The records of a project the node no longer
 // keeps go too.
 func (e *Engine) collectBases(ctx context.Context) {
+	type cladefsBaseKey struct {
+		project string
+		kind    string
+	}
 	e.mu.Lock()
 	newest := map[string]int32{}
+	newestCladefs := map[cladefsBaseKey]int32{}
 	for _, b := range e.bases {
 		if isCladefsBase(b) {
+			key := cladefsBaseKey{b.Project, cladefsBaseRuntimeKind(b.Id)}
+			newestCladefs[key] = max(newestCladefs[key], b.Generation)
 			continue
 		}
 		newest[b.Project] = max(newest[b.Project], b.Generation)
@@ -849,8 +856,13 @@ func (e *Engine) collectBases(ctx context.Context) {
 		}
 		if isCladefsBase(b) {
 			// R2 cell retirement is owned by VMBackend/CladefsFUSEBackend baseRetirer;
-			// only remove stale or removed-project records from e.bases once unused.
-			if !used && (b.State == stale || e.projectRemoved(b.Project)) {
+			// remove stale, removed-project, or superseded failed records from e.bases
+			// once unused (keeping only the newest failed generation per project and
+			// runtime kind so the latest failure stays visible without accumulating
+			// dead failed rows forever).
+			key := cladefsBaseKey{b.Project, cladefsBaseRuntimeKind(b.Id)}
+			supersededFail := b.State == broken && b.Generation < newestCladefs[key]
+			if !used && (b.State == stale || supersededFail || e.projectRemoved(b.Project)) {
 				delete(e.bases, b.Id)
 				e.deleteBase(b, "collected")
 			}

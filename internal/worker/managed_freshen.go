@@ -819,6 +819,7 @@ func (h *managedFreshenHandle) Finish(ok bool, res managedFreshenResult, cell cl
 		}
 		b.FailureReason = cmp.Or(failDetail, res.Reason, why)
 		h.e.saveBase(b, change{what: "failed", detail: why, feed: feed(feedFail, why, ref("command", h.cmdID))})
+		h.e.collectSoon()
 		return
 	}
 	b.State = warm

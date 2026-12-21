@@ -106,8 +106,21 @@ function CommandView({
     }
   }, [taking, watchingTaking, qc, id, navigate]);
 
+  // GetSnapshot slims finished history rows (dropping placement.candidates and
+  // truncating huge inline scripts in argv) to keep 3s polling well under the
+  // ConnectRPC size limit. Fetch the full immutable command record once from
+  // ControllerDO SQLite so the command detail page always shows complete argv
+  // and placement candidate breakdowns.
+  const fullEnded = useQuery({
+    queryKey: ["command-detail", id],
+    queryFn: () => clients.workspaces.getCommand({ id }),
+    enabled: !live && Boolean(done),
+    staleTime: Infinity,
+    retry: false,
+  });
+
   const now = Number(s.now);
-  const argv = live?.argv ?? done?.argv ?? "";
+  const argv = live?.argv ?? fullEnded.data?.argv ?? done?.argv ?? "";
   const description = live?.description || done?.description || "";
   const state = live?.state ?? done?.state ?? CommandState.SUCCEEDED;
   const workspaceId = live?.workspaceId ?? done?.workspaceId ?? "";
@@ -129,7 +142,7 @@ function CommandView({
   const unitLabel = repoUnitLabel(s, repoId);
 
   const estimate = live?.estimate ?? done?.estimate;
-  const placement = live?.placement ?? done?.placement;
+  const placement = live?.placement ?? fullEnded.data?.placement ?? done?.placement;
   const progress = live?.progress ?? done?.progress;
   const stats: ReactNode[] = [
     <StatTile key="took" label={ended ? "Took" : "Running for"} value={duration(took)} tone="ember" />,

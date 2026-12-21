@@ -15,6 +15,7 @@ import {
 	DeleteRepoResponseSchema,
 	DeleteWorkerConfigResponseSchema,
 	EnsureOSBaseImageResponseSchema,
+	FinishedCommandSchema,
 	FreshenState,
 	GetCommandDiagnosticsResponseSchema,
 	GetFreshenResponseSchema,
@@ -87,6 +88,7 @@ import { canonicalRemote, validateRepoURL } from "../gitops.ts";
 import { parseBuildNumber } from "../version.ts";
 import { stepHash } from "../ids.ts";
 import { isCommandLive } from "../wakeups.ts";
+import { utf8SafePageLength } from "../settle.ts";
 import { KEEP_PLACEMENTS_MS, type ForkRow } from "../store/index.ts";
 import { combineSeries, dayHours, hourOf, SAMPLE_SECONDS, type R2Totals } from "../series.ts";
 import { applyOrgCladefsTenant, assertNoTenantOverride } from "../worker-config.ts";
@@ -173,10 +175,39 @@ function findKnownStep(steps: Step[], name: string): Step | undefined {
 }
 
 const EVENTS_SHOWN = 80;
-const PLACEMENTS_SHOWN = 300;
+const PLACEMENTS_SHOWN = 100;
+const HISTORY_SHOWN = 1000;
+const SNAPSHOT_HISTORY_ARGV_MAX_BYTES = 512;
 const ADMISSION_EVENTS_SHOWN = 500;
 const ADMISSION_KINDS = ["hold", "unhold", "wait"];
 const MAX_DIAGNOSTICS_RESPONSE_BYTES = 2 * 1024 * 1024;
+
+const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder();
+
+/**
+ * Slims a FinishedCommand for the 3-second GetSnapshot poll without mutating
+ * CommandStore's cached history row:
+ * - Drops `placement.candidates` (full per-node cost breakdowns, ~1.7 KiB each)
+ *   while keeping `placement.reason` and `placement.request` for tables/search.
+ * - Truncates oversized inline-script `argv` values to 512 UTF-8 bytes.
+ * Full untruncated `argv` and `placement.candidates` remain in SQLite and are
+ * served on demand by `WorkspaceService.GetCommand` (zero worker RTT).
+ */
+function slimSnapshotHistoryCommand(f: FinishedCommand): FinishedCommand {
+	const copy = clone(FinishedCommandSchema, f);
+	if (copy.placement && copy.placement.candidates.length > 0) {
+		copy.placement.candidates = [];
+	}
+	if (copy.argv.length * 3 > SNAPSHOT_HISTORY_ARGV_MAX_BYTES) {
+		const raw = utf8Encoder.encode(copy.argv);
+		if (raw.byteLength > SNAPSHOT_HISTORY_ARGV_MAX_BYTES) {
+			const safe = utf8SafePageLength(raw, SNAPSHOT_HISTORY_ARGV_MAX_BYTES, false);
+			copy.argv = `${utf8Decoder.decode(raw.subarray(0, safe))}…`;
+		}
+	}
+	return copy;
+}
 
 const DEFAULT_FRESHEN_WINDOW_MS = 24 * 3600_000;
 const DEFAULT_FRESHEN_LIMIT = 30;
@@ -1242,7 +1273,12 @@ export function createClusterService(
 			const dayMs = nowMs - 24 * 3600_000;
 			const nvs = ctrl.views();
 			const repos = ctrl.store.projects.listRepos();
-			const history = ctrl.store.commands.historySince(dayMs);
+			const allHistory = ctrl.store.commands.historySince(dayMs);
+			const recentHistory =
+				allHistory.length > HISTORY_SHOWN
+					? allHistory.slice(allHistory.length - HISTORY_SHOWN)
+					: allHistory;
+			const history = recentHistory.map(slimSnapshotHistoryCommand);
 			const { allRecentEvents, logSummaries, series, load, nodeHourly, hourlyR2, r2Totals, oom } =
 				await workerCockpits(nvs, nowMs);
 			const events = allRecentEvents.slice(0, EVENTS_SHOWN);
@@ -1301,9 +1337,9 @@ export function createClusterService(
 				history,
 				series,
 				load,
-				hourly: buildHourly(history, forks, nowMs, hourlyR2),
+				hourly: buildHourly(allHistory, forks, nowMs, hourlyR2),
 				nodeHourly,
-				totals24h: buildTotals(history, forks, oom, r2Totals),
+				totals24h: buildTotals(allHistory, forks, oom, r2Totals),
 				sessions,
 				schedules: scheds,
 				openQuestions,

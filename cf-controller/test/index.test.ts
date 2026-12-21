@@ -34,6 +34,7 @@ import {
 	CommandSchema,
 	CommandState,
 	CommandUsageSchema,
+	CostPartSchema,
 	CreateWorkspaceRequestSchema,
 	DownloadFilesRequestSchema,
 	EventSchema,
@@ -41,6 +42,7 @@ import {
 	FindingDecision,
 	FindingSeverity,
 	FindingVerdict,
+	FinishedCommandSchema,
 	FreshenPhaseSchema,
 	FreshenState,
 	GetWorkspaceRequestSchema,
@@ -57,6 +59,9 @@ import {
 	MemoryState,
 	NodeSystemUpgradeSchema,
 	NodeUsageSchema,
+	PlacementCandidateSchema,
+	PlacementDecisionSchema,
+	PlacementSchema,
 	ProjectStepsSchema,
 	PromptSchema,
 	PushEventsRequestSchema,
@@ -4048,6 +4053,71 @@ describe("Security, cron, daemon logs, tunnel, and workspace regression tests", 
 		const ids = snap.commands.map((c) => c.id);
 		expect(ids).toContain("f-cladefs-vm-live");
 		expect(ids).not.toContain("f-cladefs-vm-done");
+	});
+
+	it("slims snapshot history placement candidates and long argv without mutating GetCommand", async () => {
+		const owner = ownerClients();
+		const nowMs = BigInt(Date.now());
+		// Construct an argv whose 512-byte cutoff lands in the middle of a 4-byte emoji.
+		const longArgv = `${"a".repeat(510)}😀${"z".repeat(4000)}`;
+		const cmdId = "cmd-slim-snap-1";
+
+		const id = env.CONTROLLER.idFromName("default");
+		const stub = env.CONTROLLER.get(id);
+		await runInDurableObject(stub, async (instance) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			store.commands.addHistory(
+				"node-slim",
+				create(FinishedCommandSchema, {
+					id: cmdId,
+					nodeId: "node-slim",
+					workspaceId: "ws-slim",
+					sessionId: "",
+					argv: longArgv,
+					kind: "shell",
+					state: CommandState.SUCCEEDED,
+					endedAt: nowMs,
+					seconds: 12,
+					placement: create(PlacementDecisionSchema, {
+						id: 99n,
+						at: nowMs - 12_000n,
+						nodeId: "node-slim",
+						hostname: "ubu1",
+						reason: "least costly node",
+						request: create(PlacementSchema, { arch: "amd64", runtime: "vm" }),
+						candidates: [
+							create(PlacementCandidateSchema, {
+								nodeId: "node-slim",
+								hostname: "ubu1",
+								cost: 0.25,
+								chosen: true,
+								parts: [
+									create(CostPartSchema, { name: "cpu-busy", value: 0.25, detail: "25% busy" }),
+								],
+							}),
+						],
+					}),
+				}),
+			);
+		});
+
+		const snap = await owner.cluster.getSnapshot({});
+		const entry = snap.history.find((h) => h.id === cmdId);
+		expect(entry).toBeDefined();
+		// Placement reason & request remain for table badges/search, while heavy candidates are stripped.
+		expect(entry?.placement?.reason).toBe("least costly node");
+		expect(entry?.placement?.request?.arch).toBe("amd64");
+		expect(entry?.placement?.candidates).toHaveLength(0);
+		// Long argv is truncated cleanly at a UTF-8 boundary (never splits the emoji) with "…".
+		expect(entry?.argv).toBe(`${"a".repeat(510)}…`);
+		expect(entry?.argv.includes("\uFFFD")).toBe(false);
+
+		// Calling GetCommand for the same finished command returns the FULL untruncated record
+		// directly from ControllerDO SQLite/cache without mutation.
+		const full = await owner.workspaces.getCommand({ id: cmdId });
+		expect(full.argv).toBe(longArgv);
+		expect(full.placement?.candidates).toHaveLength(1);
+		expect(full.placement?.candidates[0]?.hostname).toBe("ubu1");
 	});
 
 	it("waits briefly for a reconnecting worker WebSocket tunnel instead of failing immediately", async () => {

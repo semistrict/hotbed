@@ -753,3 +753,69 @@ func TestFreshenGuaranteeSurvivesCaptureAndRestart(t *testing.T) {
 		t.Fatalf("another project inherited %d bytes", got)
 	}
 }
+
+func TestCollectBasesPrunesSupersededFailedCladefsBases(t *testing.T) {
+	e, _, _, _ := parkEngine(t)
+	p := &pb.HostedProject{Name: "cladefs"}
+	e.mu.Lock()
+	e.projects = map[string]*pb.HostedProject{p.Name: p}
+	e.bases["cladefs-vm-fail1"] = &pb.Base{
+		Id:          "cladefs-vm-fail1",
+		Project:     p.Name,
+		Generation:  1,
+		State:       broken,
+		Runtime:     "vm",
+		CladefsCell: &pb.CladefsCell{BaseId: "cladefs-vm-fail1", Project: p.Name, Runtime: "vm"},
+	}
+	e.bases["cladefs-vm-fail2"] = &pb.Base{
+		Id:          "cladefs-vm-fail2",
+		Project:     p.Name,
+		Generation:  2,
+		State:       broken,
+		Runtime:     "vm",
+		CladefsCell: &pb.CladefsCell{BaseId: "cladefs-vm-fail2", Project: p.Name, Runtime: "vm"},
+	}
+	e.bases["cladefs-fuse-fail1"] = &pb.Base{
+		Id:          "cladefs-fuse-fail1",
+		Project:     p.Name,
+		Generation:  1,
+		State:       broken,
+		Runtime:     "cladefs",
+		CladefsCell: &pb.CladefsCell{BaseId: "cladefs-fuse-fail1", Project: p.Name, Runtime: "cladefs"},
+	}
+	e.mu.Unlock()
+
+	// While gen 2 is the newest VM generation, gen 1 is pruned and gen 2 stays
+	// visible alongside the separate cladefs-FUSE runtime kind's newest failure.
+	e.collectBases(t.Context())
+	e.mu.Lock()
+	if e.bases["cladefs-vm-fail1"] != nil {
+		e.mu.Unlock()
+		t.Fatal("expected superseded failed VM base gen 1 to be collected")
+	}
+	if e.bases["cladefs-vm-fail2"] == nil {
+		e.mu.Unlock()
+		t.Fatal("expected newest failed VM base gen 2 to stay visible until superseded")
+	}
+	if e.bases["cladefs-fuse-fail1"] == nil {
+		e.mu.Unlock()
+		t.Fatal("expected failed cladefs-FUSE base not to be pruned by a different runtime kind")
+	}
+	e.mu.Unlock()
+
+	// Once a newer warm VM base arrives (gen 3), gen 2's failed VM base is collected
+	// while the unrelated cladefs-FUSE failure stays untouched.
+	e.recordWarmCladefsBase(p, &projectBase{BaseID: "cladefs-vm-warm3", Ref: cladefs.CellRef{Cell: 3, Version: 1}}, "amd64")
+	e.collectBases(t.Context())
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.bases["cladefs-vm-fail2"] != nil {
+		t.Fatal("expected failed VM base gen 2 to be collected once superseded by warm gen 3")
+	}
+	if e.bases["cladefs-vm-warm3"] == nil {
+		t.Fatal("expected warm VM base gen 3 to remain")
+	}
+	if e.bases["cladefs-fuse-fail1"] == nil {
+		t.Fatal("expected unrelated cladefs-FUSE base to remain untouched")
+	}
+}
