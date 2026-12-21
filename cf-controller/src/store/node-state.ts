@@ -30,7 +30,7 @@ import { enumFromWord } from "../enums.ts";
 import { big, num, str } from "../sql-values.ts";
 import { ErrorCode, hotbedError } from "../errors.ts";
 import { isCommandLive } from "../wakeups.ts";
-import { create, clone } from "@bufbuild/protobuf";
+import { create, clone, type DescMessage, type MessageShape } from "@bufbuild/protobuf";
 import { idChunks, marshal, unmarshal, type SqlKernel } from "./kernel.ts";
 import type { CaptureStore } from "./captures.ts";
 import type { CommandStore } from "./commands.ts";
@@ -153,6 +153,40 @@ function workspaceUpdateEvent(
 	});
 }
 
+function upsertSorted<T>(arr: T[], item: T, keyOf: (x: T) => string): void {
+	const k = keyOf(item);
+	let lo = 0;
+	let hi = arr.length;
+	while (lo < hi) {
+		const mid = (lo + hi) >>> 1;
+		if (keyOf(arr[mid]!) < k) lo = mid + 1;
+		else hi = mid;
+	}
+	if (lo < arr.length && keyOf(arr[lo]!) === k) {
+		arr[lo] = item;
+	} else {
+		arr.splice(lo, 0, item);
+	}
+}
+
+function removeSorted<T>(arr: T[], key: string, keyOf: (x: T) => string): boolean {
+	let lo = 0;
+	let hi = arr.length;
+	while (lo < hi) {
+		const mid = (lo + hi) >>> 1;
+		if (keyOf(arr[mid]!) < key) lo = mid + 1;
+		else hi = mid;
+	}
+	if (lo < arr.length && keyOf(arr[lo]!) === key) {
+		arr.splice(lo, 1);
+		return true;
+	}
+	return false;
+}
+
+const byId = (x: { id: string }): string => x.id;
+const byProject = (x: { project: string }): string => x.project;
+
 /** node_state: each node's bases, workspaces and commands as its event stream and checkpoints report them. */
 export class NodeStateStore {
 	/**
@@ -218,15 +252,10 @@ export class NodeStateStore {
 		this.toReleaseCache.delete(nodeId);
 	}
 
-	/** Invalidates any cached node view holding wsId after an external DELETE FROM node_state. */
+	/** Patches any cached node view holding wsId after an external DELETE FROM node_state. */
 	invalidateWorkspace(wsId: string): void {
-		for (const [nid, v] of this.viewCache) {
-			if (v.workspaces.some((w) => w.id === wsId)) {
-				this.viewCache.delete(nid);
-				if (this.allViewsLoaded) {
-					this.dirtyNodes.add(nid);
-				}
-			}
+		for (const v of this.viewCache.values()) {
+			removeSorted(v.workspaces, wsId, byId);
 		}
 		this.toReleaseCache.clear();
 	}
@@ -317,7 +346,7 @@ export class NodeStateStore {
 						if (bc.what === "collected") {
 							this.dropState(nodeId, "base", bc.base.id);
 						} else {
-							this.putState(nodeId, "base", bc.base.id, marshal(BaseSchema, bc.base));
+							this.putState(nodeId, "base", bc.base.id, BaseSchema, bc.base);
 							this.freshens.upsertFromBase(nodeId, bc.base, bc.what, bc.detail, Number(ev.at));
 						}
 					}
@@ -326,7 +355,7 @@ export class NodeStateStore {
 				case "projectSteps": {
 					const ps = ev.change.value;
 					if (ps.project) {
-						this.putState(nodeId, "project_steps", ps.project, marshal(ProjectStepsSchema, ps));
+						this.putState(nodeId, "project_steps", ps.project, ProjectStepsSchema, ps);
 					}
 					break;
 				}
@@ -344,7 +373,7 @@ export class NodeStateStore {
 						if (wc.what === "forgotten") {
 							this.dropState(nodeId, "workspace", ws.id);
 						} else {
-							this.putState(nodeId, "workspace", ws.id, marshal(WorkspaceSchema, ws));
+							this.putState(nodeId, "workspace", ws.id, WorkspaceSchema, ws);
 							this.workspaces.note(nodeId, ws);
 							if (wc.what === "captured") {
 								this.captures?.completeByWorkspace(ws.id);
@@ -391,7 +420,7 @@ export class NodeStateStore {
 						if (cc.what === "forgotten") {
 							this.dropState(nodeId, "command", cmd.id);
 						} else {
-							this.putState(nodeId, "command", cmd.id, marshal(CommandSchema, cmd));
+							this.putState(nodeId, "command", cmd.id, CommandSchema, cmd);
 							if (cmd.kind === "freshen") {
 								this.freshens.upsertFromCommand(nodeId, cmd, cc.what, cc.detail, Number(ev.at));
 							}
@@ -554,16 +583,24 @@ export class NodeStateStore {
 			}
 		}
 
+		const nextView: NodeStateView = {
+			bases: [],
+			workspaces: [],
+			commands: [],
+			projectSteps: [],
+		};
 		this.markNodeDirty(nodeId);
 		this.sql.exec("DELETE FROM node_state WHERE node_id = ?", nodeId);
+		this.viewCache.set(nodeId, nextView);
+		this.dirtyNodes.delete(nodeId);
 		for (const b of cp.bases) {
-			this.putState(nodeId, "base", b.id, marshal(BaseSchema, b));
+			this.putState(nodeId, "base", b.id, BaseSchema, b);
 			this.freshens.upsertFromBase(nodeId, b, "", "", nowMs);
 		}
 		for (const w of cp.workspaces) {
 			const owner = this.workspaces.ownerOf(w.id);
 			if (owner !== null && owner !== nodeId) continue;
-			this.putState(nodeId, "workspace", w.id, marshal(WorkspaceSchema, w));
+			this.putState(nodeId, "workspace", w.id, WorkspaceSchema, w);
 			this.workspaces.note(nodeId, w);
 			if (w.captureId && w.captureBase && w.cladefsCell && w.cladefsCell.cell > 0n) {
 				this.captures?.syncFromWorkspace(w, nodeId, w.cladefsCell.arch, nowMs);
@@ -572,7 +609,7 @@ export class NodeStateStore {
 		for (const c of cp.commands) {
 			const owner = this.commands.ownerOf(c.id);
 			if (owner !== null && owner !== nodeId) continue;
-			this.putState(nodeId, "command", c.id, marshal(CommandSchema, c));
+			this.putState(nodeId, "command", c.id, CommandSchema, c);
 			if (c.kind === "freshen") {
 				this.freshens.upsertFromCommand(nodeId, c, "", "", nowMs);
 			}
@@ -580,12 +617,28 @@ export class NodeStateStore {
 		}
 		for (const ps of cp.projectSteps) {
 			if (ps.project) {
-				this.putState(nodeId, "project_steps", ps.project, marshal(ProjectStepsSchema, ps));
+				this.putState(nodeId, "project_steps", ps.project, ProjectStepsSchema, ps);
 			}
 		}
 	}
 
-	private putState(nodeId: string, kind: string, id: string, doc: string): void {
+	private invalidateDerived(
+		nodeId: string,
+		kind: "base" | "workspace" | "command" | "project_steps",
+	): void {
+		if (kind === "base") this.buildingBasesCache.delete(nodeId);
+		else if (kind === "command") this.commandCountsCache.delete(nodeId);
+		else if (kind === "workspace") this.toReleaseCache.delete(nodeId);
+	}
+
+	private putState<T extends DescMessage>(
+		nodeId: string,
+		kind: "base" | "workspace" | "command" | "project_steps",
+		id: string,
+		schema: T,
+		msg: MessageShape<T>,
+	): void {
+		const doc = marshal(schema, msg);
 		try {
 			this.sql.exec(
 				"INSERT INTO node_state (node_id, kind, id, doc) VALUES (?, ?, ?, ?) ON CONFLICT (node_id, kind, id) DO UPDATE SET doc = excluded.doc",
@@ -594,12 +647,29 @@ export class NodeStateStore {
 				id,
 				doc,
 			);
-		} finally {
+		} catch (err) {
 			this.markNodeDirty(nodeId, kind);
+			throw err;
+		}
+		this.invalidateDerived(nodeId, kind);
+		const warm = this.viewCache.get(nodeId);
+		if (warm !== undefined) {
+			const copy = clone(schema, msg);
+			if (kind === "base") upsertSorted(warm.bases, copy as unknown as Base, byId);
+			else if (kind === "workspace")
+				upsertSorted(warm.workspaces, copy as unknown as Workspace, byId);
+			else if (kind === "command") upsertSorted(warm.commands, copy as unknown as Command, byId);
+			else upsertSorted(warm.projectSteps, copy as unknown as ProjectSteps, byProject);
+		} else if (this.allViewsLoaded) {
+			this.dirtyNodes.add(nodeId);
 		}
 	}
 
-	private dropState(nodeId: string, kind: string, id: string): void {
+	private dropState(
+		nodeId: string,
+		kind: "base" | "workspace" | "command" | "project_steps",
+		id: string,
+	): void {
 		try {
 			this.sql.exec(
 				"DELETE FROM node_state WHERE node_id = ? AND kind = ? AND id = ?",
@@ -607,8 +677,19 @@ export class NodeStateStore {
 				kind,
 				id,
 			);
-		} finally {
+		} catch (err) {
 			this.markNodeDirty(nodeId, kind);
+			throw err;
+		}
+		this.invalidateDerived(nodeId, kind);
+		const warm = this.viewCache.get(nodeId);
+		if (warm !== undefined) {
+			if (kind === "base") removeSorted(warm.bases, id, byId);
+			else if (kind === "workspace") removeSorted(warm.workspaces, id, byId);
+			else if (kind === "command") removeSorted(warm.commands, id, byId);
+			else removeSorted(warm.projectSteps, id, byProject);
+		} else if (this.allViewsLoaded) {
+			this.dirtyNodes.add(nodeId);
 		}
 	}
 
@@ -810,7 +891,7 @@ export class NodeStateStore {
 			this.workspaces.reassignNode(wsId, toNodeId);
 			this.dropState(fromNodeId, "workspace", wsId);
 			if (ws) {
-				this.putState(toNodeId, "workspace", ws.id, marshal(WorkspaceSchema, ws));
+				this.putState(toNodeId, "workspace", ws.id, WorkspaceSchema, ws);
 			}
 			const cmdIds = cmds.map((c) => c.id);
 			if (cmdIds.length > 0) {
@@ -818,7 +899,7 @@ export class NodeStateStore {
 			}
 			for (const c of cmds) {
 				this.dropState(fromNodeId, "command", c.id);
-				this.putState(toNodeId, "command", c.id, marshal(CommandSchema, c));
+				this.putState(toNodeId, "command", c.id, CommandSchema, c);
 				this.commands.add(c.id, c.sessionId, toNodeId, c.workspaceId, Number(c.queuedAt) || nowMs);
 			}
 		});

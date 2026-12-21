@@ -2780,4 +2780,254 @@ describe("ControllerDO SQLite writes", () => {
 		expect(beatCheck.steadyTx).toBe(0);
 		expect(beatCheck.afterWindowTx).toBe(1);
 	});
+
+	it("keeps NodeStateStore viewCache warm across push events, checkpoints, migrations, and workspace removals with zero node_state reads", async () => {
+		const stub = (env as unknown as ControllerEnv).CONTROLLER.getByName("node-state-write-through");
+		const now = Date.now();
+		await runInDurableObject(stub, (instance: ControllerDO) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			store.fleet.join("node-a", "host-a", "ramon", now);
+			store.fleet.join("node-b", "host-b", "ramon", now);
+			store.projects.add(
+				"alpha",
+				["github.com/org/alpha"],
+				create(StampSchema, { at: BigInt(now), session: "seed", host: "test" }),
+			);
+			store.sessions.start("sess-1", "agent", "alpha", { id: "", url: "" }, now);
+			// Seed node-a via checkpoint with out-of-order IDs to verify sorted order.
+			store.nodeState.push(
+				"node-a",
+				create(PushEventsRequestSchema, {
+					epoch: "ep-1",
+					checkpoint: create(CheckpointSchema, {
+						seq: 1n,
+						bases: [
+							create(BaseSchema, {
+								id: "base-z",
+								project: "alpha",
+								state: BaseState.WARM,
+								command: "cmd-base-z",
+							}),
+							create(BaseSchema, {
+								id: "base-a",
+								project: "alpha",
+								state: BaseState.BUILDING,
+								command: "cmd-base-a",
+							}),
+						],
+						workspaces: [
+							create(WorkspaceSchema, {
+								id: "ws-b",
+								sessionId: "sess-1",
+								state: WorkspaceState.ACTIVE,
+							}),
+							create(WorkspaceSchema, {
+								id: "ws-a",
+								sessionId: "sess-1",
+								state: WorkspaceState.IDLE,
+							}),
+						],
+						commands: [
+							create(CommandSchema, {
+								id: "cmd-2",
+								sessionId: "sess-1",
+								workspaceId: "ws-b",
+								state: CommandState.RUNNING,
+							}),
+							create(CommandSchema, {
+								id: "cmd-1",
+								sessionId: "sess-1",
+								workspaceId: "ws-a",
+								state: CommandState.QUEUED,
+							}),
+						],
+					}),
+				}),
+				now,
+				new Set(),
+			);
+		});
+
+		// Warm allViews() once.
+		const initial = await rowsReadBy(stub, (store) => ({
+			views: store.nodeState.allViews(),
+			building: store.nodeState.buildingBases("node-a"),
+			counts: store.nodeState.commandStateCounts("node-a"),
+		}));
+		expect(initial.result.views.get("node-a")?.bases.map((b) => b.id)).toEqual([
+			"base-a",
+			"base-z",
+		]);
+		expect(initial.result.views.get("node-a")?.workspaces.map((w) => w.id)).toEqual([
+			"ws-a",
+			"ws-b",
+		]);
+		expect(initial.result.views.get("node-a")?.commands.map((c) => c.id)).toEqual([
+			"cmd-1",
+			"cmd-2",
+		]);
+		expect(initial.result.building.map((b) => b.id)).toEqual(["base-a"]);
+		expect(initial.result.counts).toEqual({ running: 1, queued: 1, parked: 0 });
+
+		// Apply incremental push events (command update, base collected, workspace forgotten)
+		// and verify subsequent allViews/view/commandById/baseBuiltBy/buildingBases/commandStateCounts
+		// execute ZERO SQLite reads against node_state.
+		const afterPush = await runInDurableObject(stub, (instance: ControllerDO, state) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			store.nodeState.push(
+				"node-a",
+				create(PushEventsRequestSchema, {
+					epoch: "ep-1",
+					afterAt: 0n,
+					events: [
+						create(EventSchema, {
+							seq: 2n,
+							at: BigInt(now + 10),
+							change: {
+								case: "command",
+								value: {
+									what: "running",
+									command: create(CommandSchema, {
+										id: "cmd-1",
+										sessionId: "sess-1",
+										workspaceId: "ws-a",
+										state: CommandState.RUNNING,
+									}),
+								},
+							},
+						}),
+						create(EventSchema, {
+							seq: 3n,
+							at: BigInt(now + 20),
+							change: {
+								case: "base",
+								value: {
+									what: "collected",
+									base: create(BaseSchema, { id: "base-a" }),
+								},
+							},
+						}),
+						create(EventSchema, {
+							seq: 4n,
+							at: BigInt(now + 30),
+							change: {
+								case: "workspace",
+								value: {
+									what: "forgotten",
+									workspace: create(WorkspaceSchema, { id: "ws-a" }),
+								},
+							},
+						}),
+					],
+				}),
+				now + 30,
+				new Set(),
+			);
+
+			let nodeStateReads = 0;
+			const origExec = state.storage.sql.exec.bind(state.storage.sql);
+			state.storage.sql.exec = ((query: string, ...bindings: unknown[]) => {
+				const cur = origExec(query, ...bindings);
+				if (query.includes("node_state")) nodeStateReads += cur.rowsRead;
+				return cur;
+			}) as typeof state.storage.sql.exec;
+			try {
+				const views = store.nodeState.allViews();
+				const viewA = store.nodeState.view("node-a");
+				const cmd1 = store.nodeState.commandById("cmd-1");
+				const baseZ = store.nodeState.baseBuiltBy("cmd-base-z");
+				const building = store.nodeState.buildingBases("node-a");
+				const counts = store.nodeState.commandStateCounts("node-a");
+				return {
+					nodeStateReads,
+					baseIds: views.get("node-a")?.bases.map((b) => b.id),
+					wsIds: viewA.workspaces.map((w) => w.id),
+					cmd1State: cmd1?.cmd.state,
+					baseZId: baseZ?.base.id,
+					buildingIds: building.map((b) => b.id),
+					counts,
+				};
+			} finally {
+				state.storage.sql.exec = origExec;
+			}
+		});
+		expect(afterPush.nodeStateReads).toBe(0);
+		expect(afterPush).toMatchObject({
+			baseIds: ["base-z"],
+			wsIds: ["ws-b"],
+			cmd1State: CommandState.RUNNING,
+			baseZId: "base-z",
+			buildingIds: [],
+			counts: { running: 2, queued: 0, parked: 0 },
+		});
+
+		// Migrate ws-b + cmd-2 to node-b, then test rollback safety.
+		const afterMigrate = await runInDurableObject(stub, (instance: ControllerDO, state) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			store.nodeState.view("node-b"); // warm node-b cache (empty)
+			store.nodeState.migrateWorkspaceState(
+				"ws-b",
+				"node-a",
+				"node-b",
+				create(WorkspaceSchema, { id: "ws-b", sessionId: "sess-1", state: WorkspaceState.ACTIVE }),
+				[
+					create(CommandSchema, {
+						id: "cmd-2",
+						sessionId: "sess-1",
+						workspaceId: "ws-b",
+						state: CommandState.RUNNING,
+					}),
+				],
+				now + 40,
+			);
+			let nodeStateReads = 0;
+			const origExec = state.storage.sql.exec.bind(state.storage.sql);
+			state.storage.sql.exec = ((query: string, ...bindings: unknown[]) => {
+				const cur = origExec(query, ...bindings);
+				if (query.includes("node_state")) nodeStateReads += cur.rowsRead;
+				return cur;
+			}) as typeof state.storage.sql.exec;
+			try {
+				const views = store.nodeState.allViews();
+				return {
+					nodeStateReads,
+					aWs: views.get("node-a")?.workspaces.map((w) => w.id) ?? [],
+					bWs: views.get("node-b")?.workspaces.map((w) => w.id) ?? [],
+					cmd2Node: store.nodeState.commandById("cmd-2")?.nodeId,
+				};
+			} finally {
+				state.storage.sql.exec = origExec;
+			}
+		});
+		expect(afterMigrate.nodeStateReads).toBe(0);
+		expect(afterMigrate).toMatchObject({
+			aWs: [],
+			bWs: ["ws-b"],
+			cmd2Node: "node-b",
+		});
+
+		// Rollback invalidates in-place patched views cleanly.
+		await runInDurableObject(stub, (instance: ControllerDO) => {
+			const store = (instance as unknown as { store: ControllerStore }).store;
+			expect(() =>
+				store.kernel.tx(() => {
+					store.nodeState.migrateWorkspaceState(
+						"ws-b",
+						"node-b",
+						"node-a",
+						create(WorkspaceSchema, {
+							id: "ws-b",
+							sessionId: "sess-1",
+							state: WorkspaceState.ACTIVE,
+						}),
+						[],
+						now + 50,
+					);
+					throw new Error("rollback-node-state");
+				}),
+			).toThrow("rollback-node-state");
+			expect(store.nodeState.view("node-b").workspaces.map((w) => w.id)).toEqual(["ws-b"]);
+			expect(store.nodeState.view("node-a").workspaces).toEqual([]);
+		});
+	});
 });
