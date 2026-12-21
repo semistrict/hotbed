@@ -12,7 +12,7 @@ import { createFetchClient } from "@connectrpc/connect/protocol";
 import { createTransport } from "@connectrpc/connect/protocol-connect";
 import { describe, expect, it } from "vite-plus/test";
 import { signGitHubWebhookBody } from "../src/ci-github.ts";
-import { gunzipBytes } from "../src/ci-gc.ts";
+import { gunzipBytes, gzipBytes, readGzippedR2Slice } from "../src/ci-gc.ts";
 import {
 	canonicalJson,
 	computeJobSpecHashes,
@@ -2841,5 +2841,96 @@ jobs:
 		expect(uncomp.envelope?.conclusion).toBe("success");
 		expect(uncomp.bytesRaw).toBe(res.bytesRaw);
 		expect(CI_LOG_ARCHIVE_PAGE_BYTES).toBe(2 * 1024 * 1024);
+	});
+
+	it("readGzippedR2Slice streams UTF-8-safe slices from gzipped R2 bodies and cancels early once page is full", async () => {
+		const enc = new TextEncoder();
+		const dec = new TextDecoder();
+		// Build a log with an emoji across a page boundary followed by high-entropy
+		// ASCII so the gzip payload spans dozens of chunks instead of collapsing to
+		// a single DEFLATE block.
+		const prefix = "hello";
+		const emoji = "😀"; // 4 UTF-8 bytes at offsets 5..8
+		const headBytes = enc.encode(`${prefix}${emoji}\n`);
+		const tailLen = 256 * 1024;
+		const fullBytes = new Uint8Array(headBytes.byteLength + tailLen);
+		fullBytes.set(headBytes, 0);
+		let rng = 0x12345678;
+		for (let i = 0; i < tailLen; i++) {
+			rng ^= rng << 13;
+			rng ^= rng >>> 17;
+			rng ^= rng << 5;
+			fullBytes[headBytes.byteLength + i] = 32 + ((rng >>> 0) % 95);
+		}
+		const gz = await gzipBytes(fullBytes);
+		expect(gz.byteLength).toBeGreaterThan(64 * 1024);
+
+		// Stream gz in small 1 KiB chunks and track how many chunks are pulled.
+		const makeTrackedStream = () => {
+			let offset = 0;
+			let pulledChunks = 0;
+			let cancelled = false;
+			const totalChunks = Math.ceil(gz.byteLength / 1024);
+			const stream = new ReadableStream<Uint8Array>(
+				{
+					pull(controller) {
+						if (offset >= gz.byteLength) {
+							controller.close();
+							return;
+						}
+						pulledChunks++;
+						const end = Math.min(gz.byteLength, offset + 1024);
+						controller.enqueue(gz.subarray(offset, end));
+						offset = end;
+					},
+					cancel() {
+						cancelled = true;
+					},
+				},
+				{ highWaterMark: 0 },
+			);
+			return {
+				stream,
+				stats: () => ({ pulledChunks, totalChunks, cancelled }),
+			};
+		};
+
+		// 1. Cut right in the middle of the 4-byte emoji (maxBytes=7): backs off to "hello" and stops early.
+		const s1 = makeTrackedStream();
+		const p1 = await readGzippedR2Slice(s1.stream, 0, 7, fullBytes.byteLength);
+		expect(dec.decode(p1.slice)).toBe("hello");
+		expect(p1.start).toBe(0);
+		expect(p1.totalBytes).toBe(fullBytes.byteLength);
+		expect(p1.eof).toBe(false);
+		expect(s1.stats().cancelled).toBe(true);
+		expect(s1.stats().pulledChunks).toBeLessThan(s1.stats().totalChunks);
+
+		// 2. Resume at offset 5 with maxBytes=2 (< 4-byte emoji): still emits the full emoji intact.
+		const s2 = makeTrackedStream();
+		const p2 = await readGzippedR2Slice(s2.stream, 5, 2, fullBytes.byteLength);
+		expect(dec.decode(p2.slice)).toBe(emoji);
+		expect(p2.start).toBe(5);
+		expect(p2.eof).toBe(false);
+		expect(s2.stats().cancelled).toBe(true);
+
+		// 3. Past EOF cancels immediately without pulling any chunks.
+		const s3 = makeTrackedStream();
+		const p3 = await readGzippedR2Slice(
+			s3.stream,
+			fullBytes.byteLength + 10,
+			1024,
+			fullBytes.byteLength,
+		);
+		expect(p3.slice.byteLength).toBe(0);
+		expect(p3.start).toBe(fullBytes.byteLength);
+		expect(p3.eof).toBe(true);
+		expect(s3.stats().cancelled).toBe(true);
+		expect(s3.stats().pulledChunks).toBe(0);
+
+		// 4. Unknown totalBytes (0) streams to EOF while still slicing cleanly.
+		const p4 = await readGzippedR2Slice(gz, 5, 5, 0);
+		expect(dec.decode(p4.slice)).toBe(`${emoji}\n`);
+		expect(p4.totalBytes).toBe(fullBytes.byteLength);
+		expect(p4.eof).toBe(false);
 	});
 });

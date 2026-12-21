@@ -33,6 +33,7 @@ import {
 	DEFAULT_CI_TTL_DAYS,
 	gunzipBytes,
 	gzipBytes,
+	readGzippedR2Slice,
 	sweepCIObjects,
 } from "../ci-gc.ts";
 import { signCIArtifactToken, signCICacheToken } from "../ci-artifacts-route.ts";
@@ -5751,20 +5752,30 @@ export function createCIService(
 				if (owner.mergeGroup === job.mergeGroup) commandId = owner.commandId;
 			}
 
-			const buildR2Page = (plain: Uint8Array) => {
-				const start = Math.min(afterOff, plain.byteLength);
-				const rest = plain.subarray(start);
-				const slice = rest.subarray(0, utf8SafePageLength(rest, maxBytes, true));
-				return create(GetCILogResponseSchema, {
-					runId: job.runId,
-					jobId: job.id,
-					source: "r2",
-					text: new TextDecoder().decode(slice),
-					nextOffset: BigInt(start + slice.byteLength),
-					eof: start + slice.byteLength >= plain.byteLength,
-					totalBytes: BigInt(plain.byteLength),
-					expiresAt: BigInt(job.logExpiresAt),
-				});
+			const readR2Page = async (obj: R2ObjectBody) => {
+				const metaRaw = Number(obj.customMetadata?.bytesRaw ?? 0);
+				const knownTotalBytes =
+					Number.isFinite(metaRaw) && metaRaw > 0 ? metaRaw : Math.max(0, job.logBytesRaw);
+				const src = obj.body ?? new Uint8Array(await obj.arrayBuffer());
+				const { slice, start, totalBytes, eof } = await readGzippedR2Slice(
+					src,
+					afterOff,
+					maxBytes,
+					knownTotalBytes,
+				);
+				return {
+					totalBytes,
+					response: create(GetCILogResponseSchema, {
+						runId: job.runId,
+						jobId: job.id,
+						source: "r2",
+						text: ciDiagDecoder.decode(slice),
+						nextOffset: BigInt(start + slice.byteLength),
+						eof,
+						totalBytes: BigInt(totalBytes),
+						expiresAt: BigInt(job.logExpiresAt),
+					}),
+				};
 			};
 
 			const readLivePage = async (cmdId: string) => {
@@ -5852,9 +5863,7 @@ export function createCIService(
 				if (job.logObjectKey && gcBucket) {
 					const obj = await gcBucket.get(job.logObjectKey);
 					if (obj) {
-						const gz = new Uint8Array(await obj.arrayBuffer());
-						const plain = await gunzipBytes(gz);
-						return buildR2Page(plain);
+						return (await readR2Page(obj)).response;
 					}
 				}
 				throw hotbedError(
@@ -5897,17 +5906,22 @@ export function createCIService(
 			// caller supplies a live cursor past the archived byte length (e.g. past a
 			// compaction marker) while CommandDO still holds unread live output (#16597).
 			if (job.logObjectKey && gcBucket) {
+				if (job.logBytesRaw > 0 && afterOff > job.logBytesRaw && commandId) {
+					const live = await readLivePage(commandId);
+					if (live.hasOutput && live.hasBytes) {
+						return live.response;
+					}
+				}
 				const obj = await gcBucket.get(job.logObjectKey);
 				if (obj) {
-					const gz = new Uint8Array(await obj.arrayBuffer());
-					const plain = await gunzipBytes(gz);
-					if (afterOff > plain.byteLength && commandId) {
+					const page = await readR2Page(obj);
+					if (afterOff > page.totalBytes && commandId) {
 						const live = await readLivePage(commandId);
 						if (live.hasOutput && live.hasBytes) {
 							return live.response;
 						}
 					}
-					return buildR2Page(plain);
+					return page.response;
 				}
 			}
 

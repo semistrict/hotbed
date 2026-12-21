@@ -1,6 +1,8 @@
 // R2 Object Store archival and TTL expiration for Hotbed CI logs, large job outputs,
 // and artifacts stored under `_ci/` (disjoint from CladeFS Crockford base32 cell prefixes).
 
+import { utf8SafePageLength } from "./settle.ts";
+
 export const DEFAULT_CI_R2_PREFIX = "_ci";
 export const DEFAULT_CI_TTL_DAYS = 14;
 export const DEFAULT_CI_GC_MAX_OBJECTS = 5000;
@@ -48,6 +50,140 @@ export async function gunzipBytes(input: Uint8Array): Promise<Uint8Array> {
 	const out = new Uint8Array(await new Response(ds.readable).arrayBuffer());
 	await writePromise;
 	return out;
+}
+
+/**
+ * Streams a gzipped R2 body through DecompressionStream and extracts only the
+ * UTF-8-safe page `[afterOff, afterOff + maxBytes)`. Keeps peak memory bounded
+ * to `max(maxBytes, 4)` instead of inflating a full multi-MiB log, and cancels
+ * the upstream stream early once the page is full whenever `knownTotalBytes` is
+ * already known (from R2 customMetadata or `ci_jobs.log_bytes_raw`).
+ */
+export async function readGzippedR2Slice(
+	source: ReadableStream<Uint8Array> | Uint8Array,
+	afterOff: number,
+	maxBytes: number,
+	knownTotalBytes = 0,
+): Promise<{
+	slice: Uint8Array;
+	start: number;
+	totalBytes: number;
+	eof: boolean;
+}> {
+	const startOff = Math.max(0, afterOff);
+	if (knownTotalBytes > 0 && startOff >= knownTotalBytes) {
+		if (!(source instanceof Uint8Array)) {
+			await source.cancel().catch(() => {});
+		}
+		return {
+			slice: new Uint8Array(0),
+			start: knownTotalBytes,
+			totalBytes: knownTotalBytes,
+			eof: true,
+		};
+	}
+
+	const rawStream =
+		source instanceof Uint8Array
+			? new ReadableStream<Uint8Array>({
+					start(controller) {
+						controller.enqueue(source);
+						controller.close();
+					},
+				})
+			: source;
+
+	// Hold at least 4 bytes so a 2..4-byte UTF-8 sequence starting at startOff
+	// completes intact even when maxBytes < 4 (#16599).
+	const readBudget = Math.max(maxBytes, 4);
+	const ds = new DecompressionStream("gzip") as unknown as TransformStream<Uint8Array, Uint8Array>;
+	const rawReader = rawStream.getReader();
+	const writer = ds.writable.getWriter();
+	const reader = ds.readable.getReader();
+
+	let stopPump = false;
+	let pumpErr: unknown;
+	const pump = (async () => {
+		try {
+			while (!stopPump) {
+				const { done, value } = await rawReader.read();
+				if (done) {
+					if (!stopPump) await writer.close();
+					return;
+				}
+				if (stopPump) return;
+				if (value && value.byteLength > 0) {
+					await writer.write(value);
+				}
+			}
+		} catch (err) {
+			if (!stopPump) {
+				pumpErr = err;
+				await writer.abort(err).catch(() => {});
+			}
+		}
+	})();
+
+	let pos = 0;
+	const parts: Uint8Array[] = [];
+	let collected = 0;
+	let hitEof = false;
+	let stoppedEarly = false;
+
+	try {
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) {
+				hitEof = true;
+				break;
+			}
+			if (!value || value.byteLength === 0) continue;
+			const chunkStart = pos;
+			const chunkEnd = pos + value.byteLength;
+			pos = chunkEnd;
+			if (chunkEnd <= startOff) continue;
+			if (collected < readBudget) {
+				const relStart = Math.max(0, startOff - chunkStart);
+				const need = readBudget - collected;
+				const relEnd = Math.min(value.byteLength, relStart + need);
+				const take = value.subarray(relStart, relEnd);
+				parts.push(take.slice());
+				collected += take.byteLength;
+			}
+			if (collected >= readBudget && knownTotalBytes > 0) {
+				stoppedEarly = true;
+				break;
+			}
+		}
+	} finally {
+		stopPump = true;
+		if (!hitEof) {
+			await reader.cancel().catch(() => {});
+			await rawReader.cancel().catch(() => {});
+			await writer.abort().catch(() => {});
+		}
+		await pump;
+		reader.releaseLock();
+		rawReader.releaseLock();
+		writer.releaseLock();
+	}
+	if (!stoppedEarly && pumpErr !== undefined) {
+		throw pumpErr;
+	}
+
+	const buf = new Uint8Array(collected);
+	let off = 0;
+	for (const p of parts) {
+		buf.set(p, off);
+		off += p.byteLength;
+	}
+	const totalBytes = stoppedEarly ? Math.max(knownTotalBytes, pos) : pos;
+	const start = Math.min(startOff, totalBytes);
+	const atEndOfStream = hitEof && start + collected >= totalBytes;
+	const safeLen = utf8SafePageLength(buf, maxBytes, atEndOfStream);
+	const slice = buf.subarray(0, safeLen);
+	const eof = start + slice.byteLength >= totalBytes;
+	return { slice, start, totalBytes, eof };
 }
 
 /**
