@@ -2523,4 +2523,55 @@ func TestApplyDetectsMissingPromisorObjectsAndHydratesWithoutWedging(t *testing.
 	if got, _ := os.ReadFile(filepath.Join(ws2, "top.txt")); string(got) != "t2-local\n" {
 		t.Fatalf("top.txt after hydration = %q, want t2-local", got)
 	}
+
+	// Also verify a dirty working-tree file whose blob is unchanged between
+	// HEAD and the target commit is caught by missingCheckoutObjects when its
+	// blob is missing from the local ODB (e.g. partial clone where a build
+	// modified a file on disk after its blob was omitted).
+	origin3 := t.TempDir()
+	git(t, origin3, "init", "--bare", "-q", "-b", "main")
+	git(t, origin3, "config", "uploadpack.allowfilter", "true")
+	work3 := t.TempDir()
+	git(t, "", "clone", "-q", origin3, work3)
+	write(t, filepath.Join(work3, "keep.txt"), "keep-v1\n")
+	write(t, filepath.Join(work3, "edit.txt"), "edit-v1\n")
+	git(t, work3, "add", ".")
+	git(t, work3, "commit", "-q", "-m", "c1")
+	c1Dirty := git(t, work3, "rev-parse", "HEAD")
+	keepBlob := git(t, work3, "rev-parse", "HEAD:keep.txt")
+	git(t, work3, "push", "-q", "origin", "main")
+
+	ws3 := t.TempDir()
+	git(t, "", "clone", "-q", "--filter=blob:none", "--no-checkout", "file://"+origin3, ws3)
+	if err := os.RemoveAll(origin3); err != nil {
+		t.Fatal(err)
+	}
+	// Populate working tree files and index from work3 without copying keepBlob
+	// into ws3's ODB, then dirty keep.txt on disk.
+	git(t, ws3, "--no-lazy-fetch", "read-tree", c1Dirty)
+	write(t, filepath.Join(ws3, "keep.txt"), "dirty-by-build\n")
+	write(t, filepath.Join(ws3, "edit.txt"), "edit-v1\n")
+	ws3Git := Git{Dir: ws3, Env: append(slices.Clone(identity), "GIT_TERMINAL_PROMPT=0")}
+
+	write(t, filepath.Join(work3, "edit.txt"), "edit-v2\n")
+	snap3, err := Snapshot(t.Context(), work3)
+	if err != nil {
+		t.Fatalf("Snapshot work3: %v", err)
+	}
+	var b5 bytes.Buffer
+	if _, err := BundleForSyncWithHave(t.Context(), snap3, c1Dirty, c1Dirty, &b5); err != nil {
+		t.Fatalf("BundleForSyncWithHave work3: %v", err)
+	}
+	bp5 := filepath.Join(t.TempDir(), "sync5.bundle")
+	if err := os.WriteFile(bp5, b5.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = ApplyWithTimings(t.Context(), ws3Git, bp5, snap3.Commit, c1Dirty, nil)
+	var me3 *MissingObjectsError
+	if !errors.As(err, &me3) {
+		t.Fatalf("dirty-file Apply err = %v, want *MissingObjectsError", err)
+	}
+	if !slices.Contains(me3.OIDs, keepBlob) {
+		t.Fatalf("dirty-file MissingObjectsError.OIDs = %v, want keep.txt blob %s", me3.OIDs, keepBlob)
+	}
 }

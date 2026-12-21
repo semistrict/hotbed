@@ -1549,6 +1549,113 @@ func missingTreeObjects(ctx context.Context, g Git, commit string) ([]string, er
 	return missing, nil
 }
 
+// isZeroHexOID reports whether hex is an all-zero Git OID (e.g. deleted entry in diff-index).
+func isZeroHexOID(hex string) bool {
+	if hex == "" {
+		return true
+	}
+	for i := 0; i < len(hex); i++ {
+		if hex[i] != '0' {
+			return false
+		}
+	}
+	return true
+}
+
+// missingCheckoutObjects checks in O(changed + dirty paths) whether every
+// object needed by `git checkout --detach --force <commit>` is present locally
+// on a partial clone, avoiding a full-repo `rev-list --objects` walk (which
+// costs 2-5s on large repos or cold DAX packfiles). Callers must have already
+// refreshed the index via refreshIndex.
+//
+// `git diff-index --raw -z --no-abbrev --no-renames <commit>` skips unchanged
+// clean subtrees via the index cache-tree and reports every blob that differs
+// between <commit> and the index OR is dirty/deleted in the working tree. If
+// diff-index fails (for instance because <commit>'s root tree or a changed
+// subtree is missing) or prevHead is empty, it falls back to missingTreeObjects.
+func missingCheckoutObjects(ctx context.Context, g Git, prevHead, commit string) ([]string, error) {
+	if prevHead == "" {
+		return missingTreeObjects(ctx, g, commit)
+	}
+	seen := make(map[string]struct{})
+	var candidates []string
+	var truncated bool
+	err := g.stream(ctx, func(r io.Reader) error {
+		br := bufio.NewReaderSize(r, 64*1024)
+		for {
+			meta, err := br.ReadBytes(0)
+			if errors.Is(err, io.EOF) {
+				if len(meta) == 0 {
+					return nil
+				}
+				return io.ErrUnexpectedEOF
+			}
+			if err != nil {
+				return err
+			}
+			// Discard the NUL-terminated path record.
+			for {
+				_, perr := br.ReadSlice(0)
+				if perr == nil {
+					break
+				}
+				if errors.Is(perr, bufio.ErrBufferFull) {
+					continue
+				}
+				return perr
+			}
+			meta = bytes.TrimPrefix(bytes.TrimSuffix(meta, []byte{0}), []byte{':'})
+			fields := bytes.Fields(meta)
+			if len(fields) < 5 {
+				continue
+			}
+			srcMode := string(fields[0])
+			if srcMode == "000000" || srcMode == "160000" {
+				continue
+			}
+			srcOID := string(fields[2])
+			if isZeroHexOID(srcOID) || ValidateSHA(srcOID) != nil {
+				continue
+			}
+			if _, dup := seen[srcOID]; !dup {
+				seen[srcOID] = struct{}{}
+				candidates = append(candidates, srcOID)
+				if len(candidates) >= maxMissingTreeObjects {
+					truncated = true
+					return nil
+				}
+			}
+		}
+	}, "--no-lazy-fetch", "diff-index", "--raw", "-z", "--no-abbrev", "--no-renames", commit, "--")
+	if err != nil || truncated {
+		return missingTreeObjects(ctx, g, commit)
+	}
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+	var in strings.Builder
+	for _, oid := range candidates {
+		in.WriteString(oid)
+		in.WriteByte('\n')
+	}
+	var out bytes.Buffer
+	if err := g.run(ctx, strings.NewReader(in.String()), &out, "--no-lazy-fetch", "cat-file", "--batch-check=%(objecttype)"); err != nil {
+		return missingTreeObjects(ctx, g, commit)
+	}
+	lines := strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n")
+	if len(lines) != len(candidates) {
+		return missingTreeObjects(ctx, g, commit)
+	}
+	var missing []string
+	for i, line := range lines {
+		if strings.TrimSpace(line) != "blob" {
+			missing = append(missing, candidates[i])
+		}
+	}
+	slices.Sort(missing)
+	return missing, nil
+}
+
 // Apply checks out a snapshot from a bundle in the workspace checkout g.Dir,
 // then each submodule snapshot in subs (parents before their submodules),
 // then every other submodule at the commit the snapshot records, and
@@ -1622,17 +1729,6 @@ func ApplyWithTimings(ctx context.Context, g Git, bundle, commit, base string, s
 	}
 	timings.Unbundle = time.Since(unbundleStart)
 
-	// On partial clones, verify every tree and blob of commit^{tree} is present
-	// locally BEFORE mutating the working tree. If an auto-captured base or
-	// earlier partial clone lacks a promisor blob/subtree, failing here leaves
-	// the checkout unmutated (no failing rollback, no wedged workspace) and
-	// returns the exact missing OIDs for immediate client hydration (#19280).
-	if hasPromisorPacks || isPromisorOrigin(ctx, g) {
-		if missing, merr := missingTreeObjects(ctx, g, commit); merr == nil && len(missing) > 0 {
-			return 0, timings, &MissingObjectsError{Commit: commit, OIDs: missing}
-		}
-	}
-
 	failAfterMutation := func(err error) (int, ApplyTimings, error) {
 		rbErr := rollbackApply(ctx, g, prevHead)
 		if errors.Is(err, errSubmoduleCleanup) {
@@ -1647,7 +1743,24 @@ func ApplyWithTimings(ctx context.Context, g Git, bundle, commit, base string, s
 	}
 
 	checkoutStart := time.Now()
-	if err := checkoutFetchedWithGitDir(ctx, g, gitDir, commit); err != nil {
+	indexRefreshed := false
+	// On partial clones, verify every tree and blob checkout will read is
+	// present locally BEFORE mutating the working tree. Using diff-index after
+	// a single update-index refresh keeps the check O(changed + dirty paths)
+	// (~5ms even on kernel-sized repos) and falls back to missingTreeObjects if
+	// a tree object itself is missing (#19280).
+	if hasPromisorPacks || isPromisorOrigin(ctx, g) {
+		if err := refreshIndex(ctx, g); err != nil {
+			timings.Checkout = time.Since(checkoutStart)
+			return 0, timings, err
+		}
+		indexRefreshed = true
+		if missing, merr := missingCheckoutObjects(ctx, g, prevHead, commit); merr == nil && len(missing) > 0 {
+			timings.Checkout = time.Since(checkoutStart)
+			return 0, timings, &MissingObjectsError{Commit: commit, OIDs: missing}
+		}
+	}
+	if err := checkoutFetchedWithOptions(ctx, g, gitDir, commit, indexRefreshed); err != nil {
 		timings.Checkout = time.Since(checkoutStart)
 		return failAfterMutation(err)
 	}
@@ -2636,13 +2749,7 @@ func checkoutFetched(ctx context.Context, g Git, commit string) error {
 	return checkoutFetchedWithGitDir(ctx, g, "", commit)
 }
 
-func checkoutFetchedWithGitDir(ctx context.Context, g Git, gitDir, commit string) error {
-	if err := ValidateSHA(commit); err != nil {
-		return fmt.Errorf("invalid commit: %w", err)
-	}
-	if err := deinitDroppedWithGitDir(ctx, g, gitDir, commit); err != nil {
-		return err
-	}
+func refreshIndex(ctx context.Context, g Git) error {
 	// Re-stat the index first: a file whose stat info drifted (a copy, a
 	// touch) but whose content is unchanged would otherwise be rewritten by
 	// the forced checkout, and get a new mtime for nothing. Stay strictly
@@ -2650,9 +2757,28 @@ func checkoutFetchedWithGitDir(ctx context.Context, g Git, gitDir, commit string
 	// promisor fetches during workspace sync.
 	if _, err := g.Run(ctx, "-c", "core.fsync=none", "--no-lazy-fetch", "update-index", "-q", "--refresh"); err != nil {
 		// update-index exits 1 when files differ from the index, which a
-		// workspace with local edits does; checkout below handles them.
+		// workspace with local edits does; checkout handles them.
 		var exit *exec.ExitError
 		if !errors.As(err, &exit) {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkoutFetchedWithGitDir(ctx context.Context, g Git, gitDir, commit string) error {
+	return checkoutFetchedWithOptions(ctx, g, gitDir, commit, false)
+}
+
+func checkoutFetchedWithOptions(ctx context.Context, g Git, gitDir, commit string, indexRefreshed bool) error {
+	if err := ValidateSHA(commit); err != nil {
+		return fmt.Errorf("invalid commit: %w", err)
+	}
+	if err := deinitDroppedWithGitDir(ctx, g, gitDir, commit); err != nil {
+		return err
+	}
+	if !indexRefreshed {
+		if err := refreshIndex(ctx, g); err != nil {
 			return err
 		}
 	}
