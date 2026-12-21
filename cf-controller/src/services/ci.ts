@@ -210,6 +210,188 @@ export const MAX_JOB_ERROR_MSG_BYTES = 4 * 1024;
 
 const ciDiagEncoder = new TextEncoder();
 const ciDiagDecoder = new TextDecoder();
+const RESULT_MARKER_BYTES = ciDiagEncoder.encode(RESULT_MARKER);
+const EMPTY_BYTES = new Uint8Array(0);
+const NEWLINE_BYTE = new Uint8Array([0x0a]);
+// Page size for streaming CommandDO output into R2 gzip archival so archiving a
+// 20-32 MiB CI log keeps ControllerDO peak memory ~4-6 MiB instead of >200 MiB.
+export const CI_LOG_ARCHIVE_PAGE_BYTES = 2 * 1024 * 1024;
+const CI_LOG_CARRY_FLUSH_BYTES = 256 * 1024;
+
+function decodeBase64Utf8(b64: string): string {
+	const bin = atob(b64.trim());
+	const bytes = new Uint8Array(bin.length);
+	for (let i = 0; i < bin.length; i++) {
+		bytes[i] = bin.charCodeAt(i);
+	}
+	return ciDiagDecoder.decode(bytes);
+}
+
+function findMarkerBytes(buf: Uint8Array, from = 0): number {
+	const mLen = RESULT_MARKER_BYTES.byteLength;
+	const firstByte = RESULT_MARKER_BYTES[0]!;
+	const limit = buf.byteLength - mLen;
+	let pos = from;
+	while (pos <= limit) {
+		const idx = buf.indexOf(firstByte, pos);
+		if (idx < 0 || idx > limit) return -1;
+		let match = true;
+		for (let i = 1; i < mLen; i++) {
+			if (buf[idx + i] !== RESULT_MARKER_BYTES[i]) {
+				match = false;
+				break;
+			}
+		}
+		if (match) return idx;
+		pos = idx + 1;
+	}
+	return -1;
+}
+
+function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
+	if (a.byteLength === 0) return b;
+	if (b.byteLength === 0) return a;
+	const out = new Uint8Array(a.byteLength + b.byteLength);
+	out.set(a, 0);
+	out.set(b, a.byteLength);
+	return out;
+}
+
+function tryParseMarkerLine(line: Uint8Array): {
+	matched: boolean;
+	envelope: ExecResultEnvelope | null;
+} {
+	const idx = findMarkerBytes(line);
+	if (idx < 0) return { matched: false, envelope: null };
+	const b64 = ciDiagDecoder.decode(line.subarray(idx + RESULT_MARKER_BYTES.byteLength)).trim();
+	try {
+		return {
+			matched: true,
+			envelope: JSON.parse(decodeBase64Utf8(b64)) as ExecResultEnvelope,
+		};
+	} catch {
+		// Malformed marker line is still stripped from the archived log.
+		return { matched: true, envelope: null };
+	}
+}
+
+/**
+ * Streams raw CI command log chunks directly into a gzip CompressionStream while
+ * stripping and parsing `::hotbed-ci-result::` marker lines at the byte level.
+ * Avoids concatenating multi-MiB logs into a full Uint8Array + UTF-16 string +
+ * `.split("\n")` array inside ControllerDO's 128 MiB Workers isolate.
+ */
+export async function extractCIResultAndStreamGzip(
+	chunks: AsyncIterable<Uint8Array>,
+	compress: boolean,
+): Promise<{
+	envelope: ExecResultEnvelope | null;
+	bytesRaw: number;
+	compressed: Uint8Array | null;
+}> {
+	let writer: WritableStreamDefaultWriter<Uint8Array> | null = null;
+	let compressedPromise: Promise<ArrayBuffer> | null = null;
+	if (compress) {
+		const cs = new CompressionStream("gzip");
+		writer = cs.writable.getWriter();
+		compressedPromise = new Response(cs.readable).arrayBuffer();
+	}
+
+	let envelope: ExecResultEnvelope | null = null;
+	let bytesRaw = 0;
+	let carry: Uint8Array = EMPTY_BYTES;
+	const overlapTail = RESULT_MARKER_BYTES.byteLength - 1;
+
+	const emitRaw = async (data: Uint8Array): Promise<void> => {
+		if (data.byteLength === 0) return;
+		bytesRaw += data.byteLength;
+		if (writer) await writer.write(data);
+	};
+
+	try {
+		for await (const chunk of chunks) {
+			if (chunk.byteLength === 0) continue;
+			const firstNl = chunk.indexOf(0x0a);
+			if (firstNl < 0) {
+				carry = concatBytes(carry, chunk);
+				if (carry.byteLength > CI_LOG_CARRY_FLUSH_BYTES && findMarkerBytes(carry) < 0) {
+					const flushLen = carry.byteLength - overlapTail;
+					await emitRaw(carry.subarray(0, flushLen));
+					carry = carry.slice(flushLen);
+				}
+				continue;
+			}
+
+			// 1. Complete the carried line up to firstNl.
+			const firstLine =
+				carry.byteLength > 0
+					? concatBytes(carry, chunk.subarray(0, firstNl))
+					: chunk.subarray(0, firstNl);
+			carry = EMPTY_BYTES;
+			const firstMatch = tryParseMarkerLine(firstLine);
+			if (firstMatch.matched) {
+				if (firstMatch.envelope) envelope = firstMatch.envelope;
+			} else {
+				await emitRaw(firstLine);
+				await emitRaw(NEWLINE_BYTE);
+			}
+
+			// 2. Process all complete lines in (firstNl, lastNl] via zero-copy fast path.
+			const lastNl = chunk.lastIndexOf(0x0a);
+			if (lastNl > firstNl) {
+				const mid = chunk.subarray(firstNl + 1, lastNl + 1);
+				let pos = 0;
+				while (pos < mid.byteLength) {
+					const hit = findMarkerBytes(mid, pos);
+					if (hit < 0) {
+						await emitRaw(pos === 0 ? mid : mid.subarray(pos));
+						break;
+					}
+					const prevNl = hit > pos ? mid.lastIndexOf(0x0a, hit - 1) : -1;
+					const lineStart = prevNl >= pos ? prevNl + 1 : pos;
+					const lineEnd = mid.indexOf(0x0a, hit);
+					if (lineStart > pos) {
+						await emitRaw(mid.subarray(pos, lineStart));
+					}
+					const m = tryParseMarkerLine(mid.subarray(lineStart, lineEnd));
+					if (m.envelope) envelope = m.envelope;
+					pos = lineEnd + 1;
+				}
+			}
+
+			// 3. Copy only the tiny trailing partial line so this page buffer can be GC'd.
+			const tailStart = lastNl + 1;
+			if (tailStart < chunk.byteLength) {
+				carry = chunk.slice(tailStart);
+			}
+		}
+
+		// Flush any trailing unterminated line at EOF.
+		if (carry.byteLength > 0) {
+			const tailMatch = tryParseMarkerLine(carry);
+			if (tailMatch.matched) {
+				if (tailMatch.envelope) envelope = tailMatch.envelope;
+			} else {
+				await emitRaw(carry);
+			}
+		}
+
+		if (writer && compressedPromise) {
+			await writer.close();
+			const compressed = new Uint8Array(await compressedPromise);
+			return { envelope, bytesRaw, compressed };
+		}
+		return { envelope, bytesRaw, compressed: null };
+	} catch (err) {
+		if (writer) {
+			await writer.abort(err).catch(() => {});
+		}
+		if (compressedPromise) {
+			await compressedPromise.catch(() => {});
+		}
+		throw err;
+	}
+}
 
 export function truncateUtf8Text(text: string, maxBytes: number, suffix = ""): string {
 	if (!text || maxBytes <= 0) return "";
@@ -1337,19 +1519,19 @@ export function createCIService(
 		}
 	}
 
-	async function putR2Gzipped(
+	async function putR2Compressed(
 		kind: string,
 		runId: string,
 		jobId: string,
 		name: string,
 		objectKey: string,
-		rawBytes: Uint8Array,
+		compressed: Uint8Array,
+		bytesRaw: number,
 		ttlMs = DEFAULT_TTL_MS,
 	): Promise<CIBlobRow | null> {
 		if (!gcBucket) return null;
 		const nowMs = ctrl.now();
 		const expiresAt = nowMs + ttlMs;
-		const compressed = await gzipBytes(rawBytes);
 		await gcBucket.put(objectKey, compressed, {
 			httpMetadata: { contentType: "application/gzip" },
 			customMetadata: {
@@ -1357,7 +1539,7 @@ export function createCIService(
 				runId,
 				jobId,
 				name,
-				bytesRaw: String(rawBytes.byteLength),
+				bytesRaw: String(bytesRaw),
 				expiresAt: String(expiresAt),
 			},
 		});
@@ -1368,7 +1550,7 @@ export function createCIService(
 			jobId,
 			name,
 			bucket: GC_BUCKET_NAME,
-			bytesRaw: rawBytes.byteLength,
+			bytesRaw,
 			bytesStored: compressed.byteLength,
 			contentType: "application/gzip",
 			createdAt: nowMs,
@@ -1376,6 +1558,29 @@ export function createCIService(
 		};
 		ctrl.store.ci.upsertBlob(row);
 		return row;
+	}
+
+	async function putR2Gzipped(
+		kind: string,
+		runId: string,
+		jobId: string,
+		name: string,
+		objectKey: string,
+		rawBytes: Uint8Array,
+		ttlMs = DEFAULT_TTL_MS,
+	): Promise<CIBlobRow | null> {
+		if (!gcBucket) return null;
+		const compressed = await gzipBytes(rawBytes);
+		return putR2Compressed(
+			kind,
+			runId,
+			jobId,
+			name,
+			objectKey,
+			compressed,
+			rawBytes.byteLength,
+			ttlMs,
+		);
 	}
 
 	async function offloadLargeOutputs(
@@ -1588,15 +1793,6 @@ export function createCIService(
 			bin += String.fromCharCode(bytes[i]);
 		}
 		return btoa(bin);
-	}
-
-	function decodeBase64Utf8(b64: string): string {
-		const bin = atob(b64.trim());
-		const bytes = new Uint8Array(bin.length);
-		for (let i = 0; i < bin.length; i++) {
-			bytes[i] = bin.charCodeAt(i);
-		}
-		return new TextDecoder().decode(bytes);
 	}
 
 	function estimateJobMemoryBytes(
@@ -2223,48 +2419,60 @@ export function createCIService(
 		if (!job.commandId) {
 			return { envelope: null, logKey: "", bytesRaw: 0, expiresAt: 0 };
 		}
-		const stream = await ctrl.commands.readOutputChunks(job.commandId, 0);
-		if (!stream.hasOutput || stream.chunks.length === 0) {
+		const firstPage = await ctrl.commands.readOutputChunks(
+			job.commandId,
+			0,
+			CI_LOG_ARCHIVE_PAGE_BYTES,
+		);
+		if (!firstPage.hasOutput || firstPage.chunks.length === 0) {
 			return { envelope: null, logKey: "", bytesRaw: 0, expiresAt: 0 };
 		}
-		let totalLen = 0;
-		for (const c of stream.chunks) totalLen += c.data.byteLength;
-		const merged = new Uint8Array(totalLen);
-		let off = 0;
-		for (const c of stream.chunks) {
-			merged.set(c.data, off);
-			off += c.data.byteLength;
-		}
-		const fullText = new TextDecoder().decode(merged);
-		let envelope: ExecResultEnvelope | null = null;
-		const cleanLines: string[] = [];
-		for (const line of fullText.split("\n")) {
-			const idx = line.indexOf(RESULT_MARKER);
-			if (idx >= 0) {
-				const b64 = line.slice(idx + RESULT_MARKER.length).trim();
-				try {
-					envelope = JSON.parse(decodeBase64Utf8(b64)) as ExecResultEnvelope;
-				} catch {
-					// ignore malformed marker
+		async function* iterCommandLogChunks(): AsyncGenerator<Uint8Array> {
+			let page = firstPage;
+			let cursor = 0;
+			for (;;) {
+				for (const c of page.chunks) {
+					if (c.nextOffset <= cursor) continue;
+					if (c.offset < cursor && c.nextOffset - c.offset === c.data.byteLength) {
+						yield c.data.subarray(cursor - c.offset);
+					} else {
+						yield c.data;
+					}
+					cursor = c.nextOffset;
 				}
-				continue;
+				if (!page.hasMore || page.eof) break;
+				const nextPage = await ctrl.commands.readOutputChunks(
+					job.commandId,
+					cursor,
+					CI_LOG_ARCHIVE_PAGE_BYTES,
+				);
+				if (!nextPage.hasOutput || nextPage.chunks.length === 0) break;
+				const lastNext = nextPage.chunks[nextPage.chunks.length - 1]!.nextOffset;
+				if (lastNext <= cursor) break;
+				page = nextPage;
 			}
-			cleanLines.push(line);
 		}
-		const cleanBytes = new TextEncoder().encode(cleanLines.join("\n"));
-		const key = `${DEFAULT_CI_R2_PREFIX}/${ctrl.clusterId}/logs/${sanitizeKey(run.id)}/${sanitizeKey(job.id)}-a${job.attempt}.log.gz`;
-		const blob = await putR2Gzipped(
-			"log",
-			run.id,
-			job.id,
-			`attempt-${job.attempt}`,
-			key,
-			cleanBytes,
+
+		const { envelope, bytesRaw, compressed } = await extractCIResultAndStreamGzip(
+			iterCommandLogChunks(),
+			Boolean(gcBucket),
 		);
+		const key = `${DEFAULT_CI_R2_PREFIX}/${ctrl.clusterId}/logs/${sanitizeKey(run.id)}/${sanitizeKey(job.id)}-a${job.attempt}.log.gz`;
+		const blob = compressed
+			? await putR2Compressed(
+					"log",
+					run.id,
+					job.id,
+					`attempt-${job.attempt}`,
+					key,
+					compressed,
+					bytesRaw,
+				)
+			: null;
 		return {
 			envelope,
 			logKey: blob?.objectKey ?? "",
-			bytesRaw: cleanBytes.byteLength,
+			bytesRaw,
 			expiresAt: blob?.expiresAt ?? 0,
 		};
 	}

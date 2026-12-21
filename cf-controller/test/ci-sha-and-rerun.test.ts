@@ -12,6 +12,7 @@ import { createFetchClient } from "@connectrpc/connect/protocol";
 import { createTransport } from "@connectrpc/connect/protocol-connect";
 import { describe, expect, it } from "vite-plus/test";
 import { signGitHubWebhookBody } from "../src/ci-github.ts";
+import { gunzipBytes } from "../src/ci-gc.ts";
 import {
 	canonicalJson,
 	computeJobSpecHashes,
@@ -37,6 +38,7 @@ import {
 	StartCIRunRequestSchema,
 } from "../src/gen/hotbed/v1/hotbed_pb.ts";
 import {
+	CI_LOG_ARCHIVE_PAGE_BYTES,
 	MAX_JOB_ANNOTATIONS,
 	MAX_JOB_ERROR_MSG_BYTES,
 	MAX_JOB_SUMMARY_BYTES,
@@ -47,6 +49,7 @@ import {
 	boundRunDetailSummaries,
 	collectRunDetailAnnotations,
 	createCIService,
+	extractCIResultAndStreamGzip,
 } from "../src/services/ci.ts";
 import type { WorkspaceHelpers } from "../src/services/workspaces.ts";
 import type {
@@ -2793,5 +2796,50 @@ jobs:
 		expect(fairAnns.filter((a) => a.jobId === "j1")).toHaveLength(1);
 		expect(fairAnns.filter((a) => a.jobId === "j2")).toHaveLength(4);
 		expect(fairAnns.at(-1)?.title).toBe("annotations truncated");
+	});
+
+	it("extractCIResultAndStreamGzip streams chunks into gzip, handles split markers and >256 KiB single lines, and strips malformed markers", async () => {
+		const enc = new TextEncoder();
+		const dec = new TextDecoder();
+		const markerPayload = btoa(
+			JSON.stringify({
+				conclusion: "success",
+				sha: "c".repeat(40),
+				outputs: { result: "ok" },
+			}),
+		);
+		const hugeLine = "Z".repeat(300 * 1024);
+		const parts = [
+			enc.encode("line-1\n"),
+			// Split marker across two chunks + malformed marker in the middle.
+			enc.encode("before\n::hotbed-ci-result::not-valid-base64!!!\n::hotbed-ci-"),
+			enc.encode(`result::${markerPayload}\nafter\n`),
+			// Giant single line with no newline split across two chunks.
+			enc.encode(hugeLine.slice(0, 180 * 1024)),
+			enc.encode(hugeLine.slice(180 * 1024)),
+			enc.encode("\ntail-no-nl"),
+		];
+		async function* gen() {
+			for (const p of parts) yield p;
+		}
+		const res = await extractCIResultAndStreamGzip(gen(), true);
+		expect(res.envelope).toMatchObject({
+			conclusion: "success",
+			sha: "c".repeat(40),
+			outputs: { result: "ok" },
+		});
+		expect(res.compressed).not.toBeNull();
+		const plain = dec.decode(await gunzipBytes(res.compressed!));
+		const expected = `line-1\nbefore\nafter\n${hugeLine}\ntail-no-nl`;
+		expect(plain).toBe(expected);
+		expect(res.bytesRaw).toBe(enc.encode(expected).byteLength);
+		expect(plain).not.toContain("::hotbed-ci-result::");
+
+		// When compress=false (no R2 bucket), still extracts envelope and byte count without gzipping.
+		const uncomp = await extractCIResultAndStreamGzip(gen(), false);
+		expect(uncomp.compressed).toBeNull();
+		expect(uncomp.envelope?.conclusion).toBe("success");
+		expect(uncomp.bytesRaw).toBe(res.bytesRaw);
+		expect(CI_LOG_ARCHIVE_PAGE_BYTES).toBe(2 * 1024 * 1024);
 	});
 });
