@@ -357,4 +357,16 @@ func TestStoreStreamBufferCapturesInfoWarnErrorAndAcks(t *testing.T) {
 	if count, urgent := st.StreamStats(); count != 0 || urgent {
 		t.Fatalf("after full Ack: StreamStats = (%d, %v), want (0, false)", count, urgent)
 	}
+
+	// Evicting a buffered WARN entry from a full ring clears urgent cleanly.
+	logger.Warn("evict-me")
+	if count, urgent := st.StreamStats(); count != 1 || !urgent {
+		t.Fatalf("after single WARN: StreamStats = (%d, %v), want (1, true)", count, urgent)
+	}
+	for range maxStreamBuffer {
+		logger.Info("filler")
+	}
+	if count, urgent := st.StreamStats(); count != maxStreamBuffer || urgent {
+		t.Fatalf("after ring eviction of WARN: StreamStats = (%d, %v), want (%d, false)", count, urgent, maxStreamBuffer)
+	}
 }

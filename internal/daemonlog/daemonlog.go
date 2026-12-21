@@ -23,6 +23,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"google.golang.org/protobuf/proto"
 
@@ -117,7 +118,12 @@ type Store struct {
 	streamEpoch  string
 	streamSeq    int64
 	streamBuf    []*pb.DaemonLogEntry
+	streamUrgent int
 	streamKicked chan struct{}
+}
+
+func isUrgentLevel(lvl pb.DaemonLogLevel) bool {
+	return lvl == pb.DaemonLogLevel_DAEMON_LOG_LEVEL_WARN || lvl == pb.DaemonLogLevel_DAEMON_LOG_LEVEL_ERROR
 }
 
 func randomEpoch() string {
@@ -210,14 +216,7 @@ func (s *Store) StreamStats() (count int, urgent bool) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	count = len(s.streamBuf)
-	for _, e := range s.streamBuf {
-		if e.Level == pb.DaemonLogLevel_DAEMON_LOG_LEVEL_WARN || e.Level == pb.DaemonLogLevel_DAEMON_LOG_LEVEL_ERROR {
-			urgent = true
-			break
-		}
-	}
-	return count, urgent
+	return len(s.streamBuf), s.streamUrgent > 0
 }
 
 // PendingStream returns up to limit buffered slog entries fitting within
@@ -256,6 +255,9 @@ func (s *Store) AckStream(ackedSeq int64) {
 	defer s.mu.Unlock()
 	drop := 0
 	for drop < len(s.streamBuf) && s.streamBuf[drop].Seq <= ackedSeq {
+		if isUrgentLevel(s.streamBuf[drop].Level) {
+			s.streamUrgent--
+		}
 		drop++
 	}
 	if drop == 0 {
@@ -544,12 +546,24 @@ func (s *Store) openActiveLocked() error {
 }
 
 func (s *Store) appendLine(raw []byte) {
-	line := normalizeRecord(raw, s.cfg.MaxRecordBytes)
-	if len(line) == 0 {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
 		return
 	}
-	entry, parsed := parseLine(line, "", "", "")
-	at, lvl := extractMeta(line)
+	var line []byte
+	parseSrc := trimmed
+	if len(trimmed)+1 > s.cfg.MaxRecordBytes {
+		line = normalizeRecord(trimmed, s.cfg.MaxRecordBytes)
+		if len(line) == 0 {
+			return
+		}
+		parseSrc = line
+	}
+	entry, parsed := parseLine(parseSrc, "", "", "")
+	if !parsed {
+		return
+	}
+	at, lvl := entry.At, entry.Level
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -559,28 +573,39 @@ func (s *Store) appendLine(raw []byte) {
 	now := s.cfg.Now()
 	if at == 0 {
 		at = now.UnixMilli()
+		entry.At = at
 	}
-	if parsed {
-		if entry.At == 0 {
-			entry.At = at
+	s.streamSeq++
+	entry.Seq = s.streamSeq
+	if len(s.streamBuf) >= maxStreamBuffer {
+		if isUrgentLevel(s.streamBuf[0].Level) {
+			s.streamUrgent--
 		}
-		s.streamSeq++
-		entry.Seq = s.streamSeq
-		if len(s.streamBuf) >= maxStreamBuffer {
-			copy(s.streamBuf, s.streamBuf[1:])
-			s.streamBuf[len(s.streamBuf)-1] = entry
-		} else {
-			s.streamBuf = append(s.streamBuf, entry)
-		}
-		select {
-		case s.streamKicked <- struct{}{}:
-		default:
-		}
+		copy(s.streamBuf, s.streamBuf[1:])
+		s.streamBuf[len(s.streamBuf)-1] = entry
+	} else {
+		s.streamBuf = append(s.streamBuf, entry)
+	}
+	if isUrgentLevel(entry.Level) {
+		s.streamUrgent++
+	}
+	select {
+	case s.streamKicked <- struct{}{}:
+	default:
 	}
 	// Local rotating JSONL files keep WARN and ERROR only; INFO is streamed to
 	// WorkerDO without inflating local daemon-logs disk budgets.
-	if lvl != pb.DaemonLogLevel_DAEMON_LOG_LEVEL_WARN && lvl != pb.DaemonLogLevel_DAEMON_LOG_LEVEL_ERROR {
+	if !isUrgentLevel(lvl) {
 		return
+	}
+	if line == nil {
+		if len(raw) == len(trimmed)+1 && raw[len(trimmed)] == '\n' {
+			line = raw
+		} else {
+			line = make([]byte, len(trimmed)+1)
+			copy(line, trimmed)
+			line[len(trimmed)] = '\n'
+		}
 	}
 	if s.file == nil {
 		if err := s.openActiveLocked(); err != nil {
@@ -791,10 +816,10 @@ func truncateUTF8(s string, maxBytes int) string {
 	if len(s) <= maxBytes {
 		return s
 	}
-	r := []rune(s)
 	var b strings.Builder
-	for _, ch := range r {
-		if b.Len()+len(string(ch))+3 > maxBytes {
+	b.Grow(max(0, maxBytes))
+	for _, ch := range s {
+		if b.Len()+utf8.RuneLen(ch)+3 > maxBytes {
 			break
 		}
 		b.WriteRune(ch)

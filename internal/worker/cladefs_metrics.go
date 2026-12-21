@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	cladefsdv1 "github.com/semistrict/cladefs/go/cladefsd/v1"
@@ -39,14 +40,34 @@ func sampleCladefsObjectStore(ctx context.Context, store *cladefs.Store, metrics
 	out.Peers = peers
 	sctx, scancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer scancel()
-	if stats, serr := store.GetStats(sctx, &cladefsdv1.GetStatsRequest{
+	var (
+		stats    *cladefsdv1.GetStatsResponse
+		promText string
+		promOK   bool
+	)
+	if metricsURL != "" {
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			promText, promOK = fetchLocalCladefsMetrics(sctx, metricsURL)
+		}()
+		if s, serr := store.GetStats(sctx, &cladefsdv1.GetStatsRequest{
+			WaitMs:             500,
+			LeaveOutHistograms: true,
+		}); serr == nil {
+			stats = s
+		}
+		wg.Wait()
+	} else if s, serr := store.GetStats(sctx, &cladefsdv1.GetStatsRequest{
 		WaitMs:             500,
 		LeaveOutHistograms: true,
 	}); serr == nil {
-		applyCladefsStats(out, stats)
+		stats = s
 	}
-	if metricsURL != "" {
-		scrapeLocalCladefsMetrics(sctx, metricsURL, out)
+	applyCladefsStats(out, stats)
+	if promOK {
+		applyCladefsPrometheusMetrics(out, promText)
 	}
 	return out, nil
 }
@@ -85,27 +106,24 @@ func applyCladefsStats(out *pb.ObjectStoreStats, stats *cladefsdv1.GetStatsRespo
 
 var cladefsMetricsHTTP = &http.Client{Timeout: 500 * time.Millisecond}
 
-func scrapeLocalCladefsMetrics(ctx context.Context, url string, out *pb.ObjectStoreStats) bool {
-	if out == nil {
-		return false
-	}
+func fetchLocalCladefsMetrics(ctx context.Context, url string) (string, bool) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return false
+		return "", false
 	}
 	resp, err := cladefsMetricsHTTP.Do(req)
 	if err != nil {
-		return false
+		return "", false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return false
+		return "", false
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if err != nil {
-		return false
+		return "", false
 	}
-	return applyCladefsPrometheusMetrics(out, string(body))
+	return string(body), true
 }
 
 func applyCladefsPrometheusMetrics(out *pb.ObjectStoreStats, text string) bool {
@@ -122,7 +140,7 @@ func applyCladefsPrometheusMetrics(out *pb.ObjectStoreStats, text string) bool {
 		uploadPending    uint64
 		sawHostDiskCells bool
 	)
-	for _, line := range strings.Split(text, "\n") {
+	for line := range strings.SplitSeq(text, "\n") {
 		name, labels, val, ok := parsePromLine(line)
 		if !ok {
 			continue
@@ -245,28 +263,38 @@ func applyCladefsPrometheusMetrics(out *pb.ObjectStoreStats, text string) bool {
 // counters by source.
 func applyPartFetch(f *pb.PartFetches, name, source string, val uint64) {
 	var dst *uint64
-	switch name + "/" + source {
-	case "cladefsd_part_fetches_total/memory":
-		dst = &f.Memory
-	case "cladefsd_part_fetch_bytes_total/memory":
-		dst = &f.MemoryBytes
-	case "cladefsd_part_fetches_total/part_cache":
-		dst = &f.PartCache
-	case "cladefsd_part_fetch_bytes_total/part_cache":
-		dst = &f.PartCacheBytes
-	case "cladefsd_part_fetches_total/peer":
-		dst = &f.Peer
-	case "cladefsd_part_fetch_bytes_total/peer":
-		dst = &f.PeerBytes
-	case "cladefsd_part_fetches_total/bucket":
-		dst = &f.Bucket
-	case "cladefsd_part_fetch_bytes_total/bucket":
-		dst = &f.BucketBytes
-	case "cladefsd_tail_fetches_total/part_cache":
-		dst = &f.TailsFromPartCache
-	case "cladefsd_tail_fetches_total/bucket":
-		dst = &f.TailsFromBucket
-	default:
+	switch name {
+	case "cladefsd_part_fetches_total":
+		switch source {
+		case "memory":
+			dst = &f.Memory
+		case "part_cache":
+			dst = &f.PartCache
+		case "peer":
+			dst = &f.Peer
+		case "bucket":
+			dst = &f.Bucket
+		}
+	case "cladefsd_part_fetch_bytes_total":
+		switch source {
+		case "memory":
+			dst = &f.MemoryBytes
+		case "part_cache":
+			dst = &f.PartCacheBytes
+		case "peer":
+			dst = &f.PeerBytes
+		case "bucket":
+			dst = &f.BucketBytes
+		}
+	case "cladefsd_tail_fetches_total":
+		switch source {
+		case "part_cache":
+			dst = &f.TailsFromPartCache
+		case "bucket":
+			dst = &f.TailsFromBucket
+		}
+	}
+	if dst == nil {
 		slog.Warn("cladefsd fetch counter with an unknown source", "metric", name, "source", source)
 		return
 	}
@@ -300,7 +328,7 @@ func partCacheShard(labels string, state uint64) *pb.PartCacheShard {
 // (`a="x",b="y"`), or "" if it is absent. cladefsd's label values never
 // contain commas or escaped quotes.
 func promLabel(labels, key string) string {
-	for _, kv := range strings.Split(labels, ",") {
+	for kv := range strings.SplitSeq(labels, ",") {
 		k, v, ok := strings.Cut(kv, "=")
 		if ok && strings.TrimSpace(k) == key {
 			return strings.Trim(strings.TrimSpace(v), `"`)
