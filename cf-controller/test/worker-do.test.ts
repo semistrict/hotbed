@@ -926,4 +926,72 @@ describe("WorkerDO per-org / per-worker SQLite storage", () => {
 			);
 		}
 	});
+
+	it("batches multi-row worker_logs and worker_events inserts cleanly across duplicates and levels", async () => {
+		const testEnv = env as unknown as ControllerEnv;
+		const stub = testEnv.WORKER.getByName(workerDoName("cluster-batch", "node-batch"));
+		const now = Date.now();
+		// 30 entries (>2 multi-row batches of 12) mixing INFO, WARN, ERROR.
+		const firstBatch = Array.from({ length: 30 }, (_, i) => ({
+			at: now - 5000 + i * 10,
+			level:
+				i % 10 === 0
+					? DaemonLogLevel.ERROR
+					: i % 5 === 0
+						? DaemonLogLevel.WARN
+						: DaemonLogLevel.INFO,
+			msg: `msg-${i + 1}`,
+			attrsJson: "",
+			sourceLoc: "",
+			seq: i + 1,
+		}));
+		const r1 = await stub.appendLogs({
+			nodeId: "node-batch",
+			host: "batch-host",
+			epoch: "ep-batch",
+			entries: firstBatch,
+			nowMs: now,
+		});
+		expect(r1.ackedSeq).toBe(30);
+
+		// Retry overlapping [20..35]: seq 20..30 must be ignored while 31..35 insert cleanly.
+		const retryBatch = Array.from({ length: 16 }, (_, i) => ({
+			at: now - 4000 + i * 10,
+			level: i + 20 === 33 ? DaemonLogLevel.WARN : DaemonLogLevel.INFO,
+			msg: `msg-${i + 20}`,
+			attrsJson: "",
+			sourceLoc: "",
+			seq: i + 20,
+		}));
+		const r2 = await stub.appendLogs({
+			nodeId: "node-batch",
+			host: "batch-host",
+			epoch: "ep-batch",
+			entries: retryBatch,
+			nowMs: now,
+		});
+		expect(r2.ackedSeq).toBe(35);
+
+		const sum = (await stub.cockpit({ nowMs: now, eventLimit: 10 })).logSummary;
+		// Errors: seq 1, 11, 21 (3). Warns: seq 6, 16, 26, 33 (4).
+		expect(sum.errors24h).toBe(3);
+		expect(sum.warns24h).toBe(4);
+
+		// 40 events (>2 multi-row batches of 18) all persisted in order.
+		await stub.appendEvents({
+			nodeId: "node-batch",
+			host: "batch-host",
+			events: Array.from({ length: 40 }, (_, i) => ({
+				at: now - 2000 + i,
+				kind: "admit",
+				text: `batch-ev-${i}`,
+				refType: "command",
+				refId: `cmd-${i}`,
+			})),
+		});
+		const recent = await stub.recentEvents({ limit: 50 });
+		expect(recent).toHaveLength(40);
+		expect(recent[0]!.text).toBe("batch-ev-39");
+		expect(recent[39]!.text).toBe("batch-ev-0");
+	});
 });

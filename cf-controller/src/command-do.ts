@@ -32,6 +32,10 @@ export const MAX_RPC_OUTPUT_BYTES = 16 << 20;
 const KEEP_HEAD_OUTPUT_BYTES = 2 << 20;
 const KEEP_TAIL_OUTPUT_BYTES = 28 << 20;
 const DEFAULT_LOG_LINES_MAX_BYTES = 1 << 20;
+/** Maximum coalesced single-row payload when merging same-timestamp chunks. */
+const MAX_COALESCED_CHUNK_BYTES = 256 << 10;
+/** Rows per multi-value INSERT in command_output_chunks (20 * 4 = 80 <= 100 DO SQLite param limit). */
+const OUTPUT_CHUNK_INSERT_BATCH = 20;
 /** How many of a command's activity samples are kept: its newest. */
 const MAX_COMMAND_SAMPLES = 32;
 /**
@@ -440,6 +444,7 @@ export class CommandDO extends DurableObject<Env> {
 						);
 			let insertedAny = false;
 			let endUnknown = false;
+			const pending: TimedOutputChunk[] = [];
 			for (const c of params.chunks) {
 				if (c.offset < 0 || c.nextOffset < c.offset) continue;
 				if (c.data.byteLength === 0 && c.nextOffset === c.offset) continue;
@@ -453,22 +458,89 @@ export class CommandDO extends DurableObject<Env> {
 					}
 					offset = end;
 				}
+				pending.push({ offset, nextOffset: c.nextOffset, receivedAt: c.receivedAt, data });
+				end = c.nextOffset;
+			}
+			// Coalesce runs of adjacent plain chunks sharing the same receive
+			// timestamp (up to MAX_COALESCED_CHUNK_BYTES) in a single allocation
+			// per run so rapid same-ms writes occupy one SQLite row instead of many.
+			const coalesced: TimedOutputChunk[] = [];
+			for (let i = 0; i < pending.length;) {
+				const first = pending[i]!;
+				let j = i + 1;
+				let runBytes = first.data.byteLength;
+				let runEnd = first.nextOffset;
+				const firstPlain = first.nextOffset - first.offset === first.data.byteLength;
+				if (firstPlain) {
+					while (j < pending.length) {
+						const cur = pending[j]!;
+						if (
+							cur.receivedAt !== first.receivedAt ||
+							cur.offset !== runEnd ||
+							cur.nextOffset - cur.offset !== cur.data.byteLength ||
+							runBytes + cur.data.byteLength > MAX_COALESCED_CHUNK_BYTES
+						) {
+							break;
+						}
+						runBytes += cur.data.byteLength;
+						runEnd = cur.nextOffset;
+						j++;
+					}
+				}
+				if (j === i + 1) {
+					coalesced.push(first);
+				} else {
+					const merged = new Uint8Array(runBytes);
+					let pos = 0;
+					for (let k = i; k < j; k++) {
+						const d = pending[k]!.data;
+						merged.set(d, pos);
+						pos += d.byteLength;
+					}
+					coalesced.push({
+						offset: first.offset,
+						nextOffset: runEnd,
+						receivedAt: first.receivedAt,
+						data: merged,
+					});
+				}
+				i = j;
+			}
+			for (let i = 0; i < coalesced.length; i += OUTPUT_CHUNK_INSERT_BATCH) {
+				const batchEnd = Math.min(i + OUTPUT_CHUNK_INSERT_BATCH, coalesced.length);
+				const batchLen = batchEnd - i;
+				const placeholders: string[] = [];
+				const values: unknown[] = [];
+				let batchBytes = 0;
+				for (let k = i; k < batchEnd; k++) {
+					const row = coalesced[k]!;
+					placeholders.push("(?, ?, ?, ?)");
+					values.push(row.offset, row.nextOffset, row.receivedAt, row.data);
+					batchBytes += row.data.byteLength;
+				}
 				const inserted = sql.exec(
 					`INSERT OR IGNORE INTO command_output_chunks (offset, next_offset, received_at, data)
-					 VALUES (?, ?, ?, ?)`,
-					offset,
-					c.nextOffset,
-					c.receivedAt,
-					data,
+					 VALUES ${placeholders.join(", ")}`,
+					...values,
 				).rowsWritten;
-				if (inserted > 0) {
-					bytes += data.byteLength;
+				if (inserted === batchLen) {
+					bytes += batchBytes;
 					insertedAny = true;
 					this.hasOutputChunks = true;
 				} else {
+					if (inserted > 0) {
+						insertedAny = true;
+						this.hasOutputChunks = true;
+					}
 					endUnknown = true;
 				}
-				end = c.nextOffset;
+			}
+			if (endUnknown) {
+				bytes = num(
+					sql
+						.exec("SELECT COALESCE(SUM(LENGTH(data)), 0) AS total FROM command_output_chunks")
+						.one().total,
+				);
 			}
 			this.cachedEnd = endUnknown ? null : end;
 			let eofChanged = false;
@@ -562,39 +634,53 @@ export class CommandDO extends DurableObject<Env> {
 
 	/** Drops the log's middle for a marker; returns the bytes left stored. */
 	private compactOutputChunksLocked(total: number): number {
-		const metaRows = this.sql
-			.exec(
-				"SELECT offset, next_offset, LENGTH(data) AS sz FROM command_output_chunks ORDER BY offset",
-			)
-			.toArray();
-		if (metaRows.length < 3) return total;
-
-		let headKeepEndIdx = 0;
+		// Stream chunks in ascending offset order and stop as soon as the dropped
+		// middle brings the remaining tail down to <= KEEP_TAIL_OUTPUT_BYTES:
+		// reads only the ~2 MiB head + ~2 MiB dropped middle instead of loading
+		// all 32 MiB of chunk rows into memory.
+		const rows = this.sql.exec(
+			"SELECT offset, next_offset, LENGTH(data) AS sz FROM command_output_chunks ORDER BY offset",
+		);
 		let headBytes = 0;
-		for (let i = 0; i < metaRows.length; i++) {
-			const sz = num(metaRows[i].sz);
-			if (headBytes + sz > KEEP_HEAD_OUTPUT_BYTES && i > 0) break;
-			headBytes += sz;
-			headKeepEndIdx = i;
-		}
-		let tailKeepStartIdx = metaRows.length - 1;
-		let tailBytes = 0;
-		for (let i = metaRows.length - 1; i > headKeepEndIdx; i--) {
-			const sz = num(metaRows[i].sz);
-			if (tailBytes + sz > KEEP_TAIL_OUTPUT_BYTES && i < metaRows.length - 1) break;
-			tailBytes += sz;
-			tailKeepStartIdx = i;
-		}
-		if (tailKeepStartIdx <= headKeepEndIdx + 1) return total;
-
-		const dropFromOffset = num(metaRows[headKeepEndIdx + 1].offset);
-		const dropToOffset = num(metaRows[tailKeepStartIdx - 1].offset);
-		const droppedNextOffset = num(metaRows[tailKeepStartIdx - 1].next_offset);
-		const droppedBytes = Math.max(0, droppedNextOffset - dropFromOffset);
+		let headCount = 0;
+		let dropFromOffset = -1;
+		let dropToOffset = -1;
+		let droppedNextOffset = 0;
 		let droppedStored = 0;
-		for (let i = headKeepEndIdx + 1; i < tailKeepStartIdx; i++) {
-			droppedStored += num(metaRows[i].sz);
+		let dropCount = 0;
+		let remaining = total;
+
+		// Keep 1-row lookahead so the final row is never dropped (tail keeps >= 1 row).
+		let cur = rows.next();
+		while (!cur.done) {
+			const next = rows.next();
+			const offset = num(cur.value.offset);
+			const nextOffset = num(cur.value.next_offset);
+			const sz = num(cur.value.sz);
+
+			if (dropCount === 0 && (headCount === 0 || headBytes + sz <= KEEP_HEAD_OUTPUT_BYTES)) {
+				headBytes += sz;
+				headCount++;
+				remaining -= sz;
+				cur = next;
+				continue;
+			}
+			if (next.done || remaining <= KEEP_TAIL_OUTPUT_BYTES) {
+				break;
+			}
+			if (dropCount === 0) {
+				dropFromOffset = offset;
+			}
+			dropToOffset = offset;
+			droppedNextOffset = nextOffset;
+			droppedStored += sz;
+			dropCount++;
+			remaining -= sz;
+			cur = next;
 		}
+		if (dropCount === 0) return total;
+
+		const droppedBytes = Math.max(0, droppedNextOffset - dropFromOffset);
 		this.sql.exec(
 			"DELETE FROM command_output_chunks WHERE offset >= ? AND offset <= ?",
 			dropFromOffset,

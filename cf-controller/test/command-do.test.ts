@@ -1264,4 +1264,109 @@ describe("CommandDO per-command SQLite storage via typed Workers RPC", () => {
 		expect(afterEofCached.rowsRead).toBe(0);
 		expect(afterEofCached.result.eof).toBe(true);
 	});
+
+	it("coalesces same-timestamp chunks, batches multi-row inserts, and compacts via forward cursor without scanning the 28 MiB tail", async () => {
+		const testEnv = env as unknown as ControllerEnv;
+		const stub = testEnv.COMMAND.getByName(commandDoName("cluster-test", "cmd-batch-compact"));
+		const enc = (s: string) => new TextEncoder().encode(s);
+
+		// 1. Coalescing + multi-row batching (>20 distinct-timestamp chunks plus same-ts runs).
+		const chunks: Array<{
+			offset: number;
+			nextOffset: number;
+			receivedAt: number;
+			data: Uint8Array;
+		}> = [];
+		let off = 0;
+		// 5 adjacent chunks sharing receivedAt=1000 -> coalesced into 1 SQLite row.
+		for (let i = 0; i < 5; i++) {
+			const data = enc(`same-${i}\n`);
+			chunks.push({ offset: off, nextOffset: off + data.byteLength, receivedAt: 1000, data });
+			off += data.byteLength;
+		}
+		// 25 chunks with distinct timestamps -> spans multiple 20-row multi-value INSERT batches.
+		for (let i = 0; i < 25; i++) {
+			const data = enc(`uniq-${i}\n`);
+			chunks.push({
+				offset: off,
+				nextOffset: off + data.byteLength,
+				receivedAt: 2000 + i,
+				data,
+			});
+			off += data.byteLength;
+		}
+		const pushed = await stub.appendOutputChunks({ chunks, eof: false });
+		expect(pushed.ackedOffset).toBe(off);
+		const storedCount = await runInDurableObject(stub, (_instance: CommandDO, state) =>
+			Number(state.storage.sql.exec("SELECT COUNT(*) AS n FROM command_output_chunks").one().n),
+		);
+		// 1 coalesced row + 25 distinct rows = 26 rows (not 30).
+		expect(storedCount).toBe(26);
+		const lines = await stub.getOutputLines(100, 1 << 20);
+		expect(lines.lines).toHaveLength(30);
+		expect(lines.lineTimestamps.slice(0, 5)).toEqual([1000, 1000, 1000, 1000, 1000]);
+		expect(lines.lineTimestamps[5]).toBe(2000);
+		expect(lines.lineTimestamps[29]).toBe(2024);
+
+		// 2. Compaction forward cursor: push 33 MiB in 128 KiB chunks (264 chunks total)
+		//    and verify the compacting push reads far fewer rows than the 28 MiB tail (~224 rows).
+		const compactStub = testEnv.COMMAND.getByName(
+			commandDoName("cluster-test", "cmd-forward-compact"),
+		);
+		const chunkSize = 128 << 10;
+		const payload = new Uint8Array(chunkSize);
+		payload.fill(65); // 'A'
+		payload[chunkSize - 1] = 10; // '\n'
+		let cursor = 0;
+		// Push 32 MiB in 256 chunks (just at the cap, no compaction yet).
+		for (let batch = 0; batch < 16; batch++) {
+			const batchChunks = [];
+			for (let k = 0; k < 16; k++) {
+				batchChunks.push({
+					offset: cursor,
+					nextOffset: cursor + chunkSize,
+					receivedAt: 10_000 + batch * 16 + k,
+					data: payload,
+				});
+				cursor += chunkSize;
+			}
+			await compactStub.appendOutputChunks({ chunks: batchChunks, eof: false });
+		}
+		// One more 128 KiB chunk pushes total to 32 MiB + 128 KiB -> triggers compaction.
+		// Forward cursor only scans head (16 chunks = 2 MiB) + dropped middle (~33 chunks = 4.125 MiB),
+		// never scanning the remaining ~208 tail chunks (~26-28 MiB).
+		const trigger = await rowsReadBy(compactStub, (cmd) =>
+			cmd.appendOutputChunks({
+				chunks: [
+					{
+						offset: cursor,
+						nextOffset: cursor + chunkSize,
+						receivedAt: 20_000,
+						data: payload,
+					},
+				],
+				eof: true,
+			}),
+		);
+		expect(trigger.result.ackedOffset).toBe(cursor + chunkSize);
+		expect(trigger.rowsRead).toBeLessThan(80);
+		const after = await runInDurableObject(compactStub, (_instance: CommandDO, state) => ({
+			cut: state.storage.sql
+				.exec("SELECT value FROM command_meta WHERE key = 'output_cut'")
+				.toArray()[0]?.value,
+			metaBytes: Number(
+				state.storage.sql.exec("SELECT value FROM command_meta WHERE key = 'output_bytes'").one()
+					.value,
+			),
+			actualBytes: Number(
+				state.storage.sql
+					.exec("SELECT COALESCE(SUM(LENGTH(data)), 0) AS total FROM command_output_chunks")
+					.one().total,
+			),
+		}));
+		expect(after.cut).toBe("1");
+		expect(after.metaBytes).toBe(after.actualBytes);
+		// 2 MiB head + 28 MiB tail + the short "[hotbed: N bytes dropped...]" marker.
+		expect(after.actualBytes).toBeLessThanOrEqual((30 << 20) + 128);
+	});
 });

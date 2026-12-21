@@ -35,6 +35,10 @@ export const KEEP_WORKER_INFO_LOGS_MS = 48 * 3600_000;
 /** Hard row caps so a chatty worker can never exhaust its WorkerDO SQLite quota. */
 const MAX_INFO_LOG_ROWS = 100_000;
 const MAX_WARN_ERROR_LOG_ROWS = 50_000;
+/** Rows per multi-value INSERT in worker_logs (12 * 7 = 84 <= 100 DO SQLite param limit). */
+const WORKER_LOG_INSERT_BATCH = 12;
+/** Rows per multi-value INSERT in worker_events (18 * 5 = 90 <= 100 DO SQLite param limit). */
+const WORKER_EVENT_INSERT_BATCH = 18;
 const META_INFO_LOG_COUNT_UPPER = "info_log_count_upper";
 const META_OTHER_LOG_COUNT_UPPER = "other_log_count_upper";
 
@@ -490,33 +494,36 @@ export class WorkerDO extends DurableObject<Env> {
 				logsChanged = true;
 			}
 			let batchInfo = 0;
-			for (const e of params.entries) {
-				const at = e.at > 0 ? e.at : nowMs;
-				// Use RETURNING 1 rather than rowsWritten: worker_logs has AUTOINCREMENT,
-				// so SQLite updates sqlite_sequence even when INSERT OR IGNORE skips a
-				// duplicate on worker_logs_epoch_seq.
-				const inserted =
-					this.sql
-						.exec(
-							`INSERT OR IGNORE INTO worker_logs (at, level, msg, attrs_json, source_loc, epoch, seq)
-							 VALUES (?, ?, ?, ?, ?, ?, ?)
-							 RETURNING 1`,
-							at,
-							e.level,
-							e.msg,
-							e.attrsJson,
-							e.sourceLoc,
-							params.epoch,
-							e.seq,
-						)
-						.toArray().length > 0;
-				if (inserted) {
-					if (e.level === DaemonLogLevel.INFO) batchInfo++;
+			// Batch multi-row INSERT OR IGNORE ... RETURNING level, at so 1,000-entry
+			// PushDaemonLogs payloads execute ~84 statements instead of 1,000 while
+			// still ignoring duplicates on worker_logs_epoch_seq (and avoiding
+			// rowsWritten, which AUTOINCREMENT's sqlite_sequence inflates on ignores).
+			for (let i = 0; i < params.entries.length; i += WORKER_LOG_INSERT_BATCH) {
+				const batchEnd = Math.min(i + WORKER_LOG_INSERT_BATCH, params.entries.length);
+				const placeholders: string[] = [];
+				const values: SqlStorageValue[] = [];
+				for (let k = i; k < batchEnd; k++) {
+					const e = params.entries[k]!;
+					const at = e.at > 0 ? e.at : nowMs;
+					placeholders.push("(?, ?, ?, ?, ?, ?, ?)");
+					values.push(at, e.level, e.msg, e.attrsJson, e.sourceLoc, params.epoch, e.seq);
+					if (e.seq > ackedSeq) ackedSeq = e.seq;
+				}
+				const insertedRows = this.sql
+					.exec(
+						`INSERT OR IGNORE INTO worker_logs (at, level, msg, attrs_json, source_loc, epoch, seq)
+						 VALUES ${placeholders.join(", ")}
+						 RETURNING level, at`,
+						...values,
+					)
+					.toArray();
+				for (const row of insertedRows) {
+					if (num(row.level) === DaemonLogLevel.INFO) batchInfo++;
 					else batchOther++;
+					const at = num(row.at);
 					if (at > maxBatchAt) maxBatchAt = at;
 					logsChanged = true;
 				}
-				if (e.seq > ackedSeq) ackedSeq = e.seq;
 			}
 			this.bumpLogCountUpper(META_INFO_LOG_COUNT_UPPER, batchInfo);
 			this.bumpLogCountUpper(META_OTHER_LOG_COUNT_UPPER, batchOther);
@@ -762,15 +769,19 @@ export class WorkerDO extends DurableObject<Env> {
 		this.transaction(() => {
 			if (params.nodeId) this.setMeta("node_id", params.nodeId);
 			if (params.host) this.setMeta("hostname", params.host);
-			for (const ev of params.events) {
+			for (let i = 0; i < params.events.length; i += WORKER_EVENT_INSERT_BATCH) {
+				const batchEnd = Math.min(i + WORKER_EVENT_INSERT_BATCH, params.events.length);
+				const placeholders: string[] = [];
+				const values: SqlStorageValue[] = [];
+				for (let k = i; k < batchEnd; k++) {
+					const ev = params.events[k]!;
+					placeholders.push("(?, ?, ?, ?, ?)");
+					values.push(ev.at, ev.kind, ev.text, ev.refType, ev.refId);
+				}
 				this.sql.exec(
 					`INSERT INTO worker_events (at, kind, text, ref_type, ref_id)
-					 VALUES (?, ?, ?, ?, ?)`,
-					ev.at,
-					ev.kind,
-					ev.text,
-					ev.refType,
-					ev.refId,
+					 VALUES ${placeholders.join(", ")}`,
+					...values,
 				);
 			}
 		});
