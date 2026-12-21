@@ -132,6 +132,7 @@ export interface WorkerLogQueryResultDTO {
 export interface WorkerCockpitDTO {
 	series: NodeSeries;
 	events: WorkerEventRecord[];
+	admissionEvents: WorkerEventRecord[];
 	logSummary: WorkerLogSummaryDTO;
 }
 
@@ -254,6 +255,7 @@ export class WorkerDO extends DurableObject<Env> {
 	private cockpitMemo: { key: string; value: WorkerCockpitDTO } | null = null;
 	private seriesMemo: { key: string; value: NodeSeries } | null = null;
 	private eventsMemo: { key: string; value: WorkerEventRecord[] } | null = null;
+	private admissionEventsMemo: { key: string; value: WorkerEventRecord[] } | null = null;
 	private logSummaryMemo: {
 		key: string;
 		minuteBucket: number;
@@ -324,6 +326,7 @@ export class WorkerDO extends DurableObject<Env> {
 			this.cockpitMemo = null;
 			this.seriesMemo = null;
 			this.eventsMemo = null;
+			this.admissionEventsMemo = null;
 			this.logSummaryMemo = null;
 			this.samplesVersion++;
 			this.eventsVersion++;
@@ -344,6 +347,7 @@ export class WorkerDO extends DurableObject<Env> {
 		this.cockpitMemo = null;
 		this.seriesMemo = null;
 		this.eventsMemo = null;
+		this.admissionEventsMemo = null;
 		this.logSummaryMemo = null;
 		this.samplesVersion++;
 		this.eventsVersion++;
@@ -662,9 +666,20 @@ export class WorkerDO extends DurableObject<Env> {
 		return { hasStreamedLogs: true, entries, summary, truncated };
 	}
 
-	cockpit(params: { nowMs: number; eventLimit: number }): WorkerCockpitDTO {
+	cockpit(params: {
+		nowMs: number;
+		eventLimit: number;
+		admissionKinds?: string[];
+		admissionLimit?: number;
+	}): WorkerCockpitDTO {
 		const sampleBucket = Math.floor(params.nowMs / (SAMPLE_SECONDS * 1000));
-		const key = `${this.samplesVersion}:${this.eventsVersion}:${this.logsVersion}:${sampleBucket}:${params.eventLimit}`;
+		const admissionKinds = (params.admissionKinds ?? []).filter(Boolean);
+		const admissionLimit =
+			admissionKinds.length > 0 && (params.admissionLimit ?? 0) > 0
+				? Math.max(1, params.admissionLimit!)
+				: 0;
+		const admissionSpec = admissionLimit > 0 ? `${admissionKinds.join(",")}:${admissionLimit}` : "";
+		const key = `${this.samplesVersion}:${this.eventsVersion}:${this.logsVersion}:${sampleBucket}:${params.eventLimit}:${admissionSpec}`;
 		if (this.cockpitMemo?.key === key) return this.cockpitMemo.value;
 
 		const eventsKey = `${this.eventsVersion}:${params.eventLimit}`;
@@ -674,6 +689,19 @@ export class WorkerDO extends DurableObject<Env> {
 		} else {
 			events = this.recentEvents({ limit: params.eventLimit });
 			this.eventsMemo = { key: eventsKey, value: events };
+		}
+
+		let admissionEvents: WorkerEventRecord[];
+		if (admissionLimit === 0) {
+			admissionEvents = [];
+		} else {
+			const admKey = `${this.eventsVersion}:${admissionSpec}`;
+			if (this.admissionEventsMemo?.key === admKey) {
+				admissionEvents = this.admissionEventsMemo.value;
+			} else {
+				admissionEvents = this.recentEvents({ kinds: admissionKinds, limit: admissionLimit });
+				this.admissionEventsMemo = { key: admKey, value: admissionEvents };
+			}
 		}
 
 		const logSummary = this.cachedLogSummary(params.nowMs);
@@ -695,6 +723,7 @@ export class WorkerDO extends DurableObject<Env> {
 		const value: WorkerCockpitDTO = {
 			series,
 			events,
+			admissionEvents,
 			logSummary,
 		};
 		this.cockpitMemo = { key, value };
@@ -787,33 +816,44 @@ export class WorkerDO extends DurableObject<Env> {
 		});
 		this.eventsVersion++;
 		this.eventsMemo = null;
+		this.admissionEventsMemo = null;
 		this.cockpitMemo = null;
 		await this.ensureAlarm();
 	}
 
 	recentEvents(params: { kinds?: string[]; limit: number }): WorkerEventRecord[] {
 		if (!this.hasTable("worker_events")) return [];
-		const kinds = (params.kinds ?? []).filter(Boolean);
+		const kinds = [...new Set((params.kinds ?? []).filter(Boolean))];
 		const limit = Math.max(1, params.limit);
 		let rows: Array<Record<string, SqlStorageValue>>;
 		if (kinds.length > 0) {
-			const placeholders = kinds.map(() => "?").join(", ");
-			rows = this.ctx.storage.sql
-				.exec(
-					`SELECT id, at, kind, text, ref_type, ref_id
-					 FROM worker_events
-					 WHERE kind IN (${placeholders})
-					 ORDER BY at DESC, id DESC
-					 LIMIT ?`,
-					...kinds,
-					limit,
-				)
-				.toArray();
+			// Query each kind independently through worker_events_kind_at so SQLite
+			// never scans up to 5k unrelated events or builds a temp B-tree for IN.
+			const perKind: Array<Record<string, SqlStorageValue>> = [];
+			for (const kind of kinds) {
+				perKind.push(
+					...this.ctx.storage.sql
+						.exec(
+							`SELECT id, at, kind, text, ref_type, ref_id
+							 FROM worker_events INDEXED BY worker_events_kind_at
+							 WHERE kind = ?
+							 ORDER BY at DESC, id DESC
+							 LIMIT ?`,
+							kind,
+							limit,
+						)
+						.toArray(),
+				);
+			}
+			rows =
+				kinds.length === 1
+					? perKind
+					: perKind.sort((a, b) => num(b.at) - num(a.at) || num(b.id) - num(a.id)).slice(0, limit);
 		} else {
 			rows = this.ctx.storage.sql
 				.exec(
 					`SELECT id, at, kind, text, ref_type, ref_id
-					 FROM worker_events
+					 FROM worker_events INDEXED BY worker_events_at
 					 ORDER BY at DESC, id DESC
 					 LIMIT ?`,
 					limit,
@@ -1008,6 +1048,7 @@ export class WorkerDO extends DurableObject<Env> {
 		this.cockpitMemo = null;
 		this.seriesMemo = null;
 		this.eventsMemo = null;
+		this.admissionEventsMemo = null;
 		this.logSummaryMemo = null;
 	}
 
@@ -1187,15 +1228,23 @@ export class WorkerStoreClient {
 		hostname: string,
 		nowMs: number,
 		eventLimit: number,
+		admission?: { kinds: string[]; limit: number },
 	): Promise<{
 		series: NodeSeries;
 		events: ClusterEvent[];
+		admissionEvents: ClusterEvent[];
 		logs: { hasStreamedLogs: boolean; source: DaemonLogSource };
 	}> {
-		const res = await this.stub(nodeId).cockpit({ nowMs, eventLimit });
+		const res = await this.stub(nodeId).cockpit({
+			nowMs,
+			eventLimit,
+			admissionKinds: admission?.kinds,
+			admissionLimit: admission?.limit,
+		});
 		return {
 			series: res.series,
 			events: toClusterEvents(nodeId, hostname, res.events),
+			admissionEvents: toClusterEvents(nodeId, hostname, res.admissionEvents ?? []),
 			logs: {
 				hasStreamedLogs: res.logSummary.hasStreamedLogs,
 				source: dtoToLogSource(hostname, res.logSummary),

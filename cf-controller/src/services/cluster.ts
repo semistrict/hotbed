@@ -427,15 +427,21 @@ export function createClusterService(
 	 * which the WorkerDO keeps until its data changes.
 	 */
 	async function workerCockpits(nvs: NodeView[], nowMs: number) {
-		const eventLimit = Math.max(EVENTS_SHOWN, ADMISSION_EVENTS_SHOWN);
+		const admission = { kinds: ADMISSION_KINDS, limit: ADMISSION_EVENTS_SHOWN };
 		const cockpits = await Promise.all(
-			nvs.map((nv) => ctrl.workers.cockpit(nv.node.id, nv.node.hostname, nowMs, eventLimit)),
+			nvs.map((nv) =>
+				ctrl.workers.cockpit(nv.node.id, nv.node.hostname, nowMs, EVENTS_SHOWN, admission),
+			),
 		);
 		return {
 			...combineSeries(new Map(nvs.map((nv, i) => [nv.node.id, cockpits[i].series])), nowMs),
-			allRecentEvents: mergeEvents(
+			events: mergeEvents(
 				cockpits.map((c) => c.events),
-				eventLimit,
+				EVENTS_SHOWN,
+			),
+			admissionEvents: mergeEvents(
+				cockpits.map((c) => c.admissionEvents),
+				ADMISSION_EVENTS_SHOWN,
 			),
 			logSummaries: new Map(nvs.map((nv, i) => [nv.node.id, cockpits[i].logs])),
 		};
@@ -1279,9 +1285,17 @@ export function createClusterService(
 					? allHistory.slice(allHistory.length - HISTORY_SHOWN)
 					: allHistory;
 			const history = recentHistory.map(slimSnapshotHistoryCommand);
-			const { allRecentEvents, logSummaries, series, load, nodeHourly, hourlyR2, r2Totals, oom } =
-				await workerCockpits(nvs, nowMs);
-			const events = allRecentEvents.slice(0, EVENTS_SHOWN);
+			const {
+				events,
+				admissionEvents,
+				logSummaries,
+				series,
+				load,
+				nodeHourly,
+				hourlyR2,
+				r2Totals,
+				oom,
+			} = await workerCockpits(nvs, nowMs);
 			const forks = ctrl.store.workspaces.forksSince(dayMs);
 			const sessions = ctrl.store.sessions.recent(dayMs, "", "");
 			const scheds = schedules.allSchedules("");
@@ -1315,9 +1329,6 @@ export function createClusterService(
 			commands.sort((a, b) => (a.queuedAt < b.queuedAt ? -1 : a.queuedAt > b.queuedAt ? 1 : 0));
 
 			const placements = ctrl.store.fleet.placementsSince(dayMs, PLACEMENTS_SHOWN);
-			const admissionEvents = allRecentEvents
-				.filter((e) => ADMISSION_KINDS.includes(e.kind))
-				.slice(0, ADMISSION_EVENTS_SHOWN);
 
 			const openQuestions = projects.reduce((sum, p) => sum + p.openQuestions, 0);
 			const openBoardTasks = projects.reduce((sum, p) => sum + p.openBoardTasks, 0);

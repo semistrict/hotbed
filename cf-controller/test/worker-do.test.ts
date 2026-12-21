@@ -994,4 +994,69 @@ describe("WorkerDO per-org / per-worker SQLite storage", () => {
 		expect(recent[0]!.text).toBe("batch-ev-39");
 		expect(recent[39]!.text).toBe("batch-ev-0");
 	});
+
+	it("cockpit queries admissionEvents via worker_events_kind_at so bursts of regular events never evict them and memoizes across samples", async () => {
+		const testEnv = env as unknown as ControllerEnv;
+		const stub = testEnv.WORKER.getByName(workerDoName("cluster-adm-ev", "node-adm-ev"));
+		const now = Date.now();
+
+		// 3 older admission events buried behind 600 newer regular "fork" events.
+		await stub.appendEvents({
+			nodeId: "node-adm-ev",
+			host: "adm-host",
+			events: [
+				{ at: now - 10_000, kind: "hold", text: "held for memory", refType: "", refId: "" },
+				{ at: now - 9_000, kind: "wait", text: "waiting for ram", refType: "command", refId: "c1" },
+				{ at: now - 8_000, kind: "unhold", text: "resumed work", refType: "", refId: "" },
+				...Array.from({ length: 600 }, (_, i) => ({
+					at: now - 7_000 + i,
+					kind: "fork",
+					text: `fork-${i}`,
+					refType: "workspace",
+					refId: `ws-${i}`,
+				})),
+			],
+		});
+
+		// Verify indexed kind lookup touches only the 3 admission rows (not the 600 forks).
+		const filtered = await rowsReadBy(stub, (inst) =>
+			inst.recentEvents({ kinds: ["hold", "unhold", "wait"], limit: 50 }),
+		);
+		expect(filtered.result.map((e) => e.kind)).toEqual(["unhold", "wait", "hold"]);
+		expect(filtered.rowsRead).toBeLessThanOrEqual(10);
+
+		// Cockpit returns 80 general events AND preserves the 3 buried admission events.
+		const c1 = await rowsReadBy(stub, (inst) =>
+			inst.cockpit({
+				nowMs: now,
+				eventLimit: 80,
+				admissionKinds: ["hold", "unhold", "wait"],
+				admissionLimit: 500,
+			}),
+		);
+		expect(c1.result.events).toHaveLength(80);
+		expect(c1.result.events[0]!.text).toBe("fork-599");
+		expect(c1.result.admissionEvents.map((e) => e.kind)).toEqual(["unhold", "wait", "hold"]);
+		expect(c1.rowsRead).toBeLessThan(100);
+
+		// A new heartbeat sample invalidates samplesVersion/cockpitMemo, but eventsMemo
+		// and admissionEventsMemo must still be reused (0 SQLite event rows read).
+		await stub.recordSample({
+			nodeId: "node-adm-ev",
+			host: "adm-host",
+			sample: sampleAt(now + 5_000, 1),
+			nowMs: now + 5_000,
+		});
+		const c2 = await rowsReadBy(stub, (inst) =>
+			inst.cockpit({
+				nowMs: now + 5_000,
+				eventLimit: 80,
+				admissionKinds: ["hold", "unhold", "wait"],
+				admissionLimit: 500,
+			}),
+		);
+		expect(c2.result.events).toHaveLength(80);
+		expect(c2.result.admissionEvents.map((e) => e.kind)).toEqual(["unhold", "wait", "hold"]);
+		expect(c2.rowsRead).toBe(0);
+	});
 });
