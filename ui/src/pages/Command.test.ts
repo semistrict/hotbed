@@ -1,6 +1,17 @@
 import { create } from "@bufbuild/protobuf";
 import { describe, expect, it } from "vitest";
-import { CommandLimitsSchema, RepoSummarySchema, SnapshotSchema } from "../api";
+import {
+  CommandEventSchema,
+  CommandLimitsSchema,
+  CommandSchema,
+  CommandState,
+  PlacementCandidateSchema,
+  PlacementDecisionSchema,
+  RebuiltSchema,
+  RepoSummarySchema,
+  SnapshotSchema,
+} from "../api";
+import { finishedFromCommand } from "../lib/data";
 import { hhmmssms } from "../lib/format";
 import { formatTimeLimit, repoUnitLabel, tone } from "./Command";
 
@@ -64,5 +75,55 @@ describe("hhmmssms", () => {
     const d = new Date(2026, 4, 10, 9, 5, 7, 42);
     expect(hhmmssms(d.getTime())).toBe("09:05:07.042");
     expect(hhmmssms(BigInt(d.getTime()))).toBe("09:05:07.042");
+  });
+});
+
+describe("finishedFromCommand", () => {
+  it("converts an archived GetCommand record into a FinishedCommand with timings, parks, and placement", () => {
+    const cmd = create(CommandSchema, {
+      id: "cmd-old-1",
+      workspaceId: "ws-1",
+      nodeId: "n1",
+      project: "hotbed",
+      repo: "hotbed",
+      argv: "go test -race ./...",
+      description: "race suite",
+      kind: "test",
+      state: CommandState.FAILED,
+      queuedAt: 10_000n,
+      startedAt: 12_500n,
+      endedAt: 20_000n,
+      exitCode: 1,
+      memoryBytes: 512_000_000n,
+      coldSeconds: 30,
+      reason: "exit 1",
+      sessionId: "calm-fox",
+      runtime: "vm",
+      rebuilt: create(RebuiltSchema, { units: 4, of: 12 }),
+      timeline: [
+        create(CommandEventSchema, { what: "parked", at: 15_000n }),
+        create(CommandEventSchema, { what: "resumed", at: 16_000n }),
+        create(CommandEventSchema, { what: "parked", at: 17_000n }),
+      ],
+      samples: 3,
+      placement: create(PlacementDecisionSchema, {
+        reason: "least costly",
+        candidates: [create(PlacementCandidateSchema, { nodeId: "n1", hostname: "ubu1", chosen: true })],
+      }),
+    });
+
+    const f = finishedFromCommand(cmd);
+    expect(f.id).toBe("cmd-old-1");
+    expect(f.repoId).toBe("hotbed");
+    expect(f.argv).toBe("go test -race ./...");
+    expect(f.queuedSeconds).toBe(2.5);
+    expect(f.seconds).toBe(7.5);
+    expect(f.endedAt).toBe(20_000n);
+    expect(f.peakMemoryBytes).toBe(512_000_000n);
+    expect(f.rebuilt).toBe(4);
+    expect(f.of).toBe(12);
+    expect(f.parks).toBe(2);
+    expect(f.samples).toBe(3);
+    expect(f.placement?.candidates).toHaveLength(1);
   });
 });

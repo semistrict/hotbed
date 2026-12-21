@@ -23,7 +23,7 @@ import { ContinuousProfilePanel } from "../components/ContinuousProfilePanel";
 import { LiveDiagnosticsPanel } from "../components/LiveDiagnosticsPanel";
 import { Card, StatTile } from "../components/Panel";
 import { BenchTag, KindTag, RuntimeBadge, StateBadge } from "../components/StateBadges";
-import { nodeName, useSnapshot } from "../lib/data";
+import { nodeName, useCommand } from "../lib/data";
 import { endedExit, endedHow } from "../lib/exit";
 import { useHeld } from "../lib/follow";
 import { ago, bytes, duration, hhmmss, hhmmssms, limit, speedup } from "../lib/format";
@@ -37,12 +37,17 @@ import { NotFound } from "./NotFound";
 export function CommandPage() {
   const { id } = useParams({ from: "/commands/$id" });
   const search = useSearch({ from: "/commands/$id" });
-  const { data: s } = useSnapshot();
-  if (!s) return null;
-  const live = s.commands.find((c) => c.id === id);
-  const done = s.history.find((c) => c.id === id);
-  if (!live && !done) return <NotFound />;
-  return <CommandView key={id} s={s} live={live ?? null} done={done ?? null} id={id} search={search} />;
+  const found = useCommand(id);
+  if (found.state === "pending") return null;
+  if (found.state === "missing") return <NotFound />;
+  if (found.state === "failed") {
+    return (
+      <p className="rise rounded-xl border border-border bg-card/70 px-3.5 py-2.5 font-mono text-[12px] text-critical">
+        Cannot load command {id}: {String(found.error)}
+      </p>
+    );
+  }
+  return <CommandView key={id} s={found.s} live={found.live} done={found.done} detail={found.detail} id={id} search={search} />;
 }
 
 /** What the command page shows: its overview, one of its kept samples, or the sample being taken. */
@@ -54,12 +59,14 @@ function CommandView({
   s,
   live,
   done,
+  detail,
   id,
   search,
 }: {
   s: Snapshot;
   live: Command | null;
   done: FinishedCommand | null;
+  detail: Command | null;
   id: string;
   search: CommandSearch;
 }) {
@@ -106,21 +113,8 @@ function CommandView({
     }
   }, [taking, watchingTaking, qc, id, navigate]);
 
-  // GetSnapshot slims finished history rows (dropping placement.candidates and
-  // truncating huge inline scripts in argv) to keep 3s polling well under the
-  // ConnectRPC size limit. Fetch the full immutable command record once from
-  // ControllerDO SQLite so the command detail page always shows complete argv
-  // and placement candidate breakdowns.
-  const fullEnded = useQuery({
-    queryKey: ["command-detail", id],
-    queryFn: () => clients.workspaces.getCommand({ id }),
-    enabled: !live && Boolean(done),
-    staleTime: Infinity,
-    retry: false,
-  });
-
   const now = Number(s.now);
-  const argv = live?.argv ?? fullEnded.data?.argv ?? done?.argv ?? "";
+  const argv = live?.argv ?? detail?.argv ?? done?.argv ?? "";
   const description = live?.description || done?.description || "";
   const state = live?.state ?? done?.state ?? CommandState.SUCCEEDED;
   const workspaceId = live?.workspaceId ?? done?.workspaceId ?? "";
@@ -142,7 +136,7 @@ function CommandView({
   const unitLabel = repoUnitLabel(s, repoId);
 
   const estimate = live?.estimate ?? done?.estimate;
-  const placement = live?.placement ?? fullEnded.data?.placement ?? done?.placement;
+  const placement = live?.placement ?? detail?.placement ?? done?.placement;
   const progress = live?.progress ?? done?.progress;
   const stats: ReactNode[] = [
     <StatTile key="took" label={ended ? "Took" : "Running for"} value={duration(took)} tone="ember" />,

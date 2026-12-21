@@ -1,8 +1,18 @@
+import { create } from "@bufbuild/protobuf";
 import { Code, ConnectError } from "@connectrpc/connect";
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useMemo } from "react";
-import { useHotbedClients, type Node, type Session, type Snapshot } from "../api";
+import {
+  FinishedCommandSchema,
+  useHotbedClients,
+  type Command,
+  type FinishedCommand,
+  type Node,
+  type Session,
+  type Snapshot,
+} from "../api";
 import { cmpBig } from "./format";
+import { isLive } from "./live";
 
 const SLOTS = 8;
 
@@ -49,6 +59,86 @@ export function useSession(id: string): SessionLookup {
   if (older.data?.session) return { state: "found", s, session: older.data.session, listed: false };
   if (id === "") return { state: "missing" };
   if (older.isError) return ConnectError.from(older.error).code === Code.NotFound ? { state: "missing" } : { state: "failed", error: older.error };
+  return { state: "pending" };
+}
+
+/** Converts an archived Command returned by WorkspaceService.GetCommand into a FinishedCommand view. */
+export function finishedFromCommand(cmd: Command): FinishedCommand {
+  const endedAt = cmd.endedAt ?? cmd.startedAt ?? cmd.queuedAt;
+  const startedAt = cmd.startedAt ?? cmd.queuedAt;
+  const seconds = endedAt > startedAt ? Number(endedAt - startedAt) / 1000 : 0;
+  const queuedSeconds = startedAt > cmd.queuedAt ? Number(startedAt - cmd.queuedAt) / 1000 : 0;
+  return create(FinishedCommandSchema, {
+    id: cmd.id,
+    workspaceId: cmd.workspaceId,
+    nodeId: cmd.nodeId,
+    project: cmd.project,
+    repoId: cmd.repo,
+    argv: cmd.argv,
+    description: cmd.description,
+    kind: cmd.kind,
+    state: cmd.state,
+    endedAt,
+    seconds,
+    queuedSeconds,
+    exitCode: cmd.exitCode,
+    peakMemoryBytes: cmd.memoryBytes,
+    coldSeconds: cmd.coldSeconds,
+    reason: cmd.reason,
+    sessionId: cmd.sessionId,
+    bench: cmd.bench,
+    runtime: cmd.runtime,
+    rebuilt: cmd.rebuilt?.units,
+    of: cmd.rebuilt?.of,
+    parks: cmd.timeline.filter((e) => e.what === "parked").length,
+    interventions: cmd.interventions,
+    samples: cmd.samples,
+    estimate: cmd.estimate,
+    placement: cmd.placement,
+    progress: cmd.progress,
+    filter: cmd.filter,
+  });
+}
+
+/** What useCommand found. */
+export type CommandLookup =
+  | { state: "pending" }
+  | { state: "found"; s: Snapshot; live: Command | null; done: FinishedCommand | null; detail: Command | null }
+  | { state: "missing" }
+  | { state: "failed"; error: unknown };
+
+/**
+ * A command by id, live or ended at any age (up to the 30-day history window).
+ * Live commands come directly from the snapshot. Ended commands in the 24h
+ * snapshot render immediately while GetCommand fetches the full immutable
+ * record once from ControllerDO SQLite (full untruncated argv and full
+ * placement candidates); older commands beyond 24h are loaded via GetCommand
+ * instead of 404ing.
+ */
+export function useCommand(id: string): CommandLookup {
+  const clients = useHotbedClients();
+  const { data: s } = useSnapshot();
+  const live = s?.commands.find((c) => c.id === id) ?? null;
+  const listedDone = s?.history.find((c) => c.id === id) ?? null;
+  const full = useQuery({
+    queryKey: ["command-detail", id],
+    queryFn: () => clients.workspaces.getCommand({ id }),
+    enabled: s !== undefined && live === null && id !== "",
+    staleTime: (q) => (q.state.data && isLive(q.state.data) ? 0 : Infinity),
+    refetchInterval: (q) => (q.state.data && isLive(q.state.data) ? 3000 : false),
+    retry: false,
+  });
+  if (s === undefined) return { state: "pending" };
+  if (live) return { state: "found", s, live, done: listedDone, detail: null };
+  if (listedDone) return { state: "found", s, live: null, done: listedDone, detail: full.data ?? null };
+  if (full.data) {
+    if (isLive(full.data)) {
+      return { state: "found", s, live: full.data, done: null, detail: full.data };
+    }
+    return { state: "found", s, live: null, done: finishedFromCommand(full.data), detail: full.data };
+  }
+  if (id === "") return { state: "missing" };
+  if (full.isError) return ConnectError.from(full.error).code === Code.NotFound ? { state: "missing" } : { state: "failed", error: full.error };
   return { state: "pending" };
 }
 

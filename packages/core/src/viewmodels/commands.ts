@@ -8,7 +8,7 @@ import {
   type CommandStateSlug,
   type FinishedCommand,
 } from "../api";
-import { nodeName, useSnapshot } from "../lib/data";
+import { nodeName, useCommand, useSnapshot } from "../lib/data";
 import { endedExit, endedHow } from "../lib/exit";
 import { cmpBig, duration } from "../lib/format";
 import { isLive } from "../lib/live";
@@ -146,13 +146,18 @@ export interface CommandDetailViewModelOptions {
 export function useCommandDetailViewModel(id: string, opts: CommandDetailViewModelOptions = {}) {
   const clients = useHotbedClients();
   const qc = useQueryClient();
-  const { data: s, isLoading, isError, error, refetch } = useSnapshot();
+  const { data: s, isLoading: snapshotLoading, isError: snapshotError, error: snapErr, refetch } = useSnapshot();
+  const lookup = useCommand(id);
   const logTail = opts.logTail ?? 2000;
   const logQuery = opts.logQuery ?? "";
 
-  const live: Command | null = s?.commands.find((c) => c.id === id) ?? null;
-  const done: FinishedCommand | null = s?.history.find((c) => c.id === id) ?? null;
+  const live: Command | null = lookup.state === "found" ? lookup.live : null;
+  const done: FinishedCommand | null = lookup.state === "found" ? lookup.done : null;
+  const detail: Command | null = lookup.state === "found" ? lookup.detail : null;
   const running = Boolean(live && isLive(live));
+  const isLoading = snapshotLoading || lookup.state === "pending";
+  const isError = snapshotError || lookup.state === "failed";
+  const error = snapshotError ? snapErr : lookup.state === "failed" ? lookup.error : null;
 
   const log = useQuery({
     queryKey: ["log", id, logTail],
@@ -163,6 +168,7 @@ export function useCommandDetailViewModel(id: string, opts: CommandDetailViewMod
 
   const invalidate = () => {
     void qc.invalidateQueries({ queryKey: ["snapshot"] });
+    void qc.invalidateQueries({ queryKey: ["command-detail", id] });
     void qc.invalidateQueries({ queryKey: ["log", id] });
   };
 
@@ -204,7 +210,7 @@ export function useCommandDetailViewModel(id: string, opts: CommandDetailViewMod
 
     return {
       id,
-      argv: live?.argv ?? done?.argv ?? "",
+      argv: live?.argv ?? detail?.argv ?? done?.argv ?? "",
       description: live?.description || done?.description || "",
       kind: live?.kind ?? done?.kind ?? "build",
       state,
@@ -227,7 +233,7 @@ export function useCommandDetailViewModel(id: string, opts: CommandDetailViewMod
       canResume: live?.state === CommandState.PAUSED || live?.state === CommandState.PARKED,
       canStart: live?.state === CommandState.QUEUED,
     };
-  }, [s, live, done, id, running]);
+  }, [s, live, done, detail, id, running]);
 
   return {
     snapshot: s,
