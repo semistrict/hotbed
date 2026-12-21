@@ -560,6 +560,18 @@ export interface PendingNodeResources {
 	memoryBytes: bigint;
 	diskBytes: bigint;
 	count: number;
+	/** Workspaces already counted in this pending summary (deduplicated against nv.workspaces). */
+	workspaceIds?: ReadonlySet<string>;
+}
+
+/**
+ * True when a workspace is actively syncing a repo checkout (reason `"syncing <repo>"`),
+ * excluding base R2 uploads on PREPARING workspaces (`"syncing base <id> to R2"`).
+ */
+export function isWorkspaceSyncingCheckout(w: Pick<Workspace, "state" | "reason">): boolean {
+	if (w.state !== WorkspaceState.IDLE && w.state !== WorkspaceState.ACTIVE) return false;
+	const r = w.reason ?? "";
+	return r.startsWith("syncing ") && !r.startsWith("syncing base ");
 }
 
 // A failed base whose setup step ran and exited non-zero (not due to an OOM,
@@ -768,18 +780,22 @@ export function buildCandidates(
 		let queuedMem = 0n;
 		const isVMNode = nodeRuntimes.includes("vm");
 		const vmFloor = isVMNode ? DEFAULT_VM_MEMORY_ESTIMATE_BYTES : 0n;
+		const accountedWorkspaces = new Set<string>();
 		for (const cmd of nv.commands) {
 			const memLow = cmd.limits?.memoryLowBytes ?? 0n;
 			if (cmd.state === CommandState.RUNNING) {
 				running++;
+				if (cmd.workspaceId) accountedWorkspaces.add(cmd.workspaceId);
 				let need = memLow > cmd.memoryBytes ? memLow : cmd.memoryBytes;
 				if (vmFloor > need) need = vmFloor;
 				if (need > 0n) knownRunningMem += need;
 			} else if (cmd.state === CommandState.QUEUED) {
 				queued++;
+				if (cmd.workspaceId) accountedWorkspaces.add(cmd.workspaceId);
 				queuedMem += memLow > 0n ? memLow : vmFloor;
 			} else if (cmd.state === CommandState.PARKED) {
 				parked++;
+				if (cmd.workspaceId) accountedWorkspaces.add(cmd.workspaceId);
 				let need = memLow > cmd.memoryBytes ? memLow : cmd.memoryBytes;
 				if (vmFloor > need) need = vmFloor;
 				if (need > 0n) knownRunningMem += need;
@@ -799,6 +815,19 @@ export function buildCandidates(
 		const pending = pendingByNode?.get(nv.node.id);
 		if (pending && pending.count > 0) {
 			queued += pending.count;
+			if (pending.workspaceIds) {
+				for (const wsId of pending.workspaceIds) accountedWorkspaces.add(wsId);
+			}
+		}
+		// Account for workspaces actively syncing a checkout (which boot their VM and
+		// precede RunCommand) when not already covered by a live command or controller
+		// pending claim, so concurrent placements spread onto idle siblings instead of
+		// stacking a second VM onto a node mid-sync (#19275).
+		for (const ws of nv.workspaces) {
+			if (!isWorkspaceSyncingCheckout(ws) || accountedWorkspaces.has(ws.id)) continue;
+			queued++;
+			queuedMem += vmFloor;
+			accountedWorkspaces.add(ws.id);
 		}
 		if (nv.hb) {
 			cpus = nv.hb.resources?.cpus ?? 0;

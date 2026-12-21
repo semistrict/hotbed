@@ -30,7 +30,12 @@ import type { BuildDistributor } from "./builds.ts";
 import type { CommandStoreClient } from "./command-do.ts";
 import type { WorkerStoreClient } from "./worker-do.ts";
 import { ErrorCode, codeOf, hotbedError } from "./errors.ts";
-import type { NodeRow, NodeView } from "./placement.ts";
+import {
+	DEFAULT_VM_MEMORY_ESTIMATE_BYTES,
+	type NodeRow,
+	type NodeView,
+	type PendingNodeResources,
+} from "./placement.ts";
 import type { QuestionBridgeHub } from "./question-bridge.ts";
 import { DEFAULT_REVIEW_MODEL, DEFAULT_REVIEW_PROVIDER, type ReviewDefaults } from "./reminders.ts";
 import { ONLINE_WINDOW_MS, Wakeups, isCommandLive } from "./wakeups.ts";
@@ -53,6 +58,7 @@ export const MAX_WAIT_MS = 2 * 60_000;
 export const STREAM_KEEPALIVE_MS = 5_000;
 export const WORKER_RPC_TIMEOUT_MS = 30_000;
 export const LIVE_QUERY_TIMEOUT_MS = 2_000;
+const POST_READY_CLAIM_BRIDGE_MS = 15_000;
 export const PROJECT_NAME_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 export const REPO_ID_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 export const STEP_NAME_RE = /^[a-z0-9]+(-[a-z0-9]+)*$/;
@@ -203,6 +209,12 @@ export class ControllerContext {
 		string,
 		{ nodeId: string; memoryBytes: bigint; diskBytes: bigint; expiresAtMs: number }
 	>();
+	/**
+	 * Ref-counted workspaces with an in-flight Sync RPC, keyed by workspace ID.
+	 * Pins any `pendingNodeClaims` entry across long VM boots / git applies so
+	 * concurrent placements do not double-pack a node mid-sync (#19275).
+	 */
+	readonly syncingWS = new Map<string, { nodeId: string; count: number }>();
 	/**
 	 * Ref-counted sessions with an active in-flight workspace RPC
 	 * (CreateWorkspace, Sync, FollowLog) so their board task leases are kept
@@ -474,15 +486,51 @@ export class ControllerContext {
 			this.creatingWS.delete(id);
 			entry.resolve();
 		}
-		// Keep a short post-create bridge reservation until the command starts and the
-		// worker's next heartbeat accounts for its reserved memory.
+		// Keep a short post-create bridge reservation until Sync starts (which
+		// pins the claim across its full duration) or RunCommand lands on the
+		// worker's next heartbeat.
 		const claim = this.pendingNodeClaims.get(id);
-		if (claim) {
-			const bridgeUntil = this.now() + 15_000;
+		if (claim && !this.syncingWS.has(id)) {
+			const bridgeUntil = this.now() + POST_READY_CLAIM_BRIDGE_MS;
 			if (bridgeUntil < claim.expiresAtMs) {
 				claim.expiresAtMs = bridgeUntil;
 			}
 		}
+	}
+
+	beginWorkspaceSync(wsId: string, nodeId: string): (ok: boolean) => void {
+		if (!wsId || !nodeId) return () => {};
+		const cur = this.syncingWS.get(wsId);
+		if (cur) {
+			cur.count += 1;
+			cur.nodeId = nodeId;
+		} else {
+			this.syncingWS.set(wsId, { nodeId, count: 1 });
+		}
+		let done = false;
+		return (ok: boolean) => {
+			if (done) return;
+			done = true;
+			const entry = this.syncingWS.get(wsId);
+			if (entry) {
+				entry.count -= 1;
+				if (entry.count > 0) return;
+				this.syncingWS.delete(wsId);
+			}
+			if (this.creatingWS.has(wsId)) return;
+			const claim = this.pendingNodeClaims.get(wsId);
+			if (!claim) return;
+			if (ok) {
+				// Refresh a post-sync bridge until RunCommand arrives on the worker's
+				// next heartbeat/PushEvents update (#19275).
+				const bridgeUntil = this.now() + POST_READY_CLAIM_BRIDGE_MS;
+				if (bridgeUntil > claim.expiresAtMs) {
+					claim.expiresAtMs = bridgeUntil;
+				}
+			} else {
+				this.pendingNodeClaims.delete(wsId);
+			}
+		};
 	}
 
 	reserveNodeClaim(
@@ -491,13 +539,14 @@ export class ControllerContext {
 		memoryBytes: bigint,
 		diskBytes: bigint,
 		nowMs = this.now(),
+		ttlMs = 120_000,
 	): void {
 		if (!wsId || !nodeId) return;
 		this.pendingNodeClaims.set(wsId, {
 			nodeId,
 			memoryBytes: memoryBytes > 0n ? memoryBytes : 0n,
 			diskBytes: diskBytes > 0n ? diskBytes : 0n,
-			expiresAtMs: nowMs + 120_000,
+			expiresAtMs: nowMs + ttlMs,
 		});
 	}
 
@@ -508,38 +557,72 @@ export class ControllerContext {
 	pendingNodeResources(
 		views: readonly NodeView[],
 		nowMs = this.now(),
-	): Map<string, { memoryBytes: bigint; diskBytes: bigint; count: number }> {
-		const out = new Map<string, { memoryBytes: bigint; diskBytes: bigint; count: number }>();
-		if (this.pendingNodeClaims.size === 0) return out;
-		const cmdsByNode = new Map<string, NodeView["commands"]>();
+	): Map<string, PendingNodeResources> {
+		const out = new Map<
+			string,
+			{ memoryBytes: bigint; diskBytes: bigint; count: number; workspaceIds: Set<string> }
+		>();
+		if (this.pendingNodeClaims.size === 0 && this.syncingWS.size === 0) return out;
+		const liveCmdWsByNode = new Map<string, Set<string>>();
+		const vmNodes = new Set<string>();
 		for (const nv of views) {
-			cmdsByNode.set(nv.node.id, nv.commands);
-		}
-		for (const [wsId, claim] of this.pendingNodeClaims) {
-			if (!this.creatingWS.has(wsId)) {
-				if (nowMs >= claim.expiresAtMs) {
-					this.pendingNodeClaims.delete(wsId);
-					continue;
-				}
-				const cmds = cmdsByNode.get(claim.nodeId);
-				if (cmds?.some((c) => c.workspaceId === wsId)) {
-					// Worker heartbeat now accounts for this workspace's command directly.
-					this.pendingNodeClaims.delete(wsId);
-					continue;
+			if (nv.hb?.resources?.runtimes.includes("vm")) {
+				vmNodes.add(nv.node.id);
+			}
+			let liveWs: Set<string> | undefined;
+			for (const c of nv.commands) {
+				if (
+					c.workspaceId &&
+					(c.state === CommandState.RUNNING ||
+						c.state === CommandState.QUEUED ||
+						c.state === CommandState.PARKED)
+				) {
+					if (!liveWs) {
+						liveWs = new Set<string>();
+						liveCmdWsByNode.set(nv.node.id, liveWs);
+					}
+					liveWs.add(c.workspaceId);
 				}
 			}
-			const cur = out.get(claim.nodeId);
+		}
+		const add = (nodeId: string, wsId: string, memoryBytes: bigint, diskBytes: bigint) => {
+			const cur = out.get(nodeId);
 			if (cur) {
-				cur.memoryBytes += claim.memoryBytes;
-				cur.diskBytes += claim.diskBytes;
+				cur.memoryBytes += memoryBytes;
+				cur.diskBytes += diskBytes;
 				cur.count += 1;
+				cur.workspaceIds.add(wsId);
 			} else {
-				out.set(claim.nodeId, {
-					memoryBytes: claim.memoryBytes,
-					diskBytes: claim.diskBytes,
+				out.set(nodeId, {
+					memoryBytes,
+					diskBytes,
 					count: 1,
+					workspaceIds: new Set([wsId]),
 				});
 			}
+		};
+		for (const [wsId, claim] of this.pendingNodeClaims) {
+			const isCreating = this.creatingWS.has(wsId);
+			const isSyncing = this.syncingWS.has(wsId);
+			if (!isCreating) {
+				if (!isSyncing && nowMs >= claim.expiresAtMs) {
+					this.pendingNodeClaims.delete(wsId);
+					continue;
+				}
+				if (liveCmdWsByNode.get(claim.nodeId)?.has(wsId)) {
+					// Worker heartbeat now accounts for this workspace's live command directly.
+					this.pendingNodeClaims.delete(wsId);
+					continue;
+				}
+			}
+			add(claim.nodeId, wsId, claim.memoryBytes, claim.diskBytes);
+		}
+		for (const [wsId, entry] of this.syncingWS) {
+			if (entry.count <= 0) continue;
+			if (out.get(entry.nodeId)?.workspaceIds.has(wsId)) continue;
+			if (liveCmdWsByNode.get(entry.nodeId)?.has(wsId)) continue;
+			const mem = vmNodes.has(entry.nodeId) ? DEFAULT_VM_MEMORY_ESTIMATE_BYTES : 0n;
+			add(entry.nodeId, wsId, mem, 0n);
 		}
 		return out;
 	}

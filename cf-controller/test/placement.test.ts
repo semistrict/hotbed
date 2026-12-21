@@ -20,6 +20,7 @@ import {
 	WorkspaceSchema,
 	WorkspaceState,
 } from "../src/gen/hotbed/v1/hotbed_pb.ts";
+import { ControllerContext } from "../src/context.ts";
 import {
 	CIMemoryQueue,
 	type Candidate,
@@ -2076,5 +2077,198 @@ describe("scheduled CI interactive headroom (#19101)", () => {
 			{ ciWait: { queue, jobId: "pr/test", now: 0, scheduled: false } },
 		);
 		expect(prOnUbu2.chosen?.host).toBe("ubu2");
+	});
+});
+
+describe("syncing workspace placement reservations (#19275)", () => {
+	const GiB = 1024n * 1024n * 1024n;
+
+	function mkVmView(
+		id: string,
+		hostname: string,
+		cpus: number,
+		ramGiB: bigint,
+		opts?: {
+			usedGiB?: bigint;
+			cpuBusy?: number;
+			workspaces?: NodeView["workspaces"];
+			commands?: NodeView["commands"];
+		},
+	): NodeView {
+		return {
+			node: create(NodeSchema, { id, hostname, online: true }),
+			online: true,
+			tunnelConnected: true,
+			hb: create(HeartbeatRequestSchema, {
+				resources: create(ResourcesSchema, {
+					arch: "amd64",
+					os: "linux",
+					cpus,
+					memoryBytes: ramGiB * GiB,
+					runtimes: ["vm"],
+				}),
+				usage: create(NodeUsageSchema, {
+					cpuBusy: opts?.cpuBusy ?? 0,
+					memoryUsedBytes: (opts?.usedGiB ?? 0n) * GiB,
+				}),
+			}),
+			bases: [create(BaseSchema, { id: `${id}-base`, project: "cladefs", state: BaseState.WARM })],
+			workspaces: opts?.workspaces ?? [],
+			commands: opts?.commands ?? [],
+		};
+	}
+
+	function mkCtrl(nowRef: { ms: number }): ControllerContext {
+		return new ControllerContext({
+			store: {} as never,
+			commands: {} as never,
+			workers: {} as never,
+			tunnel: { isConnected: () => true } as never,
+			builds: {} as never,
+			waitUntil: () => {},
+			clusterId: "test",
+			controllerName: "test",
+			nowFn: () => nowRef.ms,
+		});
+	}
+
+	it("pins pendingNodeClaims across Sync past the 15s create bridge so a concurrent fork spreads to an idle peer (#19275)", () => {
+		const clock = { ms: 1_000_000 };
+		const ctrl = mkCtrl(clock);
+		const ubu1 = mkVmView("n-ubu1", "ubu1", 16, 20n, {
+			cpuBusy: 0.03,
+			usedGiB: 2n,
+			workspaces: [
+				create(WorkspaceSchema, {
+					id: "ihaxyj34",
+					state: WorkspaceState.IDLE,
+					reason: "syncing cladefs",
+				}),
+			],
+		});
+		const ubu2 = mkVmView("n-ubu2", "ubu2", 8, 8n, { cpuBusy: 0.005, usedGiB: 0n });
+		const vultr = mkVmView("n-vultr", "vultr", 48, 168n, { cpuBusy: 0.65, usedGiB: 40n });
+		const views = [ubu1, ubu2, vultr];
+
+		// Workspace ihaxyj34 (--mem 8G) is created on ubu1, finishes CreateWorkspace in 2s,
+		// and enters Sync.
+		ctrl.markCreatingWS("ihaxyj34", "vm", "fresh-goat");
+		ctrl.reserveNodeClaim("ihaxyj34", "n-ubu1", 8n * GiB, 0n, clock.ms);
+		clock.ms += 2_000;
+		ctrl.unmarkCreatingWS("ihaxyj34");
+		const endSync = ctrl.beginWorkspaceSync("ihaxyj34", "n-ubu1");
+
+		// 28 seconds later (well past the 15s post-create bridge), ihaxyj34 is still syncing
+		// on ubu1 when a second --mem 4G --fork arrives.
+		clock.ms += 26_000;
+		const pending = ctrl.pendingNodeResources(views, clock.ms);
+		expect(pending.get("n-ubu1")?.memoryBytes).toBe(8n * GiB);
+		expect(pending.get("n-ubu1")?.count).toBe(1);
+
+		const cands = buildCandidates(views, "cladefs", new Map(), undefined, 0n, pending);
+		const cUbu1 = cands.find((c) => c.host === "ubu1")!;
+		// Deduplicated against nv.workspaces so ihaxyj34 is counted once, not twice.
+		expect(cUbu1.queued).toBe(1);
+		expect(cUbu1.free).toBe(10n * GiB);
+
+		const picked = chooseCandidate(
+			cands,
+			create(PlacementSchema, { memoryEstimateBytes: 4n * GiB }),
+			[],
+			true,
+			{ waitForCapacity: true },
+		);
+		expect(picked.chosen?.host).toBe("ubu2");
+
+		// Completing Sync refreshes a 15s post-sync bridge until RunCommand arrives.
+		endSync(true);
+		clock.ms += 10_000;
+		expect(ctrl.pendingNodeResources(views, clock.ms).get("n-ubu1")?.memoryBytes).toBe(8n * GiB);
+
+		// Past the 15s post-sync bridge with no command, the claim expires cleanly.
+		clock.ms += 6_000;
+		expect(ctrl.pendingNodeResources(views, clock.ms).has("n-ubu1")).toBe(false);
+	});
+
+	it("releases pendingNodeClaims on failed Sync and keeps claims when nv.commands only holds finished commands", () => {
+		const clock = { ms: 2_000_000 };
+		const ctrl = mkCtrl(clock);
+
+		// A reused workspace with a prior SUCCEEDED command still in nv.commands must NOT
+		// prematurely clear the new pendingNodeClaim before the next RunCommand starts.
+		const finishedCmd = create(CommandSchema, {
+			id: "cmd-old",
+			workspaceId: "ws-reuse",
+			state: CommandState.SUCCEEDED,
+		});
+		const ubu1Finished = mkVmView("n-ubu1", "ubu1", 16, 20n, { commands: [finishedCmd] });
+		ctrl.reserveNodeClaim("ws-reuse", "n-ubu1", 8n * GiB, 0n, clock.ms, 15_000);
+		expect(ctrl.pendingNodeResources([ubu1Finished], clock.ms).get("n-ubu1")?.memoryBytes).toBe(
+			8n * GiB,
+		);
+
+		// Once a live RUNNING command for ws-reuse appears in nv.commands, the claim hands off.
+		const runningCmd = create(CommandSchema, {
+			id: "cmd-new",
+			workspaceId: "ws-reuse",
+			state: CommandState.RUNNING,
+		});
+		const ubu1Running = mkVmView("n-ubu1", "ubu1", 16, 20n, {
+			commands: [finishedCmd, runningCmd],
+		});
+		expect(ctrl.pendingNodeResources([ubu1Running], clock.ms).has("n-ubu1")).toBe(false);
+
+		// A failed Sync drops the pending claim immediately rather than holding ghost RAM.
+		ctrl.reserveNodeClaim("ws-fail", "n-ubu1", 8n * GiB, 0n, clock.ms, 15_000);
+		const endFail = ctrl.beginWorkspaceSync("ws-fail", "n-ubu1");
+		clock.ms += 5_000;
+		endFail(false);
+		expect(ctrl.pendingNodeResources([ubu1Finished], clock.ms).has("n-ubu1")).toBe(false);
+
+		// Direct Sync on an unclaimed VM workspace still reserves DEFAULT_VM_MEMORY_ESTIMATE_BYTES.
+		const endDirect = ctrl.beginWorkspaceSync("ws-direct", "n-ubu1");
+		const directPending = ctrl.pendingNodeResources([ubu1Finished], clock.ms).get("n-ubu1");
+		expect(directPending?.count).toBe(1);
+		expect(directPending?.memoryBytes).toBe(DEFAULT_VM_MEMORY_ESTIMATE_BYTES);
+		endDirect(true);
+		expect(ctrl.pendingNodeResources([ubu1Finished], clock.ms).has("n-ubu1")).toBe(false);
+	});
+
+	it("accounts for syncing workspaces from nv.workspaces without double-counting live commands or base R2 uploads", () => {
+		const ubu1 = mkVmView("n-ubu1", "ubu1", 16, 20n, {
+			workspaces: [
+				// Syncing checkout with no live command and no pending claim (e.g. after DO restart).
+				create(WorkspaceSchema, {
+					id: "ws-syncing",
+					state: WorkspaceState.IDLE,
+					reason: "syncing cladefs",
+				}),
+				// Base R2 upload on a PREPARING workspace is NOT counted as a checkout sync.
+				create(WorkspaceSchema, {
+					id: "ws-base-sync",
+					state: WorkspaceState.PREPARING,
+					reason: "syncing base cladefs-vm-1 to R2",
+				}),
+				// Workspace already running a command is not double-counted.
+				create(WorkspaceSchema, {
+					id: "ws-running",
+					state: WorkspaceState.ACTIVE,
+					reason: "syncing cladefs",
+				}),
+			],
+			commands: [
+				create(CommandSchema, {
+					id: "cmd-1",
+					workspaceId: "ws-running",
+					state: CommandState.RUNNING,
+				}),
+			],
+		});
+
+		const [c] = buildCandidates([ubu1], "cladefs", new Map());
+		expect(c.running).toBe(1);
+		expect(c.queued).toBe(1);
+		// 20 GiB - 4 GiB (ws-running vmFloor) - 4 GiB (ws-syncing vmFloor) = 12 GiB.
+		expect(c.free).toBe(12n * GiB);
 	});
 });

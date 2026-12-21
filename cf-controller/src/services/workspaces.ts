@@ -1661,6 +1661,20 @@ export function createWorkspaceService(
 					return { kind: "done" as const, decision: d, err };
 				}
 				if (chosen.mine) {
+					const memClaim =
+						(req.placement?.memoryLowBytes ?? 0n) > 0n
+							? req.placement!.memoryLowBytes
+							: (req.placement?.memoryEstimateBytes ?? 0n);
+					if (memClaim > 0n && !chosen.mineBusy) {
+						ctrl.reserveNodeClaim?.(
+							chosen.mine,
+							chosen.view.node.id,
+							memClaim,
+							0n,
+							ctrl.now(),
+							15_000,
+						);
+					}
 					return { kind: "done" as const, node: chosen, decision: d };
 				}
 				const fwd = allocateWorkspaceLocked(sess, p.name, hosted, chosen, req, syncHost);
@@ -2095,92 +2109,95 @@ export function createWorkspaceService(
 			const { host, row } = workspaceOf(header.workspaceId);
 			ctrl.noteSessionWork(row.session);
 			const endWork = ctrl.beginActiveSessionWork(row.session);
+			const endSync = ctrl.beginWorkspaceSync?.(header.workspaceId, row.node);
 
 			const stagedId = header.r2BundleId.trim();
 			let stagedKey = "";
 			let stagedObj: R2ObjectBody | null = null;
-			if (stagedId) {
-				if (!SAFE_SYNC_BUNDLE_ID_RE.test(stagedId)) {
-					endWork();
-					throw hotbedError(ErrorCode.InvalidArgs, "invalid r2_bundle_id");
-				}
-				if (!bucket) {
-					endWork();
-					throw hotbedError(
-						ErrorCode.Conflict,
-						"R2 staging bucket is not configured on this controller",
-					);
-				}
-				stagedKey = syncBundleR2Key(ctrl.clusterId, stagedId);
-				stagedObj = await bucket.get(stagedKey);
-				if (!stagedObj) {
-					endWork();
-					throw hotbedError(ErrorCode.NotFound, `staged sync bundle ${stagedId} not found in R2`);
-				}
-			}
-
-			// Clear r2BundleId before forwarding so old and new workers alike see a
-			// standard SyncHeader followed by 256 KiB chunk frames.
-			const forwardedHead = stagedId
-				? create(SyncRequestSchema, {
-						msg: {
-							case: "header",
-							value: { ...header, r2BundleId: "" },
-						},
-					})
-				: head;
-
-			async function* all() {
-				yield forwardedHead;
-				if (stagedObj) {
-					// Drain any trailing client stream messages (should be none).
-					for (let r = await it.next(); !r.done; r = await it.next()) {
-						// ignore
-					}
-					const reader = stagedObj.body.getReader();
-					const chunkSize = 256 << 10;
-					try {
-						while (true) {
-							const { done, value } = await reader.read();
-							if (done) break;
-							for (let off = 0; off < value.byteLength; off += chunkSize) {
-								const slice = value.subarray(off, Math.min(off + chunkSize, value.byteLength));
-								yield create(SyncRequestSchema, {
-									msg: { case: "chunk", value: slice },
-								});
-							}
-						}
-					} finally {
-						reader.releaseLock();
-					}
-					return;
-				}
-				for (let r = await it.next(); !r.done; r = await it.next()) yield r.value;
-			}
+			let syncOk = false;
 			try {
-				const res = await ctrl.tunnel.callClientStream(
-					row.node,
-					host,
-					"/hotbed.v1.WorkspaceService/Sync",
-					SyncRequestSchema,
-					all(),
-					SyncResponseSchema,
-					SYNC_RPC_TIMEOUT_MS,
-					ctx.signal,
-				);
-				if (res.setupCommand) {
-					// Register the worker-started setup command immediately so callers
-					// (e.g. `hotbed step add` or `hotbed logs`) can attach to it right
-					// after Sync returns without racing asynchronous PushEvents delivery.
-					ctrl.store.commands.add(res.setupCommand, row.session, row.node, row.id, ctrl.now());
+				if (stagedId) {
+					if (!SAFE_SYNC_BUNDLE_ID_RE.test(stagedId)) {
+						throw hotbedError(ErrorCode.InvalidArgs, "invalid r2_bundle_id");
+					}
+					if (!bucket) {
+						throw hotbedError(
+							ErrorCode.Conflict,
+							"R2 staging bucket is not configured on this controller",
+						);
+					}
+					stagedKey = syncBundleR2Key(ctrl.clusterId, stagedId);
+					stagedObj = await bucket.get(stagedKey);
+					if (!stagedObj) {
+						throw hotbedError(ErrorCode.NotFound, `staged sync bundle ${stagedId} not found in R2`);
+					}
 				}
-				return res;
-			} catch (err) {
-				throw fromWorkerError(host, err);
+
+				// Clear r2BundleId before forwarding so old and new workers alike see a
+				// standard SyncHeader followed by 256 KiB chunk frames.
+				const forwardedHead = stagedId
+					? create(SyncRequestSchema, {
+							msg: {
+								case: "header",
+								value: { ...header, r2BundleId: "" },
+							},
+						})
+					: head;
+
+				async function* all() {
+					yield forwardedHead;
+					if (stagedObj) {
+						// Drain any trailing client stream messages (should be none).
+						for (let r = await it.next(); !r.done; r = await it.next()) {
+							// ignore
+						}
+						const reader = stagedObj.body.getReader();
+						const chunkSize = 256 << 10;
+						try {
+							while (true) {
+								const { done, value } = await reader.read();
+								if (done) break;
+								for (let off = 0; off < value.byteLength; off += chunkSize) {
+									const slice = value.subarray(off, Math.min(off + chunkSize, value.byteLength));
+									yield create(SyncRequestSchema, {
+										msg: { case: "chunk", value: slice },
+									});
+								}
+							}
+						} finally {
+							reader.releaseLock();
+						}
+						return;
+					}
+					for (let r = await it.next(); !r.done; r = await it.next()) yield r.value;
+				}
+				try {
+					const res = await ctrl.tunnel.callClientStream(
+						row.node,
+						host,
+						"/hotbed.v1.WorkspaceService/Sync",
+						SyncRequestSchema,
+						all(),
+						SyncResponseSchema,
+						SYNC_RPC_TIMEOUT_MS,
+						ctx.signal,
+					);
+					if (res.setupCommand) {
+						// Register the worker-started setup command immediately so callers
+						// (e.g. `hotbed step add` or `hotbed logs`) can attach to it right
+						// after Sync returns without racing asynchronous PushEvents delivery.
+						ctrl.store.commands.add(res.setupCommand, row.session, row.node, row.id, ctrl.now());
+					}
+					syncOk = true;
+					return res;
+				} catch (err) {
+					throw fromWorkerError(host, err);
+				}
 			} finally {
 				if (stagedKey && bucket) {
 					await bucket.delete(stagedKey).catch(() => {});
 				}
+				endSync?.(syncOk);
 				endWork();
 			}
 		},
