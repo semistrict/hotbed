@@ -412,6 +412,7 @@ func timedFileSource(path string) outq.TimedSource {
 			} else if err := tsIdx.SplitChunks(off, data, fn); err != nil {
 				return err
 			}
+			tsIdx.TrimBefore(next)
 			off = next
 		}
 	}

@@ -1,8 +1,10 @@
 package cmdlog
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -328,6 +330,111 @@ func TestTailEntriesMatchesFullTimestampsOnLargeLog(t *testing.T) {
 	for i, line := range plain {
 		if line != "line-payload" {
 			t.Fatalf("plain[%d] = %q, want line-payload", i, line)
+		}
+	}
+}
+
+func TestReadTimestampsChunkedAndMultiSegmentTailEntries(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "chunked.log")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var now int64 = 1_700_000_000_000
+	tw := NewTimestampWriter(path, f)
+	tw.nowFn = func() int64 { return now }
+
+	// > 5000 distinct timestamp records (> 80 KiB .ts sidecar, spanning > 1 64 KiB chunk)
+	// and > 200 KiB of CRLF log lines (spanning multiple 64 KiB tail read chunks).
+	const totalLines = 5200
+	wantTs := make([]int64, totalLines)
+	payload := strings.Repeat("x", 32)
+	for i := range totalLines {
+		now += 5
+		wantTs[i] = now
+		if _, err := fmt.Fprintf(tw, "line-%05d-%s\r\n", i, payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// ReadTimestamps streams across multiple 64 KiB chunks.
+	full, err := ReadTimestamps(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(full.live()) != totalLines {
+		t.Fatalf("full entries = %d, want %d", len(full.live()), totalLines)
+	}
+
+	// TailEntries spans multiple 64 KiB chunks (2500 lines ~ 115 KiB) with CRLF trimmed.
+	const tailN = 2500
+	entries, cut, err := TailEntries(path, tailN, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cut || len(entries) != tailN {
+		t.Fatalf("TailEntries = %d entries (cut=%t), want %d", len(entries), cut, tailN)
+	}
+	for i, e := range entries {
+		lineIdx := totalLines - tailN + i
+		wantText := fmt.Sprintf("line-%05d-%s", lineIdx, payload)
+		if e.Text != wantText || e.ReceivedAt != wantTs[lineIdx] {
+			t.Fatalf("entry[%d] = %+v, want text=%q ts=%d", i, e, wantText, wantTs[lineIdx])
+		}
+	}
+
+	// Simulate a dropped range in the middle of the tail to exercise synthetic
+	// marker segments alongside multi-chunk real segments in segLocator.
+	lineLen := int64(len(fmt.Sprintf("line-00000-%s\r\n", payload)))
+	dropFrom := int64(totalLines-20) * lineLen
+	dropTo := int64(totalLines-10) * lineLen
+	if err := writeDropped(path, Dropped{From: dropFrom, To: dropTo}); err != nil {
+		t.Fatal(err)
+	}
+	droppedEntries, cut, err := TailEntries(path, 25, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cut || len(droppedEntries) != 25 {
+		t.Fatalf("dropped TailEntries = %d (cut=%t), want 25", len(droppedEntries), cut)
+	}
+	// Last 10 lines come after dropTo, preceded by the synthetic marker (ts=0), preceded by lines before dropFrom.
+	markerIdx := len(droppedEntries) - 11
+	if droppedEntries[markerIdx].ReceivedAt != 0 || !strings.HasPrefix(droppedEntries[markerIdx].Text, "[hotbed:") {
+		t.Fatalf("marker entry = %+v, want dropped marker with ts=0", droppedEntries[markerIdx])
+	}
+	if got, want := droppedEntries[markerIdx-1].ReceivedAt, wantTs[totalLines-21]; got != want {
+		t.Fatalf("entry before marker ts=%d, want %d", got, want)
+	}
+	if got, want := droppedEntries[markerIdx+1].ReceivedAt, wantTs[totalLines-10]; got != want {
+		t.Fatalf("entry after marker ts=%d, want %d", got, want)
+	}
+}
+
+func TestParseDropped(t *testing.T) {
+	valid := []struct {
+		in   string
+		want Dropped
+	}{
+		{"0 0\n", Dropped{0, 0}},
+		{"1048576 2097152\n", Dropped{1048576, 2097152}},
+		{"  10   20 \r\n", Dropped{10, 20}},
+	}
+	for _, tc := range valid {
+		got, ok := parseDropped([]byte(tc.in))
+		if !ok || got != tc.want {
+			t.Errorf("parseDropped(%q) = (%+v, %t), want (%+v, true)", tc.in, got, ok, tc.want)
+		}
+	}
+	for _, bad := range []string{"", "10\n", "-1 10\n", "20 10\n", "10 20 extra\n", "abc def\n"} {
+		if got, ok := parseDropped([]byte(bad)); ok {
+			t.Errorf("parseDropped(%q) = (%+v, true), want false", bad, got)
 		}
 	}
 }

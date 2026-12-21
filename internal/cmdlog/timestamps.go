@@ -266,11 +266,9 @@ func ReadTimestampsFrom(path string, minOffset int64) (*TimestampIndex, error) {
 		startRec = max(0, startRec-tsBinarySearchBacktrack)
 	}
 	startByte := int64(startRec) * tsRecordSize
-	buf := make([]byte, full-startByte)
-	if _, err := io.ReadFull(io.NewSectionReader(f, startByte, full-startByte), buf); err != nil {
+	if err := idx.readRecordsFrom(f, startByte, full-startByte, minOffset); err != nil {
 		return nil, err
 	}
-	idx.appendRecords(buf, minOffset)
 	idx.fileBytes = full
 	return idx, nil
 }
@@ -313,12 +311,32 @@ func (idx *TimestampIndex) Refresh(path string) error {
 	if delta <= 0 {
 		return nil
 	}
-	buf := make([]byte, delta)
-	if _, err := io.ReadFull(io.NewSectionReader(f, idx.fileBytes, delta), buf); err != nil {
+	if err := idx.readRecordsFrom(f, idx.fileBytes, delta, 0); err != nil {
 		return err
 	}
-	idx.appendRecords(buf, 0)
 	idx.fileBytes = full
+	return nil
+}
+
+const tsReadChunkBytes = 64 << 10 // exact multiple of tsRecordSize (16)
+
+func (idx *TimestampIndex) readRecordsFrom(f *os.File, startByte, totalBytes, minOffset int64) error {
+	if totalBytes <= 0 {
+		return nil
+	}
+	bufSize := min(totalBytes, int64(tsReadChunkBytes))
+	buf := make([]byte, bufSize)
+	pos := startByte
+	rem := totalBytes
+	for rem > 0 {
+		want := min(rem, bufSize)
+		if _, err := io.ReadFull(io.NewSectionReader(f, pos, want), buf[:want]); err != nil {
+			return err
+		}
+		idx.appendRecords(buf[:want], minOffset)
+		pos += want
+		rem -= want
+	}
 	return nil
 }
 
@@ -397,9 +415,12 @@ func (idx *TimestampIndex) At(off int64) int64 {
 	if len(live) == 0 || off < 0 {
 		return 0
 	}
-	i := sort.Search(len(live), func(i int) bool {
-		return live[i].EndOffset > off
-	})
+	i := 0
+	if live[0].EndOffset <= off {
+		i = sort.Search(len(live), func(i int) bool {
+			return live[i].EndOffset > off
+		})
+	}
 	if i >= len(live) {
 		return 0
 	}
@@ -417,9 +438,12 @@ func (idx *TimestampIndex) SplitChunks(off int64, data []byte, fn func(chunkOff 
 	if len(live) == 0 {
 		return fn(off, data, 0)
 	}
-	i := sort.Search(len(live), func(i int) bool {
-		return live[i].EndOffset > off
-	})
+	i := 0
+	if live[0].EndOffset <= off {
+		i = sort.Search(len(live), func(i int) bool {
+			return live[i].EndOffset > off
+		})
+	}
 	pos := off
 	rem := data
 	for len(rem) > 0 {

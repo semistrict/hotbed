@@ -1,10 +1,12 @@
 package cmdlog
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 )
 
 // A log past its limit keeps its first bytes and its last ones, and the
@@ -36,11 +38,30 @@ func ReadDropped(path string) (Dropped, error) {
 	if err != nil {
 		return Dropped{}, err
 	}
-	var d Dropped
-	if _, err := fmt.Sscanf(string(b), "%d %d\n", &d.From, &d.To); err != nil || d.From < 0 || d.To < d.From {
+	d, ok := parseDropped(b)
+	if !ok {
 		return Dropped{}, fmt.Errorf("%s: not a dropped range: %q", droppedPath(path), b)
 	}
 	return d, nil
+}
+
+func parseDropped(b []byte) (Dropped, bool) {
+	trimmed := bytes.TrimSpace(b)
+	sp := bytes.IndexByte(trimmed, ' ')
+	if sp <= 0 {
+		return Dropped{}, false
+	}
+	first := trimmed[:sp]
+	rest := bytes.TrimLeft(trimmed[sp+1:], " \t")
+	if len(rest) == 0 {
+		return Dropped{}, false
+	}
+	from, err1 := strconv.ParseInt(string(first), 10, 64)
+	to, err2 := strconv.ParseInt(string(rest), 10, 64)
+	if err1 != nil || err2 != nil || from < 0 || to < from {
+		return Dropped{}, false
+	}
+	return Dropped{From: from, To: to}, true
 }
 
 // Sidecars are the suffixes of the records a log at path keeps beside it,

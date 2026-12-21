@@ -65,6 +65,48 @@ type tailSeg struct {
 	data     []byte
 }
 
+var nlByte = []byte{'\n'}
+
+type segLocator struct {
+	ordered       []tailSeg
+	tailLen       int
+	end           int64
+	hadTrailingNL bool
+	segIdx        int
+	segPos        int
+}
+
+// logicalOff maps an index into tail to its logical offset in <path> (or -1).
+// It maintains a segment cursor so sequential scans across line spans are O(1).
+func (l *segLocator) logicalOff(idx int) int64 {
+	if idx < 0 || idx > l.tailLen {
+		return -1
+	}
+	if idx == l.tailLen {
+		// One past the end: if the log had a trailing newline, that newline sits at `end`.
+		if l.hadTrailingNL {
+			return l.end
+		}
+		return -1
+	}
+	for l.segIdx > 0 && idx < l.segPos {
+		l.segIdx--
+		l.segPos -= len(l.ordered[l.segIdx].data)
+	}
+	for l.segIdx < len(l.ordered) {
+		seg := l.ordered[l.segIdx]
+		if idx < l.segPos+len(seg.data) {
+			if seg.startOff < 0 {
+				return -1
+			}
+			return seg.startOff + int64(idx-l.segPos)
+		}
+		l.segPos += len(seg.data)
+		l.segIdx++
+	}
+	return -1
+}
+
 // tailEntries is TailEntries of a log whose dropped bytes are d.
 func tailEntries(path string, d Dropped, n, maxBytes int, withTimestamps bool) (entries []LineEntry, cut bool, err error) {
 	f, err := os.Open(path)
@@ -85,8 +127,8 @@ func tailEntries(path string, d Dropped, n, maxBytes int, withTimestamps bool) (
 	}
 	// The last byte, if a newline, ends the last line rather than starting
 	// an empty one after it.
-	last := make([]byte, 1)
-	if _, err := f.ReadAt(last, end-1); err != nil {
+	var last [1]byte
+	if _, err := f.ReadAt(last[:], end-1); err != nil {
 		return nil, false, err
 	}
 	hadTrailingNL := last[0] == '\n'
@@ -112,7 +154,7 @@ func tailEntries(path string, d Dropped, n, maxBytes int, withTimestamps bool) (
 			if nl, err := endsLine(f, off); err != nil {
 				return nil, false, err
 			} else if !nl {
-				segs = append(segs, tailSeg{startOff: -1, data: []byte{'\n'}})
+				segs = append(segs, tailSeg{startOff: -1, data: nlByte})
 				totalLen++
 				nlCount++
 			}
@@ -130,48 +172,42 @@ func tailEntries(path string, d Dropped, n, maxBytes int, withTimestamps bool) (
 		off -= size
 		segs = append(segs, tailSeg{startOff: off, data: buf})
 		totalLen += len(buf)
-		nlCount += bytes.Count(buf, []byte{'\n'})
+		nlCount += bytes.Count(buf, nlByte)
 	}
-	// Assemble in chronological order (oldest first) and build a parallel
-	// byte-to-logical-offset lookup via the segment boundaries.
-	tail := make([]byte, 0, totalLen)
-	ordered := make([]tailSeg, 0, len(segs))
-	for i := len(segs) - 1; i >= 0; i-- {
-		ordered = append(ordered, segs[i])
-		tail = append(tail, segs[i].data...)
+	// Assemble in chronological order (oldest first); reuse the single chunk
+	// directly when the tail fit in one read.
+	var tail []byte
+	ordered := make([]tailSeg, len(segs))
+	if len(segs) == 1 {
+		ordered[0] = segs[0]
+		tail = segs[0].data
+	} else {
+		tail = make([]byte, 0, totalLen)
+		for i := len(segs) - 1; i >= 0; i-- {
+			seg := segs[i]
+			ordered[len(segs)-1-i] = seg
+			tail = append(tail, seg.data...)
+		}
 	}
 
-	// logicalOff maps an index into tail to its logical offset in <path> (or -1).
-	logicalOff := func(idx int) int64 {
-		if idx < 0 {
-			return -1
-		}
-		pos := 0
-		for _, seg := range ordered {
-			if idx < pos+len(seg.data) {
-				if seg.startOff < 0 {
-					return -1
-				}
-				return seg.startOff + int64(idx-pos)
-			}
-			pos += len(seg.data)
-		}
-		// One past the end: if the log had a trailing newline, that newline sits at `end`.
-		if idx == len(tail) && hadTrailingNL {
-			return end
-		}
-		return -1
+	loc := segLocator{
+		ordered:       ordered,
+		tailLen:       len(tail),
+		end:           end,
+		hadTrailingNL: hadTrailingNL,
 	}
 
 	// Split tail into line spans [start, end) within tail.
 	type span struct{ start, end int }
-	var spans []span
+	spans := make([]span, 0, nlCount+1)
 	lineStart := 0
-	for i := 0; i < len(tail); i++ {
-		if tail[i] == '\n' {
-			spans = append(spans, span{start: lineStart, end: i})
-			lineStart = i + 1
+	for lineStart < len(tail) {
+		rel := bytes.IndexByte(tail[lineStart:], '\n')
+		if rel < 0 {
+			break
 		}
+		spans = append(spans, span{start: lineStart, end: lineStart + rel})
+		lineStart += rel + 1
 	}
 	spans = append(spans, span{start: lineStart, end: len(tail)})
 
@@ -193,9 +229,9 @@ func tailEntries(path string, d Dropped, n, maxBytes int, withTimestamps bool) (
 	// Prefer the logical offset of the terminating newline (when it came
 	// from the log itself), else the last byte of the line.
 	lineOffset := func(sp span) int64 {
-		offForTs := logicalOff(sp.end)
+		offForTs := loc.logicalOff(sp.end)
 		if offForTs < 0 && sp.end > sp.start {
-			offForTs = logicalOff(sp.end - 1)
+			offForTs = loc.logicalOff(sp.end - 1)
 		}
 		return offForTs
 	}
@@ -214,14 +250,28 @@ func tailEntries(path string, d Dropped, n, maxBytes int, withTimestamps bool) (
 		}
 	}
 
+	liveTs := tsIdx.live()
+	tsPos := 0
 	entries = make([]LineEntry, len(spans))
 	for i, sp := range spans {
-		p := string(tail[sp.start:sp.end])
-		text := strings.ToValidUTF8(strings.TrimSuffix(p, "\r"), "\uFFFD")
+		raw := tail[sp.start:sp.end]
+		if len(raw) > 0 && raw[len(raw)-1] == '\r' {
+			raw = raw[:len(raw)-1]
+		}
+		text := strings.ToValidUTF8(string(raw), "\uFFFD")
 		var ts int64
-		if !tsIdx.Empty() {
+		if len(liveTs) > 0 {
 			if offForTs := lineOffset(sp); offForTs >= 0 {
-				ts = tsIdx.At(offForTs)
+				if tsPos > 0 && liveTs[tsPos-1].EndOffset > offForTs {
+					ts = tsIdx.At(offForTs)
+				} else {
+					for tsPos < len(liveTs) && liveTs[tsPos].EndOffset <= offForTs {
+						tsPos++
+					}
+					if tsPos < len(liveTs) {
+						ts = liveTs[tsPos].TimestampMs
+					}
+				}
 			}
 		}
 		entries[i] = LineEntry{Text: text, ReceivedAt: ts}
@@ -235,8 +285,8 @@ func endsLine(f *os.File, off int64) (bool, error) {
 	if off == 0 {
 		return true, nil
 	}
-	b := make([]byte, 1)
-	if _, err := f.ReadAt(b, off-1); err != nil {
+	var b [1]byte
+	if _, err := f.ReadAt(b[:], off-1); err != nil {
 		return false, err
 	}
 	return b[0] == '\n', nil
